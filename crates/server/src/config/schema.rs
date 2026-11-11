@@ -599,6 +599,35 @@ config_group! {
         /// decode at 2 GiB). 0 pins none; the `rtx5090` profile pins 2 GiB. A
         /// card that holds every expert keeps none in RAM anyway and ignores it.
         pinned_expert_bytes: Bytes = 0, NO_RULE, FLASH_NEXT_ONLY, [Visible, Patchable, ReloadRequired];
+        /// Flash-Next's expert cache follows the decode traffic across its
+        /// eight K-class pools: an extent of slots moves from the donor, the
+        /// class whose demand misses it would save the fewest bytes of, to the
+        /// recipient, the class it would save the most, so a text whose routing leans on one class
+        /// (a JSON array on the K = 2 experts) stops missing there while the
+        /// other pools idle. The pools' bytes never change, nor does any
+        /// output. `off` keeps the split made at load for the whole load. A
+        /// card that holds every expert ignores it.
+        expert_rebalance: Bool = super::DEFAULT_EXPERT_REBALANCE, NO_RULE, FLASH_NEXT_ONLY, [Visible, Patchable, ReloadRequired];
+        /// The decode rounds from one rebalancing check to the next; a check
+        /// moves at most one extent.
+        expert_rebalance_rounds: Rounds = super::DEFAULT_EXPERT_REBALANCE_ROUNDS, between(1, 1_000_000), FLASH_NEXT_ONLY,
+            [Visible, Patchable, ReloadRequired];
+        /// The bytes an extent is cut to at most, as many whole slots of its
+        /// class as fit: what one check moves, and how far back a class's
+        /// evictions count toward the misses one more extent would save.
+        expert_rebalance_extent_bytes: Bytes = super::DEFAULT_EXPERT_REBALANCE_EXTENT_BYTES,
+            between(super::MIN_EXPERT_REBALANCE_EXTENT_BYTES as i64, super::MAX_EXPERT_REBALANCE_EXTENT_BYTES as i64), FLASH_NEXT_ONLY,
+            [Visible, Patchable, ReloadRequired];
+        /// How many times the donor class's missed bytes the recipient
+        /// class's must reach for an extent to move.
+        expert_rebalance_ratio: Decimal = super::DEFAULT_EXPERT_REBALANCE_RATIO_PERMILLE, decimal(1.0, 1000.0), FLASH_NEXT_ONLY,
+            [Visible, Patchable, ReloadRequired];
+        /// The floor of a move, 0 to 1: the share of the extent's bytes the
+        /// recipient class's missed bytes since the last check must reach for
+        /// the extent to move. Against a donor that missed nothing the ratio
+        /// holds nothing back, and `0` lets one miss move an extent.
+        expert_rebalance_min_gain: Fraction = super::DEFAULT_EXPERT_REBALANCE_MIN_GAIN_PERMILLE, NO_RULE, FLASH_NEXT_ONLY,
+            [Visible, Patchable, ReloadRequired];
         /// The 27B's adaptation (ADR 0063): at more than one decode lane, a
         /// context the load lowers is kept only when the KV pool holds it and
         /// a spare reservation of this many tokens, room for a second request;

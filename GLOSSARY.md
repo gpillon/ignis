@@ -308,9 +308,37 @@ projection, so there is no expert pool. At load each record is **admitted**
 from the artifact straight to its slot, a layer at a time, and no step misses.
 
 **Expert cache**:
-The fixed-size VRAM slot pools that hold the projections in use, replaced
-least-recently-used; a plan line at load. It takes what the **KV pool policy**
-leaves.
+The VRAM slot pools, one per **K class**, that hold the projections in use,
+replaced least-recently-used; a plan line at load, which sizes the cache and
+splits it among the pools. Its bytes are fixed for the load; **rebalancing**
+moves the split. It takes what the **KV pool policy** leaves.
+
+**Rebalancing**:
+The expert cache's split among its **K class** pools following the decode
+traffic (`--vram-expert-rebalance`): each pool's slots are cut into
+**extents**, and every few decode rounds (a **check**) one extent may move, a
+**transfer**, from the **donor**, the class whose **ghost hits** cost the
+fewest bytes since the last check, to the **recipient**, the class whose ghost
+hits cost the most, when the recipient's cost is a ratio past the donor's and
+a floor share of the extent's bytes. The donor's oldest projections are evicted until
+the rest fit; those left in the extent are copied device to device. The
+cache's bytes never change. _Avoid_: "resize" (no VRAM moves between the cache
+and anything else); "giving" and "receiving" class, "slice" (donor, recipient,
+extent).
+
+**Extent (expert cache)**:
+A run of whole slots of one K class's pool, at most
+`--vram-expert-rebalance-extent-bytes` (64 MiB): the unit **rebalancing**
+moves. Moved, the same bytes are cut into the recipient's slots, wasting less
+than one slot.
+
+**Ghost**:
+A projection its K class evicted during decode (by a decode step or a
+transfer), stamped with the class's eviction count, until it is admitted again
+to a slot or the staging ring. A decode demand miss on a ghost evicted fewer
+than an extent's slots of its class ago (the **ghost window**) is a **ghost
+hit**: a miss one more extent would have saved. A class's ghost hits times its
+slot bytes are its cost at a check.
 
 **Pinned hot set**:
 The calibration-hottest experts an offloaded load keeps in its **expert cache**

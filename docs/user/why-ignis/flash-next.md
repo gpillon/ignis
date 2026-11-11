@@ -29,7 +29,10 @@ cross PCIe. So decode on this card is bound by the link, and the engine works
 on that. A router lookahead copies the next layer's experts ahead of need,
 under a per-step budget. An opt-in pinned hot set keeps the calibration-hottest
 experts out of the LRU for the life of the load
-([ADR 0055](../../adr/0055-a-pinned-hot-set-is-opt-in.md)). The KV pool is
+([ADR 0055](../../adr/0055-a-pinned-hot-set-is-opt-in.md)). From 0.11.0 the
+cache's per-K pools follow the decode traffic instead of keeping the split
+made at load from calibration, so text whose routing leans on one class stops
+missing there ([the expert cache's split](../configuration/vram-and-kv-pool.md#the-expert-caches-split)). The KV pool is
 reserved first and the cache takes what is left, so the cache and the pool
 trade against each other, and the pool follows residency
 ([ADR 0045](../../adr/0045-the-kv-pool-follows-residency-and-state-goes-down-to-disk.md)).
@@ -72,9 +75,11 @@ stream.
   which can go past 8 verify rows, numerically equivalent
   ([ADR 0056](../../adr/0056-speculation-past-eight-verify-rows-is-numerically-equivalent.md)).
 - **The cache**: [`vram.pinned_expert_bytes`](../reference/configuration.md#vrampinned_expert_bytes)
-  for the hot set, and
+  for the hot set,
   [`vram.allow_expert_cache_below_floor`](../reference/configuration.md#vramallow_expert_cache_below_floor)
-  for the 12 GiB floor below which a start is refused.
+  for the 12 GiB floor below which a start is refused, and from 0.11.0
+  [`vram.expert_rebalance`](../reference/configuration.md#vramexpert_rebalance) and its
+  settings for the pools' split.
 - **Host RAM**: serving needs about 46-47 GB available; see [host RAM](../configuration/host-ram.md).
 - **Metrics**: `ignis_expert_cache_hits_total`, `ignis_expert_cache_misses_total`,
   `ignis_expert_prefetches_issued_total`, `ignis_expert_residency_stall_seconds_total`

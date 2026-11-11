@@ -235,6 +235,61 @@ use ignis_core::compute::ModelFamily;
 /// (the 27B 19 -> 70 ms a decode round, Flash-Next 4.6 tok/s), at 1.5 GiB
 /// neither moved (finding 2026-10-09-vram-headroom-wddm-paging).
 pub const DEFAULT_VRAM_HEADROOM_BYTES: u64 = 1536 * 1024 * 1024;
+
+/// `--vram-expert-rebalance`'s default: Flash-Next's class pools follow the
+/// decode traffic. On the converter's routing traces (the rtx5090 profile's
+/// cache and pinned set, `crates/core/tests/expert_residency_rebalance.rs`)
+/// it moved fewer demand bytes than the fixed split on every mix replayed, at
+/// one lane and at three: 2-4% on the study's domains, half on a stream
+/// leaning on the K = 2 experts. Served on the RTX 5090 (2026-11-11, one
+/// binary, MTP with 2 drafts, before the floor existed): a 7,229-token greedy
+/// JSON prompt decoded at 137.8 tok/s against 83.9 with the split made at
+/// load (the decode stall 2.52 against 6.94 ms a token, the hit rate 94.4%
+/// against 83.9%; 107.3 against 67.8 without MTP), a conversation at 114.3
+/// against 110.3, prose at 112.9 against 113.9; the greedy text the same.
+pub const DEFAULT_EXPERT_REBALANCE: bool = true;
+/// `--vram-expert-rebalance-rounds`' default: at 8 rounds the same replays
+/// moved more demand bytes on one lane than the fixed split; 16 and 32 fewer.
+pub const DEFAULT_EXPERT_REBALANCE_ROUNDS: u32 = 16;
+/// `--vram-expert-rebalance-extent-bytes`' default: 32 MiB saved less on the
+/// K = 2 stream, 128 MiB less on the study's own domains.
+pub const DEFAULT_EXPERT_REBALANCE_EXTENT_BYTES: u64 = 64 << 20;
+/// The smallest extent accepted: the leaf's tables count an extent's entries
+/// within the plan's bound of them only down to it (at 16 MiB they pass it
+/// by 12 KB when every class may hold all its projections,
+/// `the_leaf_s_tables_line_stays_within_the_cpu_plan_s_upper_bound`).
+pub const MIN_EXPERT_REBALANCE_EXTENT_BYTES: u64 = 32 << 20;
+/// The largest extent accepted. The leaf's relocation lists grow with the
+/// extent (one entry per slot of the smallest class it can be cut into), and
+/// its tables stay within the plan's bound of them only up to about 768 MiB
+/// when every class may hold all its projections; at 256 MiB they keep 37 KB
+/// of it (`the_leaf_s_tables_line_stays_within_the_cpu_plan_s_upper_bound`
+/// sweeps the whole range). The study found nothing past 64 MiB.
+pub const MAX_EXPERT_REBALANCE_EXTENT_BYTES: u64 = 256 << 20;
+/// `--vram-expert-rebalance-ratio`'s default, in thousandths: 3 saved what
+/// 1.5 did with two thirds of the moves at three lanes.
+pub const DEFAULT_EXPERT_REBALANCE_RATIO_PERMILLE: u32 = 3_000;
+/// `--vram-expert-rebalance-min-gain`'s default, in thousandths of the
+/// extent's bytes: 0.1, at 64 MiB extents 6.7 MB of missed experts a check.
+/// On the same replays at one lane it moved 42% fewer extents than no floor
+/// on the study's domains (4,736 against 8,145 in 132K rounds) and 58-64%
+/// fewer on de + ja and on the K = 2 stream; of the floors 0, 0.05, 0.1 and
+/// 0.2 it moved the fewest demand bytes on the study's domains (0.8% fewer
+/// than none) and on de + ja, and within 0.4% of the fewest on the K = 2
+/// stream, whose lost hits it still recovers at 98%. At three lanes a check sees enough misses that it
+/// moves within 3% of the same extents. At 0.2 the K = 2 stream gave back 3%.
+pub const DEFAULT_EXPERT_REBALANCE_MIN_GAIN_PERMILLE: u32 = 100;
+
+/// The rebalancing a config that names none of `vram.expert_rebalance*` asks
+/// for: what `EngineShape::default` carries too.
+pub fn default_expert_rebalance() -> Option<ignis_core::residency::ExpertRebalance> {
+    DEFAULT_EXPERT_REBALANCE.then_some(ignis_core::residency::ExpertRebalance {
+        period_rounds: DEFAULT_EXPERT_REBALANCE_ROUNDS,
+        extent_bytes: DEFAULT_EXPERT_REBALANCE_EXTENT_BYTES,
+        ratio_permille: DEFAULT_EXPERT_REBALANCE_RATIO_PERMILLE,
+        min_gain_permille: DEFAULT_EXPERT_REBALANCE_MIN_GAIN_PERMILLE,
+    })
+}
 pub use ignis_core::{ProposalHead, ProposalHeadSetting, Speculation, SpeculativeBackend};
 use ignis_core::{DraftRule, DrafterSampling};
 use ignis_core::speculation::{FLASH_NEXT_DEFAULT_DRAFT_TOKENS, QWEN38_MTP_DEFAULT_DRAFT_TOKENS};
@@ -437,6 +492,10 @@ pub struct Config {
     /// expert cache outside its LRU, with no copy in the host pool. 0 pins
     /// none. The 27B, which has no expert cache, refuses it.
     pub pinned_expert_bytes: u64,
+    /// Flash-Next's expert cache rebalancing (`--vram-expert-rebalance` and
+    /// its `-rounds`, `-extent-bytes`, `-ratio`, `-min-gain`): its class pools
+    /// follow the decode traffic. `None` keeps the split made at load.
+    pub expert_rebalance: Option<ignis_core::residency::ExpertRebalance>,
     /// The KV-RAM host tier's budget, in bytes (P4-07, GitHub #125): pinned
     /// host memory for evicted (suspended) request snapshots. `0` disables
     /// the tier (admission refuses instead of evicting once the resident
@@ -1441,6 +1500,12 @@ fn derive(
         vram,
         allow_expert_cache_below_floor: s.vram.allow_expert_cache_below_floor,
         pinned_expert_bytes: s.vram.pinned_expert_bytes,
+        expert_rebalance: s.vram.expert_rebalance.then_some(ignis_core::residency::ExpertRebalance {
+            period_rounds: s.vram.expert_rebalance_rounds,
+            extent_bytes: s.vram.expert_rebalance_extent_bytes,
+            ratio_permille: s.vram.expert_rebalance_ratio,
+            min_gain_permille: s.vram.expert_rebalance_min_gain,
+        }),
         host_pool_bytes: s.reuse.kv_host_pool_bytes,
         host_margin_bytes: s.model.host_margin_bytes,
         grammar: ignis_grammar::GrammarLimits {

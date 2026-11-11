@@ -4,7 +4,9 @@
  * Every expert projection lives in one pinned, mapped host pool for the life of the model; a
  * fixed set of them lives in eight VRAM slot pools, one per K class (two projection shapes x four
  * K), replaced by recency; prefill misses that find no free slot pass through a staging ring and
- * evict nothing. Residency fills each layer's slot table (`struct ignis_moe_slot`, the table the
+ * evict nothing. With rebalancing (`struct ignis_residency_rebalance`) the pools' split follows the
+ * decode traffic: their bytes stay the same, cut into extents that move between classes.
+ * Residency fills each layer's slot table (`struct ignis_moe_slot`, the table the
  * MoE expert ops read) before the expert op runs, on the same stream, with no host round trip:
  * the miss path is an SM-driven copy from the mapped pool (measured at 88-112% of the copy
  * engine, docs/findings/2026-10-05-expert-miss-path-sm-copy-matches-the-copy-engine.md), so a
@@ -96,6 +98,32 @@ extern "C" {
 #define IGNIS_RESIDENCY_NO_BUDGET UINT64_MAX
 /* A pool offset marking a pinned key: it has no copy in the host pool. */
 #define IGNIS_RESIDENCY_NO_HOST_COPY UINT64_MAX
+/* The most extents a rebalancing residency cuts its LRU slots into. */
+#define IGNIS_RESIDENCY_MAX_EXTENTS 65535u
+
+/* Rebalancing (crates/core/src/residency/policy.rs, `ResidencyModel::set_rebalance`): each class's
+ * LRU slots are cut into extents of about `extent_bytes`, and at every `period_rounds`-th decode
+ * round (a decode step of layer 0) one extent may move from the class whose demand misses more
+ * bytes would save least to the class they would save most, the policy model's rule exactly. The
+ * donor's oldest projections leave until the rest fit; those left in the moving extent are copied
+ * device to device into the donor's free slots before the step's demand copy (a relocation copy
+ * on the caller's stream, launched by the step of layer 0 of a decode round). An extent is the
+ * same memory under another class: the pools' bytes never change. `period_rounds` 0 is the fixed
+ * split, today's residency exactly: nothing below is read, no extent is made and no launch is
+ * added. Not on a device-only residency. */
+struct ignis_residency_rebalance {
+  uint32_t period_rounds;      /* decode rounds from one check to the next; 0 = off */
+  uint32_t ratio_permille;     /* the recipient's cost must reach this many thousandths of the donor's (>= 1000) */
+  uint64_t extent_bytes;       /* an extent: as many whole slots of its class as fit (at least one) */
+  uint32_t min_slots;          /* LRU slots every class keeps: one decode step's selection and lookahead */
+  uint32_t max_slots[IGNIS_RESIDENCY_CLASSES]; /* LRU slots a class can use at most: its projections less
+                                                * its pinned ones (create checks it against the K map);
+                                                * < 2^20. A class whose capacity passes it (spare slots
+                                                * it never fills) gives extents and receives none while
+                                                * it does */
+  uint32_t min_gain_permille;  /* the floor: the recipient's cost must reach this many thousandths
+                                * of the moving extent's bytes (0, none) */
+};
 
 struct ignis_residency_desc {
   uint32_t layers;
@@ -117,15 +145,21 @@ struct ignis_residency_desc {
   uint32_t report;              /* 1: keep each step's outcome for ignis_residency_last_report */
   uint32_t pinned[IGNIS_RESIDENCY_CLASSES]; /* pinned slots per class, past its `capacity` LRU
                                              * slots (above); 0 with no host pool */
+  struct ignis_residency_rebalance rebalance; /* all 0: the fixed split */
 };
 
 #ifdef __cplusplus
-static_assert(sizeof(struct ignis_residency_desc) == 192 &&
+static_assert(sizeof(struct ignis_residency_rebalance) == 56 &&
+                  offsetof(struct ignis_residency_rebalance, extent_bytes) == 8 &&
+                  offsetof(struct ignis_residency_rebalance, max_slots) == 20,
+              "ignis_residency_rebalance drifted from crates/core/src/residency/device.rs RebalanceDesc");
+static_assert(sizeof(struct ignis_residency_desc) == 248 &&
                   offsetof(struct ignis_residency_desc, prefill_lookahead_width) == 112 &&
                   offsetof(struct ignis_residency_desc, prefetch_budget_one_row_bytes) == 120 &&
                   offsetof(struct ignis_residency_desc, prefetch_budget_per_row_bytes) == 128 &&
                   offsetof(struct ignis_residency_desc, copy_blocks) == 152 &&
-                  offsetof(struct ignis_residency_desc, pinned) == 160,
+                  offsetof(struct ignis_residency_desc, pinned) == 160 &&
+                  offsetof(struct ignis_residency_desc, rebalance) == 192,
               "ignis_residency_desc drifted from crates/core/src/residency/device.rs ResidencyDesc");
 #endif
 
@@ -246,7 +280,9 @@ int32_t ignis_residency_join(struct ignis_residency *r, void *stream);
 /* What residency counted since creation, 1:1 with crates/core's ResidencyCounters; `[class]
  * [phase]`, `[phase]`. Waits for residency's work. `stall_nanos` is the device time of the
  * demand copies -- what the expert op waits for -- from the first block's start to the last
- * block's end, read off %globaltimer by the copy itself; a step with no miss adds nothing. */
+ * block's end, read off %globaltimer by the copy itself; a step with no miss adds nothing. With
+ * rebalancing, a decode round's relocation copy, which the expert op waits for too, is timed into
+ * the decode stall the same way (a step that moved an extent may add to it with no miss). */
 struct ignis_residency_counters {
   uint64_t hits[IGNIS_RESIDENCY_CLASSES][2];
   uint64_t misses[IGNIS_RESIDENCY_CLASSES][2];
@@ -262,19 +298,27 @@ int32_t ignis_residency_read_counters(struct ignis_residency *r, struct ignis_re
  * residency's work, like ignis_residency_read_counters. */
 int32_t ignis_residency_read_occupancy(struct ignis_residency *r, uint32_t out[IGNIS_RESIDENCY_CLASSES]);
 
-/* The counters and the slots in use, mirrored in host memory a host reader reads with no CUDA
- * call and no wait. */
+/* LRU slots per class now (`out[class]`): `capacity` until a rebalance moves an extent. Waits for
+ * residency's work, like ignis_residency_read_occupancy. `*transfers` (may be NULL): the extents
+ * moved since creation. */
+int32_t ignis_residency_read_capacity(struct ignis_residency *r, uint32_t out[IGNIS_RESIDENCY_CLASSES],
+                                      uint64_t *transfers);
+
+/* The counters, the slots in use, the LRU slots per class and the extents moved, mirrored in host
+ * memory a host reader reads with no CUDA call and no wait. */
 struct ignis_residency_mirror {
   struct ignis_residency_counters counters;
   uint32_t in_use[IGNIS_RESIDENCY_CLASSES];
+  uint32_t capacity[IGNIS_RESIDENCY_CLASSES];
+  uint64_t transfers;
 };
 
 /* Mirrors into `host`, which the caller owns and keeps past ignis_residency_free: the call
  * page-locks and maps it (free unregisters it) and fills it with what residency holds now, the
- * warm start included; from then on the last layer of every step that runs writes the totals
- * there, and every demand copy its phase's stall, each 8-byte counter whole, so every value a
- * reader sees only grows. A refused step writes nothing. Only before the first step: a captured
- * graph keeps the step's arguments. */
+ * warm start included; from then on the last layer of every step that runs writes the totals, the
+ * slots in use and the LRU slots per class there, and every demand copy its phase's stall, each
+ * 8-byte counter whole, so every counter a reader sees only grows. A refused step writes nothing.
+ * Only before the first step: a captured graph keeps the step's arguments. */
 int32_t ignis_residency_set_mirror(struct ignis_residency *r, struct ignis_residency_mirror *host);
 
 /* The outcome of the last step of `layer` (needs `report` at creation; tests: a captured round
@@ -288,7 +332,9 @@ int32_t ignis_residency_set_mirror(struct ignis_residency *r, struct ignis_resid
  * prefetch hits, misses, evictions, prefetches, dropped -- go to `entries`, list `l` at
  * `entries + l * capacity`, each entry a key with bit 31 set for a staging admission (misses,
  * prefetches); hits, prefetch hits and misses are in key order, the rest in processing order.
- * A list longer than `capacity` is refused. Waits for residency's work. */
+ * A list longer than `capacity` is refused, and so is one longer than the 4 x experts entries
+ * residency keeps a list (a rebalance evicting a whole extent of more slots than that counts
+ * them all). Waits for residency's work. */
 #define IGNIS_RESIDENCY_LISTS 6
 #define IGNIS_RESIDENCY_STATUS_INVALID 0x100u
 /* A device-only residency's step that would miss: refused, nothing changed (see above). */

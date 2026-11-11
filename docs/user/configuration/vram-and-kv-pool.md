@@ -70,6 +70,49 @@ The message names the knobs that lift it: a smaller `--vram-kv-pool-bytes`,
 and those knobs. A cache too small for one decode step's experts in every
 class is refused whatever the flag says.
 
+## The expert cache's split
+
+Flash-Next's expert cache is eight pools, one per K class (gate/up and down at
+K = 2, 2.5, 3 and 4 bits). The load splits the cache among them from the
+artifact's calibration traffic. From 0.11.0 the split follows the decode
+traffic: text whose routing leans on one class, as a JSON array leans on the
+K = 2 experts, would otherwise keep missing there while the other pools sit
+idle (0.10.0 keeps the load's split for the whole load). Every
+`--vram-expert-rebalance-rounds` decode rounds the cache may move one extent,
+about `--vram-expert-rebalance-extent-bytes` of one class's slots: to the
+recipient, the class whose missed experts it would have saved the most bytes
+of, from the donor, the class it would cost the fewest. The move is made only
+when the recipient's missed bytes are at least `--vram-expert-rebalance-ratio`
+times the donor's, and at least `--vram-expert-rebalance-min-gain` of the
+extent's bytes: against a donor that missed nothing the ratio holds nothing
+back, and the floor keeps a few misses from moving an extent. Every class
+keeps the slots of the widest decode step. The cache's bytes, the KV pool and
+every output token stay as they are; only where an expert's copy sits in VRAM
+changes.
+
+A move evicts the donor's least recently used experts and copies the rest of
+the extent's experts device to device, before that round's expert copies (at
+most one extent's bytes, 64 MiB by default). Served on the RTX 5090 with MTP
+(2 drafts) and no floor (`--vram-expert-rebalance-min-gain 0`), a
+7,229-token greedy JSON prompt decoded at 138 tok/s against 84 with the load's
+split, its expert stall 2.5 ms a token against 6.9 (107 against 68 tok/s
+without MTP); a conversation and prose stayed within 4% (114 against 110, 113
+against 114), and the greedy text was the same. On the converter's routing
+traces, at the `rtx5090` profile's cache, the floor's default of 0.1 moved
+42% fewer extents at one lane than no floor, and 0.8% fewer critical-path
+expert bytes; at three lanes it moved the same extents
+([the study](../../../crates/core/tests/expert_residency_rebalance.rs)).
+
+The load logs `ignis.runtime.flash_next_expert_rebalance` with the settings
+(`rebalance: off` when it keeps its split). The `ignis_expert_cache_slots`
+gauge's `capacity` follows the moves, `ignis_expert_cache_transfers_total`
+counts them, the move's device-to-device copy is in
+`ignis_expert_residency_stall_seconds_total{phase="decode"}` with the misses'
+copies, and a DEBUG `ignis.residency.rebalanced` line carries the extents
+moved and every class's slots after them. `--vram-expert-rebalance off` keeps
+the load's split, exactly as 0.10.0 does. A card that holds every expert has
+nothing to move and ignores the setting.
+
 | Flag | Env | Default | Meaning |
 |---|---|---|---|
 | `--vram-headroom-bytes <b>` | `IGNIS_VRAM_HEADROOM_BYTES` | `1536M` | Derives the budget: the device memory free at start minus this. Not with `--vram-budget-bytes`. |
@@ -78,6 +121,11 @@ class is refused whatever the flag says.
 | `--vram-adapt-spare-tokens <tokens>` | `IGNIS_VRAM_ADAPT_SPARE_TOKENS` | `65536` | The 27B only: at more than one decode lane, a context its load adapts is kept only when the KV pool holds it and a spare reservation of this many tokens, room for a second request ([Adaptation](index.md)); `0`, one sequence is enough. At one lane the plan's own floor decides. A Flash-Next start refuses it. |
 | `--vram-allow-expert-cache-below-floor` | `IGNIS_VRAM_ALLOW_EXPERT_CACHE_BELOW_FLOOR` | off | Flash-Next only: start with an expert cache below its 12 GiB floor, with a warning ([above](#the-kv-pool)). The 27B, which has no expert cache, refuses it. (`make` knob `ALLOW_EXPERT_CACHE_BELOW_FLOOR=1`.) |
 | `--vram-pinned-expert-bytes <b>` | `IGNIS_VRAM_PINNED_EXPERT_BYTES` | `0`; `2G` under the `rtx5090` profile | Flash-Next only: the calibration-hottest experts held in the expert cache for the whole load, outside its LRU, with no copy in RAM, up to these bytes: the RAM the experts take shrinks by as much ([Host RAM for Flash-Next](host-ram.md#host-ram-for-flash-next)). `0` pins none. A pin that cannot leave every class the slots of the widest decode step (under MTP a verify round's lanes x (drafts + 1)) is refused, naming the most it can pin. The 27B refuses it when named, and passes the profile's value over. (`make` knob `PINNED_EXPERT_BYTES`.) |
+| `--vram-expert-rebalance <on\|off>` | `IGNIS_VRAM_EXPERT_REBALANCE` | `on` | Flash-Next only, from 0.11.0: the expert cache's K-class pools follow the decode traffic ([above](#the-expert-caches-split)). `off` keeps the split made at load for the whole load. A reload applies a change. The 27B refuses it when named. |
+| `--vram-expert-rebalance-rounds <n>` | `IGNIS_VRAM_EXPERT_REBALANCE_ROUNDS` | `16` | Flash-Next only, from 0.11.0: the decode rounds from one rebalancing check to the next, 1 to 1,000,000; a check moves at most one extent. |
+| `--vram-expert-rebalance-extent-bytes <b>` | `IGNIS_VRAM_EXPERT_REBALANCE_EXTENT_BYTES` | `64M` | Flash-Next only, from 0.11.0: the most an extent holds, as many whole slots of its class as fit: what one check moves, and how far back a class's evictions count toward the misses one more extent would save. `32M` to `256M`. |
+| `--vram-expert-rebalance-ratio <x>` | `IGNIS_VRAM_EXPERT_REBALANCE_RATIO` | `3` | Flash-Next only, from 0.11.0: how many times the donor class's missed bytes the recipient class's must reach for an extent to move, 1 to 1,000. |
+| `--vram-expert-rebalance-min-gain <x>` | `IGNIS_VRAM_EXPERT_REBALANCE_MIN_GAIN` | `0.1` | Flash-Next only, from 0.11.0: the floor of a move, 0 to 1: the share of the extent's bytes the recipient class's missed experts since the last check must reach for it to move. `0`: one miss against a donor that missed nothing moves an extent. |
 | `--reuse-prompt <on\|off>` | `IGNIS_REUSE_PROMPT` | `on` | `off`: no prompt checkpoint is captured or reused, and no prefix is shared unless `--reuse-retained-device` or `--reuse-retained-host` gives slots for it. |
 | `--reuse-retained-device <n>` | `IGNIS_REUSE_RETAINED_DEVICE` | `0`; `2` for the 27B under the `rtx-24gb` profile, `0` there with `--reuse-prompt off` | Retained slots in VRAM: reserved in the VRAM plan, copied device to device (~0.3 ms), and handed out before any host slot. A card with VRAM to spare can take `--reuse-retained-device 16 --reuse-retained-host 0`. |
 | `--reuse-retained-host <n>` | `IGNIS_REUSE_RETAINED_HOST` | two per decode lane of the 27B (16 at its 8); `0` with `--reuse-prompt off` | Retained slots in one pinned host block reserved at start, ~222 MiB each at the default load (3.5 GiB for 16): no VRAM, so the KV pool gets it; a capture and a claim each cost a PCIe copy (~15–19 ms). Both kinds hold the images of retained checkpoints and shared prefixes. When none is free, retained state gives one up — checkpoints before prefixes, `agent` before `interactive`, then least recently used; when nothing can, the publish or capture is skipped. `--retained-slots` was replaced by these two and now refuses the start. |

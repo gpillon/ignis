@@ -18,10 +18,13 @@ use crate::residency::{KClass, ResidencyCounters, ResidencyMirror};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FlashNextCounters {
     pub residency: ResidencyCounters,
-    /// The VRAM expert cache's slots per K class, reserved at load.
+    /// The VRAM expert cache's LRU slots per K class: the split made at load,
+    /// until rebalancing moves an extent from one class to another.
     pub slots_capacity: [u32; KClass::COUNT],
     /// Of them, the slots holding a projection.
     pub slots_in_use: [u32; KClass::COUNT],
+    /// The extents rebalancing has moved between the class pools.
+    pub transfers: u64,
     pub ngram: NgramCounters,
 }
 
@@ -39,18 +42,21 @@ impl std::fmt::Debug for FlashNextCounterSource {
 }
 
 impl FlashNextCounterSource {
-    /// The mirror residency writes, the pools' capacity (the host knows it
-    /// from the plan), and the n-gram table's counts.
+    /// The mirror residency writes, the pools' capacity at load (the host
+    /// knows it from the plan), and the n-gram table's counts.
     pub fn new(residency: Arc<ResidencyMirror>, slots_capacity: [u32; KClass::COUNT], ngram: Arc<NgramCounts>) -> Self {
         Self { residency, slots_capacity, ngram }
     }
 
-    /// What the device and the table last wrote.
+    /// What the device and the table last wrote: the capacity at load until
+    /// a rebalance moves an extent, the mirror's from then on.
     pub fn read(&self) -> FlashNextCounters {
+        let transfers = self.residency.transfers();
         FlashNextCounters {
             residency: self.residency.counters(),
-            slots_capacity: self.slots_capacity,
+            slots_capacity: if transfers == 0 { self.slots_capacity } else { self.residency.slots_capacity() },
             slots_in_use: self.residency.slots_in_use(),
+            transfers,
             ngram: self.ngram.read(),
         }
     }
@@ -90,5 +96,12 @@ mod tests {
             reading.ngram,
             NgramCounters { rows: 160, hot_rows: 150, file_rows: 10, reads: 3, read_bytes: 12_288 }
         );
+        assert_eq!((reading.slots_capacity, reading.transfers), (capacity, 0), "the split made at load");
+
+        // A rebalance moved an extent: the device's capacity from then on.
+        let moved = [52, 0, 0, 12, 28, 0, 6, 0];
+        mirror.store_capacity(&moved, 1);
+        let reading = source.read();
+        assert_eq!((reading.slots_capacity, reading.transfers), (moved, 1));
     }
 }

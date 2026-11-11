@@ -28,17 +28,18 @@ pub struct ResidencyCounters {
     pub bytes_moved: [u64; 2],
     /// Time the expert kernels waited on their steps' demand copies, by
     /// phase: each copy from its first block's start to its last block's
-    /// end (a step with no miss copies nothing and adds nothing). The wait
-    /// for a previous step's unfinished prefetch is not in it. The device
+    /// end (a step with no miss copies nothing and adds nothing), and,
+    /// rebalancing, a decode round's relocation copy timed the same way. The
+    /// wait for a previous step's unfinished prefetch is not in it. The device
     /// times it; the CPU policy model has no clock and leaves it at zero.
     pub stall_nanos: [u64; 2],
 }
 
-/// The counts and the slots in use as the device mirrors them into host
-/// memory (`struct ignis_residency_mirror`): a page of its own, page-locked
-/// and mapped by the residency it is handed to, which writes the totals
-/// there at the last layer of every step, and each demand copy its phase's
-/// stall. A reader on any thread reads it
+/// The counts, the slots in use and the LRU slots per class as the device
+/// mirrors them into host memory (`struct ignis_residency_mirror`): a page
+/// of its own, page-locked and mapped by the residency it is handed to, which
+/// writes the totals there at the last layer of every step, and each demand
+/// copy its phase's stall. A reader on any thread reads it
 /// with no CUDA call and no wait; it outlives the residency, which only
 /// stops writing it, so a reader never holds device resources.
 pub struct ResidencyMirror {
@@ -56,10 +57,12 @@ struct MirrorCells {
     bytes_moved: [AtomicU64; 2],
     stall_nanos: [AtomicU64; 2],
     in_use: [AtomicU32; KClass::COUNT],
+    capacity: [AtomicU32; KClass::COUNT],
+    transfers: AtomicU64,
 }
 
 /// The size of `struct ignis_residency_mirror`.
-pub const MIRROR_BYTES: usize = 38 * 8 + KClass::COUNT * 4;
+pub const MIRROR_BYTES: usize = 38 * 8 + 2 * KClass::COUNT * 4 + 8;
 const _: () = assert!(std::mem::size_of::<MirrorCells>() == MIRROR_BYTES);
 
 /// One page: what the residency page-locks.
@@ -118,6 +121,27 @@ impl ResidencyMirror {
         self.cells().in_use.each_ref().map(|cell| cell.load(Ordering::Relaxed))
     }
 
+    /// LRU slots per class, as the residency last wrote them: its capacity
+    /// at load until a rebalance moves an extent (zeros until it is mirrored).
+    pub fn slots_capacity(&self) -> [u32; KClass::COUNT] {
+        self.cells().capacity.each_ref().map(|cell| cell.load(Ordering::Relaxed))
+    }
+
+    /// The extents rebalancing has moved between the class pools.
+    pub fn transfers(&self) -> u64 {
+        self.cells().transfers.load(Ordering::Relaxed)
+    }
+
+    /// Write the LRU slots per class and the extents moved as the device
+    /// does: for a host-side writer (the tests).
+    pub fn store_capacity(&self, capacity: &[u32; KClass::COUNT], transfers: u64) {
+        let c = self.cells();
+        for class in 0..KClass::COUNT {
+            c.capacity[class].store(capacity[class], Ordering::Relaxed);
+        }
+        c.transfers.store(transfers, Ordering::Relaxed);
+    }
+
     /// Write `counters` and `in_use` as the device does: for a host-side
     /// writer (the tests, a CPU residency).
     pub fn store(&self, counters: &ResidencyCounters, in_use: &[u32; KClass::COUNT]) {
@@ -170,5 +194,11 @@ mod tests {
         mirror.store(&counters, &in_use);
         assert_eq!(mirror.counters(), counters);
         assert_eq!(mirror.slots_in_use(), in_use);
+        assert_eq!((mirror.slots_capacity(), mirror.transfers()), ([0; KClass::COUNT], 0), "not written yet");
+
+        let capacity = [9, 8, 7, 6, 5, 4, 3, 2];
+        mirror.store_capacity(&capacity, 11);
+        assert_eq!((mirror.slots_capacity(), mirror.transfers()), (capacity, 11));
+        assert_eq!(mirror.slots_in_use(), in_use, "the slots in use stay apart");
     }
 }

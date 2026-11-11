@@ -5,7 +5,9 @@
 //! - The leaf's own plan line for the tables stays within the CPU plan's
 //!   upper bound, its descriptor refuses a prefill width past the decode
 //!   width, and its layout is the Rust mirror's (host arithmetic, no GPU:
-//!   runs with `--features cuda`).
+//!   runs with `--features cuda`). So does the random traces' host side:
+//!   each load's descriptor against the leaf's checks, and the policy model
+//!   alone on their steps.
 //! - On random traces -- decode of one to three lanes, prefill chunks, a
 //!   lookahead with holes, a budget or none, a warm start, refused steps,
 //!   forwards restarted at a layer --
@@ -18,6 +20,12 @@
 //! - The committed recorded trace (`kernel/tests/fixtures/residency/trace_v1.txt`)
 //!   replayed with its favourite experts pinned, step for step against
 //!   `ResidencyModel::pin` (acceptance 4 on a recorded trace, with pins).
+//! - Rebalancing at production sizes: Flash-Next's geometry at its record
+//!   sizes over 256, classes of thousands of slots and more than 1024
+//!   extents, at the shipped period, ratio and floor, step for step against
+//!   the model (its host side, the model alone, runs without a GPU); and a
+//!   transfer that evicts more projections than a step's report keeps, whose
+//!   report the leaf refuses by name.
 //!
 //! The kernel leaf's residency CTest replays the committed fixture unpinned
 //! with the copy and slot-table checks; this test covers what one fixed
@@ -31,10 +39,11 @@ use std::os::raw::c_void;
 
 use ignis_artifact::{CudaDevice, Device, DeviceBuffer};
 use ignis_core::gpu_profile;
-use ignis_core::residency::device::{self, DeviceReport, DeviceResidency, NO_BUDGET, ResidencyDesc};
+use ignis_core::residency::device::{self, DeviceReport, DeviceResidency, NO_BUDGET, RebalanceDesc, ResidencyDesc};
 use ignis_core::residency::{
     ExpertCatalog, KBits, KClass, LayerStep, Phase, PolicyConfig, PrefetchBudget, ProjectionId,
-    Projection, ResidencyModel, StepError, StepOutcome, residency_table_bytes,
+    Projection, Rebalance, ResidencyModel, StepError, StepOutcome, default_prefetch_budget, min_slots_per_class,
+    residency_table_bytes,
 };
 
 const TOP_K: usize = 10;
@@ -59,6 +68,7 @@ fn the_leaf_s_tables_line_stays_within_the_cpu_plan_s_upper_bound() {
         copy_blocks: 16,
         report: 0,
         pinned: [0; 8],
+        rebalance: RebalanceDesc::OFF,
     };
     let plan = device::plan_bytes(&desc).expect("plan");
     let bound = residency_table_bytes(48, 512, 8192, 16);
@@ -69,6 +79,34 @@ fn the_leaf_s_tables_line_stays_within_the_cpu_plan_s_upper_bound() {
     assert_eq!(plan.pools, pools);
     assert_eq!(plan.staging, round(1_600_000_000));
     assert_eq!(plan.total, plan.pools + plan.staging + plan.tables);
+    // Rebalancing at every extent the config takes, MiB by MiB from its
+    // floor (32 MiB, `MIN_EXPERT_REBALANCE_EXTENT_BYTES`) to its ceiling
+    // (256 MiB, `MAX_EXPERT_REBALANCE_EXTENT_BYTES`), every class able to
+    // grow to all its projections (6144 each here): the extents' tables
+    // shrink and the relocation lists grow with the extent (a slot of the
+    // smallest record per byte of the largest extent), and together with
+    // the larger slot tables they stay within the same bound, which the
+    // relocation lists alone cross past about 768 MiB; the pools are the same
+    // bytes.
+    let rebalancing = |extent_bytes: u64| ResidencyDesc {
+        rebalance: RebalanceDesc {
+            period_rounds: 16,
+            ratio_permille: 3000,
+            extent_bytes,
+            min_slots: 78,
+            max_slots: [6144; 8],
+            min_gain_permille: 100,
+        },
+        ..desc
+    };
+    for mib in 32u64..=256 {
+        let moving = device::plan_bytes(&rebalancing(mib << 20)).expect("plan");
+        assert!(moving.tables <= bound, "leaf {} B rebalancing at {mib} MiB extents, CPU bound {bound} B", moving.tables);
+        assert!(moving.tables > plan.tables, "the extents' tables are counted");
+        assert_eq!((moving.pools, moving.staging), (plan.pools, plan.staging));
+    }
+    // Why the ceiling: by 1 GiB the relocation lists outgrow the bound.
+    assert!(device::plan_bytes(&rebalancing(1 << 30)).expect("plan").tables > bound, "the bound covers 1 GiB extents now");
 }
 
 #[test]
@@ -89,6 +127,7 @@ fn a_prefill_width_past_the_decode_width_is_refused_by_name() {
         copy_blocks: 4,
         report: 0,
         pinned: [0; 8],
+        rebalance: RebalanceDesc::OFF,
     };
     let refused = device::plan_bytes(&desc).expect_err("a prefill width past the decode width");
     assert!(refused.contains("prefill_lookahead_width exceeds lookahead_width"), "{refused}");
@@ -105,7 +144,56 @@ fn the_residency_descriptor_is_the_leaf_s_layout() {
     assert_eq!(offset_of!(ResidencyDesc, prefetch_budget_per_row_bytes), 128);
     assert_eq!(offset_of!(ResidencyDesc, copy_blocks), 152);
     assert_eq!(offset_of!(ResidencyDesc, pinned), 160);
-    assert_eq!(size_of::<ResidencyDesc>(), 192);
+    assert_eq!(offset_of!(ResidencyDesc, rebalance), 192);
+    assert_eq!(size_of::<ResidencyDesc>(), 248);
+    assert_eq!(offset_of!(RebalanceDesc, extent_bytes), 8);
+    assert_eq!(offset_of!(RebalanceDesc, max_slots), 20);
+    assert_eq!(size_of::<RebalanceDesc>(), 56);
+}
+
+/// Rebalancing is refused where it cannot run, by name: on a device-only
+/// residency, below a 1x ratio, and with a class allowed 2^20 slots. A class
+/// allowed fewer slots than it starts with (spare slots it never fills) is
+/// no refusal, as in the policy model: its slot arrays are its capacity's.
+#[test]
+fn a_rebalance_the_leaf_cannot_run_is_refused_by_name() {
+    let desc = ResidencyDesc {
+        layers: 2,
+        experts: 16,
+        capacity: [4; 8],
+        record_bytes: [4096; 8],
+        max_tokens: 4,
+        lookahead_width: 3,
+        prefill_lookahead_width: 3,
+        prefetch_budget_one_row_bytes: NO_BUDGET,
+        prefetch_budget_per_row_bytes: 0,
+        staging_half_bytes: 4096 * 32,
+        host_pool_bytes: 4096 * 64,
+        copy_blocks: 4,
+        report: 0,
+        pinned: [0; 8],
+        rebalance: RebalanceDesc {
+            period_rounds: 4,
+            ratio_permille: 1500,
+            extent_bytes: 8192,
+            min_slots: 2,
+            max_slots: [8; 8],
+            min_gain_permille: 0,
+        },
+    };
+    device::plan_bytes(&desc).expect("a rebalance that runs");
+    let refused = |d: ResidencyDesc| device::plan_bytes(&d).expect_err("refused");
+    assert!(refused(ResidencyDesc { host_pool_bytes: 0, ..desc }).contains("device-only"));
+    assert!(refused(ResidencyDesc { rebalance: RebalanceDesc { ratio_permille: 999, ..desc.rebalance }, ..desc }).contains("ratio_permille"));
+    assert!(refused(ResidencyDesc { rebalance: RebalanceDesc { max_slots: [1 << 20; 8], ..desc.rebalance }, ..desc }).contains("max_slots"));
+    // Slots enough that the tables' 256-byte rounding shows the slot arrays.
+    let wide = ResidencyDesc { layers: 4, experts: 512, capacity: [300; 8], ..desc };
+    let tables = |max_slots| {
+        device::plan_bytes(&ResidencyDesc { rebalance: RebalanceDesc { max_slots, ..wide.rebalance }, ..wide }).map(|p| p.tables)
+    };
+    let spare = tables([200; 8]).expect("300 slots a class, 200 it can use");
+    assert_eq!(spare, tables([300; 8]).expect("as many as it holds"), "slot arrays of the capacity");
+    assert!(spare < tables([500; 8]).expect("room to grow"));
 }
 
 /// GitHub #329 item 12: a class's pinned slots are pool bytes past its LRU's
@@ -127,6 +215,7 @@ fn the_leaf_s_pools_line_holds_the_pinned_slots() {
         copy_blocks: 4,
         report: 0,
         pinned: [0; 8],
+        rebalance: RebalanceDesc::OFF,
     };
     let unpinned = device::plan_bytes(&desc).expect("plan").pools;
     let pinned = device::plan_bytes(&ResidencyDesc { pinned: [3, 0, 0, 0, 1, 0, 0, 0], ..desc }).expect("plan").pools;
@@ -188,7 +277,7 @@ fn ptr(buf: &DeviceBuffer) -> *mut c_void {
 #[test]
 #[ignore = "GPU: run under scripts/gpu-profile.ps1"]
 fn the_device_steps_equal_the_policy_model_on_random_traces() {
-    if let Some(steps) = replay_random_traces(false) {
+    if let Some(steps) = replay_random_traces(false, false) {
         println!("{steps} steps equal on the device and in the policy model");
     }
 }
@@ -198,8 +287,25 @@ fn the_device_steps_equal_the_policy_model_on_random_traces() {
 #[test]
 #[ignore = "GPU: run under scripts/gpu-profile.ps1"]
 fn the_device_steps_equal_the_policy_model_with_pinned_keys() {
-    if let Some(steps) = replay_random_traces(true) {
+    if let Some(steps) = replay_random_traces(true, false) {
         println!("{steps} steps with pinned keys equal on the device and in the policy model");
+    }
+}
+
+/// Rebalancing (`ResidencyModel::set_rebalance`): the same random traces
+/// with the class pools following the traffic -- small extents and a short
+/// period, so extents move many times, with and without a pinned hot set --
+/// step for step against the model, the LRU slots per class after every
+/// step, and the extents moved at the end. The leaf's CTest
+/// (`ignis_kernel_residency_rebalance_test`) holds the relocated records'
+/// bytes and the slot table's invariants.
+#[test]
+#[ignore = "GPU: run under scripts/gpu-profile.ps1"]
+fn the_device_steps_equal_the_policy_model_while_rebalancing() {
+    for pin in [false, true] {
+        if let Some(steps) = replay_random_traces(pin, true) {
+            println!("{steps} rebalancing steps (pinned: {pin}) equal on the device and in the policy model");
+        }
     }
 }
 
@@ -388,6 +494,7 @@ fn replay_recorded_trace_pinned() -> Option<(usize, usize)> {
         copy_blocks: 4,
         report: 1,
         pinned: model.pinned_counts(),
+        rebalance: RebalanceDesc::OFF,
     };
     let mut gpu = match DeviceResidency::new(&desc, &k2, &offsets) {
         Ok(g) => g,
@@ -461,9 +568,266 @@ fn replay_recorded_trace_pinned() -> Option<(usize, usize)> {
     Some((trace.steps.len(), pinned_hits))
 }
 
+const LAYERS: u16 = 3;
+const EXPERTS: u16 = 32;
+const WIDTH: usize = 3;
+// A chunk's own, narrower width: the device must take it from the same rankings.
+const PREFILL_WIDTH: usize = 2;
+const MAX_ROWS: usize = 8;
+/// The random traces' seeds.
+const SEEDS: u64 = 6;
+
+/// One random trace's load: its catalog, the policy model pinned and
+/// rebalancing as asked (not yet warm-started), the pinned projections, the
+/// leaf's descriptor with its K map and pool offsets, and the warm start.
+struct RandomLoad {
+    catalog: ExpertCatalog,
+    model: ResidencyModel,
+    pinned: Vec<ProjectionId>,
+    desc: ResidencyDesc,
+    k2: Vec<u8>,
+    offsets: Vec<u64>,
+    warm: Vec<ProjectionId>,
+}
+
+/// Seed `seed`'s load, drawn from `rng`, which then draws its steps
+/// ([`random_steps`]): a pinned hot set when `pin`, rebalancing when
+/// `rebalance`. Host arithmetic alone.
+fn random_load(seed: u64, pin: bool, rebalance: bool, rng: &mut Rng) -> RandomLoad {
+    let record_bytes = [4096, 8192, 8192, 12288, 4096, 4096, 8192, 8192];
+    let map = (0..usize::from(LAYERS) * usize::from(EXPERTS))
+        .map(|_| (KBits::ALL[rng.below(4) as usize], KBits::ALL[rng.below(4) as usize]))
+        .collect();
+    let catalog = ExpertCatalog::new(LAYERS, EXPERTS, map, record_bytes).expect("catalog");
+    // Up to 25 slots for about 24 projections a class: some classes start
+    // with spare slots they can never fill, more of them once pinned keys
+    // leave the LRU (which the leaf refused while rebalancing until
+    // 2026-11-11).
+    let capacity: [u32; 8] = std::array::from_fn(|_| 6 + rng.below(20) as u32);
+    // Even seeds budget the decode steps, by their rows on two of the three (GitHub #306).
+    let budget = (seed % 2 == 0).then(|| PrefetchBudget {
+        one_row_bytes: 10_000 + rng.below(30_000),
+        per_row_bytes: if seed == 0 { 0 } else { 2_000 + rng.below(10_000) },
+    });
+    let mut model = ResidencyModel::new(
+        catalog.clone(),
+        PolicyConfig { capacity, prefetch_width: WIDTH, prefill_prefetch_width: PREFILL_WIDTH, prefetch_budget: budget },
+    );
+    // The pinned hot set: the routing's favourite experts (it picks ids
+    // under 12 two times in three) whole, and a few projections alone.
+    let mut pinned = Vec::new();
+    if pin {
+        for l in 0..LAYERS {
+            for e in 0..2u16 {
+                pinned.extend(Projection::ALL.map(|p| ProjectionId::new(l, e, p)));
+            }
+        }
+        for _ in 0..4 {
+            let layer = rng.below(u64::from(LAYERS)) as u16;
+            let expert = 2 + rng.below(u64::from(EXPERTS) - 2) as u16;
+            let id = ProjectionId::new(layer, expert, Projection::ALL[rng.below(2) as usize]);
+            if !pinned.contains(&id) {
+                pinned.push(id);
+            }
+        }
+    }
+    assert_eq!(model.pin(&pinned), pinned.len(), "seed {seed}");
+    // Extents of three 4 KiB slots, one 8 KiB slot (a third of it left
+    // over) or one 12 KiB slot, so an extent is cut again with waste; a
+    // check every second round, a ratio of 1 and a class minimum of 4,
+    // so extents move often; odd seeds a 5-round period; every third seed a
+    // floor of 0.4 of an extent's bytes, which one ghost hit of 4 KiB does
+    // not reach.
+    let settings = rebalance.then(|| Rebalance {
+        period_rounds: if seed % 2 == 0 { 2 } else { 5 },
+        extent_bytes: 12288,
+        ratio_permille: 1000,
+        min_gain_permille: if seed % 3 == 0 { 400 } else { 0 },
+        min_slots: 4,
+    });
+    if let Some(settings) = settings {
+        model.set_rebalance(settings).expect("rebalance");
+    }
+    let (k2, offsets, pool_bytes) = device::packed_layout_without(&catalog, |id| pinned.contains(&id));
+    let heaviest = (0..LAYERS).map(|l| catalog.layer_bytes(l)).max().unwrap();
+    let (one_row, per_row) = device::budget_words(budget);
+    let desc = ResidencyDesc {
+        layers: u32::from(LAYERS),
+        experts: u32::from(EXPERTS),
+        capacity,
+        record_bytes,
+        max_tokens: MAX_ROWS as u32,
+        lookahead_width: WIDTH as u32,
+        prefill_lookahead_width: PREFILL_WIDTH as u32,
+        prefetch_budget_one_row_bytes: one_row,
+        prefetch_budget_per_row_bytes: per_row,
+        staging_half_bytes: heaviest,
+        host_pool_bytes: pool_bytes,
+        copy_blocks: 4,
+        report: 1,
+        pinned: model.pinned_counts(),
+        rebalance: RebalanceDesc::new(settings, &catalog, model.pinned_counts()),
+    };
+    let warm: Vec<ProjectionId> = (0..6u16)
+        .flat_map(|e| (0..LAYERS).map(move |l| (l, e)))
+        .flat_map(|(l, e)| Projection::ALL.map(|p| ProjectionId::new(l, e, p)))
+        .collect();
+    RandomLoad { catalog, model, pinned, desc, k2, offsets, warm }
+}
+
+/// What the device is handed as a random step's lookahead.
+enum Ahead {
+    /// The last layer looks ahead at nothing.
+    None,
+    /// The next router's logits, `[rows][EXPERTS]`, which the device ranks.
+    Logits(Vec<f32>),
+    /// Ranked rows of `WIDTH + 1`, `-1` a hole.
+    Ranked(Vec<i32>),
+}
+
+/// One layer step of a random trace: the selection the device is handed, the
+/// lanes the policy model takes, and the device's lookahead.
+struct RandomStep {
+    round: usize,
+    layer: u16,
+    prefill: bool,
+    rows: usize,
+    ids: Vec<i32>,
+    lanes: Vec<Vec<u16>>,
+    ahead: Ahead,
+}
+
+/// A random trace's 30 rounds, drawn from `rng` after its load.
+fn random_steps(rng: &mut Rng) -> Vec<RandomStep> {
+    let mut steps = Vec::new();
+    for round in 0..30 {
+        let prefill = round % 4 == 3;
+        let rows = if prefill { 4 + rng.below(5) as usize } else { 1 + rng.below(3) as usize };
+        // Now and then a forward restarted at a layer: the same layer twice in a row.
+        let mut order = Vec::new();
+        for layer in 0..LAYERS {
+            order.push(layer);
+            if rng.below(8) == 0 {
+                order.push(layer);
+            }
+        }
+        for layer in order {
+            let mut ids = Vec::with_capacity(rows * TOP_K);
+            for _ in 0..rows {
+                let mut row: Vec<u16> = Vec::new();
+                while row.len() < TOP_K {
+                    let e = if rng.below(3) == 0 { rng.below(u64::from(EXPERTS)) } else { rng.below(12) } as u16;
+                    if !row.contains(&e) {
+                        row.push(e);
+                    }
+                }
+                ids.extend(row.iter().map(|&e| i32::from(e)));
+            }
+            let last = layer + 1 == LAYERS;
+            let by_logits = rng.below(2) == 0;
+            // The CPU model's lanes, and what the device is given.
+            let (lanes, ahead) = if last {
+                (Vec::new(), Ahead::None)
+            } else if by_logits {
+                // A few distinct values, so BF16 ties are common.
+                let logits: Vec<f32> = (0..rows * usize::from(EXPERTS))
+                    .map(|_| (rng.below(9) as f32 - 4.0) * 0.375 + (rng.below(3) as f32) * 1e-4)
+                    .collect();
+                let lanes = logits.chunks(usize::from(EXPERTS)).map(|row| rank(row, WIDTH)).collect();
+                (lanes, Ahead::Logits(logits))
+            } else {
+                let stride = WIDTH + 1;
+                let mut raw = vec![-1i32; rows * stride];
+                let mut lanes = Vec::new();
+                for r in 0..rows {
+                    let mut lane = Vec::new();
+                    for j in 0..stride {
+                        if rng.below(6) == 0 {
+                            continue; // a hole
+                        }
+                        let e = rng.below(u64::from(EXPERTS)) as u16;
+                        raw[r * stride + j] = i32::from(e);
+                        lane.push(e);
+                    }
+                    lanes.push(lane);
+                }
+                (lanes, Ahead::Ranked(raw))
+            };
+            steps.push(RandomStep { round, layer, prefill, rows, ids, lanes, ahead });
+        }
+    }
+    steps
+}
+
+/// The policy model's outcome of a random step.
+fn model_step(model: &mut ResidencyModel, s: &RandomStep) -> Result<StepOutcome, StepError> {
+    let selected: Vec<u16> = s.ids.iter().map(|&e| e as u16).collect();
+    let lane_refs: Vec<&[u16]> = s.lanes.iter().map(Vec::as_slice).collect();
+    let step = if s.prefill { LayerStep::prefill(s.layer, &selected) } else { LayerStep::decode(s.layer, &selected) };
+    model.step(&step.lookahead(&lane_refs))
+}
+
+/// The random traces' host side, no GPU: every load's descriptor passes the
+/// leaf's descriptor checks (`ignis_residency_plan_bytes`, which `create`
+/// runs first: the check the rebalancing replay once failed under the GPU
+/// profile, on a class that starts with more LRU slots than projections
+/// outside the pinned hot set) and the K-map checks `create` makes before it
+/// allocates; and the policy model alone, on the same steps, hits pinned keys
+/// and moves extents, from such a class among others, as the device replays
+/// require at their end.
+#[test]
+fn the_random_traces_load_and_replay_on_the_host() {
+    for (pin, rebalance) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (mut pinned_hits, mut transfers, mut spare, mut spare_given) = (0, 0, 0, 0);
+        for seed in 0..SEEDS {
+            let at = format!("seed {seed} (pinned: {pin}, rebalancing: {rebalance})");
+            let mut rng = Rng(1000 + seed);
+            let RandomLoad { mut model, pinned, desc, k2, offsets, warm, .. } = random_load(seed, pin, rebalance, &mut rng);
+            device::plan_bytes(&desc).unwrap_or_else(|e| panic!("{at}: {e}"));
+            // create's checks against the K map, counted as create counts
+            // them before it allocates: a key with no host copy per pinned
+            // slot, and no class allowed more LRU slots than its projections
+            // outside the pinned hot set.
+            let (mut per_class, mut marked) = ([0u32; 8], [0u32; 8]);
+            for (key, (&k, &offset)) in k2.iter().zip(&offsets).enumerate() {
+                let c = (key % 2) * 4 + match k { 4 => 0, 5 => 1, 6 => 2, _ => 3 };
+                per_class[c] += 1;
+                marked[c] += u32::from(offset == device::NO_HOST_COPY);
+            }
+            assert_eq!(marked, desc.pinned, "{at}");
+            let max_slots = desc.rebalance.max_slots;
+            if rebalance {
+                assert_eq!(max_slots, std::array::from_fn::<u32, 8, _>(|c| per_class[c] - marked[c]), "{at}");
+                spare += (0..8).filter(|&c| desc.capacity[c] > max_slots[c]).count();
+            }
+            model.warm_start(&warm);
+            for s in random_steps(&mut rng) {
+                let before = model.capacity();
+                match model_step(&mut model, &s) {
+                    Ok(o) => {
+                        pinned_hits += o.hits.iter().filter(|id| pinned.contains(id)).count();
+                        if let Some(t) = o.transfer {
+                            spare_given += usize::from(before[t.from.index()] > max_slots[t.from.index()]);
+                        }
+                    }
+                    Err(StepError::NoEvictableSlot { .. }) => {}
+                    Err(e) => panic!("{at}: {e}"),
+                }
+            }
+            transfers += model.transfers();
+        }
+        assert_eq!(pinned_hits > 0, pin, "pinned: {pin}, rebalancing: {rebalance}: {pinned_hits} pinned hits");
+        assert_eq!(transfers > 0, rebalance, "pinned: {pin}, rebalancing: {rebalance}: {transfers} extents moved");
+        if rebalance {
+            assert!(spare > 0 && spare_given > 0, "pinned: {pin}: {spare} classes start with spare slots, {spare_given} extents given from one");
+        }
+    }
+}
+
 /// Random traces through the device and the policy model, step for step,
-/// with a pinned hot set when `pin`. The steps run, or `None` on a skip.
-fn replay_random_traces(pin: bool) -> Option<usize> {
+/// with a pinned hot set when `pin`, rebalancing when `rebalance`. The steps
+/// run, or `None` on a skip.
+fn replay_random_traces(pin: bool, rebalance: bool) -> Option<usize> {
     let mut dev = match CudaDevice::create(0) {
         Ok(d) => d,
         Err(e) => {
@@ -471,71 +835,13 @@ fn replay_random_traces(pin: bool) -> Option<usize> {
             return None;
         }
     };
-    const LAYERS: u16 = 3;
-    const EXPERTS: u16 = 32;
-    const WIDTH: usize = 3;
-    // A chunk's own, narrower width: the device must take it from the same rankings.
-    const PREFILL_WIDTH: usize = 2;
-    const MAX_ROWS: usize = 8;
-    let record_bytes = [4096, 8192, 8192, 12288, 4096, 4096, 8192, 8192];
     let ids_buf = dev.allocate((MAX_ROWS * TOP_K * 4) as u64).expect("ids");
     let look_buf = dev.allocate((MAX_ROWS * usize::from(EXPERTS) * 4) as u64).expect("lookahead");
-    let (mut steps_run, mut pinned_hits) = (0, 0);
+    let (mut steps_run, mut pinned_hits, mut transfers) = (0, 0, 0);
 
-    for seed in 0..6u64 {
+    for seed in 0..SEEDS {
         let mut rng = Rng(1000 + seed);
-        let map = (0..usize::from(LAYERS) * usize::from(EXPERTS))
-            .map(|_| (KBits::ALL[rng.below(4) as usize], KBits::ALL[rng.below(4) as usize]))
-            .collect();
-        let catalog = ExpertCatalog::new(LAYERS, EXPERTS, map, record_bytes).expect("catalog");
-        let capacity: [u32; 8] = std::array::from_fn(|_| 6 + rng.below(20) as u32);
-        // Even seeds budget the decode steps, by their rows on two of the three (GitHub #306).
-        let budget = (seed % 2 == 0).then(|| PrefetchBudget {
-            one_row_bytes: 10_000 + rng.below(30_000),
-            per_row_bytes: if seed == 0 { 0 } else { 2_000 + rng.below(10_000) },
-        });
-        let mut model = ResidencyModel::new(
-            catalog.clone(),
-            PolicyConfig { capacity, prefetch_width: WIDTH, prefill_prefetch_width: PREFILL_WIDTH, prefetch_budget: budget },
-        );
-        // The pinned hot set: the routing's favourite experts (it picks ids
-        // under 12 two times in three) whole, and a few projections alone.
-        let mut pinned = Vec::new();
-        if pin {
-            for l in 0..LAYERS {
-                for e in 0..2u16 {
-                    pinned.extend(Projection::ALL.map(|p| ProjectionId::new(l, e, p)));
-                }
-            }
-            for _ in 0..4 {
-                let layer = rng.below(u64::from(LAYERS)) as u16;
-                let expert = 2 + rng.below(u64::from(EXPERTS) - 2) as u16;
-                let id = ProjectionId::new(layer, expert, Projection::ALL[rng.below(2) as usize]);
-                if !pinned.contains(&id) {
-                    pinned.push(id);
-                }
-            }
-        }
-        assert_eq!(model.pin(&pinned), pinned.len(), "seed {seed}");
-        let (k2, offsets, pool_bytes) = device::packed_layout_without(&catalog, |id| pinned.contains(&id));
-        let heaviest = (0..LAYERS).map(|l| catalog.layer_bytes(l)).max().unwrap();
-        let (one_row, per_row) = device::budget_words(budget);
-        let desc = ResidencyDesc {
-            layers: u32::from(LAYERS),
-            experts: u32::from(EXPERTS),
-            capacity,
-            record_bytes,
-            max_tokens: MAX_ROWS as u32,
-            lookahead_width: WIDTH as u32,
-            prefill_lookahead_width: PREFILL_WIDTH as u32,
-            prefetch_budget_one_row_bytes: one_row,
-            prefetch_budget_per_row_bytes: per_row,
-            staging_half_bytes: heaviest,
-            host_pool_bytes: pool_bytes,
-            copy_blocks: 4,
-            report: 1,
-            pinned: model.pinned_counts(),
-        };
+        let RandomLoad { catalog, mut model, pinned, desc, k2, offsets, warm } = random_load(seed, pin, rebalance, &mut rng);
         let mut gpu = match DeviceResidency::new(&desc, &k2, &offsets) {
             Ok(g) => g,
             Err(e) => {
@@ -557,112 +863,458 @@ fn replay_random_traces(pin: bool) -> Option<usize> {
             gpu.admit(&keys, &src, &at).expect("admit the pinned keys");
             gpu.admit_finish().expect("finish the pinned admission");
         }
-        let warm: Vec<ProjectionId> = (0..6u16)
-            .flat_map(|e| (0..LAYERS).map(move |l| (l, e)))
-            .flat_map(|(l, e)| Projection::ALL.map(|p| ProjectionId::new(l, e, p)))
-            .collect();
         assert_eq!(gpu.warm_start(&warm).expect("warm start"), model.warm_start(&warm), "seed {seed}");
         assert_eq!(gpu.slots_in_use().expect("occupancy"), model.occupancy(), "seed {seed}: warm occupancy");
 
-        for round in 0..30 {
-            let prefill = round % 4 == 3;
-            let rows = if prefill { 4 + rng.below(5) as usize } else { 1 + rng.below(3) as usize };
-            // Now and then a forward restarted at a layer: the same layer twice in a row.
-            let mut order = Vec::new();
-            for layer in 0..LAYERS {
-                order.push(layer);
-                if rng.below(8) == 0 {
-                    order.push(layer);
-                }
+        for s in random_steps(&mut rng) {
+            let (layer, rows) = (s.layer, s.rows);
+            dev.copy_h2d(&ids_buf, 0, as_bytes(&s.ids)).expect("ids upload");
+            match &s.ahead {
+                Ahead::None => {}
+                Ahead::Logits(logits) => dev.copy_h2d(&look_buf, 0, as_bytes(logits)).expect("logits upload"),
+                Ahead::Ranked(raw) => dev.copy_h2d(&look_buf, 0, as_bytes(raw)).expect("lookahead upload"),
             }
-            for layer in order {
-                let mut ids = Vec::with_capacity(rows * TOP_K);
-                for _ in 0..rows {
-                    let mut row: Vec<u16> = Vec::new();
-                    while row.len() < TOP_K {
-                        let e = if rng.below(3) == 0 { rng.below(u64::from(EXPERTS)) } else { rng.below(12) } as u16;
-                        if !row.contains(&e) {
-                            row.push(e);
-                        }
-                    }
-                    ids.extend(row.iter().map(|&e| i32::from(e)));
-                }
-                dev.copy_h2d(&ids_buf, 0, as_bytes(&ids)).expect("ids upload");
-                let selected: Vec<u16> = ids.iter().map(|&e| e as u16).collect();
-                let last = layer + 1 == LAYERS;
-                let by_logits = rng.below(2) == 0;
-                // The CPU model's lanes, and what the device is given.
-                let lanes: Vec<Vec<u16>> = if last {
-                    Vec::new()
-                } else if by_logits {
-                    // A few distinct values, so BF16 ties are common.
-                    let logits: Vec<f32> = (0..rows * usize::from(EXPERTS))
-                        .map(|_| (rng.below(9) as f32 - 4.0) * 0.375 + (rng.below(3) as f32) * 1e-4)
-                        .collect();
-                    dev.copy_h2d(&look_buf, 0, as_bytes(&logits)).expect("logits upload");
-                    logits.chunks(usize::from(EXPERTS)).map(|row| rank(row, WIDTH)).collect()
-                } else {
-                    let stride = WIDTH + 1;
-                    let mut raw = vec![-1i32; rows * stride];
-                    let mut lanes = Vec::new();
-                    for r in 0..rows {
-                        let mut lane = Vec::new();
-                        for j in 0..stride {
-                            if rng.below(6) == 0 {
-                                continue; // a hole
-                            }
-                            let e = rng.below(u64::from(EXPERTS)) as u16;
-                            raw[r * stride + j] = i32::from(e);
-                            lane.push(e);
-                        }
-                        lanes.push(lane);
-                    }
-                    dev.copy_h2d(&look_buf, 0, as_bytes(&raw)).expect("lookahead upload");
-                    lanes
-                };
-                dev.synchronize().expect("uploads");
-                let phase = if prefill { Phase::Prefill } else { Phase::Decode };
-                let result = unsafe {
-                    if last {
+            dev.synchronize().expect("uploads");
+            let phase = if s.prefill { Phase::Prefill } else { Phase::Decode };
+            let result = unsafe {
+                match &s.ahead {
+                    Ahead::None => {
                         gpu.step(u32::from(layer), phase, ptr(&ids_buf) as *const i32, rows as u32, std::ptr::null(), std::ptr::null_mut())
-                    } else if by_logits {
-                        gpu.step(
-                            u32::from(layer),
-                            phase,
-                            ptr(&ids_buf) as *const i32,
-                            rows as u32,
-                            ptr(&look_buf) as *const f32,
-                            std::ptr::null_mut(),
-                        )
-                    } else {
-                        gpu.step_ranked(
-                            u32::from(layer),
-                            phase,
-                            ptr(&ids_buf) as *const i32,
-                            rows as u32,
-                            ptr(&look_buf) as *const i32,
-                            rows as u32,
-                            (WIDTH + 1) as u32,
-                            std::ptr::null_mut(),
-                        )
                     }
-                };
-                if let Err(e) = result {
-                    gpu_profile::skip_or_fail(&format!("ignis_residency_step: {e}"));
-                    return None;
+                    Ahead::Logits(_) => gpu.step(
+                        u32::from(layer),
+                        phase,
+                        ptr(&ids_buf) as *const i32,
+                        rows as u32,
+                        ptr(&look_buf) as *const f32,
+                        std::ptr::null_mut(),
+                    ),
+                    Ahead::Ranked(_) => gpu.step_ranked(
+                        u32::from(layer),
+                        phase,
+                        ptr(&ids_buf) as *const i32,
+                        rows as u32,
+                        ptr(&look_buf) as *const i32,
+                        rows as u32,
+                        (WIDTH + 1) as u32,
+                        std::ptr::null_mut(),
+                    ),
                 }
-                let report = gpu.last_report(u32::from(layer)).expect("report");
-                let lane_refs: Vec<&[u16]> = lanes.iter().map(Vec::as_slice).collect();
-                let step = if prefill { LayerStep::prefill(layer, &selected) } else { LayerStep::decode(layer, &selected) };
-                let at = format!("seed {seed} round {round} layer {layer}");
-                pinned_hits += assert_step_equal(&report, model.step(&step.lookahead(&lane_refs)), &pinned, &at);
-                assert_eq!(gpu.slots_in_use().expect("occupancy"), model.occupancy(), "{at}: occupancy");
-                steps_run += 1;
+            };
+            if let Err(e) = result {
+                gpu_profile::skip_or_fail(&format!("ignis_residency_step: {e}"));
+                return None;
             }
+            let report = gpu.last_report(u32::from(layer)).expect("report");
+            let at = format!("seed {seed} round {} layer {layer}", s.round);
+            pinned_hits += assert_step_equal(&report, model_step(&mut model, &s), &pinned, &at);
+            assert_eq!(gpu.slots_in_use().expect("occupancy"), model.occupancy(), "{at}: occupancy");
+            let (capacity, moved) = gpu.capacity().expect("capacity");
+            assert_eq!(capacity, model.capacity(), "{at}: LRU slots per class");
+            assert_eq!(moved, model.transfers(), "{at}: extents moved");
+            steps_run += 1;
         }
         assert_counters_equal(&gpu, &model, &format!("seed {seed}"));
+        transfers += model.transfers();
     }
     // The pinned replay must select its pinned keys, or it says nothing about them.
     assert_eq!(pinned_hits > 0, pin, "{pinned_hits} pinned hits");
+    // A rebalancing replay must move extents, or it says nothing about them.
+    assert_eq!(transfers > 0, rebalance, "{transfers} extents moved");
     Some(steps_run)
+}
+
+// ---------------------------------------------------------------------------
+// A report list past its 4 x experts entries (review of 2026-11-11): a
+// rebalance can evict a whole extent of more slots than a step's report
+// keeps. The report is the tests' (production loads keep none); the leaf
+// counts every eviction and `ignis_residency_last_report` refuses the count
+// by name instead of copying the next list's words as this one's.
+
+const OVERFLOW_LAYERS: u16 = 16;
+const OVERFLOW_EXPERTS: u16 = 4;
+
+/// Experts 0 and 1 at K = 2, 2 and 3 with gate/up at K = 3, every record
+/// 4 KiB: the K = 2 gate/up pool 4 slots, the K = 3 one 34 (two spare) warm
+/// with its 32 projections, down 64 slots for its 64. Extents of 32 slots;
+/// a check every second round, one slot kept: the round that moves the K = 3
+/// pool's 32-slot extent evicts 30 of its projections at once, past the 16
+/// entries a list keeps at four experts.
+fn overflow_load() -> RandomLoad {
+    let map = (0..usize::from(OVERFLOW_LAYERS) * usize::from(OVERFLOW_EXPERTS))
+        .map(|i| if i % 4 < 2 { (KBits::K2, KBits::K2) } else { (KBits::K3, KBits::K2) })
+        .collect();
+    let record_bytes = [4096; 8];
+    let catalog = ExpertCatalog::new(OVERFLOW_LAYERS, OVERFLOW_EXPERTS, map, record_bytes).expect("catalog");
+    let capacity = [4, 0, 34, 0, 64, 0, 0, 0];
+    let mut model = ResidencyModel::new(catalog.clone(), PolicyConfig { capacity, prefetch_width: 0, prefill_prefetch_width: 0, prefetch_budget: None });
+    let settings = Rebalance { period_rounds: 2, extent_bytes: 32 * 4096, ratio_permille: 1000, min_gain_permille: 0, min_slots: 1 };
+    model.set_rebalance(settings).expect("rebalance");
+    let (k2, offsets, pool_bytes) = device::packed_layout(&catalog);
+    let desc = ResidencyDesc {
+        layers: u32::from(OVERFLOW_LAYERS),
+        experts: u32::from(OVERFLOW_EXPERTS),
+        capacity,
+        record_bytes,
+        max_tokens: 1,
+        lookahead_width: 0,
+        prefill_lookahead_width: 0,
+        prefetch_budget_one_row_bytes: NO_BUDGET,
+        prefetch_budget_per_row_bytes: 0,
+        staging_half_bytes: 4096 * 8,
+        host_pool_bytes: pool_bytes,
+        copy_blocks: 4,
+        report: 1,
+        pinned: [0; 8],
+        rebalance: RebalanceDesc::new(Some(settings), &catalog, [0; 8]),
+    };
+    let warm = (0..OVERFLOW_LAYERS).flat_map(|l| [2, 3].map(|e| (l, e))).flat_map(|(l, e)| Projection::ALL.map(|p| ProjectionId::new(l, e, p))).collect();
+    RandomLoad { catalog, model, pinned: Vec::new(), desc, k2, offsets, warm }
+}
+
+/// Three rounds of one lane selecting experts 0 and 1 at every layer, then
+/// the fourth round's step of layer 0: the K = 2 gate/up pool misses its way
+/// through 32 projections in 4 slots, and the fourth round's check moves the
+/// idle K = 3 pool's extent to it.
+fn overflow_steps() -> Vec<RandomStep> {
+    let step = |round: usize, layer: u16| RandomStep {
+        round,
+        layer,
+        prefill: false,
+        rows: 1,
+        ids: (0..TOP_K as i32).map(|i| i % 2).collect(),
+        lanes: Vec::new(),
+        ahead: Ahead::None,
+    };
+    let mut steps: Vec<RandomStep> = (0..3).flat_map(|round| (0..OVERFLOW_LAYERS).map(move |layer| step(round, layer))).collect();
+    steps.push(step(3, 0));
+    steps
+}
+
+/// The overflow's host side, no GPU: the leaf takes the descriptor, and the
+/// policy model's last step, the round-4 check, moves the K = 3 pool's
+/// extent and evicts more projections than a report list keeps.
+#[test]
+fn a_transfer_can_evict_more_than_a_report_list_keeps() {
+    let RandomLoad { mut model, desc, warm, .. } = overflow_load();
+    device::plan_bytes(&desc).expect("the leaf takes the descriptor");
+    assert_eq!(model.warm_start(&warm), 64);
+    let steps = overflow_steps();
+    let (last, before) = steps.split_last().expect("steps");
+    for s in before {
+        assert_eq!(model_step(&mut model, s).expect("step").transfer, None, "round {} layer {}", s.round, s.layer);
+    }
+    let out = model_step(&mut model, last).expect("the check");
+    let t = out.transfer.expect("the round-4 check moves an extent");
+    assert_eq!((t.from.index(), t.to.index(), t.from_slots), (2, 0, 32));
+    assert_eq!(out.evictions.len(), 30, "the K = 3 pool's 32 projections less the 2 slots it keeps");
+    assert!(out.evictions.len() > 4 * usize::from(OVERFLOW_EXPERTS));
+}
+
+/// The overflow on the device: every step before the check equals the
+/// model's, and the check's report, whose eviction list counts 30 entries
+/// for the 16 the leaf keeps, is refused by name.
+#[test]
+#[ignore = "GPU: run under scripts/gpu-profile.ps1"]
+fn a_report_list_past_its_entries_is_refused_by_name() {
+    let mut dev = match CudaDevice::create(0) {
+        Ok(d) => d,
+        Err(e) => {
+            gpu_profile::skip_or_fail(&format!("no CUDA device: {e}"));
+            return;
+        }
+    };
+    let ids_buf = dev.allocate((TOP_K * 4) as u64).expect("ids");
+    let RandomLoad { mut model, desc, k2, offsets, warm, .. } = overflow_load();
+    let mut gpu = match DeviceResidency::new(&desc, &k2, &offsets) {
+        Ok(g) => g,
+        Err(e) => {
+            gpu_profile::skip_or_fail(&format!("ignis_residency_create: {e}"));
+            return;
+        }
+    };
+    assert_eq!(gpu.warm_start(&warm).expect("warm start"), model.warm_start(&warm));
+    let steps = overflow_steps();
+    for (i, s) in steps.iter().enumerate() {
+        dev.copy_h2d(&ids_buf, 0, as_bytes(&s.ids)).expect("ids upload");
+        dev.synchronize().expect("upload");
+        let result = unsafe {
+            gpu.step(u32::from(s.layer), Phase::Decode, ptr(&ids_buf) as *const i32, 1, std::ptr::null(), std::ptr::null_mut())
+        };
+        if let Err(e) = result {
+            gpu_profile::skip_or_fail(&format!("ignis_residency_step: {e}"));
+            return;
+        }
+        let outcome = model_step(&mut model, s);
+        let at = format!("round {} layer {}", s.round, s.layer);
+        if i + 1 < steps.len() {
+            assert_step_equal(&gpu.last_report(u32::from(s.layer)).expect("report"), outcome, &[], &at);
+            continue;
+        }
+        let refused = gpu.last_report(0).expect_err("an eviction list past its 16 entries");
+        assert!(refused.contains("past the 16 (4 x experts) it keeps"), "{refused}");
+        assert_eq!(gpu.capacity().expect("capacity"), (model.capacity(), 1), "{at}: the move itself stands");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rebalancing at production sizes (review of 2026-11-11): the random traces'
+// pools hold 6 to 25 slots a class and a handful of extents, so the leaf's
+// loops that stride by its 1024 threads (the donor's shift, the eviction
+// threshold's search, the extent's pick) never ran past one stride. This
+// load has Flash-Next's 48 layers of 512 experts at its record sizes over
+// 256, classes of thousands of slots, more than 1024 extents of 10 to 40
+// slots, and the shipped rebalancing but for the extent: 16 rounds, a ratio
+// of 3, a floor of 0.1.
+
+const PROD_LAYERS: u16 = 48;
+const PROD_EXPERTS: u16 = 512;
+const PROD_WIDTH: usize = 8;
+const PROD_PREFILL_WIDTH: usize = 4;
+const PROD_PREFILL_ROWS: usize = 32;
+const PROD_ROUNDS: usize = 480;
+/// Flash-Next's record bytes over 256, multiples of 16 as the copies need.
+const PROD_RECORD_BYTES: [u64; 8] = [3232, 4032, 4832, 6432, 1632, 2032, 2432, 3232];
+/// 10 (gate/up at K = 4) to 40 (down at K = 2) slots an extent.
+const PROD_EXTENT_BYTES: u64 = 64 << 10;
+/// `vram.expert_rebalance_min_gain`'s default, in thousandths.
+const PROD_MIN_GAIN_PERMILLE: u32 = 100;
+
+/// The production-shaped load, rebalancing with a floor of
+/// `min_gain_permille`: a K map drawn as the converter spends its bits
+/// (gate/up mostly at K = 2 to 3, at K = 4 on one expert of half the layers;
+/// down 40% at K = 2, 20% at 2.5, 30% at 3, 10% at 4), 55% of every class's
+/// projections in its pool, the prefetch budget over 256 too, three lanes'
+/// class minimum, and a warm start of every layer's 64 lowest experts.
+fn production_load(min_gain_permille: u32) -> RandomLoad {
+    let mut rng = Rng(0x5eed_2026_1111);
+    let map = (0..usize::from(PROD_LAYERS) * usize::from(PROD_EXPERTS))
+        .map(|i| {
+            let (layer, expert) = (i / usize::from(PROD_EXPERTS), i % usize::from(PROD_EXPERTS));
+            let gate_up = match rng.below(10) {
+                _ if expert == 7 && layer < 24 => KBits::K4,
+                0..=3 => KBits::K2,
+                4..=6 => KBits::K2_5,
+                _ => KBits::K3,
+            };
+            (gate_up, KBits::ALL[[0, 0, 0, 0, 1, 1, 2, 2, 2, 3][rng.below(10) as usize]])
+        })
+        .collect();
+    let catalog = ExpertCatalog::new(PROD_LAYERS, PROD_EXPERTS, map, PROD_RECORD_BYTES).expect("catalog");
+    let counts = catalog.class_counts();
+    let capacity: [u32; 8] = std::array::from_fn(|c| (counts[c] * 55 / 100) as u32);
+    let budget = default_prefetch_budget();
+    let budget = PrefetchBudget { one_row_bytes: budget.one_row_bytes / 256, per_row_bytes: budget.per_row_bytes / 256 };
+    let mut model = ResidencyModel::new(
+        catalog.clone(),
+        PolicyConfig { capacity, prefetch_width: PROD_WIDTH, prefill_prefetch_width: PROD_PREFILL_WIDTH, prefetch_budget: Some(budget) },
+    );
+    let settings = Rebalance {
+        period_rounds: 16,
+        extent_bytes: PROD_EXTENT_BYTES,
+        ratio_permille: 3000,
+        min_gain_permille,
+        min_slots: min_slots_per_class(3, TOP_K as u32, PROD_WIDTH as u32),
+    };
+    model.set_rebalance(settings).expect("rebalance");
+    let (k2, offsets, pool_bytes) = device::packed_layout(&catalog);
+    let heaviest = (0..PROD_LAYERS).map(|l| catalog.layer_bytes(l)).max().unwrap();
+    let (one_row, per_row) = device::budget_words(Some(budget));
+    let desc = ResidencyDesc {
+        layers: u32::from(PROD_LAYERS),
+        experts: u32::from(PROD_EXPERTS),
+        capacity,
+        record_bytes: PROD_RECORD_BYTES,
+        max_tokens: PROD_PREFILL_ROWS as u32,
+        lookahead_width: PROD_WIDTH as u32,
+        prefill_lookahead_width: PROD_PREFILL_WIDTH as u32,
+        prefetch_budget_one_row_bytes: one_row,
+        prefetch_budget_per_row_bytes: per_row,
+        staging_half_bytes: heaviest,
+        host_pool_bytes: pool_bytes,
+        copy_blocks: 8,
+        report: 1,
+        pinned: [0; 8],
+        rebalance: RebalanceDesc::new(Some(settings), &catalog, [0; 8]),
+    };
+    let warm: Vec<ProjectionId> = (0..64u16)
+        .flat_map(|e| (0..PROD_LAYERS).map(move |l| (l, e)))
+        .flat_map(|(l, e)| Projection::ALL.map(|p| ProjectionId::new(l, e, p)))
+        .collect();
+    RandomLoad { catalog, model, pinned: Vec::new(), desc, k2, offsets, warm }
+}
+
+/// The production-shaped trace: `PROD_ROUNDS` decode rounds of one to three
+/// lanes through every layer, each lane's ten experts drawn mostly from a
+/// favoured set of the layer's, skewed toward its first ones as routing
+/// leans on its hot experts; the lookahead mostly the next layer's own draw,
+/// ranked rows of `PROD_WIDTH + 1`; every 64th round a 32-token prefill
+/// chunk instead. The first half favours the experts whose gate/up is at
+/// K = 3, the second those at K = 2: that pool then misses, and takes
+/// extents from the pools gone idle.
+fn production_steps(catalog: &ExpertCatalog) -> Vec<RandomStep> {
+    let mut rng = Rng(0x2026_1111_0002);
+    let favoured = |k: KBits| -> Vec<Vec<u16>> {
+        (0..PROD_LAYERS)
+            .map(|l| (0..PROD_EXPERTS).filter(|&e| catalog.class_of(ProjectionId::new(l, e, Projection::GateUp)).k == k).collect())
+            .collect()
+    };
+    let (k3, k2) = (favoured(KBits::K3), favoured(KBits::K2));
+    let mut steps = Vec::new();
+    for round in 0..PROD_ROUNDS {
+        let prefill = round % 64 == 63;
+        let rows = if prefill { PROD_PREFILL_ROWS } else { 1 + rng.below(3) as usize };
+        let lists = if round < PROD_ROUNDS / 2 { &k3 } else { &k2 };
+        let draw = |rng: &mut Rng, layer: usize, row: &mut Vec<u16>, n: usize| {
+            while row.len() < n {
+                let list = &lists[layer];
+                let e = if rng.below(5) == 0 || list.is_empty() {
+                    rng.below(u64::from(PROD_EXPERTS)) as u16
+                } else {
+                    let n = list.len() as u64;
+                    list[(rng.below(n) * rng.below(n) / n) as usize]
+                };
+                if !row.contains(&e) {
+                    row.push(e);
+                }
+            }
+        };
+        let picks: Vec<Vec<Vec<u16>>> = (0..usize::from(PROD_LAYERS))
+            .map(|layer| {
+                (0..rows)
+                    .map(|_| {
+                        let mut row = Vec::new();
+                        draw(&mut rng, layer, &mut row, TOP_K);
+                        row
+                    })
+                    .collect()
+            })
+            .collect();
+        for layer in 0..usize::from(PROD_LAYERS) {
+            let ids: Vec<i32> = picks[layer].iter().flatten().map(|&e| i32::from(e)).collect();
+            let (lanes, ahead) = if layer + 1 == usize::from(PROD_LAYERS) {
+                (Vec::new(), Ahead::None)
+            } else {
+                // Six of the next layer's own experts, the rest drawn as it draws.
+                let lanes: Vec<Vec<u16>> = picks[layer + 1]
+                    .iter()
+                    .map(|next| {
+                        let mut lane: Vec<u16> = next[..6].to_vec();
+                        draw(&mut rng, layer + 1, &mut lane, PROD_WIDTH + 1);
+                        lane
+                    })
+                    .collect();
+                let raw = lanes.iter().flatten().map(|&e| i32::from(e)).collect();
+                (lanes, Ahead::Ranked(raw))
+            };
+            steps.push(RandomStep { round, layer: layer as u16, prefill, rows, ids, lanes, ahead });
+        }
+    }
+    steps
+}
+
+/// The production-shaped trace's host side, no GPU: its descriptor passes
+/// the leaf's checks; it holds classes of more than two strides of slots and
+/// more than one stride of extents; and the policy model alone, on its steps,
+/// moves extents into the K = 2 gate/up pool from more than one donor, each
+/// move evicting the donor's oldest. Its checks all see far more missed bytes
+/// than the floor, so the floor's refusals are held to the device by the
+/// leaf's fixture and the random traces, not here.
+#[test]
+fn the_production_shaped_trace_rebalances_on_the_host() {
+    let RandomLoad { catalog, mut model, desc, warm, .. } = production_load(PROD_MIN_GAIN_PERMILLE);
+    device::plan_bytes(&desc).expect("the leaf takes the descriptor");
+    let per: [u32; 8] = std::array::from_fn(|c| (PROD_EXTENT_BYTES / PROD_RECORD_BYTES[c]) as u32);
+    assert!(per.iter().all(|&p| (10..=40).contains(&p)), "{per:?} slots an extent");
+    let extents: u32 = (0..8).map(|c| desc.capacity[c].div_ceil(per[c].min(desc.capacity[c]).max(1))).sum();
+    assert!(extents > 1024, "{extents} extents: one stride of the leaf's 1024 threads");
+    assert!(desc.capacity.iter().filter(|&&c| c > 2048).count() >= 4, "{:?}: few classes past two strides", desc.capacity);
+    model.warm_start(&warm);
+    let (mut donors, mut into_k2, mut evicting) = (std::collections::BTreeSet::new(), 0, 0);
+    for s in production_steps(&catalog) {
+        let before = model.clone();
+        match model_step(&mut model, &s) {
+            Ok(o) => {
+                if let Some(t) = o.transfer {
+                    donors.insert(t.from.index());
+                    into_k2 += usize::from(t.to.index() == 0);
+                    let gone = o.evictions.iter().filter(|id| catalog.class_of(**id) == t.from).count() as u32;
+                    evicting += usize::from(gone > 0 && before.occupancy()[t.from.index()] > model.capacity()[t.from.index()]);
+                }
+            }
+            Err(StepError::NoEvictableSlot { .. }) => {}
+            Err(e) => panic!("round {} layer {}: {e}", s.round, s.layer),
+        }
+    }
+    assert!(model.transfers() >= 20, "{} extents moved", model.transfers());
+    assert!(into_k2 > 0 && donors.len() >= 2, "{into_k2} extents into the K = 2 gate/up pool, from {donors:?}");
+    assert!(evicting > 0, "no move evicted the donor's oldest");
+}
+
+/// The production-shaped trace through the device and the policy model, step
+/// for step: every outcome, the slots in use and the LRU slots per class
+/// after every step, the extents moved, and the counters at the end.
+#[test]
+#[ignore = "GPU: run under scripts/gpu-profile.ps1"]
+fn the_device_steps_equal_the_policy_model_at_production_sizes() {
+    let mut dev = match CudaDevice::create(0) {
+        Ok(d) => d,
+        Err(e) => {
+            gpu_profile::skip_or_fail(&format!("no CUDA device: {e}"));
+            return;
+        }
+    };
+    let ids_buf = dev.allocate((PROD_PREFILL_ROWS * TOP_K * 4) as u64).expect("ids");
+    let look_buf = dev.allocate((PROD_PREFILL_ROWS * (PROD_WIDTH + 1) * 4) as u64).expect("lookahead");
+    let RandomLoad { catalog, mut model, desc, k2, offsets, warm, .. } = production_load(PROD_MIN_GAIN_PERMILLE);
+    let mut gpu = match DeviceResidency::new(&desc, &k2, &offsets) {
+        Ok(g) => g,
+        Err(e) => {
+            gpu_profile::skip_or_fail(&format!("ignis_residency_create: {e}"));
+            return;
+        }
+    };
+    for (i, b) in gpu.host_pool_mut().expect("host pool").iter_mut().enumerate() {
+        *b = (i * 7 + 3) as u8;
+    }
+    assert_eq!(gpu.warm_start(&warm).expect("warm start"), model.warm_start(&warm));
+    let steps = production_steps(&catalog);
+    for s in &steps {
+        dev.copy_h2d(&ids_buf, 0, as_bytes(&s.ids)).expect("ids upload");
+        if let Ahead::Ranked(raw) = &s.ahead {
+            dev.copy_h2d(&look_buf, 0, as_bytes(raw)).expect("lookahead upload");
+        }
+        dev.synchronize().expect("uploads");
+        let phase = if s.prefill { Phase::Prefill } else { Phase::Decode };
+        let ids = ptr(&ids_buf) as *const i32;
+        let result = unsafe {
+            match &s.ahead {
+                Ahead::Ranked(_) => gpu.step_ranked(
+                    u32::from(s.layer),
+                    phase,
+                    ids,
+                    s.rows as u32,
+                    ptr(&look_buf) as *const i32,
+                    s.rows as u32,
+                    (PROD_WIDTH + 1) as u32,
+                    std::ptr::null_mut(),
+                ),
+                _ => gpu.step(u32::from(s.layer), phase, ids, s.rows as u32, std::ptr::null(), std::ptr::null_mut()),
+            }
+        };
+        if let Err(e) = result {
+            gpu_profile::skip_or_fail(&format!("ignis_residency_step: {e}"));
+            return;
+        }
+        let at = format!("round {} layer {}", s.round, s.layer);
+        let report = gpu.last_report(u32::from(s.layer)).expect("report");
+        assert_step_equal(&report, model_step(&mut model, s), &[], &at);
+        assert_eq!(gpu.slots_in_use().expect("occupancy"), model.occupancy(), "{at}: occupancy");
+        let (capacity, moved) = gpu.capacity().expect("capacity");
+        assert_eq!(capacity, model.capacity(), "{at}: LRU slots per class");
+        assert_eq!(moved, model.transfers(), "{at}: extents moved");
+    }
+    assert_counters_equal(&gpu, &model, "the production-shaped trace");
+    assert!(model.transfers() >= 20, "{} extents moved", model.transfers());
+    println!("{} production-shaped steps, {} extents moved, equal on the device and in the policy model", steps.len(), model.transfers());
 }

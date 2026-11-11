@@ -68,6 +68,19 @@
 //!   evictions, which must equal [`StepOutcome`]'s.
 //! - **Counts:** the resolve kernel keeps [`ResidencyCounters`]' counts in a
 //!   small device block the telemetry interval reads off the critical path.
+//! - **Rebalancing** ([`ResidencyModel::set_rebalance`], the descriptor's
+//!   `rebalance`): each class's LRU slots are cut into extents, each with its
+//!   device address and its class; a slot's address is its extent's plus its
+//!   offset there. The demand resolve of a decode step of layer 0 runs the
+//!   round's rebalance before it classifies; moving an extent evicts the
+//!   donor's oldest projections, queues the rest of the extent's as
+//!   relocation copies into the donor's free slots (a VRAM-to-VRAM copy the
+//!   step launches before its demand copy, timed into the decode stall),
+//!   shifts the donor's later slots down and appends the extent's new slots
+//!   to the recipient's. With it off the pools, the launches and every
+//!   outcome are the fixed split's; the tables differ only in how a pinned
+//!   key's slot is marked (a bit, not an index past its class's LRU slots)
+//!   and in the per-class capacity the device state now holds.
 
 pub mod class;
 pub mod counters;
@@ -90,6 +103,6 @@ pub use plan::{
     residency_table_bytes, staging_ring_bytes_for, warm_start_order, VISION_WAYS_OUT,
 };
 pub use policy::{
-    Admission, DEFAULT_PREFETCH_WIDTH, LayerStep, Phase, PolicyConfig, PrefetchBudget, ResidencyModel,
-    StepError, StepOutcome,
+    Admission, DEFAULT_PREFETCH_WIDTH, ExpertRebalance, LayerStep, Phase, PolicyConfig, PrefetchBudget, Rebalance,
+    ResidencyModel, StepError, StepOutcome, Transfer,
 };
