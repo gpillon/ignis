@@ -8,18 +8,23 @@
 //   - the launches: the routed step captures one kernel fewer (logits, resolve, copy).
 // Steps of one, two and three tokens over two layers whose pools are small enough to evict, a
 // token whose logits all tie (the lower ids win) and one whose input is NaN (ids 0..9, NaN
-// weights). Same no-SKIP_RETURN_CODE rule as every GPU test here (ADR 0006).
+// weights). Both selections run in programmatic dependents of the logits launch and read the
+// logits after griddepcontrol.wait: before every step both logits buffers hold stale logits whose
+// top ten are experts 502..511, and each route's ids must be the host's selection from the
+// logits the step wrote. Same no-SKIP_RETURN_CODE rule as every GPU test here (ADR 0006).
 
 #include "ignis_moe.h"
 #include "ignis_residency.h"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <set>
 #include <string>
 #include <vector>
@@ -91,6 +96,26 @@ struct Outcome {
   std::vector<std::set<uint32_t>> lists;
   std::vector<std::pair<bool, uint32_t>> table;  // resident, K, every key of both layers
 };
+
+// The router's selection of token t on the host (moe_router_select.cuh): the top ten of its
+// logits rounded to BF16, NaN as -inf and -0 as +0, by value descending, then the lower id.
+std::vector<int32_t> host_select(const std::vector<uint32_t> &logits, uint32_t t) {
+  std::vector<std::pair<float, int32_t>> keyed(kExperts);
+  for (uint32_t e = 0; e < kExperts; ++e) {
+    float v;
+    std::memcpy(&v, &logits[static_cast<std::size_t>(t) * kExperts + e], 4);
+    if (std::isnan(v)) v = -std::numeric_limits<float>::infinity();
+    const uint32_t b = static_cast<uint32_t>(bf16_bits(v == 0.0F ? 0.0F : v)) << 16;
+    std::memcpy(&v, &b, 4);
+    keyed[e] = {v, static_cast<int32_t>(e)};
+  }
+  std::partial_sort(keyed.begin(), keyed.begin() + kTopK, keyed.end(), [](const auto &a, const auto &b) {
+    return a.first != b.first ? a.first > b.first : a.second < b.second;
+  });
+  std::vector<int32_t> ids(kTopK);
+  for (uint32_t k = 0; k < kTopK; ++k) ids[k] = keyed[k].second;
+  return ids;
+}
 
 }  // namespace
 
@@ -172,6 +197,10 @@ int main() {
                         {0, 3, 0}, {1, 1, 2}, {0, 3, 0}, {1, 3, 0}, {0, 1, 0}, {1, 2, 0}};
   uint32_t seed = 11;
   int n = 0;
+  // Stale logits, far above any the router writes here: a selection read before the logits
+  // launch is done would name experts 502..511.
+  std::vector<float> stale(static_cast<std::size_t>(kMaxTokens) * kExperts);
+  for (std::size_t i = 0; i < stale.size(); ++i) stale[i] = 100.0F + static_cast<float>(i % kExperts);
   for (const Step &s : steps) {
     const std::string at = "step " + std::to_string(n++) + " (layer " + std::to_string(s.layer) + ", " +
                            std::to_string(s.tokens) + " token(s))";
@@ -182,6 +211,7 @@ int main() {
     for (int i = 0; i < 2; ++i) {
       CUDA_OK(cudaMemsetAsync(d_ids[i], 0xFF, kMaxTokens * kTopK * 4, stream));
       CUDA_OK(cudaMemsetAsync(d_weights[i], 0xFF, kMaxTokens * kTopK * 4, stream));
+      CUDA_OK(cudaMemcpyAsync(d_logits[i], stale.data(), stale.size() * 4, cudaMemcpyHostToDevice, stream));
       if (step(i, s.layer, s.tokens, stream) != 0) {
         std::fprintf(stderr, "%s: %s / %s\n", at.c_str(), ignis_moe_last_error(), ignis_residency_last_error());
         return 1;
@@ -191,6 +221,15 @@ int main() {
     const Outcome a = outcome(0, s.layer, s.tokens), b = outcome(1, s.layer, s.tokens);
     check(b.logits == a.logits, at + ": the logits are the router's");
     check(b.ids == a.ids, at + ": the ids are the router's");
+    for (uint32_t t = 0; t < s.tokens; ++t) {
+      for (int i = 0; i < 2; ++i) {
+        const Outcome &o = i == 0 ? a : b;
+        const std::vector<int32_t> want = host_select(o.logits, t);
+        check(std::equal(want.begin(), want.end(), o.ids.begin() + static_cast<std::ptrdiff_t>(t) * kTopK),
+              at + ", token " + std::to_string(t) + ": the " + (i == 0 ? "router's" : "routed step's") +
+                  " ids are the host's selection from the logits this step wrote");
+      }
+    }
     check(b.weights == a.weights, at + ": the weights are the router's, bit for bit");
     if (s.kind == 1) {
       bool lowest = true;
