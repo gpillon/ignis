@@ -75,7 +75,7 @@ pub(crate) mod ffi {
 
     /// 1:1 with `struct ignis_decode_options`, kept beside the kernel-free
     /// mirrors so its layout pin runs in the CPU suite.
-    pub use crate::step_abi::{IgnisDecodeOptions, IgnisNgramRowsSource, IgnisRoundHostTimes};
+    pub use crate::step_abi::{IgnisDecodeOptions, IgnisNgramRowsSource, IgnisRoundHostTimes, IgnisVerifyRoundTimes};
 
     /// 1:1 with `struct ignis_prefill_options` and the opaque
     /// `struct ignis_media_embedding` it points at, kept beside the
@@ -183,6 +183,18 @@ pub(crate) mod ffi {
             out_token_ids: *mut i32,
             options: *const IgnisDecodeOptions,
             rows: *const IgnisNgramRowsSource,
+        ) -> i32;
+
+        pub fn ignis_program_verify_deferred(
+            model: *mut IgnisModel,
+            pool: *mut IgnisSeqPool,
+            sequences: *const *mut IgnisSeq,
+            batch_size: u64,
+            sampling: *const IgnisSamplingParams,
+            out_token_ids: *mut i32,
+            options: *const IgnisDecodeOptions,
+            rows: *const IgnisNgramRowsSource,
+            times: *mut IgnisVerifyRoundTimes,
         ) -> i32;
 
         pub fn ignis_program_stats(
@@ -1486,7 +1498,7 @@ pub fn decode_program_verify_runs(
     lanes: &[VerifyLane<'_>],
     window: u32,
 ) -> Result<Vec<LaneVerifyRun>, String> {
-    verify_round(model, pool, sequences, lanes, window, std::ptr::null(), std::ptr::null_mut(), std::ptr::null())
+    verify_round(model, pool, sequences, lanes, window, VerifyRows::Staged(std::ptr::null()), std::ptr::null_mut(), std::ptr::null())
 }
 
 /// [`decode_program_verify_runs`], **teacher-forced** (GitHub #267): the
@@ -1529,7 +1541,7 @@ pub fn decode_program_verify_forced(
         ));
     }
     let flat: Vec<i32> = forced.iter().flat_map(|run| run.iter().copied()).collect();
-    verify_round(model, pool, sequences, lanes, window, std::ptr::null(), std::ptr::null_mut(), flat.as_ptr())
+    verify_round(model, pool, sequences, lanes, window, VerifyRows::Staged(std::ptr::null()), std::ptr::null_mut(), flat.as_ptr())
 }
 
 /// GitHub #307 (spec flash-next/07): one Flash-Next verify round at the
@@ -1563,7 +1575,71 @@ pub fn decode_flash_next_verify(
     }
     let out_logits =
         out_logits_ptr(out_logits, sequences.len() * columns, flash_next_vocab(), "decode_flash_next_verify")?;
-    verify_round(model, pool, sequences, lanes, window, ngram_rows.as_ptr(), out_logits, std::ptr::null())
+    verify_round(model, pool, sequences, lanes, window, VerifyRows::Staged(ngram_rows.as_ptr()), out_logits, std::ptr::null())
+}
+
+/// [`decode_flash_next_verify`] whose every column's n-gram rows `fill`
+/// writes when the leaf asks (`ignis_program_verify_deferred`): after the
+/// pass's launch on a load whose verify graphs hold the n-gram gate, the
+/// device waiting for them at most `wait`; before the round's staging
+/// otherwise. The round times its own host segments into `times`
+/// (`ignis_verify_round_times`). A fill that fails fails the round, with
+/// its error first.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_flash_next_verify_deferred(
+    model: &Model,
+    pool: &SeqPool,
+    sequences: &mut [&mut Seq<'_>],
+    lanes: &[VerifyLane<'_>],
+    window: u32,
+    fill: &mut dyn FnMut(&mut [u8]) -> Result<(), String>,
+    wait: std::time::Duration,
+    times: &mut crate::round_timing::LeafVerifyTimes,
+) -> Result<Vec<LaneVerifyRun>, String> {
+    let mut state = crate::step_abi::RowsFill::new(fill);
+    let source = state.source((wait.as_nanos() as u64).max(1));
+    let mut raw = ffi::IgnisVerifyRoundTimes::sized();
+    let runs = verify_round(
+        model,
+        pool,
+        sequences,
+        lanes,
+        window,
+        VerifyRows::Deferred(&source, &mut raw),
+        std::ptr::null_mut(),
+        std::ptr::null(),
+    );
+    if let Err(error) = runs {
+        return Err(match state.error.take() {
+            Some(rows) => format!("the n-gram rows: {rows}; {error}"),
+            None => error,
+        });
+    }
+    *times = crate::round_timing::LeafVerifyTimes {
+        prepare_nanos: raw.prepare_nanos,
+        staging_nanos: raw.staging_nanos,
+        launch_nanos: raw.launch_nanos,
+        wait_nanos: raw.wait_nanos,
+        cut_nanos: raw.cut_nanos,
+        commit_launch_nanos: raw.commit_launch_nanos,
+        commit_wait_nanos: raw.commit_wait_nanos,
+        commit_nanos: raw.commit_nanos,
+        device_pass_nanos: raw.device_pass_nanos,
+        device_cut_nanos: raw.device_cut_nanos,
+        device_commit_nanos: raw.device_commit_nanos,
+        device_gap_nanos: raw.device_gap_nanos,
+        replayed: raw.replayed == 1,
+        rows_after_launch: raw.rows_after_launch == 1,
+    };
+    runs
+}
+
+/// Where a verify round's n-gram rows come from: the caller's, staged
+/// (null on the 27B), or a source the leaf calls, with the round's times
+/// ([`decode_flash_next_verify_deferred`]).
+enum VerifyRows<'a> {
+    Staged(*const u8),
+    Deferred(&'a ffi::IgnisNgramRowsSource, &'a mut ffi::IgnisVerifyRoundTimes),
 }
 
 fn verify_round(
@@ -1572,10 +1648,14 @@ fn verify_round(
     sequences: &mut [&mut Seq<'_>],
     lanes: &[VerifyLane<'_>],
     window: u32,
-    ngram_rows: *const u8,
+    rows: VerifyRows<'_>,
     out_logits: *mut u16,
     forced_tokens: *const i32,
 ) -> Result<Vec<LaneVerifyRun>, String> {
+    let (ngram_rows, deferred) = match rows {
+        VerifyRows::Staged(rows) => (rows, None),
+        VerifyRows::Deferred(source, times) => (std::ptr::null(), Some((source, times))),
+    };
     if lanes.len() != sequences.len() {
         return Err(format!(
             "decode_program_verify: {} lanes for {} sequences",
@@ -1646,15 +1726,28 @@ fn verify_round(
         out_host_times: std::ptr::null_mut(),
     };
     let rc = unsafe {
-        ffi::ignis_program_decode(
-            model.handle(),
-            pool.handle(),
-            handles.as_mut_ptr(),
-            handles.len() as u64,
-            params.as_ptr(),
-            tokens.as_mut_ptr(),
-            &options,
-        )
+        match deferred {
+            None => ffi::ignis_program_decode(
+                model.handle(),
+                pool.handle(),
+                handles.as_mut_ptr(),
+                handles.len() as u64,
+                params.as_ptr(),
+                tokens.as_mut_ptr(),
+                &options,
+            ),
+            Some((source, times)) => ffi::ignis_program_verify_deferred(
+                model.handle(),
+                pool.handle(),
+                handles.as_mut_ptr(),
+                handles.len() as u64,
+                params.as_ptr(),
+                tokens.as_mut_ptr(),
+                &options,
+                source,
+                times,
+            ),
+        }
     };
     if rc != 0 {
         return Err(last_error());

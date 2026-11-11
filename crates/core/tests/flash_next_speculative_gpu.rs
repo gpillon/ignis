@@ -496,6 +496,61 @@ fn the_heads_drafts_never_read_a_rejected_column() {
     }
 }
 
+/// The n-gram gate and the mapped hand-backs on the verify round
+/// (kernel/src/flash_next/ngram_gate.h, on by default): every column's rows
+/// the host gathers after the pass's launch -- 3 ms late, so the pass waits
+/// for them on the device -- verify as rows staged before the launch do, bit
+/// for bit, with the MTP head drafting: the text, each round's extents and
+/// commits, the head's drafts, on one lane and on three. A gather that fails
+/// after the launch fails its round loudly, naming the rows, never verifying
+/// on stale ones, and the load serves on.
+#[test]
+#[ignore = "GPU profile only: the real Flash-Next artifact and its MTP companion"]
+fn rows_gathered_after_the_pass_launch_verify_as_staged_rows_and_a_failed_gather_fails_its_round() {
+    let Some(g1) = g1_prompts() else { return };
+    let Some(engine) = engine_with(KvFormat::HqE8_2b, SpeculativeBackend::Mtp) else { return };
+    assert_eq!(
+        engine.verify_graphs_ready(),
+        Ok(every_width_verifies()),
+        "a verify graph did not capture: {:?}",
+        engine.graph_error()
+    );
+    let gate_on = std::env::var("IGNIS_FN_NGRAM_GATE").map_or(true, |v| v != "0");
+    let late = std::time::Duration::from_millis(3);
+    let mut one_lane = Vec::new();
+    for (prompts, what) in [(g1[..1].to_vec(), "one lane"), (g1[..3].to_vec(), "three lanes")] {
+        let staged = engine.generate_speculative(&prompts, TOKENS, None).unwrap_or_else(|e| panic!("{what}: staged: {e}"));
+        let (tokens, rounds, drafts) = (staged.tokens.clone(), staged.rounds.clone(), staged.head_drafts.clone());
+        // Its lanes' slots back before the next run takes as many: the pool holds the load's three.
+        drop(staged);
+        let (deferred, times) = engine
+            .generate_speculative_deferred(&prompts, TOKENS, late, None)
+            .unwrap_or_else(|e| panic!("{what}: deferred: {e}"));
+        assert_eq!(deferred.tokens, tokens, "{what}: rows after the pass's launch against rows staged");
+        assert_eq!(deferred.rounds, rounds, "{what}: the rounds' extents and commits");
+        assert_eq!(deferred.head_drafts, drafts, "{what}: the head's drafts");
+        assert!(!times.is_empty() && times.iter().all(|t| t.replayed), "{what}: a verify round ran eagerly: {times:?}");
+        if gate_on {
+            assert!(times.iter().all(|t| t.rows_after_launch), "{what}: rows gathered before a pass's launch: {times:?}");
+        }
+        drop(deferred);
+        if prompts.len() == 1 {
+            one_lane = tokens;
+        }
+    }
+
+    let err = match engine.generate_speculative_deferred(&g1[..1], TOKENS, late, Some(3)) {
+        Ok(_) => panic!("a verify round with no rows must fail"),
+        Err(e) => e,
+    };
+    assert!(err.contains("round 3 has no rows"), "{err}");
+    // The load serves on: a fresh sequence verifies as staged rows do.
+    let (again, _) = engine
+        .generate_speculative_deferred(&g1[..1], TOKENS, late, None)
+        .unwrap_or_else(|e| panic!("after the failure: {e}"));
+    assert_eq!(again.tokens, one_lane, "after a failed round, a fresh lane verifies as staged rows do");
+}
+
 /// A load of eight decode lanes with the MTP head at a verify budget of
 /// `rows`, or None with a skip.
 fn budget_engine(kv_format: KvFormat, rows: u32) -> Option<FlashNextEngine> {

@@ -10,7 +10,10 @@
 //   timeout   rows later than the bound leave zero rows and a refusal naming the wait;
 //   stale     a `ready` that holds the previous round's ticket never lets this round's gate pass;
 //   recovery  a round after each of them passes again with its own rows;
-//   switches  both are on unless switched off.
+//   switches  both are on unless switched off;
+//   verify    a verify round's pass graph gates every column's rows on a block of the widest
+//             call's and hands back its accept, its commit graph the next drafts, each under its
+//             own word.
 //
 // ADR 0006 / docs/agents/testing.md: no SKIP_RETURN_CODE; a missing GPU fails.
 
@@ -219,6 +222,116 @@ int main() {
 
   CUDA_OK(cudaGraphExecDestroy(exec));
   CUDA_OK(cudaGraphDestroy(graph));
+
+  // verify: a verify round's two graphs on a block of the widest call's rows. The pass's gate over
+  // every column's rows delivered while it waits, then its accept (the licensed tokens, the accepted
+  // counts) under its own word; the commit's drafts under `drawn`. Each comes back through mapped
+  // memory, the round's own; an accept never stands for the drafts, nor the reverse.
+  {
+    using ignis::flash_next::kGateMaxRows;
+    constexpr uint32_t kRows = kGateMaxRows;
+    constexpr uint32_t kVerifyLanes = 8;
+    constexpr uint32_t kDrafts = 24;
+    const std::size_t bytes = kRows * kLaneBytes;
+    NgramGate wide;
+    check(wide.prepare(kRows, kLaneBytes, &error) == 0, "verify: a block of the widest call's rows: " + error);
+    NgramGate too_wide;
+    check(too_wide.prepare(kRows + 1, kLaneBytes, &error) != 0, "verify: a block past the widest call is refused");
+    unsigned char *vrows = nullptr;
+    unsigned char *vseen = nullptr;
+    int32_t *licensed = nullptr;
+    int32_t *accepted = nullptr;
+    int32_t *drafts = nullptr;
+    CUDA_OK(cudaMalloc(&vrows, bytes));
+    CUDA_OK(cudaMalloc(&vseen, bytes));
+    CUDA_OK(cudaMalloc(&licensed, kRows * sizeof(int32_t)));
+    CUDA_OK(cudaMalloc(&accepted, kVerifyLanes * sizeof(int32_t)));
+    CUDA_OK(cudaMalloc(&drafts, kDrafts * sizeof(int32_t)));
+    check(wide.publish_accept(licensed, kRows, accepted, kVerifyLanes, stream) == 0 &&
+              wide.publish_drafts(drafts, kDrafts, stream) == 0,
+          "verify: unarmed hand-backs are no-ops");
+
+    cudaGraph_t pass_graph = nullptr, commit_graph = nullptr;
+    cudaGraphExec_t pass = nullptr, commit = nullptr;
+    CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    wide.arm(true, true);
+    check(wide.wait(vrows, kRows, stream) == 0, std::string("verify: the pass's gate: ") + ignis::flash_next::ngram_gate_error());
+    consume<<<1, 256, 0, stream>>>(vrows, vseen, static_cast<uint32_t>(bytes));
+    check(wide.publish_accept(licensed, kRows + 1, accepted, kVerifyLanes, stream) != 0,
+          "verify: an accept past the block's licensed tokens is refused");
+    check(wide.publish_accept(licensed, kRows, accepted, kVerifyLanes, stream) == 0,
+          std::string("verify: the pass's accept: ") + ignis::flash_next::ngram_gate_error());
+    wide.disarm();
+    CUDA_OK(cudaStreamEndCapture(stream, &pass_graph));
+    CUDA_OK(cudaGraphInstantiate(&pass, pass_graph, 0));
+    CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    wide.arm(false, true);
+    check(wide.publish_drafts(drafts, kRows + 1, stream) != 0, "verify: drafts past the block's are refused");
+    check(wide.publish_drafts(drafts, kDrafts, stream) == 0,
+          std::string("verify: the commit's drafts: ") + ignis::flash_next::ngram_gate_error());
+    wide.disarm();
+    CUDA_OK(cudaStreamEndCapture(stream, &commit_graph));
+    CUDA_OK(cudaGraphInstantiate(&commit, commit_graph, 0));
+    wide.set_verify_captured(true, true);
+    check(wide.verify_gated() && wide.verify_publishes() && !wide.gated() && !wide.publishes(),
+          "verify: the verify graphs hold both, the decode graphs neither");
+
+    for (uint32_t round = 1; round <= 3; ++round) {
+      const std::string at = "verify round " + std::to_string(round);
+      std::vector<int32_t> host_licensed(kRows), host_accepted(kVerifyLanes), host_drafts(kDrafts);
+      for (uint32_t i = 0; i < kRows; ++i) host_licensed[i] = static_cast<int32_t>(100'000 * round + i);
+      for (uint32_t i = 0; i < kVerifyLanes; ++i) host_accepted[i] = static_cast<int32_t>((round + i) % 3);
+      for (uint32_t i = 0; i < kDrafts; ++i) host_drafts[i] = static_cast<int32_t>(200'000 * round + i);
+      std::vector<unsigned char> host_rows(bytes);
+      for (std::size_t i = 0; i < bytes; ++i) host_rows[i] = static_cast<unsigned char>((i * 17 + round * 29) % 253);
+      CUDA_OK(cudaMemcpyAsync(licensed, host_licensed.data(), kRows * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+      CUDA_OK(cudaMemcpyAsync(accepted, host_accepted.data(), kVerifyLanes * sizeof(int32_t), cudaMemcpyHostToDevice,
+                              stream));
+      CUDA_OK(cudaMemcpyAsync(drafts, host_drafts.data(), kDrafts * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+      CUDA_OK(cudaMemsetAsync(vseen, 0xAB, bytes, stream));
+      const uint64_t ticket = wide.begin(kSecond);
+      CUDA_OK(cudaGraphLaunch(pass, stream));
+      (void)cudaStreamQuery(stream);
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      std::memcpy(wide.rows(), host_rows.data(), bytes);
+      wide.deliver(ticket);
+      std::string why;
+      check(wide.await_accepted(ticket, stream, &why) == 0, at + ": the pass's accept came back: " + why);
+      check(std::vector<int32_t>(wide.licensed(), wide.licensed() + kRows) == host_licensed,
+            at + ": the licensed tokens are the round's");
+      check(std::vector<int32_t>(wide.accepted(), wide.accepted() + kVerifyLanes) == host_accepted,
+            at + ": the accepted counts are the round's");
+      check(wide.refusal(ticket).empty(), at + ": the gate passed: " + wide.refusal(ticket));
+      CUDA_OK(cudaGraphLaunch(commit, stream));
+      (void)cudaStreamQuery(stream);
+      check(wide.await_drawn(ticket, stream, &why) == 0, at + ": the commit's drafts came back: " + why);
+      check(std::vector<int32_t>(wide.drafts(), wide.drafts() + kDrafts) == host_drafts, at + ": the drafts are the round's");
+      CUDA_OK(cudaStreamSynchronize(stream));
+      std::vector<unsigned char> got(bytes);
+      CUDA_OK(cudaMemcpy(got.data(), vseen, bytes, cudaMemcpyDeviceToHost));
+      check(got == host_rows, at + ": the pass read every column's delivered rows");
+    }
+    // A pass that publishes no accept (a commit alone here) is never taken for one: the wait sees
+    // the stream drain without its ticket and fails.
+    {
+      const uint64_t ticket = wide.begin(kSecond);
+      CUDA_OK(cudaGraphLaunch(commit, stream));
+      std::string why;
+      check(wide.await_accepted(ticket, stream, &why) != 0 && why.find("accept") != std::string::npos,
+            "verify: a graph that hands back no accept fails the accept's wait: " + why);
+      CUDA_OK(cudaStreamSynchronize(stream));
+    }
+    CUDA_OK(cudaGraphExecDestroy(pass));
+    CUDA_OK(cudaGraphExecDestroy(commit));
+    CUDA_OK(cudaGraphDestroy(pass_graph));
+    CUDA_OK(cudaGraphDestroy(commit_graph));
+    CUDA_OK(cudaFree(drafts));
+    CUDA_OK(cudaFree(accepted));
+    CUDA_OK(cudaFree(licensed));
+    CUDA_OK(cudaFree(vseen));
+    CUDA_OK(cudaFree(vrows));
+  }
+
   CUDA_OK(cudaFree(ids));
   CUDA_OK(cudaFree(seen));
   CUDA_OK(cudaFree(rows));

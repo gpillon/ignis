@@ -26,7 +26,9 @@ use ignis_core::scheduler::{DiskOp, DiskSource};
 use ignis_core::flash_next_counters::{FlashNextCounterSource, FlashNextCounters};
 use ignis_core::ngram_table::NgramCounters;
 use ignis_core::residency::{KClass, LendingCounters, Phase, ResidencyCounters};
-use ignis_core::round_timing::{RoundPhase, RoundTimesReading, SeriesReading, ROUND_BOUNDS_NANOS, ROUND_BUCKETS};
+use ignis_core::round_timing::{
+    DeviceSpan, KindReading, RoundKind, RoundPhase, RoundTimesReading, SeriesReading, ROUND_BOUNDS_NANOS, ROUND_BUCKETS,
+};
 use ignis_core::{RetainedSkip, SubmitError};
 
 /// What one load reserved, and the shapes the reservations bound (GitHub
@@ -763,12 +765,41 @@ struct FlashNextSeries {
     ngram_file_rows: AtomicU64,
     ngram_reads: AtomicU64,
     ngram_read_bytes: AtomicU64,
-    /// The plain decode rounds' host phases, per [`RoundPhase::ALL`], the
-    /// graph's span and gap on the device, and the lanes they served.
-    round_host: [RoundSeries; RoundPhase::COUNT],
-    round_graph: RoundSeries,
-    round_gap: RoundSeries,
-    round_lanes: AtomicU64,
+    /// The decode rounds' timings, per [`RoundKind::ALL`].
+    round: [KindSeries; RoundKind::COUNT],
+}
+
+/// One kind of decode round's timings as fixed atomics: its host phases,
+/// per [`RoundPhase::ALL`], its device spans, per [`DeviceSpan::ALL`], and
+/// the lanes and tokens its timed rounds served.
+#[derive(Debug, Default)]
+struct KindSeries {
+    host: [RoundSeries; RoundPhase::COUNT],
+    device: [RoundSeries; DeviceSpan::COUNT],
+    lanes: AtomicU64,
+    tokens: AtomicU64,
+}
+
+impl KindSeries {
+    fn store(&self, reading: &KindReading) {
+        for (series, reading) in self.host.iter().zip(&reading.host) {
+            series.store(reading);
+        }
+        for (series, reading) in self.device.iter().zip(&reading.device) {
+            series.store(reading);
+        }
+        self.lanes.store(reading.lanes, Ordering::Relaxed);
+        self.tokens.store(reading.tokens, Ordering::Relaxed);
+    }
+
+    fn load(&self) -> KindReading {
+        KindReading {
+            host: self.host.each_ref().map(RoundSeries::load),
+            device: self.device.each_ref().map(RoundSeries::load),
+            lanes: self.lanes.load(Ordering::Relaxed),
+            tokens: self.tokens.load(Ordering::Relaxed),
+        }
+    }
 }
 
 /// One round histogram as fixed atomics: its buckets (not cumulative) and
@@ -825,12 +856,9 @@ impl FlashNextSeries {
         store(&self.ngram_file_rows, n.file_rows);
         store(&self.ngram_reads, n.reads);
         store(&self.ngram_read_bytes, n.read_bytes);
-        for (series, reading) in self.round_host.iter().zip(&reading.round.host) {
+        for (series, reading) in self.round.iter().zip(&reading.round.kinds) {
             series.store(reading);
         }
-        self.round_graph.store(&reading.round.graph);
-        self.round_gap.store(&reading.round.gap);
-        store(&self.round_lanes, reading.round.lanes);
     }
 
     fn load(&self) -> FlashNextCounters {
@@ -863,12 +891,7 @@ impl FlashNextSeries {
                 reads: load(&self.ngram_reads),
                 read_bytes: load(&self.ngram_read_bytes),
             },
-            round: RoundTimesReading {
-                host: self.round_host.each_ref().map(RoundSeries::load),
-                graph: self.round_graph.load(),
-                gap: self.round_gap.load(),
-                lanes: load(&self.round_lanes),
-            },
+            round: RoundTimesReading { kinds: self.round.each_ref().map(KindSeries::load) },
         }
     }
 }
@@ -1980,53 +2003,72 @@ pub fn render_ngram(out: &mut String, counters: &NgramCounters) {
     }
 }
 
-/// Flash-Next's plain decode rounds' host side (`ignis_core::round_timing`):
-/// one histogram per phase in one family, labelled `phase`, the device's
-/// side beside it, labelled `span` (the replayed graph, and the gap between
-/// two replays), and the lanes the timed rounds served. Fixed cardinality,
-/// zeros exported. A phase's `_sum` over the lanes is its seconds per token,
-/// and its `_count` the timed rounds (`between`'s fewer). A 27B load never
-/// renders these.
+/// Flash-Next's decode rounds' host side (`ignis_core::round_timing`): one
+/// histogram per kind of round and phase in one family, labelled `round`
+/// (`plain`, one token a lane; `verify`, a speculative window's pass, cut
+/// and commit) and `phase`, the device's side beside it, labelled `round`
+/// and `span`, and the lanes and tokens the timed rounds served. Each kind
+/// exports the phases and spans it runs, every one of them, zeros included:
+/// fixed cardinality. A phase's `_sum` over its kind's tokens is its seconds
+/// per token, and its `_count` the timed rounds (`between`'s fewer). A 27B
+/// load never renders these.
 pub fn render_decode_round(out: &mut String, round: &RoundTimesReading) {
     const HOST: &str = "ignis_decode_round_host_seconds";
     declare(
         out,
         HOST,
         "histogram",
-        "Wall time of a Flash-Next decode round's host side, by phase, for the plain rounds that replayed their captured graph: prepare (to the first input copy), staging (the input copies queued), launch (the graph's launch), wait (from the launch to the drawn ids on the host), commit (the lanes' commits), finish (to the leaf's return), between (from the leaf's return to its next round, the server's loop and the streaming; only when nothing else ran between), and the n-gram rows' gather, after the launch on graphs with the n-gram gate and taken out of wait, else out of staging: ngram_hash (the rows hashed and their reads queued), ngram_file_wait (the wait for the reads the hot-row cache missed), ngram_copy (the rows copied).",
+        "Wall time of a Flash-Next decode round's host side, by kind of round (round: plain, one token a lane; verify, a speculative window's pass and commit) and phase, for the rounds that replayed their captured graphs: prepare (to the first input copy), staging (the input copies queued), launch (the graph's launch; a verify round's pass), wait (from the launch to the drawn ids on the host; a verify round's to its pass's accept), cut (verify: the runs cut at their stop ids and the commit's inputs queued), commit_launch (verify: the commit's launch), commit_wait (verify: to the next drafts on the host), commit (the lanes' commits), finish (to the leaf's return), between (from the leaf's return to its next round, the server's loop and the streaming; only when nothing else ran between), and the n-gram rows' gather, after the launch on graphs with the n-gram gate and taken out of wait, else out of staging: ngram_hash (the rows hashed and their reads queued), ngram_file_wait (the wait for the reads the hot-row cache missed), ngram_copy (the rows copied).",
     );
-    for phase in RoundPhase::ALL {
-        render_round_series(out, HOST, Some(("phase", phase.as_str())), &round.host[phase.index()]);
+    for kind in RoundKind::ALL {
+        for phase in kind.phases() {
+            let labels = [("round", kind.as_str()), ("phase", phase.as_str())];
+            render_round_series(out, HOST, &labels, &round.of(kind).host[phase.index()]);
+        }
     }
     const DEVICE: &str = "ignis_decode_round_device_seconds";
     declare(
         out,
         DEVICE,
         "histogram",
-        "A Flash-Next plain decode round on the device, read off timing events on its stream: graph (from an event just before the graph's launch to one just after it; the round's wait and n-gram phases less this are the host's and the driver's latency) and gap (from the previous round's end event to this round's start one, timed when between is: the device idle between two replays).",
+        "A Flash-Next decode round on the device, by kind of round and span, read off timing events on its stream: graph (plain: from an event just before the graph's launch to one just after it; the round's wait and n-gram phases less this are the host's and the driver's latency), pass and commit (verify: its two graphs, the same way), cut (verify: from the pass's end event to the commit's start one, the device idle while the host cut the runs), and gap (from the previous round's end event to this round's start one, timed when between is: the device idle between two rounds).",
     );
-    render_round_series(out, DEVICE, Some(("span", "graph")), &round.graph);
-    render_round_series(out, DEVICE, Some(("span", "gap")), &round.gap);
+    for kind in RoundKind::ALL {
+        for span in kind.spans() {
+            let labels = [("round", kind.as_str()), ("span", span.as_str())];
+            render_round_series(out, DEVICE, &labels, &round.of(kind).device[span.index()]);
+        }
+    }
     declare(
         out,
         "ignis_decode_round_lanes_total",
         "counter",
-        "Lanes the timed Flash-Next decode rounds served: a phase's ignis_decode_round_host_seconds_sum over this is its seconds per token.",
+        "Lanes the timed Flash-Next decode rounds served, by kind of round.",
     );
-    let _ = writeln!(out, "ignis_decode_round_lanes_total {}", round.lanes);
+    for kind in RoundKind::ALL {
+        let _ = writeln!(out, "ignis_decode_round_lanes_total{{round=\"{}\"}} {}", kind.as_str(), round.of(kind).lanes);
+    }
+    declare(
+        out,
+        "ignis_decode_round_tokens_total",
+        "counter",
+        "Tokens the timed Flash-Next decode rounds committed, by kind of round (a plain round's, one a lane): a phase's ignis_decode_round_host_seconds_sum over this is its seconds per token.",
+    );
+    for kind in RoundKind::ALL {
+        let _ = writeln!(out, "ignis_decode_round_tokens_total{{round=\"{}\"}} {}", kind.as_str(), round.of(kind).tokens);
+    }
 }
 
 /// Nanoseconds, the round histograms' unit.
 const NANOS: u64 = 1_000_000_000;
 
 /// A round histogram's cumulative `_bucket` lines, then `_sum` and `_count`,
-/// its series carrying `label` when it has one. The count is the `+Inf`
-/// bucket as summed here, so the two always agree.
-fn render_round_series(out: &mut String, name: &str, label: Option<(&str, &str)>, series: &SeriesReading) {
-    let (prefix, only) = match label {
-        Some((key, value)) => (format!("{key}=\"{value}\","), format!("{{{key}=\"{value}\"}}")),
-        None => (String::new(), String::new()),
-    };
+/// its series carrying `labels`. The count is the `+Inf` bucket as summed
+/// here, so the two always agree.
+fn render_round_series(out: &mut String, name: &str, labels: &[(&str, &str)], series: &SeriesReading) {
+    let pairs: Vec<String> = labels.iter().map(|(key, value)| format!("{key}=\"{value}\"")).collect();
+    let prefix: String = pairs.iter().map(|pair| format!("{pair},")).collect();
+    let only = if pairs.is_empty() { String::new() } else { format!("{{{}}}", pairs.join(",")) };
     let mut cumulative = 0;
     for (bucket, count) in series.buckets.iter().enumerate() {
         cumulative += count;
@@ -3126,22 +3168,40 @@ mod tests {
         reading.lending =
             LendingCounters { lent_bytes: 1_574_649_856, lends: 12, reclaims: 11, reclaim_evicted: 20_100, relocated_bytes: 15_000_000_000 };
         reading.ngram = NgramCounters { rows: 320, hot_rows: 300, file_rows: 20, reads: 7, read_bytes: 28_672 };
-        // Two rounds' file waits, of 30 µs and 2 ms; their graphs' spans.
-        let wait = &mut reading.round.host[RoundPhase::NgramFileWait.index()];
+        // Two plain rounds' file waits, of 30 µs and 2 ms; their graphs' spans.
+        let plain = reading.round.of_mut(RoundKind::Plain);
+        let wait = &mut plain.host[RoundPhase::NgramFileWait.index()];
         wait.buckets[3] = 1;
         wait.buckets[8] = 1;
         wait.sum_nanos = 2_030_000;
-        reading.round.graph.buckets[11] = 2;
-        reading.round.graph.sum_nanos = 17_000_000;
-        reading.round.gap.buckets[6] = 1;
-        reading.round.gap.sum_nanos = 450_000;
-        reading.round.lanes = 2;
+        plain.device[DeviceSpan::Graph.index()].buckets[11] = 2;
+        plain.device[DeviceSpan::Graph.index()].sum_nanos = 17_000_000;
+        plain.device[DeviceSpan::Gap.index()].buckets[6] = 1;
+        plain.device[DeviceSpan::Gap.index()].sum_nanos = 450_000;
+        plain.lanes = 2;
+        plain.tokens = 2;
+        // One verify round's cut of 40 µs, its device idle between pass and commit, 5 tokens.
+        let verify = reading.round.of_mut(RoundKind::Verify);
+        verify.host[RoundPhase::Cut.index()].buckets[3] = 1;
+        verify.host[RoundPhase::Cut.index()].sum_nanos = 40_000;
+        verify.device[DeviceSpan::Cut.index()].buckets[4] = 1;
+        verify.device[DeviceSpan::Cut.index()].sum_nanos = 70_000;
+        verify.lanes = 2;
+        verify.tokens = 5;
         reading
     }
 
-    /// The round families: one histogram per phase in one family, its
-    /// buckets cumulative and in seconds, every phase's series exported, and
-    /// the device's graph and gap and the lanes beside them.
+    /// The samples the round families render: per kind, 16 buckets, a sum
+    /// and a count for each of its phases and device spans, then its lanes
+    /// and tokens.
+    fn round_samples() -> usize {
+        RoundKind::ALL.iter().map(|kind| (kind.phases().len() + kind.spans().len()) * 18 + 2).sum()
+    }
+
+    /// The round families: one histogram per kind and phase in one family,
+    /// its buckets cumulative and in seconds, every phase's series of each
+    /// kind exported, and the device's spans, the lanes and the tokens beside
+    /// them; a kind exports only the phases and spans it runs.
     #[test]
     fn the_decode_rounds_render_a_histogram_per_phase_in_seconds() {
         let reading = flash_next_reading();
@@ -3151,14 +3211,20 @@ mod tests {
             ("ignis_decode_round_host_seconds", "histogram"),
             ("ignis_decode_round_device_seconds", "histogram"),
             ("ignis_decode_round_lanes_total", "counter"),
+            ("ignis_decode_round_tokens_total", "counter"),
         ] {
             assert_eq!(text.matches(&format!("# TYPE {name} {kind}\n")).count(), 1, "{name}");
             assert_eq!(text.matches(&format!("# HELP {name} ")).count(), 1, "{name}");
         }
-        // 16 buckets, a sum and a count per phase and per device span; the lanes.
-        assert_eq!(samples(&text).len(), (RoundPhase::COUNT + 2) * 18 + 1);
+        // Plain: 10 phases and 2 spans; verify: 13 phases and 4 spans.
+        assert_eq!(round_samples(), (10 + 2) * 18 + 2 + (13 + 4) * 18 + 2);
+        assert_eq!(samples(&text).len(), round_samples());
         let wait = |le: &str| {
-            value(&text, "ignis_decode_round_host_seconds_bucket", &format!("phase=\"ngram_file_wait\",le=\"{le}\""))
+            value(
+                &text,
+                "ignis_decode_round_host_seconds_bucket",
+                &format!("round=\"plain\",phase=\"ngram_file_wait\",le=\"{le}\""),
+            )
         };
         assert_eq!(wait("0.00001"), "0");
         assert_eq!(wait("0.000025"), "0", "30 µs is past 25 µs");
@@ -3167,22 +3233,33 @@ mod tests {
         assert_eq!(wait("0.0025"), "2");
         assert_eq!(wait("0.1"), "2");
         assert_eq!(wait("+Inf"), "2");
-        let phase = |name: &str, phase: &str| value(&text, name, &format!("phase=\"{phase}\""));
-        assert_eq!(phase("ignis_decode_round_host_seconds_sum", "ngram_file_wait"), "0.00203");
-        assert_eq!(phase("ignis_decode_round_host_seconds_count", "ngram_file_wait"), "2");
-        for idle in RoundPhase::ALL.iter().filter(|p| **p != RoundPhase::NgramFileWait) {
-            assert_eq!(phase("ignis_decode_round_host_seconds_count", idle.as_str()), "0", "{idle:?}");
+        let phase = |name: &str, round: &str, phase: &str| {
+            value(&text, name, &format!("round=\"{round}\",phase=\"{phase}\""))
+        };
+        assert_eq!(phase("ignis_decode_round_host_seconds_sum", "plain", "ngram_file_wait"), "0.00203");
+        assert_eq!(phase("ignis_decode_round_host_seconds_count", "plain", "ngram_file_wait"), "2");
+        for idle in RoundKind::Plain.phases().iter().filter(|p| **p != RoundPhase::NgramFileWait) {
+            assert_eq!(phase("ignis_decode_round_host_seconds_count", "plain", idle.as_str()), "0", "{idle:?}");
         }
+        assert_eq!(phase("ignis_decode_round_host_seconds_sum", "verify", "cut"), "0.00004");
+        assert_eq!(phase("ignis_decode_round_host_seconds_count", "verify", "ngram_file_wait"), "0");
+        assert!(!text.contains("round=\"plain\",phase=\"cut\""), "a plain round has no cut");
         let device = |name: &str, labels: &str| value(&text, name, labels);
-        assert_eq!(device("ignis_decode_round_device_seconds_bucket", "span=\"graph\",le=\"0.0075\""), "0");
-        assert_eq!(device("ignis_decode_round_device_seconds_bucket", "span=\"graph\",le=\"0.01\""), "2");
-        assert_eq!(device("ignis_decode_round_device_seconds_sum", "span=\"graph\""), "0.017");
-        assert_eq!(device("ignis_decode_round_device_seconds_count", "span=\"graph\""), "2");
-        assert_eq!(device("ignis_decode_round_device_seconds_bucket", "span=\"gap\",le=\"0.00025\""), "0");
-        assert_eq!(device("ignis_decode_round_device_seconds_bucket", "span=\"gap\",le=\"0.0005\""), "1");
-        assert_eq!(device("ignis_decode_round_device_seconds_sum", "span=\"gap\""), "0.00045");
-        assert_eq!(device("ignis_decode_round_device_seconds_count", "span=\"gap\""), "1");
-        assert_eq!(value(&text, "ignis_decode_round_lanes_total", ""), "2");
+        assert_eq!(device("ignis_decode_round_device_seconds_bucket", "round=\"plain\",span=\"graph\",le=\"0.0075\""), "0");
+        assert_eq!(device("ignis_decode_round_device_seconds_bucket", "round=\"plain\",span=\"graph\",le=\"0.01\""), "2");
+        assert_eq!(device("ignis_decode_round_device_seconds_sum", "round=\"plain\",span=\"graph\""), "0.017");
+        assert_eq!(device("ignis_decode_round_device_seconds_count", "round=\"plain\",span=\"graph\""), "2");
+        assert_eq!(device("ignis_decode_round_device_seconds_bucket", "round=\"plain\",span=\"gap\",le=\"0.00025\""), "0");
+        assert_eq!(device("ignis_decode_round_device_seconds_bucket", "round=\"plain\",span=\"gap\",le=\"0.0005\""), "1");
+        assert_eq!(device("ignis_decode_round_device_seconds_sum", "round=\"plain\",span=\"gap\""), "0.00045");
+        assert_eq!(device("ignis_decode_round_device_seconds_count", "round=\"plain\",span=\"gap\""), "1");
+        assert_eq!(device("ignis_decode_round_device_seconds_sum", "round=\"verify\",span=\"cut\""), "0.00007");
+        assert_eq!(device("ignis_decode_round_device_seconds_count", "round=\"verify\",span=\"pass\""), "0");
+        assert!(!text.contains("round=\"verify\",span=\"graph\""), "a verify round's graphs are its pass and commit");
+        assert_eq!(value(&text, "ignis_decode_round_lanes_total", "round=\"plain\""), "2");
+        assert_eq!(value(&text, "ignis_decode_round_tokens_total", "round=\"plain\""), "2");
+        assert_eq!(value(&text, "ignis_decode_round_lanes_total", "round=\"verify\""), "2");
+        assert_eq!(value(&text, "ignis_decode_round_tokens_total", "round=\"verify\""), "5");
     }
 
     #[test]
@@ -3218,6 +3295,7 @@ mod tests {
                 ("ignis_decode_round_host_seconds", "histogram"),
                 ("ignis_decode_round_device_seconds", "histogram"),
                 ("ignis_decode_round_lanes_total", "counter"),
+                ("ignis_decode_round_tokens_total", "counter"),
             ],
         );
         // The extents moved, through the projection's own atomic.
@@ -3251,13 +3329,19 @@ mod tests {
             "0.000000009"
         );
         // The round families from the reading, through the projection's atomics.
-        assert_eq!(value(&with, "ignis_decode_round_host_seconds_sum", "phase=\"ngram_file_wait\""), "0.00203");
-        assert_eq!(value(&with, "ignis_decode_round_device_seconds_count", "span=\"graph\""), "2");
-        assert_eq!(value(&with, "ignis_decode_round_device_seconds_sum", "span=\"gap\""), "0.00045");
-        assert_eq!(value(&with, "ignis_decode_round_lanes_total", ""), "2");
-        // 55 residency series, 5 of lending, 4 n-gram ones and 217 of the
-        // rounds', nothing else added.
-        assert_eq!(samples(&with).len(), samples(&without).len() + 64 + 217);
+        assert_eq!(
+            value(&with, "ignis_decode_round_host_seconds_sum", "round=\"plain\",phase=\"ngram_file_wait\""),
+            "0.00203"
+        );
+        assert_eq!(value(&with, "ignis_decode_round_device_seconds_count", "round=\"plain\",span=\"graph\""), "2");
+        assert_eq!(value(&with, "ignis_decode_round_device_seconds_sum", "round=\"plain\",span=\"gap\""), "0.00045");
+        assert_eq!(value(&with, "ignis_decode_round_host_seconds_sum", "round=\"verify\",phase=\"cut\""), "0.00004");
+        assert_eq!(value(&with, "ignis_decode_round_device_seconds_sum", "round=\"verify\",span=\"cut\""), "0.00007");
+        assert_eq!(value(&with, "ignis_decode_round_lanes_total", "round=\"plain\""), "2");
+        assert_eq!(value(&with, "ignis_decode_round_tokens_total", "round=\"verify\""), "5");
+        // 55 residency series, 5 of lending, 4 n-gram ones and the rounds'
+        // 526, nothing else added.
+        assert_eq!(samples(&with).len(), samples(&without).len() + 64 + round_samples());
     }
 
     #[test]
@@ -3274,6 +3358,7 @@ mod tests {
         let text = metrics.render();
         assert_eq!(value(&text, "ignis_expert_cache_hits_total", "class=\"gate_up_k4\",phase=\"decode\""), "0");
         assert_eq!(value(&text, "ignis_ngram_reads_total", ""), "0");
-        assert_eq!(value(&text, "ignis_decode_round_lanes_total", ""), "0");
+        assert_eq!(value(&text, "ignis_decode_round_lanes_total", "round=\"plain\""), "0");
+        assert_eq!(value(&text, "ignis_decode_round_tokens_total", "round=\"verify\""), "0");
     }
 }

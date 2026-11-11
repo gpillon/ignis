@@ -713,6 +713,47 @@ struct ignis_ngram_rows_source {
   void *context;
 };
 
+/* A Flash-Next verify round's host side (`ignis_program_verify_deferred`), in
+ * nanoseconds of the host's steady clock, each segment ending where the next
+ * begins: `prepare` from the call's entry to the first input copy (the lanes'
+ * checks, their columns and configs), `staging` the inputs' copies queued,
+ * `launch` the residency join and the pass's launch (an eager pass's
+ * launches), `wait` from there to the pass's accept on the host (its copy and
+ * the stream's synchronize, or its mapped hand-back), `cut` the lanes' runs
+ * cut at their stop ids and the commit's inputs queued, `commit_launch` the
+ * commit's launch, `commit_wait` from there to the next drafts on the host,
+ * `commit` from there to the return (the penalty rollback, the lanes'
+ * commits). The device's four are read off timing events one round late, when
+ * the previous call was a replayed verify round that asked for its times
+ * (else 0): `device_pass_nanos` that round's pass graph, between an event just
+ * before its launch and one just after it, `device_cut_nanos` from there to
+ * an event just before its commit's launch (the device idle while the host
+ * cut), `device_commit_nanos` the commit graph to an event just after it; and
+ * `device_gap_nanos` the device's time from the previous timed round's end
+ * event, plain or verify, to this round's start event. `replayed` is 1 when
+ * both passes replayed their graphs, 0 for an eager round. `rows_after_launch`
+ * is 1 when the rows' source ran after the pass's launch, inside `wait_nanos`
+ * (graphs captured with the n-gram gate), 0 when it ran inside
+ * `staging_nanos`. */
+struct ignis_verify_round_times {
+  uint32_t size; /* sizeof(struct ignis_verify_round_times) */
+  uint32_t replayed;
+  uint64_t prepare_nanos;
+  uint64_t staging_nanos;
+  uint64_t launch_nanos;
+  uint64_t wait_nanos;
+  uint64_t cut_nanos;
+  uint64_t commit_launch_nanos;
+  uint64_t commit_wait_nanos;
+  uint64_t commit_nanos;
+  uint64_t device_pass_nanos;
+  uint64_t device_cut_nanos;
+  uint64_t device_commit_nanos;
+  uint64_t device_gap_nanos;
+  uint32_t rows_after_launch;
+  uint32_t reserved; /* 0 */
+};
+
 #ifdef __cplusplus
 /* Beside the `size` check, both sides pin the layout (here, and
  * crates/core/src/step_abi.rs's mirror test, on CPU): GitHub #267 appended
@@ -733,6 +774,12 @@ static_assert(sizeof(struct ignis_ngram_rows_source) == 32 &&
                   offsetof(struct ignis_ngram_rows_source, fill) == 16 &&
                   offsetof(struct ignis_ngram_rows_source, context) == 24,
               "ignis_ngram_rows_source drifted from crates/core/src/step_abi.rs IgnisNgramRowsSource");
+static_assert(sizeof(struct ignis_verify_round_times) == 112 &&
+                  offsetof(struct ignis_verify_round_times, prepare_nanos) == 8 &&
+                  offsetof(struct ignis_verify_round_times, device_pass_nanos) == 72 &&
+                  offsetof(struct ignis_verify_round_times, device_gap_nanos) == 96 &&
+                  offsetof(struct ignis_verify_round_times, rows_after_launch) == 104,
+              "ignis_verify_round_times drifted from crates/core/src/step_abi.rs IgnisVerifyRoundTimes");
 #endif
 
 /* Complete one decode round for a batch of sequence handles.  Each output is
@@ -779,6 +826,23 @@ int32_t ignis_program_decode_deferred(struct ignis_model *model, struct ignis_se
                                       int32_t *out_token_ids,
                                       const struct ignis_decode_options *options,
                                       const struct ignis_ngram_rows_source *rows);
+
+/* `ignis_program_decode`'s verify round on a Flash-Next load with
+ * speculation (`speculative_window` its width's window), every column's
+ * n-gram rows, `[batch_size][speculative_window + 1][16][90]` as
+ * `ignis_decode_options::ngram_rows` holds them, given by `rows` in place of
+ * `options->ngram_rows`, which must be NULL: the host gathers them while the
+ * pass's first layers run when its graphs hold the n-gram gate. `times`
+ * (`struct ignis_verify_round_times`, its `size` set; NULL asks for nothing)
+ * receives the round's host side when it succeeds. A plain round and the 27B
+ * are refused. */
+int32_t ignis_program_verify_deferred(struct ignis_model *model, struct ignis_seq_pool *pool,
+                                      struct ignis_seq *const *sequences, uint64_t batch_size,
+                                      const struct ignis_sampling_params *sampling,
+                                      int32_t *out_token_ids,
+                                      const struct ignis_decode_options *options,
+                                      const struct ignis_ngram_rows_source *rows,
+                                      struct ignis_verify_round_times *times);
 
 /* Read program counters and allocated device footprint. */
 int32_t ignis_program_stats(const struct ignis_model *model,

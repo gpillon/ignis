@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 
@@ -83,14 +84,17 @@ __global__ void gate_kernel(NgramGateControl *control, const uint4 *rows, uint4 
   }
 }
 
-// One warp: the ids into the block, then the expected ticket as `drawn`.
-__global__ void publish_kernel(NgramGateControl *control, const int32_t *ids, uint32_t lanes) {
-  if (threadIdx.x < lanes) reinterpret_cast<volatile int32_t *>(control->ids)[threadIdx.x] = ids[threadIdx.x];
+// One warp: `n0` ids from `src0` into the block's `dst0` and `n1` from `src1` into `dst1`, then the
+// expected ticket into `word` (`drawn`, or a verify pass's `accepted_ticket`).
+__global__ void publish_kernel(NgramGateControl *control, int32_t *dst0, const int32_t *src0, uint32_t n0,
+                               int32_t *dst1, const int32_t *src1, uint32_t n1, uint64_t *word) {
+  for (uint32_t i = threadIdx.x; i < n0; i += blockDim.x) reinterpret_cast<volatile int32_t *>(dst0)[i] = src0[i];
+  for (uint32_t i = threadIdx.x; i < n1; i += blockDim.x) reinterpret_cast<volatile int32_t *>(dst1)[i] = src1[i];
   __threadfence_system();
   __syncwarp();
   if (threadIdx.x == 0) {
     const unsigned long long expected = load_volatile(reinterpret_cast<unsigned long long *>(&control->expected));
-    *reinterpret_cast<volatile unsigned long long *>(&control->drawn) = expected;
+    *reinterpret_cast<volatile unsigned long long *>(word) = expected;
   }
 }
 
@@ -112,6 +116,12 @@ void write_word(uint64_t *p, uint64_t value) {
 int32_t fail(const std::string &why) {
   g_error = why;
   return -1;
+}
+
+// A field of the block's device view, by its offset: an address the host only hands on.
+template <class T>
+T *device_field(NgramGateControl *device, std::size_t offset) {
+  return reinterpret_cast<T *>(reinterpret_cast<unsigned char *>(device) + offset);
 }
 
 }  // namespace
@@ -143,8 +153,8 @@ int32_t NgramGate::prepare(uint32_t lanes, std::size_t lane_bytes, std::string *
     *error = "the n-gram gate's block was made for " + std::to_string(lanes_) + " lanes";
     return -1;
   }
-  if (lanes == 0 || lanes > IGNIS_DECODE_MAX_BATCH || lane_bytes == 0 || lane_bytes % sizeof(uint4) != 0) {
-    *error = "the n-gram gate takes 1.." + std::to_string(IGNIS_DECODE_MAX_BATCH) + " lanes of 16-byte rows, not " +
+  if (lanes == 0 || lanes > kGateMaxRows || lane_bytes == 0 || lane_bytes % sizeof(uint4) != 0) {
+    *error = "the n-gram gate takes 1.." + std::to_string(kGateMaxRows) + " rows of 16-byte multiples, not " +
              std::to_string(lanes) + " of " + std::to_string(lane_bytes);
     return -1;
   }
@@ -188,6 +198,11 @@ void NgramGate::set_captured(bool gate, bool publish) {
   captured_publish_ = publish && host_ != nullptr;
 }
 
+void NgramGate::set_verify_captured(bool gate, bool publish) {
+  verify_gate_ = gate && host_ != nullptr;
+  verify_publish_ = publish && host_ != nullptr;
+}
+
 int32_t NgramGate::wait(void *dst, int32_t lanes, cudaStream_t stream) {
   if (!armed_gate_) return 0;
   if (lanes <= 0 || static_cast<uint32_t>(lanes) > lanes_) {
@@ -202,12 +217,42 @@ int32_t NgramGate::wait(void *dst, int32_t lanes, cudaStream_t stream) {
 
 int32_t NgramGate::publish(const int32_t *ids, uint32_t lanes, cudaStream_t stream) {
   if (!armed_publish_) return 0;
-  if (lanes == 0 || lanes > lanes_) {
+  if (lanes == 0 || lanes > lanes_ || lanes > IGNIS_DECODE_MAX_BATCH) {
     return fail("the mapped draw holds " + std::to_string(lanes_) + " lanes' ids, not " + std::to_string(lanes));
   }
-  publish_kernel<<<1, 32, 0, stream>>>(device_, ids, lanes);
+  publish_kernel<<<1, 32, 0, stream>>>(device_, device_field<int32_t>(device_, offsetof(NgramGateControl, ids)), ids,
+                                       lanes, nullptr, nullptr, 0,
+                                       device_field<uint64_t>(device_, offsetof(NgramGateControl, drawn)));
   const cudaError_t err = cudaGetLastError();
   return err == cudaSuccess ? 0 : fail(std::string("the mapped draw's launch: ") + cudaGetErrorString(err));
+}
+
+int32_t NgramGate::publish_accept(const int32_t *licensed, uint32_t rows, const int32_t *accepted, uint32_t lanes,
+                                  cudaStream_t stream) {
+  if (!armed_publish_) return 0;
+  if (rows == 0 || rows > kGateMaxRows || lanes == 0 || lanes > IGNIS_DECODE_MAX_BATCH) {
+    return fail("the mapped accept holds " + std::to_string(kGateMaxRows) + " licensed tokens and " +
+                std::to_string(IGNIS_DECODE_MAX_BATCH) + " lanes, not " + std::to_string(rows) + " and " +
+                std::to_string(lanes));
+  }
+  publish_kernel<<<1, 32, 0, stream>>>(device_, device_field<int32_t>(device_, offsetof(NgramGateControl, licensed)),
+                                       licensed, rows,
+                                       device_field<int32_t>(device_, offsetof(NgramGateControl, accepted)), accepted,
+                                       lanes, device_field<uint64_t>(device_, offsetof(NgramGateControl, accepted_ticket)));
+  const cudaError_t err = cudaGetLastError();
+  return err == cudaSuccess ? 0 : fail(std::string("the mapped accept's launch: ") + cudaGetErrorString(err));
+}
+
+int32_t NgramGate::publish_drafts(const int32_t *drafts, uint32_t count, cudaStream_t stream) {
+  if (!armed_publish_) return 0;
+  if (count > kGateMaxRows) {
+    return fail("the mapped drafts hold " + std::to_string(kGateMaxRows) + " drafts, not " + std::to_string(count));
+  }
+  publish_kernel<<<1, 32, 0, stream>>>(device_, device_field<int32_t>(device_, offsetof(NgramGateControl, drafts)),
+                                       drafts, count, nullptr, nullptr, 0,
+                                       device_field<uint64_t>(device_, offsetof(NgramGateControl, drawn)));
+  const cudaError_t err = cudaGetLastError();
+  return err == cudaSuccess ? 0 : fail(std::string("the mapped drafts' launch: ") + cudaGetErrorString(err));
 }
 
 uint64_t NgramGate::begin(uint64_t wait_nanos) {
@@ -223,11 +268,12 @@ void NgramGate::deliver(uint64_t ticket) { write_word(&host_->ready, ticket); }
 
 void NgramGate::abort(uint64_t ticket) { write_word(&host_->ready, ticket | kGateAbortBit); }
 
-int32_t NgramGate::await_drawn(uint64_t ticket, cudaStream_t stream, std::string *error) const {
+int32_t NgramGate::await(const uint64_t *word, uint64_t ticket, cudaStream_t stream, const char *what,
+                         std::string *error) const {
   using Clock = std::chrono::steady_clock;
   auto queried = Clock::now();
   uint32_t spins = 0;
-  while (read_word(&host_->drawn) != ticket) {
+  while (read_word(word) != ticket) {
     cpu_relax();
     if ((++spins & 1023U) != 0) continue;
     const auto now = Clock::now();
@@ -235,9 +281,9 @@ int32_t NgramGate::await_drawn(uint64_t ticket, cudaStream_t stream, std::string
     queried = now;
     const cudaError_t q = cudaStreamQuery(stream);
     if (q == cudaErrorNotReady) (void)cudaGetLastError();
-    if (q == cudaErrorNotReady || read_word(&host_->drawn) == ticket) continue;
+    if (q == cudaErrorNotReady || read_word(word) == ticket) continue;
     (void)cudaGetLastError();
-    *error = q == cudaSuccess ? std::string("the round's graph finished without handing back its drawn ids")
+    *error = q == cudaSuccess ? std::string("the round's graph finished without handing back ") + what
                               : std::string("the round's graph failed: ") + cudaGetErrorString(q);
     return -1;
   }
@@ -245,7 +291,18 @@ int32_t NgramGate::await_drawn(uint64_t ticket, cudaStream_t stream, std::string
   return 0;
 }
 
+int32_t NgramGate::await_drawn(uint64_t ticket, cudaStream_t stream, std::string *error) const {
+  return await(&host_->drawn, ticket, stream, "its drawn ids", error);
+}
+
+int32_t NgramGate::await_accepted(uint64_t ticket, cudaStream_t stream, std::string *error) const {
+  return await(&host_->accepted_ticket, ticket, stream, "its pass's accept", error);
+}
+
 const int32_t *NgramGate::drawn_ids() const { return host_->ids; }
+const int32_t *NgramGate::accepted() const { return host_->accepted; }
+const int32_t *NgramGate::licensed() const { return host_->licensed; }
+const int32_t *NgramGate::drafts() const { return host_->drafts; }
 
 std::string NgramGate::refusal(uint64_t ticket) const {
   if (read_word(&host_->gate_ticket) != ticket) {

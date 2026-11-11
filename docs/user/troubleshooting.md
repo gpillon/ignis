@@ -644,8 +644,9 @@ loops, set `--model-loop-guard log`; `off` turns the guard off
 
 From 0.11.0. The `ignis.runtime.leaf_error` line says the round's n-gram rows
 did not reach the card within its wait, or that the rows failed after the
-round started. A decode round reads its rows while the card already runs it,
-and the card waits for them at most `--ngram-rows-wait-ms` (1000 ms). Rows
+round started. A decode round, speculative or not, reads its rows while the
+card already runs it, and the card waits for them at most
+`--ngram-rows-wait-ms` (1000 ms). Rows
 later than that fail the round, so the requests decoding in it end with an
 error rather than hold the card. The model keeps serving; send the requests
 again. A read takes well under a millisecond, so a late one means the disk

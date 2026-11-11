@@ -41,7 +41,7 @@ use ignis_core::ngram::NgramContext;
 use ignis_core::ngram_table::{GatherGate, NgramTable};
 use ignis_core::residency::device::{DeviceResidency, LendDesc};
 use ignis_core::residency::{LendSchedule, ResidencyMirror};
-use ignis_core::round_timing::{LeafRoundTimes, NgramMarks, RoundClock, RoundMarks};
+use ignis_core::round_timing::{LeafRoundTimes, LeafVerifyTimes, NgramMarks, RoundClock, RoundMarks};
 use ignis_core::seq::{ArenaBuffer, HostArena, PinnedAllocError, Seq, SeqCheckpoint, SeqPool, SeqPrefix, Window};
 use ignis_core::speculation::{flash_next_window_within, SpeculativeBackend};
 use ignis_core::step;
@@ -341,6 +341,8 @@ impl FlashNextLeaf {
         sequences: &mut [&mut FlashNextSequence],
         lanes: &[DecodeLane<'_>],
         window: u32,
+        entered: Instant,
+        between: Option<std::time::Duration>,
     ) -> Result<Vec<LaneRun>, i32> {
         let columns = window as usize + 1;
         let mut drafts: Vec<Vec<i32>> = Vec::with_capacity(sequences.len());
@@ -358,16 +360,25 @@ impl FlashNextLeaf {
             drafts.push(proposed.iter().map(|&t| t as i32).collect());
             column_tokens.push(tokens);
         }
-        let mut rows = vec![0u8; sequences.len() * columns * self.table.token_bytes()];
-        {
-            let mut scratch: Vec<NgramContext> = sequences.iter().map(|s| s.context.clone()).collect();
+        // Every column's rows, gathered when the leaf asks for them: after
+        // the pass's launch with the n-gram gate, so it overlaps the device's
+        // first layers, before the staging copies otherwise. The contexts
+        // they hash on are scratch: each lane's moves past its committed run
+        // below.
+        let mut scratch: Vec<NgramContext> = sequences.iter().map(|s| s.context.clone()).collect();
+        let mut ngram: Option<NgramMarks> = None;
+        let mut fill = |out: &mut [u8]| -> Result<(), String> {
+            let began = Instant::now();
             let mut batch: Vec<(&mut NgramContext, &[u32])> =
                 scratch.iter_mut().zip(&column_tokens).map(|(c, t)| (c, &t[..])).collect();
-            self.table
-                .begin_batch(&mut batch)
-                .and_then(|pending| pending.finish(&mut rows))
-                .map_err(|e| leaf_error("n-gram rows", e))?;
-        }
+            let queued = self.table.begin_batch(&mut batch)?;
+            let submitted = Instant::now();
+            let reads = queued.wait()?;
+            let arrived = Instant::now();
+            reads.gather(out)?;
+            ngram = Some(NgramMarks { began, submitted, arrived, gathered: Instant::now() });
+            Ok(())
+        };
         let stop_ids: Vec<Vec<i32>> =
             lanes.iter().map(|lane| lane.stop_ids.iter().map(|&id| id as i32).collect()).collect();
         let verify: Vec<step::VerifyLane<'_>> = lanes
@@ -383,8 +394,22 @@ impl FlashNextLeaf {
             })
             .collect();
         let mut seqs: Vec<&mut Seq<'static>> = sequences.iter_mut().map(|s| &mut s.seq).collect();
-        let runs = step::decode_flash_next_verify(&model.model, &model.pool, &mut seqs, &verify, window, &rows, None)
-            .map_err(|e| leaf_error("decode", e))?;
+        let mut times = LeafVerifyTimes::default();
+        let wait = std::time::Duration::from_millis(u64::from(self.options.ngram.rows_wait_ms));
+        let called = Instant::now();
+        let runs = step::decode_flash_next_verify_deferred(
+            &model.model,
+            &model.pool,
+            &mut seqs,
+            &verify,
+            window,
+            &mut fill,
+            wait,
+            &mut times,
+        )
+        .map_err(|e| leaf_error("decode", e))?;
+        let returned = Instant::now();
+        let ngram = ngram.unwrap_or_else(|| NgramMarks::at(called));
         let context_tokens = self.table.new_context().recent().len();
         let mut out = Vec::with_capacity(runs.len());
         for (sequence, run) in sequences.iter_mut().zip(runs) {
@@ -403,6 +428,12 @@ impl FlashNextLeaf {
                 drawn_probability: None,
                 redirected: run.redirected,
             });
+        }
+        let finished = Instant::now();
+        let marks = RoundMarks { entered, called, ngram, returned, finished };
+        let tokens = out.iter().map(|run| run.tokens.len()).sum();
+        if self.counters.round_times().record_verify(&marks, &times, between, out.len(), tokens) {
+            self.round_clock.returned(finished);
         }
         Ok(out)
     }
@@ -827,8 +858,8 @@ impl StepLeaf for FlashNextLeaf {
         lanes: &[DecodeLane<'_>],
     ) -> Result<Vec<LaneRun>, i32> {
         // The round's host phases (`ignis_core::round_timing`): its entry, and
-        // the gap since the timed round before it. A verify round, an eager
-        // one or a failed one takes the mark and leaves none.
+        // the gap since the timed round before it. An eager round or a failed
+        // one takes the mark and leaves none.
         let entered = Instant::now();
         let between = self.round_clock.enter(entered);
         // The staging ring lent before the round's launch (a verify round's too).
@@ -853,7 +884,7 @@ impl StepLeaf for FlashNextLeaf {
                 .unwrap_or(0);
             let window = flash_next_window_within(window, mtp, room);
             if window > 0 && lanes.iter().all(|lane| lane.permitted.is_empty()) {
-                return self.verify(model, sequences, lanes, window);
+                return self.verify(model, sequences, lanes, window, entered, between);
             }
         }
         // Each lane's pending token, hashed on its own context: the rows the

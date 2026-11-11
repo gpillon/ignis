@@ -1335,7 +1335,8 @@ int32_t run_round(ignis_model *model, FlashNextModel &fn, const Context &ctx, ui
 
 int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *const *sequences, uint64_t batch_size,
                        const ignis_sampling_params *sampling, int32_t *out_token_ids,
-                       const ignis_decode_options *options, const ignis_ngram_rows_source *source) {
+                       const ignis_decode_options *options, const ignis_ngram_rows_source *source,
+                       ignis_verify_round_times *verify_times) {
   // The round's host times (ignis_round_host_times) start at the call's entry.
   const auto entered = std::chrono::steady_clock::now();
   const auto refuse = [](const std::string &why) {
@@ -1364,7 +1365,7 @@ int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
   // Spec flash-next/07: a speculative window is the verify round (speculative.cu).
   if (options->speculative_window != 0 || options->drafts != nullptr) {
     if (fn.verify == nullptr) return refuse("this Flash-Next load has no speculative decoding");
-    return program_verify(model, pool, sequences, batch_size, sampling, out_token_ids, options);
+    return program_verify(model, pool, sequences, batch_size, sampling, out_token_ids, options, source, verify_times);
   }
 
   const auto width = static_cast<uint32_t>(batch_size);
@@ -1512,6 +1513,7 @@ int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
   // failed; a round that times none leaves no previous slot.
   bool spanned = use_graph && options->out_host_times != nullptr && fn.round_span.ready();
   const int previous_slot = fn.round_span.last;
+  const bool previous_verify = fn.round_span.last_verify;
   const int this_slot = previous_slot == 0 ? 1 : 0;
   fn.round_span.last = -1;
   const auto record_span = [&](cudaEvent_t event) {
@@ -1642,17 +1644,22 @@ int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
     times.launch_nanos = nanos(launched_at - staged_at);
     times.wait_nanos = nanos(waited_at - launched_at);
     times.commit_nanos = nanos(committed_at - waited_at);
-    // The timed round before this one: its graph, and the gap to this one's start. Both of its
-    // events are long complete; this round's start ran before any of its graph.
+    // The timed round before this one: its graph (a plain round's; a verify round's spans are its
+    // own kind's), and the gap to this one's start. Both of its events are long complete; this
+    // round's start ran before any of its graph.
     const bool previous = spanned && previous_slot >= 0;
-    times.device_nanos =
-        previous ? elapsed(fn.round_span.start[previous_slot], fn.round_span.end[previous_slot]) : 0;
+    times.device_nanos = previous && !previous_verify
+                             ? elapsed(fn.round_span.start[previous_slot], fn.round_span.end[previous_slot])
+                             : 0;
     times.device_gap_nanos =
         previous ? elapsed(fn.round_span.end[previous_slot], fn.round_span.start[this_slot]) : 0;
     times.replayed = use_graph ? 1 : 0;
     times.rows_after_launch = rows_after_launch ? 1 : 0;
   }
-  if (spanned) fn.round_span.last = this_slot;
+  if (spanned) {
+    fn.round_span.last = this_slot;
+    fn.round_span.last_verify = false;
+  }
   return 0;
 }
 
@@ -1672,13 +1679,14 @@ int32_t capture_decode_graphs(ignis_model *model, ignis_seq_pool *pool, uint32_t
     return -1;
   }
   // The n-gram gate and the mapped draw (ngram_gate.h), as their switches read now; a block that
-  // cannot be made leaves the graphs as they were before either, never the capture failed.
+  // cannot be made leaves the graphs as they were before either, never the capture failed. The
+  // block holds the widest call's rows: a verify round's columns too (capture_verify_graphs).
   bool gate = round_switch(RoundSwitch::NgramGate);
   bool publish = round_switch(RoundSwitch::MappedDraw);
   if (gate || publish) {
     std::string why;
     const std::size_t lane_bytes = static_cast<std::size_t>(fn.g.ngram_heads) * fn.g.ngram_row_bytes();
-    if (fn.ngram_gate.prepare(fn.decode_lanes, lane_bytes, &why) != 0) {
+    if (fn.ngram_gate.prepare(fn.decode_rows, lane_bytes, &why) != 0) {
       gate = publish = false;
       *error = "ignis_decode_graph_capture: " + why;
     }
@@ -1769,7 +1777,35 @@ extern "C" int32_t ignis_program_decode_deferred(struct ignis_model *model, stru
   }
   if (options->ngram_rows != nullptr) return refuse("the rows come from their source, not ngram_rows");
   if (options->speculative_window != 0 || options->drafts != nullptr || options->forced_tokens != nullptr) {
-    return refuse("a verify round takes its rows staged");
+    return refuse("a verify round is ignis_program_verify_deferred's");
   }
   return ignis::flash_next::program_decode(model, pool, sequences, batch_size, sampling, out_token_ids, options, rows);
+}
+
+extern "C" int32_t ignis_program_verify_deferred(struct ignis_model *model, struct ignis_seq_pool *pool,
+                                                 struct ignis_seq *const *sequences, uint64_t batch_size,
+                                                 const struct ignis_sampling_params *sampling,
+                                                 int32_t *out_token_ids,
+                                                 const struct ignis_decode_options *options,
+                                                 const struct ignis_ngram_rows_source *rows,
+                                                 struct ignis_verify_round_times *times) {
+  const auto refuse = [](const std::string &why) {
+    ignis::step::set_error("ignis_program_verify_deferred: " + why);
+    return -1;
+  };
+  if (model == nullptr || !model->flash_next) return refuse("the deferred round is a Flash-Next load's");
+  if (rows == nullptr || rows->size != sizeof(struct ignis_ngram_rows_source) || rows->fill == nullptr ||
+      rows->wait_nanos == 0) {
+    return refuse("the n-gram rows' source needs its size, a fill and a nonzero wait");
+  }
+  if (times != nullptr && times->size != sizeof(struct ignis_verify_round_times)) {
+    return refuse("unrecognized ignis_verify_round_times size");
+  }
+  if (options == nullptr || options->size != sizeof(struct ignis_decode_options)) {
+    return refuse("a Flash-Next round needs its options");
+  }
+  if (options->ngram_rows != nullptr) return refuse("the rows come from their source, not ngram_rows");
+  if (options->speculative_window == 0) return refuse("a plain round is ignis_program_decode_deferred's");
+  return ignis::flash_next::program_decode(model, pool, sequences, batch_size, sampling, out_token_ids, options, rows,
+                                           times);
 }

@@ -37,8 +37,9 @@ use crate::rope_scaling::RopeScaling;
 use crate::seq::{SeqPool, SeqPoolBudget};
 use crate::speculation::{FlashNextSpeculation, SpeculativeBackend};
 use crate::step::{
-    capture_decode_graphs, decode_flash_next, decode_flash_next_verify, decode_program_round_deferred,
-    prefill_flash_next, LaneDraw, MediaEmbedding, MultimodalPrefill, Redirect, SamplingParams, VerifyLane,
+    capture_decode_graphs, decode_flash_next, decode_flash_next_verify, decode_flash_next_verify_deferred,
+    decode_program_round_deferred, prefill_flash_next, LaneDraw, MediaEmbedding, MultimodalPrefill, Redirect,
+    SamplingParams, VerifyLane,
 };
 
 /// The prefetch lookahead residency ranks per lane: the next layer's top 16.
@@ -1133,7 +1134,7 @@ impl FlashNextEngine {
             seqs.push(seq);
             contexts.push(context);
         }
-        self.speculative_on(seqs, contexts, count, drafter, on_round)
+        self.speculative_on(seqs, contexts, count, drafter, on_round, None)
     }
 
     /// GitHub #564: [`generate_speculative_with_logits`](Self::generate_speculative_with_logits)
@@ -1155,11 +1156,39 @@ impl FlashNextEngine {
     ) -> Result<SpeculativeRun<'p>, String> {
         self.options.speculation.ok_or("this engine was loaded without speculation")?;
         self.check_standing(sequences.len(), contexts.len())?;
-        self.speculative_on(sequences, contexts, count, drafter, on_round)
+        self.speculative_on(sequences, contexts, count, drafter, on_round, None)
+    }
+
+    /// [`generate_speculative`](Self::generate_speculative) with the load's
+    /// own drafts (the MTP head's), every verify round through the deferred
+    /// round (`step::decode_flash_next_verify_deferred`), as the server's leaf
+    /// runs it: each round's column rows gathered when the leaf asks for them,
+    /// `delay` after it does -- after the pass's launch on a load whose verify
+    /// graphs hold the n-gram gate, so the pass waits for them on the device
+    /// -- and on round `fail_round` not gathered at all: the fill fails, and so
+    /// must the round. Returns each verify round's own times beside the run.
+    ///
+    /// Test-only: its caller, `tests/flash_next_speculative_gpu.rs`, is an
+    /// integration test outside the crate. No serving path calls it.
+    #[doc(hidden)]
+    pub fn generate_speculative_deferred(
+        &self,
+        prompts: &[Vec<u32>],
+        count: usize,
+        delay: std::time::Duration,
+        fail_round: Option<usize>,
+    ) -> Result<(SpeculativeRun<'_>, Vec<crate::round_timing::LeafVerifyTimes>), String> {
+        self.options.speculation.ok_or("this engine was loaded without speculation")?;
+        let (seqs, contexts) = self.prefilled(prompts)?;
+        let mut times = Vec::new();
+        let run = self.speculative_on(seqs, contexts, count, None, None, Some((delay, fail_round, &mut times)))?;
+        Ok((run, times))
     }
 
     /// The speculative rounds over standing sequences until every lane has
-    /// `count` tokens.
+    /// `count` tokens; with `deferred`, every verify round through the
+    /// deferred round ([`generate_speculative_deferred`](Self::generate_speculative_deferred)),
+    /// its times pushed.
     fn speculative_on<'p>(
         &'p self,
         mut seqs: Vec<crate::seq::Seq<'p>>,
@@ -1167,6 +1196,7 @@ impl FlashNextEngine {
         count: usize,
         mut drafter: Option<&mut dyn FnMut(usize, &[u32], u32) -> Vec<u32>>,
         on_round: Option<&mut dyn FnMut(RoundLogits<'_>)>,
+        mut deferred: Option<(std::time::Duration, Option<usize>, &mut Vec<crate::round_timing::LeafVerifyTimes>)>,
     ) -> Result<SpeculativeRun<'p>, String> {
         let speculation = self.options.speculation.ok_or("this engine was loaded without speculation")?;
         let lanes = seqs.len();
@@ -1243,13 +1273,7 @@ impl FlashNextEngine {
                         tokens
                     })
                     .collect();
-                let mut rows = vec![0u8; active.len() * columns * self.table.token_bytes()];
-                {
-                    let mut scratch: Vec<NgramContext> = active.iter().map(|&i| contexts[i].clone()).collect();
-                    let mut batch: Vec<(&mut NgramContext, &[u32])> =
-                        scratch.iter_mut().zip(&column_tokens).map(|(c, t)| (c, &t[..])).collect();
-                    self.table.begin_batch(&mut batch)?.finish(&mut rows)?;
-                }
+                let mut scratch: Vec<NgramContext> = active.iter().map(|&i| contexts[i].clone()).collect();
                 let lanes: Vec<VerifyLane<'_>> = active
                     .iter()
                     .zip(&drafts)
@@ -1263,8 +1287,45 @@ impl FlashNextEngine {
                     .collect();
                 let mut handles: Vec<_> =
                     seqs.iter_mut().enumerate().filter(|(i, _)| active.contains(i)).map(|(_, s)| s).collect();
-                let read = logits.round(active.len() * columns);
-                let runs = decode_flash_next_verify(&self.model, &self.pool, &mut handles, &lanes, window, &rows, read)?;
+                let runs = match deferred.as_mut() {
+                    None => {
+                        let mut rows = vec![0u8; active.len() * columns * self.table.token_bytes()];
+                        {
+                            let mut batch: Vec<(&mut NgramContext, &[u32])> =
+                                scratch.iter_mut().zip(&column_tokens).map(|(c, t)| (c, &t[..])).collect();
+                            self.table.begin_batch(&mut batch)?.finish(&mut rows)?;
+                        }
+                        let read = logits.round(active.len() * columns);
+                        decode_flash_next_verify(&self.model, &self.pool, &mut handles, &lanes, window, &rows, read)?
+                    }
+                    Some((delay, fail_round, times)) => {
+                        let index = rounds.len();
+                        let table = &self.table;
+                        let mut fill = |out: &mut [u8]| -> Result<(), String> {
+                            std::thread::sleep(*delay);
+                            if *fail_round == Some(index) {
+                                return Err(format!("round {index} has no rows, by the test"));
+                            }
+                            let mut batch: Vec<(&mut NgramContext, &[u32])> =
+                                scratch.iter_mut().zip(&column_tokens).map(|(c, t)| (c, &t[..])).collect();
+                            table.begin_batch(&mut batch)?.finish(out)
+                        };
+                        let mut round_times = crate::round_timing::LeafVerifyTimes::default();
+                        let wait = std::time::Duration::from_millis(u64::from(self.options.ngram.rows_wait_ms));
+                        let runs = decode_flash_next_verify_deferred(
+                            &self.model,
+                            &self.pool,
+                            &mut handles,
+                            &lanes,
+                            window,
+                            &mut fill,
+                            wait,
+                            &mut round_times,
+                        )?;
+                        times.push(round_times);
+                        runs
+                    }
+                };
                 logits.hand(&active, columns);
                 for (&lane, run) in active.iter().zip(runs) {
                     let committed: Vec<u32> = run.tokens.iter().map(|&t| t as u32).collect();

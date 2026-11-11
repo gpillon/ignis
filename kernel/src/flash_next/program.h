@@ -69,30 +69,47 @@ struct Sizes {
 // before it (`last`; -1 when the previous call recorded none): that round's span, and the device's
 // gap from its end to this round's start. One round late, so a round whose host never waits for
 // its stream to drain (the mapped draw) reads only events long complete. Made on first use; a
-// failure to make them leaves the spans untimed (0), never the round refused.
+// failure to make them leaves the spans untimed (0), never the round refused. A verify round
+// (speculative.cu) records two more in its slot, after its pass's launch and before its commit's,
+// and `last_verify` says which kind of round `last` was: a round reads the spans of its own kind
+// only, and the gap from either.
 struct RoundSpan {
   cudaEvent_t start[2] = {nullptr, nullptr};
   cudaEvent_t end[2] = {nullptr, nullptr};
+  cudaEvent_t pass_end[2] = {nullptr, nullptr};
+  cudaEvent_t commit_start[2] = {nullptr, nullptr};
   int last = -1;
+  bool last_verify = false;
   bool ready() {
-    if (start[0] == nullptr && start[1] == nullptr && end[0] == nullptr && end[1] == nullptr) {
-      for (cudaEvent_t *event : {&start[0], &start[1], &end[0], &end[1]}) {
+    cudaEvent_t *all[] = {&start[0], &start[1], &end[0], &end[1],
+                          &pass_end[0], &pass_end[1], &commit_start[0], &commit_start[1]};
+    if (!made) {
+      made = true;
+      for (cudaEvent_t *event : all) {
         if (cudaEventCreate(event) != cudaSuccess) {
           (void)cudaGetLastError();
+          *event = nullptr;
           break;
         }
       }
     }
-    return start[0] != nullptr && start[1] != nullptr && end[0] != nullptr && end[1] != nullptr;
+    for (cudaEvent_t *event : all) {
+      if (*event == nullptr) return false;
+    }
+    return true;
   }
   RoundSpan() = default;
   RoundSpan(const RoundSpan &) = delete;
   RoundSpan &operator=(const RoundSpan &) = delete;
   ~RoundSpan() {
-    for (cudaEvent_t event : {start[0], start[1], end[0], end[1]}) {
+    for (cudaEvent_t event : {start[0], start[1], end[0], end[1], pass_end[0], pass_end[1], commit_start[0],
+                              commit_start[1]}) {
       if (event != nullptr) cudaEventDestroy(event);
     }
   }
+
+ private:
+  bool made = false;
 };
 
 struct FlashNextModel {
@@ -215,12 +232,14 @@ int32_t finish_load(ignis_model &model, std::string *error);
 int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, const int32_t *token_ids,
                         uint64_t num_tokens, uint64_t start_position, const ignis_sampling_params *sampling,
                         const ignis_prefill_options *options, float *out_logits);
-// `source` (ignis_program_decode_deferred, or null) gives the lanes' n-gram rows in place of
-// `options->ngram_rows`: after the graph's launch when the graphs hold the n-gram gate, before the
-// staging copies otherwise.
+// `source` (ignis_program_decode_deferred, ignis_program_verify_deferred, or null) gives the lanes'
+// n-gram rows in place of `options->ngram_rows`: after the graph's launch when the graphs hold the
+// n-gram gate, before the staging copies otherwise. `verify_times` (or null) is a verify round's
+// (program_verify).
 int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *const *sequences,
                        uint64_t batch_size, const ignis_sampling_params *sampling, int32_t *out_token_ids,
-                       const ignis_decode_options *options, const ignis_ngram_rows_source *source = nullptr);
+                       const ignis_decode_options *options, const ignis_ngram_rows_source *source = nullptr,
+                       ignis_verify_round_times *verify_times = nullptr);
 // Captures a round's graph per width 1..decode_lanes; never fails a width
 // for good (it stays eager). *error names the last width that failed.
 int32_t capture_decode_graphs(ignis_model *model, ignis_seq_pool *pool, uint32_t *out_ready_mask,
@@ -253,10 +272,12 @@ int32_t mtp_entries(FlashNextModel &fn, const Context &ctx, const Batch &batch, 
                     const std::vector<MediaRun> *media = nullptr);
 
 // The verify round (spec flash-next/07, speculative.cu): ignis_program_decode with a speculative
-// window on a load with one, after program_decode's own checks.
+// window on a load with one, after program_decode's own checks. `source` and `times` as
+// program_decode's (ignis_program_verify_deferred), or null.
 int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *const *sequences,
                        uint64_t batch_size, const ignis_sampling_params *sampling, int32_t *out_token_ids,
-                       const ignis_decode_options *options);
+                       const ignis_decode_options *options, const ignis_ngram_rows_source *source = nullptr,
+                       ignis_verify_round_times *times = nullptr);
 // Its pass and commit graphs per width that verifies; a width that fails stays eager.
 int32_t capture_verify_graphs(ignis_model *model, ignis_seq_pool *pool, std::string *error);
 // ignis_program_stats' verify_graph_ready_mask.

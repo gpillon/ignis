@@ -32,7 +32,7 @@ pub struct FlashNextCounters {
     /// lends and hand-backs, and what the hand-backs evicted and copied.
     pub lending: LendingCounters,
     pub ngram: NgramCounters,
-    /// The plain decode rounds' host phases.
+    /// The decode rounds' host phases, plain and verify.
     pub round: RoundTimesReading,
 }
 
@@ -75,7 +75,7 @@ impl FlashNextCounterSource {
         }
     }
 
-    /// Where the leaf records its plain decode rounds.
+    /// Where the leaf records its decode rounds.
     pub fn round_times(&self) -> &RoundTimes {
         &self.round
     }
@@ -139,20 +139,26 @@ mod tests {
         assert_eq!((reading.slots_capacity, reading.transfers, reading.lending), (lent, 0, lending));
     }
 
-    /// The rounds the leaf records through the source are in its next
-    /// reading.
+    /// The rounds the leaf records through the source, plain and verify, are
+    /// in its next reading, each under its own kind.
     #[test]
     fn a_source_reads_the_rounds_the_leaf_records() {
-        use crate::round_timing::{LeafRoundTimes, NgramMarks, RoundMarks, RoundPhase};
+        use crate::round_timing::{DeviceSpan, LeafRoundTimes, LeafVerifyTimes, NgramMarks, RoundKind, RoundMarks, RoundPhase};
         let source = FlashNextCounterSource::new(Arc::new(ResidencyMirror::new()), [0; KClass::COUNT], Arc::new(NgramCounts::default()));
         let now = std::time::Instant::now();
         let marks = RoundMarks { entered: now, called: now, ngram: NgramMarks::at(now), returned: now, finished: now };
         let leaf = LeafRoundTimes { wait_nanos: 7_000_000, replayed: true, ..LeafRoundTimes::default() };
         assert!(source.round_times().record_round(&marks, &leaf, None, 1));
+        let verify = LeafVerifyTimes { cut_nanos: 30_000, replayed: true, ..LeafVerifyTimes::default() };
+        assert!(source.round_times().record_verify(&marks, &verify, None, 1, 3));
         let round = source.read().round;
-        assert_eq!(round.lanes, 1);
-        assert_eq!(round.host[RoundPhase::Wait.index()].sum_nanos, 7_000_000);
-        assert_eq!(round.host[RoundPhase::Between.index()].count(), 0);
-        assert_eq!(round.gap.count(), 0);
+        let plain = round.of(RoundKind::Plain);
+        assert_eq!(plain.lanes, 1);
+        assert_eq!(plain.host[RoundPhase::Wait.index()].sum_nanos, 7_000_000);
+        assert_eq!(plain.host[RoundPhase::Between.index()].count(), 0);
+        assert_eq!(plain.device[DeviceSpan::Gap.index()].count(), 0);
+        let verify = round.of(RoundKind::Verify);
+        assert_eq!((verify.lanes, verify.tokens), (1, 3));
+        assert_eq!(verify.host[RoundPhase::Cut.index()].sum_nanos, 30_000);
     }
 }

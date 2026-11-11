@@ -78,7 +78,10 @@ the embedding and the first layer, and the second layer, where the rows are
 first used, waits for them on the card. A token no longer waits for its reads
 before the card starts, so the card's idle time between two tokens shrinks by
 about the time the reads take, up to the first layer's. The rows are the same
-bytes as before, so the output does not change.
+bytes as before, so the output does not change. A speculative round
+([the MTP head](flash-next-mtp.md)) works the same way: its pass over the
+pending token and its drafts starts before the rows of all those positions
+are read, and they are bounded by the same wait.
 
 The wait on the card is bounded by `--ngram-rows-wait-ms`, 1000 ms by
 default and at most 1900 ms, because Windows resets a card whose kernel runs

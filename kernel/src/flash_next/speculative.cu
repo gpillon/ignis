@@ -14,6 +14,11 @@
 // atomic: no lane's frontier moves unless both passes succeeded. GitHub #315 (ADR 0048): with the
 // lane's reasoning block open, a stop id among the drafts is cut before and a stop id pending is
 // replaced, `</think>` pending in its place (kernel/include/ignis_reasoning_redirect.h).
+//
+// The width's graphs take the decode graphs' n-gram gate and mapped hand-backs (ngram_gate.h,
+// under the same switches): the pass waits on the device for every column's rows, which the host
+// gathers after its launch (ignis_program_verify_deferred), and hands back its accept; the commit
+// hands back the next drafts. The host spins on those instead of a copy and a synchronize each.
 
 #include "program.h"
 
@@ -31,11 +36,16 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace ignis::flash_next {
+
+// A verify round's widest call fits the n-gram gate's block and its mapped hand-backs.
+static_assert(verify::kMaxRows <= kGateMaxRows && verify::kMaxLanes <= IGNIS_DECODE_MAX_BATCH,
+              "the verify round's rows and lanes fit ngram_gate.h's block");
 
 namespace {
 
@@ -78,8 +88,17 @@ int32_t run_pass(ignis_model *model, FlashNextModel &fn, const Context &ctx, con
     *error = std::string("the head: ") + fn_last_error();
     return -1;
   }
-  return verify::accept(state, fn.g, width, window, model->sampling_decode_logits->p, model->sampling_decode_configs->p,
-                        stream, error);
+  if (verify::accept(state, fn.g, width, window, model->sampling_decode_logits->p, model->sampling_decode_configs->p,
+                     stream, error) != 0) {
+    return -1;
+  }
+  // A pass graph captured with the mapped hand-back publishes its accept last (ngram_gate.h).
+  if (fn.ngram_gate.publish_accept(static_cast<const int32_t *>(state.licensed->p), width * (window + 1),
+                                   static_cast<const int32_t *>(state.accepted->p), width, stream) != 0) {
+    *error = std::string("the mapped accept: ") + ngram_gate_error();
+    return -1;
+  }
+  return 0;
 }
 
 // The MTP head's drafting between the fold and the restore (spec flash-next/07 phase D): the
@@ -172,9 +191,19 @@ int32_t run_commit(ignis_model *model, FlashNextModel &fn, const Context &ctx, c
   const auto *slots = static_cast<const int32_t *>(fn.slots->p);
   if (verify::fold(state, sections, width, window, slots, model->stream, error) != 0) return -1;
   if (fn.mtp != nullptr && run_drafts(model, fn, ctx, sections, width, error) != 0) return -1;
-  return verify::restore(state, sections, fn.g, width, window, slots, static_cast<const int32_t *>(fn.positions->p),
-                         model->stream, error,
-                         fn.rope_deltas);
+  if (verify::restore(state, sections, fn.g, width, window, slots, static_cast<const int32_t *>(fn.positions->p),
+                      model->stream, error,
+                      fn.rope_deltas) != 0) {
+    return -1;
+  }
+  // A commit graph captured with the mapped hand-back publishes the next drafts last (ngram_gate.h).
+  const bool drafted = fn.mtp != nullptr;
+  if (fn.ngram_gate.publish_drafts(drafted ? static_cast<const int32_t *>(state.drafts_out->p) : nullptr,
+                                   drafted ? width * window : 0, model->stream) != 0) {
+    *error = std::string("the mapped drafts: ") + ngram_gate_error();
+    return -1;
+  }
+  return 0;
 }
 
 // Begins a capture, runs `body`, ends it and instantiates. A failure leaves *exec null.
@@ -212,6 +241,16 @@ int32_t capture_verify_graphs(ignis_model *model, ignis_seq_pool *pool, std::str
   verify::Sections sections;
   if (!verify::sections_of(*pool, fn.g, gdn_layers_of(fn), &sections, error)) return -1;
   cudaStream_t stream = model->stream;
+  // The n-gram gate and the mapped hand-backs (ngram_gate.h) as the decode graphs just took them:
+  // capture_decode_graphs read the switches and made the block, sized for these columns too.
+  const bool gate = fn.ngram_gate.gated();
+  const bool publish = fn.ngram_gate.publishes();
+  const auto armed = [&](bool with_gate, auto body) {
+    fn.ngram_gate.arm(with_gate, publish);
+    const int32_t rc = body();
+    fn.ngram_gate.disarm();
+    return rc;
+  };
   for (uint32_t width = 1; width <= fn.decode_lanes; ++width) {
     const std::size_t at = width - 1;
     for (cudaGraphExec_t *exec : {&state.pass_exec[at], &state.commit_exec[at]}) {
@@ -223,18 +262,23 @@ int32_t capture_verify_graphs(ignis_model *model, ignis_seq_pool *pool, std::str
     std::string failure;
     const bool ok =
         capture(stream, fn, &state.pass_exec[at], &failure,
-                [&] { return run_pass(model, fn, views.ctx, sections, width, &failure); }) &&
+                [&] { return armed(gate, [&] { return run_pass(model, fn, views.ctx, sections, width, &failure); }); }) &&
         capture(stream, fn, &state.commit_exec[at], &failure,
-                [&] { return run_commit(model, fn, views.ctx, sections, width, &failure); });
+                [&] { return armed(false, [&] { return run_commit(model, fn, views.ctx, sections, width, &failure); }); });
     state.ready[at] = ok;
     if (!ok) *error = "width " + std::to_string(width) + " verify: " + failure;
   }
+  fn.ngram_gate.set_verify_captured(gate, publish);
   return 0;
 }
 
 int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *const *sequences, uint64_t batch_size,
                        const ignis_sampling_params *sampling, int32_t *out_token_ids,
-                       const ignis_decode_options *options) {
+                       const ignis_decode_options *options, const ignis_ngram_rows_source *source,
+                       ignis_verify_round_times *times) {
+  // The round's host times (ignis_verify_round_times) start at the call's entry.
+  using Clock = std::chrono::steady_clock;
+  const auto entered = Clock::now();
   const auto refuse = [](const std::string &why) {
     step::set_error("ignis_program_decode: " + why);
     return -1;
@@ -305,11 +349,44 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
     }
   }
 
-  const auto began = std::chrono::steady_clock::now();
+  const auto began = Clock::now();
   cudaStream_t stream = model->stream;
   const std::size_t row_bytes = static_cast<std::size_t>(g.ngram_heads) * g.ngram_row_bytes();
   const std::size_t lane_bytes = batch_size * sizeof(int32_t);
+  const std::size_t ngram_bytes = rows * row_bytes;
   std::string error;
+  verify::Sections sections;
+  if (!verify::sections_of(*pool, g, gdn_layers_of(fn), &sections, &error)) return refuse(error);
+  const std::size_t at = width - 1;
+  const bool use_graph = state.ready[at] && fn.captured_pool == pool;
+  // Graphs captured with the n-gram gate take every column's rows in the gate's mapped block, a
+  // source's after the pass's launch; with the mapped hand-backs the pass returns its accept there
+  // and the commit the next drafts (ngram_gate.h). A round whose logits are copied out waits for
+  // its stream as before.
+  const bool gated = use_graph && fn.ngram_gate.verify_gated();
+  const bool published = use_graph && fn.ngram_gate.verify_publishes() && options->out_logits == nullptr;
+  const bool rows_after_launch = gated && source != nullptr;
+  // A source's rows (ignis_program_verify_deferred) before the staging copies, unless they come
+  // after the pass's launch.
+  std::vector<uint8_t> sourced;
+  const uint8_t *host_rows = options->ngram_rows;
+  if (source != nullptr && !rows_after_launch) {
+    sourced.resize(ngram_bytes);
+    if (source->fill(source->context, sourced.data(), ngram_bytes) != 0) {
+      return refuse("the n-gram rows' source has none for this round");
+    }
+    host_rows = sourced.data();
+  }
+  uint64_t ticket = 0;
+  if (gated || published) {
+    // The previous round's graphs are done with the block: its host saw their hand-backs, or
+    // synchronized.
+    ticket = fn.ngram_gate.begin(rows_after_launch ? source->wait_nanos : 0);
+    if (gated && !rows_after_launch) {
+      std::memcpy(fn.ngram_gate.rows(), host_rows, ngram_bytes);
+      fn.ngram_gate.deliver(ticket);
+    }
+  }
   const auto stage = [&](void *dst, const void *src, std::size_t bytes, const char *what) {
     return check_cuda(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream), std::string("staging ") + what,
                       &error);
@@ -319,7 +396,7 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
             stage(fn.slots->p, slots.data(), lane_bytes, "the slots") &&
             stage(fn.positions->p, positions.data(), lane_bytes, "the positions") &&
             (!fn.vision() || stage(fn.rope_deltas, rope_deltas.data(), lane_bytes, "the rope deltas")) &&
-            stage(fn.ngram_rows->p, options->ngram_rows, rows * row_bytes, "the n-gram rows") &&
+            (gated || stage(fn.ngram_rows->p, host_rows, ngram_bytes, "the n-gram rows")) &&
             stage(state.valid_columns->p, valid.data(), lane_bytes, "the valid columns") &&
             stage(state.extents->p, extents.data(), lane_bytes, "the extents") &&
             // The accept RNG's position base is the frontier, as a one-token round keys its draw.
@@ -327,42 +404,85 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
             stage(state.anchors->p, anchors.data(), lane_bytes, "the anchors") &&
             (k == 0 || stage(state.drafts->p, drafts.data(), drafts.size() * sizeof(int32_t), "the drafts"));
   if (!ok) return refuse(error);
+  const auto staged_at = Clock::now();
 
-  verify::Sections sections;
-  if (!verify::sections_of(*pool, g, gdn_layers_of(fn), &sections, &error)) return refuse(error);
-  const std::size_t at = width - 1;
-  const bool use_graph = state.ready[at] && fn.captured_pool == pool;
   Views views = views_of(fn, pool);
   const auto fail = [&](const std::string &what) {
     (void)ignis_residency_join(fn.residency, stream);
     (void)cudaStreamSynchronize(stream);
     return refuse("the verify round failed: " + what + "; its lanes are not usable past it, release them");
   };
+  // A replayed round's events, for a caller that asks for its times (program.h RoundSpan): before
+  // the pass's launch, after it, before the commit's and after it, in the slot the timed round
+  // before did not use; that round's slot is read at the end. A failed record leaves the spans
+  // untimed, never the round failed.
+  bool spanned = use_graph && times != nullptr && fn.round_span.ready();
+  const int previous_slot = fn.round_span.last;
+  const bool previous_verify = fn.round_span.last_verify;
+  const int this_slot = previous_slot == 0 ? 1 : 0;
+  fn.round_span.last = -1;
+  const auto record_span = [&](cudaEvent_t event) {
+    if (cudaEventRecord(event, stream) == cudaSuccess) return true;
+    (void)cudaGetLastError();
+    return false;
+  };
 
   // The pass.
   if (use_graph) {
-    ok = ignis_residency_join(fn.residency, stream) == 0 &&
-         check_cuda(cudaGraphLaunch(state.pass_exec[at], stream), "cudaGraphLaunch(verify pass)", &error);
+    ok = ignis_residency_join(fn.residency, stream) == 0;
+    spanned = ok && spanned && record_span(fn.round_span.start[this_slot]);
+    ok = ok && check_cuda(cudaGraphLaunch(state.pass_exec[at], stream), "cudaGraphLaunch(verify pass)", &error);
+    spanned = ok && spanned && record_span(fn.round_span.pass_end[this_slot]);
     if (!ok && error.empty()) error = std::string("ignis_residency_join: ") + ignis_residency_last_error();
+    // A host that will not block in a synchronize flushes the driver's queue once, so the pass
+    // starts now rather than at the driver's next submission.
+    if (ok && (gated || published) && cudaStreamQuery(stream) == cudaErrorNotReady) (void)cudaGetLastError();
   } else {
     ok = run_pass(model, fn, views.ctx, sections, width, &error) == 0;
   }
+  const auto launched_at = Clock::now();
+  // The gate's rows from the source, while the pass's first layers run: delivered, or the ticket
+  // aborted (the gate then zeroes the device's rows, and the round fails below).
+  if (rows_after_launch) {
+    if (ok && source->fill(source->context, fn.ngram_gate.rows(), ngram_bytes) == 0) {
+      fn.ngram_gate.deliver(ticket);
+    } else {
+      fn.ngram_gate.abort(ticket);
+      if (ok) error = "the n-gram rows' source had none after the pass's launch";
+      ok = false;
+    }
+  }
   std::vector<int32_t> licensed(rows, 0), accepted(batch_size, 0);
-  // The round's logits copy (GitHub #329 item 5): every column's row, read before the commit, whose
-  // MTP head writes its own logits into the same buffer.
-  ok = ok && (options->out_logits == nullptr ||
-              check_cuda(cudaMemcpyAsync(options->out_logits, model->sampling_decode_logits->p,
-                                         rows * static_cast<std::size_t>(g.vocab) * sizeof(uint16_t),
-                                         cudaMemcpyDeviceToHost, stream),
-                         "reading the logits", &error));
-  ok = ok &&
-       check_cuda(cudaMemcpyAsync(licensed.data(), state.licensed->p, rows * sizeof(int32_t), cudaMemcpyDeviceToHost,
-                                  stream),
-                  "reading the licensed tokens", &error) &&
-       check_cuda(cudaMemcpyAsync(accepted.data(), state.accepted->p, lane_bytes, cudaMemcpyDeviceToHost, stream),
-                  "reading the accepted counts", &error) &&
-       check_cuda(cudaStreamSynchronize(stream), "the pass's synchronize", &error);
+  if (published && ok) {
+    // The pass's last kernel wrote its accept, then the ticket: every node before it is done.
+    ok = fn.ngram_gate.await_accepted(ticket, stream, &error) == 0;
+    if (ok) {
+      std::copy(fn.ngram_gate.licensed(), fn.ngram_gate.licensed() + rows, licensed.begin());
+      std::copy(fn.ngram_gate.accepted(), fn.ngram_gate.accepted() + batch_size, accepted.begin());
+    }
+  } else {
+    // The round's logits copy (GitHub #329 item 5): every column's row, read before the commit, whose
+    // MTP head writes its own logits into the same buffer.
+    ok = ok && (options->out_logits == nullptr ||
+                check_cuda(cudaMemcpyAsync(options->out_logits, model->sampling_decode_logits->p,
+                                           rows * static_cast<std::size_t>(g.vocab) * sizeof(uint16_t),
+                                           cudaMemcpyDeviceToHost, stream),
+                           "reading the logits", &error));
+    ok = ok &&
+         check_cuda(cudaMemcpyAsync(licensed.data(), state.licensed->p, rows * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                    stream),
+                    "reading the licensed tokens", &error) &&
+         check_cuda(cudaMemcpyAsync(accepted.data(), state.accepted->p, lane_bytes, cudaMemcpyDeviceToHost, stream),
+                    "reading the accepted counts", &error) &&
+         check_cuda(cudaStreamSynchronize(stream), "the pass's synchronize", &error);
+  }
+  // The rows the gate let through were this round's, or the round fails: aborted, past its bound.
+  if (ok && gated) {
+    error = fn.ngram_gate.refusal(ticket);
+    ok = error.empty();
+  }
   if (!ok) return fail(error);
+  const auto waited_at = Clock::now();
 
   // The host half: each lane's run, [a, d_1 .. d_n] with licensed[n] after it, and its cut.
   std::vector<int32_t> committed(batch_size, 0), pending(batch_size, -1), run(columns, 0);
@@ -402,16 +522,28 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
     }
     ok = stage(state.chain_positions->p, chain.data(), chain.size() * sizeof(int32_t), "the chain's positions");
   }
+  const auto cut_at = Clock::now();
   if (ok && use_graph) {
+    spanned = spanned && record_span(fn.round_span.commit_start[this_slot]);
     ok = check_cuda(cudaGraphLaunch(state.commit_exec[at], stream), "cudaGraphLaunch(verify commit)", &error);
+    spanned = ok && spanned && record_span(fn.round_span.end[this_slot]);
+    if (ok && published && cudaStreamQuery(stream) == cudaErrorNotReady) (void)cudaGetLastError();
   } else if (ok) {
     ok = run_commit(model, fn, views.ctx, sections, width, &error) == 0;
   }
-  ok = ok && (!mtp || check_cuda(cudaMemcpyAsync(next_drafts.data(), state.drafts_out->p,
-                                                 next_drafts.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream),
-                                 "reading the drafts", &error));
-  ok = ok && check_cuda(cudaStreamSynchronize(stream), "the commit's synchronize", &error);
+  const auto commit_launched_at = Clock::now();
+  if (published && ok) {
+    // The commit's last kernel wrote the next drafts, then the ticket: every node before it is done.
+    ok = fn.ngram_gate.await_drawn(ticket, stream, &error) == 0;
+    if (ok) std::copy(fn.ngram_gate.drafts(), fn.ngram_gate.drafts() + next_drafts.size(), next_drafts.begin());
+  } else {
+    ok = ok && (!mtp || check_cuda(cudaMemcpyAsync(next_drafts.data(), state.drafts_out->p,
+                                                   next_drafts.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream),
+                                   "reading the drafts", &error));
+    ok = ok && check_cuda(cudaStreamSynchronize(stream), "the commit's synchronize", &error);
+  }
   if (!ok) return fail(error);
+  const auto commit_waited_at = Clock::now();
 
   // The penalty rows: at temperature > 0 the accept counted every licensed token; the ones past a
   // cut run were never emitted, so their counts come back off, and a redirected lane's count of the
@@ -442,10 +574,49 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
     if (options->out_extents != nullptr) options->out_extents[i] = static_cast<uint32_t>(extents[i]);
     if (options->out_permitted_probs != nullptr) options->out_permitted_probs[i] = 0.0F;
   }
+  const auto committed_at = Clock::now();
   model->last_step_micros = static_cast<uint64_t>(
-      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count());
+      std::chrono::duration_cast<std::chrono::microseconds>(committed_at - began).count());
   model->last_step_kernel_count = static_cast<uint64_t>(g.layers);
   model->last_step_graph_launches = use_graph ? 2 : 0;
+  if (times != nullptr) {
+    const auto nanos = [](Clock::duration d) {
+      return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count());
+    };
+    const auto elapsed = [](cudaEvent_t from, cudaEvent_t to) -> uint64_t {
+      float ms = 0.0F;
+      if (cudaEventElapsedTime(&ms, from, to) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
+      }
+      return ms > 0.0F ? static_cast<uint64_t>(static_cast<double>(ms) * 1e6) : 0;
+    };
+    times->prepare_nanos = nanos(began - entered);
+    times->staging_nanos = nanos(staged_at - began);
+    times->launch_nanos = nanos(launched_at - staged_at);
+    times->wait_nanos = nanos(waited_at - launched_at);
+    times->cut_nanos = nanos(cut_at - waited_at);
+    times->commit_launch_nanos = nanos(commit_launched_at - cut_at);
+    times->commit_wait_nanos = nanos(commit_waited_at - commit_launched_at);
+    times->commit_nanos = nanos(committed_at - commit_waited_at);
+    // The timed round before this one: its three spans when it was a verify round, and the gap
+    // from its end to this round's start whichever it was. Its events are long complete; this
+    // round's start ran before any of its pass.
+    const bool previous = spanned && previous_slot >= 0;
+    const RoundSpan &span = fn.round_span;
+    const bool spans = previous && previous_verify;
+    times->device_pass_nanos = spans ? elapsed(span.start[previous_slot], span.pass_end[previous_slot]) : 0;
+    times->device_cut_nanos = spans ? elapsed(span.pass_end[previous_slot], span.commit_start[previous_slot]) : 0;
+    times->device_commit_nanos = spans ? elapsed(span.commit_start[previous_slot], span.end[previous_slot]) : 0;
+    times->device_gap_nanos = previous ? elapsed(span.end[previous_slot], span.start[this_slot]) : 0;
+    times->replayed = use_graph ? 1 : 0;
+    times->rows_after_launch = rows_after_launch ? 1 : 0;
+    times->reserved = 0;
+  }
+  if (spanned) {
+    fn.round_span.last = this_slot;
+    fn.round_span.last_verify = true;
+  }
   return 0;
 }
 

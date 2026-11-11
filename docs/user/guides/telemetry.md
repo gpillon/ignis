@@ -81,26 +81,36 @@ what reuse held or gave up, the VRAM plan, decoded tokens, forced thinking
 closes, and decision counters with the answer-mass histogram ([ADR 0017](../../adr/0017-prometheus-metrics.md)).
 
 From 0.11.0, a Flash-Next load also times where a decoded token's wall time
-goes on the host, around the graph the card runs. Every plain decode round,
-one token a lane, that replays its captured graph (with speculation off,
-every round but a constrained one) adds to
-`ignis_decode_round_host_seconds{phase=...}`, one
-histogram per step of the round: `prepare`, `staging`, `launch`, `wait` (the
-launch's return to the drawn token on the host), `commit`, `finish`, and
-`between`, the time from one round back to the next (the engine's loop and the
-streaming), counted only when nothing else, such as a prefill, ran in between.
-The n-gram rows' reads (`ngram_hash`, `ngram_file_wait` for the reads the RAM
-cache missed, `ngram_copy`) run after the launch, while the card runs the
-round's first layer ([the rows of a decode round](../configuration/ngram-cache.md#the-rows-of-a-decode-round)),
+goes on the host, around the graphs the card runs. Every decode round that
+replays its captured graphs (every round but a constrained one) adds to
+`ignis_decode_round_host_seconds{round=...,phase=...}`, one histogram per
+kind of round and step of the round. `round="plain"` is a round of one token
+a lane (speculation off); `round="verify"` is a speculative round
+([the MTP head](../configuration/flash-next-mtp.md)), which runs a pass over the
+lane's drafts, cuts the run the card accepted, then commits it. Both have
+`prepare`, `staging`, `launch` (a verify round's pass), `wait` (the launch's
+return to the drawn token on the host; a verify round's to its pass's
+verdict), `commit`, `finish`, and `between`, the time from one round back to
+the next (the engine's loop and the streaming), counted only when nothing
+else, such as a prefill, ran in between. A verify round adds `cut` (the runs
+cut at their stop tokens and the commit's inputs sent), `commit_launch` and
+`commit_wait` (to the next round's drafts on the host). The n-gram rows'
+reads (`ngram_hash`, `ngram_file_wait` for the reads the RAM cache missed,
+`ngram_copy`) run after the launch, while the card runs the round's first
+layer ([the rows of a decode round](../configuration/ngram-cache.md#the-rows-of-a-decode-round)),
 and `wait` counts only the time the host waits beside them; every phase is a
 host time, so they add up to the wall time per token.
-`ignis_decode_round_device_seconds` reads the card's side off timing events:
-`span="graph"` is the graph's own run, so `wait` plus the n-gram phases less it
-is the host's and the driver's latency, and `span="gap"` is the card's idle
-time from one round's graph to the next one's, timed when `between` is.
-`ignis_decode_round_lanes_total` counts the lanes the rounds served: a phase's
-`_sum` divided by it is that phase's seconds per token. A constrained round
-(a permitted set) and a verify round are not timed. The full list is in
-[Metrics](../reference/metrics.md).
+`ignis_decode_round_device_seconds{round=...,span=...}` reads the card's side
+off timing events: a plain round's `span="graph"` is its graph's own run, so
+`wait` plus the n-gram phases less it is the host's and the driver's
+latency; a verify round's `pass` and `commit` are its two graphs, and its
+`cut` is the card's idle time between them while the host cut the runs.
+`span="gap"` is the card's idle time from one round's graphs to the next
+one's, timed when `between` is. `ignis_decode_round_tokens_total{round=...}`
+counts the tokens the rounds committed (a lane of a verify round commits from
+one token to its drafts plus one), and `ignis_decode_round_lanes_total` the lanes they
+served: a phase's `_sum` divided by the tokens is that phase's seconds per
+token. A constrained round (a permitted set) is not timed. The full list is
+in [Metrics](../reference/metrics.md).
 
 The Playground's **Monitor** tab scrapes the same exposition. It scrapes every 2-5 s while the tab is visible and stops while the tab is hidden (so a tab left open does not keep a scale-to-zero deployment awake), scraping again when the tab shows.

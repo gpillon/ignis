@@ -72,6 +72,42 @@ pub struct IgnisRoundHostTimes {
     pub rows_after_launch: u32,
 }
 
+/// 1:1 with `struct ignis_verify_round_times`: a Flash-Next verify round's
+/// host segments in nanoseconds, each ending where the next begins, and,
+/// one round late, the previous timed verify round's pass, cut and commit
+/// on the device and the device's gap from the previous timed round of
+/// either kind to this one (0 without one). `size` is set by the caller;
+/// `replayed` is 1 for a round that replayed both its graphs, and a round
+/// that wrote nothing leaves it 0. `rows_after_launch` is 1 when the rows'
+/// source ran after the pass's launch, inside `wait_nanos`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IgnisVerifyRoundTimes {
+    pub size: u32,
+    pub replayed: u32,
+    pub prepare_nanos: u64,
+    pub staging_nanos: u64,
+    pub launch_nanos: u64,
+    pub wait_nanos: u64,
+    pub cut_nanos: u64,
+    pub commit_launch_nanos: u64,
+    pub commit_wait_nanos: u64,
+    pub commit_nanos: u64,
+    pub device_pass_nanos: u64,
+    pub device_cut_nanos: u64,
+    pub device_commit_nanos: u64,
+    pub device_gap_nanos: u64,
+    pub rows_after_launch: u32,
+    pub reserved: u32,
+}
+
+impl IgnisVerifyRoundTimes {
+    /// An empty record with its `size` set, as the leaf asks.
+    pub fn sized() -> Self {
+        Self { size: std::mem::size_of::<Self>() as u32, ..Self::default() }
+    }
+}
+
 /// 1:1 with `struct ignis_ngram_rows_source`: a deferred round's n-gram
 /// rows, which the leaf asks for through `fill` (after the graph's launch
 /// on a load whose graphs hold the n-gram gate, before its staging
@@ -247,6 +283,18 @@ mod tests {
         assert_eq!(std::mem::offset_of!(IgnisRoundHostTimes, device_gap_nanos), 48);
         assert_eq!(std::mem::offset_of!(IgnisRoundHostTimes, replayed), 56);
         assert_eq!(std::mem::offset_of!(IgnisRoundHostTimes, rows_after_launch), 60);
+    }
+
+    /// `ignis_verify_round_times`: two u32, twelve u64 segments and spans,
+    /// two u32; the leaf pins the same numbers.
+    #[test]
+    fn the_verify_round_times_mirror_is_the_leaf_structs_layout() {
+        assert_eq!(std::mem::size_of::<IgnisVerifyRoundTimes>(), 112);
+        assert_eq!(std::mem::offset_of!(IgnisVerifyRoundTimes, prepare_nanos), 8);
+        assert_eq!(std::mem::offset_of!(IgnisVerifyRoundTimes, device_pass_nanos), 72);
+        assert_eq!(std::mem::offset_of!(IgnisVerifyRoundTimes, device_gap_nanos), 96);
+        assert_eq!(std::mem::offset_of!(IgnisVerifyRoundTimes, rows_after_launch), 104);
+        assert_eq!(IgnisVerifyRoundTimes::sized().size, 112);
     }
 
     /// `ignis_ngram_rows_source`: two u32, the bound, the fill and its
