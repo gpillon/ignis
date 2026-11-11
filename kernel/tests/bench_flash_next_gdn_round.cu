@@ -10,8 +10,8 @@
 // copy at the graph's head. Variants: `today` (gdn::run with fusion.h's GdnChain off, the round's
 // route before the chain) and the decode
 // chain's routes (gdn_decode.h): `unfused` (gdn::run's five stages, the GEMVs with their codes
-// loaded at once), `fused` (three stages), each plain or `+pdl` (every launch a programmatic
-// dependent of the one before it, its weights or state loaded before its wait), the fused
+// loaded at once), `fused` (three stages), each plain or `+pdl` (every launch after the first a
+// programmatic dependent of the one before it, its weights or state loaded before its wait), the fused
 // recurrence at 8 warps a CTA, or 16 or 32 (`/w16`, `/w32`). `mix only` is the same graph with no
 // GDN core, for the core's share.
 //

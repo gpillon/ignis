@@ -836,7 +836,7 @@ add_executable(ignis_kernel_flash_next_qsa_round_bench bench_flash_next_qsa_roun
 target_include_directories(ignis_kernel_flash_next_qsa_round_bench
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(ignis_kernel_flash_next_qsa_round_bench PRIVATE ignis_kernel ignis_vendor)
-# The decode GEMV experiment (phase 1): the GDN layer's two FP8 row-scale projections at 1, 3 and 8
+# The decode GEMV experiment (GitHub #580): the GDN layer's two FP8 row-scale projections at 1, 3 and 8
 # rows, today's kernels against CUDA-core and tensor-core candidates, speed and numerical distance.
 # A tool, NOT a CTest. Its E4M3 MMA candidates are the sm_120a set's (GitHub #456).
 add_executable(ignis_kernel_flash_next_gemv_bench bench_flash_next_gemv.cu)

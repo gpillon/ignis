@@ -232,10 +232,13 @@ __global__ void hc_norm(const __nv_bfloat16 *__restrict__ hidden, const __nv_bfl
 // inj[s] = bf16(2 * bf16(sigmoid(bf16(raw / streams)))), raw = the inject
 // matvec's output s rounded to BF16 as a linear's output is: its per-stream
 // partials (`part`, one row's [streams][streams]) summed in stream order.
+// kCoherent: the partials by coherent loads (__ldcg), for a programmatic
+// dependent that reads them below its wait (hc_overlap_up); the same values.
+template <bool kCoherent = false>
 __device__ __forceinline__ float inject_weight(const float *part, int32_t s, int32_t streams) {
   float raw = 0.0F;
   for (int32_t q = 0; q < streams; ++q) {
-    raw += part[q * streams + s];
+    raw += kCoherent ? __ldcg(part + q * streams + s) : part[q * streams + s];
   }
   const float scaled = bf(bf(raw) / static_cast<float>(streams));
   return bf(2.0F * bf(sigmoid(scaled)));
@@ -1018,7 +1021,7 @@ __global__ void __launch_bounds__(kThreads)
   if (inject_part != nullptr && blockIdx.x == 0 && tid < kRows * streams) {
     const int32_t t = tid / streams;
     const int32_t q = tid % streams;
-    inj[t * streams + q] = inject_weight(inject_part + t * streams * streams, q, streams);
+    inj[t * streams + q] = inject_weight<true>(inject_part + t * streams * streams, q, streams);
   }
   __syncthreads();
 
@@ -1138,7 +1141,11 @@ static_assert(kDecodeRows * kOverlapHidden * sizeof(__nv_bfloat16) +
               "the overlap route's rows outgrow the default dynamic shared memory");
 
 // The rows up to which the overlap route's up launch is a programmatic dependent of its down
-// launch (measured at 1, 3 and 8 rows: it pays at one).
+// launch: it pays at one row and loses at three and eight (bench_flash_next_round_kernels,
+// 2026-11-11, a run of its own and not the one the route's figures above come from, so its plain
+// figures at 3 and 8 rows differ from those by up to 0.6 us: us a layer's two mixes with the
+// dependency against without it, 1 row 15.98 against 17.79, 3 rows 26.68 against 24.93, 8 rows
+// 45.00 against 39.66).
 constexpr int32_t kOverlapDependentRows = 1;
 
 // The overlap route's two launches for `kRows` rows; `kind` other than kNothing only at one row
@@ -1171,10 +1178,8 @@ bool overlap_launch(const HcWeights &w, const __nv_bfloat16 *in, const __nv_bflo
     return false;
   }
   // At one row a programmatic dependent of the down launch where the device has them
-  // (pdl_launch.cuh); past it a plain launch, whose griddepcontrol.wait returns at once
-  // (bench_flash_next_round_kernels, 2026-11-11, us a layer's two mixes against the same route
-  // without the dependency: 1 row 15.98 against 17.79, 3 rows 26.68 against 24.93, 8 rows 45.00
-  // against 39.66).
+  // (pdl_launch.cuh); past it a plain launch, with no wait compiled in (kDependent). The
+  // dependency's own figures are kOverlapDependentRows'.
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = dim3(kOverlapHidden / (2 * kWarps));
   cfg.blockDim = dim3(kThreads);

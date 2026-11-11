@@ -1,4 +1,5 @@
-// ignis kernel leaf -- the switches of GitHub #306's decode fusions (OURS, ADR 0043). See fusion.h.
+// ignis kernel leaf -- the switches of the Flash-Next decode round's routes (OURS, ADR 0043). See
+// fusion.h.
 
 #include "fusion.h"
 

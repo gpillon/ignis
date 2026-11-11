@@ -19,8 +19,11 @@
 // and the plan's line for it does not grow. The side branch is the forward's (side_branch.h), idle
 // during the attention sublayer: every return joins it, so no capture is left open.
 //
-// The program takes the half for a decode call when fusion.h's QsaBranch is on and the call is one
-// decode_half_admits takes; any other call (prefill, BF16 K/V) runs as before.
+// The program takes the half for a call of one token a lane when fusion.h's QsaBranch is on and the
+// call is one decode_half_admits takes -- a decode round's, or an eager one-token prefill chunk past
+// the dense threshold, which is the same call -- and for a verify call as below; any other call
+// (a prefill chunk of several tokens, BF16 K/V, a context at or below the dense threshold, ...)
+// runs as before.
 //
 // A verify call (k + 1 columns a lane, Batch::verify) takes the half too, with QsaBranchVerify on
 // beside it: the indexer records the call's raw keys first (indexer::run's copy) and selects lane by

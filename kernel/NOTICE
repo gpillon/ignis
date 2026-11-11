@@ -190,6 +190,24 @@ The dense prefill of the 27B's trellis body, our own but for the RMSnorm half of
 - Changed here: the row stays in shared memory for the A8 of each matrix that follows in the
   same kernel, and goes to `h` only when asked. The file header lists it.
 
+### `kernel/src/flash_next/gdn_decode.cu` (GitHub #580)
+The Flash-Next decode round's GDN chain (`ignis::flash_next::gdn::run_decode` and `run_verify`,
+leaf-internal), our own but for its two recurrence kernels, `recurrence_kernel` and
+`record_kernel`.
+- Upstream: the reference, `gpillon/ninfer`, commit `a00648cb828457986cf5b4b4f712b4cbcd7af0d1`
+  (the commit `kernel/vendor/manifest.json` pins), Apache-2.0 (`kernel/vendor/LICENSE`):
+  - `src/ops/linear_attention/gated_delta_net/recurrent.cuh`: `recurrent_bf16_body`'s control
+    flow, restated in its Snapshot form (`recurrence_kernel`: the state loaded, the raw key loaded
+    and normalized, the token's gate, value, transition and readout, the state stored) and in its
+    Record form (`record_kernel`: the same over a lane's valid columns, with the raw key, value and
+    gate stores, the next key after each transition, and an invalid column's exact zero).
+- `load_qk_lane`, `store_qk_lane`, `load_raw_qk_lane`, `normalize_qk_lane`, `load_source_gate`,
+  `load_value_lane`, `apply_gdn_transition` and `readout_and_store` are the vendored header's, and
+  `store_vec` is `src/ops/common/memory.cuh`'s, called and not copied.
+- Changed here: one CTA per value head and lane, each warp walking groups of four of the head's
+  value rows; the state loaded before the dependency wait; the readouts meeting in shared memory
+  for the head's gated norm in the same kernel. The file header lists it.
+
 ## Per-file provenance (pre-#42 adaptations, superseded by ADR 0010)
 
 ### `kernel/src/nvfp4_gemm_decode.cuh` (ticket 03)

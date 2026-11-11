@@ -1,11 +1,22 @@
-// ignis kernel leaf -- the switches of GitHub #306's decode fusions (OURS, ADR 0043).
+// ignis kernel leaf -- the switches of the Flash-Next decode round's routes (OURS, ADR 0043): GitHub
+// #306's decode fusions and #580's round kernels.
 //
-// Each fusion merges launches of the one-lane decode round without changing a bit of what they
-// compute (docs/findings/2026-10-08-flash-next-decode-fusion.md, the plan's steps 1-7). Each is on
-// by default; its own environment variable set to "0" turns it off at its first read, and
-// IGNIS_FN_FUSION=0 turns every one off, so a regression can be isolated without bisecting. A
-// switch is read when a call is launched: a decode graph keeps the route it was captured with.
-// set_fused is for the tests and benches, and wins over the environment from then on.
+// #306's fusions (HcNorm .. Staging) each merge launches of the one-lane decode round without
+// changing a bit of what they compute (docs/findings/2026-10-08-flash-next-decode-fusion.md, the
+// plan's steps 1-7). #580's routes (QsaBranch .. GdnChainVerify) take work off the critical path of
+// a decode or verify call of 1 to 8 rows, bit for bit (qsa_decode.h, gdn_decode.h, hc.cu's overlap
+// route). Each is on by default; its own environment variable set to "0" turns it off at its first
+// read, and IGNIS_FN_FUSION=0 turns every one here off. A switch is read when a call is launched:
+// a decode graph keeps the route it was captured with. set_fused is for the tests and benches, and
+// wins over the environment from then on.
+//
+// What each switch reaches. A call the GDN chain or the QSA half takes runs their own grouped
+// projections whatever Gdn or Qsa say: IGNIS_FN_GDN_FUSED=0 and IGNIS_FN_QSA_FUSED=0 change only
+// the calls those routes leave to gdn::run and qsa::run (prefill chunks of several tokens, verify
+// calls outside their shapes, BF16 K/V, other geometries), so a decode round only with GdnChain or
+// QsaBranch off too. HcOverlap needs HcNorm: the overlap route carries the norm in its down launch,
+// so IGNIS_FN_HC_FUSED=0 turns it off too. The paired FP8 GEMV (ignis_fp8_linear.h) has its own
+// switch, IGNIS_FP8_GEMV_PAIRED, which IGNIS_FN_FUSION does not reach.
 
 #pragma once
 
@@ -24,8 +35,8 @@ enum class Fusion : int32_t {
   // A decode round's QSA half on the forward's side branch (qsa_decode.h): the indexer beside
   // q/k/v, the K/V append beside the attention                                IGNIS_FN_QSA_BRANCH_FUSED
   QsaBranch,
-  // A decode call's GDN core in three launches, each a programmatic dependent of the one before
-  // it (gdn_decode.h)                                                          IGNIS_FN_GDN_CHAIN_FUSED
+  // A decode call's GDN core in three launches, the second and third each a programmatic
+  // dependent of the one before it (gdn_decode.h)                              IGNIS_FN_GDN_CHAIN_FUSED
   GdnChain,
   // The HC mix's decode launches with every independent load at entry, the norm in the down
   // launch at 1-8 rows, at one row the up launch a programmatic dependent of the down launch

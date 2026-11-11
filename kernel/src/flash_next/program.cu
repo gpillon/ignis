@@ -391,8 +391,9 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
           scratch.alloc_bytes(static_cast<std::size_t>(rows) * g.selection_width() * sizeof(int32_t)).data);
       selection.counts =
           static_cast<int32_t *>(scratch.alloc_bytes(static_cast<std::size_t>(rows) * sizeof(int32_t)).data);
-      // A decode round's half on the side branch, idle until the MoE's fork (fusion.h's QsaBranch,
-      // qsa_decode.h); every other call as before.
+      // A decode or verify call the QSA half takes runs it on the side branch, idle until the MoE's
+      // fork (fusion.h's QsaBranch and QsaBranchVerify, qsa_decode.h); every other call (a prefill
+      // chunk of several tokens, BF16 K/V, a context at or below the dense threshold, ...) as before.
       if (fn_qsa_decode_half_admits(ctx, attention_ordinal, layer.qsa, batch)) {
         if (fn_qsa_decode_half(ctx, attention_ordinal, layer.qsa, batch, x, selection, y, scratch, stream,
                                fn.shared_branch) != 0) {

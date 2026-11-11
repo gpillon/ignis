@@ -1,6 +1,7 @@
-// ignis kernel leaf -- the Flash-Next decode round's GDN chain (OURS, ADR 0043): a decode call's
-// layer core, the same outputs and lane states as gdn::run's, bit for bit, in fewer serial stages
-// and with each stage a programmatic dependent of the one before it.
+// ignis kernel leaf -- the Flash-Next decode round's GDN chain (OURS, ADR 0043, but for the two
+// recurrence kernels gdn_decode.cu adapts, ADR 0051): a decode call's layer core, the same outputs
+// and lane states as gdn::run's, bit for bit, in fewer serial stages and with each stage after the
+// first a programmatic dependent of the one before it.
 //
 // gdn::run at decode takes five launches after its mix: the grouped FP8 projections (qkv, z, a,
 // b), the convolution with the gating, the vendored recurrence, the gated norm and the out
@@ -13,11 +14,20 @@
 //                then the head's gated norm;
 //   out          the out projection's GEMV.
 // Unfused, the five stages again, the GEMVs these kernels, the recurrence the vendored one. With
-// `pdl` each launch may start while the one before it runs: it releases its own dependent at
-// entry, loads what does not depend on its producer (its weight rows, its lane state, the conv
-// taps) and only then waits for the producer (pdl_launch.cuh, which also keeps all of it off
-// cards below compute capability 9.0). Every value is computed by the same operations in the
-// same order as gdn::run's, so the bits are its bits.
+// `pdl` each launch after the first may start while the one before it runs: that one releases its
+// dependent at entry, and the dependent loads what does not depend on its producer (its weight
+// rows, its lane state) and only then waits for the producer (pdl_launch.cuh, which also keeps all
+// of it off cards below compute capability 9.0). Every value is computed by the same operations in
+// the same order as gdn::run's, so the bits are its bits.
+//
+// The chain's two ends, on every route: the projections launch plainly, so they start once every
+// launch before them on the stream is done -- their loads before the wait (the conv taps, the
+// weights) then read nothing a launch still running may write, and a recurrence that may start
+// beside them reads no state an earlier call still writes -- and the out projection releases
+// nothing, so a launch after the chain starts once the chain is done, even one launched as a
+// programmatic dependent that reads before its wait. In the program neither costs anything: the
+// mix's up launch before the chain releases nothing early, and the mix's down launch after it is a
+// plain launch.
 //
 // A verify call (Batch::verify: k + 1 columns a lane, the state left as it is, the records the
 // commit's fold reads) runs the same three launches in its verify form, fused only:

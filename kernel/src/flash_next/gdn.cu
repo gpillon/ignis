@@ -48,7 +48,7 @@ constexpr int32_t kThreads = 256;
 constexpr int32_t kConvChunk = 64;  // tokens one convolution thread walks
 // The verify calls the chain's verify form takes (gdn_decode.h) and its recurrence's warps per
 // (value head, lane) CTA. bench_flash_next_gdn_round --columns (2026-11-11, quiet card, us a layer
-// saved against the vendored replay record at 32 warps, E's paired GEMV on both sides): 1 lane of
+// saved against the vendored replay record at 32 warps, the paired GEMV on both sides): 1 lane of
 // 2 / 3 / 4 columns 3.85 / 1.88 / 2.13, 2 lanes 3.73 / 2.57 / 0.96, 3 lanes of 2 3.86; it loses at
 // 4 lanes of 2 (-1.15) and 1 lane of 8 (-3.12), where one CTA a head and lane walks too many
 // columns beside too few CTAs: those keep the replay record.
@@ -299,7 +299,8 @@ int32_t run(const Geometry &g, const State &state, const GdnWeights &w, const Ba
     return -1;
   }
   // A decode call on the decode chain (gdn_decode.h, fusion.h's GdnChain): this route's bits in
-  // three launches, each a programmatic dependent of the one before it, the recurrence at 32 warps.
+  // three launches, the second and third each a programmatic dependent of the one before it, the
+  // recurrence at 32 warps.
   if (fused(Fusion::GdnChain) && decode_chain_admits(g, w, batch)) {
     DecodeRoute route;
     route.fused = true;

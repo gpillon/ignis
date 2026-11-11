@@ -4,9 +4,10 @@
 //
 //   admits   decode_half_admits and decode_half_taken (CPU): one-token decode calls of 1..8 lanes
 //            past the dense threshold are taken while the switch is on and not while it is off;
-//            verify calls, prefill chunks, nine lanes, BF16 K/V, span axes, a dense bound, a BF16
-//            projection and a bound whose scores outgrow the decoded rows' region are refused (so
-//            they keep today's chain).
+//            prefill chunks of several tokens, nine lanes, BF16 K/V, span axes, a dense bound, a
+//            BF16 projection and a bound whose scores outgrow the decoded rows' region are refused
+//            (so they keep today's chain), and so is a verify call, which verify_half_admits takes
+//            instead (`verify` below).
 //   bits     two attention layers sharing the ring words, as the seq pool shares them, lanes at
 //            scattered slots on shuffled pages at contexts on both sides of the dense threshold
 //            (2,051 tokens) and every block phase, three consecutive rounds (each round reads the
@@ -14,8 +15,8 @@
 //            run_decode's routes -- fork, post, and both (the switch on) -- from the same store,
 //            eagerly and replaying captured graphs; every layer's output and selection of every
 //            round, and the whole store after the last (K/V codes and metadata, block and tail
-//            keys, residual window, ring), word for word. At 1, 3 and 8 lanes, and at 3 lanes with
-//            rope deltas (a decode after an image).
+//            keys, residual window, ring), word for word. At 1, 2, 3, 4 and 8 lanes, and at 3 lanes
+//            with rope deltas (a decode after an image).
 //   verify   the same for verify calls (fusion.h's QsaBranchVerify: k + 1 columns a lane, each
 //            column attending to its lane's earlier columns as fresh rows): indexer::run then
 //            qsa::run with the call's records against run_decode's routes, every round's output,
@@ -484,9 +485,9 @@ int main() {
     int lanes, columns;
     bool deltas;
   };
-  const Shape shapes[] = {{1, 1, false}, {3, 1, false}, {8, 1, false}, {3, 1, true},  {1, 2, false},
-                          {1, 3, false}, {1, 4, false}, {1, 8, false}, {2, 2, false}, {2, 4, false},
-                          {3, 2, false}, {2, 3, true}};
+  const Shape shapes[] = {{1, 1, false}, {2, 1, false}, {3, 1, false}, {4, 1, false}, {8, 1, false},
+                          {3, 1, true},  {1, 2, false}, {1, 3, false}, {1, 4, false}, {1, 8, false},
+                          {2, 2, false}, {2, 4, false}, {3, 2, false}, {2, 3, true}};
   for (const Shape &shape : shapes) {
     const int n = shape.lanes;
     const int cols = shape.columns;

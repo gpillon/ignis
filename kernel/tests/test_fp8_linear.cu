@@ -406,9 +406,12 @@ int main() {
   for (int tokens : {1, 3, 8, 9, 200}) linear_add_arm(tokens);
   // The paired form against the one-row form at every GEMV width: Flash-Next's decode shapes (the
   // shared expert, the gating rows, GDN's out projection, a 4096-column one), the 27B's exception
-  // shapes (5120 columns: a lane's last chunks past the row) and one past the paired form's 6144.
-  const int paired_shapes[][2] = {{640, 2560}, {2560, 640}, {48, 2560}, {2560, 6144},
-                                  {512, 4096}, {6144, 5120}, {5120, 6144}, {64, 7168}};
+  // shapes (5120 columns: a lane's last chunks past the row), rows whose last batch runs past them
+  // (2048 and 1088 columns in the 5-chunk kernel, 3072 and 4032 in the 8-chunk one, whose second
+  // batch of 6 holds 0 and 2 chunks of the row; 1088 and 4032 end in a chunk only some lanes hold)
+  // and one past the paired form's 6144.
+  const int paired_shapes[][2] = {{640, 2560}, {2560, 640}, {48, 2560}, {2560, 6144}, {512, 4096}, {6144, 5120},
+                                  {5120, 6144}, {256, 2048}, {128, 1088}, {256, 3072}, {128, 4032}, {64, 7168}};
   for (int tokens = 1; tokens <= IGNIS_FP8_GEMV_MAX_TOKENS; ++tokens) {
     for (const auto &shape : paired_shapes) paired_arm(shape[0], shape[1], tokens);
     paired_swiglu_arm(tokens);
