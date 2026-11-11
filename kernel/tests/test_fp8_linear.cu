@@ -11,6 +11,9 @@
 //            linear), bit for bit.
 //   quantize (GitHub #341) a BF16 weight to the row-scale-v1 payload, every code and scale
 //            against the contract; and its refusals.
+//   paired   the GEMV route's paired form (the default, which the arms above run) against its
+//            one-row form, bit for bit, 1..8 tokens: single (BF16, fp32, residual add), SwiGLU and
+//            grouped, the paired form shown to run on every shape it covers.
 //
 // Tolerance: E4M3 x BF16 products are exact in fp32, so the error is fp32 accumulation, bounded
 // by (cols / 8 + 64) u sum|terms| (fp8_test_common.h), plus the output's own rounding: one fp32
@@ -177,6 +180,110 @@ void grouped_arm(int tokens, bool f32_out) {
   }
 }
 
+// The GEMV route's paired form (fp8_gemv_rows.cuh, ignis_fp8_linear_set_paired) against its
+// one-row form, bit for bit, every output poisoned first (the residual add's from the same
+// residual): BF16, fp32 and the residual add. The paired form must be the one that ran wherever it
+// covers the shape (its launch counter moves once a call) and nowhere past 6144 columns.
+void paired_arm(int rows, int cols, int tokens) {
+  const Fp8Matrix m = make_fp8(static_cast<uint32_t>(5000 + rows + cols), rows, cols, 0.004f);
+  std::vector<uint16_t> x(static_cast<std::size_t>(tokens) * cols), res(static_cast<std::size_t>(tokens) * rows);
+  for (std::size_t i = 0; i < x.size(); ++i) x[i] = f32_to_bf16(hash_uniform(81, i, 2.0f));
+  for (std::size_t i = 0; i < res.size(); ++i) res[i] = f32_to_bf16(hash_uniform(82, i, 3.0f));
+  DeviceBytes dw(m.payload.size()), dx(x.size() * 2), dy(res.size() * 4);
+  upload(dw, m.payload);
+  upload(dx, x);
+  const bool covered = cols <= 6144;
+  const char *const outs[3] = {"bf16", "fp32", "add"};
+  for (int out = 0; out < 3; ++out) {
+    std::vector<uint8_t> got[2];
+    uint64_t launches[2] = {};
+    for (int form = 0; form < 2; ++form) {
+      ignis_fp8_linear_set_paired(static_cast<uint32_t>(form));
+      MOE_CUDA(cudaMemset(dy.p, 0xFF, dy.bytes));
+      if (out == 2) upload(dy, res);
+      const uint64_t before = ignis_fp8_linear_paired_launches();
+      if (out == 2) {
+        MOE_RC(ignis_fp8_linear_add(dw.p, rows, cols, dx.p, tokens, dy.p, nullptr));
+      } else {
+        MOE_RC(ignis_fp8_linear(dw.p, rows, cols, dx.p, tokens, dy.p, static_cast<uint32_t>(out), nullptr));
+      }
+      MOE_CUDA(cudaDeviceSynchronize());
+      launches[form] = ignis_fp8_linear_paired_launches() - before;
+      got[form] = download<uint8_t>(dy.p, res.size() * (out == 1 ? 4 : 2));
+    }
+    const std::string name = "fp8 linear [" + std::to_string(rows) + "][" + std::to_string(cols) + "] x " +
+                             std::to_string(tokens) + " " + outs[out];
+    check(got[1] == got[0], name + ": the paired form is the one-row form's, bit for bit");
+    check(launches[0] == 0 && launches[1] == (covered ? 1u : 0u),
+          name + (covered ? ": the paired form ran" : ": past 6144 columns the one-row form ran"));
+  }
+  ignis_fp8_linear_set_paired(1);
+}
+
+// The paired form against the one-row form for SwiGLU's gate/up pair, bit for bit.
+void paired_swiglu_arm(int tokens) {
+  const int rows = IGNIS_MOE_INTERMEDIATE, cols = IGNIS_MOE_HIDDEN;
+  const Fp8Matrix g = make_fp8(5101, rows, cols, 0.003f), u = make_fp8(5102, rows, cols, 0.003f);
+  std::vector<uint16_t> x(static_cast<std::size_t>(tokens) * cols);
+  for (std::size_t i = 0; i < x.size(); ++i) x[i] = f32_to_bf16(hash_uniform(83, i, 2.0f));
+  DeviceBytes dg(g.payload.size()), du(u.payload.size()), dx(x.size() * 2), dh(static_cast<std::size_t>(tokens) * rows * 2);
+  upload(dg, g.payload);
+  upload(du, u.payload);
+  upload(dx, x);
+  std::vector<uint16_t> got[2];
+  uint64_t launches[2] = {};
+  for (int form = 0; form < 2; ++form) {
+    ignis_fp8_linear_set_paired(static_cast<uint32_t>(form));
+    MOE_CUDA(cudaMemset(dh.p, 0xFF, dh.bytes));
+    const uint64_t before = ignis_fp8_linear_paired_launches();
+    MOE_RC(ignis_fp8_linear_swiglu(dg.p, du.p, rows, cols, dx.p, tokens, dh.p, nullptr));
+    MOE_CUDA(cudaDeviceSynchronize());
+    launches[form] = ignis_fp8_linear_paired_launches() - before;
+    got[form] = download<uint16_t>(dh.p, static_cast<std::size_t>(tokens) * rows);
+  }
+  ignis_fp8_linear_set_paired(1);
+  check(got[1] == got[0], "fp8 swiglu x " + std::to_string(tokens) + ": the paired form is the one-row form's, bit for bit");
+  check(launches[0] == 0 && launches[1] == 1, "fp8 swiglu x " + std::to_string(tokens) + ": the paired form ran");
+}
+
+// The paired form against the one-row form for GDN's four grouped projections, bit for bit.
+void paired_grouped_arm(int tokens, bool f32_out) {
+  const int cols = IGNIS_MOE_HIDDEN;
+  const int shapes[4] = {10240, 6144, 48, 48};
+  const std::size_t out_bytes = f32_out ? 4 : 2;
+  std::vector<uint16_t> x(static_cast<std::size_t>(tokens) * cols);
+  for (std::size_t i = 0; i < x.size(); ++i) x[i] = f32_to_bf16(hash_uniform(84, i, 2.0f));
+  DeviceBytes dx(x.size() * 2);
+  upload(dx, x);
+  std::vector<std::unique_ptr<DeviceBytes>> w, y;
+  ignis_fp8_segment segments[4];
+  for (int i = 0; i < 4; ++i) {
+    const Fp8Matrix m = make_fp8(static_cast<uint32_t>(5200 + i), shapes[i], cols, 0.004f);
+    w.push_back(std::make_unique<DeviceBytes>(m.payload.size()));
+    upload(*w.back(), m.payload);
+    y.push_back(std::make_unique<DeviceBytes>(static_cast<std::size_t>(tokens) * shapes[i] * out_bytes));
+    segments[i] = ignis_fp8_segment{w[i]->p, static_cast<uint32_t>(shapes[i]), y[i]->p};
+  }
+  std::vector<uint8_t> got[2];
+  uint64_t launches[2] = {};
+  for (int form = 0; form < 2; ++form) {
+    ignis_fp8_linear_set_paired(static_cast<uint32_t>(form));
+    for (auto &yi : y) MOE_CUDA(cudaMemset(yi->p, 0xFF, yi->bytes));
+    const uint64_t before = ignis_fp8_linear_paired_launches();
+    MOE_RC(ignis_fp8_linear_grouped(segments, 4, cols, dx.p, tokens, f32_out ? 1 : 0, nullptr));
+    MOE_CUDA(cudaDeviceSynchronize());
+    launches[form] = ignis_fp8_linear_paired_launches() - before;
+    for (auto &yi : y) {
+      const std::vector<uint8_t> part = download<uint8_t>(yi->p, yi->bytes);
+      got[form].insert(got[form].end(), part.begin(), part.end());
+    }
+  }
+  ignis_fp8_linear_set_paired(1);
+  const std::string name = "fp8 grouped GEMV x " + std::to_string(tokens) + (f32_out ? " (fp32)" : " (bf16)");
+  check(got[1] == got[0], name + ": the paired form is the one-row form's, bit for bit");
+  check(launches[0] == 0 && launches[1] == 1, name + ": the paired form ran");
+}
+
 // GitHub #341: the residual add against the fp32 linear plus the add on the host, bit for bit, on
 // both routes.
 void linear_add_arm(int tokens) {
@@ -284,6 +391,9 @@ int main() {
   int devices = 0;
   MOE_CUDA(cudaGetDeviceCount(&devices));
   MOE_RC(ignis_fp8_linear_prepare());
+  // The arms against fp64 below run the GEMV route's default form, the paired one, whatever the
+  // environment says; the paired arms hold it to the one-row form.
+  ignis_fp8_linear_set_paired(1);
   std::printf("FP8 row-scale linear (E4M3 + BF16 row scale), BF16 activations, fp32 accumulation\n");
   for (int tokens : {1, 3, 8, 9, 200, 2048}) linear_arm(640, 2560, tokens, tokens % 2 == 1);
   for (int tokens : {1, 8, 129, 1000}) linear_arm(2560, 640, tokens, true);
@@ -294,6 +404,16 @@ int main() {
   for (int tokens : {1, 3, 8, 64, 1024}) swiglu_arm(tokens);
   for (int tokens : {1, 2, 3, 5, 8}) grouped_arm(tokens, tokens == 3);
   for (int tokens : {1, 3, 8, 9, 200}) linear_add_arm(tokens);
+  // The paired form against the one-row form at every GEMV width: Flash-Next's decode shapes (the
+  // shared expert, the gating rows, GDN's out projection, a 4096-column one), the 27B's exception
+  // shapes (5120 columns: a lane's last chunks past the row) and one past the paired form's 6144.
+  const int paired_shapes[][2] = {{640, 2560}, {2560, 640}, {48, 2560}, {2560, 6144},
+                                  {512, 4096}, {6144, 5120}, {5120, 6144}, {64, 7168}};
+  for (int tokens = 1; tokens <= IGNIS_FP8_GEMV_MAX_TOKENS; ++tokens) {
+    for (const auto &shape : paired_shapes) paired_arm(shape[0], shape[1], tokens);
+    paired_swiglu_arm(tokens);
+    paired_grouped_arm(tokens, tokens % 2 == 0);
+  }
   quantize_arm(64, 5120);
   quantize_arm(16, 6144);
   quantize_arm(3, 2560);

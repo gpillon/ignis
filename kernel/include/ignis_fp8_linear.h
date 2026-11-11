@@ -69,6 +69,17 @@ uint64_t ignis_fp8_payload_bytes(uint32_t rows, uint32_t cols);
  * Allocates nothing; deterministic. */
 int32_t ignis_fp8_quantize_rows(const void *w, uint32_t rows, uint32_t cols, void *payload, void *stream);
 
+/* The GEMV route's paired form: calls of 1..IGNIS_FP8_GEMV_MAX_TOKENS tokens over at most 6144
+ * columns (ignis_fp8_linear, _add, _grouped; _swiglu over 1025..2560) sum two output rows a warp,
+ * every code load issued before the first FMA, each output in the one-row form's order: the same
+ * bits. On by default; IGNIS_FP8_GEMV_PAIRED=0 in the environment turns it off at the first call,
+ * and ignis_fp8_linear_set_paired (for tests and benches) wins over the environment from then on.
+ * Read when a call is launched: a captured graph keeps the form it was captured with.
+ * ignis_fp8_linear_paired_launches counts the paired launches since the process started. */
+void ignis_fp8_linear_set_paired(uint32_t on);
+uint32_t ignis_fp8_linear_paired(void);
+uint64_t ignis_fp8_linear_paired_launches(void);
+
 /* Thread-local message from the most recent failed call. Never NULL. */
 const char *ignis_fp8_linear_last_error(void);
 

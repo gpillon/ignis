@@ -15,7 +15,8 @@
 // fused route -- one grouped projection launch, the gating inside the convolution's -- against
 // the five launches, bit for bit, at decode and prefill shapes; and fusion.h's GdnChain -- a decode
 // call on the decode chain (gdn_decode.h) -- against gdn::run's own route, bit for bit, eager and
-// from a captured graph. With GdnChain on (its default) the decode rounds above run the chain.
+// from a captured graph, under both forms of the FP8 GEMV (ignis_fp8_linear_set_paired). With
+// GdnChain on (its default) the decode rounds above run the chain.
 //
 // Tolerance: the layer's output inherits the vendored recurrence's own criterion (relative L2
 // 4.1e-3, gross 5.5e-3 of the largest reference; vendor/tests/ops/test_gated_delta_net.cpp),
@@ -550,10 +551,17 @@ int main() {
       int tokens;
     };
     const Shape shapes[] = {{{3}, 1}, {{3, 0, 4}, 1}, {{4, 3, 2, 1, 0}, 1}, {{0}, 6}};
-    for (const Shape &shape : shapes) {
+    // Every shape under both GEMV forms (ignis_fp8_linear_set_paired), the route's and the chain's
+    // alike: the paired form (the default), then the one-row form.
+    const int shape_count = static_cast<int>(std::size(shapes));
+    for (int pass = 0; pass < 2 * shape_count; ++pass) {
+      const Shape &shape = shapes[pass % shape_count];
+      const bool paired = pass < shape_count;
+      ignis_fp8_linear_set_paired(paired ? 1U : 0U);
       const int lanes_n = static_cast<int>(shape.slots.size());
       const int rows = lanes_n * shape.tokens;
-      const std::string name = "GDN chain, " + std::to_string(lanes_n) + " lane(s) of " + std::to_string(shape.tokens);
+      const std::string name = "GDN chain, " + std::to_string(lanes_n) + " lane(s) of " + std::to_string(shape.tokens) +
+                               (paired ? ", paired GEMV" : ", one-row GEMV");
       std::vector<uint16_t> x;
       for (int r = 0; r < rows; ++r) {
         const std::vector<uint16_t> xt = token_input(11, 2000 + r);
@@ -622,6 +630,7 @@ int main() {
       check(kernels[1] == expected, name + ": the chain on captures " + std::to_string(expected) + " kernels (got " +
                                         std::to_string(kernels[1]) + ", " + std::to_string(kernels[0]) + " off)");
     }
+    ignis_fp8_linear_set_paired(1U);
     upload(dev.conv, conv0);
     upload(dev.recurrent, rec0);
   }
