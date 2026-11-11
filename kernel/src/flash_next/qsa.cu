@@ -389,43 +389,47 @@ int32_t run(const Geometry &g, const Kv &kv, const indexer::Rope &rope, const Qs
   }
 }
 
+std::string pool_kv(const Context &ctx, int32_t attn_ordinal, Kv *kv) {
+  ignis_seq_pool *pool = ctx.pool;
+  if (pool == nullptr) return "no seq pool";
+  if (pool->kv_format != ctx.kv_format || pool->kv_head_dim != kHeadDim || pool->kv_num_kv_heads != kKvHeads) {
+    return "the seq pool's KV planes are not this load's format and geometry";
+  }
+  try {
+    const auto plane = [&](ignis_kv_plane_role role) {
+      return pool->kv_pool.plane(ignis_kv_plane_index(ctx.kv_format, attn_ordinal, role)).data;
+    };
+    *kv = Kv{};
+    kv->kv_format = ctx.kv_format;
+    kv->block_tables = static_cast<const int32_t *>(pool->kv_pool.block_tables().data);
+    kv->logical_pages = static_cast<int32_t>(pool->kv_pool.logical_page_capacity());
+    kv->slots = pool->kv_pool.table_row_count();
+    kv->k = plane(IGNIS_KV_PLANE_K);
+    kv->v = plane(IGNIS_KV_PLANE_V);
+    if (ctx.kv_format == IGNIS_KV_FORMAT_HQ_E8_2B) {
+      kv->k_meta = plane(IGNIS_KV_PLANE_K_META);
+      kv->v_meta = plane(IGNIS_KV_PLANE_V_META);
+      if (pool->has_hq_residual()) {
+        kv->residual_k = static_cast<__nv_bfloat16 *>(pool->hq_residual_plane(false, attn_ordinal, 0));
+        kv->residual_v = static_cast<__nv_bfloat16 *>(pool->hq_residual_plane(true, attn_ordinal, 0));
+        kv->ring = pool->hq_ring_words(0);
+      }
+    }
+  } catch (const std::exception &e) {
+    return "attention layer " + std::to_string(attn_ordinal) + ": " + e.what();
+  }
+  return {};
+}
+
 }  // namespace qsa
 
 int32_t fn_qsa_attention(const Context &ctx, int32_t attn_ordinal, const QsaWeights &w, const Batch &batch,
                          const void *x, const Selection &selection, void *y, ninfer::DeviceArena &scratch,
                          cudaStream_t stream) {
-  auto fail = [](const std::string &what) {
-    fn_set_error("fn_qsa_attention: " + what);
-    return -1;
-  };
-  ignis_seq_pool *pool = ctx.pool;
-  if (pool == nullptr) return fail("no seq pool");
-  if (pool->kv_format != ctx.kv_format || pool->kv_head_dim != qsa::kHeadDim ||
-      pool->kv_num_kv_heads != qsa::kKvHeads) {
-    return fail("the seq pool's KV planes are not this load's format and geometry");
-  }
   qsa::Kv kv;
-  try {
-    const auto plane = [&](ignis_kv_plane_role role) {
-      return pool->kv_pool.plane(ignis_kv_plane_index(ctx.kv_format, attn_ordinal, role)).data;
-    };
-    kv.kv_format = ctx.kv_format;
-    kv.block_tables = static_cast<const int32_t *>(pool->kv_pool.block_tables().data);
-    kv.logical_pages = static_cast<int32_t>(pool->kv_pool.logical_page_capacity());
-    kv.slots = pool->kv_pool.table_row_count();
-    kv.k = plane(IGNIS_KV_PLANE_K);
-    kv.v = plane(IGNIS_KV_PLANE_V);
-    if (ctx.kv_format == IGNIS_KV_FORMAT_HQ_E8_2B) {
-      kv.k_meta = plane(IGNIS_KV_PLANE_K_META);
-      kv.v_meta = plane(IGNIS_KV_PLANE_V_META);
-      if (pool->has_hq_residual()) {
-        kv.residual_k = static_cast<__nv_bfloat16 *>(pool->hq_residual_plane(false, attn_ordinal, 0));
-        kv.residual_v = static_cast<__nv_bfloat16 *>(pool->hq_residual_plane(true, attn_ordinal, 0));
-        kv.ring = pool->hq_ring_words(0);
-      }
-    }
-  } catch (const std::exception &e) {
-    return fail("attention layer " + std::to_string(attn_ordinal) + ": " + e.what());
+  if (const std::string why = qsa::pool_kv(ctx, attn_ordinal, &kv); !why.empty()) {
+    fn_set_error("fn_qsa_attention: " + why);
+    return -1;
   }
   return qsa::run(ctx.g, kv, indexer::rope_from(ctx.rope), w, batch, x, selection, y, scratch, stream);
 }

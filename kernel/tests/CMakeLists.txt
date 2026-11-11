@@ -824,6 +824,18 @@ add_executable(ignis_kernel_flash_next_hc_bench bench_flash_next_hc.cu)
 target_include_directories(ignis_kernel_flash_next_hc_bench
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(ignis_kernel_flash_next_hc_bench PRIVATE ignis_kernel ignis_vendor)
+# The decode round's GDN attention half, today's chain against the decode chain's routes
+# (kernel/src/flash_next/gdn_decode.cu), bit for bit and timed: a tool, NOT a CTest.
+add_executable(ignis_kernel_flash_next_gdn_round_bench bench_flash_next_gdn_round.cu)
+target_include_directories(ignis_kernel_flash_next_gdn_round_bench
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(ignis_kernel_flash_next_gdn_round_bench PRIVATE ignis_kernel ignis_vendor)
+# The decode round's QSA attention half, today's chain against the decode half's routes
+# (kernel/src/flash_next/qsa_decode.cu), bit for bit and timed: a tool, NOT a CTest.
+add_executable(ignis_kernel_flash_next_qsa_round_bench bench_flash_next_qsa_round.cu)
+target_include_directories(ignis_kernel_flash_next_qsa_round_bench
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(ignis_kernel_flash_next_qsa_round_bench PRIVATE ignis_kernel ignis_vendor)
 # The indexer's decode score on the graph's grid, a fitted one and the strided one (GitHub #306,
 # step 3): a tool, NOT a CTest.
 add_executable(ignis_kernel_flash_next_score_bench bench_flash_next_score.cu)
@@ -853,7 +865,10 @@ add_test(NAME ignis_kernel_flash_next_embed_head_test COMMAND ignis_kernel_flash
 # against a host restatement. GPU.
 # GitHub #564: the MTP head's combine takes the vision rows an image's placeholders took, bit for
 # bit the entries of the ids those rows embed, from a VRAM and a mapped host page. GPU.
-foreach(name IN ITEMS gdn qsa side_branch verify moe_rows rope mtp)
+# The decode round's QSA half (kernel/src/flash_next/qsa_decode.cu, fusion.h's QsaBranch): its
+# routes against indexer::run then qsa::run, bit for bit, eager and from captured graphs, and the
+# calls it refuses. GPU.
+foreach(name IN ITEMS gdn qsa side_branch verify moe_rows rope mtp qsa_half)
   add_executable(ignis_kernel_flash_next_${name}_test test_flash_next_${name}.cu)
   target_include_directories(ignis_kernel_flash_next_${name}_test
                              PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)

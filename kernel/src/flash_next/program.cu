@@ -30,6 +30,7 @@
 #include "hc.h"
 #include "indexer.h"
 #include "qsa.h"
+#include "qsa_decode.h"
 #include "mtp.h"
 #include "qsa_sparse.h"
 #include "verify.h"
@@ -388,10 +389,16 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
           scratch.alloc_bytes(static_cast<std::size_t>(rows) * g.selection_width() * sizeof(int32_t)).data);
       selection.counts =
           static_cast<int32_t *>(scratch.alloc_bytes(static_cast<std::size_t>(rows) * sizeof(int32_t)).data);
-      if (fn_indexer_select(ctx, attention_ordinal, layer.qsa.indexer, batch, x, selection, scratch, stream) != 0) {
+      // A decode round's half on the side branch, idle until the MoE's fork (fusion.h's QsaBranch,
+      // qsa_decode.h); every other call as before.
+      if (fn_qsa_decode_half_admits(ctx, attention_ordinal, layer.qsa, batch)) {
+        if (fn_qsa_decode_half(ctx, attention_ordinal, layer.qsa, batch, x, selection, y, scratch, stream,
+                               fn.shared_branch) != 0) {
+          return fail(where + " QSA half", fn_last_error());
+        }
+      } else if (fn_indexer_select(ctx, attention_ordinal, layer.qsa.indexer, batch, x, selection, scratch, stream) != 0) {
         return fail(where + " indexer", fn_last_error());
-      }
-      if (fn_qsa_attention(ctx, attention_ordinal, layer.qsa, batch, x, selection, y, scratch, stream) != 0) {
+      } else if (fn_qsa_attention(ctx, attention_ordinal, layer.qsa, batch, x, selection, y, scratch, stream) != 0) {
         return fail(where + " attention", fn_last_error());
       }
       ++attention_ordinal;
