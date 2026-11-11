@@ -28,6 +28,10 @@
 // combine) folded into the next mix (fn_hc_mix_after) against the combine, the
 // inject and the mix one after another: x, the injection weights, the residual,
 // the combined y and the zeroed accumulator, bit for bit (after_case).
+// The overlap route (fusion.h's HcOverlap: FP8 projections, every independent
+// load at its launches' entry, at one row the up launch a programmatic
+// dependent of the down launch) against the decode route at 1..8 rows, every
+// kind of call, bit for bit, eager and from its captured graph (overlap_case).
 //
 // GPU test (ADR 0006): no SKIP_RETURN_CODE, a missing device fails.
 
@@ -348,9 +352,18 @@ int kernel_nodes(const ignis::flash_next::Geometry &g, const ignis::flash_next::
   return rc == 0 ? kernels : -1;
 }
 
+// Whether a fused mix of these weights at `rows` rows takes the overlap route (hc.cu, fusion.h's
+// HcOverlap): FP8 mix_down and mix_up at the model's geometry, up to the decode route's 8 rows.
+bool overlap_takes(const ignis::flash_next::HcWeights &w, int rows) {
+  namespace fn = ignis::flash_next;
+  return rows <= 8 && w.mix_down.format == fn::WeightFormat::Fp8RowScale &&
+         w.mix_up.format == fn::WeightFormat::Fp8RowScale && fn::fused(fn::Fusion::HcOverlap);
+}
+
 // GitHub #306 (fusion study): the decode route with its norm folded into the down projection
 // (fn_hc_set_decode_fused) gives the three-launch route's bits, in two launches at up to three
-// rows; past three rows the switch changes nothing.
+// rows; past three rows the switch changes nothing, but on the overlap route, which folds it at
+// every decode width.
 void fused_case(const ignis::flash_next::HcWeights &dw, const char *format, int rows, bool with_inject,
                 ninfer::DeviceArena &scratch) {
   const std::string label = std::string("fused norm, ") + (with_inject ? "mix" : "final mixer") + " (" + format +
@@ -395,7 +408,10 @@ void fused_case(const ignis::flash_next::HcWeights &dw, const char *format, int 
   check(x[1] == x[0], label + ": x is the three-launch route's, bit for bit");
   check(!with_inject || std::memcmp(injections[1].data(), injections[0].data(), injections[0].size() * 4) == 0,
         label + ": the injection weights are the three-launch route's, bit for bit");
-  if (rows <= 3) {
+  if (overlap_takes(dw, rows)) {
+    check(nodes[0] == 3 && nodes[1] == 2, label + ": 3 launches unfused, 2 on the overlap route (got " +
+                                              std::to_string(nodes[0]) + ", " + std::to_string(nodes[1]) + ")");
+  } else if (rows <= 3) {
     check(nodes[0] == 3 && nodes[1] == 2, label + ": 3 launches unfused, 2 fused (got " + std::to_string(nodes[0]) +
                                               ", " + std::to_string(nodes[1]) + ")");
   } else {
@@ -539,8 +555,9 @@ void after_case(const ignis::flash_next::HcWeights &dw, const char *format, int 
   const bool zeroed = std::all_of(acc_after[1].begin(), acc_after[1].end(), [](long long v) { return v == 0; });
   check(!combine || zeroed, label + ": the accumulator is zeroed for the next MoE op");
   // Unfolded: the combine, the inject, and the mix's two launches (its norm fused) up to three
-  // rows, three past them. The fold takes one row only (hc.cu's kMaxFoldRows).
-  const int unfolded = (combine ? 2 : 1) + (rows <= 3 ? 2 : 3);
+  // rows -- at every decode width on the overlap route -- three past them. The fold takes one row
+  // only (hc.cu's kMaxFoldRows).
+  const int unfolded = (combine ? 2 : 1) + (rows <= 3 || overlap_takes(dw, rows) ? 2 : 3);
   if (rows <= 1) {
     check(nodes[0] == unfolded && nodes[1] == 2,
           label + ": " + std::to_string(unfolded) + " launches unfolded, 2 folded (got " + std::to_string(nodes[0]) +
@@ -550,6 +567,171 @@ void after_case(const ignis::flash_next::HcWeights &dw, const char *format, int 
           label + ": past one row the switch changes no launch (got " + std::to_string(nodes[0]) + ", " +
               std::to_string(nodes[1]) + ")");
   }
+  cudaFree(d_hidden);
+  cudaFree(d_y);
+  cudaFree(d_inj_prev);
+  cudaFree(d_acc);
+  cudaFree(d_shared);
+  cudaFree(d_cx);
+  cudaFree(d_gate);
+  cudaFree(d_x);
+  cudaFree(d_inj);
+}
+
+// The overlap route (hc.cu, fusion.h's HcOverlap: FP8 projections at the model's geometry) against
+// the decode route it replaces, bit for bit, at `rows` rows: `kind` 0 the mix, 1 the final mixer
+// (no inject weights), 2 the mix after an inject (fn_hc_mix_after), 3 after a combine and inject --
+// folded at one row, flushed past it. Every output each run leaves (x, the injection weights, the
+// residual, the combined y, the accumulator) over a poisoned arena and poisoned outputs; the
+// launches a captured call holds (the mix in two on the route, the norm's own launch past three
+// rows without it); and a replay of the route's captured graph against its eager run, which also
+// holds the up launch's programmatic dependency on the down launch to the stream's order.
+void overlap_case(const ignis::flash_next::HcWeights &dw, int rows, int kind, ninfer::DeviceArena &scratch) {
+  namespace fn = ignis::flash_next;
+  static const char *const kKind[] = {"mix", "final mixer", "mix after an inject", "mix after a combine and inject"};
+  const std::string label = std::string("overlap route, ") + kKind[kind] + ", " + std::to_string(rows) + " rows";
+  const bool after = kind >= 2;
+  const bool combine = kind == 3;
+  const std::size_t residual_n = static_cast<std::size_t>(rows) * kWidth;
+  const std::size_t row_n = static_cast<std::size_t>(rows) * kHidden;
+  const auto hidden = random_bf16(residual_n, 2.0, 0x0E0U + 16 * rows + kind);
+  const auto y_in = random_bf16(row_n, 1.0, 0x0E1U + 16 * rows + kind);
+  std::vector<float> inj_prev(static_cast<std::size_t>(rows) * kStreams);
+  uint32_t seed = 0x0E2U + 16 * rows + kind;
+  for (auto &v : inj_prev) {
+    v = static_cast<float>(bf(2.0 * static_cast<double>(lcg(seed) >> 8) / 16777216.0));
+  }
+  std::vector<long long> acc(row_n);
+  std::vector<float> shared(row_n);
+  for (std::size_t i = 0; i < row_n; ++i) {
+    const double routed = static_cast<double>(lcg(seed) >> 8) / 16777216.0 * 4.0 - 2.0;
+    acc[i] = static_cast<long long>(std::llround(routed * 4294967296.0));
+    shared[i] = static_cast<float>(static_cast<double>(lcg(seed) >> 8) / 16777216.0 * 2.0 - 1.0);
+  }
+  const auto combine_x = random_bf16(row_n, 1.0, 0x0E3U + rows);
+  const auto w_gate = random_bf16(kHidden, 0.05, 0x0E4U);
+  auto *d_hidden = upload(hidden);
+  auto *d_y = upload(y_in);
+  auto *d_inj_prev = upload(inj_prev);
+  auto *d_acc = upload(acc);
+  auto *d_shared = upload(shared);
+  auto *d_cx = upload(combine_x);
+  auto *d_gate = upload(w_gate);
+  void *d_x = nullptr;
+  float *d_inj = nullptr;
+  cuda_ok(cudaMalloc(&d_x, row_n * 2), "cudaMalloc x");
+  cuda_ok(cudaMalloc(&d_inj, static_cast<std::size_t>(rows) * kStreams * 4), "cudaMalloc inj");
+  fn::Geometry g;
+  g.streams = kStreams;
+  g.hidden = kHidden;
+  g.hc_rank = kRank;
+  g.rms_norm_eps = static_cast<float>(kEps);
+  fn::HcWeights weights = dw;
+  if (kind == 1) {
+    weights.block_inject = nullptr;
+  }
+  float *inj = kind == 1 ? nullptr : d_inj;
+  fn::PendingInject pending;
+  if (after) {
+    pending.y = d_y;
+    pending.inj = d_inj_prev;
+    if (combine) {
+      pending.acc = reinterpret_cast<int64_t *>(d_acc);
+      pending.shared = d_shared;
+      pending.x = d_cx;
+      pending.w_gate = d_gate;
+    }
+  }
+  const auto reset = [&] {
+    cuda_ok(cudaMemcpy(d_hidden, hidden.data(), residual_n * 2, cudaMemcpyHostToDevice), "reset hidden");
+    cuda_ok(cudaMemcpy(d_acc, acc.data(), row_n * 8, cudaMemcpyHostToDevice), "reset acc");
+    if (combine) {
+      cuda_ok(cudaMemset(d_y, 0xFF, row_n * 2), "poison y");
+    } else {
+      cuda_ok(cudaMemcpy(d_y, y_in.data(), row_n * 2, cudaMemcpyHostToDevice), "reset y");
+    }
+    cuda_ok(cudaMemset(static_cast<char *>(scratch.base()) + scratch.used(), 0xFF, scratch.capacity() - scratch.used()),
+            "poison the scratch");
+    cuda_ok(cudaMemset(d_x, 0xFF, row_n * 2), "poison x");
+    cuda_ok(cudaMemset(d_inj, 0xFF, static_cast<std::size_t>(rows) * kStreams * 4), "poison inj");
+    cuda_ok(cudaDeviceSynchronize(), "sync");
+  };
+  const auto call = [&](cudaStream_t stream) {
+    return after ? fn::fn_hc_mix_after(g, weights, pending, d_hidden, rows, d_x, inj, scratch, stream)
+                 : fn::fn_hc_mix(g, weights, d_hidden, rows, d_x, inj, scratch, stream);
+  };
+  struct Out {
+    std::vector<uint16_t> x, residual, y;
+    std::vector<float> inj;
+    std::vector<long long> acc;
+  };
+  const auto collect = [&] {
+    Out o;
+    o.x.resize(row_n);
+    o.residual.resize(residual_n);
+    o.y.resize(row_n);
+    o.inj.resize(static_cast<std::size_t>(rows) * kStreams);
+    o.acc.resize(row_n);
+    cuda_ok(cudaMemcpy(o.x.data(), d_x, row_n * 2, cudaMemcpyDeviceToHost), "download x");
+    cuda_ok(cudaMemcpy(o.residual.data(), d_hidden, residual_n * 2, cudaMemcpyDeviceToHost), "download hidden");
+    cuda_ok(cudaMemcpy(o.y.data(), d_y, row_n * 2, cudaMemcpyDeviceToHost), "download y");
+    cuda_ok(cudaMemcpy(o.inj.data(), d_inj, o.inj.size() * 4, cudaMemcpyDeviceToHost), "download inj");
+    cuda_ok(cudaMemcpy(o.acc.data(), d_acc, row_n * 8, cudaMemcpyDeviceToHost), "download acc");
+    return o;
+  };
+  Out out[2];
+  int nodes[2] = {};
+  for (int on = 0; on < 2; ++on) {
+    fn::set_fused(fn::Fusion::HcOverlap, on == 1);
+    reset();
+    check(call(nullptr) == 0, label + ": runs: " + fn::fn_last_error());
+    cuda_ok(cudaDeviceSynchronize(), "sync");
+    out[on] = collect();
+    reset();
+    nodes[on] = captured_kernels(call);
+  }
+  // A replay of the route's captured graph.
+  Out replayed;
+  {
+    fn::set_fused(fn::Fusion::HcOverlap, true);
+    cudaStream_t stream = nullptr;
+    cuda_ok(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "cudaStreamCreate");
+    reset();
+    cudaGraph_t graph = nullptr;
+    cuda_ok(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin capture");
+    const int32_t rc = call(stream);
+    cuda_ok(cudaStreamEndCapture(stream, &graph), "end capture");
+    check(rc == 0, label + ": captures");
+    cudaGraphExec_t exec = nullptr;
+    cuda_ok(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+    cuda_ok(cudaGraphLaunch(exec, stream), "graph launch");
+    cuda_ok(cudaStreamSynchronize(stream), "graph sync");
+    replayed = collect();
+    cuda_ok(cudaGraphExecDestroy(exec), "destroy exec");
+    cuda_ok(cudaGraphDestroy(graph), "destroy graph");
+    cuda_ok(cudaStreamDestroy(stream), "cudaStreamDestroy");
+  }
+  const bool moved = out[0].x != std::vector<uint16_t>(row_n, 0xFFFF) && (!after || out[0].residual != hidden);
+  check(moved, label + ": the reference route wrote its outputs (the comparison has power)");
+  check(out[1].x == out[0].x, label + ": x is the decode route's, bit for bit");
+  check(kind == 1 || std::memcmp(out[1].inj.data(), out[0].inj.data(), out[0].inj.size() * 4) == 0,
+        label + ": the injection weights are the decode route's, bit for bit");
+  check(out[1].residual == out[0].residual, label + ": the residual is the decode route's, bit for bit");
+  check(out[1].y == out[0].y, label + ": the combined y is the decode route's, bit for bit");
+  check(out[1].acc == out[0].acc, label + ": the accumulator is the decode route's, bit for bit");
+  check(replayed.x == out[1].x && replayed.residual == out[1].residual && replayed.y == out[1].y &&
+            replayed.acc == out[1].acc &&
+            std::memcmp(replayed.inj.data(), out[1].inj.data(), out[1].inj.size() * 4) == 0,
+        label + ": a replay of its graph gives its eager bits");
+  // The mix in two launches on the route; without it, three past three rows; a flush's combine
+  // and inject before it past one row (the fold's ceiling).
+  const int flush = after && rows > 1 ? (combine ? 2 : 1) : 0;
+  const int expected_on = flush + 2;
+  const int expected_off = flush + (rows <= 3 ? 2 : 3);
+  check(nodes[1] == expected_on && nodes[0] == expected_off,
+        label + ": " + std::to_string(expected_on) + " launches on the route, " + std::to_string(expected_off) +
+            " without it (got " + std::to_string(nodes[1]) + ", " + std::to_string(nodes[0]) + ")");
+  fn::set_fused(fn::Fusion::HcOverlap, true);
   cudaFree(d_hidden);
   cudaFree(d_y);
   cudaFree(d_inj_prev);
@@ -685,6 +867,12 @@ int main() {
     for (bool combine : {false, true}) {
       after_case(dw8, "FP8", rows, combine, scratch);
       after_case(dw, "BF16", rows, combine, scratch);
+    }
+  }
+  // The overlap route at every decode width, every kind of call.
+  for (int rows = 1; rows <= 8; ++rows) {
+    for (int kind = 0; kind < 4; ++kind) {
+      overlap_case(dw8, rows, kind, scratch);
     }
   }
 

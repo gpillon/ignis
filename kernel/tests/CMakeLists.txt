@@ -1184,3 +1184,11 @@ set(ignis_sm120a_only_tests
   ignis_kernel_image_encoder_test
   ignis_kernel_image_transformer_test)
 set_tests_properties(${ignis_sm120a_only_tests} PROPERTIES LABELS sm120a-only)
+
+# The decode round's own kernels (the hyper-connection mix; the MoE half up to the experts: the
+# router's logits and residency's routed step) against candidate kernels, bit for bit, at decode
+# widths: a tool, NOT a CTest.
+add_executable(ignis_kernel_flash_next_round_kernels_bench bench_flash_next_round_kernels.cu)
+target_include_directories(ignis_kernel_flash_next_round_kernels_bench
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(ignis_kernel_flash_next_round_kernels_bench PRIVATE ignis_kernel ignis_vendor)
