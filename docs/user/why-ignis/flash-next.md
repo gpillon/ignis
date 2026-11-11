@@ -82,7 +82,9 @@ stream.
   [`vram.allow_expert_cache_below_floor`](../reference/configuration.md#vramallow_expert_cache_below_floor)
   for the 12 GiB floor below which a start is refused, and from 0.11.0
   [`vram.expert_rebalance`](../reference/configuration.md#vramexpert_rebalance) and its
-  settings for the pools' split.
+  settings for the pools' split, and
+  [`vram.expert_lend`](../reference/configuration.md#vramexpert_lend) for the
+  prefill staging ring lent to the cache while no prefill runs.
 - **Host RAM**: serving needs about 46-47 GB available; see [host RAM](../configuration/host-ram.md).
 - **Metrics**: `ignis_expert_cache_hits_total`, `ignis_expert_cache_misses_total`,
   `ignis_expert_prefetches_issued_total`, `ignis_expert_residency_stall_seconds_total`

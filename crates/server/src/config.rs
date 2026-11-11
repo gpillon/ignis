@@ -275,7 +275,12 @@ pub const DEFAULT_EXPERT_REBALANCE_MIN_GAIN_PERMILLE: u32 = 100;
 /// served cache and pinned set, turns of a 512-token prompt and N decoded
 /// tokens, `crates/core/tests/expert_residency_lend.rs`) it moved 8-22% fewer
 /// demand bytes per decoded token than keeping the ring, at one lane and at
-/// three, hand-backs counted. Not yet measured served.
+/// three, hand-backs counted. Served on the RTX 5090 (2026-11-11, one binary,
+/// one lane, MTP with 2 drafts): a conversation, a 7,229-token greedy JSON
+/// answer and prose decoded at 129.0 / 156.4 / 121.7 tok/s against 115.2 /
+/// 137.7 / 114.0 keeping the ring, the time to first token unchanged and the
+/// greedy text the same. Several lanes, whose prefills each hand back, are
+/// not yet measured served.
 pub const DEFAULT_EXPERT_LEND: bool = true;
 /// `--vram-expert-lend-after-rounds`' default: lending at the first round
 /// after a prefill (0) kept what a larger cache saves on every turn length;

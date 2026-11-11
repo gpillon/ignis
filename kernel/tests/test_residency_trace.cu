@@ -648,9 +648,26 @@ int main(int argc, char **argv) {
   auto lend_ring = [&](const Step &last) {
     // Lend mode: while lent to the class pools the ring is theirs; an encode hands it back first.
     if (last.layer + 1 != f.layers || layout.ring_bytes == 0 || lent_now) return;
+    RES_OK(ignis_residency_take_ring(r, stream));  // as the encode takes it
     CUDA_OK(cudaMemsetAsync(const_cast<void *>(layout.ring), 0xA5, layout.ring_bytes, stream));
     CUDA_OK(cudaStreamSynchronize(stream));
     if (last.phase == IGNIS_RESIDENCY_PREFILL && !staged_prev.empty()) ++lent_over_staging;
+  };
+  // Lend mode, after a lend: a prefill step would stage over lent slots and an encode would write
+  // them, so every prefill step entry and the encode's ring take are refused, naming the lending, and
+  // change nothing (the state checks after the lend and every step after them hold the device to the
+  // model).
+  auto refused_while_lent = [&](const std::string &at) {
+    const auto refused = [&](int32_t rc, const std::string &what) {
+      const std::string why = rc == 0 ? std::string("it ran") : std::string(ignis_residency_last_error());
+      check(rc != 0 && why.find("lent") != std::string::npos, at + ": " + what + " while lent: " + why);
+    };
+    refused(ignis_residency_step_ranked(r, 0, IGNIS_RESIDENCY_PREFILL, d_ids, 1, nullptr, 0, 0, stream), "a prefill step");
+    void *side = nullptr;
+    refused(ignis_residency_step_demand(r, 0, IGNIS_RESIDENCY_PREFILL, d_ids, 1, stream, &side), "a split prefill step");
+    check(side == nullptr, at + ": a refused split step opens no branch");
+    refused(ignis_residency_step(r, 0, IGNIS_RESIDENCY_PREFILL, d_ids, 1, d_logits, stream), "a prefill step from logits");
+    refused(ignis_residency_take_ring(r, stream), "the ring's take");
   };
   // A whole decode round from `si`: every layer in order, one token count.
   auto is_round = [&](size_t si) {
@@ -751,6 +768,7 @@ int main(int argc, char **argv) {
         RES_OK(ignis_residency_lend(r, stream));
         lent_now = true;
         ++lends_run;
+        refused_while_lent(at);
       } else {
         RES_OK(ignis_residency_reclaim(r, stream));
         lent_now = false;
@@ -780,6 +798,7 @@ int main(int argc, char **argv) {
       if (!lend) {
         // An encode may now write the ring: every live entry must still hold its own record, the
         // survivors copied out of it, and none may lie in it.
+        RES_OK(ignis_residency_take_ring(r, stream));
         CUDA_OK(cudaMemsetAsync(const_cast<void *>(layout.ring), 0x5A, layout.ring_bytes, stream));
         CUDA_OK(cudaStreamSynchronize(stream));
         check_table(at, nullptr);

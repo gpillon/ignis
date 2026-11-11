@@ -1093,6 +1093,7 @@ pub fn log_flash_next_expert_lend(
     use ignis_core::residency::KClass;
     let lent = lend.unwrap_or_default();
     let on = settings.is_some() && lend.is_some();
+    let (after_rounds, extent_bytes) = settings.filter(|_| on).map_or((0, 0), |s| (s.after_rounds, s.extent_bytes));
     let per_class = |slots: &[u32; KClass::COUNT]| {
         KClass::ALL.iter().map(|c| format!("{} {}", c.as_str(), slots[c.index()])).collect::<Vec<_>>().join(", ")
     };
@@ -1100,8 +1101,8 @@ pub fn log_flash_next_expert_lend(
     tracing::info!(
         name: "ignis.runtime.flash_next_expert_lend",
         lend = if on { "on" } else { "off" },
-        after_rounds = settings.filter(|_| on).map_or(0, |s| s.after_rounds),
-        extent_bytes = settings.filter(|_| on).map_or(0, |s| s.extent_bytes),
+        after_rounds,
+        extent_bytes,
         ring_bytes,
         lent_bytes = lent.bytes(catalog),
         lent_slots_per_class = %per_class(&lent.slots),
@@ -3485,6 +3486,57 @@ mod tests {
         assert_eq!(field("rebalance"), "off");
         for name in ["period_rounds", "extent_bytes", "ratio_permille", "min_gain_permille", "min_slots"] {
             assert_eq!(field(name), 0, "{name}");
+        }
+    }
+
+    /// A Flash-Next load says whether it lends its staging ring to the expert
+    /// cache, with the config's settings and the slots per class it lends;
+    /// `off` and zeros, the ring's bytes still named, on one asked off and on
+    /// one that has no ring to lend (a card that holds every expert).
+    #[test]
+    fn the_expert_lend_event_names_the_load_s_settings_and_lent_slots() {
+        use ignis_core::residency::{ExpertCatalog, ExpertLend, KBits, Lend};
+        let map = (0..64).map(|e| if e < 32 { (KBits::K2, KBits::K2) } else { (KBits::K4, KBits::K4) }).collect();
+        let catalog = ExpertCatalog::new(1, 64, map, [1000, 1250, 1500, 2000, 500, 625, 750, 1000]).expect("catalog");
+        let event = |settings: Option<ExpertLend>, lend: Option<Lend>| {
+            use tracing_subscriber::layer::SubscriberExt;
+            let sink = std::sync::Arc::new(ignis_logging::MemorySink::new());
+            let subscriber = tracing_subscriber::registry().with(ignis_logging::JsonLayer::new(sink.clone()));
+            tracing::subscriber::with_default(subscriber, || log_flash_next_expert_lend(settings, lend, &catalog, 10_000));
+            let records: Vec<serde_json::Value> =
+                sink.lines().iter().map(|line| serde_json::from_str(line).expect("json")).collect();
+            assert_eq!(records.len(), 1, "{records:?}");
+            assert_eq!(records[0]["event_name"], "ignis.runtime.flash_next_expert_lend", "{}", records[0]);
+            assert_eq!(records[0]["severity_text"], "INFO", "{}", records[0]);
+            let event = records[0].clone();
+            move |name: &str| {
+                event.get(name).or_else(|| event["attributes"].get(name)).cloned().unwrap_or_else(|| panic!("no `{name}` in {event}"))
+            }
+        };
+        let asked = crate::config::default_expert_lend().expect("on by default");
+        // 3 x 1000 + 2 x 2000 + 4 x 500 bytes.
+        let field = event(Some(asked), Some(Lend { slots: [3, 0, 0, 2, 4, 0, 0, 0] }));
+        assert_eq!(field("lend"), "on");
+        assert_eq!(field("after_rounds"), crate::config::DEFAULT_EXPERT_LEND_AFTER_ROUNDS);
+        assert_eq!(field("extent_bytes"), crate::config::DEFAULT_EXPERT_REBALANCE_EXTENT_BYTES);
+        assert_eq!((field("ring_bytes"), field("lent_bytes")), (10_000.into(), 9_000.into()));
+        assert_eq!(
+            field("lent_slots_per_class"),
+            "gate_up_k2 3, gate_up_k2_5 0, gate_up_k3 0, gate_up_k4 2, down_k2 4, down_k2_5 0, down_k3 0, down_k4 0"
+        );
+        // Asked for, with no ring cut into lent slots; and asked off.
+        for (settings, why) in [(Some(asked), "no ring to lend"), (None, "asked off")] {
+            let field = event(settings, None);
+            assert_eq!(field("lend"), "off", "{why}");
+            for name in ["after_rounds", "extent_bytes", "lent_bytes"] {
+                assert_eq!(field(name), 0, "{why}: {name}");
+            }
+            assert_eq!(field("ring_bytes"), 10_000, "{why}");
+            assert_eq!(
+                field("lent_slots_per_class"),
+                "gate_up_k2 0, gate_up_k2_5 0, gate_up_k3 0, gate_up_k4 0, down_k2 0, down_k2_5 0, down_k3 0, down_k4 0",
+                "{why}"
+            );
         }
     }
 

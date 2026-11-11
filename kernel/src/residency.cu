@@ -1501,7 +1501,7 @@ struct ignis_residency {
   bool join_recorded = false;
   uint32_t branch_layer = 0, branch_phase = 0;
   bool stepped = false;
-  bool lent = false;  // between ignis_residency_lend and the next ignis_residency_reclaim
+  bool lent = false;  // from a lend's launch until a hand-back (ignis_residency_reclaim) has run
   ignis_residency_mirror *mirror_host = nullptr;  // registered by ignis_residency_set_mirror
   // Device-only (host_pool_bytes 0), or with pinned keys beside a host pool (`pins` of them, their
   // host offsets IGNIS_RESIDENCY_NO_HOST_COPY): the admission's host copy of the tables, uploaded
@@ -1520,6 +1520,18 @@ struct ignis_residency {
 
 namespace {
 
+// The grid of a copy VRAM to VRAM (a rebalance's relocation, a hand-back's): wider than the demand
+// copy's, whose copies cross the link.
+uint32_t vram_copy_blocks(const ignis_residency_desc &d) { return std::min(4 * d.copy_blocks, 1024u); }
+
+// A prefill step stages its misses into the ring: refused while the ring is lent, before anything
+// changes, as the policy model refuses it (StepError::PrefillWhileLent).
+int32_t refuse_prefill_while_lent(const ignis_residency *r, uint32_t layer, uint32_t phase) {
+  if (phase != IGNIS_RESIDENCY_PREFILL || !r->lent) return 0;
+  return fail("residency: a prefill step of layer " + std::to_string(layer) +
+              " while the staging ring is lent would stage over lent slots: hand it back first (ignis_residency_reclaim)");
+}
+
 // A decode round's relocation copy (a step of layer 0 with rebalancing on), after its resolve and
 // before its demand copy, on `s`: the projections the round's rebalance moved out of the extent it
 // gave away, device to device. No job but at a check that moved an extent. A wider grid than the
@@ -1527,7 +1539,7 @@ namespace {
 // for the demand copy, so it is timed into the decode stall the same way (and the mirror's).
 int32_t relocation_copy(ignis_residency *r, uint32_t layer, uint32_t phase, cudaStream_t s) {
   if (!rebalancing(r->desc) || layer != 0 || phase != IGNIS_RESIDENCY_DECODE) return 0;
-  const uint32_t blocks = std::min(4 * r->desc.copy_blocks, 1024u);
+  const uint32_t blocks = vram_copy_blocks(r->desc);
   auto *mirror = r->dev.mirror != nullptr
                      ? reinterpret_cast<unsigned long long *>(&r->dev.mirror->counters.stall_nanos[phase])
                      : nullptr;
@@ -2043,6 +2055,7 @@ int32_t ignis_residency_step_ranked(ignis_residency *r, uint32_t layer, uint32_t
     return fail("residency: a device-only residency steps only once every projection is admitted");
   }
   if (r->pins > 0 && !r->admitted) return fail("residency: a residency steps only once its pinned keys are admitted");
+  if (refuse_prefill_while_lent(r, layer, phase) != 0) return -1;
   const cudaStream_t s = static_cast<cudaStream_t>(stream);
   if (ignis_residency_join(r, stream) != 0) return -1;
   r->stepped = true;
@@ -2090,6 +2103,7 @@ int32_t step_demand(ignis_residency *r, uint32_t layer, uint32_t phase, const fl
     return fail("residency: a device-only residency steps only once every projection is admitted");
   }
   if (r->pins > 0 && !r->admitted) return fail("residency: a residency steps only once its pinned keys are admitted");
+  if (refuse_prefill_while_lent(r, layer, phase) != 0) return -1;
   const cudaStream_t s = static_cast<cudaStream_t>(stream);
   if (ignis_residency_join(r, stream) != 0) return -1;
   r->stepped = true;
@@ -2195,6 +2209,8 @@ int32_t ignis_residency_step(ignis_residency *r, uint32_t layer, uint32_t phase,
   const uint32_t width = width_of(d, phase);
   const bool look = lookahead_logits != nullptr && layer + 1 < d.layers && width > 0;
   if (!look) return ignis_residency_step_ranked(r, layer, phase, ids, tokens, nullptr, 0, 0, stream);
+  // Refused before the ranking writes anything.
+  if (refuse_prefill_while_lent(r, layer, phase) != 0) return -1;
   if (tokens == 0 || tokens > d.max_tokens) {
     return fail("residency: a step takes 1.." + std::to_string(d.max_tokens) + " rows of ids");
   }
@@ -2246,8 +2262,10 @@ int32_t ignis_residency_lend(ignis_residency *r, void *stream) {
   r->stepped = true;
   lend_kernel<<<1, kThreads, 0, s>>>(r->dev);
   RESIDENCY_CUDA(cudaGetLastError());
-  RESIDENCY_CUDA(cudaStreamSynchronize(s));
+  // Launched: the ring may hold lent slots from here on, even if the wait below fails, so a prefill
+  // step and a ring take stay refused until a hand-back has run.
   r->lent = true;
+  RESIDENCY_CUDA(cudaStreamSynchronize(s));
   return 0;
 }
 
@@ -2256,8 +2274,8 @@ int32_t ignis_residency_reclaim(ignis_residency *r, void *stream) {
   if (!r->lent) return 0;
   const cudaStream_t s = static_cast<cudaStream_t>(stream);
   if (ignis_residency_join(r, stream) != 0) return -1;
-  // VRAM to VRAM, as a rebalance's relocation: a wider grid than the link's copies.
-  const uint32_t blocks = std::min(4 * r->desc.copy_blocks, 1024u);
+  // VRAM to VRAM, as a rebalance's relocation.
+  const uint32_t blocks = vram_copy_blocks(r->desc);
   reclaim_evict_kernel<<<1, kThreads, 0, s>>>(r->dev);
   RESIDENCY_CUDA(cudaGetLastError());
   for (uint32_t x = r->dev.n_own; x < r->dev.n_ext; ++x) {
@@ -2271,6 +2289,14 @@ int32_t ignis_residency_reclaim(ignis_residency *r, void *stream) {
   RESIDENCY_CUDA(cudaStreamSynchronize(s));
   r->lent = false;
   return 0;
+}
+
+int32_t ignis_residency_take_ring(ignis_residency *r, void *stream) {
+  if (r == nullptr) return fail("residency: no residency");
+  if (r->lent) {
+    return fail("residency: the staging ring is lent to the class pools: hand it back first (ignis_residency_reclaim)");
+  }
+  return ignis_residency_join(r, stream);
 }
 
 int32_t ignis_residency_read_lending(ignis_residency *r, ignis_residency_lending *out) {

@@ -534,7 +534,9 @@ config_group! {
             [Visible, Patchable, ReloadRequired];
         /// The bytes an extent is cut to at most, as many whole slots of its
         /// class as fit: what one check moves, and how far back a class's
-        /// evictions count toward the misses one more extent would save.
+        /// evictions count toward the misses one more extent would save. The
+        /// staging ring's lent slots (`expert_lend`) are cut into extents of
+        /// it too, with rebalancing off as well.
         expert_rebalance_extent_bytes: Bytes = super::DEFAULT_EXPERT_REBALANCE_EXTENT_BYTES,
             between(super::MIN_EXPERT_REBALANCE_EXTENT_BYTES as i64, super::MAX_EXPERT_REBALANCE_EXTENT_BYTES as i64), FLASH_NEXT_ONLY,
             [Visible, Patchable, ReloadRequired];

@@ -794,7 +794,7 @@ The decode rounds from one rebalancing check to the next; a check moves at most 
 | Models | Qwen3.8-Flash-Next |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The bytes an extent is cut to at most, as many whole slots of its class as fit: what one check moves, and how far back a class's evictions count toward the misses one more extent would save.
+The bytes an extent is cut to at most, as many whole slots of its class as fit: what one check moves, and how far back a class's evictions count toward the misses one more extent would save. The staging ring's lent slots (`expert_lend`) are cut into extents of it too, with rebalancing off as well.
 
 ### `vram.expert_rebalance_ratio`
 
