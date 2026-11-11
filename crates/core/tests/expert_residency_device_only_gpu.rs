@@ -13,7 +13,7 @@ use std::os::raw::c_void;
 use ignis_artifact::{CudaDevice, Device};
 use ignis_core::gpu_profile;
 use ignis_core::moe;
-use ignis_core::residency::device::{plan_bytes, DeviceResidency, NO_BUDGET, RebalanceDesc, ResidencyDesc};
+use ignis_core::residency::device::{plan_bytes, DeviceResidency, LendDesc, NO_BUDGET, RebalanceDesc, ResidencyDesc};
 use ignis_core::residency::{KClass, Phase};
 
 const LAYERS: u32 = 2;
@@ -76,6 +76,7 @@ fn a_device_only_residency_admits_every_projection_then_hits() {
         report: 1,
         pinned: [0; 8],
         rebalance: RebalanceDesc::OFF,
+        lend: LendDesc::OFF,
     };
     // A device-only residency takes no pool offsets.
     let mut gpu = match DeviceResidency::new(&desc, &k2, &[]) {

@@ -101,6 +101,43 @@ moved and every class's slots after them. `--vram-expert-rebalance off` keeps
 the load's split, exactly as 0.10.0 does. A card that holds every expert has
 nothing to move and ignores the setting.
 
+## The staging ring lent to the expert cache
+
+Flash-Next's VRAM plan holds a prefill staging ring (`prefill_staging`, two
+layers' worth of experts, 1.57 GB on the RTX 5090) that only a prefill chunk
+and an image encode use: a decode miss takes a slot of the cache, never the
+ring. From 0.11.0 the ring is lent to the expert cache while no prefill runs,
+as more slots of the K-class pools: the slots the load's split would add for
+that many more bytes. Decode then misses as a cache 1.57 GB larger does. Before
+the next prefill chunk or image encode the cache hands the ring back: each
+class evicts its least recently used experts until the rest fit its own slots
+(those a cache that never borrowed would not hold either) and copies the
+others out of the ring, device to device, so the prefill and the encode find
+the ring exactly as without lending. The VRAM plan's lines, the KV pool and
+every output token stay as they are.
+
+The lend comes `--vram-expert-lend-after-rounds` decode rounds after the last
+prefill, by default at the first one. A hand-back re-reads nothing over PCIe
+that a cache without lending would not, so lending at once paid on every turn
+length replayed: on the converter's routing traces, at the `rtx5090` profile's
+cache, turns of a 512-token prompt and N decoded tokens moved 8% fewer
+critical-path expert bytes per decoded token at N = 50 and 18-21% from N = 300
+at one lane, 17% and 21-22% at three lanes whose prefills interleave, against
+keeping the ring for prefills. That is a replay on the CPU, not yet a served
+measurement ([the study](../../../crates/core/tests/expert_residency_lend.rs)).
+A hand-back costs the copy of up to the whole ring, VRAM to VRAM, before the
+prefill it precedes; with several lanes every lane's prefill hands back.
+
+The load logs `ignis.runtime.flash_next_expert_lend` with the setting and the
+lent slots per class (`lend: off` when it keeps the ring). While lent, the
+`ignis_expert_cache_slots` gauge's `capacity` counts the lent slots, and
+`ignis_expert_cache_lent_bytes` names their bytes; the hand-backs, what they
+evicted and what they copied are counters of their own
+([Metrics](../reference/metrics.md)), and a DEBUG `ignis.residency.lending` line
+marks each lend and hand-back. `--vram-expert-lend off` keeps the ring for
+prefills, exactly as 0.10.0 does. A card that holds every expert has no ring
+and ignores the setting.
+
 | Flag | Env | Default | Meaning |
 |---|---|---|---|
 | `--vram-headroom-bytes <b>` | `IGNIS_VRAM_HEADROOM_BYTES` | `1536M` | Derives the budget: the device memory free at start minus this. Not with `--vram-budget-bytes`. |
@@ -114,6 +151,8 @@ nothing to move and ignores the setting.
 | `--vram-expert-rebalance-extent-bytes <b>` | `IGNIS_VRAM_EXPERT_REBALANCE_EXTENT_BYTES` | `64M` | Flash-Next only, from 0.11.0: the most an extent holds, as many whole slots of its class as fit: what one check moves, and how far back a class's evictions count toward the misses one more extent would save. `32M` to `256M`. |
 | `--vram-expert-rebalance-ratio <x>` | `IGNIS_VRAM_EXPERT_REBALANCE_RATIO` | `3` | Flash-Next only, from 0.11.0: how many times the donor class's missed bytes the recipient class's must reach for an extent to move, 1 to 1,000. |
 | `--vram-expert-rebalance-min-gain <x>` | `IGNIS_VRAM_EXPERT_REBALANCE_MIN_GAIN` | `0.1` | Flash-Next only, from 0.11.0: the floor of a move, 0 to 1: the share of the extent's bytes the recipient class's missed experts since the last check must reach for it to move. `0`: one miss against a donor that missed nothing moves an extent. |
+| `--vram-expert-lend <on\|off>` | `IGNIS_VRAM_EXPERT_LEND` | `on` | Flash-Next only, from 0.11.0: the prefill staging ring is lent to the expert cache while no prefill runs, and handed back before the next prefill or image encode ([above](#the-staging-ring-lent-to-the-expert-cache)); its lent slots are cut into extents of `--vram-expert-rebalance-extent-bytes`. `off` keeps the ring for prefills. A reload applies a change. The 27B refuses it when named. |
+| `--vram-expert-lend-after-rounds <n>` | `IGNIS_VRAM_EXPERT_LEND_AFTER_ROUNDS` | `0` | Flash-Next only, from 0.11.0: the decode rounds with no prefill before the ring is lent, 0 to 1,000,000; `0` lends it at the first round after every prefill. |
 | `--reuse-prompt <on\|off>` | `IGNIS_REUSE_PROMPT` | `on` | `off`: no prompt checkpoint is captured or reused, and no prefix is shared unless `--reuse-retained-device` or `--reuse-retained-host` gives slots for it. |
 | `--reuse-retained-device <n>` | `IGNIS_REUSE_RETAINED_DEVICE` | `0`; `2` for the 27B under the `rtx-24gb` profile, `0` there with `--reuse-prompt off` | Retained slots in VRAM: reserved in the VRAM plan, copied device to device (~0.3 ms), and handed out before any host slot. A card with VRAM to spare can take `--reuse-retained-device 16 --reuse-retained-host 0`. |
 | `--reuse-retained-host <n>` | `IGNIS_REUSE_RETAINED_HOST` | two per decode lane of the 27B (16 at its 8); `0` with `--reuse-prompt off` | Retained slots in one pinned host block reserved at start, ~222 MiB each at the default load (3.5 GiB for 16): no VRAM, so the KV pool gets it; a capture and a claim each cost a PCIe copy (~15–19 ms). Both kinds hold the images of retained checkpoints and shared prefixes. When none is free, retained state gives one up — checkpoints before prefixes, `agent` before `interactive`, then least recently used; when nothing can, the publish or capture is skipped. `--retained-slots` was replaced by these two and now refuses the start. |

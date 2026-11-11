@@ -62,6 +62,10 @@ pub struct EngineShape {
     /// `--vram-expert-rebalance` and its settings: a Flash-Next load's class
     /// pools follow the decode traffic; `None` keeps the split made at load.
     pub expert_rebalance: Option<ignis_core::residency::ExpertRebalance>,
+    /// `--vram-expert-lend` and its settings: a Flash-Next load lends its
+    /// staging ring to the expert cache between prefills. `None` lends
+    /// nothing; ignored by the 27B.
+    pub expert_lend: Option<ignis_core::residency::ExpertLend>,
     /// The KV-RAM host tier's budget, in bytes (`--reuse-kv-host-pool-bytes`,
     /// P4-07 GitHub #125): pinned host memory for evicted (suspended)
     /// request snapshots, independent of the GPU-resident pool above.
@@ -173,6 +177,7 @@ impl Default for EngineShape {
             allow_expert_cache_below_floor: false,
             pinned_expert_bytes: 0,
             expert_rebalance: crate::config::default_expert_rebalance(),
+            expert_lend: crate::config::default_expert_lend(),
             host_pool_bytes: crate::config::DEFAULT_HOST_POOL_BYTES,
             host_margin_bytes: crate::config::DEFAULT_HOST_MARGIN_BYTES,
             prompt_reuse: crate::config::DEFAULT_PROMPT_REUSE,
@@ -218,6 +223,7 @@ impl From<&crate::config::Config> for EngineShape {
             allow_expert_cache_below_floor: config.allow_expert_cache_below_floor,
             pinned_expert_bytes: config.pinned_expert_bytes,
             expert_rebalance: config.expert_rebalance,
+            expert_lend: config.expert_lend,
             host_pool_bytes: config.host_pool_bytes,
             host_margin_bytes: config.host_margin_bytes,
             prompt_reuse: config.prompt_reuse,
@@ -1060,6 +1066,37 @@ pub fn log_flash_next_expert_rebalance(settings: Option<ignis_core::residency::R
     );
 }
 
+/// `ignis.runtime.flash_next_expert_lend`: whether a Flash-Next load lends its
+/// staging ring to the expert cache between prefills, after how many quiet
+/// decode rounds, and as how many LRU slots per K class (`lent_bytes` of the
+/// ring's `ring_bytes`, cut into extents of `extent_bytes`). `off` on a load
+/// that keeps the ring for prefills: asked off, or a card that holds every
+/// expert and has no ring. The plan's lines are the same either way.
+pub fn log_flash_next_expert_lend(
+    settings: Option<ignis_core::residency::ExpertLend>,
+    lend: Option<ignis_core::residency::Lend>,
+    catalog: &ignis_core::residency::ExpertCatalog,
+    ring_bytes: u64,
+) {
+    use ignis_core::residency::KClass;
+    let lent = lend.unwrap_or_default();
+    let on = settings.is_some() && lend.is_some();
+    let per_class = |slots: &[u32; KClass::COUNT]| {
+        KClass::ALL.iter().map(|c| format!("{} {}", c.as_str(), slots[c.index()])).collect::<Vec<_>>().join(", ")
+    };
+    // hotpath-lint-allow: one line per model load.
+    tracing::info!(
+        name: "ignis.runtime.flash_next_expert_lend",
+        lend = if on { "on" } else { "off" },
+        after_rounds = settings.filter(|_| on).map_or(0, |s| s.after_rounds),
+        extent_bytes = settings.filter(|_| on).map_or(0, |s| s.extent_bytes),
+        ring_bytes,
+        lent_bytes = lent.bytes(catalog),
+        lent_slots_per_class = %per_class(&lent.slots),
+        "flash-next staging ring lent to the expert cache"
+    );
+}
+
 /// `ignis.runtime.expert_cache_below_floor` (ADR 0045): the WARN a Flash-Next
 /// load emits when `--vram-allow-expert-cache-below-floor` started it with an
 /// expert cache below `floor_bytes` -- the cache, the floor, and the knobs
@@ -1529,6 +1566,7 @@ fn flash_next_engine_options(
         decode_lanes: lanes,
         pinned_expert_bytes: shape.pinned_expert_bytes,
         rebalance: shape.expert_rebalance,
+        lend: shape.expert_lend,
         capture_graphs: true,
         retained_device_slots: shape.retained_device_slots,
         retained_host_slots: shape.retained_host_slots,
@@ -1740,6 +1778,12 @@ pub(crate) fn flash_next_load(
         log_flash_next_pinned_experts(shape.pinned_expert_bytes, &load_pools.pinned, &load_pools.cache, device_only);
     }
     log_flash_next_expert_rebalance(ignis_core::flash_next::rebalance_settings(&options, &cat));
+    log_flash_next_expert_lend(
+        ignis_core::flash_next::lend_settings(&options, &cat),
+        load_pools.lend,
+        &cat,
+        load_pools.cache.staging_ring_bytes,
+    );
     let pinned = load_pools.pinned;
     // Spec flash-next/05: what one sequence's reusable state costs, derived
     // from the topology -- the image a retained slot or a blob holds, and
@@ -2356,6 +2400,7 @@ mod tests {
             allow_expert_cache_below_floor: true,
             pinned_expert_bytes: 0,
             expert_rebalance: None,
+            expert_lend: None,
             host_pool_bytes: crate::config::DEFAULT_HOST_POOL_BYTES,
             host_margin_bytes: crate::config::DEFAULT_HOST_MARGIN_BYTES,
             prompt_reuse: true,

@@ -23,9 +23,14 @@ The metrics listener (on by default, keyless, on loopback) serves these in the P
 | `ignis_decisions_total` | counter | Questions answered by a readout, by typed primitive. | after the first decision |
 | `ignis_decoded_tokens_total` | counter | Tokens generated so far, counted as each one is emitted. | always |
 | `ignis_expert_bytes_moved_total` | counter | Bytes of expert projections copied host-to-device, misses and prefetches, by phase. | on a Flash-Next load |
+| `ignis_expert_cache_hand_back_evictions_total` | counter | Expert projections the hand-backs evicted: each K class's coldest beyond its own slots. | on a Flash-Next load |
+| `ignis_expert_cache_hand_back_relocated_bytes_total` | counter | Bytes of expert projections the hand-backs copied out of the staging ring into their classes' own slots, VRAM to VRAM. | on a Flash-Next load |
+| `ignis_expert_cache_hand_backs_total` | counter | Times the VRAM expert cache handed the lent staging ring back, before a prefill or an image encode. | on a Flash-Next load |
 | `ignis_expert_cache_hits_total` | counter | Selected expert projections already resident in the VRAM expert cache, or staged for their layer, by K class and phase. | on a Flash-Next load |
+| `ignis_expert_cache_lends_total` | counter | Times the prefill staging ring was lent to the VRAM expert cache. | on a Flash-Next load |
+| `ignis_expert_cache_lent_bytes` | gauge | Bytes of the VRAM expert cache's LRU slots lent from the prefill staging ring now, inside ignis_expert_cache_slots{state="capacity"}: 0 while a prefill or an image encode holds the ring. | on a Flash-Next load |
 | `ignis_expert_cache_misses_total` | counter | Selected expert projections copied in from the pinned host pool by their own step, by K class and phase. | on a Flash-Next load |
-| `ignis_expert_cache_slots` | gauge | VRAM expert cache LRU slots per K class: capacity (the split made at load, which rebalancing moves between classes as the traffic does), and in use. A pinned hot set's slots are not among them (the load's ignis.runtime.flash_next_pinned_experts event names them). | on a Flash-Next load |
+| `ignis_expert_cache_slots` | gauge | VRAM expert cache LRU slots per K class: capacity (the split made at load, which rebalancing moves between classes as the traffic does, the staging ring's lent slots among them while lent), and in use. A pinned hot set's slots are not among them (the load's ignis.runtime.flash_next_pinned_experts event names them). | on a Flash-Next load |
 | `ignis_expert_cache_transfers_total` | counter | Extents of the VRAM expert cache rebalancing moved from one K class's pool (the donor) to another's (the recipient), at most one a check; 0 while the cache keeps the split made at load. | on a Flash-Next load |
 | `ignis_expert_prefetches_issued_total` | counter | Expert projections copied ahead for the next layer by the router lookahead. | on a Flash-Next load |
 | `ignis_expert_prefetches_used_total` | counter | Prefetched expert projections at their first use, whenever it comes. | on a Flash-Next load |

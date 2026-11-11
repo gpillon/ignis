@@ -308,6 +308,17 @@ than an extent's slots of its class ago (the **ghost window**) is a **ghost
 hit**: a miss one more extent would have saved. A class's ghost hits times its
 slot bytes are its cost at a check.
 
+**Lending**:
+The prefill staging ring (residency's plan line that only a prefill and an image
+encode use) held by the **expert cache** as more LRU slots of
+its **K class** pools while no prefill runs (`--vram-expert-lend`), the slots the
+load's split would add for the ring's bytes. The **hand-back**, before a prefill
+chunk or an image encode, evicts each class's oldest projections until the rest
+fit its own slots and copies the survivors out of the ring, device to device; a
+lent slot never moves between classes. The ring's bytes are the same bytes at
+both times: no plan line changes. _Avoid_: "growing the cache" (the cache line
+is the same; the ring line is used twice).
+
 **Pinned hot set**:
 The calibration-hottest experts an offloaded load keeps in its **expert cache**
 for its whole life (`--vram-pinned-expert-bytes`: 0 by default, 2 GiB under

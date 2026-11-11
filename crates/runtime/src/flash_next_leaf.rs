@@ -28,7 +28,7 @@
 //! What it does not serve (spec flash-next/04): attention readouts.
 
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use ignis_artifact::flash_next::{self, FlashNextGeometry, FlashNextPlan};
@@ -39,8 +39,8 @@ use ignis_core::flash_next_counters::FlashNextCounterSource;
 use ignis_core::model_load::{self, Model as CoreModel};
 use ignis_core::ngram::NgramContext;
 use ignis_core::ngram_table::{GatherGate, NgramTable};
-use ignis_core::residency::device::DeviceResidency;
-use ignis_core::residency::ResidencyMirror;
+use ignis_core::residency::device::{DeviceResidency, LendDesc};
+use ignis_core::residency::{LendSchedule, ResidencyMirror};
 use ignis_core::seq::{ArenaBuffer, HostArena, PinnedAllocError, Seq, SeqCheckpoint, SeqPool, SeqPrefix, Window};
 use ignis_core::speculation::{flash_next_window_within, SpeculativeBackend};
 use ignis_core::step;
@@ -149,6 +149,10 @@ pub struct FlashNextLeaf {
     /// A vision load's tower (GitHub #557), its companion pinned to this
     /// artifact at open; the model points into it.
     tower: Option<ignis_core::flash_next_vision::Tower>,
+    /// When the staging ring is lent to the expert cache and handed back
+    /// (`vram.expert_lend`): `None` on a load that lends nothing. Under the
+    /// engine's one lock, as every step.
+    lending: Option<Mutex<LendSchedule>>,
     /// The weight arena and the device, freed together (`DeviceWeights`).
     weights: DeviceWeights,
 }
@@ -234,6 +238,12 @@ impl FlashNextLeaf {
             0 => None,
             bytes => Some(HostArena::create(bytes)?),
         };
+        // A load whose residency was cut lent slots lends them (none on a
+        // device-only load, which has no ring).
+        let lending = options
+            .lend
+            .filter(|_| residency.desc().lend != LendDesc::OFF)
+            .map(|l| Mutex::new(LendSchedule::new(l.after_rounds)));
         Ok(Self {
             counters,
             arena,
@@ -247,8 +257,30 @@ impl FlashNextLeaf {
             artifact_hash,
             mtp,
             tower,
+            lending,
             weights,
         })
+    }
+
+    /// Before a prefill or an image encode: the lent staging ring back to the
+    /// residency, so the prefill stages into it and the encode writes it as
+    /// with no lending (`ignis_residency_reclaim`, synchronous).
+    fn hand_back(&self) -> Result<(), i32> {
+        let Some(schedule) = &self.lending else { return Ok(()) };
+        if schedule.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).prefill() {
+            self.residency.reclaim(std::ptr::null_mut()).map_err(|e| leaf_error("expert cache hand-back", e))?;
+        }
+        Ok(())
+    }
+
+    /// Before a decode round (a verify round too): the staging ring lent to
+    /// the expert cache once the schedule's quiet rounds have run.
+    fn lend_before_round(&self) -> Result<(), i32> {
+        let Some(schedule) = &self.lending else { return Ok(()) };
+        if schedule.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).round() {
+            self.residency.lend(std::ptr::null_mut()).map_err(|e| leaf_error("expert cache lend", e))?;
+        }
+        Ok(())
     }
 
     /// Where this load's counters are read, on any thread, with no call into
@@ -384,6 +416,7 @@ impl FlashNextLeaf {
         span: Option<step::MultimodalPrefill<'_>>,
         out_logits: Option<&mut [f32]>,
     ) -> Result<f32, i32> {
+        self.hand_back()?;
         let mut context = sequence.context.clone();
         let rows = self.rows_for(&mut context, tokens).map_err(|e| leaf_error("n-gram rows", e))?;
         let ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
@@ -514,6 +547,8 @@ impl StepLeaf for FlashNextLeaf {
     /// encodes in its own. A full pool is the caller's to act on (it
     /// releases an embedding and calls again), never a leaf error.
     fn encode_media(&self, model: &Self::Model, item: &ignis_core::vision::MediaItem) -> Result<Self::Media, i32> {
+        // The encode may take the staging ring (ADR 0087): handed back first.
+        self.hand_back()?;
         encode_into_pool(&model.model, item, leaf_error)
     }
 
@@ -768,6 +803,7 @@ impl StepLeaf for FlashNextLeaf {
         sequences: &mut [&mut Self::Sequence],
         lanes: &[DecodeLane<'_>],
     ) -> Result<Vec<LaneRun>, i32> {
+        self.lend_before_round()?;
         // Spec flash-next/07: a speculative load verifies at its width's
         // window, unless a lane is constrained (a draft knows nothing of a
         // set) or has no room for the positions the round writes.

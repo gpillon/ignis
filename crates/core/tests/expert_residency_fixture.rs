@@ -49,11 +49,27 @@
 //! ```text
 //! capacity <8 values: the LRU slots per class after the step>
 //! ```
+//!
+//! A third, `trace_lend_v1.txt` (version 5), runs a third seed's trace
+//! rebalancing and lending the staging ring (`ResidencyModel::set_lend`) on
+//! a [`LendSchedule`]: after the rebalance line,
+//! ```text
+//! lend <8 values: the lent LRU slots per class> extent_bytes <bytes>
+//! ```
+//! and between rounds, counted among the steps, a lend before a decode round
+//! and a hand-back before a prefill one:
+//! ```text
+//! lend
+//! capacity <8 values> lent <8 values>
+//! reclaim
+//! evictions <n> <keys>
+//! capacity <8 values> lent <8 values>
+//! ```
 
 use std::fmt::Write as _;
 
 use ignis_core::residency::{
-    Admission, ExpertCatalog, KBits, KClass, LayerStep, PolicyConfig, PrefetchBudget, Projection,
+    Admission, ExpertCatalog, KBits, KClass, LayerStep, Lend, LendSchedule, PolicyConfig, PrefetchBudget, Projection,
     ProjectionId, Rebalance, ResidencyModel, StepError,
 };
 
@@ -64,6 +80,15 @@ use ignis_core::residency::{
 /// do, as does one of 8 KiB), 8 slots kept.
 const REBALANCE: Rebalance =
     Rebalance { period_rounds: 2, extent_bytes: 16_384, ratio_permille: 1000, min_gain_permille: 300, min_slots: 8 };
+
+/// The lending fixture's lent slots (606,208 bytes of a ring of two of the
+/// heaviest layer, about 2 MB), cut into extents of 16 KiB: one to four slots
+/// each, about forty extents, each handed back on its own.
+const LEND: Lend = Lend { slots: [12, 10, 10, 8, 12, 10, 10, 6] };
+const LEND_EXTENT_BYTES: u64 = 16_384;
+/// Lend after one quiet round: the trace's prefill every fifth round hands
+/// back, and its first decode round after one does not lend.
+const LEND_AFTER_ROUNDS: u32 = 1;
 
 const LAYERS: u16 = 4;
 const EXPERTS: u16 = 64;
@@ -127,6 +152,8 @@ fn k_of_class(index: u64) -> KBits {
 }
 
 struct Step {
+    /// The first step of a round (layer 0, never a restart).
+    first: bool,
     layer: u16,
     prefill: bool,
     /// `[tokens][TOP_K]`, the router's selection.
@@ -169,6 +196,7 @@ fn trace(rng: &mut Rng, rounds: usize) -> Vec<Step> {
                 Vec::new()
             };
             steps.push(Step {
+                first: layer == 0,
                 layer,
                 prefill,
                 ids: per_layer[usize::from(layer)].clone(),
@@ -179,6 +207,7 @@ fn trace(rng: &mut Rng, rounds: usize) -> Vec<Step> {
             let restart = (round == 24 || round == 34) && layer == 1 || round == 12 && layer == 2;
             if restart {
                 steps.push(Step {
+                    first: false,
                     layer,
                     prefill,
                     ids: (0..rows).map(|_| rng.experts(TOP_K)).collect(),
@@ -220,7 +249,13 @@ fn fixture_text() -> String {
 /// The version 3 fixture; with `rebalance`, the version 4 one, whose trace
 /// (another seed's) runs with the class pools rebalancing.
 fn fixture_text_with(rebalance: Option<Rebalance>) -> String {
-    let mut rng = Rng(if rebalance.is_some() { 303 } else { 301 });
+    fixture_text_lending(rebalance, None)
+}
+
+/// [`fixture_text_with`]; with `lend` too, the version 5 one, whose trace (a
+/// third seed's) also lends the staging ring and hands it back.
+fn fixture_text_lending(rebalance: Option<Rebalance>, lend: Option<Lend>) -> String {
+    let mut rng = Rng(if lend.is_some() { 307 } else if rebalance.is_some() { 303 } else { 301 });
     let catalog = catalog(&mut rng);
     let mut model = ResidencyModel::new(
         catalog.clone(),
@@ -234,6 +269,9 @@ fn fixture_text_with(rebalance: Option<Rebalance>) -> String {
     if let Some(r) = rebalance {
         model.set_rebalance(r).expect("the fixture's settings");
     }
+    if let Some(l) = lend {
+        model.set_lend(l).expect("the fixture's lent slots");
+    }
     // A warm start from a made-up calibration ranking: the low experts of
     // every layer, hottest first.
     let warm: Vec<ProjectionId> = (0..12u16)
@@ -244,7 +282,8 @@ fn fixture_text_with(rebalance: Option<Rebalance>) -> String {
     let steps = trace(&mut rng, 40);
 
     let mut out = String::new();
-    let _ = writeln!(out, "ignis-residency-fixture {}", if rebalance.is_some() { 4 } else { 3 });
+    let version = if lend.is_some() { 5 } else if rebalance.is_some() { 4 } else { 3 };
+    let _ = writeln!(out, "ignis-residency-fixture {version}");
     let _ = writeln!(out, "layers {LAYERS} experts {EXPERTS} top_k {TOP_K}");
     let line = |name: &str, values: Vec<String>| format!("{name} {}\n", values.join(" "));
     out.push_str(&line("record_bytes", RECORD_BYTES.iter().map(u64::to_string).collect()));
@@ -266,6 +305,9 @@ fn fixture_text_with(rebalance: Option<Rebalance>) -> String {
             r.min_gain_permille,
             max_slots.join(" ")
         );
+    }
+    if let Some(l) = lend {
+        let _ = writeln!(out, "lend {} extent_bytes {LEND_EXTENT_BYTES}", l.slots.map(|s| s.to_string()).join(" "));
     }
     // The same trace without the floor, which must move more extents: the
     // floor held some move back, so the device is held to it too.
@@ -289,10 +331,38 @@ fn fixture_text_with(rebalance: Option<Rebalance>) -> String {
         let _ = write!(out, " {k}");
     }
     out.push('\n');
-    let _ = writeln!(out, "steps {}", steps.len());
+    // The records after the header, and how many: a lend and a hand-back count among the steps.
+    let header = std::mem::take(&mut out);
+    let mut records = 0usize;
+    let mut schedule = lend.map(|_| LendSchedule::new(LEND_AFTER_ROUNDS));
+    let state = |out: &mut String, model: &ResidencyModel| {
+        let _ = writeln!(
+            out,
+            "capacity {} lent {}",
+            model.capacity().map(|c| c.to_string()).join(" "),
+            model.lent_slots().map(|c| c.to_string()).join(" ")
+        );
+    };
 
     let (mut refused, mut past_one_row) = (0, 0);
     for s in &steps {
+        if let (Some(schedule), true) = (schedule.as_mut(), s.first) {
+            if s.prefill && schedule.prefill() {
+                let reclaim = model.reclaim();
+                unfloored.reclaim();
+                out.push_str("reclaim\n");
+                list(&mut out, "evictions", &reclaim.evictions.iter().map(|&id| key_of(id)).collect::<Vec<_>>());
+                state(&mut out, &model);
+                records += 1;
+            } else if !s.prefill && schedule.round() {
+                model.lend();
+                unfloored.lend();
+                out.push_str("lend\n");
+                state(&mut out, &model);
+                records += 1;
+            }
+        }
+        records += 1;
         let _ = write!(out, "step {} {} {}", s.layer, u32::from(s.prefill), s.ids.len());
         for row in &s.ids {
             for e in row {
@@ -356,6 +426,16 @@ fn fixture_text_with(rebalance: Option<Rebalance>) -> String {
             let _ = unfloored.step(&step.lookahead(&lanes));
         }
     }
+    let out = format!("{header}steps {records}\n{out}");
+    if lend.is_some() {
+        // The device must lend and hand back many times, its hand-backs
+        // evicting and relocating, beside a rebalancing that still moves.
+        let (lends, reclaims) = model.lends();
+        assert!(lends > 4 && reclaims > 4, "{lends} lends, {reclaims} hand-backs");
+        assert!(out.lines().any(|l| l.starts_with("evictions ") && !l.starts_with("evictions 0")), "a hand-back evicts");
+        assert!(model.transfers() > 5, "{} extents moved", model.transfers());
+        return out;
+    }
     if rebalance.is_some() {
         // The device must move extents, relocate what they held and cut them
         // again: many moves, between several pairs of classes.
@@ -385,6 +465,10 @@ fn rebalance_fixture_path() -> std::path::PathBuf {
         .join("../../kernel/tests/fixtures/residency/trace_rebalance_v1.txt")
 }
 
+fn lend_fixture_path() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kernel/tests/fixtures/residency/trace_lend_v1.txt")
+}
+
 /// The committed fixture at `path` is `text`, what the policy model produces
 /// now; `IGNIS_WRITE_RESIDENCY_FIXTURE=1` writes it there first.
 fn assert_committed(path: &std::path::Path, text: &str) {
@@ -400,6 +484,21 @@ fn assert_committed(path: &std::path::Path, text: &str) {
          rewrite it with IGNIS_WRITE_RESIDENCY_FIXTURE=1",
         path.display()
     );
+}
+
+/// The lending fixture, regenerated and compared as the first one is. Its
+/// lent slots fit the ring the device makes of two of the heaviest layer.
+#[test]
+fn the_committed_lending_fixture_is_what_the_policy_model_produces() {
+    let text = fixture_text_lending(Some(REBALANCE), Some(LEND));
+    assert_committed(&lend_fixture_path(), &text);
+    let mut rng = Rng(307);
+    let catalog = catalog(&mut rng);
+    let heaviest = (0..LAYERS).map(|l| catalog.layer_bytes(l)).max().unwrap();
+    assert!(LEND.bytes(&catalog) <= 2 * heaviest, "{} lent bytes, a {}-byte ring", LEND.bytes(&catalog), 2 * heaviest);
+    // The lends lend: some state line holds lent slots.
+    let lent_lines: Vec<&str> = text.lines().filter(|l| l.starts_with("capacity ") && l.contains(" lent ")).collect();
+    assert!(lent_lines.iter().any(|l| !l.ends_with(" lent 0 0 0 0 0 0 0 0")), "something is lent");
 }
 
 /// The rebalancing fixture, regenerated and compared as the first one is.

@@ -21,7 +21,7 @@ use std::sync::Arc;
 use super::class::{ExpertCatalog, KBits, KClass, Projection, ProjectionId};
 use super::counters::{ResidencyCounters, ResidencyMirror, MIRROR_BYTES};
 pub use super::load::NO_HOST_COPY;
-use super::policy::{max_lru_slots, Admission, Phase, PrefetchBudget, Rebalance};
+use super::policy::{max_lru_slots, Admission, Lend, Phase, PrefetchBudget, Rebalance};
 use crate::moe::MoeSlot;
 
 /// `prefetch_budget_one_row_bytes` meaning "no budget".
@@ -68,6 +68,46 @@ pub struct ResidencyDesc {
     /// Rebalancing across the class pools; [`RebalanceDesc::OFF`] is the
     /// fixed split.
     pub rebalance: RebalanceDesc,
+    /// The staging ring lent to the LRU between forwards; [`LendDesc::OFF`]
+    /// lends nothing.
+    pub lend: LendDesc,
+}
+
+/// 1:1 with `struct ignis_residency_lend_desc`: the policy model's [`Lend`] and
+/// the bytes its extents are cut to. All 0 lends nothing.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LendDesc {
+    pub slots: [u32; KClass::COUNT],
+    pub extent_bytes: u64,
+}
+
+impl LendDesc {
+    /// Nothing lent: no extent, no table, no launch.
+    pub const OFF: Self = Self { slots: [0; KClass::COUNT], extent_bytes: 0 };
+
+    /// The descriptor of `lend` (none: [`Self::OFF`]) cut into extents of
+    /// `extent_bytes`: the policy model's `set_lend`.
+    pub fn new(lend: Option<Lend>, extent_bytes: u64) -> Self {
+        match lend {
+            Some(l) if !l.is_empty() => Self { slots: l.slots, extent_bytes },
+            _ => Self::OFF,
+        }
+    }
+}
+
+/// 1:1 with `struct ignis_residency_lending`: what lending holds and did.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeviceLending {
+    /// The LRU slots each class holds lent now (within its capacity).
+    pub lent: [u32; KClass::COUNT],
+    pub lends: u64,
+    pub reclaims: u64,
+    /// The projections the hand-backs evicted.
+    pub reclaim_evicted: u64,
+    /// The bytes the hand-backs copied out of the lent memory, VRAM to VRAM.
+    pub relocated_bytes: u64,
 }
 
 /// 1:1 with `struct ignis_residency_rebalance`: the policy model's
@@ -201,6 +241,9 @@ mod ffi {
         pub fn ignis_residency_read_counters(r: *mut RawResidency, out: *mut RawCounters) -> i32;
         pub fn ignis_residency_read_occupancy(r: *mut RawResidency, out: *mut u32) -> i32;
         pub fn ignis_residency_read_capacity(r: *mut RawResidency, out: *mut u32, transfers: *mut u64) -> i32;
+        pub fn ignis_residency_lend(r: *mut RawResidency, stream: *mut c_void) -> i32;
+        pub fn ignis_residency_reclaim(r: *mut RawResidency, stream: *mut c_void) -> i32;
+        pub fn ignis_residency_read_lending(r: *mut RawResidency, out: *mut DeviceLending) -> i32;
         pub fn ignis_residency_set_mirror(r: *mut RawResidency, host: *mut c_void) -> i32;
         pub fn ignis_residency_last_report(
             r: *mut RawResidency,
@@ -301,8 +344,8 @@ pub struct DeviceResidency {
 }
 
 // The mirror is `struct ignis_residency_mirror`: the counters, the slots in
-// use, the LRU slots per class and the extents moved.
-const _: () = assert!(MIRROR_BYTES == std::mem::size_of::<RawCounters>() + 2 * KClass::COUNT * 4 + 8);
+// use, the LRU slots per class, the extents moved and lending's five totals.
+const _: () = assert!(MIRROR_BYTES == std::mem::size_of::<RawCounters>() + 2 * KClass::COUNT * 4 + 8 + 5 * 8);
 
 // The handle is used from one thread at a time; the leaf has no thread
 // affinity beyond the CUDA context.
@@ -512,6 +555,29 @@ impl DeviceResidency {
         let mut transfers = 0u64;
         check(unsafe { ffi::ignis_residency_read_capacity(self.raw.as_ptr(), out.as_mut_ptr(), &mut transfers) })?;
         Ok((out, transfers))
+    }
+
+    /// Lend the staging ring to the class pools (the policy model's
+    /// [`lend`](super::ResidencyModel::lend)), on `stream`; returns once it
+    /// ran. Between forwards only; nothing while lent. `&self`: the leaf
+    /// calls it under the engine's one lock, as it steps.
+    pub fn lend(&self, stream: *mut c_void) -> Result<(), String> {
+        check(unsafe { ffi::ignis_residency_lend(self.raw.as_ptr(), stream) })
+    }
+
+    /// Hand the lent slots back (the policy model's
+    /// [`reclaim`](super::ResidencyModel::reclaim)), on `stream`; returns once
+    /// it ran, the ring free. Before every prefill and every encode that may
+    /// write the ring; nothing while nothing is lent.
+    pub fn reclaim(&self, stream: *mut c_void) -> Result<(), String> {
+        check(unsafe { ffi::ignis_residency_reclaim(self.raw.as_ptr(), stream) })
+    }
+
+    /// What lending holds and did; waits for the device.
+    pub fn lending(&self) -> Result<DeviceLending, String> {
+        let mut out = DeviceLending::default();
+        check(unsafe { ffi::ignis_residency_read_lending(self.raw.as_ptr(), &mut out) })?;
+        Ok(out)
     }
 
     /// The outcome of the last step of `layer`, every list sorted into key

@@ -875,7 +875,8 @@ target_link_libraries(ignis_expert_miss_path_bench PRIVATE CUDA::cudart)
 add_executable(ignis_kernel_residency_trace_test test_residency_trace.cu)
 target_compile_definitions(ignis_kernel_residency_trace_test PRIVATE
   IGNIS_RESIDENCY_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/residency/trace_v1.txt"
-  IGNIS_RESIDENCY_REBALANCE_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/residency/trace_rebalance_v1.txt")
+  IGNIS_RESIDENCY_REBALANCE_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/residency/trace_rebalance_v1.txt"
+  IGNIS_RESIDENCY_LEND_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/residency/trace_lend_v1.txt")
 target_link_libraries(ignis_kernel_residency_trace_test PRIVATE ignis_kernel ignis_vendor)
 add_test(NAME ignis_kernel_residency_trace_test COMMAND ignis_kernel_residency_trace_test)
 add_test(NAME ignis_kernel_residency_graph_test COMMAND ignis_kernel_residency_trace_test graph)
@@ -888,6 +889,14 @@ add_test(NAME ignis_kernel_residency_rebalance_test COMMAND ignis_kernel_residen
 add_test(NAME ignis_kernel_residency_rebalance_graph_test COMMAND ignis_kernel_residency_trace_test rebalance graph)
 add_test(NAME ignis_kernel_residency_rebalance_split_test COMMAND ignis_kernel_residency_trace_test rebalance split)
 add_test(NAME ignis_kernel_residency_rebalance_graph_split_test COMMAND ignis_kernel_residency_trace_test rebalance graph split)
+# The staging ring lent to the class pools between prefills (vram.expert_lend):
+# fixtures/residency/trace_lend_v1.txt, rebalancing, with lends and hand-backs between rounds held to
+# the model's slots and evictions, and the ring overwritten after every hand-back, as an encode
+# writes it, under every live entry's record check.
+add_test(NAME ignis_kernel_residency_lend_test COMMAND ignis_kernel_residency_trace_test lend)
+add_test(NAME ignis_kernel_residency_lend_graph_test COMMAND ignis_kernel_residency_trace_test lend graph)
+add_test(NAME ignis_kernel_residency_lend_split_test COMMAND ignis_kernel_residency_trace_test lend split)
+add_test(NAME ignis_kernel_residency_lend_graph_split_test COMMAND ignis_kernel_residency_trace_test lend graph split)
 # GitHub #324 (item 7): every upload a step reads lands 2 ms late on its own stream, so a step not
 # ordered after its upload reads the old bytes every run instead of now and then. A guard on the
 # test's uploads, not a reproduction of the flake: a synchronous copy plus the delay passed.

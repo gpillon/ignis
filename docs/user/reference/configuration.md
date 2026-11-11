@@ -823,6 +823,33 @@ How many times the donor class's missed bytes the recipient class's must reach f
 
 The floor of a move, 0 to 1: the share of the extent's bytes the recipient class's missed bytes since the last check must reach for the extent to move. Against a donor that missed nothing the ratio holds nothing back, and `0` lets one miss move an extent.
 
+### `vram.expert_lend`
+
+| | |
+|---|---|
+| Flag | `--vram-expert-lend` (may stand bare: `true`) |
+| Env var | `IGNIS_VRAM_EXPERT_LEND` |
+| Kind | `bool` |
+| Default | `true` |
+| Models | Qwen3.8-Flash-Next |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+Flash-Next lends its prefill staging ring (two layers' worth of experts, read only by a prefill and an image encode; 1.57 GB on the RTX 5090) to the expert cache while no prefill runs, and takes it back before the next prefill or encode: decode then has that many bytes more of cache. A hand-back evicts each K-class pool's coldest experts, which a cache that never borrowed would not hold either, and copies the rest out of the ring on the card. No output changes, nor any VRAM line or the KV pool. Lent slots are cut into extents of `expert_rebalance_extent_bytes`. `off` keeps the ring for prefills alone. A card that holds every expert has no ring.
+
+### `vram.expert_lend_after_rounds`
+
+| | |
+|---|---|
+| Flag | `--vram-expert-lend-after-rounds` |
+| Env var | `IGNIS_VRAM_EXPERT_LEND_AFTER_ROUNDS` |
+| Kind | `rounds` |
+| Default | `0` |
+| Rule | 0..=1000000 |
+| Models | Qwen3.8-Flash-Next |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+The decode rounds with no prefill before the ring is lent; 0 lends it at the first round after every prefill.
+
 ### `vram.adapt_spare_tokens`
 
 | | |

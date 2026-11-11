@@ -64,7 +64,10 @@ Flash-Next). The lines include:
 
 On Flash-Next a few more lines appear: the **expert cache** (what the KV pool
 leaves, refused below 12 GiB), the **prefill staging** ring and the residency
-tables. The pool policy, resident or offloaded, is chosen by whether every
+tables. From 0.11.0 the ring's bytes serve the expert cache too while no
+prefill runs, and go back before the next prefill or image encode: one line,
+used twice ([the staging ring lent](../configuration/vram-and-kv-pool.md#the-staging-ring-lent-to-the-expert-cache)).
+The pool policy, resident or offloaded, is chosen by whether every
 weight fits on the device ([the KV cache](kv-cache-and-prompt-reuse.md),
 [VRAM budget and the KV pool](../configuration/vram-and-kv-pool.md)).
 

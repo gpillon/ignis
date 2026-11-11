@@ -117,6 +117,33 @@
 //! critical path, so an LRU-age rule, which counts it, moved too many slots
 //! there (`expert_residency_rebalance.rs`). Off, every pool keeps the plan's
 //! slots for the life of the model, as before rebalancing existed.
+//!
+//! **Lending** ([`ResidencyModel::set_lend`], off unless set): memory only a
+//! prefill uses, the prefill staging ring, is lent to the LRU while no prefill
+//! runs and handed back before one does. The load cuts it into LRU slots per
+//! class ([`Lend`]: the slots the plan's split would add were the cache that
+//! many bytes larger, [`lend_slots`](super::lend::lend_slots)):
+//!
+//! - [`ResidencyModel::lend`] gives each class its lent slots, no more than
+//!   it has projections outside the pinned hot set to fill. The new slots are
+//!   free, so the next misses take them before any victim;
+//! - [`ResidencyModel::reclaim`], the **hand-back**, takes them back: each
+//!   class's capacity drops by the slots it was lent, and its oldest
+//!   projections by `(stamp, key)` are evicted until the rest fit. The coldest
+//!   go, wherever they sit (the device copies the survivors out of the lent
+//!   memory), so what stays is what a cache that never borrowed would hold, for
+//!   an LRU alone exactly. Its evictions are no class's ghosts: the class did not
+//!   ask to lose those slots;
+//! - a prefill step while lent is refused ([`StepError::PrefillWhileLent`])
+//!   before anything changes: the caller hands back first, so a prefill (and
+//!   an image encode) finds the ring as it would with no lending;
+//! - with rebalancing, a lent slot never moves between classes: a donor gives
+//!   its own extents only and keeps `min_slots` of its own slots, so a
+//!   hand-back never takes a class below its minimum.
+//!
+//! When to lend and when to hand back is the caller's
+//! ([`LendSchedule`](super::lend::LendSchedule)). Off, nothing is lent and
+//! every step is what it was before lending existed.
 
 use std::collections::BTreeSet;
 
@@ -280,6 +307,50 @@ pub struct Transfer {
     pub to_slots: u32,
 }
 
+/// Memory a load lends to the LRU while no prefill runs (see the module
+/// documentation): the LRU slots per class it is cut into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Lend {
+    /// Indexed like [`KClass::ALL`].
+    pub slots: [u32; KClass::COUNT],
+}
+
+impl Lend {
+    /// Whether it lends nothing.
+    pub fn is_empty(&self) -> bool {
+        self.slots.iter().all(|&s| s == 0)
+    }
+
+    /// The bytes its slots hold over `catalog`.
+    pub fn bytes(&self, catalog: &ExpertCatalog) -> u64 {
+        self.slots.iter().zip(KClass::ALL).map(|(&s, c)| u64::from(s) * catalog.slot_bytes(c)).sum()
+    }
+}
+
+/// What a hand-back ([`ResidencyModel::reclaim`]) did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reclaim {
+    /// Per class, the lent slots handed back.
+    pub slots: [u32; KClass::COUNT],
+    /// The projections evicted so that the rest fit: each class's oldest by
+    /// `(stamp, key)`, in canonical key order.
+    pub evictions: Vec<ProjectionId>,
+}
+
+/// The state lending keeps beside the pools.
+#[derive(Debug, Clone)]
+struct Lending {
+    settings: Lend,
+    /// The most LRU slots a class can use: its projections less its pinned
+    /// ones, as rebalancing's.
+    max_slots: [u32; KClass::COUNT],
+    /// Per class, the slots lent now: all 0 unless lent.
+    lent: [u32; KClass::COUNT],
+    is_lent: bool,
+    lends: u64,
+    reclaims: u64,
+}
+
 /// An extent of a class's LRU slots: its bytes and the slots its class cut
 /// it into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -379,6 +450,9 @@ pub enum StepError {
     /// A decode step's misses in `class` outnumber its free and unpinned
     /// slots: the pool is smaller than one step's selection.
     NoEvictableSlot { class: KClass, layer: u16 },
+    /// A prefill step while the pools hold lent memory, which the prefill
+    /// stages into: [`ResidencyModel::reclaim`] comes first.
+    PrefillWhileLent { layer: u16 },
 }
 
 impl std::fmt::Display for StepError {
@@ -391,6 +465,10 @@ impl std::fmt::Display for StepError {
                 f,
                 "layer {layer}'s selection needs more {} slots than are free or unpinned",
                 class.as_str()
+            ),
+            Self::PrefillWhileLent { layer } => write!(
+                f,
+                "a prefill step of layer {layer} while the expert cache holds lent memory: hand it back first"
             ),
         }
     }
@@ -454,6 +532,7 @@ pub struct ResidencyModel {
     /// LRU slots per class now: the config's, unless a rebalance moved some.
     capacity: [u32; KClass::COUNT],
     rebalancing: Option<Rebalancing>,
+    lending: Option<Lending>,
     clock: u64,
     resident: Resident,
     /// Per class, its resident projections by `(stamp, key)`: the first
@@ -478,6 +557,7 @@ impl ResidencyModel {
             catalog,
             capacity: config.capacity,
             rebalancing: None,
+            lending: None,
             config,
             clock: 0,
             lru: Default::default(),
@@ -537,6 +617,92 @@ impl ResidencyModel {
             ghost_hits: [0; KClass::COUNT],
         });
         Ok(())
+    }
+
+    /// Turn lending on (see the module documentation): `settings` are the
+    /// LRU slots per class the lent memory is cut into. Meant for a model
+    /// before its first step, after [`ResidencyModel::pin`]; nothing is lent
+    /// until [`ResidencyModel::lend`].
+    pub fn set_lend(&mut self, settings: Lend) -> Result<(), String> {
+        if self.is_lent() {
+            return Err("lending is set while memory is lent".to_owned());
+        }
+        let counts = self.catalog.class_counts();
+        self.lending = Some(Lending {
+            settings,
+            max_slots: std::array::from_fn(|c| (counts[c] as u32).saturating_sub(self.pinned_counts[c])),
+            lent: [0; KClass::COUNT],
+            is_lent: false,
+            lends: 0,
+            reclaims: 0,
+        });
+        Ok(())
+    }
+
+    /// The lending settings, if any.
+    pub fn lend_settings(&self) -> Option<Lend> {
+        self.lending.as_ref().map(|l| l.settings)
+    }
+
+    /// Whether the pools hold lent memory now: between a
+    /// [`ResidencyModel::lend`] and the next [`ResidencyModel::reclaim`].
+    pub fn is_lent(&self) -> bool {
+        self.lending.as_ref().is_some_and(|l| l.is_lent)
+    }
+
+    /// The lent LRU slots per class now: within [`ResidencyModel::capacity`],
+    /// all 0 unless lent.
+    pub fn lent_slots(&self) -> [u32; KClass::COUNT] {
+        self.lending.as_ref().map_or([0; KClass::COUNT], |l| l.lent)
+    }
+
+    /// The lends and the hand-backs so far.
+    pub fn lends(&self) -> (u64, u64) {
+        self.lending.as_ref().map_or((0, 0), |l| (l.lends, l.reclaims))
+    }
+
+    /// Lend: each class gains its lent slots, free, no more than it has
+    /// projections outside the pinned hot set beyond its capacity now.
+    /// Returns the slots each class gained; nothing without lending or while
+    /// lent already.
+    pub fn lend(&mut self) -> [u32; KClass::COUNT] {
+        let Some(l) = self.lending.as_mut() else { return [0; KClass::COUNT] };
+        if l.is_lent {
+            return [0; KClass::COUNT];
+        }
+        for c in 0..KClass::COUNT {
+            let room = l.max_slots[c].saturating_sub(self.capacity[c]);
+            l.lent[c] = l.settings.slots[c].min(room);
+            self.capacity[c] += l.lent[c];
+        }
+        l.is_lent = true;
+        l.lends += 1;
+        l.lent
+    }
+
+    /// The hand-back (see the module documentation): each class's capacity
+    /// drops by the slots it was lent, and its oldest projections by
+    /// `(stamp, key)` are evicted until the rest fit. Nothing unless lent.
+    pub fn reclaim(&mut self) -> Reclaim {
+        let Some(l) = self.lending.as_mut() else { return Reclaim::default() };
+        if !l.is_lent {
+            return Reclaim::default();
+        }
+        let mut out = Reclaim { slots: l.lent, evictions: Vec::new() };
+        for c in 0..KClass::COUNT {
+            self.capacity[c] -= l.lent[c];
+            while self.lru[c].len() as u32 > self.capacity[c] {
+                let (stamp, victim) = *self.lru[c].first().expect("more entries than slots");
+                self.lru[c].remove(&(stamp, victim));
+                self.resident.remove(&victim);
+                out.evictions.push(victim);
+            }
+        }
+        l.lent = [0; KClass::COUNT];
+        l.is_lent = false;
+        l.reclaims += 1;
+        out.evictions.sort();
+        out
     }
 
     /// A projection evicted from its class, whose eviction count is now
@@ -659,6 +825,9 @@ impl ResidencyModel {
                     check(expert)?;
                 }
             }
+        }
+        if step.phase == Phase::Prefill && self.is_lent() {
+            return Err(StepError::PrefillWhileLent { layer });
         }
 
         // A decode round's rebalance, before the step classifies: it belongs
@@ -858,11 +1027,13 @@ impl ResidencyModel {
         let to_slot = self.catalog.slot_bytes(KClass::ALL[to]);
         let room = r.max_slots[to] - self.capacity[to];
         let gives = |e: &Extent| ((e.bytes / to_slot).min(u64::from(room))) as u32;
-        // Each class that could give: its best extent for the recipient.
+        // Each class that could give: its best extent for the recipient. Its
+        // own slots alone count toward its minimum: lent ones go back.
+        let lent = self.lent_slots();
         let (from, extent) = (0..KClass::COUNT)
             .filter(|&c| c != to)
             .filter_map(|c| {
-                let keep = self.capacity[c].saturating_sub(settings.min_slots);
+                let keep = (self.capacity[c] - lent[c]).saturating_sub(settings.min_slots);
                 r.extents[c]
                     .iter()
                     .filter(|e| e.slots <= keep && gives(e) > 0)

@@ -236,6 +236,7 @@ async fn main() {
         // Read through `EngineShape`, like the other load-shape knobs.
         pinned_expert_bytes: _,
         expert_rebalance: _,
+        expert_lend: _,
         host_pool_bytes,
         // Read through `EngineShape`, like the other load-shape knobs.
         host_margin_bytes: _,

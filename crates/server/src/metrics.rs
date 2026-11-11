@@ -25,7 +25,7 @@ use ignis_core::checkpoint::{RetainedKind, RetainedStateOperation, ReuseSource};
 use ignis_core::scheduler::{DiskOp, DiskSource};
 use ignis_core::flash_next_counters::{FlashNextCounterSource, FlashNextCounters};
 use ignis_core::ngram_table::NgramCounters;
-use ignis_core::residency::{KClass, Phase, ResidencyCounters};
+use ignis_core::residency::{KClass, LendingCounters, Phase, ResidencyCounters};
 use ignis_core::{RetainedSkip, SubmitError};
 
 /// What one load reserved, and the shapes the reservations bound (GitHub
@@ -753,6 +753,11 @@ struct FlashNextSeries {
     slots_capacity: [AtomicU64; KClass::COUNT],
     slots_in_use: [AtomicU64; KClass::COUNT],
     transfers: AtomicU64,
+    lent_bytes: AtomicU64,
+    lends: AtomicU64,
+    reclaims: AtomicU64,
+    reclaim_evicted: AtomicU64,
+    relocated_bytes: AtomicU64,
     ngram_hot_rows: AtomicU64,
     ngram_file_rows: AtomicU64,
     ngram_reads: AtomicU64,
@@ -778,6 +783,12 @@ impl FlashNextSeries {
             store(&self.stall_nanos[phase], r.stall_nanos[phase]);
         }
         store(&self.transfers, reading.transfers);
+        let l = &reading.lending;
+        store(&self.lent_bytes, l.lent_bytes);
+        store(&self.lends, l.lends);
+        store(&self.reclaims, l.reclaims);
+        store(&self.reclaim_evicted, l.reclaim_evicted);
+        store(&self.relocated_bytes, l.relocated_bytes);
         let n = &reading.ngram;
         store(&self.ngram_hot_rows, n.hot_rows);
         store(&self.ngram_file_rows, n.file_rows);
@@ -801,6 +812,13 @@ impl FlashNextSeries {
             slots_capacity: self.slots_capacity.each_ref().map(|c| load(c) as u32),
             slots_in_use: self.slots_in_use.each_ref().map(|c| load(c) as u32),
             transfers: load(&self.transfers),
+            lending: LendingCounters {
+                lent_bytes: load(&self.lent_bytes),
+                lends: load(&self.lends),
+                reclaims: load(&self.reclaims),
+                reclaim_evicted: load(&self.reclaim_evicted),
+                relocated_bytes: load(&self.relocated_bytes),
+            },
             ngram: NgramCounters {
                 rows: hot_rows + file_rows,
                 hot_rows,
@@ -1731,6 +1749,7 @@ impl Metrics {
         if read(&self.flash_next_loaded) == 1 {
             let reading = self.flash_next.load();
             render_expert_residency(&mut out, &reading.residency, &reading.slots_capacity, &reading.slots_in_use, reading.transfers);
+            render_expert_lending(&mut out, &reading.lending);
             render_ngram(&mut out, &reading.ngram);
         }
         out
@@ -1829,7 +1848,7 @@ pub fn render_expert_residency(
         out,
         "ignis_expert_cache_slots",
         "gauge",
-        "VRAM expert cache LRU slots per K class: capacity (the split made at load, which rebalancing moves between classes as the traffic does), and in use. A pinned hot set's slots are not among them (the load's ignis.runtime.flash_next_pinned_experts event names them).",
+        "VRAM expert cache LRU slots per K class: capacity (the split made at load, which rebalancing moves between classes as the traffic does, the staging ring's lent slots among them while lent), and in use. A pinned hot set's slots are not among them (the load's ignis.runtime.flash_next_pinned_experts event names them).",
     );
     for class in KClass::ALL {
         for (state, slots) in [("capacity", capacity), ("in_use", occupancy)] {
@@ -1848,6 +1867,41 @@ pub fn render_expert_residency(
         "Extents of the VRAM expert cache rebalancing moved from one K class's pool (the donor) to another's (the recipient), at most one a check; 0 while the cache keeps the split made at load.",
     );
     let _ = writeln!(out, "ignis_expert_cache_transfers_total {transfers}");
+}
+
+/// Flash-Next's prefill staging ring lent to the expert cache between
+/// prefills (`vram.expert_lend`): the bytes lent now, the lends and
+/// hand-backs, and what the hand-backs evicted and copied. Zeros on a load
+/// that lends nothing; a 27B load never renders these.
+pub fn render_expert_lending(out: &mut String, lending: &LendingCounters) {
+    declare(
+        out,
+        "ignis_expert_cache_lent_bytes",
+        "gauge",
+        "Bytes of the VRAM expert cache's LRU slots lent from the prefill staging ring now, inside ignis_expert_cache_slots{state=\"capacity\"}: 0 while a prefill or an image encode holds the ring.",
+    );
+    let _ = writeln!(out, "ignis_expert_cache_lent_bytes {}", lending.lent_bytes);
+    for (name, help, value) in [
+        ("ignis_expert_cache_lends_total", "Times the prefill staging ring was lent to the VRAM expert cache.", lending.lends),
+        (
+            "ignis_expert_cache_hand_backs_total",
+            "Times the VRAM expert cache handed the lent staging ring back, before a prefill or an image encode.",
+            lending.reclaims,
+        ),
+        (
+            "ignis_expert_cache_hand_back_evictions_total",
+            "Expert projections the hand-backs evicted: each K class's coldest beyond its own slots.",
+            lending.reclaim_evicted,
+        ),
+        (
+            "ignis_expert_cache_hand_back_relocated_bytes_total",
+            "Bytes of expert projections the hand-backs copied out of the staging ring into their classes' own slots, VRAM to VRAM.",
+            lending.relocated_bytes,
+        ),
+    ] {
+        declare(out, name, "counter", help);
+        let _ = writeln!(out, "{name} {value}");
+    }
 }
 
 /// Flash-Next's n-gram rows (spec flash-next/04, GitHub #302): the rows its
@@ -2964,6 +3018,8 @@ mod tests {
         reading.slots_capacity[gate_up_k4] = 64;
         reading.slots_in_use[gate_up_k4] = 33;
         reading.transfers = 5;
+        reading.lending =
+            LendingCounters { lent_bytes: 1_574_649_856, lends: 12, reclaims: 11, reclaim_evicted: 20_100, relocated_bytes: 15_000_000_000 };
         reading.ngram = NgramCounters { rows: 320, hot_rows: 300, file_rows: 20, reads: 7, read_bytes: 28_672 };
         reading
     }
@@ -2990,6 +3046,11 @@ mod tests {
                 ("ignis_expert_residency_stall_seconds_total", "counter"),
                 ("ignis_expert_cache_slots", "gauge"),
                 ("ignis_expert_cache_transfers_total", "counter"),
+                ("ignis_expert_cache_lent_bytes", "gauge"),
+                ("ignis_expert_cache_lends_total", "counter"),
+                ("ignis_expert_cache_hand_backs_total", "counter"),
+                ("ignis_expert_cache_hand_back_evictions_total", "counter"),
+                ("ignis_expert_cache_hand_back_relocated_bytes_total", "counter"),
                 ("ignis_ngram_rows_total", "counter"),
                 ("ignis_ngram_reads_total", "counter"),
                 ("ignis_ngram_read_bytes_total", "counter"),
@@ -2999,6 +3060,11 @@ mod tests {
         assert_eq!(value(&with, "ignis_expert_cache_transfers_total", ""), "5");
         let hits = value(&with, "ignis_expert_cache_hits_total", "class=\"gate_up_k4\",phase=\"decode\"");
         assert_eq!(hits, "21");
+        assert_eq!(value(&with, "ignis_expert_cache_lent_bytes", ""), "1574649856");
+        assert_eq!(value(&with, "ignis_expert_cache_lends_total", ""), "12");
+        assert_eq!(value(&with, "ignis_expert_cache_hand_backs_total", ""), "11");
+        assert_eq!(value(&with, "ignis_expert_cache_hand_back_evictions_total", ""), "20100");
+        assert_eq!(value(&with, "ignis_expert_cache_hand_back_relocated_bytes_total", ""), "15000000000");
         assert_eq!(
             value(&with, "ignis_expert_cache_misses_total", "class=\"gate_up_k4\",phase=\"decode\""),
             "4"
@@ -3020,8 +3086,8 @@ mod tests {
             value(&with, "ignis_expert_residency_stall_seconds_total", "phase=\"decode\""),
             "0.000000009"
         );
-        // 55 residency series and 4 n-gram ones, nothing else added.
-        assert_eq!(samples(&with).len(), samples(&without).len() + 59);
+        // 55 residency series, 5 of lending and 4 n-gram ones, nothing else added.
+        assert_eq!(samples(&with).len(), samples(&without).len() + 64);
     }
 
     #[test]

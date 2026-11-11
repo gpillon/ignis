@@ -135,6 +135,11 @@ newer than the card is refused `409 model_above_gpu_generation`. See
 `switch`, `spec`, `vision`, `media`, `download`, `ngram`, `kv_disk`). See
 [configuration](../configuration/index.md).
 
+**Hand-back.** From 0.11.0, Flash-Next's expert cache returning the prefill
+staging ring it was lent during decode, before a prefill or an image encode:
+each pool evicts its least recently used experts and copies the rest out of
+the ring. See [the staging ring lent](../configuration/vram-and-kv-pool.md#the-staging-ring-lent-to-the-expert-cache).
+
 **Headroom.** The device memory a derived VRAM budget leaves to the desktop and
 other programs (`--vram-headroom-bytes`, 1,536 MiB by default). See
 [the VRAM plan](../concepts/vram-plan.md).
