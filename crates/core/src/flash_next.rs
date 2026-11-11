@@ -37,8 +37,8 @@ use crate::rope_scaling::RopeScaling;
 use crate::seq::{SeqPool, SeqPoolBudget};
 use crate::speculation::{FlashNextSpeculation, SpeculativeBackend};
 use crate::step::{
-    capture_decode_graphs, decode_flash_next, decode_flash_next_verify, prefill_flash_next, MediaEmbedding,
-    MultimodalPrefill, Redirect, SamplingParams, VerifyLane,
+    capture_decode_graphs, decode_flash_next, decode_flash_next_verify, decode_program_round_deferred,
+    prefill_flash_next, LaneDraw, MediaEmbedding, MultimodalPrefill, Redirect, SamplingParams, VerifyLane,
 };
 
 /// The prefetch lookahead residency ranks per lane: the next layer's top 16.
@@ -949,6 +949,13 @@ impl FlashNextEngine {
         count: usize,
         on_round: Option<&mut dyn FnMut(RoundLogits<'_>)>,
     ) -> Result<(Vec<Vec<u32>>, Vec<std::time::Duration>), String> {
+        let (seqs, contexts) = self.prefilled(prompts)?;
+        self.rounds_on(seqs, contexts, count, on_round)
+    }
+
+    /// Each prompt prefilled on a sequence of its own, with its n-gram
+    /// context at its end.
+    fn prefilled(&self, prompts: &[Vec<u32>]) -> Result<(Vec<crate::seq::Seq<'_>>, Vec<NgramContext>), String> {
         if prompts.is_empty() || prompts.len() > self.options.decode_lanes as usize {
             return Err(format!("{} prompts on {} lanes", prompts.len(), self.options.decode_lanes));
         }
@@ -964,7 +971,54 @@ impl FlashNextEngine {
             seqs.push(seq);
             contexts.push(context);
         }
-        self.rounds_on(seqs, contexts, count, on_round)
+        Ok((seqs, contexts))
+    }
+
+    /// [`generate`](Self::generate) through the deferred round
+    /// (`step::decode_program_round_deferred`), as the server's leaf runs it:
+    /// each round's n-gram rows gathered when the leaf asks for them, `delay`
+    /// after it does -- after the graph's launch on a load whose graphs hold
+    /// the n-gram gate, so the graph waits for them on the device -- and on
+    /// round `fail_round` not gathered at all: the fill fails, and so must the
+    /// round.
+    ///
+    /// Test-only: its caller, `tests/flash_next_forward_gpu.rs`, is an
+    /// integration test outside the crate. No serving path calls it.
+    #[doc(hidden)]
+    pub fn generate_deferred(
+        &mut self,
+        prompts: &[Vec<u32>],
+        count: usize,
+        delay: std::time::Duration,
+        fail_round: Option<usize>,
+    ) -> Result<Vec<Vec<u32>>, String> {
+        let (mut seqs, mut contexts) = self.prefilled(prompts)?;
+        let mut out = vec![Vec::with_capacity(count); seqs.len()];
+        for round in 0..count {
+            let pending: Vec<[u32; 1]> = seqs
+                .iter()
+                .map(|seq| seq.pending_token().map(|t| [t as u32]).ok_or("a lane has no pending token"))
+                .collect::<Result<_, _>>()?;
+            let table = &self.table;
+            let mut fill = |rows: &mut [u8]| -> Result<(), String> {
+                std::thread::sleep(delay);
+                if fail_round == Some(round) {
+                    return Err(format!("round {round} has no rows, by the test"));
+                }
+                let mut lanes: Vec<(&mut NgramContext, &[u32])> =
+                    contexts.iter_mut().zip(pending.iter()).map(|(c, t)| (c, &t[..])).collect();
+                table.begin_batch(&mut lanes)?.finish(rows)
+            };
+            let mut handles: Vec<_> = seqs.iter_mut().collect();
+            let draws: Vec<LaneDraw<'_>> = (0..handles.len()).map(|_| LaneDraw::free(SamplingParams::greedy())).collect();
+            let mut times = crate::round_timing::LeafRoundTimes::default();
+            let wait = std::time::Duration::from_millis(u64::from(self.options.ngram.rows_wait_ms));
+            let drawn = decode_program_round_deferred(&self.model, &self.pool, &mut handles, &draws, &mut fill, wait, &mut times)?;
+            for (lane, drawn) in drawn.into_iter().enumerate() {
+                out[lane].push(drawn.token as u32);
+            }
+        }
+        Ok(out)
     }
 
     /// GitHub #564: [`generate_with_logits`](Self::generate_with_logits) on

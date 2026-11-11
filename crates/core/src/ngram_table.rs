@@ -55,6 +55,10 @@ const HOT_LOAD_MAX_READ_BYTES: u64 = 4 << 20;
 /// the plan is gathered, take at most this much RAM beside the cache.
 const HOT_LOAD_SPAN_BYTES: u64 = 64 << 20;
 
+/// How long a decode round's graph waits on the device for its n-gram rows
+/// (`ngram.rows_wait_ms`): under Windows' 2 s watchdog, far above a read.
+pub const DEFAULT_ROWS_WAIT_MS: u32 = 1_000;
+
 /// What an [`NgramTable`] is opened with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NgramTableOptions {
@@ -62,6 +66,12 @@ pub struct NgramTableOptions {
     pub hot_bytes: u64,
     pub read_threads: usize,
     pub max_read_bytes: u64,
+    /// `ngram.parallel_reads`: a gather's reads each wake a reader at once;
+    /// false hands them on one reader at a time, as before it.
+    pub parallel_reads: bool,
+    /// `ngram.rows_wait_ms`: the device's bound on a decode round's wait for
+    /// its rows, when the round's graph takes them after its launch.
+    pub rows_wait_ms: u32,
 }
 
 impl Default for NgramTableOptions {
@@ -70,6 +80,8 @@ impl Default for NgramTableOptions {
             hot_bytes: DEFAULT_HOT_BYTES,
             read_threads: DEFAULT_READ_THREADS,
             max_read_bytes: DEFAULT_MAX_READ_BYTES,
+            parallel_reads: true,
+            rows_wait_ms: DEFAULT_ROWS_WAIT_MS,
         }
     }
 }
@@ -345,46 +357,141 @@ struct Job {
     reply: Reply,
 }
 
+impl Job {
+    /// Run the read on `reader` and hand its outcome to the waiter.
+    fn run(self, reader: &DirectReader) {
+        let Job { read, reply } = self;
+        let result = AlignedBuffer::new(read.len as usize)
+            .and_then(|mut buffer| {
+                let got = reader.read_at(read.offset, buffer.as_mut_slice())?;
+                Ok((buffer, got))
+            })
+            .map_err(|e| e.to_string());
+        reply.deliver(result);
+    }
+}
+
+/// A queue the readers wait on together (`ngram.parallel_reads`): a push of
+/// `n` jobs wakes `n` waiting readers at once, each taking one under a lock
+/// held only to pop, so a gather's reads all start one wake after the push.
+/// Closed, it lets the readers drain what is queued and then end.
+struct JobQueue<T> {
+    state: Mutex<QueueState<T>>,
+    ready: Condvar,
+}
+
+struct QueueState<T> {
+    items: std::collections::VecDeque<T>,
+    closed: bool,
+}
+
+impl<T> JobQueue<T> {
+    fn new() -> Self {
+        Self { state: Mutex::new(QueueState { items: std::collections::VecDeque::new(), closed: false }), ready: Condvar::new() }
+    }
+
+    /// Queue `items`, waking one waiter for each.
+    fn push(&self, items: impl IntoIterator<Item = T>) {
+        let pushed = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let before = state.items.len();
+            state.items.extend(items);
+            state.items.len() - before
+        };
+        for _ in 0..pushed {
+            self.ready.notify_one();
+        }
+    }
+
+    /// The next job, waiting for one; `None` once closed and drained.
+    fn take(&self) -> Option<T> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(item) = state.items.pop_front() {
+                return Some(item);
+            }
+            if state.closed {
+                return None;
+            }
+            state = self.ready.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn close(&self) {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).closed = true;
+        self.ready.notify_all();
+    }
+}
+
+/// How a submission's reads reach the reader threads.
+enum Dispatch {
+    /// [`JobQueue`]: every read wakes a reader of its own.
+    Parallel(Arc<JobQueue<Job>>),
+    /// One reader at a time waits on the channel, holding its lock while it
+    /// does, and hands the lock on once it took its job: a gather's reads
+    /// start one thread hand-off apart (`ngram.parallel_reads` false, the
+    /// dispatch before it, kept for comparison).
+    Chained(Option<mpsc::Sender<Job>>),
+}
+
 /// Worker threads, each with its own unbuffered handle, running reads.
 struct ReadPool {
-    jobs: Option<mpsc::Sender<Job>>,
+    dispatch: Dispatch,
     workers: Vec<JoinHandle<()>>,
     unbuffered: bool,
 }
 
 impl ReadPool {
-    fn new(path: &Path, threads: usize) -> Result<Self, String> {
+    fn new(path: &Path, threads: usize, parallel: bool) -> Result<Self, String> {
         if threads == 0 {
             return Err("an n-gram reader needs at least one thread".to_string());
         }
-        let (jobs, queue) = mpsc::channel::<Job>();
-        let queue = Arc::new(Mutex::new(queue));
         let mut workers = Vec::with_capacity(threads);
         let mut unbuffered = true;
-        for worker in 0..threads {
-            let reader = DirectReader::open(path).map_err(|e| e.to_string())?;
-            unbuffered &= reader.is_unbuffered();
-            let queue = Arc::clone(&queue);
-            let handle = std::thread::Builder::new()
+        let spawn = |worker: usize, body: Box<dyn FnOnce() + Send>| {
+            std::thread::Builder::new()
                 .name(format!("ngram-read-{worker}"))
-                .spawn(move || loop {
-                    let job = match queue.lock() {
-                        Ok(queue) => queue.recv(),
-                        Err(_) => return,
-                    };
-                    let Ok(Job { read, reply }) = job else { return };
-                    let result = AlignedBuffer::new(read.len as usize)
-                        .and_then(|mut buffer| {
-                            let got = reader.read_at(read.offset, buffer.as_mut_slice())?;
-                            Ok((buffer, got))
-                        })
-                        .map_err(|e| e.to_string());
-                    reply.deliver(result);
-                })
-                .map_err(|e| format!("spawn an n-gram reader thread: {e}"))?;
-            workers.push(handle);
-        }
-        Ok(Self { jobs: Some(jobs), workers, unbuffered })
+                .spawn(body)
+                .map_err(|e| format!("spawn an n-gram reader thread: {e}"))
+        };
+        let dispatch = if parallel {
+            let queue = Arc::new(JobQueue::<Job>::new());
+            for worker in 0..threads {
+                let reader = DirectReader::open(path).map_err(|e| e.to_string())?;
+                unbuffered &= reader.is_unbuffered();
+                let queue = Arc::clone(&queue);
+                workers.push(spawn(
+                    worker,
+                    Box::new(move || {
+                        while let Some(job) = queue.take() {
+                            job.run(&reader);
+                        }
+                    }),
+                )?);
+            }
+            Dispatch::Parallel(queue)
+        } else {
+            let (jobs, queue) = mpsc::channel::<Job>();
+            let queue = Arc::new(Mutex::new(queue));
+            for worker in 0..threads {
+                let reader = DirectReader::open(path).map_err(|e| e.to_string())?;
+                unbuffered &= reader.is_unbuffered();
+                let queue = Arc::clone(&queue);
+                workers.push(spawn(
+                    worker,
+                    Box::new(move || loop {
+                        let job = match queue.lock() {
+                            Ok(queue) => queue.recv(),
+                            Err(_) => return,
+                        };
+                        let Ok(job) = job else { return };
+                        job.run(&reader);
+                    }),
+                )?);
+            }
+            Dispatch::Chained(Some(jobs))
+        };
+        Ok(Self { dispatch, workers, unbuffered })
     }
 
     /// Queue `reads`; [`Results::wait`] returns their outcomes in this order.
@@ -396,10 +503,18 @@ impl ReadPool {
             }),
             done: Condvar::new(),
         });
-        let jobs = self.jobs.as_ref().expect("the pool's queue lives as long as the pool");
-        for (index, &read) in reads.iter().enumerate() {
-            let reply = Reply { submission: Arc::clone(&submission), index, delivered: false };
-            jobs.send(Job { read, reply }).map_err(|_| "the n-gram reader threads have stopped".to_string())?;
+        let jobs = reads.iter().enumerate().map(|(index, &read)| Job {
+            read,
+            reply: Reply { submission: Arc::clone(&submission), index, delivered: false },
+        });
+        match &self.dispatch {
+            Dispatch::Parallel(queue) => queue.push(jobs),
+            Dispatch::Chained(sender) => {
+                let sender = sender.as_ref().expect("the pool's queue lives as long as the pool");
+                for job in jobs {
+                    sender.send(job).map_err(|_| "the n-gram reader threads have stopped".to_string())?;
+                }
+            }
         }
         Ok(Results(submission))
     }
@@ -408,7 +523,10 @@ impl ReadPool {
 impl Drop for ReadPool {
     fn drop(&mut self) {
         // Closing the queue ends every worker's loop.
-        self.jobs.take();
+        match &mut self.dispatch {
+            Dispatch::Parallel(queue) => queue.close(),
+            Dispatch::Chained(sender) => drop(sender.take()),
+        }
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
@@ -514,7 +632,7 @@ impl NgramTable {
             hot_data: Vec::new(),
             layout,
             policy,
-            pool: ReadPool::new(path, options.read_threads)?,
+            pool: ReadPool::new(path, options.read_threads, options.parallel_reads)?,
             counts: Arc::default(),
             prefill_gate: GatherGate::default(),
         };
@@ -859,7 +977,7 @@ pub struct PendingRows<'a> {
     results: Results,
 }
 
-impl PendingRows<'_> {
+impl<'a> PendingRows<'a> {
     /// Rows the gather fetches.
     pub fn rows(&self) -> usize {
         self.plan.sources.len()
@@ -868,8 +986,32 @@ impl PendingRows<'_> {
     /// Wait for the reads and copy every row, in request order, into `out`
     /// (`rows() * row_bytes` bytes: the model's pinned staging).
     pub fn finish(self, out: &mut [u8]) -> Result<(), String> {
+        self.wait()?.gather(out)
+    }
+
+    /// Wait for the reads only: the rows are then all in RAM, the cache's
+    /// and the file's, and [`ArrivedRows::gather`] copies them out. A decode
+    /// round times the two apart (`ignis_decode_round_host_seconds`).
+    pub fn wait(self) -> Result<ArrivedRows<'a>, String> {
+        let buffers = wait_reads(self.results)?;
+        Ok(ArrivedRows { table: self.table, plan: self.plan, buffers })
+    }
+}
+
+/// A gather whose reads have arrived ([`PendingRows::wait`]).
+pub struct ArrivedRows<'a> {
+    table: &'a NgramTable,
+    plan: GatherPlan,
+    buffers: Vec<(AlignedBuffer, usize)>,
+}
+
+impl ArrivedRows<'_> {
+    /// Copy every row, in request order, into `out` (`rows * row_bytes`
+    /// bytes), and count them by source.
+    pub fn gather(self, out: &mut [u8]) -> Result<(), String> {
         let table = self.table;
-        collect_and_gather(&self.plan, self.results, &table.hot_data, out)?;
+        let reads: Vec<&[u8]> = self.buffers.iter().map(|(buffer, got)| &buffer.as_slice()[..*got]).collect();
+        self.plan.gather(&table.hot_data, &reads, out)?;
         let hot = self.plan.sources.iter().filter(|s| matches!(s, crate::ngram::RowSource::Hot { .. })).count();
         table.counts.record(
             hot as u64,
@@ -881,6 +1023,17 @@ impl PendingRows<'_> {
     }
 }
 
+/// Every read's buffer and the bytes that arrived, in submission order, once
+/// all have.
+fn wait_reads(results: Results) -> Result<Vec<(AlignedBuffer, usize)>, String> {
+    results
+        .wait()
+        .into_iter()
+        .enumerate()
+        .map(|(index, outcome)| outcome.map_err(|e| format!("n-gram read {index}: {e}")))
+        .collect()
+}
+
 /// Wait for every read of `plan` and gather its rows into `out`.
 fn collect_and_gather(
     plan: &GatherPlan,
@@ -888,12 +1041,7 @@ fn collect_and_gather(
     hot: &[u8],
     out: &mut [u8],
 ) -> Result<(), String> {
-    let buffers = results
-        .wait()
-        .into_iter()
-        .enumerate()
-        .map(|(index, outcome)| outcome.map_err(|e| format!("n-gram read {index}: {e}")))
-        .collect::<Result<Vec<_>, String>>()?;
+    let buffers = wait_reads(results)?;
     let reads: Vec<&[u8]> = buffers.iter().map(|(buffer, got)| &buffer.as_slice()[..*got]).collect();
     plan.gather(hot, &reads, out)
 }
@@ -1023,6 +1171,84 @@ mod tests {
         let counts = table.counts();
         drop(table);
         assert_eq!(counts.read(), counters, "a reader's handle outlives the table and reads what it counted");
+    }
+
+    /// `ngram.parallel_reads`: either dispatch hands every read to a reader
+    /// once and returns the same rows in request order, and the same counts.
+    #[test]
+    fn both_dispatches_gather_the_same_rows_and_counts() {
+        let table_file = TableFile::write("dispatch", 5_000, 4096 + 123);
+        let ranked: Vec<u64> = (0..400).map(|i| (i * 37) % 5_000).collect();
+        let rows: Vec<u64> = (0..64).map(|i| (i * 977 + 13) % 5_000).collect();
+        let mut gathered = Vec::new();
+        for parallel_reads in [true, false] {
+            let options = NgramTableOptions { parallel_reads, ..options(100 * 94) };
+            let table = NgramTable::open(&table_file.path, table_file.layout, hasher(5_000), &ranked, options).unwrap();
+            let mut out = vec![0u8; rows.len() * ROW_BYTES as usize];
+            table.begin_rows(&rows).unwrap().finish(&mut out).unwrap();
+            assert_eq!(out, expected(&rows), "parallel_reads {parallel_reads}");
+            gathered.push(table.counters());
+        }
+        assert_eq!(gathered[0], gathered[1]);
+        assert!(gathered[0].reads > 16, "more reads than readers: {:?}", gathered[0]);
+    }
+
+    /// The parallel dispatch's queue: every pushed job is taken once, in
+    /// order by one taker; `n` jobs pushed to `n` waiting takers are all
+    /// taken while every one of them is still running its own (none waits
+    /// for another to finish); closing ends the takers once drained.
+    #[test]
+    fn the_job_queue_hands_each_job_to_its_own_waiting_taker() {
+        let queue = Arc::new(JobQueue::new());
+        queue.push(0..5);
+        assert_eq!((0..5).map(|_| queue.take()).collect::<Vec<_>>(), (0..5).map(Some).collect::<Vec<_>>());
+
+        const TAKERS: usize = 6;
+        let running = Arc::new(std::sync::Barrier::new(TAKERS));
+        let takers: Vec<_> = (0..TAKERS)
+            .map(|_| {
+                let (queue, running) = (Arc::clone(&queue), Arc::clone(&running));
+                std::thread::spawn(move || {
+                    let mut taken = Vec::new();
+                    while let Some(job) = queue.take() {
+                        if job < TAKERS {
+                            // Held until all six first jobs are taken.
+                            running.wait();
+                        }
+                        taken.push(job);
+                    }
+                    taken
+                })
+            })
+            .collect();
+        queue.push(0..TAKERS);
+        queue.push(TAKERS..TAKERS + 3);
+        queue.close();
+        let mut all: Vec<usize> = takers.into_iter().flat_map(|t| t.join().unwrap()).collect();
+        all.sort_unstable();
+        assert_eq!(all, (0..TAKERS + 3).collect::<Vec<_>>(), "each job once, the queued ones drained at close");
+        assert_eq!(queue.take(), None, "closed and drained");
+    }
+
+    /// A decode round times the wait for the file reads apart from the
+    /// copy: waited, then gathered, the rows and the counts are `finish`'s,
+    /// and nothing is counted before the copy.
+    #[test]
+    fn a_gather_waited_then_copied_is_a_finished_one() {
+        let table_file = TableFile::write("split", 5_000, 4096 + 123);
+        let ranked: Vec<u64> = (0..400).map(|i| (i * 37) % 5_000).collect();
+        let finished = NgramTable::open(&table_file.path, table_file.layout, hasher(5_000), &ranked, options(100 * 94)).unwrap();
+        let split = NgramTable::open(&table_file.path, table_file.layout, hasher(5_000), &ranked, options(100 * 94)).unwrap();
+        let rows = [4_999u64, 0, 37, 37, 2_500, 74, 1, 4_998, 3_700];
+        let mut once = vec![0u8; rows.len() * ROW_BYTES as usize];
+        finished.begin_rows(&rows).unwrap().finish(&mut once).unwrap();
+        let arrived = split.begin_rows(&rows).unwrap().wait().unwrap();
+        assert_eq!(split.counters(), NgramCounters::default(), "the rows are counted when they are copied");
+        let mut out = vec![0u8; rows.len() * ROW_BYTES as usize];
+        arrived.gather(&mut out).unwrap();
+        assert_eq!(out, once);
+        assert_eq!(out, expected(&rows));
+        assert_eq!(split.counters(), finished.counters());
     }
 
     #[test]

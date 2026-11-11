@@ -658,16 +658,81 @@ struct ignis_decode_options {
    * and only on the 27B: a Flash-Next load refuses it. NULL: the accept kernel
    * decides, as always. */
   const int32_t *forced_tokens; /* [batch_size][speculative_window + 1], or NULL */
+  /* The round's host side, timed by the round (`ignis_decode_round_host_seconds`):
+   * see `struct ignis_round_host_times`. Written by a Flash-Next plain round
+   * that succeeds; a verify round and the 27B leave it as it was. NULL asks for
+   * nothing. */
+  struct ignis_round_host_times *out_host_times;
+};
+
+/* A Flash-Next plain round's host side, in nanoseconds of the host's steady
+ * clock, each segment ending where the next begins: `prepare` from the call's
+ * entry to the first input copy (the lanes' checks and sampling configs),
+ * `staging` the inputs gathered into page-locked memory and their copies
+ * queued, `launch` the residency join and the graph's launch (an eager round's
+ * launches), `wait` from the launch's return to the drawn ids on the host
+ * (their copy and the stream's synchronize), `commit` from there to the
+ * return (the stop cuts, the redirects' penalty moves, the lanes' commits).
+ * The device's two are read off timing events one round late, when the
+ * previous call was a replayed round that asked for its times (else 0):
+ * `device_nanos` is that round's graph on the device, between an event recorded
+ * just before its launch and one after it, and `device_gap_nanos` the device's
+ * time from its end event to this round's start event, the device idle between
+ * two replays plus whatever else the stream ran between them. `replayed` is 1
+ * when the round replayed its captured graph, 0 for an eager one.
+ * `rows_after_launch` is 1 when the round's n-gram rows' source
+ * (`ignis_program_decode_deferred`) ran after the graph's launch, inside
+ * `wait_nanos` (graphs captured with the n-gram gate), 0 when it ran inside
+ * `staging_nanos` or there was none. */
+struct ignis_round_host_times {
+  uint64_t prepare_nanos;
+  uint64_t staging_nanos;
+  uint64_t launch_nanos;
+  uint64_t wait_nanos;
+  uint64_t commit_nanos;
+  uint64_t device_nanos;
+  uint64_t device_gap_nanos;
+  uint32_t replayed;
+  uint32_t rows_after_launch;
+};
+
+/* A deferred round's n-gram rows (`ignis_program_decode_deferred`): `fill`
+ * writes the lanes' rows, `[batch_size][16][90]` as `ignis_decode_options::
+ * ngram_rows` holds them, into `rows` (`bytes` long) and returns 0, or nonzero
+ * when it has none. On a load whose decode graphs hold the n-gram gate the
+ * round calls it after the graph's launch, writing straight into the page-locked
+ * block the graph reads, and the graph waits for them on the device at most
+ * `wait_nanos` (nonzero) before its n-gram add; any other round calls it before
+ * its staging copies. A fill that fails, or rows later than the bound, fail the
+ * round: its lanes are not usable past it, as any failed round's. */
+struct ignis_ngram_rows_source {
+  uint32_t size; /* sizeof(struct ignis_ngram_rows_source) */
+  uint32_t reserved; /* 0 */
+  uint64_t wait_nanos;
+  int32_t (*fill)(void *context, uint8_t *rows, uint64_t bytes);
+  void *context;
 };
 
 #ifdef __cplusplus
 /* Beside the `size` check, both sides pin the layout (here, and
  * crates/core/src/step_abi.rs's mirror test, on CPU): GitHub #267 appended
- * `forced_tokens` last, after every field the serving path sets. */
-static_assert(sizeof(struct ignis_decode_options) == 88 &&
+ * `forced_tokens` after every field the serving path sets, and the round's
+ * host times come after it. */
+static_assert(sizeof(struct ignis_decode_options) == 96 &&
                   offsetof(struct ignis_decode_options, out_logits) == 72 &&
-                  offsetof(struct ignis_decode_options, forced_tokens) == 80,
+                  offsetof(struct ignis_decode_options, forced_tokens) == 80 &&
+                  offsetof(struct ignis_decode_options, out_host_times) == 88,
               "ignis_decode_options drifted from crates/core/src/step_abi.rs IgnisDecodeOptions");
+static_assert(sizeof(struct ignis_round_host_times) == 64 &&
+                  offsetof(struct ignis_round_host_times, device_nanos) == 40 &&
+                  offsetof(struct ignis_round_host_times, device_gap_nanos) == 48 &&
+                  offsetof(struct ignis_round_host_times, replayed) == 56,
+              "ignis_round_host_times drifted from crates/core/src/step_abi.rs IgnisRoundHostTimes");
+static_assert(sizeof(struct ignis_ngram_rows_source) == 32 &&
+                  offsetof(struct ignis_ngram_rows_source, wait_nanos) == 8 &&
+                  offsetof(struct ignis_ngram_rows_source, fill) == 16 &&
+                  offsetof(struct ignis_ngram_rows_source, context) == 24,
+              "ignis_ngram_rows_source drifted from crates/core/src/step_abi.rs IgnisNgramRowsSource");
 #endif
 
 /* Complete one decode round for a batch of sequence handles.  Each output is
@@ -702,6 +767,18 @@ int32_t ignis_program_decode(struct ignis_model *model, struct ignis_seq_pool *p
                              const struct ignis_sampling_params *sampling,
                              int32_t *out_token_ids,
                              const struct ignis_decode_options *options);
+
+/* `ignis_program_decode`'s plain round on a Flash-Next load, its lanes' n-gram
+ * rows given by `rows` (`struct ignis_ngram_rows_source`) in place of
+ * `options->ngram_rows`, which must be NULL: the host gathers them while the
+ * graph's first layers run when the decode graphs hold the n-gram gate. A
+ * verify round (`speculative_window`, `drafts`) and the 27B are refused. */
+int32_t ignis_program_decode_deferred(struct ignis_model *model, struct ignis_seq_pool *pool,
+                                      struct ignis_seq *const *sequences, uint64_t batch_size,
+                                      const struct ignis_sampling_params *sampling,
+                                      int32_t *out_token_ids,
+                                      const struct ignis_decode_options *options,
+                                      const struct ignis_ngram_rows_source *rows);
 
 /* Read program counters and allocated device footprint. */
 int32_t ignis_program_stats(const struct ignis_model *model,

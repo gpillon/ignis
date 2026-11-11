@@ -1,10 +1,11 @@
 //! What a Flash-Next load counts beside the scheduler (GitHub #301, #302):
 //! its expert residency, as the device mirrors it into host memory
-//! ([`ResidencyMirror`]), the K-class pools' slots, and its n-gram table's
-//! rows ([`NgramCounts`]). A [`FlashNextCounterSource`] reads them on any
+//! ([`ResidencyMirror`]), the K-class pools' slots, its n-gram table's
+//! rows ([`NgramCounts`]), and its decode rounds' host side
+//! ([`RoundTimes`]). A [`FlashNextCounterSource`] reads them on any
 //! thread with no CUDA call and no wait. The leaf builds it at open and does
-//! nothing for it after: a step costs the same whoever reads, or whether
-//! anyone does.
+//! nothing for it after but time its rounds: a step costs the same whoever
+//! reads, or whether anyone does.
 //!
 //! Numbers only: a reader that outlives the model holds none of the model's
 //! resources, and reads the last totals the model wrote.
@@ -13,6 +14,7 @@ use std::sync::Arc;
 
 use crate::ngram_table::{NgramCounters, NgramCounts};
 use crate::residency::{KClass, LendingCounters, ResidencyCounters, ResidencyMirror};
+use crate::round_timing::{RoundTimes, RoundTimesReading};
 
 /// One reading of a Flash-Next load's counters, each series on its own.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -30,6 +32,8 @@ pub struct FlashNextCounters {
     /// lends and hand-backs, and what the hand-backs evicted and copied.
     pub lending: LendingCounters,
     pub ngram: NgramCounters,
+    /// The plain decode rounds' host phases.
+    pub round: RoundTimesReading,
 }
 
 /// Where a reader reads a Flash-Next load's counters.
@@ -37,6 +41,7 @@ pub struct FlashNextCounterSource {
     residency: Arc<ResidencyMirror>,
     slots_capacity: [u32; KClass::COUNT],
     ngram: Arc<NgramCounts>,
+    round: RoundTimes,
 }
 
 impl std::fmt::Debug for FlashNextCounterSource {
@@ -49,7 +54,7 @@ impl FlashNextCounterSource {
     /// The mirror residency writes, the pools' capacity at load (the host
     /// knows it from the plan), and the n-gram table's counts.
     pub fn new(residency: Arc<ResidencyMirror>, slots_capacity: [u32; KClass::COUNT], ngram: Arc<NgramCounts>) -> Self {
-        Self { residency, slots_capacity, ngram }
+        Self { residency, slots_capacity, ngram, round: RoundTimes::default() }
     }
 
     /// What the device and the table last wrote: the capacity at load until
@@ -66,7 +71,13 @@ impl FlashNextCounterSource {
             transfers,
             lending,
             ngram: self.ngram.read(),
+            round: self.round.read(),
         }
+    }
+
+    /// Where the leaf records its plain decode rounds.
+    pub fn round_times(&self) -> &RoundTimes {
+        &self.round
     }
 
     /// The wall time the table's prefill gathers have taken, in nanoseconds
@@ -126,5 +137,22 @@ mod tests {
         mirror.store_lending(&lending);
         let reading = source.read();
         assert_eq!((reading.slots_capacity, reading.transfers, reading.lending), (lent, 0, lending));
+    }
+
+    /// The rounds the leaf records through the source are in its next
+    /// reading.
+    #[test]
+    fn a_source_reads_the_rounds_the_leaf_records() {
+        use crate::round_timing::{LeafRoundTimes, NgramMarks, RoundMarks, RoundPhase};
+        let source = FlashNextCounterSource::new(Arc::new(ResidencyMirror::new()), [0; KClass::COUNT], Arc::new(NgramCounts::default()));
+        let now = std::time::Instant::now();
+        let marks = RoundMarks { entered: now, called: now, ngram: NgramMarks::at(now), returned: now, finished: now };
+        let leaf = LeafRoundTimes { wait_nanos: 7_000_000, replayed: true, ..LeafRoundTimes::default() };
+        assert!(source.round_times().record_round(&marks, &leaf, None, 1));
+        let round = source.read().round;
+        assert_eq!(round.lanes, 1);
+        assert_eq!(round.host[RoundPhase::Wait.index()].sum_nanos, 7_000_000);
+        assert_eq!(round.host[RoundPhase::Between.index()].count(), 0);
+        assert_eq!(round.gap.count(), 0);
     }
 }

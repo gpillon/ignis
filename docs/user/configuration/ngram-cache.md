@@ -10,6 +10,8 @@ sidebar:
 | `--ngram-hot-bytes <bytes\|auto>` | `IGNIS_NGRAM_HOT_BYTES` | `1G` | The Flash-Next n-gram rows held in RAM, index included (accepts `K`/`M`/`G`; `0` holds none). Every other row is read from the artifact on NVMe when a step needs it. `auto`: what the host plan leaves after its other lines and its margin (below). The 27B has no n-gram table and refuses the flag. (`make` knob `NGRAM_HOT_BYTES`.) |
 | `--ngram-persist <true\|false>` | `IGNIS_NGRAM_PERSIST` | `true` | Keep a compact copy of the selected Flash-Next hot rows on disk. `false` reads and writes no persistent n-gram cache. |
 | `--ngram-persist-path <model\|auto\|dir>` | `IGNIS_NGRAM_PERSIST_PATH` | `model` | Cache directory. `model` is the artifact's own directory, on the disk that already holds the model. An explicit relative directory is relative to the server's working directory. |
+| `--ngram-parallel-reads <true\|false>` | `IGNIS_NGRAM_PARALLEL_READS` | `true` | From 0.11.0. Hand each of a step's NVMe row reads to a reader thread of its own at once. `false` hands them on one reader at a time, as the releases before did, kept for comparison. |
+| `--ngram-rows-wait-ms <1-1900>` | `IGNIS_NGRAM_ROWS_WAIT_MS` | `1000` | From 0.11.0. How long a decode round waits on the card for its n-gram rows ([below](#the-rows-of-a-decode-round)). Rows later than that fail the round. |
 
 The table is 28.8 GB (320,001,536 rows of 90 bytes); the artifact ranks its
 15,642,665 most frequent rows (1.37 GiB with their index), and the hot rows
@@ -67,3 +69,21 @@ The cache is disposable and does not change the model artifact. With the
 default 1 GiB hot-row RAM budget a compact file is about 980 MiB. Saving a new
 key removes the same artifact's older cache files in that directory, so one
 file per artifact remains. This cache is separate from prompt/KV reuse.
+
+## The rows of a decode round
+
+From 0.11.0 a Flash-Next decode round starts on the card before its n-gram
+rows are read: the server reads them, from RAM and NVMe, while the card runs
+the embedding and the first layer, and the second layer, where the rows are
+first used, waits for them on the card. A token no longer waits for its reads
+before the card starts, so the card's idle time between two tokens shrinks by
+about the time the reads take, up to the first layer's. The rows are the same
+bytes as before, so the output does not change.
+
+The wait on the card is bounded by `--ngram-rows-wait-ms`, 1000 ms by
+default and at most 1900 ms, because Windows resets a card whose kernel runs
+for 2 s. Rows later than the bound fail the round: the requests decoding in
+it end with an error, and the server logs `ignis.runtime.leaf_error` naming
+the wait ([troubleshooting](../troubleshooting.md#a-flash-next-request-ends-with-an-error-naming-ngramrows_wait_ms)).
+A read takes well under a millisecond, so only a disk that has stopped
+answering reaches the bound.

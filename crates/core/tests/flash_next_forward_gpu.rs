@@ -287,3 +287,32 @@ fn decode_is_deterministic_and_a_graph_replays_what_eager_computes() {
         assert_eq!(other, tokens, "{name} against {first}");
     }
 }
+
+/// The n-gram gate (kernel/src/flash_next/ngram_gate.h, on by default): rows
+/// the host gathers after the graph's launch -- 3 ms late, so the graph waits
+/// for them on the device -- decode the tokens rows staged before the launch
+/// decode, bit for bit, alone and on three lanes; and a gather that fails
+/// after the launch fails its round loudly, naming the rows, never decoding
+/// on stale ones.
+#[test]
+#[ignore = "GPU profile only: the real Flash-Next artifact"]
+fn rows_gathered_after_the_launch_decode_as_staged_rows_and_a_failed_gather_fails_its_round() {
+    let Some(mut engine) = engine() else { return };
+    assert_ne!(engine.graphs_ready(), 0, "the gate rides the round graphs");
+    let (a, b, c) = (prompt(300, 2), prompt(317, 3), prompt(334, 4));
+    let late = std::time::Duration::from_millis(3);
+    let alone = engine.generate(&[a.clone()], 24).unwrap_or_else(|e| panic!("generate: {e}"));
+    let deferred = engine.generate_deferred(&[a.clone()], 24, late, None).unwrap_or_else(|e| panic!("deferred: {e}"));
+    assert_eq!(deferred, alone, "one lane: rows after the launch against rows staged");
+    let staged = engine.generate(&[a.clone(), b.clone(), c.clone()], 16).unwrap_or_else(|e| panic!("generate: {e}"));
+    let deferred = engine
+        .generate_deferred(&[a.clone(), b.clone(), c.clone()], 16, std::time::Duration::ZERO, None)
+        .unwrap_or_else(|e| panic!("deferred: {e}"));
+    assert_eq!(deferred, staged, "three lanes, rows as soon as asked");
+
+    let err = engine.generate_deferred(&[b.clone()], 8, late, Some(4)).expect_err("a round with no rows fails");
+    assert!(err.contains("round 4 has no rows"), "{err}");
+    // The load serves on: a fresh sequence decodes as before.
+    let again = engine.generate_deferred(&[a.clone()], 24, late, None).unwrap_or_else(|e| panic!("after the failure: {e}"));
+    assert_eq!(again, alone, "after a failed round, a fresh lane decodes as staged rows do");
+}

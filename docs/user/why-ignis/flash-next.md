@@ -86,7 +86,9 @@ stream.
 - **Host RAM**: serving needs about 46-47 GB available; see [host RAM](../configuration/host-ram.md).
 - **Metrics**: `ignis_expert_cache_hits_total`, `ignis_expert_cache_misses_total`,
   `ignis_expert_prefetches_issued_total`, `ignis_expert_residency_stall_seconds_total`
-  ([metrics](../reference/metrics.md)); the load prints `ignis.runtime.flash_next_plan`.
+  ([metrics](../reference/metrics.md)); from 0.11.0, a decode round's host side by
+  phase, `ignis_decode_round_host_seconds` ([how to read it](../guides/telemetry.md));
+  the load prints `ignis.runtime.flash_next_plan`.
 - **Playground**: the [Monitor](../playground/monitor.md) and the
   [Server view](../playground/server.md).
 

@@ -1045,6 +1045,18 @@ config_group! {
         /// load, the whole ~29 GB table when that fits, never below the
         /// default. Unset, 1 GiB.
         hot_bytes: Opt<HotBytes> = None, NO_RULE, FLASH_NEXT_ONLY, [Visible, Patchable, ReloadRequired];
+        /// Hand each of a step's n-gram reads to a reader thread of its own
+        /// at once; false hands them on one reader at a time, each read
+        /// starting one thread hand-off after the last (the dispatch before
+        /// this field, kept for comparison).
+        parallel_reads: Bool = true, NO_RULE, FLASH_NEXT_ONLY, [Visible, Patchable, ReloadRequired];
+        /// How long a decode round's graph waits on the card for its n-gram
+        /// rows, which the host reads while the round's first layers run, in
+        /// milliseconds. Rows later than that fail the round, and its
+        /// requests end with an error, rather than hold the card on. At most
+        /// 1900: Windows resets a card whose kernel runs for 2 s.
+        rows_wait_ms: Millis = ignis_core::ngram_table::DEFAULT_ROWS_WAIT_MS, between(1, 1_900), FLASH_NEXT_ONLY,
+            [Visible, Patchable, ReloadRequired];
     }
 }
 

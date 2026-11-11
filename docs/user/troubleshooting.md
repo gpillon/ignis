@@ -640,6 +640,19 @@ designed, and `usage` reports the tokens as `rewound_tokens`. To only log
 loops, set `--model-loop-guard log`; `off` turns the guard off
 ([Prompting](configuration/prompting.md)).
 
+### A Flash-Next request ends with an error naming `ngram.rows_wait_ms`
+
+From 0.11.0. The `ignis.runtime.leaf_error` line says the round's n-gram rows
+did not reach the card within its wait, or that the rows failed after the
+round started. A decode round reads its rows while the card already runs it,
+and the card waits for them at most `--ngram-rows-wait-ms` (1000 ms). Rows
+later than that fail the round, so the requests decoding in it end with an
+error rather than hold the card. The model keeps serving; send the requests
+again. A read takes well under a millisecond, so a late one means the disk
+under the artifact stopped answering for that long: something else saturating
+it, or a failing drive. Holding more rows in RAM (`--ngram-hot-bytes`) reads
+the disk less ([n-gram cache](configuration/ngram-cache.md#the-rows-of-a-decode-round)).
+
 ## Performance
 
 ### The first request after a quiet spell takes 13-33 seconds

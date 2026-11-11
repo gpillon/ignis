@@ -2168,6 +2168,27 @@ fn ngram_hot_bytes_parse_and_refuse_the_27b() {
     assert!(err.contains("--ngram-hot-bytes 512M") && err.contains("Qwen3.8-27B"), "{err}");
 }
 
+/// `--ngram-parallel-reads` and `--ngram-rows-wait-ms`: on and 1000 ms
+/// unnamed, both reaching the load's shape; the wait between 1 and 1900 ms
+/// (under Windows' 2 s watchdog), anything else refused naming the flag.
+#[test]
+fn ngram_parallel_reads_and_rows_wait_reach_the_shape_and_the_wait_is_bounded() {
+    let default = crate::runtime::EngineShape::from(&config(&[]));
+    assert!(default.ngram_parallel_reads);
+    assert_eq!(default.ngram_rows_wait_ms, ignis_core::ngram_table::DEFAULT_ROWS_WAIT_MS);
+    assert_eq!(default.ngram_rows_wait_ms, 1_000);
+    let named = crate::runtime::EngineShape::from(&config(&["--ngram-parallel-reads", "false", "--ngram-rows-wait-ms", "250"]));
+    assert!(!named.ngram_parallel_reads);
+    assert_eq!(named.ngram_rows_wait_ms, 250);
+    let env = env_map(&[("IGNIS_NGRAM_ROWS_WAIT_MS", "1900")]);
+    assert_eq!(crate::runtime::EngineShape::from(&expect_config(resolve(&[], &env).expect("resolve"))).ngram_rows_wait_ms, 1_900);
+    for raw in ["0", "1901", "soon"] {
+        let err = refused(&["--ngram-rows-wait-ms", raw]);
+        assert!(err.contains("--ngram-rows-wait-ms"), "{raw}: {err}");
+    }
+    assert!(resolve(&args(&["--ngram-rows-wait-ms", "1"]), no_env).is_ok());
+}
+
 #[test]
 fn help_lists_the_ngram_hot_bytes_flag_with_its_default_and_auto() {
     let block = help_block("--ngram-hot-bytes");

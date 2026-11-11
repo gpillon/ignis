@@ -41,6 +41,7 @@ use ignis_core::ngram::NgramContext;
 use ignis_core::ngram_table::{GatherGate, NgramTable};
 use ignis_core::residency::device::{DeviceResidency, LendDesc};
 use ignis_core::residency::{LendSchedule, ResidencyMirror};
+use ignis_core::round_timing::{LeafRoundTimes, NgramMarks, RoundClock, RoundMarks};
 use ignis_core::seq::{ArenaBuffer, HostArena, PinnedAllocError, Seq, SeqCheckpoint, SeqPool, SeqPrefix, Window};
 use ignis_core::speculation::{flash_next_window_within, SpeculativeBackend};
 use ignis_core::step;
@@ -153,6 +154,10 @@ pub struct FlashNextLeaf {
     /// (`vram.expert_lend`): `None` on a load that lends nothing. Under the
     /// engine's one lock, as every step.
     lending: Option<Mutex<LendSchedule>>,
+    /// Where the gap between two timed decode rounds starts
+    /// (`ignis_decode_round_host_seconds{phase="between"}`): any other work
+    /// of the leaf's drops it.
+    round_clock: RoundClock,
     /// The weight arena and the device, freed together (`DeviceWeights`).
     weights: DeviceWeights,
 }
@@ -258,6 +263,7 @@ impl FlashNextLeaf {
             mtp,
             tower,
             lending,
+            round_clock: RoundClock::default(),
             weights,
         })
     }
@@ -416,6 +422,7 @@ impl FlashNextLeaf {
         span: Option<step::MultimodalPrefill<'_>>,
         out_logits: Option<&mut [f32]>,
     ) -> Result<f32, i32> {
+        self.round_clock.interrupt();
         self.hand_back()?;
         let mut context = sequence.context.clone();
         let rows = self.rows_for(&mut context, tokens).map_err(|e| leaf_error("n-gram rows", e))?;
@@ -547,6 +554,7 @@ impl StepLeaf for FlashNextLeaf {
     /// encodes in its own. A full pool is the caller's to act on (it
     /// releases an embedding and calls again), never a leaf error.
     fn encode_media(&self, model: &Self::Model, item: &ignis_core::vision::MediaItem) -> Result<Self::Media, i32> {
+        self.round_clock.interrupt();
         // The encode may take the staging ring (ADR 0087): handed back first.
         self.hand_back()?;
         encode_into_pool(&model.model, item, leaf_error)
@@ -589,6 +597,7 @@ impl StepLeaf for FlashNextLeaf {
     }
 
     fn allocate_sequence(&self, model: &Self::Model, context_tokens: u32) -> Result<Self::Sequence, i32> {
+        self.round_clock.interrupt();
         let seq = model.pool.alloc(context_tokens).map_err(|e| leaf_error("seq alloc", e))?;
         // Safety: as CudaLeaf's -- `RuntimeCompute` releases every live
         // sequence before its `Arc<Model<L>>` (and so the pool) can drop.
@@ -603,6 +612,7 @@ impl StepLeaf for FlashNextLeaf {
         context_tokens: u32,
         prefix: &Self::Prefix,
     ) -> Result<Self::Sequence, i32> {
+        self.round_clock.interrupt();
         let seq = model
             .pool
             .alloc_shared(context_tokens, &prefix.prefix)
@@ -620,6 +630,7 @@ impl StepLeaf for FlashNextLeaf {
     ) -> Result<Self::Prefix, i32> {
         // The publisher stands exactly at `prefix_tokens` (the pool refuses
         // anywhere else), so its context is the one at the prefix's end.
+        self.round_clock.interrupt();
         let prefix = sequence
             .seq
             .publish_prefix(prefix_tokens, retained_slot)
@@ -636,6 +647,7 @@ impl StepLeaf for FlashNextLeaf {
         opener_tokens: u32,
         retained_slot: u32,
     ) -> Result<Self::Checkpoint, i32> {
+        self.round_clock.interrupt();
         let checkpoint = sequence
             .seq
             .capture_checkpoint(opener_tokens, retained_slot)
@@ -653,6 +665,7 @@ impl StepLeaf for FlashNextLeaf {
         context_tokens: u32,
         checkpoint: &Self::Checkpoint,
     ) -> Result<(Self::Sequence, u64), i32> {
+        self.round_clock.interrupt();
         let seq = model
             .pool
             .alloc_from_checkpoint(context_tokens, &checkpoint.checkpoint)
@@ -803,6 +816,12 @@ impl StepLeaf for FlashNextLeaf {
         sequences: &mut [&mut Self::Sequence],
         lanes: &[DecodeLane<'_>],
     ) -> Result<Vec<LaneRun>, i32> {
+        // The round's host phases (`ignis_core::round_timing`): its entry, and
+        // the gap since the timed round before it. A verify round, an eager
+        // one or a failed one takes the mark and leaves none.
+        let entered = Instant::now();
+        let between = self.round_clock.enter(entered);
+        // The staging ring lent before the round's launch (a verify round's too).
         self.lend_before_round()?;
         // Spec flash-next/07: a speculative load verifies at its width's
         // window, unless a lane is constrained (a draft knows nothing of a
@@ -837,15 +856,23 @@ impl StepLeaf for FlashNextLeaf {
         // Each lane's context moves only once the round has run: on an error
         // every sequence is left as it was.
         let mut contexts: Vec<NgramContext> = sequences.iter().map(|s| s.context.clone()).collect();
-        let mut rows = vec![0u8; sequences.len() * self.table.token_bytes()];
-        {
+        // The rows' gather, run when the leaf asks for the rows: after the
+        // graph's launch with the n-gram gate, so it overlaps the device's
+        // first layers, before the staging copies otherwise. It writes them
+        // straight into the leaf's block.
+        let mut ngram: Option<NgramMarks> = None;
+        let mut fill = |out: &mut [u8]| -> Result<(), String> {
+            let began = Instant::now();
             let mut batch: Vec<(&mut NgramContext, &[u32])> =
                 contexts.iter_mut().zip(&pending).map(|(c, t)| (c, &t[..])).collect();
-            self.table
-                .begin_batch(&mut batch)
-                .and_then(|pending| pending.finish(&mut rows))
-                .map_err(|e| leaf_error("n-gram rows", e))?;
-        }
+            let queued = self.table.begin_batch(&mut batch)?;
+            let submitted = Instant::now();
+            let reads = queued.wait()?;
+            let arrived = Instant::now();
+            reads.gather(out)?;
+            ngram = Some(NgramMarks { began, submitted, arrived, gathered: Instant::now() });
+            Ok(())
+        };
         let permitted: Vec<Vec<i32>> =
             lanes.iter().map(|lane| lane.permitted.iter().map(|&t| t as i32).collect()).collect();
         let stop_ids: Vec<Vec<i32>> =
@@ -866,20 +893,31 @@ impl StepLeaf for FlashNextLeaf {
             })
             .collect();
         let mut seqs: Vec<&mut Seq<'static>> = sequences.iter_mut().map(|s| &mut s.seq).collect();
-        let drawn = step::decode_program_round(&model.model, &model.pool, &mut seqs, &draws, Some(&rows))
+        let mut times = LeafRoundTimes::default();
+        let wait = std::time::Duration::from_millis(u64::from(self.options.ngram.rows_wait_ms));
+        let called = Instant::now();
+        let drawn = step::decode_program_round_deferred(&model.model, &model.pool, &mut seqs, &draws, &mut fill, wait, &mut times)
             .map_err(|e| leaf_error("decode", e))?;
+        let returned = Instant::now();
+        let ngram = ngram.unwrap_or_else(|| NgramMarks::at(called));
         for (sequence, context) in sequences.iter_mut().zip(contexts) {
             sequence.context = context;
             sequence.drafts.clear();
         }
-        Ok(drawn
+        let runs: Vec<LaneRun> = drawn
             .into_iter()
             .zip(lanes)
             .map(|(drawn, lane)| LaneRun {
                 redirected: drawn.redirected,
                 ..LaneRun::drawn(drawn.token as TokenId, (!lane.permitted.is_empty()).then_some(drawn.probability))
             })
-            .collect())
+            .collect();
+        let finished = Instant::now();
+        let marks = RoundMarks { entered, called, ngram, returned, finished };
+        if self.counters.round_times().record_round(&marks, &times, between, runs.len()) {
+            self.round_clock.returned(finished);
+        }
+        Ok(runs)
     }
 
     fn alloc_snapshot_buf(&self, bytes: u64) -> Result<Self::SnapshotBuf, i32> {
@@ -903,11 +941,13 @@ impl StepLeaf for FlashNextLeaf {
     }
 
     fn snapshot_into(&self, _model: &Self::Model, sequence: &Self::Sequence, dst: &mut [u8]) -> Result<(), i32> {
+        self.round_clock.interrupt();
         let rest = Self::write_context(&sequence.context, dst)?;
         sequence.seq.snapshot_into(rest).map_err(|e| leaf_error("snapshot", e.to_string()))
     }
 
     fn restore_sequence(&self, _model: &Self::Model, sequence: &mut Self::Sequence, src: &[u8]) -> Result<(), i32> {
+        self.round_clock.interrupt();
         let (context, blob) = self.read_context(src).map_err(|e| leaf_error("restore", e))?;
         sequence.seq.restore(blob).map_err(|e| leaf_error("restore", e.to_string()))?;
         sequence.context = context;
@@ -926,6 +966,7 @@ impl StepLeaf for FlashNextLeaf {
         window: TransferWindow,
         dst: &mut [u8],
     ) -> Result<(), i32> {
+        self.round_clock.interrupt();
         // The context block is host memory: written here, now.
         let mut dst = dst;
         let block = CONTEXT_BLOCK_BYTES as u64;
@@ -956,6 +997,7 @@ impl StepLeaf for FlashNextLeaf {
         // larger than it): read, checked and taken before any pool byte
         // moves. The sequence refuses every step until its last window has
         // landed, so its context changing first is never seen.
+        self.round_clock.interrupt();
         let mut src = src;
         if window.offset == 0 {
             let (context, rest) = self.read_context(src).map_err(|e| leaf_error("restore window", e))?;

@@ -97,6 +97,7 @@ pub mod residency;
 pub mod residual_tap;
 pub mod retained_slot;
 pub mod rope_scaling;
+pub mod round_timing;
 pub mod scheduler;
 #[cfg(feature = "cuda")]
 pub mod seq;

@@ -20,6 +20,7 @@
 
 #include "flash_next_internal.h"
 #include "mtp.h"
+#include "ngram_gate.h"
 #include "side_branch.h"
 
 #include "ignis_model.h"
@@ -61,6 +62,37 @@ struct Sizes {
   std::size_t sampling_logits = 0;  // [IGNIS_DECODE_MAX_BATCH][vocab] BF16
   std::size_t sampling_workspace = 0;
   std::size_t verify = 0;           // the verify round's buffers (verify.h), 0 without speculation
+};
+
+// The timing events a replayed round records on its stream, just before its graph's launch and
+// just after it, in one of two slots, alternating. A round reads the slot of the timed round
+// before it (`last`; -1 when the previous call recorded none): that round's span, and the device's
+// gap from its end to this round's start. One round late, so a round whose host never waits for
+// its stream to drain (the mapped draw) reads only events long complete. Made on first use; a
+// failure to make them leaves the spans untimed (0), never the round refused.
+struct RoundSpan {
+  cudaEvent_t start[2] = {nullptr, nullptr};
+  cudaEvent_t end[2] = {nullptr, nullptr};
+  int last = -1;
+  bool ready() {
+    if (start[0] == nullptr && start[1] == nullptr && end[0] == nullptr && end[1] == nullptr) {
+      for (cudaEvent_t *event : {&start[0], &start[1], &end[0], &end[1]}) {
+        if (cudaEventCreate(event) != cudaSuccess) {
+          (void)cudaGetLastError();
+          break;
+        }
+      }
+    }
+    return start[0] != nullptr && start[1] != nullptr && end[0] != nullptr && end[1] != nullptr;
+  }
+  RoundSpan() = default;
+  RoundSpan(const RoundSpan &) = delete;
+  RoundSpan &operator=(const RoundSpan &) = delete;
+  ~RoundSpan() {
+    for (cudaEvent_t event : {start[0], start[1], end[0], end[1]}) {
+      if (event != nullptr) cudaEventDestroy(event);
+    }
+  }
 };
 
 struct FlashNextModel {
@@ -108,6 +140,12 @@ struct FlashNextModel {
   // A decode round's inputs on the host, page-locked (GitHub #306, step 7): its copies to the
   // buffers above are then queued without a staging pass through the driver's own.
   std::unique_ptr<ninfer::PinnedHostBuffer> round_inputs;
+  // The timing events around a replayed round's graph (ignis_round_host_times::device_nanos),
+  // created at the first round that asks for its host times.
+  RoundSpan round_span;
+  // The decode graphs' n-gram gate and mapped draw (ngram_gate.h): its mapped block, made by the
+  // first capture that arms either.
+  NgramGate ngram_gate;
   // The MoE block (kern's ignis_moe.h): its workspace and routed
   // accumulator, this layer's router outputs and the next layer's (the
   // lookahead residency ranks), and the shared expert's buffers.
@@ -177,9 +215,12 @@ int32_t finish_load(ignis_model &model, std::string *error);
 int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, const int32_t *token_ids,
                         uint64_t num_tokens, uint64_t start_position, const ignis_sampling_params *sampling,
                         const ignis_prefill_options *options, float *out_logits);
+// `source` (ignis_program_decode_deferred, or null) gives the lanes' n-gram rows in place of
+// `options->ngram_rows`: after the graph's launch when the graphs hold the n-gram gate, before the
+// staging copies otherwise.
 int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *const *sequences,
                        uint64_t batch_size, const ignis_sampling_params *sampling, int32_t *out_token_ids,
-                       const ignis_decode_options *options);
+                       const ignis_decode_options *options, const ignis_ngram_rows_source *source = nullptr);
 // Captures a round's graph per width 1..decode_lanes; never fails a width
 // for good (it stays eager). *error names the last width that failed.
 int32_t capture_decode_graphs(ignis_model *model, ignis_seq_pool *pool, uint32_t *out_ready_mask,

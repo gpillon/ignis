@@ -144,6 +144,14 @@ pub struct EngineShape {
     /// #306): 1 GiB unless named; `auto` is resolved against the host plan
     /// at load.
     pub ngram_hot_bytes: ignis_core::ngram_table::HotBudget,
+    /// Flash-Next's n-gram read dispatch (`--ngram-parallel-reads`): each of
+    /// a step's reads wakes its own reader, or (false) they are handed on
+    /// one reader at a time.
+    pub ngram_parallel_reads: bool,
+    /// How long a Flash-Next decode round's graph waits on the card for its
+    /// n-gram rows (`--ngram-rows-wait-ms`), when it takes them after its
+    /// launch.
+    pub ngram_rows_wait_ms: u32,
     /// KV-disk's budget (`--kv-disk-bytes`, spec vram-budget/03); `None`
     /// takes the family's ([`EngineShape::kv_disk_bytes_for`]). Where its
     /// files go is not a shape's: the loader is handed it.
@@ -202,6 +210,8 @@ impl Default for EngineShape {
             prefill_linear: ignis_core::PrefillLinear::default(),
             exception_weights: ignis_core::ExceptionWeights::default(),
             ngram_hot_bytes: ignis_core::ngram_table::HotBudget::default(),
+            ngram_parallel_reads: ignis_core::ngram_table::NgramTableOptions::default().parallel_reads,
+            ngram_rows_wait_ms: ignis_core::ngram_table::DEFAULT_ROWS_WAIT_MS,
             kv_disk_bytes: None,
             transfer_pace: None,
         }
@@ -253,6 +263,8 @@ impl From<&crate::config::Config> for EngineShape {
             prefill_linear: config.prefill_linear,
             exception_weights: config.exception_weights,
             ngram_hot_bytes: config.ngram_hot_bytes.unwrap_or_default(),
+            ngram_parallel_reads: config.settings().ngram.parallel_reads,
+            ngram_rows_wait_ms: config.settings().ngram.rows_wait_ms,
             kv_disk_bytes: config.kv_disk_bytes,
             transfer_pace: None,
         }
@@ -1847,6 +1859,8 @@ pub(crate) fn flash_next_load(
     // other lines leave; the line charges the budget, capped at what the
     // table can hold at it.
     options.ngram.hot_bytes = shape.ngram_hot_bytes.resolve(&footprint, host_request.as_ref().map(ngram_hot_rows_room));
+    options.ngram.parallel_reads = shape.ngram_parallel_reads;
+    options.ngram.rows_wait_ms = shape.ngram_rows_wait_ms;
     let ngram_hot_rows_bytes = footprint.line_bytes(options.ngram.hot_bytes);
     if let Some(note) = shape.ngram_hot_bytes.warning(&footprint, host_request.is_some()) {
         // hotpath-lint-allow: one line per model load.
@@ -2423,6 +2437,8 @@ mod tests {
             prefill_linear: ignis_core::PrefillLinear::default(),
             exception_weights: ignis_core::ExceptionWeights::default(),
             ngram_hot_bytes: ignis_core::ngram_table::HotBudget::Auto,
+            ngram_parallel_reads: true,
+            ngram_rows_wait_ms: ignis_core::ngram_table::DEFAULT_ROWS_WAIT_MS,
             kv_disk_bytes: None,
             transfer_pace: None,
         };

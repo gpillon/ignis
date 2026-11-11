@@ -75,7 +75,7 @@ pub(crate) mod ffi {
 
     /// 1:1 with `struct ignis_decode_options`, kept beside the kernel-free
     /// mirrors so its layout pin runs in the CPU suite.
-    pub use crate::step_abi::IgnisDecodeOptions;
+    pub use crate::step_abi::{IgnisDecodeOptions, IgnisNgramRowsSource, IgnisRoundHostTimes};
 
     /// 1:1 with `struct ignis_prefill_options` and the opaque
     /// `struct ignis_media_embedding` it points at, kept beside the
@@ -172,6 +172,17 @@ pub(crate) mod ffi {
             sampling: *const IgnisSamplingParams,
             out_token_ids: *mut i32,
             options: *const IgnisDecodeOptions,
+        ) -> i32;
+
+        pub fn ignis_program_decode_deferred(
+            model: *mut IgnisModel,
+            pool: *mut IgnisSeqPool,
+            sequences: *const *mut IgnisSeq,
+            batch_size: u64,
+            sampling: *const IgnisSamplingParams,
+            out_token_ids: *mut i32,
+            options: *const IgnisDecodeOptions,
+            rows: *const IgnisNgramRowsSource,
         ) -> i32;
 
         pub fn ignis_program_stats(
@@ -1054,7 +1065,7 @@ pub fn decode_flash_next(
             ..LaneDraw::free(sampling)
         })
         .collect();
-    Ok(program_round(model, pool, sequences, &lanes, Some(ngram_rows), out_logits)?
+    Ok(program_round(model, pool, sequences, &lanes, RoundRows::Staged(Some(ngram_rows)), out_logits, std::ptr::null_mut())?
         .into_iter()
         .map(|drawn| (drawn.token, drawn.probability))
         .collect())
@@ -1092,22 +1103,74 @@ pub fn decode_program_round(
     lanes: &[LaneDraw<'_>],
     ngram_rows: Option<&[u8]>,
 ) -> Result<Vec<RoundDraw>, String> {
-    program_round(model, pool, sequences, lanes, ngram_rows, std::ptr::null_mut())
+    program_round(model, pool, sequences, lanes, RoundRows::Staged(ngram_rows), std::ptr::null_mut(), std::ptr::null_mut())
+}
+
+/// A Flash-Next plain round whose lanes' n-gram rows `fill` writes when the
+/// leaf asks (`ignis_program_decode_deferred`): after the graph's launch on
+/// a load whose decode graphs hold the n-gram gate, the device waiting for
+/// them at most `wait`; before the round's staging otherwise. The round
+/// times its own host segments into `times` (`ignis_round_host_times`). A
+/// fill that fails fails the round, with its error first.
+pub fn decode_program_round_deferred(
+    model: &Model,
+    pool: &SeqPool,
+    sequences: &mut [&mut Seq<'_>],
+    lanes: &[LaneDraw<'_>],
+    fill: &mut dyn FnMut(&mut [u8]) -> Result<(), String>,
+    wait: std::time::Duration,
+    times: &mut crate::round_timing::LeafRoundTimes,
+) -> Result<Vec<RoundDraw>, String> {
+    let mut state = crate::step_abi::RowsFill::new(fill);
+    let source = state.source((wait.as_nanos() as u64).max(1));
+    let mut raw = ffi::IgnisRoundHostTimes::default();
+    let drawn = program_round(model, pool, sequences, lanes, RoundRows::Deferred(&source), std::ptr::null_mut(), &mut raw);
+    if let Err(error) = drawn {
+        return Err(match state.error.take() {
+            Some(rows) => format!("the n-gram rows: {rows}; {error}"),
+            None => error,
+        });
+    }
+    *times = crate::round_timing::LeafRoundTimes {
+        prepare_nanos: raw.prepare_nanos,
+        staging_nanos: raw.staging_nanos,
+        launch_nanos: raw.launch_nanos,
+        wait_nanos: raw.wait_nanos,
+        commit_nanos: raw.commit_nanos,
+        device_nanos: raw.device_nanos,
+        device_gap_nanos: raw.device_gap_nanos,
+        replayed: raw.replayed == 1,
+        rows_after_launch: raw.rows_after_launch == 1,
+    };
+    drawn
+}
+
+/// Where a plain round's n-gram rows come from: the caller's, staged (none
+/// on the 27B), or a source the leaf calls ([`decode_program_round_deferred`]).
+enum RoundRows<'a> {
+    Staged(Option<&'a [u8]>),
+    Deferred(&'a ffi::IgnisNgramRowsSource),
 }
 
 /// [`decode_program_round`], its logits copied through `out_logits` (null:
-/// none; else [`out_logits_ptr`]'s, sized for these lanes).
+/// none; else [`out_logits_ptr`]'s, sized for these lanes) and its host
+/// times through `out_host_times` (null: none).
 fn program_round(
     model: &Model,
     pool: &SeqPool,
     sequences: &mut [&mut Seq<'_>],
     lanes: &[LaneDraw<'_>],
-    ngram_rows: Option<&[u8]>,
+    rows: RoundRows<'_>,
     out_logits: *mut u16,
+    out_host_times: *mut ffi::IgnisRoundHostTimes,
 ) -> Result<Vec<RoundDraw>, String> {
     if lanes.len() != sequences.len() {
         return Err(format!("decode_program_round: {} lanes for {} sequences", lanes.len(), sequences.len()));
     }
+    let (ngram_rows, source) = match rows {
+        RoundRows::Staged(rows) => (rows, None),
+        RoundRows::Deferred(source) => (None, Some(source)),
+    };
     if let Some(rows) = ngram_rows {
         if rows.len() != sequences.len() * flash_next_ngram_token_bytes() {
             return Err(format!(
@@ -1141,18 +1204,31 @@ fn program_round(
         out_reasoning_redirected: redirected.as_mut_ptr(),
         out_logits,
         forced_tokens: std::ptr::null(),
+        out_host_times,
     };
     let mut tokens = vec![-1; handles.len()];
     let rc = unsafe {
-        ffi::ignis_program_decode(
-            model.handle(),
-            pool.handle(),
-            handles.as_mut_ptr(),
-            handles.len() as u64,
-            params.as_ptr(),
-            tokens.as_mut_ptr(),
-            &options,
-        )
+        match source {
+            None => ffi::ignis_program_decode(
+                model.handle(),
+                pool.handle(),
+                handles.as_mut_ptr(),
+                handles.len() as u64,
+                params.as_ptr(),
+                tokens.as_mut_ptr(),
+                &options,
+            ),
+            Some(source) => ffi::ignis_program_decode_deferred(
+                model.handle(),
+                pool.handle(),
+                handles.as_mut_ptr(),
+                handles.len() as u64,
+                params.as_ptr(),
+                tokens.as_mut_ptr(),
+                &options,
+                source,
+            ),
+        }
     };
     if rc != 0 {
         return Err(last_error());
@@ -1567,6 +1643,7 @@ fn verify_round(
         out_reasoning_redirected: redirected.as_mut_ptr(),
         out_logits,
         forced_tokens,
+        out_host_times: std::ptr::null_mut(),
     };
     let rc = unsafe {
         ffi::ignis_program_decode(

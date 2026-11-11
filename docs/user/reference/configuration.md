@@ -2058,6 +2058,33 @@ Where the n-gram cache goes: `model` (beside the artifact), `auto` (Windows LOCA
 
 The n-gram rows held in RAM, every other row read from NVMe when a step needs it: a byte count, or `auto` — what the host plan leaves after its other lines and the margin, less 256 MiB for the load, the whole ~29 GB table when that fits, never below the default. Unset, 1 GiB.
 
+### `ngram.parallel_reads`
+
+| | |
+|---|---|
+| Flag | `--ngram-parallel-reads` (may stand bare: `true`) |
+| Env var | `IGNIS_NGRAM_PARALLEL_READS` |
+| Kind | `bool` |
+| Default | `true` |
+| Models | Qwen3.8-Flash-Next |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+Hand each of a step's n-gram reads to a reader thread of its own at once; false hands them on one reader at a time, each read starting one thread hand-off after the last (the dispatch before this field, kept for comparison).
+
+### `ngram.rows_wait_ms`
+
+| | |
+|---|---|
+| Flag | `--ngram-rows-wait-ms` |
+| Env var | `IGNIS_NGRAM_ROWS_WAIT_MS` |
+| Kind | `ms` |
+| Default | `1000` |
+| Rule | 1..=1900 |
+| Models | Qwen3.8-Flash-Next |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+How long a decode round's graph waits on the card for its n-gram rows, which the host reads while the round's first layers run, in milliseconds. Rows later than that fail the round, and its requests end with an error, rather than hold the card on. At most 1900: Windows resets a card whose kernel runs for 2 s.
+
 ## kv_disk
 
 ### `kv_disk.bytes`
