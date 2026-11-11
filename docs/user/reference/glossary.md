@@ -230,6 +230,12 @@ after it ends so the next turn resumes there. See
 returned as `reasoning_content`. See
 [reasoning and the loop guard](../concepts/reasoning.md).
 
+**Rebalancing.** From 0.11.0, the expert cache's pools, one per K class, sharing
+its bytes as the decode traffic does: every few rounds an extent of one pool's
+slots moves from its donor class to the recipient, the class whose missed
+experts it would save the most bytes of. See
+[the expert cache's split](../configuration/vram-and-kv-pool.md#the-expert-caches-split).
+
 **Restore floor.** The prompt tokens a match in a lower tier must reuse beyond the
 best match above it to be worth the crossing. See
 [the KV cache and prompt reuse](../concepts/kv-cache-and-prompt-reuse.md).

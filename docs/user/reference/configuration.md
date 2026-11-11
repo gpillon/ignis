@@ -755,6 +755,74 @@ Start Flash-Next with an expert cache below its 12 GiB floor, with a warning —
 
 Flash-Next's calibration-hottest experts held in the expert cache for the whole load, outside its LRU, with no copy in the pinned host pool: whole experts, hottest first, until they reach this many bytes. The pool takes that much less RAM; the LRU has those slots fewer (on the 5090: nothing measurable at 1 GiB, ~1% of three-lane decode at 2 GiB). 0 pins none; the `rtx5090` profile pins 2 GiB. A card that holds every expert keeps none in RAM anyway and ignores it.
 
+### `vram.expert_rebalance`
+
+| | |
+|---|---|
+| Flag | `--vram-expert-rebalance` (may stand bare: `true`) |
+| Env var | `IGNIS_VRAM_EXPERT_REBALANCE` |
+| Kind | `bool` |
+| Default | `true` |
+| Models | Qwen3.8-Flash-Next |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+Flash-Next's expert cache follows the decode traffic across its eight K-class pools: an extent of slots moves from the donor, the class whose demand misses it would save the fewest bytes of, to the recipient, the class it would save the most, so a text whose routing leans on one class (a JSON array on the K = 2 experts) stops missing there while the other pools idle. The pools' bytes never change, nor does any output. `off` keeps the split made at load for the whole load. A card that holds every expert ignores it.
+
+### `vram.expert_rebalance_rounds`
+
+| | |
+|---|---|
+| Flag | `--vram-expert-rebalance-rounds` |
+| Env var | `IGNIS_VRAM_EXPERT_REBALANCE_ROUNDS` |
+| Kind | `rounds` |
+| Default | `16` |
+| Rule | 1..=1000000 |
+| Models | Qwen3.8-Flash-Next |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+The decode rounds from one rebalancing check to the next; a check moves at most one extent.
+
+### `vram.expert_rebalance_extent_bytes`
+
+| | |
+|---|---|
+| Flag | `--vram-expert-rebalance-extent-bytes` |
+| Env var | `IGNIS_VRAM_EXPERT_REBALANCE_EXTENT_BYTES` |
+| Kind | `bytes` |
+| Default | `64M` |
+| Rule | 33554432..=268435456 |
+| Models | Qwen3.8-Flash-Next |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+The bytes an extent is cut to at most, as many whole slots of its class as fit: what one check moves, and how far back a class's evictions count toward the misses one more extent would save.
+
+### `vram.expert_rebalance_ratio`
+
+| | |
+|---|---|
+| Flag | `--vram-expert-rebalance-ratio` |
+| Env var | `IGNIS_VRAM_EXPERT_REBALANCE_RATIO` |
+| Kind | `number` |
+| Default | `3.0` |
+| Rule | 1..=1000 |
+| Models | Qwen3.8-Flash-Next |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+How many times the donor class's missed bytes the recipient class's must reach for an extent to move.
+
+### `vram.expert_rebalance_min_gain`
+
+| | |
+|---|---|
+| Flag | `--vram-expert-rebalance-min-gain` |
+| Env var | `IGNIS_VRAM_EXPERT_REBALANCE_MIN_GAIN` |
+| Kind | `0..1` |
+| Default | `0.1` |
+| Models | Qwen3.8-Flash-Next |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+The floor of a move, 0 to 1: the share of the extent's bytes the recipient class's missed bytes since the last check must reach for the extent to move. Against a donor that missed nothing the ratio holds nothing back, and `0` lets one miss move an extent.
+
 ### `vram.adapt_spare_tokens`
 
 | | |

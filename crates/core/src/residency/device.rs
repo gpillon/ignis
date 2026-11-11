@@ -21,7 +21,7 @@ use std::sync::Arc;
 use super::class::{ExpertCatalog, KBits, KClass, Projection, ProjectionId};
 use super::counters::{ResidencyCounters, ResidencyMirror, MIRROR_BYTES};
 pub use super::load::NO_HOST_COPY;
-use super::policy::{Admission, Phase, PrefetchBudget};
+use super::policy::{max_lru_slots, Admission, Phase, PrefetchBudget, Rebalance};
 use crate::moe::MoeSlot;
 
 /// `prefetch_budget_one_row_bytes` meaning "no budget".
@@ -65,6 +65,44 @@ pub struct ResidencyDesc {
     /// Pinned slots per class past its `capacity` LRU slots: as many keys of
     /// the class whose pool offset is [`NO_HOST_COPY`] (GitHub #329 item 12).
     pub pinned: [u32; KClass::COUNT],
+    /// Rebalancing across the class pools; [`RebalanceDesc::OFF`] is the
+    /// fixed split.
+    pub rebalance: RebalanceDesc,
+}
+
+/// 1:1 with `struct ignis_residency_rebalance`: the policy model's
+/// [`Rebalance`] and each class's most LRU slots. All 0 is the fixed split.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RebalanceDesc {
+    pub period_rounds: u32,
+    pub ratio_permille: u32,
+    pub extent_bytes: u64,
+    pub min_slots: u32,
+    /// Per class, its projections less its pinned ones. A class's capacity
+    /// may pass it (spare slots it never fills): it then receives no extent.
+    pub max_slots: [u32; KClass::COUNT],
+    pub min_gain_permille: u32,
+}
+
+impl RebalanceDesc {
+    /// The fixed split: no extent, no check, no launch.
+    pub const OFF: Self = Self { period_rounds: 0, ratio_permille: 0, extent_bytes: 0, min_slots: 0, max_slots: [0; KClass::COUNT], min_gain_permille: 0 };
+
+    /// The descriptor of `settings` (none: [`Self::OFF`]) over `catalog`,
+    /// whose classes hold `pinned` pinned slots: the policy model's
+    /// `set_rebalance` after its `pin`.
+    pub fn new(settings: Option<Rebalance>, catalog: &ExpertCatalog, pinned: [u32; KClass::COUNT]) -> Self {
+        let Some(r) = settings else { return Self::OFF };
+        Self {
+            period_rounds: r.period_rounds,
+            ratio_permille: r.ratio_permille,
+            extent_bytes: r.extent_bytes,
+            min_slots: r.min_slots,
+            max_slots: max_lru_slots(catalog, pinned),
+            min_gain_permille: r.min_gain_permille,
+        }
+    }
 }
 
 /// 1:1 with `struct ignis_residency_plan`: the device bytes a residency
@@ -162,6 +200,7 @@ mod ffi {
         pub fn ignis_residency_join(r: *mut RawResidency, stream: *mut c_void) -> i32;
         pub fn ignis_residency_read_counters(r: *mut RawResidency, out: *mut RawCounters) -> i32;
         pub fn ignis_residency_read_occupancy(r: *mut RawResidency, out: *mut u32) -> i32;
+        pub fn ignis_residency_read_capacity(r: *mut RawResidency, out: *mut u32, transfers: *mut u64) -> i32;
         pub fn ignis_residency_set_mirror(r: *mut RawResidency, host: *mut c_void) -> i32;
         pub fn ignis_residency_last_report(
             r: *mut RawResidency,
@@ -261,9 +300,9 @@ pub struct DeviceResidency {
     mirror: Option<Arc<ResidencyMirror>>,
 }
 
-// The mirror is `struct ignis_residency_mirror`: the counters, then the
-// slots in use.
-const _: () = assert!(MIRROR_BYTES == std::mem::size_of::<RawCounters>() + KClass::COUNT * 4);
+// The mirror is `struct ignis_residency_mirror`: the counters, the slots in
+// use, the LRU slots per class and the extents moved.
+const _: () = assert!(MIRROR_BYTES == std::mem::size_of::<RawCounters>() + 2 * KClass::COUNT * 4 + 8);
 
 // The handle is used from one thread at a time; the leaf has no thread
 // affinity beyond the CUDA context.
@@ -464,6 +503,15 @@ impl DeviceResidency {
         let mut out = [0u32; KClass::COUNT];
         check(unsafe { ffi::ignis_residency_read_occupancy(self.raw.as_ptr(), out.as_mut_ptr()) })?;
         Ok(out)
+    }
+
+    /// LRU slots per class now (the policy model's `capacity`) and the
+    /// extents rebalancing moved; waits for the device.
+    pub fn capacity(&self) -> Result<([u32; KClass::COUNT], u64), String> {
+        let mut out = [0u32; KClass::COUNT];
+        let mut transfers = 0u64;
+        check(unsafe { ffi::ignis_residency_read_capacity(self.raw.as_ptr(), out.as_mut_ptr(), &mut transfers) })?;
+        Ok((out, transfers))
     }
 
     /// The outcome of the last step of `layer`, every list sorted into key

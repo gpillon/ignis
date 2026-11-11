@@ -25,10 +25,11 @@ The metrics listener (on by default, keyless, on loopback) serves these in the P
 | `ignis_expert_bytes_moved_total` | counter | Bytes of expert projections copied host-to-device, misses and prefetches, by phase. | on a Flash-Next load |
 | `ignis_expert_cache_hits_total` | counter | Selected expert projections already resident in the VRAM expert cache, or staged for their layer, by K class and phase. | on a Flash-Next load |
 | `ignis_expert_cache_misses_total` | counter | Selected expert projections copied in from the pinned host pool by their own step, by K class and phase. | on a Flash-Next load |
-| `ignis_expert_cache_slots` | gauge | VRAM expert cache LRU slots per K class: capacity reserved at load, and in use. A pinned hot set's slots are not among them (the load's ignis.runtime.flash_next_pinned_experts event names them). | on a Flash-Next load |
+| `ignis_expert_cache_slots` | gauge | VRAM expert cache LRU slots per K class: capacity (the split made at load, which rebalancing moves between classes as the traffic does), and in use. A pinned hot set's slots are not among them (the load's ignis.runtime.flash_next_pinned_experts event names them). | on a Flash-Next load |
+| `ignis_expert_cache_transfers_total` | counter | Extents of the VRAM expert cache rebalancing moved from one K class's pool (the donor) to another's (the recipient), at most one a check; 0 while the cache keeps the split made at load. | on a Flash-Next load |
 | `ignis_expert_prefetches_issued_total` | counter | Expert projections copied ahead for the next layer by the router lookahead. | on a Flash-Next load |
 | `ignis_expert_prefetches_used_total` | counter | Prefetched expert projections at their first use, whenever it comes. | on a Flash-Next load |
-| `ignis_expert_residency_stall_seconds_total` | counter | Device time the expert kernels waited on their step's demand copies (the misses), by phase; a step with no miss adds nothing. | on a Flash-Next load |
+| `ignis_expert_residency_stall_seconds_total` | counter | Device time the expert kernels waited on their step's demand copies (the misses) and, while rebalancing, on a decode round's relocation copy (the experts an extent held when it moved), by phase; a step with neither adds nothing. | on a Flash-Next load |
 | `ignis_generated_tokens_total` | counter | Generated tokens on completed requests. | always |
 | `ignis_image_images_total` | counter | Images the image jobs made. | on a server that has seen an image job |
 | `ignis_image_job_duration_seconds` | histogram | Image job duration from its turn to its last image, completed jobs only. | on a server that has seen an image job |

@@ -24,6 +24,14 @@
 // ignis_residency_step_prefetch_ranked. The split step's outcomes are the whole step's.
 // Every mode then checks that a whole step at the last layer ignores its lookahead, as the policy
 // does, out-of-range ids included, and that a prefill width of 0 is no lookahead.
+// `rebalance` replays fixtures/residency/trace_rebalance_v1.txt instead (version 4, the same
+// writer): the class pools rebalancing as the model's do, so the step's outcomes include each
+// round's rebalance (its floor among them), and after every step the LRU slots per class equal
+// the model's. A slot then lies in an extent that may have been another class's, so the slot
+// table is held to lying inside the pools, to entries that never overlap, and to every live entry
+// holding its own record's bytes -- the projections a moving extent held were copied to the
+// donor's other slots. That relocation copy is timed into the decode stall: a step that moved an
+// extent may add to it with no miss.
 // Same no-SKIP_RETURN_CODE rule as every GPU test here (ADR 0006).
 
 #include "ignis_residency.h"
@@ -44,6 +52,9 @@
 
 #ifndef IGNIS_RESIDENCY_FIXTURE_PATH
 #error "IGNIS_RESIDENCY_FIXTURE_PATH must name kernel/tests/fixtures/residency/trace_v1.txt"
+#endif
+#ifndef IGNIS_RESIDENCY_REBALANCE_FIXTURE_PATH
+#error "IGNIS_RESIDENCY_REBALANCE_FIXTURE_PATH must name kernel/tests/fixtures/residency/trace_rebalance_v1.txt"
 #endif
 
 namespace {
@@ -80,6 +91,7 @@ struct Expect {
   uint32_t status = 0;
   std::vector<uint32_t> list[IGNIS_RESIDENCY_LISTS];  // key | staging bit
   uint64_t bytes = 0;
+  uint32_t capacity[8] = {};  // version 4: the LRU slots per class after the step
 };
 
 struct Step {
@@ -93,6 +105,8 @@ struct Fixture {
   uint64_t record_bytes[8] = {};
   uint32_t capacity[8] = {};
   uint64_t budget_one_row = 0, budget_per_row = 0;
+  bool rebalancing = false;  // version 4
+  ignis_residency_rebalance rebalance{};
   std::vector<uint8_t> k2;
   std::vector<uint32_t> warm;
   std::vector<Step> steps;
@@ -117,10 +131,11 @@ Fixture load(const char *path) {
   int version = 0;
   expect_word(in, "ignis-residency-fixture");
   in >> version;
-  if (version != 3) {
-    std::fprintf(stderr, "fixture: version %d, this test reads 3\n", version);
+  if (version != 3 && version != 4) {
+    std::fprintf(stderr, "fixture: version %d, this test reads 3 and 4\n", version);
     std::exit(1);
   }
+  f.rebalancing = version == 4;
   expect_word(in, "layers");
   in >> f.layers;
   expect_word(in, "experts");
@@ -139,6 +154,14 @@ Fixture load(const char *path) {
   in >> f.budget_one_row;
   expect_word(in, "budget_per_row");
   in >> f.budget_per_row;
+  if (f.rebalancing) {
+    expect_word(in, "rebalance");
+    in >> f.rebalance.period_rounds >> f.rebalance.extent_bytes >> f.rebalance.ratio_permille >> f.rebalance.min_slots;
+    expect_word(in, "min_gain");
+    in >> f.rebalance.min_gain_permille;
+    expect_word(in, "max_slots");
+    for (auto &m : f.rebalance.max_slots) in >> m;
+  }
   expect_word(in, "k2");
   f.k2.resize(static_cast<size_t>(f.layers) * f.experts * 2);
   for (auto &k : f.k2) {
@@ -181,6 +204,10 @@ Fixture load(const char *path) {
       }
       expect_word(in, "bytes");
       in >> s.expect.bytes;
+    }
+    if (f.rebalancing) {
+      expect_word(in, "capacity");
+      for (auto &c : s.expect.capacity) in >> c;
     }
     f.steps.push_back(std::move(s));
   }
@@ -238,12 +265,17 @@ void upload(void *dst, const void *src, size_t bytes, cudaStream_t stream) {
 }  // namespace
 
 int main(int argc, char **argv) {
-  bool graph_mode = false, split_mode = false;
+  bool graph_mode = false, split_mode = false, rebalance_mode = false;
   for (int i = 1; i < argc; ++i) {
     graph_mode = graph_mode || std::string(argv[i]) == "graph";
     split_mode = split_mode || std::string(argv[i]) == "split";
+    rebalance_mode = rebalance_mode || std::string(argv[i]) == "rebalance";
   }
-  const Fixture f = load(IGNIS_RESIDENCY_FIXTURE_PATH);
+  const Fixture f = load(rebalance_mode ? IGNIS_RESIDENCY_REBALANCE_FIXTURE_PATH : IGNIS_RESIDENCY_FIXTURE_PATH);
+  if (f.rebalancing != rebalance_mode) {
+    std::fprintf(stderr, "fixture: version %d for %s mode\n", f.rebalancing ? 4 : 3, rebalance_mode ? "rebalance" : "the fixed split's");
+    return 1;
+  }
   const uint32_t nk = f.experts * 2;
   const uint64_t keys = static_cast<uint64_t>(f.layers) * nk;
 
@@ -280,6 +312,7 @@ int main(int argc, char **argv) {
   desc.host_pool_bytes = pool_bytes;
   desc.copy_blocks = 8;
   desc.report = 1;
+  if (f.rebalancing) desc.rebalance = f.rebalance;
   ignis_residency_plan plan{};
   RES_OK(ignis_residency_plan_bytes(&desc, &plan));
   std::printf("residency: %u layers x %u experts, %u steps, plan %llu B (pools %llu, staging %llu, tables %llu)%s%s\n",
@@ -317,6 +350,16 @@ int main(int argc, char **argv) {
                                                    std::to_string(mirror->in_use[c]) + " slots in use, the device " +
                                                    std::to_string(occupancy[c]));
     }
+    uint32_t slots[IGNIS_RESIDENCY_CLASSES];
+    uint64_t moved = 0;
+    RES_OK(ignis_residency_read_capacity(r, slots, &moved));
+    for (uint32_t c = 0; c < IGNIS_RESIDENCY_CLASSES; ++c) {
+      check(mirror->capacity[c] == slots[c], at + ": mirror class " + std::to_string(c) + " reads " +
+                                                  std::to_string(mirror->capacity[c]) + " LRU slots, the device " +
+                                                  std::to_string(slots[c]));
+    }
+    check(mirror->transfers == moved, at + ": mirror reads " + std::to_string(mirror->transfers) +
+                                          " extents moved, the device " + std::to_string(moved));
   };
   check_mirror("the mirror after the warm start");
   ignis_residency_layout layout{};
@@ -342,6 +385,7 @@ int main(int argc, char **argv) {
   uint64_t total_bytes = 0, total_prefetch_hits = 0, total_prefetches = 0;
   uint64_t want_hits[8][2] = {}, want_misses[8][2] = {};
   uint32_t graph_rounds = 0;
+  uint64_t transfers_seen = 0;  // rebalance mode: the extents moved, at the last readout
 
   // The stall: what steps `from`..`to` (one phase) added to stall_nanos, against their misses. A
   // copying step must add something only where %globaltimer ticks finer than its copy (the 5090
@@ -360,6 +404,12 @@ int main(int argc, char **argv) {
     const uint32_t phase = f.steps[from].phase;
     bool copied = false;
     for (size_t i = from; i < to; ++i) copied = copied || (f.steps[i].expect.status == 0 && !f.steps[i].expect.list[2].empty());
+    // Rebalancing: a decode round's relocation copy is timed into the same stall, so a step that
+    // moved an extent (the LRU slots per class change at it, refused or not) may add some too.
+    if (f.rebalancing) {
+      const uint32_t *was = from == 0 ? f.capacity : f.steps[from - 1].expect.capacity;
+      copied = copied || std::memcmp(was, f.steps[to - 1].expect.capacity, sizeof(f.capacity)) != 0;
+    }
     const uint64_t added = after[phase] - before[phase];
     check(after[1 - phase] == before[1 - phase], at + ": the stall of the other phase moved");
     if (copied) {
@@ -381,6 +431,18 @@ int main(int argc, char **argv) {
     RES_OK(ignis_residency_last_report(r, s.layer, &head, entries.data(), capacity));
     check(head.status == s.expect.status,
           at + ": status " + std::to_string(head.status) + ", the model " + std::to_string(s.expect.status));
+    if (f.rebalancing) {
+      // Only a decode step of layer 0 moves an extent: after a captured round the slots are the
+      // round's, which every step of it expects.
+      uint32_t slots[IGNIS_RESIDENCY_CLASSES];
+      uint64_t moved = 0;
+      RES_OK(ignis_residency_read_capacity(r, slots, &moved));
+      for (uint32_t c = 0; c < IGNIS_RESIDENCY_CLASSES; ++c) {
+        check(slots[c] == s.expect.capacity[c], at + ": class " + std::to_string(c) + " has " + std::to_string(slots[c]) +
+                                                    " LRU slots, the model " + std::to_string(s.expect.capacity[c]));
+      }
+      transfers_seen = moved;
+    }
     if (head.status != 0 || s.expect.status != 0) return;
     static const char *kNames[IGNIS_RESIDENCY_LISTS] = {"hits", "prefetch hits", "misses",
                                                          "evictions", "prefetches", "dropped"};
@@ -413,6 +475,7 @@ int main(int argc, char **argv) {
     CUDA_OK(cudaMemcpy(table.data(), ignis_residency_slot_table(r, 0), keys * sizeof(ignis_moe_slot),
                        cudaMemcpyDeviceToHost));
     std::set<const void *> used;
+    std::map<const uint8_t *, uint64_t> spans;  // rebalance mode: every pool entry's bytes
     uint32_t in_pools[IGNIS_RESIDENCY_CLASSES] = {};
     for (uint32_t key = 0; key < keys; ++key) {
       const ignis_moe_slot &e = table[key];
@@ -425,8 +488,17 @@ int main(int argc, char **argv) {
       const auto *p = static_cast<const uint8_t *>(e.record);
       const auto *pool = static_cast<const uint8_t *>(layout.pool[c]);
       const auto *ring = static_cast<const uint8_t *>(layout.ring);
-      const bool in_pool = pool != nullptr && p >= pool && p < pool + layout.pool_bytes[c] &&
-                           (p - pool) % f.record_bytes[c] == 0;
+      bool in_pool = pool != nullptr && p >= pool && p < pool + layout.pool_bytes[c] &&
+                     (p - pool) % f.record_bytes[c] == 0;
+      if (f.rebalancing) {
+        // An extent another class cut: inside some pool, whole, never overlapping another entry.
+        in_pool = false;
+        for (uint32_t o = 0; o < IGNIS_RESIDENCY_CLASSES && !in_pool; ++o) {
+          const auto *base = static_cast<const uint8_t *>(layout.pool[o]);
+          in_pool = base != nullptr && p >= base && p + f.record_bytes[c] <= base + layout.pool_bytes[o];
+        }
+        if (in_pool) spans[p] = f.record_bytes[c];
+      }
       const bool in_ring = ring != nullptr && p >= ring && p + f.record_bytes[c] <= ring + layout.ring_bytes;
       check(in_pool || in_ring, at + ": key " + std::to_string(key) + " points outside its class pool and the ring");
       if (in_pool) ++in_pools[c];
@@ -436,6 +508,11 @@ int main(int argc, char **argv) {
       CUDA_OK(cudaMemcpy(record.data(), e.record, b, cudaMemcpyDeviceToHost));
       check(std::memcmp(record.data(), host + offsets[key], b) == 0,
             at + ": key " + std::to_string(key) + " does not hold its record");
+    }
+    const uint8_t *end = nullptr;
+    for (const auto &[start, bytes] : spans) {
+      check(end == nullptr || start >= end, at + ": two entries overlap in the pools");
+      end = start + bytes;
     }
     // The occupancy readout counts what the slot table holds in the pools.
     uint32_t occupancy[IGNIS_RESIDENCY_CLASSES];
@@ -664,6 +741,10 @@ int main(int argc, char **argv) {
     }
   }
   if (graph_mode) check(graph_rounds > 2, "graph mode replayed too few captured rounds");
+  if (f.rebalancing) {
+    std::printf("rebalance: %llu extents moved\n", static_cast<unsigned long long>(transfers_seen));
+    check(transfers_seen > 10, "the rebalancing trace moves extents");
+  }
   check(counters.stall_nanos[0] == stall_seen[0] && counters.stall_nanos[1] == stall_seen[1],
         "counters: the stall is what the steps added");
   check(stall_steps[0] > 0 && stall_steps[1] > 0, "the trace copies misses in both phases");

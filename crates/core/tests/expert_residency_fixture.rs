@@ -38,13 +38,32 @@
 //! ```
 //! A key is `(layer * experts + expert) * 2 + projection` (gate/up 0, down 1):
 //! the canonical order. Every list is in key order.
+//!
+//! A second fixture, `trace_rebalance_v1.txt` (version 4), runs another trace
+//! of the same shape with the class pools rebalancing
+//! (`ResidencyModel::set_rebalance`): after the budget line,
+//! ```text
+//! rebalance <period_rounds> <extent_bytes> <ratio_permille> <min_slots> min_gain <min_gain_permille> max_slots <8 values>
+//! ```
+//! and after every step's expectation, refused or not,
+//! ```text
+//! capacity <8 values: the LRU slots per class after the step>
+//! ```
 
 use std::fmt::Write as _;
 
 use ignis_core::residency::{
     Admission, ExpertCatalog, KBits, KClass, LayerStep, PolicyConfig, PrefetchBudget, Projection,
-    ProjectionId, ResidencyModel, StepError,
+    ProjectionId, Rebalance, ResidencyModel, StepError,
 };
+
+/// The rebalancing fixture's settings: extents of 16 KiB (four 4 KiB slots,
+/// two of 8 KiB, one of 12 or 16 KiB, re-cut with waste as they move), a
+/// check every second round, any cost above the donor's, a floor of 0.3 of
+/// an extent's bytes (one ghost hit of a 4 KiB slot does not reach it, two
+/// do, as does one of 8 KiB), 8 slots kept.
+const REBALANCE: Rebalance =
+    Rebalance { period_rounds: 2, extent_bytes: 16_384, ratio_permille: 1000, min_gain_permille: 300, min_slots: 8 };
 
 const LAYERS: u16 = 4;
 const EXPERTS: u16 = 64;
@@ -195,7 +214,13 @@ fn admitted(out: &mut String, name: &str, entries: &[(ProjectionId, Admission)])
 }
 
 fn fixture_text() -> String {
-    let mut rng = Rng(301);
+    fixture_text_with(None)
+}
+
+/// The version 3 fixture; with `rebalance`, the version 4 one, whose trace
+/// (another seed's) runs with the class pools rebalancing.
+fn fixture_text_with(rebalance: Option<Rebalance>) -> String {
+    let mut rng = Rng(if rebalance.is_some() { 303 } else { 301 });
     let catalog = catalog(&mut rng);
     let mut model = ResidencyModel::new(
         catalog.clone(),
@@ -206,6 +231,9 @@ fn fixture_text() -> String {
             prefetch_budget: Some(BUDGET),
         },
     );
+    if let Some(r) = rebalance {
+        model.set_rebalance(r).expect("the fixture's settings");
+    }
     // A warm start from a made-up calibration ranking: the low experts of
     // every layer, hottest first.
     let warm: Vec<ProjectionId> = (0..12u16)
@@ -216,7 +244,7 @@ fn fixture_text() -> String {
     let steps = trace(&mut rng, 40);
 
     let mut out = String::new();
-    let _ = writeln!(out, "ignis-residency-fixture 3");
+    let _ = writeln!(out, "ignis-residency-fixture {}", if rebalance.is_some() { 4 } else { 3 });
     let _ = writeln!(out, "layers {LAYERS} experts {EXPERTS} top_k {TOP_K}");
     let line = |name: &str, values: Vec<String>| format!("{name} {}\n", values.join(" "));
     out.push_str(&line("record_bytes", RECORD_BYTES.iter().map(u64::to_string).collect()));
@@ -226,6 +254,25 @@ fn fixture_text() -> String {
         "width {WIDTH} prefill_width {PREFILL_WIDTH} budget_one_row {} budget_per_row {}",
         BUDGET.one_row_bytes, BUDGET.per_row_bytes
     );
+    if let Some(r) = rebalance {
+        let max_slots = catalog.class_counts().map(|n| n.to_string());
+        let _ = writeln!(
+            out,
+            "rebalance {} {} {} {} min_gain {} max_slots {}",
+            r.period_rounds,
+            r.extent_bytes,
+            r.ratio_permille,
+            r.min_slots,
+            r.min_gain_permille,
+            max_slots.join(" ")
+        );
+    }
+    // The same trace without the floor, which must move more extents: the
+    // floor held some move back, so the device is held to it too.
+    let mut unfloored = model.clone();
+    if let Some(r) = rebalance {
+        unfloored.set_rebalance(Rebalance { min_gain_permille: 0, ..r }).expect("the fixture's settings");
+    }
     let mut k2 = Vec::new();
     for layer in 0..LAYERS {
         for expert in 0..EXPERTS {
@@ -304,6 +351,22 @@ fn fixture_text() -> String {
             }
             Err(e) => panic!("{e}"),
         }
+        if rebalance.is_some() {
+            out.push_str(&line("capacity", model.capacity().iter().map(u32::to_string).collect()));
+            let _ = unfloored.step(&step.lookahead(&lanes));
+        }
+    }
+    if rebalance.is_some() {
+        // The device must move extents, relocate what they held and cut them
+        // again: many moves, between several pairs of classes.
+        assert!(model.transfers() > 10, "{} extents moved", model.transfers());
+        assert!(
+            unfloored.transfers() > model.transfers(),
+            "the floor held no move back: {} moves without it, {} with it",
+            unfloored.transfers(),
+            model.transfers()
+        );
+        return out;
     }
     assert!(refused > 0, "the trace must exercise a refused step");
     // The device must take the budget from a step's rows: rounds of several
@@ -317,15 +380,19 @@ fn fixture_path() -> std::path::PathBuf {
         .join("../../kernel/tests/fixtures/residency/trace_v1.txt")
 }
 
-#[test]
-fn the_committed_gpu_fixture_is_what_the_policy_model_produces() {
-    let text = fixture_text();
-    let path = fixture_path();
+fn rebalance_fixture_path() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../kernel/tests/fixtures/residency/trace_rebalance_v1.txt")
+}
+
+/// The committed fixture at `path` is `text`, what the policy model produces
+/// now; `IGNIS_WRITE_RESIDENCY_FIXTURE=1` writes it there first.
+fn assert_committed(path: &std::path::Path, text: &str) {
     if std::env::var_os("IGNIS_WRITE_RESIDENCY_FIXTURE").is_some() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, &text).unwrap();
+        std::fs::write(path, text).unwrap();
     }
-    let committed = std::fs::read_to_string(&path)
+    let committed = std::fs::read_to_string(path)
         .unwrap_or_else(|e| panic!("{}: {e} (write it with IGNIS_WRITE_RESIDENCY_FIXTURE=1)", path.display()));
     assert!(
         committed == text,
@@ -333,6 +400,21 @@ fn the_committed_gpu_fixture_is_what_the_policy_model_produces() {
          rewrite it with IGNIS_WRITE_RESIDENCY_FIXTURE=1",
         path.display()
     );
+}
+
+/// The rebalancing fixture, regenerated and compared as the first one is.
+#[test]
+fn the_committed_rebalancing_fixture_is_what_the_policy_model_produces() {
+    let text = fixture_text_with(Some(REBALANCE));
+    assert_committed(&rebalance_fixture_path(), &text);
+    // It moves capacity: the LRU slots per class differ from the load's somewhere.
+    let initial = format!("capacity {}", CAPACITY.map(|c| c.to_string()).join(" "));
+    assert!(text.lines().filter(|l| l.starts_with("capacity ")).any(|l| l != initial));
+}
+
+#[test]
+fn the_committed_gpu_fixture_is_what_the_policy_model_produces() {
+    assert_committed(&fixture_path(), &fixture_text());
 }
 
 #[test]

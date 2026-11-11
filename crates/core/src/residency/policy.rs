@@ -72,6 +72,51 @@
 //! of every selection and, after the cut to the lookahead width, out of
 //! every lookahead ranking. Not the pin a step puts on what it stamped, which
 //! lasts until the step ends.
+//!
+//! **Rebalancing** ([`ResidencyModel::set_rebalance`], off unless set): the
+//! pools' split follows the decode traffic across classes at run time. The
+//! split the plan makes at load is one LRU over calibration traffic; a text
+//! whose routing leans on one class (a JSON array on the K = 2 experts)
+//! misses there while other pools idle. Each class's LRU slots are cut into
+//! **extents** of about `extent_bytes` (whole slots of the class), and an
+//! extent moves toward the class whose demand misses it would save the most
+//! bytes of, the marginal miss cost per byte:
+//!
+//! - every projection a decode step evicts (or a rebalance does) becomes
+//!   its class's **ghost**, stamped with the class's eviction count, until it
+//!   is admitted again (to a slot or the staging ring); a decode step's
+//!   demand miss on a ghost evicted fewer than an extent's slots of its
+//!   class ago (the **window**) is a **ghost hit**: a miss one more extent
+//!   would have saved. A class's **cost** is its ghost hits since the last
+//!   check times its slot bytes;
+//! - every `period_rounds`-th decode round (a decode step of layer 0 whose
+//!   experts are in the catalog, counted before it classifies, whatever it
+//!   then does) is a check, which clears the ghost hits and moves at most
+//!   one extent: to the **recipient**, the class of the largest cost among
+//!   those of a cost above 0 that hold fewer slots than they have projections
+//!   outside the pinned hot set; from the **donor**, the class of the
+//!   smallest cost among the others that can give an extent and keep
+//!   `min_slots` (ties to the lower class, both ways); of the donor's
+//!   extents, the one giving the recipient the most slots, then the one of
+//!   fewest slots, then of fewest bytes. It moves only when the recipient's
+//!   cost is above the donor's and at least `ratio_permille` / 1000 times it,
+//!   and at least `min_gain_permille` / 1000 of the extent's bytes (the
+//!   **floor**: without it one ghost hit against an idle donor moves an
+//!   extent). A class may start with more slots than it has projections outside the
+//!   pinned hot set (pools set larger than that, whose spare slots never
+//!   fill): it is never the recipient while it holds at least that many, and
+//!   it gives like any other class;
+//! - the donor's capacity drops by the extent's slots and its oldest
+//!   projections, by `(stamp, key)`, are evicted until it fits (into the
+//!   step's `evictions`); the recipient gains `extent bytes / slot bytes`
+//!   free slots, no more than it has projections to hold. The pools' bytes
+//!   never change: the extent is the same memory under another class.
+//!
+//! The ghost hits count demand misses alone, by their bytes: a K = 2 gate/up
+//! miss the lookahead would have prefetched anyway costs nothing on the
+//! critical path, so an LRU-age rule, which counts it, moved too many slots
+//! there (`expert_residency_rebalance.rs`). Off, every pool keeps the plan's
+//! slots for the life of the model, as before rebalancing existed.
 
 use std::collections::BTreeSet;
 
@@ -160,6 +205,112 @@ impl PrefetchBudget {
     }
 }
 
+/// Run-time rebalancing of the class pools (see the module documentation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rebalance {
+    /// Decode rounds from one check to the next (at least 1).
+    pub period_rounds: u32,
+    /// The bytes an extent is cut to at most: as many whole slots of its
+    /// class as fit (at least one). Also the ghost window: an extent's slots.
+    pub extent_bytes: u64,
+    /// How much the recipient's cost must reach of the donor's, in
+    /// thousandths (at least 1000).
+    pub ratio_permille: u32,
+    /// How much the recipient's cost must reach of the moving extent's
+    /// bytes, in thousandths: the floor (0, none).
+    pub min_gain_permille: u32,
+    /// The LRU slots every class keeps: one decode step's selection and
+    /// lookahead ([`min_slots_per_class`](super::plan::min_slots_per_class)).
+    pub min_slots: u32,
+}
+
+impl Rebalance {
+    /// Why these settings cannot run, if they cannot.
+    pub fn check(&self) -> Result<(), String> {
+        if self.period_rounds == 0 {
+            return Err("a rebalance period of 0 rounds".to_owned());
+        }
+        if self.extent_bytes == 0 {
+            return Err("an extent of 0 bytes".to_owned());
+        }
+        if self.ratio_permille < 1000 {
+            return Err(format!(
+                "a cost ratio of {} permille, below 1000: two classes would trade the same extent back and forth",
+                self.ratio_permille
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// How a load asks its expert cache to rebalance (`vram.expert_rebalance_*`):
+/// [`Rebalance`] but for the class minimum, which is the load's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpertRebalance {
+    pub period_rounds: u32,
+    pub extent_bytes: u64,
+    pub ratio_permille: u32,
+    pub min_gain_permille: u32,
+}
+
+impl ExpertRebalance {
+    /// The policy model's settings, every class keeping `min_slots`.
+    pub fn keeping(self, min_slots: u32) -> Rebalance {
+        Rebalance {
+            period_rounds: self.period_rounds,
+            extent_bytes: self.extent_bytes,
+            ratio_permille: self.ratio_permille,
+            min_gain_permille: self.min_gain_permille,
+            min_slots,
+        }
+    }
+}
+
+/// One extent a rebalance moved from one class's pool to another's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Transfer {
+    pub from: KClass,
+    pub to: KClass,
+    /// The extent's bytes, which both classes' pools count while they hold it.
+    pub bytes: u64,
+    /// The slots `from` gave up.
+    pub from_slots: u32,
+    /// The slots `to` gained: the extent's bytes in its slots, capped at the
+    /// projections it has no slot for yet.
+    pub to_slots: u32,
+}
+
+/// An extent of a class's LRU slots: its bytes and the slots its class cut
+/// it into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Extent {
+    bytes: u64,
+    slots: u32,
+}
+
+/// The state rebalancing keeps beside the pools.
+#[derive(Debug, Clone)]
+struct Rebalancing {
+    settings: Rebalance,
+    /// Per class, its extents (order does not matter: the pick is by size).
+    extents: [Vec<Extent>; KClass::COUNT],
+    /// The most LRU slots a class can use: its projections less its pinned
+    /// ones. A class may start above it; it then gives and never receives.
+    max_slots: [u32; KClass::COUNT],
+    /// Decode rounds so far (decode steps of layer 0).
+    rounds: u64,
+    transfers: u64,
+    /// Per key (indexed as `resident`), the class's eviction count when it
+    /// was last evicted, until it is admitted again.
+    ghost: Vec<Option<u16>>,
+    /// Evictions per class, wrapping.
+    evict_count: [u16; KClass::COUNT],
+    /// Per class, the ghost window: an extent's slots of the class.
+    window: [u32; KClass::COUNT],
+    /// Per class, decode demand misses on a projection evicted within its window, since the last check.
+    ghost_hits: [u64; KClass::COUNT],
+}
+
 /// One layer step of a routing trace.
 #[derive(Debug, Clone, Copy)]
 pub struct LayerStep<'a> {
@@ -215,6 +366,9 @@ pub struct StepOutcome {
     pub prefetch_dropped: Vec<ProjectionId>,
     /// Bytes this step copied host-to-device: its misses and prefetches.
     pub bytes_moved: u64,
+    /// The extent the round's rebalance moved before the step classified,
+    /// if it moved one; the projections it evicted are in `evictions`.
+    pub transfer: Option<Transfer>,
 }
 
 /// A step the model refuses, before changing anything.
@@ -297,6 +451,9 @@ impl Resident {
 pub struct ResidencyModel {
     catalog: ExpertCatalog,
     config: PolicyConfig,
+    /// LRU slots per class now: the config's, unless a rebalance moved some.
+    capacity: [u32; KClass::COUNT],
+    rebalancing: Option<Rebalancing>,
     clock: u64,
     resident: Resident,
     /// Per class, its resident projections by `(stamp, key)`: the first
@@ -319,6 +476,8 @@ impl ResidencyModel {
             pinned_counts: [0; KClass::COUNT],
             resident,
             catalog,
+            capacity: config.capacity,
+            rebalancing: None,
             config,
             clock: 0,
             lru: Default::default(),
@@ -333,6 +492,60 @@ impl ResidencyModel {
 
     pub fn config(&self) -> &PolicyConfig {
         &self.config
+    }
+
+    /// LRU slots per class now, indexed like [`KClass::ALL`]: the config's
+    /// capacity until a rebalance moves an extent.
+    pub fn capacity(&self) -> [u32; KClass::COUNT] {
+        self.capacity
+    }
+
+    /// The rebalancing settings, if any.
+    pub fn rebalance(&self) -> Option<Rebalance> {
+        self.rebalancing.as_ref().map(|r| r.settings)
+    }
+
+    /// The extents rebalancing has moved so far.
+    pub fn transfers(&self) -> u64 {
+        self.rebalancing.as_ref().map_or(0, |r| r.transfers)
+    }
+
+    /// Turn rebalancing on (see the module documentation): each class's LRU
+    /// slots are cut into extents of as many whole slots as fit in
+    /// `extent_bytes` (at least one), the last one shorter when they do not
+    /// divide its slots. Meant for a model before its first step, after
+    /// [`ResidencyModel::pin`]; refused when the settings cannot run, never
+    /// for the pools: a class whose capacity passes its projections outside
+    /// the pinned hot set gives extents and receives none while it does (the
+    /// leaf takes the same descriptor, `kernel/src/residency.cu`'s
+    /// `lru_slots`).
+    pub fn set_rebalance(&mut self, settings: Rebalance) -> Result<(), String> {
+        settings.check()?;
+        let extents = std::array::from_fn(|c| {
+            let slot = self.catalog.slot_bytes(KClass::ALL[c]);
+            initial_extents(self.capacity[c], slot, settings.extent_bytes)
+        });
+        self.rebalancing = Some(Rebalancing {
+            settings,
+            extents,
+            max_slots: max_lru_slots(&self.catalog, self.pinned_counts),
+            rounds: 0,
+            transfers: 0,
+            ghost: vec![None; self.resident.entries.len()],
+            evict_count: [0; KClass::COUNT],
+            window: std::array::from_fn(|c| slots_per_extent(settings.extent_bytes, self.catalog.slot_bytes(KClass::ALL[c]))),
+            ghost_hits: [0; KClass::COUNT],
+        });
+        Ok(())
+    }
+
+    /// A projection evicted from its class, whose eviction count is now
+    /// `count`: its ghost entry.
+    fn mark_ghost(&mut self, id: ProjectionId, count: u16) {
+        let at = self.resident.at(&id);
+        if let Some(r) = self.rebalancing.as_mut() {
+            r.ghost[at] = Some(count);
+        }
     }
 
     /// Resident projections per class, indexed like [`KClass::ALL`].
@@ -400,7 +613,7 @@ impl ResidencyModel {
     pub fn warm_start(&mut self, hottest_first: &[ProjectionId]) -> usize {
         let mut admitted = Vec::new();
         let mut room: [u32; KClass::COUNT] =
-            std::array::from_fn(|i| self.config.capacity[i].saturating_sub(self.lru[i].len() as u32));
+            std::array::from_fn(|i| self.capacity[i].saturating_sub(self.lru[i].len() as u32));
         let mut seen = BTreeSet::new();
         for &id in hottest_first {
             if !self.catalog.contains(id) || self.resident.contains_key(&id) || self.pinned_at(&id) || !seen.insert(id) {
@@ -448,6 +661,15 @@ impl ResidencyModel {
             }
         }
 
+        // A decode round's rebalance, before the step classifies: it belongs
+        // to the round, so a step then refused for room keeps it.
+        let mut rebalanced = Vec::new();
+        let transfer = if step.phase == Phase::Decode && layer == 0 {
+            self.rebalance_round(&mut rebalanced)
+        } else {
+            None
+        };
+
         let selected = projections_of(layer, step.selected.iter().copied());
         let candidates = match next_layer {
             Some(next) => ranked_candidates(next, step.lookahead, width),
@@ -470,7 +692,7 @@ impl ResidencyModel {
         self.clock += 1;
         let now = self.clock;
         let phase = step.phase.index();
-        let mut out = StepOutcome::default();
+        let mut out = StepOutcome { evictions: rebalanced, transfer, ..StepOutcome::default() };
 
         for &id in &hits {
             let class = self.catalog.class_of(id).index();
@@ -496,6 +718,7 @@ impl ResidencyModel {
             let class = self.catalog.class_of(id).index();
             let admission = match step.phase {
                 Phase::Decode => {
+                    self.count_ghost(id, class);
                     let room = self.make_room(class, now, &mut out.evictions);
                     debug_assert!(room, "check_room promised a slot");
                     self.insert(id, now, false);
@@ -570,7 +793,7 @@ impl ResidencyModel {
         }
         for class in KClass::ALL {
             let i = class.index();
-            let usable = self.config.capacity[i].saturating_sub(held[i]);
+            let usable = self.capacity[i].saturating_sub(held[i]);
             if need[i] > usable {
                 return Err(StepError::NoEvictableSlot { class, layer });
             }
@@ -581,7 +804,7 @@ impl ResidencyModel {
     /// A free slot in `class`, evicting its victim if it has none. False
     /// when every resident projection of the class is pinned.
     fn make_room(&mut self, class: usize, now: u64, evictions: &mut Vec<ProjectionId>) -> bool {
-        if (self.lru[class].len() as u32) < self.config.capacity[class] {
+        if (self.lru[class].len() as u32) < self.capacity[class] {
             return true;
         }
         // Pinned entries carry `now`, the largest stamp, so they sit last.
@@ -590,20 +813,111 @@ impl ResidencyModel {
                 self.lru[class].remove(&(stamp, victim));
                 self.resident.remove(&victim);
                 evictions.push(victim);
+                // Only a decode step evicts: the victim is its class's ghost.
+                if let Some(r) = self.rebalancing.as_mut() {
+                    r.evict_count[class] = r.evict_count[class].wrapping_add(1);
+                    let count = r.evict_count[class];
+                    self.mark_ghost(victim, count);
+                }
                 true
             }
             _ => false,
         }
     }
 
+    /// A decode demand miss on a projection its class evicted within its
+    /// window: a hit one more extent would have given.
+    fn count_ghost(&mut self, id: ProjectionId, class: usize) {
+        let at = self.resident.at(&id);
+        if let Some(r) = self.rebalancing.as_mut() {
+            if let Some(evicted) = r.ghost[at] {
+                if u32::from(r.evict_count[class].wrapping_sub(evicted)) < r.window[class] {
+                    r.ghost_hits[class] += 1;
+                }
+            }
+        }
+    }
+
+    /// The round's rebalance (see the module documentation): counts the
+    /// round and, at a check, moves at most one extent, its evictions pushed
+    /// to `evictions`. Nothing without rebalancing.
+    fn rebalance_round(&mut self, evictions: &mut Vec<ProjectionId>) -> Option<Transfer> {
+        let r = self.rebalancing.as_mut()?;
+        r.rounds += 1;
+        if r.rounds % u64::from(r.settings.period_rounds) != 0 {
+            return None;
+        }
+        let ghosts = std::mem::take(&mut r.ghost_hits);
+        let settings = r.settings;
+        let cost: [u64; KClass::COUNT] =
+            std::array::from_fn(|c| ghosts[c].saturating_mul(self.catalog.slot_bytes(KClass::ALL[c])));
+        let r = self.rebalancing.as_ref()?;
+        let to = (0..KClass::COUNT)
+            .filter(|&c| cost[c] > 0 && self.capacity[c] < r.max_slots[c])
+            .max_by_key(|&c| (cost[c], std::cmp::Reverse(c)))?;
+        let to_slot = self.catalog.slot_bytes(KClass::ALL[to]);
+        let room = r.max_slots[to] - self.capacity[to];
+        let gives = |e: &Extent| ((e.bytes / to_slot).min(u64::from(room))) as u32;
+        // Each class that could give: its best extent for the recipient.
+        let (from, extent) = (0..KClass::COUNT)
+            .filter(|&c| c != to)
+            .filter_map(|c| {
+                let keep = self.capacity[c].saturating_sub(settings.min_slots);
+                r.extents[c]
+                    .iter()
+                    .filter(|e| e.slots <= keep && gives(e) > 0)
+                    .min_by_key(|e| (std::cmp::Reverse(gives(e)), e.slots, e.bytes))
+                    .map(|e| (c, *e))
+            })
+            .min_by_key(|&(c, _)| (cost[c], c))?;
+        let pays = cost[to] > cost[from]
+            && cost[to].saturating_mul(1000) >= cost[from].saturating_mul(u64::from(settings.ratio_permille))
+            && cost[to].saturating_mul(1000) >= extent.bytes.saturating_mul(u64::from(settings.min_gain_permille));
+        if !pays {
+            return None;
+        }
+        let to_slots = gives(&extent);
+        // The donor gives the extent up: its oldest projections go until the rest fit.
+        self.capacity[from] -= extent.slots;
+        let mut gone = Vec::new();
+        while self.lru[from].len() as u32 > self.capacity[from] {
+            let (stamp, victim) = *self.lru[from].first().expect("more entries than slots");
+            self.lru[from].remove(&(stamp, victim));
+            self.resident.remove(&victim);
+            evictions.push(victim);
+            gone.push(victim);
+        }
+        if let Some(r) = self.rebalancing.as_mut() {
+            r.evict_count[from] = r.evict_count[from].wrapping_add(gone.len() as u16);
+        }
+        let count = self.rebalancing.as_ref().map_or(0, |r| r.evict_count[from]);
+        for victim in gone {
+            self.mark_ghost(victim, count);
+        }
+        self.capacity[to] += to_slots;
+        let r = self.rebalancing.as_mut()?;
+        let at = r.extents[from].iter().position(|e| *e == extent).expect("the donor's extent");
+        r.extents[from].swap_remove(at);
+        r.extents[to].push(Extent { bytes: extent.bytes, slots: to_slots });
+        r.transfers += 1;
+        Some(Transfer {
+            from: KClass::ALL[from],
+            to: KClass::ALL[to],
+            bytes: extent.bytes,
+            from_slots: extent.slots,
+            to_slots,
+        })
+    }
+
     /// Prefill admission: a free slot, else the staging ring.
     fn admit_without_evicting(&mut self, id: ProjectionId, now: u64, prefetched: bool) -> Admission {
         let class = self.catalog.class_of(id).index();
-        if (self.lru[class].len() as u32) < self.config.capacity[class] {
+        if (self.lru[class].len() as u32) < self.capacity[class] {
             self.insert(id, now, prefetched);
             Admission::Slot
         } else {
             self.staged.insert(id);
+            self.clear_ghost(id);
             Admission::Staging
         }
     }
@@ -612,7 +926,45 @@ impl ResidencyModel {
         let class = self.catalog.class_of(id).index();
         self.lru[class].insert((stamp, id));
         self.resident.insert(id, Entry { stamp, prefetched });
+        self.clear_ghost(id);
     }
+
+    /// A projection admitted again (to a slot or the staging ring) is no
+    /// one's ghost.
+    fn clear_ghost(&mut self, id: ProjectionId) {
+        let at = self.resident.at(&id);
+        if let Some(r) = self.rebalancing.as_mut() {
+            r.ghost[at] = None;
+        }
+    }
+}
+
+/// Per class, the most LRU slots it can use while rebalancing: its
+/// projections less the `pinned` ones (the descriptor's `max_slots` too).
+pub(crate) fn max_lru_slots(catalog: &ExpertCatalog, pinned: [u32; KClass::COUNT]) -> [u32; KClass::COUNT] {
+    let counts = catalog.class_counts();
+    std::array::from_fn(|c| (counts[c] as u32).saturating_sub(pinned[c]))
+}
+
+/// The whole slots of `slot_bytes` an extent of `extent_bytes` holds, at
+/// least one: also a class's ghost window.
+fn slots_per_extent(extent_bytes: u64, slot_bytes: u64) -> u32 {
+    (extent_bytes / slot_bytes.max(1)).clamp(1, u64::from(u32::MAX)) as u32
+}
+
+/// A class's `capacity` LRU slots of `slot_bytes` cut into extents of as many
+/// whole slots as fit in `extent_bytes` (at least one), the last one shorter
+/// when they do not divide the slots; none for a class of no bytes.
+fn initial_extents(capacity: u32, slot_bytes: u64, extent_bytes: u64) -> Vec<Extent> {
+    if slot_bytes == 0 || capacity == 0 {
+        return Vec::new();
+    }
+    let per = slots_per_extent(extent_bytes, slot_bytes).min(capacity);
+    let mut out = vec![Extent { bytes: u64::from(per) * slot_bytes, slots: per }; (capacity / per) as usize];
+    if capacity % per != 0 {
+        out.push(Extent { bytes: u64::from(capacity % per) * slot_bytes, slots: capacity % per });
+    }
+    out
 }
 
 /// Both projections of every listed expert of `layer`, deduplicated, in

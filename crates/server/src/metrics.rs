@@ -752,6 +752,7 @@ struct FlashNextSeries {
     stall_nanos: [AtomicU64; 2],
     slots_capacity: [AtomicU64; KClass::COUNT],
     slots_in_use: [AtomicU64; KClass::COUNT],
+    transfers: AtomicU64,
     ngram_hot_rows: AtomicU64,
     ngram_file_rows: AtomicU64,
     ngram_reads: AtomicU64,
@@ -776,6 +777,7 @@ impl FlashNextSeries {
             store(&self.bytes_moved[phase], r.bytes_moved[phase]);
             store(&self.stall_nanos[phase], r.stall_nanos[phase]);
         }
+        store(&self.transfers, reading.transfers);
         let n = &reading.ngram;
         store(&self.ngram_hot_rows, n.hot_rows);
         store(&self.ngram_file_rows, n.file_rows);
@@ -798,6 +800,7 @@ impl FlashNextSeries {
             },
             slots_capacity: self.slots_capacity.each_ref().map(|c| load(c) as u32),
             slots_in_use: self.slots_in_use.each_ref().map(|c| load(c) as u32),
+            transfers: load(&self.transfers),
             ngram: NgramCounters {
                 rows: hot_rows + file_rows,
                 hot_rows,
@@ -1727,7 +1730,7 @@ impl Metrics {
         // bytes it was before Flash-Next.
         if read(&self.flash_next_loaded) == 1 {
             let reading = self.flash_next.load();
-            render_expert_residency(&mut out, &reading.residency, &reading.slots_capacity, &reading.slots_in_use);
+            render_expert_residency(&mut out, &reading.residency, &reading.slots_capacity, &reading.slots_in_use, reading.transfers);
             render_ngram(&mut out, &reading.ngram);
         }
         out
@@ -1744,12 +1747,15 @@ impl Metrics {
 /// `phase="decode"`. A 27B load has no expert cache and never renders these;
 /// [`Metrics::render`] renders them for a Flash-Next load, from what the
 /// telemetry consumer read. The kernels' wait is the device's own timing of
-/// its demand copies (`stall_nanos`), rendered exactly in seconds.
+/// its demand copies and, rebalancing, of a decode round's relocation copy
+/// (`stall_nanos`), rendered exactly in seconds; `transfers` counts the
+/// extents rebalancing moved between the class pools (0 with it off).
 pub fn render_expert_residency(
     out: &mut String,
     counters: &ResidencyCounters,
     capacity: &[u32; KClass::COUNT],
     occupancy: &[u32; KClass::COUNT],
+    transfers: u64,
 ) {
     for (name, help, series) in [
         (
@@ -1809,7 +1815,7 @@ pub fn render_expert_residency(
         out,
         "ignis_expert_residency_stall_seconds_total",
         "counter",
-        "Device time the expert kernels waited on their step's demand copies (the misses), by phase; a step with no miss adds nothing.",
+        "Device time the expert kernels waited on their step's demand copies (the misses) and, while rebalancing, on a decode round's relocation copy (the experts an extent held when it moved), by phase; a step with neither adds nothing.",
     );
     for phase in Phase::ALL {
         let _ = writeln!(
@@ -1823,7 +1829,7 @@ pub fn render_expert_residency(
         out,
         "ignis_expert_cache_slots",
         "gauge",
-        "VRAM expert cache LRU slots per K class: capacity reserved at load, and in use. A pinned hot set's slots are not among them (the load's ignis.runtime.flash_next_pinned_experts event names them).",
+        "VRAM expert cache LRU slots per K class: capacity (the split made at load, which rebalancing moves between classes as the traffic does), and in use. A pinned hot set's slots are not among them (the load's ignis.runtime.flash_next_pinned_experts event names them).",
     );
     for class in KClass::ALL {
         for (state, slots) in [("capacity", capacity), ("in_use", occupancy)] {
@@ -1835,6 +1841,13 @@ pub fn render_expert_residency(
             );
         }
     }
+    declare(
+        out,
+        "ignis_expert_cache_transfers_total",
+        "counter",
+        "Extents of the VRAM expert cache rebalancing moved from one K class's pool (the donor) to another's (the recipient), at most one a check; 0 while the cache keeps the split made at load.",
+    );
+    let _ = writeln!(out, "ignis_expert_cache_transfers_total {transfers}");
 }
 
 /// Flash-Next's n-gram rows (spec flash-next/04, GitHub #302): the rows its
@@ -2879,10 +2892,11 @@ mod tests {
         let mut occupancy = [0u32; KClass::COUNT];
         occupancy[down_k2.index()] = 12;
         let mut text = String::new();
-        render_expert_residency(&mut text, &counters, &capacity, &occupancy);
+        render_expert_residency(&mut text, &counters, &capacity, &occupancy, 17);
 
         // Help and type once per family; 8 x 2 hits, 8 x 2 misses, 2
-        // prefetch, 2 bytes, 8 x 2 slots, zeros included.
+        // prefetch, 2 bytes, 2 stall, 8 x 2 slots, 1 transfers, zeros
+        // included.
         for (name, kind) in [
             ("ignis_expert_cache_hits_total", "counter"),
             ("ignis_expert_cache_misses_total", "counter"),
@@ -2891,11 +2905,16 @@ mod tests {
             ("ignis_expert_bytes_moved_total", "counter"),
             ("ignis_expert_residency_stall_seconds_total", "counter"),
             ("ignis_expert_cache_slots", "gauge"),
+            ("ignis_expert_cache_transfers_total", "counter"),
         ] {
             assert_eq!(text.matches(&format!("# TYPE {name} {kind}\n")).count(), 1, "{name}");
             assert_eq!(text.matches(&format!("# HELP {name} ")).count(), 1, "{name}");
         }
-        assert_eq!(samples(&text).len(), 54);
+        assert_eq!(samples(&text).len(), 55);
+        // Rebalancing: the extents moved, and the relocation copy in the stall.
+        assert_eq!(value(&text, "ignis_expert_cache_transfers_total", ""), "17");
+        let help = text.lines().find(|l| l.starts_with("# HELP ignis_expert_residency_stall_seconds_total ")).expect("help");
+        assert!(help.contains("relocation copy"), "{help}");
         // Nanoseconds as exact seconds.
         let stall = |phase: &str| value(&text, "ignis_expert_residency_stall_seconds_total", &format!("phase=\"{phase}\""));
         assert_eq!(stall("decode"), "0.0015");
@@ -2922,6 +2941,8 @@ mod tests {
         // slots are past it, named by the load's event, not by a series.
         let help = text.lines().find(|l| l.starts_with("# HELP ignis_expert_cache_slots ")).expect("help");
         assert!(help.contains("LRU slots") && help.contains("ignis.runtime.flash_next_pinned_experts"), "{help}");
+        // The capacity is the split now, which rebalancing moves: no family of its own.
+        assert!(help.contains("rebalancing moves"), "{help}");
     }
 
     #[test]
@@ -2942,6 +2963,7 @@ mod tests {
         reading.residency.stall_nanos = [9, 0];
         reading.slots_capacity[gate_up_k4] = 64;
         reading.slots_in_use[gate_up_k4] = 33;
+        reading.transfers = 5;
         reading.ngram = NgramCounters { rows: 320, hot_rows: 300, file_rows: 20, reads: 7, read_bytes: 28_672 };
         reading
     }
@@ -2967,11 +2989,14 @@ mod tests {
                 ("ignis_expert_bytes_moved_total", "counter"),
                 ("ignis_expert_residency_stall_seconds_total", "counter"),
                 ("ignis_expert_cache_slots", "gauge"),
+                ("ignis_expert_cache_transfers_total", "counter"),
                 ("ignis_ngram_rows_total", "counter"),
                 ("ignis_ngram_reads_total", "counter"),
                 ("ignis_ngram_read_bytes_total", "counter"),
             ],
         );
+        // The extents moved, through the projection's own atomic.
+        assert_eq!(value(&with, "ignis_expert_cache_transfers_total", ""), "5");
         let hits = value(&with, "ignis_expert_cache_hits_total", "class=\"gate_up_k4\",phase=\"decode\"");
         assert_eq!(hits, "21");
         assert_eq!(
@@ -2995,8 +3020,8 @@ mod tests {
             value(&with, "ignis_expert_residency_stall_seconds_total", "phase=\"decode\""),
             "0.000000009"
         );
-        // 54 residency series and 4 n-gram ones, nothing else added.
-        assert_eq!(samples(&with).len(), samples(&without).len() + 58);
+        // 55 residency series and 4 n-gram ones, nothing else added.
+        assert_eq!(samples(&with).len(), samples(&without).len() + 59);
     }
 
     #[test]

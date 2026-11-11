@@ -5,9 +5,13 @@
 //   resolve_demand    one CTA: classify the selection, stamp hits, place misses (free slot,
 //                     else the LRU victim in decode, else the staging ring in prefill), write
 //                     the slot table and the demand copy jobs -- after making the selection
-//                     from the router's logits itself in a routed step (GitHub #306);
+//                     from the router's logits itself in a routed step (GitHub #306), and,
+//                     rebalancing, at a decode step of layer 0, after the round's rebalance;
 //   resolve_prefetch  one CTA: place the lookahead's prefetches and their copy jobs -- on the
 //                     caller's stream in a whole step, on the prefetch stream in a split one;
+//   copy              rebalancing, at a decode step of layer 0: the relocation jobs the round's
+//                     rebalance queued (none but at a check that moved an extent), VRAM to VRAM,
+//                     timing itself into the decode stall;
 //   copy              a small grid copying the demand jobs from the mapped host pool, timing
 //                     itself into its phase's stall;
 //   copy              the same over the prefetch jobs, on the prefetch stream, beside the
@@ -61,6 +65,10 @@ constexpr unsigned long long kNoSlot = ~0ull;
 constexpr unsigned long long kNoTime = ~0ull;  // no demand copy in flight
 constexpr uint8_t kPrefetched = 1;
 constexpr uint8_t kStaged = 2;
+// Rebalancing: evicted, its class's eviction count then in ghost_at, until it is admitted again.
+constexpr uint8_t kGhost = 4;
+// A pinned key's slot_of: this bit and its slot past its class's LRU slots (never an LRU index).
+constexpr int32_t kPinnedSlot = 1 << 30;
 constexpr uint32_t kLists = IGNIS_RESIDENCY_LISTS;
 enum List : uint32_t { kHits = 0, kPrefetchHits, kMisses, kEvictions, kPrefetches, kDropped };
 
@@ -110,13 +118,22 @@ struct State {
   // blocks are done; its last block adds the span to the stall and resets both.
   unsigned long long copy_start;
   uint32_t copy_done;
+  // LRU slots per class now: the desc's capacity until a rebalance moves an extent.
+  uint32_t cap[kClasses];
+  // Rebalancing (policy.rs's Rebalancing): decode rounds, extents moved, the relocation copies the
+  // last check queued, evictions per class (wrapping, the ghosts' clock) and decode demand misses
+  // on a ghost within its class's window since the last check.
+  unsigned long long rounds;
+  unsigned long long transfers;
+  uint32_t n_reloc;
+  uint16_t evict_count[kClasses];
+  unsigned long long ghost_hits[kClasses];
 };
 
 // Everything the kernels read, by value.
 struct Dev {
   uint32_t layers, experts, width, prefill_width;  // a decode and a prefill step's lookahead width
-  uint32_t capacity[kClasses];
-  unsigned long long record_bytes[kClasses];
+  unsigned long long record_bytes[kClasses];  // the LRU slots per class are State::cap
   unsigned long long budget_one_row, budget_per_row;  // a decode step's prefetch budget
   unsigned long long half_bytes;
   const uint8_t *cls;        // [keys] class of each projection
@@ -138,7 +155,30 @@ struct Dev {
   Report *report;            // [layers], NULL without a report
   uint32_t *report_entries;  // [layers][kLists][4 * experts]
   ignis_residency_mirror *mirror;  // mapped host memory, or NULL
+  // Rebalancing (ignis_residency_rebalance); `period` 0 = the fixed split, and nothing below is set.
+  uint32_t period, ratio_permille, min_slots, min_gain_permille;
+  uint32_t max_slots[kClasses];  // the most slots class c receives up to; owner[c], stamp[c], slot_ext[c]
+                                 // hold lru_slots: this, or its capacity if larger
+  uint32_t window[kClasses];     // a class's ghost window: an extent's slots of it
+  uint32_t n_ext;
+  unsigned long long *ext_base;   // [n_ext] device address of the extent
+  unsigned long long *ext_bytes;  // [n_ext]
+  uint32_t *ext_owner;            // [n_ext] its class now
+  uint32_t *ext_first;            // [n_ext] its first slot in its class's slots
+  uint32_t *ext_slots;            // [n_ext] its class's slots in it
+  uint16_t *slot_ext[kClasses];   // [max_slots] the extent each slot lies in
+  uint16_t *ghost_at;             // [keys]
+  Job *reloc;                     // [max_ext_slots] the relocation copies
+  uint32_t *reloc_src, *reloc_dst;  // [max_ext_slots] scratch: slots moved from and to
 };
+
+// A slot's device address: in its class's pool on the fixed split, else in its extent.
+__device__ __forceinline__ uint8_t *slot_addr(const Dev &d, uint32_t c, uint32_t slot) {
+  if (d.period == 0) return d.pool[c] + static_cast<unsigned long long>(slot) * d.record_bytes[c];
+  const uint32_t e = d.slot_ext[c][slot];
+  return reinterpret_cast<uint8_t *>(d.ext_base[e]) +
+         static_cast<unsigned long long>(slot - d.ext_first[e]) * d.record_bytes[c];
+}
 
 // A step's lookahead width: a prefill step's own, else the decode width (the host's width_of).
 __device__ __forceinline__ uint32_t width_of(const Dev &d, uint32_t phase) {
@@ -187,7 +227,8 @@ __device__ unsigned long long block_min(unsigned long long v, unsigned long long
 __device__ int32_t find_slot(const Dev &d, uint32_t c, unsigned long long now, bool may_evict,
                              unsigned long long *scratch) {
   unsigned long long best = kNoSlot;
-  for (uint32_t s = threadIdx.x; s < d.capacity[c]; s += blockDim.x) {
+  const uint32_t cap = d.st->cap[c];
+  for (uint32_t s = threadIdx.x; s < cap; s += blockDim.x) {
     const uint32_t o = d.owner[c][s];
     unsigned long long v;
     if (o == kNone) {
@@ -208,8 +249,16 @@ __device__ int32_t find_slot(const Dev &d, uint32_t c, unsigned long long now, b
 
 __device__ void report_push(const Dev &d, uint32_t *entries, uint32_t list, uint32_t *count,
                             uint32_t entry) {
-  if (entries != nullptr) entries[list * 4 * d.experts + *count] = entry;
+  // A list holds 4 * experts entries (last_report refuses a longer count before reading any).
+  if (entries != nullptr && *count < 4 * d.experts) entries[list * 4 * d.experts + *count] = entry;
   ++*count;
+}
+
+// An eviction from class `c` while rebalancing (one thread at a time): the victim becomes the
+// class's ghost at its eviction count after this eviction.
+__device__ __forceinline__ void mark_ghost(const Dev &d, uint32_t key, uint16_t count) {
+  d.flags[key] = kGhost;
+  d.ghost_at[key] = count;
 }
 
 // Places `key` in slot `slot` of class `c` (one thread): evicts the slot's owner, writes the
@@ -225,12 +274,14 @@ __device__ void place(const Dev &d, uint32_t key, uint32_t c, int32_t slot,
     d.flags[old] = 0;
     d.table[old] = ignis_moe_slot{nullptr, 0, 0};
     report_push(d, entries, kEvictions, &count[kEvictions], old);
+    // Only a decode step evicts (a prefill takes free slots only).
+    if (d.period != 0) mark_ghost(d, old, ++d.st->evict_count[c]);
   }
   d.owner[c][slot] = key;
   d.stamp[c][slot] = now;
   d.slot_of[key] = slot;
   d.flags[key] = prefetched ? kPrefetched : 0;
-  uint8_t *dst = d.pool[c] + static_cast<unsigned long long>(slot) * d.record_bytes[c];
+  uint8_t *dst = slot_addr(d, c, static_cast<uint32_t>(slot));
   d.table[key] = ignis_moe_slot{dst, d.k2[key], 0};
   jobs[(*n_jobs)++] = Job{reinterpret_cast<const uint4 *>(d.host + d.host_off[key]),
                           reinterpret_cast<uint4 *>(dst), d.record_bytes[d.cls[key]] / 16};
@@ -255,6 +306,244 @@ __device__ void stage(const Dev &d, uint32_t key, uint32_t h, uint32_t layer, Jo
 }
 
 using BlockScan = cub::BlockScan<uint32_t, kThreads>;
+
+// Saturating a * b: the policy model's u64::saturating_mul.
+__device__ __forceinline__ unsigned long long sat_mul(unsigned long long a, unsigned long long b) {
+  return b != 0 && a > ~0ull / b ? ~0ull : a * b;
+}
+
+// The block's sum of `v` (every thread calls it and gets it).
+__device__ unsigned long long block_sum(unsigned long long v, unsigned long long *scratch) {
+  for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+  const uint32_t lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  __syncthreads();
+  if (lane == 0) scratch[warp] = v;
+  __syncthreads();
+  if (warp == 0) {
+    v = lane < (blockDim.x >> 5) ? scratch[lane] : 0;
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+    if (lane == 0) scratch[0] = v;
+  }
+  __syncthreads();
+  return scratch[0];
+}
+
+// The round's rebalance (every thread calls it, at a decode step of layer 0 whose ids are valid,
+// before it classifies): crates/core's ResidencyModel::rebalance_round, exactly. It counts the
+// round and, every `period`-th one, moves at most one extent: from the class whose ghost hits
+// (decode demand misses on a projection it evicted within its window) cost the fewest bytes since
+// the last check to the class whose cost the most, when the recipient's is above the donor's by
+// `ratio_permille` and reaches `min_gain_permille` of the extent's bytes. The donor's oldest
+// projections by (stamp, key) are evicted until the rest fit
+// (pushed to the step's eviction list, counted in `*evicted`); of the donor's extents of the size
+// the rule picked, the one with the fewest projections left moves, those are queued as relocation
+// copies into the donor's free slots (the order the copies and the outcome never depend on), and
+// the donor's slots past it shift down by its slots. The recipient's new slots follow its own.
+__device__ void rebalance(const Dev &d, uint32_t *entries, uint32_t *evicted) {
+  __shared__ unsigned long long s_red[32];
+  __shared__ unsigned long long s_extent_bytes;
+  __shared__ uint32_t s_due, s_go, s_from, s_to, s_k, s_gives, s_x, s_found;
+  __shared__ BlockScan::TempStorage s_scan;
+  State *st = d.st;
+  const uint32_t t = threadIdx.x;
+  if (t == 0) {
+    s_due = ++st->rounds % d.period == 0;
+    s_go = 0;
+  }
+  __syncthreads();
+  if (!s_due) return;
+
+  // The decision, on one thread: few classes, a few hundred extents.
+  if (t == 0) {
+    unsigned long long cost[kClasses];
+    for (uint32_t c = 0; c < kClasses; ++c) {
+      cost[c] = sat_mul(st->ghost_hits[c], d.record_bytes[c]);
+      st->ghost_hits[c] = 0;
+    }
+    int32_t to = -1;
+    for (uint32_t c = 0; c < kClasses; ++c) {
+      if (cost[c] > 0 && st->cap[c] < d.max_slots[c] && (to < 0 || cost[c] > cost[to])) to = static_cast<int32_t>(c);
+    }
+    if (to >= 0) {
+      const uint32_t room = d.max_slots[to] - st->cap[to];
+      uint32_t best_slots[kClasses], best_gives[kClasses];
+      unsigned long long best_bytes[kClasses];
+      bool any[kClasses];
+      for (uint32_t c = 0; c < kClasses; ++c) any[c] = false;
+      for (uint32_t e = 0; e < d.n_ext; ++e) {
+        const uint32_t c = d.ext_owner[e];
+        if (c == static_cast<uint32_t>(to)) continue;
+        const uint32_t keep = st->cap[c] > d.min_slots ? st->cap[c] - d.min_slots : 0;
+        const uint32_t slots = d.ext_slots[e];
+        const unsigned long long bytes = d.ext_bytes[e];
+        const unsigned long long fit = bytes / d.record_bytes[to];
+        const uint32_t gives = static_cast<uint32_t>(fit < room ? fit : room);
+        if (slots > keep || gives == 0) continue;
+        const bool better = !any[c] || gives > best_gives[c] ||
+                            (gives == best_gives[c] && (slots < best_slots[c] || (slots == best_slots[c] && bytes < best_bytes[c])));
+        if (better) {
+          any[c] = true;
+          best_gives[c] = gives;
+          best_slots[c] = slots;
+          best_bytes[c] = bytes;
+        }
+      }
+      int32_t from = -1;
+      for (uint32_t c = 0; c < kClasses; ++c) {
+        if (any[c] && (from < 0 || cost[c] < cost[from])) from = static_cast<int32_t>(c);
+      }
+      if (from >= 0 && cost[to] > cost[from] && sat_mul(cost[to], 1000) >= sat_mul(cost[from], d.ratio_permille) &&
+          sat_mul(cost[to], 1000) >= sat_mul(best_bytes[from], d.min_gain_permille)) {
+        s_go = 1;
+        s_from = static_cast<uint32_t>(from);
+        s_to = static_cast<uint32_t>(to);
+        s_k = best_slots[from];
+        s_gives = best_gives[from];
+        s_extent_bytes = best_bytes[from];
+      }
+    }
+  }
+  __syncthreads();
+  if (!s_go) return;
+  const uint32_t from = s_from, to = s_to, k = s_k, gives = s_gives;
+  const uint32_t cap_from = st->cap[from], cap_to = st->cap[to];
+  const uint32_t used = st->used[from];
+  const uint32_t n_evict = used > cap_from - k ? used - (cap_from - k) : 0;
+  uint32_t *owner = d.owner[from];
+  unsigned long long *stamp = d.stamp[from];
+  const auto order = [&](uint32_t i) { return (stamp[i] << kKeyBits) | owner[i]; };
+
+  // The donor's `n_evict` oldest: everything at or below the smallest V that many order at or below.
+  if (n_evict > 0) {
+    unsigned long long lo = 0, hi = ~0ull;
+    while (lo < hi) {
+      const unsigned long long mid = lo + (hi - lo) / 2;
+      unsigned long long below = 0;
+      for (uint32_t i = t; i < cap_from; i += blockDim.x) below += owner[i] != kNone && order(i) <= mid;
+      if (block_sum(below, s_red) >= n_evict) {
+        hi = mid;
+      } else {
+        lo = mid + 1;
+      }
+    }
+    const uint16_t count = static_cast<uint16_t>(st->evict_count[from] + n_evict);
+    for (uint32_t i = t; i < cap_from; i += blockDim.x) {
+      const uint32_t o = owner[i];
+      if (o == kNone || order(i) > lo) continue;
+      owner[i] = kNone;
+      d.slot_of[o] = -1;
+      d.table[o] = ignis_moe_slot{nullptr, 0, 0};
+      mark_ghost(d, o, count);
+      const uint32_t at = atomicAdd(evicted, 1u);
+      if (entries != nullptr && at < 4 * d.experts) entries[kEvictions * 4 * d.experts + at] = o;
+    }
+    __syncthreads();
+    if (t == 0) {
+      st->used[from] = used - n_evict;
+      st->evict_count[from] = count;
+    }
+  }
+
+  // The extent that moves: of the donor's of the picked size, the fewest projections left, then
+  // the lowest first slot.
+  unsigned long long best = kNoSlot;
+  for (uint32_t e = t; e < d.n_ext; e += blockDim.x) {
+    if (d.ext_owner[e] != from || d.ext_slots[e] != k || d.ext_bytes[e] != s_extent_bytes) continue;
+    const uint32_t first = d.ext_first[e];
+    unsigned long long left = 0;
+    for (uint32_t i = first; i < first + k; ++i) left += owner[i] != kNone;
+    const unsigned long long v = (left << 32) | first;
+    best = v < best ? v : best;
+  }
+  best = block_min(best, s_red);
+  const uint32_t first = static_cast<uint32_t>(best & 0xFFFFFFFFu), left = static_cast<uint32_t>(best >> 32);
+  for (uint32_t e = t; e < d.n_ext; e += blockDim.x) {
+    if (d.ext_owner[e] == from && d.ext_first[e] == first) s_x = e;
+  }
+  if (t == 0) s_found = 0;
+  __syncthreads();
+  const uint32_t x = s_x;
+
+  // Its projections, in slot order, and as many free donor slots outside it, in slot order.
+  for (uint32_t base = first; base < first + k; base += blockDim.x) {
+    const uint32_t i = base + t;
+    const uint32_t flag = i < first + k && owner[i] != kNone;
+    uint32_t pos, total;
+    BlockScan(s_scan).ExclusiveSum(flag, pos, total);
+    if (flag) d.reloc_src[s_found + pos] = i;
+    __syncthreads();
+    if (t == 0) s_found += total;
+    __syncthreads();
+  }
+  if (t == 0) s_found = 0;
+  __syncthreads();
+  for (uint32_t base = 0; base < cap_from && s_found < left; base += blockDim.x) {
+    const uint32_t i = base + t;
+    const uint32_t flag = i < cap_from && (i < first || i >= first + k) && owner[i] == kNone;
+    uint32_t pos, total;
+    BlockScan(s_scan).ExclusiveSum(flag, pos, total);
+    if (flag && s_found + pos < left) d.reloc_dst[s_found + pos] = i;
+    __syncthreads();
+    if (t == 0) s_found += total;
+    __syncthreads();
+  }
+
+  // The relocation: the projection's slot, its table entry and its copy job.
+  const unsigned long long vectors = d.record_bytes[from] / 16;
+  for (uint32_t j = t; j < left; j += blockDim.x) {
+    const uint32_t src = d.reloc_src[j], dst = d.reloc_dst[j];
+    const uint32_t o = owner[src];
+    owner[dst] = o;
+    stamp[dst] = stamp[src];
+    owner[src] = kNone;
+    d.slot_of[o] = static_cast<int32_t>(dst);
+    uint8_t *to_bytes = slot_addr(d, from, dst);
+    d.table[o] = ignis_moe_slot{to_bytes, d.k2[o], 0};
+    d.reloc[j] = Job{reinterpret_cast<const uint4 *>(slot_addr(d, from, src)), reinterpret_cast<uint4 *>(to_bytes), vectors};
+  }
+  __syncthreads();
+
+  // The donor's slots past the extent shift down by its slots, in chunks read before written.
+  for (uint32_t base = first + k; base < cap_from; base += blockDim.x) {
+    const uint32_t i = base + t;
+    uint32_t o = kNone;
+    unsigned long long s = 0;
+    uint16_t e = 0;
+    if (i < cap_from) {
+      o = owner[i];
+      s = stamp[i];
+      e = d.slot_ext[from][i];
+    }
+    __syncthreads();
+    if (i < cap_from) {
+      owner[i - k] = o;
+      stamp[i - k] = s;
+      d.slot_ext[from][i - k] = e;
+      if (o != kNone) d.slot_of[o] = static_cast<int32_t>(i - k);
+    }
+    __syncthreads();
+  }
+  for (uint32_t e = t; e < d.n_ext; e += blockDim.x) {
+    if (d.ext_owner[e] == from && d.ext_first[e] > first) d.ext_first[e] -= k;
+  }
+  // The extent becomes the recipient's, its slots after the recipient's own.
+  for (uint32_t j = t; j < gives; j += blockDim.x) {
+    d.owner[to][cap_to + j] = kNone;
+    d.stamp[to][cap_to + j] = 0;
+    d.slot_ext[to][cap_to + j] = static_cast<uint16_t>(x);
+  }
+  __syncthreads();
+  if (t == 0) {
+    d.ext_owner[x] = to;
+    d.ext_first[x] = cap_to;
+    d.ext_slots[x] = gives;
+    st->cap[from] = cap_from - k;
+    st->cap[to] = cap_to + gives;
+    st->n_reloc = left;
+    ++st->transfers;
+  }
+  __syncthreads();
+}
 
 // A step is two kernels: resolve_demand classifies the selection and places its misses (what
 // the expert op waits for); resolve_prefetch then takes the lookahead's candidates. Run back to
@@ -285,6 +574,8 @@ __device__ __forceinline__ void resolve_demand_step(const Dev &d, uint32_t layer
   if (t < IGNIS_MOE_EXPERTS / 32) s_sel[t] = 0;
   if (t < kClasses) s_need[t] = s_held[t] = s_hits[t] = 0;
   if (t == 0) s_status = s_n = s_prefetch_hits = 0;
+  // The relocation copy launched after this step copies only what this step's rebalance queues.
+  if (t == 0 && d.period != 0 && decode && layer == 0) st->n_reloc = 0;
   __syncthreads();
 
   // 1. The selection, and the lookahead when the step was given it whole, validated before
@@ -326,6 +617,13 @@ __device__ __forceinline__ void resolve_demand_step(const Dev &d, uint32_t layer
     return;
   }
 
+  // 1b. A decode round's rebalance, before the step classifies (it belongs to the round: a step
+  //     then refused for room keeps it). Its evictions open the step's eviction list.
+  __shared__ uint32_t s_rebalanced;
+  if (t == 0) s_rebalanced = 0;
+  if (d.period != 0 && decode && layer == 0) rebalance(d, entries, &s_rebalanced);
+  __syncthreads();
+
   // 2. Classify each key of the layer: one thread per key. A pinned key's slot lies past its
   //    class's LRU slots: resident, but outside the LRU, so the step neither stamps it nor counts
   //    it against the class's room (GitHub #329 item 12).
@@ -338,7 +636,7 @@ __device__ __forceinline__ void resolve_demand_step(const Dev &d, uint32_t layer
       c = d.cls[key];
       const int32_t slot = d.slot_of[key];
       resident = slot >= 0;
-      in_lru = resident && static_cast<uint32_t>(slot) < d.capacity[c];
+      in_lru = resident && (slot & kPinnedSlot) == 0;
       staged = !resident && !repeat && (d.flags[key] & kStaged) &&
                st->half_layer[layer & 1] == layer;
       if (in_lru) atomicAdd(&s_held[c], 1u);
@@ -353,7 +651,7 @@ __device__ __forceinline__ void resolve_demand_step(const Dev &d, uint32_t layer
   //    device-only residency that would miss, since there is no host pool to copy from.
   if (decode && t == 0) {
     for (uint32_t k = 0; k < kClasses; ++k) {
-      if (s_need[k] > d.capacity[k] - s_held[k]) {
+      if (s_need[k] > st->cap[k] - s_held[k]) {
         s_status = 1 + k;
         break;
       }
@@ -432,8 +730,8 @@ __device__ __forceinline__ void resolve_demand_step(const Dev &d, uint32_t layer
   if (t == 0) s_n = total;
   __syncthreads();
 
-  // Per-step tallies, kept by thread 0.
-  uint32_t count[kLists] = {0, 0, 0, 0, 0, 0};
+  // Per-step tallies, kept by thread 0; the round's rebalance evicted first.
+  uint32_t count[kLists] = {0, 0, 0, s_rebalanced, 0, 0};
   unsigned long long moved = 0;
   uint32_t n_demand = 0;
 
@@ -442,11 +740,16 @@ __device__ __forceinline__ void resolve_demand_step(const Dev &d, uint32_t layer
   for (uint32_t m = 0; m < n_miss; ++m) {
     const uint32_t k = s_list[m];
     const uint32_t mc = d.cls[k];
-    const bool room = st->used[mc] < d.capacity[mc];
+    const bool room = st->used[mc] < st->cap[mc];
     int32_t slot = -1;
     if (decode || room) slot = find_slot(d, mc, now, decode, s_scratch);
     if (t == 0) {
       const unsigned long long bytes = d.record_bytes[mc];
+      // A decode demand miss on its class's ghost within the window: what one more extent saves.
+      if (decode && d.period != 0 && (d.flags[k] & kGhost) &&
+          static_cast<uint16_t>(st->evict_count[mc] - d.ghost_at[k]) < d.window[mc]) {
+        ++st->ghost_hits[mc];
+      }
       if (slot >= 0) {
         place(d, k, mc, slot, now, false, d.demand, &n_demand, entries, count);
         report_push(d, entries, kMisses, &count[kMisses], k);
@@ -487,6 +790,8 @@ __device__ __forceinline__ void resolve_demand_step(const Dev &d, uint32_t layer
     unsigned long long *to = reinterpret_cast<unsigned long long *>(&d.mirror->counters);
     for (uint32_t i = t; i < sizeof(Counters) / 8; i += blockDim.x) to[i] = from[i];
     if (t < kClasses) d.mirror->in_use[t] = st->used[t];
+    if (t < kClasses) d.mirror->capacity[t] = st->cap[t];
+    if (t == 0) d.mirror->transfers = st->transfers;
   }
 }
 
@@ -597,7 +902,7 @@ __global__ void __launch_bounds__(kThreads)
       __syncthreads();
       continue;
     }
-    const bool room = st->used[kc] < d.capacity[kc];
+    const bool room = st->used[kc] < st->cap[kc];
     int32_t slot = -1;
     if (decode || room) slot = find_slot(d, kc, now, decode, s_scratch);
     if (t == 0) {
@@ -726,10 +1031,50 @@ uint32_t width_of(const ignis_residency_desc &d, uint32_t phase) {
   return phase == IGNIS_RESIDENCY_PREFILL ? d.prefill_lookahead_width : d.lookahead_width;
 }
 
+bool rebalancing(const ignis_residency_desc &d) { return d.rebalance.period_rounds != 0; }
+
+// A class's slots per extent (policy.rs's initial_extents): as many whole slots of
+// `record_bytes` as fit in the desc's extent bytes, at least one, at most its `capacity`.
+uint32_t per_extent(const ignis_residency_desc &d, uint32_t c) {
+  const uint64_t fit = d.rebalance.extent_bytes / d.record_bytes[c];
+  return static_cast<uint32_t>(std::min<uint64_t>(std::max<uint64_t>(fit, 1), d.capacity[c]));
+}
+
+// The extents a rebalancing desc cuts its classes' LRU slots into, in class order.
+uint64_t extent_count(const ignis_residency_desc &d) {
+  if (!rebalancing(d)) return 0;
+  uint64_t n = 0;
+  for (uint32_t c = 0; c < kClasses; ++c) {
+    if (d.capacity[c] != 0) n += (d.capacity[c] + per_extent(d, c) - 1) / per_extent(d, c);
+  }
+  return n;
+}
+
+// The most slots of any class one extent can be cut into: the relocation lists' length.
+uint64_t max_extent_slots(const ignis_residency_desc &d) {
+  if (!rebalancing(d)) return 0;
+  uint64_t largest = 0, smallest = ~0ull;
+  for (uint32_t c = 0; c < kClasses; ++c) {
+    if (d.capacity[c] != 0) largest = std::max<uint64_t>(largest, static_cast<uint64_t>(per_extent(d, c)) * d.record_bytes[c]);
+    smallest = std::min<uint64_t>(smallest, d.record_bytes[c]);
+  }
+  return std::max<uint64_t>(largest / smallest, 1);
+}
+
+// A class's LRU slot arrays: its capacity on the fixed split; rebalancing, the most it can hold:
+// max_slots, or its capacity when it starts above that with spare slots it never fills (policy.rs
+// accepts such a class: it gives extents and receives none while it holds that many).
+uint64_t lru_slots(const ignis_residency_desc &d, uint32_t c) {
+  return rebalancing(d) ? std::max(d.rebalance.max_slots[c], d.capacity[c]) : d.capacity[c];
+}
+
 // The device buffers besides pools and ring, in carve order: (bytes, element alignment).
 struct Carve {
   uint64_t cls, k2, host_off, slot_of, flags, table, owner[kClasses], stamp[kClasses],
       half_keys, state, demand, prefetch, counters, report, report_entries, ranked;
+  // Rebalancing only (0 bytes on the fixed split).
+  uint64_t slot_ext[kClasses], ghost_at, ext_base, ext_bytes, ext_owner, ext_first, ext_slots, reloc, reloc_src,
+      reloc_dst;
   uint64_t total;
 };
 
@@ -748,8 +1093,8 @@ Carve carve(const ignis_residency_desc &d) {
   c.slot_of = take(keys * 4);
   c.flags = take(keys);
   c.table = take(keys * sizeof(ignis_moe_slot));
-  for (uint32_t k = 0; k < kClasses; ++k) c.owner[k] = take(static_cast<uint64_t>(d.capacity[k]) * 4);
-  for (uint32_t k = 0; k < kClasses; ++k) c.stamp[k] = take(static_cast<uint64_t>(d.capacity[k]) * 8);
+  for (uint32_t k = 0; k < kClasses; ++k) c.owner[k] = take(lru_slots(d, k) * 4);
+  for (uint32_t k = 0; k < kClasses; ++k) c.stamp[k] = take(lru_slots(d, k) * 8);
   c.half_keys = take(2ull * 2 * d.experts * 4);
   c.state = take(sizeof(State));
   c.demand = take(2ull * d.experts * sizeof(Job));
@@ -758,6 +1103,19 @@ Carve carve(const ignis_residency_desc &d) {
   c.report = take(d.report ? sizeof(Report) * d.layers : 0);
   c.report_entries = take(d.report ? static_cast<uint64_t>(d.layers) * kLists * 4 * d.experts * 4 : 0);
   c.ranked = take(static_cast<uint64_t>(d.max_tokens) * d.lookahead_width * 4);
+  if (rebalancing(d)) {
+    const uint64_t extents = extent_count(d), moved = max_extent_slots(d);
+    for (uint32_t k = 0; k < kClasses; ++k) c.slot_ext[k] = take(lru_slots(d, k) * 2);
+    c.ghost_at = take(keys * 2);
+    c.ext_base = take(extents * 8);
+    c.ext_bytes = take(extents * 8);
+    c.ext_owner = take(extents * 4);
+    c.ext_first = take(extents * 4);
+    c.ext_slots = take(extents * 4);
+    c.reloc = take(moved * sizeof(Job));
+    c.reloc_src = take(moved * 4);
+    c.reloc_dst = take(moved * 4);
+  }
   c.total = at;
   return c;
 }
@@ -790,6 +1148,20 @@ int32_t check_desc(const ignis_residency_desc *d) {
     return fail("residency: prefill_lookahead_width exceeds lookahead_width");
   }
   if (d->copy_blocks > 1024) return fail("residency: copy_blocks must be at most 1024");
+  if (rebalancing(*d)) {
+    const ignis_residency_rebalance &b = d->rebalance;
+    if (d->host_pool_bytes == 0) return fail("residency: a device-only residency holds every projection and does not rebalance");
+    if (b.extent_bytes == 0) return fail("residency: a rebalance's extent_bytes must be at least 1");
+    if (b.ratio_permille < 1000) return fail("residency: a rebalance's ratio_permille must be at least 1000");
+    for (uint32_t k = 0; k < kClasses; ++k) {
+      // Below the class's capacity is no refusal: its slot arrays hold the capacity (lru_slots).
+      if (b.max_slots[k] >= (1u << kKeyBits)) return fail("residency: a rebalance's max_slots must stay below 2^20");
+    }
+    if (extent_count(*d) > IGNIS_RESIDENCY_MAX_EXTENTS) {
+      return fail("residency: a rebalance's extent_bytes cuts the pools into " + std::to_string(extent_count(*d)) +
+                  " extents, more than " + std::to_string(IGNIS_RESIDENCY_MAX_EXTENTS));
+    }
+  }
   return 0;
 }
 
@@ -834,6 +1206,23 @@ struct ignis_residency {
 };
 
 namespace {
+
+// A decode round's relocation copy (a step of layer 0 with rebalancing on), after its resolve and
+// before its demand copy, on `s`: the projections the round's rebalance moved out of the extent it
+// gave away, device to device. No job but at a check that moved an extent. A wider grid than the
+// demand copy's: these copies are VRAM to VRAM, not over the link. The expert op waits for it as
+// for the demand copy, so it is timed into the decode stall the same way (and the mirror's).
+int32_t relocation_copy(ignis_residency *r, uint32_t layer, uint32_t phase, cudaStream_t s) {
+  if (!rebalancing(r->desc) || layer != 0 || phase != IGNIS_RESIDENCY_DECODE) return 0;
+  const uint32_t blocks = std::min(4 * r->desc.copy_blocks, 1024u);
+  auto *mirror = r->dev.mirror != nullptr
+                     ? reinterpret_cast<unsigned long long *>(&r->dev.mirror->counters.stall_nanos[phase])
+                     : nullptr;
+  copy_jobs_timed<<<blocks, 256, 0, s>>>(r->dev.reloc, &r->dev.st->n_reloc, r->dev.st,
+                                         &r->dev.counters->stall_nanos[phase], mirror);
+  RESIDENCY_CUDA(cudaGetLastError());
+  return 0;
+}
 
 // The step's demand copy on `s`, timed into its phase's stall (and the mirror's).
 int32_t demand_copy(ignis_residency *r, uint32_t phase, cudaStream_t s) {
@@ -921,6 +1310,13 @@ int32_t ignis_residency_create(const ignis_residency_desc *desc, const uint8_t *
       return fail("residency: class " + std::to_string(k) + " has " + std::to_string(d.pinned[k]) +
                   " pinned slots and " + std::to_string(marked[k]) + " keys with no host copy");
     }
+    if (rebalancing(d) && d.rebalance.max_slots[k] > per_class[k] - marked[k]) {
+      // A class never holds more LRU slots than projections outside the pinned hot set.
+      delete r;
+      return fail("residency: class " + std::to_string(k) + "'s rebalance max_slots " +
+                  std::to_string(d.rebalance.max_slots[k]) + " exceeds its " + std::to_string(per_class[k] - marked[k]) +
+                  " projections outside the pinned hot set");
+    }
     r->pins += d.pinned[k];
   }
   if (!r->device_only && d.staging_half_bytes < heaviest) {
@@ -978,13 +1374,36 @@ int32_t ignis_residency_create(const ignis_residency_desc *desc, const uint8_t *
   if (!r->device_only) std::memcpy(image.data() + r->layout.host_off, r->host_off.data(), keys * 8);
   std::memset(image.data() + r->layout.slot_of, 0xFF, keys * 4);  // -1: nowhere
   for (uint32_t k = 0; k < kClasses; ++k) {
-    std::memset(image.data() + r->layout.owner[k], 0xFF, static_cast<uint64_t>(d.capacity[k]) * 4);
+    std::memset(image.data() + r->layout.owner[k], 0xFF, lru_slots(d, k) * 4);
   }
   State state{};
   state.half_layer[0] = state.half_layer[1] = kNone;
   state.last_layer = kNone;
   state.copy_start = kNoTime;
+  for (uint32_t k = 0; k < kClasses; ++k) state.cap[k] = d.capacity[k];
   std::memcpy(image.data() + r->layout.state, &state, sizeof(State));
+  if (rebalancing(d)) {
+    // Each class's LRU slots cut into extents in slot order, the last one shorter when they do
+    // not divide: the same memory as the fixed split's pool, slot for slot.
+    auto *base = reinterpret_cast<unsigned long long *>(image.data() + r->layout.ext_base);
+    auto *bytes = reinterpret_cast<unsigned long long *>(image.data() + r->layout.ext_bytes);
+    auto *owner = reinterpret_cast<uint32_t *>(image.data() + r->layout.ext_owner);
+    auto *first = reinterpret_cast<uint32_t *>(image.data() + r->layout.ext_first);
+    auto *slots = reinterpret_cast<uint32_t *>(image.data() + r->layout.ext_slots);
+    uint32_t e = 0;
+    for (uint32_t k = 0; k < kClasses; ++k) {
+      auto *slot_ext = reinterpret_cast<uint16_t *>(image.data() + r->layout.slot_ext[k]);
+      for (uint32_t at = 0; at < d.capacity[k]; at += per_extent(d, k), ++e) {
+        const uint32_t n = std::min(per_extent(d, k), d.capacity[k] - at);
+        base[e] = reinterpret_cast<unsigned long long>(r->pool[k] + static_cast<uint64_t>(at) * d.record_bytes[k]);
+        bytes[e] = static_cast<uint64_t>(n) * d.record_bytes[k];
+        owner[e] = k;
+        first[e] = at;
+        slots[e] = n;
+        for (uint32_t i = at; i < at + n; ++i) slot_ext[i] = static_cast<uint16_t>(e);
+      }
+    }
+  }
   e = cudaMemcpy(r->tables, image.data(), image.size(), cudaMemcpyHostToDevice);
   if (e != cudaSuccess) return cleanup(fail(std::string("residency: initializing the tables: ") + cudaGetErrorString(e)));
 
@@ -994,7 +1413,6 @@ int32_t ignis_residency_create(const ignis_residency_desc *desc, const uint8_t *
   v.width = d.lookahead_width;
   v.prefill_width = d.prefill_lookahead_width;
   for (uint32_t k = 0; k < kClasses; ++k) {
-    v.capacity[k] = d.capacity[k];
     v.record_bytes[k] = d.record_bytes[k];
     v.pool[k] = r->pool[k];
     v.owner[k] = reinterpret_cast<uint32_t *>(r->tables + r->layout.owner[k]);
@@ -1018,6 +1436,28 @@ int32_t ignis_residency_create(const ignis_residency_desc *desc, const uint8_t *
   v.counters = reinterpret_cast<Counters *>(r->tables + r->layout.counters);
   v.report = d.report ? reinterpret_cast<Report *>(r->tables + r->layout.report) : nullptr;
   v.report_entries = d.report ? reinterpret_cast<uint32_t *>(r->tables + r->layout.report_entries) : nullptr;
+  if (rebalancing(d)) {
+    v.period = d.rebalance.period_rounds;
+    v.ratio_permille = d.rebalance.ratio_permille;
+    v.min_slots = d.rebalance.min_slots;
+    v.min_gain_permille = d.rebalance.min_gain_permille;
+    v.n_ext = static_cast<uint32_t>(extent_count(d));
+    for (uint32_t k = 0; k < kClasses; ++k) {
+      v.max_slots[k] = d.rebalance.max_slots[k];
+      // policy.rs's window: an extent's slots of the class, at least one.
+      v.window[k] = static_cast<uint32_t>(std::min<uint64_t>(std::max<uint64_t>(d.rebalance.extent_bytes / d.record_bytes[k], 1), UINT32_MAX));
+      v.slot_ext[k] = reinterpret_cast<uint16_t *>(r->tables + r->layout.slot_ext[k]);
+    }
+    v.ext_base = reinterpret_cast<unsigned long long *>(r->tables + r->layout.ext_base);
+    v.ext_bytes = reinterpret_cast<unsigned long long *>(r->tables + r->layout.ext_bytes);
+    v.ext_owner = reinterpret_cast<uint32_t *>(r->tables + r->layout.ext_owner);
+    v.ext_first = reinterpret_cast<uint32_t *>(r->tables + r->layout.ext_first);
+    v.ext_slots = reinterpret_cast<uint32_t *>(r->tables + r->layout.ext_slots);
+    v.ghost_at = reinterpret_cast<uint16_t *>(r->tables + r->layout.ghost_at);
+    v.reloc = reinterpret_cast<Job *>(r->tables + r->layout.reloc);
+    v.reloc_src = reinterpret_cast<uint32_t *>(r->tables + r->layout.reloc_src);
+    v.reloc_dst = reinterpret_cast<uint32_t *>(r->tables + r->layout.reloc_dst);
+  }
 
   e = cudaStreamCreateWithFlags(&r->prefetch_stream, cudaStreamNonBlocking);
   if (e != cudaSuccess) return cleanup(fail(std::string("residency: the prefetch stream: ") + cudaGetErrorString(e)));
@@ -1153,7 +1593,8 @@ int32_t ignis_residency_admit(ignis_residency *r, const uint32_t *keys, uint32_t
       const uint32_t slot = d.capacity[c] + r->adm_pinned[c];
       uint8_t *dst = r->pool[c] + static_cast<uint64_t>(slot) * d.record_bytes[c];
       RESIDENCY_CUDA(cudaMemcpy(dst, src + src_offsets[i], d.record_bytes[c], cudaMemcpyHostToDevice));
-      r->adm_slot_of[key] = static_cast<int32_t>(slot);
+      // Marked pinned: outside the LRU, whose slots a rebalance renumbers.
+      r->adm_slot_of[key] = kPinnedSlot | static_cast<int32_t>(slot);
       r->adm_table[key] = ignis_moe_slot{dst, r->k2[key], 0};
       ++r->adm_pinned[c];  // create counted the class's marked keys, so a slot is free
       continue;
@@ -1276,6 +1717,7 @@ int32_t ignis_residency_step_ranked(ignis_residency *r, uint32_t layer, uint32_t
     resolve_prefetch<<<1, kThreads, 0, s>>>(r->dev, layer, phase, lookahead, rows, stride);
     RESIDENCY_CUDA(cudaGetLastError());
   }
+  if (relocation_copy(r, layer, phase, s) != 0) return -1;
   if (demand_copy(r, phase, s) != 0) return -1;
   if (look) {
     RESIDENCY_CUDA(cudaEventRecord(r->fork, s));
@@ -1335,6 +1777,9 @@ int32_t step_demand(ignis_residency *r, uint32_t layer, uint32_t phase, const fl
     r->forked = true;
     r->join_recorded = false;
   }
+  // The prefetch half may place into the slots the relocation reads or writes: its copy waits
+  // for `demanded`, recorded after both.
+  if (relocation_copy(r, layer, phase, s) != 0) return -1;
   if (demand_copy(r, phase, s) != 0) return -1;
   if (look) {
     RESIDENCY_CUDA(cudaEventRecord(r->demanded, s));
@@ -1442,7 +1887,23 @@ int32_t ignis_residency_set_mirror(ignis_residency *r, ignis_residency_mirror *h
   RESIDENCY_CUDA(cudaMemcpy(&host->counters, r->dev.counters, sizeof(host->counters), cudaMemcpyDeviceToHost));
   const char *used = reinterpret_cast<const char *>(r->dev.st) + offsetof(State, used);
   RESIDENCY_CUDA(cudaMemcpy(host->in_use, used, sizeof(State::used), cudaMemcpyDeviceToHost));
+  const char *cap = reinterpret_cast<const char *>(r->dev.st) + offsetof(State, cap);
+  RESIDENCY_CUDA(cudaMemcpy(host->capacity, cap, sizeof(State::cap), cudaMemcpyDeviceToHost));
+  const char *transfers = reinterpret_cast<const char *>(r->dev.st) + offsetof(State, transfers);
+  RESIDENCY_CUDA(cudaMemcpy(&host->transfers, transfers, sizeof(State::transfers), cudaMemcpyDeviceToHost));
   r->dev.mirror = static_cast<ignis_residency_mirror *>(dev);
+  return 0;
+}
+
+int32_t ignis_residency_read_capacity(ignis_residency *r, uint32_t out[IGNIS_RESIDENCY_CLASSES], uint64_t *transfers) {
+  if (r == nullptr || out == nullptr) return fail("residency: capacity arguments");
+  RESIDENCY_CUDA(cudaDeviceSynchronize());
+  const char *cap = reinterpret_cast<const char *>(r->dev.st) + offsetof(State, cap);
+  RESIDENCY_CUDA(cudaMemcpy(out, cap, sizeof(State::cap), cudaMemcpyDeviceToHost));
+  if (transfers != nullptr) {
+    const char *moved = reinterpret_cast<const char *>(r->dev.st) + offsetof(State, transfers);
+    RESIDENCY_CUDA(cudaMemcpy(transfers, moved, sizeof(State::transfers), cudaMemcpyDeviceToHost));
+  }
   return 0;
 }
 
@@ -1466,6 +1927,12 @@ int32_t ignis_residency_last_report(ignis_residency *r, uint32_t layer,
   const uint64_t stride = 4ull * r->desc.experts;
   const uint32_t *base = r->dev.report_entries + static_cast<uint64_t>(layer) * kLists * stride;
   for (uint32_t l = 0; l < kLists; ++l) {
+    // The device keeps 4 x experts entries a list and counts past them (a rebalance can evict a
+    // whole extent of more slots than that): never copy the next list's words as this one's.
+    if (head->count[l] > stride) {
+      return fail("residency: a report list counts " + std::to_string(head->count[l]) + " entries, past the " +
+                  std::to_string(stride) + " (4 x experts) it keeps");
+    }
     if (head->count[l] > capacity) return fail("residency: a report list is longer than the capacity given");
     if (head->count[l] > 0 && entries == nullptr) return fail("residency: no entries buffer");
     if (head->count[l] > 0) {

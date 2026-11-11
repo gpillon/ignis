@@ -59,6 +59,9 @@ pub struct EngineShape {
     /// `--vram-pinned-expert-bytes` (GitHub #329 item 12): a Flash-Next load's
     /// pinned hot set, held in its expert cache with no copy in the host pool.
     pub pinned_expert_bytes: u64,
+    /// `--vram-expert-rebalance` and its settings: a Flash-Next load's class
+    /// pools follow the decode traffic; `None` keeps the split made at load.
+    pub expert_rebalance: Option<ignis_core::residency::ExpertRebalance>,
     /// The KV-RAM host tier's budget, in bytes (`--reuse-kv-host-pool-bytes`,
     /// P4-07 GitHub #125): pinned host memory for evicted (suspended)
     /// request snapshots, independent of the GPU-resident pool above.
@@ -169,6 +172,7 @@ impl Default for EngineShape {
             },
             allow_expert_cache_below_floor: false,
             pinned_expert_bytes: 0,
+            expert_rebalance: crate::config::default_expert_rebalance(),
             host_pool_bytes: crate::config::DEFAULT_HOST_POOL_BYTES,
             host_margin_bytes: crate::config::DEFAULT_HOST_MARGIN_BYTES,
             prompt_reuse: crate::config::DEFAULT_PROMPT_REUSE,
@@ -213,6 +217,7 @@ impl From<&crate::config::Config> for EngineShape {
             vram: config.vram,
             allow_expert_cache_below_floor: config.allow_expert_cache_below_floor,
             pinned_expert_bytes: config.pinned_expert_bytes,
+            expert_rebalance: config.expert_rebalance,
             host_pool_bytes: config.host_pool_bytes,
             host_margin_bytes: config.host_margin_bytes,
             prompt_reuse: config.prompt_reuse,
@@ -1029,6 +1034,32 @@ pub fn log_flash_next_pinned_experts(
     );
 }
 
+/// `ignis.runtime.flash_next_expert_rebalance`: whether a Flash-Next load's
+/// expert cache follows the decode traffic across its class pools, and with
+/// what settings (`--vram-expert-rebalance*`; the class minimum is the
+/// load's widest decode step). `off` on a load that keeps the split made at
+/// load: asked off, or a card that holds every expert.
+pub fn log_flash_next_expert_rebalance(settings: Option<ignis_core::residency::Rebalance>) {
+    let r = settings.unwrap_or(ignis_core::residency::Rebalance {
+        period_rounds: 0,
+        extent_bytes: 0,
+        ratio_permille: 0,
+        min_gain_permille: 0,
+        min_slots: 0,
+    });
+    // hotpath-lint-allow: one line per model load.
+    tracing::info!(
+        name: "ignis.runtime.flash_next_expert_rebalance",
+        rebalance = if settings.is_some() { "on" } else { "off" },
+        period_rounds = r.period_rounds,
+        extent_bytes = r.extent_bytes,
+        ratio_permille = r.ratio_permille,
+        min_gain_permille = r.min_gain_permille,
+        min_slots = r.min_slots,
+        "flash-next expert cache rebalancing"
+    );
+}
+
 /// `ignis.runtime.expert_cache_below_floor` (ADR 0045): the WARN a Flash-Next
 /// load emits when `--vram-allow-expert-cache-below-floor` started it with an
 /// expert cache below `floor_bytes` -- the cache, the floor, and the knobs
@@ -1497,6 +1528,7 @@ fn flash_next_engine_options(
         kv_format: shape.kv_format,
         decode_lanes: lanes,
         pinned_expert_bytes: shape.pinned_expert_bytes,
+        rebalance: shape.expert_rebalance,
         capture_graphs: true,
         retained_device_slots: shape.retained_device_slots,
         retained_host_slots: shape.retained_host_slots,
@@ -1707,6 +1739,7 @@ pub(crate) fn flash_next_load(
         let device_only = device_only(&options, &cat);
         log_flash_next_pinned_experts(shape.pinned_expert_bytes, &load_pools.pinned, &load_pools.cache, device_only);
     }
+    log_flash_next_expert_rebalance(ignis_core::flash_next::rebalance_settings(&options, &cat));
     let pinned = load_pools.pinned;
     // Spec flash-next/05: what one sequence's reusable state costs, derived
     // from the topology -- the image a retained slot or a blob holds, and
@@ -2322,6 +2355,7 @@ mod tests {
             vram: EngineShape::default().vram,
             allow_expert_cache_below_floor: true,
             pinned_expert_bytes: 0,
+            expert_rebalance: None,
             host_pool_bytes: crate::config::DEFAULT_HOST_POOL_BYTES,
             host_margin_bytes: crate::config::DEFAULT_HOST_MARGIN_BYTES,
             prompt_reuse: true,
@@ -3355,6 +3389,42 @@ mod tests {
         assert_eq!(field("device_only"), false);
         let field = event(&PinnedExperts::default(), true);
         assert_eq!((field("pinned_bytes"), field("device_only")), (0.into(), true.into()));
+    }
+
+    /// A Flash-Next load says whether its expert cache rebalances and with
+    /// what settings, the class minimum its own: the config's defaults on a
+    /// load that asked for nothing, `off` and zeros on one that keeps the
+    /// split made at load.
+    #[test]
+    fn the_expert_rebalance_event_names_the_load_s_settings() {
+        let event = |settings: Option<ignis_core::residency::Rebalance>| {
+            use tracing_subscriber::layer::SubscriberExt;
+            let sink = std::sync::Arc::new(ignis_logging::MemorySink::new());
+            let subscriber = tracing_subscriber::registry().with(ignis_logging::JsonLayer::new(sink.clone()));
+            tracing::subscriber::with_default(subscriber, || log_flash_next_expert_rebalance(settings));
+            let records: Vec<serde_json::Value> =
+                sink.lines().iter().map(|line| serde_json::from_str(line).expect("json")).collect();
+            assert_eq!(records.len(), 1, "{records:?}");
+            assert_eq!(records[0]["event_name"], "ignis.runtime.flash_next_expert_rebalance", "{}", records[0]);
+            assert_eq!(records[0]["severity_text"], "INFO", "{}", records[0]);
+            let event = records[0].clone();
+            move |name: &str| {
+                event.get(name).or_else(|| event["attributes"].get(name)).cloned().unwrap_or_else(|| panic!("no `{name}` in {event}"))
+            }
+        };
+        let asked = crate::config::default_expert_rebalance().expect("on by default");
+        let field = event(Some(asked.keeping(78)));
+        assert_eq!(field("rebalance"), "on");
+        assert_eq!(field("period_rounds"), 16);
+        assert_eq!(field("extent_bytes"), 64u64 << 20);
+        assert_eq!(field("ratio_permille"), 3000);
+        assert_eq!(field("min_gain_permille"), crate::config::DEFAULT_EXPERT_REBALANCE_MIN_GAIN_PERMILLE);
+        assert_eq!(field("min_slots"), 78);
+        let field = event(None);
+        assert_eq!(field("rebalance"), "off");
+        for name in ["period_rounds", "extent_bytes", "ratio_permille", "min_gain_permille", "min_slots"] {
+            assert_eq!(field(name), 0, "{name}");
+        }
     }
 
     #[test]

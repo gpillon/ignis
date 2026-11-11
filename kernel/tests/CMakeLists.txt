@@ -874,12 +874,20 @@ target_link_libraries(ignis_expert_miss_path_bench PRIVATE CUDA::cudart)
 # every GPU test here (ADR 0006).
 add_executable(ignis_kernel_residency_trace_test test_residency_trace.cu)
 target_compile_definitions(ignis_kernel_residency_trace_test PRIVATE
-  IGNIS_RESIDENCY_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/residency/trace_v1.txt")
+  IGNIS_RESIDENCY_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/residency/trace_v1.txt"
+  IGNIS_RESIDENCY_REBALANCE_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/residency/trace_rebalance_v1.txt")
 target_link_libraries(ignis_kernel_residency_trace_test PRIVATE ignis_kernel ignis_vendor)
 add_test(NAME ignis_kernel_residency_trace_test COMMAND ignis_kernel_residency_trace_test)
 add_test(NAME ignis_kernel_residency_graph_test COMMAND ignis_kernel_residency_trace_test graph)
 add_test(NAME ignis_kernel_residency_split_test COMMAND ignis_kernel_residency_trace_test split)
 add_test(NAME ignis_kernel_residency_graph_split_test COMMAND ignis_kernel_residency_trace_test graph split)
+# The class pools rebalancing (vram.expert_rebalance): fixtures/residency/trace_rebalance_v1.txt, the
+# same checks with each round's rebalance in the outcomes, the LRU slots per class after every step,
+# and the slot table over extents another class cut (the relocated records' bytes among them).
+add_test(NAME ignis_kernel_residency_rebalance_test COMMAND ignis_kernel_residency_trace_test rebalance)
+add_test(NAME ignis_kernel_residency_rebalance_graph_test COMMAND ignis_kernel_residency_trace_test rebalance graph)
+add_test(NAME ignis_kernel_residency_rebalance_split_test COMMAND ignis_kernel_residency_trace_test rebalance split)
+add_test(NAME ignis_kernel_residency_rebalance_graph_split_test COMMAND ignis_kernel_residency_trace_test rebalance graph split)
 # GitHub #324 (item 7): every upload a step reads lands 2 ms late on its own stream, so a step not
 # ordered after its upload reads the old bytes every run instead of now and then. A guard on the
 # test's uploads, not a reproduction of the flake: a synchronous copy plus the delay passed.

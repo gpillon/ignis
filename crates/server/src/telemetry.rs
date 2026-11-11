@@ -328,6 +328,9 @@ pub struct Telemetry {
     /// Where the load's own counters are read, a Flash-Next load's (GitHub
     /// #301, #302): host memory, read at every tick into `metrics`.
     counter_source: Option<Arc<FlashNextCounterSource>>,
+    /// The extents the source's expert cache had moved between its class
+    /// pools at the last `ignis.residency.rebalanced` line.
+    logged_transfers: u64,
     /// The latest cancelled (or stopped, [`Telemetry::on_stopped`])
     /// requests, kept only while `metrics` is set: a request can finish in
     /// the same step its cancel is sent, and then its `Done` reaches this
@@ -374,6 +377,7 @@ impl Telemetry {
             requests: HashMap::new(),
             metrics: None,
             counter_source: None,
+            logged_transfers: 0,
             recently_cancelled: VecDeque::new(),
             recently_stopped: VecDeque::new(),
             lane_held_ms: None,
@@ -954,15 +958,37 @@ impl Telemetry {
     /// them.
     pub fn with_counter_source(&mut self, source: Option<Arc<FlashNextCounterSource>>) {
         self.counter_source = source;
+        self.logged_transfers = 0;
         self.project_counter_source();
     }
 
     /// The counter source's latest reading into the projection, when there
-    /// is one to keep up to date.
-    fn project_counter_source(&self) {
+    /// is one to keep up to date, and the `ignis.residency.rebalanced` line
+    /// when the expert cache moved an extent since the last one: the extents
+    /// moved and the LRU slots per class now, what the
+    /// `ignis_expert_cache_slots{state="capacity"}` gauge shows too.
+    fn project_counter_source(&mut self) {
+        let reading = self.counter_source.as_ref().map(|source| source.read());
         if let Some(metrics) = &self.metrics {
-            metrics.set_flash_next(self.counter_source.as_ref().map(|source| source.read()).as_ref());
+            metrics.set_flash_next(reading.as_ref());
         }
+        let Some(reading) = reading else { return };
+        if reading.transfers == self.logged_transfers {
+            return;
+        }
+        let slots = ignis_core::residency::KClass::ALL
+            .iter()
+            .map(|c| format!("{} {}", c.as_str(), reading.slots_capacity[c.index()]))
+            .collect::<Vec<_>>()
+            .join(", ");
+        tracing::debug!(
+            name: "ignis.residency.rebalanced",
+            transfers = reading.transfers,
+            moved = reading.transfers.saturating_sub(self.logged_transfers),
+            lru_slots_per_class = %slots,
+            "the expert cache's class pools moved"
+        );
+        self.logged_transfers = reading.transfers;
     }
 
     pub fn emit_interval(&mut self, occupancy: Occupancy) -> IntervalCounters {
@@ -1400,6 +1426,41 @@ mod tests {
 
         telemetry.with_counter_source(None);
         assert_eq!(metrics.render(), without, "a load without counters renders none of a dead model's");
+    }
+
+    /// Rebalancing (the expert cache's class pools following the traffic):
+    /// the capacity gauge follows the device's, and a tick after an extent
+    /// moved logs `ignis.residency.rebalanced` once, with the slots now.
+    #[test]
+    fn a_rebalance_moves_the_capacity_gauge_and_is_logged_once() {
+        use ignis_core::flash_next_counters::FlashNextCounterSource;
+        use ignis_core::ngram_table::NgramCounts;
+        use ignis_core::residency::ResidencyMirror;
+
+        let metrics = Arc::new(Metrics::new());
+        let mut telemetry = telemetry();
+        telemetry.with_metrics(Arc::clone(&metrics));
+        let mirror = Arc::new(ResidencyMirror::new());
+        let capacity = [8, 0, 0, 4, 0, 0, 0, 0];
+        let source = FlashNextCounterSource::new(Arc::clone(&mirror), capacity, Arc::new(NgramCounts::default()));
+        let events = capture_events(|| {
+            telemetry.with_counter_source(Some(Arc::new(source)));
+            telemetry.emit_interval(Occupancy::default());
+            mirror.store_capacity(&[10, 0, 0, 2, 0, 0, 0, 0], 1);
+            telemetry.emit_interval(Occupancy::default());
+            telemetry.emit_interval(Occupancy::default());
+        });
+        let lines: Vec<&serde_json::Value> =
+            events.iter().filter(|e| e["event_name"] == "ignis.residency.rebalanced").collect();
+        assert_eq!(lines.len(), 1, "one line for one move: {events:?}");
+        assert_eq!(lines[0]["severity_text"], "DEBUG");
+        assert_eq!(lines[0]["attributes"]["transfers"], 1);
+        assert_eq!(lines[0]["attributes"]["moved"], 1);
+        assert!(lines[0]["attributes"]["lru_slots_per_class"].as_str().unwrap().starts_with("gate_up_k2 10, "));
+        let text = metrics.render();
+        assert!(text.contains("\nignis_expert_cache_slots{class=\"gate_up_k2\",state=\"capacity\"} 10\n"), "{text}");
+        assert!(text.contains("\nignis_expert_cache_slots{class=\"gate_up_k4\",state=\"capacity\"} 2\n"), "{text}");
+        assert!(text.contains("\nignis_expert_cache_transfers_total 1\n"), "{text}");
     }
 
     #[test]
