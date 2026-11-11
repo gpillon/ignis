@@ -36,7 +36,10 @@
 //
 // --rows times one row count only (default 1, 3 and 8) and gives pages to that many lanes only,
 // --context a list of contexts (default 1,024, 8,192 and 65,536), --variant one variant beside
-// today. The K/V and indexer pages take about 22 KB per 64 tokens per lane per layer: 2.2 GB at
+// today. --columns K1 (2..8): verify calls of that many columns a lane instead (rows K1, 2 K1, ...
+// up to 8; lane i's columns from its position on), with the call's indexer key records; the
+// written-row words are then gathered at each lane's first column only (the CTest
+// test_flash_next_qsa_half holds every word of a verify call). The K/V and indexer pages take about 22 KB per 64 tokens per lane per layer: 2.2 GB at
 // 65,536 tokens and eight lanes, 8.7 GB at 262,144 tokens and eight lanes, 1.1 GB at one.
 
 #include "flash_next/fusion.h"
@@ -320,10 +323,13 @@ int main(int argc, char **argv) {
   int replays = 30;
   int only_rows = 0;
   int bound = 262144;
+  int columns = 1;
   std::vector<int> contexts = {1024, 8192, 65536};
   std::string only_variant;
   for (int i = 1; i + 1 < argc; i += 2) {
-    if (std::strcmp(argv[i], "--layers") == 0) {
+    if (std::strcmp(argv[i], "--columns") == 0) {
+      columns = std::min(kMaxRows, std::max(1, std::atoi(argv[i + 1])));
+    } else if (std::strcmp(argv[i], "--layers") == 0) {
       layers = std::max(1, std::atoi(argv[i + 1]));
     } else if (std::strcmp(argv[i], "--replays") == 0) {
       replays = std::max(1, std::atoi(argv[i + 1]));
@@ -482,6 +488,12 @@ int main(int argc, char **argv) {
   auto *ref_rows = static_cast<uint32_t *>(device_alloc(written_capacity));
   auto *poisoned_rows = static_cast<uint32_t *>(device_alloc(written_capacity));
   auto *d_count = static_cast<unsigned long long *>(device_alloc(sizeof(unsigned long long)));
+  // A verify call's records (--columns): every layer's raw indexer keys, [layer][kMaxRows][IXD] BF16.
+  fn::VerifyRecords records;
+  records.rows = kMaxRows;
+  records.valid_columns = d_zero;  // the attention half reads none of the GDN records
+  records.indexer_layer_bytes = static_cast<std::size_t>(kMaxRows) * IXD * 2;
+  records.indexer_keys = device_alloc(records.indexer_layer_bytes * layers);
 
   cudaStream_t stream = nullptr;
   CUDA_OK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
@@ -541,7 +553,12 @@ int main(int argc, char **argv) {
     CUDA_OK(cudaMemcpy(state0, state, state_bytes, cudaMemcpyDeviceToDevice));
     CUDA_OK(cudaDeviceSynchronize());
 
-    for (int rows : {1, 3, 8}) {
+    std::vector<int> row_counts = {1, 3, 8};
+    if (columns > 1) {
+      row_counts.clear();
+      for (int rows = columns; rows <= kMaxRows; rows += columns) row_counts.push_back(rows);
+    }
+    for (int rows : row_counts) {
       if (only_rows > 0 && rows != only_rows) continue;
       // The written rows' words of this row count's lanes (written_words lays them out first).
       const std::size_t rows_written = static_cast<std::size_t>(layers) * rows * kWrittenWords * 4;
@@ -569,11 +586,12 @@ int main(int argc, char **argv) {
         min_free = std::min(min_free, free_now);
       }
       fn::Batch batch;
-      batch.lanes = rows;
-      batch.tokens = 1;
+      batch.lanes = rows / columns;
+      batch.tokens = columns;
       batch.slots = d_slots;
       batch.positions = d_positions;
       batch.max_visible = bound;
+      batch.verify = columns > 1 ? &records : nullptr;
       const void *start = hidden0;
 
       // The halves of one variant on `stream`.
@@ -595,7 +613,7 @@ int main(int argc, char **argv) {
                 return false;
               }
             } else if (qsa::run_decode(g, kv_of(l), paged_of(l), rope, lw.qsa, batch, x, selection, y, scratch, stream,
-                                       side, v.route) != 0) {
+                                       side, v.route, l) != 0) {
               return false;
             }
           }

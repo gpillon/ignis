@@ -22,8 +22,13 @@
 // divided by the layers. Timing wants the card to itself.
 //
 //   ignis_kernel_flash_next_gdn_round_bench [--layers 36] [--replays 30] [--rows N] [--variant NAME]
+//                                           [--columns K1]
 //
 // --rows times one row count only (default 1, 3 and 8); --variant one variant beside today.
+// --columns (2..8): verify calls of that many columns a lane instead (1, 2, ... lanes up to 8 rows),
+// with their records (every column valid); `today` is gdn::run's verify route (the vendored replay
+// record), the variants the chain's verify form (gdn_decode.h run_verify, fused only); the bits
+// compare the records too, and the lane states must not move.
 
 #include "flash_next/fusion.h"
 #include "flash_next/gdn.h"
@@ -259,9 +264,12 @@ int main(int argc, char **argv) {
   int layers = 36;
   int replays = 30;
   int only_rows = 0;
+  int columns = 1;
   std::string only_variant;
   for (int i = 1; i + 1 < argc; i += 2) {
-    if (std::strcmp(argv[i], "--layers") == 0) {
+    if (std::strcmp(argv[i], "--columns") == 0) {
+      columns = std::min(kMaxRows, std::max(1, std::atoi(argv[i + 1])));
+    } else if (std::strcmp(argv[i], "--layers") == 0) {
       layers = std::max(1, std::atoi(argv[i + 1]));
     } else if (std::strcmp(argv[i], "--replays") == 0) {
       replays = std::max(1, std::atoi(argv[i + 1]));
@@ -320,11 +328,41 @@ int main(int argc, char **argv) {
 
   double saved_one_row = -1e30;
   std::string best_one_row;
-  for (int rows : {1, 3, 8}) {
+  const bool verifying = columns > 1;
+  std::vector<int> row_counts = {1, 3, 8};
+  if (verifying) {
+    row_counts.clear();
+    for (int rows = columns; rows <= kMaxRows; rows += columns) row_counts.push_back(rows);
+  }
+  // A verify call's records, every layer's (verify.cu's layout at kMaxRows rows), and its valid
+  // columns: every column of every lane.
+  constexpr std::size_t kKeyRecord = static_cast<std::size_t>(kMaxRows) * fn::gdn::kKeyWidth * 2;
+  constexpr std::size_t kValueRecord = static_cast<std::size_t>(kMaxRows) * VW * 2;
+  constexpr std::size_t kGateRecord = (static_cast<std::size_t>(kMaxRows) * VH * 8 + 255) / 256 * 256;
+  constexpr std::size_t kConvRecord = static_cast<std::size_t>(kMaxRows) * C * 2;
+  const std::size_t record_layer = kKeyRecord + kValueRecord + kGateRecord + kConvRecord;
+  const std::size_t record_bytes = record_layer * layers;
+  auto *record_planes = static_cast<uint8_t *>(device_alloc(record_bytes));
+  auto *record_ref = static_cast<uint8_t *>(device_alloc(record_bytes));
+  auto *d_valid = static_cast<int32_t *>(device_alloc(kMaxRows * sizeof(int32_t)));
+  {
+    const std::vector<int32_t> valid(kMaxRows, columns);
+    CUDA_OK(cudaMemcpy(d_valid, valid.data(), valid.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+  }
+  fn::VerifyRecords records;
+  records.valid_columns = d_valid;
+  records.rows = kMaxRows;
+  records.gdn_key = record_planes;
+  records.gdn_value = record_planes + kKeyRecord;
+  records.gdn_gate = record_planes + kKeyRecord + kValueRecord;
+  records.gdn_conv = record_planes + kKeyRecord + kValueRecord + kGateRecord;
+  records.gdn_layer_bytes = record_layer;
+  for (int rows : row_counts) {
     if (only_rows > 0 && rows != only_rows) continue;
+    const int lanes = rows / columns;
     // Lane i at slot (3 i + 1) % 8: scattered, and a permutation of the pool at eight lanes.
-    std::vector<int32_t> slots(static_cast<std::size_t>(rows));
-    for (int i = 0; i < rows; ++i) slots[static_cast<std::size_t>(i)] = (3 * i + 1) % kSlots;
+    std::vector<int32_t> slots(static_cast<std::size_t>(lanes));
+    for (int i = 0; i < lanes; ++i) slots[static_cast<std::size_t>(i)] = (3 * i + 1) % kSlots;
     auto *d_slots = static_cast<int32_t *>(device_alloc(kMaxRows * sizeof(int32_t)));
     CUDA_OK(cudaMemcpy(d_slots, slots.data(), slots.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
     const std::size_t hidden_bytes = static_cast<std::size_t>(rows) * kWidth * 2;
@@ -341,9 +379,10 @@ int main(int argc, char **argv) {
     ninfer::DeviceArena scratch(std::max(fn::fn_hc_mix_scratch_bytes(g, rows), fn::fn_gdn_layer_scratch_bytes(g, rows)) +
                                 (1u << 20));
     fn::Batch batch;
-    batch.lanes = rows;
-    batch.tokens = 1;
+    batch.lanes = lanes;
+    batch.tokens = columns;
     batch.slots = d_slots;
+    batch.verify = verifying ? &records : nullptr;
 
     const auto state_of = [&](int l) {
       fn::gdn::State s;
@@ -365,8 +404,10 @@ int main(int argc, char **argv) {
         pending = fn::PendingInject{};
         if (!v.mix_only) {
           const fn::GdnWeights &gw = w[static_cast<std::size_t>(l)].gdn;
-          const int32_t rc = v.today ? fn::gdn::run(g, state_of(l), gw, batch, x, y, scratch, stream)
-                                     : fn::gdn::run_decode(g, state_of(l), gw, batch, x, y, scratch, stream, v.route);
+          const int32_t rc =
+              v.today     ? fn::gdn::run(g, state_of(l), gw, batch, x, y, scratch, stream, l)
+              : verifying ? fn::gdn::run_verify(g, state_of(l), gw, batch, x, y, scratch, stream, l, v.route)
+                          : fn::gdn::run_decode(g, state_of(l), gw, batch, x, y, scratch, stream, v.route);
           if (rc != 0) return false;
         }
         pending.y = y;
@@ -385,9 +426,11 @@ int main(int argc, char **argv) {
       CUDA_OK(cudaMemset(scratch.base(), 0xFF, scratch.capacity()));
       CUDA_OK(cudaMemset(x, 0xFF, xy_bytes));
       CUDA_OK(cudaMemset(y, 0xFF, xy_bytes));
+      CUDA_OK(cudaMemset(record_planes, 0xA5, record_bytes));
       CUDA_OK(cudaDeviceSynchronize());
     };
-    // Words differing from today's graph run: residual + y, conv taps, recurrent states.
+    // Words differing from today's graph run: residual + y (+ a verify call's records), conv taps,
+    // recurrent states.
     struct Diff {
       unsigned long long out = 0, taps = 0, states = 0;
       bool zero() const { return out == 0 && taps == 0 && states == 0; }
@@ -395,7 +438,8 @@ int main(int argc, char **argv) {
     const auto diff = [&] {
       CUDA_OK(cudaStreamSynchronize(stream));
       Diff d;
-      d.out = mismatches(hidden, hidden_ref, hidden_bytes, d_count) + mismatches(y, y_ref, xy_bytes, d_count);
+      d.out = mismatches(hidden, hidden_ref, hidden_bytes, d_count) + mismatches(y, y_ref, xy_bytes, d_count) +
+              (verifying ? mismatches(record_planes, record_ref, record_bytes, d_count) : 0);
       d.taps = mismatches(conv, conv_ref, conv_bytes, d_count);
       d.states = mismatches(rec, rec_ref, rec_bytes, d_count);
       return d;
@@ -407,6 +451,7 @@ int main(int argc, char **argv) {
     mix.mix_only = true;
     variants.push_back(mix);
     for (const Variant &v : all_variants()) {
+      if (verifying && !v.today && !v.route.fused) continue;  // run_verify is the fused route's
       if (v.today || only_variant.empty() || v.name == only_variant) variants.push_back(v);
     }
     std::vector<cudaGraphExec_t> execs(variants.size(), nullptr);
@@ -436,7 +481,9 @@ int main(int argc, char **argv) {
         CUDA_OK(cudaMemcpy(y_ref, y, xy_bytes, cudaMemcpyDeviceToDevice));
         CUDA_OK(cudaMemcpy(conv_ref, conv, conv_bytes, cudaMemcpyDeviceToDevice));
         CUDA_OK(cudaMemcpy(rec_ref, rec, rec_bytes, cudaMemcpyDeviceToDevice));
-        // The comparison's power: a finite residual, lane states that moved.
+        CUDA_OK(cudaMemcpy(record_ref, record_planes, record_bytes, cudaMemcpyDeviceToDevice));
+        // The comparison's power: a finite residual, lane states that moved (a verify call's: left as
+        // they were, its records written).
         CUDA_OK(cudaMemset(d_count, 0, sizeof(unsigned long long)));
         count_nonfinite<<<256, 256>>>(static_cast<const uint16_t *>(hidden_ref), hidden_bytes / 2, d_count);
         CUDA_OK(cudaGetLastError());
@@ -446,7 +493,14 @@ int main(int argc, char **argv) {
         const unsigned long long moved_states = mismatches(rec_ref, rec0, rec_bytes, d_count);
         std::printf("rows %d: today's run: %llu non-finite residual values, %llu conv tap and %llu state words moved\n",
                     rows, nonfinite, moved_taps, moved_states);
-        if (nonfinite != 0 || moved_taps == 0 || moved_states == 0) {
+        if (verifying) {
+          CUDA_OK(cudaMemset(record_planes, 0xA5, record_bytes));
+          const unsigned long long recorded = mismatches(record_ref, record_planes, record_bytes, d_count);
+          if (nonfinite != 0 || moved_taps != 0 || moved_states != 0 || recorded == 0) {
+            std::fprintf(stderr, "rows %d: today's verify run moved a lane state or recorded nothing\n", rows);
+            return 1;
+          }
+        } else if (nonfinite != 0 || moved_taps == 0 || moved_states == 0) {
           std::fprintf(stderr, "rows %d: today's run has no power for the bit comparison\n", rows);
           return 1;
         }
@@ -489,7 +543,8 @@ int main(int argc, char **argv) {
     for (std::size_t i = 0; i < variants.size(); ++i) {
       if (variants[i].today) today_us = per_layer[i];
     }
-    std::printf("rows %d (lanes at slots", rows);
+    std::printf("rows %d%s (lanes at slots", rows,
+                verifying ? (" = " + std::to_string(lanes) + " verify lane(s) of " + std::to_string(columns)).c_str() : "");
     for (int32_t s : slots) std::printf(" %d", s);
     std::printf(")\n");
     std::printf("  %-15s %10s %10s %10s %8s  %-12s %s\n", "variant", "half us", "core us", "saved us", "kernels",

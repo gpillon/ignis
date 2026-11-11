@@ -16,6 +16,12 @@
 //            round, and the whole store after the last (K/V codes and metadata, block and tail
 //            keys, residual window, ring), word for word. At 1, 3 and 8 lanes, and at 3 lanes with
 //            rope deltas (a decode after an image).
+//   verify   the same for verify calls (fusion.h's QsaBranchVerify: k + 1 columns a lane, each
+//            column attending to its lane's earlier columns as fresh rows): indexer::run then
+//            qsa::run with the call's records against run_decode's routes, every round's output,
+//            selection and recorded raw keys and the store after the last, at windows of 1, 2, 3
+//            and 7 drafts on one lane, 1 and 3 on two, 1 on three (8 rows at most), and 2 on two
+//            lanes with rope deltas; admits takes them and refuses a verify call's other shapes.
 //   power    the same comparison sees a round from another input in all three parts.
 //
 // ADR 0006 / docs/agents/testing.md: no SKIP_RETURN_CODE; a missing GPU fails.
@@ -387,6 +393,56 @@ int main() {
     fn::Batch deltas_call = b;
     deltas_call.rope_deltas = d_deltas;
     check(qsa::decode_half_admits(g, store.kv(0), w[0], deltas_call), "admits: rope deltas are taken");
+    // Verify calls (QsaBranchVerify).
+    std::vector<uint8_t> no_keys(1);
+    fn::VerifyRecords verify_records;
+    verify_records.rows = 8;
+    verify_records.indexer_keys = no_keys.data();  // never dereferenced by the admits
+    fn::Batch verify = b;
+    verify.verify = &verify_records;
+    for (const auto &[lanes, columns] : {std::pair<int, int>{1, 2}, {1, 8}, {2, 4}, {4, 2}}) {
+      verify.lanes = lanes;
+      verify.tokens = columns;
+      check(qsa::verify_half_admits(g, store.kv(0), w[0], verify) && !qsa::decode_half_admits(g, store.kv(0), w[0], verify),
+            "admits: a verify call of " + std::to_string(lanes) + " x " + std::to_string(columns) + " is the verify half's");
+    }
+    verify.lanes = 2;
+    verify.tokens = 3;
+    check(qsa::verify_half_taken(g, store.kv(0), w[0], verify), "admits: both switches on take a verify call");
+    fn::set_fused(fn::Fusion::QsaBranchVerify, false);
+    check(!qsa::verify_half_taken(g, store.kv(0), w[0], verify), "admits: QsaBranchVerify off keeps today's verify chain");
+    fn::set_fused(fn::Fusion::QsaBranchVerify, true);
+    fn::set_fused(fn::Fusion::QsaBranch, false);
+    check(!qsa::verify_half_taken(g, store.kv(0), w[0], verify), "admits: QsaBranch off keeps today's verify chain");
+    fn::set_fused(fn::Fusion::QsaBranch, true);
+    const auto verify_refused = [&](fn::Batch call, const char *what) {
+      check(!qsa::verify_half_admits(g, store.kv(0), w[0], call), std::string("admits: the verify half refuses ") + what);
+    };
+    fn::Batch one_column = verify;
+    one_column.tokens = 1;
+    verify_refused(one_column, "a verify call of one column");
+    fn::Batch over_records = verify;
+    over_records.lanes = 3;
+    over_records.tokens = 3;
+    verify_refused(over_records, "more rows than its records hold");
+    fn::VerifyRecords keyless = verify_records;
+    keyless.indexer_keys = nullptr;
+    fn::Batch no_records = verify;
+    no_records.verify = &keyless;
+    verify_refused(no_records, "records without the indexer's keys");
+    fn::VerifyRecords wide_records = verify_records;
+    wide_records.rows = 16;
+    fn::Batch wide = verify;
+    wide.verify = &wide_records;
+    wide.lanes = 3;
+    wide.tokens = 4;
+    verify_refused(wide, "more rows than the GEMV's 8");
+    fn::Batch verify_axes = verify;
+    verify_axes.rope_positions = d_positions;
+    verify_refused(verify_axes, "a span's three axes");
+    fn::Batch verify_chunk = verify;
+    verify_chunk.verify = nullptr;
+    verify_refused(verify_chunk, "a call of several tokens a lane without records");
   }
 
   // ---- bits -----------------------------------------------------------------------------------
@@ -394,52 +450,77 @@ int main() {
   // store after the last round, eagerly or replaying one captured round per path.
   enum class Path { Today, Fork, Post, Both };
   const char *path_names[] = {"today", "fork", "post", "fork+post"};
+  // A verify call's records: both layers' raw indexer keys, [layer][kMaxLanes rows][IXD] BF16.
+  constexpr std::size_t kRecordLayerBytes = static_cast<std::size_t>(kMaxLanes) * IXD * 2;
+  auto *records_keys = static_cast<uint8_t *>(device_alloc(kRecordLayerBytes * kLayers));
+  fn::VerifyRecords records;
+  records.rows = kMaxLanes;
+  records.indexer_keys = records_keys;
+  records.indexer_layer_bytes = kRecordLayerBytes;
+  records.valid_columns = d_zero;  // the attention half reads none of the GDN records
   struct Run {
-    std::vector<uint8_t *> y, sel;  // [round * kLayers + layer]
+    std::vector<uint8_t *> y, sel, keys;  // [round * kLayers + layer]; keys [round]
     uint8_t *store = nullptr;
   };
-  const auto make_run = [&](int lanes) {
+  const auto make_run = [&](int rows) {
     Run run;
     for (int i = 0; i < kRounds * kLayers; ++i) {
-      run.y.push_back(static_cast<uint8_t *>(device_alloc(static_cast<std::size_t>(lanes) * kHidden * 2)));
-      run.sel.push_back(static_cast<uint8_t *>(device_alloc(static_cast<std::size_t>(lanes) * (kSelWidth + 1) * 4)));
+      run.y.push_back(static_cast<uint8_t *>(device_alloc(static_cast<std::size_t>(rows) * kHidden * 2)));
+      run.sel.push_back(static_cast<uint8_t *>(device_alloc(static_cast<std::size_t>(rows) * (kSelWidth + 1) * 4)));
     }
+    for (int r = 0; r < kRounds; ++r) run.keys.push_back(static_cast<uint8_t *>(device_alloc(kRecordLayerBytes * kLayers)));
     run.store = static_cast<uint8_t *>(device_alloc(store.bytes));
     return run;
   };
   const auto free_run = [](Run &run) {
     for (uint8_t *p : run.y) CUDA_OK(cudaFree(p));
     for (uint8_t *p : run.sel) CUDA_OK(cudaFree(p));
+    for (uint8_t *p : run.keys) CUDA_OK(cudaFree(p));
     CUDA_OK(cudaFree(run.store));
   };
 
-  for (const int lanes : {1, 3, 8, -3}) {  // -3: three lanes with rope deltas
-    const int n = lanes < 0 ? -lanes : lanes;
-    const bool with_deltas = lanes < 0;
-    const std::string label = std::to_string(n) + " lane(s)" + (with_deltas ? " with rope deltas" : "");
-    const std::size_t x_bytes = static_cast<std::size_t>(n) * kHidden * 2;
+  // {lanes, columns a lane (several: a verify call), rope deltas}
+  struct Shape {
+    int lanes, columns;
+    bool deltas;
+  };
+  const Shape shapes[] = {{1, 1, false}, {3, 1, false}, {8, 1, false}, {3, 1, true},  {1, 2, false},
+                          {1, 3, false}, {1, 4, false}, {1, 8, false}, {2, 2, false}, {2, 4, false},
+                          {3, 2, false}, {2, 3, true}};
+  for (const Shape &shape : shapes) {
+    const int n = shape.lanes;
+    const int cols = shape.columns;
+    const int rows = n * cols;
+    const bool with_deltas = shape.deltas;
+    const bool verifying = cols > 1;
+    const std::string label = std::to_string(n) + " lane(s)" +
+                              (verifying ? " of " + std::to_string(cols) + " verify columns" : std::string()) +
+                              (with_deltas ? " with rope deltas" : "");
+    const std::size_t x_bytes = static_cast<std::size_t>(rows) * kHidden * 2;
     // Each (round, layer)'s input; the power run's from another draw.
     auto *xs = static_cast<__nv_bfloat16 *>(device_alloc(x_bytes * kRounds * kLayers));
     auto *xs_other = static_cast<__nv_bfloat16 *>(device_alloc(x_bytes * kRounds * kLayers));
-    bf16_fill(xs, x_bytes / 2 * kRounds * kLayers, 0x91 + n, -1.0F, 1.0F);
-    bf16_fill(xs_other, x_bytes / 2 * kRounds * kLayers, 0xA7 + n, -1.0F, 1.0F);
+    bf16_fill(xs, x_bytes / 2 * kRounds * kLayers, 0x91 + rows, -1.0F, 1.0F);
+    bf16_fill(xs_other, x_bytes / 2 * kRounds * kLayers, 0xA7 + rows, -1.0F, 1.0F);
     // Per layer: its output and selection, which the run copies out after each round.
+    const std::size_t sel_bytes = static_cast<std::size_t>(rows) * (kSelWidth + 1) * 4;
     std::vector<void *> y(kLayers), sel(kLayers);
     for (int l = 0; l < kLayers; ++l) {
       y[static_cast<std::size_t>(l)] = device_alloc(x_bytes);
-      sel[static_cast<std::size_t>(l)] = device_alloc(static_cast<std::size_t>(n) * (kSelWidth + 1) * 4);
+      sel[static_cast<std::size_t>(l)] = device_alloc(sel_bytes);
     }
-    const std::size_t arena = std::max(fn::fn_indexer_select_scratch_bytes(g, n, kBound),
-                                       fn::fn_qsa_attention_scratch_bytes(g, n, n)) +
+    const std::size_t arena = std::max(fn::fn_indexer_select_scratch_bytes(g, rows, kBound),
+                                       fn::fn_qsa_attention_scratch_bytes(g, rows, rows)) +
                               (1u << 20);
     ninfer::DeviceArena scratch(arena);
     fn::Batch batch;
     batch.lanes = n;
-    batch.tokens = 1;
+    batch.tokens = cols;
     batch.slots = d_slots;
     batch.positions = d_positions;
     batch.rope_deltas = with_deltas ? d_deltas : nullptr;
     batch.max_visible = kBound;
+    batch.verify = verifying ? &records : nullptr;
     const __nv_bfloat16 *inputs = xs;
     int round_at = 0;  // the round the eager run's inputs are taken from
 
@@ -448,8 +529,8 @@ int main() {
       for (int l = 0; l < kLayers; ++l) {
         fn::Selection selection;
         selection.tokens = static_cast<int32_t *>(sel[static_cast<std::size_t>(l)]);
-        selection.counts = selection.tokens + static_cast<std::size_t>(n) * kSelWidth;
-        const __nv_bfloat16 *x = inputs + (static_cast<std::size_t>(round_at) * kLayers + l) * n * kHidden;
+        selection.counts = selection.tokens + static_cast<std::size_t>(rows) * kSelWidth;
+        const __nv_bfloat16 *x = inputs + (static_cast<std::size_t>(round_at) * kLayers + l) * rows * kHidden;
         void *yl = y[static_cast<std::size_t>(l)];
         int32_t rc = 0;
         if (p == Path::Today) {
@@ -460,7 +541,7 @@ int main() {
         } else {
           const qsa::DecodeRoute route{p != Path::Post, p != Path::Fork};
           rc = qsa::run_decode(g, store.kv(l), store.paged(l), rope, w[static_cast<std::size_t>(l)], batch, x, selection,
-                               yl, scratch, g_stream, side, route);
+                               yl, scratch, g_stream, side, route, l);
         }
         if (rc != 0) return false;
       }
@@ -473,9 +554,9 @@ int main() {
       CUDA_OK(cudaMemcpyAsync(store.base, store.saved, store.bytes, cudaMemcpyDeviceToDevice, g_stream));
       CUDA_OK(cudaMemsetAsync(scratch.base(), 0xFF, scratch.capacity(), g_stream));
       for (int l = 0; l < kLayers; ++l) {
-        CUDA_OK(cudaMemsetAsync(sel[static_cast<std::size_t>(l)], 0xFF, static_cast<std::size_t>(n) * (kSelWidth + 1) * 4,
-                                g_stream));
+        CUDA_OK(cudaMemsetAsync(sel[static_cast<std::size_t>(l)], 0xFF, sel_bytes, g_stream));
       }
+      CUDA_OK(cudaMemsetAsync(records_keys, 0xA5, kRecordLayerBytes * kLayers, g_stream));
       cudaGraphExec_t exec = nullptr;
       if (graph) {
         inputs = graph_x;
@@ -497,12 +578,12 @@ int main() {
       }
       for (int r = 0; r < kRounds; ++r) {
         std::vector<int32_t> positions(kMaxLanes);
-        for (int i = 0; i < kMaxLanes; ++i) positions[static_cast<std::size_t>(i)] = kFirst[i] + r;
+        for (int i = 0; i < kMaxLanes; ++i) positions[static_cast<std::size_t>(i)] = kFirst[i] + r * cols;
         CUDA_OK(cudaMemcpyAsync(d_positions, positions.data(), kMaxLanes * 4, cudaMemcpyHostToDevice, g_stream));
         CUDA_OK(cudaStreamSynchronize(g_stream));  // `positions` is the host's
         if (graph) {
-          CUDA_OK(cudaMemcpyAsync(graph_x, source + static_cast<std::size_t>(r) * kLayers * n * kHidden, x_bytes * kLayers,
-                                  cudaMemcpyDeviceToDevice, g_stream));
+          CUDA_OK(cudaMemcpyAsync(graph_x, source + static_cast<std::size_t>(r) * kLayers * rows * kHidden,
+                                  x_bytes * kLayers, cudaMemcpyDeviceToDevice, g_stream));
           CUDA_OK(cudaGraphLaunch(exec, g_stream));
         } else {
           round_at = r;
@@ -514,34 +595,40 @@ int main() {
         for (int l = 0; l < kLayers; ++l) {
           const auto at = static_cast<std::size_t>(r) * kLayers + l;
           CUDA_OK(cudaMemcpyAsync(run.y[at], y[static_cast<std::size_t>(l)], x_bytes, cudaMemcpyDeviceToDevice, g_stream));
-          CUDA_OK(cudaMemcpyAsync(run.sel[at], sel[static_cast<std::size_t>(l)],
-                                  static_cast<std::size_t>(n) * (kSelWidth + 1) * 4, cudaMemcpyDeviceToDevice, g_stream));
+          CUDA_OK(cudaMemcpyAsync(run.sel[at], sel[static_cast<std::size_t>(l)], sel_bytes, cudaMemcpyDeviceToDevice,
+                                  g_stream));
         }
+        CUDA_OK(cudaMemcpyAsync(run.keys[static_cast<std::size_t>(r)], records_keys, kRecordLayerBytes * kLayers,
+                                cudaMemcpyDeviceToDevice, g_stream));
       }
       CUDA_OK(cudaMemcpyAsync(run.store, store.base, store.bytes, cudaMemcpyDeviceToDevice, g_stream));
       CUDA_OK(cudaStreamSynchronize(g_stream));
       if (exec != nullptr) CUDA_OK(cudaGraphExecDestroy(exec));
     };
-    // Words of `got` that differ from `want`: outputs, selections, store.
+    // Words of `got` that differ from `want`: outputs, selections, store, recorded keys.
     struct Diff {
-      unsigned long long out = 0, sel = 0, store = 0;
+      unsigned long long out = 0, sel = 0, store = 0, keys = 0;
     };
     const auto diff = [&](const Run &got, const Run &want) {
       Diff d;
       for (int i = 0; i < kRounds * kLayers; ++i) {
         d.out += mismatches(got.y[static_cast<std::size_t>(i)], want.y[static_cast<std::size_t>(i)], x_bytes);
-        d.sel += mismatches(got.sel[static_cast<std::size_t>(i)], want.sel[static_cast<std::size_t>(i)],
-                            static_cast<std::size_t>(n) * (kSelWidth + 1) * 4);
+        d.sel += mismatches(got.sel[static_cast<std::size_t>(i)], want.sel[static_cast<std::size_t>(i)], sel_bytes);
+      }
+      for (int r = 0; r < kRounds; ++r) {
+        d.keys += mismatches(got.keys[static_cast<std::size_t>(r)], want.keys[static_cast<std::size_t>(r)],
+                             kRecordLayerBytes * kLayers);
       }
       d.store = mismatches(got.store, want.store, store.bytes);
       return d;
     };
     const auto text = [](const Diff &d) {
       return std::to_string(d.out) + " out, " + std::to_string(d.sel) + " sel, " + std::to_string(d.store) +
-             " store words";
+             " store, " + std::to_string(d.keys) + " recorded key words";
     };
+    const auto same = [](const Diff &d) { return d.out == 0 && d.sel == 0 && d.store == 0 && d.keys == 0; };
 
-    Run today = make_run(n);
+    Run today = make_run(rows);
     rounds(Path::Today, false, today, xs);
     // The reference's own power: finite outputs, a store that moved, lists that choose (a token
     // older than the newest 2,051) on the lanes past the threshold.
@@ -563,11 +650,11 @@ int main() {
       int chosen = 0, sparse_rows = 0;
       for (int r = 0; r < kRounds; ++r) {
         for (int l = 0; l < kLayers; ++l) {
-          std::vector<int32_t> lists(static_cast<std::size_t>(n) * (kSelWidth + 1));
+          std::vector<int32_t> lists(static_cast<std::size_t>(rows) * (kSelWidth + 1));
           CUDA_OK(cudaMemcpy(lists.data(), today.sel[static_cast<std::size_t>(r) * kLayers + l], lists.size() * 4,
                              cudaMemcpyDeviceToHost));
-          for (int i = 0; i < n; ++i) {
-            const int32_t visible = kFirst[i] + r + 1;
+          for (int i = 0; i < rows; ++i) {
+            const int32_t visible = kFirst[i / cols] + r * cols + i % cols + 1;
             if (visible <= kSelWidth + 256) continue;
             ++sparse_rows;
             bool older = false;
@@ -583,30 +670,31 @@ int main() {
             label + ": every row past the threshold chooses (" + std::to_string(chosen) + " of " +
                 std::to_string(sparse_rows) + ")");
     }
-    // power: today's rounds from another input differ in every part.
+    // power: today's rounds from another input differ in every part (a verify call's recorded keys
+    // too; a decode call records none).
     {
-      Run other = make_run(n);
+      Run other = make_run(rows);
       rounds(Path::Today, false, other, xs_other);
       const Diff d = diff(other, today);
-      check(d.out > 0 && d.sel > 0 && d.store > 0, label + ": power: another input shows in every part (" + text(d) + ")");
+      check(d.out > 0 && d.sel > 0 && d.store > 0 && (d.keys > 0) == verifying,
+            label + ": power: another input shows in every part (" + text(d) + ")");
       free_run(other);
     }
     for (const Path p : {Path::Fork, Path::Post, Path::Both}) {
       for (const bool graph : {false, true}) {
-        Run got = make_run(n);
+        Run got = make_run(rows);
         rounds(p, graph, got, xs);
         const Diff d = diff(got, today);
-        check(d.out == 0 && d.sel == 0 && d.store == 0, label + ", " + path_names[static_cast<int>(p)] +
-                                                            (graph ? " (graph)" : " (eager)") + ": " + text(d));
+        check(same(d), label + ", " + path_names[static_cast<int>(p)] + (graph ? " (graph)" : " (eager)") + ": " + text(d));
         free_run(got);
       }
     }
     // Today's route from its own graph, for the graph = eager rule.
     {
-      Run got = make_run(n);
+      Run got = make_run(rows);
       rounds(Path::Today, true, got, xs);
       const Diff d = diff(got, today);
-      check(d.out == 0 && d.sel == 0 && d.store == 0, label + ", today (graph): " + text(d));
+      check(same(d), label + ", today (graph): " + text(d));
       free_run(got);
     }
     free_run(today);
