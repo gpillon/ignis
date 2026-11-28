@@ -1327,3 +1327,85 @@ fn an_admission_that_retained_state_and_every_move_together_cannot_cover_gives_u
     }
     run.assert_no_work_lost();
 }
+
+// ── GitHub #765: a move counts only where it can happen ────────────────────
+
+#[test]
+fn a_move_with_no_tier_below_to_take_its_victim_counts_for_no_admission() {
+    // As in the advance-it-arrives case above, on a load with neither KV-RAM
+    // nor a disk: A, an Agent, decodes on 30 pages, P left its checkpoint on
+    // the device, 5 pages, and I, Interactive, needs 63, which the 29 free,
+    // the checkpoint and A's 30 would cover. A has nowhere to go, so I waits
+    // for A and the checkpoint stays on the device all the while. Once A is
+    // done the 59 free and the checkpoint cover I: the checkpoint goes for
+    // it and I enters. Before #765 the checkpoint went in I's first advance,
+    // for a move that could not happen.
+    let compute = Arc::new(MockCompute::new());
+    let mut run = Run::new(ConcreteScheduler::with_config(
+        SchedulerConfig { host_capacity_bytes: 0, ..reuse_pool() },
+        compute.clone(),
+    ));
+    let a = run.submit(live(100, 476), RequestClass::Agent); // 30 pages
+    let p = run.submit(agent_turn(), RequestClass::Interactive); // 24 pages and a tail page
+    run.until(|run| run.done(p));
+    assert_eq!(run.sched.retained_tail_pages(), 1, "P left its checkpoint");
+
+    let i = run.submit(live(500, 1000), RequestClass::Interactive); // 63 pages
+    while !run.done(a) {
+        run.step();
+        assert_eq!(run.state(i), Some(RequestState::Admitted), "I waits for A");
+        assert_eq!(run.sched.retained_tail_pages(), 1, "the checkpoint's tail page stays");
+        assert_eq!(run.sched.prefix_pinned_pages(), 4, "and so do the pages below it");
+    }
+    assert!(!run.has(retained_state_given_up), "no retained state was discarded while I waited");
+    run.until(|run| run.state(i) == Some(RequestState::Running));
+    assert!(run.has(retained_state_given_up), "the checkpoint went for I once A was done");
+    assert!(!run.moved_any(), "nothing moved");
+    run.to_idle();
+    for (r, max) in [(a, 476), (p, 300), (i, 1000)] {
+        assert_eq!(run.tokens(r), expected(&compute, r, max), "{r} generated all of it, unbroken");
+    }
+    run.assert_no_work_lost();
+}
+
+#[test]
+fn a_need_counts_the_block_two_victims_free_only_together() {
+    // P, an Interactive turn, is done and left its two-page system block as a
+    // retained prefix, the two-page link over it that its checkpoint stands
+    // on, and the checkpoint's tail page. V and W, Agents opening with the
+    // block, claimed it and decode on 20 pages of their own each; 19 are
+    // free. I, Interactive, needs 63. The link and the tail page are retained
+    // state alone: 3 pages. Moving V and W frees their 40, and the block once
+    // both have gone and its retention with them: 19 + 3 + 40 + 2 = 64 cover
+    // I. Counted a victim at a time, each sees the other's reference on the
+    // block and 62 fall short. The retained state goes first, V and W move,
+    // and I enters in the advance it arrives. Before #765 the retained state
+    // went and nothing moved: I waited for V and W to end.
+    let compute = Arc::new(MockCompute::new());
+    let mut run = Run::new(ConcreteScheduler::with_config(reuse_pool(), compute.clone()));
+    let p = run.submit(agent_turn_with_block(), RequestClass::Interactive);
+    run.until(|run| run.done(p));
+    assert_eq!(run.sched.prefix_pinned_pages(), 4, "P left its block and the link over it");
+    let on_the_block = |own: u32| input(tokens(1, 32).into_iter().chain(own..own + 50).collect(), Some(270)); // 22 pages
+    let v = run.submit(on_the_block(800), RequestClass::Agent);
+    let w = run.submit(on_the_block(900), RequestClass::Agent);
+    run.steps(3);
+    for r in [v, w] {
+        assert_eq!(run.sched.shared_prefix_of(r).map(|(_, tokens)| tokens), Some(32), "{r} stands on P's block");
+        assert_eq!(run.state(r), Some(RequestState::Running), "{r} decodes");
+    }
+
+    let i = run.submit(live(500, 1000), RequestClass::Interactive); // 63 pages
+    run.step();
+    assert_eq!(run.state(i), Some(RequestState::Running), "I entered in the advance it arrived");
+    assert!(run.evicted(v) && run.evicted(w), "V and W moved for it");
+    let moved = run.event_index(|e| matches!(e, SchedEvent::Evicted { .. }));
+    let given_up = run.event_index(retained_state_given_up);
+    assert!(given_up.is_some() && given_up < moved, "the retained state went before anything moved");
+    assert_eq!(run.sched.prefix_pinned_pages(), 0, "the block went too");
+    run.to_idle_within(3_000);
+    for (r, max) in [(p, 300), (v, 270), (w, 270), (i, 1000)] {
+        assert_eq!(run.tokens(r), expected(&compute, r, max), "{r} generated all of it, unbroken");
+    }
+    run.assert_no_work_lost();
+}

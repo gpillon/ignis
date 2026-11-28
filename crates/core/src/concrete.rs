@@ -1287,10 +1287,24 @@ impl ConcreteScheduler {
     /// link they all leave to retained state and the claims below `rank` goes
     /// with them. Their own reservations are not counted here.
     fn pages_given_up_beside(&self, rank: Rank, moved: &[&Request]) -> u32 {
-        let claims = self.waiting_claims_below(rank);
-        let tails = self.tail_pages_that_go(&self.claimed_device_checkpoints_but(&claims));
+        self.pages_let_go(&self.waiting_claims_below(rank), moved)
+    }
+
+    /// The KV pages that come back once retained state alone is given up
+    /// (GitHub #765): no claim yields and nothing moves, as for a spilled
+    /// prefix's return ([`Self::return_prefix`]).
+    fn pages_retained_state_gives_up(&self) -> u32 {
+        self.pages_let_go(&[], &[])
+    }
+
+    /// The KV pages that come back once retained state, the waiting `claims`
+    /// and the live sequences `moved` have all let go: every link of the
+    /// device's chains nothing else holds then, and the tail page of every
+    /// device checkpoint no other claimant is about to be built from.
+    fn pages_let_go(&self, claims: &[usize], moved: &[&Request]) -> u32 {
+        let tails = self.tail_pages_that_go(&self.claimed_device_checkpoints_but(claims));
         let links = self.prefix.links_let_go(|p| {
-            self.holders_let_go(p, &claims) + moved.iter().filter(|r| r.prefix_entry == Some(p)).count() as u32
+            self.holders_let_go(p, claims) + moved.iter().filter(|r| r.prefix_entry == Some(p)).count() as u32
         });
         tails + links.into_iter().map(|p| self.prefix.pages_of(p)).sum::<u32>()
     }
@@ -1781,11 +1795,20 @@ impl ConcreteScheduler {
     /// never evicts live work, and it needs a free resident slot for the
     /// moment the restore stands a sequence up. Returns whether the prefix is
     /// on the device now.
+    ///
+    /// GitHub #765 (ADR 0045): retained state goes for it only once free
+    /// pages and all retained state could hold it together, read before
+    /// anything goes. A return that could not happen gives nothing up, on
+    /// every advance its request looks again.
     fn return_prefix(&mut self, id: SpilledPrefixId, events: &mut Vec<SchedEvent>) -> bool {
         let Some(spilled) = self.prefix.spilled(id).cloned() else {
             return false;
         };
         if self.resident_slots_used >= self.capacity.resident_slots {
+            return false;
+        }
+        let pages = spilled.length_tokens / self.config.kv_page_tokens;
+        if self.kv_used_pages + pages > self.capacity.kv_pages + self.pages_retained_state_gives_up() {
             return false;
         }
         let blob = RetainedBlob::Prefix(id);
@@ -1798,7 +1821,6 @@ impl ConcreteScheduler {
             publisher: spilled.publisher,
             tokens: spilled.length_tokens,
         };
-        let pages = spilled.length_tokens / self.config.kv_page_tokens;
         // Pages first: a slot is taken — and retained state given up for
         // one — only once the prefix is known to fit.
         let fits = self
@@ -3271,7 +3293,7 @@ impl ConcreteScheduler {
         };
         // GitHub #309: a copy off the device just failed. Nothing moves for a
         // moment -- nor gives anything up to make room for a move.
-        if self.moves_out_paused_until.is_some_and(|until| self.now() < until) {
+        if self.moves_out_paused() {
             return Moved::Nothing;
         }
         // Make room in the host tier (re-queueing any discarded snapshot).
@@ -3505,9 +3527,11 @@ impl ConcreteScheduler {
     ///
     /// GitHub #444 (ADR 0045): a victim frees its own
     /// reservation and the pages of its prefix chain that only retained state
-    /// holds beside it ([`PrefixCache::pages_a_holder_frees`]): those it
-    /// published or lent, and those it claimed from a finished request. The
-    /// chain is read only when the reservations alone fall short. A move a
+    /// holds beside it: those it published or lent, and those it claimed from
+    /// a finished request. GitHub #765: the victims are counted together
+    /// ([`Self::moves_cover`]), so a link several of them stand on counts once
+    /// they have all gone, and only as far as each can move in this advance
+    /// ([`Self::victims_that_can_move`]). A move a
     /// window at a time, as on both leaves, lands in a later advance, whose
     /// admission gives that retained state up in its own first-victim pass; a
     /// move that completes here, on a synchronous backend such as the mock, is
@@ -3544,39 +3568,12 @@ impl ConcreteScheduler {
             if self.moving_out() {
                 return false;
             }
-            let victims = page_shortage_victims(rank, &self.page_shortage_candidates(requester));
-            let victim_requests = || victims.iter().filter_map(|&id| self.requests.iter().find(|r| r.id == id));
-            let freed = victim_requests().fold(AdmissionResources::default(), |freed, r| {
-                freed.add(&AdmissionResources {
-                    kv_pages: r.resources.kv_pages,
-                    resident_slots: 1,
-                    ..AdmissionResources::default()
-                })
-            });
-            let covers = |freed: &AdmissionResources| {
-                self.charged()
-                    .add(needed)
-                    .sub(freed)
-                    .is_none_or(|after| after.fits(&self.capacity))
-            };
-            // Two victims standing on one link each see the other's reference,
-            // so neither counts it: the sum never counts a page twice, and it
-            // under-counts a link only a set of victims would free together.
-            // GitHub #445: the claims waiting below the requester let go beside
-            // retained state, and what they give up off the victims' chains
-            // counts too, as it comes back once the victims have gone.
-            let coverable = covers(&freed) || {
-                let claims = self.waiting_claims_below(rank);
-                covers(&freed.add(&AdmissionResources {
-                    kv_pages: victim_requests()
-                        .filter_map(|r| r.prefix_entry)
-                        .map(|entry| self.prefix.pages_a_holder_frees(entry, |p| self.holders_let_go(p, &claims)))
-                        .sum::<u32>()
-                        + given_up.kv_pages,
-                    ..AdmissionResources::default()
-                }))
-            };
-            let Some(&victim) = victims.first().filter(|_| coverable) else {
+            // GitHub #765: the victims are counted together, as the
+            // admission's cover test counts them, so a link only a set of
+            // them frees counts once they have all gone.
+            let victims = self.victims_that_can_move(requester);
+            let first = victims.first().map(|r| r.id).filter(|_| self.moves_cover(requester, needed, &victims));
+            let Some(victim) = first else {
                 return false;
             };
             if self.move_down(victim, events) != Moved::Now {
@@ -3597,31 +3594,98 @@ impl ConcreteScheduler {
     /// alone, the claims below beside it, or a first move, which `make_room`
     /// makes only when the victims it sees then would cover the need. So when
     /// it falls short the requester could not enter in this advance, and
-    /// giving retained state up would buy nothing, every advance it waits. It
-    /// is a bound, not `make_room`'s own count: where it holds
-    /// and `make_room` still refuses (a link only a set of victims frees
-    /// together, a move that cannot start), retained state goes as before.
+    /// giving retained state up would buy nothing, every advance it waits.
+    /// GitHub #765: it is `make_room`'s own count, over the victims that can
+    /// move ([`Self::victims_that_can_move`]). Where it holds and no move
+    /// starts after all (a disk that refuses the write, a copy that fails),
+    /// retained state has gone for nothing, in that advance.
     fn room_can_be_made(&self, requester: usize, needed: &AdmissionResources) -> bool {
-        let rank = Self::rank_of(&self.requests[requester]);
-        // Spec vram-budget/03: one move at a time.
-        let victims: Vec<&Request> = if self.moving_out() {
-            Vec::new()
-        } else {
-            page_shortage_victims(rank, &self.page_shortage_candidates(requester))
-                .into_iter()
-                .filter_map(|id| self.requests.iter().find(|r| r.id == id))
-                .collect()
+        self.moves_cover(requester, needed, &self.victims_that_can_move(requester))
+    }
+
+    /// Whether the room for `needed`, `requester`'s admission, is there once
+    /// retained state, the claims waiting below the requester and the live
+    /// sequences `moved` have all gone (GitHub #764, #765, ADR 0045): each
+    /// victim frees its reservation and a resident slot, and with them come
+    /// back the links of the device's chains that only they, retained state
+    /// and those claims hold, a link several victims stand on together
+    /// included ([`Self::pages_given_up_beside`]). The chains are read only
+    /// when the reservations alone fall short.
+    fn moves_cover(&self, requester: usize, needed: &AdmissionResources, moved: &[&Request]) -> bool {
+        let covers = |freed: &AdmissionResources| {
+            self.charged()
+                .add(needed)
+                .sub(freed)
+                .is_none_or(|after| after.fits(&self.capacity))
         };
-        let freed = AdmissionResources {
-            kv_pages: self.pages_given_up_beside(rank, &victims)
-                + victims.iter().map(|r| r.resources.kv_pages).sum::<u32>(),
-            resident_slots: victims.len() as u32,
+        let reserved = AdmissionResources {
+            kv_pages: moved.iter().map(|r| r.resources.kv_pages).sum::<u32>(),
+            resident_slots: moved.len() as u32,
             ..AdmissionResources::default()
         };
-        self.charged()
-            .add(needed)
-            .sub(&freed)
-            .is_none_or(|after| after.fits(&self.capacity))
+        covers(&reserved)
+            || covers(&reserved.add(&AdmissionResources {
+                kv_pages: self.pages_given_up_beside(Self::rank_of(&self.requests[requester]), moved),
+                ..AdmissionResources::default()
+            }))
+    }
+
+    /// The live sequences [`Self::make_room`] may move for `requester`, in
+    /// the order it moves them, as far as each move could start in this
+    /// advance (GitHub #765, ADR 0045). None while a move is under way (spec
+    /// vram-budget/03: one at a time) or moves are paused after a failed copy
+    /// (GitHub #309). The list stops at the first victim no tier below can
+    /// take, since `make_room` moves nothing past a move that does not
+    /// happen; and the first victim does not count when its move would only
+    /// wait for KV-RAM room something leaving it is still making. Read
+    /// without side effects, so it leaves out only a move that could not
+    /// leave the device in this advance: one it lets through may still fail
+    /// to start.
+    fn victims_that_can_move(&self, requester: usize) -> Vec<&Request> {
+        if self.moving_out() || self.moves_out_paused() {
+            return Vec::new();
+        }
+        let rank = Self::rank_of(&self.requests[requester]);
+        let mut victims: Vec<&Request> = Vec::new();
+        for id in page_shortage_victims(rank, &self.page_shortage_candidates(requester)) {
+            let Some(victim) = self.requests.iter().find(|r| r.id == id) else {
+                continue;
+            };
+            let Ok(bytes) = self.compute.snapshot_size(id) else {
+                break;
+            };
+            if !self.a_tier_below_takes(bytes) || (victims.is_empty() && self.kv_ram_room_on_its_way(bytes)) {
+                break;
+            }
+            victims.push(victim);
+        }
+        victims
+    }
+
+    /// Whether moves off the device are paused after a copy off it failed
+    /// (GitHub #309).
+    fn moves_out_paused(&self) -> bool {
+        self.moves_out_paused_until.is_some_and(|until| self.now() < until)
+    }
+
+    /// Whether a tier below the device could take a live blob of `bytes`
+    /// (GitHub #765): KV-RAM when the blob is no larger than the whole tier
+    /// (GitHub #310), else a disk taking writes.
+    fn a_tier_below_takes(&self, bytes: u64) -> bool {
+        bytes <= self.host.capacity_bytes() || (self.disk.is_some() && !self.disk_writes_paused())
+    }
+
+    /// Whether a live blob of `bytes` moving into KV-RAM would only wait for
+    /// room something leaving the tier is still making (GitHub #765,
+    /// [`KvRamRoom::Coming`] from [`Self::make_host_room_moving`]): on a load
+    /// with KV-disk, no room now and nothing in the tier to give up or move
+    /// for it, while a blob is on its way out.
+    fn kv_ram_room_on_its_way(&self, bytes: u64) -> bool {
+        self.disk.is_some()
+            && bytes <= self.host.capacity_bytes()
+            && (self.host.used_bytes() + bytes > self.host.capacity_bytes() || !self.compute.host_blob_fits(bytes))
+            && self.host.peek_for_live(self.now()).is_none()
+            && self.host.is_moving()
     }
 
     /// What is charged now, against [`Self::capacity`]: the lanes dealt, the

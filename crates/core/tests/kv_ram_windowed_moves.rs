@@ -741,3 +741,65 @@ fn a_waiting_claim_yields_in_the_advance_the_move_it_waits_on_lands() {
     }
     run.assert_no_work_lost();
 }
+
+// ── GitHub #765: while moves are paused no move counts for a need ───────────
+
+/// Retained state leaving the device: spilled to KV-RAM or discarded.
+fn retained_state_given_up(e: &SchedEvent) -> bool {
+    matches!(
+        e,
+        SchedEvent::RetainedState { operation: RetainedStateOperation::Spill | RetainedStateOperation::Discard, .. }
+    )
+}
+
+#[test]
+fn while_moves_are_paused_a_need_that_needs_a_move_gives_up_no_retained_state() {
+    // C, an Agent, decodes on 30 pages. D, Interactive, needs 40: C's move
+    // starts for it and its copy fails, so for the backoff nothing moves, and
+    // D is cancelled. T, an Interactive turn, enters on 24 pages and captures
+    // its checkpoint at its opener: the tail page is retained state. E,
+    // Interactive and after T, needs 20: the 9 free and the tail page fall
+    // short, and C cannot move, so the checkpoint stays while E waits. Once
+    // the backoff ends the checkpoint goes first, in the advance C's next
+    // move starts, and E enters once it has landed. Before #765 the
+    // checkpoint went in E's first advance, for a move that could not happen.
+    let compute = windowed(4);
+    let (clock, millis) = manual_clock();
+    let mut run = Run::new(reuse_pool(), compute.clone());
+    run.sched = ConcreteScheduler::with_config(reuse_pool(), compute.clone()).with_clock(clock);
+    let c = run.submit(live(1000, 476), RequestClass::Agent); // 30 pages
+    run.steps(2);
+    compute.fail_kv_ram_moves(true);
+    let d = run.submit(live(500, 636), RequestClass::Interactive); // 40 pages
+    run.step();
+    assert!(run.sched.in_transfer(c), "D's need started C's move");
+    run.until(|run| !run.sched.in_transfer(c));
+    assert!(!run.evicted(c), "the copy failed");
+    assert!(run.sched.cancel(d), "D is cancelled");
+
+    let t = run.submit(agent_turn(), RequestClass::Interactive); // 24 pages
+    run.until(|run| run.sched.retained_tail_pages() == 1);
+    run.step();
+    assert_eq!(run.state(t), Some(RequestState::Running), "T decodes beside its checkpoint");
+    let e = run.submit(live(600, 316), RequestClass::Interactive); // 20 pages
+    for _ in 0..5 {
+        run.step();
+        assert_eq!(run.state(e), Some(RequestState::Admitted), "E waits while nothing moves");
+        assert_eq!(run.sched.retained_tail_pages(), 1, "T's checkpoint stays on the device");
+    }
+    assert!(!run.has(retained_state_given_up), "no retained state went while moves were paused");
+    assert_eq!(compute.kv_ram_moves_started(), vec![(c, true)], "and nothing moved");
+
+    millis.store(2_000, Ordering::SeqCst);
+    compute.fail_kv_ram_moves(false);
+    run.until(|run| run.sched.in_transfer(c));
+    let started = run.advances - 1;
+    assert_eq!(run.first(retained_state_given_up), Some(started), "the checkpoint went in the advance C's move started");
+    run.until(|run| run.state(e) == Some(RequestState::Running));
+    assert!(run.evicted(c), "E entered once C had moved");
+    run.to_idle();
+    for (r, max) in [(c, 476), (t, 300), (e, 316)] {
+        assert_eq!(run.tokens(r), expected(&compute, r, max), "{r} generated all of it, unbroken");
+    }
+    run.assert_no_work_lost();
+}
