@@ -98,6 +98,14 @@ impl DiskTier {
         self.held.plan_live_room(bytes.checked_add(self.landing_bytes())?, now)
     }
 
+    /// [`Self::plan_live_room`] as it would read once the spill of `leaving`
+    /// were abandoned and its charge lifted (GitHub #765): a write for
+    /// retained state that gives way to the live one.
+    pub fn plan_live_room_without(&self, bytes: u64, leaving: DiskBlob, now: Instant) -> Option<Vec<RetainedBlob>> {
+        let lifted: u64 = self.landing.iter().filter(|&&(b, _)| b == leaving).map(|&(_, bytes)| bytes).sum();
+        self.held.plan_live_room(bytes.checked_add(self.landing_bytes() - lifted)?, now)
+    }
+
     /// Which retained files to delete so a retained blob's file of `bytes`,
     /// of `owner` last used at `used_at`, fits: only files ranking strictly
     /// below it (KV-RAM's rule, [`HostTier::plan_retained_room`]).
@@ -204,6 +212,21 @@ mod tests {
         disk.commit_live(live(2, 60, RequestClass::Agent)).unwrap();
         assert_eq!(disk.used_bytes(), 60);
         assert!(disk.holds_live(2));
+    }
+
+    #[test]
+    fn a_plan_can_read_the_room_a_landing_file_would_give_back() {
+        // GitHub #765: a retained file being written gives way to a live one,
+        // so the live one's plan is read with that file's charge lifted.
+        let now = Instant::now();
+        let mut disk = DiskTier::new(100, Duration::from_secs(300));
+        disk.begin_landing(DiskBlob::Checkpoint(7), 60);
+        assert!(disk.plan_live_room(50, now).is_none(), "beside the landing file, 50 bytes do not fit");
+        let without = disk.plan_live_room_without(50, DiskBlob::Checkpoint(7), now);
+        assert_eq!(without, Some(Vec::new()), "without it they do");
+        assert!(disk.plan_live_room_without(50, DiskBlob::Checkpoint(8), now).is_none(), "another blob lifts nothing");
+        assert!(disk.plan_live_room_without(101, DiskBlob::Checkpoint(7), now).is_none(), "nor past the ceiling");
+        assert_eq!(disk.used_bytes(), 60, "and the read changes nothing");
     }
 
     #[test]

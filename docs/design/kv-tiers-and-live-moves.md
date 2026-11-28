@@ -11,7 +11,7 @@ full beside its code, in the place named here.
 |---|---|
 | `crates/core/src/admission.rs` | `Rank`, the page shortage's victim order (`page_shortage_victims`) |
 | `crates/core/src/concrete.rs` | the admission's passes: `reclaim_retained`, `make_room`, `snapshot_and_evict`, `restore_pass`, `disk_pass` |
-| `crates/core/src/prefix.rs` | what a prefix chain gives back (`pages_a_holder_frees`, `links_let_go`) |
+| `crates/core/src/prefix.rs` | what a prefix chain gives back (`links_let_go`) |
 | `crates/core/src/host.rs`, `crates/core/src/disk.rs` | the KV-RAM and KV-disk ledgers, one eviction order held twice |
 | `crates/runtime/src/lib.rs` | `TransferPace`, the leaf's windowed transfer (`snapshot_window`, `restore_window`, the fences) |
 | `crates/runtime/src/disk_transfer.rs`, `crates/runtime/src/kv_disk.rs` | KV-disk's transfers, and its files and IO threads ([the file's layout](../formats/kv-disk-file.md)) |
@@ -45,7 +45,20 @@ step 2 goes first, until the entry fits (`reclaim_retained`). The test
 (`room_can_be_made`) runs before anything is given up and counts all that
 would come back once steps 2 to 4 had all gone. Step 2 alone, a claim beside
 it, or `make_room`'s first move each needs that room, so an entry it turns
-away could not have entered in that advance. A claim
+away could not have entered in that advance. It is `make_room`'s own count,
+and step 4 counts only the moves that can start in that advance
+(`victims_that_can_move`, `move_could_start`, read without side effects):
+none while a move is under way or moves are paused after a failed copy, and
+none from the first victim whose blob no tier below takes (`disk_takes_live`
+for one KV-RAM cannot hold: a disk taking writes, with room in its ledger).
+Nor the next victim when KV-RAM has no room for it now and its move would
+wait: for a blob on its way out of KV-RAM, or behind a write for retained
+state; nor when the room would need a live snapshot sent down from KV-RAM
+and the disk's ledger takes neither that snapshot nor the victim's own blob.
+A move that passes these tests and still does not start has cost the
+retained state given up in that advance: a copy or a file that fails, or a
+volume at its margin, which only the write itself reads, so that its refusal
+is told once per entry into the refusing state. A claim
 that makes the room alone goes before anything moves. A shortage of lanes is a
 different path with its own order (`evict_one_victim`): there a lane holder
 goes before a lane-less request, since moving a lane-less request frees no
@@ -54,8 +67,8 @@ lane.
 ## What a victim frees
 
 A victim counts as freeing its reservation and the pages of its prefix chain
-that only retained state, and the waiting claims below the requester, hold
-beside it (`PrefixCache::pages_a_holder_frees`). A request that publishes a
+that only retained state, the waiting claims below the requester and the other
+victims hold beside it (`PrefixCache::links_let_go`). A request that publishes a
 shared prefix, or lends the pages below its opener at its capture, hands those
 pages to the prefix cache and its reservation shrinks by them; counted by its
 reservation alone, a need that only those pages would cover moved nothing and
@@ -64,20 +77,22 @@ published a head, and every Flash-Next one that captured. The chain changes
 what a victim counts as freeing, never which victims are eligible or their
 order ([step 4](#a-need-for-pages)).
 
-- The walk goes from the entry the victim stands on toward the chain's root. A
-  link counts while its holders, but for the one reference from below, are
-  retained state: the device checkpoints standing on it and its own retention.
-  The first link anything else holds ends the walk, since every link above it
-  is held through it: a live claimant, another chain's link, or the claimant of
-  a checkpoint not yet built from that does not rank below the requester.
+- The victims are counted together, in one pass over the device's chains: a
+  link counts once all of its holders let go, but for the links above it that
+  go too, each holding one reference on it. Its holders here are the victims
+  standing on it, retained state (the device checkpoints standing on it and
+  its own retention) and the waiting claims below the requester. Anything else
+  keeps it, and every link below it: a live claimant that is not a victim, or
+  the claimant of a checkpoint not yet built from that does not rank below the
+  requester.
 - What the victim published, what it lent and what it claimed from a finished
   request count alike: a moved sequence comes back owning all of its pages.
-- Where two victims share a link each sees the other's reference, so neither
-  counts it. No page is counted twice, and a need only a set of victims would
-  free together waits.
-- The chain is read only on an advance where an admission is short of pages
-  after retained state was given up, and only when the victims' reservations
-  alone fall short: a few links per eligible victim, no pass over the pool.
+- A link two victims share counts once both have moved, and never twice; so
+  does a block a victim frees once the retained link beside it goes.
+  `make_room` and the test before the first-victim pass read the same count.
+- The chains are read only on an advance where an admission is short of pages,
+  and only when the victims' reservations alone fall short: one pass over the
+  prefix cache's entries.
 - The move lands, then the first-victim pass frees the chain. A move a window
   at a time ends in a later advance; until its last window lands the victim
   keeps its pages and its chain, and no advance judges the need covered. In the
@@ -163,7 +178,11 @@ and a stream of short newcomers cannot keep it out; a newcomer that moved
 sequences for its room keeps that room while it waits for the last move. A
 restore moves nothing live: it takes free room, with retained state and the
 claims below it given up when that is what makes the room. A live blob has no
-restore floor; it comes back whenever room returns.
+restore floor; it comes back whenever room returns. A retained prefix coming
+back from KV-RAM for the request that matched it (`return_prefix`) takes free
+room and retained state alone, and gives retained state up only when free
+pages and all of it could hold the prefix together: its request looks again
+on every advance it waits, and a return that cannot fit gives nothing up.
 
 ## KV-disk
 
@@ -182,6 +201,22 @@ restore floor; it comes back whenever room returns.
   committed, so a failed write leaves it intact and the request that wanted
   the room keeps waiting. A spill from KV-RAM writes straight from the arena
   span, with no staging.
+- **A write for retained state gives way to a live move.** The tier writes
+  one file at a time, and a write holds back a live move only when it makes
+  that move's room (`Spill::makes_live_room`): a retained blob KV-RAM sends
+  down for a live victim does, and counts as the move under way
+  (`moving_out`, `RoomFor::Live`). One sent to make room for other retained
+  state does not. A live move that has to go to the disk (`spill_to_disk`)
+  abandons it and gives the blob up (`give_way_to_live_move`), once the disk
+  is known to take the live blob then: its ledger read with that write's
+  charge lifted (`disk_takes_live`), and its volume beside every file being
+  written now (`Compute::disk_fits`), whose refusal leaves the write to carry
+  on and is told as any other. Abandoning a spill lets its source go
+  (`Compute::disk_discard`), so the blob cannot stay in KV-RAM, and the
+  backend frees its span once the writes of it drain. A move into KV-RAM
+  short of room waits for that write instead, whose commit gives the room
+  back: any demotion it could start would wait behind it. The admission
+  counts neither a move the disk's ledger would not take nor one that waits.
 - **A restore goes straight to the device**, never through KV-RAM. A live
   blob's file is deleted once it is restored; a retained blob's file stays,
   because a claim never consumes (ADR 0029). The restored request rejoins, a

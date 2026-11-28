@@ -950,6 +950,113 @@ fn a_subagent_block_in_kv_ram_gives_way_to_the_main_conversation() {
     assert!(prefix_reuses(&events, second).is_empty());
 }
 
+// ── A return gives up nothing it cannot use (GitHub #765) ───────────────
+
+/// The burst's block, given up by the device to KV-RAM and its pages back.
+/// Returns its publisher.
+fn burst_block_in_kv_ram(sched: &mut ConcreteScheduler, compute: &MockCompute) -> RequestId {
+    let first = sched.submit(subagent(10_000), RequestClass::Agent).unwrap();
+    run_to_idle(sched);
+    sched.submit(whole_pool(900_000), RequestClass::Interactive).unwrap();
+    run_to_idle(sched);
+    assert_eq!(compute.spilled_prefixes(), vec![(first, BIG_BLOCK)], "the block is in KV-RAM");
+    assert_eq!(sched.kv_used_pages(), 0, "and nothing is on the device");
+    first
+}
+
+/// A turn of 246 prompt tokens from `start`, opener at 242: its checkpoint
+/// holds the 15 pages below the opener and its tail page.
+fn turn_of_sixteen_pages(start: u32) -> RequestInput {
+    input(tokens(start, 246), Some(242), 4)
+}
+
+/// Retained state leaving the device: spilled to KV-RAM or discarded.
+fn device_retained_state_given_up(e: &SchedEvent) -> bool {
+    matches!(
+        e,
+        SchedEvent::RetainedState {
+            operation: RetainedStateOperation::Spill | RetainedStateOperation::Discard,
+            source: ReuseSource::KvRam,
+            ..
+        }
+    )
+}
+
+fn done(events: &[SchedEvent], request: RequestId) -> bool {
+    events.iter().any(|e| matches!(e, SchedEvent::Done { request: r, .. } if *r == request))
+}
+
+#[test]
+fn a_block_that_cannot_come_back_even_beside_the_retained_state_leaves_it_on_the_device() {
+    // T's checkpoint holds 16 of the 81 pages, H decodes on 20, and S, a
+    // member of the burst, matches the block only KV-RAM holds: its 68 pages
+    // fit beside H only once T's 16 have gone too, and not then. While H
+    // decodes the block stays in KV-RAM and T's checkpoint on the device, on
+    // every advance S looks again. Once H is done, T's checkpoint goes
+    // first, the block comes back in the same advance, and S shares it.
+    // Before #765 the checkpoint went for a return that then did not happen.
+    let compute = Arc::new(MockCompute::with_sections(crate::sections()));
+    let mut sched = ConcreteScheduler::with_config(tight(8), compute.clone());
+    let first = burst_block_in_kv_ram(&mut sched, &compute);
+    sched.submit(turn_of_sixteen_pages(500_000), RequestClass::Interactive).unwrap();
+    run_to_idle(&mut sched);
+    assert_eq!(sched.kv_used_pages(), 16, "T's checkpoint holds 15 pages and its tail page");
+
+    let h = sched.submit(input(tokens(600_000, 4), None, 316), RequestClass::Interactive).unwrap(); // 20 pages
+    sched.advance();
+    let s = sched.submit(subagent(20_000), RequestClass::Agent).unwrap();
+    let mut events = Vec::new();
+    while !done(&events, h) {
+        events.extend(sched.advance());
+        assert!(compute.returned_prefixes().is_empty(), "the block stays in KV-RAM while H decodes");
+        assert_eq!(sched.request_state(s), Some(RequestState::Admitted), "S waits");
+        assert_eq!(sched.retained_tail_pages(), 1, "T's checkpoint stays on the device");
+        assert_eq!(sched.prefix_pinned_pages(), 15, "and so do the pages below it");
+    }
+    assert!(!events.iter().any(device_retained_state_given_up), "nothing was given up while S waited");
+
+    let mut later = Vec::new();
+    while compute.returned_prefixes().is_empty() {
+        assert!(!sched.is_idle(), "the block came back");
+        later = sched.advance();
+        events.extend(later.iter().cloned());
+    }
+    assert_eq!(compute.returned_prefixes(), vec![(first, BIG_BLOCK)]);
+    let given_up = later.iter().position(device_retained_state_given_up);
+    let restored = later.iter().position(|e| {
+        matches!(e, SchedEvent::RetainedState { operation: RetainedStateOperation::Restore, source: ReuseSource::KvRam, .. })
+    });
+    assert!(given_up.is_some() && given_up < restored, "T's checkpoint went first, in the advance the block came back");
+    events.extend(run_to_idle(&mut sched));
+    assert_eq!(prefix_reuses(&events, s), vec![(BIG_BLOCK, true)], "S shares the block");
+}
+
+#[test]
+fn a_block_comes_back_for_retained_state_that_frees_its_room_only_down_a_chain() {
+    // T opens with a 14-page system block, retained, and leaves a one-page
+    // link over it, up to its opener's floor, which its checkpoint stands on,
+    // and the checkpoint's tail page: 16 of the 81 pages. The block only
+    // KV-RAM holds needs 68. Retained state alone holds all 16, but the
+    // system block only through the link above it: the block comes back
+    // once the checkpoint, the link and the system block have all gone, in
+    // the advance S arrives.
+    let compute = Arc::new(MockCompute::with_sections(crate::sections()));
+    let mut sched = ConcreteScheduler::with_config(tight(8), compute.clone());
+    let first = burst_block_in_kv_ram(&mut sched, &compute);
+    let turn = RequestInput { system_block_tokens: Some(14 * PAGE), ..turn_of_sixteen_pages(500_000) };
+    sched.submit(turn, RequestClass::Interactive).unwrap();
+    run_to_idle(&mut sched);
+    assert_eq!(sched.prefix_pinned_pages(), 15, "T left its system block and the link over it");
+    assert_eq!(sched.retained_tail_pages(), 1, "and its checkpoint's tail page");
+
+    let s = sched.submit(subagent(20_000), RequestClass::Agent).unwrap();
+    let mut events = sched.advance();
+    assert_eq!(compute.returned_prefixes(), vec![(first, BIG_BLOCK)], "the block came back in the advance S arrived");
+    assert_eq!(sched.prefix_pinned_pages(), BIG_BLOCK / PAGE, "in the room T's state left");
+    events.extend(run_to_idle(&mut sched));
+    assert_eq!(prefix_reuses(&events, s), vec![(BIG_BLOCK, true)], "S shares the block");
+}
+
 // ── A claim given up before it lands (GitHub #445) ──────────────────────
 
 #[test]
