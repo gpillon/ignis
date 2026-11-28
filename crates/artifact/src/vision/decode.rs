@@ -92,11 +92,6 @@ pub fn image_dimensions(bytes: &[u8], max_pixels: u64) -> Result<(u32, u32), Dec
 /// orientation applied. GIF is refused: the image model takes PNG, JPEG and
 /// WebP. A frame larger than `max_pixels` is refused before it is decoded.
 pub fn decode_image_rgba(bytes: &[u8], max_pixels: u64) -> Result<Rgba8Image, DecodeFailure> {
-    let opaque = |image: Rgb8Image| Rgba8Image {
-        width: image.width,
-        height: image.height,
-        rgba: image.rgb.chunks_exact(3).flat_map(|px| [px[0], px[1], px[2], 0xff]).collect(),
-    };
     if bytes.is_empty() {
         return Err(undecodable("media bytes are empty"));
     }
@@ -105,7 +100,7 @@ pub fn decode_image_rgba(bytes: &[u8], max_pixels: u64) -> Result<Rgba8Image, De
     } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         decode_webp_rgba(bytes, max_pixels)
     } else if bytes.starts_with(&[0xff, 0xd8]) {
-        jpeg::decode(bytes, max_pixels).map(opaque)
+        jpeg::decode_rgba(bytes, max_pixels)
     } else {
         Err(DecodeFailure::Invalid(InvalidMedia::Unsupported(
             "unrecognised image format (PNG, JPEG and WebP are accepted)".to_owned(),
@@ -151,21 +146,39 @@ fn decode_png_rgba(bytes: &[u8], max_pixels: u64) -> Result<Rgba8Image, DecodeFa
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let header = decoder.read_header_info().map_err(undecodable)?;
     check_pixels(header.width, header.height, max_pixels)?;
+    let frame = header.width as usize * header.height as usize * 4;
     let mut reader = decoder.read_info().map_err(undecodable)?;
     let size = reader.output_buffer_size().ok_or_else(|| undecodable("PNG frame is too large"))?;
-    let mut buffer = vec![0u8; size];
-    let info = reader.next_frame(&mut buffer).map_err(undecodable)?;
+    // Room for the RGBA frame from the start, so the frame is held once: the
+    // samples are widened in place below, never copied into a second frame.
+    let mut rgba = vec![0u8; size.max(frame)];
+    let info = reader.next_frame(&mut rgba).map_err(undecodable)?;
     let channels = info.color_type.samples();
-    let mut rgba = Vec::with_capacity(info.width as usize * info.height as usize * 4);
-    for px in buffer[..info.buffer_size()].chunks_exact(channels) {
-        match channels {
-            1 => rgba.extend_from_slice(&[px[0], px[0], px[0], 0xff]),
-            2 => rgba.extend_from_slice(&[px[0], px[0], px[0], px[1]]),
-            3 => rgba.extend_from_slice(&[px[0], px[1], px[2], 0xff]),
-            _ => rgba.extend_from_slice(&px[..4]),
-        }
-    }
+    let pixels = info.buffer_size() / channels;
+    widen_to_rgba(&mut rgba, channels, pixels);
+    rgba.truncate(pixels * 4);
     Ok(Rgba8Image { width: info.width, height: info.height, rgba })
+}
+
+/// Widen the `pixels` pixels packed at the front of `buffer`, `channels`
+/// samples each (gray, gray and alpha, RGB or RGBA), to RGBA in place, alpha
+/// 255 where they have none. `buffer` holds at least `4 · pixels` bytes.
+fn widen_to_rgba(buffer: &mut [u8], channels: usize, pixels: usize) {
+    if channels == 4 {
+        return;
+    }
+    // From the last pixel back: pixel i lands at 4 · i, at or past every
+    // sample of the pixels before it (channels · i), so none is overwritten
+    // before it is read.
+    for i in (0..pixels).rev() {
+        let px = &buffer[i * channels..][..channels];
+        let widened = match channels {
+            1 => [px[0], px[0], px[0], 0xff],
+            2 => [px[0], px[0], px[0], px[1]],
+            _ => [px[0], px[1], px[2], 0xff],
+        };
+        buffer[i * 4..][..4].copy_from_slice(&widened);
+    }
 }
 
 fn decode_gif(bytes: &[u8], max_pixels: u64) -> Result<Rgb8Image, DecodeFailure> {
@@ -230,13 +243,13 @@ fn decode_webp_rgba(bytes: &[u8], max_pixels: u64) -> Result<Rgba8Image, DecodeF
     let (width, height) = decoder.dimensions();
     check_pixels(width, height, max_pixels)?;
     let size = decoder.output_buffer_size().ok_or_else(|| undecodable("WebP frame is too large"))?;
-    let mut buffer = vec![0u8; size];
-    decoder.read_image(&mut buffer).map_err(undecodable)?;
-    let rgba = if decoder.has_alpha() {
-        buffer
-    } else {
-        buffer.chunks_exact(3).flat_map(|px| [px[0], px[1], px[2], 0xff]).collect()
-    };
+    let pixels = width as usize * height as usize;
+    // Room for the RGBA frame from the start: a WebP without alpha decodes to
+    // RGB at its front, widened in place rather than into a second frame.
+    let mut rgba = vec![0u8; size.max(pixels * 4)];
+    decoder.read_image(&mut rgba[..size]).map_err(undecodable)?;
+    widen_to_rgba(&mut rgba, if decoder.has_alpha() { 4 } else { 3 }, pixels);
+    rgba.truncate(pixels * 4);
     Ok(Rgba8Image { width, height, rgba })
 }
 
@@ -291,6 +304,63 @@ mod tests {
         let gif = include_bytes!("../../tests/fixtures/vision/images/animated.gif");
         assert!(matches!(decode_image_rgba(gif, LIMIT), Err(DecodeFailure::Invalid(InvalidMedia::Unsupported(_)))));
         assert_eq!(decode_image_rgba(png, 59_999), Err(DecodeFailure::Pixels(60_000)));
+    }
+
+    /// Widened in place, a gray, gray-alpha, RGB or RGBA PNG decodes to what
+    /// each of its pixels spells as RGBA, alpha 255 where it has none.
+    #[test]
+    fn every_png_colour_type_widens_to_its_rgba() {
+        let rgba: Vec<u8> = (0..6u8).flat_map(|i| [10 * i, 10 * i + 1, 10 * i + 2, 200 + i]).collect();
+        for (color, channels) in
+            [(png::ColorType::Grayscale, 1), (png::ColorType::GrayscaleAlpha, 2), (png::ColorType::Rgb, 3), (png::ColorType::Rgba, 4)]
+        {
+            let samples: Vec<u8> = rgba
+                .chunks_exact(4)
+                .flat_map(|px| match channels {
+                    1 => vec![px[0]],
+                    2 => vec![px[0], px[3]],
+                    3 => px[..3].to_vec(),
+                    _ => px.to_vec(),
+                })
+                .collect();
+            let mut bytes = Vec::new();
+            let mut encoder = png::Encoder::new(&mut bytes, 3, 2);
+            encoder.set_color(color);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&samples).unwrap();
+            writer.finish().unwrap();
+            let expected: Vec<u8> = rgba
+                .chunks_exact(4)
+                .flat_map(|px| match channels {
+                    1 => [px[0], px[0], px[0], 0xff],
+                    2 => [px[0], px[0], px[0], px[3]],
+                    3 => [px[0], px[1], px[2], 0xff],
+                    _ => [px[0], px[1], px[2], px[3]],
+                })
+                .collect();
+            let decoded = decode_image_rgba(&bytes, LIMIT).unwrap();
+            assert_eq!((decoded.width, decoded.height, decoded.rgba), (3, 2, expected), "{color:?}");
+        }
+    }
+
+    /// A WebP without alpha, decoded at the front of the RGBA frame and widened
+    /// in place, is its RGB with alpha 255; one with alpha keeps it.
+    #[test]
+    fn a_webp_widens_to_its_rgba_in_place() {
+        let rgba: Vec<u8> = (0..6u8).flat_map(|i| [10 * i, 10 * i + 1, 10 * i + 2, 200 + i]).collect();
+        let rgb: Vec<u8> = rgba.chunks_exact(4).flat_map(|px| [px[0], px[1], px[2]]).collect();
+        let opaque: Vec<u8> = rgb.chunks_exact(3).flat_map(|px| [px[0], px[1], px[2], 0xff]).collect();
+        for (color, samples, expected) in
+            [(image_webp::ColorType::Rgb8, &rgb, &opaque), (image_webp::ColorType::Rgba8, &rgba, &rgba)]
+        {
+            let mut bytes = Vec::new();
+            image_webp::WebPEncoder::new(&mut bytes).encode(samples, 3, 2, color).unwrap();
+            let has_alpha = image_webp::WebPDecoder::new(Cursor::new(&bytes)).unwrap().has_alpha();
+            assert_eq!(has_alpha, color == image_webp::ColorType::Rgba8, "{color:?}");
+            let decoded = decode_image_rgba(&bytes, LIMIT).unwrap();
+            assert_eq!((decoded.width, decoded.height, &decoded.rgba), (3, 2, expected), "{color:?}");
+        }
     }
 
     #[test]

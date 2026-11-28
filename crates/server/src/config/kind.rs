@@ -191,6 +191,10 @@ count_kind!(
     Images: u32, "images", "image count"
 );
 count_kind!(
+    /// A count of host threads.
+    ThreadCount: u32, "threads", "thread count"
+);
+count_kind!(
     /// A length in pixels.
     Pixels: u32, "pixels", "pixel count"
 );

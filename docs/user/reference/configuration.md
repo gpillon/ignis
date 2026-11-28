@@ -1396,7 +1396,21 @@ The largest a condition image may decode to, in Mi pixels (1,048,576 pixels, a 1
 | Models | all |
 | `/v1/config` | shown by `GET`, patchable live |
 
-The most edits that decode their condition images at once; the others wait their turn. Each holds up to `max_condition_images` frames of up to `max_condition_mipx` while it decodes, and the queue runs one job at a time, so more side by side buy memory, not throughput.
+The most edits that decode their condition images at once; the others wait their turn. Each holds one image's frames on each of its `max_condition_decode_threads` threads while it decodes, and the queue runs one job at a time, so more side by side buy memory, not throughput.
+
+### `image.max_condition_decode_threads`
+
+| | |
+|---|---|
+| Flag | `--image-max-condition-decode-threads` |
+| Env var | `IGNIS_IMAGE_MAX_CONDITION_DECODE_THREADS` |
+| Kind | `threads` |
+| Default | `2` |
+| Rule | 1..=10 |
+| Models | all |
+| `/v1/config` | shown by `GET`, patchable live |
+
+The most host threads one edit decodes and resizes its condition images on, one image each, never more than it sends or the host has cores; 1 takes them one after another. Each thread holds one image at a time, about 100 MiB at the default `max_condition_mipx`, so the memory and the cores an edit takes grow with it: 2 halves a many-image edit's decode and leaves the rest of the machine to whatever else runs on it.
 
 ### `image.sizes`
 

@@ -1102,7 +1102,11 @@ pub fn decode_condition_image(bytes: &[u8], max_pixels: u64) -> Result<RgbaImage
 /// horizontal pass then the vertical, each only when its side changes, each
 /// in Pillow's 8-bit fixed point (the filter widened by the downscale factor,
 /// 22-bit weights summing to 1, each pass rounded and clamped to a byte), and
-/// `RGBa` back to RGBA.
+/// `RGBa` back to RGBA. Its sums are Pillow's `INT32`s, which no byte times
+/// the weights overflows. The horizontal pass premultiplies one row at a
+/// time, so a resize that changes the width holds `image`, that pass's output
+/// and the result, never a premultiplied copy of the whole frame; one that
+/// keeps the width premultiplies the frame whole, as the vertical pass's input.
 pub fn resize_rgba(image: &RgbaImage, size: ImageSize) -> RgbaImage {
     // Pillow copies an image asked for at its own size.
     if image.size == size {
@@ -1113,31 +1117,54 @@ pub fn resize_rgba(image: &RgbaImage, size: ImageSize) -> RgbaImage {
         let t = u32::from(c) * u32::from(a) + 128;
         ((t + (t >> 8)) >> 8) as u8
     };
-    let mut pixels: Vec<u8> = image
-        .pixels
-        .chunks_exact(4)
-        .flat_map(|px| [premultiply(px[0], px[3]), premultiply(px[1], px[3]), premultiply(px[2], px[3]), px[3]])
-        .collect();
+    let premultiplied = |source: &[u8], into: &mut [u8]| {
+        for (to, px) in into.chunks_exact_mut(4).zip(source.chunks_exact(4)) {
+            to.copy_from_slice(&[premultiply(px[0], px[3]), premultiply(px[1], px[3]), premultiply(px[2], px[3]), px[3]]);
+        }
+    };
+    // Pillow's rounding offset, where each of its sums starts.
+    let half = 1i32 << (PRECISION_BITS - 1);
+    let weights_of = |input: usize, out: usize| -> Vec<(usize, Vec<i32>)> {
+        lanczos_weights(input, out).into_iter().map(|(first, weights)| (first, weights.into_iter().map(|w| w as i32).collect())).collect()
+    };
     let (mut width, height) = (image.size.width as usize, image.size.height as usize);
+    let mut pixels: Vec<u8>;
     if size.width as usize != width {
-        let columns = lanczos_weights(width, size.width as usize);
-        let mut out = Vec::with_capacity(columns.len() * height * 4);
-        for row in pixels.chunks_exact(width * 4) {
+        let columns = weights_of(width, size.width as usize);
+        pixels = Vec::with_capacity(columns.len() * height * 4);
+        let mut row = vec![0; width * 4];
+        for source in image.pixels.chunks_exact(width * 4) {
+            premultiplied(source, &mut row);
             for (first, weights) in &columns {
-                for c in 0..4 {
-                    out.push(clip8(weights.iter().enumerate().map(|(k, w)| i64::from(row[(first + k) * 4 + c]) * w).sum()));
+                let mut sums = [half; 4];
+                for (px, &w) in row[first * 4..(first + weights.len()) * 4].chunks_exact(4).zip(weights) {
+                    for (sum, &sample) in sums.iter_mut().zip(px) {
+                        *sum += i32::from(sample) * w;
+                    }
                 }
+                pixels.extend(sums.map(clip8));
             }
         }
-        (pixels, width) = (out, size.width as usize);
+        width = size.width as usize;
+    } else {
+        pixels = vec![0; image.pixels.len()];
+        premultiplied(&image.pixels, &mut pixels);
     }
     if size.height as usize != height {
-        let rows = lanczos_weights(height, size.height as usize);
-        let mut out = Vec::with_capacity(rows.len() * width * 4);
+        let rows = weights_of(height, size.height as usize);
+        let stride = width * 4;
+        let mut out = Vec::with_capacity(rows.len() * stride);
+        // One output row's sums at a time, each input row added whole: the
+        // same sums as one column at a time, in the order memory holds them.
+        let mut sums = vec![0i32; stride];
         for (first, weights) in &rows {
-            for x in 0..width * 4 {
-                out.push(clip8(weights.iter().enumerate().map(|(k, w)| i64::from(pixels[(first + k) * width * 4 + x]) * w).sum()));
+            sums.fill(half);
+            for (k, &w) in weights.iter().enumerate() {
+                for (sum, &sample) in sums.iter_mut().zip(&pixels[(first + k) * stride..][..stride]) {
+                    *sum += i32::from(sample) * w;
+                }
             }
+            out.extend(sums.iter().map(|&sum| clip8(sum)));
         }
         pixels = out;
     }
@@ -1156,10 +1183,10 @@ pub fn resize_rgba(image: &RgbaImage, size: ImageSize) -> RgbaImage {
 /// Pillow's fixed-point precision for 8-bit samples (`PRECISION_BITS`).
 const PRECISION_BITS: u32 = 32 - 8 - 2;
 
-/// A sum of samples times 22-bit weights back to a byte: Pillow's `clip8`,
-/// from its rounding offset.
-fn clip8(sum: i64) -> u8 {
-    ((sum + (1 << (PRECISION_BITS - 1))) >> PRECISION_BITS).clamp(0, 255) as u8
+/// A sum of samples times 22-bit weights, started at the rounding offset,
+/// back to a byte: Pillow's `clip8`.
+fn clip8(sum: i32) -> u8 {
+    (sum >> PRECISION_BITS).clamp(0, 255) as u8
 }
 
 /// Pillow's `precompute_coeffs` and `normalize_coeffs_8bpc` for Lanczos-3
@@ -1402,6 +1429,94 @@ mod tests {
             assert!(resize_rgba(source, pillow.size) == pillow, "{} to {}", source.size, pillow.size);
         }
         assert!(resize_rgba(&alpha, alpha.size) == alpha, "the same size is the same image");
+    }
+
+    /// The resize as it was written first, step for step after Pillow: the
+    /// whole frame premultiplied, then each output sample's sum in `i64`,
+    /// one column at a time.
+    fn plain_resize(image: &RgbaImage, size: ImageSize) -> RgbaImage {
+        let premultiply = |c: u8, a: u8| {
+            let t = u32::from(c) * u32::from(a) + 128;
+            ((t + (t >> 8)) >> 8) as u8
+        };
+        let clip = |sum: i64| ((sum + (1 << (PRECISION_BITS - 1))) >> PRECISION_BITS).clamp(0, 255) as u8;
+        let mut pixels: Vec<u8> = image
+            .pixels
+            .chunks_exact(4)
+            .flat_map(|px| [premultiply(px[0], px[3]), premultiply(px[1], px[3]), premultiply(px[2], px[3]), px[3]])
+            .collect();
+        let (mut width, height) = (image.size.width as usize, image.size.height as usize);
+        if size.width as usize != width {
+            let columns = lanczos_weights(width, size.width as usize);
+            let mut out = Vec::with_capacity(columns.len() * height * 4);
+            for row in pixels.chunks_exact(width * 4) {
+                for (first, weights) in &columns {
+                    for c in 0..4 {
+                        out.push(clip(weights.iter().enumerate().map(|(k, w)| i64::from(row[(first + k) * 4 + c]) * w).sum()));
+                    }
+                }
+            }
+            (pixels, width) = (out, size.width as usize);
+        }
+        if size.height as usize != height {
+            let rows = lanczos_weights(height, size.height as usize);
+            let mut out = Vec::with_capacity(rows.len() * width * 4);
+            for (first, weights) in &rows {
+                for x in 0..width * 4 {
+                    out.push(clip(weights.iter().enumerate().map(|(k, w)| i64::from(pixels[(first + k) * width * 4 + x]) * w).sum()));
+                }
+            }
+            pixels = out;
+        }
+        for px in pixels.chunks_exact_mut(4) {
+            let alpha = u32::from(px[3]);
+            if alpha != 0 && alpha != 255 {
+                for c in &mut px[..3] {
+                    *c = (u32::from(*c) * 255 / alpha).min(255) as u8;
+                }
+            }
+        }
+        RgbaImage { size, pixels }
+    }
+
+    /// The row-at-a-time resize on `i32` sums is the plain one byte for byte:
+    /// over random RGBA with transparent, opaque and partial alpha, down and
+    /// up, one side or both, to a single pixel and from one.
+    #[test]
+    fn the_row_at_a_time_resize_is_the_plain_one_byte_for_byte() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for ((width, height), (to_width, to_height)) in [
+            ((300, 200), (160, 96)),
+            ((64, 32), (40, 32)),
+            ((64, 32), (64, 80)),
+            ((97, 131), (513, 37)),
+            ((1000, 700), (1024, 1024)),
+            ((2048, 2048), (1024, 1024)),
+            ((1, 1), (7, 3)),
+            ((33, 17), (1, 1)),
+            ((4096, 3072), (1184, 888)),
+        ] {
+            let pixels: Vec<u8> = (0..width * height)
+                .flat_map(|_| {
+                    let r = next();
+                    let alpha = match r % 4 {
+                        0 => 0,
+                        1 => 255,
+                        _ => (r >> 8) as u8,
+                    };
+                    [(r >> 16) as u8, (r >> 24) as u8, (r >> 32) as u8, alpha]
+                })
+                .collect();
+            let image = RgbaImage { size: ImageSize::new(width, height), pixels };
+            let size = ImageSize::new(to_width, to_height);
+            assert!(resize_rgba(&image, size) == plain_resize(&image, size), "{width}x{height} to {to_width}x{to_height}");
+        }
     }
 
     /// A transparent pixel's colour does not bleed into an opaque one; one

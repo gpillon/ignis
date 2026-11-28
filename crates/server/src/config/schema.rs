@@ -850,11 +850,19 @@ config_group! {
         /// decodes to.
         max_condition_mipx: Mipx = 16, between(1, 64), ALL, [Visible, Patchable];
         /// The most edits that decode their condition images at once; the
-        /// others wait their turn. Each holds up to `max_condition_images`
-        /// frames of up to `max_condition_mipx` while it decodes, and the
-        /// queue runs one job at a time, so more side by side buy memory,
-        /// not throughput.
+        /// others wait their turn. Each holds one image's frames on each of
+        /// its `max_condition_decode_threads` threads while it decodes, and
+        /// the queue runs one job at a time, so more side by side buy
+        /// memory, not throughput.
         max_condition_decodes: Jobs = 1, between(1, 16), ALL, [Visible, Patchable];
+        /// The most host threads one edit decodes and resizes its condition
+        /// images on, one image each, never more than it sends or the host
+        /// has cores; 1 takes them one after another. Each thread holds one
+        /// image at a time, about 100 MiB at the default `max_condition_mipx`,
+        /// so the memory and the cores an edit takes grow with it: 2 halves
+        /// a many-image edit's decode and leaves the rest of the machine to
+        /// whatever else runs on it.
+        max_condition_decode_threads: ThreadCount = 2, between(1, 10), ALL, [Visible, Patchable];
         /// The sizes a request may ask for, `<width>x<height>` with each side
         /// a multiple of 32: by default the checkpoint's presets and
         /// 1024x1024, the size OpenAI clients often send. `auto` picks among

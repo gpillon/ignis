@@ -492,12 +492,13 @@ pub(crate) async fn create_image_edit(State(server): State<Arc<Server>>, multipa
         );
     }
     let max_pixels = u64::from(limits.max_condition_mipx) << 20;
+    let threads = limits.max_condition_decode_threads;
     let decoding = server.image_decodes.enter(limits.max_condition_decodes).await;
     let decoded = tokio::task::spawn_blocking(move || {
         // Held by the decode itself, so a request that goes away mid-decode
         // does not let another begin beside it.
         let _decoding = decoding;
-        decode_conditions(&form.images, max_pixels)
+        decode_conditions(&form.images, max_pixels, threads)
     })
     .await
     .expect("decoding condition images does not panic");
@@ -522,16 +523,75 @@ struct Conditions {
 
 /// Decode an edit's condition images in order ([`Conditions`]), each at most
 /// `max_pixels`; `Err` names the first that is not one. Blocking.
-fn decode_conditions(images: &[Vec<u8>], max_pixels: u64) -> Result<Conditions, String> {
+///
+/// The images decode and resize side by side on [`decode_workers`] threads,
+/// one image each: the two are pure functions of one image, and a ten-image
+/// edit spent seconds on one core in them while the card waited. Each thread
+/// holds one image's frames at a time, so `threads`
+/// (`image.max_condition_decode_threads`) bounds both the cores and the
+/// memory an edit takes. The result is the serial one: in order, and the
+/// error of the lowest-numbered bad image; once one fails no image is
+/// claimed, and the ones already claimed finish.
+fn decode_conditions(images: &[Vec<u8>], max_pixels: u64, threads: u32) -> Result<Conditions, String> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::OnceLock;
     let area = f64::from(budget::CONDITION_SIDE) * f64::from(budget::CONDITION_SIDE);
-    let mut conditions = Conditions::default();
-    for (i, bytes) in images.iter().enumerate() {
-        let image = crate::media::decode_condition_image(bytes, max_pixels).map_err(|why| format!("condition image {i}: {why}"))?;
+    let one = |i: usize| -> Result<(RgbaImage, ImageSize), String> {
+        let image = crate::media::decode_condition_image(&images[i], max_pixels).map_err(|why| format!("condition image {i}: {why}"))?;
         let ratio = f64::from(image.size.width) / f64::from(image.size.height);
-        conditions.images.push(crate::media::resize_rgba(&image, budget::condition_size(area, ratio)));
-        conditions.sources.push(image.size);
+        Ok((crate::media::resize_rgba(&image, budget::condition_size(area, ratio)), image.size))
+    };
+    let slots: Vec<OnceLock<Result<(RgbaImage, ImageSize), String>>> = images.iter().map(|_| OnceLock::new()).collect();
+    let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
+    // Images are claimed in order, so when image j fails every i < j has been
+    // claimed and finishes: the first error found in order is the serial one.
+    let work = || {
+        while !failed.load(Ordering::Relaxed) {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= images.len() {
+                break;
+            }
+            let done = one(i);
+            if done.is_err() {
+                failed.store(true, Ordering::Relaxed);
+            }
+            // Image i is claimed once, so its slot is set once.
+            let _ = slots[i].set(done);
+        }
+    };
+    let workers = decode_workers(threads, images.len());
+    if workers <= 1 {
+        work();
+    } else {
+        std::thread::scope(|scope| {
+            // A thread the host cannot start is left out: the others, this
+            // one among them, claim its images.
+            for _ in 1..workers {
+                let _ = std::thread::Builder::new().spawn_scoped(scope, &work);
+            }
+            work();
+        });
+    }
+    let mut conditions = Conditions::default();
+    for slot in slots {
+        match slot.into_inner() {
+            Some(Ok((image, source))) => {
+                conditions.images.push(image);
+                conditions.sources.push(source);
+            }
+            Some(Err(why)) => return Err(why),
+            None => return Err("a condition image was left undecoded".to_owned()),
+        }
     }
     Ok(conditions)
+}
+
+/// The threads an edit's `images` condition images decode on: `threads`
+/// (`image.max_condition_decode_threads`), never more than the images or the
+/// host's cores, and at least one.
+fn decode_workers(threads: u32, images: usize) -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    (threads as usize).min(images).min(cores).max(1)
 }
 
 /// An edit's form: the image parts in order, the mask's presence, and the
@@ -1221,13 +1281,59 @@ mod tests {
         let image = |width: u32, height: u32| RgbaImage { size: ImageSize::new(width, height), pixels: vec![120; (width * height * 4) as usize] };
         let compression = ImageGroup::default().png_compression;
         let pngs = [job::encode_png(&image(64, 32), compression), job::encode_png(&image(1024, 1024), compression)];
-        let decoded = decode_conditions(&pngs, 1 << 20).unwrap();
+        let threads = ImageGroup::default().max_condition_decode_threads;
+        let decoded = decode_conditions(&pngs, 1 << 20, threads).unwrap();
         assert_eq!(decoded.sources, [ImageSize::new(64, 32), ImageSize::new(1024, 1024)]);
         let sizes: Vec<ImageSize> = decoded.images.iter().map(|image| image.size).collect();
         assert_eq!(sizes, [ImageSize::new(1440, 736), ImageSize::new(1024, 1024)], "diffusers' size at 1024² of area");
         assert_eq!(decoded.images[1], image(1024, 1024), "an image at its size already is kept as it is");
-        let refused = decode_conditions(&[pngs[0].clone(), b"not an image".to_vec()], 1 << 20).unwrap_err();
+        let refused = decode_conditions(&[pngs[0].clone(), b"not an image".to_vec()], 1 << 20, threads).unwrap_err();
         assert!(refused.starts_with("condition image 1: "), "{refused}");
+    }
+
+    /// Decoded side by side, on one thread, two or ten, the images come back in
+    /// order and a failure is the serial one: the lowest-numbered bad image,
+    /// whichever thread meets which.
+    #[test]
+    fn condition_images_decoded_side_by_side_keep_their_order_and_their_first_error() {
+        let image = |width: u32, height: u32, v: u8| RgbaImage { size: ImageSize::new(width, height), pixels: vec![v; (width * height * 4) as usize] };
+        let sizes = [(64, 32), (96, 96), (32, 128), (200, 40), (48, 48), (80, 120), (16, 16), (1024, 1024)];
+        let compression = ImageGroup::default().png_compression;
+        let pngs: Vec<Vec<u8>> = sizes.iter().enumerate().map(|(i, &(w, h))| job::encode_png(&image(w, h, 10 + i as u8), compression)).collect();
+        let serial: Vec<(RgbaImage, ImageSize)> = pngs
+            .iter()
+            .map(|bytes| {
+                let decoded = crate::media::decode_condition_image(bytes, 1 << 20).unwrap();
+                let ratio = f64::from(decoded.size.width) / f64::from(decoded.size.height);
+                let area = f64::from(budget::CONDITION_SIDE) * f64::from(budget::CONDITION_SIDE);
+                (crate::media::resize_rgba(&decoded, budget::condition_size(area, ratio)), decoded.size)
+            })
+            .collect();
+        for threads in [1, 2, 10] {
+            let together = decode_conditions(&pngs, 1 << 20, threads).unwrap();
+            assert_eq!(together.sources, serial.iter().map(|(_, size)| *size).collect::<Vec<_>>(), "{threads} threads");
+            assert_eq!(together.images, serial.iter().map(|(image, _)| image.clone()).collect::<Vec<_>>(), "{threads} threads");
+            for _ in 0..20 {
+                let mut bad = pngs.clone();
+                bad[5] = b"not an image".to_vec();
+                bad[2] = b"nor this".to_vec();
+                let refused = decode_conditions(&bad, 1 << 20, threads).unwrap_err();
+                assert!(refused.starts_with("condition image 2: "), "{threads} threads: {refused}");
+            }
+        }
+    }
+
+    /// An edit decodes on `image.max_condition_decode_threads` threads, 2 by
+    /// default, never more than its images or the host's cores, never none.
+    #[test]
+    fn an_edit_decodes_on_at_most_its_threads_its_images_and_the_cores() {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        assert_eq!(ImageGroup::default().max_condition_decode_threads, 2);
+        assert_eq!(decode_workers(2, 10), 2.min(cores));
+        assert_eq!(decode_workers(1, 10), 1);
+        assert_eq!(decode_workers(10, 3), 3.min(cores));
+        assert_eq!(decode_workers(10, 1), 1);
+        assert_eq!(decode_workers(4, 0), 1);
     }
 
     /// An edit's text parts parse as the JSON fields do, and a malformed
