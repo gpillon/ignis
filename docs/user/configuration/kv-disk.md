@@ -34,10 +34,11 @@ file when that saves at least the restore floor (8,192 tokens on Flash-Next,
 - When the device, KV-RAM and the disk are all full of live work, a new
   request waits in the queue until room returns: nothing is refused or loses
   work for it (the in-flight cap's 503 is unchanged).
-- A live sequence's move comes before retained state's: a prompt checkpoint
-  the disk is writing only to make room in KV-RAM for other retained state is
-  dropped when a live move needs the disk, or KV-RAM space something else
-  would have to leave for (from 0.11.2; 0.11.1 has the move wait for that
-  file).
+- A live sequence's move comes before retained state's: when the disk is
+  writing a prompt checkpoint only to make room in KV-RAM for other retained
+  state, a live sequence that has to go to the disk, and that the disk can
+  take, is written first and that checkpoint is dropped; one moving into
+  KV-RAM waits for the space the checkpoint's file frees (from 0.11.2; 0.11.1
+  has both wait for that file).
 - With metrics on (the default) the tier is `tier="disk"` on the retained-state series and
   `ignis_kv_disk_*` (bytes, spills, failures); the Monitor shows a Disk row.

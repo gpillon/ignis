@@ -636,9 +636,18 @@ enum Spill {
     },
     /// A live snapshot leaving KV-RAM, which keeps it until the file commits.
     KvRam { request: RequestId },
-    /// A retained blob leaving KV-RAM: `for_live` when it makes room there
-    /// for a live victim, else for retained state.
-    Retained { blob: RetainedBlob, for_live: bool },
+    /// A retained blob leaving KV-RAM, to make room there for `room_for`.
+    Retained { blob: RetainedBlob, room_for: RoomFor },
+}
+
+/// What a retained blob KV-RAM sends to the disk makes room for there
+/// (GitHub #765, ADR 0045).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoomFor {
+    /// A live victim moving off the device.
+    Live,
+    /// Other retained state.
+    Retained,
 }
 
 impl Spill {
@@ -647,7 +656,7 @@ impl Spill {
     /// state, which holds back no live move and gives way to one that needs
     /// the disk.
     fn makes_live_room(&self) -> bool {
-        !matches!(self, Spill::Retained { for_live: false, .. })
+        !matches!(self, Spill::Retained { room_for: RoomFor::Retained, .. })
     }
 }
 
@@ -1610,7 +1619,7 @@ impl ConcreteScheduler {
             // the next spill finds the room. A disk busy with another
             // transfer keeps the victim for a later demotion the same way;
             // only one the disk refuses goes for nowhere.
-            if self.demote_retained(victim, false, events) != Demotion::Refused {
+            if self.demote_retained(victim, RoomFor::Retained, events) != Demotion::Refused {
                 return false;
             }
             self.discard_kv_ram_blob(victim, events);
@@ -1620,7 +1629,7 @@ impl ConcreteScheduler {
             let Some(blob) = self.host.next_retained_victim_below(owner, used_at, now) else {
                 return false;
             };
-            if self.demote_retained(blob, false, events) != Demotion::Refused {
+            if self.demote_retained(blob, RoomFor::Retained, events) != Demotion::Refused {
                 return false;
             }
             // Out of the tier first, then freed at the backend: the pair
@@ -3190,9 +3199,7 @@ impl ConcreteScheduler {
         if self.disk.is_some() {
             return self.make_host_room_moving(bytes, events);
         }
-        while self.host.used_bytes() + bytes > self.host.capacity_bytes()
-            || !self.compute.host_blob_fits(bytes)
-        {
+        while !self.kv_ram_has_room(bytes) {
             let now = self.now();
             match self.host.evict_for_live(now) {
                 Some(KvRamVictim::Retained(discarded)) => {
@@ -3217,26 +3224,27 @@ impl ConcreteScheduler {
         KvRamRoom::Made
     }
 
+    /// Whether KV-RAM can hold and place a blob of `bytes` now: budget and a
+    /// span long enough (GitHub #213).
+    fn kv_ram_has_room(&self, bytes: u64) -> bool {
+        self.host.used_bytes() + bytes <= self.host.capacity_bytes() && self.compute.host_blob_fits(bytes)
+    }
+
     /// [`Self::make_host_room_for_bytes`] on a load with KV-disk.
+    ///
+    /// GitHub #765 (ADR 0045): a blob on its way to the disk to make room for
+    /// retained state holds this room back like any write: its commit gives
+    /// the bytes back, so the victim waits for it ([`KvRamRoom::Coming`]).
     fn make_host_room_moving(&mut self, bytes: u64, events: &mut Vec<SchedEvent>) -> KvRamRoom {
         loop {
-            if self.host.used_bytes() + bytes <= self.host.capacity_bytes() && self.compute.host_blob_fits(bytes) {
+            if self.kv_ram_has_room(bytes) {
                 return KvRamRoom::Made;
             }
             let now = self.now();
-            let victim = self.host.peek_for_live(now);
-            // GitHub #765: room the victim's move would have to send to the
-            // disk comes first from a blob already on its way there for
-            // retained state, which gives way: its write is abandoned, its
-            // bytes come back, and the room is read again. A move with nothing
-            // else to give up waits for that write instead.
-            if victim.is_some() && self.give_way_to_live_write(events) {
-                continue;
-            }
-            match victim {
+            match self.host.peek_for_live(now) {
                 None if self.host.is_moving() => return KvRamRoom::Coming,
                 None => return KvRamRoom::None,
-                Some(KvRamVictim::Retained(entry)) => match self.demote_retained(entry.blob, true, events) {
+                Some(KvRamVictim::Retained(entry)) => match self.demote_retained(entry.blob, RoomFor::Live, events) {
                     Demotion::Started | Demotion::Busy => return KvRamRoom::Coming,
                     Demotion::Refused => {
                         if let Some(entry) = self.host.discard_retained(entry.blob) {
@@ -3619,8 +3627,8 @@ impl ConcreteScheduler {
     /// giving retained state up would buy nothing, every advance it waits.
     /// GitHub #765: it is `make_room`'s own count, over the victims that can
     /// move ([`Self::victims_that_can_move`]). Where it holds and no move
-    /// starts after all (a disk that refuses the write, a copy that fails),
-    /// retained state has gone for nothing, in that advance.
+    /// starts after all (a copy or a file that fails to start), retained
+    /// state has gone for nothing, in that advance.
     fn room_can_be_made(&self, requester: usize, needed: &AdmissionResources) -> bool {
         self.moves_cover(requester, needed, &self.victims_that_can_move(requester))
     }
@@ -3656,13 +3664,11 @@ impl ConcreteScheduler {
     /// the order it moves them, as far as each move could start in this
     /// advance (GitHub #765, ADR 0045). None while a move is under way (spec
     /// vram-budget/03: one at a time) or moves are paused after a failed copy
-    /// (GitHub #309). The list stops at the first victim no tier below can
-    /// take, since `make_room` moves nothing past a move that does not
-    /// happen; and the first victim does not count when its move would only
-    /// wait for KV-RAM room something leaving it is still making. Read
-    /// without side effects, so it leaves out only a move that could not
-    /// leave the device in this advance: one it lets through may still fail
-    /// to start.
+    /// (GitHub #309). The list stops at the first victim whose move could not
+    /// start ([`Self::move_could_start`]), since `make_room` moves nothing
+    /// past a move that does not happen. Read without side effects, so it
+    /// leaves out only a move that could not start in this advance: one it
+    /// lets through may still fail to.
     fn victims_that_can_move(&self, requester: usize) -> Vec<&Request> {
         if self.moving_out() || self.moves_out_paused() {
             return Vec::new();
@@ -3676,7 +3682,7 @@ impl ConcreteScheduler {
             let Ok(bytes) = self.compute.snapshot_size(id) else {
                 break;
             };
-            if !self.a_tier_below_takes(bytes) || (victims.is_empty() && self.kv_ram_room_on_its_way(bytes)) {
+            if !self.move_could_start(bytes, victims.is_empty()) {
                 break;
             }
             victims.push(victim);
@@ -3690,24 +3696,60 @@ impl ConcreteScheduler {
         self.moves_out_paused_until.is_some_and(|until| self.now() < until)
     }
 
-    /// Whether a tier below the device could take a live blob of `bytes`
-    /// (GitHub #765): KV-RAM when the blob is no larger than the whole tier
-    /// (GitHub #310), else a disk taking writes.
-    fn a_tier_below_takes(&self, bytes: u64) -> bool {
-        bytes <= self.host.capacity_bytes() || (self.disk.is_some() && !self.disk_writes_paused())
+    /// Whether moving a live blob of `bytes` off the device could start in
+    /// this advance, read without side effects as [`Self::snapshot_and_evict`]
+    /// would find it (GitHub #765): KV-RAM takes it, or the disk does
+    /// ([`Self::disk_takes_live`]); a blob larger than all of KV-RAM goes to
+    /// the disk or nowhere (GitHub #310). For the `next` victim to move KV-RAM
+    /// is read as it stands. With no room in it and nothing to give up for
+    /// one the blob goes to the disk, unless something on its way out of
+    /// KV-RAM is making the room, which the move then waits for
+    /// ([`KvRamRoom::Coming`]); and while a write for retained state is under
+    /// way every move into KV-RAM short of room waits for it, since a
+    /// demotion for it would wait behind that write. A victim after it is
+    /// read against a KV-RAM the moves before it change, so only a blob
+    /// larger than KV-RAM counts against it.
+    fn move_could_start(&self, bytes: u64, next: bool) -> bool {
+        if bytes > self.host.capacity_bytes() {
+            return self.disk_takes_live(bytes);
+        }
+        if !next || self.kv_ram_has_room(bytes) {
+            return true;
+        }
+        if self.write_for_retained_state().is_some() {
+            return false;
+        }
+        match self.host.peek_for_live(self.now()) {
+            Some(_) => true,
+            None => !self.host.is_moving() && self.disk_takes_live(bytes),
+        }
     }
 
-    /// Whether a live blob of `bytes` moving into KV-RAM would only wait for
-    /// room something leaving the tier is still making (GitHub #765,
-    /// [`KvRamRoom::Coming`] from [`Self::make_host_room_moving`]): on a load
-    /// with KV-disk, no room now and nothing in the tier to give up or move
-    /// for it, while a blob is on its way out.
-    fn kv_ram_room_on_its_way(&self, bytes: u64) -> bool {
-        self.disk.is_some()
-            && bytes <= self.host.capacity_bytes()
-            && (self.host.used_bytes() + bytes > self.host.capacity_bytes() || !self.compute.host_blob_fits(bytes))
-            && self.host.peek_for_live(self.now()).is_none()
-            && self.host.is_moving()
+    /// The blob KV-RAM is writing to the disk to make room there for other
+    /// retained state, if a write under way is one (GitHub #765,
+    /// [`RoomFor::Retained`]).
+    fn write_for_retained_state(&self) -> Option<DiskBlob> {
+        self.spilling.filter(|(_, spill)| !spill.makes_live_room()).map(|(blob, _)| blob)
+    }
+
+    /// Whether the disk takes a live blob of `bytes` in this advance, read
+    /// without side effects (GitHub #765): a tier taking writes, room in its
+    /// ledger once the retained files a live blob may displace have gone and
+    /// a write for retained state has given way to it, and a volume that
+    /// fits it beside every file being written now. What
+    /// [`Self::spill_to_disk`] reads before a write for retained state gives
+    /// way, and what the admission's count reads of a move only the disk can
+    /// take.
+    fn disk_takes_live(&self, bytes: u64) -> bool {
+        let Some(disk) = self.disk.as_ref() else {
+            return false;
+        };
+        let (file, now) = (disk_file_bytes(bytes), self.now());
+        let planned = match self.write_for_retained_state() {
+            Some(leaving) => disk.plan_live_room_without(file, leaving, now),
+            None => disk.plan_live_room(file, now),
+        };
+        !self.disk_writes_paused() && planned.is_some() && self.compute.disk_fits(bytes)
     }
 
     /// What is charged now, against [`Self::capacity`]: the lanes dealt, the
@@ -4128,11 +4170,17 @@ impl ConcreteScheduler {
         if self.disk.is_none() || self.disk_writes_paused() {
             return Moved::Nothing;
         }
-        // GitHub #765: a write for retained state gives way, before the
-        // disk's room for this one is planned.
-        self.give_way_to_live_write(events);
-        if self.spilling.is_some() {
+        if self.spilling.is_some_and(|(_, spill)| spill.makes_live_room()) {
             return Moved::Started;
+        }
+        // GitHub #765: a write for retained state gives way to this one, once
+        // the disk is known to take this one then; otherwise nothing moves
+        // and nothing is given up.
+        if self.write_for_retained_state().is_some() {
+            if !self.disk_takes_live(bytes) {
+                return Moved::Nothing;
+            }
+            self.give_way_to_live_move(events);
         }
         if !self.make_disk_room_for_live(bytes, events) {
             return Moved::Nothing;
@@ -4192,7 +4240,7 @@ impl ConcreteScheduler {
     /// disk's lowest file: `Refused` otherwise, and the caller discards it as
     /// it always did. A prefix is not moved: nothing would bring it back
     /// (spec vram-budget/03 builds the return of checkpoints).
-    fn demote_retained(&mut self, blob: RetainedBlob, for_live: bool, events: &mut Vec<SchedEvent>) -> Demotion {
+    fn demote_retained(&mut self, blob: RetainedBlob, room_for: RoomFor, events: &mut Vec<SchedEvent>) -> Demotion {
         if self.disk.is_none()
             || self.checkpoints.tiers().rank(ReuseSource::Disk).is_none()
             || self.disk_writes_paused()
@@ -4231,21 +4279,23 @@ impl ConcreteScheduler {
             self.forget_disk_blob(victim, events);
         }
         let meta = DiskBlobMeta { key, tokens };
-        if !self.start_spill(DiskBlob::Checkpoint(entry.publisher), DiskSource::KvRam, meta, Spill::Retained { blob, for_live }) {
+        let spill = Spill::Retained { blob, room_for };
+        if !self.start_spill(DiskBlob::Checkpoint(entry.publisher), DiskSource::KvRam, meta, spill) {
             return Demotion::Refused;
         }
         self.host.begin_move_retained(blob);
         Demotion::Started
     }
 
-    /// A retained blob KV-RAM is writing to the disk to make room for
-    /// retained state gives way to a live move (GitHub #765, ADR 0045): the
-    /// write is abandoned and the blob is given up, as retained state always
-    /// may be (ADR 0029), since an abandoned spill lets its source go
-    /// ([`Compute::disk_discard`]). Its KV-RAM bytes and the disk's room come
-    /// back now. Returns whether a write gave way.
-    fn give_way_to_live_write(&mut self, events: &mut Vec<SchedEvent>) -> bool {
-        let Some((disk_blob, Spill::Retained { blob, for_live: false })) = self.spilling else {
+    /// A retained blob KV-RAM is writing to the disk to make room for other
+    /// retained state gives way to a live move that needs the disk (GitHub
+    /// #765, ADR 0045): the write is abandoned and the blob is given up, as
+    /// retained state always may be (ADR 0029), since an abandoned spill lets
+    /// its source go ([`Compute::disk_discard`]). The disk's ledger takes its
+    /// charge back now; KV-RAM's span comes back once the backend's writes
+    /// of it drain. Returns whether a write gave way.
+    fn give_way_to_live_move(&mut self, events: &mut Vec<SchedEvent>) -> bool {
+        let Some((disk_blob, Spill::Retained { blob, room_for: RoomFor::Retained })) = self.spilling else {
             return false;
         };
         self.spilling = None;

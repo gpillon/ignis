@@ -1215,7 +1215,8 @@ mod tests {
         assert_eq!(cache.release(head), vec![], "request 7 is done");
         let pages = |gone: Vec<PrefixId>| gone.into_iter().map(|p| cache.pages_of(p)).sum::<u32>();
         let leaving_beside_the_retention = |id| u32::from(id == head) + u32::from(id == link);
-        assert_eq!(pages(cache.links_let_go(leaving_beside_the_retention)), 6, "the link, and the head its retention keeps");
+        let gone = cache.links_let_go(leaving_beside_the_retention);
+        assert_eq!(pages(gone), 6, "the link, and the head its retention keeps");
 
         // A second reference on the link: as a checkpoint's, retained state,
         // it frees as much; as a live request's, it keeps the link and the head.

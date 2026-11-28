@@ -47,14 +47,15 @@ would come back once steps 2 to 4 had all gone. Step 2 alone, a claim beside
 it, or `make_room`'s first move each needs that room, so an entry it turns
 away could not have entered in that advance. It is `make_room`'s own count,
 and step 4 counts only the moves that can start in that advance
-(`victims_that_can_move`, read without side effects): none while a move is
-under way or moves are paused after a failed copy, none from the first
-victim no tier below can take (no disk, or one turning writes away, and a
-blob larger than KV-RAM), and not the first victim while its KV-RAM room is
-still being written out, since its move would only wait for that room. A
-move that passes these tests and still does not start, a write the disk
-refuses or a copy that fails, has cost the retained state given up in that
-advance. A claim
+(`victims_that_can_move`, `move_could_start`, read without side effects):
+none while a move is under way or moves are paused after a failed copy, and
+none from the first victim whose blob no tier below takes (`disk_takes_live`
+for one KV-RAM cannot hold: a disk taking writes, with room in its ledger and
+on its volume). Nor the next victim when KV-RAM has no room for it now and
+its move would wait: for a blob on its way out of KV-RAM, or behind a write
+for retained state. A move that passes these tests and still does not
+start, a copy or a file that fails, has cost the retained state given up in
+that advance. A claim
 that makes the room alone goes before anything moves. A shortage of lanes is a
 different path with its own order (`evict_one_victim`): there a lane holder
 goes before a lane-less request, since moving a lane-less request frees no
@@ -201,13 +202,16 @@ on every advance it waits, and a return that cannot fit gives nothing up.
   one file at a time, and a write holds back a live move only when it makes
   that move's room (`Spill::makes_live_room`): a retained blob KV-RAM sends
   down for a live victim does, and counts as the move under way
-  (`moving_out`). One sent to make room for other retained state does not: a
-  live move that needs the disk (`spill_to_disk`), or KV-RAM room a blob
-  must leave for (`make_host_room_moving`), abandons it and gives the blob up
-  (`give_way_to_live_write`), since abandoning a spill lets its source go
-  (`Compute::disk_discard`). A move with nothing else in KV-RAM to give up
-  waits for that write instead, and the admission does not count it while it
-  waits.
+  (`moving_out`, `RoomFor::Live`). One sent to make room for other retained
+  state does not. A live move that has to go to the disk (`spill_to_disk`)
+  abandons it and gives the blob up (`give_way_to_live_move`), once the disk
+  is known to take the live blob then (`disk_takes_live`, its ledger read
+  with that write's charge lifted); abandoning a spill lets its source go
+  (`Compute::disk_discard`), so the blob cannot stay in KV-RAM, and the
+  backend frees its span once the writes of it drain. A move into KV-RAM
+  short of room waits for that write instead, whose commit gives the room
+  back: any demotion it could start would wait behind it. The admission
+  counts neither a move the disk would not take nor one that waits.
 - **A restore goes straight to the device**, never through KV-RAM. A live
   blob's file is deleted once it is restored; a retained blob's file stays,
   because a claim never consumes (ADR 0029). The restored request rejoins, a

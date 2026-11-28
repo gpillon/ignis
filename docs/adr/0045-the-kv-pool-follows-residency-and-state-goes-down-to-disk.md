@@ -97,8 +97,8 @@ never waits for a file to commit. How the modules carry it out is in
   spill displaces only what ranks below it.
 - **A write holds back a live move only when it makes that move's room**: a retained blob KV-RAM sends to the disk
   for a live victim does; one sent to make room for retained state does not, and gives way to a live move that needs
-  the disk or KV-RAM's room, its blob given up, since a bet never makes certain work wait (ADR 0029). A move whose
-  KV-RAM room is still being written out waits for it, and counts for no admission meanwhile.
+  the disk and that the disk then takes, its blob given up, since a bet never makes certain work wait (ADR 0029). A
+  move whose KV-RAM room is still being written out waits for it, and counts for no admission meanwhile.
 - **Lazy**: a blob reaches disk only when the tier above gives it up, never as a copy of state still resident.
 - **The budget is a ceiling, not a reservation**: nothing is preallocated, and a write that would cross the
   volume's margin, or that fails, is refused with the blob left where it was. The tier never refuses a start: it
