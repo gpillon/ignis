@@ -260,11 +260,11 @@ impl Drop for Running {
 }
 
 /// The edits decoding their condition images now: at most
-/// `image.max_condition_decodes` at once (review-322b F2), since each may
-/// decode `image.max_condition_images` frames of up to
-/// `image.max_condition_mipx` before the queue sees it, and the queue behind
-/// runs one job at a time anyway — decodes side by side buy memory, not
-/// throughput.
+/// `image.max_condition_decodes` at once (review-322b F2), since each holds
+/// one image's frames of up to `image.max_condition_mipx` on each of its
+/// `image.max_condition_decode_threads` threads before the queue sees it, and
+/// the queue behind runs one job at a time anyway — decodes side by side buy
+/// memory, not throughput.
 #[derive(Debug, Default)]
 pub struct Decodes {
     running: Mutex<u32>,

@@ -3,12 +3,12 @@
 - Kind: experiment
 - Status: current
 - Observed: 2026-11-25
-- Last verified: 2026-11-25
+- Last verified: 2026-11-28
 - Scope: server / `images::leaf` (the latents' host transposes) and `images::routes::decode_conditions`
 - Topic: image
-- Related: [GitHub #735](https://github.com/gpillon/ignis/issues/735), [The image job's PNG encode on the host](2026-11-25-image-png-encode-on-the-host.md), [The image leaf meets the survey's bars](2026-10-14-image-model-on-the-5090.md)
+- Related: [GitHub #735](https://github.com/gpillon/ignis/issues/735), [GitHub #737](https://github.com/gpillon/ignis/issues/737), [The image job's PNG encode on the host](2026-11-25-image-png-encode-on-the-host.md), [The image leaf meets the survey's bars](2026-10-14-image-model-on-the-5090.md)
 - Superseded by: none
-- Summary: A power-of-two latent grid (2048x2048) made the leaf's `channels` transpose cost 14-22 ms a step (0.4 ms at 2752x2752); tiling it takes 0.17 ms. Ten condition images took 903 ms to decode and resize on one core, 114 ms side by side.
+- Summary: Tiled, the latent transposes save 14-22 ms a 2048x2048 step on one host and ~3.6 ms on the 5090's; ten condition images decode 2.2-3.4x faster on 2 threads, at about the serial memory once no full frame is copied.
 
 ## Question
 
@@ -50,6 +50,38 @@ another. 2048x2048 PNGs, each resized to ~1 MP:
 Measured and left alone: `TargetLatents::noise` 12.2 ms at 2048x2048 (3.1 ms at
 1024x1024).
 
+**Rechecked on the 5090 host's CPU (2026-11-28, #737).** An i9-10900K (10 cores, 20
+threads), Windows 11, release builds. The transposes, as a standalone copy of both loop
+pairs (min of 15, a fresh `Vec` per call as the server allocates one):
+
+| target | `packed` before | after | `channels` before | after | saved per 8-step job |
+|---|---|---|---|---|---|
+| 1024x1024 | 0.99 ms | 0.50 ms | 0.84 ms | 0.42 ms | 7 ms |
+| 2048x2048 | 4.08 ms | 1.80 ms | 3.45 ms | 2.12 ms | 29 ms |
+| 2400x1792 | 5.05 ms | 2.50 ms | 2.45 ms | 2.09 ms | 23 ms |
+| 2752x1536 | 3.64 ms | 1.43 ms | 2.01 ms | 1.91 ms | 19 ms |
+
+Into a preallocated buffer the plain `channels` takes 1.9-3.0 ms at 2048x2048 against
+0.5-0.7 ms at the other presets, so the power-of-two cost is there, smaller than on the
+first host; the fresh allocation's page faults are most of what is left.
+
+The condition decode, `decode_conditions` from a temporary test, one process per row,
+ten synthetic photo-like images; time, then the peak commit the decode added:
+
+| images | serial (before) | side by side, unbounded | 2 threads, after | 10 threads, after |
+|---|---|---|---|---|
+| 10 PNG 2048x2048 | 2098 ms, 77 MiB | 259 ms, 403 MiB | 610 ms, 88 MiB | 179 ms, 282 MiB |
+| 10 PNG 4096x4096 | 5483 ms, 181 MiB | 1049 ms, 1446 MiB | 2198 ms, 200 MiB | 629 ms, 844 MiB |
+| 10 JPEG 4096x4096 | 7847 ms, 182 MiB | 1293 ms, 1447 MiB | 3648 ms, 242 MiB | 1144 ms, 996 MiB |
+
+Unbounded, a 16 MP image in flight held ~145 MiB, not the 64 MiB of its frame: the PNG
+decode kept its buffer and an RGBA copy of it, and `resize_rgba` the frame, a
+premultiplied copy of all of it and the horizontal pass. "After" is the PNG decode
+widening its samples in place and `resize_rgba` premultiplying one row at a time into
+the horizontal pass, on Pillow's `INT32` sums, byte for byte the same result: ~80 MiB
+for a PNG and ~96 MiB for a JPEG in flight. One 16 MP image's split: PNG decode 196 ms,
+JPEG decode 411 ms, resize 356 ms before and 227 ms after.
+
 ## Finding
 
 Observed: at 2048x2048 the transposes cost 14-22 ms a step, ~115-180 ms of a ~6.8 s job
@@ -60,12 +92,17 @@ Observed: the condition images' decode and resize scale with the images on a hos
 the cores; one image is unchanged.
 
 Inferred, not measured: the cache conflict is the cause of the 50x gap between the two
-grids; the tile removes it, and the other grid sizes in the table agree. The saving on
-the 5090 host's CPU is not measured.
+grids; the tile removes it, and the other grid sizes in the table agree.
+
+Observed on the 5090 host's CPU: the transposes' saving is ~20-30 ms a job, about 0.4%
+of a 2048x2048 one. Decoded side by side without a bound, an edit's condition images
+took up to 8x the serial path's memory; bounded by `image.max_condition_decode_threads`
+(default 2) and with the two full-frame copies gone, they decode 2.2-3.4x faster than
+serial for 88-242 MiB against 77-182 MiB.
 
 ## Limits and unknowns
 
-- One CPU, synthetic pictures. The side-by-side gain is bounded by the host's cores.
+- Two CPUs, synthetic pictures. The side-by-side gain is bounded by the host's cores.
 - The transposes' PCIe transfers (4 MB each way a step at 2048x2048, ~0.7 ms) remain;
   the job still round-trips its latents every step.
 - No GPU run.
@@ -73,3 +110,5 @@ the 5090 host's CPU is not measured.
 ## Follow-ups
 
 - Keep the latents on the device between steps: needs `ImageRunner`'s signature to change.
+  After tiling the transposes are ~4 ms a step on the 5090 host, plus the ~0.7 ms
+  transfer, under 1% of a job.
