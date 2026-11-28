@@ -53,7 +53,9 @@ none from the first victim whose blob no tier below takes (`disk_takes_live`
 for one KV-RAM cannot hold: a disk taking writes, with room in its ledger).
 Nor the next victim when KV-RAM has no room for it now and its move would
 wait: for a blob on its way out of KV-RAM, or behind a write for retained
-state. A move that passes these tests and still does not start has cost the
+state; nor when the room would need a live snapshot sent down from KV-RAM
+and the disk's ledger takes neither that snapshot nor the victim's own blob.
+A move that passes these tests and still does not start has cost the
 retained state given up in that advance: a copy or a file that fails, or a
 volume at its margin, which only the write itself reads, so that its refusal
 is told once per entry into the refusing state. A claim

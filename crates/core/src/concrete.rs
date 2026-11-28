@@ -3706,7 +3706,9 @@ impl ConcreteScheduler {
     /// KV-RAM is making the room, which the move then waits for
     /// ([`KvRamRoom::Coming`]); and while a write for retained state is under
     /// way every move into KV-RAM short of room waits for it, since a
-    /// demotion for it would wait behind that write. A victim after it is
+    /// demotion for it would wait behind that write. On a load with KV-disk a
+    /// live snapshot KV-RAM would give up for it goes to the disk, or, when
+    /// the disk refuses it, the blob does. A victim after it is
     /// read against a KV-RAM the moves before it change, so only a blob
     /// larger than KV-RAM counts against it.
     fn move_could_start(&self, bytes: u64, next: bool) -> bool {
@@ -3720,6 +3722,9 @@ impl ConcreteScheduler {
             return false;
         }
         match self.host.peek_for_live(self.now()) {
+            Some(KvRamVictim::Live(entry)) if self.disk.is_some() => {
+                self.disk_takes_live(entry.bytes) || self.disk_takes_live(bytes)
+            }
             Some(_) => true,
             None => !self.host.is_moving() && self.disk_takes_live(bytes),
         }

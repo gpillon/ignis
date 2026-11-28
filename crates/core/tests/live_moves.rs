@@ -1618,7 +1618,7 @@ fn a_live_move_the_volume_turns_away_is_told_and_the_write_for_retained_state_ca
     let arrived = run.advances;
     run.step();
     assert_eq!(compute.disk_spills(), vec![(DiskBlob::Checkpoint(x), DiskSource::KvRam)], "X's write started, and A's did not");
-    run.until(|run| compute.disk_files().contains_key(&DiskBlob::Checkpoint(x)));
+    run.until(|_| compute.disk_files().contains_key(&DiskBlob::Checkpoint(x)));
     assert!(compute.disk_discards().is_empty(), "X's write carried on to its commit");
     while !run.done(a) {
         assert_eq!(run.state(i), Some(RequestState::Admitted), "I waits for A");
@@ -1633,6 +1633,47 @@ fn a_live_move_the_volume_turns_away_is_told_and_the_write_for_retained_state_ca
     assert!(compute.disk_spills().iter().all(|&(blob, _)| blob != DiskBlob::Live(a)), "A never went to the disk");
     run.to_idle();
     for (r, max) in [(a, 476), (p, 100), (i, 1000)] {
+        assert_eq!(run.tokens(r), expected(&compute, r, max), "{r} generated all of it, unbroken");
+    }
+    run.assert_no_work_lost();
+}
+
+#[test]
+fn a_move_whose_kv_ram_room_only_a_refused_demotion_would_make_counts_for_no_admission() {
+    // KV-RAM holds one blob and the disk's ledger takes no live file. J,
+    // Interactive, moved M, an Agent of 10 pages, into KV-RAM, and decodes
+    // on 38 beside A, an Agent on 20; P, an Interactive turn, left its
+    // checkpoint on the device, 5 pages. I, Interactive, needs 19: the free
+    // page and the checkpoint fall short, and A's move into KV-RAM needs M's
+    // snapshot sent to the disk, which takes neither it nor A. While A
+    // decodes I waits and the checkpoint stays on the device; once A is done
+    // I fits.
+    let compute = Arc::new(MockCompute::new().with_disk(FakeDisk::with_room(1 << 30)));
+    let mut run = Run::new(ConcreteScheduler::with_config(
+        SchedulerConfig { host_capacity_bytes: 1, kv_disk_capacity_bytes: 1, ..reuse_pool() },
+        compute.clone(),
+    ));
+    let a = run.submit(live(100, 316), RequestClass::Agent); // 20 pages
+    let m = run.submit(live(200, 156), RequestClass::Agent); // 10 pages
+    run.steps(2);
+    let j = run.submit(live(300, 600), RequestClass::Interactive); // 38 pages
+    run.until(|run| run.evicted(m));
+    let p = run.submit(turn_from(3000, 4), RequestClass::Interactive); // 5 pages and a tail page
+    run.until(|run| run.done(p));
+    assert_eq!(run.sched.retained_tail_pages(), 1, "P left its checkpoint");
+
+    let i = run.submit(live(500, 300), RequestClass::Interactive); // 19 pages
+    let arrived = run.advances;
+    while !run.done(a) {
+        run.step();
+        assert_eq!(run.state(i), Some(RequestState::Admitted), "I waits for A");
+        assert_eq!(run.sched.retained_tail_pages(), 1, "the checkpoint stays on the device");
+        assert_eq!(run.sched.prefix_pinned_pages(), 4, "and so do the pages below it");
+    }
+    assert!(!run.events.iter().any(|(at, e)| *at >= arrived && retained_state_given_up(e)), "nothing was given up");
+    assert!(compute.disk_spills().is_empty(), "and nothing was written");
+    run.to_idle();
+    for (r, max) in [(a, 316), (m, 156), (j, 600), (p, 4), (i, 300)] {
         assert_eq!(run.tokens(r), expected(&compute, r, max), "{r} generated all of it, unbroken");
     }
     run.assert_no_work_lost();
