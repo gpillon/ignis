@@ -3698,7 +3698,7 @@ impl ConcreteScheduler {
 
     /// Whether moving a live blob of `bytes` off the device could start in
     /// this advance, read without side effects as [`Self::snapshot_and_evict`]
-    /// would find it (GitHub #765): KV-RAM takes it, or the disk does
+    /// would find it (GitHub #765): KV-RAM takes it, or the disk's ledger does
     /// ([`Self::disk_takes_live`]); a blob larger than all of KV-RAM goes to
     /// the disk or nowhere (GitHub #310). For the `next` victim to move KV-RAM
     /// is read as it stands. With no room in it and nothing to give up for
@@ -3732,14 +3732,16 @@ impl ConcreteScheduler {
         self.spilling.filter(|(_, spill)| !spill.makes_live_room()).map(|(blob, _)| blob)
     }
 
-    /// Whether the disk takes a live blob of `bytes` in this advance, read
-    /// without side effects (GitHub #765): a tier taking writes, room in its
-    /// ledger once the retained files a live blob may displace have gone and
-    /// a write for retained state has given way to it, and a volume that
-    /// fits it beside every file being written now. What
+    /// Whether the disk's ledger takes a live blob of `bytes` in this
+    /// advance, read without side effects (GitHub #765): a tier taking
+    /// writes, with room once the retained files a live blob may displace
+    /// have gone and a write for retained state has given way to it. What the
+    /// admission's count reads of a move only the disk can take, and what
     /// [`Self::spill_to_disk`] reads before a write for retained state gives
-    /// way, and what the admission's count reads of a move only the disk can
-    /// take.
+    /// way. The volume's margin is read only by the write itself, which tells
+    /// a refusal once per entry into the refusing state
+    /// ([`Self::refuse_disk_write`]): a move the volume turns away costs the
+    /// retained state given up in its advance.
     fn disk_takes_live(&self, bytes: u64) -> bool {
         let Some(disk) = self.disk.as_ref() else {
             return false;
@@ -3749,7 +3751,7 @@ impl ConcreteScheduler {
             Some(leaving) => disk.plan_live_room_without(file, leaving, now),
             None => disk.plan_live_room(file, now),
         };
-        !self.disk_writes_paused() && planned.is_some() && self.compute.disk_fits(bytes)
+        !self.disk_writes_paused() && planned.is_some()
     }
 
     /// What is charged now, against [`Self::capacity`]: the lanes dealt, the
@@ -4174,10 +4176,15 @@ impl ConcreteScheduler {
             return Moved::Started;
         }
         // GitHub #765: a write for retained state gives way to this one, once
-        // the disk is known to take this one then; otherwise nothing moves
-        // and nothing is given up.
+        // the disk is known to take this one then, its ledger and its volume
+        // beside every file being written now; otherwise nothing moves, the
+        // write carries on, and a volume that turns this one away says so.
         if self.write_for_retained_state().is_some() {
             if !self.disk_takes_live(bytes) {
+                return Moved::Nothing;
+            }
+            if !self.compute.disk_fits(bytes) {
+                self.refuse_disk_write(bytes, events);
                 return Moved::Nothing;
             }
             self.give_way_to_live_move(events);

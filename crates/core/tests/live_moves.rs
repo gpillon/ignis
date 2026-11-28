@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use ignis_core::checkpoint::{RetainedKind, RetainedStateOperation, ReuseSource};
 use ignis_core::disk::disk_file_bytes;
-use ignis_core::scheduler::{DiskBlob, DiskSource};
+use ignis_core::scheduler::{DiskBlob, DiskOp, DiskSource};
 use ignis_core::types::{DecodeParams, RequestClass, RequestId, RequestInput, RequestState, SchedEvent};
 use ignis_core::{ConcreteScheduler, FakeDisk, MockCompute, MockSections, Scheduler, SchedulerConfig};
 
@@ -1585,6 +1585,52 @@ fn a_move_the_disk_cannot_take_counts_for_no_admission_and_nothing_gives_way_to_
         !run.events.iter().any(|(at, e)| *at >= arrived && retained_state_given_up(e)),
         "nor given up while I waited"
     );
+    run.to_idle();
+    for (r, max) in [(a, 476), (p, 100), (i, 1000)] {
+        assert_eq!(run.tokens(r), expected(&compute, r, max), "{r} generated all of it, unbroken");
+    }
+    run.assert_no_work_lost();
+}
+
+#[test]
+fn a_live_move_the_volume_turns_away_is_told_and_the_write_for_retained_state_carries_on() {
+    // As in the case above where the write for retained state gives way, on a
+    // volume with room for X's file and never for A's. P's checkpoint goes
+    // for I and KV-RAM starts sending X's blob to the disk to take it; A's
+    // write is turned away by the volume, which is told once, and X's carries
+    // on to its commit rather than giving way for nothing. I waits for A.
+    let sections = MockSections { image_bytes: 1, bytes_per_token: 64 };
+    let x_file = disk_file_bytes(sections.blob_bytes(66));
+    let volume = FakeDisk { room_bytes: x_file + 4096, window_bytes: u64::MAX, advances_per_window: 1 };
+    let compute = Arc::new(MockCompute::with_sections(sections).with_disk(volume));
+    let mut run = Run::new(ConcreteScheduler::with_config(
+        SchedulerConfig { host_capacity_bytes: 6000, kv_disk_capacity_bytes: 1 << 20, ..reuse_pool() },
+        compute.clone(),
+    ));
+    let x = agent_checkpoint_in_kv_ram(&mut run);
+    let a = run.submit(live(2000, 476), RequestClass::Agent); // 30 pages
+    let p = run.submit(turn_from(3000, 100), RequestClass::Interactive); // 11 pages and a tail page
+    run.until(|run| run.done(p));
+    run.until(|run| run.tokens(a).len() >= 200);
+    assert!(disk_file_bytes(sections.blob_bytes(204)) > x_file + 4096, "A's file never fits the volume");
+
+    let i = run.submit(live(500, 1000), RequestClass::Interactive); // 63 pages
+    let arrived = run.advances;
+    run.step();
+    assert_eq!(compute.disk_spills(), vec![(DiskBlob::Checkpoint(x), DiskSource::KvRam)], "X's write started, and A's did not");
+    run.until(|run| compute.disk_files().contains_key(&DiskBlob::Checkpoint(x)));
+    assert!(compute.disk_discards().is_empty(), "X's write carried on to its commit");
+    while !run.done(a) {
+        assert_eq!(run.state(i), Some(RequestState::Admitted), "I waits for A");
+        run.step();
+    }
+    let refused = run
+        .events
+        .iter()
+        .filter(|(at, e)| *at >= arrived && matches!(e, SchedEvent::DiskFailure { op: DiskOp::Write }))
+        .count();
+    assert_eq!(refused, 1, "the volume's refusal was told once");
+    assert!(compute.disk_spills().iter().all(|&(blob, _)| blob != DiskBlob::Live(a)), "A never went to the disk");
     run.to_idle();
     for (r, max) in [(a, 476), (p, 100), (i, 1000)] {
         assert_eq!(run.tokens(r), expected(&compute, r, max), "{r} generated all of it, unbroken");
