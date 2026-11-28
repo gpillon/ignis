@@ -56,7 +56,8 @@ never waits for a file to commit. How the modules carry it out is in
 - **A need is met in order**: free pages; retained state on the device; what requests waiting below the entry
   claimed; then a live sequence that ranks below the requester, moved down a tier, KV-RAM else KV-disk, at a round
   or chunk boundary, mid-generation if need be, and only when that makes the whole room. Retained state, the claims
-  below the entry and, on an admission, the moves it may make must cover the need together; otherwise nothing is
+  below the entry and, on an admission, the moves it can start in that advance must cover the need together, as for
+  a prefix coming back from KV-RAM free pages and retained state must; otherwise nothing is
   given up, and when they do, retained state goes first. With nothing left the
   admission waits in the queue, no lane ever parks, and every sequence on the device keeps decoding to its end: no
   refusal, no 503, nothing discarded. The in-flight cap's 503 is unchanged: it concerns lanes, not tiers.
@@ -94,6 +95,10 @@ never waits for a file to commit. How the modules carry it out is in
 - **The eviction priority goes one tier down** (ADR 0023): on a load with the tier, a checkpoint leaving KV-RAM moves
   to KV-disk and a retained prefix leaving it is discarded, leaving KV-disk is a discard in the same order, and a
   spill displaces only what ranks below it.
+- **A write holds back a live move only when it makes that move's room**: a retained blob KV-RAM sends to the disk
+  for a live victim does; one sent to make room for retained state does not, and gives way to a live move that needs
+  the disk or KV-RAM's room, its blob given up, since a bet never makes certain work wait (ADR 0029). A move whose
+  KV-RAM room is still being written out waits for it, and counts for no admission meanwhile.
 - **Lazy**: a blob reaches disk only when the tier above gives it up, never as a copy of state still resident.
 - **The budget is a ceiling, not a reservation**: nothing is preallocated, and a write that would cross the
   volume's margin, or that fails, is refused with the blob left where it was. The tier never refuses a start: it

@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use ignis_core::checkpoint::{RetainedStateOperation, ReuseSource};
+use ignis_core::checkpoint::{RetainedKind, RetainedStateOperation, ReuseSource};
 use ignis_core::disk::disk_file_bytes;
 use ignis_core::scheduler::{DiskBlob, DiskSource};
 use ignis_core::types::{DecodeParams, RequestClass, RequestId, RequestInput, RequestState, SchedEvent};
@@ -1405,6 +1405,134 @@ fn a_need_counts_the_block_two_victims_free_only_together() {
     assert_eq!(run.sched.prefix_pinned_pages(), 0, "the block went too");
     run.to_idle_within(3_000);
     for (r, max) in [(p, 300), (v, 270), (w, 270), (i, 1000)] {
+        assert_eq!(run.tokens(r), expected(&compute, r, max), "{r} generated all of it, unbroken");
+    }
+    run.assert_no_work_lost();
+}
+
+// ── GitHub #765: a write for retained state holds back no live move ─────────
+
+/// An Agent turn's checkpoint left in KV-RAM: X's turn ends, and W's need
+/// takes the checkpoint's pages, which sends it there. Returns X.
+fn agent_checkpoint_in_kv_ram(run: &mut Run) -> RequestId {
+    let x = run.submit(agent_turn(), RequestClass::Agent);
+    run.until(|run| run.done(x));
+    let w = run.submit(live(9000, 1000), RequestClass::Interactive); // 63 pages
+    run.until(|run| run.done(w));
+    assert_eq!(run.sched.host().retained_count(), 1, "X's checkpoint is in KV-RAM");
+    assert_eq!(run.sched.kv_used_pages(), 0, "and nothing is on the device");
+    x
+}
+
+/// An Interactive turn of 70 prompt tokens from `start`, opener at 66, and
+/// `max` tokens to generate.
+fn turn_from(start: u32, max: u32) -> RequestInput {
+    let mut turn = input(tokens(start, 70), Some(max));
+    turn.opener_tokens = Some(66);
+    turn
+}
+
+#[test]
+fn a_write_for_retained_state_gives_way_to_a_live_move_that_needs_the_disk() {
+    // KV-RAM holds 100 bytes: X's checkpoint, an Agent's, takes 67 of them,
+    // and a live blob of A's length is larger than all of it. A, an Agent,
+    // decodes on 30 pages, P left its checkpoint on the device, 5 pages, and
+    // I, Interactive, needs 63: P's checkpoint and A's move cover it. P's
+    // checkpoint goes first, and KV-RAM starts sending X's blob to the disk
+    // to take it, too late for it. A can only go to the disk: the write for
+    // retained state gives way, X's blob goes, A's file starts in the advance
+    // I arrives, and I enters once it commits. Before #765 A waited for X's
+    // file, and I entered a write later.
+    let compute = Arc::new(
+        MockCompute::with_sections(MockSections { image_bytes: 1, bytes_per_token: 1 })
+            .with_disk(FakeDisk::with_room(1 << 30)),
+    );
+    let mut run = Run::new(ConcreteScheduler::with_config(
+        SchedulerConfig { host_capacity_bytes: 100, kv_disk_capacity_bytes: 1 << 20, ..reuse_pool() },
+        compute.clone(),
+    ));
+    let x = agent_checkpoint_in_kv_ram(&mut run);
+    let a = run.submit(live(2000, 476), RequestClass::Agent); // 30 pages
+    let p = run.submit(turn_from(3000, 100), RequestClass::Interactive); // 11 pages and a tail page
+    run.until(|run| run.done(p));
+    run.until(|run| run.tokens(a).len() >= 100);
+    assert_eq!(run.sched.retained_tail_pages(), 1, "P left its checkpoint");
+
+    let i = run.submit(live(500, 1000), RequestClass::Interactive); // 63 pages
+    run.step();
+    assert_eq!(
+        compute.disk_spills(),
+        vec![(DiskBlob::Checkpoint(x), DiskSource::KvRam), (DiskBlob::Live(a), DiskSource::Device)],
+        "X's write started for P's checkpoint, and A's in the advance I arrived"
+    );
+    assert_eq!(compute.disk_discards(), vec![DiskBlob::Checkpoint(x)], "X's write gave way to A's");
+    assert_eq!(run.sched.host().retained_count(), 0, "and X's blob went with it");
+    run.step();
+    assert_eq!(run.state(i), Some(RequestState::Running), "I entered once A's file committed");
+    run.to_idle();
+    assert!(!compute.disk_files().contains_key(&DiskBlob::Checkpoint(x)), "X never reached the disk");
+    for (r, max) in [(a, 476), (p, 100), (i, 1000)] {
+        assert_eq!(run.tokens(r), expected(&compute, r, max), "{r} generated all of it, unbroken");
+    }
+    run.assert_no_work_lost();
+}
+
+#[test]
+fn a_move_whose_kv_ram_room_is_still_being_written_out_counts_for_no_admission() {
+    // KV-RAM holds one blob, X's checkpoint, and the disk takes 200 advances
+    // to write a file. A, an Agent, decodes on 30 pages beside L, an
+    // Interactive turn opening with a two-page system block it published
+    // with the link over it. I, Interactive, needs 38: L's checkpoint goes
+    // for it, and KV-RAM starts sending X's blob to the disk to take it, too
+    // late for it. A's move into KV-RAM would only wait for that file. L
+    // ends meanwhile, its link with it, and its block is retained state, 2
+    // pages: the 32 free and the block fall short of I's need, so it stays
+    // on the device while X's file is written. Once it has committed the
+    // block goes first, A moves into the room, and I enters.
+    let slow = FakeDisk { room_bytes: 1 << 30, window_bytes: u64::MAX, advances_per_window: 200 };
+    let compute = Arc::new(MockCompute::new().with_disk(slow));
+    let mut run = Run::new(ConcreteScheduler::with_config(
+        SchedulerConfig { host_capacity_bytes: 1, kv_disk_capacity_bytes: 1 << 20, ..reuse_pool() },
+        compute.clone(),
+    ));
+    let x = agent_checkpoint_in_kv_ram(&mut run);
+    let a = run.submit(live(100, 476), RequestClass::Agent); // 30 pages
+    let l = run.submit(RequestInput { system_block_tokens: Some(2 * PAGE), ..turn_from(5000, 30) }, RequestClass::Interactive);
+    run.until(|run| run.state(l) == Some(RequestState::Running));
+    assert_eq!(run.sched.retained_tail_pages(), 1, "L captured its checkpoint");
+
+    let i = run.submit(live(500, 600), RequestClass::Interactive); // 38 pages
+    run.step();
+    assert_eq!(compute.disk_spills(), vec![(DiskBlob::Checkpoint(x), DiskSource::KvRam)], "X's write started");
+    assert!(!run.moved_any(), "and nothing moved");
+    run.until(|run| run.done(l));
+    let ended = run.advances;
+    while !compute.disk_files().contains_key(&DiskBlob::Checkpoint(x)) {
+        assert_eq!(run.state(i), Some(RequestState::Admitted), "I waits for the room");
+        assert_eq!(run.sched.prefix_pinned_pages(), 2, "L's block stays on the device");
+        run.step();
+    }
+    let committed = run.advances - 1;
+    let block_given_up = |e: &SchedEvent| {
+        matches!(
+            e,
+            SchedEvent::RetainedState {
+                operation: RetainedStateOperation::Spill | RetainedStateOperation::Discard,
+                kind: RetainedKind::Prefix,
+                ..
+            }
+        )
+    };
+    assert!(
+        !run.events.iter().any(|(at, e)| (ended..committed).contains(at) && retained_state_given_up(e)),
+        "no retained state went while X's file was written"
+    );
+    run.until(|run| run.state(i) == Some(RequestState::Running));
+    let moved = run.event_index(|e| matches!(e, SchedEvent::Evicted { request, .. } if *request == a));
+    let given_up = run.events.iter().position(|(at, e)| *at >= ended && block_given_up(e));
+    assert!(moved.is_some() && given_up.is_some() && given_up < moved, "the block went before A moved");
+    run.to_idle();
+    for (r, max) in [(a, 476), (l, 30), (i, 600)] {
         assert_eq!(run.tokens(r), expected(&compute, r, max), "{r} generated all of it, unbroken");
     }
     run.assert_no_work_lost();

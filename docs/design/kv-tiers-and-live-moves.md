@@ -197,6 +197,17 @@ on every advance it waits, and a return that cannot fit gives nothing up.
   committed, so a failed write leaves it intact and the request that wanted
   the room keeps waiting. A spill from KV-RAM writes straight from the arena
   span, with no staging.
+- **A write for retained state gives way to a live move.** The tier writes
+  one file at a time, and a write holds back a live move only when it makes
+  that move's room (`Spill::makes_live_room`): a retained blob KV-RAM sends
+  down for a live victim does, and counts as the move under way
+  (`moving_out`). One sent to make room for other retained state does not: a
+  live move that needs the disk (`spill_to_disk`), or KV-RAM room a blob
+  must leave for (`make_host_room_moving`), abandons it and gives the blob up
+  (`give_way_to_live_write`), since abandoning a spill lets its source go
+  (`Compute::disk_discard`). A move with nothing else in KV-RAM to give up
+  waits for that write instead, and the admission does not count it while it
+  waits.
 - **A restore goes straight to the device**, never through KV-RAM. A live
   blob's file is deleted once it is restored; a retained blob's file stays,
   because a claim never consumes (ADR 0029). The restored request rejoins, a
