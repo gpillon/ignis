@@ -83,7 +83,9 @@ its EXIF orientation puts it, and `resize_rgba` premultiplying one row at a time
 the horizontal pass, on Pillow's `INT32` sums, byte for byte the same result: ~85 MiB
 for a PNG or a JPEG and ~100 MiB for a WebP in flight. The JPEG and WebP rows are a
 later run, which read 3106 ms and 257 MiB for JPEG and 4087 ms and 226 MiB for WebP on
-2 threads before their decodes changed. One 16 MP image's split: PNG decode 196 ms,
+2 threads before their decodes changed. On 1 thread after, the same run took 1058 ms and
+65 MiB (10 PNG 2048x2048), 3943 ms and 121 MiB (PNG 4096x4096) and 5818 ms and 126 MiB
+(JPEG): 2 threads take 1.8-1.95x less time. One 16 MP image's split: PNG decode 196 ms,
 JPEG decode 411 ms, resize 356 ms before and 227 ms after.
 
 ## Finding
@@ -103,6 +105,14 @@ of a 2048x2048 one. Decoded side by side without a bound, an edit's condition im
 took up to 8x the serial path's memory; bounded by `image.max_condition_decode_threads`
 (default 2) and with the full-frame copies gone, they decode 2.5-3.4x faster than
 serial for 88-210 MiB against 77-182 MiB.
+
+## Implications
+
+- An edit's condition decode is worth parallelising only under a bound: on 2 threads it
+  takes about half the 1-thread time for about the serial path's memory, and each thread
+  more adds one image in flight, ~85-100 MiB at 16 MP.
+- The transposes' tiling is free and value-for-value the same; how much it saves depends
+  on the host's cache: ~3.6 ms a 2048x2048 step on the 5090's, 14-22 ms on the first host.
 
 ## Limits and unknowns
 

@@ -1103,9 +1103,10 @@ pub fn decode_condition_image(bytes: &[u8], max_pixels: u64) -> Result<RgbaImage
 /// in Pillow's 8-bit fixed point (the filter widened by the downscale factor,
 /// 22-bit weights summing to 1, each pass rounded and clamped to a byte), and
 /// `RGBa` back to RGBA. Its sums are Pillow's `INT32`s, which no byte times
-/// the weights overflows; the horizontal pass premultiplies one row at a
-/// time, so a resize holds `image`, that pass's output and the result, never
-/// a second full frame.
+/// the weights overflows. The horizontal pass premultiplies one row at a
+/// time, so a resize that changes the width holds `image`, that pass's output
+/// and the result, never a premultiplied copy of the whole frame; one that
+/// keeps the width premultiplies the frame whole, as the vertical pass's input.
 pub fn resize_rgba(image: &RgbaImage, size: ImageSize) -> RgbaImage {
     // Pillow copies an image asked for at its own size.
     if image.size == size {

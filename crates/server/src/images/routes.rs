@@ -534,14 +534,14 @@ struct Conditions {
 /// claimed, and the ones already claimed finish.
 fn decode_conditions(images: &[Vec<u8>], max_pixels: u64, threads: u32) -> Result<Conditions, String> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::Mutex;
+    use std::sync::OnceLock;
     let area = f64::from(budget::CONDITION_SIDE) * f64::from(budget::CONDITION_SIDE);
     let one = |i: usize| -> Result<(RgbaImage, ImageSize), String> {
         let image = crate::media::decode_condition_image(&images[i], max_pixels).map_err(|why| format!("condition image {i}: {why}"))?;
         let ratio = f64::from(image.size.width) / f64::from(image.size.height);
         Ok((crate::media::resize_rgba(&image, budget::condition_size(area, ratio)), image.size))
     };
-    let slots: Vec<Mutex<Option<Result<(RgbaImage, ImageSize), String>>>> = images.iter().map(|_| Mutex::new(None)).collect();
+    let slots: Vec<OnceLock<Result<(RgbaImage, ImageSize), String>>> = images.iter().map(|_| OnceLock::new()).collect();
     let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
     // Images are claimed in order, so when image j fails every i < j has been
     // claimed and finishes: the first error found in order is the serial one.
@@ -555,7 +555,8 @@ fn decode_conditions(images: &[Vec<u8>], max_pixels: u64, threads: u32) -> Resul
             if done.is_err() {
                 failed.store(true, Ordering::Relaxed);
             }
-            *slots[i].lock().expect("a slot is written once") = Some(done);
+            // Image i is claimed once, so its slot is set once.
+            let _ = slots[i].set(done);
         }
     };
     let workers = decode_workers(threads, images.len());
@@ -563,15 +564,17 @@ fn decode_conditions(images: &[Vec<u8>], max_pixels: u64, threads: u32) -> Resul
         work();
     } else {
         std::thread::scope(|scope| {
+            // A thread the host cannot start is left out: the others, this
+            // one among them, claim its images.
             for _ in 1..workers {
-                scope.spawn(&work);
+                let _ = std::thread::Builder::new().spawn_scoped(scope, &work);
             }
             work();
         });
     }
     let mut conditions = Conditions::default();
     for slot in slots {
-        match slot.into_inner().expect("a slot is written once") {
+        match slot.into_inner() {
             Some(Ok((image, source))) => {
                 conditions.images.push(image);
                 conditions.sources.push(source);
