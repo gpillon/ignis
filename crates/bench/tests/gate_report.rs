@@ -1,4 +1,5 @@
-//! The `gate` workflow end to end (spec 02, ADR 0007): two recorded runs
+//! The `gate` workflow end to end (spec 02; since ADR 0082 it decides no
+//! gate, comparing two engines): two recorded runs
 //! (as `replay --out` writes them) + the canary results (as `canary --out`
 //! writes them) are read back from JSON and the shipped v1 acceptance
 //! artifact — the performance report + the divergence report + the overall
@@ -28,8 +29,8 @@ fn m(id: &str, class: RequestClass, ttft: f64, n: u32, total: f64) -> RequestMet
 }
 
 /// The runs both engines produced on the load (both classes present, as
-/// `replay --out` records them). Identical on purpose: the 99% performance
-/// gate holds (ratio 1.0), so the verdicts exercised here isolate the
+/// `replay --out` records them). Identical on purpose: the 99% threshold
+/// holds (ratio 1.0), so the verdicts exercised here isolate the
 /// self-consistency half.
 fn runs() -> (Run, Run) {
     (
@@ -69,7 +70,7 @@ fn divergent_canaries() -> Vec<CanaryResult> {
 
 /// Load `ours` / `reference` / the canary results from JSON, exactly as the
 /// `gate` subcommand does (the `replay --out` / `canary --out` files). The
-/// v1 verdict is the *conjunction* of the performance gate and the
+/// v1 verdict is the *conjunction* of the performance threshold and the
 /// self-consistency check (spec 02), so the canary file is always present.
 fn load_shipped(ours: &Run, reference: &Run, canary: &[CanaryResult]) -> GateReport {
     let ours_json = serde_json::to_string_pretty(ours).expect("serialize ours");
@@ -84,16 +85,17 @@ fn load_shipped(ours: &Run, reference: &Run, canary: &[CanaryResult]) -> GateRep
 
 #[test]
 fn the_v1_gate_artifact_is_built_from_shipped_json() {
-    // The v1 acceptance (spec 02, ADR 0007): the performance gate holds
-    // (identical runs) and the canaries are self-consistent -> the shipped
+    // The report's verdict (spec 02, deciding no gate since ADR 0082): the
+    // 99% threshold holds (identical runs) and the canaries are
+    // self-consistent -> the shipped
     // artifact's verdict is PASS.
     let (ours, reference) = runs();
     let artifact = load_shipped(&ours, &reference, &consistent_canaries());
     assert!(
         artifact.performance.gate_passed(),
-        "the 99% performance gate holds"
+        "the 99% performance threshold holds"
     );
-    assert!(artifact.passed(), "the v1 gate must pass");
+    assert!(artifact.passed(), "the v1 verdict must pass");
 
     // The artifact itself is the shipped file: it round-trips through JSON
     // (`ignis-bench gate --out` writes it, the next run reads it back).
@@ -121,11 +123,11 @@ fn a_divergent_canary_fails_the_shipped_v1_gate() {
     );
     assert!(
         !artifact.passed(),
-        "a divergent canary must fail the v1 gate"
+        "a divergent canary must fail the v1 verdict"
     );
     let text = artifact.render();
     assert!(
-        text.contains("v1 gate: FAIL"),
+        text.contains("v1 verdict: FAIL"),
         "the rendered verdict is FAIL: {text}"
     );
     assert!(

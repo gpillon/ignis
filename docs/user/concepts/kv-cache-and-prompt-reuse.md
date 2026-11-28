@@ -105,7 +105,13 @@ State lives in three tiers and moves down one when the tier above needs room
 
 Retained state is always the first to go: on the device it never delays or
 refuses an admission, and in KV-RAM it is discarded before any evicted live
-sequence. State reaches KV-RAM lazily, only when the device is about to discard
+sequence. It goes only for a request it lets in: one that has to wait anyway,
+behind work ranked above it, leaves it on the device for the requests that
+reuse it (from 0.11.2; 0.11.1 gives it up even for a request that then
+waits). On the device, prompt checkpoints go before retained prefixes, the
+least recently used first within each: a checkpoint serves one conversation's
+next turn, a retained prefix every later request that opens with the same
+system block. State reaches KV-RAM lazily, only when the device is about to discard
 it, never as a copy of what is still resident. A request still waiting for room
 holds the state it chose to resume from; when a request ranked above it needs
 those pages, it lets them go and looks again once it is its turn, resuming from
@@ -221,7 +227,8 @@ retained tokens:
   short question puts the opener in the picture's last KV page, so an
   identical repeat and the conversation's next turn resume there. A
   multimodal claim always leaves at least one prompt token to prefill, so a
-  prompt that ends exactly at a retained opener is prefilled whole.
+  prompt that ends exactly at a retained opener resumes from the longest
+  recorded point before the prompt's end.
 
 `ignis_retained_state_misses_total` counts, by tier and kind, each prefill run
 (a re-queued request counts again) that found nothing retained of that kind

@@ -1,12 +1,14 @@
-//! The v1 acceptance artifact (spec 02, ADR 0007): the **performance
-//! report** (tok-s / ttft vs the reference, per class, the 99% performance
-//! gate) + the **divergence report** (the canary self-consistency check),
-//! shipped as a single JSON file.
+//! The `gate` report (spec 02, once the v1 acceptance artifact): the
+//! **performance report** (tok-s / ttft vs the reference, per class, against
+//! 99% of the reference) + the **divergence report** (the canary
+//! self-consistency check), shipped as a single JSON file.
 //!
-//! ADR 0007: the v1 acceptance is a *performance* gate (≥ 99% of the
-//! reference's speed on the trace-replay load, with a per-class ttft /
-//! tok-s check) **plus** the self-consistency check (the canary suite:
-//! sane output, greedy, fixed seed). It is *not* a token-parity gate. This
+//! What it computes is a comparison of two engines: a threshold of 99% of
+//! the reference's speed on the trace-replay load, with a per-class ttft /
+//! tok-s check, **plus** the self-consistency check (the canary suite:
+//! sane output, greedy, fixed seed). It decides no gate since ADR 0082,
+//! which retires ADR 0007's 99% performance gate; the canary is ADR 0007's
+//! correctness check. It is *not* a token-parity comparison. This
 //! module composes the two halves into the shipped artifact: the
 //! `PerformanceReport` (the per-class 99% verdict) and the canary results
 //! (the divergence report), with a single overall verdict.
@@ -19,17 +21,17 @@ use serde::{Deserialize, Serialize};
 use crate::canary::{suite_consistent, CanaryResult};
 use crate::report::PerformanceReport;
 
-/// The v1 acceptance artifact (spec 02, ADR 0007): the performance report
-/// (the 99% gate, per class) + the canary divergence report, shipped as a
+/// The `gate` report (spec 02): the performance report (the 99% threshold,
+/// per class) + the canary divergence report, shipped as a
 /// single JSON file (`ignis-bench gate --out`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GateReport {
-    /// The performance report + the per-class 99% gate verdict.
+    /// The performance report + the per-class 99% threshold verdict (no gate, ADR 0082).
     pub performance: PerformanceReport,
     /// The canary (divergence) results, from the suite run against the
-    /// engine under test: the self-consistency half of the v1 verdict
-    /// (ADR 0007: the gate is the 99% performance gate **and** the
-    /// self-consistency check — both are shipped in the artifact).
+    /// engine under test: the self-consistency half of the verdict (the
+    /// 99% threshold **and** the self-consistency check, both shipped in the
+    /// artifact; a verdict that decides no gate since ADR 0082).
     pub canary: Vec<CanaryResult>,
 }
 
@@ -43,7 +45,8 @@ impl GateReport {
         }
     }
 
-    /// The overall v1 verdict (ADR 0007): the performance gate (≥ 99% of
+    /// The overall verdict, which decides no gate since ADR 0082: the
+    /// threshold (≥ 99% of
     /// the reference's speed, per class) **and** the self-consistency
     /// check (sane, greedy-deterministic canary output).
     pub fn passed(&self) -> bool {
@@ -54,13 +57,13 @@ impl GateReport {
     /// report, the divergence report, and the overall v1 verdict.
     pub fn render(&self) -> String {
         let mut out = format!(
-            "v1 gate (ADR 0007): {} vs {}\n",
+            "v1 report (ADR 0082, no gate): {} vs {}\n",
             self.performance.ours, self.performance.reference
         );
-        out.push_str("  performance (99% gate, per class):\n");
+        out.push_str("  performance (99% detector threshold, per class):\n");
         // The performance report's own header line is redundant here (the
         // artifact's header already names both runs) — keep the per-class
-        // lines and its gate line.
+        // lines and its threshold line.
         for line in self.performance.render().lines().skip(1) {
             out.push_str(&format!("    {line}\n"));
         }
@@ -79,7 +82,7 @@ impl GateReport {
             if suite_consistent(&self.canary) { "PASS" } else { "FAIL" }
         ));
         out.push_str(&format!(
-            "  v1 gate: {}\n",
+            "  v1 verdict: {}\n",
             if self.passed() { "PASS" } else { "FAIL" }
         ));
         out
@@ -158,8 +161,8 @@ mod tests {
     #[test]
     fn the_v1_gate_passes_when_performance_and_self_consistency_hold() {
         let artifact = build(false, consistent_canaries());
-        assert!(artifact.performance.gate_passed(), "the 99% performance gate holds");
-        assert!(artifact.passed(), "the v1 gate must pass");
+        assert!(artifact.performance.gate_passed(), "the 99% performance threshold holds");
+        assert!(artifact.passed(), "the v1 verdict must pass");
     }
 
     #[test]
@@ -175,23 +178,23 @@ mod tests {
         );
         assert!(
             !artifact.passed(),
-            "a divergent canary must fail the v1 gate"
+            "a divergent canary must fail the v1 verdict"
         );
     }
 
     #[test]
     fn a_slow_run_fails_the_v1_gate_even_when_canaries_are_consistent() {
-        // ADR 0007: the performance gate is the binding constraint here —
-        // a sub class below 99% of the reference fails the gate even when
-        // the canaries are perfectly consistent.
+        // The 99% threshold binds the verdict here — a sub class below 99%
+        // of the reference fails it even when the canaries are perfectly
+        // consistent (a verdict that decides no gate since ADR 0082).
         let artifact = build(true, consistent_canaries());
         assert!(
             !artifact.performance.gate_passed(),
-            "the 99% performance gate must fail"
+            "the 99% performance threshold must fail"
         );
         assert!(
             !artifact.passed(),
-            "the v1 gate fails when the performance gate fails"
+            "the v1 verdict fails when the performance threshold fails"
         );
     }
 
@@ -220,7 +223,7 @@ mod tests {
     #[test]
     fn render_carries_the_overall_verdict() {
         let passing = build(false, consistent_canaries());
-        assert!(passing.render().contains("v1 gate: PASS"), "the PASS verdict renders");
+        assert!(passing.render().contains("v1 verdict: PASS"), "the PASS verdict renders");
         assert!(
             passing.render().contains("canary (self-consistency):"),
             "the divergence report renders"
@@ -229,7 +232,7 @@ mod tests {
         let failing = build(true, divergent_canaries());
         let text = failing.render();
         assert!(
-            text.contains("v1 gate: FAIL"),
+            text.contains("v1 verdict: FAIL"),
             "the FAIL verdict renders: {text}"
         );
         assert!(

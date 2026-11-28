@@ -28,7 +28,7 @@ it.
   the network: the speech catalog's smallest entry downloaded from Hugging
   Face and checked against its pins (`crates/server/tests/speech_catalog_hf.rs`,
   #709). Nothing is published until both legs and that job are green; the
-  release builds run beside them (`.github/workflows/release.yml`, ADR 0086). That is
+  release builds run beside them (`.github/workflows/release.yml`, ADR 0032). That is
   possible only because the default suite is CPU-only; everything below about
   the GPU profile stays on the machine with the 5090.
 - Machine-local smoke tests skip gracefully when their fixture is
@@ -45,7 +45,7 @@ it.
   forward pass (the kernel leaf, the step ABI, the program), a test that
   self-skips on a busy GPU or on a kernel error proves nothing; that pattern
   is what let a broken forward stay green for two tickets
-  (`docs/archive/REVIEW-2026-09-05.md` §4.1). Those tests belong to the explicit
+  (`records-2026-11-27:docs/archive/REVIEW-2026-09-05.md` §4.1). Those tests belong to the explicit
   **GPU profile** (below), which requires the GPU free and *fails* on any
   kernel error, busy GPU, or missing fixture. The default `cargo test` stays
   CPU-only (GitHub #38).
@@ -135,7 +135,7 @@ self-skip. The GPU-side coverage also includes the kernel leaf's own op-test
 executable (`kernel/build.ps1 -Test`), which the same runbook applies to.
 
 A 27B GPU test that holds a recorded number or text names its exception
-weights (ADR 0103). A direct bind keeps the engine's `bf16` unless it names
+weights (ADR 0065). A direct bind keeps the engine's `bf16` unless it names
 FP8, but a config resolved through `config::resolve` or `resolve_with` reads
 an injected RTX 5090, where `model.exception_weights: auto` is `fp8`; such a
 test passes `--model-exception-weights`, as the decide sets' arms do. A
@@ -335,9 +335,11 @@ that doesn't run anything.
 - Testing structured output's grammar (the per-token reference on the real
   tokenizer, the independent validator, the bench's bounds):
   [testing/structured-output.md](testing/structured-output.md).
-- Running a bench or a gate leg (TTFT and G2, the multimodal TTFT cell, the
+- Running a bench (the measuring rule, TTFT, the multimodal TTFT cell, the
   KV-format A/B, the harness's request deadline):
   [testing/bench.md](testing/bench.md).
+- Running the gate that admits an artifact or a route's numerics (ADR 0082's
+  three legs): [testing/gate.md](testing/gate.md).
 
 ## Where tests live
 
@@ -569,7 +571,7 @@ The reference's DFlash2 round passes its proposal positions for both the cache
 and the rotation and carries no rope delta in its decode ingress at all, while
 its ordinary decode batch and its MTP round both add the sequence's — so on the
 reference a multimodal sequence's verify columns and its decode rounds
-disagree. The spec (`docs/specs/vision/01-image-input.md`, §Compute seam)
+disagree. The spec (GitHub #174, §Compute seam)
 asks for `rope_position = position + rope_delta` on *every* decode and verify
 round, and ignis follows the spec. Expect a live/live comparison against the
 reference with `--vision --spec dflash2` to show the reference's own

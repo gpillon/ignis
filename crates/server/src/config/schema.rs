@@ -39,6 +39,7 @@ use super::kind::*;
 use super::source::Resolver;
 use super::ConfigError;
 use crate::instruction::{DeveloperMessagePolicy, SystemMessagePolicy};
+use crate::images::job::PngCompression;
 
 /// Expand one group's field list into its settings struct, its `FIELDS`
 /// table, and the resolve/render functions the rest of the module reads
@@ -367,7 +368,7 @@ config_group! {
         /// MMA, and `bf16` on any other card and when no card is read. A
         /// named `bf16` is kept on every card; a named `fp8` is refused below
         /// 12.0. FP8 holds 534.6 MB less, which the KV pool takes, and
-        /// changes greedy text against a BF16 load (ADR 0103). The load's
+        /// changes greedy text against a BF16 load (ADR 0065). The load's
         /// `ignis.runtime.exception_weights` line names the value it runs and
         /// where it came from. A trellis artifact holds no BF16 exception
         /// tensor, so the field changes nothing there; Flash-Next has none.
@@ -455,7 +456,8 @@ config_group! {
         /// reasoning ends with its content. 1, at the first.
         loop_guard_persist: Checks = crate::loop_guard::DEFAULT_PERSIST_CHECKS, between(1, 100), ALL, [Visible, Patchable];
         /// A rewind that would keep fewer characters of reasoning than this
-        /// is only logged, and that run of loop scores is not acted on: a
+        /// is only logged, and that run of loop scores, or that repeat, is
+        /// not acted on: a
         /// reasoning that opens in a loop, or in an enumeration scored as
         /// one, would otherwise be dropped whole. 0, always rewind.
         loop_guard_min_kept: Chars = crate::loop_guard::DEFAULT_MIN_KEPT_CHARS, between(0, 100_000), ALL, [Visible, Patchable];
@@ -479,6 +481,22 @@ config_group! {
         /// once. A WebSocket request's continuation waits in the socket's
         /// admission queue instead, as the socket's own requests do.
         loop_guard_submit_wait: Secs = crate::loop_guard::DEFAULT_SUBMIT_WAIT_SECS, between(0, 3600), ALL, [Visible, Patchable];
+        /// The loop guard's repeat signal: the least a copy of a block the
+        /// reasoning repeats back to back must repeat verbatim, in characters
+        /// of scored reasoning, its sentences that vary left out. A loop
+        /// whose block is too long for `loop_guard_window` to hold two copies
+        /// of it scores like prose; this signal sees it.
+        loop_guard_repeat_min: Chars = crate::loop_guard::DEFAULT_REPEAT_MIN_CHARS, between(1, 100_000), ALL, [Visible, Patchable];
+        /// The longest copy the repeat signal looks for, in characters of
+        /// scored reasoning. 0, no repeat signal.
+        loop_guard_repeat_max: Chars = crate::loop_guard::DEFAULT_REPEAT_MAX_CHARS, between(0, 1_000_000), ALL, [Visible, Patchable];
+        /// The copies back to back, the last one complete, that make a
+        /// repeat: the guard acts at the end of the last one, and a rewind
+        /// keeps the first and cuts at the start of the second.
+        loop_guard_repeat_copies: Copies = crate::loop_guard::DEFAULT_REPEAT_COPIES, between(2, 100), ALL, [Visible, Patchable];
+        /// The sentences a copy may have that the copy before it does not,
+        /// and still count as a copy. 0, every copy verbatim.
+        loop_guard_repeat_varying: Sentences = crate::loop_guard::DEFAULT_REPEAT_VARYING, between(0, 10), ALL, [Visible, Patchable];
         /// The sentence, in the model's own voice, the loop guard's first
         /// rewind puts after the kept reasoning, on a paragraph of its own.
         loop_guard_nudge: Text = crate::loop_guard::DEFAULT_NUDGE.to_owned(), NO_RULE, ALL, [Visible, Patchable];
@@ -646,7 +664,7 @@ config_group! {
         /// the 27B's); past 7 the 27B's verify rounds take a base or an
         /// extended round shape. With `mtp` on the 27B 0..=7 (default 7,
         /// where 0 loads no speculation), on Flash-Next 1..=7 (default 2).
-        /// Needs a backend.
+        /// Ignored with no backend and under `off`.
         draft_tokens: Opt<Tokens> = None, between(0, ignis_core::WIDEST_DRAFT_TOKENS as i64), ALL, [Visible, Patchable, ReloadRequired, Scoped];
         /// Flash-Next's draft row budget: the rows a verify round takes across
         /// lanes, 0 (= 8) or 2..=32; past 8, five to eight lanes draft too.
@@ -663,8 +681,9 @@ config_group! {
         /// The drafter's proposal head: `full` (the target's output head),
         /// `shortlist` (the artifact's Q4 head over the 131,072 most frequent
         /// tokens, ~357 MB more VRAM) or `auto` (`full` on every card class: the
-        /// shortlist frees no VRAM and measured slower). Needs a backend; `mtp`
-        /// has only `full`, on either model. Unset, `full`.
+        /// shortlist frees no VRAM and measured slower). DFlash2's alone:
+        /// ignored with no backend, under `off` and beside `mtp`, whose one
+        /// head is `full`, on either model. Unset, `full`.
         draft_head: Opt<DraftHead> = None, Validator::OneOf(&["full", "shortlist", "auto"]), ALL, [Visible, Patchable, ReloadRequired, Scoped];
         /// How the 27B's DFlash2 rounds draft and accept for a request that
         /// samples (ADR 0090): `fixed`, the fixed draft, the drafter's single
@@ -675,9 +694,9 @@ config_group! {
         /// seed's text differs between them. Greedy requests draft and accept
         /// the same way under either. The default is `sampled` (GitHub #578);
         /// `fixed`, the rule of earlier releases, stays for a comparison or a
-        /// way back. Needs `dflash2`: the 27B's MTP head drafts the fixed
-        /// draft only, and refuses `sampled` and the two settings below when
-        /// they are named.
+        /// way back. Read by `dflash2` alone: with no backend, under `off`,
+        /// beside an MTP head (which drafts the fixed draft) and on
+        /// Flash-Next, it and the two settings below are ignored.
         draft_rule: DraftRuleKind = DraftRule::Sampled, Validator::OneOf(&DraftRule::NAMES), QWEN38_ONLY,
             [Visible, Patchable, ReloadRequired];
         /// Under `sampled`, the drafter's temperature as a factor of the
@@ -715,11 +734,12 @@ config_group! {
         /// the lane is expected to take past position 7 exceed what its 8
         /// more columns cost every lane, within 64 columns, so a round may
         /// mix both shapes (only at 15 drafts, on either artifact: any other
-        /// load runs `aggregate`, as its load log says). A lane alone
+        /// load runs `aggregate`, as a WARN at load says). A lane alone
         /// runs at the shape it asks under each. The `rtx5090` profile gives
         /// `mixed` to the NVFP4 artifact, measured on that card (a trellis
-        /// artifact runs `aggregate` under it unless `mixed` is named); every
-        /// other profile gives `aggregate`. A speed setting only.
+        /// artifact runs `aggregate` under it, or under a profile of your own,
+        /// unless `mixed` is named; `config generate` leaves it to the
+        /// profile); every other profile gives `aggregate`. A speed setting only.
         shape_policy: ShapePolicyKind = ignis_core::ShapePolicy::Aggregate, Validator::OneOf(&ignis_core::ShapePolicy::NAMES),
             QWEN38_ONLY, [Visible, Patchable, ReloadRequired];
         /// Under `aggregate` and `mixed`, the verify rounds of its own, the most recent,
@@ -814,6 +834,11 @@ config_group! {
         /// The most images one request may ask for (`n`), made one after
         /// another over the job's one condition prefix.
         max_n: Images = 10, between(1, 64), ALL, [Visible, Patchable];
+        /// Lossless PNG compression for generated images, connector previews
+        /// and prompt enhancement's condition images: fast saves host CPU
+        /// time, potentially writing larger PNGs; balanced restores the
+        /// previous compression. Both preserve every RGBA pixel.
+        png_compression: PngCompressionKind = PngCompression::Fast, NO_RULE, ALL, [Visible, Patchable];
         /// The most condition images one edit may send. At most 10, what the
         /// image model's encoder holds.
         max_condition_images: Images = 10, between(1, 10), ALL, [Visible, Patchable];

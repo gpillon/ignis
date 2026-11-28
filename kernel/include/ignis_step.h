@@ -177,8 +177,7 @@ enum ignis_prefill_compute_policy {
   IGNIS_PREFILL_COMPUTE_POLICY_A16_ONLY = 1,
 };
 
-/* Extensible per-call options for ignis_program_prefill (ADR 0016, amending
- * ADR 0009's "not an ABI change" claim). `size` must be
+/* Extensible per-call options for ignis_program_prefill (ADR 0016). `size` must be
  * `sizeof(struct ignis_prefill_options)`; a NULL options pointer means the
  * production defaults (chunked route, engine default policy). A future
  * phase (G3 sampling, G4 snapshot controls) appends fields and bumps a new
@@ -226,8 +225,7 @@ struct ignis_prefill_options {
    * attention row and no logits row crosses. `*out_attention_read` is set to
    * 1 when every score was written from those keys and to 0 when the keys
    * were not there to read (a small-T route, which materializes none; a span
-   * outside the one band the hq prompt route materializes; a span past the
-   * history) -- the prefill itself still succeeds, and the caller fails the
+   * past the history) -- the prefill itself still succeeds, and the caller fails the
    * question rather than answering from any other copy of the keys. */
   int32_t attention_gqa_ordinal;
   int32_t attention_query_head;
@@ -235,7 +233,7 @@ struct ignis_prefill_options {
   int64_t attention_key_count;
   float *out_attention_scores;
   int32_t *out_attention_read;
-  /* GitHub #263 (ADR 0039): the head set read beside the attention readout,
+  /* GitHub #263 (ADR 0038): the head set read beside the attention readout,
    * or none when `attention_set_count` is 0 -- and then the readout arms its
    * one layer and launches what it launched before. Head `i` is query head
    * `attention_set_query_heads[i]` of GQA layer
@@ -253,7 +251,7 @@ struct ignis_prefill_options {
   uint32_t attention_excluded_count;
   const int32_t *attention_excluded;
   int32_t *out_attention_set_argmax;
-  /* GitHub #264 (ADR 0040): with the set, head `i`'s score at its own argmax
+  /* GitHub #264 (ADR 0038): with the set, head `i`'s score at its own argmax
    * lands in `out_attention_set_peak[i]`, and the four scores around it in
    * `out_attention_set_neighbours[4 * i + 0..4]` -- the argmax's left, right,
    * up and down neighbours in the image grid, in that order, enough for the
@@ -355,7 +353,9 @@ struct ignis_prefill_options {
   /* GitHub #624: the three axes the position before a multimodal span
    * rotated at -- the prompt's `mrope_positions` column at the span's start
    * less one, temporal, height, width -- or NULL. On a 27B load built for the
-   * MTP head, a multimodal span that continues a sequence (start past 0)
+   * MTP head, a multimodal span that continues a sequence (start past 0: a
+   * scheduler chunk after the first, a claimant of a prefix that ends inside
+   * an image, a later turn)
    * needs it: the head's row at that position is built from the span's first
    * token and rotates where the target's hidden there did, which no later
    * span's own positions say. Refused NULL there; unread on a span starting

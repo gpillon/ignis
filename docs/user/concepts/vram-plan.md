@@ -58,7 +58,7 @@ Flash-Next). The lines include:
   product's tensor maps on the device instead of allocating and copying them
   before every product, so the first request after a load
   allocates nothing a later one does not
-  ([ADR 0101](../../adr/0101-on-windows-the-vram-plan-reserves-the-w4a4-tma-products-descriptor-slots-as-a-line-of-their-own.md)).
+  ([ADR 0030](../../adr/0030-device-memory-reserved-at-load.md)).
   0 on Linux, which passes the maps by value, on every
   other entry and card, and below a 1,024-token chunk;
 - the **lane state** of every decode lane (on the 27B, about 144 MiB per lane
@@ -119,7 +119,7 @@ tensors in FP8 on the RTX 50 and RTX PRO cards
 1,200 MiB headroom the context fits unadapted with at least 28,483 MiB free at
 start, where BF16 needs 28,993 MiB. On 2026-11-18, with 28,549 MiB free at
 start, the FP8 load kept 917,504 tokens
-and a BF16 one adapted to 786,432 ([ADR 0103](../../adr/0103-on-compute-capability-12-0-the-27b-holds-its-exception-tensors-in-fp8-by-default.md)).
+and a BF16 one adapted to 786,432 ([the finding](../../findings/2026-11-18-the-27bs-fp8-exception-weights-at-their-served-shape-on-the-rtx-5090.md)).
 That is the plan working as intended: the context is sized to the card, not
 guessed.
 
@@ -217,3 +217,9 @@ the load, and it is the figure Windows reports as shared GPU memory
   ([the Playground](../playground/index.md)).
 - Prometheus gauges carry the plan lines, the KV pool and KV-RAM; they read zero
   while no model is loaded ([telemetry](../guides/telemetry.md)).
+- With the image model loaded the same gauges carry its plan:
+  `ignis_vram_reserved_bytes` has its weights as `weights`, the one arena its
+  calls share as `workspace` and its condition budget as `condition_budget`
+  (0 on a text load), `ignis_kv_pool_pages` reads 0, since it has no KV pool,
+  and `ignis_condition_budget_used_bytes` reads what its jobs hold of that
+  budget ([Metrics](../reference/metrics.md)).

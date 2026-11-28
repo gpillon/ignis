@@ -746,7 +746,7 @@ fn a_live_siblings_prefix_is_no_retained_match_so_claiming_it_is_a_miss() {
 
 #[test]
 fn a_live_request_takes_a_retained_prefix_back_rather_than_waiting_for_it() {
-    // ADR 0023 as amended by 0029: on the device, retained state is the first
+    // ADR 0023: on the device, retained state is the first
     // victim — always, and before the eviction machinery is asked for
     // anything. A retained prefix must never be the reason a live request is
     // refused, evicted or made to wait.
@@ -801,7 +801,7 @@ fn a_live_request_takes_a_retained_prefix_back_rather_than_waiting_for_it() {
 
 #[test]
 fn the_narrower_bet_is_given_up_first_when_a_pool_holds_both_kinds() {
-    // ADR 0029's amendment (2026-09-16, #188): retained checkpoints go before
+    // ADR 0029 (#188): retained checkpoints go before
     // retained prefixes, LRU within each. A checkpoint serves one
     // conversation's next turn; a retained prefix serves every future request
     // that opens with that block. Between two bets the narrower one goes

@@ -38,12 +38,13 @@
 #                             merged yet, and such an issue is not in the
 #                             release.
 #
-# ADRs get their own section. A decision amended or recorded in the window is
-# the part of a release that outlives its version number. Commits that name
-# no issue at all come last, so the per-issue list can be read for what it
-# dropped.
+# ADRs get their own section. A decision amended, recorded or removed in the
+# window is the part of a release that outlives its version number. Commits
+# that name no issue at all come last, so the per-issue list can be read for
+# what it dropped.
 #
-# Nothing here writes a file or touches git state.
+# Nothing here writes a file of the repo or touches git state: the only files
+# it writes are three texts in a temp directory, removed on exit.
 
 set -uo pipefail
 
@@ -232,23 +233,38 @@ if [ -n "$held" ]; then
     echo "(Check each one: this repo closes issues on branches that are not merged yet.)"
 fi
 
-# Decisions. A file added in the range is a new ADR, a file modified is one
-# amended -- ADR 0026 was amended in v0.1.2 and that is the shape it takes.
-# Every line is "ADR NNNN — title": the older ADRs carry the number in their
-# heading, the short format's heading is the bare title and the number is in
-# the file name only, and the site's changelog links the literal "ADR NNNN".
+# Decisions. An ADR new in the range is a decision recorded, one whose text
+# changed is one amended -- ADR 0026 was amended in v0.1.2 and that is the
+# shape it takes. Every line is "ADR NNNN — title": the older ADRs carry the
+# number in their heading, the short format's heading is the bare title and
+# the number is in the file name only, and the site's changelog links the
+# literal "ADR NNNN".
 #
-# Since ADR 0081 an ADR whose decision changed is amended by a new one and
-# changes only in its frontmatter, so a modified ADR is "(amended)" only when
-# its text changed: the frontmatter is dropped, and every link target and
-# every path in backticks blanked, on both sides first, so a status, a
-# back-link or a moved file's path is not an amendment; nor is a typo fix that
-# a commit in the range names, `[typo ADR-0032]`, the one change to an earlier
-# ADR's text `mk/adr-index.py --since` lets through. A status that changed is
-# said, "(now superseded by ADR 0082)", against the long form's `## Status`
-# section when the older side has no frontmatter yet. docs/adr/README.md is
-# the generated index, not a decision.
+# An ADR is its number: a decision that changes rewrites its ADR in place (ADR
+# 0081), and the file is renamed when its title changes, so the two ends of the
+# range are compared by number, whatever the file is called at each. An ADR is
+# "(amended)" when its text changed: the frontmatter is dropped, and every link
+# target and every path in backticks blanked, on both sides first, so a status,
+# a back-link or a moved file's path is not an amendment. Nor is a change every
+# commit of which carries a mark for it: `[adr-cleanup]`, the mark of a commit
+# that brings ADRs to the short format and changes no decision, which covers
+# every ADR the commit touches, or `[typo ADR-0032]` (or a list), which covers
+# the ADRs it names. A mark covers its own commit only: a decision changed by
+# another commit of the range is amended. A merge is judged by its own
+# resolution, what it changes against both parents, and not by what it brings
+# in from a branch whose commits are judged themselves. A status that changed is said, "(now
+# superseded by ADR 0082)", against the long form's `## Status` section when
+# the older side has no frontmatter yet. An ADR deleted in the range is
+# "(removed)", under the title it had, by the same rule: not when the commits
+# that changed and deleted it carry a mark, as a cleanup commit that deletes an
+# ADR absorbed into another does. docs/adr/README.md is the generated index and
+# docs/adr/REMOVED.md the list of removed ADRs, not decisions.
+adr_at() { # <rev> <number>: the path of that ADR's file at <rev>, nothing when it has none
+    git ls-tree --name-only "$1" docs/adr/ 2>/dev/null |
+        grep -E "^docs/adr/$2-[^/]*\.md\$" | head -1
+}
 adr_text() { # <rev> <path>
+    [ -n "$2" ] || return 0
     git show "$1:$2" 2>/dev/null |
         awk 'NR == 1 && $0 == "---" { front = 1; next }
              front { if ($0 == "---") { front = 0; gap = 1 }; next }
@@ -265,42 +281,100 @@ adr_status() { # <rev> <path>: the frontmatter's status, else the Status section
              section && /^## / { exit }
              section && NF { word = tolower($1); gsub(/[^a-z]/, "", word); print word; exit }'
 }
-adrs="$(git diff --name-status "$from..$to" -- docs/adr/ 2>/dev/null | grep -E '^[AM]')"
-typos="$(git log --format=%B "$from..$to" |
-    grep -oE '\[typo ADR-[0-9]{4}(, ADR-[0-9]{4})*\]' | grep -oE '[0-9]{4}' | sort -u)"
+# Does commit <sha> change the text of ADR <number> itself? A commit with one
+# parent does when the text differs from its parent's. A merge does only by its
+# own resolution: when the text differs from every parent's and from what git
+# merges of the two sides' texts with no conflict, since what a merge only
+# brings in was changed, and judged, in the commits of the branch.
+# Two limits: an octopus merge (three parents or more) whose text differs from
+# every parent's counts as its own change, with no merge of the sides tried;
+# with more than one merge base the first is taken, so a criss-cross merge may
+# see a conflict that is not its own and count it. Either one makes the ADR
+# amended where a mark on the merge would be needed.
+changes_text() { # <sha> <number>
+    local mine parent parents texts=() base merged
+    parents="$(git log -1 --format=%P "$1")"
+    mine="$(adr_text "$1" "$(adr_at "$1" "$2")")"
+    for parent in $parents; do
+        texts+=("$(adr_text "$parent" "$(adr_at "$parent" "$2")")")
+        [ "${texts[${#texts[@]} - 1]}" != "$mine" ] || return 1
+    done
+    [ "${#texts[@]}" -eq 2 ] || return 0
+    # $parents is two words here, the two sides of the merge.
+    # shellcheck disable=SC2086
+    base="$(git merge-base $parents 2>/dev/null | head -1)"
+    [ -n "$base" ] || return 0
+    [ -n "$scratch" ] || scratch="$(mktemp -d 2>/dev/null)" || die "no temp directory"
+    printf '%s\n' "${texts[0]}" > "$scratch/ours"
+    printf '%s\n' "$(adr_text "$base" "$(adr_at "$base" "$2")")" > "$scratch/base"
+    printf '%s\n' "${texts[1]}" > "$scratch/theirs"
+    merged="$(git merge-file -p -q "$scratch/ours" "$scratch/base" "$scratch/theirs")" || return 0
+    [ "$merged" != "$mine" ]
+}
+# The three texts a merge's resolution is judged by, in a temp directory of
+# their own, made on the first merge that needs them.
+scratch=""
+trap '[ -z "$scratch" ] || rm -rf "$scratch"' EXIT
+# Is ADR <number>, whose text differs between the two ends, amended? Yes when a
+# commit of the range changes its text and carries no mark for it, and when no
+# commit that touches it carries one at all, as a change git's walk of the
+# file's history shows in no commit.
+amended() { # <number>
+    local sha message covered=0
+    while read -r sha; do
+        [ -n "$sha" ] || continue
+        message="$(git log -1 --format=%B "$sha")"
+        case "$message" in
+            *"[adr-cleanup]"*) covered=1; continue ;;
+        esac
+        if printf '%s\n' "$message" | grep -oE '\[typo ADR-[0-9]{4}(, ADR-[0-9]{4})*\]' |
+            grep -oE '[0-9]{4}' | grep -qx "$1"; then
+            covered=1
+            continue
+        fi
+        ! changes_text "$sha" "$1" || return 0
+    done < <(git log --format=%H "$from..$to" -- "docs/adr/$1-*")
+    [ "$covered" -eq 0 ]
+}
+numbers="$(git diff --no-renames --name-only "$from..$to" -- docs/adr/ 2>/dev/null |
+    sed -n 's|^docs/adr/\([0-9]\{4\}\)-[^/]*\.md$|\1|p' | sort -u)"
 decisions=""
-while IFS=$'\t' read -r status path; do
-    [ -n "$path" ] || continue
-    file="${path##*/}"
-    case "$file" in
-        [0-9][0-9][0-9][0-9]-*.md) ;;
-        *) continue ;;
-    esac
-    heading="$(git show "$to:$path" 2>/dev/null | sed -n 's/^# *//p' | head -1)"
-    [ -n "$heading" ] || heading="$path"
+for number in $numbers; do
+    old="$(adr_at "$from" "$number")"
+    path="$(adr_at "$to" "$number")"
+    [ -n "$old$path" ] || continue
+    # An ADR that left the tree is named as it was when the range began.
+    shown="$to:$path"
+    [ -n "$path" ] || shown="$from:$old"
+    heading="$(git show "$shown" 2>/dev/null | sed -n 's/^# *//p' | head -1)"
+    [ -n "$heading" ] || heading="${shown#*:}"
     case "$heading" in
         "ADR "[0-9][0-9][0-9][0-9]*) ;;
-        *) heading="ADR ${file%%-*} — $heading" ;;
+        *) heading="ADR $number — $heading" ;;
     esac
-    case "$status" in
-        A*) decisions="$decisions- $heading"$'\n' ;;
-        M*)
-            note=""
-            [ "$(adr_text "$from" "$path")" = "$(adr_text "$to" "$path")" ] ||
-                printf '%s\n' "$typos" | grep -qx "${file%%-*}" || note="amended"
-            was="$(adr_status "$from" "$path")"
-            now="$(adr_status "$to" "$path")"
-            # "superseded" in a Status section is the same as the frontmatter's
-            # "superseded by ADR-0007"; an unknown side says nothing.
-            if [ -n "$was" ] && [ -n "$now" ]; then
-                case "$now" in
-                    "$was"|"$was "*) ;;
-                    *) note="${note:+$note, }now ${now//ADR-/ADR }" ;;
-                esac
-            fi
-            [ -n "$note" ] && decisions="$decisions- $heading ($note)"$'\n' ;;
-    esac
-done <<< "$adrs"
+    if [ -z "$path" ]; then
+        ! amended "$number" || decisions="$decisions- $heading (removed)"$'\n'
+        continue
+    fi
+    if [ -z "$old" ]; then
+        decisions="$decisions- $heading"$'\n'
+        continue
+    fi
+    note=""
+    [ "$(adr_text "$from" "$old")" = "$(adr_text "$to" "$path")" ] ||
+        ! amended "$number" || note="amended"
+    was="$(adr_status "$from" "$old")"
+    now="$(adr_status "$to" "$path")"
+    # "superseded" in a Status section is the same as the frontmatter's
+    # "superseded by ADR-0007"; an unknown side says nothing.
+    if [ -n "$was" ] && [ -n "$now" ]; then
+        case "$now" in
+            "$was"|"$was "*) ;;
+            *) note="${note:+$note, }now ${now//ADR-/ADR }" ;;
+        esac
+    fi
+    [ -n "$note" ] && decisions="$decisions- $heading ($note)"$'\n'
+done
 if [ -n "$decisions" ]; then
     echo
     echo "### Decisions"

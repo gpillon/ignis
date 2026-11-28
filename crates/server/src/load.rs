@@ -10,6 +10,15 @@
 //! loaded (spec image-model/05). Start-up code, not the
 //! per-token path: its logging is the once-per-load kind (`hotpath_lint`
 //! watches `runtime.rs`, the scheduler construction it calls into).
+//!
+//! A 27B load may run at other values than the configured ones: its
+//! adaptation lowers what the VRAM plan refuses ([`crate::adaptation`], ADR
+//! 0063). What the load kept is what it serves from then on: the vision
+//! processor is built before the load at the configured context, to check
+//! the model contract, and served at the context the load runs
+//! (`serve_vision`); `ignis.model.loaded` names the kept values; and a VRAM
+//! plan refused after every adaptation reads as the plan's deficit and the
+//! adaptations tried.
 
 use std::sync::Arc;
 
@@ -116,7 +125,7 @@ impl From<crate::runtime::Qwen27bLoadError> for LoadError {
         match error {
             crate::runtime::Qwen27bLoadError::HostPlan(refusal) => Self::HostPlan(refusal),
             // The VRAM plan's refusal reads as it always did: its deficit and
-            // the adaptations tried (ADR 0063 §3).
+            // the adaptations tried (ADR 0063).
             crate::runtime::Qwen27bLoadError::VramPlan(refusal) => Self::LoadFailed(refusal.to_string()),
             crate::runtime::Qwen27bLoadError::Other(message) => Self::LoadFailed(message),
         }
@@ -370,7 +379,7 @@ pub fn prepare_model(config: &crate::config::Config, artifact: &std::path::Path)
     // processor and acquires them before admission. A tokenizer whose
     // placeholder ids are not the model contract's is refused. Built before
     // the load, which sizes the encoder for the processor's item bound; the
-    // load serves it at the context it runs (`serve_vision`, ADR 0063 §3).
+    // load serves it at the context it runs (`serve_vision`, ADR 0063).
     let processor = config
         .vision
         .map(|v| crate::media::load_processor(&frontend, v, config.max_context))
@@ -505,7 +514,7 @@ pub fn load_model(prepared: PreparedModel) -> Result<LoadedModel, LoadError> {
 /// `provider` with the vision processor a `--vision-enabled` load serves,
 /// and the acquirer that prepares images with it, both at `max_context`:
 /// the context the load runs, which its adaptation may have lowered from
-/// the configured one (ADR 0063 §3). So the processor's request budget and
+/// the configured one (ADR 0063). So the processor's request budget and
 /// item bound are the envelope the leaf planned, never the configured
 /// context's; `vision` is the load's, its item bound what the encoder holds
 /// (GitHub #557: Flash-Next's, in its prefill scratch, may be below the
@@ -548,18 +557,18 @@ pub fn load_shape(config: &crate::config::Config, vision_item_bound: Option<u64>
         ..shape
     };
     // GitHub #623: the 27B's MTP head has no head to choose, whatever a
-    // profile's `auto` says (rtx-16gb's).
-    let the_27bs_mtp = |s: &ignis_core::Speculation| crate::config::the_27bs_mtp(config.basis.family(), Some(s.backend()));
+    // profile's `auto` says (rtx-16gb's); GitHub #729: nor has Flash-Next's,
+    // beside which the setting is ignored.
     if let Some(speculation) = shape
         .speculation
-        .filter(|s| !the_27bs_mtp(s) && config.settings().spec.draft_head.is_some_and(|head| head.is_auto()))
+        .filter(|s| s.backend() != ignis_core::SpeculativeBackend::Mtp && config.settings().spec.draft_head.is_some_and(|head| head.is_auto()))
     {
         crate::runtime::log_draft_head_auto(speculation.proposal_head());
     }
     shape
 }
 
-/// GitHub #682 (ADR 0103): a 27B load of `shape` says, once, which exception
+/// GitHub #682 (ADR 0065): a 27B load of `shape` says, once, which exception
 /// weights it holds, the setting they resolved from and where the setting
 /// came from (`ignis.runtime.exception_weights`); on a `body` with no BF16
 /// exception tensor, the trellis artifacts', that it holds none, whatever the
@@ -651,7 +660,7 @@ fn cuda_image_runner(
 
 /// The GPU-backed scheduler for `artifact` (GitHub #61 / P1-25), logged as
 /// `ignis.model.loaded` with the shape it runs: the 27B's at the values its
-/// adaptation kept (ADR 0063 §3), Flash-Next's at the item bound its encoder
+/// adaptation kept (ADR 0063), Flash-Next's at the item bound its encoder
 /// holds (GitHub #557). Beside it, what the load reserved, that shape and
 /// the adaptations it took, as `ignis.runtime.vram_plan` spells them (empty
 /// on Flash-Next, which adapts nothing). GitHub #649: the measurement switch
@@ -722,6 +731,15 @@ fn cuda_scheduler_for(
             gdn_slots,
             "the shape policy mixed: this load holds no mix (w extended lanes beside n base lanes take w + n lanes and 2w + n GDN slots, \
              the lanes' and the device retained slots'; 1+1 two lanes and three slots), so it runs aggregate"
+        );
+    }
+    // GitHub #729: `mixed` at a window mixed rounds do not run at runs `aggregate`, which it says, and whose it was.
+    if let Some((draft_tokens, source)) = mixed_at_another_window(shape.speculation.filter(|_| family == ModelFamily::Qwen38_27b), given) {
+        tracing::warn!(
+            name: "ignis.runtime.mixed_rounds_need_15_drafts",
+            draft_tokens,
+            shape_policy_source = source.as_str(),
+            "the shape policy mixed runs mixed rounds at 15 drafts only, so this load of {draft_tokens} drafts runs aggregate"
         );
     }
     // GitHub #489: the solo width as configured and as the load resolved it.
@@ -842,7 +860,10 @@ fn speculation_text(
                 ignis_core::ShapePolicy::Mixed if !holds_a_mix => ignis_core::ShapePolicy::Aggregate,
                 runs => runs,
             };
-            let given = if runs == given.policy { String::new() } else { format!(" {}={}", given.field(), given.policy.as_str()) };
+            // GitHub #729: a profile's `mixed` at a window mixed rounds do not run
+            // at is not named beside it; the load's WARN says so ([`mixed_at_another_window`]).
+            let named = runs != given.policy && (given.source != crate::config::source::Source::Profile || s.holds_mixed_rounds());
+            let given = if named { format!(" {}={}", given.field(), given.policy.as_str()) } else { String::new() };
             format!(
                 "{line} shape_enter_accepted={} shape_stay_accepted={} shape_policy={}{given} shape_estimate_rounds={} shape_period_ratios={}",
                 rule.enter_accepted(),
@@ -914,6 +935,19 @@ fn pool_without_a_mix(speculation: Option<ignis_core::Speculation>, given: Shape
     let mixed = speculation.filter(|s| given.source != crate::config::source::Source::Profile && s.shape_policy_runs() == ignis_core::ShapePolicy::Mixed)?;
     let held = ignis_core::lane_lines::mixed_graphs(Some(mixed), true, lanes, retained_device_slots, ignis_artifact::Body27b::Nvfp4);
     held.mixes.is_empty().then_some((lanes, lanes + retained_device_slots))
+}
+
+/// GitHub #729: a 27B load of `speculation` whose shape policy is `mixed`, a
+/// profile's or the operator's (`given`), at a DFlash2 window mixed rounds do
+/// not run at ([`ignis_core::Speculation::holds_mixed_rounds`], 15 drafts):
+/// its window and the policy's source, which its WARN names, the load running
+/// `aggregate`; `None` for any other load. `speculation` is the one the load
+/// runs ([`speculation_on`]): a profile's `mixed` on a trellis body is not in
+/// force there.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn mixed_at_another_window(speculation: Option<ignis_core::Speculation>, given: ShapePolicyGiven) -> Option<(u32, crate::config::source::Source)> {
+    let s = speculation.filter(|s| s.backend() == ignis_core::SpeculativeBackend::Dflash2 && s.shape_policy() == ignis_core::ShapePolicy::Mixed)?;
+    (!s.holds_mixed_rounds()).then_some((s.draft_tokens(), given.source))
 }
 
 #[cfg(all(test, not(feature = "cuda")))]
@@ -1376,10 +1410,12 @@ mod tests {
 
     /// GitHub #711: the no-mix WARN is the operator's `mixed`. Under the
     /// `rtx5090` profile's own, a load that holds no mix (one lane, two
-    /// without a retained slot, a trellis body, a window of 10 named) runs
-    /// `aggregate` without it, and its line names the profile's policy beside
-    /// the one it runs (`shape_policy_profile`); a load the operator gave
-    /// `mixed` warns at those lanes, and its line names the policy given.
+    /// without a retained slot, a trellis body) runs `aggregate` without it,
+    /// and its line names the profile's policy beside the one it runs
+    /// (`shape_policy_profile`); a load the operator gave `mixed` warns at
+    /// those lanes, and its line names the policy given. A window named past
+    /// the profile's is GitHub #729's
+    /// (`mixed_at_a_window_other_than_15_runs_aggregate_and_warns_naming_whose_it_was`).
     #[test]
     fn a_profiles_mixed_that_holds_no_mix_runs_aggregate_without_a_warn_and_its_line_says_whose_it_was() {
         use ignis_artifact::Body27b;
@@ -1403,8 +1439,61 @@ mod tests {
             assert_eq!(load(&named, Body27b::Nvfp4, lanes, retained), (warned, by_name.to_owned()), "named, at {lanes} lanes");
         }
         assert_eq!(load(&profile, Body27b::Trellis, 8, 0), (None, by_profile.to_owned()), "the profile's on a trellis body");
-        let ten = ["--profile", "rtx5090", "--spec-backend", "dflash2", "--spec-draft-tokens", "10"];
-        assert_eq!(load(&ten, Body27b::Nvfp4, 8, 0), (None, by_profile.to_owned()), "a window of 10 named");
+    }
+
+    /// GitHub #729: `mixed` at a DFlash2 window mixed rounds do not run at
+    /// (15) runs `aggregate`, and one WARN says so, naming the window and
+    /// whose `mixed` it was: the `rtx5090` profile's under a window the
+    /// operator names, whose line then names no policy beside the one it
+    /// runs, or the operator's, whose line still names it. At 15, where the
+    /// profile's `mixed` is not in force (a trellis body), for another policy
+    /// and on an MTP load there is none.
+    #[test]
+    fn mixed_at_a_window_other_than_15_runs_aggregate_and_warns_naming_whose_it_was() {
+        use crate::config::source::Source;
+        use ignis_artifact::Body27b;
+        let load = |args: &[&str], body| {
+            let config = the_27b(args, "");
+            let given = ShapePolicyGiven::of(&config);
+            let runs = speculation_on(config.speculation, given, body);
+            let line = speculation_text(ModelFamily::Qwen38_27b, LoadSpeculation::Runs(runs), given, Some(body), false);
+            let policy: Vec<&str> = line.split(' ').filter(|field| field.starts_with("shape_policy")).collect();
+            (mixed_at_another_window(runs, given), policy.join(" "))
+        };
+        let at = |window: &'static str, more: &[&'static str]| -> Vec<&'static str> {
+            ["--profile", "rtx5090", "--spec-backend", "dflash2", "--spec-draft-tokens", window].iter().chain(more).copied().collect()
+        };
+        for (window, drafts) in [("8", 8), ("10", 10), ("14", 14)] {
+            let by_profile = (Some((drafts, Source::Profile)), "shape_policy=aggregate".to_owned());
+            assert_eq!(load(&at(window, &[]), Body27b::Nvfp4), by_profile, "the profile's at {window}");
+            let by_name = (Some((drafts, Source::Flag)), "shape_policy=aggregate shape_policy_given=mixed".to_owned());
+            assert_eq!(load(&at(window, &["--spec-shape-policy", "mixed"]), Body27b::Nvfp4), by_name, "named at {window}");
+            assert_eq!(load(&at(window, &["--spec-shape-policy", "mixed"]), Body27b::Trellis).0, by_name.0, "named, on a trellis body");
+            assert_eq!(load(&at(window, &[]), Body27b::Trellis), (None, "shape_policy=aggregate".to_owned()), "the NVFP4 body's");
+            assert_eq!(load(&at(window, &["--spec-shape-policy", "all"]), Body27b::Nvfp4).0, None, "`all`");
+        }
+        // A load of one round shape names no policy, and still warns.
+        assert_eq!(load(&at("7", &[]), Body27b::Nvfp4), (Some((7, Source::Profile)), String::new()), "7 drafts");
+        assert_eq!(load(&["--profile", "rtx5090"], Body27b::Nvfp4).0, None, "the profile's own 15");
+        assert_eq!(load(&at("15", &["--spec-shape-policy", "mixed"]), Body27b::Nvfp4).0, None, "15 named");
+        let mtp = ["--profile", "rtx5090", "--spec-backend", "mtp"];
+        assert_eq!(load(&mtp, Body27b::Nvfp4).0, None, "the MTP head");
+    }
+
+    /// GitHub #729: a file `config generate` writes under `rtx5090` leaves the
+    /// profile's `mixed` to the profile, so a start from it keeps the policy
+    /// the NVFP4 body's: a trellis body runs `aggregate`, and the NVFP4 body
+    /// `mixed`.
+    #[test]
+    fn a_generated_files_profile_mixed_stays_the_nvfp4_bodys() {
+        use crate::config::file::{generated_document, Format};
+        use ignis_artifact::Body27b;
+        let text = Format::Yaml.write(&generated_document(&the_27b(&["--profile", "rtx5090"], "")));
+        let read = the_27b(&[], &text);
+        let given = ShapePolicyGiven::of(&read);
+        let runs = |body| speculation_on(read.speculation, given, body).map(|s| s.shape_policy());
+        assert_eq!(runs(Body27b::Trellis), Some(ignis_core::ShapePolicy::Aggregate), "{text}");
+        assert_eq!(runs(Body27b::Nvfp4), Some(ignis_core::ShapePolicy::Mixed));
     }
 
     /// GitHub #623: the 27B's MTP load names its drafter and its window, and

@@ -7,7 +7,7 @@
 //! `HttpEndpoint` (a `reqwest` blocking client) drives the running
 //! `ignis-server` endpoint (`POST /v1/chat/completions` — streaming SSE for
 //! per-token timing + non-streaming — and `GET /v1/models`) and measures the
-//! per-request timing (see `docs/specs/bench/01-trace-replay.md`).
+//! per-request timing (see GitHub #19).
 //!
 //! The replay driver runs a bounded-concurrency worker pool: jobs (requests
 //! with their arrival offsets) flow through an mpsc channel into
@@ -148,7 +148,7 @@ impl Outcome {
     /// The prompt tokens the engine actually *computed* this request: the
     /// reported prompt tokens minus whatever it served from a prefix cache.
     ///
-    /// This is the one reading the cold-prefix rule is judged on (ADR 0015),
+    /// This is the one reading the cold-prefix rule is judged on,
     /// and both engines are read the same way — the OpenAI usage shape both
     /// speak. `None` means the engine reported no usage at all, which the
     /// TTFT instrument treats as an unverifiable (void) sample rather than
@@ -835,7 +835,7 @@ impl HttpEndpoint {
         // format is prompt-based; the shared "system + tools" prefix is
         // carried inside the prompt text) — unless `--as-recorded` and the
         // prompt is a recorded chat body. `temperature: 0` + `seed: 0` pin
-        // the greedy + fixed-seed contract of the v1 gate (ADR 0007 — the
+        // the greedy + fixed-seed contract of the v1 report (ADR 0007 — the
         // server's defaults, sent explicitly).
         let mut base = self
             .as_recorded

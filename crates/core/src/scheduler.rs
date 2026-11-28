@@ -383,7 +383,7 @@ pub struct PrefillOutcome {
     /// the device never disagree about what exists.
     pub checkpoint_captured: bool,
     /// The whole pages below the opener that capture lent to a pages-only
-    /// link (GitHub #306, ADR 0029 as amended 2026-10-07), as the leaf
+    /// link (GitHub #306, ADR 0029), as the leaf
     /// counts them: 0 for a capture standing on a prefix. The scheduler
     /// releases a checkpoint whose loan is larger than the charge it moves to
     /// the link, so the ledger never frees pages the leaf still holds.
@@ -402,7 +402,7 @@ pub struct PrefillOutcome {
     /// The **attention readout** this job asked for (GitHub #260, ADR 0038):
     /// one `q · k / sqrt(head_dim)` per key of its
     /// [`PrefillJob::attention`] span, in order, before any softmax — and,
-    /// when the job named a head set (GitHub #263, ADR 0039), one argmax key
+    /// when the job named a head set (GitHub #263, ADR 0038), one argmax key
     /// index per head of it.
     ///
     /// `None` when the job asked for none — and when it asked and the leaf
@@ -940,8 +940,8 @@ pub trait Compute: Send + Sync {
     /// and the backend's own hold on the KV pages under it.
     ///
     /// Called when the scheduler discards a retained entry — a live request
-    /// taking the pages back (retained state is the first victim, ADR 0023 as
-    /// amended), or, from #187 on, a successor superseding it. The pages come
+    /// taking the pages back (retained state is the first victim, ADR 0023),
+    /// or, from #187 on, a successor superseding it. The pages come
     /// back to the pool when every other holder has released too, so this is a
     /// handle drop and not a free, exactly like
     /// [`Compute::release_prefix`].

@@ -25,7 +25,7 @@ cargo test          # workspace-wide; make test is the same
 It is CPU-only and never touches the GPU, which is what lets CI run it on
 Linux and on Windows runners with no card; the release builds run beside it,
 and nothing is published until both legs are green
-([ADR 0086](../../adr/0086-the-builds-run-beside-the-tests-and-nothing-is-published-before-they-pass.md)).
+([ADR 0032](../../adr/0032-release-through-the-container-build.md)).
 A machine-local smoke test whose fixture is absent skips, and a skip counts as
 green — except for compute work: a test on the forward pass that skips on a
 busy GPU or a kernel error proves nothing, so those tests live in the GPU
@@ -77,8 +77,7 @@ the other. They are no configuration fields: `GET /v1/config` and
 
 - `IGNIS_GDN_PREFILL=ours|vendored` picks the 27B's gated delta net prefill at
   each model load, on any card: ignis's own full-rate kernels, or the vendored
-  chunked kernels they replaced ([ADR 0080](../../adr/0080-on-sm8x-the-trellis-prefill-decodes-each-matrix-once-per-chunk-and-multiplies-on-the-integer-mma.md),
-  [ADR 0085](../../adr/0085-on-blackwell-too-the-27bs-gdn-prefill-runs-ignis-own-kernels.md)).
+  chunked kernels they replaced ([ADR 0080](../../adr/0080-on-sm8x-the-trellis-prefill-decodes-each-matrix-once-per-chunk-and-multiplies-on-the-integer-mma.md)).
   Unset, every card runs ignis's own. Any other value refuses the load,
   naming the variable. The load logs the route it runs, under
   `ignis.runtime.prefill_routes`, with the trellis prefill and the prompt
@@ -89,7 +88,7 @@ the other. They are no configuration fields: `GET /v1/config` and
   PRO card, or with no card read, its second tail cut back at each model load:
   a reusable prompt is cut at the generation opener's page floor too, where
   its imaged prefix is published
-  ([ADR 0100](../../adr/0100-the-27b-cuts-a-reusable-prompts-tail-once-at-the-generation-opener-on-every-card.md)),
+  ([ADR 0029](../../adr/0029-cross-request-state-reuse.md)),
   the comparison a time-to-first-token measurement needs. Unset, the 27B cuts a
   reusable prompt once, at the opener, on every card. The 27B on an RTX 30 or
   RTX 40 card and Flash-Next cut once whatever the variable says. Any other
@@ -499,7 +498,7 @@ reverse and forward are mirrored. The defaults took four legs a load at the
 served context below (`IGNIS_ROUND_IDENTITY_TIMING_CONTEXT=3584`), each cell's
 period the median of its blocks' medians over all of them, since a busy
 machine slows a block now and then and never speeds one
-([ADR 0106](../../adr/0106-the-27bs-dflash2-verify-round-may-carry-lanes-of-both-shapes-and-a-mixed-round-is-held-to-its-base-rounds-numerical-class.md)):
+([finding](../../findings/2026-11-23-the-27bs-mixed-rounds-numerical-class-on-the-rtx-5090.md)):
 
 ```sh
 make gpu-run CMD='CARGO_INCREMENTAL=0 IGNIS_ROUND_IDENTITY_LOADS=trellis-24gb-w15-rule IGNIS_ROUND_IDENTITY_ARMS=mixed-round-timing IGNIS_ROUND_IDENTITY_TIMING_ROUNDS=600 IGNIS_ROUND_IDENTITY_TIMING_TABLE=1 cargo test -p ignis-core --features cuda --test round_identity_gpu -- --ignored --nocapture --exact every_arm_commits_the_reference_rounds_tokens_at_every_width_and_the_draft_window'
@@ -568,7 +567,7 @@ cargo test --release -p ignis-speech --test oracle -- --ignored --test-threads=1
 ```
 
 The fixtures and their bounds are recorded by `tools/speech-oracle/record.py`
-([spec speech/01](../../specs/speech/01-cpu-executor.md)).
+([spec speech/01, issue #351](https://github.com/gpillon/ignis/issues/351)).
 
 `server_vad`'s voice activity detection has its own: the default suite checks
 the port against Silero's recorded probabilities on the fixture clip, and the
@@ -577,7 +576,7 @@ the port against Silero's recorded probabilities on the fixture clip, and the
 (`IGNIS_SPEECH_LEAD_MS=0,500,1000,1500` adds arms of other leading silences, each
 reported).
 Its records come from `tools/speech-vad/record.py`
-([spec speech/05](../../specs/speech/05-server-vad.md)):
+([spec speech/05, issue #355](https://github.com/gpillon/ignis/issues/355)):
 
 ```sh
 cargo test --release -p ignis-speech --test vad -- --ignored --test-threads=1

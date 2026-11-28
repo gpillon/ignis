@@ -372,7 +372,7 @@ async fn with_the_enhancer_loaded_the_rewrite_comes_first_and_the_request_switch
     assert_eq!(last, Some(LastSwitch { from: "mock-a".into(), to: IMAGE.into(), outcome: SwitchOutcome::Switched, host_plan: None }));
 
     let thinking_off = ThinkingOptions { enable_thinking: false, ..ThinkingOptions::default() };
-    let expected = SimpleTemplateProvider.apply_chat_template(&Task::GenerationZh.messages(prompt, &[]), &thinking_off, &[]).unwrap();
+    let expected = SimpleTemplateProvider.apply_chat_template(&Task::GenerationZh.messages(prompt, &[], ignis_server::images::job::PngCompression::Fast), &thinking_off, &[]).unwrap();
     let rewrites = prefilled(&compute);
     assert_eq!(rewrites.len(), 1, "one rewrite");
     let (_, tokens, params) = &rewrites[0];
@@ -488,7 +488,7 @@ async fn with_the_image_model_loaded_an_enhanced_request_visits_the_enhancer_and
     assert_eq!((loader.loads().len(), loader.encoded_prompts().last().map(String::as_str)), (5, Some("as sent")));
 }
 
-/// Review-322cf L2 (ADR 0049 §5): a visit from another text model ends on
+/// Review-322cf L2 (ADR 0049): a visit from another text model ends on
 /// the image model the request names — the request's switch, streamed as a
 /// visit's two — so each of its switches is written to `last_switch` as a
 /// switch is: the last, from the enhancer to the image model, once it lands;
@@ -830,7 +830,7 @@ async fn a_rewrite_its_engine_dropped_falls_back_saying_so() {
 fn enhanced_edit() -> Request<Body> {
     const BOUNDARY: &str = "ignis-enhancement-boundary";
     let image = ignis_core::image::RgbaImage { size: ignis_core::image::ImageSize::new(64, 64), pixels: vec![90; 64 * 64 * 4] };
-    let png = ignis_server::images::job::encode_png(&image);
+    let png = ignis_server::images::job::encode_png(&image, ignis_server::images::job::PngCompression::Fast);
     let mut body = Vec::new();
     for (name, value) in [("prompt", "make it blue"), ("model", IMAGE), ("size", "1024x1024"), ("prompt_enhancement", "true")] {
         body.extend(format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").bytes());

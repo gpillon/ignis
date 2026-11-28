@@ -27,6 +27,14 @@
 //! resolved [`super::Config`]) is what lets one start's options be resolved
 //! again later for a family the artifact names, or with a patch on top,
 //! without the process environment or argv being read twice.
+//!
+//! A [`Resolution`] also remembers where each value came from, and answers
+//! two questions that differ on purpose. [`Resolution::explicit`] (ADR 0046):
+//! did the operator write the field as something other than its default.
+//! [`Resolution::adapts`] (ADR 0063): may a 27B load lower the value when its
+//! VRAM plan refuses it, which is by source alone: only what a profile or
+//! the hardcoded default gave, never what the operator wrote, a file's value
+//! equal to the default included.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -414,21 +422,8 @@ impl Resolution {
         self.origin(group, name).is_some_and(|origin| origin.source.explicit() && !origin.at_default)
     }
 
-    /// Whether the operator named `<group>.<name>` for this load at any value
-    /// (GitHub #623): on the command line or in the environment even at its
-    /// default, where naming it says what it says; in a config file or a live
-    /// patch only at another value, since a file `config generate` wrote
-    /// names every field at its default and says nothing by it
-    /// ([`Origin::at_default`]). For a rule that refuses a setting the load
-    /// cannot run whatever its value: a default in force never counts.
-    pub fn named_by_operator(&self, group: &str, name: &str) -> bool {
-        self.origin(group, name).is_some_and(|origin| {
-            origin.source.explicit() && (!origin.at_default || matches!(origin.source, Source::Flag | Source::Env))
-        })
-    }
-
     /// Whether `<group>.<name>`'s value is the profile's or the hardcoded
-    /// default's: what a load's **adaptation** may lower (ADR 0063 §3). By
+    /// default's: what a load's **adaptation** may lower (ADR 0063). By
     /// source alone -- a value the operator wrote never adapts, not even one
     /// equal to the default, since a file `config generate` wrote names the
     /// numbers of the card it was generated on.
@@ -521,6 +516,11 @@ impl Resolver<'_> {
             let value = parse_candidate::<K>(meta, candidate)?;
             let at_default = value == default;
             if let Some(family) = self.family.filter(|family| meta.applies.refused_by(*family) && !at_default) {
+                // GitHub #729: a draft setting only another model's drafter
+                // reads is ignored here, neither refused nor dropped.
+                if meta.is_draft_setting() {
+                    return Ok(default);
+                }
                 if self.fit == Fit::Start {
                     return Err(ConfigError(format!(
                         "`{} {}`: {} does not take it (a {} option)",

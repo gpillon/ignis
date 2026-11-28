@@ -9,6 +9,12 @@
 //! written fresh, printed, or merged into an existing file. Nothing here
 //! writes: a verb that writes returns [`ConfigOutcome::Write`] and `main`
 //! performs it, so resolution stays testable without a disk.
+//!
+//! `model download` and `model list` are fitted to the card a start would
+//! read (ADR 0064, ADR 0079): its class and its GPU generation say which
+//! entry a download fetches for an id, which download is refused before
+//! anything is fetched, and which entries the list marks as not loading
+//! here. With no card read, nothing is refused.
 
 use std::path::PathBuf;
 
@@ -158,7 +164,7 @@ fn generate(args: &mut Vec<String>, env: &dyn Fn(&str) -> Option<String>, files:
         })?,
         (None, None) => return Err(ConfigError("`config generate` to stdout needs `--format json|yaml`".to_owned())),
     };
-    let mut document = file::effective_document(&config);
+    let mut document = file::generated_document(&config);
     if let Some(name) = profile {
         document.as_object_mut().expect("a document is a map").insert("profile".to_owned(), Value::String(name));
     }
@@ -257,8 +263,8 @@ pub(super) fn model(args: &[String], env: &dyn Fn(&str) -> Option<String>, files
 /// entry, every entry with `--all`, or the configured `model.id` with
 /// neither, into `--out` or `download.path`, from `download.endpoint` with
 /// the token [`download::bearer_token`] picks. The ids may stand anywhere
-/// among the flags. `download.enabled` is not read: it gates only the start's own
-/// fetch, and this command is the operator's explicit yes.
+/// among the flags. `download.enabled` is not read: it gates the start's own
+/// fetch and the server's own downloads, and this command is the operator's explicit yes.
 fn model_download(args: &mut Vec<String>, env: &dyn Fn(&str) -> Option<String>, files: &dyn Files, card: &dyn Fn() -> Card) -> Result<ConfigOutcome, ConfigError> {
     let all = take_switch(args, "--all");
     let out = take_value(args, "--out")?.map(PathBuf::from);
@@ -413,7 +419,9 @@ mod tests {
     }
 
     /// Spec config-v2/01, Testing: `config generate` with no flags, read back
-    /// by a start, in both formats — and either model starts on it.
+    /// by a start, in both formats — and either model starts on it. Every
+    /// field is written but the shape policy the profile gives the 27B, which
+    /// is left to the profile (GitHub #729).
     #[test]
     fn generate_writes_every_default_and_a_start_reads_it_back() {
         let defaults = started(&[], &MemFiles::default());
@@ -427,7 +435,7 @@ mod tests {
                 read.for_family(family).unwrap_or_else(|e| panic!("{name}: {e}"));
             }
             let document = Format::of_path(&path).unwrap().read(&contents).unwrap();
-            for meta in all_fields() {
+            for meta in all_fields().filter(|meta| meta.file_key() != "spec.shape_policy") {
                 // A field only one family takes is never written at the
                 // general scope (GitHub #311's family-section fix, now also
                 // `effective_document`'s): it lives in that family's own
@@ -440,6 +448,30 @@ mod tests {
                 assert!(written.is_some(), "{name} writes {}", meta.file_key());
             }
         }
+    }
+
+    /// GitHub #729: the shape policy a profile gives the 27B (`rtx5090`'s
+    /// `mixed`, the NVFP4 body's) is left to the profile: the generated file
+    /// does not write it, so a start reading the file back takes it from the
+    /// profile, the file's `profile:` or the card's own under `auto`, and it
+    /// keeps the profile's origin. A policy the operator names is written.
+    #[test]
+    fn generate_leaves_a_profiles_shape_policy_to_the_profile() {
+        use ignis_core::ShapePolicy;
+        let policy_of = |text: &str| yaml(text)["spec"][scope(ModelFamily::Qwen38_27b)].get("shape_policy").cloned();
+        for flags in [&["--profile", "rtx5090"][..], &[]] {
+            let mut argv = vec!["config", "generate", "--format", "yaml"];
+            argv.extend_from_slice(flags);
+            let text = printed(run(&argv, &[], &MemFiles::default()).unwrap());
+            assert_eq!(policy_of(&text), None, "{flags:?}:\n{text}");
+            let files = MemFiles::with(&[("g.yaml", &text)]);
+            let read = started(&["--config", "g.yaml"], &files).for_family(ModelFamily::Qwen38_27b).unwrap();
+            assert_eq!(read.speculation.map(|s| s.shape_policy()), Some(ShapePolicy::Mixed), "{flags:?}");
+            let origin = read.basis.resolution().origin("spec", "shape_policy").map(|origin| origin.source);
+            assert_eq!(origin, Some(super::super::source::Source::Profile), "{flags:?}");
+        }
+        let named = printed(run(&["config", "generate", "--format", "yaml", "--spec-shape-policy", "mixed"], &[], &MemFiles::default()).unwrap());
+        assert_eq!(policy_of(&named), Some(Value::from("mixed")), "the operator's");
     }
 
     #[test]
@@ -657,7 +689,7 @@ mod tests {
         crate::config::resolve_on(&argv, |_: &str| None, files, &move || card.clone())
     }
 
-    /// ADR 0064 §3, through the command line: `model download` is fitted to
+    /// ADR 0064, through the command line: `model download` is fitted to
     /// the class of the card the start reads — on a 16 GB card the default
     /// id fetches the built-in entry that answers to it (GitHub #338), and an
     /// entry no 16 GB card loads is refused before anything is fetched; on a

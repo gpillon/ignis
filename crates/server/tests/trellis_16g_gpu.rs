@@ -117,7 +117,7 @@ const DECODE_GRAPH_BYTES: u64 = 20_621_336;
 const BUDGET_LESS_1_GIB: u64 = 17_179_869_184 - (1 << 30);
 const BUDGET_LESS_3_GIB: u64 = 17_179_869_184 - (3 << 30);
 /// The spare reservation the ladder keeps beside one full sequence at two
-/// lanes: `vram.adapt_spare_tokens`' default (ADR 0063 §3).
+/// lanes: `vram.adapt_spare_tokens`' default (ADR 0063).
 const SPARE_TOKENS: u64 = 65_536;
 
 /// The 16 GB card's start inside `budget` bytes (#339 A1's flags).
@@ -394,7 +394,7 @@ async fn less_1_gib_of_desktop_keeps_262144_tokens_on_two_lanes_and_adapts_nothi
 }
 
 /// The card less 3 GiB of simulated desktop: 262,144 tokens no longer fit,
-/// and the ladder (ADR 0063 §3) keeps 65,536 at two lanes. 196,608 is refused
+/// and the ladder (ADR 0063) keeps 65,536 at two lanes. 196,608 is refused
 /// by the plan's own floor (one sequence and a page per retained slot);
 /// 131,072 holds one sequence but not the spare reservation of
 /// `vram.adapt_spare_tokens` beside it; 65,536 holds both. Each is the plan
@@ -477,7 +477,7 @@ async fn less_3_gib_of_desktop_adapts_the_context_to_65536_on_two_lanes() {
     tokio::task::spawn_blocking(move || model.shut_down()).await.expect("the model shuts down");
 }
 
-/// GitHub #415 (ADR 0075, the build's acceptance 1): under the `host` vision
+/// GitHub #415 (ADR 0075; the first criterion of its build's acceptance finding): under the `host` vision
 /// residency a vision load inside the 16 GiB budget, no image in flight, keeps
 /// exactly the text-only load's KV pool at a 1,024- and a 4,096-token envelope
 /// (7,956 pages in #409's prototype, against 7,437 and 7,384 under `device`):
@@ -516,7 +516,7 @@ async fn under_the_host_residency_vision_keeps_the_text_only_kv_pool_at_1024_and
     }
 }
 
-/// GitHub #418 (ADR 0075, the profile's default): `rtx50-16gb` with no vision
+/// GitHub #418 (ADR 0063's profile, under ADR 0075's `host`): `rtx50-16gb` with no vision
 /// flag at all loads with vision on under the `host` residency at its
 /// 4,096-token envelope, and, no image in flight, costs no context: the same KV
 /// pool as the text-only load, a `media_embedding` line of 0, and a workspace
@@ -563,7 +563,7 @@ fn assert_the_8x_routes(events: &[serde_json::Value], lines: &serde_json::Value)
 /// prefill), still loads the profile's 262,144 tokens on two lanes with
 /// nothing adapted: the dense buffer's line costs KV pool, not context. The
 /// pool against the fused load's (on our GDN prefill too, since GitHub #536)
-/// is printed, the figure the profiles page and ADR 0080 quote.
+/// is printed, the figure the profiles page quotes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 async fn the_8x_routes_keep_262144_tokens_on_two_lanes_less_1_gib() {

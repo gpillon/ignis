@@ -83,8 +83,9 @@
 //!   not tell a right row from a wrong one.
 //!
 //! Each shape's distance from speculation off prints per lane, per lane count
-//! and per kind: a reading, not a bound. The margins are proposed, the
-//! owner's to confirm or replace (ADR 0104).
+//! and per kind: a reading, not a bound. The margins are the owner's, and so
+//! are the class's near tie in place of ADR 0056's alone and its reading over
+//! a kind's lane counts together (ADR 0104).
 //!
 //! # Mixed rounds (#717, spec #711; ADR 0106)
 //!
@@ -136,7 +137,8 @@
 //! then every mix as above, each lane riding at its mix to [`MAX_TOKENS`] rows,
 //! every one of them its prompt's row in the uniform leg of its shape. The
 //! uniform rounds are held to the class by the uniform cells above; no mixed
-//! row is read against a base row there.
+//! row is read against a base row there. A change that splits the rounds of 24
+//! to 56 columns fails it, and the uniform legs then follow the split.
 //!
 //! Explicit GPU profile (ADR 0006, GitHub #38): outside `IGNIS_GPU_PROFILE=1`
 //! a missing artifact or GPU is a **skip**; under the profile the same
@@ -268,7 +270,8 @@ const CLASS_MOVED_PICKS_ALLOWANCE: usize = 2;
 /// none over none, 26 over 42, 37 over 22 (1.68), 6.0 over 11.0; this test,
 /// over each kind's lane counts together (the bound's reading), forced rounds
 /// 12.0 over 12.0 and graph rounds 22.0 over 12.0 (1.83); at one lane count
-/// the graph rounds' 4 lanes read 22.0 over 9.0 (2.44), past this margin there.
+/// the forced rounds' furthest is 12.0 over 11.0 (one lane) and the graph
+/// rounds' 4 lanes read 22.0 over 9.0 (2.44), past this margin there.
 /// The widest gap between the shapes: prototype 0 to 8 on texts of this
 /// test's length, 82.5 on the long answers; this test, forced rounds 8.0,
 /// graph rounds 17.0 (one lane, over a base widest of 12.0 there), where ADR
@@ -297,7 +300,7 @@ const CLASS_PICK_GAP_MARGIN: f32 = 2.0;
 /// 0.0242 and 0.0177 over 64, inside 0.02 for good only from row 87 and 180
 /// (#717). The owner decided on 2026-11-22 that the mixed rows are held as the
 /// extended round is, on legs that reach a uniform cell's rows; this test holds
-/// a mixed lane over the same window (ADR 0106, proposed): the mixed rounds,
+/// a mixed lane over the same window (ADR 0106): the mixed rounds,
 /// forced at most 0.0005, graph at most 0.0158, the essay prompt's extended
 /// lane at the mix 3+2 over 218 rows, which reads 0.0229 over its first 64.
 const EXTENDED_VS_BASE_LOG_PROB_NATS: f64 = logit_drift::MEAN_LOG_PROB_NATS;

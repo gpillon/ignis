@@ -1,7 +1,7 @@
 //! The OpenAI-compatible HTTP surface (server-01): routes, request /
 //! response schemas, handlers.
 //!
-//! Endpoints (`docs/archive/ignis-v1.md` §2; open unless `--server-api-key` is set,
+//! Endpoints (`records-2026-11-27:docs/archive/ignis-v1.md` §2; open unless `--server-api-key` is set,
 //! then each needs `Authorization: Bearer <key>` or answers `401`):
 //! - `GET /v1/models` — the loaded model, and whether it is serving or
 //!   being switched; `POST /v1/models/switch` replaces it (spec
@@ -15,6 +15,16 @@
 //! - `POST /v1/images/generations` and `POST /v1/images/edits` — OpenAI's
 //!   Images API on the image model (`crate::images::routes`, spec
 //!   image-model/05).
+//!
+//! A request's `model` is first the id this card serves it under (ADR 0064,
+//! ADR 0079; `model_on_this_card`): an id another catalog entry answers to
+//! here is rewritten to that entry's before anything else reads it, the lane
+//! tag kept, so the answer names the entry that served it; and a catalog
+//! entry the card cannot load, with no entry answering to it, is refused `409
+//! model_above_card_class` or `409 model_above_gpu_generation` (`422` on
+//! `/v1/decide`, as its other model refusals are) before anything is
+//! prepared, drained or torn down. The loaded model's own id is served as it
+//! is, whatever its class.
 //!
 //! Error shape: OpenAI's `{"error": {message, type, code}}` body with the
 //! matching status (400 bad request, 404 unknown model, 413 oversized
@@ -164,7 +174,7 @@ pub fn router(state: Arc<Server>) -> Router {
         .layer(middleware::from_fn_with_state(state.clone(), limit_request_body))
         .layer(axum::extract::DefaultBodyLimit::disable());
     // The Playground (GitHub #163): present unless `--server-ui false` withheld the
-    // assets -- served by default since ADR 0026's 2026-09-19 amendment.
+    // assets -- it is served by default (ADR 0026).
     if let Some(assets) = state.playground {
         router = router.merge(crate::playground::router(assets));
     }
@@ -184,7 +194,8 @@ pub fn router(state: Arc<Server>) -> Router {
     // `/v1/openapi.json`. Merged *after* the key layer above, so a browser
     // pointed at `/v1` on a keyed server reaches the page rather than a
     // bare 401 it has no way to answer. Always served: the reference is
-    // part of the `/v1` surface, not of the opt-in Playground.
+    // part of the `/v1` surface, not of the Playground, which
+    // `--server-ui false` withholds.
     router = router.merge(crate::openapi::router(document));
     // The liveness and readiness probes (GitHub #327), past every `/v1`
     // layer above: no key, no use counted, none of the gate's per-model
@@ -667,8 +678,8 @@ pub(crate) fn model_on_this_card(server: &Server, model: Option<String>) -> Resu
     }))
 }
 
-/// `409 model_above_card_class` or `409 model_above_gpu_generation` (ADR 0064
-/// §3, ADR 0079, [`crate::download::CardRefusal::code`]): the model a request
+/// `409 model_above_card_class` or `409 model_above_gpu_generation` (ADR 0064,
+/// ADR 0079, [`crate::download::CardRefusal::code`]): the model a request
 /// or a switch names is a catalog entry this card cannot load, by its class
 /// or its generation, and no entry that answers to it can either. Refused
 /// before anything is prepared, drained or torn down: the loaded model serves
@@ -741,7 +752,7 @@ async fn count_use(State(server): State<Arc<Server>>, req: Request, next: Next) 
     next.run(req).await.map(|body| axum::body::Body::new(crate::idle::Counted::new(body, in_use)))
 }
 
-/// The routes whose `POST` uses the model (ADR 0049 §2: what the serving
+/// The routes whose `POST` uses the model (ADR 0049, `crate::idle`: what the serving
 /// gate holds, apart from the routes that only report state or drive a
 /// switch): the completions, the decision and its alias, the counting
 /// routes, which read the model's tokenizer, and the image routes. The
@@ -3401,7 +3412,7 @@ struct ModelInfo {
     /// after any adaptation (#340). The active text model's only.
     #[serde(skip_serializing_if = "Option::is_none")]
     decode_lanes: Option<u32>,
-    /// Every adaptation the load took to fit its VRAM plan (ADR 0063 §3), in
+    /// Every adaptation the load took to fit its VRAM plan (ADR 0063), in
     /// order, as `ignis.runtime.vram_plan`'s `adapted` spells them; `""`
     /// when it took none. The active text model's only.
     #[serde(skip_serializing_if = "Option::is_none")]

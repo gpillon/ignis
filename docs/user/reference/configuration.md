@@ -292,7 +292,7 @@ The 27B's trellis prefill route (spec #503, GitHub #505): `fp16` (the fused pref
 | Models | Qwen3.8-27B |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-How the 27B holds its nine BF16 exception tensors on the device (GitHub #341, #682): `fp8`, converted at load to FP8 row-scale for the FP8 tensor cores, or `bf16`, as the artifact stores them. `auto`, the default, is `fp8` on a card of compute capability 12.0 (the RTX 50 and RTX PRO cards), which runs the block-scaled FP8 MMA, and `bf16` on any other card and when no card is read. A named `bf16` is kept on every card; a named `fp8` is refused below 12.0. FP8 holds 534.6 MB less, which the KV pool takes, and changes greedy text against a BF16 load (ADR 0103). The load's `ignis.runtime.exception_weights` line names the value it runs and where it came from. A trellis artifact holds no BF16 exception tensor, so the field changes nothing there; Flash-Next has none.
+How the 27B holds its nine BF16 exception tensors on the device (GitHub #341, #682): `fp8`, converted at load to FP8 row-scale for the FP8 tensor cores, or `bf16`, as the artifact stores them. `auto`, the default, is `fp8` on a card of compute capability 12.0 (the RTX 50 and RTX PRO cards), which runs the block-scaled FP8 MMA, and `bf16` on any other card and when no card is read. A named `bf16` is kept on every card; a named `fp8` is refused below 12.0. FP8 holds 534.6 MB less, which the KV pool takes, and changes greedy text against a BF16 load (ADR 0065). The load's `ignis.runtime.exception_weights` line names the value it runs and where it came from. A trellis artifact holds no BF16 exception tensor, so the field changes nothing there; Flash-Next has none.
 
 ### `model.prefill_chunk`
 
@@ -543,7 +543,7 @@ How many checks in a row must score a loop before the guard acts: a loop persist
 | Models | all |
 | `/v1/config` | shown by `GET`, patchable live |
 
-A rewind that would keep fewer characters of reasoning than this is only logged, and that run of loop scores is not acted on: a reasoning that opens in a loop, or in an enumeration scored as one, would otherwise be dropped whole. 0, always rewind.
+A rewind that would keep fewer characters of reasoning than this is only logged, and that run of loop scores, or that repeat, is not acted on: a reasoning that opens in a loop, or in an enumeration scored as one, would otherwise be dropped whole. 0, always rewind.
 
 ### `model.loop_guard_holdback`
 
@@ -614,6 +614,62 @@ The least of a request's `max_tokens` a continuation must have left after the cu
 | `/v1/config` | shown by `GET`, patchable live |
 
 How long a continuation the engine refuses as full waits for room, in seconds, before the loop is left as it is; 0 tries once. A WebSocket request's continuation waits in the socket's admission queue instead, as the socket's own requests do.
+
+### `model.loop_guard_repeat_min`
+
+| | |
+|---|---|
+| Flag | `--model-loop-guard-repeat-min` |
+| Env var | `IGNIS_MODEL_LOOP_GUARD_REPEAT_MIN` |
+| Kind | `chars` |
+| Default | `150` |
+| Rule | 1..=100000 |
+| Models | all |
+| `/v1/config` | shown by `GET`, patchable live |
+
+The loop guard's repeat signal: the least a copy of a block the reasoning repeats back to back must repeat verbatim, in characters of scored reasoning, its sentences that vary left out. A loop whose block is too long for `loop_guard_window` to hold two copies of it scores like prose; this signal sees it.
+
+### `model.loop_guard_repeat_max`
+
+| | |
+|---|---|
+| Flag | `--model-loop-guard-repeat-max` |
+| Env var | `IGNIS_MODEL_LOOP_GUARD_REPEAT_MAX` |
+| Kind | `chars` |
+| Default | `16000` |
+| Rule | 0..=1000000 |
+| Models | all |
+| `/v1/config` | shown by `GET`, patchable live |
+
+The longest copy the repeat signal looks for, in characters of scored reasoning. 0, no repeat signal.
+
+### `model.loop_guard_repeat_copies`
+
+| | |
+|---|---|
+| Flag | `--model-loop-guard-repeat-copies` |
+| Env var | `IGNIS_MODEL_LOOP_GUARD_REPEAT_COPIES` |
+| Kind | `copies` |
+| Default | `2` |
+| Rule | 2..=100 |
+| Models | all |
+| `/v1/config` | shown by `GET`, patchable live |
+
+The copies back to back, the last one complete, that make a repeat: the guard acts at the end of the last one, and a rewind keeps the first and cuts at the start of the second.
+
+### `model.loop_guard_repeat_varying`
+
+| | |
+|---|---|
+| Flag | `--model-loop-guard-repeat-varying` |
+| Env var | `IGNIS_MODEL_LOOP_GUARD_REPEAT_VARYING` |
+| Kind | `sentences` |
+| Default | `1` |
+| Rule | 0..=10 |
+| Models | all |
+| `/v1/config` | shown by `GET`, patchable live |
+
+The sentences a copy may have that the copy before it does not, and still count as a copy. 0, every copy verbatim.
 
 ### `model.loop_guard_nudge`
 
@@ -1008,7 +1064,7 @@ The speculative backend: `dflash2` (the 27B's drafter, every profile's but `rtx-
 | Per model | `--qwen38-spec-draft-tokens`, `--qwen38flashnext-spec-draft-tokens` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The draft window, the most drafts a lane verifies: 1..=15 with `dflash2`, required where no profile gives the 27B one (every built-in profile does, and `dflash2` named for both models takes the 27B's); past 7 the 27B's verify rounds take a base or an extended round shape. With `mtp` on the 27B 0..=7 (default 7, where 0 loads no speculation), on Flash-Next 1..=7 (default 2). Needs a backend.
+The draft window, the most drafts a lane verifies: 1..=15 with `dflash2`, required where no profile gives the 27B one (every built-in profile does, and `dflash2` named for both models takes the 27B's); past 7 the 27B's verify rounds take a base or an extended round shape. With `mtp` on the 27B 0..=7 (default 7, where 0 loads no speculation), on Flash-Next 1..=7 (default 2). Ignored with no backend and under `off`.
 
 ### `spec.draft_rows`
 
@@ -1052,7 +1108,7 @@ The decode lanes: the sequences a model decodes at once. On the 27B each lane re
 | Per model | `--qwen38-spec-draft-head`, `--qwen38flashnext-spec-draft-head` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The drafter's proposal head: `full` (the target's output head), `shortlist` (the artifact's Q4 head over the 131,072 most frequent tokens, ~357 MB more VRAM) or `auto` (`full` on every card class: the shortlist frees no VRAM and measured slower). Needs a backend; `mtp` has only `full`, on either model. Unset, `full`.
+The drafter's proposal head: `full` (the target's output head), `shortlist` (the artifact's Q4 head over the 131,072 most frequent tokens, ~357 MB more VRAM) or `auto` (`full` on every card class: the shortlist frees no VRAM and measured slower). DFlash2's alone: ignored with no backend, under `off` and beside `mtp`, whose one head is `full`, on either model. Unset, `full`.
 
 ### `spec.draft_rule`
 
@@ -1066,7 +1122,7 @@ The drafter's proposal head: `full` (the target's output head), `shortlist` (the
 | Models | Qwen3.8-27B |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-How the 27B's DFlash2 rounds draft and accept for a request that samples (ADR 0090): `fixed`, the fixed draft, the drafter's single best draft taken with the target's probability of it, or `sampled`, the sampled draft, a draft drawn from the drafter's own distribution and taken by the ratio of the two distributions. Both keep the text distributed as the model's sampler draws it; a seed's text differs between them. Greedy requests draft and accept the same way under either. The default is `sampled` (GitHub #578); `fixed`, the rule of earlier releases, stays for a comparison or a way back. Needs `dflash2`: the 27B's MTP head drafts the fixed draft only, and refuses `sampled` and the two settings below when they are named.
+How the 27B's DFlash2 rounds draft and accept for a request that samples (ADR 0090): `fixed`, the fixed draft, the drafter's single best draft taken with the target's probability of it, or `sampled`, the sampled draft, a draft drawn from the drafter's own distribution and taken by the ratio of the two distributions. Both keep the text distributed as the model's sampler draws it; a seed's text differs between them. Greedy requests draft and accept the same way under either. The default is `sampled` (GitHub #578); `fixed`, the rule of earlier releases, stays for a comparison or a way back. Read by `dflash2` alone: with no backend, under `off`, beside an MTP head (which drafts the fixed draft) and on Flash-Next, it and the two settings below are ignored.
 
 ### `spec.drafter_temperature_factor`
 
@@ -1136,7 +1192,7 @@ The shape rule's stay: the drafts an extended round must take for its lane to ke
 | Models | Qwen3.8-27B |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The shape policy, which turns the lanes' asks into a round's shape past 7 drafts: `aggregate` runs a round of 2 to 4 lanes extended when the drafts its asking lanes are expected to take past position 7 exceed what the wider round costs every lane in it, so a lane that does not ask pays for its neighbour when the round as a whole gains; `all` only when every lane asks, so no lane pays for another; `mixed` grants the extended shape lane by lane, at 2 to 7 lanes, the highest expected gain first, each when the drafts the lane is expected to take past position 7 exceed what its 8 more columns cost every lane, within 64 columns, so a round may mix both shapes (only at 15 drafts, on either artifact: any other load runs `aggregate`, as its load log says). A lane alone runs at the shape it asks under each. The `rtx5090` profile gives `mixed` to the NVFP4 artifact, measured on that card (a trellis artifact runs `aggregate` under it unless `mixed` is named); every other profile gives `aggregate`. A speed setting only.
+The shape policy, which turns the lanes' asks into a round's shape past 7 drafts: `aggregate` runs a round of 2 to 4 lanes extended when the drafts its asking lanes are expected to take past position 7 exceed what the wider round costs every lane in it, so a lane that does not ask pays for its neighbour when the round as a whole gains; `all` only when every lane asks, so no lane pays for another; `mixed` grants the extended shape lane by lane, at 2 to 7 lanes, the highest expected gain first, each when the drafts the lane is expected to take past position 7 exceed what its 8 more columns cost every lane, within 64 columns, so a round may mix both shapes (only at 15 drafts, on either artifact: any other load runs `aggregate`, as a WARN at load says). A lane alone runs at the shape it asks under each. The `rtx5090` profile gives `mixed` to the NVFP4 artifact, measured on that card (a trellis artifact runs `aggregate` under it, or under a profile of your own, unless `mixed` is named; `config generate` leaves it to the profile); every other profile gives `aggregate`. A speed setting only.
 
 ### `spec.shape_estimate_rounds`
 
@@ -1286,6 +1342,19 @@ The image jobs that may wait behind the one running, in order; one more is refus
 | `/v1/config` | shown by `GET`, patchable live |
 
 The most images one request may ask for (`n`), made one after another over the job's one condition prefix.
+
+### `image.png_compression`
+
+| | |
+|---|---|
+| Flag | `--image-png-compression` |
+| Env var | `IGNIS_IMAGE_PNG_COMPRESSION` |
+| Kind | `png-compression` |
+| Default | `fast` |
+| Models | all |
+| `/v1/config` | shown by `GET`, patchable live |
+
+Lossless PNG compression for generated images, connector previews and prompt enhancement's condition images: fast saves host CPU time, potentially writing larger PNGs; balanced restores the previous compression. Both preserve every RGBA pixel.
 
 ### `image.max_condition_images`
 

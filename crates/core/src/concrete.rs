@@ -1,7 +1,7 @@
 //! The concrete scheduler — `core-04` (N=8 decode lanes + batched
 //! prefill) + `core-05` (the full admission state machine, ADR 0004).
 //!
-//! The v1 scheduler (`docs/archive/ignis-v1.md` §2) driving the [`Compute`]
+//! The v1 scheduler (`records-2026-11-27:docs/archive/ignis-v1.md` §2) driving the [`Compute`]
 //! seam (production: the kernel leaf via FFI, tests: [`crate::mock::MockCompute`])
 //! in three phases per advance:
 //!
@@ -12,6 +12,9 @@
 //!    prompt no longer inserts a multi-second gap into every other lane's
 //!    token stream). While no lane is decode-ready the chunk is the wider
 //!    `solo_chunk_tokens` instead (GitHub #489), chosen anew every advance.
+//!    A lane is decode-ready from the end of its request's prefill until the
+//!    request ends, holding a lane or waiting for one; a suspended one is
+//!    not, and restored onto a lane it is again.
 //!    Several **queued** requests may still share that one
 //!    call — up to `max_prefill_batch` of them, `PrefillJob`s batched
 //!    together — but only while each finishes within its own single chunk;
@@ -44,6 +47,22 @@
 //!    entry's pages are charged to the pool once (the charge split), and the
 //!    admission machine runs against the pool minus the cache's pins
 //!    (consistent accounting — the cache never over-allocates).
+//!    **The decode share** (`decode_share`, GitHub #306) paces a prompt's
+//!    chunks: after a chunk that took `t`, the same prompt's next chunk
+//!    waits until the decoding lanes have had `t * s / (1 - s)` of wall
+//!    time. Nothing is held while no lane is decoding, after a prompt's last
+//!    chunk (the next one is a newcomer's, which is not made to wait for
+//!    lanes that already had their turn) or after a chunk at the solo width
+//!    (no lane was decoding while it ran). **Cancel is abort, not suspend**:
+//!    the in-flight chunk finishes, then the sequence is aborted and its KV
+//!    pages, GDN slot and conv taps are released. **The phase ends with a
+//!    hand-off** (GitHub #518, [`crate::scheduler::Scheduler::advance_with`]):
+//!    what it emitted (a prompt's chunks, a decision's answer, the prompt's
+//!    first token, which the prefill drew) reaches the engine before the lane
+//!    deal and the decode round, so a first token waits for the prefill
+//!    alone; the engine answers with the requests it ends on that token,
+//!    which end with `stop` before phase 2 and take no lane, and the first
+//!    round takes the token as its anchor without emitting it again.
 //! 2. **The admission state machine** (core-05) — lane assignment is
 //!    driven by the full fairness machinery (`admission.rs`, ported from
 //!    the reference stack per ADR 0004): *protection* (a blocked head
@@ -79,7 +98,8 @@
 //!    the fixed branch: an admission is the only trigger) moves only what
 //!    ranks below the requester ([`crate::admission::choose_page_shortage_victim`]),
 //!    and moved sequences come back in rank order, ahead of any newcomer
-//!    they outrank; a restore never moves anything.
+//!    they outrank; a restore never moves anything. The path across the
+//!    modules, KV-disk included, is `docs/design/kv-tiers-and-live-moves.md`.
 //!
 //! Lane capacity: the scheduler holds the load's decode lanes resident --
 //! at most [`N_DECODE_LANES`] (8); the 27B's 8 unless named and Flash-Next's
@@ -97,7 +117,9 @@
 //! A prefill that the backend keeps failing ends its request with
 //! [`FinishReason::Error`] after [`MAX_PREFILL_ATTEMPTS`] tries — at once
 //! when the failed job cannot build its sequence again
-//! ([`PrefillJob::builds_its_sequence`], GitHub #296).
+//! ([`PrefillJob::builds_its_sequence`], GitHub #296). Every request a failed
+//! prefill or decode round ends leaves one `ignis.request.engine_error` line
+//! (GitHub #598).
 //!
 //! **Request-lifecycle spans (GitHub #81, ADR 0012)** — the full hierarchy
 //! is documented once in `docs/design/tracing-spans.md`; this crate's own
@@ -224,7 +246,7 @@ pub struct SchedulerConfig {
     /// lane is decode-ready; [`SchedulerConfig::solo_chunk_tokens`] is the
     /// one while none is.
     pub serving_chunk_tokens: u32,
-    /// The **solo width** (GitHub #489, ADR 0018 as amended): the prefill
+    /// The **solo width** (GitHub #489, ADR 0018): the prefill
     /// chunk while no lane is decode-ready, so nobody waits for it. A lane is
     /// decode-ready from the end of its request's prefill until the request
     /// ends, holding a lane or waiting for one; a suspended one is not. The
@@ -245,8 +267,8 @@ pub struct SchedulerConfig {
     /// bench measures a cold engine and a correctness oracle prefills every
     /// prompt it is given.
     pub prompt_reuse: bool,
-    /// Whether the generation opener's page **rides the capture** (ADR 0029
-    /// as amended 2026-10-07 and 2026-11-05, and ADR 0100, GitHub #306, #508,
+    /// Whether the generation opener's page **rides the capture** (ADR 0029,
+    /// GitHub #306, #508,
     /// #649; the server decides it at load, by the model's family, the card's
     /// GPU generation and a measurement switch). On, a request that can
     /// capture a prompt checkpoint publishes nothing at its opener's page
@@ -305,7 +327,7 @@ pub struct SchedulerConfig {
 pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 /// The serving prefill chunk width's default, in tokens (ADR 0018): the
-/// measured 1,024-token chunk from the G2 gate run (`docs/archive/ROADMAP.md`).
+/// measured 1,024-token chunk from the G2 gate run (`records-2026-11-27:docs/archive/ROADMAP.md`).
 /// P3-01 is CPU-only (driven through the `Compute` seam with `MockCompute`),
 /// so this is the value CPU tests and this config's [`Default`] use; wiring
 /// a real `--features cuda` load's actual reserved width through
@@ -319,6 +341,22 @@ pub const DEFAULT_SERVING_CHUNK_TOKENS: u32 = 1024;
 /// spins the model thread. The attempt that reaches this ends the request
 /// with [`FinishReason::Error`].
 pub const MAX_PREFILL_ATTEMPTS: u32 = 3;
+
+/// What a prefill job claimed, as the line a failed request leaves names it
+/// (GitHub #598): a shared prefix, a prompt checkpoint and where it lives, or
+/// nothing.
+fn claim_named(job: &PrefillJob) -> String {
+    match (&job.checkpoint, &job.shared_prefix) {
+        (Some(claim), _) => format!(
+            "prompt checkpoint of request {}, {} tokens, from {}",
+            claim.publisher,
+            claim.tokens,
+            claim.source.as_str()
+        ),
+        (None, Some(claim)) => format!("shared prefix of request {}, {} tokens", claim.publisher, claim.tokens),
+        (None, None) => "none".into(),
+    }
+}
 
 /// The media identity of `input`'s prompt, for the content match key
 /// (GitHub #189, #193).
@@ -628,7 +666,7 @@ enum GiveUp {
     /// Retained state, and nothing else.
     RetainedState,
     /// Retained state, then the claims of the requests waiting below an
-    /// entry of this rank (ADR 0045 as amended 2026-10-31).
+    /// entry of this rank (ADR 0045).
     ClaimsBelow(Rank),
 }
 
@@ -972,8 +1010,8 @@ impl ConcreteScheduler {
                 .any(|r| r.state == RequestState::Running && r.remaining_work > 0)
     }
 
-    /// The prefill chunk width of this advance (GitHub #489, ADR 0018 as
-    /// amended): the solo width while no lane is decode-ready, the prefill
+    /// The prefill chunk width of this advance (GitHub #489, ADR
+    /// 0018): the solo width while no lane is decode-ready, the prefill
     /// chunk while one is. Decided once per advance, before the batch is
     /// built, so the cut and the jobs agree even when admission evicts a
     /// lane in between.
@@ -1206,8 +1244,8 @@ impl ConcreteScheduler {
     }
 
     /// The requests waiting for their admission that hold a device claim and
-    /// rank below `rank`, lowest-ranked first (GitHub #445, ADR 0045 as
-    /// amended 2026-10-31). Each holds a reference on the shared prefix it
+    /// rank below `rank`, lowest-ranked first (GitHub #445, ADR 0045).
+    /// Each holds a reference on the shared prefix it
     /// claimed, a sibling's or retained state's, and with it any device
     /// checkpoint it chose for its first chunk. A claim on KV-RAM or the disk
     /// holds nothing on the device, and one already on the device is live.
@@ -1241,9 +1279,19 @@ impl ConcreteScheduler {
     /// tail page of every device checkpoint no claimant at or above `rank` is
     /// about to be built from.
     fn pages_given_up_for(&self, rank: Rank) -> u32 {
+        self.pages_given_up_beside(rank, &[])
+    }
+
+    /// [`Self::pages_given_up_for`] with the live sequences `moved` off the
+    /// device too (GitHub #764): each lets go of the link it stands on, and a
+    /// link they all leave to retained state and the claims below `rank` goes
+    /// with them. Their own reservations are not counted here.
+    fn pages_given_up_beside(&self, rank: Rank, moved: &[&Request]) -> u32 {
         let claims = self.waiting_claims_below(rank);
         let tails = self.tail_pages_that_go(&self.claimed_device_checkpoints_but(&claims));
-        let links = self.prefix.links_let_go(|p| self.holders_let_go(p, &claims));
+        let links = self.prefix.links_let_go(|p| {
+            self.holders_let_go(p, &claims) + moved.iter().filter(|r| r.prefix_entry == Some(p)).count() as u32
+        });
         tails + links.into_iter().map(|p| self.prefix.pages_of(p)).sum::<u32>()
     }
 
@@ -1420,6 +1468,13 @@ impl ConcreteScheduler {
     /// the discard: the entry is already out of the pool, so nothing new can
     /// choose it, and its bytes go when that restore lands or is abandoned
     /// ([`Self::release_kv_ram_claim`]).
+    ///
+    /// A device image a waiting request has chosen does not: that request
+    /// gives its claim up first ([`Self::release_waiting_claim`]) and looks
+    /// again when it next comes up (GitHub #598). Its first chunk would have
+    /// been built from the image, and the backend no longer holds it. A
+    /// sibling's capture superseding the entry its twin waits on is how that
+    /// happens (GitHub #187); the other paths never choose a claimed image.
     fn discard_checkpoint(&mut self, entry: CheckpointEntry, events: &mut Vec<SchedEvent>) {
         events.push(SchedEvent::RetainedState {
             operation: RetainedStateOperation::Discard,
@@ -1428,6 +1483,17 @@ impl ConcreteScheduler {
         });
         match entry.tier {
             ReuseSource::Device => {
+                let waiting: Vec<usize> = (0..self.requests.len())
+                    .filter(|&i| {
+                        let r = &self.requests[i];
+                        r.waits_to_enter()
+                            && r.reuse_source == Some(ReuseSource::Device)
+                            && r.checkpoint_entry == Some(entry.id)
+                    })
+                    .collect();
+                for idx in waiting {
+                    self.release_waiting_claim(idx);
+                }
                 self.release_checkpoint_handle(entry.publisher);
                 self.release_prefix_claim(Some(entry.prefix));
             }
@@ -1867,7 +1933,7 @@ impl ConcreteScheduler {
     }
 
     /// Record the **pages-only link** request `idx`'s capture at `opener`
-    /// handed over, if it handed one over (ADR 0029 as amended 2026-10-07,
+    /// handed over, if it handed one over (ADR 0029,
     /// GitHub #306), and answer whether the checkpoint has something to stand
     /// on.
     ///
@@ -2012,12 +2078,14 @@ impl ConcreteScheduler {
     }
 
     /// Take retained pages back until `idx` can materialize, or until nothing
-    /// is retained (GitHub #186, ADR 0029/0023 as amended).
+    /// is retained (GitHub #186, ADRs 0029 and 0023).
     ///
     /// This is the **first victim** rule, and it runs *before* the eviction
     /// machinery is asked for anything: a bet is given up before any certain
     /// work is disturbed, so a retained entry can never cause a live request
     /// to be refused, evicted or made to wait. Returns whether `idx` fits now.
+    /// The admission asks [`Self::room_can_be_made`] first (GitHub #764): an
+    /// entry that would wait anyway gives nothing up.
     fn reclaim_retained(&mut self, idx: usize, events: &mut Vec<SchedEvent>) -> bool {
         self.reclaim_retained_until(|s| s.fits_for_materialization(&s.requests[idx]), GiveUp::RetainedState, events)
     }
@@ -2025,7 +2093,7 @@ impl ConcreteScheduler {
     /// [`Self::reclaim_retained`] until `fits` holds (GitHub #190: a prefix
     /// coming back from KV-RAM needs pages without being a request).
     ///
-    /// GitHub #445 (ADR 0045 as amended 2026-10-31): with
+    /// GitHub #445 (ADR 0045): with
     /// [`GiveUp::ClaimsBelow`] an entry's rank, and once retained state alone
     /// has given up all it can, the waiting claims below it go, lowest-ranked
     /// first: a bet its request has not cashed yet is still a bet. The caller
@@ -3435,7 +3503,7 @@ impl ConcreteScheduler {
     /// takes: a restore never comes here, and neither does the head's lane
     /// deal ([`Self::try_evict_for_head`]), which keeps its own order.
     ///
-    /// GitHub #444 (ADR 0045 as amended 2026-10-31): a victim frees its own
+    /// GitHub #444 (ADR 0045): a victim frees its own
     /// reservation and the pages of its prefix chain that only retained state
     /// holds beside it ([`PrefixCache::pages_a_holder_frees`]): those it
     /// published or lent, and those it claimed from a finished request. The
@@ -3446,7 +3514,7 @@ impl ConcreteScheduler {
     /// followed by that pass at once, so the need is met in the advance that
     /// moved.
     ///
-    /// GitHub #445 (ADR 0045 as amended 2026-10-31): the claims of the
+    /// GitHub #445 (ADR 0045): the claims of the
     /// requests waiting below the requester go before anything moves, after
     /// retained state, once the two make the whole room. Nothing moves for
     /// room a bet holds.
@@ -3518,6 +3586,42 @@ impl ConcreteScheduler {
             // state now, given up first as ever (ADR 0029).
             self.reclaim_retained_until(need_fits, GiveUp::RetainedState, events);
         }
+    }
+
+    /// Whether the room for `needed`, `requester`'s admission, can be made in
+    /// this advance (GitHub #764, ADR 0045), read before anything is given
+    /// up: everything that comes back once retained state, the claims waiting
+    /// below the requester and, while no move is under way, every live
+    /// sequence [`Self::make_room`] may move have all gone. Every way the
+    /// requester enters in this advance needs that room: the first-victim pass
+    /// alone, the claims below beside it, or a first move, which `make_room`
+    /// makes only when the victims it sees then would cover the need. So when
+    /// it falls short the requester could not enter in this advance, and
+    /// giving retained state up would buy nothing, every advance it waits. It
+    /// is a bound, not `make_room`'s own count: where it holds
+    /// and `make_room` still refuses (a link only a set of victims frees
+    /// together, a move that cannot start), retained state goes as before.
+    fn room_can_be_made(&self, requester: usize, needed: &AdmissionResources) -> bool {
+        let rank = Self::rank_of(&self.requests[requester]);
+        // Spec vram-budget/03: one move at a time.
+        let victims: Vec<&Request> = if self.moving_out() {
+            Vec::new()
+        } else {
+            page_shortage_victims(rank, &self.page_shortage_candidates(requester))
+                .into_iter()
+                .filter_map(|id| self.requests.iter().find(|r| r.id == id))
+                .collect()
+        };
+        let freed = AdmissionResources {
+            kv_pages: self.pages_given_up_beside(rank, &victims)
+                + victims.iter().map(|r| r.resources.kv_pages).sum::<u32>(),
+            resident_slots: victims.len() as u32,
+            ..AdmissionResources::default()
+        };
+        self.charged()
+            .add(needed)
+            .sub(&freed)
+            .is_none_or(|after| after.fits(&self.capacity))
     }
 
     /// What is charged now, against [`Self::capacity`]: the lanes dealt, the
@@ -3658,7 +3762,7 @@ impl ConcreteScheduler {
     /// pages count as reclaimable: they are given up when that is what makes
     /// the room, and not otherwise. Nothing live moves.
     ///
-    /// GitHub #445 (ADR 0045 as amended 2026-10-31): so do the claims of the
+    /// GitHub #445 (ADR 0045): so do the claims of the
     /// requests waiting below the sequence, `rank`, after retained state.
     fn make_entry_room(&mut self, pages: u32, above: EntryRoom, rank: Rank, events: &mut Vec<SchedEvent>) -> bool {
         if self.resident_slots_used + above.slots + 1 > self.capacity.resident_slots {
@@ -4668,7 +4772,7 @@ impl Scheduler for ConcreteScheduler {
         // (`Request::publish_point` walks both in prompt order). This stays
         // the opener's page floor, and the block joins it there.
         request.publish_tokens = publish_tokens;
-        // ADR 0029 as amended 2026-10-07 (GitHub #306): where the opener's
+        // ADR 0029 (GitHub #306): where the opener's
         // page rides the capture, a request that can capture publishes nothing
         // at its floor -- that prefix's image would serve only a prompt parting
         // from this one in the last page before its opener, and the cut it
@@ -5036,13 +5140,14 @@ impl Scheduler for ConcreteScheduler {
                     if self.outranked_by_a_moved_sequence(i) {
                         break;
                     }
-                    // GitHub #186 (ADR 0023 as amended by 0029): retained
+                    // GitHub #186 (ADR 0023): retained
                     // state is the first victim, so it goes back *before*
                     // anything else is considered. A live request never waits
-                    // for a bet and is never refused because of one.
-                    if !self.fits_for_materialization(&self.requests[i]) {
-                        self.reclaim_retained(i, &mut events);
-                    }
+                    // for a bet and is never refused because of one. GitHub
+                    // #764 (ADR 0045): but only once free room, retained
+                    // state, the claims waiting below `i` and the moves it may
+                    // make could cover its need together; otherwise nothing is
+                    // given up.
                     if !self.fits_for_materialization(&self.requests[i]) {
                         let needed = AdmissionResources {
                             lanes: 0,
@@ -5050,7 +5155,13 @@ impl Scheduler for ConcreteScheduler {
                             backend_pages: 0,
                             resident_slots: 1,
                         };
-                        if !self.make_room(i, &needed, &mut events) {
+                        if !self.room_can_be_made(i, &needed) {
+                            break;
+                        }
+                        self.reclaim_retained(i, &mut events);
+                        if !self.fits_for_materialization(&self.requests[i])
+                            && !self.make_room(i, &needed, &mut events)
+                        {
                             // No room, and none could be made: stop the
                             // batch here — `i` (and anything sorted after
                             // it) waits for a later tick.
@@ -5446,6 +5557,7 @@ impl Scheduler for ConcreteScheduler {
                         self.materialize(i);
                         let r = &mut self.requests[i];
                         r.prefill_failures = 0;
+                        r.prefill_first_error = None;
                         if r.state == RequestState::Admitted {
                             r.advance(RequestState::Prefilling);
                         }
@@ -5721,6 +5833,13 @@ impl Scheduler for ConcreteScheduler {
                                 // that the backend did not report would
                                 // leave with the first round unchecked.
                                 None if self.requests[i].input.checks_prefill_draw() => {
+                                    // GitHub #598: said, as a round's is.
+                                    // hotpath-lint-allow: failure-only path (a backend that did not report a draw it was asked for), reviewed exception (GitHub #598).
+                                    tracing::error!(
+                                        name: "ignis.structured.no_pending_token",
+                                        request_id,
+                                        "a prefill left a structured answer's draw unreported, so it cannot be checked"
+                                    );
                                     first_tokens.push((i, DecodeOutcome::finished(FinishReason::Error)));
                                 }
                                 None => {}
@@ -5748,7 +5867,9 @@ impl Scheduler for ConcreteScheduler {
                     // (`Self::materialize`, above).
                     for &i in &batch {
                         self.unmaterialize(i);
-                        self.requests[i].prefill_failures += 1;
+                        let r = &mut self.requests[i];
+                        r.prefill_failures += 1;
+                        r.prefill_first_error.get_or_insert_with(|| e.clone());
                     }
                     // GitHub #215: the backend unwound the batch's publishes
                     // and took no capture, so every slot this batch was given
@@ -5779,10 +5900,31 @@ impl Scheduler for ConcreteScheduler {
                     // ([`PrefillJob::builds_its_sequence`]): every retry
                     // would be refused, and hide the fault that actually
                     // happened behind that refusal.
+                    //
+                    // GitHub #598: each request ended here leaves one line,
+                    // since its client is sent to the server log. It names
+                    // the batch, because the failed job may be another's.
+                    let failed_batch =
+                        batch.iter().map(|&i| self.requests[i].id.to_string()).collect::<Vec<_>>().join(",");
                     for (n, &i) in batch.iter().enumerate() {
                         if !jobs[n].builds_its_sequence()
                             || self.requests[i].prefill_failures >= MAX_PREFILL_ATTEMPTS
                         {
+                            let r = &self.requests[i];
+                            let first = r.prefill_first_error.as_ref().filter(|first| **first != e);
+                            // hotpath-lint-allow: failure-only path (a request whose prefill failed ends here), reviewed exception (GitHub #598).
+                            tracing::error!(
+                                name: "ignis.request.engine_error",
+                                request_id = r.id,
+                                stage = "prefill",
+                                error = %e,
+                                first_error = first.map(tracing::field::display),
+                                attempts = r.prefill_failures,
+                                start_position = jobs[n].start_position,
+                                claim = %claim_named(&jobs[n]),
+                                batch = %failed_batch,
+                                "the engine ended a request: its prefill failed"
+                            );
                             self.mark_done(i, &mut events, FinishReason::Error);
                         }
                     }
@@ -6075,11 +6217,16 @@ impl Scheduler for ConcreteScheduler {
                     // request in this leaf batch still holds a live lane,
                     // so retrying it on the next tick would spin the model
                     // thread and keep that lane unavailable forever.
+                    // GitHub #598: one line for each, as for a prefill.
                     for &i in &to_decode {
-                        tracing::debug!(
+                        // hotpath-lint-allow: failure-only path (a decode round that failed ends its requests), reviewed exception (GitHub #598).
+                        tracing::error!(
+                            name: "ignis.request.engine_error",
                             request_id = self.requests[i].id,
+                            stage = "decode",
                             error = %e,
-                            "ignis.decode.error"
+                            lanes = to_decode.len(),
+                            "the engine ended a request: its decode round failed"
                         );
                         self.mark_done(i, &mut events, FinishReason::Error);
                     }

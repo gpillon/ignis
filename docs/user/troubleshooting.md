@@ -424,9 +424,26 @@ runs `aggregate`, and its load log's `speculation` says
 gives two lanes the 1+1 mix
 ([Built-in profiles](concepts/profiles.md#rtx-16gb)). The `rtx5090`
 profile's own `mixed` gives no WARN: a load of it that holds no mix (one or
-two lanes named, lanes its adaptation lowered, a window of 8 to 14 named,
-a trellis artifact) runs `aggregate`, and its load log says
-`shape_policy=aggregate shape_policy_profile=mixed`.
+two lanes named, lanes its adaptation lowered, a trellis artifact) runs
+`aggregate`, and its load log says
+`shape_policy=aggregate shape_policy_profile=mixed`. A window other than 15
+is the next WARN's.
+
+### WARN `ignis.runtime.mixed_rounds_need_15_drafts`
+
+"the shape policy mixed runs mixed rounds at 15 drafts only, so this load of
+N drafts runs aggregate", with the load's `draft_tokens` and
+`shape_policy_source`, where `mixed` came from: `profile` for the `rtx5090`
+profile's (or a profile of your own under `profiles:`), `flag`, `env`, `file`
+or `patch` for yours. From 0.11.2, a load whose policy is `mixed` at a DFlash2
+window other than 15, the one mixed rounds run at, says so: under `rtx5090`
+with `--spec-draft-tokens 10` named, or with `--spec-shape-policy mixed` beside
+a window of 1 to 14 (at 7 or fewer the load holds one round shape, and the
+policy changes nothing else). The load serves as `aggregate` serves, and its load log's
+`speculation` says `shape_policy=aggregate` (`shape_policy_given=mixed`
+beside it where the policy was yours). Name 15 drafts for mixed rounds, or
+`--spec-shape-policy aggregate` to say what runs. A profile's `mixed` on a
+trellis artifact, which runs `aggregate` there, gives no WARN.
 
 ### `--spec-backend mtp` refuses the start
 
@@ -438,8 +455,12 @@ qwen3.8-flash-next` fetches both
 
 ### `` `--spec-drafter-top-p …`: the drafter top-p is DFlash2's, and the 27B's MTP head … drafts the fixed draft only ``
 
-On the 27B's MTP load the settings only DFlash2 reads are refused where you
-named them: `--spec-draft-rule sampled`, `--spec-drafter-temperature-factor`,
+0.11.1 only: from 0.11.2 these settings are ignored on an MTP load, as under
+`off` and with no backend, and neither this refusal nor `… has nothing to
+configure under --spec-backend off` or `… requires --spec-backend` is given
+([where a draft setting counts](concepts/speculative-decoding.md#where-a-draft-setting-counts)).
+In 0.11.1, on the 27B's MTP load the settings only DFlash2 reads are refused
+where you named them: `--spec-draft-rule sampled`, `--spec-drafter-temperature-factor`,
 `--spec-drafter-top-p` and the shape rule's
 `--spec-shape-enter-accepted` and `--spec-shape-stay-accepted` and the shape
 policy's `--spec-shape-policy`, `--spec-shape-estimate-rounds` and
@@ -798,6 +819,32 @@ tokenizers read; an artifact packed from another checkpoint may not. Load one
 from the [catalog](reference/models.md), or send no `response_format`
 ([Structured output](api/structured-output.md)).
 
+### ERROR `ignis.request.engine_error`
+
+From 0.11.2, a request the engine ends because a step it ran on the card failed
+leaves this line; 0.11.1 logged nothing for a failed prefill, and a failed
+decode round only at debug. The client gets `500 engine_error` ("the engine
+could not run the request; see the server log"), an `error` chunk on a stream,
+or `response.failed` on `/v1/responses`; the other requests are served on. The
+line names the request (`request_id`), the step (`stage`: `prefill` or
+`decode`) and the kernel leaf's error (`error`, `kernel error (rc = …)`).
+
+- **`prefill`**: a failed prompt chunk runs at most three times in a row, once
+  only if its request was already partway through its prompt. `attempts` says
+  how many ran, and `first_error` gives the first error where it differs
+  from the last. `start_position` is where the chunk started. `claim` is what
+  the chunk was built from: `none`, `shared prefix of request …, … tokens`, or
+  `prompt checkpoint of request …, … tokens, from device` (`kv_ram`, `disk`).
+  `batch` lists the requests whose chunks ran in the same call, since the
+  leaf's error does not say whose chunk failed.
+- **`decode`**: a failed round ends every request on it, each with its own line;
+  `lanes` is the number of lanes in the round.
+
+Neither is the client's fault: send the request again, and report the line with
+the server's version. Up to 0.11.1, a request sent at the same instant as an
+identical one, while the engine was busy, could end this way with no line in
+the log; from 0.11.2 both are answered.
+
 ### ERROR `ignis.structured.repair_failed` or `ignis.structured.no_pending_token`
 
 A request held to a grammar ended with an engine error: the engine could not
@@ -805,7 +852,8 @@ sample a missed position again (`repair_failed`, whose `error` says why: the
 scores the token was sampled from were already written over, the kernel
 leaf refused, or the grammar permitted no token there, "the mask permits no
 token", which a tokenizer that cannot write the call's tags would reach), or a round did not report the token it sampled for a request
-it was asked to check (`no_pending_token`). The client gets `500 engine_error`
+it was asked to check (`no_pending_token`; from 0.11.2 a prefill that did not
+report it logs the same line, where 0.11.1 logged nothing). The client gets `500 engine_error`
 ("the engine could not run the request; see the server log"), an `error`
 chunk on a stream, or `response.failed` on `/v1/responses`; the other requests
 are served on. Neither is a client's fault: send the request again, and report
@@ -838,7 +886,10 @@ error either way. The log line `ignis.request.cancelled` says `cause: timeout`
 
 That is the loop guard: it saw the model repeating itself in its reasoning,
 took the repeated text back and nudged the model on. It is working as
-designed, and `usage` reports the tokens as `rewound_tokens`. To only log
+designed, and `usage` reports the tokens as `rewound_tokens`. From 0.11.2 the
+log line `ignis.loop_guard.rewound` says which signal saw it: `signal:
+compression`, with its `ratio`, or `signal: repeat`, a block written twice back
+to back, with its `period_chars` and `copies`. To only log
 loops, set `--model-loop-guard log`; `off` turns the guard off
 ([Prompting](configuration/prompting.md)).
 

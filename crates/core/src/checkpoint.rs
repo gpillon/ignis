@@ -1,5 +1,5 @@
 //! Prompt checkpoints — the device tier of cross-request state reuse
-//! (GitHub #186, ADR 0029; spec `docs/specs/kv-reuse/01-cross-request-reuse.md`
+//! (GitHub #186, ADR 0029; spec of GitHub #183,
 //! §"Prompt checkpoint on the device").
 //!
 //! A **prompt checkpoint** is the whole-sequence state of a request at its
@@ -30,7 +30,7 @@
 //!   request needing the pages ([`CheckpointPool::discard_victim`]), or
 //!   another publish or capture needing a slot: retained state is the first
 //!   victim on the device, always, and it never delays or refuses an
-//!   admission (ADR 0023 as amended by ADR 0029).
+//!   admission (ADR 0023).
 //! - **Entries are addressed by content, never by session.** The match is the
 //!   longest retained entry whose [`MatchKey`] — a hash chain over the token
 //!   ids, with each media item's identity mixed in (GitHub #189,
@@ -282,8 +282,8 @@ pub struct ResidencyTier {
 /// The ordered list of [`ResidencyTier`]s this load retains state across:
 /// device first, then whatever is below it.
 ///
-/// **Why a list and not a branch.** Tier 2 (KV-disk) is prepared, not built
-/// (ADR 0029). The thing it would otherwise force a rewrite of is every place
+/// **Why a list and not a branch.** Tier 2 (KV-disk) came after the first
+/// two (ADR 0029, ADR 0045). The thing it would otherwise force a rewrite of is every place
 /// that says "device, or else KV-RAM": a third place turns each of those into
 /// a three-way branch, and the branches drift. Written over a list, adding a
 /// tier is adding an entry — the selection below and the demotion order are
@@ -1020,7 +1020,7 @@ impl CheckpointPool {
     /// release its image and its shared-prefix claim. `None` when the pool is
     /// empty.
     ///
-    /// This is the **first victim** path (ADR 0023 as amended): a live request
+    /// This is the **first victim** path (ADR 0023): a live request
     /// that cannot materialize takes retained pages back before admission
     /// considers evicting anybody. Until #190, released means discarded —
     /// where it goes instead is [`TierList::below`]'s answer.

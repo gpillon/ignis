@@ -23,6 +23,12 @@ repo's `idea` and `quick` markers. See `docs/agents/triage-labels.md`.
 
 Single-context: root `GLOSSARY.md` and `docs/adr/`. See `docs/agents/domain.md`.
 
+### Differences from the skills
+
+Running the skills' setup again, checking the repo against a skill, or adding
+a difference: the list of where the repo differs on purpose. See
+`docs/agents/skill-differences.md`.
+
 ## Repo conventions
 
 ### Scratch
@@ -43,7 +49,7 @@ experiment: the index `docs/findings/README.md`, and `docs/agents/findings.md`.
 
 ### ADRs
 
-Recording, amending, numbering or citing a decision: the index
+Recording, changing, numbering or citing a decision: the index
 `docs/adr/README.md`, and `docs/agents/domain.md`.
 
 ### Testing

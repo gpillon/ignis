@@ -3,7 +3,7 @@
 //! This is the **stable public contract** between the engine (`ignis-core`)
 //! and its consumers (the server crate, tests, the kernel leaf). The types
 //! here are deliberately small and `Send + Sync` friendly. See
-//! `docs/archive/ignis-v1.md` §2 and `GLOSSARY.md` for the domain vocabulary.
+//! `records-2026-11-27:docs/archive/ignis-v1.md` §2 and `GLOSSARY.md` for the domain vocabulary.
 
 /// Opaque id for a request admitted by the scheduler.
 pub type RequestId = u64;
@@ -127,7 +127,7 @@ pub struct RequestInput {
     /// tokenizer disagrees about.
     pub system_block_tokens: Option<u32>,
     /// The **reuse boundaries** this request carries beside the system block
-    /// (GitHub #270, ADR 0029 as amended): more prompt positions where its
+    /// (GitHub #270, ADR 0029): more prompt positions where its
     /// prefill is cut and the shared prefix ending there is published, each
     /// with how long it is kept.
     ///
@@ -837,7 +837,7 @@ pub enum SchedEvent {
         /// The **attention readout** a head-point decision finished with
         /// (GitHub #260, ADR 0038): one pre-softmax score per key of the span
         /// it named, in order, and one key index per head of its head set
-        /// when it named one (GitHub #263, ADR 0039) — `None` for every other
+        /// when it named one (GitHub #263, ADR 0038) — `None` for every other
         /// request, and for a head point whose leaf could not read the keys,
         /// which then finishes with [`FinishReason::Error`].
         attention: Option<crate::pointing::AttentionScores>,

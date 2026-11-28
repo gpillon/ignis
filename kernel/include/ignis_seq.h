@@ -183,8 +183,9 @@ struct ignis_seq_pool_spec {
    * the last of `kv_num_layers`, and every slot owns the continuation
    * hidden (one BF16 vector of the model's hidden width), zeroed at
    * ignis_seq_alloc; under hq-e8-2b the head's layer keeps ring words of its
-   * own. Such a pool takes no snapshot, restore, retained slot, prefix or
-   * checkpoint yet. Flash-Next's MTP pool names no backend (0): its head's
+   * own. Snapshot, restore, a retained slot, a prefix and a checkpoint carry
+   * that state (GitHub #622, the section table,
+   * ignis_seq_sections.h). Flash-Next's MTP pool names no backend (0): its head's
    * layer is one more of `kv_num_layers` and nothing else. Must match the
    * speculative backend of the model the pool's sequences are stepped with. */
   int32_t speculative_backend;
@@ -542,7 +543,7 @@ int32_t ignis_seq_restore(struct ignis_seq_pool *pool, struct ignis_seq *seq, co
  *
  * These four are entry points rather than fields on an options struct, which
  * ADR 0016 would otherwise ask for. The carve-out and its reasoning are
- * recorded in ADR 0024 ("Lifetime calls are entry points"), not here.
+ * recorded in ADR 0024, not here.
  */
 
 struct ignis_seq_prefix_stats {
@@ -707,8 +708,8 @@ struct ignis_seq_checkpoint_stats {
  * checkpoint to stand on -- that is what puts the opener inside a page `seq`
  * alone writes. Those `seq` holds as its own (it stands on no prefix, or on
  * one stopping short of the opener's page) this call lends to a **pages-only
- * link** chained over what `seq` stands on (GitHub #306, ADR 0029 as amended
- * 2026-10-07): no image, no handle, held by `seq` and by the checkpoint. The
+ * link** chained over what `seq` stands on (GitHub #306, ADR 0029):
+ * no image, no handle, held by `seq` and by the checkpoint. The
  * pages stay in `seq`'s allocation and block-table row; the link takes them
  * when `seq` is released. A sequence lends once: a second capture at the same
  * opener stands on the link. A caller that published an imaged prefix at

@@ -13,9 +13,8 @@
 #   Makefile             the platform-neutral target graph (this file)
 #   mk/config.mk         the knobs and their defaults (CUDA, PROFILE, UI, ...)
 #   mk/os/<os>.mk        the per-OS hooks: target triple, kernel build, GPU
-#                        checks, background server control. Windows is
-#                        implemented; Linux is scaffolded and every hook it
-#                        cannot run yet fails with a "not implemented" message.
+#                        checks, background server control. Windows and
+#                        Linux implement every hook.
 #   mk/windows/*.ps1     the PowerShell helpers behind the Windows hooks
 #   local.mk             untracked per-machine overrides (see local.mk.example)
 #
@@ -229,7 +228,7 @@ config: ## Print the resolved knobs and paths
 	@echo "EXPOSE          $(or $(EXPOSE),(none: reachable at BIND only))"
 	@echo "MAX_TOKENS      default=$(or $(DEFAULT_MAX_TOKENS),(server default: 38912)) (a request that sends no max_tokens; 0 = up to the context)"
 	@echo "IDLE_UNLOAD     $(or $(IDLE_UNLOAD),(server default: 300)) (seconds unused before the model is unloaded; 0 = never)"
-	@echo "LOOP_GUARD      $(or $(LOOP_GUARD),(server default: rewind)) (rewind, log or off; a bench or a gate passes off)"
+	@echo "LOOP_GUARD      $(or $(LOOP_GUARD),(server default: rewind)) (rewind, log or off; a bench or a gate passes off, except the gate's loop-rate leg)"
 	@echo "MESSAGES        system=$(or $(SYSTEM_MESSAGE_POLICY),(server default: merge)) developer=$(or $(DEVELOPER_MESSAGE_POLICY),(server default: inplace))"
 	@echo "ARGS            $(ARGS)"
 	@echo "GPU_CHECK       $(GPU_CHECK)  (threshold $(GPU_THRESHOLD_MIB) MiB; a GPU test or gpu-run waits up to GPU_LOCK_WAIT=$(GPU_LOCK_WAIT)s for the GPU lock)"
@@ -521,23 +520,32 @@ docs-reference: ## Regenerate docs/user/reference/ from the code: fields, profil
 	IGNIS_BLESS_USER_DOCS=1 $(CARGO) test -p ignis-server --test user_docs_reference $(CARGO_TARGET)
 
 # The ADR and findings indexes, docs/adr/README.md and docs/findings/README.md,
-# are generated from each file's frontmatter and never edited by hand
-# (ADR 0081). The scripts are the standard library alone; the records workflow
-# runs records-check on every push that touches either folder. The ADR check
-# also refuses a change to an earlier ADR's text since the merge base with
-# origin/main (--since auto): a typo fix says [typo ADR-NNNN] in its commit,
-# an edit in place the owner decided [edit ADR-NNNN].
+# are generated from each file's frontmatter and never edited by hand. The
+# scripts are the standard library alone; the records workflow
+# runs records-check on every push. The ADR check
+# also compares the ADRs with the merge base with origin/main (--since auto):
+# an ADR rewritten in place passes (ADR 0081), and one that was accepted there
+# and is proposed now is refused. It reads every live file too, for a citation
+# of an ADR that has no file, and holds the list of removed ADRs,
+# docs/adr/REMOVED.md, to the folder.
 .PHONY: records
 records: ## Regenerate the ADR and findings indexes from each file's frontmatter
 	$(PYTHON) mk/adr-index.py --write
 	$(PYTHON) mk/findings-index.py --write
 
 .PHONY: records-check
-records-check: ## The indexes' selftests, then their check: frontmatter, links both ways, index in sync, no earlier ADR's text changed
+records-check: ## The indexes' selftests, then their check: frontmatter, links both ways, index in sync, no accepted ADR proposed again, no citation of an ADR that is gone
 	$(PYTHON) mk/adr-index.py --selftest
 	$(PYTHON) mk/findings-index.py --selftest
 	$(PYTHON) mk/adr-index.py --check --since auto
 	$(PYTHON) mk/findings-index.py --check
+
+# An ADR's length limit is soft: records-check prints a note for an ADR over it
+# that the change added or rewrote, and passes. This lists every ADR over it,
+# touched or not, and writes nothing.
+.PHONY: records-long
+records-long: ## List every ADR over the length limit with its length, the longest first
+	@$(PYTHON) mk/adr-index.py --long
 
 $(DOCS_DEPS): docs/site/package.json docs/site/package-lock.json
 	$(NPM) --prefix docs/site ci

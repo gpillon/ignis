@@ -5,7 +5,7 @@
 //! on the *same* long prompt, and their teacher-forced next-token
 //! predictions must agree at the same >= 95% floor and with the same
 //! scoring `crates/server/tests/oracle_teacher_forced_gpu.rs` uses for the
-//! G1 canary (ADR 0014) -- only here the "oracle" is the per-token route
+//! G1 canary (ADR 0082) -- only here the "oracle" is the per-token route
 //! itself. Agreement proves the chunk loop, the state carry across chunk
 //! boundaries, and (once P2-03/P2-04 turn on the multi-token kernel routes)
 //! those routes did not change the function being computed.
@@ -30,7 +30,7 @@ use ignis_core::step::{prefill_program_with_route, PrefillRoute};
 use ignis_bench::oracle::{G1_AGREEMENT_FLOOR, meets_g1_floor, score_teacher_forced};
 
 const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
-/// The spec's own example (`docs/specs/runtime/02-real-prefill.md`):
+/// The spec's own example (GitHub #63):
 /// "An 8K prompt warms its sequence in eight [1,024-token] traversals."
 const SPAN_TOKENS: usize = 8192;
 const PREFILL_CHUNK: u32 = 1024;

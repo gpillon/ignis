@@ -218,6 +218,14 @@ count_kind!(
     /// A count of checks in a row.
     Checks: u32, "checks", "check count"
 );
+count_kind!(
+    /// A count of copies back to back.
+    Copies: u32, "copies", "copy count"
+);
+count_kind!(
+    /// A count of sentences.
+    Sentences: u32, "sentences", "sentence count"
+);
 
 count_kind!(
     /// A count of milliseconds.
@@ -772,6 +780,31 @@ impl FieldKind for DeveloperPolicy {
 
     fn render(value: &DeveloperMessagePolicy) -> Value {
         Value::String(value.as_str().to_owned())
+    }
+}
+
+/// The lossless compression of image PNGs.
+pub struct PngCompressionKind;
+
+impl FieldKind for PngCompressionKind {
+    type Value = crate::images::job::PngCompression;
+    const TAG: &'static str = "png-compression";
+
+    fn parse(raw: &str) -> Result<Self::Value, String> {
+        use crate::images::job::PngCompression;
+        match raw.to_ascii_lowercase().as_str() {
+            "fast" => Ok(PngCompression::Fast),
+            "balanced" => Ok(PngCompression::Balanced),
+            _ => Err(format!("must be fast or balanced, got `{raw}`")),
+        }
+    }
+
+    fn render(value: &Self::Value) -> Value {
+        use crate::images::job::PngCompression;
+        Value::String(match value {
+            PngCompression::Fast => "fast",
+            PngCompression::Balanced => "balanced",
+        }.to_owned())
     }
 }
 

@@ -1,6 +1,6 @@
 //! ignis-server: the OpenAI-compatible HTTP surface (localhost, no auth).
 //!
-//! v1 endpoints (server-01, `docs/archive/ignis-v1.md` §2):
+//! v1 endpoints (server-01, `records-2026-11-27:docs/archive/ignis-v1.md` §2):
 //! - `GET /v1/models` — the loaded model, and whether it is serving or
 //!   being switched; `POST /v1/models/switch` replaces it on the running
 //!   process (spec model-switch/01, `model_switch.rs`).
@@ -786,8 +786,8 @@ impl Server {
         self
     }
 
-    /// Record what this load reserved (GitHub #216, ADR 0030
-    /// §Observability): the plan's lines and the shapes they bound, written
+    /// Record what this load reserved (GitHub #216, ADR
+    /// 0030): the plan's lines and the shapes they bound, written
     /// once, before the first request. Without `--server-metrics` there is nothing
     /// to write them into and the call does nothing; a load that built no
     /// plan (the placeholder path) never makes it.

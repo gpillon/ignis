@@ -5,6 +5,10 @@
 //! ideograph, an edit's with its condition images when the text model can
 //! see them. Reasoning is off. The switches that bring the text model in are
 //! the routes' ([`super::routes`]); this is the rewrite on it.
+//!
+//! The enhancer's id is first the id this card serves it under (ADR 0064),
+//! through the step a request's `model` takes: on a card that cannot load its
+//! own entry, the entry of its family that answers to it.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -14,6 +18,7 @@ use ignis_core::image::RgbaImage;
 use ignis_core::{FinishReason, RequestClass};
 
 use super::prompts;
+use super::job::PngCompression;
 use crate::template::{ChatMessage, ContentPart, MessageContent};
 use crate::thinking::ThinkingOptions;
 use crate::Server;
@@ -72,7 +77,7 @@ impl Task {
     /// The rewrite's two turns: the system prompt, and the user turn — after
     /// `images` as `image_url` parts, the condition images an edit's
     /// enhancer can see, in order.
-    pub fn messages(self, prompt: &str, images: &[RgbaImage]) -> Vec<ChatMessage> {
+    pub fn messages(self, prompt: &str, images: &[RgbaImage], compression: PngCompression) -> Vec<ChatMessage> {
         let user_turn = self.user_turn(prompt);
         let user = if images.is_empty() {
             ChatMessage::text("user", user_turn)
@@ -85,7 +90,7 @@ impl Task {
             };
             let mut parts: Vec<ContentPart> = images
                 .iter()
-                .map(|image| part("image_url", None, Some(format!("data:image/png;base64,{}", super::job::base64(&super::job::encode_png(image))))))
+                .map(|image| part("image_url", None, Some(format!("data:image/png;base64,{}", super::job::base64(&super::job::encode_png(image, compression))))))
                 .collect();
             parts.push(part("text", Some(user_turn), None));
             ChatMessage { content: MessageContent::Parts(parts), ..ChatMessage::text("user", "") }
@@ -157,7 +162,7 @@ pub fn unknown_enhancer(server: &Server, enhancer: &str, listing: &BTreeMap<Stri
 
 /// The text model `enhancer` (`image.prompt_enhancer`) names, as this card
 /// serves it — through the same step a request's `model` takes
-/// ([`crate::api::model_on_this_card`], ADR 0064 §2): on a card below the
+/// ([`crate::api::model_on_this_card`], ADR 0064): on a card below the
 /// 27B's default entry, the default enhancer `qwen3.8-27b` is the entry that
 /// answers to it, so the rewrite runs on that one, loaded or visited, and is
 /// never a visit to the model already loaded. As configured when no entry
@@ -194,14 +199,15 @@ pub async fn rewrite(server: &Server, prompt: &str, images: &[RgbaImage], seed: 
             "prompt enhancement: {enhancer} has no vision tower loaded, so it rewrote the edit's prompt without seeing its condition images"
         ));
     }
+    let compression = server.live().image.png_compression;
     // An edit's images are PNG-encoded off the async workers.
     let messages = if sees {
         let (prompt, images) = (prompt.to_owned(), images.to_vec());
-        tokio::task::spawn_blocking(move || task.messages(&prompt, &images))
+        tokio::task::spawn_blocking(move || task.messages(&prompt, &images, compression))
             .await
             .map_err(|panicked| format!("encoding the condition images for {enhancer} panicked: {panicked}"))?
     } else {
-        task.messages(prompt, &[])
+        task.messages(prompt, &[], compression)
     };
     let thinking = ThinkingOptions { enable_thinking: false, ..ThinkingOptions::default() };
     // An edit's answer is held to its schema where the model serves
@@ -291,11 +297,11 @@ mod tests {
             assert_eq!(Task::of(prompt, false), task, "{prompt}");
         }
         assert_eq!(Task::of("一只狐狸", true), Task::Edit);
-        let zh = Task::GenerationZh.messages("一只狐狸", &[]);
+        let zh = Task::GenerationZh.messages("一只狐狸", &[], PngCompression::Fast);
         assert_eq!((zh[0].role.as_str(), zh[0].content.text()), ("system", prompts::GENERATION_ZH.to_owned()));
         assert!(prompts::GENERATION_ZH.starts_with("# 图像 Prompt 改写专家"));
         assert_eq!(zh[1].content.text(), "用户输入：一只狐狸\n改写输出：");
-        let en = Task::GenerationEn.messages("  a fox ", &[]);
+        let en = Task::GenerationEn.messages("  a fox ", &[], PngCompression::Fast);
         assert!(en[0].content.text().starts_with("# Image Prompt Rewriting Expert"));
         assert_eq!(en[1].content.text(), "User Input: a fox\n\n Rewritten Prompt:");
         assert!(Task::Edit.system_prompt().starts_with("# Edit Prompt Enhancer"));
@@ -306,14 +312,25 @@ mod tests {
     #[test]
     fn an_edit_shows_its_images_before_the_instruction() {
         let image = RgbaImage { size: ImageSize::new(2, 1), pixels: vec![255, 0, 0, 128, 0, 255, 0, 255] };
-        let messages = Task::Edit.messages("make it blue", &[image.clone(), image]);
-        let MessageContent::Parts(parts) = &messages[1].content else { panic!("parts: {:?}", messages[1]) };
-        assert_eq!(parts.len(), 3);
-        for part in &parts[..2] {
-            assert_eq!(part.kind.as_deref(), Some("image_url"));
-            assert!(part.url.as_deref().is_some_and(|url| url.starts_with("data:image/png;base64,iVBOR")), "{part:?}");
+        for (compression, level) in [(PngCompression::Fast, 0), (PngCompression::Balanced, 2)] {
+            let messages = Task::Edit.messages("make it blue", &[image.clone(), image.clone()], compression);
+            let MessageContent::Parts(parts) = &messages[1].content else { panic!("parts: {:?}", messages[1]) };
+            assert_eq!(parts.len(), 3);
+            for part in &parts[..2] {
+                assert_eq!(part.kind.as_deref(), Some("image_url"));
+                let encoded = part.url.as_deref().unwrap().strip_prefix("data:image/png;base64,").unwrap();
+                let bytes = crate::media::base64_bytes(encoded).unwrap();
+                assert_eq!(crate::images::job::png_test_support::compression_level(&bytes), level, "{compression:?}");
+                let mut reader = png::Decoder::new(std::io::Cursor::new(bytes)).read_info().unwrap();
+                let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+                let frame = reader.next_frame(&mut pixels).unwrap();
+                assert_eq!((frame.width, frame.height, frame.color_type, frame.bit_depth),
+                    (2, 1, png::ColorType::Rgba, png::BitDepth::Eight));
+                assert_eq!(&pixels[..frame.buffer_size()], image.pixels.as_slice(), "RGBA preserved");
+            }
+            assert_eq!((parts[2].kind.as_deref(), parts[2].text.as_deref()),
+                (Some("text"), Some("User Input: make it blue\n\nRewritten Prompt:")));
         }
-        assert_eq!((parts[2].kind.as_deref(), parts[2].text.as_deref()), (Some("text"), Some("User Input: make it blue\n\nRewritten Prompt:")));
     }
 
     /// The answer read as upstream reads it: lines joined, an edit's JSON

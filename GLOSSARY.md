@@ -27,13 +27,13 @@ of the vendored ops. Ours, not vendored (ADR 0009).
 
 **Vendored op**:
 An operator copied *verbatim* from a named upstream (the reference, or a third
-party under MIT, BSD or Apache-2.0: ADR 0051) and tracked by a manifest (pinned
+party under MIT, BSD, Apache-2.0 or MIT-CMU (HPND): ADR 0051) and tracked by a manifest (pinned
 commit, content hashes, recorded patches). Anything hand-written is not one,
 and carries no port claim (ADR 0010).
 
 **Adapted op**:
 Our own operator that contains parts copied from a named upstream under MIT,
-BSD or Apache-2.0, with its repo, commit, path and licence in the file header
+BSD, Apache-2.0 or MIT-CMU (HPND), with its repo, commit, path and licence in the file header
 and in `kernel/NOTICE`. Ours to change; no parity claim (ADR 0051).
 _Avoid_: port, vendored (for an adapted op).
 
@@ -90,7 +90,7 @@ The most a request may generate, reasoning included: its `max_tokens`
 
 **Cut tool call**:
 A tool call a `length` ending stopped before it closed: it reaches the client
-with its name and the arguments written so far (ADR 0096).
+with its name and the arguments written so far (ADR 0058).
 _Avoid_: truncated call, partial call, interrupted call.
 
 **Deadline**:
@@ -115,6 +115,14 @@ block's `</think>`, and the model goes on to answer (ADR 0048, GitHub #315).
 The server task between a reasoning request's engine event stream and its
 consumer that watches the reasoning for a loop (ADR 0052, config
 `model.loop_guard*`, `rewind` by default).
+
+**Repeat signal**:
+The loop guard's detector beside its compression score (ADR 0052, GitHub #727):
+the same sentences of the reasoning written twice back to back, compared as
+written, each copy allowed `loop_guard_repeat_varying` sentences the one before
+it lacks and repeating at least `loop_guard_repeat_min` characters of prose
+verbatim. It sees a loop whose block is longer than the score's window; its
+rewind cuts at the start of the second copy, keeping the first.
 
 **Rewind**:
 The loop guard's action: the engine request is cancelled and a
@@ -581,7 +589,7 @@ MMA with an INT8 activation. The default route of the 8.x cards (GitHub #515).
 A GDN layer's pass over a prefill span of 64 tokens or more: the chunked
 delta rule, which carries the sequence's GDN slot from the span's first token
 to its last. The 27B's has two routes: ignis's own (ADR 0080), every card's
-route since ADR 0085, and the vendored chunked kernels, which run only when
+route, and the vendored chunked kernels, which run only when
 the measurement switch names them and stay the oracle of ignis's; Flash-Next's
 GDN layers keep their own vendored kernels whatever the switch says. A shorter
 span, a
@@ -612,7 +620,7 @@ runs against. A model-load option, fixed for the life of the load.
 **Model family**:
 The architecture an artifact runs as (`Qwen3.8-27B`, `Qwen3.8-Flash-Next`,
 `Qwen-Image-2.1`), read from the artifact's own header: a catalog entry may
-state it, and the header must agree (ADR 0074). It decides the forward
+state it, and the header must agree (ADR 0064). It decides the forward
 program, the drafter and the family scope.
 _Avoid_: model (for the architecture)
 
@@ -635,7 +643,7 @@ _Avoid_: model name
 A served id one catalog entry also answers to on a card that cannot load that
 id's own entry, its **card class** below the entry's or its **GPU generation**
 older: its family's default id, or another entry's served id of the same
-family (ADR 0064, ADR 0074, ADR 0079). It resolves only within
+family (ADR 0064, ADR 0079). It resolves only within
 one model family — the entry that answers to it holds an artifact whose header
 names that family — and only to an entry the card can load. Entries of
 different card classes may answer to one id, and where several fit the card
@@ -673,7 +681,7 @@ speech models and the diarizer, which run on the CPU, state none), the oldest
 **GPU generation** it loads on (`generation`, optional: an entry stating none
 loads on every generation the build runs on), the
 **aliases** it may answer to (ADR 0064), its **model family** when
-neither its id nor its aliases name one (`family`, ADR 0074), and the license
+neither its id nor its aliases name one (`family`, ADR 0064), and the license
 its weights are published under (`license`: the license's identifier and a link
 to its text; every built-in entry states it, an operator entry may; ADR 0078). An
 operator entry never reuses a built-in id.
@@ -1106,6 +1114,15 @@ load's widest window, its **extended shape**'s, and a round at its **base
 shape** drafts 7: the window a round drafts is its round shape's. Not to be
 confused with the drafter's own 2048-token sliding **drafter window**.
 
+**Draft setting**:
+A `spec` field only a drafter reads: the **draft window**, the proposal head,
+the **draft rule** and the drafter's temperature factor and top-p, the
+**shape rule**'s thresholds, the **shape policy** with its estimate rounds and
+cost table, and Flash-Next's row budget (`spec.draft_rows`). It counts only
+where the speculation that reads it runs: under `off`, with no backend, beside
+an **MTP head** (DFlash2's own) and on the model whose drafter does not read
+it, it is ignored, neither refused nor dropped (#729).
+
 **Drafter window**:
 A sequence's DFlash2 context: every drafter layer's BF16 K and V for the last
 2048 positions (40 MiB). Per-sequence state in the sequence pool, one lane per
@@ -1406,7 +1423,7 @@ down to none, to stay within the load's row budget, `--spec-draft-rows`).
 The 27B drafts with it as its second drafter, in place of **DFlash2** (#623),
 opt-in on every **card class** but the 12 GB one, whose profile defaults to it
 (ADR 0098): draft window 0..7, the **fixed draft** only, DFlash2's own settings
-refused by name where the operator names them, and drafting after images as
+ignored wherever they are named (a **draft setting**, #729), and drafting after images as
 DFlash2 does (#624: its rows rotate at their positions plus the **rope delta**
 and embed an image's column at a placeholder). It saves DFlash2's weights,
 **drafter window** and round, and costs one more attention layer in every KV
@@ -1509,6 +1526,20 @@ index and the sampler's key.
 One question put to the model about supplied evidence, whose answer is a
 distribution over a declared set of options rather than generated text. It is
 the unit a decision request is made of: one evidence, many decisions.
+
+**noul**:
+A **decision** answered yes or no, as the probability of yes, by a **readout**
+at one position. Imported: the decision API whose wire shape `/v1/decide`
+copies names it, and it is spelled that API's way (ADR 0034).
+
+**criteria**:
+A question's options: a `choice`'s options with their descriptions, in the
+order declared, a `score`'s ordered levels, or a `noul`'s two descriptions.
+Imported from the same decision API (ADR 0034).
+
+**instructions**:
+A question's text: what the model is asked to decide about the evidence.
+Imported from the same decision API (ADR 0034).
 
 **Readout**:
 Reading the logits of named tokens at one position instead of sampling a token
@@ -1630,7 +1661,7 @@ whether a restricted softmax is reading the model or renormalizing noise: a
 Reading attention heads' pre-softmax scores (`q · k / sqrt(head_dim)`) at a
 prefill's last position over one span of its keys — an image's placeholders, or
 a text state's tokens — instead of the logits of answer tokens
-(GitHub #260, #263, #264 and #275; ADR 0038, ADR 0039, ADR 0040 and ADR 0041).
+(GitHub #260, #263, #264 and #275; ADR 0038 and ADR 0041).
 A `point`, a head `box` or a **locate** answered this way is a **decision**:
 one prefill, no decode round, no lane.
 
@@ -1645,7 +1676,7 @@ a load answers `point` with the digit chain.
 **Head set**:
 The attention heads read together beside the **pointing head**, one image cell
 each: where that head looks hardest, the **fallback cells** skipped
-(GitHub #263, ADR 0039). Each reads a different part of the object the question asked
+(GitHub #263, ADR 0038). Each reads a different part of the object the question asked
 for — its boundary, mostly — so the cells near the pointing head's point
 outline the object.
 
@@ -1659,7 +1690,7 @@ keeps them, and a map flat enough to fall back to one (`region.share` about
 
 **Sub-cell peak**:
 Where a **head set**'s head looks hardest *inside* its image cell, not just
-which cell (GitHub #264, ADR 0040): parabolic interpolation over its score at
+which cell (GitHub #264, ADR 0038): parabolic interpolation over its score at
 its peak and the two in-line neighbours on each axis, in cells, zero when a
 neighbour is off the grid or the triple is not a strict peak. It is what lets a
 box frame an object smaller than the cell grid can express — a 1024 px button
@@ -1940,8 +1971,10 @@ logs, and spans (ADR 0012).
 **Hot-path logging constraint**:
 Normal INFO operation must not emit one record per
 token/layer/kernel/allocation on the prefill/decode path; any logging or
-tracing change touching that path must pass the G4 performance gate (ADR
-0007) before merge, not just design review.
+tracing change touching that path must be shown by measurement, before merge,
+not to regress prefill or decode speed, by ADR 0082's hot-path rule (ignis
+against ignis, a branch against main, at least two launches per build), not
+just design review.
 
 **Hotpath lint**:
 The grep-based, hand-maintained scan over a fixed list of
@@ -1997,7 +2030,7 @@ _Avoid_: context note
 **Gate**:
 A milestone acceptance measured **on the GPU**, never on CPU tests. G1
 correctness floor, G2 prefill, G3 decode + serving loop, G4 the reference
-feature floor, G5 speculative decoding (`docs/archive/ROADMAP.md`). The
+feature floor, G5 speculative decoding (`records-2026-11-27:docs/archive/ROADMAP.md`). The
 phases ended with G5 (2026-09-14); an artifact or a route is now admitted by
 ADR 0082's gate: the KLD against BF16, DFlash2 on against off and the loop
 rate.
@@ -2035,11 +2068,11 @@ since ADR 0082: the KLD against BF16 does.
 How the canary oracle is scored, and the G1 correctness floor: at each of the
 first 32 positions the engine is fed the *oracle's own* token prefix, and its
 greedy next-token argmax is compared with the oracle's recorded token. The
-floor is ≥ 95% overall (ADR 0014).
+floor is ≥ 95% overall (ADR 0082).
 
 **Free-running agreement**:
 The older scoring, where the engine generates its own continuation and the two
-token streams are diffed. **Diagnostic only** (ADR 0014): after the first
+token streams are diffed. **Diagnostic only** (ADR 0082): after the first
 divergence the engines no longer share a prefix, so it measures continuation
 similarity, not forward-pass health.
 
@@ -2101,7 +2134,7 @@ The acceptance criterion at G4: ≥ 99% of the reference's performance
 correctness is self-checked (sane output, same model, greedy, fixed seed). It
 is the first of a ladder of performance gates: G5 asks ≥ 99% of the
 reference's committed tok/s under DFlash2, and the phase beyond the reference
-gates each item on its own (`docs/archive/ROADMAP.md`). Historical: ADR 0082
+gates each item on its own (`records-2026-11-27:docs/archive/ROADMAP.md`). Historical: ADR 0082
 superseded the gates against the reference.
 
 **Trace replay**:
@@ -2109,7 +2142,7 @@ Re-sending a recorded "1 main agent + N subagents" load trace against both
 engines to compare scheduler behavior, scored per **lane tag**. The trace is
 the load, not the baseline: the reference's own run is measured live in the
 same session (**live/live gate**), over at least two launches per engine (ADR
-0021), and the verdict is the pooled cell statistic.
+0082), and the verdict is the pooled cell statistic.
 
 **Load trace**:
 The recorded agent session a **trace replay** sends. It holds real working

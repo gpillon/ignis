@@ -25,9 +25,13 @@
 # a NOT_PLANNED issue is not a release note at all, a commit naming no issue
 # is listed rather than dropped, and every ADR is named "ADR NNNN — title"
 # whether its heading carries the number or is the bare title of the short
-# format. Since ADR 0081 it also pins when a modified ADR is a decision: when
-# its text changed, not its frontmatter or a link's target, and when its
-# status changed, said as "(now ...)"; the generated index never is.
+# format. It also pins when an ADR the range changes is a decision: when its
+# text changed, not its frontmatter or a link's target, by a commit that
+# carries no mark for it (`[adr-cleanup]`, `[typo ADR-NNNN]`), a merge by its
+# own resolution and not by what it brings in, under whatever
+# name its file has, when its status changed, said as "(now ...)", and when
+# its file left the tree, said as "(removed)" unless a marked commit deleted
+# it; the generated index never is.
 
 set -uo pipefail
 
@@ -93,7 +97,7 @@ commit() {
 }
 
 printf '# ADR 0001 — a decision taken before the range\n' > docs/adr/0001-early.md
-# The ADRs whose frontmatter the range changes (ADR 0081): the long form's
+# The ADRs whose frontmatter the range changes: the long form's
 # Status section, a link, a short one's frontmatter status.
 printf '# ADR 0004 — a long-form decision\n\n## Status\n\nAccepted (2026-01-01).\n' \
     > docs/adr/0004-long.md
@@ -108,6 +112,32 @@ printf '# ADR 0009 — a decision superseded already\n\n## Status\n\nSuperseded 
     > docs/adr/0009-superseded.md
 printf '%s\n' '---' 'status: accepted' '---' '' '# A decision with a typo' '' 'Its reasno.' \
     > docs/adr/0010-typo.md
+# The ADRs the range rewrites in place (ADR 0081), each long before it.
+adr() { # <file> <title> <text>
+    printf '%s\n' '---' 'status: accepted' '---' '' "# $2" '' "$3" > "docs/adr/$1"
+}
+adr 0011-cleaned.md 'A decision the cleanup shortens' 'Its decision, with its history.'
+adr 0012-cleaned-too.md 'A second decision the cleanup shortens' 'Its decision, with its history.'
+adr 0013-cleaned-then-changed.md 'A decision cleaned, then changed' 'Its decision, with its history.'
+adr 0014-old-title.md 'A decision under its old title' 'Its old decision.'
+adr 0015-old-name.md 'A decision the cleanup retitles' 'Its decision, with its history.'
+adr 0016-typo-then-changed.md 'A decision with a typo, then changed' 'Its reasno.'
+# The ADRs the range deletes.
+adr 0017-retired.md 'A decision the range retires and removes' 'Its decision.'
+adr 0018-absorbed.md 'A decision the cleanup absorbs into another' 'Its decision.'
+# The ADRs a merge brings in, their first and last rules far enough apart that
+# two branches change one each and merge with no conflict.
+rules() { # <file> <title> <first rule> <last rule>
+    printf '%s\n' '---' 'status: accepted' '---' '' "# $2" '' "$3" '' 'A second rule.' '' \
+        'A third rule.' '' 'A fourth rule.' '' "$4" > "docs/adr/$1"
+}
+rules 0019-merged-cleanup.md 'A decision two cleanup commits meet on' \
+    'Its first rule, with history.' 'Its last rule, with history.'
+rules 0020-merge-resolved.md 'A decision a merge resolves' 'Its first rule.' 'Its last rule.'
+rules 0021-merge-resolved-marked.md 'A decision a marked merge resolves' 'Its first rule.' \
+    'Its last rule.'
+rules 0022-changed-on-a-branch.md 'A decision changed on a merged branch' 'Its first rule.' \
+    'Its last rule, with history.'
 commit "Groundwork, and the earlier half of #20"
 git tag -a v9.9.8 -m v9.9.8
 export GIT_AUTHOR_DATE='2026-01-03T00:00:00Z' GIT_COMMITTER_DATE='2026-01-03T00:00:00Z'
@@ -128,7 +158,7 @@ printf '# A decision in the short format\n\nIts context, the decision and why.\n
 commit "A decision in the short format, recorded (#10)"
 printf '# ADR 0001 — a decision taken before the range\n\nAmended.\n' > docs/adr/0001-early.md
 commit "The earlier decision, amended (#10)"
-# Frontmatter only, as ADR 0081 changes an ADR a later one amends or replaces:
+# Frontmatter only, as an ADR changes when a later one amends or replaces it:
 # a status the Status section already said, a link's target, a back-link.
 printf '%s\n' '---' 'status: accepted' 'amended-by: [ADR-0002]' '---' '' \
     '# ADR 0004 — a long-form decision' '' '## Status' '' 'Accepted (2026-01-01).' \
@@ -151,6 +181,66 @@ commit "The frontmatter, and the index (#10)"
 printf '%s\n' '---' 'status: accepted' '---' '' '# A decision with a typo' '' 'Its reason.' \
     > docs/adr/0010-typo.md
 commit "A typo in a decision, fixed [typo ADR-0010] (#10)"
+# A cleanup commit changes no decision: its mark keeps every ADR it rewrites
+# out of the amended list, and a file it renames with its title too.
+adr 0011-cleaned.md 'A decision the cleanup shortens' 'Its decision.'
+adr 0012-cleaned-too.md 'A second decision the cleanup shortens' 'Its decision.'
+adr 0013-cleaned-then-changed.md 'A decision cleaned, then changed' 'Its decision.'
+git rm -q docs/adr/0015-old-name.md
+adr 0015-new-name.md 'A decision the cleanup retitled' 'Its decision.'
+git rm -q docs/adr/0018-absorbed.md
+commit "Four decisions, shortened to what holds today [adr-cleanup] (#10)"
+# A decision that changes rewrites its ADR in place, with no mark: amended,
+# whether a marked commit touched the ADR before it, and under its new name.
+adr 0013-cleaned-then-changed.md 'A decision cleaned, then changed' 'Another decision.'
+git rm -q docs/adr/0014-old-title.md
+adr 0014-new-title.md 'A decision under its new title' 'A new decision, and why.'
+commit "Two decisions, changed (#10)"
+adr 0016-typo-then-changed.md 'A decision with a typo, then changed' 'Its reason.'
+commit "A typo in a decision, fixed [typo ADR-0016] (#10)"
+adr 0016-typo-then-changed.md 'A decision with a typo, then changed' 'Another reason.'
+commit "The decision's reason, changed (#10)"
+# An ADR that leaves the tree is said, unless a cleanup commit deletes it.
+git rm -q docs/adr/0017-retired.md
+commit "A decision, retired and removed (#10)"
+# A merge is judged by what it changes against both parents, its own
+# resolution, which its own mark covers; what it only brings in was judged on
+# the branch. Each branch here leaves the trunk, changes an ADR the trunk
+# changes too, and comes back.
+trunk="$(git rev-parse --abbrev-ref HEAD)"
+git switch -q -c cleanup-a
+rules 0019-merged-cleanup.md 'A decision two cleanup commits meet on' 'Its first rule.' \
+    'Its last rule, with history.'
+commit "A branch shortens a decision (#10) [adr-cleanup]"
+git switch -q "$trunk"
+git switch -q -c change-b
+rules 0022-changed-on-a-branch.md 'A decision changed on a merged branch' 'Another first rule.' \
+    'Its last rule, with history.'
+commit "A branch changes a decision (#10)"
+git switch -q "$trunk"
+rules 0019-merged-cleanup.md 'A decision two cleanup commits meet on' \
+    'Its first rule, with history.' 'Its last rule.'
+rules 0022-changed-on-a-branch.md 'A decision changed on a merged branch' 'Its first rule.' \
+    'Its last rule.'
+commit "The trunk shortens two decisions (#10) [adr-cleanup]"
+git merge -q --no-ff -m "Merge the cleanup branch (#10)" cleanup-a >/dev/null
+git merge -q --no-ff -m "Merge the branch that changed a decision (#10) [adr-cleanup]" change-b >/dev/null
+# Two branches change one rule each way, and the merge's own resolution is a
+# third text: a decision changed by the merge unless its message has the mark.
+for marked in "" " [adr-cleanup]"; do
+    file=0020-merge-resolved.md title='A decision a merge resolves'
+    [ -z "$marked" ] || file=0021-merge-resolved-marked.md title='A decision a marked merge resolves'
+    git switch -q -c "resolve-${file%%-*}"
+    rules "$file" "$title" 'Its first rule, one way.' 'Its last rule.'
+    commit "A branch shortens a decision one way (#10) [adr-cleanup]"
+    git switch -q "$trunk"
+    rules "$file" "$title" 'Its first rule, another way.' 'Its last rule.'
+    commit "The trunk shortens it another way (#10) [adr-cleanup]"
+    git merge -q --no-ff "resolve-${file%%-*}" >/dev/null 2>&1
+    rules "$file" "$title" 'Its first rule, a third way.' 'Its last rule.'
+    git add -A .
+    git commit -q -m "Merge a branch, resolving a decision (#10)$marked"
+done
 commit "The duplicate, mentioned anyway (#40)"
 commit "Merge: a branch"
 commit "ignis 9.9.9"
@@ -243,6 +333,50 @@ has "ADR 0009" "$decisions" \
 has "ADR 0010" "$decisions" \
     && fail "a typo fix its commit names made an ADR amended: $decisions" \
     || note "a typo fix its commit names is not an amendment"
+
+has "ADR 0011" "$decisions" || has "ADR 0012" "$decisions" \
+    && fail "a commit with the cleanup mark made its ADRs amended: $decisions" \
+    || note "a commit with the cleanup mark keeps its ADRs out of the amended list"
+
+has "ADR 0015" "$decisions" \
+    && fail "an ADR the cleanup renamed with its title reached the Decisions: $decisions" \
+    || note "an ADR a cleanup commit renames with its title is not listed"
+
+has "ADR 0013 — A decision cleaned, then changed (amended)" "$decisions" \
+    && note "a decision changed without the mark is amended, a cleanup commit before it or not" \
+    || fail "the ADR changed after its cleanup is not marked amended: $decisions"
+
+has "ADR 0014 — A decision under its new title (amended)" "$decisions" \
+    && note "a decision rewritten under the file name of its new title is amended, not new" \
+    || fail "the ADR rewritten under a new file name is not marked amended: $decisions"
+
+has "ADR 0016 — A decision with a typo, then changed (amended)" "$decisions" \
+    && note "a typo mark covers its own commit, not a later change of the decision" \
+    || fail "the ADR changed after its typo fix is not marked amended: $decisions"
+
+has "ADR 0017 — A decision the range retires and removes (removed)" "$decisions" \
+    && note "an ADR deleted in the range is listed as removed" \
+    || fail "the deleted ADR is not listed as removed: $decisions"
+
+has "ADR 0018" "$decisions" \
+    && fail "an ADR a cleanup commit deleted reached the Decisions: $decisions" \
+    || note "an ADR a commit with the cleanup mark deletes is not listed"
+
+has "ADR 0019" "$decisions" \
+    && fail "an unmarked merge made amended what marked commits changed on both sides: $decisions" \
+    || note "an unmarked merge of a branch whose ADR change carries the cleanup mark lists nothing"
+
+has "ADR 0020 — A decision a merge resolves (amended)" "$decisions" \
+    && note "a merge whose own resolution changes an ADR's text is judged by its own message" \
+    || fail "the ADR an unmarked merge resolved to a third text is not amended: $decisions"
+
+has "ADR 0021" "$decisions" \
+    && fail "the ADR a marked merge resolved reached the Decisions: $decisions" \
+    || note "a marked merge's own resolution of an ADR is not an amendment"
+
+has "ADR 0022 — A decision changed on a merged branch (amended)" "$decisions" \
+    && note "a decision changed on a merged branch without the mark is amended, a marked merge or not" \
+    || fail "the decision changed on a merged branch is not amended: $decisions"
 
 has "Architecture decision records" "$decisions" \
     && fail "the generated index reached the Decisions: $decisions" \

@@ -1059,7 +1059,7 @@ fn prepare(
         .zip(&fitted.sizes)
         .map(|(image, &size)| if image.size == size { image } else { crate::media::resize_rgba(&image, size) })
         .collect();
-    let job = ImageJob { condition: ImageCondition { prompt, images }, size, n, seed, background };
+    let job = ImageJob { condition: ImageCondition { prompt, images }, size, n, seed, background, png_compression: limits.png_compression };
     Ok(Prepared { model, job, fitted })
 }
 
@@ -1267,7 +1267,8 @@ mod tests {
     #[test]
     fn condition_images_are_resized_as_they_are_decoded() {
         let image = |width: u32, height: u32| RgbaImage { size: ImageSize::new(width, height), pixels: vec![120; (width * height * 4) as usize] };
-        let pngs = [job::encode_png(&image(64, 32)), job::encode_png(&image(1024, 1024))];
+        let compression = ImageGroup::default().png_compression;
+        let pngs = [job::encode_png(&image(64, 32), compression), job::encode_png(&image(1024, 1024), compression)];
         let decoded = decode_conditions(&pngs, 1 << 20).unwrap();
         assert_eq!(decoded.sources, [ImageSize::new(64, 32), ImageSize::new(1024, 1024)]);
         let sizes: Vec<ImageSize> = decoded.images.iter().map(|image| image.size).collect();
@@ -1283,7 +1284,8 @@ mod tests {
     fn condition_images_decoded_side_by_side_keep_their_order_and_their_first_error() {
         let image = |width: u32, height: u32, v: u8| RgbaImage { size: ImageSize::new(width, height), pixels: vec![v; (width * height * 4) as usize] };
         let sizes = [(64, 32), (96, 96), (32, 128), (200, 40), (48, 48), (80, 120), (16, 16), (1024, 1024)];
-        let pngs: Vec<Vec<u8>> = sizes.iter().enumerate().map(|(i, &(w, h))| job::encode_png(&image(w, h, 10 + i as u8))).collect();
+        let compression = ImageGroup::default().png_compression;
+        let pngs: Vec<Vec<u8>> = sizes.iter().enumerate().map(|(i, &(w, h))| job::encode_png(&image(w, h, 10 + i as u8), compression)).collect();
         let serial: Vec<(RgbaImage, ImageSize)> = pngs
             .iter()
             .map(|bytes| {
