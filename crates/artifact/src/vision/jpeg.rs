@@ -34,7 +34,7 @@
 //! hierarchical, 12-bit and CMYK JPEGs are refused as unsupported.
 
 use super::decode::DecodeFailure;
-use super::{InvalidMedia, Rgb8Image};
+use super::{InvalidMedia, Rgb8Image, Rgba8Image};
 
 /// `ff_zigzag_direct`: raster index of the i-th coefficient in scan order.
 const ZIGZAG: [usize; 64] = [
@@ -872,28 +872,54 @@ fn yuv_to_rgb(y: u8, u: u8, v: u8, k: &[i16; 6]) -> [u8; 3] {
     [r.clamp(0, 255) as u8, g.clamp(0, 255) as u8, b.clamp(0, 255) as u8]
 }
 
-fn to_rgb(frame: &Frame) -> Rgb8Image {
+/// The frame's pixels, `N` bytes each (RGB, and for 4 an opaque alpha), each
+/// written where the EXIF `orientation` puts it (`Decoder::rgb`'s remap), so
+/// the decoded frame is held once: neither rotating nor widening it copies it.
+fn to_pixels<const N: usize>(frame: &Frame, orientation: u16) -> (u32, u32, Vec<u8>) {
     let (w, h) = (frame.width, frame.height);
-    // JFIF YCbCr decodes to `yuvj*`, which swscale treats as full range.
-    let k = yuv2rgb_coefficients(true);
-    let mut rgb = Vec::with_capacity(w * h * 3);
+    let (out_w, out_h) = if orientation >= 5 { (h, w) } else { (w, h) };
+    // Pixel (x, y) lands at origin + x * dx + y * dy, counted in pixels.
+    let (w1, h1, row) = (w as isize - 1, h as isize - 1, out_w as isize);
+    let (origin, dx, dy) = match orientation {
+        1 => (0, 1, row),
+        2 => (w1, -1, row),
+        3 => (h1 * row + w1, -1, -row),
+        4 => (h1 * row, 1, -row),
+        5 => (0, row, 1),
+        6 => (h1, row, -1),
+        7 => (w1 * row + h1, -row, -1),
+        _ => (w1 * row, -row, 1),
+    };
+    let mut out = vec![0u8; w * h * N];
+    let mut put = |at: isize, rgb: [u8; 3]| {
+        let px = &mut out[at as usize * N..][..N];
+        px[..3].copy_from_slice(&rgb);
+        if N == 4 {
+            px[3] = 0xff;
+        }
+    };
     if frame.components.len() == 1 {
         for y in 0..h {
-            let row = &frame.planes[0][y * frame.strides[0]..];
-            rgb.extend(row[..w].iter().flat_map(|&l| [l, l, l]));
+            let start = origin + y as isize * dy;
+            for (x, &l) in frame.planes[0][y * frame.strides[0]..][..w].iter().enumerate() {
+                put(start + x as isize * dx, [l, l, l]);
+            }
         }
     } else {
+        // JFIF YCbCr decodes to `yuvj*`, which swscale treats as full range.
+        let k = yuv2rgb_coefficients(true);
         let (hs, vs) = frame.chroma_shift;
         for y in 0..h {
             let (row_y, row_c) = (y * frame.strides[0], (y >> vs) * frame.strides[1]);
+            let start = origin + y as isize * dy;
             for x in 0..w {
                 let luma = frame.planes[0][row_y + x];
                 let (cb, cr) = (frame.planes[1][row_c + (x >> hs)], frame.planes[2][row_c + (x >> hs)]);
-                rgb.extend_from_slice(&yuv_to_rgb(luma, cb, cr, &k));
+                put(start + x as isize * dx, yuv_to_rgb(luma, cb, cr, &k));
             }
         }
     }
-    Rgb8Image { width: w as u32, height: h as u32, rgb }
+    (out_w as u32, out_h as u32, out)
 }
 
 // ---------------------------------------------------------------------------
@@ -966,33 +992,6 @@ fn exif_orientation(bytes: &[u8]) -> u16 {
     1
 }
 
-/// `Decoder::rgb`'s orientation remap.
-fn orient(image: Rgb8Image, orientation: u16) -> Rgb8Image {
-    if orientation == 1 {
-        return image;
-    }
-    let (w, h) = (image.width as usize, image.height as usize);
-    let swap = orientation >= 5;
-    let (rw, rh) = if swap { (h, w) } else { (w, h) };
-    let mut rgb = vec![0u8; image.rgb.len()];
-    for y in 0..h {
-        for x in 0..w {
-            let (rx, ry) = match orientation {
-                2 => (w - 1 - x, y),
-                3 => (w - 1 - x, h - 1 - y),
-                4 => (x, h - 1 - y),
-                5 => (y, x),
-                6 => (h - 1 - y, x),
-                7 => (h - 1 - y, w - 1 - x),
-                _ => (y, w - 1 - x),
-            };
-            let (src, dst) = ((y * w + x) * 3, (ry * rw + rx) * 3);
-            rgb[dst..dst + 3].copy_from_slice(&image.rgb[src..src + 3]);
-        }
-    }
-    Rgb8Image { width: rw as u32, height: rh as u32, rgb }
-}
-
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
@@ -1000,6 +999,18 @@ fn orient(image: Rgb8Image, orientation: u16) -> Rgb8Image {
 /// Decode a JPEG to RGB8 with its EXIF orientation applied. `max_pixels`
 /// bounds the frame size before anything is allocated.
 pub fn decode(bytes: &[u8], max_pixels: u64) -> Result<Rgb8Image, DecodeFailure> {
+    let (width, height, rgb) = to_pixels::<3>(&decode_frame(bytes, max_pixels)?, exif_orientation(bytes));
+    Ok(Rgb8Image { width, height, rgb })
+}
+
+/// [`decode`]'s pixels as RGBA8, opaque, written so from the decoded planes.
+pub fn decode_rgba(bytes: &[u8], max_pixels: u64) -> Result<Rgba8Image, DecodeFailure> {
+    let (width, height, rgba) = to_pixels::<4>(&decode_frame(bytes, max_pixels)?, exif_orientation(bytes));
+    Ok(Rgba8Image { width, height, rgba })
+}
+
+/// The decoded frame, its planes holding the pixels before colour conversion.
+fn decode_frame(bytes: &[u8], max_pixels: u64) -> Result<Frame, DecodeFailure> {
     let table = |counts: &[u8; 16], values: &[u8]| Huffman::new(counts, values.to_vec()).ok();
     let mut decoder = Decoder {
         quant: [[0; 64]; 4],
@@ -1056,8 +1067,12 @@ pub fn decode(bytes: &[u8], max_pixels: u64) -> Result<Rgb8Image, DecodeFailure>
     if frame.progressive && decoder.scans > 0 {
         decoder.finish_progressive();
     }
-    let rgb = to_rgb(decoder.frame.as_ref().unwrap());
-    Ok(orient(rgb, exif_orientation(bytes)))
+    let mut frame = decoder.frame.take().unwrap();
+    // A progressive frame's coefficients are spent once the planes hold its
+    // pixels: let them go before the output frame is allocated.
+    frame.blocks = Vec::new();
+    frame.last_nnz = Vec::new();
+    Ok(frame)
 }
 
 /// The `(width, height)` [`decode`] gives `bytes`, read from the first frame
@@ -1072,7 +1087,7 @@ pub fn dimensions(bytes: &[u8], max_pixels: u64) -> Result<(u32, u32), DecodeFai
             Some(0xc0..=0xc2) => {
                 let (width, height, _) = frame_header(segment(bytes, pos)?, max_pixels)?;
                 let (width, height) = (width as u32, height as u32);
-                // `orient` puts the image on its side from orientation 5 on.
+                // `to_pixels` puts the image on its side from orientation 5 on.
                 return Ok(if exif_orientation(bytes) >= 5 { (height, width) } else { (width, height) });
             }
             Some(0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf | 0xf7) => {
@@ -1155,12 +1170,99 @@ mod tests {
         assert_eq!(exif_orientation(&[0xff, 0xd8, 0xff, 0xd9]), 1);
     }
 
+    /// A one-plane (grayscale) frame of `width x height` luma samples.
+    fn gray_frame(width: usize, height: usize, luma: &[u8]) -> Frame {
+        Frame {
+            width,
+            height,
+            progressive: false,
+            components: vec![Component { id: 1, h: 1, v: 1, quant: 0 }],
+            h_max: 1,
+            v_max: 1,
+            planes: vec![luma.to_vec()],
+            strides: vec![width],
+            blocks: Vec::new(),
+            last_nnz: Vec::new(),
+            block_stride: vec![1],
+            chroma_shift: (0, 0),
+        }
+    }
+
+    /// The conversion and rotation [`to_pixels`] replaces, kept as its
+    /// oracle: the RGB frame first, then a copy of it turned.
+    fn plain_pixels(frame: &Frame, orientation: u16) -> Rgb8Image {
+        let (w, h) = (frame.width, frame.height);
+        let k = yuv2rgb_coefficients(true);
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        if frame.components.len() == 1 {
+            for y in 0..h {
+                let row = &frame.planes[0][y * frame.strides[0]..];
+                rgb.extend(row[..w].iter().flat_map(|&l| [l, l, l]));
+            }
+        } else {
+            let (hs, vs) = frame.chroma_shift;
+            for y in 0..h {
+                let (row_y, row_c) = (y * frame.strides[0], (y >> vs) * frame.strides[1]);
+                for x in 0..w {
+                    let luma = frame.planes[0][row_y + x];
+                    let (cb, cr) = (frame.planes[1][row_c + (x >> hs)], frame.planes[2][row_c + (x >> hs)]);
+                    rgb.extend_from_slice(&yuv_to_rgb(luma, cb, cr, &k));
+                }
+            }
+        }
+        if orientation == 1 {
+            return Rgb8Image { width: w as u32, height: h as u32, rgb };
+        }
+        let (rw, rh) = if orientation >= 5 { (h, w) } else { (w, h) };
+        let mut turned = vec![0u8; rgb.len()];
+        for y in 0..h {
+            for x in 0..w {
+                let (rx, ry) = match orientation {
+                    2 => (w - 1 - x, y),
+                    3 => (w - 1 - x, h - 1 - y),
+                    4 => (x, h - 1 - y),
+                    5 => (y, x),
+                    6 => (h - 1 - y, x),
+                    7 => (h - 1 - y, w - 1 - x),
+                    _ => (y, w - 1 - x),
+                };
+                let (src, dst) = ((y * w + x) * 3, (ry * rw + rx) * 3);
+                turned[dst..dst + 3].copy_from_slice(&rgb[src..src + 3]);
+            }
+        }
+        Rgb8Image { width: rw as u32, height: rh as u32, rgb: turned }
+    }
+
     #[test]
     fn orientation_six_rotates_clockwise() {
         // 2x1 image [A B] shown rotated 90 CW becomes 1x2 [A; B].
-        let image = Rgb8Image { width: 2, height: 1, rgb: vec![1, 1, 1, 2, 2, 2] };
-        let out = orient(image, 6);
-        assert_eq!((out.width, out.height), (1, 2));
-        assert_eq!(out.rgb, vec![1, 1, 1, 2, 2, 2]);
+        assert_eq!(to_pixels::<3>(&gray_frame(2, 1, &[1, 2]), 6), (1, 2, vec![1, 1, 1, 2, 2, 2]));
+    }
+
+    /// Written where it lands, every orientation of every fixture (and of a
+    /// grayscale frame) is the plain frame turned after it, byte for byte, and
+    /// the RGBA decode the same pixels with an opaque alpha.
+    #[test]
+    fn each_orientation_is_the_plain_frame_turned() {
+        let mut frames = vec![gray_frame(3, 2, &[0, 40, 80, 120, 160, 200])];
+        for jpeg in [
+            &include_bytes!("../../tests/fixtures/vision/images/exif_rotated.jpg")[..],
+            &include_bytes!("../../tests/fixtures/vision/images/odd_width.jpg")[..],
+            &include_bytes!("../../tests/fixtures/vision/images/progressive.jpg")[..],
+            &include_bytes!("../../tests/fixtures/vision/images/restart.jpg")[..],
+            &include_bytes!("../../tests/fixtures/vision/images/subsampled_422.jpg")[..],
+        ] {
+            frames.push(decode_frame(jpeg, 1 << 26).unwrap());
+        }
+        for (i, frame) in frames.iter().enumerate() {
+            for orientation in 1..=8 {
+                let plain = plain_pixels(frame, orientation);
+                let (width, height, rgb) = to_pixels::<3>(frame, orientation);
+                assert_eq!((width, height), (plain.width, plain.height), "frame {i}, orientation {orientation}");
+                assert!(rgb == plain.rgb, "frame {i}, orientation {orientation}");
+                let opaque: Vec<u8> = plain.rgb.chunks_exact(3).flat_map(|px| [px[0], px[1], px[2], 0xff]).collect();
+                assert!(to_pixels::<4>(frame, orientation).2 == opaque, "frame {i}, orientation {orientation}");
+            }
+        }
     }
 }

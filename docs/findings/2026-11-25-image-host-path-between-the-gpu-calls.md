@@ -8,7 +8,7 @@
 - Topic: image
 - Related: [GitHub #735](https://github.com/gpillon/ignis/issues/735), [GitHub #737](https://github.com/gpillon/ignis/issues/737), [The image job's PNG encode on the host](2026-11-25-image-png-encode-on-the-host.md), [The image leaf meets the survey's bars](2026-10-14-image-model-on-the-5090.md)
 - Superseded by: none
-- Summary: Tiled, the latent transposes save 14-22 ms a 2048x2048 step on one host and ~3.6 ms on the 5090's; ten condition images decode 2.2-3.4x faster on 2 threads, at about the serial memory once no full frame is copied.
+- Summary: Tiled, the latent transposes save 14-22 ms a 2048x2048 step on one host and ~3.6 ms on the 5090's; ten condition images decode 2.5-3.4x faster on 2 threads, at about the serial memory once no full frame is copied.
 
 ## Question
 
@@ -72,14 +72,18 @@ ten synthetic photo-like images; time, then the peak commit the decode added:
 |---|---|---|---|---|
 | 10 PNG 2048x2048 | 2098 ms, 77 MiB | 259 ms, 403 MiB | 610 ms, 88 MiB | 179 ms, 282 MiB |
 | 10 PNG 4096x4096 | 5483 ms, 181 MiB | 1049 ms, 1446 MiB | 2198 ms, 200 MiB | 629 ms, 844 MiB |
-| 10 JPEG 4096x4096 | 7847 ms, 182 MiB | 1293 ms, 1447 MiB | 3648 ms, 242 MiB | 1144 ms, 996 MiB |
+| 10 JPEG 4096x4096 | 7847 ms, 182 MiB | 1293 ms, 1447 MiB | 3013 ms, 210 MiB | 870 ms, 884 MiB |
+| 10 WebP 4096x4096, lossy, no alpha | not measured | not measured | 4079 ms, 227 MiB | 1123 ms, 977 MiB |
 
 Unbounded, a 16 MP image in flight held ~145 MiB, not the 64 MiB of its frame: the PNG
 decode kept its buffer and an RGBA copy of it, and `resize_rgba` the frame, a
-premultiplied copy of all of it and the horizontal pass. "After" is the PNG decode
-widening its samples in place and `resize_rgba` premultiplying one row at a time into
-the horizontal pass, on Pillow's `INT32` sums, byte for byte the same result: ~80 MiB
-for a PNG and ~96 MiB for a JPEG in flight. One 16 MP image's split: PNG decode 196 ms,
+premultiplied copy of all of it and the horizontal pass. "After" is the PNG and WebP
+decodes widening their samples in place, the JPEG one writing each pixel as RGBA where
+its EXIF orientation puts it, and `resize_rgba` premultiplying one row at a time into
+the horizontal pass, on Pillow's `INT32` sums, byte for byte the same result: ~85 MiB
+for a PNG or a JPEG and ~100 MiB for a WebP in flight. The JPEG and WebP rows are a
+later run, which read 3106 ms and 257 MiB for JPEG and 4087 ms and 226 MiB for WebP on
+2 threads before their decodes changed. One 16 MP image's split: PNG decode 196 ms,
 JPEG decode 411 ms, resize 356 ms before and 227 ms after.
 
 ## Finding
@@ -97,8 +101,8 @@ grids; the tile removes it, and the other grid sizes in the table agree.
 Observed on the 5090 host's CPU: the transposes' saving is ~20-30 ms a job, about 0.4%
 of a 2048x2048 one. Decoded side by side without a bound, an edit's condition images
 took up to 8x the serial path's memory; bounded by `image.max_condition_decode_threads`
-(default 2) and with the two full-frame copies gone, they decode 2.2-3.4x faster than
-serial for 88-242 MiB against 77-182 MiB.
+(default 2) and with the full-frame copies gone, they decode 2.5-3.4x faster than
+serial for 88-210 MiB against 77-182 MiB.
 
 ## Limits and unknowns
 
