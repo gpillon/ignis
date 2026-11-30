@@ -238,7 +238,12 @@ fn main() -> ExitCode {
 }
 
 fn print_usage() {
-    eprintln!(
+    eprintln!("{}", usage());
+}
+
+/// The usage text: a line for every subcommand, its name, then its flags.
+fn usage() -> String {
+    format!(
         "usage:
   ignis-bench replay --trace <trace.jsonl> --endpoint <url> [--conc N] [--scale F] [--out <run.json>] [--label L]
                      [--as-recorded] [--retry-engine-full [--retry-max N] [--retry-max-wait S] [--retry-total-wait S]]
@@ -260,7 +265,7 @@ fn print_usage() {
                          --batch drafts15|drafts7|plain [--legs B,N1,N0,N0,N1,B] [--reps 2] [--cells a,b]
                          [--out <dir>] [--prompts <prompts.json>] [--port 18778] [--metrics-port 19778]
                          [--ready-timeout 900] [--stall 300]
-  ignis-bench g2--ours <ignis-record.json> --ref <reference-record.json> [--note <text>] [--out <verdict.json>]
+  ignis-bench g2 --ours <ignis-record.json> --ref <reference-record.json> [--note <text>] [--out <verdict.json>]
   ignis-bench g3 --endpoint <url> --artifact <artifact.ninfer> [--label ignis] [--profile <text>]
                  [--session <id>] [--corpus <bank.ids>] [--out <record.json>]
   ignis-bench g3-gate --ours <ignis-record.json> --ref <reference-record.json> [--note <text>] [--out <verdict.json>]
@@ -289,7 +294,7 @@ environment:
                             engine failure.",
         timeout_env = ignis_bench::client::REQUEST_TIMEOUT_ENV,
         timeout_default = ignis_bench::client::DEFAULT_REQUEST_TIMEOUT.as_secs(),
-    );
+    )
 }
 
 /// Return the value following the `--key` flag in an argument list, or
@@ -2136,6 +2141,24 @@ mod tests {
         assert!(replay_options(&argv(&["--retry-engine-full", "--retry-max-wait", "60"])).is_ok());
         let err = replay_options(&argv(&["--retry-engine-full", "--retry-max-wait", "61"])).unwrap_err();
         assert!(err.contains("60"), "{err}");
+    }
+
+    /// Every subcommand `main` dispatches has its usage line, its name a word
+    /// of its own before its flags.
+    #[test]
+    fn the_usage_text_names_every_subcommand_before_its_flags() {
+        let text = usage();
+        for name in [
+            "replay", "canary", "report", "gate", "record", "oracle", "ttft", "ttft-pool", "small-card", "round-arms", "g2", "g3",
+            "g3-gate", "g4", "g4-gate", "g5", "g5-gate", "g5-equivalence",
+        ] {
+            assert!(text.contains(&format!("\n  ignis-bench {name} ")), "no usage line for {name}");
+        }
+        for line in text.lines().filter(|l| l.starts_with("  ignis-bench ")) {
+            let name = line.split_whitespace().nth(1).unwrap_or("");
+            assert!(!name.contains("--"), "a subcommand run into its flags: {line}");
+        }
+        assert!(text.contains("\n  ignis-bench g2 --ours <ignis-record.json> --ref "), "{text}");
     }
 
     #[test]

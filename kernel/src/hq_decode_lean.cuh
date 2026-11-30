@@ -75,8 +75,8 @@ __device__ __forceinline__ float hq_s16_hi_float(std::uint32_t v) {
 // `active` per 8-lane group, symbols staged in `out` itself), from fewer instructions. A chain
 // carries the shared-memory byte address of its next symbol, and the swizzled slot is that
 // address XOR the chunk flip, which needs `out` to be a 512-byte aligned row of shared memory (a
-// row is 512 bytes, so the flip of bits 4..6 stays inside it). The same bytes as the body before
-// #779 (the codec test's oracle), from these changes to it:
+// row is 512 bytes, so the flip of bits 4..6 stays inside it). It writes the bytes of the codec
+// test's oracle (kernel/tests/hq_decode_lean_oracle.cuh), and forms these values otherwise:
 //   - The walk stores two symbols of a chain at a time, one 32-bit store into the same swizzled
 //     slots: a chain first takes one symbol alone if its next slot is not 4-byte aligned, then
 //     pairs (an aligned pair never straddles a 16-byte chunk, so the swizzle moves it whole), then
@@ -88,7 +88,7 @@ __device__ __forceinline__ float hq_s16_hi_float(std::uint32_t v) {
 //   - The int16 high halves of the first three words are converted from the half
 //     (hq_s16_hi_float).
 //   - The group's total is read from lane 7 of the 8-lane segment, without threadIdx.
-// Every other value is computed by the same expressions in the same order.
+// Every other value is computed by the oracle's expressions in its order.
 __device__ __forceinline__ void hq_decode_row_group_lean(const std::uint8_t* codes,
                                                          const std::uint8_t* meta,
                                                          __nv_bfloat16* out, int lane,

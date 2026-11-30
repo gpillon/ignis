@@ -185,11 +185,11 @@ pub const NONE_PROFILE: &str = "none";
 /// 2026-10-21 (GitHub #335), once the prompt planes were gone and the token
 /// embedding had moved to host memory: 917,504 held and 950,272 was refused
 /// by 59 MB (finding 2026-10-21-prefill-attention-without-prompt-planes).
-/// Since GitHub #778 it asks for 1,048,576, the most the 27B's attention
-/// serves (`ignis_core::kv_format::GQA_MAX_VISIBLE_KEYS`), the owner's
-/// choice: the plan holds it unadapted with at least 29,701 MiB free at start
-/// under the FP8 exception weights (planned 2026-11-30), and a start with less
-/// adapts the context down (ADR 0063). The
+/// It asks for 1,048,576, the most the 27B's attention serves
+/// (`ignis_core::kv_format::GQA_MAX_VISIBLE_KEYS`), the owner's choice
+/// (GitHub #778): the plan holds it unadapted with at least 29,702 MiB free
+/// at start under the FP8 exception weights (planned 2026-11-30), and a start
+/// with less adapts the context down (ADR 0063). The
 /// 27B prefills 2,048 tokens a chunk (GitHub #341): with vision on the
 /// encoder sizes the workspace arena, so the plan is the same byte for byte
 /// as at 1,024, and against 1,024 it measured +1.9% / +2.2% cold prefill at

@@ -511,6 +511,10 @@ impl Shapes {
         shapes
     }
 
+    pub fn plus(self, other: Shapes) -> Shapes {
+        Shapes { base: self.base + other.base, extended: self.extended + other.extended, mixed: self.mixed + other.mixed }
+    }
+
     pub fn minus(self, before: Shapes) -> Shapes {
         Shapes { base: self.base - before.base, extended: self.extended - before.extended, mixed: self.mixed - before.mixed }
     }
@@ -781,12 +785,7 @@ pub fn summarize(records: &[RepRecord], cells: &[Cell]) -> Vec<CellSummary> {
                 continue;
             }
             let rates: Vec<(usize, f64)> = reps.iter().filter_map(|r| r.rate_tok_s.map(|v| (r.leg, v))).collect();
-            let shapes: Vec<Shapes> = reps.iter().filter_map(|r| r.shapes).collect();
-            let total: Shapes = shapes.iter().fold(Shapes::default(), |a, s| Shapes {
-                base: a.base + s.base,
-                extended: a.extended + s.extended,
-                mixed: a.mixed + s.mixed,
-            });
+            let total = reps.iter().filter_map(|r| r.shapes).fold(Shapes::default(), Shapes::plus);
             let mut periods: BTreeMap<String, Vec<f64>> = BTreeMap::new();
             for block in reps.iter().flat_map(|r| &r.timing) {
                 periods.entry(block.kind.clone()).or_default().push(block.period_median_us);
@@ -928,14 +927,26 @@ pub struct Options {
 const BUILD_PROCESSES: [&str; 10] =
     ["cargo.exe", "rustc.exe", "nvcc.exe", "cicc.exe", "ptxas.exe", "link.exe", "cl.exe", "cmake.exe", "ninja.exe", "msbuild.exe"];
 
+/// The image names in `tasklist /FO CSV /NH`'s output, in lowercase.
+fn process_names(tasklist: &str) -> impl Iterator<Item = String> + '_ {
+    tasklist.lines().filter_map(|l| l.split(',').next()).map(|name| name.trim_matches('"').to_ascii_lowercase())
+}
+
 /// The build processes in `tasklist /FO CSV /NH`'s output.
 pub fn build_processes(tasklist: &str) -> Vec<String> {
-    tasklist
-        .lines()
-        .filter_map(|l| l.split(',').next())
-        .map(|name| name.trim_matches('"').to_ascii_lowercase())
-        .filter(|name| BUILD_PROCESSES.contains(&name.as_str()))
-        .collect()
+    process_names(tasklist).filter(|name| BUILD_PROCESSES.contains(&name.as_str())).collect()
+}
+
+/// The processes in `tasklist /FO CSV /NH`'s output that may hold the card:
+/// a server, a ninfer process, a GPU test.
+pub fn gpu_processes(tasklist: &str) -> Vec<String> {
+    process_names(tasklist).filter(|n| n == "ignis-server.exe" || n.starts_with("ninfer") || n.contains("_gpu-")).collect()
+}
+
+/// This process's `IGNIS_` variables, whatever their case (Windows reads
+/// `ignis_x` as `IGNIS_X`).
+fn ignis_vars() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    std::env::vars_os().filter(|(key, _)| key.to_string_lossy().to_ascii_uppercase().starts_with("IGNIS_")).collect()
 }
 
 /// A Windows tool by name, or from System32, which a PATH handed down
@@ -1216,10 +1227,8 @@ fn spawn_server(opts: &Options, exe: &Path, arm: Arm, dir: &Path, config: &Path)
     args.extend(opts.batch.spec_flags().iter().map(|s| s.to_string()));
     let mut cmd = Command::new(exe);
     cmd.args(&args).current_dir(dir).stdin(Stdio::null());
-    for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().to_ascii_uppercase().starts_with("IGNIS_") {
-            cmd.env_remove(&key);
-        }
+    for (key, _) in ignis_vars() {
+        cmd.env_remove(&key);
     }
     let mut env = vec![("IGNIS_ROUND_TIMING", "1")];
     env.extend(arm.switches().iter().copied());
@@ -1286,11 +1295,8 @@ pub fn run(opts: &Options) -> Result<(Vec<RepRecord>, Vec<CellSummary>), String>
         format!("{}  {}\n{}  {}\n", hashes[0].1, opts.baseline.display(), hashes[1].1, opts.branch.display()),
     )
     .map_err(|e| e.to_string())?;
-    let parent_env: Vec<String> = std::env::vars_os()
-        .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
-        .filter(|(k, _)| k.to_ascii_uppercase().starts_with("IGNIS_"))
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect();
+    let parent_env: Vec<String> =
+        ignis_vars().into_iter().map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.to_string_lossy())).collect();
     fs::write(opts.out.join("env-ignis.txt"), parent_env.join("\n")).map_err(|e| e.to_string())?;
     log.line(&format!(
         "batch {} legs {} reps {}; B {} N {}; this process's IGNIS_ variables (none reach a server): {}",
@@ -1345,12 +1351,7 @@ fn run_leg(
         return Err(format!("leg {index}: {} changed since the batch started", exe.display()));
     }
     wait_quiet(log, Duration::from_secs(1800))?;
-    let others: Vec<String> = tasklist()
-        .lines()
-        .filter_map(|l| l.split(',').next())
-        .map(|n| n.trim_matches('"').to_ascii_lowercase())
-        .filter(|n| n == "ignis-server.exe" || n.starts_with("ninfer") || n.contains("_gpu-"))
-        .collect();
+    let others = gpu_processes(&tasklist());
     if !others.is_empty() {
         return Err(format!("leg {index}: another GPU process runs ({}): nothing started", others.join(", ")));
     }
@@ -1657,12 +1658,15 @@ mod tests {
         let s = Shapes::from_metrics(text);
         assert_eq!(s, Shapes { base: 40.0, extended: 57.0, mixed: 3.0 });
         assert_eq!(s.minus(Shapes { base: 10.0, extended: 7.0, mixed: 3.0 }).total(), 80.0);
+        assert_eq!(s.plus(Shapes { base: 1.0, extended: 2.0, mixed: 3.0 }), Shapes { base: 41.0, extended: 59.0, mixed: 6.0 });
     }
 
     #[test]
     fn the_build_processes_are_found_in_tasklist() {
         let out = "\"System\",\"4\",\"Services\",\"0\",\"1 K\"\n\"rustc.exe\",\"88\",\"Console\",\"1\",\"9 K\"\n\"ignis-server.exe\",\"9\",\"Console\",\"1\",\"9 K\"\n\"LINK.EXE\",\"7\",\"Console\",\"1\",\"9 K\"\n";
         assert_eq!(build_processes(out), ["rustc.exe", "link.exe"]);
+        let gpu = "\"ninfer-serve.exe\",\"5\",\"Console\",\"1\",\"9 K\"\n\"round_identity_gpu-0a1b.exe\",\"6\",\"Console\",\"1\",\"9 K\"\n";
+        assert_eq!(gpu_processes(&format!("{out}{gpu}")), ["ignis-server.exe", "ninfer-serve.exe", "round_identity_gpu-0a1b.exe"]);
     }
 
     fn lane(first: f64, last: f64, tokens: u32, chunks: usize) -> LaneRecord {

@@ -466,9 +466,11 @@ fn the_vision_encoder_workspace_is_the_prefill_scratch_not_beside_it() {
 
 /// GitHub #336 (spec 27b-16gb/04 acceptance 1): every line that scales with
 /// the round follows the load's decode lanes, and at eight lanes the plan is
-/// main 75210360's to the byte. Two shapes: the `rtx5090` profile's 27B
-/// (917,504 tokens of hq-e8-2b, DFlash2 at 7, vision with the processor's
-/// 16,384-token item bound, 2,048-token chunks) and a 262,144-token text
+/// main 75210360's to the byte. Two shapes: a 27B load of 917,504 tokens of
+/// hq-e8-2b, DFlash2 at 7, vision with the processor's 16,384-token item
+/// bound and 2,048-token chunks (the `rtx5090` profile's shape when main
+/// 75210360 planned it, a sample here: the profile asks 1,048,576 tokens at
+/// 15 drafts) and a 262,144-token text
 /// load at 1,024; two device and sixteen host retained slots on both, so
 /// the lines the lanes do not move are there to stay put. Asked of the
 /// leaf's plan only, so nothing here touches the device.
