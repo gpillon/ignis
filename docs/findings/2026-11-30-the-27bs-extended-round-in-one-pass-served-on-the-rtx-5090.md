@@ -305,7 +305,7 @@ Inferred:
 
 - At long context the one pass pays what the kernel bench says it would, a little more served than benched (4.64
   against 4.32 ms an extended round), and #779 adds its share to every round; the extended round over the base round
-  at 253,440 tokens falls from 1.48 to about 1.26-1.27, as #778 and the guide estimated (1.47 and 1.27).
+  at 253,440 tokens falls from 1.48 to about 1.26-1.27, as #778 estimated (1.47 and 1.27).
 - At short context a second decode of the window costs little, and the one pass loses: on the bench the one-pass
   kernel itself is 7-12% slower than the two launches below 4,096 keys and its append kernel a little slower too; the
   served extended round's 0.2 ms is about twice what the bench reads at 1,024-2,048 keys, the rest not explained.
@@ -320,9 +320,9 @@ Inferred:
   answer from the one pass, and 0.1-0.2% on every short base round from the rest of the branch. Which path is the
   default is the owner's call; one captured graph serves every context, so a choice by context would put both paths in
   the graph (#778).
-- The cost table (`spec.shape_period_ratios`) leans conservative at long context, as the guide says: the one-lane
+- The cost table (`spec.shape_period_ratios`) leans conservative at long context: the one-lane
   extended round costs about 1.26-1.27 times a base round at 253,440 tokens, below the uniform entries at 2 to 4 lanes
-  measured at 3.5-5K tokens (1.29 to 1.363), which agrees with the guide's estimate (1.27).
+  measured at 3.5-5K tokens (1.29 to 1.363), which agrees with #778's estimate (1.27).
 - On this prompt at 253,440 tokens, main decoded slower at 15 drafts than at 7 (256.82 against 264.21 tok/s), the
   branch faster (288.29 against 268.12): over different texts (2,733 and 2,269 tokens), so it is not a verdict on the
   window, but the long-context case for 15 drafts is the one pass's.
