@@ -2832,19 +2832,20 @@ fn flash_next_runs_the_table_rope_scaling_resolves_to() {
 /// ADR 0057, ADR 0059: a switch resolves `auto` for the family it switches
 /// to, against that family's own context, and the shape it loads carries
 /// that table -- the 27B at 917,504 runs 3.5, Flash-Next at 589,824 runs
-/// 2.25, and back again. The `rtx5090` profile's two contexts are this case.
+/// 2.25, and back again. The `rtx5090` profile's two contexts are this case
+/// too, the 27B's 1,048,576 at 4.
 #[test]
 fn a_switch_resolves_each_familys_rope_table_against_its_own_context() {
     use crate::runtime::EngineShape;
     let scoped = ["--profile", "none", "--qwen38-model-max-context", "917504", "--qwen38flashnext-model-max-context", "589824", "--model-kv-format", "hq-e8-2b"];
-    for started in [config(&scoped), config(&[])] {
+    for (started, context, factor) in [(config(&scoped), 917_504, 3.5), (config(&[]), 1_048_576, 4.0)] {
         let qwen = started.for_family(ModelFamily::Qwen38_27b).unwrap();
-        assert_eq!((qwen.max_context, qwen.rope_scaling.factor()), (917_504, 3.5));
+        assert_eq!((qwen.max_context, qwen.rope_scaling.factor()), (context, factor));
         let (flash_next, _) = fit_to_family(&qwen, ModelFamily::FlashNext).unwrap();
         assert_eq!((flash_next.max_context, flash_next.rope_scaling.factor()), (589_824, 2.25));
         assert_eq!(EngineShape::from(&flash_next).rope_scaling, flash_next.rope_scaling);
         let (back, _) = fit_to_family(&flash_next, ModelFamily::Qwen38_27b).unwrap();
-        assert_eq!((back.max_context, back.rope_scaling.factor()), (917_504, 3.5));
+        assert_eq!((back.max_context, back.rope_scaling.factor()), (context, factor));
         assert_eq!(EngineShape::from(&back).rope_scaling, back.rope_scaling);
     }
 }
@@ -4642,7 +4643,7 @@ fn auto_on_a_5090_resolves_exactly_as_rtx5090_does() {
         assert_eq!(a.settings(), n.settings(), "{family:?}");
         assert_eq!(a.max_context, n.max_context, "{family:?}");
     }
-    assert_eq!(auto.for_family(ModelFamily::Qwen38_27b).unwrap().max_context, 917_504);
+    assert_eq!(auto.for_family(ModelFamily::Qwen38_27b).unwrap().max_context, 1_048_576);
 }
 
 // ── a card the kernels were not built for (GitHub #457) ─────────────────────

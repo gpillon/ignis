@@ -155,8 +155,8 @@ the lanes named, a context with room for the spare reservation still wins
 first; only when none has it does the load keep the largest context the plan
 holds, and the log says `one sequence only`. The `ignis.runtime.vram_plan` log
 event lists every step taken in `adapted`, empty when none was -- on the 5090
-under `rtx5090`, a 23.3 GB budget gave `decode_lanes 8 -> 1, max_context
-917504 -> 327680 (adapt_context_step 65536, one lane)`. `GET /v1/models`
+under `rtx5090`, a 22.3 GB budget gave `decode_lanes 8 -> 1, max_context
+1048576 -> 327680 (adapt_context_step 65536, one lane)`. `GET /v1/models`
 reports the same steps in `adapted`, beside the context the load runs
 (`max_model_len`) and its decode lanes (`decode_lanes`), while `GET /v1/config`
 keeps the values configured. When not even one step's context on one lane

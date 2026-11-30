@@ -89,7 +89,7 @@ The default: a 32 GB RTX 5090.
 
 | Field | 27B | Flash-Next |
 |---|---|---|
-| Context (`model.max_context`) | 917,504 | 589,824 |
+| Context (`model.max_context`) | 1,048,576 (from 0.11.2; 917,504 in 0.11.1) | 589,824 |
 | Vision | on, tower and pool in host RAM (`vision.residency: host`) | off; with `--vision-enabled` or after a switch from the 27B serving images, tower and pool in host RAM ([Flash-Next](../configuration/vision.md#flash-next)) |
 | Speculation | DFlash2, 15 draft tokens, mixed rounds (`spec.shape_policy: mixed`) | off |
 | Decode lanes | 8 (the default) | 3 |
@@ -99,21 +99,29 @@ The default: a 32 GB RTX 5090.
 
 Why each:
 
-- **The 27B's context and headroom.** Raising `max_context` under vision until
-  the plan refused it, then trading headroom down from 1,536 to 1,200 MiB, reached
-  917,504 tokens with DFlash2 still on; 950,272 is refused by 59 MB. The
+- **The 27B's context and headroom.** From 0.11.2 the profile asks for
+  1,048,576 tokens, the most the 27B's compressed-KV attention serves (0.11.1
+  asks for 917,504). Raising `max_context` under vision until the plan refused
+  it, then trading headroom down from 1,536 to 1,200 MiB, had reached 917,504
+  tokens with DFlash2 still on (950,272 refused by 59 MB, on 2026-10-21); the
   alternative trade, turning speculation off, reached about 864K tokens, and the
-  profile chose to keep DFlash2. Past the checkpoint's trained 262,144 positions
-  the `auto` rope scaling applies YaRN at `context / 262,144`: a factor of 3.5 for
-  the 27B and 2.25 for Flash-Next
+  profile chose to keep DFlash2. The plan holds 1,048,576 tokens unadapted with
+  at least 30,568 MiB free at start, the mixed rounds' graphs below included;
+  with less, a start
+  [adapts the context](../configuration/index.md) 65,536 tokens at a time,
+  983,040 holding from 29,992 MiB free and 917,504 from 29,416 MiB, so the
+  context a start keeps follows what the desktop holds. Past the checkpoint's
+  trained 262,144 positions the `auto` rope scaling applies YaRN at
+  `context / 262,144`: a factor of 4 for the 27B at 1,048,576 (3.5 at 917,504)
+  and 2.25 for Flash-Next
   ([ADR 0057](../../adr/0057-rope-scaling-is-auto-by-default.md),
   [ADR 0059](../../adr/0059-flash-next-applies-yarn-on-q-and-k.md)).
   The 27B holds its exception tensors in FP8 here
   ([`model.exception_weights`](../reference/configuration.md#modelexception_weights)),
-  which leaves the KV pool 534.6 MB more: the 917,504 tokens hold unadapted
-  with at least 28,483 MiB free at start, against 28,993 MiB with BF16, and on
-  2026-11-18, with 28,549 MiB free, BF16 adapted to 786,432 tokens and yarn:3
-  while FP8 kept them ([the finding](../../findings/2026-11-18-the-27bs-fp8-exception-weights-at-their-served-shape-on-the-rtx-5090.md)).
+  which leaves the KV pool 534.3 MB more: with BF16 the 1,048,576 tokens need at
+  least 31,077 MiB free at start. On 2026-11-18, at 917,504 tokens and with
+  28,549 MiB free, BF16 adapted to 786,432 tokens and yarn:3 while FP8 kept them
+  ([the finding](../../findings/2026-11-18-the-27bs-fp8-exception-weights-at-their-served-shape-on-the-rtx-5090.md)).
 - **DFlash2 at 15 drafts.** Each verify round
   takes the base shape, or the extended one while a request's text is
   predictable ([past seven drafts](speculative-decoding.md#past-seven-drafts-two-round-shapes)).
@@ -151,8 +159,9 @@ Why each:
   The load holds the graphs of all twelve mixes at these eight lanes, with or
   without a device retained slot: 66 MiB, at most 118 KV pages (7,552 tokens)
   of the pool, which is all it gives up of the pool
-  ([the VRAM plan](vram-plan.md#what-the-plan-counts)), so the 917,504 tokens
-  need 66 MiB more free at start than the 28,483 MiB above to hold unadapted
+  ([the VRAM plan](vram-plan.md#what-the-plan-counts)): under `aggregate` the
+  1,048,576 tokens hold unadapted with 66 MiB less free at start than the
+  30,568 MiB above
   ([finding](../../findings/2026-11-23-the-27bs-mixed-rounds-served-on-the-rtx-5090.md)).
   `--spec-backend dflash2 --spec-draft-tokens 15 --spec-shape-policy aggregate`
   gives the uniform rounds back (from 0.11.2 `--spec-shape-policy aggregate`
@@ -282,9 +291,11 @@ Why each:
   (`--spec-draft-tokens`): the load then holds the
   [extended round shape](speculative-decoding.md#past-seven-drafts-two-round-shapes)
   beside the base one, and at these two lanes the extended shape is the
-  larger, so it plans 41.5 MB more at 15 drafts, at most 71 KV pages (4,544
-  tokens) of the pool, 25.9 MB at 12 and 5.2 MB at 8 (planned on the RTX 5090
-  at this profile's shape). Its rounds are held on the RTX 5090 to a 7-draft
+  larger, so it plans 58.5 MB more at 15 drafts, at most 100 KV pages (6,400
+  tokens) of the pool, 36.6 MB at 12 and 7.4 MB at 8 (planned on the RTX 5090
+  at this profile's shape; from 0.11.2, whose extended round holds both its
+  chunks' attention at once on every card, 41.5, 25.9 and 5.2 MB in 0.11.1).
+  Its rounds are held on the RTX 5090 to a 7-draft
   load's tokens at these two lanes, and to the base round's numerical class
   at its test's 8 lanes and 262,144-token context, not at this profile's
   shape; whether it is faster on a 16 GB card is not measured, so the

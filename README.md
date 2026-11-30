@@ -33,7 +33,7 @@
     <td align="center"><b>~100 tok/s</b><br><sub>Flash-Next 125B MoE, one lane</sub></td>
     <td align="center"><b>7.11x</b><br><sub>KV capacity of BF16</sub></td>
     <td align="center"><b>~36 ms</b><br><sub>a decision, zero tokens decoded</sub></td>
-    <td align="center"><b>896K</b><br><sub>context, with vision and DFlash2</sub></td>
+    <td align="center"><b>1M</b><br><sub>context, YaRN x4, with vision and DFlash2</sub></td>
     <td align="center"><b>~7.9 s</b><br><sub>a 2048² image, end to end</sub></td>
   </tr>
 </table>
@@ -146,7 +146,7 @@ serves (YaRN x2, which the default `auto` rope scaling picks for it), DFlash2
 speculative decoding and image input; the Prometheus
 metrics the Playground's Monitor reads are on by default. A bare `ignis-server`
 already gets DFlash2 and image input from the built-in `rtx5090` profile, with
-an 896K context (YaRN x3.5). On a 16 GB card, run a bare `ignis-server`
+a 1M context (YaRN x4). On a 16 GB card, run a bare `ignis-server`
 instead: it takes the `rtx-16gb` profile and offers to fetch the 27B's
 16 GB artifact, while the flags above ask for a longer context than that card's KV
 pool holds. Flash-Next is `--model-id
@@ -273,7 +273,8 @@ guide's [Why ignis](https://gpillon.github.io/ignis/why-ignis/) section.
 - The retained checkpoints and prefixes live in **pinned host memory**, not in
   VRAM, so the KV pool gets that room: **475K -> ~680K tokens at level
   throughput**, measured on the 262,144-token default load of 2026-09-29 (the
-  5090 profile's pool is now 944,832 tokens at a 917,504 context)
+  5090 profile's pool now holds its 1,048,576-token context where the card has
+  30,568 MiB free at start)
   ([retained slots on the host](docs/findings/2026-09-28-retained-slots-on-the-host.md)).
 - Below KV-RAM, a **KV-disk** tier takes the state of an evicted sequence and
   gives it back where it stopped: a ~1 GB spill takes ~0.63 s beside two
@@ -517,8 +518,8 @@ guide's [Why ignis](https://gpillon.github.io/ignis/why-ignis/) section.
 
 - **`auto` by default**: both models are trained to **262,144 positions**, and
   rope scaling follows each model's context — no scaling up to 262,144, then
-  YaRN at `max_context / 262,144` (3.5 for the 27B's 917,504 on the 5090, 4 at
-  **1,048,576**; factor up to 64).
+  YaRN at `max_context / 262,144` (4 for the 27B's **1,048,576** on the 5090,
+  the most its attention serves; factor up to 64).
   `--model-rope-scaling yarn:F` or `none` overrides it. What a long-context
   probe must ask is a question about *relative* position — a literal needle
   at 320K is recalled with YaRN and without it. No probe so far separates the

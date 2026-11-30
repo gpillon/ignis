@@ -141,12 +141,14 @@ prompt reuse, and reads no config file (`support/decide_arms.rs`): a
 profile (chunk 2,048, DFlash2 at 7, vision on) with each of those values
 named as a flag, resolved with no file and no environment and loaded
 through the server's own load path. `s-bf16-yarn3` and `s-fp8-yarn3.5` are
-each exception weights' served shape on the RTX 5090; every other served
-arm moves one value from its weights' served shape. Which context a start
-keeps follows the VRAM free on the card at start (ADR 0065): under the
-profile's 1,200 MiB headroom, FP8 keeps the profile's 917,504 tokens with at
-least 28,483 MiB free and BF16 with at least 28,993 MiB, and each adapts
-below that; a 1,500 MiB headroom raises both by 300 MiB. With 28,549 MiB
+each exception weights' served shape on the RTX 5090 when the set was
+recorded, the profile then asking for 917,504 tokens (from 0.11.2 it asks
+for 1,048,576); every other served arm moves one value from its weights'
+served shape. Which context a start keeps follows the VRAM free on the card
+at start (ADR 0065): then, under the profile's 1,200 MiB headroom, FP8 kept
+917,504 tokens with at least 28,483 MiB free and BF16 with at least
+28,993 MiB, and each adapted below that; a 1,500 MiB headroom raised both by
+300 MiB. With 28,549 MiB
 free (2026-11-18) FP8 kept 917,504 and BF16 lowered them to 786,432, and so
 its rope to yarn:3, the two served shapes above; on a desktop holding about
 0.5 GB less (#675) BF16 kept 917,504 and yarn:3.5 too, which

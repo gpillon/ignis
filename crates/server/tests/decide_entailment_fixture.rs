@@ -79,7 +79,8 @@ fn the_inversion_pairs_share_a_claim_and_split_the_label() {
 /// GitHub #675: every arm names its exception weights, context and rope, and
 /// the shape it loads, resolved with no config file, is the one it names.
 /// The arms cover both exception weights on the harness and at each one's
-/// served shape on the RTX 5090, and under each every switch that moves
+/// served shape on the RTX 5090 when the set was recorded (2026-11-18, the
+/// `rtx5090` profile then at 917,504 tokens), and under each every switch that moves
 /// these reads: the rope table, the vendored GDN prefill, the int8 band and
 /// prompt reuse off.
 #[test]

@@ -164,7 +164,7 @@ LOOP_GUARD ?=
 
 # The GPU engine configuration (CUDA=1 only; the CPU mock gets none of it).
 # Defaults: the 27B's context left to the server -- the card class's profile
-# (`auto`): 917,504 tokens on the 5090, which the load adapts down to the
+# (`auto`): 1,048,576 tokens on the 5090, which the load adapts down to the
 # largest the free memory holds rather than refusing or dropping lanes (ADR
 # 0063; a context named here is explicit and never adapts) -- then
 # hq-e8-2b KV, DFlash2 speculation with a 7-token draft window. MAX_CONTEXT=n
@@ -239,7 +239,7 @@ VISION_MAX_TOKENS ?=
 # Empty (or `auto`) is the server's default: none up to 262,144 positions, the
 # linear table the checkpoint was trained with, else YaRN at the context /
 # 262,144 -- MAX_CONTEXT=524288 gets yarn:2 without being told, the 5090's
-# 917,504 yarn:3.5, and a context the load adapts its own. `none` forces
+# 1,048,576 yarn:4, and a context the load adapts its own. `none` forces
 # the linear table; `yarn:F` rescales the envelope by F, whatever the context.
 # The full spelling is `yarn:F[,t=<c>][,bf=<n>][,bs=<n>]`. A YaRN table
 # rescales every request's table, short ones included. Both models take it

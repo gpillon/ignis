@@ -221,13 +221,19 @@ void check_the_one_pass_switch() {
 }
 
 // GitHub #778: the reservation against every extended round's own workspace, at the 27B's envelope
-// of a 262,144-token pool and of the rtx5090 profile's 917,504 (hq-e8-2b alone there), over hq-e8-2b
-// and BF16.
+// of a 262,144-token pool and of the rtx5090 profile's 1,048,576, the most visible keys the attention
+// serves (hq-e8-2b alone there), over hq-e8-2b and BF16; and at that envelope the one pass serves every
+// extended width, both chunks on one split capacity.
 void check_the_reservation() {
   using ignis::extended_attention::reserved_bytes;
   using ignis::extended_attention::workspace_bytes;
   constexpr std::int32_t kExtendedLanes = 4;
-  for (const std::uint32_t context : {262144u, 917504u}) {
+  for (std::int32_t width = kBaseColumns + 1; width <= kExtendedColumns; ++width) {
+    const ninfer::ops::GqaExecutionEnvelope limit{1, ninfer::ops::kGqaAttentionMaximumVisibleKeys};
+    check(ignis::hq_decode_attention::serves_one_pass(kQHeads, width, DType::U8, limit),
+          "hq-e8-2b, " + std::to_string(width) + " columns, 1,048,576 keys: the one pass serves the call");
+  }
+  for (const std::uint32_t context : {262144u, ninfer::ops::kGqaAttentionMaximumVisibleKeys}) {
     const ninfer::ops::GqaExecutionEnvelope envelope{1, context};
     for (const DType dtype : {DType::U8, DType::BF16}) {
       if (context > ninfer::ops::kGqaAttentionMaximumLinearVisibleKeys && dtype == DType::BF16) {
@@ -279,11 +285,11 @@ void check_the_reservation() {
     }
   }
   // The bytes, for the record: one pass against the chunk loop at the rtx5090 profile's context.
-  const ninfer::ops::GqaExecutionEnvelope envelope{1, 917504u};
+  const ninfer::ops::GqaExecutionEnvelope envelope{1, ninfer::ops::kGqaAttentionMaximumVisibleKeys};
   for (std::int32_t lanes = 1; lanes <= kExtendedLanes; ++lanes) {
     const std::size_t loop = workspace_bytes(Route::kOurs, DType::U8, envelope, lanes, kExtendedColumns);
     const std::size_t one = workspace_bytes(Route::kOursOnePass, DType::U8, envelope, lanes, kExtendedColumns);
-    std::printf("     %d lane(s), 16 columns, 917,504 keys: the chunk loop %zu bytes, the one pass %zu (+%zu); "
+    std::printf("     %d lane(s), 16 columns, 1,048,576 keys: the chunk loop %zu bytes, the one pass %zu (+%zu); "
                 "reserved at %d extended of %d lanes: %zu\n",
                 lanes, loop, one, one - loop, lanes, lanes,
                 reserved_bytes(DType::U8, envelope, lanes, lanes, kExtendedColumns, true));

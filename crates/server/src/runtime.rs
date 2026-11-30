@@ -2574,11 +2574,11 @@ mod tests {
         assert_eq!(shape.adapt_ladder, crate::adaptation::Ladder { context_step: 65_536, spare_tokens: 65_536 });
         let ladder = rtx5090_27b(&["--model-adapt-context-step", "131072", "--vram-adapt-spare-tokens", "0"]).adapt_ladder;
         assert_eq!(ladder, crate::adaptation::Ladder { context_step: 131_072, spare_tokens: 0 }, "the fields reach the shape");
-        assert_eq!((shape.max_context, shape.rope_scaling.factor()), (917_504, 3.5));
+        assert_eq!((shape.max_context, shape.rope_scaling.factor()), (1_048_576, 4.0));
         let start = shape.adaptation_start();
         assert_eq!(
             start,
-            Attempt { max_context: 917_504, decode_lanes: 8, draft_head: Some(ProposalHead::Full), prefill_chunk_solo: 2048 }
+            Attempt { max_context: 1_048_576, decode_lanes: 8, draft_head: Some(ProposalHead::Full), prefill_chunk_solo: 2048 }
         );
         assert_eq!(shape.at(start), shape, "at its own values, itself");
         // GitHub #489: a wider solo width planned is the shape's from then on.

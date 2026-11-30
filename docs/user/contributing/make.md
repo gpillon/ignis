@@ -42,9 +42,9 @@ the settings every model shares (`BIND`, `API_KEY`, `IDLE_UNLOAD`, ...) apply as
 before. `make config MODEL=image` prints the server command.
 
 With `CUDA=1` the server starts with the 27B's context left to the profile
-(`MAX_CONTEXT` empty: 917,504 tokens under `rtx5090`, adapted down to what the
+(`MAX_CONTEXT` empty: 1,048,576 tokens under `rtx5090`, adapted down to what the
 card has free, [Adaptation](../configuration/index.md)) and the server's `auto` rope scaling
-(`yarn:3.5` there, the table that stretches the checkpoint's trained 262,144
+(`yarn:4` there, the table that stretches the checkpoint's trained 262,144
 positions to the context; `MAX_CONTEXT=524288` names a context, `yarn:2`, that
 never adapts; the gate legs ran at `MAX_CONTEXT=262144 ROPE_SCALING=none`) --
 `KV_FORMAT=hq-e8-2b`,
