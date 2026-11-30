@@ -69,7 +69,12 @@
 // inside a split, at 1..4 lanes over six histories, three with the ring
 // slots under the call cleared (the band's saved bits clear: chunk 0 reads
 // those keys as code rows) and three with the marks a prefill left (set:
-// chunk 0 reads the band's saved side rows).
+// chunk 0 reads the band's saved side rows). Before any case, 32,768 launches
+// of the one pass back to back on each of five shapes of short lanes, where
+// its register handover once hung, each 64 waited for at most 10 s; and
+// IGNIS_HQ_ONEPASS_SOAK=<n> (unset: none) launches it n times the same way
+// before each case's own runs, a soak of the handover over every shape, for a
+// hang alone.
 //
 // The route is Blackwell's (its image is in the sm_120a set only), so this
 // test carries the sm120a-only label and fails on a card without the image.
@@ -111,6 +116,10 @@
 namespace {
 
 int g_failed = 0;
+// GitHub #778: IGNIS_HQ_ONEPASS_SOAK, the one pass's launches before each case's own runs (0, unset:
+// none), and the launches it made.
+int g_soak = 0;
+long long g_soak_launches = 0;
 
 void check(bool ok, const std::string &label) {
   if (!ok) {
@@ -158,6 +167,13 @@ constexpr std::int32_t kHistory[kMaxLanes] = {2500, 700, 131, 40};
 constexpr std::uint32_t kLongContext = 16448;
 constexpr std::int32_t kLongSequences = 6;
 constexpr std::int32_t kLongHistory[kLongSequences] = {8190, 16382, 3063, 10743, 1815, 2500};
+// GitHub #778: the stress pool's histories, each lane at most 528 keys, so that no band key is past
+// the 32 sinks and a call launched again gives the same bytes: a lane whose windows (18 and 26 keys)
+// are shorter than one tile; a lane whose chunk 0 has one split fewer than chunk 1 (windows 252 and
+// 260: 4 and 5 splits of 64 keys, the fifth one tile that chunk 1 alone owns); and the first pool's
+// two short lanes.
+constexpr std::int32_t kStressSequences = 4;
+constexpr std::int32_t kStressHistory[kStressSequences] = {10, 244, 40, 131};
 
 // ---- the committed real-row fixture ---------------------------------------------
 //
@@ -632,6 +648,8 @@ Result run(const Bench &bench, const Fixture &fx, const Case &c, Route route, in
       break;
     }
     }
+    // Every route that runs the one pass waits with the bound, so that a hang names its call.
+    if (route == Route::OursOnePass || route == Route::CheckedPartials) { finish_or_leave(bench.stream, label, repeat); }
     CUDA_FATAL(cudaStreamSynchronize(bench.stream));
     CUDA_FATAL(cudaGetLastError());
   } catch (const std::exception &e) {
@@ -729,6 +747,15 @@ std::size_t hold_partials(const Case &c, const Result &want, Route wanted, const
 // counts added to the bench's). The count of differing bytes.
 std::size_t hold_one_pass(Bench &bench, const Fixture &fx, const Case &c, const Result &ours) {
   std::size_t total = 0;
+  // GitHub #778: the soak, for a hang alone: IGNIS_HQ_ONEPASS_SOAK launches back to back, each 64
+  // waited for at most 10 s. Nothing of them is compared: over a band a call launched again does not
+  // give the same bytes (its append saves the ring rows the launch before it wrote), and the blocks'
+  // shapes, which the register handover follows, read the positions and the valid columns alone. The
+  // runs below start again from the pool's bytes.
+  if (g_soak > 0) {
+    (void)run(bench, fx, c, Route::OnePassPartials, 0x7F, g_soak);
+    g_soak_launches += g_soak;
+  }
   const Result one = run(bench, fx, c, Route::OursOnePass, 0x7F);
   total += hold(c, ours, Route::Ours, one, Route::OursOnePass);
   const Result loop = run(bench, fx, c, Route::LoopPartials, 0x7F);
@@ -888,6 +915,14 @@ int main() {
     }
   }
   const Fixture fx = load_fixture();
+  if (const char *soak = std::getenv("IGNIS_HQ_ONEPASS_SOAK"); soak != nullptr && *soak != '\0') {
+    g_soak = std::atoi(soak);
+    if (g_soak <= 0) {
+      std::fprintf(stderr, "FATAL: IGNIS_HQ_ONEPASS_SOAK=%s: a positive count of launches a case\n", soak);
+      return EXIT_FAILURE;
+    }
+    std::printf("soak: %d launches of the one pass before each case's own runs\n", g_soak);
+  }
 
   // The pool: four lanes of `kContext` tokens.
   Bench bench = make_bench(fx, kContext, std::vector<std::int32_t>(kHistory, kHistory + kMaxLanes));
@@ -906,15 +941,32 @@ int main() {
   // no release to wait for, so their producers can finish before the consumers have taken their
   // registers. 32,768 launches back to back, each 64 waited for at most 10 s, then held to the
   // chunk loop (before the fix, about one launch in 9,000 never finished).
-  {
-    const Case stress{2, kMaxWidth, {}, {3, 2}};
-    const Result ours = run(bench, fx, stress, Route::Ours, 0x7F);
-    const Result loop = run(bench, fx, stress, Route::LoopPartials, 0x7F);
-    const Result again = run(bench, fx, stress, Route::OnePassPartials, 0x7F, 32768);
-    const std::size_t n = hold(stress, ours, Route::Ours, again, Route::OnePassPartials) +
-                          hold_partials(stress, loop, Route::LoopPartials, again, Route::OnePassPartials);
+  const auto stress = [&fx](Bench &pool, const Case &c) {
+    const Result ours = run(pool, fx, c, Route::Ours, 0x7F);
+    const Result loop = run(pool, fx, c, Route::LoopPartials, 0x7F);
+    const Result again = run(pool, fx, c, Route::OnePassPartials, 0x7F, 32768);
+    const std::size_t n = hold(c, ours, Route::Ours, again, Route::OnePassPartials) +
+                          hold_partials(c, loop, Route::LoopPartials, again, Route::OnePassPartials);
     std::printf("%s: 32768 launches of the one pass, each finished; bytes differing from the chunk loop's: %zu\n",
-                stress.name().c_str(), n);
+                c.name().c_str(), n);
+  };
+  stress(bench, Case{2, kMaxWidth, {}, {3, 2}});
+  // Then the blocks that stress has none of, on a pool of short lanes (kStressHistory), the same way: a
+  // lane whose window is shorter than one tile, alone; four lanes, among them that lane and one whose
+  // chunk 1 owns a split chunk 0 has not (its block serves chunk 1 alone, its chunk 0 set taking its
+  // registers and releasing every entry unread); three lanes, one with a valid prefix of 8 (chunk 1
+  // neutral in every block of the lane) and one of 9 (chunk 1 of one column); and chunk 1 of four
+  // columns. A block whose two chunks are both neutral returns before either register move, and every
+  // other block holds at least one tile, two ring entries, so its producers always have a last entry
+  // to wait on (kernel/src/hq_verify_onepass.cuh).
+  {
+    Bench short_lanes =
+        make_bench(fx, kContext, std::vector<std::int32_t>(kStressHistory, kStressHistory + kStressSequences));
+    for (const Case &c : {Case{1, kMaxWidth, {}, {0}}, Case{4, kMaxWidth, {}, {0, 1, 2, 3}},
+                          Case{3, kMaxWidth, {8, 16, 9}, {1, 0, 3}}, Case{2, 12, {}, {1, 2}}}) {
+      stress(short_lanes, c);
+    }
+    free_bench(short_lanes);
   }
 
   int cases = 0;
@@ -1036,6 +1088,10 @@ int main() {
   for (int i = 0; i < ignis_hq_verify::kHqOnePassCensusWords; ++i) { census[i] += wide.census[i]; }
   free_bench(wide);
 
+  if (g_soak > 0) {
+    std::printf("soak: %lld launches of the one pass over %d shapes, each finished within 10 s\n", g_soak_launches,
+                cases + wide_cases);
+  }
   // The check proves something only where both paths ran.
   std::printf("the checked kernel: %u blocks on the fast path, %u on the general path; %u entries and %u rows "
               "differing\n",
