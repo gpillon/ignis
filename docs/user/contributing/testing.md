@@ -251,12 +251,14 @@ the other. They are no configuration fields: `GET /v1/config` and
   comparison a speed measurement of the one pass needs. The bytes are the
   same, output, cache and both chunks' partials
   (`ignis_kernel_hq_verify_chunked_exact_test`, past 696,320 keys
-  `ignis_kernel_hq_long_window_test`). The one pass runs on Blackwell's
-  arch-specific build alone (an RTX 50 or RTX PRO card); wherever the extended
-  round's chunks are the vendored ones (`IGNIS_EXTENDED_ATTENTION` above), the
-  variable moves nothing. The VRAM plan reserves the one pass's workspace, both
-  chunks' partials at once, on every card and under either value, since the
-  variable is read after the plan. A load at 7 drafts
+  `ignis_kernel_hq_long_window_test`), so are the tokens (the round identity
+  test below, arms `extended-one-pass-off` and `extended-one-pass-off-mixed`).
+  The one pass runs on Blackwell's arch-specific build alone (an RTX 50 or RTX
+  PRO card); wherever the extended round's chunks are the vendored ones
+  (`IGNIS_EXTENDED_ATTENTION` above), the variable moves nothing. The VRAM plan
+  reserves the one pass's workspace, both chunks' partials at once, on every
+  card and under either value, since the variable is read after the plan. A
+  load at 7 drafts
   or fewer, an MTP load and Flash-Next never read it; any other value refuses
   the load, naming the variable. `ignis_kernel_hq_verify_chunked_exact_test`
   first launches the one pass 32,768 times back to back on each of five shapes
