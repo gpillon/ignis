@@ -41,6 +41,15 @@
 //!   alone first so that every lane of a timed rep decodes from its retained
 //!   prompt.
 //!
+//! The prompts file (`--prompts`) keeps the 4-lane cell's landed soups, and
+//! may give the short cells' texts in place of ignis's own (its `short`
+//! object, [`ShortText`]): per text the one-lane request's messages, each
+//! in-flight lane's, the caps and, for a text that is not greedy, a sampling.
+//! A sampled lane's seed comes from the base seed, the rep and the lane, so
+//! each rep is a draw of its own and every arm draws the same ones: a sampled
+//! one-lane cell's texts are held alike across arms, not within one. A prompts
+//! file that does not parse voids the batch.
+//!
 //! A one-lane rep's rate is its request's tokens after the first over the time
 //! from its first streamed chunk to its last; an in-flight rep's, the tokens
 //! of its lanes over the time from the send to its last chunk; a long
@@ -70,6 +79,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::client::{Endpoint, HttpEndpoint, Request};
+use crate::sampling::Sampling;
 use crate::small_card::parse_prometheus;
 use crate::time::{unix_now, utc_timestamp};
 use crate::trace::RequestClass;
@@ -429,12 +439,14 @@ pub struct Cell {
     pub name: String,
     pub text: Text,
     pub lanes: usize,
+    /// The prompts file samples its text: a rep is a draw of its own.
+    pub sampled: bool,
 }
 
 impl Cell {
     pub fn new(text: Text, lanes: usize) -> Self {
         let name = if lanes == 1 { text.name().to_string() } else { format!("{}-x{lanes}", text.name()) };
-        Self { name, text, lanes }
+        Self { name, text, lanes, sampled: false }
     }
 
     /// What a lane may generate. A request reserves its prompt and its
@@ -815,7 +827,9 @@ pub fn summarize(records: &[RepRecord], cells: &[Cell]) -> Vec<CellSummary> {
             flags.push(format!("N1 slower than B by {:.2}%, past the spread {:.2}%", -100.0 * c.change, 100.0 * c.spread));
         }
         if cell.lanes == 1 {
-            for a in &arms {
+            // A sampled cell draws a text a rep: its texts are held alike
+            // across arms only.
+            for a in arms.iter().filter(|_| !cell.sampled) {
                 if a.texts.len() > 1 {
                     flags.push(format!("{} wrote {} texts", a.arm.name(), a.texts.len()));
                 }
@@ -911,7 +925,8 @@ pub struct Options {
     pub legs: Vec<Arm>,
     pub reps: usize,
     pub out: PathBuf,
-    /// Where the 4-lane cell's landed soups are kept across batches.
+    /// The prompts file: the 4-lane cell's landed soups, kept across
+    /// batches, and the short cells' texts when it gives them.
     pub prompts: PathBuf,
     /// Only these cells, by name (`None`: the batch's).
     pub cells: Option<Vec<String>>,
@@ -1007,10 +1022,123 @@ fn read_from(path: &Path, offset: u64) -> (String, u64) {
     (String::from_utf8_lossy(&buf[..whole]).into_owned(), offset + whole as u64)
 }
 
-/// The landed soups: A and B as recorded, C and D once landed.
+/// The prompts file: the landed soups (A and B as recorded, C and D once
+/// landed) and, when it gives them, the short cells' texts.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Prompts {
+    #[serde(default)]
     pub cd: Vec<Soup>,
+    /// `None`: ignis's own short prompts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short: Option<ShortTexts>,
+}
+
+/// The short cells' texts a prompts file gives, one for each.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShortTexts {
+    pub conv: ShortText,
+    pub json: ShortText,
+    pub prose: ShortText,
+}
+
+/// One short text as a prompts file gives it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShortText {
+    /// The one-lane request's messages.
+    pub messages: Value,
+    /// In-flight lane `k` (from 1) sends `lanes[k - 1]`.
+    #[serde(default)]
+    pub lanes: Vec<Value>,
+    pub max_tokens: u32,
+    /// In flight; `None`: [`ShortText::max_tokens`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_flight_max_tokens: Option<u32>,
+    /// `None`: greedy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling: Option<Sampling>,
+}
+
+impl Prompts {
+    /// The text the prompts file gives for `text`, if any.
+    pub fn short_text(&self, text: Text) -> Option<&ShortText> {
+        let short = self.short.as_ref()?;
+        match text {
+            Text::Conv => Some(&short.conv),
+            Text::Json => Some(&short.json),
+            Text::Prose => Some(&short.prose),
+            Text::Long => None,
+        }
+    }
+}
+
+/// A prompts file's text, refused when it does not parse or a message list
+/// is not a non-empty array.
+pub fn parse_prompts(text: &str) -> Result<Prompts, String> {
+    let prompts: Prompts = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    for t in [Text::Conv, Text::Json, Text::Prose] {
+        let Some(short) = prompts.short_text(t) else { continue };
+        for messages in std::iter::once(&short.messages).chain(&short.lanes) {
+            if !messages.as_array().is_some_and(|m| !m.is_empty()) {
+                return Err(format!("short.{}: a message list is not a non-empty array", t.name()));
+            }
+        }
+    }
+    Ok(prompts)
+}
+
+/// The prompts file at `path`: none there is no soup landed and ignis's own
+/// short prompts; one that does not parse is an error, never read as none.
+pub fn read_prompts(path: &Path) -> Result<Prompts, String> {
+    match fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Prompts::default()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+        Ok(text) => parse_prompts(&text).map_err(|e| format!("{}: {e}", path.display())),
+    }
+}
+
+/// What a rep of a cell sends: each lane's variant and messages, the cap and
+/// the sampling (`None`: greedy).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CellRequest {
+    pub bodies: Vec<(usize, Value)>,
+    pub max_tokens: u32,
+    pub sampling: Option<Sampling>,
+}
+
+/// A cell's request: a long cell's soups, a short cell's text from the
+/// prompts file when it gives one, else ignis's own.
+pub fn cell_request(cell: &Cell, prompts: &Prompts, soups: &[Soup]) -> Result<CellRequest, String> {
+    let request = match (cell.text, prompts.short_text(cell.text)) {
+        (Text::Long, _) => CellRequest {
+            bodies: soups.iter().take(cell.lanes).enumerate().map(|(i, s)| (i, soup_messages(s))).collect(),
+            max_tokens: cell.max_tokens(),
+            sampling: None,
+        },
+        (_, Some(short)) => CellRequest {
+            bodies: if cell.lanes == 1 {
+                vec![(0, short.messages.clone())]
+            } else {
+                short.lanes.iter().take(cell.lanes).enumerate().map(|(i, m)| (i + 1, m.clone())).collect()
+            },
+            max_tokens: if cell.lanes == 1 { short.max_tokens } else { short.in_flight_max_tokens.unwrap_or(short.max_tokens) },
+            sampling: short.sampling,
+        },
+        (text, None) => CellRequest {
+            bodies: if cell.lanes == 1 {
+                vec![(0, short_messages(text, 0))]
+            } else {
+                (1..=cell.lanes).map(|k| (k, short_messages(text, k))).collect()
+            },
+            max_tokens: cell.max_tokens(),
+            sampling: None,
+        },
+    };
+    if request.bodies.len() != cell.lanes {
+        return Err(format!("cell {}: {} prompts for {} lanes", cell.name, request.bodies.len(), cell.lanes));
+    }
+    Ok(request)
 }
 
 /// One server start and what watches it.
@@ -1079,9 +1207,17 @@ impl Leg<'_> {
     }
 
     /// Send `bodies` at once, each a request's messages; every lane's
-    /// outcome or the first error.
-    fn send(&self, bodies: &[(usize, Value)], max_tokens: u32, timeout: Duration) -> Result<(Vec<LaneRecord>, Vec<Vec<f64>>, f64), String> {
-        let ep = self.endpoint(timeout);
+    /// outcome or the first error. A sampled lane's seed comes from the
+    /// base seed and its request id, `rep` and the lane's variant.
+    fn send(
+        &self,
+        bodies: &[(usize, Value)],
+        max_tokens: u32,
+        timeout: Duration,
+        sampling: Option<Sampling>,
+        rep: usize,
+    ) -> Result<(Vec<LaneRecord>, Vec<Vec<f64>>, f64), String> {
+        let ep = self.endpoint(timeout).with_sampling(sampling);
         let start = Instant::now();
         let results: Vec<Result<(LaneRecord, Vec<f64>), String>> = std::thread::scope(|s| {
             let handles: Vec<_> = bodies
@@ -1091,7 +1227,7 @@ impl Leg<'_> {
                     let watch = &self.watch;
                     s.spawn(move || {
                         let req = Request {
-                            id: format!("{variant}"),
+                            id: format!("{rep}-{variant}"),
                             class: RequestClass::Main,
                             prompt: json!({ "messages": messages }).to_string(),
                             max_tokens,
@@ -1151,14 +1287,14 @@ impl Leg<'_> {
         (done, err.lines().filter_map(parse_round_timing).collect())
     }
 
-    fn rep(&mut self, cell: &Cell, rep: usize, bodies: &[(usize, Value)], spec: bool) -> Result<RepRecord, String> {
+    fn rep(&mut self, cell: &Cell, rep: usize, request: &CellRequest, spec: bool) -> Result<RepRecord, String> {
         let (_, offset) = read_from(&self.server.log, self.log_offset);
         self.log_offset = offset;
         let (_, offset) = read_from(&self.server.err, self.err_offset);
         self.err_offset = offset;
         let before = self.metrics().map(|m| Shapes::from_metrics(&m));
         let timeout = if cell.text == Text::Long { Duration::from_secs(1800) } else { Duration::from_secs(600) };
-        let (mut lanes, times, wall) = self.send(bodies, cell.max_tokens(), timeout)?;
+        let (mut lanes, times, wall) = self.send(&request.bodies, request.max_tokens, timeout, request.sampling, rep)?;
         let (done, timing) = self.read_logs(lanes.len());
         let mut after = self.metrics().map(|m| Shapes::from_metrics(&m));
         let waited = Instant::now();
@@ -1307,13 +1443,14 @@ pub fn run(opts: &Options) -> Result<(Vec<RepRecord>, Vec<CellSummary>), String>
         &hashes[1].1[..12],
         if parent_env.is_empty() { "none".to_string() } else { parent_env.iter().map(|e| e.split('=').next().unwrap_or("")).collect::<Vec<_>>().join(", ") }
     ));
+    let mut prompts = read_prompts(&opts.prompts)?;
     let cells: Vec<Cell> = opts
         .batch
         .cells()
         .into_iter()
         .filter(|c| opts.cells.as_ref().map_or(true, |names| names.contains(&c.name)))
+        .map(|c| Cell { sampled: prompts.short_text(c.text).is_some_and(|t| t.sampling.is_some()), ..c })
         .collect();
-    let mut prompts: Prompts = fs::read_to_string(&opts.prompts).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     let mut records = Vec::new();
     let client = opts.out.join("client.jsonl");
     for (index, &arm) in opts.legs.iter().enumerate() {
@@ -1481,8 +1618,8 @@ fn drive_leg(leg: &mut Leg<'_>, cells: &[Cell], prompts: &mut Prompts) -> Result
     let warm = |i: usize| {
         json!([{ "role": "user", "content": format!("{} This is warm-up list {i}.", JSON_ASK.replace("40 objects", "6 objects")) }])
     };
-    leg.send(&[(0, warm(0))], 400, Duration::from_secs(600))?;
-    leg.send(&[(1, warm(1)), (2, warm(2))], 400, Duration::from_secs(600))?;
+    leg.send(&[(0, warm(0))], 400, Duration::from_secs(600), None, 0)?;
+    leg.send(&[(1, warm(1)), (2, warm(2))], 400, Duration::from_secs(600), None, 0)?;
     let spec = leg.opts.batch != Batch::Plain;
     let mut soups = vec![SOUP_A, SOUP_B];
     if cells.iter().any(|c| c.text == Text::Long) {
@@ -1507,23 +1644,16 @@ fn drive_leg(leg: &mut Leg<'_>, cells: &[Cell], prompts: &mut Prompts) -> Result
     }
     let mut records = Vec::new();
     for cell in cells {
-        let bodies: Vec<(usize, Value)> = match (cell.text, cell.lanes) {
-            (Text::Long, n) => soups.iter().take(n).enumerate().map(|(i, s)| (i, soup_messages(s))).collect(),
-            (text, 1) => vec![(0, short_messages(text, 0))],
-            (text, n) => (1..=n).map(|k| (k, short_messages(text, k))).collect(),
-        };
-        if bodies.len() != cell.lanes {
-            return Err(format!("cell {}: {} prompts for {} lanes", cell.name, bodies.len(), cell.lanes));
-        }
+        let request = cell_request(cell, prompts, &soups)?;
         for rep in 1..=leg.opts.reps {
             // A long rep of several lanes: each prompt alone first, so that
             // every lane of the timed rep decodes from its retained prompt.
             if cell.text == Text::Long && cell.lanes > 1 {
-                for body in &bodies {
-                    leg.send(std::slice::from_ref(body), 1, Duration::from_secs(1800))?;
+                for body in &request.bodies {
+                    leg.send(std::slice::from_ref(body), 1, Duration::from_secs(1800), None, rep)?;
                 }
             }
-            let record = leg.rep(cell, rep, &bodies, spec)?;
+            let record = leg.rep(cell, rep, &request, spec)?;
             if cell.text == Text::Long {
                 if let Some(l) = record.lanes.iter().find(|l| l.prompt_tokens != Some(LONG_TOKENS as u32)) {
                     return Err(format!("cell {} rep {rep}: a lane's prompt was {:?} tokens", cell.name, l.prompt_tokens));
@@ -1805,5 +1935,66 @@ mod tests {
         apart.window_ms = window_ms(&apart.lanes);
         let flags = &summarize(&[together, apart], &cells)[0].flags;
         assert_eq!(flags, &["leg 2 rep 1: the lanes decoded together for 6000 of 15000 ms"]);
+    }
+
+    fn user(content: &str) -> Value {
+        json!([{ "role": "user", "content": content }])
+    }
+
+    /// A prompts file may give the short cells' texts: one lane sends the
+    /// one-lane messages, in-flight lane k its own list, each at its cap and
+    /// sampling. The soups' landing rewrites the file, and the texts survive
+    /// it. Without them a cell sends ignis's own; a file that does not parse
+    /// is refused, never read as no texts.
+    #[test]
+    fn a_prompts_file_may_give_the_short_texts() {
+        let file = json!({ "cd": [], "short": {
+            "conv": { "messages": user("Tell me about tides."), "lanes": [user("A. Tell me about tides."), user("B. Tell me about tides.")],
+                      "max_tokens": 900, "sampling": { "temperature": 0.6, "top_p": 0.8, "top_k": 20, "base_seed": 7 } },
+            "json": { "messages": user("Three primes as JSON."), "lanes": [user("A. Three primes as JSON."), user("B. Three primes as JSON.")],
+                      "max_tokens": 8192, "in_flight_max_tokens": 4096 },
+            "prose": { "messages": user("A poem about rain."), "max_tokens": 1200 }
+        }});
+        let prompts = parse_prompts(&file.to_string()).unwrap();
+        let one = cell_request(&Cell::new(Text::Json, 1), &prompts, &[]).unwrap();
+        assert_eq!(one, CellRequest { bodies: vec![(0, user("Three primes as JSON."))], max_tokens: 8192, sampling: None });
+        let two = cell_request(&Cell::new(Text::Json, 2), &prompts, &[]).unwrap();
+        assert_eq!(two.bodies, [(1, user("A. Three primes as JSON.")), (2, user("B. Three primes as JSON."))]);
+        assert_eq!(two.max_tokens, 4096);
+        let conv = cell_request(&Cell::new(Text::Conv, 2), &prompts, &[]).unwrap();
+        assert_eq!((conv.max_tokens, conv.sampling.map(|s| (s.temperature, s.base_seed))), (900, Some((0.6, 7))));
+        assert_eq!(cell_request(&Cell::new(Text::Prose, 2), &prompts, &[]).unwrap_err(), "cell prose-x2: 0 prompts for 2 lanes");
+        let again = parse_prompts(&serde_json::to_string_pretty(&prompts).unwrap()).unwrap();
+        assert_eq!(again.short, prompts.short);
+
+        let own = cell_request(&Cell::new(Text::Json, 2), &Prompts::default(), &[]).unwrap();
+        assert_eq!(own.bodies, [(1, short_messages(Text::Json, 1)), (2, short_messages(Text::Json, 2))]);
+        assert_eq!((own.max_tokens, own.sampling), (4000, None));
+        assert!(parse_prompts(r#"{"cd": []}"#).unwrap().short.is_none());
+
+        assert!(parse_prompts("{not json").is_err());
+        assert!(parse_prompts(r#"{"short": {"conv": {}}}"#).is_err());
+        let mut empty = file.clone();
+        empty["short"]["prose"]["messages"] = json!([]);
+        assert_eq!(parse_prompts(&empty.to_string()).unwrap_err(), "short.prose: a message list is not a non-empty array");
+        let missing = std::env::temp_dir().join(format!("ignis-bench-round-arms-none-{}.json", std::process::id()));
+        assert!(read_prompts(&missing).unwrap().short.is_none());
+    }
+
+    /// A sampled one-lane cell draws a text a rep, the same draws in every
+    /// arm: an arm's several texts pass, a draw that differs between arms is
+    /// flagged. A greedy cell's several texts are flagged.
+    #[test]
+    fn a_sampled_cell_is_held_to_the_same_draws_in_every_arm() {
+        let sampled = Cell { sampled: true, ..Cell::new(Text::Prose, 1) };
+        let mut records = Vec::new();
+        for (leg, arm) in [Arm::B, Arm::N1, Arm::N1, Arm::B].into_iter().enumerate() {
+            records.push(rep(leg + 1, arm, "prose", 180.0, "draw-1"));
+            records.push(RepRecord { rep: 2, ..rep(leg + 1, arm, "prose", 181.0, "draw-2") });
+        }
+        assert!(summarize(&records, &[sampled.clone()])[0].flags.is_empty());
+        assert_eq!(summarize(&records, &[Cell::new(Text::Prose, 1)])[0].flags, ["B wrote 2 texts", "N1 wrote 2 texts"]);
+        records[2].lanes[0].text_sha256 = "draw-3".into();
+        assert_eq!(summarize(&records, &[sampled])[0].flags, ["N1 and B wrote different texts"]);
     }
 }

@@ -285,6 +285,15 @@ make bench-round-arms ROUND_ARMS_BASELINE=<baseline>/ignis-server.exe \
   retained prompt. A request reserves its prompt and its `max_tokens` whole,
   so the four long lanes generate up to 4,096 tokens each, the most that lets
   all four fit a 262,144-token load's pool and decode together.
+- **Other short texts.** The `--prompts` file may give the short cells' texts
+  in place of ignis's own: a `short` object with `conv`, `json` and `prose`,
+  each its one-lane `messages`, its in-flight `lanes` (lane k sends the k-th
+  list), `max_tokens`, an optional `in_flight_max_tokens` and an optional
+  `sampling` (`temperature`, `top_p`, `top_k`, `base_seed`). A sampled lane's
+  seed comes from the base seed, the rep and the lane, so each rep is a draw of
+  its own and every arm draws the same ones: a sampled one-lane cell's texts are
+  held alike across arms, not within one. A prompts file that does not parse
+  voids the batch.
 - **What it checks.** Before each leg: no build process, no other GPU process,
   the card under 8 GiB, the ports free. During it: a build process seen voids
   the batch, and no streamed chunk for `--stall` seconds (300) with a request in
