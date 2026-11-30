@@ -147,9 +147,13 @@ taken at the opener already carries the window as it stood there.
   Code is more predictable than prose: on one RTX 5090 lane the 27B ran about
   491 tokens per second on predictable code and 167 on free prose, 367 as the
   geometric mean over eight coding prompts, and 1,065 aggregate across eight
-  lanes
+  lanes, at 7 draft tokens in September 2026
   ([retained slots on the host](../../findings/2026-09-28-retained-slots-on-the-host.md),
   [upstream quick wins](../../findings/2026-09-24-upstream-quick-wins-ab.md)).
+  At the `rtx5090` profile's 15, a greedy JSON answer runs 794 tokens per
+  second at one lane and 2,144 aggregate across eight, and free prose sampled
+  at 0.6 about 185
+  ([the extended round in one pass](../../findings/2026-11-30-the-27bs-extended-round-in-one-pass-served-on-the-rtx-5090.md)).
 - **How many drafts.** Seven is what the built-in profiles use but
   `rtx5090`, which drafts up to 15
   ([past seven drafts](#past-seven-drafts-two-round-shapes)): served on the

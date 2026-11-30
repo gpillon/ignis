@@ -10,9 +10,10 @@ Decoding one token at a time leaves the card waiting on the weight stream. The
 weights. After every token it proposes up to seven more (up to
 fifteen under the `rtx5090` profile); the model checks them
 all in one pass and keeps the ones it would have chosen itself. On coding
-prompts that commits **5.43 tokens a round at one lane**, and one lane decodes
-at **367 tok/s**. Because the model decides, the output is the model's own, not
-the drafter's.
+prompts at seven that commits **5.43 tokens a round at one lane**, and one lane
+decodes at **367 tok/s**; at fifteen a greedy JSON answer decodes at **794
+tok/s**. Because the model decides, the output is the model's own, not the
+drafter's.
 
 ## How it works
 
@@ -59,6 +60,7 @@ The full round, draft by draft:
 | **3.46 tokens a round** on 200 recorded agent turns, the fixed draft | teacher-forced replay, T=1.0, top_p 0.95, top_k 20, 7 drafts | [Sampled acceptance](../../findings/2026-09-24-dflash2-sampled-acceptance.md) |
 | **3.83 tokens a round** on the same turns under the sampled draft, the default, against 3.45 under the fixed draft (+10.9%) | the same replay on the RTX 5090 | [The sampled draft served](../../findings/2026-11-13-the-sampled-draft-served-on-the-27b.md) |
 | Up to 15 drafts under `rtx5090`: a JSON answer **13.4 tokens a round** (7.9 at 7 drafts), 800 tok/s against 529 | one lane, greedy, the 27B NVFP4, FP8 exception weights, context 262,144, RTX 5090, alternated launches | [DFlash2 at 15 drafts served](../../findings/2026-11-20-the-27bs-draft-window-of-15-served-on-the-rtx-5090.md) |
+| At 15 drafts with the extended round in one pass: a greedy JSON answer **794 tok/s** one lane, **2,144** eight at once in aggregate; free prose sampled at 0.6 about 185 | the 27B NVFP4, FP8 exception weights, context 262,144, RTX 5090, means over four alternated runs | [The extended round in one pass](../../findings/2026-11-30-the-27bs-extended-round-in-one-pass-served-on-the-rtx-5090.md) |
 
 :::caution[Greedy coding is the best case]
 The 367 and 1,065 tok/s are greedy coding numbers. Agent traffic samples, and
