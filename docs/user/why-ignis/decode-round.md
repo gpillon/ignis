@@ -10,8 +10,10 @@ the whole model for every token. ignis does not run the model once per lane.
 It runs it **once per round for all the lanes together**: the lanes are the
 columns of one batch, so eight lanes stream the weights one time, not eight.
 On the 27B that stream is the cost of a round, and it runs close to what the
-card's memory can deliver. Eight lanes at once reach
-**1,065 tok/s in aggregate**, against 367 tok/s for one.
+card's memory can deliver. Eight lanes writing a greedy JSON answer at once
+reach **2,144 tok/s in aggregate** on average and 2,160 at best, against
+794 tok/s for one
+([the extended round in one pass](../../findings/2026-11-30-the-27bs-extended-round-in-one-pass-served-on-the-rtx-5090.md)).
 
 ## How it works
 
@@ -118,6 +120,7 @@ The path of a request through the scheduler, step by step:
 | A one-lane verify round's gap **537 us** (before: 1,108); a plain one-lane round's span 267 us shorter without the graph's 208 copies; launching the one-lane graph 14-23 us | RTX 5090, rounds timed on the GPU clock with no tracer | same |
 | Up to 15 drafts under `rtx5090` against 7: a JSON answer **800 tok/s** (529), a JSON-schema answer **864** (526, the same text), at the model card's sampling +54% and +31%, strict tools +25%; free text -0.7% to +8.4%; plain decode, context and KV pages unchanged; a JSON answer beside a conversation 813 tok/s together (653) | the 27B NVFP4, FP8 exception weights, context 262,144, one lane (the pair: two), 20 requests an arm on free text, RTX 5090, alternated launches | [DFlash2 at 15 drafts served](../../findings/2026-11-20-the-27bs-draft-window-of-15-served-on-the-rtx-5090.md) |
 | A one-lane verify round at 16 columns **1.13 times** one at 8 (16,878 against 14,915 us), 1.29, 1.36 and 1.34 times at 2 to 4 lanes | RTX 5090, about 3.5-5K tokens of context, rounds timed on the GPU clock | same |
+| The extended round in one pass: at a 253,440-token prompt one lane **288 tok/s** (before: 257, +12.3%), two and four lanes +9.2% and +8.7%, the extended round's GPU period 29.47 ms (34.94); a greedy JSON answer **794 tok/s** one lane and **2,144** eight at once in aggregate, a conversation and prose 222 and 185; on a less predictable set the one-lane short-context cells at most 0.8% below main, past their spread; the same text | the 27B NVFP4, FP8 exception weights, context 262,144, DFlash2 with 15 drafts, RTX 5090, alternated launches | [The extended round in one pass](../../findings/2026-11-30-the-27bs-extended-round-in-one-pass-served-on-the-rtx-5090.md) |
 | Cold prefill **11,344 tok/s** at 46K, 9,008 at 105K; ignis's GDN prefill +4.8% and +3.9% of it against the vendored kernels, one session | the 27B NVFP4, the `rtx5090` profile (2,048-token chunk), RTX 5090 | [The GDN prefill on Blackwell](../../findings/2026-11-08-blackwell-gdn-prefill-on-ignis-kernels.md) |
 | A cold 16K prompt **1.24 s** (before: 1.52 s), a cold 64K prompt **5.87 s** (6.80 s), the first request after a load 1.24 s (1.76 s); decode unchanged by them, 389.6 against 389.8 tok/s | the 27B NVFP4, context 262,144, FP8 exception weights, RTX 5090, alternated launches | [The 27B's cold prefill served after spec #646](../../findings/2026-11-18-the-27bs-cold-prefill-served-on-the-rtx-5090-after-spec-646.md) |
 | The 2,048-token chunk: +1.9% at 46K, +2.2% at 105K against 1,024 | the 27B, RTX 5090 | [The 27B's prefill chunk at 2,048](../../findings/2026-10-21-the-27b-prefill-chunk-at-2048.md) |
@@ -128,11 +131,14 @@ The path of a request through the scheduler, step by step:
 :::caution[Which numbers are which]
 The 1,166 nodes and 15.81 ms are a **one-lane** round with speculation on; the
 eight-lane round is 32.18 ms. "100% of the roofline" is a fit good to about
-±10%, because the weight accounting is derived. The 367 and 1,065 tok/s are
-greedy coding prompts, the most predictable traffic there is; sampled agent
-turns accept fewer drafted tokens, see [a drafter inside the
-artifact](dflash2.md). They were measured in September 2026 and are not
-re-measured for 0.11.0, whose decode figures are other cells.
+±10%, because the weight accounting is derived. The 2,144 and 794 tok/s are
+a greedy JSON answer, about the most predictable traffic there is (13.4 tokens
+a round at 15 drafts); free prose sampled at 0.6 reads about 185, and a less
+predictable set, a JSON array, a conversation and a story all greedy, 446, 194
+and 173;
+sampled agent turns accept fewer drafted tokens, see [a drafter inside the
+artifact](dflash2.md). The 367 and 1,065 tok/s in the table are eight greedy
+coding prompts at 7 drafts, measured in September 2026.
 :::
 
 ## See it, control it

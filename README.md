@@ -27,11 +27,12 @@
 
 <table align="center">
   <tr>
-    <td align="center"><b>~170-370 tok/s</b><br><sub>one lane, free prose to coding prompts</sub></td>
-    <td align="center"><b>1,065 tok/s</b><br><sub>eight lanes, aggregate</sub></td>
+    <td align="center"><b>~190-800 tok/s</b><br><sub>one lane, free prose up to JSON</sub></td>
+    <td align="center"><b>2,160 tok/s</b><br><sub>eight lanes, aggregate peak</sub></td>
     <td align="center"><b>~11,300 tok/s</b><br><sub>cold prefill, 46K prompt</sub></td>
     <td align="center"><b>~100 tok/s</b><br><sub>Flash-Next 125B MoE, one lane</sub></td>
     <td align="center"><b>7.11x</b><br><sub>KV capacity of BF16</sub></td>
+    <td align="center"><b>0.05382</b><br><sub>KLD, Qwen3.8-27B NVFP4</sub></td>
     <td align="center"><b>~36 ms</b><br><sub>a decision, zero tokens decoded</sub></td>
     <td align="center"><b>1M</b><br><sub>context, YaRN x4, with vision and DFlash2</sub></td>
     <td align="center"><b>~7.9 s</b><br><sub>a 2048² image, end to end</sub></td>
@@ -167,15 +168,19 @@ else — the container, building from a checkout, every flag — is
 ## How fast
 
 **Ignis on one RTX 5090** — Qwen3.8-27B NVFP4, hq-e8-2b KV, DFlash2 speculative
-decoding with 7 draft tokens, greedy, short prompts. The served context is
-**512K tokens**: the checkpoint's native 262,144 stretched by YaRN x2, as the
-TL;DR flags and `make` set it. These runs used a 262,144-token maximum:
+decoding with 15 draft tokens (the `rtx5090` profile's), FP8 exception weights;
+JSON answers greedy, conversations and prose sampled at temperature 0.6. The
+served context is **512K tokens**: the checkpoint's native 262,144 stretched by
+YaRN x2, as the TL;DR flags and `make` set it. These runs used a 262,144-token
+maximum; the 2026-11-30 figures are means over four runs:
 
 | load | throughput | source |
 |---|---:|---|
-| one lane, eight coding prompts (write, edit, explain), geometric mean | **367 tok/s** | [upstream quick wins](docs/findings/2026-09-24-upstream-quick-wins-ab.md) |
-| one lane, predictable code / free prose | **491** / **167 tok/s** | [retained slots on the host](docs/findings/2026-09-28-retained-slots-on-the-host.md) |
-| eight lanes at once, aggregate | **1,065 tok/s** | [upstream quick wins](docs/findings/2026-09-24-upstream-quick-wins-ab.md) |
+| one lane, a JSON answer / a conversation / free prose | **794** / **222** / **185 tok/s** | [the extended round in one pass](docs/findings/2026-11-30-the-27bs-extended-round-in-one-pass-served-on-the-rtx-5090.md) |
+| the same JSON answer, 2 / 4 / 8 at once, aggregate | **1,244** / **1,811** / **2,144 tok/s** | same |
+| one lane, a less predictable set, all greedy: a JSON array / a conversation / a story | **446** / **194** / **173 tok/s** | same |
+| one lane, the answer to a 253,440-token prompt | **288 tok/s** | same |
+| one lane, eight coding prompts (write, edit, explain), geometric mean, 7 draft tokens, September 2026 | **367 tok/s** | [upstream quick wins](docs/findings/2026-09-24-upstream-quick-wins-ab.md) |
 
 **Other engines, same card, same model** — single-stream decode as their
 authors published it:
