@@ -381,7 +381,9 @@ add_test(NAME ignis_hq_codec_test COMMAND ignis_hq_codec_test)
 # GitHub #571: it also holds the lean group decoder of the warp-specialized
 # verify route (kernel/src/hq_decode_lean.cuh, a leaf-internal header, hence
 # the include of kernel/src) to the vendored decode ways on every corpus, in
-# both registrations; that decoder builds for every architecture.
+# both registrations; that decoder builds for every architecture. GitHub #779:
+# and byte for byte to its own body before #779, the test-only oracle
+# hq_decode_lean_oracle.cuh, on corpora of its own.
 add_executable(ignis_hq_codec_kv_rows_test test_hq_codec_kv_rows.cu)
 target_compile_definitions(ignis_hq_codec_kv_rows_test PRIVATE
   IGNIS_HQ_KV_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/hq_kv_rows_27b.bin")
