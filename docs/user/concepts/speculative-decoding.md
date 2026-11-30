@@ -275,7 +275,12 @@ each artifact's own (`auto`) unless you name a table (four ratios alone take
 the artifact's mixed entries beside them). Both artifacts' are the RTX
 5090's, every entry measured against base rounds measured beside it, at
 about 3.5-5K tokens of context (the ratio grows with context, so a wider
-round costs a longer conversation somewhat more than its entry says): the
+round costs a longer conversation somewhat more than its entry says; from
+0.11.2 it grows less, the extended round's one pass decoding the window once
+for both chunks: at 253,440 tokens on one lane about 1.27 times the base
+round, an estimate, against about 1.47 in 0.11.1, so at long context the
+table leans conservative at 2 to 4 lanes if they follow one lane, which is
+not measured): the
 NVFP4 artifact's uniform entries 1.128, 1.29, 1.363 and 1.344 at 1 to 4
 lanes (its served timing's, which that measurement read within 0.011), the
 trellis artifact's 1.364, 1.407, 1.629 and 1.606. A mixed round costs about
@@ -316,10 +321,15 @@ outside it. The measurement switch `IGNIS_ROUND_SHAPE=base|extended`
 the rule and the policy. A load at 7 drafts or fewer has the one shape it had. The MTP head
 keeps 0 to 7.
 
-An extended round attends in chunks of 8 columns (6 over `bf16` KV), each
-reading what the one before appended: on ignis's own route where the load's
-rounds take it (an RTX 50 or RTX PRO card over `hq-e8-2b`), on the vendored
-chunked route elsewhere, the same bytes either way.
+An extended round attends in two chunks of 8 columns (6 over `bf16` KV), the
+second chunk's queries seeing what the first one's columns append. On ignis's
+own route, where the load's rounds take it (an RTX 50 or RTX PRO card over
+`hq-e8-2b`), both chunks run in one pass that decodes each tile of the window
+once for both, from 0.11.2 (0.11.1 decodes the window once per chunk); on the
+vendored chunked route elsewhere one chunk follows the other, each reading
+the whole window. The bytes are the same on every route
+([Testing](../contributing/testing.md) has the switch that gives ignis's
+route its two chunks back, `IGNIS_EXTENDED_ONE_PASS=0`).
 
 The two shapes compute a column's logits up to rounding, not bit for bit:
 past 8 columns a lane the round takes other routes, and the extended round is

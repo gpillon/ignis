@@ -761,7 +761,11 @@ config_group! {
         /// artifact's and the trellis artifact's (the 16 GB and 24 GB
         /// profiles'), each measured on the RTX 5090 against base rounds
         /// measured beside it, at about 3.5-5K tokens of context (the ratio
-        /// grows with context), the NVFP4 artifact's uniform entries its
+        /// grows with context, less since the extended round's one pass: at
+        /// 253,440 tokens on one lane about 1.27, an estimate, against about
+        /// 1.47 with a decode a chunk, so at long context the table leans
+        /// conservative at 2 to 4 lanes if they follow one lane, unmeasured),
+        /// the NVFP4 artifact's uniform entries its
         /// served timing's; where a mixed entry measured below the entry
         /// before it in its row, above its row's uniform entry or under 1, it
         /// is held at that bound (ADR 0106). Unmeasured on other cards, the
