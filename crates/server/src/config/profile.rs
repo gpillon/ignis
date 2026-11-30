@@ -187,7 +187,7 @@ pub const NONE_PROFILE: &str = "none";
 /// by 59 MB (finding 2026-10-21-prefill-attention-without-prompt-planes).
 /// Since GitHub #778 it asks for 1,048,576, the most the 27B's attention
 /// serves (`ignis_core::kv_format::GQA_MAX_VISIBLE_KEYS`), the owner's
-/// choice: the plan holds it unadapted with at least 30,568 MiB free at start
+/// choice: the plan holds it unadapted with at least 29,701 MiB free at start
 /// under the FP8 exception weights (planned 2026-11-30), and a start with less
 /// adapts the context down (ADR 0063). The
 /// 27B prefills 2,048 tokens a chunk (GitHub #341): with vision on the

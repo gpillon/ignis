@@ -274,7 +274,7 @@ guide's [Why ignis](https://gpillon.github.io/ignis/why-ignis/) section.
   VRAM, so the KV pool gets that room: **475K -> ~680K tokens at level
   throughput**, measured on the 262,144-token default load of 2026-09-29 (the
   5090 profile's pool now holds its 1,048,576-token context where the card has
-  30,568 MiB free at start)
+  29,701 MiB free at start)
   ([retained slots on the host](docs/findings/2026-09-28-retained-slots-on-the-host.md)).
 - Below KV-RAM, a **KV-disk** tier takes the state of an evicted sequence and
   gives it back where it stopped: a ~1 GB spill takes ~0.63 s beside two

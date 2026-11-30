@@ -61,7 +61,7 @@ The tiers, the matching rule and what it costs, in full:
 :::caution[Dated numbers]
 The 475K to about 680K pool is a 262,144-context load of 2026-09-29. From
 0.11.2 the 5090 profile's pool holds its 1,048,576 tokens of context where
-the card has 30,568 MiB free at start, so read the +42-44% as what host slots
+the card has 29,701 MiB free at start, so read the +42-44% as what host slots
 buy, not as today's pool size. The
 PCIe ratios are for a Gen 3 host; the device clone does not cross PCIe.
 :::

@@ -118,9 +118,10 @@ start. The 27B holds its exception
 tensors in FP8 on the RTX 50 and RTX PRO cards
 ([`model.exception_weights`](../reference/configuration.md#modelexception_weights)), and its plan
 needs 534.3 MB less than with BF16: under the profile's 1,200 MiB headroom the
-1,048,576 tokens fit unadapted with at least 30,568 MiB free at start, where
-BF16 needs 31,077 MiB; with less a start adapts the context, keeping 983,040
-tokens from 29,992 MiB free and 917,504 from 29,416 MiB under FP8. On
+1,048,576 tokens fit unadapted with at least 29,701 MiB free at start, where
+BF16 needs 30,211 MiB; with less a start adapts the context, keeping 917,504
+tokens from 29,125 MiB free under FP8, the largest step whose pool also holds
+a second request's 65,536 tokens. On
 2026-11-18, at 917,504 tokens and with 28,549 MiB free at start, the FP8 load
 kept them and a BF16 one adapted to 786,432 ([the finding](../../findings/2026-11-18-the-27bs-fp8-exception-weights-at-their-served-shape-on-the-rtx-5090.md)).
 That is the plan working as intended: the context is sized to the card, not
