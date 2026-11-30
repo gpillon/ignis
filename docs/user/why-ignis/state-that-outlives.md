@@ -59,8 +59,8 @@ The tiers, the matching rule and what it costs, in full:
 | The tax: a reusable prompt cut at its publish point and at the opener took three traversals, at about 19 ms each extra; 37% of a 1,024-token cold TTFT, under 2% at 70K. The 27B, like Flash-Next, is not cut at its opener's page floor on any card ([what it costs](../concepts/kv-cache-and-prompt-reuse.md#what-it-saves-and-what-it-costs)) | 27B, RTX 5090 | [Prompt reuse tax](../../findings/2026-09-18-prompt-reuse-tax-on-short-ttft.md) |
 
 :::caution[Dated numbers]
-The 475K to about 680K pool is a 262,144-context load of 2026-09-29. From
-0.11.2 the 5090 profile's pool holds its 1,048,576 tokens of context where
+The 475K to about 680K pool is a 262,144-context load of 2026-09-29. The 5090
+profile's pool holds its 1,048,576 tokens of context where
 the card has the free memory it needs at start
 ([Profiles](../concepts/profiles.md#rtx5090)), so read the +42-44% as what
 host slots buy, not as today's pool size. The

@@ -38,7 +38,6 @@ file when that saves at least the restore floor (8,192 tokens on Flash-Next,
   writing a prompt checkpoint only to make room in KV-RAM for other retained
   state, a live sequence that has to go to the disk, and that the disk can
   take, is written first and that checkpoint is dropped; one moving into
-  KV-RAM waits for the space the checkpoint's file frees (from 0.11.2; 0.11.1
-  has both wait for that file).
+  KV-RAM waits for the space the checkpoint's file frees.
 - With metrics on (the default) the tier is `tier="disk"` on the retained-state series and
   `ignis_kv_disk_*` (bytes, spills, failures); the Monitor shows a Disk row.

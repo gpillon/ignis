@@ -179,7 +179,7 @@ something to `--profile`, so such a profile could never be reached.
 `config generate` writes every resolved value as a value of the FILE, the
 profile's among them: a file generated under `auto` carries the numbers of the
 card class it was generated on, and a value in a file never adapts to the card
-that reads it. From 0.11.2 the one exception is the 27B's shape policy where a
+that reads it. The one exception is the 27B's shape policy where a
 profile gave it (`rtx5090`'s `mixed`), which the file leaves to the profile:
 a start from it takes the profile's again, the NVFP4 artifact's
 ([speculative decoding](../concepts/speculative-decoding.md#where-a-draft-setting-counts)). Generate with `--profile none` for a file that does not depend on
@@ -204,14 +204,12 @@ profile's or the built-in default applies — a flag or an env var that sets the
 field still outranks the file, and the answer names it. A field only one
 model takes (`spec.draft_rows`) is set and removed in that model's section,
 whichever key names it. Turning speculation off takes one step:
-`{"spec":{"qwen38flashnext":{"backend":"off"}}}` is enough. From 0.11.2 such a
+`{"spec":{"qwen38flashnext":{"backend":"off"}}}` is enough. Such a
 patch leaves the draft options where they are, in the file and in the patches
 before it, ignored while speculation is off, so a patch that sets the backend
 again runs them; a count named beside `off`, or set by a flag or an env var, is
 ignored too ([where a draft setting counts](../concepts/speculative-decoding.md#where-a-draft-setting-counts)).
-0.11.1 removes the `spec.draft_tokens` and `spec.draft_head` the file or an
-earlier patch holds at that same key, as if the patch said `null` for each, and
-refuses a count named beside `off` or set by a flag or an env var. Either way it is
+Either way it is
 written to the config file in use once it has taken, a removed key and the
 section it empties taken out. `GET /v1/config/fields` says what each of those fields
 is: its key, kind, default, rule, the model families that take it, and whether

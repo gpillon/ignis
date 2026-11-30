@@ -109,8 +109,8 @@ a draft head, or a busier desktop all come out of the pool, and the pool's size
 in pages and tokens is printed in the same event. `make config` prints the plan
 a start will use before it runs.
 
-On the RTX 5090 profile the 27B asks for 1,048,576 tokens from 0.11.2, the
-most its attention serves (917,504 in 0.11.1, the most the plan held on
+On the RTX 5090 profile the 27B asks for 1,048,576 tokens, the most its
+attention serves (917,504 was the most the plan held on
 2026-10-21, when 950,272 was refused by 59 MB:
 [finding](../../findings/2026-10-21-prefill-attention-without-prompt-planes.md)),
 and it holds them with vision and DFlash2 on where the card has the free

@@ -240,10 +240,9 @@ lanes they differ in who pays the wider round:
   beside three conversations can then draft 15 while they draft 7. Mixed rounds
   run only at 15 drafts, on either artifact (the trellis artifact the 16 GB and
   24 GB profiles load too, [Built-in profiles](profiles.md#rtx-24gb)): any
-  other load runs `mixed` as `aggregate`, and from 0.11.2 a WARN at load says
-  so, naming the window and whose `mixed` it was
-  (`ignis.runtime.mixed_rounds_need_15_drafts`; 0.11.1's load log alone says
-  so). A request held to a
+  other load runs `mixed` as `aggregate`, and a WARN at load says so, naming
+  the window and whose `mixed` it was
+  (`ignis.runtime.mixed_rounds_need_15_drafts`). A request held to a
   grammar is granted as any other: the grammar's check cuts its run at its
   first miss at the shape it was granted, in a mixed round too.
   The `rtx5090` profile gives `mixed` to the NVFP4 artifact, the one served
@@ -279,10 +278,10 @@ each artifact's own (`auto`) unless you name a table (four ratios alone take
 the artifact's mixed entries beside them). Both artifacts' are the RTX
 5090's, every entry measured against base rounds measured beside it, at
 about 3.5-5K tokens of context (the ratio grows with context, so a wider
-round costs a longer conversation somewhat more than its entry says; from
-0.11.2 it grows less, the extended round's one pass decoding the window once
+round costs a longer conversation somewhat more than its entry says; it grows
+less with the extended round's one pass decoding the window once
 for both chunks: at 253,440 tokens on one lane 1.265 times the base round,
-measured served, against 1.48 with a decode a chunk, as 0.11.1 runs it
+measured served, against 1.48 with a decode a chunk
 ([finding](../../findings/2026-11-30-the-27bs-extended-round-in-one-pass-served-on-the-rtx-5090.md)),
 so at long context the table leans conservative at 2 to 4 lanes if they
 follow one lane, which is not measured): the
@@ -330,7 +329,7 @@ An extended round attends in two chunks of 8 columns (6 over `bf16` KV), the
 second chunk's queries seeing what the first one's columns append. On ignis's
 own route, where the load's rounds take it (an RTX 50 or RTX PRO card over
 `hq-e8-2b`), both chunks run in one pass that decodes each tile of the window
-once for both, from 0.11.2 (0.11.1 decodes the window once per chunk); on the
+once for both; on the
 vendored chunked route elsewhere one chunk follows the other, each reading
 the whole window. The bytes are the same on every route
 ([Testing](../contributing/testing.md) has the switch that gives ignis's
@@ -374,8 +373,7 @@ one, up to the draft window.
   head's own) is DFlash2's: `--spec-backend mtp` over it takes the head's own
   default. The shape policy a profile gives beside its own DFlash2
   (`rtx5090`'s `mixed`) the head's load ignores, as it ignores every shape
-  option (from 0.11.2; 0.11.1's effective configuration names the default
-  there).
+  option.
 - **Acceptance.** On a replay of 200 real agent turns, sampled at temperature
   1, the head committed 3.9 tokens a round at 7 draft tokens on both artifacts
   (one is the anchor): its first draft was taken 74% of the time, its seventh
@@ -428,9 +426,8 @@ one, up to the draft window.
   request that samples takes each draft with the model's probability of it.
   DFlash2's own settings are ignored on an MTP load, wherever you name them:
   the shortlist head, the draft rule, the drafter's temperature factor and
-  top-p, and the shape options (from 0.11.2,
-  [where a draft setting counts](#where-a-draft-setting-counts); 0.11.1
-  refuses them by name).
+  top-p, and the shape options
+  ([where a draft setting counts](#where-a-draft-setting-counts)).
 - **On an RTX 30 or RTX 40 card.** The head drafts there as on Blackwell, on
   the 16 GB entries those cards load. Its five matrices multiply on ignis's own
   route, in the forms those cards run at full rate: on the CUDA cores for a
@@ -534,7 +531,7 @@ them per card ([profiles](profiles.md)).
 
 ### Where a draft setting counts
 
-From 0.11.2, a draft setting counts only where the speculation that reads it
+A draft setting counts only where the speculation that reads it
 runs. Elsewhere it is ignored wherever you name it (a flag, an env var, a
 config file, a profile or a live change): nothing is refused, dropped or
 logged for it.
@@ -559,8 +556,5 @@ and reads back to the same load. A file `config generate` writes does too,
 but for the 27B's shape policy where a profile gave it, which the file leaves
 to the profile, so that a start from it keeps `rtx5090`'s `mixed` the NVFP4
 artifact's ([profiles](profiles.md#rtx5090)); written as `config print` or
-the Playground's download shows it, the policy reads back as yours. 0.11.1 refuses such a
-setting by name (`… has nothing to configure under --spec-backend off`,
-`… requires --spec-backend`, `… drafts the fixed draft only`), so a file it
-generated under a profile with `--spec-backend off` does not start. What a
+the Playground's download shows it, the policy reads back as yours. What a
 load runs is in its `ignis.model.loaded` line.

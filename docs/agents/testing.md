@@ -653,8 +653,8 @@ stops the release. Check `make gpu-status` first, as for any GPU run.
    matrices on ignis's route for these cards (`kernel/src/w8_imma.h`), the
    vendored SIMT kernel for the rounds' few rows and the integer MMA for the
    prefill's and the commits'. No 8.x card was at hand when that route was
-   written: the gate of the release that ships it (0.11.0) is its first run on
-   one, and records its result. `crates/server/src/config/tests.rs`
+   written, and 0.11.0, 0.11.1 and 0.11.2 shipped without the gate: the next
+   gate is its first run on one, and records its result. `crates/server/src/config/tests.rs`
    (`the_sm86_gates_mtp_smoke_is_an_mtp_load_under_the_24gb_profile`) holds the
    command to an MTP load under `rtx-24gb`.
 

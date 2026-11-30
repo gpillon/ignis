@@ -242,8 +242,8 @@ the other. They are no configuration fields: `GET /v1/config` and
   the variable says. A load at 7 drafts or fewer, an MTP load and Flash-Next
   never read it; any other value refuses the load, naming the variable.
 - `IGNIS_EXTENDED_ONE_PASS=0|1` picks, at each capture of the
-  decode graphs, how the extended round's two chunks run on ignis's own route
-  (from 0.11.2; 0.11.1 runs the chunk loop alone). Unset, or `1`: in one pass,
+  decode graphs, how the extended round's two chunks run on ignis's own route.
+  Unset, or `1`: in one pass,
   an append kernel first storing every column of the round and saving the
   residual-window rows chunk 1's columns overwrite, then one kernel that
   decodes each key and value tile of the window once for both chunks; `0`: the

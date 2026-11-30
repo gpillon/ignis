@@ -6,9 +6,9 @@ sidebar:
 ---
 
 How long a context a card can hold depends on how much VRAM is left for the KV
-pool, and from 0.11.2 the 5090 profile runs the 27B at 1,048,576 tokens (1M)
-with vision and DFlash2 on, where the card has the memory free (0.11.1 runs
-917,504). Both models were trained over 262,144 positions, so a context past
+pool, and the 5090 profile runs the 27B at 1,048,576 tokens (1M) with vision
+and DFlash2 on, where the card has the memory free. Both models were trained
+over 262,144 positions, so a context past
 that needs a rescaled rotary table. ignis computes it for you: `auto` leaves
 positions alone up to 262,144 and applies YaRN at `max_context / 262,144` beyond,
 so changing the context changes the table with it and a mismatch cannot happen
@@ -53,7 +53,7 @@ Which contexts fit on which card, and what they cost in KV, is in
 | Figure | Measured on | Source |
 |---|---|---|
 | Trained envelope 262,144 positions; factor = `max_context` / 262,144; widest factor 64 | the rule, not a measurement | [ADR 0057](../../adr/0057-rope-scaling-is-auto-by-default.md) |
-| The 5090 profile's 27B context 917,504 tokens with vision and DFlash2 on and a KV pool of 944,832 tokens; 950,272 is refused by 59 MB | RTX 5090, the plan raised until it refuses | [Prefill attention without prompt planes](../../findings/2026-10-21-prefill-attention-without-prompt-planes.md) |
+| The 5090 profile's 27B context 917,504 tokens with vision and DFlash2 on and a KV pool of 944,832 tokens; 950,272 was refused by 59 MB | RTX 5090, the plan raised until it refused, 2026-10-21 | [Prefill attention without prompt planes](../../findings/2026-10-21-prefill-attention-without-prompt-planes.md) |
 | 917,504 tokens (yarn:3.5) held unadapted with at least 28,483 MiB free at start under the FP8 exception weights, 28,993 MiB under BF16; with 28,549 MiB free BF16 adapted to 786,432 (yarn:3), and under a 1,500 MiB headroom BF16 to 720,896 (yarn:2.75) and FP8 to 786,432 (yarn:3) | RTX 5090, `rtx5090` profile (1,200 MiB headroom), no config file, 2026-11-18 | [FP8 exception weights at their served shape](../../findings/2026-11-18-the-27bs-fp8-exception-weights-at-their-served-shape-on-the-rtx-5090.md) |
 | A needle at 320,076 tokens is recalled both with `yarn:4` and with `none` | 27B, one needle | [YaRN needle at 320K does not discriminate](../../findings/2026-09-19-yarn-needle-320k-not-discriminating.md) |
 | Flash-Next at about 512K on the 5090: `auto` 5/5 needles and 1/2 chains, `none` 4/5 and 1/2. At 1M on the RTX PRO 6000 with MTP: `auto` 4/5 and 0/2, `none` 5/5 and 1/2 | one seed, one filler, one question per cell | [Flash-Next YaRN in the reference engines](../../findings/2026-10-19-flash-next-yarn-in-the-reference-engines.md) |
