@@ -95,9 +95,5 @@ The measurements behind the class, the cost tables and the graphs' size are a
   uniform rounds' rows, which follow a round's columns there.
 - The cost tables are the RTX 5090's at about 3.5-5K tokens of context. The ratio grows with context, so on a shorter
   conversation the wider round costs every lane somewhat less than its entry says and on a longer one somewhat more,
-  and there `aggregate` and the grant take it a little more readily than it pays. On ignis's route the extended round
-  decodes its window once for both chunks (#778), which barely moves a round at the tables' context and slows the
-  growth: at 253,440 tokens on one lane its period over the base round's is about 1.27 by estimate, about 1.47 with a
-  decode a chunk. That is below the uniform entries at 2 to 4 lanes, so at long context the tables lean conservative
-  there if those lane counts follow one lane, which no run measured; the tables were not measured again. On another
-  card both tables are unmeasured, the trellis body's indicative for the 16 GB and 24 GB cards.
+  and there `aggregate` and the grant take it a little more readily than it pays; on another card both tables are
+  unmeasured, the trellis body's indicative for the 16 GB and 24 GB cards.

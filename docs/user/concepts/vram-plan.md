@@ -113,15 +113,13 @@ On the RTX 5090 profile the 27B asks for 1,048,576 tokens from 0.11.2, the
 most its attention serves (917,504 in 0.11.1, the most the plan held on
 2026-10-21, when 950,272 was refused by 59 MB:
 [finding](../../findings/2026-10-21-prefill-attention-without-prompt-planes.md)),
-and it holds them with vision and DFlash2 on when the card has enough free at
-start. The 27B holds its exception
+and it holds them with vision and DFlash2 on where the card has the free
+memory it needs at start; with less a start adapts the context, keeping the
+largest step whose pool also holds a second request's 65,536 tokens
+([the profile's figures](profiles.md#rtx5090)). The 27B holds its exception
 tensors in FP8 on the RTX 50 and RTX PRO cards
 ([`model.exception_weights`](../reference/configuration.md#modelexception_weights)), and its plan
-needs 534.3 MB less than with BF16: under the profile's 1,200 MiB headroom the
-1,048,576 tokens fit unadapted with at least 29,701 MiB free at start, where
-BF16 needs 30,211 MiB; with less a start adapts the context, keeping 917,504
-tokens from 29,125 MiB free under FP8, the largest step whose pool also holds
-a second request's 65,536 tokens. On
+needs 534.3 MB less than with BF16. On
 2026-11-18, at 917,504 tokens and with 28,549 MiB free at start, the FP8 load
 kept them and a BF16 one adapted to 786,432 ([the finding](../../findings/2026-11-18-the-27bs-fp8-exception-weights-at-their-served-shape-on-the-rtx-5090.md)).
 That is the plan working as intended: the context is sized to the card, not

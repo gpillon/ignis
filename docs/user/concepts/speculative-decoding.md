@@ -277,10 +277,11 @@ the artifact's mixed entries beside them). Both artifacts' are the RTX
 about 3.5-5K tokens of context (the ratio grows with context, so a wider
 round costs a longer conversation somewhat more than its entry says; from
 0.11.2 it grows less, the extended round's one pass decoding the window once
-for both chunks: at 253,440 tokens on one lane about 1.27 times the base
-round, an estimate, against about 1.47 in 0.11.1, so at long context the
-table leans conservative at 2 to 4 lanes if they follow one lane, which is
-not measured): the
+for both chunks: at 253,440 tokens on one lane 1.265 times the base round,
+measured served, against 1.48 with a decode a chunk, as 0.11.1 runs it
+([finding](../../findings/2026-11-30-the-27bs-extended-round-in-one-pass-served-on-the-rtx-5090.md)),
+so at long context the table leans conservative at 2 to 4 lanes if they
+follow one lane, which is not measured): the
 NVFP4 artifact's uniform entries 1.128, 1.29, 1.363 and 1.344 at 1 to 4
 lanes (its served timing's, which that measurement read within 0.011), the
 trellis artifact's 1.364, 1.407, 1.629 and 1.606. A mixed round costs about

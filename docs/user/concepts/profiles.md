@@ -106,14 +106,14 @@ Why each:
   tokens with DFlash2 still on (950,272 refused by 59 MB, on 2026-10-21); the
   alternative trade, turning speculation off, reached about 864K tokens, and the
   profile chose to keep DFlash2. The plan holds 1,048,576 tokens unadapted with
-  at least 29,701 MiB free at start, the mixed rounds' graphs below included;
+  at least 29,702 MiB free at start, the mixed rounds' graphs below included;
   with less, a start
   [adapts the context](../configuration/index.md) 65,536 tokens at a time,
   keeping the largest whose pool also holds 65,536 tokens more for a second
-  request: 917,504 from 29,125 MiB free, 851,968 from 28,549 MiB, so the
+  request: 917,504 from 29,126 MiB free, 851,968 from 28,550 MiB, so the
   context a start keeps follows what the desktop holds (on 2026-11-30 a start
-  on the RTX 5090 read 29,558 MiB free, `free_at_start_bytes`, and kept
-  917,504). Past the checkpoint's
+  on the RTX 5090, beside a desktop nvidia-smi showed holding 2,630 MiB, read
+  29,558 MiB free, `free_at_start_bytes`, and kept 917,504). Past the checkpoint's
   trained 262,144 positions the `auto` rope scaling applies YaRN at
   `context / 262,144`: a factor of 4 for the 27B at 1,048,576 (3.5 at 917,504)
   and 2.25 for Flash-Next
@@ -164,7 +164,7 @@ Why each:
   of the pool, which is all it gives up of the pool
   ([the VRAM plan](vram-plan.md#what-the-plan-counts)): under `aggregate` the
   1,048,576 tokens hold unadapted with 66 MiB less free at start than the
-  29,701 MiB above
+  29,702 MiB above
   ([finding](../../findings/2026-11-23-the-27bs-mixed-rounds-served-on-the-rtx-5090.md)).
   `--spec-backend dflash2 --spec-draft-tokens 15 --spec-shape-policy aggregate`
   gives the uniform rounds back (from 0.11.2 `--spec-shape-policy aggregate`

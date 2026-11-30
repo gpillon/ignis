@@ -295,8 +295,8 @@ Observed:
   answer at 15 drafts by 0.79%, of which 0.57% is the one pass (its extended rounds at under about 3,700 keys take
   about 0.2 ms more than the chunk loop's); the conversation and the prose by 0.22-0.23% at 15 drafts and 0.11-0.13%
   at 7, the prose in N0 and N1 alike (the conversation, 8.8% of whose rounds are extended at 15 drafts, 0.11% below
-  N0 there), the verify round's base shape 15-35 us longer on the GPU. With no speculation the short cells are within
-  noise of main (+0.00% to +0.15%).
+  N0 there), the verify round's base shape 15-35 us longer on the GPU; the JSON answer at 7 by 0.08% (spread 0.05%).
+  With no speculation the short cells are within noise of main (+0.00% to +0.15%).
 - With 2, 4 and 8 requests in flight at 15 drafts every cell is inside its spread against main; against the chunk
   loop the JSON answer at two in flight reads -0.35% (spread 0.22%). The JSON answer at 8 in flight aggregates
   1,596.21 tok/s against main's 1,595.41 (+0.05%, spread 0.73%).
