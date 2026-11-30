@@ -423,6 +423,20 @@ target_compile_definitions(ignis_hq_verify_bench PRIVATE
 target_include_directories(ignis_hq_verify_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(ignis_hq_verify_bench PRIVATE ignis_vendor)
 
+# GitHub #778: the bench of record of the 27B's extended verify round's attention in one pass (each
+# K/V tile decoded once for both 8-column chunks, kernel/src/hq_verify_onepass.cuh), the
+# production one-pass kernel timed against the chunk loop's two production launches of ignis's
+# warp-specialized route and held to their partials byte for byte; --append adds both with their
+# appends. A timing is a finding, so this is a tool and NOT registered with CTest. The kernels'
+# static shared memory, mbarrier waits and setmaxnreg make it sm_120a-only.
+add_executable(ignis_hq_onepass_bench bench_hq_verify_onepass.cu)
+target_compile_definitions(ignis_hq_onepass_bench PRIVATE
+  IGNIS_HQ_KV_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/hq_kv_rows_27b.bin")
+target_include_directories(ignis_hq_onepass_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src
+  ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(ignis_hq_onepass_bench PRIVATE ignis_vendor)
+set_target_properties(ignis_hq_onepass_bench PROPERTIES CUDA_ARCHITECTURES "${IGNIS_SM120A_ARCHITECTURES}")
+
 # GitHub #268: OURS -- ADR 0031's oracle for the patched hq verify kernel. The
 # throughput route (staged code rows, the throughput group decoder, split
 # K/V phases) against the reference route of the same kernel

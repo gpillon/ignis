@@ -3,8 +3,7 @@
 // as it was before GitHub #779 took instructions out of it, the body copied verbatim from main at
 // 0139b0a3 with only its name and namespace changed, and its store helper copied beside it so a
 // change to the production helper cannot reach it. kernel/tests/test_hq_codec_kv_rows.cu holds
-// the production decode byte for byte to it; kernel/tests/bench_hq_verify_onepass.cu times it
-// against the production decode in the same block. Never edit the body: a test that changes its
+// the production decode byte for byte to it. Never edit the body: a test that changes its
 // oracle proves nothing.
 #pragma once
 
