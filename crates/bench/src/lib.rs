@@ -135,6 +135,7 @@ pub mod metrics;
 pub mod oracle;
 pub mod record;
 pub mod report;
+pub mod round_arms;
 pub mod sampling;
 pub mod small_card;
 #[cfg(test)]

@@ -251,6 +251,54 @@ the tokenizer makes that letter a token of its own, a cell's own check refuses
 two such prompts of one cell; the run's check admits two of different cells,
 whose shared head stays within that bound.
 
+## The rounds served, executable against executable (GitHub #778)
+
+`make bench-round-arms` runs `ignis-bench round-arms` under the GPU lock: a
+scripted A/B of the 27B's decode rounds between two release `ignis-server`
+executables, which starts and stops each leg's server itself, plays the
+client, prints a table and flags what looks wrong. It is an error detector, not
+a gate.
+
+```sh
+make build UI=0 CARGO_INCREMENTAL=0
+make bench-round-arms ROUND_ARMS_BASELINE=<baseline>/ignis-server.exe \
+    ARTIFACT=<models>/qwen3_8_27b_nvfp4full-v2.ninfer ROUND_ARMS_BATCH=drafts15
+```
+
+- **The arms.** B is `ROUND_ARMS_BASELINE`; N1 is `ROUND_ARMS_BRANCH` (this
+  tree's release build by default); N0 is N1's executable under
+  `IGNIS_EXTENDED_ONE_PASS=0`. Copy both executables out of their trees first:
+  the run hashes them at its start and refuses a leg whose executable changed.
+- **The batches.** `drafts15`, `drafts7` and `plain` (`--spec-backend off`), one
+  load shape each. The legs are mirrored, B N1 N0 N0 N1 B at 15 drafts and
+  B N1 N1 B at 7 and plain, where no extended round runs and the switch is never
+  read. `--legs`, `--reps` (2) and `--cells` in `ROUND_ARMS_ARGS` change them.
+- **The pins.** Every leg's server gets an empty `--config`, the FP8 exception
+  weights, a context of 262,144 at rope `none`, hq-e8-2b KV, an 8 GiB host
+  pool, the Playground, idle unload and the loop guard off, ports 18778 and
+  19778, `IGNIS_ROUND_TIMING=1` and no other `IGNIS_` variable.
+- **The cells.** Greedy, thinking off: a conversation, a JSON answer and prose
+  on one lane, and at 15 drafts the same at 2, 4 and 8 requests in flight;
+  #470's 253,440-token prompt `253440A` on one lane, and at 15 drafts beside
+  `253440B` and two more soups of its rule (`--prompts` keeps their landing),
+  each primed alone before a timed rep so that every lane decodes from its
+  retained prompt. A request reserves its prompt and its `max_tokens` whole,
+  so the four long lanes generate up to 4,096 tokens each, the most that lets
+  all four fit a 262,144-token load's pool and decode together.
+- **What it checks.** Before each leg: no build process, no other GPU process,
+  the card under 8 GiB, the ports free. During it: a build process seen voids
+  the batch, and no streamed chunk for `--stall` seconds (300) with a request in
+  flight kills the server and voids it, since a hang in a round says nothing of
+  its own. A long prompt not of 253,440 tokens, or a long lane that did not
+  decode from its retained prompt, voids it too.
+- **What it reports.** `summary.md` and `summary.json` in `ROUND_ARMS_OUT`, the
+  legs' server logs, `gpu.csv` and the client records beside them: each cell's
+  rate by arm (mean, sd, by leg), its ms a round, its shares of extended and
+  mixed lane-rounds, the GPU's round periods, N1 against B and against N0 with
+  the spread, the B legs' control, the one-lane texts' identity. Exit 2 means a
+  flag (N1 slower than B beyond the spread, a one-lane text that differs), 1 a
+  void batch.
+
 ## The harness's own request deadline (GitHub #138)
 
 Every `ignis-bench` subcommand drives its endpoint through one

@@ -734,6 +734,24 @@ kernel-test: export IGNIS_MK_GPU_CMD = $(KERNEL_TEST)
 kernel-test: ## Kernel leaf op tests via CTest (needs the GPU; under the GPU lock, as gpu-run)
 	@$(GPU_RUN)
 
+# GitHub #778: the 27B's decode rounds served, executable against executable
+# (ignis-bench round-arms), under the GPU lock as gpu-run: B is
+# ROUND_ARMS_BASELINE, a release ignis-server of the commit compared against;
+# N1 is ROUND_ARMS_BRANCH (this tree's release build), N0 the same under
+# IGNIS_EXTENDED_ONE_PASS=0. The scenario starts and stops each leg's server
+# itself. ROUND_ARMS_BATCH is drafts15, drafts7 or plain; ROUND_ARMS_ARGS
+# passes the rest (--legs, --reps, --cells, --prompts).
+ROUND_ARMS_BATCH ?= drafts15
+ROUND_ARMS_BRANCH ?= $(SERVER_BIN)
+ROUND_ARMS_OUT ?= .scratch/round-arms/$(ROUND_ARMS_BATCH)
+.PHONY: bench-round-arms
+bench-round-arms: export IGNIS_MK_GPU_CMD = '$(BIN_DIR)/ignis-bench$(EXE)' round-arms --baseline '$(ROUND_ARMS_BASELINE)' --branch '$(ROUND_ARMS_BRANCH)' --artifact '$(ARTIFACT)' --batch $(ROUND_ARMS_BATCH) --out '$(ROUND_ARMS_OUT)' $(ROUND_ARMS_ARGS)
+bench-round-arms: ## The 27B's rounds served, ROUND_ARMS_BASELINE's ignis-server against this build's (#778), under the GPU lock
+	@test -n "$(ROUND_ARMS_BASELINE)" || { echo "error: ROUND_ARMS_BASELINE=<a release ignis-server to compare against> is required"; exit 2; }
+	@test -f "$(ROUND_ARMS_BRANCH)" || { echo "error: $(ROUND_ARMS_BRANCH) is missing: make build"; exit 2; }
+	$(CARGO) build -p ignis-bench $(CARGO_TARGET) --profile $(PROFILE)
+	@$(GPU_RUN)
+
 # ---------------------------------------------------------------------------
 ##@ Clean
 # ---------------------------------------------------------------------------

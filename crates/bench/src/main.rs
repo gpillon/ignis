@@ -167,6 +167,15 @@
 //!       at once, so the gate captures the spec-off launch, restarts with
 //!       speculation on, captures again, and compares with
 //!       `--spec-on-capture <on.json> --spec-off-capture <off.json>`.
+//!   `round-arms --baseline <ignis-server> --branch <ignis-server> --artifact <artifact.ninfer>
+//!             --batch drafts15|drafts7|plain [--legs B,N1,N0,N0,N1,B] [--reps 2] [--cells a,b]
+//!             [--out <dir>] [--prompts <prompts.json>] [--port 18778] [--metrics-port 19778]
+//!             [--ready-timeout 900] [--stall 300]`
+//!       The 27B's decode rounds served, executable against executable
+//!       (GitHub #778, `make bench-round-arms`): it starts each leg's server
+//!       itself, plays the client, prints the table and flags what looks
+//!       wrong; exit 2 on a flag, 1 on a void batch. Run it under the GPU
+//!       lock. See `ignis_bench::round_arms`.
 //!
 //! `replay`/`canary` drive a live endpoint through the real `HttpEndpoint`
 //! (the `ignis-server`'s OpenAI-compatible API); `report`/`gate` are fully
@@ -212,6 +221,7 @@ fn main() -> ExitCode {
         Some("ttft") => cmd_ttft(&args[1..]),
         Some("ttft-pool") => cmd_ttft_pool(&args[1..]),
         Some("small-card") => cmd_small_card(&args[1..]),
+        Some("round-arms") => cmd_round_arms(&args[1..]),
         Some("g2") => cmd_g2(&args[1..]),
         Some("g3") => cmd_g3(&args[1..]),
         Some("g3-gate") => cmd_g3_gate(&args[1..]),
@@ -246,7 +256,11 @@ fn print_usage() {
   ignis-bench ttft-pool --launch <launch1.json> --launch <launch2.json> [--launch ...] --out <pooled.json>
   ignis-bench small-card --endpoint <url> [--metrics <url>|off] [--cells 8192,65536] [--samples 3]
                          [--decode-tokens 256] [--out <small-card.json>]
-  ignis-bench g2 --ours <ignis-record.json> --ref <reference-record.json> [--note <text>] [--out <verdict.json>]
+  ignis-bench round-arms --baseline <ignis-server> --branch <ignis-server> --artifact <artifact.ninfer>
+                         --batch drafts15|drafts7|plain [--legs B,N1,N0,N0,N1,B] [--reps 2] [--cells a,b]
+                         [--out <dir>] [--prompts <prompts.json>] [--port 18778] [--metrics-port 19778]
+                         [--ready-timeout 900] [--stall 300]
+  ignis-bench g2--ours <ignis-record.json> --ref <reference-record.json> [--note <text>] [--out <verdict.json>]
   ignis-bench g3 --endpoint <url> --artifact <artifact.ninfer> [--label ignis] [--profile <text>]
                  [--session <id>] [--corpus <bank.ids>] [--out <record.json>]
   ignis-bench g3-gate --ours <ignis-record.json> --ref <reference-record.json> [--note <text>] [--out <verdict.json>]
@@ -1010,6 +1024,63 @@ fn cmd_small_card(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+/// `round-arms` (GitHub #778): the batch's legs, its table on stdout, exit 2
+/// when a cell is flagged and 1 when the batch is void.
+fn cmd_round_arms(args: &[String]) -> ExitCode {
+    use ignis_bench::round_arms::{self, Batch};
+    let parsed = (|| -> Result<round_arms::Options, String> {
+        let batch = Batch::parse(&require(args, "batch")?)?;
+        let whole = |key: &str, default: u64| -> Result<u64, String> {
+            match opt(args, key) {
+                None => Ok(default),
+                Some(v) => v.parse::<u64>().ok().filter(|&n| n > 0).ok_or_else(|| format!("--{key} {v}: not a positive whole number")),
+            }
+        };
+        let out = PathBuf::from(opt(args, "out").unwrap_or_else(|| format!(".scratch/round-arms/{}", batch.name())));
+        Ok(round_arms::Options {
+            baseline: PathBuf::from(require(args, "baseline")?),
+            branch: PathBuf::from(require(args, "branch")?),
+            artifact: PathBuf::from(require(args, "artifact")?),
+            batch,
+            legs: match opt(args, "legs") {
+                Some(raw) => round_arms::parse_legs(&raw)?,
+                None => batch.default_legs(),
+            },
+            reps: whole("reps", 2)? as usize,
+            prompts: opt(args, "prompts").map(PathBuf::from).unwrap_or_else(|| out.join("prompts.json")),
+            out,
+            cells: opt(args, "cells").map(|raw| raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()),
+            port: whole("port", 18778)? as u16,
+            metrics_port: whole("metrics-port", 19778)? as u16,
+            ready_timeout: std::time::Duration::from_secs(whole("ready-timeout", 900)?),
+            stall: std::time::Duration::from_secs(whole("stall", 300)?),
+        })
+    })();
+    let opts = match parsed {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error: {e}");
+            print_usage();
+            return ExitCode::FAILURE;
+        }
+    };
+    match round_arms::run(&opts) {
+        Ok((_, summary)) => {
+            print!("{}", round_arms::render(opts.batch, &summary));
+            eprintln!("wrote {}", opts.out.join("summary.md").display());
+            if summary.iter().any(|c| !c.flags.is_empty()) {
+                ExitCode::from(2)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => {
+            eprintln!("error: the batch is void: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// `ttft-pool`: one engine's TTFT records from independent launches, pooled
