@@ -93,6 +93,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -100,6 +101,7 @@
 #include <cstring>
 #include <exception>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifndef IGNIS_HQ_KV_FIXTURE_PATH
@@ -485,7 +487,33 @@ ignis::hq_decode_attention::OnePassLaunch one_pass_launch(const Bench &bench, co
   return launch;
 }
 
-Result run(const Bench &bench, const Fixture &fx, const Case &c, Route route, int workspace_fill) {
+// GitHub #778: waits for `stream` at most 10 s. Past that a launch is hung (a setmaxnreg wait has no
+// bound and nothing traps it): the test fails by name and leaves at once, the process's exit taking
+// the card back, rather than holding it.
+void finish_or_leave(cudaStream_t stream, const std::string &label, int launches) {
+  cudaEvent_t done = nullptr;
+  CUDA_FATAL(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
+  CUDA_FATAL(cudaEventRecord(done, stream));
+  const auto began = std::chrono::steady_clock::now();
+  cudaError_t state = cudaEventQuery(done);
+  while (state == cudaErrorNotReady) {
+    if (std::chrono::steady_clock::now() - began > std::chrono::seconds(10)) {
+      std::fprintf(stderr, "FATAL: %s: launch %d had not finished after 10 s: the one pass hung\n", label.c_str(),
+                   launches);
+      std::fflush(stderr);
+      std::_Exit(EXIT_FAILURE);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    state = cudaEventQuery(done);
+  }
+  CUDA_FATAL(state);
+  CUDA_FATAL(cudaEventDestroy(done));
+}
+
+// `repeat` launches the call that many times back to back (OnePassPartials alone, on a case whose
+// launches are idempotent: no band, the same rows appended each time), each 1,024 waited for with
+// a bound.
+Result run(const Bench &bench, const Fixture &fx, const Case &c, Route route, int workspace_fill, int repeat = 1) {
   const std::string label = c.name() + ", " + name_of(route);
   const std::int32_t columns = c.width * c.lanes;
 
@@ -583,8 +611,11 @@ Result run(const Bench &bench, const Fixture &fx, const Case &c, Route route, in
                                                    bench.stream);
         }
       } else if (route == Route::OnePassPartials) {
-        ignis::hq_decode_attention::attend_one_pass(q_t, k_t, v_t, pos_t, valid_t, rows_t, gate_t, kScale, bench.cache,
-                                                    bench.envelope, partials, out_t, bench.stream);
+        for (int i = 0; i < repeat; ++i) {
+          ignis::hq_decode_attention::attend_one_pass(q_t, k_t, v_t, pos_t, valid_t, rows_t, gate_t, kScale,
+                                                      bench.cache, bench.envelope, partials, out_t, bench.stream);
+          if ((i + 1) % 1024 == 0 || i + 1 == repeat) { finish_or_leave(bench.stream, label, i + 1); }
+        }
       } else {
         const ignis::hq_decode_attention::OnePassLaunch launch =
             one_pass_launch(bench, q_t, k_t, v_t, pos_t, valid_t, rows_t, partials);
@@ -829,6 +860,7 @@ void free_bench(Bench &bench) {
 } // namespace
 
 int main() {
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
   cudaDeviceProp prop{};
   CUDA_FATAL(cudaGetDeviceProperties(&prop, 0));
   std::printf("device: %s (sm_%d%d)\n", prop.name, prop.major, prop.minor);
@@ -867,6 +899,22 @@ int main() {
   std::printf("envelope %u keys: %d splits a full chunk; histories %d, %d, %d, %d keys\n", kContext, tile_splits,
               kHistory[0], kHistory[1], kHistory[2], kHistory[3]);
   check(tile_splits > 1, "a full chunk runs on more than one split at this envelope");
+
+  // GitHub #778: the one pass's register handover, where it once deadlocked, first. Blocks of one tile (the
+  // 40-key and 131-key lanes: a window of one or two tiles a split) run their producer loop with
+  // no release to wait for, so their producers can finish before the consumers have taken their
+  // registers. 32,768 launches back to back, each 1,024 waited for at most 10 s, then held to the
+  // chunk loop (before the fix, about one launch in 9,000 never finished).
+  {
+    const Case stress{2, kMaxWidth, {}, {3, 2}};
+    const Result ours = run(bench, fx, stress, Route::Ours, 0x7F);
+    const Result loop = run(bench, fx, stress, Route::LoopPartials, 0x7F);
+    const Result again = run(bench, fx, stress, Route::OnePassPartials, 0x7F, 32768);
+    const std::size_t n = hold(stress, ours, Route::Ours, again, Route::OnePassPartials) +
+                          hold_partials(stress, loop, Route::LoopPartials, again, Route::OnePassPartials);
+    std::printf("%s: 32768 launches of the one pass, each finished; bytes differing from the chunk loop's: %zu\n",
+                stress.name().c_str(), n);
+  }
 
   int cases = 0;
   for (std::int32_t lanes = 1; lanes <= kMaxLanes; ++lanes) {

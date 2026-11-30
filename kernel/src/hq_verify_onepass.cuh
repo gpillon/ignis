@@ -51,8 +51,11 @@
 //     row on the fast path and counts every difference (kernel/tests/test_hq_verify_chunked_exact.cu).
 //   - setmaxnreg moves registers from the producers (48 a thread) to the consumers (96): the
 //     launch holds 768 threads at 80, and 512 x 96 + 256 x 48 = 61,440 is the launch's budget, as
-//     the static assert holds it. The ring waits trap after 2 s, so a fault in the ring's protocol
-//     is a launch failure, not a hung card.
+//     the static assert holds it. The producers take the launch count back only after the
+//     consumers' release of the last entry, which follows the consumers' own increase: a
+//     setmaxnreg.inc waits with no bound, so the two increases must never compete for the same
+//     registers. The ring waits trap after 2 s, so a fault in the ring's protocol is a launch
+//     failure, not a hung card.
 // The partial layout, the masks, the neutral partials, the append, the residual window and the
 // rotated frame are the vendored kernel's. 98,720 bytes of static shared memory, one block per SM.
 // Bit-exact against the chunk loop on ignis's route, partials, output and cache:
@@ -700,6 +703,13 @@ __launch_bounds__(kHqOnePassThreads, 1) __global__ void hq_verify_onepass_kernel
             produce(std::false_type{});
         }
         cp_wait<0>();
+        // The launch count back only once every consumer has taken its own: the consumers release
+        // the last entry after their increase, so its release orders the two. A block of one tile
+        // ends this loop with no release to wait for, and an increase here before the consumers'
+        // would take back the registers theirs waits for, which no wait traps.
+        const int last = entries - 1;
+        onepass_wait(static_cast<std::uint32_t>(__cvta_generic_to_shared(&empty_bar[last % Ring])),
+                     static_cast<std::uint32_t>((last / Ring) & 1));
         onepass_regs_inc<kHqOnePassLaunchRegs>();  // waits for the consumers' return
     }
 
