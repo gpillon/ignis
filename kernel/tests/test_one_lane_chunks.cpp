@@ -19,7 +19,13 @@
 //   3. The route of its chunks: ignis's exactly where the load takes ignis's route for its base
 //      rounds, the route serves the call (the 27B's 24 heads over hq-e8-2b, past one tile and
 //      within two) and IGNIS_EXTENDED_ATTENTION does not name `vendored`; the vendored chunks in
-//      every other case.
+//      every other case. GitHub #778: on ignis's route, both chunks in one pass exactly where the
+//      one pass may run (IGNIS_EXTENDED_ONE_PASS not `0`, its kernels here, the call one it
+//      serves), whatever the vendored chunks' cases say; the switch's spellings, read from the
+//      process environment, `1` the unset default, and a bad value refused by name.
+//   4. GitHub #778: the attention workspace a load reserves for its extended rounds covers every
+//      such round's own: uniform at 1..4 lanes on each route, and each mixed round's two groups
+//      side by side; and a one-pass call's workspace holds both chunks' partials at once.
 //
 // ADR 0006 / docs/agents/testing.md: no SKIP_RETURN_CODE -- but nothing here needs a GPU.
 
@@ -31,10 +37,22 @@
 #include "ninfer/ops/gqa_attention.h"
 #include "ops/launcher/gqa_attention.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
 #include <string>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -128,26 +146,147 @@ void check_the_route() {
     check(!ignis::hq_decode_attention::serves_chunked(16, columns, DType::U8),
           "16 query heads, " + std::to_string(columns) + " columns a lane: never on the route");
   }
-  // load takes ours | the switch | the route serves the call -> the chunks' route.
+  // load takes ours | the switch | the route serves the call | the one pass may run -> the call's route.
   struct Row {
     bool load_ours;
     RouteSwitch named;
     bool serves;
+    bool one_pass;
     Route want;
     const char *what;
   };
   const Row rows[] = {
-      {true, RouteSwitch::Unset, true, Route::kOurs, "the load's route ours, the switch unset"},
-      {true, RouteSwitch::Ours, true, Route::kOurs, "the load's route ours, `ours`"},
-      {true, RouteSwitch::Vendored, true, Route::kVendored, "the load's route ours, `vendored`"},
-      {true, RouteSwitch::Unset, false, Route::kVendored, "the load's route ours, a call it does not serve"},
-      {false, RouteSwitch::Unset, true, Route::kVendored, "the load's route vendored (another card, a BF16 load)"},
-      {false, RouteSwitch::Ours, true, Route::kVendored, "the load's route vendored, `ours`"},
-      {false, RouteSwitch::Vendored, false, Route::kVendored, "the load's route vendored, `vendored`"},
+      {true, RouteSwitch::Unset, true, false, Route::kOurs, "the load's route ours, the switch unset"},
+      {true, RouteSwitch::Ours, true, false, Route::kOurs, "the load's route ours, `ours`"},
+      {true, RouteSwitch::Vendored, true, false, Route::kVendored, "the load's route ours, `vendored`"},
+      {true, RouteSwitch::Unset, false, false, Route::kVendored, "the load's route ours, a call it does not serve"},
+      {false, RouteSwitch::Unset, true, false, Route::kVendored, "the load's route vendored (another card, a BF16 load)"},
+      {false, RouteSwitch::Ours, true, false, Route::kVendored, "the load's route vendored, `ours`"},
+      {false, RouteSwitch::Vendored, false, false, Route::kVendored, "the load's route vendored, `vendored`"},
+      {true, RouteSwitch::Unset, true, true, Route::kOursOnePass, "the load's route ours, the one pass here"},
+      {true, RouteSwitch::Ours, true, true, Route::kOursOnePass, "the load's route ours, `ours`, the one pass here"},
+      {true, RouteSwitch::Vendored, true, true, Route::kVendored, "`vendored`, the one pass here"},
+      {true, RouteSwitch::Unset, false, true, Route::kVendored, "a call the route does not serve, the one pass here"},
+      {false, RouteSwitch::Unset, true, true, Route::kVendored, "the load's route vendored, the one pass here"},
+  };
+  const auto name = [](Route route) {
+    return route == Route::kOursOnePass ? "ignis's route in one pass"
+           : route == Route::kOurs      ? "ignis's route, one chunk at a time"
+                                        : "the vendored chunks";
   };
   for (const Row &row : rows) {
-    check(route_of(row.load_ours, row.named, row.serves) == row.want,
-          std::string(row.what) + ": the chunks on " + (row.want == Route::kOurs ? "ignis's route" : "the vendored chunks"));
+    check(route_of(row.load_ours, row.named, row.serves, row.one_pass) == row.want,
+          std::string(row.what) + ": the call on " + name(row.want));
+  }
+}
+
+// Sets (or, with null, removes) a variable in the operating system's environment, as a host
+// process's own runtime does (Rust's std::env::set_var).
+void set_environment(const char *name, const char *value) {
+#ifdef _WIN32
+  SetEnvironmentVariableA(name, value);
+#else
+  if (value != nullptr) {
+    setenv(name, value, 1);
+  } else {
+    unsetenv(name);
+  }
+#endif
+}
+
+// GitHub #778: IGNIS_EXTENDED_ONE_PASS, `1` unset or empty, `1` and `0` by name, any other value
+// refused naming the variable.
+void check_the_one_pass_switch() {
+  constexpr const char *kName = "IGNIS_EXTENDED_ONE_PASS";
+  using ignis::extended_attention::read_one_pass_switch;
+  set_environment(kName, nullptr);
+  check(read_one_pass_switch(), "IGNIS_EXTENDED_ONE_PASS unset: the one pass");
+  set_environment(kName, "");
+  check(read_one_pass_switch(), "IGNIS_EXTENDED_ONE_PASS empty: the one pass");
+  set_environment(kName, "1");
+  check(read_one_pass_switch(), "IGNIS_EXTENDED_ONE_PASS=1: the one pass");
+  set_environment(kName, "0");
+  check(!read_one_pass_switch(), "IGNIS_EXTENDED_ONE_PASS=0: the chunk loop");
+  for (const char *bad : {"on", "true", "2", "ours"}) {
+    set_environment(kName, bad);
+    bool refused = false;
+    try {
+      (void)read_one_pass_switch();
+    } catch (const std::invalid_argument &e) {
+      refused = std::string(e.what()).find(kName) != std::string::npos;
+    }
+    check(refused, std::string("IGNIS_EXTENDED_ONE_PASS=") + bad + ": refused, naming the variable");
+  }
+  set_environment(kName, nullptr);
+}
+
+// GitHub #778: the reservation against every extended round's own workspace, at the 27B's envelope
+// of a 262,144-token pool and of the rtx5090 profile's 917,504 (hq-e8-2b alone there), over hq-e8-2b
+// and BF16.
+void check_the_reservation() {
+  using ignis::extended_attention::reserved_bytes;
+  using ignis::extended_attention::workspace_bytes;
+  constexpr std::int32_t kExtendedLanes = 4;
+  for (const std::uint32_t context : {262144u, 917504u}) {
+    const ninfer::ops::GqaExecutionEnvelope envelope{1, context};
+    for (const DType dtype : {DType::U8, DType::BF16}) {
+      if (context > ninfer::ops::kGqaAttentionMaximumLinearVisibleKeys && dtype == DType::BF16) {
+        continue;  // past a BF16 pool's envelope
+      }
+      for (std::int32_t width = kBaseColumns + 1; width <= kExtendedColumns; ++width) {
+        const bool hq = dtype == DType::U8;
+        for (std::int32_t lanes = 1; lanes <= kMostLanes; ++lanes) {
+          const std::int32_t extended = std::min(lanes, kExtendedLanes);
+          const std::size_t reserved = reserved_bytes(dtype, envelope, extended, lanes, width, true);
+          const std::string at = std::string(hq ? "hq-e8-2b" : "BF16") + ", " + std::to_string(context) +
+                                 " keys, " + std::to_string(width) + " columns, " + std::to_string(lanes) +
+                                 " lanes: ";
+          for (std::int32_t e = 1; e <= extended; ++e) {
+            for (const Route route : {Route::kVendored, Route::kOurs, Route::kOursOnePass}) {
+              if (route == Route::kOursOnePass && !hq) {
+                continue;
+              }
+              check(workspace_bytes(route, dtype, envelope, e, width) <= reserved,
+                    at + "the reservation holds a uniform round of " + std::to_string(e) + " on its route");
+            }
+          }
+          for (const auto &mix : ignis::round_layout::kMixTable) {
+            const auto w = static_cast<std::int32_t>(mix[0]);
+            const auto n = static_cast<std::int32_t>(mix[1]);
+            if (w > extended || w + n > lanes) {
+              continue;
+            }
+            const auto span = [](std::size_t bytes) { return (bytes + 255) / 256 * 256; };
+            const std::size_t base = ninfer::ops::gqa_attention_workspace_capacity_bytes(kQHeads, dtype, envelope, n,
+                                                                                         kBaseColumns, kBaseColumns);
+            check(span(workspace_bytes(hq ? Route::kOursOnePass : Route::kVendored, dtype, envelope, w, width)) +
+                          span(base) <=
+                      reserved,
+                  at + "the reservation holds the mix of " + std::to_string(w) + " extended and " +
+                      std::to_string(n) + " base lanes");
+          }
+        }
+        if (hq) {
+          // Both chunks' partials at once, past one chunk's, at every lane count.
+          for (std::int32_t lanes = 1; lanes <= kExtendedLanes; ++lanes) {
+            const std::size_t loop = workspace_bytes(Route::kOurs, dtype, envelope, lanes, width);
+            const std::size_t one = workspace_bytes(Route::kOursOnePass, dtype, envelope, lanes, width);
+            check(one > loop, "hq-e8-2b, " + std::to_string(width) + " columns, " + std::to_string(lanes) +
+                                  " lanes: the one pass holds more than one chunk's partials");
+          }
+        }
+      }
+    }
+  }
+  // The bytes, for the record: one pass against the chunk loop at the rtx5090 profile's context.
+  const ninfer::ops::GqaExecutionEnvelope envelope{1, 917504u};
+  for (std::int32_t lanes = 1; lanes <= kExtendedLanes; ++lanes) {
+    const std::size_t loop = workspace_bytes(Route::kOurs, DType::U8, envelope, lanes, kExtendedColumns);
+    const std::size_t one = workspace_bytes(Route::kOursOnePass, DType::U8, envelope, lanes, kExtendedColumns);
+    std::printf("     %d lane(s), 16 columns, 917,504 keys: the chunk loop %zu bytes, the one pass %zu (+%zu); "
+                "reserved at %d extended of %d lanes: %zu\n",
+                lanes, loop, one, one - loop, lanes, lanes,
+                reserved_bytes(DType::U8, envelope, lanes, lanes, kExtendedColumns, true));
   }
 }
 
@@ -157,6 +296,8 @@ int main() {
   check_the_base_shape_is_main();
   check_the_extended_round();
   check_the_route();
+  check_the_one_pass_switch();
+  check_the_reservation();
   if (g_failed != 0) {
     std::fprintf(stderr, "one_lane_chunks: %d check(s) failed\n", g_failed);
     return EXIT_FAILURE;

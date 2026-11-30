@@ -732,7 +732,13 @@ static_assert(sizeof(struct ignis_program_stats) == 984 &&
  * IGNIS_EXTENDED_ATTENTION (`ours` or `vendored`; unset is `ours`): the route
  * of every extended round's attention chunks from then on, replayed or eager
  * (kernel/src/extended_attention.h, `ignis_model_extended_attention`). Any
- * other value refuses the call like IGNIS_ROUND_TIMING's. */
+ * other value refuses the call like IGNIS_ROUND_TIMING's.
+ *
+ * GitHub #778: and IGNIS_EXTENDED_ONE_PASS (`1` or `0`; unset is `1`): on
+ * ignis's route, whether every extended round from then on runs its two
+ * chunks in one pass or one at a time, replayed or eager
+ * (`ignis_model_extended_one_pass`). Any other value refuses the call like
+ * IGNIS_ROUND_TIMING's. */
 int32_t ignis_decode_graph_capture(struct ignis_model *model, struct ignis_seq_pool *pool,
                                    uint64_t *out_capture_micros, uint32_t *out_ready_mask);
 

@@ -842,7 +842,8 @@ impl StepLeaf for CudaLeaf {
         // other than `0` or `1` (GitHub #676), of `IGNIS_GDN_GATING` other
         // than `chain` or `branch` (GitHub #681) or, on a load with an
         // extended round shape, of `IGNIS_EXTENDED_ATTENTION` other than
-        // `ours` or `vendored` (GitHub #688) would.
+        // `ours` or `vendored` (GitHub #688) or of `IGNIS_EXTENDED_ONE_PASS`
+        // other than `1` or `0` (GitHub #778) would.
         //
         // Format-independent since P4-05 (GitHub #123): a capture set is one
         // per process either way, and the hq codec keeps fixed bytes per row

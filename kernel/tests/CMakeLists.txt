@@ -476,7 +476,9 @@ add_test(NAME ignis_kernel_hq_decode_attention_route_test COMMAND ignis_kernel_h
 # vendored wrapper's prompt route, as on main); every extended round, at 1..4
 # lanes, its chunks on ignis's route exactly where the load takes that route,
 # the route serves the call and IGNIS_EXTENDED_ATTENTION does not name
-# `vendored`. Host-only.
+# `vendored`. GitHub #778: on that route in one pass exactly where it may run,
+# IGNIS_EXTENDED_ONE_PASS's spellings, and the decode graph's reservation
+# against every extended round's workspace, uniform and mixed. Host-only.
 add_executable(ignis_kernel_one_lane_chunks_test test_one_lane_chunks.cpp)
 target_include_directories(ignis_kernel_one_lane_chunks_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(ignis_kernel_one_lane_chunks_test PRIVATE ignis_kernel ignis_vendor)
@@ -490,9 +492,13 @@ add_test(NAME ignis_kernel_one_lane_chunks_test COMMAND ignis_kernel_one_lane_ch
 # production cache views and the committed fixture's rows: every output byte
 # and every cache byte the fused append writes, ring marks included, dense and
 # under per-lane valid prefixes that end inside chunk 1, at the chunk boundary
-# and inside chunk 2. ADR 0093's contract past the tile. The route's image is
-# in the sm_120a set alone, so the test is sm120a-only (below). No
-# SKIP_RETURN_CODE (ADR 0006).
+# and inside chunk 2. ADR 0093's contract past the tile. GitHub #778: and the
+# route's one pass against the chunk loop on the route on every shape, both
+# chunks' partials, output and cache, its checked kernel's fast path against
+# its general path, and a second pool of 16,448 keys a lane for the windows
+# that straddle the split policy's 8,198 and 16,390 and the band across split
+# and tile boundaries. The route's image is in the sm_120a set alone, so the
+# test is sm120a-only (below). No SKIP_RETURN_CODE (ADR 0006).
 add_executable(ignis_kernel_hq_verify_chunked_exact_test test_hq_verify_chunked_exact.cu)
 target_compile_definitions(ignis_kernel_hq_verify_chunked_exact_test PRIVATE
   IGNIS_HQ_KV_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/hq_kv_rows_27b.bin")

@@ -38,6 +38,19 @@ impl HqDecodeAttention {
         }
     }
 
+    /// GitHub #778: the leaf's code for how an extended round on ignis's route
+    /// runs its two chunks (`enum ignis_extended_one_pass`): 0 not on ignis's
+    /// route (or no extended round shape), `None`; 1 one chunk at a time,
+    /// `Some(false)`; 2 both in one pass, `Some(true)`; `Err` with any other.
+    pub const fn one_pass_from_abi(code: u32) -> Result<Option<bool>, u32> {
+        match code {
+            0 => Ok(None),
+            1 => Ok(Some(false)),
+            2 => Ok(Some(true)),
+            _ => Err(code),
+        }
+    }
+
     /// The switch's own spellings, which the load's `ignis.runtime.decode_routes`
     /// line reports.
     pub const fn as_str(self) -> &'static str {
@@ -62,5 +75,19 @@ mod tests {
             (HqDecodeAttention::Vendored.as_str(), HqDecodeAttention::Ours.as_str()),
             ("vendored", "ours")
         );
+    }
+
+    /// #688, #778: the extended round's codes, `enum ignis_extended_attention`
+    /// and `enum ignis_extended_one_pass`.
+    #[test]
+    fn the_extended_round_routes_are_the_headers_codes() {
+        assert_eq!(HqDecodeAttention::from_extended_abi(0), Ok(None));
+        assert_eq!(HqDecodeAttention::from_extended_abi(1), Ok(Some(HqDecodeAttention::Vendored)));
+        assert_eq!(HqDecodeAttention::from_extended_abi(2), Ok(Some(HqDecodeAttention::Ours)));
+        assert_eq!(HqDecodeAttention::from_extended_abi(3), Err(3));
+        assert_eq!(HqDecodeAttention::one_pass_from_abi(0), Ok(None));
+        assert_eq!(HqDecodeAttention::one_pass_from_abi(1), Ok(Some(false)));
+        assert_eq!(HqDecodeAttention::one_pass_from_abi(2), Ok(Some(true)));
+        assert_eq!(HqDecodeAttention::one_pass_from_abi(3), Err(3));
     }
 }

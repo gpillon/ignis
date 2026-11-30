@@ -729,6 +729,18 @@ struct ignis_model {
   // above where the load takes it, or the vendored chunks. Read by every call
   // of an extended round (kernel/src/gqa_layer.cu), replayed or eager.
   ignis::RouteSwitch extended_attention = ignis::RouteSwitch::Unset;
+  // GitHub #778: whether this binary holds the one pass's kernels for the
+  // device at their register split (kernel/src/hq_decode_attention.h
+  // `one_pass_here`), decided once at a load that takes the route above
+  // (model.cu `hq_decode_attention_route`); false elsewhere. An extended round
+  // runs its chunks in one pass only where it is true.
+  bool extended_one_pass_here = false;
+  // GitHub #778: what IGNIS_EXTENDED_ONE_PASS named at the latest
+  // `ignis_decode_graph_capture` (kernel/src/extended_attention.h), `1` before
+  // a load's first: whether an extended round on ignis's route runs both
+  // chunks in one pass, or the chunk loop. Read by every call of an extended
+  // round (kernel/src/gqa_layer.cu), replayed or eager.
+  bool extended_one_pass = true;
   // GitHub #627 (spec #618): the MTP head's matrices, decided once at an MTP
   // load (model.cu `mtp_head_linear_route`): ours on an RTX 30 or RTX 40 card
   // (kernel/src/w8_imma.h) when true, the vendored `ops::linear` otherwise;

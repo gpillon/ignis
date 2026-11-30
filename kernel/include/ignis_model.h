@@ -370,9 +370,26 @@ enum ignis_extended_attention {
    * the vendored route above, and what IGNIS_EXTENDED_ATTENTION=vendored
    * names. */
   IGNIS_EXTENDED_ATTENTION_VENDORED = 1,
-  /* ignis's route above, one chunk of the tile at a time: wherever the load
-   * takes it, unless the switch names the other. */
+  /* ignis's route above: wherever the load takes it, unless the switch names
+   * the other; one chunk of the tile at a time or (GitHub #778) both chunks in
+   * one pass, as `ignis_model_extended_one_pass` reports. */
   IGNIS_EXTENDED_ATTENTION_OURS = 2,
+};
+
+/* GitHub #778: how a 27B extended round on ignis's route runs its two chunks,
+ * which no load option names: decided at each decode graph capture from the
+ * route above, the binary's kernels for the device and the measurement switch
+ * IGNIS_EXTENDED_ONE_PASS (`1` or `0`) (kernel/src/extended_attention.h).
+ * `ignis_model_extended_one_pass` reports it. */
+enum ignis_extended_one_pass {
+  /* A load whose extended rounds do not attend on ignis's route, or a load
+   * without an extended round shape. */
+  IGNIS_EXTENDED_ONE_PASS_NONE = 0,
+  /* One chunk of the tile at a time, each appending its own columns: what
+   * IGNIS_EXTENDED_ONE_PASS=0 names. */
+  IGNIS_EXTENDED_ONE_PASS_CHUNKS = 1,
+  /* Both chunks in one pass, each K/V tile decoded once: the default. */
+  IGNIS_EXTENDED_ONE_PASS_ON = 2,
 };
 
 /* GitHub #627 (spec #618): the route of the 27B MTP head's five W8G32
@@ -917,6 +934,14 @@ uint32_t ignis_model_hq_decode_attention(const struct ignis_model *model);
  * IGNIS_EXTENDED_ATTENTION_NONE for NULL and for a load without an extended
  * round shape. */
 uint32_t ignis_model_extended_attention(const struct ignis_model *model);
+
+/* How a loaded 27B's extended rounds on ignis's route run their chunks (enum
+ * ignis_extended_one_pass; GitHub #778): what the latest decode graph capture
+ * decided, which every extended round runs from then on, replayed or eager;
+ * before a load's first capture, what the switch unset decides.
+ * IGNIS_EXTENDED_ONE_PASS_NONE for NULL, for a load without an extended round
+ * shape and for one whose extended rounds take the vendored chunks. */
+uint32_t ignis_model_extended_one_pass(const struct ignis_model *model);
 
 /* The route a loaded 27B's MTP head runs its matrices on (enum
  * ignis_mtp_head_linear; GitHub #627): what the load decided, which every

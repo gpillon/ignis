@@ -574,13 +574,27 @@ int32_t run_gqa_layer_batch(ignis_model *model, ignis_seq_pool *pool, uint32_t l
     // tile's widths: the resolver would send that lane to its prompt route,
     // with planes sized for the whole context that a decode load does not
     // reserve. At two lanes or more the query is the vendored chunked route's.
+    // GitHub #778: in one pass, both chunks' partials and the band at once
+    // (ignis::extended_attention::workspace_bytes).
     const std::int32_t small_t_tile = ninfer::ops::detail::gqa_small_t_chunk_tokens(batch_cache.dtype);
+    // GitHub #688, #778: an extended round's route, on ignis's route where the load takes that route
+    // for its base rounds, in one pass unless IGNIS_EXTENDED_ONE_PASS=0, on the vendored chunks
+    // elsewhere and under IGNIS_EXTENDED_ATTENTION=vendored, as the latest capture read the switches
+    // (unset before a load's first). Fixed until the next capture, so a replay runs the nodes its
+    // capture recorded.
+    const auto extended_route = [&](std::int32_t tokens) {
+      return ignis::extended_attention::route_of(
+          model->hq_decode_attention_ours, model->extended_attention,
+          ignis::hq_decode_attention::serves_chunked(kQHeads, tokens, batch_cache.dtype),
+          model->extended_one_pass && model->extended_one_pass_here &&
+              ignis::hq_decode_attention::serves_one_pass(kQHeads, tokens, batch_cache.dtype, envelope));
+    };
     // GitHub #713: a call's workspace, `lanes` lanes of `tokens` columns at the extended shape
     // where `extended`, and the call itself on the route the load and that shape take, on `on`.
     const auto workspace_bytes = [&](bool extended, std::int32_t tokens, std::int32_t lanes) {
-      return ignis::extended_attention::in_chunks(extended, tokens, small_t_tile) && lanes == 1
-                 ? ninfer::ops::gqa_attention_workspace_capacity_bytes(kQHeads, batch_cache.dtype, envelope, 1, 1,
-                                                                       small_t_tile)
+      return ignis::extended_attention::in_chunks(extended, tokens, small_t_tile)
+                 ? ignis::extended_attention::workspace_bytes(extended_route(tokens), batch_cache.dtype, envelope,
+                                                              lanes, tokens)
                  : ninfer::ops::gqa_attention_workspace_capacity_bytes(kQHeads, batch_cache.dtype, envelope, lanes,
                                                                        tokens, tokens);
     };
@@ -614,16 +628,10 @@ int32_t run_gqa_layer_batch(ignis_model *model, ignis_seq_pool *pool, uint32_t l
                                            workspace, out, on);
       } else if (ignis::extended_attention::in_chunks(extended, tokens, small_t_tile)) {
         // GitHub #688: an extended round's call, at 1..4 lanes (past the tile, so never the call
-        // above), runs the one chunk loop (kernel/src/extended_attention.h): its chunks on ignis's
-        // route where the load takes that route for its base rounds, on the vendored chunks elsewhere
-        // and under IGNIS_EXTENDED_ATTENTION=vendored as the latest capture read it (the unset switch
-        // before a load's first). Fixed until the next capture, so a replay runs the nodes its
-        // capture recorded.
-        const ignis::extended_attention::Route route = ignis::extended_attention::route_of(
-            model->hq_decode_attention_ours, model->extended_attention,
-            ignis::hq_decode_attention::serves_chunked(kQHeads, tokens, batch_cache.dtype));
-        ignis::extended_attention::attend(route, q, k, v, at, valid, rows, gate_in, attention_scale, batch_cache,
-                                          envelope, workspace, out, on);
+        // above), runs the one chunk loop (kernel/src/extended_attention.h) on its route
+        // (`extended_route`), or GitHub #778 both chunks in one pass.
+        ignis::extended_attention::attend(extended_route(tokens), q, k, v, at, valid, rows, gate_in, attention_scale,
+                                          batch_cache, envelope, workspace, out, on);
       } else {
         ninfer::ops::gqa_attention(q, k, v, at, valid, rows, gate_in, attention_scale, batch_cache, envelope,
                                    workspace, out, on);

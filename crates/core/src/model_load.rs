@@ -270,6 +270,8 @@ pub(crate) mod ffi {
 
         pub fn ignis_model_extended_attention(model: *const IgnisModel) -> u32;
 
+        pub fn ignis_model_extended_one_pass(model: *const IgnisModel) -> u32;
+
         pub fn ignis_model_mtp_head_linear(model: *const IgnisModel) -> u32;
 
         pub fn ignis_model_prefill_swiglu(model: *const IgnisModel) -> u32;
@@ -328,6 +330,18 @@ impl Model {
         let code = unsafe { ffi::ignis_model_extended_attention(self.handle) };
         crate::HqDecodeAttention::from_extended_abi(code)
             .unwrap_or_else(|unknown| panic!("ignis_model_extended_attention: unknown route {unknown}"))
+    }
+
+    /// GitHub #778: how this load's extended rounds on ignis's route run their
+    /// two chunks, as the latest [`crate::step::capture_decode_graphs`]
+    /// decided it (before the load's first, as the switch unset decides it):
+    /// `Some(true)` both in one pass, the default; `Some(false)` one chunk at
+    /// a time, under `IGNIS_EXTENDED_ONE_PASS=0`; `None` where
+    /// [`Model::extended_attention`] is not ours.
+    pub fn extended_one_pass(&self) -> Option<bool> {
+        let code = unsafe { ffi::ignis_model_extended_one_pass(self.handle) };
+        crate::HqDecodeAttention::one_pass_from_abi(code)
+            .unwrap_or_else(|unknown| panic!("ignis_model_extended_one_pass: unknown code {unknown}"))
     }
 
     /// The route this load's MTP head runs its matrices on (GitHub #627), as
