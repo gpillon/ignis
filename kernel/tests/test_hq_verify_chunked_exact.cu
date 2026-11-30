@@ -511,8 +511,9 @@ void finish_or_leave(cudaStream_t stream, const std::string &label, int launches
 }
 
 // `repeat` launches the call that many times back to back (OnePassPartials alone, on a case whose
-// launches are idempotent: no band, the same rows appended each time), each 1,024 waited for with
-// a bound.
+// launches are idempotent: no band, the same rows appended each time), each 64 waited for with a
+// bound: few enough that the launches queued behind a hung one never fill the launch queue, which
+// would block the host before it waits.
 Result run(const Bench &bench, const Fixture &fx, const Case &c, Route route, int workspace_fill, int repeat = 1) {
   const std::string label = c.name() + ", " + name_of(route);
   const std::int32_t columns = c.width * c.lanes;
@@ -614,7 +615,7 @@ Result run(const Bench &bench, const Fixture &fx, const Case &c, Route route, in
         for (int i = 0; i < repeat; ++i) {
           ignis::hq_decode_attention::attend_one_pass(q_t, k_t, v_t, pos_t, valid_t, rows_t, gate_t, kScale,
                                                       bench.cache, bench.envelope, partials, out_t, bench.stream);
-          if ((i + 1) % 1024 == 0 || i + 1 == repeat) { finish_or_leave(bench.stream, label, i + 1); }
+          if ((i + 1) % 64 == 0 || i + 1 == repeat) { finish_or_leave(bench.stream, label, i + 1); }
         }
       } else {
         const ignis::hq_decode_attention::OnePassLaunch launch =
@@ -903,7 +904,7 @@ int main() {
   // GitHub #778: the one pass's register handover, where it once deadlocked, first. Blocks of one tile (the
   // 40-key and 131-key lanes: a window of one or two tiles a split) run their producer loop with
   // no release to wait for, so their producers can finish before the consumers have taken their
-  // registers. 32,768 launches back to back, each 1,024 waited for at most 10 s, then held to the
+  // registers. 32,768 launches back to back, each 64 waited for at most 10 s, then held to the
   // chunk loop (before the fix, about one launch in 9,000 never finished).
   {
     const Case stress{2, kMaxWidth, {}, {3, 2}};
