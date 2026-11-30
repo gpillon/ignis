@@ -228,6 +228,49 @@ The long prompt wrote 2,137 tokens in every rep; its plain round 0.39 ms (2.0%) 
 +0.20%, +0.10%, +0.09%, +0.01%. The short plain cells are within noise of main, so the short-context loss of the verify
 rounds above is not in the plain round.
 
+### On the predictable texts
+
+The same B and N1 executables on the fixed conversation, JSON and prose prompts of the 2026-11-20 finding, as those
+measurements sent them: one user message, thinking off; the JSON answer greedy, up to 8,192 tokens on one lane (it
+writes 7,229 from a 98-token prompt) and 4,096 a lane in flight; the conversation and the prose at temperature 0.6 (top-p
+0.8, top-k 20, the server's presence penalty), up to 1,200 tokens; in flight each lane its own variant of the prompt.
+Those measurements sent no seed; here `round-arms` takes the texts from its prompts file (7ad07288) and seeds each
+sampled lane from its rep and its lane, so a rep is a draw of its own and both arms draw the same ones. Two batches on
+2026-11-30, 14:23 to 14:39, legs B N1 N1 B, 2 reps a leg, an untimed warm-up each, the pins above, no build in any leg;
+16,115 KV pages in every load at 15 drafts and 16,232 at 7, the desktop at 2,646 MiB. The raw legs are in
+`.scratch/778/served-predictable/`. Tokens a round are the tokens after the first over the rounds, a lane-round's in
+flight; "best" is the fastest single rep.
+
+| cell | B tok/s, mean (sd) [legs] | N1 | N1 against B (spread) | tokens a round | extended (mixed) lane-rounds | best rep, B / N1 |
+|---|---|---|---|---:|---|---|
+| conv, 15 drafts | 221.27 (9.75) [219.52 / 223.03] | 222.05 (9.10) [221.80 / 222.30] | +0.35% (5.91%) | 3.30 | 9.3% | 230.95 / 230.24 |
+| **JSON, 15 drafts** | 797.45 (8.40) [790.75 / 804.15] | 793.67 (1.87) [792.14 / 795.20] | -0.47% (1.68%) | 13.41 | 98.5% | **804.55** / 795.76 |
+| prose, 15 drafts | 184.04 (4.34) [182.81 / 185.27] | 184.65 (4.38) [184.42 / 184.87] | +0.33% (3.28%) | 2.72 | 2.9% | 188.89 / 188.47 |
+| conv, 7 drafts | 226.79 (15.57) [226.54 / 227.03] | 226.96 (15.66) [226.99 / 226.93] | +0.08% (9.54%) | 3.32 | - | 240.53 / 240.53 |
+| JSON, 7 drafts | 534.25 (1.37) [533.07 / 535.43] | 533.48 (0.29) [533.52 / 533.45] | -0.14% (0.44%) | 7.93 | - | 535.56 / 533.76 |
+| prose, 7 drafts | 179.18 (5.83) [181.97 / 176.40] | 181.88 (1.67) [181.95 / 181.82] | +1.51% (3.31%) | 2.67 | - | 183.36 / 183.36 |
+| JSON x2, aggregate | 1,250.52 (16.20) [1,247.46 / 1,253.58] | 1,244.07 (16.52) [1,231.32 / 1,256.82] | -0.52% (2.04%) | 13.18 | 88.9% (5.6%) | 1,266.65 / 1,263.88 |
+| JSON x4 | 1,826.87 (16.32) [1,812.88 / 1,840.87] | 1,810.91 (12.39) [1,804.56 / 1,817.27] | -0.87% (1.53%) | 12.98 / 12.90 | 81.4% (10.3%) / 80.2% (10.8%) | 1,842.74 / 1,828.61 |
+| **JSON x8** | 2,138.59 (19.32) [2,135.55 / 2,141.63] | 2,144.25 (17.19) [2,144.27 / 2,144.23] | +0.26% (1.18%) | 7.94 | 0.1-0.2% (0.5-0.7%) | 2,156.29 / **2,160.25** |
+| conv x8 | 902.62 (11.79) [894.76 / 910.48] | 899.25 (9.68) [903.77 / 894.73] | -0.37% (1.74%) | 3.38 | 0.0-0.1% (3.4-4.3%) | 910.59 / 904.70 |
+| prose x8 | 702.95 (17.01) [706.58 / 699.32] | 708.49 (17.33) [709.51 / 707.48] | +0.79% (3.39%) | 2.68 / 2.70 | 0.0% (3.1-3.5%) | 723.81 / 724.96 |
+
+- Every cell is inside its spread against B. The JSON answer commits what the 2026-11-20 finding read, 13.41 tokens a
+  round at 15 drafts (539 rounds, 98.5% of them extended) and 7.93 at 7; on one lane it wrote one text, 7,229 tokens,
+  in every rep of both arms at each window, and each sampled one-lane draw one text in both arms.
+- Where 98.5% of the short rounds are extended, the one pass with the rest of the branch costs N1 0.47% against B,
+  inside the spread of 1.68%: 16.90 against 16.82 ms a round, the extended rounds' GPU periods 0.11 ms longer on
+  average block for block (-0.04 to +0.24 ms). That is less than the #683 answer's -0.79% at 53% extended (inferred:
+  this answer's keys pass 4,096 after about its first 4,000 tokens, where the bench below reads the one pass even or
+  ahead).
+- The controls are wider than the earlier batches': B's last leg against its first +1.60%, +1.69% and +1.34% on the
+  one-lane cells at 15 drafts, -1.03% to +1.76% in flight; on the greedy JSON answer the legs read 790.75 (B), 792.14
+  and 795.20 (N1), 804.15 (B), a drift over the batch that the mirrored legs put on both arms. Every leg read the same
+  SM clock (median 2,760-2,767 MHz), power (574.4-574.7 W, the card's cap) and VRAM before its load; the first started
+  at 46 °C against 54-55, as in the batches above. At 7 drafts B's last leg held one slow rep, the prose's first, 170.61
+  tok/s at 15.76 ms a round against 14.53-14.68 in the other seven on the same text, nothing in the 1-second GPU
+  samples; without it B's prose at 7 drafts reads 182.04.
+
 ### The one pass at short windows, the bench
 
 After the served batches, the bench of record at the windows the served JSON answer runs at (one lane, 16 columns, the
