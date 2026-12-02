@@ -1,0 +1,713 @@
+//! `ignis-bench overtake` (GitHub #776, spec #767): the scripted acceptance
+//! scenario of the overtake share, played against a running server.
+//!
+//! **The scene.** One long prompt (about 120K tokens, with an image) enters
+//! first. A moment later a short conversation sends its first turn; the
+//! server answers with a tool call, the harness plays the tool itself
+//! (returns [`FILE_CONTENT`] as the tool result) and waits for the final reply.
+//! Two neighbour requests of fixed work follow at once and wait in the queue.
+//!
+//! **Two runs.** The share is set to 0, the scene played; then set to the
+//! configured share (or `--share`) and played again. The share is switched by
+//! `PATCH /v1/config` (`model.overtake_share`), waiting out the reload the
+//! patch begins, and read back from `GET /v1/config` before the scene, so a
+//! run states the share it measured. A share the server does not take voids
+//! the scenario.
+//!
+//! **Measured client-side.** Every time is a timestamp of the harness: the long
+//! prompt's prefill is its time to first token, the short conversation's full
+//! reply time is its first send to its final reply, the tool round trip
+//! included. Nothing is read from the request log.
+//!
+//! **Flags.** An error detector, not a gate: a long prompt slowed beyond what
+//! the share allows (its prefill at share `s` is stretched by at most
+//! `1 / (1 - s)`, since overtakes may take `s` of its prefill time) plus a
+//! margin, and a short conversation that did not improve. Exit 0 ok, 2 a
+//! flag, 1 a void scenario.
+
+use std::io::BufRead;
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use serde_json::{json, Value};
+
+use crate::client::HttpEndpoint;
+use crate::small_card::{loaded_family, profile_name};
+use crate::ttft::{generate_prompt, png_data_uri, sample_image, PromptTemplate};
+
+/// The long prompt's length in tokens, before its image.
+pub const DEFAULT_LONG_TOKENS: usize = 120_000;
+/// How long the long prompt is alone before the short conversation enters.
+pub const DEFAULT_ENTRY_GAP: Duration = Duration::from_secs(3);
+/// How long the short conversation's first turn is ahead of the neighbours.
+pub const DEFAULT_STAGGER: Duration = Duration::from_millis(200);
+/// The margin over the share's allowance a long prompt may be slowed by, percent.
+pub const DEFAULT_MARGIN_PCT: f64 = 10.0;
+/// How much shorter the short conversation's full reply must be at the share
+/// than at 0 to count as improved, percent.
+pub const DEFAULT_IMPROVE_PCT: f64 = 5.0;
+/// How long a reload may take before the scenario gives up.
+pub const DEFAULT_RELOAD_TIMEOUT: Duration = Duration::from_secs(900);
+/// The tokens a neighbour is asked for: its fixed work.
+pub const NEIGHBOUR_TOKENS: u32 = 128;
+/// The file the harness's tool returns.
+pub const FILE_CONTENT: &str = "fn main() {\n    println!(\"hello from the overtake bench\");\n}\n";
+/// The tool the short conversation is offered.
+const TOOL_NAME: &str = "read_file";
+/// How often the server is asked whether a reload has landed.
+const POLL: Duration = Duration::from_millis(200);
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub endpoint: String,
+    /// The share of the second run; `None`: the one the server runs with.
+    pub share: Option<u8>,
+    pub long_tokens: usize,
+    pub entry_gap: Duration,
+    pub stagger: Duration,
+    pub margin_pct: f64,
+    pub improve_pct: f64,
+    pub reload_timeout: Duration,
+    /// The long prompt's image (PNG bytes); `None`: a synthetic one.
+    pub image: Option<Vec<u8>>,
+}
+
+impl Options {
+    pub fn new(endpoint: impl Into<String>) -> Self {
+        Self {
+            endpoint: endpoint.into(),
+            share: None,
+            long_tokens: DEFAULT_LONG_TOKENS,
+            entry_gap: DEFAULT_ENTRY_GAP,
+            stagger: DEFAULT_STAGGER,
+            margin_pct: DEFAULT_MARGIN_PCT,
+            improve_pct: DEFAULT_IMPROVE_PCT,
+            reload_timeout: DEFAULT_RELOAD_TIMEOUT,
+            image: None,
+        }
+    }
+}
+
+/// One played scene, at one share. A time is `None` when its request failed,
+/// the reason in `errors`.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RunRecord {
+    /// The share asked for.
+    pub share: u8,
+    /// The share `GET /v1/config` reported before the scene (`None`: it
+    /// reports none).
+    pub measured_share: Option<u8>,
+    pub long_prefill_ms: Option<f64>,
+    pub long_total_ms: Option<f64>,
+    /// The tokens the engine reported cached for the long prompt.
+    pub long_cached_tokens: Option<u32>,
+    /// The short conversation, its tool round trip included.
+    pub short_full_ms: Option<f64>,
+    /// Its first turn, up to the tool call.
+    pub short_first_turn_ms: Option<f64>,
+    pub neighbour_ms: [Option<f64>; 2],
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Report {
+    pub schema: &'static str,
+    pub endpoint: String,
+    pub profile: Option<String>,
+    pub long_tokens: usize,
+    pub margin_pct: f64,
+    pub improve_pct: f64,
+    /// The runs, share 0 first.
+    pub runs: Vec<RunRecord>,
+    pub flags: Vec<String>,
+    /// What made the scenario void: a failed request, a share not taken.
+    pub voids: Vec<String>,
+}
+
+impl Report {
+    /// The exit code: 1 void, 2 flagged, 0 ok.
+    pub fn exit_code(&self) -> u8 {
+        if !self.voids.is_empty() {
+            1
+        } else if !self.flags.is_empty() {
+            2
+        } else {
+            0
+        }
+    }
+}
+
+// ── the stream ───────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+/// A streamed chat reply as the scenario needs it.
+#[derive(Debug, Clone, Default)]
+pub struct Reply {
+    /// The first token of any channel, or the first tool-call chunk.
+    pub first_ms: Option<f64>,
+    pub total_ms: f64,
+    pub text: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub cached_tokens: Option<u32>,
+}
+
+/// Read one SSE `chat.completion.chunk` stream. Unlike the replay reader, a
+/// `tool_calls` delta counts as the reply's first token and is collected,
+/// fragments joined by their index: the harness plays the tool.
+pub fn read_reply<R: BufRead>(reader: R, start: Instant) -> Result<Reply, String> {
+    let mut reply = Reply::default();
+    for line in reader.lines() {
+        let line = line.map_err(|e| format!("read SSE: {e}"))?;
+        let Some(data) = line.trim().strip_prefix("data:") else { continue };
+        let data = data.trim();
+        if data.is_empty() {
+            continue;
+        }
+        if data == "[DONE]" {
+            break;
+        }
+        let chunk: Value = serde_json::from_str(data).map_err(|e| format!("bad SSE chunk {data}: {e}"))?;
+        if let Some(cached) = chunk.pointer("/usage/prompt_tokens_details/cached_tokens").and_then(Value::as_u64) {
+            reply.cached_tokens = Some(cached as u32);
+        }
+        let mut token = false;
+        for pointer in ["/choices/0/delta/content", "/choices/0/delta/reasoning_content"] {
+            if let Some(text) = chunk.pointer(pointer).and_then(Value::as_str).filter(|t| !t.is_empty()) {
+                token = true;
+                if pointer.ends_with("/content") {
+                    reply.text.push_str(text);
+                }
+            }
+        }
+        if let Some(calls) = chunk.pointer("/choices/0/delta/tool_calls").and_then(Value::as_array) {
+            for call in calls {
+                token = true;
+                let index = call.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                while reply.tool_calls.len() <= index {
+                    reply.tool_calls.push(ToolCall { id: String::new(), name: String::new(), arguments: String::new() });
+                }
+                let slot = &mut reply.tool_calls[index];
+                if let Some(id) = call.get("id").and_then(Value::as_str) {
+                    slot.id.push_str(id);
+                }
+                if let Some(name) = call.pointer("/function/name").and_then(Value::as_str) {
+                    slot.name.push_str(name);
+                }
+                if let Some(arguments) = call.pointer("/function/arguments").and_then(Value::as_str) {
+                    slot.arguments.push_str(arguments);
+                }
+            }
+        }
+        if token && reply.first_ms.is_none() {
+            reply.first_ms = Some(ms_since(start));
+        }
+    }
+    reply.total_ms = ms_since(start);
+    Ok(reply)
+}
+
+fn ms_since(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1000.0
+}
+
+/// One streamed request through to its reply.
+fn stream_chat(ep: &HttpEndpoint, body: &Value) -> Result<Reply, String> {
+    let (start, reader) = ep.open_stream("/v1/chat/completions", body)?;
+    read_reply(reader, start)
+}
+
+// ── the requests ─────────────────────────────────────────────────────────
+
+fn chat_body(messages: Value, max_tokens: u32) -> Value {
+    json!({
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": 0,
+        "seed": 0,
+        "stream": true,
+        "stream_options": { "include_usage": true },
+        "enable_thinking": false,
+    })
+}
+
+fn long_body(text: &str, image_uri: &str) -> Value {
+    chat_body(
+        json!([{ "role": "user", "content": [
+            { "type": "text", "text": text },
+            { "type": "image_url", "image_url": { "url": image_uri } },
+        ] }]),
+        16,
+    )
+}
+
+fn read_file_tool() -> Value {
+    json!([{ "type": "function", "function": {
+        "name": TOOL_NAME,
+        "description": "Read a file of the project and return its content.",
+        "parameters": { "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] },
+    } }])
+}
+
+const SHORT_ASK: &str = "Use the read_file tool to read src/main.rs, then say in one sentence what the program prints.";
+
+fn short_first_turn() -> Value {
+    let mut body = chat_body(json!([{ "role": "user", "content": SHORT_ASK }]), 128);
+    body["tools"] = read_file_tool();
+    body
+}
+
+/// The second turn: the first, the call the model made, and the file the
+/// harness's tool returns.
+fn short_second_turn(call: &ToolCall) -> Value {
+    let mut body = chat_body(
+        json!([
+            { "role": "user", "content": SHORT_ASK },
+            { "role": "assistant", "content": "", "tool_calls": [{
+                "id": call.id, "type": "function",
+                "function": { "name": call.name, "arguments": call.arguments },
+            }] },
+            { "role": "tool", "tool_call_id": call.id, "content": FILE_CONTENT },
+        ]),
+        128,
+    );
+    body["tools"] = read_file_tool();
+    body
+}
+
+fn neighbour_body(index: usize) -> Value {
+    let ask = format!("Neighbour {index}: write the whole numbers from one to forty, separated by commas, and nothing else.");
+    chat_body(json!([{ "role": "user", "content": ask }]), NEIGHBOUR_TOKENS)
+}
+
+/// The short conversation's two times: its first turn, and its full reply.
+fn play_short_conversation(ep: &HttpEndpoint) -> Result<(f64, f64), String> {
+    let start = Instant::now();
+    let first = stream_chat(ep, &short_first_turn())?;
+    let first_turn_ms = ms_since(start);
+    let call = first
+        .tool_calls
+        .iter()
+        .find(|call| !call.name.is_empty())
+        .ok_or_else(|| format!("the short conversation made no tool call (it answered: {:?})", first.text))?;
+    let second = stream_chat(ep, &short_second_turn(call))?;
+    if second.first_ms.is_none() {
+        return Err("the short conversation's final reply carried no token".to_string());
+    }
+    Ok((first_turn_ms, ms_since(start)))
+}
+
+fn joined<T>(name: &str, thread: std::thread::Result<Result<T, String>>) -> Result<T, String> {
+    thread.unwrap_or_else(|_| Err(format!("the {name} thread panicked")))
+}
+
+/// Play the scene once.
+fn play_scene(ep: &HttpEndpoint, opts: &Options, long: &Value, record: &mut RunRecord) {
+    let (long_result, short_result, n0, n1) = std::thread::scope(|scope| {
+        let long = scope.spawn(|| stream_chat(ep, long));
+        std::thread::sleep(opts.entry_gap);
+        let short = scope.spawn(|| play_short_conversation(ep));
+        std::thread::sleep(opts.stagger);
+        let neighbour = |index: usize| {
+            scope.spawn(move || {
+                let start = Instant::now();
+                stream_chat(ep, &neighbour_body(index)).map(|_| ms_since(start))
+            })
+        };
+        let (n0, n1) = (neighbour(0), neighbour(1));
+        (joined("long", long.join()), joined("short", short.join()), joined("neighbour 1", n0.join()), joined("neighbour 2", n1.join()))
+    });
+    match long_result {
+        Ok(reply) => {
+            record.long_prefill_ms = reply.first_ms;
+            record.long_total_ms = Some(reply.total_ms);
+            record.long_cached_tokens = reply.cached_tokens;
+            if reply.first_ms.is_none() {
+                record.errors.push("the long prompt's reply carried no token".to_string());
+            }
+        }
+        Err(e) => record.errors.push(format!("long prompt: {e}")),
+    }
+    match short_result {
+        Ok((first, full)) => {
+            record.short_first_turn_ms = Some(first);
+            record.short_full_ms = Some(full);
+        }
+        Err(e) => record.errors.push(format!("short conversation: {e}")),
+    }
+    for (i, result) in [n0, n1].into_iter().enumerate() {
+        match result {
+            Ok(ms) => record.neighbour_ms[i] = Some(ms),
+            Err(e) => record.errors.push(format!("neighbour {}: {e}", i + 1)),
+        }
+    }
+}
+
+// ── the share ────────────────────────────────────────────────────────────
+
+/// The overtake share a `GET /v1/config` document says the loaded model runs
+/// with: its family's own value beats the group's. `None`: it says none.
+pub fn share_in(config: &Value, family: Option<&str>) -> Option<u8> {
+    let model = config.get("model")?;
+    let scoped = family.and_then(|f| model.get(f)).and_then(|s| s.get("overtake_share"));
+    scoped.or_else(|| model.get("overtake_share")).and_then(Value::as_u64).and_then(|n| u8::try_from(n).ok())
+}
+
+fn read_share(ep: &HttpEndpoint) -> Result<Option<u8>, String> {
+    let config = ep.get_json("/v1/config")?;
+    let family = ep.get_json("/v1/models/catalog").ok().and_then(|c| loaded_family(&c));
+    Ok(share_in(&config, family.as_deref()))
+}
+
+/// `PATCH /v1/config` with `model.overtake_share`, then wait for the reload
+/// it begins (a 202) to serve.
+fn set_share(ep: &HttpEndpoint, share: u8, timeout: Duration) -> Result<(), String> {
+    let (status, _) = ep.patch_json("/v1/config", &json!({ "model": { "overtake_share": share } }))?;
+    if status != 202 {
+        return Ok(());
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(models) = ep.get_json("/v1/models") {
+            if models["status"] == "serving" {
+                return Ok(());
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("the reload for overtake_share {share} did not serve again within {} s", timeout.as_secs()));
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+// ── the flags ────────────────────────────────────────────────────────────
+
+/// The longest the long prompt's prefill may take at `share` percent, given
+/// `base_ms` at 0: overtakes take at most `share` of its prefill time, so it
+/// stretches by `1 / (1 - share)`; plus `margin_pct` percent.
+pub fn prefill_allowance_ms(base_ms: f64, share: u8, margin_pct: f64) -> f64 {
+    base_ms / (1.0 - f64::from(share) / 100.0) * (1.0 + margin_pct / 100.0)
+}
+
+/// What the two runs flag: the long prompt slowed beyond its allowance, the
+/// short conversation not improved by `improve_pct`. A missing time is the
+/// run's void, not a flag.
+pub fn flags(base: &RunRecord, on: &RunRecord, margin_pct: f64, improve_pct: f64) -> Vec<String> {
+    let mut out = Vec::new();
+    if let (Some(base_ms), Some(on_ms)) = (base.long_prefill_ms, on.long_prefill_ms) {
+        let allowed = prefill_allowance_ms(base_ms, on.share, margin_pct);
+        if on_ms > allowed {
+            out.push(format!(
+                "long prompt slowed beyond the share: prefill {on_ms:.0} ms at share {} against {base_ms:.0} ms at 0 ({:+.1}%); the share allows {allowed:.0} ms (x{:.2} plus {margin_pct}%)",
+                on.share,
+                (on_ms / base_ms - 1.0) * 100.0,
+                1.0 / (1.0 - f64::from(on.share) / 100.0),
+            ));
+        }
+    }
+    if let (Some(base_ms), Some(on_ms)) = (base.short_full_ms, on.short_full_ms) {
+        if on_ms > base_ms * (1.0 - improve_pct / 100.0) {
+            out.push(format!(
+                "short conversation did not improve: {on_ms:.0} ms at share {} against {base_ms:.0} ms at 0 ({:+.1}%; an improvement of {improve_pct}% is asked)",
+                on.share,
+                (on_ms / base_ms - 1.0) * 100.0,
+            ));
+        }
+    }
+    out
+}
+
+/// What voids the scenario: a failed request, a share the server did not
+/// take, a long prompt the server did not prefill cold.
+fn voids_of(run: &RunRecord, long_tokens: usize) -> Vec<String> {
+    let mut out: Vec<String> = run.errors.iter().map(|e| format!("share {}: {e}", run.share)).collect();
+    if let Some(cached) = run.long_cached_tokens {
+        // more than 1% of the prompt: the template's own head may be cached
+        if cached as usize * 100 > long_tokens {
+            out.push(format!("share {}: the long prompt was not cold, the server reports {cached} cached tokens", run.share));
+        }
+    }
+    out
+}
+
+// ── the scenario ─────────────────────────────────────────────────────────
+
+fn gradient_png() -> Result<Vec<u8>, String> {
+    let (width, height) = (256u32, 256u32);
+    let mut pixels = Vec::with_capacity((width * height * 3) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            pixels.extend_from_slice(&[x as u8, y as u8, (x ^ y) as u8]);
+        }
+    }
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().map_err(|e| format!("encode the image: {e}"))?;
+        writer.write_image_data(&pixels).map_err(|e| format!("encode the image: {e}"))?;
+    }
+    Ok(out)
+}
+
+/// Run the scenario against `opts.endpoint`: share 0, then the configured
+/// share. `template` sizes the long prompt (the server's own tokenizer in a
+/// real run). `Err`: nothing could be measured.
+pub fn run(opts: &Options, template: &dyn PromptTemplate, session: u64) -> Result<Report, String> {
+    let ep = HttpEndpoint::new(&opts.endpoint);
+    let models = ep.list_models()?;
+    if models.is_empty() {
+        return Err(format!("no model answers at {}/v1/models", ep.base_url));
+    }
+    let profile = ep.get_json("/v1/config/origins").ok().as_ref().and_then(profile_name);
+    let configured = read_share(&ep)?.ok_or("GET /v1/config reports no model.overtake_share: this server has no overtake share")?;
+    let target = opts.share.unwrap_or(configured);
+    if target == 0 || target > 99 {
+        return Err(if opts.share.is_none() {
+            "the configured overtake share is 0 (off): pass --share <1..99> for the second run".to_string()
+        } else {
+            format!("--share {target}: the share is 1..=99 percent")
+        });
+    }
+    let png = match &opts.image {
+        Some(bytes) => bytes.clone(),
+        None => gradient_png()?,
+    };
+    let mut runs = Vec::new();
+    let mut voids = Vec::new();
+    for (index, share) in [0u8, target].into_iter().enumerate() {
+        eprintln!("overtake: share {share}: switching (a reload)");
+        set_share(&ep, share, opts.reload_timeout)?;
+        let measured = read_share(&ep)?;
+        if measured != Some(share) {
+            return Err(format!("asked for overtake_share {share}, the server reports {measured:?}: the share was not taken"));
+        }
+        // A prompt of its own per run and per invocation: nothing of an earlier
+        // one may be reused.
+        let nonce = format!("{}{:08x}", (b'a' + index as u8) as char, session as u32);
+        eprintln!("overtake: share {share}: building the {}-token long prompt", opts.long_tokens);
+        let text = generate_prompt(template, opts.long_tokens, &nonce, session.wrapping_add(index as u64))?;
+        let image = sample_image(&png, ((session % 60_000) as usize) + index)?;
+        let body = long_body(&text, &png_data_uri(&image));
+        eprintln!("overtake: share {share}: playing the scene");
+        let mut record = RunRecord { share, measured_share: measured, ..Default::default() };
+        play_scene(&ep, opts, &body, &mut record);
+        voids.extend(voids_of(&record, opts.long_tokens));
+        runs.push(record);
+    }
+    if opts.share.is_some() && target != configured {
+        eprintln!("overtake: restoring overtake_share {configured}");
+        if let Err(e) = set_share(&ep, configured, opts.reload_timeout) {
+            voids.push(format!("the configured share {configured} was not restored: {e}"));
+        }
+    }
+    let flags = if voids.is_empty() { flags(&runs[0], &runs[1], opts.margin_pct, opts.improve_pct) } else { Vec::new() };
+    Ok(Report {
+        schema: "ignis-overtake/1",
+        endpoint: crate::small_card::redact_url(&ep.base_url),
+        profile,
+        long_tokens: opts.long_tokens,
+        margin_pct: opts.margin_pct,
+        improve_pct: opts.improve_pct,
+        runs,
+        flags,
+        voids,
+    })
+}
+
+// ── the table ────────────────────────────────────────────────────────────
+
+fn cell(ms: Option<f64>) -> String {
+    ms.map_or_else(|| "-".to_string(), |ms| format!("{ms:.0} ms"))
+}
+
+fn change(base: Option<f64>, on: Option<f64>) -> String {
+    match (base, on) {
+        (Some(b), Some(o)) if b > 0.0 => format!("{:+.1}%", (o / b - 1.0) * 100.0),
+        _ => "-".to_string(),
+    }
+}
+
+/// The table and the flags, as printed.
+pub fn render(report: &Report) -> String {
+    let mut out = String::new();
+    let profile = report.profile.as_deref().unwrap_or("unknown");
+    out.push_str(&format!(
+        "overtake: {} (card profile: {profile}), a ~{}-token prompt with an image, then a short conversation with one tool call and two neighbours\n\n",
+        report.endpoint, report.long_tokens
+    ));
+    let [base, on] = match report.runs.as_slice() {
+        [base, on] => [base, on],
+        _ => return out,
+    };
+    let rows: [(&str, Option<f64>, Option<f64>); 6] = [
+        ("short conversation, full reply", base.short_full_ms, on.short_full_ms),
+        ("  its first turn (to the tool call)", base.short_first_turn_ms, on.short_first_turn_ms),
+        ("neighbour 1, end to end", base.neighbour_ms[0], on.neighbour_ms[0]),
+        ("neighbour 2, end to end", base.neighbour_ms[1], on.neighbour_ms[1]),
+        ("long prompt, prefill (first token)", base.long_prefill_ms, on.long_prefill_ms),
+        ("long prompt, total", base.long_total_ms, on.long_total_ms),
+    ];
+    let (h0, h1) = (format!("share {}", base.share), format!("share {}", on.share));
+    out.push_str(&format!("{:<38} {:>12} {:>12} {:>9}\n", "", h0, h1, "change"));
+    for (label, a, b) in rows {
+        out.push_str(&format!("{label:<38} {:>12} {:>12} {:>9}\n", cell(a), cell(b), change(a, b)));
+    }
+    out.push_str(&format!(
+        "\nmeasured shares: {} then {} (read back from /v1/config)\n",
+        base.measured_share.map_or("?".to_string(), |s| s.to_string()),
+        on.measured_share.map_or("?".to_string(), |s| s.to_string()),
+    ));
+    for void in &report.voids {
+        out.push_str(&format!("VOID: {void}\n"));
+    }
+    for flag in &report.flags {
+        out.push_str(&format!("FLAG: {flag}\n"));
+    }
+    if report.voids.is_empty() && report.flags.is_empty() {
+        out.push_str("no flag\n");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn run(share: u8, prefill: f64, short: f64) -> RunRecord {
+        RunRecord { share, measured_share: Some(share), long_prefill_ms: Some(prefill), short_full_ms: Some(short), ..Default::default() }
+    }
+
+    #[test]
+    fn the_allowance_is_the_shares_stretch_plus_the_margin() {
+        // share 20: overtakes take at most 20% of the prefill time: x1.25
+        assert!((prefill_allowance_ms(1000.0, 20, 0.0) - 1250.0).abs() < 1e-9);
+        assert!((prefill_allowance_ms(1000.0, 20, 10.0) - 1375.0).abs() < 1e-9);
+        assert!((prefill_allowance_ms(1000.0, 50, 0.0) - 2000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_long_prompt_within_the_allowance_and_a_faster_short_conversation_flag_nothing() {
+        assert!(flags(&run(0, 1000.0, 5000.0), &run(20, 1300.0, 1500.0), 10.0, 5.0).is_empty());
+    }
+
+    #[test]
+    fn a_long_prompt_slowed_beyond_the_allowance_is_flagged() {
+        let found = flags(&run(0, 1000.0, 5000.0), &run(20, 1400.0, 1500.0), 10.0, 5.0);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with("long prompt slowed beyond the share"), "{found:?}");
+        assert!(found[0].contains("1375"), "names the allowance: {found:?}");
+    }
+
+    #[test]
+    fn a_short_conversation_that_did_not_improve_is_flagged() {
+        let found = flags(&run(0, 1000.0, 5000.0), &run(20, 1200.0, 4900.0), 10.0, 5.0);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].starts_with("short conversation did not improve"), "{found:?}");
+        // an improvement of exactly the asked percent passes
+        assert!(flags(&run(0, 1000.0, 5000.0), &run(20, 1200.0, 4750.0), 10.0, 5.0).is_empty());
+    }
+
+    #[test]
+    fn a_missing_time_flags_nothing_it_is_a_voids_matter() {
+        let mut on = run(20, 1200.0, 100.0);
+        on.long_prefill_ms = None;
+        on.short_full_ms = None;
+        assert!(flags(&run(0, 1000.0, 5000.0), &on, 10.0, 5.0).is_empty());
+    }
+
+    #[test]
+    fn the_share_is_the_familys_value_over_the_groups() {
+        let config = json!({ "model": { "overtake_share": 10, "qwen38flashnext": { "overtake_share": 30 } } });
+        assert_eq!(share_in(&config, Some("qwen38flashnext")), Some(30));
+        assert_eq!(share_in(&config, Some("qwen38")), Some(10));
+        assert_eq!(share_in(&config, None), Some(10));
+        assert_eq!(share_in(&json!({ "model": {} }), None), None);
+        assert_eq!(share_in(&json!({ "model": { "overtake_share": null } }), None), None);
+    }
+
+    #[test]
+    fn a_stream_with_a_tool_call_in_fragments_is_read_whole() {
+        let stream = "\
+data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_7\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"pa\"}}]}}]}\n\n\
+data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"th\\\":\\\"a\\\"}\"}}]}}]}\n\n\
+data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n\
+data: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"prompt_tokens_details\":{\"cached_tokens\":3}}}\n\n\
+data: [DONE]\n\n";
+        let reply = read_reply(Cursor::new(stream), Instant::now()).unwrap();
+        assert_eq!(reply.tool_calls, vec![ToolCall { id: "call_7".into(), name: "read_file".into(), arguments: "{\"path\":\"a\"}".into() }]);
+        assert!(reply.first_ms.is_some(), "a tool call is a first token");
+        assert_eq!(reply.cached_tokens, Some(3));
+        assert!(reply.text.is_empty());
+    }
+
+    #[test]
+    fn a_text_stream_has_its_first_token_and_text() {
+        let stream = "data: {\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\" there\"}}]}\n\ndata: [DONE]\n\n";
+        let reply = read_reply(Cursor::new(stream), Instant::now()).unwrap();
+        assert_eq!(reply.text, "Hi there");
+        assert!(reply.first_ms.unwrap() <= reply.total_ms);
+        assert!(reply.tool_calls.is_empty());
+    }
+
+    #[test]
+    fn the_second_turn_carries_the_call_and_the_files_content() {
+        let call = ToolCall { id: "call_1".into(), name: "read_file".into(), arguments: "{\"path\":\"src/main.rs\"}".into() };
+        let body = short_second_turn(&call);
+        assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(body["messages"][2]["role"], "tool");
+        assert_eq!(body["messages"][2]["tool_call_id"], "call_1");
+        assert_eq!(body["messages"][2]["content"], FILE_CONTENT);
+    }
+
+    #[test]
+    fn the_table_names_each_run_the_shares_measured_and_the_flags() {
+        let report = Report {
+            schema: "ignis-overtake/1",
+            endpoint: "http://127.0.0.1:8000".into(),
+            profile: Some("rtx-16gb".into()),
+            long_tokens: 120_000,
+            margin_pct: 10.0,
+            improve_pct: 5.0,
+            runs: vec![run(0, 1000.0, 5000.0), run(20, 1400.0, 5000.0)],
+            flags: vec!["long prompt slowed beyond the share: x".into()],
+            voids: vec![],
+        };
+        let text = render(&report);
+        assert!(text.contains("card profile: rtx-16gb"), "{text}");
+        assert!(text.contains("share 0") && text.contains("share 20"), "{text}");
+        assert!(text.contains("short conversation, full reply"), "{text}");
+        assert!(text.contains("+40.0%"), "{text}");
+        assert!(text.contains("measured shares: 0 then 20"), "{text}");
+        assert!(text.contains("FLAG: long prompt slowed"), "{text}");
+        assert_eq!(report.exit_code(), 2);
+    }
+
+    #[test]
+    fn a_void_outranks_a_flag_in_the_exit_code() {
+        let mut report = Report {
+            schema: "ignis-overtake/1",
+            endpoint: String::new(),
+            profile: None,
+            long_tokens: 1,
+            margin_pct: 0.0,
+            improve_pct: 0.0,
+            runs: vec![],
+            flags: vec!["f".into()],
+            voids: vec![],
+        };
+        assert_eq!(report.exit_code(), 2);
+        report.voids.push("v".into());
+        assert_eq!(report.exit_code(), 1);
+        report.voids.clear();
+        report.flags.clear();
+        assert_eq!(report.exit_code(), 0);
+    }
+}

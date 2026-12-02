@@ -630,16 +630,45 @@ impl HttpEndpoint {
     /// on this endpoint's deadline. A status other than 2xx is an `Err`
     /// naming it and the server's `error.message`.
     pub fn post_json(&self, path: &str, body: &serde_json::Value) -> Result<serde_json::Value, String> {
+        self.send_json(reqwest::Method::POST, path, body).map(|(_, value)| value)
+    }
+
+    /// `PATCH <base><path>` with the JSON `body` (`PATCH /v1/config`): the
+    /// status the server answered with (200 applied live, 202 a reload
+    /// begun) and the answer parsed as JSON. A status other than 2xx is an
+    /// `Err` naming it and the server's `error.message`.
+    pub fn patch_json(&self, path: &str, body: &serde_json::Value) -> Result<(u16, serde_json::Value), String> {
+        self.send_json(reqwest::Method::PATCH, path, body)
+    }
+
+    fn send_json(&self, method: reqwest::Method, path: &str, body: &serde_json::Value) -> Result<(u16, serde_json::Value), String> {
         let url = format!("{}{path}", self.base_url);
-        let response = self.client.post(&url).json(body).send().map_err(|e| transport_error("POST", &url, "send", &e))?;
+        let verb = method.as_str().to_string();
+        let response = self.client.request(method, &url).json(body).send().map_err(|e| transport_error(&verb, &url, "send", &e))?;
         let status = response.status();
-        let text = response.text().map_err(|e| transport_error("POST", &url, "read", &e))?;
+        let text = response.text().map_err(|e| transport_error(&verb, &url, "read", &e))?;
         let value: Option<serde_json::Value> = serde_json::from_str(&text).ok();
         if !status.is_success() {
             let message = value.as_ref().and_then(|v| v.pointer("/error/message")).and_then(|m| m.as_str()).unwrap_or(&text);
-            return Err(format!("POST {url} -> {status}: {message}"));
+            return Err(format!("{verb} {url} -> {status}: {message}"));
         }
-        value.ok_or_else(|| format!("POST {url}: the answer is not JSON"))
+        value.map(|v| (status.as_u16(), v)).ok_or_else(|| format!("{verb} {url}: the answer is not JSON"))
+    }
+
+    /// `POST <base><path>` with the JSON `body`, the answer left open as a
+    /// stream: the instant the request was sent and the response body to
+    /// read (an SSE stream), on this endpoint's deadline. A status other
+    /// than 2xx is an `Err` naming it and the server's body.
+    pub fn open_stream(&self, path: &str, body: &serde_json::Value) -> Result<(Instant, Box<dyn BufRead + Send>), String> {
+        let url = format!("{}{path}", self.base_url);
+        let start = Instant::now();
+        let response = self.client.post(&url).json(body).send().map_err(|e| transport_error("POST", &url, "send", &e))?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().unwrap_or_default();
+            return Err(format!("POST {url} -> {status}: {text}"));
+        }
+        Ok((start, Box::new(std::io::BufReader::new(response))))
     }
 }
 
