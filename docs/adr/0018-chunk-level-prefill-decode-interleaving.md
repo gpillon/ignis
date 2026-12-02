@@ -16,7 +16,13 @@ rewriting the scheduler.
   leaf keeps its own loop over a long span, which the per-token self-oracle and the GPU tests use.
 - **Exactly one request at a time holds multi-chunk prefill progress**, and the others queue. A paused prefill
   holds its KV pages, GDN slot and conv taps, so several at once would multiply that VRAM. Interleaving the chunks
-  of several prompts would buy fairness for a short prompt behind a long one, never throughput, and is not built.
+  of several long prompts would buy fairness, never throughput, and is not built.
+- **A short prompt may overtake the holder** at its chunk boundary: a waiting request whose uncached tail fits one
+  chunk runs its whole prefill in the next call, and the holder resumes at its offset. It holds no progress across
+  calls, so the VRAM argument stands, and it enters only where room is free without moving anyone; otherwise a
+  short turn waits a long prompt's whole prefill. `model.overtake_share` bounds what overtakes take from the
+  holder, as the decode share bounds the lanes', and the decode share paces an overtaking call as it does the
+  holder's chunk: an overtake spends the holder's turn, never the lanes'.
 - **`Prefilling` is a durable state that carries prefill progress.** Resuming needs no primitive: it is the
   scheduling of the next chunk. **Cancel is abort, not suspend.**
 - **A completed chunk boundary is a GDN resumable boundary**, as consistent as a decode round's, and a snapshot
@@ -39,7 +45,8 @@ rewriting the scheduler.
   first token waits for the prefill alone, and every token is still sent once, in order.
 
 When a lane counts as decode-ready, when the decode share holds nothing, what a cancel releases and what the
-hand-off carries are the scheduler's rules, in the opening comment of `crates/core/src/concrete.rs`.
+hand-off carries are the scheduler's rules, in the opening comment of `crates/core/src/concrete.rs`; who may
+overtake, in which order and how often a waiter is passed, in `crates/core/src/concrete/overtake.rs`.
 
 ## Considered Options
 
@@ -53,6 +60,9 @@ hand-off carries are the scheduler's rules, in the opening comment of `crates/co
 - **A count of decode rounds per chunk, K, as the dial.** Per cycle a lane sees `K-1` short gaps and exactly one
   long one, so the long gaps stay the top `1/K` of the distribution and the p95 inter-token latency does not move
   until `K >= 20`, a 240% inflation of the time to first token.
+- **A pass for one workload** (#740, where the overtake's design starts): only a `read` tool call's follow-up,
+  proved by a rewritten call id. The overtake reads the cost from the cache, so any short prompt qualifies and no
+  client proves anything.
 - **A 2,048-token chunk for Flash-Next, to shorten the gap.** It halves the longest gap (1.7 s) but leaves the lanes
   at about 1 tok/s and costs 28.3 to 28.7 s of time to first token on a 34K prompt even with nobody decoding,
   against about 15 s at 8,192 tokens

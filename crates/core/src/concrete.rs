@@ -24,7 +24,11 @@
 //!    incomplete, it alone is served on every following `advance()` (`the
 //!    rest queue`, `run_admission`'s candidates are unaffected — a request
 //!    that already finished prefilling in an earlier tick is still dealt a
-//!    lane normally) until it finishes. `RequestState::Prefilling` is
+//!    lane normally) until it finishes — save for an **overtake** (GitHub
+//!    #769, `concrete/overtake.rs`): at its chunk boundary, with `overtake_share`
+//!    above 0, a waiting request whose whole uncached tail fits one chunk
+//!    may take the call instead, finishing its prefill in it, and the holder
+//!    resumes at its offset on the next. `RequestState::Prefilling` is
 //!    therefore **durable**: [`Request::prefill_progress`] carries how far a
 //!    request has gotten, and [`Request::prefill_complete`] is what
 //!    `run_admission` gates a lane deal on — a half-prefilled request is
@@ -53,7 +57,9 @@
 //!    time. Nothing is held while no lane is decoding, after a prompt's last
 //!    chunk (the next one is a newcomer's, which is not made to wait for
 //!    lanes that already had their turn) or after a chunk at the solo width
-//!    (no lane was decoding while it ran). **Cancel is abort, not suspend**:
+//!    (no lane was decoding while it ran). An overtaking call holds the
+//!    holder's next chunk as one of the holder's own does. **Cancel is
+//!    abort, not suspend**:
 //!    the in-flight chunk finishes, then the sequence is aborted and its KV
 //!    pages, GDN slot and conv taps are released. **The phase ends with a
 //!    hand-off** (GitHub #518, [`crate::scheduler::Scheduler::advance_with`]):
@@ -152,8 +158,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod overtake;
 mod prefill_entry;
 
+use overtake::Overtakes;
 use prefill_entry::EntryRules;
 
 use crate::checkpoint::{
@@ -265,6 +273,18 @@ pub struct SchedulerConfig {
     /// `t * share / (1 - share)`, unless no lane is decoding, when it runs at
     /// once. 0 is ADR 0018's one decode round per chunk; it must be below 1.
     pub decode_share: f64,
+    /// The **overtake share** (spec #767, GitHub #769): the part of the
+    /// prefill lane holder's prefill time that **overtakes** may take. At a
+    /// chunk boundary of the holder, a waiting request whose whole uncached
+    /// tail fits one chunk may run it in the next prefill call instead, while
+    /// the wall time overtakes have spent against the holder is below the
+    /// holder's own prefill time so far times `share / (1 - share)`. 0 is
+    /// none, scheduling exactly as without it; it must be below 1.
+    pub overtake_share: f64,
+    /// How many overtakes may pass a waiting request that could have
+    /// overtaken too, having arrived before them (GitHub #769), before it
+    /// goes first in the next one. At least 1.
+    pub overtake_max_passes: u32,
     /// Cross-request state reuse (GitHub #186, ADR 0029; the operator's
     /// `--reuse-prompt`). On by default. Off means exactly nothing happens:
     /// no request captures a prompt checkpoint and none claims one, so a cold
@@ -389,7 +409,12 @@ fn media_keys(input: &RequestInput) -> Vec<MediaKey> {
 /// remainder already narrower than it — is left as it is, and the leaf fails
 /// that question loudly.
 fn chunk_take(r: &Request, serving_chunk: u32) -> u32 {
-    let start = r.prefill_progress;
+    chunk_take_from(r, r.prefill_progress, serving_chunk)
+}
+
+/// [`chunk_take`] for `r`'s chunk starting at `start` rather than at its
+/// progress: what a claim not yet taken would leave it (GitHub #769).
+fn chunk_take_from(r: &Request, start: u32, serving_chunk: u32) -> u32 {
     let remaining = r.input.tokens.len() as u32 - start;
     let take = remaining.min(serving_chunk);
     let take = match &r.input.multimodal {
@@ -560,6 +585,8 @@ impl Default for SchedulerConfig {
             // widened behind its back.
             solo_chunk_tokens: None,
             decode_share: 0.0,
+            overtake_share: 0.0,
+            overtake_max_passes: 2,
             // GitHub #186: on by default (ADR 0029), with a slot per lane -- a
             // fixed test default, not the server's (`--reuse-retained-device` and
             // `--reuse-retained-host`, GitHub #281). A test that wants exhaustion
@@ -806,6 +833,9 @@ pub struct ConcreteScheduler {
     clock: Clock,
     /// Until when the decode share holds the next prefill chunk (GitHub #306).
     prefill_held_until: Option<Instant>,
+    /// The overtake share's account against the prefill lane's holder, and
+    /// the overtake under way (GitHub #769).
+    overtakes: Overtakes,
     // ── KV-disk, Tier 2 (spec vram-budget/03, ADR 0045) ─────────────────
     /// The disk tier's ledger, or `None` on a load without it.
     disk: Option<DiskTier>,
@@ -880,6 +910,12 @@ impl ConcreteScheduler {
             "the decode share must be in [0, 1), got {}",
             config.decode_share
         );
+        assert!(
+            (0.0..1.0).contains(&config.overtake_share),
+            "the overtake share must be in [0, 1), got {}",
+            config.overtake_share
+        );
+        assert!(config.overtake_max_passes > 0, "a waiting request must be passable at least once");
         Self {
             capacity: AdmissionResources {
                 lanes: N_DECODE_LANES as u32,
@@ -927,6 +963,7 @@ impl ConcreteScheduler {
             last_error: None,
             clock: Arc::new(Instant::now),
             prefill_held_until: None,
+            overtakes: Overtakes::default(),
         }
     }
 
@@ -2297,6 +2334,12 @@ impl ConcreteScheduler {
     /// allocation error instead of an admission refusal the tier can act
     /// on).
     fn fits_for_materialization(&self, r: &Request) -> bool {
+        self.fits_for_materialization_of(r.resources.kv_pages)
+    }
+
+    /// [`Self::fits_for_materialization`] for a reservation of `kv_pages`: a
+    /// request's once its claim, not yet taken, shrinks it (GitHub #769).
+    fn fits_for_materialization_of(&self, kv_pages: u32) -> bool {
         let materialized = AdmissionResources {
             lanes: 0,
             kv_pages: self.kv_used_pages,
@@ -2305,7 +2348,7 @@ impl ConcreteScheduler {
         };
         let additional = AdmissionResources {
             lanes: 0,
-            kv_pages: r.resources.kv_pages,
+            kv_pages,
             backend_pages: 0,
             resident_slots: 1,
         };
@@ -2339,6 +2382,9 @@ impl ConcreteScheduler {
             return;
         }
         self.requests[idx].resident = false;
+        // GitHub #769: a holder of the prefill lane that leaves the device
+        // ends the overtakes against it.
+        self.overtakes.left_device(self.requests[idx].id);
         self.resident_slots_used = self.resident_slots_used.saturating_sub(1);
         self.kv_used_pages = self
             .kv_used_pages
@@ -5067,7 +5113,9 @@ impl Scheduler for ConcreteScheduler {
             .iter()
             .position(|r| !held && r.state == RequestState::Prefilling && !r.prefill_complete() && !r.moving);
         let batch: Vec<usize> = match active {
-            Some(idx) => vec![idx],
+            // GitHub #769: at the holder's chunk boundary an overtake may run
+            // instead, its call carrying its members alone.
+            Some(idx) => self.overtake_at(idx, width, &mut events).unwrap_or_else(|| vec![idx]),
             None => {
                 let mut b: Vec<usize> = self
                     .requests
@@ -5100,9 +5148,16 @@ impl Scheduler for ConcreteScheduler {
         // The key is walked only for a request whose point collides with an
         // earlier one's, which is rare, rather than for every request on
         // every tick its point is nonzero.
+        // GitHub #769: an overtaker publishes nothing and captures nothing yet,
+        // so its whole tail runs in its one call.
+        let overtaking = self.overtakes.running().is_some();
         let mut publish_points: Vec<u32> = {
             let mut points: Vec<u32> = Vec::with_capacity(batch.len());
             for (n, &i) in batch.iter().enumerate() {
+                if overtaking {
+                    points.push(0);
+                    continue;
+                }
                 let at = self.requests[i].publish_point(self.config.kv_page_tokens);
                 let taken = at > 0 && self.taken_earlier(&batch, &points, n, at);
                 points.push(if taken { 0 } else { at });
@@ -5123,8 +5178,9 @@ impl Scheduler for ConcreteScheduler {
                 .enumerate()
                 .map(|(n, &i)| {
                     // `--reuse-prompt off` captures nothing, whatever slots the
-                    // load gives live siblings (GitHub #215).
-                    if !self.config.prompt_reuse {
+                    // load gives live siblings (GitHub #215); nor does an
+                    // overtaker yet (GitHub #769).
+                    if !self.config.prompt_reuse || overtaking {
                         return 0;
                     }
                     let r = &self.requests[i];
@@ -5423,11 +5479,19 @@ impl Scheduler for ConcreteScheduler {
         if !jobs.is_empty() {
             let began = self.now();
             let result = self.compute.prefill_step(&jobs);
-            let last_chunk = batch
-                .iter()
-                .zip(&jobs)
-                .all(|(&i, job)| job.start_position as usize + job.tokens.len() >= self.requests[i].input.tokens.len());
+            let took = self.now().saturating_duration_since(began);
+            // GitHub #769: an overtaking call takes the holder's turn, and the
+            // decode share holds the holder's next chunk after it as after one
+            // of the holder's own: the decoding lanes keep their share of the
+            // model's time, overtakes included. Its members' last chunks are
+            // no prompt's last: the holder's prompt goes on.
+            let last_chunk = !overtaking
+                && batch.iter().zip(&jobs).all(|(&i, job)| {
+                    job.start_position as usize + job.tokens.len() >= self.requests[i].input.tokens.len()
+                });
             self.hold_prefill(began, last_chunk, solo);
+            // Counted to the overtake share whether it landed or not.
+            self.overtake_spent(took);
             match result {
                 Ok(outcomes) => {
                     // One outcome per job, in order (GitHub #192). A backend
@@ -5748,8 +5812,15 @@ impl Scheduler for ConcreteScheduler {
                             }
                         }
                     }
+                    // GitHub #769: the share's account, and the end of an
+                    // overtake.
+                    self.prefill_call_landed(took, &batch);
                 }
                 Err(e) => {
+                    // GitHub #769: a failed overtaking call is a failed prefill
+                    // of its members, who wait again; the holder, in no job of
+                    // it, is as it was.
+                    self.overtakes.end();
                     // A failed chunk leaves progress untouched: the batch
                     // keeps its scheduler state (`Admitted`, or `Prefilling`
                     // with its prior progress), and a request whose job can

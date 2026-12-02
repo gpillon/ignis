@@ -14,7 +14,7 @@ use crate::checkpoint::{
 };
 use crate::host::RetainedBlob;
 use crate::identity::PromptKeys;
-use crate::prefix::SpilledPrefixId;
+use crate::prefix::{PrefixCache, SpilledPrefixId};
 use crate::request::PrefixReuse;
 use crate::types::{RequestId, SchedEvent};
 
@@ -36,6 +36,23 @@ pub(super) struct EntryRules {
 impl EntryRules {
     /// A fresh prefill batch's: room is made as the admission makes it.
     pub(super) const FRESH_BATCH: Self = Self { make_room: true };
+    /// An overtake's (GitHub #769): it enters only where there is room, and
+    /// nothing is given up or moved for it.
+    pub(super) const OVERTAKE: Self = Self { make_room: false };
+}
+
+/// What a request stands on once its claim is taken, read before (GitHub
+/// #769): [`ClaimChoice::predicted`] for a choice, the request itself for a
+/// claim it already holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PredictedClaim {
+    /// Where the claimed state is, `None` for no claim.
+    pub(super) source: Option<ReuseSource>,
+    /// The leading prompt tokens it covers: where the prefill starts.
+    pub(super) tokens: u32,
+    /// The pages it shares on the device, which the request's own
+    /// reservation sheds when it claims them.
+    pub(super) shared_pages: u32,
 }
 
 /// The reuse a waiting request's claim selection chose, read without taking
@@ -60,6 +77,42 @@ pub(super) struct ClaimChoice {
     /// A retained prefix only KV-RAM still holds, and its length, when it
     /// comes back to the device before the claim (GitHub #190).
     returns: Option<(SpilledPrefixId, u32)>,
+}
+
+impl ClaimChoice {
+    /// What [`ConcreteScheduler::take_claim`] would claim with this choice,
+    /// taking nothing (GitHub #769): a spilled prefix's return is a claim from
+    /// KV-RAM, its copy made before the claim; then the longest of a device
+    /// prefix past the retained checkpoint, the checkpoint, or nothing.
+    pub(super) fn predicted(&self, prefix: &PrefixCache) -> PredictedClaim {
+        if let Some((_, length)) = self.returns {
+            return PredictedClaim {
+                source: Some(ReuseSource::KvRam),
+                tokens: length,
+                shared_pages: 0,
+            };
+        }
+        let floor = self.retained.as_ref().map_or(0, |m| m.tokens);
+        if let Some((tokens, pages)) = prefix.match_longer_than(&self.keys, floor) {
+            return PredictedClaim {
+                source: Some(ReuseSource::Device),
+                tokens,
+                shared_pages: pages,
+            };
+        }
+        match &self.retained {
+            Some(m) => PredictedClaim {
+                source: Some(m.source),
+                tokens: m.tokens,
+                shared_pages: if m.source == ReuseSource::Device { m.pages } else { 0 },
+            },
+            None => PredictedClaim {
+                source: None,
+                tokens: 0,
+                shared_pages: 0,
+            },
+        }
+    }
 }
 
 impl ConcreteScheduler {

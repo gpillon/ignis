@@ -51,6 +51,12 @@ pub struct EngineShape {
     /// The decode share, in percent (`--model-decode-share`, GitHub #306); `None`
     /// takes the family's ([`EngineShape::for_family`]), and the 27B's is 0.
     pub decode_share_percent: Option<u32>,
+    /// The overtake share, in percent (`--model-overtake-share`, GitHub
+    /// #769); 0 is none.
+    pub overtake_share_percent: u32,
+    /// How many overtakes may pass a waiting request before it goes first
+    /// (`--model-overtake-max-passes`, GitHub #769).
+    pub overtake_max_passes: u32,
     /// The maximum per-sequence context, in tokens.
     pub max_context: u32,
     /// The generation cap of a request that sends none
@@ -177,6 +183,8 @@ impl Default for EngineShape {
             // card finds room for a wider one.
             prefill_chunk_solo: crate::config::SoloWidth::Auto,
             decode_share_percent: None,
+            overtake_share_percent: 0,
+            overtake_max_passes: 2,
             max_context: ignis_runtime::DEFAULT_MAX_CONTEXT,
             default_max_tokens: crate::config::DEFAULT_MAX_TOKENS,
             kv_format: ignis_core::KvFormat::default(),
@@ -224,6 +232,8 @@ impl From<&crate::config::Config> for EngineShape {
             prefill_chunk: config.prefill_chunk,
             prefill_chunk_solo: config.prefill_chunk_solo,
             decode_share_percent: config.decode_share_percent,
+            overtake_share_percent: config.overtake_share_percent,
+            overtake_max_passes: config.overtake_max_passes,
             max_context: config.max_context,
             default_max_tokens: config.default_max_tokens,
             kv_format: config.kv_format,
@@ -561,6 +571,8 @@ fn scheduler_config_for_shape(
         // is the wider.
         solo_chunk_tokens: (shape.solo_width() > shape.prefill_chunk).then(|| shape.solo_width()),
         decode_share: f64::from(shape.decode_share_percent.unwrap_or(0)) / 100.0,
+        overtake_share: f64::from(shape.overtake_share_percent) / 100.0,
+        overtake_max_passes: shape.overtake_max_passes,
         prompt_reuse: shape.prompt_reuse,
         opener_page_rides_capture: shape.opener_page_rides_capture,
         // GitHub #215: the same count the leaf's pool reserved, so every slot
@@ -2455,6 +2467,8 @@ mod tests {
             prefill_chunk: 512,
             prefill_chunk_solo: crate::config::SoloWidth::Tokens(2048),
             decode_share_percent: Some(25),
+            overtake_share_percent: 20,
+            overtake_max_passes: 3,
             max_context: 65_536,
             default_max_tokens: 8_192,
             kv_format: ignis_core::KvFormat::Bf16,
@@ -2500,6 +2514,9 @@ mod tests {
         assert_eq!(config.default_max_tokens, 8_192);
         // GitHub #306: and the decode share, as a fraction.
         assert_eq!(config.decode_share, 0.25);
+        // GitHub #769: and the overtake share, as a fraction, with its cap.
+        assert_eq!(config.overtake_share, 0.20);
+        assert_eq!(config.overtake_max_passes, 3);
         // GitHub #186: the reuse knobs reach the scheduler too -- and the
         // retained slots as the count the leaf's pool reserves (GitHub #215),
         // both kinds in one pool (GitHub #281).

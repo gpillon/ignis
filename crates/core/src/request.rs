@@ -284,6 +284,10 @@ pub struct Request {
     /// line the scheduler logs when it ends the request names beside the
     /// last one's where the two differ. Reset with `prefill_failures`.
     pub prefill_first_error: Option<ComputeError>,
+    /// How many overtakes passed this request while it waited and could have
+    /// overtaken too, having arrived before them (spec #767, GitHub #769): at
+    /// the scheduler's `overtake_max_passes` it goes first in the next one.
+    pub overtake_passes: u32,
 }
 
 /// A request's progress through its grammar before its first token (GitHub
@@ -350,6 +354,7 @@ impl Request {
             cancelled: false,
             prefill_failures: 0,
             prefill_first_error: None,
+            overtake_passes: 0,
         }
     }
 

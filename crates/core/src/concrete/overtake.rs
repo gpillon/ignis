@@ -1,0 +1,334 @@
+//! **Overtakes** (spec #767, GitHub #769): at a chunk boundary of the prefill
+//! lane's holder, a short waiting request runs its whole remaining prefill in
+//! the next prefill call instead of the holder's next chunk, and then decodes
+//! on a lane, while the holder keeps its state on the device and resumes at
+//! its exact offset. The design starts from #740's.
+//!
+//! - **Who may.** A waiting request that passes
+//!   [`ConcreteScheduler::overtake_waiter`], the one test, each exclusion at a
+//!   site of its own: fresh, its uncached tail within one chunk at this
+//!   advance's width after the normal claim selection, and fitting without
+//!   anything evicted: KV pages, a resident slot, and a lane when it decodes.
+//! - **When.** While the overtake share allows it ([`Ledger`]), the holder is
+//!   on the device, no move off the device is making room for another
+//!   request, and no moved live sequence waits to come back or is coming
+//!   back. Never during a decode-share hold: the prefill phase finds no holder
+//!   to overtake while one is on.
+//! - **Who first.** A waiter passed `overtake_max_passes` times, by arrival;
+//!   then Interactive before Agent, the smallest uncached tail, arrival.
+//! - **How it enters.** Through [`ConcreteScheduler::claim_and_admit`], the
+//!   steps a fresh batch's members take, under [`EntryRules::OVERTAKE`]: the
+//!   claim is the one the normal selection takes, and no room is made.
+//! - **What its call carries.** Its members alone, so a failed call fails
+//!   them and leaves the holder as it was; and no publish or capture point:
+//!   an overtaker leaves no retained prefix and no prompt checkpoint yet.
+
+use std::cmp::Ordering;
+use std::time::Duration;
+
+use crate::checkpoint::ReuseSource;
+use crate::types::{RequestClass, RequestId, RequestState, SchedEvent};
+
+use super::prefill_entry::{EntryRules, PredictedClaim};
+use super::{ConcreteScheduler, Restore, chunk_take, chunk_take_from};
+
+/// The overtake share's account against the prefill lane's holder: its own
+/// prefill time so far, and the wall time overtakes spent against it. It
+/// starts again when the holder changes or leaves the device.
+#[derive(Debug, Clone, Copy)]
+struct Ledger {
+    holder: RequestId,
+    holder_time: Duration,
+    spent: Duration,
+}
+
+impl Ledger {
+    fn new(holder: RequestId) -> Self {
+        Self {
+            holder,
+            holder_time: Duration::ZERO,
+            spent: Duration::ZERO,
+        }
+    }
+
+    /// Whether an overtake may start against the holder at `share`: what
+    /// overtakes spent is below the holder's own time times
+    /// `share / (1 - share)`, compared without the division. An overtake that
+    /// ran over is paid back by the holder's chunks before the next one.
+    fn allows(&self, share: f64) -> bool {
+        self.spent.as_secs_f64() * (1.0 - share) < self.holder_time.as_secs_f64() * share
+    }
+}
+
+/// An overtake under way: the requests its call carries, in order, and the
+/// holder they pass.
+#[derive(Debug, Clone)]
+pub(super) struct Overtake {
+    pub(super) holder: RequestId,
+    pub(super) members: Vec<RequestId>,
+}
+
+/// The scheduler's overtakes: the share's account against the current
+/// holder, and the overtake under way.
+#[derive(Debug, Default)]
+pub(super) struct Overtakes {
+    ledger: Option<Ledger>,
+    running: Option<Overtake>,
+}
+
+impl Overtakes {
+    /// The overtake under way, if this advance's prefill call is one.
+    pub(super) fn running(&self) -> Option<&Overtake> {
+        self.running.as_ref()
+    }
+
+    /// `request` left the device: if it held the prefill lane, the overtakes
+    /// against it end with its account.
+    pub(super) fn left_device(&mut self, request: RequestId) {
+        if self.ledger.is_some_and(|ledger| ledger.holder == request) {
+            self.ledger = None;
+        }
+    }
+
+    /// The overtake under way ended: its members finished their prefill in
+    /// its call, or its call failed and they wait again.
+    pub(super) fn end(&mut self) {
+        self.running = None;
+    }
+}
+
+/// A waiting request that may overtake, as
+/// [`ConcreteScheduler::overtake_waiter`] found it.
+#[derive(Debug, Clone, Copy)]
+struct Waiter {
+    index: usize,
+    id: RequestId,
+    class: RequestClass,
+    /// The prompt tokens its claim leaves it to prefill.
+    tail: u32,
+    /// Whether it was passed `overtake_max_passes` times.
+    capped: bool,
+}
+
+/// The overtake order: a waiter at the pass cap first, by arrival; then
+/// Interactive before Agent, the smallest uncached tail, arrival.
+fn overtake_order(a: &Waiter, b: &Waiter) -> Ordering {
+    match (a.capped, b.capped) {
+        (true, true) => a.id.cmp(&b.id),
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (false, false) => (a.class, a.tail, a.id).cmp(&(b.class, b.tail, b.id)),
+    }
+}
+
+impl ConcreteScheduler {
+    /// How many overtakes passed `request` while it waited and could have
+    /// overtaken too, having arrived before them (GitHub #769). `None` when
+    /// `request` is unknown.
+    pub fn overtake_passes(&self, request: RequestId) -> Option<u32> {
+        self.requests.iter().find(|r| r.id == request).map(|r| r.overtake_passes)
+    }
+
+    /// The overtake this advance's prefill call runs instead of the next
+    /// chunk of `holder`, the prefill lane's holder, at `width`, if one may
+    /// (GitHub #769): its members, admitted and materialized, in order. With
+    /// the share at 0 nothing here runs.
+    pub(super) fn overtake_at(&mut self, holder: usize, width: u32, events: &mut Vec<SchedEvent>) -> Option<Vec<usize>> {
+        let share = self.config.overtake_share;
+        if share == 0.0 {
+            return None;
+        }
+        // Overtakes are always against the current holder: a new one starts
+        // a new account.
+        let holder_id = self.requests[holder].id;
+        if self.overtakes.ledger.is_none_or(|ledger| ledger.holder != holder_id) {
+            self.overtakes.ledger = Some(Ledger::new(holder_id));
+        }
+        if !self.overtakes.ledger.is_some_and(|ledger| ledger.allows(share))
+            // The holder resumes from its state on the device.
+            || !self.requests[holder].resident
+            // No room a move under way is making for another request.
+            || self.moving_out()
+            // Live sequences first.
+            || self.a_moved_live_sequence_waits()
+        {
+            return None;
+        }
+        let lanes = self.lanes_for_newcomers();
+        let mut eligible: Vec<Waiter> =
+            (0..self.requests.len()).filter_map(|i| self.overtake_waiter(i, width, lanes)).collect();
+        eligible.sort_by(overtake_order);
+        let first = *eligible.first()?;
+        let admitted = self.claim_and_admit(vec![first.index], width, EntryRules::OVERTAKE, events);
+        // An overtake is one call: a member the gate refused, or whose claim
+        // left it more than a chunk, is not one. Neither happens while the
+        // claim taken is the one read above; the holder's chunk runs instead,
+        // and the member keeps its claim to wait on.
+        let finishes = admitted.iter().all(|&i| {
+            let r = &self.requests[i];
+            chunk_take(r, width) == r.input.tokens.len() as u32 - r.prefill_progress
+        });
+        debug_assert!(finishes, "an overtaker's claim left it more than one chunk at {width}");
+        if admitted.is_empty() || !finishes {
+            for &i in &admitted {
+                self.unmaterialize(i);
+            }
+            return None;
+        }
+        // A pass: an eligible waiter that arrived before a member, left out.
+        let members: Vec<RequestId> = admitted.iter().map(|&i| self.requests[i].id).collect();
+        let latest = members.iter().copied().max().unwrap_or(0);
+        for waiter in &eligible {
+            if waiter.id < latest && !members.contains(&waiter.id) {
+                self.requests[waiter.index].overtake_passes += 1;
+            }
+        }
+        self.overtakes.running = Some(Overtake {
+            holder: holder_id,
+            members,
+        });
+        Some(admitted)
+    }
+
+    /// Whether waiting request `i` may overtake at `width` with `lanes` free
+    /// for newcomers, and what it would prefill (GitHub #769): the one test of
+    /// a waiter, each exclusion at a site of its own.
+    fn overtake_waiter(&mut self, i: usize, width: u32, lanes: usize) -> Option<Waiter> {
+        let r = &self.requests[i];
+        // Fresh: waiting to enter, with no prefill progress of its own.
+        if r.state != RequestState::Admitted || r.moving {
+            return None;
+        }
+        // A warm-up waits in the normal order: nobody waits on its answer.
+        if r.input.warm_up {
+            return None;
+        }
+        // Media items wait as today: their tokens and their encode are #774's.
+        if r.input.multimodal.is_some() {
+            return None;
+        }
+        let claim = self.overtake_claim(i);
+        // A claim in KV-RAM waits as today: its copy back is #773's.
+        if claim.source == Some(ReuseSource::KvRam) {
+            return None;
+        }
+        // A claim on KV-disk, landed or not, waits as today: its restore is
+        // #775's.
+        if claim.source == Some(ReuseSource::Disk) {
+            return None;
+        }
+        let r = &self.requests[i];
+        // Its whole uncached tail in this one call.
+        let tail = r.input.tokens.len() as u32 - claim.tokens;
+        if chunk_take_from(r, claim.tokens, width) < tail {
+            return None;
+        }
+        // Room without eviction: KV pages and a resident slot now, by the
+        // admission's own check, and a lane once it decodes.
+        if !self.fits_for_materialization_of(r.resources.kv_pages.saturating_sub(claim.shared_pages))
+            || (!r.input.ends_at_prefill() && lanes == 0)
+        {
+            return None;
+        }
+        Some(Waiter {
+            index: i,
+            id: r.id,
+            class: r.class,
+            tail,
+            capped: r.overtake_passes >= self.config.overtake_max_passes,
+        })
+    }
+
+    /// The claim waiting request `i` stands on (GitHub #769): the one it
+    /// holds, kept from a batch that cut or refused it or from a failed call,
+    /// or the one its claim selection would take.
+    fn overtake_claim(&mut self, i: usize) -> PredictedClaim {
+        let r = &self.requests[i];
+        // A KV-disk claim whose state has landed: its own sequence already.
+        if r.resident {
+            return PredictedClaim {
+                source: Some(ReuseSource::Disk),
+                tokens: r.prefill_progress,
+                shared_pages: 0,
+            };
+        }
+        // A claim held: the prefill starts at it, and the reservation already
+        // shed what it shares.
+        if r.prefix_entry.is_some() || r.checkpoint_publisher.is_some() || r.kv_ram_claim.is_some() || r.disk_claim.is_some() {
+            let source = match (r.kv_ram_claim, r.disk_claim) {
+                (Some(_), _) => ReuseSource::KvRam,
+                (_, Some(_)) => ReuseSource::Disk,
+                _ => ReuseSource::Device,
+            };
+            return PredictedClaim {
+                source: Some(source),
+                tokens: r.prefill_progress,
+                shared_pages: 0,
+            };
+        }
+        let choice = self.choose_claim(i);
+        choice.predicted(&self.prefix)
+    }
+
+    /// Whether a moved live sequence waits to come back, or is coming back
+    /// (ADR 0045: an overtake never goes ahead of one).
+    fn a_moved_live_sequence_waits(&self) -> bool {
+        !self.moved_in_rank_order().is_empty()
+            || self.kv_ram_in.is_some()
+            || matches!(self.restoring, Some((_, Restore::Live { .. })))
+    }
+
+    /// The free decode lanes beyond those the requests queued for one take
+    /// first (GitHub #769): every prefilled request that decodes.
+    fn lanes_for_newcomers(&self) -> usize {
+        let queued = self
+            .requests
+            .iter()
+            .filter(|r| r.state == RequestState::Prefilling && r.prefill_complete() && !r.input.ends_at_prefill())
+            .count();
+        self.free_lanes.len().saturating_sub(queued)
+    }
+
+    /// Account the wall time `took` of an overtaking call, failed or not, to
+    /// the share against the holder it passed (GitHub #769).
+    pub(super) fn overtake_spent(&mut self, took: Duration) {
+        let Some(overtake) = &self.overtakes.running else {
+            return;
+        };
+        if let Some(ledger) = self.overtakes.ledger.as_mut().filter(|ledger| ledger.holder == overtake.holder) {
+            ledger.spent += took;
+        }
+    }
+
+    /// A prefill call of `batch` that took `took` landed (GitHub #769): an
+    /// overtake ends, its members having finished their prefill in it; any
+    /// other call is the time of the holder it leaves holding the prefill
+    /// lane, the one the next advance's chunk goes to, when the call carried
+    /// it.
+    pub(super) fn prefill_call_landed(&mut self, took: Duration, batch: &[usize]) {
+        if self.config.overtake_share == 0.0 {
+            return;
+        }
+        if let Some(overtake) = self.overtakes.running.take() {
+            debug_assert!(
+                overtake.members.iter().all(|&id| {
+                    self.requests.iter().find(|r| r.id == id).is_none_or(|r| r.prefill_complete())
+                }),
+                "an overtake's members finish their prefill in its call"
+            );
+            return;
+        }
+        let holder = self
+            .requests
+            .iter()
+            .position(|r| r.state == RequestState::Prefilling && !r.prefill_complete() && !r.moving);
+        self.overtakes.ledger = holder.map(|i| {
+            let id = self.requests[i].id;
+            let mut ledger = self.overtakes.ledger.filter(|ledger| ledger.holder == id).unwrap_or(Ledger::new(id));
+            if batch.contains(&i) {
+                ledger.holder_time += took;
+            }
+            ledger
+        });
+    }
+}

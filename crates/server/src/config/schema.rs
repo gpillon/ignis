@@ -390,6 +390,15 @@ config_group! {
         /// prefills. Unset, the model's own: 25 on both. 0 is one decode
         /// round per chunk, 50 splits time evenly.
         decode_share: Opt<Percent> = None, between(0, 99), ALL, [Visible, Patchable, ReloadRequired, Scoped];
+        /// The percent of a prompt's prefill time that short requests may
+        /// spend overtaking it: at a chunk boundary of the prompt, a waiting
+        /// request whose whole uncached prompt fits one chunk prefills in the
+        /// next call and then decodes, and the prompt resumes where it
+        /// stopped. 0 is none: the prompt prefills to its end first.
+        overtake_share: Percent = 0, between(0, 99), ALL, [Visible, Patchable, ReloadRequired, Scoped];
+        /// How many overtakes may pass a waiting request that could have
+        /// overtaken too and arrived before them; then it goes first.
+        overtake_max_passes: Passes = 2, at_least(1), ALL, [Visible, Patchable, ReloadRequired, Scoped];
         /// Whether a request that says nothing thinks.
         enable_thinking: Bool = true, NO_RULE, ALL, [Visible, Patchable];
         /// The reasoning_effort of a request that names none. Unset, the

@@ -628,6 +628,44 @@ fn the_decode_share_is_a_percent_below_100_and_unset_by_default() {
 }
 
 #[test]
+fn the_overtake_share_is_a_percent_below_100_and_0_by_default() {
+    // GitHub #769: 0 is no overtake, the prefill lane as before.
+    assert_eq!(config(&[]).overtake_share_percent, 0);
+    assert_eq!(config(&["--model-overtake-share", "20"]).overtake_share_percent, 20);
+    let env = expect_config(resolve(&[], env_map(&[("IGNIS_MODEL_OVERTAKE_SHARE", "30")])).expect("resolve"));
+    assert_eq!(env.overtake_share_percent, 30);
+    let files = MemFiles::with(&[("c.yaml", "model:
+  overtake_share: 10
+  qwen38flashnext:
+    overtake_share: 40
+")]);
+    let file = with_files(&["--config", "c.yaml"], no_env, &files).unwrap();
+    assert_eq!(file.overtake_share_percent, 10, "the general value");
+    assert_eq!(file.for_family(ModelFamily::FlashNext).unwrap().overtake_share_percent, 40, "Flash-Next's own");
+    assert_eq!(config(&["--qwen38flashnext-model-overtake-share", "50"]).overtake_share_percent, 0, "scoped to Flash-Next");
+    for bad in ["100", "150", "-1", "0.5", "half"] {
+        let err = refused(&["--model-overtake-share", bad]);
+        assert!(err.contains("--model-overtake-share") && err.contains(bad), "{bad}: {err}");
+    }
+}
+
+#[test]
+fn the_overtake_pass_cap_is_at_least_1_and_2_by_default() {
+    assert_eq!(config(&[]).overtake_max_passes, 2);
+    assert_eq!(config(&["--model-overtake-max-passes", "1"]).overtake_max_passes, 1);
+    let env = expect_config(resolve(&[], env_map(&[("IGNIS_MODEL_OVERTAKE_MAX_PASSES", "5")])).expect("resolve"));
+    assert_eq!(env.overtake_max_passes, 5);
+    let files = MemFiles::with(&[("c.yaml", "model:
+  overtake_max_passes: 3
+")]);
+    assert_eq!(with_files(&["--config", "c.yaml"], no_env, &files).unwrap().overtake_max_passes, 3);
+    for bad in ["0", "-1", "many"] {
+        let err = refused(&["--model-overtake-max-passes", bad]);
+        assert!(err.contains("--model-overtake-max-passes") && err.contains(bad), "{bad}: {err}");
+    }
+}
+
+#[test]
 fn an_unaligned_prefill_chunk_is_a_usage_error() {
     // The alignment rule is the reference's own; an unaligned width is
     // rejected before any loader work, not at the first long prompt.

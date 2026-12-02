@@ -52,7 +52,7 @@ admission
   |  KV bound = prompt + generation cap
   |  retained state? claim the longest matching prefix
   v
-prefill lane (one prompt at a time)
+prefill lane (one prompt at a time; a short one may overtake it)
   |  chunks of --model-prefill-chunk tokens (the solo width while no lane decodes)
   |  a decode round between chunks (decode share)
   v
@@ -112,7 +112,12 @@ Prefill runs the prompt through the model once to fill its KV pages and
 recurrent state and to draw the first token. Two rules shape it:
 
 - **One prompt prefills at a time.** There is a single prefill lane; other
-  prompts wait their turn behind it.
+  prompts wait their turn behind it. From 0.11.3, with
+  `--model-overtake-share` above 0, a short prompt may **overtake** the one
+  prefilling at a chunk boundary: its whole prompt runs in one call, it then
+  decodes, and the long prompt resumes where it stopped, its first token later
+  by at most the share's part of its prefill time
+  ([overtakes](../configuration/context-and-speculation.md#overtakes)).
 - **A prompt is prefilled in chunks, and decode takes turns with it.** The
   scheduler hands the leaf one chunk (`--model-prefill-chunk`, 1,024 tokens by
   default, 2,048 for the 27B under the built-in profiles) and runs a decode

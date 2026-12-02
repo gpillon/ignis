@@ -236,6 +236,8 @@ async fn main() {
         prefill_chunk: _,
         prefill_chunk_solo: _,
         decode_share_percent: _,
+        overtake_share_percent: _,
+        overtake_max_passes: _,
         max_context: _,
         default_max_tokens,
         kv_format: _,

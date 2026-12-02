@@ -399,6 +399,13 @@ pub struct Config {
     /// percent of the model's time decoding lanes keep while a prompt
     /// prefills, 0-99. `None`: the model family's own.
     pub decode_share_percent: Option<u32>,
+    /// The **overtake share** (`--model-overtake-share`, GitHub #769): the
+    /// percent of a prompt's prefill time short requests may spend
+    /// overtaking it, 0-99; 0, the default, is none.
+    pub overtake_share_percent: u32,
+    /// How many overtakes may pass a waiting request that could have
+    /// overtaken too (`--model-overtake-max-passes`, GitHub #769), at least 1.
+    pub overtake_max_passes: u32,
     /// The maximum per-sequence context, in tokens (the largest prompt +
     /// generation budget a single request may reserve).
     pub max_context: u32,
@@ -1425,6 +1432,8 @@ fn derive(
         prefill_chunk: s.model.prefill_chunk,
         prefill_chunk_solo: s.model.prefill_chunk_solo,
         decode_share_percent: s.model.decode_share,
+        overtake_share_percent: s.model.overtake_share,
+        overtake_max_passes: s.model.overtake_max_passes,
         max_context: s.model.max_context,
         default_max_tokens: s.model.default_max_tokens,
         kv_format: s.model.kv_format,

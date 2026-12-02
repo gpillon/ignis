@@ -339,6 +339,36 @@ The prefill chunk width, in tokens, while no lane is decoding (the solo width), 
 
 The percent of the model's time decoding lanes keep while a prompt prefills. Unset, the model's own: 25 on both. 0 is one decode round per chunk, 50 splits time evenly.
 
+### `model.overtake_share`
+
+| | |
+|---|---|
+| Flag | `--model-overtake-share` |
+| Env var | `IGNIS_MODEL_OVERTAKE_SHARE` |
+| Kind | `percent` |
+| Default | `0` |
+| Rule | 0..=99 |
+| Models | all |
+| Per model | `--qwen38-model-overtake-share`, `--qwen38flashnext-model-overtake-share` |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+The percent of a prompt's prefill time that short requests may spend overtaking it: at a chunk boundary of the prompt, a waiting request whose whole uncached prompt fits one chunk prefills in the next call and then decodes, and the prompt resumes where it stopped. 0 is none: the prompt prefills to its end first.
+
+### `model.overtake_max_passes`
+
+| | |
+|---|---|
+| Flag | `--model-overtake-max-passes` |
+| Env var | `IGNIS_MODEL_OVERTAKE_MAX_PASSES` |
+| Kind | `passes` |
+| Default | `2` |
+| Rule | >= 1 |
+| Models | all |
+| Per model | `--qwen38-model-overtake-max-passes`, `--qwen38flashnext-model-overtake-max-passes` |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+How many overtakes may pass a waiting request that could have overtaken too and arrived before them; then it goes first.
+
 ### `model.enable_thinking`
 
 | | |

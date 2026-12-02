@@ -1,0 +1,755 @@
+//! Spec #767, GitHub #769 — the overtake: at a chunk boundary of the prefill
+//! lane's holder, a short waiting request runs its whole remaining prefill in
+//! the next prefill call, and then decodes on a lane, while the holder keeps
+//! its state on the device and resumes at its exact offset; within the
+//! overtake share of the holder's prefill time, in the order Interactive
+//! before Agent, smallest uncached tail, arrival, with a cap on how often a
+//! waiter is passed.
+//!
+//! Seams (ADR 0006): the `Scheduler` trait driven with a `MockCompute` whose
+//! calls take virtual time — a prefill call a second, a decode round 10 ms —
+//! read through the prefill calls it received, when each started, and the
+//! events and states the scheduler reports.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use ignis_core::types::{
+    DecodeParams, RequestClass, RequestId, RequestInput, RequestState, SchedEvent, TokenId,
+};
+use ignis_core::checkpoint::ReuseSource;
+use ignis_core::disk::disk_file_bytes;
+use ignis_core::vision::{Grid, MediaItem, Multimodal, TokenSpan};
+use ignis_core::{ConcreteScheduler, DecisionRead, FakeDisk, MockCompute, Scheduler, SchedulerConfig};
+
+const MODEL: &str = "qwen3.8-27b";
+/// The prefill chunk: narrow, so a short prompt still takes several.
+const CHUNK: u32 = 4;
+/// What a prefill call takes on the mock's clock.
+const CALL: Duration = Duration::from_secs(1);
+/// What a decode round takes on it.
+const ROUND: Duration = Duration::from_millis(10);
+
+fn tokens(start: u32, n: u32) -> Vec<TokenId> {
+    (start..start + n).collect()
+}
+
+fn input(prompt: Vec<TokenId>, max: u32) -> RequestInput {
+    RequestInput {
+        decision: None,
+        model: MODEL.into(),
+        tokens: prompt,
+        params: DecodeParams {
+            max_tokens: Some(max),
+            ..DecodeParams::default()
+        },
+        multimodal: None,
+        opener_tokens: None,
+        user_turn_tokens: None,
+        system_block_tokens: None,
+        reuse_boundaries: Vec::new(),
+        constrained: None,
+        forced_literal: None,
+        grammar: None,
+        warm_up: false,
+    }
+}
+
+/// A scheduler at a `CHUNK`-token prefill chunk and an overtake share of
+/// `share`, over a mock whose calls take virtual time.
+fn scheduler(share: f64) -> (ConcreteScheduler, Arc<MockCompute>) {
+    scheduler_with(SchedulerConfig {
+        overtake_share: share,
+        ..config()
+    })
+}
+
+fn config() -> SchedulerConfig {
+    SchedulerConfig {
+        model: MODEL.into(),
+        serving_chunk_tokens: CHUNK,
+        max_in_flight: 16,
+        ..SchedulerConfig::default()
+    }
+}
+
+fn scheduler_with(config: SchedulerConfig) -> (ConcreteScheduler, Arc<MockCompute>) {
+    let compute = Arc::new(MockCompute::new().with_virtual_time(CALL, ROUND));
+    let sched = ConcreteScheduler::with_config(config, compute.clone()).with_clock(compute.clock());
+    (sched, compute)
+}
+
+/// Every prefill call from the `from`th, each job as (request, start, tokens).
+fn calls_from(compute: &MockCompute, from: usize) -> Vec<Vec<(RequestId, u32, usize)>> {
+    compute.prefill_calls()[from..]
+        .iter()
+        .map(|call| call.iter().map(|job| (job.request, job.start_position, job.tokens.len())).collect())
+        .collect()
+}
+
+fn advance_until_done(sched: &mut ConcreteScheduler, request: RequestId) -> Vec<SchedEvent> {
+    let mut events = Vec::new();
+    let mut advances = 0;
+    while sched.request_state(request) != Some(RequestState::Done) {
+        events.extend(sched.advance());
+        advances += 1;
+        assert!(advances < 10_000, "request {request} never finished");
+    }
+    events
+}
+
+/// The tokens `request` emitted, in order.
+fn emitted(events: &[SchedEvent], request: RequestId) -> Vec<TokenId> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            SchedEvent::Token { request: r, token } if *r == request => Some(*token),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_short_prompt_overtakes_at_a_chunk_boundary_and_the_holder_resumes_at_its_offset() {
+    let (mut sched, compute) = scheduler(0.5);
+    let holder = sched.submit(input(tokens(1_000, 16), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    assert_eq!(sched.prefill_progress(holder), Some(4), "the holder is past its first chunk");
+    let short = sched.submit(input(tokens(2_000, 3), 3), RequestClass::Interactive).unwrap();
+
+    let mut events = advance_until_done(&mut sched, short);
+    events.extend(advance_until_done(&mut sched, holder));
+
+    assert_eq!(
+        calls_from(&compute, 0),
+        vec![
+            vec![(holder, 0, 4)],
+            // The short prompt's whole prefill, in the next call.
+            vec![(short, 0, 3)],
+            // The holder from its exact offset.
+            vec![(holder, 4, 4)],
+            vec![(holder, 8, 4)],
+            vec![(holder, 12, 4)],
+        ]
+    );
+    // Its first token once, then the rest of its answer.
+    assert_eq!(emitted(&events, short).len(), 3, "{:?}", emitted(&events, short));
+    assert_eq!(emitted(&events, holder).len(), 2);
+}
+
+#[test]
+fn with_the_share_at_0_a_short_prompt_waits_for_the_holder() {
+    let (mut sched, compute) = scheduler(0.0);
+    let holder = sched.submit(input(tokens(1_000, 16), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let short = sched.submit(input(tokens(2_000, 3), 3), RequestClass::Interactive).unwrap();
+    advance_until_done(&mut sched, short);
+
+    assert_eq!(
+        calls_from(&compute, 0),
+        vec![
+            vec![(holder, 0, 4)],
+            vec![(holder, 4, 4)],
+            vec![(holder, 8, 4)],
+            vec![(holder, 12, 4)],
+            vec![(short, 0, 3)],
+        ]
+    );
+}
+
+/// The prefill calls from the `from`th as a string: `H` for one that carried
+/// `holder`, `O` for any other.
+fn pattern(compute: &MockCompute, holder: RequestId, from: usize) -> String {
+    compute.prefill_calls()[from..]
+        .iter()
+        .map(|call| if call.iter().any(|job| job.request == holder) { 'H' } else { 'O' })
+        .collect()
+}
+
+fn advance_until_idle(sched: &mut ConcreteScheduler) -> Vec<SchedEvent> {
+    let mut events = Vec::new();
+    let mut advances = 0;
+    while !sched.is_idle() {
+        events.extend(sched.advance());
+        advances += 1;
+        assert!(advances < 100_000, "the scheduler never went idle");
+    }
+    events
+}
+
+#[test]
+fn overtakes_stay_within_the_share_and_an_overrun_is_paid_back_first() {
+    // A share of 25%: overtakes may spend a third of the holder's own time.
+    // Each call takes a second: after the holder's first chunk an overtake
+    // may start, and its second overruns the third of a second allowed; the
+    // holder's next three chunks pay it back before the next one starts.
+    let (mut sched, compute) = scheduler(0.25);
+    let holder = sched.submit(input(tokens(1_000, 4 * 30), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let shorts: Vec<RequestId> = (0..10)
+        .map(|n| sched.submit(input(tokens(10_000 + 100 * n, 3), 2), RequestClass::Interactive).unwrap())
+        .collect();
+    advance_until_idle(&mut sched);
+
+    assert_eq!(pattern(&compute, holder, 0), format!("HO{}HH", "HHHO".repeat(9)));
+    // In arrival order, each in one call.
+    let overtakers: Vec<RequestId> =
+        calls_from(&compute, 0).into_iter().filter(|call| call[0].0 != holder).map(|call| call[0].0).collect();
+    assert_eq!(overtakers, shorts);
+    // At every overtake's start, what overtakes spent so far was below a
+    // third of the holder's time so far.
+    let times = compute.prefill_call_times();
+    let calls = compute.prefill_calls();
+    for (k, call) in calls.iter().enumerate() {
+        if call[0].request == holder {
+            continue;
+        }
+        let spent: Duration = (0..k).filter(|&j| calls[j][0].request != holder).map(|_| CALL).sum();
+        let held: Duration = (0..k).filter(|&j| calls[j][0].request == holder).map(|_| CALL).sum();
+        assert!(spent * 3 < held, "the overtake at {:?} started with {spent:?} spent against {held:?}", times[k]);
+    }
+}
+
+#[test]
+fn overtakes_keep_their_share_under_the_decode_share_hold() {
+    // A lane decoding with the decode share at 50%: every prefill call, an
+    // overtake's too, holds the next one for as long as it took; the
+    // overtakes' pattern is the one without the hold.
+    let (mut sched, compute) = scheduler_with(SchedulerConfig {
+        overtake_share: 0.25,
+        decode_share: 0.5,
+        ..config()
+    });
+    let decoder = sched.submit(input(tokens(500, 3), 8_000), RequestClass::Interactive).unwrap();
+    sched.advance();
+    let from = compute.prefill_calls().len();
+    let holder = sched.submit(input(tokens(1_000, 4 * 20), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    for n in 0..7 {
+        sched.submit(input(tokens(10_000 + 100 * n, 3), 2), RequestClass::Interactive).unwrap();
+    }
+    advance_until_done(&mut sched, holder);
+    assert_eq!(sched.request_state(decoder), Some(RequestState::Running), "it decoded throughout");
+
+    assert_eq!(pattern(&compute, holder, from), format!("HO{}H", "HHHO".repeat(6)));
+    // No prefill call started inside the hold the one before it left.
+    let times = compute.prefill_call_times();
+    for pair in times[from..].windows(2) {
+        assert!(pair[1] - pair[0] >= CALL * 2, "a call at {:?} inside the hold after {:?}", pair[1], pair[0]);
+    }
+}
+
+/// The requests the overtakes carried, in order.
+fn overtakers(compute: &MockCompute, holder: RequestId) -> Vec<RequestId> {
+    calls_from(compute, 0).into_iter().filter(|call| call[0].0 != holder).map(|call| call[0].0).collect()
+}
+
+#[test]
+fn interactive_goes_before_agent_then_the_smallest_tail_then_arrival() {
+    let (mut sched, compute) = scheduler_with(SchedulerConfig {
+        overtake_share: 0.99,
+        overtake_max_passes: 10,
+        ..config()
+    });
+    let holder = sched.submit(input(tokens(1_000, 4 * 10), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let a1 = sched.submit(input(tokens(10_000, 2), 2), RequestClass::Agent).unwrap();
+    let i1 = sched.submit(input(tokens(11_000, 4), 2), RequestClass::Interactive).unwrap();
+    let i2 = sched.submit(input(tokens(12_000, 2), 2), RequestClass::Interactive).unwrap();
+    let i3 = sched.submit(input(tokens(13_000, 2), 2), RequestClass::Interactive).unwrap();
+    advance_until_idle(&mut sched);
+
+    assert_eq!(overtakers(&compute, holder), vec![i2, i3, i1, a1]);
+    assert_eq!(pattern(&compute, holder, 0), "HOOOOHHHHHHHHH");
+}
+
+#[test]
+fn a_waiter_passed_overtake_max_passes_times_goes_first() {
+    // A1 and I1 arrived first and are passed by I2 and I3: at two passes
+    // each, they go first, by arrival.
+    let (mut sched, compute) = scheduler_with(SchedulerConfig {
+        overtake_share: 0.99,
+        overtake_max_passes: 2,
+        ..config()
+    });
+    let holder = sched.submit(input(tokens(1_000, 4 * 10), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let a1 = sched.submit(input(tokens(10_000, 2), 2), RequestClass::Agent).unwrap();
+    let i1 = sched.submit(input(tokens(11_000, 4), 2), RequestClass::Interactive).unwrap();
+    let i2 = sched.submit(input(tokens(12_000, 2), 2), RequestClass::Interactive).unwrap();
+    let i3 = sched.submit(input(tokens(13_000, 2), 2), RequestClass::Interactive).unwrap();
+    sched.advance();
+    assert_eq!(overtakers(&compute, holder), vec![i2]);
+    assert_eq!(
+        [a1, i1, i2, i3].map(|r| sched.overtake_passes(r)),
+        [Some(1), Some(1), Some(0), Some(0)],
+        "I2 passed the two that arrived before it, I3 arrived after it"
+    );
+    sched.advance();
+    assert_eq!(overtakers(&compute, holder), vec![i2, i3]);
+    assert_eq!([a1, i1].map(|r| sched.overtake_passes(r)), [Some(2), Some(2)]);
+    advance_until_idle(&mut sched);
+
+    assert_eq!(overtakers(&compute, holder), vec![i2, i3, a1, i1]);
+}
+
+#[test]
+fn a_waiter_too_long_for_one_call_does_not_overtake_and_is_not_passed() {
+    let (mut sched, compute) = scheduler(0.5);
+    let holder = sched.submit(input(tokens(1_000, 4 * 4), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let long = sched.submit(input(tokens(10_000, CHUNK + 1), 2), RequestClass::Interactive).unwrap();
+    let short = sched.submit(input(tokens(11_000, CHUNK), 2), RequestClass::Interactive).unwrap();
+    sched.advance();
+    assert_eq!(overtakers(&compute, holder), vec![short]);
+    assert_eq!(sched.overtake_passes(long), Some(0), "it could not have overtaken");
+    advance_until_idle(&mut sched);
+    assert_eq!(pattern(&compute, holder, 0), "HOHHHOO", "it waited for the holder's last chunk");
+}
+
+#[test]
+fn an_agent_overtakes_an_interactive_holder() {
+    let (mut sched, compute) = scheduler(0.5);
+    let holder = sched.submit(input(tokens(1_000, 4 * 4), 2), RequestClass::Interactive).unwrap();
+    sched.advance();
+    let agent = sched.submit(input(tokens(10_000, 3), 2), RequestClass::Agent).unwrap();
+    advance_until_idle(&mut sched);
+    assert_eq!(overtakers(&compute, holder), vec![agent]);
+    assert_eq!(pattern(&compute, holder, 0), "HOHHH");
+}
+
+/// Whether any event in `events` moved a sequence off the device.
+fn anything_moved(events: &[SchedEvent]) -> bool {
+    events.iter().any(|e| matches!(e, SchedEvent::Evicted { .. } | SchedEvent::DiskSpilled { .. }))
+}
+
+#[test]
+fn a_waiter_without_room_for_its_pages_does_not_overtake_and_nothing_moves_for_it() {
+    // Ten pages: the holder reserves eight (16 + 100 tokens), the waiter
+    // would need three (3 + 40).
+    let (mut sched, compute) = scheduler_with(SchedulerConfig {
+        overtake_share: 0.5,
+        kv_capacity_pages: 10,
+        max_sequence_tokens: 160,
+        ..config()
+    });
+    let holder = sched.submit(input(tokens(1_000, 16), 100), RequestClass::Agent).unwrap();
+    sched.advance();
+    let waiter = sched.submit(input(tokens(10_000, 3), 40), RequestClass::Agent).unwrap();
+    let mut events = Vec::new();
+    while sched.prefill_progress(holder).is_some_and(|p| p < 16) {
+        events.extend(sched.advance());
+    }
+    assert_eq!(pattern(&compute, holder, 0), "HHHH");
+    assert!(!anything_moved(&events));
+    assert_eq!(sched.request_state(waiter), Some(RequestState::Admitted));
+}
+
+#[test]
+fn a_waiter_without_a_resident_slot_does_not_overtake() {
+    let (mut sched, compute) = scheduler_with(SchedulerConfig {
+        overtake_share: 0.5,
+        resident_slot_capacity: 1,
+        ..config()
+    });
+    let holder = sched.submit(input(tokens(1_000, 16), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    sched.submit(input(tokens(10_000, 3), 2), RequestClass::Interactive).unwrap();
+    // Up to the holder's last chunk: once it decodes, the waiter's admission
+    // is an ordinary one, which may move the Agent (ADR 0045).
+    let mut events = Vec::new();
+    while sched.prefill_progress(holder).is_some_and(|p| p < 12) {
+        events.extend(sched.advance());
+    }
+    assert_eq!(pattern(&compute, holder, 0), "HHH");
+    assert!(!anything_moved(&events));
+}
+
+/// Eight lanes decoding, then a holder prefilling beside them.
+fn lanes_full(config: SchedulerConfig) -> (ConcreteScheduler, Arc<MockCompute>, RequestId, usize) {
+    let (mut sched, compute) = scheduler_with(SchedulerConfig {
+        resident_slot_capacity: 16,
+        ..config
+    });
+    let decoders: Vec<RequestId> = (0..8)
+        .map(|n| sched.submit(input(tokens(500 + 10 * n, 2), 1_000), RequestClass::Interactive).unwrap())
+        .collect();
+    while !decoders.iter().all(|&r| sched.request_state(r) == Some(RequestState::Running)) {
+        sched.advance();
+    }
+    let from = compute.prefill_calls().len();
+    let holder = sched.submit(input(tokens(1_000, 16), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    (sched, compute, holder, from)
+}
+
+#[test]
+fn a_waiter_that_decodes_does_not_overtake_while_every_lane_is_taken() {
+    let (mut sched, compute, holder, from) = lanes_full(SchedulerConfig {
+        overtake_share: 0.5,
+        ..config()
+    });
+    sched.submit(input(tokens(10_000, 3), 2), RequestClass::Interactive).unwrap();
+    // Up to the holder's last chunk: once it is prefilled, its own wait for
+    // a lane is an ordinary one.
+    let mut events = Vec::new();
+    while sched.prefill_progress(holder).is_some_and(|p| p < 12) {
+        events.extend(sched.advance());
+    }
+    assert_eq!(pattern(&compute, holder, from), "HHH");
+    assert!(!anything_moved(&events));
+}
+
+#[test]
+fn a_decision_overtakes_with_every_lane_taken_it_needs_none() {
+    let (mut sched, compute, holder, from) = lanes_full(SchedulerConfig {
+        overtake_share: 0.5,
+        ..config()
+    });
+    let decision = sched
+        .submit(
+            RequestInput {
+                decision: Some(DecisionRead::Answers(Arc::from(vec![32, 33]))),
+                ..input(tokens(10_000, 3), 2)
+            },
+            RequestClass::Interactive,
+        )
+        .unwrap();
+    while sched.prefill_progress(holder).is_some_and(|p| p < 16) {
+        sched.advance();
+    }
+    assert_eq!(pattern(&compute, holder, from), "HOHHH");
+    assert_eq!(sched.request_state(decision), Some(RequestState::Done), "it answered in its one call");
+}
+
+/// A pool of 64 pages, one 1,024-token sequence, with KV-RAM for `host`
+/// nominal blobs and prompt reuse off, as the live-move suites have it.
+fn live_pool(share: f64, host: u64) -> SchedulerConfig {
+    SchedulerConfig {
+        overtake_share: share,
+        max_in_flight: 8,
+        max_sequence_tokens: 1024,
+        kv_capacity_pages: 64,
+        kv_page_tokens: 16,
+        host_capacity_bytes: host,
+        prompt_reuse: false,
+        retained_slots: 0,
+        ..config()
+    }
+}
+
+#[test]
+fn no_overtake_goes_ahead_of_a_moved_live_sequence_waiting_to_come_back() {
+    let (mut sched, compute) = scheduler_with(live_pool(0.5, 4));
+    let agent = sched.submit(input(tokens(1, 4), 600), RequestClass::Agent).unwrap(); // 38 pages
+    for _ in 0..3 {
+        sched.advance();
+    }
+    let from = compute.prefill_calls().len();
+    // 37 pages: the Agent moves to KV-RAM, and waits there for 38.
+    let holder = sched.submit(input(tokens(1_000, 32), 560), RequestClass::Interactive).unwrap();
+    sched.advance();
+    assert_eq!(sched.request_state(agent), Some(RequestState::Evicted));
+    let waiter = sched.submit(input(tokens(10_000, 3), 2), RequestClass::Interactive).unwrap();
+    while sched.prefill_progress(holder).is_some_and(|p| p < 32) {
+        sched.advance();
+        assert_eq!(sched.request_state(agent), Some(RequestState::Evicted));
+    }
+    assert_eq!(pattern(&compute, holder, from), "HHHHHHHH");
+    assert_eq!(sched.request_state(waiter), Some(RequestState::Admitted));
+}
+
+#[test]
+fn no_overtake_runs_while_a_move_off_the_device_makes_room() {
+    // Eight lanes decode, the Agent among them on the last. D, prefilled in
+    // the call that starts the holder's prompt, finds no lane: the Agent's
+    // moves out to KV-RAM over three advances to make it one, while the
+    // holder prefills. A decision, needing no lane, waits for the move.
+    let compute = Arc::new(MockCompute::with_host_arena(4).with_windowed_kv_ram(3).with_virtual_time(CALL, ROUND));
+    let config = SchedulerConfig {
+        max_in_flight: 16,
+        resident_slot_capacity: 16,
+        ..live_pool(0.5, 4)
+    };
+    let mut sched = ConcreteScheduler::with_config(config, compute.clone()).with_clock(compute.clock());
+    let mut lanes: Vec<RequestId> = (0..7)
+        .map(|n| sched.submit(input(tokens(100 * n + 100, 2), 100), RequestClass::Interactive).unwrap())
+        .collect();
+    lanes.push(sched.submit(input(tokens(1, 2), 100), RequestClass::Agent).unwrap());
+    while !lanes.iter().all(|&r| sched.request_state(r) == Some(RequestState::Running)) {
+        sched.advance();
+    }
+    let from = compute.prefill_calls().len();
+    let d = sched.submit(input(tokens(5_000, 2), 2), RequestClass::Interactive).unwrap();
+    let holder = sched.submit(input(tokens(1_000, 40), 2), RequestClass::Interactive).unwrap();
+    sched.advance();
+    assert_eq!(calls_from(&compute, from), vec![vec![(d, 0, 2), (holder, 0, CHUNK as usize)]]);
+    assert!(sched.transfer_busy(), "D's lane is being made");
+    let decision = sched
+        .submit(
+            RequestInput {
+                decision: Some(DecisionRead::Answers(Arc::from(vec![32, 33]))),
+                ..input(tokens(10_000, 3), 2)
+            },
+            RequestClass::Interactive,
+        )
+        .unwrap();
+    let agent = lanes[7];
+    let mut during = 0;
+    while sched.request_state(agent) != Some(RequestState::Evicted) {
+        sched.advance();
+        during += 1;
+    }
+    assert_eq!(during, 3, "the move took its three advances");
+    assert_eq!(pattern(&compute, holder, from), "HHHH");
+    assert_eq!(sched.request_state(decision), Some(RequestState::Admitted));
+}
+
+// ── What waits as today ─────────────────────────────────────────────────────
+
+/// A device pool of one 1,280-token sequence plus a checkpoint's tail page,
+/// with KV-RAM of `host` nominal blobs, as the reuse suites have it.
+fn tight(host: u64) -> SchedulerConfig {
+    SchedulerConfig {
+        overtake_share: 0.5,
+        max_sequence_tokens: 1280,
+        kv_capacity_pages: 80 + 1,
+        kv_page_tokens: 16,
+        host_capacity_bytes: host,
+        ..config()
+    }
+}
+
+/// A scheduler over `compute` whose calls take a millisecond, so that the
+/// long set-ups below leave no retained state idle for long.
+fn quick(config: SchedulerConfig, compute: MockCompute) -> (ConcreteScheduler, Arc<MockCompute>) {
+    let compute = Arc::new(compute.with_virtual_time(Duration::from_millis(1), Duration::from_micros(10)));
+    let sched = ConcreteScheduler::with_config(config, compute.clone()).with_clock(compute.clock());
+    (sched, compute)
+}
+
+/// `prompt` as a conversation's turn, its checkpoint at `opener`.
+fn turn(prompt: Vec<TokenId>, opener: u32) -> RequestInput {
+    RequestInput {
+        opener_tokens: Some(opener),
+        ..input(prompt, 4)
+    }
+}
+
+/// A request needing the whole device pool, so every retained page leaves.
+fn whole_pool(start: u32) -> RequestInput {
+    input(tokens(start, 1272), 8)
+}
+
+/// Submit `waiter` while `holder`, submitted first, prefills its 16 tokens:
+/// the prefill calls from the holder's first, and the waiter's id.
+fn while_a_holder_prefills(sched: &mut ConcreteScheduler, compute: &MockCompute, waiter: RequestInput) -> (String, RequestId) {
+    let from = compute.prefill_calls().len();
+    let holder = sched.submit(input(tokens(200_000, 16), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let waiter = sched.submit(waiter, RequestClass::Interactive).unwrap();
+    advance_until_idle(sched);
+    (pattern(compute, holder, from), waiter)
+}
+
+#[test]
+fn a_waiter_whose_claim_is_in_kv_ram_waits_for_the_holder() {
+    let (mut sched, compute) = quick(tight(4), MockCompute::new());
+    sched.submit(turn(tokens(1, 1100), 1060), RequestClass::Interactive).unwrap();
+    advance_until_idle(&mut sched);
+    sched.submit(whole_pool(100_000), RequestClass::Interactive).unwrap();
+    advance_until_idle(&mut sched);
+    let from = compute.prefill_calls().len();
+
+    let next = input([tokens(1, 1060), tokens(50_000, 3)].concat(), 2);
+    let (pattern, waiter) = while_a_holder_prefills(&mut sched, &compute, next);
+    assert_eq!(pattern, "HHHHO");
+    assert_eq!(calls_from(&compute, from + 4), vec![vec![(waiter, 1060, 3)]], "its claim, from KV-RAM, left it three tokens");
+}
+
+#[test]
+fn a_waiter_whose_claim_is_on_kv_disk_waits_for_the_holder() {
+    // KV-RAM holds one blob: the second turn's checkpoint pushes the first's
+    // to the disk.
+    let config = SchedulerConfig {
+        kv_disk_capacity_bytes: 8 * disk_file_bytes(1),
+        kv_disk_restore_floor_tokens: 1024,
+        ..tight(1)
+    };
+    let (mut sched, compute) = quick(config, MockCompute::new().with_disk(FakeDisk::with_room(1 << 30)));
+    for (start, pressure) in [(1, 100_000), (20_000, 300_000)] {
+        sched.submit(turn(tokens(start, 1200), 1150), RequestClass::Interactive).unwrap();
+        advance_until_idle(&mut sched);
+        sched.submit(whole_pool(pressure), RequestClass::Interactive).unwrap();
+        advance_until_idle(&mut sched);
+    }
+    assert!(sched.checkpoint_pool().entries().iter().any(|e| e.tier == ReuseSource::Disk && e.tokens == 1150));
+    let from = compute.prefill_calls().len();
+
+    let holder = sched.submit(input(tokens(200_000, 16), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let next = input([tokens(1, 1150), tokens(50_000, 3)].concat(), 2);
+    let waiter = sched.submit(next, RequestClass::Interactive).unwrap();
+    // Its restore does not start beside the holder's prefill either.
+    while sched.prefill_progress(holder).is_some_and(|p| p < 16) {
+        sched.advance();
+        assert!(!sched.disk_busy() && !sched.in_transfer(waiter), "nothing comes off the disk for it yet");
+    }
+    advance_until_idle(&mut sched);
+    assert_eq!(pattern(&compute, holder, from), "HHHHO");
+    assert_eq!(calls_from(&compute, from + 4), vec![vec![(waiter, 1150, 3)]], "its claim, from the disk, left it three tokens");
+}
+
+#[test]
+fn a_waiter_whose_claim_is_on_the_device_overtakes_from_it() {
+    let (mut sched, compute) = quick(tight(0), MockCompute::new());
+    sched.submit(turn(tokens(1, 40), 32), RequestClass::Interactive).unwrap();
+    advance_until_idle(&mut sched);
+    let from = compute.prefill_calls().len();
+
+    let next = input([tokens(1, 32), tokens(50_000, 3)].concat(), 2);
+    let (pattern, waiter) = while_a_holder_prefills(&mut sched, &compute, next);
+    assert_eq!(pattern, "HOHHH");
+    assert_eq!(calls_from(&compute, from + 1)[0], vec![(waiter, 32, 3)], "from the checkpoint the device retained");
+}
+
+#[test]
+fn a_waiter_sharing_a_live_prefix_overtakes_from_it() {
+    let (mut sched, compute) = quick(tight(0), MockCompute::new());
+    let sibling = sched.submit(input(tokens(1, 36), 1_000), RequestClass::Interactive).unwrap();
+    while sched.request_state(sibling) != Some(RequestState::Running) {
+        sched.advance();
+    }
+    let from = compute.prefill_calls().len();
+
+    let next = input([tokens(1, 32), tokens(50_000, 3)].concat(), 2);
+    let holder = sched.submit(input(tokens(200_000, 16), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let waiter = sched.submit(next, RequestClass::Interactive).unwrap();
+    advance_until_done(&mut sched, holder);
+    assert_eq!(pattern(&compute, holder, from), "HOHHH");
+    assert_eq!(calls_from(&compute, from + 1)[0], vec![(waiter, 32, 3)], "from the two pages its sibling published");
+}
+
+#[test]
+fn a_waiter_still_holding_its_claim_after_a_failed_call_overtakes_from_it() {
+    let (mut sched, compute) = quick(tight(0), MockCompute::new());
+    let sibling = sched.submit(input(tokens(1, 36), 1_000), RequestClass::Interactive).unwrap();
+    while sched.request_state(sibling) != Some(RequestState::Running) {
+        sched.advance();
+    }
+    let from = compute.prefill_calls().len();
+
+    let next = input([tokens(1, 32), tokens(50_000, 3)].concat(), 2);
+    let holder = sched.submit(input(tokens(200_000, 16), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let waiter = sched.submit(next, RequestClass::Interactive).unwrap();
+    compute.fail_prefill(waiter);
+    sched.advance();
+    assert_eq!(sched.request_state(waiter), Some(RequestState::Admitted), "its overtake failed");
+    advance_until_done(&mut sched, holder);
+    assert_eq!(pattern(&compute, holder, from), "HHOHH");
+    assert_eq!(calls_from(&compute, from + 2)[0], vec![(waiter, 32, 3)], "from the claim it kept");
+}
+
+#[test]
+fn a_waiter_with_an_image_waits_for_the_holder() {
+    let (mut sched, compute) = scheduler(0.5);
+    let image = MediaItem {
+        grid: Grid { t: 1, h: 2, w: 2 },
+        token_span: TokenSpan { begin: 1, count: 1 },
+        patches: vec![0; 4 * 1536],
+        content_digest: [7; 32],
+    };
+    let with_image = RequestInput {
+        multimodal: Some(Arc::new(Multimodal {
+            positions: (0..3).flat_map(|_| 0..3).collect(),
+            rope_delta: -2,
+            media: vec![image],
+        })),
+        ..input(tokens(0, 3), 2)
+    };
+    let (pattern, _) = while_a_holder_prefills(&mut sched, &compute, with_image);
+    assert_eq!(pattern, "HHHHO");
+}
+
+#[test]
+fn a_warm_up_waits_for_the_holder() {
+    let (mut sched, compute) = scheduler(0.5);
+    let warm_up = RequestInput {
+        warm_up: true,
+        ..input(tokens(10_000, 3), 2)
+    };
+    let (pattern, _) = while_a_holder_prefills(&mut sched, &compute, warm_up);
+    assert_eq!(pattern, "HHHHO");
+}
+
+// ── Failures and cancels ────────────────────────────────────────────────────
+
+#[test]
+fn a_failed_overtaking_call_leaves_the_holder_untouched_and_counts_its_time() {
+    let (mut sched, compute) = scheduler(0.5);
+    let holder = sched.submit(input(tokens(1_000, 16), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let short = sched.submit(input(tokens(2_000, 3), 3), RequestClass::Interactive).unwrap();
+    compute.fail_prefill(short);
+    sched.advance();
+    assert_eq!(calls_from(&compute, 0).len(), 1, "the overtaking call failed");
+    assert_eq!(sched.prefill_progress(holder), Some(4));
+    assert_eq!(sched.request_state(holder), Some(RequestState::Prefilling));
+    assert_eq!(sched.request_state(short), Some(RequestState::Admitted), "it waits again");
+
+    let mut events = advance_until_done(&mut sched, short);
+    events.extend(advance_until_done(&mut sched, holder));
+    // The failed call's second counts against the share: the holder's chunk
+    // comes before the retry.
+    assert_eq!(
+        calls_from(&compute, 0),
+        vec![
+            vec![(holder, 0, 4)],
+            vec![(holder, 4, 4)],
+            vec![(short, 0, 3)],
+            vec![(holder, 8, 4)],
+            vec![(holder, 12, 4)],
+        ]
+    );
+    assert_eq!(compute.prefill_call_times()[1], CALL * 2, "a second went to the failed call");
+    assert_eq!(emitted(&events, short).len(), 3);
+    assert_eq!(emitted(&events, holder).len(), 2);
+}
+
+#[test]
+fn a_cancelled_overtaker_leaves_as_any_request() {
+    let (mut sched, compute) = scheduler(0.5);
+    let holder = sched.submit(input(tokens(1_000, 16), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let short = sched.submit(input(tokens(2_000, 3), 100), RequestClass::Interactive).unwrap();
+    sched.advance();
+    assert_eq!(calls_from(&compute, 1), vec![vec![(short, 0, 3)]]);
+    assert!(sched.cancel(short));
+    let events = advance_until_done(&mut sched, holder);
+    assert!(emitted(&events, short).is_empty(), "nothing after the cancel");
+    assert_eq!(pattern(&compute, holder, 0), "HOHHH");
+    advance_until_idle(&mut sched);
+    assert_eq!(sched.kv_used_pages(), 0, "its pages went back");
+}
+
+#[test]
+fn a_holder_that_leaves_ends_the_overtakes_against_it() {
+    // Once the holder is cancelled, the waiters enter as one fresh batch, as
+    // with nobody prefilling, rather than one overtake at a time.
+    let (mut sched, compute) = scheduler(0.99);
+    let holder = sched.submit(input(tokens(1_000, 16), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let first = sched.submit(input(tokens(2_000, 3), 2), RequestClass::Interactive).unwrap();
+    sched.advance();
+    assert!(sched.cancel(holder));
+    let second = sched.submit(input(tokens(3_000, 2), 2), RequestClass::Interactive).unwrap();
+    let third = sched.submit(input(tokens(4_000, 2), 2), RequestClass::Interactive).unwrap();
+    advance_until_idle(&mut sched);
+    assert_eq!(
+        calls_from(&compute, 0),
+        vec![vec![(holder, 0, 4)], vec![(first, 0, 3)], vec![(second, 0, 2), (third, 0, 2)]]
+    );
+    assert_eq!(sched.kv_used_pages(), 0);
+}

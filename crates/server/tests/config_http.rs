@@ -197,6 +197,29 @@ async fn a_patch_with_one_reload_field_reloads_with_the_whole_patch() {
     assert_eq!((written["server"]["request_timeout"].clone(), written["reuse"]["kv_host_pool_bytes"].clone()), (json!(91), json!("3G")));
 }
 
+/// GitHub #769: the overtake bench's patch, `{"model":{"overtake_share":N}}`,
+/// reloads the model with the share, which `GET /v1/config` then reads back
+/// beside the pass cap the file named.
+#[tokio::test]
+async fn an_overtake_share_patch_reloads_and_reads_back() {
+    let path = config_file("overtake", "model:
+  overtake_max_passes: 3
+");
+    let loader = MockLoader::new();
+    let app = server_on(&loader, started(&["--config", path.to_str().unwrap(), "--profile", "none"])).app();
+    let (_, document) = send(&app, Method::GET, "/v1/config", None).await;
+    assert_eq!((document["model"]["overtake_share"].clone(), document["model"]["overtake_max_passes"].clone()), (json!(0), json!(3)));
+    let (status, applied) = send(&app, Method::PATCH, "/v1/config", Some(json!({ "model": { "overtake_share": 20 } }))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{applied}");
+    assert_eq!(applied["applied"], "reload");
+    until_serving(&app).await;
+    let handed = loader.prepared_options();
+    let options = handed.last().unwrap().as_ref().expect("the reload hands the patched config to the loader");
+    assert_eq!((options.overtake_share_percent, options.overtake_max_passes), (20, 3));
+    let (_, document) = send(&app, Method::GET, "/v1/config", None).await;
+    assert_eq!((document["model"]["overtake_share"].clone(), document["model"]["overtake_max_passes"].clone()), (json!(20), json!(3)));
+}
+
 /// Spec config-v2/02, Testing: a body naming a field that is not patchable
 /// is refused, and nothing in it applies — the live field beside it either.
 #[tokio::test]
@@ -612,6 +635,13 @@ async fn the_fields_rule_families_and_nullable_follow_the_declaration() {
     assert_eq!(declaration(&fields, "model.kv_format")["rule"], json!({ "one_of": ["bf16", "hq-e8-2b"] }));
     assert_eq!(declaration(&fields, "model.decode_share")["rule"], json!({ "min": 0, "max": 99 }));
     assert_eq!(declaration(&fields, "model.decode_share")["rule_text"], "0..=99");
+    // GitHub #769: the overtake share and its pass cap.
+    assert_eq!(declaration(&fields, "model.overtake_share")["rule"], json!({ "min": 0, "max": 99 }));
+    assert_eq!(declaration(&fields, "model.overtake_max_passes")["rule_text"], ">= 1");
+    for key in ["model.overtake_share", "model.overtake_max_passes"] {
+        let field = declaration(&fields, key);
+        assert_eq!((field["scoped"].clone(), field["patchable"].clone(), field["reload_required"].clone()), (json!(true), json!(true), json!(true)), "{key}");
+    }
     assert_eq!(declaration(&fields, "vram.budget_bytes")["rule"], json!({ "min": 1, "max": null }), "an open end is null");
     assert_eq!(declaration(&fields, "vram.budget_bytes")["rule_text"], ">= 1");
     // Every field agrees with its own declaration, whatever the variant.
