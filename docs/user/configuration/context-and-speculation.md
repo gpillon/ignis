@@ -146,9 +146,20 @@ on the device and resumes where it stopped
   KV pages the copy fills must be free on the device for its whole bound. A
   match the device holds is still taken over a KV-RAM copy that is not longer
   by the [restore floor](../concepts/kv-cache-and-prompt-reuse.md#where-it-lives-three-tiers).
-- **Which wait as before, in 0.11.3.** A prompt whose retained state is on
-  the disk, one sharing a block (a system prompt and its tools) that has to
-  come back from KV-RAM first, and a warm-up. No overtake runs
+- **From KV-disk.** A follow-up whose prompt checkpoint is on KV-disk starts
+  reading it back while the long prompt prefills, so the read overlaps its
+  wait. The read starts at a chunk boundary when the prompt could overtake
+  but for where its state is, no other copy onto the device is under way, and
+  its whole bound fits on the device beside the room the waiting prompts
+  ranked above it need, nothing moved for it. It holds that room while the
+  read runs, as any read back from the disk does, and overtakes at the first
+  boundary after its state landed. The share counts that overtaking call, not
+  the read, which ran beside the long prompt's chunks. If the long prompt
+  finishes first, it starts as it would have; a file that fails its check is
+  dropped and the prompt prefills in full, as after any failed read.
+- **Which wait as before, in 0.11.3.** A prompt sharing a block (a system
+  prompt and its tools) that has to come back from KV-RAM first, and a
+  warm-up. No overtake runs, and no read from the disk starts for one,
   while a sequence moved to host RAM or the disk waits to come back or is
   coming back, or while a move off the device makes room for another request.
 - **The order.** Interactive before Agent, then the fewest tokens left to

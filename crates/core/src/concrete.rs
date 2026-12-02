@@ -27,7 +27,8 @@
 //!    lane normally) until it finishes — save for an **overtake** (GitHub
 //!    #769, `concrete/overtake.rs`): at its chunk boundary, with `overtake_share`
 //!    above 0, a waiting request whose whole uncached tail fits one chunk
-//!    may take the call instead, finishing its prefill in it, or in the calls
+//!    may take the call instead, beside others up to one chunk in all (GitHub
+//!    #772), finishing its prefill in it, or in the calls
 //!    its own publish and capture cuts need, back to back (GitHub #771), and
 //!    the holder resumes at its offset on the next. `RequestState::Prefilling` is
 //!    therefore **durable**: [`Request::prefill_progress`] carries how far a

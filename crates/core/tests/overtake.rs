@@ -23,6 +23,7 @@ use ignis_core::types::{
 };
 use ignis_core::checkpoint::{RetainedStateOperation, ReuseSource};
 use ignis_core::disk::disk_file_bytes;
+use ignis_core::scheduler::{DiskBlob, DiskOp};
 use ignis_core::retained_slot::RetainedSkip;
 use ignis_core::vision::{Grid, MediaItem, Multimodal, TokenSpan};
 use ignis_core::{ConcreteScheduler, DecisionRead, FakeDisk, MockCompute, Scheduler, SchedulerConfig};
@@ -845,39 +846,6 @@ fn a_waiter_whose_claim_brings_a_retained_prefix_back_from_kv_ram_waits_for_the_
 }
 
 #[test]
-fn a_waiter_whose_claim_is_on_kv_disk_waits_for_the_holder() {
-    // KV-RAM holds one blob: the second turn's checkpoint pushes the first's
-    // to the disk.
-    let config = SchedulerConfig {
-        kv_disk_capacity_bytes: 8 * disk_file_bytes(1),
-        kv_disk_restore_floor_tokens: 1024,
-        ..tight(1)
-    };
-    let (mut sched, compute) = quick(config, MockCompute::new().with_disk(FakeDisk::with_room(1 << 30)));
-    for (start, pressure) in [(1, 100_000), (20_000, 300_000)] {
-        sched.submit(turn(tokens(start, 1200), 1150), RequestClass::Interactive).unwrap();
-        advance_until_idle(&mut sched);
-        sched.submit(whole_pool(pressure), RequestClass::Interactive).unwrap();
-        advance_until_idle(&mut sched);
-    }
-    assert!(sched.checkpoint_pool().entries().iter().any(|e| e.tier == ReuseSource::Disk && e.tokens == 1150));
-    let from = compute.prefill_calls().len();
-
-    let holder = sched.submit(input(tokens(200_000, 16), 2), RequestClass::Agent).unwrap();
-    sched.advance();
-    let next = input([tokens(1, 1150), tokens(50_000, 3)].concat(), 2);
-    let waiter = sched.submit(next, RequestClass::Interactive).unwrap();
-    // Its restore does not start beside the holder's prefill either.
-    while sched.prefill_progress(holder).is_some_and(|p| p < 16) {
-        sched.advance();
-        assert!(!sched.disk_busy() && !sched.in_transfer(waiter), "nothing comes off the disk for it yet");
-    }
-    advance_until_idle(&mut sched);
-    assert_eq!(pattern(&compute, holder, from), "HHHHO");
-    assert_eq!(calls_from(&compute, from + 4), vec![vec![(waiter, 1150, 3)]], "its claim, from the disk, left it three tokens");
-}
-
-#[test]
 fn a_waiter_whose_claim_is_on_the_device_overtakes_from_it() {
     let (mut sched, compute) = quick(tight(0), MockCompute::new());
     sched.submit(turn(tokens(1, 40), 32), RequestClass::Interactive).unwrap();
@@ -1565,6 +1533,395 @@ fn an_overtake_of_several_calls_is_one_event_after_its_last_with_their_whole_tim
     assert_eq!(chunk_log(&events, turn).iter().map(|c| c.1).collect::<Vec<_>>(), vec![true; 3], "every call overtook");
 }
 
+// ── KV-disk (GitHub #775) ───────────────────────────────────────────────────
+
+/// A scheduler at `share` over a fake disk of `disk`'s shape, with KV-RAM of
+/// one blob and a disk of eight files, as the KV-disk suite has it.
+fn on_disk(share: f64, disk: FakeDisk) -> (ConcreteScheduler, Arc<MockCompute>) {
+    let config = SchedulerConfig {
+        overtake_share: share,
+        kv_disk_capacity_bytes: 8 * disk_file_bytes(1),
+        kv_disk_restore_floor_tokens: 1024,
+        ..tight(1)
+    };
+    quick(config, MockCompute::new().with_disk(disk))
+}
+
+/// A disk whose every transfer lands `advances` advances after it started.
+fn disk_of(advances: u32) -> FakeDisk {
+    FakeDisk {
+        advances_per_window: advances,
+        ..FakeDisk::with_room(1 << 30)
+    }
+}
+
+/// A conversation's turn of 1,200 tokens whose checkpoint, at 1,150, went to
+/// the disk: KV-RAM holds one blob, and a second conversation's checkpoint
+/// pushes the first's on.
+fn checkpoint_on_disk(sched: &mut ConcreteScheduler) {
+    for (start, pressure) in [(1, 100_000), (20_000, 300_000)] {
+        sched.submit(turn(tokens(start, 1200), 1150), RequestClass::Interactive).unwrap();
+        advance_until_idle(sched);
+        sched.submit(whole_pool(pressure), RequestClass::Interactive).unwrap();
+        advance_until_idle(sched);
+    }
+    assert!(on_the_disk(sched), "the turn's checkpoint is on the disk");
+}
+
+fn on_the_disk(sched: &ConcreteScheduler) -> bool {
+    sched.checkpoint_pool().entries().iter().any(|e| e.tier == ReuseSource::Disk && e.tokens == 1150)
+}
+
+/// Its next turn: the history up to the opener, then three new tokens; 73
+/// pages with the two it generates.
+fn next_turn_on_disk() -> RequestInput {
+    input([tokens(1, 1150), tokens(50_000, 3)].concat(), 2)
+}
+
+#[test]
+fn a_waiter_whose_claim_is_on_kv_disk_restores_while_the_holder_prefills_and_overtakes_once_landed() {
+    let (mut sched, compute) = on_disk(0.5, FakeDisk::with_room(1 << 30));
+    checkpoint_on_disk(&mut sched);
+    let from = compute.prefill_calls().len();
+    let holder = sched.submit(input(tokens(200_000, 16), 2), RequestClass::Agent).unwrap();
+    let mut events = sched.advance();
+    let waiter = sched.submit(next_turn_on_disk(), RequestClass::Interactive).unwrap();
+    let used = sched.kv_used_pages();
+
+    // At the holder's next chunk boundary its restore starts, holding its
+    // whole bound, and the holder's chunk runs beside it.
+    events.extend(sched.advance());
+    assert!(sched.in_transfer(waiter), "its checkpoint is on its way back from the disk");
+    assert_eq!(sched.kv_used_pages(), used + 73, "its room is held while it restores");
+    assert_eq!(calls_from(&compute, from + 1), vec![vec![(holder, 4, 4)]]);
+
+    // Landed, it overtakes at the next one, from the sequence its restore
+    // built.
+    let landed = sched.advance();
+    assert_eq!(reused(&landed, waiter), vec![(ReuseSource::Disk, 1150)]);
+    assert_eq!(calls_from(&compute, from + 2), vec![vec![(waiter, 1150, 3)]]);
+    assert_eq!(claims_of(&compute, waiter), vec![(1150, None)]);
+    events.extend(landed);
+
+    events.extend(advance_until_idle(&mut sched));
+    assert_eq!(
+        calls_from(&compute, from),
+        vec![
+            vec![(holder, 0, 4)],
+            vec![(holder, 4, 4)],
+            vec![(waiter, 1150, 3)],
+            vec![(holder, 8, 4)],
+            vec![(holder, 12, 4)],
+        ]
+    );
+    assert!(chunk_log(&events, waiter).iter().all(|&(_, overtook, _)| overtook));
+    assert_eq!(emitted(&events, waiter).len(), 2);
+    assert_eq!(compute.disk_restores().len(), 1, "one restore");
+}
+
+#[test]
+fn with_the_share_at_0_a_kv_disk_claim_comes_back_only_after_the_holder() {
+    let (mut sched, compute) = on_disk(0.0, FakeDisk::with_room(1 << 30));
+    checkpoint_on_disk(&mut sched);
+    let from = compute.prefill_calls().len();
+    let holder = sched.submit(input(tokens(200_000, 16), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let waiter = sched.submit(next_turn_on_disk(), RequestClass::Interactive).unwrap();
+    while sched.prefill_progress(holder).is_some_and(|p| p < 16) {
+        sched.advance();
+        assert!(!sched.disk_busy() && !sched.in_transfer(waiter), "nothing comes off the disk for it yet");
+    }
+    advance_until_idle(&mut sched);
+    assert_eq!(pattern(&compute, holder, from), "HHHHO");
+    assert_eq!(calls_from(&compute, from + 4), vec![vec![(waiter, 1150, 3)]], "its claim, from the disk, left it three tokens");
+}
+
+#[test]
+fn a_kv_disk_restore_beside_the_holder_leaves_the_room_a_waiter_ranked_above_it_needs() {
+    // A waits for the holder, too long to overtake: its 13 pages and the
+    // claimant's 73 never fit the pool together. Were the claimant's restore
+    // to start beside the holder, landing after it, A could never enter, nor
+    // the claimant behind it.
+    let (mut sched, compute) = on_disk(0.5, disk_of(8));
+    checkpoint_on_disk(&mut sched);
+    let from = compute.prefill_calls().len();
+    let holder = sched.submit(input(tokens(200_000, 16), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let above = sched.submit(input(tokens(300_000, 200), 2), RequestClass::Interactive).unwrap();
+    let waiter = sched.submit(next_turn_on_disk(), RequestClass::Interactive).unwrap();
+    while sched.prefill_progress(holder).is_some_and(|p| p < 16) {
+        sched.advance();
+        assert!(!sched.in_transfer(waiter), "nothing comes off the disk ahead of A");
+    }
+    let mut advances = 0;
+    let mut events = Vec::new();
+    while !sched.is_idle() {
+        events.extend(sched.advance());
+        advances += 1;
+        assert!(advances < 10_000, "the scheduler never went idle");
+    }
+    assert_eq!(pattern(&compute, holder, from)[..4].to_string(), "HHHH");
+    assert_eq!(sched.request_state(above), Some(RequestState::Done));
+    assert_eq!(reused(&events, waiter), vec![(ReuseSource::Disk, 1150)], "it came back from the disk after A");
+}
+
+#[test]
+fn the_share_counts_the_overtaking_call_and_not_the_restore_beside_the_holder() {
+    // At 25 % overtakes may spend a third of the holder's time. The restore
+    // runs over the holder's second to fourth chunks and lands at the fifth
+    // boundary: had its three chunks' time counted, it would be past the
+    // share there. Its overtake spends its one call, 1 ms of the 4/3 ms.
+    let (mut sched, compute) = on_disk(0.25, disk_of(3));
+    checkpoint_on_disk(&mut sched);
+    let from = compute.prefill_calls().len();
+    let holder = sched.submit(input(tokens(200_000, 4 * 10), 2), RequestClass::Agent).unwrap();
+    let mut events = sched.advance();
+    let waiter = sched.submit(next_turn_on_disk(), RequestClass::Interactive).unwrap();
+    events.extend(advance_until_idle(&mut sched));
+
+    assert_eq!(pattern(&compute, holder, from), "HHHHOHHHHHH");
+    assert_eq!(calls_from(&compute, from + 4)[0], vec![(waiter, 1150, 3)]);
+    assert_eq!(overtake_events(&events), vec![(holder, vec![waiter], 1_000, 333)]);
+}
+
+#[test]
+fn a_kv_disk_claimant_whose_holder_finishes_first_enters_as_any_request() {
+    let (mut sched, compute) = on_disk(0.5, disk_of(8));
+    checkpoint_on_disk(&mut sched);
+    let from = compute.prefill_calls().len();
+    let holder = sched.submit(input(tokens(200_000, 16), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let waiter = sched.submit(next_turn_on_disk(), RequestClass::Interactive).unwrap();
+    sched.advance();
+    assert!(sched.in_transfer(waiter), "its restore started beside the holder's prefill");
+
+    let events = advance_until_idle(&mut sched);
+    assert_eq!(pattern(&compute, holder, from), "HHHHO", "the holder's prefill ended before it landed");
+    assert_eq!(calls_from(&compute, from + 4), vec![vec![(waiter, 1150, 3)]]);
+    assert_eq!(reused(&events, waiter), vec![(ReuseSource::Disk, 1150)]);
+    assert_eq!(chunk_log(&events, waiter).iter().map(|c| c.1).collect::<Vec<_>>(), vec![false], "it did not overtake");
+    assert_eq!(compute.disk_restores().len(), 1);
+}
+
+/// The holder's four chunks, each from where the one before stopped.
+fn holder_untouched(holder: RequestId) -> Vec<Vec<(RequestId, u32, usize)>> {
+    (0..4).map(|n| vec![(holder, 4 * n, 4)]).collect()
+}
+
+#[test]
+fn a_kv_disk_restore_that_fails_beside_the_holder_leaves_it_untouched_and_its_request_prefills() {
+    let (mut sched, compute) = on_disk(0.5, FakeDisk::with_room(1 << 30));
+    checkpoint_on_disk(&mut sched);
+    let file = *compute.disk_files().keys().find(|blob| matches!(blob, DiskBlob::Checkpoint(_))).unwrap();
+    compute.corrupt_disk_file(file);
+    let from = compute.prefill_calls().len();
+    let holder = sched.submit(input(tokens(200_000, 16), 2), RequestClass::Agent).unwrap();
+    let mut events = sched.advance();
+    let waiter = sched.submit(next_turn_on_disk(), RequestClass::Interactive).unwrap();
+    events.extend(sched.advance());
+    assert!(sched.in_transfer(waiter));
+    events.extend(advance_until_idle(&mut sched));
+
+    assert!(events.iter().any(|e| matches!(e, SchedEvent::DiskFailure { op: DiskOp::Read })));
+    assert!(!on_the_disk(&sched), "the refused checkpoint is discarded");
+    assert!(reused(&events, waiter).is_empty(), "nothing was restored");
+    let calls = calls_from(&compute, from);
+    assert_eq!(calls[..4], holder_untouched(holder));
+    // Then, as any claimant whose restore failed, it prefills its whole
+    // prompt.
+    assert_eq!(calls[4], vec![(waiter, 0, 4)]);
+    assert!(calls[4..].iter().flatten().all(|job| job.0 == waiter));
+    assert_eq!(calls[4..].iter().flatten().map(|job| job.2).sum::<usize>(), 1153);
+    assert_eq!(sched.request_state(waiter), Some(RequestState::Done));
+}
+
+#[test]
+fn a_kv_disk_claimant_cancelled_mid_restore_leaves_the_holder_untouched() {
+    let (mut sched, compute) = on_disk(0.5, disk_of(8));
+    checkpoint_on_disk(&mut sched);
+    let from = compute.prefill_calls().len();
+    let holder = sched.submit(input(tokens(200_000, 16), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let waiter = sched.submit(next_turn_on_disk(), RequestClass::Interactive).unwrap();
+    let used = sched.kv_used_pages();
+    sched.advance();
+    assert!(sched.in_transfer(waiter));
+
+    assert!(sched.cancel(waiter));
+    sched.advance();
+    assert_eq!(sched.request_state(waiter), Some(RequestState::Done));
+    assert_eq!(compute.disk_transfers(), 0, "its restore is abandoned");
+    assert!(!sched.disk_busy());
+    assert_eq!(sched.kv_used_pages(), used, "its room went back");
+    assert!(on_the_disk(&sched), "the retained file stays");
+    let events = advance_until_idle(&mut sched);
+    assert!(emitted(&events, waiter).is_empty());
+    assert_eq!(calls_from(&compute, from), holder_untouched(holder));
+}
+
+#[test]
+fn a_moved_live_sequence_waiting_to_come_back_keeps_the_disk_channel() {
+    // The Agent's 80 pages left the device for the holder's 2, and wait for
+    // 80 free; the claimant's 73 fit in the 79 there are, and the Agent ranks
+    // below it.
+    let (mut sched, compute) = on_disk(0.5, FakeDisk::with_room(1 << 30));
+    checkpoint_on_disk(&mut sched);
+    let agent = sched.submit(input(tokens(400_000, 4), 1270), RequestClass::Agent).unwrap();
+    while sched.request_state(agent) != Some(RequestState::Running) {
+        sched.advance();
+    }
+    let from = compute.prefill_calls().len();
+    let holder = sched.submit(input(tokens(200_000, 16), 2), RequestClass::Interactive).unwrap();
+    sched.advance();
+    let waiter = sched.submit(next_turn_on_disk(), RequestClass::Interactive).unwrap();
+    let checkpoint_restores =
+        |compute: &MockCompute| compute.disk_restores().iter().filter(|b| matches!(b, DiskBlob::Checkpoint(_))).count();
+    while sched.prefill_progress(holder).is_some_and(|p| p < 16) {
+        sched.advance();
+        assert_eq!(sched.request_state(agent), Some(RequestState::Evicted));
+        assert_eq!(checkpoint_restores(&compute), 0, "no restore starts ahead of the Agent's");
+    }
+    assert_eq!(pattern(&compute, holder, from), "HHHH");
+
+    // Then it enters as it would have, outranking the Agent.
+    let events = advance_until_idle(&mut sched);
+    assert_eq!(reused(&events, waiter), vec![(ReuseSource::Disk, 1150)]);
+    assert_eq!(chunk_log(&events, waiter).iter().map(|c| c.1).collect::<Vec<_>>(), vec![false], "it did not overtake");
+}
+
+#[test]
+fn a_kv_disk_claimant_with_no_room_beside_the_device_s_retained_state_restores_only_after_the_holder() {
+    // Beside the holder's 2 pages and another turn's checkpoint of 16 there
+    // are 63 free of the claimant's 73; giving the checkpoint up would make
+    // room, which a restore beside the holder never does.
+    let (mut sched, compute) = on_disk(0.5, FakeDisk::with_room(1 << 30));
+    checkpoint_on_disk(&mut sched);
+    sched.submit(turn(tokens(500_000, 246), 242), RequestClass::Interactive).unwrap();
+    advance_until_idle(&mut sched);
+    assert_eq!(sched.kv_used_pages(), 16);
+    let from = compute.prefill_calls().len();
+    let holder = sched.submit(input(tokens(200_000, 16), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let waiter = sched.submit(next_turn_on_disk(), RequestClass::Interactive).unwrap();
+    let mut events = Vec::new();
+    while sched.prefill_progress(holder).is_some_and(|p| p < 16) {
+        events.extend(sched.advance());
+        assert!(!sched.in_transfer(waiter), "nothing comes off the disk for it yet");
+    }
+    assert!(!anything_given_up(&events), "{events:?}");
+    assert_eq!(sched.kv_used_pages(), 18, "the checkpoint stayed beside the holder");
+    assert_eq!(sched.prefill_progress(waiter), Some(0), "it claimed nothing");
+
+    let events = advance_until_idle(&mut sched);
+    assert_eq!(pattern(&compute, holder, from), "HHHHO");
+    assert_eq!(reused(&events, waiter), vec![(ReuseSource::Disk, 1150)], "then it came back as before");
+}
+
+#[test]
+fn a_kv_disk_claimant_too_long_for_one_call_restores_only_after_the_holder() {
+    let (mut sched, compute) = on_disk(0.5, FakeDisk::with_room(1 << 30));
+    checkpoint_on_disk(&mut sched);
+    let from = compute.prefill_calls().len();
+    let holder = sched.submit(input(tokens(200_000, 16), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let five_new = input([tokens(1, 1150), tokens(50_000, 5)].concat(), 2);
+    let waiter = sched.submit(five_new, RequestClass::Interactive).unwrap();
+    while sched.prefill_progress(holder).is_some_and(|p| p < 16) {
+        sched.advance();
+        assert!(!sched.in_transfer(waiter), "nothing comes off the disk for it yet");
+    }
+    advance_until_idle(&mut sched);
+    assert_eq!(pattern(&compute, holder, from), "HHHHOO");
+    assert_eq!(calls_from(&compute, from + 4), vec![vec![(waiter, 1150, 4)], vec![(waiter, 1154, 1)]]);
+}
+
+#[test]
+fn a_second_kv_disk_claimant_restores_once_the_first_landed() {
+    // Short turns, the disk's floor below them. KV-RAM holds one checkpoint
+    // and takes no second while the first is on its way to the disk, so the
+    // first and the third conversations' checkpoints, at 30, end there.
+    let config = SchedulerConfig {
+        overtake_share: 0.5,
+        kv_disk_capacity_bytes: 8 * disk_file_bytes(1),
+        kv_disk_restore_floor_tokens: 16,
+        ..tight(1)
+    };
+    let (mut sched, compute) = quick(config, MockCompute::new().with_disk(FakeDisk::with_room(1 << 30)));
+    for (n, start) in [1, 10_000, 20_000, 30_000].into_iter().enumerate() {
+        sched.submit(turn(tokens(start, 40), 30), RequestClass::Interactive).unwrap();
+        advance_until_idle(&mut sched);
+        sched.submit(whole_pool(100_000 + 10_000 * n as u32), RequestClass::Interactive).unwrap();
+        advance_until_idle(&mut sched);
+    }
+    let on_disk = sched.checkpoint_pool().entries().iter().filter(|e| e.tier == ReuseSource::Disk && e.tokens == 30).count();
+    assert_eq!(on_disk, 2);
+    let from = compute.prefill_calls().len();
+    let holder = sched.submit(input(tokens(200_000, 16), 2), RequestClass::Agent).unwrap();
+    let mut events = sched.advance();
+    let next = |start: u32| input([tokens(start, 30), tokens(start + 50_000, 3)].concat(), 2);
+    let first = sched.submit(next(1), RequestClass::Interactive).unwrap();
+    let second = sched.submit(next(20_000), RequestClass::Interactive).unwrap();
+
+    // One restore at a time: the second starts at the boundary where the
+    // first, landed, overtakes, and overtakes in turn once it landed.
+    let mut advances = 0;
+    while !sched.is_idle() {
+        events.extend(sched.advance());
+        assert!(compute.disk_transfers() <= 1, "one transfer at a time");
+        advances += 1;
+        assert!(advances < 10_000);
+    }
+    assert_eq!(pattern(&compute, holder, from), "HHOOHH");
+    assert_eq!(calls_from(&compute, from + 2)[..2], [vec![(first, 30, 3)], vec![(second, 30, 3)]]);
+    assert_eq!(reused(&events, first), vec![(ReuseSource::Disk, 30)]);
+    assert_eq!(reused(&events, second), vec![(ReuseSource::Disk, 30)]);
+    assert_eq!(compute.disk_restores().len(), 2);
+    // Not passed while its state was on the disk: it could not have overtaken.
+    assert_eq!(chunk_log(&events, second).iter().map(|c| (c.1, c.2)).collect::<Vec<_>>(), vec![(true, 0)]);
+}
+
+/// A prefill job as (start, tokens, publishes, captures).
+type CutJob = (u32, usize, bool, bool);
+
+/// The next turn on the disk with four new tokens and its own opener at
+/// 1,153, past the page that ends at 1,152, submitted while a holder
+/// prefills, at `share`: the holder's pattern, the holder's jobs, and the
+/// waiter's jobs.
+fn kv_disk_claimant_with_an_opener(share: f64) -> (String, Vec<(u32, usize)>, Vec<CutJob>) {
+    let (mut sched, compute) = on_disk(share, FakeDisk::with_room(1 << 30));
+    checkpoint_on_disk(&mut sched);
+    let from = compute.prefill_calls().len();
+    let holder = sched.submit(input(tokens(200_000, 16), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let waiter = sched.submit(turn([tokens(1, 1150), tokens(50_000, 4)].concat(), 1153), RequestClass::Interactive).unwrap();
+    advance_until_idle(&mut sched);
+    let jobs = |request: RequestId| compute.prefill_calls()[from..].iter().flatten().filter(|job| job.request == request).cloned().collect::<Vec<_>>();
+    (
+        pattern(&compute, holder, from),
+        jobs(holder).iter().map(|job| (job.start_position, job.tokens.len())).collect(),
+        jobs(waiter)
+            .iter()
+            .map(|job| (job.start_position, job.tokens.len(), job.publish_prefix.is_some(), job.capture_checkpoint.is_some()))
+            .collect(),
+    )
+}
+
+#[test]
+fn a_kv_disk_claimant_overtakes_with_the_calls_and_the_capture_it_would_have_had() {
+    let (waited, _, normal) = kv_disk_claimant_with_an_opener(0.0);
+    assert_eq!(waited, "HHHHOOO");
+    assert_eq!(
+        normal,
+        vec![(1150, 2, true, false), (1152, 1, false, true), (1153, 1, false, false)],
+        "it publishes at its opener's page and captures at its opener"
+    );
+
+    let (overtook, holder, jobs) = kv_disk_claimant_with_an_opener(0.5);
+    assert_eq!(overtook, "HHOOOHH", "back to back once landed");
+    assert_eq!(jobs, normal, "the same calls, earlier");
+    assert_eq!(holder, vec![(0, 4), (4, 4), (8, 4), (12, 4)]);
+}
+
 // ── Several waiters in one overtake (GitHub #772) ───────────────────────────
 
 #[test]
@@ -1773,4 +2130,35 @@ fn the_remainders_stay_in_one_call_when_the_width_narrows_after_the_overtakes_fi
             vec![(holder, 64, 16)],
         ]
     );
+}
+
+#[test]
+fn a_kv_disk_claimant_whose_state_landed_overtakes_beside_another_waiter() {
+    // Its restore holds its 73 pages of the 81 from the start: once landed,
+    // the room already charged is not asked for again, and a 1-token prompt
+    // that arrived meanwhile joins it in one call, ranked first.
+    let (mut sched, compute) = on_disk(0.5, FakeDisk::with_room(1 << 30));
+    checkpoint_on_disk(&mut sched);
+    let from = compute.prefill_calls().len();
+    let holder = sched.submit(input(tokens(200_000, 16), 2), RequestClass::Agent).unwrap();
+    let mut events = sched.advance();
+    let waiter = sched.submit(next_turn_on_disk(), RequestClass::Interactive).unwrap();
+    events.extend(sched.advance());
+    assert!(sched.in_transfer(waiter), "its checkpoint is on its way back from the disk");
+    let short = sched.submit(input(tokens(60_000, 1), 2), RequestClass::Interactive).unwrap();
+    events.extend(advance_until_idle(&mut sched));
+
+    assert_eq!(
+        calls_from(&compute, from),
+        vec![
+            vec![(holder, 0, 4)],
+            vec![(holder, 4, 4)],
+            vec![(short, 0, 1), (waiter, 1150, 3)],
+            vec![(holder, 8, 4)],
+            vec![(holder, 12, 4)],
+        ]
+    );
+    assert_eq!(reused(&events, waiter), vec![(ReuseSource::Disk, 1150)]);
+    assert_eq!(overtake_events(&events).into_iter().map(|e| e.1).collect::<Vec<_>>(), vec![vec![short, waiter]]);
+    assert_eq!([waiter, short].map(|r| emitted(&events, r).len()), [2, 2]);
 }
