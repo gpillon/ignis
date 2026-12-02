@@ -208,8 +208,11 @@ impl ConcreteScheduler {
             return None;
         }
         let claim = self.overtake_claim(i);
-        // A claim in KV-RAM waits as today: its copy back is #773's.
-        if claim.source == Some(ReuseSource::KvRam) {
+        // A KV-RAM prompt checkpoint overtakes, its copy back inside the
+        // overtaking call (GitHub #773). A retained prefix that comes back
+        // from KV-RAM waits as today: its copy runs in the claim, outside the
+        // call and the share, and it may give retained state up for its room.
+        if claim.returns {
             return None;
         }
         // A claim on KV-disk, landed or not, waits as today: its restore is
@@ -250,6 +253,7 @@ impl ConcreteScheduler {
                 source: Some(ReuseSource::Disk),
                 tokens: r.prefill_progress,
                 shared_pages: 0,
+                returns: false,
             };
         }
         // A claim held: the prefill starts at it, and the reservation already
@@ -264,6 +268,7 @@ impl ConcreteScheduler {
                 source: Some(source),
                 tokens: r.prefill_progress,
                 shared_pages: 0,
+                returns: false,
             };
         }
         let choice = self.choose_claim(i);

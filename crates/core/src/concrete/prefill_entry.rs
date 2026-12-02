@@ -53,6 +53,11 @@ pub(super) struct PredictedClaim {
     /// The pages it shares on the device, which the request's own
     /// reservation sheds when it claims them.
     pub(super) shared_pages: u32,
+    /// Whether a retained prefix only KV-RAM holds comes back to the device
+    /// first (GitHub #190, #773): its copy runs in the claim, before any
+    /// prefill call, and retained state is given up where the block needs
+    /// the room.
+    pub(super) returns: bool,
 }
 
 /// The reuse a waiting request's claim selection chose, read without taking
@@ -90,6 +95,7 @@ impl ClaimChoice {
                 source: Some(ReuseSource::KvRam),
                 tokens: length,
                 shared_pages: 0,
+                returns: true,
             };
         }
         let floor = self.retained.as_ref().map_or(0, |m| m.tokens);
@@ -98,6 +104,7 @@ impl ClaimChoice {
                 source: Some(ReuseSource::Device),
                 tokens,
                 shared_pages: pages,
+                returns: false,
             };
         }
         match &self.retained {
@@ -105,11 +112,13 @@ impl ClaimChoice {
                 source: Some(m.source),
                 tokens: m.tokens,
                 shared_pages: if m.source == ReuseSource::Device { m.pages } else { 0 },
+                returns: false,
             },
             None => PredictedClaim {
                 source: None,
                 tokens: 0,
                 shared_pages: 0,
+                returns: false,
             },
         }
     }
