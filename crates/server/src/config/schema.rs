@@ -398,7 +398,7 @@ config_group! {
         overtake_share: Percent = 0, between(0, 99), ALL, [Visible, Patchable, ReloadRequired, Scoped];
         /// How many overtakes may pass a waiting request that could have
         /// overtaken too and arrived before them; then it goes first.
-        overtake_max_passes: Passes = 2, at_least(1), ALL, [Visible, Patchable, ReloadRequired, Scoped];
+        overtake_max_passes: Passes = ignis_core::concrete::DEFAULT_OVERTAKE_MAX_PASSES, at_least(1), ALL, [Visible, Patchable, ReloadRequired, Scoped];
         /// Whether a request that says nothing thinks.
         enable_thinking: Bool = true, NO_RULE, ALL, [Visible, Patchable];
         /// The reasoning_effort of a request that names none. Unset, the

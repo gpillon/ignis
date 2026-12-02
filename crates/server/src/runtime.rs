@@ -184,7 +184,7 @@ impl Default for EngineShape {
             prefill_chunk_solo: crate::config::SoloWidth::Auto,
             decode_share_percent: None,
             overtake_share_percent: 0,
-            overtake_max_passes: 2,
+            overtake_max_passes: ignis_core::concrete::DEFAULT_OVERTAKE_MAX_PASSES,
             max_context: ignis_runtime::DEFAULT_MAX_CONTEXT,
             default_max_tokens: crate::config::DEFAULT_MAX_TOKENS,
             kv_format: ignis_core::KvFormat::default(),

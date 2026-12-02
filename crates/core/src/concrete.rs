@@ -369,6 +369,11 @@ pub const DEFAULT_SERVING_CHUNK_TOKENS: u32 = 1024;
 /// with [`FinishReason::Error`].
 pub const MAX_PREFILL_ATTEMPTS: u32 = 3;
 
+/// How many overtakes may pass a waiting request by default before it goes
+/// first in the next one (spec #767, GitHub #769): the scheduler's default
+/// and the server's `model.overtake_max_passes`.
+pub const DEFAULT_OVERTAKE_MAX_PASSES: u32 = 2;
+
 /// What a prefill job claimed, as the line a failed request leaves names it
 /// (GitHub #598): a shared prefix, a prompt checkpoint and where it lives, or
 /// nothing.
@@ -589,7 +594,7 @@ impl Default for SchedulerConfig {
             solo_chunk_tokens: None,
             decode_share: 0.0,
             overtake_share: 0.0,
-            overtake_max_passes: 2,
+            overtake_max_passes: DEFAULT_OVERTAKE_MAX_PASSES,
             // GitHub #186: on by default (ADR 0029), with a slot per lane -- a
             // fixed test default, not the server's (`--reuse-retained-device` and
             // `--reuse-retained-host`, GitHub #281). A test that wants exhaustion
