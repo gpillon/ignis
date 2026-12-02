@@ -1062,6 +1062,33 @@ pub enum SchedEvent {
         /// solo width is its prefill chunk. A prompt's last chunk, shorter
         /// than either width, still says which one it was cut at.
         solo: bool,
+        /// Time from the request's submission to this, its first prefill
+        /// call, in microseconds (GitHub #770); `None` on every later chunk.
+        /// Every request reports it, a server with the overtake share at 0
+        /// included.
+        queued_micros: Option<u64>,
+        /// Whether this chunk ran as an overtake's call (GitHub #770): the
+        /// request passed the prefill lane's holder.
+        overtook: bool,
+        /// How many overtakes passed the request while it waited and could
+        /// have overtaken too (GitHub #770), as of this chunk.
+        passed: u32,
+    },
+    /// An overtake ended (spec #767, GitHub #770): its members finished
+    /// their prefill, passing `holder`, the prompt holding the prefill lane.
+    /// One per overtake, however many calls it took: `call_micros` is the
+    /// wall time of all of them.
+    Overtake {
+        holder: RequestId,
+        members: Vec<RequestId>,
+        /// Wall time of the overtake's calls, in microseconds.
+        call_micros: u64,
+        /// The overtake share's balance against the holder after it, in
+        /// microseconds: what the share still allows (the holder's own
+        /// prefill time times `share / (1 - share)`) less what overtakes
+        /// spent. Negative while an overrun is paid back by the holder's
+        /// next chunks.
+        balance_micros: i64,
     },
 }
 

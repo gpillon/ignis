@@ -836,7 +836,8 @@ fn event_request(event: &SchedEvent) -> Option<RequestId> {
         SchedEvent::Protected { .. }
         | SchedEvent::RetainedState { .. }
         | SchedEvent::RetainedSlots { .. }
-        | SchedEvent::DiskFailure { .. } => None,
+        | SchedEvent::DiskFailure { .. }
+        | SchedEvent::Overtake { .. } => None,
     }
 }
 
@@ -933,11 +934,20 @@ async fn telemetry_task(
                 SchedEvent::Miss { request, repair_micros } => telemetry.on_miss(request, repair_micros),
                 SchedEvent::PrefillChunk {
                     request,
+                    chunk_tokens: _,
                     prefilled_tokens,
                     encode_micros,
                     solo,
-                    ..
-                } => telemetry.on_prefill_chunk(request, prefilled_tokens, encode_micros, solo),
+                    queued_micros,
+                    overtook,
+                    passed,
+                } => {
+                    telemetry.on_prefill_chunk(request, prefilled_tokens, encode_micros, solo);
+                    telemetry.on_prefill_overtake(request, queued_micros, overtook, passed);
+                }
+                SchedEvent::Overtake { holder, members, call_micros, balance_micros } => {
+                    telemetry.on_overtake(holder, &members, call_micros, balance_micros)
+                }
                 SchedEvent::PrefixReused {
                     request,
                     tokens,
