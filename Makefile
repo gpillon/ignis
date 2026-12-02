@@ -752,6 +752,22 @@ bench-round-arms: ## The 27B's rounds served, ROUND_ARMS_BASELINE's ignis-server
 	$(CARGO) build -p ignis-bench $(CARGO_TARGET) --profile $(PROFILE)
 	@$(GPU_RUN)
 
+# GitHub #776: the overtake share's acceptance scenario (ignis-bench overtake)
+# against the server make start is running at BIND. That server holds the GPU
+# lock (make start takes it, make stop frees it), so the bench, a client, does
+# not take it again -- gpu-run would wait out GPU_LOCK_WAIT on the server's own
+# lock -- and the lock's holder is printed first. The card profile is the
+# server's own (make start ARGS='--profile rtx-16gb'); PROFILE stays the cargo
+# profile. OVERTAKE_SHARE is the second run's share (empty: the one the server
+# runs with); OVERTAKE_ARGS passes the rest (--long-tokens, --margin, --out).
+OVERTAKE_SHARE ?=
+OVERTAKE_ARGS ?=
+.PHONY: bench-overtake
+bench-overtake: ## The overtake share's scenario against the running server (BIND), share 0 then the configured share (#776)
+	@$(GPU_STATUS)
+	$(CARGO) build -p ignis-bench $(CARGO_TARGET) --profile $(PROFILE)
+	'$(BIN_DIR)/ignis-bench$(EXE)' overtake --endpoint '$(SERVER_URL)' $(if $(OVERTAKE_SHARE),--share $(OVERTAKE_SHARE)) $(OVERTAKE_ARGS)
+
 # ---------------------------------------------------------------------------
 ##@ Clean
 # ---------------------------------------------------------------------------

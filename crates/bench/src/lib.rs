@@ -133,6 +133,7 @@ pub mod g5_gate;
 pub mod gate;
 pub mod metrics;
 pub mod oracle;
+pub mod overtake;
 pub mod record;
 pub mod report;
 pub mod round_arms;

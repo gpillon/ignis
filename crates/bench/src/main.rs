@@ -98,6 +98,17 @@
 //!       server's `server.metrics_bind` (`/v1/config`; 9464 when it does not
 //!       say); `off` skips it. A piece that cannot be read is `null` with a
 //!       line in `notes`. The record carries no credentials and no paths.
+//!   `overtake --endpoint <url> [--share <1..99>] [--long-tokens 120000]
+//!             [--entry-gap 3] [--margin 10] [--improve 5] [--reload-timeout 900]
+//!             [--image <picture.png>] [--out <overtake.json>]`
+//!       The overtake share's acceptance scenario (GitHub #776, spec #767)
+//!       against a running server: a ~120K-token prompt with an image enters
+//!       first, then a short conversation makes one tool call the harness plays
+//!       itself, beside two neighbours; played at share 0 and at the configured
+//!       share (`--share` names another), switched through `/v1/config` with a
+//!       reload. Prints each run's times and flags a long prompt slowed beyond
+//!       what the share allows and a short conversation that did not improve.
+//!       Exit 2 flagged, 1 void. An error detector, not a gate.
 //!   `record  --listen <proxy> --target <engine-url> --out <load>-trace.jsonl
 //!             [--class <policy>]`
 //!       The capture proxy (spec 03): accepts OpenAI chat-completions from a
@@ -222,6 +233,7 @@ fn main() -> ExitCode {
         Some("ttft-pool") => cmd_ttft_pool(&args[1..]),
         Some("small-card") => cmd_small_card(&args[1..]),
         Some("round-arms") => cmd_round_arms(&args[1..]),
+        Some("overtake") => cmd_overtake(&args[1..]),
         Some("g2") => cmd_g2(&args[1..]),
         Some("g3") => cmd_g3(&args[1..]),
         Some("g3-gate") => cmd_g3_gate(&args[1..]),
@@ -265,6 +277,8 @@ fn usage() -> String {
                          --batch drafts15|drafts7|plain [--legs B,N1,N0,N0,N1,B] [--reps 2] [--cells a,b]
                          [--out <dir>] [--prompts <prompts.json>] [--port 18778] [--metrics-port 19778]
                          [--ready-timeout 900] [--stall 300]
+  ignis-bench overtake --endpoint <url> [--share <1..99>] [--long-tokens 120000] [--entry-gap 3] [--margin 10]
+                       [--improve 5] [--reload-timeout 900] [--image <picture.png>] [--out <overtake.json>]
   ignis-bench g2 --ours <ignis-record.json> --ref <reference-record.json> [--note <text>] [--out <verdict.json>]
   ignis-bench g3 --endpoint <url> --artifact <artifact.ninfer> [--label ignis] [--profile <text>]
                  [--session <id>] [--corpus <bank.ids>] [--out <record.json>]
@@ -1083,6 +1097,76 @@ fn cmd_round_arms(args: &[String]) -> ExitCode {
         }
         Err(e) => {
             eprintln!("error: the batch is void: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The `overtake` flags as options: `--endpoint` and nothing else is required.
+fn overtake_options(args: &[String]) -> Result<ignis_bench::overtake::Options, String> {
+    use ignis_bench::overtake::Options;
+    let mut o = Options::new(require(args, "endpoint")?);
+    let number = |key: &str| -> Result<Option<f64>, String> {
+        match opt(args, key) {
+            None => Ok(None),
+            Some(v) => v.parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0).map(Some).ok_or_else(|| format!("--{key} {v}: not a number of zero or more")),
+        }
+    };
+    if let Some(v) = opt(args, "share") {
+        o.share = Some(v.parse::<u8>().ok().filter(|s| (1..=99).contains(s)).ok_or_else(|| format!("--share {v}: a percent from 1 to 99"))?);
+    }
+    if let Some(v) = opt(args, "long-tokens") {
+        o.long_tokens = v.parse::<usize>().ok().filter(|&n| n > 0).ok_or_else(|| format!("--long-tokens {v}: not a positive whole number"))?;
+    }
+    if let Some(s) = number("entry-gap")? {
+        o.entry_gap = std::time::Duration::from_secs_f64(s);
+    }
+    if let Some(s) = number("reload-timeout")? {
+        o.reload_timeout = std::time::Duration::from_secs_f64(s);
+    }
+    if let Some(p) = number("margin")? {
+        o.margin_pct = p;
+    }
+    if let Some(p) = number("improve")? {
+        o.improve_pct = p;
+    }
+    if let Some(path) = opt(args, "image") {
+        o.image = Some(std::fs::read(&path).map_err(|e| format!("--image {path}: {e}"))?);
+    }
+    Ok(o)
+}
+
+/// `overtake` (GitHub #776): the scripted acceptance scenario of the overtake
+/// share against a running server, its table on stdout, exit 2 when a flag
+/// is raised and 1 when the scenario is void.
+fn cmd_overtake(args: &[String]) -> ExitCode {
+    use ignis_bench::overtake;
+    let opts = match overtake_options(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error: {e}");
+            print_usage();
+            return ExitCode::FAILURE;
+        }
+    };
+    let template = small_card::ServerTemplate::new(&opts.endpoint);
+    let session = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    match overtake::run(&opts, &template, session) {
+        Ok(report) => {
+            print!("{}", overtake::render(&report));
+            if let Some(path) = opt(args, "out") {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(json) => match std::fs::write(&path, json + "\n") {
+                        Ok(()) => eprintln!("wrote {path}"),
+                        Err(e) => eprintln!("error: {path}: {e}"),
+                    },
+                    Err(e) => eprintln!("error: {e}"),
+                }
+            }
+            ExitCode::from(report.exit_code())
+        }
+        Err(e) => {
+            eprintln!("error: the scenario is void: {e}");
             ExitCode::FAILURE
         }
     }
@@ -2149,7 +2233,7 @@ mod tests {
     fn the_usage_text_names_every_subcommand_before_its_flags() {
         let text = usage();
         for name in [
-            "replay", "canary", "report", "gate", "record", "oracle", "ttft", "ttft-pool", "small-card", "round-arms", "g2", "g3",
+            "replay", "canary", "report", "gate", "record", "oracle", "ttft", "ttft-pool", "small-card", "round-arms", "overtake", "g2", "g3",
             "g3-gate", "g4", "g4-gate", "g5", "g5-gate", "g5-equivalence",
         ] {
             assert!(text.contains(&format!("\n  ignis-bench {name} ")), "no usage line for {name}");
@@ -2159,6 +2243,22 @@ mod tests {
             assert!(!name.contains("--"), "a subcommand run into its flags: {line}");
         }
         assert!(text.contains("\n  ignis-bench g2 --ours <ignis-record.json> --ref "), "{text}");
+    }
+
+    #[test]
+    fn the_overtake_flags_become_its_options() {
+        let o = overtake_options(&argv(&["--endpoint", "http://h:1", "--share", "20", "--long-tokens", "5000", "--entry-gap", "0.5", "--margin", "15"])).unwrap();
+        assert_eq!((o.endpoint.as_str(), o.share, o.long_tokens), ("http://h:1", Some(20), 5000));
+        assert_eq!(o.entry_gap, std::time::Duration::from_millis(500));
+        assert_eq!(o.margin_pct, 15.0);
+        let defaults = overtake_options(&argv(&["--endpoint", "http://h:1"])).unwrap();
+        assert_eq!((defaults.share, defaults.long_tokens), (None, 120_000));
+        for bad in [&["--share", "0"][..], &["--share", "100"], &["--long-tokens", "0"], &["--margin", "-1"]] {
+            let mut args = vec!["--endpoint", "http://h:1"];
+            args.extend_from_slice(bad);
+            assert!(overtake_options(&argv(&args)).is_err(), "{bad:?}");
+        }
+        assert!(overtake_options(&argv(&[])).is_err());
     }
 
     #[test]
