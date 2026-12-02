@@ -73,22 +73,18 @@ request, where it means `Agent`.
 The single global prefill slot: exactly one request at a time holds
 device-resident **prefill progress** across calls and consumes chunks, and
 every other prefill queues behind it; only an **overtake** passes it, at a
-chunk boundary, within one chunk, in calls that run back to back. It is a
-slot, not a promise about decode:
+chunk boundary. It is a slot, not a promise about decode:
 whether decoding continues while it runs is decided by **prefill/decode
 interleaving**, not by this term (ADR 0018).
 
 **Overtake**:
-At a chunk boundary of the **prefill lane**'s holder, a waiting request whose
-uncached tail, after its normal claim selection, fits one chunk at that
-boundary's width runs its whole remaining prefill in the next prefill call
-instead of the holder's next chunk, beside other such waiters up to one chunk
-in all, then decodes on a lane; the holder keeps its state on the device and
-resumes at its exact offset. An overtaker publishes and captures as any
-request does, and the cuts those points need split its prefill into calls
-that run back to back, every member's together, before the holder's next
-chunk; the overtake ends when its members have finished their prefill. Who
-may, in which order and how often a waiter is passed:
+At a chunk boundary of the **prefill lane**'s holder, waiting requests whose
+uncached tail fits one chunk run their whole remaining prefill in the next
+prefill call instead of the holder's next chunk, then decode on a lane; the
+holder keeps its state on the device and resumes at its exact offset. Who may,
+together with whom, in which order and how often a waiter is passed: the
+configuration guide's
+[overtakes](docs/user/configuration/context-and-speculation.md#overtakes) and
 `crates/core/src/concrete/overtake.rs` (ADR 0018).
 _Avoid_: borrow (temporal credit's word in admission), queue pass, preemption.
 

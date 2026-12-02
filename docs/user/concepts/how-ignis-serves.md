@@ -114,11 +114,7 @@ recurrent state and to draw the first token. Two rules shape it:
 - **One prompt prefills at a time.** There is a single prefill lane; other
   prompts wait their turn behind it. From 0.11.3, with
   `--model-overtake-share` above 0, a short prompt may **overtake** the one
-  prefilling at a chunk boundary: its whole prompt runs in the next call,
-  beside the other short prompts waiting with it up to one chunk in all, or in
-  calls back to back where it leaves its prompt checkpoint as any prompt does,
-  it then decodes, and the long prompt resumes where it stopped, its first token later
-  by at most the share's part of its prefill time
+  prefilling at a chunk boundary, which then resumes where it stopped
   ([overtakes](../configuration/context-and-speculation.md#overtakes)).
 - **A prompt is prefilled in chunks, and decode takes turns with it.** The
   scheduler hands the leaf one chunk (`--model-prefill-chunk`, 1,024 tokens by
