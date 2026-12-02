@@ -163,26 +163,16 @@ impl ConcreteScheduler {
         // the claimant was never actually going to reserve.
         for &i in &chosen {
             // A request that already holds a claim (from a prior
-            // advance, whose prefill failed and is retried) keeps
-            // it: re-claiming would double-count the entry's
-            // refcount and the `sibling_prefix_reused_tok` counter,
-            // and pin the entry forever (the release happens once,
-            // at completion).
-            // GitHub #190: a KV-RAM claimant holds no prefix, so the
-            // checkpoint claim is what says it already chose.
-            // Spec vram-budget/03: and one whose state came back from
-            // the disk already stands on its own sequence.
-            if self.requests[i].prefix_entry.is_some()
-                || self.requests[i].checkpoint_publisher.is_some()
-                || self.requests[i].resident
-            {
+            // advance, whose prefill failed and is retried, or from a
+            // batch that cut or refused it) keeps it.
+            if self.requests[i].holds_claim() {
                 continue;
             }
             let choice = self.choose_claim(i);
             self.take_claim(i, choice, events);
         }
 
-        // A fresh batch (no active carry-over) may still pack
+        // The set (a fresh batch, or an overtake's members) may pack
         // several requests into this one call, but only while each
         // finishes within its own single chunk (P3-01: nothing
         // beyond this call may leave more than one request
@@ -218,7 +208,8 @@ impl ConcreteScheduler {
         //
         // `Self::materialize` runs *inside* this loop, immediately
         // once a candidate is confirmed to fit or room was made for
-        // it — not deferred to the per-job success loop below. Two
+        // it — not deferred to the per-job success loop of the call
+        // (`advance`, once the call lands). Two
         // fresh candidates batched together both read
         // `fits_for_materialization` against the *same* counters if
         // neither has actually charged yet; charging eagerly here is

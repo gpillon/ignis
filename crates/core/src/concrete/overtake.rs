@@ -145,7 +145,7 @@ struct Waiter {
     capped: bool,
     /// Whether its claim is on KV-disk and not back on the device yet
     /// (GitHub #775): it restores before it may overtake.
-    restores: bool,
+    on_disk: bool,
 }
 
 /// The overtake order: a waiter at the pass cap first, by arrival; then
@@ -216,19 +216,11 @@ impl ConcreteScheduler {
             return None;
         }
         let allows = self.overtakes.ledger.is_some_and(|ledger| ledger.allows(share));
-        // GitHub #775: a claim on KV-disk starts coming back whatever the
-        // share's account, its restore taking none of the holder's time, only
-        // while the disk channel is idle: no restore and no write, not even
-        // one for retained state, under way.
-        let restores = self.disk.is_some() && !self.disk_busy();
-        if !allows && !restores {
+        if !allows && !self.a_restore_may_start_beside_the_holder() {
             return None;
         }
         let mut eligible = self.overtake_waiters(width);
-        if restores
-            && let Some(waiter) = eligible.iter().find(|w| w.restores && self.fits_beside_those_above(w.index))
-        {
-            self.restore_beside_the_holder(waiter.index, events);
+        if self.restore_beside_the_holder(&eligible, events) {
             // Its room is charged now: who else fits is read again.
             eligible = self.overtake_waiters(width);
         }
@@ -236,7 +228,7 @@ impl ConcreteScheduler {
             return None;
         }
         // Only a waiter whose state is on the device overtakes.
-        eligible.retain(|w| !w.restores);
+        eligible.retain(|w| !w.on_disk);
         let chosen = self.overtake_members(&eligible, width, self.lanes_for_newcomers());
         if chosen.is_empty() {
             return None;
@@ -298,20 +290,21 @@ impl ConcreteScheduler {
         let (mut tokens, mut pages, mut sequences, mut lanes) = (0, 0, 0, lanes);
         let mut members = Vec::new();
         for waiter in eligible {
-            // GitHub #775: a restore from KV-disk that landed holds its room
-            // already.
-            let new = u32::from(!self.requests[waiter.index].resident);
+            // The room a new sequence takes: none for one whose restore from
+            // KV-disk landed, which holds its room already (GitHub #775).
+            let (new_pages, new_sequences) =
+                if self.requests[waiter.index].resident { (0, 0) } else { (waiter.pages, 1) };
             let lane = usize::from(waiter.decodes);
             if members.len() == self.config.max_prefill_batch
                 || tokens + waiter.tail > width
-                || !self.sequences_fit(pages + new * waiter.pages, sequences + new)
+                || !self.sequences_fit(pages + new_pages, sequences + new_sequences)
                 || lanes < lane
             {
                 break;
             }
             tokens += waiter.tail;
-            pages += new * waiter.pages;
-            sequences += new;
+            pages += new_pages;
+            sequences += new_sequences;
             lanes -= lane;
             members.push(waiter.index);
         }
@@ -399,7 +392,7 @@ impl ConcreteScheduler {
         // one not back yet restores beside the holder's prefill, under the
         // tests below; one whose restore landed stands on its own sequence,
         // its room held since the restore started.
-        let restores = claim.source == Some(ReuseSource::Disk) && !r.resident;
+        let on_disk = claim.source == Some(ReuseSource::Disk) && !r.resident;
         // Its whole uncached tail in this one call, by the chunk's own cut: a
         // chunk carries one media item, so a tail with two does not fit.
         let tail = r.input.tokens.len() as u32 - claim.tokens;
@@ -429,7 +422,7 @@ impl ConcreteScheduler {
             pages,
             decodes: !r.input.ends_at_prefill(),
             capped: r.queue.passed >= self.config.overtake_max_passes,
-            restores,
+            on_disk,
         })
     }
 
@@ -457,18 +450,37 @@ impl ConcreteScheduler {
             && self.kv_used_pages + above.pages + r.resources.kv_pages <= self.capacity.kv_pages
     }
 
-    /// Start waiting request `i`'s restore from KV-disk while the holder
-    /// prefills (GitHub #775): the claim its selection takes, unless it holds
+    /// Whether a claim on KV-disk may start coming back beside the holder at
+    /// this boundary (GitHub #775), whatever the share's account, its restore
+    /// taking none of the holder's time: only while the disk channel is idle,
+    /// no restore and no write, not even one for retained state, under way.
+    fn a_restore_may_start_beside_the_holder(&self) -> bool {
+        self.disk.is_some() && !self.disk_busy()
+    }
+
+    /// Start the restore from KV-disk of the first of `eligible`, in the
+    /// overtake order, whose claim is on the disk and that fits beside those
+    /// ranked above it, while the holder prefills (GitHub #775), if a
+    /// restore may start: the claim its selection takes, unless it holds
     /// one, then the restore into its own sequence, charged now as a restore
     /// is. It overtakes once its state landed, or enters as any request when
     /// the holder finished first. A file that fails its check is discarded
-    /// and its request prefills, as any failed restore's.
-    fn restore_beside_the_holder(&mut self, i: usize, events: &mut Vec<SchedEvent>) {
-        if self.requests[i].disk_claim.is_none() {
+    /// and its request prefills, as any failed restore's. Whether one
+    /// started.
+    fn restore_beside_the_holder(&mut self, eligible: &[Waiter], events: &mut Vec<SchedEvent>) -> bool {
+        if !self.a_restore_may_start_beside_the_holder() {
+            return false;
+        }
+        let Some(i) = eligible.iter().find(|w| w.on_disk && self.fits_beside_those_above(w.index)).map(|w| w.index)
+        else {
+            return false;
+        };
+        if !self.requests[i].holds_claim() {
             let choice = self.choose_claim(i);
             self.take_claim(i, choice, events);
         }
         self.restore_checkpoint_from_disk(i, events);
+        true
     }
 
     /// The claim waiting request `i` stands on (GitHub #769): the one it
@@ -476,22 +488,16 @@ impl ConcreteScheduler {
     /// or the one its claim selection would take.
     fn overtake_claim(&mut self, i: usize) -> PredictedClaim {
         let r = &self.requests[i];
-        // A KV-disk claim whose state has landed: its own sequence already.
-        if r.resident {
-            return PredictedClaim {
-                source: Some(ReuseSource::Disk),
-                tokens: r.prefill_progress,
-                shared_pages: 0,
-                returns: false,
-            };
-        }
         // A claim held: the prefill starts at it, and the reservation already
-        // shed what it shares.
-        if r.prefix_entry.is_some() || r.checkpoint_publisher.is_some() || r.kv_ram_claim.is_some() || r.disk_claim.is_some() {
-            let source = match (r.kv_ram_claim, r.disk_claim) {
-                (Some(_), _) => ReuseSource::KvRam,
-                (_, Some(_)) => ReuseSource::Disk,
-                _ => ReuseSource::Device,
+        // shed what it shares. A KV-disk claim whose state has landed stands
+        // on its own sequence already.
+        if r.holds_claim() {
+            let source = if r.resident || r.disk_claim.is_some() {
+                ReuseSource::Disk
+            } else if r.kv_ram_claim.is_some() {
+                ReuseSource::KvRam
+            } else {
+                ReuseSource::Device
             };
             return PredictedClaim {
                 source: Some(source),

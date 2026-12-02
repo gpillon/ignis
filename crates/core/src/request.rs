@@ -723,6 +723,19 @@ impl Request {
         self.state == RequestState::Prefilling && !self.prefill_complete() && !self.moving
     }
 
+    /// Whether this request already holds the claim it resumes from: a
+    /// shared prefix, a retained checkpoint in any tier, or the sequence a
+    /// restore from the disk built (spec vram-budget/03). Its prefill starts
+    /// there, and it never claims again: a second claim would count the
+    /// entry's holds twice and pin it for good, as its release happens once.
+    pub fn holds_claim(&self) -> bool {
+        self.prefix_entry.is_some()
+            || self.checkpoint_publisher.is_some()
+            || self.kv_ram_claim.is_some()
+            || self.disk_claim.is_some()
+            || self.resident
+    }
+
     /// Whether this request's lane waits on every prefill chunk (GitHub
     /// #489): from the end of its prefill until it ends, decoding on a lane
     /// or waiting to be dealt one. A suspended request is not; restored onto
