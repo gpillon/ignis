@@ -332,25 +332,39 @@ make bench-overtake OVERTAKE_SHARE=20   # share 0, then 20
   sends its first turn with a `read_file` tool; when the model calls it the
   harness plays the tool itself, returning one fixed file, and sends the turn
   after it. Two neighbour requests of fixed work (a 128-token count) follow
-  200 ms behind the first turn and wait in the queue. Greedy, thinking off.
+  200 ms behind the first turn and wait in the queue: neighbour 1 too big to
+  overtake, a prompt of its own per run 512 tokens past the widest chunk
+  `GET /v1/config` names (`model.prefill_chunk`, and `model.prefill_chunk_solo`
+  when it is a number), and neighbour 2 short. An `auto` solo width is resolved
+  at load and not reported: it may be wider than neighbour 1, which the table
+  then says. Greedy, thinking off.
 - **The two runs.** Share 0, then the configured share (`OVERTAKE_SHARE` or
   `--share` names another; a server whose share is 0 needs one). Each is
   switched by `PATCH /v1/config` (`model.overtake_share`) and the reload it
   begins is waited out (`--reload-timeout`, 900 s); the share is then read back
   from `GET /v1/config`, and one the server does not report back voids the
   scenario, so a run states the share it measured. The patch is written to the
-  config file the server runs with, if it has one: a `--share` that differs from
-  the configured one is put back at the end.
+  config file the server runs with, if it has one, so the key is put back as
+  that file held it once a patch went out, whatever ended the scenario: its
+  value when `/v1/config/origins` says the file (or an earlier patch) set the
+  shared key, removed with a `null` patch when it did not, so neither the run at
+  0 nor the one at the share leaves a key behind. A `--share` run on a server
+  whose file had no key ends with none.
 - **What it prints.** For each run, all timed by the harness (the request log's
   queue fields are not read): the short conversation's full reply, its first
   turn to the tool call included in it; the neighbours' end-to-end times; the
   long prompt's prefill, its time to first token, and its total. The change from
-  share 0 to the share, the shares measured, the card profile the server runs
-  under (read from `/v1/config/origins`), and `--out <overtake.json>` writes the
-  record.
-- **The flags.** A long prompt slowed beyond what the share allows: overtakes
-  take at most `s` of its prefill time, so its prefill may be `1 / (1 - s)` times
-  its prefill at 0, plus `--margin` percent (10). A short conversation that did
+  share 0 to the share, the shares measured, the allowance and the decode share
+  it used, neighbour 1's length, the card profile the server runs under (read
+  from `/v1/config/origins`), and `--out <overtake.json>` writes the record.
+- **The flags.** A long prompt slowed beyond what the shares allow: overtakes
+  take at most `s` of its prefill time, and each overtaking call waits out the
+  decode share `d` while lanes decode, so its prefill may be
+  `1 / (1 - s) × 1 / (1 - d)` times its prefill at 0, plus `--margin` percent
+  (10). `d` is `model.decode_share` from `GET /v1/config`, the family's own 25
+  when unset. When the solo width is `auto` or other than the prefill chunk, the
+  long prompt's chunks change width as lanes start and stop decoding; the
+  allowance holds no term for that, and the table says so. A short conversation that did
   not improve: its full reply at the share must be `--improve` percent shorter
   than at 0 (5). A failed request, a conversation that made no tool call, a long
   prompt that was not cold, or a share not taken is a void, not a flag. Exit 0 is

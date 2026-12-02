@@ -234,7 +234,9 @@ pub fn generate_prompt(
     generate_prompt_with_suffix(template, target_tokens, nonce, seed, "")
 }
 
-fn generate_prompt_with_suffix(
+/// [`generate_prompt`], ending with `suffix`: `target_tokens` counts the
+/// whole message, the suffix included.
+pub(crate) fn generate_prompt_with_suffix(
     template: &dyn PromptTemplate,
     target_tokens: usize,
     nonce: &str,

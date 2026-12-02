@@ -5,14 +5,18 @@
 //! first. A moment later a short conversation sends its first turn; the
 //! server answers with a tool call, the harness plays the tool itself
 //! (returns [`FILE_CONTENT`] as the tool result) and waits for the final reply.
-//! Two neighbour requests of fixed work follow at once and wait in the queue.
+//! Two neighbour requests of fixed work follow at once and wait in the queue:
+//! one too big to overtake, its prompt wider than a prefill chunk, and one
+//! short.
 //!
 //! **Two runs.** The share is set to 0, the scene played; then set to the
 //! configured share (or `--share`) and played again. The share is switched by
 //! `PATCH /v1/config` (`model.overtake_share`), waiting out the reload the
 //! patch begins, and read back from `GET /v1/config` before the scene, so a
 //! run states the share it measured. A share the server does not take voids
-//! the scenario.
+//! the scenario. Once a `PATCH` went out, the key is put back as the server's
+//! file held it, on every way out: its value when the file set it, removed
+//! (`null`) when it did not, so no run leaves a key behind.
 //!
 //! **Measured client-side.** Every time is a timestamp of the harness: the long
 //! prompt's prefill is its time to first token, the short conversation's full
@@ -20,10 +24,12 @@
 //! included. Nothing is read from the request log.
 //!
 //! **Flags.** An error detector, not a gate: a long prompt slowed beyond what
-//! the share allows (its prefill at share `s` is stretched by at most
-//! `1 / (1 - s)`, since overtakes may take `s` of its prefill time) plus a
-//! margin, and a short conversation that did not improve. Exit 0 ok, 2 a
-//! flag, 1 a void scenario.
+//! the shares allow plus a margin, and a short conversation that did not
+//! improve. At overtake share `s` the long prompt's prefill is stretched by
+//! at most `1 / (1 - s)`, since overtakes may take `s` of its prefill time,
+//! and by `1 / (1 - d)` more, `d` the server's decode share, which each
+//! overtaking call waits out while lanes decode. Exit 0 ok, 2 a flag, 1 a void
+//! scenario.
 
 use std::io::BufRead;
 use std::time::{Duration, Instant};
@@ -31,9 +37,9 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::client::HttpEndpoint;
+use crate::client::{ms_since, read_sse_stream_with, HttpEndpoint};
 use crate::small_card::{loaded_family, profile_name};
-use crate::ttft::{generate_prompt, png_data_uri, sample_image, PromptTemplate};
+use crate::ttft::{generate_prompt, generate_prompt_with_suffix, png_data_uri, sample_image, PromptTemplate};
 
 /// The long prompt's length in tokens, before its image.
 pub const DEFAULT_LONG_TOKENS: usize = 120_000;
@@ -50,6 +56,12 @@ pub const DEFAULT_IMPROVE_PCT: f64 = 5.0;
 pub const DEFAULT_RELOAD_TIMEOUT: Duration = Duration::from_secs(900);
 /// The tokens a neighbour is asked for: its fixed work.
 pub const NEIGHBOUR_TOKENS: u32 = 128;
+/// How far the big neighbour's prompt runs past the widest prefill chunk the
+/// server names, in tokens.
+pub const BIG_NEIGHBOUR_MARGIN_TOKENS: usize = 512;
+/// The decode share a server runs with when `model.decode_share` is unset:
+/// both catalog families' own, 25 percent.
+pub const DEFAULT_DECODE_SHARE: u8 = 25;
 /// The file the harness's tool returns.
 pub const FILE_CONTENT: &str = "fn main() {\n    println!(\"hello from the overtake bench\");\n}\n";
 /// The tool the short conversation is offered.
@@ -117,6 +129,10 @@ pub struct Report {
     pub long_tokens: usize,
     pub margin_pct: f64,
     pub improve_pct: f64,
+    /// What the server said of its prefill before the runs.
+    pub prefill: Prefill,
+    /// The big neighbour's prompt, in tokens.
+    pub big_neighbour_tokens: usize,
     /// The runs, share 0 first.
     pub runs: Vec<RunRecord>,
     pub flags: Vec<String>,
@@ -157,63 +173,47 @@ pub struct Reply {
     pub cached_tokens: Option<u32>,
 }
 
-/// Read one SSE `chat.completion.chunk` stream. Unlike the replay reader, a
-/// `tool_calls` delta counts as the reply's first token and is collected,
-/// fragments joined by their index: the harness plays the tool.
+/// Read one SSE `chat.completion.chunk` stream, through the replay's reader.
+/// Unlike the replay, a `tool_calls` delta counts as the reply's first token
+/// and is collected, fragments joined by their index: the harness plays the
+/// tool.
 pub fn read_reply<R: BufRead>(reader: R, start: Instant) -> Result<Reply, String> {
-    let mut reply = Reply::default();
-    for line in reader.lines() {
-        let line = line.map_err(|e| format!("read SSE: {e}"))?;
-        let Some(data) = line.trim().strip_prefix("data:") else { continue };
-        let data = data.trim();
-        if data.is_empty() {
-            continue;
-        }
-        if data == "[DONE]" {
-            break;
-        }
-        let chunk: Value = serde_json::from_str(data).map_err(|e| format!("bad SSE chunk {data}: {e}"))?;
-        if let Some(cached) = chunk.pointer("/usage/prompt_tokens_details/cached_tokens").and_then(Value::as_u64) {
-            reply.cached_tokens = Some(cached as u32);
-        }
-        let mut token = false;
-        for pointer in ["/choices/0/delta/content", "/choices/0/delta/reasoning_content"] {
-            if let Some(text) = chunk.pointer(pointer).and_then(Value::as_str).filter(|t| !t.is_empty()) {
-                token = true;
-                if pointer.ends_with("/content") {
-                    reply.text.push_str(text);
-                }
+    let mut tool_calls: Vec<ToolCall> = Vec::new();
+    let mut first_call_ms: Option<f64> = None;
+    let outcome = read_sse_stream_with(reader, "/v1/chat/completions", start, &mut |_| true, &mut |chunk, ms| {
+        let Some(calls) = chunk.pointer("/choices/0/delta/tool_calls").and_then(Value::as_array) else {
+            return;
+        };
+        for call in calls {
+            first_call_ms.get_or_insert(ms);
+            let index = call.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            while tool_calls.len() <= index {
+                tool_calls.push(ToolCall { id: String::new(), name: String::new(), arguments: String::new() });
+            }
+            let slot = &mut tool_calls[index];
+            if let Some(id) = call.get("id").and_then(Value::as_str) {
+                slot.id.push_str(id);
+            }
+            if let Some(name) = call.pointer("/function/name").and_then(Value::as_str) {
+                slot.name.push_str(name);
+            }
+            if let Some(arguments) = call.pointer("/function/arguments").and_then(Value::as_str) {
+                slot.arguments.push_str(arguments);
             }
         }
-        if let Some(calls) = chunk.pointer("/choices/0/delta/tool_calls").and_then(Value::as_array) {
-            for call in calls {
-                token = true;
-                let index = call.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                while reply.tool_calls.len() <= index {
-                    reply.tool_calls.push(ToolCall { id: String::new(), name: String::new(), arguments: String::new() });
-                }
-                let slot = &mut reply.tool_calls[index];
-                if let Some(id) = call.get("id").and_then(Value::as_str) {
-                    slot.id.push_str(id);
-                }
-                if let Some(name) = call.pointer("/function/name").and_then(Value::as_str) {
-                    slot.name.push_str(name);
-                }
-                if let Some(arguments) = call.pointer("/function/arguments").and_then(Value::as_str) {
-                    slot.arguments.push_str(arguments);
-                }
-            }
-        }
-        if token && reply.first_ms.is_none() {
-            reply.first_ms = Some(ms_since(start));
-        }
-    }
-    reply.total_ms = ms_since(start);
-    Ok(reply)
-}
-
-fn ms_since(start: Instant) -> f64 {
-    start.elapsed().as_secs_f64() * 1000.0
+    })?;
+    let first_token_ms = outcome.token_times_ms.first().copied();
+    let first_ms = match (first_token_ms, first_call_ms) {
+        (Some(token), Some(call)) => Some(token.min(call)),
+        (token, call) => token.or(call),
+    };
+    Ok(Reply {
+        first_ms,
+        total_ms: outcome.total_ms,
+        text: outcome.output,
+        tool_calls,
+        cached_tokens: outcome.cached_prompt_tokens,
+    })
 }
 
 /// One streamed request through to its reply.
@@ -280,9 +280,25 @@ fn short_second_turn(call: &ToolCall) -> Value {
     body
 }
 
-fn neighbour_body(index: usize) -> Value {
-    let ask = format!("Neighbour {index}: write the whole numbers from one to forty, separated by commas, and nothing else.");
-    chat_body(json!([{ "role": "user", "content": ask }]), NEIGHBOUR_TOKENS)
+/// A neighbour's ask: its fixed work.
+const NEIGHBOUR_ASK: &str = "Write the whole numbers from one to forty, separated by commas, and nothing else.";
+
+/// The short neighbour: its ask alone, short enough to overtake.
+fn short_neighbour_body() -> Value {
+    chat_body(json!([{ "role": "user", "content": format!("Neighbour 2: {NEIGHBOUR_ASK}") }]), NEIGHBOUR_TOKENS)
+}
+
+/// The big neighbour: `text`, a prompt of its own wider than a prefill chunk
+/// that ends with the ask, so it can never overtake.
+fn big_neighbour_body(text: &str) -> Value {
+    chat_body(json!([{ "role": "user", "content": text }]), NEIGHBOUR_TOKENS)
+}
+
+/// The big neighbour's prompt length: past the widest chunk the server names
+/// by [`BIG_NEIGHBOUR_MARGIN_TOKENS`], so its uncached tail fits no chunk.
+pub fn big_neighbour_tokens(prefill: &Prefill) -> usize {
+    let solo = prefill.solo.as_ref().and_then(Value::as_u64).unwrap_or(0);
+    prefill.chunk.max(solo) as usize + BIG_NEIGHBOUR_MARGIN_TOKENS
 }
 
 /// The short conversation's two times: its first turn, and its full reply.
@@ -306,20 +322,20 @@ fn joined<T>(name: &str, thread: std::thread::Result<Result<T, String>>) -> Resu
     thread.unwrap_or_else(|_| Err(format!("the {name} thread panicked")))
 }
 
-/// Play the scene once.
-fn play_scene(ep: &HttpEndpoint, opts: &Options, long: &Value, record: &mut RunRecord) {
+/// Play the scene once, `big` the big neighbour's request.
+fn play_scene(ep: &HttpEndpoint, opts: &Options, long: &Value, big: &Value, record: &mut RunRecord) {
     let (long_result, short_result, n0, n1) = std::thread::scope(|scope| {
         let long = scope.spawn(|| stream_chat(ep, long));
         std::thread::sleep(opts.entry_gap);
         let short = scope.spawn(|| play_short_conversation(ep));
         std::thread::sleep(opts.stagger);
-        let neighbour = |index: usize| {
+        let neighbour = |body: Value| {
             scope.spawn(move || {
                 let start = Instant::now();
-                stream_chat(ep, &neighbour_body(index)).map(|_| ms_since(start))
+                stream_chat(ep, &body).map(|_| ms_since(start))
             })
         };
-        let (n0, n1) = (neighbour(0), neighbour(1));
+        let (n0, n1) = (neighbour(big.clone()), neighbour(short_neighbour_body()));
         (joined("long", long.join()), joined("short", short.join()), joined("neighbour 1", n0.join()), joined("neighbour 2", n1.join()))
     });
     match long_result {
@@ -350,23 +366,66 @@ fn play_scene(ep: &HttpEndpoint, opts: &Options, long: &Value, record: &mut RunR
 
 // ── the share ────────────────────────────────────────────────────────────
 
+/// The value of `model.<key>` a `GET /v1/config` document gives the loaded
+/// model: its family's own beats the group's, a `null` being none.
+fn model_value<'a>(config: &'a Value, family: Option<&str>, key: &str) -> Option<&'a Value> {
+    let model = config.get("model")?;
+    let set = |v: &&Value| !v.is_null();
+    let scoped = family.and_then(|f| model.get(f)).and_then(|s| s.get(key)).filter(set);
+    scoped.or_else(|| model.get(key).filter(set))
+}
+
+fn percent_in(config: &Value, family: Option<&str>, key: &str) -> Option<u8> {
+    model_value(config, family, key).and_then(Value::as_u64).and_then(|n| u8::try_from(n).ok())
+}
+
 /// The overtake share a `GET /v1/config` document says the loaded model runs
 /// with: its family's own value beats the group's. `None`: it says none.
 pub fn share_in(config: &Value, family: Option<&str>) -> Option<u8> {
-    let model = config.get("model")?;
-    let scoped = family.and_then(|f| model.get(f)).and_then(|s| s.get("overtake_share"));
-    scoped.or_else(|| model.get("overtake_share")).and_then(Value::as_u64).and_then(|n| u8::try_from(n).ok())
+    percent_in(config, family, "overtake_share")
 }
 
-fn read_share(ep: &HttpEndpoint) -> Result<Option<u8>, String> {
-    let config = ep.get_json("/v1/config")?;
-    let family = ep.get_json("/v1/models/catalog").ok().and_then(|c| loaded_family(&c));
-    Ok(share_in(&config, family.as_deref()))
+/// What the server says of its prefill in `GET /v1/config`, read before the
+/// runs: what the allowance and the big neighbour are sized by.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Prefill {
+    /// `model.decode_share`, [`DEFAULT_DECODE_SHARE`] when unset.
+    pub decode_share: u8,
+    /// `model.prefill_chunk`, the width while a lane decodes.
+    pub chunk: u64,
+    /// `model.prefill_chunk_solo` as configured: a width, `"auto"`, or none.
+    pub solo: Option<Value>,
 }
 
-/// `PATCH /v1/config` with `model.overtake_share`, then wait for the reload
-/// it begins (a 202) to serve.
-fn set_share(ep: &HttpEndpoint, share: u8, timeout: Duration) -> Result<(), String> {
+impl Prefill {
+    /// Read from a `GET /v1/config` document, the loaded family's own values
+    /// first. `Err`: it names no prefill chunk.
+    pub fn read(config: &Value, family: Option<&str>) -> Result<Self, String> {
+        let chunk = model_value(config, family, "prefill_chunk")
+            .and_then(Value::as_u64)
+            .ok_or("GET /v1/config reports no model.prefill_chunk: the big neighbour cannot be sized")?;
+        Ok(Self {
+            decode_share: percent_in(config, family, "decode_share").unwrap_or(DEFAULT_DECODE_SHARE),
+            chunk,
+            solo: model_value(config, family, "prefill_chunk_solo").cloned(),
+        })
+    }
+
+    /// Whether the long prompt's chunks may change width under the scene:
+    /// the solo width, while no lane decodes, is `auto` or other than the
+    /// prefill chunk.
+    pub fn width_switches(&self) -> bool {
+        self.solo.as_ref().is_some_and(|solo| solo.as_u64() != Some(self.chunk))
+    }
+}
+
+fn read_share(ep: &HttpEndpoint, family: Option<&str>) -> Result<Option<u8>, String> {
+    Ok(share_in(&ep.get_json("/v1/config")?, family))
+}
+
+/// `PATCH /v1/config` with `model.overtake_share`, `None` removing the key,
+/// then wait for the reload it begins (a 202) to serve.
+fn patch_share(ep: &HttpEndpoint, share: Option<u8>, timeout: Duration) -> Result<(), String> {
     let (status, _) = ep.patch_json("/v1/config", &json!({ "model": { "overtake_share": share } }))?;
     if status != 202 {
         return Ok(());
@@ -379,34 +438,83 @@ fn set_share(ep: &HttpEndpoint, share: u8, timeout: Duration) -> Result<(), Stri
             }
         }
         if Instant::now() >= deadline {
-            return Err(format!("the reload for overtake_share {share} did not serve again within {} s", timeout.as_secs()));
+            let asked = share.map_or("null".to_string(), |s| s.to_string());
+            return Err(format!("the reload for overtake_share {asked} did not serve again within {} s", timeout.as_secs()));
         }
         std::thread::sleep(POLL);
     }
 }
 
-// ── the flags ────────────────────────────────────────────────────────────
-
-/// The longest the long prompt's prefill may take at `share` percent, given
-/// `base_ms` at 0: overtakes take at most `share` of its prefill time, so it
-/// stretches by `1 / (1 - share)`; plus `margin_pct` percent.
-pub fn prefill_allowance_ms(base_ms: f64, share: u8, margin_pct: f64) -> f64 {
-    base_ms / (1.0 - f64::from(share) / 100.0) * (1.0 + margin_pct / 100.0)
+/// `model.overtake_share` as the server's file held it before the first
+/// `PATCH` (`GET /v1/config/origins`, the row shared by every family): what
+/// the scenario puts back at its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileShare {
+    /// Set by the file (or an earlier `PATCH`, which the file keeps): put back
+    /// its value.
+    Set(u8),
+    /// Not in the file: removed again, `null`.
+    Unset,
+    /// The origins do not say: the share the server ran with is put back, as
+    /// a value.
+    Unknown(u8),
 }
 
-/// What the two runs flag: the long prompt slowed beyond its allowance, the
-/// short conversation not improved by `improve_pct`. A missing time is the
-/// run's void, not a flag.
-pub fn flags(base: &RunRecord, on: &RunRecord, margin_pct: f64, improve_pct: f64) -> Vec<String> {
+impl FileShare {
+    /// Read from a `GET /v1/config/origins` document and the `GET /v1/config`
+    /// one; `configured` the share the server runs with.
+    pub fn read(origins: Option<&Value>, config: &Value, configured: u8) -> Self {
+        let row = origins.and_then(|o| o["data"].as_array()).and_then(|rows| {
+            rows.iter().find(|row| row["key"] == "model.overtake_share" && row["scope"].is_null())
+        });
+        let shared = config.pointer("/model/overtake_share").and_then(Value::as_u64).and_then(|n| u8::try_from(n).ok());
+        match (row.and_then(|row| row["source"].as_str()), shared) {
+            (Some("file" | "live"), Some(share)) => Self::Set(share),
+            (Some("file" | "live"), None) | (None, _) => Self::Unknown(configured),
+            (Some(_), _) => Self::Unset,
+        }
+    }
+
+    /// The `PATCH` that puts the key back after the scenario's last one
+    /// asked for `last`; `None` when the file already holds what it held.
+    pub fn restore_after(self, last: u8) -> Option<Option<u8>> {
+        match self {
+            Self::Set(share) | Self::Unknown(share) => (last != share).then_some(Some(share)),
+            Self::Unset => Some(None),
+        }
+    }
+}
+
+// ── the flags ────────────────────────────────────────────────────────────
+
+/// How far the long prompt's prefill may stretch at overtake share `share`
+/// and decode share `decode_share`, percent: overtakes take at most `share`
+/// of its prefill time, `1 / (1 - share)`, and each overtaking call waits out
+/// the decode share while lanes decode, `1 / (1 - decode_share)` more.
+pub fn prefill_stretch(share: u8, decode_share: u8) -> f64 {
+    1.0 / (1.0 - f64::from(share) / 100.0) / (1.0 - f64::from(decode_share) / 100.0)
+}
+
+/// The longest the long prompt's prefill may take at `share` percent, given
+/// `base_ms` at 0: its [`prefill_stretch`] at `decode_share`, plus
+/// `margin_pct` percent.
+pub fn prefill_allowance_ms(base_ms: f64, share: u8, decode_share: u8, margin_pct: f64) -> f64 {
+    base_ms * prefill_stretch(share, decode_share) * (1.0 + margin_pct / 100.0)
+}
+
+/// What the two runs flag: the long prompt slowed beyond its allowance at
+/// `decode_share`, the short conversation not improved by `improve_pct`. A
+/// missing time is the run's void, not a flag.
+pub fn flags(base: &RunRecord, on: &RunRecord, decode_share: u8, margin_pct: f64, improve_pct: f64) -> Vec<String> {
     let mut out = Vec::new();
     if let (Some(base_ms), Some(on_ms)) = (base.long_prefill_ms, on.long_prefill_ms) {
-        let allowed = prefill_allowance_ms(base_ms, on.share, margin_pct);
+        let allowed = prefill_allowance_ms(base_ms, on.share, decode_share, margin_pct);
         if on_ms > allowed {
             out.push(format!(
-                "long prompt slowed beyond the share: prefill {on_ms:.0} ms at share {} against {base_ms:.0} ms at 0 ({:+.1}%); the share allows {allowed:.0} ms (x{:.2} plus {margin_pct}%)",
+                "long prompt slowed beyond the share: prefill {on_ms:.0} ms at share {} against {base_ms:.0} ms at 0 ({:+.1}%); the share allows {allowed:.0} ms (x{:.2} at decode share {decode_share}, plus {margin_pct}%)",
                 on.share,
                 (on_ms / base_ms - 1.0) * 100.0,
-                1.0 / (1.0 - f64::from(on.share) / 100.0),
+                prefill_stretch(on.share, decode_share),
             ));
         }
     }
@@ -465,8 +573,12 @@ pub fn run(opts: &Options, template: &dyn PromptTemplate, session: u64) -> Resul
     if models.is_empty() {
         return Err(format!("no model answers at {}/v1/models", ep.base_url));
     }
-    let profile = ep.get_json("/v1/config/origins").ok().as_ref().and_then(profile_name);
-    let configured = read_share(&ep)?.ok_or("GET /v1/config reports no model.overtake_share: this server has no overtake share")?;
+    let origins = ep.get_json("/v1/config/origins").ok();
+    let profile = origins.as_ref().and_then(profile_name);
+    let family = ep.get_json("/v1/models/catalog").ok().and_then(|c| loaded_family(&c));
+    let config = ep.get_json("/v1/config")?;
+    let configured = share_in(&config, family.as_deref())
+        .ok_or("GET /v1/config reports no model.overtake_share: this server has no overtake share")?;
     let target = opts.share.unwrap_or(configured);
     if target == 0 || target > 99 {
         return Err(if opts.share.is_none() {
@@ -475,39 +587,37 @@ pub fn run(opts: &Options, template: &dyn PromptTemplate, session: u64) -> Resul
             format!("--share {target}: the share is 1..=99 percent")
         });
     }
+    let prefill = Prefill::read(&config, family.as_deref())?;
     let png = match &opts.image {
         Some(bytes) => bytes.clone(),
         None => gradient_png()?,
     };
-    let mut runs = Vec::new();
-    let mut voids = Vec::new();
-    for (index, share) in [0u8, target].into_iter().enumerate() {
-        eprintln!("overtake: share {share}: switching (a reload)");
-        set_share(&ep, share, opts.reload_timeout)?;
-        let measured = read_share(&ep)?;
-        if measured != Some(share) {
-            return Err(format!("asked for overtake_share {share}, the server reports {measured:?}: the share was not taken"));
+    let file_share = FileShare::read(origins.as_ref(), &config, configured);
+    let mut last_patch = None;
+    let played = play_runs(&ep, opts, template, session, target, &prefill, &png, family.as_deref(), &mut last_patch);
+    // Every way out, once a PATCH went out: the key as the file held it.
+    let restored = match last_patch.and_then(|last| file_share.restore_after(last)) {
+        None => Ok(()),
+        Some(share) => {
+            eprintln!("overtake: putting model.overtake_share back ({})", share.map_or("removed".to_string(), |s| s.to_string()));
+            patch_share(&ep, share, opts.reload_timeout)
+                .map_err(|e| format!("model.overtake_share was not put back as the file held it ({file_share:?}): {e}"))
         }
-        // A prompt of its own per run and per invocation: nothing of an earlier
-        // one may be reused.
-        let nonce = format!("{}{:08x}", (b'a' + index as u8) as char, session as u32);
-        eprintln!("overtake: share {share}: building the {}-token long prompt", opts.long_tokens);
-        let text = generate_prompt(template, opts.long_tokens, &nonce, session.wrapping_add(index as u64))?;
-        let image = sample_image(&png, ((session % 60_000) as usize) + index)?;
-        let body = long_body(&text, &png_data_uri(&image));
-        eprintln!("overtake: share {share}: playing the scene");
-        let mut record = RunRecord { share, measured_share: measured, ..Default::default() };
-        play_scene(&ep, opts, &body, &mut record);
-        voids.extend(voids_of(&record, opts.long_tokens));
-        runs.push(record);
-    }
-    if opts.share.is_some() && target != configured {
-        eprintln!("overtake: restoring overtake_share {configured}");
-        if let Err(e) = set_share(&ep, configured, opts.reload_timeout) {
-            voids.push(format!("the configured share {configured} was not restored: {e}"));
+    };
+    let (runs, voids) = match (played, restored) {
+        (Ok(played), Ok(())) => played,
+        (Ok((runs, mut voids)), Err(e)) => {
+            voids.push(e);
+            (runs, voids)
         }
-    }
-    let flags = if voids.is_empty() { flags(&runs[0], &runs[1], opts.margin_pct, opts.improve_pct) } else { Vec::new() };
+        (Err(e), Ok(())) => return Err(e),
+        (Err(e), Err(restore)) => return Err(format!("{e}; {restore}")),
+    };
+    let flags = if voids.is_empty() {
+        flags(&runs[0], &runs[1], prefill.decode_share, opts.margin_pct, opts.improve_pct)
+    } else {
+        Vec::new()
+    };
     Ok(Report {
         schema: "ignis-overtake/1",
         endpoint: crate::small_card::redact_url(&ep.base_url),
@@ -515,10 +625,60 @@ pub fn run(opts: &Options, template: &dyn PromptTemplate, session: u64) -> Resul
         long_tokens: opts.long_tokens,
         margin_pct: opts.margin_pct,
         improve_pct: opts.improve_pct,
+        big_neighbour_tokens: big_neighbour_tokens(&prefill),
+        prefill,
         runs,
         flags,
         voids,
     })
+}
+
+/// The two runs, share 0 then `target`, with what voids them; `last_patch`
+/// the share of the last `PATCH` sent, for the caller to put the key back.
+#[allow(clippy::too_many_arguments)]
+fn play_runs(
+    ep: &HttpEndpoint,
+    opts: &Options,
+    template: &dyn PromptTemplate,
+    session: u64,
+    target: u8,
+    prefill: &Prefill,
+    png: &[u8],
+    family: Option<&str>,
+    last_patch: &mut Option<u8>,
+) -> Result<(Vec<RunRecord>, Vec<String>), String> {
+    let mut runs = Vec::new();
+    let mut voids = Vec::new();
+    for (index, share) in [0u8, target].into_iter().enumerate() {
+        eprintln!("overtake: share {share}: switching (a reload)");
+        *last_patch = Some(share);
+        patch_share(ep, Some(share), opts.reload_timeout)?;
+        let measured = read_share(ep, family)?;
+        if measured != Some(share) {
+            return Err(format!("asked for overtake_share {share}, the server reports {measured:?}: the share was not taken"));
+        }
+        // A prompt of its own per run and per invocation: nothing of an earlier
+        // one may be reused, the big neighbour's included.
+        let nonce = format!("{}{:08x}", (b'a' + index as u8) as char, session as u32);
+        eprintln!("overtake: share {share}: building the {}-token long prompt", opts.long_tokens);
+        let text = generate_prompt(template, opts.long_tokens, &nonce, session.wrapping_add(index as u64))?;
+        let image = sample_image(png, ((session % 60_000) as usize) + index)?;
+        let body = long_body(&text, &png_data_uri(&image));
+        let big_nonce = format!("n{nonce}");
+        let big_text = generate_prompt_with_suffix(
+            template,
+            big_neighbour_tokens(prefill),
+            &big_nonce,
+            session.wrapping_add(100 + index as u64),
+            &format!("Neighbour 1: {NEIGHBOUR_ASK}"),
+        )?;
+        eprintln!("overtake: share {share}: playing the scene");
+        let mut record = RunRecord { share, measured_share: measured, ..Default::default() };
+        play_scene(ep, opts, &body, &big_neighbour_body(&big_text), &mut record);
+        voids.extend(voids_of(&record, opts.long_tokens));
+        runs.push(record);
+    }
+    Ok((runs, voids))
 }
 
 // ── the table ────────────────────────────────────────────────────────────
@@ -549,8 +709,8 @@ pub fn render(report: &Report) -> String {
     let rows: [(&str, Option<f64>, Option<f64>); 6] = [
         ("short conversation, full reply", base.short_full_ms, on.short_full_ms),
         ("  its first turn (to the tool call)", base.short_first_turn_ms, on.short_first_turn_ms),
-        ("neighbour 1, end to end", base.neighbour_ms[0], on.neighbour_ms[0]),
-        ("neighbour 2, end to end", base.neighbour_ms[1], on.neighbour_ms[1]),
+        ("neighbour 1 (too big to overtake)", base.neighbour_ms[0], on.neighbour_ms[0]),
+        ("neighbour 2 (short)", base.neighbour_ms[1], on.neighbour_ms[1]),
         ("long prompt, prefill (first token)", base.long_prefill_ms, on.long_prefill_ms),
         ("long prompt, total", base.long_total_ms, on.long_total_ms),
     ];
@@ -564,6 +724,25 @@ pub fn render(report: &Report) -> String {
         base.measured_share.map_or("?".to_string(), |s| s.to_string()),
         on.measured_share.map_or("?".to_string(), |s| s.to_string()),
     ));
+    let prefill = &report.prefill;
+    out.push_str(&format!(
+        "allowance: x{:.2} the long prompt's prefill at share {} and decode share {}, plus {}%\n",
+        prefill_stretch(on.share, prefill.decode_share),
+        on.share,
+        prefill.decode_share,
+        report.margin_pct,
+    ));
+    let solo = prefill.solo.as_ref().map_or("none".to_string(), |solo| solo.as_str().map_or(solo.to_string(), str::to_string));
+    out.push_str(&format!(
+        "neighbour 1: {} tokens, past the prefill chunk ({}) and a numeric solo width (solo: {solo})\n",
+        report.big_neighbour_tokens, prefill.chunk,
+    ));
+    if prefill.width_switches() {
+        out.push_str(&format!(
+            "note: the long prompt's chunks run at the solo width ({solo}) while no lane decodes and at the prefill chunk ({}) while one does; the allowance holds no term for that switch, and an auto solo width may be wider than neighbour 1\n",
+            prefill.chunk,
+        ));
+    }
     for void in &report.voids {
         out.push_str(&format!("VOID: {void}\n"));
     }
@@ -588,31 +767,84 @@ mod tests {
     #[test]
     fn the_allowance_is_the_shares_stretch_plus_the_margin() {
         // share 20: overtakes take at most 20% of the prefill time: x1.25
-        assert!((prefill_allowance_ms(1000.0, 20, 0.0) - 1250.0).abs() < 1e-9);
-        assert!((prefill_allowance_ms(1000.0, 20, 10.0) - 1375.0).abs() < 1e-9);
-        assert!((prefill_allowance_ms(1000.0, 50, 0.0) - 2000.0).abs() < 1e-9);
+        assert!((prefill_allowance_ms(1000.0, 20, 0, 0.0) - 1250.0).abs() < 1e-9);
+        assert!((prefill_allowance_ms(1000.0, 20, 0, 10.0) - 1375.0).abs() < 1e-9);
+        assert!((prefill_allowance_ms(1000.0, 50, 0, 0.0) - 2000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_decode_share_stretches_the_allowance_by_its_own_factor() {
+        // decode share 25: each overtaking call waits out a third of itself more: x4/3
+        assert!((prefill_allowance_ms(1000.0, 20, 25, 0.0) - 1250.0 * 4.0 / 3.0).abs() < 1e-9);
+        assert!((prefill_allowance_ms(1000.0, 50, 50, 10.0) - 4400.0).abs() < 1e-9);
+        // 1400 ms is past 1375 at decode share 0, within 1833 at 25
+        assert!(flags(&run(0, 1000.0, 5000.0), &run(20, 1400.0, 1500.0), 25, 10.0, 5.0).is_empty());
     }
 
     #[test]
     fn a_long_prompt_within_the_allowance_and_a_faster_short_conversation_flag_nothing() {
-        assert!(flags(&run(0, 1000.0, 5000.0), &run(20, 1300.0, 1500.0), 10.0, 5.0).is_empty());
+        assert!(flags(&run(0, 1000.0, 5000.0), &run(20, 1300.0, 1500.0), 0, 10.0, 5.0).is_empty());
     }
 
     #[test]
     fn a_long_prompt_slowed_beyond_the_allowance_is_flagged() {
-        let found = flags(&run(0, 1000.0, 5000.0), &run(20, 1400.0, 1500.0), 10.0, 5.0);
+        let found = flags(&run(0, 1000.0, 5000.0), &run(20, 1400.0, 1500.0), 0, 10.0, 5.0);
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].starts_with("long prompt slowed beyond the share"), "{found:?}");
         assert!(found[0].contains("1375"), "names the allowance: {found:?}");
+        assert!(found[0].contains("decode share 0"), "and the decode share: {found:?}");
     }
 
     #[test]
     fn a_short_conversation_that_did_not_improve_is_flagged() {
-        let found = flags(&run(0, 1000.0, 5000.0), &run(20, 1200.0, 4900.0), 10.0, 5.0);
+        let found = flags(&run(0, 1000.0, 5000.0), &run(20, 1200.0, 4900.0), 0, 10.0, 5.0);
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].starts_with("short conversation did not improve"), "{found:?}");
         // an improvement of exactly the asked percent passes
-        assert!(flags(&run(0, 1000.0, 5000.0), &run(20, 1200.0, 4750.0), 10.0, 5.0).is_empty());
+        assert!(flags(&run(0, 1000.0, 5000.0), &run(20, 1200.0, 4750.0), 0, 10.0, 5.0).is_empty());
+    }
+
+    #[test]
+    fn the_prefill_is_the_familys_values_the_decode_share_25_when_unset() {
+        let config = json!({ "model": {
+            "decode_share": null, "prefill_chunk": 1024, "prefill_chunk_solo": "auto",
+            "qwen38flashnext": { "decode_share": 40, "prefill_chunk": 2048 },
+        } });
+        let ours = Prefill::read(&config, Some("qwen38")).unwrap();
+        assert_eq!((ours.decode_share, ours.chunk, ours.solo.clone()), (DEFAULT_DECODE_SHARE, 1024, Some(json!("auto"))));
+        assert!(ours.width_switches(), "an auto solo width may differ");
+        let theirs = Prefill::read(&config, Some("qwen38flashnext")).unwrap();
+        assert_eq!((theirs.decode_share, theirs.chunk), (40, 2048));
+        assert!(Prefill::read(&json!({ "model": {} }), None).is_err(), "no chunk, no big neighbour");
+        let one_width = Prefill { decode_share: 25, chunk: 1024, solo: Some(json!(1024)) };
+        assert!(!one_width.width_switches());
+    }
+
+    #[test]
+    fn the_big_neighbour_runs_past_the_widest_numeric_chunk() {
+        let auto = Prefill { decode_share: 25, chunk: 1024, solo: Some(json!("auto")) };
+        assert_eq!(big_neighbour_tokens(&auto), 1024 + BIG_NEIGHBOUR_MARGIN_TOKENS);
+        let wide = Prefill { decode_share: 25, chunk: 1024, solo: Some(json!(4096)) };
+        assert_eq!(big_neighbour_tokens(&wide), 4096 + BIG_NEIGHBOUR_MARGIN_TOKENS);
+    }
+
+    #[test]
+    fn the_share_goes_back_as_the_file_held_it() {
+        let origins = |source: &str| {
+            json!({ "data": [
+                { "key": "model.overtake_share", "scope": "qwen38", "source": "file" },
+                { "key": "model.overtake_share", "scope": null, "source": source },
+            ] })
+        };
+        let config = json!({ "model": { "overtake_share": 20 } });
+        let set = FileShare::read(Some(&origins("file")), &config, 20);
+        assert_eq!(set, FileShare::Set(20));
+        assert_eq!(set.restore_after(20), None, "the file holds it already");
+        assert_eq!(set.restore_after(30), Some(Some(20)));
+        let unset = FileShare::read(Some(&origins("profile")), &config, 20);
+        assert_eq!(unset, FileShare::Unset);
+        assert_eq!(unset.restore_after(20), Some(None), "the key the runs wrote is removed");
+        assert_eq!(FileShare::read(None, &config, 20).restore_after(30), Some(Some(20)));
     }
 
     #[test]
@@ -620,7 +852,7 @@ mod tests {
         let mut on = run(20, 1200.0, 100.0);
         on.long_prefill_ms = None;
         on.short_full_ms = None;
-        assert!(flags(&run(0, 1000.0, 5000.0), &on, 10.0, 5.0).is_empty());
+        assert!(flags(&run(0, 1000.0, 5000.0), &on, 0, 10.0, 5.0).is_empty());
     }
 
     #[test]
@@ -676,6 +908,8 @@ data: [DONE]\n\n";
             long_tokens: 120_000,
             margin_pct: 10.0,
             improve_pct: 5.0,
+            prefill: Prefill { decode_share: 25, chunk: 1024, solo: Some(json!("auto")) },
+            big_neighbour_tokens: 1536,
             runs: vec![run(0, 1000.0, 5000.0), run(20, 1400.0, 5000.0)],
             flags: vec!["long prompt slowed beyond the share: x".into()],
             voids: vec![],
@@ -687,6 +921,9 @@ data: [DONE]\n\n";
         assert!(text.contains("+40.0%"), "{text}");
         assert!(text.contains("measured shares: 0 then 20"), "{text}");
         assert!(text.contains("FLAG: long prompt slowed"), "{text}");
+        assert!(text.contains("allowance: x1.67") && text.contains("decode share 25"), "{text}");
+        assert!(text.contains("neighbour 1 (too big to overtake)") && text.contains("1536 tokens"), "{text}");
+        assert!(text.contains("the allowance holds no term for that switch"), "an auto solo width is noted: {text}");
         assert_eq!(report.exit_code(), 2);
     }
 
@@ -699,6 +936,8 @@ data: [DONE]\n\n";
             long_tokens: 1,
             margin_pct: 0.0,
             improve_pct: 0.0,
+            prefill: Prefill::default(),
+            big_neighbour_tokens: 0,
             runs: vec![],
             flags: vec!["f".into()],
             voids: vec![],

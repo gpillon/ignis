@@ -16,9 +16,13 @@ use ignis_bench::overtake::{self, Options, Report, FILE_CONTENT};
 use ignis_bench::ttft::PromptTemplate;
 use serde_json::{json, Value};
 
-/// The fake's long prefill and its other requests' work.
+/// The fake's long prefill and its other requests' work. Every timing
+/// assertion below leaves a slack of 190 ms or more against these sleeps,
+/// which are lower bounds: a run flakes only if timer noise reaches that.
 const LONG: Duration = Duration::from_millis(300);
 const WORK: Duration = Duration::from_millis(40);
+/// The prefill chunk the fake's `/v1/config` names.
+const CHUNK: u64 = 64;
 
 #[derive(Clone, Copy)]
 struct Knobs {
@@ -30,14 +34,19 @@ struct Knobs {
     tool_call: bool,
     /// A `PATCH` changes the share; false: the server keeps what it runs with.
     take_patch: bool,
+    /// The server's file sets `model.overtake_share`; false: its profile does.
+    share_in_file: bool,
 }
 
-const GOOD: Knobs = Knobs { stretch: 1.2, others_wait: true, tool_call: true, take_patch: true };
+const GOOD: Knobs = Knobs { stretch: 1.0, others_wait: true, tool_call: true, take_patch: true, share_in_file: false };
 
 struct Inner {
     share: u8,
+    /// The share the server runs with once the file's key is removed.
+    base_share: u8,
     switching: u32,
-    patches: Vec<u8>,
+    /// Each `PATCH` of `model.overtake_share`; `None` removed the key.
+    patches: Vec<Option<u8>>,
     requests: Vec<Value>,
     long_ready_at: Option<Instant>,
 }
@@ -61,21 +70,30 @@ async fn models(State(fake): State<Shared>) -> Json<Value> {
 }
 
 async fn config(State(fake): State<Shared>) -> Json<Value> {
-    Json(json!({ "model": { "overtake_share": fake.inner.lock().unwrap().share } }))
+    Json(json!({ "model": {
+        "overtake_share": fake.inner.lock().unwrap().share,
+        "decode_share": null,
+        "prefill_chunk": CHUNK,
+        "prefill_chunk_solo": "auto",
+    } }))
 }
 
-async fn origins() -> Json<Value> {
+async fn origins(State(fake): State<Shared>) -> Json<Value> {
+    let source = if fake.knobs.share_in_file { "file" } else { "profile" };
     Json(json!({ "object": "list", "data": [
         { "key": "model.max_context", "scope": null, "source": "profile", "scoped": false, "spelling": "rtx-16gb" },
+        { "key": "model.overtake_share", "scope": null, "source": source, "scoped": false, "spelling": "rtx-16gb" },
     ] }))
 }
 
 async fn patch_config(State(fake): State<Shared>, Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
-    let asked = body["model"]["overtake_share"].as_u64().expect("the patch names model.overtake_share") as u8;
+    let asked = &body["model"]["overtake_share"];
+    assert!(asked.is_null() || asked.is_u64(), "the patch names model.overtake_share: {body}");
+    let asked = asked.as_u64().map(|share| share as u8);
     let mut inner = fake.inner.lock().unwrap();
     inner.patches.push(asked);
     if fake.knobs.take_patch {
-        inner.share = asked;
+        inner.share = asked.unwrap_or(inner.base_share);
     }
     inner.switching = 1;
     (StatusCode::ACCEPTED, Json(json!({ "applied": "reload", "reload": { "from": "fake", "to": "fake" } })))
@@ -148,7 +166,8 @@ struct FakeServer {
 
 impl FakeServer {
     fn start(knobs: Knobs, share: u8) -> Self {
-        let fake = Arc::new(Fake { knobs, inner: Mutex::new(Inner { share, switching: 0, patches: vec![], requests: vec![], long_ready_at: None }) });
+        let inner = Inner { share, base_share: share, switching: 0, patches: vec![], requests: vec![], long_ready_at: None };
+        let fake = Arc::new(Fake { knobs, inner: Mutex::new(inner) });
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let app = Router::new()
             .route("/v1/models", get(models))
@@ -167,8 +186,12 @@ impl FakeServer {
         Self { fake, url, _runtime: runtime }
     }
 
-    fn patches(&self) -> Vec<u8> {
+    fn patches(&self) -> Vec<Option<u8>> {
         self.fake.inner.lock().unwrap().patches.clone()
+    }
+
+    fn share(&self) -> u8 {
+        self.fake.inner.lock().unwrap().share
     }
 
     fn requests(&self) -> Vec<Value> {
@@ -207,7 +230,11 @@ fn the_scene_is_played_at_share_0_then_at_the_configured_share_and_each_run_stat
     let server = FakeServer::start(GOOD, 20);
     let report = play(&opts(&server)).unwrap();
 
-    assert_eq!(server.patches(), vec![0, 20], "the share is switched through /v1/config, 0 first, then the configured one");
+    assert_eq!(
+        server.patches(),
+        vec![Some(0), Some(20), None],
+        "the share is switched through /v1/config, 0 first, then the configured one, and the key the file did not hold is removed"
+    );
     assert_eq!(report.runs.len(), 2);
     assert_eq!((report.runs[0].share, report.runs[0].measured_share), (0, Some(0)));
     assert_eq!((report.runs[1].share, report.runs[1].measured_share), (20, Some(20)));
@@ -222,12 +249,15 @@ fn the_scene_is_played_at_share_0_then_at_the_configured_share_and_each_run_stat
             assert!(ms.is_some_and(|ms| ms > 0.0), "{run:?}");
         }
     }
-    // the long prompt's prefill is its time to first token, about LONG at 0
+    // the long prompt's prefill is its time to first token, LONG at 0 or more
     let prefill = report.runs[0].long_prefill_ms.unwrap();
-    assert!((250.0..2000.0).contains(&prefill), "{prefill}");
-    // at 0 the short conversation waits behind the long prefill, at 20 it does not
+    assert!((300.0..2000.0).contains(&prefill), "{prefill}");
+    // at 0 the short conversation waits behind the long prefill, 330 ms or
+    // more; at 20 it does not, about 80
     let (at0, at20) = (report.runs[0].short_full_ms.unwrap(), report.runs[1].short_full_ms.unwrap());
     assert!(at20 < at0, "{at20} < {at0}");
+    // the decode share the fake leaves unset is the family's 25
+    assert_eq!(report.prefill.decode_share, 25);
     // the full reply includes the first turn and the tool round trip
     assert!(report.runs[0].short_full_ms > report.runs[0].short_first_turn_ms);
     let table = overtake::render(&report);
@@ -254,9 +284,29 @@ fn the_harness_plays_the_tool_round_trip_and_sends_the_scene_in_order() {
         assert_eq!(second[2]["role"], "tool");
         assert_eq!(second[2]["tool_call_id"], second[1]["tool_calls"][0]["id"]);
         assert_eq!(second[2]["content"], FILE_CONTENT, "the harness returns the fixed file");
-        let neighbours = run.iter().skip(1).filter(|r| r.get("tools").is_none()).count();
-        assert_eq!(neighbours, 2);
+        // one neighbour too big to overtake, its prompt past the chunk the
+        // server names, and one short
+        let mut words: Vec<usize> = run
+            .iter()
+            .skip(1)
+            .filter(|r| r.get("tools").is_none())
+            .map(|r| r["messages"][0]["content"].as_str().unwrap().split_whitespace().count())
+            .collect();
+        words.sort();
+        assert_eq!(words.len(), 2);
+        assert!(words[0] < CHUNK as usize, "a short neighbour: {words:?}");
+        assert_eq!(words[1], report.big_neighbour_tokens, "{words:?}");
+        assert!(words[1] > CHUNK as usize, "a neighbour wider than a chunk: {words:?}");
     }
+    let big = |i: usize| {
+        requests[i..i + 5]
+            .iter()
+            .filter_map(|r| r["messages"][0]["content"].as_str())
+            .find(|text| text.split_whitespace().count() > CHUNK as usize)
+            .unwrap()
+            .to_string()
+    };
+    assert_ne!(big(0).split(' ').next(), big(5).split(' ').next(), "the big neighbour's prompt is its own per run");
     // a prompt of its own per run: nothing of the first is reusable by the second
     let text = |i: usize| requests[i]["messages"][0]["content"][0]["text"].as_str().unwrap().to_string();
     assert_ne!(text(0), text(5));
@@ -267,8 +317,10 @@ fn the_harness_plays_the_tool_round_trip_and_sends_the_scene_in_order() {
 
 #[test]
 fn a_long_prompt_slowed_beyond_what_the_share_allows_is_flagged() {
-    // share 20 allows x1.25 plus the 10% margin: a prefill three times longer is too much
-    let server = FakeServer::start(Knobs { stretch: 3.0, ..GOOD }, 20);
+    // share 20 at decode share 25 allows x1.25 x4/3 plus the 10% margin,
+    // x1.83: a prefill five times longer is too much, 1500 ms or more against
+    // an allowance of 550 ms plus what noise added to the run at 0
+    let server = FakeServer::start(Knobs { stretch: 5.0, ..GOOD }, 20);
     let report = play(&opts(&server)).unwrap();
     assert!(report.voids.is_empty(), "{:?}", report.voids);
     assert_eq!(report.flags.len(), 1, "{:?}", report.flags);
@@ -282,8 +334,9 @@ fn a_short_conversation_that_did_not_improve_is_flagged() {
     // the fake never makes the short conversation wait behind the long prefill: both runs take as long
     let server = FakeServer::start(Knobs { others_wait: false, stretch: 1.0, ..GOOD }, 20);
     let mut options = opts(&server);
-    // the two runs differ by timer noise alone: ask for a gain they cannot reach by it
-    options.improve_pct = 50.0;
+    // the two runs differ by timer noise alone: ask for a gain they cannot
+    // reach by it, the run at 20 at 1% of the one at 0, 80 ms or more
+    options.improve_pct = 99.0;
     let report = play(&options).unwrap();
     assert!(report.voids.is_empty(), "{:?}", report.voids);
     assert_eq!(report.flags.len(), 1, "{:?}", report.flags);
@@ -306,6 +359,7 @@ fn a_share_the_server_did_not_take_is_refused_naming_what_it_reports() {
     let err = play(&opts(&server)).unwrap_err();
     assert!(err.contains("not taken") && err.contains("overtake_share 0"), "{err}");
     assert!(server.requests().is_empty(), "nothing was measured at a share that was not in force");
+    assert_eq!(server.patches(), vec![Some(0), None], "the key it wrote is removed on the way out too");
 }
 
 #[test]
@@ -324,6 +378,30 @@ fn a_share_of_the_command_line_replaces_the_configured_one_and_the_configured_on
     options.share = Some(30);
     let report = play(&options).unwrap();
     assert_eq!((report.runs[0].share, report.runs[1].share), (0, 30));
-    assert_eq!(server.patches(), vec![0, 30, 20], "the server ends on the share it started with");
+    assert_eq!(server.patches(), vec![Some(0), Some(30), None], "the key its profile set is not written to the file");
     assert_eq!(report.runs[1].measured_share, Some(30));
+    assert_eq!(server.share(), 20, "the server ends on the share it started with");
+}
+
+#[test]
+fn a_share_the_file_set_is_put_back_and_one_it_did_not_set_is_removed_however_the_runs_went() {
+    // The file holds 20: the runs end on it, nothing to put back.
+    let server = FakeServer::start(Knobs { share_in_file: true, ..GOOD }, 20);
+    play(&opts(&server)).unwrap();
+    assert_eq!(server.patches(), vec![Some(0), Some(20)]);
+    // With --share, its value goes back.
+    let server = FakeServer::start(Knobs { share_in_file: true, ..GOOD }, 20);
+    let mut options = opts(&server);
+    options.share = Some(30);
+    play(&options).unwrap();
+    assert_eq!(server.patches(), vec![Some(0), Some(30), Some(20)]);
+    // The share off and no key in the file, `--share 25`: the run at 0 and
+    // the one at 25 leave no key behind.
+    let server = FakeServer::start(GOOD, 0);
+    let mut options = opts(&server);
+    options.share = Some(25);
+    let report = play(&options).unwrap();
+    assert!(report.voids.is_empty(), "{:?}", report.voids);
+    assert_eq!(server.patches(), vec![Some(0), Some(25), None]);
+    assert_eq!(server.share(), 0);
 }
