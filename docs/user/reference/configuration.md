@@ -346,7 +346,7 @@ The percent of the model's time decoding lanes keep while a prompt prefills. Uns
 | Flag | `--model-overtake-share` |
 | Env var | `IGNIS_MODEL_OVERTAKE_SHARE` |
 | Kind | `percent` |
-| Default | `0` |
+| Default | `25` |
 | Rule | 0..=99 |
 | Models | all |
 | Per model | `--qwen38-model-overtake-share`, `--qwen38flashnext-model-overtake-share` |

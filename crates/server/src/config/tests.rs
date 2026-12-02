@@ -628,9 +628,11 @@ fn the_decode_share_is_a_percent_below_100_and_unset_by_default() {
 }
 
 #[test]
-fn the_overtake_share_is_a_percent_below_100_and_0_by_default() {
-    // GitHub #769: 0 is no overtake, the prefill lane as before.
-    assert_eq!(config(&[]).overtake_share_percent, 0);
+fn the_overtake_share_is_a_percent_below_100_and_25_by_default() {
+    // GitHub #777: 25, the measured default; 0 is no overtake, the prefill
+    // lane as before.
+    assert_eq!(config(&[]).overtake_share_percent, 25);
+    assert_eq!(config(&["--model-overtake-share", "0"]).overtake_share_percent, 0);
     assert_eq!(config(&["--model-overtake-share", "20"]).overtake_share_percent, 20);
     let env = expect_config(resolve(&[], env_map(&[("IGNIS_MODEL_OVERTAKE_SHARE", "30")])).expect("resolve"));
     assert_eq!(env.overtake_share_percent, 30);
@@ -642,7 +644,7 @@ fn the_overtake_share_is_a_percent_below_100_and_0_by_default() {
     let file = with_files(&["--config", "c.yaml"], no_env, &files).unwrap();
     assert_eq!(file.overtake_share_percent, 10, "the general value");
     assert_eq!(file.for_family(ModelFamily::FlashNext).unwrap().overtake_share_percent, 40, "Flash-Next's own");
-    assert_eq!(config(&["--qwen38flashnext-model-overtake-share", "50"]).overtake_share_percent, 0, "scoped to Flash-Next");
+    assert_eq!(config(&["--qwen38flashnext-model-overtake-share", "50"]).overtake_share_percent, 25, "scoped to Flash-Next");
     for bad in ["100", "150", "-1", "0.5", "half"] {
         let err = refused(&["--model-overtake-share", bad]);
         assert!(err.contains("--model-overtake-share") && err.contains(bad), "{bad}: {err}");

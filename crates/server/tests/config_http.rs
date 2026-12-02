@@ -199,7 +199,7 @@ async fn a_patch_with_one_reload_field_reloads_with_the_whole_patch() {
 
 /// GitHub #769: the overtake bench's patch, `{"model":{"overtake_share":N}}`,
 /// reloads the model with the share, which `GET /v1/config` then reads back
-/// beside the pass cap the file named.
+/// beside the pass cap the file named; before it, the default, 25 (#777).
 #[tokio::test]
 async fn an_overtake_share_patch_reloads_and_reads_back() {
     let path = config_file("overtake", "model:
@@ -208,7 +208,7 @@ async fn an_overtake_share_patch_reloads_and_reads_back() {
     let loader = MockLoader::new();
     let app = server_on(&loader, started(&["--config", path.to_str().unwrap(), "--profile", "none"])).app();
     let (_, document) = send(&app, Method::GET, "/v1/config", None).await;
-    assert_eq!((document["model"]["overtake_share"].clone(), document["model"]["overtake_max_passes"].clone()), (json!(0), json!(3)));
+    assert_eq!((document["model"]["overtake_share"].clone(), document["model"]["overtake_max_passes"].clone()), (json!(25), json!(3)));
     let (status, applied) = send(&app, Method::PATCH, "/v1/config", Some(json!({ "model": { "overtake_share": 20 } }))).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{applied}");
     assert_eq!(applied["applied"], "reload");

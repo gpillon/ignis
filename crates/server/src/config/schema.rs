@@ -395,7 +395,7 @@ config_group! {
         /// request whose whole uncached prompt fits one chunk prefills in the
         /// next call and then decodes, and the prompt resumes where it
         /// stopped. 0 is none: the prompt prefills to its end first.
-        overtake_share: Percent = 0, between(0, 99), ALL, [Visible, Patchable, ReloadRequired, Scoped];
+        overtake_share: Percent = ignis_core::concrete::DEFAULT_OVERTAKE_SHARE_PERCENT, between(0, 99), ALL, [Visible, Patchable, ReloadRequired, Scoped];
         /// How many overtakes may pass a waiting request that could have
         /// overtaken too and arrived before them; then it goes first.
         overtake_max_passes: Passes = ignis_core::concrete::DEFAULT_OVERTAKE_MAX_PASSES, at_least(1), ALL, [Visible, Patchable, ReloadRequired, Scoped];

@@ -183,7 +183,7 @@ impl Default for EngineShape {
             // card finds room for a wider one.
             prefill_chunk_solo: crate::config::SoloWidth::Auto,
             decode_share_percent: None,
-            overtake_share_percent: 0,
+            overtake_share_percent: ignis_core::concrete::DEFAULT_OVERTAKE_SHARE_PERCENT,
             overtake_max_passes: ignis_core::concrete::DEFAULT_OVERTAKE_MAX_PASSES,
             max_context: ignis_runtime::DEFAULT_MAX_CONTEXT,
             default_max_tokens: crate::config::DEFAULT_MAX_TOKENS,

@@ -248,7 +248,7 @@ resumes where it stopped. See
 [overtakes](../configuration/context-and-speculation.md#overtakes).
 
 **Overtake share.** The part of a prompt's prefill time overtakes may take
-from it (`--model-overtake-share`); 0, the default, is none. See
+from it (`--model-overtake-share`), 25% by default; 0 is none. See
 [overtakes](../configuration/context-and-speculation.md#overtakes).
 
 **Pending token.** The token a sequence has drawn and not yet sent: the next

@@ -369,6 +369,12 @@ pub const DEFAULT_SERVING_CHUNK_TOKENS: u32 = 1024;
 /// with [`FinishReason::Error`].
 pub const MAX_PREFILL_ATTEMPTS: u32 = 3;
 
+/// The overtake share `ignis-server` runs with when nothing sets one, in
+/// percent (spec #767, GitHub #777): the value measured on the RTX 5090
+/// (docs/findings/2026-12-02-the-overtake-share-measured-on-the-rtx-5090.md),
+/// the server's `model.overtake_share`. The scheduler's own default stays 0.
+pub const DEFAULT_OVERTAKE_SHARE_PERCENT: u32 = 25;
+
 /// How many overtakes may pass a waiting request by default before it goes
 /// first in the next one (spec #767, GitHub #769): the scheduler's default
 /// and the server's `model.overtake_max_passes`.

@@ -123,6 +123,7 @@ prefill, the same quarter of the round the decode share already gives up.
 
 ## Implications
 
+- The owner made 25 the default (`model.overtake_share`, 2026-12-03, #777).
 - A default above 0 is the visible change of spec #767: the conversation a
   developer types while an agent's long prompt prefills answers in about a
   second instead of after it.
@@ -146,7 +147,7 @@ prefill, the same quarter of the round the decode share already gives up.
 
 ## Follow-ups
 
-- #777: the owner's decision on the default, with its docs and changelog.
+- #777: decided, 25.
 - The bench's scene on a two-lane profile: neighbours refused with 503 void every
   `rtx-16gb` run; a scene with fewer concurrent requests there, or retries, would
   measure them.
