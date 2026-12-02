@@ -1754,6 +1754,55 @@ fn the_share_counts_the_overtaking_call_and_not_the_restore_beside_the_holder() 
 }
 
 #[test]
+fn a_kv_disk_claim_comes_back_beside_the_holder_only_while_the_disk_is_idle() {
+    // KV-RAM holds one blob, and a device checkpoint that finds it full sends
+    // the one there to the disk and is given up. Four short conversations:
+    // B's checkpoint sends A's to the disk, C's goes to KV-RAM, and D's sends
+    // C's to the disk, eight advances of writing, for a request needing the
+    // whole pool, cancelled once it entered. The holder starts while that
+    // write is under way: A's next turn, its claim on the disk, starts coming
+    // back only once the write is done, never two transfers at once.
+    let config = SchedulerConfig {
+        overtake_share: 0.5,
+        kv_disk_capacity_bytes: 8 * disk_file_bytes(1),
+        kv_disk_restore_floor_tokens: 16,
+        ..tight(1)
+    };
+    let (mut sched, compute) = quick(config, MockCompute::new().with_disk(disk_of(8)));
+    for (start, pressure) in [(1, 100_000), (20_000, 300_000), (40_000, 500_000)] {
+        sched.submit(turn(tokens(start, 70), 66), RequestClass::Interactive).unwrap();
+        advance_until_idle(&mut sched);
+        sched.submit(whole_pool(pressure), RequestClass::Interactive).unwrap();
+        advance_until_idle(&mut sched);
+    }
+    let a = DiskBlob::Checkpoint(0);
+    assert_eq!(compute.disk_files().keys().copied().collect::<Vec<_>>(), vec![a], "A's checkpoint is on the disk");
+    sched.submit(turn(tokens(60_000, 70), 66), RequestClass::Interactive).unwrap();
+    advance_until_idle(&mut sched);
+    let pressure = sched.submit(whole_pool(700_000), RequestClass::Interactive).unwrap();
+    sched.advance();
+    assert_eq!(compute.disk_transfers(), 1, "C's checkpoint is on its way to the disk");
+    assert!(sched.cancel(pressure));
+
+    let from = compute.prefill_calls().len();
+    let holder = sched.submit(input(tokens(200_000, 4 * 24), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let waiter = sched.submit(input([tokens(1, 66), tokens(80_000, 3)].concat(), 2), RequestClass::Interactive).unwrap();
+    let mut events = Vec::new();
+    let mut restored_beside = false;
+    while sched.prefill_progress(holder).is_some_and(|p| p < 4 * 24) {
+        events.extend(sched.advance());
+        assert!(compute.disk_transfers() <= 1, "one transfer at a time");
+        restored_beside |= sched.in_transfer(waiter);
+    }
+    events.extend(advance_until_idle(&mut sched));
+    assert!(restored_beside, "its restore started beside the holder once the write was done");
+    assert_eq!(compute.disk_restores(), vec![a]);
+    assert_eq!(reused(&events, waiter), vec![(ReuseSource::Disk, 66)]);
+    assert!(queue_of(&events, waiter).overtook, "and it overtook once landed");
+}
+
+#[test]
 fn a_kv_disk_claimant_whose_holder_finishes_first_enters_as_any_request() {
     let (mut sched, compute) = on_disk(0.5, disk_of(8));
     checkpoint_on_disk(&mut sched);

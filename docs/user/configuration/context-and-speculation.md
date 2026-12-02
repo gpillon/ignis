@@ -149,9 +149,10 @@ on the device and resumes where it stopped
 - **From KV-disk.** A follow-up whose prompt checkpoint is on KV-disk starts
   reading it back while the long prompt prefills, so the read overlaps its
   wait. The read starts at a chunk boundary when the prompt could overtake
-  but for where its state is, no other copy onto the device is under way, and
-  its whole bound fits on the device beside the room the waiting prompts
-  ranked above it need, nothing moved for it. It holds that room while the
+  but for where its state is, the disk is idle (no other read and no write
+  under way, a write of retained state included), and its whole bound fits
+  on the device beside the room the waiting prompts ranked above it need,
+  nothing moved for it. It holds that room while the
   read runs, as any read back from the disk does, and overtakes at the first
   boundary after its state landed. The share counts that overtaking call, not
   the read, which ran beside the long prompt's chunks. If the long prompt

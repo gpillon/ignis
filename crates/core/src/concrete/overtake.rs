@@ -217,9 +217,10 @@ impl ConcreteScheduler {
         }
         let allows = self.overtakes.ledger.is_some_and(|ledger| ledger.allows(share));
         // GitHub #775: a claim on KV-disk starts coming back whatever the
-        // share's account, its restore taking none of the holder's time; one
-        // restore at a time, as ever.
-        let restores = self.disk.is_some() && !self.moving_in();
+        // share's account, its restore taking none of the holder's time, only
+        // while the disk channel is idle: no restore and no write, not even
+        // one for retained state, under way.
+        let restores = self.disk.is_some() && !self.disk_busy();
         if !allows && !restores {
             return None;
         }
