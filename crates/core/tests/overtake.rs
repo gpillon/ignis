@@ -969,7 +969,13 @@ fn an_overtaker_cancelled_between_its_calls_ends_its_overtake() {
     assert!(sched.cancel(turn));
     // The holder's next chunk follows, and the next overtake is another's.
     let short = sched.submit(input(tokens(10_000, 3), 2), RequestClass::Interactive).unwrap();
-    advance_until_idle(&mut sched);
+    let events = advance_until_idle(&mut sched);
+    // Each its one event: the cancelled turn's with its one call. At 90 %
+    // the holder's 1 s allows 9 s.
+    assert_eq!(
+        overtake_events(&events),
+        vec![(holder, vec![turn], 1_000_000, 8_000_000), (holder, vec![short], 1_000_000, 7_000_000)]
+    );
     assert_eq!(
         calls_from(&compute, 0),
         vec![
@@ -996,9 +1002,11 @@ fn a_failed_remainder_call_ends_its_overtake_and_the_holder_resumes_at_its_offse
     sched.advance();
     assert_eq!(calls_from(&compute, 1), vec![vec![(turn, 0, 32)]]);
     compute.fail_prefill(turn);
-    sched.advance();
+    let events = sched.advance();
     assert_eq!(sched.request_state(turn), Some(RequestState::Done));
     assert_eq!(sched.prefill_progress(holder), Some(WIDE), "untouched");
+    // Its one event, with both calls' time, the failed one's included.
+    assert_eq!(overtake_events(&events), vec![(holder, vec![turn], 2_000_000, 7_000_000)]);
     advance_until_idle(&mut sched);
     assert_eq!(pattern(&compute, holder, 0), "HOHHH");
     assert_eq!(sched.kv_used_pages(), 0);
