@@ -174,10 +174,10 @@ fn a_mixed_workload_makes_the_same_prefill_calls_in_the_same_order() {
         .submit(input(tokens(100_000, 1272), None, 8), RequestClass::Interactive)
         .unwrap();
     run_to_idle(&mut sched);
-    // Another conversation's first turn, retained on the device: 40 tokens,
-    // opener at 37.
+    // Another conversation's first turn, retained on the device: 100 tokens,
+    // opener at 90.
     let kept = sched
-        .submit(input(tokens(10_000, 40), Some(37), 4), RequestClass::Interactive)
+        .submit(input(tokens(10_000, 100), Some(90), 4), RequestClass::Interactive)
         .unwrap();
     run_to_idle(&mut sched);
 
@@ -199,10 +199,11 @@ fn a_mixed_workload_makes_the_same_prefill_calls_in_the_same_order() {
     let plain_agent = sched
         .submit(input(tokens(300_100, 12), None, 4), RequestClass::Agent)
         .unwrap();
-    // The kept conversation's next turn: its opener, then 23 new tokens.
+    // The kept conversation's next turn: its opener, then 23 new tokens. Its
+    // prompt is wider than a chunk, its tail past the claim is not.
     let device_claimant = sched
         .submit(
-            input([tokens(10_000, 37), tokens(10_500, 23)].concat(), Some(57), 4),
+            input([tokens(10_000, 90), tokens(10_500, 23)].concat(), Some(110), 4),
             RequestClass::Interactive,
         )
         .unwrap();
@@ -248,9 +249,9 @@ fn a_mixed_workload_makes_the_same_prefill_calls_in_the_same_order() {
         vec![("spilled", 1150, 50)],
         vec![("pressure", 0, 1264)],
         vec![("pressure", 1264, 8)],
-        vec![("kept", 0, 32)],
-        vec![("kept", 32, 5)],
-        vec![("kept", 37, 3)],
+        vec![("kept", 0, 80)],
+        vec![("kept", 80, 10)],
+        vec![("kept", 90, 10)],
         vec![("decoder", 0, 10)],
         // The holder, alone, at the serving width while the queue waits; its
         // last chunks cut at its publish point.
@@ -261,10 +262,11 @@ fn a_mixed_workload_makes_the_same_prefill_calls_in_the_same_order() {
         vec![("holder", 256, 32)],
         vec![("holder", 288, 12)],
         // The fresh batch: Interactive before Agent, then arrival; the
-        // claimants from their claims; ended by the KV-RAM claimant's chunk.
+        // claimants from their claims, the device claimant's tail within a
+        // chunk; ended by the KV-RAM claimant's, which is not.
         vec![
             ("plain_interactive", 0, 10),
-            ("device_claimant", 37, 11),
+            ("device_claimant", 90, 6),
             ("question", 0, 16),
             ("warm", 0, 16),
             ("plain_agent", 0, 12),
@@ -272,8 +274,8 @@ fn a_mixed_workload_makes_the_same_prefill_calls_in_the_same_order() {
         ],
         // Its members cut at a publish point or an opener, one an advance, in
         // arrival order.
-        vec![("device_claimant", 48, 9)],
-        vec![("device_claimant", 57, 3)],
+        vec![("device_claimant", 96, 14)],
+        vec![("device_claimant", 110, 3)],
         vec![("kv_ram_claimant", 1214, 18)],
         vec![("kv_ram_claimant", 1232, 8)],
         vec![("kv_ram_claimant", 1240, 10)],
@@ -287,7 +289,7 @@ fn a_mixed_workload_makes_the_same_prefill_calls_in_the_same_order() {
 
     // What the workload exercised, so the sequence above covers it.
     assert_eq!(compute.spilled_checkpoints(), vec![spilled], "the pressure's room came from retained state");
-    assert_eq!(reuses(&events, device_claimant), vec![(ReuseSource::Device, 37)]);
+    assert_eq!(reuses(&events, device_claimant), vec![(ReuseSource::Device, 90)]);
     assert_eq!(reuses(&events, kv_ram_claimant), vec![(ReuseSource::KvRam, 1150)]);
     assert_eq!(finish(&events, question), (FinishReason::Stop, true));
     assert_eq!(finish(&events, warm), (FinishReason::Stop, false));
