@@ -17,9 +17,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ignis_core::types::{
-    DecodeParams, RequestClass, RequestId, RequestInput, RequestState, SchedEvent, TokenId,
+    DecodeParams, FinishReason, RequestClass, RequestId, RequestInput, RequestState, SchedEvent, TokenId,
 };
-use ignis_core::checkpoint::ReuseSource;
+use ignis_core::checkpoint::{RetainedStateOperation, ReuseSource};
 use ignis_core::disk::disk_file_bytes;
 use ignis_core::retained_slot::RetainedSkip;
 use ignis_core::vision::{Grid, MediaItem, Multimodal, TokenSpan};
@@ -555,19 +555,289 @@ fn while_a_holder_prefills(sched: &mut ConcreteScheduler, compute: &MockCompute,
     (pattern(compute, holder, from), waiter)
 }
 
-#[test]
-fn a_waiter_whose_claim_is_in_kv_ram_waits_for_the_holder() {
-    let (mut sched, compute) = quick(tight(4), MockCompute::new());
+// ── KV-RAM (GitHub #773) ────────────────────────────────────────────────────
+
+/// A conversation's turn of 1,100 tokens whose checkpoint, at 1,060, the
+/// device gave up to KV-RAM.
+fn checkpoint_in_kv_ram(sched: &mut ConcreteScheduler) {
     sched.submit(turn(tokens(1, 1100), 1060), RequestClass::Interactive).unwrap();
+    advance_until_idle(sched);
+    sched.submit(whole_pool(100_000), RequestClass::Interactive).unwrap();
+    advance_until_idle(sched);
+    assert!(in_kv_ram(sched, 1060), "the turn's checkpoint is in KV-RAM");
+}
+
+/// Whether KV-RAM holds a prompt checkpoint of `tokens`.
+fn in_kv_ram(sched: &ConcreteScheduler, tokens: u32) -> bool {
+    sched.checkpoint_pool().entries().iter().any(|e| e.tier == ReuseSource::KvRam && e.tokens == tokens)
+}
+
+/// Its next turn: the history up to the opener, then three new tokens.
+fn next_turn() -> RequestInput {
+    input([tokens(1, 1060), tokens(50_000, 3)].concat(), 2)
+}
+
+/// Where each job of `request` started, and what checkpoint it claimed.
+fn claims_of(compute: &MockCompute, request: RequestId) -> Vec<(u32, Option<(ReuseSource, u32)>)> {
+    compute
+        .prefill_calls()
+        .iter()
+        .flatten()
+        .filter(|job| job.request == request)
+        .map(|job| (job.start_position, job.checkpoint.map(|claim| (claim.source, claim.tokens))))
+        .collect()
+}
+
+/// What `request` resumed from, as the scheduler reported it.
+fn reused(events: &[SchedEvent], request: RequestId) -> Vec<(ReuseSource, u32)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            SchedEvent::StateReused { request: r, source, tokens, .. } if *r == request => Some((*source, *tokens)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_waiter_whose_claim_is_a_kv_ram_checkpoint_overtakes_and_its_copy_runs_inside_its_call() {
+    let (mut sched, compute) = quick(tight(4), MockCompute::new());
+    checkpoint_in_kv_ram(&mut sched);
+    let from = compute.prefill_calls().len();
+    let holder = sched.submit(input(tokens(200_000, 16), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let waiter = sched.submit(next_turn(), RequestClass::Interactive).unwrap();
+
+    let events = sched.advance();
+    // The overtaking call is the waiter's alone, and its one job restores
+    // the checkpoint from KV-RAM: the copy runs inside the call.
+    assert_eq!(calls_from(&compute, from + 1), vec![vec![(waiter, 1060, 3)]]);
+    assert_eq!(claims_of(&compute, waiter), vec![(1060, Some((ReuseSource::KvRam, 1060)))]);
+    assert_eq!(reused(&events, waiter), vec![(ReuseSource::KvRam, 1060)], "restored by the call that overtook");
+    assert_eq!(sched.prefill_progress(waiter), Some(1063), "its whole prompt");
+    assert_eq!(sched.prefill_progress(holder), Some(4), "the holder is where it was");
+    assert!(compute.returned_prefixes().is_empty(), "nothing came back before the call");
+
+    advance_until_idle(&mut sched);
+    assert_eq!(pattern(&compute, holder, from), "HOHHH");
+}
+
+#[test]
+fn the_share_counts_an_overtaking_call_with_its_kv_ram_copy() {
+    // A call takes 1 ms and a KV-RAM copy 2 ms more, so the overtake that
+    // restores the checkpoint takes 3 ms. At a share of 50% overtakes may
+    // spend what the holder did: after the holder's first chunk the copy's
+    // overtake starts, and the holder's chunks bring its own time to 4 ms
+    // before the plain waiter's 1 ms overtake may start. Were the copy left
+    // out, that would be after its second.
+    let compute = Arc::new(
+        MockCompute::new()
+            .with_virtual_time(Duration::from_millis(1), Duration::from_micros(10))
+            .with_kv_ram_copy(Duration::from_millis(2)),
+    );
+    let mut sched = ConcreteScheduler::with_config(tight(4), compute.clone()).with_clock(compute.clock());
+    checkpoint_in_kv_ram(&mut sched);
+    let from = compute.prefill_calls().len();
+    let holder = sched.submit(input(tokens(200_000, 4 * 10), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let restoring = sched.submit(next_turn(), RequestClass::Interactive).unwrap();
+    let plain = sched.submit(input(tokens(60_000, 4), 2), RequestClass::Interactive).unwrap();
+    advance_until_idle(&mut sched);
+
+    assert_eq!(pattern(&compute, holder, from), "HOHHHOHHHHHH");
+    let overtakers: Vec<RequestId> =
+        calls_from(&compute, from).into_iter().filter(|call| call[0].0 != holder).map(|call| call[0].0).collect();
+    assert_eq!(overtakers, [restoring, plain]);
+    let times = compute.prefill_call_times();
+    assert!(
+        times[from + 2] - times[from + 1] >= Duration::from_millis(3),
+        "the overtaking call took its copy's time: {:?}",
+        times[from + 2] - times[from + 1]
+    );
+}
+
+/// A waiter whose prompt KV-RAM holds a checkpoint of, to 1,058 tokens, and a
+/// live sibling on the device shares 1,056 of, within KV-RAM's restore floor:
+/// submitted while a holder prefills, at `share`. Returns the holder's
+/// pattern, the waiter's first job (start, tokens, checkpoint claimed, prefix
+/// shared) and what it was reported to resume from.
+fn waiter_beside_a_kv_ram_copy_and_a_device_match(
+    share: f64,
+) -> (String, (u32, usize, Option<ReuseSource>, Option<u32>), Vec<(ReuseSource, u32)>) {
+    let (mut sched, compute) = quick(
+        SchedulerConfig {
+            overtake_share: share,
+            ..tight(4)
+        },
+        MockCompute::new(),
+    );
+    sched.submit(turn([tokens(1, 1056), tokens(50_000, 44)].concat(), 1058), RequestClass::Interactive).unwrap();
     advance_until_idle(&mut sched);
     sched.submit(whole_pool(100_000), RequestClass::Interactive).unwrap();
     advance_until_idle(&mut sched);
+    assert!(in_kv_ram(&sched, 1058));
+    let sibling = sched.submit(input(tokens(1, 1060), 100), RequestClass::Interactive).unwrap();
+    while sched.request_state(sibling) != Some(RequestState::Running) {
+        sched.advance();
+    }
     let from = compute.prefill_calls().len();
 
-    let next = input([tokens(1, 1060), tokens(50_000, 3)].concat(), 2);
-    let (pattern, waiter) = while_a_holder_prefills(&mut sched, &compute, next);
-    assert_eq!(pattern, "HHHHO");
-    assert_eq!(calls_from(&compute, from + 4), vec![vec![(waiter, 1060, 3)]], "its claim, from KV-RAM, left it three tokens");
+    let holder = sched.submit(input(tokens(200_000, 16), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let waiter = sched.submit(input([tokens(1, 1056), tokens(50_000, 3)].concat(), 2), RequestClass::Interactive).unwrap();
+    let events = advance_until_done(&mut sched, holder);
+    assert!(in_kv_ram(&sched, 1058), "the KV-RAM copy stayed where it was");
+    let first = compute.prefill_calls().iter().flatten().find(|job| job.request == waiter).map(|job| {
+        (
+            job.start_position,
+            job.tokens.len(),
+            job.checkpoint.map(|claim| claim.source),
+            job.shared_prefix.map(|prefix| prefix.tokens),
+        )
+    });
+    (pattern(&compute, holder, from), first.expect("the waiter prefilled"), reused(&events, waiter))
+}
+
+#[test]
+fn a_waiter_with_a_better_device_match_than_its_kv_ram_copy_overtakes_from_the_device() {
+    // KV-RAM's checkpoint would leave one token, the sibling's prefix three;
+    // the copy is two tokens longer, short of the restore floor, so the
+    // normal selection shares the prefix, and so does the overtake.
+    let (waited, normal, _) = waiter_beside_a_kv_ram_copy_and_a_device_match(0.0);
+    assert_eq!(waited, "HHHHO");
+    assert_eq!(normal, (1056, 3, None, Some(1056)), "the device's prefix, as the normal path takes it");
+
+    let (overtook, first, reused) = waiter_beside_a_kv_ram_copy_and_a_device_match(0.5);
+    assert_eq!(overtook, "HOHHH");
+    assert_eq!(first, normal, "the same claim");
+    assert!(reused.is_empty(), "nothing restored from KV-RAM: {reused:?}");
+}
+
+/// Whether any event in `events` gave retained state up or moved a sequence
+/// off the device.
+fn anything_given_up(events: &[SchedEvent]) -> bool {
+    anything_moved(events)
+        || events.iter().any(|e| {
+            matches!(
+                e,
+                SchedEvent::RetainedState {
+                    operation: RetainedStateOperation::Spill | RetainedStateOperation::Discard,
+                    ..
+                }
+            )
+        })
+}
+
+#[test]
+fn a_kv_ram_claimant_with_no_room_beside_the_device_s_retained_state_does_not_overtake_and_nothing_is_given_up() {
+    // Its claim restores into pages of its own: 67 for 1,063 tokens and 2 to
+    // generate. Beside the holder's 2 and another turn's checkpoint of 16
+    // there are 63 free; giving the checkpoint up would make room, which an
+    // overtake never does.
+    let (mut sched, compute) = quick(tight(4), MockCompute::new());
+    checkpoint_in_kv_ram(&mut sched);
+    sched.submit(turn(tokens(500_000, 246), 242), RequestClass::Interactive).unwrap();
+    advance_until_idle(&mut sched);
+    assert_eq!(sched.kv_used_pages(), 16, "the other turn's checkpoint holds 15 pages and its tail page");
+    let from = compute.prefill_calls().len();
+    let holder = sched.submit(input(tokens(200_000, 16), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let waiter = sched.submit(next_turn(), RequestClass::Interactive).unwrap();
+
+    let mut events = Vec::new();
+    while sched.prefill_progress(holder).is_some_and(|p| p < 16) {
+        events.extend(sched.advance());
+    }
+    assert_eq!(pattern(&compute, holder, from), "HHHH");
+    assert!(!anything_given_up(&events), "{events:?}");
+    assert_eq!(sched.kv_used_pages(), 18, "the checkpoint stayed beside the holder");
+    assert!(in_kv_ram(&sched, 1060));
+    assert_eq!(sched.request_state(waiter), Some(RequestState::Admitted));
+    assert_eq!(sched.prefill_progress(waiter), Some(0), "it claimed nothing");
+
+    // Then it enters as it would have, the checkpoint given up for it.
+    let events = advance_until_idle(&mut sched);
+    assert!(anything_given_up(&events));
+    assert_eq!(reused(&events, waiter), vec![(ReuseSource::KvRam, 1060)]);
+}
+
+#[test]
+fn a_kv_ram_claimant_does_not_overtake_ahead_of_a_moved_live_sequence_waiting_to_come_back() {
+    // The Agent's 80 pages left the device for the holder's 2, and wait for
+    // 80 free; the waiter's 67 fit in the 79 there are.
+    let (mut sched, compute) = quick(tight(4), MockCompute::new());
+    checkpoint_in_kv_ram(&mut sched);
+    let agent = sched.submit(input(tokens(300_000, 4), 1270), RequestClass::Agent).unwrap();
+    while sched.request_state(agent) != Some(RequestState::Running) {
+        sched.advance();
+    }
+    let from = compute.prefill_calls().len();
+    let holder = sched.submit(input(tokens(200_000, 16), 2), RequestClass::Interactive).unwrap();
+    sched.advance();
+    assert_eq!(sched.request_state(agent), Some(RequestState::Evicted));
+    let waiter = sched.submit(next_turn(), RequestClass::Interactive).unwrap();
+    while sched.prefill_progress(holder).is_some_and(|p| p < 16) {
+        sched.advance();
+        assert_eq!(sched.request_state(agent), Some(RequestState::Evicted));
+        assert!(in_kv_ram(&sched, 1060), "the checkpoint stays in KV-RAM beside the Agent's snapshot");
+    }
+    assert_eq!(pattern(&compute, holder, from), "HHHH");
+    assert_eq!(sched.request_state(waiter), Some(RequestState::Admitted));
+
+    let events = advance_until_idle(&mut sched);
+    assert_eq!(reused(&events, waiter), vec![(ReuseSource::KvRam, 1060)], "then it resumed from KV-RAM");
+}
+
+#[test]
+fn a_waiter_still_holding_its_kv_ram_claim_after_a_failed_call_overtakes_from_it() {
+    let (mut sched, compute) = quick(tight(4), MockCompute::new());
+    checkpoint_in_kv_ram(&mut sched);
+    let from = compute.prefill_calls().len();
+    let holder = sched.submit(input(tokens(200_000, 16), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let waiter = sched.submit(next_turn(), RequestClass::Interactive).unwrap();
+    compute.fail_prefill(waiter);
+    sched.advance();
+    assert_eq!(sched.request_state(waiter), Some(RequestState::Admitted), "its overtake failed");
+    assert_eq!(sched.prefill_progress(waiter), Some(1060), "and it kept its claim");
+
+    advance_until_idle(&mut sched);
+    assert_eq!(pattern(&compute, holder, from), "HHOHH");
+    assert_eq!(claims_of(&compute, waiter), vec![(1060, Some((ReuseSource::KvRam, 1060)))], "from the claim it kept");
+}
+
+/// A system block past KV-RAM's restore floor, then `question`'s three tokens:
+/// a member of a burst, its block retained as a prefix and no checkpoint.
+fn burst_member(question: u32) -> RequestInput {
+    RequestInput {
+        system_block_tokens: Some(1088),
+        ..input([tokens(1, 1088), tokens(question, 3)].concat(), 2)
+    }
+}
+
+#[test]
+fn a_waiter_whose_claim_brings_a_retained_prefix_back_from_kv_ram_waits_for_the_holder() {
+    // The block comes back to the device in the claim, before any call:
+    // that copy is not the overtaking call's, and room is made for the block.
+    let (mut sched, compute) = quick(tight(4), MockCompute::new());
+    let first = sched.submit(burst_member(10_000), RequestClass::Agent).unwrap();
+    advance_until_idle(&mut sched);
+    sched.submit(whole_pool(100_000), RequestClass::Interactive).unwrap();
+    advance_until_idle(&mut sched);
+    assert_eq!(compute.spilled_prefixes(), vec![(first, 1088)], "the device gave the block to KV-RAM");
+    let from = compute.prefill_calls().len();
+
+    let holder = sched.submit(input(tokens(200_000, 16), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let waiter = sched.submit(burst_member(20_000), RequestClass::Interactive).unwrap();
+    while sched.prefill_progress(holder).is_some_and(|p| p < 16) {
+        sched.advance();
+        assert!(compute.returned_prefixes().is_empty(), "the block stays in KV-RAM while the holder prefills");
+    }
+    advance_until_idle(&mut sched);
+    assert_eq!(pattern(&compute, holder, from), "HHHHO");
+    assert_eq!(compute.returned_prefixes(), vec![(first, 1088)], "then it came back");
+    assert_eq!(calls_from(&compute, from + 4), vec![vec![(waiter, 1088, 3)]], "and the waiter shares it");
 }
 
 #[test]
@@ -656,27 +926,6 @@ fn a_waiter_still_holding_its_claim_after_a_failed_call_overtakes_from_it() {
 }
 
 #[test]
-fn a_waiter_with_an_image_waits_for_the_holder() {
-    let (mut sched, compute) = scheduler(0.5);
-    let image = MediaItem {
-        grid: Grid { t: 1, h: 2, w: 2 },
-        token_span: TokenSpan { begin: 1, count: 1 },
-        patches: vec![0; 4 * 1536],
-        content_digest: [7; 32],
-    };
-    let with_image = RequestInput {
-        multimodal: Some(Arc::new(Multimodal {
-            positions: (0..3).flat_map(|_| 0..3).collect(),
-            rope_delta: -2,
-            media: vec![image],
-        })),
-        ..input(tokens(0, 3), 2)
-    };
-    let (pattern, _) = while_a_holder_prefills(&mut sched, &compute, with_image);
-    assert_eq!(pattern, "HHHHO");
-}
-
-#[test]
 fn a_warm_up_waits_for_the_holder() {
     let (mut sched, compute) = scheduler(0.5);
     let warm_up = RequestInput {
@@ -685,6 +934,145 @@ fn a_warm_up_waits_for_the_holder() {
     };
     let (pattern, _) = while_a_holder_prefills(&mut sched, &compute, warm_up);
     assert_eq!(pattern, "HHHHO");
+}
+
+// ── Images (GitHub #774) ────────────────────────────────────────────────────
+
+/// An image of `count` merged tokens at prompt tokens `begin..begin+count`.
+fn image(begin: usize, count: usize) -> MediaItem {
+    MediaItem {
+        grid: Grid { t: 1, h: 2, w: 2 * count as u32 },
+        token_span: TokenSpan { begin, count },
+        patches: vec![0; 4 * count * 1536],
+        content_digest: [begin as u8; 32],
+    }
+}
+
+/// `prompt` carrying `media`, generating up to `max` tokens.
+fn with_media(prompt: Vec<TokenId>, media: Vec<MediaItem>, max: u32) -> RequestInput {
+    let n = prompt.len() as i32;
+    RequestInput {
+        multimodal: Some(Arc::new(Multimodal {
+            positions: (0..3).flat_map(|_| 0..n).collect(),
+            rope_delta: -2,
+            media,
+        })),
+        ..input(prompt, max)
+    }
+}
+
+#[test]
+fn a_waiter_with_an_image_whose_whole_prompt_fits_one_chunk_overtakes() {
+    let (mut sched, compute) = scheduler(0.5);
+    let holder = sched.submit(input(tokens(1_000, 16), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let (progress, gdn) = (sched.prefill_progress(holder), sched.gdn_position(holder));
+    let waiter = sched.submit(with_media(tokens(0, 3), vec![image(1, 1)], 2), RequestClass::Interactive).unwrap();
+
+    sched.advance();
+    assert_eq!(calls_from(&compute, 1), vec![vec![(waiter, 0, 3)]], "its whole prompt, image included, in one call");
+    assert!(compute.prefill_calls()[1][0].multimodal.is_some(), "the call carries its image");
+    // The holder as it stood at its chunk boundary.
+    assert_eq!(sched.request_state(holder), Some(RequestState::Prefilling));
+    assert_eq!((sched.prefill_progress(holder), sched.gdn_position(holder)), (progress, gdn));
+
+    advance_until_idle(&mut sched);
+    assert_eq!(pattern(&compute, holder, 0), "HOHHH");
+    assert_eq!(calls_from(&compute, 2)[0], vec![(holder, 4, 4)], "the holder from its exact offset");
+}
+
+#[test]
+fn a_waiter_with_two_images_waits_though_its_tokens_would_fit_one_chunk() {
+    // Three tokens, as the one that overtakes above, but a chunk carries one
+    // image: its prompt takes two calls.
+    let (mut sched, compute) = scheduler(0.5);
+    let two_images = with_media(tokens(0, 3), vec![image(0, 1), image(2, 1)], 2);
+    let (pattern, waiter) = while_a_holder_prefills(&mut sched, &compute, two_images);
+    assert_eq!(pattern, "HHHHOO");
+    assert_eq!(calls_from(&compute, 4), vec![vec![(waiter, 0, 2)], vec![(waiter, 2, 1)]]);
+}
+
+#[test]
+fn a_waiter_with_an_image_waits_while_a_prompt_on_the_device_stops_inside_its_own() {
+    // The holder's first chunk ends inside its image, whose encoding it keeps
+    // in the embedding pool until its next chunk covers the rest, and a pool
+    // of one image has no room for another: a text waiter overtakes there,
+    // the image waiter, first in the order, only past the holder's image.
+    let (mut sched, compute) = scheduler(0.99);
+    let holder = sched.submit(with_media(tokens(1_000, 16), vec![image(2, 6)], 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let pictured = sched.submit(with_media(tokens(0, 3), vec![image(1, 1)], 2), RequestClass::Interactive).unwrap();
+    let text = sched.submit(input(tokens(2_000, 3), 2), RequestClass::Interactive).unwrap();
+
+    let events = advance_until_idle(&mut sched);
+    assert_eq!(
+        calls_from(&compute, 0),
+        vec![
+            vec![(holder, 0, 4)],
+            vec![(text, 0, 3)],
+            vec![(holder, 4, 4)],
+            vec![(pictured, 0, 3)],
+            vec![(holder, 8, 4)],
+            vec![(holder, 12, 4)],
+        ]
+    );
+    // It waited, and answered.
+    assert!(!events.iter().any(|e| matches!(e, SchedEvent::Done { reason: FinishReason::Error, .. })));
+    assert_eq!(emitted(&events, pictured).len(), 2);
+}
+
+#[test]
+fn a_follow_up_whose_image_the_device_retained_overtakes_a_prompt_inside_its_own() {
+    // Its claim covers its image: what is left to prefill is text, and
+    // encodes nothing.
+    let (mut sched, compute) = quick(tight(0), MockCompute::new());
+    let first = RequestInput {
+        opener_tokens: Some(32),
+        ..with_media(tokens(1, 40), vec![image(5, 10)], 4)
+    };
+    sched.submit(first, RequestClass::Interactive).unwrap();
+    advance_until_idle(&mut sched);
+    let from = compute.prefill_calls().len();
+
+    let holder = sched.submit(with_media(tokens(200_000, 16), vec![image(2, 6)], 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let next = with_media([tokens(1, 32), tokens(50_000, 3)].concat(), vec![image(5, 10)], 2);
+    let waiter = sched.submit(next, RequestClass::Interactive).unwrap();
+    advance_until_idle(&mut sched);
+    assert_eq!(pattern(&compute, holder, from), "HOHHH");
+    assert_eq!(calls_from(&compute, from + 1)[0], vec![(waiter, 32, 3)], "from the checkpoint past its image");
+}
+
+#[test]
+fn the_share_counts_an_overtakers_image_encode() {
+    // At 50% overtakes may spend as much as the holder's own time. A call
+    // takes a second and an image's encode two more: the first overtake
+    // spends three, so the next waits for the holder's fourth second, where
+    // after a text overtake it would wait for its second.
+    let compute = Arc::new(MockCompute::new().with_virtual_time(CALL, ROUND).with_encode_time(CALL * 2));
+    let mut sched = ConcreteScheduler::with_config(SchedulerConfig { overtake_share: 0.5, ..config() }, compute.clone())
+        .with_clock(compute.clock());
+    let holder = sched.submit(input(tokens(1_000, 24), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let waiters: Vec<RequestId> = (0..2)
+        .map(|n| {
+            let prompt = with_media(tokens(10_000 + 100 * n, 3), vec![image(1, 1)], 2);
+            sched.submit(prompt, RequestClass::Interactive).unwrap()
+        })
+        .collect();
+
+    let events = advance_until_idle(&mut sched);
+    assert_eq!(pattern(&compute, holder, 0), "HOHHHOHH");
+    assert_eq!(overtakers(&compute, holder), waiters);
+    // Each encode ran inside its overtaking call.
+    let encodes: Vec<(RequestId, u64)> = events
+        .iter()
+        .filter_map(|e| match e {
+            SchedEvent::PrefillChunk { request, encode_micros, .. } if *encode_micros > 0 => Some((*request, *encode_micros)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(encodes, waiters.iter().map(|&w| (w, 2_000_000)).collect::<Vec<_>>());
 }
 
 // ── Failures and cancels ────────────────────────────────────────────────────

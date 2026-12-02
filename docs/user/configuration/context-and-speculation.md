@@ -121,8 +121,27 @@ on the device and resumes where it stopped
   for its bound and a slot on the device. Either class may overtake a prompt
   of either class. The cache it starts from is the one it would take anyway,
   so a follow-up whose history the device retained costs only its new tokens.
-- **Which wait as before, in 0.11.3.** A prompt with an image, one whose
-  retained state is in KV-RAM or on the disk, and a warm-up. No overtake runs
+- **Images.** From 0.11.3 a prompt with an image overtakes too, when its
+  tokens past the cache, the image's included, fit one chunk. A chunk carries
+  one image, so a prompt with two images in that part waits. Its image is
+  encoded in the overtaking call, and the encode counts in the share. It also
+  waits while a prompt on the device stopped inside its own image: that
+  picture's encoding stays in the
+  [embedding pool](vision.md#where-the-vision-tower-and-the-embedding-pool-live)
+  until that prompt's chunks get past the image, and the pool may have room
+  for one image only. A
+  follow-up whose image lies in the history the device retained has only
+  text left to prefill, and overtakes as any prompt.
+- **From KV-RAM.** A follow-up whose history was moved to KV-RAM, the
+  [prompt checkpoint](../concepts/kv-cache-and-prompt-reuse.md#what-is-kept)
+  it would resume from anyway, overtakes too: the copy back to the device runs
+  inside its overtaking call and counts in the overtakes' time below, and the
+  KV pages the copy fills must be free on the device for its whole bound. A
+  match the device holds is still taken over a KV-RAM copy that is not longer
+  by the [restore floor](../concepts/kv-cache-and-prompt-reuse.md#where-it-lives-three-tiers).
+- **Which wait as before, in 0.11.3.** A prompt whose retained state is on
+  the disk, one sharing a block (a system prompt and its tools) that has to
+  come back from KV-RAM first, and a warm-up. No overtake runs
   while a sequence moved to host RAM or the disk waits to come back or is
   coming back, or while a move off the device makes room for another request.
 - **The order.** Interactive before Agent, then the fewest tokens left to

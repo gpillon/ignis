@@ -9,6 +9,8 @@
 //!   site of its own: fresh, its uncached tail within one chunk at this
 //!   advance's width after the normal claim selection, and fitting without
 //!   anything evicted: KV pages, a resident slot, and a lane when it decodes.
+//!   A tail with a media item also waits while a request on the device
+//!   holds an item part-way in the embedding pool (GitHub #774).
 //! - **When.** While the overtake share allows it ([`Ledger`]), the holder is
 //!   on the device, no move off the device is making room for another
 //!   request, and no moved live sequence waits to come back or is coming
@@ -273,13 +275,12 @@ impl ConcreteScheduler {
         if r.input.warm_up {
             return None;
         }
-        // Media items wait as today: their tokens and their encode are #774's.
-        if r.input.multimodal.is_some() {
-            return None;
-        }
         let claim = self.overtake_claim(i);
-        // A claim in KV-RAM waits as today: its copy back is #773's.
-        if claim.source == Some(ReuseSource::KvRam) {
+        // A KV-RAM prompt checkpoint overtakes, its copy back inside the
+        // overtaking call (GitHub #773). A retained prefix that comes back
+        // from KV-RAM waits as today: its copy runs in the claim, outside the
+        // call and the share, and it may give retained state up for its room.
+        if claim.returns {
             return None;
         }
         // A claim on KV-disk, landed or not, waits as today: its restore is
@@ -288,9 +289,18 @@ impl ConcreteScheduler {
             return None;
         }
         let r = &self.requests[i];
-        // Its whole uncached tail in this one call.
+        // Its whole uncached tail in this one call, by the chunk's own cut: a
+        // chunk carries one media item, so a tail with two does not fit.
         let tail = r.input.tokens.len() as u32 - claim.tokens;
         if chunk_take_from(r, claim.tokens, width) < tail {
+            return None;
+        }
+        // A media item in its tail is encoded in its call (GitHub #774), and
+        // has room in the embedding pool for sure only while no request on
+        // the device holds an item there.
+        if r.input.multimodal.as_ref().is_some_and(|m| m.chunk_media(claim.tokens, tail).is_some())
+            && self.a_media_item_is_held()
+        {
             return None;
         }
         // Room without eviction: KV pages and a resident slot now, by the
@@ -320,6 +330,7 @@ impl ConcreteScheduler {
                 source: Some(ReuseSource::Disk),
                 tokens: r.prefill_progress,
                 shared_pages: 0,
+                returns: false,
             };
         }
         // A claim held: the prefill starts at it, and the reservation already
@@ -334,10 +345,30 @@ impl ConcreteScheduler {
                 source: Some(source),
                 tokens: r.prefill_progress,
                 shared_pages: 0,
+                returns: false,
             };
         }
         let choice = self.choose_claim(i);
         choice.predicted(&self.prefix)
+    }
+
+    /// Whether a request on the device stopped inside one of its media items
+    /// (GitHub #774). Its chunks keep that item's encoding held in the
+    /// embedding pool until one covers the item's last placeholder, and an
+    /// encode makes room only by letting go of encodings nobody holds. With
+    /// none held, a new item always fits, the load sizing the pool for one;
+    /// with one held, a pool of that size has no room, and an overtaker's
+    /// encode would fail its call.
+    fn a_media_item_is_held(&self) -> bool {
+        self.requests.iter().filter(|r| r.resident).any(|r| {
+            let at = r.prefill_progress as usize;
+            r.input.multimodal.as_ref().is_some_and(|m| {
+                m.media.iter().any(|item| {
+                    let span = item.token_span;
+                    span.begin < at && at < span.begin + span.count
+                })
+            })
+        })
     }
 
     /// Whether a moved live sequence waits to come back, or is coming back
