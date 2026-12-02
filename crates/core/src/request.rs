@@ -288,6 +288,12 @@ pub struct Request {
     /// overtaken too, having arrived before them (spec #767, GitHub #769): at
     /// the scheduler's `overtake_max_passes` it goes first in the next one.
     pub overtake_passes: u32,
+    /// When the scheduler took the request in (GitHub #770): the queue time
+    /// the request log reports runs from here to its first prefill call.
+    pub submitted_at: Option<std::time::Instant>,
+    /// Whether a prefill call of it has run (GitHub #770), so the queue time
+    /// is reported once.
+    pub prefill_started: bool,
 }
 
 /// A request's progress through its grammar before its first token (GitHub
@@ -355,6 +361,8 @@ impl Request {
             prefill_failures: 0,
             prefill_first_error: None,
             overtake_passes: 0,
+            submitted_at: None,
+            prefill_started: false,
         }
     }
 

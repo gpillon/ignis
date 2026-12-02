@@ -508,3 +508,40 @@ async fn a_request_that_ends_on_its_first_token_reports_its_prefill_on_the_done_
         assert!(done["attributes"]["lane"].is_null(), "solo {solo:?}: it held no lane: {done}");
     }
 }
+
+/// GitHub #770: every request's line reports the time from its submission to
+/// its first prefill call, with the overtake share at 0 (the default) too,
+/// and says it did not overtake and was never passed.
+#[tokio::test]
+async fn every_request_line_reports_its_wait_for_the_prefill_with_the_share_at_0() {
+    let (log_sink, _guard) = capture_events();
+    let engine = engine_with_chunk(4);
+    let (_, mut rx) = engine.submit(input((1..=10).collect(), 2), RequestClass::Interactive).await.expect("submit");
+    let (ended, mut rx_ended) =
+        engine.submit(input((1..=10).collect(), 1), RequestClass::Interactive).await.expect("submit");
+    collect_tokens(&mut rx, Duration::from_secs(5)).await.expect("the request completes");
+    collect_tokens(&mut rx_ended, Duration::from_secs(5)).await.expect("the request completes");
+    until_logged(&log_sink, |events| {
+        has_event(events, "ignis.request.admitted")
+            && events.iter().any(|e| e["event_name"] == "ignis.request.done" && e["attributes"]["request_id"] == ended)
+    })
+    .await;
+
+    let logged = events(&log_sink);
+    let admitted = logged.iter().find(|e| e["event_name"] == "ignis.request.admitted").expect("an admitted event");
+    assert!(admitted["attributes"]["prefill_wait_ms"].is_u64(), "{admitted}");
+    assert_eq!(admitted["attributes"]["prefill_overtook"], false);
+    assert_eq!(admitted["attributes"]["prefill_passed"], 0);
+    // One that never took a lane says it on its done line.
+    let done = logged
+        .iter()
+        .find(|e| e["event_name"] == "ignis.request.done" && e["attributes"]["request_id"] == ended)
+        .expect("a done event");
+    assert!(done["attributes"]["prefill_wait_ms"].is_u64(), "{done}");
+    assert_eq!(done["attributes"]["prefill_overtook"], false);
+    assert_eq!(done["attributes"]["prefill_passed"], 0);
+    assert!(
+        logged.iter().all(|e| e["event_name"] != "ignis.scheduler.overtake"),
+        "no overtake at share 0"
+    );
+}

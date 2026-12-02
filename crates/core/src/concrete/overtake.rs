@@ -66,6 +66,9 @@ impl Ledger {
 pub(super) struct Overtake {
     pub(super) holder: RequestId,
     pub(super) members: Vec<RequestId>,
+    /// The wall time of the calls so far (GitHub #770): the one event of the
+    /// overtake carries the total, however many calls it takes.
+    call_time: Duration,
 }
 
 /// The scheduler's overtakes: the share's account against the current
@@ -186,6 +189,7 @@ impl ConcreteScheduler {
         self.overtakes.running = Some(Overtake {
             holder: holder_id,
             members,
+            call_time: Duration::ZERO,
         });
         Some(admitted)
     }
@@ -292,9 +296,10 @@ impl ConcreteScheduler {
     /// Account the wall time `took` of an overtaking call, failed or not, to
     /// the share against the holder it passed (GitHub #769).
     pub(super) fn overtake_spent(&mut self, took: Duration) {
-        let Some(overtake) = &self.overtakes.running else {
+        let Some(overtake) = &mut self.overtakes.running else {
             return;
         };
+        overtake.call_time += took;
         if let Some(ledger) = self.overtakes.ledger.as_mut().filter(|ledger| ledger.holder == overtake.holder) {
             ledger.spent += took;
         }
@@ -305,7 +310,7 @@ impl ConcreteScheduler {
     /// other call is the time of the holder it leaves holding the prefill
     /// lane, the one the next advance's chunk goes to, when the call carried
     /// it.
-    pub(super) fn prefill_call_landed(&mut self, took: Duration, batch: &[usize]) {
+    pub(super) fn prefill_call_landed(&mut self, took: Duration, batch: &[usize], events: &mut Vec<SchedEvent>) {
         if self.config.overtake_share == 0.0 {
             return;
         }
@@ -316,6 +321,17 @@ impl ConcreteScheduler {
                 }),
                 "an overtake's members finish their prefill in its call"
             );
+            // GitHub #770: the overtake's one event, after its last call.
+            let share = self.config.overtake_share;
+            let balance = self.overtakes.ledger.filter(|ledger| ledger.holder == overtake.holder).map(|ledger| {
+                ledger.holder_time.as_secs_f64() * share / (1.0 - share) - ledger.spent.as_secs_f64()
+            });
+            events.push(SchedEvent::Overtake {
+                holder: overtake.holder,
+                members: overtake.members,
+                call_micros: overtake.call_time.as_micros() as u64,
+                balance_micros: (balance.unwrap_or(0.0) * 1e6).round() as i64,
+            });
             return;
         }
         let holder = self

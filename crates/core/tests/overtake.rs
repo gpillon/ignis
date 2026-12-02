@@ -753,3 +753,87 @@ fn a_holder_that_leaves_ends_the_overtakes_against_it() {
     );
     assert_eq!(sched.kv_used_pages(), 0);
 }
+
+/// Each `PrefillChunk` of `request` as (queued micros, overtook, passed).
+fn chunk_log(events: &[SchedEvent], request: RequestId) -> Vec<(Option<u64>, bool, u32)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            SchedEvent::PrefillChunk { request: r, queued_micros, overtook, passed, .. } if *r == request => {
+                Some((*queued_micros, *overtook, *passed))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn every_request_reports_its_queue_time_with_the_share_at_0_too() {
+    // GitHub #770: submitted at 1 s, the short prompt's first call starts
+    // once the holder's three more chunks and the decode rounds between are through.
+    let (mut sched, _compute) = scheduler(0.0);
+    let holder = sched.submit(input(tokens(1_000, 16), 2), RequestClass::Agent).unwrap();
+    let first = sched.advance();
+    let short = sched.submit(input(tokens(2_000, 3), 3), RequestClass::Interactive).unwrap();
+    let mut events = first;
+    events.extend(advance_until_done(&mut sched, short));
+    events.extend(advance_until_done(&mut sched, holder));
+
+    assert_eq!(chunk_log(&events, short), vec![(Some(3_010_000), false, 0)]);
+    let holder_log = chunk_log(&events, holder);
+    assert_eq!(holder_log[0], (Some(0), false, 0), "the holder's first call is at once");
+    assert!(holder_log[1..].iter().all(|&(queued, overtook, _)| queued.is_none() && !overtook));
+}
+
+#[test]
+fn an_overtaker_logs_that_it_overtook_and_a_request_passed_logs_how_often() {
+    let (mut sched, _compute) = scheduler(0.99);
+    let holder = sched.submit(input(tokens(1_000, 16), 2), RequestClass::Agent).unwrap();
+    let mut events = sched.advance();
+    let agent = sched.submit(input(tokens(2_000, 2), 2), RequestClass::Agent).unwrap();
+    let chat = sched.submit(input(tokens(3_000, 2), 2), RequestClass::Interactive).unwrap();
+    events.extend(advance_until_done(&mut sched, holder));
+    events.extend(advance_until_done(&mut sched, agent));
+
+    // The chat goes first and passes the agent, which arrived before it; it
+    // is queued 0 s, the agent 1.01 s (the chat's call and a decode round).
+    assert_eq!(chunk_log(&events, chat), vec![(Some(0), true, 0)]);
+    assert_eq!(chunk_log(&events, agent), vec![(Some(1_010_000), true, 1)]);
+    assert!(chunk_log(&events, holder).iter().all(|&(_, overtook, passed)| !overtook && passed == 0));
+}
+
+fn overtake_events(events: &[SchedEvent]) -> Vec<(RequestId, Vec<RequestId>, u64, i64)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            SchedEvent::Overtake { holder, members, call_micros, balance_micros } => {
+                Some((*holder, members.clone(), *call_micros, *balance_micros))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn one_event_per_overtake_names_the_holder_the_members_the_call_time_and_the_balance() {
+    // Share 60 %: after the holder's 1 s chunk the share allows 1.5 s; the
+    // overtake's call takes 1 s, which leaves 0.5 s.
+    let (mut sched, _compute) = scheduler(0.6);
+    let holder = sched.submit(input(tokens(1_000, 16), 2), RequestClass::Agent).unwrap();
+    let mut events = sched.advance();
+    let short = sched.submit(input(tokens(2_000, 3), 2), RequestClass::Interactive).unwrap();
+    events.extend(advance_until_done(&mut sched, holder));
+    events.extend(advance_until_done(&mut sched, short));
+
+    assert_eq!(overtake_events(&events), vec![(holder, vec![short], 1_000_000, 500_000)]);
+}
+
+#[test]
+fn a_server_with_the_share_at_0_reports_no_overtake() {
+    let (mut sched, _compute) = scheduler(0.0);
+    let holder = sched.submit(input(tokens(1_000, 16), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    sched.submit(input(tokens(2_000, 3), 3), RequestClass::Interactive).unwrap();
+    let events = advance_until_done(&mut sched, holder);
+    assert!(overtake_events(&events).is_empty());
+}
