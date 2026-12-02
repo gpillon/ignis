@@ -23,10 +23,12 @@ completion" could later be undone only by rewriting the scheduler.
 - **A completed chunk boundary is a GDN resumable boundary** and a snapshot point for the sequence state. A
   lane-less `Prefilling` request is an eviction candidate there (ADR 0023).
 - **A load plans two chunk widths**, the prefill chunk while a lane is decode-ready and the solo width while none
-  is, its scratch reserved once for the wider (ADR 0030, ADR 0063).
+  is. The scratch is reserved once, at load, for the wider: serving narrows, never widens (ADR 0030). The solo
+  width's default follows the card class (ADR 0063).
 - **The decode share paces a prompt's chunks** (`model.decode_share`), so the lanes keep their part of the time
-  while a prompt prefills: one decode round per chunk left Flash-Next's other lanes at about 1 tok/s, its chunk
-  taking seconds.
+  while a prompt prefills. A share of 0 is one decode round per chunk, which left Flash-Next's other lanes at about
+  1 tok/s, its chunk taking seconds. The default keeps the lanes fluent for a reader while a long prompt's time to
+  first token under load grows by about a third instead of doubling.
 - **The prefill phase hands its events over mid-tick**, so a prompt's first token waits for the prefill alone.
 
 The scheduler's rules are in the opening comment of `crates/core/src/concrete.rs`, the overtake's in
