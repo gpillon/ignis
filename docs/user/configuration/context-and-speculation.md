@@ -120,8 +120,18 @@ long prompt keeps its state on the device and resumes where it stopped
   for its bound and a slot on the device. Either class may overtake a prompt
   of either class. The cache it starts from is the one it would take anyway,
   so a follow-up whose history the device retained costs only its new tokens.
-- **Which wait as before, in 0.11.3.** A prompt with an image, one whose
-  retained state is in KV-RAM or on the disk, and a warm-up. No overtake runs
+- **Images.** From 0.11.3 a prompt with an image overtakes too, when its
+  tokens past the cache, the image's included, fit one chunk. A chunk carries
+  one image, so a prompt with two images in that part waits. Its image is
+  encoded in the overtaking call, and the encode counts in the share. It also
+  waits while a prompt on the device stopped inside its own image: that
+  picture's encoding stays in the
+  [embedding pool](vision.md#where-the-vision-tower-and-the-embedding-pool-live)
+  until its next chunk, and the pool may have room for one image only. A
+  follow-up whose image lies in the history the device retained has only
+  text left to prefill, and overtakes as any prompt.
+- **Which wait as before, in 0.11.3.** A prompt whose retained state is in
+  KV-RAM or on the disk, and a warm-up. No overtake runs
   while a sequence moved to host RAM or the disk waits to come back or is
   coming back, or while a move off the device makes room for another request.
 - **The order.** Interactive before Agent, then the fewest tokens left to

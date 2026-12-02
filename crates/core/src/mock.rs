@@ -169,6 +169,9 @@ struct VirtualTime {
     elapsed_micros: Arc<AtomicU64>,
     prefill_call: Duration,
     decode_round: Duration,
+    /// What a prefill job that encodes a media item adds to its call
+    /// (GitHub #774), zero unless [`MockCompute::with_encode_time`].
+    media_encode: Duration,
 }
 
 impl VirtualTime {
@@ -176,6 +179,15 @@ impl VirtualTime {
     fn spend(&self, cost: Duration) -> Duration {
         let micros = cost.as_micros() as u64;
         Duration::from_micros(self.elapsed_micros.fetch_add(micros, Ordering::SeqCst))
+    }
+
+    /// What `job` spends encoding (GitHub #774): the media encode when its
+    /// chunk covers an item's first placeholder.
+    fn encode(&self, job: &PrefillJob) -> Duration {
+        let starts_item = job.multimodal.as_ref().is_some_and(|m| {
+            m.chunk_media(job.start_position, job.tokens.len() as u32).is_some_and(|chunk| chunk.first_column == 0)
+        });
+        if starts_item { self.media_encode } else { Duration::ZERO }
     }
 }
 
@@ -469,6 +481,24 @@ impl MockCompute {
                 elapsed_micros: Arc::new(AtomicU64::new(0)),
                 prefill_call,
                 decode_round,
+                media_encode: Duration::ZERO,
+            }),
+            ..self
+        }
+    }
+
+    /// A mock with virtual time whose prefill jobs encode (GitHub #774): a
+    /// job whose chunk covers a media item's first placeholder takes
+    /// `encode` more, in its call, and reports it as its `encode_micros`. The
+    /// mock keeps no encoding: every such job encodes.
+    ///
+    /// Panics on a mock without virtual time.
+    pub fn with_encode_time(self, encode: Duration) -> Self {
+        let time = self.time.clone().expect("an encode time needs MockCompute::with_virtual_time");
+        Self {
+            time: Some(VirtualTime {
+                media_encode: encode,
+                ..time
             }),
             ..self
         }
@@ -1103,6 +1133,12 @@ impl Compute for MockCompute {
     fn prefill_step(&self, jobs: &[PrefillJob]) -> Result<Vec<PrefillOutcome>, ComputeError> {
         // GitHub #769: a call takes its time whether it lands or fails.
         let started = self.time.as_ref().map(|time| time.spend(time.prefill_call));
+        // GitHub #774: and its jobs' media encodes, inside it.
+        let encodes: Vec<Duration> =
+            jobs.iter().map(|job| self.time.as_ref().map_or(Duration::ZERO, |time| time.encode(job))).collect();
+        if let Some(time) = &self.time {
+            time.spend(encodes.iter().sum());
+        }
         let mut g = self.inner.lock().unwrap();
         // GitHub #586: whatever this call draws, no earlier draw's scores
         // survive it.
@@ -1175,7 +1211,7 @@ impl Compute for MockCompute {
             .iter()
             .enumerate()
             .map(|(index, job)| PrefillOutcome {
-                encode_micros: 0,
+                encode_micros: encodes[index].as_micros() as u64,
                 // GitHub #186: a nominal, deterministic restore cost on the
                 // job that claimed a checkpoint, so the request log's
                 // `restore_ms` is observable on CPU without inventing a

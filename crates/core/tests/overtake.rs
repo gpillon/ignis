@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ignis_core::types::{
-    DecodeParams, RequestClass, RequestId, RequestInput, RequestState, SchedEvent, TokenId,
+    DecodeParams, FinishReason, RequestClass, RequestId, RequestInput, RequestState, SchedEvent, TokenId,
 };
 use ignis_core::checkpoint::ReuseSource;
 use ignis_core::disk::disk_file_bytes;
@@ -653,27 +653,6 @@ fn a_waiter_still_holding_its_claim_after_a_failed_call_overtakes_from_it() {
 }
 
 #[test]
-fn a_waiter_with_an_image_waits_for_the_holder() {
-    let (mut sched, compute) = scheduler(0.5);
-    let image = MediaItem {
-        grid: Grid { t: 1, h: 2, w: 2 },
-        token_span: TokenSpan { begin: 1, count: 1 },
-        patches: vec![0; 4 * 1536],
-        content_digest: [7; 32],
-    };
-    let with_image = RequestInput {
-        multimodal: Some(Arc::new(Multimodal {
-            positions: (0..3).flat_map(|_| 0..3).collect(),
-            rope_delta: -2,
-            media: vec![image],
-        })),
-        ..input(tokens(0, 3), 2)
-    };
-    let (pattern, _) = while_a_holder_prefills(&mut sched, &compute, with_image);
-    assert_eq!(pattern, "HHHHO");
-}
-
-#[test]
 fn a_warm_up_waits_for_the_holder() {
     let (mut sched, compute) = scheduler(0.5);
     let warm_up = RequestInput {
@@ -682,6 +661,145 @@ fn a_warm_up_waits_for_the_holder() {
     };
     let (pattern, _) = while_a_holder_prefills(&mut sched, &compute, warm_up);
     assert_eq!(pattern, "HHHHO");
+}
+
+// ── Images (GitHub #774) ────────────────────────────────────────────────────
+
+/// An image of `count` merged tokens at prompt tokens `begin..begin+count`.
+fn image(begin: usize, count: usize) -> MediaItem {
+    MediaItem {
+        grid: Grid { t: 1, h: 2, w: 2 * count as u32 },
+        token_span: TokenSpan { begin, count },
+        patches: vec![0; 4 * count * 1536],
+        content_digest: [begin as u8; 32],
+    }
+}
+
+/// `prompt` carrying `media`, generating up to `max` tokens.
+fn with_media(prompt: Vec<TokenId>, media: Vec<MediaItem>, max: u32) -> RequestInput {
+    let n = prompt.len() as i32;
+    RequestInput {
+        multimodal: Some(Arc::new(Multimodal {
+            positions: (0..3).flat_map(|_| 0..n).collect(),
+            rope_delta: -2,
+            media,
+        })),
+        ..input(prompt, max)
+    }
+}
+
+#[test]
+fn a_waiter_with_an_image_whose_whole_prompt_fits_one_chunk_overtakes() {
+    let (mut sched, compute) = scheduler(0.5);
+    let holder = sched.submit(input(tokens(1_000, 16), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let (progress, gdn) = (sched.prefill_progress(holder), sched.gdn_position(holder));
+    let waiter = sched.submit(with_media(tokens(0, 3), vec![image(1, 1)], 2), RequestClass::Interactive).unwrap();
+
+    sched.advance();
+    assert_eq!(calls_from(&compute, 1), vec![vec![(waiter, 0, 3)]], "its whole prompt, image included, in one call");
+    assert!(compute.prefill_calls()[1][0].multimodal.is_some(), "the call carries its image");
+    // The holder as it stood at its chunk boundary.
+    assert_eq!(sched.request_state(holder), Some(RequestState::Prefilling));
+    assert_eq!((sched.prefill_progress(holder), sched.gdn_position(holder)), (progress, gdn));
+
+    advance_until_idle(&mut sched);
+    assert_eq!(pattern(&compute, holder, 0), "HOHHH");
+    assert_eq!(calls_from(&compute, 2)[0], vec![(holder, 4, 4)], "the holder from its exact offset");
+}
+
+#[test]
+fn a_waiter_with_two_images_waits_though_its_tokens_would_fit_one_chunk() {
+    // Three tokens, as the one that overtakes above, but a chunk carries one
+    // image: its prompt takes two calls.
+    let (mut sched, compute) = scheduler(0.5);
+    let two_images = with_media(tokens(0, 3), vec![image(0, 1), image(2, 1)], 2);
+    let (pattern, waiter) = while_a_holder_prefills(&mut sched, &compute, two_images);
+    assert_eq!(pattern, "HHHHOO");
+    assert_eq!(calls_from(&compute, 4), vec![vec![(waiter, 0, 2)], vec![(waiter, 2, 1)]]);
+}
+
+#[test]
+fn a_waiter_with_an_image_waits_while_a_prompt_on_the_device_stops_inside_its_own() {
+    // The holder's first chunk ends inside its image, whose encoding it keeps
+    // in the embedding pool until its next chunk covers the rest, and a pool
+    // of one image has no room for another: a text waiter overtakes there,
+    // the image waiter, first in the order, only past the holder's image.
+    let (mut sched, compute) = scheduler(0.99);
+    let holder = sched.submit(with_media(tokens(1_000, 16), vec![image(2, 6)], 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let pictured = sched.submit(with_media(tokens(0, 3), vec![image(1, 1)], 2), RequestClass::Interactive).unwrap();
+    let text = sched.submit(input(tokens(2_000, 3), 2), RequestClass::Interactive).unwrap();
+
+    let events = advance_until_idle(&mut sched);
+    assert_eq!(
+        calls_from(&compute, 0),
+        vec![
+            vec![(holder, 0, 4)],
+            vec![(text, 0, 3)],
+            vec![(holder, 4, 4)],
+            vec![(pictured, 0, 3)],
+            vec![(holder, 8, 4)],
+            vec![(holder, 12, 4)],
+        ]
+    );
+    // It waited, and answered.
+    assert!(!events.iter().any(|e| matches!(e, SchedEvent::Done { reason: FinishReason::Error, .. })));
+    assert_eq!(emitted(&events, pictured).len(), 2);
+}
+
+#[test]
+fn a_follow_up_whose_image_the_device_retained_overtakes_a_prompt_inside_its_own() {
+    // Its claim covers its image: what is left to prefill is text, and
+    // encodes nothing.
+    let (mut sched, compute) = quick(tight(0), MockCompute::new());
+    let first = RequestInput {
+        opener_tokens: Some(32),
+        ..with_media(tokens(1, 40), vec![image(5, 10)], 4)
+    };
+    sched.submit(first, RequestClass::Interactive).unwrap();
+    advance_until_idle(&mut sched);
+    let from = compute.prefill_calls().len();
+
+    let holder = sched.submit(with_media(tokens(200_000, 16), vec![image(2, 6)], 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let next = with_media([tokens(1, 32), tokens(50_000, 3)].concat(), vec![image(5, 10)], 2);
+    let waiter = sched.submit(next, RequestClass::Interactive).unwrap();
+    advance_until_idle(&mut sched);
+    assert_eq!(pattern(&compute, holder, from), "HOHHH");
+    assert_eq!(calls_from(&compute, from + 1)[0], vec![(waiter, 32, 3)], "from the checkpoint past its image");
+}
+
+#[test]
+fn the_share_counts_an_overtakers_image_encode() {
+    // At 50% overtakes may spend as much as the holder's own time. A call
+    // takes a second and an image's encode two more: the first overtake
+    // spends three, so the next waits for the holder's fourth second, where
+    // after a text overtake it would wait for its second.
+    let compute = Arc::new(MockCompute::new().with_virtual_time(CALL, ROUND).with_encode_time(CALL * 2));
+    let mut sched = ConcreteScheduler::with_config(SchedulerConfig { overtake_share: 0.5, ..config() }, compute.clone())
+        .with_clock(compute.clock());
+    let holder = sched.submit(input(tokens(1_000, 24), 2), RequestClass::Agent).unwrap();
+    sched.advance();
+    let waiters: Vec<RequestId> = (0..2)
+        .map(|n| {
+            let prompt = with_media(tokens(10_000 + 100 * n, 3), vec![image(1, 1)], 2);
+            sched.submit(prompt, RequestClass::Interactive).unwrap()
+        })
+        .collect();
+
+    let events = advance_until_idle(&mut sched);
+    assert_eq!(pattern(&compute, holder, 0), "HOHHHOHH");
+    assert_eq!(overtakers(&compute, holder), waiters);
+    // Each encode ran inside its overtaking call.
+    let encodes: Vec<(RequestId, u64)> = events
+        .iter()
+        .filter_map(|e| match e {
+            SchedEvent::PrefillChunk { request, encode_micros, .. } if *encode_micros > 0 => Some((*request, *encode_micros)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(encodes, waiters.iter().map(|&w| (w, 2_000_000)).collect::<Vec<_>>());
 }
 
 // ── Failures and cancels ────────────────────────────────────────────────────
