@@ -30,6 +30,14 @@
 //!   ([`ConcreteScheduler::overtake_remainder`]), before the holder's next
 //!   chunk and with no other overtake between them. The overtake ends when
 //!   its members finished their prefill, and the share counts every call.
+//! - **From KV-disk** (GitHub #775). A waiter that could overtake but for
+//!   its claim being on KV-disk starts its restore at the holder's chunk
+//!   boundary, whatever the share's account, while no other move onto the
+//!   device is under way and its whole reservation fits beside the room held
+//!   for the entries ranked above it. It holds that room while restoring,
+//!   and once its state landed it overtakes under the same rules, or enters
+//!   as any request when the holder finished first. The share counts its
+//!   overtaking call, not the restore: that ran beside the holder's chunks.
 
 use std::cmp::Ordering;
 use std::time::Duration;
@@ -120,6 +128,9 @@ struct Waiter {
     tail: u32,
     /// Whether it was passed `overtake_max_passes` times.
     capped: bool,
+    /// Whether its claim is on KV-disk and not back on the device yet
+    /// (GitHub #775): it restores before it may overtake.
+    restores: bool,
 }
 
 /// The overtake order: a waiter at the pass cap first, by arrival; then
@@ -156,9 +167,8 @@ impl ConcreteScheduler {
         if self.overtakes.ledger.is_none_or(|ledger| ledger.holder != holder_id) {
             self.overtakes.ledger = Some(Ledger::new(holder_id));
         }
-        if !self.overtakes.ledger.is_some_and(|ledger| ledger.allows(share))
-            // The holder resumes from its state on the device.
-            || !self.requests[holder].resident
+        // The holder resumes from its state on the device.
+        if !self.requests[holder].resident
             // No room a move under way is making for another request.
             || self.moving_out()
             // Live sequences first.
@@ -166,11 +176,29 @@ impl ConcreteScheduler {
         {
             return None;
         }
-        let lanes = self.lanes_for_newcomers();
-        let mut eligible: Vec<Waiter> =
-            (0..self.requests.len()).filter_map(|i| self.overtake_waiter(i, width, lanes)).collect();
-        eligible.sort_by(overtake_order);
+        let allows = self.overtakes.ledger.is_some_and(|ledger| ledger.allows(share));
+        // GitHub #775: a claim on KV-disk starts coming back whatever the
+        // share's account, its restore taking none of the holder's time; one
+        // restore at a time, as ever.
+        let restores = self.disk.is_some() && !self.moving_in();
+        if !allows && !restores {
+            return None;
+        }
+        let mut eligible = self.overtake_waiters(width);
+        if restores
+            && let Some(waiter) = eligible.iter().find(|w| w.restores && self.fits_beside_those_above(w.index))
+        {
+            self.restore_beside_the_holder(waiter.index, events);
+            // Its room is charged now: who else fits is read again.
+            eligible = self.overtake_waiters(width);
+        }
+        if !allows {
+            return None;
+        }
+        // Only a waiter whose state is on the device overtakes.
+        eligible.retain(|w| !w.restores);
         let first = *eligible.first()?;
+        let restored = self.requests[first.index].resident;
         let admitted = self.claim_and_admit(vec![first.index], width, EntryRules::OVERTAKE, events);
         // An overtake is one chunk at this width, its reuse cuts aside: a
         // member the gate refused, or whose claim left it more than a chunk,
@@ -183,7 +211,8 @@ impl ConcreteScheduler {
         });
         debug_assert!(finishes, "an overtaker's claim left it more than one chunk at {width}");
         if admitted.is_empty() || !finishes {
-            for &i in &admitted {
+            // One whose restore from KV-disk landed keeps its sequence.
+            for &i in admitted.iter().filter(|_| !restored) {
                 self.unmaterialize(i);
             }
             return None;
@@ -283,12 +312,12 @@ impl ConcreteScheduler {
         if claim.returns {
             return None;
         }
-        // A claim on KV-disk, landed or not, waits as today: its restore is
-        // #775's.
-        if claim.source == Some(ReuseSource::Disk) {
-            return None;
-        }
         let r = &self.requests[i];
+        // A claim on KV-disk comes back before its overtake (GitHub #775):
+        // one not back yet restores beside the holder's prefill, under the
+        // tests below; one whose restore landed stands on its own sequence,
+        // its room held since the restore started.
+        let restores = claim.source == Some(ReuseSource::Disk) && !r.resident;
         // Its whole uncached tail in this one call, by the chunk's own cut: a
         // chunk carries one media item, so a tail with two does not fit.
         let tail = r.input.tokens.len() as u32 - claim.tokens;
@@ -304,8 +333,9 @@ impl ConcreteScheduler {
             return None;
         }
         // Room without eviction: KV pages and a resident slot now, by the
-        // admission's own check, and a lane once it decodes.
-        if !self.fits_for_materialization_of(r.resources.kv_pages.saturating_sub(claim.shared_pages))
+        // admission's own check, unless a restore landed in its own, and a
+        // lane once it decodes.
+        if (!r.resident && !self.fits_for_materialization_of(r.resources.kv_pages.saturating_sub(claim.shared_pages)))
             || (!r.input.ends_at_prefill() && lanes == 0)
         {
             return None;
@@ -316,7 +346,46 @@ impl ConcreteScheduler {
             class: r.class,
             tail,
             capped: r.overtake_passes >= self.config.overtake_max_passes,
+            restores,
         })
+    }
+
+    /// The waiting requests that may overtake at `width`, or restore from
+    /// KV-disk to, in overtake order (GitHub #769, #775).
+    fn overtake_waiters(&mut self, width: u32) -> Vec<Waiter> {
+        let lanes = self.lanes_for_newcomers();
+        let mut eligible: Vec<Waiter> =
+            (0..self.requests.len()).filter_map(|i| self.overtake_waiter(i, width, lanes)).collect();
+        eligible.sort_by(overtake_order);
+        eligible
+    }
+
+    /// Whether waiting request `i`'s whole reservation and a resident slot
+    /// fit the device now beside the room held for the entries that outrank
+    /// it and still wait (ADR 0045's entry rule, GitHub #775). A restore that
+    /// started holds its room until its request enters, and nothing moves a
+    /// request waiting on the device: a waiter ranked above it, waiting for
+    /// the holder, would otherwise find its room gone and stop every entry
+    /// below it.
+    fn fits_beside_those_above(&self, i: usize) -> bool {
+        let r = &self.requests[i];
+        let above = self.waiting_above(Self::rank_of(r));
+        self.resident_slots_used + above.slots < self.capacity.resident_slots
+            && self.kv_used_pages + above.pages + r.resources.kv_pages <= self.capacity.kv_pages
+    }
+
+    /// Start waiting request `i`'s restore from KV-disk while the holder
+    /// prefills (GitHub #775): the claim its selection takes, unless it holds
+    /// one, then the restore into its own sequence, charged now as a restore
+    /// is. It overtakes once its state landed, or enters as any request when
+    /// the holder finished first. A file that fails its check is discarded
+    /// and its request prefills, as any failed restore's.
+    fn restore_beside_the_holder(&mut self, i: usize, events: &mut Vec<SchedEvent>) {
+        if self.requests[i].disk_claim.is_none() {
+            let choice = self.choose_claim(i);
+            self.take_claim(i, choice, events);
+        }
+        self.restore_checkpoint_from_disk(i, events);
     }
 
     /// The claim waiting request `i` stands on (GitHub #769): the one it
