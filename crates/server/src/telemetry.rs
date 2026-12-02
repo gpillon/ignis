@@ -160,10 +160,17 @@ pub trait IntervalStatsProvider: Send + Sync {
 /// A request's prefill chunks, as the `admitted` line reports them: every
 /// one (P3-06), and those of them the scheduler ran at the solo width (GitHub
 /// #489).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct PrefillChunks {
     consumed: u32,
     solo: u32,
+    /// Time from submission to the request's first prefill call, in
+    /// milliseconds (GitHub #770).
+    wait_ms: Option<u64>,
+    /// Whether its prefill ran as an overtake (GitHub #770).
+    overtook: bool,
+    /// How many overtakes passed it while it waited and was eligible (GitHub #770).
+    passed: u32,
 }
 
 /// The prefill phase's summary as the `done` line of a request that was
@@ -216,6 +223,12 @@ struct RequestTelemetry {
     prefill_chunks: u32,
     /// How many of them ran at the solo width (GitHub #489).
     prefill_chunks_solo: u32,
+    /// Microseconds from submission to the first prefill call (GitHub #770).
+    prefill_wait_micros: Option<u64>,
+    /// Whether the prefill ran as an overtake (GitHub #770).
+    prefill_overtook: bool,
+    /// Overtakes that passed the request while it waited (GitHub #770).
+    prefill_passed: u32,
     /// The most recent `prefilled_tokens` cumulative count (P3-06); equals
     /// `prompt_tokens` once prefill completes.
     prefilled_tokens: u32,
@@ -281,6 +294,18 @@ impl StructuredSummary {
 }
 
 impl RequestTelemetry {
+    /// The prefill fields of the request's `admitted` line, or of its `done`
+    /// line when it never logged one.
+    fn prefill_chunks_summary(&self) -> PrefillChunks {
+        PrefillChunks {
+            consumed: self.prefill_chunks,
+            solo: self.prefill_chunks_solo,
+            wait_ms: self.prefill_wait_micros.map(|micros| micros / 1000),
+            overtook: self.prefill_overtook,
+            passed: self.prefill_passed,
+        }
+    }
+
     /// What the request's media cost so far, as its lines report it; `None`
     /// for a request without media.
     fn media_summary(&self) -> Option<MediaSummary> {
@@ -504,7 +529,7 @@ impl Telemetry {
     /// `prefill_chunks_consumed`, `prefilled_tokens`) accumulated from the
     /// `PrefillChunk` events already seen for this request.
     pub fn on_admitted(&mut self, id: RequestId, lane: LaneId) {
-        let (submitted_ms, prompt_tokens, (prefill_chunks, prefill_chunks_solo), prefilled_tokens, class, media) =
+        let (submitted_ms, prompt_tokens, chunks, prefilled_tokens, class, media) =
             match self.requests.get_mut(&id) {
                 Some(rt) => {
                     rt.admitted = true;
@@ -512,7 +537,7 @@ impl Telemetry {
                     (
                         rt.submitted_ms,
                         rt.prompt_tokens,
-                        (rt.prefill_chunks, rt.prefill_chunks_solo),
+                        rt.prefill_chunks_summary(),
                         rt.prefilled_tokens,
                         rt.class,
                         rt.media_summary(),
@@ -522,10 +547,9 @@ impl Telemetry {
                 // reached the consumer (GitHub #89). Still logged, but not
                 // re-added: no `Done` would ever remove it again, and it
                 // would count as running forever.
-                None => (self.clock.now_ms(), 0, (0, 0), 0, RequestClass::default(), None),
+                None => (self.clock.now_ms(), 0, PrefillChunks::default(), 0, RequestClass::default(), None),
             };
         let ms = self.clock.now_ms().saturating_sub(submitted_ms);
-        let chunks = PrefillChunks { consumed: prefill_chunks, solo: prefill_chunks_solo };
         self.emit_admitted(id, ms, lane, prompt_tokens, chunks, prefilled_tokens, class, media);
     }
 
@@ -597,6 +621,38 @@ impl Telemetry {
                 rt.prefilled_ms = Some(self.clock.now_ms());
             }
         }
+    }
+
+    /// What a prefill chunk says of the request's wait and of overtakes
+    /// (GitHub #770), fed from the same `PrefillChunk` event as
+    /// [`Telemetry::on_prefill_chunk`]: `queued_micros` on the first call,
+    /// whether it ran as an overtake, and how often the request was passed.
+    pub fn on_prefill_overtake(&mut self, id: RequestId, queued_micros: Option<u64>, overtook: bool, passed: u32) {
+        if let Some(rt) = self.requests.get_mut(&id) {
+            if rt.prefill_wait_micros.is_none() {
+                rt.prefill_wait_micros = queued_micros;
+            }
+            rt.prefill_overtook = overtook;
+            rt.prefill_passed = passed;
+        }
+    }
+
+    /// An overtake ended (GitHub #770): its one canonical event,
+    /// `ignis.scheduler.overtake`, naming the holder it passed, its members
+    /// (comma-separated request ids, in the order of its call), the wall time
+    /// of its calls and the overtake share's balance after it, in
+    /// milliseconds (negative while an overrun is paid back).
+    pub fn on_overtake(&mut self, holder: RequestId, members: &[RequestId], call_micros: u64, balance_micros: i64) {
+        let members_list = members.iter().map(|m| m.to_string()).collect::<Vec<_>>().join(",");
+        tracing::info!(
+            name: "ignis.scheduler.overtake",
+            holder_request_id = holder,
+            members = members_list.as_str(),
+            member_count = members.len() as u64,
+            call_ms = call_micros as f64 / 1000.0,
+            share_balance_ms = balance_micros as f64 / 1000.0,
+            "overtake"
+        );
     }
 
     /// A token was generated: on the first one, emit the `ttft` line;
@@ -688,7 +744,7 @@ impl Telemetry {
         // line, so its `done` line says what the prefill phase did.
         let prefill = rt.as_ref().filter(|rt| !rt.admitted).map(|rt| PrefillSummary {
             prompt_tokens: rt.prompt_tokens,
-            chunks: PrefillChunks { consumed: rt.prefill_chunks, solo: rt.prefill_chunks_solo },
+            chunks: rt.prefill_chunks_summary(),
             prefilled_tokens: rt.prefilled_tokens,
         });
         let (submitted_ms, lane, itl_count, itl_sum_ms, itl_max_ms, class, reuse, budget_dropped, media) = match rt {
@@ -949,6 +1005,7 @@ impl Telemetry {
         if let Some(rt) = self.requests.get_mut(&id) {
             rt.prefill_chunks = 0;
             rt.prefill_chunks_solo = 0;
+            rt.prefill_overtook = false;
             rt.prefilled_tokens = 0;
             rt.prefilled_ms = None;
             // GitHub #192: a requeued multimodal request re-prefills from
@@ -1077,6 +1134,9 @@ impl Telemetry {
             prompt_tokens,
             prefill_chunks_consumed = chunks.consumed,
             prefill_chunks_solo = chunks.solo,
+            prefill_wait_ms = chunks.wait_ms,
+            prefill_overtook = chunks.overtook,
+            prefill_passed = chunks.passed,
             prefilled_tokens,
             class = class.as_extension_str(),
             media.items = media.map(|m| m.items),
@@ -1320,6 +1380,9 @@ impl Telemetry {
             prompt_tokens = prefill.map(|p| p.prompt_tokens),
             prefill_chunks_consumed = prefill.map(|p| p.chunks.consumed),
             prefill_chunks_solo = prefill.map(|p| p.chunks.solo),
+            prefill_wait_ms = prefill.and_then(|p| p.chunks.wait_ms),
+            prefill_overtook = prefill.map(|p| p.chunks.overtook),
+            prefill_passed = prefill.map(|p| p.chunks.passed),
             prefilled_tokens = prefill.map(|p| p.prefilled_tokens),
             // #593: a request held to a grammar says its type and what the
             // grammar did; absent on every other request.
@@ -1964,6 +2027,33 @@ mod tests {
         });
         let v = intervals(&events).last().copied().expect("an interval event");
         assert_eq!(v["attributes"]["kv_evictions"], 2, "each eviction bumps the counter");
+    }
+
+    /// GitHub #770: the admitted line says how long the request waited for its
+    /// first prefill call, that it overtook and how often it was passed; the
+    /// overtake's one event names the holder, the members, the call time and
+    /// the share's balance.
+    #[test]
+    fn overtakes_show_on_the_request_line_and_as_one_event() {
+        let mut telemetry = telemetry();
+        let events = capture_events(|| {
+            telemetry.note_submit(1, 10, RequestClass::Agent);
+            telemetry.note_submit(2, 3, RequestClass::Interactive);
+            telemetry.on_prefill_overtake(2, Some(1_500_000), true, 2);
+            telemetry.on_prefill_chunk(2, 3, 0, false);
+            telemetry.on_prefill_overtake(2, None, true, 2);
+            telemetry.on_overtake(1, &[2, 3], 1_250_000, -40_000);
+            telemetry.on_admitted(2, 0);
+        });
+        let overtake = events.iter().find(|e| e["event_name"] == "ignis.scheduler.overtake").expect("an overtake event");
+        assert_eq!(overtake["attributes"]["holder_request_id"], 1);
+        assert_eq!(overtake["attributes"]["members"], "2,3");
+        assert_eq!(overtake["attributes"]["call_ms"], 1250.0);
+        assert_eq!(overtake["attributes"]["share_balance_ms"], -40.0);
+        let admitted = events.iter().find(|e| e["event_name"] == "ignis.request.admitted").unwrap();
+        assert_eq!(admitted["attributes"]["prefill_wait_ms"], 1500, "the first call's, kept");
+        assert_eq!(admitted["attributes"]["prefill_overtook"], true);
+        assert_eq!(admitted["attributes"]["prefill_passed"], 2);
     }
 
     /// P4-07 (GitHub #125): the host tier's snapshot/restore wall time is

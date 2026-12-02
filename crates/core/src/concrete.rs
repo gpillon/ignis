@@ -4997,6 +4997,7 @@ impl Scheduler for ConcreteScheduler {
         // (`Request::publish_point` walks both in prompt order). This stays
         // the opener's page floor, and the block joins it there.
         request.publish_tokens = publish_tokens;
+        request.submitted_at = Some(self.now());
         // ADR 0029 (GitHub #306): where the opener's
         // page rides the capture, a request that can capture publishes nothing
         // at its floor -- that prefix's image would serve only a prompt parting
@@ -5558,12 +5559,19 @@ impl Scheduler for ConcreteScheduler {
                         // from this event, not read back off `Request` —
                         // the request struct itself carries no history, only
                         // its current cumulative progress.
+                        // GitHub #770: the queue time, once, off the call's start.
+                        let queued_micros = (!std::mem::replace(&mut r.prefill_started, true))
+                            .then(|| r.submitted_at.map(|at| began.saturating_duration_since(at).as_micros() as u64))
+                            .flatten();
                         events.push(SchedEvent::PrefillChunk {
                             request: request_id,
                             chunk_tokens: job.tokens.len() as u32,
                             prefilled_tokens: r.prefill_progress,
                             encode_micros: outcome.encode_micros,
                             solo,
+                            queued_micros,
+                            overtook: overtaking,
+                            passed: r.overtake_passes,
                         });
                         // core-07 — registration, driven by the job that
                         // actually published (P4-10, GitHub #126). The leaf
@@ -5817,7 +5825,7 @@ impl Scheduler for ConcreteScheduler {
                     }
                     // GitHub #769: the share's account, and the end of an
                     // overtake.
-                    self.prefill_call_landed(took, &batch);
+                    self.prefill_call_landed(took, &batch, &mut events);
                 }
                 Err(e) => {
                     // GitHub #769: a failed overtaking call is a failed prefill
