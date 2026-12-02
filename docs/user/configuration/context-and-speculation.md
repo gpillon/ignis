@@ -124,14 +124,14 @@ on the device and resumes where it stopped
   prefilled with nothing moved off the device. Either class may overtake a
   prompt of either class. The cache it starts from is the one it would take anyway,
   so a follow-up whose history the device retained costs only its new tokens.
-- **Several at once.** From 0.11.3, short prompts waiting together overtake
+- **Several at once.** Short prompts waiting together overtake
   in the same call, so a burst of subagents or a `/v1/decide` fan-out costs
   one call rather than one each. They join in the order below while their
   tokens past the cache add up to one chunk, their number stays within the
   decode lanes (`--spec-decode-lanes`), and there is room and a free lane for
   each; the first that does not fit waits for the next overtake, with every
   prompt ranked after it.
-- **Images.** From 0.11.3 a prompt with an image overtakes too, when its
+- **Images.** A prompt with an image overtakes too, when its
   tokens past the cache, the image's included, fit one chunk. A chunk carries
   one image, so a prompt with two images in that part waits. Its image is
   encoded in the overtaking call, and the encode counts in the share. It also
@@ -161,7 +161,7 @@ on the device and resumes where it stopped
   the read, which ran beside the long prompt's chunks. If the long prompt
   finishes first, it starts as it would have; a file that fails its check is
   dropped and the prompt prefills in full, as after any failed read.
-- **Which wait as before, in 0.11.3.** A prompt sharing a block (a system
+- **Which wait as before.** A prompt sharing a block (a system
   prompt and its tools) that has to come back from KV-RAM first, and a
   warm-up. No overtake runs, and no read from the disk starts for one,
   while a sequence moved to host RAM or the disk waits to come back or is
@@ -177,7 +177,7 @@ on the device and resumes where it stopped
   prompt's next chunks pay it back before the next one starts. While lanes
   decode, each of an overtake's calls is followed by the decode share's wait,
   as a chunk of the long prompt is, so the lanes keep their share of the time.
-- **What it leaves.** From 0.11.3 a prompt that overtook leaves its reuse
+- **What it leaves.** A prompt that overtook leaves its reuse
   state as any prompt does: it publishes its retained prefix at its reuse
   boundaries and captures its prompt checkpoint at its generation opener, so
   its conversation's next turn starts from there and can overtake again. Those
