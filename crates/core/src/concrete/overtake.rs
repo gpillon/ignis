@@ -48,7 +48,7 @@
 //!   overtaking call, not the restore: that ran beside the holder's chunks.
 
 use std::cmp::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::checkpoint::ReuseSource;
 use crate::types::{RequestClass, RequestId, RequestState, SchedEvent};
@@ -161,7 +161,30 @@ impl ConcreteScheduler {
     /// overtaken too, having arrived before them (GitHub #769). `None` when
     /// `request` is unknown.
     pub fn overtake_passes(&self, request: RequestId) -> Option<u32> {
-        self.requests.iter().find(|r| r.id == request).map(|r| r.overtake_passes)
+        self.requests.iter().find(|r| r.id == request).map(|r| r.queue.passed)
+    }
+
+    /// A prefill call carrying request `i` starts at `began`, an overtake's
+    /// when `overtaking` (GitHub #770): its first call sets its wait, the
+    /// time from its submission, whether that call lands or fails, and any
+    /// call says whether it overtakes. Reported when either changed.
+    pub(super) fn prefill_call_starts(&mut self, i: usize, began: Instant, overtaking: bool, events: &mut Vec<SchedEvent>) {
+        let r = &mut self.requests[i];
+        let before = r.queue;
+        if let Some(at) = r.submitted_at.take() {
+            r.queue.wait_micros = Some(began.saturating_duration_since(at).as_micros() as u64);
+        }
+        r.queue.overtook = overtaking;
+        if r.queue != before {
+            self.report_queue(i, events);
+        }
+    }
+
+    /// Report request `i`'s queue for the prefill lane as it stands (GitHub
+    /// #770).
+    fn report_queue(&self, i: usize, events: &mut Vec<SchedEvent>) {
+        let r = &self.requests[i];
+        events.push(SchedEvent::PrefillQueue { request: r.id, queue: r.queue });
     }
 
     /// The overtake this advance's prefill call runs instead of the next
@@ -250,7 +273,8 @@ impl ConcreteScheduler {
         let latest = members.iter().copied().max().unwrap_or(0);
         for waiter in &eligible {
             if waiter.id < latest && !members.contains(&waiter.id) {
-                self.requests[waiter.index].overtake_passes += 1;
+                self.requests[waiter.index].queue.passed += 1;
+                self.report_queue(waiter.index, events);
             }
         }
         self.overtakes.running = Some(Overtake {
@@ -407,7 +431,7 @@ impl ConcreteScheduler {
             tail,
             pages,
             decodes: !r.input.ends_at_prefill(),
-            capped: r.overtake_passes >= self.config.overtake_max_passes,
+            capped: r.queue.passed >= self.config.overtake_max_passes,
             restores,
         })
     }

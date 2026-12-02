@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ignis_core::types::{
-    DecodeParams, FinishReason, RequestClass, RequestId, RequestInput, RequestState, SchedEvent, TokenId,
+    DecodeParams, FinishReason, PrefillQueue, RequestClass, RequestId, RequestInput, RequestState, SchedEvent, TokenId,
 };
 use ignis_core::checkpoint::{RetainedStateOperation, ReuseSource};
 use ignis_core::disk::disk_file_bytes;
@@ -1426,17 +1426,25 @@ fn an_overtakers_capture_with_nothing_to_give_up_is_skipped_and_its_prefill_runs
     assert!(!anything_moved(&events));
 }
 
-/// Each `PrefillChunk` of `request` as (queued micros, overtook, passed).
-fn chunk_log(events: &[SchedEvent], request: RequestId) -> Vec<(Option<u64>, bool, u32)> {
+/// What the scheduler reported of `request`'s queue for the prefill lane, each
+/// change in order (GitHub #770).
+fn queue_log(events: &[SchedEvent], request: RequestId) -> Vec<PrefillQueue> {
     events
         .iter()
         .filter_map(|e| match e {
-            SchedEvent::PrefillChunk { request: r, queued_micros, overtook, passed, .. } if *r == request => {
-                Some((*queued_micros, *overtook, *passed))
-            }
+            SchedEvent::PrefillQueue { request: r, queue } if *r == request => Some(*queue),
             _ => None,
         })
         .collect()
+}
+
+/// The last of them: what `request`'s line in the request log says.
+fn queue_of(events: &[SchedEvent], request: RequestId) -> PrefillQueue {
+    queue_log(events, request).last().copied().unwrap_or_default()
+}
+
+fn queue(wait_micros: Option<u64>, overtook: bool, passed: u32) -> PrefillQueue {
+    PrefillQueue { wait_micros, overtook, passed }
 }
 
 #[test]
@@ -1451,10 +1459,12 @@ fn every_request_reports_its_queue_time_with_the_share_at_0_too() {
     events.extend(advance_until_done(&mut sched, short));
     events.extend(advance_until_done(&mut sched, holder));
 
-    assert_eq!(chunk_log(&events, short), vec![(Some(3_010_000), false, 0)]);
-    let holder_log = chunk_log(&events, holder);
-    assert_eq!(holder_log[0], (Some(0), false, 0), "the holder's first call is at once");
-    assert!(holder_log[1..].iter().all(|&(queued, overtook, _)| queued.is_none() && !overtook));
+    assert_eq!(queue_log(&events, short), vec![queue(Some(3_010_000), false, 0)]);
+    assert_eq!(
+        queue_log(&events, holder),
+        vec![queue(Some(0), false, 0)],
+        "the holder's first call is at once, and its later chunks change nothing"
+    );
 }
 
 #[test]
@@ -1470,9 +1480,47 @@ fn an_overtaker_logs_that_it_overtook_and_a_request_passed_logs_how_often() {
 
     // The chat goes first and passes the agent, which arrived before it; it
     // is queued 0 s, the agent 1.01 s (the chat's call and a decode round).
-    assert_eq!(chunk_log(&events, chat), vec![(Some(0), true, 0)]);
-    assert_eq!(chunk_log(&events, agent), vec![(Some(1_010_000), true, 1)]);
-    assert!(chunk_log(&events, holder).iter().all(|&(_, overtook, passed)| !overtook && passed == 0));
+    assert_eq!(queue_log(&events, chat), vec![queue(Some(0), true, 0)]);
+    assert_eq!(queue_log(&events, agent), vec![queue(None, false, 1), queue(Some(1_010_000), true, 1)]);
+    assert_eq!(queue_log(&events, holder), vec![queue(Some(0), false, 0)]);
+}
+
+#[test]
+fn a_waiter_passed_twice_then_cancelled_reports_both_passes_and_no_wait() {
+    // A1 is passed by I2 and by I3, which rank before it and do not fit one
+    // call together, and is cancelled before its turn: no prefill call of it
+    // ever ran, so what it reports comes from the passes alone.
+    let (mut sched, compute) = scheduler(0.99);
+    let holder = sched.submit(input(tokens(1_000, 4 * 10), 2), RequestClass::Agent).unwrap();
+    let mut events = sched.advance();
+    let a1 = sched.submit(input(tokens(10_000, 3), 2), RequestClass::Agent).unwrap();
+    sched.submit(input(tokens(12_000, 3), 2), RequestClass::Interactive).unwrap();
+    sched.submit(input(tokens(13_000, 3), 2), RequestClass::Interactive).unwrap();
+    events.extend(sched.advance());
+    events.extend(sched.advance());
+    assert!(sched.cancel(a1));
+    events.extend(advance_until_done(&mut sched, holder));
+
+    assert!(compute.prefill_calls().iter().flatten().all(|job| job.request != a1), "it never ran");
+    assert_eq!(queue_log(&events, a1), vec![queue(None, false, 1), queue(None, false, 2)]);
+}
+
+#[test]
+fn the_queue_time_runs_to_the_start_of_the_first_prefill_call_even_one_that_fails() {
+    // Submitted at 1 s, the short prompt overtakes at once and its call
+    // fails; it lands after the holder's next chunk, at 3 s. Its wait is the
+    // time to the call that failed.
+    let (mut sched, compute) = scheduler(0.5);
+    let holder = sched.submit(input(tokens(1_000, 16), 2), RequestClass::Agent).unwrap();
+    let mut events = sched.advance();
+    let short = sched.submit(input(tokens(2_000, 3), 3), RequestClass::Interactive).unwrap();
+    compute.fail_prefill(short);
+    events.extend(advance_until_done(&mut sched, short));
+    events.extend(advance_until_done(&mut sched, holder));
+
+    assert_eq!(pattern(&compute, holder, 0), "HHOHH", "the failed call left no trace, then it landed");
+    assert_eq!(compute.prefill_call_times()[2], CALL * 3, "it landed at 3 s");
+    assert_eq!(queue_log(&events, short), vec![queue(Some(0), true, 0)]);
 }
 
 fn overtake_events(events: &[SchedEvent]) -> Vec<(RequestId, Vec<RequestId>, u64, i64)> {
@@ -1530,7 +1578,7 @@ fn an_overtake_of_several_calls_is_one_event_after_its_last_with_their_whole_tim
     let holder_next =
         at(&|e| matches!(e, SchedEvent::PrefillChunk { request, prefilled_tokens, .. } if *request == holder && *prefilled_tokens > WIDE));
     assert!(last_call < event && event < holder_next, "after its last call, before the holder's next chunk");
-    assert_eq!(chunk_log(&events, turn).iter().map(|c| c.1).collect::<Vec<_>>(), vec![true; 3], "every call overtook");
+    assert_eq!(queue_log(&events, turn), vec![queue(Some(0), true, 0)], "it overtook from its first call on");
 }
 
 // ── KV-disk (GitHub #775) ───────────────────────────────────────────────────
@@ -1614,7 +1662,7 @@ fn a_waiter_whose_claim_is_on_kv_disk_restores_while_the_holder_prefills_and_ove
             vec![(holder, 12, 4)],
         ]
     );
-    assert!(chunk_log(&events, waiter).iter().all(|&(_, overtook, _)| overtook));
+    assert!(queue_of(&events, waiter).overtook);
     assert_eq!(emitted(&events, waiter).len(), 2);
     assert_eq!(compute.disk_restores().len(), 1, "one restore");
 }
@@ -1699,7 +1747,7 @@ fn a_kv_disk_claimant_whose_holder_finishes_first_enters_as_any_request() {
     assert_eq!(pattern(&compute, holder, from), "HHHHO", "the holder's prefill ended before it landed");
     assert_eq!(calls_from(&compute, from + 4), vec![vec![(waiter, 1150, 3)]]);
     assert_eq!(reused(&events, waiter), vec![(ReuseSource::Disk, 1150)]);
-    assert_eq!(chunk_log(&events, waiter).iter().map(|c| c.1).collect::<Vec<_>>(), vec![false], "it did not overtake");
+    assert!(!queue_of(&events, waiter).overtook, "it did not overtake");
     assert_eq!(compute.disk_restores().len(), 1);
 }
 
@@ -1786,7 +1834,7 @@ fn a_moved_live_sequence_waiting_to_come_back_keeps_the_disk_channel() {
     // Then it enters as it would have, outranking the Agent.
     let events = advance_until_idle(&mut sched);
     assert_eq!(reused(&events, waiter), vec![(ReuseSource::Disk, 1150)]);
-    assert_eq!(chunk_log(&events, waiter).iter().map(|c| c.1).collect::<Vec<_>>(), vec![false], "it did not overtake");
+    assert!(!queue_of(&events, waiter).overtook, "it did not overtake");
 }
 
 #[test]
@@ -1877,7 +1925,8 @@ fn a_second_kv_disk_claimant_restores_once_the_first_landed() {
     assert_eq!(reused(&events, second), vec![(ReuseSource::Disk, 30)]);
     assert_eq!(compute.disk_restores().len(), 2);
     // Not passed while its state was on the disk: it could not have overtaken.
-    assert_eq!(chunk_log(&events, second).iter().map(|c| (c.1, c.2)).collect::<Vec<_>>(), vec![(true, 0)]);
+    let second_queue = queue_of(&events, second);
+    assert_eq!((second_queue.overtook, second_queue.passed), (true, 0));
 }
 
 /// A prefill job as (start, tokens, publishes, captures).
@@ -2048,8 +2097,7 @@ fn an_overtake_passes_each_earlier_waiter_once_and_one_at_its_cap_is_a_member_of
 
     let members: Vec<Vec<RequestId>> = overtake_events(&events).into_iter().map(|e| e.1).collect();
     assert_eq!(members, vec![vec![i[0], i[1]], vec![i[2], i[3]], vec![a], vec![b, i5]]);
-    let passed = |r: RequestId| chunk_log(&events, r).iter().map(|c| c.2).collect::<Vec<u32>>();
-    assert_eq!([a, b, i5].map(passed), [vec![2], vec![2], vec![0]]);
+    assert_eq!([a, b, i5].map(|r| queue_of(&events, r).passed), [2, 2, 0]);
 }
 
 #[test]

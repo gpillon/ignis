@@ -5490,6 +5490,9 @@ impl Scheduler for ConcreteScheduler {
         let mut first_tokens: Vec<(usize, DecodeOutcome)> = Vec::new();
         if !jobs.is_empty() {
             let began = self.now();
+            for &i in &batch {
+                self.prefill_call_starts(i, began, overtaking, &mut events);
+            }
             let result = self.compute.prefill_step(&jobs);
             let took = self.now().saturating_duration_since(began);
             // GitHub #769: an overtaking call takes the holder's turn, and the
@@ -5567,19 +5570,12 @@ impl Scheduler for ConcreteScheduler {
                         // from this event, not read back off `Request` —
                         // the request struct itself carries no history, only
                         // its current cumulative progress.
-                        // GitHub #770: the queue time, once, off the call's start.
-                        let queued_micros = (!std::mem::replace(&mut r.prefill_started, true))
-                            .then(|| r.submitted_at.map(|at| began.saturating_duration_since(at).as_micros() as u64))
-                            .flatten();
                         events.push(SchedEvent::PrefillChunk {
                             request: request_id,
                             chunk_tokens: job.tokens.len() as u32,
                             prefilled_tokens: r.prefill_progress,
                             encode_micros: outcome.encode_micros,
                             solo,
-                            queued_micros,
-                            overtook: overtaking,
-                            passed: r.overtake_passes,
                         });
                         // core-07 — registration, driven by the job that
                         // actually published (P4-10, GitHub #126). The leaf

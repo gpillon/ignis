@@ -20,8 +20,8 @@ use crate::admission::AdmissionResources;
 use crate::gdn::GdnState;
 use crate::prefix::PrefixId;
 use crate::types::{
-    BackfillClass, BoundaryLifetime, ComputeError, LaneId, RequestClass, RequestId, RequestInput,
-    RequestState, ReuseBoundary, SpecCounters, TokenId,
+    BackfillClass, BoundaryLifetime, ComputeError, LaneId, PrefillQueue, RequestClass, RequestId,
+    RequestInput, RequestState, ReuseBoundary, SpecCounters, TokenId,
 };
 
 /// What a request's claim on a shared prefix reports, decided when it claims
@@ -284,16 +284,15 @@ pub struct Request {
     /// line the scheduler logs when it ends the request names beside the
     /// last one's where the two differ. Reset with `prefill_failures`.
     pub prefill_first_error: Option<ComputeError>,
-    /// How many overtakes passed this request while it waited and could have
-    /// overtaken too, having arrived before them (spec #767, GitHub #769): at
-    /// the scheduler's `overtake_max_passes` it goes first in the next one.
-    pub overtake_passes: u32,
-    /// When the scheduler took the request in (GitHub #770): the queue time
-    /// the request log reports runs from here to its first prefill call.
+    /// How the request queued for the prefill lane (spec #767, GitHub #769,
+    /// #770): its passes (at the scheduler's `overtake_max_passes` it goes
+    /// first in the next overtake), its wait and whether its latest call
+    /// overtook, as the scheduler last reported them.
+    pub queue: PrefillQueue,
+    /// When the scheduler took the request in, until its first prefill call
+    /// starts (GitHub #770): the wait runs from here to that call, and is
+    /// taken once.
     pub submitted_at: Option<std::time::Instant>,
-    /// Whether a prefill call of it has run (GitHub #770), so the queue time
-    /// is reported once.
-    pub prefill_started: bool,
 }
 
 /// A request's progress through its grammar before its first token (GitHub
@@ -360,9 +359,8 @@ impl Request {
             cancelled: false,
             prefill_failures: 0,
             prefill_first_error: None,
-            overtake_passes: 0,
+            queue: PrefillQueue::default(),
             submitted_at: None,
-            prefill_started: false,
         }
     }
 

@@ -796,7 +796,9 @@ fn route_events(
             // stream): a failed send is a no-op, not an error. A miss (#593)
             // is the request log's alone: its handler has nothing to do with
             // one, and a reader batching a round's tokens would stop at it.
-            if let Some(route) = streams.get(&request).filter(|_| !matches!(event, SchedEvent::Miss { .. })) {
+            // So is a request's queue for the prefill lane (GitHub #770).
+            let log_only = matches!(event, SchedEvent::Miss { .. } | SchedEvent::PrefillQueue { .. });
+            if let Some(route) = streams.get(&request).filter(|_| !log_only) {
                 let _ = route.send(event.clone());
             }
             if let SchedEvent::Done { .. } = event {
@@ -832,7 +834,8 @@ fn event_request(event: &SchedEvent) -> Option<RequestId> {
         | SchedEvent::PrefillChunk { request, .. }
         | SchedEvent::RetainedSlotSkipped { request, .. }
         | SchedEvent::DiskSpilled { request, .. }
-        | SchedEvent::Miss { request, .. } => Some(*request),
+        | SchedEvent::Miss { request, .. }
+        | SchedEvent::PrefillQueue { request, .. } => Some(*request),
         SchedEvent::Protected { .. }
         | SchedEvent::RetainedState { .. }
         | SchedEvent::RetainedSlots { .. }
@@ -934,17 +937,12 @@ async fn telemetry_task(
                 SchedEvent::Miss { request, repair_micros } => telemetry.on_miss(request, repair_micros),
                 SchedEvent::PrefillChunk {
                     request,
-                    chunk_tokens: _,
                     prefilled_tokens,
                     encode_micros,
                     solo,
-                    queued_micros,
-                    overtook,
-                    passed,
-                } => {
-                    telemetry.on_prefill_chunk(request, prefilled_tokens, encode_micros, solo);
-                    telemetry.on_prefill_overtake(request, queued_micros, overtook, passed);
-                }
+                    ..
+                } => telemetry.on_prefill_chunk(request, prefilled_tokens, encode_micros, solo),
+                SchedEvent::PrefillQueue { request, queue } => telemetry.on_prefill_queue(request, queue),
                 SchedEvent::Overtake { holder, members, call_micros, balance_micros } => {
                     telemetry.on_overtake(holder, &members, call_micros, balance_micros)
                 }
