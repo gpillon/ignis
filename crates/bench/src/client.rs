@@ -644,30 +644,37 @@ impl HttpEndpoint {
     fn send_json(&self, method: reqwest::Method, path: &str, body: &serde_json::Value) -> Result<(u16, serde_json::Value), String> {
         let url = format!("{}{path}", self.base_url);
         let verb = method.as_str().to_string();
+        let response = self.send(method, path, body)?;
+        let status = response.status().as_u16();
+        let text = response.text().map_err(|e| transport_error(&verb, &url, "read", &e))?;
+        serde_json::from_str(&text).map(|v| (status, v)).map_err(|_| format!("{verb} {url}: the answer is not JSON"))
+    }
+
+    /// `<method> <base><path>` with the JSON `body`, on this endpoint's
+    /// deadline: the response, its body unread, when the status is 2xx;
+    /// otherwise an `Err` naming the status and the server's
+    /// `error.message`, or its whole body when it has none.
+    fn send(&self, method: reqwest::Method, path: &str, body: &serde_json::Value) -> Result<Response, String> {
+        let url = format!("{}{path}", self.base_url);
+        let verb = method.as_str().to_string();
         let response = self.client.request(method, &url).json(body).send().map_err(|e| transport_error(&verb, &url, "send", &e))?;
         let status = response.status();
-        let text = response.text().map_err(|e| transport_error(&verb, &url, "read", &e))?;
-        let value: Option<serde_json::Value> = serde_json::from_str(&text).ok();
-        if !status.is_success() {
-            let message = value.as_ref().and_then(|v| v.pointer("/error/message")).and_then(|m| m.as_str()).unwrap_or(&text);
-            return Err(format!("{verb} {url} -> {status}: {message}"));
+        if status.is_success() {
+            return Ok(response);
         }
-        value.map(|v| (status.as_u16(), v)).ok_or_else(|| format!("{verb} {url}: the answer is not JSON"))
+        let text = response.text().unwrap_or_default();
+        let value: Option<serde_json::Value> = serde_json::from_str(&text).ok();
+        let message = value.as_ref().and_then(|v| v.pointer("/error/message")).and_then(|m| m.as_str()).unwrap_or(&text);
+        Err(format!("{verb} {url} -> {status}: {message}"))
     }
 
     /// `POST <base><path>` with the JSON `body`, the answer left open as a
     /// stream: the instant the request was sent and the response body to
     /// read (an SSE stream), on this endpoint's deadline. A status other
-    /// than 2xx is an `Err` naming it and the server's body.
+    /// than 2xx is an `Err` naming it and the server's message.
     pub fn open_stream(&self, path: &str, body: &serde_json::Value) -> Result<(Instant, Box<dyn BufRead + Send>), String> {
-        let url = format!("{}{path}", self.base_url);
         let start = Instant::now();
-        let response = self.client.post(&url).json(body).send().map_err(|e| transport_error("POST", &url, "send", &e))?;
-        let status = response.status();
-        if !status.is_success() {
-            let text = response.text().unwrap_or_default();
-            return Err(format!("POST {url} -> {status}: {text}"));
-        }
+        let response = self.send(reqwest::Method::POST, path, body)?;
         Ok((start, Box::new(std::io::BufReader::new(response))))
     }
 }
@@ -1037,6 +1044,20 @@ pub fn read_sse_stream<R: BufRead>(
     start: Instant,
     observer: &mut dyn FnMut(f64) -> bool,
 ) -> Result<Outcome, String> {
+    read_sse_stream_with(reader, url, start, observer, &mut |_, _| {})
+}
+
+/// [`read_sse_stream`], handing `chunk` every parsed chunk and its arrival
+/// time in ms since `start` as well, the usage chunk and a `tool_calls`-only
+/// one included: what a caller reads beyond the [`Outcome`] (GitHub #776's
+/// tool calls) it reads there, from the one reader.
+pub fn read_sse_stream_with<R: BufRead>(
+    reader: R,
+    url: &str,
+    start: Instant,
+    observer: &mut dyn FnMut(f64) -> bool,
+    chunk_seen: &mut dyn FnMut(&serde_json::Value, f64),
+) -> Result<Outcome, String> {
     let mut n_tokens: u32 = 0;
     let mut reasoning_tokens: u32 = 0;
     let mut output = String::new();
@@ -1079,6 +1100,7 @@ pub fn read_sse_stream<R: BufRead>(
         }
         let chunk = serde_json::from_str::<serde_json::Value>(data)
             .map_err(|e| format!("POST {url}: bad SSE chunk {data}: {e}"))?;
+        chunk_seen(&chunk, ms_since(start));
         // The trailing usage chunk (`stream_options.include_usage`):
         // empty `choices`, populated `usage`. It arrives last, so
         // reading it here costs nothing and keeps one parse of the
@@ -1156,7 +1178,7 @@ pub fn read_sse_stream<R: BufRead>(
 }
 
 /// Elapsed milliseconds since `start` (the timing unit of an `Outcome`).
-fn ms_since(start: Instant) -> f64 {
+pub(crate) fn ms_since(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1000.0
 }
 
