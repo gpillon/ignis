@@ -172,6 +172,9 @@ struct VirtualTime {
     /// What a prefill job that encodes a media item adds to its call
     /// (GitHub #774), zero unless [`MockCompute::with_encode_time`].
     media_encode: Duration,
+    /// What a job's copy of a KV-RAM checkpoint adds to its call (GitHub
+    /// #773).
+    kv_ram_copy: Duration,
 }
 
 impl VirtualTime {
@@ -473,7 +476,8 @@ impl MockCompute {
     /// A mock whose calls take time (GitHub #769): every prefill call
     /// `prefill_call`, a failed one included, and every decode round
     /// `decode_round`, on the clock [`Self::clock`] hands the scheduler.
-    /// Nothing else the mock does takes any.
+    /// Nothing else the mock does takes any, but what
+    /// [`Self::with_encode_time`] and [`Self::with_kv_ram_copy`] add.
     pub fn with_virtual_time(self, prefill_call: Duration, decode_round: Duration) -> Self {
         Self {
             time: Some(VirtualTime {
@@ -482,6 +486,7 @@ impl MockCompute {
                 prefill_call,
                 decode_round,
                 media_encode: Duration::ZERO,
+                kv_ram_copy: Duration::ZERO,
             }),
             ..self
         }
@@ -502,6 +507,16 @@ impl MockCompute {
             }),
             ..self
         }
+    }
+
+    /// On a mock with virtual time, a prefill call takes `copy` more for
+    /// each job restoring a prompt checkpoint from KV-RAM (GitHub #773): the
+    /// copy back runs inside the call.
+    ///
+    /// Panics on a mock without virtual time.
+    pub fn with_kv_ram_copy(mut self, copy: Duration) -> Self {
+        self.time.as_mut().expect("a copy's time needs MockCompute::with_virtual_time").kv_ram_copy = copy;
+        self
     }
 
     /// The clock of a mock with virtual time, for
@@ -1131,8 +1146,15 @@ impl Default for MockCompute {
 
 impl Compute for MockCompute {
     fn prefill_step(&self, jobs: &[PrefillJob]) -> Result<Vec<PrefillOutcome>, ComputeError> {
-        // GitHub #769: a call takes its time whether it lands or fails.
-        let started = self.time.as_ref().map(|time| time.spend(time.prefill_call));
+        // GitHub #769: a call takes its time whether it lands or fails, its
+        // KV-RAM copies included (#773).
+        let started = self.time.as_ref().map(|time| {
+            let copies = jobs
+                .iter()
+                .filter(|job| job.checkpoint.is_some_and(|claim| claim.source == crate::checkpoint::ReuseSource::KvRam))
+                .count() as u32;
+            time.spend(time.prefill_call + time.kv_ram_copy * copies)
+        });
         // GitHub #774: and its jobs' media encodes, inside it.
         let encodes: Vec<Duration> =
             jobs.iter().map(|job| self.time.as_ref().map_or(Duration::ZERO, |time| time.encode(job))).collect();

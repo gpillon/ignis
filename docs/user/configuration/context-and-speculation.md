@@ -131,8 +131,16 @@ long prompt keeps its state on the device and resumes where it stopped
   for one image only. A
   follow-up whose image lies in the history the device retained has only
   text left to prefill, and overtakes as any prompt.
-- **Which wait as before, in 0.11.3.** A prompt whose retained state is in
-  KV-RAM or on the disk, and a warm-up. No overtake runs
+- **From KV-RAM.** A follow-up whose history was moved to KV-RAM, the
+  [prompt checkpoint](../concepts/kv-cache-and-prompt-reuse.md#what-is-kept)
+  it would resume from anyway, overtakes too: the copy back to the device runs
+  inside its overtaking call and counts in the overtakes' time below, and the
+  KV pages the copy fills must be free on the device for its whole bound. A
+  match the device holds is still taken over a KV-RAM copy that is not longer
+  by the [restore floor](../concepts/kv-cache-and-prompt-reuse.md#where-it-lives-three-tiers).
+- **Which wait as before, in 0.11.3.** A prompt whose retained state is on
+  the disk, one sharing a block (a system prompt and its tools) that has to
+  come back from KV-RAM first, and a warm-up. No overtake runs
   while a sequence moved to host RAM or the disk waits to come back or is
   coming back, or while a move off the device makes room for another request.
 - **The order.** Interactive before Agent, then the fewest tokens left to
