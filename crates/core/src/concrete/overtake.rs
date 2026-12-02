@@ -75,12 +75,20 @@ impl Ledger {
         }
     }
 
-    /// Whether an overtake may start against the holder at `share`: what
-    /// overtakes spent is below the holder's own time times
-    /// `share / (1 - share)`, compared without the division. An overtake that
-    /// ran over is paid back by the holder's chunks before the next one.
+    /// What the share still allows against the holder at `share`, in
+    /// seconds: the holder's own time times `share / (1 - share)` less what
+    /// overtakes spent. Negative while an overrun is paid back by the
+    /// holder's chunks. The difference is taken before the division, so its
+    /// sign is exact.
+    fn balance(&self, share: f64) -> f64 {
+        (self.holder_time.as_secs_f64() * share - self.spent.as_secs_f64() * (1.0 - share)) / (1.0 - share)
+    }
+
+    /// Whether an overtake may start against the holder at `share`: the
+    /// share has some time left. An overtake that ran over is paid back by
+    /// the holder's chunks before the next one.
     fn allows(&self, share: f64) -> bool {
-        self.spent.as_secs_f64() * (1.0 - share) < self.holder_time.as_secs_f64() * share
+        self.balance(share) > 0.0
     }
 }
 
@@ -93,11 +101,6 @@ pub(super) struct Overtake {
     /// The wall time of the calls so far (GitHub #770): the one event of the
     /// overtake carries the total, however many calls it takes.
     call_time: Duration,
-    /// Whether one of its calls landed (GitHub #771): an overtake that ends
-    /// after one has its event, whether its members finished or a later call
-    /// failed, a cancel or a move ending it; one whose first call failed has
-    /// none (GitHub #770).
-    landed: bool,
 }
 
 /// The scheduler's overtakes: the share's account against the current
@@ -281,7 +284,6 @@ impl ConcreteScheduler {
             holder: holder_id,
             members,
             call_time: Duration::ZERO,
-            landed: false,
         });
         Some(admitted)
     }
@@ -329,33 +331,30 @@ impl ConcreteScheduler {
     pub(super) fn overtake_remainder(&mut self, events: &mut Vec<SchedEvent>) -> Option<Vec<usize>> {
         let left = self.overtake_members_left()?;
         if left.is_empty() {
-            self.end_overtake(events);
+            self.end_overtake(false, events);
             return None;
         }
         Some(left)
     }
 
     /// The overtake under way ended (GitHub #770, #771): its members
-    /// finished their prefill, one of its calls failed, or none of them has
-    /// prefill left. One that landed a call has its one event, naming the
-    /// holder and the members, with the time of all its calls and the share's
-    /// balance after them.
-    pub(super) fn end_overtake(&mut self, events: &mut Vec<SchedEvent>) {
+    /// finished their prefill, none of them has prefill left, or one of its
+    /// calls failed, `failed`. Its one event names the holder and the
+    /// members, with the time of all its calls, the share's balance after
+    /// them and whether it failed: every overtake ran a call, so spent share
+    /// time.
+    pub(super) fn end_overtake(&mut self, failed: bool, events: &mut Vec<SchedEvent>) {
         let Some(overtake) = self.overtakes.running.take() else {
             return;
         };
-        if !overtake.landed {
-            return;
-        }
         let share = self.config.overtake_share;
-        let balance = self.overtakes.ledger.filter(|ledger| ledger.holder == overtake.holder).map(|ledger| {
-            ledger.holder_time.as_secs_f64() * share / (1.0 - share) - ledger.spent.as_secs_f64()
-        });
+        let balance = self.overtakes.ledger.filter(|ledger| ledger.holder == overtake.holder).map(|ledger| ledger.balance(share));
         events.push(SchedEvent::Overtake {
             holder: overtake.holder,
             members: overtake.members,
             call_micros: overtake.call_time.as_micros() as u64,
             balance_micros: (balance.unwrap_or(0.0) * 1e6).round() as i64,
+            failed,
         });
     }
 
@@ -567,12 +566,11 @@ impl ConcreteScheduler {
         if self.config.overtake_share == 0.0 {
             return;
         }
-        if let Some(overtake) = self.overtakes.running.as_mut() {
-            overtake.landed = true;
+        if self.overtakes.running.is_some() {
             // GitHub #771: a remainder left keeps the overtake under way; its
             // one event comes after its last call (GitHub #770).
             if self.overtake_members_left().is_none_or(|left| left.is_empty()) {
-                self.end_overtake(events);
+                self.end_overtake(false, events);
             }
             return;
         }

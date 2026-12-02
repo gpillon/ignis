@@ -943,8 +943,8 @@ async fn telemetry_task(
                     ..
                 } => telemetry.on_prefill_chunk(request, prefilled_tokens, encode_micros, solo),
                 SchedEvent::PrefillQueue { request, queue } => telemetry.on_prefill_queue(request, queue),
-                SchedEvent::Overtake { holder, members, call_micros, balance_micros } => {
-                    telemetry.on_overtake(holder, &members, call_micros, balance_micros)
+                SchedEvent::Overtake { holder, members, call_micros, balance_micros, failed } => {
+                    telemetry.on_overtake(holder, &members, call_micros, balance_micros, failed)
                 }
                 SchedEvent::PrefixReused {
                     request,

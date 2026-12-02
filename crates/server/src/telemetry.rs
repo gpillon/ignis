@@ -636,8 +636,9 @@ impl Telemetry {
     /// `ignis.scheduler.overtake`, naming the holder it passed, its members
     /// (comma-separated request ids, in the order of its call), the wall time
     /// of its calls and the overtake share's balance after it, in
-    /// milliseconds (negative while an overrun is paid back).
-    pub fn on_overtake(&mut self, holder: RequestId, members: &[RequestId], call_micros: u64, balance_micros: i64) {
+    /// milliseconds (negative while an overrun is paid back), and whether it
+    /// ended on a failed call.
+    pub fn on_overtake(&mut self, holder: RequestId, members: &[RequestId], call_micros: u64, balance_micros: i64, failed: bool) {
         let members_list = members.iter().map(|m| m.to_string()).collect::<Vec<_>>().join(",");
         tracing::info!(
             name: "ignis.scheduler.overtake",
@@ -646,6 +647,7 @@ impl Telemetry {
             member_count = members.len() as u64,
             call_ms = call_micros as f64 / 1000.0,
             share_balance_ms = balance_micros as f64 / 1000.0,
+            failed,
             "overtake"
         );
     }
@@ -2024,8 +2026,8 @@ mod tests {
 
     /// GitHub #770: the admitted line says how long the request waited for its
     /// first prefill call, that it overtook and how often it was passed; the
-    /// overtake's one event names the holder, the members, the call time and
-    /// the share's balance.
+    /// overtake's one event names the holder, the members, the call time,
+    /// the share's balance, and whether it ended on a failed call.
     #[test]
     fn overtakes_show_on_the_request_line_and_as_one_event() {
         let mut telemetry = telemetry();
@@ -2035,7 +2037,7 @@ mod tests {
             telemetry.on_prefill_queue(2, PrefillQueue { wait_micros: None, overtook: false, passed: 2 });
             telemetry.on_prefill_queue(2, PrefillQueue { wait_micros: Some(1_500_000), overtook: true, passed: 2 });
             telemetry.on_prefill_chunk(2, 3, 0, false);
-            telemetry.on_overtake(1, &[2, 3], 1_250_000, -40_000);
+            telemetry.on_overtake(1, &[2, 3], 1_250_000, -40_000, true);
             telemetry.on_admitted(2, 0);
         });
         let overtake = events.iter().find(|e| e["event_name"] == "ignis.scheduler.overtake").expect("an overtake event");
@@ -2043,6 +2045,7 @@ mod tests {
         assert_eq!(overtake["attributes"]["members"], "2,3");
         assert_eq!(overtake["attributes"]["call_ms"], 1250.0);
         assert_eq!(overtake["attributes"]["share_balance_ms"], -40.0);
+        assert_eq!(overtake["attributes"]["failed"], true, "it ended on a failed call");
         let admitted = events.iter().find(|e| e["event_name"] == "ignis.request.admitted").unwrap();
         assert_eq!(admitted["attributes"]["prefill_wait_ms"], 1500, "the scheduler's last report");
         assert_eq!(admitted["attributes"]["prefill_overtook"], true);

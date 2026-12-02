@@ -43,9 +43,11 @@ Everything goes through one structured log on stdout, in the format
 - From 0.11.3 each overtake is one INFO event, `ignis.scheduler.overtake`:
   `holder_request_id` (the prompt it passed), `members` (the request ids that
   prefilled in it, comma-separated), `member_count`, `call_ms` (the wall time
-  of its prefill calls) and `share_balance_ms`, what the overtake share still
-  allows against that holder after it; negative while an overrun is paid back
-  by the holder's next chunks.
+  of its prefill calls, which the share counted), `share_balance_ms`, what the
+  overtake share still allows against that holder after it, negative while an
+  overrun is paid back by the holder's next chunks, and `failed`, true when a
+  prefill call of it failed: its first or a later one, its members waiting to
+  prefill again as any request whose call failed.
 - A request held to a grammar (`response_format`, or the calls
   of a held tool, see [Structured output](../api/structured-output.md))
   says so on the line it ends with, `done` or `cancelled`: `structured.type`

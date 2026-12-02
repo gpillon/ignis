@@ -1056,7 +1056,7 @@ fn a_failed_overtaking_call_leaves_the_holder_untouched_and_counts_its_time() {
     sched.advance();
     let short = sched.submit(input(tokens(2_000, 3), 3), RequestClass::Interactive).unwrap();
     compute.fail_prefill(short);
-    sched.advance();
+    let failed = sched.advance();
     assert_eq!(calls_from(&compute, 0).len(), 1, "the overtaking call failed");
     assert_eq!(sched.prefill_progress(holder), Some(4));
     assert_eq!(sched.request_state(holder), Some(RequestState::Prefilling));
@@ -1079,6 +1079,13 @@ fn a_failed_overtaking_call_leaves_the_holder_untouched_and_counts_its_time() {
     assert_eq!(compute.prefill_call_times()[1], CALL * 2, "a second went to the failed call");
     assert_eq!(emitted(&events, short).len(), 3);
     assert_eq!(emitted(&events, holder).len(), 2);
+    // Each overtake spent share time, so each has its event, the failed one
+    // saying so: 50 % of the holder's 1 s allowed 1 s, all spent; its 2 s
+    // then allowed the retry's 1 s too.
+    assert_eq!(overtake_events(&failed), vec![(holder, vec![short], 1_000_000, 0)]);
+    assert_eq!(overtake_failures(&failed), vec![true], "its one call failed");
+    assert_eq!(overtake_events(&events), vec![(holder, vec![short], 1_000_000, 0)]);
+    assert_eq!(overtake_failures(&events), vec![false]);
 }
 
 #[test]
@@ -1367,8 +1374,10 @@ fn a_failed_remainder_call_ends_its_overtake_and_the_holder_resumes_at_its_offse
     let events = sched.advance();
     assert_eq!(sched.request_state(turn), Some(RequestState::Done));
     assert_eq!(sched.prefill_progress(holder), Some(WIDE), "untouched");
-    // Its one event, with both calls' time, the failed one's included.
+    // Its one event, with both calls' time, the failed one's included, and
+    // saying it failed.
     assert_eq!(overtake_events(&events), vec![(holder, vec![turn], 2_000_000, 7_000_000)]);
+    assert_eq!(overtake_failures(&events), vec![true]);
     advance_until_idle(&mut sched);
     assert_eq!(pattern(&compute, holder, 0), "HOHHH");
     assert_eq!(sched.kv_used_pages(), 0);
@@ -1527,9 +1536,21 @@ fn overtake_events(events: &[SchedEvent]) -> Vec<(RequestId, Vec<RequestId>, u64
     events
         .iter()
         .filter_map(|e| match e {
-            SchedEvent::Overtake { holder, members, call_micros, balance_micros } => {
+            SchedEvent::Overtake { holder, members, call_micros, balance_micros, .. } => {
                 Some((*holder, members.clone(), *call_micros, *balance_micros))
             }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether each overtake event of `events` says the overtake ended on a
+/// failed call (GitHub #770).
+fn overtake_failures(events: &[SchedEvent]) -> Vec<bool> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            SchedEvent::Overtake { failed, .. } => Some(*failed),
             _ => None,
         })
         .collect()

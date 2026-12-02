@@ -5834,9 +5834,9 @@ impl Scheduler for ConcreteScheduler {
                 Err(e) => {
                     // GitHub #769: a failed overtaking call is a failed prefill
                     // of its members, who wait again; the holder, in no job of
-                    // it, is as it was. It ends the overtake, whose event
-                    // follows if an earlier call of it landed (GitHub #771).
-                    self.end_overtake(&mut events);
+                    // it, is as it was. It ends the overtake, whose event says it
+                    // failed (GitHub #770).
+                    self.end_overtake(true, &mut events);
                     // A failed chunk leaves progress untouched: the batch
                     // keeps its scheduler state (`Admitted`, or `Prefilling`
                     // with its prior progress), and a request whose job can

@@ -1072,9 +1072,11 @@ pub enum SchedEvent {
     /// reports.
     PrefillQueue { request: RequestId, queue: PrefillQueue },
     /// An overtake ended (spec #767, GitHub #770): its members finished
-    /// their prefill, passing `holder`, the prompt holding the prefill lane.
-    /// One per overtake, however many calls it took: `call_micros` is the
-    /// wall time of all of them.
+    /// their prefill, passing `holder`, the prompt holding the prefill lane,
+    /// or a call of it failed, or none of them has prefill left (a cancel, a
+    /// move off the device). One per overtake, however many calls it took:
+    /// `call_micros` is the wall time of all of them, which the share
+    /// counted.
     Overtake {
         holder: RequestId,
         members: Vec<RequestId>,
@@ -1086,6 +1088,8 @@ pub enum SchedEvent {
         /// spent. Negative while an overrun is paid back by the holder's
         /// next chunks.
         balance_micros: i64,
+        /// Whether it ended on a failed call, its first or a later one.
+        failed: bool,
     },
 }
 
