@@ -5122,12 +5122,9 @@ impl Scheduler for ConcreteScheduler {
         // GitHub #771: an overtake under way runs its members' remainders
         // first, back to back, once the decode share's hold is out; its
         // members may be older than the holder, so they are named rather
-        // than found by the scan below.
+        // than found as the holder is below.
         let remainder = if held { None } else { self.overtake_remainder(&mut events) };
-        let active = self
-            .requests
-            .iter()
-            .position(|r| !held && r.state == RequestState::Prefilling && !r.prefill_complete() && !r.moving);
+        let active = if held { None } else { self.prefill_lane_holder() };
         let batch: Vec<usize> = match (remainder, active) {
             (Some(members), _) => members,
             // GitHub #769: at the holder's chunk boundary an overtake may run

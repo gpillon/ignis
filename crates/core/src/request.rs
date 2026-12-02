@@ -715,6 +715,14 @@ impl Request {
         self.prefill_progress as usize >= self.input.tokens.len()
     }
 
+    /// Whether this request is part-way through its prefill and staying
+    /// put: `Prefilling` with prompt left, not moving between tiers. The
+    /// first such request holds the prefill lane (ADR 0018), the one
+    /// overtakes pass (GitHub #769).
+    pub fn mid_prefill(&self) -> bool {
+        self.state == RequestState::Prefilling && !self.prefill_complete() && !self.moving
+    }
+
     /// Whether this request's lane waits on every prefill chunk (GitHub
     /// #489): from the end of its prefill until it ends, decoding on a lane
     /// or waiting to be dealt one. A suspended request is not; restored onto

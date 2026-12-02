@@ -1784,7 +1784,6 @@ fn a_kv_disk_claim_comes_back_beside_the_holder_only_while_the_disk_is_idle() {
     assert_eq!(compute.disk_transfers(), 1, "C's checkpoint is on its way to the disk");
     assert!(sched.cancel(pressure));
 
-    let from = compute.prefill_calls().len();
     let holder = sched.submit(input(tokens(200_000, 4 * 24), 2), RequestClass::Agent).unwrap();
     sched.advance();
     let waiter = sched.submit(input([tokens(1, 66), tokens(80_000, 3)].concat(), 2), RequestClass::Interactive).unwrap();
@@ -2107,14 +2106,15 @@ fn an_overtake_carries_at_most_the_prefill_batch_limit() {
 
 #[test]
 fn several_waiters_that_decode_overtake_together_only_with_a_free_lane_each() {
-    // Six of the eight lanes decode: two of three short prompts overtake
-    // together, and the third waits, as no lane would be left for it.
+    // Five of the eight lanes decode, and the holder, which decodes too, will
+    // need one: two of three short prompts overtake together, and the third
+    // waits, as no lane would be left for it.
     let (mut sched, compute) = scheduler_with(SchedulerConfig {
         overtake_share: 0.9,
         resident_slot_capacity: 16,
         ..config()
     });
-    let decoders: Vec<RequestId> = (0..6)
+    let decoders: Vec<RequestId> = (0..5)
         .map(|n| sched.submit(input(tokens(500 + 10 * n, 2), 1_000), RequestClass::Interactive).unwrap())
         .collect();
     while !decoders.iter().all(|&r| sched.request_state(r) == Some(RequestState::Running)) {
@@ -2137,6 +2137,44 @@ fn several_waiters_that_decode_overtake_together_only_with_a_free_lane_each() {
     assert_eq!(pattern(&compute, holder, from), "HOHH");
     assert_eq!(sched.request_state(waiters[2]), Some(RequestState::Admitted), "it waits");
     assert!(!anything_moved(&events));
+}
+
+#[test]
+fn an_overtake_leaves_a_lane_for_the_holder_that_decodes() {
+    // Six of the eight lanes decode, Agents with a long way to go: two are
+    // free. Of two short prompts that decode, one overtakes and the other
+    // waits, as the holder, an Interactive prompt that decodes too, needs the
+    // last lane once prefilled; it then takes it, nothing moved off the device
+    // for it.
+    let (mut sched, compute) = scheduler_with(SchedulerConfig {
+        overtake_share: 0.9,
+        resident_slot_capacity: 16,
+        ..config()
+    });
+    let decoders: Vec<RequestId> = (0..6)
+        .map(|n| sched.submit(input(tokens(500 + 10 * n, 2), 1_000), RequestClass::Agent).unwrap())
+        .collect();
+    while !decoders.iter().all(|&r| sched.request_state(r) == Some(RequestState::Running)) {
+        sched.advance();
+    }
+    let from = compute.prefill_calls().len();
+    let holder = sched.submit(input(tokens(1_000, 16), 2), RequestClass::Interactive).unwrap();
+    sched.advance();
+    let waiters: Vec<RequestId> = (0..2)
+        .map(|n| sched.submit(input(tokens(10_000 + 100 * n, 1), 100), RequestClass::Interactive).unwrap())
+        .collect();
+    let mut events = Vec::new();
+    let mut advances = 0;
+    while sched.request_state(holder) != Some(RequestState::Running) {
+        events.extend(sched.advance());
+        advances += 1;
+        assert!(advances < 100, "the holder never took a lane");
+    }
+
+    assert_eq!(calls_from(&compute, from)[1], vec![(waiters[0], 0, 1)], "one overtakes");
+    assert_eq!(pattern(&compute, holder, from), "HOHHH");
+    assert_eq!(sched.request_state(waiters[1]), Some(RequestState::Admitted), "the other waits");
+    assert!(!anything_moved(&events), "the holder took the lane left for it");
 }
 
 #[test]

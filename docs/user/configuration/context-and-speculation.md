@@ -118,8 +118,11 @@ on the device and resumes where it stopped
   already holds for it fit in one chunk at that boundary's width (the prefill
   chunk while a lane decodes, the solo width otherwise), and that fits now
   without moving anyone: a free decode lane (a decision needs none), KV pages
-  for its bound and a slot on the device. Either class may overtake a prompt
-  of either class. The cache it starts from is the one it would take anyway,
+  for its bound and a slot on the device. An overtake leaves the long prompt
+  its lane: when that prompt will decode, one free lane stays for it, on top
+  of those prefilled prompts already wait for, so it takes one once
+  prefilled with nothing moved off the device. Either class may overtake a
+  prompt of either class. The cache it starts from is the one it would take anyway,
   so a follow-up whose history the device retained costs only its new tokens.
 - **Several at once.** From 0.11.3, short prompts waiting together overtake
   in the same call, so a burst of subagents or a `/v1/decide` fan-out costs

@@ -368,10 +368,7 @@ impl ConcreteScheduler {
                 .members
                 .iter()
                 .filter_map(|&id| self.requests.iter().position(|r| r.id == id))
-                .filter(|&i| {
-                    let r = &self.requests[i];
-                    r.state == RequestState::Prefilling && !r.prefill_complete() && r.resident && !r.moving
-                })
+                .filter(|&i| self.requests[i].mid_prefill() && self.requests[i].resident)
                 .collect(),
         )
     }
@@ -534,15 +531,25 @@ impl ConcreteScheduler {
             || matches!(self.restoring, Some((_, Restore::Live { .. })))
     }
 
-    /// The free decode lanes beyond those the requests queued for one take
-    /// first (GitHub #769): every prefilled request that decodes.
+    /// The prefill lane's holder (ADR 0018): the first request part-way
+    /// through its prefill and staying put, the one overtakes pass (GitHub
+    /// #769).
+    pub(super) fn prefill_lane_holder(&self) -> Option<usize> {
+        self.requests.iter().position(|r| r.mid_prefill())
+    }
+
+    /// The free decode lanes beyond those already promised (GitHub #769):
+    /// one to every prefilled request queued for one that decodes, and one
+    /// to the prefill lane's holder when it will decode, so that an
+    /// overtake leaves it its lane (spec #767).
     fn lanes_for_newcomers(&self) -> usize {
         let queued = self
             .requests
             .iter()
             .filter(|r| r.state == RequestState::Prefilling && r.prefill_complete() && !r.input.ends_at_prefill())
             .count();
-        self.free_lanes.len().saturating_sub(queued)
+        let holder = self.prefill_lane_holder().is_some_and(|i| !self.requests[i].input.ends_at_prefill());
+        self.free_lanes.len().saturating_sub(queued + usize::from(holder))
     }
 
     /// Account the wall time `took` of an overtaking call, failed or not, to
@@ -575,11 +582,7 @@ impl ConcreteScheduler {
             }
             return;
         }
-        let holder = self
-            .requests
-            .iter()
-            .position(|r| r.state == RequestState::Prefilling && !r.prefill_complete() && !r.moving);
-        self.overtakes.ledger = holder.map(|i| {
+        self.overtakes.ledger = self.prefill_lane_holder().map(|i| {
             let id = self.requests[i].id;
             let mut ledger = self.overtakes.ledger.filter(|ledger| ledger.holder == id).unwrap_or(Ledger::new(id));
             if batch.contains(&i) {
