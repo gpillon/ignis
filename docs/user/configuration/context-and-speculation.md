@@ -121,6 +121,13 @@ on the device and resumes where it stopped
   for its bound and a slot on the device. Either class may overtake a prompt
   of either class. The cache it starts from is the one it would take anyway,
   so a follow-up whose history the device retained costs only its new tokens.
+- **Several at once.** From 0.11.3, short prompts waiting together overtake
+  in the same call, so a burst of subagents or a `/v1/decide` fan-out costs
+  one call rather than one each. They join in the order below while their
+  tokens past the cache add up to one chunk, their number stays within the
+  decode lanes (`--spec-decode-lanes`), and there is room and a free lane for
+  each; the first that does not fit waits for the next overtake, with every
+  prompt ranked after it.
 - **Images.** From 0.11.3 a prompt with an image overtakes too, when its
   tokens past the cache, the image's included, fit one chunk. A chunk carries
   one image, so a prompt with two images in that part waits. Its image is
@@ -147,7 +154,8 @@ on the device and resumes where it stopped
 - **The order.** Interactive before Agent, then the fewest tokens left to
   prefill, then arrival. A prompt that could have overtaken and was passed
   `--model-overtake-max-passes` times by later ones goes first in the next
-  overtake.
+  overtake. An overtake that leaves it out counts once, however many prompts
+  it carries.
 - **What it costs.** The long prompt's own first token comes later by the
   time the overtakes took: at most `s / (1 - s)` of its prefill time, a
   quarter at 20, as much again at 50. One overtake may run past that; the long
@@ -159,10 +167,11 @@ on the device and resumes where it stopped
   boundaries and captures its prompt checkpoint at its generation opener, so
   its conversation's next turn starts from there and can overtake again. Those
   points cut its prompt into a few calls, which run back to back before the
-  long prompt's next chunk, with no other overtake between them; the share
-  counts every one. Each capture takes a retained slot as any capture does,
-  giving up the lowest-ranked retained state when none is free, never a live
-  conversation.
+  long prompt's next chunk, with no other overtake between them; the prompts
+  of one overtake that have some left run theirs in the same calls, and the
+  share counts every one. Each capture takes a retained slot as any capture
+  does, giving up the lowest-ranked retained state when none is free, never a
+  live conversation.
 
 The design starts from mikhail-ekzi's pull request
 [#740](https://github.com/gpillon/ignis/pull/740), which let a tool call's

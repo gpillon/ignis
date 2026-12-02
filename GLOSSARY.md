@@ -82,13 +82,14 @@ interleaving**, not by this term (ADR 0018).
 At a chunk boundary of the **prefill lane**'s holder, a waiting request whose
 uncached tail, after its normal claim selection, fits one chunk at that
 boundary's width runs its whole remaining prefill in the next prefill call
-instead of the holder's next chunk, then decodes on a lane; the holder keeps
-its state on the device and resumes at its exact offset. The overtaker
-publishes and captures as any request does, and the cuts those points need
-split its prefill into calls that run back to back before the holder's next
-chunk; the overtake ends when it has finished its prefill. Who may, in which
-order and how often a waiter is passed: `crates/core/src/concrete/overtake.rs`
-(ADR 0018).
+instead of the holder's next chunk, beside other such waiters up to one chunk
+in all, then decodes on a lane; the holder keeps its state on the device and
+resumes at its exact offset. An overtaker publishes and captures as any
+request does, and the cuts those points need split its prefill into calls
+that run back to back, every member's together, before the holder's next
+chunk; the overtake ends when its members have finished their prefill. Who
+may, in which order and how often a waiter is passed:
+`crates/core/src/concrete/overtake.rs` (ADR 0018).
 _Avoid_: borrow (temporal credit's word in admission), queue pass, preemption.
 
 **Overtake share**:

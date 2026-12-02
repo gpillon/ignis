@@ -2342,6 +2342,13 @@ impl ConcreteScheduler {
     /// [`Self::fits_for_materialization`] for a reservation of `kv_pages`: a
     /// request's once its claim, not yet taken, shrinks it (GitHub #769).
     fn fits_for_materialization_of(&self, kv_pages: u32) -> bool {
+        self.sequences_fit(kv_pages, 1)
+    }
+
+    /// [`Self::fits_for_materialization_of`] for `sequences` new sequences
+    /// reserving `kv_pages` in all: the members of one overtake together
+    /// (GitHub #772).
+    fn sequences_fit(&self, kv_pages: u32, sequences: u32) -> bool {
         let materialized = AdmissionResources {
             lanes: 0,
             kv_pages: self.kv_used_pages,
@@ -2352,7 +2359,7 @@ impl ConcreteScheduler {
             lanes: 0,
             kv_pages,
             backend_pages: 0,
-            resident_slots: 1,
+            resident_slots: sequences,
         };
         admission_resources_fit(&materialized.add(&additional), &self.capacity)
     }

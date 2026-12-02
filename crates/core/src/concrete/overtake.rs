@@ -18,6 +18,13 @@
 //!   to overtake while one is on.
 //! - **Who first.** A waiter passed `overtake_max_passes` times, by arrival;
 //!   then Interactive before Agent, the smallest uncached tail, arrival.
+//! - **How many** (GitHub #772). The head of that order, up to one chunk's
+//!   width in all and the prefill batch limit, with room for all of them
+//!   together and a lane for each that decodes: a burst of short prompts
+//!   costs one call. The first that does not fit ends the members
+//!   ([`ConcreteScheduler::overtake_members`]). An overtake passes each
+//!   waiter it leaves out that arrived before a member once, however many
+//!   members it has.
 //! - **How it enters.** Through [`ConcreteScheduler::claim_and_admit`], the
 //!   steps a fresh batch's members take, under [`EntryRules::OVERTAKE`]: the
 //!   claim is the one the normal selection takes, and no room is made.
@@ -27,9 +34,10 @@
 //!   checkpoint at its generation opener as any request does (GitHub #771),
 //!   each taking a retained slot as any capture does; the cuts those points
 //!   need split its prefill into calls that run back to back
-//!   ([`ConcreteScheduler::overtake_remainder`]), before the holder's next
-//!   chunk and with no other overtake between them. The overtake ends when
-//!   its members finished their prefill, and the share counts every call.
+//!   ([`ConcreteScheduler::overtake_remainder`]), every member's remainder in
+//!   each, before the holder's next chunk and with no other overtake between
+//!   them. The overtake ends when its members finished their prefill, and the
+//!   share counts every call.
 
 use std::cmp::Ordering;
 use std::time::Duration;
@@ -118,6 +126,10 @@ struct Waiter {
     class: RequestClass,
     /// The prompt tokens its claim leaves it to prefill.
     tail: u32,
+    /// The KV pages it reserves once its claim is taken.
+    pages: u32,
+    /// Whether it takes a decode lane once prefilled.
+    decodes: bool,
     /// Whether it was passed `overtake_max_passes` times.
     capped: bool,
 }
@@ -143,8 +155,9 @@ impl ConcreteScheduler {
 
     /// The overtake this advance's prefill call runs instead of the next
     /// chunk of `holder`, the prefill lane's holder, at `width`, if one may
-    /// (GitHub #769): its members, admitted and materialized, in order. With
-    /// the share at 0 nothing here runs.
+    /// (GitHub #769): its members, admitted and materialized, in order, one
+    /// or several in the one call (GitHub #772). With the share at 0 nothing
+    /// here runs.
     pub(super) fn overtake_at(&mut self, holder: usize, width: u32, events: &mut Vec<SchedEvent>) -> Option<Vec<usize>> {
         let share = self.config.overtake_share;
         if share == 0.0 {
@@ -170,25 +183,36 @@ impl ConcreteScheduler {
         let mut eligible: Vec<Waiter> =
             (0..self.requests.len()).filter_map(|i| self.overtake_waiter(i, width, lanes)).collect();
         eligible.sort_by(overtake_order);
-        let first = *eligible.first()?;
-        let admitted = self.claim_and_admit(vec![first.index], width, EntryRules::OVERTAKE, events);
-        // An overtake is one chunk at this width, its reuse cuts aside: a
-        // member the gate refused, or whose claim left it more than a chunk,
-        // is not one. Neither happens while the claim taken is the one read
-        // above; the holder's chunk runs instead, and the member keeps its
-        // claim to wait on.
-        let finishes = admitted.iter().all(|&i| {
-            let r = &self.requests[i];
-            chunk_take(r, width) == r.input.tokens.len() as u32 - r.prefill_progress
-        });
-        debug_assert!(finishes, "an overtaker's claim left it more than one chunk at {width}");
-        if admitted.is_empty() || !finishes {
-            for &i in &admitted {
-                self.unmaterialize(i);
-            }
+        let chosen = self.overtake_members(&eligible, width, lanes);
+        if chosen.is_empty() {
             return None;
         }
-        // A pass: an eligible waiter that arrived before a member, left out.
+        let mut admitted = self.claim_and_admit(chosen, width, EntryRules::OVERTAKE, events);
+        // An overtake is one chunk at this width in all, its reuse cuts
+        // aside. A member's claim is the one read above unless an earlier
+        // member's claim changed what its selection takes: the first member
+        // whose claim left it more than its chunk, or that takes the members
+        // past the width, waits with every member after it, as behind a
+        // member the gate refused, keeping their claims; those before it
+        // overtake.
+        let mut tokens = 0;
+        let stale = admitted.iter().position(|&i| {
+            let r = &self.requests[i];
+            let left = r.input.tokens.len() as u32 - r.prefill_progress;
+            tokens += left;
+            chunk_take(r, width) < left || tokens > width
+        });
+        if let Some(stale) = stale {
+            for &i in &admitted[stale..] {
+                self.unmaterialize(i);
+            }
+            admitted.truncate(stale);
+        }
+        if admitted.is_empty() {
+            return None;
+        }
+        // A pass, one per overtake: an eligible waiter that arrived before a
+        // member, left out.
         let members: Vec<RequestId> = admitted.iter().map(|&i| self.requests[i].id).collect();
         let latest = members.iter().copied().max().unwrap_or(0);
         for waiter in &eligible {
@@ -205,13 +229,42 @@ impl ConcreteScheduler {
         Some(admitted)
     }
 
+    /// Who goes in an overtake (GitHub #772): the head of `eligible`, in the
+    /// overtake order, up to `width` tokens in all and the prefill batch
+    /// limit, with room for all of them together without anything evicted
+    /// and a lane, of the `lanes` free, for each that decodes. The first that
+    /// does not fit ends them, so none ranked after it goes ahead of it.
+    fn overtake_members(&self, eligible: &[Waiter], width: u32, lanes: usize) -> Vec<usize> {
+        let (mut tokens, mut pages, mut lanes) = (0, 0, lanes);
+        let mut members = Vec::new();
+        for waiter in eligible {
+            let lane = usize::from(waiter.decodes);
+            if members.len() == self.config.max_prefill_batch
+                || tokens + waiter.tail > width
+                || !self.sequences_fit(pages + waiter.pages, members.len() as u32 + 1)
+                || lanes < lane
+            {
+                break;
+            }
+            tokens += waiter.tail;
+            pages += waiter.pages;
+            lanes -= lane;
+            members.push(waiter.index);
+        }
+        members
+    }
+
     /// The members of the overtake under way that have prefill left, in
     /// order: the next call is theirs, whatever the share's account (GitHub
     /// #771). A started overtake finishes: its reuse cuts split its prefill
     /// into calls that run back to back, before the holder's next chunk and
-    /// with no other overtake between them. `None` when no overtake is under
-    /// way; one none of whose members has prefill left (a cancel, a move off
-    /// the device) ends here.
+    /// with no other overtake between them. Every member's remainder is in
+    /// each (GitHub #772): together they are within the batch limit and the
+    /// width the overtake started at, each job cut at this advance's width,
+    /// and stay in one call where that is narrower, the solo width having
+    /// given way to the prefill chunk once a member decodes. `None` when no
+    /// overtake is under way; one none of whose members has prefill left (a
+    /// cancel, a move off the device) ends here.
     pub(super) fn overtake_remainder(&mut self, events: &mut Vec<SchedEvent>) -> Option<Vec<usize>> {
         let left = self.overtake_members_left()?;
         if left.is_empty() {
@@ -305,9 +358,8 @@ impl ConcreteScheduler {
         }
         // Room without eviction: KV pages and a resident slot now, by the
         // admission's own check, and a lane once it decodes.
-        if !self.fits_for_materialization_of(r.resources.kv_pages.saturating_sub(claim.shared_pages))
-            || (!r.input.ends_at_prefill() && lanes == 0)
-        {
+        let pages = r.resources.kv_pages.saturating_sub(claim.shared_pages);
+        if !self.fits_for_materialization_of(pages) || (!r.input.ends_at_prefill() && lanes == 0) {
             return None;
         }
         Some(Waiter {
@@ -315,6 +367,8 @@ impl ConcreteScheduler {
             id: r.id,
             class: r.class,
             tail,
+            pages,
+            decodes: !r.input.ends_at_prefill(),
             capped: r.overtake_passes >= self.config.overtake_max_passes,
         })
     }

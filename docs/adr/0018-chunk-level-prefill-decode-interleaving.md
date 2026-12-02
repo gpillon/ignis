@@ -17,10 +17,10 @@ rewriting the scheduler.
 - **Exactly one request at a time holds multi-chunk prefill progress**, and the others queue. A paused prefill
   holds its KV pages, GDN slot and conv taps, so several at once would multiply that VRAM. Interleaving the chunks
   of several long prompts would buy fairness, never throughput, and is not built.
-- **A short prompt may overtake the holder** at its chunk boundary: a waiting request whose uncached tail fits one
-  chunk runs its whole prefill in the next call, and the holder resumes at its offset. It holds progress only across
-  its reuse cuts' calls, back to back, so the VRAM argument stands, and it enters only where room is free without
-  moving anyone; otherwise a
+- **A short prompt may overtake the holder** at its chunk boundary: waiting requests whose uncached tails fit one
+  chunk together run their whole prefill in the next call, and the holder resumes at its offset. They hold progress
+  only across their reuse cuts' calls, back to back, so the VRAM argument stands, and enter only where room is free
+  without moving anyone; otherwise a
   short turn waits a long prompt's whole prefill. `model.overtake_share` bounds what overtakes take from the
   holder, as the decode share bounds the lanes', and the decode share paces an overtaking call as it does the
   holder's chunk: an overtake spends the holder's turn, never the lanes'.
