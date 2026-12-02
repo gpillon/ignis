@@ -4,7 +4,9 @@
 //! its state on the device and resumes at its exact offset; within the
 //! overtake share of the holder's prefill time, in the order Interactive
 //! before Agent, smallest uncached tail, arrival, with a cap on how often a
-//! waiter is passed.
+//! waiter is passed. GitHub #771: the overtaker leaves its retained prefix
+//! and its prompt checkpoint as any request does, its reuse cuts running back
+//! to back before the holder's next chunk.
 //!
 //! Seams (ADR 0006): the `Scheduler` trait driven with a `MockCompute` whose
 //! calls take virtual time — a prefill call a second, a decode round 10 ms —
@@ -19,6 +21,7 @@ use ignis_core::types::{
 };
 use ignis_core::checkpoint::ReuseSource;
 use ignis_core::disk::disk_file_bytes;
+use ignis_core::retained_slot::RetainedSkip;
 use ignis_core::vision::{Grid, MediaItem, Multimodal, TokenSpan};
 use ignis_core::{ConcreteScheduler, DecisionRead, FakeDisk, MockCompute, Scheduler, SchedulerConfig};
 
@@ -752,4 +755,303 @@ fn a_holder_that_leaves_ends_the_overtakes_against_it() {
         vec![vec![(holder, 0, 4)], vec![(first, 0, 3)], vec![(second, 0, 2), (third, 0, 2)]]
     );
     assert_eq!(sched.kv_used_pages(), 0);
+}
+
+// ── What an overtaker leaves (GitHub #771) ──────────────────────────────────
+
+/// The prefill chunk of the reuse tests: wide enough that a turn's whole
+/// uncached tail fits one, so its reuse cuts fall inside the overtake.
+const WIDE: u32 = 64;
+
+/// A scheduler at a `WIDE`-token chunk, an overtake share of `share` and
+/// `retained_slots` slots, over a mock whose calls take virtual time.
+fn reuse_scheduler(share: f64, retained_slots: u32) -> (ConcreteScheduler, Arc<MockCompute>) {
+    scheduler_with(SchedulerConfig {
+        overtake_share: share,
+        serving_chunk_tokens: WIDE,
+        retained_slots,
+        ..config()
+    })
+}
+
+/// A holder of `chunks` whole chunks at `WIDE`.
+fn long_prompt(chunks: u32) -> RequestInput {
+    input(tokens(200_000, WIDE * chunks), 2)
+}
+
+/// One subagent of a burst: a 35-token system block starting at `block`, then
+/// its own 25-token question and an opener at 57. A fresh request publishes
+/// the retained block, chains the opener's page over it and captures at the
+/// opener.
+fn subagent(block: u32, query: u32) -> RequestInput {
+    RequestInput {
+        system_block_tokens: Some(35),
+        ..turn([tokens(block, 35), tokens(query, 25)].concat(), 57)
+    }
+}
+
+/// Each prefill job of `request`, as (start, tokens, publish point, capture
+/// point).
+fn jobs_of(compute: &MockCompute, request: RequestId) -> Vec<(u32, usize, Option<u32>, Option<u32>)> {
+    compute
+        .prefill_calls()
+        .iter()
+        .flatten()
+        .filter(|job| job.request == request)
+        .map(|job| {
+            (
+                job.start_position,
+                job.tokens.len(),
+                job.publish_prefix.map(|p| p.tokens),
+                job.capture_checkpoint.map(|c| c.tokens),
+            )
+        })
+        .collect()
+}
+
+/// The publishers of the prompt checkpoints retained on the device.
+fn device_checkpoints(sched: &ConcreteScheduler) -> Vec<RequestId> {
+    sched
+        .checkpoint_pool()
+        .entries()
+        .iter()
+        .filter(|e| e.tier == ReuseSource::Device)
+        .map(|e| e.publisher)
+        .collect()
+}
+
+#[test]
+fn an_overtaker_captures_its_prompt_checkpoint_and_the_next_turn_claims_it() {
+    let (mut sched, compute) = reuse_scheduler(0.9, 8);
+    // Turn N, alone: it leaves its checkpoint at its opener, 37.
+    sched.submit(turn(tokens(1, 40), 37), RequestClass::Interactive).unwrap();
+    advance_until_idle(&mut sched);
+    let from = compute.prefill_calls().len();
+
+    let holder = sched.submit(long_prompt(8), RequestClass::Agent).unwrap();
+    sched.advance();
+    // Turn N+1: turn N to its opener, then the reply and the next message,
+    // its own opener at 57.
+    let n1 = sched.submit(turn([tokens(1, 37), tokens(500, 23)].concat(), 57), RequestClass::Interactive).unwrap();
+    advance_until_done(&mut sched, n1);
+    // From turn N's checkpoint, cut at its own opener's page and at its
+    // opener, back to back before the holder's next chunk.
+    assert_eq!(
+        calls_from(&compute, from)[..5],
+        [vec![(holder, 0, 64)], vec![(n1, 37, 11)], vec![(n1, 48, 9)], vec![(n1, 57, 3)], vec![(holder, 64, 64)]]
+    );
+    assert_eq!(jobs_of(&compute, n1).iter().filter_map(|job| job.3).collect::<Vec<_>>(), vec![57]);
+    assert!(device_checkpoints(&sched).contains(&n1), "it left its checkpoint");
+
+    // Turn N+2, while the holder still prefills: it claims turn N+1's
+    // checkpoint, and overtakes again from there.
+    assert!(sched.prefill_progress(holder).is_some_and(|p| p < WIDE * 8));
+    let from = compute.prefill_calls().len();
+    let next = [tokens(1, 37), tokens(500, 20), tokens(700, 13)].concat();
+    let n2 = sched.submit(turn(next, 67), RequestClass::Interactive).unwrap();
+    let events = advance_until_done(&mut sched, n2);
+    let first = compute.prefill_calls()[from][0].clone();
+    assert_eq!((first.request, first.start_position), (n2, 57), "its uncached tail starts at the checkpoint");
+    assert_eq!(first.checkpoint.map(|c| (c.publisher, c.tokens, c.source)), Some((n1, 57, ReuseSource::Device)));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        SchedEvent::StateReused { request, source: ReuseSource::Device, tokens: 57, .. } if *request == n2
+    )));
+    let calls = jobs_of(&compute, n2).len();
+    assert_eq!(pattern(&compute, holder, from)[..calls + 1], format!("{}H", "O".repeat(calls)), "it overtook");
+}
+
+#[test]
+fn an_overtaker_publishes_at_its_reuse_boundaries_as_a_fresh_request_would() {
+    // The same subagent, alone: the jobs a fresh request takes.
+    let (mut alone, alone_compute) = reuse_scheduler(0.9, 8);
+    let fresh = alone.submit(subagent(1, 500), RequestClass::Agent).unwrap();
+    advance_until_idle(&mut alone);
+    let fresh_jobs = jobs_of(&alone_compute, fresh);
+    assert!(fresh_jobs.iter().any(|job| job.2 == Some(32)), "it publishes the block: {fresh_jobs:?}");
+
+    let (mut sched, compute) = reuse_scheduler(0.9, 8);
+    let holder = sched.submit(long_prompt(8), RequestClass::Agent).unwrap();
+    sched.advance();
+    let overtaker = sched.submit(subagent(1, 500), RequestClass::Agent).unwrap();
+    advance_until_done(&mut sched, overtaker);
+    assert_eq!(jobs_of(&compute, overtaker), fresh_jobs);
+    let calls = fresh_jobs.len();
+    assert_eq!(pattern(&compute, holder, 0)[..calls + 2], format!("H{}H", "O".repeat(calls)), "back to back");
+
+    // The retained block outlives it: the burst's next subagent claims it.
+    let sibling = sched.submit(subagent(1, 700), RequestClass::Agent).unwrap();
+    let events = advance_until_done(&mut sched, sibling);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        SchedEvent::PrefixReused { request, tokens: 32, retained: true, .. } if *request == sibling
+    )));
+}
+
+#[test]
+fn every_call_of_an_overtake_counts_in_the_share() {
+    // At 50%, overtakes may spend the holder's own time. The turn's three
+    // calls spend three seconds against the holder's one: the holder's next
+    // three chunks pay them back before the Agent's overtake starts.
+    let (mut sched, compute) = reuse_scheduler(0.5, 8);
+    let holder = sched.submit(long_prompt(8), RequestClass::Agent).unwrap();
+    sched.advance();
+    let turn = sched.submit(turn(tokens(1, 40), 37), RequestClass::Interactive).unwrap();
+    let short = sched.submit(input(tokens(10_000, 3), 2), RequestClass::Agent).unwrap();
+    advance_until_idle(&mut sched);
+
+    assert_eq!(pattern(&compute, holder, 0), "HOOOHHHOHHHH");
+    assert_eq!(overtakers(&compute, holder), vec![turn, turn, turn, short]);
+}
+
+#[test]
+fn no_overtake_starts_between_the_calls_of_one() {
+    // An Agent turn that arrived before an Interactive holder overtakes it.
+    // A short prompt arriving after its first call waits for its last.
+    let (mut sched, compute) = reuse_scheduler(0.9, 8);
+    let first = sched.submit(turn(tokens(1, 40), 37), RequestClass::Agent).unwrap();
+    let holder = sched.submit(long_prompt(8), RequestClass::Interactive).unwrap();
+    sched.advance();
+    assert_eq!(calls_from(&compute, 0), vec![vec![(holder, 0, 64)]], "the holder enters first");
+    sched.advance();
+    assert_eq!(calls_from(&compute, 1), vec![vec![(first, 0, 32)]], "the turn overtakes");
+    let short = sched.submit(input(tokens(10_000, 3), 2), RequestClass::Interactive).unwrap();
+    advance_until_idle(&mut sched);
+    assert_eq!(
+        calls_from(&compute, 0)[..6],
+        [
+            vec![(holder, 0, 64)],
+            vec![(first, 0, 32)],
+            vec![(first, 32, 5)],
+            vec![(first, 37, 3)],
+            vec![(short, 0, 3)],
+            vec![(holder, 64, 64)],
+        ]
+    );
+}
+
+#[test]
+fn the_calls_of_one_overtake_wait_out_the_decode_share_hold_with_no_holder_chunk_between() {
+    // A lane decoding with the decode share at 50%: each of the turn's calls
+    // holds the next for as long as it took, as a holder chunk does, and the
+    // next prefill call is still the turn's.
+    let (mut sched, compute) = scheduler_with(SchedulerConfig {
+        overtake_share: 0.9,
+        serving_chunk_tokens: WIDE,
+        decode_share: 0.5,
+        ..config()
+    });
+    let decoder = sched.submit(input(tokens(500, 3), 8_000), RequestClass::Interactive).unwrap();
+    sched.advance();
+    let from = compute.prefill_calls().len();
+    let holder = sched.submit(long_prompt(4), RequestClass::Agent).unwrap();
+    sched.advance();
+    let turn = sched.submit(turn(tokens(1, 40), 37), RequestClass::Interactive).unwrap();
+    advance_until_done(&mut sched, holder);
+    assert_eq!(sched.request_state(decoder), Some(RequestState::Running), "it decoded throughout");
+
+    assert_eq!(pattern(&compute, holder, from), "HOOOHHH");
+    assert_eq!(jobs_of(&compute, turn).len(), 3);
+    let times = compute.prefill_call_times();
+    for pair in times[from..].windows(2) {
+        assert!(pair[1] - pair[0] >= CALL * 2, "a call at {:?} inside the hold after {:?}", pair[1], pair[0]);
+    }
+}
+
+#[test]
+fn an_overtaker_cancelled_between_its_calls_ends_its_overtake() {
+    let (mut sched, compute) = reuse_scheduler(0.9, 8);
+    let holder = sched.submit(long_prompt(4), RequestClass::Agent).unwrap();
+    sched.advance();
+    let turn = sched.submit(turn(tokens(1, 40), 37), RequestClass::Interactive).unwrap();
+    sched.advance();
+    assert_eq!(calls_from(&compute, 1), vec![vec![(turn, 0, 32)]]);
+    assert!(sched.cancel(turn));
+    // The holder's next chunk follows, and the next overtake is another's.
+    let short = sched.submit(input(tokens(10_000, 3), 2), RequestClass::Interactive).unwrap();
+    advance_until_idle(&mut sched);
+    assert_eq!(
+        calls_from(&compute, 0),
+        vec![
+            vec![(holder, 0, 64)],
+            vec![(turn, 0, 32)],
+            vec![(short, 0, 3)],
+            vec![(holder, 64, 64)],
+            vec![(holder, 128, 64)],
+            vec![(holder, 192, 64)],
+        ]
+    );
+    assert_eq!(sched.kv_used_pages(), 0, "its pages went back");
+}
+
+#[test]
+fn a_failed_remainder_call_ends_its_overtake_and_the_holder_resumes_at_its_offset() {
+    // The turn's second call fails: having no claim to rebuild its sequence
+    // from past its first, it ends as any prefill that fails there does, and
+    // the holder's next chunk follows.
+    let (mut sched, compute) = reuse_scheduler(0.9, 8);
+    let holder = sched.submit(long_prompt(4), RequestClass::Agent).unwrap();
+    sched.advance();
+    let turn = sched.submit(turn(tokens(1, 40), 37), RequestClass::Interactive).unwrap();
+    sched.advance();
+    assert_eq!(calls_from(&compute, 1), vec![vec![(turn, 0, 32)]]);
+    compute.fail_prefill(turn);
+    sched.advance();
+    assert_eq!(sched.request_state(turn), Some(RequestState::Done));
+    assert_eq!(sched.prefill_progress(holder), Some(WIDE), "untouched");
+    advance_until_idle(&mut sched);
+    assert_eq!(pattern(&compute, holder, 0), "HOHHH");
+    assert_eq!(sched.kv_used_pages(), 0);
+}
+
+#[test]
+fn with_no_free_retained_slot_an_overtakers_capture_gives_up_the_lowest_ranked_retained_state() {
+    // Four slots, full: an Interactive turn's prefix and checkpoint, then an
+    // Agent turn's. The overtaker's publish and capture give the Agent's up,
+    // to KV-RAM, as any capture would; no live sequence moves for them.
+    let (mut sched, compute) = reuse_scheduler(0.9, 4);
+    let interactive = sched.submit(turn(tokens(1, 40), 37), RequestClass::Interactive).unwrap();
+    advance_until_idle(&mut sched);
+    let agent = sched.submit(turn(tokens(1_000, 40), 37), RequestClass::Agent).unwrap();
+    advance_until_idle(&mut sched);
+    assert_eq!(sched.retained_slots_in_use(), 4, "full");
+    let decoder = sched.submit(input(tokens(5_000, 3), 1_000), RequestClass::Agent).unwrap();
+    while sched.request_state(decoder) != Some(RequestState::Running) {
+        sched.advance();
+    }
+    let from = compute.prefill_calls().len();
+    let holder = sched.submit(long_prompt(8), RequestClass::Agent).unwrap();
+    sched.advance();
+    let overtaker = sched.submit(turn(tokens(2_000, 40), 37), RequestClass::Interactive).unwrap();
+    let mut events = Vec::new();
+    while sched.prefill_progress(overtaker).is_some_and(|p| p < 40) {
+        events.extend(sched.advance());
+    }
+
+    assert_eq!(pattern(&compute, holder, from), "HOOO");
+    assert_eq!(jobs_of(&compute, overtaker), vec![(0, 32, Some(32), None), (32, 5, None, Some(37)), (37, 3, None, None)]);
+    assert_eq!(compute.spilled_checkpoints(), vec![agent], "spilled to KV-RAM");
+    assert_eq!(device_checkpoints(&sched), vec![interactive, overtaker]);
+    assert!(!anything_moved(&events));
+    assert_eq!(sched.request_state(decoder), Some(RequestState::Running));
+    assert_eq!(sched.prefill_progress(holder), Some(WIDE));
+}
+
+#[test]
+fn an_overtakers_capture_with_nothing_to_give_up_is_skipped_and_its_prefill_runs_uncut() {
+    // One slot: its publish takes it, and its capture finds nothing to give
+    // up, the prefix under it being its own and live.
+    let (mut sched, compute) = reuse_scheduler(0.9, 1);
+    let holder = sched.submit(long_prompt(4), RequestClass::Agent).unwrap();
+    sched.advance();
+    let overtaker = sched.submit(turn(tokens(1, 40), 37), RequestClass::Interactive).unwrap();
+    let events = advance_until_done(&mut sched, overtaker);
+
+    assert_eq!(jobs_of(&compute, overtaker), vec![(0, 32, Some(32), None), (32, 8, None, None)]);
+    assert_eq!(pattern(&compute, holder, 0)[..4], *"HOOH");
+    assert!(events.iter().any(|e| matches!(
+        e,
+        SchedEvent::RetainedSlotSkipped { request, skip: RetainedSkip::CaptureNoSlot, .. } if *request == overtaker
+    )));
+    assert!(!anything_moved(&events));
 }

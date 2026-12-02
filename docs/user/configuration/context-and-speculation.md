@@ -109,8 +109,9 @@ the 27B's dense prefill decodes every matrix once per chunk. The **solo width**
 From 0.11.3, a short prompt need not wait for a long one to finish
 prefilling. With `--model-overtake-share` above 0, at each chunk boundary of
 the prompt holding the prefill lane, a waiting prompt may **overtake** it: its
-whole prompt runs in the next prefill call, it then decodes on a lane, and the
-long prompt keeps its state on the device and resumes where it stopped
+whole prompt runs in the next prefill call (or calls, where it leaves reuse
+state, below), it then decodes on a lane, and the long prompt keeps its state
+on the device and resumes where it stopped
 ([how ignis serves a request](../concepts/how-ignis-serves.md#3-prefill-reads-the-prompt)).
 
 - **Which prompts.** One waiting to start whose tokens past what the cache
@@ -132,11 +133,17 @@ long prompt keeps its state on the device and resumes where it stopped
   time the overtakes took: at most `s / (1 - s)` of its prefill time, a
   quarter at 20, as much again at 50. One overtake may run past that; the long
   prompt's next chunks pay it back before the next one starts. While lanes
-  decode, an overtake's call is followed by the decode share's wait, as a
-  chunk of the long prompt is, so the lanes keep their share of the time.
-- **No checkpoint yet.** In 0.11.3 a prompt that overtook publishes no
-  retained prefix and captures no prompt checkpoint: its next turn starts from
-  what the cache held before it.
+  decode, each of an overtake's calls is followed by the decode share's wait,
+  as a chunk of the long prompt is, so the lanes keep their share of the time.
+- **What it leaves.** From 0.11.3 a prompt that overtook leaves its reuse
+  state as any prompt does: it publishes its retained prefix at its reuse
+  boundaries and captures its prompt checkpoint at its generation opener, so
+  its conversation's next turn starts from there and can overtake again. Those
+  points cut its prompt into a few calls, which run back to back before the
+  long prompt's next chunk, with no other overtake between them; the share
+  counts every one. Each capture takes a retained slot as any capture does,
+  giving up the lowest-ranked retained state when none is free, never a live
+  conversation.
 
 The design starts from mikhail-ekzi's pull request
 [#740](https://github.com/gpillon/ignis/pull/740), which let a tool call's

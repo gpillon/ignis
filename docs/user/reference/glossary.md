@@ -243,9 +243,9 @@ reasoning before it goes on. See
 [reasoning and the loop guard](../concepts/reasoning.md).
 
 **Overtake.** From 0.11.3: a short prompt taking the next prefill call at a
-chunk boundary of the prompt prefilling, running its whole prompt there and
-then decoding, while the long prompt keeps its state on the device and resumes
-where it stopped. See
+chunk boundary of the prompt prefilling, running its whole prompt there (in
+calls back to back where it leaves its checkpoint) and then decoding, while
+the long prompt keeps its state on the device and resumes where it stopped. See
 [overtakes](../configuration/context-and-speculation.md#overtakes).
 
 **Overtake share.** The part of a prompt's prefill time overtakes may take

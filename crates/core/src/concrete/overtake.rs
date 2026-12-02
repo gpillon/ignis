@@ -19,9 +19,15 @@
 //! - **How it enters.** Through [`ConcreteScheduler::claim_and_admit`], the
 //!   steps a fresh batch's members take, under [`EntryRules::OVERTAKE`]: the
 //!   claim is the one the normal selection takes, and no room is made.
-//! - **What its call carries.** Its members alone, so a failed call fails
-//!   them and leaves the holder as it was; and no publish or capture point:
-//!   an overtaker leaves no retained prefix and no prompt checkpoint yet.
+//! - **What its calls carry.** Its members alone, so a failed call fails
+//!   them and leaves the holder as it was. An overtaker publishes its
+//!   retained prefix at its reuse boundaries and captures its prompt
+//!   checkpoint at its generation opener as any request does (GitHub #771),
+//!   each taking a retained slot as any capture does; the cuts those points
+//!   need split its prefill into calls that run back to back
+//!   ([`ConcreteScheduler::overtake_remainder`]), before the holder's next
+//!   chunk and with no other overtake between them. The overtake ends when
+//!   its members finished their prefill, and the share counts every call.
 
 use std::cmp::Ordering;
 use std::time::Duration;
@@ -60,7 +66,7 @@ impl Ledger {
     }
 }
 
-/// An overtake under way: the requests its call carries, in order, and the
+/// An overtake under way: the requests its calls carry, in order, and the
 /// holder they pass.
 #[derive(Debug, Clone)]
 pub(super) struct Overtake {
@@ -77,7 +83,9 @@ pub(super) struct Overtakes {
 }
 
 impl Overtakes {
-    /// The overtake under way, if this advance's prefill call is one.
+    /// The overtake under way, from the call that starts it until its
+    /// members finished their prefill (GitHub #771): every call between is
+    /// one of its own.
     pub(super) fn running(&self) -> Option<&Overtake> {
         self.running.as_ref()
     }
@@ -91,7 +99,7 @@ impl Overtakes {
     }
 
     /// The overtake under way ended: its members finished their prefill in
-    /// its call, or its call failed and they wait again.
+    /// its calls, or one of them failed.
     pub(super) fn end(&mut self) {
         self.running = None;
     }
@@ -160,10 +168,11 @@ impl ConcreteScheduler {
         eligible.sort_by(overtake_order);
         let first = *eligible.first()?;
         let admitted = self.claim_and_admit(vec![first.index], width, EntryRules::OVERTAKE, events);
-        // An overtake is one call: a member the gate refused, or whose claim
-        // left it more than a chunk, is not one. Neither happens while the
-        // claim taken is the one read above; the holder's chunk runs instead,
-        // and the member keeps its claim to wait on.
+        // An overtake is one chunk at this width, its reuse cuts aside: a
+        // member the gate refused, or whose claim left it more than a chunk,
+        // is not one. Neither happens while the claim taken is the one read
+        // above; the holder's chunk runs instead, and the member keeps its
+        // claim to wait on.
         let finishes = admitted.iter().all(|&i| {
             let r = &self.requests[i];
             chunk_take(r, width) == r.input.tokens.len() as u32 - r.prefill_progress
@@ -188,6 +197,39 @@ impl ConcreteScheduler {
             members,
         });
         Some(admitted)
+    }
+
+    /// The members of the overtake under way that have prefill left, in
+    /// order: the next call is theirs, whatever the share's account (GitHub
+    /// #771). A started overtake finishes: its reuse cuts split its prefill
+    /// into calls that run back to back, before the holder's next chunk and
+    /// with no other overtake between them. `None` when no overtake is under
+    /// way; one none of whose members has prefill left (a cancel, a move off
+    /// the device) ends here.
+    pub(super) fn overtake_remainder(&mut self) -> Option<Vec<usize>> {
+        let left = self.overtake_members_left()?;
+        if left.is_empty() {
+            self.overtakes.end();
+            return None;
+        }
+        Some(left)
+    }
+
+    /// The indices of the overtake under way's members still prefilling on
+    /// the device, in order, or `None` when no overtake is under way.
+    fn overtake_members_left(&self) -> Option<Vec<usize>> {
+        let overtake = self.overtakes.running.as_ref()?;
+        Some(
+            overtake
+                .members
+                .iter()
+                .filter_map(|&id| self.requests.iter().position(|r| r.id == id))
+                .filter(|&i| {
+                    let r = &self.requests[i];
+                    r.state == RequestState::Prefilling && !r.prefill_complete() && r.resident && !r.moving
+                })
+                .collect(),
+        )
     }
 
     /// Whether waiting request `i` may overtake at `width` with `lanes` free
@@ -301,21 +343,19 @@ impl ConcreteScheduler {
     }
 
     /// A prefill call of `batch` that took `took` landed (GitHub #769): an
-    /// overtake ends, its members having finished their prefill in it; any
-    /// other call is the time of the holder it leaves holding the prefill
-    /// lane, the one the next advance's chunk goes to, when the call carried
-    /// it.
+    /// overtake's call ends it once its members finished their prefill, and
+    /// leaves it under way while a reuse cut left them a remainder (GitHub
+    /// #771), the holder's account untouched either way; any other call is
+    /// the time of the holder it leaves holding the prefill lane, the one the
+    /// next advance's chunk goes to, when the call carried it.
     pub(super) fn prefill_call_landed(&mut self, took: Duration, batch: &[usize]) {
         if self.config.overtake_share == 0.0 {
             return;
         }
-        if let Some(overtake) = self.overtakes.running.take() {
-            debug_assert!(
-                overtake.members.iter().all(|&id| {
-                    self.requests.iter().find(|r| r.id == id).is_none_or(|r| r.prefill_complete())
-                }),
-                "an overtake's members finish their prefill in its call"
-            );
+        if let Some(left) = self.overtake_members_left() {
+            if left.is_empty() {
+                self.overtakes.end();
+            }
             return;
         }
         let holder = self

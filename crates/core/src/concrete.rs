@@ -27,8 +27,9 @@
 //!    lane normally) until it finishes — save for an **overtake** (GitHub
 //!    #769, `concrete/overtake.rs`): at its chunk boundary, with `overtake_share`
 //!    above 0, a waiting request whose whole uncached tail fits one chunk
-//!    may take the call instead, finishing its prefill in it, and the holder
-//!    resumes at its offset on the next. `RequestState::Prefilling` is
+//!    may take the call instead, finishing its prefill in it, or in the calls
+//!    its own publish and capture cuts need, back to back (GitHub #771), and
+//!    the holder resumes at its offset on the next. `RequestState::Prefilling` is
 //!    therefore **durable**: [`Request::prefill_progress`] carries how far a
 //!    request has gotten, and [`Request::prefill_complete`] is what
 //!    `run_admission` gates a lane deal on — a half-prefilled request is
@@ -58,7 +59,8 @@
 //!    chunk (the next one is a newcomer's, which is not made to wait for
 //!    lanes that already had their turn) or after a chunk at the solo width
 //!    (no lane was decoding while it ran). An overtaking call holds the
-//!    holder's next chunk as one of the holder's own does. **Cancel is
+//!    next call, its overtake's own or the holder's chunk, as one of the
+//!    holder's own does. **Cancel is
 //!    abort, not suspend**:
 //!    the in-flight chunk finishes, then the sequence is aborted and its KV
 //!    pages, GDN slot and conv taps are released. **The phase ends with a
@@ -5108,15 +5110,21 @@ impl Scheduler for ConcreteScheduler {
         let width = self.chunk_width();
         let solo = width > self.config.serving_chunk_tokens;
         let held = self.prefill_held();
+        // GitHub #771: an overtake under way runs its members' remainders
+        // first, back to back, once the decode share's hold is out; its
+        // members may be older than the holder, so they are named rather
+        // than found by the scan below.
+        let remainder = if held { None } else { self.overtake_remainder() };
         let active = self
             .requests
             .iter()
             .position(|r| !held && r.state == RequestState::Prefilling && !r.prefill_complete() && !r.moving);
-        let batch: Vec<usize> = match active {
+        let batch: Vec<usize> = match (remainder, active) {
+            (Some(members), _) => members,
             // GitHub #769: at the holder's chunk boundary an overtake may run
             // instead, its call carrying its members alone.
-            Some(idx) => self.overtake_at(idx, width, &mut events).unwrap_or_else(|| vec![idx]),
-            None => {
+            (None, Some(idx)) => self.overtake_at(idx, width, &mut events).unwrap_or_else(|| vec![idx]),
+            (None, None) => {
                 let mut b: Vec<usize> = self
                     .requests
                     .iter()
@@ -5148,16 +5156,12 @@ impl Scheduler for ConcreteScheduler {
         // The key is walked only for a request whose point collides with an
         // earlier one's, which is rare, rather than for every request on
         // every tick its point is nonzero.
-        // GitHub #769: an overtaker publishes nothing and captures nothing yet,
-        // so its whole tail runs in its one call.
+        // GitHub #771: an overtaker publishes and captures as any request
+        // does, its cuts splitting its prefill into calls back to back.
         let overtaking = self.overtakes.running().is_some();
         let mut publish_points: Vec<u32> = {
             let mut points: Vec<u32> = Vec::with_capacity(batch.len());
             for (n, &i) in batch.iter().enumerate() {
-                if overtaking {
-                    points.push(0);
-                    continue;
-                }
                 let at = self.requests[i].publish_point(self.config.kv_page_tokens);
                 let taken = at > 0 && self.taken_earlier(&batch, &points, n, at);
                 points.push(if taken { 0 } else { at });
@@ -5178,9 +5182,8 @@ impl Scheduler for ConcreteScheduler {
                 .enumerate()
                 .map(|(n, &i)| {
                     // `--reuse-prompt off` captures nothing, whatever slots the
-                    // load gives live siblings (GitHub #215); nor does an
-                    // overtaker yet (GitHub #769).
-                    if !self.config.prompt_reuse || overtaking {
+                    // load gives live siblings (GitHub #215).
+                    if !self.config.prompt_reuse {
                         return 0;
                     }
                     let r = &self.requests[i];
