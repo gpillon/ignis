@@ -354,6 +354,40 @@ fn a_waiter_without_room_for_its_pages_does_not_overtake_and_nothing_moves_for_i
 }
 
 #[test]
+fn a_waiter_that_fits_only_by_giving_up_retained_state_does_not_overtake_and_nothing_is_given_up() {
+    // Twelve pages: a turn's checkpoint retained on the device holds three,
+    // the holder reserves eight (16 + 100 tokens), and the waiter's three
+    // (3 + 40) fit only were the checkpoint given up, which an overtake never
+    // does. Once the holder is prefilled the waiter enters as it would have,
+    // the checkpoint given up for it.
+    let (mut sched, compute) = scheduler_with(SchedulerConfig {
+        overtake_share: 0.5,
+        kv_capacity_pages: 12,
+        max_sequence_tokens: 160,
+        ..config()
+    });
+    sched.submit(turn(tokens(20_000, 40), 36), RequestClass::Interactive).unwrap();
+    advance_until_idle(&mut sched);
+    assert_eq!(sched.kv_used_pages(), 3, "the checkpoint's two pages and its tail page");
+    let from = compute.prefill_calls().len();
+    let holder = sched.submit(input(tokens(1_000, 16), 100), RequestClass::Agent).unwrap();
+    sched.advance();
+    let waiter = sched.submit(input(tokens(10_000, 3), 40), RequestClass::Interactive).unwrap();
+    let mut events = Vec::new();
+    while sched.prefill_progress(holder).is_some_and(|p| p < 16) {
+        events.extend(sched.advance());
+    }
+    assert_eq!(pattern(&compute, holder, from), "HHHH");
+    assert!(!anything_given_up(&events), "{events:?}");
+    assert_eq!(sched.kv_used_pages(), 3 + 8, "the checkpoint stayed beside the holder");
+    assert_eq!(sched.request_state(waiter), Some(RequestState::Admitted));
+
+    let events = advance_until_idle(&mut sched);
+    assert!(anything_given_up(&events));
+    assert_eq!(emitted(&events, waiter).len(), 40);
+}
+
+#[test]
 fn a_waiter_without_a_resident_slot_does_not_overtake() {
     let (mut sched, compute) = scheduler_with(SchedulerConfig {
         overtake_share: 0.5,
