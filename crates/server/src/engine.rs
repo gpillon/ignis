@@ -1857,6 +1857,12 @@ mod tests {
             TelemetryFact::Submitted(id, prompt_tokens, class, notes) => {
                 format!("submitted {id} {prompt_tokens} {class:?} {notes:?}")
             }
+            // A request's queue wait is wall time, which two runs never
+            // share: the comparison keeps whether it was measured.
+            TelemetryFact::Routed(SchedEvent::PrefillQueue { request, queue }) => {
+                let wait = queue.wait_micros.map(|_| "measured");
+                format!("routed PrefillQueue {request} wait {wait:?} overtook {} passed {}", queue.overtook, queue.passed)
+            }
             TelemetryFact::Routed(event) => format!("routed {event:?}"),
             // The occupancy rides along, so the flag-off/flag-on comparison
             // is over the widened fact and not merely over its variant.
