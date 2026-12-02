@@ -23,11 +23,13 @@ use super::{ConcreteScheduler, chunk_take};
 /// What a set of waiting requests may do to enter (GitHub #768).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct EntryRules {
-    /// Whether room may be made for a member that does not fit as things
-    /// stand: retained state given up, then the claims waiting below it and
-    /// the live sequences that may move for it (ADR 0045). Without it, a
-    /// member that does not fit in the room free now is refused, and nothing
-    /// is given up or moved for it.
+    /// Whether the gate may make room for a member that does not fit as
+    /// things stand: retained state given up, then the claims waiting below
+    /// it and the live sequences that may move for it (ADR 0045). Without it,
+    /// a member that does not fit in the room free now is refused, and the
+    /// gate gives up and moves nothing for it. The claim is not the gate's: a
+    /// choice that brings a spilled block back from KV-RAM gives retained
+    /// state up for the block's pages and slot either way (GitHub #190).
     pub(super) make_room: bool,
 }
 
