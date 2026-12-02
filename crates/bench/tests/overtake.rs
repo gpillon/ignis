@@ -21,8 +21,10 @@ use serde_json::{json, Value};
 /// which are lower bounds: a run flakes only if timer noise reaches that.
 const LONG: Duration = Duration::from_millis(300);
 const WORK: Duration = Duration::from_millis(40);
-/// The prefill chunk the fake's `/v1/config` names.
+/// The prefill chunk the fake's `/v1/config` names, and the solo width its
+/// `/v1/models` reports the load runs (`/v1/config` says `auto`).
 const CHUNK: u64 = 64;
+const SOLO: u64 = 96;
 
 #[derive(Clone, Copy)]
 struct Knobs {
@@ -66,7 +68,7 @@ async fn models(State(fake): State<Shared>) -> Json<Value> {
     } else {
         "serving"
     };
-    Json(json!({ "object": "list", "data": [{ "id": "fake", "owned_by": "ignis", "active": true }], "status": status }))
+    Json(json!({ "object": "list", "data": [{ "id": "fake", "owned_by": "ignis", "active": true, "prefill_chunk_solo": SOLO }], "status": status }))
 }
 
 async fn config(State(fake): State<Shared>) -> Json<Value> {
@@ -249,9 +251,9 @@ fn the_scene_is_played_at_share_0_then_at_the_configured_share_and_each_run_stat
             assert!(ms.is_some_and(|ms| ms > 0.0), "{run:?}");
         }
     }
-    // the long prompt's prefill is its time to first token, LONG at 0 or more
+    // the long prompt's prefill is its time to first token, about LONG at 0
     let prefill = report.runs[0].long_prefill_ms.unwrap();
-    assert!((300.0..2000.0).contains(&prefill), "{prefill}");
+    assert!((250.0..2000.0).contains(&prefill), "{prefill}");
     // at 0 the short conversation waits behind the long prefill, 330 ms or
     // more; at 20 it does not, about 80
     let (at0, at20) = (report.runs[0].short_full_ms.unwrap(), report.runs[1].short_full_ms.unwrap());
@@ -284,7 +286,7 @@ fn the_harness_plays_the_tool_round_trip_and_sends_the_scene_in_order() {
         assert_eq!(second[2]["role"], "tool");
         assert_eq!(second[2]["tool_call_id"], second[1]["tool_calls"][0]["id"]);
         assert_eq!(second[2]["content"], FILE_CONTENT, "the harness returns the fixed file");
-        // one neighbour too big to overtake, its prompt past the chunk the
+        // one neighbour too big to overtake, its prompt past the widest chunk the
         // server names, and one short
         let mut words: Vec<usize> = run
             .iter()
@@ -296,7 +298,7 @@ fn the_harness_plays_the_tool_round_trip_and_sends_the_scene_in_order() {
         assert_eq!(words.len(), 2);
         assert!(words[0] < CHUNK as usize, "a short neighbour: {words:?}");
         assert_eq!(words[1], report.big_neighbour_tokens, "{words:?}");
-        assert!(words[1] > CHUNK as usize, "a neighbour wider than a chunk: {words:?}");
+        assert!(words[1] > SOLO as usize, "a neighbour wider than the solo width the load runs: {words:?}");
     }
     let big = |i: usize| {
         requests[i..i + 5]

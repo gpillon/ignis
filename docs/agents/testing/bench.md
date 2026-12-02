@@ -333,11 +333,12 @@ make bench-overtake OVERTAKE_SHARE=20   # share 0, then 20
   harness plays the tool itself, returning one fixed file, and sends the turn
   after it. Two neighbour requests of fixed work (a 128-token count) follow
   200 ms behind the first turn and wait in the queue: neighbour 1 too big to
-  overtake, a prompt of its own per run 512 tokens past the widest chunk
-  `GET /v1/config` names (`model.prefill_chunk`, and `model.prefill_chunk_solo`
-  when it is a number), and neighbour 2 short. An `auto` solo width is resolved
-  at load and not reported: it may be wider than neighbour 1, which the table
-  then says. Greedy, thinking off.
+  overtake, a prompt of its own per run 512 tokens past the wider of the
+  prefill chunk (`model.prefill_chunk` in `GET /v1/config`) and the solo width
+  the load runs (`prefill_chunk_solo` of the loaded model in `GET /v1/models`,
+  a number even when configured `auto`), and neighbour 2 short. A server that
+  reports no solo width leaves only a numeric configured one to size by, and
+  the table says neighbour 1 may then fit it. Greedy, thinking off.
 - **The two runs.** Share 0, then the configured share (`OVERTAKE_SHARE` or
   `--share` names another; a server whose share is 0 needs one). Each is
   switched by `PATCH /v1/config` (`model.overtake_share`) and the reload it
@@ -362,8 +363,10 @@ make bench-overtake OVERTAKE_SHARE=20   # share 0, then 20
   decode share `d` while lanes decode, so its prefill may be
   `1 / (1 - s) × 1 / (1 - d)` times its prefill at 0, plus `--margin` percent
   (10). `d` is `model.decode_share` from `GET /v1/config`, the family's own 25
-  when unset. When the solo width is `auto` or other than the prefill chunk, the
-  long prompt's chunks change width as lanes start and stop decoding; the
+  when unset: the server reports no resolved decode share, so the bench holds
+  that default as a constant. When the solo width is other than the prefill
+  chunk, or unknown, the long prompt's chunks change width as lanes start and
+  stop decoding; the
   allowance holds no term for that, and the table says so. A short conversation that did
   not improve: its full reply at the share must be `--improve` percent shorter
   than at 0 (5). A failed request, a conversation that made no tool call, a long

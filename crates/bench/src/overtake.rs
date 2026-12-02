@@ -297,7 +297,7 @@ fn big_neighbour_body(text: &str) -> Value {
 /// The big neighbour's prompt length: past the widest chunk the server names
 /// by [`BIG_NEIGHBOUR_MARGIN_TOKENS`], so its uncached tail fits no chunk.
 pub fn big_neighbour_tokens(prefill: &Prefill) -> usize {
-    let solo = prefill.solo.as_ref().and_then(Value::as_u64).unwrap_or(0);
+    let solo = prefill.solo.unwrap_or(0);
     prefill.chunk.max(solo) as usize + BIG_NEIGHBOUR_MARGIN_TOKENS
 }
 
@@ -385,37 +385,42 @@ pub fn share_in(config: &Value, family: Option<&str>) -> Option<u8> {
     percent_in(config, family, "overtake_share")
 }
 
-/// What the server says of its prefill in `GET /v1/config`, read before the
-/// runs: what the allowance and the big neighbour are sized by.
+/// What the server says of its prefill, read before the runs: what the
+/// allowance and the big neighbour are sized by.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Prefill {
     /// `model.decode_share`, [`DEFAULT_DECODE_SHARE`] when unset.
     pub decode_share: u8,
     /// `model.prefill_chunk`, the width while a lane decodes.
     pub chunk: u64,
-    /// `model.prefill_chunk_solo` as configured: a width, `"auto"`, or none.
-    pub solo: Option<Value>,
+    /// The solo width, while no lane decodes: the one the load runs, as
+    /// `GET /v1/models` reports it for the loaded model (a number even when
+    /// configured `auto`), else a number `GET /v1/config` configures. `None`:
+    /// neither says.
+    pub solo: Option<u64>,
 }
 
 impl Prefill {
     /// Read from a `GET /v1/config` document, the loaded family's own values
-    /// first. `Err`: it names no prefill chunk.
-    pub fn read(config: &Value, family: Option<&str>) -> Result<Self, String> {
+    /// first, and `loaded`, the loaded model's `GET /v1/models` entry. `Err`:
+    /// it names no prefill chunk.
+    pub fn read(config: &Value, loaded: Option<&Value>, family: Option<&str>) -> Result<Self, String> {
         let chunk = model_value(config, family, "prefill_chunk")
             .and_then(Value::as_u64)
             .ok_or("GET /v1/config reports no model.prefill_chunk: the big neighbour cannot be sized")?;
+        let run = loaded.and_then(|m| m.get("prefill_chunk_solo")).and_then(Value::as_u64);
+        let configured = model_value(config, family, "prefill_chunk_solo").and_then(Value::as_u64);
         Ok(Self {
             decode_share: percent_in(config, family, "decode_share").unwrap_or(DEFAULT_DECODE_SHARE),
             chunk,
-            solo: model_value(config, family, "prefill_chunk_solo").cloned(),
+            solo: run.or(configured),
         })
     }
 
     /// Whether the long prompt's chunks may change width under the scene:
-    /// the solo width, while no lane decodes, is `auto` or other than the
-    /// prefill chunk.
+    /// the solo width is other than the prefill chunk, or unknown.
     pub fn width_switches(&self) -> bool {
-        self.solo.as_ref().is_some_and(|solo| solo.as_u64() != Some(self.chunk))
+        self.solo != Some(self.chunk)
     }
 }
 
@@ -569,10 +574,12 @@ fn gradient_png() -> Result<Vec<u8>, String> {
 /// real run). `Err`: nothing could be measured.
 pub fn run(opts: &Options, template: &dyn PromptTemplate, session: u64) -> Result<Report, String> {
     let ep = HttpEndpoint::new(&opts.endpoint);
-    let models = ep.list_models()?;
-    if models.is_empty() {
+    let models = ep.get_json("/v1/models")?;
+    let data = models.get("data").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    // The loaded model's entry, `active: true`, which the server lists first.
+    let Some(loaded) = data.iter().find(|m| m.get("active") == Some(&Value::Bool(true))).or(data.first()) else {
         return Err(format!("no model answers at {}/v1/models", ep.base_url));
-    }
+    };
     let origins = ep.get_json("/v1/config/origins").ok();
     let profile = origins.as_ref().and_then(profile_name);
     let family = ep.get_json("/v1/models/catalog").ok().and_then(|c| loaded_family(&c));
@@ -587,7 +594,7 @@ pub fn run(opts: &Options, template: &dyn PromptTemplate, session: u64) -> Resul
             format!("--share {target}: the share is 1..=99 percent")
         });
     }
-    let prefill = Prefill::read(&config, family.as_deref())?;
+    let prefill = Prefill::read(&config, Some(loaded), family.as_deref())?;
     let png = match &opts.image {
         Some(bytes) => bytes.clone(),
         None => gradient_png()?,
@@ -732,14 +739,15 @@ pub fn render(report: &Report) -> String {
         prefill.decode_share,
         report.margin_pct,
     ));
-    let solo = prefill.solo.as_ref().map_or("none".to_string(), |solo| solo.as_str().map_or(solo.to_string(), str::to_string));
+    let solo = prefill.solo.map_or("not reported".to_string(), |solo| solo.to_string());
     out.push_str(&format!(
-        "neighbour 1: {} tokens, past the prefill chunk ({}) and a numeric solo width (solo: {solo})\n",
+        "neighbour 1: {} tokens, past the prefill chunk ({}) and the solo width ({solo})\n",
         report.big_neighbour_tokens, prefill.chunk,
     ));
     if prefill.width_switches() {
+        let unknown = if prefill.solo.is_none() { ", and neighbour 1 may fit a solo width the server did not report" } else { "" };
         out.push_str(&format!(
-            "note: the long prompt's chunks run at the solo width ({solo}) while no lane decodes and at the prefill chunk ({}) while one does; the allowance holds no term for that switch, and an auto solo width may be wider than neighbour 1\n",
+            "note: the long prompt's chunks run at the solo width ({solo}) while no lane decodes and at the prefill chunk ({}) while one does; the allowance holds no term for that switch{unknown}\n",
             prefill.chunk,
         ));
     }
@@ -808,24 +816,30 @@ mod tests {
     fn the_prefill_is_the_familys_values_the_decode_share_25_when_unset() {
         let config = json!({ "model": {
             "decode_share": null, "prefill_chunk": 1024, "prefill_chunk_solo": "auto",
-            "qwen38flashnext": { "decode_share": 40, "prefill_chunk": 2048 },
+            "qwen38flashnext": { "decode_share": 40, "prefill_chunk": 2048, "prefill_chunk_solo": 4096 },
         } });
-        let ours = Prefill::read(&config, Some("qwen38")).unwrap();
-        assert_eq!((ours.decode_share, ours.chunk, ours.solo.clone()), (DEFAULT_DECODE_SHARE, 1024, Some(json!("auto"))));
-        assert!(ours.width_switches(), "an auto solo width may differ");
-        let theirs = Prefill::read(&config, Some("qwen38flashnext")).unwrap();
-        assert_eq!((theirs.decode_share, theirs.chunk), (40, 2048));
-        assert!(Prefill::read(&json!({ "model": {} }), None).is_err(), "no chunk, no big neighbour");
-        let one_width = Prefill { decode_share: 25, chunk: 1024, solo: Some(json!(1024)) };
+        let loaded = json!({ "id": "qwen3.8-27b", "active": true, "prefill_chunk_solo": 8192 });
+        let ours = Prefill::read(&config, Some(&loaded), Some("qwen38")).unwrap();
+        assert_eq!((ours.decode_share, ours.chunk, ours.solo), (DEFAULT_DECODE_SHARE, 1024, Some(8192)), "auto is the width the load resolved");
+        assert!(ours.width_switches());
+        let theirs = Prefill::read(&config, None, Some("qwen38flashnext")).unwrap();
+        assert_eq!((theirs.decode_share, theirs.chunk, theirs.solo), (40, 2048, Some(4096)), "a numeric solo width the load did not report");
+        let unknown = Prefill::read(&config, None, Some("qwen38")).unwrap();
+        assert_eq!(unknown.solo, None, "auto, and no load reports it");
+        assert!(unknown.width_switches(), "an unknown solo width may differ");
+        assert!(Prefill::read(&json!({ "model": {} }), Some(&loaded), None).is_err(), "no chunk, no big neighbour");
+        let one_width = Prefill { decode_share: 25, chunk: 1024, solo: Some(1024) };
         assert!(!one_width.width_switches());
     }
 
     #[test]
-    fn the_big_neighbour_runs_past_the_widest_numeric_chunk() {
-        let auto = Prefill { decode_share: 25, chunk: 1024, solo: Some(json!("auto")) };
-        assert_eq!(big_neighbour_tokens(&auto), 1024 + BIG_NEIGHBOUR_MARGIN_TOKENS);
-        let wide = Prefill { decode_share: 25, chunk: 1024, solo: Some(json!(4096)) };
-        assert_eq!(big_neighbour_tokens(&wide), 4096 + BIG_NEIGHBOUR_MARGIN_TOKENS);
+    fn the_big_neighbour_runs_past_the_widest_chunk() {
+        let wide = Prefill { decode_share: 25, chunk: 1024, solo: Some(8192) };
+        assert_eq!(big_neighbour_tokens(&wide), 8192 + BIG_NEIGHBOUR_MARGIN_TOKENS);
+        let one_width = Prefill { decode_share: 25, chunk: 2048, solo: Some(2048) };
+        assert_eq!(big_neighbour_tokens(&one_width), 2048 + BIG_NEIGHBOUR_MARGIN_TOKENS);
+        let unknown = Prefill { decode_share: 25, chunk: 1024, solo: None };
+        assert_eq!(big_neighbour_tokens(&unknown), 1024 + BIG_NEIGHBOUR_MARGIN_TOKENS);
     }
 
     #[test]
@@ -908,7 +922,7 @@ data: [DONE]\n\n";
             long_tokens: 120_000,
             margin_pct: 10.0,
             improve_pct: 5.0,
-            prefill: Prefill { decode_share: 25, chunk: 1024, solo: Some(json!("auto")) },
+            prefill: Prefill { decode_share: 25, chunk: 1024, solo: None },
             big_neighbour_tokens: 1536,
             runs: vec![run(0, 1000.0, 5000.0), run(20, 1400.0, 5000.0)],
             flags: vec!["long prompt slowed beyond the share: x".into()],
@@ -923,7 +937,8 @@ data: [DONE]\n\n";
         assert!(text.contains("FLAG: long prompt slowed"), "{text}");
         assert!(text.contains("allowance: x1.67") && text.contains("decode share 25"), "{text}");
         assert!(text.contains("neighbour 1 (too big to overtake)") && text.contains("1536 tokens"), "{text}");
-        assert!(text.contains("the allowance holds no term for that switch"), "an auto solo width is noted: {text}");
+        assert!(text.contains("the allowance holds no term for that switch"), "a solo width other than the chunk is noted: {text}");
+        assert!(text.contains("solo width (not reported)") && text.contains("neighbour 1 may fit a solo width"), "{text}");
         assert_eq!(report.exit_code(), 2);
     }
 
