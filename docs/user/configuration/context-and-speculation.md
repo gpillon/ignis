@@ -127,7 +127,8 @@ long prompt keeps its state on the device and resumes where it stopped
   waits while a prompt on the device stopped inside its own image: that
   picture's encoding stays in the
   [embedding pool](vision.md#where-the-vision-tower-and-the-embedding-pool-live)
-  until its next chunk, and the pool may have room for one image only. A
+  until that prompt's chunks get past the image, and the pool may have room
+  for one image only. A
   follow-up whose image lies in the history the device retained has only
   text left to prefill, and overtakes as any prompt.
 - **Which wait as before, in 0.11.3.** A prompt whose retained state is in
