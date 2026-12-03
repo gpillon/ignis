@@ -482,8 +482,12 @@ about 41 GiB of host RAM free
 ```sh
 make build CUDA=1
 make bench-expert-cache MODEL=flash-next EXPERT_CACHE_LOAD=16gb
-make bench-expert-cache MODEL=flash-next EXPERT_CACHE_LOAD=32gb
+make bench-expert-cache MODEL=flash-next EXPERT_CACHE_LOAD=32gb EXPERT_CACHE_CORPUS=<bank.ids>
 ```
+
+`32gb` requires `EXPERT_CACHE_CORPUS`, the token bank g3 cuts its prompts from
+(the one [G3 on a Flash-Next load](#g3-on-a-flash-next-load-github-782) uses);
+no default names one.
 
 - **The loads.** `16gb` is #526's settings at a 16 GB card's budget: no
   profile, a budget of 14.672 GiB (15,753,940,042 bytes), a context of 131,072,
@@ -519,6 +523,9 @@ make bench-expert-cache MODEL=flash-next EXPERT_CACHE_LOAD=32gb
   prompts cut from `EXPERT_CACHE_CORPUS`, the lanes patched to five
   (`spec.qwen38flashnext.decode_lanes`) for it and given back to the profile's
   three for small-card. A cell that fails or has a void sample voids the run.
+  A visit whose metrics listener shows no VRAM plan lines after its cells is
+  void too: the plan lines' identity is one of the verdict's rows, and a run
+  that cannot hold it has not passed it.
 - **The verdict.** Each threshold is a flag:
 
   | Row | Holds when | Flag |
