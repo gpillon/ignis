@@ -150,8 +150,8 @@
 //!
 //! Explicit GPU profile (ADR 0006, GitHub #38): outside `IGNIS_GPU_PROFILE=1`
 //! a missing artifact or GPU, or another card, is a **skip**; under the
-//! profile the same condition is a **hard failure**. Run via `scripts/gpu-profile.ps1`, or
-//! alone:
+//! profile the same condition is a **hard failure**. Run via
+//! `scripts/gpu-profile.ps1`, or alone:
 //!
 //! ```text
 //! cargo test -p ignis-core --features cuda --test extended_round_class_gpu -- --ignored --nocapture --test-threads=1
@@ -947,9 +947,10 @@ fn hold_the_class(cell: &Cell) {
     // against the base rows' 1.5, and the widest at 2 lanes, 65.3 against
     // 16.2; its mixed rows stayed bit for bit).
     let (name, (major, minor)) = CudaDevice::identity(0).unwrap_or_else(|e| panic!("device identity: {e}"));
+    let cap = std::env::var("IGNIS_TRELLIS_SM_CAP").map_or(String::new(), |cap| format!(", IGNIS_TRELLIS_SM_CAP={cap}"));
     if !gpu_profile::on_the_rtx_5090(&name)
         && gpu_profile::skip_or_fail(&format!(
-            "{name}, compute capability {major}.{minor}: the extended round's cells are read on the RTX 5090 at its own multiprocessor count (no IGNIS_TRELLIS_SM_CAP) alone"
+            "{name}, compute capability {major}.{minor}{cap}: the extended round's cells are read on the RTX 5090 at its own multiprocessor count (no IGNIS_TRELLIS_SM_CAP) alone"
         ))
     {
         return;

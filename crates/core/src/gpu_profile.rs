@@ -164,7 +164,10 @@ pub fn on_the_rtx_5090(name: &str) -> bool {
 }
 
 fn on_the_rtx_5090_impl(name: &str, trellis_sm_cap: Option<&OsStr>) -> bool {
-    name == RTX_5090 && trellis_sm_cap.is_none_or(OsStr::is_empty)
+    // As the kernel reads the cap: unset, empty or 0 is no cap.
+    let capped = trellis_sm_cap
+        .is_some_and(|cap| !cap.is_empty() && cap.to_str().and_then(|cap| cap.parse::<u64>().ok()) != Some(0));
+    name == RTX_5090 && !capped
 }
 
 /// A kernel return code under ADR 0006 / the GPU profile: `false` (no skip)
@@ -306,15 +309,22 @@ mod tests {
     fn only_the_rtx_5090_at_its_own_multiprocessor_count_is_the_card_figures_were_read_on() {
         let cap = |value: &str| Some(OsStr::new(value).to_os_string());
         assert!(on_the_rtx_5090_impl("NVIDIA GeForce RTX 5090", None));
-        // An empty cap is no cap, as the kernel reads it.
+        // An empty cap, or 0, is no cap, as the kernel reads it.
         assert!(on_the_rtx_5090_impl("NVIDIA GeForce RTX 5090", cap("").as_deref()));
+        assert!(on_the_rtx_5090_impl("NVIDIA GeForce RTX 5090", cap("0").as_deref()));
         // The 5090 under the trellis SM cap splits the trellis ops' work as a
         // smaller card does (#730).
         assert!(!on_the_rtx_5090_impl("NVIDIA GeForce RTX 5090", cap("84").as_deref()));
         assert!(!on_the_rtx_5090_impl("NVIDIA GeForce RTX 5090", cap("170").as_deref()));
         // Another card of the same compute capability, its laptop part
         // included: the name is held exactly, never by its prefix.
-        for other in ["NVIDIA GeForce RTX 5090 Laptop GPU", "NVIDIA GeForce RTX 5080", "NVIDIA RTX PRO 6000 Blackwell Workstation Edition", "NVIDIA GeForce RTX 4090", ""] {
+        for other in [
+            "NVIDIA GeForce RTX 5090 Laptop GPU",
+            "NVIDIA GeForce RTX 5080",
+            "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+            "NVIDIA GeForce RTX 4090",
+            "",
+        ] {
             assert!(!on_the_rtx_5090_impl(other, None), "{other:?}");
         }
     }
