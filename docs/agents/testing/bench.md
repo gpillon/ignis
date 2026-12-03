@@ -257,7 +257,8 @@ make stop
   262,144-token context; `MAX_CONTEXT=` leaves it to the profile's 589,824.
   The offloaded pool is then one such context and a page per retained slot
   ([the KV pool](../../user/configuration/vram-and-kv-pool.md#the-kv-pool)),
-  some nine times the cell's peak of 1,021 pages (four lanes of 127, a
+  9,224 pages on the RTX 5090 (the load line's `kv_pool_pages`), some
+  nine times the cell's peak of 1,021 pages (four lanes of 127, a
   prefiller of 513). Name no smaller pool: the load would no longer be the
   profile's. The 1,024-page geometry of
   [the KV-format A/B](#the-kv-format-ab-github-139) is the 27B's.
