@@ -3,9 +3,11 @@
 //! decode round after a prefill, and hands it back before the next prefill
 //! span and before an image encode, as the lending counters its source reads
 //! count them. The hooks fire where the schedule says on a real load, and
-//! the device takes every call they make: it would refuse a prefill step or
-//! an encode's ring take made while lent (`kernel/tests/test_residency_trace.cu`,
-//! `crates/core/tests/expert_residency_gpu.rs`).
+//! the device takes every call they make. Past the schedule, through the
+//! leaf's test-only seams, the device itself refuses what the schedule never
+//! lets a step do while lent: a prefill step with no hand-back before it,
+//! and the ring taken as an encode takes it; neither refusal lends or hands
+//! back anything.
 //!
 //! One vision load (the `host` residency, the RTX 5090 profile's), lending at
 //! the config's defaults (the first round, 64 MiB extents); two sequences;
@@ -114,6 +116,17 @@ fn the_leaf_lends_at_a_round_and_hands_back_before_a_prefill_and_an_encode() {
     assert!(lent.lent_bytes > 0, "{lent:?}");
     round(&leaf, &model, &mut first);
     assert_eq!(lending(), lent, "lent already: the second round lends nothing");
+
+    // The device refuses a prefill step and the ring's take while lent.
+    let mut refused = leaf.allocate_sequence(&model, MAX_CONTEXT).expect("a lane for the refused prefill");
+    let err = leaf
+        .prefill_without_hand_back_test_only(&model, &mut refused, &text(PROMPT, 3))
+        .expect_err("a prefill step while the ring is lent");
+    assert!(err.contains("while the staging ring is lent would stage over lent slots"), "{err}");
+    leaf.release_sequence(&model, refused);
+    let err = leaf.take_ring_without_hand_back_test_only(&model).expect_err("the ring taken while lent");
+    assert!(err.contains("the staging ring is lent to the class pools"), "{err}");
+    assert_eq!(lending(), lent, "a refusal lends and hands back nothing");
 
     // Another lane's prefill span hands the ring back before it stages.
     let mut second = leaf.allocate_sequence(&model, MAX_CONTEXT).expect("a second lane");

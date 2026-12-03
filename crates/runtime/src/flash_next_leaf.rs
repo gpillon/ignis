@@ -294,6 +294,33 @@ impl FlashNextLeaf {
         Ok(())
     }
 
+    /// Test-only (spec #781, `tests/flash_next_lend_gpu.rs`; no serving path
+    /// calls it): a prefill of `tokens` at the sequence's position with no
+    /// hand-back before it, past the lend schedule, which hands back before
+    /// every prefill. While the ring is lent the device refuses it; the
+    /// device's error.
+    #[doc(hidden)]
+    pub fn prefill_without_hand_back_test_only(
+        &self,
+        model: &FlashNextModel,
+        sequence: &mut FlashNextSequence,
+        tokens: &[TokenId],
+    ) -> Result<(), String> {
+        let start = sequence.seq.stats().position as u32;
+        self.run_prefill_span(model, sequence, tokens, start, None, false, DecodeParams::default(), &[], None, None, None)
+            .map(|_| ())
+            .map_err(|(_, e)| e)
+    }
+
+    /// Test-only, as [`Self::prefill_without_hand_back_test_only`]: the
+    /// staging ring taken as an image encode takes it, with no hand-back
+    /// before it. While the ring is lent the device refuses it; the device's
+    /// error.
+    #[doc(hidden)]
+    pub fn take_ring_without_hand_back_test_only(&self, model: &FlashNextModel) -> Result<(), String> {
+        self.residency.take_ring(model.model.stream())
+    }
+
     /// Where this load's counters are read, on any thread, with no call into
     /// the leaf: the steps do nothing for it.
     pub fn counter_source(&self) -> Arc<FlashNextCounterSource> {
@@ -409,11 +436,45 @@ impl FlashNextLeaf {
     }
 
     /// One prefill span, a text one or (GitHub #557, `span`) one of a
-    /// multimodal prompt: its n-gram rows staged on the sequence's context,
-    /// which moves only with a span that ran -- a failed one leaves the
-    /// sequence as it was.
+    /// multimodal prompt, the staging ring handed back first: its n-gram
+    /// rows staged on the sequence's context, which moves only with a span
+    /// that ran -- a failed one leaves the sequence as it was.
     #[allow(clippy::too_many_arguments)]
     fn prefill_span(
+        &self,
+        model: &FlashNextModel,
+        sequence: &mut FlashNextSequence,
+        tokens: &[TokenId],
+        start_position: u32,
+        next_prompt_token: Option<TokenId>,
+        keeps_draw: bool,
+        params: DecodeParams,
+        permitted: &[TokenId],
+        redirect: Option<&mut DrawRedirect<'_>>,
+        span: Option<step::MultimodalPrefill<'_>>,
+        out_logits: Option<&mut [f32]>,
+    ) -> Result<f32, i32> {
+        self.hand_back(model)?;
+        self.run_prefill_span(
+            model,
+            sequence,
+            tokens,
+            start_position,
+            next_prompt_token,
+            keeps_draw,
+            params,
+            permitted,
+            redirect,
+            span,
+            out_logits,
+        )
+        .map_err(|(context, e)| leaf_error(context, e))
+    }
+
+    /// [`Self::prefill_span`] with no hand-back before it; its error with
+    /// what failed.
+    #[allow(clippy::too_many_arguments)]
+    fn run_prefill_span(
         &self,
         model: &FlashNextModel,
         sequence: &mut FlashNextSequence,
@@ -426,10 +487,9 @@ impl FlashNextLeaf {
         mut redirect: Option<&mut DrawRedirect<'_>>,
         span: Option<step::MultimodalPrefill<'_>>,
         out_logits: Option<&mut [f32]>,
-    ) -> Result<f32, i32> {
-        self.hand_back(model)?;
+    ) -> Result<f32, (&'static str, String)> {
         let mut context = sequence.context.clone();
-        let rows = self.rows_for(&mut context, tokens).map_err(|e| leaf_error("n-gram rows", e))?;
+        let rows = self.rows_for(&mut context, tokens).map_err(|e| ("n-gram rows", e))?;
         let ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
         let permitted: Vec<i32> = permitted.iter().map(|&t| t as i32).collect();
         let stop_ids = redirect_stop_ids(redirect.as_deref());
@@ -452,7 +512,7 @@ impl FlashNextLeaf {
             None,
             out_logits,
         )
-        .map_err(|e| leaf_error("prefill", e))?;
+        .map_err(|e| ("prefill", e))?;
         sequence.context = context;
         sequence.drafts.clear();
         if let Some(redirect) = redirect.as_deref_mut() {

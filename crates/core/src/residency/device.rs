@@ -243,6 +243,7 @@ mod ffi {
         pub fn ignis_residency_read_capacity(r: *mut RawResidency, out: *mut u32, transfers: *mut u64) -> i32;
         pub fn ignis_residency_lend(r: *mut RawResidency, stream: *mut c_void) -> i32;
         pub fn ignis_residency_hand_back(r: *mut RawResidency, stream: *mut c_void) -> i32;
+        pub fn ignis_residency_take_ring(r: *mut RawResidency, stream: *mut c_void) -> i32;
         pub fn ignis_residency_read_lending(r: *mut RawResidency, out: *mut DeviceLending) -> i32;
         pub fn ignis_residency_set_mirror(r: *mut RawResidency, host: *mut c_void) -> i32;
         pub fn ignis_residency_last_report(
@@ -589,6 +590,14 @@ impl DeviceResidency {
     /// refuses while lent; nothing while nothing is lent.
     pub fn hand_back(&self, stream: *mut c_void) -> Result<(), String> {
         check(unsafe { ffi::ignis_residency_hand_back(self.raw.as_ptr(), stream) })
+    }
+
+    /// Take the staging ring as an encode takes it before writing it
+    /// (ADR 0087): the last step's prefetch copies joined into `stream`, as
+    /// [`Self::join`]. Refused while lent, joining nothing: the ring is the
+    /// class pools' until a [`Self::hand_back`].
+    pub fn take_ring(&self, stream: *mut c_void) -> Result<(), String> {
+        check(unsafe { ffi::ignis_residency_take_ring(self.raw.as_ptr(), stream) })
     }
 
     /// What lending holds and did; waits for the device.
