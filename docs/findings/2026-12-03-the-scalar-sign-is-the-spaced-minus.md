@@ -7,7 +7,7 @@
 - Scope: server / `/v1/decide`'s `scalar`
 - Topic: decide-options
 - Related: https://github.com/gpillon/ignis/issues/671, https://github.com/gpillon/ignis/issues/670,
-  [a number that closes its own object](2026-09-21-a-number-that-closes-its-own-object.md)
+  [a number that closes its own object](2026-09-21-a-number-that-closes-its-own-object.md) (its −0.75, corrected here)
 - Superseded by: none
 - Summary: On the 27B (RTX 5090) a literal negative puts 0.88-1.00 of the next token on a minus, 0.77-0.998 on ` -`; offering `-` alone read 18 of 32 as positive, ` -` as the scalar's one sign 64 of 64 items right.
 

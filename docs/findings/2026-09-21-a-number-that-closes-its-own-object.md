@@ -1,7 +1,7 @@
 # A number that closes its own object needs no width from its caller
 
 - Kind: experiment
-- Status: current
+- Status: corrected
 - Observed: 2026-09-21
 - Last verified: 2026-09-21
 - Scope: server / `/v1/decide` constrained decode, engine / schedule stopping condition
@@ -11,7 +11,8 @@
   [a scalar reads its legend](2026-09-21-scalar-readout-legend-width.md),
   [GitHub #255](https://github.com/gpillon/ignis/issues/255)
 - Superseded by: none
-- Summary: Permitting the closing brace from the second step lets a constrained decode end itself: with no `digits` from the caller it read six truths exactly, `2.5` and `-0.75` included, in 2-6 rounds instead of 6; `scalar` ships this way.
+- Corrected by: [the scalar's sign is the spaced minus](2026-12-03-the-scalar-sign-is-the-spaced-minus.md)
+- Summary: Permitting the closing brace from the second step lets a constrained decode end itself: with no `digits` it read six truths exactly in 2-6 rounds instead of 6; its −0.75 was a coin until the sign became ` -` (2026-12-03).
 
 ## Question
 
@@ -73,6 +74,12 @@ constrained decode end when its answer is complete. On six evidence-grounded
 truths the model closed every run itself, read every value exactly, and spent
 between two and six rounds instead of a fixed six. A decimal point and a sign
 in the same alphabet give `2.5` and `-0.75` off the same schedule.
+
+*2026-12-03:* the `-0.75` was a coin, not a read. The opening step offered
+the plain `-`, which the model hardly writes after the forced `":`, and the
+sign held no place in the uncertainty, so a near-even sign reported 0.0001;
+[the scalar's sign is the spaced minus](2026-12-03-the-scalar-sign-is-the-spaced-minus.md)
+(GitHub #671, #670).
 
 **Inferred.** The fixed field was never load-bearing. It existed because a
 schedule had no way to express "done", and every problem downstream of it —

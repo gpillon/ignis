@@ -48,8 +48,8 @@ The first token of a run is drawn by its prefill,
 not by its first decode round, because a round returns the token the previous
 call made ready.
 
-A `number`'s or a `scalar`'s `uncertainty` is in units of the value: each
-digit's doubt, `1 - p`, weighted by its place. From 0.11.3 a negative `scalar`
+A `scalar`'s `uncertainty` is in units of the value: each digit's doubt,
+`1 - p`, weighted by its place. From 0.11.3 a negative `scalar`
 also answers with `sign`, `{"probability": p}`, the minus as the run drew it,
 and its `uncertainty` counts it as `(1 - p) * 2 * |value|`, the distance to the
 same number on the other side of zero; on 0.11.2 the sign counted nothing, so
