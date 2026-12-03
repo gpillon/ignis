@@ -326,6 +326,14 @@ pub trait Endpoint: Send + Sync {
         }
         Ok(outcome)
     }
+
+    /// How many requests the engine's load takes at once, as it reports
+    /// them: ignis refuses one more `503 engine_full` (GitHub #782). `None`
+    /// when the engine does not say, which an endpoint with no engine
+    /// behind it never does.
+    fn decode_lanes(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// A mock endpoint for tests: returns canned outcomes in order and records the
@@ -920,6 +928,15 @@ impl Endpoint for HttpEndpoint {
         suppress_eos: &[u32],
     ) -> Result<Outcome, String> {
         self.complete_counting(req, observer, suppress_eos).0
+    }
+
+    /// The loaded model's `decode_lanes` on `GET /v1/models` (`data[0]`,
+    /// the lanes the load runs after any adaptation); `None` when the route
+    /// does not answer or the row has no such field (another engine, an
+    /// ignis before #340).
+    fn decode_lanes(&self) -> Option<u32> {
+        let models = self.get_json("/v1/models").ok()?;
+        models.pointer("/data/0/decode_lanes")?.as_u64()?.try_into().ok()
     }
 }
 

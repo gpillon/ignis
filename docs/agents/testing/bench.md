@@ -225,6 +225,54 @@ accepted it without applying it:
 [finding](../../findings/2026-09-13-itl-lane-terminator-race.md)). The run says
 which on stderr.
 
+## G3 on a Flash-Next load (GitHub #782)
+
+`g3` measures Flash-Next under the `rtx5090` profile, its experts streaming
+from host RAM, at five decode lanes where the profile runs three. From bash,
+on a free card with about 41 GiB of host RAM free
+([host RAM](../../user/configuration/host-ram.md#host-ram-for-flash-next)), a
+release build of `ignis-server` (CUDA) and `ignis-bench` in the tree:
+
+```sh
+make start CUDA=1 MODEL=flash-next MAX_CONTEXT= LANES=5 LOOP_GUARD=off IDLE_UNLOAD=0 > .scratch/g3-fn-start.txt 2>&1 < /dev/null
+./target/x86_64-pc-windows-msvc/release/ignis-bench.exe g3 \
+  --endpoint http://127.0.0.1:8000 \
+  --artifact F:/ai/models/Qwen3.8-Flash-Next-ignis/qwen3_8_flash_next_trellis_a25-v2.ninfer \
+  --corpus F:/ai/q38/ninfer/bench/fixtures/bench_corpus.ids \
+  --label ignis --profile "rtx5090, Flash-Next, 5 lanes" --out .scratch/g3-fn.json
+make stop
+```
+
+- **Lanes: five.** An ignis load takes as many requests at once as it has
+  decode lanes and refuses the next `503 engine_full`; HTTP never queues,
+  and `g3` does not resend. C=4 sends four sequences at once and the ITL
+  cell four decode lanes beside its prefiller, so a run needs five, and the
+  profile's three would refuse C=4's fourth sequence and the ITL cell's
+  fourth lane. `g3` reads the lanes the load runs off `GET /v1/models`
+  (`decode_lanes`) and refuses a run that needs more before it sends
+  anything, every cell failing with the lanes to start with. `LANES=5`
+  passes `--qwen38flashnext-spec-decode-lanes 5`. The 27B runs eight unless
+  a profile or a flag names fewer.
+- **Context and pool: the profile's.** `make`'s Flash-Next start names a
+  262,144-token context; `MAX_CONTEXT=` leaves it to the profile's 589,824.
+  The offloaded pool is then one such context and a page per retained slot
+  ([the KV pool](../../user/configuration/vram-and-kv-pool.md#the-kv-pool)),
+  some nine times the cell's peak of 1,021 pages (four lanes of 127, a
+  prefiller of 513). Name no smaller pool: the load would no longer be the
+  profile's. The 1,024-page geometry of
+  [the KV-format A/B](#the-kv-format-ab-github-139) is the 27B's.
+- **Cold.** Every prompt of the run is its own
+  ([below](#every-prompt-of-a-run-is-its-own-github-426-443)), so prompt
+  reuse has nothing to serve inside it, and KV-disk's files are the
+  process's own, removed at shutdown
+  ([KV-disk](../../user/configuration/kv-disk.md)), so a restart leaves
+  nothing behind. A second run on one launch is served from the first's
+  prompts: [measure a launch once](#the-multimodal-ttft-cell-github-181).
+- **Before the run**, `GET /v1/config/origins` says where each value came
+  from: the lanes, the loop guard and idle unload from a flag, the rest from
+  the profile or the default, and a config file of your own, if one is in
+  place.
+
 ## Every prompt of a run is its own (GitHub #426, #443)
 
 A `ttft`, `g3` or `g5` run generates all its prompts before its first request,

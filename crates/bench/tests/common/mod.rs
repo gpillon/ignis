@@ -45,7 +45,8 @@ const PREFILL: Duration = Duration::from_millis(20);
 const TOKEN: Duration = Duration::from_millis(2);
 /// The context the mock reports for its loaded model (`max_model_len`).
 pub const MAX_MODEL_LEN: u32 = 20_000;
-/// The decode lanes the mock reports for its loaded model (`decode_lanes`).
+/// The decode lanes the mock reports for its loaded model (`decode_lanes`),
+/// unless a test sets others (`MockState::set_decode_lanes`).
 pub const DECODE_LANES: u32 = 2;
 /// What the mock's load adapted (`adapted`), as the server spells it.
 pub const ADAPTED: &str = "max_context 262144 -> 20000 (adapt_context_step 65536, adapt_spare_tokens 65536)";
@@ -91,6 +92,9 @@ struct Inner {
     /// for "the engine does not report the field" (the TTFT instrument's
     /// cold-prefix evidence — `ttft.rs`).
     cached_prompt_tokens: std::sync::atomic::AtomicI64,
+    /// The `decode_lanes` the mock's `/v1/models` row reports, or -1 for a
+    /// row without the field (an engine that does not say).
+    decode_lanes: AtomicI64,
     /// When set, the mock generates on the **thinking** channel: every
     /// token goes out as `delta.reasoning_content` (and
     /// `message.reasoning_content` when non-streaming), a `tool_calls`
@@ -132,6 +136,7 @@ impl MockState {
                 peak_in_flight: AtomicUsize::new(0),
                 next_id: std::sync::atomic::AtomicU64::new(0),
                 cached_prompt_tokens: std::sync::atomic::AtomicI64::new(-1),
+                decode_lanes: AtomicI64::new(i64::from(DECODE_LANES)),
                 prefill_ms: std::sync::atomic::AtomicU64::new(PREFILL.as_millis() as u64),
                 token_ms: std::sync::atomic::AtomicU64::new(TOKEN.as_millis() as u64),
                 completed: Mutex::new(Vec::new()),
@@ -232,6 +237,15 @@ impl MockState {
             .store(cached.map(i64::from).unwrap_or(-1), Ordering::Relaxed);
     }
 
+    /// Report `lanes` as the loaded model's `decode_lanes` from now on, or
+    /// no such field when `None`. The mock admits every request whatever it
+    /// reports: what the lanes refuse is the engine's to show, not the mock's.
+    pub fn set_decode_lanes(&self, lanes: Option<u32>) {
+        self.inner
+            .decode_lanes
+            .store(lanes.map(i64::from).unwrap_or(-1), Ordering::Relaxed);
+    }
+
     /// Every prompt the mock received, in arrival order.
     pub fn prompts(&self) -> Vec<String> {
         self.inner.prompts.lock().unwrap().clone()
@@ -308,13 +322,18 @@ impl MockEngine {
 /// `GET /v1/models` — the loaded model (v1: a single model), the server's
 /// `list` envelope.
 async fn list_models(State(state): State<MockState>) -> Json<serde_json::Value> {
+    let lanes = state.inner.decode_lanes.load(Ordering::Relaxed);
+    let mut loaded = serde_json::json!({
+        "id": state.model(), "object": "model", "owned_by": "ignis",
+        "active": true, "max_model_len": MAX_MODEL_LEN,
+        "decode_lanes": lanes, "adapted": ADAPTED,
+    });
+    if lanes < 0 {
+        loaded.as_object_mut().unwrap().remove("decode_lanes");
+    }
     Json(serde_json::json!({
         "object": "list",
-        "data": [{
-            "id": state.model(), "object": "model", "owned_by": "ignis",
-            "active": true, "max_model_len": MAX_MODEL_LEN,
-            "decode_lanes": DECODE_LANES, "adapted": ADAPTED,
-        }],
+        "data": [loaded],
         "status": "serving",
     }))
 }
