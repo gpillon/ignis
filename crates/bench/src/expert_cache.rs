@@ -1067,6 +1067,9 @@ impl Visiting<'_> {
             Leg::SmallCard => self.small_card(step, dir, &mut visit, captures, version),
             Leg::G3 => self.g3(step, dir, &mut visit),
         }
+        if visit.plan.is_none() {
+            visit.errors.push("the metrics listener showed no VRAM plan lines: the plan's identity cannot be held".to_string());
+        }
         visit
     }
 

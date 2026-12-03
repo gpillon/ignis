@@ -43,6 +43,8 @@ struct Fake {
     live: AtomicBool,
     /// A reload answered and served that changed nothing.
     stuck: AtomicBool,
+    /// Metrics that show no VRAM plan lines.
+    no_plan: AtomicBool,
 }
 
 impl Fake {
@@ -170,10 +172,13 @@ async fn metrics(State(fake): State<Arc<Fake>>) -> String {
              ignis_expert_cache_lent_bytes 0\n"
         )
     };
+    let plan = if fake.no_plan.load(Ordering::SeqCst) {
+        ""
+    } else {
+        "ignis_vram_reserved_bytes{line=\"weights\"} 9000000000\nignis_vram_reserved_bytes{line=\"kv_pool\"} 4000000000\n"
+    };
     format!(
-        "ignis_build_info{{version=\"0.11.3-test\"}} 1\n\
-         ignis_vram_reserved_bytes{{line=\"weights\"}} 9000000000\n\
-         ignis_vram_reserved_bytes{{line=\"kv_pool\"}} 4000000000\n\
+        "ignis_build_info{{version=\"0.11.3-test\"}} 1\n{plan}\
          ignis_vram_budget_bytes 15753940042\n\
          ignis_kv_pool_pages 512\n\
          ignis_kv_page_bytes 4194304\n\
@@ -463,4 +468,18 @@ fn a_build_without_lever_fields_runs_the_off_arm_alone_or_nothing() {
     assert!(record.visits.iter().all(|v| v.arm == Arm::OFF && v.levers.is_empty() && v.switched_by == "launch"));
     assert_eq!(record.captures.len(), 1);
     assert!(record.off_only);
+}
+
+#[test]
+fn a_visit_whose_metrics_show_no_vram_plan_lines_is_void_not_unmeasured() {
+    let (fake, engine) = fake_server();
+    fake.no_plan.store(true, Ordering::SeqCst);
+    let out = out_dir("no-plan");
+    let record = run(&fake, &engine, &options(Load::Gb16, 1, false, &out));
+
+    assert_eq!(record.visits.len(), 2);
+    for visit in &record.visits {
+        assert!(visit.errors.iter().any(|e| e.contains("no VRAM plan lines")), "{:?}", visit.errors);
+    }
+    assert_eq!(expert_cache::exit_code(&record, &expert_cache::verdict(&record)), 1);
 }
