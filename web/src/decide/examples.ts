@@ -272,8 +272,8 @@ export const EXAMPLES: Example[] = [
         // No ceiling on either: that is the acceptance, not an omission. The
         // run ends when the number is complete, so it costs what it wrote.
         question("average_hours", "scalar", "How many hours did the average run take?"),
-        // "in EUR" is load-bearing: the sign is the model's judgement, and
-        // asking by how much something *moved* invites the magnitude alone.
+        // The sign is the model's judgement, and it reads "-0.75" here: the
+        // scalar's opening offers the minus it writes after `":` (#671).
         question("balance_move", "scalar", "By how much did the account balance move, in EUR?"),
         // Beside them, the same evidence read into a declared field: the
         // receipt is where the two spends can be compared.

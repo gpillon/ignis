@@ -40,7 +40,11 @@ is a digit chain only when asked for with `"method": "chain"` or on a load with
 no calibrated pointing head, and a `box` may be asked for with
 `"method": "head"` instead. `scalar` adds the closing brace to the alphabet, so
 a number that is complete closes its own object instead of filling a field, and
-its `digits` is a maximum. The first token of a run is drawn by its prefill,
+its `digits` is a maximum. From 0.11.3 its sign is the minus a model writes
+after the answer's forced opening `{"value":`, a space and a `-`, wherever the
+tokenizer spells that as one token: 0.11.2 offered the bare `-` there, and read
+about half of the literal negatives as positive.
+The first token of a run is drawn by its prefill,
 not by its first decode round, because a round returns the token the previous
 call made ready.
 

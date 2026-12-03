@@ -93,8 +93,25 @@ pub const PREFIX: &str = "{\"value\":";
 const TERMINATOR: &str = "}";
 /// The decimal point, permitted from the second step on.
 const POINT: &str = ".";
-/// The sign, permitted at the first step only.
+/// The sign, permitted at the first step only, where the tokenizer has no
+/// [`SPACED_SIGN`].
 const SIGN: &str = "-";
+/// The sign as a model writes it after [`PREFIX`], where it is one token
+/// (GitHub #671).
+///
+/// The prefill ends on `":`, and a tokenizer that merges `":-` into one
+/// token never spells a compact negative as `":` then `-`: after the forced
+/// `":` the model writes `{"value": -0.75}`. On the served 27B, over 32
+/// literal negatives under both exception weights, ` -` held 0.77-0.998 of
+/// the whole next-token distribution at the opening step and `-` 0.0001-0.2,
+/// so a step that offered `-` alone weighed the sign on two leftovers and
+/// read 18 of the 32 as positive. With ` -` it read all 32
+/// (`docs/findings/2026-12-03-the-scalar-sign-is-the-spaced-minus.md`).
+///
+/// The opening step offers **one** sign, not both: the trace carries the
+/// drawn token's probability alone, so with two minus tokens the sign's
+/// probability would leave out the other one's mass (GitHub #670).
+const SPACED_SIGN: &str = " -";
 
 /// The system text a `scalar` question is put under.
 ///
@@ -125,6 +142,8 @@ pub struct Plan {
     /// The ten digit tokens, indexed by the digit they spell.
     digit_tokens: [TokenId; 10],
     point: TokenId,
+    /// [`SPACED_SIGN`] where the tokenizer spells it as one token, otherwise
+    /// [`SIGN`]; either reads as `-`.
     sign: TokenId,
     terminator: TokenId,
     /// The most digits the prompt asked for, which the schedule cannot
@@ -138,9 +157,10 @@ pub struct Plan {
 /// single vocabulary entry, the rule ADR 0034 states for answer labels and
 /// for the same reason: a two-token `.` would put a step's draw against a
 /// token that belongs to something else. On the served 27B `}` is 92, `.` is
-/// 13 and `-` is 12, and no `.5`, `-3` or `0.` exists to compete with them —
-/// but that is a property of *that* artifact, checked here at load, never
-/// compiled in.
+/// 13 and the sign ` -` is 471, and no `.5`, `-3` or `0.` exists to compete
+/// with them — but that is a property of *that* artifact, checked here at
+/// load, never compiled in. The sign alone has a fallback: a tokenizer with
+/// no single ` -` gets the plain `-`.
 pub fn plan(
     digits: u32,
     encode: &dyn Fn(&str) -> Option<Vec<TokenId>>,
@@ -157,7 +177,7 @@ pub fn plan(
         *slot = one(&value.to_string())?;
     }
     let point = one(POINT)?;
-    let sign = one(SIGN)?;
+    let sign = one(SPACED_SIGN).or_else(|_| one(SIGN))?;
     let terminator = one(TERMINATOR)?;
     let prefix = encode(PREFIX).ok_or_else(|| PlanError::Unencodable(PREFIX.to_owned()))?;
     let max_digits = digits as usize;
@@ -369,8 +389,21 @@ mod tests {
         Draw { token: token(c), probability }
     }
 
+    /// ` -` as one token, the id the served 27B gives it (GitHub #671).
+    const SPACED_MINUS: TokenId = 471;
+
+    /// [`per_character`], with ` -` one token of its own, as the 27B's
+    /// tokenizer has it.
+    fn with_spaced_minus(text: &str) -> Option<Vec<TokenId>> {
+        match text {
+            " -" => Some(vec![SPACED_MINUS]),
+            _ => per_character(text),
+        }
+    }
+
     #[test]
     fn the_opening_step_is_digits_and_a_sign_and_the_rest_add_a_point_and_an_end() {
+        // `per_character` has no single ` -`, so the sign is the plain `-`.
         let plan = plan(3, &per_character).expect("a plan");
         assert_eq!(plan.prefix, per_character(PREFIX).unwrap(), "the opening is prompt");
         let opening = plan.schedule.step(0).expect("a first step");
@@ -382,6 +415,25 @@ mod tests {
         assert!(rest.contains(&token('}')));
         assert!(!rest.contains(&token('-')), "the sign opens a number, it does not continue one");
         assert_eq!(plan.schedule.terminator(), Some(token('}')));
+    }
+
+    /// After the forced `":` a model writes a negative as `": -0.75`, so
+    /// where the tokenizer has ` -` it is the opening's one sign, and it
+    /// reads as `-` (GitHub #671).
+    #[test]
+    fn where_the_tokenizer_has_a_spaced_minus_it_is_the_one_sign() {
+        let plan = plan(6, &with_spaced_minus).expect("a plan");
+        let opening = plan.schedule.step(0).expect("a first step");
+        assert!(opening.contains(&SPACED_MINUS), "the minus a model writes after `\":`");
+        assert!(
+            !opening.contains(&token('-')),
+            "one sign, so the sign's draw carries all of its probability"
+        );
+        let mut drawn = vec![Draw { token: SPACED_MINUS, probability: 0.97 }];
+        drawn.extend("0.75}".chars().map(|c| draw(c, 1.0)));
+        let reading = read(&plan, &drawn).expect("a number");
+        assert_eq!(reading.value, -0.75);
+        assert_eq!(reading.text, "-0.75", "the text spells the number, not the token");
     }
 
     #[test]

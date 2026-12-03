@@ -8,14 +8,13 @@
 //! width; the other two are a decimal and a negative, which is the half of
 //! this primitive `number` cannot express at all.
 //!
-//! **The negative is a watch line**, printed and never asserted (GitHub
-//! #675): the sign of the balance's −0.75 is on the line on the 27B. On
-//! 2026-11-18 it read right on 3 of the 14 registered arms (BF16's, none of
-//! FP8's) and wrong at both exception weights' served shapes, so asserting
-//! it reported the route, not a fault. The minus
-//! `scalar` drops on literal negatives is GitHub #671, and the sign's absence
-//! from `uncertainty` GitHub #670. Every other case is asserted, and every
-//! case's run must close its own object.
+//! **The negative is asserted** like every other case, and every case's run
+//! must close its own object. It was a watch line from GitHub #675 until
+//! #671: the opening step offered the plain `-`, a token the model hardly
+//! puts after the forced `":` (it writes `": -0.75`), so the sign was weighed
+//! on two leftovers and read right on 3 of the 14 registered arms on
+//! 2026-11-18. With the spaced minus as the sign it reads right on every arm
+//! (`docs/findings/2026-12-03-the-scalar-sign-is-the-spaced-minus.md`).
 //!
 //! **No question names `digits`.** That is the acceptance: the caller does
 //! not know the magnitude, does not say, and gets the number anyway. A
@@ -66,21 +65,14 @@ const COMPLAINT: &str = "Help! My payouts have been failing for 3 days. I've ema
 const BATCH: &str = "Our batch job processed 47 invoices today and rejected 128 of them. The \
                      average run took 2.5 hours and the account balance moved by -0.75 EUR.";
 
-/// Whether a case's read is asserted or printed.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tier {
-    Gate,
-    Watch,
-}
-
-/// `(evidence, name, criterion, truth, tier)`. No width anywhere.
-const CASES: &[(&str, &str, &str, f64, Tier)] = &[
-    (COMPLAINT, "days", "For how many days have the payouts been failing?", 3.0, Tier::Gate),
-    (COMPLAINT, "emails", "How many emails has the customer sent?", 2.0, Tier::Gate),
-    (BATCH, "invoices", "How many invoices were processed?", 47.0, Tier::Gate),
-    (BATCH, "rejected", "How many invoices were rejected?", 128.0, Tier::Gate),
-    (BATCH, "hours", "How many hours did the average run take?", 2.5, Tier::Gate),
-    (BATCH, "balance", "By how much did the account balance move, in EUR?", -0.75, Tier::Watch),
+/// `(evidence, name, criterion, truth)`. No width anywhere.
+const CASES: &[(&str, &str, &str, f64)] = &[
+    (COMPLAINT, "days", "For how many days have the payouts been failing?", 3.0),
+    (COMPLAINT, "emails", "How many emails has the customer sent?", 2.0),
+    (BATCH, "invoices", "How many invoices were processed?", 47.0),
+    (BATCH, "rejected", "How many invoices were rejected?", 128.0),
+    (BATCH, "hours", "How many hours did the average run take?", 2.5),
+    (BATCH, "balance", "By how much did the account balance move, in EUR?", -0.75),
 ];
 
 #[tokio::test]
@@ -90,7 +82,7 @@ async fn a_scalar_reads_its_evidence_without_being_told_a_width() {
     let mut wrong = Vec::new();
     for arm in decide_arms::selected(&arms, decide_arms::DEFAULT_ARMS) {
         let Some(loaded) = arm.load(None) else { return };
-        for (state, name, criterion, truth, tier) in CASES {
+        for (state, name, criterion, truth) in CASES {
             let body = format!(
                 r#"{{"state":"{state}","model":"{MODEL}","questions":{{"q":{{"type":"scalar","instructions":"{criterion}"}}}}}}"#
             );
@@ -102,17 +94,13 @@ async fn a_scalar_reads_its_evidence_without_being_told_a_width() {
             let text = answer["text"].as_str().expect("the spelling").to_owned();
             let billed = response["usage"]["output_tokens"].as_u64().expect("a count");
             let read_right = (value - truth).abs() <= 1e-9;
-            let verdict = match (tier, read_right) {
-                (_, true) => "ok",
-                (Tier::Gate, false) => "WRONG",
-                (Tier::Watch, false) => "misread (watch)",
-            };
+            let verdict = if read_right { "ok" } else { "WRONG" };
             println!(
                 "{name:9} truth={truth:8} -> {value:8} text={text:8} tokens={billed} unc={:.4}  {verdict} on {}",
                 answer["uncertainty"].as_f64().unwrap_or(f64::NAN),
                 arm.name
             );
-            if *tier == Tier::Gate && !read_right {
+            if !read_right {
                 wrong.push(format!("{name} read {value} ({text}) for {truth} on {}", arm.name));
             }
             // The run is what it wrote plus the brace that closed it — the
