@@ -3123,6 +3123,7 @@ mod tests {
         for lanes in 5..=7 {
             assert_eq!(after(lanes, Dflash2), after(4, Dflash2), "{lanes} lanes were not measured: four lanes' figure");
         }
+        assert_eq!(after(1, Mtp).held_bytes, QWEN27B_MTP_PROCESS_STATE_BYTES, "one lane of MTP takes the MTP entry");
         for lanes in 2..=8 {
             assert_eq!(after(lanes, Mtp), after(1, Mtp), "{lanes} lanes of MTP were not measured: one lane's figure");
         }
