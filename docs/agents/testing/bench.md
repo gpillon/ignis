@@ -467,6 +467,101 @@ make bench-overtake OVERTAKE_SHARE=20   # share 0, then 20
   `--long-tokens` (in `OVERTAKE_ARGS`) a length that fits, and say so beside the
   numbers.
 
+## The expert cache levers, scripted (GitHub #787)
+
+`make bench-expert-cache` runs `ignis-bench expert-cache` under the GPU lock:
+Flash-Next's two expert cache levers,
+[the split's rebalancing](../../user/configuration/vram-and-kv-pool.md#the-expert-caches-split)
+and [the ring lent to the cache](../../user/configuration/vram-and-kv-pool.md#the-staging-ring-lent-to-the-expert-cache)
+(from 0.11.3), off and on at a 16 GB and a 32 GB load, and the verdict against
+spec #781's thresholds. It is an error detector, not a gate: it flags, it
+decides nothing. It launches the load itself, so it runs on a free card, with
+about 41 GiB of host RAM free
+([host RAM](../../user/configuration/host-ram.md#host-ram-for-flash-next)):
+
+```sh
+make build CUDA=1
+make bench-expert-cache MODEL=flash-next EXPERT_CACHE_LOAD=16gb
+make bench-expert-cache MODEL=flash-next EXPERT_CACHE_LOAD=32gb
+```
+
+- **The loads.** `16gb` is #526's settings at a 16 GB card's budget: no
+  profile, a budget of 14.672 GiB (15,753,940,042 bytes), a context of 131,072,
+  a prefill chunk and solo width of 2,048, a 130K-token KV pool, the expert
+  cache allowed below its floor, one lane, speculation off. `32gb` is the
+  `rtx5090` profile as users get it, MTP named on top at two drafts. Both run
+  `MODEL=flash-next`'s `ARTIFACT` from `EXPERT_CACHE_SERVER` (this tree's
+  release build) with an empty config file (`config.yaml` in the output,
+  emptied at every launch), the Playground, idle unload and the loop guard
+  off, ports 18787 and 19787 and no `IGNIS_` variable. Neither names a lever
+  or the lanes on its command line: a flag outranks the patches.
+  `--server-arg <word>` (in `EXPERT_CACHE_ARGS`, once a word) adds a flag
+  after the load's, and the record names it.
+- **The arms.** Off is `vram.expert_rebalance` and `vram.expert_lend` false.
+  On is both at their defaults; on `32gb` once with
+  `vram.expert_lend_after_rounds` at 0 and once at 16. Each is switched by
+  `PATCH /v1/config`, the reload it begins waited out (`--reload-timeout`,
+  900 s), and the lever fields are read back from `GET /v1/config`, the record
+  and the table naming them. A field that is not the arm's, a reload that does
+  not end `switched` in `GET /v1/models`' `last_switch`, or a patch answered
+  without a reload after the launch's first visit (its cells would meet the
+  caches the visit before filled) voids the visit, none of its cells run. A
+  build that shows no lever fields runs only the off arm (`--off-only`).
+- **The passes.** Two (`--passes`), each a launch of its own whose visits run
+  in the reverse order of the pass before; every figure is the mean of its
+  arm's passes.
+- **The cells.** Each visit runs `small-card`'s cells (time to first token at
+  8K and 64K, `--ttft-cells`; the decode sets with their expert block and the
+  levers' series), and, in the first pass, one greedy capture of the canary
+  suite an arm. On `32gb` small-card runs at each `lend_after` value, then the
+  g3 leg at off and at each value: C=1, C=4 and the ITL cell
+  ([G3 on a Flash-Next load](#g3-on-a-flash-next-load-github-782)), its
+  prompts cut from `EXPERT_CACHE_CORPUS`, the lanes patched to five
+  (`spec.qwen38flashnext.decode_lanes`) for it and given back to the profile's
+  three for small-card. A cell that fails or has a void sample voids the run.
+- **The verdict.** Each threshold is a flag:
+
+  | Row | Holds when | Flag |
+  |---|---|---|
+  | greedy tokens, each on arm against off | identical | |
+  | VRAM plan lines, each leg's visits | identical | |
+  | 16 GB decode bytes per token | on ≤ 0.85 × off | `--bytes-per-token-max` |
+  | 16 GB pooled decode | on ≥ 1.08 × off | `--decode-16gb-min` |
+  | 32 GB pooled decode, each `lend_after` value | on ≥ 0.97 × off | `--decode-32gb-min` |
+  | g3 ITL p99 | on ≤ 1.10 × off | `--itl-p99-max` |
+  | g3 C=1 and C=4 | on ≥ 0.97 × off | `--g3-speed-min` |
+  | time to first token at 8K and 64K | on within 3% of off, either way | `--ttft-within-pct` |
+
+  Pooled decode is every decode sample's tokens over their decode time, the
+  coding, agent and long sets together; bytes per token is the expert bytes
+  those sets' decode phase moved over the same tokens (#526's reading, ADR
+  0107's table). On `32gb` a line under the table names the
+  `vram.expert_lend_after_rounds` value that wins: of the values whose ITL p99
+  meets g3's threshold the lower p99, an equal one going to small-card's
+  higher pooled decode, with its C=1 and C=4 results beside it; when neither
+  value meets the threshold the line says so.
+- **The baseline.** `--off-only` runs the off arm alone, on a build with or
+  without the lever fields: a build of main before the port as the base, the
+  ported build as the new. `ignis-bench expert-cache compare` holds the new
+  record's pooled decode within 3% of the base's either way
+  (`--decode-within-pct`), the greedy tokens and the VRAM plan lines identical:
+
+  ```sh
+  make bench-expert-cache MODEL=flash-next EXPERT_CACHE_LOAD=16gb EXPERT_CACHE_ARGS=--off-only \
+      EXPERT_CACHE_SERVER=<base>/ignis-server.exe EXPERT_CACHE_OUT=.scratch/expert-cache/16gb-base
+  make bench-expert-cache MODEL=flash-next EXPERT_CACHE_LOAD=16gb EXPERT_CACHE_ARGS=--off-only \
+      EXPERT_CACHE_OUT=.scratch/expert-cache/16gb-new
+  ./target/x86_64-pc-windows-msvc/release/ignis-bench.exe expert-cache compare \
+      --base .scratch/expert-cache/16gb-base/expert-cache.json \
+      --new .scratch/expert-cache/16gb-new/expert-cache.json
+  ```
+
+- **What it writes.** In `EXPERT_CACHE_OUT` (`.scratch/expert-cache/<load>`):
+  `expert-cache.json`, the record, written after every visit; `verdict.txt`,
+  the table as printed; per pass the server's command line and logs, per visit
+  `small-card.json`, `g3.json` and `capture.json`. Exit 0 is no flag, 2 a
+  flag, 1 a void run.
+
 ## The harness's own request deadline (GitHub #138)
 
 Every `ignis-bench` subcommand drives its endpoint through one

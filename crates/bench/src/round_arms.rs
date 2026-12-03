@@ -960,7 +960,7 @@ pub fn gpu_processes(tasklist: &str) -> Vec<String> {
 
 /// This process's `IGNIS_` variables, whatever their case (Windows reads
 /// `ignis_x` as `IGNIS_X`).
-fn ignis_vars() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+pub(crate) fn ignis_vars() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     std::env::vars_os().filter(|(key, _)| key.to_string_lossy().to_ascii_uppercase().starts_with("IGNIS_")).collect()
 }
 
@@ -974,7 +974,7 @@ fn system_tool(name: &str) -> Command {
     }
 }
 
-fn tasklist() -> String {
+pub(crate) fn tasklist() -> String {
     system_tool("tasklist")
         .args(["/FO", "CSV", "/NH"])
         .output()
@@ -987,12 +987,12 @@ fn gpu_memory_used_mib() -> Option<u64> {
     String::from_utf8_lossy(&out.stdout).lines().next()?.trim().parse().ok()
 }
 
-fn sha256_file(path: &Path) -> Result<String, String> {
+pub(crate) fn sha256_file(path: &Path) -> Result<String, String> {
     let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(format!("{:x}", Sha256::digest(&bytes)))
 }
 
-fn port_free(port: u16) -> bool {
+pub(crate) fn port_free(port: u16) -> bool {
     TcpListener::bind(("127.0.0.1", port)).is_ok()
 }
 

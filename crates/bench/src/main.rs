@@ -193,6 +193,24 @@
 //!       itself, plays the client, prints the table and flags what looks
 //!       wrong; exit 2 on a flag, 1 on a void batch. Run it under the GPU
 //!       lock. See `ignis_bench::round_arms`.
+//!   `expert-cache --load 16gb|32gb --server <ignis-server> --artifact <artifact.ninfer>
+//!             [--corpus <bank.ids> (required for 32gb)] [--out <dir>] [--passes 2] [--off-only]
+//!             [--samples 3] [--ttft-cells 8192,65536] [--port 18787] [--metrics-port 19787]
+//!             [--ready-timeout 900] [--reload-timeout 900] [--server-arg <word>]...
+//!             [--bytes-per-token-max 0.85] [--decode-16gb-min 1.08] [--decode-32gb-min 0.97]
+//!             [--itl-p99-max 1.10] [--g3-speed-min 0.97] [--ttft-within-pct 3]`
+//!       Flash-Next's expert cache levers off and on (GitHub #787, spec #781,
+//!       `make bench-expert-cache`): it launches the load itself once a pass,
+//!       switches each arm through `/v1/config` with a reload and reads it
+//!       back, runs `small-card` (on 32gb `g3` too) and one greedy capture an
+//!       arm, and prints the verdict against #781's thresholds, each a flag;
+//!       exit 2 on a flag, 1 on a void run. `--off-only` runs the off arm
+//!       alone, on a build with or without the lever fields. Run it under
+//!       the GPU lock. An error detector, not a gate. See
+//!       `ignis_bench::expert_cache`.
+//!   `expert-cache compare --base <expert-cache.json> --new <expert-cache.json> [--decode-within-pct 3]`
+//!       Two records' off arms, #781's baseline: pooled decode within 3%
+//!       either way, the greedy tokens and the VRAM plan lines identical.
 //!
 //! `replay`/`canary` drive a live endpoint through the real `HttpEndpoint`
 //! (the `ignis-server`'s OpenAI-compatible API); `report`/`gate` are fully
@@ -240,6 +258,7 @@ fn main() -> ExitCode {
         Some("small-card") => cmd_small_card(&args[1..]),
         Some("round-arms") => cmd_round_arms(&args[1..]),
         Some("overtake") => cmd_overtake(&args[1..]),
+        Some("expert-cache") => cmd_expert_cache(&args[1..]),
         Some("g2") => cmd_g2(&args[1..]),
         Some("g3") => cmd_g3(&args[1..]),
         Some("g3-gate") => cmd_g3_gate(&args[1..]),
@@ -283,6 +302,13 @@ fn usage() -> String {
                          --batch drafts15|drafts7|plain [--legs B,N1,N0,N0,N1,B] [--reps 2] [--cells a,b]
                          [--out <dir>] [--prompts <prompts.json>] [--port 18778] [--metrics-port 19778]
                          [--ready-timeout 900] [--stall 300]
+  ignis-bench expert-cache --load 16gb|32gb --server <ignis-server> --artifact <artifact.ninfer>
+                           [--corpus <bank.ids> (required for 32gb)] [--out <dir>] [--passes 2] [--off-only]
+                           [--samples 3] [--ttft-cells 8192,65536] [--port 18787] [--metrics-port 19787]
+                           [--ready-timeout 900] [--reload-timeout 900] [--server-arg <word>]...
+                           [--bytes-per-token-max 0.85] [--decode-16gb-min 1.08] [--decode-32gb-min 0.97]
+                           [--itl-p99-max 1.10] [--g3-speed-min 0.97] [--ttft-within-pct 3]
+  ignis-bench expert-cache compare --base <expert-cache.json> --new <expert-cache.json> [--decode-within-pct 3]
   ignis-bench overtake --endpoint <url> [--share <1..99>] [--long-tokens 120000] [--entry-gap 3] [--margin 10]
                        [--improve 5] [--reload-timeout 900] [--image <picture.png>] [--out <overtake.json>]
                        [--retry-max 100] [--retry-max-wait 30] [--retry-total-wait 300]
@@ -1107,6 +1133,182 @@ fn cmd_round_arms(args: &[String]) -> ExitCode {
         }
         Err(e) => {
             eprintln!("error: the batch is void: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// An `expert-cache` run as its flags ask: the scenario's options (the
+/// server's identity left for the command to fill), and the launch's.
+struct ExpertCacheRun {
+    opts: ignis_bench::expert_cache::Options,
+    exe: PathBuf,
+    artifact: PathBuf,
+    port: u16,
+    metrics_port: u16,
+    ready_timeout: std::time::Duration,
+}
+
+/// The `expert-cache` flags as a run: `--load`, `--server`, `--artifact`, and
+/// on the 32gb load `--corpus`, are required.
+fn expert_cache_options(args: &[String]) -> Result<ExpertCacheRun, String> {
+    use ignis_bench::expert_cache::{Load, Options, SmallCardCells, Thresholds, LEND_AFTER_VALUES};
+    let load = Load::parse(&require(args, "load")?)?;
+    let whole = |key: &str, default: u64| -> Result<u64, String> {
+        match opt(args, key) {
+            None => Ok(default),
+            Some(v) => v.parse::<u64>().ok().filter(|&n| n > 0).ok_or_else(|| format!("--{key} {v}: not a positive whole number")),
+        }
+    };
+    let port = |key: &str, default: u64| -> Result<u16, String> {
+        let n = whole(key, default)?;
+        u16::try_from(n).map_err(|_| format!("--{key} {n}: not a port"))
+    };
+    let positive = |key: &str, default: f64| -> Result<f64, String> {
+        match opt(args, key) {
+            None => Ok(default),
+            Some(v) => v.parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0).ok_or_else(|| format!("--{key} {v}: not a positive number")),
+        }
+    };
+    let corpus = opt(args, "corpus").map(PathBuf::from);
+    if load.runs_g3() && corpus.is_none() {
+        return Err("--corpus is required for --load 32gb: g3's prompts are cut from it".to_string());
+    }
+    let artifact = PathBuf::from(require(args, "artifact")?);
+    let cells = match opt(args, "ttft-cells") {
+        None => SmallCardCells::default().cells,
+        Some(raw) => raw
+            .split(',')
+            .map(|c| c.trim().parse::<u32>().ok().filter(|&n| n > 0).ok_or_else(|| format!("--ttft-cells {raw}: not a list of prompt sizes")))
+            .collect::<Result<_, _>>()?,
+    };
+    let d = Thresholds::default();
+    let thresholds = Thresholds {
+        bytes_per_token_max: positive("bytes-per-token-max", d.bytes_per_token_max)?,
+        decode_16gb_min: positive("decode-16gb-min", d.decode_16gb_min)?,
+        decode_32gb_min: positive("decode-32gb-min", d.decode_32gb_min)?,
+        itl_p99_max: positive("itl-p99-max", d.itl_p99_max)?,
+        g3_speed_min: positive("g3-speed-min", d.g3_speed_min)?,
+        ttft_within_pct: positive("ttft-within-pct", d.ttft_within_pct)?,
+    };
+    let g3 = g3::G3Config {
+        label: String::new(),
+        profile: if load.runs_g3() { "rtx5090" } else { "none" }.to_string(),
+        artifact: artifact.display().to_string(),
+        session: String::new(),
+        throughput: g3::ThroughputSpec::default(),
+        itl: g3::ItlConfig::default(),
+        corpus,
+    };
+    let opts = Options {
+        load,
+        passes: whole("passes", 2)? as usize,
+        off_only: args.iter().any(|a| a == "--off-only"),
+        lend_after: LEND_AFTER_VALUES.to_vec(),
+        thresholds,
+        out: PathBuf::from(opt(args, "out").unwrap_or_else(|| format!(".scratch/expert-cache/{}", load.name()))),
+        server: String::new(),
+        server_args: repeated_opt(args, "server-arg"),
+        small_card: SmallCardCells { cells, samples: whole("samples", small_card::DEFAULT_SAMPLES as u64)? as usize, ..SmallCardCells::default() },
+        g3,
+        capture_max_tokens: equivalence::EQUIVALENCE_MAX_TOKENS,
+        reload_timeout: std::time::Duration::from_secs(whole("reload-timeout", 900)?),
+    };
+    Ok(ExpertCacheRun {
+        opts,
+        exe: PathBuf::from(require(args, "server")?),
+        artifact,
+        port: port("port", 18787)?,
+        metrics_port: port("metrics-port", 19787)?,
+        ready_timeout: std::time::Duration::from_secs(whole("ready-timeout", 900)?),
+    })
+}
+
+/// `expert-cache` (GitHub #787): the expert cache levers off and on, each
+/// pass a launch of its own, the verdict on stdout and in `<out>`; exit 2
+/// when a row is flagged and 1 when the run is void. `expert-cache compare`
+/// judges two records' off arms.
+fn cmd_expert_cache(args: &[String]) -> ExitCode {
+    use ignis_bench::expert_cache;
+    if args.first().map(String::as_str) == Some("compare") {
+        return cmd_expert_cache_compare(&args[1..]);
+    }
+    let run = match expert_cache_options(args) {
+        Ok(run) => run,
+        Err(e) => {
+            eprintln!("error: {e}");
+            print_usage();
+            return ExitCode::FAILURE;
+        }
+    };
+    // Every path absolute: a server starts in its pass's directory.
+    let absolute = |p: &Path| std::path::absolute(p).map_err(|e| format!("{}: {e}", p.display()));
+    let (exe, artifact, out) = match (absolute(&run.exe), absolute(&run.artifact), absolute(&run.opts.out)) {
+        (Ok(exe), Ok(artifact), Ok(out)) => (exe, artifact, out),
+        (exe, artifact, out) => {
+            for e in [exe.err(), artifact.err(), out.err()].into_iter().flatten() {
+                eprintln!("error: {e}");
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut opts = run.opts;
+    opts.out = out.clone();
+    opts.server = match expert_cache::server_identity(&exe) {
+        Ok(identity) => identity,
+        Err(e) => {
+            eprintln!("error: --server: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(e) = std::fs::create_dir_all(&out) {
+        eprintln!("error: {}: {e}", out.display());
+        return ExitCode::FAILURE;
+    }
+    let frontend = match open_frontend(&artifact.display().to_string()) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let config = out.join("config.yaml");
+    let mut launcher =
+        expert_cache::ServerLauncher::new(exe, artifact, opts.load, config, run.port, run.metrics_port, opts.server_args.clone(), run.ready_timeout);
+    let tools = expert_cache::Tools { template: &frontend, tokenizer: frontend.tokenizer(), nvidia_smi: &small_card::run_nvidia_smi };
+    let record = expert_cache::run(&opts, &mut launcher, &tools);
+    drop(launcher);
+    let verdict = expert_cache::verdict(&record);
+    let text = expert_cache::render(&record, &verdict);
+    print!("{text}");
+    let path = out.join("verdict.txt");
+    match std::fs::write(&path, &text) {
+        Ok(()) => eprintln!("wrote {} and {}", out.join("expert-cache.json").display(), path.display()),
+        Err(e) => eprintln!("error: {}: {e}", path.display()),
+    }
+    ExitCode::from(expert_cache::exit_code(&record, &verdict))
+}
+
+/// `expert-cache compare`: #781's baseline, the off arm of a build without
+/// the levers against the ported build's.
+fn cmd_expert_cache_compare(args: &[String]) -> ExitCode {
+    use ignis_bench::expert_cache::{self, Record};
+    let read = |key: &str| require(args, key).and_then(|path| Record::read(Path::new(&path)));
+    let within = match opt(args, "decode-within-pct") {
+        None => Ok(expert_cache::DEFAULT_BASELINE_DECODE_PCT),
+        Some(v) => v.parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0).ok_or_else(|| format!("--decode-within-pct {v}: not a percent")),
+    };
+    match (read("base"), read("new"), within) {
+        (Ok(base), Ok(new), Ok(within)) => {
+            let (text, code) = expert_cache::comparison(&base, &new, within);
+            print!("{text}");
+            ExitCode::from(code)
+        }
+        (base, new, within) => {
+            for e in [base.err(), new.err(), within.err()].into_iter().flatten() {
+                eprintln!("error: {e}");
+            }
+            print_usage();
             ExitCode::FAILURE
         }
     }
@@ -2244,7 +2446,7 @@ mod tests {
     fn the_usage_text_names_every_subcommand_before_its_flags() {
         let text = usage();
         for name in [
-            "replay", "canary", "report", "gate", "record", "oracle", "ttft", "ttft-pool", "small-card", "round-arms", "overtake", "g2", "g3",
+            "replay", "canary", "report", "gate", "record", "oracle", "ttft", "ttft-pool", "small-card", "round-arms", "overtake", "expert-cache", "g2", "g3",
             "g3-gate", "g4", "g4-gate", "g5", "g5-gate", "g5-equivalence",
         ] {
             assert!(text.contains(&format!("\n  ignis-bench {name} ")), "no usage line for {name}");
@@ -2254,6 +2456,39 @@ mod tests {
             assert!(!name.contains("--"), "a subcommand run into its flags: {line}");
         }
         assert!(text.contains("\n  ignis-bench g2 --ours <ignis-record.json> --ref "), "{text}");
+    }
+
+    #[test]
+    fn the_expert_cache_flags_become_its_run() {
+        use ignis_bench::expert_cache::Load;
+        let run = expert_cache_options(&argv(&[
+            "--load", "32gb", "--server", "s.exe", "--artifact", "a.ninfer", "--corpus", "bank.ids", "--off-only", "--passes", "1",
+            "--ttft-cells", "1024,2048", "--itl-p99-max", "1.2", "--server-arg", "--model-host-margin-bytes", "--server-arg", "1G",
+        ]))
+        .unwrap();
+        let o = &run.opts;
+        assert_eq!((o.load, o.passes, o.off_only), (Load::Gb32, 1, true));
+        assert_eq!(o.small_card.cells, [1024, 2048]);
+        assert_eq!(o.thresholds.itl_p99_max, 1.2);
+        assert_eq!(o.thresholds.decode_32gb_min, 0.97, "the others keep #781's values");
+        assert_eq!(o.server_args, ["--model-host-margin-bytes", "1G"]);
+        assert_eq!(o.g3.corpus.as_deref(), Some(Path::new("bank.ids")));
+        assert_eq!(o.g3.profile, "rtx5090");
+        assert_eq!(o.out, PathBuf::from(".scratch/expert-cache/32gb"));
+        assert_eq!((run.port, run.metrics_port), (18787, 19787));
+
+        let sixteen = expert_cache_options(&argv(&["--load", "16gb", "--server", "s.exe", "--artifact", "a.ninfer"])).unwrap();
+        assert_eq!((sixteen.opts.passes, sixteen.opts.off_only), (2, false));
+        assert_eq!(sixteen.opts.small_card.cells, [8192, 65536]);
+        for bad in [
+            &["--load", "24gb", "--server", "s", "--artifact", "a"][..],
+            &["--load", "32gb", "--server", "s", "--artifact", "a"],
+            &["--load", "16gb", "--artifact", "a"],
+            &["--load", "16gb", "--server", "s", "--artifact", "a", "--bytes-per-token-max", "0"],
+            &["--load", "16gb", "--server", "s", "--artifact", "a", "--port", "70000"],
+        ] {
+            assert!(expert_cache_options(&argv(bad)).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

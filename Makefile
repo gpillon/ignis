@@ -768,6 +768,25 @@ bench-overtake: ## The overtake share's scenario against the running server (BIN
 	$(CARGO) build -p ignis-bench $(CARGO_TARGET) --profile $(PROFILE)
 	'$(BIN_DIR)/ignis-bench$(EXE)' overtake --endpoint '$(SERVER_URL)' $(if $(OVERTAKE_SHARE),--share $(OVERTAKE_SHARE)) $(OVERTAKE_ARGS)
 
+# GitHub #787: Flash-Next's expert cache levers off and on (ignis-bench
+# expert-cache), under the GPU lock as gpu-run. The bench starts and stops
+# EXPERT_CACHE_SERVER (this tree's release build) itself, a launch a pass, on
+# MODEL=flash-next's ARTIFACT, at EXPERT_CACHE_LOAD: 16gb (#526's settings) or
+# 32gb (the rtx5090 profile, MTP at two drafts, g3's prompts cut from
+# EXPERT_CACHE_CORPUS). EXPERT_CACHE_ARGS passes the rest (--off-only,
+# --passes, the thresholds, --server-arg).
+EXPERT_CACHE_LOAD ?= 16gb
+EXPERT_CACHE_SERVER ?= $(SERVER_BIN)
+EXPERT_CACHE_CORPUS ?= F:/ai/q38/ninfer/bench/fixtures/bench_corpus.ids
+EXPERT_CACHE_OUT ?= .scratch/expert-cache/$(EXPERT_CACHE_LOAD)
+.PHONY: bench-expert-cache
+bench-expert-cache: export IGNIS_MK_GPU_CMD = '$(BIN_DIR)/ignis-bench$(EXE)' expert-cache --load $(EXPERT_CACHE_LOAD) --server '$(EXPERT_CACHE_SERVER)' --artifact '$(ARTIFACT)' $(if $(filter 32gb,$(EXPERT_CACHE_LOAD)),--corpus '$(EXPERT_CACHE_CORPUS)') --out '$(EXPERT_CACHE_OUT)' $(EXPERT_CACHE_ARGS)
+bench-expert-cache: ## Flash-Next's expert cache levers off and on at EXPERT_CACHE_LOAD (16gb, 32gb), a launch a pass, the verdict against #781's thresholds (#787), under the GPU lock
+	@test "$(MODEL_FAMILY)" = flash-next || { echo "error: MODEL=flash-next is required: its ARTIFACT is the one the bench launches"; exit 2; }
+	@test -f "$(EXPERT_CACHE_SERVER)" || { echo "error: $(EXPERT_CACHE_SERVER) is missing: make build CUDA=1"; exit 2; }
+	$(CARGO) build -p ignis-bench $(CARGO_TARGET) --profile $(PROFILE)
+	@$(GPU_RUN)
+
 # ---------------------------------------------------------------------------
 ##@ Clean
 # ---------------------------------------------------------------------------

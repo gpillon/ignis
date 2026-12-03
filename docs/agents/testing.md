@@ -336,8 +336,9 @@ that doesn't run anything.
   tokenizer, the independent validator, the bench's bounds):
   [testing/structured-output.md](testing/structured-output.md).
 - Running a bench (the measuring rule, TTFT, the multimodal TTFT cell, the
-  KV-format A/B, the 27B's rounds served executable against executable, the
-  harness's request deadline):
+  KV-format A/B, the 27B's rounds served executable against executable,
+  Flash-Next's expert cache levers off and on, the harness's request
+  deadline):
   [testing/bench.md](testing/bench.md).
 - Running the gate that admits an artifact or a route's numerics (ADR 0082's
   three legs): [testing/gate.md](testing/gate.md).

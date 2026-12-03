@@ -118,6 +118,8 @@ struct Inner {
     images: Mutex<Vec<Vec<String>>>,
     /// The token count of every completed request (for test assertions).
     completed: Mutex<Vec<u32>>,
+    /// The `last_switch` the mock's `/v1/models` reports, or none.
+    last_switch: Mutex<Option<serde_json::Value>>,
 }
 
 #[allow(dead_code)] // each test binary uses a subset of the accessors
@@ -142,6 +144,7 @@ impl MockState {
                 completed: Mutex::new(Vec::new()),
                 prompts: Mutex::new(Vec::new()),
                 images: Mutex::new(Vec::new()),
+                last_switch: Mutex::new(None),
             }),
         }
     }
@@ -246,6 +249,12 @@ impl MockState {
             .store(lanes.map(i64::from).unwrap_or(-1), Ordering::Relaxed);
     }
 
+    /// Report `last_switch` (how the last switch or reload ended) at
+    /// `/v1/models` from now on, or none.
+    pub fn set_last_switch(&self, last_switch: Option<serde_json::Value>) {
+        *self.inner.last_switch.lock().unwrap() = last_switch;
+    }
+
     /// Every prompt the mock received, in arrival order.
     pub fn prompts(&self) -> Vec<String> {
         self.inner.prompts.lock().unwrap().clone()
@@ -271,6 +280,7 @@ pub struct MockEngine {
 
 impl MockEngine {
     /// Start the mock on a random local port.
+    #[allow(dead_code)] // each test binary uses a subset of the mock
     pub fn start() -> Self {
         Self::start_with(Router::new())
     }
@@ -331,11 +341,15 @@ async fn list_models(State(state): State<MockState>) -> Json<serde_json::Value> 
     if lanes < 0 {
         loaded.as_object_mut().unwrap().remove("decode_lanes");
     }
-    Json(serde_json::json!({
+    let mut list = serde_json::json!({
         "object": "list",
         "data": [loaded],
         "status": "serving",
-    }))
+    });
+    if let Some(last_switch) = state.inner.last_switch.lock().unwrap().clone() {
+        list["last_switch"] = last_switch;
+    }
+    Json(list)
 }
 
 /// A chat-completions request (the server's wire shape — unknown fields are

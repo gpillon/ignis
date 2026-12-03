@@ -122,6 +122,7 @@
 pub mod canary;
 pub mod client;
 pub mod equivalence;
+pub mod expert_cache;
 pub mod flash_next;
 pub mod g2;
 pub mod g3;
