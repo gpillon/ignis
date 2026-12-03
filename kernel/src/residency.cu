@@ -543,6 +543,17 @@ __device__ void rebalance(const Dev &d, uint32_t *entries, uint32_t *evicted) {
     ++st->transfers;
   }
   __syncthreads();
+  // The host mirror's LRU slots per class and extents moved, written here alone: a step that moves
+  // no extent writes neither (ADR 0107). The split before the count, so a reader that reads the
+  // count first and finds this transfer reads its split.
+  if (d.mirror != nullptr) {
+    if (t < kClasses) {
+      d.mirror->capacity[t] = st->cap[t];
+      __threadfence_system();
+    }
+    __syncthreads();
+    if (t == 0) d.mirror->transfers = st->transfers;
+  }
 }
 
 // A step is two kernels: resolve_demand classifies the selection and places its misses (what
@@ -790,8 +801,6 @@ __device__ __forceinline__ void resolve_demand_step(const Dev &d, uint32_t layer
     unsigned long long *to = reinterpret_cast<unsigned long long *>(&d.mirror->counters);
     for (uint32_t i = t; i < sizeof(Counters) / 8; i += blockDim.x) to[i] = from[i];
     if (t < kClasses) d.mirror->in_use[t] = st->used[t];
-    if (t < kClasses) d.mirror->capacity[t] = st->cap[t];
-    if (t == 0) d.mirror->transfers = st->transfers;
   }
 }
 

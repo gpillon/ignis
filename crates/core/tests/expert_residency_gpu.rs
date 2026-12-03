@@ -36,14 +36,15 @@
 #![cfg(feature = "cuda")]
 
 use std::os::raw::c_void;
+use std::sync::Arc;
 
 use ignis_artifact::{CudaDevice, Device, DeviceBuffer};
 use ignis_core::gpu_profile;
 use ignis_core::residency::device::{self, DeviceReport, DeviceResidency, NO_BUDGET, RebalanceDesc, ResidencyDesc};
 use ignis_core::residency::{
     ExpertCatalog, KBits, KClass, LayerStep, Phase, PolicyConfig, PrefetchBudget, ProjectionId,
-    Projection, Rebalance, ResidencyModel, StepError, StepOutcome, default_prefetch_budget, min_slots_per_class,
-    residency_table_bytes,
+    Projection, Rebalance, ResidencyMirror, ResidencyModel, StepError, StepOutcome, default_prefetch_budget,
+    min_slots_per_class, residency_table_bytes,
 };
 
 const TOP_K: usize = 10;
@@ -80,8 +81,8 @@ fn the_leaf_s_tables_line_stays_within_the_cpu_plan_s_upper_bound() {
     assert_eq!(plan.staging, round(1_600_000_000));
     assert_eq!(plan.total, plan.pools + plan.staging + plan.tables);
     // Rebalancing at every extent the config takes, MiB by MiB from its
-    // floor (32 MiB, `MIN_EXPERT_REBALANCE_EXTENT_BYTES`) to its ceiling
-    // (256 MiB, `MAX_EXPERT_REBALANCE_EXTENT_BYTES`), every class able to
+    // floor (32 MiB, `MIN_EXPERT_EXTENT_BYTES`) to its ceiling
+    // (256 MiB, `MAX_EXPERT_EXTENT_BYTES`), every class able to
     // grow to all its projections (6144 each here): the extents' tables
     // shrink and the relocation lists grow with the extent (a slot of the
     // smallest record per byte of the largest extent), and together with
@@ -825,8 +826,10 @@ fn the_random_traces_load_and_replay_on_the_host() {
 }
 
 /// Random traces through the device and the policy model, step for step,
-/// with a pinned hot set when `pin`, rebalancing when `rebalance`. The steps
-/// run, or `None` on a skip.
+/// with a pinned hot set when `pin`, rebalancing when `rebalance`; the host
+/// mirror's LRU slots per class and extents moved after every step, which
+/// the device writes at a transfer and at no other step (ADR 0107). The
+/// steps run, or `None` on a skip.
 fn replay_random_traces(pin: bool, rebalance: bool) -> Option<usize> {
     let mut dev = match CudaDevice::create(0) {
         Ok(d) => d,
@@ -865,6 +868,13 @@ fn replay_random_traces(pin: bool, rebalance: bool) -> Option<usize> {
         }
         assert_eq!(gpu.warm_start(&warm).expect("warm start"), model.warm_start(&warm), "seed {seed}");
         assert_eq!(gpu.slots_in_use().expect("occupancy"), model.occupancy(), "seed {seed}: warm occupancy");
+        // The host mirror, its split overwritten with a mark the device never
+        // writes: only a transfer writes the split and the count (ADR 0107).
+        let mirror = Arc::new(ResidencyMirror::new());
+        gpu.mirror(Arc::clone(&mirror)).expect("mirror");
+        assert_eq!((mirror.slots_capacity(), mirror.transfers()), (model.capacity(), 0), "seed {seed}: the mirror at load");
+        let mark: [u32; KClass::COUNT] = std::array::from_fn(|c| 0xdead_0000 + c as u32);
+        mirror.store_capacity(&mark, 0);
 
         for s in random_steps(&mut rng) {
             let (layer, rows) = (s.layer, s.rows);
@@ -912,6 +922,8 @@ fn replay_random_traces(pin: bool, rebalance: bool) -> Option<usize> {
             let (capacity, moved) = gpu.capacity().expect("capacity");
             assert_eq!(capacity, model.capacity(), "{at}: LRU slots per class");
             assert_eq!(moved, model.transfers(), "{at}: extents moved");
+            let mirrored = if moved == 0 { (mark, 0) } else { (capacity, moved) };
+            assert_eq!((mirror.slots_capacity(), mirror.transfers()), mirrored, "{at}: the mirror's split and transfers");
             steps_run += 1;
         }
         assert_counters_equal(&gpu, &model, &format!("seed {seed}"));

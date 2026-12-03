@@ -315,10 +315,12 @@ struct ignis_residency_mirror {
 
 /* Mirrors into `host`, which the caller owns and keeps past ignis_residency_free: the call
  * page-locks and maps it (free unregisters it) and fills it with what residency holds now, the
- * warm start included; from then on the last layer of every step that runs writes the totals, the
- * slots in use and the LRU slots per class there, and every demand copy its phase's stall, each
- * 8-byte counter whole, so every counter a reader sees only grows. A refused step writes nothing.
- * Only before the first step: a captured graph keeps the step's arguments. */
+ * warm start included; from then on the last layer of every step that runs writes the totals and
+ * the slots in use there, and every demand copy its phase's stall, each 8-byte counter whole, so
+ * every counter a reader sees only grows. A refused step writes nothing. The LRU slots per class
+ * and the extents moved are written by a rebalance that moves an extent alone, the slots before
+ * the count, and by nothing else. Only before the first step: a captured graph keeps the step's
+ * arguments. */
 int32_t ignis_residency_set_mirror(struct ignis_residency *r, struct ignis_residency_mirror *host);
 
 /* The outcome of the last step of `layer` (needs `report` at creation; tests: a captured round

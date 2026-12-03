@@ -38,8 +38,9 @@ pub struct ResidencyCounters {
 /// The counts, the slots in use and the LRU slots per class as the device
 /// mirrors them into host memory (`struct ignis_residency_mirror`): a page
 /// of its own, page-locked and mapped by the residency it is handed to, which
-/// writes the totals there at the last layer of every step, and each demand
-/// copy its phase's stall. A reader on any thread reads it
+/// writes the totals there at the last layer of every step, each demand copy
+/// its phase's stall, and a rebalance that moves an extent, alone, the LRU
+/// slots per class and the extents moved. A reader on any thread reads it
 /// with no CUDA call and no wait; it outlives the residency, which only
 /// stops writing it, so a reader never holds device resources.
 pub struct ResidencyMirror {
