@@ -163,6 +163,12 @@ describe("deriveDashboard on a Flash-Next load", () => {
   second.experts!.prefetchIssued = 920;
   second.experts!.prefetchUsed = 735;
   second.experts!.slots.gate_up_k4.inUse = 260;
+  second.experts!.slots.gate_up_k4.capacity = 410;
+  second.experts!.lentBytes = 0;
+  second.experts!.lends = 33;
+  second.experts!.handBacks = 32;
+  second.experts!.transfers = 5;
+  second.experts!.handBackRelocatedBytes = 15_400_000_000;
   second.ngram = { rows: { hot: 190_760, file: 10_040 }, reads: 6008, readBytes: 24_608_768 };
   const points: Point[] = [
     { at: 0, snap: first, scrapeMs: 1 },
@@ -183,9 +189,27 @@ describe("deriveDashboard on a Flash-Next load", () => {
     expect(experts.stall.total).toBeCloseTo(58.95);
     expect(experts.stall.window).toBeCloseTo(0.1);
     const gateUpK4 = experts.classes.find((c) => c.cls === "gate_up_k4")!;
-    expect(gateUpK4.slots).toMatchObject({ used: 260, capacity: 400, share: 0.65 });
+    expect(gateUpK4.slots).toMatchObject({ used: 260, capacity: 410, share: 260 / 410 });
     expect(gateUpK4.hits).toEqual({ total: 800, window: 0 });
     expect(experts.classes.map((c) => c.cls)).toEqual(EXPERT_CLASSES);
+  });
+
+  it("reads the cache's levers: the lent gauge now, the window's gains in the counters (spec #781)", () => {
+    const experts = deriveDashboard(points, 60_000)!.experts!;
+    expect(experts.lentBytes).toBe(0);
+    expect(experts.lends).toEqual({ total: 33, window: 21 });
+    expect(experts.handBacks).toEqual({ total: 32, window: 21 });
+    expect(experts.transfers).toEqual({ total: 5, window: 2 });
+    expect(experts.handBackRelocatedBytes).toEqual({ total: 15_400_000_000, window: 400_000_000 });
+  });
+
+  it("has no figure for the levers on a server that does not export them", () => {
+    const bare = structuredClone(points.map((p) => p.snap));
+    for (const s of bare) Object.assign(s.experts!, { transfers: null, lentBytes: null, lends: null, handBacks: null, handBackEvictions: null, handBackRelocatedBytes: null });
+    const experts = deriveDashboard([{ at: 0, snap: bare[0], scrapeMs: 1 }, { at: 10_000, snap: bare[1], scrapeMs: 1 }], 60_000)!.experts!;
+    expect(experts.lentBytes).toBeNull();
+    expect(experts.lends.window).toBeNull();
+    expect(experts.transfers.window).toBeNull();
   });
 
   it("reads the n-gram rows by source and the file reads behind them", () => {

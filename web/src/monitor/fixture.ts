@@ -238,6 +238,24 @@ ignis_expert_cache_slots{class="down_k3",state="capacity"} 1200
 ignis_expert_cache_slots{class="down_k3",state="in_use"} 1200
 ignis_expert_cache_slots{class="down_k4",state="capacity"} 0
 ignis_expert_cache_slots{class="down_k4",state="in_use"} 0
+# HELP ignis_expert_cache_transfers_total Extents of the VRAM expert cache rebalancing moved from one K class's pool (the donor) to another's (the recipient), at most one a check; 0 while the cache keeps the split made at load.
+# TYPE ignis_expert_cache_transfers_total counter
+ignis_expert_cache_transfers_total 3
+# HELP ignis_expert_cache_lent_bytes Bytes of the VRAM expert cache's LRU slots lent from the prefill staging ring now, inside ignis_expert_cache_slots{state="capacity"}: 0 while a prefill or an image encode holds the ring.
+# TYPE ignis_expert_cache_lent_bytes gauge
+ignis_expert_cache_lent_bytes 1574649856
+# HELP ignis_expert_cache_lends_total Times the prefill staging ring was lent to the VRAM expert cache.
+# TYPE ignis_expert_cache_lends_total counter
+ignis_expert_cache_lends_total 12
+# HELP ignis_expert_cache_hand_backs_total Times the VRAM expert cache handed the lent staging ring back, before a prefill or an image encode.
+# TYPE ignis_expert_cache_hand_backs_total counter
+ignis_expert_cache_hand_backs_total 11
+# HELP ignis_expert_cache_hand_back_evictions_total Expert projections the hand-backs evicted: each K class's coldest beyond its own slots.
+# TYPE ignis_expert_cache_hand_back_evictions_total counter
+ignis_expert_cache_hand_back_evictions_total 20100
+# HELP ignis_expert_cache_hand_back_relocated_bytes_total Bytes of expert projections the hand-backs copied out of the staging ring into their classes' own slots, VRAM to VRAM.
+# TYPE ignis_expert_cache_hand_back_relocated_bytes_total counter
+ignis_expert_cache_hand_back_relocated_bytes_total 15000000000
 # HELP ignis_ngram_rows_total N-gram embedding rows staged for prefill spans and decode rounds, by source: the RAM hot-row cache or the artifact file.
 # TYPE ignis_ngram_rows_total counter
 ignis_ngram_rows_total{source="hot"} 190000
