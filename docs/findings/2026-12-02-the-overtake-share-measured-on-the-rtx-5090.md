@@ -3,7 +3,7 @@
 - Kind: experiment
 - Status: current
 - Observed: 2026-12-02
-- Last verified: 2026-12-02
+- Last verified: 2026-12-03
 - Scope: core scheduler, the overtake share (`model.overtake_share`); bench `ignis-bench overtake`
 - Topic: prefill
 - Related: https://github.com/gpillon/ignis/issues/767, https://github.com/gpillon/ignis/issues/777,
@@ -78,6 +78,26 @@ and the long prompt's times were measured all the same:
 | 25 | 34,449 → 1,569 (-95.4%) | 34,300 → 894 | 36,923 → 37,204 (+0.8%) | +0.1% |
 | 50 | 34,412 → 1,382 (-96.0%) | 34,255 → 708 | 36,896 → 37,288 (+1.1%) | +0.6% |
 
+**`rtx-16gb` again, 2026-12-03**, at main 798f3025 with the bench resending a
+`503 engine_full` after its `Retry-After`, as the API's contract asks of a
+client (the HTTP front end never queues; bench commit c24df87a). The runs are
+valid now, and the neighbours are measured; a time marked * holds the waits
+after refusals (`.scratch/767/bench-retry/`):
+
+| share | short conversation, full reply | neighbour 2 (short) | neighbour 1 (too big) | long prompt prefill | long prompt total |
+|---|---|---|---|---|---|
+| 25 | 35,409 → 1,432 (-96.0%) | 36,280* → 4,608* (-87.3%) | 36,443* → 36,103* (-0.9%) | 37,853 → 38,421 (+1.5%) | +1.6% |
+| 10 | 66,011* → 1,580 (-97.6%) | 35,985* → 4,395* (-87.8%) | 36,153* → 35,441* (-2.0%) | 38,030 → 37,782 (-0.7%) | +0.1% |
+
+At a share, neighbour 2 was refused twice (3.0 s waited) while the
+conversation held the second lane, then admitted, and it overtook; neighbour 1
+was refused 3 times (5.0 s). At share 0 both waited out the long prompt (31
+refusals, 31.0 s each), and in the share-10 invocation the conversation's
+second turn found both lanes taken and waited 30.0 s, the bench's longest
+single wait. A check on the default profile in the same session (share 25:
+conversation 10,891 → 1,261 ms, neighbour 2 10,424 → 535 ms, long prompt
+prefill +3.9%) had no refusal.
+
 No run raised the bench's flag (a long prompt slower than `1/(1-s) × 1/(1-d)`
 plus 10%, or a conversation that did not improve).
 
@@ -88,9 +108,10 @@ Observed:
 - Any share above 0 takes the short conversation from waiting out the long
   prompt (10.8 to 12.9 s on the default profile, 34.3 to 34.5 s under
   `rtx-16gb`) to about a second: -88.7 to -91.4% when the conversation came
-  3 s after the long prompt, -94.6 to -96.0% under `rtx-16gb`. Neighbour 2, short,
-  gains the same way (-92.7 to -95.0%); neighbour 1, too big to overtake,
-  is unchanged (-2.0 to +0.9%).
+  3 s after the long prompt, -94.6 to -97.6% under `rtx-16gb`. Neighbour 2, short,
+  gains the same way (-92.7 to -95.0%; under `rtx-16gb` 36 s to 4.4-4.6 s, 3 s
+  of it the waits for a lane); neighbour 1, too big to overtake, is unchanged
+  (-2.0 to +2.5%).
 - At 5 the gain holds only if the conversation comes late enough. Arriving 1 s
   into the long prompt, its second turn waited 2.4 s for the balance: 3,189 ms
   against 1,442 at 10 and 1,110 at 25.
@@ -127,9 +148,13 @@ prefill, the same quarter of the round the decode share already gives up.
 - A default above 0 is the visible change of spec #767: the conversation a
   developer types while an agent's long prompt prefills answers in about a
   second instead of after it.
-- The bench scene cannot play its neighbours on a profile with two lanes: under
-  `rtx-16gb` the server refuses them while the long prompt and the
-  conversation hold both lanes, so `rtx-16gb` runs are void by its rule.
+- On two lanes one short prompt that decodes overtakes at a time: an overtake
+  leaves the long prompt its lane, so the other short prompts are refused with
+  `503 engine_full` until the overtaker finishes, and a client that resends
+  after `Retry-After` then overtakes in turn. On one lane (`rtx-12gb`) a chat
+  turn cannot overtake at all, the long prompt keeping the only lane; a
+  decision, which needs no lane, still can. This is the rule read from the
+  scheduler, not measured.
 
 ## Limits and unknowns
 
@@ -140,14 +165,15 @@ prefill, the same quarter of the round the decode share already gives up.
   long prompt) was not measured; its numbers above are the rule's, not
   measurements.
 - `rtx-16gb` ran on the 5090: the profile's settings (chunk 1024, two lanes,
-  the 16 GB artifact), not a 16 GB card's compute or memory. Its neighbours
-  were not measured.
+  the 16 GB artifact), not a 16 GB card's compute or memory.
+- Under `rtx-16gb` the neighbours' times hold the client's waits after refusals,
+  in whole seconds (`Retry-After` is 1 to 60 s), so they are coarse.
 - The user's `config.yaml` was in force; it changes absolute times, and both
   runs of each pair ran under it.
 
 ## Follow-ups
 
 - #777: decided, 25.
-- The bench's scene on a two-lane profile: neighbours refused with 503 void every
-  `rtx-16gb` run; a scene with fewer concurrent requests there, or retries, would
-  measure them.
+- One lane (`rtx-12gb`): whether a long prompt may wait for a chat overtaker's
+  generation, within a bound, so that chats overtake there too, is the owner's
+  call; not measured.
