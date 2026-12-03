@@ -79,9 +79,13 @@ never waits for a file to commit. How the modules carry it out is in
   "retained state never delays or refuses an admission" holds of such a claim too, and a claim reports its reuse
   and its hit only with the chunk that lands it. A claim on a KV-disk checkpoint holds the claimant's whole bound
   and a resident slot from its restore's start until that chunk, and is such a bet too for an admission, the last
-  of them to go, or the first when only a slot is short: it gives them back, the restore abandoned or its sequence
-  released and the file kept, and the claimant reads the file again, or prefills, when its turn comes. The owner chose that over letting the claimant enter ahead of the
-  entry: rank order holds, at the cost of a second read. No claim goes for an entry of its own rank or below.
+  of them to go, or the first when a resident slot is short, which no other bet gives back: it gives them back, the
+  restore abandoned or its sequence released and the file kept, and the claimant reads the file again, or
+  prefills, when its turn comes. Rank order holds, at the cost of a second read, rather than the claimant entering
+  ahead of the entry. An overtake enters only where room is free (ADR 0018) and takes no claim: while the prefill
+  lane's holder prefills, the entry waits for that prefill either way, and a landed claimant may overtake
+  meanwhile; the entry then takes its room at the next fresh batch's admission, a claimant live by then moved as
+  any sequence below it. No claim goes for an entry of its own rank or below.
 - **Entries are taken in rank order**, each when its whole reservation fits, so a moved sequence comes back before
   any newcomer that ranks below it and a stream of short newcomers cannot keep it out.
 - **A move goes a window at a time** on the leaf's transfer stream (ADR 0024), and the model thread never waits on

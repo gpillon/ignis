@@ -114,6 +114,13 @@ impl AdmissionResources {
             && self.backend_pages <= capacity.backend_pages
             && self.resident_slots <= capacity.resident_slots
     }
+
+    /// The resident slots `self` (used) holds past `capacity`'s: how many
+    /// sequences have to leave the device before it fits there (GitHub
+    /// #789).
+    pub fn slots_over(&self, capacity: &Self) -> u32 {
+        self.resident_slots.saturating_sub(capacity.resident_slots)
+    }
 }
 
 /// Faithful free-function form (reference: `admission_resources_fit`).
@@ -649,6 +656,15 @@ mod tests {
             backfill_epoch: epoch,
             backfill_class: class,
         }
+    }
+
+    #[test]
+    fn slots_over_counts_the_resident_slots_past_capacity() {
+        // GitHub #789: what a need short of resident slots asks of the
+        // KV-disk claims, one sequence a slot.
+        let slots = |resident_slots| AdmissionResources { resident_slots, ..res(1, 8, 0) };
+        let capacity = slots(2);
+        assert_eq!([1, 2, 3, 4].map(|n| slots(n).slots_over(&capacity)), [0, 0, 1, 2]);
     }
 
     #[test]

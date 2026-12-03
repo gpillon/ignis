@@ -2356,89 +2356,67 @@ fn a_kv_disk_claimant_whose_state_landed_overtakes_beside_another_waiter() {
 
 // ── A KV-disk claim yields to an entry ranked above it (GitHub #789) ────────
 
-/// A request ranked above a KV-disk checkpoint claim, arriving after its
-/// restore started. Share 0.5: while the holder prefills.
-fn late_arrival_goes_idle(share: f64) -> bool {
-    let (mut sched, _compute) = on_disk(share, disk_of(8));
-    checkpoint_on_disk(&mut sched);
-    let _holder = sched.submit(input(tokens(200_000, 16), 2), RequestClass::Agent).unwrap();
-    sched.advance();
-    let waiter = sched.submit(next_turn_on_disk(), RequestClass::Agent).unwrap();
-    sched.advance();
-    if share > 0.0 {
-        assert!(sched.in_transfer(waiter));
-    }
-    let _above = sched.submit(input(tokens(300_000, 200), 2), RequestClass::Interactive).unwrap();
-    (0..10_000).any(|_| {
-        sched.advance();
-        sched.is_idle()
-    })
-}
-
-#[test]
-fn late_arrival_at_0_and_at_half() {
-    assert!(late_arrival_goes_idle(0.0));
-    assert!(late_arrival_goes_idle(0.5));
-}
-
-/// The normal path: share 0, the arrival during an ordinary restore after
-/// the holder finished.
-#[test]
-fn late_arrival_during_a_normal_restore() {
-    let (mut sched, _compute) = on_disk(0.0, disk_of(8));
-    checkpoint_on_disk(&mut sched);
-    let _holder = sched.submit(input(tokens(200_000, 16), 2), RequestClass::Agent).unwrap();
-    sched.advance();
-    let waiter = sched.submit(next_turn_on_disk(), RequestClass::Agent).unwrap();
-    for n in 0.. {
-        if sched.in_transfer(waiter) {
-            break;
-        }
-        assert!(n < 1000, "never restored");
-        sched.advance();
-    }
-    let _above = sched.submit(input(tokens(300_000, 200), 2), RequestClass::Interactive).unwrap();
-    assert!((0..10_000).any(|_| {
-        sched.advance();
-        sched.is_idle()
-    }));
-}
-
-/// A late arrival run to idle (GitHub #789): the scheduler, its mock, the
-/// first prefill call of the run, the claimant, the arrival ranked above it
-/// if one came, every event and the advances it took.
+/// A KV-disk claimant's run (GitHub #789): the scheduler, its mock, the first
+/// prefill call of the run, the claimant, an older request decoding beside it
+/// if one does, the arrival ranked above it if one came, every event and the
+/// advances it took.
 struct Run {
     sched: ConcreteScheduler,
     compute: Arc<MockCompute>,
     from: usize,
     waiter: RequestId,
+    older: Option<RequestId>,
     above: Option<RequestId>,
     events: Vec<SchedEvent>,
     advances: usize,
 }
 
 impl Run {
-    /// Advance to idle, at most 10,000 times.
+    /// Submit the arrival, `input` of `class`.
+    fn arrive(mut self, input: RequestInput, class: RequestClass) -> Self {
+        self.above = Some(self.sched.submit(input, class).unwrap());
+        self
+    }
+
+    /// One advance, its events kept: at most 10,000 in a run.
+    fn advance(&mut self) {
+        self.events.extend(self.sched.advance());
+        self.advances += 1;
+        assert!(self.advances < 10_000, "the scheduler never went idle");
+    }
+
+    /// Advance to idle.
     fn to_idle(mut self) -> Self {
         while !self.sched.is_idle() {
-            self.events.extend(self.sched.advance());
-            self.advances += 1;
-            assert!(self.advances < 10_000, "the scheduler never went idle");
+            self.advance();
         }
         self
     }
 
-    /// The index of the first prefill call of the run that carried `request`.
-    fn first_call_of(&self, request: RequestId) -> usize {
+    /// The indices of the prefill calls of the run that carried `request`.
+    fn calls_of(&self, request: RequestId) -> Vec<usize> {
         calls_from(&self.compute, self.from)
             .iter()
-            .position(|call| call.iter().any(|job| job.0 == request))
-            .unwrap_or_else(|| panic!("request {request} never prefilled"))
+            .enumerate()
+            .filter(|(_, call)| call.iter().any(|job| job.0 == request))
+            .map(|(n, _)| n)
+            .collect()
+    }
+
+    /// The index of the first prefill call of the run that carried `request`.
+    fn first_call_of(&self, request: RequestId) -> usize {
+        *self.calls_of(request).first().unwrap_or_else(|| panic!("request {request} never prefilled"))
     }
 
     /// The restores of the claimant's checkpoint the disk ran.
     fn checkpoint_restores(&self) -> usize {
         self.compute.disk_restores().iter().filter(|blob| matches!(blob, DiskBlob::Checkpoint(_))).count()
+    }
+
+    /// How often the mock was told to release `request`: once when it ends,
+    /// and once for each claim it gave back after its restore had started.
+    fn releases_of(&self, request: RequestId) -> usize {
+        self.compute.released_requests().iter().filter(|&&r| r == request).count()
     }
 
     /// The claimant's state is back where it came from, and nothing is held
@@ -2466,29 +2444,80 @@ impl Run {
     }
 }
 
-/// The repro's late arrival at `share`, run to idle: an Agent's next turn
-/// on the disk whose restore holds its 73 pages of the 81, and, when
-/// `arrival` names a class, a prompt of that class and 13 pages submitted
-/// once that restore is under way. At 0.5 the restore runs beside the
-/// holder's prefill, which ends before it lands; at 0 it starts once the
-/// holder finished.
-fn late_arrival(share: f64, arrival: Option<RequestClass>) -> Run {
+/// The hits on retained state from the disk in `events`.
+fn disk_hits(events: &[SchedEvent]) -> usize {
+    events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                SchedEvent::RetainedState { operation: RetainedStateOperation::Hit, source: ReuseSource::Disk, .. }
+            )
+        })
+        .count()
+}
+
+/// A KV-disk claimant at `share`, up to the start of its restore (GitHub
+/// #789): an Agent prompt of `holder` tokens takes the prefill lane, then the
+/// Agent's next turn on the disk comes, whose restore holds its 73 pages of
+/// the 81. At 0.5 the restore starts beside the holder's prefill, at its next
+/// chunk boundary; at 0 once that prefill ended. `older`, if any, is
+/// submitted first, as Interactive, and decodes throughout: nothing after it
+/// may take its pages. Returns the run and the holder.
+fn restoring(share: f64, holder: u32, older: Option<RequestInput>) -> (Run, RequestId) {
     let (mut sched, compute) = on_disk(share, disk_of(8));
     checkpoint_on_disk(&mut sched);
+    let older = older.map(|older| {
+        let older = sched.submit(older, RequestClass::Interactive).unwrap();
+        while sched.request_state(older) != Some(RequestState::Running) {
+            sched.advance();
+        }
+        older
+    });
     let from = compute.prefill_calls().len();
-    sched.submit(input(tokens(200_000, 16), 2), RequestClass::Agent).unwrap();
-    let mut events = sched.advance();
+    let holder = sched.submit(input(tokens(200_000, holder), 2), RequestClass::Agent).unwrap();
+    let events = sched.advance();
     let waiter = sched.submit(next_turn_on_disk(), RequestClass::Agent).unwrap();
-    while !sched.in_transfer(waiter) {
-        events.extend(sched.advance());
-        assert!(events.len() < 100_000, "its restore never started");
+    let mut run = Run { sched, compute, from, waiter, older, above: None, events, advances: 0 };
+    while !run.sched.in_transfer(waiter) {
+        run.advance();
     }
-    let above = arrival.map(|class| sched.submit(input(tokens(300_000, 200), 2), class).unwrap());
-    Run { sched, compute, from, waiter, above, events, advances: 0 }.to_idle()
+    (run, holder)
+}
+
+/// The issue's late arrival at `share`, run to idle: [`restoring`] behind a
+/// 16-token holder, whose prefill at 0.5 ends before the restore lands, and,
+/// when `arrival` names a class, a prompt of that class and 13 pages
+/// submitted once the restore is under way.
+fn late_arrival(share: f64, arrival: Option<RequestClass>) -> Run {
+    let (run, _) = restoring(share, 16, None);
+    match arrival {
+        Some(class) => run.arrive(input(tokens(300_000, 200), 2), class),
+        None => run,
+    }
+    .to_idle()
+}
+
+/// [`restoring`] at share 0 behind a 16-token holder, then a later Agent
+/// prompt of 64 tokens and `max` to generate takes the prefill lane, and the
+/// restore lands while it prefills: the claimant waits on the device, before
+/// its first chunk.
+fn landed(max: u32) -> Run {
+    let (mut run, _) = restoring(0.0, 16, None);
+    let lane = run.sched.submit(input(tokens(400_000, 64), max), RequestClass::Agent).unwrap();
+    while run.sched.in_transfer(run.waiter) {
+        run.advance();
+    }
+    assert!(run.sched.prefill_progress(lane).is_some_and(|p| 0 < p && p < 64), "it landed while the later prompt prefills");
+    run
 }
 
 #[test]
 fn a_kv_disk_claim_whose_restore_is_under_way_yields_to_an_entry_ranked_above_it() {
+    // The issue's two repros: at 0, an Interactive prompt arriving during an
+    // ordinary restore once the holder finished; at 0.5, one arriving while
+    // the restore runs beside the holder's prefill. Before, neither request
+    // entered and the scheduler never went idle.
     for share in [0.0, 0.5] {
         let quiet = late_arrival(share, None);
         let run = late_arrival(share, Some(RequestClass::Interactive));
@@ -2513,48 +2542,24 @@ fn a_kv_disk_claim_whose_restore_is_under_way_yields_to_an_entry_ranked_above_it
 
 #[test]
 fn a_kv_disk_claim_whose_state_landed_yields_to_an_entry_ranked_above_it() {
-    // At share 0 the claimant's restore starts once the holder finished; a
-    // longer Agent prompt submitted then takes the prefill lane, and the
-    // restore lands while it prefills: the claimant waits on the device for
-    // it, and an Interactive prompt arrives before its first chunk.
-    let (mut sched, compute) = on_disk(0.0, disk_of(8));
-    checkpoint_on_disk(&mut sched);
-    let from = compute.prefill_calls().len();
-    sched.submit(input(tokens(200_000, 16), 2), RequestClass::Agent).unwrap();
-    let mut events = sched.advance();
-    let waiter = sched.submit(next_turn_on_disk(), RequestClass::Agent).unwrap();
-    while !sched.in_transfer(waiter) {
-        events.extend(sched.advance());
-    }
-    let lane = sched.submit(input(tokens(400_000, 64), 2), RequestClass::Agent).unwrap();
-    while sched.in_transfer(waiter) {
-        events.extend(sched.advance());
-    }
-    assert!(sched.prefill_progress(lane).is_some_and(|p| 0 < p && p < 64), "it landed while the later prompt prefills");
-    assert_eq!(compute.disk_restores().len(), 1);
-    let released = compute.released_requests().len();
-    let above = sched.submit(input(tokens(300_000, 200), 2), RequestClass::Interactive).unwrap();
-    let run = Run { sched, compute, from, waiter, above: Some(above), events, advances: 0 }.to_idle();
+    // An Interactive prompt arrives once the claimant's state landed, before
+    // its first chunk.
+    let quiet = landed(2).to_idle();
+    let run = landed(2).arrive(input(tokens(300_000, 200), 2), RequestClass::Interactive).to_idle();
+    let (above, waiter) = (run.above.unwrap(), run.waiter);
+    assert_eq!([quiet.checkpoint_restores(), quiet.releases_of(quiet.waiter), disk_hits(&quiet.events)], [1, 1, 1]);
 
     assert!(run.first_call_of(above) < run.first_call_of(waiter), "the arrival's first chunk runs first");
-    assert!(run.compute.released_requests()[released..].contains(&waiter), "the sequence its restore built left the device");
+    assert_eq!(run.releases_of(waiter), 2, "the sequence its restore built left the device before it ended");
     assert_eq!(run.checkpoint_restores(), 2, "it read its checkpoint again, once");
     assert_eq!(claims_of(&run.compute, waiter), vec![(1150, None)]);
     assert_eq!(reused(&run.events, waiter), vec![(ReuseSource::Disk, 1150)], "its reuse counted once");
-    let hits = run
-        .events
-        .iter()
-        .filter(|e| {
-            matches!(
-                e,
-                SchedEvent::RetainedState { operation: RetainedStateOperation::Hit, source: ReuseSource::Disk, .. }
-            )
-        })
-        .count();
-    assert_eq!(hits, 1, "and its hit");
+    assert_eq!(disk_hits(&run.events), 1, "and its hit");
+    assert_eq!(emitted(&run.events, waiter), emitted(&quiet.events, quiet.waiter), "the same tokens");
     assert_eq!(emitted(&run.events, waiter).len(), 2);
     assert_eq!(run.sched.request_state(above), Some(RequestState::Done));
     run.assert_at_rest();
+    quiet.assert_at_rest();
 }
 
 #[test]
@@ -2571,70 +2576,63 @@ fn a_kv_disk_claim_never_yields_to_an_arrival_of_its_rank_or_below() {
 }
 
 #[test]
-fn a_kv_disk_claim_whose_room_would_not_make_the_need_keeps_it_and_enters_first() {
-    // An older Interactive request decodes on 4 pages, which nothing below
-    // it may take; the holder prefills on 3 and the claimant restores its 73
-    // beside them. The arrival needs 78: its 1 free page, the claimant's 73
-    // and the holder's 3 make 77. So the claimant keeps its room, lands, and
-    // overtakes the holder; the arrival enters once the older request ends.
-    let (mut sched, compute) = on_disk(0.5, FakeDisk::with_room(1 << 30));
-    checkpoint_on_disk(&mut sched);
-    let older = sched.submit(input(tokens(100_000, 4), 60), RequestClass::Interactive).unwrap();
-    while sched.request_state(older) != Some(RequestState::Running) {
-        sched.advance();
-    }
-    let from = compute.prefill_calls().len();
-    let holder = sched.submit(input(tokens(200_000, 40), 2), RequestClass::Agent).unwrap();
-    let mut events = sched.advance();
-    let waiter = sched.submit(next_turn_on_disk(), RequestClass::Agent).unwrap();
-    events.extend(sched.advance());
-    assert!(sched.in_transfer(waiter), "its restore runs beside the holder");
-    assert_eq!(sched.kv_used_pages(), 80);
-    let above = sched.submit(input(tokens(300_000, 200), 1048), RequestClass::Interactive).unwrap();
-    let run = Run { sched, compute, from, waiter, above: Some(above), events, advances: 0 }.to_idle();
+fn a_kv_disk_claim_keeps_its_room_until_it_and_the_rest_make_the_whole_need() {
+    // An older Interactive request decodes on 4 pages, which nothing after it
+    // may take, and the claimant's restore holds 73. The arrival needs 78 of
+    // the 81, and all the rest makes 77: so the gate of every fresh batch,
+    // where an admission makes room (at 0.5 too, once the holder's prefill
+    // ended), refuses it, and the claimant keeps its room, landing and
+    // waiting behind the arrival, until the older request ends. Then its room
+    // makes the need, and it gives it up.
+    for share in [0.0, 0.5] {
+        let (run, _) = restoring(share, 16, Some(input(tokens(100_000, 4), 60)));
+        let older = run.older.unwrap();
+        // The older request's 4, the claimant's 73 and, at 0.5, the holder's
+        // 2 while it prefills: nothing else, so 81 less the older's 4 is one
+        // short of the arrival's 78.
+        let holder = if share > 0.0 { 2 } else { 0 };
+        assert_eq!(run.sched.kv_used_pages(), 4 + 73 + holder, "at {share}");
+        let mut run = run.arrive(input(tokens(300_000, 200), 1048), RequestClass::Interactive);
+        let above = run.above.unwrap();
+        while run.sched.request_state(older) != Some(RequestState::Done) {
+            assert!(run.sched.kv_used_pages() >= 4 + 73, "at {share}: the claimant holds its room while the older request decodes");
+            assert!(run.calls_of(above).is_empty(), "at {share}: the arrival waits");
+            run.advance();
+        }
+        assert!(!run.sched.in_transfer(run.waiter), "at {share}: its state landed meanwhile");
+        assert_eq!(run.checkpoint_restores(), 1);
+        let run = run.to_idle();
 
-    assert!(run.first_call_of(waiter) < run.first_call_of(above), "the claimant entered first");
-    assert!(queue_of(&run.events, waiter).overtook, "overtaking the holder");
-    assert_eq!(pattern(&run.compute, holder, run.from)[..3].to_string(), "HHO");
-    assert_eq!(run.checkpoint_restores(), 1, "its restore ran once, untouched");
-    assert_eq!(reused(&run.events, waiter), vec![(ReuseSource::Disk, 1150)]);
-    assert!(!anything_moved(&run.events), "nothing moved for the arrival");
-    assert_eq!(run.sched.request_state(above), Some(RequestState::Done));
-    run.assert_at_rest();
+        assert!(run.first_call_of(above) < run.first_call_of(run.waiter), "at {share}: then the arrival entered first");
+        assert_eq!(run.checkpoint_restores(), 2, "at {share}: and the claimant read its checkpoint again");
+        assert_eq!(reused(&run.events, run.waiter), vec![(ReuseSource::Disk, 1150)]);
+        assert!(!anything_moved(&run.events), "at {share}: nothing moved for the arrival");
+        run.assert_at_rest();
+    }
 }
 
 #[test]
-fn a_kv_disk_claim_gives_its_room_up_only_once_that_makes_the_whole_need() {
-    // At share 0. An older Interactive request decodes on 4 pages, which
-    // nothing below it may take, while the claimant's restore holds 73. The
-    // arrival needs 78, the claimant's 73 and the 4 free pages make 77: the
-    // claimant keeps its room, landing and waiting behind the arrival, until
-    // the older request ends; then they make the room, and it gives it up.
-    let (mut sched, compute) = on_disk(0.0, disk_of(8));
-    checkpoint_on_disk(&mut sched);
-    let older = sched.submit(input(tokens(100_000, 4), 60), RequestClass::Interactive).unwrap();
-    let mut events = Vec::new();
-    while sched.request_state(older) != Some(RequestState::Running) {
-        events.extend(sched.advance());
-    }
-    let from = compute.prefill_calls().len();
-    let waiter = sched.submit(next_turn_on_disk(), RequestClass::Agent).unwrap();
-    while !sched.in_transfer(waiter) {
-        events.extend(sched.advance());
-    }
-    let above = sched.submit(input(tokens(300_000, 200), 1048), RequestClass::Interactive).unwrap();
-    while sched.request_state(older) != Some(RequestState::Done) {
-        assert_eq!(sched.resident_slots_in_use(), 2, "the claimant holds its room while the older request decodes");
-        assert_eq!(compute.disk_restores().len(), 1);
-        events.extend(sched.advance());
-    }
-    assert!(!sched.in_transfer(waiter), "its state landed meanwhile");
-    let run = Run { sched, compute, from, waiter, above: Some(above), events, advances: 0 }.to_idle();
+fn a_landed_kv_disk_claimant_overtakes_a_holder_that_outlasts_its_restore_and_the_arrival_enters_after_it() {
+    // At 0.5 the claimant's restore runs beside a holder of 64 tokens and
+    // lands before its prefill ends. An Interactive prompt of 13 pages
+    // arrives during the restore, too large for the 3 pages beside the two.
+    // The claimant's 73 would make its room, but while the holder prefills
+    // an entry can only overtake, which makes no room: so the arrival waits
+    // for the holder's prefill either way, and the claimant, once landed,
+    // overtakes the holder meanwhile. The arrival enters at the first fresh
+    // batch after the holder's last chunk.
+    let (run, holder) = restoring(0.5, 64, None);
+    assert_eq!(run.sched.kv_used_pages(), 5 + 73, "the holder's pages and the claimant's");
+    let run = run.arrive(input(tokens(300_000, 200), 2), RequestClass::Interactive).to_idle();
+    let (above, waiter) = (run.above.unwrap(), run.waiter);
 
-    assert!(run.first_call_of(above) < run.first_call_of(waiter), "then the arrival entered first");
-    assert_eq!(run.checkpoint_restores(), 2, "and the claimant read its checkpoint again");
+    let holder_last = *run.calls_of(holder).last().unwrap();
+    assert!(queue_of(&run.events, waiter).overtook, "the claimant overtook the holder");
+    assert!(run.first_call_of(waiter) < holder_last);
+    assert_eq!(run.first_call_of(above), holder_last + 1, "the arrival entered at the first fresh batch after the holder");
+    assert_eq!(run.checkpoint_restores(), 1, "the claim never gave its room up");
     assert_eq!(reused(&run.events, waiter), vec![(ReuseSource::Disk, 1150)]);
-    assert!(!anything_moved(&run.events), "nothing moved for the arrival");
+    assert_eq!(run.sched.request_state(above), Some(RequestState::Done));
     run.assert_at_rest();
 }
 
@@ -2646,22 +2644,8 @@ fn a_kv_disk_claim_that_yielded_does_not_enter_in_the_pass_that_took_its_room() 
     // with the 70 after it, the claimant could make its own by moving the
     // later prompt, ranked below it, and enter cold in the same call. It
     // waits for its turn instead, and reads its checkpoint again.
-    let (mut sched, compute) = on_disk(0.0, disk_of(8));
-    checkpoint_on_disk(&mut sched);
-    let from = compute.prefill_calls().len();
-    sched.submit(input(tokens(200_000, 16), 2), RequestClass::Agent).unwrap();
-    let mut events = sched.advance();
-    let waiter = sched.submit(next_turn_on_disk(), RequestClass::Agent).unwrap();
-    while !sched.in_transfer(waiter) {
-        events.extend(sched.advance());
-    }
-    let lane = sched.submit(input(tokens(400_000, 64), 40), RequestClass::Agent).unwrap();
-    while sched.in_transfer(waiter) {
-        events.extend(sched.advance());
-    }
-    assert!(sched.prefill_progress(lane).is_some_and(|p| p < 64), "it landed while the later prompt prefills");
-    let above = sched.submit(input(tokens(300_000, 3), 61), RequestClass::Interactive).unwrap();
-    let run = Run { sched, compute, from, waiter, above: Some(above), events, advances: 0 }.to_idle();
+    let run = landed(40).arrive(input(tokens(300_000, 3), 61), RequestClass::Interactive).to_idle();
+    let (above, waiter) = (run.above.unwrap(), run.waiter);
 
     let entry = run.first_call_of(above);
     assert_eq!(calls_from(&run.compute, run.from)[entry], vec![(above, 0, 3)], "the arrival's call carries it alone");
@@ -2672,13 +2656,14 @@ fn a_kv_disk_claim_that_yielded_does_not_enter_in_the_pass_that_took_its_room() 
 }
 
 #[test]
-fn an_entry_short_only_of_a_resident_slot_takes_a_kv_disk_claim_before_a_device_claim() {
+fn an_entry_short_only_of_a_resident_slot_takes_a_kv_disk_claim_before_retained_state_or_a_device_claim() {
     // Two resident slots, at share 0: an older Interactive request decodes
     // in one, and the claimant's restore holds the other. A later Agent turn
     // waits for a slot with its claim on the device checkpoint a finished
-    // turn left. The arrival's page fits; only a slot is short, which a
-    // device claim does not hold, so the KV-disk claim goes and the device
-    // claim stays.
+    // turn left, and another finished turn's checkpoint is retained beside
+    // it, claimed by nobody. The arrival's page fits; only a slot is short,
+    // which neither retained state nor a device claim holds, so the KV-disk
+    // claim goes and both stay.
     let config = SchedulerConfig {
         overtake_share: 0.0,
         kv_disk_capacity_bytes: 8 * disk_file_bytes(1),
@@ -2688,14 +2673,21 @@ fn an_entry_short_only_of_a_resident_slot_takes_a_kv_disk_claim_before_a_device_
     };
     let (mut sched, compute) = quick(config, MockCompute::new().with_disk(disk_of(8)));
     checkpoint_on_disk(&mut sched);
-    let older = sched.submit(input(tokens(100_000, 4), 60), RequestClass::Interactive).unwrap();
+    let older = sched.submit(input(tokens(100_000, 4), 44), RequestClass::Interactive).unwrap();
     while sched.request_state(older) != Some(RequestState::Running) {
         sched.advance();
     }
-    let finished = sched.submit(turn(tokens(400_000, 40), 32), RequestClass::Agent).unwrap();
-    while sched.request_state(finished) != Some(RequestState::Done) {
-        sched.advance();
+    for finished in [turn(tokens(400_000, 40), 32), turn(tokens(500_000, 24), 20)] {
+        let finished = sched.submit(finished, RequestClass::Agent).unwrap();
+        while sched.request_state(finished) != Some(RequestState::Done) {
+            sched.advance();
+        }
     }
+    let device_checkpoints = |sched: &ConcreteScheduler| {
+        let entries = sched.checkpoint_pool().entries();
+        entries.iter().filter(|e| e.tier == ReuseSource::Device).map(|e| e.tokens).collect::<Vec<_>>()
+    };
+    assert_eq!(device_checkpoints(&sched), vec![32, 20]);
     let from = compute.prefill_calls().len();
     let waiter = sched.submit(next_turn_on_disk(), RequestClass::Agent).unwrap();
     let mut events = Vec::new();
@@ -2705,15 +2697,16 @@ fn an_entry_short_only_of_a_resident_slot_takes_a_kv_disk_claim_before_a_device_
     let device = sched.submit(input([tokens(400_000, 32), tokens(60_000, 3)].concat(), 2), RequestClass::Agent).unwrap();
     events.extend(sched.advance());
     assert_eq!(sched.resident_slots_in_use(), 2, "every resident slot is taken");
-    assert!(sched.kv_used_pages() < 81, "a page is free");
+    assert_eq!(sched.kv_used_pages(), 80, "a page is free");
     let above = sched.submit(input(tokens(300_000, 3), 2), RequestClass::Interactive).unwrap();
     let mut arrival = Vec::new();
     while calls_from(&compute, from).iter().all(|call| call.iter().all(|job| job.0 != above)) {
         arrival.extend(sched.advance());
     }
     assert!(!anything_given_up(&arrival), "nothing on the device went for the slot: {arrival:?}");
+    assert_eq!(device_checkpoints(&sched), vec![32, 20], "both checkpoints stayed");
     events.extend(arrival);
-    let run = Run { sched, compute, from, waiter, above: Some(above), events, advances: 0 }.to_idle();
+    let run = Run { sched, compute, from, waiter, older: Some(older), above: Some(above), events, advances: 0 }.to_idle();
 
     assert!(run.first_call_of(above) < run.first_call_of(waiter), "the arrival entered first");
     assert_eq!(reused(&run.events, device), vec![(ReuseSource::Device, 32)], "the device claim held");

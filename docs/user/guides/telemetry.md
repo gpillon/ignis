@@ -40,6 +40,16 @@ Everything goes through one structured log on stdout, in the format
   an `admitted` line carries the three on its `cancelled` line; one cancelled
   before any prefill call of it started has no `prefill_wait_ms`, its passes
   all the same.
+- A request that resumed from
+  [retained state](../concepts/kv-cache-and-prompt-reuse.md) says so on its
+  `done` line: `reuse_source` (`device`, `kv_ram` or `disk`),
+  `reused_prompt_tokens`, `reuse_kind` (`checkpoint` or `prefix`) and, for a
+  checkpoint, `restore_ms`, what bringing it back cost; a request that reused
+  nothing carries none of them. From 0.11.3 a checkpoint read back from
+  KV-disk is counted, there and as a `tier="disk"` hit and restore in the
+  [metrics](../reference/metrics.md), once the request's first chunk runs on
+  it: a read given up for a request ranked above it, or one whose request ends
+  before that chunk, counts nothing (0.11.2 counted it when the read landed).
 - From 0.11.3 each overtake is one INFO event, `ignis.scheduler.overtake`:
   `holder_request_id` (the prompt it passed), `members` (the request ids that
   prefilled in it, comma-separated), `member_count`, `call_ms` (the wall time

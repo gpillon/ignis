@@ -44,10 +44,13 @@
 //!   device is under way and its whole reservation fits beside the room held
 //!   for the entries ranked above it. It holds that room while restoring,
 //!   and once its state landed it overtakes under the same rules, or enters
-//!   as any request when the holder finished first; an entry ranked above it
-//!   that cannot enter without that room takes it back meanwhile, as it takes
-//!   a waiting claim's (GitHub #789, ADR 0045). The share counts its
-//!   overtaking call, not the restore: that ran beside the holder's chunks.
+//!   as any request when the holder finished first. An entry ranked above it
+//!   that cannot enter without that room takes it back at a fresh batch's
+//!   gate, as it takes a waiting claim's (GitHub #789, ADR 0045): while the
+//!   holder prefills, the entry waits for that prefill, since an overtake
+//!   makes no room, and the claimant, once landed, may overtake first. The
+//!   share counts its overtaking call, not the restore: that ran beside the
+//!   holder's chunks.
 
 use std::cmp::Ordering;
 use std::time::{Duration, Instant};

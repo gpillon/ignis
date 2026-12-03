@@ -226,8 +226,8 @@ impl ConcreteScheduler {
         // (already-`Prefilling`) request re-materializing after an
         // earlier chunk's failure unmaterialized it.
         let mut admitted = Vec::with_capacity(chosen.len());
-        let claimed: Vec<bool> = chosen.iter().map(|&i| self.requests[i].holds_claim()).collect();
-        for (i, claimed) in chosen.into_iter().zip(claimed) {
+        let held_claim_before: Vec<bool> = chosen.iter().map(|&i| self.requests[i].holds_claim()).collect();
+        for (i, held_claim) in chosen.into_iter().zip(held_claim_before) {
             // Spec vram-budget/03: a checkpoint claimant whose state
             // came back from the disk is charged already, its
             // sequence built; this is its first chunk.
@@ -239,7 +239,7 @@ impl ConcreteScheduler {
             // a member ranked above it in this pass waits, with everything
             // after it: its cut was made for the claim, and it looks again
             // when it next comes up.
-            if claimed && !self.requests[i].holds_claim() {
+            if held_claim && !self.requests[i].holds_claim() {
                 break;
             }
             // ADR 0045: entries are taken in rank order. A moved
@@ -272,7 +272,13 @@ impl ConcreteScheduler {
                 if !self.room_can_be_made(i, &needed) {
                     break;
                 }
-                self.reclaim_retained(i, events);
+                // GitHub #789: where the bets alone make the room,
+                // `make_room` gives them up in ADR 0045's order, a KV-disk
+                // claim first for a resident slot short, which retained
+                // state never gives back.
+                if !self.bets_make_room(Self::rank_of(&self.requests[i]), &needed) {
+                    self.reclaim_retained(i, events);
+                }
                 if !self.fits_for_materialization(&self.requests[i])
                     && !self.make_room(i, &needed, events)
                 {

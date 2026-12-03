@@ -1335,15 +1335,7 @@ impl ConcreteScheduler {
     /// started; one whose restore holds room is
     /// [`Self::disk_claims_below`]'s, and one already on the device is live.
     fn waiting_claims_below(&self, rank: Rank) -> Vec<usize> {
-        let mut claims: Vec<usize> = self
-            .requests
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.waits_to_enter() && r.prefix_entry.is_some() && rank.outranks(&Self::rank_of(r)))
-            .map(|(i, _)| i)
-            .collect();
-        claims.sort_by(|&a, &b| Rank::entry_order(&Self::rank_of(&self.requests[b]), &Self::rank_of(&self.requests[a])));
-        claims
+        self.claimants_below(rank, |r| r.waits_to_enter() && r.prefix_entry.is_some())
     }
 
     /// The requests waiting for their admission whose claim on a KV-disk
@@ -1354,17 +1346,20 @@ impl ConcreteScheduler {
     /// restore started, and gives both back for a need ranked above it, after
     /// the claims of [`Self::waiting_claims_below`].
     fn disk_claims_below(&self, rank: Rank) -> Vec<usize> {
+        self.claimants_below(rank, |r| {
+            r.state == RequestState::Admitted && r.resident && !r.cancelled && r.reuse_source == Some(ReuseSource::Disk)
+        })
+    }
+
+    /// The requests ranked below `rank` whose claim `holds` picks,
+    /// lowest-ranked first: the order their claims go in for a need ranked
+    /// `rank` (GitHub #445, #789).
+    fn claimants_below(&self, rank: Rank, holds: impl Fn(&Request) -> bool) -> Vec<usize> {
         let mut claims: Vec<usize> = self
             .requests
             .iter()
             .enumerate()
-            .filter(|(_, r)| {
-                r.state == RequestState::Admitted
-                    && r.resident
-                    && !r.cancelled
-                    && r.reuse_source == Some(ReuseSource::Disk)
-                    && rank.outranks(&Self::rank_of(r))
-            })
+            .filter(|(_, r)| holds(r) && rank.outranks(&Self::rank_of(r)))
             .map(|(i, _)| i)
             .collect();
         claims.sort_by(|&a, &b| Rank::entry_order(&Self::rank_of(&self.requests[b]), &Self::rank_of(&self.requests[a])));
@@ -2259,9 +2254,10 @@ impl ConcreteScheduler {
     /// has given up all it can, the waiting claims below it go, lowest-ranked
     /// first: a bet its request has not cashed yet is still a bet. GitHub
     /// #789: then the claims whose restore from KV-disk holds room
-    /// ([`Self::disk_claims_below`]). The caller names the rank only once
-    /// [`Self::pages_given_up_for`] and [`Self::room_disk_claims_give_back`]
-    /// say they make the room, so a claim never goes for nothing.
+    /// ([`Self::disk_claims_below`]). The caller names the rank only once its
+    /// count says they make the room ([`Self::bets_make_room`]; a moved
+    /// sequence coming back counts no KV-disk claim), so a claim never goes
+    /// for nothing.
     fn reclaim_retained_until(
         &mut self,
         fits: impl Fn(&Self) -> bool,
@@ -3714,7 +3710,8 @@ impl ConcreteScheduler {
     /// retained state, once the two make the whole room. Nothing moves for
     /// room a bet holds. GitHub #789: so do, after them, the claims whose
     /// restore from KV-disk holds room, each its whole bound and a resident
-    /// slot.
+    /// slot, and before them for a resident slot short
+    /// ([`Self::yield_disk_claims_for_slots`]).
     fn make_room(&mut self, requester: usize, needed: &AdmissionResources, events: &mut Vec<SchedEvent>) -> bool {
         let need_fits = |s: &Self| s.charged().add(needed).fits(&s.capacity);
         let rank = Self::rank_of(&self.requests[requester]);
@@ -3722,20 +3719,8 @@ impl ConcreteScheduler {
             if need_fits(self) {
                 return true;
             }
-            let given_up = AdmissionResources {
-                kv_pages: self.pages_given_up_for(rank),
-                ..AdmissionResources::default()
-            }
-            .add(&self.room_disk_claims_give_back(rank));
-            if self
-                .charged()
-                .add(needed)
-                .sub(&given_up)
-                .is_none_or(|after| after.fits(&self.capacity))
-            {
-                self.yield_disk_claims_while(rank, |s| {
-                    s.charged().resident_slots + needed.resident_slots > s.capacity.resident_slots
-                });
+            if self.bets_make_room(rank, needed) {
+                self.yield_disk_claims_for_slots(rank, needed);
                 if self.reclaim_retained_until(need_fits, GiveUp::ClaimsBelow(rank), events) {
                     return true;
                 }
@@ -3761,6 +3746,20 @@ impl ConcreteScheduler {
             // state now, given up first as ever (ADR 0029).
             self.reclaim_retained_until(need_fits, GiveUp::RetainedState, events);
         }
+    }
+
+    /// Whether the bets make the room for `needed`, an admission ranked
+    /// `rank`, nothing moved (GitHub #445, #789, ADR 0045): retained state
+    /// and the claims waiting below `rank` together, the claims whose restore
+    /// from KV-disk holds room among them. Only then does a claim go, so it
+    /// never goes for nothing.
+    fn bets_make_room(&self, rank: Rank, needed: &AdmissionResources) -> bool {
+        let given_up = AdmissionResources {
+            kv_pages: self.pages_given_up_for(rank),
+            ..AdmissionResources::default()
+        }
+        .add(&self.room_disk_claims_give_back(rank));
+        self.charged().add(needed).sub(&given_up).is_none_or(|after| after.fits(&self.capacity))
     }
 
     /// Whether the room for `needed`, `requester`'s admission, can be made in
@@ -3799,14 +3798,14 @@ impl ConcreteScheduler {
                 .is_none_or(|after| after.fits(&self.capacity))
         };
         let rank = Self::rank_of(&self.requests[requester]);
-        let reserved = AdmissionResources {
+        let held = AdmissionResources {
             kv_pages: moved.iter().map(|r| r.resources.kv_pages).sum::<u32>(),
             resident_slots: moved.len() as u32,
             ..AdmissionResources::default()
         }
         .add(&self.room_disk_claims_give_back(rank));
-        covers(&reserved)
-            || covers(&reserved.add(&AdmissionResources {
+        covers(&held)
+            || covers(&held.add(&AdmissionResources {
                 kv_pages: self.pages_given_up_beside(rank, moved),
                 ..AdmissionResources::default()
             }))
@@ -4066,16 +4065,14 @@ impl ConcreteScheduler {
         self.reclaim_retained_until(fits, GiveUp::ClaimsBelow(rank), events)
     }
 
-    /// Yield the claims below `rank` whose restore from KV-disk holds room,
-    /// the lowest-ranked first, while `short_of_slots` holds (GitHub #789):
-    /// they alone of the bets give a resident slot back, so a need short of
-    /// one takes theirs before a device claim goes for pages it does not
-    /// need.
-    fn yield_disk_claims_while(&mut self, rank: Rank, short_of_slots: impl Fn(&Self) -> bool) {
-        while short_of_slots(self) {
-            let Some(&idx) = self.disk_claims_below(rank).first() else {
-                return;
-            };
+    /// Yield a claim below `rank` whose restore from KV-disk holds room for
+    /// each resident slot `needed` is short of, the lowest-ranked first
+    /// (GitHub #789): they alone of the bets give a slot back, so a need short
+    /// of one takes theirs before retained state or a device claim goes for
+    /// pages it does not need.
+    fn yield_disk_claims_for_slots(&mut self, rank: Rank, needed: &AdmissionResources) {
+        let short = self.charged().add(needed).slots_over(&self.capacity);
+        for idx in self.disk_claims_below(rank).into_iter().take(short as usize) {
             self.yield_disk_claim(idx);
         }
     }

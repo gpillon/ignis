@@ -70,7 +70,7 @@ The metrics listener (on by default, keyless, on loopback) serves these in the P
 | `ignis_retained_state_discards_total` | counter | Retained checkpoints and prefixes discarded from the tier. | always |
 | `ignis_retained_state_hits_total` | counter | Retained state a request resumed from, by residency tier. | always |
 | `ignis_retained_state_misses_total` | counter | Prefill runs whose first chunk landed with no retained checkpoint, or no retained prefix, matching in the tier (a re-queued request counts again). | always |
-| `ignis_retained_state_restores_total` | counter | Retained state restored from the tier. | always |
+| `ignis_retained_state_restores_total` | counter | Retained state restored from the tier: a prompt checkpoint when the first chunk that resumes from it runs (a read given up, or whose request ends before that chunk, counts none), a retained prefix when it is back on the device. | always |
 | `ignis_retained_state_spills_total` | counter | Retained checkpoints and prefixes spilled into the tier. | always |
 | `ignis_scheduler_requests` | gauge | Current requests by observable scheduler state. | always |
 | `ignis_speculative_accepted_tokens_total` | counter | Draft tokens committed. | after the first request that ran speculative verify rounds |
