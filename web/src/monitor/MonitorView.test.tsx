@@ -182,13 +182,23 @@ describe("MonitorView", () => {
     expect(html).toContain("The capacity moves with rebalancing and lending, and includes the slots lent now.");
     expect(html).toContain("The hand-backs copied 410 MiB on the card");
 
-    // A load that exports none of the series: the figures say no figure, the rest of the card stays.
+    // A server from before the levers exports none of the series: the figures say no figure and the note says nothing of
+    // them, the rest of the card stays as it was.
     const bareText = FLASH_NEXT_EXPOSITION.split("\n").filter((line) => !/ignis_expert_cache_(lent_bytes|lends|hand_back|transfers)/.test(line)).join("\n");
     const bare = renderToStaticMarkup(<MonitorView state={applyScrape(applyScrape(initialMonitor(), { kind: "ok", text: bareText }, now - 10_000, 3), { kind: "ok", text: bareText }, now, 4)} />);
     expect(bare).toContain("Lent now");
     expect(bare).not.toContain("1.47 GiB");
+    expect(bare).not.toContain("The capacity moves with rebalancing and lending");
     expect(bare).not.toContain("The hand-backs copied");
     expect(bare).toContain("Stall per token");
+    expect(bare).toContain("The slots counted are");
+
+    // A load whose levers move nothing (every expert in VRAM, or both off) exports the series at zero, as every
+    // Flash-Next load exports its expert series (ADR 0017): zeros, and the note's sentence stays.
+    const idleText = FLASH_NEXT_EXPOSITION.replace("ignis_expert_cache_lent_bytes 1574649856", "ignis_expert_cache_lent_bytes 0");
+    const idle = renderToStaticMarkup(<MonitorView state={applyScrape(applyScrape(initialMonitor(), { kind: "ok", text: idleText }, now - 10_000, 3), { kind: "ok", text: idleText }, now, 4)} />);
+    expect(idle).toContain("0 B");
+    expect(idle).toContain("The capacity moves with rebalancing and lending, and includes the slots lent now.");
 
     const dense = applyScrape(initialMonitor(), { kind: "ok", text: IGNIS_EXPOSITION }, now, 2);
     const html27b = renderToStaticMarkup(<MonitorView state={dense} />);

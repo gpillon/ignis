@@ -1136,7 +1136,7 @@ function ExpertsCard({ experts, chart, win }: { experts: Experts; chart: ChartFr
         Hits and misses count selected projections over both phases since start, the window's gain beside them. A slot in use stays in use: an eviction
         hands it to the next projection, so a full pool is the steady state, and the hit rate says whether it holds the right ones. The slots counted are
         the LRU's. A pinned hot set's slots are not among them: they never turn over, and the load's log names them (ADR 0055).
-        The capacity moves with rebalancing and lending, and includes the slots lent now.
+        {experts.lentBytes !== null && " The capacity moves with rebalancing and lending, and includes the slots lent now."}
         {experts.handBackRelocatedBytes.window !== null && ` The hand-backs copied ${formatBytes(experts.handBackRelocatedBytes.window)} on the card in the last ${win}.`}
       </p>
     </Card>

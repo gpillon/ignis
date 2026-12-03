@@ -176,11 +176,11 @@ export type ExpertResidency = {
   bytesMoved: Record<ExpertPhase, number | null>;
   /** Seconds the expert kernels waited on their demand copies (GitHub #306; null from a server that does not time them). */
   stall: Record<ExpertPhase, number | null>;
-  /** The LRU's slots per class: reserved at load, a pinned hot set's not among them (ADR 0055), and holding a projection now (null from a server without occupancy). */
+  /** The LRU's slots per class: the live split, lent slots included (spec #781), a pinned hot set's not among them (ADR 0055), and holding a projection now (null from a server without occupancy). */
   slots: Record<ExpertClass, { capacity: number | null; inUse: number | null }>;
-  /** Extents rebalancing moved between classes (spec #781; null from a server without it). */
+  /** Extents rebalancing moved between classes (spec #781; null from a server without it, 0 from a load that moves none). */
   transfers: number | null;
-  /** The lending levers (spec #781): bytes of LRU slots lent from the prefill staging ring now (a gauge), then the lends, the hand-backs, the projections they evicted and the bytes they copied VRAM to VRAM. Null from a load that does not lend, or a server without them. */
+  /** The lending levers (spec #781): bytes of LRU slots lent from the prefill staging ring now (a gauge), then the lends, the hand-backs, the projections they evicted and the bytes they copied VRAM to VRAM. Null from a server without them; 0 from a load that lends nothing, as every Flash-Next load exports them (ADR 0017). */
   lentBytes: number | null;
   lends: number | null;
   handBacks: number | null;
