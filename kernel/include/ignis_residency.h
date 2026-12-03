@@ -38,7 +38,8 @@
  * `ignis_residency_join` (a step joins its predecessor's fork itself), no copy into the ring is
  * in flight and none of its bytes is read again. With lending (`struct ignis_residency_lend_desc`) the
  * ring may hold LRU slots between a lend and the hand-back: the caller hands back
- * (`ignis_residency_reclaim`) before it writes the ring.
+ * (`ignis_residency_reclaim`) before it writes the ring, and until it has, a prefill step and
+ * `ignis_residency_take_ring` are refused.
  *
  * Slot-table rule: a projection that is neither resident nor staged for its layer has the entry
  * `{NULL, 0}` (ignis_moe.h's ABSENT): at creation, after an eviction (written in the same step
@@ -249,7 +250,10 @@ int32_t ignis_residency_admit_finish(struct ignis_residency *r);
  * residency ranks each row's top `lookahead_width` experts itself (`prefill_lookahead_width` in
  * a prefill step; its width throughout below), as the router ranks (logits rounded to BF16,
  * ties to the lower id). A step whose width is 0 has no lookahead. `phase` is
- * IGNIS_RESIDENCY_DECODE or _PREFILL. */
+ * IGNIS_RESIDENCY_DECODE or _PREFILL. A prefill step while the ring is lent (after ignis_residency_lend,
+ * before its ignis_residency_reclaim) would stage over lent slots: it is refused and changes nothing,
+ * as the policy model refuses it. The check runs when the step is called, so it does not hold for a
+ * prefill step replayed from a captured graph (Flash-Next captures none). */
 int32_t ignis_residency_step(struct ignis_residency *r, uint32_t layer, uint32_t phase,
                              const int32_t *ids, uint32_t tokens,
                              const float *lookahead_logits, void *stream);
@@ -340,17 +344,27 @@ struct ignis_residency_lending {
 int32_t ignis_residency_read_lending(struct ignis_residency *r, struct ignis_residency_lending *out);
 
 /* Lending (struct ignis_residency_lend_desc): gives each class its lent slots, as above, on `stream`, and
- * returns once it has run. Between forwards only (after a forward's last layer, or before the first
- * step), never inside a capture; nothing while lent already. Refused without lending. */
+ * returns once it has run. `stream` is the one the steps run on, so the lend follows the last forward
+ * by construction. Between forwards only (after a forward's last layer, or before the first step),
+ * never inside a capture; nothing while lent already. Refused without lending. A lend whose kernel was
+ * launched counts as lent even when the wait for it fails: the ring may hold lent slots, so a prefill
+ * step stays refused until a hand-back has run. */
 int32_t ignis_residency_lend(struct ignis_residency *r, void *stream);
 
-/* The hand-back: takes every lent slot back, as above, on `stream`, and returns once it has run, so
- * the ring is free to stage into or for an encode to write. Between forwards only, never inside a
- * capture; before a prefill step and before an encode writes the ring whenever memory is lent (a
- * prefill step while lent stages over lent slots: the policy model refuses it, the device does not
- * check). Nothing while nothing is lent, and without lending. With `report`, layer 0's report then
- * holds the hand-back's evictions (in processing order), every other list empty. */
+/* The hand-back: takes every lent slot back, as above, on `stream` (the steps' stream, as for the lend),
+ * and returns once it has run, so the ring is free to stage into or for an encode to write. Between
+ * forwards only, never inside a capture; before a prefill step and before an encode writes the ring
+ * whenever memory is lent: until it has run, both are refused (a prefill step above,
+ * ignis_residency_take_ring below). Nothing while nothing is lent, and without lending. A hand-back that
+ * fails leaves the memory lent. With `report`, layer 0's report then holds the hand-back's evictions
+ * (in processing order), every other list empty. */
 int32_t ignis_residency_reclaim(struct ignis_residency *r, void *stream);
+
+/* Before a caller writes the staging ring between forwards (Flash-Next's media encode, ADR 0087):
+ * joins the last step's prefetch copies into `stream`, as ignis_residency_join, so no copy into the
+ * ring is in flight. Refused while the ring is lent (hand it back first, ignis_residency_reclaim): it
+ * then joins nothing and the caller must not write the ring. */
+int32_t ignis_residency_take_ring(struct ignis_residency *r, void *stream);
 
 /* The counters, the slots in use, the LRU slots per class, the extents moved and lending's totals,
  * mirrored in host memory a host reader reads with no CUDA call and no wait. */

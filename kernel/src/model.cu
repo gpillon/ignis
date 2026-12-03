@@ -3296,6 +3296,10 @@ extern "C" uint32_t ignis_model_vision_item_max_tokens(const struct ignis_model 
   return std::min(model->vision_item_max_tokens, model->max_context_tokens);
 }
 
+extern "C" void *ignis_model_stream(const struct ignis_model *model) {
+  return model == nullptr ? nullptr : model->stream;
+}
+
 extern "C" uint32_t ignis_model_gdn_prefill(const struct ignis_model *model) {
   if (model == nullptr || model->flash_next) {
     return IGNIS_GDN_PREFILL_VENDORED;

@@ -264,22 +264,32 @@ impl FlashNextLeaf {
 
     /// Before a prefill or an image encode: the lent staging ring back to the
     /// residency, so the prefill stages into it and the encode writes it as
-    /// with no lending (`ignis_residency_reclaim`, synchronous).
-    fn hand_back(&self) -> Result<(), i32> {
+    /// with no lending (`ignis_residency_reclaim`, synchronous, on the model's
+    /// stream: after the last round by construction). A failed hand-back
+    /// leaves the schedule lent, and the device refuses the prefill step and
+    /// the encode's ring take until one has run.
+    fn hand_back(&self, model: &FlashNextModel) -> Result<(), i32> {
         let Some(schedule) = &self.lending else { return Ok(()) };
-        if schedule.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).prefill() {
-            self.residency.reclaim(std::ptr::null_mut()).map_err(|e| leaf_error("expert cache hand-back", e))?;
-        }
+        let stream = model.model.stream();
+        schedule
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .prefill_with(|| self.residency.reclaim(stream))
+            .map_err(|e| leaf_error("expert cache hand-back", e))?;
         Ok(())
     }
 
     /// Before a decode round (a verify round too): the staging ring lent to
-    /// the expert cache once the schedule's quiet rounds have run.
-    fn lend_before_round(&self) -> Result<(), i32> {
+    /// the expert cache once the schedule's quiet rounds have run, on the
+    /// model's stream; the schedule counts it lent only once the lend ran.
+    fn lend_before_round(&self, model: &FlashNextModel) -> Result<(), i32> {
         let Some(schedule) = &self.lending else { return Ok(()) };
-        if schedule.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).round() {
-            self.residency.lend(std::ptr::null_mut()).map_err(|e| leaf_error("expert cache lend", e))?;
-        }
+        let stream = model.model.stream();
+        schedule
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .round_with(|| self.residency.lend(stream))
+            .map_err(|e| leaf_error("expert cache lend", e))?;
         Ok(())
     }
 
@@ -416,7 +426,7 @@ impl FlashNextLeaf {
         span: Option<step::MultimodalPrefill<'_>>,
         out_logits: Option<&mut [f32]>,
     ) -> Result<f32, i32> {
-        self.hand_back()?;
+        self.hand_back(model)?;
         let mut context = sequence.context.clone();
         let rows = self.rows_for(&mut context, tokens).map_err(|e| leaf_error("n-gram rows", e))?;
         let ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
@@ -548,7 +558,7 @@ impl StepLeaf for FlashNextLeaf {
     /// releases an embedding and calls again), never a leaf error.
     fn encode_media(&self, model: &Self::Model, item: &ignis_core::vision::MediaItem) -> Result<Self::Media, i32> {
         // The encode may take the staging ring (ADR 0087): handed back first.
-        self.hand_back()?;
+        self.hand_back(model)?;
         encode_into_pool(&model.model, item, leaf_error)
     }
 
@@ -810,7 +820,8 @@ impl StepLeaf for FlashNextLeaf {
         sequences: &mut [&mut Self::Sequence],
         lanes: &[DecodeLane<'_>],
     ) -> Result<Vec<LaneRun>, i32> {
-        self.lend_before_round()?;
+        // The staging ring lent before the round's launch (a verify round's too).
+        self.lend_before_round(model)?;
         // Spec flash-next/07: a speculative load verifies at its width's
         // window, unless a lane is constrained (a draft knows nothing of a
         // set) or has no room for the positions the round writes.

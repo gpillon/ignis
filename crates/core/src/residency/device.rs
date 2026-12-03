@@ -347,6 +347,22 @@ pub struct DeviceResidency {
 // use, the LRU slots per class, the extents moved and lending's five totals.
 const _: () = assert!(MIRROR_BYTES == std::mem::size_of::<RawCounters>() + 2 * KClass::COUNT * 4 + 8 + 5 * 8);
 
+// The descriptor, held to the layout the header's own static_asserts pin
+// (`kernel/include/ignis_residency.h`), and lending's state to its struct's.
+const _: () = {
+    use std::mem::{offset_of, size_of};
+    assert!(size_of::<RebalanceDesc>() == 56 && offset_of!(RebalanceDesc, extent_bytes) == 8);
+    assert!(offset_of!(RebalanceDesc, max_slots) == 20);
+    assert!(size_of::<LendDesc>() == 40 && offset_of!(LendDesc, extent_bytes) == 32);
+    assert!(size_of::<ResidencyDesc>() == 288 && offset_of!(ResidencyDesc, lend) == 248);
+    assert!(offset_of!(ResidencyDesc, prefill_lookahead_width) == 112);
+    assert!(offset_of!(ResidencyDesc, prefetch_budget_one_row_bytes) == 120);
+    assert!(offset_of!(ResidencyDesc, prefetch_budget_per_row_bytes) == 128);
+    assert!(offset_of!(ResidencyDesc, copy_blocks) == 152 && offset_of!(ResidencyDesc, pinned) == 160);
+    assert!(offset_of!(ResidencyDesc, rebalance) == 192);
+    assert!(size_of::<DeviceLending>() == 64 && offset_of!(DeviceLending, lends) == 32);
+};
+
 // The handle is used from one thread at a time; the leaf has no thread
 // affinity beyond the CUDA context.
 unsafe impl Send for DeviceResidency {}
@@ -558,17 +574,19 @@ impl DeviceResidency {
     }
 
     /// Lend the staging ring to the class pools (the policy model's
-    /// [`lend`](super::ResidencyModel::lend)), on `stream`; returns once it
-    /// ran. Between forwards only; nothing while lent. `&self`: the leaf
-    /// calls it under the engine's one lock, as it steps.
+    /// [`lend`](super::ResidencyModel::lend)), on `stream`, the one the steps
+    /// run on ([`Model::stream`](crate::model_load::Model::stream)); returns
+    /// once it ran. Between forwards only; nothing while lent. `&self`: the
+    /// leaf calls it under the engine's one lock, as it steps.
     pub fn lend(&self, stream: *mut c_void) -> Result<(), String> {
         check(unsafe { ffi::ignis_residency_lend(self.raw.as_ptr(), stream) })
     }
 
     /// Hand the lent slots back (the policy model's
-    /// [`reclaim`](super::ResidencyModel::reclaim)), on `stream`; returns once
-    /// it ran, the ring free. Before every prefill and every encode that may
-    /// write the ring; nothing while nothing is lent.
+    /// [`reclaim`](super::ResidencyModel::reclaim)), on `stream`, as
+    /// [`Self::lend`]; returns once it ran, the ring free. Before every
+    /// prefill and every encode that may write the ring, which the device
+    /// refuses while lent; nothing while nothing is lent.
     pub fn reclaim(&self, stream: *mut c_void) -> Result<(), String> {
         check(unsafe { ffi::ignis_residency_reclaim(self.raw.as_ptr(), stream) })
     }

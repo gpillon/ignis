@@ -973,6 +973,11 @@ uint32_t ignis_model_w4a4_activation_layout(const struct ignis_model *model);
  * of its own. 0 for NULL and without vision. */
 uint32_t ignis_model_vision_item_max_tokens(const struct ignis_model *model);
 
+/* The stream (a cudaStream_t) every step of a loaded model runs on, for work a caller orders after
+ * the last step and before the next by queueing it there: Flash-Next's lending
+ * (ignis_residency_lend, ignis_residency_reclaim). NULL for NULL. */
+void *ignis_model_stream(const struct ignis_model *model);
+
 /* Release a model handle. NULL is a no-op. */
 void ignis_model_free(struct ignis_model *model);
 

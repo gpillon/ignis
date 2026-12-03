@@ -1436,6 +1436,19 @@ mod tests {
         assert_eq!(planned.pool_budget_of(100).kv_page_group_count, 100);
     }
 
+    /// The engine prefills with no hand-back, so it refuses lending before
+    /// it opens anything: only the server's leaf lends.
+    #[test]
+    fn the_engine_refuses_lending_before_it_opens_anything() {
+        let dir = Path::new("no-such-flash-next-artifact-dir");
+        let lend = Some(ExpertLend { after_rounds: 0, extent_bytes: 64 << 20 });
+        let refused = FlashNextEngine::load(dir, EngineOptions { lend, ..EngineOptions::default() }).err().expect("refused");
+        assert!(refused.contains("lends nothing"), "{refused}");
+        // Without lending the same call gets as far as opening the artifact.
+        let missing = FlashNextEngine::load(dir, EngineOptions::default()).err().expect("no artifact there");
+        assert!(missing.starts_with("open "), "{missing}");
+    }
+
     /// 128 experts over `layers` layers, every projection K = 2 (gate/up 200
     /// bytes, down 100), every expert selected; and a split of `slots` slots
     /// in each of their two classes.

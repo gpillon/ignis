@@ -110,6 +110,27 @@ impl LendSchedule {
         self.quiet = 0;
         std::mem::replace(&mut self.lent, false)
     }
+
+    /// [`Self::round`] around the device's lend, `lend`, called when the
+    /// round lends: the schedule moves only once it succeeded, so a failed
+    /// lend leaves the schedule as it was and the next round lends again.
+    pub fn round_with<E>(&mut self, lend: impl FnOnce() -> Result<(), E>) -> Result<bool, E> {
+        if !self.lent && self.quiet.saturating_add(1) > self.after_rounds {
+            lend()?;
+        }
+        Ok(self.round())
+    }
+
+    /// [`Self::prefill`] around the device's hand-back, `hand_back`, called
+    /// when memory is lent: the schedule moves only once it succeeded, so a
+    /// failed hand-back leaves the memory lent and the next prefill or encode
+    /// hands back again, never staging over lent slots.
+    pub fn prefill_with<E>(&mut self, hand_back: impl FnOnce() -> Result<(), E>) -> Result<bool, E> {
+        if self.lent {
+            hand_back()?;
+        }
+        Ok(self.prefill())
+    }
 }
 
 #[cfg(test)]
@@ -133,6 +154,31 @@ mod tests {
         assert!(s.round());
         assert!(s.prefill());
         assert!(s.round());
+    }
+
+    /// The leaf's calls: the schedule moves only after the device call
+    /// succeeded. A failed hand-back leaves it lent, so the prefill after it
+    /// hands back again instead of staging over lent slots; a failed lend
+    /// leaves it unlent and the next round lends.
+    #[test]
+    fn a_failed_device_call_leaves_the_schedule_as_it_was() {
+        let unreached = || -> Result<(), &'static str> { panic!("no device call") };
+        let mut s = LendSchedule::new(1);
+        assert_eq!(s.round_with(unreached), Ok(false), "a quiet round lends nothing");
+        assert_eq!(s.round_with(|| Err("lend failed")), Err("lend failed"));
+        assert!(!s.is_lent(), "a failed lend lends nothing");
+        assert_eq!(s.round_with(|| Ok::<(), &str>(())), Ok(true), "the next round lends, its quiet rounds already run");
+        assert!(s.is_lent());
+        assert_eq!(s.round_with(unreached), Ok(false), "lent already");
+
+        assert_eq!(s.prefill_with(|| Err("hand-back failed")), Err("hand-back failed"));
+        assert!(s.is_lent(), "a failed hand-back leaves the memory lent");
+        assert_eq!(s.prefill_with(|| Ok::<(), &str>(())), Ok(true), "the next prefill hands back");
+        assert!(!s.is_lent());
+        assert_eq!(s.prefill_with(unreached), Ok(false), "nothing lent, nothing handed back");
+        // The quiet rounds restart at the prefill, as the plain calls count them.
+        assert_eq!(s.round_with(unreached), Ok(false));
+        assert_eq!(s.round_with(|| Ok::<(), &str>(())), Ok(true));
     }
 
     #[test]

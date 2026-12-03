@@ -1012,6 +1012,13 @@ fn replay_random_traces(pin: bool, rebalance: bool, lend: bool) -> Option<usize>
             if lend && s.round != round {
                 let at = format!("seed {seed} before round {}", s.round);
                 let op = lend_or_hand_back(&mut model, &mut schedule, s.prefill);
+                if let Some(LendOp::HandBack(_)) = &op {
+                    // Still lent: the device refuses a prefill step, as the model
+                    // does, and the checks after the hand-back see it changed nothing.
+                    let ids = ptr(&ids_buf) as *const i32;
+                    let refused = unsafe { gpu.step(0, Phase::Prefill, ids, 1, std::ptr::null(), std::ptr::null_mut()) };
+                    assert!(refused.as_ref().is_err_and(|e| e.contains("lent")), "{at}: a prefill step while lent: {refused:?}");
+                }
                 let done = match &op {
                     Some(LendOp::Lend(_)) => gpu.lend(std::ptr::null_mut()),
                     Some(LendOp::HandBack(_)) => gpu.reclaim(std::ptr::null_mut()),

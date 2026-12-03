@@ -873,6 +873,19 @@ to back, with its `period_chars` and `copies`. To only log
 loops, set `--model-loop-guard log`; `off` turns the guard off
 ([Prompting](configuration/prompting.md)).
 
+### A Flash-Next request ends with an error naming the staging ring
+
+From 0.11.3. The `ignis.runtime.leaf_error` line names the `expert cache
+hand-back` or `expert cache lend`, or says a prefill step or an image encode
+was refused while the staging ring is lent. Between prefills the ring is lent
+to the expert cache and handed back before every prefill and image encode
+([the staging ring lent](configuration/vram-and-kv-pool.md#the-staging-ring-lent-to-the-expert-cache));
+when a lend or a hand-back fails on the card, the prefill or the encode that
+needs the ring is refused rather than written over the experts lent there, and
+its request ends with this error. The next prefill hands the ring back again.
+A failure on the card usually leaves it unusable until the server restarts;
+`--vram-expert-lend off` keeps the ring for prefills alone.
+
 ## Performance
 
 ### The first request after a quiet spell takes 13-33 seconds

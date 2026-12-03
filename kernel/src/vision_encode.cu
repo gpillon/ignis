@@ -939,8 +939,10 @@ extern "C" int32_t ignis_media_encode(struct ignis_model *model,
     // GitHub #558: the ring's last prefetch copies, if any were left forked,
     // land before the encode writes it (its demand copies and expert ops are
     // already behind on this stream: every prefill call synchronizes it).
-    if (takes_ring && ignis_residency_join(model->vision_ring_lender, model->stream) != 0) {
-      throw std::runtime_error(std::string("the expert staging ring's join: ") + ignis_residency_last_error());
+    // Refused while the ring is lent to the expert cache: the caller hands it
+    // back first (ignis_residency_reclaim).
+    if (takes_ring && ignis_residency_take_ring(model->vision_ring_lender, model->stream) != 0) {
+      throw std::runtime_error(std::string("the expert staging ring: ") + ignis_residency_last_error());
     }
     const ninfer::DeviceSpan backing{at.workspace_in_ring ? ring_at : scratch_at, layout.bytes};
     unsigned char *slots_at = at.slots_in_ring ? ring_at : scratch_at;

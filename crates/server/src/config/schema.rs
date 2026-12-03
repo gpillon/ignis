@@ -615,7 +615,9 @@ config_group! {
         /// The expert cache's unit of movement, the extent: at most these
         /// bytes, as many whole slots of its class as fit. A rebalancing check
         /// moves one, and a class's evictions count toward the misses one more
-        /// extent would save back over an extent's slots.
+        /// extent would save back over an extent's slots. The staging ring's
+        /// lent slots (`expert_lend`) are cut into extents of it too, with
+        /// rebalancing off as well.
         expert_extent_bytes: Bytes = super::DEFAULT_EXPERT_EXTENT_BYTES,
             between(super::MIN_EXPERT_EXTENT_BYTES as i64, super::MAX_EXPERT_EXTENT_BYTES as i64), FLASH_NEXT_ONLY,
             [Visible, Patchable, ReloadRequired];

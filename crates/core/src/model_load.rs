@@ -280,6 +280,8 @@ pub(crate) mod ffi {
 
         pub fn ignis_model_vision_item_max_tokens(model: *const IgnisModel) -> u32;
 
+        pub fn ignis_model_stream(model: *const IgnisModel) -> *mut c_void;
+
         pub fn ignis_model_free(model: *mut IgnisModel);
 
         pub fn ignis_model_last_error() -> *const c_char;
@@ -383,6 +385,14 @@ impl Model {
     /// most the bound it was loaded with (ADR 0087). 0 without vision.
     pub fn vision_item_max_tokens(&self) -> u32 {
         unsafe { ffi::ignis_model_vision_item_max_tokens(self.handle) }
+    }
+
+    /// The stream every step of this load runs on (`ignis_model_stream`):
+    /// work queued there runs after the last step and before the next, with
+    /// no wait of the host's. Flash-Next's lending lends and hands back on it
+    /// ([`DeviceResidency::lend`](crate::residency::device::DeviceResidency::lend)).
+    pub fn stream(&self) -> *mut c_void {
+        unsafe { ffi::ignis_model_stream(self.handle) }
     }
 
     /// The raw handle the step ABI (`crate::step`, GitHub #54) passes to
