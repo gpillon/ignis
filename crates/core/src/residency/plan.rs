@@ -666,7 +666,9 @@ impl std::error::Error for ExpertCachePlanError {}
 /// slots are floored, and what flooring leaves goes one slot at a time to
 /// the classes with the largest remainders that still fit.
 ///
-/// Per-class pools are fixed at load, so this is the static split closest
+/// The pools start from this split, which rebalancing then moves with the
+/// decode traffic (ADR 0107) and which stays for the load with it off, so
+/// it is the static split closest
 /// to the single LRU the study simulated: splitting by raw byte traffic
 /// starves the K = 2 classes, whose many cold experts an LRU keeps far more
 /// of than their traffic suggests, and cost 1.5x the simulated three-lane

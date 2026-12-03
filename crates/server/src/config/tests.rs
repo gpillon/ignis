@@ -1004,8 +1004,13 @@ fn the_pinned_expert_budget_is_0_by_default_2_gib_under_the_rtx5090_profile_and_
 /// decode traffic): on by default, every 16 decode rounds, 64 MiB extents, a
 /// ratio of 3, a floor of 10% of an extent's bytes; each setting from a flag,
 /// the environment or a file; `off` keeps the split made at load; changed
-/// only through a reload; refused on the 27B when named; an extent under
-/// 32 MiB or over 256 MiB, a ratio under 1 and a floor over 1 refused by name.
+/// only through a reload; an extent under 32 MiB or over 256 MiB, a ratio
+/// under 1 and a floor over 1 refused by name. The extent is
+/// `vram.expert_extent_bytes`, the cache's unit of movement (GitHub #783),
+/// and the research build's `--vram-expert-rebalance-extent-bytes` is no
+/// flag. GitHub #729's rule: the 27B, which has no expert cache, ignores the
+/// five where they are named, at start, on a switch and in a live patch,
+/// neither refusing nor dropping one.
 #[test]
 fn expert_rebalancing_is_on_by_default_and_flash_next_s() {
     use ignis_core::residency::ExpertRebalance;
@@ -1018,7 +1023,7 @@ fn expert_rebalancing_is_on_by_default_and_flash_next_s() {
     let named = config(&[
         "--vram-expert-rebalance-rounds",
         "32",
-        "--vram-expert-rebalance-extent-bytes",
+        "--vram-expert-extent-bytes",
         "128M",
         "--vram-expert-rebalance-ratio",
         "1.5",
@@ -1037,33 +1042,40 @@ fn expert_rebalancing_is_on_by_default_and_flash_next_s() {
         Some(ExpertRebalance { min_gain_permille: 0, ..defaults }),
         "no floor: one miss may move an extent"
     );
-    let files = MemFiles::with(&[("c.yaml", "vram:\n  expert_rebalance_extent_bytes: 32M\n  expert_rebalance_ratio: 2\n")]);
+    let files = MemFiles::with(&[("c.yaml", "vram:\n  expert_extent_bytes: 32M\n  expert_rebalance_ratio: 2\n")]);
     let from_file = with_files(&["--config", "c.yaml"], no_env, &files).unwrap();
     assert_eq!(from_file.expert_rebalance, Some(ExpertRebalance { extent_bytes: 32 << 20, ratio_permille: 2000, ..defaults }));
     for name in [
         "expert_rebalance",
         "expert_rebalance_rounds",
-        "expert_rebalance_extent_bytes",
+        "expert_extent_bytes",
         "expert_rebalance_ratio",
         "expert_rebalance_min_gain",
     ] {
         let meta = schema::field("vram", name).expect("declared");
         assert!(meta.visible && meta.patchable && meta.reload_required && !meta.scoped, "{name}");
     }
-    let small = refused(&["--vram-expert-rebalance-extent-bytes", "16M"]);
-    assert!(small.contains("--vram-expert-rebalance-extent-bytes"), "{small}");
+    let env = env_map(&[("IGNIS_VRAM_EXPERT_EXTENT_BYTES", "96M")]);
     assert_eq!(
-        config(&["--vram-expert-rebalance-extent-bytes", "32M"]).expert_rebalance.map(|r| r.extent_bytes),
+        expect_config(resolve(&[], env).expect("env")).expert_rebalance.map(|r| r.extent_bytes),
+        Some(96 << 20),
+        "the extent's environment variable"
+    );
+    assert!(resolve(&args(&["--vram-expert-rebalance-extent-bytes", "64M"]), no_env).is_err(), "the research build's flag");
+    let small = refused(&["--vram-expert-extent-bytes", "16M"]);
+    assert!(small.contains("--vram-expert-extent-bytes"), "{small}");
+    assert_eq!(
+        config(&["--vram-expert-extent-bytes", "32M"]).expert_rebalance.map(|r| r.extent_bytes),
         Some(32 << 20),
         "the smallest extent the leaf's tables stay within the plan's bound at"
     );
     assert_eq!(
-        config(&["--vram-expert-rebalance-extent-bytes", "256M"]).expert_rebalance.map(|r| r.extent_bytes),
+        config(&["--vram-expert-extent-bytes", "256M"]).expert_rebalance.map(|r| r.extent_bytes),
         Some(256 << 20),
         "the largest"
     );
-    let large = refused(&["--vram-expert-rebalance-extent-bytes", "257M"]);
-    assert!(large.contains("--vram-expert-rebalance-extent-bytes"), "{large}");
+    let large = refused(&["--vram-expert-extent-bytes", "257M"]);
+    assert!(large.contains("--vram-expert-extent-bytes"), "{large}");
     let ratio = refused(&["--vram-expert-rebalance-ratio", "0.5"]);
     assert!(ratio.contains("--vram-expert-rebalance-ratio"), "{ratio}");
     let floor = refused(&["--vram-expert-rebalance-min-gain", "1.5"]);
@@ -1071,8 +1083,50 @@ fn expert_rebalancing_is_on_by_default_and_flash_next_s() {
     assert!(refused(&["--vram-expert-rebalance-rounds", "0"]).contains("--vram-expert-rebalance-rounds"));
     assert!(served_model_for(&off, ModelFamily::FlashNext).is_ok());
     assert!(served_model_for(&default, ModelFamily::Qwen38_27b).is_ok(), "the default is passed over");
-    let err = served_model_for(&off, ModelFamily::Qwen38_27b).expect_err("no expert cache");
-    assert!(err.0.contains("--vram-expert-rebalance") && err.0.contains("27B"), "{}", err.0);
+    // The 27B ignores each of the five where it is named.
+    let five = [
+        "--vram-expert-rebalance",
+        "off",
+        "--vram-expert-rebalance-rounds",
+        "32",
+        "--vram-expert-extent-bytes",
+        "128M",
+        "--vram-expert-rebalance-ratio",
+        "1.5",
+        "--vram-expert-rebalance-min-gain",
+        "0.125",
+    ];
+    let named = config(&five);
+    let the_27b = named.for_family(ModelFamily::Qwen38_27b).unwrap_or_else(|e| panic!("a 27B start refused them: {e}"));
+    assert_eq!(the_27b.expert_rebalance, Some(defaults), "a 27B start passes them over");
+    let flash_next = named.for_family(ModelFamily::FlashNext).expect("Flash-Next's");
+    assert_eq!(flash_next.expert_rebalance, None, "Flash-Next takes them: off");
+    let (switched, dropped) = fit_to_family(&flash_next, ModelFamily::Qwen38_27b).expect("a switch to the 27B");
+    assert!(dropped.is_empty(), "a switch drops none of them: {dropped:?}");
+    assert_eq!(switched.expert_rebalance, Some(defaults));
+    let env = env_map(&[("IGNIS_VRAM_EXPERT_REBALANCE", "off"), ("IGNIS_VRAM_EXPERT_EXTENT_BYTES", "32M")]);
+    let from_env = expect_config(resolve(&[], env).expect("env"));
+    assert!(from_env.for_family(ModelFamily::Qwen38_27b).is_ok(), "from the environment");
+    let files = MemFiles::with(&[("r.yaml", "vram:
+  expert_rebalance: false
+  expert_rebalance_min_gain: 0.5
+")]);
+    let from_file = with_files(&["--config", "r.yaml"], no_env, &files).unwrap();
+    assert!(from_file.for_family(ModelFamily::Qwen38_27b).is_ok(), "from a file");
+    let running = default.for_family(ModelFamily::Qwen38_27b).expect("a 27B start");
+    for (name, raw) in [
+        ("expert_rebalance", "false"),
+        ("expert_rebalance_rounds", "8"),
+        ("expert_extent_bytes", "32M"),
+        ("expert_rebalance_ratio", "2"),
+        ("expert_rebalance_min_gain", "0.5"),
+    ] {
+        let mut patch = source::Layer::default();
+        let spelling = format!("vram.{name} (patch)");
+        patch.set(schema::field("vram", name).unwrap(), None, source::Candidate { raw: raw.into(), spelling }).unwrap();
+        let patched = running.with_patch(&patch).unwrap_or_else(|e| panic!("a patch of {name} on a running 27B: {e}"));
+        assert_eq!(patched.expert_rebalance, Some(defaults), "{name}");
+    }
 }
 
 #[test]

@@ -315,22 +315,18 @@ moves the split. It takes what the **KV pool policy** leaves.
 
 **Rebalancing**:
 The expert cache's split among its **K class** pools following the decode
-traffic (`--vram-expert-rebalance`): each pool's slots are cut into
+traffic (`--vram-expert-rebalance`, ADR 0107): each pool's slots are cut into
 **extents**, and every few decode rounds (a **check**) one extent may move, a
-**transfer**, from the **donor**, the class whose **ghost hits** cost the
-fewest bytes since the last check, to the **recipient**, the class whose ghost
-hits cost the most, when the recipient's cost is a ratio past the donor's and
-a floor share of the extent's bytes. The donor's oldest projections are evicted until
-the rest fit; those left in the extent are copied device to device. The
-cache's bytes never change. _Avoid_: "resize" (no VRAM moves between the cache
-and anything else); "giving" and "receiving" class, "slice" (donor, recipient,
-extent).
+**transfer**, from the **donor** to the **recipient**, when the recipient's
+**ghost hits** cost a ratio past the donor's and a floor share of the extent's
+bytes. A prefill step is no decode round. The cache's bytes never change.
+_Avoid_: "resize" (no VRAM moves between the cache and anything else).
 
 **Extent (expert cache)**:
 A run of whole slots of one K class's pool, at most
-`--vram-expert-rebalance-extent-bytes` (64 MiB): the unit **rebalancing**
-moves. Moved, the same bytes are cut into the recipient's slots, wasting less
-than one slot.
+`--vram-expert-extent-bytes` (64 MiB): the expert cache's unit of movement,
+what a **transfer** moves. Moved, the same bytes are cut into the recipient's
+slots, wasting less than one slot. _Avoid_: "slice".
 
 **Ghost**:
 A projection its K class evicted during decode (by a decode step or a
@@ -339,6 +335,26 @@ to a slot or the staging ring. A decode demand miss on a ghost evicted fewer
 than an extent's slots of its class ago (the **ghost window**) is a **ghost
 hit**: a miss one more extent would have saved. A class's ghost hits times its
 slot bytes are its cost at a check.
+
+**Donor**:
+The K class a **transfer** takes an extent from: at a check, of the classes
+that can give one and keep their minimum (the slots of the widest decode
+step), the one whose **ghost hits** cost the fewest bytes since the last
+check. _Avoid_: "giving class".
+
+**Recipient**:
+The K class a **transfer** gives the extent to: at a check, the class whose
+**ghost hits** cost the most bytes since the last check, of those holding fewer
+slots than they have projections outside the **pinned hot set**. _Avoid_:
+"receiving class".
+
+**Transfer**:
+One **extent** moved by **rebalancing** from the **donor**'s pool to the
+**recipient**'s, at most one a check: the donor's oldest projections are
+evicted until the rest fit, the survivors in the extent are copied device to
+device (the **relocation copy**, in the decode stall), and the extent's bytes
+are cut into the recipient's slots. A **pinned expert** never moves.
+`ignis_expert_cache_transfers_total` counts them.
 
 **Pinned hot set**:
 The calibration-hottest experts an offloaded load keeps in its **expert cache**

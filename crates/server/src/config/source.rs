@@ -517,8 +517,10 @@ impl Resolver<'_> {
             let at_default = value == default;
             if let Some(family) = self.family.filter(|family| meta.applies.refused_by(*family) && !at_default) {
                 // GitHub #729: a draft setting only another model's drafter
-                // reads is ignored here, neither refused nor dropped.
-                if meta.is_draft_setting() {
+                // reads is ignored here, neither refused nor dropped, and so
+                // is a lever of an expert cache the model does not have
+                // (GitHub #783).
+                if meta.ignored_where_not_taken() {
                     return Ok(default);
                 }
                 if self.fit == Fit::Start {

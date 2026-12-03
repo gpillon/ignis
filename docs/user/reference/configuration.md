@@ -948,7 +948,7 @@ Flash-Next's calibration-hottest experts held in the expert cache for the whole 
 | Models | Qwen3.8-Flash-Next |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-Flash-Next's expert cache follows the decode traffic across its eight K-class pools: an extent of slots moves from the donor, the class whose demand misses it would save the fewest bytes of, to the recipient, the class it would save the most, so a text whose routing leans on one class (a JSON array on the K = 2 experts) stops missing there while the other pools idle. The pools' bytes never change, nor does any output. `off` keeps the split made at load for the whole load. A card that holds every expert ignores it.
+Flash-Next's expert cache follows the decode traffic across its eight K-class pools: an extent of slots moves from the donor, the class whose demand misses it would save the fewest bytes of, to the recipient, the class it would save the most, so a text whose routing leans on one class (a JSON array on the K = 2 experts) stops missing there while the other pools idle. The pools' bytes never change, nor does any output. `off` keeps the split made at load for the whole load. A card that holds every expert ignores it, as the 27B does.
 
 ### `vram.expert_rebalance_rounds`
 
@@ -964,19 +964,19 @@ Flash-Next's expert cache follows the decode traffic across its eight K-class po
 
 The decode rounds from one rebalancing check to the next; a check moves at most one extent.
 
-### `vram.expert_rebalance_extent_bytes`
+### `vram.expert_extent_bytes`
 
 | | |
 |---|---|
-| Flag | `--vram-expert-rebalance-extent-bytes` |
-| Env var | `IGNIS_VRAM_EXPERT_REBALANCE_EXTENT_BYTES` |
+| Flag | `--vram-expert-extent-bytes` |
+| Env var | `IGNIS_VRAM_EXPERT_EXTENT_BYTES` |
 | Kind | `bytes` |
 | Default | `64M` |
 | Rule | 33554432..=268435456 |
 | Models | Qwen3.8-Flash-Next |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The bytes an extent is cut to at most, as many whole slots of its class as fit: what one check moves, and how far back a class's evictions count toward the misses one more extent would save.
+The expert cache's unit of movement, the extent: at most these bytes, as many whole slots of its class as fit. A rebalancing check moves one, and a class's evictions count toward the misses one more extent would save back over an extent's slots.
 
 ### `vram.expert_rebalance_ratio`
 

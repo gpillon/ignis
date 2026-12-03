@@ -606,17 +606,18 @@ config_group! {
         /// (a JSON array on the K = 2 experts) stops missing there while the
         /// other pools idle. The pools' bytes never change, nor does any
         /// output. `off` keeps the split made at load for the whole load. A
-        /// card that holds every expert ignores it.
+        /// card that holds every expert ignores it, as the 27B does.
         expert_rebalance: Bool = super::DEFAULT_EXPERT_REBALANCE, NO_RULE, FLASH_NEXT_ONLY, [Visible, Patchable, ReloadRequired];
         /// The decode rounds from one rebalancing check to the next; a check
         /// moves at most one extent.
         expert_rebalance_rounds: Rounds = super::DEFAULT_EXPERT_REBALANCE_ROUNDS, between(1, 1_000_000), FLASH_NEXT_ONLY,
             [Visible, Patchable, ReloadRequired];
-        /// The bytes an extent is cut to at most, as many whole slots of its
-        /// class as fit: what one check moves, and how far back a class's
-        /// evictions count toward the misses one more extent would save.
-        expert_rebalance_extent_bytes: Bytes = super::DEFAULT_EXPERT_REBALANCE_EXTENT_BYTES,
-            between(super::MIN_EXPERT_REBALANCE_EXTENT_BYTES as i64, super::MAX_EXPERT_REBALANCE_EXTENT_BYTES as i64), FLASH_NEXT_ONLY,
+        /// The expert cache's unit of movement, the extent: at most these
+        /// bytes, as many whole slots of its class as fit. A rebalancing check
+        /// moves one, and a class's evictions count toward the misses one more
+        /// extent would save back over an extent's slots.
+        expert_extent_bytes: Bytes = super::DEFAULT_EXPERT_EXTENT_BYTES,
+            between(super::MIN_EXPERT_EXTENT_BYTES as i64, super::MAX_EXPERT_EXTENT_BYTES as i64), FLASH_NEXT_ONLY,
             [Visible, Patchable, ReloadRequired];
         /// How many times the donor class's missed bytes the recipient
         /// class's must reach for an extent to move.

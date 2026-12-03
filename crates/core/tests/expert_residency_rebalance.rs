@@ -321,7 +321,9 @@ fn checks_come_only_at_decode_rounds() {
 }
 
 /// A class never takes more LRU slots than it has projections outside the
-/// pinned hot set, and the pinned projections stay where they are.
+/// pinned hot set, and the pinned projections stay where they are: none is
+/// evicted, by a step or by a transfer, and every one is still pinned after
+/// thousands of rounds of transfers.
 #[test]
 fn a_class_holds_at_most_its_unpinned_projections() {
     let catalog = two_class_catalog();
@@ -335,7 +337,9 @@ fn a_class_holds_at_most_its_unpinned_projections() {
         let experts = routing.pick(0, 32, 4);
         let out = round(&mut model, &experts);
         assert!(out.misses.iter().all(|(id, _)| !pinned.contains(id)), "a pinned projection never misses");
+        assert!(out.evictions.iter().all(|id| !pinned.contains(id)), "a pinned projection is never evicted");
     }
+    assert!(pinned.iter().all(|id| model.is_pinned(*id)), "the pinned projections stay pinned");
     let capacity = model.capacity();
     assert!(capacity[GU_K2] <= 28 && capacity[DN_K2] <= 28, "32 projections less 4 pinned: {capacity:?}");
     assert!(model.transfers() > 0);

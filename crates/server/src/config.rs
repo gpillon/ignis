@@ -251,21 +251,21 @@ pub const DEFAULT_EXPERT_REBALANCE: bool = true;
 /// `--vram-expert-rebalance-rounds`' default: at 8 rounds the same replays
 /// moved more demand bytes on one lane than the fixed split; 16 and 32 fewer.
 pub const DEFAULT_EXPERT_REBALANCE_ROUNDS: u32 = 16;
-/// `--vram-expert-rebalance-extent-bytes`' default: 32 MiB saved less on the
-/// K = 2 stream, 128 MiB less on the study's own domains.
-pub const DEFAULT_EXPERT_REBALANCE_EXTENT_BYTES: u64 = 64 << 20;
+/// `--vram-expert-extent-bytes`' default: 32 MiB saved less on the K = 2
+/// stream, 128 MiB less on the study's own domains.
+pub const DEFAULT_EXPERT_EXTENT_BYTES: u64 = 64 << 20;
 /// The smallest extent accepted: the leaf's tables count an extent's entries
 /// within the plan's bound of them only down to it (at 16 MiB they pass it
 /// by 12 KB when every class may hold all its projections,
 /// `the_leaf_s_tables_line_stays_within_the_cpu_plan_s_upper_bound`).
-pub const MIN_EXPERT_REBALANCE_EXTENT_BYTES: u64 = 32 << 20;
+pub const MIN_EXPERT_EXTENT_BYTES: u64 = 32 << 20;
 /// The largest extent accepted. The leaf's relocation lists grow with the
 /// extent (one entry per slot of the smallest class it can be cut into), and
 /// its tables stay within the plan's bound of them only up to about 768 MiB
 /// when every class may hold all its projections; at 256 MiB they keep 37 KB
 /// of it (`the_leaf_s_tables_line_stays_within_the_cpu_plan_s_upper_bound`
 /// sweeps the whole range). The study found nothing past 64 MiB.
-pub const MAX_EXPERT_REBALANCE_EXTENT_BYTES: u64 = 256 << 20;
+pub const MAX_EXPERT_EXTENT_BYTES: u64 = 256 << 20;
 /// `--vram-expert-rebalance-ratio`'s default, in thousandths: 3 saved what
 /// 1.5 did with two thirds of the moves at three lanes.
 pub const DEFAULT_EXPERT_REBALANCE_RATIO_PERMILLE: u32 = 3_000;
@@ -285,7 +285,7 @@ pub const DEFAULT_EXPERT_REBALANCE_MIN_GAIN_PERMILLE: u32 = 100;
 pub fn default_expert_rebalance() -> Option<ignis_core::residency::ExpertRebalance> {
     DEFAULT_EXPERT_REBALANCE.then_some(ignis_core::residency::ExpertRebalance {
         period_rounds: DEFAULT_EXPERT_REBALANCE_ROUNDS,
-        extent_bytes: DEFAULT_EXPERT_REBALANCE_EXTENT_BYTES,
+        extent_bytes: DEFAULT_EXPERT_EXTENT_BYTES,
         ratio_permille: DEFAULT_EXPERT_REBALANCE_RATIO_PERMILLE,
         min_gain_permille: DEFAULT_EXPERT_REBALANCE_MIN_GAIN_PERMILLE,
     })
@@ -1217,8 +1217,9 @@ fn refuse_for_family(patch: &source::Layer, family: ModelFamily) -> Result<(), C
         let raw = candidate.raw.trim();
         let value = (meta.canonical)(raw).map_err(|reason| ConfigError(format!("`{}` {reason}", candidate.spelling)))?;
         // GitHub #729: a draft setting only another model's drafter reads is
-        // ignored, as a start ignores it.
-        if meta.applies.refused_by(family) && value != (meta.default)() && !meta.is_draft_setting() {
+        // ignored, as a start ignores it, and so is a lever of an expert
+        // cache the model does not have (GitHub #783).
+        if meta.applies.refused_by(family) && value != (meta.default)() && !meta.ignored_where_not_taken() {
             return Err(ConfigError(format!(
                 "`{} {raw}`: {} does not take it (a {} option)",
                 candidate.spelling,
@@ -1502,7 +1503,7 @@ fn derive(
         pinned_expert_bytes: s.vram.pinned_expert_bytes,
         expert_rebalance: s.vram.expert_rebalance.then_some(ignis_core::residency::ExpertRebalance {
             period_rounds: s.vram.expert_rebalance_rounds,
-            extent_bytes: s.vram.expert_rebalance_extent_bytes,
+            extent_bytes: s.vram.expert_extent_bytes,
             ratio_permille: s.vram.expert_rebalance_ratio,
             min_gain_permille: s.vram.expert_rebalance_min_gain,
         }),
@@ -1802,6 +1803,18 @@ pub(crate) const DRAFT_FIELDS: [&str; 10] = [
     "shape_policy",
     "shape_estimate_rounds",
     "shape_period_ratios",
+];
+
+/// The `vram.` fields of the expert cache's levers (GitHub #783): what only
+/// a Flash-Next load whose experts stream runs, and what the 27B and a load
+/// whose cache holds every expert ignore, neither refused nor dropped
+/// ([`field::FieldMeta::is_expert_cache_lever`]).
+pub(crate) const EXPERT_CACHE_LEVERS: [&str; 5] = [
+    "expert_rebalance",
+    "expert_rebalance_rounds",
+    "expert_extent_bytes",
+    "expert_rebalance_ratio",
+    "expert_rebalance_min_gain",
 ];
 
 /// GitHub #733: the window an unscoped backend takes where `resolution`,

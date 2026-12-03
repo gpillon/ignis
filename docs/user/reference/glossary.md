@@ -120,9 +120,10 @@ loads no speculation. See
 head for the 27B (DFlash2 by default, MTP opt-in), the MTP head for Flash-Next.
 See [the 27B's two drafters](../concepts/speculative-decoding.md#the-27bs-two-drafters).
 
-**Expert cache.** On Flash-Next, the fixed-size pools of VRAM that hold the experts
-in use, replaced least-recently-used. It takes what the KV pool leaves and is
-refused below 12 GiB. See
+**Expert cache.** On Flash-Next, the pools of VRAM, one per K class, that hold
+the experts in use, replaced least-recently-used. It takes what the KV pool
+leaves and is refused below 12 GiB. Its bytes are fixed for the load; from
+0.11.3 their split among the pools follows the decode traffic (rebalancing). See
 [models and artifacts](../concepts/models-and-artifacts.md) and
 [the VRAM plan](../concepts/vram-plan.md).
 
@@ -288,7 +289,7 @@ after it ends so the next turn resumes there. See
 returned as `reasoning_content`. See
 [reasoning and the loop guard](../concepts/reasoning.md).
 
-**Rebalancing.** From 0.11.0, the expert cache's pools, one per K class, sharing
+**Rebalancing.** From 0.11.3, the expert cache's pools, one per K class, sharing
 its bytes as the decode traffic does: every few rounds an extent of one pool's
 slots moves from its donor class to the recipient, the class whose missed
 experts it would save the most bytes of. See

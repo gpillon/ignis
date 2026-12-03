@@ -21,8 +21,9 @@ only until it was shown that they cost the inference path nothing, and every ser
 - Core keeps a count as a fact and the server names and renders it, so nothing on the inference path names an
   exposition.
 - A count the kernel leaf or a table takes identically with metrics off and on is such a fact, not metrics work.
-  Flash-Next's residency and n-gram counts never travel the fact channel: they are written into host memory handed
-  over at load, and the consumer reads them on every tick (`FlashNextCounterSource`) with no CUDA call and no wait. It
+  Flash-Next's residency and n-gram counts never travel the fact channel, nor do its expert cache's live split and
+  transfers: they are written into host memory handed over at load, the split and the transfers by a transfer alone
+  (ADR 0107), and the consumer reads them on every tick (`FlashNextCounterSource`) with no CUDA call and no wait. It
   stays the projection's single owner, and a scrape still formats atomics only.
 - A value no telemetry fact carries is written into the same atomics, off the model thread, by whatever already holds
   it: the HTTP handlers (rejections, decisions and `locate`s, the counting routes, the tool calls), the Responses

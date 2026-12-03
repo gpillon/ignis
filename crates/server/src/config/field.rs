@@ -375,6 +375,23 @@ impl FieldMeta {
         self.group == "spec" && (super::DRAFT_FIELDS.contains(&self.name) || self.name == "draft_rows")
     }
 
+    /// GitHub #783: whether the field is one of the expert cache's levers
+    /// ([`super::EXPERT_CACHE_LEVERS`]), which only a Flash-Next load whose
+    /// experts stream runs. The 27B, which has no expert cache, ignores a
+    /// value named for it, neither refused nor dropped, as a Flash-Next load
+    /// whose cache holds every expert does (GitHub #729's rule).
+    pub fn is_expert_cache_lever(&self) -> bool {
+        self.group == "vram" && super::EXPERT_CACHE_LEVERS.contains(&self.name)
+    }
+
+    /// Whether a family that does not take the field ignores a value named
+    /// for it rather than refusing it at start or dropping it on a switch: a
+    /// draft setting ([`Self::is_draft_setting`]) or one of the expert
+    /// cache's levers ([`Self::is_expert_cache_lever`]).
+    pub fn ignored_where_not_taken(&self) -> bool {
+        self.is_draft_setting() || self.is_expert_cache_lever()
+    }
+
     /// Whether a value of the field may sit in `family`'s own section (a
     /// file's `<group>.<family>.<field>`, an env var's `IGNIS_<FAMILY>_…`):
     /// a scoped field in either family's, and a field only one family takes

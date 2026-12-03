@@ -16,6 +16,11 @@
 //! - **Vision on is the capture too** (GitHub #557): the same prompt on a
 //!   load with Flash-Next's embedding pool, host and device, a text span
 //!   taking the text path -- every row's hash the capture's.
+//! - **Rebalancing on is the capture too** (GitHub #783): the `none` load
+//!   again with the expert cache rebalancing at the server's defaults, its
+//!   residency cut into extents -- every row's hash the capture's. A span is
+//!   a prefill, which never moves an extent; `flash_next_rebalance_gpu.rs`
+//!   holds the decode rounds that do to the fixed split's logits.
 //!
 //! The capture is per row: the SHA-256 of the row's BF16 logits and its
 //! argmax. It is committed, `tests/fixtures/flash_next/none_logits_2560.txt`,
@@ -49,6 +54,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use ignis_core::flash_next::{EngineOptions, FlashNextEngine};
+use ignis_core::residency::ExpertRebalance;
 use ignis_core::{gpu_profile, KvFormat, RopeScaling, Vision, VisionResidency};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -296,6 +302,25 @@ fn a_vision_load_gives_the_none_capture() {
         println!("vision ({residency:?}) against the capture: {} of {} rows differ", differing.len(), rows.len());
         assert!(differing.is_empty(), "a vision load ({residency:?}) moved rows {:?}", &differing[..differing.len().min(16)]);
     }
+}
+
+/// GitHub #783: the expert cache rebalancing at the server's defaults (a
+/// check every 16 decode rounds, 64 MiB extents, a ratio of 3, a floor of a
+/// tenth) moves no row of the span from the capture: its residency is cut
+/// into extents, and a prefill moves none.
+#[test]
+#[ignore = "GPU, logits-capture feature: bit-exact on the recording card and driver only"]
+fn a_rebalancing_load_gives_the_none_capture() {
+    let dir = model_dir();
+    let Some(tokens) = prompt(&dir) else { return };
+    let Some(recorded) = recorded_capture() else { return };
+    let rebalance = ExpertRebalance { period_rounds: 16, extent_bytes: 64 << 20, ratio_permille: 3000, min_gain_permille: 100 };
+    let options = EngineOptions { rebalance: Some(rebalance), ..options() };
+    let Some(rows) = rows(&dir, options, &tokens) else { return };
+    assert_eq!(recorded.len(), rows.len(), "the capture's rows");
+    let differing: Vec<usize> = (0..rows.len()).filter(|&i| rows[i] != recorded[i]).collect();
+    println!("rebalancing against the capture: {} of {} rows differ", differing.len(), rows.len());
+    assert!(differing.is_empty(), "a rebalancing load moved rows {:?}", &differing[..differing.len().min(16)]);
 }
 
 #[test]

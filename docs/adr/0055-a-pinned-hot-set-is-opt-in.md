@@ -23,8 +23,8 @@ and 5.9% at three: the pin takes K = 4 slots mostly, and there it leaves the gat
   cache split already made, as the study measured it, not a new split of the rest.
 - **Each class keeps for its LRU the slots of the widest decode step the load runs**: the class minimum of its
   decode rows, which under MTP is a verify round's lanes × (drafts + 1), up to the row budget, not the lanes. The
-  split gives every class that minimum first, the plan's split and the load's alike, at any pin, 0 included: one
-  rule, so no class is split below it, pinned or not. It is a correctness rule, not a tuning: a class below it
+  split gives every class that minimum first, the plan's split and the load's alike, at any pin, 0 included, and
+  rebalancing never takes a class below it: one rule, so no class is split below it, pinned or not. It is a correctness rule, not a tuning: a class below it
   cannot hold what one verify round selects and looks ahead.
 - **A budget the walk cannot reach while keeping those slots is refused at plan time**, before anything loads,
   naming the most it can pin and where the budget was set: the flag, the environment variable, the file key or the
@@ -34,11 +34,11 @@ and 5.9% at three: the pin takes K = 4 slots mostly, and there it leaves the gat
 - **A selected pinned key is a hit and nothing else**: never stamped, evicted, staged, prefetched or copied. The
   CPU policy model pins the same way, and the device equals it step for step, on random traces and on the recorded
   trace replayed with pins.
-- **No live resize of the expert cache may evict a pinned projection**: it has no copy to come back from. Pools
-  are fixed per load (ADR 0030), so none does today.
+- **Nothing that changes the cache's shape while serving may move or evict a pinned projection**: it has no copy
+  to come back from. Rebalancing (ADR 0107) moves LRU slots only, and the pinned slots sit outside them.
 - **Device-only loads (ADR 0054) ignore the field**: they keep no expert in RAM already.
-- **The cache's `capacity` series counts the LRU's slots only.** The pinned slots are in the event a load that
-  asked for a pin logs, not in a series of their own.
+- **The cache's `capacity` series counts the LRU's slots only**, and moves as rebalancing moves the split. The
+  pinned slots are in the event a load that asked for a pin logs, not in a series of their own.
 
 ## Considered Options
 

@@ -49,8 +49,9 @@ slows, erratically. The reference engine reserves everything once and forbids a 
   reuse off no slot is reserved unless one is named, so live siblings share no head either, and named slots go to
   those siblings alone.
 - **Every memory series is a gauge in bytes, pages or slots, never a percentage**, bounded and constant in
-  cardinality: a ratio hides which of its two terms moved, and both terms are series. The plan's lines and
-  capacities are load-time constants, slot use and skips are projections of facts the model thread already sends,
+  cardinality: a ratio hides which of its two terms moved, and both terms are series. The plan's lines are
+  load-time constants; the expert cache's split among its K-class pools is not, and moves inside its line (ADR
+  0107). Slot use and skips are projections of facts the model thread already sends,
   and what is occupied of the KV pool, the KV-RAM arena and KV-disk rides the tick the model thread sends after every
   step, read from the scheduler's own host-side accounting, not from the leaf. No series polls the leaf or the driver
   while serving, so ADR 0017's zero-work invariant holds, and whatever widens the tick again owes the same proof

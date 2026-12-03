@@ -29,7 +29,7 @@ cross PCIe. So decode on this card is bound by the link, and the engine works
 on that. A router lookahead copies the next layer's experts ahead of need,
 under a per-step budget. An opt-in pinned hot set keeps the calibration-hottest
 experts out of the LRU for the life of the load
-([ADR 0055](../../adr/0055-a-pinned-hot-set-is-opt-in.md)). From 0.11.0 the
+([ADR 0055](../../adr/0055-a-pinned-hot-set-is-opt-in.md)). From 0.11.3 the
 cache's per-K pools follow the decode traffic instead of keeping the split
 made at load from calibration, so text whose routing leans on one class stops
 missing there ([the expert cache's split](../configuration/vram-and-kv-pool.md#the-expert-caches-split)). The KV pool is
@@ -77,12 +77,13 @@ stream.
 - **The cache**: [`vram.pinned_expert_bytes`](../reference/configuration.md#vrampinned_expert_bytes)
   for the hot set,
   [`vram.allow_expert_cache_below_floor`](../reference/configuration.md#vramallow_expert_cache_below_floor)
-  for the 12 GiB floor below which a start is refused, and from 0.11.0
+  for the 12 GiB floor below which a start is refused, and from 0.11.3
   [`vram.expert_rebalance`](../reference/configuration.md#vramexpert_rebalance) and its
   settings for the pools' split.
 - **Host RAM**: serving needs about 46-47 GB available; see [host RAM](../configuration/host-ram.md).
 - **Metrics**: `ignis_expert_cache_hits_total`, `ignis_expert_cache_misses_total`,
-  `ignis_expert_prefetches_issued_total`, `ignis_expert_residency_stall_seconds_total`
+  `ignis_expert_prefetches_issued_total`, `ignis_expert_residency_stall_seconds_total`,
+  and from 0.11.3 `ignis_expert_cache_transfers_total`
   ([metrics](../reference/metrics.md)); the load prints `ignis.runtime.flash_next_plan`.
 - **Playground**: the [Monitor](../playground/monitor.md) and the
   [Server view](../playground/server.md).
