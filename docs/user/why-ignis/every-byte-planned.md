@@ -34,16 +34,22 @@ an RTX 5090 under Windows, with a WARN
 A later load in the same process, a model switch or the reload after an idle
 unload, adds back what the process already holds: the driver's own figure
 for the process where it reports one (native Linux), so the reload plans the
-pool its cold start planned, and elsewhere what the plan charges again for
-it, so the reload plans on the memory actually free
+pool its cold start planned, and elsewhere (Windows, WSL) the context and what
+the 27B's loads are known to leave, so the reload plans on no more than the
+memory actually free
 ([ADR 0092](../../adr/0092-the-cuda-context-is-measured-when-it-is-made-and-a-reload-adds-back-what-the-driver-reports.md)).
-The 27B's share of what is charged again is what it leaves on an
-RTX 50 or RTX PRO card, whose decode graphs hold no copies. Where the graphs
+The 27B's share is what it leaves on an RTX 50 or RTX PRO card, whose decode
+graphs hold no copies, by the decode lanes the load ran: 56 MiB at eight
+lanes, about 8 MiB at one, 14 MiB at two (the `rtx-16gb` profile's) and 26 MiB
+at four to seven, and about 8 MiB at any lanes with the MTP head (the
+`rtx-12gb` profile's drafter). From 0.11.3 a load below eight lanes adds back its own
+lanes' share; 0.11.2 added back eight lanes' share at any lanes, up to 50 MB
+more than the process held. Where the graphs
 still copy (an RTX 30 or RTX 40 card, or `IGNIS_DECODE_GRAPH_COPIES=1`) the
 process holds 24 MiB more than that, so a reload there plans about 0.3% fewer
 KV pages than its cold start did. A load past 7 drafts leaves more beside it,
 its [extended round shape](../concepts/speculative-decoding.md#past-seven-drafts-two-round-shapes)'s
-state, 2 to 18 MiB by that shape's lanes, and the share charged again holds
+state, 2 to 18 MiB by that shape's lanes, and the share added back holds
 that too.
 
 The 27B adapts before it refuses. When the plan cannot hold what its profile

@@ -184,18 +184,52 @@ impl ContextCharge {
 /// `vram_reload_gpu`'s shape left 2 MiB less of it than the Makefile's on
 /// 2026-10-15 and, with the copying graphs, as much to 4 KiB from #339 on;
 /// the build before #324's vision patch 4 KiB less. It is eight lanes'
-/// state: a load of fewer lanes (GitHub #336) captures fewer graphs and
-/// leaves less. On 2026-11-20 (GitHub #687), at `vram_reload_gpu`'s shape
-/// against a context measured at 452,161,536 B (452,030,464 at four lanes), a
-/// 7-draft load's process held 460,988,416 B after its teardown at one lane,
-/// 467,279,872 at two, 473,571,328 at three and 479,862,784 at four, so a
-/// reload there adds back up to 49.9 MB more than the process holds, more
-/// than the card has; no test holds those lanes yet.
+/// state, which a 27B plan charges again at any lanes: a load of fewer lanes
+/// (GitHub #336) captures fewer graphs and leaves less,
+/// [`QWEN27B_PROCESS_STATE_BY_LANES`] (GitHub #700).
 pub const QWEN27B_PROCESS_STATE_BYTES: u64 = 58_728_448;
 
+/// What a 27B load at 1 to 8 decode lanes (`ignis_core::N_DECODE_LANES`)
+/// leaves of [`QWEN27B_PROCESS_STATE_BYTES`] once torn down, by its lanes
+/// (GitHub #700): a load of fewer lanes captures fewer decode and verify
+/// graphs, and a reload where the driver reports no figure for the process
+/// adds back its lanes' entry, never eight lanes' state. Each entry is no more
+/// than a process was measured holding past its context after a teardown at
+/// those lanes, the lowest across the artifacts the profiles load, on the RTX
+/// 5090 under Windows (driver 610.88) by the WDDM counter
+/// [`CUDA_CONTEXT_BYTES`] was read from, `vram_reload_lanes_gpu`'s cases;
+/// against a context measured at 452,161,536 B, at `vram_reload_gpu`'s shape
+/// (7 drafts) on the NVFP4 artifact the process held 460,988,416 B at one lane
+/// (2026-11-20, GitHub #687, and 2026-12-03 alike), 467,279,872 at two and
+/// 473,571,328 at three (#687, the three lanes' not read again) and
+/// 479,862,784 at four (both days; #687's context read 452,030,464 B there),
+/// and the 16 GB 27B under `rtx-16gb`, two lanes, 477,765,632 B (2026-12-03),
+/// 10 MiB over the NVFP4 artifact's. Before #700 every reload added back eight
+/// lanes': up to 49.9 MB more than the process held. The readings are not on
+/// one line (6 MiB a lane from one to four, 32 MiB from four to eight), so it
+/// is a table. Eight lanes is [`QWEN27B_PROCESS_STATE_BYTES`]. Five, six and
+/// seven lanes were not measured and take four lanes' figure: a reload there
+/// adds back less than the process holds and plans a few pages fewer than its
+/// cold start, the safe side. A DFlash2 load's, and a load's without a
+/// drafter, which was not measured; the MTP head's is
+/// [`QWEN27B_MTP_PROCESS_STATE_BYTES`].
+pub const QWEN27B_PROCESS_STATE_BY_LANES: [u64; 8] = [
+    8_826_880, 15_118_336, 21_409_792, 27_701_248, 27_701_248, 27_701_248, 27_701_248, QWEN27B_PROCESS_STATE_BYTES,
+];
+
+/// What a 27B load whose drafter is its MTP head (GitHub #620) leaves of
+/// [`QWEN27B_PROCESS_STATE_BYTES`] once torn down, at any lanes (GitHub
+/// #700), read as [`QWEN27B_PROCESS_STATE_BY_LANES`] was on 2026-12-03 at one
+/// lane, `rtx-12gb`'s: the process held 460,988,416 B on the NVFP4 artifact,
+/// one lane of DFlash2's, and 467,279,872 B on the 12 GB 27B under
+/// `rtx-12gb`. A load at more lanes was not measured and takes the one lane's
+/// figure, adding back less than it holds, the safe side.
+pub const QWEN27B_MTP_PROCESS_STATE_BYTES: u64 = 8_826_880;
+
 /// What a 27B load with an extended round shape (GitHub #687: DFlash2 past
-/// seven drafts) leaves on the device once torn down beyond
-/// [`QWEN27B_PROCESS_STATE_BYTES`], by the extended shape's lanes, 1 to 4
+/// seven drafts) leaves on the device once torn down beyond what a 7-draft
+/// load at its lanes leaves ([`QWEN27B_PROCESS_STATE_BY_LANES`]), by the
+/// extended shape's lanes, 1 to 4
 /// (`ignis_core::EXTENDED_SHAPE_MAX_LANES`): driver state the context keeps
 /// after the extended shape's verify and append graphs are gone, as it keeps
 /// the base shape's. Read from the same WDDM counter on the RTX 5090 (driver
@@ -218,13 +252,42 @@ pub const QWEN27B_PROCESS_STATE_BYTES: u64 = 58_728_448;
 /// plan charges it again.
 pub const QWEN27B_EXTENDED_SHAPE_STATE_BYTES: [u64; 4] = [2_101_248, 8_392_704, 16_781_312, 18_878_464];
 
-/// What a 27B load whose extended round shape is `extended` (none on a load
-/// at seven drafts or fewer) leaves on the device beside the CUDA context once
-/// torn down: [`QWEN27B_PROCESS_STATE_BYTES`], and its extended shape's
-/// [`QWEN27B_EXTENDED_SHAPE_STATE_BYTES`].
+/// A 27B load, as what it leaves on the device once torn down depends on it
+/// (GitHub #687, #700, #714).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Qwen27bLoad {
+    /// Its decode lanes, 1 to 8.
+    pub lanes: u32,
+    /// Its speculation: its drafter and, past seven DFlash2 drafts, its
+    /// extended round shape. `None` on a load without a drafter.
+    pub speculation: Option<ignis_core::Speculation>,
+    /// Its plan's `mixed_graphs` line, 0 on a load that captures none.
+    pub mixed_graphs: u64,
+}
+
+/// The 27B's per-process state (GitHub #324, #700): what the process holds
+/// beside its CUDA context once its 27B loads are torn down, and what a 27B
+/// plan charges again for it. Both 0 until a 27B load has run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Qwen27bState {
+    /// What the process holds, by the lanes and drafter of its loads: what a
+    /// reload adds back where the driver reports no figure for the process.
+    pub held_bytes: u64,
+    /// What a 27B plan charges again for it, eight lanes' state at any lanes:
+    /// the most a reload adds back.
+    pub charged_bytes: u64,
+}
+
+/// What a 27B `load` leaves on the device beside the CUDA context once torn
+/// down, and what a 27B plan charges again for it: its lanes' state
+/// ([`QWEN27B_PROCESS_STATE_BY_LANES`], the MTP head's
+/// [`QWEN27B_MTP_PROCESS_STATE_BYTES`]) against eight lanes'
+/// ([`QWEN27B_PROCESS_STATE_BYTES`]), both with its extended round shape's
+/// [`QWEN27B_EXTENDED_SHAPE_STATE_BYTES`]. What it leaves is never more than
+/// what the plan charges again.
 ///
 /// GitHub #714 (spec #711): and its mixed rounds' graphs, the plan's
-/// `mixed_graphs` line (`mixed_graphs`, 0 on a load that captures none): the
+/// `mixed_graphs` line: the
 /// driver keeps their pages for the context's life once they are gone, as it
 /// keeps the round shapes' state. Read from the same WDDM counter on the RTX
 /// 5090 (driver 610.88) on 2026-11-23 at `vram_reload_gpu`'s shape, the
@@ -233,35 +296,68 @@ pub const QWEN27B_EXTENDED_SHAPE_STATE_BYTES: [u64; 4] = [2_101_248, 8_392_704, 
 /// without them, where the NVFP4 body's line is 69,206,016 B: a reload adds
 /// back 4,096 B less than the graphs left, the safe side. Its plan charges
 /// the line again, so the add-back stays within what the plan charges again.
-pub fn qwen27b_state_after(extended: Option<ignis_core::RoundShape>, mixed_graphs: u64) -> u64 {
-    let extended_bytes = extended.map_or(0, |shape| {
+pub fn qwen27b_state_after(load: Qwen27bLoad) -> Qwen27bState {
+    let lanes = load.lanes.clamp(1, QWEN27B_PROCESS_STATE_BY_LANES.len() as u32);
+    let extended_bytes = load.speculation.and_then(|s| s.round_shapes(lanes).1).map_or(0, |shape| {
         let lanes = shape.lanes.clamp(1, QWEN27B_EXTENDED_SHAPE_STATE_BYTES.len() as u32);
         QWEN27B_EXTENDED_SHAPE_STATE_BYTES[lanes as usize - 1]
     });
-    QWEN27B_PROCESS_STATE_BYTES + extended_bytes + mixed_graphs
+    let lanes_state = match load.speculation.map(|s| s.backend()) {
+        Some(ignis_core::SpeculativeBackend::Mtp) => QWEN27B_MTP_PROCESS_STATE_BYTES,
+        _ => QWEN27B_PROCESS_STATE_BY_LANES[lanes as usize - 1],
+    };
+    let charged_bytes = QWEN27B_PROCESS_STATE_BYTES + extended_bytes + load.mixed_graphs;
+    Qwen27bState { held_bytes: (lanes_state + extended_bytes + load.mixed_graphs).min(charged_bytes), charged_bytes }
 }
 
-/// The 27B's per-process state this process holds (GitHub #324, #687): 0
-/// until a 27B load has run, then the most any of its 27B loads left.
-static QWEN27B_STATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The 27B's per-process state one process holds: 0 until a 27B load has
+/// run, then, figure by figure, the most any of its 27B loads left, since
+/// the driver keeps the state for the context's life (GitHub #687): a load
+/// of two lanes after one of eight leaves the process holding the eight
+/// lanes' state.
+struct Qwen27bRecord {
+    held_bytes: std::sync::atomic::AtomicU64,
+    charged_bytes: std::sync::atomic::AtomicU64,
+}
 
-/// Records that a 27B load ran in this process, its extended round shape
-/// `extended` and (GitHub #714) its plan's `mixed_graphs` line: from then on
-/// the process holds what the widest of its 27B loads left
-/// ([`qwen27b_state_after`]), whatever it loads next.
-pub fn note_qwen27b_loaded(extended: Option<ignis_core::RoundShape>, mixed_graphs: u64) {
-    QWEN27B_STATE.fetch_max(qwen27b_state_after(extended, mixed_graphs), std::sync::atomic::Ordering::Relaxed);
+impl Qwen27bRecord {
+    const fn new() -> Self {
+        Self { held_bytes: std::sync::atomic::AtomicU64::new(0), charged_bytes: std::sync::atomic::AtomicU64::new(0) }
+    }
+
+    fn note(&self, load: Qwen27bLoad) {
+        let after = qwen27b_state_after(load);
+        self.held_bytes.fetch_max(after.held_bytes, std::sync::atomic::Ordering::Relaxed);
+        self.charged_bytes.fetch_max(after.charged_bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn state(&self) -> Qwen27bState {
+        Qwen27bState {
+            held_bytes: self.held_bytes.load(std::sync::atomic::Ordering::Relaxed),
+            charged_bytes: self.charged_bytes.load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+}
+
+/// This process's [`Qwen27bRecord`].
+static QWEN27B_STATE: Qwen27bRecord = Qwen27bRecord::new();
+
+/// Records that the 27B `load` ran in this process: from then on the process
+/// holds what the widest of its 27B loads left ([`qwen27b_state_after`]),
+/// whatever it loads next.
+pub fn note_qwen27b_loaded(load: Qwen27bLoad) {
+    QWEN27B_STATE.note(load);
 }
 
 /// Whether a 27B load has run in this process ([`note_qwen27b_loaded`]).
 pub fn qwen27b_loaded() -> bool {
-    qwen27b_state() != 0
+    qwen27b_state().charged_bytes != 0
 }
 
 /// The 27B's per-process state this process holds ([`note_qwen27b_loaded`]):
-/// 0 until a 27B load has run.
-pub fn qwen27b_state() -> u64 {
-    QWEN27B_STATE.load(std::sync::atomic::Ordering::Relaxed)
+/// both figures 0 until a 27B load has run.
+pub fn qwen27b_state() -> Qwen27bState {
+    QWEN27B_STATE.state()
 }
 
 /// What a load adds back to the free memory NVML reads ([`held_before_load`]),
@@ -280,7 +376,9 @@ pub enum HeldSource {
     /// The driver's figure for this process, at most what the plan charges
     /// again.
     PerProcess,
-    /// No figure for this process: what the plan charges again.
+    /// No figure for this process: what the plan charges again, of the 27B's
+    /// state only what its loads left by their lanes and drafter (GitHub
+    /// #700).
     ChargedAgain,
 }
 
@@ -300,31 +398,38 @@ impl HeldSource {
 /// than the plan's lines charge again for it. Nothing on the process's first
 /// load, which reads before its `context` exists. Once it exists the plan
 /// charges again the context, its `cuda_context` line, and on a 27B plan,
-/// whose `residual` line charges it, the 27B's per-process state,
-/// `qwen27b_state` (what [`qwen27b_state`] reads: 0 before a 27B load has run,
-/// more once one with an extended round shape has); Flash-Next's plan has no
+/// whose `residual` line charges it, the 27B's per-process state, eight
+/// lanes' at any lanes (`qwen27b_state`'s `charged_bytes`, what
+/// [`qwen27b_state`] reads: 0 before a 27B load has run, more once one with
+/// an extended round shape has); Flash-Next's plan has no
 /// residual line, and its own per-process state is not measured, so it
 /// charges again the
 /// context only. The add-back is `process_bytes`, the driver's own figure for
 /// this process, where there is one, capped at what the plan charges again;
-/// without one, what the plan charges again. With a figure, a model switch or
+/// without one, what the plan charges again, of the 27B's state only what
+/// the process's 27B loads left by their lanes and drafter (GitHub #700:
+/// `held_bytes`). With a figure, a model switch or
 /// the reload after an idle unload plans what its cold start planned, since
 /// ADR 0030's budget starts from what was free before the process held
-/// anything; without one it plans on the memory actually free, and a figure
-/// above the cap does too. A family's state the plan does not charge is never
-/// added back, so a budget is never more than the card has.
+/// anything; without one it plans on no more than the memory actually free,
+/// and a figure above the cap does too. A family's state the plan does not
+/// charge is never added back, so a budget is never more than the card has.
 pub fn held_before_load(
-    family: ignis_core::compute::ModelFamily, context: Option<ContextCharge>, qwen27b_state: u64,
+    family: ignis_core::compute::ModelFamily, context: Option<ContextCharge>, qwen27b_state: Qwen27bState,
     process_bytes: Option<u64>,
 ) -> ProcessHeld {
     let Some(context) = context else {
         return ProcessHeld { bytes: 0, source: HeldSource::Nothing };
     };
-    let qwen27b_state = if family == ignis_core::compute::ModelFamily::Qwen38_27b { qwen27b_state } else { 0 };
-    let charged_again = context.bytes + qwen27b_state;
+    let qwen27b_state =
+        if family == ignis_core::compute::ModelFamily::Qwen38_27b { qwen27b_state } else { Qwen27bState::default() };
+    let charged_again = context.bytes + qwen27b_state.charged_bytes;
     match process_bytes {
         Some(bytes) => ProcessHeld { bytes: bytes.min(charged_again), source: HeldSource::PerProcess },
-        None => ProcessHeld { bytes: charged_again, source: HeldSource::ChargedAgain },
+        None => ProcessHeld {
+            bytes: context.bytes + qwen27b_state.held_bytes.min(qwen27b_state.charged_bytes),
+            source: HeldSource::ChargedAgain,
+        },
     }
 }
 
@@ -2875,6 +2980,10 @@ mod tests {
     }
 
     const STATE: u64 = QWEN27B_PROCESS_STATE_BYTES;
+    /// The 27B's state after a load at its default eight lanes.
+    const EIGHT_LANES: Qwen27bState = Qwen27bState { held_bytes: STATE, charged_bytes: STATE };
+    /// No 27B load has run.
+    const NO_27B: Qwen27bState = Qwen27bState { held_bytes: 0, charged_bytes: 0 };
     /// What the RTX 5080 under Linux holds after a 27B teardown, NVML's
     /// per-process figure (the fork's finding, GitHub #604).
     const RTX5080_HELD: u64 = 299_892_736;
@@ -2887,7 +2996,7 @@ mod tests {
         // 511,324,160, both above what the 5080 holds.
         for context in [241_200_000, CUDA_CONTEXT_BYTES] {
             assert_eq!(
-                held_before_load(Qwen38_27b, measured(context), STATE, Some(RTX5080_HELD)),
+                held_before_load(Qwen38_27b, measured(context), EIGHT_LANES, Some(RTX5080_HELD)),
                 ProcessHeld { bytes: RTX5080_HELD, source: HeldSource::PerProcess },
                 "context {context}"
             );
@@ -2898,7 +3007,7 @@ mod tests {
     fn a_per_process_figure_above_what_the_plan_charges_again_is_capped() {
         use ignis_core::compute::ModelFamily::Qwen38_27b;
         assert_eq!(
-            held_before_load(Qwen38_27b, measured(CONTEXT), STATE, Some(CONTEXT + STATE + (100 << 20))),
+            held_before_load(Qwen38_27b, measured(CONTEXT), EIGHT_LANES, Some(CONTEXT + STATE + (100 << 20))),
             ProcessHeld { bytes: 577_998_848, source: HeldSource::PerProcess },
             "the measured context and the 27B's state, no more"
         );
@@ -2908,61 +3017,156 @@ mod tests {
     fn without_a_per_process_figure_what_the_plan_charges_again_is_added_back() {
         use ignis_core::compute::ModelFamily::Qwen38_27b;
         let charged_again = |bytes| ProcessHeld { bytes, source: HeldSource::ChargedAgain };
-        assert_eq!(held_before_load(Qwen38_27b, measured(CONTEXT), STATE, None), charged_again(577_998_848));
+        assert_eq!(held_before_load(Qwen38_27b, measured(CONTEXT), EIGHT_LANES, None), charged_again(577_998_848));
         assert_eq!(
-            held_before_load(Qwen38_27b, measured(CONTEXT), 0, None),
+            held_before_load(Qwen38_27b, measured(CONTEXT), NO_27B, None),
             charged_again(CONTEXT),
             "no 27B has run"
         );
         let fallback = Some(ContextCharge { bytes: CUDA_CONTEXT_BYTES, source: ContextSource::Fallback });
         assert_eq!(
-            held_before_load(Qwen38_27b, fallback, STATE, None),
+            held_before_load(Qwen38_27b, fallback, EIGHT_LANES, None),
             charged_again(511_324_160),
             "#324's two constants"
         );
         // A first load reads before its context exists: nothing is held.
         let nothing = ProcessHeld { bytes: 0, source: HeldSource::Nothing };
-        assert_eq!(held_before_load(Qwen38_27b, None, 0, Some(RTX5080_HELD)), nothing);
-        assert_eq!(held_before_load(Qwen38_27b, None, STATE, None), nothing);
+        assert_eq!(held_before_load(Qwen38_27b, None, NO_27B, Some(RTX5080_HELD)), nothing);
+        assert_eq!(held_before_load(Qwen38_27b, None, EIGHT_LANES, None), nothing);
+    }
+
+    /// A 27B load at `lanes` lanes drafting with `backend` at `draft_tokens`.
+    fn load(lanes: u32, backend: ignis_core::SpeculativeBackend, draft_tokens: u32) -> Qwen27bLoad {
+        let speculation = ignis_core::Speculation::new(backend, draft_tokens).expect("a valid window");
+        Qwen27bLoad { lanes, speculation: Some(speculation), mixed_graphs: 0 }
     }
 
     #[test]
     fn a_load_past_seven_drafts_leaves_its_extended_shapes_state_and_a_reload_adds_it_back() {
         use ignis_core::compute::ModelFamily::Qwen38_27b;
+        use ignis_core::SpeculativeBackend::Dflash2;
         // GitHub #687: a load at seven drafts or fewer leaves the 27B's state,
         // one past seven that and its extended shape's, by that shape's lanes.
-        let extended = |lanes| Some(ignis_core::RoundShape { window: 15, lanes });
-        assert_eq!(qwen27b_state_after(None, 0), STATE);
-        assert_eq!(qwen27b_state_after(extended(1), 0), STATE + 2_101_248);
-        assert_eq!(qwen27b_state_after(extended(4), 0), 77_606_912, "the extended shape of eight lanes, four lanes");
+        let eight = qwen27b_state_after(load(8, Dflash2, 7));
+        assert_eq!(eight, EIGHT_LANES);
+        let one = qwen27b_state_after(load(1, Dflash2, 15));
+        assert_eq!(one.held_bytes, qwen27b_state_after(load(1, Dflash2, 7)).held_bytes + 2_101_248);
+        assert_eq!(one.charged_bytes, STATE + 2_101_248);
+        let widest = Qwen27bState { held_bytes: 77_606_912, charged_bytes: 77_606_912 };
+        assert_eq!(qwen27b_state_after(load(8, Dflash2, 15)), widest, "the extended shape of eight lanes, four lanes");
         let charged_again = |bytes| ProcessHeld { bytes, source: HeldSource::ChargedAgain };
-        assert_eq!(
-            held_before_load(Qwen38_27b, measured(CONTEXT), qwen27b_state_after(extended(4), 0), None),
-            charged_again(CONTEXT + 77_606_912)
-        );
+        assert_eq!(held_before_load(Qwen38_27b, measured(CONTEXT), widest, None), charged_again(CONTEXT + 77_606_912));
         // The state is the context's for its life: a 7-draft load after a
         // 15-draft one leaves what the 15-draft load left.
-        note_qwen27b_loaded(extended(4), 0);
-        note_qwen27b_loaded(None, 0);
-        assert_eq!(qwen27b_state(), 77_606_912);
+        note_qwen27b_loaded(load(8, Dflash2, 15));
+        note_qwen27b_loaded(load(8, Dflash2, 7));
+        assert_eq!(qwen27b_state(), widest);
         assert!(qwen27b_loaded());
     }
 
     #[test]
     fn a_load_with_mixed_graphs_leaves_them_and_a_reload_adds_them_back() {
         use ignis_core::compute::ModelFamily::Qwen38_27b;
+        use ignis_core::SpeculativeBackend::Dflash2;
         // GitHub #714: the driver keeps the mixed graphs' pages once the load
         // is torn down, so a reload adds back the plan's `mixed_graphs` line
         // beside the extended shape's state; its own plan charges the line
         // again. The twelve mixes at eight lanes, measured 67,112,960 B past
         // the same load without them, which the line holds to 4 KiB.
-        let extended = Some(ignis_core::RoundShape { window: 15, lanes: 4 });
-        assert_eq!(qwen27b_state_after(extended, 67_108_864), 144_715_776);
-        assert_eq!(qwen27b_state_after(extended, 0), 77_606_912, "no mixed graph");
+        let mixed = Qwen27bLoad { mixed_graphs: 67_108_864, ..load(8, Dflash2, 15) };
+        let state = Qwen27bState { held_bytes: 144_715_776, charged_bytes: 144_715_776 };
+        assert_eq!(qwen27b_state_after(mixed), state);
+        assert_eq!(qwen27b_state_after(load(8, Dflash2, 15)).held_bytes, 77_606_912, "no mixed graph");
         let charged_again = |bytes| ProcessHeld { bytes, source: HeldSource::ChargedAgain };
+        assert_eq!(held_before_load(Qwen38_27b, measured(CONTEXT), state, None), charged_again(CONTEXT + 144_715_776));
+    }
+
+    #[test]
+    fn without_a_driver_figure_a_reload_adds_back_no_more_than_its_lanes_left() {
+        use ignis_core::compute::ModelFamily::Qwen38_27b;
+        use ignis_core::SpeculativeBackend::{Dflash2, Mtp};
+        // GitHub #700: what the process held after the teardown, on the RTX
+        // 5090 under Windows against a context of 452,161,536 B: on the NVFP4
+        // artifact at one lane of DFlash2 460,988,416 B (2026-11-20 and
+        // 2026-12-03 alike), at one lane of MTP as much, at four lanes of
+        // DFlash2 479,862,784 B; the 16 GB 27B under `rtx-16gb` (two lanes)
+        // 477,765,632 B, the 12 GB 27B under `rtx-12gb` (one lane of MTP)
+        // 467,279,872 B. Before #700 each reload added back 510,889,984 B.
+        const CONTEXT_5090: u64 = 452_161_536;
+        for (load, held, case) in [
+            (load(1, Dflash2, 7), 460_988_416, "one lane of DFlash2"),
+            (load(1, Mtp, 7), 460_988_416, "one lane of MTP"),
+            (load(4, Dflash2, 7), 479_862_784, "four lanes of DFlash2"),
+            (load(2, Dflash2, 7), 477_765_632, "the 16 GB 27B's two lanes"),
+            (load(1, Mtp, 7), 467_279_872, "the 12 GB 27B's lane of MTP"),
+        ] {
+            let added_back = held_before_load(Qwen38_27b, measured(CONTEXT_5090), qwen27b_state_after(load), None);
+            assert_eq!(added_back.source, HeldSource::ChargedAgain, "{case}");
+            assert!(added_back.bytes <= held, "{case}: a reload adds back {} B, the process held {held} B", added_back.bytes);
+        }
+    }
+
+    #[test]
+    fn fewer_lanes_leave_less_and_the_plan_charges_eight_lanes_again() {
+        use ignis_core::SpeculativeBackend::{Dflash2, Mtp};
+        let after = |lanes, backend| qwen27b_state_after(load(lanes, backend, 7));
+        assert_eq!(after(8, Dflash2).held_bytes, STATE, "eight lanes leave what every reload added back before #700");
+        for lanes in 1..8 {
+            assert!(after(lanes, Dflash2).held_bytes <= after(lanes + 1, Dflash2).held_bytes, "{lanes} lanes");
+        }
+        assert!(after(1, Dflash2).held_bytes < after(4, Dflash2).held_bytes && after(4, Dflash2).held_bytes < STATE);
+        for lanes in 5..=7 {
+            assert_eq!(after(lanes, Dflash2), after(4, Dflash2), "{lanes} lanes were not measured: four lanes' figure");
+        }
+        for lanes in 2..=8 {
+            assert_eq!(after(lanes, Mtp), after(1, Mtp), "{lanes} lanes of MTP were not measured: one lane's figure");
+        }
+        for lanes in 1..=8 {
+            for backend in [Dflash2, Mtp] {
+                assert_eq!(after(lanes, backend).charged_bytes, STATE, "{lanes} lanes of {backend:?}");
+            }
+        }
+        let no_drafter = qwen27b_state_after(Qwen27bLoad { lanes: 2, speculation: None, mixed_graphs: 0 });
+        assert_eq!(no_drafter, after(2, Dflash2), "a load without a drafter takes DFlash2's lanes");
+    }
+
+    #[test]
+    fn a_narrower_load_after_a_wider_one_leaves_the_wider_ones_state() {
+        use ignis_core::SpeculativeBackend::{Dflash2, Mtp};
+        let record = Qwen27bRecord::new();
+        assert_eq!(record.state(), NO_27B, "no 27B load yet");
+        record.note(load(2, Dflash2, 7));
+        assert_eq!(record.state(), qwen27b_state_after(load(2, Dflash2, 7)), "a two-lane load alone");
+        record.note(load(8, Dflash2, 7));
+        record.note(load(2, Dflash2, 7));
+        record.note(load(1, Mtp, 7));
+        assert_eq!(record.state(), EIGHT_LANES, "the driver keeps eight lanes' state for the context's life");
+    }
+
+    #[test]
+    fn a_driver_figure_above_a_narrow_loads_state_is_added_back_whole() {
+        use ignis_core::compute::ModelFamily::Qwen38_27b;
+        use ignis_core::SpeculativeBackend::Dflash2;
+        // GitHub #604, #700: the RTX 5080 under Linux, at `rtx-16gb`'s two
+        // lanes, reports what its process holds; the cap on that figure is
+        // what the plan charges again, eight lanes' state at any lanes, so a
+        // figure above two lanes' entry is added back whole, as before #700.
+        let two_lanes = qwen27b_state_after(load(2, Dflash2, 7));
+        let figure = CONTEXT + two_lanes.held_bytes + (20 << 20);
+        assert!(figure < CONTEXT + STATE);
         assert_eq!(
-            held_before_load(Qwen38_27b, measured(CONTEXT), qwen27b_state_after(extended, 67_108_864), None),
-            charged_again(CONTEXT + 144_715_776)
+            held_before_load(Qwen38_27b, measured(CONTEXT), two_lanes, Some(figure)),
+            ProcessHeld { bytes: figure, source: HeldSource::PerProcess }
+        );
+    }
+
+    #[test]
+    fn without_a_driver_figure_a_reload_never_adds_back_more_than_its_plan_charges_again() {
+        use ignis_core::compute::ModelFamily::Qwen38_27b;
+        let past_the_plan = Qwen27bState { held_bytes: STATE + (8 << 20), charged_bytes: STATE };
+        assert_eq!(
+            held_before_load(Qwen38_27b, measured(CONTEXT), past_the_plan, None),
+            ProcessHeld { bytes: CONTEXT + STATE, source: HeldSource::ChargedAgain }
         );
     }
 
@@ -2973,7 +3177,7 @@ mod tests {
         // has no residual line, so it charges again the context only.
         for (figure, source) in [(None, HeldSource::ChargedAgain), (Some(CONTEXT + STATE), HeldSource::PerProcess)] {
             assert_eq!(
-                held_before_load(FlashNext, measured(CONTEXT), STATE, figure),
+                held_before_load(FlashNext, measured(CONTEXT), EIGHT_LANES, figure),
                 ProcessHeld { bytes: CONTEXT, source }
             );
         }
@@ -2988,12 +3192,12 @@ mod tests {
         let per_process = |bytes| ProcessHeld { bytes, source: HeldSource::PerProcess };
         // Flash-Next first, then the 27B: no 27B state yet.
         assert_eq!(
-            held_before_load(Qwen38_27b, measured(CONTEXT), 0, Some(CONTEXT + FLASH_NEXT_STATE)),
+            held_before_load(Qwen38_27b, measured(CONTEXT), NO_27B, Some(CONTEXT + FLASH_NEXT_STATE)),
             per_process(CONTEXT)
         );
         // The 27B, Flash-Next, then the 27B again.
         assert_eq!(
-            held_before_load(Qwen38_27b, measured(CONTEXT), STATE, Some(CONTEXT + STATE + FLASH_NEXT_STATE)),
+            held_before_load(Qwen38_27b, measured(CONTEXT), EIGHT_LANES, Some(CONTEXT + STATE + FLASH_NEXT_STATE)),
             per_process(577_998_848)
         );
     }

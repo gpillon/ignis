@@ -1530,9 +1530,14 @@ pub fn qwen27b_load(
         .map_err(|e| e.to_string())?
         .page_count;
 
-    // GitHub #687: the extended round shape the leaf builds, whose state the
-    // process keeps once the load is torn down.
-    let extended_shape = leaf_config.speculation.and_then(|s| s.round_shapes(leaf_config.slot_count).1);
+    // GitHub #687, #700: the lanes and the speculation the leaf builds, by
+    // which the process keeps state once the load is torn down; GitHub #714:
+    // and the mixed graphs it planned, whose pages the driver keeps too.
+    let state_load = ignis_runtime::Qwen27bLoad {
+        lanes: leaf_config.slot_count,
+        speculation: leaf_config.speculation,
+        mixed_graphs: reservations.reserved.mixed_graphs,
+    };
     // GitHub #213: the whole KV-RAM tier, pinned once here and held for the
     // life of the load — the same figure the scheduler's host tier budgets in
     // bytes, so the ledger and the arena describe one region. A size the host
@@ -1541,8 +1546,7 @@ pub fn qwen27b_load(
     let leaf = CudaLeaf::new(device, reader, artifact, handles, leaf_config)
         .with_kv_ram_arena(shape.host_pool_bytes)?;
     let model = Arc::new(Model::load(Arc::new(leaf)).map_err(|e| format!("model load: {e:?}"))?);
-    // GitHub #714: and the mixed graphs it planned, whose pages the driver keeps too.
-    ignis_runtime::note_qwen27b_loaded(extended_shape, reservations.reserved.mixed_graphs);
+    ignis_runtime::note_qwen27b_loaded(state_load);
 
     // GitHub #98 (P3-02): do not just trust that formula — ask the leaf
     // what it actually built (`ignis_seq_pool_stats`, surfaced through
@@ -3754,12 +3758,14 @@ mod tests {
         // the driver's figure for the process where it has one.
         use ignis_core::compute::ModelFamily::Qwen38_27b;
         use ignis_runtime::{
-            held_before_load, ContextCharge, ContextSource, HeldSource, ProcessHeld, QWEN27B_PROCESS_STATE_BYTES,
+            held_before_load, ContextCharge, ContextSource, HeldSource, ProcessHeld, Qwen27bState,
+            QWEN27B_PROCESS_STATE_BYTES,
         };
         const COLD_FREE: u64 = 31_104_512_000;
         const HEADROOM: u64 = 1_258_291_200;
+        let eight_lanes = Qwen27bState { held_bytes: QWEN27B_PROCESS_STATE_BYTES, charged_bytes: QWEN27B_PROCESS_STATE_BYTES };
         let mode = ignis_core::VramMode::Derived { headroom_bytes: HEADROOM };
-        let cold_start = held_before_load(Qwen38_27b, None, 0, None);
+        let cold_start = held_before_load(Qwen38_27b, None, Qwen27bState::default(), None);
         assert_eq!(cold_start, ProcessHeld { bytes: 0, source: HeldSource::Nothing }, "a first load reads before its context exists");
         // The context measured below `CUDA_CONTEXT_BYTES`, at it, and at what
         // one took under WSL; the plan keeps it for the process's life.
@@ -3772,14 +3778,14 @@ mod tests {
             // `vram_reload_gpu`'s shape.
             for holds in [charged_again, charged_again - (2 << 20)] {
                 let nvml_free = COLD_FREE - holds;
-                let held = held_before_load(Qwen38_27b, measured, QWEN27B_PROCESS_STATE_BYTES, Some(holds));
+                let held = held_before_load(Qwen38_27b, measured, eight_lanes, Some(holds));
                 let reload = plan_at(mode, nvml_free + held.bytes, context);
                 assert_eq!(
                     (reload.kv_page_count, reload.budget_bytes),
                     (cold.kv_page_count, cold.budget_bytes),
                     "a per-process figure: context {context}, the process holding {holds}"
                 );
-                let held = held_before_load(Qwen38_27b, measured, QWEN27B_PROCESS_STATE_BYTES, None);
+                let held = held_before_load(Qwen38_27b, measured, eight_lanes, None);
                 let reload = plan_at(mode, nvml_free + held.bytes, context);
                 assert_eq!(
                     reload.budget_bytes,
@@ -3789,6 +3795,25 @@ mod tests {
                 let unadded = plan_at(mode, nvml_free, context);
                 assert!(unadded.kv_page_count < cold.kv_page_count, "the double charge this adds back: context {context}");
             }
+            // GitHub #700: a cold load at one lane, whose teardown leaves the
+            // process holding the context and 8,826,880 B (the RTX 5090
+            // under Windows): with no figure the reload's budget is no more
+            // than the cold start's, where eight lanes' state would add back
+            // 49.9 MB the card does not have.
+            let one_lane = ignis_runtime::qwen27b_state_after(ignis_runtime::Qwen27bLoad {
+                lanes: 1,
+                speculation: Some(ignis_core::Speculation::new(ignis_core::SpeculativeBackend::Dflash2, 7).unwrap()),
+                mixed_graphs: 0,
+            });
+            let nvml_free = COLD_FREE - (context + 8_826_880);
+            let held = held_before_load(Qwen38_27b, measured, one_lane, None);
+            let reload = plan_at(mode, nvml_free + held.bytes, context);
+            assert!(
+                reload.budget_bytes <= cold.budget_bytes,
+                "a one-lane reload budgets {} B against its cold start's {} B: context {context}",
+                reload.budget_bytes,
+                cold.budget_bytes
+            );
         }
     }
 

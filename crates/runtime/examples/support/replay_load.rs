@@ -154,10 +154,11 @@ pub fn load(reader: &Reader, shape: LoadShape) -> Result<Loaded, String> {
         config.retained_device_slots,
     )
     .map_err(|e| format!("model load: {e}"))?;
-    ignis_runtime::note_qwen27b_loaded(
-        config.speculation.and_then(|s| s.round_shapes(config.slot_count).1),
-        reservations.reserved.mixed_graphs,
-    );
+    ignis_runtime::note_qwen27b_loaded(ignis_runtime::Qwen27bLoad {
+        lanes: config.slot_count,
+        speculation: config.speculation,
+        mixed_graphs: reservations.reserved.mixed_graphs,
+    });
     let pool = SeqPool::create_with_speculation(
         &ModelConfig::qwen38_27b(),
         &SeqPoolBudget {
