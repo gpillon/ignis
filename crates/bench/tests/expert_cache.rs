@@ -362,6 +362,7 @@ fn the_16gb_run_launches_a_load_a_pass_and_switches_each_arm_by_a_reload() {
         assert!(figures.pooled_decode_tok_s.is_some() && figures.levers_reported, "{figures:?}");
         assert_eq!(figures.ttft_ms.keys().copied().collect::<Vec<_>>(), [200, 400]);
         assert!(visit.plan.as_ref().is_some_and(|plan| plan.len() == 2), "{:?}", visit.plan);
+        assert_eq!(visit.budget_bytes, Some(15_753_940_042), "the budget the plan was made for");
         assert!(out.join(&visit.dir).join("small-card.json").is_file(), "{}", visit.dir);
     }
     let captured: Vec<String> = record.captures.iter().map(|c| c.arm.label()).collect();
@@ -411,6 +412,7 @@ fn the_32gb_run_raises_the_lanes_for_g3_and_gives_them_back_for_small_card() {
         assert!(g3.c1_tok_s.is_some() && g3.c4_tok_s.is_some() && g3.itl_p99_ms.is_some(), "{g3:?}");
         assert!(out.join(&visit.dir).join("g3.json").is_file());
         assert!(visit.plan.is_some());
+        assert_eq!(visit.budget_bytes, Some(15_753_940_042), "the budget the plan was made for");
     }
     assert_eq!(record.captures.len(), 3, "off and each lend-after value");
     let verdict = expert_cache::verdict(&record);

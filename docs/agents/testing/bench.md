@@ -532,7 +532,7 @@ no default names one.
   | Row | Holds when | Flag |
   |---|---|---|
   | greedy tokens, each on arm against off | identical | |
-  | VRAM plan lines, each leg's visits | identical | |
+  | VRAM plan lines, each leg's visits | identical for equal budgets; for a moved budget, `expert_cache` alone moves, by the difference | |
   | 16 GB decode bytes per token | on ≤ 0.85 × off | `--bytes-per-token-max` |
   | 16 GB pooled decode | on ≥ 1.08 × off | `--decode-16gb-min` |
   | 32 GB pooled decode, each `lend_after` value | on ≥ 0.97 × off | `--decode-32gb-min` |
@@ -549,6 +549,16 @@ no default names one.
   meets g3's threshold the lower p99, an equal one going to small-card's
   higher pooled decode, with its C=1 and C=4 results beside it; when neither
   value meets the threshold the line says so.
+- **The plan lines and the budget.** Each reload re-plans from the VRAM free at that
+  moment, so the budget a plan was made for (`ignis_vram_budget_bytes`, recorded
+  in each visit as `budget_bytes`) may move between two visits of one launch
+  (the short pass on the RTX 5090 saw 30,443,679,744 move to 30,431,096,832
+  between g3's off and on). The plan rule gives the difference to the expert
+  cache: equal budgets must give identical lines; moved budgets pass only when
+  `expert_cache` differs by exactly the budget's difference and no other line
+  moves, the row saying "budget moved by N bytes"; anything else flags the line.
+  A record without the budget is held to identical lines. `compare` reads the
+  off arms the same way.
 - **The baseline.** `--off-only` runs the off arm alone, on a build with or
   without the lever fields: a build of main before the port as the base, the
   ported build as the new. `ignis-bench expert-cache compare` holds the new

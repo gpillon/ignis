@@ -290,6 +290,11 @@ pub struct Visit {
     pub decode_lanes: Option<u64>,
     /// The VRAM plan's lines after the cells, in bytes.
     pub plan: Option<std::collections::BTreeMap<String, u64>>,
+    /// The budget that plan was made for (`ignis_vram_budget_bytes`): each
+    /// reload re-plans from the VRAM free at that moment, so it may move
+    /// between two visits of one launch. Null on a record without it.
+    #[serde(default)]
+    pub budget_bytes: Option<u64>,
     pub small_card: Option<SmallCardFigures>,
     pub g3: Option<G3Figures>,
     /// Where its raw records are, under `--out`.
@@ -480,6 +485,15 @@ impl Row {
         Row { check, threshold, off, on, unit, ratio, ok: ratio.map(holds), detail: None }
     }
 
+    /// An identity of the VRAM plan lines: a pass may carry the note of a
+    /// budget that moved.
+    fn plan(check: String, found: Result<Option<String>, String>) -> Row {
+        let note = found.as_ref().ok().cloned().flatten();
+        let mut row = Row::identity(check, found.map(|_| ()));
+        row.detail = note.or(row.detail);
+        row
+    }
+
     fn identity(check: String, found: Result<(), String>) -> Row {
         let (ok, detail) = match found {
             Ok(()) => (Some(true), None),
@@ -541,26 +555,52 @@ fn same_tokens(a: Option<&ArmCapture>, b: Option<&ArmCapture>) -> Result<(), Str
     Ok(())
 }
 
-/// Whether every plan in `plans` has the same lines: `Err` names a line that
-/// differs, or (empty) says a visit read none.
-fn same_plans<'a>(plans: impl IntoIterator<Item = (String, Option<&'a std::collections::BTreeMap<String, u64>>)>) -> Result<(), String> {
-    let plans: Vec<(String, Option<&std::collections::BTreeMap<String, u64>>)> = plans.into_iter().collect();
-    if plans.is_empty() || plans.iter().any(|(_, plan)| plan.is_none()) {
+/// A visit's plan as `same_plans` reads it: the visit's name, the plan's
+/// lines and the budget the plan was made for.
+type PlanOf<'a> = (String, Option<&'a std::collections::BTreeMap<String, u64>>, Option<u64>);
+
+/// The one line a budget that moved lands on: the plan gives what the other
+/// lines leave to the expert cache.
+const BUDGET_LINE: &str = "expert_cache";
+
+/// Whether every plan in `plans` is the plan of its budget. Each reload
+/// re-plans from the VRAM free at that moment, so a budget may move between
+/// two visits; equal budgets give identical lines, and a moved budget moves
+/// `expert_cache` by the difference and nothing else. `Ok` carries a note
+/// when a budget moved; `Err` names a line that differs, or (empty) says a
+/// visit read none. A visit with no budget read is held to identical lines.
+fn same_plans<'a>(plans: impl IntoIterator<Item = PlanOf<'a>>) -> Result<Option<String>, String> {
+    let plans: Vec<PlanOf> = plans.into_iter().collect();
+    if plans.is_empty() || plans.iter().any(|(_, plan, _)| plan.is_none()) {
         return Err(String::new());
     }
-    let (first_name, first) = (&plans[0].0, plans[0].1.unwrap());
-    for (name, plan) in &plans[1..] {
+    let (first_name, first, first_budget) = (&plans[0].0, plans[0].1.unwrap(), plans[0].2);
+    let mut note = None;
+    for (name, plan, budget) in &plans[1..] {
         let plan = plan.unwrap();
+        let moved = first_budget.zip(*budget).filter(|(a, b)| a != b).map(|(a, b)| i128::from(b) - i128::from(a));
+        let explains = |line: &str| moved.filter(|_| line == BUDGET_LINE).unwrap_or(0);
         let lines: std::collections::BTreeSet<&String> = first.keys().chain(plan.keys()).collect();
-        if let Some(line) = lines.into_iter().find(|line| first.get(*line) != plan.get(*line)) {
+        let differs = |line: &&String| {
+            let (a, b) = (first.get(*line), plan.get(*line));
+            match (a, b) {
+                (Some(a), Some(b)) => i128::from(*a) + explains(line) != i128::from(*b),
+                (a, b) => a != b,
+            }
+        };
+        if let Some(line) = lines.into_iter().find(differs) {
+            let budget_note = moved.map_or(String::new(), |by| format!("; the budget moved by {by} bytes, which {BUDGET_LINE} alone takes"));
             return Err(format!(
-                "line {line}: {} at {first_name}, {} at {name}",
+                "line {line}: {} at {first_name}, {} at {name}{budget_note}",
                 first.get(line).map_or("absent".to_string(), |b| format!("{b} bytes")),
                 plan.get(line).map_or("absent".to_string(), |b| format!("{b} bytes"))
             ));
         }
+        if let Some(by) = moved {
+            note.get_or_insert_with(|| format!("budget moved by {by} bytes between {first_name} and {name}, absorbed by {BUDGET_LINE}"));
+        }
     }
-    Ok(())
+    Ok(note)
 }
 
 fn visit_name(v: &Visit) -> String {
@@ -581,9 +621,9 @@ pub fn verdict(record: &Record) -> Verdict {
     }
     if !ons.is_empty() {
         for leg in [Leg::SmallCard, Leg::G3] {
-            let plans = record.visits.iter().filter(|v| v.leg == leg).map(|v| (visit_name(v), v.plan.as_ref()));
+            let plans = record.visits.iter().filter(|v| v.leg == leg).map(|v| (visit_name(v), v.plan.as_ref(), v.budget_bytes));
             if record.visits.iter().any(|v| v.leg == leg) {
-                rows.push(Row::identity(format!("VRAM plan lines, on vs off ({})", leg.name()), same_plans(plans)));
+                rows.push(Row::plan(format!("VRAM plan lines, on vs off ({})", leg.name()), same_plans(plans)));
             }
         }
     }
@@ -716,12 +756,12 @@ pub fn compare(base: &Record, new: &Record, within_pct: f64) -> Result<Vec<Row>,
     )];
     rows.push(Row::identity("greedy tokens, off".into(), same_tokens(base.capture(Arm::OFF), new.capture(Arm::OFF))));
     for leg in [Leg::SmallCard, Leg::G3] {
-        fn offs<'r>(r: &'r Record, leg: Leg, side: &str) -> Vec<(String, Option<&'r std::collections::BTreeMap<String, u64>>)> {
-            r.visits.iter().filter(|v| v.leg == leg && v.arm == Arm::OFF).map(|v| (format!("{side} pass {}", v.pass), v.plan.as_ref())).collect()
+        fn offs<'r>(r: &'r Record, leg: Leg, side: &str) -> Vec<PlanOf<'r>> {
+            r.visits.iter().filter(|v| v.leg == leg && v.arm == Arm::OFF).map(|v| (format!("{side} pass {}", v.pass), v.plan.as_ref(), v.budget_bytes)).collect()
         }
         let (b, n) = (offs(base, leg, "base"), offs(new, leg, "new"));
         if !b.is_empty() || !n.is_empty() {
-            rows.push(Row::identity(format!("VRAM plan lines, off ({})", leg.name()), same_plans(b.into_iter().chain(n))));
+            rows.push(Row::plan(format!("VRAM plan lines, off ({})", leg.name()), same_plans(b.into_iter().chain(n))));
         }
     }
     Ok(rows)
@@ -1005,10 +1045,12 @@ fn write_json(path: &std::path::Path, value: &impl Serialize) -> Result<(), Stri
     std::fs::write(path, json + "\n").map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// The VRAM plan's lines at `metrics`' listener; `None` when it reads none.
-fn plan_at(metrics: &str) -> Option<std::collections::BTreeMap<String, u64>> {
+/// The VRAM plan's lines at `metrics`' listener and the budget it was made
+/// for; `None` when it reads no lines.
+fn plan_at(metrics: &str) -> Option<(std::collections::BTreeMap<String, u64>, Option<u64>)> {
     let text = crate::client::HttpEndpoint::with_timeout(metrics, Some(std::time::Duration::from_secs(30))).get_text("/metrics").ok()?;
-    Some(crate::small_card::Metrics::parse(&text).vram_plan()).filter(|plan| !plan.is_empty())
+    let metrics = crate::small_card::Metrics::parse(&text);
+    Some(metrics.vram_plan()).filter(|plan| !plan.is_empty()).map(|plan| (plan, metrics.vram_budget_bytes()))
 }
 
 /// What one visit needs beside its step.
@@ -1033,6 +1075,7 @@ impl Visiting<'_> {
             levers: Default::default(),
             decode_lanes: None,
             plan: None,
+            budget_bytes: None,
             small_card: None,
             g3: None,
             dir: rel,
@@ -1099,6 +1142,7 @@ impl Visiting<'_> {
             }
         }
         visit.plan = report.plan.reserved_bytes_by_line.clone().filter(|plan| !plan.is_empty());
+        visit.budget_bytes = report.plan.budget_bytes;
         if version.is_none() {
             version.clone_from(&report.server.version);
         }
@@ -1133,7 +1177,7 @@ impl Visiting<'_> {
         let (figures, errors) = g3_figures(&record);
         visit.errors.extend(errors);
         visit.g3 = Some(figures);
-        visit.plan = plan_at(&self.launched.metrics);
+        (visit.plan, visit.budget_bytes) = plan_at(&self.launched.metrics).map_or((None, None), |(plan, budget)| (Some(plan), budget));
     }
 }
 
@@ -1529,6 +1573,7 @@ mod tests {
             levers: Default::default(),
             decode_lanes: Some(1),
             plan: Some(plan_lines(4_000_000_000)),
+            budget_bytes: Some(15_753_940_042),
             small_card: Some(SmallCardFigures {
                 pooled_decode_tok_s: Some(pooled),
                 decode_tokens: 1000,
@@ -1677,6 +1722,78 @@ mod tests {
         assert_eq!(flags.len(), 2, "{flags:?}");
         assert_eq!(flags[0], "greedy tokens, on vs off: canary b differs at token 1");
         assert!(flags[1].starts_with("VRAM plan lines, on vs off (small-card): line kv_pool: 4000000000 bytes at pass 1 off, 4100000000 bytes at pass 1 on"), "{flags:?}");
+    }
+
+    /// `plan_lines` with an expert cache, made for `budget`.
+    fn replanned(visit: &mut Visit, budget: u64, expert_cache: u64) {
+        let mut plan = plan_lines(4_000_000_000);
+        plan.insert("expert_cache".into(), expert_cache);
+        visit.plan = Some(plan);
+        visit.budget_bytes = Some(budget);
+    }
+
+    #[test]
+    fn equal_budgets_and_identical_lines_hold_with_no_note() {
+        let mut run = good_16gb();
+        for v in &mut run.visits {
+            replanned(v, 30_443_679_744, 8_000_000_000);
+        }
+        let verdict = verdict(&run);
+        let plan = row(&verdict, "VRAM plan lines, on vs off (small-card)");
+        assert_eq!((plan.ok, plan.detail.as_deref()), (Some(true), None));
+    }
+
+    #[test]
+    fn a_budget_that_moved_is_held_when_the_expert_cache_takes_the_difference_and_says_so() {
+        let mut run = good_16gb();
+        for v in &mut run.visits {
+            replanned(v, 30_443_679_744, 8_000_000_000);
+        }
+        replanned(&mut run.visits[1], 30_431_096_832, 8_000_000_000 - 12_582_912);
+        let verdict = verdict(&run);
+        let plan = row(&verdict, "VRAM plan lines, on vs off (small-card)");
+        assert_eq!(plan.ok, Some(true), "{plan:?}");
+        assert_eq!(
+            plan.detail.as_deref(),
+            Some("budget moved by -12582912 bytes between pass 1 off and pass 1 on, absorbed by expert_cache")
+        );
+        assert!(verdict.flags().is_empty());
+    }
+
+    #[test]
+    fn a_budget_that_moved_with_another_line_moved_too_is_flagged_by_that_line() {
+        let mut run = good_16gb();
+        for v in &mut run.visits {
+            replanned(v, 30_443_679_744, 8_000_000_000);
+        }
+        replanned(&mut run.visits[1], 30_431_096_832, 8_000_000_000 - 12_582_912);
+        run.visits[1].plan.as_mut().unwrap().insert("kv_pool".into(), 4_100_000_000);
+        let flags = verdict(&run).flags();
+        assert_eq!(flags.len(), 1, "{flags:?}");
+        assert!(flags[0].starts_with("VRAM plan lines, on vs off (small-card): line kv_pool: 4000000000 bytes at pass 1 off, 4100000000 bytes at pass 1 on"), "{flags:?}");
+        // and the expert cache moving by something else than the budget does
+        let mut run = good_16gb();
+        for v in &mut run.visits {
+            replanned(v, 30_443_679_744, 8_000_000_000);
+        }
+        replanned(&mut run.visits[1], 30_431_096_832, 8_000_000_000 - 1);
+        let flags = verdict(&run).flags();
+        assert!(flags[0].starts_with("VRAM plan lines, on vs off (small-card): line expert_cache:"), "{flags:?}");
+        assert!(flags[0].contains("the budget moved by -12582912 bytes"), "{flags:?}");
+    }
+
+    #[test]
+    fn the_baseline_comparison_holds_a_moved_budget_the_same_way() {
+        let (mut base, mut new) = (good_16gb(), good_16gb());
+        for v in &mut base.visits {
+            replanned(v, 30_443_679_744, 8_000_000_000);
+        }
+        for v in &mut new.visits {
+            replanned(v, 30_431_096_832, 8_000_000_000 - 12_582_912);
+        }
+        let rows = compare(&base, &new, 3.0).unwrap();
+        let plan = rows.iter().find(|r| r.check == "VRAM plan lines, off (small-card)").unwrap();
+        assert_eq!(plan.ok, Some(true), "{plan:?}");
     }
 
     #[test]
