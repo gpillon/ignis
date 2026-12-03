@@ -95,9 +95,19 @@ async fn a_scalar_reads_its_evidence_without_being_told_a_width() {
             let billed = response["usage"]["output_tokens"].as_u64().expect("a count");
             let read_right = (value - truth).abs() <= 1e-9;
             let verdict = if read_right { "ok" } else { "WRONG" };
+            // A negative's sign is its own draw in the trace, counted in
+            // `uncertainty`; a positive draws none (GitHub #670).
+            let sign = answer["sign"]["probability"].as_f64();
             println!(
-                "{name:9} truth={truth:8} -> {value:8} text={text:8} tokens={billed} unc={:.4}  {verdict} on {}",
+                "{name:9} truth={truth:8} -> {value:8} text={text:8} tokens={billed} unc={:.4} sign={}  {verdict} on {}",
                 answer["uncertainty"].as_f64().unwrap_or(f64::NAN),
+                sign.map_or("-".to_owned(), |p| format!("{p:.4}")),
+                arm.name
+            );
+            assert_eq!(
+                sign.is_some(),
+                text.starts_with('-'),
+                "{name} on {}: a negative answer carries its sign and a positive none: {response}",
                 arm.name
             );
             if !read_right {
