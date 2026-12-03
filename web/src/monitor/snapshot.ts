@@ -178,6 +178,14 @@ export type ExpertResidency = {
   stall: Record<ExpertPhase, number | null>;
   /** The LRU's slots per class: reserved at load, a pinned hot set's not among them (ADR 0055), and holding a projection now (null from a server without occupancy). */
   slots: Record<ExpertClass, { capacity: number | null; inUse: number | null }>;
+  /** Extents rebalancing moved between classes (spec #781; null from a server without it). */
+  transfers: number | null;
+  /** The lending levers (spec #781): bytes of LRU slots lent from the prefill staging ring now (a gauge), then the lends, the hand-backs, the projections they evicted and the bytes they copied VRAM to VRAM. Null from a load that does not lend, or a server without them. */
+  lentBytes: number | null;
+  lends: number | null;
+  handBacks: number | null;
+  handBackEvictions: number | null;
+  handBackRelocatedBytes: number | null;
 };
 
 /** Flash-Next's n-gram rows (GitHub #302): staged by source, and the file reads behind them. */
@@ -382,6 +390,12 @@ const EXPERT_FAMILIES = {
   bytesMoved: "ignis_expert_bytes_moved_total",
   stall: "ignis_expert_residency_stall_seconds_total",
   slots: "ignis_expert_cache_slots",
+  transfers: "ignis_expert_cache_transfers_total",
+  lentBytes: "ignis_expert_cache_lent_bytes",
+  lends: "ignis_expert_cache_lends_total",
+  handBacks: "ignis_expert_cache_hand_backs_total",
+  handBackEvictions: "ignis_expert_cache_hand_back_evictions_total",
+  handBackRelocatedBytes: "ignis_expert_cache_hand_back_relocated_bytes_total",
 } as const;
 
 /** The n-gram families (GitHub #302). */
@@ -592,6 +606,12 @@ export function readSnapshot({ families }: Exposition): Snapshot {
           { capacity: byLabels(EXPERT_FAMILIES.slots, { class: cls, state: "capacity" }), inUse: byLabels(EXPERT_FAMILIES.slots, { class: cls, state: "in_use" }) },
         ]),
       ) as ExpertResidency["slots"],
+      transfers: valueOf(EXPERT_FAMILIES.transfers),
+      lentBytes: valueOf(EXPERT_FAMILIES.lentBytes),
+      lends: valueOf(EXPERT_FAMILIES.lends),
+      handBacks: valueOf(EXPERT_FAMILIES.handBacks),
+      handBackEvictions: valueOf(EXPERT_FAMILIES.handBackEvictions),
+      handBackRelocatedBytes: valueOf(EXPERT_FAMILIES.handBackRelocatedBytes),
     };
   }
   if (families.has(NGRAM_FAMILIES.rows)) {
@@ -791,6 +811,11 @@ export function counterValues(s: Snapshot): (number | null)[] {
     s.experts?.prefetchUsed ?? null,
     ...EXPERT_PHASES.map((phase) => s.experts?.bytesMoved[phase] ?? null),
     ...EXPERT_PHASES.map((phase) => s.experts?.stall[phase] ?? null),
+    s.experts?.transfers ?? null,
+    s.experts?.lends ?? null,
+    s.experts?.handBacks ?? null,
+    s.experts?.handBackEvictions ?? null,
+    s.experts?.handBackRelocatedBytes ?? null,
     ...NGRAM_SOURCES.map((source) => s.ngram?.rows[source] ?? null),
     s.ngram?.reads ?? null,
     s.ngram?.readBytes ?? null,

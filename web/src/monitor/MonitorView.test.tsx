@@ -152,7 +152,11 @@ describe("MonitorView", () => {
     const later = FLASH_NEXT_EXPOSITION.replace('ignis_expert_cache_hits_total{class="gate_up_k2",phase="decode"} 4000', 'ignis_expert_cache_hits_total{class="gate_up_k2",phase="decode"} 4900')
       .replace('ignis_expert_cache_misses_total{class="down_k3",phase="decode"} 300', 'ignis_expert_cache_misses_total{class="down_k3",phase="decode"} 400')
       .replace("ignis_decoded_tokens_total 12400", "ignis_decoded_tokens_total 12450")
-      .replace('ignis_expert_residency_stall_seconds_total{phase="decode"} 18.6', 'ignis_expert_residency_stall_seconds_total{phase="decode"} 18.7');
+      .replace('ignis_expert_residency_stall_seconds_total{phase="decode"} 18.6', 'ignis_expert_residency_stall_seconds_total{phase="decode"} 18.7')
+      .replace("ignis_expert_cache_lends_total 12", "ignis_expert_cache_lends_total 33")
+      .replace("ignis_expert_cache_hand_backs_total 11", "ignis_expert_cache_hand_backs_total 32")
+      .replace("ignis_expert_cache_transfers_total 3", "ignis_expert_cache_transfers_total 5")
+      .replace("ignis_expert_cache_hand_back_relocated_bytes_total 15000000000", "ignis_expert_cache_hand_back_relocated_bytes_total 15429496729");
     const flashNext = applyScrape(applyScrape(initialMonitor(), { kind: "ok", text: FLASH_NEXT_EXPOSITION }, now - 10_000, 3), { kind: "ok", text: later }, now, 4);
     const html = renderToStaticMarkup(<MonitorView state={flashNext} />);
     expect(html).toContain('aria-label="Expert residency"');
@@ -169,6 +173,22 @@ describe("MonitorView", () => {
     expect(html).toContain("2.0 ms");
     expect(html).toContain("1.0%");
     expect(html).not.toContain("not in ADR 0017");
+    // The levers (spec #781): 1.47 GiB lent now, 21 lends and 21 hand-backs and 2 extents moved in the window, 410 MiB copied on the card.
+    expect(html).toContain("Lent now");
+    expect(html).toContain("1.47 GiB");
+    expect(html).toContain("Lends · hand-backs, last");
+    expect(html).toContain("21 · 21");
+    expect(html).toContain("Extents moved, last");
+    expect(html).toContain("The capacity moves with rebalancing and lending, and includes the slots lent now.");
+    expect(html).toContain("The hand-backs copied 410 MiB on the card");
+
+    // A load that exports none of the series: the figures say no figure, the rest of the card stays.
+    const bareText = FLASH_NEXT_EXPOSITION.split("\n").filter((line) => !/ignis_expert_cache_(lent_bytes|lends|hand_back|transfers)/.test(line)).join("\n");
+    const bare = renderToStaticMarkup(<MonitorView state={applyScrape(applyScrape(initialMonitor(), { kind: "ok", text: bareText }, now - 10_000, 3), { kind: "ok", text: bareText }, now, 4)} />);
+    expect(bare).toContain("Lent now");
+    expect(bare).not.toContain("1.47 GiB");
+    expect(bare).not.toContain("The hand-backs copied");
+    expect(bare).toContain("Stall per token");
 
     const dense = applyScrape(initialMonitor(), { kind: "ok", text: IGNIS_EXPOSITION }, now, 2);
     const html27b = renderToStaticMarkup(<MonitorView state={dense} />);

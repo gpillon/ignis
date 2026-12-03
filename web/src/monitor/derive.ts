@@ -171,6 +171,12 @@ export type Experts = {
   stallShare: number | null;
   /** Seconds waited on demand copies, both phases. */
   stall: Tally;
+  /** The cache's levers (spec #781): the lent bytes now (a gauge), the window's lends and hand-backs, the extents rebalancing moved, and the bytes the hand-backs copied on the card. */
+  lentBytes: number | null;
+  lends: Tally;
+  handBacks: Tally;
+  transfers: Tally;
+  handBackRelocatedBytes: Tally;
   /** Each K class: its slots, and its hits and misses over both phases. */
   classes: { cls: ExpertClass; slots: Meter; hits: Tally; misses: Tally }[];
 };
@@ -651,6 +657,11 @@ export function deriveExperts(points: Point[], since: number): Experts {
     ),
     stallShare: rollingRate(points, stall, RATE_SPAN_MS).at(-1) ?? null,
     stall: tally(stall),
+    lentBytes: last.experts?.lentBytes ?? null,
+    lends: tally((s) => s.experts?.lends ?? null),
+    handBacks: tally((s) => s.experts?.handBacks ?? null),
+    transfers: tally((s) => s.experts?.transfers ?? null),
+    handBackRelocatedBytes: tally((s) => s.experts?.handBackRelocatedBytes ?? null),
     classes: EXPERT_CLASSES.map((cls) => {
       const slots = last.experts?.slots[cls] ?? { capacity: null, inUse: null };
       const both = (family: "hits" | "misses"): CounterPick => (s) => (s.experts ? sumKnown(EXPERT_PHASES.map((phase) => s.experts![family][cls][phase])) : null);

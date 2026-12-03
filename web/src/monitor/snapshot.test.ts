@@ -153,10 +153,10 @@ ignis_retained_state_hits_total{tier="tape",kind="prefix"} 1
     // Flash-Next's 32 expert hit and miss series, 2 prefetch, 2 bytes, 2
     // stall (GitHub #306), 2 n-gram rows, 2 reads, the 3 speculative totals, the 3 round shapes (#689, the mixed one #719) and the split rounds (#690)
     // (GitHub #307), the image jobs' 6 outcomes (timed_out since ADR 0058), images, 4 phases and duration count (GitHub #324), the loop guard's watched, looped, 7 outcomes, tokens and score count with the budget's closes (GitHub #330), the structured output's 3 types (tool since #611) by 3 counters and repair count (#593), the tool calls' 3 outcomes, 6 kinds and strict tools outside the subset (#608) with the values split (#610) and the keys held would close (#641), and 2 histogram counts. The speech model's 8 transcription series, audio seconds and wait count (spec speech/02).
-    expect(counterValues(empty)).toHaveLength(161);
+    expect(counterValues(empty)).toHaveLength(166);
     expect(counterValues(moved).filter((v) => v !== null)).toHaveLength(40);
     const flashNext = readSnapshot(parseExposition(FLASH_NEXT_EXPOSITION));
-    expect(counterValues(flashNext).filter((v) => v !== null)).toHaveLength(82);
+    expect(counterValues(flashNext).filter((v) => v !== null)).toHaveLength(87);
     // The slots are gauges: occupancy falls on no restart.
     expect(counterValues(flashNext)).not.toContain(2999);
     expect(counterValues(moved)).toContain(41_200);
@@ -184,6 +184,13 @@ ignis_retained_state_hits_total{tier="tape",kind="prefix"} 1
     expect(experts.stall).toEqual({ decode: 18.6, prefill: 40.25 });
     expect(experts.slots.down_k2).toEqual({ capacity: 3000, inUse: 2999 });
     expect(experts.slots.down_k4).toEqual({ capacity: 0, inUse: 0 });
+    // The levers (spec #781): the lent bytes gauge, the lending counters and the extents rebalancing moved.
+    expect(experts.lentBytes).toBe(1_574_649_856);
+    expect(experts.lends).toBe(12);
+    expect(experts.handBacks).toBe(11);
+    expect(experts.handBackEvictions).toBe(20_100);
+    expect(experts.handBackRelocatedBytes).toBe(15_000_000_000);
+    expect(experts.transfers).toBe(3);
     expect(s.ngram).toEqual({ rows: { hot: 190_000, file: 10_000 }, reads: 6000, readBytes: 24_576_000 });
   });
 
@@ -339,6 +346,16 @@ ignis_tool_calls_total{outcome="cut"} 1
       .join("\n");
     const s = readSnapshot(parseExposition(text));
     expect(s.experts?.slots.gate_up_k4).toEqual({ capacity: 400, inUse: null });
+  });
+
+  it("reads the levers as absent from a server that does not export them, the rest of the cache still read (spec #781)", () => {
+    const text = FLASH_NEXT_EXPOSITION.split("\n")
+      .filter((line) => !/ignis_expert_cache_(lent_bytes|lends|hand_back|transfers)/.test(line))
+      .join("\n");
+    const s = readSnapshot(parseExposition(text));
+    expect(s.experts).not.toBeNull();
+    expect(s.experts).toMatchObject({ transfers: null, lentBytes: null, lends: null, handBacks: null, handBackEvictions: null, handBackRelocatedBytes: null });
+    expect(s.experts?.slots.down_k2).toEqual({ capacity: 3000, inUse: 2999 });
   });
 
   it("lists an expert class or n-gram source the contract does not name", () => {
