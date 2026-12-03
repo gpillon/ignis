@@ -332,13 +332,29 @@ make bench-overtake OVERTAKE_SHARE=20   # share 0, then 20
   sends its first turn with a `read_file` tool; when the model calls it the
   harness plays the tool itself, returning one fixed file, and sends the turn
   after it. Two neighbour requests of fixed work (a 128-token count) follow
-  200 ms behind the first turn and wait in the queue: neighbour 1 too big to
+  200 ms behind the first turn and wait for a lane: neighbour 1 too big to
   overtake, a prompt of its own per run 512 tokens past the wider of the
   prefill chunk (`model.prefill_chunk` in `GET /v1/config`) and the solo width
   the load runs (`prefill_chunk_solo` of the loaded model in `GET /v1/models`,
   a number even when configured `auto`), and neighbour 2 short. A server that
   reports no solo width leaves only a numeric configured one to size by, and
   the table says neighbour 1 may then fit it. Greedy, thinking off.
+- **A refusal is waited out.** Over HTTP nothing queues: a request the engine
+  has no lane for is answered `503 engine_full` with a `Retry-After`, and the
+  client's retry is the admission ([the API](../../user/api/index.md)). Every
+  request of the scene (the long prompt, both turns, both neighbours) is
+  resent after its `Retry-After`, as an OpenAI SDK resends it, with no switch:
+  `replay --retry-engine-full`'s policy, on by default here. Each wait is at
+  most `--retry-max-wait` seconds (30), a request is resent at most
+  `--retry-max` times (100) and waits at most `--retry-total-wait` seconds in
+  all (300 here, against the replay's 600: at share 0 on two lanes a neighbour
+  waits out the whole long prefill, about 40 s under `rtx-16gb` on the RTX
+  5090); `--retry-max 0` turns it off. Only `engine_full` is resent. A
+  request's time runs from its first send, its waits included, as its client
+  lives it. So a profile of two lanes (`rtx-16gb`: one stays the long prompt's,
+  the conversation takes the other) measures the neighbours rather than
+  voiding the run: their times hold the wait for a lane, and a turn of the
+  conversation a neighbour took the lane from holds its wait too.
 - **The two runs.** Share 0, then the configured share (`OVERTAKE_SHARE` or
   `--share` names another; a server whose share is 0 needs one). Each is
   switched by `PATCH /v1/config` (`model.overtake_share`) and the reload it
@@ -358,6 +374,11 @@ make bench-overtake OVERTAKE_SHARE=20   # share 0, then 20
   share 0 to the share, the shares measured, the allowance and the decode share
   it used, neighbour 1's length, the card profile the server runs under (read
   from `/v1/config/origins`), and `--out <overtake.json>` writes the record.
+  A time that holds a wait after a refusal is marked `*`, and the lines under
+  the table name, per run, each request refused, how many times and how long it
+  waited; the record lists them per run in `refused` (`request`, `retries`,
+  `retry_wait_ms`: the waiting slept, not the refused round trips), absent
+  when no request was refused.
 - **The flags.** A long prompt slowed beyond what the shares allow: overtakes
   take at most `s` of its prefill time, and each overtaking call waits out the
   decode share `d` while lanes decode, so its prefill may be
@@ -369,8 +390,10 @@ make bench-overtake OVERTAKE_SHARE=20   # share 0, then 20
   stop decoding; the
   allowance holds no term for that, and the table says so. A short conversation that did
   not improve: its full reply at the share must be `--improve` percent shorter
-  than at 0 (5). A failed request, a conversation that made no tool call, a long
-  prompt that was not cold, or a share not taken is a void, not a flag. Exit 0 is
+  than at 0 (5). A failed request (one still refused when the retry policy
+  ends, its void naming its resends, among them), a conversation that made no
+  tool call, a long prompt that was not cold, or a share not taken is a void,
+  not a flag. Exit 0 is
   no flag, 2 a flag, 1 a void scenario.
 - **The GPU lock.** The server holds it: `make start` takes it and `make stop`
   frees it, so the bench, a client, does not take it a second time (`make
@@ -387,7 +410,9 @@ make bench-overtake OVERTAKE_SHARE=20   # share 0, then 20
   make bench-overtake
   ```
 
-  The record names the profile the server reports. The server's own load options
+  The record names the profile the server reports. Its two lanes refuse the
+  neighbours while the long prompt and the conversation hold them, and the
+  bench waits the refusals out (above). The server's own load options
   (`MAX_CONTEXT`, `SPEC`, ...) are `make start`'s, as for any bench.
 - **Prompts the server rejects.** The long prompt must fit the loaded context:
   under a profile that adapts the context below 120,000 tokens, give

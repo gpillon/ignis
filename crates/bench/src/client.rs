@@ -175,6 +175,16 @@ pub struct Queueing {
     pub wait_ms: f64,
 }
 
+impl Queueing {
+    /// Sleep `wait` before a resend, and count it.
+    fn wait_out(&mut self, wait: Duration) {
+        let slept = Instant::now();
+        std::thread::sleep(wait);
+        self.retries += 1;
+        self.wait_ms += ms_since(slept);
+    }
+}
+
 /// Opt-in retry of a `503` `engine_full` refusal (`--retry-engine-full`).
 /// The HTTP front end never queues a request it cannot admit: the client's
 /// retry, after the `Retry-After` it was told, is the admission.
@@ -215,6 +225,21 @@ impl RetryPolicy {
         }
         Some(retry_wait(retry_after, self.max_wait).min(Duration::from_secs_f64(left / 1000.0)))
     }
+
+    /// How long to wait before resending a request refused with `status`
+    /// and `body` (its `Retry-After` header `retry_after`), after the
+    /// `queueing` it went through so far; `None`: give up, the refusal is
+    /// not a `503` `engine_full`, or the count or the budget is spent.
+    fn wait_after(&self, status: reqwest::StatusCode, body: &str, retry_after: Option<&str>, queueing: &Queueing) -> Option<Duration> {
+        (status == reqwest::StatusCode::SERVICE_UNAVAILABLE && is_engine_full(body) && queueing.retries < self.max_retries)
+            .then(|| self.next_wait(retry_after, queueing.wait_ms))
+            .flatten()
+    }
+}
+
+/// A response's `Retry-After` header, as sent.
+fn retry_after(response: &Response) -> Option<String> {
+    response.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).map(str::to_string)
 }
 
 /// How long to wait before resending a refused request: the response's
@@ -663,9 +688,7 @@ impl HttpEndpoint {
             return Ok(response);
         }
         let text = response.text().unwrap_or_default();
-        let value: Option<serde_json::Value> = serde_json::from_str(&text).ok();
-        let message = value.as_ref().and_then(|v| v.pointer("/error/message")).and_then(|m| m.as_str()).unwrap_or(&text);
-        Err(format!("{verb} {url} -> {status}: {message}"))
+        Err(refused(&verb, &url, status, &text))
     }
 
     /// `POST <base><path>` with the JSON `body`, the answer left open as a
@@ -673,10 +696,48 @@ impl HttpEndpoint {
     /// read (an SSE stream), on this endpoint's deadline. A status other
     /// than 2xx is an `Err` naming it and the server's message.
     pub fn open_stream(&self, path: &str, body: &serde_json::Value) -> Result<(Instant, Box<dyn BufRead + Send>), String> {
-        let start = Instant::now();
-        let response = self.send(reqwest::Method::POST, path, body)?;
-        Ok((start, Box::new(std::io::BufReader::new(response))))
+        self.open_stream_queued(path, body).0
     }
+
+    /// [`HttpEndpoint::open_stream`], waiting out and resending a `503`
+    /// `engine_full` when [`HttpEndpoint::with_retry`] asked for it. The
+    /// instant is the *first* send's, so a time read from it holds the
+    /// waits, as the client lives them (a replay's [`Outcome`] is timed from
+    /// the attempt admitted instead); the [`Queueing`] is reported even when
+    /// the request finally failed.
+    pub fn open_stream_queued(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> (Result<(Instant, Box<dyn BufRead + Send>), String>, Queueing) {
+        let url = format!("{}{path}", self.base_url);
+        let start = Instant::now();
+        let mut queueing = Queueing::default();
+        loop {
+            let response = match self.client.post(&url).json(body).send() {
+                Ok(response) => response,
+                Err(e) => return (Err(transport_error("POST", &url, "send", &e)), queueing),
+            };
+            let status = response.status();
+            if status.is_success() {
+                return (Ok((start, Box::new(std::io::BufReader::new(response)))), queueing);
+            }
+            let retry_after = retry_after(&response);
+            let text = response.text().unwrap_or_default();
+            match self.retry.and_then(|policy| policy.wait_after(status, &text, retry_after.as_deref(), &queueing)) {
+                Some(wait) => queueing.wait_out(wait),
+                None => return (Err(refused("POST", &url, status, &text)), queueing),
+            }
+        }
+    }
+}
+
+/// What a refused request says: the status and the server's
+/// `error.message`, or its whole body when it has none.
+fn refused(verb: &str, url: &str, status: reqwest::StatusCode, text: &str) -> String {
+    let value: Option<serde_json::Value> = serde_json::from_str(text).ok();
+    let message = value.as_ref().and_then(|v| v.pointer("/error/message")).and_then(|m| m.as_str()).unwrap_or(text);
+    format!("{verb} {url} -> {status}: {message}")
 }
 
 /// The `/v1/chat/completions` JSON body for `req` (GitHub #68: `enable_thinking`
@@ -926,26 +987,10 @@ impl HttpEndpoint {
                 };
                 return (outcome, queueing);
             }
-            let retry_after = resp
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
+            let retry_after = retry_after(&resp);
             let detail = resp.text().unwrap_or_default();
-            let wait = self.retry.and_then(|policy| {
-                (status == reqwest::StatusCode::SERVICE_UNAVAILABLE
-                    && is_engine_full(&detail)
-                    && queueing.retries < policy.max_retries)
-                    .then(|| policy.next_wait(retry_after.as_deref(), queueing.wait_ms))
-                    .flatten()
-            });
-            match wait {
-                Some(wait) => {
-                    let slept = Instant::now();
-                    std::thread::sleep(wait);
-                    queueing.retries += 1;
-                    queueing.wait_ms += ms_since(slept);
-                }
+            match self.retry.and_then(|policy| policy.wait_after(status, &detail, retry_after.as_deref(), &queueing)) {
+                Some(wait) => queueing.wait_out(wait),
                 None => return (Err(format!("POST {url} -> {status}: {detail}")), queueing),
             }
         }

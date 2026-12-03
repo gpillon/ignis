@@ -2,17 +2,20 @@
 //! transport against an in-process fake server: the scene (a long prompt with
 //! an image, a short conversation with one tool call the harness plays, two
 //! neighbours), the share switched through `PATCH /v1/config` with a reload and
-//! read back, the timing and the flags. CPU-only (ADR 0006): the fake's queue
-//! is a sleep, so what is tested is the scenario's logic, not the scheduler.
+//! read back, the timing and the flags, and a `503 engine_full` resent after
+//! its `Retry-After` (#327: the HTTP API never queues, the retry is the
+//! admission). CPU-only (ADR 0006): the fake's queue is a sleep, so what is
+//! tested is the scenario's logic, not the scheduler.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::extract::State;
 use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use ignis_bench::overtake::{self, Options, Report, FILE_CONTENT};
+use ignis_bench::overtake::{self, Options, Report, SceneRequest, FILE_CONTENT};
 use ignis_bench::ttft::PromptTemplate;
 use serde_json::{json, Value};
 
@@ -25,6 +28,9 @@ const WORK: Duration = Duration::from_millis(40);
 /// `/v1/models` reports the load runs (`/v1/config` says `auto`).
 const CHUNK: u64 = 64;
 const SOLO: u64 = 96;
+/// Each wait the retry tests allow: the fake says `Retry-After: 1`, as the
+/// server does, and the policy bounds the wait to this.
+const WAIT_CAP: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Copy)]
 struct Knobs {
@@ -38,9 +44,24 @@ struct Knobs {
     take_patch: bool,
     /// The server's file sets `model.overtake_share`; false: its profile does.
     share_in_file: bool,
+    /// How many times a run the short neighbour is refused before it is served.
+    refuse_neighbour_2: u32,
+    /// How many times a run the conversation's second turn is refused.
+    refuse_second_turn: u32,
+    /// The refusals' `error.code`: `engine_full` is the full engine's.
+    refusal_code: &'static str,
 }
 
-const GOOD: Knobs = Knobs { stretch: 1.0, others_wait: true, tool_call: true, take_patch: true, share_in_file: false };
+const GOOD: Knobs = Knobs {
+    stretch: 1.0,
+    others_wait: true,
+    tool_call: true,
+    take_patch: true,
+    share_in_file: false,
+    refuse_neighbour_2: 0,
+    refuse_second_turn: 0,
+    refusal_code: "engine_full",
+};
 
 struct Inner {
     share: u8,
@@ -51,6 +72,11 @@ struct Inner {
     patches: Vec<Option<u8>>,
     requests: Vec<Value>,
     long_ready_at: Option<Instant>,
+    /// This run's refusals so far, of neighbour 2 and of the second turn;
+    /// a `PATCH`, which begins each run, clears them.
+    refused: [u32; 2],
+    /// Every refusal sent.
+    refusals: u32,
 }
 
 struct Fake {
@@ -94,6 +120,7 @@ async fn patch_config(State(fake): State<Shared>, Json(body): Json<Value>) -> (S
     let asked = asked.as_u64().map(|share| share as u8);
     let mut inner = fake.inner.lock().unwrap();
     inner.patches.push(asked);
+    inner.refused = [0, 0];
     if fake.knobs.take_patch {
         inner.share = asked.unwrap_or(inner.base_share);
     }
@@ -128,13 +155,32 @@ fn tool_call() -> Vec<Value> {
     ]
 }
 
-async fn completions(State(fake): State<Shared>, Json(body): Json<Value>) -> impl axum::response::IntoResponse {
+/// The server's refusal of a request it cannot admit: a `503` with the
+/// OpenAI error body and `Retry-After` (`api.rs`, `SubmitError::Full`).
+fn refusal(code: &str) -> Response {
+    let body = json!({ "error": {
+        "message": "the engine cannot admit the request right now (all lanes in use); retry",
+        "type": code, "code": code, "param": null,
+    } });
+    (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "1")], Json(body)).into_response()
+}
+
+async fn completions(State(fake): State<Shared>, Json(body): Json<Value>) -> Response {
     let messages = body["messages"].as_array().expect("messages");
     let long = messages[0]["content"].as_array().is_some_and(|parts| parts.iter().any(|p| p["type"] == "image_url"));
     let tool_turn = messages.last().is_some_and(|m| m["role"] == "tool");
     let has_tools = body.get("tools").is_some();
+    let neighbour_2 = messages[0]["content"].as_str().is_some_and(|text| text.starts_with("Neighbour 2:"));
     let (share, wait_until) = {
         let mut inner = fake.inner.lock().unwrap();
+        let refuse = [(neighbour_2, fake.knobs.refuse_neighbour_2), (tool_turn, fake.knobs.refuse_second_turn)];
+        for (slot, (this, times)) in refuse.into_iter().enumerate() {
+            if this && inner.refused[slot] < times {
+                inner.refused[slot] += 1;
+                inner.refusals += 1;
+                return refusal(fake.knobs.refusal_code);
+            }
+        }
         inner.requests.push(body.clone());
         let share = inner.share;
         if long {
@@ -146,7 +192,7 @@ async fn completions(State(fake): State<Shared>, Json(body): Json<Value>) -> imp
     if long {
         let ready = wait_until.expect("set above");
         tokio::time::sleep_until(ready.into()).await;
-        return sse(words("a long prompt answered"));
+        return sse(words("a long prompt answered")).into_response();
     }
     if share == 0 && fake.knobs.others_wait {
         if let Some(ready) = wait_until {
@@ -155,9 +201,9 @@ async fn completions(State(fake): State<Shared>, Json(body): Json<Value>) -> imp
     }
     tokio::time::sleep(WORK).await;
     if has_tools && !tool_turn && fake.knobs.tool_call {
-        return sse(tool_call());
+        return sse(tool_call()).into_response();
     }
-    sse(words("it prints a greeting"))
+    sse(words("it prints a greeting")).into_response()
 }
 
 struct FakeServer {
@@ -168,7 +214,16 @@ struct FakeServer {
 
 impl FakeServer {
     fn start(knobs: Knobs, share: u8) -> Self {
-        let inner = Inner { share, base_share: share, switching: 0, patches: vec![], requests: vec![], long_ready_at: None };
+        let inner = Inner {
+            share,
+            base_share: share,
+            switching: 0,
+            patches: vec![],
+            requests: vec![],
+            long_ready_at: None,
+            refused: [0, 0],
+            refusals: 0,
+        };
         let fake = Arc::new(Fake { knobs, inner: Mutex::new(inner) });
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let app = Router::new()
@@ -198,6 +253,10 @@ impl FakeServer {
 
     fn requests(&self) -> Vec<Value> {
         self.fake.inner.lock().unwrap().requests.clone()
+    }
+
+    fn refusals(&self) -> u32 {
+        self.fake.inner.lock().unwrap().refusals
     }
 }
 
@@ -406,4 +465,92 @@ fn a_share_the_file_set_is_put_back_and_one_it_did_not_set_is_removed_however_th
     assert!(report.voids.is_empty(), "{:?}", report.voids);
     assert_eq!(server.patches(), vec![Some(0), Some(25), None]);
     assert_eq!(server.share(), 0);
+}
+
+/// The refused requests of a run, in the scene's order, with their resends.
+fn refused(run: &overtake::RunRecord) -> Vec<(SceneRequest, u32)> {
+    run.refused.iter().map(|r| (r.request, r.retries)).collect()
+}
+
+#[test]
+fn a_request_refused_engine_full_is_resent_after_its_retry_after_and_its_time_holds_the_wait() {
+    // Two lanes: the short neighbour is refused twice a run, the conversation's
+    // turn after the tool once (a neighbour took the lane between its turns).
+    let server = FakeServer::start(Knobs { refuse_neighbour_2: 2, refuse_second_turn: 1, ..GOOD }, 20);
+    let mut options = opts(&server);
+    assert!(options.retry.max_retries > 0, "the scenario resends an engine_full by default");
+    options.retry.max_wait = WAIT_CAP;
+    let report = play(&options).unwrap();
+
+    assert!(report.voids.is_empty(), "the retry is the admission, not a failure: {:?}", report.voids);
+    assert_eq!(report.exit_code(), 0);
+    assert_eq!(server.refusals(), 6, "three refusals a run");
+    assert_eq!(server.requests().len(), 10, "each refused request served once, as in a run without refusals");
+    for run in &report.runs {
+        assert_eq!(refused(run), vec![(SceneRequest::ShortSecondTurn, 1), (SceneRequest::Neighbour2, 2)], "{run:?}");
+        let (turn, neighbour) = (run.refused[0], run.refused[1]);
+        // each wait is the Retry-After bounded to the cap, a lower bound
+        assert!(neighbour.retry_wait_ms >= 2.0 * WAIT_CAP.as_millis() as f64 - 10.0, "{neighbour:?}");
+        assert!(turn.retry_wait_ms >= WAIT_CAP.as_millis() as f64 - 10.0, "{turn:?}");
+        // A time runs from the request's first send: the neighbour's holds its
+        // waits, 390 ms or more, where from the attempt admitted it would be
+        // the fake's 40 ms of work.
+        let n2 = run.neighbour_ms[1].unwrap();
+        assert!(n2 >= neighbour.retry_wait_ms, "{n2} holds {neighbour:?}");
+        // the second turn's wait is in the full reply, past the first turn
+        let (first, full) = (run.short_first_turn_ms.unwrap(), run.short_full_ms.unwrap());
+        assert!(full - first >= turn.retry_wait_ms, "{full} - {first} holds {turn:?}");
+    }
+    let table = overtake::render(&report);
+    let row = |label: &str| table.lines().find(|l| l.starts_with(label)).unwrap_or_else(|| panic!("{label}: {table}")).to_string();
+    assert!(row("neighbour 2 (short)").matches("ms*").count() == 2, "both runs' times hold a wait: {table}");
+    assert!(row("short conversation, full reply").contains("ms*"), "{table}");
+    assert!(!row("  its first turn").contains('*'), "the first turn was not refused: {table}");
+    assert!(!row("neighbour 1").contains('*'), "{table}");
+    assert!(table.contains("neighbour 2 refused 2 times"), "{table}");
+    assert!(table.contains("short conversation, second turn refused 1 time"), "{table}");
+    assert!(table.contains("no flag"), "{table}");
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["runs"][0]["refused"][1]["request"], "neighbour_2", "{json}");
+    assert_eq!(json["runs"][0]["refused"][1]["retries"], 2, "{json}");
+    assert!(json["runs"][0]["refused"][1]["retry_wait_ms"].as_f64().is_some(), "{json}");
+}
+
+#[test]
+fn a_request_the_server_never_admits_voids_the_scenario_its_refusals_recorded() {
+    let server = FakeServer::start(Knobs { refuse_neighbour_2: u32::MAX, ..GOOD }, 20);
+    let mut options = opts(&server);
+    options.retry.max_wait = Duration::from_millis(20);
+    options.retry.max_retries = 3;
+    let report = play(&options).unwrap();
+
+    assert_eq!(report.exit_code(), 1);
+    assert!(report.flags.is_empty(), "a void run raises no flag: {:?}", report.flags);
+    for run in &report.runs {
+        assert_eq!(refused(run), vec![(SceneRequest::Neighbour2, 3)], "{run:?}");
+        assert_eq!(run.neighbour_ms[1], None);
+        assert!(run.neighbour_ms[0].is_some() && run.short_full_ms.is_some() && run.long_prefill_ms.is_some(), "the others are measured: {run:?}");
+    }
+    assert_eq!(server.refusals(), 8, "the first send and three resends, each run");
+    let void = report.voids.iter().find(|v| v.starts_with("share 0: neighbour 2")).unwrap_or_else(|| panic!("{:?}", report.voids));
+    assert!(void.contains("503") && void.contains("after 3 resends on engine_full"), "{void}");
+    assert_eq!(server.patches(), vec![Some(0), Some(20), None], "the key is put back however the runs went");
+}
+
+#[test]
+fn a_refusal_other_than_engine_full_is_not_resent_and_a_retry_max_of_0_resends_none() {
+    let server = FakeServer::start(Knobs { refuse_neighbour_2: 1, refusal_code: "model_switching", ..GOOD }, 20);
+    let report = play(&opts(&server)).unwrap();
+    assert_eq!(report.exit_code(), 1);
+    assert_eq!(server.refusals(), 2, "one a run, none resent");
+    assert!(report.runs.iter().all(|run| run.refused.is_empty()), "{:?}", report.runs);
+    assert!(report.voids.iter().any(|v| v.starts_with("share 0: neighbour 2") && v.contains("503") && !v.contains("resends")), "{:?}", report.voids);
+
+    let server = FakeServer::start(Knobs { refuse_neighbour_2: 1, ..GOOD }, 20);
+    let mut options = opts(&server);
+    options.retry.max_retries = 0;
+    let report = play(&options).unwrap();
+    assert_eq!(report.exit_code(), 1, "off, an engine_full is a failed request as before");
+    assert_eq!(server.refusals(), 2);
+    assert!(report.runs.iter().all(|run| run.refused.is_empty()), "{:?}", report.runs);
 }

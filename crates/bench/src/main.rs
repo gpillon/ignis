@@ -100,7 +100,8 @@
 //!       line in `notes`. The record carries no credentials and no paths.
 //!   `overtake --endpoint <url> [--share <1..99>] [--long-tokens 120000]
 //!             [--entry-gap 3] [--margin 10] [--improve 5] [--reload-timeout 900]
-//!             [--image <picture.png>] [--out <overtake.json>]`
+//!             [--image <picture.png>] [--out <overtake.json>]
+//!             [--retry-max 100] [--retry-max-wait 30] [--retry-total-wait 300]`
 //!       The overtake share's acceptance scenario (GitHub #776, spec #767)
 //!       against a running server: a ~120K-token prompt with an image enters
 //!       first, then a short conversation makes one tool call the harness plays
@@ -109,6 +110,11 @@
 //!       reload. Prints each run's times and flags a long prompt slowed beyond
 //!       what the share allows and a short conversation that did not improve.
 //!       Exit 2 flagged, 1 void. An error detector, not a gate.
+//!       Every request of the scene resends a `503` `engine_full` as
+//!       `--retry-engine-full` does, with no switch: the HTTP API never
+//!       queues, so the retry is the admission. The replay's bounds apply,
+//!       with 300 s of waiting in all; `--retry-max 0` turns it off. Its times
+//!       run from its first send, and the run records each request refused.
 //!   `record  --listen <proxy> --target <engine-url> --out <load>-trace.jsonl
 //!             [--class <policy>]`
 //!       The capture proxy (spec 03): accepts OpenAI chat-completions from a
@@ -279,6 +285,7 @@ fn usage() -> String {
                          [--ready-timeout 900] [--stall 300]
   ignis-bench overtake --endpoint <url> [--share <1..99>] [--long-tokens 120000] [--entry-gap 3] [--margin 10]
                        [--improve 5] [--reload-timeout 900] [--image <picture.png>] [--out <overtake.json>]
+                       [--retry-max 100] [--retry-max-wait 30] [--retry-total-wait 300]
   ignis-bench g2 --ours <ignis-record.json> --ref <reference-record.json> [--note <text>] [--out <verdict.json>]
   ignis-bench g3 --endpoint <url> --artifact <artifact.ninfer> [--label ignis] [--profile <text>]
                  [--session <id>] [--corpus <bank.ids>] [--out <record.json>]
@@ -394,22 +401,25 @@ fn g5_cell_options(args: &[String]) -> Result<(Vec<u32>, usize), String> {
 
 /// `replay`'s opt-in fidelity options: `--as-recorded`, and
 /// `--retry-engine-full` with its `--retry-max` / `--retry-max-wait` /
-/// `--retry-total-wait` bounds. A bound without the switch it tunes is
-/// refused rather than ignored, and so is a wait that is not a sane number
-/// of seconds (or a `--retry-max-wait` past the server's 60 s).
+/// `--retry-total-wait` bounds ([`retry_bounds`]). A bound without the
+/// switch it tunes is refused rather than ignored.
 fn replay_options(args: &[String]) -> Result<(bool, Option<RetryPolicy>), String> {
     let as_recorded = args.iter().any(|a| a == "--as-recorded");
-    let defaults = RetryPolicy::default();
-    let retry_max = opt(args, "retry-max");
-    let retry_max_wait = opt(args, "retry-max-wait");
-    let retry_total_wait = opt(args, "retry-total-wait");
     if !args.iter().any(|a| a == "--retry-engine-full") {
-        if retry_max.is_some() || retry_max_wait.is_some() || retry_total_wait.is_some() {
+        if ["retry-max", "retry-max-wait", "retry-total-wait"].iter().any(|key| opt(args, key).is_some()) {
             return Err("--retry-max, --retry-max-wait and --retry-total-wait need --retry-engine-full".into());
         }
         return Ok((as_recorded, None));
     }
-    let max_retries = match retry_max {
+    Ok((as_recorded, Some(retry_bounds(args, RetryPolicy::default())?)))
+}
+
+/// The `engine_full` retry's `--retry-max` / `--retry-max-wait` /
+/// `--retry-total-wait` over `defaults`: a count that is not a whole number,
+/// a wait that is not a sane number of seconds, or a `--retry-max-wait` past
+/// the server's 60 s, is refused.
+fn retry_bounds(args: &[String], defaults: RetryPolicy) -> Result<RetryPolicy, String> {
+    let max_retries = match opt(args, "retry-max") {
         Some(v) => v.parse::<u32>().map_err(|_| format!("--retry-max {v}: not a whole number"))?,
         None => defaults.max_retries,
     };
@@ -419,7 +429,7 @@ fn replay_options(args: &[String]) -> Result<(bool, Option<RetryPolicy>), String
             .and_then(|s| std::time::Duration::try_from_secs_f64(s).ok())
             .ok_or_else(|| format!("--{flag} {v}: not a number of seconds"))
     };
-    let max_wait = match retry_max_wait {
+    let max_wait = match opt(args, "retry-max-wait") {
         Some(v) => {
             let wait = seconds("retry-max-wait", &v)?;
             if wait > MAX_RETRY_WAIT {
@@ -431,11 +441,11 @@ fn replay_options(args: &[String]) -> Result<(bool, Option<RetryPolicy>), String
         }
         None => defaults.max_wait,
     };
-    let total_wait = match retry_total_wait {
+    let total_wait = match opt(args, "retry-total-wait") {
         Some(v) => seconds("retry-total-wait", &v)?,
         None => defaults.total_wait,
     };
-    Ok((as_recorded, Some(RetryPolicy { max_retries, max_wait, total_wait })))
+    Ok(RetryPolicy { max_retries, max_wait, total_wait })
 }
 
 fn cmd_replay(args: &[String]) -> ExitCode {
@@ -1133,6 +1143,7 @@ fn overtake_options(args: &[String]) -> Result<ignis_bench::overtake::Options, S
     if let Some(path) = opt(args, "image") {
         o.image = Some(std::fs::read(&path).map_err(|e| format!("--image {path}: {e}"))?);
     }
+    o.retry = retry_bounds(args, o.retry)?;
     Ok(o)
 }
 
@@ -2259,6 +2270,32 @@ mod tests {
             assert!(overtake_options(&argv(&args)).is_err(), "{bad:?}");
         }
         assert!(overtake_options(&argv(&[])).is_err());
+    }
+
+    #[test]
+    fn the_overtake_resends_an_engine_full_bounded_by_the_replays_retry_flags_with_no_switch() {
+        use ignis_bench::overtake::Options;
+        let defaults = overtake_options(&argv(&["--endpoint", "http://h:1"])).unwrap();
+        assert_eq!(defaults.retry, Options::new("http://h:1").retry, "on by default, its own budget");
+        let o = overtake_options(&argv(&[
+            "--endpoint", "http://h:1", "--retry-max", "4", "--retry-max-wait", "2.5", "--retry-total-wait", "90",
+        ]))
+        .unwrap();
+        assert_eq!(
+            o.retry,
+            RetryPolicy {
+                max_retries: 4,
+                max_wait: std::time::Duration::from_millis(2500),
+                total_wait: std::time::Duration::from_secs(90)
+            }
+        );
+        let only_count = overtake_options(&argv(&["--endpoint", "http://h:1", "--retry-max", "0"])).unwrap();
+        assert_eq!(only_count.retry, RetryPolicy { max_retries: 0, ..defaults.retry }, "0 resends: off");
+        for bad in [&["--retry-max", "x"][..], &["--retry-max-wait", "61"], &["--retry-total-wait", "-1"]] {
+            let mut args = vec!["--endpoint", "http://h:1"];
+            args.extend_from_slice(bad);
+            assert!(overtake_options(&argv(&args)).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

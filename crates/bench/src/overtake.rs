@@ -23,6 +23,13 @@
 //! reply time is its first send to its final reply, the tool round trip
 //! included. Nothing is read from the request log.
 //!
+//! **A refusal is waited out.** The HTTP API never queues: a request the
+//! engine has no lane for is refused `503 engine_full` with a `Retry-After`,
+//! and the client's retry is the admission (#327). Every request of the scene
+//! is resent so, within [`Options::retry`], and its time runs from its first
+//! send, the waits included; the run records which requests were refused.
+//! One refused past the policy is a failed request.
+//!
 //! **Flags.** An error detector, not a gate: a long prompt slowed beyond what
 //! the shares allow plus a margin, and a short conversation that did not
 //! improve. At overtake share `s` the long prompt's prefill is stretched by
@@ -37,7 +44,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::client::{ms_since, read_sse_stream_with, HttpEndpoint};
+use crate::client::{ms_since, read_sse_stream_with, HttpEndpoint, Queueing, RetryPolicy};
 use crate::small_card::{loaded_family, profile_name};
 use crate::ttft::{generate_prompt, generate_prompt_with_suffix, png_data_uri, sample_image, PromptTemplate};
 
@@ -59,6 +66,11 @@ pub const NEIGHBOUR_TOKENS: u32 = 128;
 /// How far the big neighbour's prompt runs past the widest prefill chunk the
 /// server names, in tokens.
 pub const BIG_NEIGHBOUR_MARGIN_TOKENS: usize = 512;
+/// The most one request of the scene may wait in all, over its `engine_full`
+/// resends: at share 0 on two lanes a neighbour waits out the whole long
+/// prefill, about 40 s under `rtx-16gb` on the RTX 5090, longer on a slower
+/// card.
+pub const DEFAULT_RETRY_TOTAL_WAIT: Duration = Duration::from_secs(300);
 /// The decode share a server runs with when `model.decode_share` is unset:
 /// both catalog families' own, 25 percent.
 pub const DEFAULT_DECODE_SHARE: u8 = 25;
@@ -82,6 +94,10 @@ pub struct Options {
     pub reload_timeout: Duration,
     /// The long prompt's image (PNG bytes); `None`: a synthetic one.
     pub image: Option<Vec<u8>>,
+    /// How each request of the scene waits out and resends a `503`
+    /// `engine_full`: the replay's policy, on by default here with its own
+    /// budget, [`DEFAULT_RETRY_TOTAL_WAIT`]; `max_retries: 0` turns it off.
+    pub retry: RetryPolicy,
 }
 
 impl Options {
@@ -96,6 +112,7 @@ impl Options {
             improve_pct: DEFAULT_IMPROVE_PCT,
             reload_timeout: DEFAULT_RELOAD_TIMEOUT,
             image: None,
+            retry: RetryPolicy { total_wait: DEFAULT_RETRY_TOTAL_WAIT, ..RetryPolicy::default() },
         }
     }
 }
@@ -118,7 +135,48 @@ pub struct RunRecord {
     /// Its first turn, up to the tool call.
     pub short_first_turn_ms: Option<f64>,
     pub neighbour_ms: [Option<f64>; 2],
+    /// The requests refused `engine_full` and resent, in the scene's order;
+    /// one never refused is left out. Its time above holds the waits.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<Refused>,
     pub errors: Vec<String>,
+}
+
+/// A request of the scene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SceneRequest {
+    LongPrompt,
+    ShortFirstTurn,
+    ShortSecondTurn,
+    #[serde(rename = "neighbour_1")]
+    Neighbour1,
+    #[serde(rename = "neighbour_2")]
+    Neighbour2,
+}
+
+impl SceneRequest {
+    /// Its name in the table.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LongPrompt => "long prompt",
+            Self::ShortFirstTurn => "short conversation, first turn",
+            Self::ShortSecondTurn => "short conversation, second turn",
+            Self::Neighbour1 => "neighbour 1",
+            Self::Neighbour2 => "neighbour 2",
+        }
+    }
+}
+
+/// A request refused `503 engine_full` and resent after its `Retry-After`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Refused {
+    pub request: SceneRequest,
+    /// How many times it was refused and resent.
+    pub retries: u32,
+    /// The time slept before the resends (ms), the refused round trips left
+    /// out, as the replay counts it.
+    pub retry_wait_ms: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -216,10 +274,16 @@ pub fn read_reply<R: BufRead>(reader: R, start: Instant) -> Result<Reply, String
     })
 }
 
-/// One streamed request through to its reply.
-fn stream_chat(ep: &HttpEndpoint, body: &Value) -> Result<Reply, String> {
-    let (start, reader) = ep.open_stream("/v1/chat/completions", body)?;
-    read_reply(reader, start)
+/// One streamed request through to its reply, timed from its first send,
+/// with the `engine_full` refusals it was resent after. A failure says how
+/// many there were.
+fn stream_chat(ep: &HttpEndpoint, body: &Value) -> (Result<Reply, String>, Queueing) {
+    let (opened, queueing) = ep.open_stream_queued("/v1/chat/completions", body);
+    let reply = opened.and_then(|(start, reader)| read_reply(reader, start)).map_err(|e| match queueing.retries {
+        0 => e,
+        n => format!("{e} (after {n} resends on engine_full, {:.0} ms of waiting)", queueing.wait_ms),
+    });
+    (reply, queueing)
 }
 
 // ── the requests ─────────────────────────────────────────────────────────
@@ -301,43 +365,63 @@ pub fn big_neighbour_tokens(prefill: &Prefill) -> usize {
     prefill.chunk.max(solo) as usize + BIG_NEIGHBOUR_MARGIN_TOKENS
 }
 
-/// The short conversation's two times: its first turn, and its full reply.
-fn play_short_conversation(ep: &HttpEndpoint) -> Result<(f64, f64), String> {
+/// The short conversation's two times: its first turn, and its full reply;
+/// each turn's refusals in `queueing`.
+fn play_short_conversation(ep: &HttpEndpoint, queueing: &mut [Queueing; 2]) -> Result<(f64, f64), String> {
     let start = Instant::now();
-    let first = stream_chat(ep, &short_first_turn())?;
+    let (first, waited) = stream_chat(ep, &short_first_turn());
+    queueing[0] = waited;
+    let first = first?;
     let first_turn_ms = ms_since(start);
     let call = first
         .tool_calls
         .iter()
         .find(|call| !call.name.is_empty())
         .ok_or_else(|| format!("the short conversation made no tool call (it answered: {:?})", first.text))?;
-    let second = stream_chat(ep, &short_second_turn(call))?;
+    let (second, waited) = stream_chat(ep, &short_second_turn(call));
+    queueing[1] = waited;
+    let second = second?;
     if second.first_ms.is_none() {
         return Err("the short conversation's final reply carried no token".to_string());
     }
     Ok((first_turn_ms, ms_since(start)))
 }
 
-fn joined<T>(name: &str, thread: std::thread::Result<Result<T, String>>) -> Result<T, String> {
-    thread.unwrap_or_else(|_| Err(format!("the {name} thread panicked")))
+fn joined<T, Q: Default>(name: &str, thread: std::thread::Result<(Result<T, String>, Q)>) -> (Result<T, String>, Q) {
+    thread.unwrap_or_else(|_| (Err(format!("the {name} thread panicked")), Q::default()))
 }
 
 /// Play the scene once, `big` the big neighbour's request.
 fn play_scene(ep: &HttpEndpoint, opts: &Options, long: &Value, big: &Value, record: &mut RunRecord) {
-    let (long_result, short_result, n0, n1) = std::thread::scope(|scope| {
+    let ((long_result, long_q), (short_result, short_q), (n0, n0_q), (n1, n1_q)) = std::thread::scope(|scope| {
         let long = scope.spawn(|| stream_chat(ep, long));
         std::thread::sleep(opts.entry_gap);
-        let short = scope.spawn(|| play_short_conversation(ep));
+        let short = scope.spawn(|| {
+            let mut queueing = [Queueing::default(); 2];
+            (play_short_conversation(ep, &mut queueing), queueing)
+        });
         std::thread::sleep(opts.stagger);
         let neighbour = |body: Value| {
             scope.spawn(move || {
-                let start = Instant::now();
-                stream_chat(ep, &body).map(|_| ms_since(start))
+                let (reply, queueing) = stream_chat(ep, &body);
+                (reply.map(|reply| reply.total_ms), queueing)
             })
         };
         let (n0, n1) = (neighbour(big.clone()), neighbour(short_neighbour_body()));
         (joined("long", long.join()), joined("short", short.join()), joined("neighbour 1", n0.join()), joined("neighbour 2", n1.join()))
     });
+    let waits = [
+        (SceneRequest::LongPrompt, long_q),
+        (SceneRequest::ShortFirstTurn, short_q[0]),
+        (SceneRequest::ShortSecondTurn, short_q[1]),
+        (SceneRequest::Neighbour1, n0_q),
+        (SceneRequest::Neighbour2, n1_q),
+    ];
+    for (request, queueing) in waits {
+        if queueing.retries > 0 {
+            record.refused.push(Refused { request, retries: queueing.retries, retry_wait_ms: queueing.wait_ms });
+        }
+    }
     match long_result {
         Ok(reply) => {
             record.long_prefill_ms = reply.first_ms;
@@ -573,7 +657,7 @@ fn gradient_png() -> Result<Vec<u8>, String> {
 /// share. `template` sizes the long prompt (the server's own tokenizer in a
 /// real run). `Err`: nothing could be measured.
 pub fn run(opts: &Options, template: &dyn PromptTemplate, session: u64) -> Result<Report, String> {
-    let ep = HttpEndpoint::new(&opts.endpoint);
+    let ep = HttpEndpoint::new(&opts.endpoint).with_retry(opts.retry);
     let models = ep.get_json("/v1/models")?;
     let data = models.get("data").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     // The loaded model's entry, `active: true`, which the server lists first.
@@ -600,6 +684,13 @@ pub fn run(opts: &Options, template: &dyn PromptTemplate, session: u64) -> Resul
         None => gradient_png()?,
     };
     let file_share = FileShare::read(origins.as_ref(), &config, configured);
+    let retry = &opts.retry;
+    eprintln!(
+        "overtake: a request refused engine_full is resent after its Retry-After (up to {} times, each wait at most {} s, {} s of waiting in all)",
+        retry.max_retries,
+        retry.max_wait.as_secs_f64(),
+        retry.total_wait.as_secs_f64()
+    );
     let mut last_patch = None;
     let played = play_runs(&ep, opts, template, session, target, &prefill, &png, family.as_deref(), &mut last_patch);
     // Every way out, once a PATCH went out: the key as the file held it.
@@ -690,8 +781,10 @@ fn play_runs(
 
 // ── the table ────────────────────────────────────────────────────────────
 
-fn cell(ms: Option<f64>) -> String {
-    ms.map_or_else(|| "-".to_string(), |ms| format!("{ms:.0} ms"))
+/// A time, marked `*` when `waited`: it holds the wait after a refusal.
+fn cell(ms: Option<f64>, waited: bool) -> String {
+    let mark = if waited { "*" } else { "" };
+    ms.map_or_else(|| "-".to_string(), |ms| format!("{ms:.0} ms{mark}"))
 }
 
 fn change(base: Option<f64>, on: Option<f64>) -> String {
@@ -713,18 +806,35 @@ pub fn render(report: &Report) -> String {
         [base, on] => [base, on],
         _ => return out,
     };
-    let rows: [(&str, Option<f64>, Option<f64>); 6] = [
-        ("short conversation, full reply", base.short_full_ms, on.short_full_ms),
-        ("  its first turn (to the tool call)", base.short_first_turn_ms, on.short_first_turn_ms),
-        ("neighbour 1 (too big to overtake)", base.neighbour_ms[0], on.neighbour_ms[0]),
-        ("neighbour 2 (short)", base.neighbour_ms[1], on.neighbour_ms[1]),
-        ("long prompt, prefill (first token)", base.long_prefill_ms, on.long_prefill_ms),
-        ("long prompt, total", base.long_total_ms, on.long_total_ms),
+    use SceneRequest::*;
+    let rows: [(&str, Option<f64>, Option<f64>, &[SceneRequest]); 6] = [
+        ("short conversation, full reply", base.short_full_ms, on.short_full_ms, &[ShortFirstTurn, ShortSecondTurn]),
+        ("  its first turn (to the tool call)", base.short_first_turn_ms, on.short_first_turn_ms, &[ShortFirstTurn]),
+        ("neighbour 1 (too big to overtake)", base.neighbour_ms[0], on.neighbour_ms[0], &[Neighbour1]),
+        ("neighbour 2 (short)", base.neighbour_ms[1], on.neighbour_ms[1], &[Neighbour2]),
+        ("long prompt, prefill (first token)", base.long_prefill_ms, on.long_prefill_ms, &[LongPrompt]),
+        ("long prompt, total", base.long_total_ms, on.long_total_ms, &[LongPrompt]),
     ];
+    let waited = |run: &RunRecord, requests: &[SceneRequest]| run.refused.iter().any(|r| requests.contains(&r.request));
     let (h0, h1) = (format!("share {}", base.share), format!("share {}", on.share));
     out.push_str(&format!("{:<38} {:>12} {:>12} {:>9}\n", "", h0, h1, "change"));
-    for (label, a, b) in rows {
-        out.push_str(&format!("{label:<38} {:>12} {:>12} {:>9}\n", cell(a), cell(b), change(a, b)));
+    for (label, a, b, requests) in rows {
+        let (ca, cb) = (cell(a, waited(base, requests)), cell(b, waited(on, requests)));
+        out.push_str(&format!("{label:<38} {ca:>12} {cb:>12} {:>9}\n", change(a, b)));
+    }
+    if !base.refused.is_empty() || !on.refused.is_empty() {
+        out.push_str("* holds the wait after engine_full refusals, each resent after its Retry-After (the HTTP API never queues: the retry is the admission):\n");
+        for run in [base, on].into_iter().filter(|run| !run.refused.is_empty()) {
+            let each: Vec<String> = run
+                .refused
+                .iter()
+                .map(|r| {
+                    let times = if r.retries == 1 { "time" } else { "times" };
+                    format!("{} refused {} {times}, {:.0} ms waited", r.request.label(), r.retries, r.retry_wait_ms)
+                })
+                .collect();
+            out.push_str(&format!("  share {}: {}\n", run.share, each.join("; ")));
+        }
     }
     out.push_str(&format!(
         "\nmeasured shares: {} then {} (read back from /v1/config)\n",
@@ -940,6 +1050,23 @@ data: [DONE]\n\n";
         assert!(text.contains("the allowance holds no term for that switch"), "a solo width other than the chunk is noted: {text}");
         assert!(text.contains("solo width (not reported)") && text.contains("neighbour 1 may fit a solo width"), "{text}");
         assert_eq!(report.exit_code(), 2);
+    }
+
+    #[test]
+    fn the_scene_resends_an_engine_full_by_default_within_its_own_wait_budget() {
+        let options = Options::new("http://h:1");
+        assert_eq!(options.retry, RetryPolicy { total_wait: DEFAULT_RETRY_TOTAL_WAIT, ..RetryPolicy::default() });
+        assert!(options.retry.max_retries > 0);
+    }
+
+    #[test]
+    fn a_run_names_only_the_requests_that_were_refused() {
+        let quiet = serde_json::to_value(run(0, 1000.0, 5000.0)).unwrap();
+        assert!(quiet.get("refused").is_none(), "no refusal, no field: {quiet}");
+        let mut refused = run(0, 1000.0, 5000.0);
+        refused.refused.push(Refused { request: SceneRequest::Neighbour1, retries: 3, retry_wait_ms: 3010.0 });
+        let json = serde_json::to_value(&refused).unwrap();
+        assert_eq!(json["refused"], json!([{ "request": "neighbour_1", "retries": 3, "retry_wait_ms": 3010.0 }]));
     }
 
     #[test]
