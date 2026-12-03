@@ -60,9 +60,6 @@ much", 0.99-1.00 for "what was the change".
 registered arms, the balance's −0.75 included, which read right on 3 of the 14
 on 2026-11-18.
 
-Raw logs, the probe's patch and the analysis scripts: `.scratch/671/` of the
-measuring checkout (not committed).
-
 ## Finding
 
 - **Observed:** on every negative item the model puts 0.88-1.00 of the next
