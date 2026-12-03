@@ -384,6 +384,9 @@ pub struct Telemetry {
     /// The extents the source's expert cache had moved between its class
     /// pools at the last `ignis.residency.rebalanced` line.
     logged_transfers: u64,
+    /// The lends and hand-backs of the source's staging ring at the last
+    /// `ignis.residency.lending` line.
+    logged_lending: (u64, u64),
     /// The latest cancelled (or stopped, [`Telemetry::on_stopped`])
     /// requests, kept only while `metrics` is set: a request can finish in
     /// the same step its cancel is sent, and then its `Done` reaches this
@@ -431,6 +434,7 @@ impl Telemetry {
             metrics: None,
             counter_source: None,
             logged_transfers: 0,
+            logged_lending: (0, 0),
             recently_cancelled: VecDeque::new(),
             recently_stopped: VecDeque::new(),
             lane_held_ms: None,
@@ -1058,20 +1062,36 @@ impl Telemetry {
     pub fn with_counter_source(&mut self, source: Option<Arc<FlashNextCounterSource>>) {
         self.counter_source = source;
         self.logged_transfers = 0;
+        self.logged_lending = (0, 0);
         self.project_counter_source();
     }
 
     /// The counter source's latest reading into the projection, when there
-    /// is one to keep up to date, and the `ignis.residency.rebalanced` line
-    /// when the expert cache moved an extent since the last one: the extents
-    /// moved and the LRU slots per class now, what the
-    /// `ignis_expert_cache_slots{state="capacity"}` gauge shows too.
+    /// is one to keep up to date; the `ignis.residency.lending` line when the
+    /// staging ring was lent or handed back since the last one; and the
+    /// `ignis.residency.rebalanced` line when the expert cache moved an
+    /// extent since the last one: the extents moved and the LRU slots per
+    /// class now, what the `ignis_expert_cache_slots{state="capacity"}` gauge
+    /// shows too.
     fn project_counter_source(&mut self) {
         let reading = self.counter_source.as_ref().map(|source| source.read());
         if let Some(metrics) = &self.metrics {
             metrics.set_flash_next(reading.as_ref());
         }
         let Some(reading) = reading else { return };
+        let lending = reading.lending;
+        if (lending.lends, lending.reclaims) != self.logged_lending {
+            tracing::debug!(
+                name: "ignis.residency.lending",
+                lends = lending.lends,
+                hand_backs = lending.reclaims,
+                lent_bytes = lending.lent_bytes,
+                hand_back_evicted = lending.reclaim_evicted,
+                hand_back_relocated_bytes = lending.relocated_bytes,
+                "the staging ring lent to the expert cache, or handed back"
+            );
+            self.logged_lending = (lending.lends, lending.reclaims);
+        }
         if reading.transfers == self.logged_transfers {
             return;
         }
@@ -1593,6 +1613,48 @@ mod tests {
         assert!(text.contains("\nignis_expert_cache_slots{class=\"gate_up_k2\",state=\"capacity\"} 10\n"), "{text}");
         assert!(text.contains("\nignis_expert_cache_slots{class=\"gate_up_k4\",state=\"capacity\"} 2\n"), "{text}");
         assert!(text.contains("\nignis_expert_cache_transfers_total 1\n"), "{text}");
+    }
+
+    /// A lend and a hand-back of the staging ring each log
+    /// `ignis.residency.lending` once, and the lent bytes and the counts
+    /// reach the projection; ticks with no change log nothing.
+    #[test]
+    fn a_lend_and_a_hand_back_are_logged_once_each_and_projected() {
+        use ignis_core::flash_next_counters::FlashNextCounterSource;
+        use ignis_core::ngram_table::NgramCounts;
+        use ignis_core::residency::{LendingCounters, ResidencyMirror};
+
+        let metrics = Arc::new(Metrics::new());
+        let mut telemetry = telemetry();
+        telemetry.with_metrics(Arc::clone(&metrics));
+        let mirror = Arc::new(ResidencyMirror::new());
+        let source = FlashNextCounterSource::new(Arc::clone(&mirror), [8, 0, 0, 4, 0, 0, 0, 0], Arc::new(NgramCounts::default()));
+        let lent = LendingCounters { lent_bytes: 4 << 20, lends: 1, ..LendingCounters::default() };
+        let back = LendingCounters { lent_bytes: 0, reclaims: 1, reclaim_evicted: 9, relocated_bytes: 3 << 20, ..lent };
+        let events = capture_events(|| {
+            telemetry.with_counter_source(Some(Arc::new(source)));
+            telemetry.emit_interval(Occupancy::default());
+            mirror.store_lending(&lent);
+            mirror.store_capacity(&[12, 0, 0, 6, 0, 0, 0, 0], 0);
+            telemetry.emit_interval(Occupancy::default());
+            telemetry.emit_interval(Occupancy::default());
+            let text = metrics.render();
+            assert!(text.contains("\nignis_expert_cache_lent_bytes 4194304\n"), "{text}");
+            assert!(text.contains("\nignis_expert_cache_slots{class=\"gate_up_k2\",state=\"capacity\"} 12\n"), "{text}");
+            mirror.store_lending(&back);
+            mirror.store_capacity(&[8, 0, 0, 4, 0, 0, 0, 0], 0);
+            telemetry.emit_interval(Occupancy::default());
+        });
+        let lines: Vec<&serde_json::Value> = events.iter().filter(|e| e["event_name"] == "ignis.residency.lending").collect();
+        assert_eq!(lines.len(), 2, "a line for the lend and one for the hand-back: {events:?}");
+        assert_eq!(lines[0]["severity_text"], "DEBUG");
+        assert_eq!((lines[0]["attributes"]["lends"].as_u64(), lines[0]["attributes"]["hand_backs"].as_u64()), (Some(1), Some(0)));
+        assert_eq!(lines[1]["attributes"]["hand_back_evicted"], 9);
+        assert!(events.iter().all(|e| e["event_name"] != "ignis.residency.rebalanced"), "no extent moved");
+        let text = metrics.render();
+        assert!(text.contains("\nignis_expert_cache_lent_bytes 0\n"), "{text}");
+        assert!(text.contains("\nignis_expert_cache_hand_backs_total 1\n"), "{text}");
+        assert!(text.contains("\nignis_expert_cache_hand_back_relocated_bytes_total 3145728\n"), "{text}");
     }
 
     #[test]

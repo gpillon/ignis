@@ -32,6 +32,12 @@
 // holding its own record's bytes -- the projections a moving extent held were copied to the
 // donor's other slots. That relocation copy is timed into the decode stall: a step that moved an
 // extent may add to it with no miss.
+// `lend` replays fixtures/residency/trace_lend_v1.txt instead (version 5): rebalancing, and between
+// rounds the staging ring lent to the class pools (ignis_residency_lend) and handed back before a
+// prefill round (ignis_residency_reclaim). After a lend and a hand-back the LRU slots and the lent
+// slots per class equal the model's, and a hand-back's evictions too; while lent, a live entry may
+// lie in the ring as an LRU slot. After every hand-back the ring is overwritten, as an encode would
+// write it, and every live entry must still hold its own record: the survivors were copied out.
 // Same no-SKIP_RETURN_CODE rule as every GPU test here (ADR 0006).
 
 #include "ignis_residency.h"
@@ -55,6 +61,9 @@
 #endif
 #ifndef IGNIS_RESIDENCY_REBALANCE_FIXTURE_PATH
 #error "IGNIS_RESIDENCY_REBALANCE_FIXTURE_PATH must name kernel/tests/fixtures/residency/trace_rebalance_v1.txt"
+#endif
+#ifndef IGNIS_RESIDENCY_LEND_FIXTURE_PATH
+#error "IGNIS_RESIDENCY_LEND_FIXTURE_PATH must name kernel/tests/fixtures/residency/trace_lend_v1.txt"
 #endif
 
 namespace {
@@ -92,9 +101,14 @@ struct Expect {
   std::vector<uint32_t> list[IGNIS_RESIDENCY_LISTS];  // key | staging bit
   uint64_t bytes = 0;
   uint32_t capacity[8] = {};  // version 4: the LRU slots per class after the step
+  uint32_t lent[8] = {};      // version 5, a lend or a hand-back: the lent slots per class after it
 };
 
+// A record of the trace: a layer step, or (version 5) a lend or a hand-back between rounds.
+enum Op : uint32_t { kStep = 0, kLend, kReclaim };
+
 struct Step {
+  uint32_t op = kStep;
   uint32_t layer = 0, phase = 0, tokens = 0, rows = 0, stride = 0;
   std::vector<int32_t> ids, lookahead;
   Expect expect;
@@ -105,8 +119,10 @@ struct Fixture {
   uint64_t record_bytes[8] = {};
   uint32_t capacity[8] = {};
   uint64_t budget_one_row = 0, budget_per_row = 0;
-  bool rebalancing = false;  // version 4
+  bool rebalancing = false;  // version 4, and 5
+  bool lending = false;      // version 5
   ignis_residency_rebalance rebalance{};
+  ignis_residency_lend_desc lend{};
   std::vector<uint8_t> k2;
   std::vector<uint32_t> warm;
   std::vector<Step> steps;
@@ -131,11 +147,12 @@ Fixture load(const char *path) {
   int version = 0;
   expect_word(in, "ignis-residency-fixture");
   in >> version;
-  if (version != 3 && version != 4) {
-    std::fprintf(stderr, "fixture: version %d, this test reads 3 and 4\n", version);
+  if (version < 3 || version > 5) {
+    std::fprintf(stderr, "fixture: version %d, this test reads 3, 4 and 5\n", version);
     std::exit(1);
   }
-  f.rebalancing = version == 4;
+  f.rebalancing = version >= 4;
+  f.lending = version == 5;
   expect_word(in, "layers");
   in >> f.layers;
   expect_word(in, "experts");
@@ -162,6 +179,12 @@ Fixture load(const char *path) {
     expect_word(in, "max_slots");
     for (auto &m : f.rebalance.max_slots) in >> m;
   }
+  if (f.lending) {
+    expect_word(in, "lend");
+    for (auto &s : f.lend.slots) in >> s;
+    expect_word(in, "extent_bytes");
+    in >> f.lend.extent_bytes;
+  }
   expect_word(in, "k2");
   f.k2.resize(static_cast<size_t>(f.layers) * f.experts * 2);
   for (auto &k : f.k2) {
@@ -178,9 +201,38 @@ Fixture load(const char *path) {
   in >> n;
   static const char *kLists[IGNIS_RESIDENCY_LISTS] = {"hits",       "prefetch_hits", "misses",
                                                       "evictions",  "prefetches",    "dropped"};
+  // A lend or a hand-back's state line: the LRU slots and the lent slots per class after it.
+  auto lend_state = [&](Expect &e) {
+    expect_word(in, "capacity");
+    for (auto &c : e.capacity) in >> c;
+    expect_word(in, "lent");
+    for (auto &c : e.lent) in >> c;
+  };
   for (uint32_t i = 0; i < n; ++i) {
     Step s;
-    expect_word(in, "step");
+    std::string record;
+    in >> record;
+    if (f.lending && record == "lend") {
+      s.op = kLend;
+      lend_state(s.expect);
+      f.steps.push_back(std::move(s));
+      continue;
+    }
+    if (f.lending && record == "reclaim") {
+      s.op = kReclaim;
+      expect_word(in, "evictions");
+      uint32_t count = 0;
+      in >> count;
+      s.expect.list[3].resize(count);
+      for (auto &k : s.expect.list[3]) in >> k;
+      lend_state(s.expect);
+      f.steps.push_back(std::move(s));
+      continue;
+    }
+    if (record != "step") {
+      std::fprintf(stderr, "fixture: expected a step, read '%s'\n", record.c_str());
+      std::exit(1);
+    }
     in >> s.layer >> s.phase >> s.tokens;
     s.ids.resize(static_cast<size_t>(s.tokens) * f.top_k);
     for (auto &e : s.ids) in >> e;
@@ -265,15 +317,19 @@ void upload(void *dst, const void *src, size_t bytes, cudaStream_t stream) {
 }  // namespace
 
 int main(int argc, char **argv) {
-  bool graph_mode = false, split_mode = false, rebalance_mode = false;
+  bool graph_mode = false, split_mode = false, rebalance_mode = false, lend_mode = false;
   for (int i = 1; i < argc; ++i) {
     graph_mode = graph_mode || std::string(argv[i]) == "graph";
     split_mode = split_mode || std::string(argv[i]) == "split";
     rebalance_mode = rebalance_mode || std::string(argv[i]) == "rebalance";
+    lend_mode = lend_mode || std::string(argv[i]) == "lend";
   }
-  const Fixture f = load(rebalance_mode ? IGNIS_RESIDENCY_REBALANCE_FIXTURE_PATH : IGNIS_RESIDENCY_FIXTURE_PATH);
-  if (f.rebalancing != rebalance_mode) {
-    std::fprintf(stderr, "fixture: version %d for %s mode\n", f.rebalancing ? 4 : 3, rebalance_mode ? "rebalance" : "the fixed split's");
+  const Fixture f = load(lend_mode        ? IGNIS_RESIDENCY_LEND_FIXTURE_PATH
+                         : rebalance_mode ? IGNIS_RESIDENCY_REBALANCE_FIXTURE_PATH
+                                          : IGNIS_RESIDENCY_FIXTURE_PATH);
+  if (f.lending != lend_mode || f.rebalancing != (rebalance_mode || lend_mode)) {
+    std::fprintf(stderr, "fixture: version %d for %s mode\n", f.lending ? 5 : f.rebalancing ? 4 : 3,
+                 lend_mode ? "lend" : rebalance_mode ? "rebalance" : "the fixed split's");
     return 1;
   }
   const uint32_t nk = f.experts * 2;
@@ -313,6 +369,7 @@ int main(int argc, char **argv) {
   desc.copy_blocks = 8;
   desc.report = 1;
   if (f.rebalancing) desc.rebalance = f.rebalance;
+  if (f.lending) desc.lend = f.lend;
   ignis_residency_plan plan{};
   RES_OK(ignis_residency_plan_bytes(&desc, &plan));
   std::printf("residency: %u layers x %u experts, %u steps, plan %llu B (pools %llu, staging %llu, tables %llu)%s%s\n",
@@ -334,14 +391,16 @@ int main(int argc, char **argv) {
   alignas(4096) static unsigned char mirror_page[4096];
   auto *mirror = reinterpret_cast<volatile ignis_residency_mirror *>(mirror_page);
   RES_OK(ignis_residency_set_mirror(r, reinterpret_cast<ignis_residency_mirror *>(mirror_page)));
-  auto check_mirror = [&](const std::string &at) {
+  // `counters` false: after a lend or a hand-back, which write the slots and lending's fields but
+  // not the counters (the last step's last layer did, unless it was refused).
+  auto check_mirror = [&](const std::string &at, bool counters = true) {
     ignis_residency_counters want{};
     RES_OK(ignis_residency_read_counters(r, &want));
     uint32_t occupancy[IGNIS_RESIDENCY_CLASSES];
     RES_OK(ignis_residency_read_occupancy(r, occupancy));
     const volatile uint64_t *got = reinterpret_cast<const volatile uint64_t *>(&mirror->counters);
     const uint64_t *wanted = reinterpret_cast<const uint64_t *>(&want);
-    for (size_t i = 0; i < sizeof(want) / 8; ++i) {
+    for (size_t i = 0; counters && i < sizeof(want) / 8; ++i) {
       check(got[i] == wanted[i], at + ": mirror counter word " + std::to_string(i) + " reads " +
                                      std::to_string(got[i]) + ", the device " + std::to_string(wanted[i]));
     }
@@ -360,6 +419,15 @@ int main(int argc, char **argv) {
     }
     check(mirror->transfers == moved, at + ": mirror reads " + std::to_string(mirror->transfers) +
                                           " extents moved, the device " + std::to_string(moved));
+    ignis_residency_lending lending{};
+    RES_OK(ignis_residency_read_lending(r, &lending));
+    uint64_t lent_bytes = 0;
+    for (uint32_t c = 0; c < IGNIS_RESIDENCY_CLASSES; ++c) lent_bytes += lending.lent[c] * f.record_bytes[c];
+    check(mirror->lent_bytes == lent_bytes && mirror->lends == lending.lends && mirror->reclaims == lending.reclaims &&
+              mirror->reclaim_evicted == lending.reclaim_evicted && mirror->relocated_bytes == lending.relocated_bytes,
+          at + ": mirror reads lent bytes " + std::to_string(mirror->lent_bytes) + ", lends " + std::to_string(mirror->lends) +
+              ", hand-backs " + std::to_string(mirror->reclaims) + "; the device " + std::to_string(lent_bytes) + ", " +
+              std::to_string(lending.lends) + ", " + std::to_string(lending.reclaims));
   };
   check_mirror("the mirror after the warm start");
   ignis_residency_layout layout{};
@@ -386,6 +454,8 @@ int main(int argc, char **argv) {
   uint64_t want_hits[8][2] = {}, want_misses[8][2] = {};
   uint32_t graph_rounds = 0;
   uint64_t transfers_seen = 0;  // rebalance mode: the extents moved, at the last readout
+  bool lent_now = false;        // lend mode: between a lend and the next hand-back
+  uint32_t lends_run = 0, reclaims_run = 0;
 
   // The stall: what steps `from`..`to` (one phase) added to stall_nanos, against their misses. A
   // copying step must add something only where %globaltimer ticks finer than its copy (the 5090
@@ -502,6 +572,11 @@ int main(int argc, char **argv) {
       const bool in_ring = ring != nullptr && p >= ring && p + f.record_bytes[c] <= ring + layout.ring_bytes;
       check(in_pool || in_ring, at + ": key " + std::to_string(key) + " points outside its class pool and the ring");
       if (in_pool) ++in_pools[c];
+      // Lend mode: while lent, an entry in the ring is an LRU slot (no prefill stages while lent).
+      if (lent_now && in_ring) {
+        ++in_pools[c];
+        spans[p] = f.record_bytes[c];
+      }
       check(used.insert(e.record).second, at + ": two entries share " + std::to_string(reinterpret_cast<uintptr_t>(e.record)));
       const uint64_t b = f.record_bytes[c];
       record.resize(b);
@@ -571,7 +646,8 @@ int main(int argc, char **argv) {
   // staging).
   uint32_t lent_over_staging = 0;
   auto lend_ring = [&](const Step &last) {
-    if (last.layer + 1 != f.layers || layout.ring_bytes == 0) return;
+    // Lend mode: while lent to the class pools the ring is theirs; an encode hands it back first.
+    if (last.layer + 1 != f.layers || layout.ring_bytes == 0 || lent_now) return;
     CUDA_OK(cudaMemsetAsync(const_cast<void *>(layout.ring), 0xA5, layout.ring_bytes, stream));
     CUDA_OK(cudaStreamSynchronize(stream));
     if (last.phase == IGNIS_RESIDENCY_PREFILL && !staged_prev.empty()) ++lent_over_staging;
@@ -581,6 +657,7 @@ int main(int argc, char **argv) {
     if (si + f.layers > f.steps.size()) return false;
     for (uint32_t l = 0; l < f.layers; ++l) {
       const Step &s = f.steps[si + l];
+      if (s.op != kStep) return false;
       if (s.phase != IGNIS_RESIDENCY_DECODE || s.layer != l || s.tokens != f.steps[si].tokens) return false;
       if ((l + 1 < f.layers) != (s.rows > 0) || (s.rows > 0 && (s.rows != s.tokens || s.stride != f.width))) return false;
     }
@@ -665,6 +742,51 @@ int main(int argc, char **argv) {
 
   size_t si = 0;
   while (si < f.steps.size() && g_failures <= 40) {
+    if (f.steps[si].op != kStep) {
+      // Lend mode: a lend before a decode round, a hand-back before a prefill one.
+      const Step &s = f.steps[si];
+      const bool lend = s.op == kLend;
+      const std::string at = std::string(lend ? "the lend" : "the hand-back") + " at record " + std::to_string(si);
+      if (lend) {
+        RES_OK(ignis_residency_lend(r, stream));
+        lent_now = true;
+        ++lends_run;
+      } else {
+        RES_OK(ignis_residency_reclaim(r, stream));
+        lent_now = false;
+        ++reclaims_run;
+        ignis_residency_report head{};
+        RES_OK(ignis_residency_last_report(r, 0, &head, entries.data(), capacity));
+        std::vector<uint32_t> got(entries.begin() + 3 * capacity, entries.begin() + 3 * capacity + head.count[3]);
+        std::sort(got.begin(), got.end());
+        bool others_empty = true;
+        for (int l = 0; l < IGNIS_RESIDENCY_LISTS; ++l) others_empty = others_empty && (l == 3 || head.count[l] == 0);
+        check(head.status == 0 && others_empty && got == s.expect.list[3],
+              at + ": evicted " + std::to_string(got.size()) + ", the model " + std::to_string(s.expect.list[3].size()));
+      }
+      uint32_t slots[IGNIS_RESIDENCY_CLASSES];
+      uint64_t moved = 0;
+      RES_OK(ignis_residency_read_capacity(r, slots, &moved));
+      ignis_residency_lending lending{};
+      RES_OK(ignis_residency_read_lending(r, &lending));
+      for (uint32_t c = 0; c < IGNIS_RESIDENCY_CLASSES; ++c) {
+        check(slots[c] == s.expect.capacity[c], at + ": class " + std::to_string(c) + " has " + std::to_string(slots[c]) +
+                                                    " LRU slots, the model " + std::to_string(s.expect.capacity[c]));
+        check(lending.lent[c] == s.expect.lent[c], at + ": class " + std::to_string(c) + " holds " +
+                                                       std::to_string(lending.lent[c]) + " lent slots, the model " +
+                                                       std::to_string(s.expect.lent[c]));
+      }
+      check_mirror(at, false);
+      if (!lend) {
+        // An encode may now write the ring: every live entry must still hold its own record, the
+        // survivors copied out of it, and none may lie in it.
+        CUDA_OK(cudaMemsetAsync(const_cast<void *>(layout.ring), 0x5A, layout.ring_bytes, stream));
+        CUDA_OK(cudaStreamSynchronize(stream));
+        check_table(at, nullptr);
+      }
+      ++si;
+      continue;
+    }
     if (graph_mode && is_round(si)) {
       const uint32_t tokens = f.steps[si].tokens;
       Round &round = rounds[tokens];
@@ -743,7 +865,17 @@ int main(int argc, char **argv) {
   if (graph_mode) check(graph_rounds > 2, "graph mode replayed too few captured rounds");
   if (f.rebalancing) {
     std::printf("rebalance: %llu extents moved\n", static_cast<unsigned long long>(transfers_seen));
-    check(transfers_seen > 10, "the rebalancing trace moves extents");
+    check(transfers_seen > (f.lending ? 5u : 10u), "the rebalancing trace moves extents");
+  }
+  if (f.lending) {
+    ignis_residency_lending lending{};
+    RES_OK(ignis_residency_read_lending(r, &lending));
+    std::printf("lend: %u lends, %u hand-backs, %llu projections evicted, %llu bytes copied out of the ring\n", lends_run,
+                reclaims_run, static_cast<unsigned long long>(lending.reclaim_evicted),
+                static_cast<unsigned long long>(lending.relocated_bytes));
+    check(lends_run > 4 && reclaims_run > 4, "the lending trace lends and hands back");
+    check(lending.lends == lends_run && lending.reclaims == reclaims_run, "the device counts every lend and hand-back");
+    check(lending.reclaim_evicted > 0 && lending.relocated_bytes > 0, "a hand-back evicts and copies survivors out");
   }
   check(counters.stall_nanos[0] == stall_seen[0] && counters.stall_nanos[1] == stall_seen[1],
         "counters: the stall is what the steps added");

@@ -101,7 +101,11 @@ On Flash-Next a few more lines appear: the **expert cache** (what the KV pool
 leaves, refused below 12 GiB; from 0.11.3 its split among the K classes
 follows the decode traffic inside the line,
 [the expert cache's split](../configuration/vram-and-kv-pool.md#the-expert-caches-split)),
-the **prefill staging** ring and the residency tables. The pool policy, resident or offloaded, is chosen by whether every
+the **prefill staging** ring and the residency tables. From 0.11.3 the ring's
+bytes serve the expert cache too while no prefill runs, and go back before the
+next prefill or image encode: one line, used twice
+([the staging ring lent](../configuration/vram-and-kv-pool.md#the-staging-ring-lent-to-the-expert-cache)).
+The pool policy, resident or offloaded, is chosen by whether every
 weight fits on the device ([the KV cache](kv-cache-and-prompt-reuse.md),
 [VRAM budget and the KV pool](../configuration/vram-and-kv-pool.md)).
 

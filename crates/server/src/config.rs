@@ -280,6 +280,27 @@ pub const DEFAULT_EXPERT_REBALANCE_RATIO_PERMILLE: u32 = 3_000;
 /// moves within 3% of the same extents. At 0.2 the K = 2 stream gave back 3%.
 pub const DEFAULT_EXPERT_REBALANCE_MIN_GAIN_PERMILLE: u32 = 100;
 
+/// `--vram-expert-lend`'s default: Flash-Next lends its staging ring to the
+/// expert cache between prefills. On the converter's routing traces (the
+/// served cache and pinned set, turns of a 512-token prompt and N decoded
+/// tokens, `crates/core/tests/expert_residency_lend.rs`) it moved 8-22% fewer
+/// demand bytes per decoded token than keeping the ring, at one lane and at
+/// three, hand-backs counted. Not yet measured served.
+pub const DEFAULT_EXPERT_LEND: bool = true;
+/// `--vram-expert-lend-after-rounds`' default: lending at the first round
+/// after a prefill (0) kept what a larger cache saves on every turn length;
+/// waiting 32 rounds lost it on three lanes whose prefills interleave.
+pub const DEFAULT_EXPERT_LEND_AFTER_ROUNDS: u32 = ignis_core::residency::DEFAULT_LEND_AFTER_ROUNDS;
+
+/// The lending a config that names none of `vram.expert_lend*` asks for:
+/// what `EngineShape::default` carries too, its extents the rebalance's.
+pub fn default_expert_lend() -> Option<ignis_core::residency::ExpertLend> {
+    DEFAULT_EXPERT_LEND.then_some(ignis_core::residency::ExpertLend {
+        after_rounds: DEFAULT_EXPERT_LEND_AFTER_ROUNDS,
+        extent_bytes: DEFAULT_EXPERT_EXTENT_BYTES,
+    })
+}
+
 /// The rebalancing a config that names none of `vram.expert_rebalance*` asks
 /// for: what `EngineShape::default` carries too.
 pub fn default_expert_rebalance() -> Option<ignis_core::residency::ExpertRebalance> {
@@ -496,6 +517,10 @@ pub struct Config {
     /// its `-rounds`, `-extent-bytes`, `-ratio`, `-min-gain`): its class pools
     /// follow the decode traffic. `None` keeps the split made at load.
     pub expert_rebalance: Option<ignis_core::residency::ExpertRebalance>,
+    /// Flash-Next lends its staging ring to the expert cache between
+    /// prefills (`--vram-expert-lend` and its `-after-rounds`; its extents
+    /// `--vram-expert-extent-bytes`). `None` lends nothing.
+    pub expert_lend: Option<ignis_core::residency::ExpertLend>,
     /// The KV-RAM host tier's budget, in bytes (P4-07, GitHub #125): pinned
     /// host memory for evicted (suspended) request snapshots. `0` disables
     /// the tier (admission refuses instead of evicting once the resident
@@ -1506,6 +1531,10 @@ fn derive(
             extent_bytes: s.vram.expert_extent_bytes,
             ratio_permille: s.vram.expert_rebalance_ratio,
             min_gain_permille: s.vram.expert_rebalance_min_gain,
+        }),
+        expert_lend: s.vram.expert_lend.then_some(ignis_core::residency::ExpertLend {
+            after_rounds: s.vram.expert_lend_after_rounds,
+            extent_bytes: s.vram.expert_extent_bytes,
         }),
         host_pool_bytes: s.reuse.kv_host_pool_bytes,
         host_margin_bytes: s.model.host_margin_bytes,

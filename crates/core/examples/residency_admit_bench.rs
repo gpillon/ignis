@@ -16,7 +16,7 @@
 use std::ffi::c_void;
 use std::time::Instant;
 
-use ignis_core::residency::device::{DeviceResidency, NO_BUDGET, RebalanceDesc, ResidencyDesc};
+use ignis_core::residency::device::{DeviceResidency, LendDesc, NO_BUDGET, RebalanceDesc, ResidencyDesc};
 use ignis_core::residency::KClass;
 
 unsafe extern "C" {
@@ -130,6 +130,7 @@ fn main() {
         report: 0,
         pinned: [0; 8],
         rebalance: RebalanceDesc::OFF,
+        lend: LendDesc::OFF,
     };
 
     // (a) the real path.

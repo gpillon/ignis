@@ -12,19 +12,23 @@
 use std::sync::Arc;
 
 use crate::ngram_table::{NgramCounters, NgramCounts};
-use crate::residency::{KClass, ResidencyCounters, ResidencyMirror};
+use crate::residency::{KClass, LendingCounters, ResidencyCounters, ResidencyMirror};
 
 /// One reading of a Flash-Next load's counters, each series on its own.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FlashNextCounters {
     pub residency: ResidencyCounters,
     /// The VRAM expert cache's LRU slots per K class: the split made at load,
-    /// until rebalancing moves an extent from one class to another.
+    /// until rebalancing moves an extent from one class to another or the
+    /// staging ring is lent (its slots counted while lent).
     pub slots_capacity: [u32; KClass::COUNT],
     /// Of them, the slots holding a projection.
     pub slots_in_use: [u32; KClass::COUNT],
     /// The extents rebalancing has moved between the class pools.
     pub transfers: u64,
+    /// The staging ring lent to the class pools: the bytes lent now, the
+    /// lends and hand-backs, and what the hand-backs evicted and copied.
+    pub lending: LendingCounters,
     pub ngram: NgramCounters,
 }
 
@@ -49,14 +53,18 @@ impl FlashNextCounterSource {
     }
 
     /// What the device and the table last wrote: the capacity at load until
-    /// a rebalance moves an extent, the mirror's from then on.
+    /// a rebalance moves an extent or a lend adds slots, the mirror's from
+    /// then on.
     pub fn read(&self) -> FlashNextCounters {
         let transfers = self.residency.transfers();
+        let lending = self.residency.lending();
+        let moved = transfers != 0 || lending.lends != 0;
         FlashNextCounters {
             residency: self.residency.counters(),
-            slots_capacity: if transfers == 0 { self.slots_capacity } else { self.residency.slots_capacity() },
+            slots_capacity: if moved { self.residency.slots_capacity() } else { self.slots_capacity },
             slots_in_use: self.residency.slots_in_use(),
             transfers,
+            lending,
             ngram: self.ngram.read(),
         }
     }
@@ -103,5 +111,20 @@ mod tests {
         mirror.store_capacity(&moved, 1);
         let reading = source.read();
         assert_eq!((reading.slots_capacity, reading.transfers), (moved, 1));
+    }
+
+    #[test]
+    fn a_lend_alone_shows_the_device_s_capacity_and_lending_s_totals() {
+        let mirror = Arc::new(ResidencyMirror::new());
+        let capacity = [40, 0, 0, 12, 40, 0, 6, 0];
+        let source = FlashNextCounterSource::new(Arc::clone(&mirror), capacity, Arc::new(NgramCounts::default()));
+        // The device lent slots, no extent moved: its capacity, which counts them.
+        let lent = [48, 0, 0, 14, 47, 0, 7, 0];
+        mirror.store_capacity(&lent, 0);
+        assert_eq!(source.read().slots_capacity, capacity, "no lend yet: the split made at load");
+        let lending = LendingCounters { lent_bytes: 123 << 20, lends: 1, ..LendingCounters::default() };
+        mirror.store_lending(&lending);
+        let reading = source.read();
+        assert_eq!((reading.slots_capacity, reading.transfers, reading.lending), (lent, 0, lending));
     }
 }

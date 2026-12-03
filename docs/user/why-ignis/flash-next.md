@@ -32,7 +32,10 @@ experts out of the LRU for the life of the load
 ([ADR 0055](../../adr/0055-a-pinned-hot-set-is-opt-in.md)). From 0.11.3 the
 cache's per-K pools follow the decode traffic instead of keeping the split
 made at load from calibration, so text whose routing leans on one class stops
-missing there ([the expert cache's split](../configuration/vram-and-kv-pool.md#the-expert-caches-split)). The KV pool is
+missing there ([the expert cache's split](../configuration/vram-and-kv-pool.md#the-expert-caches-split)),
+and the prefill staging ring, which only a prefill and an image encode use,
+joins the cache between prefills: 1.57 GB more of it during decode on the RTX
+5090 ([the staging ring lent](../configuration/vram-and-kv-pool.md#the-staging-ring-lent-to-the-expert-cache)). The KV pool is
 reserved first and the cache takes what is left, so the cache and the pool
 trade against each other, and the pool follows residency
 ([ADR 0045](../../adr/0045-the-kv-pool-follows-residency-and-state-goes-down-to-disk.md)).

@@ -22,16 +22,16 @@ use crate::kv_format::KvFormat;
 use crate::model_load::{load_flash_next, plan_flash_next_reservations, FlashNextLoadShape, IgnisModelReservations, Model};
 use crate::ngram::NgramContext;
 use crate::ngram_table::{NgramTable, NgramTableOptions};
-use crate::residency::device::{budget_words, DeviceResidency, RebalanceDesc, ResidencyDesc};
+use crate::residency::device::{budget_words, DeviceResidency, LendDesc, RebalanceDesc, ResidencyDesc};
 use crate::residency::load::{
     catalog, fill_expert_pool, fill_expert_pool_except, pool_layout, pool_layout_without, stream_expert_layers,
     stream_pinned_records,
 };
 use crate::residency::{
-    default_prefetch_budget, holds_every_expert, min_slots_per_class, pin_hot_experts, plan_expert_cache,
+    default_prefetch_budget, holds_every_expert, lend_slots, min_slots_per_class, pin_hot_experts, plan_expert_cache,
     residency_table_bytes, staging_ring_bytes_for, warm_start_order, ExpertCachePlan, ExpertCachePlanError,
-    ExpertCacheRequest, ExpertCatalog, ExpertRebalance, ExpertTraffic, KClass, PinRefused, PinnedExperts, Rebalance,
-    EXPERT_CACHE_FLOOR_BYTES,
+    ExpertCacheRequest, ExpertCatalog, ExpertLend, ExpertRebalance, ExpertTraffic, KClass, Lend, PinRefused,
+    PinnedExperts, Rebalance, EXPERT_CACHE_FLOOR_BYTES,
 };
 use crate::rope_scaling::RopeScaling;
 use crate::seq::{SeqPool, SeqPoolBudget};
@@ -72,6 +72,10 @@ pub struct EngineOptions {
     /// (`vram.expert_rebalance`, [`rebalance_settings`]); `None` keeps the
     /// split made at load for the life of the load.
     pub rebalance: Option<ExpertRebalance>,
+    /// The prefill staging ring lent to the expert cache between prefills
+    /// (`vram.expert_lend`, [`lend_settings`]); `None` lends nothing: the
+    /// plan, the tables and every step are what they were without lending.
+    pub lend: Option<ExpertLend>,
     /// The KV pool's pages, shared by the lanes (ADR 0045): what the server's
     /// VRAM plan gave the pool (`ignis_core::plan_vram`, 524,288 tokens when
     /// experts stream). `None` is every lane's whole context and a page per
@@ -210,6 +214,7 @@ impl Default for EngineOptions {
             expert_cache_bytes: 12 << 30,
             pinned_expert_bytes: 0,
             rebalance: None,
+            lend: None,
             kv_pool_pages: None,
             ngram: NgramTableOptions::default(),
             ngram_cache: crate::ngram_cache::PersistenceOptions::default(),
@@ -268,6 +273,13 @@ pub fn rebalance_settings(options: &EngineOptions, catalog: &ExpertCatalog) -> O
     Some(r.keeping(options.class_minimum_slots()))
 }
 
+/// The lending a load of `options` runs over `catalog`: `options.lend`, or
+/// none when the options ask for none and on a device-only load, which has
+/// no staging ring to lend. Its slots are the load's ([`ResidencyPools::lend`]).
+pub fn lend_settings(options: &EngineOptions, catalog: &ExpertCatalog) -> Option<ExpertLend> {
+    options.lend.filter(|_| !device_only(options, catalog))
+}
+
 /// The expert residency of the artifact at `path` bound as `plan`, for a
 /// load of `options` (spec flash-next/03): the eight K-class pools split from
 /// `expert_cache_bytes` the way one LRU over the calibration traffic would
@@ -295,8 +307,9 @@ pub fn build_residency(path: &Path, plan: &FlashNextPlan, options: &EngineOption
     // A device-only residency never misses, so it never stages: no ring, as
     // the VRAM plan's resident branch placed none (GitHub #329 item 2).
     let no_host_pool = device_only(options, &cat);
-    let ResidencyPools { cache, pinned } = residency_pools(options, &cat, &traffic).map_err(|e| e.to_string())?;
-    let desc = residency_desc(options, &cat, &cache, &PinnedExperts::default(), if no_host_pool { 0 } else { layout.bytes });
+    let ResidencyPools { cache, pinned, lend } = residency_pools(options, &cat, &traffic).map_err(|e| e.to_string())?;
+    let desc =
+        residency_desc(options, &cat, &cache, &PinnedExperts::default(), if no_host_pool { 0 } else { layout.bytes }, lend);
     if no_host_pool {
         let mut residency = DeviceResidency::new(&desc, &layout.k2, &[])?;
         stream_expert_layers(path, index, |layer| residency.admit(&layer.keys, &layer.bytes, &layer.offsets))
@@ -307,7 +320,7 @@ pub fn build_residency(path: &Path, plan: &FlashNextPlan, options: &EngineOption
     if !pinned.is_empty() {
         let by_key = pinned.by_key(&cat);
         let layout = pool_layout_without(index, &by_key);
-        let desc = residency_desc(options, &cat, &cache, &pinned, layout.bytes);
+        let desc = residency_desc(options, &cat, &cache, &pinned, layout.bytes, lend);
         let mut residency = DeviceResidency::new(&desc, &layout.k2, &layout.offsets)?;
         stream_pinned_records(path, index, &by_key, |layer| residency.admit(&layer.keys, &layer.bytes, &layer.offsets))
             .map_err(|e| format!("admit the pinned experts: {e}"))?;
@@ -326,16 +339,18 @@ pub fn build_residency(path: &Path, plan: &FlashNextPlan, options: &EngineOption
 
 /// The residency descriptor [`build_residency`] creates for a load of
 /// `options` over `catalog`: `cache`'s pools less the pinned hot set
-/// `pinned` for the LRU, each class's pinned slots past it, and the
-/// rebalancing the options ask for ([`rebalance_settings`]); a host pool of
-/// `host_pool_bytes`, 0 on a device-only load. Host arithmetic alone, so a
-/// test holds every load's descriptor to the leaf's own checks with no GPU.
+/// `pinned` for the LRU, each class's pinned slots past it, the rebalancing
+/// the options ask for ([`rebalance_settings`]) and the lent slots `lend`
+/// ([`ResidencyPools::lend`]); a host pool of `host_pool_bytes`, 0 on a
+/// device-only load. Host arithmetic alone, so a test holds every load's
+/// descriptor to the leaf's own checks with no GPU.
 pub fn residency_desc(
     options: &EngineOptions,
     catalog: &ExpertCatalog,
     cache: &ExpertCachePlan,
     pinned: &PinnedExperts,
     host_pool_bytes: u64,
+    lend: Option<Lend>,
 ) -> ResidencyDesc {
     let (one_row, per_row) = budget_words(Some(default_prefetch_budget()));
     ResidencyDesc {
@@ -354,6 +369,7 @@ pub fn residency_desc(
         report: 0,
         pinned: pinned.per_class,
         rebalance: RebalanceDesc::new(rebalance_settings(options, catalog), catalog, pinned.per_class),
+        lend: LendDesc::new(lend, lend_settings(options, catalog).map_or(0, |l| l.extent_bytes)),
     }
 }
 
@@ -371,11 +387,14 @@ fn residency_max_tokens(options: &EngineOptions) -> u32 {
 }
 
 /// The expert cache a load of `options` builds ([`residency_pools`]): its
-/// eight K-class pools and the pinned hot set it keeps in them.
+/// eight K-class pools, the pinned hot set it keeps in them, and the LRU
+/// slots per class its staging ring is lent as ([`lend_settings`]; `None`
+/// when it lends nothing).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResidencyPools {
     pub cache: ExpertCachePlan,
     pub pinned: PinnedExperts,
+    pub lend: Option<Lend>,
 }
 
 impl ResidencyPools {
@@ -423,7 +442,7 @@ pub fn residency_pools(
         u64::from(residency_max_tokens(options)),
         u64::from(LOOKAHEAD_WIDTH),
     );
-    let cache = plan_expert_cache(&ExpertCacheRequest {
+    let request = ExpertCacheRequest {
         budget_bytes: options.expert_cache_bytes + staging_ring + tables,
         planned_bytes: 0,
         staging_ring_bytes: staging_ring,
@@ -433,10 +452,16 @@ pub fn residency_pools(
         catalog,
         traffic,
         min_slots: options.class_minimum_slots(),
-    })
-    .map_err(PoolsRefused::Split)?;
+    };
+    let cache = plan_expert_cache(&request).map_err(PoolsRefused::Split)?;
     let pinned = pinned_experts(options, catalog, traffic, &cache).map_err(PoolsRefused::Pin)?;
-    Ok(ResidencyPools { cache, pinned })
+    // The ring lent as the slots the split would add for its bytes: the
+    // pins come out of both splits alike, so they cancel.
+    let lend = match lend_settings(options, catalog) {
+        Some(_) => Some(lend_slots(&request, staging_ring).map_err(PoolsRefused::Split)?).filter(|l| !l.is_empty()),
+        None => None,
+    };
+    Ok(ResidencyPools { cache, pinned, lend })
 }
 
 /// The expert cache's split the server's plan checks at start (ADR 0045):
@@ -550,7 +575,12 @@ pub struct FlashNextEngine {
 
 impl FlashNextEngine {
     /// Load the artifact in `dir` (`Qwen3.8-Flash-Next-ignis`, spec 01).
+    /// Refused with lending asked: this engine runs prefills with no
+    /// hand-back, which is the server leaf's (`FlashNextLeaf`).
     pub fn load(dir: &Path, options: EngineOptions) -> Result<Self, String> {
+        if options.lend.is_some() {
+            return Err("FlashNextEngine lends nothing (EngineOptions::lend): it prefills with no hand-back".to_owned());
+        }
         let options = options.normalized();
         let path: PathBuf = dir.join(ARTIFACT_FILE_NAME);
         let reader = Reader::open(&path).map_err(|e| format!("open {}: {e:?}", path.display()))?;
@@ -1656,7 +1686,7 @@ mod tests {
         // The config's extent floor (32 MiB), its default (64 MiB) and its ceiling (256 MiB).
         let rebalances = [32u64 << 20, 64 << 20, 256 << 20]
             .map(|extent_bytes| ExpertRebalance { period_rounds: 16, extent_bytes, ratio_permille: 3000, min_gain_permille: 100 });
-        let (mut rebalancing, mut pinned_loads, mut device_only_loads, mut full_classes) = (0, 0, 0, 0);
+        let (mut rebalancing, mut pinned_loads, mut device_only_loads, mut full_classes, mut lending) = (0, 0, 0, 0, 0);
         for (name, decode_lanes, speculation, chunks) in shapes {
             for pinned_expert_bytes in [0, 2 << 30] {
                 for expert_cache_bytes in caches {
@@ -1667,21 +1697,48 @@ mod tests {
                         max_context_tokens: 589_824,
                         expert_cache_bytes,
                         pinned_expert_bytes,
+                        lend: Some(ExpertLend { after_rounds: 0, extent_bytes: 64 << 20 }),
                         ..EngineOptions::default()
                     };
                     // A refused split or pin stops the start at the plan, by name.
                     let Ok(pools) = residency_pools(&options, &catalog, &traffic) else { continue };
                     let host_pool = if device_only(&options, &catalog) { 0 } else { total - pools.pinned.bytes };
                     for &prefill_chunk_tokens in chunks {
-                        for r in rebalances {
-                            let options = EngineOptions { prefill_chunk_tokens, rebalance: Some(r), ..options.clone() };
-                            let at = format!("{name} at {prefill_chunk_tokens}, {pinned_expert_bytes} pinned, a {expert_cache_bytes}-byte cache, {r:?}");
-                            let desc = residency_desc(&options, &catalog, &pools.cache, &pools.pinned, host_pool);
-                            crate::residency::device::plan_bytes(&desc).unwrap_or_else(|e| panic!("{at}: the leaf refuses it: {e}"));
+                        for (r, lend) in rebalances.into_iter().flat_map(|r| [(r, None), (r, pools.lend)]) {
+                            let options = EngineOptions {
+                                prefill_chunk_tokens,
+                                rebalance: Some(r),
+                                lend: lend.map(|_| ExpertLend { after_rounds: 0, extent_bytes: r.extent_bytes }),
+                                ..options.clone()
+                            };
+                            let at = format!(
+                                "{name} at {prefill_chunk_tokens}, {pinned_expert_bytes} pinned, a {expert_cache_bytes}-byte cache, {r:?}, lend {lend:?}"
+                            );
+                            let desc = residency_desc(&options, &catalog, &pools.cache, &pools.pinned, host_pool, lend);
+                            let plan =
+                                crate::residency::device::plan_bytes(&desc).unwrap_or_else(|e| panic!("{at}: the leaf refuses it: {e}"));
+                            // The tables the plan subtracted hold the lent extents too: no new VRAM,
+                            // at every extent the config takes (its 256 MiB ceiling keeps rebalancing's
+                            // relocation lists within the bound, lending or not).
+                            let bound = residency_table_bytes(48, 512, u64::from(residency_max_tokens(&options)), u64::from(LOOKAHEAD_WIDTH));
+                            assert!(plan.tables <= bound, "{at}: tables {} past the plan's {bound}", plan.tables);
                             if host_pool == 0 {
                                 assert_eq!(desc.rebalance, RebalanceDesc::OFF, "{at}: a device-only load does not rebalance");
+                                assert_eq!((desc.lend, lend), (LendDesc::OFF, None), "{at}: a device-only load lends nothing");
                                 device_only_loads += 1;
                                 continue;
+                            }
+                            if let Some(l) = lend {
+                                assert_eq!(desc.lend.slots, l.slots, "{at}");
+                                let ring = pools.cache.staging_ring_bytes;
+                                assert!(l.bytes(&catalog) <= ring, "{at}: the lent slots fit the ring");
+                                // Short of the ring by a few slots' rounding, unless the cache and the ring hold every expert.
+                                if expert_cache_bytes + ring < total {
+                                    assert!(l.bytes(&catalog) + 64 * catalog.slot_bytes(KClass::ALL[3]) > ring, "{at}: the ring is lent near whole");
+                                }
+                                lending += 1;
+                            } else {
+                                assert_eq!(desc.lend, LendDesc::OFF, "{at}");
                             }
                             let max_slots = desc.rebalance.max_slots;
                             for c in 0..KClass::COUNT {
@@ -1698,6 +1755,7 @@ mod tests {
         }
         assert!(rebalancing > 0 && pinned_loads > 0 && device_only_loads > 0, "{rebalancing} {pinned_loads} {device_only_loads}");
         assert!(full_classes > 0, "no class held every projection it can: the edge went untested");
+        assert!(lending > 0, "no load lent its ring");
     }
 
     /// The sidecar's `expert_traffic`, layer after layer, as the residency's

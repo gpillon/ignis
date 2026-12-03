@@ -17,6 +17,11 @@
 //   copy              the same over the prefetch jobs, on the prefetch stream, beside the
 //                     expert op, after the demand copy.
 // Everything the resolve decides lives in device memory, so the host never waits on it.
+// Lending (struct ignis_residency_lend_desc) adds two calls between forwards, eager and synchronous:
+//   lend              one CTA: each lent extent of the ring joins the class it is cut for, free;
+//   reclaim           one CTA evicting each class's oldest past its own slots, then per lent
+//                     extent one CTA moving its survivors to free own slots and a copy of them,
+//                     VRAM to VRAM, then one thread closing the books.
 
 #include "ignis_residency.h"
 
@@ -128,6 +133,11 @@ struct State {
   uint32_t n_reloc;
   uint16_t evict_count[kClasses];
   unsigned long long ghost_hits[kClasses];
+  // Lending (policy.rs's Lending): per class the slots lent now (within cap), whether lent, the
+  // lends and hand-backs, the projections the hand-backs evicted and the bytes they copied out.
+  uint32_t lent[kClasses];
+  uint32_t is_lent;
+  unsigned long long lends, reclaims, reclaim_evicted, relocated_bytes;
 };
 
 // Everything the kernels read, by value.
@@ -155,12 +165,17 @@ struct Dev {
   Report *report;            // [layers], NULL without a report
   uint32_t *report_entries;  // [layers][kLists][4 * experts]
   ignis_residency_mirror *mirror;  // mapped host memory, or NULL
-  // Rebalancing (ignis_residency_rebalance); `period` 0 = the fixed split, and nothing below is set.
+  // Rebalancing (ignis_residency_rebalance); `period` 0 = no check. The extents below exist when
+  // rebalancing or lending, and `n_ext` 0 is the fixed split's pools with nothing below set.
   uint32_t period, ratio_permille, min_slots, min_gain_permille;
-  uint32_t max_slots[kClasses];  // the most slots class c receives up to; owner[c], stamp[c], slot_ext[c]
-                                 // hold lru_slots: this, or its capacity if larger
+  uint32_t max_slots[kClasses];  // the most slots class c receives (a rebalance) or is lent up to;
+                                 // owner[c], stamp[c], slot_ext[c] hold lru_slots
   uint32_t window[kClasses];     // a class's ghost window: an extent's slots of it
   uint32_t n_ext;
+  // Lending: extents [n_own, n_ext) are the ring's, lent_home[e - n_own] the class extent e is cut
+  // for and lent_cut its slots; ext_owner kNone while it is not lent. n_own == n_ext without lending.
+  uint32_t n_own;
+  uint32_t *lent_home, *lent_cut;
   unsigned long long *ext_base;   // [n_ext] device address of the extent
   unsigned long long *ext_bytes;  // [n_ext]
   uint32_t *ext_owner;            // [n_ext] its class now
@@ -174,7 +189,7 @@ struct Dev {
 
 // A slot's device address: in its class's pool on the fixed split, else in its extent.
 __device__ __forceinline__ uint8_t *slot_addr(const Dev &d, uint32_t c, uint32_t slot) {
-  if (d.period == 0) return d.pool[c] + static_cast<unsigned long long>(slot) * d.record_bytes[c];
+  if (d.n_ext == 0) return d.pool[c] + static_cast<unsigned long long>(slot) * d.record_bytes[c];
   const uint32_t e = d.slot_ext[c][slot];
   return reinterpret_cast<uint8_t *>(d.ext_base[e]) +
          static_cast<unsigned long long>(slot - d.ext_first[e]) * d.record_bytes[c];
@@ -370,10 +385,12 @@ __device__ void rebalance(const Dev &d, uint32_t *entries, uint32_t *evicted) {
       unsigned long long best_bytes[kClasses];
       bool any[kClasses];
       for (uint32_t c = 0; c < kClasses; ++c) any[c] = false;
-      for (uint32_t e = 0; e < d.n_ext; ++e) {
+      // A class's own extents only, its own slots toward its minimum: lent ones go back.
+      for (uint32_t e = 0; e < d.n_own; ++e) {
         const uint32_t c = d.ext_owner[e];
         if (c == static_cast<uint32_t>(to)) continue;
-        const uint32_t keep = st->cap[c] > d.min_slots ? st->cap[c] - d.min_slots : 0;
+        const uint32_t own = st->cap[c] - st->lent[c];
+        const uint32_t keep = own > d.min_slots ? own - d.min_slots : 0;
         const uint32_t slots = d.ext_slots[e];
         const unsigned long long bytes = d.ext_bytes[e];
         const unsigned long long fit = bytes / d.record_bytes[to];
@@ -444,10 +461,10 @@ __device__ void rebalance(const Dev &d, uint32_t *entries, uint32_t *evicted) {
     }
   }
 
-  // The extent that moves: of the donor's of the picked size, the fewest projections left, then
-  // the lowest first slot.
+  // The extent that moves: of the donor's own of the picked size, the fewest projections left,
+  // then the lowest first slot.
   unsigned long long best = kNoSlot;
-  for (uint32_t e = t; e < d.n_ext; e += blockDim.x) {
+  for (uint32_t e = t; e < d.n_own; e += blockDim.x) {
     if (d.ext_owner[e] != from || d.ext_slots[e] != k || d.ext_bytes[e] != s_extent_bytes) continue;
     const uint32_t first = d.ext_first[e];
     unsigned long long left = 0;
@@ -457,7 +474,7 @@ __device__ void rebalance(const Dev &d, uint32_t *entries, uint32_t *evicted) {
   }
   best = block_min(best, s_red);
   const uint32_t first = static_cast<uint32_t>(best & 0xFFFFFFFFu), left = static_cast<uint32_t>(best >> 32);
-  for (uint32_t e = t; e < d.n_ext; e += blockDim.x) {
+  for (uint32_t e = t; e < d.n_own; e += blockDim.x) {
     if (d.ext_owner[e] == from && d.ext_first[e] == first) s_x = e;
   }
   if (t == 0) s_found = 0;
@@ -554,6 +571,230 @@ __device__ void rebalance(const Dev &d, uint32_t *entries, uint32_t *evicted) {
     __syncthreads();
     if (t == 0) d.mirror->transfers = st->transfers;
   }
+}
+
+// ---- lending (ignis_residency_lend, ignis_residency_reclaim) ------------------------------------
+
+// Lending's totals into the host mirror, when there is one (one thread).
+__device__ void mirror_lending(const Dev &d) {
+  if (d.mirror == nullptr) return;
+  const State *st = d.st;
+  unsigned long long lent_bytes = 0;
+  for (uint32_t c = 0; c < kClasses; ++c) {
+    d.mirror->in_use[c] = st->used[c];
+    d.mirror->capacity[c] = st->cap[c];
+    lent_bytes += static_cast<unsigned long long>(st->lent[c]) * d.record_bytes[c];
+  }
+  d.mirror->lent_bytes = lent_bytes;
+  d.mirror->lends = st->lends;
+  d.mirror->reclaims = st->reclaims;
+  d.mirror->reclaim_evicted = st->reclaim_evicted;
+  d.mirror->relocated_bytes = st->relocated_bytes;
+}
+
+// crates/core's ResidencyModel::lend (one CTA, between forwards): each lent extent in index order
+// joins the class it is cut for with as many of its slots as the class has projections to fill
+// beyond its slots now (max_slots), after the class's slots, free. Nothing while lent.
+__global__ void __launch_bounds__(kThreads) lend_kernel(Dev d) {
+  __shared__ uint32_t s_skip, s_c, s_first, s_gives;
+  State *st = d.st;
+  const uint32_t t = threadIdx.x;
+  if (t == 0) s_skip = st->is_lent;
+  __syncthreads();
+  if (s_skip) return;
+  for (uint32_t e = d.n_own; e < d.n_ext; ++e) {
+    if (t == 0) {
+      const uint32_t c = d.lent_home[e - d.n_own];
+      const uint32_t cap = st->cap[c];
+      const uint32_t room = d.max_slots[c] > cap ? d.max_slots[c] - cap : 0;
+      const uint32_t cut = d.lent_cut[e - d.n_own];
+      s_c = c;
+      s_first = cap;
+      s_gives = cut < room ? cut : room;
+      if (s_gives > 0) {
+        d.ext_owner[e] = c;
+        d.ext_first[e] = cap;
+        d.ext_slots[e] = s_gives;
+        st->cap[c] = cap + s_gives;
+        st->lent[c] += s_gives;
+      }
+    }
+    __syncthreads();
+    for (uint32_t j = t; j < s_gives; j += blockDim.x) {
+      d.owner[s_c][s_first + j] = kNone;
+      d.stamp[s_c][s_first + j] = 0;
+      d.slot_ext[s_c][s_first + j] = static_cast<uint16_t>(e);
+    }
+    __syncthreads();
+  }
+  if (t == 0) {
+    st->is_lent = 1;
+    ++st->lends;
+    mirror_lending(d);
+  }
+}
+
+// The hand-back's first kernel (crates/core's ResidencyModel::reclaim, one CTA): each class holding
+// lent slots evicts its oldest projections by (stamp, key) until the rest fit its own slots. No
+// eviction is a ghost: the class did not ask to lose those slots. With a report, layer 0's report
+// holds them.
+__global__ void __launch_bounds__(kThreads) reclaim_evict_kernel(Dev d) {
+  __shared__ unsigned long long s_red[32];
+  __shared__ uint32_t s_evicted;
+  State *st = d.st;
+  const uint32_t t = threadIdx.x;
+  uint32_t *entries = d.report_entries;  // layer 0's lists
+  if (t == 0) s_evicted = 0;
+  __syncthreads();
+  for (uint32_t c = 0; c < kClasses; ++c) {
+    const uint32_t cap = st->cap[c], used = st->used[c], own = cap - st->lent[c];
+    const uint32_t n_evict = used > own ? used - own : 0;
+    __syncthreads();  // every thread has read the class's state before thread 0 changes it
+    if (n_evict == 0) continue;
+    uint32_t *owner = d.owner[c];
+    const unsigned long long *stamp = d.stamp[c];
+    const auto order = [&](uint32_t i) { return (stamp[i] << kKeyBits) | owner[i]; };
+    // The `n_evict` oldest: everything at or below the smallest V that many order at or below.
+    unsigned long long lo = 0, hi = ~0ull;
+    while (lo < hi) {
+      const unsigned long long mid = lo + (hi - lo) / 2;
+      unsigned long long below = 0;
+      for (uint32_t i = t; i < cap; i += blockDim.x) below += owner[i] != kNone && order(i) <= mid;
+      if (block_sum(below, s_red) >= n_evict) {
+        hi = mid;
+      } else {
+        lo = mid + 1;
+      }
+    }
+    for (uint32_t i = t; i < cap; i += blockDim.x) {
+      const uint32_t o = owner[i];
+      if (o == kNone || order(i) > lo) continue;
+      owner[i] = kNone;
+      d.slot_of[o] = -1;
+      d.flags[o] = 0;
+      d.table[o] = ignis_moe_slot{nullptr, 0, 0};
+      const uint32_t at = atomicAdd(&s_evicted, 1u);
+      if (entries != nullptr && at < 4 * d.experts) entries[kEvictions * 4 * d.experts + at] = o;
+    }
+    __syncthreads();
+    if (t == 0) st->used[c] = used - n_evict;
+    __syncthreads();
+  }
+  if (t == 0) {
+    st->reclaim_evicted += s_evicted;
+    if (d.report != nullptr) {
+      d.report->status = 0;
+      for (uint32_t l = 0; l < kLists; ++l) d.report->count[l] = 0;
+      d.report->count[kEvictions] = s_evicted;
+      d.report->bytes_moved = 0;
+    }
+  }
+}
+
+// The hand-back of lent extent `x` (one CTA; the extents in index order, each after the copy of
+// the one before): the projections it holds move to free own slots of its class (outside every lent
+// extent, in slot order; the eviction left as many as it holds), queued as relocation copies; its
+// class's slots past it shift down by its slots, and it leaves the class. Nothing for an extent
+// that is not lent.
+__global__ void __launch_bounds__(kThreads) reclaim_extent_kernel(Dev d, uint32_t x) {
+  __shared__ uint32_t s_found;
+  __shared__ BlockScan::TempStorage s_scan;
+  State *st = d.st;
+  const uint32_t t = threadIdx.x;
+  const uint32_t c = d.ext_owner[x];
+  if (t == 0) st->n_reloc = 0;
+  if (c == kNone) return;
+  const uint32_t first = d.ext_first[x], k = d.ext_slots[x], cap = st->cap[c];
+  uint32_t *owner = d.owner[c];
+  unsigned long long *stamp = d.stamp[c];
+  uint16_t *slot_ext = d.slot_ext[c];
+
+  // Its projections, in slot order.
+  if (t == 0) s_found = 0;
+  __syncthreads();
+  for (uint32_t base = first; base < first + k; base += blockDim.x) {
+    const uint32_t i = base + t;
+    const uint32_t flag = i < first + k && owner[i] != kNone;
+    uint32_t pos, total;
+    BlockScan(s_scan).ExclusiveSum(flag, pos, total);
+    if (flag) d.reloc_src[s_found + pos] = i;
+    __syncthreads();
+    if (t == 0) s_found += total;
+    __syncthreads();
+  }
+  const uint32_t left = s_found;
+  __syncthreads();
+  // As many free own slots, in slot order.
+  if (t == 0) s_found = 0;
+  __syncthreads();
+  for (uint32_t base = 0; base < cap && s_found < left; base += blockDim.x) {
+    const uint32_t i = base + t;
+    const uint32_t flag = i < cap && slot_ext[i] < d.n_own && owner[i] == kNone;
+    uint32_t pos, total;
+    BlockScan(s_scan).ExclusiveSum(flag, pos, total);
+    if (flag && s_found + pos < left) d.reloc_dst[s_found + pos] = i;
+    __syncthreads();
+    if (t == 0) s_found += total;
+    __syncthreads();
+  }
+
+  // The relocation: each projection's slot, its table entry and its copy job.
+  const unsigned long long vectors = d.record_bytes[c] / 16;
+  for (uint32_t j = t; j < left; j += blockDim.x) {
+    const uint32_t src = d.reloc_src[j], dst = d.reloc_dst[j];
+    const uint32_t o = owner[src];
+    owner[dst] = o;
+    stamp[dst] = stamp[src];
+    owner[src] = kNone;
+    d.slot_of[o] = static_cast<int32_t>(dst);
+    uint8_t *to_bytes = slot_addr(d, c, dst);
+    d.table[o] = ignis_moe_slot{to_bytes, d.k2[o], 0};
+    d.reloc[j] = Job{reinterpret_cast<const uint4 *>(slot_addr(d, c, src)), reinterpret_cast<uint4 *>(to_bytes), vectors};
+  }
+  __syncthreads();
+
+  // The class's slots past the extent shift down by its slots, in chunks read before written.
+  for (uint32_t base = first + k; base < cap; base += blockDim.x) {
+    const uint32_t i = base + t;
+    uint32_t o = kNone;
+    unsigned long long s = 0;
+    uint16_t e = 0;
+    if (i < cap) {
+      o = owner[i];
+      s = stamp[i];
+      e = slot_ext[i];
+    }
+    __syncthreads();
+    if (i < cap) {
+      owner[i - k] = o;
+      stamp[i - k] = s;
+      slot_ext[i - k] = e;
+      if (o != kNone) d.slot_of[o] = static_cast<int32_t>(i - k);
+    }
+    __syncthreads();
+  }
+  for (uint32_t e = t; e < d.n_ext; e += blockDim.x) {
+    if (e != x && d.ext_owner[e] == c && d.ext_first[e] > first) d.ext_first[e] -= k;
+  }
+  __syncthreads();
+  if (t == 0) {
+    d.ext_owner[x] = kNone;
+    d.ext_first[x] = 0;
+    d.ext_slots[x] = 0;
+    st->cap[c] = cap - k;
+    st->lent[c] -= k;
+    st->n_reloc = left;
+    st->relocated_bytes += static_cast<unsigned long long>(left) * d.record_bytes[c];
+  }
+}
+
+// The hand-back's last kernel (one thread): nothing is lent now.
+__global__ void reclaim_finish_kernel(Dev d) {
+  if (threadIdx.x != 0) return;
+  State *st = d.st;
+  st->is_lent = 0;
+  ++st->reclaims;
+  mirror_lending(d);
 }
 
 // A step is two kernels: resolve_demand classifies the selection and places its misses (what
@@ -1042,21 +1283,60 @@ uint32_t width_of(const ignis_residency_desc &d, uint32_t phase) {
 
 bool rebalancing(const ignis_residency_desc &d) { return d.rebalance.period_rounds != 0; }
 
+bool lending(const ignis_residency_desc &d) {
+  for (uint32_t c = 0; c < kClasses; ++c) {
+    if (d.lend.slots[c] != 0) return true;
+  }
+  return false;
+}
+
+// Whether the pools' slots are extents: rebalancing moves them, lending adds the ring's.
+bool extents(const ignis_residency_desc &d) { return rebalancing(d) || lending(d); }
+
+// What a class's own slots are cut by: the rebalance's extent bytes, else the lend's.
+uint64_t own_extent_bytes(const ignis_residency_desc &d) {
+  return rebalancing(d) ? d.rebalance.extent_bytes : d.lend.extent_bytes;
+}
+
 // A class's slots per extent (policy.rs's initial_extents): as many whole slots of
 // `record_bytes` as fit in the desc's extent bytes, at least one, at most its `capacity`.
 uint32_t per_extent(const ignis_residency_desc &d, uint32_t c) {
-  const uint64_t fit = d.rebalance.extent_bytes / d.record_bytes[c];
+  const uint64_t fit = own_extent_bytes(d) / d.record_bytes[c];
   return static_cast<uint32_t>(std::min<uint64_t>(std::max<uint64_t>(fit, 1), d.capacity[c]));
 }
 
-// The extents a rebalancing desc cuts its classes' LRU slots into, in class order.
-uint64_t extent_count(const ignis_residency_desc &d) {
-  if (!rebalancing(d)) return 0;
+// The same for a class's lent slots, at most its lent slots.
+uint32_t per_lent_extent(const ignis_residency_desc &d, uint32_t c) {
+  const uint64_t fit = d.lend.extent_bytes / d.record_bytes[c];
+  return static_cast<uint32_t>(std::min<uint64_t>(std::max<uint64_t>(fit, 1), d.lend.slots[c]));
+}
+
+// The extents a desc cuts its classes' own LRU slots into, in class order.
+uint64_t own_extent_count(const ignis_residency_desc &d) {
+  if (!extents(d)) return 0;
   uint64_t n = 0;
   for (uint32_t c = 0; c < kClasses; ++c) {
     if (d.capacity[c] != 0) n += (d.capacity[c] + per_extent(d, c) - 1) / per_extent(d, c);
   }
   return n;
+}
+
+// The lent extents the ring is cut into, in class order after the own ones.
+uint64_t lent_extent_count(const ignis_residency_desc &d) {
+  uint64_t n = 0;
+  for (uint32_t c = 0; c < kClasses; ++c) {
+    if (d.lend.slots[c] != 0) n += (d.lend.slots[c] + per_lent_extent(d, c) - 1) / per_lent_extent(d, c);
+  }
+  return n;
+}
+
+uint64_t extent_count(const ignis_residency_desc &d) { return own_extent_count(d) + lent_extent_count(d); }
+
+// The bytes of the ring the lent slots take.
+uint64_t lent_bytes(const ignis_residency_desc &d) {
+  uint64_t bytes = 0;
+  for (uint32_t c = 0; c < kClasses; ++c) bytes += static_cast<uint64_t>(d.lend.slots[c]) * d.record_bytes[c];
+  return bytes;
 }
 
 // The most slots of any class one extent can be cut into: the relocation lists' length.
@@ -1070,20 +1350,32 @@ uint64_t max_extent_slots(const ignis_residency_desc &d) {
   return std::max<uint64_t>(largest / smallest, 1);
 }
 
+// The relocation lists' length: an extent a rebalance moves, or a lent one a hand-back empties.
+uint64_t reloc_slots(const ignis_residency_desc &d) {
+  uint64_t n = max_extent_slots(d);
+  for (uint32_t c = 0; c < kClasses; ++c) {
+    if (d.lend.slots[c] != 0) n = std::max<uint64_t>(n, per_lent_extent(d, c));
+  }
+  return n;
+}
+
 // A class's LRU slot arrays: its capacity on the fixed split; rebalancing, the most it can hold:
 // max_slots, or its capacity when it starts above that with spare slots it never fills (policy.rs
-// accepts such a class: it gives extents and receives none while it holds that many).
+// accepts such a class: it gives extents and receives none while it holds that many); lending
+// alone, its capacity and its lent slots.
 uint64_t lru_slots(const ignis_residency_desc &d, uint32_t c) {
-  return rebalancing(d) ? std::max(d.rebalance.max_slots[c], d.capacity[c]) : d.capacity[c];
+  if (rebalancing(d)) return std::max(d.rebalance.max_slots[c], d.capacity[c]);
+  return static_cast<uint64_t>(d.capacity[c]) + d.lend.slots[c];
 }
 
 // The device buffers besides pools and ring, in carve order: (bytes, element alignment).
 struct Carve {
   uint64_t cls, k2, host_off, slot_of, flags, table, owner[kClasses], stamp[kClasses],
       half_keys, state, demand, prefetch, counters, report, report_entries, ranked;
-  // Rebalancing only (0 bytes on the fixed split).
+  // Rebalancing or lending only (0 bytes on the fixed split); the ghosts rebalancing's alone, the
+  // lent extents' classes and cuts lending's.
   uint64_t slot_ext[kClasses], ghost_at, ext_base, ext_bytes, ext_owner, ext_first, ext_slots, reloc, reloc_src,
-      reloc_dst;
+      reloc_dst, lent_home, lent_cut;
   uint64_t total;
 };
 
@@ -1112,10 +1404,10 @@ Carve carve(const ignis_residency_desc &d) {
   c.report = take(d.report ? sizeof(Report) * d.layers : 0);
   c.report_entries = take(d.report ? static_cast<uint64_t>(d.layers) * kLists * 4 * d.experts * 4 : 0);
   c.ranked = take(static_cast<uint64_t>(d.max_tokens) * d.lookahead_width * 4);
-  if (rebalancing(d)) {
-    const uint64_t extents = extent_count(d), moved = max_extent_slots(d);
+  if (extents(d)) {
+    const uint64_t extents = extent_count(d), moved = reloc_slots(d), lent = lent_extent_count(d);
     for (uint32_t k = 0; k < kClasses; ++k) c.slot_ext[k] = take(lru_slots(d, k) * 2);
-    c.ghost_at = take(keys * 2);
+    c.ghost_at = take(rebalancing(d) ? keys * 2 : 0);
     c.ext_base = take(extents * 8);
     c.ext_bytes = take(extents * 8);
     c.ext_owner = take(extents * 4);
@@ -1124,6 +1416,8 @@ Carve carve(const ignis_residency_desc &d) {
     c.reloc = take(moved * sizeof(Job));
     c.reloc_src = take(moved * 4);
     c.reloc_dst = take(moved * 4);
+    c.lent_home = take(lent * 4);
+    c.lent_cut = take(lent * 4);
   }
   c.total = at;
   return c;
@@ -1166,8 +1460,26 @@ int32_t check_desc(const ignis_residency_desc *d) {
       // Below the class's capacity is no refusal: its slot arrays hold the capacity (lru_slots).
       if (b.max_slots[k] >= (1u << kKeyBits)) return fail("residency: a rebalance's max_slots must stay below 2^20");
     }
+    if (own_extent_count(*d) > IGNIS_RESIDENCY_MAX_EXTENTS) {
+      return fail("residency: a rebalance's extent_bytes cuts the pools into " + std::to_string(own_extent_count(*d)) +
+                  " extents, more than " + std::to_string(IGNIS_RESIDENCY_MAX_EXTENTS));
+    }
+  }
+  if (lending(*d)) {
+    const ignis_residency_lend_desc &l = d->lend;
+    if (d->host_pool_bytes == 0) return fail("residency: a device-only residency holds every projection and lends nothing");
+    if (l.extent_bytes == 0) return fail("residency: a lend's extent_bytes must be at least 1");
+    for (uint32_t k = 0; k < kClasses; ++k) {
+      if (l.slots[k] >= (1u << kKeyBits) - d->capacity[k]) {
+        return fail("residency: a class's capacity and lent slots must stay below 2^20");
+      }
+    }
+    if (lent_bytes(*d) > 2 * d->staging_half_bytes) {
+      return fail("residency: the lent slots take " + std::to_string(lent_bytes(*d)) + " bytes, more than the " +
+                  std::to_string(2 * d->staging_half_bytes) + "-byte staging ring they are cut from");
+    }
     if (extent_count(*d) > IGNIS_RESIDENCY_MAX_EXTENTS) {
-      return fail("residency: a rebalance's extent_bytes cuts the pools into " + std::to_string(extent_count(*d)) +
+      return fail("residency: the pools and the lent slots cut into " + std::to_string(extent_count(*d)) +
                   " extents, more than " + std::to_string(IGNIS_RESIDENCY_MAX_EXTENTS));
     }
   }
@@ -1198,6 +1510,7 @@ struct ignis_residency {
   bool join_recorded = false;
   uint32_t branch_layer = 0, branch_phase = 0;
   bool stepped = false;
+  bool lent = false;  // between ignis_residency_lend and the next ignis_residency_reclaim
   ignis_residency_mirror *mirror_host = nullptr;  // registered by ignis_residency_set_mirror
   // Device-only (host_pool_bytes 0), or with pinned keys beside a host pool (`pins` of them, their
   // host offsets IGNIS_RESIDENCY_NO_HOST_COPY): the admission's host copy of the tables, uploaded
@@ -1391,7 +1704,7 @@ int32_t ignis_residency_create(const ignis_residency_desc *desc, const uint8_t *
   state.copy_start = kNoTime;
   for (uint32_t k = 0; k < kClasses; ++k) state.cap[k] = d.capacity[k];
   std::memcpy(image.data() + r->layout.state, &state, sizeof(State));
-  if (rebalancing(d)) {
+  if (extents(d)) {
     // Each class's LRU slots cut into extents in slot order, the last one shorter when they do
     // not divide: the same memory as the fixed split's pool, slot for slot.
     auto *base = reinterpret_cast<unsigned long long *>(image.data() + r->layout.ext_base);
@@ -1410,6 +1723,24 @@ int32_t ignis_residency_create(const ignis_residency_desc *desc, const uint8_t *
         first[e] = at;
         slots[e] = n;
         for (uint32_t i = at; i < at + n; ++i) slot_ext[i] = static_cast<uint16_t>(e);
+      }
+    }
+    // Lending: the ring cut from its start, class after class, into each class's lent slots; not
+    // lent (no owner, no slots) until ignis_residency_lend.
+    auto *home = reinterpret_cast<uint32_t *>(image.data() + r->layout.lent_home);
+    auto *cut = reinterpret_cast<uint32_t *>(image.data() + r->layout.lent_cut);
+    uint64_t offset = 0;
+    for (uint32_t k = 0; k < kClasses; ++k) {
+      for (uint32_t at = 0; at < d.lend.slots[k]; at += per_lent_extent(d, k), ++e) {
+        const uint32_t n = std::min(per_lent_extent(d, k), d.lend.slots[k] - at);
+        base[e] = reinterpret_cast<unsigned long long>(r->ring + offset);
+        bytes[e] = static_cast<uint64_t>(n) * d.record_bytes[k];
+        owner[e] = kNone;
+        first[e] = 0;
+        slots[e] = 0;
+        home[e - own_extent_count(d)] = k;
+        cut[e - own_extent_count(d)] = n;
+        offset += bytes[e];
       }
     }
   }
@@ -1450,11 +1781,18 @@ int32_t ignis_residency_create(const ignis_residency_desc *desc, const uint8_t *
     v.ratio_permille = d.rebalance.ratio_permille;
     v.min_slots = d.rebalance.min_slots;
     v.min_gain_permille = d.rebalance.min_gain_permille;
-    v.n_ext = static_cast<uint32_t>(extent_count(d));
     for (uint32_t k = 0; k < kClasses; ++k) {
-      v.max_slots[k] = d.rebalance.max_slots[k];
       // policy.rs's window: an extent's slots of the class, at least one.
       v.window[k] = static_cast<uint32_t>(std::min<uint64_t>(std::max<uint64_t>(d.rebalance.extent_bytes / d.record_bytes[k], 1), UINT32_MAX));
+    }
+    v.ghost_at = reinterpret_cast<uint16_t *>(r->tables + r->layout.ghost_at);
+  }
+  if (extents(d)) {
+    v.n_ext = static_cast<uint32_t>(extent_count(d));
+    v.n_own = static_cast<uint32_t>(own_extent_count(d));
+    for (uint32_t k = 0; k < kClasses; ++k) {
+      // Lending alone: a class's projections outside the pinned hot set, as policy.rs's Lending.
+      v.max_slots[k] = rebalancing(d) ? d.rebalance.max_slots[k] : static_cast<uint32_t>(per_class[k] - marked[k]);
       v.slot_ext[k] = reinterpret_cast<uint16_t *>(r->tables + r->layout.slot_ext[k]);
     }
     v.ext_base = reinterpret_cast<unsigned long long *>(r->tables + r->layout.ext_base);
@@ -1462,10 +1800,11 @@ int32_t ignis_residency_create(const ignis_residency_desc *desc, const uint8_t *
     v.ext_owner = reinterpret_cast<uint32_t *>(r->tables + r->layout.ext_owner);
     v.ext_first = reinterpret_cast<uint32_t *>(r->tables + r->layout.ext_first);
     v.ext_slots = reinterpret_cast<uint32_t *>(r->tables + r->layout.ext_slots);
-    v.ghost_at = reinterpret_cast<uint16_t *>(r->tables + r->layout.ghost_at);
     v.reloc = reinterpret_cast<Job *>(r->tables + r->layout.reloc);
     v.reloc_src = reinterpret_cast<uint32_t *>(r->tables + r->layout.reloc_src);
     v.reloc_dst = reinterpret_cast<uint32_t *>(r->tables + r->layout.reloc_dst);
+    v.lent_home = reinterpret_cast<uint32_t *>(r->tables + r->layout.lent_home);
+    v.lent_cut = reinterpret_cast<uint32_t *>(r->tables + r->layout.lent_cut);
   }
 
   e = cudaStreamCreateWithFlags(&r->prefetch_stream, cudaStreamNonBlocking);
@@ -1900,7 +2239,59 @@ int32_t ignis_residency_set_mirror(ignis_residency *r, ignis_residency_mirror *h
   RESIDENCY_CUDA(cudaMemcpy(host->capacity, cap, sizeof(State::cap), cudaMemcpyDeviceToHost));
   const char *transfers = reinterpret_cast<const char *>(r->dev.st) + offsetof(State, transfers);
   RESIDENCY_CUDA(cudaMemcpy(&host->transfers, transfers, sizeof(State::transfers), cudaMemcpyDeviceToHost));
+  // Lending's fields: nothing lent before the first step (a lend steps).
+  host->lent_bytes = host->lends = host->reclaims = host->reclaim_evicted = host->relocated_bytes = 0;
   r->dev.mirror = static_cast<ignis_residency_mirror *>(dev);
+  return 0;
+}
+
+int32_t ignis_residency_lend(ignis_residency *r, void *stream) {
+  if (r == nullptr) return fail("residency: no residency");
+  if (!lending(r->desc)) return fail("residency: created with nothing to lend (its desc's lend slots are all 0)");
+  if (r->pins > 0 && !r->admitted) return fail("residency: a residency lends only once its pinned keys are admitted");
+  if (r->lent) return 0;
+  const cudaStream_t s = static_cast<cudaStream_t>(stream);
+  if (ignis_residency_join(r, stream) != 0) return -1;
+  r->stepped = true;
+  lend_kernel<<<1, kThreads, 0, s>>>(r->dev);
+  RESIDENCY_CUDA(cudaGetLastError());
+  RESIDENCY_CUDA(cudaStreamSynchronize(s));
+  r->lent = true;
+  return 0;
+}
+
+int32_t ignis_residency_reclaim(ignis_residency *r, void *stream) {
+  if (r == nullptr) return fail("residency: no residency");
+  if (!r->lent) return 0;
+  const cudaStream_t s = static_cast<cudaStream_t>(stream);
+  if (ignis_residency_join(r, stream) != 0) return -1;
+  // VRAM to VRAM, as a rebalance's relocation: a wider grid than the link's copies.
+  const uint32_t blocks = std::min(4 * r->desc.copy_blocks, 1024u);
+  reclaim_evict_kernel<<<1, kThreads, 0, s>>>(r->dev);
+  RESIDENCY_CUDA(cudaGetLastError());
+  for (uint32_t x = r->dev.n_own; x < r->dev.n_ext; ++x) {
+    reclaim_extent_kernel<<<1, kThreads, 0, s>>>(r->dev, x);
+    RESIDENCY_CUDA(cudaGetLastError());
+    copy_jobs<<<blocks, 256, 0, s>>>(r->dev.reloc, &r->dev.st->n_reloc);
+    RESIDENCY_CUDA(cudaGetLastError());
+  }
+  reclaim_finish_kernel<<<1, 32, 0, s>>>(r->dev);
+  RESIDENCY_CUDA(cudaGetLastError());
+  RESIDENCY_CUDA(cudaStreamSynchronize(s));
+  r->lent = false;
+  return 0;
+}
+
+int32_t ignis_residency_read_lending(ignis_residency *r, ignis_residency_lending *out) {
+  if (r == nullptr || out == nullptr) return fail("residency: lending arguments");
+  RESIDENCY_CUDA(cudaDeviceSynchronize());
+  State state{};
+  RESIDENCY_CUDA(cudaMemcpy(&state, r->dev.st, sizeof(State), cudaMemcpyDeviceToHost));
+  for (uint32_t c = 0; c < kClasses; ++c) out->lent[c] = state.lent[c];
+  out->lends = state.lends;
+  out->reclaims = state.reclaims;
+  out->reclaim_evicted = state.reclaim_evicted;
+  out->relocated_bytes = state.relocated_bytes;
   return 0;
 }
 

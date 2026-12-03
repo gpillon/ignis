@@ -36,7 +36,9 @@
  * ahead at nothing; what that layer staged is released by whichever step runs next, before it
  * classifies. Once the caller's stream has passed the last layer's expert op and
  * `ignis_residency_join` (a step joins its predecessor's fork itself), no copy into the ring is
- * in flight and none of its bytes is read again.
+ * in flight and none of its bytes is read again. With lending (`struct ignis_residency_lend_desc`) the
+ * ring may hold LRU slots between a lend and the hand-back: the caller hands back
+ * (`ignis_residency_reclaim`) before it writes the ring.
  *
  * Slot-table rule: a projection that is neither resident nor staged for its layer has the entry
  * `{NULL, 0}` (ignis_moe.h's ABSENT): at creation, after an eviction (written in the same step
@@ -125,6 +127,24 @@ struct ignis_residency_rebalance {
                                 * of the moving extent's bytes (0, none) */
 };
 
+/* Lending (crates/core/src/residency/policy.rs, `ResidencyModel::set_lend`; lend.rs): between forwards
+ * the staging ring holds nothing live (above), so during decode it may hold LRU slots instead.
+ * `slots[c]` LRU slots of class c are cut from the ring's start, class after class, into extents of at
+ * most `extent_bytes` (whole slots, at least one); their bytes fit the ring. ignis_residency_lend gives
+ * each class its lent slots, free, no more than it has projections outside the pinned hot set beyond its
+ * slots now; ignis_residency_reclaim (the hand-back) takes them back: each class's oldest projections by
+ * (stamp, key) are evicted until the rest fit its own slots, the survivors in the lent extents are copied
+ * VRAM to VRAM into its free own slots, and the lent slots leave it. A lent slot never moves between
+ * classes: a rebalancing donor gives its own extents only and keeps `min_slots` of its own slots. All 0:
+ * nothing is lent, no table or launch exists for it, and every step is what it was without lending.
+ * Not on a device-only residency. Lending makes the pools' slots extents, as rebalancing does, also with
+ * `rebalance` off. */
+struct ignis_residency_lend_desc {
+  uint32_t slots[IGNIS_RESIDENCY_CLASSES]; /* LRU slots per class cut from the ring; all 0 = no lending */
+  uint64_t extent_bytes;                   /* a lent extent (and, with rebalance off, an own one): as many
+                                            * whole slots of its class as fit, at least one */
+};
+
 struct ignis_residency_desc {
   uint32_t layers;
   uint32_t experts;                                  /* <= IGNIS_MOE_EXPERTS */
@@ -146,6 +166,7 @@ struct ignis_residency_desc {
   uint32_t pinned[IGNIS_RESIDENCY_CLASSES]; /* pinned slots per class, past its `capacity` LRU
                                              * slots (above); 0 with no host pool */
   struct ignis_residency_rebalance rebalance; /* all 0: the fixed split */
+  struct ignis_residency_lend_desc lend;      /* all 0: nothing lent */
 };
 
 #ifdef __cplusplus
@@ -153,7 +174,9 @@ static_assert(sizeof(struct ignis_residency_rebalance) == 56 &&
                   offsetof(struct ignis_residency_rebalance, extent_bytes) == 8 &&
                   offsetof(struct ignis_residency_rebalance, max_slots) == 20,
               "ignis_residency_rebalance drifted from crates/core/src/residency/device.rs RebalanceDesc");
-static_assert(sizeof(struct ignis_residency_desc) == 248 &&
+static_assert(sizeof(struct ignis_residency_lend_desc) == 40 && offsetof(struct ignis_residency_lend_desc, extent_bytes) == 32,
+              "ignis_residency_lend_desc drifted from crates/core/src/residency/device.rs LendDesc");
+static_assert(sizeof(struct ignis_residency_desc) == 288 && offsetof(struct ignis_residency_desc, lend) == 248 &&
                   offsetof(struct ignis_residency_desc, prefill_lookahead_width) == 112 &&
                   offsetof(struct ignis_residency_desc, prefetch_budget_one_row_bytes) == 120 &&
                   offsetof(struct ignis_residency_desc, prefetch_budget_per_row_bytes) == 128 &&
@@ -304,13 +327,43 @@ int32_t ignis_residency_read_occupancy(struct ignis_residency *r, uint32_t out[I
 int32_t ignis_residency_read_capacity(struct ignis_residency *r, uint32_t out[IGNIS_RESIDENCY_CLASSES],
                                       uint64_t *transfers);
 
-/* The counters, the slots in use, the LRU slots per class and the extents moved, mirrored in host
- * memory a host reader reads with no CUDA call and no wait. */
+/* Lending's state (ignis_residency_read_lending): the LRU slots each class holds lent now (within
+ * its capacity; all 0 unless lent), the lends and hand-backs so far, the projections the hand-backs
+ * evicted, and the bytes they copied out of the lent memory, VRAM to VRAM. */
+struct ignis_residency_lending {
+  uint32_t lent[IGNIS_RESIDENCY_CLASSES];
+  uint64_t lends;
+  uint64_t reclaims;
+  uint64_t reclaim_evicted;
+  uint64_t relocated_bytes;
+};
+int32_t ignis_residency_read_lending(struct ignis_residency *r, struct ignis_residency_lending *out);
+
+/* Lending (struct ignis_residency_lend_desc): gives each class its lent slots, as above, on `stream`, and
+ * returns once it has run. Between forwards only (after a forward's last layer, or before the first
+ * step), never inside a capture; nothing while lent already. Refused without lending. */
+int32_t ignis_residency_lend(struct ignis_residency *r, void *stream);
+
+/* The hand-back: takes every lent slot back, as above, on `stream`, and returns once it has run, so
+ * the ring is free to stage into or for an encode to write. Between forwards only, never inside a
+ * capture; before a prefill step and before an encode writes the ring whenever memory is lent (a
+ * prefill step while lent stages over lent slots: the policy model refuses it, the device does not
+ * check). Nothing while nothing is lent, and without lending. With `report`, layer 0's report then
+ * holds the hand-back's evictions (in processing order), every other list empty. */
+int32_t ignis_residency_reclaim(struct ignis_residency *r, void *stream);
+
+/* The counters, the slots in use, the LRU slots per class, the extents moved and lending's totals,
+ * mirrored in host memory a host reader reads with no CUDA call and no wait. */
 struct ignis_residency_mirror {
   struct ignis_residency_counters counters;
   uint32_t in_use[IGNIS_RESIDENCY_CLASSES];
   uint32_t capacity[IGNIS_RESIDENCY_CLASSES];
   uint64_t transfers;
+  uint64_t lent_bytes;       /* the bytes of the LRU slots lent now */
+  uint64_t lends;
+  uint64_t reclaims;
+  uint64_t reclaim_evicted;  /* projections the hand-backs evicted */
+  uint64_t relocated_bytes;  /* bytes the hand-backs copied out of the lent memory */
 };
 
 /* Mirrors into `host`, which the caller owns and keeps past ignis_residency_free: the call
@@ -319,8 +372,9 @@ struct ignis_residency_mirror {
  * the slots in use there, and every demand copy its phase's stall, each 8-byte counter whole, so
  * every counter a reader sees only grows. A refused step writes nothing. The LRU slots per class
  * and the extents moved are written by a rebalance that moves an extent alone, the slots before
- * the count, and by nothing else. Only before the first step: a captured graph keeps the step's
- * arguments. */
+ * the count; a lend and a hand-back write the slots in use, the LRU slots per class and lending's
+ * fields, and nothing else writes the LRU slots per class or lending's fields. Only before the
+ * first step: a captured graph keeps the step's arguments. */
 int32_t ignis_residency_set_mirror(struct ignis_residency *r, struct ignis_residency_mirror *host);
 
 /* The outcome of the last step of `layer` (needs `report` at creation; tests: a captured round

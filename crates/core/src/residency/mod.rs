@@ -13,6 +13,8 @@
 //!   and [`host_memory`], the host plan's one measured input;
 //! - [`load`]: the host expert pool's layout and its filling from the
 //!   artifact's expert index;
+//! - [`lend`]: the staging ring lent to the class pools between prefills,
+//!   what it is cut into and when a load lends and hands back;
 //! - [`counters`]: what residency counts, for the server to export;
 //! - `device` (feature `cuda`): the leaf's residency object, the device
 //!   side below, as an owning handle.
@@ -81,19 +83,29 @@
 //!   outcome are the fixed split's; the tables differ only in how a pinned
 //!   key's slot is marked (a bit, not an index past its class's LRU slots)
 //!   and in the per-class capacity the device state now holds.
+//! - **Lending** ([`ResidencyModel::set_lend`], the descriptor's `lend`):
+//!   the staging ring is cut, at load, into extents of lent slots per class
+//!   that join no class until `ignis_residency_lend` appends them after their
+//!   class's slots; `ignis_residency_reclaim` evicts each class's oldest past
+//!   its own slots, copies the survivors out of each lent extent into free own
+//!   slots (VRAM to VRAM, an extent at a time) and parks the extents. Both run
+//!   between forwards, eagerly, called by the host (the server's leaf on a
+//!   [`LendSchedule`]). With nothing lent the descriptor, the tables and every
+//!   launch are what they were without lending.
 
 pub mod class;
 pub mod counters;
 #[cfg(feature = "cuda")]
 pub mod device;
 pub mod host_memory;
+pub mod lend;
 pub mod load;
 pub mod plan;
 pub mod policy;
 
 pub use class::{CatalogMismatch, ExpertCatalog, KBits, KClass, Projection, ProjectionId};
 pub use host_memory::available_physical_bytes;
-pub use counters::{ResidencyCounters, ResidencyMirror};
+pub use counters::{LendingCounters, ResidencyCounters, ResidencyMirror};
 pub use plan::{
     ClassPool, EXPERT_CACHE_FLOOR_BYTES, ExpertCachePlan, ExpertCachePlanError,
     ExpertCacheRequest, ExpertTraffic, DEFAULT_HOST_MARGIN_BYTES, HOST_PLAN_LINES, human_bytes, HostPlan, HostPlanError,
@@ -102,7 +114,8 @@ pub use plan::{
     ngram_hot_rows_room, pin_hot_experts, plan_expert_cache, plan_host, prefill_staging_ring_bytes,
     residency_table_bytes, staging_ring_bytes_for, warm_start_order, VISION_WAYS_OUT,
 };
+pub use lend::{lend_slots, ExpertLend, LendSchedule, DEFAULT_LEND_AFTER_ROUNDS};
 pub use policy::{
-    Admission, DEFAULT_PREFETCH_WIDTH, ExpertRebalance, LayerStep, Phase, PolicyConfig, PrefetchBudget, Rebalance,
-    ResidencyModel, StepError, StepOutcome, Transfer,
+    Admission, DEFAULT_PREFETCH_WIDTH, ExpertRebalance, LayerStep, Lend, Phase, PolicyConfig, PrefetchBudget, Rebalance,
+    Reclaim, ResidencyModel, StepError, StepOutcome, Transfer,
 };

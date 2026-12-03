@@ -1129,6 +1129,41 @@ fn expert_rebalancing_is_on_by_default_and_flash_next_s() {
     }
 }
 
+/// Flash-Next lending its staging ring to the expert cache between prefills:
+/// on by default, lending at the first round after a prefill, its extents
+/// the rebalance's; each setting from a flag, the environment or a file;
+/// `off` lends nothing; changed only through a reload; refused on the 27B
+/// when named. The server's own default shape carries the same.
+#[test]
+fn expert_lending_is_on_by_default_and_flash_next_s() {
+    use ignis_core::residency::ExpertLend;
+    let default = config(&[]);
+    let defaults = ExpertLend { after_rounds: 0, extent_bytes: 64 << 20 };
+    assert_eq!(default.expert_lend, Some(defaults));
+    assert_eq!(crate::config::default_expert_lend(), Some(defaults));
+    assert_eq!(crate::runtime::EngineShape::default().expert_lend, Some(defaults), "the server's own shape agrees");
+    assert_eq!(config(&["--profile", "none"]).expert_lend, Some(defaults), "no profile's value: the field's own");
+    let off = config(&["--vram-expert-lend", "off"]);
+    assert_eq!(off.expert_lend, None);
+    assert!(off.expert_rebalance.is_some(), "rebalancing stays on");
+    let named = config(&["--vram-expert-lend-after-rounds", "64", "--vram-expert-extent-bytes", "128M"]);
+    assert_eq!(named.expert_lend, Some(ExpertLend { after_rounds: 64, extent_bytes: 128 << 20 }));
+    let env = env_map(&[("IGNIS_VRAM_EXPERT_LEND", "false"), ("IGNIS_VRAM_EXPERT_LEND_AFTER_ROUNDS", "8")]);
+    assert_eq!(expect_config(resolve(&[], env).expect("env")).expert_lend, None);
+    let files = MemFiles::with(&[("c.yaml", "vram:\n  expert_lend_after_rounds: 16\n")]);
+    let from_file = with_files(&["--config", "c.yaml"], no_env, &files).unwrap();
+    assert_eq!(from_file.expert_lend, Some(ExpertLend { after_rounds: 16, ..defaults }));
+    for name in ["expert_lend", "expert_lend_after_rounds"] {
+        let meta = schema::field("vram", name).expect("declared");
+        assert!(meta.visible && meta.patchable && meta.reload_required && !meta.scoped, "{name}");
+    }
+    assert!(refused(&["--vram-expert-lend-after-rounds", "2000000"]).contains("--vram-expert-lend-after-rounds"));
+    assert!(served_model_for(&off, ModelFamily::FlashNext).is_ok());
+    assert!(served_model_for(&default, ModelFamily::Qwen38_27b).is_ok(), "the default is passed over");
+    let err = served_model_for(&off, ModelFamily::Qwen38_27b).expect_err("no expert cache");
+    assert!(err.0.contains("--vram-expert-lend") && err.0.contains("27B"), "{}", err.0);
+}
+
 #[test]
 fn the_help_says_lanes_share_the_pool_and_names_the_new_spellings() {
     // AC 40 (P1): a lane no longer holds its own whole context.

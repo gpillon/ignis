@@ -60,10 +60,27 @@ struct MirrorCells {
     in_use: [AtomicU32; KClass::COUNT],
     capacity: [AtomicU32; KClass::COUNT],
     transfers: AtomicU64,
+    lent_bytes: AtomicU64,
+    lends: AtomicU64,
+    reclaims: AtomicU64,
+    reclaim_evicted: AtomicU64,
+    relocated_bytes: AtomicU64,
+}
+
+/// What lending holds and did, as the device mirrors it: the bytes of the
+/// LRU slots lent now, the lends and hand-backs so far, the projections the
+/// hand-backs evicted and the bytes they copied out of the lent memory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LendingCounters {
+    pub lent_bytes: u64,
+    pub lends: u64,
+    pub reclaims: u64,
+    pub reclaim_evicted: u64,
+    pub relocated_bytes: u64,
 }
 
 /// The size of `struct ignis_residency_mirror`.
-pub const MIRROR_BYTES: usize = 38 * 8 + 2 * KClass::COUNT * 4 + 8;
+pub const MIRROR_BYTES: usize = 38 * 8 + 2 * KClass::COUNT * 4 + 8 + 5 * 8;
 const _: () = assert!(std::mem::size_of::<MirrorCells>() == MIRROR_BYTES);
 
 /// One page: what the residency page-locks.
@@ -131,6 +148,31 @@ impl ResidencyMirror {
     /// The extents rebalancing has moved between the class pools.
     pub fn transfers(&self) -> u64 {
         self.cells().transfers.load(Ordering::Relaxed)
+    }
+
+    /// What lending holds and did.
+    pub fn lending(&self) -> LendingCounters {
+        let c = self.cells();
+        let load = |cell: &AtomicU64| cell.load(Ordering::Relaxed);
+        LendingCounters {
+            lent_bytes: load(&c.lent_bytes),
+            lends: load(&c.lends),
+            reclaims: load(&c.reclaims),
+            reclaim_evicted: load(&c.reclaim_evicted),
+            relocated_bytes: load(&c.relocated_bytes),
+        }
+    }
+
+    /// Write lending's totals as the device does: for a host-side writer
+    /// (the tests).
+    pub fn store_lending(&self, lending: &LendingCounters) {
+        let c = self.cells();
+        let store = |cell: &AtomicU64, value: u64| cell.store(value, Ordering::Relaxed);
+        store(&c.lent_bytes, lending.lent_bytes);
+        store(&c.lends, lending.lends);
+        store(&c.reclaims, lending.reclaims);
+        store(&c.reclaim_evicted, lending.reclaim_evicted);
+        store(&c.relocated_bytes, lending.relocated_bytes);
     }
 
     /// Write the LRU slots per class and the extents moved as the device
@@ -201,5 +243,11 @@ mod tests {
         mirror.store_capacity(&capacity, 11);
         assert_eq!((mirror.slots_capacity(), mirror.transfers()), (capacity, 11));
         assert_eq!(mirror.slots_in_use(), in_use, "the slots in use stay apart");
+
+        assert_eq!(mirror.lending(), LendingCounters::default(), "nothing lent yet");
+        let lending = LendingCounters { lent_bytes: 1 << 30, lends: 3, reclaims: 2, reclaim_evicted: 900, relocated_bytes: 7 << 20 };
+        mirror.store_lending(&lending);
+        assert_eq!(mirror.lending(), lending);
+        assert_eq!((mirror.slots_capacity(), mirror.transfers()), (capacity, 11), "the rest stays apart");
     }
 }

@@ -40,9 +40,9 @@ use std::sync::Arc;
 
 use ignis_artifact::{CudaDevice, Device, DeviceBuffer};
 use ignis_core::gpu_profile;
-use ignis_core::residency::device::{self, DeviceReport, DeviceResidency, NO_BUDGET, RebalanceDesc, ResidencyDesc};
+use ignis_core::residency::device::{self, DeviceReport, DeviceResidency, LendDesc, NO_BUDGET, RebalanceDesc, ResidencyDesc};
 use ignis_core::residency::{
-    ExpertCatalog, KBits, KClass, LayerStep, Phase, PolicyConfig, PrefetchBudget, ProjectionId,
+    ExpertCatalog, KBits, KClass, LayerStep, Lend, LendSchedule, Phase, PolicyConfig, PrefetchBudget, ProjectionId,
     Projection, Rebalance, ResidencyMirror, ResidencyModel, StepError, StepOutcome, default_prefetch_budget,
     min_slots_per_class, residency_table_bytes,
 };
@@ -70,6 +70,7 @@ fn the_leaf_s_tables_line_stays_within_the_cpu_plan_s_upper_bound() {
         report: 0,
         pinned: [0; 8],
         rebalance: RebalanceDesc::OFF,
+        lend: LendDesc::OFF,
     };
     let plan = device::plan_bytes(&desc).expect("plan");
     let bound = residency_table_bytes(48, 512, 8192, 16);
@@ -100,14 +101,62 @@ fn the_leaf_s_tables_line_stays_within_the_cpu_plan_s_upper_bound() {
         },
         ..desc
     };
+    // Lending the whole ring besides, at the same extents (a served load cuts
+    // its lent extents to the rebalance's extent bytes), every class its
+    // share: the lent extents' tables stay within the same bound, and the
+    // pools and the ring are the same bytes (the ring is lent, not grown).
+    let per_class = 1_600_000_000 / record_bytes.iter().sum::<u64>() as u32;
+    let lending = |extent_bytes: u64| ResidencyDesc { lend: LendDesc { slots: [per_class; 8], extent_bytes }, ..rebalancing(extent_bytes) };
     for mib in 32u64..=256 {
         let moving = device::plan_bytes(&rebalancing(mib << 20)).expect("plan");
         assert!(moving.tables <= bound, "leaf {} B rebalancing at {mib} MiB extents, CPU bound {bound} B", moving.tables);
         assert!(moving.tables > plan.tables, "the extents' tables are counted");
         assert_eq!((moving.pools, moving.staging), (plan.pools, plan.staging));
+        let lent = device::plan_bytes(&lending(mib << 20)).expect("plan");
+        assert!(lent.tables <= bound, "leaf {} B lending at {mib} MiB extents, CPU bound {bound} B", lent.tables);
+        assert!(lent.tables > moving.tables, "the lent extents' tables are counted");
+        assert_eq!((lent.pools, lent.staging), (plan.pools, plan.staging));
     }
     // Why the ceiling: by 1 GiB the relocation lists outgrow the bound.
     assert!(device::plan_bytes(&rebalancing(1 << 30)).expect("plan").tables > bound, "the bound covers 1 GiB extents now");
+    // Lending alone, rebalancing off: the pools' own slots are extents too.
+    let alone = device::plan_bytes(&ResidencyDesc { rebalance: RebalanceDesc::OFF, ..lending(32 << 20) }).expect("plan");
+    assert!(alone.tables <= bound && alone.tables > plan.tables, "leaf {} B lending alone", alone.tables);
+    assert_eq!((alone.pools, alone.staging), (plan.pools, plan.staging));
+}
+
+/// Lending is refused where it cannot run, by name: on a device-only
+/// residency, with lent slots past the ring, and with no extent bytes.
+#[test]
+fn a_lend_the_leaf_cannot_run_is_refused_by_name() {
+    let desc = ResidencyDesc {
+        layers: 2,
+        experts: 16,
+        capacity: [4; 8],
+        record_bytes: [4096; 8],
+        max_tokens: 4,
+        lookahead_width: 3,
+        prefill_lookahead_width: 3,
+        prefetch_budget_one_row_bytes: NO_BUDGET,
+        prefetch_budget_per_row_bytes: 0,
+        staging_half_bytes: 4096 * 32,
+        host_pool_bytes: 4096 * 64,
+        copy_blocks: 4,
+        report: 0,
+        pinned: [0; 8],
+        rebalance: RebalanceDesc::OFF,
+        lend: LendDesc { slots: [8; 8], extent_bytes: 8192 },
+    };
+    // 64 lent slots of 4 KiB: the whole 256 KiB ring.
+    device::plan_bytes(&desc).expect("a lend that runs");
+    let refused = |d: ResidencyDesc| device::plan_bytes(&d).expect_err("refused");
+    assert!(refused(ResidencyDesc { host_pool_bytes: 0, capacity: [16; 8], ..desc }).contains("device-only"));
+    assert!(refused(ResidencyDesc { lend: LendDesc { slots: [9; 8], ..desc.lend }, ..desc }).contains("staging ring"));
+    assert!(refused(ResidencyDesc { lend: LendDesc { extent_bytes: 0, ..desc.lend }, ..desc }).contains("extent_bytes"));
+    // Nothing lent is the descriptor without lending, byte for byte in its plan.
+    let off = device::plan_bytes(&ResidencyDesc { lend: LendDesc::OFF, ..desc }).expect("plan");
+    let none = device::plan_bytes(&ResidencyDesc { lend: LendDesc { slots: [0; 8], extent_bytes: 8192 }, ..desc }).expect("plan");
+    assert_eq!(off, none);
 }
 
 #[test]
@@ -129,6 +178,7 @@ fn a_prefill_width_past_the_decode_width_is_refused_by_name() {
         report: 0,
         pinned: [0; 8],
         rebalance: RebalanceDesc::OFF,
+        lend: LendDesc::OFF,
     };
     let refused = device::plan_bytes(&desc).expect_err("a prefill width past the decode width");
     assert!(refused.contains("prefill_lookahead_width exceeds lookahead_width"), "{refused}");
@@ -146,10 +196,14 @@ fn the_residency_descriptor_is_the_leaf_s_layout() {
     assert_eq!(offset_of!(ResidencyDesc, copy_blocks), 152);
     assert_eq!(offset_of!(ResidencyDesc, pinned), 160);
     assert_eq!(offset_of!(ResidencyDesc, rebalance), 192);
-    assert_eq!(size_of::<ResidencyDesc>(), 248);
+    assert_eq!(offset_of!(ResidencyDesc, lend), 248);
+    assert_eq!(size_of::<ResidencyDesc>(), 288);
     assert_eq!(offset_of!(RebalanceDesc, extent_bytes), 8);
     assert_eq!(offset_of!(RebalanceDesc, max_slots), 20);
     assert_eq!(size_of::<RebalanceDesc>(), 56);
+    assert_eq!(offset_of!(LendDesc, extent_bytes), 32);
+    assert_eq!(size_of::<LendDesc>(), 40);
+    assert_eq!(size_of::<device::DeviceLending>(), 64);
 }
 
 /// Rebalancing is refused where it cannot run, by name: on a device-only
@@ -181,6 +235,7 @@ fn a_rebalance_the_leaf_cannot_run_is_refused_by_name() {
             max_slots: [8; 8],
             min_gain_permille: 0,
         },
+        lend: LendDesc::OFF,
     };
     device::plan_bytes(&desc).expect("a rebalance that runs");
     let refused = |d: ResidencyDesc| device::plan_bytes(&d).expect_err("refused");
@@ -217,6 +272,7 @@ fn the_leaf_s_pools_line_holds_the_pinned_slots() {
         report: 0,
         pinned: [0; 8],
         rebalance: RebalanceDesc::OFF,
+        lend: LendDesc::OFF,
     };
     let unpinned = device::plan_bytes(&desc).expect("plan").pools;
     let pinned = device::plan_bytes(&ResidencyDesc { pinned: [3, 0, 0, 0, 1, 0, 0, 0], ..desc }).expect("plan").pools;
@@ -278,7 +334,7 @@ fn ptr(buf: &DeviceBuffer) -> *mut c_void {
 #[test]
 #[ignore = "GPU: run under scripts/gpu-profile.ps1"]
 fn the_device_steps_equal_the_policy_model_on_random_traces() {
-    if let Some(steps) = replay_random_traces(false, false) {
+    if let Some(steps) = replay_random_traces(false, false, false) {
         println!("{steps} steps equal on the device and in the policy model");
     }
 }
@@ -288,7 +344,7 @@ fn the_device_steps_equal_the_policy_model_on_random_traces() {
 #[test]
 #[ignore = "GPU: run under scripts/gpu-profile.ps1"]
 fn the_device_steps_equal_the_policy_model_with_pinned_keys() {
-    if let Some(steps) = replay_random_traces(true, false) {
+    if let Some(steps) = replay_random_traces(true, false, false) {
         println!("{steps} steps with pinned keys equal on the device and in the policy model");
     }
 }
@@ -304,8 +360,26 @@ fn the_device_steps_equal_the_policy_model_with_pinned_keys() {
 #[ignore = "GPU: run under scripts/gpu-profile.ps1"]
 fn the_device_steps_equal_the_policy_model_while_rebalancing() {
     for pin in [false, true] {
-        if let Some(steps) = replay_random_traces(pin, true) {
+        if let Some(steps) = replay_random_traces(pin, true, false) {
             println!("{steps} rebalancing steps (pinned: {pin}) equal on the device and in the policy model");
+        }
+    }
+}
+
+/// Lending the staging ring (`ResidencyModel::set_lend`): the same random
+/// traces lending before a decode round once a round has run since the last
+/// prefill, and handing back before every prefill round, with rebalancing on
+/// and off and with and without a pinned hot set -- step for step against
+/// the model, the LRU slots and the lent slots per class after every lend
+/// and hand-back, and each hand-back's evictions. The leaf's CTest
+/// (`ignis_kernel_residency_lend_test`) holds the copied-out records' bytes
+/// and the slot table's invariants with the ring overwritten.
+#[test]
+#[ignore = "GPU: run under scripts/gpu-profile.ps1"]
+fn the_device_steps_equal_the_policy_model_while_lending() {
+    for (pin, rebalance) in [(false, false), (true, false), (false, true), (true, true)] {
+        if let Some(steps) = replay_random_traces(pin, rebalance, true) {
+            println!("{steps} lending steps (pinned: {pin}, rebalancing: {rebalance}) equal on the device and in the policy model");
         }
     }
 }
@@ -496,6 +570,7 @@ fn replay_recorded_trace_pinned() -> Option<(usize, usize)> {
         report: 1,
         pinned: model.pinned_counts(),
         rebalance: RebalanceDesc::OFF,
+        lend: LendDesc::OFF,
     };
     let mut gpu = match DeviceResidency::new(&desc, &k2, &offsets) {
         Ok(g) => g,
@@ -593,8 +668,10 @@ struct RandomLoad {
 
 /// Seed `seed`'s load, drawn from `rng`, which then draws its steps
 /// ([`random_steps`]): a pinned hot set when `pin`, rebalancing when
-/// `rebalance`. Host arithmetic alone.
-fn random_load(seed: u64, pin: bool, rebalance: bool, rng: &mut Rng) -> RandomLoad {
+/// `rebalance`, the staging ring lent as one to six slots a class when
+/// `lend` (drawn last, so the other loads draw as before). Host arithmetic
+/// alone.
+fn random_load(seed: u64, pin: bool, rebalance: bool, lend: bool, rng: &mut Rng) -> RandomLoad {
     let record_bytes = [4096, 8192, 8192, 12288, 4096, 4096, 8192, 8192];
     let map = (0..usize::from(LAYERS) * usize::from(EXPERTS))
         .map(|_| (KBits::ALL[rng.below(4) as usize], KBits::ALL[rng.below(4) as usize]))
@@ -649,6 +726,12 @@ fn random_load(seed: u64, pin: bool, rebalance: bool, rng: &mut Rng) -> RandomLo
     if let Some(settings) = settings {
         model.set_rebalance(settings).expect("rebalance");
     }
+    // Lent extents of one or two slots (8 KiB), so a hand-back copies out
+    // extent after extent; a class near its projections is lent fewer.
+    let lent = lend.then(|| Lend { slots: std::array::from_fn(|_| 1 + rng.below(6) as u32) });
+    if let Some(lent) = lent {
+        model.set_lend(lent).expect("lend");
+    }
     let (k2, offsets, pool_bytes) = device::packed_layout_without(&catalog, |id| pinned.contains(&id));
     let heaviest = (0..LAYERS).map(|l| catalog.layer_bytes(l)).max().unwrap();
     let (one_row, per_row) = device::budget_words(budget);
@@ -668,6 +751,7 @@ fn random_load(seed: u64, pin: bool, rebalance: bool, rng: &mut Rng) -> RandomLo
         report: 1,
         pinned: model.pinned_counts(),
         rebalance: RebalanceDesc::new(settings, &catalog, model.pinned_counts()),
+        lend: LendDesc::new(lent, 8192),
     };
     let warm: Vec<ProjectionId> = (0..6u16)
         .flat_map(|e| (0..LAYERS).map(move |l| (l, e)))
@@ -778,12 +862,15 @@ fn model_step(model: &mut ResidencyModel, s: &RandomStep) -> Result<StepOutcome,
 /// require at their end.
 #[test]
 fn the_random_traces_load_and_replay_on_the_host() {
-    for (pin, rebalance) in [(false, false), (true, false), (false, true), (true, true)] {
+    let combos = [(false, false, false), (true, false, false), (false, true, false), (true, true, false)];
+    let lending = [(false, false, true), (true, false, true), (false, true, true), (true, true, true)];
+    for (pin, rebalance, lend) in combos.into_iter().chain(lending) {
         let (mut pinned_hits, mut transfers, mut spare, mut spare_given) = (0, 0, 0, 0);
+        let (mut lends, mut reclaim_evictions, mut capped) = (0, 0, 0);
         for seed in 0..SEEDS {
-            let at = format!("seed {seed} (pinned: {pin}, rebalancing: {rebalance})");
+            let at = format!("seed {seed} (pinned: {pin}, rebalancing: {rebalance}, lending: {lend})");
             let mut rng = Rng(1000 + seed);
-            let RandomLoad { mut model, pinned, desc, k2, offsets, warm, .. } = random_load(seed, pin, rebalance, &mut rng);
+            let RandomLoad { mut model, pinned, desc, k2, offsets, warm, .. } = random_load(seed, pin, rebalance, lend, &mut rng);
             device::plan_bytes(&desc).unwrap_or_else(|e| panic!("{at}: {e}"));
             // create's checks against the K map, counted as create counts
             // them before it allocates: a key with no host copy per pinned
@@ -801,8 +888,23 @@ fn the_random_traces_load_and_replay_on_the_host() {
                 assert_eq!(max_slots, std::array::from_fn::<u32, 8, _>(|c| per_class[c] - marked[c]), "{at}");
                 spare += (0..8).filter(|&c| desc.capacity[c] > max_slots[c]).count();
             }
+            // The descriptor carries the model's lent slots (all 0 without lending).
+            assert_eq!(desc.lend.slots, model.lend_settings().unwrap_or_default().slots, "{at}");
             model.warm_start(&warm);
+            let mut schedule = LendSchedule::new(1);
+            let mut round = usize::MAX;
             for s in random_steps(&mut rng) {
+                if lend && s.round != round {
+                    match lend_or_hand_back(&mut model, &mut schedule, s.prefill) {
+                        Some(LendOp::Lend(gained)) => {
+                            lends += 1;
+                            capped += usize::from(gained != model.lend_settings().expect("lending").slots);
+                        }
+                        Some(LendOp::HandBack(evicted)) => reclaim_evictions += evicted.len(),
+                        None => {}
+                    }
+                }
+                round = s.round;
                 let before = model.capacity();
                 match model_step(&mut model, &s) {
                     Ok(o) => {
@@ -822,15 +924,40 @@ fn the_random_traces_load_and_replay_on_the_host() {
         if rebalance {
             assert!(spare > 0 && spare_given > 0, "pinned: {pin}: {spare} classes start with spare slots, {spare_given} extents given from one");
         }
+        // A lending replay must lend, hand back with evictions, and meet a
+        // class it cannot lend all its slots to, or it says nothing of them.
+        if lend {
+            assert!(lends > 10 && reclaim_evictions > 0 && capped > 0, "pinned: {pin}, rebalancing: {rebalance}: {lends} lends, {reclaim_evictions} evicted, {capped} capped");
+        }
+    }
+}
+
+/// What [`lend_or_hand_back`] did.
+enum LendOp {
+    /// The slots each class gained.
+    Lend([u32; KClass::COUNT]),
+    /// The hand-back's evictions.
+    HandBack(Vec<ProjectionId>),
+}
+
+/// The random traces' lending, at the first step of a round: a hand-back
+/// before a prefill round when lent, a lend before a decode round once one
+/// has run since the last prefill (`schedule` after one round).
+fn lend_or_hand_back(model: &mut ResidencyModel, schedule: &mut LendSchedule, prefill: bool) -> Option<LendOp> {
+    if prefill {
+        schedule.prefill().then(|| LendOp::HandBack(model.reclaim().evictions))
+    } else {
+        schedule.round().then(|| LendOp::Lend(model.lend()))
     }
 }
 
 /// Random traces through the device and the policy model, step for step,
-/// with a pinned hot set when `pin`, rebalancing when `rebalance`; the host
+/// with a pinned hot set when `pin`, rebalancing when `rebalance`, and the
+/// staging ring lent and handed back between rounds when `lend`; the host
 /// mirror's LRU slots per class and extents moved after every step, which
-/// the device writes at a transfer and at no other step (ADR 0107). The
-/// steps run, or `None` on a skip.
-fn replay_random_traces(pin: bool, rebalance: bool) -> Option<usize> {
+/// the device writes at a transfer, a lend and a hand-back and at no other
+/// step (ADR 0107). The steps run, or `None` on a skip.
+fn replay_random_traces(pin: bool, rebalance: bool, lend: bool) -> Option<usize> {
     let mut dev = match CudaDevice::create(0) {
         Ok(d) => d,
         Err(e) => {
@@ -840,11 +967,12 @@ fn replay_random_traces(pin: bool, rebalance: bool) -> Option<usize> {
     };
     let ids_buf = dev.allocate((MAX_ROWS * TOP_K * 4) as u64).expect("ids");
     let look_buf = dev.allocate((MAX_ROWS * usize::from(EXPERTS) * 4) as u64).expect("lookahead");
-    let (mut steps_run, mut pinned_hits, mut transfers) = (0, 0, 0);
+    let (mut steps_run, mut pinned_hits, mut transfers, mut hand_backs) = (0, 0, 0, 0);
 
     for seed in 0..SEEDS {
         let mut rng = Rng(1000 + seed);
-        let RandomLoad { catalog, mut model, pinned, desc, k2, offsets, warm } = random_load(seed, pin, rebalance, &mut rng);
+        let RandomLoad { catalog, mut model, pinned, desc, k2, offsets, warm } =
+            random_load(seed, pin, rebalance, lend, &mut rng);
         let mut gpu = match DeviceResidency::new(&desc, &k2, &offsets) {
             Ok(g) => g,
             Err(e) => {
@@ -876,7 +1004,44 @@ fn replay_random_traces(pin: bool, rebalance: bool) -> Option<usize> {
         let mark: [u32; KClass::COUNT] = std::array::from_fn(|c| 0xdead_0000 + c as u32);
         mirror.store_capacity(&mark, 0);
 
+        let mut schedule = LendSchedule::new(1);
+        let mut round = usize::MAX;
+        // Whether a lend or a hand-back has written the mirror's split.
+        let mut lent_once = false;
         for s in random_steps(&mut rng) {
+            if lend && s.round != round {
+                let at = format!("seed {seed} before round {}", s.round);
+                let op = lend_or_hand_back(&mut model, &mut schedule, s.prefill);
+                let done = match &op {
+                    Some(LendOp::Lend(_)) => gpu.lend(std::ptr::null_mut()),
+                    Some(LendOp::HandBack(_)) => gpu.reclaim(std::ptr::null_mut()),
+                    None => Ok(()),
+                };
+                if let Err(e) = done {
+                    gpu_profile::skip_or_fail(&format!("{at}: lend or hand back: {e}"));
+                    return None;
+                }
+                if let Some(LendOp::HandBack(evicted)) = &op {
+                    let report = gpu.last_report(0).expect("the hand-back's report");
+                    assert_eq!(&report.evictions, evicted, "{at}: the hand-back's evictions");
+                    hand_backs += 1;
+                }
+                if op.is_some() {
+                    assert_eq!(gpu.lending().expect("lending").lent, model.lent_slots(), "{at}: lent slots per class");
+                    assert_eq!(gpu.capacity().expect("capacity").0, model.capacity(), "{at}: LRU slots per class");
+                    assert_eq!(gpu.slots_in_use().expect("occupancy"), model.occupancy(), "{at}: occupancy");
+                    // A lend and a hand-back write the mirror's split, its slots in use and lending's totals.
+                    lent_once = true;
+                    assert_eq!(mirror.slots_capacity(), model.capacity(), "{at}: the mirror's split");
+                    assert_eq!(mirror.slots_in_use(), model.occupancy(), "{at}: the mirror's slots in use");
+                    let lending = mirror.lending();
+                    let lent_bytes: u64 =
+                        model.lent_slots().iter().zip(KClass::ALL).map(|(&n, c)| u64::from(n) * catalog.slot_bytes(c)).sum();
+                    assert_eq!(lending.lent_bytes, lent_bytes, "{at}: the mirror's lent bytes");
+                    assert_eq!((lending.lends, lending.reclaims), model.lends(), "{at}: the mirror's lends and hand-backs");
+                }
+            }
+            round = s.round;
             let (layer, rows) = (s.layer, s.rows);
             dev.copy_h2d(&ids_buf, 0, as_bytes(&s.ids)).expect("ids upload");
             match &s.ahead {
@@ -922,7 +1087,7 @@ fn replay_random_traces(pin: bool, rebalance: bool) -> Option<usize> {
             let (capacity, moved) = gpu.capacity().expect("capacity");
             assert_eq!(capacity, model.capacity(), "{at}: LRU slots per class");
             assert_eq!(moved, model.transfers(), "{at}: extents moved");
-            let mirrored = if moved == 0 { (mark, 0) } else { (capacity, moved) };
+            let mirrored = if moved == 0 && !lent_once { (mark, 0) } else { (capacity, moved) };
             assert_eq!((mirror.slots_capacity(), mirror.transfers()), mirrored, "{at}: the mirror's split and transfers");
             steps_run += 1;
         }
@@ -933,6 +1098,8 @@ fn replay_random_traces(pin: bool, rebalance: bool) -> Option<usize> {
     assert_eq!(pinned_hits > 0, pin, "{pinned_hits} pinned hits");
     // A rebalancing replay must move extents, or it says nothing about them.
     assert_eq!(transfers > 0, rebalance, "{transfers} extents moved");
+    // A lending replay must hand back, or it says nothing about it.
+    assert_eq!(hand_backs > 0, lend, "{hand_backs} hand-backs");
     Some(steps_run)
 }
 
@@ -979,6 +1146,7 @@ fn overflow_load() -> RandomLoad {
         report: 1,
         pinned: [0; 8],
         rebalance: RebalanceDesc::new(Some(settings), &catalog, [0; 8]),
+        lend: LendDesc::OFF,
     };
     let warm = (0..OVERFLOW_LAYERS).flat_map(|l| [2, 3].map(|e| (l, e))).flat_map(|(l, e)| Projection::ALL.map(|p| ProjectionId::new(l, e, p))).collect();
     RandomLoad { catalog, model, pinned: Vec::new(), desc, k2, offsets, warm }
@@ -1148,6 +1316,7 @@ fn production_load(min_gain_permille: u32) -> RandomLoad {
         report: 1,
         pinned: [0; 8],
         rebalance: RebalanceDesc::new(Some(settings), &catalog, [0; 8]),
+        lend: LendDesc::OFF,
     };
     let warm: Vec<ProjectionId> = (0..64u16)
         .flat_map(|e| (0..PROD_LAYERS).map(move |l| (l, e)))

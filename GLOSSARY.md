@@ -355,6 +355,16 @@ evicted until the rest fit, the survivors in the extent are copied device to
 device (the **relocation copy**, in the decode stall), and the extent's bytes
 are cut into the recipient's slots. A **pinned expert** never moves.
 `ignis_expert_cache_transfers_total` counts them.
+**Lending**:
+The prefill staging ring (residency's plan line that only a prefill and an image
+encode use) held by the **expert cache** as more LRU slots of
+its **K class** pools while no prefill runs (`--vram-expert-lend`), the slots the
+load's split would add for the ring's bytes. The **hand-back**, before a prefill
+chunk or an image encode, evicts each class's oldest projections until the rest
+fit its own slots and copies the survivors out of the ring, device to device; a
+lent slot never moves between classes. The ring's bytes are the same bytes at
+both times: no plan line changes. _Avoid_: "growing the cache" (the cache line
+is the same; the ring line is used twice).
 
 **Pinned hot set**:
 The calibration-hottest experts an offloaded load keeps in its **expert cache**
