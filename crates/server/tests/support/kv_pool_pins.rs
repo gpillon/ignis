@@ -88,12 +88,12 @@ pub fn shape_bytes(lines: &serde_json::Value, pool: Pool) -> u64 {
 }
 
 /// Whether the card is the one the pins' trellis workspaces were read on: an
-/// RTX 5090 at its own multiprocessor count (no `IGNIS_TRELLIS_SM_CAP`).
+/// RTX 5090 at its own multiprocessor count (no `IGNIS_TRELLIS_SM_CAP`,
+/// [`ignis_core::gpu_profile::on_the_rtx_5090`]).
 fn on_the_rtx_5090() -> bool {
     #[cfg(feature = "cuda")]
     {
-        std::env::var_os("IGNIS_TRELLIS_SM_CAP").is_none_or(|cap| cap.is_empty())
-            && ignis_artifact::CudaDevice::identity(0).is_ok_and(|(name, _)| name == "NVIDIA GeForce RTX 5090")
+        ignis_artifact::CudaDevice::identity(0).is_ok_and(|(name, _)| ignis_core::gpu_profile::on_the_rtx_5090(&name))
     }
     #[cfg(not(feature = "cuda"))]
     {

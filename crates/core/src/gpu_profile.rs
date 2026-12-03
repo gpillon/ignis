@@ -18,6 +18,7 @@
 //! both and clears up after itself.
 
 use std::env;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -145,6 +146,28 @@ fn skip_or_fail_impl(reason: &str, ask: impl FnOnce(Option<&str>) -> bool) -> bo
          scripts/gpu-preflight.ps1, to make this a hard failure)"
     );
     true
+}
+
+/// The name the driver gives the card the GPU tests' recorded figures were
+/// read on.
+const RTX_5090: &str = "NVIDIA GeForce RTX 5090";
+
+/// Whether the card named `name` (as `CudaDevice::identity` names it) is the
+/// one the GPU tests' recorded figures were read on: an RTX 5090 at its own
+/// multiprocessor count, no `IGNIS_TRELLIS_SM_CAP`. Another card, or the
+/// 5090 under the cap, splits a kernel's work otherwise, so a figure read on
+/// the 5090 (a workspace's bytes, a class's bounds, rows bit for bit) is held
+/// there alone and is a skip elsewhere (GitHub #730). The name is held
+/// exactly: the 5090's laptop part has fewer multiprocessors.
+pub fn on_the_rtx_5090(name: &str) -> bool {
+    on_the_rtx_5090_impl(name, env::var_os("IGNIS_TRELLIS_SM_CAP").as_deref())
+}
+
+fn on_the_rtx_5090_impl(name: &str, trellis_sm_cap: Option<&OsStr>) -> bool {
+    // As the kernel reads the cap: unset, empty or 0 is no cap.
+    let capped = trellis_sm_cap
+        .is_some_and(|cap| !cap.is_empty() && cap.to_str().and_then(|cap| cap.parse::<u64>().ok()) != Some(0));
+    name == RTX_5090 && !capped
 }
 
 /// A kernel return code under ADR 0006 / the GPU profile: `false` (no skip)
@@ -280,6 +303,30 @@ mod tests {
         let _ = std::fs::remove_file(&removed);
         refresh_marker(&removed, SystemTime::now(), &AtomicU64::new(0));
         assert!(!removed.exists(), "a run's end removes the pass; a test must not hand it back");
+    }
+
+    #[test]
+    fn only_the_rtx_5090_at_its_own_multiprocessor_count_is_the_card_figures_were_read_on() {
+        let cap = |value: &str| Some(OsStr::new(value).to_os_string());
+        assert!(on_the_rtx_5090_impl("NVIDIA GeForce RTX 5090", None));
+        // An empty cap, or 0, is no cap, as the kernel reads it.
+        assert!(on_the_rtx_5090_impl("NVIDIA GeForce RTX 5090", cap("").as_deref()));
+        assert!(on_the_rtx_5090_impl("NVIDIA GeForce RTX 5090", cap("0").as_deref()));
+        // The 5090 under the trellis SM cap splits the trellis ops' work as a
+        // smaller card does (#730).
+        assert!(!on_the_rtx_5090_impl("NVIDIA GeForce RTX 5090", cap("84").as_deref()));
+        assert!(!on_the_rtx_5090_impl("NVIDIA GeForce RTX 5090", cap("170").as_deref()));
+        // Another card of the same compute capability, its laptop part
+        // included: the name is held exactly, never by its prefix.
+        for other in [
+            "NVIDIA GeForce RTX 5090 Laptop GPU",
+            "NVIDIA GeForce RTX 5080",
+            "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+            "NVIDIA GeForce RTX 4090",
+            "",
+        ] {
+            assert!(!on_the_rtx_5090_impl(other, None), "{other:?}");
+        }
     }
 
     #[test]

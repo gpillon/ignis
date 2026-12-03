@@ -140,10 +140,18 @@
 //! row is read against a base row there. A change that splits the rounds of 24
 //! to 56 columns fails it, and the uniform legs then follow the split.
 //!
+//! # The card (#730)
+//!
+//! Every bound above, and the trellis cell's rows bit for bit, were read on
+//! the RTX 5090 at its own multiprocessor count, so both cells hold there
+//! alone ([`gpu_profile::on_the_rtx_5090`]): another card, of any compute
+//! capability, or the 5090 under `IGNIS_TRELLIS_SM_CAP`, splits the kernels'
+//! work otherwise, and is a missing fixture below.
+//!
 //! Explicit GPU profile (ADR 0006, GitHub #38): outside `IGNIS_GPU_PROFILE=1`
-//! a missing artifact or GPU is a **skip**; under the profile the same
-//! condition is a **hard failure**. Run via `scripts/gpu-profile.ps1`, or
-//! alone:
+//! a missing artifact or GPU, or another card, is a **skip**; under the
+//! profile the same condition is a **hard failure**. Run via
+//! `scripts/gpu-profile.ps1`, or alone:
 //!
 //! ```text
 //! cargo test -p ignis-core --features cuda --test extended_round_class_gpu -- --ignored --nocapture --test-threads=1
@@ -929,10 +937,22 @@ fn hold_the_class(cell: &Cell) {
         }
     };
     // The figures the bounds rest on are the RTX 5090's, and the NVFP4 body's
-    // FP8 exception weights need it: another generation has no such cell to
-    // hold (#695: the trellis body's included, measured there alone).
-    let (_, (major, minor)) = CudaDevice::identity(0).unwrap_or_else(|e| panic!("device identity: {e}"));
-    if major != 12 && gpu_profile::skip_or_fail(&format!("compute capability {major}.{minor}: the extended round's cell is measured on 12.0 alone")) {
+    // FP8 exception weights need it: another card has no such cell to hold
+    // (#695: the trellis body's included, measured there alone). #730: nor
+    // has the 5090 under a trellis SM cap, or another card of its compute
+    // capability: their kernels split the work otherwise, and the trellis
+    // body's rows, a median 1 ulp from speculation off's, move the class's
+    // relative clauses with no defect (under IGNIS_TRELLIS_SM_CAP=84 on
+    // 2026-12-03, the graph rounds' 90th percentile at 1 lane, 2.0 ulps
+    // against the base rows' 1.5, and the widest at 2 lanes, 65.3 against
+    // 16.2; its mixed rows stayed bit for bit).
+    let (name, (major, minor)) = CudaDevice::identity(0).unwrap_or_else(|e| panic!("device identity: {e}"));
+    let cap = std::env::var("IGNIS_TRELLIS_SM_CAP").map_or(String::new(), |cap| format!(", IGNIS_TRELLIS_SM_CAP={cap}"));
+    if !gpu_profile::on_the_rtx_5090(&name)
+        && gpu_profile::skip_or_fail(&format!(
+            "{name}, compute capability {major}.{minor}{cap}: the extended round's cells are read on the RTX 5090 at its own multiprocessor count (no IGNIS_TRELLIS_SM_CAP) alone"
+        ))
+    {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {file}: {e}"));
