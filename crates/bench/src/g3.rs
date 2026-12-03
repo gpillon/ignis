@@ -1111,6 +1111,12 @@ impl RunPrompts {
 /// The cells' four prompt sets are the run's (`RunPrompts`, GitHub
 /// #426), generated before the first request is sent; a run they refuse
 /// fails all three cells with that refusal.
+///
+/// So is a run on a load that takes fewer requests at once than it sends
+/// ([`lanes_needed`], GitHub #782), as the engine reports its lanes
+/// ([`Endpoint::decode_lanes`]): the engine would refuse the request past
+/// them, and the launch, its prompts sent, could not be measured again
+/// cold. An engine that does not say is measured.
 pub fn measure(
     ep: &dyn Endpoint,
     template: &dyn PromptTemplate,
@@ -1119,7 +1125,11 @@ pub fn measure(
     cfg: &G3Config,
 ) -> Record {
     let corpus = cfg.corpus.as_ref().map(|path| load_corpus(path)).transpose();
-    let (c1, c4, itl) = match corpus.and_then(|bank| RunPrompts::generate(template, bank.as_deref(), cfg)) {
+    let run = match lanes_refusal(ep.decode_lanes(), cfg) {
+        Some(refusal) => Err(refusal),
+        None => corpus.and_then(|bank| RunPrompts::generate(template, bank.as_deref(), cfg)),
+    };
+    let (c1, c4, itl) = match run {
         Err(error) => (
             ThroughputCell::failed(
                 cfg.throughput.prompt_tokens,
@@ -1156,6 +1166,28 @@ pub fn measure(
         c4,
         itl,
     }
+}
+
+/// The most requests a run measured as `cfg` says has in flight at once,
+/// so the decode lanes its load needs (GitHub #782): C=4's sequences, or
+/// the ITL cell's decode lanes and the one prefiller beside them, whichever
+/// is more. Five at spec 03's sizes.
+pub fn lanes_needed(cfg: &G3Config) -> usize {
+    C4_CONCURRENCY.max(cfg.itl.decode_lanes + 1)
+}
+
+/// Why a load that takes `lanes` requests at once cannot run `cfg`, or
+/// `None` when it can or does not say.
+fn lanes_refusal(lanes: Option<u32>, cfg: &G3Config) -> Option<String> {
+    let needed = lanes_needed(cfg);
+    let lanes = lanes.filter(|&lanes| (lanes as usize) < needed)?;
+    Some(format!(
+        "the load runs {lanes} decode lanes and this run needs {needed}: C=4 sends {C4_CONCURRENCY} \
+         sequences at once and the ITL cell {} decode lanes beside its prefiller, and the engine \
+         refuses a request past its lanes (503 engine_full); start it with --spec-decode-lanes \
+         {needed} or more (make: LANES={needed})",
+        cfg.itl.decode_lanes
+    ))
 }
 
 #[cfg(test)]

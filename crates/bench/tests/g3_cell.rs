@@ -77,9 +77,13 @@ fn config(session: &str, label: &str) -> G3Config {
 /// At 8 ms the lane decodes for 256 ms against a series of ~72 ms per
 /// prefiller: the two the gate requires are covered with 1.8x of room, and
 /// in practice all three are.
+///
+/// It reports four decode lanes, the most `config()` sends at once: C=4's
+/// four sequences (the ITL cell's two lanes and its prefiller are three).
 fn engine() -> MockEngine {
     let engine = MockEngine::start();
     engine.state.set_token_interval(std::time::Duration::from_millis(8));
+    engine.state.set_decode_lanes(Some(4));
     engine
 }
 
@@ -152,6 +156,53 @@ fn the_decode_lanes_suppress_eos_on_ignis_with_ignore_eos_alone() {
         assert_eq!(body["ignore_eos"], true, "{body}");
         assert!(body.get("logit_bias").is_none(), "{body}");
     }
+}
+
+/// GitHub #782: a load refuses a request past its decode lanes (`503
+/// engine_full`, and HTTP never queues), so g3 asks the load how many it
+/// decodes at once before it sends anything. The `rtx5090` profile runs
+/// Flash-Next at three; the ITL cell's four lanes and its prefiller need
+/// five.
+#[test]
+fn a_load_with_fewer_lanes_than_the_run_sends_is_refused_before_any_request() {
+    let engine = engine();
+    engine.state.set_decode_lanes(Some(3));
+    let mut cfg = config("S-lanes", "ignis");
+    cfg.itl.decode_lanes = 4;
+    let record = measure(&engine, &cfg);
+
+    assert!(engine.state.bodies().is_empty(), "no request is sent: {:?}", engine.state.bodies());
+    for (cell, error) in [("C=1", &record.c1.error), ("C=4", &record.c4.error), ("ITL", &record.itl.error)] {
+        let error = error.as_deref().unwrap_or_else(|| panic!("{cell} must fail"));
+        assert!(error.contains("3 decode lanes") && error.contains("needs 5"), "{cell}: {error}");
+        assert!(error.contains("--spec-decode-lanes 5"), "{cell} names the launch: {error}");
+    }
+    assert!(!record.itl.all_cold());
+}
+
+/// One lane fewer than C=4 sends refuses the run too, even where the ITL
+/// cell alone would fit.
+#[test]
+fn a_load_with_fewer_lanes_than_c4_sends_is_refused() {
+    let engine = engine();
+    engine.state.set_decode_lanes(Some(3));
+    let record = measure(&engine, &config("S-c4-lanes", "ignis"));
+
+    assert!(engine.state.bodies().is_empty());
+    let error = record.c4.error.as_deref().expect("C=4 must fail");
+    assert!(error.contains("needs 4"), "{error}");
+}
+
+/// An engine whose `/v1/models` does not say how many requests it decodes
+/// at once (another engine, a build before #340) is measured as before.
+#[test]
+fn an_engine_that_reports_no_lanes_is_measured() {
+    let engine = engine();
+    engine.state.set_decode_lanes(None);
+    let record = measure(&engine, &config("S-no-lanes", "ignis"));
+
+    assert!(record.c1.all_cold() && record.c4.all_cold(), "{:?} {:?}", record.c1.error, record.c4.error);
+    assert!(record.itl.all_cold(), "{:?}", record.itl.error);
 }
 
 #[test]
