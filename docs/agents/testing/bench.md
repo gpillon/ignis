@@ -534,8 +534,9 @@ make bench-expert-cache MODEL=flash-next EXPERT_CACHE_LOAD=32gb
 
   Pooled decode is every decode sample's tokens over their decode time, the
   coding, agent and long sets together; bytes per token is the expert bytes
-  those sets' decode phase moved over the same tokens (#526's reading, ADR
-  0107's table). On `32gb` a line under the table names the
+  those sets' decode phase moved over the same tokens (#526's reading,
+  [the levers measured](../../findings/2026-11-11-flash-next-expert-cache-levers-on-the-research-build.md)).
+  On `32gb` a line under the table names the
   `vram.expert_lend_after_rounds` value that wins: of the values whose ITL p99
   meets g3's threshold the lower p99, an equal one going to small-card's
   higher pooled decode, with its C=1 and C=4 results beside it; when neither

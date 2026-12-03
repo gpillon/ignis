@@ -104,4 +104,4 @@ edit it by hand.
 | [0104](0104-the-27bs-dflash2-verify-round-goes-past-8-columns-a-lane-and-is-held-to-its-base-rounds-numerical-class.md) | The 27B's DFlash2 verify round goes past 8 columns a lane, and is held to its base round's numerical class | accepted |
 | [0105](0105-a-client-may-unload-the-active-model-at-once-and-load-it-again-without-generating.md) | A client may unload the active model at once, and load it again without generating | accepted |
 | [0106](0106-the-27bs-dflash2-verify-round-may-carry-lanes-of-both-shapes-and-a-mixed-round-is-held-to-its-base-rounds-numerical-class.md) | The 27B's DFlash2 verify round may carry lanes of both shapes, and a mixed round is held to its base round's numerical class | accepted |
-| [0107](0107-the-expert-cache-changes-shape-while-serving-inside-the-loads-reservations.md) | The expert cache changes shape while serving, inside the load's reservations | proposed |
+| [0107](0107-the-expert-cache-changes-shape-while-serving-inside-the-loads-reservations.md) | The expert cache changes shape while serving, inside the load's reservations | accepted |
