@@ -1632,7 +1632,7 @@ impl Metrics {
             ),
             (
                 "ignis_retained_state_restores_total",
-                "Retained state restored from the tier.",
+                "Retained state restored from the tier: a prompt checkpoint when the first chunk that resumes from it runs (a read given up, or whose request ends before that chunk, counts none), a retained prefix when it is back on the device.",
                 &self.retained_state_restores,
             ),
         ] {

@@ -54,7 +54,8 @@ never waits for a file to commit. How the modules carry it out is in
 ## Only an admission moves a live sequence
 
 - **A need is met in order**: free pages; retained state on the device; what requests waiting below the entry
-  claimed; then a live sequence that ranks below the requester, moved down a tier, KV-RAM else KV-disk, at a round
+  claimed, a prompt checkpoint whose restore from KV-disk holds its claimant's bound last of them; then a live
+  sequence that ranks below the requester, moved down a tier, KV-RAM else KV-disk, at a round
   or chunk boundary, mid-generation if need be, and only when that makes the whole room. Retained state, the claims
   below the entry and, on an admission, the moves it can start in that advance must cover the need together, as for
   a prefix coming back from KV-RAM free pages and retained state must; otherwise nothing is
@@ -76,7 +77,15 @@ never waits for a file to commit. How the modules carry it out is in
   retained state goes, after it, for an entry that outranks the claimant, and only when that makes the room.
   Before, the entry waited for the claim, the claimant behind the entry, and nothing ran again. So ADR 0029's
   "retained state never delays or refuses an admission" holds of such a claim too, and a claim reports its reuse
-  and its hit only with the chunk that lands it.
+  and its hit only with the chunk that lands it. A claim on a KV-disk checkpoint holds the claimant's whole bound
+  and a resident slot from its restore's start until that chunk, and is such a bet too for an admission, the last
+  of them to go, or the first when only a slot is short, which no other bet gives back: it gives them back, the
+  restore abandoned or its sequence released and the file kept, and the claimant reads the file again, or
+  prefills, when its turn comes. Rank order holds, at the cost of a second read, rather than the claimant entering
+  ahead of the entry. An overtake enters only where room is free (ADR 0018) and takes no claim: while the prefill
+  lane's holder prefills, the entry waits for that prefill either way, and a landed claimant may overtake
+  meanwhile; the entry then takes its room at the next fresh batch's admission, where a claimant live by then may
+  be moved as any sequence below it. No claim goes for an entry of its own rank or below.
 - **Entries are taken in rank order**, each when its whole reservation fits, so a moved sequence comes back before
   any newcomer that ranks below it and a stream of short newcomers cannot keep it out.
 - **A move goes a window at a time** on the leaf's transfer stream (ADR 0024), and the model thread never waits on

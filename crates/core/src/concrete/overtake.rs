@@ -44,8 +44,13 @@
 //!   device is under way and its whole reservation fits beside the room held
 //!   for the entries ranked above it. It holds that room while restoring,
 //!   and once its state landed it overtakes under the same rules, or enters
-//!   as any request when the holder finished first. The share counts its
-//!   overtaking call, not the restore: that ran beside the holder's chunks.
+//!   as any request when the holder finished first. An entry ranked above it
+//!   that cannot enter without that room takes it back at a fresh batch's
+//!   gate, as it takes a waiting claim's (GitHub #789, ADR 0045): while the
+//!   holder prefills, the entry waits for that prefill, since an overtake
+//!   makes no room, and the claimant, once landed, may overtake first. The
+//!   share counts its overtaking call, not the restore: that ran beside the
+//!   holder's chunks.
 
 use std::cmp::Ordering;
 use std::time::{Duration, Instant};
@@ -439,7 +444,8 @@ impl ConcreteScheduler {
     /// Whether waiting request `i`'s whole reservation and a resident slot
     /// fit the device now beside the room held for the entries that outrank
     /// it and still wait (ADR 0045's entry rule, GitHub #775). A restore that
-    /// started holds its room until its request enters, and nothing moves a
+    /// started holds its room until its request enters, unless an entry ranked
+    /// above it takes the room back (GitHub #789), and nothing moves a
     /// request waiting on the device: a waiter ranked above it, waiting for
     /// the holder, would otherwise find its room gone and stop every entry
     /// below it.

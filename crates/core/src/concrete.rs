@@ -1204,6 +1204,12 @@ impl ConcreteScheduler {
         self.retained.in_use()
     }
 
+    /// The resident slots charged right now (P4-07, GitHub #125): one per
+    /// sequence the device holds or a restore is building (tests).
+    pub fn resident_slots_in_use(&self) -> u32 {
+        self.resident_slots_used
+    }
+
     /// The KV pages device checkpoints hold of their own (GitHub #215): one
     /// per checkpoint whose opener ends inside a page, charged in
     /// [`Self::kv_used_pages`].
@@ -1324,18 +1330,51 @@ impl ConcreteScheduler {
     /// rank below `rank`, lowest-ranked first (GitHub #445, ADR 0045).
     /// Each holds a reference on the shared prefix it
     /// claimed, a sibling's or retained state's, and with it any device
-    /// checkpoint it chose for its first chunk. A claim on KV-RAM or the disk
-    /// holds nothing on the device, and one already on the device is live.
+    /// checkpoint it chose for its first chunk. A claim on KV-RAM holds
+    /// nothing on the device, nor one on the disk whose restore has not
+    /// started; one whose restore holds room is
+    /// [`Self::disk_claims_below`]'s, and one already on the device is live.
     fn waiting_claims_below(&self, rank: Rank) -> Vec<usize> {
+        self.claimants_below(rank, |r| r.waits_to_enter() && r.prefix_entry.is_some())
+    }
+
+    /// The requests waiting for their admission whose claim on a KV-disk
+    /// checkpoint holds room on the device, ranked below `rank`,
+    /// lowest-ranked first (GitHub #789, ADR 0045): its restore is under
+    /// way, or has landed in its own sequence and its first chunk has not
+    /// run. Each was charged its whole bound and a resident slot when its
+    /// restore started, and gives both back for a need ranked above it, after
+    /// the claims of [`Self::waiting_claims_below`].
+    fn disk_claims_below(&self, rank: Rank) -> Vec<usize> {
+        self.claimants_below(rank, |r| {
+            r.state == RequestState::Admitted && r.resident && !r.cancelled && r.reuse_source == Some(ReuseSource::Disk)
+        })
+    }
+
+    /// The requests ranked below `rank` whose claim `holds` picks,
+    /// lowest-ranked first: the order their claims go in for a need ranked
+    /// `rank` (GitHub #445, #789).
+    fn claimants_below(&self, rank: Rank, holds: impl Fn(&Request) -> bool) -> Vec<usize> {
         let mut claims: Vec<usize> = self
             .requests
             .iter()
             .enumerate()
-            .filter(|(_, r)| r.waits_to_enter() && r.prefix_entry.is_some() && rank.outranks(&Self::rank_of(r)))
+            .filter(|(_, r)| holds(r) && rank.outranks(&Self::rank_of(r)))
             .map(|(i, _)| i)
             .collect();
         claims.sort_by(|&a, &b| Rank::entry_order(&Self::rank_of(&self.requests[b]), &Self::rank_of(&self.requests[a])));
         claims
+    }
+
+    /// What the KV-disk checkpoint claims below `rank` give back once they
+    /// all yield (GitHub #789): each its whole bound and a resident slot.
+    fn room_disk_claims_give_back(&self, rank: Rank) -> AdmissionResources {
+        let claims = self.disk_claims_below(rank);
+        AdmissionResources {
+            kv_pages: claims.iter().map(|&i| self.requests[i].resources.kv_pages).sum(),
+            resident_slots: claims.len() as u32,
+            ..AdmissionResources::default()
+        }
     }
 
     /// The holders of `prefix` that let go for a need the waiting `claims`
@@ -1422,12 +1461,30 @@ impl ConcreteScheduler {
     /// to claiming nothing, with its whole bound to reserve, and looks again
     /// for state to resume from when it next comes up. A device claim has told
     /// the backend nothing yet. It does not enter in the pass that took its
-    /// claim, whose cut was made for the shorter span: the room left once the
-    /// entry is in is less than the claim gave back, its chain and its tail
-    /// page at most, which its own bound holds.
+    /// claim, whose cut was made for the shorter span
+    /// ([`Self::claim_and_admit`] stops there).
     fn release_waiting_claim(&mut self, idx: usize) {
         let entry = self.requests[idx].prefix_entry;
         self.release_prefix_claim(entry);
+        self.requests[idx].give_up_claim();
+    }
+
+    /// The KV-disk checkpoint claim of the waiting request `idx` gives its
+    /// room back (GitHub #789, ADR 0045): a restore under way is abandoned at
+    /// the backend, and a sequence it built leaves the device, as a cancel's
+    /// would; the retained file stays on the disk, and its claim lets go of
+    /// it. The request is back to claiming nothing, with its whole bound to
+    /// reserve, and looks again for state to resume from when it next comes
+    /// up: the same file if it is still there, else whatever its look finds.
+    /// It does not enter in the pass that took its room
+    /// ([`Self::claim_and_admit`] stops there), and nothing of the restore is
+    /// reported: a claim reports its reuse with the chunk that lands on it.
+    fn yield_disk_claim(&mut self, idx: usize) {
+        let request = self.requests[idx].id;
+        self.abandon_disk_transfer(idx);
+        self.compute.release(request);
+        self.release_disk_claim(idx, false);
+        self.unmaterialize(idx);
         self.requests[idx].give_up_claim();
     }
 
@@ -2195,9 +2252,12 @@ impl ConcreteScheduler {
     /// GitHub #445 (ADR 0045): with
     /// [`GiveUp::ClaimsBelow`] an entry's rank, and once retained state alone
     /// has given up all it can, the waiting claims below it go, lowest-ranked
-    /// first: a bet its request has not cashed yet is still a bet. The caller
-    /// names the rank only once [`Self::pages_given_up_for`] says the two make
-    /// the room, so a claim never goes for nothing.
+    /// first: a bet its request has not cashed yet is still a bet. GitHub
+    /// #789: then the claims whose restore from KV-disk holds room
+    /// ([`Self::disk_claims_below`]). The caller names the rank only once its
+    /// count says they make the room ([`Self::bets_make_room`]; a moved
+    /// sequence coming back counts no KV-disk claim), so a claim never goes
+    /// for nothing.
     fn reclaim_retained_until(
         &mut self,
         fits: impl Fn(&Self) -> bool,
@@ -2247,12 +2307,18 @@ impl ConcreteScheduler {
             // up the checkpoints standing on it *and then* the retention,
             // which is the only sequence that returns those pages at all.
             let Some(prefix) = self.prefix.lru_retained() else {
-                let claim = match give_up {
-                    GiveUp::ClaimsBelow(rank) => self.waiting_claim_to_give_up(rank),
-                    GiveUp::RetainedState => None,
+                let GiveUp::ClaimsBelow(rank) = give_up else {
+                    return false;
                 };
-                if let Some(idx) = claim {
+                if let Some(idx) = self.waiting_claim_to_give_up(rank) {
                     self.release_waiting_claim(idx);
+                    continue;
+                }
+                // GitHub #789: then a claim whose restore from KV-disk holds
+                // room, the lowest-ranked first; each gives its whole bound
+                // back.
+                if let Some(&idx) = self.disk_claims_below(rank).first() {
+                    self.yield_disk_claim(idx);
                     continue;
                 }
                 return false;
@@ -3642,7 +3708,10 @@ impl ConcreteScheduler {
     /// GitHub #445 (ADR 0045): the claims of the
     /// requests waiting below the requester go before anything moves, after
     /// retained state, once the two make the whole room. Nothing moves for
-    /// room a bet holds.
+    /// room a bet holds. GitHub #789: so do, after them, the claims whose
+    /// restore from KV-disk holds room, each its whole bound and a resident
+    /// slot, and before them for a resident slot short
+    /// ([`Self::yield_disk_claims_for_slots`]).
     fn make_room(&mut self, requester: usize, needed: &AdmissionResources, events: &mut Vec<SchedEvent>) -> bool {
         let need_fits = |s: &Self| s.charged().add(needed).fits(&s.capacity);
         let rank = Self::rank_of(&self.requests[requester]);
@@ -3650,18 +3719,11 @@ impl ConcreteScheduler {
             if need_fits(self) {
                 return true;
             }
-            let given_up = AdmissionResources {
-                kv_pages: self.pages_given_up_for(rank),
-                ..AdmissionResources::default()
-            };
-            if self
-                .charged()
-                .add(needed)
-                .sub(&given_up)
-                .is_none_or(|after| after.fits(&self.capacity))
-                && self.reclaim_retained_until(need_fits, GiveUp::ClaimsBelow(rank), events)
-            {
-                return true;
+            if self.bets_make_room(rank, needed) {
+                self.yield_disk_claims_for_slots(rank, needed);
+                if self.reclaim_retained_until(need_fits, GiveUp::ClaimsBelow(rank), events) {
+                    return true;
+                }
             }
             // Spec vram-budget/03: one move at a time. While one is under
             // way the room it makes is coming, and choosing a second victim
@@ -3684,6 +3746,20 @@ impl ConcreteScheduler {
             // state now, given up first as ever (ADR 0029).
             self.reclaim_retained_until(need_fits, GiveUp::RetainedState, events);
         }
+    }
+
+    /// Whether the bets make the room for `needed`, an admission ranked
+    /// `rank`, nothing moved (GitHub #445, #789, ADR 0045): retained state
+    /// and the claims waiting below `rank` together, the claims whose restore
+    /// from KV-disk holds room among them. Only then does a claim go, so it
+    /// never goes for nothing.
+    fn bets_make_room(&self, rank: Rank, needed: &AdmissionResources) -> bool {
+        let given_up = AdmissionResources {
+            kv_pages: self.pages_given_up_for(rank),
+            ..AdmissionResources::default()
+        }
+        .add(&self.room_disk_claims_give_back(rank));
+        self.charged().add(needed).sub(&given_up).is_none_or(|after| after.fits(&self.capacity))
     }
 
     /// Whether the room for `needed`, `requester`'s admission, can be made in
@@ -3711,7 +3787,9 @@ impl ConcreteScheduler {
     /// back the links of the device's chains that only they, retained state
     /// and those claims hold, a link several victims stand on together
     /// included ([`Self::pages_given_up_beside`]). The chains are read only
-    /// when the reservations alone fall short.
+    /// when the reservations alone fall short. GitHub #789: the claims whose
+    /// restore from KV-disk holds room give theirs back too, a whole bound and
+    /// a resident slot each ([`Self::room_disk_claims_give_back`]).
     fn moves_cover(&self, requester: usize, needed: &AdmissionResources, moved: &[&Request]) -> bool {
         let covers = |freed: &AdmissionResources| {
             self.charged()
@@ -3719,14 +3797,16 @@ impl ConcreteScheduler {
                 .sub(freed)
                 .is_none_or(|after| after.fits(&self.capacity))
         };
-        let reserved = AdmissionResources {
+        let rank = Self::rank_of(&self.requests[requester]);
+        let held = AdmissionResources {
             kv_pages: moved.iter().map(|r| r.resources.kv_pages).sum::<u32>(),
             resident_slots: moved.len() as u32,
             ..AdmissionResources::default()
-        };
-        covers(&reserved)
-            || covers(&reserved.add(&AdmissionResources {
-                kv_pages: self.pages_given_up_beside(Self::rank_of(&self.requests[requester]), moved),
+        }
+        .add(&self.room_disk_claims_give_back(rank));
+        covers(&held)
+            || covers(&held.add(&AdmissionResources {
+                kv_pages: self.pages_given_up_beside(rank, moved),
                 ..AdmissionResources::default()
             }))
     }
@@ -3983,6 +4063,18 @@ impl ConcreteScheduler {
             return false;
         }
         self.reclaim_retained_until(fits, GiveUp::ClaimsBelow(rank), events)
+    }
+
+    /// Yield a claim below `rank` whose restore from KV-disk holds room for
+    /// each resident slot `needed` is short of, the lowest-ranked first
+    /// (GitHub #789): they alone of the bets give a slot back, so a need short
+    /// of one takes theirs before retained state or a device claim goes for
+    /// pages it does not need.
+    fn yield_disk_claims_for_slots(&mut self, rank: Rank, needed: &AdmissionResources) {
+        let short = self.charged().add(needed).slots_over(&self.capacity);
+        for idx in self.disk_claims_below(rank).into_iter().take(short as usize) {
+            self.yield_disk_claim(idx);
+        }
     }
 
     /// Bring `request`'s live snapshot back from KV-RAM when it can enter
@@ -4788,27 +4880,15 @@ impl ConcreteScheduler {
                     return;
                 };
                 self.release_disk_claim(idx, true);
-                let tokens = self.requests[idx].checkpoint_tokens;
                 let r = &mut self.requests[idx];
                 r.moving = false;
                 // The sequence stands at the opener already: its first job
                 // carries no claim, only its tail.
                 r.checkpoint_publisher = None;
-                events.push(SchedEvent::StateReused {
-                    request,
-                    source: ReuseSource::Disk,
-                    tokens,
-                    restore_micros: micros,
-                    kind: RetainedKind::Checkpoint,
-                });
-                // GitHub #445: the hit with the reuse, once it landed.
-                for operation in [RetainedStateOperation::Hit, RetainedStateOperation::Restore] {
-                    events.push(SchedEvent::RetainedState {
-                        operation,
-                        source: ReuseSource::Disk,
-                        kind: RetainedKind::Checkpoint,
-                    });
-                }
+                // GitHub #789: reported with the chunk that lands on it, the
+                // hit with the reuse (#445), since until then the claim may
+                // give its room back to an entry ranked above it.
+                r.disk_restore_micros = Some(micros);
             }
         }
     }
@@ -5782,12 +5862,21 @@ impl Scheduler for ConcreteScheduler {
                                 }
                             }
                         }
-                        if let Some(claim) = job.checkpoint {
+                        // GitHub #789: so is a checkpoint restored from
+                        // KV-disk, whose job carries no claim, its sequence
+                        // standing at the opener already, at what its restore
+                        // cost.
+                        let restored = self.requests[i]
+                            .disk_restore_micros
+                            .take()
+                            .map(|micros| (ReuseSource::Disk, self.requests[i].checkpoint_tokens, micros));
+                        let claimed = job.checkpoint.map(|claim| (claim.source, claim.tokens, outcome.restore_micros));
+                        if let Some((source, tokens, restore_micros)) = claimed.or(restored) {
                             events.push(SchedEvent::StateReused {
                                 request: request_id,
-                                source: claim.source,
-                                tokens: claim.tokens,
-                                restore_micros: outcome.restore_micros,
+                                source,
+                                tokens,
+                                restore_micros,
                                 // The claim on a prefill job is a prompt
                                 // checkpoint's; a shared prefix a request
                                 // stands on is reported as `PrefixReused`.
@@ -5796,10 +5885,12 @@ impl Scheduler for ConcreteScheduler {
                             for operation in [RetainedStateOperation::Hit, RetainedStateOperation::Restore] {
                                 events.push(SchedEvent::RetainedState {
                                     operation,
-                                    source: claim.source,
+                                    source,
                                     kind: RetainedKind::Checkpoint,
                                 });
                             }
+                        }
+                        if job.checkpoint.is_some() {
                             self.release_kv_ram_claim(i, true);
                         }
                         // Each lookup's misses under its own kind (GitHub

@@ -245,6 +245,12 @@ impl RetainedKvRamEntry {
             discarded: false,
         }
     }
+
+    /// The requests that chose this blob and still hold it: their restore
+    /// has not landed, nor have they let go (tests).
+    pub fn claimants(&self) -> u32 {
+        self.claimants
+    }
 }
 
 /// Where a retained KV-RAM entry stands in the discard order: lowest first.

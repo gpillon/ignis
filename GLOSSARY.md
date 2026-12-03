@@ -982,7 +982,9 @@ thing to go — and in KV-RAM it is discarded before any evicted live sequence.
 **Waiting claim**:
 What a request still waiting for its admission holds of the state it chose to
 resume from on the device: its reference on a **shared prefix**, and the
-**prompt checkpoint** its first chunk will copy. A bet not yet cashed, given up
+**prompt checkpoint** its first chunk will copy; for a checkpoint on
+**KV-disk**, from the start of its restore, its whole reservation and a
+resident slot. A bet not yet cashed, given up
 like **retained state** for an entry ranked above the request.
 
 **Retained slot**:

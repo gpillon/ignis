@@ -1607,7 +1607,7 @@ pub fn measure(
     cfg: &TtftConfig,
 ) -> Record {
     let corpus = cfg.corpus.as_ref().map(|path| load_corpus(path)).transpose();
-    let cells = measure_run(ep, template, corpus, &cfg.cells, cfg.image.as_ref(), cfg.max_tokens);
+    let cells = measure_run(ep, template, corpus, &cfg.cells, cfg.image.as_ref(), cfg.max_tokens, &mut || {});
     Record {
         session: cfg.session.clone(),
         label: cfg.label.clone(),
@@ -1630,8 +1630,9 @@ pub(crate) fn measure_cells(
     template: &dyn PromptTemplate,
     cells: &[CellSpec],
     max_tokens: u32,
+    tap: &mut dyn FnMut(),
 ) -> Vec<Cell> {
-    measure_run(ep, template, Ok(None), cells, None, max_tokens)
+    measure_run(ep, template, Ok(None), cells, None, max_tokens, tap)
 }
 
 /// Measure `cells`, then `image`, against one endpoint as one run's cells,
@@ -1645,6 +1646,7 @@ fn measure_run(
     cells: &[CellSpec],
     image: Option<&ImageCellSpec>,
     max_tokens: u32,
+    tap: &mut dyn FnMut(),
 ) -> Vec<Cell> {
     match corpus.and_then(|bank| CellPrompts::generate(template, bank.as_deref(), cells, image)) {
         Err(error) => {
@@ -1652,8 +1654,17 @@ fn measure_run(
             cells.iter().map(|spec| failed_cell(spec.prompt_tokens, None, error.clone())).chain(image).collect()
         }
         Ok(CellPrompts { text, image: image_set }) => {
-            let mut measured: Vec<Cell> =
-                cells.iter().zip(text).map(|(spec, set)| measure_cell_with(ep, spec, max_tokens, || set)).collect();
+            // `tap` runs before the first cell and after each text cell.
+            tap();
+            let mut measured: Vec<Cell> = cells
+                .iter()
+                .zip(text)
+                .map(|(spec, set)| {
+                    let cell = measure_cell_with(ep, spec, max_tokens, || set);
+                    tap();
+                    cell
+                })
+                .collect();
             if let (Some(spec), Some(set)) = (image, image_set) {
                 measured.push(measure_image_cell_with(ep, spec, max_tokens, || set));
             }

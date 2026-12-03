@@ -97,11 +97,24 @@ request at a time, and another client's requests would land in them.
   part of it from its cache, counted its prompt differently, or failed it) is
   void: the cell's `void_samples` counts it, `all_cold` is false, and
   `median_ttft_ms` is the median of the cold samples alone.
+- **The expert cache** (Flash-Next only): each decode cell and each
+  time-to-first-token cell has an `expert` block, the change in
+  [Flash-Next's expert cache counters](../reference/metrics.md) across that
+  cell: `hits` and `misses` summed over the K classes, `hit_rate` (hits over
+  hits and misses, `null` when the cell selected no expert), `bytes_moved`
+  from the host and `stall_seconds`, the time the expert kernels waited on
+  their misses. A decode cell reads the `decode` phase's counters and a
+  time-to-first-token cell the `prefill` phase's, each cell's block naming
+  its `phase`; a time-to-first-token cell's block counts its warm-up request
+  too. It is `null` on the 27B, which has no expert cache, and when the
+  metrics listener could not be read. The block says how much of a Flash-Next
+  card's speed went to copying experts in from host memory.
 - **Notes**: every piece it could not read, and why.
 
 `--metrics` points at the metrics listener when it is not where the server's
 `server.metrics_bind` says (the endpoint's host on that port); `--metrics off`
-skips it, and the plan lines and the `speculative` counters are then `null`.
+skips it, and the plan lines, the `speculative` counters and the `expert`
+blocks are then `null`.
 `--samples` changes the time-to-first-token cells' sample count, and
 `--decode-tokens` the short replies' and agent turns' cap; the long replies
 keep theirs. A piece it cannot read is `null`, never a failed run.
@@ -118,7 +131,9 @@ measured. Run it against a server without a key.
 
 Comment on [issue #360](https://github.com/gpillon/ignis/issues/360), the one
 that collects the 16 GB reports, starting with your card's name, and paste the
-whole file in a fenced block. An RTX 30 or RTX 40 card's record goes on
+whole file in a fenced block. A record of a Flash-Next load goes on
+[issue #526](https://github.com/gpillon/ignis/issues/526) instead, which
+collects those, with its `expert` blocks. An RTX 30 or RTX 40 card's record goes on
 [issue #643](https://github.com/gpillon/ignis/issues/643), with the start's
 `prefill routes` line and any `WARN` or `ERROR` line, each path replaced by
 `<dir>`:

@@ -117,7 +117,14 @@ system block. State reaches KV-RAM lazily, only when the device is about to disc
 it, never as a copy of what is still resident. A request still waiting for room
 holds the state it chose to resume from; when a request ranked above it needs
 those pages, it lets them go and looks again once it is its turn, resuming from
-KV-RAM if the state went there or prefilling the part it matched.
+KV-RAM if the state went there or prefilling the part it matched. From 0.11.3
+that includes a prompt checkpoint being read back from KV-disk, or read and not
+yet run on: the read is dropped, the file stays, and the request reads it again
+on its turn (0.11.2 kept the room until the request ran). While a long prompt
+prefills, though, the request above waits for that prefill either way, and from
+0.11.3 the request whose read lands meanwhile may
+[overtake](../configuration/context-and-speculation.md#overtakes) the long
+prompt first.
 
 The tiers also hold *live* sequences. When a request ranked above another
 cannot fit, the lower-ranked sequence (an `agent` one before an `interactive`

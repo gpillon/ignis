@@ -40,16 +40,18 @@ async fn config(State(port): State<Arc<AtomicU16>>) -> Json<Value> {
             // the catalog says the loaded model is Flash-Next's, whose
             // section the record must read (its id says nothing)
             "qwen38flashnext": { "prefill_chunk": 2048 },
+            "prefill_chunk_solo": 4096,
         },
-        "vram": { "budget_bytes": 17179869184u64 },
+        "vram": { "budget_bytes": 17179869184u64, "allow_expert_cache_below_floor": true },
         "spec": { "decode_lanes": 2, "draft_head": "auto" },
     }))
 }
 
-async fn catalog() -> Json<Value> {
+async fn catalog(State(flash_next): State<bool>) -> Json<Value> {
+    let family = if flash_next { "qwen38flashnext" } else { "qwen38" };
     Json(json!({ "object": "list", "data": [
         { "id": "qwen3.8-27b", "source": "built-in", "on_disk": "absent", "loaded": false },
-        { "id": common::MODEL, "source": "known", "on_disk": "complete", "family": "qwen38flashnext", "loaded": true },
+        { "id": common::MODEL, "source": "known", "on_disk": "complete", "family": family, "loaded": true },
     ]}))
 }
 
@@ -64,8 +66,38 @@ async fn origins() -> Json<Value> {
 /// tokens for each completion request the engine has received (recorded on
 /// arrival, so a request the bench has finished is always counted): a decode
 /// set's change counts its own requests.
-async fn metrics(State(engine): State<Arc<OnceLock<MockState>>>) -> String {
+///
+/// A Flash-Next load also exports the expert cache's counters, each moving
+/// with every request too: per request, in the decode phase 50 hits over two
+/// K classes and 10 misses, 1000 bytes moved and 0.5 s stalled; in the
+/// prefill phase 7 hits, 3 misses, 4000 bytes and 1.5 s. A 27B load exports
+/// none of them.
+async fn metrics(State((engine, flash_next)): State<(Arc<OnceLock<MockState>>, bool)>) -> String {
     let n = engine.get().map_or(0, |state| state.bodies().len());
+    let expert = if flash_next {
+        format!(
+            "ignis_expert_cache_hits_total{{class=\"down_k2\",phase=\"decode\"}} {}\n\
+             ignis_expert_cache_hits_total{{class=\"gate_up_k4\",phase=\"decode\"}} {}\n\
+             ignis_expert_cache_hits_total{{class=\"down_k2\",phase=\"prefill\"}} {}\n\
+             ignis_expert_cache_misses_total{{class=\"down_k2\",phase=\"decode\"}} {}\n\
+             ignis_expert_cache_misses_total{{class=\"down_k2\",phase=\"prefill\"}} {}\n\
+             ignis_expert_bytes_moved_total{{phase=\"decode\"}} {}\n\
+             ignis_expert_bytes_moved_total{{phase=\"prefill\"}} {}\n\
+             ignis_expert_residency_stall_seconds_total{{phase=\"decode\"}} {}\n\
+             ignis_expert_residency_stall_seconds_total{{phase=\"prefill\"}} {}\n",
+            30 * n,
+            20 * n,
+            7 * n,
+            10 * n,
+            3 * n,
+            1000 * n,
+            4000 * n,
+            n as f64 / 2.0,
+            n as f64 * 1.5
+        )
+    } else {
+        String::new()
+    };
     format!(
         "ignis_build_info{{version=\"0.7.3-test\"}} 1\n\
          ignis_vram_reserved_bytes{{line=\"weights\"}} 12000000000\n\
@@ -75,7 +107,7 @@ async fn metrics(State(engine): State<Arc<OnceLock<MockState>>>) -> String {
          ignis_kv_page_bytes 4194304\n\
          ignis_speculative_rounds_total {}\n\
          ignis_speculative_drafted_tokens_total {}\n\
-         ignis_speculative_accepted_tokens_total {}\n",
+         ignis_speculative_accepted_tokens_total {}\n{expert}",
         10 * n,
         80 * n,
         60 * n
@@ -85,15 +117,15 @@ async fn metrics(State(engine): State<Arc<OnceLock<MockState>>>) -> String {
 /// The server's routes beside the engine's, the cell the config's metrics
 /// port is set in once the mock listens, and the one the engine's state is
 /// set in for the metrics to count its requests.
-fn server_routes() -> (Router, Arc<AtomicU16>, Arc<OnceLock<MockState>>) {
+fn server_routes(flash_next: bool) -> (Router, Arc<AtomicU16>, Arc<OnceLock<MockState>>) {
     let port = Arc::new(AtomicU16::new(0));
     let engine = Arc::new(OnceLock::new());
     let routes = Router::new()
         .route("/v1/tokenize", post(tokenize))
-        .route("/v1/models/catalog", get(catalog))
+        .route("/v1/models/catalog", get(catalog).with_state(flash_next))
         .route("/v1/config", get(config).with_state(Arc::clone(&port)))
         .route("/v1/config/origins", get(origins))
-        .route("/metrics", get(metrics).with_state(Arc::clone(&engine)));
+        .route("/metrics", get(metrics).with_state((Arc::clone(&engine), flash_next)));
     (routes, port, engine)
 }
 
@@ -105,7 +137,7 @@ fn opts(url: &str, metrics: MetricsAt) -> Options {
 
 #[test]
 fn the_record_is_assembled_from_what_the_server_exposes() {
-    let (routes, port, state) = server_routes();
+    let (routes, port, state) = server_routes(true);
     let engine = MockEngine::start_with(routes);
     port.store(engine.url().rsplit(':').next().unwrap().parse().unwrap(), Ordering::Relaxed);
     state.set(engine.state.clone()).unwrap();
@@ -196,6 +228,27 @@ fn the_record_is_assembled_from_what_the_server_exposes() {
     assert_eq!((&total["rounds"], &total["drafted_tokens"], &total["accepted_tokens"]), (&json!(110), &json!(880), &json!(660)));
     assert_eq!(total["acceptance"], 0.75);
     assert_eq!(total["accepted_per_round"], 6.0);
+
+    // the expert block of a Flash-Next load: each decode set the decode
+    // phase's change across its own requests (50 hits and 10 misses, 1000
+    // bytes, 0.5 s each), each measured ttft cell the prefill phase's across
+    // its own (3: the warmup and two samples; 7 hits, 3 misses, 4000 bytes,
+    // 1.5 s each); a cell not measured has none
+    for (set, requests) in [("coding", 4u64), ("agent", 3), ("long", 4)] {
+        let expert = &json["decode"][set]["expert"];
+        assert_eq!(expert["phase"], "decode", "{set}");
+        assert_eq!((&expert["hits"], &expert["misses"]), (&json!(50 * requests), &json!(10 * requests)), "{set}");
+        assert_eq!(expert["bytes_moved"], 1000 * requests, "{set}");
+        assert_eq!((&expert["hit_rate"], &expert["stall_seconds"]), (&json!(50.0 / 60.0), &json!(requests as f64 / 2.0)), "{set}");
+    }
+    let expert = &json["ttft"][0]["expert"];
+    assert_eq!(expert["phase"], "prefill");
+    assert_eq!((&expert["hits"], &expert["misses"], &expert["bytes_moved"]), (&json!(21), &json!(9), &json!(12_000)));
+    assert_eq!((&expert["hit_rate"], &expert["stall_seconds"]), (&json!(0.7), &json!(4.5)));
+    assert_eq!(json["ttft"][1]["expert"], Value::Null);
+    // the two config keys the 16 GB reports on Flash-Next turn on
+    assert_eq!(json["config"]["model.prefill_chunk_solo"]["value"], 4096);
+    assert_eq!(json["config"]["vram.allow_expert_cache_below_floor"]["value"], true);
 
     // ttft: the small cell is measured cold, the large one does not fit and
     // says which cell would
@@ -296,4 +349,25 @@ fn an_unreachable_server_yields_a_record_that_says_so_and_does_not_panic() {
     assert!(report.decode.coding.is_none() && report.ttft.is_empty());
     assert!(report.notes.iter().any(|n| n.contains("nothing was measured")), "{:?}", report.notes);
     assert_eq!(report.card.as_ref().and_then(|c| c.vram_total_mib), Some(16303));
+}
+
+#[test]
+fn a_27b_load_has_no_expert_block_in_any_cell() {
+    let (routes, port, state) = server_routes(false);
+    let engine = MockEngine::start_with(routes);
+    port.store(engine.url().rsplit(':').next().unwrap().parse().unwrap(), Ordering::Relaxed);
+    state.set(engine.state.clone()).unwrap();
+    let report = small_card::run(&opts(engine.url(), MetricsAt::Server), &|| Ok(SMI.to_string()));
+    let json: Value = serde_json::to_value(&report).unwrap();
+
+    assert_eq!(json["server"]["family"], "qwen38");
+    // the keys are there, null, and nothing else about the record changes
+    for set in ["coding", "agent", "long"] {
+        let cell = json["decode"][set].as_object().unwrap();
+        assert_eq!(cell.get("expert"), Some(&Value::Null), "{set}");
+        assert!(json["decode"][set]["speculative"]["rounds"].as_u64().is_some(), "{set}");
+    }
+    let cells = json["ttft"].as_array().unwrap();
+    assert!(cells[0]["median_ttft_ms"].as_f64().unwrap() > 0.0);
+    assert!(cells.iter().all(|c| c.as_object().unwrap().get("expert") == Some(&Value::Null)), "{cells:?}");
 }
