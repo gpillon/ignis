@@ -222,10 +222,17 @@ pub struct Request {
     /// landed (spec vram-budget/03): held on the disk ledger, as
     /// [`Request::kv_ram_claim`] is in KV-RAM.
     pub disk_claim: Option<crate::checkpoint::CheckpointId>,
+    /// What the restore of the KV-disk checkpoint this request claimed cost,
+    /// once it has landed, reported with the chunk that lands on it and
+    /// `None` from then on (GitHub #789): a claim that gives its room back
+    /// before that chunk reports nothing of it.
+    pub disk_restore_micros: Option<u64>,
     /// Whether this request's state is moving to or from KV-disk right now
     /// (spec vram-budget/03): a spill holding its pages until the file
     /// commits, or a restore charged and not yet landed. Such a request is
-    /// in no prefill batch and no decode round, and nobody's victim.
+    /// in no prefill batch and no decode round, and nobody's victim; a
+    /// checkpoint claimant's restore still gives its room up to an entry
+    /// ranked above it (GitHub #789).
     pub moving: bool,
     /// Leading prompt tokens this request's sequence holds as its own pages
     /// because they were restored from a **materialized** blob rather than
@@ -350,6 +357,7 @@ impl Request {
             reuse_key_cache: crate::identity::KeyCache::default(),
             kv_ram_claim: None,
             disk_claim: None,
+            disk_restore_micros: None,
             moving: false,
             standalone_tokens: 0,
             publish_tokens: 0,
@@ -903,11 +911,13 @@ impl Request {
     }
 
     /// Give up the device claim of a request still waiting for its admission
-    /// (GitHub #445, ADR 0045): back to claiming
+    /// (GitHub #445, ADR 0045), or its claim on a KV-disk checkpoint whose
+    /// restore held room (GitHub #789): back to claiming
     /// nothing, with its whole bound to reserve and its prefill to start at
     /// the first token, so it looks again for state to resume from when it
     /// next comes up. The caller released its reference on the prefix it
-    /// claimed; a device claim has told the backend nothing yet.
+    /// claimed, or its claim on the disk's file and the sequence the restore
+    /// built; a device claim has told the backend nothing yet.
     pub fn give_up_claim(&mut self) {
         debug_assert!(
             self.state == RequestState::Admitted && !self.resident,
@@ -915,6 +925,7 @@ impl Request {
         );
         self.resources.kv_pages += self.shared_pages;
         self.forget_claim();
+        self.standalone_tokens = 0;
         self.prefill_progress = 0;
         self.gdn = GdnState::new();
     }
@@ -932,6 +943,7 @@ impl Request {
         self.checkpoint_entry = None;
         self.checkpoint_tokens = 0;
         self.reuse_source = None;
+        self.disk_restore_micros = None;
     }
 
     /// Whether this request is a newcomer still waiting for its entry onto

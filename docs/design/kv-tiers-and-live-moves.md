@@ -25,7 +25,8 @@ met in this order, each step only as far as the one before fell short:
 1. Free pages.
 2. Retained state on the device, given up first (the first-victim pass).
 3. What requests still waiting for their admission claimed, when they rank
-   below the entry ([below](#a-waiting-claim)).
+   below the entry ([below](#a-waiting-claim)), a KV-disk checkpoint's
+   restore under way or landed last of them.
 4. A live sequence that ranks below the requester, moved down a tier at a
    round or chunk boundary: into KV-RAM, else straight to KV-disk when KV-RAM
    cannot take it. Among the eligible, `Agent` goes before `Interactive`, then
@@ -126,6 +127,17 @@ ran again.
 - A claim reports its reuse, its tokens and its hit with the chunk that lands
   it, so `cached_tokens`, the request log's reuse and the hit count say only
   what a request resumed from.
+- A claim on a KV-disk checkpoint holds its claimant's whole bound and a
+  resident slot from its restore's start (`materialize`) to its first chunk,
+  the restore under way or its sequence landed (`disk_claims_below`, GitHub
+  #789). It goes last of the claims, the lowest-ranked first, and wholly
+  (`yield_disk_claim`): a restore under way is abandoned at the backend, a
+  landed sequence released, and the file stays for the claimant's next look,
+  which reads it again or, if it went, prefills. It also goes first when the
+  entry is short of a resident slot, which no other claim gives back. The
+  test before the first-victim pass counts its bound and slot with the rest.
+  An entry that takes a claim in a pass ends the pass's fresh set at the
+  claimant (`claim_and_admit`), whose cut was made for the shorter span.
 - The count is exact over chains (`PrefixCache::links_let_go`): every link
   that nothing else holds once retained state and the claims all let go, a
   head two claims reach through links of their own included. So a device that
@@ -176,6 +188,8 @@ every entry that outranks it and still waits, and entries are taken in rank
 order. So a moved sequence comes back before any newcomer that ranks below it,
 and a stream of short newcomers cannot keep it out; a newcomer that moved
 sequences for its room keeps that room while it waits for the last move. A
+newcomer restoring a checkpoint from KV-disk keeps its room too, until an entry
+ranked above it needs it ([a waiting claim](#a-waiting-claim)). A
 restore moves nothing live: it takes free room, with retained state and the
 claims below it given up when that is what makes the room. A live blob has no
 restore floor; it comes back whenever room returns. A retained prefix coming

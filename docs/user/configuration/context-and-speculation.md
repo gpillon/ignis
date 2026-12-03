@@ -159,7 +159,9 @@ on the device and resumes where it stopped
   on the device beside the room the waiting prompts ranked above it need,
   nothing moved for it. It holds that room while the
   read runs, as any read back from the disk does, and overtakes at the first
-  boundary after its state landed. The share counts that overtaking call, not
+  boundary after its state landed, unless a prompt ranked above it arrives
+  that cannot start without that room: then it gives the room up and reads
+  the file again on its turn. The share counts that overtaking call, not
   the read, which ran beside the long prompt's chunks. If the long prompt
   finishes first, it starts as it would have; a file that fails its check is
   dropped and the prompt prefills in full, as after any failed read.

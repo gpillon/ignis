@@ -139,11 +139,15 @@ impl ConcreteScheduler {
     ///    moved sequence may outrank it (ADR 0045). A refused member stops
     ///    the set: it and every member after it wait. A member whose claim is
     ///    on KV-disk starts its restore and is left out; one whose restore
-    ///    has landed is admitted as it is.
+    ///    has landed is admitted as it is. The room made for a member may
+    ///    take the claim of a member after it, its restore from KV-disk under
+    ///    way or landed included (GitHub #789), which then stops the set as a
+    ///    refused one does.
     ///
     /// Returns the members admitted, in order, each materialized: this
     /// advance's prefill call has to carry them. Every member keeps the claim
-    /// it took, admitted or not: one cut or refused holds a waiting claim.
+    /// it took, admitted or not, unless room made for a member ranked above
+    /// it took that claim: one cut or refused holds a waiting claim.
     /// Lanes are not checked: the lane deal comes after the call.
     pub(super) fn claim_and_admit(
         &mut self,
@@ -222,13 +226,21 @@ impl ConcreteScheduler {
         // (already-`Prefilling`) request re-materializing after an
         // earlier chunk's failure unmaterialized it.
         let mut admitted = Vec::with_capacity(chosen.len());
-        for i in chosen {
+        let claimed: Vec<bool> = chosen.iter().map(|&i| self.requests[i].holds_claim()).collect();
+        for (i, claimed) in chosen.into_iter().zip(claimed) {
             // Spec vram-budget/03: a checkpoint claimant whose state
             // came back from the disk is charged already, its
             // sequence built; this is its first chunk.
             if self.requests[i].resident {
                 admitted.push(i);
                 continue;
+            }
+            // GitHub #445, #789 (ADR 0045): a member whose claim went for
+            // a member ranked above it in this pass waits, with everything
+            // after it: its cut was made for the claim, and it looks again
+            // when it next comes up.
+            if claimed && !self.requests[i].holds_claim() {
+                break;
             }
             // ADR 0045: entries are taken in rank order. A moved
             // sequence that outranks `i` comes back first, even when
