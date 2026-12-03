@@ -520,8 +520,9 @@ pub struct Config {
     /// none. The 27B, which has no expert cache, refuses it.
     pub pinned_expert_bytes: u64,
     /// Flash-Next's expert cache rebalancing (`--vram-expert-rebalance` and
-    /// its `-rounds`, `-extent-bytes`, `-ratio`, `-min-gain`): its class pools
-    /// follow the decode traffic. `None` keeps the split made at load.
+    /// its `-rounds`, `-ratio`, `-min-gain`; its extents
+    /// `--vram-expert-extent-bytes`): its class pools follow the decode
+    /// traffic. `None` keeps the split made at load.
     pub expert_rebalance: Option<ignis_core::residency::ExpertRebalance>,
     /// Flash-Next lends its staging ring to the expert cache between
     /// prefills (`--vram-expert-lend` and its `-after-rounds`; its extents

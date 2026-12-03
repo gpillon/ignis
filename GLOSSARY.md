@@ -355,6 +355,7 @@ evicted until the rest fit, the survivors in the extent are copied device to
 device (the **relocation copy**, in the decode stall), and the extent's bytes
 are cut into the recipient's slots. A **pinned expert** never moves.
 `ignis_expert_cache_transfers_total` counts them.
+
 **Expert staging ring**:
 The VRAM plan's `prefill_staging` line on an offloaded Flash-Next load: two
 layers' worth of expert projections that a prefill step's misses and its next

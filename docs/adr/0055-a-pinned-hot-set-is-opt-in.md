@@ -24,8 +24,9 @@ and 5.9% at three: the pin takes K = 4 slots mostly, and there it leaves the gat
 - **Each class keeps for its LRU the slots of the widest decode step the load runs**: the class minimum of its
   decode rows, which under MTP is a verify round's lanes × (drafts + 1), up to the row budget, not the lanes. The
   split gives every class that minimum first, the plan's split and the load's alike, at any pin, 0 included, and
-  rebalancing never takes a class below it, nor a hand-back below its own slots: one rule, so no class is split below it, pinned or not. It is a correctness rule, not a tuning: a class below it
-  cannot hold what one verify round selects and looks ahead.
+  rebalancing never takes a class below it, nor a hand-back below its own slots: one rule, so no class is split
+  below it, pinned or not. It is a correctness rule, not a tuning: a class below it cannot hold what one verify
+  round selects and looks ahead.
 - **A budget the walk cannot reach while keeping those slots is refused at plan time**, before anything loads,
   naming the most it can pin and where the budget was set: the flag, the environment variable, the file key or the
   profile.
@@ -40,8 +41,8 @@ and 5.9% at three: the pin takes K = 4 slots mostly, and there it leaves the gat
   and a lend is refused until the pinned set is admitted.
 - **Device-only loads (ADR 0054) ignore the field**: they keep no expert in RAM already.
 - **The cache's `capacity` series counts the LRU's slots only**, lent ones included, and moves as rebalancing moves
-  the split and as the staging ring is lent and handed back. The
-  pinned slots are in the event a load that asked for a pin logs, not in a series of their own.
+  the split and as the staging ring is lent and handed back. The pinned slots are in the event a load that asked for
+  a pin logs, not in a series of their own.
 
 ## Considered Options
 

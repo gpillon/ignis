@@ -1859,10 +1859,12 @@ pub(crate) fn flash_next_load(
     .map_err(|e| e.to_string())?;
     let indexer_bytes = pool_plan_at(vram.kv_page_count)?.indexer_bytes;
     // GitHub #557, #558 (ADR 0087): the encode runs in the prefill scratch
-    // the text sizes and the expert staging ring this plan placed (none on
-    // the resident branch), both idle while an item encodes, so the item
-    // bound is the largest item those hold, at most the processor's: the
-    // load runs at it, and serves it. It moves no line of the plan.
+    // the text sizes, idle while an item encodes, and the expert staging
+    // ring this plan placed (none on the resident branch), free at an encode
+    // since the expert cache hands it back first when lent (ADR 0107), so
+    // the item bound is the largest item those hold, at most the
+    // processor's: the load runs at it, and serves it. It moves no line of
+    // the plan.
     let item_max_tokens = ignis_core::model_load::plan_flash_next_item_bound(
         &plan,
         &geometry,

@@ -613,7 +613,9 @@ impl ResidencyModel {
             transfers: 0,
             ghost: vec![None; self.resident.entries.len()],
             evict_count: [0; KClass::COUNT],
-            window: std::array::from_fn(|c| slots_per_extent(settings.extent_bytes, self.catalog.slot_bytes(KClass::ALL[c]))),
+            window: std::array::from_fn(|c| {
+                slots_per_extent(settings.extent_bytes, self.catalog.slot_bytes(KClass::ALL[c]))
+            }),
             ghost_hits: [0; KClass::COUNT],
         });
         Ok(())

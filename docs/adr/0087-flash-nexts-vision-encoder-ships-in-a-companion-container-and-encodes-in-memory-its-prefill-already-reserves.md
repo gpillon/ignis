@@ -23,13 +23,12 @@ Flash-Next's hidden width, half the 27B's. Flash-Next takes images with the 27B'
 - **The encoder works in memory the prefill already reserves**: Flash-Next's prefill scratch, idle while an item
   encodes since the encode runs before the chunk's forward, and its expert staging ring, free at an encode because
   the expert cache hands it back first when it was lent (ADR 0107), and the device refuses a ring take while it is
-  lent. A vision load plans the
-  same expert cache as a text-only load at the same settings: the forward's vision inputs ride in memory a text load
-  reserves too, and a vision prefill refuses while the decode graphs' scratch is in use, a verify round while the
-  prefill scratch is. Where the two areas cannot hold an item of the item bound, the bound shrinks to what fits and
-  the VRAM plan says so: vision never takes the expert cache, in the plan. What it costs while serving: an
-  encode, like any prefill, starts with a hand-back: the ring's lent slots go back, so the decode after it misses what a cache that
-  never lent would. The tower and the embedding pool follow ADR 0075's
+  lent. A vision load plans the same expert cache as a text-only load at the same settings: the forward's vision
+  inputs ride in memory a text load reserves too, and a vision prefill refuses while the decode graphs' scratch is in
+  use, a verify round while the prefill scratch is. Where the two areas cannot hold an item of the item bound, the
+  bound shrinks to what fits and the VRAM plan says so: vision never takes the expert cache, in the plan. What it
+  costs while serving: an encode, like any prefill, starts with a hand-back: the ring's lent slots go back, so the
+  decode after it misses what a cache that never lent would. The tower and the embedding pool follow ADR 0075's
   residency, `host` on the RTX 5090's profile, so a vision load with no image in flight costs no VRAM.
 - **Vision stays a load option, off by default**: the vision and media fields apply to both text families, each
   family its own, and the built-in profiles turn vision on for the 27B only. A start or a switch that asks for it
