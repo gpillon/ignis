@@ -1069,7 +1069,7 @@ fn a_scalar_answers_with_what_it_wrote_and_how_sure_it_was() {
         probability,
     };
     let drawn = [draw("3", 1.0), draw(".", 1.0), draw("5", 0.5), draw("}", 1.0)];
-    let Answer::Scalar { value, text, uncertainty, digits } =
+    let Answer::Scalar { value, text, uncertainty, digits, sign } =
         constrained_answer_for(&prepared[0], &drawn, None)
     else {
         panic!("a scalar answers with a scalar");
@@ -1079,7 +1079,32 @@ fn a_scalar_answers_with_what_it_wrote_and_how_sure_it_was() {
     assert_eq!(digits.len(), 2, "the point and the brace are not digits");
     // Half a unit of doubt one place after the point is 0.05, not 0.5.
     assert!((uncertainty - 0.05).abs() < 1e-6, "{uncertainty}");
+    assert_eq!(sign, None, "a positive run draws no sign");
     let _ = plan;
+}
+
+/// A negative's sign is in its trace and in its uncertainty, and a positive
+/// answer carries no `sign` at all (GitHub #670).
+#[test]
+fn a_negative_scalar_carries_its_sign_on_the_wire() {
+    let prepared = prepare_one_wire(&scalar_body("")).expect("a scalar");
+    let ids = |text: &str| encoder(text).expect("encodable")[0];
+    let draw = |text: &str, probability: f32| ignis_core::constrained::Draw {
+        token: ids(text),
+        probability,
+    };
+    // The stand-in tokenizer has no single ` -`, so the sign is `-`.
+    let drawn = [draw("-", 0.5), draw("2", 1.0), draw("}", 1.0)];
+    let answer = constrained_answer_for(&prepared[0], &drawn, None);
+    let json = serde_json::to_value(&answer).expect("serializes");
+    assert_eq!(json["value"], json!(-2.0), "{json}");
+    assert_eq!(json["sign"], json!({"probability": 0.5}), "{json}");
+    // Even odds on a sign that moves the answer by 4.
+    assert_eq!(json["uncertainty"], json!(2.0), "{json}");
+
+    let positive = constrained_answer_for(&prepared[0], &[draw("2", 1.0), draw("}", 1.0)], None);
+    let json = serde_json::to_value(&positive).expect("serializes");
+    assert!(json.get("sign").is_none(), "{json}");
 }
 
 /// The three ways a run ends, and the one that is an error (spec 10).

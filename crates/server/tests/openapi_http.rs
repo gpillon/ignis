@@ -516,6 +516,26 @@ fn the_decision_endpoint_carries_its_question_kinds() {
     assert!(document["components"]["schemas"]["DecideResponse"].is_object());
 }
 
+/// GitHub #670: a scalar's `sign` is part of the contract, optional because a
+/// positive answer has none, and its schema is in the document.
+#[test]
+fn the_decision_endpoint_documents_a_scalars_sign_as_optional() {
+    let document = document();
+    let schemas = &document["components"]["schemas"];
+    let variants = schemas["Answer"]["oneOf"].as_array().expect("Answer is a tagged union");
+    let scalar = variants
+        .iter()
+        .find(|variant| variant.to_string().contains("\"scalar\""))
+        .expect("a scalar variant");
+    let scalar = scalar.get("allOf").and_then(|parts| parts.as_array()).map_or(scalar, |parts| {
+        parts.iter().find(|part| part["properties"]["sign"].is_object()).unwrap_or(scalar)
+    });
+    assert!(scalar["properties"]["sign"].is_object(), "the scalar answer documents `sign`: {scalar}");
+    let required = scalar["required"].as_array().cloned().unwrap_or_default();
+    assert!(!required.contains(&serde_json::json!("sign")), "{scalar}");
+    assert!(schemas["SignDraw"]["properties"]["probability"].is_object(), "{}", schemas["SignDraw"]);
+}
+
 /// GitHub #260, #263 (ADR 0036): a `point`'s and a `box`'s `method`, the
 /// head answer's fields and the head set's `extent` are part of the
 /// contract, readable without the source.

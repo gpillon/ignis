@@ -23,8 +23,10 @@ export type Answer =
   // and `3.0` are the same number and not the same answer. `uncertainty` is
   // in units of the value, and the trace carries the digits alone: the
   // decimal point, the sign and the closing brace were steps of the run but
-  // hold no place, so a trace shorter than `text` is right.
-  | { type: "scalar"; value: number; text: string; uncertainty: number; digits: DigitDraw[] }
+  // hold no place, so a trace shorter than `text` is right. A negative's
+  // `sign` is its own draw beside them (GitHub #670), counted in
+  // `uncertainty`; a positive has none.
+  | { type: "scalar"; value: number; text: string; uncertainty: number; digits: DigitDraw[]; sign?: { probability: number } }
   // A `point` and a `box` say which method answered them (GitHub #260, #263).
   // A `head` answer is read in one pass off the calibrated heads and carries
   // no digit trace, only the `region` it was read from; a `chain` answer

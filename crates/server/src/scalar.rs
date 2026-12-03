@@ -212,18 +212,40 @@ pub struct Reading {
     /// What the model actually wrote, so a caller checking a reading against
     /// its trace has the spelling that produced it.
     pub text: String,
-    /// `sum((1 - p_k) * 10^place)` over the digits, in units of the value.
+    /// `sum((1 - p_k) * 10^place)` over the digits, plus
+    /// `(1 - p_sign) * 2 * |value|` when the run drew a sign, in units of the
+    /// value.
     ///
     /// **It cannot be accumulated as the run is walked**, which is what
     /// [`crate::numbers`] does: with a decimal point, a digit's place is not
     /// known until the point has been seen — the `5` in `3.5` is worth a
     /// tenth and the `5` in `35` is worth one. So the run is collected,
-    /// parsed, and only then weighted. The point, the sign and the
-    /// terminator are steps of the run and contribute nothing: two are
-    /// structure and the third is the end.
+    /// parsed, and only then weighted. The point and the terminator are steps
+    /// of the run and contribute nothing: one is structure and the other the
+    /// end.
+    ///
+    /// The sign holds no place, so it is weighed by what it moves (GitHub
+    /// #670): the other reading is the same digits on the other side of zero,
+    /// `2 * |value|` away, and the term is linear in `1 - p` as each digit's
+    /// is. Only a negative run draws a sign. A positive one opens on its first
+    /// digit, drawn against the sign too, so the minus's mass is already in
+    /// that digit's `1 - p`, at its place.
     pub uncertainty: f64,
     /// The digits, in order, with the model's own confidence in each.
     pub digits: Vec<DigitDraw>,
+    /// The sign a negative run drew, with the model's confidence in it, and
+    /// `None` for a positive run, which draws none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign: Option<SignDraw>,
+}
+
+/// The sign of a negative scalar, as the run drew it (GitHub #670).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct SignDraw {
+    /// The sign's probability within the opening step's set: the minus
+    /// against every digit the number could have opened with instead. The
+    /// step offers one sign token, so this is the whole of the sign's mass.
+    pub probability: f64,
 }
 
 /// Why a run could not be read as a scalar.
@@ -285,6 +307,7 @@ impl std::fmt::Display for ReadError {
 pub fn read(plan: &Plan, drawn: &[Draw]) -> Result<Reading, ReadError> {
     let mut text = String::with_capacity(drawn.len());
     let mut digits = Vec::with_capacity(drawn.len());
+    let mut sign = None;
     let mut terminated = false;
     for draw in drawn {
         if draw.token == plan.terminator {
@@ -297,6 +320,7 @@ pub fn read(plan: &Plan, drawn: &[Draw]) -> Result<Reading, ReadError> {
         }
         if draw.token == plan.sign {
             text.push('-');
+            sign = Some(SignDraw { probability: f64::from(draw.probability) });
             continue;
         }
         let digit = plan
@@ -327,7 +351,8 @@ pub fn read(plan: &Plan, drawn: &[Draw]) -> Result<Reading, ReadError> {
     if !value.is_finite() {
         return Err(ReadError::Malformed(text.clone()));
     }
-    Ok(Reading { value, text: text.clone(), uncertainty: uncertainty(&text, &digits), digits })
+    let signed = sign.map_or(0.0, |sign| (1.0 - sign.probability) * 2.0 * value.abs());
+    Ok(Reading { value, text: text.clone(), uncertainty: uncertainty(&text, &digits) + signed, digits, sign })
 }
 
 /// Whether `text` is a number this endpoint will report.
@@ -443,6 +468,7 @@ mod tests {
         assert_eq!(reading.value, 3.0);
         assert_eq!(reading.text, "3");
         assert_eq!(reading.digits.len(), 1, "the brace is not a digit");
+        assert_eq!(reading.sign, None, "a positive run draws no sign");
     }
 
     #[test]
@@ -483,11 +509,27 @@ mod tests {
         .expect("a number");
         assert_eq!(reading.value, -0.25);
         assert_eq!(reading.text, "-0.25");
-        // The sign is not a digit and carries no place, so only the `2`'s
-        // doubt counts, at a tenth.
-        // A probability is an `f32`, so 0.8 is 0.800000011920929 and a
-        // tenth of its complement is 0.019999998.
-        assert!((reading.uncertainty - 0.02).abs() < 1e-6, "{}", reading.uncertainty);
+        assert_eq!(reading.sign, Some(SignDraw { probability: f64::from(0.9f32) }));
+        // The `2`'s doubt at a tenth, 0.02, and the sign's over the 0.5
+        // between -0.25 and 0.25, 0.1 * 0.5 = 0.05 (GitHub #670).
+        // A probability is an `f32`, so 0.8 is 0.800000011920929 and 0.9 is
+        // 0.899999976158142: the sum is 0.07000001.
+        assert!((reading.uncertainty - 0.07).abs() < 1e-6, "{}", reading.uncertainty);
+    }
+
+    /// GitHub #670's case: −0.75 with every digit sure and the sign a near
+    /// coin. Its uncertainty is the other reading's distance weighed by the
+    /// sign's doubt, not the digits' 0.0001.
+    #[test]
+    fn a_coin_flip_sign_is_not_a_sure_answer() {
+        let plan = plan(6, &per_character).expect("a plan");
+        let mut drawn = vec![draw('-', 0.524)];
+        drawn.extend("0.75}".chars().map(|c| draw(c, 1.0)));
+        let reading = read(&plan, &drawn).expect("a number");
+        assert_eq!(reading.value, -0.75);
+        let expected = (1.0 - f64::from(0.524f32)) * 1.5;
+        assert!((reading.uncertainty - expected).abs() < 1e-9, "{}", reading.uncertainty);
+        assert!(reading.uncertainty > 0.7, "+0.75 is 1.5 away at nearly even odds");
     }
 
     /// A well-formed answer can always close itself, because the schedule

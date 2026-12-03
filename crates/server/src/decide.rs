@@ -1896,12 +1896,15 @@ pub enum Answer {
     /// `uncertainty` is in units of the value, as [`Answer::Number`]'s is,
     /// but it cannot be computed the same way: with a decimal point a
     /// digit's place is not known until the point has been seen, so the run
-    /// is parsed before it is weighted.
+    /// is parsed before it is weighted. A negative's sign counts in it, and
+    /// `sign` is that draw in the trace (GitHub #670), absent on a positive.
     Scalar {
         value: f64,
         text: String,
         uncertainty: f64,
         digits: Vec<crate::numbers::DigitDraw>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sign: Option<crate::scalar::SignDraw>,
     },
     /// A whole number, read digit by digit (GitHub #242).
     ///
@@ -2216,6 +2219,7 @@ pub fn constrained_answer_for(
                 text: reading.text,
                 uncertainty: reading.uncertainty,
                 digits: reading.digits,
+                sign: reading.sign,
             },
             Err(crate::scalar::ReadError::OffAlphabet) => {
                 failed("run_off_alphabet", crate::scalar::ReadError::OffAlphabet.to_string())

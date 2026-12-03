@@ -235,7 +235,7 @@ describe("Answers", () => {
   it("counts a scalar's rounds as what it wrote plus the brace, beside the field a number would have filled", () => {
     const html = render(
       [question("s", "scalar", { ceiling: 6 })],
-      { s: { type: "scalar", value: -0.75, text: "-0.75", uncertainty: 0.0001, digits: [{ digit: 0, probability: 0.99 }, { digit: 7, probability: 0.98 }, { digit: 5, probability: 0.97 }] } },
+      { s: { type: "scalar", value: -0.75, text: "-0.75", uncertainty: 0.0423, digits: [{ digit: 0, probability: 0.99 }, { digit: 7, probability: 0.98 }, { digit: 5, probability: 0.97 }], sign: { probability: 0.98 } } },
       undefined,
       6,
     );
@@ -247,6 +247,23 @@ describe("Answers", () => {
     // a gap.
     expect((html.match(/digit-land/g) ?? [])).toHaveLength(3);
     expect(html).toContain("a trace shorter than the spelling is right");
+  });
+
+  it("shows a negative scalar's sign beside its trace, and no sign on a positive (GitHub #670)", () => {
+    const digits = [{ digit: 7, probability: 1 }];
+    const negative = render(
+      [question("s", "scalar")],
+      { s: { type: "scalar", value: -7, text: "-7", uncertainty: 6.67, digits, sign: { probability: 0.52 } } },
+      undefined,
+      3,
+    );
+    expect(negative).toContain("sign drawn at");
+    expect(negative).toContain(">0.52</span>");
+    // A near-coin sign is not a sure answer: the panel prints the spread the
+    // server counted it into.
+    expect(negative).toContain("± 6.7");
+    const positive = render([question("s", "scalar")], { s: { type: "scalar", value: 7, text: "7", uncertainty: 0, digits } }, undefined, 2);
+    expect(positive).not.toContain("sign drawn at");
   });
 
   it("reads a scalar with no ceiling against the widest field the endpoint serves", () => {

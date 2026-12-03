@@ -100,7 +100,7 @@ Answers come back in the request's order:
 - a **yes/no** shows the winning word, its confidence and `p(yes)`;
 - a **choice** shows the winner and a bar per option with its probability;
 - a **score** shows the value on a bar chart over its levels;
-- a **number** or **scalar** shows the value with its spread and a **digit trace**: the probability of each digit the model wrote;
+- a **number** or **scalar** shows the value with its spread and a **digit trace**: the probability of each digit the model wrote; from 0.11.3 a negative **scalar** also shows how sure the model was of its sign;
 - a **point** or **box** is drawn on the picture with its uncertainty, beside a table in pixels;
 - a **locate** shows the line it picked, the lines around it, how the candidates ranked, and a strip of the whole text with the pick marked.
 

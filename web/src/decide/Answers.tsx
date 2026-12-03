@@ -260,6 +260,11 @@ function ScalarBody({ question, answer }: { question: Question; answer: Extract<
         <span title="The characters it wrote, plus the brace that closed the object. A number spends its whole field whatever the answer is.">
           <span className="text-ink">{rounds}</span> round{rounds === 1 ? "" : "s"}, under a ceiling of {ceiling} digits
         </span>
+        {answer.sign && (
+          <span title="How sure the model was of the minus, against every digit the number could have opened with instead.">
+            sign drawn at <span className="text-ink">{answer.sign.probability.toFixed(2)}</span>
+          </span>
+        )}
       </p>
       <div className="mt-3">
         <DigitTrace digits={answer.digits} />
@@ -267,7 +272,8 @@ function ScalarBody({ question, answer }: { question: Question; answer: Extract<
       <p className="mt-2 text-[12px] leading-snug text-ash">
         One column per digit, and how sure it was of it. The decimal point, the sign and the closing brace were steps of the run
         too, but they hold no place — a trace shorter than the spelling is right. The uncertainty is in units of the value, each
-        digit weighted by the place the point put it, and it is the model's own reckoning — not a bound.
+        digit weighted by the place the point put it and a negative's sign by the distance to the same number on the other side
+        of zero, and it is the model's own reckoning — not a bound.
       </p>
     </div>
   );
