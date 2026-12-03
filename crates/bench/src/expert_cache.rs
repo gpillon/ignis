@@ -18,6 +18,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+use crate::small_card::LEVER_KEYS;
+
 /// The config section the levers and the lanes are patched and read in.
 pub const FAMILY: &str = "qwen38flashnext";
 /// The model every load serves.
@@ -201,17 +203,6 @@ pub fn plan(load: Load, passes: usize, off_only: bool, lend_after: &[u32]) -> Ve
 /// The record's schema tag: bumped when a field changes meaning.
 pub const SCHEMA: &str = "ignis-expert-cache/1";
 
-/// The seven lever fields, as `GET /v1/config` names them.
-pub const LEVER_KEYS: [&str; 7] = [
-    "vram.expert_rebalance",
-    "vram.expert_rebalance_rounds",
-    "vram.expert_extent_bytes",
-    "vram.expert_rebalance_ratio",
-    "vram.expert_rebalance_min_gain",
-    "vram.expert_lend",
-    "vram.expert_lend_after_rounds",
-];
-
 /// #781's thresholds, each a flag of the command.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Thresholds {
@@ -273,15 +264,25 @@ pub struct G3Figures {
     pub itl_p99_ms: Option<f64>,
 }
 
+/// How a visit's arm came into force.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SwitchedBy {
+    /// A `PATCH` answered 202 and the reloaded model served.
+    Reload,
+    /// The launch's own load: the first visit of a launch whose patch
+    /// changed nothing a reload would.
+    Launch,
+}
+
 /// One visit as run: its arm switched and read back, its cells' figures.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Visit {
     pub pass: usize,
     pub leg: Leg,
     pub arm: Arm,
-    /// How the arm came into force: `reload` (a `PATCH` answered 202 and the
-    /// reloaded model served) or `launch` (the launch's own load).
-    pub switched_by: String,
+    /// How the arm came into force; null when the switch failed.
+    pub switched_by: Option<SwitchedBy>,
     /// The lever fields as `GET /v1/config` showed them after the switch,
     /// the loaded family's section first; empty on a build without them.
     pub levers: std::collections::BTreeMap<String, Value>,
@@ -966,14 +967,14 @@ fn not_the_arm(arm: Arm, levers: &std::collections::BTreeMap<String, Value>) -> 
 /// model serves, `launch` for the first visit of a launch whose patch
 /// changed nothing a reload would. Any other answer leaves the caches the
 /// previous visit filled: an error.
-fn switch(api: &crate::client::HttpEndpoint, body: Option<&Value>, first: bool, timeout: std::time::Duration) -> Result<String, String> {
+fn switch(api: &crate::client::HttpEndpoint, body: Option<&Value>, first: bool, timeout: std::time::Duration) -> Result<SwitchedBy, String> {
     let status = match body {
         None => 200,
         Some(body) => api.patch_json("/v1/config", body).map_err(|e| format!("PATCH /v1/config {body}: {e}"))?.0,
     };
     if status != 202 {
         return if first {
-            Ok("launch".to_string())
+            Ok(SwitchedBy::Launch)
         } else {
             Err(format!("PATCH /v1/config answered {status}, not a reload: the cells would meet the previous visit's caches"))
         };
@@ -983,7 +984,7 @@ fn switch(api: &crate::client::HttpEndpoint, body: Option<&Value>, first: bool, 
         if let Ok(models) = api.get_json("/v1/models") {
             if models["status"] == "serving" {
                 return match models.pointer("/last_switch/outcome").and_then(Value::as_str) {
-                    Some("switched") => Ok("reload".to_string()),
+                    Some("switched") => Ok(SwitchedBy::Reload),
                     Some(outcome) => Err(format!(
                         "the reload ended {outcome}: {}",
                         models.pointer("/last_switch/reason").and_then(Value::as_str).unwrap_or("no reason given")
@@ -1028,7 +1029,7 @@ impl Visiting<'_> {
             pass: step.pass,
             leg: step.leg,
             arm: step.arm,
-            switched_by: String::new(),
+            switched_by: None,
             levers: Default::default(),
             decode_lanes: None,
             plan: None,
@@ -1045,7 +1046,7 @@ impl Visiting<'_> {
         let body = step.arm.patch(self.levers, lanes);
         say(&format!("pass {} {} {}: switch {}", step.pass, step.leg.name(), step.arm.label(), body.as_ref().map_or("(nothing to patch)".to_string(), Value::to_string)));
         match switch(self.api, body.as_ref(), first, opts.reload_timeout) {
-            Ok(how) => visit.switched_by = how,
+            Ok(how) => visit.switched_by = Some(how),
             Err(e) => {
                 visit.errors.push(e);
                 return visit;
@@ -1524,7 +1525,7 @@ mod tests {
             pass,
             leg: Leg::SmallCard,
             arm,
-            switched_by: "reload".into(),
+            switched_by: Some(SwitchedBy::Reload),
             levers: Default::default(),
             decode_lanes: Some(1),
             plan: Some(plan_lines(4_000_000_000)),
@@ -1822,16 +1823,14 @@ mod tests {
     #[test]
     fn a_record_round_trips_through_its_json() {
         let run = good_32gb([41.0, 42.0], [124.0, 125.0]);
-        let back: Record = serde_json::from_str(&run.to_json().unwrap()).unwrap();
+        let json = run.to_json().unwrap();
+        let back: Record = serde_json::from_str(&json).unwrap();
         assert_eq!(back, run);
-    }
-
-    #[test]
-    fn every_lever_key_is_one_small_card_keeps() {
-        // small-card's keys are held to GET /v1/config by the server's
-        // bench_contract test, so a renamed lever fails there.
-        for key in LEVER_KEYS {
-            assert!(crate::small_card::CONFIG_KEYS.contains(&key), "{key}");
-        }
+        // How an arm came into force is spelled as the bench guide names it.
+        let value: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["visits"][0]["switched_by"], "reload");
+        let launch = serde_json::to_value(Some(SwitchedBy::Launch)).unwrap();
+        assert_eq!(launch, "launch");
+        assert_eq!(serde_json::to_value(None::<SwitchedBy>).unwrap(), Value::Null, "a switch that failed");
     }
 }

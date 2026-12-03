@@ -5,7 +5,7 @@
 //! here instead of a value silently dropping out of the record a user pastes.
 //! CPU-only.
 
-use ignis_bench::small_card::{CONFIG_KEYS, DEFAULT_METRICS_PORT};
+use ignis_bench::small_card::{config_keys, DEFAULT_METRICS_PORT};
 use ignis_server::config::schema::GROUPS;
 use ignis_server::config::DEFAULT_METRICS_BIND;
 
@@ -15,7 +15,7 @@ const METRICS_KEYS: [&str; 2] = ["server.metrics", "server.metrics_bind"];
 
 #[test]
 fn every_config_key_the_small_card_reads_is_a_field_get_v1_config_shows() {
-    for key in CONFIG_KEYS.iter().chain(&METRICS_KEYS) {
+    for key in config_keys().chain(METRICS_KEYS) {
         let (group, name) = key.split_once('.').unwrap_or_else(|| panic!("`{key}` is not group.field"));
         let field = GROUPS
             .iter()

@@ -21,7 +21,7 @@ use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use common::{MockEngine, MockState, MAX_MODEL_LEN};
-use ignis_bench::expert_cache::{self, Arm, Launched, Launcher, Leg, Load, Options, Record, SmallCardCells, Tools};
+use ignis_bench::expert_cache::{self, Arm, Launched, Launcher, Leg, Load, Options, Record, SmallCardCells, SwitchedBy, Tools};
 use ignis_bench::g3::{G3Config, ItlConfig, ThroughputSpec};
 use serde_json::{json, Map, Value};
 
@@ -344,13 +344,13 @@ fn the_16gb_run_launches_a_load_a_pass_and_switches_each_arm_by_a_reload() {
         "stop".into(),
     ];
     assert_eq!(events, want);
-    let visits: Vec<(usize, String, &str)> = record.visits.iter().map(|v| (v.pass, v.arm.label(), v.switched_by.as_str())).collect();
+    let visits: Vec<(usize, String, Option<SwitchedBy>)> = record.visits.iter().map(|v| (v.pass, v.arm.label(), v.switched_by)).collect();
     assert_eq!(visits, [
-        (1, "off".to_string(), "reload"),
-        (1, "on".into(), "reload"),
+        (1, "off".to_string(), Some(SwitchedBy::Reload)),
+        (1, "on".into(), Some(SwitchedBy::Reload)),
         // the on arm is the load's own: its patch changes nothing
-        (2, "on".into(), "launch"),
-        (2, "off".into(), "reload"),
+        (2, "on".into(), Some(SwitchedBy::Launch)),
+        (2, "off".into(), Some(SwitchedBy::Reload)),
     ]);
     for visit in &record.visits {
         let read = |key: &str| visit.levers.get(key).cloned();
@@ -423,7 +423,7 @@ fn a_switch_answered_without_a_reload_voids_the_visit_it_would_have_measured() {
     let out = out_dir("live");
     let record = run(&fake, &engine, &options(Load::Gb16, 1, false, &out));
 
-    assert_eq!(record.visits[0].switched_by, "launch", "the first visit is the launch's: fresh");
+    assert_eq!(record.visits[0].switched_by, Some(SwitchedBy::Launch), "the first visit is the launch's: fresh");
     assert!(record.visits[0].errors.is_empty(), "{:?}", record.visits[0].errors);
     let second = &record.visits[1];
     assert!(second.errors.iter().any(|e| e.contains("not a reload")), "{:?}", second.errors);
@@ -465,7 +465,7 @@ fn a_build_without_lever_fields_runs_the_off_arm_alone_or_nothing() {
     assert_eq!(record.all_voids(), Vec::<String>::new());
     assert_eq!(fake.events(), ["launch 1", "stop", "launch 2", "stop"], "nothing to patch");
     assert_eq!(record.visits.len(), 2);
-    assert!(record.visits.iter().all(|v| v.arm == Arm::OFF && v.levers.is_empty() && v.switched_by == "launch"));
+    assert!(record.visits.iter().all(|v| v.arm == Arm::OFF && v.levers.is_empty() && v.switched_by == Some(SwitchedBy::Launch)));
     assert_eq!(record.captures.len(), 1);
     assert!(record.off_only);
 }

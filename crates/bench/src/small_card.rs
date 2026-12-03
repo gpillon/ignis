@@ -525,7 +525,8 @@ pub fn speculative_delta(before: Option<Speculative>, after: Speculative) -> Spe
 
 // ── the load's shape ──────────────────────────────────────────────────────
 
-/// The config fields the record keeps, as `group.field`. A whitelist: the
+/// The config fields the record keeps, as `group.field`, beside the expert
+/// cache's levers ([`LEVER_KEYS`]; both: [`config_keys`]). A whitelist: the
 /// config document also holds paths, the bind address and the key's presence.
 /// The server crate's `bench_contract` test holds every key to a field
 /// `GET /v1/config` shows, so a rename fails there instead of the key
@@ -550,13 +551,6 @@ pub const CONFIG_KEYS: &[&str] = &[
     "vram.adapt_spare_tokens",
     "vram.allow_oversubscription",
     "vram.allow_expert_cache_below_floor",
-    "vram.expert_rebalance",
-    "vram.expert_rebalance_rounds",
-    "vram.expert_extent_bytes",
-    "vram.expert_rebalance_ratio",
-    "vram.expert_rebalance_min_gain",
-    "vram.expert_lend",
-    "vram.expert_lend_after_rounds",
     "reuse.kv_host_pool_bytes",
     "spec.backend",
     "spec.draft_tokens",
@@ -564,6 +558,24 @@ pub const CONFIG_KEYS: &[&str] = &[
     "spec.decode_lanes",
     "spec.draft_head",
 ];
+
+/// The seven fields of Flash-Next's expert cache levers (spec #781), as
+/// `GET /v1/config` names them: kept in the record with [`CONFIG_KEYS`], and
+/// the fields `ignis-bench expert-cache` switches and reads back.
+pub const LEVER_KEYS: [&str; 7] = [
+    "vram.expert_rebalance",
+    "vram.expert_rebalance_rounds",
+    "vram.expert_extent_bytes",
+    "vram.expert_rebalance_ratio",
+    "vram.expert_rebalance_min_gain",
+    "vram.expert_lend",
+    "vram.expert_lend_after_rounds",
+];
+
+/// Every config field the record keeps: [`CONFIG_KEYS`], then [`LEVER_KEYS`].
+pub fn config_keys() -> impl Iterator<Item = &'static str> {
+    CONFIG_KEYS.iter().chain(&LEVER_KEYS).copied()
+}
 
 /// The config section the loaded model's family values live in, as
 /// `GET /v1/models/catalog` names it on the loaded row (`qwen38`,
@@ -607,7 +619,7 @@ pub struct ConfigEntry {
 pub fn config_view(config: &Value, origins: Option<&Value>, scope: &str) -> BTreeMap<String, ConfigEntry> {
     let rows: &[Value] = origins.and_then(|o| o.get("data")).and_then(Value::as_array).map_or(&[], Vec::as_slice);
     let mut out = BTreeMap::new();
-    for &key in CONFIG_KEYS {
+    for key in config_keys() {
         let Some((group, field)) = key.split_once('.') else { continue };
         let Some(section) = config.get(group) else { continue };
         let scoped = section.get(scope).and_then(|s| s.get(field));
@@ -1501,6 +1513,19 @@ ignis_expert_cache_hand_back_relocated_bytes_total 1000
         assert_eq!(view["spec.decode_lanes"].spelling, None);
         // and the section is the family's, not the id's
         assert_eq!(config_view(&config_doc(), None, "qwen38flashnext")["model.max_context"].value, json!(589824));
+    }
+
+    #[test]
+    fn the_config_view_keeps_every_expert_cache_lever() {
+        let mut doc = config_doc();
+        let levers: serde_json::Map<String, Value> =
+            LEVER_KEYS.iter().enumerate().map(|(i, key)| (key["vram.".len()..].to_string(), json!(i))).collect();
+        doc["vram"]["qwen38flashnext"] = Value::Object(levers);
+        let view = config_view(&doc, None, "qwen38flashnext");
+        for (i, key) in LEVER_KEYS.iter().enumerate() {
+            assert_eq!(view.get(*key).map(|e| &e.value), Some(&json!(i)), "{key}");
+        }
+        assert_eq!(view["vram.budget_bytes"].value, json!(17179869184u64), "beside the rest");
     }
 
     #[test]
