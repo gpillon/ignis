@@ -305,6 +305,29 @@ impl Metrics {
         self.value("ignis_kv_page_bytes").map(|v| v as u64)
     }
 
+    /// The sum of a labeled family's samples of one phase.
+    fn phase_sum(&self, name: &str, phase: &str) -> f64 {
+        self.samples
+            .iter()
+            .filter(|s| s.name == name && s.labels.get("phase").is_some_and(|p| p == phase))
+            .map(|s| s.value)
+            .sum()
+    }
+
+    /// Flash-Next's expert cache counters; `None` when the server exports
+    /// none (a 27B load has no expert cache).
+    pub fn expert(&self) -> Option<Expert> {
+        self.samples.iter().any(|s| s.name == "ignis_expert_cache_hits_total").then(|| {
+            let at = |phase: &str| ExpertAt {
+                hits: self.phase_sum("ignis_expert_cache_hits_total", phase),
+                misses: self.phase_sum("ignis_expert_cache_misses_total", phase),
+                bytes_moved: self.phase_sum("ignis_expert_bytes_moved_total", phase),
+                stall_seconds: self.phase_sum("ignis_expert_residency_stall_seconds_total", phase),
+            };
+            Expert { prefill: at("prefill"), decode: at("decode") }
+        })
+    }
+
     /// The speculative counters; `None` while the server has run no verify
     /// round (it exports none until one has ended) or has no speculation.
     pub fn speculative(&self) -> Option<Speculative> {
@@ -314,6 +337,81 @@ impl Metrics {
             accepted: self.value("ignis_speculative_accepted_tokens_total")?,
         })
     }
+}
+
+/// Flash-Next's expert cache counters of one phase at one instant, summed
+/// over the K classes.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ExpertAt {
+    pub hits: f64,
+    pub misses: f64,
+    pub bytes_moved: f64,
+    pub stall_seconds: f64,
+}
+
+/// The expert counters at one instant: the `prefill` phase's and the
+/// `decode` phase's.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Expert {
+    pub prefill: ExpertAt,
+    pub decode: ExpertAt,
+}
+
+/// The phase whose expert counters a cell reads: time to first token is
+/// the prefill's, decode speed the decode's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpertPhase {
+    Prefill,
+    Decode,
+}
+
+impl ExpertPhase {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Prefill => "prefill",
+            Self::Decode => "decode",
+        }
+    }
+}
+
+/// What a cell did to Flash-Next's expert cache, in the phase the cell
+/// measures: the change of the server's counters across it, the warmup
+/// requests of a time-to-first-token cell included.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ExpertDelta {
+    /// `prefill` for a time-to-first-token cell, `decode` for a decode cell.
+    pub phase: &'static str,
+    /// Selected expert projections found in the VRAM cache, over all K classes.
+    pub hits: u64,
+    /// Those copied in from the host pool by their own step.
+    pub misses: u64,
+    /// `hits / (hits + misses)`; `None` when the cell selected none.
+    pub hit_rate: Option<f64>,
+    /// Bytes copied host-to-device, misses and prefetches.
+    pub bytes_moved: u64,
+    /// Seconds the expert kernels waited on their step's demand copies.
+    pub stall_seconds: f64,
+}
+
+/// The change of the expert counters of `phase` across a cell, read from the
+/// metrics listener before and after it; `None` when either read failed or
+/// the server exports no expert cache (a 27B load).
+pub fn expert_between(before: Option<&Metrics>, after: Option<&Metrics>, phase: ExpertPhase) -> Option<ExpertDelta> {
+    let (before, after) = (before?.expert()?, after?.expert()?);
+    let (b, a) = match phase {
+        ExpertPhase::Prefill => (before.prefill, after.prefill),
+        ExpertPhase::Decode => (before.decode, after.decode),
+    };
+    let change = |after: f64, before: f64| (after - before).max(0.0);
+    let (hits, misses) = (change(a.hits, b.hits), change(a.misses, b.misses));
+    Some(ExpertDelta {
+        phase: phase.label(),
+        hits: hits as u64,
+        misses: misses as u64,
+        hit_rate: (hits + misses > 0.0).then(|| hits / (hits + misses)),
+        bytes_moved: change(a.bytes_moved, b.bytes_moved) as u64,
+        stall_seconds: change(a.stall_seconds, b.stall_seconds),
+    })
 }
 
 /// What a decode set, or the three of them, did to the speculative counters.
@@ -361,6 +459,7 @@ pub fn speculative_delta(before: Option<Speculative>, after: Speculative) -> Spe
 pub const CONFIG_KEYS: &[&str] = &[
     "model.max_context",
     "model.prefill_chunk",
+    "model.prefill_chunk_solo",
     "model.kv_format",
     "model.prefill_attention",
     "model.prefill_linear",
@@ -376,6 +475,7 @@ pub const CONFIG_KEYS: &[&str] = &[
     "vram.pinned_expert_bytes",
     "vram.adapt_spare_tokens",
     "vram.allow_oversubscription",
+    "vram.allow_expert_cache_below_floor",
     "reuse.kv_host_pool_bytes",
     "spec.backend",
     "spec.draft_tokens",
@@ -549,6 +649,9 @@ pub struct DecodeSet {
     /// metrics listener before and after it; `None` when either read failed
     /// or found no counters.
     pub speculative: Option<SpeculativeDelta>,
+    /// Flash-Next's expert cache across this set, its `decode` phase; `None`
+    /// on a load with no expert cache or when a read failed.
+    pub expert: Option<ExpertDelta>,
 }
 
 pub fn summarize_decode(max_tokens: u32, samples: Vec<DecodeSample>, errors: Vec<String>) -> DecodeSet {
@@ -563,6 +666,7 @@ pub fn summarize_decode(max_tokens: u32, samples: Vec<DecodeSample>, errors: Vec
         samples,
         errors,
         speculative: None,
+        expert: None,
     }
 }
 
@@ -690,12 +794,16 @@ pub struct TtftCell {
     pub void_samples: usize,
     /// Why the cell has no median: not measurable here, or failed.
     pub error: Option<String>,
+    /// Flash-Next's expert cache across the cell, its `prefill` phase, the
+    /// warmup request included; `None` on a load with no expert cache, a
+    /// cell not measured, or a read that failed.
+    pub expert: Option<ExpertDelta>,
 }
 
 impl TtftCell {
     /// A cell that was not measured, and why.
     fn unmeasured(prompt_tokens: u32, error: String) -> Self {
-        Self { prompt_tokens, median_ttft_ms: None, samples_ms: Vec::new(), all_cold: false, void_samples: 0, error: Some(error) }
+        Self { prompt_tokens, median_ttft_ms: None, samples_ms: Vec::new(), all_cold: false, void_samples: 0, error: Some(error), expert: None }
     }
 }
 
@@ -760,6 +868,7 @@ fn ttft_cell(cell: &ttft::Cell) -> TtftCell {
         error: cell.error.clone().or_else(|| {
             cell.void_samples().first().map(|s| s.void_reason.clone().unwrap_or_else(|| "a void sample".into()))
         }),
+        expert: None,
     }
 }
 
@@ -856,6 +965,7 @@ fn measure_ttft(
     samples: usize,
     max_model_len: Option<u64>,
     notes: &mut Vec<String>,
+    read_metrics: &mut dyn FnMut() -> Option<Metrics>,
 ) -> Vec<TtftCell> {
     let tokenizer_ok = match template.encode_user_message("hello") {
         Ok(_) => true,
@@ -874,16 +984,33 @@ fn measure_ttft(
         .collect();
     let run: Vec<CellSpec> = plan.iter().filter_map(|cell| cell.as_ref().ok().copied()).collect();
     let mut measured = Vec::new().into_iter();
+    let mut expert_reads = Vec::new().into_iter();
     if !run.is_empty() {
         let lengths: Vec<String> = run.iter().map(|cell| cell.prompt_tokens.to_string()).collect();
         eprintln!("ttft: {} tokens x {samples} samples (+1 warmup) each", lengths.join(", "));
-        measured = ttft::measure_cells(ep, template, &run, ttft::DEFAULT_MAX_TOKENS).into_iter();
+        // The metrics before the first cell and after each: a cell's expert
+        // block is the change across it.
+        let mut reads = Vec::new();
+        measured = ttft::measure_cells(ep, template, &run, ttft::DEFAULT_MAX_TOKENS, &mut || reads.push(read_metrics()))
+            .into_iter();
+        // A run whose prompts were refused measured nothing and read nothing.
+        if reads.len() == run.len() + 1 {
+            expert_reads = reads.into_iter();
+        }
     }
+    let mut previous = expert_reads.next();
     cells
         .iter()
         .zip(plan)
         .map(|(&prompt_tokens, cell)| match cell {
-            Ok(_) => ttft_cell(&measured.next().expect("a run measures every cell it is given")),
+            Ok(_) => {
+                let mut out = ttft_cell(&measured.next().expect("a run measures every cell it is given"));
+                if let Some(now) = expert_reads.next() {
+                    out.expert = expert_between(previous.as_ref().and_then(Option::as_ref), now.as_ref(), ExpertPhase::Prefill);
+                    previous = Some(now);
+                }
+                out
+            }
             Err(why) => TtftCell::unmeasured(prompt_tokens, why),
         })
         .collect()
@@ -974,6 +1101,7 @@ pub fn run(opts: &Options, nvidia_smi: &dyn Fn() -> Result<String, String>) -> R
             let mut set = measure_decode(&ep, prompts, max_tokens, thinking);
             let now = metrics_now(notes);
             set.speculative = speculative_between(last.as_ref(), now.as_ref());
+            set.expert = expert_between(last.as_ref(), now.as_ref(), ExpertPhase::Decode);
             last = now;
             set
         };
@@ -1016,7 +1144,9 @@ pub fn run(opts: &Options, nvidia_smi: &dyn Fn() -> Result<String, String>) -> R
     // TTFT.
     if model_id.is_some() {
         let template = ServerTemplate::new(&base);
-        ttft_cells = measure_ttft(&api, &template, &opts.cells, opts.samples, max_model_len, &mut notes);
+        let mut read_failures = Vec::new();
+        ttft_cells = measure_ttft(&api, &template, &opts.cells, opts.samples, max_model_len, &mut notes, &mut || metrics_now(&mut read_failures));
+        notes.extend(read_failures);
     }
 
     // The plan, read last: a lazily built pool or a switch has landed by now.
@@ -1125,6 +1255,49 @@ ignis_speculative_position_accepted_total{position=\"1\"} 90\n";
         assert_eq!(s[0].labels["c"], "");
         assert_eq!(s[0].value, 3.5);
         assert!(parse_prometheus("# comment\n\nnot a sample line\nname notanumber\n").is_empty());
+    }
+
+    fn expert_text(scale: u64) -> Metrics {
+        let n = |v: u64| v * scale;
+        Metrics::parse(&format!(
+            "ignis_expert_cache_hits_total{{class=\"down_k2\",phase=\"decode\"}} {}
+ignis_expert_cache_hits_total{{class=\"gate_up_k4\",phase=\"decode\"}} {}
+ignis_expert_cache_hits_total{{class=\"down_k2\",phase=\"prefill\"}} {}
+ignis_expert_cache_misses_total{{class=\"down_k2\",phase=\"decode\"}} {}
+ignis_expert_cache_misses_total{{class=\"gate_up_k4\",phase=\"decode\"}} {}
+ignis_expert_cache_misses_total{{class=\"down_k2\",phase=\"prefill\"}} {}
+ignis_expert_bytes_moved_total{{phase=\"decode\"}} {}
+ignis_expert_bytes_moved_total{{phase=\"prefill\"}} {}
+ignis_expert_residency_stall_seconds_total{{phase=\"decode\"}} {}
+ignis_expert_residency_stall_seconds_total{{phase=\"prefill\"}} {}
+",
+            n(30), n(10), n(7), n(5), n(5), n(3), n(1000), n(4000), n(2) as f64 / 4.0, n(3) as f64 / 2.0
+        ))
+    }
+
+    #[test]
+    fn the_expert_block_is_one_phases_change_summed_over_the_k_classes() {
+        let (before, after) = (expert_text(1), expert_text(3));
+        let decode = expert_between(Some(&before), Some(&after), ExpertPhase::Decode).expect("a Flash-Next exposition");
+        // the change is 2 x the base: hits 2 x (30 + 10), misses 2 x (5 + 5)
+        assert_eq!((decode.hits, decode.misses, decode.bytes_moved), (80, 20, 2000));
+        assert_eq!(decode.hit_rate, Some(0.8));
+        assert_eq!(decode.stall_seconds, 1.0);
+        let prefill = expert_between(Some(&before), Some(&after), ExpertPhase::Prefill).unwrap();
+        assert_eq!((prefill.hits, prefill.misses, prefill.bytes_moved), (14, 6, 8000));
+        assert_eq!(prefill.hit_rate, Some(0.7));
+        assert_eq!(prefill.stall_seconds, 3.0);
+    }
+
+    #[test]
+    fn no_expert_counters_is_no_block_and_no_traffic_has_no_hit_rate() {
+        let plain = Metrics::parse(METRICS);
+        assert_eq!(plain.expert(), None, "a 27B load exports no expert cache");
+        assert_eq!(expert_between(Some(&plain), Some(&plain), ExpertPhase::Decode), None);
+        assert_eq!(expert_between(None, Some(&expert_text(1)), ExpertPhase::Decode), None, "a failed read");
+        let same = expert_text(2);
+        let idle = expert_between(Some(&same), Some(&same), ExpertPhase::Decode).unwrap();
+        assert_eq!((idle.hits, idle.misses, idle.hit_rate), (0, 0, None));
     }
 
     #[test]
@@ -1466,7 +1639,7 @@ ignis_speculative_position_accepted_total{position=\"1\"} 90\n";
     fn the_ttft_cells_are_one_run_and_come_back_cold_under_prompt_reuse() {
         let ep = PromptReuse::new(Steady, &ChatTemplate);
         let mut notes = Vec::new();
-        let cells = measure_ttft(&ep, &ChatTemplate, &CELLS, DEFAULT_SAMPLES, CONTEXT, &mut notes);
+        let cells = measure_ttft(&ep, &ChatTemplate, &CELLS, DEFAULT_SAMPLES, CONTEXT, &mut notes, &mut || None);
 
         let measured: Vec<(u32, bool, bool)> =
             cells.iter().map(|cell| (cell.prompt_tokens, cell.all_cold, cell.error.is_some())).collect();
@@ -1477,7 +1650,7 @@ ignis_speculative_position_accepted_total{position=\"1\"} 90\n";
         assert_eq!(ep.admitted()[..DEFAULT_SAMPLES + 1], alone.tokens[..]);
         assert_eq!(notes, Vec::<String>::new());
         // Not a vacuous mock: the cells again are served from what they left.
-        let again = measure_ttft(&ep, &ChatTemplate, &CELLS, DEFAULT_SAMPLES, CONTEXT, &mut notes);
+        let again = measure_ttft(&ep, &ChatTemplate, &CELLS, DEFAULT_SAMPLES, CONTEXT, &mut notes, &mut || None);
         assert!(again.iter().all(|cell| !cell.all_cold), "{again:?}");
     }
 }
