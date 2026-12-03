@@ -344,7 +344,8 @@ fn the_16gb_run_launches_a_load_a_pass_and_switches_each_arm_by_a_reload() {
         "stop".into(),
     ];
     assert_eq!(events, want);
-    let visits: Vec<(usize, String, Option<SwitchedBy>)> = record.visits.iter().map(|v| (v.pass, v.arm.label(), v.switched_by)).collect();
+    let visits: Vec<(usize, String, Option<SwitchedBy>)> =
+        record.visits.iter().map(|v| (v.pass, v.arm.label(), v.switched_by)).collect();
     assert_eq!(visits, [
         (1, "off".to_string(), Some(SwitchedBy::Reload)),
         (1, "on".into(), Some(SwitchedBy::Reload)),
