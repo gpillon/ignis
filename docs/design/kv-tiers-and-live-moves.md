@@ -145,9 +145,9 @@ ran again.
   while the prefill lane's holder prefills, an entry that needs the claim's
   room waits for that prefill either way, and the claimant, once landed, may
   overtake meanwhile; the entry takes its room at the next fresh batch's
-  gate, a claimant live by then moved like any sequence below it.
-  An entry that takes a claim in a pass ends the pass's fresh set at the
-  claimant (`claim_and_admit`), whose cut was made for the shorter span.
+  gate, where a claimant live by then may be moved like any sequence below
+  it. An entry that takes a claim in a pass ends the pass's fresh set at
+  the claimant (`claim_and_admit`), whose cut was made for the shorter span.
 - The count is exact over chains (`PrefixCache::links_let_go`): every link
   that nothing else holds once retained state and the claims all let go, a
   head two claims reach through links of their own included. So a device that

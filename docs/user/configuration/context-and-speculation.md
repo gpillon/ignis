@@ -163,9 +163,9 @@ on the device and resumes where it stopped
   meanwhile and cannot start without that room waits for the long prompt's
   prefill to end either way, since an overtake gives nothing up, and the
   follow-up may overtake before it; then that prompt takes its room as any
-  prompt ranked above does, moving the follow-up down a tier if it has started
-  by then. From 0.11.3 that includes a read the follow-up has not run on yet,
-  which is dropped: it reads the file again on its turn
+  prompt ranked above does, which may move the follow-up down a tier if it has
+  started by then. From 0.11.3 that includes a read the follow-up has not run
+  on yet, which is dropped: it reads the file again on its turn
   ([KV cache](../concepts/kv-cache-and-prompt-reuse.md#where-it-lives-three-tiers)).
   The share counts that overtaking call, not
   the read, which ran beside the long prompt's chunks. If the long prompt

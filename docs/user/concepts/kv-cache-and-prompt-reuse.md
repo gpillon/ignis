@@ -121,8 +121,8 @@ KV-RAM if the state went there or prefilling the part it matched. From 0.11.3
 that includes a prompt checkpoint being read back from KV-disk, or read and not
 yet run on: the read is dropped, the file stays, and the request reads it again
 on its turn (0.11.2 kept the room until the request ran). While a long prompt
-prefills, the request above waits for that prefill either way, and the request
-whose read lands meanwhile may
+prefills, though, the request above waits for that prefill either way, and from
+0.11.3 the request whose read lands meanwhile may
 [overtake](../configuration/context-and-speculation.md#overtakes) the long
 prompt first.
 
