@@ -1131,9 +1131,12 @@ fn expert_rebalancing_is_on_by_default_and_flash_next_s() {
 
 /// Flash-Next lending its staging ring to the expert cache between prefills:
 /// on by default, lending at the first round after a prefill, its extents
-/// the rebalance's; each setting from a flag, the environment or a file;
-/// `off` lends nothing; changed only through a reload; refused on the 27B
-/// when named. The server's own default shape carries the same.
+/// `vram.expert_extent_bytes`; each setting from a flag, the environment or
+/// a file; `off` lends nothing; changed only through a reload. The server's
+/// own default shape carries the same. GitHub #729's rule, as for
+/// rebalancing's five (GitHub #784): the 27B, which has no expert cache,
+/// ignores the two where they are named, at start, on a switch and in a live
+/// patch, neither refusing nor dropping one.
 #[test]
 fn expert_lending_is_on_by_default_and_flash_next_s() {
     use ignis_core::residency::ExpertLend;
@@ -1160,8 +1163,33 @@ fn expert_lending_is_on_by_default_and_flash_next_s() {
     assert!(refused(&["--vram-expert-lend-after-rounds", "2000000"]).contains("--vram-expert-lend-after-rounds"));
     assert!(served_model_for(&off, ModelFamily::FlashNext).is_ok());
     assert!(served_model_for(&default, ModelFamily::Qwen38_27b).is_ok(), "the default is passed over");
-    let err = served_model_for(&off, ModelFamily::Qwen38_27b).expect_err("no expert cache");
-    assert!(err.0.contains("--vram-expert-lend") && err.0.contains("27B"), "{}", err.0);
+    assert!(served_model_for(&off, ModelFamily::Qwen38_27b).is_ok(), "named, it is passed over too");
+
+    let two = ["--vram-expert-lend", "off", "--vram-expert-lend-after-rounds", "16"];
+    let named = config(&two);
+    let the_27b = named.for_family(ModelFamily::Qwen38_27b).unwrap_or_else(|e| panic!("a 27B start refused them: {e}"));
+    assert_eq!(the_27b.expert_lend, Some(defaults), "a 27B start passes them over");
+    let flash_next = named.for_family(ModelFamily::FlashNext).expect("Flash-Next's");
+    assert_eq!(flash_next.expert_lend, None, "Flash-Next takes them: off");
+    let (switched, dropped) = fit_to_family(&flash_next, ModelFamily::Qwen38_27b).expect("a switch to the 27B");
+    assert!(dropped.is_empty(), "a switch drops none of them: {dropped:?}");
+    assert_eq!(switched.expert_lend, Some(defaults));
+    let env = env_map(&[("IGNIS_VRAM_EXPERT_LEND", "off"), ("IGNIS_VRAM_EXPERT_LEND_AFTER_ROUNDS", "8")]);
+    assert!(expect_config(resolve(&[], env).expect("env")).for_family(ModelFamily::Qwen38_27b).is_ok(), "from the environment");
+    let files = MemFiles::with(&[("l.yaml", "vram:
+  expert_lend: false
+  expert_lend_after_rounds: 4
+")]);
+    let from_file = with_files(&["--config", "l.yaml"], no_env, &files).unwrap();
+    assert!(from_file.for_family(ModelFamily::Qwen38_27b).is_ok(), "from a file");
+    let running = default.for_family(ModelFamily::Qwen38_27b).expect("a 27B start");
+    for (name, raw) in [("expert_lend", "false"), ("expert_lend_after_rounds", "8")] {
+        let mut patch = source::Layer::default();
+        let spelling = format!("vram.{name} (patch)");
+        patch.set(schema::field("vram", name).unwrap(), None, source::Candidate { raw: raw.into(), spelling }).unwrap();
+        let patched = running.with_patch(&patch).unwrap_or_else(|e| panic!("a patch of {name} on a running 27B: {e}"));
+        assert_eq!(patched.expert_lend, Some(defaults), "{name}");
+    }
 }
 
 #[test]

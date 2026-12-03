@@ -27,8 +27,8 @@ use std::path::PathBuf;
 
 use ignis_core::residency::{
     DEFAULT_PREFETCH_WIDTH, ExpertCachePlan, ExpertCacheRequest,
-    KBits, KClass, LayerStep, PolicyConfig, PrefetchBudget, Projection, ResidencyModel,
-    default_prefetch_budget, min_slots_per_class, plan_expert_cache,
+    KBits, KClass, LayerStep, Lend, LendSchedule, PolicyConfig, PrefetchBudget, Projection, ResidencyModel,
+    default_prefetch_budget, lend_slots, min_slots_per_class, plan_expert_cache,
     prefill_staging_ring_bytes, residency_table_bytes, warm_start_order,
 };
 
@@ -54,8 +54,8 @@ fn root() -> Option<PathBuf> {
     }
 }
 
-/// The plan at the study's cache: pools split as one LRU would hold them.
-fn cache_plan(study: &Study) -> ExpertCachePlan {
+/// The plan's request at the study's cache.
+fn cache_request(study: &Study) -> ExpertCacheRequest<'_> {
     let catalog = &study.catalog;
     let ring = prefill_staging_ring_bytes(catalog);
     let tables = residency_table_bytes(
@@ -64,7 +64,7 @@ fn cache_plan(study: &Study) -> ExpertCachePlan {
         8192,
         DEFAULT_PREFETCH_WIDTH as u64,
     );
-    plan_expert_cache(&ExpertCacheRequest {
+    ExpertCacheRequest {
         budget_bytes: CACHE_BYTES + ring + tables,
         planned_bytes: 0,
         staging_ring_bytes: ring,
@@ -74,8 +74,12 @@ fn cache_plan(study: &Study) -> ExpertCachePlan {
         catalog,
         traffic: &study.traffic,
         min_slots: min_slots_per_class(3, TOP_K as u32, DEFAULT_PREFETCH_WIDTH as u32),
-    })
-    .expect("plan")
+    }
+}
+
+/// The plan at the study's cache: pools split as one LRU would hold them.
+fn cache_plan(study: &Study) -> ExpertCachePlan {
+    plan_expert_cache(&cache_request(study)).expect("plan")
 }
 
 /// A warm-started model on [`cache_plan`]'s pools.
@@ -421,6 +425,123 @@ fn a_scan_resistant_prefill_keeps_the_decode_hit_rate() {
         "a prefill costs decode {:.1} points",
         (pre.rate() - post.rate()) * 100.0
     );
+}
+
+/// GitHub #784 (spec #781): [`scan_replay`]'s turns with the lookahead,
+/// round by round, the staging ring lent as `lend` if given, as the leaf
+/// lends it: at the first decode round after a prefill
+/// (`LendSchedule::new(0)`), handed back before the prefill. Per run, the
+/// 256 measured rounds before the prefill as one tally and the 256 after it
+/// one tally a round.
+fn lent_scan_replay(study: &Study, every: usize, lend: Option<Lend>) -> Vec<(Tally, Vec<Tally>)> {
+    let width = DEFAULT_PREFETCH_WIDTH;
+    let mut warm = warm_model(study, width, Some(default_prefetch_budget()));
+    if let Some(lend) = lend {
+        warm.set_lend(lend).expect("lend");
+    }
+    let n = study.chunks.len();
+    let mut runs = Vec::new();
+    for (i, a) in study.chunks.iter().enumerate().step_by(every) {
+        if a.tokens < 3 * DECODE_STEPS {
+            continue;
+        }
+        let others = [&study.chunks[(i + 1) % n], &study.chunks[(i + 2) % n]];
+        let tokens: Vec<(&Chunk, usize)> = others
+            .iter()
+            .flat_map(|c| (0..c.tokens.min(2048)).map(move |t| (*c, t)))
+            .collect();
+        let mut model = warm.clone();
+        let mut schedule = LendSchedule::new(0);
+        let rounds = |model: &mut ResidencyModel, schedule: &mut LendSchedule, from: usize, tallies: &mut [Tally]| {
+            for (r, tally) in tallies.iter_mut().enumerate() {
+                if lend.is_some() && schedule.round() {
+                    model.lend();
+                }
+                let at = from + r;
+                decode(model, &[(a, at..at + 1)], width, std::slice::from_mut(tally));
+            }
+        };
+        let mut settle = vec![Tally::default(); DECODE_STEPS];
+        rounds(&mut model, &mut schedule, 0, &mut settle);
+        let mut pre = vec![Tally::default(); DECODE_STEPS];
+        rounds(&mut model, &mut schedule, DECODE_STEPS, &mut pre);
+        if lend.is_some() && schedule.prefill() {
+            model.hand_back();
+        }
+        prefill(&mut model, &tokens, true);
+        let mut post = vec![Tally::default(); DECODE_STEPS];
+        rounds(&mut model, &mut schedule, 2 * DECODE_STEPS, &mut post);
+        let mut before = Tally::default();
+        pre.iter().for_each(|t| before.add(t));
+        runs.push((before, post));
+    }
+    runs
+}
+
+/// The rounds after the prefill until the hit rate over the next 32 rounds
+/// first reaches `pre`'s; `None` if it never does within the run.
+fn climb_back(pre: &Tally, post: &[Tally]) -> Option<usize> {
+    const WINDOW: usize = 32;
+    (0..=post.len() - WINDOW).find(|&r| {
+        let mut window = Tally::default();
+        post[r..r + WINDOW].iter().for_each(|t| window.add(t));
+        window.rate() >= pre.rate()
+    })
+}
+
+/// GitHub #784 (spec #781, the restated acceptance 6): decode, a 4096-token
+/// prefill of other text, decode again, with the expert staging ring lent
+/// between prefills and without. Lending on, the decode hit rate after the
+/// prefill is never below lending off's in any run; lending off, it stays
+/// within 2 points of the one before, as without lending. The rounds the
+/// cache takes to climb back to the hit rate before the prefill are printed,
+/// not gated.
+#[test]
+fn with_lending_the_hit_rate_after_a_prefill_is_never_below_lending_off_s() {
+    let Some(study) = study() else { return };
+    let request = cache_request(study);
+    let lend = lend_slots(&request, request.staging_ring_bytes).expect("lent slots");
+    println!("lent: {:?} ({} bytes)", lend.slots, lend.bytes(&study.catalog));
+    let off = lent_scan_replay(study, 1, None);
+    let on = lent_scan_replay(study, 1, Some(lend));
+    assert_eq!(off.len(), on.len());
+    assert!(!off.is_empty(), "no chunk long enough");
+    let total = |runs: &[(Tally, Vec<Tally>)]| {
+        let (mut pre, mut post) = (Tally::default(), Tally::default());
+        for (p, rounds) in runs {
+            pre.add(p);
+            rounds.iter().for_each(|t| post.add(t));
+        }
+        (pre, post)
+    };
+    for (arm, runs) in [("lending off", &off), ("lending on", &on)] {
+        let (pre, post) = total(runs);
+        let climbs: Vec<Option<usize>> = runs.iter().map(|(p, rounds)| climb_back(p, rounds)).collect();
+        let mut back: Vec<usize> = climbs.iter().flatten().copied().collect();
+        back.sort_unstable();
+        println!(
+            "{arm:11}: pre {:.2}% | post {:.2}% | climb back (rounds, 32-round window): median {:?}, max {:?}, {} of {} runs never within 256",
+            pre.rate() * 100.0,
+            post.rate() * 100.0,
+            back.get(back.len() / 2),
+            back.last(),
+            climbs.iter().filter(|c| c.is_none()).count(),
+            runs.len()
+        );
+    }
+    let (off_pre, off_post) = total(&off);
+    assert!(off_pre.rate() - off_post.rate() <= 0.02, "lending off, a prefill costs decode {:.1} points", (off_pre.rate() - off_post.rate()) * 100.0);
+    for (run, ((_, off_post), (_, on_post))) in off.iter().zip(&on).enumerate() {
+        let (mut off_rate, mut on_rate) = (Tally::default(), Tally::default());
+        off_post.iter().for_each(|t| off_rate.add(t));
+        on_post.iter().for_each(|t| on_rate.add(t));
+        assert!(
+            on_rate.rate() >= off_rate.rate(),
+            "run {run}: after the prefill lending on hits {:.2}%, lending off {:.2}%",
+            on_rate.rate() * 100.0,
+            off_rate.rate() * 100.0
+        );
+    }
 }
 
 /// The check discriminates: without the lookahead to hide misses, plain LRU

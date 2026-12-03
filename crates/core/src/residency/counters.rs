@@ -29,9 +29,12 @@ pub struct ResidencyCounters {
     /// Time the expert kernels waited on their steps' demand copies, by
     /// phase: each copy from its first block's start to its last block's
     /// end (a step with no miss copies nothing and adds nothing), and,
-    /// rebalancing, a decode round's relocation copy timed the same way. The
-    /// wait for a previous step's unfinished prefetch is not in it. The device
-    /// times it; the CPU policy model has no clock and leaves it at zero.
+    /// rebalancing, a decode round's relocation copy timed the same way, and,
+    /// lending, a hand-back's copies out of the lent extents, timed so into
+    /// the prefill stall: the prefill or the encode it precedes waits for
+    /// them. The wait for a previous step's unfinished prefetch is not in it.
+    /// The device times it; the CPU policy model has no clock and leaves it
+    /// at zero.
     pub stall_nanos: [u64; 2],
 }
 
@@ -39,8 +42,11 @@ pub struct ResidencyCounters {
 /// mirrors them into host memory (`struct ignis_residency_mirror`): a page
 /// of its own, page-locked and mapped by the residency it is handed to, which
 /// writes the totals there at the last layer of every step, each demand copy
-/// its phase's stall, and a rebalance that moves an extent, alone, the LRU
-/// slots per class and the extents moved. A reader on any thread reads it
+/// its phase's stall, a rebalance that moves an extent the LRU slots per class
+/// and the extents moved, and a lend and a hand-back the slots in use, the
+/// LRU slots per class and lending's totals (a hand-back's copies the prefill
+/// stall), and nothing else writes the split or lending's totals (ADR 0107).
+/// A reader on any thread reads it
 /// with no CUDA call and no wait; it outlives the residency, which only
 /// stops writing it, so a reader never holds device resources.
 pub struct ResidencyMirror {
@@ -62,8 +68,8 @@ struct MirrorCells {
     transfers: AtomicU64,
     lent_bytes: AtomicU64,
     lends: AtomicU64,
-    reclaims: AtomicU64,
-    reclaim_evicted: AtomicU64,
+    hand_backs: AtomicU64,
+    hand_back_evicted: AtomicU64,
     relocated_bytes: AtomicU64,
 }
 
@@ -74,8 +80,8 @@ struct MirrorCells {
 pub struct LendingCounters {
     pub lent_bytes: u64,
     pub lends: u64,
-    pub reclaims: u64,
-    pub reclaim_evicted: u64,
+    pub hand_backs: u64,
+    pub hand_back_evicted: u64,
     pub relocated_bytes: u64,
 }
 
@@ -157,8 +163,8 @@ impl ResidencyMirror {
         LendingCounters {
             lent_bytes: load(&c.lent_bytes),
             lends: load(&c.lends),
-            reclaims: load(&c.reclaims),
-            reclaim_evicted: load(&c.reclaim_evicted),
+            hand_backs: load(&c.hand_backs),
+            hand_back_evicted: load(&c.hand_back_evicted),
             relocated_bytes: load(&c.relocated_bytes),
         }
     }
@@ -170,8 +176,8 @@ impl ResidencyMirror {
         let store = |cell: &AtomicU64, value: u64| cell.store(value, Ordering::Relaxed);
         store(&c.lent_bytes, lending.lent_bytes);
         store(&c.lends, lending.lends);
-        store(&c.reclaims, lending.reclaims);
-        store(&c.reclaim_evicted, lending.reclaim_evicted);
+        store(&c.hand_backs, lending.hand_backs);
+        store(&c.hand_back_evicted, lending.hand_back_evicted);
         store(&c.relocated_bytes, lending.relocated_bytes);
     }
 
@@ -245,7 +251,7 @@ mod tests {
         assert_eq!(mirror.slots_in_use(), in_use, "the slots in use stay apart");
 
         assert_eq!(mirror.lending(), LendingCounters::default(), "nothing lent yet");
-        let lending = LendingCounters { lent_bytes: 1 << 30, lends: 3, reclaims: 2, reclaim_evicted: 900, relocated_bytes: 7 << 20 };
+        let lending = LendingCounters { lent_bytes: 1 << 30, lends: 3, hand_backs: 2, hand_back_evicted: 900, relocated_bytes: 7 << 20 };
         mirror.store_lending(&lending);
         assert_eq!(mirror.lending(), lending);
         assert_eq!((mirror.slots_capacity(), mirror.transfers()), (capacity, 11), "the rest stays apart");

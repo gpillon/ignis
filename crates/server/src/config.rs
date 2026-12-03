@@ -298,7 +298,8 @@ pub const DEFAULT_EXPERT_LEND: bool = true;
 pub const DEFAULT_EXPERT_LEND_AFTER_ROUNDS: u32 = ignis_core::residency::DEFAULT_LEND_AFTER_ROUNDS;
 
 /// The lending a config that names none of `vram.expert_lend*` asks for:
-/// what `EngineShape::default` carries too, its extents the rebalance's.
+/// what `EngineShape::default` carries too, its extents
+/// `vram.expert_extent_bytes`.
 pub fn default_expert_lend() -> Option<ignis_core::residency::ExpertLend> {
     DEFAULT_EXPERT_LEND.then_some(ignis_core::residency::ExpertLend {
         after_rounds: DEFAULT_EXPERT_LEND_AFTER_ROUNDS,
@@ -1839,16 +1840,18 @@ pub(crate) const DRAFT_FIELDS: [&str; 10] = [
     "shape_period_ratios",
 ];
 
-/// The `vram.` fields of the expert cache's levers (GitHub #783): what only
-/// a Flash-Next load whose experts stream runs, and what the 27B and a load
-/// whose cache holds every expert ignore, neither refused nor dropped
-/// ([`field::FieldMeta::is_expert_cache_lever`]).
-pub(crate) const EXPERT_CACHE_LEVERS: [&str; 5] = [
+/// The `vram.` fields of the expert cache's levers (GitHub #783, #784):
+/// what only a Flash-Next load whose experts stream runs, and what the 27B
+/// and a load whose cache holds every expert ignore, neither refused nor
+/// dropped ([`field::FieldMeta::is_expert_cache_lever`]).
+pub(crate) const EXPERT_CACHE_LEVERS: [&str; 7] = [
     "expert_rebalance",
     "expert_rebalance_rounds",
     "expert_extent_bytes",
     "expert_rebalance_ratio",
     "expert_rebalance_min_gain",
+    "expert_lend",
+    "expert_lend_after_rounds",
 ];
 
 /// GitHub #733: the window an unscoped backend takes where `resolution`,

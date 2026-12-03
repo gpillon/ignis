@@ -876,8 +876,10 @@ loops, set `--model-loop-guard log`; `off` turns the guard off
 ### A Flash-Next request ends with an error naming the staging ring
 
 From 0.11.3. The `ignis.runtime.leaf_error` line names the `expert cache
-hand-back` or `expert cache lend`, or says a prefill step or an image encode
-was refused while the staging ring is lent. Between prefills the ring is lent
+hand-back` or `expert cache lend`, or carries a refusal ending `hand it back
+first (ignis_residency_hand_back)`: `a prefill step of layer N while the
+staging ring is lent would stage over lent slots`, or, for an image encode,
+`the staging ring is lent to the class pools`. Between prefills the ring is lent
 to the expert cache and handed back before every prefill and image encode
 ([the staging ring lent](configuration/vram-and-kv-pool.md#the-staging-ring-lent-to-the-expert-cache));
 when a lend or a hand-back fails on the card, the prefill or the encode that

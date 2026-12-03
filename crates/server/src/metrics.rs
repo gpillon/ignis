@@ -901,8 +901,8 @@ struct FlashNextSeries {
     transfers: AtomicU64,
     lent_bytes: AtomicU64,
     lends: AtomicU64,
-    reclaims: AtomicU64,
-    reclaim_evicted: AtomicU64,
+    hand_backs: AtomicU64,
+    hand_back_evicted: AtomicU64,
     relocated_bytes: AtomicU64,
     ngram_hot_rows: AtomicU64,
     ngram_file_rows: AtomicU64,
@@ -932,8 +932,8 @@ impl FlashNextSeries {
         let l = &reading.lending;
         store(&self.lent_bytes, l.lent_bytes);
         store(&self.lends, l.lends);
-        store(&self.reclaims, l.reclaims);
-        store(&self.reclaim_evicted, l.reclaim_evicted);
+        store(&self.hand_backs, l.hand_backs);
+        store(&self.hand_back_evicted, l.hand_back_evicted);
         store(&self.relocated_bytes, l.relocated_bytes);
         let n = &reading.ngram;
         store(&self.ngram_hot_rows, n.hot_rows);
@@ -961,8 +961,8 @@ impl FlashNextSeries {
             lending: LendingCounters {
                 lent_bytes: load(&self.lent_bytes),
                 lends: load(&self.lends),
-                reclaims: load(&self.reclaims),
-                reclaim_evicted: load(&self.reclaim_evicted),
+                hand_backs: load(&self.hand_backs),
+                hand_back_evicted: load(&self.hand_back_evicted),
                 relocated_bytes: load(&self.relocated_bytes),
             },
             ngram: NgramCounters {
@@ -2220,7 +2220,7 @@ pub fn render_expert_residency(
         out,
         "ignis_expert_residency_stall_seconds_total",
         "counter",
-        "Device time the expert kernels waited on their step's demand copies (the misses) and, while rebalancing, on a decode round's relocation copy (the experts an extent held when it moved), by phase; a step with neither adds nothing.",
+        "Device time the expert kernels waited on their step's demand copies (the misses), while rebalancing on a decode round's relocation copy (the experts an extent held when it moved), and while lending on a hand-back's copy of the experts in the lent staging ring, in the prefill phase, before the prefill or image encode it precedes; by phase. A step with none of them adds nothing.",
     );
     for phase in Phase::ALL {
         let _ = writeln!(
@@ -2272,12 +2272,12 @@ pub fn render_expert_lending(out: &mut String, lending: &LendingCounters) {
         (
             "ignis_expert_cache_hand_backs_total",
             "Times the VRAM expert cache handed the lent staging ring back, before a prefill or an image encode.",
-            lending.reclaims,
+            lending.hand_backs,
         ),
         (
             "ignis_expert_cache_hand_back_evictions_total",
             "Expert projections the hand-backs evicted: each K class's coldest beyond its own slots.",
-            lending.reclaim_evicted,
+            lending.hand_back_evicted,
         ),
         (
             "ignis_expert_cache_hand_back_relocated_bytes_total",
@@ -3551,6 +3551,8 @@ mod tests {
         assert_eq!(value(&text, "ignis_expert_cache_transfers_total", ""), "17");
         let help = text.lines().find(|l| l.starts_with("# HELP ignis_expert_residency_stall_seconds_total ")).expect("help");
         assert!(help.contains("relocation copy"), "{help}");
+        // GitHub #784: and a hand-back's copy out of the lent staging ring, in the prefill phase.
+        assert!(help.contains("hand-back's copy") && help.contains("prefill phase"), "{help}");
         // Nanoseconds as exact seconds.
         let stall = |phase: &str| value(&text, "ignis_expert_residency_stall_seconds_total", &format!("phase=\"{phase}\""));
         assert_eq!(stall("decode"), "0.0015");
@@ -3601,7 +3603,7 @@ mod tests {
         reading.slots_in_use[gate_up_k4] = 33;
         reading.transfers = 5;
         reading.lending =
-            LendingCounters { lent_bytes: 1_574_649_856, lends: 12, reclaims: 11, reclaim_evicted: 20_100, relocated_bytes: 15_000_000_000 };
+            LendingCounters { lent_bytes: 1_574_649_856, lends: 12, hand_backs: 11, hand_back_evicted: 20_100, relocated_bytes: 15_000_000_000 };
         reading.ngram = NgramCounters { rows: 320, hot_rows: 300, file_rows: 20, reads: 7, read_bytes: 28_672 };
         reading
     }

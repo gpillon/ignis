@@ -23,7 +23,9 @@ slows, erratically. The reference engine reserves everything once and forbids a 
 - **The plan is printed, and a plan that does not fit refuses the start.** The reservations are named lines in a
   fixed order (`VramLines` in `crates/core/src/vram.rs`), printed as `ignis.runtime.vram_plan`. Flash-Next's plan
   goes through the same call and adds residency's lines and its expert cache (`ignis.runtime.flash_next_plan`),
-  refused below the cache's floor unless `--vram-allow-expert-cache-below-floor` (ADR 0045). The KV pool follows ADR
+  refused below the cache's floor unless `--vram-allow-expert-cache-below-floor` (ADR 0045). Its `prefill_staging`
+  line serves twice, the same bytes: as the staging ring a prefill and an image encode use, and between prefills as
+  more slots of the expert cache, handed back before each (lending, ADR 0107). The KV pool follows ADR
   0045's policy, the rest of the budget on a resident load and reserved first when experts stream, and a named
   `--vram-kv-pool-bytes` is an override that must fit the plan. The pool's floor, on both models, is one
   `--model-max-context` sequence plus one KV page per retained slot of either kind: a retained checkpoint's partial
@@ -50,8 +52,8 @@ slows, erratically. The reference engine reserves everything once and forbids a 
   those siblings alone.
 - **Every memory series is a gauge in bytes, pages or slots, never a percentage**, bounded and constant in
   cardinality: a ratio hides which of its two terms moved, and both terms are series. The plan's lines are
-  load-time constants; the expert cache's split among its K-class pools is not, and moves inside its line (ADR
-  0107). Slot use and skips are projections of facts the model thread already sends,
+  load-time constants; the expert cache's split among its K-class pools is not, and moves inside its line and the
+  lent staging ring's (ADR 0107). Slot use and skips are projections of facts the model thread already sends,
   and what is occupied of the KV pool, the KV-RAM arena and KV-disk rides the tick the model thread sends after every
   step, read from the scheduler's own host-side accounting, not from the leaf. No series polls the leaf or the driver
   while serving, so ADR 0017's zero-work invariant holds, and whatever widens the tick again owes the same proof

@@ -23,6 +23,15 @@ use crate::scheduler::{
 };
 use crate::types::{ComputeError, FinishReason, RequestId, SpecCounters, TokenId};
 
+/// One call a [`MockCompute`] received ([`MockCompute::call_order`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MockCall {
+    /// A prefill call: the requests of its jobs.
+    Prefill(Vec<RequestId>),
+    /// A decode round: the requests of its lanes.
+    Decode(Vec<RequestId>),
+}
+
 /// Recording handle onto the mock's call history (shared through the
 /// `Arc<dyn Compute>` the scheduler holds, so tests can assert the batch
 /// shape after driving the scheduler).
@@ -52,6 +61,8 @@ struct Inner {
     prefill_batches: Vec<Vec<PrefillJob>>,
     /// Every decode batch the mock received (batch shape for assertions).
     decode_batches: Vec<Vec<DecodeJob>>,
+    /// Every prefill call and decode round, in the order they came.
+    calls: Vec<MockCall>,
     /// Shared prefixes the scheduler told the backend to let go of (P4-10,
     /// GitHub #126), in order: the publishing request of each. The real
     /// adapter drops its leaf handle here, so a test that never sees the
@@ -739,6 +750,13 @@ impl MockCompute {
         self.inner.lock().unwrap().decode_batches.clone()
     }
 
+    /// Every prefill call and decode round the mock received, in the order
+    /// they came (GitHub #784: a leaf hands its lent expert staging ring back
+    /// before each prefill call and lends it before a decode round).
+    pub fn call_order(&self) -> Vec<MockCall> {
+        self.inner.lock().unwrap().calls.clone()
+    }
+
     /// The repairs the mock received (GitHub #586), in order -- refused ones
     /// excluded.
     pub fn repair_calls(&self) -> Vec<RepairJob> {
@@ -936,6 +954,7 @@ impl MockCompute {
         }
         let mut g = self.inner.lock().unwrap();
         g.decode_batches.push(jobs.to_vec());
+        g.calls.push(MockCall::Decode(jobs.iter().map(|job| job.request).collect()));
         // GitHub #590: the lanes whose commit the host cuts -- checked, handed
         // no set, on a mock that commits runs.
         let host_cut: Vec<bool> = jobs
@@ -1226,6 +1245,7 @@ impl Compute for MockCompute {
             });
         }
         g.prefill_batches.push(jobs.to_vec());
+        g.calls.push(MockCall::Prefill(jobs.iter().map(|job| job.request).collect()));
         if let Some(started) = started {
             g.prefill_started.push(started);
         }

@@ -86,7 +86,7 @@
 //! - **Lending** ([`ResidencyModel::set_lend`], the descriptor's `lend`):
 //!   the staging ring is cut, at load, into extents of lent slots per class
 //!   that join no class until `ignis_residency_lend` appends them after their
-//!   class's slots; `ignis_residency_reclaim` evicts each class's oldest past
+//!   class's slots; `ignis_residency_hand_back` evicts each class's oldest past
 //!   its own slots, copies the survivors out of each lent extent into free own
 //!   slots (VRAM to VRAM, an extent at a time) and parks the extents. Both run
 //!   between forwards, eagerly, called by the host (the server's leaf on a
@@ -116,6 +116,6 @@ pub use plan::{
 };
 pub use lend::{lend_slots, ExpertLend, LendSchedule, DEFAULT_LEND_AFTER_ROUNDS};
 pub use policy::{
-    Admission, DEFAULT_PREFETCH_WIDTH, ExpertRebalance, LayerStep, Lend, Phase, PolicyConfig, PrefetchBudget, Rebalance,
-    Reclaim, ResidencyModel, StepError, StepOutcome, Transfer,
+    Admission, DEFAULT_PREFETCH_WIDTH, ExpertRebalance, HandBack, LayerStep, Lend, Phase, PolicyConfig, PrefetchBudget,
+    Rebalance, ResidencyModel, StepError, StepOutcome, Transfer,
 };

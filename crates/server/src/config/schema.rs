@@ -633,14 +633,15 @@ config_group! {
             [Visible, Patchable, ReloadRequired];
         /// Flash-Next lends its prefill staging ring (two layers' worth of
         /// experts, read only by a prefill and an image encode; 1.57 GB on
-        /// the RTX 5090) to the expert cache while no prefill runs, and takes
+        /// the RTX 5090) to the expert cache while no prefill runs, and hands
         /// it back before the next prefill or encode: decode then has that
         /// many bytes more of cache. A hand-back evicts each K-class pool's
         /// coldest experts, which a cache that never borrowed would not hold
         /// either, and copies the rest out of the ring on the card. No output
         /// changes, nor any VRAM line or the KV pool. Lent slots are cut into
         /// extents of `expert_extent_bytes`. `off` keeps the ring for
-        /// prefills alone. A card that holds every expert has no ring.
+        /// prefills alone. A card that holds every expert has no ring and
+        /// ignores it, as the 27B does.
         expert_lend: Bool = super::DEFAULT_EXPERT_LEND, NO_RULE, FLASH_NEXT_ONLY, [Visible, Patchable, ReloadRequired];
         /// The decode rounds with no prefill before the ring is lent; 0 lends
         /// it at the first round after every prefill.

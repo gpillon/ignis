@@ -61,7 +61,7 @@
 //! ```text
 //! lend
 //! capacity <8 values> lent <8 values>
-//! reclaim
+//! hand_back
 //! evictions <n> <keys>
 //! capacity <8 values> lent <8 values>
 //! ```
@@ -348,10 +348,10 @@ fn fixture_text_lending(rebalance: Option<Rebalance>, lend: Option<Lend>) -> Str
     for s in &steps {
         if let (Some(schedule), true) = (schedule.as_mut(), s.first) {
             if s.prefill && schedule.prefill() {
-                let reclaim = model.reclaim();
-                unfloored.reclaim();
-                out.push_str("reclaim\n");
-                list(&mut out, "evictions", &reclaim.evictions.iter().map(|&id| key_of(id)).collect::<Vec<_>>());
+                let hand_back = model.hand_back();
+                unfloored.hand_back();
+                out.push_str("hand_back\n");
+                list(&mut out, "evictions", &hand_back.evictions.iter().map(|&id| key_of(id)).collect::<Vec<_>>());
                 state(&mut out, &model);
                 records += 1;
             } else if !s.prefill && schedule.round() {
@@ -430,8 +430,8 @@ fn fixture_text_lending(rebalance: Option<Rebalance>, lend: Option<Lend>) -> Str
     if lend.is_some() {
         // The device must lend and hand back many times, its hand-backs
         // evicting and relocating, beside a rebalancing that still moves.
-        let (lends, reclaims) = model.lends();
-        assert!(lends > 4 && reclaims > 4, "{lends} lends, {reclaims} hand-backs");
+        let (lends, hand_backs) = model.lends();
+        assert!(lends > 4 && hand_backs > 4, "{lends} lends, {hand_backs} hand-backs");
         assert!(out.lines().any(|l| l.starts_with("evictions ") && !l.starts_with("evictions 0")), "a hand-back evicts");
         assert!(model.transfers() > 5, "{} extents moved", model.transfers());
         return out;

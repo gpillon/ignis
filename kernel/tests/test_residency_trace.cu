@@ -34,8 +34,9 @@
 // extent may add to it with no miss.
 // `lend` replays fixtures/residency/trace_lend_v1.txt instead (version 5): rebalancing, and between
 // rounds the staging ring lent to the class pools (ignis_residency_lend) and handed back before a
-// prefill round (ignis_residency_reclaim). After a lend and a hand-back the LRU slots and the lent
-// slots per class equal the model's, and a hand-back's evictions too; while lent, a live entry may
+// prefill round (ignis_residency_hand_back). After a lend and a hand-back the LRU slots and the lent
+// slots per class equal the model's, and a hand-back's evictions too; its copies out of the ring are
+// timed into the prefill stall, the decode one untouched; while lent, a live entry may
 // lie in the ring as an LRU slot. After every hand-back the ring is overwritten, as an encode would
 // write it, and every live entry must still hold its own record: the survivors were copied out.
 // Same no-SKIP_RETURN_CODE rule as every GPU test here (ADR 0006).
@@ -105,7 +106,7 @@ struct Expect {
 };
 
 // A record of the trace: a layer step, or (version 5) a lend or a hand-back between rounds.
-enum Op : uint32_t { kStep = 0, kLend, kReclaim };
+enum Op : uint32_t { kStep = 0, kLend, kHandBack };
 
 struct Step {
   uint32_t op = kStep;
@@ -218,8 +219,8 @@ Fixture load(const char *path) {
       f.steps.push_back(std::move(s));
       continue;
     }
-    if (f.lending && record == "reclaim") {
-      s.op = kReclaim;
+    if (f.lending && record == "hand_back") {
+      s.op = kHandBack;
       expect_word(in, "evictions");
       uint32_t count = 0;
       in >> count;
@@ -423,11 +424,11 @@ int main(int argc, char **argv) {
     RES_OK(ignis_residency_read_lending(r, &lending));
     uint64_t lent_bytes = 0;
     for (uint32_t c = 0; c < IGNIS_RESIDENCY_CLASSES; ++c) lent_bytes += lending.lent[c] * f.record_bytes[c];
-    check(mirror->lent_bytes == lent_bytes && mirror->lends == lending.lends && mirror->reclaims == lending.reclaims &&
-              mirror->reclaim_evicted == lending.reclaim_evicted && mirror->relocated_bytes == lending.relocated_bytes,
+    check(mirror->lent_bytes == lent_bytes && mirror->lends == lending.lends && mirror->hand_backs == lending.hand_backs &&
+              mirror->hand_back_evicted == lending.hand_back_evicted && mirror->relocated_bytes == lending.relocated_bytes,
           at + ": mirror reads lent bytes " + std::to_string(mirror->lent_bytes) + ", lends " + std::to_string(mirror->lends) +
-              ", hand-backs " + std::to_string(mirror->reclaims) + "; the device " + std::to_string(lent_bytes) + ", " +
-              std::to_string(lending.lends) + ", " + std::to_string(lending.reclaims));
+              ", hand-backs " + std::to_string(mirror->hand_backs) + "; the device " + std::to_string(lent_bytes) + ", " +
+              std::to_string(lending.lends) + ", " + std::to_string(lending.hand_backs));
   };
   check_mirror("the mirror after the warm start");
   ignis_residency_layout layout{};
@@ -455,7 +456,8 @@ int main(int argc, char **argv) {
   uint32_t graph_rounds = 0;
   uint64_t transfers_seen = 0;  // rebalance mode: the extents moved, at the last readout
   bool lent_now = false;        // lend mode: between a lend and the next hand-back
-  uint32_t lends_run = 0, reclaims_run = 0;
+  uint32_t lends_run = 0, hand_backs_run = 0;
+  uint64_t hand_back_stall = 0;  // lend mode: what the hand-backs' copies added to the prefill stall
 
   // The stall: what steps `from`..`to` (one phase) added to stall_nanos, against their misses. A
   // copying step must add something only where %globaltimer ticks finer than its copy (the 5090
@@ -770,9 +772,25 @@ int main(int argc, char **argv) {
         ++lends_run;
         refused_while_lent(at);
       } else {
-        RES_OK(ignis_residency_reclaim(r, stream));
+        // The hand-back's copies out of the ring are timed into the prefill stall alone (and the
+        // mirror's); a hand-back that copies nothing adds nothing.
+        uint64_t before[2], after[2];
+        stall_now(before);
+        ignis_residency_lending was{};
+        RES_OK(ignis_residency_read_lending(r, &was));
+        RES_OK(ignis_residency_hand_back(r, stream));
         lent_now = false;
-        ++reclaims_run;
+        ++hand_backs_run;
+        stall_now(after);
+        ignis_residency_lending now{};
+        RES_OK(ignis_residency_read_lending(r, &now));
+        const uint64_t added = after[IGNIS_RESIDENCY_PREFILL] - before[IGNIS_RESIDENCY_PREFILL];
+        check(after[IGNIS_RESIDENCY_DECODE] == before[IGNIS_RESIDENCY_DECODE], at + ": the decode stall moved");
+        check(now.relocated_bytes > was.relocated_bytes || added == 0,
+              at + ": nothing copied, yet the prefill stall grew by " + std::to_string(added) + " ns");
+        check(mirror->counters.stall_nanos[IGNIS_RESIDENCY_PREFILL] == after[IGNIS_RESIDENCY_PREFILL],
+              at + ": the mirror's prefill stall");
+        hand_back_stall += added;
         ignis_residency_report head{};
         RES_OK(ignis_residency_last_report(r, 0, &head, entries.data(), capacity));
         std::vector<uint32_t> got(entries.begin() + 3 * capacity, entries.begin() + 3 * capacity + head.count[3]);
@@ -890,14 +908,16 @@ int main(int argc, char **argv) {
     ignis_residency_lending lending{};
     RES_OK(ignis_residency_read_lending(r, &lending));
     std::printf("lend: %u lends, %u hand-backs, %llu projections evicted, %llu bytes copied out of the ring\n", lends_run,
-                reclaims_run, static_cast<unsigned long long>(lending.reclaim_evicted),
+                hand_backs_run, static_cast<unsigned long long>(lending.hand_back_evicted),
                 static_cast<unsigned long long>(lending.relocated_bytes));
-    check(lends_run > 4 && reclaims_run > 4, "the lending trace lends and hands back");
-    check(lending.lends == lends_run && lending.reclaims == reclaims_run, "the device counts every lend and hand-back");
-    check(lending.reclaim_evicted > 0 && lending.relocated_bytes > 0, "a hand-back evicts and copies survivors out");
+    check(lends_run > 4 && hand_backs_run > 4, "the lending trace lends and hands back");
+    check(lending.lends == lends_run && lending.hand_backs == hand_backs_run, "the device counts every lend and hand-back");
+    check(lending.hand_back_evicted > 0 && lending.relocated_bytes > 0, "a hand-back evicts and copies survivors out");
+    std::printf("lend: the hand-backs' copies added %.1f us to the prefill stall\n", hand_back_stall / 1e3);
+    check(hand_back_stall > 0, "the hand-backs' copies add to the prefill stall");
   }
-  check(counters.stall_nanos[0] == stall_seen[0] && counters.stall_nanos[1] == stall_seen[1],
-        "counters: the stall is what the steps added");
+  check(counters.stall_nanos[0] == stall_seen[0] && counters.stall_nanos[1] == stall_seen[1] + hand_back_stall,
+        "counters: the stall is what the steps and the hand-backs added");
   check(stall_steps[0] > 0 && stall_steps[1] > 0, "the trace copies misses in both phases");
   check(stall_seen[0] > 0 && stall_seen[1] > 0, "the copies of each phase add up to some stall");
   std::printf("stall: decode %.1f us over %llu copying steps, prefill %.1f us over %llu, smallest %llu ns%s\n",

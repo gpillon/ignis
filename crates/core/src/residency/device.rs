@@ -103,9 +103,9 @@ pub struct DeviceLending {
     /// The LRU slots each class holds lent now (within its capacity).
     pub lent: [u32; KClass::COUNT],
     pub lends: u64,
-    pub reclaims: u64,
+    pub hand_backs: u64,
     /// The projections the hand-backs evicted.
-    pub reclaim_evicted: u64,
+    pub hand_back_evicted: u64,
     /// The bytes the hand-backs copied out of the lent memory, VRAM to VRAM.
     pub relocated_bytes: u64,
 }
@@ -242,7 +242,7 @@ mod ffi {
         pub fn ignis_residency_read_occupancy(r: *mut RawResidency, out: *mut u32) -> i32;
         pub fn ignis_residency_read_capacity(r: *mut RawResidency, out: *mut u32, transfers: *mut u64) -> i32;
         pub fn ignis_residency_lend(r: *mut RawResidency, stream: *mut c_void) -> i32;
-        pub fn ignis_residency_reclaim(r: *mut RawResidency, stream: *mut c_void) -> i32;
+        pub fn ignis_residency_hand_back(r: *mut RawResidency, stream: *mut c_void) -> i32;
         pub fn ignis_residency_read_lending(r: *mut RawResidency, out: *mut DeviceLending) -> i32;
         pub fn ignis_residency_set_mirror(r: *mut RawResidency, host: *mut c_void) -> i32;
         pub fn ignis_residency_last_report(
@@ -583,12 +583,12 @@ impl DeviceResidency {
     }
 
     /// Hand the lent slots back (the policy model's
-    /// [`reclaim`](super::ResidencyModel::reclaim)), on `stream`, as
+    /// [`hand_back`](super::ResidencyModel::hand_back)), on `stream`, as
     /// [`Self::lend`]; returns once it ran, the ring free. Before every
     /// prefill and every encode that may write the ring, which the device
     /// refuses while lent; nothing while nothing is lent.
-    pub fn reclaim(&self, stream: *mut c_void) -> Result<(), String> {
-        check(unsafe { ffi::ignis_residency_reclaim(self.raw.as_ptr(), stream) })
+    pub fn hand_back(&self, stream: *mut c_void) -> Result<(), String> {
+        check(unsafe { ffi::ignis_residency_hand_back(self.raw.as_ptr(), stream) })
     }
 
     /// What lending holds and did; waits for the device.

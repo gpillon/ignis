@@ -1080,17 +1080,17 @@ impl Telemetry {
         }
         let Some(reading) = reading else { return };
         let lending = reading.lending;
-        if (lending.lends, lending.reclaims) != self.logged_lending {
+        if (lending.lends, lending.hand_backs) != self.logged_lending {
             tracing::debug!(
                 name: "ignis.residency.lending",
                 lends = lending.lends,
-                hand_backs = lending.reclaims,
+                hand_backs = lending.hand_backs,
                 lent_bytes = lending.lent_bytes,
-                hand_back_evicted = lending.reclaim_evicted,
+                hand_back_evicted = lending.hand_back_evicted,
                 hand_back_relocated_bytes = lending.relocated_bytes,
                 "the staging ring lent to the expert cache, or handed back"
             );
-            self.logged_lending = (lending.lends, lending.reclaims);
+            self.logged_lending = (lending.lends, lending.hand_backs);
         }
         if reading.transfers == self.logged_transfers {
             return;
@@ -1630,7 +1630,7 @@ mod tests {
         let mirror = Arc::new(ResidencyMirror::new());
         let source = FlashNextCounterSource::new(Arc::clone(&mirror), [8, 0, 0, 4, 0, 0, 0, 0], Arc::new(NgramCounts::default()));
         let lent = LendingCounters { lent_bytes: 4 << 20, lends: 1, ..LendingCounters::default() };
-        let back = LendingCounters { lent_bytes: 0, reclaims: 1, reclaim_evicted: 9, relocated_bytes: 3 << 20, ..lent };
+        let back = LendingCounters { lent_bytes: 0, hand_backs: 1, hand_back_evicted: 9, relocated_bytes: 3 << 20, ..lent };
         let events = capture_events(|| {
             telemetry.with_counter_source(Some(Arc::new(source)));
             telemetry.emit_interval(Occupancy::default());

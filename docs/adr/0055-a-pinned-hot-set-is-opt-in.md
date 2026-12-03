@@ -24,7 +24,7 @@ and 5.9% at three: the pin takes K = 4 slots mostly, and there it leaves the gat
 - **Each class keeps for its LRU the slots of the widest decode step the load runs**: the class minimum of its
   decode rows, which under MTP is a verify round's lanes × (drafts + 1), up to the row budget, not the lanes. The
   split gives every class that minimum first, the plan's split and the load's alike, at any pin, 0 included, and
-  rebalancing never takes a class below it: one rule, so no class is split below it, pinned or not. It is a correctness rule, not a tuning: a class below it
+  rebalancing never takes a class below it, nor a hand-back below its own slots: one rule, so no class is split below it, pinned or not. It is a correctness rule, not a tuning: a class below it
   cannot hold what one verify round selects and looks ahead.
 - **A budget the walk cannot reach while keeping those slots is refused at plan time**, before anything loads,
   naming the most it can pin and where the budget was set: the flag, the environment variable, the file key or the
@@ -35,9 +35,12 @@ and 5.9% at three: the pin takes K = 4 slots mostly, and there it leaves the gat
   CPU policy model pins the same way, and the device equals it step for step, on random traces and on the recorded
   trace replayed with pins.
 - **Nothing that changes the cache's shape while serving may move or evict a pinned projection**: it has no copy
-  to come back from. Rebalancing (ADR 0107) moves LRU slots only, and the pinned slots sit outside them.
+  to come back from. Rebalancing and lending (ADR 0107) move LRU slots only, and the pinned slots sit outside them:
+  a lent slot is an LRU slot, a class's lent slots stop at its projections less its pinned ones and its own slots,
+  and a lend is refused until the pinned set is admitted.
 - **Device-only loads (ADR 0054) ignore the field**: they keep no expert in RAM already.
-- **The cache's `capacity` series counts the LRU's slots only**, and moves as rebalancing moves the split. The
+- **The cache's `capacity` series counts the LRU's slots only**, lent ones included, and moves as rebalancing moves
+  the split and as the staging ring is lent and handed back. The
   pinned slots are in the event a load that asked for a pin logs, not in a series of their own.
 
 ## Considered Options

@@ -42,8 +42,8 @@ use ignis_artifact::{CudaDevice, Device, DeviceBuffer};
 use ignis_core::gpu_profile;
 use ignis_core::residency::device::{self, DeviceReport, DeviceResidency, LendDesc, NO_BUDGET, RebalanceDesc, ResidencyDesc};
 use ignis_core::residency::{
-    ExpertCatalog, KBits, KClass, LayerStep, Lend, LendSchedule, Phase, PolicyConfig, PrefetchBudget, ProjectionId,
-    Projection, Rebalance, ResidencyMirror, ResidencyModel, StepError, StepOutcome, default_prefetch_budget,
+    ExpertCatalog, KBits, KClass, LayerStep, Lend, LendSchedule, LendingCounters, Phase, PolicyConfig, PrefetchBudget,
+    ProjectionId, Projection, Rebalance, ResidencyMirror, ResidencyModel, StepError, StepOutcome, default_prefetch_budget,
     min_slots_per_class, residency_table_bytes,
 };
 
@@ -408,12 +408,16 @@ fn assert_step_equal(report: &DeviceReport, outcome: Result<StepOutcome, StepErr
 }
 
 /// The device's counters against the model's at the end of a replay. The
-/// device times its demand copies; the model has no clock. A phase that
-/// copied a miss in waited for it, one that copied none did not.
+/// device times its demand copies, and a hand-back's copies out of the ring
+/// into the prefill stall; the model has no clock. A phase that copied a miss
+/// in waited for it, the prefill phase for a hand-back that copied survivors
+/// out too, one that copied none did not.
 fn assert_counters_equal(gpu: &DeviceResidency, model: &ResidencyModel, at: &str) {
     let mut counters = gpu.counters().expect("counters");
+    let handed_back = gpu.lending().expect("lending").relocated_bytes > 0;
     for phase in [Phase::Decode, Phase::Prefill] {
-        let copied = KClass::ALL.iter().any(|c| model.counters().misses[c.index()][phase.index()] > 0);
+        let copied = KClass::ALL.iter().any(|c| model.counters().misses[c.index()][phase.index()] > 0)
+            || (phase == Phase::Prefill && handed_back);
         assert_eq!(counters.stall_nanos[phase.index()] > 0, copied, "{at}: {phase:?} stall");
     }
     counters.stall_nanos = [0, 0];
@@ -866,7 +870,7 @@ fn the_random_traces_load_and_replay_on_the_host() {
     let lending = [(false, false, true), (true, false, true), (false, true, true), (true, true, true)];
     for (pin, rebalance, lend) in combos.into_iter().chain(lending) {
         let (mut pinned_hits, mut transfers, mut spare, mut spare_given) = (0, 0, 0, 0);
-        let (mut lends, mut reclaim_evictions, mut capped) = (0, 0, 0);
+        let (mut lends, mut hand_back_evictions, mut capped) = (0, 0, 0);
         for seed in 0..SEEDS {
             let at = format!("seed {seed} (pinned: {pin}, rebalancing: {rebalance}, lending: {lend})");
             let mut rng = Rng(1000 + seed);
@@ -900,7 +904,7 @@ fn the_random_traces_load_and_replay_on_the_host() {
                             lends += 1;
                             capped += usize::from(gained != model.lend_settings().expect("lending").slots);
                         }
-                        Some(LendOp::HandBack(evicted)) => reclaim_evictions += evicted.len(),
+                        Some(LendOp::HandBack(evicted)) => hand_back_evictions += evicted.len(),
                         None => {}
                     }
                 }
@@ -927,7 +931,7 @@ fn the_random_traces_load_and_replay_on_the_host() {
         // A lending replay must lend, hand back with evictions, and meet a
         // class it cannot lend all its slots to, or it says nothing of them.
         if lend {
-            assert!(lends > 10 && reclaim_evictions > 0 && capped > 0, "pinned: {pin}, rebalancing: {rebalance}: {lends} lends, {reclaim_evictions} evicted, {capped} capped");
+            assert!(lends > 10 && hand_back_evictions > 0 && capped > 0, "pinned: {pin}, rebalancing: {rebalance}: {lends} lends, {hand_back_evictions} evicted, {capped} capped");
         }
     }
 }
@@ -945,7 +949,7 @@ enum LendOp {
 /// has run since the last prefill (`schedule` after one round).
 fn lend_or_hand_back(model: &mut ResidencyModel, schedule: &mut LendSchedule, prefill: bool) -> Option<LendOp> {
     if prefill {
-        schedule.prefill().then(|| LendOp::HandBack(model.reclaim().evictions))
+        schedule.prefill().then(|| LendOp::HandBack(model.hand_back().evictions))
     } else {
         schedule.round().then(|| LendOp::Lend(model.lend()))
     }
@@ -996,13 +1000,18 @@ fn replay_random_traces(pin: bool, rebalance: bool, lend: bool) -> Option<usize>
         }
         assert_eq!(gpu.warm_start(&warm).expect("warm start"), model.warm_start(&warm), "seed {seed}");
         assert_eq!(gpu.slots_in_use().expect("occupancy"), model.occupancy(), "seed {seed}: warm occupancy");
-        // The host mirror, its split overwritten with a mark the device never
-        // writes: only a transfer writes the split and the count (ADR 0107).
+        // The host mirror, its split and lending's totals overwritten with
+        // marks the device never writes: only a transfer writes the split and
+        // the count, only a lend and a hand-back the split and lending's
+        // totals (ADR 0107).
         let mirror = Arc::new(ResidencyMirror::new());
         gpu.mirror(Arc::clone(&mirror)).expect("mirror");
         assert_eq!((mirror.slots_capacity(), mirror.transfers()), (model.capacity(), 0), "seed {seed}: the mirror at load");
+        assert_eq!(mirror.lending(), LendingCounters::default(), "seed {seed}: nothing lent at load");
         let mark: [u32; KClass::COUNT] = std::array::from_fn(|c| 0xdead_0000 + c as u32);
         mirror.store_capacity(&mark, 0);
+        let mut lending_mark = LendingCounters { lent_bytes: 0xdead, lends: 0xdead, hand_backs: 0xdead, ..LendingCounters::default() };
+        mirror.store_lending(&lending_mark);
 
         let mut schedule = LendSchedule::new(1);
         let mut round = usize::MAX;
@@ -1021,7 +1030,7 @@ fn replay_random_traces(pin: bool, rebalance: bool, lend: bool) -> Option<usize>
                 }
                 let done = match &op {
                     Some(LendOp::Lend(_)) => gpu.lend(std::ptr::null_mut()),
-                    Some(LendOp::HandBack(_)) => gpu.reclaim(std::ptr::null_mut()),
+                    Some(LendOp::HandBack(_)) => gpu.hand_back(std::ptr::null_mut()),
                     None => Ok(()),
                 };
                 if let Err(e) = done {
@@ -1045,7 +1054,8 @@ fn replay_random_traces(pin: bool, rebalance: bool, lend: bool) -> Option<usize>
                     let lent_bytes: u64 =
                         model.lent_slots().iter().zip(KClass::ALL).map(|(&n, c)| u64::from(n) * catalog.slot_bytes(c)).sum();
                     assert_eq!(lending.lent_bytes, lent_bytes, "{at}: the mirror's lent bytes");
-                    assert_eq!((lending.lends, lending.reclaims), model.lends(), "{at}: the mirror's lends and hand-backs");
+                    assert_eq!((lending.lends, lending.hand_backs), model.lends(), "{at}: the mirror's lends and hand-backs");
+                    lending_mark = lending;
                 }
             }
             round = s.round;
@@ -1096,6 +1106,7 @@ fn replay_random_traces(pin: bool, rebalance: bool, lend: bool) -> Option<usize>
             assert_eq!(moved, model.transfers(), "{at}: extents moved");
             let mirrored = if moved == 0 && !lent_once { (mark, 0) } else { (capacity, moved) };
             assert_eq!((mirror.slots_capacity(), mirror.transfers()), mirrored, "{at}: the mirror's split and transfers");
+            assert_eq!(mirror.lending(), lending_mark, "{at}: a step writes none of lending's totals");
             steps_run += 1;
         }
         assert_counters_equal(&gpu, &model, &format!("seed {seed}"));

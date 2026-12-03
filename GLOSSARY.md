@@ -355,16 +355,33 @@ evicted until the rest fit, the survivors in the extent are copied device to
 device (the **relocation copy**, in the decode stall), and the extent's bytes
 are cut into the recipient's slots. A **pinned expert** never moves.
 `ignis_expert_cache_transfers_total` counts them.
+**Expert staging ring**:
+The VRAM plan's `prefill_staging` line on an offloaded Flash-Next load: two
+layers' worth of expert projections that a prefill step's misses and its next
+layer's lookahead are staged through, and that a **media encode** takes as its
+room between forwards (ADR 0087). It holds nothing once a forward's last layer
+ran. Between prefills it is lent to the **expert cache** (**lending**); a
+prefill step or a ring take while it is lent is refused. A **device-only** load
+has none. _Avoid_: "staging buffer", "prefill cache".
+
 **Lending**:
-The prefill staging ring (residency's plan line that only a prefill and an image
-encode use) held by the **expert cache** as more LRU slots of
-its **K class** pools while no prefill runs (`--vram-expert-lend`), the slots the
-load's split would add for the ring's bytes. The **hand-back**, before a prefill
-chunk or an image encode, evicts each class's oldest projections until the rest
-fit its own slots and copies the survivors out of the ring, device to device; a
-lent slot never moves between classes. The ring's bytes are the same bytes at
+The **expert staging ring** held by the **expert cache** as more LRU slots of
+its **K class** pools while no prefill runs (`--vram-expert-lend`, ADR 0107):
+the slots the load's split would add for the ring's bytes, cut into
+**extents**, lent at a decode round once `--vram-expert-lend-after-rounds`
+rounds passed since the last prefill. A lent slot never moves between classes,
+and a pinned projection never takes one. The ring's bytes are the same bytes at
 both times: no plan line changes. _Avoid_: "growing the cache" (the cache line
 is the same; the ring line is used twice).
+
+**Hand-back**:
+The **expert cache** giving the lent **expert staging ring** back (the end of
+**lending**), before every prefill span (an overtaking prompt's too) and every
+image encode: each K class evicts its oldest projections until the
+rest fit its own slots, and the survivors are copied out of the ring, device to
+device, in the prefill stall. What stays is what a cache that never lent would
+hold; with nothing lent it does nothing. A failed hand-back leaves the ring
+lent, and the next prefill hands back again. _Avoid_: "reclaim".
 
 **Pinned hot set**:
 The calibration-hottest experts an offloaded load keeps in its **expert cache**
@@ -1085,8 +1102,9 @@ _Avoid_: idle chunk, burst chunk.
 The load's one device region for a step's transient buffers, sized at load for
 the larger of what a **solo width** chunk needs and what a **media encode** of
 one **item bound** needs (the VRAM plan's `workspace` line); on Flash-Next for
-the chunk alone, the **item bound** being what it holds with the expert
-staging ring (ADR 0087). The two
+the chunk alone, the **item bound** being what it holds with the **expert
+staging ring** (ADR 0087), which an encode may take because a lent ring is
+**handed back** first and a ring take while it is lent is refused. The two
 never run at once, and nothing in it survives from one step to the next.
 _Avoid_: workspace (a user's files), arena (KV-RAM's).
 
@@ -1549,9 +1567,11 @@ The most **vision tokens** one **media item** may take: the smaller of the
 request's envelope and the artifact's pixel bound (16,384 for the 27B and for
 Flash-Next), so an envelope of 32,768 still bounds each image at 16,384. On
 Flash-Next it is also no larger than the item whose **media encode** its
-**prefill scratch** and its expert staging ring hold, both idle while an item
-encodes (#557, #558, ADR 0087); on a card that holds every expert there is no
-ring, and the scratch alone bounds it. On the RTX 5090 Flash-Next's is the
+**prefill scratch** and its **expert staging ring** hold: the scratch idle
+while an item encodes, the ring free because a lent ring is **handed back**
+before every encode and a ring take while it is lent is refused (#557, #558,
+#784, ADR 0087); on a card that holds every expert there is no ring, and the
+scratch alone bounds it. On the RTX 5090 Flash-Next's is the
 full 16,384: an 8,192-token chunk's scratch holds it alone, a 1,024-token
 chunk's with the ring (#560). An image over it is
 downscaled onto a smaller grid, not refused (#248).

@@ -940,7 +940,7 @@ extern "C" int32_t ignis_media_encode(struct ignis_model *model,
     // land before the encode writes it (its demand copies and expert ops are
     // already behind on this stream: every prefill call synchronizes it).
     // Refused while the ring is lent to the expert cache: the caller hands it
-    // back first (ignis_residency_reclaim).
+    // back first (ignis_residency_hand_back).
     if (takes_ring && ignis_residency_take_ring(model->vision_ring_lender, model->stream) != 0) {
       throw std::runtime_error(std::string("the expert staging ring: ") + ignis_residency_last_error());
     }

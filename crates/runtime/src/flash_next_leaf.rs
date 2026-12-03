@@ -264,7 +264,7 @@ impl FlashNextLeaf {
 
     /// Before a prefill or an image encode: the lent staging ring back to the
     /// residency, so the prefill stages into it and the encode writes it as
-    /// with no lending (`ignis_residency_reclaim`, synchronous, on the model's
+    /// with no lending (`ignis_residency_hand_back`, synchronous, on the model's
     /// stream: after the last round by construction). A failed hand-back
     /// leaves the schedule lent, and the device refuses the prefill step and
     /// the encode's ring take until one has run.
@@ -274,7 +274,7 @@ impl FlashNextLeaf {
         schedule
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .prefill_with(|| self.residency.reclaim(stream))
+            .prefill_with(|| self.residency.hand_back(stream))
             .map_err(|e| leaf_error("expert cache hand-back", e))?;
         Ok(())
     }

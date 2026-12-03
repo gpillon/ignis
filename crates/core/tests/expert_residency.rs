@@ -434,11 +434,13 @@ fn a_prefill_lookahead_stages_the_next_layer_and_its_use_moves_nothing_more() {
     assert_eq!(later.misses, vec![(down(1, 0), Admission::Staging)]);
 }
 
-/// GitHub #558 (ADR 0087): the staging ring holds nothing between forwards,
-/// which is what lets an image encode borrow it. A prefill forward stages
-/// misses and the next layer's prefetches layer by layer, and a layer's
-/// staged projections go once its kernel ran; the last layer looks ahead at
-/// nothing, so after it the ring is empty. A decode step never stages.
+/// GitHub #558 (ADR 0087): the staging ring holds nothing between forwards.
+/// An image encode may take it because a lent ring is handed back first, and
+/// the device refuses a ring take while it is lent (GitHub #784). A prefill
+/// forward stages misses and the next layer's prefetches layer by layer, and
+/// a layer's staged projections go once its kernel ran; the last layer looks
+/// ahead at nothing, so after it the ring is empty. A decode step never
+/// stages.
 #[test]
 fn the_staging_ring_holds_nothing_after_a_forward_and_a_decode_step_never_stages() {
     let mut m = model(tight_downs(0), 16);

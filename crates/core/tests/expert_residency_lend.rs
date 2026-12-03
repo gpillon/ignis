@@ -1,5 +1,5 @@
 //! Lending the prefill staging ring to the expert cache while no prefill
-//! runs, on the CPU policy model (`ResidencyModel::lend`, `reclaim`): the
+//! runs, on the CPU policy model (`ResidencyModel::lend`, `hand_back`): the
 //! lent slots join the class pools during decode, and before a prefill each
 //! class gives them back by evicting its oldest projections.
 //!
@@ -107,7 +107,7 @@ fn a_lend_adds_free_slots_and_a_hand_back_evicts_each_class_s_oldest() {
     let mut model = ResidencyModel::new(two_class_catalog(), no_prefetch(capacity()));
     model.set_lend(lend()).expect("lend");
     assert!(!model.is_lent());
-    assert_eq!(model.reclaim(), Default::default(), "nothing lent, nothing handed back");
+    assert_eq!(model.hand_back(), Default::default(), "nothing lent, nothing handed back");
     let mut routing = Routing(3);
     for _ in 0..200 {
         round(&mut model, &routing.pick(0, 64, 4));
@@ -127,8 +127,8 @@ fn a_lend_adds_free_slots_and_a_hand_back_evicts_each_class_s_oldest() {
         round(&mut model, &routing.pick(0, 64, 4));
     }
     let before = model.clone();
-    let reclaim = model.reclaim();
-    assert_eq!(reclaim.slots, lend().slots);
+    let hand_back = model.hand_back();
+    assert_eq!(hand_back.slots, lend().slots);
     assert_eq!(model.capacity(), capacity());
     assert_eq!(model.lent_slots(), [0; KClass::COUNT]);
     assert_eq!(model.lends(), (1, 1));
@@ -136,7 +136,7 @@ fn a_lend_adds_free_slots_and_a_hand_back_evicts_each_class_s_oldest() {
     let catalog = model.catalog().clone();
     for c in [GU_K2, GU_K4, DN_K2, DN_K4] {
         let gone: Vec<ProjectionId> =
-            reclaim.evictions.iter().copied().filter(|&id| catalog.class_of(id).index() == c).collect();
+            hand_back.evictions.iter().copied().filter(|&id| catalog.class_of(id).index() == c).collect();
         assert_eq!(gone.len() as u32, before.occupancy()[c] - capacity()[c], "class {c}");
         assert_eq!(model.occupancy()[c], capacity()[c]);
         for id in &gone {
@@ -158,7 +158,7 @@ fn a_hand_back_leaves_what_a_cache_that_never_borrowed_holds() {
     let (mut plain_misses, mut lent_misses) = (0, 0);
     for turn in 0..40 {
         // A turn: a hand-back (a prefill would follow), then rounds, lent after the third.
-        lending.reclaim();
+        lending.hand_back();
         assert_eq!(resident(&lending), resident(&plain), "turn {turn}: after the hand-back");
         assert_eq!(lending.capacity(), plain.capacity());
         let mut schedule = LendSchedule::new(3);
@@ -188,7 +188,7 @@ fn a_prefill_step_while_lent_is_refused_and_changes_nothing() {
     let before = format!("{model:?}");
     assert_eq!(model.step(&LayerStep::prefill(0, &[1, 2, 3])), Err(StepError::PrefillWhileLent { layer: 0 }));
     assert_eq!(format!("{model:?}"), before, "nothing changed");
-    model.reclaim();
+    model.hand_back();
     model.step(&LayerStep::prefill(0, &[1, 2, 3])).expect("a prefill once handed back");
 }
 
@@ -207,7 +207,7 @@ fn a_class_is_lent_no_more_slots_than_it_has_projections_to_fill() {
     assert_eq!(gained[GU_K2], 2);
     assert_eq!(gained[DN_K2], 8);
     assert_eq!(model.capacity()[GU_K2], 30);
-    model.reclaim();
+    model.hand_back();
     assert_eq!(model.capacity(), cap);
 }
 
@@ -232,7 +232,7 @@ fn with_rebalancing_a_hand_back_keeps_every_class_s_minimum() {
     for r in 0..6000u32 {
         if r % 97 == 0 {
             if schedule.prefill() {
-                model.reclaim();
+                model.hand_back();
             }
             assert!(bytes(&model) <= start, "round {r}: {} bytes after the hand-back, {start} at load", bytes(&model));
             model.step(&LayerStep::prefill(0, &routing.pick(0, 64, 6))).expect("a prefill once handed back");
@@ -253,6 +253,56 @@ fn with_rebalancing_a_hand_back_keeps_every_class_s_minimum() {
     assert!(model.lends().1 > 10, "{:?}", model.lends());
 }
 
+/// GitHub #784 (spec #781, ADR 0055): a pinned projection is never evicted,
+/// by a step, a transfer or a hand-back, and stays resident through every
+/// lend and hand-back, with lending, with rebalancing and with both on.
+#[test]
+fn pinned_projections_are_never_evicted_with_lending_rebalancing_or_both() {
+    let catalog = two_class_catalog();
+    // Two experts of each K, both their projections: the hottest of the routing.
+    let pinned: Vec<ProjectionId> =
+        [0u16, 1, 32, 33].iter().flat_map(|&e| Projection::ALL.map(|p| ProjectionId::new(0, e, p))).collect();
+    let rebalance = Rebalance { period_rounds: 3, extent_bytes: 4000, ratio_permille: 1000, min_gain_permille: 0, min_slots: 4 };
+    for (lends, rebalances) in [(true, false), (false, true), (true, true)] {
+        let at = format!("lending {lends}, rebalancing {rebalances}");
+        let mut model = ResidencyModel::new(catalog.clone(), no_prefetch(capacity()));
+        assert_eq!(model.pin(&pinned), pinned.len(), "{at}");
+        if rebalances {
+            model.set_rebalance(rebalance).expect("rebalance");
+        }
+        if lends {
+            model.set_lend(lend()).expect("lend");
+        }
+        let never_pinned = |evicted: &[ProjectionId]| evicted.iter().all(|id| !pinned.contains(id));
+        let mut routing = Routing(53);
+        let mut schedule = LendSchedule::new(2);
+        let (mut evicted, mut handed_back) = (0, 0);
+        for r in 0..6000u32 {
+            if r % 89 == 0 {
+                if schedule.prefill() {
+                    let back = model.hand_back();
+                    assert!(never_pinned(&back.evictions), "{at}, round {r}: a hand-back evicted a pinned projection");
+                    handed_back += back.evictions.len();
+                }
+                let out = model.step(&LayerStep::prefill(0, &routing.pick(0, 64, 6))).expect("a prefill once handed back");
+                assert!(never_pinned(&out.evictions), "{at}, round {r}: a prefill evicted a pinned projection");
+            }
+            if schedule.round() {
+                model.lend();
+            }
+            // The pinned experts among the K = 2 ones for a while, then the K = 4 ones.
+            let experts = if (r / 1500) % 2 == 0 { routing.pick(0, 32, 4) } else { routing.pick(32, 32, 4) };
+            let out = round(&mut model, &experts);
+            evicted += out.evictions.len();
+            assert!(never_pinned(&out.evictions), "{at}, round {r}: {out:?}");
+            assert!(pinned.iter().all(|&id| model.is_pinned(id) && model.is_resident(id)), "{at}, round {r}");
+        }
+        assert!(evicted > 0, "{at}: the pools evict");
+        assert_eq!(handed_back > 0, lends, "{at}: the hand-backs evict");
+        assert_eq!(model.transfers() > 0, rebalances, "{at}: extents move");
+    }
+}
+
 /// Lending set but never lent changes no step: the same outcomes, step for
 /// step, as a model without it, rebalancing on.
 #[test]
@@ -265,7 +315,7 @@ fn lending_set_but_never_lent_changes_no_step() {
     for r in 0..3000 {
         let experts = if r < 1500 { routing.pick(0, 32, 4) } else { routing.pick(32, 32, 4) };
         assert_eq!(round(&mut lending, &experts), round(&mut plain, &experts), "round {r}");
-        assert_eq!(lending.reclaim(), Default::default());
+        assert_eq!(lending.hand_back(), Default::default());
     }
 }
 
@@ -553,7 +603,7 @@ fn turns(model: &mut ResidencyModel, study: &Study, lanes: &[Vec<Token>], decode
             if let Some(s) = schedule.as_mut() {
                 if s.prefill() {
                     let lent = model.lent_slots();
-                    let r = model.reclaim();
+                    let r = model.hand_back();
                     tally.hand_backs += 1;
                     tally.hand_back_evicted_bytes += r.evictions.iter().map(|id| catalog.bytes(*id)).sum::<u64>();
                     tally.hand_back_lent_bytes += Lend { slots: lent }.bytes(&catalog);

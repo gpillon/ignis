@@ -127,7 +127,7 @@
 //! - [`ResidencyModel::lend`] gives each class its lent slots, no more than
 //!   it has projections outside the pinned hot set to fill. The new slots are
 //!   free, so the next misses take them before any victim;
-//! - [`ResidencyModel::reclaim`], the **hand-back**, takes them back: each
+//! - [`ResidencyModel::hand_back`], the **hand-back**, takes them back: each
 //!   class's capacity drops by the slots it was lent, and its oldest
 //!   projections by `(stamp, key)` are evicted until the rest fit. The coldest
 //!   go, wherever they sit (the device copies the survivors out of the lent
@@ -327,9 +327,9 @@ impl Lend {
     }
 }
 
-/// What a hand-back ([`ResidencyModel::reclaim`]) did.
+/// What a hand-back ([`ResidencyModel::hand_back`]) did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Reclaim {
+pub struct HandBack {
     /// Per class, the lent slots handed back.
     pub slots: [u32; KClass::COUNT],
     /// The projections evicted so that the rest fit: each class's oldest by
@@ -348,7 +348,7 @@ struct Lending {
     lent: [u32; KClass::COUNT],
     is_lent: bool,
     lends: u64,
-    reclaims: u64,
+    hand_backs: u64,
 }
 
 /// An extent of a class's LRU slots: its bytes and the slots its class cut
@@ -451,7 +451,7 @@ pub enum StepError {
     /// slots: the pool is smaller than one step's selection.
     NoEvictableSlot { class: KClass, layer: u16 },
     /// A prefill step while the pools hold lent memory, which the prefill
-    /// stages into: [`ResidencyModel::reclaim`] comes first.
+    /// stages into: [`ResidencyModel::hand_back`] comes first.
     PrefillWhileLent { layer: u16 },
 }
 
@@ -634,7 +634,7 @@ impl ResidencyModel {
             lent: [0; KClass::COUNT],
             is_lent: false,
             lends: 0,
-            reclaims: 0,
+            hand_backs: 0,
         });
         Ok(())
     }
@@ -645,7 +645,7 @@ impl ResidencyModel {
     }
 
     /// Whether the pools hold lent memory now: between a
-    /// [`ResidencyModel::lend`] and the next [`ResidencyModel::reclaim`].
+    /// [`ResidencyModel::lend`] and the next [`ResidencyModel::hand_back`].
     pub fn is_lent(&self) -> bool {
         self.lending.as_ref().is_some_and(|l| l.is_lent)
     }
@@ -658,7 +658,7 @@ impl ResidencyModel {
 
     /// The lends and the hand-backs so far.
     pub fn lends(&self) -> (u64, u64) {
-        self.lending.as_ref().map_or((0, 0), |l| (l.lends, l.reclaims))
+        self.lending.as_ref().map_or((0, 0), |l| (l.lends, l.hand_backs))
     }
 
     /// Lend: each class gains its lent slots, free, no more than it has
@@ -683,12 +683,12 @@ impl ResidencyModel {
     /// The hand-back (see the module documentation): each class's capacity
     /// drops by the slots it was lent, and its oldest projections by
     /// `(stamp, key)` are evicted until the rest fit. Nothing unless lent.
-    pub fn reclaim(&mut self) -> Reclaim {
-        let Some(l) = self.lending.as_mut() else { return Reclaim::default() };
+    pub fn hand_back(&mut self) -> HandBack {
+        let Some(l) = self.lending.as_mut() else { return HandBack::default() };
         if !l.is_lent {
-            return Reclaim::default();
+            return HandBack::default();
         }
-        let mut out = Reclaim { slots: l.lent, evictions: Vec::new() };
+        let mut out = HandBack { slots: l.lent, evictions: Vec::new() };
         for c in 0..KClass::COUNT {
             self.capacity[c] -= l.lent[c];
             while self.lru[c].len() as u32 > self.capacity[c] {
@@ -700,7 +700,7 @@ impl ResidencyModel {
         }
         l.lent = [0; KClass::COUNT];
         l.is_lent = false;
-        l.reclaims += 1;
+        l.hand_backs += 1;
         out.evictions.sort();
         out
     }
@@ -731,8 +731,11 @@ impl ResidencyModel {
 
     /// The projections the staging ring holds between steps: within a
     /// prefill forward, the next layer's its lookahead staged; none once a
-    /// forward's last layer ran (it looks ahead at nothing), so an image
-    /// encode may borrow the ring between forwards (GitHub #558, ADR 0087).
+    /// forward's last layer ran (it looks ahead at nothing). Between forwards
+    /// the ring may be lent to the LRU ([`ResidencyModel::lend`]); an image
+    /// encode may take it because the lend is handed back first
+    /// ([`ResidencyModel::hand_back`]), the device refusing a ring take while
+    /// it is lent (GitHub #558, #784, ADR 0087).
     pub fn staged_len(&self) -> usize {
         self.staged.len()
     }

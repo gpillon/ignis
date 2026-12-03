@@ -169,10 +169,10 @@ newer than the card is refused `409 model_above_gpu_generation`. See
 `switch`, `spec`, `vision`, `media`, `download`, `ngram`, `kv_disk`). See
 [configuration](../configuration/index.md).
 
-**Hand-back.** From 0.11.0, Flash-Next's expert cache returning the prefill
-staging ring it was lent during decode, before a prefill or an image encode:
-each pool evicts its least recently used experts and copies the rest out of
-the ring. See [the staging ring lent](../configuration/vram-and-kv-pool.md#the-staging-ring-lent-to-the-expert-cache).
+**Hand-back.** From 0.11.3, Flash-Next's expert cache returning the staging
+ring it was lent during decode, before every prefill (an overtaking prompt's
+too) and every image encode: each pool evicts its least recently used experts
+and copies the rest out of the ring. See [the staging ring lent](../configuration/vram-and-kv-pool.md#the-staging-ring-lent-to-the-expert-cache).
 
 **Headroom.** The device memory a derived VRAM budget leaves to the desktop and
 other programs (`--vram-headroom-bytes`, 1,536 MiB by default). See
@@ -222,6 +222,11 @@ protection and eviction order. See
 **Last switch.** How the most recent switch or reload ended, kept on
 `GET /v1/models`. See
 [model switching and idle unload](../concepts/switching-and-idle-unload.md).
+
+**Lending.** From 0.11.3, Flash-Next's staging ring held by the expert cache as
+more slots of its pools while no prefill runs (`--vram-expert-lend`), and
+handed back before the next prefill or image encode. See
+[the staging ring lent](../configuration/vram-and-kv-pool.md#the-staging-ring-lent-to-the-expert-cache).
 
 **Loop guard.** The task that scores a request's reasoning for repetition as it
 streams, and takes a persistent loop back. See
@@ -380,6 +385,12 @@ beside it. "Solo" names the absence of decoding lanes, not of users. See
 **Speculation.** Drafting tokens ahead and verifying them in one pass, so a round
 can yield several tokens. See
 [speculative decoding](../concepts/speculative-decoding.md).
+
+**Staging ring.** The VRAM plan's `prefill_staging` line on Flash-Next when the
+experts stream from RAM: two layers' worth of experts a prefill's misses pass
+through, which an image encode also uses. From 0.11.3 it is lent to the expert
+cache between prefills (lending). See
+[the staging ring lent](../configuration/vram-and-kv-pool.md#the-staging-ring-lent-to-the-expert-cache).
 
 **Switch.** Replacing the loaded model with another, as a full reload, without
 restarting the server. See

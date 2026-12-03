@@ -110,7 +110,7 @@ fn the_leaf_lends_at_a_round_and_hands_back_before_a_prefill_and_an_encode() {
     // The first round lends the ring; the next one finds it lent.
     round(&leaf, &model, &mut first);
     let lent = lending();
-    assert_eq!((lent.lends, lent.reclaims), (1, 0), "{lent:?}");
+    assert_eq!((lent.lends, lent.hand_backs), (1, 0), "{lent:?}");
     assert!(lent.lent_bytes > 0, "{lent:?}");
     round(&leaf, &model, &mut first);
     assert_eq!(lending(), lent, "lent already: the second round lends nothing");
@@ -119,14 +119,14 @@ fn the_leaf_lends_at_a_round_and_hands_back_before_a_prefill_and_an_encode() {
     let mut second = leaf.allocate_sequence(&model, MAX_CONTEXT).expect("a second lane");
     prefill(&leaf, &model, &mut second, 2);
     let back = lending();
-    assert_eq!((back.lends, back.reclaims, back.lent_bytes), (1, 1, 0), "{back:?}");
+    assert_eq!((back.lends, back.hand_backs, back.lent_bytes), (1, 1, 0), "{back:?}");
 
     // Lent again at the next round, and handed back before an image encode.
     round(&leaf, &model, &mut first);
-    assert_eq!((lending().lends, lending().reclaims), (2, 1));
+    assert_eq!((lending().lends, lending().hand_backs), (2, 1));
     let media = leaf.encode_media(&model, &image()).expect("encode the image");
     let encoded = lending();
-    assert_eq!((encoded.lends, encoded.reclaims, encoded.lent_bytes), (2, 2, 0), "{encoded:?}");
+    assert_eq!((encoded.lends, encoded.hand_backs, encoded.lent_bytes), (2, 2, 0), "{encoded:?}");
     println!("lending after two lends and two hand-backs: {encoded:?}");
 
     // The encode left the ring as it found it: the lanes go on, and lend again.

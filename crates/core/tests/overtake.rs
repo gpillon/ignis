@@ -27,7 +27,10 @@ use ignis_core::host::RetainedBlob;
 use ignis_core::scheduler::{DiskBlob, DiskOp};
 use ignis_core::retained_slot::RetainedSkip;
 use ignis_core::vision::{Grid, MediaItem, Multimodal, TokenSpan};
-use ignis_core::{ConcreteScheduler, DecisionRead, FakeDisk, MockCompute, Scheduler, SchedulerConfig};
+use ignis_core::residency::{
+    ExpertCatalog, KBits, KClass, LayerStep, Lend, LendSchedule, PolicyConfig, ResidencyModel, StepError,
+};
+use ignis_core::{ConcreteScheduler, DecisionRead, FakeDisk, MockCall, MockCompute, Scheduler, SchedulerConfig};
 
 const MODEL: &str = "qwen3.8-27b";
 /// The prefill chunk: narrow, so a short prompt still takes several.
@@ -2713,4 +2716,128 @@ fn an_entry_short_only_of_a_resident_slot_takes_a_kv_disk_claim_before_retained_
     assert_eq!(run.checkpoint_restores(), 2, "the claimant read its checkpoint again");
     assert_eq!(reused(&run.events, waiter), vec![(ReuseSource::Disk, 1150)]);
     run.assert_at_rest();
+}
+
+// ---- the expert staging ring lent between prefills (GitHub #784) -----------
+
+/// One layer of 64 experts, 0-31 at K = 2 and 32-63 at K = 4, 12 LRU slots
+/// in each of the four populated classes and 8 more lent to each.
+fn lending_model() -> ResidencyModel {
+    let map = (0..64).map(|e| if e < 32 { (KBits::K2, KBits::K2) } else { (KBits::K4, KBits::K4) }).collect();
+    let catalog = ExpertCatalog::new(1, 64, map, [1000, 1250, 1500, 2000, 500, 625, 750, 1000]).expect("catalog");
+    let mut capacity = [0; KClass::COUNT];
+    let mut lent = [0; KClass::COUNT];
+    for c in [0, 3, 4, 7] {
+        capacity[c] = 12;
+        lent[c] = 8;
+    }
+    let config = PolicyConfig { capacity, prefetch_width: 0, prefill_prefetch_width: 0, prefetch_budget: None };
+    let mut model = ResidencyModel::new(catalog, config);
+    model.set_lend(Lend { slots: lent }).expect("lend");
+    model
+}
+
+/// The experts call `call` selects for `request`: three per lane of a round,
+/// six per job of a prefill call, spread over both K classes.
+fn experts_of(request: RequestId, call: usize, count: u64) -> Vec<u16> {
+    (0..count).map(|i| ((request * 7 + call as u64 * 13 + i * 11) % 64) as u16).collect()
+}
+
+/// The mock's calls replayed through the leaf's lending on the CPU policy
+/// model, as `FlashNextLeaf` makes them: before each decode round
+/// `LendSchedule::round_with` (the lend, at the first round after a prefill),
+/// before each prefill call `prefill_with` (the hand-back), unless the call
+/// is `skipped`. Each call's prefill steps and its round's decode step run on
+/// the model. Returns, per call, whether a hand-back ran before it, or the
+/// step the model refused.
+fn replay_lending(calls: &[MockCall], skipped: Option<usize>) -> Result<Vec<bool>, (usize, StepError)> {
+    let mut model = lending_model();
+    let mut schedule = LendSchedule::new(0);
+    let mut handed_back = Vec::with_capacity(calls.len());
+    for (at, call) in calls.iter().enumerate() {
+        match call {
+            MockCall::Prefill(jobs) => {
+                let handed = if skipped == Some(at) {
+                    false
+                } else {
+                    schedule
+                        .prefill_with(|| {
+                            model.hand_back();
+                            Ok::<(), ()>(())
+                        })
+                        .expect("a hand-back on the CPU")
+                };
+                handed_back.push(handed);
+                for &request in jobs {
+                    model.step(&LayerStep::prefill(0, &experts_of(request, at, 6))).map_err(|e| (at, e))?;
+                }
+            }
+            MockCall::Decode(lanes) => {
+                schedule
+                    .round_with(|| {
+                        model.lend();
+                        Ok::<(), ()>(())
+                    })
+                    .expect("a lend on the CPU");
+                handed_back.push(false);
+                let selected: Vec<u16> = lanes.iter().flat_map(|&request| experts_of(request, at, 3)).collect();
+                model.step(&LayerStep::decode(0, &selected)).map_err(|e| (at, e))?;
+            }
+        }
+    }
+    Ok(handed_back)
+}
+
+/// GitHub #784 (spec #781): Flash-Next lends its expert staging ring to the
+/// expert cache at a decode round and hands it back before every prefill
+/// call. An overtake runs its prefill call between decode rounds, while the
+/// prefill lane's holder is part-way through its prompt, so it must find the
+/// ring handed back like any other. The scheduler's own call order -- a lane
+/// decoding throughout, a holder prefilling chunk by chunk, a short prompt
+/// overtaking it -- replayed through the leaf's lend schedule over the CPU
+/// policy model: the overtaker's call follows a round that lent the ring, a
+/// hand-back runs before it, and its prefill step is taken; with that one
+/// hand-back left out, the model refuses the step (`PrefillWhileLent`), as
+/// the device refuses a prefill step while the ring is lent. The leaf's own
+/// hooks on the card are `crates/runtime/tests/flash_next_lend_gpu.rs`'s
+/// (another lane's prefill span between rounds).
+#[test]
+fn an_overtake_s_prefill_call_finds_the_staging_ring_handed_back() {
+    let (mut sched, compute) = scheduler(0.5);
+    let decoder = sched.submit(input(tokens(3_000, 3), 40), RequestClass::Interactive).unwrap();
+    while sched.request_state(decoder) != Some(RequestState::Running) {
+        sched.advance();
+    }
+    let holder = sched.submit(input(tokens(1_000, 16), 2), RequestClass::Agent).unwrap();
+    while sched.prefill_progress(holder) != Some(4) {
+        sched.advance();
+    }
+    let short = sched.submit(input(tokens(2_000, 3), 3), RequestClass::Interactive).unwrap();
+    advance_until_done(&mut sched, short);
+    advance_until_done(&mut sched, holder);
+
+    let calls = compute.call_order();
+    let carries = |call: &MockCall, request: RequestId| matches!(call, MockCall::Prefill(jobs) if jobs.contains(&request));
+    let overtake = calls.iter().position(|call| carries(call, short)).expect("the short prompt's prefill call");
+    // An overtake: the holder's chunks on both sides of it, a decode round
+    // of the other lane between the holder's last chunk and it.
+    let holder_calls: Vec<usize> = (0..calls.len()).filter(|&i| carries(&calls[i], holder)).collect();
+    assert!(holder_calls.first().is_some_and(|&i| i < overtake) && holder_calls.last().is_some_and(|&i| i > overtake), "{calls:?}");
+    assert_eq!(calls[overtake], MockCall::Prefill(vec![short]), "its members alone: {calls:?}");
+    let last_chunk = *holder_calls.iter().filter(|&&i| i < overtake).max().expect("a chunk before it");
+    assert!(
+        calls[last_chunk + 1..overtake].iter().any(|call| matches!(call, MockCall::Decode(lanes) if lanes.contains(&decoder))),
+        "a decode round between the holder's chunk and the overtake: {calls:?}"
+    );
+
+    let handed_back = replay_lending(&calls, None).unwrap_or_else(|(at, e)| panic!("call {at} refused: {e:?}; {calls:?}"));
+    assert!(handed_back[overtake], "the overtake's call was preceded by a hand-back: {calls:?}");
+    // Every prefill call right after a round finds the ring lent and hands it back.
+    for (at, call) in calls.iter().enumerate().skip(1) {
+        if matches!(call, MockCall::Prefill(_)) && matches!(calls[at - 1], MockCall::Decode(_)) {
+            assert!(handed_back[at], "call {at}: {calls:?}");
+        }
+    }
+    // The negative control: the overtake without its hand-back stages over lent slots.
+    assert_eq!(replay_lending(&calls, Some(overtake)), Err((overtake, StepError::PrefillWhileLent { layer: 0 })));
 }

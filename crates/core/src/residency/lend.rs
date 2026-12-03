@@ -1,6 +1,6 @@
 //! **Lending** the prefill staging ring to the expert cache while no prefill
 //! runs (the policy model's [`ResidencyModel::lend`](super::ResidencyModel::lend)
-//! and [`reclaim`](super::ResidencyModel::reclaim)): what it is cut into at
+//! and [`hand_back`](super::ResidencyModel::hand_back)): what it is cut into at
 //! load ([`lend_slots`]) and when a load lends and hands back
 //! ([`LendSchedule`]).
 //!

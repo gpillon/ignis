@@ -19,9 +19,10 @@
 // Everything the resolve decides lives in device memory, so the host never waits on it.
 // Lending (struct ignis_residency_lend_desc) adds two calls between forwards, eager and synchronous:
 //   lend              one CTA: each lent extent of the ring joins the class it is cut for, free;
-//   reclaim           one CTA evicting each class's oldest past its own slots, then per lent
+//   hand_back         one CTA evicting each class's oldest past its own slots, then per lent
 //                     extent one CTA moving its survivors to free own slots and a copy of them,
-//                     VRAM to VRAM, then one thread closing the books.
+//                     VRAM to VRAM, timing itself into the prefill stall, then one thread closing
+//                     the books.
 
 #include "ignis_residency.h"
 
@@ -137,7 +138,7 @@ struct State {
   // lends and hand-backs, the projections the hand-backs evicted and the bytes they copied out.
   uint32_t lent[kClasses];
   uint32_t is_lent;
-  unsigned long long lends, reclaims, reclaim_evicted, relocated_bytes;
+  unsigned long long lends, hand_backs, hand_back_evicted, relocated_bytes;
 };
 
 // Everything the kernels read, by value.
@@ -573,9 +574,12 @@ __device__ void rebalance(const Dev &d, uint32_t *entries, uint32_t *evicted) {
   }
 }
 
-// ---- lending (ignis_residency_lend, ignis_residency_reclaim) ------------------------------------
+// ---- lending (ignis_residency_lend, ignis_residency_hand_back) ------------------------------------
 
-// Lending's totals into the host mirror, when there is one (one thread).
+// Lending's totals into the host mirror, when there is one (one thread), written by a lend and a
+// hand-back alone: a step writes none of them (ADR 0107). The split, the slots in use, the lent
+// bytes and the hand-backs' evictions and copies before the counts, so a reader that reads a count
+// first and finds this lend or hand-back reads what it left.
 __device__ void mirror_lending(const Dev &d) {
   if (d.mirror == nullptr) return;
   const State *st = d.st;
@@ -586,10 +590,11 @@ __device__ void mirror_lending(const Dev &d) {
     lent_bytes += static_cast<unsigned long long>(st->lent[c]) * d.record_bytes[c];
   }
   d.mirror->lent_bytes = lent_bytes;
-  d.mirror->lends = st->lends;
-  d.mirror->reclaims = st->reclaims;
-  d.mirror->reclaim_evicted = st->reclaim_evicted;
+  d.mirror->hand_back_evicted = st->hand_back_evicted;
   d.mirror->relocated_bytes = st->relocated_bytes;
+  __threadfence_system();
+  d.mirror->lends = st->lends;
+  d.mirror->hand_backs = st->hand_backs;
 }
 
 // crates/core's ResidencyModel::lend (one CTA, between forwards): each lent extent in index order
@@ -634,11 +639,11 @@ __global__ void __launch_bounds__(kThreads) lend_kernel(Dev d) {
   }
 }
 
-// The hand-back's first kernel (crates/core's ResidencyModel::reclaim, one CTA): each class holding
+// The hand-back's first kernel (crates/core's ResidencyModel::hand_back, one CTA): each class holding
 // lent slots evicts its oldest projections by (stamp, key) until the rest fit its own slots. No
 // eviction is a ghost: the class did not ask to lose those slots. With a report, layer 0's report
 // holds them.
-__global__ void __launch_bounds__(kThreads) reclaim_evict_kernel(Dev d) {
+__global__ void __launch_bounds__(kThreads) hand_back_evict_kernel(Dev d) {
   __shared__ unsigned long long s_red[32];
   __shared__ uint32_t s_evicted;
   State *st = d.st;
@@ -681,7 +686,7 @@ __global__ void __launch_bounds__(kThreads) reclaim_evict_kernel(Dev d) {
     __syncthreads();
   }
   if (t == 0) {
-    st->reclaim_evicted += s_evicted;
+    st->hand_back_evicted += s_evicted;
     if (d.report != nullptr) {
       d.report->status = 0;
       for (uint32_t l = 0; l < kLists; ++l) d.report->count[l] = 0;
@@ -696,7 +701,7 @@ __global__ void __launch_bounds__(kThreads) reclaim_evict_kernel(Dev d) {
 // extent, in slot order; the eviction left as many as it holds), queued as relocation copies; its
 // class's slots past it shift down by its slots, and it leaves the class. Nothing for an extent
 // that is not lent.
-__global__ void __launch_bounds__(kThreads) reclaim_extent_kernel(Dev d, uint32_t x) {
+__global__ void __launch_bounds__(kThreads) hand_back_extent_kernel(Dev d, uint32_t x) {
   __shared__ uint32_t s_found;
   __shared__ BlockScan::TempStorage s_scan;
   State *st = d.st;
@@ -789,11 +794,11 @@ __global__ void __launch_bounds__(kThreads) reclaim_extent_kernel(Dev d, uint32_
 }
 
 // The hand-back's last kernel (one thread): nothing is lent now.
-__global__ void reclaim_finish_kernel(Dev d) {
+__global__ void hand_back_finish_kernel(Dev d) {
   if (threadIdx.x != 0) return;
   State *st = d.st;
   st->is_lent = 0;
-  ++st->reclaims;
+  ++st->hand_backs;
   mirror_lending(d);
 }
 
@@ -1510,7 +1515,7 @@ struct ignis_residency {
   bool join_recorded = false;
   uint32_t branch_layer = 0, branch_phase = 0;
   bool stepped = false;
-  bool lent = false;  // from a lend's launch until a hand-back (ignis_residency_reclaim) has run
+  bool lent = false;  // from a lend's launch until a hand-back (ignis_residency_hand_back) has run
   ignis_residency_mirror *mirror_host = nullptr;  // registered by ignis_residency_set_mirror
   // Device-only (host_pool_bytes 0), or with pinned keys beside a host pool (`pins` of them, their
   // host offsets IGNIS_RESIDENCY_NO_HOST_COPY): the admission's host copy of the tables, uploaded
@@ -1538,7 +1543,7 @@ uint32_t vram_copy_blocks(const ignis_residency_desc &d) { return std::min(4 * d
 int32_t refuse_prefill_while_lent(const ignis_residency *r, uint32_t layer, uint32_t phase) {
   if (phase != IGNIS_RESIDENCY_PREFILL || !r->lent) return 0;
   return fail("residency: a prefill step of layer " + std::to_string(layer) +
-              " while the staging ring is lent would stage over lent slots: hand it back first (ignis_residency_reclaim)");
+              " while the staging ring is lent would stage over lent slots: hand it back first (ignis_residency_hand_back)");
 }
 
 // A decode round's relocation copy (a step of layer 0 with rebalancing on), after its resolve and
@@ -2256,7 +2261,7 @@ int32_t ignis_residency_set_mirror(ignis_residency *r, ignis_residency_mirror *h
   const char *transfers = reinterpret_cast<const char *>(r->dev.st) + offsetof(State, transfers);
   RESIDENCY_CUDA(cudaMemcpy(&host->transfers, transfers, sizeof(State::transfers), cudaMemcpyDeviceToHost));
   // Lending's fields: nothing lent before the first step (a lend steps).
-  host->lent_bytes = host->lends = host->reclaims = host->reclaim_evicted = host->relocated_bytes = 0;
+  host->lent_bytes = host->lends = host->hand_backs = host->hand_back_evicted = host->relocated_bytes = 0;
   r->dev.mirror = static_cast<ignis_residency_mirror *>(dev);
   return 0;
 }
@@ -2278,22 +2283,28 @@ int32_t ignis_residency_lend(ignis_residency *r, void *stream) {
   return 0;
 }
 
-int32_t ignis_residency_reclaim(ignis_residency *r, void *stream) {
+int32_t ignis_residency_hand_back(ignis_residency *r, void *stream) {
   if (r == nullptr) return fail("residency: no residency");
   if (!r->lent) return 0;
   const cudaStream_t s = static_cast<cudaStream_t>(stream);
   if (ignis_residency_join(r, stream) != 0) return -1;
-  // VRAM to VRAM, as a rebalance's relocation.
+  // VRAM to VRAM, as a rebalance's relocation, and timed as it is: into the prefill stall, since
+  // the prefill or the encode the hand-back precedes waits for it (and the mirror's).
   const uint32_t blocks = vram_copy_blocks(r->desc);
-  reclaim_evict_kernel<<<1, kThreads, 0, s>>>(r->dev);
+  constexpr uint32_t phase = IGNIS_RESIDENCY_PREFILL;
+  auto *mirror = r->dev.mirror != nullptr
+                     ? reinterpret_cast<unsigned long long *>(&r->dev.mirror->counters.stall_nanos[phase])
+                     : nullptr;
+  hand_back_evict_kernel<<<1, kThreads, 0, s>>>(r->dev);
   RESIDENCY_CUDA(cudaGetLastError());
   for (uint32_t x = r->dev.n_own; x < r->dev.n_ext; ++x) {
-    reclaim_extent_kernel<<<1, kThreads, 0, s>>>(r->dev, x);
+    hand_back_extent_kernel<<<1, kThreads, 0, s>>>(r->dev, x);
     RESIDENCY_CUDA(cudaGetLastError());
-    copy_jobs<<<blocks, 256, 0, s>>>(r->dev.reloc, &r->dev.st->n_reloc);
+    copy_jobs_timed<<<blocks, 256, 0, s>>>(r->dev.reloc, &r->dev.st->n_reloc, r->dev.st,
+                                           &r->dev.counters->stall_nanos[phase], mirror);
     RESIDENCY_CUDA(cudaGetLastError());
   }
-  reclaim_finish_kernel<<<1, 32, 0, s>>>(r->dev);
+  hand_back_finish_kernel<<<1, 32, 0, s>>>(r->dev);
   RESIDENCY_CUDA(cudaGetLastError());
   RESIDENCY_CUDA(cudaStreamSynchronize(s));
   r->lent = false;
@@ -2303,7 +2314,7 @@ int32_t ignis_residency_reclaim(ignis_residency *r, void *stream) {
 int32_t ignis_residency_take_ring(ignis_residency *r, void *stream) {
   if (r == nullptr) return fail("residency: no residency");
   if (r->lent) {
-    return fail("residency: the staging ring is lent to the class pools: hand it back first (ignis_residency_reclaim)");
+    return fail("residency: the staging ring is lent to the class pools: hand it back first (ignis_residency_hand_back)");
   }
   return ignis_residency_join(r, stream);
 }
@@ -2315,8 +2326,8 @@ int32_t ignis_residency_read_lending(ignis_residency *r, ignis_residency_lending
   RESIDENCY_CUDA(cudaMemcpy(&state, r->dev.st, sizeof(State), cudaMemcpyDeviceToHost));
   for (uint32_t c = 0; c < kClasses; ++c) out->lent[c] = state.lent[c];
   out->lends = state.lends;
-  out->reclaims = state.reclaims;
-  out->reclaim_evicted = state.reclaim_evicted;
+  out->hand_backs = state.hand_backs;
+  out->hand_back_evicted = state.hand_back_evicted;
   out->relocated_bytes = state.relocated_bytes;
   return 0;
 }
