@@ -521,7 +521,11 @@ verify round to its base round's numerical class
 ([ADR 0104](../../adr/0104-the-27bs-dflash2-verify-round-goes-past-8-columns-a-lane-and-is-held-to-its-base-rounds-numerical-class.md)),
 on the NVFP4 artifact with DFlash2 at 15 draft tokens under FP8 exception
 weights, and in a second test on the 16 GB class's trellis artifact under its
-own exception weights, BF16, on an RTX 5090 (another card skips both).
+own exception weights, BF16, on an RTX 5090 at its own multiprocessor count:
+their bounds, and the trellis test's rows bit for bit, are that card's
+readings, so another card, of any compute capability, or the 5090 under
+`IGNIS_TRELLIS_SM_CAP` skips both (a failure under the profile), its kernels
+splitting the work otherwise.
 Speculation off writes each prompt's greedy text; both shapes are then
 teacher-forced to it at 1 to 4 lanes, once offered the text as their drafts
 and once replaying their captured
