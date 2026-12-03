@@ -251,6 +251,174 @@ the tokenizer makes that letter a token of its own, a cell's own check refuses
 two such prompts of one cell; the run's check admits two of different cells,
 whose shared head stays within that bound.
 
+## The rounds served, executable against executable (GitHub #778)
+
+`make bench-round-arms` runs `ignis-bench round-arms` under the GPU lock: a
+scripted A/B of the 27B's decode rounds between two release `ignis-server`
+executables, which starts and stops each leg's server itself, plays the
+client, prints a table and flags what looks wrong. It is an error detector, not
+a gate.
+
+```sh
+make build UI=0 CARGO_INCREMENTAL=0
+make bench-round-arms ROUND_ARMS_BASELINE=<baseline>/ignis-server.exe \
+    ARTIFACT=<models>/qwen3_8_27b_nvfp4full-v2.ninfer ROUND_ARMS_BATCH=drafts15
+```
+
+- **The arms.** B is `ROUND_ARMS_BASELINE`; N1 is `ROUND_ARMS_BRANCH` (this
+  tree's release build by default); N0 is N1's executable under
+  `IGNIS_EXTENDED_ONE_PASS=0`. Copy both executables out of their trees first:
+  the run hashes them at its start and refuses a leg whose executable changed.
+- **The batches.** `drafts15`, `drafts7` and `plain` (`--spec-backend off`), one
+  load shape each. The legs are mirrored, B N1 N0 N0 N1 B at 15 drafts and
+  B N1 N1 B at 7 and plain, where no extended round runs and the switch is never
+  read. `--legs`, `--reps` (2) and `--cells` in `ROUND_ARMS_ARGS` change them.
+- **The pins.** Every leg's server gets an empty `--config`, the FP8 exception
+  weights, a context of 262,144 at rope `none`, hq-e8-2b KV, an 8 GiB host
+  pool, the Playground, idle unload and the loop guard off, ports 18778 and
+  19778, `IGNIS_ROUND_TIMING=1` and no other `IGNIS_` variable.
+- **The cells.** Greedy, thinking off: a conversation, a JSON answer and prose
+  on one lane, and at 15 drafts the same at 2, 4 and 8 requests in flight;
+  #470's 253,440-token prompt `253440A` on one lane, and at 15 drafts beside
+  `253440B` and two more soups of its rule (`--prompts` keeps their landing),
+  each primed alone before a timed rep so that every lane decodes from its
+  retained prompt. A request reserves its prompt and its `max_tokens` whole,
+  so the four long lanes generate up to 4,096 tokens each, the most that lets
+  all four fit a 262,144-token load's pool and decode together.
+- **Other short texts.** The `--prompts` file may give the short cells' texts
+  in place of ignis's own: a `short` object with `conv`, `json` and `prose`,
+  each its one-lane `messages`, its in-flight `lanes` (lane k sends the k-th
+  list), `max_tokens`, an optional `in_flight_max_tokens` and an optional
+  `sampling` (`temperature`, `top_p`, `top_k`, `base_seed`). A sampled lane's
+  seed comes from the base seed, the rep and the lane, so each rep is a draw of
+  its own and every arm draws the same ones: a sampled one-lane cell's texts are
+  held alike across arms, not within one. A prompts file that does not parse
+  voids the batch.
+- **What it checks.** Before each leg: no build process, no other GPU process,
+  the card under 8 GiB, the ports free. During it: a build process seen voids
+  the batch, and no streamed chunk for `--stall` seconds (300) with a request in
+  flight kills the server and voids it, since a hang in a round says nothing of
+  its own. A long prompt not of 253,440 tokens, or a long lane that did not
+  decode from its retained prompt, voids it too.
+- **What it reports.** `summary.md` and `summary.json` in `ROUND_ARMS_OUT`, the
+  legs' server logs, `gpu.csv` and the client records beside them: each cell's
+  rate by arm (mean, sd, by leg), its ms a round, its shares of extended and
+  mixed lane-rounds, the GPU's round periods, N1 against B and against N0 with
+  the spread, the B legs' control, the one-lane texts' identity. Exit 2 means a
+  flag (N1 slower than B beyond the spread, a one-lane text that differs), 1 a
+  void batch.
+
+## The overtake share, scripted (GitHub #776)
+
+`make bench-overtake` runs `ignis-bench overtake` against the server `make
+start` is running at `BIND`: the acceptance scenario of
+[the overtake share](../../user/configuration/context-and-speculation.md)
+(`model.overtake_share`, from 0.11.3), played by the harness with no agent
+session and no external client. It is an error detector, not a gate: it flags,
+it decides nothing, and the share's default is the owner's decision on
+numbers it helps collect.
+
+```sh
+make start                      # the server, under whatever card profile
+make bench-overtake             # share 0, then the share the server runs with
+make bench-overtake OVERTAKE_SHARE=20   # share 0, then 20
+```
+
+- **The scene.** A long prompt of about 120,000 tokens (`--long-tokens`) with an
+  image enters first; its text is counted through the server's `/v1/tokenize`
+  and is its own for each run and each invocation, so nothing of an earlier one
+  is reused (the server's `cached_tokens` for it must be under 1% of the prompt,
+  else the run is void). `--entry-gap` seconds later (3) a short conversation
+  sends its first turn with a `read_file` tool; when the model calls it the
+  harness plays the tool itself, returning one fixed file, and sends the turn
+  after it. Two neighbour requests of fixed work (a 128-token count) follow
+  200 ms behind the first turn and wait for a lane: neighbour 1 too big to
+  overtake, a prompt of its own per run 512 tokens past the wider of the
+  prefill chunk (`model.prefill_chunk` in `GET /v1/config`) and the solo width
+  the load runs (`prefill_chunk_solo` of the loaded model in `GET /v1/models`,
+  a number even when configured `auto`), and neighbour 2 short. A server that
+  reports no solo width leaves only a numeric configured one to size by, and
+  the table says neighbour 1 may then fit it. Greedy, thinking off.
+- **A refusal is waited out.** Over HTTP nothing queues: a request the engine
+  has no lane for is answered `503 engine_full` with a `Retry-After`, and the
+  client's retry is the admission ([the API](../../user/api/index.md)). Every
+  request of the scene (the long prompt, both turns, both neighbours) is
+  resent after its `Retry-After`, as an OpenAI SDK resends it, with no switch:
+  `replay --retry-engine-full`'s policy, on by default here. Each wait is at
+  most `--retry-max-wait` seconds (30), a request is resent at most
+  `--retry-max` times (100) and waits at most `--retry-total-wait` seconds in
+  all (300 here, against the replay's 600: at share 0 on two lanes a neighbour
+  waits out the whole long prefill, about 40 s under `rtx-16gb` on the RTX
+  5090); `--retry-max 0` turns it off. Only `engine_full` is resent. A
+  request's time runs from its first send, its waits included, as its client
+  lives it. So a profile of two lanes (`rtx-16gb`: one stays the long prompt's,
+  the conversation takes the other) measures the neighbours rather than
+  voiding the run: their times hold the wait for a lane, and a turn of the
+  conversation a neighbour took the lane from holds its wait too.
+- **The two runs.** Share 0, then the configured share (`OVERTAKE_SHARE` or
+  `--share` names another; a server whose share is 0 needs one). Each is
+  switched by `PATCH /v1/config` (`model.overtake_share`) and the reload it
+  begins is waited out (`--reload-timeout`, 900 s); the share is then read back
+  from `GET /v1/config`, and one the server does not report back voids the
+  scenario, so a run states the share it measured. The patch is written to the
+  config file the server runs with, if it has one, so the key is put back as
+  that file held it once a patch went out, whatever ended the scenario: its
+  value when `/v1/config/origins` says the file (or an earlier patch) set the
+  shared key, removed with a `null` patch when it did not, so neither the run at
+  0 nor the one at the share leaves a key behind. A `--share` run on a server
+  whose file had no key ends with none.
+- **What it prints.** For each run, all timed by the harness (the request log's
+  queue fields are not read): the short conversation's full reply, its first
+  turn to the tool call included in it; the neighbours' end-to-end times; the
+  long prompt's prefill, its time to first token, and its total. The change from
+  share 0 to the share, the shares measured, the allowance and the decode share
+  it used, neighbour 1's length, the card profile the server runs under (read
+  from `/v1/config/origins`), and `--out <overtake.json>` writes the record.
+  A time that holds a wait after a refusal is marked `*`, and the lines under
+  the table name, per run, each request refused, how many times and how long it
+  waited; the record lists them per run in `refused` (`request`, `retries`,
+  `retry_wait_ms`: the waiting slept, not the refused round trips), absent
+  when no request was refused.
+- **The flags.** A long prompt slowed beyond what the shares allow: overtakes
+  take at most `s` of its prefill time, and each overtaking call waits out the
+  decode share `d` while lanes decode, so its prefill may be
+  `1 / (1 - s) × 1 / (1 - d)` times its prefill at 0, plus `--margin` percent
+  (10). `d` is `model.decode_share` from `GET /v1/config`, the family's own 25
+  when unset: the server reports no resolved decode share, so the bench holds
+  that default as a constant. When the solo width is other than the prefill
+  chunk, or unknown, the long prompt's chunks change width as lanes start and
+  stop decoding; the
+  allowance holds no term for that, and the table says so. A short conversation that did
+  not improve: its full reply at the share must be `--improve` percent shorter
+  than at 0 (5). A failed request (one still refused when the retry policy
+  ends, its void naming its resends, among them), a conversation that made no
+  tool call, a long prompt that was not cold, or a share not taken is a void,
+  not a flag. Exit 0 is
+  no flag, 2 a flag, 1 a void scenario.
+- **The GPU lock.** The server holds it: `make start` takes it and `make stop`
+  frees it, so the bench, a client, does not take it a second time (`make
+  gpu-run` would wait on the server's own lock). The target prints `make
+  gpu-status` first. Only one run on the card at a time: the owner's rule is
+  [who holds the card](../testing.md#who-holds-the-card).
+- **A 16 GB card.** The card profile belongs to the server, not to the
+  make target (`PROFILE` is the cargo profile). Start the server under the
+  profile, then run the same target:
+
+  ```sh
+  make stop
+  make start ARGS='--profile rtx-16gb'
+  make bench-overtake
+  ```
+
+  The record names the profile the server reports. Its two lanes refuse the
+  neighbours while the long prompt and the conversation hold them, and the
+  bench waits the refusals out (above). The server's own load options
+  (`MAX_CONTEXT`, `SPEC`, ...) are `make start`'s, as for any bench.
+- **Prompts the server rejects.** The long prompt must fit the loaded context:
+  under a profile that adapts the context below 120,000 tokens, give
+  `--long-tokens` (in `OVERTAKE_ARGS`) a length that fits, and say so beside the
+  numbers.
+
 ## The harness's own request deadline (GitHub #138)
 
 Every `ignis-bench` subcommand drives its endpoint through one

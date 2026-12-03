@@ -1,5 +1,5 @@
 //! ADR 0063, spec 27b-16gb/04 AC 4 and 5 (GitHub #336): a 27B load under
-//! `rtx5090` whose explicit VRAM budget refuses the profile's 917,504 tokens
+//! `rtx5090` whose explicit VRAM budget refuses the profile's 1,048,576 tokens
 //! adapts the values the profile gave, logs each step in
 //! `ignis.runtime.vram_plan`'s `adapted`, and serves at the values it kept --
 //! `GET /v1/models` says the context it runs, and a request decodes. AC 1's
@@ -220,28 +220,28 @@ async fn decodes(app: &axum::Router) -> String {
     content
 }
 
-/// A budget at least 100 MB short of 917,504 tokens -- less when the card
+/// A budget at least 100 MB short of 1,048,576 tokens -- less when the card
 /// has less free, an explicit budget above free memory being refused before
 /// any plan: the load keeps the largest context whose pool holds a spare
-/// 65,536-token reservation beside it (786,432 for a deficit up to ~613 MB:
-/// 851,968 fits, without that room), says so, and serves it.
+/// 65,536-token reservation beside it (917,504 for a deficit up to ~613 MB:
+/// 983,040 fits, without that room), says so, and serves it.
 #[tokio::test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
-async fn a_budget_that_refuses_917504_loads_at_the_adapted_context_and_decodes() {
+async fn a_budget_that_refuses_1048576_loads_at_the_adapted_context_and_decodes() {
     let Some((eos, frontend)) = artifact() else { return };
     let shape = rtx5090();
-    assert_eq!((shape.max_context, shape.adaptable), (917_504, Adaptable::ALL));
+    assert_eq!((shape.max_context, shape.adaptable), (1_048_576, Adaptable::ALL));
     let Some(needed) = needed_bytes(shape, eos) else { return };
     let Some(free) = free_bytes() else { return };
     let budget = (needed - 100_000_000).min(free - (256 << 20));
-    println!("needed at 917,504: {needed} bytes; budget {budget}; free {free}");
+    println!("needed at 1,048,576: {needed} bytes; budget {budget}; free {free}");
 
     let Some(h) = harness(EngineShape { vram: explicit(budget), ..shape }, eos, frontend) else { return };
     let context = u64::from(h.kept.max_context);
-    assert!(context < 917_504, "{context}");
+    assert!(context < 1_048_576, "{context}");
     assert_eq!(
         h.plan_field("adapted"),
-        format!("max_context 917504 -> {context} (adapt_context_step 65536, adapt_spare_tokens 65536)").as_str()
+        format!("max_context 1048576 -> {context} (adapt_context_step 65536, adapt_spare_tokens 65536)").as_str()
     );
     // Above 262,144 tokens no line follows the context, so the pool is the
     // same at the next step up, where it must have fallen short.
@@ -254,7 +254,7 @@ async fn a_budget_that_refuses_917504_loads_at_the_adapted_context_and_decodes()
 
 /// A budget where no context at eight lanes keeps a spare 65,536-token
 /// reservation: the lanes drop to one -- their host retained slots to two --
-/// and the ladder runs again from 917,504.
+/// and the ladder runs again from 1,048,576.
 #[tokio::test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 async fn a_budget_no_eight_lane_context_fits_drops_the_lanes_to_one_and_decodes() {
@@ -271,10 +271,10 @@ async fn a_budget_no_eight_lane_context_fits_drops_the_lanes_to_one_and_decodes(
     let Some(h) = harness(EngineShape { vram: explicit(budget), ..shape }, eos, frontend) else { return };
     let context = h.kept.max_context;
     assert_eq!(h.kept.decode_lanes_for(ModelFamily::Qwen38_27b), 1);
-    assert!((65_536..917_504).contains(&context), "{context}");
+    assert!((65_536..1_048_576).contains(&context), "{context}");
     assert_eq!(
         h.plan_field("adapted"),
-        format!("decode_lanes 8 -> 1, max_context 917504 -> {context} (adapt_context_step 65536, one lane)").as_str()
+        format!("decode_lanes 8 -> 1, max_context 1048576 -> {context} (adapt_context_step 65536, one lane)").as_str()
     );
     assert_eq!(h.plan_field("retained_host_slots"), 2, "two host retained slots a lane");
     assert_eq!(max_model_len(h.app()).await, u64::from(context));

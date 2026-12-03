@@ -436,6 +436,14 @@ impl PrefixCache {
         Some(claim)
     }
 
+    /// What [`PrefixCache::claim_longer_than`] would claim, claiming nothing
+    /// (GitHub #769): the tokens and the pages, chain included, of the
+    /// longest entry of `prompt` reaching past `floor`.
+    pub fn match_longer_than(&self, prompt: &PromptKeys, floor: u32) -> Option<(u32, u32)> {
+        let entry = self.longest_match(prompt, floor)?;
+        Some((entry.length_tokens, self.total_pages_of(entry.id)))
+    }
+
     /// The leading tokens of `tokens` the longest registered prefix would let
     /// a claimant skip, or 0 — without claiming it (GitHub #190). What a
     /// KV-RAM checkpoint has to beat by its restore floor before a restore

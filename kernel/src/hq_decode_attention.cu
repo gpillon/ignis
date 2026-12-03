@@ -27,6 +27,9 @@
 // (ops/launcher/gqa_attention_decode.cu: the invocation's `full_width` the call's columns a lane,
 // its `column_begin` the chunk's) and the launcher's reducer profile at that offset (`Offset` when
 // the chunk starts past column 0). The loop over the chunks is kernel/src/extended_attention.cu.
+//
+// GitHub #778: `attend_one_pass` launches the one pass (kernel/src/hq_decode_onepass_ws.cu), then
+// the same two reducers `attend_chunk` launches for the two chunks, at the same offsets.
 #include "hq_decode_attention.h"
 
 #include "process_environment.h"
@@ -265,6 +268,92 @@ void attend_chunk(const Tensor &q, const Tensor &k, const Tensor &v, const Tenso
   if (err != cudaSuccess) {
     (void)cudaGetLastError();
     throw std::runtime_error(std::string("hq_decode_attention: the chunk's reducer launch: ") +
+                             cudaGetErrorString(err));
+  }
+}
+
+bool serves_one_pass(std::int32_t q_heads, std::int32_t width, DType cache_dtype,
+                     ninfer::ops::GqaExecutionEnvelope envelope) {
+  return serves_chunked(q_heads, width, cache_dtype) && ignis_gqa_one_pass_splits(cache_dtype, envelope, width) > 0;
+}
+
+void attend_one_pass(const Tensor &q, const Tensor &k, const Tensor &v, const Tensor &positions,
+                     const Tensor &valid_columns, const Tensor &kv_table_rows, const Tensor &gate, float scale,
+                     const ninfer::PagedKVBatchLayerView &cache, ninfer::ops::GqaExecutionEnvelope envelope,
+                     const IgnisOnePassWorkspace &partials, Tensor &out, cudaStream_t stream) {
+  constexpr std::int32_t kQHeads = Gqa27Geometry::QHeads;
+  constexpr std::int32_t kKvHeads = Gqa27Geometry::KVHeads;
+  constexpr std::int32_t kTile = kIgnisOnePassBandColumns;
+  const std::int32_t width = q.ne[2];
+  const std::int32_t batch = q.ne[3];
+  require(q.ne[1] == kQHeads && cache.dtype == DType::U8 &&
+              ninfer::ops::detail::gqa_small_t_chunk_tokens(cache.dtype) == kTile,
+          "a call of the 27B's 24 query heads over hq-e8-2b");
+  require(serves_one_pass(q.ne[1], width, cache.dtype, envelope),
+          "a call of 9..16 columns a lane whose two chunks share their split capacity");
+  require(shaped(q, DType::BF16, kGqaHeadDim, kQHeads, width, batch), "q is BF16 [256, 24, W, B]");
+  require(shaped(k, DType::BF16, kGqaHeadDim, kKvHeads, width, batch), "k is BF16 [256, 4, W, B]");
+  require(shaped(v, DType::BF16, kGqaHeadDim, kKvHeads, width, batch), "v is BF16 [256, 4, W, B]");
+  require(shaped(out, DType::BF16, kGqaHeadDim, kQHeads, width, batch), "out is BF16 [256, 24, W, B]");
+  require(shaped(gate, DType::BF16, kGqaHeadDim, kQHeads, width, batch), "gate is BF16 [256, 24, W, B]");
+  require(shaped(positions, DType::I32, width, batch, 1, 1), "positions are I32 [W, B]");
+  require(shaped(kv_table_rows, DType::I32, batch, 1, 1, 1), "the table rows are I32 [B]");
+  require(valid_columns.data == nullptr || shaped(valid_columns, DType::I32, batch, 1, 1, 1),
+          "the valid columns are empty or I32 [B]");
+  require(cache.block_tables.data != nullptr && cache.block_tables.dtype == DType::I32,
+          "the cache's block tables are I32");
+  const std::int32_t splits = ignis_gqa_one_pass_splits(cache.dtype, envelope, width);
+  for (std::int32_t c = 0; c < 2; ++c) {
+    const std::int32_t count = c == 0 ? kTile : width - kTile;
+    require(shaped(partials.acc[c], DType::BF16, kGqaHeadDim, kQHeads, count, splits * batch) &&
+                shaped(partials.m[c], DType::FP32, kQHeads, count, splits * batch, 1) &&
+                shaped(partials.l[c], DType::FP32, kQHeads, count, splits * batch, 1),
+            "each chunk's partials are BF16 [256, 24, C, S * B] and FP32 [24, C, S * B] at the split capacity");
+  }
+  require(shaped(partials.band_rows, DType::BF16, kGqaHeadDim, kTile, kKvHeads, 2 * batch) &&
+              shaped(partials.band_valid, DType::I32, batch, 1, 1, 1),
+          "the band is BF16 [256, 8, 4, 2 * B] and I32 [B]");
+
+  const auto *masked = static_cast<const std::int32_t *>(valid_columns.data);
+  OnePassLaunch launch;
+  launch.grid = dim3(kKvHeads, splits, batch);
+  launch.q = static_cast<const __nv_bfloat16 *>(q.data);
+  launch.k = static_cast<const __nv_bfloat16 *>(k.data);
+  launch.v = static_cast<const __nv_bfloat16 *>(v.data);
+  launch.positions = static_cast<const std::int32_t *>(positions.data);
+  launch.codes_k = static_cast<std::uint8_t *>(cache.k_pages.data);
+  launch.codes_v = static_cast<std::uint8_t *>(cache.v_pages.data);
+  launch.meta_k = static_cast<std::uint8_t *>(cache.k_scale_pages.data);
+  launch.meta_v = static_cast<std::uint8_t *>(cache.v_scale_pages.data);
+  launch.residual_k = static_cast<__nv_bfloat16 *>(cache.residual_k.data);
+  launch.residual_v = static_cast<__nv_bfloat16 *>(cache.residual_v.data);
+  launch.ring_valid = static_cast<std::uint32_t *>(cache.ring_valid.data);
+  launch.block_tables = static_cast<const std::int32_t *>(cache.block_tables.data);
+  launch.valid_columns = masked;
+  launch.table_rows = static_cast<const std::int32_t *>(kv_table_rows.data);
+  launch.table_stride = cache.block_tables.ne[0];
+  launch.full_width = width;
+  launch.logical_capacity = static_cast<std::int32_t>(envelope.max_visible_keys);
+  launch.scale = scale;
+  launch.band_rows = static_cast<__nv_bfloat16 *>(partials.band_rows.data);
+  launch.band_valid = static_cast<std::uint32_t *>(partials.band_valid.data);
+  for (std::int32_t c = 0; c < 2; ++c) {
+    launch.partial_acc[c] = static_cast<__nv_bfloat16 *>(partials.acc[c].data);
+    launch.partial_m[c] = static_cast<float *>(partials.m[c].data);
+    launch.partial_l[c] = static_cast<float *>(partials.l[c].data);
+  }
+  launch_one_pass(launch, stream);
+
+  // Each chunk's reducer, as `attend_chunk` launches it at the chunk's offset.
+  cudaError_t err = reduce_chunk<false>(partials.acc[0], partials.m[0], partials.l[0], positions, masked, gate,
+                                        kTile, batch, splits, out, stream, width, 0);
+  if (err == cudaSuccess) {
+    err = reduce_chunk<true>(partials.acc[1], partials.m[1], partials.l[1], positions, masked, gate, width - kTile,
+                             batch, splits, out, stream, width, kTile);
+  }
+  if (err != cudaSuccess) {
+    (void)cudaGetLastError();
+    throw std::runtime_error(std::string("hq_decode_attention: the one pass's reducer launch: ") +
                              cudaGetErrorString(err));
   }
 }

@@ -27,6 +27,8 @@ Git for Windows' `usr\bin` on `PATH`). `make` alone lists every target.
 | `make grammar-venv` | The Python venv at `.scratch/grammar-venv` with the independent JSON Schema validator the structured-output tests check every served answer with. Without it those checks are skipped, saying so; CI installs it, and there a missing one fails them. |
 | `make gpu-status` / `gpu-guard` / `gpu-profile` | Who holds the card, the GPU lock's holder among it / refuse when it is held / the explicit GPU test profile, whole or only the tests it is given. |
 | `make gpu-run CMD="…"` | One sh line under the GPU lock, for GPU work no other target runs (an example run in process, a server started by hand for a bench): waits for the lock up to `GPU_LOCK_WAIT` seconds, runs the guard, then the command as written (`$HOME` reaches sh, not make). |
+| `make bench-round-arms ROUND_ARMS_BASELINE=…` | The 27B's decode rounds served, a baseline release `ignis-server` against this tree's, under the GPU lock: the bench starts each leg's server itself, legs mirrored, and prints a table that flags a slower round or a text that differs (`ROUND_ARMS_BATCH`: `drafts15`, `drafts7` or `plain`; [`docs/agents/testing/bench.md`](../../agents/testing/bench.md#the-rounds-served-executable-against-executable-github-778)). |
+| `make bench-overtake` | The overtake share's scenario (needs the share, from 0.11.3) against the server `make start` runs: a ~120K-token prompt with an image, a short conversation with one tool call the bench plays itself, two neighbours (one too big to overtake, one short), at share 0 and at the configured one (`OVERTAKE_SHARE=…` names another; changed through `/v1/config` with a reload, then put back as the config file held it, a key it did not hold removed). It prints the times and flags a long prompt slowed beyond the share or a short conversation that did not improve. A request refused `503 engine_full` is resent after its `Retry-After`, as a client resends it, and its time holds the wait (`*` in the table). The server holds the GPU lock, so the bench takes none; for a 16 GB run start the server under the profile (`make start ARGS='--profile rtx-16gb'`) and run the same target ([`docs/agents/testing/bench.md`](../../agents/testing/bench.md#the-overtake-share-scripted-github-776)). |
 | `make watch CUDA=0` | Rebuild + restart on every Rust change (cargo-watch); `CUDA=1` runs it under the GPU lock. |
 | `make clean` / `distclean` | This profile's binary / everything. |
 
@@ -42,9 +44,9 @@ the settings every model shares (`BIND`, `API_KEY`, `IDLE_UNLOAD`, ...) apply as
 before. `make config MODEL=image` prints the server command.
 
 With `CUDA=1` the server starts with the 27B's context left to the profile
-(`MAX_CONTEXT` empty: 917,504 tokens under `rtx5090`, adapted down to what the
+(`MAX_CONTEXT` empty: 1,048,576 tokens under `rtx5090`, adapted down to what the
 card has free, [Adaptation](../configuration/index.md)) and the server's `auto` rope scaling
-(`yarn:3.5` there, the table that stretches the checkpoint's trained 262,144
+(`yarn:4` there, the table that stretches the checkpoint's trained 262,144
 positions to the context; `MAX_CONTEXT=524288` names a context, `yarn:2`, that
 never adapts; the gate legs ran at `MAX_CONTEXT=262144 ROPE_SCALING=none`) --
 `KV_FORMAT=hq-e8-2b`,

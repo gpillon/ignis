@@ -390,6 +390,15 @@ config_group! {
         /// prefills. Unset, the model's own: 25 on both. 0 is one decode
         /// round per chunk, 50 splits time evenly.
         decode_share: Opt<Percent> = None, between(0, 99), ALL, [Visible, Patchable, ReloadRequired, Scoped];
+        /// The percent of a prompt's prefill time that short requests may
+        /// spend overtaking it: at a chunk boundary of the prompt, a waiting
+        /// request whose whole uncached prompt fits one chunk prefills in the
+        /// next call and then decodes, and the prompt resumes where it
+        /// stopped. 0 is none: the prompt prefills to its end first.
+        overtake_share: Percent = ignis_core::concrete::DEFAULT_OVERTAKE_SHARE_PERCENT, between(0, 99), ALL, [Visible, Patchable, ReloadRequired, Scoped];
+        /// How many overtakes may pass a waiting request that could have
+        /// overtaken too and arrived before them; then it goes first.
+        overtake_max_passes: Passes = ignis_core::concrete::DEFAULT_OVERTAKE_MAX_PASSES, at_least(1), ALL, [Visible, Patchable, ReloadRequired, Scoped];
         /// Whether a request that says nothing thinks.
         enable_thinking: Bool = true, NO_RULE, ALL, [Visible, Patchable];
         /// The reasoning_effort of a request that names none. Unset, the
@@ -761,7 +770,12 @@ config_group! {
         /// artifact's and the trellis artifact's (the 16 GB and 24 GB
         /// profiles'), each measured on the RTX 5090 against base rounds
         /// measured beside it, at about 3.5-5K tokens of context (the ratio
-        /// grows with context), the NVFP4 artifact's uniform entries its
+        /// grows with context, less where the extended round decodes its
+        /// window once for both chunks: at 253,440 tokens on one lane 1.265,
+        /// measured served, against 1.48 with a decode a chunk, so at long
+        /// context the table leans conservative at 2 to 4 lanes if they follow
+        /// one lane, unmeasured),
+        /// the NVFP4 artifact's uniform entries its
         /// served timing's; where a mixed entry measured below the entry
         /// before it in its row, above its row's uniform entry or under 1, it
         /// is held at that bound (ADR 0106). Unmeasured on other cards, the

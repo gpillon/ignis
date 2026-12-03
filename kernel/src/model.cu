@@ -604,6 +604,10 @@ struct LayerRoutes {
   // GitHub #514: the GDN prefill on our kernels (`gdn_prefill_route`), from
   // ignis::gdn_prefill::kMinTokens tokens, with their own workspace.
   bool gdn_ours = false;
+  // GitHub #778: a decode round at a load's extended shape, whose attention
+  // takes at most this workspace on any route its rounds may run
+  // (ignis::extended_attention::reserved_bytes); 0 for every other call.
+  std::size_t extended_attention_bytes = 0;
 };
 
 // One GQA layer's peak scratch at `T` tokens per row and `batch` rows
@@ -654,8 +658,10 @@ std::size_t gqa_layer_scratch_bytes(const ignis_topology &topology, const GqaLay
 
   const ninfer::ops::GqaExecutionEnvelope envelope{
       /*min_visible_keys=*/1, /*max_visible_keys=*/max_context_tokens};
-  bytes += round_up_arena_align(ignis_gqa_attention_capacity_bytes(
-      cache_dtype, envelope, /*batch_size=*/batch, /*min_width=*/1, /*max_width=*/T));
+  bytes += round_up_arena_align(std::max(
+      ignis_gqa_attention_capacity_bytes(cache_dtype, envelope, /*batch_size=*/batch, /*min_width=*/1,
+                                         /*max_width=*/T),
+      routes.extended_attention_bytes));
   if (trellis) {
     const std::int64_t fused_columns =
         routes.dense ? std::min<std::int64_t>(columns, IGNIS_TRELLIS_DECODE_MAX_TOKENS) : columns;
@@ -1469,9 +1475,13 @@ bool w4a4_activation_layout_route(ignis::w4a4_activation_layout::Layout named, b
 // warp-specialized route over hq-e8-2b on a Blackwell card whose image this binary holds, unless
 // the switch names today's route; today's (the vendored kernel's) everywhere else. False (error
 // set) when the device cannot say its generation. The image probe runs only on a card the route
-// runs on, so an RTX 30 or 40 load makes no call it did not make before the route existed.
-bool hq_decode_attention_route(ignis::hq_decode_attention::Switch named, int32_t kv_format, bool &ours) {
+// runs on, so an RTX 30 or 40 load makes no call it did not make before the route existed. GitHub
+// #778: `one_pass_here`, where the load takes the route, whether its extended rounds' one pass runs
+// here (`ignis::hq_decode_attention::one_pass_here`); false elsewhere.
+bool hq_decode_attention_route(ignis::hq_decode_attention::Switch named, int32_t kv_format, bool &ours,
+                               bool &one_pass_here) {
   ours = false;
+  one_pass_here = false;
   if (kv_format != IGNIS_KV_FORMAT_HQ_E8_2B || named == ignis::hq_decode_attention::Switch::Vendored) {
     return true;
   }
@@ -1481,6 +1491,9 @@ bool hq_decode_attention_route(ignis::hq_decode_attention::Switch named, int32_t
   }
   const bool image = ignis::hq_decode_attention::runs_on(major) && ignis::hq_decode_attention::image_here();
   ours = ignis::hq_decode_attention::takes_ours(named, true, major, image);
+  // GitHub #778: and where it does, whether the extended round's one pass runs here, its kernels
+  // loaded now, outside any capture.
+  one_pass_here = ours && ignis::hq_decode_attention::one_pass_here();
   return true;
 }
 
@@ -2528,12 +2541,23 @@ LoadSizes plan_load_sizes(const ignis_model &model, const ignis_topology &topolo
     // lane's attention runs in chunks of the small-T tile (kernel/src/gqa_layer.cu,
     // kernel/src/round_shape.h), which a two-lane query bounds, where a
     // one-lane query would size the prompt route's planes for the context.
+    // GitHub #778: its attention at least what the extended rounds take on
+    // any route, the one pass's both chunks and band at 1..extended lanes and
+    // each mixed round's two groups side by side: the switches that pick the
+    // route are read at each capture, after this reservation.
     const auto extended_batch = static_cast<std::int32_t>(std::max<uint32_t>(2, sizes.extended_lanes));
+    LayerRoutes extended_routes{};
+    extended_routes.extended_attention_bytes = ignis::extended_attention::reserved_bytes(
+        options.cache_dtype,
+        ninfer::ops::GqaExecutionEnvelope{.min_visible_keys = 1, .max_visible_keys = max_context_tokens},
+        static_cast<std::int32_t>(sizes.extended_lanes), static_cast<std::int32_t>(lanes),
+        static_cast<std::int32_t>(sizes.extended_window + 1),
+        ignis::mixed_graphs::holds_mixed_rounds(model.drafter == IgnisDrafter::kDflash2, sizes.extended_window));
     sizes.decode_graph_scratch =
         std::max(sizes.decode_graph_scratch,
                  compute_program_scratch_bytes(model, topology, static_cast<std::int32_t>(sizes.extended_window + 1),
                                                max_context_tokens, options.cache_dtype, extended_batch,
-                                               /*head_every_column=*/true, LayerRoutes{}));
+                                               /*head_every_column=*/true, extended_routes));
   }
 
   if (windowed) {
@@ -2902,7 +2926,8 @@ extern "C" int32_t ignis_model_load(const struct ignis_bound_tensor *tensors, ui
   // GitHub #572 (spec #570): the decode and verify rounds' attention route, read by every call of
   // the batch body (kernel/src/gqa_layer.cu `run_gqa_layer_batch`) and so baked into every graph
   // captured after this load.
-  if (!hq_decode_attention_route(load.hq_decode_attention, kv_format, model->hq_decode_attention_ours)) {
+  if (!hq_decode_attention_route(load.hq_decode_attention, kv_format, model->hq_decode_attention_ours,
+                                 model->extended_one_pass_here)) {
     return -1;
   }
   // GitHub #652 (spec #646): the layout the W4A4 prefill products read, named for the model's stream
@@ -3286,18 +3311,39 @@ extern "C" uint32_t ignis_model_hq_decode_attention(const struct ignis_model *mo
 }
 
 // GitHub #688: the rule an extended round's call takes (kernel/src/gqa_layer.cu `run_gqa_layer_batch`), at
-// the shape's columns a lane: a load whose rounds take ignis's route is an hq-e8-2b load.
+// the shape's columns a lane and the decode graphs' envelope: a load whose rounds take ignis's route is an
+// hq-e8-2b load. For a load with an extended shape.
+static ignis::extended_attention::Route extended_route(const ignis_model &model) {
+  const auto columns = static_cast<std::int32_t>(model.extended_shape->window + 1);
+  const ninfer::ops::GqaExecutionEnvelope envelope{.min_visible_keys = 1, .max_visible_keys = model.max_context_tokens};
+  const bool serves = model.hq_decode_attention_ours &&
+                      ignis::hq_decode_attention::serves_chunked(kIgnisGqaQHeads, columns, ninfer::DType::U8);
+  const bool one_pass =
+      model.extended_one_pass && model.extended_one_pass_here &&
+      ignis::hq_decode_attention::serves_one_pass(kIgnisGqaQHeads, columns, ninfer::DType::U8, envelope);
+  return ignis::extended_attention::route_of(model.hq_decode_attention_ours, model.extended_attention, serves,
+                                             one_pass);
+}
+
 extern "C" uint32_t ignis_model_extended_attention(const struct ignis_model *model) {
   if (model == nullptr || model->flash_next || model->extended_shape == nullptr) {
     return IGNIS_EXTENDED_ATTENTION_NONE;
   }
-  const auto columns = static_cast<std::int32_t>(model->extended_shape->window + 1);
-  const bool serves = model->hq_decode_attention_ours &&
-                      ignis::hq_decode_attention::serves_chunked(kIgnisGqaQHeads, columns, ninfer::DType::U8);
-  return ignis::extended_attention::route_of(model->hq_decode_attention_ours, model->extended_attention, serves) ==
-                 ignis::extended_attention::Route::kOurs
-             ? IGNIS_EXTENDED_ATTENTION_OURS
-             : IGNIS_EXTENDED_ATTENTION_VENDORED;
+  return extended_route(*model) == ignis::extended_attention::Route::kVendored ? IGNIS_EXTENDED_ATTENTION_VENDORED
+                                                                                 : IGNIS_EXTENDED_ATTENTION_OURS;
+}
+
+// GitHub #778: how an extended round on ignis's route runs its chunks, by the same rule.
+extern "C" uint32_t ignis_model_extended_one_pass(const struct ignis_model *model) {
+  if (model == nullptr || model->flash_next || model->extended_shape == nullptr) {
+    return IGNIS_EXTENDED_ONE_PASS_NONE;
+  }
+  switch (extended_route(*model)) {
+  case ignis::extended_attention::Route::kOursOnePass: return IGNIS_EXTENDED_ONE_PASS_ON;
+  case ignis::extended_attention::Route::kOurs: return IGNIS_EXTENDED_ONE_PASS_CHUNKS;
+  case ignis::extended_attention::Route::kVendored: break;
+  }
+  return IGNIS_EXTENDED_ONE_PASS_NONE;
 }
 
 extern "C" uint32_t ignis_model_mtp_head_linear(const struct ignis_model *model) {

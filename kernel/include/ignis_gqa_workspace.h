@@ -15,6 +15,7 @@
 #define IGNIS_GQA_WORKSPACE_H
 
 #include "ignis_hq_prompt_attention.h"
+#include "core/layout.h"
 #include "ninfer/ops/gqa_attention.h"
 /* The vendored route resolver, read-only: which op a width takes is A1's own
  * answer about its route, rather than a width threshold restated here. */
@@ -184,6 +185,70 @@ inline std::size_t ignis_gqa_attention_capacity_bytes(ninfer::DType cache_dtype,
  * comment. */
 inline bool ignis_gqa_workspace_needs_zeroing(ninfer::DType cache_dtype) {
   return cache_dtype != ninfer::DType::U8;
+}
+
+/* GitHub #778: an extended round's call (9..16 columns a lane, past the
+ * 8-column tile) over hq-e8-2b on ignis's route in one pass
+ * (kernel/src/extended_attention.h). Both chunks' partials live at once, each
+ * in the vendored small-T layout at its own columns and the call's split
+ * capacity, chunk 0's 8 columns then chunk 1's `width - 8`: BF16
+ * [256, 24, C, S * B] and FP32 [24, C, S * B] twice. Then the band the append
+ * saves for chunk 0 (kernel/src/hq_verify_onepass.cuh): the residual-ring rows
+ * chunk 1's columns overwrite, BF16 [256, 8 columns, 4 KV heads, 2 roles * B],
+ * and their ring bits, one I32 word a lane. Every piece is written before it
+ * is read (the partials by the one-pass kernel, live or neutral; the band by
+ * the append, wherever chunk 1 appends), so, like the small-T route's, this
+ * workspace needs no zeroing. One layout, on the real arena and on
+ * WorkspaceLayoutBuilder's dry run, so the bytes a load reserves are the bytes
+ * the call bumps. */
+struct IgnisOnePassWorkspace {
+  ninfer::Tensor acc[2];
+  ninfer::Tensor m[2];
+  ninfer::Tensor l[2];
+  ninfer::Tensor band_rows;
+  ninfer::Tensor band_valid;
+};
+
+/* The band's columns: chunk 1's, at most the tile. */
+inline constexpr std::int32_t kIgnisOnePassBandColumns = 8;
+
+template <class Allocator>
+IgnisOnePassWorkspace ignis_gqa_one_pass_workspace(Allocator &workspace, std::int32_t width, std::int32_t lanes,
+                                                   std::int32_t splits) {
+  constexpr std::int32_t kHeadDim = 256;
+  IgnisOnePassWorkspace w;
+  for (std::int32_t c = 0; c < 2; ++c) {
+    const std::int32_t columns = c == 0 ? kIgnisOnePassBandColumns : width - kIgnisOnePassBandColumns;
+    w.acc[c] = workspace.alloc(ninfer::DType::BF16, {kHeadDim, kIgnisGqaQHeads, columns, splits * lanes});
+    w.m[c] = workspace.alloc(ninfer::DType::FP32, {kIgnisGqaQHeads, columns, splits * lanes});
+    w.l[c] = workspace.alloc(ninfer::DType::FP32, {kIgnisGqaQHeads, columns, splits * lanes});
+  }
+  w.band_rows = workspace.alloc(ninfer::DType::BF16, {kHeadDim, kIgnisOnePassBandColumns, 4, 2 * lanes});
+  w.band_valid = workspace.alloc(ninfer::DType::I32, {lanes});
+  return w;
+}
+
+/* The split capacity both chunks of a one-pass call share: the vendored
+ * capacity at each chunk's columns, which over hq-e8-2b does not depend on the
+ * columns (the split policy reads the window alone); 0 where the two would
+ * differ, which the call refuses. */
+inline std::int32_t ignis_gqa_one_pass_splits(ninfer::DType cache_dtype, ninfer::ops::GqaExecutionEnvelope envelope,
+                                              std::int32_t width) {
+  const std::int32_t first = ninfer::ops::detail::gqa_attention_split_capacity(
+      kIgnisGqaQHeads, kIgnisOnePassBandColumns, cache_dtype, envelope);
+  const std::int32_t second = ninfer::ops::detail::gqa_attention_split_capacity(
+      kIgnisGqaQHeads, width - kIgnisOnePassBandColumns, cache_dtype, envelope);
+  return first == second ? first : 0;
+}
+
+/* The bytes `ignis_gqa_one_pass_workspace` bumps for one call of `lanes`
+ * lanes of `width` (9..16) columns over `envelope`. */
+inline std::size_t ignis_gqa_one_pass_workspace_bytes(ninfer::DType cache_dtype,
+                                                      ninfer::ops::GqaExecutionEnvelope envelope,
+                                                      std::int32_t lanes, std::int32_t width) {
+  ninfer::WorkspaceLayoutBuilder layout;
+  (void)ignis_gqa_one_pass_workspace(layout, width, lanes, ignis_gqa_one_pass_splits(cache_dtype, envelope, width));
+  return layout.peak_bytes(1);
 }
 
 #endif /* IGNIS_GQA_WORKSPACE_H */

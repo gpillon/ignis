@@ -734,6 +734,40 @@ kernel-test: export IGNIS_MK_GPU_CMD = $(KERNEL_TEST)
 kernel-test: ## Kernel leaf op tests via CTest (needs the GPU; under the GPU lock, as gpu-run)
 	@$(GPU_RUN)
 
+# GitHub #778: the 27B's decode rounds served, executable against executable
+# (ignis-bench round-arms), under the GPU lock as gpu-run: B is
+# ROUND_ARMS_BASELINE, a release ignis-server of the commit compared against;
+# N1 is ROUND_ARMS_BRANCH (this tree's release build), N0 the same under
+# IGNIS_EXTENDED_ONE_PASS=0. The scenario starts and stops each leg's server
+# itself. ROUND_ARMS_BATCH is drafts15, drafts7 or plain; ROUND_ARMS_ARGS
+# passes the rest (--legs, --reps, --cells, --prompts).
+ROUND_ARMS_BATCH ?= drafts15
+ROUND_ARMS_BRANCH ?= $(SERVER_BIN)
+ROUND_ARMS_OUT ?= .scratch/round-arms/$(ROUND_ARMS_BATCH)
+.PHONY: bench-round-arms
+bench-round-arms: export IGNIS_MK_GPU_CMD = '$(BIN_DIR)/ignis-bench$(EXE)' round-arms --baseline '$(ROUND_ARMS_BASELINE)' --branch '$(ROUND_ARMS_BRANCH)' --artifact '$(ARTIFACT)' --batch $(ROUND_ARMS_BATCH) --out '$(ROUND_ARMS_OUT)' $(ROUND_ARMS_ARGS)
+bench-round-arms: ## The 27B's rounds served, ROUND_ARMS_BASELINE's ignis-server against this build's (#778), under the GPU lock
+	@test -n "$(ROUND_ARMS_BASELINE)" || { echo "error: ROUND_ARMS_BASELINE=<a release ignis-server to compare against> is required"; exit 2; }
+	@test -f "$(ROUND_ARMS_BRANCH)" || { echo "error: $(ROUND_ARMS_BRANCH) is missing: make build"; exit 2; }
+	$(CARGO) build -p ignis-bench $(CARGO_TARGET) --profile $(PROFILE)
+	@$(GPU_RUN)
+
+# GitHub #776: the overtake share's acceptance scenario (ignis-bench overtake)
+# against the server make start is running at BIND. That server holds the GPU
+# lock (make start takes it, make stop frees it), so the bench, a client, does
+# not take it again -- gpu-run would wait out GPU_LOCK_WAIT on the server's own
+# lock -- and the lock's holder is printed first. The card profile is the
+# server's own (make start ARGS='--profile rtx-16gb'); PROFILE stays the cargo
+# profile. OVERTAKE_SHARE is the second run's share (empty: the one the server
+# runs with); OVERTAKE_ARGS passes the rest (--long-tokens, --margin, --out).
+OVERTAKE_SHARE ?=
+OVERTAKE_ARGS ?=
+.PHONY: bench-overtake
+bench-overtake: ## The overtake share's scenario against the running server (BIND), share 0 then the configured share (#776)
+	@$(GPU_STATUS)
+	$(CARGO) build -p ignis-bench $(CARGO_TARGET) --profile $(PROFILE)
+	'$(BIN_DIR)/ignis-bench$(EXE)' overtake --endpoint '$(SERVER_URL)' $(if $(OVERTAKE_SHARE),--share $(OVERTAKE_SHARE)) $(OVERTAKE_ARGS)
+
 # ---------------------------------------------------------------------------
 ##@ Clean
 # ---------------------------------------------------------------------------

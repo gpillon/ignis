@@ -863,6 +863,12 @@ extern "C" int32_t ignis_decode_graph_capture(struct ignis_model *model, struct 
       !capture_switch(ignis::extended_attention::read_switch, model->extended_attention)) {
     return -1;
   }
+  // GitHub #778: IGNIS_EXTENDED_ONE_PASS, on the same loads: whether an extended round on ignis's
+  // route runs its chunks in one pass from here on.
+  if (model->extended_shape != nullptr &&
+      !capture_switch(ignis::extended_attention::read_one_pass_switch, model->extended_one_pass)) {
+    return -1;
+  }
   // GitHub #718: IGNIS_MIXED_GRAPH_BUILD, the mixed rounds' build, on the same loads.
   if (model->extended_shape != nullptr && !read_mixed_graph_build(model)) {
     return -1;

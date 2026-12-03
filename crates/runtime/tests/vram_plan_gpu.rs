@@ -466,9 +466,11 @@ fn the_vision_encoder_workspace_is_the_prefill_scratch_not_beside_it() {
 
 /// GitHub #336 (spec 27b-16gb/04 acceptance 1): every line that scales with
 /// the round follows the load's decode lanes, and at eight lanes the plan is
-/// main 75210360's to the byte. Two shapes: the `rtx5090` profile's 27B
-/// (917,504 tokens of hq-e8-2b, DFlash2 at 7, vision with the processor's
-/// 16,384-token item bound, 2,048-token chunks) and a 262,144-token text
+/// main 75210360's to the byte. Two shapes: a 27B load of 917,504 tokens of
+/// hq-e8-2b, DFlash2 at 7, vision with the processor's 16,384-token item
+/// bound and 2,048-token chunks (the `rtx5090` profile's shape when main
+/// 75210360 planned it, a sample here: the profile asks 1,048,576 tokens at
+/// 15 drafts) and a 262,144-token text
 /// load at 1,024; two device and sixteen host retained slots on both, so
 /// the lines the lanes do not move are there to stay put. Asked of the
 /// leaf's plan only, so nothing here touches the device.
@@ -658,9 +660,10 @@ fn the_sampled_draft_keeps_its_draws_on_the_drafters_line() {
 /// routes are the body's, `ignis_core::lane_lines`'s header), so it is held
 /// where the leaf's sizing makes it exact without one: a one-lane load sizes
 /// the extended traversal at two lanes, as a two-lane load does, so the two
-/// loads' lines differ by one lane's token staging alone. Each delta is
-/// printed: the configuration reference quotes them. Asked of the leaf's
-/// plan only, so nothing here touches the device.
+/// loads' lines differ by one lane's token staging and (GitHub #778) the
+/// extended attention's second lane in one pass ([`ONE_PASS_GROWTH`]). Each
+/// delta is printed: the configuration reference quotes them. Asked of the
+/// leaf's plan only, so nothing here touches the device.
 ///
 /// GitHub #714 (spec #711): and with mixed rounds asked
 /// ([`MIXED_ROUNDS`]`=1`), the leaf's `mixed_graphs` line is the CPU's
@@ -793,10 +796,12 @@ fn a_two_shape_loads_round_lines_are_the_cpus_at_every_lanes_count() {
                 at.decode_graph - base.decode_graph
             );
         }
+        let (_, at_one, at_two) = one_pass_growth(window);
         assert_eq!(
             decode_round[&2] - decode_round[&1],
-            DECODE_TOKEN_STAGING_WORDS * 4,
-            "{window} drafts: one lane's decode round holds the two-lane extended traversal, a two-lane load's, and one lane's token ids and slot"
+            DECODE_TOKEN_STAGING_WORDS * 4 + at_two - at_one,
+            "{window} drafts: one lane's decode round holds the two-lane extended traversal, a two-lane load's, and one lane's token ids \
+             and slot, and the one pass's attention at one lane"
         );
     }
 }
@@ -812,6 +817,23 @@ static MIXED_ROUNDS_HELD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// `decode_graph_slots`, `kernel/src/model.cu`), in 4-byte words: a load with
 /// vision stages each lane's rope position too.
 const DECODE_TOKEN_STAGING_WORDS: u64 = 2;
+
+/// GitHub #778: what an extended round's attention in one pass, both chunks'
+/// partials and the band at once (`kernel/include/ignis_gqa_workspace.h`),
+/// adds to the decode round's line over the chunk loop's one chunk at a time,
+/// at each window past 7 and at one and at two lanes, on either body at the
+/// 85 splits a context past about 41K keys gives (the 262,144 and 1,048,576
+/// tokens these tests plan): (window, one lane, two lanes). At one lane, whose
+/// extended traversal is sized at two lanes, the chunk loop's chunk of two
+/// lanes already holds the one pass's call of one lane, but for 33,024 B at 16
+/// columns; at two lanes the one pass holds the second chunk's partials beside
+/// the first's, 1,060,800 B a column a lane, and its band. At eight lanes,
+/// where both shapes are 64 columns, the line does not move.
+const ONE_PASS_GROWTH: [(u32, u64, u64); 3] = [(8, 0, 2_187_520), (12, 0, 10_673_920), (15, 33_024, 17_038_592)];
+
+fn one_pass_growth(window: u32) -> (u32, u64, u64) {
+    *ONE_PASS_GROWTH.iter().find(|&&(w, _, _)| w == window).unwrap_or_else(|| panic!("no one-pass growth at {window} drafts"))
+}
 
 /// GitHub #695: the trellis body the 16 GB and 24 GB profiles load.
 const TRELLIS_ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_trellis_sc30-v2.ninfer";
@@ -832,8 +854,10 @@ const TRELLIS_ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_trellis_sc3
 /// leaf's measured figures, 165,888 B a column of the traversal past the base
 /// one's 16 (2,654,208 B at 15 drafts, as #695 measured, and at 8 and 12 what
 /// that load's measured totals leave past the CPU's verify and drafter
-/// lines), and a one-lane load's line to the two-lane load's, which sizes the
-/// same traversal, less one lane's token staging. Each delta prints in bytes
+/// lines) and (GitHub #778) the extended attention in one pass
+/// ([`ONE_PASS_GROWTH`]), and a one-lane load's line to the two-lane load's,
+/// which sizes the same traversal, less one lane's token staging and the one
+/// pass's second lane. Each delta prints in bytes
 /// and in the KV pages it takes from a pool the budget sizes (at most,
 /// rounded up) before it is held: the configuration reference and the
 /// profiles page quote them. Asked of the leaf's plan only, so nothing here
@@ -924,7 +948,8 @@ fn a_two_shape_trellis_loads_round_lines_are_the_cpus_at_the_profiles_lanes() {
         assert_eq!(asked.mixed_graphs, mirror.bytes, "{}: the trellis body's mixed graphs", profile.label);
         let want = if profile.lanes == 2 { 0 } else { ignis_core::lane_lines::MIXES.len() };
         assert_eq!(mirror.mixes.len(), want, "{}: the mixes the trellis body's plan holds", profile.label);
-        for (window, two_lane_decode_round) in [(8, 331_776), (12, 1_658_880), (15, 2_654_208)] {
+        for (window, two_lane_traversal) in [(8, 331_776), (12, 1_658_880), (15, 2_654_208)] {
+            let (_, one_pass_at_one, one_pass_at_two) = one_pass_growth(window);
             let wide = at_window(window);
             let at = planned(wide);
             let lines = lane_lines(&topology, KvFormat::HqE8_2b, Some(wide), true, profile.lanes, profile.retained_device_slots);
@@ -956,11 +981,16 @@ fn a_two_shape_trellis_loads_round_lines_are_the_cpus_at_the_profiles_lanes() {
                 at.trellis_workspace
             );
             if profile.lanes == 2 {
-                assert_eq!(at.decode_graph - base.decode_graph, two_lane_decode_round, "{what}: the decode round's scratch past the seven-draft load's");
+                assert_eq!(
+                    at.decode_graph - base.decode_graph,
+                    two_lane_traversal + one_pass_at_two,
+                    "{what}: the decode round's scratch past the seven-draft load's"
+                );
                 assert_eq!(
                     at.decode_graph - planned_at(wide, 1).decode_graph,
-                    (DECODE_TOKEN_STAGING_WORDS + 1) * 4,
-                    "{what}: one lane's decode round holds the two-lane extended traversal, and one lane's token ids, slot and rope position"
+                    (DECODE_TOKEN_STAGING_WORDS + 1) * 4 + one_pass_at_two - one_pass_at_one,
+                    "{what}: one lane's decode round holds the two-lane extended traversal, and one lane's token ids, slot and rope position, \
+                     and the one pass's attention at one lane"
                 );
             }
         }

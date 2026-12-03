@@ -24,8 +24,14 @@
 // small-T tile, takes the route one chunk of the tile at a time (`attend_chunk`), in the chunk loop
 // of kernel/src/extended_attention.h; the vendored chunked small-T route is its oracle, byte for
 // byte (kernel/tests/test_hq_verify_chunked_exact.cu).
+//
+// GitHub #778: or both chunks at once (`attend_one_pass`): the append of all the call's columns
+// first, then one launch that decodes each K/V tile once for both chunks
+// (kernel/src/hq_verify_onepass.cuh), then each chunk's reducer as the chunk loop runs it. Its
+// partials, output and cache bytes are the chunk loop's, byte for byte (the same test).
 #pragma once
 
+#include "ignis_gqa_workspace.h"
 #include "process_environment.h"
 
 #include "core/arena.h"
@@ -137,5 +143,67 @@ struct PartialLaunch {
 // Launches the route's partial kernel (kernel/src/hq_decode_attention_ws.cu) as a programmatic
 // dependent of the launch before it. Throws std::runtime_error on a launch error.
 void launch_partials(const PartialLaunch &launch, cudaStream_t stream);
+
+// GitHub #778: whether the route serves a call in one pass: a call `serves_chunked` admits whose two
+// chunks share their split capacity at `envelope` (over hq-e8-2b they always do).
+bool serves_one_pass(std::int32_t q_heads, std::int32_t width, ninfer::DType cache_dtype,
+                     ninfer::ops::GqaExecutionEnvelope envelope);
+
+// GitHub #778: whether this binary holds the one pass's two kernels for the current device
+// (kernel/src/hq_decode_onepass_ws.cu, the sm_120a set), the one-pass kernel at the 80 registers a
+// thread its register split is built on (kernel/src/hq_verify_onepass.cuh, kHqOnePassLaunchRegs):
+// false where the CUDA runtime finds no image, the error consumed, or where the image holds another
+// count, which would leave the consumers' setmaxnreg waiting for registers that never come. Loads
+// both images. Called at load, outside any capture, where the load takes the route.
+bool one_pass_here();
+
+// GitHub #778: a call `serves_one_pass` admits in one pass, with the chunk loop's arguments and the
+// one pass's workspace (ignis_gqa_workspace.h `ignis_gqa_one_pass_workspace`, at the call's width,
+// lanes and split capacity): the append of every column's K/V, then both chunks' partials on the
+// route (`partials`), then each chunk's vendored reducer at its offset in `out`, each launch a
+// programmatic dependent of the one before it. The partials, `out` and the cache bytes are the
+// chunk loop's (`attend_chunk` per chunk), byte for byte. Lanes whose valid columns are
+// consecutive positions, as every verify round's are (the masked tail repeating the last valid
+// one). Throws std::invalid_argument on a call `serves_one_pass` refuses or a tensor of the wrong
+// shape; enqueues on `stream` and does not synchronize.
+void attend_one_pass(const ninfer::Tensor &q, const ninfer::Tensor &k, const ninfer::Tensor &v,
+                     const ninfer::Tensor &positions, const ninfer::Tensor &valid_columns,
+                     const ninfer::Tensor &kv_table_rows, const ninfer::Tensor &gate, float scale,
+                     const ninfer::PagedKVBatchLayerView &cache, ninfer::ops::GqaExecutionEnvelope envelope,
+                     const IgnisOnePassWorkspace &partials, ninfer::Tensor &out, cudaStream_t stream);
+
+// GitHub #778: the one pass's kernels' arguments (kernel/src/hq_verify_onepass.cuh), passed by
+// value: the chunk loop's for the call as a whole, its band and both chunks' partials.
+struct OnePassLaunch {
+  dim3 grid;  // the one-pass kernel's: (KV heads, split capacity, lanes)
+  const __nv_bfloat16 *q = nullptr;
+  const __nv_bfloat16 *k = nullptr;  // the round's new rows, [256, 4, W, B]
+  const __nv_bfloat16 *v = nullptr;
+  const std::int32_t *positions = nullptr;
+  std::uint8_t *codes_k = nullptr;
+  std::uint8_t *codes_v = nullptr;
+  std::uint8_t *meta_k = nullptr;
+  std::uint8_t *meta_v = nullptr;
+  __nv_bfloat16 *residual_k = nullptr;
+  __nv_bfloat16 *residual_v = nullptr;
+  std::uint32_t *ring_valid = nullptr;
+  const std::int32_t *block_tables = nullptr;
+  const std::int32_t *valid_columns = nullptr;
+  const std::int32_t *table_rows = nullptr;
+  std::int32_t table_stride = 0;
+  std::int32_t full_width = 0;  // the call's columns a lane, 9..16
+  std::int32_t logical_capacity = 0;
+  float scale = 0.0f;
+  __nv_bfloat16 *band_rows = nullptr;   // [lanes][role][KV head][8 columns][256]
+  std::uint32_t *band_valid = nullptr;  // [lanes]: bit j, the ring bit of chunk 1's column j's slot
+  __nv_bfloat16 *partial_acc[2] = {nullptr, nullptr};
+  float *partial_m[2] = {nullptr, nullptr};
+  float *partial_l[2] = {nullptr, nullptr};
+};
+
+// GitHub #778: launches the append kernel (grid (2 * KV heads, lanes)), then the one-pass kernel
+// (`launch.grid`) (kernel/src/hq_decode_onepass_ws.cu), each a programmatic dependent of the launch
+// before it. Throws std::runtime_error on a launch error.
+void launch_one_pass(const OnePassLaunch &launch, cudaStream_t stream);
 
 } // namespace ignis::hq_decode_attention

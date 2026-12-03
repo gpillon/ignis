@@ -10,16 +10,60 @@
 // gqa_attention_small_t_launch (src/ops/launcher/gqa_attention.h). Changed here: the loop runs at
 // every lane count, one lane included, which the vendored resolver sends to its prompt route
 // instead, and a chunk runs on ignis's route (kernel/src/hq_decode_attention.h `attend_chunk`) where
-// the round takes it (kernel/NOTICE).
+// the round takes it (kernel/NOTICE). GitHub #778: or the call runs on ignis's route in one pass
+// (`attend_one_pass`), which is ours.
 #include "extended_attention.h"
 
 #include "hq_decode_attention.h"
+#include "ignis_model.h"
 
 #include "ops/launcher/gqa_attention.h"
 
 #include <algorithm>
 
 namespace ignis::extended_attention {
+
+std::size_t workspace_bytes(Route route, ninfer::DType cache_dtype, ninfer::ops::GqaExecutionEnvelope envelope,
+                            std::int32_t lanes, std::int32_t width) {
+  if (route == Route::kOursOnePass) {
+    return ignis_gqa_one_pass_workspace_bytes(cache_dtype, envelope, lanes, width);
+  }
+  const std::int32_t tile = ninfer::ops::detail::gqa_small_t_chunk_tokens(cache_dtype);
+  return lanes == 1
+             ? ninfer::ops::gqa_attention_workspace_capacity_bytes(kIgnisGqaQHeads, cache_dtype, envelope, 1, 1, tile)
+             : ninfer::ops::gqa_attention_workspace_capacity_bytes(kIgnisGqaQHeads, cache_dtype, envelope, lanes,
+                                                                   width, width);
+}
+
+std::size_t reserved_bytes(ninfer::DType cache_dtype, ninfer::ops::GqaExecutionEnvelope envelope,
+                           std::int32_t extended_lanes, std::int32_t lanes, std::int32_t width, bool mixed) {
+  constexpr std::size_t kAlign = 256;  // each group's span, as DeviceArena::alloc_bytes aligns it
+  const auto aligned = [](std::size_t bytes) { return (bytes + kAlign - 1) / kAlign * kAlign; };
+  const bool one_pass = ignis::hq_decode_attention::serves_one_pass(kIgnisGqaQHeads, width, cache_dtype, envelope);
+  // An extended group of `e` lanes, on the larger of its routes.
+  const auto extended = [&](std::int32_t e) {
+    const std::size_t chunks = workspace_bytes(Route::kVendored, cache_dtype, envelope, e, width);
+    return one_pass ? std::max(chunks, workspace_bytes(Route::kOursOnePass, cache_dtype, envelope, e, width)) : chunks;
+  };
+  std::size_t bytes = 0;
+  for (std::int32_t e = 1; e <= extended_lanes; ++e) {
+    bytes = std::max(bytes, extended(e));
+  }
+  if (mixed) {
+    constexpr std::int32_t base_columns = IGNIS_BASE_SHAPE_DRAFT_TOKENS + 1;
+    for (const auto &mix : round_layout::kMixTable) {
+      const auto w = static_cast<std::int32_t>(mix[0]);
+      const auto n = static_cast<std::int32_t>(mix[1]);
+      if (w > extended_lanes || w + n > lanes) {
+        continue;
+      }
+      const std::size_t base = ninfer::ops::gqa_attention_workspace_capacity_bytes(
+          kIgnisGqaQHeads, cache_dtype, envelope, n, base_columns, base_columns);
+      bytes = std::max(bytes, aligned(extended(w)) + aligned(base));
+    }
+  }
+  return bytes;
+}
 
 void attend(Route route, const ninfer::Tensor &q, const ninfer::Tensor &k, const ninfer::Tensor &v,
             const ninfer::Tensor &positions, const ninfer::Tensor &valid_columns,
@@ -30,6 +74,14 @@ void attend(Route route, const ninfer::Tensor &q, const ninfer::Tensor &k, const
   const std::int32_t q_heads = q.ne[1];
   const std::int32_t width = q.ne[2];
   const std::int32_t lanes = q.ne[3];
+  if (route == Route::kOursOnePass) {
+    auto scope = workspace.scope();
+    const IgnisOnePassWorkspace partials = ignis_gqa_one_pass_workspace(
+        workspace, width, lanes, ignis_gqa_one_pass_splits(cache.dtype, envelope, width));
+    ignis::hq_decode_attention::attend_one_pass(q, k, v, positions, valid_columns, kv_table_rows, gate, scale, cache,
+                                                envelope, partials, out, stream);
+    return;
+  }
   const std::int32_t tile = ninfer::ops::detail::gqa_small_t_chunk_tokens(cache.dtype);
   for (std::int32_t begin = 0; begin < width; begin += tile) {
     const std::int32_t count = std::min(tile, width - begin);

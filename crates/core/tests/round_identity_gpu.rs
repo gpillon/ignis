@@ -257,6 +257,19 @@
 //! #721: `IGNIS_ROUND_IDENTITY_TIMING_TABLE=reverse` rides the same cells in
 //! the reverse order, so that legs alternating the two orders are mirrored.
 //!
+//! # The one pass (#778)
+//!
+//! On ignis's route an extended round runs its two 8-column chunks in one pass
+//! with the switch unset. The `extended-one-pass-off` arm captures the graphs
+//! under `IGNIS_EXTENDED_ONE_PASS=0`, one chunk at a time, and
+//! `extended-one-pass-off-mixed` the mixed graphs under it too, so that a mix's
+//! extended group replays the chunk loop beside its base group; both are held
+//! to the reference's tokens exactly, the two forms writing the same partials
+//! byte for byte, and every arm's capture says which form its extended rounds
+//! took ([`extended_attention`]). Every load runs at its own context, the
+//! envelope the attention splits by, under no rope scaling, so no profile's
+//! context reaches the comparison.
+//!
 //! # Narrow runs
 //!
 //! `IGNIS_ROUND_IDENTITY_LOADS` (a comma list of load names),
@@ -404,6 +417,15 @@ const ARMS: &[Arm] = &[
     // None: the trellis body's 24 GB load rides the mixed rounds every arm's sessions take
     // ([`MIXED_LOADS`]), and its 16 GB load, which holds no mix, captures none under the mixed
     // arms ([`mixed_graph_nodes`]).
+
+    // #778's arms, below this line.
+    // An extended round's attention on ignis's route one chunk at a time, the chunk loop, to which
+    // the unset switch's one pass is held at 1-4 lanes on the loads of two shapes: the two write the
+    // same partials byte for byte, so the tokens are equal, not ADR 0104's class. Then the same with
+    // the mixed rounds' graphs captured, so that a mix's extended group runs the chunk loop from its
+    // graph beside the base group, held to the reference's eager mixed rounds in one pass.
+    Arm { name: "extended-one-pass-off", switches: &[(EXTENDED_ONE_PASS, "0")], graphs: true },
+    Arm { name: "extended-one-pass-off-mixed", switches: &[(MIXED_ROUNDS, "1"), (EXTENDED_ONE_PASS, "0")], graphs: true },
 ];
 
 /// #713: the switch that captures the mixed rounds' graphs, read at capture;
@@ -518,6 +540,10 @@ const CROSSING_KINDS: [Round; 3] = [Round::Verify, Round::Cut, Round::Forced];
 /// #688: the switch that names the route of an extended round's attention,
 /// read at each capture ([`extended_attention`]).
 const EXTENDED_ATTENTION: &str = "IGNIS_EXTENDED_ATTENTION";
+/// #778: the switch that runs an extended round's two chunks on ignis's route
+/// in one pass (`1`, unset) or one at a time (`0`), read at each capture
+/// ([`extended_attention`]).
+const EXTENDED_ONE_PASS: &str = "IGNIS_EXTENDED_ONE_PASS";
 
 /// #687: the drafts a verify round of `width` lanes carries each lane on
 /// `load`: the load's window on a load of one shape; on a load of two, the
@@ -1192,15 +1218,32 @@ fn digest(sessions: &[Committed]) -> u64 {
 /// otherwise; an arm with no graph runs before the load's first capture, as
 /// the switch unset decides. Nothing on a load of one shape. So the arm on
 /// the vendored chunks, whose tokens equal the reference's, ran on them, and
-/// the reference and the `eager` arm on ignis's.
+/// the reference and the `eager` arm on ignis's. #778: on ignis's route, both
+/// chunks in one pass, unless the arm's capture read
+/// [`EXTENDED_ONE_PASS`]`=0` and ran them one at a time; so the arms on the
+/// chunk loop, whose tokens equal the reference's, ran on it, and every other
+/// arm on ignis's route in one pass.
 fn extended_attention(model: &Model, load: &Load, arm: &Arm, label: &str) {
     let vendored = arm.graphs && arm.switches.contains(&(EXTENDED_ATTENTION, "vendored"));
     let ours = model.hq_decode_attention() == HqDecodeAttention::Ours && !vendored;
     let want = load.two_shapes().then_some(if ours { HqDecodeAttention::Ours } else { HqDecodeAttention::Vendored });
     let got = model.extended_attention();
     assert_eq!(got, want, "{label}: arm `{}`: the route of the extended round's attention", arm.name);
+    let chunk_loop = arm.graphs && arm.switches.contains(&(EXTENDED_ONE_PASS, "0"));
+    let one_pass = model.extended_one_pass();
+    assert_eq!(
+        one_pass,
+        (got == Some(HqDecodeAttention::Ours)).then_some(!chunk_loop),
+        "{label}: arm `{}`: whether ignis's route runs the extended round's chunks in one pass",
+        arm.name
+    );
     if let Some(route) = got {
-        println!("round_identity_gpu {label}: arm `{}`: the extended round attends on the {} chunks", arm.name, route.as_str());
+        let how = match one_pass {
+            Some(true) => ", both in one pass",
+            Some(false) => ", one at a time",
+            None => "",
+        };
+        println!("round_identity_gpu {label}: arm `{}`: the extended round attends on the {} chunks{how}", arm.name, route.as_str());
     }
 }
 

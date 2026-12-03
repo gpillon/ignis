@@ -1063,6 +1063,51 @@ pub enum SchedEvent {
         /// than either width, still says which one it was cut at.
         solo: bool,
     },
+    /// `request`'s queue for the prefill lane changed (spec #767, GitHub
+    /// #770): an overtake passed it, its first prefill call started, or a
+    /// call of it started that differs from the one before in whether it
+    /// overtakes. Every request has one when its first call starts, with the
+    /// overtake share at 0 too; a request passed and then cancelled before
+    /// any call still has its passes. The last one says what the request log
+    /// reports.
+    PrefillQueue { request: RequestId, queue: PrefillQueue },
+    /// An overtake ended (spec #767, GitHub #770): its members finished
+    /// their prefill, passing `holder`, the prompt holding the prefill lane,
+    /// or a call of it failed, or none of them has prefill left (a cancel, a
+    /// move off the device). One per overtake, however many calls it took:
+    /// `call_micros` is the wall time of all of them, which the share
+    /// counted.
+    Overtake {
+        holder: RequestId,
+        members: Vec<RequestId>,
+        /// Wall time of the overtake's calls, in microseconds.
+        call_micros: u64,
+        /// The overtake share's balance against the holder after it, in
+        /// microseconds: what the share still allows (the holder's own
+        /// prefill time times `share / (1 - share)`) less what overtakes
+        /// spent. Negative while an overrun is paid back by the holder's
+        /// next chunks.
+        balance_micros: i64,
+        /// Whether it ended on a failed call, its first or a later one.
+        failed: bool,
+    },
+}
+
+/// How a request queued for the prefill lane (spec #767, GitHub #770): what
+/// [`SchedEvent::PrefillQueue`] reports and the request log's prefill fields
+/// say.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrefillQueue {
+    /// Time from the request's submission to the start of its first prefill
+    /// call, in microseconds, whether that call lands or fails; `None` until
+    /// it starts.
+    pub wait_micros: Option<u64>,
+    /// Whether its latest prefill call is an overtake's: it passed the
+    /// prefill lane's holder.
+    pub overtook: bool,
+    /// How many overtakes passed it while it waited and could have overtaken
+    /// too, having arrived before them.
+    pub passed: u32,
 }
 
 /// Errors from submitting a request.

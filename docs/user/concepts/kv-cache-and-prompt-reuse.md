@@ -108,8 +108,8 @@ refuses an admission, and in KV-RAM it is discarded before any evicted live
 sequence. It goes only for a request it can let in: one that has to wait
 anyway, behind work ranked above it or for a sequence that cannot move yet,
 leaves it on the device for the requests that reuse it, and so does a prompt
-head that has no room to come back from KV-RAM (from 0.11.2; 0.11.1 gives it
-up in both cases). A move that starts and then fails can still cost it. On
+head that has no room to come back from KV-RAM. A move that starts and then
+fails can still cost it. On
 the device, prompt checkpoints go before retained prefixes, the
 least recently used first within each: a checkpoint serves one conversation's
 next turn, a retained prefix every later request that opens with the same
@@ -126,8 +126,7 @@ lanes keep generating, and it resumes bit-exact where it stopped. The room a
 move makes counts the prompt pages the sequence left behind for reuse once only
 retained state holds them, so a request that published its prompt's head moves
 as readily as one that did not; pages several moved sequences share count once
-they have all moved (from 0.11.2; 0.11.1 counts them for none of them, and the
-request waits for those sequences to end). With KV-disk
+they have all moved. With KV-disk
 on, no evicted live sequence is discarded to make room; when every tier is full
 of live work the new request waits in the queue
 ([KV-disk](../configuration/kv-disk.md)).

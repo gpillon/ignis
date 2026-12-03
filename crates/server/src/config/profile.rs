@@ -183,8 +183,13 @@ pub const NONE_PROFILE: &str = "none";
 /// choice over a `vram.headroom_bytes` trade that would have reached ~864K
 /// tokens with speculation off instead. Re-measured the same way on
 /// 2026-10-21 (GitHub #335), once the prompt planes were gone and the token
-/// embedding had moved to host memory: 917,504 holds, 950,272 is refused by
-/// 59 MB (finding 2026-10-21-prefill-attention-without-prompt-planes). The
+/// embedding had moved to host memory: 917,504 held and 950,272 was refused
+/// by 59 MB (finding 2026-10-21-prefill-attention-without-prompt-planes).
+/// It asks for 1,048,576, the most the 27B's attention serves
+/// (`ignis_core::kv_format::GQA_MAX_VISIBLE_KEYS`), the owner's choice
+/// (GitHub #778): the plan holds it unadapted with at least 29,702 MiB free
+/// at start under the FP8 exception weights (planned 2026-11-30), and a start
+/// with less adapts the context down (ADR 0063). The
 /// 27B prefills 2,048 tokens a chunk (GitHub #341): with vision on the
 /// encoder sizes the workspace arena, so the plan is the same byte for byte
 /// as at 1,024, and against 1,024 it measured +1.9% / +2.2% cold prefill at
@@ -215,7 +220,7 @@ pub const NONE_PROFILE: &str = "none";
 /// cache (>= 15 GiB; it measured ~16.6 GiB) and the context. Past the
 /// checkpoint's trained 262,144 positions the 27B's text rotary table needs
 /// YaRN, which its leg does not spell out: `model.rope_scaling` defaults to
-/// `auto`, the factor `max_context / 262,144` (3.5 at 917,504). Flash-Next
+/// `auto`, the factor `max_context / 262,144` (4 at 1,048,576). Flash-Next
 /// resolves the same way over its 589,824: 2.25 (ADR 0057, ADR 0059).
 /// `vram.headroom_bytes`'s 1536 MiB hardcoded
 /// default (finding 2026-10-09-vram-headroom-wddm-paging) still holds for
@@ -381,7 +386,7 @@ const BUILT_IN: &str = r#"{
             "qwen38": { "headroom_bytes": "1200M" }
         },
         "model": {
-            "qwen38": { "max_context": 917504, "prefill_chunk": 2048 },
+            "qwen38": { "max_context": 1048576, "prefill_chunk": 2048 },
             "qwen38flashnext": { "max_context": 589824, "prefill_chunk": 8192 }
         },
         "vision": { "residency": "host", "qwen38": { "enabled": true } },
@@ -670,7 +675,9 @@ mod tests {
         assert_eq!(rtx5090.get(headroom, Some(ModelFamily::Qwen38_27b)).unwrap().raw, "1200M");
 
         let max_context = field("model", "max_context").unwrap();
-        assert_eq!(rtx5090.get(max_context, Some(ModelFamily::Qwen38_27b)).unwrap().raw, "917504");
+        assert_eq!(rtx5090.get(max_context, Some(ModelFamily::Qwen38_27b)).unwrap().raw, "1048576");
+        // GitHub #778: the most visible keys the 27B's attention serves over hq-e8-2b.
+        assert_eq!(ignis_core::kv_format::GQA_MAX_VISIBLE_KEYS.to_string(), "1048576", "the 27B's context is its envelope's");
         assert_eq!(rtx5090.get(max_context, Some(ModelFamily::FlashNext)).unwrap().raw, "589824");
 
         let rope = field("model", "rope_scaling").unwrap();
@@ -803,7 +810,7 @@ mod tests {
             assert!(fitted.settings().model.rope_scaling.is_auto());
             fitted.rope_scaling
         };
-        assert_eq!(table("rtx5090", ModelFamily::Qwen38_27b).factor(), 3.5, "917,504 / 262,144");
+        assert_eq!(table("rtx5090", ModelFamily::Qwen38_27b).factor(), 4.0, "1,048,576 / 262,144");
         assert_eq!(table("rtx5090", ModelFamily::FlashNext).factor(), 2.25, "589,824 / 262,144");
         assert_eq!(table("rtxpro6000", ModelFamily::Qwen38_27b).factor(), 4.0);
         assert_eq!(table("rtxpro6000", ModelFamily::FlashNext).factor(), 4.0);

@@ -247,7 +247,7 @@ pub enum AdaptError<E> {
 /// The contexts the ladder plans from `from` at `context_step` tokens a step
 /// (ADR 0063): `from` itself, then every multiple of the step below it,
 /// down to one step -- 262,144, 196,608, 131,072, 65,536 on the 16 GB
-/// profile at the default step; 917,504 down 65,536 at a time on the
+/// profile at the default step; 1,048,576 down 65,536 at a time on the
 /// 5090's. A context at or below one step is its own only candidate. The
 /// step is nonzero (`model.adapt_context_step` is validated so).
 pub fn contexts(from: u32, context_step: u32) -> Vec<u32> {
@@ -862,9 +862,9 @@ mod tests {
         assert_eq!(contexts(100, 64), [100, 64]);
     }
 
-    /// Decision 5: on the 5090, a start that fits today -- 917,504 by a
-    /// hair, its pool short of a spare reservation -- plans once and adapts
-    /// nothing.
+    /// Decision 5: on the 5090, a start that fits by a hair, its pool short
+    /// of a spare reservation, plans once and adapts nothing (917,504 tokens,
+    /// a sample start: the profile asks 1,048,576).
     #[test]
     fn a_5090_plan_that_fits_by_a_hair_adapts_nothing() {
         let start = values(917_504, 8);

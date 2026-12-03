@@ -20,8 +20,8 @@ use crate::admission::AdmissionResources;
 use crate::gdn::GdnState;
 use crate::prefix::PrefixId;
 use crate::types::{
-    BackfillClass, BoundaryLifetime, ComputeError, LaneId, RequestClass, RequestId, RequestInput,
-    RequestState, ReuseBoundary, SpecCounters, TokenId,
+    BackfillClass, BoundaryLifetime, ComputeError, LaneId, PrefillQueue, RequestClass, RequestId,
+    RequestInput, RequestState, ReuseBoundary, SpecCounters, TokenId,
 };
 
 /// What a request's claim on a shared prefix reports, decided when it claims
@@ -284,6 +284,15 @@ pub struct Request {
     /// line the scheduler logs when it ends the request names beside the
     /// last one's where the two differ. Reset with `prefill_failures`.
     pub prefill_first_error: Option<ComputeError>,
+    /// How the request queued for the prefill lane (spec #767, GitHub #769,
+    /// #770): its passes (at the scheduler's `overtake_max_passes` it goes
+    /// first in the next overtake), its wait and whether its latest call
+    /// overtook, as the scheduler last reported them.
+    pub queue: PrefillQueue,
+    /// When the scheduler took the request in, until its first prefill call
+    /// starts (GitHub #770): the wait runs from here to that call, and is
+    /// taken once.
+    pub submitted_at: Option<std::time::Instant>,
 }
 
 /// A request's progress through its grammar before its first token (GitHub
@@ -350,6 +359,8 @@ impl Request {
             cancelled: false,
             prefill_failures: 0,
             prefill_first_error: None,
+            queue: PrefillQueue::default(),
+            submitted_at: None,
         }
     }
 
@@ -702,6 +713,27 @@ impl Request {
     /// complete request may be dealt a decode lane.
     pub fn prefill_complete(&self) -> bool {
         self.prefill_progress as usize >= self.input.tokens.len()
+    }
+
+    /// Whether this request is part-way through its prefill and staying
+    /// put: `Prefilling` with prompt left, not moving between tiers. The
+    /// first such request holds the prefill lane (ADR 0018), the one
+    /// overtakes pass (GitHub #769).
+    pub fn mid_prefill(&self) -> bool {
+        self.state == RequestState::Prefilling && !self.prefill_complete() && !self.moving
+    }
+
+    /// Whether this request already holds the claim it resumes from: a
+    /// shared prefix, a retained checkpoint in any tier, or the sequence a
+    /// restore from the disk built (spec vram-budget/03). Its prefill starts
+    /// there, and it never claims again: a second claim would count the
+    /// entry's holds twice and pin it for good, as its release happens once.
+    pub fn holds_claim(&self) -> bool {
+        self.prefix_entry.is_some()
+            || self.checkpoint_publisher.is_some()
+            || self.kv_ram_claim.is_some()
+            || self.disk_claim.is_some()
+            || self.resident
     }
 
     /// Whether this request's lane waits on every prefill chunk (GitHub

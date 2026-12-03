@@ -71,10 +71,29 @@ request, where it means `Agent`.
 
 **Prefill lane**:
 The single global prefill slot: exactly one request at a time holds
-device-resident **prefill progress** and consumes chunks, and every other
-prefill queues behind it. It is a slot, not a promise about decode: whether
-decoding continues while it runs is decided by **prefill/decode
+device-resident **prefill progress** across calls and consumes chunks, and
+every other prefill queues behind it; only an **overtake** passes it, at a
+chunk boundary. It is a slot, not a promise about decode:
+whether decoding continues while it runs is decided by **prefill/decode
 interleaving**, not by this term (ADR 0018).
+
+**Overtake**:
+At a chunk boundary of the **prefill lane**'s holder, waiting requests whose
+uncached tail fits one chunk run their whole remaining prefill in the next
+prefill call instead of the holder's next chunk, then decode on a lane; the
+holder keeps its state on the device and resumes at its exact offset. Who may,
+together with whom, in which order and how often a waiter is passed: the
+configuration guide's
+[overtakes](docs/user/configuration/context-and-speculation.md#overtakes) and
+`crates/core/src/concrete/overtake.rs` (ADR 0018).
+_Avoid_: borrow (temporal credit's word in admission), queue pass, preemption.
+
+**Overtake share**:
+What overtakes may take from one holder: an overtake starts only while their
+wall time against it is below the holder's own prefill time times
+`s / (1 - s)`, `model.overtake_share`; the account starts again when the
+holder changes or leaves the device. The **decode share**'s counterpart for
+waiting prompts.
 
 **Admission state machine**:
 The fairness machinery (protection, backfill class, temporal credit, frontier

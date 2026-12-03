@@ -228,18 +228,43 @@ the other. They are no configuration fields: `GET /v1/config` and
 - `IGNIS_EXTENDED_ATTENTION=ours|vendored` picks, at each
   capture of the decode graphs, the attention route of the extended round (a
   DFlash2 load of the 27B past 7 draft tokens, `IGNIS_ROUND_SHAPE` below). Its
-  9 to 16 columns a lane run in chunks of 8 columns (of 6 over `bf16` KV),
-  each chunk reading the keys and values the one before appended. Unset, or
-  `ours`: wherever the load's decode and verify rounds take ignis's own route
-  (`IGNIS_HQ_DECODE_ATTENTION` above), the extended round's chunks take it
-  too; `vendored` runs them on the vendored chunked route, the comparison a
-  speed measurement of the two needs. The bytes are the same
-  (`ignis_kernel_hq_verify_chunked_exact_test`), so are the tokens (the round
-  identity test below, arm `extended-attention-vendored`). Everywhere the
-  load's rounds take the vendored route, the extended round's chunks are the
-  vendored ones whatever the variable says. A load at 7 drafts or fewer, an
-  MTP load and Flash-Next never read it; any other value refuses the load,
-  naming the variable.
+  9 to 16 columns a lane are two chunks of 8 columns (of 6 over `bf16` KV),
+  chunk 1's queries seeing the keys and values chunk 0's columns append.
+  Unset, or `ours`: wherever the load's decode and verify rounds take ignis's
+  own route (`IGNIS_HQ_DECODE_ATTENTION` above), the extended round's chunks
+  take it too, both in one pass (`IGNIS_EXTENDED_ONE_PASS` below); `vendored`
+  runs them on the vendored chunked route, one chunk after the other, each
+  reading the whole window, the comparison a speed measurement of the two
+  needs. The bytes are the same (`ignis_kernel_hq_verify_chunked_exact_test`),
+  so are the tokens (the round identity test below, arm
+  `extended-attention-vendored`). Everywhere the load's rounds take the
+  vendored route, the extended round's chunks are the vendored ones whatever
+  the variable says. A load at 7 drafts or fewer, an MTP load and Flash-Next
+  never read it; any other value refuses the load, naming the variable.
+- `IGNIS_EXTENDED_ONE_PASS=0|1` picks, at each capture of the
+  decode graphs, how the extended round's two chunks run on ignis's own route.
+  Unset, or `1`: in one pass,
+  an append kernel first storing every column of the round and saving the
+  residual-window rows chunk 1's columns overwrite, then one kernel that
+  decodes each key and value tile of the window once for both chunks; `0`: the
+  chunk loop, one launch a chunk, each decoding the whole window again, the
+  comparison a speed measurement of the one pass needs. The bytes are the
+  same, output, cache and both chunks' partials
+  (`ignis_kernel_hq_verify_chunked_exact_test`, past 696,320 keys
+  `ignis_kernel_hq_long_window_test`), so are the tokens (the round identity
+  test below, arms `extended-one-pass-off` and `extended-one-pass-off-mixed`).
+  The one pass runs on Blackwell's arch-specific build alone (an RTX 50 or RTX
+  PRO card); wherever the extended round's chunks are the vendored ones
+  (`IGNIS_EXTENDED_ATTENTION` above), the variable moves nothing. The VRAM plan
+  reserves the one pass's workspace, both chunks' partials at once, on every
+  card and under either value, since the variable is read after the plan. A
+  load at 7 drafts
+  or fewer, an MTP load and Flash-Next never read it; any other value refuses
+  the load, naming the variable. `ignis_kernel_hq_verify_chunked_exact_test`
+  first launches the one pass 32,768 times back to back on each of five shapes
+  of short lanes, each 64 launches waited for at most 10 s, and fails naming
+  the launch that did not finish; `IGNIS_HQ_ONEPASS_SOAK=<n>` makes it launch
+  the one pass n times the same way before each of its 302 shapes' own runs.
 - `IGNIS_FP8_GEMV_PAIRED=0` gives the 27B's grouped q, k, gate
   and v exception projection under `fp8` exception weights its one-row GEMV
   back, one output row a warp, the comparison a speed measurement of the

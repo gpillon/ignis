@@ -24,7 +24,13 @@
 //!    incomplete, it alone is served on every following `advance()` (`the
 //!    rest queue`, `run_admission`'s candidates are unaffected — a request
 //!    that already finished prefilling in an earlier tick is still dealt a
-//!    lane normally) until it finishes. `RequestState::Prefilling` is
+//!    lane normally) until it finishes — save for an **overtake** (GitHub
+//!    #769, `concrete/overtake.rs`): at its chunk boundary, with `overtake_share`
+//!    above 0, a waiting request whose whole uncached tail fits one chunk
+//!    may take the call instead, beside others up to one chunk in all (GitHub
+//!    #772), finishing its prefill in it, or in the calls
+//!    its own publish and capture cuts need, back to back (GitHub #771), and
+//!    the holder resumes at its offset on the next. `RequestState::Prefilling` is
 //!    therefore **durable**: [`Request::prefill_progress`] carries how far a
 //!    request has gotten, and [`Request::prefill_complete`] is what
 //!    `run_admission` gates a lane deal on — a half-prefilled request is
@@ -53,7 +59,10 @@
 //!    time. Nothing is held while no lane is decoding, after a prompt's last
 //!    chunk (the next one is a newcomer's, which is not made to wait for
 //!    lanes that already had their turn) or after a chunk at the solo width
-//!    (no lane was decoding while it ran). **Cancel is abort, not suspend**:
+//!    (no lane was decoding while it ran). An overtaking call holds the
+//!    next call, its overtake's own or the holder's chunk, as one of the
+//!    holder's own does. **Cancel is
+//!    abort, not suspend**:
 //!    the in-flight chunk finishes, then the sequence is aborted and its KV
 //!    pages, GDN slot and conv taps are released. **The phase ends with a
 //!    hand-off** (GitHub #518, [`crate::scheduler::Scheduler::advance_with`]):
@@ -152,6 +161,12 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod overtake;
+mod prefill_entry;
+
+use overtake::Overtakes;
+use prefill_entry::EntryRules;
+
 use crate::checkpoint::{
     CheckpointCapture, CheckpointEntry, CheckpointPool, KV_RAM_RESTORE_FLOOR_TOKENS,
     RetainedKind, RetainedStateOperation, ReuseSource, TierList, TierSet, TiersByKind,
@@ -169,7 +184,7 @@ use crate::host::{
 };
 use crate::identity::{MatchKey, MediaKey, PromptContent, PromptKeys};
 use crate::prefix::{PrefixCache, PrefixId, Retention, SpilledPrefixId};
-use crate::request::{CaptureLink, PrefixReuse, Request};
+use crate::request::{CaptureLink, Request};
 use crate::retained_slot::{RetainedHolder, RetainedSkip, RetainedSlotLedger};
 use crate::scheduler::{
     CheckpointClaim, Compute, DecodeJob, DecodeOutcome, DiskBlob, DiskBlobMeta, DiskEvent, DiskOp, DiskOutcome,
@@ -261,6 +276,18 @@ pub struct SchedulerConfig {
     /// `t * share / (1 - share)`, unless no lane is decoding, when it runs at
     /// once. 0 is ADR 0018's one decode round per chunk; it must be below 1.
     pub decode_share: f64,
+    /// The **overtake share** (spec #767, GitHub #769): the part of the
+    /// prefill lane holder's prefill time that **overtakes** may take. At a
+    /// chunk boundary of the holder, a waiting request whose whole uncached
+    /// tail fits one chunk may run it in the next prefill call instead, while
+    /// the wall time overtakes have spent against the holder is below the
+    /// holder's own prefill time so far times `share / (1 - share)`. 0 is
+    /// none, scheduling exactly as without it; it must be below 1.
+    pub overtake_share: f64,
+    /// How many overtakes may pass a waiting request that could have
+    /// overtaken too, having arrived before them (GitHub #769), before it
+    /// goes first in the next one. At least 1.
+    pub overtake_max_passes: u32,
     /// Cross-request state reuse (GitHub #186, ADR 0029; the operator's
     /// `--reuse-prompt`). On by default. Off means exactly nothing happens:
     /// no request captures a prompt checkpoint and none claims one, so a cold
@@ -342,6 +369,17 @@ pub const DEFAULT_SERVING_CHUNK_TOKENS: u32 = 1024;
 /// with [`FinishReason::Error`].
 pub const MAX_PREFILL_ATTEMPTS: u32 = 3;
 
+/// The overtake share `ignis-server` runs with when nothing sets one, in
+/// percent (spec #767, GitHub #777): the value measured on the RTX 5090
+/// (docs/findings/2026-12-02-the-overtake-share-measured-on-the-rtx-5090.md),
+/// the server's `model.overtake_share`. The scheduler's own default stays 0.
+pub const DEFAULT_OVERTAKE_SHARE_PERCENT: u32 = 25;
+
+/// How many overtakes may pass a waiting request by default before it goes
+/// first in the next one (spec #767, GitHub #769): the scheduler's default
+/// and the server's `model.overtake_max_passes`.
+pub const DEFAULT_OVERTAKE_MAX_PASSES: u32 = 2;
+
 /// What a prefill job claimed, as the line a failed request leaves names it
 /// (GitHub #598): a shared prefix, a prompt checkpoint and where it lives, or
 /// nothing.
@@ -385,7 +423,12 @@ fn media_keys(input: &RequestInput) -> Vec<MediaKey> {
 /// remainder already narrower than it — is left as it is, and the leaf fails
 /// that question loudly.
 fn chunk_take(r: &Request, serving_chunk: u32) -> u32 {
-    let start = r.prefill_progress;
+    chunk_take_from(r, r.prefill_progress, serving_chunk)
+}
+
+/// [`chunk_take`] for `r`'s chunk starting at `start` rather than at its
+/// progress: what a claim not yet taken would leave it (GitHub #769).
+fn chunk_take_from(r: &Request, start: u32, serving_chunk: u32) -> u32 {
     let remaining = r.input.tokens.len() as u32 - start;
     let take = remaining.min(serving_chunk);
     let take = match &r.input.multimodal {
@@ -556,6 +599,8 @@ impl Default for SchedulerConfig {
             // widened behind its back.
             solo_chunk_tokens: None,
             decode_share: 0.0,
+            overtake_share: 0.0,
+            overtake_max_passes: DEFAULT_OVERTAKE_MAX_PASSES,
             // GitHub #186: on by default (ADR 0029), with a slot per lane -- a
             // fixed test default, not the server's (`--reuse-retained-device` and
             // `--reuse-retained-host`, GitHub #281). A test that wants exhaustion
@@ -802,6 +847,9 @@ pub struct ConcreteScheduler {
     clock: Clock,
     /// Until when the decode share holds the next prefill chunk (GitHub #306).
     prefill_held_until: Option<Instant>,
+    /// The overtake share's account against the prefill lane's holder, and
+    /// the overtake under way (GitHub #769).
+    overtakes: Overtakes,
     // ── KV-disk, Tier 2 (spec vram-budget/03, ADR 0045) ─────────────────
     /// The disk tier's ledger, or `None` on a load without it.
     disk: Option<DiskTier>,
@@ -876,6 +924,12 @@ impl ConcreteScheduler {
             "the decode share must be in [0, 1), got {}",
             config.decode_share
         );
+        assert!(
+            (0.0..1.0).contains(&config.overtake_share),
+            "the overtake share must be in [0, 1), got {}",
+            config.overtake_share
+        );
+        assert!(config.overtake_max_passes > 0, "a waiting request must be passable at least once");
         Self {
             capacity: AdmissionResources {
                 lanes: N_DECODE_LANES as u32,
@@ -923,6 +977,7 @@ impl ConcreteScheduler {
             last_error: None,
             clock: Arc::new(Instant::now),
             prefill_held_until: None,
+            overtakes: Overtakes::default(),
         }
     }
 
@@ -2293,6 +2348,19 @@ impl ConcreteScheduler {
     /// allocation error instead of an admission refusal the tier can act
     /// on).
     fn fits_for_materialization(&self, r: &Request) -> bool {
+        self.fits_for_materialization_of(r.resources.kv_pages)
+    }
+
+    /// [`Self::fits_for_materialization`] for a reservation of `kv_pages`: a
+    /// request's once its claim, not yet taken, shrinks it (GitHub #769).
+    fn fits_for_materialization_of(&self, kv_pages: u32) -> bool {
+        self.sequences_fit(kv_pages, 1)
+    }
+
+    /// [`Self::fits_for_materialization_of`] for `sequences` new sequences
+    /// reserving `kv_pages` in all: the members of one overtake together
+    /// (GitHub #772).
+    fn sequences_fit(&self, kv_pages: u32, sequences: u32) -> bool {
         let materialized = AdmissionResources {
             lanes: 0,
             kv_pages: self.kv_used_pages,
@@ -2301,9 +2369,9 @@ impl ConcreteScheduler {
         };
         let additional = AdmissionResources {
             lanes: 0,
-            kv_pages: r.resources.kv_pages,
+            kv_pages,
             backend_pages: 0,
-            resident_slots: 1,
+            resident_slots: sequences,
         };
         admission_resources_fit(&materialized.add(&additional), &self.capacity)
     }
@@ -2335,6 +2403,9 @@ impl ConcreteScheduler {
             return;
         }
         self.requests[idx].resident = false;
+        // GitHub #769: a holder of the prefill lane that leaves the device
+        // ends the overtakes against it.
+        self.overtakes.left_device(self.requests[idx].id);
         self.resident_slots_used = self.resident_slots_used.saturating_sub(1);
         self.kv_used_pages = self
             .kv_used_pages
@@ -4945,6 +5016,7 @@ impl Scheduler for ConcreteScheduler {
         // (`Request::publish_point` walks both in prompt order). This stays
         // the opener's page floor, and the block joins it there.
         request.publish_tokens = publish_tokens;
+        request.submitted_at = Some(self.now());
         // ADR 0029 (GitHub #306): where the opener's
         // page rides the capture, a request that can capture publishes nothing
         // at its floor -- that prefix's image would serve only a prompt parting
@@ -5058,13 +5130,18 @@ impl Scheduler for ConcreteScheduler {
         let width = self.chunk_width();
         let solo = width > self.config.serving_chunk_tokens;
         let held = self.prefill_held();
-        let active = self
-            .requests
-            .iter()
-            .position(|r| !held && r.state == RequestState::Prefilling && !r.prefill_complete() && !r.moving);
-        let batch: Vec<usize> = match active {
-            Some(idx) => vec![idx],
-            None => {
+        // GitHub #771: an overtake under way runs its members' remainders
+        // first, back to back, once the decode share's hold is out; its
+        // members may be older than the holder, so they are named rather
+        // than found as the holder is below.
+        let remainder = if held { None } else { self.overtake_remainder(&mut events) };
+        let active = if held { None } else { self.prefill_lane_holder() };
+        let batch: Vec<usize> = match (remainder, active) {
+            (Some(members), _) => members,
+            // GitHub #769: at the holder's chunk boundary an overtake may run
+            // instead, its call carrying its members alone.
+            (None, Some(idx)) => self.overtake_at(idx, width, &mut events).unwrap_or_else(|| vec![idx]),
+            (None, None) => {
                 let mut b: Vec<usize> = self
                     .requests
                     .iter()
@@ -5074,284 +5151,9 @@ impl Scheduler for ConcreteScheduler {
                     .collect();
                 b.sort_by_key(|&i| (self.requests[i].class, self.requests[i].id));
                 b.truncate(self.config.max_prefill_batch);
-
-                // core-07 — sibling prefix claim: a *fresh* candidate
-                // claims the longest cached prefix of its prompt (skipping
-                // the redundant prefill — its first job carries only the
-                // tail, and its own reservation shrinks to the tail + max:
-                // the shared entry's pages are charged to the pool once,
-                // for every claimant). Runs *before* the P4-07 gating loop
-                // below, which must see this reduced reservation — not the
-                // unclaimed one — or it would charge (and evict for) pages
-                // the claimant was never actually going to reserve.
-                for &i in &b {
-                    // A request that already holds a claim (from a prior
-                    // advance, whose prefill failed and is retried) keeps
-                    // it: re-claiming would double-count the entry's
-                    // refcount and the `sibling_prefix_reused_tok` counter,
-                    // and pin the entry forever (the release happens once,
-                    // at completion).
-                    // GitHub #190: a KV-RAM claimant holds no prefix, so the
-                    // checkpoint claim is what says it already chose.
-                    // Spec vram-budget/03: and one whose state came back from
-                    // the disk already stands on its own sequence.
-                    if self.requests[i].prefix_entry.is_some()
-                        || self.requests[i].checkpoint_publisher.is_some()
-                        || self.requests[i].resident
-                    {
-                        continue;
-                    }
-                    // GitHub #186 (ADR 0029) — longest reuse wins. A retained
-                    // prompt checkpoint reaches all the way to a finished
-                    // conversation's generation opener; a sibling prefix
-                    // stops at a page boundary. The checkpoint is *peeked*
-                    // first and used as the floor the prefix claim has to
-                    // beat, because claiming a prefix is not free — it pins
-                    // the entry and counts a skip — so a prefix that reaches
-                    // no further must never be claimed at all.
-                    // One walk of the prompt answers all four questions below.
-                    let keys = self.reuse_keys(i);
-                    let lookup = self.checkpoints.lookup(&keys);
-                    // GitHub #222: a publisher's liveness, read once for this
-                    // look rather than per entry, and by one test for the
-                    // prefix walk's misses and the claim's hit below.
-                    let live = self.live_requests();
-                    let finished = |publisher: RequestId| live.binary_search(&publisher).is_err();
-                    let peek = self.prefix.peek(&keys, &finished);
-                    // A KV-RAM checkpoint has to beat every device reuse by
-                    // its restore floor, a prefix's included (GitHub #190).
-                    let mut device_prefix = peek.device_tokens;
-                    let spilled = peek.spilled.map(|s| (s.id, s.length_tokens));
-                    // GitHub #222: each lookup's misses, in the tiers its kind
-                    // can be hit in on this load; the prefix walk's from before
-                    // a block comes back from KV-RAM below.
-                    let tiers = self.hit_tiers();
-                    self.requests[i].pending_misses = TiersByKind::new(
-                        lookup.misses(tiers.of(RetainedKind::Checkpoint)),
-                        peek.misses(tiers.of(RetainedKind::Prefix)),
-                    );
-                    let mut retained = self.claimable(self.checkpoints.select(&lookup, device_prefix));
-                    // GitHub #190: a retained prefix only KV-RAM still holds
-                    // comes back to the device when it beats every device
-                    // reuse by the restore floor and every KV-RAM checkpoint
-                    // outright — and from then on the burst shares it there.
-                    let mut returned_from_kv_ram = false;
-                    if let Some((spilled, length)) = spilled {
-                        let device_checkpoint =
-                            lookup.longest_in(ReuseSource::Device).map_or(0, |m| m.tokens);
-                        let kv_ram_checkpoint = retained
-                            .as_ref()
-                            .filter(|m| m.source == ReuseSource::KvRam)
-                            .map_or(0, |m| m.tokens);
-                        let best_on_device = device_prefix.max(device_checkpoint);
-                        if length >= best_on_device.saturating_add(KV_RAM_RESTORE_FLOOR_TOKENS)
-                            && length > kv_ram_checkpoint
-                            && self.return_prefix(spilled, &mut events)
-                        {
-                            device_prefix = length;
-                            returned_from_kv_ram = true;
-                            retained = self.claimable(self.checkpoints.select(&lookup, device_prefix));
-                        }
-                    }
-                    let floor = retained.as_ref().map_or(0, |m| m.tokens);
-                    let claimed = self
-                        .prefix
-                        .claim_longer_than(&keys, floor);
-                    if let Some(claim) = claimed {
-                        // GitHub #188: a claim moves a *retained* prefix to
-                        // the back of the LRU order (a no-op on a live
-                        // sibling's). A system block a burst is still arriving
-                        // against must not be the first victim merely because
-                        // it was published long ago.
-                        let now = self.now();
-                        self.prefix.touch_retained(claim.id, self.tick, now);
-                        let r = &mut self.requests[i];
-                        r.prefix_entry = Some(claim.id);
-                        r.prefix_publisher = Some(claim.publisher);
-                        r.shared_prefix_tokens = claim.tokens;
-                        r.shared_pages = claim.pages;
-                        r.prefill_progress = claim.tokens; // the shared head is already warm
-                        r.gdn = claim.gdn; // core-02: resume at the shared boundary
-                        // Shrink the claimant's own reservation by the
-                        // shared prefix's pages (the entry now owns them —
-                        // charged once, for every claimant). `ceil((prompt
-                        // + max) / pt) - shared_pages` equals `ceil((tail +
-                        // max) / pt)`: the shared head is page-aligned, so
-                        // subtracting its whole pages is exact.
-                        r.resources.kv_pages = r.resources.kv_pages.saturating_sub(claim.pages);
-                        // GitHub #445: reported by the chunk that lands the
-                        // claim, as a checkpoint's reuse is, so a claim given
-                        // up while its request waits for room reports nothing.
-                        r.prefix_reuse = Some(PrefixReuse {
-                            tokens: claim.tokens,
-                            retained: finished(claim.publisher),
-                            source: if returned_from_kv_ram { ReuseSource::KvRam } else { ReuseSource::Device },
-                        });
-                    } else if let Some(m) = retained {
-                        // Resume from an *earlier, finished* request's state.
-                        // The claimant takes a holder's reference on the
-                        // shared pages under the checkpoint exactly as a
-                        // sibling would, so those pages are charged to the
-                        // pool once however many live requests and retained
-                        // entries stand on them. It does **not** set
-                        // `prefix_publisher`: what its first job carries is
-                        // the checkpoint, which the backend claims by copying
-                        // the mutable image and the partial tail page on top
-                        // of the shared pages — a prefix claim would stop a
-                        // whole page short and lose the opener.
-                        let now = self.now();
-                        self.checkpoints.record_claim(m.id, self.tick, now);
-                        let on_device = m.source == ReuseSource::Device;
-                        match m.source {
-                            ReuseSource::Device => {
-                                self.prefix.retain(m.prefix);
-                            }
-                            // GitHub #190: held until the restore lands, so
-                            // nothing discards the only copy in between.
-                            ReuseSource::KvRam => {
-                                let held = self.host.claim_retained(RetainedBlob::Checkpoint(m.id));
-                                debug_assert!(held, "a KV-RAM match is a held KV-RAM blob");
-                            }
-                            // Spec vram-budget/03: and a disk file the same way.
-                            ReuseSource::Disk => {
-                                let held = self.disk.as_mut().is_some_and(|disk| {
-                                    disk.held_mut().claim_retained(RetainedBlob::Checkpoint(m.id))
-                                });
-                                debug_assert!(held, "a disk match is a held disk file");
-                            }
-                        }
-                        let r = &mut self.requests[i];
-                        r.prefix_entry = on_device.then_some(m.prefix);
-                        if !on_device {
-                            match m.source {
-                                ReuseSource::Disk => r.disk_claim = Some(m.id),
-                                _ => r.kv_ram_claim = Some(m.id),
-                            }
-                            r.standalone_tokens = m.tokens;
-                        }
-                        r.checkpoint_publisher = Some(m.publisher);
-                        // GitHub #187 — the claim edge, kept so this request's
-                        // own capture knows which conversation it continues
-                        // and which entry it is entitled to supersede.
-                        r.checkpoint_entry = Some(m.id);
-                        r.checkpoint_tokens = m.tokens;
-                        r.reuse_source = Some(m.source);
-                        r.shared_pages = if on_device { m.pages } else { 0 };
-                        r.prefill_progress = m.tokens; // warm all the way to the opener
-                        r.gdn = m.gdn;
-                        // A device claimant shares the checkpoint's whole
-                        // prefix pages and subtracts their existing charge.
-                        // KV-RAM restores a standalone materialized blob into
-                        // fresh pages, so it keeps the full reservation.
-                        if on_device {
-                            r.resources.kv_pages = r.resources.kv_pages.saturating_sub(m.pages);
-                        }
-                    }
-                }
-
-                // A fresh batch (no active carry-over) may still pack
-                // several requests into this one call, but only while each
-                // finishes within its own single chunk (P3-01: nothing
-                // beyond this call may leave more than one request
-                // `Prefilling` and incomplete). The moment one candidate's
-                // remaining span exceeds the chunk width, it is included
-                // (it becomes this tick's chunk) and the batch stops there
-                // — whatever queued behind it waits for its turn. Also
-                // before the gating loop, for the same reason the claim
-                // loop is: a candidate cut here is never materialized this
-                // tick at all.
-                // GitHub #178: "exceeds" is decided by the chunk the request
-                // would actually be dealt, which a second media item can cut
-                // short of the serving width.
-                if let Some(cut) = b.iter().position(|&i| {
-                    let r = &self.requests[i];
-                    chunk_take(r, width)
-                        < r.input.tokens.len() as u32 - r.prefill_progress
-                }) {
-                    b.truncate(cut + 1);
-                }
-
-                // P4-07 (GitHub #125): a fresh candidate materializes a
-                // real device-resident sequence (KV pages, GDN slot, conv
-                // taps) the moment its first chunk lands — admission has to
-                // agree there is room *before* that happens, evicting on
-                // this same admission-refusal path if not, rather than
-                // letting a real leaf allocation fail (which would surface
-                // page pressure as a raw kernel error instead of a
-                // refusal the tier can act on). `b` is final by now (the
-                // claim and the over-wide-chunk cut above already ran), so
-                // every candidate's `resources.kv_pages` is exactly what it
-                // will actually reserve.
-                //
-                // `Self::materialize` runs *inside* this loop, immediately
-                // once a candidate is confirmed to fit or room was made for
-                // it — not deferred to the per-job success loop below. Two
-                // fresh candidates batched together both read
-                // `fits_for_materialization` against the *same* counters if
-                // neither has actually charged yet; charging eagerly here is
-                // what makes the second one see the first one's charge
-                // (`RuntimeCompute::prefill_step`'s own per-job allocation
-                // order is exactly this sequential — a real leaf never
-                // reserves both without noticing the first). The later
-                // per-job call stays as a no-op safety net (idempotent) for
-                // the one path that skips this loop entirely: a continuing
-                // (already-`Prefilling`) request re-materializing after an
-                // earlier chunk's failure unmaterialized it.
-                let mut admitted = Vec::with_capacity(b.len());
-                for i in b {
-                    // Spec vram-budget/03: a checkpoint claimant whose state
-                    // came back from the disk is charged already, its
-                    // sequence built; this is its first chunk.
-                    if self.requests[i].resident {
-                        admitted.push(i);
-                        continue;
-                    }
-                    // ADR 0045: entries are taken in rank order. A moved
-                    // sequence that outranks `i` comes back first, even when
-                    // `i` would fit now -- so `i`, and everything sorted after
-                    // it, waits.
-                    if self.outranked_by_a_moved_sequence(i) {
-                        break;
-                    }
-                    // GitHub #186 (ADR 0023): retained
-                    // state is the first victim, so it goes back *before*
-                    // anything else is considered. A live request never waits
-                    // for a bet and is never refused because of one. GitHub
-                    // #764 (ADR 0045): but only once free room, retained
-                    // state, the claims waiting below `i` and the moves it may
-                    // make could cover its need together; otherwise nothing is
-                    // given up.
-                    if !self.fits_for_materialization(&self.requests[i]) {
-                        let needed = AdmissionResources {
-                            lanes: 0,
-                            kv_pages: self.requests[i].resources.kv_pages,
-                            backend_pages: 0,
-                            resident_slots: 1,
-                        };
-                        if !self.room_can_be_made(i, &needed) {
-                            break;
-                        }
-                        self.reclaim_retained(i, &mut events);
-                        if !self.fits_for_materialization(&self.requests[i])
-                            && !self.make_room(i, &needed, &mut events)
-                        {
-                            // No room, and none could be made: stop the
-                            // batch here — `i` (and anything sorted after
-                            // it) waits for a later tick.
-                            break;
-                        }
-                    }
-                    // Spec vram-budget/03: a disk checkpoint comes back into
-                    // the claimant's own sequence first, over the advances
-                    // that takes; its first chunk runs once it has landed.
-                    if self.requests[i].disk_claim.is_some() {
-                        self.restore_checkpoint_from_disk(i, &mut events);
-                        continue;
-                    }
-                    self.materialize(i);
-                    admitted.push(i);
-                }
-                admitted
+                // GitHub #768: the steps any set of waiting requests enters
+                // by, here the queue's head.
+                self.claim_and_admit(b, width, EntryRules::FRESH_BATCH, &mut events)
             }
         };
         // P4-10 (GitHub #126) — one publisher per prompt head per batch.
@@ -5371,6 +5173,9 @@ impl Scheduler for ConcreteScheduler {
         // The key is walked only for a request whose point collides with an
         // earlier one's, which is rare, rather than for every request on
         // every tick its point is nonzero.
+        // GitHub #771: an overtaker publishes and captures as any request
+        // does, its cuts splitting its prefill into calls back to back.
+        let overtaking = self.overtakes.running().is_some();
         let mut publish_points: Vec<u32> = {
             let mut points: Vec<u32> = Vec::with_capacity(batch.len());
             for (n, &i) in batch.iter().enumerate() {
@@ -5693,12 +5498,23 @@ impl Scheduler for ConcreteScheduler {
         let mut first_tokens: Vec<(usize, DecodeOutcome)> = Vec::new();
         if !jobs.is_empty() {
             let began = self.now();
+            for &i in &batch {
+                self.prefill_call_starts(i, began, overtaking, &mut events);
+            }
             let result = self.compute.prefill_step(&jobs);
-            let last_chunk = batch
-                .iter()
-                .zip(&jobs)
-                .all(|(&i, job)| job.start_position as usize + job.tokens.len() >= self.requests[i].input.tokens.len());
+            let took = self.now().saturating_duration_since(began);
+            // GitHub #769: an overtaking call takes the holder's turn, and the
+            // decode share holds the holder's next chunk after it as after one
+            // of the holder's own: the decoding lanes keep their share of the
+            // model's time, overtakes included. Its members' last chunks are
+            // no prompt's last: the holder's prompt goes on.
+            let last_chunk = !overtaking
+                && batch.iter().zip(&jobs).all(|(&i, job)| {
+                    job.start_position as usize + job.tokens.len() >= self.requests[i].input.tokens.len()
+                });
             self.hold_prefill(began, last_chunk, solo);
+            // Counted to the overtake share whether it landed or not.
+            self.overtake_spent(took);
             match result {
                 Ok(outcomes) => {
                     // One outcome per job, in order (GitHub #192). A backend
@@ -6019,8 +5835,16 @@ impl Scheduler for ConcreteScheduler {
                             }
                         }
                     }
+                    // GitHub #769: the share's account, and the end of an
+                    // overtake.
+                    self.prefill_call_landed(took, &batch, &mut events);
                 }
                 Err(e) => {
+                    // GitHub #769: a failed overtaking call is a failed prefill
+                    // of its members, who wait again; the holder, in no job of
+                    // it, is as it was. It ends the overtake, whose event says it
+                    // failed (GitHub #770).
+                    self.end_overtake(true, &mut events);
                     // A failed chunk leaves progress untouched: the batch
                     // keeps its scheduler state (`Admitted`, or `Prefilling`
                     // with its prior progress), and a request whose job can

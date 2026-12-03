@@ -89,7 +89,7 @@ The default: a 32 GB RTX 5090.
 
 | Field | 27B | Flash-Next |
 |---|---|---|
-| Context (`model.max_context`) | 917,504 | 589,824 |
+| Context (`model.max_context`) | 1,048,576 | 589,824 |
 | Vision | on, tower and pool in host RAM (`vision.residency: host`) | off; with `--vision-enabled` or after a switch from the 27B serving images, tower and pool in host RAM ([Flash-Next](../configuration/vision.md#flash-next)) |
 | Speculation | DFlash2, 15 draft tokens, mixed rounds (`spec.shape_policy: mixed`) | off |
 | Decode lanes | 8 (the default) | 3 |
@@ -99,21 +99,32 @@ The default: a 32 GB RTX 5090.
 
 Why each:
 
-- **The 27B's context and headroom.** Raising `max_context` under vision until
-  the plan refused it, then trading headroom down from 1,536 to 1,200 MiB, reached
-  917,504 tokens with DFlash2 still on; 950,272 is refused by 59 MB. The
+- **The 27B's context and headroom.** The profile asks for 1,048,576 tokens,
+  the most the 27B's compressed-KV attention serves. Raising `max_context`
+  under vision until the plan refused
+  it, then trading headroom down from 1,536 to 1,200 MiB, had reached 917,504
+  tokens with DFlash2 still on (950,272 refused by 59 MB, on 2026-10-21); the
   alternative trade, turning speculation off, reached about 864K tokens, and the
-  profile chose to keep DFlash2. Past the checkpoint's trained 262,144 positions
-  the `auto` rope scaling applies YaRN at `context / 262,144`: a factor of 3.5 for
-  the 27B and 2.25 for Flash-Next
+  profile chose to keep DFlash2. The plan holds 1,048,576 tokens unadapted with
+  at least 29,702 MiB free at start, the mixed rounds' graphs below included;
+  with less, a start
+  [adapts the context](../configuration/index.md) 65,536 tokens at a time,
+  keeping the largest whose pool also holds 65,536 tokens more for a second
+  request: 917,504 from 29,126 MiB free, 851,968 from 28,550 MiB, so the
+  context a start keeps follows what the desktop holds (on 2026-11-30 a start
+  on the RTX 5090, beside a desktop nvidia-smi showed holding 2,630 MiB, read
+  29,558 MiB free, `free_at_start_bytes`, and kept 917,504). Past the checkpoint's
+  trained 262,144 positions the `auto` rope scaling applies YaRN at
+  `context / 262,144`: a factor of 4 for the 27B at 1,048,576 (3.5 at 917,504)
+  and 2.25 for Flash-Next
   ([ADR 0057](../../adr/0057-rope-scaling-is-auto-by-default.md),
   [ADR 0059](../../adr/0059-flash-next-applies-yarn-on-q-and-k.md)).
   The 27B holds its exception tensors in FP8 here
   ([`model.exception_weights`](../reference/configuration.md#modelexception_weights)),
-  which leaves the KV pool 534.6 MB more: the 917,504 tokens hold unadapted
-  with at least 28,483 MiB free at start, against 28,993 MiB with BF16, and on
-  2026-11-18, with 28,549 MiB free, BF16 adapted to 786,432 tokens and yarn:3
-  while FP8 kept them ([the finding](../../findings/2026-11-18-the-27bs-fp8-exception-weights-at-their-served-shape-on-the-rtx-5090.md)).
+  which leaves the KV pool 534.3 MB more: with BF16 the 1,048,576 tokens need at
+  least 30,211 MiB free at start. On 2026-11-18, at 917,504 tokens and with
+  28,549 MiB free, BF16 adapted to 786,432 tokens and yarn:3 while FP8 kept them
+  ([the finding](../../findings/2026-11-18-the-27bs-fp8-exception-weights-at-their-served-shape-on-the-rtx-5090.md)).
 - **DFlash2 at 15 drafts.** Each verify round
   takes the base shape, or the extended one while a request's text is
   predictable ([past seven drafts](speculative-decoding.md#past-seven-drafts-two-round-shapes)).
@@ -151,15 +162,15 @@ Why each:
   The load holds the graphs of all twelve mixes at these eight lanes, with or
   without a device retained slot: 66 MiB, at most 118 KV pages (7,552 tokens)
   of the pool, which is all it gives up of the pool
-  ([the VRAM plan](vram-plan.md#what-the-plan-counts)), so the 917,504 tokens
-  need 66 MiB more free at start than the 28,483 MiB above to hold unadapted
+  ([the VRAM plan](vram-plan.md#what-the-plan-counts)): under `aggregate` the
+  1,048,576 tokens hold unadapted with 66 MiB less free at start than the
+  29,702 MiB above
   ([finding](../../findings/2026-11-23-the-27bs-mixed-rounds-served-on-the-rtx-5090.md)).
   `--spec-backend dflash2 --spec-draft-tokens 15 --spec-shape-policy aggregate`
-  gives the uniform rounds back (from 0.11.2 `--spec-shape-policy aggregate`
-  alone does, the profile's DFlash2 taking it; 0.11.1 refuses the shape options
-  without a named `--spec-backend`), and a start that names `--spec-backend
+  gives the uniform rounds back (`--spec-shape-policy aggregate` alone does
+  too, the profile's DFlash2 taking it), and a start that names `--spec-backend
   mtp`, `off` or a window other than 15 runs no mixed round and plans no graph
-  for one (a window other than 15 says so in a WARN, from 0.11.2,
+  for one (a window other than 15 says so in a WARN,
   [troubleshooting](../troubleshooting.md#warn-ignisruntimemixed_rounds_need_15_drafts)).
   The profile's `mixed` is the NVFP4 artifact's, the one served above: a trellis
   artifact loaded under `rtx5090` runs `aggregate` and plans no mixed graph
@@ -168,7 +179,7 @@ Why each:
   turns them on there. A profile you define under `profiles:` that gives
   `mixed` is a profile too, its `mixed` the NVFP4 artifact's the same way, and
   a file `config generate` writes under either leaves the policy to the
-  profile (from 0.11.2).
+  profile.
 - **The vision tower and pool in host RAM.** The 5090 stages the 296 MB tower
   for each image and maps the embedding pool in pinned host RAM, so a vision
   load keeps the KV pool of a text-only one ([Vision](../configuration/vision.md#where-the-vision-tower-and-the-embedding-pool-live)).
@@ -282,9 +293,11 @@ Why each:
   (`--spec-draft-tokens`): the load then holds the
   [extended round shape](speculative-decoding.md#past-seven-drafts-two-round-shapes)
   beside the base one, and at these two lanes the extended shape is the
-  larger, so it plans 41.5 MB more at 15 drafts, at most 71 KV pages (4,544
-  tokens) of the pool, 25.9 MB at 12 and 5.2 MB at 8 (planned on the RTX 5090
-  at this profile's shape). Its rounds are held on the RTX 5090 to a 7-draft
+  larger, so it plans 58.5 MB more at 15 drafts, at most 100 KV pages (6,400
+  tokens) of the pool, 36.6 MB at 12 and 7.4 MB at 8 (planned on the RTX 5090
+  at this profile's shape; the extended round holds both its chunks' attention
+  at once on every card).
+  Its rounds are held on the RTX 5090 to a 7-draft
   load's tokens at these two lanes, and to the base round's numerical class
   at its test's 8 lanes and 262,144-token context, not at this profile's
   shape; whether it is faster on a 16 GB card is not measured, so the
@@ -292,8 +305,8 @@ Why each:
   the vendored chunked route.
 - **Mixed rounds off**, as on every profile but `rtx5090` (`aggregate`).
   `--spec-backend dflash2 --spec-draft-tokens 15 --spec-shape-policy mixed`
-  turns them on (from 0.11.2 the profile's DFlash2 takes the window and the
-  policy without `--spec-backend`, which 0.11.1 asks for), and the grant reads
+  turns them on (the profile's DFlash2 takes the window and the policy without
+  `--spec-backend`), and the grant reads
   the trellis artifact's own cost
   table, measured on the RTX 5090 and indicative here until a run on one of
   these cards
@@ -366,8 +379,7 @@ Why each:
   than five of its 16,384-token steps.
   `--spec-decode-lanes 2` asks for two on a card with nothing else on it.
 - **No mixed rounds.** One lane holds no mix, and the MTP head ignores
-  `--spec-shape-policy`, as it ignores every shape option (from 0.11.2; 0.11.1
-  refuses them by name).
+  `--spec-shape-policy`, as it ignores every shape option.
 - **131,072 tokens, adapting 16,384 at a time.** Every other profile adapts
   65,536 at a time. A 12 GB card's budget is derived from the memory free at
   the start, which the desktop sets, and the context is the largest of the
@@ -461,8 +473,8 @@ Why each:
   vendored chunked route.
 - **Mixed rounds off**, as on every profile but `rtx5090` (`aggregate`).
   `--spec-backend dflash2 --spec-draft-tokens 15 --spec-shape-policy mixed`
-  turns them on (from 0.11.2 the profile's DFlash2 takes the window and the
-  policy without `--spec-backend`, which 0.11.1 asks for), and the grant reads
+  turns them on (the profile's DFlash2 takes the window and the policy without
+  `--spec-backend`), and the grant reads
   the trellis artifact's own cost
   table, measured on the RTX 5090 and indicative here until a run on one of
   these cards

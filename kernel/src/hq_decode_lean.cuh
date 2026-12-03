@@ -4,7 +4,9 @@
 // kernel/vendor/src/ops/kernel/hq_codec.cuh carries as a patch kernel/vendor/manifest.json records
 // (kernel/vendor/patches/src/ops/kernel/hq_codec.cuh.diff; ADR 0031, GitHub #268). Bit-exact
 // against hq_decode_row_group and hq_decode_row_group_fast (kernel/tests/test_hq_codec_kv_rows.cu,
-// the fifth way, called as that route calls it). It builds for every architecture the leaf does.
+// the fifth way, called as that route calls it), and byte for byte against its own body before
+// #779, which that test keeps as its oracle (kernel/tests/hq_decode_lean_oracle.cuh). It builds for
+// every architecture the leaf does.
 #pragma once
 
 #include "ops/kernel/hq_codec.cuh"
@@ -23,20 +25,76 @@ __device__ __forceinline__ void st_shared_u16(std::uint32_t addr, std::uint32_t 
                  : "memory");
 }
 
+__device__ __forceinline__ void st_shared_u32(std::uint32_t addr, std::uint32_t value) {
+    asm volatile("st.shared.u32 [%0], %1;" ::"r"(addr), "r"(value) : "memory");
+}
+
+// The position of the highest set bit of v: 31 less its leading zeros (bfind.u32; 0xFFFFFFFF for a
+// zero v, which shifts by 31 below and leaves zero).
+__device__ __forceinline__ std::uint32_t hq_msb(std::uint32_t v) {
+    std::uint32_t r;
+    asm("bfind.u32 %0, %1;" : "=r"(r) : "r"(v));
+    return r;
+}
+
+// One symbol of a chain alone, at swizzled byte address `at`: the stream's leading zeros, then the
+// stream shifted past its terminator.
+__device__ __forceinline__ void hq_walk_one(std::uint32_t& v, std::uint32_t at) {
+    const int p = hq_clz_nonzero(v);
+    st_shared_u16(at, static_cast<std::uint32_t>(p));
+    v = __funnelshift_lc(0u, v, p + 1);
+}
+
+// Two symbols of a chain at the 4-byte aligned swizzled address `at`, stored only if `take`. Each
+// is 31 - m for the stream's highest set bit m, and the stream is then shifted right-funnel by m,
+// which is the left shift by its leading zeros + 1; the pair is packed low symbol first, as two
+// 16-bit stores would leave it. The stream advances only if `take`, so a chain with no pair left
+// keeps its last odd symbol.
+__device__ __forceinline__ void hq_walk_pair(std::uint32_t& v, std::uint32_t at, bool take) {
+    const std::uint32_t m0 = hq_msb(v);
+    const std::uint32_t v1 = __funnelshift_r(0u, v, m0);
+    const std::uint32_t m1 = hq_msb(v1);
+    const std::uint32_t v2 = __funnelshift_r(0u, v1, m1);
+    // (31 - m0) | (31 - m1) << 16, with m0, m1 in [0, 31]: 0x1F001F ^ m0 leaves 31 - m0 in the low
+    // half and 31 in the high half, from which m1 << 16 is taken.
+    const std::uint32_t pair = (0x001F001Fu ^ m0) - (m1 << 16);
+    if (take) { st_shared_u32(at, pair); }
+    v = take ? v2 : v;
+}
+
+// The high signed 16-bit half of v as a float, converted from the half itself (cvt.rn.f32.s16 of
+// the upper half of a split register) rather than after a sign-extending shift; exact either way.
+__device__ __forceinline__ float hq_s16_hi_float(std::uint32_t v) {
+    float f;
+    asm("{\n\t.reg .s16 lo, hi;\n\tmov.b32 {lo, hi}, %1;\n\tcvt.rn.f32.s16 %0, hi;\n\t}"
+        : "=f"(f) : "r"(v));
+    return f;
+}
+
 // hq_decode_row_group_fast's values (hq_codec.cuh), the same contract (warp-converged call,
-// `active` per 8-lane group, symbols staged in `out` itself), from fewer instructions in the
-// walk: a chain carries the shared-memory byte address of its next symbol, and the swizzled
-// slot is that address XOR the chunk flip, which needs `out` to be a 512-byte aligned row of
-// shared memory (a row is 512 bytes, so the flip of bits 4..6 stays inside it). Every value is
-// computed by the same expression as there; only the store addresses are formed differently.
+// `active` per 8-lane group, symbols staged in `out` itself), from fewer instructions. A chain
+// carries the shared-memory byte address of its next symbol, and the swizzled slot is that
+// address XOR the chunk flip, which needs `out` to be a 512-byte aligned row of shared memory (a
+// row is 512 bytes, so the flip of bits 4..6 stays inside it). It writes the bytes of the codec
+// test's oracle (kernel/tests/hq_decode_lean_oracle.cuh), and forms these values otherwise:
+//   - The walk stores two symbols of a chain at a time, one 32-bit store into the same swizzled
+//     slots: a chain first takes one symbol alone if its next slot is not 4-byte aligned, then
+//     pairs (an aligned pair never straddles a 16-byte chunk, so the swizzle moves it whole), then
+//     its last symbol alone if one is left (hq_walk_pair).
+//   - inv_scale is 2^e x (1 / (alpha sqrt(256))) by an add to the exponent: the correctly rounded
+//     quotient 2^e / (alpha sqrt(256)) scales exactly with the power of two, so no division.
+//   - The dither's byte permute takes its operands swapped, the same word, so its selector is an
+//     immediate.
+//   - The int16 high halves of the first three words are converted from the half
+//     (hq_s16_hi_float).
+//   - The group's total is read from lane 7 of the 8-lane segment, without threadIdx.
+// Every other value is computed by the oracle's expressions in its order.
 __device__ __forceinline__ void hq_decode_row_group_lean(const std::uint8_t* codes,
                                                          const std::uint8_t* meta,
                                                          __nv_bfloat16* out, int lane,
                                                          int xor_chunk,
                                                          std::uint64_t dither_seed,
                                                          bool active) {
-    const int warp_lane = static_cast<int>(threadIdx.x & 31u);
-    const int gbase     = warp_lane & ~7;
     constexpr unsigned kWarp = 0xFFFFFFFFu;
 
     std::uint32_t mw0 = 0u, mw1 = 0u;
@@ -79,7 +137,7 @@ __device__ __forceinline__ void hq_decode_row_group_lean(const std::uint8_t* cod
         }
     }
 
-    const int idx_total = __shfl_sync(kWarp, inc, gbase + 7);
+    const int idx_total = __shfl_sync(kWarp, inc, 7, 8);
     int carry           = __shfl_up_sync(kWarp, run, 1, 8);
     if (lane == 0) { carry = 0; }
     const int base = inc - c;
@@ -111,28 +169,29 @@ __device__ __forceinline__ void hq_decode_row_group_lean(const std::uint8_t* cod
         v1 = __funnelshift_lc(0u, v1, p + 1);
         a1 += 2u;
     }
-    const int steps = max(static_cast<int>(end0 - a0), static_cast<int>(end1 - a1)) >> 1;
-    int step = 0;
+    // A chain whose next slot is not 4-byte aligned takes one symbol alone.
+    if (a0 < end0 && (a0 & 2u) != 0u) {
+        hq_walk_one(v0, a0 ^ flip);
+        a0 += 2u;
+    }
+    if (a1 < end1 && (a1 & 2u) != 0u) {
+        hq_walk_one(v1, a1 ^ flip);
+        a1 += 2u;
+    }
+    // Pairs (signed counts: a chain past the 256-symbol clamp has none), each chain's stream
+    // advancing only while it has pairs left, so a last odd symbol is still in its stream.
+    const int q0 = max(static_cast<int>(end0 - a0), 0) >> 2;
+    const int q1 = max(static_cast<int>(end1 - a1), 0) >> 2;
+    const int qm = max(q0, q1);
 #pragma unroll 1
-    for (; step + 2 <= steps; step += 2) {
-#pragma unroll
-        for (int u = 0; u < 2; ++u) {
-            const int p0 = hq_clz_nonzero(v0);
-            const int p1 = hq_clz_nonzero(v1);
-            if (a0 < end0) { st_shared_u16(a0 ^ flip, static_cast<std::uint32_t>(p0)); }
-            if (a1 < end1) { st_shared_u16(a1 ^ flip, static_cast<std::uint32_t>(p1)); }
-            v0 = __funnelshift_lc(0u, v0, p0 + 1);
-            v1 = __funnelshift_lc(0u, v1, p1 + 1);
-            a0 += 2u;
-            a1 += 2u;
-        }
+    for (int s = 0; s < qm; ++s) {
+        hq_walk_pair(v0, (a0 + 4u * static_cast<std::uint32_t>(s)) ^ flip, s < q0);
+        hq_walk_pair(v1, (a1 + 4u * static_cast<std::uint32_t>(s)) ^ flip, s < q1);
     }
-    if (step < steps) {
-        const int p0 = hq_clz_nonzero(v0);
-        const int p1 = hq_clz_nonzero(v1);
-        if (a0 < end0) { st_shared_u16(a0 ^ flip, static_cast<std::uint32_t>(p0)); }
-        if (a1 < end1) { st_shared_u16(a1 ^ flip, static_cast<std::uint32_t>(p1)); }
-    }
+    a0 += 4u * static_cast<std::uint32_t>(q0);
+    a1 += 4u * static_cast<std::uint32_t>(q1);
+    if (a0 < end0) { hq_walk_one(v0, a0 ^ flip); }
+    if (a1 < end1) { hq_walk_one(v1, a1 ^ flip); }
 
     if (fast && idx_total < kHqHeadDim && lane == 0) {
 #pragma unroll 1
@@ -145,8 +204,10 @@ __device__ __forceinline__ void hq_decode_row_group_lean(const std::uint8_t* cod
     // The norm's FP16 bits as a half by __ushort_as_half, not through a pointer cast (the
     // vendored encoder's store of these bits went wrong that way under ptxas 13.0, #600).
     const float norm = __half2float(__ushort_as_half(static_cast<unsigned short>(mw0 & 0xFFFFu)));
+    static_assert(kHqHeadDim == 256, "inv_scale's constant is 1 / (alpha sqrt(256))");
+    constexpr float kInvScale0 = 1.0f / (kHqAlpha * 16.0f);
     const float inv_scale =
-        static_cast<float>(1u << escalation) / (kHqAlpha * sqrtf(static_cast<float>(kHqHeadDim)));
+        __int_as_float(__float_as_int(kInvScale0) + static_cast<int>(escalation << 23));
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const int word     = lane + 8 * i;
@@ -171,6 +232,12 @@ __device__ __forceinline__ void hq_decode_row_group_lean(const std::uint8_t* cod
             y[2 * j + 1] = static_cast<std::int16_t>(y2[j] >> 16);
         }
         y[7] = static_cast<int>(((t2 ^ parity) << 1) ^ coset);
+        // The odd elements but the last from their word's high half itself (hq_s16_hi_float).
+        float yf[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            yf[j] = ((j & 1) != 0 && j < 7) ? hq_s16_hi_float(y2[j >> 1]) : static_cast<float>(y[j]);
+        }
         const std::uint64_t wseed = hq_dither_word_seed(dither_seed, word);
         const std::uint32_t wlo   = static_cast<std::uint32_t>(wseed);
         const std::uint32_t whi   = static_cast<std::uint32_t>(wseed >> 32);
@@ -180,10 +247,13 @@ __device__ __forceinline__ void hq_decode_row_group_lean(const std::uint8_t* cod
         auto* values = reinterpret_cast<__nv_bfloat16*>(&packed);
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
+            // __byte_perm(w, 0x4B000000, 0x7540 | j)'s word with the operands swapped: the selector
+            // is then the immediate and 0x4B000000 one register, where that form moves the
+            // selector into a register before every PRMT.
             const float magic = __uint_as_float(
-                __byte_perm(j < 4 ? wlo : whi, 0x4B000000u, 0x7540u | static_cast<unsigned>(j & 3)));
+                __byte_perm(0x4B000000u, j < 4 ? wlo : whi, 0x3004u | static_cast<unsigned>(j & 3)));
             const float dither = __fmaf_rn(magic, kInv255, -kFold);
-            values[j] = __float2bfloat16((static_cast<float>(y[j]) + dither) * norm * inv_scale);
+            values[j] = __float2bfloat16((yf[j] + dither) * norm * inv_scale);
         }
         *reinterpret_cast<uint4*>(out + wb) = packed;
     }

@@ -25,6 +25,12 @@
 // byte must be what the codec's own encode of the new rows writes at their positions: their
 // code and meta rows, their side rows and their ring marks.
 //
+// GitHub #778: and ignis's route in one pass over an extended round's 16 columns
+// (kernel/src/hq_verify_onepass.cuh), past 696,320 keys up to the envelope, against the chunk
+// loop on the same route (the ws12 kernel once per chunk of 8, held to the FP64 attention above):
+// both chunks' partials byte for byte, and every cache byte against the codec's own append of the
+// 16 new rows, with the ring slots under the call cleared and with their marks kept.
+//
 // Memory stays small: the block table maps the 16,384 logical pages onto a pool of 256
 // physical pages (logical mod 256, so no two pages of one split share a physical page and a
 // wrong page id changes the output), and the pages that hold the call's own columns onto
@@ -49,6 +55,7 @@
 
 #include "ops/kernel/gqa_attention_decode_hq.cuh"
 
+#include "hq_verify_onepass.cuh"
 #include "hq_verify_ws.cuh"
 
 using namespace ninfer;
@@ -696,6 +703,268 @@ void run_case(const Case& c, const Rows& rows, const __nv_bfloat16* d_rows) {
     CUDA_CHECK(cudaFree(d_l));
 }
 
+// GitHub #778: an extended round's 16 columns a lane at `window` keys on ignis's route in one pass
+// (kernel/src/hq_verify_onepass.cuh: the append of every column, then both chunks from one decode
+// of each tile) against the chunk loop on the same route (hq_verify_ws_kernel once per chunk of 8,
+// each appending its own columns), whose kernel the cases above hold to the FP64 attention at
+// these windows: both chunks' partials byte for byte, and every cache byte against the codec's own
+// encode of the 16 new rows. Chunk 0 sees `window - 8` keys and chunk 1 `window`; the band, the
+// ring slots chunk 1's columns overwrite, holds its ring marks where `keep_marks`, else the
+// slots under the call are cleared, as a rollback leaves them.
+void run_one_pass_case(const char* name, int window, bool residual, bool keep_marks, const Rows& rows,
+                       const __nv_bfloat16* d_rows) {
+    constexpr int kWidth = 2 * kTokenTile;
+    const int first_pos  = window - kWidth;
+    const int fill_limit = first_pos;
+    const int own0 = first_pos / kPagedKVPageSize, own1 = (window - 1) / kPagedKVPageSize;
+    std::vector<std::int32_t> table(kLogicalPages);
+    for (int p = 0; p < kLogicalPages; ++p) { table[p] = p % kPool; }
+    table[own0] = kPool;
+    if (own1 != own0) { table[own1] = kPool + 1; }
+    std::vector<std::int32_t> pos(kWidth);
+    for (int j = 0; j < kWidth; ++j) { pos[j] = first_pos + j; }
+
+    std::int32_t *d_table, *d_pos, *d_table_rows;
+    CUDA_CHECK(cudaMalloc(&d_table, table.size() * 4));
+    CUDA_CHECK(cudaMalloc(&d_pos, pos.size() * 4));
+    CUDA_CHECK(cudaMalloc(&d_table_rows, 4));
+    CUDA_CHECK(cudaMemcpy(d_table, table.data(), table.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_pos, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemset(d_table_rows, 0, 4));
+
+    GqaTcKVHq kv{};
+    const std::size_t plane_rows = static_cast<std::size_t>(kPhysical) * kHeads * kPagedKVPageSize;
+    const std::size_t code_bytes = plane_rows * kHqCodePlaneExtent;
+    const std::size_t meta_bytes = plane_rows * kHqMetaPlaneExtent;
+    const std::size_t side_bytes = static_cast<std::size_t>(kGqaHqSinkKeys + kGqaHqRecentKeys) * kHeads * kD * 2;
+    const std::size_t ring_bytes = kRingWords * 4;
+    CUDA_CHECK(cudaMalloc(&kv.codes_k, code_bytes));
+    CUDA_CHECK(cudaMalloc(&kv.codes_v, code_bytes));
+    CUDA_CHECK(cudaMalloc(&kv.meta_k, meta_bytes));
+    CUDA_CHECK(cudaMalloc(&kv.meta_v, meta_bytes));
+    CUDA_CHECK(cudaMemset(kv.codes_k, 0, code_bytes));
+    CUDA_CHECK(cudaMemset(kv.codes_v, 0, code_bytes));
+    CUDA_CHECK(cudaMemset(kv.meta_k, 0, meta_bytes));
+    CUDA_CHECK(cudaMemset(kv.meta_v, 0, meta_bytes));
+    constexpr int kWarps = 8;
+    const std::size_t encode_smem = kWarps * (kHqSmemFloatsPerRow + kHqSmemSymbolsPerRow) * 4;
+    {
+        const long long units = static_cast<long long>(kPhysical) * kPagedKVPageSize * kHeads * 2;
+        fill_pages_kernel<<<static_cast<unsigned>((units + kWarps - 1) / kWarps), kWarps * 32, encode_smem>>>(
+            d_rows, rows.layers, rows.per_block, own0, own1 != own0 ? own1 : -1, fill_limit, kv);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    if (residual) {
+        CUDA_CHECK(cudaMalloc(&kv.residual_k, side_bytes));
+        CUDA_CHECK(cudaMalloc(&kv.residual_v, side_bytes));
+        CUDA_CHECK(cudaMemset(kv.residual_k, 0, side_bytes));
+        CUDA_CHECK(cudaMemset(kv.residual_v, 0, side_bytes));
+        constexpr int kKeys = static_cast<int>(kGqaHqSinkKeys + kGqaHqRecentKeys);
+        fill_side_kernel<<<(kKeys * kHeads * 2 + kWarps - 1) / kWarps, kWarps * 32>>>(
+            d_rows, rows.layers, rows.per_block, window, fill_limit, kv);
+        CUDA_CHECK(cudaGetLastError());
+        std::vector<std::uint32_t> ring(kRingWords, 0xFFFFFFFFu);
+        if (!keep_marks) {
+            for (int p : pos) {
+                const int r = p & (static_cast<int>(kGqaHqRecentKeys) - 1);
+                ring[r >> 5] &= ~(1u << (r & 31));
+            }
+        }
+        CUDA_CHECK(cudaMalloc(&kv.ring_valid, ring_bytes));
+        CUDA_CHECK(cudaMemcpy(kv.ring_valid, ring.data(), ring_bytes, cudaMemcpyHostToDevice));
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    const long long q_elems  = static_cast<long long>(kWidth) * Geometry::QHeads * kD;
+    const long long kv_elems = static_cast<long long>(kWidth) * kHeads * kD;
+    __nv_bfloat16 *d_q, *d_k_new, *d_v_new;
+    CUDA_CHECK(cudaMalloc(&d_q, q_elems * 2));
+    CUDA_CHECK(cudaMalloc(&d_k_new, kv_elems * 2));
+    CUDA_CHECK(cudaMalloc(&d_v_new, kv_elems * 2));
+    fill_bf16_kernel<<<static_cast<unsigned>((q_elems + 255) / 256), 256>>>(d_q, q_elems, 0x85EBCA6Bu, 4.0f);
+    fill_bf16_kernel<<<static_cast<unsigned>((kv_elems + 255) / 256), 256>>>(d_k_new, kv_elems, 0xC2B2AE35u, 8.0f);
+    fill_bf16_kernel<<<static_cast<unsigned>((kv_elems + 255) / 256), 256>>>(d_v_new, kv_elems, 0x27D4EB2Fu, 2.0f);
+    CUDA_CHECK(cudaGetLastError());
+
+    struct State {
+        std::vector<std::uint8_t> codes_k, codes_v, meta_k, meta_v, side_k, side_v, ring;
+    };
+    auto snapshot = [&]() {
+        State s;
+        s.codes_k = to_host(kv.codes_k, code_bytes);
+        s.codes_v = to_host(kv.codes_v, code_bytes);
+        s.meta_k  = to_host(kv.meta_k, meta_bytes);
+        s.meta_v  = to_host(kv.meta_v, meta_bytes);
+        if (residual) {
+            s.side_k = to_host(kv.residual_k, side_bytes);
+            s.side_v = to_host(kv.residual_v, side_bytes);
+            s.ring   = to_host(kv.ring_valid, ring_bytes);
+        }
+        return s;
+    };
+    auto restore = [&](const State& s) {
+        to_device(kv.codes_k, s.codes_k);
+        to_device(kv.codes_v, s.codes_v);
+        to_device(kv.meta_k, s.meta_k);
+        to_device(kv.meta_v, s.meta_v);
+        if (residual) {
+            to_device(kv.residual_k, s.side_k);
+            to_device(kv.residual_v, s.side_v);
+            to_device(kv.ring_valid, s.ring);
+        }
+    };
+    auto state_differing = [&](const State& a, const State& b) {
+        return differing(a.codes_k, b.codes_k) + differing(a.codes_v, b.codes_v) +
+               differing(a.meta_k, b.meta_k) + differing(a.meta_v, b.meta_v) +
+               differing(a.side_k, b.side_k) + differing(a.side_v, b.side_v) + differing(a.ring, b.ring);
+    };
+
+    // The cache a correct call leaves: the history, plus the codec's own encode of the 16 new rows.
+    const State before = snapshot();
+    {
+        const int units = kWidth * kHeads * 2;
+        reference_append_kernel<<<(units + kWarps - 1) / kWarps, kWarps * 32, encode_smem>>>(
+            d_k_new, d_v_new, d_pos, kWidth, d_table, kv);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
+    const State expected = snapshot();
+    check(state_differing(before, expected) > 0, std::string(name) + ": the reference append wrote nothing");
+
+    // Both chunks' partials, [256, 24, 8, 85] and [24, 8, 85] twice each, and the one pass's band.
+    const std::size_t acc_bytes  = static_cast<std::size_t>(kSplits) * kTokenTile * Geometry::QHeads * kD * 2;
+    const std::size_t stat_bytes = static_cast<std::size_t>(kSplits) * kTokenTile * Geometry::QHeads * 4;
+    __nv_bfloat16* d_acc[2];
+    float *d_m[2], *d_l[2];
+    for (int c = 0; c < 2; ++c) {
+        CUDA_CHECK(cudaMalloc(&d_acc[c], acc_bytes));
+        CUDA_CHECK(cudaMalloc(&d_m[c], stat_bytes));
+        CUDA_CHECK(cudaMalloc(&d_l[c], stat_bytes));
+    }
+    __nv_bfloat16* d_band_rows;
+    std::uint32_t* d_band_valid;
+    CUDA_CHECK(cudaMalloc(&d_band_rows, static_cast<std::size_t>(2) * kHeads * kTokenTile * kD * 2));
+    CUDA_CHECK(cudaMalloc(&d_band_valid, 4));
+
+    struct Out {
+        std::vector<std::uint8_t> partials[6];
+        State state;
+    };
+    auto run = [&](bool one_pass) {
+        restore(before);
+        for (int c = 0; c < 2; ++c) {
+            CUDA_CHECK(cudaMemset(d_acc[c], 0xAB, acc_bytes));
+            CUDA_CHECK(cudaMemset(d_m[c], 0xAB, stat_bytes));
+            CUDA_CHECK(cudaMemset(d_l[c], 0xAB, stat_bytes));
+        }
+        CUDA_CHECK(cudaMemset(d_band_rows, 0xAB, static_cast<std::size_t>(2) * kHeads * kTokenTile * kD * 2));
+        CUDA_CHECK(cudaMemset(d_band_valid, 0xAB, 4));
+        const dim3 grid(kHeads, kSplits, 1);
+        if (one_pass) {
+            ignis::hq_decode_attention::OnePassLaunch p;
+            p.grid = grid;
+            p.q = d_q;
+            p.k = d_k_new;
+            p.v = d_v_new;
+            p.positions = d_pos;
+            p.codes_k = kv.codes_k;
+            p.codes_v = kv.codes_v;
+            p.meta_k = kv.meta_k;
+            p.meta_v = kv.meta_v;
+            p.residual_k = kv.residual_k;
+            p.residual_v = kv.residual_v;
+            p.ring_valid = kv.ring_valid;
+            p.block_tables = d_table;
+            p.valid_columns = nullptr;
+            p.table_rows = d_table_rows;
+            p.table_stride = kLogicalPages;
+            p.full_width = kWidth;
+            p.logical_capacity = kCapacity;
+            p.scale = kScale;
+            p.band_rows = d_band_rows;
+            p.band_valid = d_band_valid;
+            for (int c = 0; c < 2; ++c) {
+                p.partial_acc[c] = d_acc[c];
+                p.partial_m[c] = d_m[c];
+                p.partial_l[c] = d_l[c];
+            }
+            ignis_hq_verify::hq_extended_append_kernel<Geometry>
+                <<<dim3(2 * kHeads, 1), ignis_hq_verify::kHqOnePassAppendThreads>>>(p);
+            CUDA_CHECK(cudaGetLastError());
+            ignis_hq_verify::hq_verify_onepass_kernel<Geometry, false>
+                <<<grid, ignis_hq_verify::kHqOnePassThreads>>>(p, nullptr);
+        } else {
+            for (int c = 0; c < 2; ++c) {
+                ignis_hq_verify::hq_verify_ws_kernel<Geometry, GqaAppendInput>
+                    <<<grid, ignis_hq_verify::kHqVerifyWsThreads>>>(
+                        d_q, GqaAppendInput{d_k_new, d_v_new}, d_pos, kv, d_table, nullptr, d_table_rows,
+                        kLogicalPages, kTokenTile, kWidth, c * kTokenTile, kCapacity, kScale, d_acc[c], d_m[c],
+                        d_l[c]);
+                CUDA_CHECK(cudaGetLastError());
+            }
+        }
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaDeviceSynchronize());
+        Out o;
+        for (int c = 0; c < 2; ++c) {
+            o.partials[3 * c + 0] = to_host(d_acc[c], acc_bytes);
+            o.partials[3 * c + 1] = to_host(d_m[c], stat_bytes);
+            o.partials[3 * c + 2] = to_host(d_l[c], stat_bytes);
+        }
+        o.state = snapshot();
+        return o;
+    };
+
+    const Out loop = run(false);
+    const Out one  = run(true);
+    std::size_t partial_bytes = 0, partial_total = 0;
+    for (int i = 0; i < 6; ++i) {
+        partial_bytes += differing(loop.partials[i], one.partials[i]);
+        partial_total += loop.partials[i].size();
+    }
+    // Every split live in both chunks: some column of each has mass there.
+    std::size_t live = 0;
+    for (int c = 0; c < 2; ++c) {
+        for (std::size_t i = 0; i < stat_bytes / 4; ++i) {
+            float l;
+            std::memcpy(&l, loop.partials[3 * c + 2].data() + 4 * i, 4);
+            live += (l > 0.0f && std::isfinite(l)) ? 1 : 0;
+        }
+    }
+    const std::size_t loop_cache = state_differing(loop.state, expected);
+    const std::size_t one_cache  = state_differing(one.state, expected);
+    std::printf("%-58s one pass: partial bytes differing from the chunk loop's %zu of %zu (%zu rows with mass), "
+                "cache bytes differing from the codec's append: chunk loop %zu, one pass %zu\n",
+                name, partial_bytes, partial_total, live, loop_cache, one_cache);
+    check(live > 0, std::string(name) + ": the chunk loop's partials hold no mass: nothing was compared");
+    check(partial_bytes == 0, std::string(name) + ": the one pass's partials differ from the chunk loop's");
+    check(loop_cache == 0 && one_cache == 0,
+          std::string(name) + ": a route left cache bytes the codec's append does not write");
+
+    CUDA_CHECK(cudaFree(d_table));
+    CUDA_CHECK(cudaFree(d_pos));
+    CUDA_CHECK(cudaFree(d_table_rows));
+    CUDA_CHECK(cudaFree(kv.codes_k));
+    CUDA_CHECK(cudaFree(kv.codes_v));
+    CUDA_CHECK(cudaFree(kv.meta_k));
+    CUDA_CHECK(cudaFree(kv.meta_v));
+    if (residual) {
+        CUDA_CHECK(cudaFree(kv.residual_k));
+        CUDA_CHECK(cudaFree(kv.residual_v));
+        CUDA_CHECK(cudaFree(kv.ring_valid));
+    }
+    CUDA_CHECK(cudaFree(d_q));
+    CUDA_CHECK(cudaFree(d_k_new));
+    CUDA_CHECK(cudaFree(d_v_new));
+    for (int c = 0; c < 2; ++c) {
+        CUDA_CHECK(cudaFree(d_acc[c]));
+        CUDA_CHECK(cudaFree(d_m[c]));
+        CUDA_CHECK(cudaFree(d_l[c]));
+    }
+    CUDA_CHECK(cudaFree(d_band_rows));
+    CUDA_CHECK(cudaFree(d_band_valid));
+}
+
 } // namespace
 
 int main() {
@@ -726,13 +995,33 @@ int main() {
         {"1,048,576 keys (193 pages a split), width 1, append, residual", 1048576, 1, true, true},
     };
     for (const Case& c : cases) { run_case(c, rows, d_rows); }
+    // GitHub #778: the one pass, where its image runs (an arch-specific Blackwell target).
+    cudaFuncAttributes one_pass{};
+    const bool one_pass_here =
+        g_ws12_card &&
+        cudaFuncGetAttributes(&one_pass, ignis_hq_verify::hq_verify_onepass_kernel<Geometry, false>) == cudaSuccess &&
+        one_pass.sharedSizeBytes > 0 && one_pass.numRegs == ignis_hq_verify::kHqOnePassLaunchRegs;
+    (void)cudaGetLastError();
+    if (one_pass_here) {
+        run_one_pass_case("696,336 keys (chunk 0 at 696,328), 16 columns, residual", 696336, true, false, rows, d_rows);
+        run_one_pass_case("917,504 keys (169 pages a split), 16 columns, residual, marks kept", 917504, true, true,
+                          rows, d_rows);
+        run_one_pass_case("917,504 keys (169 pages a split), 16 columns", 917504, false, false, rows, d_rows);
+        run_one_pass_case("1,048,576 keys (193 pages a split), 16 columns, residual", 1048576, true, false, rows,
+                          d_rows);
+    } else if (g_ws12_card) {
+        std::fprintf(stderr, "FATAL: this card runs the ws12 route but the binary holds no one-pass image at its "
+                             "register split\n");
+        ++g_failed;
+    }
     CUDA_CHECK(cudaFree(d_rows));
 
     if (g_failed != 0) {
         std::fprintf(stderr, "test_hq_long_window: %d failures\n", g_failed);
         return EXIT_FAILURE;
     }
-    std::printf("test_hq_long_window: ALL PASSED (%zu shapes, routes held to the FP64 reference: %s)\n",
-                cases.size(), g_ws12_card ? "reference, throughput, ws12" : "reference, throughput");
+    std::printf("test_hq_long_window: ALL PASSED (%zu shapes, routes held to the FP64 reference: %s%s)\n",
+                cases.size(), g_ws12_card ? "reference, throughput, ws12" : "reference, throughput",
+                g_ws12_card ? "; 4 extended shapes, the one pass held to the ws12 chunk loop" : "");
     return 0;
 }

@@ -29,6 +29,25 @@ Everything goes through one structured log on stdout, in the format
   `done` line names no `lane` and carries the prefill fields instead, `prompt_tokens`,
   `prefill_chunks_consumed`, `prefill_chunks_solo` and `prefilled_tokens`,
   as does a decision's.
+- From 0.11.3 the prefill fields of that line, `admitted` or `done`, also say how
+  the request queued for the prefill lane: `prefill_wait_ms`, the time from its
+  submission to the start of its first prefill call, whether that call landed
+  or failed (every request that reached one has it, with the overtake share at
+  0 as well), `prefill_overtook`, whether its prefill ran as
+  an [overtake](../configuration/context-and-speculation.md#overtakes) of the prompt
+  holding the lane, and `prefill_passed`, how many overtakes passed it while
+  it waited and could have overtaken too. A request cancelled before it logged
+  an `admitted` line carries the three on its `cancelled` line; one cancelled
+  before any prefill call of it started has no `prefill_wait_ms`, its passes
+  all the same.
+- From 0.11.3 each overtake is one INFO event, `ignis.scheduler.overtake`:
+  `holder_request_id` (the prompt it passed), `members` (the request ids that
+  prefilled in it, comma-separated), `member_count`, `call_ms` (the wall time
+  of its prefill calls, which the share counted), `share_balance_ms`, what the
+  overtake share still allows against that holder after it, negative while an
+  overrun is paid back by the holder's next chunks, and `failed`, true when a
+  prefill call of it failed: its first or a later one, its members waiting to
+  prefill again as any request whose call failed.
 - A request held to a grammar (`response_format`, or the calls
   of a held tool, see [Structured output](../api/structured-output.md))
   says so on the line it ends with, `done` or `cancelled`: `structured.type`

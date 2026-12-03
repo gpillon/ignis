@@ -339,6 +339,36 @@ The prefill chunk width, in tokens, while no lane is decoding (the solo width), 
 
 The percent of the model's time decoding lanes keep while a prompt prefills. Unset, the model's own: 25 on both. 0 is one decode round per chunk, 50 splits time evenly.
 
+### `model.overtake_share`
+
+| | |
+|---|---|
+| Flag | `--model-overtake-share` |
+| Env var | `IGNIS_MODEL_OVERTAKE_SHARE` |
+| Kind | `percent` |
+| Default | `25` |
+| Rule | 0..=99 |
+| Models | all |
+| Per model | `--qwen38-model-overtake-share`, `--qwen38flashnext-model-overtake-share` |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+The percent of a prompt's prefill time that short requests may spend overtaking it: at a chunk boundary of the prompt, a waiting request whose whole uncached prompt fits one chunk prefills in the next call and then decodes, and the prompt resumes where it stopped. 0 is none: the prompt prefills to its end first.
+
+### `model.overtake_max_passes`
+
+| | |
+|---|---|
+| Flag | `--model-overtake-max-passes` |
+| Env var | `IGNIS_MODEL_OVERTAKE_MAX_PASSES` |
+| Kind | `passes` |
+| Default | `2` |
+| Rule | >= 1 |
+| Models | all |
+| Per model | `--qwen38-model-overtake-max-passes`, `--qwen38flashnext-model-overtake-max-passes` |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+How many overtakes may pass a waiting request that could have overtaken too and arrived before them; then it goes first.
+
 ### `model.enable_thinking`
 
 | | |
@@ -1219,7 +1249,7 @@ Under `aggregate` and `mixed`, the verify rounds of its own, the most recent, a 
 | Models | Qwen3.8-27B |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The cost table: at 1 to 7 lanes, the period of the round with 1, 2, ... of them extended over the base round's, each 1 to 2, seven rows of 1, 2, 3, 4, 3, 2 and 1 ratios (as many extended lanes as 64 columns hold), `/` between rows: what the wider round costs every lane in it. `aggregate` reads the uniform entries (every lane extended, at 1 to 4 lanes), `mixed` every one. Four ratios alone, the form before the table, are the uniform entries, the rest the loaded artifact's. `auto`, the default, is the loaded artifact's own table, which the load's `ignis.model.loaded` line names: the NVFP4 artifact's and the trellis artifact's (the 16 GB and 24 GB profiles'), each measured on the RTX 5090 against base rounds measured beside it, at about 3.5-5K tokens of context (the ratio grows with context), the NVFP4 artifact's uniform entries its served timing's; where a mixed entry measured below the entry before it in its row, above its row's uniform entry or under 1, it is held at that bound (ADR 0106). Unmeasured on other cards, the trellis artifact's indicative for the 16 GB and 24 GB cards. The one-lane entry is not read: a lane alone runs at the shape it asks. A speed setting only.
+The cost table: at 1 to 7 lanes, the period of the round with 1, 2, ... of them extended over the base round's, each 1 to 2, seven rows of 1, 2, 3, 4, 3, 2 and 1 ratios (as many extended lanes as 64 columns hold), `/` between rows: what the wider round costs every lane in it. `aggregate` reads the uniform entries (every lane extended, at 1 to 4 lanes), `mixed` every one. Four ratios alone, the form before the table, are the uniform entries, the rest the loaded artifact's. `auto`, the default, is the loaded artifact's own table, which the load's `ignis.model.loaded` line names: the NVFP4 artifact's and the trellis artifact's (the 16 GB and 24 GB profiles'), each measured on the RTX 5090 against base rounds measured beside it, at about 3.5-5K tokens of context (the ratio grows with context, less where the extended round decodes its window once for both chunks: at 253,440 tokens on one lane 1.265, measured served, against 1.48 with a decode a chunk, so at long context the table leans conservative at 2 to 4 lanes if they follow one lane, unmeasured), the NVFP4 artifact's uniform entries its served timing's; where a mixed entry measured below the entry before it in its row, above its row's uniform entry or under 1, it is held at that bound (ADR 0106). Unmeasured on other cards, the trellis artifact's indicative for the 16 GB and 24 GB cards. The one-lane entry is not read: a lane alone runs at the shape it asks. A speed setting only.
 
 ## vision
 

@@ -796,7 +796,9 @@ fn route_events(
             // stream): a failed send is a no-op, not an error. A miss (#593)
             // is the request log's alone: its handler has nothing to do with
             // one, and a reader batching a round's tokens would stop at it.
-            if let Some(route) = streams.get(&request).filter(|_| !matches!(event, SchedEvent::Miss { .. })) {
+            // So is a request's queue for the prefill lane (GitHub #770).
+            let log_only = matches!(event, SchedEvent::Miss { .. } | SchedEvent::PrefillQueue { .. });
+            if let Some(route) = streams.get(&request).filter(|_| !log_only) {
                 let _ = route.send(event.clone());
             }
             if let SchedEvent::Done { .. } = event {
@@ -832,11 +834,13 @@ fn event_request(event: &SchedEvent) -> Option<RequestId> {
         | SchedEvent::PrefillChunk { request, .. }
         | SchedEvent::RetainedSlotSkipped { request, .. }
         | SchedEvent::DiskSpilled { request, .. }
-        | SchedEvent::Miss { request, .. } => Some(*request),
+        | SchedEvent::Miss { request, .. }
+        | SchedEvent::PrefillQueue { request, .. } => Some(*request),
         SchedEvent::Protected { .. }
         | SchedEvent::RetainedState { .. }
         | SchedEvent::RetainedSlots { .. }
-        | SchedEvent::DiskFailure { .. } => None,
+        | SchedEvent::DiskFailure { .. }
+        | SchedEvent::Overtake { .. } => None,
     }
 }
 
@@ -938,6 +942,10 @@ async fn telemetry_task(
                     solo,
                     ..
                 } => telemetry.on_prefill_chunk(request, prefilled_tokens, encode_micros, solo),
+                SchedEvent::PrefillQueue { request, queue } => telemetry.on_prefill_queue(request, queue),
+                SchedEvent::Overtake { holder, members, call_micros, balance_micros, failed } => {
+                    telemetry.on_overtake(holder, &members, call_micros, balance_micros, failed)
+                }
                 SchedEvent::PrefixReused {
                     request,
                     tokens,
@@ -1848,6 +1856,12 @@ mod tests {
         match fact {
             TelemetryFact::Submitted(id, prompt_tokens, class, notes) => {
                 format!("submitted {id} {prompt_tokens} {class:?} {notes:?}")
+            }
+            // A request's queue wait is wall time, which two runs never
+            // share: the comparison keeps whether it was measured.
+            TelemetryFact::Routed(SchedEvent::PrefillQueue { request, queue }) => {
+                let wait = queue.wait_micros.map(|_| "measured");
+                format!("routed PrefillQueue {request} wait {wait:?} overtook {} passed {}", queue.overtook, queue.passed)
             }
             TelemetryFact::Routed(event) => format!("routed {event:?}"),
             // The occupancy rides along, so the flag-off/flag-on comparison

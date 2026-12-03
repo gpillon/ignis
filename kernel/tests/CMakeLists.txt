@@ -381,7 +381,9 @@ add_test(NAME ignis_hq_codec_test COMMAND ignis_hq_codec_test)
 # GitHub #571: it also holds the lean group decoder of the warp-specialized
 # verify route (kernel/src/hq_decode_lean.cuh, a leaf-internal header, hence
 # the include of kernel/src) to the vendored decode ways on every corpus, in
-# both registrations; that decoder builds for every architecture.
+# both registrations; that decoder builds for every architecture. GitHub #779:
+# and byte for byte to its own body before #779, the test-only oracle
+# hq_decode_lean_oracle.cuh, on corpora of its own.
 add_executable(ignis_hq_codec_kv_rows_test test_hq_codec_kv_rows.cu)
 target_compile_definitions(ignis_hq_codec_kv_rows_test PRIVATE
   IGNIS_HQ_KV_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/hq_kv_rows_27b.bin")
@@ -421,6 +423,20 @@ target_compile_definitions(ignis_hq_verify_bench PRIVATE
 target_include_directories(ignis_hq_verify_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(ignis_hq_verify_bench PRIVATE ignis_vendor)
 
+# GitHub #778: the bench of record of the 27B's extended verify round's attention in one pass (each
+# K/V tile decoded once for both 8-column chunks, kernel/src/hq_verify_onepass.cuh), the
+# production one-pass kernel timed against the chunk loop's two production launches of ignis's
+# warp-specialized route and held to their partials byte for byte; --append adds both with their
+# appends. A timing is a finding, so this is a tool and NOT registered with CTest. The kernels'
+# static shared memory, mbarrier waits and setmaxnreg make it sm_120a-only.
+add_executable(ignis_hq_onepass_bench bench_hq_verify_onepass.cu)
+target_compile_definitions(ignis_hq_onepass_bench PRIVATE
+  IGNIS_HQ_KV_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/hq_kv_rows_27b.bin")
+target_include_directories(ignis_hq_onepass_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src
+  ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(ignis_hq_onepass_bench PRIVATE ignis_vendor)
+set_target_properties(ignis_hq_onepass_bench PROPERTIES CUDA_ARCHITECTURES "${IGNIS_SM120A_ARCHITECTURES}")
+
 # GitHub #268: OURS -- ADR 0031's oracle for the patched hq verify kernel. The
 # throughput route (staged code rows, the throughput group decoder, split
 # K/V phases) against the reference route of the same kernel
@@ -445,12 +461,14 @@ add_test(NAME ignis_kernel_hq_verify_exact_test COMMAND ignis_kernel_hq_verify_e
 # reference form ran the same page-id table, so it is no oracle there), bit for
 # bit to one another, and with the fused append every cache byte to the codec's
 # own encode of the new rows. One lane over a 258-page pool the 16,384 logical
-# pages alias onto. Not sm120a-only: an older card runs the vendored routes. No
-# SKIP_RETURN_CODE (ADR 0006).
+# pages alias onto. GitHub #778: and an extended round's one pass there against
+# the ws12 chunk loop, partials and cache byte for byte. Not sm120a-only: an
+# older card runs the vendored routes. No SKIP_RETURN_CODE (ADR 0006).
 add_executable(ignis_kernel_hq_long_window_test test_hq_long_window.cu)
 target_compile_definitions(ignis_kernel_hq_long_window_test PRIVATE
   IGNIS_HQ_KV_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/hq_kv_rows_27b.bin")
-target_include_directories(ignis_kernel_hq_long_window_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_include_directories(ignis_kernel_hq_long_window_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src
+  ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 target_link_libraries(ignis_kernel_hq_long_window_test PRIVATE ignis_vendor)
 add_test(NAME ignis_kernel_hq_long_window_test COMMAND ignis_kernel_hq_long_window_test)
 
@@ -474,7 +492,9 @@ add_test(NAME ignis_kernel_hq_decode_attention_route_test COMMAND ignis_kernel_h
 # vendored wrapper's prompt route, as on main); every extended round, at 1..4
 # lanes, its chunks on ignis's route exactly where the load takes that route,
 # the route serves the call and IGNIS_EXTENDED_ATTENTION does not name
-# `vendored`. Host-only.
+# `vendored`. GitHub #778: on that route in one pass exactly where it may run,
+# IGNIS_EXTENDED_ONE_PASS's spellings, and the decode graph's reservation
+# against every extended round's workspace, uniform and mixed. Host-only.
 add_executable(ignis_kernel_one_lane_chunks_test test_one_lane_chunks.cpp)
 target_include_directories(ignis_kernel_one_lane_chunks_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(ignis_kernel_one_lane_chunks_test PRIVATE ignis_kernel ignis_vendor)
@@ -488,9 +508,13 @@ add_test(NAME ignis_kernel_one_lane_chunks_test COMMAND ignis_kernel_one_lane_ch
 # production cache views and the committed fixture's rows: every output byte
 # and every cache byte the fused append writes, ring marks included, dense and
 # under per-lane valid prefixes that end inside chunk 1, at the chunk boundary
-# and inside chunk 2. ADR 0093's contract past the tile. The route's image is
-# in the sm_120a set alone, so the test is sm120a-only (below). No
-# SKIP_RETURN_CODE (ADR 0006).
+# and inside chunk 2. ADR 0093's contract past the tile. GitHub #778: and the
+# route's one pass against the chunk loop on the route on every shape, both
+# chunks' partials, output and cache, its checked kernel's fast path against
+# its general path, and a second pool of 16,448 keys a lane for the windows
+# that straddle the split policy's 8,198 and 16,390 and the band across split
+# and tile boundaries. The route's image is in the sm_120a set alone, so the
+# test is sm120a-only (below). No SKIP_RETURN_CODE (ADR 0006).
 add_executable(ignis_kernel_hq_verify_chunked_exact_test test_hq_verify_chunked_exact.cu)
 target_compile_definitions(ignis_kernel_hq_verify_chunked_exact_test PRIVATE
   IGNIS_HQ_KV_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/hq_kv_rows_27b.bin")

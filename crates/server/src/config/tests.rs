@@ -628,6 +628,46 @@ fn the_decode_share_is_a_percent_below_100_and_unset_by_default() {
 }
 
 #[test]
+fn the_overtake_share_is_a_percent_below_100_and_25_by_default() {
+    // GitHub #777: 25, the measured default; 0 is no overtake, the prefill
+    // lane as before.
+    assert_eq!(config(&[]).overtake_share_percent, 25);
+    assert_eq!(config(&["--model-overtake-share", "0"]).overtake_share_percent, 0);
+    assert_eq!(config(&["--model-overtake-share", "20"]).overtake_share_percent, 20);
+    let env = expect_config(resolve(&[], env_map(&[("IGNIS_MODEL_OVERTAKE_SHARE", "30")])).expect("resolve"));
+    assert_eq!(env.overtake_share_percent, 30);
+    let files = MemFiles::with(&[("c.yaml", "model:
+  overtake_share: 10
+  qwen38flashnext:
+    overtake_share: 40
+")]);
+    let file = with_files(&["--config", "c.yaml"], no_env, &files).unwrap();
+    assert_eq!(file.overtake_share_percent, 10, "the general value");
+    assert_eq!(file.for_family(ModelFamily::FlashNext).unwrap().overtake_share_percent, 40, "Flash-Next's own");
+    assert_eq!(config(&["--qwen38flashnext-model-overtake-share", "50"]).overtake_share_percent, 25, "scoped to Flash-Next");
+    for bad in ["100", "150", "-1", "0.5", "half"] {
+        let err = refused(&["--model-overtake-share", bad]);
+        assert!(err.contains("--model-overtake-share") && err.contains(bad), "{bad}: {err}");
+    }
+}
+
+#[test]
+fn the_overtake_pass_cap_is_at_least_1_and_2_by_default() {
+    assert_eq!(config(&[]).overtake_max_passes, 2);
+    assert_eq!(config(&["--model-overtake-max-passes", "1"]).overtake_max_passes, 1);
+    let env = expect_config(resolve(&[], env_map(&[("IGNIS_MODEL_OVERTAKE_MAX_PASSES", "5")])).expect("resolve"));
+    assert_eq!(env.overtake_max_passes, 5);
+    let files = MemFiles::with(&[("c.yaml", "model:
+  overtake_max_passes: 3
+")]);
+    assert_eq!(with_files(&["--config", "c.yaml"], no_env, &files).unwrap().overtake_max_passes, 3);
+    for bad in ["0", "-1", "many"] {
+        let err = refused(&["--model-overtake-max-passes", bad]);
+        assert!(err.contains("--model-overtake-max-passes") && err.contains(bad), "{bad}: {err}");
+    }
+}
+
+#[test]
 fn an_unaligned_prefill_chunk_is_a_usage_error() {
     // The alignment rule is the reference's own; an unaligned width is
     // rejected before any loader work, not at the first long prompt.
@@ -2832,19 +2872,20 @@ fn flash_next_runs_the_table_rope_scaling_resolves_to() {
 /// ADR 0057, ADR 0059: a switch resolves `auto` for the family it switches
 /// to, against that family's own context, and the shape it loads carries
 /// that table -- the 27B at 917,504 runs 3.5, Flash-Next at 589,824 runs
-/// 2.25, and back again. The `rtx5090` profile's two contexts are this case.
+/// 2.25, and back again. The `rtx5090` profile's two contexts are this case
+/// too, the 27B's 1,048,576 at 4.
 #[test]
 fn a_switch_resolves_each_familys_rope_table_against_its_own_context() {
     use crate::runtime::EngineShape;
     let scoped = ["--profile", "none", "--qwen38-model-max-context", "917504", "--qwen38flashnext-model-max-context", "589824", "--model-kv-format", "hq-e8-2b"];
-    for started in [config(&scoped), config(&[])] {
+    for (started, context, factor) in [(config(&scoped), 917_504, 3.5), (config(&[]), 1_048_576, 4.0)] {
         let qwen = started.for_family(ModelFamily::Qwen38_27b).unwrap();
-        assert_eq!((qwen.max_context, qwen.rope_scaling.factor()), (917_504, 3.5));
+        assert_eq!((qwen.max_context, qwen.rope_scaling.factor()), (context, factor));
         let (flash_next, _) = fit_to_family(&qwen, ModelFamily::FlashNext).unwrap();
         assert_eq!((flash_next.max_context, flash_next.rope_scaling.factor()), (589_824, 2.25));
         assert_eq!(EngineShape::from(&flash_next).rope_scaling, flash_next.rope_scaling);
         let (back, _) = fit_to_family(&flash_next, ModelFamily::Qwen38_27b).unwrap();
-        assert_eq!((back.max_context, back.rope_scaling.factor()), (917_504, 3.5));
+        assert_eq!((back.max_context, back.rope_scaling.factor()), (context, factor));
         assert_eq!(EngineShape::from(&back).rope_scaling, back.rope_scaling);
     }
 }
@@ -4642,7 +4683,7 @@ fn auto_on_a_5090_resolves_exactly_as_rtx5090_does() {
         assert_eq!(a.settings(), n.settings(), "{family:?}");
         assert_eq!(a.max_context, n.max_context, "{family:?}");
     }
-    assert_eq!(auto.for_family(ModelFamily::Qwen38_27b).unwrap().max_context, 917_504);
+    assert_eq!(auto.for_family(ModelFamily::Qwen38_27b).unwrap().max_context, 1_048_576);
 }
 
 // ── a card the kernels were not built for (GitHub #457) ─────────────────────

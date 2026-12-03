@@ -242,6 +242,15 @@ under the `rtxpro6000` profile. See
 reasoning before it goes on. See
 [reasoning and the loop guard](../concepts/reasoning.md).
 
+**Overtake.** From 0.11.3: short prompts running their whole prompt in the
+next prefill call at a chunk boundary of the prompt prefilling, which then
+resumes where it stopped. See
+[overtakes](../configuration/context-and-speculation.md#overtakes).
+
+**Overtake share.** The part of a prompt's prefill time overtakes may take
+from it (`--model-overtake-share`), 25% by default; 0 is none. See
+[overtakes](../configuration/context-and-speculation.md#overtakes).
+
 **Pending token.** The token a sequence has drawn and not yet sent: the next
 round's anchor. A prompt's first token is one, and it is sent as soon as the
 prompt's prefill ends, before any decode round. See
@@ -257,7 +266,8 @@ draw the first token. See
 [how ignis serves a request](../concepts/how-ignis-serves.md).
 
 **Prefill lane.** The single slot where one prompt prefills at a time; others queue
-behind it. See [how ignis serves a request](../concepts/how-ignis-serves.md).
+behind it, and from 0.11.3 a short one may overtake it at a chunk boundary
+(*Overtake*). See [how ignis serves a request](../concepts/how-ignis-serves.md).
 
 **Prefix reuse.** Skipping the prefill of a prompt head an earlier request already
 read, by resuming from retained state that matches by content. See

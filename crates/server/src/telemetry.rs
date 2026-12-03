@@ -44,6 +44,7 @@ use ignis_core::thinking_budget::BudgetOutcome;
 use ignis_core::{
     FinishReason, LaneId, Occupancy, RequestClass, RequestId, RetainedSkip, SpecCounters,
 };
+use ignis_core::types::PrefillQueue;
 use serde::Serialize;
 
 use crate::api::finish_reason_str;
@@ -160,20 +161,30 @@ pub trait IntervalStatsProvider: Send + Sync {
 /// A request's prefill chunks, as the `admitted` line reports them: every
 /// one (P3-06), and those of them the scheduler ran at the solo width (GitHub
 /// #489).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct PrefillChunks {
     consumed: u32,
     solo: u32,
 }
 
-/// The prefill phase's summary as the `done` line of a request that was
-/// never dealt a lane carries it (#518): the `admitted` line's fields, since
-/// that request logs no `admitted` line.
-#[derive(Debug, Clone, Copy)]
+/// The prefill phase's summary, as the `admitted` line carries it, and the
+/// `done` line of a request that was never dealt a lane (#518), since that
+/// request logs no `admitted` line.
+#[derive(Debug, Clone, Copy, Default)]
 struct PrefillSummary {
     prompt_tokens: u32,
     chunks: PrefillChunks,
     prefilled_tokens: u32,
+    /// How the request queued for the prefill lane (GitHub #770).
+    queue: PrefillQueue,
+}
+
+impl PrefillSummary {
+    /// `prefill_wait_ms`: the wait to the first prefill call, in the unit the
+    /// line reports.
+    fn wait_ms(&self) -> Option<u64> {
+        self.queue.wait_micros.map(|micros| micros / 1000)
+    }
 }
 
 /// What a request's media cost, as the `admitted`, `done` and `cancelled`
@@ -216,6 +227,9 @@ struct RequestTelemetry {
     prefill_chunks: u32,
     /// How many of them ran at the solo width (GitHub #489).
     prefill_chunks_solo: u32,
+    /// How the request queued for the prefill lane, as the scheduler last
+    /// reported it (GitHub #770).
+    prefill_queue: PrefillQueue,
     /// The most recent `prefilled_tokens` cumulative count (P3-06); equals
     /// `prompt_tokens` once prefill completes.
     prefilled_tokens: u32,
@@ -281,6 +295,17 @@ impl StructuredSummary {
 }
 
 impl RequestTelemetry {
+    /// The prefill fields of the request's `admitted` line, or of the line
+    /// it ends with when it never logged one.
+    fn prefill_summary(&self) -> PrefillSummary {
+        PrefillSummary {
+            prompt_tokens: self.prompt_tokens,
+            chunks: PrefillChunks { consumed: self.prefill_chunks, solo: self.prefill_chunks_solo },
+            prefilled_tokens: self.prefilled_tokens,
+            queue: self.prefill_queue,
+        }
+    }
+
     /// What the request's media cost so far, as its lines report it; `None`
     /// for a request without media.
     fn media_summary(&self) -> Option<MediaSummary> {
@@ -504,16 +529,14 @@ impl Telemetry {
     /// `prefill_chunks_consumed`, `prefilled_tokens`) accumulated from the
     /// `PrefillChunk` events already seen for this request.
     pub fn on_admitted(&mut self, id: RequestId, lane: LaneId) {
-        let (submitted_ms, prompt_tokens, (prefill_chunks, prefill_chunks_solo), prefilled_tokens, class, media) =
+        let (submitted_ms, prefill, class, media) =
             match self.requests.get_mut(&id) {
                 Some(rt) => {
                     rt.admitted = true;
                     rt.lane = lane;
                     (
                         rt.submitted_ms,
-                        rt.prompt_tokens,
-                        (rt.prefill_chunks, rt.prefill_chunks_solo),
-                        rt.prefilled_tokens,
+                        rt.prefill_summary(),
                         rt.class,
                         rt.media_summary(),
                     )
@@ -522,11 +545,10 @@ impl Telemetry {
                 // reached the consumer (GitHub #89). Still logged, but not
                 // re-added: no `Done` would ever remove it again, and it
                 // would count as running forever.
-                None => (self.clock.now_ms(), 0, (0, 0), 0, RequestClass::default(), None),
+                None => (self.clock.now_ms(), PrefillSummary::default(), RequestClass::default(), None),
             };
         let ms = self.clock.now_ms().saturating_sub(submitted_ms);
-        let chunks = PrefillChunks { consumed: prefill_chunks, solo: prefill_chunks_solo };
-        self.emit_admitted(id, ms, lane, prompt_tokens, chunks, prefilled_tokens, class, media);
+        self.emit_admitted(id, ms, lane, prefill, class, media);
     }
 
     /// A request was cancelled, for `cause` (GitHub #89): emit its
@@ -597,6 +619,37 @@ impl Telemetry {
                 rt.prefilled_ms = Some(self.clock.now_ms());
             }
         }
+    }
+
+    /// The scheduler reported the request's queue for the prefill lane
+    /// (GitHub #770): its wait to its first prefill call, whether its prefill
+    /// ran as an overtake, and how often an overtake passed it. The last
+    /// report is what its lines say, a request that never reached a call
+    /// included.
+    pub fn on_prefill_queue(&mut self, id: RequestId, queue: PrefillQueue) {
+        if let Some(rt) = self.requests.get_mut(&id) {
+            rt.prefill_queue = queue;
+        }
+    }
+
+    /// An overtake ended (GitHub #770): its one canonical event,
+    /// `ignis.scheduler.overtake`, naming the holder it passed, its members
+    /// (comma-separated request ids, in the order of its call), the wall time
+    /// of its calls and the overtake share's balance after it, in
+    /// milliseconds (negative while an overrun is paid back), and whether it
+    /// ended on a failed call.
+    pub fn on_overtake(&mut self, holder: RequestId, members: &[RequestId], call_micros: u64, balance_micros: i64, failed: bool) {
+        let members_list = members.iter().map(|m| m.to_string()).collect::<Vec<_>>().join(",");
+        tracing::info!(
+            name: "ignis.scheduler.overtake",
+            holder_request_id = holder,
+            members = members_list.as_str(),
+            member_count = members.len() as u64,
+            call_ms = call_micros as f64 / 1000.0,
+            share_balance_ms = balance_micros as f64 / 1000.0,
+            failed,
+            "overtake"
+        );
     }
 
     /// A token was generated: on the first one, emit the `ttft` line;
@@ -686,11 +739,7 @@ impl Telemetry {
         }
         // #518: a request that ended on its first token logged no `admitted`
         // line, so its `done` line says what the prefill phase did.
-        let prefill = rt.as_ref().filter(|rt| !rt.admitted).map(|rt| PrefillSummary {
-            prompt_tokens: rt.prompt_tokens,
-            chunks: PrefillChunks { consumed: rt.prefill_chunks, solo: rt.prefill_chunks_solo },
-            prefilled_tokens: rt.prefilled_tokens,
-        });
+        let prefill = rt.as_ref().filter(|rt| !rt.admitted).map(RequestTelemetry::prefill_summary);
         let (submitted_ms, lane, itl_count, itl_sum_ms, itl_max_ms, class, reuse, budget_dropped, media) = match rt {
             Some(rt) => (
                 rt.submitted_ms,
@@ -1055,15 +1104,12 @@ impl Telemetry {
     /// `media.encode_seconds`). Every one of them is absent on a request
     /// without media, so a slow multimodal TTFT is attributable from this
     /// one line, and a text request's line is untouched.
-    #[allow(clippy::too_many_arguments)]
     fn emit_admitted(
         &self,
         id: RequestId,
         ms: u64,
         lane: LaneId,
-        prompt_tokens: u32,
-        chunks: PrefillChunks,
-        prefilled_tokens: u32,
+        prefill: PrefillSummary,
         class: RequestClass,
         summary: Option<MediaSummary>,
     ) {
@@ -1074,10 +1120,13 @@ impl Telemetry {
             request_id = id,
             duration_ms = ms,
             lane = lane as u64,
-            prompt_tokens,
-            prefill_chunks_consumed = chunks.consumed,
-            prefill_chunks_solo = chunks.solo,
-            prefilled_tokens,
+            prompt_tokens = prefill.prompt_tokens,
+            prefill_chunks_consumed = prefill.chunks.consumed,
+            prefill_chunks_solo = prefill.chunks.solo,
+            prefill_wait_ms = prefill.wait_ms(),
+            prefill_overtook = prefill.queue.overtook,
+            prefill_passed = prefill.queue.passed,
+            prefilled_tokens = prefill.prefilled_tokens,
             class = class.as_extension_str(),
             media.items = media.map(|m| m.items),
             media.vision_tokens = media.map(|m| m.vision_tokens),
@@ -1128,6 +1177,9 @@ impl Telemetry {
         let summary = rt.media_summary();
         let media = summary.map(|s| s.stats);
         let structured = rt.structured.as_ref();
+        // GitHub #770: how it queued for the prefill lane, which its
+        // `admitted` line said if it logged one.
+        let prefill = (!rt.admitted).then(|| rt.prefill_summary());
         tracing::info!(
             name: "ignis.request.cancelled",
             request_id = id,
@@ -1137,6 +1189,9 @@ impl Telemetry {
             lane = rt.admitted.then_some(rt.lane as u64),
             tokens = if rt.ttft { 1 + rt.itl_count } else { 0 },
             class = rt.class.as_extension_str(),
+            prefill_wait_ms = prefill.and_then(|p| p.wait_ms()),
+            prefill_overtook = prefill.map(|p| p.queue.overtook),
+            prefill_passed = prefill.map(|p| p.queue.passed),
             media.items = media.map(|m| m.items),
             media.vision_tokens = media.map(|m| m.vision_tokens),
             media.natural_vision_tokens = media.map(|m| m.natural_vision_tokens),
@@ -1320,6 +1375,9 @@ impl Telemetry {
             prompt_tokens = prefill.map(|p| p.prompt_tokens),
             prefill_chunks_consumed = prefill.map(|p| p.chunks.consumed),
             prefill_chunks_solo = prefill.map(|p| p.chunks.solo),
+            prefill_wait_ms = prefill.and_then(|p| p.wait_ms()),
+            prefill_overtook = prefill.map(|p| p.queue.overtook),
+            prefill_passed = prefill.map(|p| p.queue.passed),
             prefilled_tokens = prefill.map(|p| p.prefilled_tokens),
             // #593: a request held to a grammar says its type and what the
             // grammar did; absent on every other request.
@@ -1964,6 +2022,65 @@ mod tests {
         });
         let v = intervals(&events).last().copied().expect("an interval event");
         assert_eq!(v["attributes"]["kv_evictions"], 2, "each eviction bumps the counter");
+    }
+
+    /// GitHub #770: the admitted line says how long the request waited for its
+    /// first prefill call, that it overtook and how often it was passed; the
+    /// overtake's one event names the holder, the members, the call time,
+    /// the share's balance, and whether it ended on a failed call.
+    #[test]
+    fn overtakes_show_on_the_request_line_and_as_one_event() {
+        let mut telemetry = telemetry();
+        let events = capture_events(|| {
+            telemetry.note_submit(1, 10, RequestClass::Agent);
+            telemetry.note_submit(2, 3, RequestClass::Interactive);
+            telemetry.on_prefill_queue(2, PrefillQueue { wait_micros: None, overtook: false, passed: 2 });
+            telemetry.on_prefill_queue(2, PrefillQueue { wait_micros: Some(1_500_000), overtook: true, passed: 2 });
+            telemetry.on_prefill_chunk(2, 3, 0, false);
+            telemetry.on_overtake(1, &[2, 3], 1_250_000, -40_000, true);
+            telemetry.on_admitted(2, 0);
+        });
+        let overtake = events.iter().find(|e| e["event_name"] == "ignis.scheduler.overtake").expect("an overtake event");
+        assert_eq!(overtake["attributes"]["holder_request_id"], 1);
+        assert_eq!(overtake["attributes"]["members"], "2,3");
+        assert_eq!(overtake["attributes"]["call_ms"], 1250.0);
+        assert_eq!(overtake["attributes"]["share_balance_ms"], -40.0);
+        assert_eq!(overtake["attributes"]["failed"], true, "it ended on a failed call");
+        let admitted = events.iter().find(|e| e["event_name"] == "ignis.request.admitted").unwrap();
+        assert_eq!(admitted["attributes"]["prefill_wait_ms"], 1500, "the scheduler's last report");
+        assert_eq!(admitted["attributes"]["prefill_overtook"], true);
+        assert_eq!(admitted["attributes"]["prefill_passed"], 2);
+    }
+
+    /// GitHub #770: a request passed twice and cancelled before any prefill
+    /// call of it ran says so on the line it ends with, its `cancelled` line,
+    /// with no wait: it never reached a call. One that logged its `admitted`
+    /// line said it there.
+    #[test]
+    fn a_request_passed_then_cancelled_before_its_first_call_logs_its_passes_and_no_wait() {
+        let mut telemetry = telemetry();
+        let events = capture_events(|| {
+            telemetry.note_submit(1, 3, RequestClass::Agent);
+            telemetry.on_prefill_queue(1, PrefillQueue { wait_micros: None, overtook: false, passed: 1 });
+            telemetry.on_prefill_queue(1, PrefillQueue { wait_micros: None, overtook: false, passed: 2 });
+            telemetry.on_cancelled(1, CancelCause::Consumer);
+            telemetry.note_submit(2, 3, RequestClass::Agent);
+            telemetry.on_prefill_queue(2, PrefillQueue { wait_micros: Some(2_000), overtook: true, passed: 0 });
+            telemetry.on_admitted(2, 0);
+            telemetry.on_cancelled(2, CancelCause::Consumer);
+        });
+        let cancelled = |id: u64| {
+            events
+                .iter()
+                .find(|e| e["event_name"] == "ignis.request.cancelled" && e["attributes"]["request_id"] == id)
+                .unwrap_or_else(|| panic!("a cancelled line for {id}: {events:?}"))
+        };
+        let passed = &cancelled(1)["attributes"];
+        assert_eq!(passed["prefill_passed"], 2, "{passed}");
+        assert_eq!(passed["prefill_overtook"], false);
+        assert!(passed.get("prefill_wait_ms").is_none(), "no call, no wait: {passed}");
+        let admitted = &cancelled(2)["attributes"];
+        assert!(admitted.get("prefill_passed").is_none(), "its admitted line said it: {admitted}");
     }
 
     /// P4-07 (GitHub #125): the host tier's snapshot/restore wall time is

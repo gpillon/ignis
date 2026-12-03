@@ -11,10 +11,10 @@
 //! requests into one call, not N calls) without a GPU.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::decision::{Readout, argmax, log_sum_exp};
 use crate::scheduler::{
@@ -154,6 +154,44 @@ struct Inner {
     /// `i` is `script[i]` instead of the mix, and every step past the
     /// script is its EOS ([`MockCompute::script`]).
     scripts: HashMap<RequestId, Vec<TokenId>>,
+    /// On a mock with virtual time (GitHub #769), when each prefill call in
+    /// `prefill_batches` started, since the clock's start.
+    prefill_started: Vec<Duration>,
+}
+
+/// Time on a mock that runs it (GitHub #769): each call costs a fixed time,
+/// added when it starts, on a clock [`MockCompute::clock`] reads, so a test
+/// of what the scheduler does with wall time runs exactly and at once.
+#[derive(Debug, Clone)]
+struct VirtualTime {
+    start: Instant,
+    /// Microseconds since `start`, shared with every clock handed out.
+    elapsed_micros: Arc<AtomicU64>,
+    prefill_call: Duration,
+    decode_round: Duration,
+    /// What a prefill job that encodes a media item adds to its call
+    /// (GitHub #774), zero unless [`MockCompute::with_encode_time`].
+    media_encode: Duration,
+    /// What a job's copy of a KV-RAM checkpoint adds to its call (GitHub
+    /// #773).
+    kv_ram_copy: Duration,
+}
+
+impl VirtualTime {
+    /// Spend `cost`, returning when the call started.
+    fn spend(&self, cost: Duration) -> Duration {
+        let micros = cost.as_micros() as u64;
+        Duration::from_micros(self.elapsed_micros.fetch_add(micros, Ordering::SeqCst))
+    }
+
+    /// What `job` spends encoding (GitHub #774): the media encode when its
+    /// chunk covers an item's first placeholder.
+    fn encode(&self, job: &PrefillJob) -> Duration {
+        let starts_item = job.multimodal.as_ref().is_some_and(|m| {
+            m.chunk_media(job.start_position, job.tokens.len() as u32).is_some_and(|chunk| chunk.first_column == 0)
+        });
+        if starts_item { self.media_encode } else { Duration::ZERO }
+    }
 }
 
 impl Inner {
@@ -412,6 +450,8 @@ pub struct MockCompute {
     seed: u64,
     identity: crate::identity::BlobIdentity,
     sections: MockSections,
+    /// `None`: the calls take no time (every scenario not about it).
+    time: Option<VirtualTime>,
     inner: Mutex<Inner>,
 }
 
@@ -428,8 +468,70 @@ impl MockCompute {
             seed,
             identity: crate::identity::BlobIdentity::UNSET,
             sections: MockSections::NOMINAL,
+            time: None,
             inner: Mutex::new(Inner::default()),
         }
+    }
+
+    /// A mock whose calls take time (GitHub #769): every prefill call
+    /// `prefill_call`, a failed one included, and every decode round
+    /// `decode_round`, on the clock [`Self::clock`] hands the scheduler.
+    /// Nothing else the mock does takes any, but what
+    /// [`Self::with_encode_time`] and [`Self::with_kv_ram_copy`] add.
+    pub fn with_virtual_time(self, prefill_call: Duration, decode_round: Duration) -> Self {
+        Self {
+            time: Some(VirtualTime {
+                start: Instant::now(),
+                elapsed_micros: Arc::new(AtomicU64::new(0)),
+                prefill_call,
+                decode_round,
+                media_encode: Duration::ZERO,
+                kv_ram_copy: Duration::ZERO,
+            }),
+            ..self
+        }
+    }
+
+    /// A mock with virtual time whose prefill jobs encode (GitHub #774): a
+    /// job whose chunk covers a media item's first placeholder takes
+    /// `encode` more, in its call, and reports it as its `encode_micros`. The
+    /// mock keeps no encoding: every such job encodes.
+    ///
+    /// Panics on a mock without virtual time.
+    pub fn with_encode_time(self, encode: Duration) -> Self {
+        let time = self.time.clone().expect("an encode time needs MockCompute::with_virtual_time");
+        Self {
+            time: Some(VirtualTime {
+                media_encode: encode,
+                ..time
+            }),
+            ..self
+        }
+    }
+
+    /// On a mock with virtual time, a prefill call takes `copy` more for
+    /// each job restoring a prompt checkpoint from KV-RAM (GitHub #773): the
+    /// copy back runs inside the call.
+    ///
+    /// Panics on a mock without virtual time.
+    pub fn with_kv_ram_copy(mut self, copy: Duration) -> Self {
+        self.time.as_mut().expect("a copy's time needs MockCompute::with_virtual_time").kv_ram_copy = copy;
+        self
+    }
+
+    /// The clock of a mock with virtual time, for
+    /// [`crate::concrete::ConcreteScheduler::with_clock`].
+    ///
+    /// Panics on a mock without it.
+    pub fn clock(&self) -> crate::concrete::Clock {
+        let time = self.time.clone().expect("a clock needs MockCompute::with_virtual_time");
+        Arc::new(move || time.start + Duration::from_micros(time.elapsed_micros.load(Ordering::SeqCst)))
+    }
+
+    /// When each of [`Self::prefill_calls`] started, on a mock with virtual
+    /// time, since its clock's start.
+    pub fn prefill_call_times(&self) -> Vec<Duration> {
+        self.inner.lock().unwrap().prefill_started.clone()
     }
 
     /// A mock whose KV-RAM blobs are sized by `sections` (spec
@@ -829,6 +931,9 @@ impl MockCompute {
         jobs: &[DecodeJob],
         mut cut: Option<&mut HostCut<'_>>,
     ) -> Result<Vec<DecodeOutcome>, ComputeError> {
+        if let Some(time) = &self.time {
+            time.spend(time.decode_round);
+        }
         let mut g = self.inner.lock().unwrap();
         g.decode_batches.push(jobs.to_vec());
         // GitHub #590: the lanes whose commit the host cuts -- checked, handed
@@ -1041,6 +1146,21 @@ impl Default for MockCompute {
 
 impl Compute for MockCompute {
     fn prefill_step(&self, jobs: &[PrefillJob]) -> Result<Vec<PrefillOutcome>, ComputeError> {
+        // GitHub #769: a call takes its time whether it lands or fails, its
+        // KV-RAM copies included (#773).
+        let started = self.time.as_ref().map(|time| {
+            let copies = jobs
+                .iter()
+                .filter(|job| job.checkpoint.is_some_and(|claim| claim.source == crate::checkpoint::ReuseSource::KvRam))
+                .count() as u32;
+            time.spend(time.prefill_call + time.kv_ram_copy * copies)
+        });
+        // GitHub #774: and its jobs' media encodes, inside it.
+        let encodes: Vec<Duration> =
+            jobs.iter().map(|job| self.time.as_ref().map_or(Duration::ZERO, |time| time.encode(job))).collect();
+        if let Some(time) = &self.time {
+            time.spend(encodes.iter().sum());
+        }
         let mut g = self.inner.lock().unwrap();
         // GitHub #586: whatever this call draws, no earlier draw's scores
         // survive it.
@@ -1106,11 +1226,14 @@ impl Compute for MockCompute {
             });
         }
         g.prefill_batches.push(jobs.to_vec());
+        if let Some(started) = started {
+            g.prefill_started.push(started);
+        }
         Ok(jobs
             .iter()
             .enumerate()
             .map(|(index, job)| PrefillOutcome {
-                encode_micros: 0,
+                encode_micros: encodes[index].as_micros() as u64,
                 // GitHub #186: a nominal, deterministic restore cost on the
                 // job that claimed a checkpoint, so the request log's
                 // `restore_ms` is observable on CPU without inventing a

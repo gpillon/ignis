@@ -83,9 +83,8 @@ that the request is a `400` (`condition_budget_exceeded`) naming the budget or
 the room. A condition image that is not a PNG, JPEG or WebP (a GIF, say), that
 does not decode, or that decodes to more than `image.max_condition_mipx` is a
 `400`. `image.max_condition_decodes` edits decode at a time, each on up to
-`image.max_condition_decode_threads` host threads (from 0.11.2; 0.11.1 decodes
-an edit's images one after another); the others wait their turn. The image
-model itself refuses, as `400 image_refused` in its own
+`image.max_condition_decode_threads` host threads; the others wait their turn.
+The image model itself refuses, as `400 image_refused` in its own
 words and before anything is encoded, a prompt too long for its positions
 (about 8,000 tokens) and a condition image its encoder would not take at its
 condition size (a panorama past 200:1).
@@ -108,7 +107,7 @@ job counts as use for [idle unload](idle-unload.md).
 | `max_condition_images` | `10` | The most condition images one edit may send (1..10). |
 | `max_condition_mipx` | `16` | The largest a condition image may decode to, in Mi pixels of 1,048,576 each (1..64); a larger one is refused. 16 takes any phone camera and bounds each image's frame at 64 MiB; an edit holds one image at a time on each of its `max_condition_decode_threads` threads, about 100 MiB each at 16. |
 | `max_condition_decodes` | `1` | The most edits that decode their condition images at once (1..16), each on up to `max_condition_decode_threads` threads; the others wait their turn. |
-| `max_condition_decode_threads` | `2` | From 0.11.2. The most host threads one edit decodes and resizes its condition images on (1..10), never more than it sends or the host has cores; 1 takes them one after another. More threads take more memory and cores; 2 halves a many-image edit's decode. |
+| `max_condition_decode_threads` | `2` | The most host threads one edit decodes and resizes its condition images on (1..10), never more than it sends or the host has cores; 1 takes them one after another. More threads take more memory and cores; 2 halves a many-image edit's decode. |
 | `sizes` | the eight above | The sizes a request may ask for, each side a multiple of 32 up to 16384. The load sizes the image model's working memory for the largest within `max_target_cells`, so a larger size added live is served after the next load. |
 | `max_target_cells` | `16800` | The largest image the image model's load makes room for, in latent cells of 16x16 pixels (1..1048576): 16,800 is 2400x1792, the largest preset. A size in `sizes` past it is not served, and the load warns. Read by the load, so a change holds from the next one. |
 | `condition_budget_tokens` | `0` | Lowers the condition budget (0 is the whole budget the load planned). |

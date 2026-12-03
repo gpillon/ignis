@@ -435,7 +435,7 @@ is the next WARN's.
 N drafts runs aggregate", with the load's `draft_tokens` and
 `shape_policy_source`, where `mixed` came from: `profile` for the `rtx5090`
 profile's (or a profile of your own under `profiles:`), `flag`, `env`, `file`
-or `patch` for yours. From 0.11.2, a load whose policy is `mixed` at a DFlash2
+or `patch` for yours. A load whose policy is `mixed` at a DFlash2
 window other than 15, the one mixed rounds run at, says so: under `rtx5090`
 with `--spec-draft-tokens 10` named, or with `--spec-shape-policy mixed` beside
 a window of 1 to 14 (at 7 or fewer the load holds one round shape, and the
@@ -452,23 +452,6 @@ Flash-Next's MTP head needs its companion container
 qwen3.8-flash-next` fetches both
 ([Flash-Next speculation](configuration/flash-next-mtp.md)).
 
-
-### `` `--spec-drafter-top-p …`: the drafter top-p is DFlash2's, and the 27B's MTP head … drafts the fixed draft only ``
-
-0.11.1 only: from 0.11.2 these settings are ignored on an MTP load, as under
-`off` and with no backend, and neither this refusal nor `… has nothing to
-configure under --spec-backend off` or `… requires --spec-backend` is given
-([where a draft setting counts](concepts/speculative-decoding.md#where-a-draft-setting-counts)).
-In 0.11.1, on the 27B's MTP load the settings only DFlash2 reads are refused
-where you named them: `--spec-draft-rule sampled`, `--spec-drafter-temperature-factor`,
-`--spec-drafter-top-p` and the shape rule's
-`--spec-shape-enter-accepted` and `--spec-shape-stay-accepted` and the shape
-policy's `--spec-shape-policy`, `--spec-shape-estimate-rounds` and
-`--spec-shape-period-ratios` (by a flag or an env var at any value, in a config
-file at a value other than the default) and
-`--spec-draft-head shortlist`. Remove them, or scope them to a DFlash2 load.
-`--spec-draft-rule fixed` names the head's own rule and is accepted
-([context, KV and speculation](configuration/context-and-speculation.md)).
 
 ### `` `--spec-shape-stay-accepted …`: an extended round of `--spec-draft-tokens …` takes at most … drafts ``
 
@@ -821,9 +804,8 @@ from the [catalog](reference/models.md), or send no `response_format`
 
 ### ERROR `ignis.request.engine_error`
 
-From 0.11.2, a request the engine ends because a step it ran on the card failed
-leaves this line; 0.11.1 logged nothing for a failed prefill, and a failed
-decode round only at debug. The client gets `500 engine_error` ("the engine
+A request the engine ends because a step it ran on the card failed leaves this
+line. The client gets `500 engine_error` ("the engine
 could not run the request; see the server log"), an `error` chunk on a stream,
 or `response.failed` on `/v1/responses`; the other requests are served on. The
 line names the request (`request_id`), the step (`stage`: `prefill` or
@@ -841,9 +823,7 @@ line names the request (`request_id`), the step (`stage`: `prefill` or
   `lanes` is the number of lanes in the round.
 
 Neither is the client's fault: send the request again, and report the line with
-the server's version. Up to 0.11.1, a request sent at the same instant as an
-identical one, while the engine was busy, could end this way with no line in
-the log; from 0.11.2 both are answered.
+the server's version.
 
 ### ERROR `ignis.structured.repair_failed` or `ignis.structured.no_pending_token`
 
@@ -852,8 +832,8 @@ sample a missed position again (`repair_failed`, whose `error` says why: the
 scores the token was sampled from were already written over, the kernel
 leaf refused, or the grammar permitted no token there, "the mask permits no
 token", which a tokenizer that cannot write the call's tags would reach), or a round did not report the token it sampled for a request
-it was asked to check (`no_pending_token`; from 0.11.2 a prefill that did not
-report it logs the same line, where 0.11.1 logged nothing). The client gets `500 engine_error`
+it was asked to check (`no_pending_token`; a prefill that did not
+report it logs the same line). The client gets `500 engine_error`
 ("the engine could not run the request; see the server log"), an `error`
 chunk on a stream, or `response.failed` on `/v1/responses`; the other requests
 are served on. Neither is a client's fault: send the request again, and report
@@ -886,7 +866,7 @@ error either way. The log line `ignis.request.cancelled` says `cause: timeout`
 
 That is the loop guard: it saw the model repeating itself in its reasoning,
 took the repeated text back and nudged the model on. It is working as
-designed, and `usage` reports the tokens as `rewound_tokens`. From 0.11.2 the
+designed, and `usage` reports the tokens as `rewound_tokens`. The
 log line `ignis.loop_guard.rewound` says which signal saw it: `signal:
 compression`, with its `ratio`, or `signal: repeat`, a block written twice back
 to back, with its `period_chars` and `copies`. To only log

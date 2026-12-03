@@ -109,24 +109,26 @@ a draft head, or a busier desktop all come out of the pool, and the pool's size
 in pages and tokens is printed in the same event. `make config` prints the plan
 a start will use before it runs.
 
-On the RTX 5090 profile the 27B's 917,504-token context fits with vision and
-DFlash2 on, and 950,272 is refused by 59 MB
-([finding](../../findings/2026-10-21-prefill-attention-without-prompt-planes.md)),
-when the card has enough free at start. The 27B holds its exception
+On the RTX 5090 profile the 27B asks for 1,048,576 tokens, the most its
+attention serves (917,504 was the most the plan held on
+2026-10-21, when 950,272 was refused by 59 MB:
+[finding](../../findings/2026-10-21-prefill-attention-without-prompt-planes.md)),
+and it holds them with vision and DFlash2 on where the card has the free
+memory it needs at start; with less a start adapts the context, keeping the
+largest step whose pool also holds a second request's 65,536 tokens
+([the profile's figures](profiles.md#rtx5090)). The 27B holds its exception
 tensors in FP8 on the RTX 50 and RTX PRO cards
-([`model.exception_weights`](../reference/configuration.md#modelexception_weights)), and its plan at
-917,504 tokens needs 534.3 MB less than with BF16: under the profile's
-1,200 MiB headroom the context fits unadapted with at least 28,483 MiB free at
-start, where BF16 needs 28,993 MiB. On 2026-11-18, with 28,549 MiB free at
-start, the FP8 load kept 917,504 tokens
-and a BF16 one adapted to 786,432 ([the finding](../../findings/2026-11-18-the-27bs-fp8-exception-weights-at-their-served-shape-on-the-rtx-5090.md)).
+([`model.exception_weights`](../reference/configuration.md#modelexception_weights)), and its plan
+needs 534.3 MB less than with BF16. On
+2026-11-18, at 917,504 tokens and with 28,549 MiB free at start, the FP8 load
+kept them and a BF16 one adapted to 786,432 ([the finding](../../findings/2026-11-18-the-27bs-fp8-exception-weights-at-their-served-shape-on-the-rtx-5090.md)).
 That is the plan working as intended: the context is sized to the card, not
 guessed.
 
 ### What the 27B's drafter holds
 
 The same 27B load under its two drafters and with no speculation, read off the
-three plans on the RTX 5090
+three plans on the RTX 5090 on 2026-11-15, the profile then at 917,504 tokens
 (vision on, as every profile turns it on;
 [finding](../../findings/2026-11-15-the-27bs-mtp-head-measured-on-the-rtx-5090.md)):
 

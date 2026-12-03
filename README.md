@@ -27,13 +27,14 @@
 
 <table align="center">
   <tr>
-    <td align="center"><b>~170-370 tok/s</b><br><sub>one lane, free prose to coding prompts</sub></td>
-    <td align="center"><b>1,065 tok/s</b><br><sub>eight lanes, aggregate</sub></td>
+    <td align="center"><b>~190-800 tok/s</b><br><sub>one lane, free prose up to JSON</sub></td>
+    <td align="center"><b>2,160 tok/s</b><br><sub>eight lanes, aggregate peak</sub></td>
     <td align="center"><b>~11,300 tok/s</b><br><sub>cold prefill, 46K prompt</sub></td>
     <td align="center"><b>~100 tok/s</b><br><sub>Flash-Next 125B MoE, one lane</sub></td>
     <td align="center"><b>7.11x</b><br><sub>KV capacity of BF16</sub></td>
+    <td align="center"><b>0.05382</b><br><sub>KLD, Qwen3.8-27B NVFP4</sub></td>
     <td align="center"><b>~36 ms</b><br><sub>a decision, zero tokens decoded</sub></td>
-    <td align="center"><b>896K</b><br><sub>context, with vision and DFlash2</sub></td>
+    <td align="center"><b>1M</b><br><sub>context, YaRN x4, with vision and DFlash2</sub></td>
     <td align="center"><b>~7.9 s</b><br><sub>a 2048² image, end to end</sub></td>
   </tr>
 </table>
@@ -146,7 +147,7 @@ serves (YaRN x2, which the default `auto` rope scaling picks for it), DFlash2
 speculative decoding and image input; the Prometheus
 metrics the Playground's Monitor reads are on by default. A bare `ignis-server`
 already gets DFlash2 and image input from the built-in `rtx5090` profile, with
-an 896K context (YaRN x3.5). On a 16 GB card, run a bare `ignis-server`
+a 1M context (YaRN x4). On a 16 GB card, run a bare `ignis-server`
 instead: it takes the `rtx-16gb` profile and offers to fetch the 27B's
 16 GB artifact, while the flags above ask for a longer context than that card's KV
 pool holds. Flash-Next is `--model-id
@@ -167,15 +168,19 @@ else — the container, building from a checkout, every flag — is
 ## How fast
 
 **Ignis on one RTX 5090** — Qwen3.8-27B NVFP4, hq-e8-2b KV, DFlash2 speculative
-decoding with 7 draft tokens, greedy, short prompts. The served context is
-**512K tokens**: the checkpoint's native 262,144 stretched by YaRN x2, as the
-TL;DR flags and `make` set it. These runs used a 262,144-token maximum:
+decoding with 15 draft tokens (the `rtx5090` profile's), FP8 exception weights;
+JSON answers greedy, conversations and prose sampled at temperature 0.6. The
+served context is **512K tokens**: the checkpoint's native 262,144 stretched by
+YaRN x2, as the TL;DR flags and `make` set it. These runs used a 262,144-token
+maximum; the 2026-11-30 figures are means over four runs:
 
 | load | throughput | source |
 |---|---:|---|
-| one lane, eight coding prompts (write, edit, explain), geometric mean | **367 tok/s** | [upstream quick wins](docs/findings/2026-09-24-upstream-quick-wins-ab.md) |
-| one lane, predictable code / free prose | **491** / **167 tok/s** | [retained slots on the host](docs/findings/2026-09-28-retained-slots-on-the-host.md) |
-| eight lanes at once, aggregate | **1,065 tok/s** | [upstream quick wins](docs/findings/2026-09-24-upstream-quick-wins-ab.md) |
+| one lane, a JSON answer / a conversation / free prose | **794** / **222** / **185 tok/s** | [the extended round in one pass](docs/findings/2026-11-30-the-27bs-extended-round-in-one-pass-served-on-the-rtx-5090.md) |
+| the same JSON answer, 2 / 4 / 8 at once, aggregate | **1,244** / **1,811** / **2,144 tok/s** | same |
+| one lane, a less predictable set, all greedy: a JSON array / a conversation / a story | **446** / **194** / **173 tok/s** | same |
+| one lane, the answer to a 253,440-token prompt | **288 tok/s** | same |
+| one lane, eight coding prompts (write, edit, explain), geometric mean, 7 draft tokens, September 2026 | **367 tok/s** | [upstream quick wins](docs/findings/2026-09-24-upstream-quick-wins-ab.md) |
 
 **Other engines, same card, same model** — single-stream decode as their
 authors published it:
@@ -273,7 +278,8 @@ guide's [Why ignis](https://gpillon.github.io/ignis/why-ignis/) section.
 - The retained checkpoints and prefixes live in **pinned host memory**, not in
   VRAM, so the KV pool gets that room: **475K -> ~680K tokens at level
   throughput**, measured on the 262,144-token default load of 2026-09-29 (the
-  5090 profile's pool is now 944,832 tokens at a 917,504 context)
+  5090 profile's pool now holds its 1,048,576-token context where the card has
+  the free memory it needs at start: [Profiles](docs/user/concepts/profiles.md#rtx5090))
   ([retained slots on the host](docs/findings/2026-09-28-retained-slots-on-the-host.md)).
 - Below KV-RAM, a **KV-disk** tier takes the state of an evicted sequence and
   gives it back where it stopped: a ~1 GB spill takes ~0.63 s beside two
@@ -339,8 +345,8 @@ guide's [Why ignis](https://gpillon.github.io/ignis/why-ignis/) section.
   the loop was and `rewound_tokens` in the usage; the reasoning sent back on
   the next turn is repaired to what the model saw.
 - Scored on recorded runs of the prompt its thresholds were tuned on, it
-  catches **25 of 25 harmful loops**, and **6 of 7 on 40 fresh seeds**. From
-  0.11.2 it also catches a block written twice back to back, however long:
+  catches **25 of 25 harmful loops**, and **6 of 7 on 40 fresh seeds**. It
+  also catches a block written twice back to back, however long:
   on the recorded opencode and qwen-code sessions it was tuned against it
   fires only on the 21 parts that loop verbatim. On 79K- and 138K-token agent
   contexts a rewind restores the prompt in 0.08-0.10 s
@@ -517,8 +523,8 @@ guide's [Why ignis](https://gpillon.github.io/ignis/why-ignis/) section.
 
 - **`auto` by default**: both models are trained to **262,144 positions**, and
   rope scaling follows each model's context — no scaling up to 262,144, then
-  YaRN at `max_context / 262,144` (3.5 for the 27B's 917,504 on the 5090, 4 at
-  **1,048,576**; factor up to 64).
+  YaRN at `max_context / 262,144` (4 for the 27B's **1,048,576** on the 5090,
+  the most its attention serves; factor up to 64).
   `--model-rope-scaling yarn:F` or `none` overrides it. What a long-context
   probe must ask is a question about *relative* position — a literal needle
   at 320K is recalled with YaRN and without it. No probe so far separates the

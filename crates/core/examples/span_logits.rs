@@ -29,7 +29,7 @@
 //! fused prefill, the default. An NVFP4 artifact refuses `int8` at load.
 //! `IGNIS_MODEL_MAX_CONTEXT`, the variable of `--model-max-context`, is the
 //! context the model and the window's pool are loaded at (GitHub #682: a
-//! served shape's, 917,504 on the RTX 5090); unset, the longest window and
+//! served shape's, 1,048,576 on the RTX 5090); unset, the longest window and
 //! one page. `IGNIS_MODEL_ROPE_SCALING`, the variable of
 //! `--model-rope-scaling`, is the rotary table: `auto`, the default, decides
 //! it from that context as a served load does (no scaling up to 262,144,

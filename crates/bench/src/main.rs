@@ -98,6 +98,23 @@
 //!       server's `server.metrics_bind` (`/v1/config`; 9464 when it does not
 //!       say); `off` skips it. A piece that cannot be read is `null` with a
 //!       line in `notes`. The record carries no credentials and no paths.
+//!   `overtake --endpoint <url> [--share <1..99>] [--long-tokens 120000]
+//!             [--entry-gap 3] [--margin 10] [--improve 5] [--reload-timeout 900]
+//!             [--image <picture.png>] [--out <overtake.json>]
+//!             [--retry-max 100] [--retry-max-wait 30] [--retry-total-wait 300]`
+//!       The overtake share's acceptance scenario (GitHub #776, spec #767)
+//!       against a running server: a ~120K-token prompt with an image enters
+//!       first, then a short conversation makes one tool call the harness plays
+//!       itself, beside two neighbours; played at share 0 and at the configured
+//!       share (`--share` names another), switched through `/v1/config` with a
+//!       reload. Prints each run's times and flags a long prompt slowed beyond
+//!       what the share allows and a short conversation that did not improve.
+//!       Exit 2 flagged, 1 void. An error detector, not a gate.
+//!       Every request of the scene resends a `503` `engine_full` as
+//!       `--retry-engine-full` does, with no switch: the HTTP API never
+//!       queues, so the retry is the admission. The replay's bounds apply,
+//!       with 300 s of waiting in all; `--retry-max 0` turns it off. Its times
+//!       run from its first send, and the run records each request refused.
 //!   `record  --listen <proxy> --target <engine-url> --out <load>-trace.jsonl
 //!             [--class <policy>]`
 //!       The capture proxy (spec 03): accepts OpenAI chat-completions from a
@@ -167,6 +184,15 @@
 //!       at once, so the gate captures the spec-off launch, restarts with
 //!       speculation on, captures again, and compares with
 //!       `--spec-on-capture <on.json> --spec-off-capture <off.json>`.
+//!   `round-arms --baseline <ignis-server> --branch <ignis-server> --artifact <artifact.ninfer>
+//!             --batch drafts15|drafts7|plain [--legs B,N1,N0,N0,N1,B] [--reps 2] [--cells a,b]
+//!             [--out <dir>] [--prompts <prompts.json>] [--port 18778] [--metrics-port 19778]
+//!             [--ready-timeout 900] [--stall 300]`
+//!       The 27B's decode rounds served, executable against executable
+//!       (GitHub #778, `make bench-round-arms`): it starts each leg's server
+//!       itself, plays the client, prints the table and flags what looks
+//!       wrong; exit 2 on a flag, 1 on a void batch. Run it under the GPU
+//!       lock. See `ignis_bench::round_arms`.
 //!
 //! `replay`/`canary` drive a live endpoint through the real `HttpEndpoint`
 //! (the `ignis-server`'s OpenAI-compatible API); `report`/`gate` are fully
@@ -212,6 +238,8 @@ fn main() -> ExitCode {
         Some("ttft") => cmd_ttft(&args[1..]),
         Some("ttft-pool") => cmd_ttft_pool(&args[1..]),
         Some("small-card") => cmd_small_card(&args[1..]),
+        Some("round-arms") => cmd_round_arms(&args[1..]),
+        Some("overtake") => cmd_overtake(&args[1..]),
         Some("g2") => cmd_g2(&args[1..]),
         Some("g3") => cmd_g3(&args[1..]),
         Some("g3-gate") => cmd_g3_gate(&args[1..]),
@@ -228,7 +256,12 @@ fn main() -> ExitCode {
 }
 
 fn print_usage() {
-    eprintln!(
+    eprintln!("{}", usage());
+}
+
+/// The usage text: a line for every subcommand, its name, then its flags.
+fn usage() -> String {
+    format!(
         "usage:
   ignis-bench replay --trace <trace.jsonl> --endpoint <url> [--conc N] [--scale F] [--out <run.json>] [--label L]
                      [--as-recorded] [--retry-engine-full [--retry-max N] [--retry-max-wait S] [--retry-total-wait S]]
@@ -246,6 +279,13 @@ fn print_usage() {
   ignis-bench ttft-pool --launch <launch1.json> --launch <launch2.json> [--launch ...] --out <pooled.json>
   ignis-bench small-card --endpoint <url> [--metrics <url>|off] [--cells 8192,65536] [--samples 3]
                          [--decode-tokens 256] [--out <small-card.json>]
+  ignis-bench round-arms --baseline <ignis-server> --branch <ignis-server> --artifact <artifact.ninfer>
+                         --batch drafts15|drafts7|plain [--legs B,N1,N0,N0,N1,B] [--reps 2] [--cells a,b]
+                         [--out <dir>] [--prompts <prompts.json>] [--port 18778] [--metrics-port 19778]
+                         [--ready-timeout 900] [--stall 300]
+  ignis-bench overtake --endpoint <url> [--share <1..99>] [--long-tokens 120000] [--entry-gap 3] [--margin 10]
+                       [--improve 5] [--reload-timeout 900] [--image <picture.png>] [--out <overtake.json>]
+                       [--retry-max 100] [--retry-max-wait 30] [--retry-total-wait 300]
   ignis-bench g2 --ours <ignis-record.json> --ref <reference-record.json> [--note <text>] [--out <verdict.json>]
   ignis-bench g3 --endpoint <url> --artifact <artifact.ninfer> [--label ignis] [--profile <text>]
                  [--session <id>] [--corpus <bank.ids>] [--out <record.json>]
@@ -275,7 +315,7 @@ environment:
                             engine failure.",
         timeout_env = ignis_bench::client::REQUEST_TIMEOUT_ENV,
         timeout_default = ignis_bench::client::DEFAULT_REQUEST_TIMEOUT.as_secs(),
-    );
+    )
 }
 
 /// Return the value following the `--key` flag in an argument list, or
@@ -361,22 +401,25 @@ fn g5_cell_options(args: &[String]) -> Result<(Vec<u32>, usize), String> {
 
 /// `replay`'s opt-in fidelity options: `--as-recorded`, and
 /// `--retry-engine-full` with its `--retry-max` / `--retry-max-wait` /
-/// `--retry-total-wait` bounds. A bound without the switch it tunes is
-/// refused rather than ignored, and so is a wait that is not a sane number
-/// of seconds (or a `--retry-max-wait` past the server's 60 s).
+/// `--retry-total-wait` bounds ([`retry_bounds`]). A bound without the
+/// switch it tunes is refused rather than ignored.
 fn replay_options(args: &[String]) -> Result<(bool, Option<RetryPolicy>), String> {
     let as_recorded = args.iter().any(|a| a == "--as-recorded");
-    let defaults = RetryPolicy::default();
-    let retry_max = opt(args, "retry-max");
-    let retry_max_wait = opt(args, "retry-max-wait");
-    let retry_total_wait = opt(args, "retry-total-wait");
     if !args.iter().any(|a| a == "--retry-engine-full") {
-        if retry_max.is_some() || retry_max_wait.is_some() || retry_total_wait.is_some() {
+        if ["retry-max", "retry-max-wait", "retry-total-wait"].iter().any(|key| opt(args, key).is_some()) {
             return Err("--retry-max, --retry-max-wait and --retry-total-wait need --retry-engine-full".into());
         }
         return Ok((as_recorded, None));
     }
-    let max_retries = match retry_max {
+    Ok((as_recorded, Some(retry_bounds(args, RetryPolicy::default())?)))
+}
+
+/// The `engine_full` retry's `--retry-max` / `--retry-max-wait` /
+/// `--retry-total-wait` over `defaults`: a count that is not a whole number,
+/// a wait that is not a sane number of seconds, or a `--retry-max-wait` past
+/// the server's 60 s, is refused.
+fn retry_bounds(args: &[String], defaults: RetryPolicy) -> Result<RetryPolicy, String> {
+    let max_retries = match opt(args, "retry-max") {
         Some(v) => v.parse::<u32>().map_err(|_| format!("--retry-max {v}: not a whole number"))?,
         None => defaults.max_retries,
     };
@@ -386,7 +429,7 @@ fn replay_options(args: &[String]) -> Result<(bool, Option<RetryPolicy>), String
             .and_then(|s| std::time::Duration::try_from_secs_f64(s).ok())
             .ok_or_else(|| format!("--{flag} {v}: not a number of seconds"))
     };
-    let max_wait = match retry_max_wait {
+    let max_wait = match opt(args, "retry-max-wait") {
         Some(v) => {
             let wait = seconds("retry-max-wait", &v)?;
             if wait > MAX_RETRY_WAIT {
@@ -398,11 +441,11 @@ fn replay_options(args: &[String]) -> Result<(bool, Option<RetryPolicy>), String
         }
         None => defaults.max_wait,
     };
-    let total_wait = match retry_total_wait {
+    let total_wait = match opt(args, "retry-total-wait") {
         Some(v) => seconds("retry-total-wait", &v)?,
         None => defaults.total_wait,
     };
-    Ok((as_recorded, Some(RetryPolicy { max_retries, max_wait, total_wait })))
+    Ok(RetryPolicy { max_retries, max_wait, total_wait })
 }
 
 fn cmd_replay(args: &[String]) -> ExitCode {
@@ -1010,6 +1053,134 @@ fn cmd_small_card(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+/// `round-arms` (GitHub #778): the batch's legs, its table on stdout, exit 2
+/// when a cell is flagged and 1 when the batch is void.
+fn cmd_round_arms(args: &[String]) -> ExitCode {
+    use ignis_bench::round_arms::{self, Batch};
+    let parsed = (|| -> Result<round_arms::Options, String> {
+        let batch = Batch::parse(&require(args, "batch")?)?;
+        let whole = |key: &str, default: u64| -> Result<u64, String> {
+            match opt(args, key) {
+                None => Ok(default),
+                Some(v) => v.parse::<u64>().ok().filter(|&n| n > 0).ok_or_else(|| format!("--{key} {v}: not a positive whole number")),
+            }
+        };
+        let out = PathBuf::from(opt(args, "out").unwrap_or_else(|| format!(".scratch/round-arms/{}", batch.name())));
+        Ok(round_arms::Options {
+            baseline: PathBuf::from(require(args, "baseline")?),
+            branch: PathBuf::from(require(args, "branch")?),
+            artifact: PathBuf::from(require(args, "artifact")?),
+            batch,
+            legs: match opt(args, "legs") {
+                Some(raw) => round_arms::parse_legs(&raw)?,
+                None => batch.default_legs(),
+            },
+            reps: whole("reps", 2)? as usize,
+            prompts: opt(args, "prompts").map(PathBuf::from).unwrap_or_else(|| out.join("prompts.json")),
+            out,
+            cells: opt(args, "cells").map(|raw| raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()),
+            port: whole("port", 18778)? as u16,
+            metrics_port: whole("metrics-port", 19778)? as u16,
+            ready_timeout: std::time::Duration::from_secs(whole("ready-timeout", 900)?),
+            stall: std::time::Duration::from_secs(whole("stall", 300)?),
+        })
+    })();
+    let opts = match parsed {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error: {e}");
+            print_usage();
+            return ExitCode::FAILURE;
+        }
+    };
+    match round_arms::run(&opts) {
+        Ok((_, summary)) => {
+            print!("{}", round_arms::render(opts.batch, &summary));
+            eprintln!("wrote {}", opts.out.join("summary.md").display());
+            if summary.iter().any(|c| !c.flags.is_empty()) {
+                ExitCode::from(2)
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => {
+            eprintln!("error: the batch is void: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The `overtake` flags as options: `--endpoint` and nothing else is required.
+fn overtake_options(args: &[String]) -> Result<ignis_bench::overtake::Options, String> {
+    use ignis_bench::overtake::Options;
+    let mut o = Options::new(require(args, "endpoint")?);
+    let number = |key: &str| -> Result<Option<f64>, String> {
+        match opt(args, key) {
+            None => Ok(None),
+            Some(v) => v.parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0).map(Some).ok_or_else(|| format!("--{key} {v}: not a number of zero or more")),
+        }
+    };
+    if let Some(v) = opt(args, "share") {
+        o.share = Some(v.parse::<u8>().ok().filter(|s| (1..=99).contains(s)).ok_or_else(|| format!("--share {v}: a percent from 1 to 99"))?);
+    }
+    if let Some(v) = opt(args, "long-tokens") {
+        o.long_tokens = v.parse::<usize>().ok().filter(|&n| n > 0).ok_or_else(|| format!("--long-tokens {v}: not a positive whole number"))?;
+    }
+    if let Some(s) = number("entry-gap")? {
+        o.entry_gap = std::time::Duration::from_secs_f64(s);
+    }
+    if let Some(s) = number("reload-timeout")? {
+        o.reload_timeout = std::time::Duration::from_secs_f64(s);
+    }
+    if let Some(p) = number("margin")? {
+        o.margin_pct = p;
+    }
+    if let Some(p) = number("improve")? {
+        o.improve_pct = p;
+    }
+    if let Some(path) = opt(args, "image") {
+        o.image = Some(std::fs::read(&path).map_err(|e| format!("--image {path}: {e}"))?);
+    }
+    o.retry = retry_bounds(args, o.retry)?;
+    Ok(o)
+}
+
+/// `overtake` (GitHub #776): the scripted acceptance scenario of the overtake
+/// share against a running server, its table on stdout, exit 2 when a flag
+/// is raised and 1 when the scenario is void.
+fn cmd_overtake(args: &[String]) -> ExitCode {
+    use ignis_bench::overtake;
+    let opts = match overtake_options(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error: {e}");
+            print_usage();
+            return ExitCode::FAILURE;
+        }
+    };
+    let template = small_card::ServerTemplate::new(&opts.endpoint);
+    let session = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    match overtake::run(&opts, &template, session) {
+        Ok(report) => {
+            print!("{}", overtake::render(&report));
+            if let Some(path) = opt(args, "out") {
+                match serde_json::to_string_pretty(&report) {
+                    Ok(json) => match std::fs::write(&path, json + "\n") {
+                        Ok(()) => eprintln!("wrote {path}"),
+                        Err(e) => eprintln!("error: {path}: {e}"),
+                    },
+                    Err(e) => eprintln!("error: {e}"),
+                }
+            }
+            ExitCode::from(report.exit_code())
+        }
+        Err(e) => {
+            eprintln!("error: the scenario is void: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// `ttft-pool`: one engine's TTFT records from independent launches, pooled
@@ -2065,6 +2236,66 @@ mod tests {
         assert!(replay_options(&argv(&["--retry-engine-full", "--retry-max-wait", "60"])).is_ok());
         let err = replay_options(&argv(&["--retry-engine-full", "--retry-max-wait", "61"])).unwrap_err();
         assert!(err.contains("60"), "{err}");
+    }
+
+    /// Every subcommand `main` dispatches has its usage line, its name a word
+    /// of its own before its flags.
+    #[test]
+    fn the_usage_text_names_every_subcommand_before_its_flags() {
+        let text = usage();
+        for name in [
+            "replay", "canary", "report", "gate", "record", "oracle", "ttft", "ttft-pool", "small-card", "round-arms", "overtake", "g2", "g3",
+            "g3-gate", "g4", "g4-gate", "g5", "g5-gate", "g5-equivalence",
+        ] {
+            assert!(text.contains(&format!("\n  ignis-bench {name} ")), "no usage line for {name}");
+        }
+        for line in text.lines().filter(|l| l.starts_with("  ignis-bench ")) {
+            let name = line.split_whitespace().nth(1).unwrap_or("");
+            assert!(!name.contains("--"), "a subcommand run into its flags: {line}");
+        }
+        assert!(text.contains("\n  ignis-bench g2 --ours <ignis-record.json> --ref "), "{text}");
+    }
+
+    #[test]
+    fn the_overtake_flags_become_its_options() {
+        let o = overtake_options(&argv(&["--endpoint", "http://h:1", "--share", "20", "--long-tokens", "5000", "--entry-gap", "0.5", "--margin", "15"])).unwrap();
+        assert_eq!((o.endpoint.as_str(), o.share, o.long_tokens), ("http://h:1", Some(20), 5000));
+        assert_eq!(o.entry_gap, std::time::Duration::from_millis(500));
+        assert_eq!(o.margin_pct, 15.0);
+        let defaults = overtake_options(&argv(&["--endpoint", "http://h:1"])).unwrap();
+        assert_eq!((defaults.share, defaults.long_tokens), (None, 120_000));
+        for bad in [&["--share", "0"][..], &["--share", "100"], &["--long-tokens", "0"], &["--margin", "-1"]] {
+            let mut args = vec!["--endpoint", "http://h:1"];
+            args.extend_from_slice(bad);
+            assert!(overtake_options(&argv(&args)).is_err(), "{bad:?}");
+        }
+        assert!(overtake_options(&argv(&[])).is_err());
+    }
+
+    #[test]
+    fn the_overtake_resends_an_engine_full_bounded_by_the_replays_retry_flags_with_no_switch() {
+        use ignis_bench::overtake::Options;
+        let defaults = overtake_options(&argv(&["--endpoint", "http://h:1"])).unwrap();
+        assert_eq!(defaults.retry, Options::new("http://h:1").retry, "on by default, its own budget");
+        let o = overtake_options(&argv(&[
+            "--endpoint", "http://h:1", "--retry-max", "4", "--retry-max-wait", "2.5", "--retry-total-wait", "90",
+        ]))
+        .unwrap();
+        assert_eq!(
+            o.retry,
+            RetryPolicy {
+                max_retries: 4,
+                max_wait: std::time::Duration::from_millis(2500),
+                total_wait: std::time::Duration::from_secs(90)
+            }
+        );
+        let only_count = overtake_options(&argv(&["--endpoint", "http://h:1", "--retry-max", "0"])).unwrap();
+        assert_eq!(only_count.retry, RetryPolicy { max_retries: 0, ..defaults.retry }, "0 resends: off");
+        for bad in [&["--retry-max", "x"][..], &["--retry-max-wait", "61"], &["--retry-total-wait", "-1"]] {
+            let mut args = vec!["--endpoint", "http://h:1"];
+            args.extend_from_slice(bad);
+            assert!(overtake_options(&argv(&args)).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

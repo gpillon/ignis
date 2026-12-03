@@ -74,10 +74,14 @@ fn failed_prefill_leaves_the_request_retryable() {
         )
         .unwrap();
 
-    // Advance #1: prefill faults. No events are emitted (the request must
-    // not be dealt a lane with an unwarmed KV), and the fault is surfaced.
+    // Advance #1: prefill faults. No events are emitted but the request's
+    // wait for its first call, which started (GitHub #770): the request must
+    // not be dealt a lane with an unwarmed KV, and the fault is surfaced.
     let ev = sched.advance();
-    assert!(ev.is_empty(), "a failed step emits no events");
+    assert!(
+        ev.iter().all(|e| matches!(e, SchedEvent::PrefillQueue { request, .. } if *request == id)),
+        "a failed step emits nothing else: {ev:?}"
+    );
     assert_eq!(
         sched.last_error(),
         Some(&ComputeError::Kernel(-7)),
@@ -155,10 +159,14 @@ fn a_prefill_that_keeps_failing_ends_its_request_with_an_error() {
         )
         .unwrap();
 
-    // Every attempt but the last is the ordinary retryable fault.
+    // Every attempt but the last is the ordinary retryable fault, the first
+    // reporting the request's wait for it (GitHub #770).
     for attempt in 1..MAX_PREFILL_ATTEMPTS {
         let ev = sched.advance();
-        assert!(ev.is_empty(), "attempt {attempt} is still retryable");
+        assert!(
+            ev.iter().all(|e| matches!(e, SchedEvent::PrefillQueue { request, .. } if *request == id)),
+            "attempt {attempt} is still retryable: {ev:?}"
+        );
         assert!(!sched.is_idle());
     }
     // The last attempt ends the request.

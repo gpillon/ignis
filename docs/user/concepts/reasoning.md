@@ -104,7 +104,7 @@ persists: `persist` checks in a row (4) must score as a loop. On recorded runs,
 no legitimate agent text stayed over the threshold for more than 6 checks, and
 23 of 25 harmful loops stayed for 9 or more.
 
-From 0.11.2 the guard also watches for a **repeat**
+The guard also watches for a **repeat**
 ([ADR 0052](../../adr/0052-a-reasoning-loop-is-taken-back-and-nudged.md)). This
 catches a loop whose repeated block is longer than the 1,000-character window.
 The window never holds two copies of such a block, so it compresses like prose.
@@ -127,7 +127,7 @@ In `rewind` mode, the default, the guard **takes the loop back**:
 
 1. It walks back to the last window that scored clean (compressing to at least
    `clean`, 400 thousandths), moves back `margin` characters and snaps the cut to
-   a line break within `snap` characters (300). For a repeat (from 0.11.2) the
+   a line break within `snap` characters (300). For a repeat the
    cut is the start of the second copy, so the first copy stays.
 2. It cancels the engine request and submits a **continuation**: the same input,
    its prompt extended by the reasoning kept before the cut and a **nudge**, a
@@ -177,7 +177,7 @@ opencode and qwen-code sessions
 a fire a median 500 characters later than the first-check rule would have, and
 loops the model leaves by itself within four checks are no longer touched.
 
-The repeat signal (from 0.11.2) was measured offline
+The repeat signal was measured offline
 ([a loop longer than the window](../../findings/2026-11-27-a-loop-longer-than-the-window-repeats-verbatim.md)):
 
 - verbatim loops with blocks of 250 to 8,000 characters are caught at the end

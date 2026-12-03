@@ -54,6 +54,7 @@
 #include "ops/kernel/hq_codec.cuh"
 
 #include "hq_decode_lean.cuh"
+#include "hq_decode_lean_oracle.cuh"
 
 using namespace ninfer::ops;
 
@@ -399,6 +400,68 @@ __global__ void lean_decode_rows_kernel(const std::uint8_t* codes, const std::ui
     }
 }
 
+// GitHub #779: the lean decode against its oracle, hq_decode_row_group_lean_oracle
+// (kernel/tests/hq_decode_lean_oracle.cuh, the body before #779 took instructions out of it),
+// byte for byte. Both are called as the route's decode warps call them: each warp fills a tile of
+// 32 rows of 512 bytes in shared memory, row r at xor_chunk r & 7, so every swizzle value occurs,
+// by eight calls of four rows, one per 8-lane group, from the four rows' codes and then their meta
+// staged in shared memory in the route's layout. The tile starts as a sentinel no decode writes
+// and is copied out whole, so a row decoded inactive must keep it and a stray store shows.
+constexpr int kOracleTileRows      = 32;
+constexpr int kOracleWarpsPerBlock = 2;
+
+__host__ __device__ inline std::uint16_t oracle_sentinel(long long r, int e) {
+    return static_cast<std::uint16_t>(0xA5A5u ^ static_cast<unsigned>(r * 131 + e * 7));
+}
+
+template <bool Oracle>
+__global__ void lean_tiles_kernel(const std::uint8_t* codes, const std::uint8_t* meta,
+                                  const std::uint64_t* seeds, const std::uint8_t* active,
+                                  __nv_bfloat16* out, long long n_rows) {
+    constexpr int kCallRows   = 4;
+    constexpr int kStageBytes = kCallRows * (kHqRowBudgetBytes + kHqMetaBytes);
+    __shared__ __align__(1024) __nv_bfloat16 tile[kOracleWarpsPerBlock][kOracleTileRows * kHqHeadDim];
+    __shared__ __align__(16) std::uint8_t stage[kOracleWarpsPerBlock][kStageBytes];
+    const int w          = static_cast<int>(threadIdx.x >> 5);
+    const int lane       = static_cast<int>(threadIdx.x & 31u);
+    const long long row0 = (static_cast<long long>(blockIdx.x) * kOracleWarpsPerBlock + w) * kOracleTileRows;
+    if (row0 >= n_rows) { return; }
+    auto* t16 = reinterpret_cast<std::uint16_t*>(tile[w]);
+    for (int i = lane; i < kOracleTileRows * kHqHeadDim; i += 32) {
+        t16[i] = oracle_sentinel(row0 + i / kHqHeadDim, i % kHqHeadDim);
+    }
+    __syncwarp();
+    for (int j = 0; j < kOracleTileRows / kCallRows; ++j) {
+        const long long r = row0 + j * kCallRows;  // the call's first row
+        if (lane < kCallRows * kHqRowBudgetBytes / 16) {
+            reinterpret_cast<uint4*>(stage[w])[lane] =
+                reinterpret_cast<const uint4*>(codes + r * kHqRowBudgetBytes)[lane];
+        } else if (lane < kCallRows * kHqRowBudgetBytes / 16 + kCallRows * kHqMetaBytes / 16) {
+            const int m = lane - kCallRows * kHqRowBudgetBytes / 16;
+            reinterpret_cast<uint4*>(stage[w] + kCallRows * kHqRowBudgetBytes)[m] =
+                reinterpret_cast<const uint4*>(meta + r * kHqMetaBytes)[m];
+        }
+        __syncwarp();
+        const int row_g          = lane >> 3;
+        const int lane8          = lane & 7;
+        const int key_l          = j * kCallRows + row_g;
+        const long long rr       = row0 + key_l;
+        const bool act           = active[rr] != 0;
+        __nv_bfloat16* dst       = &tile[w][key_l * kHqHeadDim];
+        const std::uint8_t* cc   = &stage[w][row_g * kHqRowBudgetBytes];
+        const std::uint8_t* mm   = &stage[w][kCallRows * kHqRowBudgetBytes + row_g * kHqMetaBytes];
+        if constexpr (Oracle) {
+            ignis_hq_oracle::hq_decode_row_group_lean_oracle(cc, mm, dst, lane8, key_l & 7, seeds[rr], act);
+        } else {
+            ignis_hq_verify::hq_decode_row_group_lean(cc, mm, dst, lane8, key_l & 7, seeds[rr], act);
+        }
+        __syncwarp();
+    }
+    for (int i = lane; i < kOracleTileRows * kHqHeadDim / 8; i += 32) {
+        reinterpret_cast<uint4*>(out + row0 * kHqHeadDim)[i] = reinterpret_cast<const uint4*>(tile[w])[i];
+    }
+}
+
 __global__ void fixture_seeds_kernel(std::uint64_t* seeds, int n_rows, int role_count,
                                      int kv_heads, int rows_per_block, int first_position) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -504,6 +567,132 @@ void check_fast_decode(const FastDecodeDiffs& d, const char* corpus, bool with_t
         check(d.vs_thread == 0,
               (std::string(way) + " disagrees with hq_decode_row_thread").c_str());
     }
+}
+
+// A corpus of the oracle comparison on the host: n rows (whole tiles; padding rows inactive),
+// their codes, meta, dither seeds and active flags.
+struct OracleCorpus {
+    long long n = 0;
+    std::vector<std::uint8_t> codes, meta, active;
+    std::vector<std::uint64_t> seeds;
+    void resize(long long rows) {
+        n = (rows + kOracleTileRows - 1) / kOracleTileRows * kOracleTileRows;
+        codes.assign(static_cast<std::size_t>(n) * kHqRowBudgetBytes, 0);
+        meta.assign(static_cast<std::size_t>(n) * kHqMetaBytes, 0);
+        active.assign(static_cast<std::size_t>(n), 0);
+        seeds.assign(static_cast<std::size_t>(n), 0);
+    }
+};
+
+// The decode paths the corpora reach, counted from their meta, so a corpus that stops reaching
+// one fails rather than passing on less.
+struct OracleTally {
+    long long rows = 0, general_k = 0, high_k = 0, unwritten = 0, inactive = 0;
+    long long fast[4] = {0, 0, 0, 0};  // by escalation
+    void add(const OracleCorpus& c) {
+        for (long long r = 0; r < c.n; ++r) {
+            const std::uint8_t* m = &c.meta[static_cast<std::size_t>(r) * kHqMetaBytes];
+            const unsigned used   = m[3] | ((m[4] & 3u) << 8);
+            const unsigned k      = m[2] & 0xFu;
+            ++rows;
+            if (!c.active[r]) {
+                ++inactive;
+            } else if (used == 0) {
+                ++unwritten;
+            } else if (k > static_cast<unsigned>(kHqMaxRiceK)) {
+                ++high_k;
+            } else if (k != 0) {
+                ++general_k;
+            } else {
+                ++fast[(m[2] >> 4) & 3u];
+            }
+        }
+    }
+};
+
+// The lean decode and its oracle over the corpus (lean_tiles_kernel): every byte of the two
+// outputs the same, and every element of an inactive row still the sentinel.
+void check_lean_against_oracle(const char* corpus, const OracleCorpus& c, OracleTally& tally) {
+    tally.add(c);
+    const std::size_t out_bytes = static_cast<std::size_t>(c.n) * kHqHeadDim * 2;
+    std::uint8_t *d_codes, *d_meta, *d_active;
+    std::uint64_t* d_seeds;
+    __nv_bfloat16 *d_oracle, *d_lean;
+    CUDA_CHECK(cudaMalloc(&d_codes, c.codes.size()));
+    CUDA_CHECK(cudaMalloc(&d_meta, c.meta.size()));
+    CUDA_CHECK(cudaMalloc(&d_active, c.active.size()));
+    CUDA_CHECK(cudaMalloc(&d_seeds, c.seeds.size() * 8));
+    CUDA_CHECK(cudaMalloc(&d_oracle, out_bytes));
+    CUDA_CHECK(cudaMalloc(&d_lean, out_bytes));
+    CUDA_CHECK(cudaMemcpy(d_codes, c.codes.data(), c.codes.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_meta, c.meta.data(), c.meta.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_active, c.active.data(), c.active.size(), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_seeds, c.seeds.data(), c.seeds.size() * 8, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemset(d_oracle, 0x11, out_bytes));
+    CUDA_CHECK(cudaMemset(d_lean, 0x22, out_bytes));
+    const long long tiles = c.n / kOracleTileRows;
+    const unsigned blocks = static_cast<unsigned>((tiles + kOracleWarpsPerBlock - 1) / kOracleWarpsPerBlock);
+    lean_tiles_kernel<true><<<blocks, kOracleWarpsPerBlock * 32>>>(d_codes, d_meta, d_seeds, d_active,
+                                                                     d_oracle, c.n);
+    CUDA_CHECK(cudaGetLastError());
+    lean_tiles_kernel<false><<<blocks, kOracleWarpsPerBlock * 32>>>(d_codes, d_meta, d_seeds, d_active,
+                                                                      d_lean, c.n);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+    std::vector<std::uint16_t> oracle(out_bytes / 2), lean(out_bytes / 2);
+    CUDA_CHECK(cudaMemcpy(oracle.data(), d_oracle, out_bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(lean.data(), d_lean, out_bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaFree(d_codes));
+    CUDA_CHECK(cudaFree(d_meta));
+    CUDA_CHECK(cudaFree(d_active));
+    CUDA_CHECK(cudaFree(d_seeds));
+    CUDA_CHECK(cudaFree(d_oracle));
+    CUDA_CHECK(cudaFree(d_lean));
+    const bool same = std::memcmp(oracle.data(), lean.data(), out_bytes) == 0;
+    long long differ = 0, first = -1, inactive_touched = 0;
+    for (std::size_t i = 0; i < lean.size(); ++i) {
+        const long long r = static_cast<long long>(i / kHqHeadDim);
+        if (!same && lean[i] != oracle[i]) {
+            if (first < 0) { first = static_cast<long long>(i); }
+            ++differ;
+        }
+        if (!c.active[r] && lean[i] != oracle_sentinel(r, static_cast<int>(i % kHqHeadDim))) {
+            ++inactive_touched;
+        }
+    }
+    std::printf("lean decode vs its oracle on %s: %lld rows, %zu bytes, %lld elements differ, "
+                "%lld inactive elements written",
+                corpus, c.n, out_bytes, differ, inactive_touched);
+    if (first >= 0) {
+        const long long r     = first / kHqHeadDim;
+        const std::uint8_t* m = &c.meta[static_cast<std::size_t>(r) * kHqMetaBytes];
+        std::printf(" (first: row %lld element %lld, oracle %04x, lean %04x; active %d, meta "
+                    "%02x %02x %02x %02x %02x)",
+                    r, first % kHqHeadDim, oracle[first], lean[first], c.active[r], m[0], m[1], m[2],
+                    m[3], m[4]);
+    }
+    std::printf("\n");
+    check(same, (std::string("the lean decode disagrees with its oracle on ") + corpus).c_str());
+    check(inactive_touched == 0,
+          (std::string("the lean decode wrote an inactive row on ") + corpus).c_str());
+}
+
+std::uint64_t splitmix64(std::uint64_t& s) {
+    std::uint64_t z = (s += 0x9E3779B97F4A7C15ull);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+
+void set_code_word(std::uint8_t* codes, int w, std::uint32_t v) { std::memcpy(codes + 4 * w, &v, 4); }
+
+// A k = 0 meta with these used bits, escalation and norm (the decode reads nothing else).
+void fast_path_meta(std::uint8_t* m, unsigned used, unsigned escalation, std::uint16_t norm) {
+    std::memset(m, 0, kHqMetaBytes);
+    std::memcpy(m, &norm, 2);
+    m[2] = static_cast<std::uint8_t>(escalation << 4);
+    m[3] = static_cast<std::uint8_t>(used & 0xFFu);
+    m[4] = static_cast<std::uint8_t>((used >> 8) & 3u);
 }
 
 // Un-rotate a decoded (rotated-frame) row back to the original frame, the
@@ -790,6 +979,153 @@ int main() {
         CUDA_CHECK(cudaFree(d_ecodes));
         CUDA_CHECK(cudaFree(d_emeta));
         CUDA_CHECK(cudaFree(d_eseeds));
+    }
+
+    // ---- the lean decode against its oracle, byte for byte (GitHub #779) ----
+    // The real rows, all active and with every third inactive; their streams under every norm
+    // bit pattern (infinities, NaNs, subnormals) at each escalation; random rows in which fast,
+    // general-k, out-of-range-k, never-written and inactive groups share warps; and structured
+    // streams (no terminator, all ones, one terminator at each bit, about 256 terminators, empty
+    // or full words, chains of very unequal length), each at every position of the tile.
+    {
+        OracleTally tally;
+        OracleCorpus fixture_rows;
+        fixture_rows.resize(n_rows);
+        CUDA_CHECK(cudaMemcpy(fixture_rows.codes.data(), d_codes,
+                              static_cast<std::size_t>(n_rows) * kHqRowBudgetBytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(fixture_rows.meta.data(), d_meta,
+                              static_cast<std::size_t>(n_rows) * kHqMetaBytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(fixture_rows.seeds.data(), d_seeds,
+                              static_cast<std::size_t>(n_rows) * 8, cudaMemcpyDeviceToHost));
+        for (int r = 0; r < n_rows; ++r) { fixture_rows.active[r] = 1; }
+        check_lean_against_oracle("the real rows", fixture_rows, tally);
+        {
+            OracleCorpus c = fixture_rows;
+            for (int r = 0; r < n_rows; ++r) { c.active[r] = r % 3 == 2 ? 0 : 1; }
+            check_lean_against_oracle("the real rows, every third inactive", c, tally);
+        }
+
+        {
+            OracleCorpus c;
+            c.resize(65536LL * 4);
+            for (long long r = 0; r < c.n; ++r) {
+                const long long src = (r * 7919) % n_rows;
+                std::memcpy(&c.codes[r * kHqRowBudgetBytes], &fixture_rows.codes[src * kHqRowBudgetBytes],
+                            kHqRowBudgetBytes);
+                std::uint8_t* m = &c.meta[r * kHqMetaBytes];
+                std::memcpy(m, &fixture_rows.meta[src * kHqMetaBytes], kHqMetaBytes);
+                const std::uint16_t norm = static_cast<std::uint16_t>(r & 0xFFFF);
+                std::memcpy(m, &norm, 2);
+                m[2] = static_cast<std::uint8_t>((m[2] & 0x0Fu) | (((r >> 16) & 3u) << 4));
+                c.seeds[r]  = fixture_rows.seeds[src] ^ static_cast<std::uint64_t>(r);
+                c.active[r] = 1;
+            }
+            check_lean_against_oracle("every norm bit pattern at escalations 0..3 (real streams)", c, tally);
+        }
+
+        constexpr int kRandomBatches = 32;
+        std::uint64_t rng = 0x1234ABCD5678EF01ull;
+        for (int b = 0; b < kRandomBatches; ++b) {
+            OracleCorpus c;
+            c.resize(65536);
+            for (long long r = 0; r < c.n; ++r) {
+                std::uint8_t* code = &c.codes[r * kHqRowBudgetBytes];
+                // A row's stream density, a set bit's probability 1/64 .. 63/64.
+                static const int kDensityShift[] = {6, 3, 2, 1, -2, -3, -6};
+                const int dens = kDensityShift[splitmix64(rng) % 7];
+                for (int w = 0; w < kHqRowBudgetBytes / 4; ++w) {
+                    const std::uint64_t pick = splitmix64(rng);
+                    std::uint32_t v;
+                    switch (pick % 16) {
+                    case 0: case 1: v = 0u; break;
+                    case 2: v = 0xFFFFFFFFu; break;
+                    case 3: v = 1u << (pick >> 8) % 32; break;
+                    default: {
+                        const int sh = dens < 0 ? -dens : dens;
+                        std::uint32_t mask = 0xFFFFFFFFu;
+                        for (int i = 0; i < sh; ++i) { mask &= static_cast<std::uint32_t>(splitmix64(rng)); }
+                        v = dens < 0 ? ~mask : mask;
+                    }
+                    }
+                    set_code_word(code, w, v);
+                }
+                std::uint8_t* m = &c.meta[r * kHqMetaBytes];
+                const std::uint64_t mz = splitmix64(rng);
+                std::memcpy(m, &mz, kHqMetaBytes);  // a random norm and offsets
+                const unsigned sel = static_cast<unsigned>(splitmix64(rng) % 100);
+                unsigned k = 0, used = 1 + static_cast<unsigned>(splitmix64(rng) % 1023);
+                if (sel < 6) {
+                    k = 1 + static_cast<unsigned>(splitmix64(rng) % 7);   // a general k
+                } else if (sel < 10) {
+                    k = 8 + static_cast<unsigned>(splitmix64(rng) % 8);   // k past kHqMaxRiceK
+                } else if (sel < 14) {
+                    used = 0;                                                // never written
+                }
+                m[2] = static_cast<std::uint8_t>(k | ((mz >> 20) & 0x30u));
+                m[3] = static_cast<std::uint8_t>(used & 0xFFu);
+                m[4] = static_cast<std::uint8_t>((m[4] & 0xFCu) | ((used >> 8) & 3u));
+                c.seeds[r]  = splitmix64(rng);
+                c.active[r] = (splitmix64(rng) % 100) < 85 ? 1 : 0;
+            }
+            const std::string name = "random rows, batch " + std::to_string(b);
+            check_lean_against_oracle(name.c_str(), c, tally);
+        }
+
+        {
+            std::vector<std::vector<std::uint32_t>> streams;
+            streams.push_back(std::vector<std::uint32_t>(16, 0u));           // no terminator
+            streams.push_back(std::vector<std::uint32_t>(16, 0xFFFFFFFFu));  // 512 terminators
+            for (int bit = 0; bit < 512; ++bit) {                            // one terminator
+                std::vector<std::uint32_t> s(16, 0u);
+                s[bit / 32] = 0x80000000u >> (bit % 32);
+                streams.push_back(s);
+            }
+            for (int count : {255, 256, 257, 128, 300}) {                    // exactly count, spread
+                std::vector<std::uint32_t> s(16, 0u);
+                for (int i = 0; i < count; ++i) {
+                    const int bit = static_cast<int>((static_cast<long long>(i) * 512) / count);
+                    s[bit / 32] |= 0x80000000u >> (bit % 32);
+                }
+                streams.push_back(s);
+            }
+            for (int pat = 0; pat < 4; ++pat) {                              // empty or full x0, x1
+                std::vector<std::uint32_t> s(16);
+                for (int w = 0; w < 16; ++w) {
+                    const bool even = (w & 1) == 0;
+                    s[w] = pat == 0 ? (even ? 0u : 0x55555555u)
+                         : pat == 1 ? (even ? 0x55555555u : 0u)
+                         : pat == 2 ? (even ? 0xFFFFFFFFu : 0x00010000u)
+                                    : (even ? 0x00000001u : 0xFFFFFFFFu);
+                }
+                streams.push_back(s);
+            }
+            {                                                                // the last bit only
+                std::vector<std::uint32_t> s(16, 0u);
+                s[15] = 1u;
+                streams.push_back(s);
+            }
+            OracleCorpus c;
+            c.resize(static_cast<long long>(streams.size()) * kOracleTileRows * 2);
+            long long r = 0;
+            for (std::size_t si = 0; si < streams.size(); ++si) {
+                for (int copy = 0; copy < kOracleTileRows * 2; ++copy, ++r) {
+                    for (int w = 0; w < 16; ++w) { set_code_word(&c.codes[r * kHqRowBudgetBytes], w, streams[si][w]); }
+                    fast_path_meta(&c.meta[r * kHqMetaBytes], 1 + static_cast<unsigned>((si * 37 + copy) % 512),
+                                   static_cast<unsigned>(copy & 3), static_cast<std::uint16_t>(0x3C00u + si + copy));
+                    c.seeds[r]  = 0x9E3779B97F4A7C15ull * static_cast<std::uint64_t>(r + 1);
+                    c.active[r] = copy < kOracleTileRows || (copy % 5 != 4) ? 1 : 0;
+                }
+            }
+            check_lean_against_oracle("structured streams at every tile position", c, tally);
+        }
+
+        std::printf("lean decode vs its oracle: %lld rows: fast at escalation 0 / 1 / 2 / 3: %lld / %lld / "
+                    "%lld / %lld, general k %lld, k > %d %lld, never written %lld, inactive %lld\n",
+                    tally.rows, tally.fast[0], tally.fast[1], tally.fast[2], tally.fast[3],
+                    tally.general_k, kHqMaxRiceK, tally.high_k, tally.unwritten, tally.inactive);
+        check(tally.fast[0] > 0 && tally.fast[1] > 0 && tally.fast[2] > 0 && tally.fast[3] > 0 &&
+                  tally.general_k > 0 && tally.high_k > 0 && tally.unwritten > 0 && tally.inactive > 0,
+              "the oracle corpora no longer reach every decode path");
     }
 
     __nv_bfloat16* d_reconstructed;
