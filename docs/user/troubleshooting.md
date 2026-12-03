@@ -882,9 +882,11 @@ staging ring is lent would stage over lent slots`, or, for an image encode,
 `the staging ring is lent to the class pools`. Between prefills the ring is lent
 to the expert cache and handed back before every prefill and image encode
 ([the staging ring lent](configuration/vram-and-kv-pool.md#the-staging-ring-lent-to-the-expert-cache));
-when a lend or a hand-back fails on the card, the prefill or the encode that
-needs the ring is refused rather than written over the experts lent there, and
-its request ends with this error. The next prefill hands the ring back again.
+when a lend fails on the card, the decode round it came before ends with this
+error, and when a hand-back fails, the prefill or the encode that needs the
+ring is refused rather than written over the experts lent there and its
+request ends with this error. Either way the ring counts as lent, and the next
+prefill or encode hands it back again.
 A failure on the card usually leaves it unusable until the server restarts;
 `--vram-expert-lend off` keeps the ring for prefills alone.
 

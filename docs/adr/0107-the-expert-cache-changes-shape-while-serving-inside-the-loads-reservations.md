@@ -28,8 +28,9 @@ It changes shape only inside what the load reserved:
   load made them: a transfer allocates nothing, and the ring's line serves twice, the same bytes.
 - **Every output bit stays.** Residency decides where a projection's copy sits, never what an expert computes.
 - **Nothing stages or encodes on lent slots.** The device refuses a prefill step and a ring take for a media encode
-  while the ring is lent, as the CPU policy model refuses the step. The leaf's lend schedule moves only once the
-  device call succeeded, so after a failed hand-back it stays lent and the next prefill hands back again.
+  while the ring is lent, as the CPU policy model refuses the step. After a failed lend or hand-back the leaf counts
+  the ring as lent, whatever the device was left holding, so the next prefill hands back again; a hand-back with
+  nothing lent does nothing.
 - **ADR 0055's rules hold.** Every class keeps the slots of the widest decode step the load runs, and a pinned
   projection never moves, is never evicted and never takes a lent slot: both levers move LRU slots only.
 - **Where they run.** A Flash-Next load whose experts stream, alone. A load whose cache holds every expert (ADR 0054)

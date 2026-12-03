@@ -281,7 +281,8 @@ impl FlashNextLeaf {
 
     /// Before a decode round (a verify round too): the staging ring lent to
     /// the expert cache once the schedule's quiet rounds have run, on the
-    /// model's stream; the schedule counts it lent only once the lend ran.
+    /// model's stream. A failed lend counts as lent, as the device may hold
+    /// lent slots after it: the next prefill or encode hands back.
     fn lend_before_round(&self, model: &FlashNextModel) -> Result<(), i32> {
         let Some(schedule) = &self.lending else { return Ok(()) };
         let stream = model.model.stream();

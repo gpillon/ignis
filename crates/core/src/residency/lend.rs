@@ -112,13 +112,16 @@ impl LendSchedule {
     }
 
     /// [`Self::round`] around the device's lend, `lend`, called when the
-    /// round lends: the schedule moves only once it succeeded, so a failed
-    /// lend leaves the schedule as it was and the next round lends again.
+    /// round lends: a lend that fails counts as lent, since the device may
+    /// hold lent slots after it (a lend whose wait failed), so the next
+    /// prefill or encode hands back, which does nothing on a device that
+    /// lent nothing, and the host and the device agree again.
     pub fn round_with<E>(&mut self, lend: impl FnOnce() -> Result<(), E>) -> Result<bool, E> {
-        if !self.lent && self.quiet.saturating_add(1) > self.after_rounds {
+        let lends = self.round();
+        if lends {
             lend()?;
         }
-        Ok(self.round())
+        Ok(lends)
     }
 
     /// [`Self::prefill`] around the device's hand-back, `hand_back`, called
@@ -156,18 +159,24 @@ mod tests {
         assert!(s.round());
     }
 
-    /// The leaf's calls: the schedule moves only after the device call
-    /// succeeded. A failed hand-back leaves it lent, so the prefill after it
-    /// hands back again instead of staging over lent slots; a failed lend
-    /// leaves it unlent and the next round lends.
+    /// The leaf's calls: whatever a failed device call left on the device,
+    /// the next prefill or encode hands back. A failed hand-back leaves the
+    /// schedule lent, so the prefill after it hands back again instead of
+    /// staging over lent slots; a failed lend counts as lent, since the
+    /// device may hold lent slots after it, so the next prefill hands back (a
+    /// hand-back with nothing lent does nothing on the device).
     #[test]
-    fn a_failed_device_call_leaves_the_schedule_as_it_was() {
+    fn a_failed_device_call_leaves_the_schedule_lent() {
         let unreached = || -> Result<(), &'static str> { panic!("no device call") };
         let mut s = LendSchedule::new(1);
         assert_eq!(s.round_with(unreached), Ok(false), "a quiet round lends nothing");
         assert_eq!(s.round_with(|| Err("lend failed")), Err("lend failed"));
-        assert!(!s.is_lent(), "a failed lend lends nothing");
-        assert_eq!(s.round_with(|| Ok::<(), &str>(())), Ok(true), "the next round lends, its quiet rounds already run");
+        assert!(s.is_lent(), "a failed lend counts as lent");
+        assert_eq!(s.round_with(unreached), Ok(false), "lent already: no lend until a prefill hands back");
+        assert_eq!(s.prefill_with(|| Ok::<(), &str>(())), Ok(true), "the next prefill hands back");
+        assert!(!s.is_lent());
+        assert_eq!(s.round_with(unreached), Ok(false), "the quiet rounds restart at the prefill");
+        assert_eq!(s.round_with(|| Ok::<(), &str>(())), Ok(true));
         assert!(s.is_lent());
         assert_eq!(s.round_with(unreached), Ok(false), "lent already");
 
