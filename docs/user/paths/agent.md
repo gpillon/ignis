@@ -380,7 +380,8 @@ no long replies, and its line leads with the short ones), then reads
 The user reads it whole before it goes anywhere. Posting it is their call: with
 their yes and a `gh` already signed in (`gh auth status`), it goes up with
 `gh issue comment 360 --repo gpillon/ignis --body-file <report>`, or
-`gh issue comment 643` for an RTX 30 or RTX 40 card; otherwise they paste it
+`gh issue comment 643` for an RTX 30 or RTX 40 card, `gh issue comment 526`
+for a Flash-Next load; otherwise they paste it
 into [issue #360](https://github.com/gpillon/ignis/issues/360) or
 [issue #643](https://github.com/gpillon/ignis/issues/643) themselves.
 
