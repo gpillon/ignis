@@ -328,6 +328,30 @@ impl Metrics {
         })
     }
 
+    /// What the expert cache's levers (rebalancing, lending) have done and
+    /// hold: their counters and gauges; `None` when the exposition lacks any
+    /// of the series (a 27B load, or a Flash-Next build before the levers).
+    pub fn levers(&self) -> Option<Levers> {
+        let capacity: BTreeMap<String, u64> = self
+            .samples
+            .iter()
+            .filter(|s| s.name == "ignis_expert_cache_slots" && s.labels.get("state").is_some_and(|v| v == "capacity"))
+            .filter_map(|s| Some((s.labels.get("class")?.clone(), s.value as u64)))
+            .collect();
+        if capacity.is_empty() {
+            return None;
+        }
+        Some(Levers {
+            transfers: self.value("ignis_expert_cache_transfers_total")?,
+            lends: self.value("ignis_expert_cache_lends_total")?,
+            hand_backs: self.value("ignis_expert_cache_hand_backs_total")?,
+            hand_back_evictions: self.value("ignis_expert_cache_hand_back_evictions_total")?,
+            hand_back_relocated_bytes: self.value("ignis_expert_cache_hand_back_relocated_bytes_total")?,
+            lent_bytes: self.value("ignis_expert_cache_lent_bytes")?,
+            capacity,
+        })
+    }
+
     /// The speculative counters; `None` while the server has run no verify
     /// round (it exports none until one has ended) or has no speculation.
     pub fn speculative(&self) -> Option<Speculative> {
@@ -347,6 +371,39 @@ pub struct ExpertAt {
     pub misses: f64,
     pub bytes_moved: f64,
     pub stall_seconds: f64,
+}
+
+/// The expert cache levers' counters and gauges at one instant.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Levers {
+    pub transfers: f64,
+    pub lends: f64,
+    pub hand_backs: f64,
+    pub hand_back_evictions: f64,
+    pub hand_back_relocated_bytes: f64,
+    pub lent_bytes: f64,
+    /// `ignis_expert_cache_slots{state="capacity"}` per K class.
+    pub capacity: BTreeMap<String, u64>,
+}
+
+/// What the expert cache's levers did across a cell, and what they hold at
+/// its end.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LeverDelta {
+    /// Extents rebalancing moved between K classes during the cell.
+    pub transfers: u64,
+    /// Times the staging ring was lent during the cell.
+    pub lends: u64,
+    /// Times it was handed back during the cell.
+    pub hand_backs: u64,
+    /// Projections those hand-backs evicted.
+    pub hand_back_evictions: u64,
+    /// Bytes those hand-backs copied into the classes' own slots.
+    pub hand_back_relocated_bytes: u64,
+    /// Bytes lent at the cell's end.
+    pub lent_bytes: u64,
+    /// LRU slot capacity per K class at the cell's end.
+    pub slots_capacity: BTreeMap<String, u64>,
 }
 
 /// The expert counters at one instant: the `prefill` phase's and the
@@ -391,13 +448,29 @@ pub struct ExpertDelta {
     pub bytes_moved: u64,
     /// Seconds the expert kernels waited on their step's demand copies.
     pub stall_seconds: f64,
+    /// What the levers did and hold; `None` when either exposition lacks
+    /// their series (a pre-port Flash-Next build).
+    pub levers: Option<LeverDelta>,
 }
 
 /// The change of the expert counters of `phase` across a cell, read from the
 /// metrics listener before and after it; `None` when either read failed or
 /// the server exports no expert cache (a 27B load).
 pub fn expert_between(before: Option<&Metrics>, after: Option<&Metrics>, phase: ExpertPhase) -> Option<ExpertDelta> {
+    let (levers_before, levers_after) = (before?.levers(), after?.levers());
     let (before, after) = (before?.expert()?, after?.expert()?);
+    let levers = levers_before.zip(levers_after).map(|(b, a)| {
+        let change = |after: f64, before: f64| (after - before).max(0.0) as u64;
+        LeverDelta {
+            transfers: change(a.transfers, b.transfers),
+            lends: change(a.lends, b.lends),
+            hand_backs: change(a.hand_backs, b.hand_backs),
+            hand_back_evictions: change(a.hand_back_evictions, b.hand_back_evictions),
+            hand_back_relocated_bytes: change(a.hand_back_relocated_bytes, b.hand_back_relocated_bytes),
+            lent_bytes: a.lent_bytes as u64,
+            slots_capacity: a.capacity,
+        }
+    });
     let (b, a) = match phase {
         ExpertPhase::Prefill => (before.prefill, after.prefill),
         ExpertPhase::Decode => (before.decode, after.decode),
@@ -411,6 +484,7 @@ pub fn expert_between(before: Option<&Metrics>, after: Option<&Metrics>, phase: 
         hit_rate: (hits + misses > 0.0).then(|| hits / (hits + misses)),
         bytes_moved: change(a.bytes_moved, b.bytes_moved) as u64,
         stall_seconds: change(a.stall_seconds, b.stall_seconds),
+        levers,
     })
 }
 
@@ -476,6 +550,13 @@ pub const CONFIG_KEYS: &[&str] = &[
     "vram.adapt_spare_tokens",
     "vram.allow_oversubscription",
     "vram.allow_expert_cache_below_floor",
+    "vram.expert_rebalance",
+    "vram.expert_rebalance_rounds",
+    "vram.expert_extent_bytes",
+    "vram.expert_rebalance_ratio",
+    "vram.expert_rebalance_min_gain",
+    "vram.expert_lend",
+    "vram.expert_lend_after_rounds",
     "reuse.kv_host_pool_bytes",
     "spec.backend",
     "spec.draft_tokens",
@@ -1287,6 +1368,62 @@ ignis_expert_residency_stall_seconds_total{{phase=\"prefill\"}} {}
         assert_eq!((prefill.hits, prefill.misses, prefill.bytes_moved), (14, 6, 8000));
         assert_eq!(prefill.hit_rate, Some(0.7));
         assert_eq!(prefill.stall_seconds, 3.0);
+    }
+
+    const LEVER_SERIES: &str = "ignis_expert_cache_slots{class=\"down_k2\",state=\"capacity\"} 40
+ignis_expert_cache_slots{class=\"down_k2\",state=\"in_use\"} 9
+ignis_expert_cache_slots{class=\"gate_up_k4\",state=\"capacity\"} 60
+ignis_expert_cache_transfers_total 2
+ignis_expert_cache_lent_bytes 4096
+ignis_expert_cache_lends_total 5
+ignis_expert_cache_hand_backs_total 4
+ignis_expert_cache_hand_back_evictions_total 30
+ignis_expert_cache_hand_back_relocated_bytes_total 1000
+";
+
+    fn with_levers(series: &str) -> Metrics {
+        Metrics::parse(&format!("ignis_expert_cache_hits_total{{class=\"down_k2\",phase=\"decode\"}} 1
+{series}"))
+    }
+
+    #[test]
+    fn the_levers_are_the_change_of_their_counters_and_the_end_of_their_gauges() {
+        let before = with_levers(LEVER_SERIES);
+        let after = with_levers(
+            &LEVER_SERIES
+                .replace("transfers_total 2", "transfers_total 5")
+                .replace("lent_bytes 4096", "lent_bytes 0")
+                .replace("lends_total 5", "lends_total 9")
+                .replace("hand_backs_total 4", "hand_backs_total 8")
+                .replace("evictions_total 30", "evictions_total 130")
+                .replace("bytes_total 1000", "bytes_total 3500")
+                .replace("class=\"gate_up_k4\",state=\"capacity\"} 60", "class=\"gate_up_k4\",state=\"capacity\"} 55"),
+        );
+        let l = expert_between(Some(&before), Some(&after), ExpertPhase::Decode).unwrap().levers.expect("series present");
+        assert_eq!((l.transfers, l.lends, l.hand_backs), (3, 4, 4));
+        assert_eq!((l.hand_back_evictions, l.hand_back_relocated_bytes, l.lent_bytes), (100, 2500, 0));
+        assert_eq!(l.slots_capacity["down_k2"], 40);
+        assert_eq!(l.slots_capacity["gate_up_k4"], 55);
+        assert_eq!(l.slots_capacity.len(), 2, "capacity only, not in_use");
+    }
+
+    #[test]
+    fn levers_are_null_on_a_27b_and_on_a_flash_next_build_without_the_series() {
+        let plain = Metrics::parse(METRICS);
+        assert_eq!(plain.levers(), None, "a 27B exposition");
+        assert_eq!(expert_between(Some(&plain), Some(&plain), ExpertPhase::Decode), None);
+        // a pre-port Flash-Next build: expert counters and slots, no lending series
+        let old = Metrics::parse(
+            "ignis_expert_cache_hits_total{class=\"down_k2\",phase=\"decode\"} 1\nignis_expert_cache_slots{class=\"down_k2\",state=\"capacity\"} 40\n",
+        );
+        assert_eq!(old.levers(), None);
+        let block = expert_between(Some(&old), Some(&old), ExpertPhase::Decode).unwrap();
+        assert_eq!(block.levers, None, "the block stays, its lever entries are null");
+        // one end lacking the series is null too
+        let full = with_levers(LEVER_SERIES);
+        assert_eq!(expert_between(Some(&old), Some(&full), ExpertPhase::Decode).unwrap().levers, None);
+        let json = serde_json::to_value(&block).unwrap();
+        assert!(json["levers"].is_null());
     }
 
     #[test]

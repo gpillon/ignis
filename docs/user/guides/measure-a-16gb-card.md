@@ -108,7 +108,15 @@ request at a time, and another client's requests would land in them.
   its `phase`; a time-to-first-token cell's block counts its warm-up request
   too. It is `null` on the 27B, which has no expert cache, and when the
   metrics listener could not be read. The block says how much of a Flash-Next
-  card's speed went to copying experts in from host memory.
+  card's speed went to copying experts in from host memory. Its `levers`
+  entry says what the cache's rebalancing and lending did in the cell:
+  `transfers` (extents moved between K classes), `lends`, `hand_backs`,
+  `hand_back_evictions` and `hand_back_relocated_bytes`, each the change
+  across the cell, then `lent_bytes` and `slots_capacity` (the slots per K
+  class) as they stood at its end. `levers` is `null` on a server that
+  exports none of those series (a build from before the levers). The
+  settings that drive them, the `vram.expert_*` fields, are among the
+  record's configuration values, each with where it came from.
 - **Notes**: every piece it could not read, and why.
 
 `--metrics` points at the metrics listener when it is not where the server's
