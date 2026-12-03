@@ -52,7 +52,7 @@ arm:
 | Load | Lever off | Lever on |
 |---|---|---|
 | Rebalancing, 32 GB, two drafts: conversation / JSON / prose | 120.5 / 88.7 / 119.2 tok/s | 120.2 / 133.8 / 111.9 tok/s |
-| Rebalancing, 16 GB budget, one lane: pooled decode | 53.6 tok/s, 199 MB a token | 54.8 tok/s, 193 MB a token |
+| Rebalancing, 16 GB budget, one lane, no speculation: pooled decode | 53.6 tok/s, 199 MB a token, hit rate 78.9% | 54.8 tok/s, 193 MB a token, hit rate 80.5% |
 | Lending, 32 GB, one lane, two drafts: conversation / JSON / prose | 115.2 / 137.7 / 114.0 tok/s | 129.0 / 156.4 / 121.7 tok/s |
 
 The prose prompt runs right after the JSON answer and is 6-8% slower while the pools move back: the cost of traffic
