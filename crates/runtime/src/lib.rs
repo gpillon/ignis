@@ -186,7 +186,7 @@ impl ContextCharge {
 /// the build before #324's vision patch 4 KiB less. It is eight lanes'
 /// state, which a 27B plan charges again at any lanes: a load of fewer lanes
 /// (GitHub #336) captures fewer graphs and leaves less,
-/// [`QWEN27B_PROCESS_STATE_BY_LANES`] (GitHub #700).
+/// [`QWEN27B_PROCESS_STATE_BYTES_BY_LANES`] (GitHub #700).
 pub const QWEN27B_PROCESS_STATE_BYTES: u64 = 58_728_448;
 
 /// What a 27B load at 1 to 8 decode lanes (`ignis_core::N_DECODE_LANES`)
@@ -198,7 +198,7 @@ pub const QWEN27B_PROCESS_STATE_BYTES: u64 = 58_728_448;
 /// those lanes, the lowest across the artifacts the profiles load, on the RTX
 /// 5090 under Windows (driver 610.88) by the WDDM counter
 /// [`CUDA_CONTEXT_BYTES`] was read from, `vram_reload_lanes_gpu`'s cases;
-/// against a context measured at 452,161,536 B, at `vram_reload_gpu`'s shape
+/// in the runs whose context read 452,161,536 B, at `vram_reload_gpu`'s shape
 /// (7 drafts) on the NVFP4 artifact the process held 460,988,416 B at one lane
 /// (2026-11-20, GitHub #687, and 2026-12-03 alike), 467,279,872 at two and
 /// 473,571,328 at three (#687, the three lanes' not read again) and
@@ -210,16 +210,16 @@ pub const QWEN27B_PROCESS_STATE_BYTES: u64 = 58_728_448;
 /// is a table. Eight lanes is [`QWEN27B_PROCESS_STATE_BYTES`]. Five, six and
 /// seven lanes were not measured and take four lanes' figure: a reload there
 /// adds back less than the process holds and plans a few pages fewer than its
-/// cold start, the safe side. A DFlash2 load's, and a load's without a
-/// drafter, which was not measured; the MTP head's is
+/// cold start, the safe side. It is a DFlash2 load's; a load without a
+/// drafter, which was not measured, takes it too, and the MTP head's is
 /// [`QWEN27B_MTP_PROCESS_STATE_BYTES`].
-pub const QWEN27B_PROCESS_STATE_BY_LANES: [u64; 8] = [
+pub const QWEN27B_PROCESS_STATE_BYTES_BY_LANES: [u64; 8] = [
     8_826_880, 15_118_336, 21_409_792, 27_701_248, 27_701_248, 27_701_248, 27_701_248, QWEN27B_PROCESS_STATE_BYTES,
 ];
 
 /// What a 27B load whose drafter is its MTP head (GitHub #620) leaves of
 /// [`QWEN27B_PROCESS_STATE_BYTES`] once torn down, at any lanes (GitHub
-/// #700), read as [`QWEN27B_PROCESS_STATE_BY_LANES`] was on 2026-12-03 at one
+/// #700), read as [`QWEN27B_PROCESS_STATE_BYTES_BY_LANES`] was on 2026-12-03 at one
 /// lane, `rtx-12gb`'s: the process held 460,988,416 B on the NVFP4 artifact,
 /// one lane of DFlash2's, and 467,279,872 B on the 12 GB 27B under
 /// `rtx-12gb`. A load at more lanes was not measured and takes the one lane's
@@ -228,7 +228,7 @@ pub const QWEN27B_MTP_PROCESS_STATE_BYTES: u64 = 8_826_880;
 
 /// What a 27B load with an extended round shape (GitHub #687: DFlash2 past
 /// seven drafts) leaves on the device once torn down beyond what a 7-draft
-/// load at its lanes leaves ([`QWEN27B_PROCESS_STATE_BY_LANES`]), by the
+/// load at its lanes leaves ([`QWEN27B_PROCESS_STATE_BYTES_BY_LANES`]), by the
 /// extended shape's lanes, 1 to 4
 /// (`ignis_core::EXTENDED_SHAPE_MAX_LANES`): driver state the context keeps
 /// after the extended shape's verify and append graphs are gone, as it keeps
@@ -280,7 +280,7 @@ pub struct Qwen27bState {
 
 /// What a 27B `load` leaves on the device beside the CUDA context once torn
 /// down, and what a 27B plan charges again for it: its lanes' state
-/// ([`QWEN27B_PROCESS_STATE_BY_LANES`], the MTP head's
+/// ([`QWEN27B_PROCESS_STATE_BYTES_BY_LANES`], the MTP head's
 /// [`QWEN27B_MTP_PROCESS_STATE_BYTES`]) against eight lanes'
 /// ([`QWEN27B_PROCESS_STATE_BYTES`]), both with its extended round shape's
 /// [`QWEN27B_EXTENDED_SHAPE_STATE_BYTES`]. What it leaves is never more than
@@ -297,14 +297,14 @@ pub struct Qwen27bState {
 /// back 4,096 B less than the graphs left, the safe side. Its plan charges
 /// the line again, so the add-back stays within what the plan charges again.
 pub fn qwen27b_state_after(load: Qwen27bLoad) -> Qwen27bState {
-    let lanes = load.lanes.clamp(1, QWEN27B_PROCESS_STATE_BY_LANES.len() as u32);
+    let lanes = load.lanes.clamp(1, QWEN27B_PROCESS_STATE_BYTES_BY_LANES.len() as u32);
     let extended_bytes = load.speculation.and_then(|s| s.round_shapes(lanes).1).map_or(0, |shape| {
         let lanes = shape.lanes.clamp(1, QWEN27B_EXTENDED_SHAPE_STATE_BYTES.len() as u32);
         QWEN27B_EXTENDED_SHAPE_STATE_BYTES[lanes as usize - 1]
     });
     let lanes_state = match load.speculation.map(|s| s.backend()) {
         Some(ignis_core::SpeculativeBackend::Mtp) => QWEN27B_MTP_PROCESS_STATE_BYTES,
-        _ => QWEN27B_PROCESS_STATE_BY_LANES[lanes as usize - 1],
+        _ => QWEN27B_PROCESS_STATE_BYTES_BY_LANES[lanes as usize - 1],
     };
     let charged_bytes = QWEN27B_PROCESS_STATE_BYTES + extended_bytes + load.mixed_graphs;
     Qwen27bState { held_bytes: (lanes_state + extended_bytes + load.mixed_graphs).min(charged_bytes), charged_bytes }
@@ -3088,14 +3088,15 @@ mod tests {
         // GitHub #700: what the process held after the teardown, on the RTX
         // 5090 under Windows against a context of 452,161,536 B: on the NVFP4
         // artifact at one lane of DFlash2 460,988,416 B (2026-11-20 and
-        // 2026-12-03 alike), at one lane of MTP as much, at four lanes of
-        // DFlash2 479,862,784 B; the 16 GB 27B under `rtx-16gb` (two lanes)
+        // 2026-12-03 alike), at one lane of MTP as much, at three lanes of
+        // DFlash2 473,571,328 B (2026-11-20), at four 479,862,784 B; the 16 GB 27B under `rtx-16gb` (two lanes)
         // 477,765,632 B, the 12 GB 27B under `rtx-12gb` (one lane of MTP)
         // 467,279,872 B. Before #700 each reload added back 510,889,984 B.
         const CONTEXT_5090: u64 = 452_161_536;
         for (load, held, case) in [
             (load(1, Dflash2, 7), 460_988_416, "one lane of DFlash2"),
             (load(1, Mtp, 7), 460_988_416, "one lane of MTP"),
+            (load(3, Dflash2, 7), 473_571_328, "three lanes of DFlash2 (#687)"),
             (load(4, Dflash2, 7), 479_862_784, "four lanes of DFlash2"),
             (load(2, Dflash2, 7), 477_765_632, "the 16 GB 27B's two lanes"),
             (load(1, Mtp, 7), 467_279_872, "the 12 GB 27B's lane of MTP"),
@@ -3111,6 +3112,10 @@ mod tests {
         use ignis_core::SpeculativeBackend::{Dflash2, Mtp};
         let after = |lanes, backend| qwen27b_state_after(load(lanes, backend, 7));
         assert_eq!(after(8, Dflash2).held_bytes, STATE, "eight lanes leave what every reload added back before #700");
+        for lanes in 1..=8u32 {
+            let entry = QWEN27B_PROCESS_STATE_BYTES_BY_LANES[lanes as usize - 1];
+            assert_eq!(after(lanes, Dflash2).held_bytes, entry, "{lanes} lanes take their own lanes' entry");
+        }
         for lanes in 1..8 {
             assert!(after(lanes, Dflash2).held_bytes <= after(lanes + 1, Dflash2).held_bytes, "{lanes} lanes");
         }

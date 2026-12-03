@@ -20,8 +20,9 @@
 //! #604), and the plan charges that figure as its `cuda_context` line. Where
 //! the driver reports the process's own memory (NVML's per-process figure,
 //! native Linux) the reload adds back that figure, capped at what the plan
-//! charges again; where it does not (Windows, WSL) it adds back what the plan
-//! charges again. The test prints the measured context, the add-back and where
+//! charges again; where it does not (Windows, WSL) it adds back the context
+//! and the state its loads left, at this test's eight lanes what the plan
+//! charges again (GitHub #700). The test prints the measured context, the add-back and where
 //! it came from, and both loads' pages, on every OS. Run under
 //! `scripts/gpu-profile.ps1` only (`IGNIS_GPU_PROFILE=1`). Machine-local path:
 //! the 27B at [`ARTIFACT_27B`] (or `IGNIS_ARTIFACT_27B`).

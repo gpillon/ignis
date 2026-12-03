@@ -37,11 +37,9 @@ a context took 519,270,400 bytes on the RTX 5090, so a cold start there charged 
 - **Where the driver reports no figure**, a PID absent from its list (under WSL the list is empty), a figure it
   marks not available (every figure under WDDM), a driver without the query or a call that fails, the add-back is
   the context and, of the 27B's state, what the process's 27B loads left by their decode lanes and drafter
-  (`QWEN27B_PROCESS_STATE_BY_LANES`, `QWEN27B_MTP_PROCESS_STATE_BYTES`), never more than the plan charges again. A
-  load below eight lanes leaves less than the eight lanes' state the plan charges, and adding back the plan's figure
-  there planned up to 49.9 MB more than the card had (GitHub #700). Each entry is the lowest a teardown was measured
-  leaving at those lanes, across the artifacts the profiles load, and a lane count never measured takes the one
-  below it: what the reload adds back short of what is held costs pool, never memory the card lacks.
+  (`QWEN27B_PROCESS_STATE_BYTES_BY_LANES`, `QWEN27B_MTP_PROCESS_STATE_BYTES`), never more than the plan charges again:
+  a load below eight lanes leaves less than the eight lanes' state the plan charges (GitHub #700). Each figure errs
+  low, which costs pool, never memory the card lacks.
 - **The plan events say where each figure came from** (`cuda_context_source`, `process_held_source`).
 
 The context is read from NVML's free memory, not from a per-process figure, because only the free memory is a reading

@@ -154,7 +154,7 @@ fn nvml_free_memory_counts_the_context_and_every_allocation() {
     // (ADR 0092), and no run here has one: printed, not held to the context.
     match CudaDevice::nvml_process_bytes(0) {
         Some(held) => println!("NVML's per-process figure with the context alone: {held} B"),
-        None => println!("NVML reports no per-process figure here: a reload adds back what the plan charges again"),
+        None => println!("NVML reports no per-process figure here: a reload adds back the context and the state its loads left"),
     }
     let (free_with_context, _) = CudaDevice::nvml_memory(0).expect("NVML after the context");
     // The context holds hundreds of MiB; `cudaMemGetInfo` would not see it.

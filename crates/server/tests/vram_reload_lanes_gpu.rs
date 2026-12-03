@@ -17,13 +17,16 @@
 //! and one lane of the MTP head there; `rtx-16gb`'s two lanes of DFlash2 on
 //! the 16 GB 27B and `rtx-12gb`'s one lane of the MTP head on the 12 GB 27B,
 //! both under their profiles on the RTX 5090 inside their cards' memory
-//! (`--vram-budget-bytes`): the 12 GB profile's headroom filled the 5090 to
-//! its last 512 MiB, where WDDM moved what the process held and the readings
-//! with it. On Windows each reload's add-back is held to the process's own WDDM
-//! dedicated usage after the teardown, within [`HELD_SLACK_BYTES`], and every
-//! case prints what the process holds past its context, the figure the
-//! tables in `ignis_runtime` were read from; each reload's pool is held to
-//! within 1% of its cold start's. Run under `scripts/gpu-profile.ps1` only
+//! (`--vram-budget-bytes`): with the 12 GB profile's 512 MiB headroom on the
+//! whole 5090, one run on 2026-12-03 read the process holding 333,324,288 B
+//! after its teardown, less than the context it had measured, where inside
+//! 12 GiB the case read as on every other run. On Windows each reload's
+//! add-back is held to the process's own WDDM dedicated usage after the
+//! teardown, within [`HELD_SLACK_BYTES`], and every case prints what the
+//! process holds past its context, the figure the tables in `ignis_runtime`
+//! were read from. Each reload's pool is held to within 1% of its cold
+//! start's; under a named budget the pool is sized from the budget, not from
+//! the memory free, so there the held check is the one that bites. Run under `scripts/gpu-profile.ps1` only
 //! (`IGNIS_GPU_PROFILE=1`). Machine-local paths: the three artifacts in the
 //! models folder (the NVFP4 one at `IGNIS_ARTIFACT_27B` too), which CI does
 //! not have.
