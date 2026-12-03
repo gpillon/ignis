@@ -2670,3 +2670,54 @@ fn a_kv_disk_claim_that_yielded_does_not_enter_in_the_pass_that_took_its_room() 
     assert_eq!(reused(&run.events, waiter), vec![(ReuseSource::Disk, 1150)]);
     run.assert_at_rest();
 }
+
+#[test]
+fn an_entry_short_only_of_a_resident_slot_takes_a_kv_disk_claim_before_a_device_claim() {
+    // Two resident slots, at share 0: an older Interactive request decodes
+    // in one, and the claimant's restore holds the other. A later Agent turn
+    // waits for a slot with its claim on the device checkpoint a finished
+    // turn left. The arrival's page fits; only a slot is short, which a
+    // device claim does not hold, so the KV-disk claim goes and the device
+    // claim stays.
+    let config = SchedulerConfig {
+        overtake_share: 0.0,
+        kv_disk_capacity_bytes: 8 * disk_file_bytes(1),
+        kv_disk_restore_floor_tokens: 1024,
+        resident_slot_capacity: 2,
+        ..tight(1)
+    };
+    let (mut sched, compute) = quick(config, MockCompute::new().with_disk(disk_of(8)));
+    checkpoint_on_disk(&mut sched);
+    let older = sched.submit(input(tokens(100_000, 4), 60), RequestClass::Interactive).unwrap();
+    while sched.request_state(older) != Some(RequestState::Running) {
+        sched.advance();
+    }
+    let finished = sched.submit(turn(tokens(400_000, 40), 32), RequestClass::Agent).unwrap();
+    while sched.request_state(finished) != Some(RequestState::Done) {
+        sched.advance();
+    }
+    let from = compute.prefill_calls().len();
+    let waiter = sched.submit(next_turn_on_disk(), RequestClass::Agent).unwrap();
+    let mut events = Vec::new();
+    while !sched.in_transfer(waiter) {
+        events.extend(sched.advance());
+    }
+    let device = sched.submit(input([tokens(400_000, 32), tokens(60_000, 3)].concat(), 2), RequestClass::Agent).unwrap();
+    events.extend(sched.advance());
+    assert_eq!(sched.resident_slots_in_use(), 2, "every resident slot is taken");
+    assert!(sched.kv_used_pages() < 81, "a page is free");
+    let above = sched.submit(input(tokens(300_000, 3), 2), RequestClass::Interactive).unwrap();
+    let mut arrival = Vec::new();
+    while calls_from(&compute, from).iter().all(|call| call.iter().all(|job| job.0 != above)) {
+        arrival.extend(sched.advance());
+    }
+    assert!(!anything_given_up(&arrival), "nothing on the device went for the slot: {arrival:?}");
+    events.extend(arrival);
+    let run = Run { sched, compute, from, waiter, above: Some(above), events, advances: 0 }.to_idle();
+
+    assert!(run.first_call_of(above) < run.first_call_of(waiter), "the arrival entered first");
+    assert_eq!(reused(&run.events, device), vec![(ReuseSource::Device, 32)], "the device claim held");
+    assert_eq!(run.checkpoint_restores(), 2, "the claimant read its checkpoint again");
+    assert_eq!(reused(&run.events, waiter), vec![(ReuseSource::Disk, 1150)]);
+    run.assert_at_rest();
+}

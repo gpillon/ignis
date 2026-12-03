@@ -4051,29 +4051,25 @@ impl ConcreteScheduler {
     ///
     /// GitHub #445 (ADR 0045): so do the claims of the
     /// requests waiting below the sequence, `rank`, after retained state.
-    /// GitHub #789: and, after them, the claims whose restore from KV-disk
-    /// holds room, each its whole bound and a resident slot.
     fn make_entry_room(&mut self, pages: u32, above: EntryRoom, rank: Rank, events: &mut Vec<SchedEvent>) -> bool {
-        let (pages, slots) = (pages + above.pages, above.slots + 1);
-        let short_of_slots = move |s: &Self| s.resident_slots_used + slots > s.capacity.resident_slots;
-        let fits = move |s: &Self| !short_of_slots(s) && s.kv_used_pages + pages <= s.capacity.kv_pages;
+        if self.resident_slots_used + above.slots + 1 > self.capacity.resident_slots {
+            return false;
+        }
+        let pages = pages + above.pages;
+        let fits = move |s: &Self| s.kv_used_pages + pages <= s.capacity.kv_pages;
         if fits(self) {
             return true;
         }
-        let disk = self.room_disk_claims_give_back(rank);
-        if self.resident_slots_used + slots > self.capacity.resident_slots + disk.resident_slots
-            || self.kv_used_pages + pages > self.capacity.kv_pages + self.pages_given_up_for(rank) + disk.kv_pages
-        {
+        if self.kv_used_pages + pages > self.capacity.kv_pages + self.pages_given_up_for(rank) {
             return false;
         }
-        self.yield_disk_claims_while(rank, short_of_slots);
         self.reclaim_retained_until(fits, GiveUp::ClaimsBelow(rank), events)
     }
 
     /// Yield the claims below `rank` whose restore from KV-disk holds room,
     /// the lowest-ranked first, while `short_of_slots` holds (GitHub #789):
     /// they alone of the bets give a resident slot back, so a need short of
-    /// one takes theirs before any retained state goes for pages it does not
+    /// one takes theirs before a device claim goes for pages it does not
     /// need.
     fn yield_disk_claims_while(&mut self, rank: Rank, short_of_slots: impl Fn(&Self) -> bool) {
         while short_of_slots(self) {

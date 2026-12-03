@@ -78,9 +78,9 @@ never waits for a file to commit. How the modules carry it out is in
   Before, the entry waited for the claim, the claimant behind the entry, and nothing ran again. So ADR 0029's
   "retained state never delays or refuses an admission" holds of such a claim too, and a claim reports its reuse
   and its hit only with the chunk that lands it. A claim on a KV-disk checkpoint holds the claimant's whole bound
-  and a resident slot from its restore's start until that chunk, and is such a bet too, the last of them to go: it
-  gives them back, the restore abandoned or its sequence released and the file kept, and the claimant reads the
-  file again, or prefills, when its turn comes. The owner chose that over letting the claimant enter ahead of the
+  and a resident slot from its restore's start until that chunk, and is such a bet too for an admission, the last
+  of them to go, or the first when only a slot is short: it gives them back, the restore abandoned or its sequence
+  released and the file kept, and the claimant reads the file again, or prefills, when its turn comes. The owner chose that over letting the claimant enter ahead of the
   entry: rank order holds, at the cost of a second read. No claim goes for an entry of its own rank or below.
 - **Entries are taken in rank order**, each when its whole reservation fits, so a moved sequence comes back before
   any newcomer that ranks below it and a stream of short newcomers cannot keep it out.
