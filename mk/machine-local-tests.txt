@@ -52,5 +52,7 @@ exempt crates/grammar/tests/tool_arguments.rs: skips only without the grammar va
 exempt crates/server/tests/structured_output_http.rs: skips only without the grammar validator, which CI installs (and fails without)
 exempt crates/server/tests/speech_diarizer_models.rs: skips only on a CPU without AVX2, which CI runners have
 exempt crates/core/tests/expert_residency_partial_exclusive.rs: its machine-local test, the pool study, is #[ignore]d
+exempt crates/core/tests/expert_residency_rebalance.rs: its machine-local test, the study over the converter's traces, is #[ignore]d
+exempt crates/core/tests/expert_residency_lend.rs: its machine-local test, the study over the converter's traces, is #[ignore]d
 exempt crates/core/tests/flash_next_ngram_table_real.rs: its one test is #[ignore]d
 exempt crates/runtime/tests/kv_disk_volume_contention.rs: its one test is #[ignore]d
