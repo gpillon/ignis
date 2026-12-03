@@ -636,7 +636,7 @@ config_group! {
         /// the RTX 5090) to the expert cache while no prefill runs, and hands
         /// it back before the next prefill or encode: decode then has that
         /// many bytes more of cache. A hand-back evicts each K-class pool's
-        /// coldest experts, which a cache that never borrowed would not hold
+        /// coldest experts, which a cache that never lent would not hold
         /// either, and copies the rest out of the ring on the card. No output
         /// changes, nor any VRAM line or the KV pool. Lent slots are cut into
         /// extents of `expert_extent_bytes`. `off` keeps the ring for

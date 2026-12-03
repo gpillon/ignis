@@ -103,10 +103,10 @@ fn lru_bytes(model: &ResidencyModel) -> u64 {
 
 #[test]
 fn settings_that_cannot_run_are_refused() {
-    assert!(SMALL.check().is_ok());
-    assert!(Rebalance { period_rounds: 0, ..SMALL }.check().unwrap_err().contains("period"));
-    assert!(Rebalance { extent_bytes: 0, ..SMALL }.check().unwrap_err().contains("extent"));
-    assert!(Rebalance { ratio_permille: 999, ..SMALL }.check().unwrap_err().contains("below 1000"));
+    assert!(SMALL.validate().is_ok());
+    assert!(Rebalance { period_rounds: 0, ..SMALL }.validate().unwrap_err().contains("period"));
+    assert!(Rebalance { extent_bytes: 0, ..SMALL }.validate().unwrap_err().contains("extent"));
+    assert!(Rebalance { ratio_permille: 999, ..SMALL }.validate().unwrap_err().contains("below 1000"));
     let mut model = ResidencyModel::new(two_class_catalog(), no_prefetch(two_class_capacity()));
     assert!(model.set_rebalance(Rebalance { ratio_permille: 10, ..SMALL }).is_err());
     assert_eq!(model.rebalance(), None);

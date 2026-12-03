@@ -19,7 +19,7 @@ use super::policy::Lend;
 /// The decode rounds with no prefill a load waits before it lends by
 /// default (`vram.expert_lend_after_rounds`): none, the first round after a
 /// prefill lends. A hand-back evicts each class's coldest projections, what
-/// a cache that never borrowed would not hold either, so it re-fetches
+/// a cache that never lent would not hold either, so it re-fetches
 /// nothing over the link that such a cache would not; it costs the
 /// device-to-device copy of the survivors. On the converter's traces
 /// (`crates/core/tests/expert_residency_lend.rs`, a 512-token prompt per

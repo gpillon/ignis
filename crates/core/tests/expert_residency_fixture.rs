@@ -69,8 +69,8 @@
 use std::fmt::Write as _;
 
 use ignis_core::residency::{
-    Admission, ExpertCatalog, KBits, KClass, LayerStep, Lend, LendSchedule, PolicyConfig, PrefetchBudget, Projection,
-    ProjectionId, Rebalance, ResidencyModel, StepError,
+    Admission, ExpertCatalog, KBits, KClass, LayerStep, Lend, LendCounts, LendSchedule, PolicyConfig, PrefetchBudget,
+    Projection, ProjectionId, Rebalance, ResidencyModel, StepError,
 };
 
 /// The rebalancing fixture's settings: extents of 16 KiB (four 4 KiB slots,
@@ -430,7 +430,7 @@ fn fixture_text_lending(rebalance: Option<Rebalance>, lend: Option<Lend>) -> Str
     if lend.is_some() {
         // The device must lend and hand back many times, its hand-backs
         // evicting and relocating, beside a rebalancing that still moves.
-        let (lends, hand_backs) = model.lends();
+        let LendCounts { lends, hand_backs } = model.lend_counts();
         assert!(lends > 4 && hand_backs > 4, "{lends} lends, {hand_backs} hand-backs");
         assert!(out.lines().any(|l| l.starts_with("evictions ") && !l.starts_with("evictions 0")), "a hand-back evicts");
         assert!(model.transfers() > 5, "{} extents moved", model.transfers());

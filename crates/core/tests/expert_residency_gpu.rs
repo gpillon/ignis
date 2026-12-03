@@ -42,9 +42,9 @@ use ignis_artifact::{CudaDevice, Device, DeviceBuffer};
 use ignis_core::gpu_profile;
 use ignis_core::residency::device::{self, DeviceReport, DeviceResidency, LendDesc, NO_BUDGET, RebalanceDesc, ResidencyDesc};
 use ignis_core::residency::{
-    ExpertCatalog, KBits, KClass, LayerStep, Lend, LendSchedule, LendingCounters, Phase, PolicyConfig, PrefetchBudget,
-    ProjectionId, Projection, Rebalance, ResidencyMirror, ResidencyModel, StepError, StepOutcome, default_prefetch_budget,
-    min_slots_per_class, residency_table_bytes,
+    ExpertCatalog, KBits, KClass, LayerStep, Lend, LendCounts, LendSchedule, LendingCounters, Phase, PolicyConfig,
+    PrefetchBudget, ProjectionId, Projection, Rebalance, ResidencyMirror, ResidencyModel, StepError, StepOutcome,
+    default_prefetch_budget, min_slots_per_class, residency_table_bytes,
 };
 
 const TOP_K: usize = 10;
@@ -1054,7 +1054,8 @@ fn replay_random_traces(pin: bool, rebalance: bool, lend: bool) -> Option<usize>
                     let lent_bytes: u64 =
                         model.lent_slots().iter().zip(KClass::ALL).map(|(&n, c)| u64::from(n) * catalog.slot_bytes(c)).sum();
                     assert_eq!(lending.lent_bytes, lent_bytes, "{at}: the mirror's lent bytes");
-                    assert_eq!((lending.lends, lending.hand_backs), model.lends(), "{at}: the mirror's lends and hand-backs");
+                    let counts = LendCounts { lends: lending.lends, hand_backs: lending.hand_backs };
+                    assert_eq!(counts, model.lend_counts(), "{at}: the mirror's lends and hand-backs");
                     lending_mark = lending;
                 }
             }

@@ -85,8 +85,12 @@ pub struct LendingCounters {
     pub relocated_bytes: u64,
 }
 
-/// The size of `struct ignis_residency_mirror`.
-pub const MIRROR_BYTES: usize = 38 * 8 + 2 * KClass::COUNT * 4 + 8 + 5 * 8;
+/// The size of `struct ignis_residency_counters`, the mirror's first field.
+pub const COUNTERS_BYTES: usize = 38 * 8;
+
+/// The size of `struct ignis_residency_mirror`: the counters, the slots in
+/// use, the LRU slots per class, the extents moved and lending's five totals.
+pub const MIRROR_BYTES: usize = COUNTERS_BYTES + 2 * KClass::COUNT * 4 + 8 + 5 * 8;
 const _: () = assert!(std::mem::size_of::<MirrorCells>() == MIRROR_BYTES);
 
 /// One page: what the residency page-locks.

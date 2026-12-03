@@ -19,7 +19,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 use super::class::{ExpertCatalog, KBits, KClass, Projection, ProjectionId};
-use super::counters::{ResidencyCounters, ResidencyMirror, MIRROR_BYTES};
+use super::counters::{ResidencyCounters, ResidencyMirror, COUNTERS_BYTES};
 pub use super::load::NO_HOST_COPY;
 use super::policy::{max_lru_slots, Admission, Lend, Phase, PrefetchBudget, Rebalance};
 use crate::moe::MoeSlot;
@@ -343,9 +343,9 @@ pub struct DeviceResidency {
     mirror: Option<Arc<ResidencyMirror>>,
 }
 
-// The mirror is `struct ignis_residency_mirror`: the counters, the slots in
-// use, the LRU slots per class, the extents moved and lending's five totals.
-const _: () = assert!(MIRROR_BYTES == std::mem::size_of::<RawCounters>() + 2 * KClass::COUNT * 4 + 8 + 5 * 8);
+// The mirror (`struct ignis_residency_mirror`, `MIRROR_BYTES` in
+// `counters.rs`) opens with the counters this reads.
+const _: () = assert!(COUNTERS_BYTES == std::mem::size_of::<RawCounters>());
 
 // The descriptor, held to the layout the header's own static_asserts pin
 // (`kernel/include/ignis_residency.h`), and lending's state to its struct's.

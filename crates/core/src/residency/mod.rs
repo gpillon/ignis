@@ -116,6 +116,6 @@ pub use plan::{
 };
 pub use lend::{lend_slots, ExpertLend, LendSchedule, DEFAULT_LEND_AFTER_ROUNDS};
 pub use policy::{
-    Admission, DEFAULT_PREFETCH_WIDTH, ExpertRebalance, HandBack, LayerStep, Lend, Phase, PolicyConfig, PrefetchBudget,
-    Rebalance, ResidencyModel, StepError, StepOutcome, Transfer,
+    Admission, DEFAULT_PREFETCH_WIDTH, ExpertRebalance, HandBack, LayerStep, Lend, LendCounts, Phase, PolicyConfig,
+    PrefetchBudget, Rebalance, ResidencyModel, StepError, StepOutcome, Transfer,
 };

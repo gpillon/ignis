@@ -131,7 +131,7 @@
 //!   class's capacity drops by the slots it was lent, and its oldest
 //!   projections by `(stamp, key)` are evicted until the rest fit. The coldest
 //!   go, wherever they sit (the device copies the survivors out of the lent
-//!   memory), so what stays is what a cache that never borrowed would hold, for
+//!   memory), so what stays is what a cache that never lent would hold, for
 //!   an LRU alone exactly. Its evictions are no class's ghosts: the class did not
 //!   ask to lose those slots;
 //! - a prefill step while lent is refused ([`StepError::PrefillWhileLent`])
@@ -253,7 +253,7 @@ pub struct Rebalance {
 
 impl Rebalance {
     /// Why these settings cannot run, if they cannot.
-    pub fn check(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), String> {
         if self.period_rounds == 0 {
             return Err("a rebalance period of 0 rounds".to_owned());
         }
@@ -325,6 +325,14 @@ impl Lend {
     pub fn bytes(&self, catalog: &ExpertCatalog) -> u64 {
         self.slots.iter().zip(KClass::ALL).map(|(&s, c)| u64::from(s) * catalog.slot_bytes(c)).sum()
     }
+}
+
+/// The lends and hand-backs a model made so far
+/// ([`ResidencyModel::lend_counts`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LendCounts {
+    pub lends: u64,
+    pub hand_backs: u64,
 }
 
 /// What a hand-back ([`ResidencyModel::hand_back`]) did.
@@ -600,7 +608,7 @@ impl ResidencyModel {
     /// leaf takes the same descriptor, `kernel/src/residency.cu`'s
     /// `lru_slots`).
     pub fn set_rebalance(&mut self, settings: Rebalance) -> Result<(), String> {
-        settings.check()?;
+        settings.validate()?;
         let extents = std::array::from_fn(|c| {
             let slot = self.catalog.slot_bytes(KClass::ALL[c]);
             initial_extents(self.capacity[c], slot, settings.extent_bytes)
@@ -629,10 +637,9 @@ impl ResidencyModel {
         if self.is_lent() {
             return Err("lending is set while memory is lent".to_owned());
         }
-        let counts = self.catalog.class_counts();
         self.lending = Some(Lending {
             settings,
-            max_slots: std::array::from_fn(|c| (counts[c] as u32).saturating_sub(self.pinned_counts[c])),
+            max_slots: max_lru_slots(&self.catalog, self.pinned_counts),
             lent: [0; KClass::COUNT],
             is_lent: false,
             lends: 0,
@@ -659,8 +666,8 @@ impl ResidencyModel {
     }
 
     /// The lends and the hand-backs so far.
-    pub fn lends(&self) -> (u64, u64) {
-        self.lending.as_ref().map_or((0, 0), |l| (l.lends, l.hand_backs))
+    pub fn lend_counts(&self) -> LendCounts {
+        self.lending.as_ref().map_or(LendCounts::default(), |l| LendCounts { lends: l.lends, hand_backs: l.hand_backs })
     }
 
     /// Lend: each class gains its lent slots, free, no more than it has
@@ -686,25 +693,33 @@ impl ResidencyModel {
     /// drops by the slots it was lent, and its oldest projections by
     /// `(stamp, key)` are evicted until the rest fit. Nothing unless lent.
     pub fn hand_back(&mut self) -> HandBack {
-        let Some(l) = self.lending.as_mut() else { return HandBack::default() };
-        if !l.is_lent {
-            return HandBack::default();
-        }
-        let mut out = HandBack { slots: l.lent, evictions: Vec::new() };
+        let Some(lent) = self.lending.as_ref().filter(|l| l.is_lent).map(|l| l.lent) else { return HandBack::default() };
+        let mut out = HandBack { slots: lent, evictions: Vec::new() };
         for c in 0..KClass::COUNT {
-            self.capacity[c] -= l.lent[c];
-            while self.lru[c].len() as u32 > self.capacity[c] {
-                let (stamp, victim) = *self.lru[c].first().expect("more entries than slots");
-                self.lru[c].remove(&(stamp, victim));
-                self.resident.remove(&victim);
-                out.evictions.push(victim);
-            }
+            self.capacity[c] -= lent[c];
+            out.evictions.extend(self.evict_until_fit(c));
         }
-        l.lent = [0; KClass::COUNT];
-        l.is_lent = false;
-        l.hand_backs += 1;
+        if let Some(l) = self.lending.as_mut() {
+            l.lent = [0; KClass::COUNT];
+            l.is_lent = false;
+            l.hand_backs += 1;
+        }
         out.evictions.sort();
         out
+    }
+
+    /// The oldest projections of `class` by `(stamp, key)` evicted until the
+    /// rest fit its capacity, oldest first: a donor's at a transfer, each
+    /// class's at a hand-back.
+    fn evict_until_fit(&mut self, class: usize) -> Vec<ProjectionId> {
+        let mut gone = Vec::new();
+        while self.lru[class].len() as u32 > self.capacity[class] {
+            let (stamp, victim) = *self.lru[class].first().expect("more entries than slots");
+            self.lru[class].remove(&(stamp, victim));
+            self.resident.remove(&victim);
+            gone.push(victim);
+        }
+        gone
     }
 
     /// A projection evicted from its class, whose eviction count is now
@@ -1055,14 +1070,8 @@ impl ResidencyModel {
         let to_slots = gives(&extent);
         // The donor gives the extent up: its oldest projections go until the rest fit.
         self.capacity[from] -= extent.slots;
-        let mut gone = Vec::new();
-        while self.lru[from].len() as u32 > self.capacity[from] {
-            let (stamp, victim) = *self.lru[from].first().expect("more entries than slots");
-            self.lru[from].remove(&(stamp, victim));
-            self.resident.remove(&victim);
-            evictions.push(victim);
-            gone.push(victim);
-        }
+        let gone = self.evict_until_fit(from);
+        evictions.extend_from_slice(&gone);
         if let Some(r) = self.rebalancing.as_mut() {
             r.evict_count[from] = r.evict_count[from].wrapping_add(gone.len() as u16);
         }

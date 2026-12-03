@@ -74,7 +74,7 @@ What it costs:
   prefill scratch it reserves for its text and, on a card that cannot hold
   every expert, the staging ring that prefill's expert misses pass through
   (1.57 GB on an RTX 5090), which holds nothing between two prefill chunks.
-  From 0.11.3 the expert cache borrows the ring during decode and hands it
+  From 0.11.3 the ring is lent to the expert cache during decode and handed
   back before every encode, as before every prefill
   ([the staging ring lent](vram-and-kv-pool.md#the-staging-ring-lent-to-the-expert-cache)).
   The tower is copied through three 23 MB slots of them. The positions an

@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use ignis_core::residency::{
     DEFAULT_LEND_AFTER_ROUNDS, DEFAULT_PREFETCH_WIDTH, ExpertCacheRequest, ExpertCatalog, ExpertTraffic, KBits,
-    KClass, LayerStep, Lend, LendSchedule, PolicyConfig, Projection, ProjectionId, Rebalance, ResidencyModel,
+    KClass, LayerStep, Lend, LendCounts, LendSchedule, PolicyConfig, Projection, ProjectionId, Rebalance, ResidencyModel,
     StepError, default_prefetch_budget, lend_slots, min_slots_per_class, pin_hot_experts, plan_expert_cache,
     prefill_staging_ring_bytes, residency_table_bytes, warm_start_order,
 };
@@ -131,7 +131,7 @@ fn a_lend_adds_free_slots_and_a_hand_back_evicts_each_class_s_oldest() {
     assert_eq!(hand_back.slots, lend().slots);
     assert_eq!(model.capacity(), capacity());
     assert_eq!(model.lent_slots(), [0; KClass::COUNT]);
-    assert_eq!(model.lends(), (1, 1));
+    assert_eq!(model.lend_counts(), LendCounts { lends: 1, hand_backs: 1 });
     // Per class, the evictions are the oldest of what it held, by (stamp, key).
     let catalog = model.catalog().clone();
     for c in [GU_K2, GU_K4, DN_K2, DN_K4] {
@@ -145,12 +145,12 @@ fn a_lend_adds_free_slots_and_a_hand_back_evicts_each_class_s_oldest() {
     }
 }
 
-/// The hand-back keeps what a cache that never borrowed holds: on an LRU
+/// The hand-back keeps what a cache that never lent holds: on an LRU
 /// with no prefetch, after every hand-back the two models hold the same
-/// projections, and while lent the borrowing one misses only what the other
+/// projections, and while lent the lending one misses only what the other
 /// misses too.
 #[test]
-fn a_hand_back_leaves_what_a_cache_that_never_borrowed_holds() {
+fn a_hand_back_leaves_what_a_cache_that_never_lent_holds() {
     let mut plain = ResidencyModel::new(two_class_catalog(), no_prefetch(capacity()));
     let mut lending = plain.clone();
     lending.set_lend(lend()).expect("lend");
@@ -250,7 +250,7 @@ fn with_rebalancing_a_hand_back_keeps_every_class_s_minimum() {
         assert!(bytes(&model) <= start + lent_bytes, "round {r}");
     }
     assert!(model.transfers() > 0, "extents moved");
-    assert!(model.lends().1 > 10, "{:?}", model.lends());
+    assert!(model.lend_counts().hand_backs > 10, "{:?}", model.lend_counts());
 }
 
 /// GitHub #784 (spec #781, ADR 0055): a pinned projection is never evicted,

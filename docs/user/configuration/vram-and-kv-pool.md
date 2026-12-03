@@ -130,7 +130,7 @@ as more slots of the K-class pools: the slots the load's split would add for
 that many more bytes. Decode then misses as a cache 1.57 GB larger does. Before
 the next prefill chunk or image encode the cache hands the ring back: each
 class evicts its least recently used experts until the rest fit its own slots
-(those a cache that never borrowed would not hold either) and copies the
+(those a cache that never lent would not hold either) and copies the
 others out of the ring, device to device, so the prefill and the encode find
 the ring exactly as without lending. The VRAM plan's lines, the KV pool and
 every output token stay as they are.
