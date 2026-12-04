@@ -317,7 +317,7 @@ fn the_reuse_boundaries_stand_between_the_blocks() {
 fn the_reasoning_is_read_back_from_the_answer() {
     const END_OF_TURN: u32 = 248046;
     let recorded = recorded();
-    // The calls are GitHub #803's.
+    // An answer with calls has its own test.
     const CALL: u32 = 248058;
     let cases: Vec<_> = recorded["parse"].as_array().unwrap().iter().filter(|c| !c["ids"].as_array().unwrap().contains(&CALL.into())).collect();
     assert_eq!(cases.len(), 5);
