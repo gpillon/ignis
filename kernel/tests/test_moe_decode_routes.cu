@@ -218,7 +218,7 @@ void determinism_arm(Workspace &w, ExpertSet &set) {
 // The diagnostic launch: on both kernels the traced call adds the untraced call's bits, and every
 // work unit leaves exactly one record (Flash-Next: 75 items per distinct expert staged, 60 units
 // registers; Qwen4-35B-A3B: 48 of either).
-#ifdef IGNIS_MOE_TEST_QWEN4
+#ifdef IGNIS_TEST_QWEN4_35B_A3B
 constexpr std::size_t kStagedItems = 48, kRegisterUnits = 48;
 #else
 constexpr std::size_t kStagedItems = 75, kRegisterUnits = 60;

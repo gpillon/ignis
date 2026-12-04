@@ -949,7 +949,7 @@ foreach(name IN ITEMS trellis_decode moe_router moe_experts fp8_linear moe_share
   add_test(NAME ignis_kernel_${name}_test COMMAND ignis_kernel_${name}_test)
   # The same test at Qwen4-35B-A3B's dimensions (moe_geometry.h, GitHub #798).
   add_executable(ignis_kernel_${name}_qwen4_test test_${name}.cu)
-  target_compile_definitions(ignis_kernel_${name}_qwen4_test PRIVATE IGNIS_MOE_TEST_QWEN4
+  target_compile_definitions(ignis_kernel_${name}_qwen4_test PRIVATE IGNIS_TEST_QWEN4_35B_A3B
     IGNIS_FLASH_NEXT_FIXTURE_DIR="${IGNIS_FLASH_NEXT_FIXTURE_DIR}")
   target_link_libraries(ignis_kernel_${name}_qwen4_test PRIVATE ignis_kernel ignis_vendor)
   add_test(NAME ignis_kernel_${name}_qwen4_test COMMAND ignis_kernel_${name}_qwen4_test)
@@ -964,7 +964,7 @@ add_test(NAME ignis_kernel_moe_geometry_test COMMAND ignis_kernel_moe_geometry_t
 add_executable(ignis_kernel_moe_slot_trap_test test_moe_slot_trap.cu)
 target_link_libraries(ignis_kernel_moe_slot_trap_test PRIVATE ignis_kernel ignis_vendor)
 add_executable(ignis_kernel_moe_slot_trap_qwen4_test test_moe_slot_trap.cu)
-target_compile_definitions(ignis_kernel_moe_slot_trap_qwen4_test PRIVATE IGNIS_MOE_TEST_QWEN4)
+target_compile_definitions(ignis_kernel_moe_slot_trap_qwen4_test PRIVATE IGNIS_TEST_QWEN4_35B_A3B)
 target_link_libraries(ignis_kernel_moe_slot_trap_qwen4_test PRIVATE ignis_kernel ignis_vendor)
 foreach(mode IN ITEMS decode prefill decode-id prefill-id decode-nan decode-clusters decode-id-clusters
                      decode-nan-clusters decode-registers decode-id-registers decode-nan-registers)
@@ -1083,7 +1083,7 @@ target_link_libraries(ignis_kernel_flash_next_hc_test PRIVATE ignis_kernel ignis
 add_test(NAME ignis_kernel_flash_next_hc_test COMMAND ignis_kernel_flash_next_hc_test)
 # At Qwen4-35B-A3B's hidden size, where the folded combine is another kernel (GitHub #798).
 add_executable(ignis_kernel_flash_next_hc_qwen4_test test_flash_next_hc.cu)
-target_compile_definitions(ignis_kernel_flash_next_hc_qwen4_test PRIVATE IGNIS_MOE_TEST_QWEN4)
+target_compile_definitions(ignis_kernel_flash_next_hc_qwen4_test PRIVATE IGNIS_TEST_QWEN4_35B_A3B)
 target_include_directories(ignis_kernel_flash_next_hc_qwen4_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(ignis_kernel_flash_next_hc_qwen4_test PRIVATE ignis_kernel ignis_vendor)
@@ -1138,7 +1138,7 @@ endforeach()
 
 # The verify round's MoE at Qwen4-35B-A3B's dimensions (GitHub #798).
 add_executable(ignis_kernel_flash_next_moe_rows_qwen4_test test_flash_next_moe_rows.cu)
-target_compile_definitions(ignis_kernel_flash_next_moe_rows_qwen4_test PRIVATE IGNIS_MOE_TEST_QWEN4)
+target_compile_definitions(ignis_kernel_flash_next_moe_rows_qwen4_test PRIVATE IGNIS_TEST_QWEN4_35B_A3B)
 target_include_directories(ignis_kernel_flash_next_moe_rows_qwen4_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(ignis_kernel_flash_next_moe_rows_qwen4_test PRIVATE ignis_kernel ignis_vendor)
@@ -1212,7 +1212,7 @@ add_test(NAME ignis_kernel_residency_routed_test COMMAND ignis_kernel_residency_
 # The three above at Qwen4-35B-A3B's 256 experts, eight a token (GitHub #798).
 foreach(name IN ITEMS device_only pinned routed)
   add_executable(ignis_kernel_residency_${name}_qwen4_test test_residency_${name}.cu)
-  target_compile_definitions(ignis_kernel_residency_${name}_qwen4_test PRIVATE IGNIS_MOE_TEST_QWEN4)
+  target_compile_definitions(ignis_kernel_residency_${name}_qwen4_test PRIVATE IGNIS_TEST_QWEN4_35B_A3B)
   target_link_libraries(ignis_kernel_residency_${name}_qwen4_test PRIVATE ignis_kernel ignis_vendor)
   add_test(NAME ignis_kernel_residency_${name}_qwen4_test COMMAND ignis_kernel_residency_${name}_qwen4_test)
 endforeach()

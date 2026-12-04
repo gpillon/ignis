@@ -56,7 +56,7 @@ std::size_t mismatches(const std::vector<uint16_t> &a, const std::vector<uint16_
   return n + (a.size() != b.size() ? 1 : 0);
 }
 
-#ifdef IGNIS_MOE_TEST_QWEN4
+#ifdef IGNIS_TEST_QWEN4_35B_A3B
 const char *const kChecksums = "trellis_checksums_qwen4.bin";
 #else
 const char *const kChecksums = "trellis_checksums.bin";
@@ -108,7 +108,7 @@ void geometry_arm() {
 }
 
 void records_arm() {
-#ifdef IGNIS_MOE_TEST_QWEN4
+#ifdef IGNIS_TEST_QWEN4_35B_A3B
   // 2048 x 1024 and 512 x 2048 at each K: the words, the two fp16 scale vectors, padded to 4 KiB.
   const uint64_t gu[] = {532480, 663552, 794624, 1056768};
   const uint64_t dn[] = {270336, 335872, 401408, 532480};

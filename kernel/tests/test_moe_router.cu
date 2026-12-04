@@ -43,7 +43,7 @@ namespace {
 constexpr int H = static_cast<int>(kGeometry.hidden);
 constexpr int E = static_cast<int>(kGeometry.experts);
 constexpr int K = static_cast<int>(kGeometry.top_k);
-#ifdef IGNIS_MOE_TEST_QWEN4
+#ifdef IGNIS_TEST_QWEN4_35B_A3B
 const char *const kReference = "/router_ref_qwen4.bin";
 #else
 const char *const kReference = "/router_ref.bin";
