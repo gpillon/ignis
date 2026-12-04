@@ -1,6 +1,6 @@
 ---
 title: "KV-disk"
-description: "The disk tier under the host KV pool for Flash-Next's long contexts."
+description: "The disk tier under the host KV pool, for long contexts."
 sidebar:
   order: 7
 ---
@@ -11,12 +11,12 @@ KV-RAM needs room for a newer one, its state is written to a file instead of
 being dropped, and read back when its turn comes -- exactly where it stopped,
 with no token re-prefilled. Retained prompt checkpoints KV-RAM gives up go
 there too, and a later request on the same conversation restores from the
-file when that saves at least the restore floor (8,192 tokens on Flash-Next,
-16,384 on the 27B) over re-prefilling.
+file when that saves at least the restore floor (8,192 tokens on Flash-Next
+and, from 0.11.3, on Qwen4-35B-A3B, 16,384 on the 27B) over re-prefilling.
 
 | Flag | Env | Default | Meaning |
 |---|---|---|---|
-| `--kv-disk-bytes <bytes>` | `IGNIS_KV_DISK_BYTES` | `4G` on Flash-Next (about three whole 262K-token lanes, ~1.25 GB each), `0` (off) on the 27B | The tier's ceiling (accepts `K`/`M`/`G`). At start it is cut to the volume's free space less a 10 GiB margin, and printed with the directory on `ignis.kv_disk.ready`; a WARN says when it was cut, and a volume with no room above the margin starts without the tier. A write that would cross the margin is refused and the state stays where it was. `0` turns the tier off. (`make` knob `KV_DISK_BYTES`.) |
+| `--kv-disk-bytes <bytes>` | `IGNIS_KV_DISK_BYTES` | `4G` on Flash-Next (about three whole 262K-token lanes, ~1.25 GB each) and, from 0.11.3, on Qwen4-35B-A3B (one whole 1,048,576-token conversation, 3.8 GB), `0` (off) on the 27B | The tier's ceiling (accepts `K`/`M`/`G`). At start it is cut to the volume's free space less a 10 GiB margin, and printed with the directory on `ignis.kv_disk.ready`; a WARN says when it was cut, and a volume with no room above the margin starts without the tier. A write that would cross the margin is refused and the state stays where it was. `0` turns the tier off. (`make` knob `KV_DISK_BYTES`.) |
 | `--kv-disk-path <model\|auto\|dir>` | `IGNIS_KV_DISK_PATH` | `model` | Where the files go, by the n-gram cache's rule: `model` is the artifact's own directory, `auto` is `LOCALAPPDATA/ignis/cache/kv-disk` on Windows and `XDG_CACHE_HOME/ignis/kv-disk` or `HOME/.cache/ignis/kv-disk` on Linux, anything else is that directory. (`make` knob `KV_DISK_PATH`.) |
 
 - Each process writes in its own `ignis-kv-disk/<pid>-<nonce>/` directory

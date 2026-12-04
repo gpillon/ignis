@@ -1,6 +1,7 @@
 //! Prompt reuse on Flash-Next, at the leaf seam (spec flash-next/05, GitHub
 //! #303): what a reused request computes is what a cold prefill split at the
-//! same boundary computes, bit for bit.
+//! same boundary computes, bit for bit. And on Qwen4-35B-A3B, which the same
+//! leaf runs (GitHub #805), in hq-e8-2b, the format it is served in.
 //!
 //! One leaf per KV format (BF16, the oracle, and hq-e8-2b), and in each a
 //! history under the dense threshold (2051 visible tokens) and one past 8K
@@ -30,23 +31,25 @@
 //! hashed its first tokens from the wrong context would read other rows.
 //!
 //! Machine-local: `F:/ai/models/Qwen3.8-Flash-Next-ignis/` (or
-//! `IGNIS_FLASH_NEXT_DIR`). Explicit GPU profile (ADR 0006): outside
+//! `IGNIS_FLASH_NEXT_DIR`) and `F:/ai/models/Qwen4-35B-A3B-ignis/` (or
+//! `IGNIS_QWEN4_DIR`). Explicit GPU profile (ADR 0006): outside
 //! `IGNIS_GPU_PROFILE=1` a missing artifact or GPU is a skip, under it a
-//! failure. Needs ~41 GB of free RAM: the pinned expert pool, the two host
-//! retained slots and the 2 GiB arena.
+//! failure. Flash-Next needs ~41 GB of free RAM: the pinned expert pool, the
+//! two host retained slots and the 2 GiB arena.
 
 #![cfg(feature = "cuda")]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use ignis_artifact::packer::ARTIFACT_FILE_NAME;
+use ignis_artifact::packer::{ARTIFACT_FILE_NAME, QWEN4_35B_A3B_ARTIFACT_FILE_NAME};
 use ignis_core::flash_next::EngineOptions;
 use ignis_core::gpu_profile;
 use ignis_artifact::Reader;
 use ignis_core::{ArtifactHash, BlobIdentity, DecodeParams, KvFormat};
 use ignis_runtime::{DecodeLane, FlashNextLeaf, FlashNextModel, FlashNextSequence, StepLeaf, KV_PAGE_TOKENS};
 
-const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
+const FLASH_NEXT_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
+const QWEN4_DIR: &str = "F:/ai/models/Qwen4-35B-A3B-ignis";
 const MAX_CONTEXT: u32 = 16 * 1024;
 /// Turn N+1's new tokens, and the tokens decoded after them.
 const NEW_TOKENS: usize = 300;
@@ -66,29 +69,34 @@ fn refused_for_the_loan() -> bool {
     unsafe { std::ffi::CStr::from_ptr(ignis_seq_last_error()) }.to_string_lossy().contains("lent")
 }
 
-fn artifact_path() -> PathBuf {
-    let dir = std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from);
+fn flash_next() -> PathBuf {
+    let dir = std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(FLASH_NEXT_DIR), PathBuf::from);
     dir.join(ARTIFACT_FILE_NAME)
 }
 
-fn leaf(kv_format: KvFormat) -> Option<FlashNextLeaf> {
-    let path = artifact_path();
+fn qwen4() -> PathBuf {
+    let dir = std::env::var_os("IGNIS_QWEN4_DIR").map_or_else(|| PathBuf::from(QWEN4_DIR), PathBuf::from);
+    dir.join(QWEN4_35B_A3B_ARTIFACT_FILE_NAME)
+}
+
+fn leaf(path: &Path, kv_format: KvFormat, expert_cache_bytes: u64) -> Option<FlashNextLeaf> {
     if !path.exists() {
-        gpu_profile::skip_or_fail(&format!("no Flash-Next artifact at {}", path.display()));
+        gpu_profile::skip_or_fail(&format!("no artifact at {}", path.display()));
         return None;
     }
     let options = EngineOptions {
         max_context_tokens: MAX_CONTEXT,
         kv_format,
+        expert_cache_bytes,
         retained_device_slots: 1,
         retained_host_slots: 2,
         kv_ram_arena_bytes: 2 << 30,
         ..EngineOptions::default()
     };
-    match FlashNextLeaf::open(&path, options) {
+    match FlashNextLeaf::open(path, options) {
         Ok(leaf) => Some(leaf),
         Err(e) => {
-            gpu_profile::skip_or_fail(&format!("open the Flash-Next leaf: {e}"));
+            gpu_profile::skip_or_fail(&format!("open the leaf of {}: {e}", path.display()));
             None
         }
     }
@@ -371,17 +379,17 @@ fn the_opener_s_page_rides_the_capture(run: &Run<'_>, history: usize, salt: u32)
     assert_eq!(used, 0, "{label}: every blob went back to the {capacity}-byte arena");
 }
 
-fn reuse_is_bit_exact(kv_format: KvFormat) {
-    let Some(leaf) = leaf(kv_format) else { return };
+fn reuse_is_bit_exact(path: &Path, kv_format: KvFormat, expert_cache_bytes: u64) {
+    let Some(leaf) = leaf(path, kv_format, expert_cache_bytes) else { return };
     let model = leaf.load_model().expect("load the model");
 
     // ADR 0029's identity, read off the load: this artifact, this format, no
-    // drafter, Flash-Next's own blob layout -- which the 27B's refuses.
+    // drafter, this program's own blob layout -- which the 27B's refuses.
     let identity = leaf.blob_identity();
-    assert_eq!((identity.kv_format, identity.drafter, identity.layout_version), (kv_format, None, 0x101));
+    assert_eq!((identity.kv_format, identity.drafter, identity.layout_version), (kv_format, None, 0x102));
     // The leaf drops its map of the file after open (GitHub #306) and keeps
     // the hash it read then.
-    let reader = Reader::open(&artifact_path()).expect("open the artifact");
+    let reader = Reader::open(path).expect("open the artifact");
     assert_eq!(identity.artifact, ArtifactHash::from_bytes(reader.content_hash()), "the artifact's own hash");
     drop(reader);
     let a_27b_blob = BlobIdentity { layout_version: 5, ..identity };
@@ -400,11 +408,18 @@ fn reuse_is_bit_exact(kv_format: KvFormat) {
 #[test]
 #[ignore = "GPU profile only: the real Flash-Next artifact"]
 fn reuse_is_bit_exact_against_a_split_cold_prefill_hq_e8_2b() {
-    reuse_is_bit_exact(KvFormat::HqE8_2b);
+    reuse_is_bit_exact(&flash_next(), KvFormat::HqE8_2b, EngineOptions::default().expert_cache_bytes);
 }
 
 #[test]
 #[ignore = "GPU profile only: the real Flash-Next artifact"]
 fn reuse_is_bit_exact_against_a_split_cold_prefill_bf16() {
-    reuse_is_bit_exact(KvFormat::Bf16);
+    reuse_is_bit_exact(&flash_next(), KvFormat::Bf16, EngineOptions::default().expert_cache_bytes);
+}
+
+#[test]
+#[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact"]
+fn qwen4_reuse_is_bit_exact_against_a_split_cold_prefill() {
+    // Every expert on the card, as the model is served: 14 GiB is above the set of all of them.
+    reuse_is_bit_exact(&qwen4(), KvFormat::HqE8_2b, 14 << 30);
 }

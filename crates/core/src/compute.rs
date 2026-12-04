@@ -988,7 +988,9 @@ impl ModelFamily {
     /// named, is the family's own, [`ModelFamily::decode_lanes`]) -- 16 at its
     /// default 8; 8 on Flash-Next whatever its lanes, a chain link and a
     /// checkpoint for three agents and a shared system block, ~1 GiB of
-    /// pinned images beside 37.7 GB of pinned experts (spec flash-next/05).
+    /// pinned images beside 37.7 GB of pinned experts (spec flash-next/05),
+    /// and on Qwen4-35B-A3B, whose images are smaller (~0.6 GiB), until its
+    /// lanes are measured (GitHub #805, #807).
     /// None on the image model, which keeps no sequences.
     ///
     /// The one declaration of the default (ADR 0046): the server's config
@@ -997,8 +999,8 @@ impl ModelFamily {
     pub const fn default_retained_host_slots(self, named_lanes: u32) -> u32 {
         match self {
             ModelFamily::Qwen38_27b => 2 * self.decode_lanes(named_lanes),
-            ModelFamily::FlashNext => 8,
-            ModelFamily::QwenImage21 | ModelFamily::Nemotron3Diarization | ModelFamily::Qwen4_35bA3b => 0,
+            ModelFamily::FlashNext | ModelFamily::Qwen4_35bA3b => 8,
+            ModelFamily::QwenImage21 | ModelFamily::Nemotron3Diarization => 0,
         }
     }
 
@@ -1800,6 +1802,18 @@ mod tests {
         let bf16 = ModelConfig::qwen38_flash_next().state_image(KvFormat::Bf16);
         assert_eq!(bf16.hq_residual_window, 0);
         assert_eq!(bf16.total_bytes(), 130_014_272 - image.hq_residual_window);
+    }
+
+    /// GitHub #805: Qwen4-35B-A3B's state has its own size in every section but the penalty counts.
+    #[test]
+    fn another_models_state_is_sized_by_its_own_topology() {
+        let image = qwen4().state_image(KvFormat::HqE8_2b);
+        assert_eq!((image.gdn_recurrent, image.gdn_conv_taps), (60 * MIB, 1_474_560));
+        assert_eq!((image.ngram_conv_state, image.indexer_tail), (147_456, 7_680));
+        assert_eq!((image.hq_residual_window, image.penalty_counts), (11_141_184, 993_280));
+        assert_eq!(image.slot_bytes(), 76_678_912);
+        let paged = qwen4().paged_sections(KvFormat::HqE8_2b);
+        assert_eq!((paged.kv_per_token, paged.indexer_keys_per_token), (2_880, 640));
     }
 
     /// The same derivation gives the 27B's sections the leaf documents: its

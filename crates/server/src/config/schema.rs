@@ -673,8 +673,8 @@ config_group! {
         retained_device: Opt<Slots> = None, NO_RULE, ALL, [Visible, Patchable, ReloadRequired, Scoped];
         /// Retained slots in one pinned host block reserved at start, ~222
         /// MiB each, a PCIe copy per capture and per claim. Unset, the
-        /// model's own: two per decode lane on the 27B, 8 on Flash-Next; 0
-        /// with prompt reuse off.
+        /// model's own: two per decode lane on the 27B, 8 on Flash-Next and
+        /// Qwen4-35B-A3B; 0 with prompt reuse off.
         retained_host: Opt<Slots> = None, NO_RULE, ALL, [Visible, Patchable, ReloadRequired, Scoped];
         /// Idle seconds after which a main-conversation checkpoint in KV-RAM
         /// ranks as a subagent's. Needs prompt reuse on.
@@ -1254,8 +1254,8 @@ config_group! {
     /// checkpoints kept as files and read back instead of prefilled again.
     KvDiskGroup = "kv_disk" {
         /// KV-disk's budget: a ceiling, cut at start to the volume's free
-        /// space less 10 GiB. Unset, the model's own: 4G on Flash-Next, 0
-        /// (off) on the 27B.
+        /// space less 10 GiB. Unset, the model's own: 4G on Flash-Next and
+        /// Qwen4-35B-A3B, 0 (off) on the 27B.
         bytes: Opt<Bytes> = None, NO_RULE, ALL, [Visible, Patchable, ReloadRequired, Scoped];
         /// Where KV-disk's files go: `model` (beside the artifact), `auto`
         /// (the per-user cache directory under kv-disk), or a directory. They

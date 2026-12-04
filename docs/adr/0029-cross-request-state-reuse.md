@@ -118,7 +118,9 @@ and correctness oracles.
 ## Considered Options
 
 - **A session id in the API**: rejected for the reason above, and because no client sends one.
-- **A checkpoint after generation**, ninfer's frontier: it never matches under ignis's rendering.
+- **A checkpoint after generation**, ninfer's frontier: it never matches under ignis's rendering. Qwen4-35B-A3B's
+  keeps the reasoning, so there it could match, and spare the next turn the last answer, where the client sends the
+  reasoning back; the opener serves every client.
 - **A checkpoint at the prompt's end, after `<think>\n`**: it misses on every new user message once history drops
   the earlier thinking. The opener costs two or three prefilled tokens instead.
 - **Consume on reuse**, ninfer's exclusive claim: a retry, a regenerate and forks would all miss.

@@ -1096,7 +1096,7 @@ Retained slots in VRAM, reserved in the VRAM plan and handed out first, each a d
 | Per model | `--qwen38-reuse-retained-host`, `--qwen38flashnext-reuse-retained-host`, `--qwen435ba3b-reuse-retained-host` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-Retained slots in one pinned host block reserved at start, ~222 MiB each, a PCIe copy per capture and per claim. Unset, the model's own: two per decode lane on the 27B, 8 on Flash-Next; 0 with prompt reuse off.
+Retained slots in one pinned host block reserved at start, ~222 MiB each, a PCIe copy per capture and per claim. Unset, the model's own: two per decode lane on the 27B, 8 on Flash-Next and Qwen4-35B-A3B; 0 with prompt reuse off.
 
 ### `reuse.retained_interactive_ttl`
 
@@ -2403,7 +2403,7 @@ The n-gram rows held in RAM, every other row read from NVMe when a step needs it
 | Per model | `--qwen38-kv-disk-bytes`, `--qwen38flashnext-kv-disk-bytes`, `--qwen435ba3b-kv-disk-bytes` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-KV-disk's budget: a ceiling, cut at start to the volume's free space less 10 GiB. Unset, the model's own: 4G on Flash-Next, 0 (off) on the 27B.
+KV-disk's budget: a ceiling, cut at start to the volume's free space less 10 GiB. Unset, the model's own: 4G on Flash-Next and Qwen4-35B-A3B, 0 (off) on the 27B.
 
 ### `kv_disk.path`
 

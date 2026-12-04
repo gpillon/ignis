@@ -81,6 +81,18 @@ fn the_flash_next_image_is_the_slot_the_leaf_lays_out() {
     }
 }
 
+/// Qwen4-35B-A3B's too (GitHub #805), whose sections are all of other sizes.
+#[test]
+#[ignore]
+fn the_qwen4_image_is_the_slot_the_leaf_lays_out() {
+    let geometry = ignis_artifact::flash_next::FlashNextGeometry::qwen4_35b_a3b();
+    let cfg = ModelConfig::flash_next_from(ignis_core::compute::ModelFamily::Qwen4_35bA3b, &geometry);
+    for format in [KvFormat::Bf16, KvFormat::HqE8_2b] {
+        let plan = SeqPool::plan(&cfg, &budget(format, 1), None).unwrap_or_else(|e| panic!("Qwen4 {format}: {e}"));
+        assert_eq!(cfg.state_image(format).slot_bytes(), plan.retained_host_bytes, "Qwen4 {format}");
+    }
+}
+
 /// Spec flash-next/05's default reuse load: 8 host retained slots in hq-e8-2b,
 /// 130,014,464 bytes each (the spec's figure), about 1 GiB on the host plan's
 /// retained-slots line -- and the pool keeps a page per slot beside every
