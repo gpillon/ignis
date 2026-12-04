@@ -702,6 +702,8 @@ impl ExpertIndex {
 /// handles the forward and residency look objects up by.
 #[derive(Debug, Clone)]
 pub struct FlashNextPlan {
+    /// The `model_id` the artifact was bound as.
+    pub model_id: String,
     pub plan: MaterializationPlan,
     pub experts: ExpertIndex,
     /// Every non-expert tensor and frontend resource, by name.
@@ -785,6 +787,7 @@ pub fn bind_as(reader: &Reader, model_id: &str, geometry: &FlashNextGeometry) ->
 
     let plan = binder.finish()?;
     Ok(FlashNextPlan {
+        model_id: model_id.to_owned(),
         plan,
         experts: ExpertIndex {
             experts_per_layer: geometry.experts as usize,

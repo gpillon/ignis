@@ -313,9 +313,6 @@ pub fn prepare_model(config: &crate::config::Config, artifact: &std::path::Path)
     // before its checksum is read. An artifact whose header cannot be read
     // is checked as the 27B, and refused below for what it is.
     let named = crate::loader::artifact_family(artifact).ok().flatten();
-    if let Some(family) = named.filter(|family| !family.is_served()) {
-        return Err(LoadError::LoadFailed(format!("{} is not served yet: this build has no program to run it", family.name())));
-    }
     // The leaf reads the variable as it does (`kernel/src/flash_next/program.cu`).
     let staged = std::env::var("IGNIS_FN_MOE_STAGED").is_ok_and(|value| value.starts_with('1'));
     let nvfp4_body = || crate::loader::has_nvfp4_body(artifact).unwrap_or(false);
@@ -686,9 +683,10 @@ fn cuda_scheduler_for(
     let mut body = None;
     // GitHub #711: the 27B's shape policy as its config gives it, and where from.
     let given = ShapePolicyGiven::of(config);
-    // GitHub #302: a Flash-Next artifact runs its own program and leaf.
+    // GitHub #302: a Flash-Next artifact runs its own program and leaf, and so
+    // does a Qwen4-35B-A3B one (GitHub #804).
     let loaded = match family {
-        ModelFamily::FlashNext => crate::runtime::flash_next_load(
+        ModelFamily::FlashNext | ModelFamily::Qwen4_35bA3b => crate::runtime::flash_next_load(
             artifact,
             model.into(),
             eos,
@@ -719,8 +717,7 @@ fn cuda_scheduler_for(
         }
         // The image model has no token scheduler: `load_image_model` loads
         // it, never this; nor has the diarizer, which no artifact carries.
-        // Nor does Qwen4-35B-A3B yet, which `prepare_model` refused.
-        ModelFamily::QwenImage21 | ModelFamily::Nemotron3Diarization | ModelFamily::Qwen4_35bA3b => {
+        ModelFamily::QwenImage21 | ModelFamily::Nemotron3Diarization => {
             Err(LoadError::LoadFailed(format!("{} has no token scheduler", family.name())))
         }
     };
@@ -1193,20 +1190,49 @@ mod tests {
         assert_eq!(message(&resolved(&[]), FlashNextLoadError::from("no MTP head")), "no MTP head");
     }
 
-    /// GitHub #800: Qwen4-35B-A3B's artifact is a family of its own, which no
-    /// leaf runs yet: refused by its name, never loaded as Flash-Next's.
+    /// GitHub #804: a local Qwen4-35B-A3B artifact is prepared as its own
+    /// model, under its own id, from its header: the reduced model the
+    /// converter wrote, with the published frontend. One named Flash-Next's
+    /// is refused, as any other model's id is.
     #[test]
-    fn a_qwen4_artifact_is_refused_by_name_until_it_is_served() {
-        use ignis_artifact::packer::{pack, qwen4_35b_a3b_identity, PackOptions};
-        let tree = ignis_artifact::flash_next::fixture::WorkTree::new("load-qwen4").expect("a work tree");
-        tree.write_all().expect("its units");
-        pack(&PackOptions { identity: qwen4_35b_a3b_identity(), ..tree.pack_options() }, &mut |_| {}).expect("it packs");
-        let args: Vec<String> = ["--profile", "none"].map(String::from).to_vec();
-        let crate::config::ConfigOutcome::Config(config) = crate::config::resolve(&args, |_| None).expect("the options resolve") else {
-            panic!("a config")
+    fn a_qwen4_artifact_is_prepared_as_its_own_model() {
+        let artifact = qwen4_artifact("prepare");
+        let prepare = |args: &[&str]| {
+            let args: Vec<String> = ["--profile", "none"].iter().chain(args).map(|arg| arg.to_string()).collect();
+            let crate::config::ConfigOutcome::Config(config) = crate::config::resolve(&args, |_| None).expect("the options resolve") else {
+                panic!("a config")
+            };
+            prepare_model(&config, &artifact.0)
         };
-        let refusal = prepare_model(&config, &tree.artifact_path()).err().expect("refused");
-        assert!(refusal.to_string().contains("Qwen4-35B-A3B is not served yet"), "{refusal}");
+        let prepared = prepare(&[]).unwrap_or_else(|refused| panic!("{refused}"));
+        assert_eq!((prepared.family, prepared.model.as_str()), (ModelFamily::Qwen4_35bA3b, "qwen4-35b-a3b"));
+        let refusal = prepare(&["--model-id", "qwen3.8-flash-next"]).err().expect("another model's id").to_string();
+        assert!(refusal.contains("Qwen4-35B-A3B") && refusal.contains("qwen3.8-flash-next"), "{refusal}");
+    }
+
+    /// The reduced Qwen4-35B-A3B the converter wrote (GitHub #800), packed in
+    /// `name`'s scratch directory, which goes with it.
+    struct Qwen4Artifact(std::path::PathBuf);
+
+    impl Drop for Qwen4Artifact {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.0.parent().expect("its directory"));
+        }
+    }
+
+    fn qwen4_artifact(name: &str) -> Qwen4Artifact {
+        use ignis_artifact::packer::{pack, PackOptions};
+        let work = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../artifact/tests/fixtures/qwen4_35b_a3b_work");
+        let dir = std::env::temp_dir().join(format!("ignis-load-qwen4-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let artifact = Qwen4Artifact(dir.join("reduced-v2.ninfer"));
+        let config = serde_json::from_slice(&std::fs::read(work.join("frontend/config.json")).expect("its config")).expect("json");
+        let geometry = ignis_artifact::flash_next::FlashNextGeometry::from_config(&config, 512).expect("its geometry");
+        let options = PackOptions::qwen4_35b_a3b(work, artifact.0.clone(), geometry);
+        let options = PackOptions { keep_work: true, accept_status: vec!["fixture".into()], header_bytes: 1 << 20, ..options };
+        pack(&options, &mut |_| {}).expect("it packs");
+        artifact
     }
 
     /// GitHub #557 (ADR 0087): a Flash-Next start with vision on is refused

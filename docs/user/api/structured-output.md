@@ -639,7 +639,7 @@ anything is generated. A schema the grammar refuses carries the refusal's own
 | a malformed schema (an `enum` that is not an array, an unknown `type`, a `minItems` above `maxItems`, a `$ref` that names nothing), `strict` or not | a code of its own, naming the keyword |
 | `json_schema` without its `json_schema` object or its `schema`, a `strict` that is not a boolean, a `name` or `description` that is not a string | `invalid_request_error` |
 | any other `type`, or no object | `unsupported_value`. `{"type": "text"}`, `null` and absent are a free answer. |
-| structured output to Qwen3.8-Flash-Next | `model_unsupported`, naming the model: Flash-Next does not serve structured output yet (GitHub #581). |
+| structured output to Qwen3.8-Flash-Next | `model_unsupported`, naming the model: Flash-Next does not serve structured output yet (GitHub #581). Qwen4-35B-A3B (from 0.11.3) answers the same. |
 | `tools` the turn may call (`tool_choice: "auto"`), on a tokenizer whose `<tool_call>` is not one token | `unsupported_value`: the grammar could not tell the call's opener from the answer. Send `tool_choice: "none"`. |
 | structured output with thinking on, on a tokenizer whose `</think>` is not one token | `unsupported_value`; send `enable_thinking: false`. |
 

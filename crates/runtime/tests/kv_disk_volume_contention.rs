@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use ignis_artifact::flash_next::{self, FlashNextGeometry};
 use ignis_artifact::packer::ARTIFACT_FILE_NAME;
 use ignis_artifact::{AlignedBuffer, DirectWriter, Reader};
-use ignis_core::compute::ModelConfig;
+use ignis_core::compute::{ModelConfig, ModelFamily};
 use ignis_core::ngram_table::{GatherGate, NgramTable, NgramTableOptions};
 use ignis_runtime::kv_disk::{Bytes, IoThreads, Job, Ticket, WINDOW_BYTES};
 
@@ -154,7 +154,7 @@ fn kv_disk_writes_beside_uncovered_ngram_gathers_on_one_volume() {
     let reader = Reader::open(&path).expect("open the artifact");
     let geometry = FlashNextGeometry::qwen38_flash_next();
     let plan = flash_next::bind(&reader, &geometry).expect("bind the artifact");
-    let ngram = ModelConfig::flash_next_from(&geometry).ngram.expect("an n-gram embedding");
+    let ngram = ModelConfig::flash_next_from(ModelFamily::FlashNext, &geometry).ngram.expect("an n-gram embedding");
     let options = NgramTableOptions { hot_bytes: 0, ..NgramTableOptions::default() };
     let table = NgramTable::from_artifact(&path, &reader, &plan, ngram, options).expect("the n-gram table");
     drop(reader);

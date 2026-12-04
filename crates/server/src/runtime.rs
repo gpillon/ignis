@@ -818,12 +818,13 @@ pub struct FlashNextHostDetails {
 /// pool's among them (GitHub #557) -- what was available and what the plan
 /// leaves.
 pub fn log_flash_next_host_plan(
-    request: &ignis_core::residency::HostPlanRequest, host: &ignis_core::residency::HostPlan,
+    family: ignis_core::compute::ModelFamily, request: &ignis_core::residency::HostPlanRequest, host: &ignis_core::residency::HostPlan,
     details: FlashNextHostDetails,
 ) {
     // hotpath-lint-allow: one line per model load.
     tracing::info!(
         name: "ignis.runtime.flash_next_host_plan",
+        model = family.model_id(),
         available_bytes = request.available_physical_bytes,
         planned_bytes = host.total_bytes,
         left_bytes = host.left_bytes,
@@ -842,7 +843,8 @@ pub fn log_flash_next_host_plan(
         load_staging_bytes = request.load_staging_bytes,
         staging_bytes = request.staging_bytes,
         kv_disk_staging_bytes = request.staging_bytes,
-        "flash-next host plan"
+        "{} host plan",
+        program_model(family)
     );
 }
 
@@ -1055,8 +1057,17 @@ pub fn log_vram_warnings(plan: &ignis_core::VramPlan) {
     }
 }
 
-/// The startup report of a Flash-Next load's VRAM plan: one
-/// `ignis.runtime.flash_next_plan` event with the budget, the lines the load
+/// How the plan events' text names the model a Flash-Next program load runs.
+fn program_model(family: ignis_core::compute::ModelFamily) -> &'static str {
+    match family {
+        ignis_core::compute::ModelFamily::FlashNext => "flash-next",
+        _ => family.model_id(),
+    }
+}
+
+/// The startup report of a Flash-Next load's VRAM plan, or Qwen4-35B-A3B's,
+/// which the same program runs: one
+/// `ignis.runtime.flash_next_plan` event with the model, the budget, the lines the load
 /// reports, the KV pool policy's branch with the pool's pages, tokens and
 /// bytes (ADR 0045), residency's fixed lines and, of them, the prefill staging
 /// ring (0 on the resident branch, whose residency never stages: GitHub #329),
@@ -1069,13 +1080,14 @@ pub fn log_vram_warnings(plan: &ignis_core::VramPlan) {
 /// the item bound the prefill scratch and the staging ring hold (GitHub
 /// #558), which the processor serves.
 pub fn log_flash_next_plan(
-    plan: &ignis_core::VramPlan, expected_hit_rate: f64, lanes: u32, speculation: &str, start: ignis_runtime::PlanStart,
+    family: ignis_core::compute::ModelFamily, plan: &ignis_core::VramPlan, expected_hit_rate: f64, lanes: u32, speculation: &str, start: ignis_runtime::PlanStart,
     vision: Option<ignis_core::Vision>,
 ) {
     let lines = plan.lines;
     // hotpath-lint-allow: one line per model load.
     tracing::info!(
         name: "ignis.runtime.flash_next_plan",
+        model = family.model_id(),
         budget_bytes = plan.budget_bytes,
         weights_bytes = lines.weights,
         cuda_context_bytes = lines.cuda_context,
@@ -1100,7 +1112,8 @@ pub fn log_flash_next_plan(
         vision_residency = vision.map(|vision| vision.residency().as_str()),
         vision_item_max_tokens = vision.map_or(0, |vision| vision.item_max_tokens()),
         media_embedding_bytes = lines.media_embedding,
-        "flash-next vram plan"
+        "{} vram plan",
+        program_model(family)
     );
 }
 
@@ -1745,22 +1758,25 @@ pub(crate) fn flash_next_load(
     use ignis_core::seq::SeqPool;
     use ignis_runtime::{FlashNextLeaf, KV_PAGE_TOKENS};
 
-    let shape = shape.for_family(ignis_core::compute::ModelFamily::FlashNext);
-    let lanes = shape.decode_lanes_for(ignis_core::compute::ModelFamily::FlashNext);
+    // GitHub #804: the model is the artifact's, of those this program runs.
+    let reader = Reader::open(artifact_path).map_err(|e| format!("open artifact: {e}"))?;
+    let family = ignis_core::compute::ModelFamily::of_flash_next_program(&reader.identity().model_id)?;
+    let shape = shape.for_family(family);
+    let lanes = shape.decode_lanes_for(family);
     // As the 27B's load reads it (GitHub #210, #324), but for the 27B's
     // per-process state: no line here charges it, so a 27B's, if one ran,
     // stays outside this budget. GitHub #604: the weights make the device the
     // leaf loads on, after the plan, so the context the plan charges is made
     // and measured here, first; this device only does that.
-    let (start, context_device) = ignis_runtime::plan_start(ignis_core::compute::ModelFamily::FlashNext)?;
+    let (start, context_device) = ignis_runtime::plan_start(family)?;
     drop(context_device);
     let free_at_start_bytes = start.free_at_start_bytes;
 
     // The plan, before anything but the context is on the device.
-    let reader = Reader::open(artifact_path).map_err(|e| format!("open artifact: {e}"))?;
     let geometry = FlashNextGeometry::of(&reader).map_err(|e| e.to_string())?;
-    let config = ModelConfig::flash_next_to_load(&geometry)?;
-    let plan = flash_next::bind(&reader, &geometry).map_err(|e| format!("bind the Flash-Next artifact: {e:?}"))?;
+    let config = ModelConfig::flash_next_to_load(family, &geometry)?;
+    let plan = flash_next::bind_as(&reader, family.model_id(), &geometry)
+        .map_err(|e| format!("bind the {} artifact: {e:?}", family.name()))?;
     // Spec flash-next/07: the MTP head, its companion pinned to this container and bound for the
     // plan (its weights are a line of their own, taken from the expert cache).
     let companion = artifact_path.parent().map(ignis_core::flash_next_mtp::companion_path);
@@ -1903,7 +1919,7 @@ pub(crate) fn flash_next_load(
         |s| format!("mtp draft tokens {} rows {} (k at 1/2/3 lanes: {}/{}/{})", s.draft_tokens(), s.row_budget(),
                     s.window(1), s.window(2), s.window(3)),
     );
-    log_flash_next_plan(&vram, plan_split.expected_hit_rate, lanes, &speculation_text, start, shape.vision);
+    log_flash_next_plan(family, &vram, plan_split.expected_hit_rate, lanes, &speculation_text, start, shape.vision);
     options.kv_pool_pages = Some(vram.kv_page_count);
     options.expert_cache_bytes = vram.expert_cache_bytes;
     // GitHub #329 item 12: the load's pools and pinned hot set, from the call
@@ -1948,7 +1964,7 @@ pub(crate) fn flash_next_load(
     )?;
     // Spec vram-budget/03: KV-disk's two pinned windows are the plan's
     // staging line when the tier is named.
-    let kv_disk_bytes = shape.kv_disk_bytes_for(ignis_core::compute::ModelFamily::FlashNext);
+    let kv_disk_bytes = shape.kv_disk_bytes_for(family);
     let kv_disk_staging_bytes = if kv_disk_bytes > 0 { ignis_runtime::kv_disk::STAGING_BYTES } else { 0 };
     // A load whose cache holds every expert pins no expert pool: its records
     // go from the file to their slots through a few layer buffers, the
@@ -1974,7 +1990,7 @@ pub(crate) fn flash_next_load(
     });
     let mut host_request = available_physical_bytes().map(|available| HostPlanRequest {
         available_physical_bytes: available,
-        scope: crate::config::field::scope(ignis_core::compute::ModelFamily::FlashNext),
+        scope: crate::config::field::scope(family),
         token_embedding_bytes: 0,
         vision_tower_bytes,
         vision_pool_bytes,
@@ -2010,6 +2026,7 @@ pub(crate) fn flash_next_load(
             FlashNextLoadError::HostPlan(refusal)
         })?;
         log_flash_next_host_plan(
+            family,
             request,
             &host,
             FlashNextHostDetails {
@@ -2052,10 +2069,10 @@ pub(crate) fn flash_next_load(
         bytes: kv_disk_bytes,
         rope_scaling,
         gate,
-        restore_floor_tokens: ignis_runtime::kv_disk::restore_floor_tokens(ignis_core::compute::ModelFamily::FlashNext),
+        restore_floor_tokens: ignis_runtime::kv_disk::restore_floor_tokens(family),
         pace: shape
             .transfer_pace
-            .unwrap_or_else(|| ignis_runtime::TransferPace::for_family(ignis_core::compute::ModelFamily::FlashNext)),
+            .unwrap_or_else(|| ignis_runtime::TransferPace::for_family(family)),
     };
     let (sched, kv_disk_bytes) = scheduler_with_kv_disk(
         SchedulerConfig {
@@ -3365,7 +3382,7 @@ mod tests {
             lane_state: 400 << 20,
             ..Default::default()
         };
-        let plan_at = |free_at_start_bytes: u64| {
+        let plan_of = |expert_pool_bytes: u64, free_at_start_bytes: u64| {
             ignis_core::plan_vram(&ignis_core::VramRequest {
                 mode: ignis_core::VramMode::Derived { headroom_bytes: 4 << 30 },
                 free_at_start_bytes,
@@ -3376,7 +3393,7 @@ mod tests {
                 holder_pages: 0,
                 kv_pool: None,
                 residency: ignis_core::Residency::Experts(ignis_core::ExpertResidency {
-                    expert_pool_bytes: 37 << 30,
+                    expert_pool_bytes,
                     staging_ring_bytes: 1_497 << 20,
                     table_bytes: 3 << 20,
                     decode_lanes: 3,
@@ -3387,6 +3404,7 @@ mod tests {
             })
             .expect("fits")
         };
+        let plan_at = |free_at_start_bytes: u64| plan_of(37 << 30, free_at_start_bytes);
         // GitHub #604: Flash-Next after a 27B where the driver reports the
         // process: its figure, capped at the context Flash-Next charges again.
         let start = ignis_runtime::PlanStart {
@@ -3394,11 +3412,12 @@ mod tests {
             held: ignis_runtime::ProcessHeld { bytes: CONTEXT, source: ignis_runtime::HeldSource::PerProcess },
             context: ignis_runtime::ContextCharge { bytes: CONTEXT, source: ignis_runtime::ContextSource::Measured },
         };
-        let event_of = |plan: &ignis_core::VramPlan| {
+        use ignis_core::compute::ModelFamily;
+        let event_of = |family: ModelFamily, plan: &ignis_core::VramPlan| {
             use tracing_subscriber::layer::SubscriberExt;
             let sink = std::sync::Arc::new(ignis_logging::MemorySink::new());
             let subscriber = tracing_subscriber::registry().with(ignis_logging::JsonLayer::new(sink.clone()));
-            tracing::subscriber::with_default(subscriber, || log_flash_next_plan(plan, 0.5, 3, "off", start, None));
+            tracing::subscriber::with_default(subscriber, || log_flash_next_plan(family, plan, 0.5, 3, "off", start, None));
             let records: Vec<serde_json::Value> =
                 sink.lines().iter().map(|line| serde_json::from_str(line).expect("json")).collect();
             assert_eq!(records.len(), 1, "{records:?}");
@@ -3409,7 +3428,8 @@ mod tests {
             }
         };
         let plan = plan_at(31 << 30);
-        let field = event_of(&plan);
+        let field = event_of(ModelFamily::FlashNext, &plan);
+        assert_eq!((field("model"), field("body")), ("qwen3.8-flash-next".into(), "flash-next vram plan".into()));
         assert_eq!(field("kv_pool_policy"), "offloaded");
         assert_eq!(field("kv_pool_pages"), 8_192);
         assert_eq!(field("kv_pool_tokens"), 524_288);
@@ -3430,12 +3450,19 @@ mod tests {
         // stages nothing, so the event shows no ring and the pool has its
         // bytes: the budget less the lines, the tables and the experts.
         let plan = plan_at(96 << 30);
-        let field = event_of(&plan);
+        let field = event_of(ModelFamily::FlashNext, &plan);
         assert_eq!(field("kv_pool_policy"), "resident");
         assert_eq!(field("prefill_staging_bytes"), 0);
         assert_eq!(field("residency_fixed_bytes"), 3u64 << 20);
         let rest = (92u64 << 30) - lines.total() - (3 << 20) - (37 << 30);
         assert_eq!(field("kv_pool_pages"), (rest - 4_096) / PAGE);
+
+        // GitHub #804: Qwen4-35B-A3B's start says so too, by its own name:
+        // its 11 GiB of experts are resident where Flash-Next's stream.
+        let field = event_of(ModelFamily::Qwen4_35bA3b, &plan_of(11 << 30, 31 << 30));
+        assert_eq!((field("model"), field("body")), ("qwen4-35b-a3b".into(), "qwen4-35b-a3b vram plan".into()));
+        assert_eq!((field("kv_pool_policy"), field("expert_cache_bytes")), ("resident".into(), (11u64 << 30).into()));
+        assert_eq!(field("prefill_staging_bytes"), 0);
     }
 
     /// GitHub #557, #558 (ADR 0087): on the RTX 5090 profile's settings a
@@ -3578,7 +3605,7 @@ mod tests {
             retained_host_slots: 8,
             vision: Some(ignis_core::VisionResidency::Host),
         };
-        let event = capture(&|| log_flash_next_host_plan(&fits, &host, details()));
+        let event = capture(&|| log_flash_next_host_plan(ignis_core::compute::ModelFamily::FlashNext, &fits, &host, details()));
         assert_eq!(event["event_name"], "ignis.runtime.flash_next_host_plan");
         let attributes = &event["attributes"];
         assert_eq!((attributes["vision_tower_bytes"].as_u64(), attributes["vision_pool_bytes"].as_u64()), (Some(TOWER), Some(POOL)));

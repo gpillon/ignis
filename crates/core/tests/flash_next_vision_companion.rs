@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use ignis_artifact::flash_next::FlashNextGeometry;
 use ignis_artifact::packer::ARTIFACT_FILE_NAME;
 use ignis_artifact::{Reader, VisionResidency};
-use ignis_core::compute::ModelConfig;
+use ignis_core::compute::{ModelConfig, ModelFamily};
 use ignis_core::flash_next_vision::{companion_path, Companion};
 
 const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
@@ -45,7 +45,7 @@ fn the_shipped_companion_binds_under_either_residency() {
     let Some(dir) = model_dir() else { return };
     let main_path = dir.join(ARTIFACT_FILE_NAME);
     let main = Reader::open(&main_path).expect("open the main container");
-    let hidden = ModelConfig::flash_next_from(&FlashNextGeometry::qwen38_flash_next()).hidden;
+    let hidden = ModelConfig::flash_next_from(ModelFamily::FlashNext, &FlashNextGeometry::qwen38_flash_next()).hidden;
     let companion = Companion::open(&main_path, &main, hidden).unwrap_or_else(|refused| panic!("{refused}"));
     assert_eq!(companion.width().hidden(), 2560);
 

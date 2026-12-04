@@ -544,17 +544,23 @@ impl Server {
     }
 
     /// The content-part check every endpoint runs before admission (GitHub
-    /// #175, #179): an image is refused on a load without vision, and on a
-    /// model with no vision tower ([`ignis_core::compute::ModelFamily::takes_images`]) the
-    /// refusal names the model. Both text models have one since GitHub #557.
+    /// #175, #179): an image is refused on a load without vision, a video on
+    /// every one, and on a model with no vision tower
+    /// ([`ignis_core::compute::ModelFamily::takes_images`]: Qwen4-35B-A3B has
+    /// none) the refusal names the model.
     pub fn check_content_parts(
         &self,
         messages: &[template::ChatMessage],
     ) -> Result<(), template::ContentRejection> {
         let model = self.active();
         template::check_content_parts(messages, model.media.is_some()).map_err(|mut rejection| {
-            if rejection.code == "vision_disabled" && !model.family.takes_images() {
-                rejection.message = format!("{}: {} takes no images", rejection.message, model.family.name());
+            let media = match rejection.code {
+                "vision_disabled" => "images",
+                "video_unsupported" => "videos",
+                _ => return rejection,
+            };
+            if !model.family.takes_images() {
+                rejection.message = format!("{}: {} takes no {media}", rejection.message, model.family.name());
             }
             rejection
         })

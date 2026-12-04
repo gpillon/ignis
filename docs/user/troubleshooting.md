@@ -759,8 +759,9 @@ OpenAI's strict subset (`unsupported_keyword`), an object that is not closed
 (`additional_properties_not_false`) or a property `required` does not list
 (`not_all_required`); `strict` or not, a schema past one of OpenAI's limits
 (`too_many_properties`, ...). Fix the schema, or send it without `strict` to
-have the keyword served inert. Flash-Next answers `model_unsupported` naming
-itself: send it to the 27B, or `{"type": "text"}`. A tokenizer whose
+have the keyword served inert. Flash-Next and Qwen4-35B-A3B answer
+`model_unsupported` naming themselves: send it to the 27B, or
+`{"type": "text"}`. A tokenizer whose
 `<tool_call>` is not one token refuses `tools` a turn may call beside
 structured output; send `tool_choice: "none"`
 ([Structured output](api/structured-output.md#what-is-refused)).

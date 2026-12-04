@@ -53,7 +53,7 @@ pub enum ModelFamily {
     /// the `diarizer` group's; no [`ModelConfig`] describes it.
     Nemotron3Diarization,
     /// Qwen4-35B-A3B (GitHub #800): Flash-Next's architecture at smaller
-    /// dimensions, from an artifact of its own ([`Self::is_served`]).
+    /// dimensions, from an artifact of its own ([`Self::runs_flash_next`]).
     Qwen4_35bA3b,
 }
 
@@ -635,11 +635,12 @@ impl ModelConfig {
         }
     }
 
-    /// The topology of a Flash-Next model of geometry `g`, the model's own
+    /// The topology of `family`, a model Flash-Next's program runs
+    /// ([`ModelFamily::runs_flash_next`]), of geometry `g`, the model's own
     /// numbers throughout (a load's are `FlashNextGeometry::of` its
     /// container's). A reduced fixture geometry gives a reduced topology of
     /// the same program.
-    pub fn flash_next_from(g: &ignis_artifact::flash_next::FlashNextGeometry) -> Self {
+    pub fn flash_next_from(family: ModelFamily, g: &ignis_artifact::flash_next::FlashNextGeometry) -> Self {
         let layer_kinds: Vec<LayerKind> = (0..g.layers)
             .map(|i| if g.is_attention_layer(i) { LayerKind::Gqa } else { LayerKind::Gdn })
             .collect();
@@ -647,7 +648,7 @@ impl ModelConfig {
         let key_width = g.gdn_key_heads * g.gdn_head_dim;
         let value_width = g.gdn_value_heads * g.gdn_head_dim;
         Self {
-            family: ModelFamily::FlashNext,
+            family,
             num_layers: g.layers,
             layer_kinds,
             hidden: g.hidden,
@@ -708,7 +709,10 @@ impl ModelConfig {
     /// `auto` rope scaling was decided against
     /// ([`ModelFamily::trained_positions`]). The attention and GDN layouts
     /// are the leaf's to refuse (`program.cu`'s `geometry_refusal`).
-    pub fn flash_next_to_load(g: &ignis_artifact::flash_next::FlashNextGeometry) -> Result<Self, String> {
+    pub fn flash_next_to_load(
+        family: ModelFamily,
+        g: &ignis_artifact::flash_next::FlashNextGeometry,
+    ) -> Result<Self, String> {
         let model = ExpertSizes {
             hidden: g.hidden,
             experts: g.experts,
@@ -730,15 +734,15 @@ impl ModelConfig {
         if !refused.is_empty() {
             return Err(format!("the model cannot run on this build: {}", refused.join("; ")));
         }
-        let trained = ModelFamily::FlashNext.trained_positions();
+        let trained = family.trained_positions();
         if g.trained_positions != trained {
             return Err(format!(
                 "the model's max_position_embeddings is {}, and this server decides the rope scaling for the {trained} of {}",
                 g.trained_positions,
-                ModelFamily::FlashNext.name()
+                family.name()
             ));
         }
-        Ok(Self::flash_next_from(g))
+        Ok(Self::flash_next_from(family, g))
     }
 }
 
@@ -906,11 +910,20 @@ impl ModelFamily {
         ModelFamily::Qwen4_35bA3b,
     ];
 
-    /// Whether the server runs the family. Qwen4-35B-A3B's artifact packs and
-    /// binds, and no leaf runs it yet (GitHub #804): its settings below are
-    /// those of a model that does not run, and a load refuses it by name.
-    pub const fn is_served(self) -> bool {
-        !matches!(self, ModelFamily::Qwen4_35bA3b)
+    /// Whether the family runs Flash-Next's program: Flash-Next, and
+    /// Qwen4-35B-A3B, the same blocks at dimensions of its own (GitHub #804).
+    /// What follows the model rather than its program -- its settings, its
+    /// trained positions, its name -- is the family's, never asked of this.
+    pub const fn runs_flash_next(self) -> bool {
+        matches!(self, ModelFamily::FlashNext | ModelFamily::Qwen4_35bA3b)
+    }
+
+    /// The family an artifact's identity `model_id` names, of those
+    /// Flash-Next's program runs; any other is refused, naming it.
+    pub fn of_flash_next_program(model_id: &str) -> Result<Self, String> {
+        Self::of_model_id(model_id)
+            .filter(|family| family.runs_flash_next())
+            .ok_or_else(|| format!("the artifact's model_id is {model_id}, which Flash-Next's program does not run"))
     }
 
     /// The models with a vision tower to take image parts with, the one list
@@ -944,13 +957,14 @@ impl ModelFamily {
     /// The decode lanes a load of this family runs when none is named
     /// (`--spec-decode-lanes`, GitHub #336): the 27B's 8, every lane the
     /// leaf's round serves ([`crate::N_DECODE_LANES`]); Flash-Next's 3, where
-    /// its expert-streamed decode peaks on the 5090 (GitHub #306). None on
+    /// its expert-streamed decode peaks on the 5090 (GitHub #306), and
+    /// Qwen4-35B-A3B's too until its own are measured (GitHub #807). None on
     /// the image model, which decodes no tokens.
     pub const fn default_decode_lanes(self) -> u32 {
         match self {
             ModelFamily::Qwen38_27b => crate::N_DECODE_LANES as u32,
-            ModelFamily::FlashNext => 3,
-            ModelFamily::QwenImage21 | ModelFamily::Nemotron3Diarization | ModelFamily::Qwen4_35bA3b => 0,
+            ModelFamily::FlashNext | ModelFamily::Qwen4_35bA3b => 3,
+            ModelFamily::QwenImage21 | ModelFamily::Nemotron3Diarization => 0,
         }
     }
 
@@ -1070,18 +1084,18 @@ impl ModelFamily {
         }
     }
 
-    /// `enum ignis_model_family`. The text leaf's enum has no image entry:
+    /// `enum ignis_model_family`: the program the leaf runs the model with
+    /// (ADR 0043), so Qwen4-35B-A3B's is Flash-Next's, its dimensions the
+    /// topology's. The text leaf's enum has no image entry:
     /// the image model never builds a [`ModelConfig`] (its leaf is spec
     /// image-model/04's), so 2 is reserved for it here, and 3 for the
-    /// diarizer, which runs on the CPU and never reaches a leaf. 4 is
-    /// Qwen4-35B-A3B's, whose program is GitHub #804's.
+    /// diarizer, which runs on the CPU and never reaches a leaf.
     pub fn abi_code(self) -> i32 {
         match self {
             ModelFamily::Qwen38_27b => 0,
-            ModelFamily::FlashNext => 1,
+            ModelFamily::FlashNext | ModelFamily::Qwen4_35bA3b => 1,
             ModelFamily::QwenImage21 => 2,
             ModelFamily::Nemotron3Diarization => 3,
-            ModelFamily::Qwen4_35bA3b => 4,
         }
     }
 }
@@ -1522,7 +1536,7 @@ mod tests {
     #[test]
     fn the_artifacts_flash_next_geometry_is_this_topology() {
         use ignis_artifact::flash_next::FlashNextGeometry;
-        let from_artifact = ModelConfig::flash_next_from(&FlashNextGeometry::qwen38_flash_next());
+        let from_artifact = ModelConfig::flash_next_from(ModelFamily::FlashNext, &FlashNextGeometry::qwen38_flash_next());
         let stated = ModelConfig::qwen38_flash_next();
         assert_eq!(format!("{from_artifact:?}"), format!("{stated:?}"));
     }
@@ -1530,7 +1544,7 @@ mod tests {
     /// A published sibling of Flash-Next, its dimensions its own wherever the
     /// two models' differ.
     fn qwen4() -> ModelConfig {
-        ModelConfig::flash_next_from(&qwen4_geometry())
+        ModelConfig::flash_next_from(ModelFamily::Qwen4_35bA3b, &qwen4_geometry())
     }
 
     fn qwen4_geometry() -> ignis_artifact::flash_next::FlashNextGeometry {
@@ -1563,7 +1577,7 @@ mod tests {
     fn a_model_this_build_cannot_run_is_refused_naming_the_dimension() {
         use ignis_artifact::flash_next::FlashNextGeometry;
         let flash = FlashNextGeometry::qwen38_flash_next();
-        assert!(ModelConfig::flash_next_to_load(&flash).is_ok());
+        assert!(ModelConfig::flash_next_to_load(ModelFamily::FlashNext, &flash).is_ok());
         let cases: [(&str, u64, u64, fn(&mut FlashNextGeometry)); 6] = [
             ("num_experts", 256, 512, |g| g.experts = 256),
             ("num_experts_per_tok", 8, 10, |g| g.experts_per_token = 8),
@@ -1575,7 +1589,7 @@ mod tests {
         for (name, has, runs, change) in cases {
             let mut other = flash.clone();
             change(&mut other);
-            let refusal = ModelConfig::flash_next_to_load(&other).unwrap_err();
+            let refusal = ModelConfig::flash_next_to_load(ModelFamily::FlashNext, &other).unwrap_err();
             assert!(refusal.contains(&format!("{name} is {has}")) && refusal.contains(&runs.to_string()), "{refusal}");
         }
     }
@@ -1592,17 +1606,39 @@ mod tests {
         }
     }
 
-    /// GitHub #798: the expert kernels run Qwen4-35B-A3B's sizes, so its load
-    /// is refused by none of them, and by the nearest set's name for one it
-    /// does not have.
+    /// GitHub #798, #804: Qwen4-35B-A3B loads at its own sizes and trained
+    /// positions, as Flash-Next's program; one it does not have is refused by
+    /// the nearest set's name, and so is its geometry under Flash-Next's name,
+    /// whose options decide the rope scaling for other positions.
     #[test]
-    fn the_second_models_expert_sizes_are_ones_this_build_runs() {
-        let refusal = ModelConfig::flash_next_to_load(&qwen4_geometry()).unwrap_err();
-        assert!(refusal.contains("max_position_embeddings") && !refusal.contains("expert kernels"), "{refusal}");
+    fn qwen4_35b_a3b_loads_at_its_own_dimensions() {
+        let (qwen4, flash_next) = (ModelFamily::Qwen4_35bA3b, ModelFamily::FlashNext);
+        let cfg = ModelConfig::flash_next_to_load(qwen4, &qwen4_geometry()).expect("its own dimensions");
+        assert_eq!((cfg.family, cfg.trained_positions), (qwen4, 1_048_576));
+        assert_eq!(cfg.topology_abi().raw().family, ModelConfig::qwen38_flash_next().topology_abi().raw().family);
+
+        let refusal = ModelConfig::flash_next_to_load(flash_next, &qwen4_geometry()).unwrap_err();
+        assert!(refusal.contains("max_position_embeddings is 1048576") && refusal.contains("Qwen3.8-Flash-Next"), "{refusal}");
+        let mut short = qwen4_geometry();
+        short.trained_positions = 262_144;
+        let refusal = ModelConfig::flash_next_to_load(qwen4, &short).unwrap_err();
+        assert!(refusal.contains("the 1048576 of Qwen4-35B-A3B"), "{refusal}");
         let mut top6 = qwen4_geometry();
         top6.experts_per_token = 6;
-        let refusal = ModelConfig::flash_next_to_load(&top6).unwrap_err();
+        let refusal = ModelConfig::flash_next_to_load(qwen4, &top6).unwrap_err();
         assert!(refusal.ends_with("num_experts_per_tok is 6 and this build's expert kernels run 8"), "{refusal}");
+    }
+
+    /// GitHub #804: a load names its model from the artifact, of those
+    /// Flash-Next's program runs.
+    #[test]
+    fn only_the_models_flash_nexts_program_runs_load_as_one() {
+        for family in [ModelFamily::FlashNext, ModelFamily::Qwen4_35bA3b] {
+            assert_eq!(ModelFamily::of_flash_next_program(family.model_id()), Ok(family));
+        }
+        for other in ["qwen3.8-27b", "ignis-image-2.1-turbo", "fixture-model"] {
+            assert!(ModelFamily::of_flash_next_program(other).unwrap_err().contains(other));
+        }
     }
 
     /// The artifact crate's reduced fixture geometry gives a consistent
@@ -1610,7 +1646,7 @@ mod tests {
     #[test]
     fn the_fixture_geometry_gives_a_reduced_flash_next_topology() {
         use ignis_artifact::flash_next::FlashNextGeometry;
-        let cfg = ModelConfig::flash_next_from(&FlashNextGeometry::fixture());
+        let cfg = ModelConfig::flash_next_from(ModelFamily::FlashNext, &FlashNextGeometry::fixture());
         assert_eq!(cfg.family, ModelFamily::FlashNext);
         assert_eq!(cfg.num_layers, 2);
         assert_eq!(cfg.layer_kinds, vec![LayerKind::Gdn, LayerKind::Gqa]);
@@ -1705,6 +1741,7 @@ mod tests {
         // No lanes named is the family's own, for the lanes and the slots alike.
         assert_eq!((ModelFamily::Qwen38_27b.decode_lanes(0), ModelFamily::Qwen38_27b.decode_lanes(2)), (8, 2));
         assert_eq!((ModelFamily::FlashNext.decode_lanes(0), ModelFamily::FlashNext.decode_lanes(5)), (3, 5));
+        assert_eq!(ModelFamily::Qwen4_35bA3b.decode_lanes(0), 3);
         assert_eq!(ModelFamily::Qwen38_27b.default_retained_host_slots(0), 16);
         assert_eq!(ModelFamily::FlashNext.default_retained_host_slots(0), 8);
     }

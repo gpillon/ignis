@@ -55,6 +55,7 @@ or not the part is used.
 |---|---|---|---|
 | Qwen3.8-27B | Dense, 64 layers: 16 full-attention layers and 48 linear-attention (GDN) layers | 18.1 GiB | Entirely in VRAM |
 | Qwen3.8-Flash-Next | 125B mixture of experts, 6B active per token, 48 layers, 512 routed experts per layer, 10 chosen per token | 68.2 GiB with its two companions | Trunk in VRAM; experts in a VRAM cache backed by host RAM |
+| Qwen4-35B-A3B (from 0.11.3) | Mixture of experts, 3B active per token, 40 layers, 256 routed experts per layer, 8 chosen per token | Your own: not in the catalog yet | Trunk and every expert in VRAM on a 32 GB card |
 | Qwen-Image-2.1-Turbo | Image model: a Qwen3-VL text encoder, a 7B diffusion transformer and a VAE | 15.6 GiB | Reached by a switch; never loaded beside a text model |
 
 The family is not the same thing as the model name. Several artifacts can
@@ -130,6 +131,31 @@ Because the two layouts differ so much, a few knobs exist for one family only.
 A field only one family takes is refused at start when set for the other, and
 dropped with a log line when a switch moves to the other family
 ([configuration](../configuration/index.md)).
+
+### Qwen4-35B-A3B
+
+From 0.11.3 ignis serves Qwen4-35B-A3B, as `qwen4-35b-a3b`. It is **not in the
+catalog yet**: nothing downloads it, and you point the server at an artifact on
+your disk, with `--model-artifact` or with a
+[switch](../api/model-switching.md) that names its `artifact`. Its
+architecture is Flash-Next's at smaller sizes, so its experts fit whole in a
+32 GB card's budget: they are then read straight into VRAM, and none has a copy
+in host RAM. The start's plan says how the card's memory is divided
+([the VRAM plan](vram-plan.md)).
+
+It answers text on `/v1/chat/completions` and `/v1/responses`, with
+[its own reasoning efforts](reasoning.md#thinking-and-its-budget). These are
+refused, each with an error that names the model:
+
+| Request | Code |
+|---|---|
+| an image part | `vision_disabled` |
+| a video part | `video_unsupported` |
+| structured output (`response_format`, `text.format`) | `model_unsupported` |
+| `/v1/decide`, `locate` questions included | `model_unsupported` |
+
+Tools, the reuse of an earlier prompt and speculative decoding are not served on
+it yet.
 
 ### The image model
 

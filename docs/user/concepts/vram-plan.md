@@ -32,7 +32,8 @@ a smaller plan on a busier machine.
 
 The plan carves the budget into lines, in a fixed order, and prints them as the
 `ignis.runtime.vram_plan` event (`ignis.runtime.flash_next_plan` for
-Flash-Next). The lines include:
+Flash-Next and Qwen4-35B-A3B, whose `model` field names which). The lines
+include:
 
 - the **weights** (the 27B's vision tower among them only under
   `--vision-residency device`);
@@ -105,6 +106,9 @@ the **prefill staging** ring and the residency tables. From 0.11.3 the ring's
 bytes serve the expert cache too while no prefill runs, and go back before the
 next prefill or image encode: one line, used twice
 ([the staging ring lent](../configuration/vram-and-kv-pool.md#the-staging-ring-lent-to-the-expert-cache)).
+Qwen4-35B-A3B has the same lines (from 0.11.3). A set of experts that fits whole
+is kept whole in VRAM however small it is: the 12 GiB floor holds only for a
+cache that leaves some of them in host RAM.
 The pool policy, resident or offloaded, is chosen by whether every
 weight fits on the device ([the KV cache](kv-cache-and-prompt-reuse.md),
 [VRAM budget and the KV pool](../configuration/vram-and-kv-pool.md)).

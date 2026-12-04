@@ -1421,7 +1421,7 @@ mod tests {
         let artifact = fixture::build("ngram-config").unwrap();
         let reader = Reader::open(&artifact.path).unwrap();
         let bound = flash_next::bind(&reader, &FlashNextGeometry::fixture()).unwrap();
-        let model = crate::compute::ModelConfig::flash_next_from(&FlashNextGeometry::of(&reader).unwrap()).ngram.unwrap();
+        let model = crate::compute::ModelConfig::flash_next_from(crate::compute::ModelFamily::FlashNext, &FlashNextGeometry::of(&reader).unwrap()).ngram.unwrap();
         assert!(NgramTable::from_artifact(&artifact.path, &reader, &bound, model, options(0)).is_ok(), "its own numbers");
         for (name, other) in [
             ("ngram_vocab_size_base", NgramGeometry { vocab_size_base: 400, ..model }),

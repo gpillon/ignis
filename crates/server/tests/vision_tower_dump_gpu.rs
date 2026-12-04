@@ -44,7 +44,7 @@ use ignis_artifact::flash_next::FlashNextGeometry;
 use ignis_artifact::packer::ARTIFACT_FILE_NAME;
 use ignis_artifact::vision::{PreparedMedia, PATCH_FEATURES};
 use ignis_artifact::{bind_model_scope_27b_with, materialize, CudaDevice, FrontendSet, Reader};
-use ignis_core::compute::ModelConfig;
+use ignis_core::compute::{ModelConfig, ModelFamily};
 use ignis_core::flash_next::EngineOptions;
 use ignis_core::gpu_profile;
 use ignis_core::model_load::{load_qwen38_27b_with_options, model_scope};
@@ -292,7 +292,7 @@ fn flash_nexts_companion_encodes_the_set_as_served() {
         }
     }
     let frontend = FrontendSet::from_reader(&Reader::open(&artifact).expect("open the artifact")).expect("frontend");
-    let hidden = ModelConfig::flash_next_from(&FlashNextGeometry::qwen38_flash_next()).hidden as usize;
+    let hidden = ModelConfig::flash_next_from(ModelFamily::FlashNext, &FlashNextGeometry::qwen38_flash_next()).hidden as usize;
     let options = EngineOptions {
         max_context_tokens: MAX_CONTEXT,
         prefill_chunk_tokens: PREFILL_CHUNK,

@@ -458,7 +458,9 @@ export IGNIS_MODEL_ARTIFACT=./models/qwen3_8_27b_nvfp4full-v2.ninfer
 
 A named path is the operator's word: missing, it refuses the start, and it is
 never matched against the catalog. Served with no `--model-id`, it takes its
-family's default id.
+family's default id. It is also the only way to serve
+[Qwen4-35B-A3B](../concepts/models-and-artifacts.md#qwen4-35b-a3b) (from
+0.11.3), which the catalog does not hold yet.
 
 The artifact carries a grafted DFlash2 drafter module, which `--spec-backend dflash2`
 loads for speculative decoding and which costs no VRAM when speculation is off,

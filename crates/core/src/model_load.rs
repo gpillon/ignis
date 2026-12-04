@@ -27,7 +27,7 @@ use ignis_artifact::{
     ModelScope, NumericFormat, ObjectHandle, Reader, StorageLayout,
 };
 
-use crate::compute::ModelConfig;
+use crate::compute::{ModelConfig, ModelFamily};
 use crate::exception_weights::ExceptionWeights;
 use crate::kv_format::KvFormat;
 use crate::prefill_attention::{PrefillAttention, PrefillLinear};
@@ -1388,7 +1388,7 @@ pub fn load_flash_next(
         Ok((view.bytes, view.base as *const c_void))
     };
     let (_names, tensors) = build_flash_next_bound_tensors(fn_plan, geometry, placement)?;
-    let config = ModelConfig::flash_next_to_load(geometry)?;
+    let config = ModelConfig::flash_next_to_load(ModelFamily::of_flash_next_program(&fn_plan.model_id)?, geometry)?;
     let topology = config.topology_abi();
     let mut options = flash_next_options(decode_lanes, residency.as_raw(), speculation, rope_scaling, vision);
     // Spec flash-next/07: the MTP head's tensors beside the trunk's, and its expert slots.
@@ -1535,7 +1535,8 @@ impl FlashNextPlanCall {
         Ok(Self {
             _names: [names, head_names, tower_names],
             tensors,
-            topology: ModelConfig::flash_next_from(geometry).topology_abi(),
+            topology: ModelConfig::flash_next_from(ModelFamily::of_flash_next_program(&fn_plan.model_id)?, geometry)
+                .topology_abi(),
             options: flash_next_options(decode_lanes, std::ptr::null_mut(), speculation, rope_scaling, vision),
             prefill_chunk_tokens,
             max_context_tokens,

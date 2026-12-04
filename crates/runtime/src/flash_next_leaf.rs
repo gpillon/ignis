@@ -33,7 +33,7 @@ use std::time::Instant;
 
 use ignis_artifact::flash_next::{self, FlashNextGeometry, FlashNextPlan};
 use ignis_artifact::{Device, Reader};
-use ignis_core::compute::ModelConfig;
+use ignis_core::compute::{ModelConfig, ModelFamily};
 use ignis_core::flash_next::{build_residency, DeviceWeights, EngineOptions};
 use ignis_core::flash_next_counters::FlashNextCounterSource;
 use ignis_core::model_load::{self, Model as CoreModel};
@@ -182,10 +182,12 @@ impl FlashNextLeaf {
     pub fn open(path: &Path, options: EngineOptions) -> Result<Self, String> {
         let reader = Reader::open(path).map_err(|e| format!("open {}: {e:?}", path.display()))?;
         let geometry = FlashNextGeometry::of(&reader).map_err(|e| e.to_string())?;
-        let config = ModelConfig::flash_next_to_load(&geometry)?;
+        let family = ModelFamily::of_flash_next_program(&reader.identity().model_id)?;
+        let config = ModelConfig::flash_next_to_load(family, &geometry)?;
         let options = options.normalized().for_model(&config);
         let start = Instant::now();
-        let plan = flash_next::bind(&reader, &geometry).map_err(|e| format!("bind the Flash-Next artifact: {e:?}"))?;
+        let plan = flash_next::bind_as(&reader, family.model_id(), &geometry)
+            .map_err(|e| format!("bind the {} artifact: {e:?}", family.name()))?;
         log_load_phase("bind", start.elapsed());
 
         let start = Instant::now();

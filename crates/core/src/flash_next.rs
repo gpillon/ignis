@@ -17,7 +17,7 @@ use ignis_artifact::flash_next::{self, FlashNextGeometry, FlashNextPlan};
 use ignis_artifact::packer::ARTIFACT_FILE_NAME;
 use ignis_artifact::{materialize, CudaDevice, Device, MaterializedArtifact, Reader};
 
-use crate::compute::ModelConfig;
+use crate::compute::{ModelConfig, ModelFamily};
 use crate::kv_format::KvFormat;
 use crate::model_load::{load_flash_next, plan_flash_next_reservations, FlashNextLoadShape, IgnisModelReservations, Model};
 use crate::ngram::NgramContext;
@@ -597,9 +597,11 @@ impl FlashNextEngine {
         let path: PathBuf = dir.join(ARTIFACT_FILE_NAME);
         let reader = Reader::open(&path).map_err(|e| format!("open {}: {e:?}", path.display()))?;
         let geometry = FlashNextGeometry::of(&reader).map_err(|e| e.to_string())?;
-        let config = ModelConfig::flash_next_to_load(&geometry)?;
+        let family = ModelFamily::of_flash_next_program(&reader.identity().model_id)?;
+        let config = ModelConfig::flash_next_to_load(family, &geometry)?;
         let options = options.normalized().for_model(&config);
-        let plan = flash_next::bind(&reader, &geometry).map_err(|e| format!("bind the Flash-Next artifact: {e:?}"))?;
+        let plan = flash_next::bind_as(&reader, family.model_id(), &geometry)
+            .map_err(|e| format!("bind the {} artifact: {e:?}", family.name()))?;
         // Spec flash-next/07: the head's companion, pinned to this container before any byte of it
         // is read.
         let mtp = match options.pool_backend() {

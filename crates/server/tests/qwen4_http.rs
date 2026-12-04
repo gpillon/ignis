@@ -1,0 +1,122 @@
+//! A server over a mock engine reporting Qwen4-35B-A3B's identity (GitHub
+//! #804): with no `--model-id` it is served under its own id and answers
+//! text, and what it does not serve yet -- an image, a video, structured
+//! output, `/v1/decide` and its `locate` question -- is a 400 naming the
+//! model, never a silent degradation. Over the real axum router, CPU-only
+//! (ADR 0006).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::{to_bytes, Body};
+use axum::http::Request;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+use ignis_core::compute::ModelFamily;
+use ignis_core::mock::MockCompute;
+use ignis_core::{ConcreteScheduler, SchedulerConfig};
+use ignis_server::config::{resolve, served_model_for, ConfigOutcome};
+use ignis_server::engine::Engine;
+use ignis_server::template::SimpleTemplateProvider;
+use ignis_server::Server;
+
+const QWEN4: &str = "qwen4-35b-a3b";
+
+/// A server under the id a load started with no `--model-id` is served under.
+fn app() -> axum::Router {
+    let args = ["--profile", "none"].map(String::from);
+    let ConfigOutcome::Config(config) = resolve(&args, |_| None).expect("resolve") else {
+        panic!("no flags resolve to a config");
+    };
+    let model = served_model_for(&config, ModelFamily::Qwen4_35bA3b).expect("Qwen4 takes the defaults");
+    let scheduler =
+        ConcreteScheduler::with_config(SchedulerConfig { model: model.into(), ..SchedulerConfig::default() }, Arc::new(MockCompute::new()));
+    Server::new(Engine::new(Box::new(scheduler)), Box::new(SimpleTemplateProvider))
+        .with_family(ModelFamily::Qwen4_35bA3b)
+        .with_request_timeout(Duration::from_secs(5))
+        .with_seedless_seed(0)
+        .app()
+}
+
+async fn send(method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json")
+        .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
+        .unwrap();
+    let response = app().oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("body is not JSON ({e}): {bytes:?}")))
+}
+
+/// A 400 with `code` whose message names the model.
+async fn assert_refused_by_name(path: &str, body: Value, code: &str) {
+    let (status, answer) = send("POST", path, Some(body)).await;
+    assert_eq!((status, answer["error"]["code"].as_str()), (400, Some(code)), "{path}: {answer}");
+    assert!(answer["error"]["message"].as_str().is_some_and(|m| m.contains("Qwen4-35B-A3B")), "{path}: {answer}");
+}
+
+/// The same content part to chat completions and to the Responses API.
+async fn assert_part_refused(chat: Value, responses: Value, code: &str) {
+    let text = json!({ "type": "text", "text": "what is this?" });
+    let messages = json!([{ "role": "user", "content": [text, chat] }]);
+    assert_refused_by_name("/v1/chat/completions", json!({ "model": QWEN4, "messages": messages, "max_tokens": 4 }), code).await;
+    let input = json!([{ "role": "user", "content": [{ "type": "input_text", "text": "what is this?" }, responses] }]);
+    assert_refused_by_name("/v1/responses", json!({ "model": QWEN4, "input": input, "max_output_tokens": 4 }), code).await;
+}
+
+#[tokio::test]
+async fn it_is_served_under_its_own_id_and_answers_text() {
+    let (status, body) = send("GET", "/v1/models", None).await;
+    assert_eq!((status, &body["data"][0]["id"]), (200, &json!(QWEN4)), "{body}");
+    let chat = json!({ "model": QWEN4, "messages": [{ "role": "user", "content": "hi" }], "max_tokens": 4 });
+    let (status, body) = send("POST", "/v1/chat/completions", Some(chat)).await;
+    assert_eq!(status, 200, "{body}");
+}
+
+#[tokio::test]
+async fn an_image_is_refused_by_name() {
+    const PIXEL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let chat = json!({ "type": "image_url", "image_url": { "url": PIXEL } });
+    assert_part_refused(chat, json!({ "type": "input_image", "image_url": PIXEL }), "vision_disabled").await;
+}
+
+#[tokio::test]
+async fn a_video_is_refused_by_name() {
+    let messages = json!([{ "role": "user", "content": [{ "type": "video_url", "video_url": { "url": "https://example.com/a.mp4" } }] }]);
+    let chat = json!({ "model": QWEN4, "messages": messages, "max_tokens": 4 });
+    assert_refused_by_name("/v1/chat/completions", chat, "video_unsupported").await;
+}
+
+#[tokio::test]
+async fn structured_output_is_refused_by_name() {
+    let schema = json!({ "type": "object", "properties": {}, "required": [], "additionalProperties": false });
+    for format in [
+        json!({ "type": "json_object" }),
+        json!({ "type": "json_schema", "json_schema": { "name": "answer", "strict": true, "schema": schema } }),
+    ] {
+        let messages = json!([{ "role": "user", "content": "answer in JSON" }]);
+        let chat = json!({ "model": QWEN4, "messages": messages, "max_tokens": 4, "response_format": format });
+        assert_refused_by_name("/v1/chat/completions", chat, "model_unsupported").await;
+    }
+    let format = json!({ "format": { "type": "json_schema", "name": "answer", "strict": true, "schema": schema } });
+    let responses = json!({ "model": QWEN4, "input": "answer in JSON", "max_output_tokens": 4, "text": format });
+    assert_refused_by_name("/v1/responses", responses, "model_unsupported").await;
+}
+
+#[tokio::test]
+async fn decide_is_refused_by_name() {
+    let question = json!({ "id": "q", "kind": "boolean", "instructions": "Is the sky blue?" });
+    let decide = json!({ "model": QWEN4, "context": "The sky is blue.", "questions": [question] });
+    assert_refused_by_name("/v1/decide", decide, "model_unsupported").await;
+}
+
+#[tokio::test]
+async fn locate_is_refused_by_name() {
+    let question = json!({ "id": "q", "kind": "locate", "instructions": "Which line says the sky is blue?" });
+    let decide = json!({ "model": QWEN4, "state": "Grass is green.\nThe sky is blue.", "questions": [question] });
+    assert_refused_by_name("/v1/decide", decide, "model_unsupported").await;
+}

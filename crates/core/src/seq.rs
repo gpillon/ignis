@@ -581,7 +581,7 @@ struct PoolDrafter {
 fn pool_drafter(cfg: &ModelConfig, speculative_backend: Option<crate::SpeculativeBackend>) -> PoolDrafter {
     match (cfg.family, speculative_backend) {
         (_, None) => PoolDrafter { abi_code: 0, added_layers: 0, holder_lag: 0 },
-        (crate::compute::ModelFamily::FlashNext, Some(crate::SpeculativeBackend::Mtp)) => {
+        (family, Some(crate::SpeculativeBackend::Mtp)) if family.runs_flash_next() => {
             PoolDrafter { abi_code: 0, added_layers: 1, holder_lag: 0 }
         }
         // GitHub #620: the 27B's MTP head names its backend, so its pool
