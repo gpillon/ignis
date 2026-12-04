@@ -20,6 +20,7 @@ from checkpoint import FLASH_NEXT
 REPO, REVISION = FLASH_NEXT.repo, FLASH_NEXT.revision
 PART = 32 << 20
 WORKERS = 16
+STALL_S, STALL_BYTES = 30, 4 << 20      # a connection that gives less than this in that time is dropped
 DT = {"BF16": torch.bfloat16, "F32": torch.float32, "F16": torch.float16, "I64": torch.int64,
       "I32": torch.int32, "U8": torch.uint8, "BOOL": torch.bool}
 
@@ -58,19 +59,36 @@ class Source:
         return url
 
     def _range(self, f, start, end):
-        """Bytes [start, end) of file f, with retries and a URL refresh."""
-        last = None
-        for attempt in range(10):
+        """Bytes [start, end) of file f. A connection that fails or goes slow is dropped, and the next, on a
+        fresh URL, goes on from where it stopped; ten in a row that give nothing are an error."""
+        got, last, misses, first = bytearray(), None, 0, True
+        while misses < 10:
+            had = len(got)
             try:
-                r = self._session().get(self._cdn(f, refresh=attempt > 0),
-                                        headers={"Range": f"bytes={start}-{end - 1}"})
-                if r.status_code in (200, 206) and len(r.content) == end - start:
-                    return r.content
-                raise IOError(f"status {r.status_code} len {len(r.content)}")
+                self._pull(f, start + had, end, got, refresh=not first)
             except Exception as e:  # network errors of any kind: retry with backoff
                 last = e
-                time.sleep(2 + 3 * attempt)
+            if len(got) >= end - start:
+                return bytes(got[:end - start])
+            first = False
+            misses = misses + 1 if len(got) == had else 0
+            time.sleep(2 + 3 * misses)
         raise IOError(f"range {f} {start}-{end}: {last!r}")
+
+    def _pull(self, f, start, end, out, refresh):
+        """Appends what one connection gives of bytes [start, end), and drops it when it goes slow."""
+        with self._session().stream("GET", self._cdn(f, refresh=refresh),
+                                    headers={"Range": f"bytes={start}-{end - 1}"}) as r:
+            if r.status_code != 206:
+                raise IOError(f"status {r.status_code}")
+            since, mark = time.monotonic(), len(out)
+            for chunk in r.iter_bytes():
+                out += chunk
+                now = time.monotonic()
+                if now - since > STALL_S:
+                    if len(out) - mark < STALL_BYTES:
+                        return
+                    since, mark = now, len(out)
 
     def file_bytes(self, f):
         """A whole small file of the revision (config, tokenizer, index)."""
