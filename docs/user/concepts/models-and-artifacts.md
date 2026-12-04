@@ -60,14 +60,16 @@ its name.
 
 - **One file or several.** A `.ignis` model can be one file, a file for each of
   its parts, or pieces of a given size. Keep them in one folder and point
-  `--model-artifact` at any of them: nothing has to be joined first. Every file
-  must be there, also when the part it holds is off.
+  `--model-artifact` at any of them: nothing has to be joined first.
 - **A part that is off takes no VRAM.** The MTP head and the vision encoder are
-  loaded only when you turn them on.
+  loaded only when you turn them on. For a mixture-of-experts model, whose head
+  and encoder come as separate containers in `.ninfer`, the file that holds only
+  such a part can stay undownloaded: the text model runs without it, and a start
+  that turns the part on names the missing file.
 - **What a start checks.** It reads the model's index and the size of each file,
-  which takes no time, and refuses a file that is missing, incomplete or another
-  model's by its name. It does not read every byte: `ignis-artifact-file check`
-  does, against the hashes in the file.
+  which takes no time, and refuses by its name a file that is incomplete, another
+  model's, or needed and missing. It does not read every byte:
+  `ignis-artifact-file check` does, against the hashes in the file.
 
 `ignis-artifact-file` is a command of the source tree (`cargo run --release -p
 ignis-artifact --bin ignis-artifact-file -- <command>`). It needs no GPU and

@@ -13,6 +13,9 @@ before (ADR 0002), and the published models move later.
 - **Parts may be in one file or in several, and a load is the same either way.** Every file says which model it
   belongs to, which piece it is and how many there are, so ignis loads a split model from its pieces as they are,
   whichever it is given. Joining is a convenience.
+- **A file that holds only parts loaded on their own may be absent** while they are off (the MTP head, the vision
+  encoder), so the text model can be downloaded alone. A part that is asked for is refused by its file's name, before
+  anything is loaded.
 - **A start checks the index and the sizes, and costs no time.** A command checks every byte. The hash that names the
   model in retained state is recorded in the index, so nothing is hashed at start.
 - **The model's hash covers its own parts, not those loaded on their own** (the MTP head, the vision encoder), so a

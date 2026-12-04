@@ -95,13 +95,17 @@ and one for each companion.
 A start reads the headers, the index and the files' sizes, and nothing of the
 weights. It refuses, by name:
 
-- a file that is missing, shorter than its size in the card, or of another model;
+- a missing file that holds any of a part every load reads: the model's own
+  parts and the `record`. Any other file may be absent, and a part it holds is
+  refused, naming the file, when it is asked for;
+- a file that is shorter than its size in the card, or of another model;
 - a version or a required feature it does not know;
 - metadata that a load needs and the index does not state;
 - a part that belongs to another model, or whose objects are not all in the
   index.
 
-`ignis-artifact-file check` reads every byte against the hashes.
+`ignis-artifact-file check` reads every byte against the hashes, and says which
+parts it could not check because a file is missing.
 
 ## The command
 

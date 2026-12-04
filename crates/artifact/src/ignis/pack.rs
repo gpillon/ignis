@@ -150,10 +150,14 @@ pub fn repack(options: &Repack, out: &Path, layout: Layout, progress: &mut dyn F
 }
 
 /// Write the model that the `.ignis` file at `path` is one of again, as `out`
-/// in `layout`: joined into one file, or split. Returns the first file.
+/// in `layout`: joined into one file, or split, every part there. Returns the
+/// first file.
 pub fn rewrite(path: &Path, out: &Path, layout: Layout, progress: &mut dyn FnMut(&str)) -> Result<PathBuf> {
     let reader = Reader::open(path)?;
     let model = reader.model().ok_or_else(|| fail(format!("{} is not a .ignis file", file_name(path))))?;
+    if let Some(missing) = model.missing().iter().flatten().next() {
+        return Err(fail(missing));
+    }
     let objects = model
         .objects()
         .iter()
@@ -165,7 +169,8 @@ pub fn rewrite(path: &Path, out: &Path, layout: Layout, progress: &mut dyn FnMut
 }
 
 /// Check every byte of the model that the `.ignis` file at `path` is one of
-/// against its parts' hashes. Returns the parts whose bytes are not theirs.
+/// against its parts' hashes. Returns the parts whose bytes are not theirs; one
+/// with a missing file is told to `progress` and not checked.
 pub fn verify(path: &Path, progress: &mut dyn FnMut(&str)) -> Result<Vec<String>> {
     let reader = Reader::open(path)?;
     let model = reader.model().ok_or_else(|| fail(format!("{} is not a .ignis file", file_name(path))))?;
@@ -174,7 +179,11 @@ pub fn verify(path: &Path, progress: &mut dyn FnMut(&str)) -> Result<Vec<String>
         hash_object(&mut hashes[*part], object, reader.payload_at(object)?.data, |_| Ok(()))?;
     }
     let mut damaged = Vec::new();
-    for (part, hash) in model.parts().iter().zip(hashes) {
+    for ((part, missing), hash) in model.parts().iter().zip(model.missing()).zip(hashes) {
+        if let Some(missing) = missing {
+            progress(&format!("{}: not checked, {missing}", part.name));
+            continue;
+        }
         let intact = hex(&hash.finalize()) == part.sha256;
         progress(&format!("{}: {} bytes, {}", part.name, part.bytes, if intact { "intact" } else { "DAMAGED" }));
         if !intact {

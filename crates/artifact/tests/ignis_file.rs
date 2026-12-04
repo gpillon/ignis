@@ -202,6 +202,33 @@ fn a_missing_an_incomplete_and_a_foreign_piece_are_refused_by_name() {
 }
 
 #[test]
+fn a_file_may_be_missing_while_no_part_it_holds_is_asked_for() {
+    let model = Model::new("ignis-absent");
+    let first = model.repacked("model.ignis", Layout::Parts);
+    let whole = open(&first);
+    let (own, vision, hash) = (contents(&whole), contents(&whole.part("vision").unwrap()), whole.content_hash());
+    drop(whole);
+    std::fs::remove_file(model.out.join("model.mtp.ignis")).unwrap();
+    let names_it = |message: String| assert!(message.contains("model.mtp.ignis") && message.contains("is missing"), "{message}");
+
+    let reader = open(&model.out.join("model.vision.ignis"));
+    assert_eq!((contents(&reader), contents(&reader.part("vision").unwrap()), reader.content_hash()), (own, vision, hash));
+    names_it(reader.part("mtp").err().expect("it is not there").to_string());
+    drop(reader);
+
+    // The check reads what is there, and says what is not; a join needs it all.
+    let mut said = Vec::new();
+    assert_eq!(verify(&first, &mut |line| said.push(line.to_owned())).unwrap(), Vec::<String>::new());
+    names_it(said.into_iter().find(|line| line.starts_with("mtp: ")).unwrap());
+    names_it(rewrite(&first, &model.out.join("joined.ignis"), Layout::One, &mut |_| {}).unwrap_err().to_string());
+
+    // A part of the model's own is in every load.
+    std::fs::remove_file(model.out.join("model.ngram.ignis")).unwrap();
+    let message = refusal(&first);
+    assert!(message.contains("model.ngram.ignis") && message.contains("is missing"), "{message}");
+}
+
+#[test]
 fn what_a_load_needs_is_refused_by_name_and_what_ignis_does_not_know_is_ignored() {
     let model = Model::new("ignis-metadata");
     let path = model.repacked("model.ignis", Layout::One);

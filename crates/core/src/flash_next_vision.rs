@@ -36,8 +36,9 @@ pub enum CompanionRefused {
     /// another main container's, another container in its place, or a
     /// merger writing another width than the model's.
     Mismatched { path: PathBuf, reason: String },
-    /// A `.ignis` model with no vision part in its file.
-    NoPart { path: PathBuf },
+    /// A `.ignis` model whose vision part cannot be had: it has none, or the
+    /// file that holds it is missing.
+    NoPart { path: PathBuf, reason: String },
 }
 
 impl std::fmt::Display for CompanionRefused {
@@ -53,9 +54,9 @@ impl std::fmt::Display for CompanionRefused {
             Self::Mismatched { path, reason } => {
                 write!(f, "Qwen3.8-Flash-Next's vision companion {} is not this artifact's: {reason}", path.display())
             }
-            Self::NoPart { path } => write!(
+            Self::NoPart { path, reason } => write!(
                 f,
-                "vision is on, and {} has no vision part: turn vision off (--vision-enabled false)",
+                "vision is on, and {} cannot load its encoder: {reason}; turn vision off (--vision-enabled false)",
                 path.display()
             ),
         }
@@ -82,16 +83,13 @@ impl Companion {
             Some(_) => main_path.to_path_buf(),
             None => companion_path(main_path.parent().unwrap_or_else(|| Path::new("."))),
         };
-        if main.model().is_some_and(|model| !model.parts().iter().any(|part| part.name == PART)) {
-            return Err(CompanionRefused::NoPart { path });
-        }
         if !path.exists() {
             return Err(CompanionRefused::Missing { path });
         }
         let mismatched = |reason: String| CompanionRefused::Mismatched { path: path.clone(), reason };
         // A `.ignis` model's part is held to it by its file's index.
         let reader = if main.model().is_some() {
-            main.part(PART).map_err(|e| mismatched(e.to_string()))?
+            main.part(PART).map_err(|e| CompanionRefused::NoPart { path: path.clone(), reason: e.to_string() })?
         } else {
             let sidecar = sidecar_path(&path);
             let text = std::fs::read(&sidecar).map_err(|e| mismatched(format!("read {}: {e}", sidecar.display())))?;

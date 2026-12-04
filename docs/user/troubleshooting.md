@@ -255,12 +255,13 @@ lists needs its sidecar from wherever the artifact came from.
 ### A `.ignis` model's piece is missing, incomplete or another model's
 
 From 0.11.3. A [`.ignis` model](concepts/models-and-artifacts.md#a-ignis-model)
-in several files starts only when all of them are in one folder under their own
-names, at their own sizes. The refusal names the file: copy or download it
-again. A refusal that names a feature this ignis does not have, or a newer
-version of the format, means the file needs a newer ignis. If a model starts and
-answers wrongly, `ignis-artifact-file check <file>` reads every byte and names
-the damaged part.
+in several files starts only when those it needs are in one folder under their
+own names, at their own sizes. The refusal names the file: copy or download it
+again. One that names the `mtp` or the `vision` part also goes away with that
+part off (`--spec-backend off`, `--vision-enabled false`). A refusal that names a
+feature this ignis does not have, or a newer version of the format, means the
+file needs a newer ignis. If a model starts and answers wrongly,
+`ignis-artifact-file check <file>` reads every byte and names the damaged part.
 
 ### `… is already being downloaded into …, by … (process …)`
 

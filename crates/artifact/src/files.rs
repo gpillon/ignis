@@ -39,17 +39,25 @@ impl Place {
         Ok(places)
     }
 
+    /// Those of `places` that are there, each with the offsets it has among
+    /// them all. The first is kept in any case: opening it refuses a missing one.
+    pub fn present(mut places: Vec<Self>) -> Vec<Self> {
+        places.retain(|place| place.base == 0 || place.path.exists());
+        places
+    }
+
     /// The files of the artifact at `path`, whichever of them it is.
     fn of(path: &Path) -> Result<Vec<Self>> {
         if ignis::is_ignis(path) {
-            return ignis::places(path);
+            return ignis::places(path).map(Self::present);
         }
         let bytes = std::fs::metadata(path).map_err(|e| fail(format!("stat {}: {e}", path.display())))?.len();
         Self::in_order([(path.to_path_buf(), bytes)])
     }
 }
 
-/// The file of `bases` that `offset` is in, and where in it.
+/// The file of `bases` that `offset` is in, and where in it: past the end of
+/// the one before, for an offset of a file that is not there.
 fn locate(bases: impl DoubleEndedIterator<Item = u64> + ExactSizeIterator, offset: u64) -> (usize, u64) {
     let (at, base) = bases.enumerate().rev().find(|&(_, base)| base <= offset).unwrap_or((0, 0));
     (at, offset - base)
@@ -84,7 +92,7 @@ impl MappedFiles {
         &self.0[0].map
     }
 
-    /// The size of every file together.
+    /// The size of every file that is there, together.
     pub fn bytes(&self) -> u64 {
         self.0.iter().map(|file| file.place.bytes).sum()
     }

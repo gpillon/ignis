@@ -6,7 +6,9 @@
 //! which piece of it this is, and the name and size of each of its files. The
 //! first file's index then lists the parts and every object. So any file of a
 //! model leads to the others, and [`open`] holds them all to each other from
-//! their headers and sizes alone, before a byte of a weight is read.
+//! their headers and sizes alone, before a byte of a weight is read. A file
+//! that holds only parts loaded on their own may be absent until one is asked
+//! for.
 //!
 //! [`Reader::open`] comes here for a file with this module's magic, and what
 //! it returns is the reader a `.ninfer` gives. [`pack`] writes, joins, splits
@@ -229,6 +231,11 @@ pub struct Part {
 }
 
 impl Part {
+    /// Whether every load reads the part: the model's own, and the record.
+    fn always_needed(&self) -> bool {
+        self.identity.is_none() || self.name == RECORD_PART
+    }
+
     fn read(value: &Value, file: &str) -> Result<Self> {
         let name = text(value, "name", &format!("{file}: a part"))?;
         let of = format!("the {name} part");
@@ -270,15 +277,20 @@ pub struct Model {
     name: ModelName,
     metadata: Map<String, Value>,
     parts: Vec<Part>,
-    /// Every object, its offset from the first file's payload, with its part.
+    /// For each part, which of its files is missing, if one is.
+    missing: Vec<Option<String>>,
+    /// Every object whose file is there, its offset from the first file's
+    /// payload, with its part.
     objects: Vec<(usize, Object)>,
     /// Where the first file's payload starts.
     payload: u64,
 }
 
 impl Model {
-    /// Read the index `value` of the model of `headers`, its files' in order.
-    fn read(value: &Value, headers: &[Header], places: &[Place]) -> Result<Self> {
+    /// Read the index `value` of the model whose first file's header is
+    /// `first`, and every file's, in order, is in `headers`: of a missing one,
+    /// what says so.
+    fn read(value: &Value, first: &Header, headers: &[std::result::Result<Header, String>], places: &[Place]) -> Result<Self> {
         let of = file_name(&places[0].path);
         for feature in list(value, "requires", &of)? {
             if !FEATURES.iter().any(|known| feature == known) {
@@ -288,7 +300,7 @@ impl Model {
         let metadata = member(value, "metadata", &of)?.as_object().cloned().unwrap_or_default();
         check_metadata(&metadata, &of)?;
 
-        let name = headers[0].card.model.clone();
+        let name = first.card.model.clone();
         let parts: Vec<Part> =
             list(value, "parts", &of)?.iter().map(|part| Part::read(part, &of)).collect::<Result<_>>()?;
         for (at, part) in parts.iter().enumerate() {
@@ -306,6 +318,7 @@ impl Model {
 
         let mut objects = Vec::new();
         let mut held = vec![0u64; parts.len()];
+        let mut missing: Vec<Option<String>> = vec![None; parts.len()];
         let mut cursors = vec![0u64; headers.len()];
         for entry in list(value, "objects", &of)? {
             let mut object = parse_entry(entry, require_present)?;
@@ -316,17 +329,24 @@ impl Model {
                 .checked_sub(1)
                 .filter(|&file| file < headers.len())
                 .ok_or_else(|| fail(format!("{label} is in no file of the model")))?;
-            cursors[file] = check_place(&object, cursors[file], places[file].bytes - headers[file].payload)?;
             held[part] = checked_add(held[part], object.bytes(), "part bytes")?;
-            object.move_by(places[file].base + headers[file].payload - headers[0].payload);
-            objects.push((part, object));
+            match &headers[file] {
+                Ok(header) => {
+                    cursors[file] = check_place(&object, cursors[file], places[file].bytes - header.payload)?;
+                    object.move_by(places[file].base + header.payload - first.payload);
+                    objects.push((part, object));
+                }
+                Err(_) if missing[part].is_some() => {}
+                Err(file) if parts[part].always_needed() => return Err(fail(file)),
+                Err(file) => missing[part] = Some(file.clone()),
+            }
         }
         for (part, held) in parts.iter().zip(held) {
             if held != part.bytes {
                 return Err(fail(format!("the {} part is incomplete: the index places {held} of its {} bytes", part.name, part.bytes)));
             }
         }
-        Ok(Self { name, metadata, parts, objects, payload: headers[0].payload })
+        Ok(Self { name, metadata, parts, missing, objects, payload: first.payload })
     }
 
     pub fn name(&self) -> &ModelName {
@@ -349,7 +369,12 @@ impl Model {
         self.metadata.get(SMALLEST_CARD).and_then(Value::as_u64).expect("checked when the index was read")
     }
 
-    /// Every object with its part, in the index's order.
+    /// For each of [`Model::parts`], which of its files is missing, if one is.
+    pub(crate) fn missing(&self) -> &[Option<String>] {
+        &self.missing
+    }
+
+    /// Every object whose file is there with its part, in the index's order.
     pub(crate) fn objects(&self) -> &[(usize, Object)] {
         &self.objects
     }
@@ -378,9 +403,10 @@ impl Model {
 
     /// [`Reader::part`].
     pub(crate) fn part(self: &Arc<Self>, name: &str, files: &Arc<MappedFiles>) -> Result<Reader> {
-        let part = self.parts.iter().find(|part| part.name == name);
-        match part.and_then(|part| Some((part, part.identity.clone()?))) {
-            Some((part, identity)) => self.reader(files, |other| other.name == name, identity, &part.sha256),
+        let part = self.parts.iter().zip(&self.missing).find(|(part, _)| part.name == name);
+        match part.and_then(|(part, missing)| Some((part, missing, part.identity.clone()?))) {
+            Some((_, Some(file), _)) => Err(fail(format!("the {name} part is not all there: {file}"))),
+            Some((part, None, identity)) => self.reader(files, |other| other.name == name, identity, &part.sha256),
             None => Err(fail(format!("the model's file has no {name} part: {}", self.name))),
         }
     }
@@ -400,7 +426,8 @@ pub fn open(path: &Path) -> Result<Reader> {
         let bytes = match std::fs::metadata(&place.path) {
             Ok(metadata) => metadata.len(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(fail(format!("{label} is missing: it is not beside {}", path.display())))
+                headers.push(Err(format!("{label} is missing: it is not beside {}", path.display())));
+                continue;
             }
             Err(e) => return Err(fail(format!("read {}: {e}", place.path.display()))),
         };
@@ -423,12 +450,13 @@ pub fn open(path: &Path) -> Result<Reader> {
         if bytes != place.bytes {
             return Err(incomplete());
         }
-        headers.push(header);
+        headers.push(Ok(header));
     }
-    let index = headers[0].index(&places[0].path)?;
-    let model = Arc::new(Model::read(&index, &headers, &places)?);
+    let first = headers[0].as_ref().map_err(fail)?;
+    let index = first.index(&places[0].path)?;
+    let model = Arc::new(Model::read(&index, first, &headers, &places)?);
     let identity = ArtifactIdentity { model_id: model.name.model_id.clone(), weights_id: model.name.weights_id.clone() };
-    let files = Arc::new(MappedFiles::open(places)?);
+    let files = Arc::new(MappedFiles::open(Place::present(places))?);
     model.reader(&files, |part| part.identity.is_none(), identity, &model.name.hash)
 }
 

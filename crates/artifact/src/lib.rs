@@ -1201,8 +1201,9 @@ impl Reader {
 
     /// A `.ignis` model's part that is loaded on its own (its MTP head, its
     /// vision encoder), by its name in the model's index: a reader of that
-    /// part's objects, named by the part's own identity. A `.ninfer` has
-    /// none: its companions are containers of their own.
+    /// part's objects, named by the part's own identity, and refused by its
+    /// file's name when one is missing. A `.ninfer` has none: its companions
+    /// are containers of their own.
     pub fn part(&self, name: &str) -> Result<Reader> {
         match &self.model {
             Some(model) => model.part(name, &self.files),
@@ -1307,7 +1308,7 @@ impl Reader {
         self.index.get(name).copied()
     }
 
-    /// Total file size in bytes, of every file of the artifact together.
+    /// Total file size in bytes, of every file of the artifact that is there.
     pub fn file_bytes(&self) -> u64 {
         self.files.bytes()
     }

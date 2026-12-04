@@ -156,6 +156,30 @@ fn a_part_binds_when_it_is_asked_for_and_is_refused_by_name_when_the_model_has_n
     assert!(matches!(refused, CompanionRefused::NoPart { .. }) && refused.to_string().contains("plain.ignis"), "{refused}");
 }
 
+/// A model whose MTP head and vision encoder were never downloaded loads as the
+/// whole one does; each is refused by its file's name when it is asked for.
+#[test]
+fn a_part_kept_in_a_file_of_its_own_is_needed_only_when_it_is_on() {
+    let artifact = fixture::build("ignis-load-text").expect("fixture artifact");
+    let expected = loaded(&artifact.path);
+    let first = artifact.as_ignis("text", Layout::Parts).unwrap();
+    for part in ["mtp", "vision"] {
+        std::fs::remove_file(first.with_file_name(format!("text.{part}.ignis"))).unwrap();
+    }
+    for file in [&first, &first.with_file_name("text.ngram.ignis")] {
+        assert!(loaded(file) == expected, "{}", file.display());
+    }
+
+    let main = Reader::open(&first).unwrap();
+    let geometry = FlashNextGeometry::of(&main).unwrap();
+    let refused = mtp::open(&first, &main, &geometry).err().expect("no head").to_string();
+    assert!(refused.contains("text.mtp.ignis") && refused.contains("is missing"), "{refused}");
+    let refused = Companion::open(&first, &main, vision::fixture_geometry().out_hidden).err().expect("no encoder");
+    assert!(matches!(refused, CompanionRefused::NoPart { .. }), "{refused:?}");
+    let refused = refused.to_string();
+    assert!(refused.contains("text.vision.ignis") && refused.contains("--vision-enabled false"), "{refused}");
+}
+
 /// The experts' calibration traffic comes from the model's own file, and one
 /// recorded for other experts is refused: it would split the cache wrongly.
 #[test]
