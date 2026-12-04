@@ -37,6 +37,7 @@
 #include "flash_next/qsa.h"
 
 #include "flash_next_s2_test_common.h"
+#include "flash_next_test_geometry.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -57,6 +58,8 @@ namespace qsa = ignis::flash_next::qsa;
 
 namespace {
 
+constexpr int QH = test_geometry::kQueryHeads;
+constexpr int kRecordedQh = 24;  // record_mrope.py's query heads: a model of fewer runs the first of them
 constexpr float kEps = 1e-6F;
 constexpr int kRotary = 64;
 constexpr int kIxHd = ix::kHeadDim;
@@ -80,8 +83,8 @@ constexpr uint32_t kStreamBase = 0x5580;
 
 fn::Geometry geometry() {
   fn::Geometry g;
-  g.hidden = 2560;
-  g.q_heads = qsa::kQHeads;
+  g.hidden = test_geometry::kHidden;
+  g.q_heads = QH;
   g.kv_heads = qsa::kKvHeads;
   g.head_dim = qsa::kHeadDim;
   g.rotary_dim = kRotary;
@@ -207,15 +210,20 @@ Outputs run_case(const fn::Geometry &g, const ix::Rope &rope, const Case &k, int
                  int32_t corrupt_record_at_block = -1) {
   const int32_t n_rows = k.total();
   const uint32_t s_qg = kStreamBase + 16U * static_cast<uint32_t>(case_index), s_k = s_qg + 1, s_qk = s_qg + 2;
-  const std::vector<uint16_t> qg = grid(s_qg, static_cast<std::size_t>(n_rows) * qsa::kQProjWidth);
+  const std::vector<uint16_t> recorded_qg = grid(s_qg, static_cast<std::size_t>(n_rows) * qsa::q_proj_width(kRecordedQh));
   const std::vector<uint16_t> kk = grid(s_k, static_cast<std::size_t>(n_rows) * qsa::kKvWidth);
   const std::vector<uint16_t> qk = grid(s_qk, static_cast<std::size_t>(n_rows) * kQk);
-  check(checksum(qg) == k.sums[0] && checksum(kk) == k.sums[1] && checksum(qk) == k.sums[2],
+  check(checksum(recorded_qg) == k.sums[0] && checksum(kk) == k.sums[1] && checksum(qk) == k.sums[2],
         k.name + ": the regenerated inputs are the recorder's");
+  std::vector<uint16_t> qg;
+  for (int32_t r = 0; r < n_rows; ++r) {
+    const auto row = recorded_qg.begin() + static_cast<std::ptrdiff_t>(r) * qsa::q_proj_width(kRecordedQh);
+    qg.insert(qg.end(), row, row + qsa::q_proj_width(QH));
+  }
   auto d_qg = device_copy(qg);
   auto d_k = device_copy(kk);
   auto d_qk = device_copy(qk);
-  DeviceBytes d_q(static_cast<std::size_t>(n_rows) * qsa::kOutWidth * 2);
+  DeviceBytes d_q(static_cast<std::size_t>(n_rows) * qsa::out_width(QH) * 2);
   DeviceBytes d_ix_q(static_cast<std::size_t>(n_rows) * kIxHeads * kIxHd * 2);
 
   // One slot, one page (every case is under 64 tokens), the page's key slots garbage to start with.
@@ -260,9 +268,9 @@ Outputs run_case(const fn::Geometry &g, const ix::Rope &rope, const Case &k, int
     } else if (arm == Arm::KvQueries && call.decode) {
       batch.rope_deltas = d_deltas.as<int32_t>();
     }
-    const auto *qg_rows = d_qg->as<__nv_bfloat16>() + static_cast<std::size_t>(call.begin) * qsa::kQProjWidth;
+    const auto *qg_rows = d_qg->as<__nv_bfloat16>() + static_cast<std::size_t>(call.begin) * qsa::q_proj_width(QH);
     auto *k_rows = d_k->as<__nv_bfloat16>() + static_cast<std::size_t>(call.begin) * qsa::kKvWidth;
-    auto *q_rows = d_q.as<__nv_bfloat16>() + static_cast<std::size_t>(call.begin) * qsa::kOutWidth;
+    auto *q_rows = d_q.as<__nv_bfloat16>() + static_cast<std::size_t>(call.begin) * qsa::out_width(QH);
     IX_OK(qsa::prepare(g, rope, d_q_norm.p, d_k_norm.p, batch, qg_rows, q_rows, k_rows, stream));
     const void *qk_rows = d_qk->as<__nv_bfloat16>() + static_cast<std::size_t>(call.begin) * kQk;
     IX_OK(ix::append_keys(g, paged, rope, d_ix_k_norm.p, batch, qk_rows, stream));
@@ -283,10 +291,10 @@ Outputs run_case(const fn::Geometry &g, const ix::Rope &rope, const Case &k, int
       out.open_records.emplace_back();
     }
   }
-  const auto q_all = download<uint16_t>(d_q.p, static_cast<std::size_t>(n_rows) * qsa::kOutWidth);
+  const auto q_all = download<uint16_t>(d_q.p, static_cast<std::size_t>(n_rows) * qsa::out_width(QH));
   for (int32_t r = 0; r < n_rows; ++r) {
     for (int h : q_heads) {
-      const uint16_t *at = &q_all[(static_cast<std::size_t>(r) * qsa::kQHeads + h) * kHd];
+      const uint16_t *at = &q_all[(static_cast<std::size_t>(r) * QH + h) * kHd];
       out.q.insert(out.q.end(), at, at + kHd);
     }
   }

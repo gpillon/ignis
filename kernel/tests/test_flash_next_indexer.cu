@@ -1,5 +1,5 @@
 // The Flash-Next QSA indexer (spec flash-next/04, GitHub #302, slice S3) at real geometry --
-// OURS (ADR 0043): hidden 2560, 4 query heads of 128 and one key head, compress 4, budget 2048
+// OURS (ADR 0043): hidden 2560 (2048 in the Qwen4-35B-A3B build), 4 query heads of 128 and one key head, compress 4, budget 2048
 // (512 blocks), rotary 64 at theta 1e7, against the checkpoint's own Qwen4ExpTextQSAIndexer
 // (fixtures/flash_next_indexer/record_indexer.py, which asserted the module's selected-token mask
 // equal to its op-for-op re-derivation before writing).
@@ -47,6 +47,7 @@
 
 #include "ignis_moe.h"
 #include "ignis_seq_internal.h"
+#include "flash_next_test_geometry.h"
 #include "moe_fixture.h"
 
 #include <algorithm>
@@ -64,7 +65,7 @@ namespace ix = ignis::flash_next::indexer;
 
 namespace {
 
-constexpr int kHidden = 2560;
+constexpr int kHidden = test_geometry::kHidden;
 constexpr int kHeads = 4;
 constexpr int kHd = 128;
 constexpr int kQk = (kHeads + 1) * kHd;

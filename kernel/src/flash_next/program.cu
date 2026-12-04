@@ -27,6 +27,7 @@
 #include "embed_head.h"
 #include "fusion.h"
 #include "gdn.h"
+#include "heads.h"
 #include "hc.h"
 #include "indexer.h"
 #include "qsa.h"
@@ -253,6 +254,7 @@ RoundInputs round_inputs_layout(const FlashNextModel &fn) {
 
 // A refusal of a geometry this program does not run, or nullptr.
 std::string geometry_refusal(const Geometry &g) {
+  if (std::string why = heads_refusal(g); !why.empty()) return why;
   if (const char *why = gdn::check_geometry(g)) return why;
   if (const char *why = qsa::check_geometry(g)) return why;
   if (const char *why = sparse::check_geometry(g)) return why;

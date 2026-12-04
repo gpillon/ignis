@@ -11,8 +11,8 @@
 // the indexer's mask): for query head h of row r, over the row's listed tokens j,
 //   out[r][h] = sum_j softmax_j(q[r][h] . k[j][h / group] / sqrt(head_dim)) v[j][h / group].
 //
-// One CTA per (row, KV head, split): the group's 12 query heads are the M of BF16 m16n8k16 tensor
-// core tiles (padded to 16), the row's list is walked in 32-token tiles whose K and V rows are
+// One CTA per (row, KV head, split): the group's 12 query heads (8 on Qwen4-35B-A3B) are the M
+// of BF16 m16n8k16 tensor core tiles (padded to 16), the row's list is walked in 32-token tiles whose K and V rows are
 // gathered by position through the block table, softmax runs online in fp32 (exp2, the 1/16
 // scale folded in). Decode spreads a row's list over several splits and merges them in a second
 // kernel; prefill rows run one split each. Graph-safe: grids depend on the row count only, and
@@ -35,7 +35,6 @@
 namespace ignis::flash_next::sparse {
 
 inline constexpr int32_t kHeadDim = 256;
-inline constexpr int32_t kGroup = 12;  // query heads per KV head (24 / 2)
 inline constexpr int32_t kTileTokens = 32;
 
 using Status = const char *;
@@ -109,7 +108,7 @@ std::size_t visible_hq_bytes(const Geometry &g, int32_t max_visible);
 // prefill reads the same). The plan sums the larger of its prefill and decode calls.
 std::size_t scratch_bytes(const Geometry &g, int32_t kv_format, int32_t rows, int32_t tokens, int32_t max_visible);
 
-// The geometry this kernel is written for; anything else is refused by name.
+// The geometry this kernel is written for (a model's of heads.h); anything else is refused by name.
 Status check_geometry(const Geometry &g);
 
 // Splits of a row's list a call of `rows` rows uses (1 for wide prefill calls).

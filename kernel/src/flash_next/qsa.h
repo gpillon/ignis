@@ -12,7 +12,8 @@
 //                    YaRN attention factor rounded to BF16, each product rounded, then their
 //                    sum) -- the indexer's convention, the factor on q and k alike (ADR 0059)
 //   o = softmax(q k^T / 16) v over the row's visible tokens (causal), query head h on KV head
-//       h / 12 (repeat_kv); or over the indexer's selection (S3's sparse route)
+//       h / 12 (repeat_kv; h / 8 on Qwen4-35B-A3B's 16 heads); or over the indexer's selection
+//       (S3's sparse route)
 //   y = o_proj(bf16(o * bf16(sigmoid(gate))))
 //
 // One call, in order: the three projections (fn_linear), `prepare` (norms, rope), under hq-e8-2b
@@ -36,15 +37,17 @@
 
 namespace ignis::flash_next::qsa {
 
-// The geometry these kernels are written for; anything else is refused by name.
-inline constexpr int32_t kQHeads = 24;
+// The geometry these kernels are written for; anything else is refused by name. The query heads are
+// a model's of heads.h, and the kernels' template argument.
 inline constexpr int32_t kKvHeads = 2;
 inline constexpr int32_t kHeadDim = 256;
 inline constexpr int32_t kRotaryDim = 64;
-inline constexpr int32_t kGroup = kQHeads / kKvHeads;          // 12
-inline constexpr int32_t kQProjWidth = kQHeads * 2 * kHeadDim;  // 12288: [q 256 | gate 256] per head
 inline constexpr int32_t kKvWidth = kKvHeads * kHeadDim;        // 512
-inline constexpr int32_t kOutWidth = kQHeads * kHeadDim;        // 6144
+// Flash-Next's and Qwen4-35B-A3B's: groups of 12 and 8 query heads; q_proj outputs of 12288 and 8192
+// ([q 256 | gate 256] per head); attention outputs of 6144 and 4096.
+__host__ __device__ constexpr int32_t group(int32_t q_heads) { return q_heads / kKvHeads; }
+__host__ __device__ constexpr int32_t q_proj_width(int32_t q_heads) { return q_heads * 2 * kHeadDim; }
+__host__ __device__ constexpr int32_t out_width(int32_t q_heads) { return q_heads * kHeadDim; }
 // The most lanes a decode call (one token each) takes: S3's listed hq decode is sized by it.
 inline constexpr int32_t kMaxDecodeLanes = 8;
 
@@ -72,8 +75,8 @@ struct Kv {
 // The geometry check fn_qsa_attention makes.
 Status check_geometry(const Geometry &g);
 
-// qg: the q_proj output, BF16 [rows][kQHeads][512]; k: the k_proj output, BF16 [rows][kKvHeads]
-// [256], normed and roped in place; q: BF16 [rows][kQHeads][256], the normed, roped queries.
+// qg: the q_proj output, BF16 [rows][q_heads][512]; k: the k_proj output, BF16 [rows][kKvHeads]
+// [256], normed and roped in place; q: BF16 [rows][q_heads][256], the normed, roped queries.
 // Roped at the batch's rotation source (GitHub #557): its rope_positions' three axes, its
 // positions plus its rope_deltas, or its positions; a batch naming both sources is refused.
 // Graph-safe.
@@ -90,13 +93,13 @@ Status append(const Geometry &g, const Kv &kv, const Batch &batch, const __nv_bf
 
 // Causal attention for a call of ONE lane: row t (position positions[0] + t) over the keys
 // [0, positions[0] + t] read from `source` (S3's KvSource: the BF16 pages, Paged, whose lane slot
-// must be below `slots`, or a decoded scratch, ByPosition). q: BF16 [tokens][kQHeads][256]; out:
-// BF16 [tokens][kQHeads][256], before the gate. Requires batch.max_visible <= dense_threshold().
+// must be below `slots`, or a decoded scratch, ByPosition). q: BF16 [tokens][q_heads][256]; out:
+// BF16 [tokens][q_heads][256], before the gate. Requires batch.max_visible <= dense_threshold().
 Status attend_dense(const Geometry &g, const sparse::KvSource &source, int32_t slots, const Batch &batch,
                     const __nv_bfloat16 *q, __nv_bfloat16 *out, cudaStream_t stream);
 
 // out = bf16(out * bf16(sigmoid(gate))) in place, gate the second half of each head in qg.
-Status gate(const Batch &batch, const __nv_bfloat16 *qg, __nv_bfloat16 *out, cudaStream_t stream);
+Status gate(const Geometry &g, const Batch &batch, const __nv_bfloat16 *qg, __nv_bfloat16 *out, cudaStream_t stream);
 
 // The whole sublayer for one call on the given K/V -- fn_qsa_attention's body, which only builds
 // `kv` from the seq pool. x, y: BF16 [rows][hidden]. 0, or -1 with fn_set_error.

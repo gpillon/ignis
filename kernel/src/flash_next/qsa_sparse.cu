@@ -1,7 +1,7 @@
 // ignis kernel leaf -- the Flash-Next QSA sparse attention (spec flash-next/04, GitHub #302,
 // slice S3): OURS (ADR 0043). What it computes and why it is shaped this way: qsa_sparse.h.
 //
-//   attend   one CTA of 4 warps per (row, KV head, split). The group's 12 query rows (padded to
+//   attend   one CTA of 4 warps per (row, KV head, split). The group's 12 or 8 query rows (padded to
 //            16) are held as m16n8k16 A fragments for the whole list. Per 32-token tile: the
 //            tile's positions, then its K and V rows gathered into shared memory (row pitch 264
 //            BF16, so ldmatrix's eight rows hit eight different bank quads); S = Q K^T with each
@@ -15,6 +15,8 @@
 //            inverse FWHT with the engine signs) into the plain-frame BF16 scratch.
 
 #include "qsa_sparse.h"
+
+#include "heads.h"
 
 #include "ops/kernel/hq_codec.cuh"
 #include "ops/kernel/paged_kv_address.cuh"
@@ -31,7 +33,11 @@ using ninfer::ops::kPagedKVPageShift;
 constexpr int kThreads = 128;
 constexpr int kPitch = kHeadDim + 8;     // BF16 elements per K/V/Q row in shared memory
 constexpr int kPPitch = kTileTokens + 8;  // BF16 elements per P row
-constexpr int kRowsM = 16;                // the MMA's M: kGroup query heads, zero-padded
+constexpr int kRowsM = 16;                // the MMA's M: a KV head's query heads, zero-padded
+// Query heads per KV head: the kernels' template argument.
+constexpr int32_t kKvHeads = 2;
+constexpr int32_t kFlashNextGroup = kFlashNextHeads.q_heads / kKvHeads;  // 12
+constexpr int32_t kQwen4Group = kQwen4Heads.q_heads / kKvHeads;          // 8
 constexpr float kLog2e = 1.4426950408889634F;
 
 // -inf without MSVC's INFINITY macro (an overflowing constant nvcc warns about).
@@ -73,8 +79,8 @@ struct AttendArgs {
   int32_t splits;
   int32_t chunk;  // listed tokens per split, a multiple of kTileTokens
   __nv_bfloat16 *out;
-  float *partial_o;   // [rows][kv_heads][splits][kGroup][kHeadDim]
-  float2 *partial_ml;  // [rows][kv_heads][splits][kGroup]: (max, sum), max in log2 units
+  float *partial_o;   // [rows][kv_heads][splits][group][kHeadDim]
+  float2 *partial_ml;  // [rows][kv_heads][splits][group]: (max, sum), max in log2 units
 };
 
 struct Smem {
@@ -86,6 +92,7 @@ struct Smem {
   int32_t pos[kTileTokens];
 };
 
+template <int32_t kGroup>
 __global__ void __launch_bounds__(kThreads) attend_kernel(AttendArgs a) {
   __shared__ __align__(16) Smem sm;
   const int split = blockIdx.x, kvh = blockIdx.y, row = blockIdx.z;
@@ -96,7 +103,7 @@ __global__ void __launch_bounds__(kThreads) attend_kernel(AttendArgs a) {
   const int32_t end = min(count, begin + a.chunk);
   const int32_t kv_heads = a.kv.kv_heads;
 
-  // Q: the group's 12 query rows into the K buffer (rows 12..15 zero), then A fragments.
+  // Q: the group's query rows into the K buffer (the rest of the 16 zero), then A fragments.
   const __nv_bfloat16 *qsrc = a.q + (static_cast<size_t>(row) * a.q_heads + kvh * kGroup) * kHeadDim;
   for (int c = tid; c < kRowsM * (kHeadDim / 8); c += kThreads) {
     const int r = c / (kHeadDim / 8), part = c % (kHeadDim / 8);
@@ -249,6 +256,7 @@ __global__ void __launch_bounds__(kThreads) attend_kernel(AttendArgs a) {
 
 // With `gate`, the output gate of qsa.cu's gate_kernel on the combined value: the same two
 // roundings, so the same bits as combining, then gating in a launch of its own.
+template <int32_t kGroup>
 __global__ void combine_kernel(const float *partial_o, const float2 *partial_ml, int32_t kv_heads, int32_t splits,
                                int32_t q_heads, __nv_bfloat16 *out, const __nv_bfloat16 *gate) {
   const int row = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
@@ -403,7 +411,9 @@ int32_t splits_of(int32_t rows, int32_t kv_heads, int32_t width) {
 
 Status check_geometry(const Geometry &g) {
   if (g.head_dim != kHeadDim) return "sparse attention: head dim is not 256";
-  if (g.kv_heads <= 0 || g.q_heads != g.kv_heads * kGroup) return "sparse attention: GQA group is not 12";
+  if (g.kv_heads != kKvHeads || (g.q_heads != kFlashNextHeads.q_heads && g.q_heads != kQwen4Heads.q_heads)) {
+    return "sparse attention: GQA group is not 12 or 8 query heads over 2 KV heads";
+  }
   if (g.selection_width() <= 0) return "sparse attention: no selection width";
   return nullptr;
 }
@@ -413,7 +423,7 @@ int32_t splits_for(const Geometry &g, int32_t rows) { return splits_of(rows, g.k
 std::size_t partial_bytes(const Geometry &g, int32_t rows) {
   const int32_t splits = splits_for(g, rows);
   if (splits <= 1) return 0;
-  const size_t units = static_cast<size_t>(rows) * g.kv_heads * splits * kGroup;
+  const size_t units = static_cast<size_t>(rows) * g.q_heads * splits;
   return (units * kHeadDim * sizeof(float) + 255) / 256 * 256 + units * sizeof(float2);
 }
 
@@ -446,16 +456,28 @@ Status attend(const Geometry &g, const KvSource &kv, const Batch &batch, const _
   a.chunk = tiles_per_split * kTileTokens;
   a.out = out;
   if (splits > 1) {
-    const size_t units = static_cast<size_t>(rows) * g.kv_heads * splits * kGroup;
+    const size_t units = static_cast<size_t>(rows) * g.q_heads * splits;
     a.partial_o = static_cast<float *>(partials);
     a.partial_ml = reinterpret_cast<float2 *>(static_cast<char *>(partials) +
                                               (units * kHeadDim * sizeof(float) + 255) / 256 * 256);
   }
-  attend_kernel<<<dim3(splits, g.kv_heads, rows), kThreads, 0, stream>>>(a);
+  const bool flash_next = g.q_heads == kFlashNextHeads.q_heads;
+  const dim3 grid(splits, g.kv_heads, rows);
+  if (flash_next) {
+    attend_kernel<kFlashNextGroup><<<grid, kThreads, 0, stream>>>(a);
+  } else {
+    attend_kernel<kQwen4Group><<<grid, kThreads, 0, stream>>>(a);
+  }
   if (const Status st = launched("sparse attention: attend launch failed")) return st;
   if (splits > 1) {
-    combine_kernel<<<dim3(rows, g.q_heads), kHeadDim, 0, stream>>>(a.partial_o, a.partial_ml, g.kv_heads, splits,
-                                                                   g.q_heads, out, gate);
+    const dim3 heads(rows, g.q_heads);
+    if (flash_next) {
+      combine_kernel<kFlashNextGroup><<<heads, kHeadDim, 0, stream>>>(a.partial_o, a.partial_ml, g.kv_heads, splits,
+                                                                      g.q_heads, out, gate);
+    } else {
+      combine_kernel<kQwen4Group><<<heads, kHeadDim, 0, stream>>>(a.partial_o, a.partial_ml, g.kv_heads, splits,
+                                                                  g.q_heads, out, gate);
+    }
     return launched("sparse attention: combine launch failed");
   }
   return nullptr;

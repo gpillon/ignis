@@ -11,6 +11,7 @@
 #include "verify.h"
 
 #include "gdn.h"
+#include "heads.h"
 #include "ignis_seq_internal.h"
 #include "rope.cuh"
 
@@ -81,10 +82,11 @@ struct GdnRecordLayout {
   std::size_t key = 0, value = 0, gate = 0, conv = 0;
   std::size_t layer() const { return key + value + gate + conv; }
 };
-GdnRecordLayout gdn_layout(uint32_t rows) {
+GdnRecordLayout gdn_layout(int32_t value_heads, uint32_t rows) {
   const auto r = static_cast<std::size_t>(rows);
-  return {aligned(r * gdn::kKeyWidth * sizeof(__nv_bfloat16)), aligned(r * gdn::kValueWidth * sizeof(__nv_bfloat16)),
-          aligned(r * gdn::kValueHeads * sizeof(uint2)), aligned(r * gdn::kConvChannels * sizeof(__nv_bfloat16))};
+  return {aligned(r * gdn::kKeyWidth * sizeof(__nv_bfloat16)),
+          aligned(r * gdn::value_width(value_heads) * sizeof(__nv_bfloat16)),
+          aligned(r * value_heads * sizeof(uint2)), aligned(r * gdn::conv_channels(value_heads) * sizeof(__nv_bfloat16))};
 }
 
 // What the pass saves, per lane: every attention layer's tail, the n-gram conv columns, the ring
@@ -333,8 +335,9 @@ struct FoldArgs {
   int32_t width;  // columns per lane
 };
 
-// The vendored step's Access for Flash-Next: grid (value head, lane, layer * state tile), the
-// lane's slot and commit count from the device, each GDN layer's own state and records.
+// The vendored step's Access for the model's value heads: grid (value head, lane, layer * state
+// tile), the lane's slot and commit count from the device, each GDN layer's own state and records.
+template <int32_t kValueHeads>
 struct FoldAccess {
   const FoldArgs *a;
 
@@ -350,7 +353,7 @@ struct FoldAccess {
             layer_tile / (gd::kStateDim / gd::kBlockDv),
             state_tile,
             value_head,
-            value_head / static_cast<uint32_t>(gdn::kValueHeads / gdn::kQkHeads),
+            value_head / static_cast<uint32_t>(kValueHeads / gdn::kQkHeads),
             static_cast<uint32_t>(state_tile * gd::kBlockDv + warp * gd::kDvPerWarp),
             static_cast<uint32_t>(lane * gd::kQkPerLane)};
   }
@@ -369,7 +372,7 @@ struct FoldAccess {
   }
 
   __device__ __forceinline__ float *state_read_base(const gd::RecurrentCoordinates &coord) const {
-    constexpr int64_t kSlot = static_cast<int64_t>(gdn::kValueHeads) * gd::kStateDim * gd::kStateDim;
+    constexpr int64_t kSlot = static_cast<int64_t>(kValueHeads) * gd::kStateDim * gd::kStateDim;
     return a->recurrent[coord.layer] + static_cast<int64_t>(a->slots[coord.batch]) * kSlot +
            static_cast<int64_t>(coord.value_head) * gd::kStateDim * gd::kStateDim;
   }
@@ -381,11 +384,11 @@ struct FoldAccess {
   __device__ __forceinline__ const __nv_bfloat16 *value_ptr(const gd::RecurrentCoordinates &coord,
                                                             int32_t token) const {
     return record<__nv_bfloat16>(a->value, coord) +
-           (column(coord, token) * gdn::kValueHeads + coord.value_head) * gd::kStateDim;
+           (column(coord, token) * kValueHeads + coord.value_head) * gd::kStateDim;
   }
 
   __device__ __forceinline__ gd::RawGatePair load_gate(const gd::RecurrentCoordinates &coord, int32_t token) const {
-    return gd::load_record_gate(record<uint2>(a->gate, coord), column(coord, token) * gdn::kValueHeads + coord.value_head);
+    return gd::load_record_gate(record<uint2>(a->gate, coord), column(coord, token) * kValueHeads + coord.value_head);
   }
 
   __device__ __forceinline__ void store_final_state(const gd::RecurrentCoordinates &coord,
@@ -398,10 +401,10 @@ struct FoldAccess {
   }
 
   // The conv taps tail3(taps || inputs[0, commit)): one thread per channel over the first
-  // kConvChannels / 128 (value head, state tile) CTAs of the layer.
+  // conv channels / 128 (value head, state tile) CTAs of the layer.
   __device__ __forceinline__ void publish_final_conv_history(const gd::RecurrentCoordinates &coord,
                                                              int32_t commit) const {
-    constexpr int32_t kC = gdn::kConvChannels;
+    constexpr int32_t kC = gdn::conv_channels(kValueHeads);
     const int32_t tile_block = static_cast<int32_t>(coord.value_head) * (gd::kStateDim / gd::kBlockDv) + coord.state_tile;
     if (tile_block >= kC / 128) return;
     const int32_t channel = tile_block * 128 + coord.warp * ninfer::ops::kWarpSize + coord.lane;
@@ -430,8 +433,9 @@ struct FoldAccess {
 static_assert(ninfer::ops::kWarpSize * gd::kNumWarps == 128, "one fold CTA spans 128 conv channels");
 static_assert(gdn::kConvStateTaps == 3, "the fold's conv publish holds three taps");
 
+template <int32_t kValueHeads>
 __global__ void __launch_bounds__(ninfer::ops::kWarpSize *gd::kNumWarps, 2) fold_kernel(const __grid_constant__ FoldArgs args) {
-  const FoldAccess access{&args};
+  const FoldAccess<kValueHeads> access{&args};
   const gd::RecurrentCoordinates coord = access.coordinates();
   gd::recurrent_bf16_body<gd::RecurrentMode::Fold, true>(access, coord, args.width, access.active_columns(coord));
 }
@@ -531,7 +535,7 @@ Plan plan(const Geometry &g, int32_t kv_format, uint32_t lanes, uint32_t draft_t
   p.accept = aligned(ninfer::ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
                  g.vocab, 1, static_cast<int32_t>(draft_tokens), 1, static_cast<int32_t>(lanes))) +
              256;
-  p.gdn_records = static_cast<std::size_t>(gdn_layers) * gdn_layout(rows).layer();
+  p.gdn_records = static_cast<std::size_t>(gdn_layers) * gdn_layout(g.gdn_value_heads, rows).layer();
   p.indexer_records = static_cast<std::size_t>(attention_layers) *
                       aligned(static_cast<std::size_t>(rows) * g.indexer_kv_heads * g.indexer_head_dim * sizeof(__nv_bfloat16));
   p.saved = saved_layout(g, kv_format, lanes, ring_columns, attention_layers).bytes();
@@ -583,6 +587,7 @@ std::string refusal(const Geometry &g, uint32_t lanes, uint32_t draft_tokens, ui
     return "the verify round addresses at most " + std::to_string(kMaxAttentionLayers) + " attention and " +
            std::to_string(kMaxGdnLayers) + " GDN layers";
   }
+  if (const char *why = gdn::check_geometry(g)) return why;
   if (g.ngram_conv_state_columns() > kMaxNgramColumns ||
       max_columns_of(lanes, draft_tokens, row_budget) > static_cast<uint32_t>(g.ngram_conv_state_columns())) {
     return "the n-gram conv keeps " + std::to_string(g.ngram_conv_state_columns()) +
@@ -615,6 +620,7 @@ std::unique_ptr<State> create(const Geometry &g, int32_t kv_format, uint32_t lan
   st->axis_records = axis_records;
   st->attention_layers = attention_layers;
   st->gdn_layers = gdn_layers;
+  st->gdn_value_heads = g.gdn_value_heads;
   st->mtp = mtp;
   st->sizes = plan(g, kv_format, lanes, draft_tokens, row_budget, attention_layers, gdn_layers, mtp, axis_records);
   // GitHub #558 (ADR 0087): the records' room is lent, never a line of the plan.
@@ -657,7 +663,7 @@ std::unique_ptr<State> create(const Geometry &g, int32_t kv_format, uint32_t lan
     *error = std::string("the verify round's reservations: ") + e.what();
     return nullptr;
   }
-  const GdnRecordLayout layout = gdn_layout(rows);
+  const GdnRecordLayout layout = gdn_layout(g.gdn_value_heads, rows);
   auto *records = static_cast<unsigned char *>(st->gdn_records->p);
   st->records.valid_columns = static_cast<const int32_t *>(st->valid_columns->p);
   st->records.rows = static_cast<int32_t>(rows);
@@ -801,9 +807,14 @@ int32_t fold(const State &state, const Sections &sections, uint32_t lanes, uint3
   f.slots = slots;
   f.commit = static_cast<const int32_t *>(state.commit->p);
   f.width = static_cast<int32_t>(window + 1);
-  const dim3 fold_grid(static_cast<unsigned>(gdn::kValueHeads), static_cast<unsigned>(lanes),
+  const dim3 fold_grid(static_cast<unsigned>(state.gdn_value_heads), static_cast<unsigned>(lanes),
                        static_cast<unsigned>(sections.gdn_layers * (gd::kStateDim / gd::kBlockDv)));
-  fold_kernel<<<fold_grid, dim3(ninfer::ops::kWarpSize, gd::kNumWarps, 1), 0, stream>>>(f);
+  const dim3 fold_block(ninfer::ops::kWarpSize, gd::kNumWarps, 1);
+  if (state.gdn_value_heads == kFlashNextHeads.gdn_value_heads) {
+    fold_kernel<kFlashNextHeads.gdn_value_heads><<<fold_grid, fold_block, 0, stream>>>(f);
+  } else {
+    fold_kernel<kQwen4Heads.gdn_value_heads><<<fold_grid, fold_block, 0, stream>>>(f);
+  }
   return launched("verify commit: GDN fold", error) ? 0 : -1;
 }
 

@@ -1078,6 +1078,12 @@ add_executable(ignis_kernel_flash_next_score_bench bench_flash_next_score.cu)
 target_include_directories(ignis_kernel_flash_next_score_bench
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(ignis_kernel_flash_next_score_bench PRIVATE ignis_kernel ignis_vendor)
+# The GDN and the QSA attention layer at one model's geometry, timed, with a digest of their bits
+# (GitHub #799): a tool, NOT a CTest.
+add_executable(ignis_kernel_flash_next_layers_bench bench_flash_next_layers.cu)
+target_include_directories(ignis_kernel_flash_next_layers_bench
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(ignis_kernel_flash_next_layers_bench PRIVATE ignis_kernel ignis_vendor)
 # The token embedding and the head (kernel/src/flash_next/embed_head.cu). GPU.
 add_executable(ignis_kernel_flash_next_embed_head_test test_flash_next_embed_head.cu)
 target_include_directories(ignis_kernel_flash_next_embed_head_test
@@ -1220,6 +1226,18 @@ endforeach()
 # Spec flash-next/04 acceptance 7: the hq route against the BF16 route on real Flash-Next KV rows.
 target_compile_definitions(ignis_kernel_flash_next_sparse_attention_hq_test PRIVATE
   IGNIS_HQ_KV_FLASH_NEXT_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/hq_kv_rows_flash_next.bin")
+# GitHub #799: the attention and GDN tests again at Qwen4-35B-A3B's dimensions
+# (flash_next_test_geometry.h), the recorded rotations and the real KV rows included. GPU.
+foreach(name IN ITEMS gdn qsa verify rope mrope indexer sparse_attention sparse_attention_hq)
+  add_executable(ignis_kernel_flash_next_${name}_qwen4_test test_flash_next_${name}.cu)
+  target_include_directories(ignis_kernel_flash_next_${name}_qwen4_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+  target_compile_definitions(ignis_kernel_flash_next_${name}_qwen4_test PRIVATE IGNIS_TEST_QWEN4_35B_A3B
+    IGNIS_FLASH_NEXT_INDEXER_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/flash_next_indexer/indexer_ref_qwen4.bin"
+    IGNIS_FLASH_NEXT_MROPE_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/flash_next_mrope/mrope_ref.bin"
+    IGNIS_HQ_KV_FLASH_NEXT_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/hq_kv_rows_flash_next.bin")
+  target_link_libraries(ignis_kernel_flash_next_${name}_qwen4_test PRIVATE ignis_kernel ignis_vendor)
+  add_test(NAME ignis_kernel_flash_next_${name}_qwen4_test COMMAND ignis_kernel_flash_next_${name}_qwen4_test)
+endforeach()
 
 # --- the image model's kernels (spec image-model/02, GitHub #319): OURS -----------------------
 #
