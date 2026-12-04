@@ -422,9 +422,9 @@ def test_the_experts_step_runs_without_autograd(ckpt, seeds):
     assert err["moe_db"] == -20.0 and [h["class"] for h in hashes] == ["gu-2", "dn-2"]
 
 
-def test_the_published_weights_come_from_the_folder_of_downloaded_files_when_one_is_named(monkeypatch, ckpt):
+def test_the_published_weights_come_from_the_folder_of_downloaded_files_when_one_is_named(monkeypatch):
     import fetch
-    asked = []
+    ckpt, asked = checkpoint.QWEN4_35B_A3B, []
     monkeypatch.setattr(fetch, "Source", lambda *a, **k: asked.append((a, k)))
     ch.source(ckpt, weights_dir="X")
     ch.source(ckpt, hub="H")
