@@ -6,11 +6,12 @@ import numpy as np
 import pytest
 import torch
 
-import convert_head as ch
+import convert_head as ch  # puts the trunk converter on the path
+import checkpoint
 import layout
 import nonexpert
 
-# The checkpoint's 31 mtp.* tensors (revision de4b8e4), the two fused expert tensors last.
+# Flash-Next's 31 mtp.* tensors (revision de4b8e4), the two fused expert tensors last.
 CHECKPOINT = {
     "mtp.hyper_connection_mixer.hc_norm.weight": [10240],
     "mtp.hyper_connection_mixer.input_mix_weight_down.weight": [320, 10240],
@@ -44,6 +45,50 @@ CHECKPOINT = {
     "mtp.layers.0.mlp.experts.gate_up_proj": [512, 1280, 2560],
     "mtp.layers.0.mlp.experts.down_proj": [512, 2560, 640],
 }
+# Qwen4-35B-A3B's (revision 849378c), read from its safetensors headers.
+QWEN4 = {
+    "mtp.hyper_connection_mixer.hc_norm.weight": [8192],
+    "mtp.hyper_connection_mixer.input_mix_weight_down.weight": [256, 8192],
+    "mtp.hyper_connection_mixer.input_mix_weight_up.weight": [8192, 256],
+    "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight": [4, 8192],
+    "mtp.layers.0.attn_hyper_connection.hc_norm.weight": [8192],
+    "mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight": [256, 8192],
+    "mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight": [8192, 256],
+    "mtp.layers.0.mlp.gate.weight": [256, 2048],
+    "mtp.layers.0.mlp.shared_expert_gate.weight": [1, 2048],
+    "mtp.layers.0.mlp.shared_expert.gate_proj.weight": [512, 2048],
+    "mtp.layers.0.mlp.shared_expert.up_proj.weight": [512, 2048],
+    "mtp.layers.0.mlp.shared_expert.down_proj.weight": [2048, 512],
+    "mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight": [4, 8192],
+    "mtp.layers.0.mlp_hyper_connection.hc_norm.weight": [8192],
+    "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight": [256, 8192],
+    "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight": [8192, 256],
+    "mtp.layers.0.self_attn.indexer.index_qk_proj.weight": [640, 2048],
+    "mtp.layers.0.self_attn.indexer.k_layernorm.weight": [128],
+    "mtp.layers.0.self_attn.indexer.q_layernorm.weight": [128],
+    "mtp.layers.0.self_attn.k_norm.weight": [256],
+    "mtp.layers.0.self_attn.o_proj.weight": [2048, 4096],
+    "mtp.layers.0.self_attn.k_proj.weight": [512, 2048],
+    "mtp.layers.0.self_attn.q_proj.weight": [8192, 2048],
+    "mtp.layers.0.self_attn.v_proj.weight": [512, 2048],
+    "mtp.layers.0.self_attn.q_norm.weight": [256],
+    "mtp.pre_fc_norm_embedding.weight": [2048],
+    "mtp.pre_fc_norm_hidden.weight": [8192],
+    "mtp.fc_embedding.weight": [2048, 2048],
+    "mtp.fc_hidden.weight": [2048, 2048],
+    "mtp.layers.0.mlp.experts.gate_up_proj": [256, 1024, 2048],
+    "mtp.layers.0.mlp.experts.down_proj": [256, 2048, 512],
+}
+# The config each checkpoint publishes (the engine's geometry tests read the same copies).
+CONFIGS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "crates", "artifact", "tests", "fixtures",
+                       "configs")
+HEADS = [pytest.param(checkpoint.FLASH_NEXT, CHECKPOINT, "qwen3_8_flash_next.json", id="flash-next"),
+         pytest.param(checkpoint.QWEN4_35B_A3B, QWEN4, "qwen4_35b_a3b.json", id="qwen4")]
+
+
+def published(name):
+    with open(os.path.join(CONFIGS, name), encoding="utf-8") as f:
+        return json.load(f)["text_config"]
 # The Rust inventory's FP8 set (crates/artifact/src/flash_next.rs, mtp_entries' test).
 FP8 = {"mtp.fc_embedding.weight", "mtp.fc_hidden.weight",
        "mtp.hyper_connection_mixer.input_mix_weight_down.weight", "mtp.hyper_connection_mixer.input_mix_weight_up.weight",
@@ -57,7 +102,34 @@ FP8 = {"mtp.fc_embedding.weight", "mtp.fc_hidden.weight",
        "mtp.layers.0.mlp.shared_expert.up_proj.weight", "mtp.layers.0.mlp.shared_expert.down_proj.weight"}
 
 
-def test_the_trunk_rule_on_layer_local_names_gives_the_contracts_formats():
+@pytest.mark.parametrize("ckpt,tensors,config", HEADS)
+def test_the_head_is_the_layer_the_published_config_states(ckpt, tensors, config):
+    """The config a checkpoint publishes builds a head its own `mtp.*` tensors fit: one full-attention
+    layer, with the trunk's streams, experts and indexer."""
+    import mtp
+    cfg = mtp.layer_config(published(config))
+    weights = {n[len("mtp."):]: torch.empty(s, dtype=torch.bfloat16, device="meta") for n, s in tensors.items()}
+    hidden = ckpt.geometry.hidden
+    head = mtp.Head(cfg, weights, torch.empty(16, hidden, device="meta"), torch.empty(16, hidden, device="meta"), device="meta")
+    assert (head.H, head.S) == (hidden, ckpt.geometry.streams)
+    assert cfg.num_experts_per_tok == ckpt.geometry.experts_per_token
+
+
+@pytest.mark.parametrize("ckpt,tensors,config", HEADS)
+def test_a_head_is_made_from_its_own_checkpoints_config(ckpt, tensors, config):
+    """The header cache of another checkpoint is refused by name, not read as this one's."""
+    class Source:
+        def _json_cached(self, name):
+            assert name == "config.json"
+            return {"text_config": published(config)}
+    assert ch.text_config(Source(), ckpt) == published(config)
+    other = next(c for c in checkpoint.CHECKPOINTS.values() if c is not ckpt)
+    with pytest.raises(ValueError, match=f"{other.repo}.*{other.name}"):
+        ch.text_config(Source(), other)
+
+
+@pytest.mark.parametrize("CHECKPOINT", [CHECKPOINT, QWEN4], ids=["flash-next", "qwen4"])
+def test_the_trunk_rule_on_layer_local_names_gives_the_contracts_formats(CHECKPOINT):
     encodings = {}
     for name, shape in CHECKPOINT.items():
         local, prefix = ch.split_name(name)
@@ -106,24 +178,26 @@ def test_the_chunks_are_written_valid_tokens_only_in_corpus_order(tmp_path):
     assert kind.tolist() == [1] * 9 + [0] * 3
 
 
-def test_the_shim_runs_the_trunks_zero_token_fallback(tmp_path):
+@pytest.mark.parametrize("ckpt", checkpoint.CHECKPOINTS.values(), ids=list(checkpoint.CHECKPOINTS))
+def test_the_shim_runs_the_trunks_zero_token_fallback(tmp_path, ckpt):
     """The trunk converter's expert step reads its Conversion through these attributes; an expert
     no calibration entry reached gets the layer H (gate/up) and the all-entry moment (down)."""
     cal = np.array([True] * 6 + [False] * 2)
-    shim = ch._shim("cpu", 3.0, str(tmp_path), cal, ~cal, np.zeros(2, np.int64), ["code"])
+    shim = ch._shim(ckpt, "cpu", 3.0, str(tmp_path), cal, ~cal, np.zeros(2, np.int64), ["code"])
     torch.manual_seed(0)
-    X = torch.randn(8, 2560).bfloat16()
-    Hl = torch.eye(2560)
-    Wgu = torch.randn(2, 1280, 2560).bfloat16() * 0.02
-    Hg = torch.zeros(2, 2560, 2560)
-    Hg[1] = 2 * torch.eye(2560)
-    Hd = torch.zeros(2, 640, 640)
+    hidden, width = ckpt.geometry.hidden, ckpt.geometry.expert_width
+    X = torch.randn(8, hidden).bfloat16()
+    Hl = torch.eye(hidden)
+    Wgu = torch.randn(2, 2 * width, hidden).bfloat16() * 0.02
+    Hg = torch.zeros(2, hidden, hidden)
+    Hg[1] = 2 * torch.eye(hidden)
+    Hd = torch.zeros(2, width, width)
     rec = {}
     Qg, Qd = shim._fallback_hessians(X, Hl, Wgu, Hg, Hd, 0, rec)
     assert rec["hessian_fallback"] == [0]
     assert torch.equal(Qg[0], Hl) and torch.equal(Qg[1], Hg[1])
     y = X[:6].float() @ Wgu[0].float().T
-    a = torch.nn.functional.silu(y[:, :640]) * y[:, 640:]
+    a = torch.nn.functional.silu(y[:, :width]) * y[:, width:]
     torch.testing.assert_close(Qd[0], a.T @ a / 6)
 
 
@@ -193,36 +267,43 @@ def test_the_shim_carries_every_attribute_the_trunks_expert_step_reads(tmp_path)
     import re
     from pipeline import Conversion
     cal = np.array([True, False])
-    shim = ch._shim("cpu", 3.0, str(tmp_path), cal, ~cal, np.zeros(1, np.int64), ["code"])
+    shim = ch._shim(checkpoint.QWEN4_35B_A3B, "cpu", 3.0, str(tmp_path), cal, ~cal, np.zeros(1, np.int64), ["code"])
     for f in ("_convert_experts", "_fallback_hessians", "_decode_experts", "_moe_error"):
         for attr in set(re.findall(r"self\.(\w+)", inspect.getsource(getattr(Conversion, f)))):
             assert hasattr(shim, attr), f"{f} reads self.{attr}"
     assert shim.args.budget == 3.0
+    assert (shim.g.experts, shim.g.expert_width, shim.g.layers) == (256, 512, 40)
+    assert not shim.study, "the study's baselines are Flash-Next's"
 
 
-def test_the_inputs_are_checked_before_any_gpu_work(tmp_path):
+@pytest.mark.parametrize("ckpt,width", [(checkpoint.FLASH_NEXT, 10240), (checkpoint.QWEN4_35B_A3B, 8192)],
+                         ids=["flash-next", "qwen4"])
+def test_the_inputs_are_checked_before_any_gpu_work(tmp_path, ckpt, width):
     main = tmp_path / "model" / "main-v2.ninfer"
     main.parent.mkdir()
-    main.write_bytes(b"main")
+    _write_container(main, {}, {}, ckpt.name)
     calib = tmp_path / "calib"
     m = ch.export_chunks(_chunks()[:2], str(calib))
     with pytest.raises(RuntimeError, match="tap.json is missing"):
-        ch.check_inputs(str(calib), m["chunks"], str(main))
+        ch.check_inputs(str(calib), m["chunks"], str(main), ckpt)
     tap = {"model_dir": str(main.parent), "artifact": "other-v2.ninfer", "kv_format": "hq-e8-2b", "chunks": 2}
     (calib / "tap.json").write_text(json.dumps(tap))
     with pytest.raises(RuntimeError, match="tapped from"):
-        ch.check_inputs(str(calib), m["chunks"], str(main))
+        ch.check_inputs(str(calib), m["chunks"], str(main), ckpt)
     (calib / "tap.json").write_text(json.dumps({**tap, "artifact": main.name}))
     with pytest.raises(RuntimeError, match="c000.stacks.bf16 is missing"):
-        ch.check_inputs(str(calib), m["chunks"], str(main))
+        ch.check_inputs(str(calib), m["chunks"], str(main), ckpt)
     for c in m["chunks"]:
-        (calib / f"{c['name']}.stacks.bf16").write_bytes(bytes(c["tokens"] * ch.WIDTH * 2))
-    assert ch.check_inputs(str(calib), m["chunks"], str(main))["kv_format"] == "hq-e8-2b"
+        (calib / f"{c['name']}.stacks.bf16").write_bytes(bytes(c["tokens"] * width * 2))
+    assert ch.check_inputs(str(calib), m["chunks"], str(main), ckpt)["kv_format"] == "hq-e8-2b"
     with pytest.raises(RuntimeError, match="does not exist"):
-        ch.check_inputs(str(calib), m["chunks"], str(tmp_path / "gone.ninfer"))
+        ch.check_inputs(str(calib), m["chunks"], str(tmp_path / "gone.ninfer"), ckpt)
+    _write_container(main, {}, {}, "another-model")
+    with pytest.raises(RuntimeError, match=f"another-model.*{ckpt.name}"):
+        ch.check_inputs(str(calib), m["chunks"], str(main), ckpt)
 
 
-def _write_container(path, tensors, records):
+def _write_container(path, tensors, records, model_id="qwen3.8-flash-next-mtp", shapes=layout.SHAPES):
     """A minimal v2 container (the reader's framing): tensors {name: (format, shape, bytes)} then
     expert records {(expert, proj): (k2, record)} under the companion's names."""
     import struct
@@ -238,11 +319,11 @@ def _write_container(path, tensors, records):
     for name, (fmt, shape, body) in tensors.items():
         put(name, fmt, shape, "row-scale-v1" if fmt.startswith("FP8") else "contiguous-le-v1", body)
     for (e, p), (k2, rec) in records.items():
-        i, o = layout.SHAPES[p]
+        i, o = shapes[p]
         fmt = {v: k for k, v in container.K2_OF_FORMAT.items()}[k2]
         put(f"mtp.layers.0.mlp.experts.{e}.{container.PROJ_NAME[p]}", fmt, (o, i), "trellis-tile16-v1",
-            layout.record_payload(p, k2, rec))
-    js = json.dumps({"identity": {"model_id": "qwen3.8-flash-next-mtp", "weights_id": "w"}, "objects": objects}).encode()
+            layout.record_payload(p, k2, rec, shapes))
+    js = json.dumps({"identity": {"model_id": model_id, "weights_id": "w"}, "objects": objects}).encode()
     head = container.MAGIC + struct.pack("<Q", len(js)) + js
     path.write_bytes(head + bytes(-len(head) % 4096) + payload)
 
@@ -283,36 +364,44 @@ def test_ac2_passes_within_three_hundredths_of_alpha_1():
     assert not ch.verdict(summary(0.031), "bf16")["pass"]
 
 
-def test_the_quantized_head_puts_every_decoded_projection_in_its_fused_slot(tmp_path):
+@pytest.mark.parametrize("ckpt", checkpoint.CHECKPOINTS.values(), ids=list(checkpoint.CHECKPOINTS))
+def test_the_quantized_head_puts_every_decoded_projection_in_its_fused_slot(tmp_path, ckpt):
     """Expert e's decoded gate/up and down land at row e of the checkpoint's fused tensors; the
     non-experts come back under their names without the prefix."""
     import fp8
     from test_layout import fake_record
-    recs = {(e, p): (k2, fake_record(p, k2, 10 * e + k2)) for e in range(2) for p, k2 in (("gu", 6), ("dn", 5))}
+    shapes = ckpt.geometry.shapes
+    recs = {(e, p): (k2, fake_record(p, k2, 10 * e + k2, shapes)) for e in range(2) for p, k2 in (("gu", 6), ("dn", 5))}
     w = torch.randn(16, 32)
     _write_container(tmp_path / "c.ninfer", {"mtp.fc_hidden.weight": ("FP8_E4M3FN_ROW_BF16S", (16, 32), fp8.encode(w))},
-                     recs)
+                     recs, shapes=shapes)
 
     def decode(rec, k2, proj, dev):        # a stand-in for the CUDA oracle: tags the record
-        i, o = layout.SHAPES[proj]
+        i, o = shapes[proj]
         return torch.full((o, i), float(rec["suh"][0]) + k2)
     out = ch.quantized_head_weights(str(tmp_path / "c.ninfer"), "cpu", decode)
     assert set(out) == {"fc_hidden.weight", *ch.EXPERTS}
     gu, dn = out[ch.EXPERTS[0]], out[ch.EXPERTS[1]]
-    assert gu.shape == (2, 1280, 2560) and dn.shape == (2, 2560, 640)
+    hidden, width = ckpt.geometry.hidden, ckpt.geometry.expert_width
+    assert gu.shape == (2, 2 * width, hidden) and dn.shape == (2, hidden, width)
     for e in range(2):
         for p, t in (("gu", gu), ("dn", dn)):
             k2, rec = recs[(e, p)]
             assert torch.all(t[e] == torch.tensor(float(rec["suh"][0]) + k2).bfloat16())
 
 
-def test_the_experts_step_runs_without_autograd():
-    """The head layer's parameters require grad: outside no_grad the trunk's expert step would keep
+@pytest.mark.parametrize("ckpt,seeds", [(checkpoint.FLASH_NEXT, 48), (checkpoint.QWEN4_35B_A3B, 40)], ids=["flash-next", "qwen4"])
+def test_the_experts_step_runs_without_autograd(ckpt, seeds):
+    """The seeds are the trunk's rule at the first layer past the trunk, so none is a trunk layer's.
+    The head layer's parameters require grad: outside no_grad the trunk's expert step would keep
     every expert's activations for a backward pass (the 2026-10-06 run died of it, out of VRAM)."""
     seen = []
 
     class Shim:
+        g = ckpt.geometry
+
         def _convert_experts(self, L, layer, X, ridx, rw, d, rec, tm):
+            assert L == seeds
             seen.append(torch.is_grad_enabled())
             rec["k2"] = {"gu": [4], "dn": [4]}
             return {}

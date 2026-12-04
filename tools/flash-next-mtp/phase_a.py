@@ -1,7 +1,7 @@
 """Spec flash-next/07 phase A: the MTP head's acceptance on the engine's own states, and the
 pre-registered GO / NO-GO.
 
-    python phase_a.py run --corpus <dir> --out <results.json>
+    python phase_a.py run [--model qwen4-35b-a3b] --corpus <dir> --out <results.json>
     python phase_a.py project --alpha <results.json> --cost <dir>/cost.json
 
 `run` reads what the engine's example `flash_next_mtp_phase_a corpus` wrote (per text: the
@@ -27,18 +27,16 @@ import argparse
 import json
 import math
 import os
-import sys
 import time
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 
+import convert_head  # puts the trunk converter on the path
+import checkpoint
 import mtp
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-CONVERTER = os.path.join(HERE, "..", "flash-next-converter")
-HUB_CACHE = "F:/ai/models/Qwen3.8-Flash-Next-ignis/work/state/hub"
 DRAFTS = 4
 
 # The pre-registered projection (spec 07, Acceptance 1).
@@ -46,12 +44,13 @@ R1_MS, C_MS, D_MS, GO = 15.3, 3.8, 0.9, 1.20
 
 
 # ---------------------------------------------------------------------------------- inputs
-def fetch_head():
-    """The BF16 head and the trunk tensors it needs, into RAM, plus the text config."""
-    sys.path.insert(0, CONVERTER)
+def fetch_head(model):
+    """The BF16 head of the checkpoint `model` and the trunk tensors it needs, into RAM, plus the
+    text config."""
     from fetch import Source
-    src = Source(HUB_CACHE)
-    text = src._json_cached("config.json")["text_config"]
+    ckpt = checkpoint.CHECKPOINTS[model]
+    src = Source(convert_head.hub_cache(ckpt), ckpt.repo, ckpt.revision)
+    text = convert_head.text_config(src, ckpt)
     began = time.time()
     weights = src.load("mtp.")
     trunk = {
@@ -227,7 +226,7 @@ def check_against_hf(head, stacks, tokens, n=300, lasts=(150, 151, 152, 153)):
 # ---------------------------------------------------------------------------------- run
 def run(args):
     dev = "cuda"
-    text, weights, trunk = fetch_head()
+    text, weights, trunk = fetch_head(args.model)
     cfg = mtp.layer_config(text)
     head = mtp.Head(cfg, weights, trunk["embed"], trunk["lm_head"], device=dev)
     from transformers.models.qwen4_exp import modeling_qwen4_exp as hf
@@ -371,6 +370,7 @@ def main():
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
+    r.add_argument("--model", default=checkpoint.FLASH_NEXT.name, choices=tuple(checkpoint.CHECKPOINTS))
     r.add_argument("--corpus", required=True)
     r.add_argument("--out", required=True)
     q = sub.add_parser("project")

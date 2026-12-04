@@ -1,12 +1,16 @@
 """Spec flash-next/07 phase B: the MTP head's companion container (flash-next-layout.md §13).
 
     python convert_head.py chunks --ood-dir <real/ood> --windows-dir <kld windows> --out <calib>
-    flash_next_mtp_calibration <calib>              (the engine example: the tapped stacks)
-    python convert_head.py run --calib <calib> --work <work-mtp> --main <main .ninfer> --lock-owner <name>
+    flash_next_mtp_calibration <calib> <main .ninfer>   (the engine example: the tapped stacks)
+    python convert_head.py run [--model qwen4-35b-a3b] --calib <calib> --work <work-mtp> --main <main .ninfer>
     ignis-artifact-pack --family mtp --work <work-mtp> --pair-main <main .ninfer>
-    python convert_head.py verify --artifact <companion> --main <main .ninfer> --lock-owner <name>
-    python convert_head.py alpha --artifact <companion> --corpus <phase A corpus> --bf16 <phase A alpha.json>
-                                 --out <json> --lock-owner <name> [--trunk bf16|main --main <main .ninfer>]
+    python convert_head.py verify --artifact <companion> --main <main .ninfer>
+    python convert_head.py alpha [--model ...] --artifact <companion> --corpus <phase A corpus>
+                                 --bf16 <phase A alpha.json> --out <json> [--trunk bf16|main --main <main .ninfer>]
+
+`run`, `verify` and `alpha` use the GPU: start each with `make gpu-run CMD='...'`, or name the owner the
+swarm's lock is held under (--lock-owner). `--model` names the checkpoint: Qwen3.8-Flash-Next, the
+default, or Qwen4-35B-A3B, whose head has the same tensors at that model's own sizes.
 
 `chunks` writes the trunk's calibration corpus (the converter's own, in its order) as one token
 file per chunk, its `valid` tokens only, and `chunks.json`. The engine prefills every chunk with
@@ -54,10 +58,6 @@ import layout  # noqa: E402
 SCHEMA = "flash-next-mtp-converter-v1"
 PREFIX = "mtp."
 LAYER_PREFIX = "mtp.layers.0."
-# The trunk's seed rule (L * 10000 + proj * 1000 + expert) at layer index 48: no MTP seed equals a
-# trunk layer's (flash-next-layout.md §13.4).
-MTP_LAYER = 48
-WIDTH = 4 * 2560
 HEAD = {"comb": "a", "norm": "a", "chain": "a", "idx": "own"}
 EXPERTS = ("layers.0.mlp.experts.gate_up_proj", "layers.0.mlp.experts.down_proj")
 
@@ -109,6 +109,21 @@ def paired(ok_bf16, ok_q):
     return [float(d.mean()), float(1.96 * d.std(ddof=1) / math.sqrt(len(d)))]
 
 
+def hub_cache(ckpt):
+    """Where the checkpoint's conversion keeps its header cache (convert.py's default --out)."""
+    return f"F:/ai/models/{ckpt.repo.split('/')[1]}-ignis/work/state/hub"
+
+
+def text_config(src, ckpt):
+    """The text config the fetched checkpoint publishes, which must be `ckpt`'s: a header cache is one
+    checkpoint's, and another's would be read without a word."""
+    text = src._json_cached("config.json")["text_config"]
+    if checkpoint.Geometry.of(text) != ckpt.geometry:
+        raise ValueError(f"the config fetched for {ckpt.repo} does not state the dimensions of {ckpt.name}: "
+                         f"is --hub another checkpoint's cache?")
+    return text
+
+
 def alphas(counts):
     """alpha_j from summed [n_j, ok_j] pairs."""
     return [k / n if n else 0.0 for n, k in counts]
@@ -133,11 +148,11 @@ class _Shim(types.SimpleNamespace):
     """What the trunk converter's expert step reads of its Conversion, for the one MTP layer."""
 
 
-def _shim(dev, budget, work, cal, test, kind, kinds):
+def _shim(ckpt, dev, budget, work, cal, test, kind, kinds):
     import torch
     import trellis
     from pipeline import Conversion
-    s = _Shim(g=checkpoint.FLASH_NEXT.geometry, study=True, dev=dev, args=types.SimpleNamespace(budget=budget), exl3_debug=trellis.debug_dir(work),
+    s = _Shim(g=ckpt.geometry, study=ckpt is checkpoint.FLASH_NEXT, dev=dev, args=types.SimpleNamespace(budget=budget), exl3_debug=trellis.debug_dir(work),
               cal_mask=torch.from_numpy(cal).to(dev), tmask=torch.from_numpy(test).to(dev),
               test_kind=torch.from_numpy(kind).to(dev), kind_names=kinds)
     for f in ("_convert_experts", "_fallback_hessians", "_decode_experts", "_moe_error"):
@@ -179,11 +194,16 @@ def _moe_inputs(head, calib, chunks, dev, batch=1024):
     return torch.cat(xs), torch.cat(ri), torch.cat(rw)
 
 
-def check_inputs(calib, chunks, main):
-    """Everything the GPU work reads, before it starts: the main container, the tap's record of
-    the container its states came from, and every chunk's stacks at its size. Returns tap.json."""
+def check_inputs(calib, chunks, main, ckpt):
+    """Everything the GPU work reads, before it starts: the main container, which must be `ckpt`'s
+    model, the tap's record of the container its states came from, and every chunk's stacks at its
+    size. Returns tap.json."""
+    import container
     if not os.path.isfile(main):
         raise RuntimeError(f"the main container {main} does not exist")
+    model = container.Container(main).directory["identity"]["model_id"]
+    if model != ckpt.name:
+        raise RuntimeError(f"{main} is {model}'s container, the head is {ckpt.name}'s (--model)")
     tap_path = os.path.join(calib, "tap.json")
     if not os.path.isfile(tap_path):
         raise RuntimeError(f"{tap_path} is missing: the engine example has not finished the tap")
@@ -191,9 +211,10 @@ def check_inputs(calib, chunks, main):
     tapped = os.path.join(tap["model_dir"], tap["artifact"])
     if not os.path.isfile(tapped) or not os.path.samefile(tapped, main):
         raise RuntimeError(f"the states were tapped from {tapped}, the head is paired with {main}")
+    width = ckpt.geometry.streams * ckpt.geometry.hidden
     for c in chunks:
         path = os.path.join(calib, c["name"] + ".stacks.bf16")
-        want = c["tokens"] * WIDTH * 2
+        want = c["tokens"] * width * 2
         if not os.path.isfile(path) or os.path.getsize(path) != want:
             raise RuntimeError(f"{path} is missing or not {want} bytes")
     return tap
@@ -229,12 +250,15 @@ def _experts_step(shim, layer, X, ridx, rw, d, tm):
     its record, the MoE error and every decoded projection's sha256. Without autograd, as the
     trunk's pass runs it (the layer's parameters require grad)."""
     import torch
+    # The trunk's seed rule (L * 10000 + proj * 1000 + expert) at the first layer index past the
+    # trunk's: no MTP seed equals a trunk layer's (flash-next-layout.md §13.4).
+    L = shim.g.layers
     with torch.no_grad():
-        rec = {"layer": MTP_LAYER}
-        moe = shim._convert_experts(MTP_LAYER, layer, X, ridx, rw, d, rec, tm)
+        rec = {"layer": L}
+        moe = shim._convert_experts(L, layer, X, ridx, rw, d, rec, tm)
         torch.cuda.empty_cache()
         ta = time.time()
-        gq, dq, _, _ = shim._decode_experts(d, MTP_LAYER, False)
+        gq, dq, _, _ = shim._decode_experts(d, L, False)
         hashes = decode_hashes(gq, dq, rec["k2"])
         tm["decode"] = time.time() - ta
         err = {"layer": 0}     # _moe_error looks up the trunk's run 6 / run 8 baselines, none apply here
@@ -242,16 +266,27 @@ def _experts_step(shim, layer, X, ridx, rw, d, tm):
     return rec, err, hashes
 
 
+def write_tensors(d, weights):
+    """The head's non-expert tensors in the trunk's encodings, and their list (`tensors.json`)."""
+    import nonexpert
+    entries = []
+    for name, t in sorted(weights.items()):
+        if name not in EXPERTS:
+            local, prefix = split_name(PREFIX + name)
+            entries.append(nonexpert.write_tensor(d, local, t, prefix=prefix))
+    layout.write_json_atomic(os.path.join(d, "tensors.json"), {"tensors": entries})
+
+
 def cmd_run(a):
     import torch
     import container
     import fetch
     import finish
-    import nonexpert
     import preflight
     import mtp
+    ckpt = checkpoint.CHECKPOINTS[a.model]
     chunks = json.load(open(os.path.join(a.calib, "chunks.json")))["chunks"]
-    tap = check_inputs(a.calib, chunks, a.main)
+    tap = check_inputs(a.calib, chunks, a.main, ckpt)
     preflight.check_gpu(a.lock_owner)
     preflight.cap_vram(a.vram_gb)
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -276,8 +311,8 @@ def cmd_run(a):
     # Only the head is fetched; the token embedding is the main container's, as the engine
     # serves it (FP8 decoded).
     ta = time.time()
-    src = fetch.Source(a.hub)
-    text = src._json_cached("config.json")["text_config"]
+    src = fetch.Source(a.hub or hub_cache(ckpt), ckpt.repo, ckpt.revision)
+    text = text_config(src, ckpt)
     weights = src.load(PREFIX)
     embed = container_tensor(container.Container(a.main), "embed_tokens.weight")
     tm["fetch"] = time.time() - ta
@@ -285,12 +320,7 @@ def cmd_run(a):
         raise RuntimeError(f"the checkpoint has {len(weights)} mtp.* tensors, the contract 31")
 
     ta = time.time()
-    entries = []
-    for name, t in sorted(weights.items()):
-        if name not in EXPERTS:
-            local, prefix = split_name(PREFIX + name)
-            entries.append(nonexpert.write_tensor(d, local, t, prefix=prefix))
-    layout.write_json_atomic(os.path.join(d, "tensors.json"), {"tensors": entries})
+    write_tensors(d, weights)
     tm["write"] += time.time() - ta
 
     # The head reads no logits here: the output head is a one-row stand-in.
@@ -304,7 +334,7 @@ def cmd_run(a):
         raise RuntimeError(f"{X.shape[0]} entries, the chunks give {len(cal)}")
     tm["moe_inputs"] = time.time() - ta
     head.embed = None          # the combine is done; the experts step needs the layer only
-    shim = _shim(dev, a.budget, a.work, cal, test, kind, kinds)
+    shim = _shim(ckpt, dev, a.budget, a.work, cal, test, kind, kinds)
     rec, err, hashes = _experts_step(shim, head.layer, X, ridx, rw, d, tm)
     del X, ridx, rw
 
@@ -321,14 +351,14 @@ def cmd_run(a):
         "schema": SCHEMA,
         "status": "complete",
         "verdict": "PASS" if budget_ok else "FAIL",
-        "source": {"repo": fetch.REPO, "revision": fetch.REVISION, "tensors": 31, "prefix": PREFIX},
+        "source": {"repo": ckpt.repo, "revision": ckpt.revision, "tensors": 31, "prefix": PREFIX},
         "pair": {"main": {"file": os.path.basename(a.main), "file_sha256": main_sha["sha"]}},
         "head": HEAD,
         "converter": {"commit": _git("rev-parse", "HEAD"),
                       "dirty": bool(_git("status", "--porcelain", "--", "tools/flash-next-mtp",
                                          "tools/flash-next-converter")),
                       "command": " ".join(sys.argv),
-                      "seed_rule": f"exllamav3 seed {MTP_LAYER}*10000 + proj*1000 + expert (proj 0 gate/up, 1 down)"},
+                      "seed_rule": f"exllamav3 seed {ckpt.geometry.layers}*10000 + proj*1000 + expert (proj 0 gate/up, 1 down)"},
         "versions": {"exllamav3": md.version("exllamav3"), "transformers": md.version("transformers"),
                      "torch": torch.__version__, "python": platform.python_version()},
         "quantizer": {"codebook": "mul1", "apply_out_scales": True, "K_set": [k / 2 for k in layout.K2_SET],
@@ -376,11 +406,12 @@ def expert_record(c, expert, proj):
     import container
     o = c.objects[f"{LAYER_PREFIX}mlp.experts.{expert}.{container.PROJ_NAME[proj]}"]
     k2 = container.K2_OF_FORMAT[o["format"]]
-    if o["bytes"] != layout.record_bytes(proj, k2):
+    shapes = {proj: tuple(reversed(o["shape"]))}     # the container's are (out, in)
+    if o["bytes"] != layout.record_bytes(proj, k2, shapes):
         raise ValueError(f"{o['name']}: {o['bytes']} bytes, a {proj} K={k2 / 2:g} record is "
-                         f"{layout.record_bytes(proj, k2)}")
+                         f"{layout.record_bytes(proj, k2, shapes)}")
     entry = layout.IndexEntry(expert, proj, k2, o["bytes"], c.payload_start + o["offset"])
-    return k2, layout.read_record(c.path, entry)
+    return k2, layout.read_record(c.path, entry, shapes)
 
 
 def quantized_head_weights(path, dev, decode=None):
@@ -396,8 +427,8 @@ def quantized_head_weights(path, dev, decode=None):
     n = sum(".mlp.experts." in name for name in c.objects) // 2
     fused = {}
     for proj in ("gu", "dn"):
-        i, o = layout.SHAPES[proj]
-        fused[proj] = torch.empty((n, o, i), dtype=torch.bfloat16, device=dev)
+        shape = c.objects[f"{LAYER_PREFIX}mlp.experts.0.{container.PROJ_NAME[proj]}"]["shape"]
+        fused[proj] = torch.empty((n, *shape), dtype=torch.bfloat16, device=dev)
     for e in range(n):
         for proj in ("gu", "dn"):
             k2, rec = expert_record(c, e, proj)
@@ -439,13 +470,14 @@ def cmd_alpha(a):
     import mtp
     import phase_a
     import preflight
+    ckpt = checkpoint.CHECKPOINTS[a.model]
     preflight.check_gpu(a.lock_owner)
     torch.backends.cuda.matmul.allow_tf32 = False
     dev = "cuda"
     t0 = time.time()
     weights = quantized_head_weights(a.artifact, dev)
-    src = fetch.Source(a.hub)
-    text = src._json_cached("config.json")["text_config"]
+    src = fetch.Source(a.hub or hub_cache(ckpt), ckpt.repo, ckpt.revision)
+    text = text_config(src, ckpt)
     if a.trunk == "bf16":
         embed, lm_head = src.get("model.language_model.embed_tokens.weight"), src.get("lm_head.weight")
     else:
@@ -520,41 +552,56 @@ def summarize(results, bf16):
     return out
 
 
+def cmd_fixture(a):
+    import head_fixture
+    head_fixture.make(a.out)
+    print(f"Qwen4-35B-A3B's reduced head written to {a.out}")
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    hub = "F:/ai/models/Qwen3.8-Flash-Next-ignis/work/state/hub"
+    model = dict(default=checkpoint.FLASH_NEXT.name, choices=tuple(checkpoint.CHECKPOINTS))
+    hub = dict(default=None, help="the fetcher's header cache (default: the checkpoint's conversion's)")
     c = sub.add_parser("chunks", help="the calibration corpus as token files")
     c.add_argument("--ood-dir", required=True)
     c.add_argument("--windows-dir", required=True)
     c.add_argument("--out", required=True)
     c.set_defaults(fn=cmd_chunks)
     r = sub.add_parser("run", help="the conversion: work-mtp/ and converter.json")
+    r.add_argument("--model", **model)
     r.add_argument("--calib", required=True, help="chunks + tapped stacks")
     r.add_argument("--work", required=True, help="the head's work tree (work-mtp)")
     r.add_argument("--main", required=True, help="the main container the head belongs to")
-    r.add_argument("--lock-owner", required=True)
+    r.add_argument("--lock-owner", default=None)
     r.add_argument("--budget", type=float, default=3.0)
-    r.add_argument("--hub", default=hub, help="the fetcher's header cache")
+    r.add_argument("--hub", **hub)
     r.add_argument("--vram-gb", type=float, default=24.0)
     r.set_defaults(fn=cmd_run)
     v = sub.add_parser("verify", help="after packing: decode the sampled projections from the companion")
     v.add_argument("--artifact", required=True)
     v.add_argument("--main", required=True, help="the main container: its whole-file sha256 is checked")
-    v.add_argument("--lock-owner", required=True)
+    v.add_argument("--lock-owner", default=None)
     v.set_defaults(fn=cmd_verify)
     q = sub.add_parser("alpha", help="the quantized head's acceptance on phase A's texts")
+    q.add_argument("--model", **model)
     q.add_argument("--artifact", required=True)
     q.add_argument("--corpus", required=True, help="phase A's corpus (the example's output)")
     q.add_argument("--bf16", required=True, help="phase A's alpha.json (the BF16 head on the same texts)")
     q.add_argument("--out", required=True)
-    q.add_argument("--lock-owner", required=True)
-    q.add_argument("--hub", default=hub)
+    q.add_argument("--lock-owner", default=None)
+    q.add_argument("--hub", **hub)
     q.add_argument("--trunk", choices=("bf16", "main"), default="bf16",
                    help="embed_tokens and lm_head: phase A's BF16 (AC2) or the main container's (served)")
-    q.add_argument("--main", default="F:/ai/models/Qwen3.8-Flash-Next-ignis/qwen3_8_flash_next_trellis_a25-v2.ninfer")
+    q.add_argument("--main", default=None, help="the main container, for --trunk main")
     q.set_defaults(fn=cmd_alpha)
+    f = sub.add_parser("fixture", help="Qwen4-35B-A3B's head at the trunk fixture's small sizes, CPU only (the packer's tests)")
+    f.add_argument("--out", required=True, help="the work root")
+    f.set_defaults(fn=cmd_fixture)
     a = ap.parse_args(argv)
+    if a.cmd == "alpha" and a.trunk == "main" and not a.main:
+        ap.error("alpha --trunk main needs --main")
     return a.fn(a)
 
 

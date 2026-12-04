@@ -1,0 +1,9 @@
+{
+ "schema": "flash-next-mtp-converter-v1",
+ "status": "fixture",
+ "model": "qwen4-35b-a3b",
+ "experts_bin": {
+  "bytes": 98304,
+  "sha256": "3c0ccfdd7891d3ab669856ba06656e839a74daf2c3a07c188fe69164bb144d74"
+ }
+}

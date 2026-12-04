@@ -16,9 +16,9 @@ def test_record_bytes_refuses_a_k_outside_the_set():
         layout.record_bytes("gu", 7)
 
 
-def fake_record(proj, k2, seed):
+def fake_record(proj, k2, seed, shapes=layout.SHAPES):
     rng = np.random.default_rng(seed)
-    i, o = layout.SHAPES[proj]
+    i, o = shapes[proj]
     return {"trellis": rng.integers(-2**15, 2**15, (i // 16, o // 16, 8 * k2), dtype=np.int16),
             "suh": rng.standard_normal(i).astype(np.float16),
             "svh": rng.standard_normal(o).astype(np.float16)}
