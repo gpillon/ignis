@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import { HtmlPreview } from "../ui/HtmlPreview.tsx";
 import { Markdown } from "../ui/Markdown.tsx";
+import type { SiteAsk } from "../ui/siteBridge.ts";
 import { latest, present, type Version, type WorkspaceFile } from "./files.ts";
-import { dataUrl, inlineSite, parseCsv, siteRefs, type SiteFiles, svgDataUrl } from "./site.ts";
+import { dataUrl, inlineSite, isSvgName, parseCsv, resolveRef, siteRefs, type SiteFiles, svgDataUrl } from "./site.ts";
 
 // The panel's previews: an HTML file with the files it names put into it, and
 // Markdown, SVG and CSV files drawn rather than shown as text. Each is one
@@ -25,7 +26,17 @@ export function readySiteFiles(html: string, from: string, files: WorkspaceFile[
   return { ready, pictures };
 }
 
-/** An HTML file with the stylesheets, scripts and pictures of its workspace that it names put into the page it runs; the pictures arrive as they are read. */
+/** What the scripts of the page `from` may ask for while it runs: the files of its workspace as they are now, and nothing else. */
+export function siteAsk(from: string, files: WorkspaceFile[], content: (version: Version) => Promise<Blob | null>): SiteAsk {
+  return async (ref) => {
+    const name = resolveRef(ref, from);
+    const file = files.find((f) => f.name === name && present(f));
+    const blob = file ? await content(latest(file)) : null;
+    return file && blob ? { type: isSvgName(file.name) ? "image/svg+xml" : blob.type, data: await blob.arrayBuffer() } : null;
+  };
+}
+
+/** An HTML file with the stylesheets, scripts and pictures of its workspace that it names put into the page it runs; the pictures arrive as they are read. What its scripts name is answered as they ask. */
 export function SitePreview({ file, text, files, content }: { file: WorkspaceFile; text: string; files: WorkspaceFile[]; content: (version: Version) => Promise<Blob | null> }) {
   const { ready, pictures } = useMemo(() => readySiteFiles(text, file.name, files), [text, file.name, files]);
   const key = pictures.map((p) => `${p.file}@${p.version.n}`).join("\n");
@@ -44,7 +55,7 @@ export function SitePreview({ file, text, files, content }: { file: WorkspaceFil
     };
   }, [key]);
   const all: SiteFiles = read.key === key ? new Map([...ready, ...read.urls]) : ready;
-  return <HtmlPreview html={text} name={file.name} shown={all.size > 0 ? inlineSite(text, file.name, all) : undefined} />;
+  return <HtmlPreview html={text} name={file.name} shown={all.size > 0 ? inlineSite(text, file.name, all) : undefined} ask={siteAsk(file.name, files, content)} />;
 }
 
 export function MarkdownPreview({ text }: { text: string }) {

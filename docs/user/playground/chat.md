@@ -153,10 +153,13 @@ versions ([below](#editing-by-hand-history-and-restore)).
   that name files of the same workspace are put into the page, each name read
   from the HTML file's own folder (`css/main.css` beside `site/index.html` is
   `site/css/main.css`; `../` goes up a folder, and a leading `/` starts at
-  the workspace's top). Nothing else is looked up: a CSS `url()`, a
-  `fetch`, a link, a `srcset`, an address on the web or a name that is not
-  a file here stays as written, and the page stays in the sandbox, with no
-  access to the Playground.
+  the workspace's top). What the page's scripts name the same way is read as
+  they ask for it: a picture, audio or video set from a script, and a
+  `fetch`. Nothing else is looked up: a CSS `url()`, a link, a `srcset`, an
+  address on the web or a name that is not a file here stays as written. The
+  page stays in the sandbox, with no access to the Playground. It can read
+  every file of its own workspace, and it can reach the web: open a page you
+  were given in a workspace that holds nothing private.
 - A Markdown file opens drawn as a reply is, an SVG file as the picture it
   draws (without running the scripts it may hold), and a CSV file as a table
   whose first row is the header, up to 500 rows. **Edit** beside the drawing

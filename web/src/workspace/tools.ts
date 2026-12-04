@@ -96,7 +96,8 @@ The chat can have a workspace: files you and the user work on together, which st
 - Change part of a text file with \`edit_file\`: it replaces one passage, which must occur exactly once in the file. Prefer it to rewriting a file whole for a small change.
 - Delete a file that is no longer needed with \`delete_file\`; its history keeps it.
 - You change a file only as you last read or wrote it: when the user, another chat or an agent has changed it since, your change is refused. Read the file again, then make yours.
-- A name may hold \`/\` for folders, like \`site/index.html\`.`;
+- A name may hold \`/\` for folders, like \`site/index.html\`.
+- An HTML file can use the workspace's other files by their relative path, pictures you made included: in \`<img>\`, \`<script>\` and stylesheet links, and from its scripts. A CSS \`url()\` does not reach them.`;
 
 /** What a workspace call does: the change to its run, or why it failed, with what the failed run still records. */
 export type WorkspaceOutcome = { ok: true; run: Partial<LocalRun> & { result: string } } | { ok: false; error: string; run?: Partial<LocalRun> };

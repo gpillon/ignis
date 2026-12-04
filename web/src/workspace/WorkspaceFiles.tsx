@@ -15,6 +15,11 @@ const Files = createContext<FileLookup>(() => undefined);
 
 export const useWorkspaceFile = (workspace: string, file: string) => useContext(Files)(workspace, file);
 
+const Module = createContext<Workspaces | null>(null);
+
+/** The workspace module the page's files are read from; null where the files are plain records. */
+export const useWorkspaceModule = () => useContext(Module);
+
 /** Lookups from a plain list: what the components' tests give them. */
 export function StaticWorkspaceFiles({ files, children }: { files: WorkspaceFile[]; children: ReactNode }) {
   const lookup: FileLookup = (workspace, id) => files.find((f) => f.workspace === workspace && f.id === id) ?? null;
@@ -55,5 +60,9 @@ export function StoreWorkspaceFiles({ workspaces, children }: { workspaces: Work
       return hit === undefined || hit === "reading" ? undefined : hit;
     };
   }, [version]);
-  return <Files.Provider value={lookup}>{children}</Files.Provider>;
+  return (
+    <Module.Provider value={workspaces}>
+      <Files.Provider value={lookup}>{children}</Files.Provider>
+    </Module.Provider>
+  );
 }

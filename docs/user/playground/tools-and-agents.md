@@ -218,7 +218,9 @@ A file the model writes or edits shows in its reply as a card: its name, the
 version that call made, its size, **Preview** and **Download**; a deletion is
 a row naming the file. An HTML file opens on a live preview in a sandboxed
 frame (scripts run, no access to the page), with its source, **Save as PDF**
-and a full-screen view at desktop, tablet or phone width.
+and a full-screen view at desktop, tablet or phone width. The card of its
+newest version shows it with the workspace's files it uses, as
+[the panel](chat.md#the-workspace-panel) does.
 
 ![An HTML file the model made, previewed](../images/playground/html-file.png)
 

@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { USER, type Version, type WorkspaceFile } from "./files.ts";
-import { CSV_ROWS, CsvTable, readySiteFiles } from "./previews.tsx";
+import { CSV_ROWS, CsvTable, readySiteFiles, siteAsk } from "./previews.tsx";
 import { idleActions as actions } from "./fixture.ts";
 import { FileViewer } from "./WorkspacePanel.tsx";
 
@@ -38,6 +38,26 @@ describe("an HTML file with its site", () => {
   it("ignores a deleted file", () => {
     const gone = { ...files[1], versions: [text("x"), { n: 2, author: USER, at, deleted: true as const }] };
     expect(view(index, [index, gone]).includes("&lt;style&gt;")).toBe(false);
+  });
+});
+
+describe("what a page's scripts may read", () => {
+  const gone: WorkspaceFile = { ...file("site/gone.txt", "text", text("x")), versions: [text("x"), { n: 2, author: USER, at, deleted: true }] };
+  const files = [file("site/index.html", "text", text("")), file("site/a.svg", "text", text("<svg/>")), file("top.json", "text", text("{}")), gone];
+  const ask = siteAsk("site/index.html", files, async (v) => new Blob([v.text ?? ""], { type: "text/plain" }));
+  const read = async (ref: string) => {
+    const got = await ask(ref);
+    return got && [got.type, new TextDecoder().decode(got.data)];
+  };
+
+  it("is the files of its workspace, named from its own folder", async () => {
+    expect(await read("a.svg")).toEqual(["image/svg+xml", "<svg/>"]);
+    expect(await read("../top.json")).toEqual(["text/plain", "{}"]);
+    expect(await read("/top.json?v=2")).toEqual(["text/plain", "{}"]);
+  });
+
+  it("is nothing else", async () => {
+    for (const ref of ["top.json", "gone.txt", "../../top.json", "https://x.test/top.json", ""]) expect(await read(ref)).toBeNull();
   });
 });
 

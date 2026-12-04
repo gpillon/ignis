@@ -1,8 +1,10 @@
 import { type ReactNode, useState } from "react";
 import { HtmlPreview, isHtmlName } from "../../ui/HtmlPreview.tsx";
-import { latest } from "../../workspace/files.ts";
-import { useWorkspaceFile } from "../../workspace/WorkspaceFiles.tsx";
-import type { Written } from "../../workspace/workspaces.ts";
+import { latest, type WorkspaceFile } from "../../workspace/files.ts";
+import { SitePreview } from "../../workspace/previews.tsx";
+import { useWorkspace } from "../../workspace/useWorkspaces.ts";
+import { useWorkspaceFile, useWorkspaceModule } from "../../workspace/WorkspaceFiles.tsx";
+import type { Workspaces, Written } from "../../workspace/workspaces.ts";
 import type { AgentStatus } from "../agents/agents.ts";
 import { StatusMark } from "../agents/status.tsx";
 import {
@@ -135,6 +137,7 @@ function PlanCard({ steps }: { steps: PlanStep[] }) {
  */
 function WrittenCard({ written }: { written: Written }) {
   const file = useWorkspaceFile(written.workspace, written.file);
+  const workspaces = useWorkspaceModule();
   const [showLatest, setShowLatest] = useState(false);
   const own = file?.versions.find((v) => v.n === written.version);
   if (!file || !own) {
@@ -156,6 +159,8 @@ function WrittenCard({ written }: { written: Written }) {
       name={written.name}
       content={shown.text ?? ""}
       version={shown.n}
+      // The newest version alone: a long chat holds a card for every edit, and each would load the page's pictures.
+      page={workspaces && shown === newest ? <CardSite workspaces={workspaces} file={file} text={shown.text ?? ""} /> : undefined}
       note={
         superseded ? (
           <span className="flex min-w-0 items-center gap-2 font-display text-xs text-ash">
@@ -172,7 +177,14 @@ function WrittenCard({ written }: { written: Written }) {
   );
 }
 
-function FileCard({ name, content, version, note }: { name: string; content: string; version?: number; note?: ReactNode }) {
+/** A card's HTML file with the files of its workspace, as the panel shows it. */
+function CardSite({ workspaces, file, text }: { workspaces: Workspaces; file: WorkspaceFile; text: string }) {
+  const { files } = useWorkspace(workspaces, file.workspace);
+  return <SitePreview file={file} text={text} files={files} content={workspaces.content} />;
+}
+
+/** `page` is what an HTML file shows in place of its text alone. */
+function FileCard({ name, content, version, note, page }: { name: string; content: string; version?: number; note?: ReactNode; page?: ReactNode }) {
   const html = isHtmlName(name);
   // An HTML file opens on its preview; other files start folded.
   const [open, setOpen] = useState(html);
@@ -205,7 +217,7 @@ function FileCard({ name, content, version, note }: { name: string; content: str
       {note}
       {open &&
         (html ? (
-          <HtmlPreview html={content} name={name} />
+          (page ?? <HtmlPreview html={content} name={name} />)
         ) : (
           <pre className="max-h-72 overflow-auto bg-ground px-2.5 py-2 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words text-ink">
             {content}

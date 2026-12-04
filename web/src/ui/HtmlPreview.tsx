@@ -1,6 +1,7 @@
 import { type ReactNode, useState } from "react";
 import { createPortal } from "react-dom";
 import { Sheet, underlined } from "./Sheet.tsx";
+import { serveFrame, type SiteAsk, withBridge } from "./siteBridge.ts";
 
 // HTML the model wrote, shown two ways: rendered in a sandboxed iframe, or as
 // its source. The frame runs scripts but gets an opaque origin (no
@@ -25,12 +26,14 @@ export function withPrintTitle(html: string, name: string): string {
  * plus modals (print needs them), runs its scripts, prints itself, and the
  * frame goes once the dialog closes.
  */
-export function saveAsPdf(html: string, name: string) {
+export function saveAsPdf(html: string, name: string, ask?: SiteAsk) {
   const frame = document.createElement("iframe");
   frame.setAttribute("sandbox", `${SANDBOX} allow-modals`);
   frame.setAttribute("aria-hidden", "true");
   frame.style.cssText = "position:fixed;left:-10000px;top:0;width:1024px;height:768px;border:0";
+  const stop = ask && serveFrame(frame, ask);
   const cleanup = () => {
+    stop?.();
     window.removeEventListener("message", done);
     frame.remove();
   };
@@ -56,23 +59,27 @@ const WIDTHS = [
 const FRAME_BUTTON =
   "cut bg-kiln/85 px-2.5 py-1 font-display text-xs font-semibold text-[#eae8e4] [--cut-size:6px] hover:bg-kiln";
 
-/** The rendered page in a sandboxed frame; drag its bottom edge to resize, expand it, or save it as PDF. */
-export function HtmlFrame({ html, title }: { html: string; title: string }) {
+/** Answers the frame while it is on the page: from before its scripts run. */
+const served = (ask?: SiteAsk) => ask && ((frame: HTMLIFrameElement | null) => (frame ? serveFrame(frame, ask) : undefined));
+
+/** The rendered page in a sandboxed frame; drag its bottom edge to resize, expand it, or save it as PDF. With `ask`, the page reaches the files it answers. */
+export function HtmlFrame({ html: own, title, ask }: { html: string; title: string; ask?: SiteAsk }) {
   const [expanded, setExpanded] = useState(false);
+  const html = ask ? withBridge(own) : own;
   return (
     <div className="relative">
       <div className="h-96 min-h-40 resize-y overflow-hidden bg-white">
-        <iframe title={title} sandbox={SANDBOX} srcDoc={html} className="block size-full border-0 bg-white" />
+        <iframe ref={served(ask)} title={title} sandbox={SANDBOX} srcDoc={html} className="block size-full border-0 bg-white" />
       </div>
       <div className="absolute top-2 right-2 flex gap-1.5">
-        <button type="button" title={PDF_HINT} onClick={() => saveAsPdf(html, title)} className={FRAME_BUTTON}>
+        <button type="button" title={PDF_HINT} onClick={() => saveAsPdf(html, title, ask)} className={FRAME_BUTTON}>
           Save as PDF
         </button>
         <button type="button" onClick={() => setExpanded(true)} className={FRAME_BUTTON}>
           Expand preview
         </button>
       </div>
-      {expanded && <HtmlFullscreen html={html} title={title} onClose={() => setExpanded(false)} />}
+      {expanded && <HtmlFullscreen html={html} title={title} ask={ask} onClose={() => setExpanded(false)} />}
     </div>
   );
 }
@@ -81,7 +88,7 @@ export function HtmlFrame({ html, title }: { html: string; title: string }) {
  * The preview over the whole window, in a portal: the reply's chamfered
  * boxes clip fixed children, so the sheet lives on the body.
  */
-function HtmlFullscreen({ html, title, onClose }: { html: string; title: string; onClose: () => void }) {
+function HtmlFullscreen({ html, title, ask, onClose }: { html: string; title: string; ask?: SiteAsk; onClose: () => void }) {
   const [width, setWidth] = useState<(typeof WIDTHS)[number]["id"]>("full");
   const px = WIDTHS.find((w) => w.id === width)?.px ?? null;
 
@@ -97,7 +104,7 @@ function HtmlFullscreen({ html, title, onClose }: { html: string; title: string;
       <button
         type="button"
         title={PDF_HINT}
-        onClick={() => saveAsPdf(html, title)}
+        onClick={() => saveAsPdf(html, title, ask)}
         className="cut bg-[#ff5a1f] px-3 py-1.5 font-display text-xs font-semibold text-[#1c2026] [--cut-size:6px] hover:bg-[#ff7a45]"
       >
         Save as PDF
@@ -107,6 +114,7 @@ function HtmlFullscreen({ html, title, onClose }: { html: string; title: string;
   return createPortal(
     <Sheet label={title} title={title} titleFills controls={controls} closeLabel="Close the preview" onClose={onClose} bodyClass="flex justify-center">
       <iframe
+        ref={served(ask)}
         title={title}
         sandbox={SANDBOX}
         srcDoc={html}
@@ -149,6 +157,6 @@ export function Previewed({ name, rendered, source }: { name: string; rendered: 
 }
 
 /** The page in its frame, or its source. `shown` is the page the frame runs when that is not the file's own text (a site's files put into it). */
-export function HtmlPreview({ html, name, shown }: { html: string; name: string; shown?: string }) {
-  return <Previewed name={name} rendered={<HtmlFrame html={shown ?? html} title={name} />} source={html} />;
+export function HtmlPreview({ html, name, shown, ask }: { html: string; name: string; shown?: string; ask?: SiteAsk }) {
+  return <Previewed name={name} rendered={<HtmlFrame html={shown ?? html} title={name} ask={ask} />} source={html} />;
 }
