@@ -2,7 +2,10 @@
 
 Run from the repository root, CPU only (no GPU, no download):
 
-    F:/ai/ngram-venv/Scripts/python.exe kernel/tests/fixtures/flash_next_indexer/record_indexer.py
+    F:/ai/ngram-venv/Scripts/python.exe kernel/tests/fixtures/flash_next_indexer/record_indexer.py [qwen4-35b-a3b]
+
+With the argument it records Qwen4-35B-A3B's indexer (GitHub #799: hidden 2048, the rest the same)
+into indexer_ref_qwen4.bin and indexer_provenance_qwen4.json.
 
 The oracle is the checkpoint's own modeling code (ADR 0043): transformers'
 `Qwen4ExpTextQSAIndexer` (models/qwen4_exp/modeling_qwen4_exp.py, transformers 5.17) at Flash-Next's
@@ -61,7 +64,8 @@ torch.set_num_threads(4)
 # ---------------------------------------------------------------------------------------------
 # Geometry (Qwen/Qwen3.8-Flash-Next @ de4b8e4d config.json, the fields the indexer reads).
 
-HIDDEN = 2560
+QWEN4 = sys.argv[1:] == ["qwen4-35b-a3b"]
+HIDDEN, Q_HEADS, SUFFIX = (2048, 16, "_qwen4") if QWEN4 else (2560, 24, "")
 HEADS = 4
 HEAD_DIM = 128
 COMPRESS = 4
@@ -74,7 +78,7 @@ QK_ROWS = (HEADS + 1) * HEAD_DIM  # 640
 T = 4100
 
 CONFIG = dict(
-    hidden_size=HIDDEN, num_attention_heads=24, num_key_value_heads=2, head_dim=256,
+    hidden_size=HIDDEN, num_attention_heads=Q_HEADS, num_key_value_heads=2, head_dim=256,
     indexer_n_heads=HEADS, indexer_kv_heads=1, indexer_head_dim=HEAD_DIM,
     indexer_budget=BUDGET, indexer_compress_ratio=COMPRESS, rms_norm_eps=EPS,
     max_position_embeddings=262144,
@@ -300,7 +304,7 @@ def main():
                         "gather order); CPU topk differs (cpu_vs_rule_differing_blocks per row)",
             "rows": {}}
 
-    wr = Writer(os.path.join(HERE, "indexer_ref.bin"))
+    wr = Writer(os.path.join(HERE, f"indexer_ref{SUFFIX}.bin"))
     wr.put("inv_freq", inv)
     wr.put("x_rep", x_rep.to(torch.bfloat16))
     for lane, (x, rows) in enumerate(((x0, LANE0_ROWS), (x1, LANE1_ROWS))):
@@ -335,7 +339,7 @@ def main():
             wr.put(f"lane{lane}.row{r}.rule_select", rule.to(torch.int32))
         print(f"lane {lane}: module mask == re-derivation on {len(rows)} rows")
     wr.close()
-    with open(os.path.join(HERE, "indexer_provenance.json"), "w", newline="\n") as f:
+    with open(os.path.join(HERE, f"indexer_provenance{SUFFIX}.json"), "w", newline="\n") as f:
         json.dump(prov, f, indent=2, sort_keys=True)
         f.write("\n")
     for key, v in prov["rows"].items():

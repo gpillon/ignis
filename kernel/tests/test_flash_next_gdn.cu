@@ -27,6 +27,7 @@
 #include "flash_next/gdn.h"
 
 #include "flash_next_s2_test_common.h"
+#include "flash_next_test_geometry.h"
 #include "ignis_fp8_linear.h"
 #include "ignis_seq.h"
 #include "ignis_seq_internal.h"
@@ -49,11 +50,11 @@ namespace fn = ignis::flash_next;
 
 namespace {
 
-constexpr int H = 2560;
-constexpr int C = fn::gdn::kConvChannels;
+constexpr int H = test_geometry::kHidden;
+constexpr int VH = test_geometry::kGdnValueHeads;
+constexpr int C = fn::gdn::conv_channels(VH);
 constexpr int KW = fn::gdn::kKeyWidth;
-constexpr int VW = fn::gdn::kValueWidth;
-constexpr int VH = fn::gdn::kValueHeads;
+constexpr int VW = fn::gdn::value_width(VH);
 constexpr int D = fn::gdn::kHeadDim;
 constexpr int kSlots = 5;
 constexpr float kEps = 1e-6F;
@@ -140,7 +141,7 @@ std::vector<double> reference_token(const Weights &w, Lane &lane, const std::vec
   std::vector<double> gated(VW);
   const double scale = 1.0 / std::sqrt(static_cast<double>(D));
   for (int h = 0; h < VH; ++h) {
-    const int qh = h / 3;  // repeat_interleave(3) of the 16 q/k heads
+    const int qh = h / (VH / 16);  // repeat_interleave(3, or 2) of the 16 q/k heads
     double q[D], k[D];
     l2(&conv[static_cast<std::size_t>(qh) * D], q);
     l2(&conv[KW + static_cast<std::size_t>(qh) * D], k);
@@ -259,7 +260,7 @@ int main() {
   check(fn::gdn::check_geometry(g) == nullptr, "the real geometry is accepted");
   {
     fn::Geometry other = g;
-    other.gdn_value_heads = 32;
+    other.gdn_value_heads = 64;
     check(fn::gdn::check_geometry(other) != nullptr, "another value-head count is refused");
   }
 
@@ -540,7 +541,7 @@ int main() {
               std::strstr(fn::fn_last_error(), "one lane of several") != nullptr,
           "two lanes of several tokens are refused by name");
     fn::GdnWeights short_w = wv;
-    short_w.in_proj_z.rows = 4096;
+    short_w.in_proj_z.rows = VW / 2;
     bad.lanes = 1;
     check(fn::gdn::run(g, dev.state(), short_w, bad, d_x.p, d_y.p, arena, stream) != 0 &&
               std::strstr(fn::fn_last_error(), "wrong shape") != nullptr,

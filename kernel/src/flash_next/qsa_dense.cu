@@ -1,7 +1,7 @@
 // ignis kernel leaf -- the Flash-Next QSA dense attention (spec flash-next/04, GitHub #302, slice
 // S2): OURS (ADR 0043), no port claim. Causal GQA attention for a prefill call of one lane while
 // the lane's visible tokens are at most dense_threshold(): query head h of row t (position
-// P + t, P = positions[0]) over the keys [0, P + t] of KV head h / 12,
+// P + t, P = positions[0]) over the keys [0, P + t] of KV head h / 12 (h / 8 at 16 query heads),
 //   out[t][h] = sum_j softmax_j(q[t][h] . k[j] / 16) v[j],
 // softmax in fp32, the probabilities rounded to BF16 for the value product (as FlashAttention
 // does), the output rounded once to BF16.
@@ -15,6 +15,7 @@
 // K and V come from S3's KvSource: the BF16 pages through the lane's block-table row, or a
 // decoded plain-frame scratch by position.
 
+#include "heads.h"
 #include "qsa.h"
 
 #include <cuda_bf16.h>
@@ -109,7 +110,9 @@ __device__ __forceinline__ void load_tile(const DenseArgs &a, int32_t slot, int 
   }
 }
 
+template <int32_t kQHeads>
 __global__ void __launch_bounds__(kThreads) dense_kernel(DenseArgs a) {
+  constexpr int32_t kGroup = group(kQHeads);
   extern __shared__ __align__(128) uint8_t smem[];
   const uint32_t base = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
   const uint32_t q_smem = base;
@@ -261,6 +264,17 @@ __global__ void __launch_bounds__(kThreads) dense_kernel(DenseArgs a) {
   }
 }
 
+template <int32_t kQHeads>
+Status launch_dense(const DenseArgs &a, cudaStream_t stream) {
+  if (cudaFuncSetAttribute(dense_kernel<kQHeads>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes) !=
+      cudaSuccess) {
+    return "qsa dense attention: cannot set the shared memory size";
+  }
+  const dim3 grid(static_cast<unsigned>((a.tokens + kRows - 1) / kRows), kQHeads);
+  dense_kernel<kQHeads><<<grid, kThreads, kSmemBytes, stream>>>(a);
+  return cudaPeekAtLastError() == cudaSuccess ? nullptr : "qsa dense attention: launch failed";
+}
+
 }  // namespace
 
 Status attend_dense(const Geometry &g, const sparse::KvSource &source, int32_t slots, const Batch &batch,
@@ -275,14 +289,11 @@ Status attend_dense(const Geometry &g, const sparse::KvSource &source, int32_t s
     return "qsa dense attention: K/V must be the BF16 pages or a by-position scratch of 2 KV heads";
   }
   static_assert(kSmemBytes <= 227 * 1024, "dense attention's shared memory");
-  if (cudaFuncSetAttribute(dense_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes) != cudaSuccess) {
-    return "qsa dense attention: cannot set the shared memory size";
-  }
-  DenseArgs a{source, batch.slots, slots, batch.positions, q, out, batch.tokens, batch.max_visible,
+  const DenseArgs a{source, batch.slots, slots, batch.positions, q, out, batch.tokens, batch.max_visible,
               0.0625F * 1.4426950408889634F};
-  const dim3 grid(static_cast<unsigned>((batch.tokens + kRows - 1) / kRows), kQHeads);
-  dense_kernel<<<grid, kThreads, kSmemBytes, stream>>>(a);
-  return cudaPeekAtLastError() == cudaSuccess ? nullptr : "qsa dense attention: launch failed";
+  if (g.q_heads == kFlashNextHeads.q_heads) return launch_dense<kFlashNextHeads.q_heads>(a, stream);
+  if (g.q_heads == kQwen4Heads.q_heads) return launch_dense<kQwen4Heads.q_heads>(a, stream);
+  return "qsa dense attention: written for 24 or 16 query heads";
 }
 
 }  // namespace ignis::flash_next::qsa

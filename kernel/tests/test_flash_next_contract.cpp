@@ -11,6 +11,7 @@
 // touches the device. ADR 0006: no SKIP_RETURN_CODE.
 
 #include "flash_next/flash_next_internal.h"
+#include "flash_next/heads.h"
 
 #include <cstdio>
 #include <string>
@@ -109,6 +110,29 @@ int main() {
   batch.lanes = 3;
   batch.tokens = 1;
   expect_eq(batch.rows(), 3, "a decode batch of 3 lanes is 3 rows");
+
+  // GitHub #799: the attention and GDN heads a load may have are Flash-Next's or Qwen4-35B-A3B's,
+  // as one set; any other is refused, its numbers named.
+  const auto refusal_of = [&](int32_t hidden, int32_t q_heads, int32_t value_heads) {
+    auto other = g;
+    other.hidden = hidden;
+    other.q_heads = q_heads;
+    other.gdn_value_heads = value_heads;
+    return ignis::flash_next::heads_refusal(other);
+  };
+  expect_eq(refusal_of(2560, 24, 48).empty(), true, "Flash-Next's heads are accepted");
+  expect_eq(refusal_of(2048, 16, 32).empty(), true, "Qwen4-35B-A3B's heads are accepted");
+  const struct {
+    int32_t hidden, q_heads, value_heads;
+  } refused[] = {{2560, 16, 48}, {2560, 24, 32}, {2048, 24, 48}, {2048, 16, 48}, {2560, 16, 32}, {3072, 32, 64}};
+  for (const auto &r : refused) {
+    const std::string why = refusal_of(r.hidden, r.q_heads, r.value_heads);
+    const std::string set = "hidden " + std::to_string(r.hidden) + ", " + std::to_string(r.q_heads) +
+                            " query heads and " + std::to_string(r.value_heads) + " GDN value heads";
+    expect_eq(why.find(set) != std::string::npos, true, "refused by name: " + set + " (got: " + why + ")");
+    expect_eq(why.find("Flash-Next") != std::string::npos && why.find("Qwen4-35B-A3B") != std::string::npos, true,
+              "the refusal names the models this build runs");
+  }
 
   if (g_failed != 0) {
     std::fprintf(stderr, "flash-next contract test: %d check(s) failed\n", g_failed);

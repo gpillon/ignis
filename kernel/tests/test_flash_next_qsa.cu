@@ -39,9 +39,11 @@
 // value, and requires 99% of the values bit-exact.
 
 #include "flash_next/fusion.h"
+#include "flash_next/gdn.h"
 #include "flash_next/qsa.h"
 
 #include "flash_next_s2_test_common.h"
+#include "flash_next_test_geometry.h"
 #include "ignis_fp8_linear.h"
 #include "ignis_seq.h"
 #include "ignis_seq_internal.h"
@@ -67,8 +69,10 @@ namespace sparse = ignis::flash_next::sparse;
 
 namespace {
 
-constexpr int H = 2560;
-constexpr int QH = qsa::kQHeads;
+constexpr int H = test_geometry::kHidden;
+constexpr int QH = test_geometry::kQueryHeads;
+constexpr int QPW = qsa::q_proj_width(QH);
+constexpr int OW = qsa::out_width(QH);
 constexpr int KVH = qsa::kKvHeads;
 constexpr int D = qsa::kHeadDim;
 constexpr int kSlots = 3;
@@ -110,10 +114,10 @@ struct Weights {
 
 void build(Weights &w) {
   const double x_rms = 1.0 / std::sqrt(3.0);
-  make_proj(w.q, 201, qsa::kQProjWidth, H, x_rms, 1.0);
+  make_proj(w.q, 201, QPW, H, x_rms, 1.0);
   make_proj(w.k, 203, qsa::kKvWidth, H, x_rms, 1.0);
   make_proj(w.v, 205, qsa::kKvWidth, H, x_rms, 1.0);
-  make_proj(w.o, 207, H, qsa::kOutWidth, 0.3, 1.0);
+  make_proj(w.o, 207, H, OW, 0.3, 1.0);
   w.q_norm = bf16_vector(209, D, -0.25, 0.25);
   w.k_norm = bf16_vector(211, D, -0.25, 0.25);
   w.d_q_norm = device_copy(w.q_norm);
@@ -281,10 +285,10 @@ RowRef reference_row(const Weights &w, const Rope &rope, const std::vector<uint1
   const std::vector<double> x = as_double(x_bf16.data(), x_bf16.size());
   std::vector<double> qg = project(w.q, x);
   for (double &e : qg) e = bf16r(e);
-  std::vector<double> gated(qsa::kOutWidth), b(qsa::kOutWidth);
+  std::vector<double> gated(OW), b(OW);
   for (int h = 0; h < QH; ++h) {
     const std::vector<double> q = norm_rope(&qg[static_cast<std::size_t>(h) * 2 * D], w.q_norm, rope, position);
-    const int kvh = h / qsa::kGroup;
+    const int kvh = h / (QH / KVH);
     std::vector<double> p(keys.size());
     double m = -1e300;
     for (std::size_t i = 0; i < keys.size(); ++i) {
@@ -392,11 +396,11 @@ int main() {
   {
     const int rows = 5;
     const int32_t positions[rows] = {0, 1, 4097, 65535, 131071};
-    std::vector<uint16_t> qg = bf16_vector(301, static_cast<std::size_t>(rows) * qsa::kQProjWidth, -2.0, 2.0);
+    std::vector<uint16_t> qg = bf16_vector(301, static_cast<std::size_t>(rows) * QPW, -2.0, 2.0);
     std::vector<uint16_t> k = bf16_vector(303, static_cast<std::size_t>(rows) * qsa::kKvWidth, -2.0, 2.0);
     auto d_qg = device_copy(qg);
     auto d_k = device_copy(k);
-    DeviceBytes d_q(static_cast<std::size_t>(rows) * qsa::kOutWidth * 2);
+    DeviceBytes d_q(static_cast<std::size_t>(rows) * OW * 2);
     upload(d_positions, std::vector<int32_t>(positions, positions + rows));
     MOE_CUDA(cudaDeviceSynchronize());
     fn::Batch batch;
@@ -407,7 +411,7 @@ int main() {
                        d_k->as<__nv_bfloat16>(), stream) == nullptr,
           "prepare launches");
     MOE_CUDA(cudaStreamSynchronize(stream));
-    const std::vector<uint16_t> q_out = download<uint16_t>(d_q.p, static_cast<std::size_t>(rows) * qsa::kOutWidth);
+    const std::vector<uint16_t> q_out = download<uint16_t>(d_q.p, static_cast<std::size_t>(rows) * OW);
     const std::vector<uint16_t> k_out = download<uint16_t>(d_k->p, static_cast<std::size_t>(rows) * qsa::kKvWidth);
     long exact = 0, total = 0;
     bool within = true;
@@ -462,7 +466,7 @@ int main() {
     sparse::KvSource by_position{d_k->as<__nv_bfloat16>(), d_v->as<__nv_bfloat16>(), nullptr, 0, KVH,
                                  sparse::KvSource::Mode::ByPosition};
     for (auto [first, tokens] : {std::pair{0, 1}, std::pair{0, 77}, std::pair{1000, 130}, std::pair{1900, 151}}) {
-      std::vector<uint16_t> q = bf16_vector(405 + first, static_cast<std::size_t>(tokens) * qsa::kOutWidth, -3.0, 3.0);
+      std::vector<uint16_t> q = bf16_vector(405 + first, static_cast<std::size_t>(tokens) * OW, -3.0, 3.0);
       auto d_q = device_copy(q);
       DeviceBytes d_o1(q.size() * 2), d_o2(q.size() * 2);
       upload(d_positions, std::vector<int32_t>{first});
@@ -487,7 +491,7 @@ int main() {
       double worst = 0.0;
       for (int t = 0; t < tokens; ++t) {
         for (int h = 0; h < QH; ++h) {
-          const int kvh = h / qsa::kGroup;
+          const int kvh = h / (QH / KVH);
           const uint16_t *qr = &q[(static_cast<std::size_t>(t) * QH + h) * D];
           const int keys = first + t + 1;
           std::vector<double> p(keys);
@@ -918,8 +922,8 @@ int main() {
     spec.max_context_tokens = 256;
     spec.slot_count = 2;
     spec.gdn_num_layers = 1;
-    spec.gdn_conv_channels = 10240;
-    spec.gdn_value_heads = 48;
+    spec.gdn_conv_channels = fn::gdn::conv_channels(test_geometry::kGdnValueHeads);
+    spec.gdn_value_heads = test_geometry::kGdnValueHeads;
     spec.gdn_head_dim = 128;
     spec.vocab = 1024;
     spec.kv_num_layers = 3;

@@ -15,7 +15,7 @@
 //            repeated row of 2051 shows as ~16 BF16 ulps -- prefill and decode, and a MUTATION arm
 //            (one listed token swapped for an unlisted one) that the check must catch; needle
 //            keys, one per decode lane, that the output must return as their V rows;
-//   refusals a dense selection, a GQA group other than 12.
+//   refusals a dense selection, a GQA group other than 12 or 8.
 //
 // K, V and q are counter-hash BF16 values in [-1, 1) (q in [-3, 3) for peaked softmaxes) outside
 // the coded arms; pages are permuted so the gather goes through the block table. The random arms'
@@ -33,7 +33,8 @@ int main() {
   int devices = 0;
   MOE_CUDA(cudaGetDeviceCount(&devices));
   const fn::Geometry g = geometry();
-  std::printf("Flash-Next QSA sparse attention (BF16 KV): 24 q / 2 KV heads of 256, lists of up to 2051 tokens\n");
+  std::printf("%s QSA sparse attention (BF16 KV): %d q / 2 KV heads of 256, lists of up to 2051 tokens\n",
+              test_geometry::kModel, kQHeads);
   const Pages pg = make_pages();
   const RowFn exact = exact_rows(pg);
   std::vector<uint16_t> q(static_cast<size_t>(kMaxRows) * kQHeads * kHd);
@@ -151,7 +152,7 @@ int main() {
     bool found = true;
     for (int r = 0; r < 3; ++r) {
       for (int h = 0; h < kQHeads; ++h) {
-        const int code = code_of(needles[r].second, h / sp::kGroup);
+        const int code = code_of(needles[r].second, h / (kQHeads / kKvHeads));
         for (int dd = 0; dd < kHd; ++dd) {
           const double o = bf16_to_f32(got_needle[(static_cast<size_t>(r) * kQHeads + h) * kHd + dd]);
           found = found && std::fabs(o - (dd == code ? 1.0 : 0.0)) <= 1e-6;
@@ -172,8 +173,8 @@ int main() {
     check(sp::attend(g, paged, b, d.q.as<__nv_bfloat16>(), dense, d.out.as<__nv_bfloat16>(), nullptr, stream) != nullptr,
           "a dense selection must be refused");
     fn::Geometry wrong = g;
-    wrong.q_heads = 16;
-    check(sp::check_geometry(wrong) != nullptr, "a GQA group other than 12 must be refused");
+    wrong.q_heads = 32;
+    check(sp::check_geometry(wrong) != nullptr, "a GQA group other than 12 or 8 must be refused");
   }
 
   MOE_CUDA(cudaStreamDestroy(stream));

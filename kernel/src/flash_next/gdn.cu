@@ -24,6 +24,7 @@
 #include "gdn.h"
 
 #include "fusion.h"
+#include "heads.h"
 
 #include "ignis_fp8_linear.h"
 #include "ignis_seq_internal.h"
@@ -51,6 +52,7 @@ __device__ __forceinline__ float round_bf16(float v) { return __bfloat162float(_
 // g = -exp(A_log) * softplus(a + dt_bias) in fp32 (torch's softplus: x past 20 is x itself) and
 // beta = sigmoid(b) rounded to BF16, as the checkpoint's b.sigmoid() is; element i of
 // [rows][kValueHeads] each.
+template <int32_t kValueHeads>
 __device__ __forceinline__ void gate_one(const __nv_bfloat16 *__restrict__ a, const __nv_bfloat16 *__restrict__ b,
                                          const __nv_bfloat16 *__restrict__ a_log,
                                          const __nv_bfloat16 *__restrict__ dt_bias, float *__restrict__ g,
@@ -78,21 +80,24 @@ struct ConvGating {
 // bf16(silu(bf16(sum_j w[c][j] u[t - 3 + j]))) over u = the lane's three taps then its tokens --
 // F.conv1d in BF16 rounds the sum, SiLU rounds again. One thread per (lane, channel, chunk of
 // kConvChunk tokens); the output goes straight to the recurrence's q [rows][2048] | k [rows][2048]
-// | v [rows][6144]. The taps (the pool's [slot][3][channels], oldest first) are read and then
+// | v [rows][value width]. The taps (the pool's [slot][3][channels], oldest first) are read and then
 // rewritten by the chunk-0 thread alone: no other thread of the lane reads them, since a chunk
 // past the first starts kConvChunk >= 3 tokens in. A verify call (keep_taps) reads them and
 // leaves them: the commit's fold writes the taps of the columns it keeps.
+template <int32_t kValueHeads>
 __global__ void conv_kernel(const __nv_bfloat16 *__restrict__ qkv, const __nv_bfloat16 *__restrict__ weight,
                             __nv_bfloat16 *__restrict__ taps, const int32_t *__restrict__ slots, int32_t slot_count,
                             int32_t tokens, int32_t chunks, bool keep_taps, __nv_bfloat16 *__restrict__ q,
                             __nv_bfloat16 *__restrict__ k, __nv_bfloat16 *__restrict__ v, ConvGating gating) {
+  constexpr int32_t kValueWidth = value_width(kValueHeads);
+  constexpr int32_t kConvChannels = conv_channels(kValueHeads);
   const int32_t lane = static_cast<int32_t>(blockIdx.y) / chunks;
   const int32_t chunk = static_cast<int32_t>(blockIdx.y) % chunks;
   if (gating.a != nullptr && blockIdx.x == 0) {
     const int32_t first = (lane * tokens + chunk * kConvChunk) * kValueHeads;
     const int32_t end = (lane * tokens + min(tokens, (chunk + 1) * kConvChunk)) * kValueHeads;
     for (int32_t i = first + static_cast<int32_t>(threadIdx.x); i < end; i += static_cast<int32_t>(blockDim.x)) {
-      gate_one(gating.a, gating.b, gating.a_log, gating.dt_bias, gating.g, gating.beta, i);
+      gate_one<kValueHeads>(gating.a, gating.b, gating.a_log, gating.dt_bias, gating.g, gating.beta, i);
     }
   }
   const int32_t c = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
@@ -149,13 +154,14 @@ __global__ void conv_kernel(const __nv_bfloat16 *__restrict__ qkv, const __nv_bf
 }
 
 // The gating on its own: gate_one over [rows][kValueHeads].
+template <int32_t kValueHeads>
 __global__ void gating_kernel(const __nv_bfloat16 *__restrict__ a, const __nv_bfloat16 *__restrict__ b,
                               const __nv_bfloat16 *__restrict__ a_log,
                               const __nv_bfloat16 *__restrict__ dt_bias, float *__restrict__ g,
                               float *__restrict__ beta, int32_t n) {
   const int32_t i = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
   if (i >= n) return;
-  gate_one(a, b, a_log, dt_bias, g, beta, i);
+  gate_one<kValueHeads>(a, b, a_log, dt_bias, g, beta, i);
 }
 
 // The checkpoint's Qwen4ExpTextRMSNormGated with a sigmoid gate, one warp per (token, value
@@ -210,8 +216,9 @@ __global__ void slot_copy_kernel(uint4 *__restrict__ pool, uint4 *__restrict__ i
   }
 }
 
-constexpr std::size_t kRecurrentSlotBytes =
-    static_cast<std::size_t>(kValueHeads) * kHeadDim * kHeadDim * sizeof(float);
+constexpr std::size_t recurrent_slot_bytes(int32_t value_heads) {
+  return static_cast<std::size_t>(value_heads) * kHeadDim * kHeadDim * sizeof(float);
+}
 
 cudaError_t slot_copy(void *pool, void *image, std::size_t bytes, const int32_t *slots, int32_t slot_count,
                       bool to_image, cudaStream_t stream) {
@@ -230,30 +237,20 @@ bool shaped(const Linear &l, int32_t rows, int32_t cols) {
 std::size_t aligned(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 
 // The call's activation buffers, in allocation order.
-std::size_t activation_bytes(int32_t rows) {
+std::size_t activation_bytes(int32_t value_heads, int32_t rows) {
   const auto r = static_cast<std::size_t>(rows);
-  return 2 * aligned(r * kConvChannels * sizeof(__nv_bfloat16)) +
-         aligned(r * kValueWidth * sizeof(__nv_bfloat16)) +
-         2 * aligned(r * kValueHeads * sizeof(__nv_bfloat16)) + 2 * aligned(r * kValueHeads * sizeof(float));
+  return 2 * aligned(r * conv_channels(value_heads) * sizeof(__nv_bfloat16)) +
+         aligned(r * value_width(value_heads) * sizeof(__nv_bfloat16)) +
+         2 * aligned(r * value_heads * sizeof(__nv_bfloat16)) + 2 * aligned(r * value_heads * sizeof(float));
 }
 
-}  // namespace
-
-const char *check_geometry(const Geometry &g) {
-  if (g.gdn_qk_heads != kQkHeads || g.gdn_value_heads != kValueHeads || g.gdn_head_dim != kHeadDim ||
-      g.gdn_conv_kernel != kConvKernel) {
-    return "gdn: the layer is written for 16 q/k heads, 48 value heads of 128 and a conv kernel of 4";
-  }
-  if (g.hidden <= 0 || g.hidden % 64 != 0) return "gdn: hidden must be a positive multiple of 64";
-  return nullptr;
-}
-
-int32_t run(const Geometry &g, const State &state, const GdnWeights &w, const Batch &batch,
-            const void *x, void *y, ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t ordinal) {
-  if (const char *why = check_geometry(g)) {
-    fn_set_error(why);
-    return -1;
-  }
+// run() at the load's value heads.
+template <int32_t kValueHeads>
+int32_t run_heads(const Geometry &g, const State &state, const GdnWeights &w, const Batch &batch,
+                  const void *x, void *y, ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t ordinal) {
+  constexpr int32_t kValueWidth = value_width(kValueHeads);
+  constexpr int32_t kConvChannels = conv_channels(kValueHeads);
+  constexpr std::size_t kRecurrentSlotBytes = recurrent_slot_bytes(kValueHeads);
   const int32_t rows = batch.rows();
   const bool per_lane = batch.tokens == 1;
   const VerifyRecords *record = batch.verify;
@@ -332,7 +329,7 @@ int32_t run(const Geometry &g, const State &state, const GdnWeights &w, const Ba
                           gf, beta};
     } else {
       const int32_t gates = rows * kValueHeads;
-      gating_kernel<<<(gates + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
+      gating_kernel<kValueHeads><<<(gates + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
           a, b, static_cast<const __nv_bfloat16 *>(w.a_log), static_cast<const __nv_bfloat16 *>(w.dt_bias), gf,
           beta, gates);
     }
@@ -345,10 +342,9 @@ int32_t run(const Geometry &g, const State &state, const GdnWeights &w, const Ba
     }
     const int32_t chunks = (batch.tokens + kConvChunk - 1) / kConvChunk;
     const dim3 conv_grid((kConvChannels + kThreads - 1) / kThreads, static_cast<unsigned>(batch.lanes * chunks));
-    conv_kernel<<<conv_grid, kThreads, 0, stream>>>(qkv, static_cast<const __nv_bfloat16 *>(w.conv),
-                                                     static_cast<__nv_bfloat16 *>(state.conv), batch.slots,
-                                                     state.slots, batch.tokens, chunks, record != nullptr, q, k, v,
-                                                     gating);
+    conv_kernel<kValueHeads><<<conv_grid, kThreads, 0, stream>>>(
+        qkv, static_cast<const __nv_bfloat16 *>(w.conv), static_cast<__nv_bfloat16 *>(state.conv), batch.slots,
+        state.slots, batch.tokens, chunks, record != nullptr, q, k, v, gating);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) {
       fn_set_error(std::string("gdn: launch failed: ") + cudaGetErrorString(err));
@@ -428,6 +424,29 @@ int32_t run(const Geometry &g, const State &state, const GdnWeights &w, const Ba
   }
 }
 
+}  // namespace
+
+const char *check_geometry(const Geometry &g) {
+  const bool value_heads =
+      g.gdn_value_heads == kFlashNextHeads.gdn_value_heads || g.gdn_value_heads == kQwen4Heads.gdn_value_heads;
+  if (g.gdn_qk_heads != kQkHeads || !value_heads || g.gdn_head_dim != kHeadDim || g.gdn_conv_kernel != kConvKernel) {
+    return "gdn: the layer is written for 16 q/k heads, 48 or 32 value heads of 128 and a conv kernel of 4";
+  }
+  if (g.hidden <= 0 || g.hidden % 64 != 0) return "gdn: hidden must be a positive multiple of 64";
+  return nullptr;
+}
+
+int32_t run(const Geometry &g, const State &state, const GdnWeights &w, const Batch &batch,
+            const void *x, void *y, ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t ordinal) {
+  if (const char *why = check_geometry(g)) {
+    fn_set_error(why);
+    return -1;
+  }
+  return g.gdn_value_heads == kFlashNextHeads.gdn_value_heads
+             ? run_heads<kFlashNextHeads.gdn_value_heads>(g, state, w, batch, x, y, scratch, stream, ordinal)
+             : run_heads<kQwen4Heads.gdn_value_heads>(g, state, w, batch, x, y, scratch, stream, ordinal);
+}
+
 }  // namespace gdn
 
 int32_t fn_gdn_layer(const Context &ctx, int32_t gdn_ordinal, const GdnWeights &w, const Batch &batch,
@@ -436,13 +455,17 @@ int32_t fn_gdn_layer(const Context &ctx, int32_t gdn_ordinal, const GdnWeights &
     fn_set_error("fn_gdn_layer: no seq pool");
     return -1;
   }
-  // The pool's slots must be the layout the kernels address: [slot][3][10240] taps,
-  // [slot][48][128][128] fp32 states.
+  // The pool's slots must be the layout the kernels address: [slot][3][10240] taps and
+  // [slot][48][128][128] fp32 states on Flash-Next, [slot][3][8192] and [slot][32][128][128] on
+  // Qwen4-35B-A3B.
   const ninfer::LinearAttentionStatePoolSpec &spec = ctx.pool->gdn_pool.spec;
-  if (spec.conv_channels != gdn::kConvChannels || spec.conv_width != gdn::kConvStateTaps ||
-      spec.value_heads != gdn::kValueHeads || spec.value_head_dim != gdn::kHeadDim ||
+  const int32_t value_heads = ctx.g.gdn_value_heads;
+  if (spec.conv_channels != gdn::conv_channels(value_heads) || spec.conv_width != gdn::kConvStateTaps ||
+      spec.value_heads != value_heads || spec.value_head_dim != gdn::kHeadDim ||
       spec.key_head_dim != gdn::kHeadDim || spec.conv_dtype != ninfer::DType::BF16) {
-    fn_set_error("fn_gdn_layer: the seq pool's GDN state is not 10240 x 3 BF16 taps and 48 x 128 x 128 fp32");
+    fn_set_error("fn_gdn_layer: the seq pool's GDN state is not " +
+                 std::to_string(gdn::conv_channels(value_heads)) + " x 3 BF16 taps and " +
+                 std::to_string(value_heads) + " x 128 x 128 fp32");
     return -1;
   }
   gdn::State state;
@@ -459,14 +482,13 @@ int32_t fn_gdn_layer(const Context &ctx, int32_t gdn_ordinal, const GdnWeights &
 }
 
 std::size_t fn_gdn_layer_scratch_bytes(const Geometry &g, int32_t rows) {
-  (void)g;
   if (rows <= 0) return 0;
-  std::size_t bytes = gdn::activation_bytes(rows);
+  std::size_t bytes = gdn::activation_bytes(g.gdn_value_heads, rows);
   if (rows > 1) {
     // A prefill call's recurrent state image and the chunked recurrence's workspace (a decode
     // call of several lanes takes neither: counted anyway, the rows alone cannot tell them apart).
-    bytes += gdn::aligned(gdn::kRecurrentSlotBytes) +
-             ninfer::ops::gated_delta_net_workspace_capacity_bytes(gdn::kQkHeads, gdn::kValueHeads, true, 1, rows) +
+    bytes += gdn::aligned(gdn::recurrent_slot_bytes(g.gdn_value_heads)) +
+             ninfer::ops::gated_delta_net_workspace_capacity_bytes(gdn::kQkHeads, g.gdn_value_heads, true, 1, rows) +
              256;
   }
   return bytes;
