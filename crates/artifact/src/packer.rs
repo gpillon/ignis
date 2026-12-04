@@ -198,6 +198,8 @@ pub fn qwen4_35b_a3b_mtp_identity() -> ArtifactIdentity {
 pub enum Family {
     /// The model: frontend, globals, the n-gram unit, the layers.
     Main,
+    /// Qwen4-35B-A3B's container, of the same units.
+    Qwen4_35bA3b,
     /// The MTP head's companion `own` (flash-next-layout.md §13): the one unit
     /// `mtp/`, pinned to the main container `pair_main`.
     Mtp { own: mtp::Companion, pair_main: PathBuf },
@@ -257,7 +259,7 @@ impl PackOptions {
 
     /// The defaults for Qwen4-35B-A3B's container, packed as Flash-Next's is.
     pub fn qwen4_35b_a3b(work_dir: PathBuf, artifact: PathBuf, geometry: FlashNextGeometry) -> Self {
-        Self { identity: qwen4_35b_a3b_identity(), ..Self::new(work_dir, artifact, geometry) }
+        Self { identity: qwen4_35b_a3b_identity(), family: Family::Qwen4_35bA3b, ..Self::new(work_dir, artifact, geometry) }
     }
 
     /// The defaults for the MTP companion `own`: `work_dir` → `artifact`,
@@ -390,7 +392,7 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// The units of `family` in container order.
 pub fn family_units(family: &Family, layers: usize) -> Vec<String> {
     match family {
-        Family::Main => unit_names(layers),
+        Family::Main | Family::Qwen4_35bA3b => unit_names(layers),
         Family::Mtp { .. } => vec!["mtp".into()],
         Family::FlashNextVision { .. } => vec!["vision".into()],
         Family::QwenImage21 => {
@@ -430,7 +432,7 @@ pub fn pack(options: &PackOptions, progress: &mut dyn FnMut(&str)) -> Result<Pac
     let units = family_units(&options.family, options.layers());
     let pair = match &options.family {
         Family::Mtp { pair_main, .. } | Family::FlashNextVision { pair_main, .. } => Some(pair_record(pair_main)?),
-        Family::Main | Family::QwenImage21 | Family::Qwen27bTrellis | Family::Qwen27bNvfp4 { .. } => None,
+        Family::Main | Family::Qwen4_35bA3b | Family::QwenImage21 | Family::Qwen27bTrellis | Family::Qwen27bNvfp4 { .. } => None,
     };
 
     let mut state = if state_file.exists() {

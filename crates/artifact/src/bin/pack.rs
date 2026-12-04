@@ -136,10 +136,9 @@ fn main() {
     let Some(work_dir) = work else {
         usage_error("--work is required");
     };
-    // Qwen4-35B-A3B's container has the main container's units
-    let qwen4 = family.as_deref() == Some("qwen4-35b-a3b");
     let family = match (family.as_deref(), pair_main) {
-        (None | Some("main" | "qwen4-35b-a3b"), None) => Family::Main,
+        (None | Some("main"), None) => Family::Main,
+        (Some("qwen4-35b-a3b"), None) => Family::Qwen4_35bA3b,
         (Some("mtp"), Some(pair_main)) => {
             let own = of_main(&pair_main, |main| mtp::Companion::of(&main.identity().model_id));
             Family::Mtp { own, pair_main }
@@ -171,8 +170,8 @@ fn main() {
     let mut geometry = match (&family, geometry_name.as_deref()) {
         (Family::Mtp { pair_main, .. }, None) => of_main(pair_main, FlashNextGeometry::of),
         (Family::Mtp { .. }, Some(_)) => usage_error("--geometry is not for --family mtp: the head's sizes are its main container's"),
-        (_, None) if qwen4 => FlashNextGeometry::qwen4_35b_a3b(),
-        (_, Some(_)) if qwen4 => usage_error("--geometry is not for --family qwen4-35b-a3b: it packs the published model's"),
+        (Family::Qwen4_35bA3b, None) => FlashNextGeometry::qwen4_35b_a3b(),
+        (Family::Qwen4_35bA3b, Some(_)) => usage_error("--geometry is not for --family qwen4-35b-a3b: it packs the published model's"),
         (Family::Main, None | Some("qwen3.8-flash-next")) => FlashNextGeometry::qwen38_flash_next(),
         (Family::Main, Some("fixture")) => FlashNextGeometry::fixture(),
         (Family::Main, Some(_)) => usage_error("--geometry takes qwen3.8-flash-next or fixture"),
@@ -182,7 +181,7 @@ fn main() {
     };
     if layers.is_some() || experts.is_some() {
         match family {
-            Family::Main | Family::Mtp { .. } => {}
+            Family::Main | Family::Qwen4_35bA3b | Family::Mtp { .. } => {}
             Family::Qwen27bNvfp4 { .. } | Family::FlashNextVision { .. } => not_flash_next("--layers and --experts"),
             _ => not_flash_next(FLASH_NEXT_FLAGS),
         }
@@ -191,8 +190,8 @@ fn main() {
         Some(out) => out,
         None => match work_dir.parent() {
             Some(model_dir) => model_dir.join(match family {
-                Family::Main if qwen4 => QWEN4_35B_A3B_ARTIFACT_FILE_NAME,
                 Family::Main => ARTIFACT_FILE_NAME,
+                Family::Qwen4_35bA3b => QWEN4_35B_A3B_ARTIFACT_FILE_NAME,
                 Family::Mtp { ref own, .. } => own.file_name,
                 Family::FlashNextVision { .. } => VISION_ARTIFACT_FILE_NAME,
                 Family::QwenImage21 => QWEN_IMAGE_ARTIFACT_FILE_NAME,
@@ -212,8 +211,8 @@ fn main() {
     let mut options = match family {
         Family::Mtp { own, pair_main } => PackOptions::mtp(own, work_dir, artifact, geometry, pair_main),
         Family::FlashNextVision { pair_main, tower } => PackOptions::flash_next_vision(work_dir, artifact, pair_main, tower),
-        Family::Main if qwen4 => PackOptions::qwen4_35b_a3b(work_dir, artifact, geometry),
         Family::Main => PackOptions::new(work_dir, artifact, geometry),
+        Family::Qwen4_35bA3b => PackOptions::qwen4_35b_a3b(work_dir, artifact, geometry),
         Family::QwenImage21 => PackOptions::qwen_image(work_dir, artifact),
         Family::Qwen27bTrellis => PackOptions::trellis_27b(work_dir, artifact),
         Family::Qwen27bNvfp4 { geometry } => match weights_id.as_deref() {
