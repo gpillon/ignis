@@ -30,6 +30,9 @@ image encoder sets that arena's size, and 256 bytes of a round's scratch at
 eight lanes. Flash-Next's MTP head drafts after images too
 ([Flash-Next](#flash-next)).
 
+These settings are the 27B's and Flash-Next's. Qwen4-35B-A3B (from 0.11.3) takes
+no images and ignores them.
+
 ## Flash-Next
 
 Flash-Next takes images as the 27B does, through the same

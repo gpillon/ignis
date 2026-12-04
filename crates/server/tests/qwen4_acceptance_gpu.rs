@@ -9,9 +9,10 @@
 //!   the 8192-token windows: at most the quantization's own plus the larger of
 //!   0.01 nats and 10%.
 //!
-//! Machine-local: `IGNIS_QWEN4_DIR`, the directory the conversion wrote its
-//! artifact, its `references/` and its record in. Explicit GPU profile
-//! (ADR 0006): a missing input is a skip outside it, a failure under it.
+//! Machine-local: the artifact, its `references/` and its record in the
+//! directory the conversion wrote them to ([`MODEL_DIR`], or
+//! `IGNIS_QWEN4_DIR`). Explicit GPU profile (ADR 0006): a missing input is a
+//! skip outside it, a failure under it.
 
 #![cfg(feature = "cuda")]
 
@@ -24,6 +25,8 @@ use ignis_bench::flash_next::{g1, run_set, RowSink, SpanLogits};
 use ignis_bench::oracle::Fixture;
 use ignis_core::flash_next::{EngineOptions, FlashNextEngine};
 use ignis_core::{gpu_profile, KvFormat};
+
+const MODEL_DIR: &str = "F:/ai/models/Qwen4-35B-A3B-ignis";
 
 /// The scorers' view of the engine.
 struct Engine(FlashNextEngine);
@@ -41,10 +44,7 @@ impl SpanLogits for Engine {
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its references"]
 fn the_engine_holds_to_the_references_the_conversion_recorded() {
-    let Some(dir) = std::env::var_os("IGNIS_QWEN4_DIR").map(PathBuf::from) else {
-        gpu_profile::skip_or_fail("IGNIS_QWEN4_DIR names no directory of the converted artifact");
-        return;
-    };
+    let dir = std::env::var_os("IGNIS_QWEN4_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from);
     let artifact = dir.join(QWEN4_35B_A3B_ARTIFACT_FILE_NAME);
     let references = dir.join("references");
     let fixture = references.join("g1_qwen4_35b_a3b.json");
@@ -56,8 +56,15 @@ fn the_engine_holds_to_the_references_the_conversion_recorded() {
     }
     let work = dir.join("work").join("converter.json");
     let record = ConverterRecord::read(&if work.exists() { work } else { sidecar_path(&artifact) }).unwrap_or_else(|e| panic!("{e}"));
-    // 8192-token windows; no decode rounds, so no graphs.
-    let options = EngineOptions { max_context_tokens: 8192, kv_format: KvFormat::Bf16, capture_graphs: false, ..EngineOptions::default() };
+    // 8192-token windows; no decode rounds, so no graphs. Every expert on the
+    // card, as the model is served: 14 GiB is above the set of all of them.
+    let options = EngineOptions {
+        max_context_tokens: 8192,
+        kv_format: KvFormat::Bf16,
+        expert_cache_bytes: 14 << 30,
+        capture_graphs: false,
+        ..EngineOptions::default()
+    };
     let mut engine = match FlashNextEngine::load_artifact(&artifact, options) {
         Ok(engine) => Engine(engine),
         Err(e) => {
