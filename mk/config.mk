@@ -81,7 +81,7 @@ endif
 
 ifeq ($(MODEL_FAMILY),qwen4)
   # No artifact of its own to default to (the catalog does not hold it yet),
-  # and none of the 27B's: no drafter, and no arena for a reuse it has not.
+  # and none of the 27B's drafter and KV-RAM arena: the server's own defaults.
   ARTIFACT ?=
   SPEC ?=
   KV_HOST_POOL_BYTES ?=

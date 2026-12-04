@@ -204,9 +204,10 @@ anything the loaded model's load is built from reloads it with the whole
 patch, as a model switch does. A `null` removes a key: in a family's section,
 so the group's value applies to that model again; at a group key, so the
 profile's or the built-in default applies — a flag or an env var that sets the
-field still outranks the file, and the answer names it. A field only one
-model takes (`spec.draft_rows`) is set and removed in that model's section,
-whichever key names it. Turning speculation off takes one step:
+field still outranks the file, and the answer names it. A field only some
+models take (`spec.draft_rows`) is set and removed in the loaded model's
+section, or, when that model does not take it, in Flash-Next's or the 27B's,
+whichever takes it; the key that names it does not matter. Turning speculation off takes one step:
 `{"spec":{"qwen38flashnext":{"backend":"off"}}}` is enough. Such a
 patch leaves the draft options where they are, in the file and in the patches
 before it, ignored while speculation is off, so a patch that sets the backend

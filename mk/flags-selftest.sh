@@ -160,7 +160,7 @@ out="$(flags DRAFT_TOKENS=9)"
 has "27B DRAFT_TOKENS=9" "$out" "--spec-draft-tokens 9"
 
 # KV-disk (spec vram-budget/03): the knobs reach the server as named, the
-# server's defaults (4G on Flash-Next, off on the 27B) when they are not,
+# server's defaults (4G on Flash-Next and Qwen4-35B-A3B, off on the 27B) when they are not,
 # and `make config` names the budget and the directory a start will use.
 out="$(flags MODEL=flash-next KV_DISK_BYTES=8G KV_DISK_PATH=auto)"
 has "KV_DISK_*" "$out" "--kv-disk-bytes 8G"
@@ -171,6 +171,10 @@ disk="$(make config CUDA=1 MODEL=flash-next KV_DISK_PATH=D:/kv 2>/dev/null | sed
 case "$disk" in *"budget=4G"*"dir=D:/kv/ignis-kv-disk/"*) ;; *) fail "KV-DISK: $disk" ;; esac
 disk="$(make config CUDA=1 2>/dev/null | sed -n 's/^KV-DISK (CUDA=1) //p')"
 case "$disk" in off*) ;; *) fail "27B KV-DISK is not off by default: $disk" ;; esac
+disk="$(make config CUDA=1 MODEL=qwen4-35b-a3b ARTIFACT=D:/m/q4.ninfer 2>/dev/null | sed -n 's/^KV-DISK (CUDA=1) //p')"
+case "$disk" in *"budget=4G"*"dir=D:/m/ignis-kv-disk/"*) ;; *) fail "Qwen4-35B-A3B KV-DISK: $disk" ;; esac
+engine="$(make config CUDA=1 MODEL=qwen4-35b-a3b 2>/dev/null | sed -n 's/^engine (CUDA=1) //p')"
+case "$engine" in *"spec=off (SPEC=mtp"*) ;; *) fail "Qwen4-35B-A3B speculation: $engine" ;; esac
 
 # The abliterated variant is served under its own catalog id (ADR 0047, spec
 # model-download/02 AC 15), still from its artifact path; the default 27B

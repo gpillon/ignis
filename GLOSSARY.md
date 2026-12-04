@@ -286,9 +286,10 @@ artifact's header names `qwen4-35b-a3b`.
 _Avoid_: Qwen4 (alone: the whole series)
 
 **Expert**:
-One of a layer's 512 routed SwiGLU MLPs (2560 → 640 → 2560); the **router**
-picks 10 per token. The **shared expert** runs for every token, gated by a
-sigmoid.
+One of a layer's routed SwiGLU MLPs: 512 on Flash-Next (2560 → 640 → 2560), of
+which the **router** picks 10 per token, and 256 on Qwen4-35B-A3B (2048 → 512 →
+2048), of which it picks 8. The **shared expert** runs for every token, gated
+by a sigmoid.
 
 **Expert projection**:
 An expert's fused gate/up plane or its down plane: the unit the artifact stores
