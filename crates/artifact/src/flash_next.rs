@@ -37,6 +37,10 @@ pub mod vision;
 /// The container identity's `model_id` for every Flash-Next artifact.
 pub const MODEL_ID: &str = "qwen3.8-flash-next";
 
+/// The `model_id` of Qwen4-35B-A3B's artifacts (GitHub #800): a family of its
+/// own, with this inventory at its own dimensions ([`bind_as`]).
+pub const QWEN4_35B_A3B_MODEL_ID: &str = "qwen4-35b-a3b";
+
 /// The MTP companion container's `model_id` (flash-next-layout.md §13.2): never the
 /// main container's, so neither binds as the other.
 pub const MTP_MODEL_ID: &str = "qwen3.8-flash-next-mtp";
@@ -137,9 +141,10 @@ impl TrellisK {
 /// Every number of a Flash-Next model the inventory, the forward
 /// (`ignis_core::compute::ModelConfig::flash_next_from`) and the plans are
 /// shaped by. A load reads it from the model itself
-/// ([`FlashNextGeometry::of`]); [`FlashNextGeometry::qwen38_flash_next`]
-/// states the published checkpoint's, which a packer and a test need before
-/// there is a container, and [`FlashNextGeometry::fixture`] a reduced one.
+/// ([`FlashNextGeometry::of`]); [`FlashNextGeometry::qwen38_flash_next`] and
+/// [`FlashNextGeometry::qwen4_35b_a3b`] state the published checkpoints',
+/// which a packer and a test need before there is a container, and
+/// [`FlashNextGeometry::fixture`] a reduced one.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FlashNextGeometry {
     pub layers: usize,
@@ -238,6 +243,51 @@ impl FlashNextGeometry {
             ngram_vocab_divisor: 128,
             ngram_parts: 128,
             // The text config states none: its config class's default.
+            ngram_seed: 1234,
+            eos_token_id: 248_044,
+        }
+    }
+
+    /// `Qwen/Qwen4-35B-A3B` at revision `849378c8`, from its text config and
+    /// its tensor headers.
+    pub fn qwen4_35b_a3b() -> Self {
+        Self {
+            layers: 40,
+            full_attention_interval: 4,
+            hidden: 2048,
+            vocab: 248_320,
+            hc_streams: 4,
+            hc_rank: 256,
+            gdn_key_heads: 16,
+            gdn_value_heads: 32,
+            gdn_head_dim: 128,
+            conv_kernel: 4,
+            attention_heads: 16,
+            kv_heads: 2,
+            head_dim: 256,
+            rotary_dim: 64,
+            rope_theta: 1e7,
+            trained_positions: 1_048_576,
+            rms_norm_eps: 1e-6,
+            indexer_heads: 4,
+            indexer_kv_heads: 1,
+            indexer_head_dim: 128,
+            indexer_compress_ratio: 4,
+            indexer_budget: 2048,
+            experts: 256,
+            experts_per_token: 8,
+            expert_intermediate: 512,
+            shared_intermediate: 512,
+            ple_layer: 1,
+            ple_conv_kernel: 4,
+            ngram_size: 3,
+            heads_per_ngram: 8,
+            ngram_head_dim: 128,
+            // 128 checkpoint shards of 1,250,028 rows.
+            ngram_rows: 160_003_584,
+            ngram_vocab_base: 10_000_000,
+            ngram_vocab_divisor: 512,
+            ngram_parts: 128,
             ngram_seed: 1234,
             eos_token_id: 248_044,
         }
@@ -662,9 +712,15 @@ pub struct FlashNextPlan {
 /// with its exact format, layout and shape, placed by its role, and any
 /// object the inventory does not name fails the bind (ADR 0002).
 pub fn bind(reader: &Reader, geometry: &FlashNextGeometry) -> Result<FlashNextPlan> {
-    if reader.identity().model_id != MODEL_ID {
+    bind_as(reader, MODEL_ID, geometry)
+}
+
+/// [`bind`] for the family whose artifacts carry `model_id`: one that names
+/// another is refused, naming both.
+pub fn bind_as(reader: &Reader, model_id: &str, geometry: &FlashNextGeometry) -> Result<FlashNextPlan> {
+    if reader.identity().model_id != model_id {
         return Err(fail(format!(
-            "artifact model_id {} is not a Flash-Next artifact ({MODEL_ID})",
+            "artifact model_id {} is not a {model_id} artifact",
             reader.identity().model_id
         )));
     }
@@ -1025,6 +1081,6 @@ mod tests {
         let artifact = crate::fixture::write_fixture(&objects, &payload, "not-flash-next").unwrap();
         let reader = Reader::open(&artifact.path).unwrap();
         let err = bind(&reader, &FlashNextGeometry::fixture()).unwrap_err().to_string();
-        assert!(err.contains("is not a Flash-Next artifact"), "{err}");
+        assert!(err.contains("is not a qwen3.8-flash-next artifact"), "{err}");
     }
 }

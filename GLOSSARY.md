@@ -279,6 +279,12 @@ Qwen3.8-Flash-Next, the second model: 125B mixture of experts, 6B active, 48
 layers in 12 blocks of 3 GDN + 1 QSA, hidden 2560. Served from its own
 artifact, loaded at start or by a switch, and never beside the 27B.
 
+**Qwen4-35B-A3B**:
+The third text model: a 35B mixture of experts, 3B active, with Flash-Next's
+architecture at smaller dimensions. A **model family** of its own, which its
+artifact's header names `qwen4-35b-a3b`.
+_Avoid_: Qwen4 (alone: the whole series)
+
 **Expert**:
 One of a layer's 512 routed SwiGLU MLPs (2560 → 640 → 2560); the **router**
 picks 10 per token. The **shared expert** runs for every token, gated by a
@@ -290,9 +296,9 @@ contiguously and residency moves.
 
 **K**:
 A matrix's bit width in the **trellis** format, chosen by **allocation** on
-calibration distortion: per expert projection on Flash-Next (one of 2, 2.5, 3,
-4; mean 2.5 bits per weight), per projection on a 27B artifact whose **body
-format** is trellis (2 to 6).
+calibration distortion: per expert projection on Flash-Next and Qwen4-35B-A3B
+(one of 2, 2.5, 3, 4; mean 2.5 and 3 bits per weight), per projection on a 27B
+artifact whose **body format** is trellis (2 to 6).
 
 **K class**:
 Expert projections of one shape and one K, hence one byte size: eight classes,
@@ -710,7 +716,7 @@ runs against. A model-load option, fixed for the life of the load.
 
 **Model family**:
 The architecture an artifact runs as (`Qwen3.8-27B`, `Qwen3.8-Flash-Next`,
-`Qwen-Image-2.1`), read from the artifact's own header: a catalog entry may
+`Qwen4-35B-A3B`, `Qwen-Image-2.1`), read from the artifact's own header: a catalog entry may
 state it, and the header must agree (ADR 0064). It decides the forward
 program, the drafter and the family scope.
 _Avoid_: model (for the architecture)

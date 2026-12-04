@@ -36,6 +36,8 @@ pub fn scope(family: ModelFamily) -> &'static str {
         // their plain keys (spec speech/08), and no text model's section
         // holds one.
         ModelFamily::Nemotron3Diarization => "nemotron3diarization",
+        // Not in FAMILIES yet: GitHub #804 gives Qwen4-35B-A3B its settings.
+        ModelFamily::Qwen4_35bA3b => "qwen435ba3b",
     }
 }
 

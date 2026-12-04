@@ -52,6 +52,9 @@ pub enum ModelFamily {
     /// Sortformer beside the speech model on the CPU. Its config fields are
     /// the `diarizer` group's; no [`ModelConfig`] describes it.
     Nemotron3Diarization,
+    /// Qwen4-35B-A3B (GitHub #800): Flash-Next's architecture at smaller
+    /// dimensions, from an artifact of its own ([`Self::is_served`]).
+    Qwen4_35bA3b,
 }
 
 /// What a model produces (ADR 0050, `GLOSSARY.md`): a **text model** tokens,
@@ -893,7 +896,20 @@ impl LayerKind {
 impl ModelFamily {
     /// Every family, in declaration order: the one list a caller walks, so
     /// a family added here reaches every one of them.
-    pub const ALL: [ModelFamily; 4] = [ModelFamily::Qwen38_27b, ModelFamily::FlashNext, ModelFamily::QwenImage21, ModelFamily::Nemotron3Diarization];
+    pub const ALL: [ModelFamily; 5] = [
+        ModelFamily::Qwen38_27b,
+        ModelFamily::FlashNext,
+        ModelFamily::QwenImage21,
+        ModelFamily::Nemotron3Diarization,
+        ModelFamily::Qwen4_35bA3b,
+    ];
+
+    /// Whether the server runs the family. Qwen4-35B-A3B's artifact packs and
+    /// binds, and no leaf runs it yet (GitHub #804): its settings below are
+    /// those of a model that does not run, and a load refuses it by name.
+    pub const fn is_served(self) -> bool {
+        !matches!(self, ModelFamily::Qwen4_35bA3b)
+    }
 
     /// The models with a vision tower to take image parts with, the one list
     /// of them: the 27B's in its container, Flash-Next's in its vision
@@ -919,6 +935,7 @@ impl ModelFamily {
             | ModelFamily::FlashNext
             | ModelFamily::QwenImage21
             | ModelFamily::Nemotron3Diarization => 262_144,
+            ModelFamily::Qwen4_35bA3b => 1_048_576,
         }
     }
 
@@ -931,7 +948,7 @@ impl ModelFamily {
         match self {
             ModelFamily::Qwen38_27b => crate::N_DECODE_LANES as u32,
             ModelFamily::FlashNext => 3,
-            ModelFamily::QwenImage21 | ModelFamily::Nemotron3Diarization => 0,
+            ModelFamily::QwenImage21 | ModelFamily::Nemotron3Diarization | ModelFamily::Qwen4_35bA3b => 0,
         }
     }
 
@@ -961,7 +978,7 @@ impl ModelFamily {
         match self {
             ModelFamily::Qwen38_27b => 2 * self.decode_lanes(named_lanes),
             ModelFamily::FlashNext => 8,
-            ModelFamily::QwenImage21 | ModelFamily::Nemotron3Diarization => 0,
+            ModelFamily::QwenImage21 | ModelFamily::Nemotron3Diarization | ModelFamily::Qwen4_35bA3b => 0,
         }
     }
 
@@ -975,7 +992,11 @@ impl ModelFamily {
     /// is one decode round per chunk (ADR 0018); 50 splits time evenly.
     pub fn default_decode_share_percent(self) -> u32 {
         match self {
-            ModelFamily::Qwen38_27b | ModelFamily::FlashNext | ModelFamily::QwenImage21 | ModelFamily::Nemotron3Diarization => 25,
+            ModelFamily::Qwen38_27b
+            | ModelFamily::FlashNext
+            | ModelFamily::QwenImage21
+            | ModelFamily::Nemotron3Diarization
+            | ModelFamily::Qwen4_35bA3b => 25,
         }
     }
 
@@ -988,13 +1009,14 @@ impl ModelFamily {
             ModelFamily::FlashNext => "qwen3.8-flash-next",
             ModelFamily::QwenImage21 => "ignis-image-2.1-turbo",
             ModelFamily::Nemotron3Diarization => "nemotron-3-diarization",
+            ModelFamily::Qwen4_35bA3b => "qwen4-35b-a3b",
         }
     }
 
     /// What the model produces (ADR 0050).
     pub fn kind(self) -> ModelKind {
         match self {
-            ModelFamily::Qwen38_27b | ModelFamily::FlashNext => ModelKind::Text,
+            ModelFamily::Qwen38_27b | ModelFamily::FlashNext | ModelFamily::Qwen4_35bA3b => ModelKind::Text,
             ModelFamily::QwenImage21 => ModelKind::Image,
             ModelFamily::Nemotron3Diarization => ModelKind::Diarizer,
         }
@@ -1026,7 +1048,7 @@ impl ModelFamily {
         match self {
             ModelFamily::Qwen38_27b => &[crate::SpeculativeBackend::Dflash2, crate::SpeculativeBackend::Mtp],
             ModelFamily::FlashNext => &[crate::SpeculativeBackend::Mtp],
-            ModelFamily::QwenImage21 | ModelFamily::Nemotron3Diarization => &[],
+            ModelFamily::QwenImage21 | ModelFamily::Nemotron3Diarization | ModelFamily::Qwen4_35bA3b => &[],
         }
     }
 
@@ -1042,19 +1064,22 @@ impl ModelFamily {
             ModelFamily::FlashNext => "Qwen3.8-Flash-Next",
             ModelFamily::QwenImage21 => "Qwen-Image-2.1",
             ModelFamily::Nemotron3Diarization => "Nemotron 3 Diarization",
+            ModelFamily::Qwen4_35bA3b => "Qwen4-35B-A3B",
         }
     }
 
     /// `enum ignis_model_family`. The text leaf's enum has no image entry:
     /// the image model never builds a [`ModelConfig`] (its leaf is spec
     /// image-model/04's), so 2 is reserved for it here, and 3 for the
-    /// diarizer, which runs on the CPU and never reaches a leaf.
+    /// diarizer, which runs on the CPU and never reaches a leaf. 4 is
+    /// Qwen4-35B-A3B's, whose program is GitHub #804's.
     pub fn abi_code(self) -> i32 {
         match self {
             ModelFamily::Qwen38_27b => 0,
             ModelFamily::FlashNext => 1,
             ModelFamily::QwenImage21 => 2,
             ModelFamily::Nemotron3Diarization => 3,
+            ModelFamily::Qwen4_35bA3b => 4,
         }
     }
 }
@@ -1613,6 +1638,10 @@ mod tests {
         // ADR 0050: served as `ignis-image-2.1-turbo`, "Qwen" never its primary name.
         assert_eq!(ModelFamily::of_model_id("ignis-image-2.1-turbo"), Some(ModelFamily::QwenImage21));
         assert_eq!(ModelFamily::QwenImage21.model_id(), ignis_artifact::qwen_image::MODEL_ID);
+        // GitHub #800: a family of its own, whose header is never Flash-Next's.
+        assert_eq!(ModelFamily::of_model_id("qwen4-35b-a3b"), Some(ModelFamily::Qwen4_35bA3b));
+        assert_eq!(ModelFamily::Qwen4_35bA3b.model_id(), ignis_artifact::flash_next::QWEN4_35B_A3B_MODEL_ID);
+        assert_eq!(ModelFamily::Qwen4_35bA3b.trained_positions(), 1_048_576);
         assert_eq!(ModelFamily::of_model_id("fixture-model"), None);
         for family in ModelFamily::ALL {
             assert_eq!(ModelFamily::of_model_id(family.model_id()), Some(family));

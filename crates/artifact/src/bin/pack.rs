@@ -8,6 +8,8 @@
 //!                       [--accept-status STATUS] [--keep-work] [--weights-id ID]
 //!                       [--geometry qwen3.8-flash-next|fixture]
 //!                       [--family main|mtp --pair-main <main.ninfer>]
+//!   ignis-artifact-pack --family qwen4-35b-a3b --work <work dir> [--out <artifact.ninfer>]
+//!                       [--layers N] [--experts N] [--header-mib N] [--accept-status STATUS] [--keep-work]
 //!   ignis-artifact-pack --family flash-next-vision --work <work dir> --pair-main <main.ninfer>
 //!                       [--out <artifact.ninfer>] [--geometry qwen3.8-flash-next|fixture]
 //!                       [--header-mib N] [--accept-status STATUS] [--keep-work]
@@ -38,6 +40,10 @@
 //! main container `--pair-main`; `--out` then defaults to
 //! `<work>/../qwen3_8_flash_next_mtp_3p0-v2.ninfer`, the identity and the
 //! 1 MiB header are the companion's.
+//!
+//! `--family qwen4-35b-a3b` packs Qwen4-35B-A3B's container, the units of
+//! Flash-Next's at its own dimensions and under its own identity; `--out`
+//! defaults to `<work>/../qwen4_35b_a3b_trellis_3p0-v2.ninfer`.
 //!
 //! `--family flash-next-vision` packs Flash-Next's vision companion
 //! (flash-next-layout.md §14, ADR 0087) from `tools/flash-next-vision`'s work
@@ -75,15 +81,16 @@ use std::path::PathBuf;
 use ignis_artifact::flash_next::FlashNextGeometry;
 use ignis_artifact::nvfp4_27b;
 use ignis_artifact::packer::{
-    pack, Family, PackOptions, PackOutcome, ARTIFACT_FILE_NAME, MTP_ARTIFACT_FILE_NAME, QWEN_IMAGE_ARTIFACT_FILE_NAME,
-    TRELLIS_27B_ARTIFACT_FILE_NAME, VISION_ARTIFACT_FILE_NAME,
+    pack, Family, PackOptions, PackOutcome, ARTIFACT_FILE_NAME, MTP_ARTIFACT_FILE_NAME,
+    QWEN4_35B_A3B_ARTIFACT_FILE_NAME, QWEN_IMAGE_ARTIFACT_FILE_NAME, TRELLIS_27B_ARTIFACT_FILE_NAME,
+    VISION_ARTIFACT_FILE_NAME,
 };
 use ignis_artifact::flash_next::vision;
 
 const USAGE: &str = "usage: ignis-artifact-pack --work <dir> [--out <artifact.ninfer>] [--layers N] \
                      [--experts N] [--header-mib N] [--accept-status STATUS] [--keep-work] \
                      [--weights-id ID] [--geometry qwen3.8-flash-next|qwen3.8-27b|fixture] \
-                     [--family main|mtp|flash-next-vision|qwen-image|qwen3.8-27b-trellis|qwen3.8-27b-nvfp4 \
+                     [--family main|mtp|qwen4-35b-a3b|flash-next-vision|qwen-image|qwen3.8-27b-trellis|qwen3.8-27b-nvfp4 \
                      --pair-main <main.ninfer>]\n\
                      --family qwen3.8-27b-nvfp4: --work <NVFP4 work tree: frontend/ text/ mtp/ vision/ dflash2/ \
                      converter.json> --out <artifact.ninfer> --weights-id ID (docs/formats/27b-nvfp4-work-tree.md)";
@@ -127,8 +134,10 @@ fn main() {
     let Some(work_dir) = work else {
         usage_error("--work is required");
     };
+    // Qwen4-35B-A3B's container has the main container's units
+    let qwen4 = family.as_deref() == Some("qwen4-35b-a3b");
     let family = match (family.as_deref(), pair_main) {
-        (None | Some("main"), None) => Family::Main,
+        (None | Some("main" | "qwen4-35b-a3b"), None) => Family::Main,
         (Some("mtp"), Some(pair_main)) => Family::Mtp { pair_main },
         (Some("mtp"), None) => usage_error("--family mtp needs --pair-main"),
         (Some("flash-next-vision"), Some(pair_main)) => Family::FlashNextVision {
@@ -149,12 +158,14 @@ fn main() {
                 Some(_) => usage_error("--geometry takes qwen3.8-27b or fixture for --family qwen3.8-27b-nvfp4"),
             },
         },
-        (None | Some("main") | Some("qwen-image") | Some("qwen3.8-27b-trellis") | Some("qwen3.8-27b-nvfp4"), Some(_)) => {
+        (None | Some("main") | Some("qwen4-35b-a3b") | Some("qwen-image") | Some("qwen3.8-27b-trellis") | Some("qwen3.8-27b-nvfp4"), Some(_)) => {
             usage_error("--pair-main is for --family mtp or flash-next-vision")
         }
-        _ => usage_error("--family takes main, mtp, flash-next-vision, qwen-image, qwen3.8-27b-trellis or qwen3.8-27b-nvfp4"),
+        _ => usage_error("--family takes main, mtp, qwen4-35b-a3b, flash-next-vision, qwen-image, qwen3.8-27b-trellis or qwen3.8-27b-nvfp4"),
     };
     let mut geometry = match (&family, geometry_name.as_deref()) {
+        (_, None) if qwen4 => FlashNextGeometry::qwen4_35b_a3b(),
+        (_, Some(_)) if qwen4 => usage_error("--geometry is not for --family qwen4-35b-a3b: it packs the published model's"),
         (Family::Main | Family::Mtp { .. }, None | Some("qwen3.8-flash-next")) => FlashNextGeometry::qwen38_flash_next(),
         (Family::Main | Family::Mtp { .. }, Some("fixture")) => FlashNextGeometry::fixture(),
         (Family::Main | Family::Mtp { .. }, Some(_)) => usage_error("--geometry takes qwen3.8-flash-next or fixture"),
@@ -173,6 +184,7 @@ fn main() {
         Some(out) => out,
         None => match work_dir.parent() {
             Some(model_dir) => model_dir.join(match family {
+                Family::Main if qwen4 => QWEN4_35B_A3B_ARTIFACT_FILE_NAME,
                 Family::Main => ARTIFACT_FILE_NAME,
                 Family::Mtp { .. } => MTP_ARTIFACT_FILE_NAME,
                 Family::FlashNextVision { .. } => VISION_ARTIFACT_FILE_NAME,
@@ -193,6 +205,7 @@ fn main() {
     let mut options = match family {
         Family::Mtp { pair_main } => PackOptions::mtp(work_dir, artifact, geometry, pair_main),
         Family::FlashNextVision { pair_main, tower } => PackOptions::flash_next_vision(work_dir, artifact, pair_main, tower),
+        Family::Main if qwen4 => PackOptions::qwen4_35b_a3b(work_dir, artifact, geometry),
         Family::Main => PackOptions::new(work_dir, artifact, geometry),
         Family::QwenImage21 => PackOptions::qwen_image(work_dir, artifact),
         Family::Qwen27bTrellis => PackOptions::trellis_27b(work_dir, artifact),

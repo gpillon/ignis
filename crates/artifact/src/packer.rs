@@ -97,6 +97,19 @@ pub const DEFAULT_DELETE_BATCH_BYTES: u64 = 1 << 30;
 /// (flash-next-layout.md §1; the packer's default `--out`).
 pub const ARTIFACT_FILE_NAME: &str = "qwen3_8_flash_next_trellis_a25-v2.ninfer";
 
+/// Qwen4-35B-A3B's container file name, beside the converter's `work/`.
+pub const QWEN4_35B_A3B_ARTIFACT_FILE_NAME: &str = "qwen4_35b_a3b_trellis_3p0-v2.ninfer";
+
+/// Qwen4-35B-A3B's identity (GitHub #800): its experts are trellis-coded at a
+/// mean of 3 bits (ADR 0108), the rest as Flash-Next's, from revision
+/// `849378c8`.
+pub fn qwen4_35b_a3b_identity() -> ArtifactIdentity {
+    ArtifactIdentity {
+        model_id: crate::flash_next::QWEN4_35B_A3B_MODEL_ID.into(),
+        weights_id: "trellis-3p0-fp8rows-q4g32-849378c".into(),
+    }
+}
+
 /// The MTP companion container's file name, beside the main one
 /// (flash-next-layout.md §13.1).
 pub const MTP_ARTIFACT_FILE_NAME: &str = "qwen3_8_flash_next_mtp_3p0-v2.ninfer";
@@ -229,6 +242,11 @@ impl PackOptions {
             accept_status: vec!["complete".into()],
             family: Family::Main,
         }
+    }
+
+    /// The defaults for Qwen4-35B-A3B's container, packed as Flash-Next's is.
+    pub fn qwen4_35b_a3b(work_dir: PathBuf, artifact: PathBuf, geometry: FlashNextGeometry) -> Self {
+        Self { identity: qwen4_35b_a3b_identity(), ..Self::new(work_dir, artifact, geometry) }
     }
 
     /// The defaults for an MTP companion: `work_dir` → `artifact`, pinned to

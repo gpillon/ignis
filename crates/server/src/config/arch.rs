@@ -571,7 +571,7 @@ pub fn opener_page_rides_capture(family: ModelFamily, generation: Option<GpuGene
     match family {
         ModelFamily::FlashNext => true,
         ModelFamily::Qwen38_27b => !second_tail_cut || matches!(generation, Some(GpuGeneration::Ampere | GpuGeneration::Ada)),
-        ModelFamily::QwenImage21 | ModelFamily::Nemotron3Diarization => false,
+        ModelFamily::QwenImage21 | ModelFamily::Nemotron3Diarization | ModelFamily::Qwen4_35bA3b => false,
     }
 }
 

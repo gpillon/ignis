@@ -25,6 +25,12 @@ fn flash_nexts_published_config_gives_the_geometry_the_crate_states() {
     assert_eq!(geometry, FlashNextGeometry::qwen38_flash_next());
 }
 
+#[test]
+fn qwen4s_published_config_gives_the_geometry_the_crate_states() {
+    let geometry = FlashNextGeometry::from_config(&config(QWEN4), 160_003_584).unwrap();
+    assert_eq!(geometry, FlashNextGeometry::qwen4_35b_a3b());
+}
+
 /// A model of other dimensions gives its own: what Flash-Next's 10 of 512
 /// experts, 262,144 trained positions or 160-wide n-gram rows would be wrong
 /// for.

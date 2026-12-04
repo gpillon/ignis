@@ -797,3 +797,28 @@ container). Measured values only: no verdict, no limit.
   `pair.main.file_sha256` is missing or is not the main container's.
 - The load binds the companion only with vision on (GitHub #557): the identity, the pair pin of
   §14.2, then every object with its format and shape.
+
+## 15. Qwen4-35B-A3B's container (GitHub #800, ADR 0108)
+
+Same converter, work tree, records and objects, at the model's own dimensions, which the load reads from the
+container's `frontend/config.json`. What differs from Flash-Next's:
+
+| | Flash-Next | Qwen4-35B-A3B |
+|---|---|---|
+| `model_id` | `qwen3.8-flash-next` | `qwen4-35b-a3b` |
+| `weights_id` | `trellis-a25-fp8rows-q4g32-de4b8e4` | `trellis-3p0-fp8rows-q4g32-849378c` |
+| File name | `qwen3_8_flash_next_trellis_a25-v2.ninfer` | `qwen4_35b_a3b_trellis_3p0-v2.ninfer` |
+| Layers, hidden width | 48, 2560 | 40, 2048 |
+| Experts | 512 of 640, 10 per token | 256 of 512, 8 per token |
+| Projection shapes `gu`, `dn` (§3, `(in, out)`) | `(2560, 1280)`, `(640, 2560)` | `(2048, 1024)`, `(512, 2048)` |
+| Mean bits per weight (§5) | 2.5 | 3 |
+| n-gram table (§7.1) | 320,001,536 rows of 160 values, 90 bytes | 160,003,584 rows of 128 values, 72 bytes |
+| One table shard | 2,500,012 rows, 225,001,080 bytes | 1,250,028 rows, 90,002,016 bytes |
+
+- **Frontend (§8):** the same seven resources. Upstream keeps `tokenizer.json`, `tokenizer_config.json` and
+  `chat_template.jinja` under `tokenizer-compat/`; the converter stores them by their plain names, and the
+  other files come from the root.
+- **`converter.json` (§9):** a `model` field names the model; the fields that compare with Flash-Next's study (`run6_db`,
+  `run8_db`, `run6`, `run6_fp8`, `limit`, `acceptance3.pass`) are null, because it has no such baselines.
+- The G1 fixture (§11) is `g1_qwen4_35b_a3b.json`.
+- The packer's `--family qwen4-35b-a3b` packs it, and the companions of §13 and §14 are Flash-Next's alone.

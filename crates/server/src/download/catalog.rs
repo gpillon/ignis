@@ -683,9 +683,9 @@ fn aliases_within_families(entries: &[CatalogEntry]) -> Result<(), String> {
     Ok(())
 }
 
-/// Every model family's own id, as a refusal lists them.
+/// Every served model family's own id, as a refusal lists them.
 fn family_ids() -> String {
-    ModelFamily::ALL.iter().map(|family| family.model_id()).collect::<Vec<_>>().join(", ")
+    ModelFamily::ALL.iter().filter(|family| family.is_served()).map(|family| family.model_id()).collect::<Vec<_>>().join(", ")
 }
 
 /// One entry, or why it is refused (the caller names the entry).

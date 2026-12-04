@@ -313,6 +313,9 @@ pub fn prepare_model(config: &crate::config::Config, artifact: &std::path::Path)
     // before its checksum is read. An artifact whose header cannot be read
     // is checked as the 27B, and refused below for what it is.
     let named = crate::loader::artifact_family(artifact).ok().flatten();
+    if let Some(family) = named.filter(|family| !family.is_served()) {
+        return Err(LoadError::LoadFailed(format!("{} is not served yet: this build has no program to run it", family.name())));
+    }
     // The leaf reads the variable as it does (`kernel/src/flash_next/program.cu`).
     let staged = std::env::var("IGNIS_FN_MOE_STAGED").is_ok_and(|value| value.starts_with('1'));
     let nvfp4_body = || crate::loader::has_nvfp4_body(artifact).unwrap_or(false);
@@ -715,7 +718,10 @@ fn cuda_scheduler_for(
         }
         // The image model has no token scheduler: `load_image_model` loads
         // it, never this; nor has the diarizer, which no artifact carries.
-        ModelFamily::QwenImage21 | ModelFamily::Nemotron3Diarization => Err(LoadError::LoadFailed(format!("{} has no token scheduler", family.name()))),
+        // Nor does Qwen4-35B-A3B yet, which `prepare_model` refused.
+        ModelFamily::QwenImage21 | ModelFamily::Nemotron3Diarization | ModelFamily::Qwen4_35bA3b => {
+            Err(LoadError::LoadFailed(format!("{} has no token scheduler", family.name())))
+        }
     };
     // The 27B's context, lanes and head are the ones its plan kept, and so
     // its rope table: what the scheduler admits and `GET /v1/models` says.
@@ -1184,6 +1190,22 @@ mod tests {
         let flagged = message(&resolved(&["--vram-pinned-expert-bytes", "2G"]), FlashNextLoadError::PinnedExperts(refused));
         assert!(flagged.starts_with("`--vram-pinned-expert-bytes` asks for"), "{flagged}");
         assert_eq!(message(&resolved(&[]), FlashNextLoadError::from("no MTP head")), "no MTP head");
+    }
+
+    /// GitHub #800: Qwen4-35B-A3B's artifact is a family of its own, which no
+    /// leaf runs yet: refused by its name, never loaded as Flash-Next's.
+    #[test]
+    fn a_qwen4_artifact_is_refused_by_name_until_it_is_served() {
+        use ignis_artifact::packer::{pack, qwen4_35b_a3b_identity, PackOptions};
+        let tree = ignis_artifact::flash_next::fixture::WorkTree::new("load-qwen4").expect("a work tree");
+        tree.write_all().expect("its units");
+        pack(&PackOptions { identity: qwen4_35b_a3b_identity(), ..tree.pack_options() }, &mut |_| {}).expect("it packs");
+        let args: Vec<String> = ["--profile", "none"].map(String::from).to_vec();
+        let crate::config::ConfigOutcome::Config(config) = crate::config::resolve(&args, |_| None).expect("the options resolve") else {
+            panic!("a config")
+        };
+        let refusal = prepare_model(&config, &tree.artifact_path()).err().expect("refused");
+        assert!(refusal.to_string().contains("Qwen4-35B-A3B is not served yet"), "{refusal}");
     }
 
     /// GitHub #557 (ADR 0087): a Flash-Next start with vision on is refused

@@ -901,7 +901,8 @@ impl TransferPace {
             ignis_core::compute::ModelFamily::FlashNext => Self::default(),
             ignis_core::compute::ModelFamily::Qwen38_27b
             | ignis_core::compute::ModelFamily::QwenImage21
-            | ignis_core::compute::ModelFamily::Nemotron3Diarization => {
+            | ignis_core::compute::ModelFamily::Nemotron3Diarization
+            | ignis_core::compute::ModelFamily::Qwen4_35bA3b => {
                 Self::UNPACED
             }
         }
