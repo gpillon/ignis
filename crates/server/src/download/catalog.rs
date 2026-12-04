@@ -822,14 +822,14 @@ fn generation(map: &Map<String, Value>) -> Result<Option<GpuGeneration>, String>
     }
 }
 
-/// `family`, when stated: a model family's own id ([`ModelFamily::ALL`]),
+/// `family`, when stated: a served model family's own id ([`ModelFamily::ALL`]),
 /// matched exactly, and the family the entry's own id is, when it is one's
 /// (ADR 0064). Its aliases are held to it by [`aliases`].
 fn family(map: &Map<String, Value>, id: &str) -> Result<Option<ModelFamily>, String> {
     let Some(value) = map.get("family") else {
         return Ok(None);
     };
-    let Some(stated) = value.as_str().and_then(|stated| ModelFamily::of_model_id(stated.trim())) else {
+    let Some(stated) = value.as_str().and_then(|stated| ModelFamily::of_model_id(stated.trim())).filter(|family| family.is_served()) else {
         return Err(format!("`family` must be a model family's own id ({}), got {value}", family_ids()));
     };
     if let Some(own) = ModelFamily::of_model_id(id).filter(|own| *own != stated) {
@@ -1526,6 +1526,8 @@ mod tests {
             ("card_class: 32\n    family: qwen3.8-27b-abliterated", vec![entry, "`family`", "qwen3.8-27b-abliterated", "qwen3.8-27b, qwen3.8-flash-next"]),
             ("card_class: 32\n    family: Qwen3.8-27B", vec![entry, "`family`", "Qwen3.8-27B"]),
             ("card_class: 32\n    family: 27", vec![entry, "`family`"]),
+            // A family the server does not run yet.
+            ("card_class: 32\n    family: qwen4-35b-a3b", vec![entry, "`family`", "qwen4-35b-a3b"]),
             // A `family` contradicting an alias that is a family's own id.
             ("card_class: 32\n    family: qwen3.8-flash-next\n    aliases: [qwen3.8-27b]", vec![entry, "`family`", "`qwen3.8-27b`", "Qwen3.8-Flash-Next", "Qwen3.8-27B"]),
             // An alias naming an entry of another family: the built-in
