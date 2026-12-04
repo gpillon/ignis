@@ -97,7 +97,7 @@ fn analyse_request(req: &ConnectRequest) -> RequestShape {
     let mut shape = RequestShape {
         content_length: None,
         is_chunked: false,
-        is_upgrade: false,
+        is_upgrade: req.conn_type == ConnectionType::Websocket,
         wants_close: false,
     };
     for (k, v) in &req.metadata {
@@ -378,6 +378,15 @@ where
 
 // ── HTTP head builder ───────────────────────────────────────────────────────
 
+/// The headers of a WebSocket upgrade the edge takes off the request,
+/// saying `Websocket` in the stream's type instead. cloudflared puts them
+/// back before it calls the origin, and so does this (ignis patch).
+const UPGRADE_HEADERS: [(&str, &str); 3] = [
+    ("Connection", "Upgrade"),
+    ("Upgrade", "websocket"),
+    ("Sec-WebSocket-Version", "13"),
+];
+
 fn build_request_head(req: &ConnectRequest, keep_alive: bool) -> String {
     let method = req.meta(HTTP_METHOD_KEY).unwrap_or("GET");
     let host = req.meta(HTTP_HOST_KEY).unwrap_or("");
@@ -394,10 +403,20 @@ fn build_request_head(req: &ConnectRequest, keep_alive: bool) -> String {
         head.push_str("\r\n");
     }
 
-    let mut saw_connection = false;
+    let websocket = req.conn_type == ConnectionType::Websocket;
+    let mut saw_connection = websocket;
+    if websocket {
+        for (name, value) in UPGRADE_HEADERS {
+            head.push_str(&format!("{name}: {value}
+"));
+        }
+    }
     for (k, v) in &req.metadata {
         if let Some(name) = k.strip_prefix(&format!("{HTTP_HEADER_KEY}:")) {
             if name.eq_ignore_ascii_case("host") {
+                continue;
+            }
+            if websocket && UPGRADE_HEADERS.iter().any(|(h, _)| name.eq_ignore_ascii_case(h)) {
                 continue;
             }
             if name.eq_ignore_ascii_case("connection") {
@@ -858,6 +877,32 @@ mod tests {
         let s = analyse_request(&req);
         assert!(s.is_upgrade);
         assert!(!s.poolable());
+    }
+
+    /// The edge sends a WebSocket upgrade without its upgrade headers, or
+    /// with them: the origin gets each once either way (ignis patch).
+    #[test]
+    fn websocket_head_carries_the_upgrade() {
+        let key = (format!("{HTTP_HEADER_KEY}:Sec-Websocket-Key"), "dGVzdA==".to_string());
+        let sent = [
+            (format!("{HTTP_HEADER_KEY}:Connection"), "keep-alive".to_string()),
+            (format!("{HTTP_HEADER_KEY}:Upgrade"), "websocket".to_string()),
+            (format!("{HTTP_HEADER_KEY}:Sec-Websocket-Version"), "13".to_string()),
+        ];
+        for metadata in [vec![key.clone()], [vec![key.clone()], sent.to_vec()].concat()] {
+            let req = ConnectRequest {
+                dest: "https://x/v1/responses".into(),
+                conn_type: ConnectionType::Websocket,
+                metadata,
+            };
+            let shape = analyse_request(&req);
+            assert!(shape.is_upgrade && !shape.poolable());
+            let head = build_request_head(&req, shape.poolable()).to_ascii_lowercase();
+            for line in ["connection: upgrade", "upgrade: websocket", "sec-websocket-version: 13", "sec-websocket-key: dgvzda=="] {
+                assert_eq!(head.lines().filter(|l| *l == line).count(), 1, "{line} in {head}");
+            }
+            assert_eq!(head.lines().filter(|l| l.starts_with("connection:")).count(), 1);
+        }
     }
 
     #[test]

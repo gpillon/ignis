@@ -2,9 +2,9 @@
 
 Upstream: https://github.com/lordmacu/cloudflare-quick-tunnel-rs (crates.io
 `cloudflare-quick-tunnel` 0.3.1, MIT OR Apache-2.0). Wired in through
-`[patch.crates-io]` in the workspace `Cargo.toml`. Two changes: the
-chunked-response fix in `src/proxy.rs`, and a dependency bump (`Cargo.toml`,
-`src/edge.rs` and the regenerated `src/proto_gen/`).
+`[patch.crates-io]` in the workspace `Cargo.toml`. Three changes: the
+chunked-response fix and the WebSocket fix in `src/proxy.rs`, and a dependency
+bump (`Cargo.toml`, `src/edge.rs` and the regenerated `src/proto_gen/`).
 
 ## The chunked-response fix
 
@@ -28,6 +28,16 @@ chunks incrementally, forwards each chunk's data as soon as it arrives, and
 closes the edge stream at the terminal chunk instead of waiting for EOF.
 `ChunkedDecoder` has unit tests for split input, extensions, trailers and
 bad sizes.
+
+## The WebSocket fix (GitHub #792)
+
+The edge takes `Connection`, `Upgrade` and `Sec-WebSocket-Version` off a
+WebSocket upgrade and marks the stream `Websocket` instead. Upstream copied the
+headers it was given, so the origin saw a plain GET and no WebSocket opened
+through the tunnel. `build_request_head` now writes the three for a `Websocket`
+stream, as cloudflared does (`proxyHTTPRequest` in its `proxy/proxy.go`), and
+`analyse_request` takes such a stream for an upgrade, whose socket never goes
+back to the pool. Test: `websocket_head_carries_the_upgrade`.
 
 ## The dependency bump (GitHub #568)
 
@@ -129,6 +139,7 @@ No `Cargo.lock` or `target/` under `vendor/` is committed.
 
 ## Dropping the patch
 
-Drop the patch once upstream decodes chunked responses and asks for `capnp`
-0.24.0 or later and `hickory-resolver` 0.26.2 or later. Until then, the next
-bump of these dependencies repeats the steps above.
+Drop the patch once upstream decodes chunked responses, writes the upgrade
+headers of a `Websocket` stream and asks for `capnp` 0.24.0 or later and
+`hickory-resolver` 0.26.2 or later. Until then, the next bump of these
+dependencies repeats the steps above.
