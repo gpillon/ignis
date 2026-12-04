@@ -192,7 +192,7 @@ fn tools_cases() -> Vec<ToolsCase<'static>> {
 #[tokio::test]
 async fn a_conversation_with_tools_is_sent_as_the_reference_encodes_it() {
     let cases = tools_cases();
-    assert_eq!(cases.len(), 9);
+    assert_eq!(cases.len(), 11);
     let mut wrong = Vec::new();
     for case in &cases {
         let mut body = format!(r#"{{"messages":{},"tools":{},"return_token_ids":true"#, arguments_as_text(case.messages.get()), case.tools);
@@ -386,7 +386,8 @@ fn generated(name: &str) -> (Vec<u32>, Value) {
 
 #[tokio::test]
 async fn the_calls_of_an_answer_are_the_ones_the_reference_reads() {
-    for name in ["one_call", "two_calls", "argument_text_that_looks_like_a_number", "quoted_end_of_thinking_inside_reasoning"] {
+    for name in ["one_call", "two_calls", "argument_text_that_looks_like_a_number", "quoted_end_of_thinking_inside_reasoning",
+        "text_after_a_call", "text_between_calls", "a_value_that_quotes_a_closing_tag"] {
         let (ids, parsed) = generated(name);
         // With no tool declared a value is read as the reference reads it: JSON, or else text.
         let answer = answer(&ids, "[]", "").await;
