@@ -64,7 +64,9 @@ fn server() -> Server {
 fn server_writing(ids: &[u32]) -> (Server, Arc<MockCompute>) {
     let model = Arc::new(MockCompute::new());
     model.script(0, ids);
-    let scheduler = ConcreteScheduler::with_config(SchedulerConfig::default(), model.clone());
+    // What a load of the model reuses by: whole KV pages, the opener's with its checkpoint.
+    let config = SchedulerConfig { kv_page_tokens: 64, opener_page_rides_capture: true, ..SchedulerConfig::default() };
+    let scheduler = ConcreteScheduler::with_config(config, model.clone());
     let template = Box::new(ArtifactTemplateProvider::new(frontend()));
     (Server::new(Engine::new(Box::new(scheduler)), template).with_family(ModelFamily::Qwen4_35bA3b), model)
 }
@@ -309,6 +311,67 @@ fn the_reuse_boundaries_stand_between_the_blocks() {
     // A schema's description follows the conversation, so the next turn shares what is before it.
     let described = provider.apply_chat_template_described(&messages, &options, &[], "One object.").expect("a prompt");
     assert_eq!(provider.render_tokens(&described.tokens[..described.opener_tokens.unwrap() as usize]), conversation);
+}
+
+/// What `request` made the model read: the position it starts at and the tokens from there.
+fn read_by(model: &MockCompute, request: u64) -> (u32, Vec<u32>) {
+    let jobs: Vec<_> = model.prefill_calls().into_iter().flatten().filter(|job| job.request == request).collect();
+    (jobs[0].start_position, jobs.into_iter().flat_map(|job| job.tokens).collect())
+}
+
+/// The whole prompt of `body`, as a server that has seen nothing sends it.
+async fn whole_prompt(body: &Value) -> Vec<u32> {
+    let mut body = body.clone();
+    body["return_token_ids"] = json!(true);
+    let (status, sent) = tokenize(server(), &body).await;
+    assert_eq!(status, 200, "{sent}");
+    serde_json::from_value(sent["token_ids"].clone()).unwrap()
+}
+
+/// The second turn, with the reasoning of the first kept as the client got it, reads what follows
+/// the first turn's prompt and nothing before it.
+#[tokio::test]
+async fn a_second_turn_reads_only_what_follows_the_first_turns_prompt() {
+    // Longer than a page: a checkpoint hands over at least one.
+    let question = json!({ "role": "user", "content": "Ciao, come va?".repeat(20) });
+    let (server, model) = server_writing(&generated("reasoning_then_answer").0);
+    let (status, text) = post(&server, "/v1/chat/completions", json!({ "messages": [question] })).await;
+    assert_eq!(status, 200, "{text}");
+    let said = serde_json::from_str::<Value>(&text).unwrap()["choices"][0]["message"].clone();
+    assert_eq!((&said["reasoning_content"], &said["content"]), (&json!("Let me see."), &json!("The answer is 4.")));
+    let (_, first) = read_by(&model, 0);
+
+    let second = json!({ "messages": [question, said, { "role": "user", "content": "go" }] });
+    let (status, text) = post(&server, "/v1/chat/completions", &second).await;
+    assert_eq!(status, 200, "{text}");
+    let (from, new) = read_by(&model, 1);
+    // `<think>` is the answer's: a turn with its reasoning off has none.
+    assert_eq!((from as usize, first.last()), (first.len() - 1, Some(&OPENER[3])));
+    assert_eq!([&first[..first.len() - 1], &new].concat(), whole_prompt(&second).await);
+    let usage = &serde_json::from_str::<Value>(&text).unwrap()["usage"];
+    assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], from, "{usage}");
+}
+
+/// Another conversation with the same tools and the same system message reads neither again.
+#[tokio::test]
+async fn a_new_conversation_shares_the_tools_and_the_clients_system_message() {
+    let cases = tools_cases();
+    let tools = cases.iter().find(|case| case.name == "tools_with_the_client_key_order").expect("a case").tools;
+    let asking = |question: &str| {
+        let messages = json!([{ "role": "system", "content": "Ciao, come va?".repeat(20) }, { "role": "user", "content": question }]);
+        format!(r#"{{"messages":{messages},"tools":{tools}}}"#)
+    };
+    let (server, model) = server_writing(&[]);
+    for question in ["go", "Hello"] {
+        let (status, text) = post(&server, "/v1/chat/completions", asking(question)).await;
+        assert_eq!(status, 200, "{text}");
+    }
+    let ((_, first), (from, rest)) = (read_by(&model, 0), read_by(&model, 1));
+    // Effort and tools, the client's system message, the question: the second ends inside a page.
+    let blocks: Vec<u32> = (0..).zip(&first).filter(|(_, id)| **id == OPENER[0]).map(|(at, _)| at).collect();
+    assert_eq!((from, blocks.len()), (blocks[2] / 64 * 64, 4), "{blocks:?}");
+    assert!(from > blocks[1] + 64, "{blocks:?}");
+    assert_eq!(first[from as usize..blocks[2] as usize], rest[..(blocks[2] - from) as usize]);
 }
 
 /// The end of the reasoning is the `</think>` token, so one the model quotes as text ends nothing,

@@ -15,11 +15,12 @@
 //!   second. C runs alone, then A and B come back and finish; nothing is
 //!   dropped or re-queued. C's tokens are its lone run's.
 //!
-//! Both models cut their pool to one context with `--vram-kv-pool-bytes`'s token
+//! Every model cuts its pool to one context with `--vram-kv-pool-bytes`'s token
 //! form (#309 P1). A load whose pool still holds both requests cannot force
 //! the overflow, and the test says so rather than passing.
 //!
-//! Machine-local artifacts (`IGNIS_ARTIFACT_27B`, `IGNIS_FLASH_NEXT_DIR`).
+//! Machine-local artifacts (`IGNIS_ARTIFACT_27B`, `IGNIS_FLASH_NEXT_DIR`,
+//! `IGNIS_QWEN4_DIR`).
 //! Explicit GPU profile (ADR 0006): a missing artifact or GPU is a skip
 //! outside it, a failure under it. The files go under this checkout's
 //! `.scratch/kv-disk-gpu/` (or `IGNIS_KV_DISK_TEST_DIR`), which the test
@@ -30,7 +31,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use ignis_artifact::packer::ARTIFACT_FILE_NAME;
+use ignis_artifact::packer::{ARTIFACT_FILE_NAME, QWEN4_35B_A3B_ARTIFACT_FILE_NAME};
 use ignis_artifact::{FrontendSet, Reader};
 use ignis_core::ngram_cache::CacheLocation;
 use ignis_core::scheduler::DiskSource;
@@ -44,6 +45,8 @@ const FLASH_NEXT_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 const MODEL_FLASH_NEXT: &str = "qwen3.8-flash-next";
 /// Flash-Next's EOS (generation_config.json).
 const EOS_FLASH_NEXT: u32 = 248_044;
+const QWEN4_DIR: &str = "F:/ai/models/Qwen4-35B-A3B-ignis";
+const MODEL_QWEN4: &str = "qwen4-35b-a3b";
 const PAGE_TOKENS: u32 = 64;
 
 /// Which model a leg loads.
@@ -51,6 +54,7 @@ const PAGE_TOKENS: u32 = 64;
 enum Family {
     Qwen27b,
     FlashNext,
+    Qwen4,
 }
 
 /// A distinct, deterministic prompt of `n` tokens.
@@ -141,6 +145,19 @@ fn load(family: Family, shape: EngineShape, blobs: &BlobDir) -> Option<(Concrete
             )
             .map(|(s, r)| (s, r, MODEL_FLASH_NEXT.to_owned()))
         }
+        Family::Qwen4 => {
+            let dir = std::env::var_os("IGNIS_QWEN4_DIR").map_or_else(|| PathBuf::from(QWEN4_DIR), PathBuf::from);
+            let path = dir.join(QWEN4_35B_A3B_ARTIFACT_FILE_NAME);
+            if !path.exists() && gpu_profile::skip_or_fail(&format!("no Qwen4-35B-A3B artifact at {}", path.display())) {
+                return None;
+            }
+            let reader = Reader::open(&path).expect("open the Qwen4-35B-A3B artifact");
+            let eos = FrontendSet::from_reader(&reader).expect("frontend").eos_token_id().expect("an eos token");
+            drop(reader);
+            let ngram_cache = Default::default();
+            flash_next_scheduler_with_ngram_cache(&path, MODEL_QWEN4.into(), eos, shape, None, ngram_cache, &blobs.location())
+                .map(|(s, r)| (s, r, MODEL_QWEN4.to_owned()))
+        }
     };
     match loaded {
         Ok(loaded) => Some(loaded),
@@ -230,7 +247,7 @@ fn shape(family: Family, max_context: u32, host_pool_bytes: u64) -> EngineShape 
     let base = EngineShape { kv_pool: Some(ignis_core::KvPoolSize::Tokens(u64::from(max_context))), ..base };
     match family {
         Family::Qwen27b => base,
-        Family::FlashNext => EngineShape { decode_lanes: 2, prefill_chunk: 2048, ..base },
+        Family::FlashNext | Family::Qwen4 => EngineShape { decode_lanes: 2, prefill_chunk: 2048, ..base },
     }
 }
 
@@ -333,7 +350,7 @@ fn the_chain_demotes_kv_ram_to_the_disk(family: Family, spilled: &Spilled) {
     // demoted -- both are asserted below, so a wrong size fails loudly.
     let arena = spilled.blob_bytes(AB_PROMPT + AB_BEFORE_C + PAGE_TOKENS) * 3 / 2;
     let leg_shape = match family {
-        Family::FlashNext => EngineShape { decode_lanes: 3, ..shape(family, CONTEXT, arena) },
+        Family::FlashNext | Family::Qwen4 => EngineShape { decode_lanes: 3, ..shape(family, CONTEXT, arena) },
         Family::Qwen27b => shape(family, CONTEXT, arena),
     };
     let blobs = BlobDir::new(&format!("leg2-{family:?}"));
@@ -386,6 +403,12 @@ fn qwen27b_a_forced_overflow_moves_through_the_disk_bit_exact_and_kv_ram_demotes
 #[ignore = "GPU profile only: the real Flash-Next artifact"]
 fn flash_next_a_forced_overflow_moves_through_the_disk_bit_exact_and_kv_ram_demotes_to_it() {
     both_legs(Family::FlashNext);
+}
+
+#[test]
+#[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact"]
+fn qwen4_a_forced_overflow_moves_through_the_disk_bit_exact_and_kv_ram_demotes_to_it() {
+    both_legs(Family::Qwen4);
 }
 
 /// AC 41: the 27B at its defaults has no tier -- no directory, nothing on

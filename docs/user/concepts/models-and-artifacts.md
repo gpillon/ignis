@@ -156,8 +156,9 @@ with an error that names the model:
 | a tool held to its schema (`strict: true`) | `model_unsupported` |
 | `/v1/decide`, `locate` questions included | `model_unsupported` |
 
-The reuse of an earlier prompt and speculative decoding are not served on it
-yet.
+A conversation's next turn reads only what is new
+([prompt reuse](kv-cache-and-prompt-reuse.md)). Speculative decoding is not
+served on it yet.
 
 Its settings are its own: a flag, an env var or a config section named
 `qwen435ba3b` sets a field for it alone

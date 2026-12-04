@@ -456,8 +456,8 @@ impl EngineShape {
     }
 
     /// KV-disk's budget on a load of `family` (spec vram-budget/03): the
-    /// operator's, or the family's -- 4 GiB on Flash-Next, 0 (off) on the
-    /// 27B.
+    /// operator's, or the family's -- 4 GiB on Flash-Next and Qwen4-35B-A3B,
+    /// 0 (off) on the 27B.
     pub fn kv_disk_bytes_for(&self, family: ignis_core::compute::ModelFamily) -> u64 {
         self.kv_disk_bytes.unwrap_or_else(|| ignis_runtime::kv_disk::default_bytes(family))
     }
@@ -2454,6 +2454,20 @@ mod tests {
         assert_eq!(named.for_family(ModelFamily::FlashNext).retained_host_slots, 16, "a named count stands");
         let off = EngineShape { prompt_reuse: false, retained_host_slots: 0, ..EngineShape::default() };
         assert_eq!(off.for_family(ModelFamily::FlashNext).retained_host_slots, 0, "reuse off retains nothing");
+    }
+
+    /// GitHub #805: a Qwen4-35B-A3B load keeps the state a conversation's next
+    /// turn and a subagent's siblings resume from, with nothing named.
+    #[test]
+    fn a_qwen4_load_keeps_its_conversations_state_by_default() {
+        use ignis_core::compute::ModelFamily::Qwen4_35bA3b;
+        let shape = EngineShape::default().for_family(Qwen4_35bA3b);
+        let config = scheduler_config_for_shape("m".into(), shape, 64, 1024, shape.decode_lanes_for(Qwen4_35bA3b));
+        assert!(config.prompt_reuse);
+        assert_eq!((config.retained_slots, config.host_capacity_bytes), (8, 2 << 30));
+        // Below KV-RAM, the disk, where a whole 1,048,576-token conversation fits.
+        assert_eq!(EngineShape::default().kv_disk_bytes_for(Qwen4_35bA3b), 4 << 30);
+        assert_eq!(ignis_runtime::kv_disk::restore_floor_tokens(Qwen4_35bA3b), 8_192);
     }
 
     /// GitHub #307: Flash-Next's MTP head is off by default -- the owner's

@@ -82,13 +82,14 @@ pub const MAX_WINDOWS: usize = (HEADER_BYTES - CRC_TABLE_AT - 4) / 4;
 
 /// The tier's budget when `--kv-disk-bytes` is unnamed (spec vram-budget/03):
 /// 4 GiB on Flash-Next (owner 2026-10-08: 4 GiB to start, about three
-/// whole-context lanes), whose pool is smallest while its experts stream;
+/// whole-context lanes), whose pool is smallest while its experts stream, and
+/// on Qwen4-35B-A3B, where it holds one whole 1,048,576-token conversation;
 /// off on the 27B, whose KV-RAM arena is its last tier unless named; off on
 /// the image model, which keeps no KV (spec image-model/05 owns its serving).
 pub fn default_bytes(family: ModelFamily) -> u64 {
     match family {
-        ModelFamily::FlashNext => 4 << 30,
-        ModelFamily::Qwen38_27b | ModelFamily::QwenImage21 | ModelFamily::Nemotron3Diarization | ModelFamily::Qwen4_35bA3b => 0,
+        ModelFamily::FlashNext | ModelFamily::Qwen4_35bA3b => 4 << 30,
+        ModelFamily::Qwen38_27b | ModelFamily::QwenImage21 | ModelFamily::Nemotron3Diarization => 0,
     }
 }
 
@@ -97,12 +98,14 @@ pub fn default_bytes(family: ModelFamily) -> u64 {
 /// prefill. Flash-Next's prefill is the slower, so its floor is the lower:
 /// one prefill chunk there, the break-even at the default context on the 27B
 /// (`docs/findings/2026-10-07-kv-disk-arithmetic-on-the-rtx-5090-host.md`).
+/// Qwen4-35B-A3B takes Flash-Next's until its own prefill is measured (GitHub
+/// #807).
 /// The image model has no tier: no restore is ever worth it.
 pub fn restore_floor_tokens(family: ModelFamily) -> u32 {
     match family {
-        ModelFamily::FlashNext => 8_192,
+        ModelFamily::FlashNext | ModelFamily::Qwen4_35bA3b => 8_192,
         ModelFamily::Qwen38_27b => 16_384,
-        ModelFamily::QwenImage21 | ModelFamily::Nemotron3Diarization | ModelFamily::Qwen4_35bA3b => u32::MAX,
+        ModelFamily::QwenImage21 | ModelFamily::Nemotron3Diarization => u32::MAX,
     }
 }
 

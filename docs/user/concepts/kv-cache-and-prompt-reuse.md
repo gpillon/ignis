@@ -18,10 +18,11 @@ A sequence (a request in flight) holds three kinds of state:
 - **KV pages.** The keys and values of the full-attention layers, in fixed-size
   pages of 64 tokens ([ADR 0045](../../adr/0045-the-kv-pool-follows-residency-and-state-goes-down-to-disk.md)).
   They grow with the context.
-- **Recurrent state.** Both models are hybrids: the 27B has 48
-  linear-attention layers and Flash-Next 36. Each keeps a fixed-size recurrent
-  state that summarizes everything read so far. On the 27B it is about 144 MiB
-  per sequence, whatever the context.
+- **Recurrent state.** The text models are hybrids: the 27B has 48
+  linear-attention layers, Flash-Next 36 and Qwen4-35B-A3B (from 0.11.3) 30.
+  Each keeps a fixed-size recurrent state that summarizes everything read so
+  far. On the 27B it is about 144 MiB per sequence, whatever the context, and on
+  Qwen4-35B-A3B 60 MiB.
 - **Small extras**: the convolution history of those layers, the position, and
   the window of exact recent keys that the compressed KV format keeps.
 
@@ -68,10 +69,14 @@ Two kinds of **retained state** outlive their request:
   takes its checkpoint where its conversation ends, before the description:
   the next turn writes this turn's answer there, so the description is
   prefilled again with each turn and the conversation before it is not.
+  Qwen4-35B-A3B (from 0.11.3) keeps the reasoning of earlier turns, and its
+  next turn resumes at the opener too: the model reads its last answer again,
+  with the reasoning the client sent back, and nothing before it.
 - **A retained prefix** is a shared prefix kept alive with no request holding
   it, published at the end of the system and tools block (rounded down to whole
   KV pages). It serves the next subagent of a burst, which starts with the same
-  system block as its siblings.
+  system block as its siblings. On Qwen4-35B-A3B the tools and the client's
+  first system message are two blocks, and the prefix covers both.
 
 Both are found **by content**. A request reuses the longest retained state whose
 tokens, images included, are a prefix of its own prompt. No session identifier
@@ -82,7 +87,8 @@ all hit.
 
 Each image of mutable state occupies a **retained slot**, reserved at load. By
 default there are none on the device and two per decode lane in one pinned host
-block; the `rtx-24gb` profile also keeps two on the device for the 27B
+block (8 in all on Flash-Next and, from 0.11.3, on Qwen4-35B-A3B, where one is
+73 MiB); the `rtx-24gb` profile also keeps two on the device for the 27B
 ([Profiles and defaults](profiles.md#rtx-24gb)). A host slot costs a PCIe copy where a device slot costs a device copy
 (a claim of 182 MiB measured 15.6 ms from the host against 0.29 ms on the
 device) but no VRAM, so the KV pool gets that room: at the default load it raised
@@ -101,7 +107,7 @@ State lives in three tiers and moves down one when the tier above needs room
 |---|---|---|
 | Device | VRAM | The KV pool and the device retained slots |
 | KV-RAM | Pinned host memory | One arena (`--reuse-kv-host-pool-bytes`, `2G` by default) page-locked whole at start and held for the life of the load, even idle |
-| KV-disk | A file per state | A byte ceiling (`--kv-disk-bytes`: `4G` on Flash-Next, off on the 27B) |
+| KV-disk | A file per state | A byte ceiling (`--kv-disk-bytes`: `4G` on Flash-Next and, from 0.11.3, on Qwen4-35B-A3B, off on the 27B) |
 
 Retained state is always the first to go: on the device it never delays or
 refuses an admission, and in KV-RAM it is discarded before any evicted live
@@ -141,7 +147,7 @@ of live work the new request waits in the queue
 A match found in a lower tier is only worth taking if it reuses enough: each
 tier below the device has a **restore floor**, the prompt tokens it must reuse
 beyond the best match above it (for KV-disk, 8,192 on Flash-Next and
-16,384 on the 27B), so a tie always goes to the tier above.
+Qwen4-35B-A3B and 16,384 on the 27B), so a tie always goes to the tier above.
 
 ## What it saves, and what it costs
 
@@ -201,6 +207,8 @@ retained tokens:
   mid-conversation (`--server-developer-message-policy into-system` or
   `after-system`) trade reuse for fewer system blocks for the same reason
   ([prompting](../configuration/prompting.md)).
+- **Another reasoning effort on Qwen4-35B-A3B.** The effort is the first line
+  of its prompt, so a request that changes it resumes nothing.
 - **One long document, many fresh conversations.** A conversation's checkpoint
   is taken at its generation opener, after its last question, so it serves
   only a prompt that starts with that whole prompt: the same conversation's
