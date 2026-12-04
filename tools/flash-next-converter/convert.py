@@ -271,6 +271,8 @@ def main(argv=None):
                    help="checkpoint every N layers (always after the last layer and on a stop)")
     r.add_argument("--vram-gb", type=float, default=24.0)
     r.add_argument("--prefetch", type=int, default=1, choices=(0, 1), help="fetch layer L+1 during L (+5 GB RAM)")
+    r.add_argument("--weights-dir", default=None,
+                   help="files of the checkpoint already downloaded here: each whole one is read instead of the network")
     r.add_argument("--disk-margin-gb", type=float, default=15.0, help="free space the start requires beyond the output")
     r.add_argument("--disk-floor-gb", type=float, default=5.0,
                    help="free space each layer requires beyond the rest of the output (else exit 4)")

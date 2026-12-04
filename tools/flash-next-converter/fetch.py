@@ -6,6 +6,7 @@ parallel range requests on the CDN URL the hub redirects to. Nothing touches a d
 the small caches. The study fetched `main`; this fetches the revision the converter is
 pinned to, and the index comes from that revision too.
 """
+import hashlib
 import json
 import os
 import socket
@@ -64,8 +65,48 @@ class Servers:
             self._speed[ip] = (got / max(seconds, 1e-3), time.monotonic())
 
 
+class LocalFiles:
+    """Files of the revision that somebody downloaded beside the run. One is used only when it is whole: its size and
+    SHA-256 are the ones the hub gives for it; a file still being written is looked at again when it changes."""
+
+    def __init__(self, folder, stated, log=print):
+        self.folder, self.stated, self.log = folder, stated, log     # stated(file) -> (size, sha256)
+        self._lock, self._seen, self._whole, self._expect = threading.Lock(), {}, {}, {}
+
+    def path(self, f):
+        path = os.path.join(self.folder, f)
+        with self._lock:
+            if f in self._whole:
+                return self._whole[f]
+            try:
+                st = os.stat(path)
+            except OSError:
+                return None
+            if self._seen.get(f) == (st.st_size, st.st_mtime_ns):
+                return None
+            if f not in self._expect:
+                try:
+                    self._expect[f] = self.stated(f)
+                except Exception:                           # the download goes on without the file
+                    return None
+            size, sha = self._expect[f]
+            if st.st_size != size:
+                return None
+            self._seen[f] = (st.st_size, st.st_mtime_ns)
+            h = hashlib.sha256()
+            with open(path, "rb") as r:
+                while chunk := r.read(8 << 20):
+                    h.update(chunk)
+            if h.hexdigest() != sha:
+                self.log(f"local file {f}: not the revision's bytes, downloading instead")
+                return None
+            self.log(f"local file {f}: whole, used instead of the download")
+            self._whole[f] = path
+            return path
+
+
 class Source:
-    def __init__(self, cache_dir, repo=REPO, revision=REVISION, log=print):
+    def __init__(self, cache_dir, repo=REPO, revision=REVISION, log=print, weights_dir=None):
         self.base = f"https://huggingface.co/{repo}/resolve/{revision}/"
         self.cache_dir = cache_dir
         self.log = log
@@ -74,6 +115,7 @@ class Source:
         self._url_lock = threading.Lock()
         self._pool = ThreadPoolExecutor(WORKERS)
         self.servers = Servers()
+        self.local = LocalFiles(weights_dir, self._stated, log) if weights_dir else None
         os.makedirs(cache_dir, exist_ok=True)
         self.index = self._json_cached("model.safetensors.index.json")["weight_map"]
         self.headers = self._headers()
@@ -84,6 +126,11 @@ class Source:
         if s is None:
             s = self._local.s = httpx.Client(timeout=120, follow_redirects=True)
         return s
+
+    def _stated(self, f):
+        """The size and SHA-256 the hub gives for a file of the revision."""
+        h = httpx.head(self.base + f, follow_redirects=False, timeout=60).headers
+        return int(h["x-linked-size"]), h["x-linked-etag"].strip('"')
 
     def _cdn(self, f, refresh=False):
         with self._url_lock:
@@ -101,6 +148,13 @@ class Source:
     def _range(self, f, start, end):
         """Bytes [start, end) of file f. A connection that fails or goes slow is dropped, and the next, on a
         fresh URL, goes on from where it stopped; ten in a row that give nothing are an error."""
+        path = self.local and self.local.path(f)
+        if path:
+            with open(path, "rb") as r:
+                r.seek(start)
+                data = r.read(end - start)
+            if len(data) == end - start:
+                return data
         got, last, misses, first = bytearray(), None, 0, True
         while misses < 10:
             had = len(got)
