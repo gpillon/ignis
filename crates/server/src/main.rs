@@ -226,6 +226,7 @@ async fn main() {
         // Spec vram-budget/03: the budget through `EngineShape`, the
         // location handed to the loader through `start_options`.
         kv_disk_bytes: _,
+        kv_disk_restore_floor_tokens: _,
         kv_disk_location: _,
         enable_thinking: default_enable_thinking,
         reasoning_effort: default_reasoning_effort,

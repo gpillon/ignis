@@ -342,8 +342,8 @@ pub struct SchedulerConfig {
     /// before the tier existed.
     pub kv_disk_capacity_bytes: u64,
     /// The prompt tokens a retained match on KV-disk must reuse beyond the
-    /// best match above it (the family's restore floor,
-    /// [`crate::compute::ModelFamily::kv_disk_restore_floor_tokens`]).
+    /// best match above it: the restore floor the load names, its family's
+    /// unless the operator does.
     pub kv_disk_restore_floor_tokens: u32,
 }
 

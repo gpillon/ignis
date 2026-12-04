@@ -62,8 +62,8 @@ and correctness oracles.
 - **A restore must beat the best reuse still above it by a restore floor**, a sibling's or a retained prefix
   included: a KV-RAM restore that beats a device checkpoint but not a device prefix by a chunk pays the crossing
   for nothing. KV-RAM's floor (`KV_RAM_RESTORE_FLOOR_TOKENS`) is a fixed starting value, to be tuned by measurement,
-  not derived. The disk's is the model's (`kv_disk::restore_floor_tokens`), measured against the best match on the
-  device and in KV-RAM, and a blob comes back from the disk to the device directly, never through KV-RAM. A claim
+  not derived. The disk's is `kv_disk.restore_floor_tokens`, by default the model's own, measured against the best
+  match on the device and in KV-RAM, and a blob comes back from the disk to the device directly, never through KV-RAM. A claim
   reports its reuse and counts its hit only once it lands (ADR 0045). KV-disk reuses nothing across a restart yet,
   and the tier is wiped: the identity its file headers carry is what would let it outlive one without a format
   change.

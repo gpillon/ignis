@@ -247,8 +247,8 @@ on every advance it waits, and a return that cannot fit gives nothing up.
   because a claim never consumes (ADR 0029). The restored request rejoins, a
   lane or its prefill, at the first advance after its last window lands. A
   retained match on disk is taken only when it beats the best match on the
-  device and in KV-RAM by the family's floor (`restore_floor_tokens`), so a tie
-  goes up.
+  device and in KV-RAM by the restore floor (`kv_disk.restore_floor_tokens`), so a
+  tie goes up.
 - **IO** is unbuffered and positional, on the tier's own two threads, a
   request each: that gives the overlap without completion ports, which would
   need a `windows-sys` release that does not build on the development host's

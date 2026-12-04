@@ -115,7 +115,7 @@ never waits for a file to commit. How the modules carry it out is in
   volume's margin, or that fails, is refused with the blob left where it was. The tier never refuses a start: it
   is a cache, like the n-gram one.
 - **A restore goes straight to the device**, never through KV-RAM, and a retained match on disk must beat the best
-  match on the device and in KV-RAM by the family's floor (`restore_floor_tokens`), so a tie goes up.
+  match on the device and in KV-RAM by the restore floor (`kv_disk.restore_floor_tokens`), so a tie goes up.
 - **v1 reuses nothing across a restart**, so the tier cannot outlive a restart or a model switch. Each file still
   opens with a header page, written last as the commit, that carries the load's full identity (GitHub #205) and a
   CRC32 per window (`docs/formats/kv-disk-file.md`): a torn, corrupt or foreign file is never restored, and a later

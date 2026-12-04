@@ -171,6 +171,9 @@ pub struct EngineShape {
     /// takes the family's ([`EngineShape::kv_disk_bytes_for`]). Where its
     /// files go is not a shape's: the loader is handed it.
     pub kv_disk_bytes: Option<u64>,
+    /// KV-disk's restore floor (`--kv-disk-restore-floor-tokens`); `None` takes
+    /// the family's ([`EngineShape::kv_disk_restore_floor_for`]).
+    pub kv_disk_restore_floor_tokens: Option<u32>,
     /// The windows a live move keeps on the link, each way (GitHub #309);
     /// `None` takes the family's ([`ignis_runtime::TransferPace::for_family`]).
     /// No flag names it: the named constants are the policy, and a
@@ -229,6 +232,7 @@ impl Default for EngineShape {
             exception_weights: ignis_core::ExceptionWeights::default(),
             ngram_hot_bytes: ignis_core::ngram_table::HotBudget::default(),
             kv_disk_bytes: None,
+            kv_disk_restore_floor_tokens: None,
             transfer_pace: None,
         }
     }
@@ -284,6 +288,7 @@ impl From<&crate::config::Config> for EngineShape {
             exception_weights: config.exception_weights,
             ngram_hot_bytes: config.ngram_hot_bytes.unwrap_or_default(),
             kv_disk_bytes: config.kv_disk_bytes,
+            kv_disk_restore_floor_tokens: config.kv_disk_restore_floor_tokens,
             transfer_pace: None,
         }
     }
@@ -462,6 +467,12 @@ impl EngineShape {
     /// 0 (off) on the 27B.
     pub fn kv_disk_bytes_for(&self, family: ignis_core::compute::ModelFamily) -> u64 {
         self.kv_disk_bytes.unwrap_or_else(|| ignis_runtime::kv_disk::default_bytes(family))
+    }
+
+    /// The fewest tokens a restore from KV-disk must save on a load of
+    /// `family`: the operator's, or the family's.
+    pub fn kv_disk_restore_floor_for(&self, family: ignis_core::compute::ModelFamily) -> u32 {
+        self.kv_disk_restore_floor_tokens.unwrap_or_else(|| ignis_runtime::kv_disk::restore_floor_tokens(family))
     }
 
     /// This shape with the decode share the operator did not name taken from
@@ -1613,7 +1624,7 @@ pub fn qwen27b_load(
         bytes: shape.kv_disk_bytes_for(family),
         rope_scaling: shape.rope_scaling,
         gate: Default::default(),
-        restore_floor_tokens: ignis_runtime::kv_disk::restore_floor_tokens(family),
+        restore_floor_tokens: shape.kv_disk_restore_floor_for(family),
         pace: shape.transfer_pace.unwrap_or_else(|| ignis_runtime::TransferPace::for_family(family)),
     };
     // GitHub #336: the scheduler's lanes are the load's, as Flash-Next's are:
@@ -2061,7 +2072,7 @@ pub(crate) fn flash_next_load(
         bytes: kv_disk_bytes,
         rope_scaling,
         gate,
-        restore_floor_tokens: ignis_runtime::kv_disk::restore_floor_tokens(family),
+        restore_floor_tokens: shape.kv_disk_restore_floor_for(family),
         pace: shape
             .transfer_pace
             .unwrap_or_else(|| ignis_runtime::TransferPace::for_family(family)),
@@ -2459,7 +2470,6 @@ mod tests {
         assert_eq!((config.retained_slots, config.host_capacity_bytes), (8, 2 << 30));
         // Below KV-RAM, the disk, where a whole 1,048,576-token conversation fits.
         assert_eq!(EngineShape::default().kv_disk_bytes_for(Qwen4_35bA3b), 4 << 30);
-        assert_eq!(ignis_runtime::kv_disk::restore_floor_tokens(Qwen4_35bA3b), 8_192);
     }
 
     /// GitHub #307: Flash-Next's MTP head is off by default -- the owner's
@@ -2502,10 +2512,11 @@ mod tests {
 
     /// Spec vram-budget/03 AC 12: KV-disk is on at 4 GiB on Flash-Next and
     /// off on the 27B unless named; a named budget, 0 included, is the
-    /// operator's on both. The shape alone never turns the tier on: the
-    /// scheduler config it builds has no disk until a store opens.
+    /// operator's on both, as a named restore floor is. The shape alone never
+    /// turns the tier on: the scheduler config it builds has no disk until a
+    /// store opens.
     #[test]
-    fn the_kv_disk_budget_is_the_family_default_unless_named() {
+    fn the_kv_disk_budget_and_restore_floor_are_the_family_defaults_unless_named() {
         use ignis_core::compute::ModelFamily;
         let shape_of = |argv: &[&str]| {
             let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
@@ -2517,9 +2528,14 @@ mod tests {
         let unnamed = shape_of(&[]);
         assert_eq!(unnamed.kv_disk_bytes_for(ModelFamily::FlashNext), 4 << 30);
         assert_eq!(unnamed.kv_disk_bytes_for(ModelFamily::Qwen38_27b), 0, "the 27B writes nothing at its defaults");
-        let named = shape_of(&["--kv-disk-bytes", "4G"]);
+        let floors = |shape: &EngineShape| {
+            [ModelFamily::FlashNext, ModelFamily::Qwen4_35bA3b, ModelFamily::Qwen38_27b].map(|family| shape.kv_disk_restore_floor_for(family))
+        };
+        assert_eq!(floors(&unnamed), [8_192, 8_192, 16_384]);
+        let named = shape_of(&["--kv-disk-bytes", "4G", "--kv-disk-restore-floor-tokens", "2048"]);
         assert_eq!(named.kv_disk_bytes_for(ModelFamily::FlashNext), 4 << 30);
         assert_eq!(named.kv_disk_bytes_for(ModelFamily::Qwen38_27b), 4 << 30);
+        assert_eq!(floors(&named), [2_048; 3]);
         let off = shape_of(&["--kv-disk-bytes", "0"]);
         assert_eq!(off.kv_disk_bytes_for(ModelFamily::FlashNext), 0);
         let config = scheduler_config_for_shape("m".into(), unnamed.for_family(ModelFamily::FlashNext), 64, 1024, 8);
@@ -2610,6 +2626,7 @@ mod tests {
             exception_weights: ignis_core::ExceptionWeights::default(),
             ngram_hot_bytes: ignis_core::ngram_table::HotBudget::Auto,
             kv_disk_bytes: None,
+            kv_disk_restore_floor_tokens: None,
             transfer_pace: None,
         };
 

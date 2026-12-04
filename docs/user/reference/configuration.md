@@ -2418,6 +2418,21 @@ KV-disk's budget: a ceiling, cut at start to the volume's free space less 10 GiB
 
 Where KV-disk's files go: `model` (beside the artifact), `auto` (the per-user cache directory under kv-disk), or a directory. They go in an ignis-kv-disk/<pid>-<nonce> directory there, removed at shutdown.
 
+### `kv_disk.restore_floor_tokens`
+
+| | |
+|---|---|
+| Flag | `--kv-disk-restore-floor-tokens` |
+| Env var | `IGNIS_KV_DISK_RESTORE_FLOOR_TOKENS` |
+| Kind | `tokens` |
+| Default | `unset` |
+| Rule | >= 1 |
+| Models | all |
+| Per model | `--qwen38-kv-disk-restore-floor-tokens`, `--qwen38flashnext-kv-disk-restore-floor-tokens`, `--qwen435ba3b-kv-disk-restore-floor-tokens` |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+The restore floor: the fewest prompt tokens a prompt checkpoint on KV-disk must save over the best match in the tiers above it to be read back instead of prefilled again. Unset, the model's own: 8192 on Flash-Next and Qwen4-35B-A3B, 16384 on the 27B.
+
 ## connector
 
 ### `connector.enabled`

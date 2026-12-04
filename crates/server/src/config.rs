@@ -450,6 +450,9 @@ pub struct Config {
     /// above its 10 GiB margin. `None`: the model family's (4 GiB on
     /// Flash-Next, 0 = off on the 27B).
     pub kv_disk_bytes: Option<u64>,
+    /// The fewest tokens a restore from KV-disk must save
+    /// (`--kv-disk-restore-floor-tokens`). `None`: the model family's.
+    pub kv_disk_restore_floor_tokens: Option<u32>,
     /// Where KV-disk's files go (`--kv-disk-path`): the n-gram cache's rule
     /// -- beside the model (the default), `auto`'s per-user cache directory
     /// under `kv-disk`, or a named directory.
@@ -1496,6 +1499,7 @@ fn derive(
         },
         ngram_hot_bytes: s.ngram.hot_bytes,
         kv_disk_bytes: s.kv_disk.bytes,
+        kv_disk_restore_floor_tokens: s.kv_disk.restore_floor_tokens,
         kv_disk_location: s.kv_disk.path.clone(),
         enable_thinking: s.model.enable_thinking,
         reasoning_effort: s.model.reasoning_effort,

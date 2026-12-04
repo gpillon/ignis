@@ -342,30 +342,37 @@ fn ngram_cache_defaults_flags_env_and_invalid_values() {
     }
 }
 
-/// KV-disk (spec vram-budget/03): unnamed is the family's budget and beside
-/// the model; a size or `0`, `model`, `auto` or a directory by flag or
-/// environment, the flag winning; a bad size is refused.
+/// KV-disk (spec vram-budget/03): unnamed is the family's budget and restore
+/// floor, and beside the model; a size or `0`, a token count, `model`, `auto`
+/// or a directory by flag or environment, the flag winning; a bad size or
+/// floor is refused.
 #[test]
 fn kv_disk_defaults_flags_env_and_invalid_values() {
     use ignis_core::ngram_cache::CacheLocation;
     let default = config(&[]);
-    assert_eq!(default.kv_disk_bytes, None, "the family's");
+    assert_eq!((default.kv_disk_bytes, default.kv_disk_restore_floor_tokens), (None, None), "the family's");
     assert_eq!(default.kv_disk_location, CacheLocation::Model);
 
-    let env = env_map(&[("IGNIS_KV_DISK_BYTES", "8G"), ("IGNIS_KV_DISK_PATH", "auto")]);
+    let env = env_map(&[("IGNIS_KV_DISK_BYTES", "8G"), ("IGNIS_KV_DISK_PATH", "auto"), ("IGNIS_KV_DISK_RESTORE_FLOOR_TOKENS", "2048")]);
     let from_env = expect_config(resolve(&[], &env).unwrap());
-    assert_eq!(from_env.kv_disk_bytes, Some(8 << 30));
+    assert_eq!((from_env.kv_disk_bytes, from_env.kv_disk_restore_floor_tokens), (Some(8 << 30), Some(2048)));
     assert_eq!(from_env.kv_disk_location, CacheLocation::Auto);
 
-    let flags = args(&["--kv-disk-bytes", "0", "--kv-disk-path", "D:/kv"]);
+    let flags = args(&["--kv-disk-bytes", "0", "--kv-disk-path", "D:/kv", "--kv-disk-restore-floor-tokens", "4096"]);
     let from_flags = expect_config(resolve(&flags, &env).unwrap());
+    assert_eq!(from_flags.kv_disk_restore_floor_tokens, Some(4096));
     assert_eq!(from_flags.kv_disk_bytes, Some(0), "0 is off, and the flag wins");
     assert_eq!(from_flags.kv_disk_location, CacheLocation::Directory(PathBuf::from("D:/kv")));
 
     let model = expect_config(resolve(&args(&["--kv-disk-path", "model"]), &env).unwrap());
     assert_eq!(model.kv_disk_location, CacheLocation::Model);
 
-    for flags in [vec!["--kv-disk-bytes", "lots"], vec!["--kv-disk-bytes"], vec!["--kv-disk-path"]] {
+    for flags in [
+        vec!["--kv-disk-bytes", "lots"],
+        vec!["--kv-disk-bytes"],
+        vec!["--kv-disk-path"],
+        vec!["--kv-disk-restore-floor-tokens", "0"],
+    ] {
         assert!(resolve(&args(&flags), no_env).is_err(), "{flags:?}");
     }
     assert!(resolve(&[], &env_map(&[("IGNIS_KV_DISK_BYTES", "-1")])).is_err());

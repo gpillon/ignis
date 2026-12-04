@@ -1262,6 +1262,11 @@ config_group! {
         /// go in an ignis-kv-disk/<pid>-<nonce> directory there, removed at
         /// shutdown.
         path: Location = CacheLocation::Model, NO_RULE, ALL, [Visible, Patchable, ReloadRequired];
+        /// The restore floor: the fewest prompt tokens a prompt checkpoint on
+        /// KV-disk must save over the best match in the tiers above it to be
+        /// read back instead of prefilled again. Unset, the model's own: 8192
+        /// on Flash-Next and Qwen4-35B-A3B, 16384 on the 27B.
+        restore_floor_tokens: Opt<Tokens> = None, at_least(1), ALL, [Visible, Patchable, ReloadRequired, Scoped];
     }
 }
 
