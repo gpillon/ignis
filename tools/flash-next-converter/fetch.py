@@ -8,6 +8,7 @@ pinned to, and the index comes from that revision too.
 """
 import json
 import os
+import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -18,11 +19,48 @@ import torch
 from checkpoint import FLASH_NEXT
 
 REPO, REVISION = FLASH_NEXT.repo, FLASH_NEXT.revision
-PART = 32 << 20
-WORKERS = 16
-STALL_S, STALL_BYTES = 30, 4 << 20      # a connection that gives less than this in that time is dropped
+PART = 8 << 20
+WORKERS = 48             # small parts on many connections: each server gives a connection about 1 MB/s
+STALL_S, STALL_BYTES = 10, 4 << 20      # a connection that gives less than this in that time is dropped
+UNKNOWN_SPEED = 20e6                    # bytes/s, of a server not measured yet or not lately: tried early
+SPEED_TTL_S, RESOLVE_S = 600, 60
 DT = {"BF16": torch.bfloat16, "F32": torch.float32, "F16": torch.float16, "I64": torch.int64,
       "I32": torch.int32, "U8": torch.uint8, "BOOL": torch.bool}
+
+
+def addresses(host):
+    return sorted({a[4][0] for a in socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)})
+
+
+class Servers:
+    """The addresses a host answers from. One can give a thousandth of what the next one does, for hours, and the
+    name alone keeps leading back to it: every connection goes to the one that is fastest for what it already serves."""
+
+    def __init__(self, resolve=addresses):
+        self.resolve, self._lock = resolve, threading.Lock()
+        self._known, self._asked, self._speed, self._busy = {}, {}, {}, {}
+
+    def pick(self, host):
+        now = time.monotonic()
+        with self._lock:
+            if host not in self._known or now - self._asked[host] > RESOLVE_S:
+                self._asked[host] = now
+                try:
+                    self._known[host] = sorted({*self._known.get(host, ()), *self.resolve(host)})
+                except OSError:
+                    self._known.setdefault(host, [])
+
+            def rate(ip):
+                speed, at = self._speed.get(ip, (UNKNOWN_SPEED, now))
+                return (speed if now - at <= SPEED_TTL_S else UNKNOWN_SPEED) / (1 + self._busy.get(ip, 0))
+            ip = max(self._known[host], key=rate, default=host)
+            self._busy[ip] = self._busy.get(ip, 0) + 1
+            return ip
+
+    def done(self, ip, got, seconds):
+        with self._lock:
+            self._busy[ip] -= 1
+            self._speed[ip] = (got / max(seconds, 1e-3), time.monotonic())
 
 
 class Source:
@@ -34,6 +72,7 @@ class Source:
         self._urls = {}
         self._url_lock = threading.Lock()
         self._pool = ThreadPoolExecutor(WORKERS)
+        self.servers = Servers()
         os.makedirs(cache_dir, exist_ok=True)
         self.index = self._json_cached("model.safetensors.index.json")["weight_map"]
         self.headers = self._headers()
@@ -77,18 +116,24 @@ class Source:
 
     def _pull(self, f, start, end, out, refresh):
         """Appends what one connection gives of bytes [start, end), and drops it when it goes slow."""
-        with self._session().stream("GET", self._cdn(f, refresh=refresh),
-                                    headers={"Range": f"bytes={start}-{end - 1}"}) as r:
-            if r.status_code != 206:
-                raise IOError(f"status {r.status_code}")
-            since, mark = time.monotonic(), len(out)
-            for chunk in r.iter_bytes():
-                out += chunk
-                now = time.monotonic()
-                if now - since > STALL_S:
-                    if len(out) - mark < STALL_BYTES:
-                        return
-                    since, mark = now, len(out)
+        url = httpx.URL(self._cdn(f, refresh=refresh))
+        host = url.host
+        ip, began, had = self.servers.pick(host), time.monotonic(), len(out)
+        try:                                              # the name stays in the certificate check and the request
+            with self._session().stream("GET", url.copy_with(host=ip), extensions={"sni_hostname": host},
+                                        headers={"Host": host, "Range": f"bytes={start}-{end - 1}"}) as r:
+                if r.status_code != 206:
+                    raise IOError(f"status {r.status_code}")
+                since, mark = time.monotonic(), len(out)
+                for chunk in r.iter_bytes():
+                    out += chunk
+                    now = time.monotonic()
+                    if now - since > STALL_S:
+                        if len(out) - mark < STALL_BYTES:
+                            return
+                        since, mark = now, len(out)
+        finally:
+            self.servers.done(ip, len(out) - had, time.monotonic() - began)
 
     def file_bytes(self, f):
         """A whole small file of the revision (config, tokenizer, index)."""

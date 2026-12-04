@@ -14,6 +14,7 @@ def source(handler):
     s.base, s._local, s._urls, s._url_lock = "https://hub/", threading.local(), {"f": "https://cdn/f"}, threading.Lock()
     s._local.s = httpx.Client(transport=httpx.MockTransport(handler))
     s._cdn = lambda f, refresh=False: "https://cdn/f"
+    s.servers = fetch.Servers(resolve=lambda host: ["10.0.0.1", "10.0.0.2"])
     return s
 
 
@@ -47,3 +48,22 @@ def test_a_part_that_never_comes_is_an_error_not_a_wait(monkeypatch):
     monkeypatch.setattr(fetch.time, "sleep", lambda s: None)
     with pytest.raises(IOError, match="range f 0-10"):
         source(lambda request: httpx.Response(503))._range("f", 0, 10)
+
+
+def test_connections_go_to_the_servers_that_give_the_most():
+    servers = fetch.Servers(resolve=lambda host: ["slow", "fast"])
+    for ip, speed in (("slow", 30e3), ("fast", 30e6)):
+        servers._busy[ip] = 1
+        servers.done(ip, speed, 1)
+    assert [servers.pick("cdn") for _ in range(16)] == ["fast"] * 16
+
+
+def test_a_part_is_asked_of_a_servers_address_under_the_hosts_name(monkeypatch):
+    seen = []
+
+    def handler(request):
+        a, b = part(request)
+        seen.append((request.url.host, request.headers["Host"], request.extensions["sni_hostname"]))
+        return httpx.Response(206, content=DATA[a:b])
+    assert source(handler)._range("f", 0, 100) == DATA[:100]
+    assert seen == [("10.0.0.1", "cdn", "cdn")]
