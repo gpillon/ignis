@@ -23,7 +23,8 @@
 //! prose documents at 24,576 (one lane each); `TOKENS` greedy tokens each (`IGNIS_BENCH_TOKENS`).
 //! The rounds' wall time includes the host's n-gram staging, as a serving
 //! loop pays it; the first `WARMUP` rounds are dropped. Machine-local
-//! (`IGNIS_FLASH_NEXT_DIR`), needs the GPU lock and ~38 GB of free RAM.
+//! (`IGNIS_FLASH_NEXT_DIR`, which may name Qwen4-35B-A3B's directory, GitHub
+//! #806), needs the GPU lock and for Flash-Next ~38 GB of free RAM.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

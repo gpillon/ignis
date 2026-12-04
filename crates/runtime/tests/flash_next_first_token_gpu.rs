@@ -5,18 +5,18 @@
 //! none missing -- with the same speculative counters under MTP.
 //!
 //! Machine-local: `F:/ai/models/Qwen3.8-Flash-Next-ignis/` (or
-//! `IGNIS_FLASH_NEXT_DIR`). Explicit GPU profile (ADR 0006): outside
+//! `IGNIS_FLASH_NEXT_DIR`, which may also name Qwen4-35B-A3B's directory,
+//! GitHub #806). Explicit GPU profile (ADR 0006): outside
 //! `IGNIS_GPU_PROFILE=1` a missing artifact or GPU is a skip, under it a
-//! failure. Needs ~38 GB of free RAM for the pinned expert pool, one load at
-//! a time.
+//! failure. Flash-Next needs ~38 GB of free RAM for the pinned expert pool,
+//! one load at a time.
 
 #![cfg(feature = "cuda")]
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ignis_artifact::packer::ARTIFACT_FILE_NAME;
-use ignis_core::flash_next::EngineOptions;
+use ignis_core::flash_next::{artifact_in, EngineOptions};
 use ignis_core::gpu_profile;
 use ignis_core::speculation::{FlashNextSpeculation, SpeculativeBackend};
 use ignis_core::{Compute, DecodeJob, DecodeOutcome, DecodeParams, PrefillJob, RequestId, SpecCounters, TokenId};
@@ -32,7 +32,7 @@ const NO_EOS: TokenId = TokenId::MAX;
 
 fn leaf(speculation: Option<FlashNextSpeculation>) -> Option<FlashNextLeaf> {
     let dir = std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from);
-    let path = dir.join(ARTIFACT_FILE_NAME);
+    let path = artifact_in(&dir);
     if !path.exists() {
         gpu_profile::skip_or_fail(&format!("no Flash-Next artifact at {}", path.display()));
         return None;

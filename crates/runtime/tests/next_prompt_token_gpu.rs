@@ -32,6 +32,7 @@
 //! Explicit GPU profile (ADR 0006): outside `IGNIS_GPU_PROFILE=1` a missing
 //! artifact or GPU is a skip, under it a failure. Run one test at a time: each
 //! loads a whole model, and Flash-Next's two need ~46 GB of free host RAM.
+//! `IGNIS_FLASH_NEXT_DIR` may also name Qwen4-35B-A3B's directory (GitHub #806).
 
 #![cfg(feature = "cuda")]
 
@@ -40,9 +41,8 @@ mod snapshot_blob;
 
 use std::path::{Path, PathBuf};
 
-use ignis_artifact::packer::ARTIFACT_FILE_NAME;
 use ignis_artifact::{bind_model_scope_27b, materialize, CudaDevice, DraftModule, Reader};
-use ignis_core::flash_next::EngineOptions;
+use ignis_core::flash_next::{artifact_in, EngineOptions};
 use ignis_core::gpu_profile;
 use ignis_core::seq::snapshot_format_version;
 use ignis_core::speculation::FlashNextSpeculation;
@@ -243,7 +243,7 @@ fn check_format() {
 
 fn flash_next_leaf(speculation: Option<FlashNextSpeculation>, prefill_chunk_tokens: u32) -> Option<FlashNextLeaf> {
     let dir = std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(FLASH_NEXT_DIR), PathBuf::from);
-    let path = dir.join(ARTIFACT_FILE_NAME);
+    let path = artifact_in(&dir);
     if !path.exists() {
         gpu_profile::skip_or_fail(&format!("no Flash-Next artifact at {}", path.display()));
         return None;
