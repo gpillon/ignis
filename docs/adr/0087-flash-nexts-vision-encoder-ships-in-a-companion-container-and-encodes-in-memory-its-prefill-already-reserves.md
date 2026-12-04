@@ -13,7 +13,7 @@ Flash-Next's hidden width, half the 27B's. Flash-Next takes images with the 27B'
   does: their own identity, a pair pin to the main container, bound only when vision is on
   ([the layout](../formats/flash-next-layout.md), "The vision companion container"). The main container and its
   content hash stay as they are; the download grows by about 0.5 GB, which the catalog always fetches, as it fetches
-  the MTP companion. A later packaging of ignis's own may fold the companions back into one file.
+  the MTP companion. A `.ignis` model holds each as a part of its own file (ADR 0109).
 - **Every matrix of the tower is W8**, encoded from the pinned revision's BF16 tensors, not the 27B tower's grouped
   recipe: under that recipe the tower check raised its alarm, the error growing at Flash-Next's retrained merger,
   and W8 answers it for about 0.2 GB more of tower, the same staging slot and no new kernel route: every matrix

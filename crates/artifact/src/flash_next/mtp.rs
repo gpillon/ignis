@@ -20,6 +20,9 @@ use crate::packer::{
 };
 use crate::{ArtifactIdentity, Reader, Result, StorageLayout};
 
+/// The part of a `.ignis` model that holds its head.
+const PART: &str = "mtp";
+
 /// A model's MTP companion (flash-next-layout.md §13.2): its identity, never
 /// the main container's, so neither binds as the other, and its file beside
 /// the main one.
@@ -69,15 +72,26 @@ pub fn check_pair(sidecar: &serde_json::Value, main: &Reader) -> Result<()> {
 }
 
 /// Where the companion of the main container at `artifact`, opened as `main`,
-/// is kept: beside it, under the model's own name for it.
+/// is kept: beside it, under the model's own name for it. A `.ignis` model's
+/// head is a part of its own file.
 pub fn companion_path(artifact: &Path, main: &Reader) -> Result<PathBuf> {
+    if main.model().is_some() {
+        return Ok(artifact.to_path_buf());
+    }
     Ok(artifact.with_file_name(Companion::of(&main.identity().model_id)?.file_name))
 }
 
 /// The companion beside the main container at `artifact`, opened as `main`:
 /// held to that container before any byte of the head is read
-/// ([`check_pair`]), and bound ([`bind`]).
+/// ([`check_pair`]), and bound ([`bind`]). A `.ignis` model's head is the part
+/// [`PART`], whose file `Reader::open` held to the model's.
 pub fn open(artifact: &Path, main: &Reader, geometry: &FlashNextGeometry) -> Result<(Reader, MtpPlan)> {
+    if main.model().is_some() {
+        let reader = main.part(PART)?;
+        let plan = bind(&reader, &Companion::of(&main.identity().model_id)?, geometry)
+            .map_err(|e| fail(format!("bind the MTP head: {e}")))?;
+        return Ok((reader, plan));
+    }
     let path = companion_path(artifact, main)?;
     let sidecar = sidecar_path(&path);
     let text = std::fs::read(&sidecar).map_err(|e| fail(format!("the MTP head: read {}: {e}", sidecar.display())))?;

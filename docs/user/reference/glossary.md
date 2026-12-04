@@ -31,8 +31,9 @@ lane and in what rank, checking the KV pool and looking for retained state. See
 ranks below an `interactive` one and is the first to move to host RAM when memory
 is short. See *Lane tag*.
 
-**Artifact.** The `.ninfer` container a model is served from: weights, tokenizer
-and chat template in one file, checked against its sidecar. See
+**Artifact.** The container a model is served from: weights, tokenizer and chat
+template in one `.ninfer` file, checked against its sidecar, or a `.ignis` model,
+which needs none. See
 [models and artifacts](../concepts/models-and-artifacts.md).
 
 **Base shape.** The 27B's verify round at 8 columns a lane, the anchor and 7

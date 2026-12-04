@@ -23,7 +23,6 @@
 //! [`stream_pinned_records`] reads them alone, a layer's at a time, for the
 //! caller to admit to their VRAM slots ([`pinned_staging_bytes`]).
 
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,8 +30,26 @@ use std::sync::mpsc;
 use std::thread;
 
 use ignis_artifact::flash_next::{ExpertIndex, Projection as ArtifactProjection};
+use ignis_artifact::{ignis, ArtifactFile, Reader};
 
 use super::class::{ExpertCatalog, KBits, KClass, Projection};
+
+/// The calibration selections per (layer, expert) the `.ignis` model `main`
+/// records (GitHub #809), for the experts of `catalog`: `None` when it records
+/// none, and refused when it records another model's.
+pub fn recorded_traffic(main: &Reader, catalog: &ExpertCatalog) -> Result<Option<Vec<u64>>, String> {
+    let Some(([layers, experts], counts)) = ignis::expert_traffic(main).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    if (layers, experts) != (u64::from(catalog.layers()), u64::from(catalog.experts())) {
+        return Err(format!(
+            "the model's file records the traffic of {layers} layers of {experts} experts, and the model has {} of {}",
+            catalog.layers(),
+            catalog.experts()
+        ));
+    }
+    Ok(Some(counts))
+}
 
 /// How many file handles [`fill_expert_pool`] reads with at once: past this
 /// the drive is already saturated (measured 4-6, no further gain, 8+
@@ -267,7 +284,7 @@ pub fn fill_expert_pool(path: &Path, index: &ExpertIndex, pool: &mut [u8]) -> st
             }
             let total = &total;
             handles.push(scope.spawn(move || -> std::io::Result<()> {
-                let mut file = File::open(path)?;
+                let mut file = ArtifactFile::open(path)?;
                 for (layer, lo, slice) in bucket {
                     let read = fill_layer(&mut file, index, layer, lo, slice)?;
                     total.fetch_add(read, Ordering::Relaxed);
@@ -389,7 +406,7 @@ pub fn fill_expert_pool_except(path: &Path, index: &ExpertIndex, layout: &PoolLa
             }
             let total = &total;
             handles.push(scope.spawn(move || -> std::io::Result<()> {
-                let mut file = File::open(path)?;
+                let mut file = ArtifactFile::open(path)?;
                 for (layer, lo, slice) in bucket {
                     let read = fill_layer_runs(&mut file, index, layout, layer, lo, slice)?;
                     total.fetch_add(read, Ordering::Relaxed);
@@ -449,7 +466,7 @@ pub fn stream_expert_layers(
     let ranges = layer_pool_ranges(index, pool_layout(index).bytes as usize).map_err(|e| e.to_string())?;
     let experts = index.experts_per_layer();
     let layers: Vec<usize> = (0..ranges.len()).collect();
-    let read_layer = |file: &mut File, layer: usize| {
+    let read_layer = |file: &mut ArtifactFile, layer: usize| {
         let (lo, hi) = ranges[layer];
         let mut bytes = vec![0u8; (hi - lo) as usize];
         fill_layer(file, index, layer, lo, &mut bytes).map(|read| {
@@ -503,7 +520,7 @@ pub fn stream_pinned_records(
 ) -> Result<u64, String> {
     let experts = index.experts_per_layer();
     let layers: Vec<usize> = (0..index.layers()).filter(|&layer| pinned_in_layer(index, pinned, layer).1 > 0).collect();
-    let read_layer = |file: &mut File, layer: usize| -> std::io::Result<(u64, LayerRecords)> {
+    let read_layer = |file: &mut ArtifactFile, layer: usize| -> std::io::Result<(u64, LayerRecords)> {
         let (keys, total) = pinned_in_layer(index, pinned, layer);
         let mut bytes = vec![0u8; total as usize];
         let mut offsets = Vec::with_capacity(keys.len());
@@ -528,7 +545,7 @@ pub fn stream_pinned_records(
 fn stream_layers(
     path: &Path,
     layers: &[usize],
-    read_layer: impl Fn(&mut File, usize) -> std::io::Result<(u64, LayerRecords)> + Sync,
+    read_layer: impl Fn(&mut ArtifactFile, usize) -> std::io::Result<(u64, LayerRecords)> + Sync,
     mut admit: impl FnMut(LayerRecords) -> Result<(), String>,
 ) -> Result<u64, String> {
     let workers = stream_workers(layers.len());
@@ -538,7 +555,7 @@ fn stream_layers(
             let tx = tx.clone();
             let read_layer = &read_layer;
             scope.spawn(move || {
-                let mut file = match File::open(path) {
+                let mut file = match ArtifactFile::open(path) {
                     Ok(file) => file,
                     Err(e) => {
                         let _ = tx.send(Err(e));

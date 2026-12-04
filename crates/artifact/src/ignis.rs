@@ -200,10 +200,11 @@ pub(crate) fn places(path: &Path) -> Result<Vec<Place>> {
 }
 
 /// The first file of the model that `path` is one of, which names it: `path`
-/// itself for a `.ninfer`, and for what cannot be read.
+/// itself for a `.ninfer`, for what cannot be read, and when the first file is
+/// not there, which opening `path` refuses by name.
 pub fn first_file(path: &Path) -> PathBuf {
     match is_ignis(path).then(|| places(path)) {
-        Some(Ok(places)) => places[0].path.clone(),
+        Some(Ok(places)) if places[0].path.exists() => places[0].path.clone(),
         _ => path.to_path_buf(),
     }
 }

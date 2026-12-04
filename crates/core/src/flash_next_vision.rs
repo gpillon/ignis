@@ -18,6 +18,9 @@ use ignis_artifact::{InventoryEntry, Reader, VisionResidency};
 
 use crate::vision::EmbeddingWidth;
 
+/// The part of a `.ignis` model that holds its vision encoder.
+const PART: &str = "vision";
+
 /// Where a model directory keeps the vision companion.
 pub fn companion_path(model_dir: &Path) -> PathBuf {
     model_dir.join(VISION_ARTIFACT_FILE_NAME)
@@ -33,6 +36,8 @@ pub enum CompanionRefused {
     /// another main container's, another container in its place, or a
     /// merger writing another width than the model's.
     Mismatched { path: PathBuf, reason: String },
+    /// A `.ignis` model with no vision part in its file.
+    NoPart { path: PathBuf },
 }
 
 impl std::fmt::Display for CompanionRefused {
@@ -48,6 +53,11 @@ impl std::fmt::Display for CompanionRefused {
             Self::Mismatched { path, reason } => {
                 write!(f, "Qwen3.8-Flash-Next's vision companion {} is not this artifact's: {reason}", path.display())
             }
+            Self::NoPart { path } => write!(
+                f,
+                "vision is on, and {} has no vision part: turn vision off (--vision-enabled false)",
+                path.display()
+            ),
         }
     }
 }
@@ -68,17 +78,28 @@ impl Companion {
     /// build binds), then its merger's width against the model's, each
     /// refused naming the file.
     pub fn open(main_path: &Path, main: &Reader, model_hidden: u64) -> Result<Self, CompanionRefused> {
-        let path = companion_path(main_path.parent().unwrap_or_else(|| Path::new(".")));
+        let path = match main.model() {
+            Some(_) => main_path.to_path_buf(),
+            None => companion_path(main_path.parent().unwrap_or_else(|| Path::new("."))),
+        };
+        if main.model().is_some_and(|model| !model.parts().iter().any(|part| part.name == PART)) {
+            return Err(CompanionRefused::NoPart { path });
+        }
         if !path.exists() {
             return Err(CompanionRefused::Missing { path });
         }
         let mismatched = |reason: String| CompanionRefused::Mismatched { path: path.clone(), reason };
-        let sidecar = sidecar_path(&path);
-        let text = std::fs::read(&sidecar).map_err(|e| mismatched(format!("read {}: {e}", sidecar.display())))?;
-        let sidecar: serde_json::Value =
-            serde_json::from_slice(&text).map_err(|e| mismatched(format!("{}: {e}", sidecar.display())))?;
-        vision::check_pair(&sidecar, main).map_err(|e| mismatched(e.to_string()))?;
-        let reader = Reader::open(&path).map_err(|e| mismatched(format!("open: {e}")))?;
+        // A `.ignis` model's part is held to it by its file's index.
+        let reader = if main.model().is_some() {
+            main.part(PART).map_err(|e| mismatched(e.to_string()))?
+        } else {
+            let sidecar = sidecar_path(&path);
+            let text = std::fs::read(&sidecar).map_err(|e| mismatched(format!("read {}: {e}", sidecar.display())))?;
+            let sidecar: serde_json::Value =
+                serde_json::from_slice(&text).map_err(|e| mismatched(format!("{}: {e}", sidecar.display())))?;
+            vision::check_pair(&sidecar, main).map_err(|e| mismatched(e.to_string()))?;
+            Reader::open(&path).map_err(|e| mismatched(format!("open: {e}")))?
+        };
         vision::check_identity(&reader).map_err(|e| mismatched(e.to_string()))?;
         let rows = vision::merger_width(&reader).map_err(|e| mismatched(e.to_string()))?;
         let width = EmbeddingWidth::from_inventory(&vision::scope(&tower_at(rows)), model_hidden).map_err(|e| mismatched(e.to_string()))?;

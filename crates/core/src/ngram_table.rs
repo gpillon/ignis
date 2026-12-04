@@ -31,7 +31,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use ignis_artifact::flash_next::FlashNextPlan;
-use ignis_artifact::{AlignedBuffer, DirectReader, NumericFormat, Object, Reader, DIRECT_IO_ALIGNMENT};
+use ignis_artifact::{AlignedBuffer, ArtifactReader, NumericFormat, Object, Reader, DIRECT_IO_ALIGNMENT};
 
 use crate::compute::NgramGeometry;
 use crate::ngram::{
@@ -362,7 +362,7 @@ impl ReadPool {
         let mut workers = Vec::with_capacity(threads);
         let mut unbuffered = true;
         for worker in 0..threads {
-            let reader = DirectReader::open(path).map_err(|e| e.to_string())?;
+            let reader = ArtifactReader::open(path).map_err(|e| e.to_string())?;
             unbuffered &= reader.is_unbuffered();
             let queue = Arc::clone(&queue);
             let handle = std::thread::Builder::new()

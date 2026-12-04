@@ -49,6 +49,41 @@ embeddings. Each records which main container it belongs to, and a mismatched
 pair is refused by name. The catalog downloads both with the model, whether
 or not the part is used.
 
+### A `.ignis` model
+
+From 0.11.3 ignis also loads a model kept as `.ignis`, a format that holds the
+whole model: the text weights, the MTP head, the vision encoder and what ignis
+otherwise reads from the files beside them. It needs no sidecar and no companion
+container. Every `.ninfer` artifact loads as before, and the catalog's models
+are still `.ninfer`. ignis tells the two apart by what is in the file, not by
+its name.
+
+- **One file or several.** A `.ignis` model can be one file, a file for each of
+  its parts, or pieces of a given size. Keep them in one folder and point
+  `--model-artifact` at any of them: nothing has to be joined first. Every file
+  must be there, also when the part it holds is off.
+- **A part that is off takes no VRAM.** The MTP head and the vision encoder are
+  loaded only when you turn them on.
+- **What a start checks.** It reads the model's index and the size of each file,
+  which takes no time, and refuses a file that is missing, incomplete or another
+  model's by its name. It does not read every byte: `ignis-artifact-file check`
+  does, against the hashes in the file.
+
+`ignis-artifact-file` is a command of the source tree (`cargo run --release -p
+ignis-artifact --bin ignis-artifact-file -- <command>`). It needs no GPU and
+never converts the weights again:
+
+| Command | What it does |
+|---|---|
+| `repack --main model.ninfer --part mtp=head.ninfer --smallest-card 32 --date 2026-12-04 --out model.ignis` | makes a `.ignis` of a `.ninfer` model and its companions |
+| `split model.ignis --out cut.ignis --piece-mib 4096` | writes it in pieces of at most 4 GiB; `--parts` writes a file for each part |
+| `join cut-00001-of-00003.ignis --out model.ignis` | writes one file again |
+| `check model.ignis` | reads every byte and names the damaged parts |
+| `set model.ignis smallest_card_gb 16` | changes the metadata in place |
+
+A piece is never smaller than the model's largest tensor, such as Flash-Next's
+n-gram table ([the format](../../formats/ignis-file.md)).
+
 ## The families
 
 | Family | What it is | Artifact | Where it runs |
