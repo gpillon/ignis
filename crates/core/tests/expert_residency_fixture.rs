@@ -19,7 +19,7 @@
 //! Format, whitespace-separated, one record per line:
 //! ```text
 //! ignis-residency-fixture 3
-//! layers <L> experts <E> top_k <10>
+//! layers <L> experts <E> top_k <K>
 //! record_bytes <8 values, KClass order>
 //! capacity <8 values>
 //! width <W> prefill_width <a prefill step's W> budget_one_row <a one-row decode step's bytes, 18446744073709551615 = none> budget_per_row <bytes per further row>
@@ -65,6 +65,9 @@
 //! evictions <n> <keys>
 //! capacity <8 values> lent <8 values>
 //! ```
+//!
+//! A fourth, `trace_top8_v1.txt` (version 3), is another seed's trace of eight
+//! experts a token, as Qwen4-35B-A3B selects them (GitHub #798).
 
 use std::fmt::Write as _;
 
@@ -93,6 +96,8 @@ const LEND_AFTER_ROUNDS: u32 = 1;
 const LAYERS: u16 = 4;
 const EXPERTS: u16 = 64;
 const TOP_K: usize = 10;
+/// Qwen4-35B-A3B's.
+const TOP_8: usize = 8;
 const WIDTH: usize = 4;
 /// Narrower than [`WIDTH`], so the GPU is held to a prefill step's own width.
 const PREFILL_WIDTH: usize = 3;
@@ -156,7 +161,7 @@ struct Step {
     first: bool,
     layer: u16,
     prefill: bool,
-    /// `[tokens][TOP_K]`, the router's selection.
+    /// `[tokens][top_k]`, the router's selection.
     ids: Vec<Vec<u16>>,
     /// `[rows][WIDTH]`: per lane (decode) or per token (prefill), the next
     /// layer's lookahead ranking; empty at the last layer.
@@ -166,13 +171,13 @@ struct Step {
 /// Rounds of decode (one to three lanes) and, every fifth round, a prefill
 /// chunk, each round walking the layers in order. The lookahead of layer L
 /// is mostly what layer L+1 then selects, with a wrong guess mixed in.
-fn trace(rng: &mut Rng, rounds: usize) -> Vec<Step> {
+fn trace(rng: &mut Rng, rounds: usize, top_k: usize) -> Vec<Step> {
     let mut steps = Vec::new();
     for round in 0..rounds {
         let prefill = round % 5 == 4;
         let rows = if prefill { 6 + rng.below(7) as usize } else { 1 + rng.below(3) as usize };
         let per_layer: Vec<Vec<Vec<u16>>> = (0..LAYERS)
-            .map(|_| (0..rows).map(|_| rng.experts(TOP_K)).collect())
+            .map(|_| (0..rows).map(|_| rng.experts(top_k)).collect())
             .collect();
         for layer in 0..LAYERS {
             let lookahead = if layer + 1 < LAYERS {
@@ -210,7 +215,7 @@ fn trace(rng: &mut Rng, rounds: usize) -> Vec<Step> {
                     first: false,
                     layer,
                     prefill,
-                    ids: (0..rows).map(|_| rng.experts(TOP_K)).collect(),
+                    ids: (0..rows).map(|_| rng.experts(top_k)).collect(),
                     lookahead,
                 });
             }
@@ -255,7 +260,12 @@ fn fixture_text_with(rebalance: Option<Rebalance>) -> String {
 /// [`fixture_text_with`]; with `lend` too, the version 5 one, whose trace (a
 /// third seed's) also lends the staging ring and hands it back.
 fn fixture_text_lending(rebalance: Option<Rebalance>, lend: Option<Lend>) -> String {
-    let mut rng = Rng(if lend.is_some() { 307 } else if rebalance.is_some() { 303 } else { 301 });
+    let seed = if lend.is_some() { 307 } else if rebalance.is_some() { 303 } else { 301 };
+    fixture_text_of(seed, TOP_K, rebalance, lend)
+}
+
+fn fixture_text_of(seed: u64, top_k: usize, rebalance: Option<Rebalance>, lend: Option<Lend>) -> String {
+    let mut rng = Rng(seed);
     let catalog = catalog(&mut rng);
     let mut model = ResidencyModel::new(
         catalog.clone(),
@@ -279,12 +289,12 @@ fn fixture_text_lending(rebalance: Option<Rebalance>, lend: Option<Lend>) -> Str
         .flat_map(|(l, e)| Projection::ALL.map(|p| ProjectionId::new(l, e, p)))
         .collect();
     model.warm_start(&warm);
-    let steps = trace(&mut rng, 40);
+    let steps = trace(&mut rng, 40, top_k);
 
     let mut out = String::new();
     let version = if lend.is_some() { 5 } else if rebalance.is_some() { 4 } else { 3 };
     let _ = writeln!(out, "ignis-residency-fixture {version}");
-    let _ = writeln!(out, "layers {LAYERS} experts {EXPERTS} top_k {TOP_K}");
+    let _ = writeln!(out, "layers {LAYERS} experts {EXPERTS} top_k {top_k}");
     let line = |name: &str, values: Vec<String>| format!("{name} {}\n", values.join(" "));
     out.push_str(&line("record_bytes", RECORD_BYTES.iter().map(u64::to_string).collect()));
     out.push_str(&line("capacity", CAPACITY.iter().map(u32::to_string).collect()));
@@ -509,6 +519,13 @@ fn the_committed_rebalancing_fixture_is_what_the_policy_model_produces() {
     // It moves capacity: the LRU slots per class differ from the load's somewhere.
     let initial = format!("capacity {}", CAPACITY.map(|c| c.to_string()).join(" "));
     assert!(text.lines().filter(|l| l.starts_with("capacity ")).any(|l| l != initial));
+}
+
+/// The top-8 fixture, regenerated and compared as the first one is.
+#[test]
+fn the_committed_top8_fixture_is_what_the_policy_model_produces() {
+    let path = fixture_path().with_file_name("trace_top8_v1.txt");
+    assert_committed(&path, &fixture_text_of(798, TOP_8, None, None));
 }
 
 #[test]

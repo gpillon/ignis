@@ -33,9 +33,50 @@
       "stream": 9400
     }
   },
+  "checksums_qwen4": {
+    "down_k2": {
+      "checksum": "c3876101d8d9fe64",
+      "stream": 9201
+    },
+    "down_k2p5": {
+      "checksum": "c28e8a3a9f781eb9",
+      "stream": 9251
+    },
+    "down_k3": {
+      "checksum": "c369e2363043e9aa",
+      "stream": 9301
+    },
+    "down_k4": {
+      "checksum": "c325f6c893de57b0",
+      "stream": 9401
+    },
+    "gate_up_k2": {
+      "checksum": "878a7d8bff8bfa7e",
+      "stream": 9200
+    },
+    "gate_up_k2p5": {
+      "checksum": "86892dbbd2b25c20",
+      "stream": 9250
+    },
+    "gate_up_k3": {
+      "checksum": "86b2f7380ddbac72",
+      "stream": 9300
+    },
+    "gate_up_k4": {
+      "checksum": "85b8e80b3f30b715",
+      "stream": 9400
+    }
+  },
   "date_utc": "2026-10-04T22:55:31Z",
   "device": "NVIDIA GeForce RTX 5090",
   "exllamav3": "1.5.3",
+  "qwen4_recorded": {
+    "date_utc": "2026-12-04T13:26:56Z",
+    "device": "NVIDIA GeForce RTX 5090",
+    "exllamav3": "1.5.3",
+    "torch": "2.13.0+cu130",
+    "transformers": "5.17.0"
+  },
   "recorded_by": "kernel/tests/fixtures/flash_next/record.py",
   "router": {
     "dtypes": {
@@ -51,10 +92,29 @@
     "lower_index_rule_same_order_as_torch": 126,
     "lower_index_rule_same_set_as_torch": 192,
     "module": "transformers.models.qwen4_exp.modeling_qwen4_exp.Qwen4ExpTextTopKRouter",
-    "softmax_over_ten_bf16_equal_to_torch_weights": 1.0,
+    "softmax_over_10_bf16_equal_to_torch_weights": 1.0,
     "tokens": 192,
     "tokens_with_any_tie_in_top11": 128,
     "tokens_with_bf16_tie_at_10th_11th": 25
+  },
+  "router_qwen4": {
+    "dtypes": {
+      "activations": "bfloat16",
+      "logits": "torch.bfloat16",
+      "softmax": "float32 over all 256",
+      "weight": "bfloat16",
+      "weights_out": "torch.bfloat16"
+    },
+    "file": "router_ref_qwen4.bin",
+    "logits_equal_bf16_of_fp32_accumulation": 0.9996744990348816,
+    "logits_equal_bf16_of_fp64_accumulation": 0.999755859375,
+    "lower_index_rule_same_order_as_torch": 157,
+    "lower_index_rule_same_set_as_torch": 192,
+    "module": "transformers.models.qwen4_exp.modeling_qwen4_exp.Qwen4ExpTextTopKRouter",
+    "softmax_over_8_bf16_equal_to_torch_weights": 1.0,
+    "tokens": 192,
+    "tokens_with_any_tie_in_top9": 59,
+    "tokens_with_bf16_tie_at_8th_9th": 15
   },
   "torch": "2.13.0+cu130",
   "transformers": "5.17.0",
