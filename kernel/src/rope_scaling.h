@@ -27,9 +27,9 @@ inline constexpr float kTextRopeTheta = 1.0e7F;
 inline constexpr std::int32_t kTextRotaryDim = 64;
 // The checkpoint's trained position envelope: the range the linear table is
 // correct over, and the denominator every YaRN ramp bound is measured in.
-// Flash-Next names its own, flash_next::kOriginalPositions (the same
-// 262,144); `auto` resolves both models' factor against Rust's
-// TRAINED_POSITION_ENVELOPE (crates/core/src/rope_scaling.rs), this number.
+// The 27B's; Flash-Next's comes with its topology (`trained_positions`).
+// Rust's `auto` decides a load's factor against
+// ModelFamily::trained_positions (crates/core/src/compute.rs), the same number.
 inline constexpr std::uint32_t kTextOriginalPositions = 262144;
 // The widest scaling a load accepts. 64x the trained envelope is already
 // past every attention envelope the engine can serve

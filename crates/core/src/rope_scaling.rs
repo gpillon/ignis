@@ -5,7 +5,8 @@
 //! keys are rotated with it and a table that changed underneath them would
 //! make every retained page mean something else.
 //!
-//! The checkpoint is trained over 262,144 positions. Past that the linear
+//! A model is trained over so many positions, its own number
+//! ([`crate::compute::ModelFamily::trained_positions`]). Past it the linear
 //! table's lowest-frequency pairs are extrapolating into angles the model
 //! never saw, and quality falls off a cliff — while the engine itself will
 //! happily serve the context (the GQA attention op's envelope is 1,048,576
@@ -18,16 +19,6 @@
 //! `ops::rope` gives an `attention_factor` of exactly 1 its legacy FP32 angle
 //! route and anything else an FP64-reduced one, so "YaRN at factor 1" would
 //! quietly move the outputs of a server nobody asked to scale.
-
-/// The trained position envelope: the rotary positions the checkpoints are
-/// trained over. Past it a context needs a scaled table, and `auto`
-/// ([`RopeSetting::Auto`]) scales by the ratio -- for both models, against
-/// this one envelope. The leaf names it per model, the same 262,144: the
-/// 27B's `kTextOriginalPositions` (`kernel/src/rope_scaling.h`) and
-/// Flash-Next's `flash_next::kOriginalPositions`
-/// (`kernel/src/flash_next/flash_next_internal.h`); a checkpoint trained over
-/// another envelope would need its own here too.
-pub const TRAINED_POSITION_ENVELOPE: u32 = 262_144;
 
 /// The widest factor a load accepts (`kMaxYarnFactor`,
 /// `kernel/src/rope_scaling.h`). 64x the trained envelope is already past
@@ -61,7 +52,7 @@ pub struct RopeScaling {
 /// What `--model-rope-scaling` says: a table spelled out, or `auto`, which
 /// is decided per load from the context it serves ([`Self::resolve`]).
 /// `auto` is the default, so the 27B asked for 1,048,576 tokens of context
-/// runs YaRN at 4 without being told, and at the trained 262,144 the linear
+/// runs YaRN at 4 without being told, and at its trained 262,144 the linear
 /// table it always has. (Both models run the table the server's config
 /// resolves, ADR 0057, ADR 0059.)
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -86,33 +77,31 @@ impl RopeSetting {
         matches!(self, Self::Auto)
     }
 
-    /// The table a load of `max_context` tokens runs on. A spelled-out
-    /// setting is itself. `auto` is [`RopeScaling::NONE`] within
-    /// [`TRAINED_POSITION_ENVELOPE`] (never "YaRN at 1": see the module doc)
-    /// and YaRN at the exact ratio past it, with the default temperature and
-    /// ramp. A context past [`MAX_YARN_FACTOR`] times the envelope is
-    /// refused ([`RopeScalingError::Context`]), never quietly the linear
-    /// table.
-    pub fn resolve(&self, max_context: u32) -> Result<RopeScaling, RopeScalingError> {
+    /// The table a load of `max_context` tokens runs on, of a model trained
+    /// over `trained` positions. A spelled-out setting is itself. `auto` is
+    /// [`RopeScaling::NONE`] within the trained positions (never "YaRN at 1":
+    /// see the module doc) and YaRN at the exact ratio past them, with the
+    /// default temperature and ramp. A context past [`MAX_YARN_FACTOR`] times
+    /// them is refused ([`RopeScalingError::Context`]), never quietly the
+    /// linear table.
+    pub fn resolve(&self, max_context: u32, trained: u32) -> Result<RopeScaling, RopeScalingError> {
         match self {
             Self::Fixed(scaling) => Ok(*scaling),
-            Self::Auto if max_context <= TRAINED_POSITION_ENVELOPE => Ok(RopeScaling::NONE),
+            Self::Auto if max_context <= trained => Ok(RopeScaling::NONE),
             // In tokens, not as a factor: one token past the widest context
             // is a ratio that rounds to the widest factor in `f32`.
-            Self::Auto if u64::from(max_context) > widest_auto_context() => {
-                Err(RopeScalingError::Context(max_context))
+            Self::Auto if u64::from(max_context) > widest_auto_context(trained) => {
+                Err(RopeScalingError::Context { context: max_context, trained })
             }
-            Self::Auto => {
-                RopeScaling::yarn((f64::from(max_context) / f64::from(TRAINED_POSITION_ENVELOPE)) as f32)
-            }
+            Self::Auto => RopeScaling::yarn((f64::from(max_context) / f64::from(trained)) as f32),
         }
     }
 }
 
-/// The widest context `auto` scales: [`MAX_YARN_FACTOR`] times the trained
-/// position envelope.
-fn widest_auto_context() -> u64 {
-    MAX_YARN_FACTOR as u64 * u64::from(TRAINED_POSITION_ENVELOPE)
+/// The widest context `auto` scales: [`MAX_YARN_FACTOR`] times the positions
+/// the model is trained over.
+fn widest_auto_context(trained: u32) -> u64 {
+    MAX_YARN_FACTOR as u64 * u64::from(trained)
 }
 
 /// Round-trips through [`RopeSetting::parse`].
@@ -141,8 +130,8 @@ pub enum RopeScalingError {
     /// The ramp is not `beta_fast > beta_slow > 0`.
     Ramp { fast: f32, slow: f32 },
     /// `auto` at a context, in tokens, past what [`MAX_YARN_FACTOR`] scales
-    /// the trained position envelope to.
-    Context(u32),
+    /// the model's `trained` positions to.
+    Context { context: u32, trained: u32 },
 }
 
 impl std::fmt::Display for RopeScalingError {
@@ -163,10 +152,10 @@ impl std::fmt::Display for RopeScalingError {
             Self::Ramp { fast, slow } => {
                 write!(f, "the ramp needs bf > bs > 0, got bf={fast} and bs={slow}")
             }
-            Self::Context(got) => write!(
+            Self::Context { context, trained } => write!(
                 f,
-                "`auto` scales a context of at most {} tokens, {MAX_YARN_FACTOR}x the {TRAINED_POSITION_ENVELOPE} trained positions, got {got}",
-                widest_auto_context()
+                "`auto` scales a context of at most {} tokens, {MAX_YARN_FACTOR}x the {trained} trained positions, got {context}",
+                widest_auto_context(*trained)
             ),
         }
     }
@@ -422,10 +411,32 @@ mod tests {
         assert_eq!(none, RopeScaling::NONE);
     }
 
+    /// The positions each served model is trained over.
+    const TRAINED: u32 = 262_144;
+
+    /// GitHub #797: the envelope is the model's. One trained over 1,048,576
+    /// positions runs unscaled over all of them, and scales only past them,
+    /// by its own ratio; one trained over 262,144 runs the table it always
+    /// has at the same contexts.
+    #[test]
+    fn auto_scales_by_the_positions_the_model_is_trained_over() {
+        let wide = 1_048_576;
+        for context in [262_144, 262_145, 589_824, 1_048_576] {
+            assert_eq!(RopeSetting::Auto.resolve(context, wide).unwrap(), RopeScaling::NONE, "{context}");
+        }
+        assert_eq!(RopeSetting::Auto.resolve(2_097_152, wide).unwrap().factor(), 2.0);
+        assert_eq!(RopeSetting::Auto.resolve(589_824, TRAINED).unwrap().factor(), 2.25);
+        assert_eq!(RopeSetting::Auto.resolve(1_048_576, TRAINED).unwrap().factor(), 4.0);
+        // The most `auto` scales is the model's too, and the refusal says it.
+        assert!(RopeSetting::Auto.resolve(16_777_217, wide).is_ok());
+        let refused = RopeSetting::Auto.resolve(67_108_865, wide).unwrap_err().to_string();
+        assert!(refused.contains("67108864") && refused.contains("1048576") && refused.contains("67108865"), "{refused}");
+    }
+
     #[test]
     fn auto_is_no_scaling_within_the_trained_position_envelope() {
         for context in [1, 16_384, 262_144] {
-            let resolved = RopeSetting::Auto.resolve(context).unwrap();
+            let resolved = RopeSetting::Auto.resolve(context, TRAINED).unwrap();
             // NONE exactly, not YaRN at 1: the leaf's route depends on it.
             assert_eq!(resolved, RopeScaling::NONE, "{context}");
             assert!(!resolved.is_yarn());
@@ -435,12 +446,12 @@ mod tests {
     #[test]
     fn auto_is_yarn_at_the_exact_ratio_past_the_trained_position_envelope() {
         for (context, factor) in [(524_288, 2.0), (786_432, 3.0), (1_048_576, 4.0), (589_824, 2.25)] {
-            let resolved = RopeSetting::Auto.resolve(context).unwrap();
+            let resolved = RopeSetting::Auto.resolve(context, TRAINED).unwrap();
             assert!(resolved.is_yarn(), "{context}");
             assert_eq!(resolved.factor(), factor, "{context}");
             assert_eq!(resolved, RopeScaling::yarn(factor).unwrap(), "default temperature and ramp");
         }
-        assert_eq!(RopeSetting::Auto.resolve(262_145).unwrap().factor(), 262_145.0 / 262_144.0);
+        assert_eq!(RopeSetting::Auto.resolve(262_145, TRAINED).unwrap().factor(), 262_145.0 / 262_144.0);
     }
 
     /// Past 64x the envelope (16,777,216 tokens) `auto` has no table to give:
@@ -449,26 +460,26 @@ mod tests {
     /// the boundary is the token count, not the factor.
     #[test]
     fn auto_past_the_widest_factor_is_refused_naming_the_context_and_the_most_it_scales() {
-        assert_eq!(RopeSetting::Auto.resolve(16_777_216).unwrap().factor(), 64.0);
-        let refused = RopeSetting::Auto.resolve(16_777_217).unwrap_err();
-        assert_eq!(refused, RopeScalingError::Context(16_777_217));
+        assert_eq!(RopeSetting::Auto.resolve(16_777_216, TRAINED).unwrap().factor(), 64.0);
+        let refused = RopeSetting::Auto.resolve(16_777_217, TRAINED).unwrap_err();
+        assert_eq!(refused, RopeScalingError::Context { context: 16_777_217, trained: TRAINED });
         let message = refused.to_string();
         assert!(message.contains("16777217") && message.contains("16777216"), "{message}");
         // A table spelled out is not the context's to refuse.
-        assert_eq!(RopeSetting::parse("yarn:2").unwrap().resolve(u32::MAX).unwrap().factor(), 2.0);
+        assert_eq!(RopeSetting::parse("yarn:2").unwrap().resolve(u32::MAX, TRAINED).unwrap().factor(), 2.0);
     }
 
     #[test]
     fn auto_resolves_to_the_same_load_as_the_explicit_factor() {
-        assert_eq!(RopeSetting::Auto.resolve(1_048_576), RopeSetting::parse("yarn:4").unwrap().resolve(1_048_576));
+        assert_eq!(RopeSetting::Auto.resolve(1_048_576, TRAINED), RopeSetting::parse("yarn:4").unwrap().resolve(1_048_576, TRAINED));
     }
 
     #[test]
     fn an_explicit_setting_ignores_the_context() {
         let none = RopeSetting::parse("none").unwrap();
-        assert_eq!(none.resolve(1_048_576).unwrap(), RopeScaling::NONE);
+        assert_eq!(none.resolve(1_048_576, TRAINED).unwrap(), RopeScaling::NONE);
         let two = RopeSetting::parse("yarn:2").unwrap();
-        assert_eq!(two.resolve(16_384).unwrap().factor(), 2.0);
+        assert_eq!(two.resolve(16_384, TRAINED).unwrap().factor(), 2.0);
         assert!(!two.is_auto() && !none.is_auto());
     }
 

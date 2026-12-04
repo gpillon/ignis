@@ -37,6 +37,55 @@ pub fn fixture_k(layer: usize, expert: u64, projection: Projection) -> TrellisK 
     TrellisK::ALL[(at % 4) as usize]
 }
 
+/// The checkpoint's `config.json` of a model of geometry `g`: what
+/// [`FlashNextGeometry::of`] reads back out of the packed container.
+fn config_json(g: &FlashNextGeometry) -> Value {
+    let layer_types: Vec<&str> =
+        (0..g.layers).map(|l| if g.is_attention_layer(l) { "full_attention" } else { "linear_attention" }).collect();
+    json!({"text_config": {
+        "num_hidden_layers": g.layers,
+        "full_attention_interval": g.full_attention_interval,
+        "layer_types": layer_types,
+        "hidden_size": g.hidden,
+        "vocab_size": g.vocab,
+        "hc_count": g.hc_streams,
+        "hc_lowrank": g.hc_rank,
+        "linear_num_key_heads": g.gdn_key_heads,
+        "linear_num_value_heads": g.gdn_value_heads,
+        "linear_key_head_dim": g.gdn_head_dim,
+        "linear_value_head_dim": g.gdn_head_dim,
+        "linear_conv_kernel_dim": g.conv_kernel,
+        "num_attention_heads": g.attention_heads,
+        "num_key_value_heads": g.kv_heads,
+        "head_dim": g.head_dim,
+        "rope_parameters": {
+            "rope_theta": g.rope_theta,
+            "partial_rotary_factor": g.rotary_dim as f64 / g.head_dim as f64,
+        },
+        "max_position_embeddings": g.trained_positions,
+        "rms_norm_eps": f64::from(g.rms_norm_eps),
+        "indexer_n_heads": g.indexer_heads,
+        "indexer_kv_heads": g.indexer_kv_heads,
+        "indexer_head_dim": g.indexer_head_dim,
+        "indexer_compress_ratio": g.indexer_compress_ratio,
+        "indexer_budget": g.indexer_budget,
+        "num_experts": g.experts,
+        "num_experts_per_tok": g.experts_per_token,
+        "moe_intermediate_size": g.expert_intermediate,
+        "shared_expert_intermediate_size": g.shared_intermediate,
+        "ple_layer_ids": [g.ple_layer + 1],
+        "ple_conv_kernel_size": g.ple_conv_kernel,
+        "ple_embed_dim": g.ple_embed_dim(),
+        "ngram_size": g.ngram_size,
+        "heads_per_ngram": g.heads_per_ngram,
+        "ngram_vocab_size_base": g.ngram_vocab_base,
+        "make_ngram_vocab_size_divisible_by": g.ngram_vocab_divisor,
+        "split_ngram_parts": g.ngram_parts,
+        "seed": g.ngram_seed,
+        "eos_token_id": g.eos_token_id,
+    }})
+}
+
 /// The hot-row list the fixture stores (row ids, most frequent first).
 pub const HOT_ROWS: [u32; 6] = [17, 3, 999, 0, 512, 64];
 
@@ -201,7 +250,8 @@ impl WorkTree {
         match unit {
             "frontend" => {
                 for file in FRONTEND_FILES {
-                    write(&dir.join(file), json!({"fixture": file}).to_string().as_bytes())?;
+                    let value = if file == "config.json" { config_json(g) } else { json!({"fixture": file}) };
+                    write(&dir.join(file), value.to_string().as_bytes())?;
                 }
             }
             "global" => write_tensors(&dir, &global_entries(g))?,

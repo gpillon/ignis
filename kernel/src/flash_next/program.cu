@@ -257,9 +257,19 @@ std::string geometry_refusal(const Geometry &g) {
   if (const char *why = qsa::check_geometry(g)) return why;
   if (const char *why = sparse::check_geometry(g)) return why;
   if (const char *why = indexer::check_geometry(g)) return why;
-  if (g.hidden != IGNIS_MOE_HIDDEN || g.experts != IGNIS_MOE_EXPERTS || g.experts_per_token != IGNIS_MOE_TOP_K ||
-      g.expert_intermediate != IGNIS_MOE_INTERMEDIATE) {
-    return "the MoE ops are written for 512 experts, top-10, of 2560 -> 640 -> 2560";
+  // The size the MoE ops are not built for, by the name the model's config gives it (GitHub #797).
+  const struct {
+    const char *name;
+    int64_t has, runs;
+  } moe[] = {{"hidden_size", g.hidden, IGNIS_MOE_HIDDEN},
+             {"num_experts", g.experts, IGNIS_MOE_EXPERTS},
+             {"num_experts_per_tok", g.experts_per_token, IGNIS_MOE_TOP_K},
+             {"moe_intermediate_size", g.expert_intermediate, IGNIS_MOE_INTERMEDIATE}};
+  for (const auto &size : moe) {
+    if (size.has != size.runs) {
+      return std::string("the model's ") + size.name + " is " + std::to_string(size.has) +
+             " and the MoE ops run " + std::to_string(size.runs);
+    }
   }
   if (g.streams <= 0 || g.hc_rank <= 0) return "a hyper-connection geometry of no streams";
   if (g.ngram_layer < 0 || g.ngram_layer >= g.layers) return "the n-gram embedding's layer is not a layer";
@@ -748,6 +758,10 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
     fn->decode_rows = verify::decode_rows(fn->decode_lanes, fn->draft_tokens, fn->draft_row_budget);
   }
   try {
+    if (rope_scaling.is_yarn() && topology.trained_positions == 0) {
+      *error = "Qwen3.8-Flash-Next's plan: trained_positions is 0, and a YaRN table is built from the model's";
+      return nullptr;
+    }
     fn->rope = text_rope(topology, rope_scaling);
     fn->sizes = plan_sizes(*fn);
   } catch (const std::exception &e) {

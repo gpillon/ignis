@@ -29,6 +29,7 @@ use std::collections::BTreeMap;
 use crate::binder::{Binder, MaterializationPlan, ObjectHandle};
 use crate::{fail, NumericFormat, Object, Reader, ResourceEncoding, Result, StorageLayout};
 
+mod config;
 pub mod fixture;
 pub mod mtp;
 pub mod vision;
@@ -133,15 +134,13 @@ impl TrellisK {
     }
 }
 
-/// Every count and width the inventory is generated from: the checkpoint's
-/// ([`FlashNextGeometry::qwen38_flash_next`]) or a reduced fixture's
-/// ([`FlashNextGeometry::fixture`]).
-///
-/// The checkpoint's numbers are the ones `ignis_core::compute::ModelConfig::
-/// qwen38_flash_next` holds for the forward; this crate sits below core and
-/// cannot read them from there, so the two are kept equal by hand until one
-/// is derived from the other.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Every number of a Flash-Next model the inventory, the forward
+/// (`ignis_core::compute::ModelConfig::flash_next_from`) and the plans are
+/// shaped by. A load reads it from the model itself
+/// ([`FlashNextGeometry::of`]); [`FlashNextGeometry::qwen38_flash_next`]
+/// states the published checkpoint's, which a packer and a test need before
+/// there is a container, and [`FlashNextGeometry::fixture`] a reduced one.
+#[derive(Debug, Clone, PartialEq)]
 pub struct FlashNextGeometry {
     pub layers: usize,
     /// Layer `l` is an attention layer iff `(l + 1) % interval == 0`.
@@ -157,10 +156,22 @@ pub struct FlashNextGeometry {
     pub attention_heads: u64,
     pub kv_heads: u64,
     pub head_dim: u64,
+    /// The rotated features of an attention head (`partial_rotary_factor` of
+    /// [`Self::head_dim`]).
+    pub rotary_dim: u64,
+    pub rope_theta: f64,
+    /// The positions the model is trained over (`max_position_embeddings`):
+    /// past them a context needs a scaled rotary table.
+    pub trained_positions: u32,
+    pub rms_norm_eps: f32,
     pub indexer_heads: u64,
     pub indexer_kv_heads: u64,
     pub indexer_head_dim: u64,
+    pub indexer_compress_ratio: u64,
+    pub indexer_budget: u64,
     pub experts: u64,
+    /// Experts the router selects per token (`num_experts_per_tok`).
+    pub experts_per_token: u64,
     pub expert_intermediate: u64,
     pub shared_intermediate: u64,
     /// The layer holding the n-gram (PLE) block.
@@ -171,6 +182,18 @@ pub struct FlashNextGeometry {
     /// One n-gram head's width: the table's row width.
     pub ngram_head_dim: u64,
     pub ngram_rows: u64,
+    /// Each n-gram head's table range is a prime above this
+    /// (`ngram_vocab_size_base`).
+    pub ngram_vocab_base: u64,
+    /// The table's rows are padded to a multiple of this
+    /// (`make_ngram_vocab_size_divisible_by`).
+    pub ngram_vocab_divisor: u64,
+    /// The parts the checkpoint stores the table in (`split_ngram_parts`).
+    pub ngram_parts: u64,
+    /// The seed of the hash multipliers (`seed`).
+    pub ngram_seed: u64,
+    /// The token that ends a segment: no n-gram reaches back across it.
+    pub eos_token_id: u32,
 }
 
 impl FlashNextGeometry {
@@ -191,10 +214,17 @@ impl FlashNextGeometry {
             attention_heads: 24,
             kv_heads: 2,
             head_dim: 256,
+            rotary_dim: 64,
+            rope_theta: 1e7,
+            trained_positions: 262_144,
+            rms_norm_eps: 1e-6,
             indexer_heads: 4,
             indexer_kv_heads: 1,
             indexer_head_dim: 128,
+            indexer_compress_ratio: 4,
+            indexer_budget: 2048,
             experts: 512,
+            experts_per_token: 10,
             expert_intermediate: 640,
             shared_intermediate: 640,
             ple_layer: 1,
@@ -204,6 +234,12 @@ impl FlashNextGeometry {
             ngram_head_dim: 160,
             // 128 checkpoint shards of 2,500,012 rows (flash-next-layout.md §7.1).
             ngram_rows: 320_001_536,
+            ngram_vocab_base: 20_000_000,
+            ngram_vocab_divisor: 128,
+            ngram_parts: 128,
+            // The text config states none: its config class's default.
+            ngram_seed: 1234,
+            eos_token_id: 248_044,
         }
     }
 
@@ -226,10 +262,17 @@ impl FlashNextGeometry {
             attention_heads: 2,
             kv_heads: 1,
             head_dim: 64,
+            rotary_dim: 16,
+            rope_theta: 1e7,
+            trained_positions: 32_768,
+            rms_norm_eps: 1e-6,
             indexer_heads: 2,
             indexer_kv_heads: 1,
             indexer_head_dim: 32,
+            indexer_compress_ratio: 4,
+            indexer_budget: 64,
             experts: 8,
+            experts_per_token: 2,
             expert_intermediate: 128,
             shared_intermediate: 128,
             ple_layer: 1,
@@ -238,6 +281,11 @@ impl FlashNextGeometry {
             heads_per_ngram: 1,
             ngram_head_dim: 160,
             ngram_rows: 1_000,
+            ngram_vocab_base: 490,
+            ngram_vocab_divisor: 1_000,
+            ngram_parts: 2,
+            ngram_seed: 1234,
+            eos_token_id: 500,
         }
     }
 

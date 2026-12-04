@@ -419,7 +419,7 @@ pub fn prepare_model(config: &crate::config::Config, artifact: &std::path::Path)
 /// so a load of `artifact`, of `family`, under `config` with vision on for
 /// Flash-Next is refused, naming the file, when the companion is not beside
 /// the artifact or is not its own -- held to it by its pair pin, its identity
-/// and the width its merger writes, against Flash-Next's hidden width
+/// and the width its merger writes, against the model's hidden width
 /// ([`ignis_core::flash_next_vision::Companion::open`]). Nothing of the
 /// tower is read. Any other load asks for no companion. What a start's and
 /// a switch's prepare check, and what `POST /v1/models/switch` asks before
@@ -433,9 +433,8 @@ pub(crate) fn check_vision_companion(
         return Ok(());
     }
     let main = ignis_artifact::Reader::open(artifact).map_err(|e| LoadError::ArtifactInvalid(e.to_string()))?;
-    let geometry = ignis_artifact::flash_next::FlashNextGeometry::qwen38_flash_next();
-    let hidden = ignis_core::compute::ModelConfig::flash_next_from(&geometry).hidden;
-    ignis_core::flash_next_vision::Companion::open(artifact, &main, hidden).map(drop).map_err(LoadError::VisionCompanion)
+    let geometry = ignis_artifact::flash_next::FlashNextGeometry::of(&main).map_err(|e| LoadError::ArtifactInvalid(e.to_string()))?;
+    ignis_core::flash_next_vision::Companion::open(artifact, &main, geometry.hidden).map(drop).map_err(LoadError::VisionCompanion)
 }
 
 /// The options fitted to `family` (spec config-v2/01): at start, its scoped
@@ -1218,7 +1217,7 @@ mod tests {
         let companion = main.with_vision_companion().expect("its vision companion");
         let Some(LoadError::VisionCompanion(width)) = refusal(true, &main.path) else { panic!("refused for its width") };
         let width = width.to_string();
-        assert!(width.contains(VISION_ARTIFACT_FILE_NAME) && width.contains("vision/merger/fc2") && width.contains("2560"), "{width}");
+        assert!(width.contains(VISION_ARTIFACT_FILE_NAME) && width.contains("vision/merger/fc2") && width.contains("is 256 wide"), "{width}");
 
         let sidecar = sidecar_path(&companion);
         let mut pinned: serde_json::Value = serde_json::from_slice(&std::fs::read(&sidecar).expect("the sidecar")).expect("json");

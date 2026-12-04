@@ -83,13 +83,17 @@ impl NgramHashBuffers {
                 (2 * (splitmix64(value) % half_bound) + 1) as i64
             })
             .collect();
-        // Head `h` (of this PLE layer's `heads()`) takes the
-        // `(ple_layer_index * heads + h + 1)`-th prime after `base - 1`.
+        let (head_vocab_sizes, head_offsets) = Self::head_ranges(geometry);
+        Self { layer_multipliers, head_vocab_sizes, head_offsets }
+    }
+
+    /// Each head's table range, `(sizes, offsets)`: head `h` takes the
+    /// `h + 1`-th prime after `vocab_size_base - 1` (`_find_nth_prime_after`,
+    /// of the first PLE layer, Flash-Next's only one), the ranges packed one
+    /// after another.
+    pub fn head_ranges(geometry: &NgramGeometry) -> (Vec<i64>, Vec<i64>) {
         let heads = geometry.heads();
         let mut prime = geometry.vocab_size_base - 1;
-        for _ in 0..ple_layer_index * heads {
-            prime = next_prime_after(prime);
-        }
         let mut head_vocab_sizes = Vec::with_capacity(heads as usize);
         let mut head_offsets = Vec::with_capacity(heads as usize);
         let mut total = 0i64;
@@ -99,7 +103,7 @@ impl NgramHashBuffers {
             head_offsets.push(total);
             total += prime as i64;
         }
-        Self { layer_multipliers, head_vocab_sizes, head_offsets }
+        (head_vocab_sizes, head_offsets)
     }
 
     /// The table's rows: every head's range.

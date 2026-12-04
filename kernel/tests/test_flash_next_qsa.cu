@@ -1037,7 +1037,7 @@ int main() {
       fn::Context yarn = ctx;
       ignis::RopeScaling four;
       four.factor = 4.0F;
-      yarn.rope = ignis::rope_yarn_frequencies(1e7F, 64, fn::kOriginalPositions, four);
+      yarn.rope = ignis::rope_yarn_frequencies(1e7F, 64, 262144, four);
       upload(d_x, token_input(7, first));
       upload(d_positions, std::vector<int32_t>{first});
       std::vector<int32_t> list(kWidth, -1);

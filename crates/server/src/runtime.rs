@@ -431,7 +431,7 @@ impl EngineShape {
             shape.max_context = attempt.max_context;
             if self.rope_setting.is_auto() {
                 shape.rope_scaling =
-                    self.rope_setting.resolve(attempt.max_context).expect("adaptation only lowers a context `auto` resolved");
+                    self.rope_setting.resolve(attempt.max_context, family.trained_positions()).expect("adaptation only lowers a context `auto` resolved");
             }
             // The processor the load serves bounds an item at the envelope
             // of the context it runs (`load::serve_vision`).
@@ -1758,7 +1758,8 @@ pub(crate) fn flash_next_load(
 
     // The plan, before anything but the context is on the device.
     let reader = Reader::open(artifact_path).map_err(|e| format!("open artifact: {e}"))?;
-    let geometry = FlashNextGeometry::qwen38_flash_next();
+    let geometry = FlashNextGeometry::of(&reader).map_err(|e| e.to_string())?;
+    let config = ModelConfig::flash_next_to_load(&geometry)?;
     let plan = flash_next::bind(&reader, &geometry).map_err(|e| format!("bind the Flash-Next artifact: {e:?}"))?;
     // Spec flash-next/07: the MTP head, its companion pinned to this container and bound for the
     // plan (its weights are a line of their own, taken from the expert cache).
@@ -1778,7 +1779,6 @@ pub(crate) fn flash_next_load(
         (Some(_), None) => return Err("the MTP head: the artifact path has no directory".into()),
         (None, _) => None,
     };
-    let config = ModelConfig::flash_next_from(&geometry);
     // GitHub #557 (ADR 0087): with vision, the companion's tower, held to
     // this container and bound for the plan where its residency keeps it --
     // its descriptors in the reservation plan, its bytes a host line (host)
@@ -1794,7 +1794,7 @@ pub(crate) fn flash_next_load(
     // The options the leaf loads with, but for the KV pool's pages and the
     // expert cache, which the plan below decides: one budget for the pool the
     // plan charges and the pool the leaf builds.
-    let mut options = flash_next_engine_options(&shape, lanes, speculation, ngram_cache);
+    let mut options = flash_next_engine_options(&shape, lanes, speculation, ngram_cache).for_model(&config);
     let reserved = ignis_core::model_load::plan_flash_next_reservations(
         &plan,
         &geometry,

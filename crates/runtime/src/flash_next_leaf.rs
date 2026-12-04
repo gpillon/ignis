@@ -180,12 +180,12 @@ impl FlashNextLeaf {
     /// against the weights' device copies, or the two sharing the same
     /// drive's expert-pool and non-expert-weight reads.
     pub fn open(path: &Path, options: EngineOptions) -> Result<Self, String> {
-        let options = options.normalized();
         let reader = Reader::open(path).map_err(|e| format!("open {}: {e:?}", path.display()))?;
-        let geometry = FlashNextGeometry::qwen38_flash_next();
+        let geometry = FlashNextGeometry::of(&reader).map_err(|e| e.to_string())?;
+        let config = ModelConfig::flash_next_to_load(&geometry)?;
+        let options = options.normalized().for_model(&config);
         let start = Instant::now();
         let plan = flash_next::bind(&reader, &geometry).map_err(|e| format!("bind the Flash-Next artifact: {e:?}"))?;
-        let config = ModelConfig::flash_next_from(&geometry);
         log_load_phase("bind", start.elapsed());
 
         let start = Instant::now();

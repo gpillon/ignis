@@ -336,7 +336,8 @@ same bytes). The engine decides how much of it to load.
 `tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja`,
 `generation_config.json`, `preprocessor_config.json`, `video_preprocessor_config.json`
 (the 27B's `FRONTEND_RESOURCES` names), plus `config.json` (the checkpoint's model
-config, for the binder's topology checks). Each file is the container resource
+config, which a load reads the model's dimensions from: its `text_config`, every field
+by the name the checkpoint gives it). Each file is the container resource
 `frontend/<file>`.
 
 ## 9. `work/converter.json`: the converter half of the sidecar

@@ -22,7 +22,7 @@ fn main() {
     };
     let layer: usize = layer.parse().expect("layer is a number");
     let reader = Reader::open(Path::new(artifact)).unwrap_or_else(|e| panic!("open {artifact}: {e}"));
-    let plan = flash_next::bind(&reader, &FlashNextGeometry::qwen38_flash_next())
+    let plan = flash_next::bind(&reader, &FlashNextGeometry::of(&reader).expect("the model's geometry"))
         .unwrap_or_else(|e| panic!("bind the Flash-Next artifact: {e:?}"));
     let experts = plan.experts.experts_per_layer();
     let mut file = std::io::BufWriter::new(std::fs::File::create(out).unwrap_or_else(|e| panic!("create {out}: {e}")));

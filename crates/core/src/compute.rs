@@ -190,6 +190,16 @@ impl NgramGeometry {
         self.embed_dim / self.heads()
     }
 
+    /// One table row as stored: 4-bit weights, then a BF16 scale per 32.
+    pub fn row_bytes(&self) -> u64 {
+        self.head_dim() / 2 + self.head_dim() / 32 * 2
+    }
+
+    /// One token's table rows, a row per head: what the host stages for it.
+    pub fn token_bytes(&self) -> u64 {
+        self.heads() * self.row_bytes()
+    }
+
     /// The previous tokens a token's n-grams read.
     pub fn context_tokens(&self) -> u64 {
         self.ngram_size - 1
@@ -271,6 +281,9 @@ pub struct ModelConfig {
     /// The RoPE base θ (the `inv_freq[pair] = θ^(-2·pair/rotary_dim)`
     /// table — the Qwen 3.8-27B GQA geometry θ = 1e7).
     pub rope_theta: f64,
+    /// The positions the model is trained over: past them a context needs a
+    /// scaled rotary table ([`crate::RopeSetting::resolve`]).
+    pub trained_positions: u32,
     /// The FFN (gated-SiLU) intermediate width. 0 for a model with no dense
     /// MLP (Flash-Next: its MLP is [`ModelConfig::moe`]).
     pub ffn_intermediate: u64,
@@ -467,6 +480,7 @@ impl ModelConfig {
             gdn_conv_kernel: 4,
             rotary_dim: 8,
             rope_theta: 1e7,
+            trained_positions: ModelFamily::Qwen38_27b.trained_positions(),
             ffn_intermediate: 32,
             block_size: 4,
             num_blocks: 8,
@@ -524,6 +538,7 @@ impl ModelConfig {
             // table).
             rotary_dim: 64,
             rope_theta: 1e7,
+            trained_positions: ModelFamily::Qwen38_27b.trained_positions(),
             ffn_intermediate: 17_408,
             // Paged KV: 64-token pages (the reference P=64 granularity); 4096
             // blocks per request (the 262k context envelope, design §2).
@@ -578,6 +593,7 @@ impl ModelConfig {
             // position on all three axes, which is the 1-D table.
             rotary_dim: 64,
             rope_theta: 1e7,
+            trained_positions: ModelFamily::FlashNext.trained_positions(),
             ffn_intermediate: 0,
             // Paged KV: 64-token pages, 4096 per request for the checkpoint's
             // 262,144 `max_position_embeddings`.
@@ -616,25 +632,19 @@ impl ModelConfig {
         }
     }
 
-    /// The Flash-Next topology of an artifact's geometry (the artifact crate
-    /// keeps its own, `ignis_artifact::flash_next::FlashNextGeometry`: the
-    /// counts and widths its inventory is shaped by). What that geometry does
-    /// not carry -- routing, rotary, the indexer's budget, the norms' epsilon,
-    /// the n-gram hashing constants -- is the checkpoint's config, as
-    /// [`ModelConfig::qwen38_flash_next`] states it. A reduced fixture
-    /// geometry gives a reduced topology of the same program.
+    /// The topology of a Flash-Next model of geometry `g`, the model's own
+    /// numbers throughout (a load's are `FlashNextGeometry::of` its
+    /// container's). A reduced fixture geometry gives a reduced topology of
+    /// the same program.
     pub fn flash_next_from(g: &ignis_artifact::flash_next::FlashNextGeometry) -> Self {
-        let checkpoint = Self::qwen38_flash_next();
         let layer_kinds: Vec<LayerKind> = (0..g.layers)
             .map(|i| if g.is_attention_layer(i) { LayerKind::Gqa } else { LayerKind::Gdn })
             .collect();
         let gdn_layers = layer_kinds.iter().filter(|&&kind| kind == LayerKind::Gdn).count() as u64;
         let key_width = g.gdn_key_heads * g.gdn_head_dim;
         let value_width = g.gdn_value_heads * g.gdn_head_dim;
-        let moe = checkpoint.moe.expect("Flash-Next is MoE");
-        let indexer = checkpoint.indexer.expect("Flash-Next has an indexer");
-        let ngram = checkpoint.ngram.expect("Flash-Next has the n-gram embedding");
         Self {
+            family: ModelFamily::FlashNext,
             num_layers: g.layers,
             layer_kinds,
             hidden: g.hidden,
@@ -651,20 +661,27 @@ impl ModelConfig {
             gdn_value_heads: g.gdn_value_heads,
             gdn_head_dim: g.gdn_head_dim,
             gdn_conv_kernel: g.conv_kernel,
-            // `partial_rotary_factor` 0.25 of the head.
-            rotary_dim: g.head_dim / 4,
+            rotary_dim: g.rotary_dim,
+            rope_theta: g.rope_theta,
+            trained_positions: g.trained_positions,
+            ffn_intermediate: 0,
+            // Paged KV: 64-token pages, a request's over the trained positions.
+            block_size: 64,
+            num_blocks: u64::from(g.trained_positions) / 64,
+            rms_norm_eps: g.rms_norm_eps,
             moe: Some(MoeGeometry {
                 num_experts: g.experts,
+                experts_per_token: g.experts_per_token,
                 expert_intermediate: g.expert_intermediate,
                 shared_expert_intermediate: g.shared_intermediate,
-                ..moe
             }),
             hyper_connections: Some(HyperConnections { streams: g.hc_streams, rank: g.hc_rank }),
             indexer: Some(IndexerGeometry {
                 heads: g.indexer_heads,
                 head_dim: g.indexer_head_dim,
                 kv_heads: g.indexer_kv_heads,
-                ..indexer
+                compress_ratio: g.indexer_compress_ratio,
+                budget: g.indexer_budget,
             }),
             ngram: Some(NgramGeometry {
                 ngram_size: g.ngram_size,
@@ -672,12 +689,84 @@ impl ModelConfig {
                 embed_dim: g.ple_embed_dim(),
                 conv_kernel: g.ple_conv_kernel,
                 layer: g.ple_layer,
-                ..ngram
+                vocab_size_base: g.ngram_vocab_base,
+                vocab_divisor: g.ngram_vocab_divisor,
+                split_parts: g.ngram_parts,
+                seed: g.ngram_seed,
+                eos_token_id: g.eos_token_id,
             }),
-            ..checkpoint
         }
     }
+
+    /// [`ModelConfig::flash_next_from`] for a load: refused, naming the
+    /// dimension as the model's config does, where this build cannot run the
+    /// model or its options were resolved for another -- the expert sizes the
+    /// kernels are built for ([`EXPERT_SIZES`]), and the trained positions
+    /// `auto` rope scaling was decided against
+    /// ([`ModelFamily::trained_positions`]). The attention and GDN layouts
+    /// are the leaf's to refuse (`program.cu`'s `geometry_refusal`).
+    pub fn flash_next_to_load(g: &ignis_artifact::flash_next::FlashNextGeometry) -> Result<Self, String> {
+        let model = ExpertSizes {
+            hidden: g.hidden,
+            experts: g.experts,
+            experts_per_token: g.experts_per_token,
+            intermediate: g.expert_intermediate,
+            shared_intermediate: g.shared_intermediate,
+        };
+        let differs = |built: &ExpertSizes| -> Vec<String> {
+            model
+                .named()
+                .into_iter()
+                .zip(built.named())
+                .filter(|((_, has), (_, runs))| has != runs)
+                .map(|((name, has), (_, runs))| format!("{name} is {has} and this build's expert kernels run {runs}"))
+                .collect()
+        };
+        // The nearest set's differences: what would have to change to run it.
+        let refused = EXPERT_SIZES.iter().map(differs).min_by_key(Vec::len).expect("a set of expert sizes");
+        if !refused.is_empty() {
+            return Err(format!("the model cannot run on this build: {}", refused.join("; ")));
+        }
+        let trained = ModelFamily::FlashNext.trained_positions();
+        if g.trained_positions != trained {
+            return Err(format!(
+                "the model's max_position_embeddings is {}, and this server decides the rope scaling for the {trained} of {}",
+                g.trained_positions,
+                ModelFamily::FlashNext.name()
+            ));
+        }
+        Ok(Self::flash_next_from(g))
+    }
 }
+
+/// The sizes of a Flash-Next model's MoE block the expert kernels are built
+/// for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExpertSizes {
+    hidden: u64,
+    experts: u64,
+    experts_per_token: u64,
+    intermediate: u64,
+    shared_intermediate: u64,
+}
+
+impl ExpertSizes {
+    /// Each size under the name the model's config gives it.
+    fn named(&self) -> [(&'static str, u64); 5] {
+        [
+            ("hidden_size", self.hidden),
+            ("num_experts", self.experts),
+            ("num_experts_per_tok", self.experts_per_token),
+            ("moe_intermediate_size", self.intermediate),
+            ("shared_expert_intermediate_size", self.shared_intermediate),
+        ]
+    }
+}
+
+/// Every set of expert sizes this build's kernels run
+/// (`kernel/include/ignis_moe.h`): one per model they are built for.
+const EXPERT_SIZES: &[ExpertSizes] =
+    &[ExpertSizes { hidden: 2560, experts: 512, experts_per_token: 10, intermediate: 640, shared_intermediate: 640 }];
 
 // ---------------------------------------------------------------------------
 // A sequence's state, section by section (ADR 0024)
@@ -816,6 +905,21 @@ impl ModelFamily {
     /// artifact of no family (a test fixture).
     pub fn of_model_id(model_id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|family| family.model_id() == model_id)
+    }
+
+    /// The positions the family's checkpoint is trained over
+    /// (`max_position_embeddings`): what `auto` rope scaling is decided
+    /// against, before the artifact is open ([`crate::RopeSetting::resolve`]).
+    /// A Flash-Next load holds its artifact's own number to it
+    /// ([`ModelConfig::flash_next_to_load`]). The image model and the diarizer
+    /// serve no context of tokens, so no table is ever built from theirs.
+    pub const fn trained_positions(self) -> u32 {
+        match self {
+            ModelFamily::Qwen38_27b
+            | ModelFamily::FlashNext
+            | ModelFamily::QwenImage21
+            | ModelFamily::Nemotron3Diarization => 262_144,
+        }
     }
 
     /// The decode lanes a load of this family runs when none is named
@@ -1028,6 +1132,7 @@ pub struct IgnisTopology {
     pub hyper: IgnisHyperTopology,
     pub indexer: IgnisIndexerTopology,
     pub ngram: IgnisNgramTopology,
+    pub trained_positions: u64,
 }
 
 /// A topology descriptor and the layer-kind array its pointer reads, owned
@@ -1106,6 +1211,7 @@ impl ModelConfig {
             hyper,
             indexer,
             ngram,
+            trained_positions: u64::from(self.trained_positions),
         };
         TopologyAbi { layer_kinds, raw }
     }
@@ -1379,7 +1485,8 @@ mod tests {
         assert_eq!(offset_of!(IgnisTopology, hyper), 192);
         assert_eq!(offset_of!(IgnisTopology, indexer), 208);
         assert_eq!(offset_of!(IgnisTopology, ngram), 248);
-        assert_eq!(size_of::<IgnisTopology>(), 288);
+        assert_eq!(offset_of!(IgnisTopology, trained_positions), 288);
+        assert_eq!(size_of::<IgnisTopology>(), 296);
     }
 
     /// The artifact crate keeps its own Flash-Next geometry (it sits below
@@ -1393,8 +1500,57 @@ mod tests {
         assert_eq!(format!("{from_artifact:?}"), format!("{stated:?}"));
     }
 
+    /// A published sibling of Flash-Next, its dimensions its own wherever the
+    /// two models' differ.
+    fn qwen4() -> ModelConfig {
+        let config = serde_json::from_str(include_str!("../../artifact/tests/fixtures/configs/qwen4_35b_a3b.json")).unwrap();
+        ModelConfig::flash_next_from(&ignis_artifact::flash_next::FlashNextGeometry::from_config(&config, 160_002_048).unwrap())
+    }
+
+    /// GitHub #797: the topology of a Flash-Next model is all its own: none
+    /// of these is Flash-Next's 10 experts per token, 20,000,000 and 128 of
+    /// its n-gram table, 160-wide rows or 262,144 trained positions.
+    #[test]
+    fn another_models_geometry_gives_its_own_topology() {
+        let cfg = qwen4();
+        let moe = cfg.moe.unwrap();
+        assert_eq!((moe.num_experts, moe.experts_per_token, moe.expert_intermediate), (256, 8, 512));
+        let ngram = cfg.ngram.unwrap();
+        assert_eq!((ngram.vocab_size_base, ngram.vocab_divisor, ngram.head_dim()), (10_000_000, 512, 128));
+        assert_eq!((ngram.row_bytes(), ngram.token_bytes()), (64 + 8, 16 * 72));
+        assert_eq!((cfg.trained_positions, cfg.indexer.unwrap().budget), (1_048_576, 2048));
+        let abi = cfg.topology_abi();
+        assert_eq!((abi.raw().moe.experts_per_token, abi.raw().trained_positions), (8, 1_048_576));
+        let flash = ModelConfig::qwen38_flash_next();
+        assert_eq!((flash.trained_positions, flash.ngram.unwrap().token_bytes()), (262_144, 1_440));
+        assert_eq!(ModelConfig::qwen38_27b().trained_positions, 262_144);
+    }
+
+    /// GitHub #797: a dimension this build cannot run stops a load by the name
+    /// the model's config gives it, with the model's value and the build's.
+    #[test]
+    fn a_model_this_build_cannot_run_is_refused_naming_the_dimension() {
+        use ignis_artifact::flash_next::FlashNextGeometry;
+        let flash = FlashNextGeometry::qwen38_flash_next();
+        assert!(ModelConfig::flash_next_to_load(&flash).is_ok());
+        let cases: [(&str, u64, u64, fn(&mut FlashNextGeometry)); 6] = [
+            ("num_experts", 256, 512, |g| g.experts = 256),
+            ("num_experts_per_tok", 8, 10, |g| g.experts_per_token = 8),
+            ("moe_intermediate_size", 512, 640, |g| g.expert_intermediate = 512),
+            ("shared_expert_intermediate_size", 512, 640, |g| g.shared_intermediate = 512),
+            ("hidden_size", 2048, 2560, |g| g.hidden = 2048),
+            ("max_position_embeddings", 1_048_576, 262_144, |g| g.trained_positions = 1_048_576),
+        ];
+        for (name, has, runs, change) in cases {
+            let mut other = flash.clone();
+            change(&mut other);
+            let refusal = ModelConfig::flash_next_to_load(&other).unwrap_err();
+            assert!(refusal.contains(&format!("{name} is {has}")) && refusal.contains(&runs.to_string()), "{refusal}");
+        }
+    }
+
     /// The artifact crate's reduced fixture geometry gives a consistent
-    /// reduced topology: its own counts, Flash-Next's blocks and constants.
+    /// reduced topology: its own counts and Flash-Next's blocks.
     #[test]
     fn the_fixture_geometry_gives_a_reduced_flash_next_topology() {
         use ignis_artifact::flash_next::FlashNextGeometry;
@@ -1407,7 +1563,7 @@ mod tests {
         assert_eq!(cfg.gdn_value_heads * cfg.gdn_head_dim, cfg.gdn_state_rows);
         assert_eq!((cfg.num_q_heads, cfg.num_kv_heads, cfg.head_dim, cfg.rotary_dim), (2, 1, 64, 16));
         assert_eq!(cfg.moe.unwrap().num_experts, 8);
-        assert_eq!(cfg.moe.unwrap().experts_per_token, 10);
+        assert_eq!(cfg.moe.unwrap().experts_per_token, 2);
         assert_eq!(cfg.hyper_connections.unwrap().rank, 32);
         assert_eq!(cfg.ngram.unwrap().heads(), 2);
         assert_eq!(cfg.ngram.unwrap().layer, 1);

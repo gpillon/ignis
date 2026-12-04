@@ -1217,18 +1217,10 @@ fn span_hidden_prefill(
     Ok(())
 }
 
-/// GitHub #302: one token's n-gram table rows on Flash-Next, as the leaf
-/// reads them: 16 heads of 90-byte INT4 rows (flash-next-layout.md 7.1), 1,440 bytes.
-pub fn flash_next_ngram_token_bytes() -> usize {
-    let ngram = crate::compute::ModelConfig::qwen38_flash_next().ngram.expect("Flash-Next has the n-gram embedding");
-    let head_dim = ngram.head_dim() as usize;
-    ngram.heads() as usize * (head_dim / 2 + head_dim / 32 * 2)
-}
-
 /// GitHub #302: one span of a Flash-Next sequence, its last position's
 /// successor drawn under `sampling` (restricted to `permitted` when it is
 /// not empty), with the span's n-gram table rows (`ngram_rows`:
-/// `[token_ids.len()][16][90]`, as `NgramTable::begin(..).finish(..)` stages
+/// `[token_ids.len()][heads][row bytes]`, as `NgramTable::begin(..).finish(..)` stages
 /// them) and, with `out_span_logits`, the BF16 logits of every position
 /// (`[token_ids.len()][vocab]`, as [`prefill_program_span_logits`]); with
 /// `out_logits`, the last position's logits as floats; `redirect` is the
@@ -1265,13 +1257,13 @@ pub fn prefill_flash_next(
 ) -> Result<SpanDraw, String> {
     // Exact lengths: the leaf reads and writes these buffers by the span's
     // own count, never by the slices' (no over-read or over-write in C).
-    let vocab = crate::compute::ModelConfig::qwen38_flash_next().vocab as usize;
-    if token_ids.is_empty() || ngram_rows.len() != token_ids.len() * flash_next_ngram_token_bytes() {
+    let vocab = model.vocab();
+    if token_ids.is_empty() || ngram_rows.len() != token_ids.len() * model.ngram_token_bytes() {
         return Err(format!(
             "prefill_flash_next: {} n-gram row bytes for {} tokens of {} bytes",
             ngram_rows.len(),
             token_ids.len(),
-            flash_next_ngram_token_bytes()
+            model.ngram_token_bytes()
         ));
     }
     if let Some(rows) = &out_span_logits {
@@ -1336,7 +1328,7 @@ pub fn prefill_flash_next(
 /// GitHub #302: one Flash-Next decode round, each lane drawn under its own
 /// sampling parameters and permitted set (`lanes`, parallel to
 /// `sequences`), with each lane's n-gram table rows for the token it
-/// consumes (`ngram_rows`: `[sequences.len()][16][90]`, its pending token's
+/// consumes (`ngram_rows`: `[sequences.len()][heads][row bytes]`, its pending token's
 /// rows). Returns each lane's emitted token and its probability within its
 /// permitted set (0 without one).
 ///
@@ -1351,7 +1343,7 @@ pub fn decode_flash_next(
     ngram_rows: &[u8],
     out_logits: Option<&mut [u16]>,
 ) -> Result<Vec<(i32, f32)>, String> {
-    let out_logits = out_logits_ptr(out_logits, sequences.len(), flash_next_vocab(), "decode_flash_next")?;
+    let out_logits = out_logits_ptr(out_logits, sequences.len(), model.vocab(), "decode_flash_next")?;
     let lanes: Vec<LaneDraw<'_>> = lanes
         .iter()
         .map(|&(sampling, permitted)| LaneDraw {
@@ -1363,12 +1355,6 @@ pub fn decode_flash_next(
         .into_iter()
         .map(|drawn| (drawn.token, drawn.probability))
         .collect())
-}
-
-/// Flash-Next's vocabulary: the columns of every row its round writes to
-/// `out_logits` (a [`Model`] carries no geometry of its own).
-fn flash_next_vocab() -> usize {
-    crate::compute::ModelConfig::qwen38_flash_next().vocab as usize
 }
 
 /// The pointer the leaf writes `rows` rows of `vocab` columns through, from
@@ -1385,7 +1371,7 @@ fn out_logits_ptr(out_logits: Option<&mut [u16]>, rows: usize, vocab: usize, wha
 /// One plain round -- one token a lane, no drafts -- over `sequences`, each
 /// lane's successor drawn as its [`LaneDraw`] says (`lanes` parallel to
 /// `sequences`): the round every other plain entry point here is a view of.
-/// `ngram_rows` is a Flash-Next load's (`[sequences.len()][16][90]`, each
+/// `ngram_rows` is a Flash-Next load's (`[sequences.len()][heads][row bytes]`, each
 /// lane's pending token's rows, [`decode_flash_next`]) and `None` on the
 /// 27B. Returns, per lane, the token it emitted, its draw's probability
 /// within its permitted set and whether its draw was redirected (GitHub
@@ -1414,12 +1400,12 @@ fn program_round(
         return Err(format!("decode_program_round: {} lanes for {} sequences", lanes.len(), sequences.len()));
     }
     if let Some(rows) = ngram_rows {
-        if rows.len() != sequences.len() * flash_next_ngram_token_bytes() {
+        if rows.len() != sequences.len() * model.ngram_token_bytes() {
             return Err(format!(
                 "decode_program_round: {} n-gram row bytes for {} lanes of {} bytes",
                 rows.len(),
                 sequences.len(),
-                flash_next_ngram_token_bytes()
+                model.ngram_token_bytes()
             ));
         }
     }
@@ -2061,7 +2047,7 @@ impl ForcedOptions {
 /// drafts its own (a test's fake drafter; empty: extent 0), with every
 /// lane's n-gram table rows for its `window + 1` columns -- the anchor, its
 /// drafts, then anything (the anchor again) up to the window --
-/// `[lanes][window + 1][16][90]`, hashed on the lane's context as if the
+/// `[lanes][window + 1][heads][row bytes]`, hashed on the lane's context as if the
 /// columns were committed in order.
 ///
 /// `out_logits` (GitHub #329 item 5), if `Some`, receives every column's BF16
@@ -2077,16 +2063,16 @@ pub fn decode_flash_next_verify(
     out_logits: Option<&mut [u16]>,
 ) -> Result<Vec<LaneVerifyRun>, String> {
     let columns = window as usize + 1;
-    if ngram_rows.len() != sequences.len() * columns * flash_next_ngram_token_bytes() {
+    if ngram_rows.len() != sequences.len() * columns * model.ngram_token_bytes() {
         return Err(format!(
             "decode_flash_next_verify: {} n-gram row bytes for {} lanes of {columns} columns of {} bytes",
             ngram_rows.len(),
             sequences.len(),
-            flash_next_ngram_token_bytes()
+            model.ngram_token_bytes()
         ));
     }
     let out_logits =
-        out_logits_ptr(out_logits, sequences.len() * columns, flash_next_vocab(), "decode_flash_next_verify")?;
+        out_logits_ptr(out_logits, sequences.len() * columns, model.vocab(), "decode_flash_next_verify")?;
     verify_round(model, pool, sequences, lanes, window, ngram_rows.as_ptr(), out_logits, ForcedOptions::NONE, None)
 }
 

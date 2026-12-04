@@ -69,6 +69,11 @@ retrieved 5/5 single needles (24.6K to 475.2K) and 1/2 three-hop chains;
 failed chain answering the other chain's number under both. Cold prefill was
 the same under both tables (~720 tok/s, 688-694 s).
 
+What the factor costs a short context, measured when ignis began applying it:
+on 2,560 real-text tokens a `yarn:4` load picked `none`'s argmax on 2,337 rows
+(91.3%), and at factor 4 the indexer selected other blocks than the linear
+table would on 538 of 549 sparse rows of a synthetic prefill.
+
 A second probe ran at 1,048,576 on the RTX PRO 6000 (release 0.7.2, hq-e8-2b
 KV, MTP 3 on, temperature 0, one question per cell, seed 1, ~1,000K prompt
 tokens): `auto` (YaRN 4) retrieved 4/5 needles and 0/2 chains, missing the
