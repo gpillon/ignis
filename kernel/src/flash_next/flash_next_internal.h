@@ -368,13 +368,6 @@ struct NgramState {
   void *conv_columns = nullptr;
 };
 
-// The checkpoint's trained position envelope (config.json `max_position_embeddings`, the YaRN
-// recipe's `original_max_position_embeddings`): the denominator of every YaRN ramp bound. The
-// topology does not carry it; it equals the 27B's kTextOriginalPositions (rope_scaling.h), but is
-// Flash-Next's own. `auto` resolves Flash-Next's factor against Rust's TRAINED_POSITION_ENVELOPE
-// (crates/core/src/rope_scaling.rs), the same number, as it does the 27B's.
-inline constexpr uint32_t kOriginalPositions = 262144;
-
 // The text table a load of `topology` rotates at under `scaling`, which ignis_model_load has
 // passed through rope_scaling_rejection (ADR 0059): the linear one without scaling -- the very
 // table before YaRN, attention factor 1 -- else HF's YaRN on the topology's rotary dims, its
@@ -382,7 +375,7 @@ inline constexpr uint32_t kOriginalPositions = 262144;
 // for attention, the indexer and the MTP head.
 inline ninfer::ops::RopeFrequencies text_rope(const ignis_topology &topology, const RopeScaling &scaling) {
   return rope_frequencies(static_cast<float>(topology.rope_theta), static_cast<int>(topology.rotary_dim),
-                          kOriginalPositions, scaling);
+                          static_cast<std::uint32_t>(topology.trained_positions), scaling);
 }
 
 // What every entry point reads the load and the lanes' state through. [S1]

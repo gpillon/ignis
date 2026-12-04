@@ -193,10 +193,14 @@ struct ignis_topology {
   struct ignis_hyper_topology hyper;
   struct ignis_indexer_topology indexer;
   struct ignis_ngram_topology ngram;
+  /* The positions the model is trained over (`max_position_embeddings`): the
+   * denominator of Flash-Next's YaRN ramp (ADR 0059). The 27B's program has
+   * its own constant and does not read it. */
+  uint64_t trained_positions;
 };
 
 #ifdef __cplusplus
-static_assert(sizeof(struct ignis_topology) == 288,
+static_assert(sizeof(struct ignis_topology) == 296,
               "ignis_topology drifted from crates/core/src/compute.rs IgnisTopology");
 static_assert(offsetof(struct ignis_topology, rms_norm_eps) == 128 &&
                   offsetof(struct ignis_topology, family) == 132 &&
@@ -206,7 +210,8 @@ static_assert(offsetof(struct ignis_topology, rms_norm_eps) == 128 &&
                   offsetof(struct ignis_topology, moe) == 160 &&
                   offsetof(struct ignis_topology, hyper) == 192 &&
                   offsetof(struct ignis_topology, indexer) == 208 &&
-                  offsetof(struct ignis_topology, ngram) == 248,
+                  offsetof(struct ignis_topology, ngram) == 248 &&
+                  offsetof(struct ignis_topology, trained_positions) == 288,
               "ignis_topology's field offsets drifted from crates/core/src/compute.rs IgnisTopology");
 #endif
 
@@ -529,8 +534,8 @@ struct ignis_model_load_options {
    * rotates at. 0 (or 1) is no scaling -- the linear table the engine has
    * always used, whose `attention_factor` of 1 keeps `ops::rope`'s exact
    * legacy FP32 angle route -- and a factor in (1, 64] builds the YaRN table
-   * over the checkpoint's 262,144-position trained envelope, which is what
-   * lets a context past that envelope mean anything. The three below are the
+   * over the checkpoint's trained positions, which is what lets a context
+   * past them mean anything. The three below are the
    * ramp's and are read only with a factor: `temperature` scales the
    * attention factor (`temperature * ln(factor) + 1`; the 27B's op takes it on
    * q, Flash-Next's kernels on q and k, ADR 0059), `beta_fast` /

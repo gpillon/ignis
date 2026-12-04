@@ -97,6 +97,7 @@ ignis_topology topology() {
   t.head_dim = 256;
   t.rotary_dim = 64;
   t.rope_theta = 1e7;
+  t.trained_positions = 262144;
   return t;
 }
 
@@ -113,7 +114,7 @@ int main() {
     const HfYarn hf = hf_yarn(f);
     check(hf.low == 14.0 && hf.high == 22.0, label + ": HF's own bounds are 14/22");
     const fn::indexer::Rope rope =
-        fn::indexer::rope_from(ignis::rope_yarn_frequencies(1e7F, 64, fn::kOriginalPositions, yarn(f)));
+        fn::indexer::rope_from(ignis::rope_yarn_frequencies(1e7F, 64, 262144, yarn(f)));
     int64_t worst = 0;
     for (int i = 0; i < 32; ++i) {
       const int64_t d = ulps(rope.inv_freq[i], static_cast<float>(hf.inv_freq[i]));
@@ -126,6 +127,13 @@ int main() {
                                     std::to_string(rope.scale));
     check(same_table(fn::indexer::rope_from(fn::text_rope(topology(), yarn(f))), rope),
           label + ": the load's builder gives this table");
+    // GitHub #797: the ramp is measured in the model's own trained positions.
+    ignis_topology wide = topology();
+    wide.trained_positions = 1048576;
+    const fn::indexer::Rope own =
+        fn::indexer::rope_from(ignis::rope_yarn_frequencies(1e7F, 64, 1048576, yarn(f)));
+    check(same_table(fn::indexer::rope_from(fn::text_rope(wide, yarn(f))), own) && !same_table(own, rope),
+          label + ": a model trained over 1,048,576 positions has its own table");
   }
 
   // The ramp bounds, read off the table: below 14 and at 14 (blend 0) the linear frequency, at

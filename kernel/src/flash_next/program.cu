@@ -755,6 +755,10 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
     fn->decode_rows = verify::decode_rows(fn->decode_lanes, fn->draft_tokens, fn->draft_row_budget);
   }
   try {
+    if (rope_scaling.is_yarn() && topology.trained_positions == 0) {
+      *error = "Qwen3.8-Flash-Next's plan: trained_positions is 0, and a YaRN table is built from the model's";
+      return nullptr;
+    }
     fn->rope = text_rope(topology, rope_scaling);
     fn->sizes = plan_sizes(*fn);
   } catch (const std::exception &e) {

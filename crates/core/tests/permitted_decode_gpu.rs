@@ -49,7 +49,7 @@ use ignis_core::model_load::{Model, load_qwen38_27b};
 use ignis_core::seq::{Seq, SeqPool, SeqPoolBudget};
 use ignis_core::step::{
     PermittedLane, SamplingParams, decode_flash_next, decode_program_batch_permitted,
-    flash_next_ngram_token_bytes, prefill_program_permitted, prefill_program_sampled,
+    prefill_program_permitted, prefill_program_sampled,
 };
 
 const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
@@ -332,7 +332,7 @@ fn a_permitted_set_is_the_only_thing_a_lane_can_commit() {
         &pool,
         &mut [&mut sequence],
         &[(SamplingParams::greedy(), &[][..])],
-        &vec![0u8; flash_next_ngram_token_bytes()],
+        &vec![0u8; model.ngram_token_bytes()],
         Some(&mut copy),
     )
     .expect_err("the 27B refuses a round's logits copy");

@@ -41,7 +41,7 @@ use std::path::{Path, PathBuf};
 
 use ignis_artifact::{CudaDevice, ModelScope, VisionResidency, Reader, bind_model_scope_27b_with, materialize};
 use ignis_core::{ExceptionWeights, KvFormat};
-use ignis_core::compute::ModelConfig;
+use ignis_core::compute::{ModelConfig, ModelFamily};
 use ignis_core::model_load::load_qwen38_27b_with_decode_lanes;
 use ignis_core::rope_scaling::RopeSetting;
 use ignis_core::{PrefillAttention, PrefillLinear};
@@ -77,7 +77,7 @@ fn main() {
     assert!(max_context >= longest, "IGNIS_MODEL_MAX_CONTEXT {max_context} is shorter than the longest window, {longest}");
     let rope_scaling = std::env::var("IGNIS_MODEL_ROPE_SCALING")
         .map_or(Ok(RopeSetting::Auto), |v| RopeSetting::parse(&v))
-        .and_then(|setting| setting.resolve(max_context))
+        .and_then(|setting| setting.resolve(max_context, ModelFamily::Qwen38_27b.trained_positions()))
         .unwrap_or_else(|e| panic!("IGNIS_MODEL_ROPE_SCALING: {e}"));
     eprintln!("context: {max_context}, rope scaling: {rope_scaling}");
 

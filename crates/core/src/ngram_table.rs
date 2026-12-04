@@ -600,7 +600,9 @@ impl NgramTable {
             .into_iter()
             .map(|row| u64::try_from(row).map_err(|_| format!("hot row {row} is negative")))
             .collect::<Result<Vec<u64>, String>>()?;
+        let stored = (buffers.head_vocab_sizes.clone(), buffers.head_offsets.clone());
         let hasher = NgramHasher::new(geometry, buffers)?;
+        check_table_config(&geometry, &stored, layout.rows, hasher.padded_table_rows())?;
         Self::open_unloaded(path, layout, hasher, &ranked, options)
     }
 
@@ -796,12 +798,45 @@ fn artifact_layout(
         return Err(format!("{table_name} is not a tensor"));
     };
     let (rows, columns) = (descriptor.shape[0], descriptor.shape[1]);
+    if columns != geometry.head_dim() {
+        return Err(format!(
+            "the model's ple_embed_dim is {}, rows of {} over {} heads, and its n-gram table's rows are {columns} wide",
+            geometry.embed_dim,
+            geometry.head_dim(),
+            geometry.heads()
+        ));
+    }
     let row_bytes = placement.bytes / rows;
     if row_bytes * rows != placement.bytes || columns == 0 {
         return Err(format!("{table_name}: {} bytes for {rows} rows", placement.bytes));
     }
     let layout = TableLayout { base_offset: placement.file_offset, row_stride: row_bytes, row_bytes, rows };
     Ok((prefix, layout))
+}
+
+/// Refuse a table the model's config does not describe (GitHub #797), naming
+/// the number that differs: the head ranges its stored buffers hold are the
+/// primes of `ngram_vocab_size_base`, and it has exactly the rows
+/// `make_ngram_vocab_size_divisible_by` pads them to.
+fn check_table_config(
+    geometry: &NgramGeometry,
+    stored: &(Vec<i64>, Vec<i64>),
+    rows: u64,
+    padded_rows: u64,
+) -> Result<(), String> {
+    if *stored != NgramHashBuffers::head_ranges(geometry) {
+        return Err(format!(
+            "the model's ngram_vocab_size_base is {}, whose primes are not the head ranges its n-gram table is stored with",
+            geometry.vocab_size_base
+        ));
+    }
+    if rows != padded_rows {
+        return Err(format!(
+            "the model's make_ngram_vocab_size_divisible_by is {}, a table of {padded_rows} rows, and its n-gram table has {rows}",
+            geometry.vocab_divisor
+        ));
+    }
+    Ok(())
 }
 
 /// Wait for a scan span's reads and copy what each returned of the table into
@@ -1374,6 +1409,28 @@ mod tests {
         assert!(err.contains("is not a I32 vector"), "{err}");
         let err = integer_vector(&reader, &format!("{prefix}.ngram_embedding.weight"), NumericFormat::I32).unwrap_err();
         assert!(err.contains("is not a I32 vector"), "{err}");
+    }
+
+    /// GitHub #797: a table that is not the one the model's config describes
+    /// is refused naming the number that differs. Each would otherwise read
+    /// wrong rows in silence: a prime base and a padding divisor that fit the
+    /// table all the same, rows of another width.
+    #[test]
+    fn a_table_the_models_config_does_not_describe_is_refused_naming_the_number() {
+        use ignis_artifact::flash_next::{self, fixture, FlashNextGeometry};
+        let artifact = fixture::build("ngram-config").unwrap();
+        let reader = Reader::open(&artifact.path).unwrap();
+        let bound = flash_next::bind(&reader, &FlashNextGeometry::fixture()).unwrap();
+        let model = crate::compute::ModelConfig::flash_next_from(&FlashNextGeometry::of(&reader).unwrap()).ngram.unwrap();
+        assert!(NgramTable::from_artifact(&artifact.path, &reader, &bound, model, options(0)).is_ok(), "its own numbers");
+        for (name, other) in [
+            ("ngram_vocab_size_base", NgramGeometry { vocab_size_base: 400, ..model }),
+            ("make_ngram_vocab_size_divisible_by", NgramGeometry { vocab_divisor: 10, ..model }),
+            ("ple_embed_dim", NgramGeometry { embed_dim: 256, ..model }),
+        ] {
+            let err = NgramTable::from_artifact(&artifact.path, &reader, &bound, other, options(0)).err();
+            assert!(err.as_ref().is_some_and(|err| err.contains(name)), "{name}: {err:?}");
+        }
     }
 
     #[test]

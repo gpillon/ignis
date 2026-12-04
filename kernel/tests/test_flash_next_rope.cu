@@ -259,6 +259,7 @@ int main() {
   ignis_topology topology{};
   topology.rotary_dim = 64;
   topology.rope_theta = 1e7;
+  topology.trained_positions = 262144;
   ignis::RopeScaling four;
   four.factor = 4.0F;
   const ix::Rope rope = ix::rope_from(fn::text_rope(topology, four));

@@ -44,11 +44,6 @@ use crate::step::{
 /// The prefetch lookahead residency ranks per lane: the next layer's top 16.
 pub const LOOKAHEAD_WIDTH: u32 = 16;
 
-/// The lookahead residency ranks per token of a prefill chunk: the next
-/// router's own top-k, since a chunk streams it unbudgeted (GitHub #306,
-/// `docs/findings/2026-10-07-flash-next-agent-turn-tail.md`).
-pub const PREFILL_LOOKAHEAD_WIDTH: u32 = crate::moe::MoeGeometry::FLASH_NEXT.top_k;
-
 /// The decode lanes a Flash-Next load serves by default (spec flash-next/04:
 /// three agents); the leaf's own default for a load option of 0. The
 /// family's own figure (GitHub #336), where the 27B's 8 sits beside it.
@@ -61,6 +56,9 @@ pub struct EngineOptions {
     pub max_context_tokens: u32,
     pub kv_format: KvFormat,
     pub decode_lanes: u32,
+    /// The experts the model's router selects per token, what a step needs of
+    /// the cache: the model's own ([`EngineOptions::for_model`]).
+    pub experts_per_token: u32,
     /// The VRAM expert cache, split into the eight K-class pools.
     pub expert_cache_bytes: u64,
     /// The pinned hot set's budget (`--vram-pinned-expert-bytes`, GitHub
@@ -101,7 +99,7 @@ pub struct EngineOptions {
     /// load's windows; `None` runs one-token rounds only.
     pub speculation: Option<FlashNextSpeculation>,
     /// The text rotary table (ADR 0059): [`RopeScaling::NONE`] is the
-    /// checkpoint's linear one, a YaRN factor rescales its trained 262,144
+    /// checkpoint's linear one, a YaRN factor rescales its trained
     /// positions -- on attention, the indexer and the MTP head alike. The
     /// plan and the load are handed this one value.
     pub rope_scaling: RopeScaling,
@@ -117,6 +115,15 @@ impl EngineOptions {
     pub fn normalized(mut self) -> Self {
         if self.decode_lanes == 0 {
             self.decode_lanes = DEFAULT_DECODE_LANES;
+        }
+        self
+    }
+
+    /// These options for the model `config` describes, which a load reads
+    /// from its container: what its steps select of the expert cache.
+    pub fn for_model(mut self, config: &ModelConfig) -> Self {
+        if let Some(moe) = config.moe {
+            self.experts_per_token = moe.experts_per_token as u32;
         }
         self
     }
@@ -147,7 +154,7 @@ impl EngineOptions {
     /// [`EngineOptions::decode_rows`]). The one minimum the cache's split,
     /// the plan's and the load's alike, and the pinned hot set keep.
     pub fn class_minimum_slots(&self) -> u32 {
-        class_minimum_slots(self.decode_rows())
+        class_minimum_slots(self.decode_rows(), self.experts_per_token)
     }
 
     /// The speculative backend the pool is built for: an MTP load's head is
@@ -211,6 +218,7 @@ impl Default for EngineOptions {
             max_context_tokens: 32 * 1024,
             kv_format: KvFormat::HqE8_2b,
             decode_lanes: DEFAULT_DECODE_LANES,
+            experts_per_token: crate::moe::MoeGeometry::FLASH_NEXT.top_k,
             expert_cache_bytes: 12 << 30,
             pinned_expert_bytes: 0,
             rebalance: None,
@@ -253,11 +261,12 @@ pub fn expert_traffic(path: &Path, catalog: &ExpertCatalog) -> Result<ExpertTraf
     ExpertTraffic::new(catalog, counts).map_err(|e| e.to_string())
 }
 
-/// The slots a K class needs for a decode step of `rows` rows: its
-/// selection and lookahead, as if all of them fell in that class. A load
-/// asks it of its widest step ([`EngineOptions::class_minimum_slots`]).
-pub fn class_minimum_slots(rows: u32) -> u32 {
-    min_slots_per_class(rows, crate::moe::MoeGeometry::FLASH_NEXT.top_k, LOOKAHEAD_WIDTH)
+/// The slots a K class needs for a decode step of `rows` rows of a model
+/// that selects `experts_per_token`: its selection and lookahead, as if all
+/// of them fell in that class. A load asks it of its widest step
+/// ([`EngineOptions::class_minimum_slots`]).
+pub fn class_minimum_slots(rows: u32, experts_per_token: u32) -> u32 {
+    min_slots_per_class(rows, experts_per_token, LOOKAHEAD_WIDTH)
 }
 
 /// The rebalancing a load of `options` runs over `catalog`, the policy
@@ -360,8 +369,11 @@ pub fn residency_desc(
         record_bytes: std::array::from_fn(|i| catalog.slot_bytes(KClass::ALL[i])),
         max_tokens: residency_max_tokens(options),
         lookahead_width: LOOKAHEAD_WIDTH,
-        prefill_lookahead_width: PREFILL_LOOKAHEAD_WIDTH,
-        top_k: crate::moe::MoeGeometry::FLASH_NEXT.top_k,
+        // The lookahead a prefill chunk ranks per token is the next router's
+        // own selection, since a chunk streams it unbudgeted (GitHub #306,
+        // docs/findings/2026-10-07-flash-next-agent-turn-tail.md).
+        prefill_lookahead_width: options.experts_per_token,
+        top_k: options.experts_per_token,
         prefetch_budget_one_row_bytes: one_row,
         prefetch_budget_per_row_bytes: per_row,
         staging_half_bytes: cache.staging_ring_bytes / 2,
@@ -582,12 +594,12 @@ impl FlashNextEngine {
         if options.lend.is_some() {
             return Err("FlashNextEngine lends nothing (EngineOptions::lend): it prefills with no hand-back".to_owned());
         }
-        let options = options.normalized();
         let path: PathBuf = dir.join(ARTIFACT_FILE_NAME);
         let reader = Reader::open(&path).map_err(|e| format!("open {}: {e:?}", path.display()))?;
-        let geometry = FlashNextGeometry::qwen38_flash_next();
+        let geometry = FlashNextGeometry::of(&reader).map_err(|e| e.to_string())?;
+        let config = ModelConfig::flash_next_to_load(&geometry)?;
+        let options = options.normalized().for_model(&config);
         let plan = flash_next::bind(&reader, &geometry).map_err(|e| format!("bind the Flash-Next artifact: {e:?}"))?;
-        let config = ModelConfig::flash_next_from(&geometry);
         // Spec flash-next/07: the head's companion, pinned to this container before any byte of it
         // is read.
         let mtp = match options.pool_backend() {
@@ -889,8 +901,7 @@ impl FlashNextEngine {
     /// verify would accept, from one prefill.
     #[cfg(feature = "residual-tap")]
     pub fn tapped_span(&mut self, tokens: &[u32]) -> Result<TappedSpan, String> {
-        let geometry = FlashNextGeometry::qwen38_flash_next();
-        let width = (geometry.hc_streams * geometry.hidden) as usize;
+        let width = self.config.residual_width() as usize;
         let vocab = self.vocab();
         let mut argmax = Vec::with_capacity(tokens.len());
         let mut margin = Vec::with_capacity(tokens.len());
@@ -1483,7 +1494,7 @@ mod tests {
         assert!(pin(&options).expect("0").is_empty(), "0 pins none");
         let asked = EngineOptions { pinned_expert_bytes: 1_000, ..options.clone() };
         let pinned = pin(&asked).expect("1,000 bytes fit");
-        assert_eq!(pinned, pin_hot_experts(&catalog, &traffic, cache.capacity(), class_minimum_slots(1), 1_000));
+        assert_eq!(pinned, pin_hot_experts(&catalog, &traffic, cache.capacity(), class_minimum_slots(1, crate::moe::MoeGeometry::FLASH_NEXT.top_k), 1_000));
         assert_eq!((pinned.experts(), pinned.bytes), (4, 1_200), "whole experts until the budget is reached");
         // Each class keeps 26 LRU slots of 40: at most 14 experts pinned, 4,200 bytes.
         let most = EngineOptions { pinned_expert_bytes: 4_200, ..options.clone() };
@@ -1552,12 +1563,12 @@ mod tests {
         let plain = EngineOptions { decode_lanes: 1, prefill_chunk_tokens: 64, expert_cache_bytes: 60_000, ..EngineOptions::default() };
         let speculative = EngineOptions { speculation: Some(mtp), ..plain.clone() };
         assert_eq!((plain.class_minimum_slots(), speculative.class_minimum_slots()), (26, 78));
-        assert_eq!(EngineOptions::default().class_minimum_slots(), class_minimum_slots(DEFAULT_DECODE_LANES), "MTP off: the lanes");
+        assert_eq!(EngineOptions::default().class_minimum_slots(), class_minimum_slots(DEFAULT_DECODE_LANES, crate::moe::MoeGeometry::FLASH_NEXT.top_k), "MTP off: the lanes");
         // GitHub #329 item 5: a row budget past 8 widens the step -- 8 lanes
         // x 4 columns at 32 rows -- and the minimum with it.
         let wide = FlashNextSpeculation::new(SpeculativeBackend::Mtp, 3, 32).expect("a 32-row budget");
         let wide = EngineOptions { decode_lanes: 8, speculation: Some(wide), ..plain.clone() };
-        assert_eq!((wide.decode_rows(), wide.class_minimum_slots()), (32, class_minimum_slots(32)));
+        assert_eq!((wide.decode_rows(), wide.class_minimum_slots()), (32, class_minimum_slots(32, crate::moe::MoeGeometry::FLASH_NEXT.top_k)));
         let split = |options: &EngineOptions| residency_pools(options, &catalog, &traffic).expect("split").cache.capacity();
         // One lane's step: 26 slots a class first, and the cold classes get
         // little more.

@@ -293,6 +293,11 @@ pub use ffi::{IgnisModelReservations, IgnisModelStats};
 /// A loaded model handle (releases via `ignis_model_free` on [`Drop`]).
 pub struct Model {
     handle: *mut ffi::IgnisModel,
+    /// The columns of every row of logits its steps write.
+    vocab: usize,
+    /// One token's n-gram table rows, as its steps read them; 0 on a model
+    /// without the n-gram embedding.
+    ngram_token_bytes: usize,
 }
 
 impl Model {
@@ -393,6 +398,17 @@ impl Model {
     /// ([`DeviceResidency::lend`](crate::residency::device::DeviceResidency::lend)).
     pub fn stream(&self) -> *mut c_void {
         unsafe { ffi::ignis_model_stream(self.handle) }
+    }
+
+    /// The vocabulary the loaded model scores, a logits row's length.
+    pub fn vocab(&self) -> usize {
+        self.vocab
+    }
+
+    /// One token's n-gram table rows as this load's steps read them, a
+    /// Flash-Next load's; 0 on the 27B, which reads none.
+    pub fn ngram_token_bytes(&self) -> usize {
+        self.ngram_token_bytes
     }
 
     /// The raw handle the step ABI (`crate::step`, GitHub #54) passes to
@@ -1095,7 +1111,7 @@ pub fn load_qwen38_27b_with_pool_slots(
         let message = unsafe { CStr::from_ptr(ffi::ignis_model_last_error()) };
         return Err(message.to_string_lossy().into_owned());
     }
-    Ok(Model { handle })
+    Ok(Model { handle, vocab: ModelConfig::qwen38_27b().vocab as usize, ngram_token_bytes: 0 })
 }
 
 /// What [`load_qwen38_27b_with_decode_lanes`] would reserve beside the
@@ -1372,7 +1388,8 @@ pub fn load_flash_next(
         Ok((view.bytes, view.base as *const c_void))
     };
     let (_names, tensors) = build_flash_next_bound_tensors(fn_plan, geometry, placement)?;
-    let topology = ModelConfig::flash_next_from(geometry).topology_abi();
+    let config = ModelConfig::flash_next_to_load(geometry)?;
+    let topology = config.topology_abi();
     let mut options = flash_next_options(decode_lanes, residency.as_raw(), speculation, rope_scaling, vision);
     // Spec flash-next/07: the MTP head's tensors beside the trunk's, and its expert slots.
     let mut tensors = tensors;
@@ -1402,7 +1419,8 @@ pub fn load_flash_next(
         let message = unsafe { CStr::from_ptr(ffi::ignis_model_last_error()) };
         return Err(message.to_string_lossy().into_owned());
     }
-    Ok(Model { handle })
+    let ngram_token_bytes = config.ngram.map_or(0, |ngram| ngram.token_bytes() as usize);
+    Ok(Model { handle, vocab: config.vocab as usize, ngram_token_bytes })
 }
 
 /// What a load of a Flash-Next artifact under `shape` would reserve beside

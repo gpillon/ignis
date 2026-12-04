@@ -602,9 +602,9 @@ pub struct Config {
     /// #227): the setting [`Self::settings`] holds, resolved for the family
     /// against [`Self::max_context`] when it is `auto` (ADR
     /// 0057). [`RopeScaling::NONE`] is the linear table the engine has always
-    /// used; a YaRN factor rescales the checkpoint's trained 262,144-position
-    /// envelope, which is what a context past it needs. Both models run it
-    /// (ADR 0059).
+    /// used; a YaRN factor rescales the positions the model is trained over
+    /// ([`ModelFamily::trained_positions`]), which is what a context past them
+    /// needs. Both models run it (ADR 0059).
     pub rope_scaling: RopeScaling,
     /// The 27B's prompt attention precision (`--model-prefill-attention`,
     /// GitHub #335): the 8-bit band by default, or the FP16-accumulate fallback. Fixed
@@ -1451,7 +1451,10 @@ fn derive(
         let fitted = FamilyFit { model: &mut model, speculation: &mut speculation, dropped: &mut dropped };
         fit_family(fitted, &resolution, family, fit, &spelled)?;
     }
-    let rope_scaling = s.model.rope_scaling.resolve(s.model.max_context).map_err(|e| {
+    // With no family yet (a start reads its artifact's identity next and
+    // resolves again for it), the default model's trained positions.
+    let trained_positions = family.unwrap_or(ModelFamily::Qwen38_27b).trained_positions();
+    let rope_scaling = s.model.rope_scaling.resolve(s.model.max_context, trained_positions).map_err(|e| {
         ConfigError(format!("`{} {}`: {e}", spelled("model", "max_context"), s.model.max_context))
     })?;
     derive_solo_width(&resolution, &spelled)?;

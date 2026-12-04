@@ -130,8 +130,14 @@ ignis_topology flash_next_topology(std::vector<int32_t> &kinds) {
   t.hyper = {4, RANK};
   t.indexer = {4, 128, 1, 4, 2048};
   t.ngram = {3, 8, H, 4, 1};
+  t.trained_positions = 262144;
   return t;
 }
+
+// The YaRN scaling a plan is asked under; none by default.
+struct RopeArg {
+  float factor = 0.0F, temperature = 0.0F, beta_fast = 0.0F, beta_slow = 0.0F;
+};
 
 // Descriptors for `named`, each with a distinct fake plane address (index+1)
 // so the test can see which weight landed where.
@@ -395,6 +401,32 @@ int main() {
     const std::string wide = plan(&lanes);
     check(wide.find("decode_lanes 9") != std::string::npos,
           "nine decode lanes are refused by name: got \"" + wide + "\"");
+    // GitHub #797: a size the MoE ops are not built for is refused naming it and the model's value,
+    // and a YaRN table is built from the model's trained positions, never from none.
+    const auto plan_of = [&](const std::function<void(ignis_topology &)> &change, const RopeArg &rope) {
+      std::vector<int32_t> other_kinds;
+      ignis_topology other = flash_next_topology(other_kinds);
+      change(other);
+      ignis_model_load_options asked{};
+      asked.size = sizeof(asked);
+      asked.rope_scaling_factor = rope.factor;
+      asked.rope_scaling_temperature = rope.temperature;
+      asked.rope_scaling_beta_fast = rope.beta_fast;
+      asked.rope_scaling_beta_slow = rope.beta_slow;
+      const int32_t rc = ignis_model_plan_reservations(tensors.data(), tensors.size(), &other, 8192, 131072,
+                                                       IGNIS_KV_FORMAT_HQ_E8_2B, &asked, &out);
+      return rc == 0 ? std::string("(planned)") : std::string(ignis_model_last_error());
+    };
+    const std::string routed = plan_of([](ignis_topology &t) { t.moe.experts_per_token = 8; }, {});
+    check(routed.find("not for 512 experts, top-8") != std::string::npos &&
+              routed.find("Flash-Next (512 experts, top-10") != std::string::npos,
+          "top-8 routing is refused by name: got \"" + routed + "\"");
+    const std::string yarn4 = plan_of([](ignis_topology &) {}, {4.0F, 0.1F, 32.0F, 1.0F});
+    check(yarn4 == "(planned)", "YaRN plans at the model's trained positions: got \"" + yarn4 + "\"");
+    const std::string untrained =
+        plan_of([](ignis_topology &t) { t.trained_positions = 0; }, {4.0F, 0.1F, 32.0F, 1.0F});
+    check(untrained.find("trained_positions is 0") != std::string::npos,
+          "YaRN without trained positions is refused by name: got \"" + untrained + "\"");
     ignis_model *model = nullptr;
     const int32_t loaded = ignis_model_load(tensors.data(), tensors.size(), &topology, 8192, 131072,
                                             IGNIS_KV_FORMAT_HQ_E8_2B, nullptr, &model);

@@ -131,7 +131,8 @@ fn real_artifact_path() -> Option<std::path::PathBuf> {
 fn real_flash_next_artifact_binds_every_object() {
     let Some(path) = real_artifact_path() else { return };
     let reader = Reader::open(&path).unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
-    let geometry = FlashNextGeometry::qwen38_flash_next();
+    let geometry = FlashNextGeometry::of(&reader).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    assert_eq!(geometry, FlashNextGeometry::qwen38_flash_next(), "its own config gives the published geometry");
     let bound = flash_next::bind(&reader, &geometry)
         .unwrap_or_else(|e| panic!("bind {}: {e}", path.display()));
     assert_eq!(bound.plan.object_count, reader.objects().len(), "every object consumed");

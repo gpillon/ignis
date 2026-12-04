@@ -169,7 +169,7 @@ pub use scheduler::{
 };
 pub use rope_scaling::{
     DEFAULT_YARN_BETA_FAST, DEFAULT_YARN_BETA_SLOW, DEFAULT_YARN_TEMPERATURE,
-    MAX_YARN_FACTOR, RopeScaling, RopeScalingError, RopeSetting, TRAINED_POSITION_ENVELOPE,
+    MAX_YARN_FACTOR, RopeScaling, RopeScalingError, RopeSetting,
 };
 pub use speculation::{BASE_SHAPE_DRAFT_TOKENS, DFLASH2_MAX_DRAFT_TOKENS, DraftRule, DrafterSampling, EXTENDED_SHAPE_MAX_LANES, MTP_MAX_DRAFT_TOKENS, PeriodTable, PeriodTableSetting, ProposalHead, ProposalHeadSetting, RoundShape, ShapeEstimate, ShapePolicy, ShapeRule, SHAPE_ESTIMATE_MAX_ROUNDS, Speculation, SpeculativeBackend, VERIFY_ONLY_MAX_DRAFT_TOKENS, WIDEST_DRAFT_TOKENS};
 pub use vision::{

@@ -219,10 +219,10 @@ one (Flash-Next with its experts streaming, as on the 5090) reserves the pool
 first and gives the **expert cache** the rest.
 
 **Trained position envelope**:
-The 262,144 rotary positions the checkpoint was trained over. Not a limit the
-engine enforces: a sequence past it is served (the attention envelope reaches
-1,048,576 keys under hq-e8-2b), it is simply rotated at angles the model never
-saw.
+The rotary positions a model was trained over, the model's own number: 262,144
+on the 27B and on Flash-Next. Not a limit the engine enforces: a sequence past
+it is served (the attention envelope reaches 1,048,576 keys under hq-e8-2b), it
+is simply rotated at angles the model never saw.
 
 **RoPE scaling**:
 The text rotary frequency table a load runs on, chosen at load and frozen for
