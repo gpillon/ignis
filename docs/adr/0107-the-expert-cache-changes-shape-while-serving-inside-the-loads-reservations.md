@@ -54,10 +54,11 @@ Traffic that changes costs the classes it leaves while the split moves back.
 - **An LRU-age rule**: it counted the misses the router lookahead prefetches anyway and moved too many slots to
   their class. A ghost hit counts a demand miss alone, by its bytes.
 - **Not lending while a prompt is in the middle of its prefill.** A long prompt's chunks alternate with other lanes'
-  decode rounds, each round lending and each chunk handing back. Not taken while lending keeps the decoding lanes'
-  inter-token latency within spec #781's bound: the default of `vram.expert_lend_after_rounds` is, of 0 and 16 rounds,
-  the one with the lower `g3` inter-token latency p99, the higher pooled decode on a tie, and this rule is taken
-  only if neither keeps the p99 within the bound.
+  decode rounds, each round lending and each chunk handing back. Not taken: lending keeps the decoding lanes'
+  inter-token latency p99 within 1% of not lending
+  ([served](../findings/2026-12-04-the-expert-cache-levers-served-on-the-rtx-5090-after-spec-781.md)).
+- **Waiting 16 rounds after a prefill before lending.** The measurements do not separate it from lending at the first
+  round, in inter-token latency or in decode speed, so `vram.expert_lend_after_rounds` defaults to 0, the first round.
 
 ## Consequences
 

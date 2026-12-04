@@ -130,9 +130,8 @@ Inferred:
 
 ## Follow-ups
 
-- [GitHub #788](https://github.com/gpillon/ignis/issues/788): the acceptance
-  run on the ported build, at 16 GB, at 32 GB and with several lanes (`g3`),
-  whose results join this finding and whose `g3` cell sets the default of
-  `vram.expert_lend_after_rounds`.
+- [The levers served on the RTX 5090 after spec #781](2026-12-04-the-expert-cache-levers-served-on-the-rtx-5090-after-spec-781.md):
+  the acceptance run on the ported build, at 16 GB, at 32 GB and with several
+  lanes (`g3`), and the default of `vram.expert_lend_after_rounds`.
 - [GitHub #526](https://github.com/gpillon/ignis/issues/526): the same levers
   measured on a 16 GB card's own link.
