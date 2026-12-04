@@ -586,6 +586,17 @@ async fn a_tool_that_needs_a_grammar_is_refused_by_name() {
     }
 }
 
+/// An answer held to a schema is refused by the model's name, and by no issue: #581 is Flash-Next's.
+#[tokio::test]
+async fn structured_output_is_refused_by_name() {
+    let body = json!({ "messages": [{ "role": "user", "content": "q" }], "response_format": { "type": "json_object" } });
+    let (status, text) = post(&server(), "/v1/chat/completions", &body).await;
+    let error = &serde_json::from_str::<Value>(&text).unwrap()["error"];
+    assert_eq!((status, &error["code"]), (400, &json!("model_unsupported")), "{text}");
+    let refusal = "response_format: structured output is not served by Qwen4-35B-A3B; send {\"type\": \"text\"} or omit it";
+    assert_eq!(error["message"], refusal, "{text}");
+}
+
 /// A forced call needs no grammar: the model is made to write its opening, whatever it would have.
 #[tokio::test]
 async fn a_forced_call_opens_with_the_calls_token() {

@@ -2411,10 +2411,12 @@ pub(crate) fn hold_answer(
     }
     let active = server.active();
     if !active.family.serves_structured_output() {
+        // #581 is Flash-Next's own.
+        let yet = if active.family == ModelFamily::FlashNext { " yet (GitHub #581)" } else { "" };
         return Err(refused(
             "model_unsupported",
             format!(
-                "{param}: structured output is not served by {} yet (GitHub #581); send {{\"type\": \"text\"}} or omit it",
+                "{param}: structured output is not served by {}{yet}; send {{\"type\": \"text\"}} or omit it",
                 active.family.name()
             ),
         ));
