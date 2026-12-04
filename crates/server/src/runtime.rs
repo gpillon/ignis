@@ -175,7 +175,7 @@ pub struct EngineShape {
     /// the family's ([`EngineShape::kv_disk_restore_floor_for`]).
     pub kv_disk_restore_floor_tokens: Option<u32>,
     /// The windows a live move keeps on the link, each way (GitHub #309);
-    /// `None` takes the family's ([`ignis_runtime::TransferPace::for_family`]).
+    /// `None` takes the load's ([`ignis_runtime::TransferPace::for_load`]).
     /// No flag names it: the named constants are the policy, and a
     /// measurement harness sets another.
     pub transfer_pace: Option<ignis_runtime::TransferPace>,
@@ -2042,6 +2042,7 @@ pub(crate) fn flash_next_load(
         );
     }
     drop(reader);
+    let experts_stream = !device_only(&options, &cat);
     let leaf = FlashNextLeaf::open(artifact_path, options)?;
     // ADR 0059: KV-disk labels its files with the table the leaf rotates at.
     let rope_scaling = leaf.options().rope_scaling;
@@ -2075,7 +2076,7 @@ pub(crate) fn flash_next_load(
         restore_floor_tokens: shape.kv_disk_restore_floor_for(family),
         pace: shape
             .transfer_pace
-            .unwrap_or_else(|| ignis_runtime::TransferPace::for_family(family)),
+            .unwrap_or_else(|| ignis_runtime::TransferPace::for_load(family, experts_stream)),
     };
     let (sched, kv_disk_bytes) = scheduler_with_kv_disk(
         SchedulerConfig {

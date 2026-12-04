@@ -908,6 +908,17 @@ impl TransferPace {
         }
     }
 
+    /// The pace of a load of `family` whose experts stream from RAM or do not
+    /// (`experts_stream`): [`Self::for_family`], but for Qwen4-35B-A3B, which
+    /// keeps them all in VRAM on a card that holds them and else streams them
+    /// over the link a move shares, as Flash-Next does.
+    pub fn for_load(family: ignis_core::compute::ModelFamily, experts_stream: bool) -> Self {
+        match family {
+            ignis_core::compute::ModelFamily::Qwen4_35bA3b if experts_stream => Self::default(),
+            _ => Self::for_family(family),
+        }
+    }
+
     /// `self` with each window at least [`Self::MIN_WINDOW_BYTES`].
     pub fn clamped(self) -> Self {
         Self {

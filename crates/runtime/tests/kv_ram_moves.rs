@@ -238,6 +238,16 @@ fn flash_next_moves_are_paced_and_the_27bs_go_in_one_window() {
     );
     assert_eq!(TransferPace::for_family(ModelFamily::Qwen38_27b), TransferPace::UNPACED);
     assert_eq!(TransferPace::for_family(ModelFamily::QwenImage21), TransferPace::UNPACED);
+    // Qwen4-35B-A3B's are paced where its experts stream over the same link; Flash-Next's are on every card.
+    for (family, streams, paced) in [
+        (ModelFamily::Qwen4_35bA3b, true, true),
+        (ModelFamily::Qwen4_35bA3b, false, false),
+        (ModelFamily::FlashNext, true, true),
+        (ModelFamily::FlashNext, false, true),
+    ] {
+        let pace = if paced { TransferPace::default() } else { TransferPace::UNPACED };
+        assert_eq!(TransferPace::for_load(family, streams), pace, "{family:?}, experts streaming: {streams}");
+    }
 
     let (compute, leaf) = rig(ByteLeaf::new());
     let compute = compute.with_transfer_pace(TransferPace::UNPACED);
