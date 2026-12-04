@@ -308,7 +308,14 @@ pub fn prepare_model(config: &crate::config::Config, artifact: &std::path::Path)
     if !artifact.exists() {
         return Err(LoadError::ArtifactMissing);
     }
-    let sidecar = crate::loader::find_sidecar(artifact).map_err(|e| LoadError::SidecarMissing(e.to_string()))?;
+    // GitHub #809: a `.ignis` model is its first file, whichever was given,
+    // and has no sidecar: its index is what it is checked against.
+    let first = ignis_artifact::ignis::first_file(artifact);
+    let artifact = first.as_path();
+    let sidecar = match ignis_artifact::ignis::is_ignis(artifact) {
+        true => None,
+        false => Some(crate::loader::find_sidecar(artifact).map_err(|e| LoadError::SidecarMissing(e.to_string()))?),
+    };
     // GitHub #456: a model whose kernels the card does not run is refused
     // before its checksum is read. An artifact whose header cannot be read
     // is checked as the 27B, and refused below for what it is.
@@ -338,10 +345,10 @@ pub fn prepare_model(config: &crate::config::Config, artifact: &std::path::Path)
     // The image model's container holds no text frontend (spec
     // image-model/01): it is verified, and its runner reads the rest.
     if named.map(ModelFamily::kind) == Some(ModelKind::Image) {
-        return prepare_image_model(config, artifact, &sidecar);
+        return prepare_image_model(config, artifact, sidecar.as_deref());
     }
     let frontend =
-        crate::loader::load_artifact(artifact, &sidecar).map_err(|e| LoadError::ArtifactInvalid(e.to_string()))?;
+        crate::loader::load_artifact(artifact, sidecar.as_deref()).map_err(|e| LoadError::ArtifactInvalid(e.to_string()))?;
     tracing::info!(
         name: "ignis.artifact.verified",
         artifact = %artifact.display(),
@@ -450,13 +457,13 @@ fn fitted(config: &crate::config::Config, family: ModelFamily) -> Result<crate::
 }
 
 /// [`prepare_model`] for the image model (spec image-model/05): the checksum
-/// against `sidecar` must report clean, and the start options must fit the
-/// image family — a speculative backend or the vision tower named for it is
+/// against `sidecar` (none for a `.ignis`) must report clean, and the start
+/// options must fit the image family — a speculative backend or the vision tower named for it is
 /// refused at start, dropped on a switch, as for any family.
 fn prepare_image_model(
     config: &crate::config::Config,
     artifact: &std::path::Path,
-    sidecar: &std::path::Path,
+    sidecar: Option<&std::path::Path>,
 ) -> Result<PreparedModel, LoadError> {
     crate::loader::verify_artifact(artifact, sidecar).map_err(|e| LoadError::ArtifactInvalid(e.to_string()))?;
     tracing::info!(
@@ -1208,6 +1215,40 @@ mod tests {
         assert_eq!((prepared.family, prepared.model.as_str()), (ModelFamily::Qwen4_35bA3b, "qwen4-35b-a3b"));
         let refusal = prepare(&["--model-id", "qwen3.8-flash-next"]).err().expect("another model's id").to_string();
         assert!(refusal.contains("Qwen4-35B-A3B") && refusal.contains("qwen3.8-flash-next"), "{refusal}");
+    }
+
+    /// GitHub #809: kept as `.ignis`, the model is prepared from its own files
+    /// alone, whichever of them the start is given, with no sidecar to check it
+    /// against; a missing one is refused by its name.
+    #[test]
+    fn an_ignis_model_is_prepared_from_any_of_its_files_with_no_sidecar() {
+        use ignis_artifact::ignis::pack::{repack, Layout, Repack};
+        let artifact = qwen4_artifact("ignis");
+        let dir = artifact.0.parent().unwrap().join("ignis");
+        std::fs::create_dir(&dir).unwrap();
+        let options = Repack { main: artifact.0.clone(), companions: Vec::new(), smallest_card_gb: 32, version: 1, date: "2026-12-04".into() };
+        let first = repack(&options, &dir.join("qwen4.ignis"), Layout::Parts, &mut |_| {}).expect("it repacks");
+        let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().path()).collect();
+        files.sort();
+        assert!(files.len() > 1 && files.iter().all(|file| file.extension().is_some_and(|e| e == "ignis")), "{files:?}");
+        let args: Vec<String> = ["--profile", "none"].map(String::from).to_vec();
+        let crate::config::ConfigOutcome::Config(config) = crate::config::resolve(&args, |_| None).expect("the options resolve") else {
+            panic!("a config")
+        };
+        for file in &files {
+            let prepared = prepare_model(&config, file).unwrap_or_else(|refused| panic!("{}: {refused}", file.display()));
+            assert_eq!((prepared.family, prepared.artifact), (ModelFamily::Qwen4_35bA3b, first.clone()), "{}", file.display());
+        }
+        let other = files.iter().find(|file| **file != first).unwrap();
+        for (gone, given) in [(other, &first), (&first, other)] {
+            let away = gone.with_extension("away");
+            std::fs::rename(gone, &away).unwrap();
+            let refused = prepare_model(&config, given).err().expect("a file is missing");
+            assert!(matches!(refused, LoadError::ArtifactInvalid(_)), "{refused}");
+            let name = gone.file_name().unwrap().to_str().unwrap();
+            assert!(refused.to_string().contains(&format!("{name} (piece")) && refused.to_string().contains("is missing"), "{refused}");
+            std::fs::rename(&away, gone).unwrap();
+        }
     }
 
     /// The reduced Qwen4-35B-A3B the converter wrote (GitHub #800), packed in

@@ -477,7 +477,7 @@ pub fn directory_json(identity: &ArtifactIdentity, objects: &[Object]) -> String
     directory_value(identity, objects).to_string()
 }
 
-fn object_value(object: &Object) -> Value {
+pub(crate) fn object_value(object: &Object) -> Value {
     match object {
         Object::Tensor(t) => json!({
             "name": t.name,

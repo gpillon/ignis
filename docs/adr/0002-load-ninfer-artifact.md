@@ -7,6 +7,7 @@ status: accepted
 The model's weights and its frontend and tokenizer objects live in NInfer's native `.ninfer` container, a format
 defined by its reader's code, with no external spec. The engine loads `.ninfer` files directly: the reference's
 artifact reader is ported to Rust as the engine's model-loading layer, and the artifact stays the source of truth.
+ignis's own container, `.ignis`, is read by the same layer (ADR 0109); what follows is about `.ninfer`.
 
 ## Considered Options
 

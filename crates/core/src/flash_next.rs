@@ -254,10 +254,17 @@ pub fn sidecar_traffic(artifact: &Path) -> Option<Vec<u64>> {
 
 /// The calibration traffic the expert cache is split by: the artifact's
 /// sidecar's over `catalog`, or uniform when it has none (or one for other
-/// experts).
+/// experts). A `.ignis` model's is in its file
+/// ([`crate::residency::load::recorded_traffic`]).
 pub fn expert_traffic(path: &Path, catalog: &ExpertCatalog) -> Result<ExpertTraffic, String> {
     let entries = usize::from(catalog.layers()) * usize::from(catalog.experts());
-    let counts = sidecar_traffic(path).filter(|counts| counts.len() == entries).unwrap_or_else(|| vec![1; entries]);
+    let recorded = if ignis_artifact::ignis::is_ignis(path) {
+        let main = Reader::open(path).map_err(|e| e.to_string())?;
+        crate::residency::load::recorded_traffic(&main, catalog)?
+    } else {
+        sidecar_traffic(path).filter(|counts| counts.len() == entries)
+    };
+    let counts = recorded.unwrap_or_else(|| vec![1; entries]);
     ExpertTraffic::new(catalog, counts).map_err(|e| e.to_string())
 }
 

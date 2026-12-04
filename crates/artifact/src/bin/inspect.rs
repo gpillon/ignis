@@ -61,6 +61,13 @@ fn main() {
         reader.file_bytes(),
         reader.payload_offset()
     );
+    // A `.ignis` model's parts; the objects below are of those that are its own.
+    if let Some(model) = reader.model() {
+        println!("smallest card: {} GB", model.smallest_card_gb());
+        for part in model.parts() {
+            println!("part {}: version {} of {}, {} bytes", part.name, part.version, part.date, part.bytes);
+        }
+    }
     println!(
         "objects: {} ({} tensors, {} resources)",
         objects.len(),

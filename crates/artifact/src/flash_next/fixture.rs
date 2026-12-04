@@ -392,6 +392,33 @@ impl FixtureArtifact {
     }
 }
 
+impl FixtureArtifact {
+    /// The model as a `.ignis` (GitHub #809), `name` in a folder of its own:
+    /// its MTP head and its vision encoder are parts of it. Returns its first
+    /// file.
+    pub fn as_ignis(&self, name: &str, layout: crate::ignis::pack::Layout) -> Result<PathBuf> {
+        let mtp = self.tree.mtp_artifact_path();
+        if !mtp.exists() {
+            self.tree.write_mtp(&self.path)?;
+            pack(&self.tree.mtp_pack_options(self.path.clone()), &mut |_| {})?;
+        }
+        let vision = self.path.with_file_name(crate::packer::VISION_ARTIFACT_FILE_NAME);
+        if !vision.exists() {
+            self.with_vision_companion()?;
+        }
+        let folder = self.path.with_file_name(format!("ignis-{name}"));
+        std::fs::create_dir_all(&folder).map_err(io(&folder))?;
+        let options = crate::ignis::pack::Repack {
+            main: self.path.clone(),
+            companions: vec![("mtp".into(), mtp), ("vision".into(), vision)],
+            smallest_card_gb: 32,
+            version: 1,
+            date: "2026-12-04".into(),
+        };
+        crate::ignis::pack::repack(&options, &folder.join(format!("{name}.ignis")), layout, &mut |_| {})
+    }
+}
+
 /// Pack an already written work tree.
 pub fn build_from(tree: WorkTree) -> Result<FixtureArtifact> {
     match pack(&tree.pack_options(), &mut |_| {})? {

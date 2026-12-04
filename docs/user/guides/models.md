@@ -7,7 +7,9 @@ sidebar:
 
 The engine loads a `.ninfer` artifact: weights, tokenizer and chat template in
 one container, verified against its provenance sidecar (`.graft.json` or
-`.conversion.json`) at load. A mismatch refuses the start.
+`.conversion.json`) at load. A mismatch refuses the start. From 0.11.3 it also
+loads a [`.ignis` model](../concepts/models-and-artifacts.md#a-ignis-model), which
+needs no sidecar.
 
 ## The catalog
 

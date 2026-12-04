@@ -353,6 +353,32 @@ fn the_work_tree_packs_to_the_inventory_under_the_given_weights_id() {
     assert_eq!(sidecar["source"]["revision"], "0123456789abcdef0123456789abcdef01234567");
 }
 
+/// GitHub #809: kept as `.ignis`, in one file, a file for each part or pieces,
+/// the 27B has the objects of its `.ninfer`, in their order, and binds as it
+/// does, from whichever file it is given.
+#[test]
+fn the_27b_kept_as_ignis_has_the_objects_of_its_ninfer() {
+    use ignis_artifact::ignis::pack::{repack, Layout, Repack};
+    let scratch = Scratch::new("ignis");
+    let artifact = scratch.0.join(ARTIFACT);
+    let ninfer = pack_tree(&work_tree(&scratch.0), &artifact, WEIGHTS_ID);
+    for (name, layout) in [("one", Layout::One), ("parts", Layout::Parts), ("pieces", Layout::Pieces { bytes: 4 << 20 })] {
+        let dir = scratch.0.join(name);
+        std::fs::create_dir(&dir).unwrap();
+        let options = Repack { main: artifact.clone(), companions: Vec::new(), smallest_card_gb: 32, version: 1, date: "2026-12-04".into() };
+        repack(&options, &dir.join("27b.ignis"), layout, &mut |_| {}).unwrap();
+        for file in std::fs::read_dir(&dir).unwrap() {
+            let reader = Reader::open(&file.unwrap().path()).unwrap();
+            assert_eq!(reader.identity(), ninfer.identity());
+            assert_eq!(directory(&reader), directory(&ninfer), "{name}");
+            for object in ninfer.objects() {
+                assert!(reader.payload(object.name()).unwrap().data == ninfer.payload(object.name()).unwrap().data, "{name}: {}", object.name());
+            }
+            assert_eq!(bind_all(&reader), 1325);
+        }
+    }
+}
+
 #[test]
 fn the_loaders_checksum_verification_accepts_the_sidecar_and_refuses_a_divisor_that_differs() {
     let scratch = Scratch::new("verify");

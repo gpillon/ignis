@@ -1,4 +1,5 @@
-//! ignis-artifact: NInfer `.ninfer` v2 container reader.
+//! ignis-artifact: NInfer `.ninfer` v2 container reader, and the reader of
+//! ignis's own container, `.ignis` ([`ignis`]): one [`Reader`] opens both.
 //!
 //! Rust port of the reference stack's `src/artifact/` reader + storage-layout
 //! modules (ADR 0002): 16-byte binary prefix, closed JSON object directory,
@@ -14,10 +15,9 @@
 //! tree (v2 framing), mirrored by this module.
 
 use std::collections::HashMap;
-use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 
-use memmap2::Mmap;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -38,6 +38,8 @@ pub mod packer;
 pub mod qwen4_chat;
 pub mod qwen_image;
 pub mod f64_reference;
+mod files;
+pub mod ignis;
 pub mod vision;
 pub mod writer;
 
@@ -61,6 +63,7 @@ pub use checksum::{
 };
 pub use device::{measure_context, ContextReading, CpuDevice, Device, DeviceBuffer, HostMappedBuffer, MeasureClock};
 pub use direct::{AlignedBuffer, DirectReader, DirectWriter, volume_free_bytes};
+pub use files::{ArtifactFile, ArtifactReader};
 #[cfg(feature = "cuda")]
 pub use device::{built_cuda_architectures, CudaDevice};
 #[cfg(feature = "cuda")]
@@ -721,6 +724,14 @@ impl Object {
         }
     }
 
+    /// Put it `by` bytes further on.
+    fn move_by(&mut self, by: u64) {
+        match self {
+            Object::Tensor(d) => d.offset += by,
+            Object::Resource(d) => d.offset += by,
+        }
+    }
+
     /// File alignment for this object's payload (256 B tensors, 1 B resources).
     pub fn alignment(&self) -> u64 {
         match self {
@@ -770,10 +781,14 @@ fn require_unsigned(value: &Value, label: &str, positive: bool) -> Result<u64> {
     }
 }
 
-fn parse_tensor(value: &Value) -> Result<Object> {
+/// How a container holds an entry to its members: a `.ninfer` is closed
+/// ([`require_members`]), a `.ignis` lets an entry carry more.
+type MembersCheck = fn(&Value, &[&str], &str) -> Result<()>;
+
+fn parse_tensor(value: &Value, members: MembersCheck) -> Result<Object> {
     const MEMBERS: [&str; 7] =
         ["name", "kind", "shape", "format", "layout", "offset", "bytes"];
-    require_members(value, &MEMBERS, "tensor entry")?;
+    members(value, &MEMBERS, "tensor entry")?;
 
     let name = require_string(value.get("name").unwrap(), "tensor name")?;
     let format = NumericFormat::parse(require_string(
@@ -813,10 +828,10 @@ fn parse_tensor(value: &Value) -> Result<Object> {
     }))
 }
 
-fn parse_resource(value: &Value) -> Result<Object> {
+fn parse_resource(value: &Value, members: MembersCheck) -> Result<Object> {
     const MEMBERS: [&str; 5] =
         ["name", "kind", "encoding", "offset", "bytes"];
-    require_members(value, &MEMBERS, "resource entry")?;
+    members(value, &MEMBERS, "resource entry")?;
 
     let name = require_string(value.get("name").unwrap(), "resource name")?;
     let encoding = ResourceEncoding::parse(require_string(
@@ -835,6 +850,10 @@ fn parse_resource(value: &Value) -> Result<Object> {
 }
 
 fn parse_object(value: &Value) -> Result<Object> {
+    parse_entry(value, require_members)
+}
+
+fn parse_entry(value: &Value, members: MembersCheck) -> Result<Object> {
     let obj = value
         .as_object()
         .ok_or_else(|| fail("each object entry must be a JSON object"))?;
@@ -845,10 +864,29 @@ fn parse_object(value: &Value) -> Result<Object> {
         .as_str()
         .ok_or_else(|| fail("object kind must be 'tensor' or 'resource'"))?;
     match kind {
-        "tensor" => parse_tensor(value),
-        "resource" => parse_resource(value),
+        "tensor" => parse_tensor(value, members),
+        "resource" => parse_resource(value, members),
         _ => Err(fail("object kind must be 'tensor' or 'resource'")),
     }
+}
+
+/// Check `object`'s place among the `payload_bytes` bytes of objects of its
+/// file, whose objects before it end at `cursor`. Returns where it ends.
+fn check_place(object: &Object, cursor: u64, payload_bytes: u64) -> Result<u64> {
+    let (name, offset, alignment) = (object.name(), object.offset(), object.alignment());
+    if offset < cursor {
+        return Err(fail(format!("object {name} overlaps or is out of order")));
+    }
+    if offset % alignment != 0 {
+        return Err(fail(format!(
+            "object {name} is not {alignment}-byte aligned"
+        )));
+    }
+    let end = checked_add(offset, object.bytes(), "object payload range")?;
+    if end > payload_bytes {
+        return Err(fail(format!("object {name} extends beyond the file")));
+    }
+    Ok(end)
 }
 
 // ---------------------------------------------------------------------------
@@ -1030,22 +1068,21 @@ mod direct_io {
 // Reader
 // ---------------------------------------------------------------------------
 
-/// A memory-mapped `.ninfer` v2 artifact with its validated object directory.
+/// A memory-mapped artifact with its validated object directory: a `.ninfer`
+/// v2 container, or the parts of a `.ignis` model that are its own.
 ///
 /// Construct with [`Reader::open`]; the mapping and the direct-I/O handle are
 /// owned and released on drop.
 pub struct Reader {
-    /// Kept alive for the reader's lifetime so the mapping's backing handle
-    /// stays valid; the mapping itself is owned by `mmap`.
-    #[allow(dead_code)]
-    file: File,
-    mmap: Mmap,
-    direct: direct_io::DirectFile,
+    files: Arc<files::MappedFiles>,
     identity: ArtifactIdentity,
     objects: Vec<Object>,
     index: HashMap<String, usize>,
     payload_start: u64,
-    file_bytes: u64,
+    /// The `.ignis` model the objects are parts of; `None` for a `.ninfer`.
+    model: Option<Arc<ignis::Model>>,
+    /// What [`Reader::content_hash`] answers for a `.ignis` model's parts.
+    recorded_hash: Option<[u8; 32]>,
 }
 
 /// A validated payload span, resolved to an absolute file offset and a
@@ -1063,22 +1100,24 @@ impl std::fmt::Debug for Reader {
             .field("identity", &self.identity)
             .field("object_count", &self.objects.len())
             .field("payload_start", &self.payload_start)
-            .field("file_bytes", &self.file_bytes)
+            .field("file_bytes", &self.file_bytes())
             .finish()
     }
 }
 
 impl Reader {
-    /// Open, map, and validate a `.ninfer` v2 artifact.
+    /// Open, map, and validate a container: a `.ninfer` v2 artifact, or any
+    /// file of a `.ignis` model, told apart by their magic
+    /// ([`ignis::open`]).
     ///
     /// Rejects v1 artifacts (with a migration hint), invalid framing, schema
     /// violations, and any geometry/ordering/alignment/bounds inconsistency.
     pub fn open(path: &Path) -> Result<Reader> {
-        let file = File::open(path)
-            .map_err(|e| fail(format!("open {}: {e}", path.display())))?;
-        let file_bytes = file
-            .metadata()
-            .map_err(|e| fail(format!("stat {}: {e}", path.display())))?
+        if ignis::is_ignis(path) {
+            return ignis::open(path);
+        }
+        let file_bytes = std::fs::metadata(path)
+            .map_err(|e| fail(format!("open {}: {e}", path.display())))?
             .len();
 
         if file_bytes < PREFIX_BYTES {
@@ -1086,8 +1125,8 @@ impl Reader {
         }
 
         // --- memory-map the whole file (payload spans come from the map) ---
-        let mmap = unsafe { Mmap::map(&file) }
-            .map_err(|e| fail(format!("mmap {}: {e}", path.display())))?;
+        let files = files::MappedFiles::open(files::Place::in_order([(path.to_path_buf(), file_bytes)])?)?;
+        let mmap = files.first();
 
         // --- prefix: magic + little-endian json_bytes (read from the map) ---
         let prefix = &mmap[..PREFIX_BYTES as usize];
@@ -1141,44 +1180,40 @@ impl Reader {
 
         for raw_object in raw_objects {
             let object = parse_object(raw_object)?;
+            cursor = check_place(&object, cursor, payload_bytes)?;
             let name = object.name().to_owned();
-            let offset = object.offset();
-            let bytes = object.bytes();
-            let alignment = object.alignment();
-
-            if offset < cursor {
-                return Err(fail(format!("object {name} overlaps or is out of order")));
-            }
-            if offset % alignment != 0 {
-                return Err(fail(format!(
-                    "object {name} is not {alignment}-byte aligned"
-                )));
-            }
-            let end = checked_add(offset, bytes, "object payload range")?;
-            if end > payload_bytes {
-                return Err(fail(format!("object {name} extends beyond the file")));
-            }
             if index.insert(name.clone(), objects.len()).is_some() {
                 return Err(fail(format!("duplicate object name: {name}")));
             }
             objects.push(object);
-            cursor = end;
         }
 
-        // --- direct-I/O handle (bypasses the page cache for tensor reads) --
-        let direct =
-            direct_io::DirectFile::open(path).map_err(|e| fail(format!("open direct handle for {}: {e}", path.display())))?;
-
         Ok(Reader {
-            file,
-            mmap,
-            direct,
+            files: Arc::new(files),
             identity,
             objects,
             index,
             payload_start,
-            file_bytes,
+            model: None,
+            recorded_hash: None,
         })
+    }
+
+    /// A `.ignis` model's part that is loaded on its own (its MTP head, its
+    /// vision encoder), by its name in the model's index: a reader of that
+    /// part's objects, named by the part's own identity. A `.ninfer` has
+    /// none: its companions are containers of their own.
+    pub fn part(&self, name: &str) -> Result<Reader> {
+        match &self.model {
+            Some(model) => model.part(name, &self.files),
+            None => Err(fail(format!("a .ninfer holds no {name} part"))),
+        }
+    }
+
+    /// The `.ignis` model this reader's objects are parts of, or `None` for a
+    /// `.ninfer`.
+    pub fn model(&self) -> Option<&ignis::Model> {
+        self.model.as_deref()
     }
 
     /// The exact hierarchical (model_id, weights_id) identity.
@@ -1208,7 +1243,13 @@ impl Reader {
     /// Stable across processes, machines and reboots — it reads nothing but
     /// the directory — which is what makes it usable by a tier meant to
     /// outlive a server restart.
+    ///
+    /// A `.ignis` answers with a hash of the weights themselves, which its
+    /// index records ([`ignis::Model::hash`]).
     pub fn content_hash(&self) -> [u8; 32] {
+        if let Some(recorded) = self.recorded_hash {
+            return recorded;
+        }
         let mut hasher = Sha256::new();
         // Domain tag: bump it and every old blob becomes a miss, never a
         // wrong hit.
@@ -1217,7 +1258,7 @@ impl Reader {
         hasher.update([0]);
         hasher.update(self.identity.weights_id.as_bytes());
         hasher.update([0]);
-        hasher.update(self.file_bytes.to_le_bytes());
+        hasher.update(self.file_bytes().to_le_bytes());
         hasher.update(self.payload_start.to_le_bytes());
         hasher.update((self.objects.len() as u64).to_le_bytes());
         for object in &self.objects {
@@ -1266,9 +1307,9 @@ impl Reader {
         self.index.get(name).copied()
     }
 
-    /// Total file size in bytes.
+    /// Total file size in bytes, of every file of the artifact together.
     pub fn file_bytes(&self) -> u64 {
-        self.file_bytes
+        self.files.bytes()
     }
 
     /// File offset where the payload section starts (4096-aligned).
@@ -1276,29 +1317,19 @@ impl Reader {
         self.payload_start
     }
 
-    /// The whole file as a byte view (mapping-backed; pages fault on access).
+    /// The whole file as a byte view (mapping-backed; pages fault on access):
+    /// the first file, for a `.ignis` model in several.
     pub fn mapped_bytes(&self) -> &[u8] {
-        &self.mmap[..]
+        self.files.first()
     }
 
     /// Validate + resolve an object's payload span in the mapping.
     pub fn payload_at(&self, object: &Object) -> Result<PayloadSpan<'_>> {
         let absolute =
             checked_add(self.payload_start, object.offset(), "absolute payload offset")?;
-        let end = checked_add(absolute, object.bytes(), "absolute payload range")?;
-        if end > self.file_bytes {
-            return Err(fail("object payload extends beyond the file"));
-        }
-        // Safety: the mapping outlives the returned span (both borrow from
-        // self); the [absolute, end) range was bounds-checked against the
-        // file (mapping) size.
-        let base = self.mapped_bytes().as_ptr();
-        let data = unsafe {
-            std::slice::from_raw_parts(base.add(absolute as usize), object.bytes() as usize)
-        };
         Ok(PayloadSpan {
             absolute_offset: absolute,
-            data,
+            data: self.files.slice(absolute, object.bytes())?,
         })
     }
 
@@ -1325,8 +1356,8 @@ impl Reader {
         {
             return Err(fail("direct artifact read is not 4096-byte aligned"));
         }
-        self.direct
-            .read(absolute_offset, destination)
+        self.files
+            .read_direct(absolute_offset, destination)
             .map_err(|e| fail(format!("direct artifact read: {e}")))
     }
 }

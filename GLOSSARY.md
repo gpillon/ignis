@@ -463,7 +463,8 @@ claimed sequence carries it and drafts in its first round.
 A small `.ninfer` beside the main one that holds one optional part of the
 model, with its own identity, bound only when that part is on: Flash-Next's
 MTP head (flash-next-layout.md §13), bound with MTP, and its **vision
-encoder**, bound with **vision** (#555).
+encoder**, bound with **vision** (#555). A `.ignis` model has a **part** in
+its place.
 
 **Pair pin**:
 The companion's record of the one main container it belongs to (`model_id`,
@@ -610,10 +611,17 @@ _Avoid_: slide, screenshot, attachment (each is one case of it)
 ### Weights & artifact
 
 **Artifact**:
-The `.ninfer` container a model is served from: its weights in the artifact's
-**body format**, its endpoints (token embedding, output head), an optional
+The container a model is served from, a `.ninfer` or a `.ignis`: its weights in
+the artifact's **body format**, its endpoints (token embedding, output head), an optional
 grafted DFlash2 module, and frontend objects (tokenizer / chat template).
 Several artifacts share one **model family**.
+
+**Part**:
+One section of a `.ignis` model, listed by its index with its version, its date
+and its hash: the text model, the n-gram table, the MTP head, the vision
+encoder. Either the model's own, always loaded with it, or loaded only when it
+is asked for (ADR 0109).
+_Avoid_: piece (one of the files a model is cut into, whatever it holds)
 
 **Body format**:
 The weight format of an artifact's transformer layers: **NVFP4**, or

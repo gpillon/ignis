@@ -106,3 +106,4 @@ edit it by hand.
 | [0106](0106-the-27bs-dflash2-verify-round-may-carry-lanes-of-both-shapes-and-a-mixed-round-is-held-to-its-base-rounds-numerical-class.md) | The 27B's DFlash2 verify round may carry lanes of both shapes, and a mixed round is held to its base round's numerical class | accepted |
 | [0107](0107-the-expert-cache-changes-shape-while-serving-inside-the-loads-reservations.md) | The expert cache changes shape while serving, inside the load's reservations | accepted |
 | [0108](0108-qwen4-35b-a3bs-experts-are-trellis-coded-at-3-bits-one-artifact-for-every-card.md) | Qwen4-35B-A3B's experts are trellis-coded at 3 bits, one artifact for every card | accepted |
+| [0109](0109-a-model-ships-as-one-ignis-file-that-says-what-it-is.md) | A model ships as one `.ignis` file that says what it is | accepted |

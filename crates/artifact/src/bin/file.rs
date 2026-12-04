@@ -1,0 +1,142 @@
+//! ignis-artifact-file: the files of a `.ignis` model (GitHub #809,
+//! `docs/formats/ignis-file.md`; the mechanics are `ignis_artifact::ignis::pack`).
+//!
+//! Usage:
+//!   ignis-artifact-file repack --main <main.ninfer> [--part <name>=<companion.ninfer>]...
+//!                              --smallest-card <GB> --date <YYYY-MM-DD> [--version N]
+//!                              --out <model.ignis> [--parts | --piece-mib N]
+//!   ignis-artifact-file join <file.ignis> --out <model.ignis>
+//!   ignis-artifact-file split <file.ignis> --out <model.ignis> --parts | --piece-mib N
+//!   ignis-artifact-file check <file.ignis>
+//!   ignis-artifact-file set <file.ignis> <key> <JSON value | --remove>
+//!
+//! `repack` turns a `.ninfer` model into a `.ignis`, its companions (the MTP
+//! head `mtp`, the vision encoder `vision`) parts of it, every object byte for
+//! byte as it is: no weight is converted again. `join` writes a model's files
+//! as one and `split` as several: `--parts` puts each part in a file of its
+//! own, `--piece-mib` cuts pieces of at most that size. ignis loads a model
+//! from any of these, so neither is ever needed to load one. `check` reads
+//! every byte against the hashes the index holds; a start reads the index and
+//! the files' sizes alone. `set` changes the metadata in place, as the memory
+//! of the smallest card the model is for: `set model.ignis smallest_card_gb 16`.
+//!
+//! `<file.ignis>` is any file of the model. Exit status: 0 when done, 1 on an
+//! error or damaged bytes, 2 on a wrong command line.
+
+use std::path::{Path, PathBuf};
+
+use ignis_artifact::ignis::pack::{repack, rewrite, set_metadata, verify, Layout, Repack};
+use ignis_artifact::ArtifactError;
+
+const USAGE: &str = "usage: ignis-artifact-file repack --main <main.ninfer> [--part <name>=<companion.ninfer>]... \
+                     --smallest-card <GB> --date <YYYY-MM-DD> [--version N] --out <model.ignis> [--parts | --piece-mib N]\n\
+                     \x20      ignis-artifact-file join <file.ignis> --out <model.ignis>\n\
+                     \x20      ignis-artifact-file split <file.ignis> --out <model.ignis> --parts | --piece-mib N\n\
+                     \x20      ignis-artifact-file check <file.ignis>\n\
+                     \x20      ignis-artifact-file set <file.ignis> <key> <JSON value | --remove>";
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let command = args.next().unwrap_or_else(|| usage_error("a command is missing"));
+    let done = match command.as_str() {
+        "repack" => repack_files(args),
+        "join" | "split" => {
+            let file = given(args.next(), "<file.ignis>");
+            let options = Output::read(&mut args, &mut |flag, _| usage_error(&format!("unknown argument: {flag}")));
+            match (command.as_str(), options.layout) {
+                ("split", Layout::One) => usage_error("split takes --parts or --piece-mib"),
+                ("join", Layout::Parts | Layout::Pieces { .. }) => usage_error("join writes one file"),
+                _ => written(rewrite(Path::new(&file), &options.out, options.layout, &mut |line| eprintln!("{line}"))),
+            }
+        }
+        "check" => {
+            let file = given(args.next(), "<file.ignis>");
+            verify(Path::new(&file), &mut |line| println!("{line}")).and_then(|damaged| match damaged[..] {
+                [] => Ok(()),
+                _ => Err(ArtifactError::new(format!("damaged parts: {}", damaged.join(", ")))),
+            })
+        }
+        "set" => {
+            let file = given(args.next(), "<file.ignis>");
+            let key = given(args.next(), "<key>");
+            let value = given(args.next(), "a JSON value or --remove");
+            let value = match value.as_str() {
+                "--remove" => None,
+                // what is no JSON is a word, so that a name needs no quotes
+                word => Some(serde_json::from_str(word).unwrap_or_else(|_| word.into())),
+            };
+            set_metadata(Path::new(&file), &key, value)
+        }
+        other => usage_error(&format!("unknown command: {other}")),
+    };
+    if let Err(error) = done {
+        eprintln!("error: {error}");
+        std::process::exit(1);
+    }
+}
+
+/// Where a command writes a model, and in which files.
+struct Output {
+    out: PathBuf,
+    layout: Layout,
+}
+
+impl Output {
+    /// Read the rest of `args`; a flag that is not the output's goes to
+    /// `other`, with the arguments after it.
+    fn read(args: &mut impl Iterator<Item = String>, other: &mut dyn FnMut(&str, &mut dyn Iterator<Item = String>)) -> Self {
+        let (mut out, mut layout) = (None, Layout::One);
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--out" => out = Some(PathBuf::from(given(args.next(), "--out's file"))),
+                "--parts" => layout = Layout::Parts,
+                "--piece-mib" => layout = Layout::Pieces { bytes: positive(args.next(), "--piece-mib") << 20 },
+                flag => other(flag, args),
+            }
+        }
+        Self { out: out.unwrap_or_else(|| usage_error("--out is required")), layout }
+    }
+}
+
+fn repack_files(mut args: impl Iterator<Item = String>) -> Result<(), ArtifactError> {
+    let (mut main, mut companions, mut smallest_card_gb, mut date, mut version) = (None, Vec::new(), None, None, 1);
+    let output = Output::read(&mut args, &mut |flag, args| match flag {
+        "--main" => main = args.next().map(PathBuf::from),
+        "--part" => match args.next().as_deref().and_then(|part| part.split_once('=')) {
+            Some((name, path)) => companions.push((name.to_owned(), PathBuf::from(path))),
+            None => usage_error("--part takes <name>=<companion.ninfer>"),
+        },
+        "--smallest-card" => smallest_card_gb = Some(positive(args.next(), "--smallest-card")),
+        "--date" => date = args.next(),
+        "--version" => version = positive(args.next(), "--version"),
+        other => usage_error(&format!("unknown argument: {other}")),
+    });
+    let options = Repack {
+        main: main.unwrap_or_else(|| usage_error("--main is required")),
+        companions,
+        smallest_card_gb: smallest_card_gb.unwrap_or_else(|| usage_error("--smallest-card is required")),
+        version,
+        date: date.unwrap_or_else(|| usage_error("--date is required: the day these weights are from")),
+    };
+    written(repack(&options, &output.out, output.layout, &mut |line| eprintln!("{line}")))
+}
+
+fn written(file: Result<PathBuf, ArtifactError>) -> Result<(), ArtifactError> {
+    file.map(|file| println!("finished {}", file.display()))
+}
+
+fn given(value: Option<String>, what: &str) -> String {
+    value.unwrap_or_else(|| usage_error(&format!("{what} is missing")))
+}
+
+fn positive(value: Option<String>, flag: &str) -> u64 {
+    match value.and_then(|v| v.parse::<u64>().ok()) {
+        Some(n) if n > 0 => n,
+        _ => usage_error(&format!("{flag} takes a positive integer")),
+    }
+}
+
+fn usage_error(message: &str) -> ! {
+    eprintln!("{message}\n{USAGE}");
+    std::process::exit(2);
+}

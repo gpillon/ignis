@@ -40,8 +40,14 @@ pub const SIDECAR_SUFFIXES: [&str; 2] = [".graft.json", ".conversion.json"];
 /// - a recorded object cannot be resolved (`verify`), or
 /// - the report is not clean — the load is refused with the flagged
 ///   objects / failed invariants in the error message.
-pub fn load_artifact(artifact: &Path, sidecar: &Path) -> Result<FrontendSet> {
+///
+/// A `.ignis` model has no sidecar (`None`, GitHub #809): opening it checks it
+/// against its own index.
+pub fn load_artifact(artifact: &Path, sidecar: Option<&Path>) -> Result<FrontendSet> {
     let reader = Reader::open(artifact)?;
+    let Some(sidecar) = sidecar else {
+        return FrontendSet::from_reader(&reader);
+    };
     let sidecar = Sidecar::load(sidecar)?;
     let report = verify(&reader, &sidecar)?;
     load_artifact_with_report(&reader, &report)
@@ -58,10 +64,12 @@ pub fn load_artifact_with_report(reader: &Reader, report: &ChecksumReport) -> Re
 /// [`load_artifact`]'s verification alone, for a container with no text
 /// frontend to extract — the image model's (spec image-model/05): its own
 /// runner reads its tokenizer and templates.
-pub fn verify_artifact(artifact: &Path, sidecar: &Path) -> Result<()> {
+pub fn verify_artifact(artifact: &Path, sidecar: Option<&Path>) -> Result<()> {
     let reader = Reader::open(artifact)?;
-    let sidecar = Sidecar::load(sidecar)?;
-    check_report(&verify(&reader, &sidecar)?)
+    match sidecar {
+        Some(sidecar) => check_report(&verify(&reader, &Sidecar::load(sidecar)?)?),
+        None => Ok(()),
+    }
 }
 
 /// A clean `report`, or the load refused naming what it flagged.
@@ -326,7 +334,7 @@ mod tests {
         let sidecar = sidecar_file(&fixture.path, ".graft.json", file_bytes, 6);
         let found = find_sidecar(&fixture.path).expect("the graft sidecar is found");
         assert_eq!(found, sidecar);
-        let frontend = load_artifact(&fixture.path, &sidecar).expect("clean load");
+        let frontend = load_artifact(&fixture.path, Some(&sidecar)).expect("clean load");
         assert_eq!(frontend.tokenizer_config(), b"{}");
     }
 
@@ -340,7 +348,7 @@ mod tests {
             .expect("fixture metadata")
             .len();
         let sidecar = sidecar_file(&fixture.path, ".graft.json", file_bytes + 1, 6);
-        let err = load_artifact(&fixture.path, &sidecar)
+        let err = load_artifact(&fixture.path, Some(&sidecar))
             .expect_err("a mismatched sidecar must refuse the load");
         let message = err.to_string();
         assert!(message.contains("load refused"), "{message}");
@@ -357,7 +365,7 @@ mod tests {
             fixture.path.file_name().unwrap().to_str().unwrap()
         ));
         assert!(!sidecar.exists(), "the test fixture has no sidecar");
-        let err = load_artifact(&fixture.path, &sidecar)
+        let err = load_artifact(&fixture.path, Some(&sidecar))
             .expect_err("a missing sidecar must fail the load");
         assert!(
             err.to_string().contains(sidecar.to_string_lossy().as_ref()),
