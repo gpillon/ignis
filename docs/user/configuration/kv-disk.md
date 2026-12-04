@@ -1,6 +1,6 @@
 ---
 title: "KV-disk"
-description: "The disk tier under the host KV pool for Flash-Next's long contexts."
+description: "The disk tier under the host KV pool, for long contexts."
 sidebar:
   order: 7
 ---

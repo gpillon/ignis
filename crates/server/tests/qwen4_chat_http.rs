@@ -334,7 +334,8 @@ async fn whole_prompt(body: &Value) -> Vec<u32> {
 async fn a_second_turn_reads_only_what_follows_the_first_turns_prompt() {
     // Longer than a page: a checkpoint hands over at least one.
     let question = json!({ "role": "user", "content": "Ciao, come va?".repeat(20) });
-    let (server, model) = server_writing(&generated("reasoning_then_answer").0);
+    let (written, _) = generated("reasoning_then_answer");
+    let (server, model) = server_writing(&written);
     let (status, text) = post(&server, "/v1/chat/completions", json!({ "messages": [question] })).await;
     assert_eq!(status, 200, "{text}");
     let said = serde_json::from_str::<Value>(&text).unwrap()["choices"][0]["message"].clone();
@@ -348,6 +349,7 @@ async fn a_second_turn_reads_only_what_follows_the_first_turns_prompt() {
     // `<think>` is the answer's: a turn with its reasoning off has none.
     assert_eq!((from as usize, first.last()), (first.len() - 1, Some(&OPENER[3])));
     assert_eq!([&first[..first.len() - 1], &new].concat(), whole_prompt(&second).await);
+    assert!(new[1..].starts_with(&written), "the answer as the model wrote it");
     let usage = &serde_json::from_str::<Value>(&text).unwrap()["usage"];
     assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], from, "{usage}");
 }
