@@ -1437,8 +1437,8 @@ int32_t check_desc(const ignis_residency_desc *d) {
   if (d->experts == 0 || d->experts > IGNIS_MOE_MAX_EXPERTS) {
     return fail("residency: experts must be in 1.." + std::to_string(IGNIS_MOE_MAX_EXPERTS));
   }
-  if (d->top_k == 0 || d->top_k > IGNIS_MOE_MAX_TOP_K || d->top_k > d->experts) {
-    return fail("residency: top_k must be in 1.." + std::to_string(IGNIS_MOE_MAX_TOP_K) + " and at most the experts (got " +
+  if (d->top_k == 0 || d->top_k > IGNIS_MOE_MAX_TOP_K) {
+    return fail("residency: top_k must be in 1.." + std::to_string(IGNIS_MOE_MAX_TOP_K) + " (got " +
                 std::to_string(d->top_k) + ")");
   }
   if (static_cast<uint64_t>(d->layers) * d->experts * 2 >= (1ull << kKeyBits)) {

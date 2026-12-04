@@ -154,8 +154,8 @@ struct ignis_residency_desc {
   uint32_t max_tokens;          /* most tokens a step serves: decode lanes or the prefill chunk */
   uint32_t lookahead_width;     /* W: experts taken from each lookahead row; 0 = none */
   uint32_t prefill_lookahead_width; /* the same for a prefill step's rows (<= W); 0 = none */
-  uint32_t top_k;               /* experts a token selects: the width of a step's `ids` rows (<= experts and
-                                 * IGNIS_MOE_MAX_TOP_K; 0 is refused) */
+  uint32_t top_k;               /* experts a token selects: the width of a step's `ids` rows
+                                 * (1..IGNIS_MOE_MAX_TOP_K) */
   uint64_t prefetch_budget_one_row_bytes; /* a one-row decode step's prefetch budget, or
                                            * IGNIS_RESIDENCY_NO_BUDGET */
   uint64_t prefetch_budget_per_row_bytes; /* added per further row of a decode step's lookahead
