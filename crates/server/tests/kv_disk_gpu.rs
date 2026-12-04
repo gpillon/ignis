@@ -407,7 +407,7 @@ fn flash_next_a_forced_overflow_moves_through_the_disk_bit_exact_and_kv_ram_demo
 
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact"]
-fn qwen4_a_forced_overflow_moves_through_the_disk_bit_exact_and_kv_ram_demotes_to_it() {
+fn qwen4_35b_a3b_a_forced_overflow_moves_through_the_disk_bit_exact_and_kv_ram_demotes_to_it() {
     both_legs(Family::Qwen4);
 }
 

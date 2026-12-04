@@ -419,7 +419,7 @@ fn reuse_is_bit_exact_against_a_split_cold_prefill_bf16() {
 
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact"]
-fn qwen4_reuse_is_bit_exact_against_a_split_cold_prefill() {
+fn qwen4_35b_a3b_reuse_is_bit_exact_against_a_split_cold_prefill() {
     // Every expert on the card, as the model is served: 14 GiB is above the set of all of them.
     reuse_is_bit_exact(&qwen4(), KvFormat::HqE8_2b, 14 << 30);
 }

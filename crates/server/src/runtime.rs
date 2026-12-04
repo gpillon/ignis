@@ -2462,7 +2462,7 @@ mod tests {
     /// GitHub #805: a Qwen4-35B-A3B load keeps the state a conversation's next
     /// turn and a subagent's siblings resume from, with nothing named.
     #[test]
-    fn a_qwen4_load_keeps_its_conversations_state_by_default() {
+    fn a_qwen4_35b_a3b_load_keeps_its_conversations_state_by_default() {
         use ignis_core::compute::ModelFamily::Qwen4_35bA3b;
         let shape = EngineShape::default().for_family(Qwen4_35bA3b);
         let config = scheduler_config_for_shape("m".into(), shape, 64, 1024, shape.decode_lanes_for(Qwen4_35bA3b));

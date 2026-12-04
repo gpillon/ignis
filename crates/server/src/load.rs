@@ -724,9 +724,7 @@ fn cuda_scheduler_for(
         }
         // The image model has no token scheduler: `load_image_model` loads
         // it, never this; nor has the diarizer, which no artifact carries.
-        ModelFamily::QwenImage21 | ModelFamily::Nemotron3Diarization => {
-            Err(LoadError::LoadFailed(format!("{} has no token scheduler", family.name())))
-        }
+        ModelFamily::QwenImage21 | ModelFamily::Nemotron3Diarization => Err(LoadError::LoadFailed(format!("{} has no token scheduler", family.name()))),
     };
     // The 27B's context, lanes and head are the ones its plan kept, and so
     // its rope table: what the scheduler admits and `GET /v1/models` says.
@@ -1202,7 +1200,7 @@ mod tests {
     /// converter wrote, with the published frontend. One named Flash-Next's
     /// is refused, as any other model's id is.
     #[test]
-    fn a_qwen4_artifact_is_prepared_as_its_own_model() {
+    fn a_qwen4_35b_a3b_artifact_is_prepared_as_its_own_model() {
         let artifact = qwen4_artifact("prepare");
         let prepare = |args: &[&str]| {
             let args: Vec<String> = ["--profile", "none"].iter().chain(args).map(|arg| arg.to_string()).collect();

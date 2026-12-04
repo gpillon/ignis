@@ -37,7 +37,7 @@ def test_the_committed_tree_is_what_the_writers_write(tmp_path, ckpt, tree):
             assert a.read() == b.read(), name
 
 
-def test_the_reduced_qwen4_is_one_block_of_the_model_at_small_sizes(tmp_path):
+def test_the_reduced_qwen4_35b_a3b_is_one_block_of_the_model_at_small_sizes(tmp_path):
     fixture.make_reduced(str(tmp_path), checkpoint.QWEN4_35B_A3B, published("qwen4_35b_a3b_work"))
     text = json.loads((tmp_path / "frontend" / "config.json").read_text())["text_config"]
     g = checkpoint.Geometry.of(text)

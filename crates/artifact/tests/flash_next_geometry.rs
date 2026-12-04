@@ -26,7 +26,7 @@ fn flash_nexts_published_config_gives_the_geometry_the_crate_states() {
 }
 
 #[test]
-fn qwen4s_published_config_gives_the_geometry_the_crate_states() {
+fn qwen4_35b_a3bs_published_config_gives_the_geometry_the_crate_states() {
     let geometry = FlashNextGeometry::from_config(&config(QWEN4), 160_003_584).unwrap();
     assert_eq!(geometry, FlashNextGeometry::qwen4_35b_a3b());
 }

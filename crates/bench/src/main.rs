@@ -2621,7 +2621,7 @@ mod tests {
     }
 
     #[test]
-    fn the_qwen4_flags_become_its_run() {
+    fn the_qwen4_35b_a3b_bench_flags_become_its_run() {
         let run = qwen4_options(&argv(&[
             "--server", "s.exe", "--artifact", "q.ninfer", "--lanes", "1,4", "--chunks", "2048,512", "--decode-16gb-min", "15", "--context-16gb-min",
             "32768", "--server-arg", "--vram-headroom-bytes", "--server-arg", "1G",

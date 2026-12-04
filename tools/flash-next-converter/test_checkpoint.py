@@ -34,7 +34,7 @@ def test_a_config_without_a_dimension_is_refused_by_its_name():
             checkpoint.Geometry.of(text)
 
 
-def test_qwen4s_tokenizer_and_template_come_from_where_the_published_model_keeps_them(tmp_path):
+def test_qwen4_35b_a3bs_tokenizer_and_template_come_from_where_the_published_model_keeps_them(tmp_path):
     asked = []
 
     def read(path):

@@ -84,7 +84,7 @@ fn the_flash_next_image_is_the_slot_the_leaf_lays_out() {
 /// Qwen4-35B-A3B's too (GitHub #805), whose sections are all of other sizes.
 #[test]
 #[ignore]
-fn the_qwen4_image_is_the_slot_the_leaf_lays_out() {
+fn the_qwen4_35b_a3b_image_is_the_slot_the_leaf_lays_out() {
     let geometry = ignis_artifact::flash_next::FlashNextGeometry::qwen4_35b_a3b();
     let cfg = ModelConfig::flash_next_from(ignis_core::compute::ModelFamily::Qwen4_35bA3b, &geometry);
     for format in [KvFormat::Bf16, KvFormat::HqE8_2b] {

@@ -25,7 +25,7 @@ mod retained_prefix;
 mod retained_slots;
 
 #[test]
-fn the_mounted_suites_charge_qwen4_blobs() {
+fn the_mounted_suites_charge_qwen4_35b_a3b_blobs() {
     let sections = sections();
     assert_eq!((sections.image_bytes, sections.bytes_per_token), (76_678_912, 3_520));
 }

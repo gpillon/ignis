@@ -59,13 +59,13 @@ FRONTEND = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", 
                         "qwen4_35b_a3b_work", "frontend")
 
 
-def test_qwen4s_published_config_is_the_text_config_of_the_pass():
+def test_qwen4_35b_a3bs_published_config_is_the_text_config_of_the_pass():
     cfg = pipeline.text_config(FRONTEND, checkpoint.QWEN4_35B_A3B)
     assert (cfg.hidden_size, cfg.num_experts_per_tok, cfg.ple_embed_dim) == (128, 3, 256)
     assert cfg.layer_types[-1] != "linear_attention"
 
 
-def test_qwen4s_canary_question_is_laid_out_without_its_chat_template():
+def test_qwen4_35b_a3bs_canary_question_is_laid_out_without_its_chat_template():
     tok = pipeline.load_tokenizer(FRONTEND, checkpoint.QWEN4_35B_A3B)
     ids, how = pipeline.canary_prompt(tok, "Write a Python function to merge two sorted linked lists.",
                                       checkpoint.QWEN4_35B_A3B)

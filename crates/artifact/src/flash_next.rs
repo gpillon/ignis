@@ -1080,7 +1080,7 @@ mod tests {
     /// GitHub #806: Qwen4-35B-A3B's head is the same 29 tensors at its own
     /// sizes, as its checkpoint's safetensors headers give them.
     #[test]
-    fn the_mtp_inventory_of_qwen4_is_its_checkpoints_head() {
+    fn the_mtp_inventory_of_qwen4_35b_a3b_is_its_checkpoints_head() {
         let entries = mtp_entries(&FlashNextGeometry::qwen4_35b_a3b());
         let shapes: [(&str, &[u64]); 29] = [
             ("mtp.fc_embedding.weight", &[2048, 2048]),
