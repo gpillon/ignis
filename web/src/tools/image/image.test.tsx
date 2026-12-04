@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { RGBA_TAIL } from "../../image/studio.ts";
 import { sha256 } from "../../store/imageStore.ts";
 import { createMemoryStore } from "../../store/memory.ts";
-import { latest } from "../../workspace/files.ts";
+import { latest, USER } from "../../workspace/files.ts";
 import { madeIn } from "../../workspace/pictures.ts";
 import { createWorkspaces } from "../../workspace/workspaces.ts";
 import { ImageStrip } from "./ImageStrip.tsx";
@@ -335,6 +335,22 @@ describe("the pictures make_image makes, with a workspace", () => {
     expect(sent.name).toBe("made-1-1.png");
     expect([...new Uint8Array(await sent.arrayBuffer())]).toEqual([0, 0]);
     expect(edit.made?.[0]).toMatchObject({ name: "made-2", file: { name: "made-2.png" } });
+  });
+
+  it("edit a picture the user put in the workspace, named by its file", async () => {
+    const w = chatWorkspace();
+    await w.workspaces.add(await w.chat.workspace(), [
+      { name: "cats/tom.png", kind: "picture", blob: new Blob([new Uint8Array([7])], { type: "image/png" }) },
+      { name: "notes.txt", kind: "text", text: "x" },
+    ], USER);
+    const s = server();
+    const [edit, none] = await make([task({ references: ["cats/tom.png"] }), task({ callId: "c2", references: ["notes.txt"] })], s, w);
+    expect(edit.status).toBe("done");
+    const [sent] = (s.bodies[0] as FormData).getAll("image[]") as File[];
+    expect([...new Uint8Array(await sent.arrayBuffer())]).toEqual([7]);
+    // Only a picture can be edited, and the model hears how to name one.
+    expect(none.error).toContain("No picture is named notes.txt");
+    expect(none.error).toContain("goes by its file name");
   });
 
   it("fail a call naming a picture the workspace no longer holds, and say so", async () => {

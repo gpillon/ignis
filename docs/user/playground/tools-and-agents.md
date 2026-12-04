@@ -294,7 +294,8 @@ page switches the server to the image model, makes up to four variants per
 call, and switches back to the text model before the next request: each reply
 that makes a picture costs two model loads, about half a minute on an RTX
 5090. The model is told each picture's name (`made-1`, or `user-1` for one you
-sent), size and seed, not what it looks like.
+sent), size and seed, not what it looks like. It can also edit a picture file
+of the workspace, one you uploaded or imported, by the file's name.
 
 While the **Workspace** switch is on, each picture lands in the
 [chat's workspace](chat.md#the-chats-workspace) as a file authored by the

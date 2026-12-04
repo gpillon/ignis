@@ -1,7 +1,7 @@
 import type { PromptImage } from "../conversation/images.ts";
 import { fileFromDataUrl } from "../image/studio.ts";
 import type { AttachedFile } from "./attach.ts";
-import type { WorkspaceFile } from "./files.ts";
+import { latest, present, type WorkspaceFile } from "./files.ts";
 import type { ChatBinding, Workspaces, Written } from "./workspaces.ts";
 
 // Pictures as workspace files (#394): the pictures make_image makes land in
@@ -16,6 +16,8 @@ export type MadeLanding = {
   land: (picture: Blob, name: string) => Promise<Written>;
   /** The bytes of the version a picture landed as; null once its workspace is gone. */
   read: (file: Written) => Promise<Blob | null>;
+  /** The picture file of the chat's workspace called `name`, whoever brought it, as it is now; null when there is none. */
+  find: (name: string) => Promise<Written | null>;
 };
 
 export function madeIn(workspaces: Workspaces, chat: ChatBinding): MadeLanding {
@@ -28,6 +30,11 @@ export function madeIn(workspaces: Workspaces, chat: ChatBinding): MadeLanding {
     async read(file) {
       const version = versionOf(await workspaces.file(file.workspace, file.file), file.version);
       return version ? workspaces.content(version) : null;
+    },
+    async find(name) {
+      const workspace = chat.bound();
+      const file = workspace && (await workspaces.files(workspace)).find((f) => f.name === name && f.kind === "picture" && present(f));
+      return file ? { workspace: file.workspace, file: file.id, name: file.name, version: latest(file).n } : null;
     },
   };
 }
