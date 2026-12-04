@@ -218,7 +218,7 @@ The .ninfer artifact to load. Unset, the model is looked for under `download.pat
 | Default | `40960` |
 | Rule | >= 1 |
 | Models | all |
-| Per model | `--qwen38-model-max-context`, `--qwen38flashnext-model-max-context` |
+| Per model | `--qwen38-model-max-context`, `--qwen38flashnext-model-max-context`, `--qwen435ba3b-model-max-context` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 The largest prompt + generation a single request may reserve, in tokens. On the 27B, bounded by its attention's envelope for the KV format.
@@ -232,7 +232,7 @@ The largest prompt + generation a single request may reserve, in tokens. On the 
 | Kind | `tokens` |
 | Default | `38912` |
 | Models | all |
-| Per model | `--qwen38-model-default-max-tokens`, `--qwen38flashnext-model-default-max-tokens` |
+| Per model | `--qwen38-model-default-max-tokens`, `--qwen38flashnext-model-default-max-tokens`, `--qwen435ba3b-model-default-max-tokens` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 The max_tokens of a request that sends none, its reasoning included, never past what its prompt leaves of `max_context`; an explicit cap always wins. 0 = none, up to the context.
@@ -247,7 +247,7 @@ The max_tokens of a request that sends none, its reasoning included, never past 
 | Default | `hq-e8-2b` |
 | Rule | one of bf16, hq-e8-2b, hq_e8_2b, hq |
 | Models | all |
-| Per model | `--qwen38-model-kv-format`, `--qwen38flashnext-model-kv-format` |
+| Per model | `--qwen38-model-kv-format`, `--qwen38flashnext-model-kv-format`, `--qwen435ba3b-model-kv-format` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 The KV storage format: `hq-e8-2b` (the serving default) or `bf16` (the retained oracle format).
@@ -304,7 +304,7 @@ How the 27B holds its nine BF16 exception tensors on the device (GitHub #341, #6
 | Default | `1024` |
 | Rule | nonzero multiple of 128 |
 | Models | all |
-| Per model | `--qwen38-model-prefill-chunk`, `--qwen38flashnext-model-prefill-chunk` |
+| Per model | `--qwen38-model-prefill-chunk`, `--qwen38flashnext-model-prefill-chunk`, `--qwen435ba3b-model-prefill-chunk` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 The prefill chunk width, in tokens, while a lane is decoding.
@@ -319,7 +319,7 @@ The prefill chunk width, in tokens, while a lane is decoding.
 | Default | `auto` |
 | Rule | nonzero multiple of 128 |
 | Models | all |
-| Per model | `--qwen38-model-prefill-chunk-solo`, `--qwen38flashnext-model-prefill-chunk-solo` |
+| Per model | `--qwen38-model-prefill-chunk-solo`, `--qwen38flashnext-model-prefill-chunk-solo`, `--qwen435ba3b-model-prefill-chunk-solo` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 The prefill chunk width, in tokens, while no lane is decoding (the solo width), its prefill scratch planned at load. `auto` is the widest of 8192, 4096 and 2048 above `prefill_chunk` that the VRAM plan holds with nothing else adapted and, at more than one lane, `vram.adapt_spare_tokens` left beside the context, for the 27B on an RTX 30 or RTX 40 card; otherwise `prefill_chunk`. A width below `prefill_chunk` is `prefill_chunk`, and refused when both are named.
@@ -334,7 +334,7 @@ The prefill chunk width, in tokens, while no lane is decoding (the solo width), 
 | Default | `unset` |
 | Rule | 0..=99 |
 | Models | all |
-| Per model | `--qwen38-model-decode-share`, `--qwen38flashnext-model-decode-share` |
+| Per model | `--qwen38-model-decode-share`, `--qwen38flashnext-model-decode-share`, `--qwen435ba3b-model-decode-share` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 The percent of the model's time decoding lanes keep while a prompt prefills. Unset, the model's own: 25 on both. 0 is one decode round per chunk, 50 splits time evenly.
@@ -349,7 +349,7 @@ The percent of the model's time decoding lanes keep while a prompt prefills. Uns
 | Default | `25` |
 | Rule | 0..=99 |
 | Models | all |
-| Per model | `--qwen38-model-overtake-share`, `--qwen38flashnext-model-overtake-share` |
+| Per model | `--qwen38-model-overtake-share`, `--qwen38flashnext-model-overtake-share`, `--qwen435ba3b-model-overtake-share` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 The percent of a prompt's prefill time that short requests may spend overtaking it: at a chunk boundary of the prompt, a waiting request whose whole uncached prompt fits one chunk prefills in the next call and then decodes, and the prompt resumes where it stopped. 0 is none: the prompt prefills to its end first.
@@ -364,7 +364,7 @@ The percent of a prompt's prefill time that short requests may spend overtaking 
 | Default | `2` |
 | Rule | >= 1 |
 | Models | all |
-| Per model | `--qwen38-model-overtake-max-passes`, `--qwen38flashnext-model-overtake-max-passes` |
+| Per model | `--qwen38-model-overtake-max-passes`, `--qwen38flashnext-model-overtake-max-passes`, `--qwen435ba3b-model-overtake-max-passes` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 How many overtakes may pass a waiting request that could have overtaken too and arrived before them; then it goes first.
@@ -736,7 +736,7 @@ The sentence every later rewind puts there, until `loop_guard_retries` nudges cl
 | Kind | `rope scaling` |
 | Default | `auto` |
 | Models | all |
-| Per model | `--qwen38-model-rope-scaling`, `--qwen38flashnext-model-rope-scaling` |
+| Per model | `--qwen38-model-rope-scaling`, `--qwen38flashnext-model-rope-scaling`, `--qwen435ba3b-model-rope-scaling` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 The text rotary table: `auto` (the default), `none` (the linear table) or `yarn:F[,t=..][,bf=..][,bs=..]`, which rescales the checkpoint's trained 262,144-position envelope — what a context past it needs. `auto` decides per model from its `model.max_context`: none up to 262,144, else YaRN at `max_context / 262,144`. Both models run the table.
@@ -764,7 +764,7 @@ Seconds with no request using the model after which it is unloaded — VRAM, pin
 | Kind | `bytes` |
 | Default | `4G` |
 | Models | all |
-| Per model | `--qwen38-model-host-margin-bytes`, `--qwen38flashnext-model-host-margin-bytes` |
+| Per model | `--qwen38-model-host-margin-bytes`, `--qwen38flashnext-model-host-margin-bytes`, `--qwen435ba3b-model-host-margin-bytes` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 What a text model's host plan must leave of the physical memory available at load (free plus standby): a load whose pinned lines — the 27B's token embedding, Flash-Next's experts and n-gram hot rows, staging, retained host slots, the KV-RAM arena — leave less is refused, naming the line to shrink, so the desktop is never paged out. The image model makes no host plan: its start carries it for a switch to a text model.
@@ -863,7 +863,7 @@ The 27B's adaptation (ADR 0063): when its VRAM plan refuses a `max_context` the 
 | Kind | `bytes\|tokens` |
 | Default | `unset` |
 | Models | all |
-| Per model | `--qwen38-vram-kv-pool-bytes`, `--qwen38flashnext-vram-kv-pool-bytes` |
+| Per model | `--qwen38-vram-kv-pool-bytes`, `--qwen38flashnext-vram-kv-pool-bytes`, `--qwen435ba3b-vram-kv-pool-bytes` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 The KV pool: a byte count (K/M/G suffix read) or tokens as `<n>tok`, `<n>Ktok`, `<n>Mtok`. Unset, the KV pool policy's: the rest of the VRAM budget when every weight is on the device (the 27B); 524,288 tokens shared by the lanes when Flash-Next's experts stream, the rest to the expert cache. Refused below one `max_context` sequence and a page per retained slot.
@@ -877,7 +877,7 @@ The KV pool: a byte count (K/M/G suffix read) or tokens as `<n>tok`, `<n>Ktok`, 
 | Kind | `bytes` |
 | Default | `1536M` |
 | Models | all |
-| Per model | `--qwen38-vram-headroom-bytes`, `--qwen38flashnext-vram-headroom-bytes` |
+| Per model | `--qwen38-vram-headroom-bytes`, `--qwen38flashnext-vram-headroom-bytes`, `--qwen435ba3b-vram-headroom-bytes` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 What a derived VRAM budget leaves to the desktop and every other process on the card: the budget is the memory free at start less this. Not with `budget_bytes`.
@@ -892,7 +892,7 @@ What a derived VRAM budget leaves to the desktop and every other process on the 
 | Default | `unset` |
 | Rule | >= 1 |
 | Models | all |
-| Per model | `--qwen38-vram-budget-bytes`, `--qwen38flashnext-vram-budget-bytes` |
+| Per model | `--qwen38-vram-budget-bytes`, `--qwen38flashnext-vram-budget-bytes`, `--qwen435ba3b-vram-budget-bytes` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 The device memory the whole process may hold, weights included; refused above free memory. Unset, derived from `headroom_bytes`.
@@ -906,7 +906,7 @@ The device memory the whole process may hold, weights included; refused above fr
 | Kind | `bool` |
 | Default | `false` |
 | Models | all |
-| Per model | `--qwen38-vram-allow-oversubscription`, `--qwen38flashnext-vram-allow-oversubscription` |
+| Per model | `--qwen38-vram-allow-oversubscription`, `--qwen38flashnext-vram-allow-oversubscription`, `--qwen435ba3b-vram-allow-oversubscription` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 Start above free memory, with a warning. Needs `budget_bytes`.
@@ -919,10 +919,11 @@ Start above free memory, with a warning. Needs `budget_bytes`.
 | Env var | `IGNIS_VRAM_ALLOW_EXPERT_CACHE_BELOW_FLOOR` |
 | Kind | `bool` |
 | Default | `false` |
-| Models | Qwen3.8-Flash-Next |
+| Models | Qwen3.8-Flash-Next, Qwen4-35B-A3B |
+| Per model | `--qwen38flashnext-vram-allow-expert-cache-below-floor`, `--qwen435ba3b-vram-allow-expert-cache-below-floor` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-Start Flash-Next with an expert cache below its 12 GiB floor, with a warning — decode slows sharply below it.
+Start with an expert cache below its 12 GiB floor, with a warning — decode slows sharply below it. One that holds every expert has no floor.
 
 ### `vram.pinned_expert_bytes`
 
@@ -932,10 +933,11 @@ Start Flash-Next with an expert cache below its 12 GiB floor, with a warning —
 | Env var | `IGNIS_VRAM_PINNED_EXPERT_BYTES` |
 | Kind | `bytes` |
 | Default | `0` |
-| Models | Qwen3.8-Flash-Next |
+| Models | Qwen3.8-Flash-Next, Qwen4-35B-A3B |
+| Per model | `--qwen38flashnext-vram-pinned-expert-bytes`, `--qwen435ba3b-vram-pinned-expert-bytes` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-Flash-Next's calibration-hottest experts held in the expert cache for the whole load, outside its LRU, with no copy in the pinned host pool: whole experts, hottest first, until they reach this many bytes. The pool takes that much less RAM; the LRU has those slots fewer (on the 5090: nothing measurable at 1 GiB, ~1% of three-lane decode at 2 GiB). 0 pins none; the `rtx5090` profile pins 2 GiB. A card that holds every expert keeps none in RAM anyway and ignores it.
+The calibration-hottest experts held in the expert cache for the whole load, outside its LRU, with no copy in the pinned host pool: whole experts, hottest first, until they reach this many bytes. The pool takes that much less RAM; the LRU has those slots fewer (Flash-Next on the 5090: nothing measurable at 1 GiB, ~1% of three-lane decode at 2 GiB). 0 pins none; the `rtx5090` profile pins 2 GiB of Flash-Next's. A card that holds every expert keeps none in RAM anyway and ignores it.
 
 ### `vram.expert_rebalance`
 
@@ -945,10 +947,11 @@ Flash-Next's calibration-hottest experts held in the expert cache for the whole 
 | Env var | `IGNIS_VRAM_EXPERT_REBALANCE` |
 | Kind | `bool` |
 | Default | `true` |
-| Models | Qwen3.8-Flash-Next |
+| Models | Qwen3.8-Flash-Next, Qwen4-35B-A3B |
+| Per model | `--qwen38flashnext-vram-expert-rebalance`, `--qwen435ba3b-vram-expert-rebalance` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-Flash-Next's expert cache follows the decode traffic across its eight K-class pools: an extent of slots moves from the donor, the class whose demand misses it would save the fewest bytes of, to the recipient, the class it would save the most, so a text whose routing leans on one class (a JSON array on the K = 2 experts) stops missing there while the other pools idle. The pools' bytes never change, nor does any output. `off` keeps the split made at load for the whole load. A card that holds every expert ignores it, as the 27B does.
+The expert cache follows the decode traffic across its eight K-class pools: an extent of slots moves from the donor, the class whose demand misses it would save the fewest bytes of, to the recipient, the class it would save the most, so a text whose routing leans on one class (a JSON array on the K = 2 experts) stops missing there while the other pools idle. The pools' bytes never change, nor does any output. `off` keeps the split made at load for the whole load. A card that holds every expert ignores it, as the 27B does.
 
 ### `vram.expert_rebalance_rounds`
 
@@ -959,7 +962,8 @@ Flash-Next's expert cache follows the decode traffic across its eight K-class po
 | Kind | `rounds` |
 | Default | `16` |
 | Rule | 1..=1000000 |
-| Models | Qwen3.8-Flash-Next |
+| Models | Qwen3.8-Flash-Next, Qwen4-35B-A3B |
+| Per model | `--qwen38flashnext-vram-expert-rebalance-rounds`, `--qwen435ba3b-vram-expert-rebalance-rounds` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 The decode rounds from one rebalancing check to the next; a check moves at most one extent.
@@ -973,7 +977,8 @@ The decode rounds from one rebalancing check to the next; a check moves at most 
 | Kind | `bytes` |
 | Default | `64M` |
 | Rule | 33554432..=268435456 |
-| Models | Qwen3.8-Flash-Next |
+| Models | Qwen3.8-Flash-Next, Qwen4-35B-A3B |
+| Per model | `--qwen38flashnext-vram-expert-extent-bytes`, `--qwen435ba3b-vram-expert-extent-bytes` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 The expert cache's unit of movement, the extent: at most these bytes, as many whole slots of its class as fit. A rebalancing check moves one, and a class's evictions count toward the misses one more extent would save back over an extent's slots. The staging ring's lent slots (`expert_lend`) are cut into extents of it too, with rebalancing off as well.
@@ -987,7 +992,8 @@ The expert cache's unit of movement, the extent: at most these bytes, as many wh
 | Kind | `number` |
 | Default | `3.0` |
 | Rule | 1..=1000 |
-| Models | Qwen3.8-Flash-Next |
+| Models | Qwen3.8-Flash-Next, Qwen4-35B-A3B |
+| Per model | `--qwen38flashnext-vram-expert-rebalance-ratio`, `--qwen435ba3b-vram-expert-rebalance-ratio` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 How many times the donor class's missed bytes the recipient class's must reach for an extent to move.
@@ -1000,7 +1006,8 @@ How many times the donor class's missed bytes the recipient class's must reach f
 | Env var | `IGNIS_VRAM_EXPERT_REBALANCE_MIN_GAIN` |
 | Kind | `0..1` |
 | Default | `0.1` |
-| Models | Qwen3.8-Flash-Next |
+| Models | Qwen3.8-Flash-Next, Qwen4-35B-A3B |
+| Per model | `--qwen38flashnext-vram-expert-rebalance-min-gain`, `--qwen435ba3b-vram-expert-rebalance-min-gain` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 The floor of a move, 0 to 1: the share of the extent's bytes the recipient class's missed bytes since the last check must reach for the extent to move. Against a donor that missed nothing the ratio holds nothing back, and `0` lets one miss move an extent.
@@ -1013,10 +1020,11 @@ The floor of a move, 0 to 1: the share of the extent's bytes the recipient class
 | Env var | `IGNIS_VRAM_EXPERT_LEND` |
 | Kind | `bool` |
 | Default | `true` |
-| Models | Qwen3.8-Flash-Next |
+| Models | Qwen3.8-Flash-Next, Qwen4-35B-A3B |
+| Per model | `--qwen38flashnext-vram-expert-lend`, `--qwen435ba3b-vram-expert-lend` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-Flash-Next lends its prefill staging ring (two layers' worth of experts, read only by a prefill and an image encode; 1.57 GB on the RTX 5090) to the expert cache while no prefill runs, and hands it back before the next prefill or encode: decode then has that many bytes more of cache. A hand-back evicts each K-class pool's coldest experts, which a cache that never lent would not hold either, and copies the rest out of the ring on the card. No output changes, nor any VRAM line or the KV pool. Lent slots are cut into extents of `expert_extent_bytes`. `off` keeps the ring for prefills alone. A card that holds every expert has no ring and ignores it, as the 27B does.
+The prefill staging ring (two layers' worth of experts, read only by a prefill and an image encode; 1.57 GB for Flash-Next on the RTX 5090) is lent to the expert cache while no prefill runs, and goes back before the next prefill or encode: decode then has that many bytes more of cache. A hand-back evicts each K-class pool's coldest experts, which a cache that never lent would not hold either, and copies the rest out of the ring on the card. No output changes, nor any VRAM line or the KV pool. Lent slots are cut into extents of `expert_extent_bytes`. `off` keeps the ring for prefills alone. A card that holds every expert has no ring and ignores it, as the 27B does.
 
 ### `vram.expert_lend_after_rounds`
 
@@ -1027,7 +1035,8 @@ Flash-Next lends its prefill staging ring (two layers' worth of experts, read on
 | Kind | `rounds` |
 | Default | `0` |
 | Rule | 0..=1000000 |
-| Models | Qwen3.8-Flash-Next |
+| Models | Qwen3.8-Flash-Next, Qwen4-35B-A3B |
+| Per model | `--qwen38flashnext-vram-expert-lend-after-rounds`, `--qwen435ba3b-vram-expert-lend-after-rounds` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 The decode rounds with no prefill before the ring is lent; 0 lends it at the first round after every prefill.
@@ -1056,7 +1065,7 @@ The 27B's adaptation (ADR 0063): at more than one decode lane, a context the loa
 | Kind | `bool` |
 | Default | `true` |
 | Models | all |
-| Per model | `--qwen38-reuse-prompt`, `--qwen38flashnext-reuse-prompt` |
+| Per model | `--qwen38-reuse-prompt`, `--qwen38flashnext-reuse-prompt`, `--qwen435ba3b-reuse-prompt` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 Cross-request state reuse. Off, no prompt checkpoint is captured or claimed, and no prefix is shared unless `retained_device` or `retained_host` gives slots for it.
@@ -1070,7 +1079,7 @@ Cross-request state reuse. Off, no prompt checkpoint is captured or claimed, and
 | Kind | `slots` |
 | Default | `unset` |
 | Models | all |
-| Per model | `--qwen38-reuse-retained-device`, `--qwen38flashnext-reuse-retained-device` |
+| Per model | `--qwen38-reuse-retained-device`, `--qwen38flashnext-reuse-retained-device`, `--qwen435ba3b-reuse-retained-device` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 Retained slots in VRAM, reserved in the VRAM plan and handed out first, each a device-to-device copy per capture and per claim. Unset, 0, unless a profile gives some: `rtx-24gb` does, for the 27B. With prompt reuse off a profile's count is not reserved, and a named one shares heads between live siblings only.
@@ -1084,7 +1093,7 @@ Retained slots in VRAM, reserved in the VRAM plan and handed out first, each a d
 | Kind | `slots` |
 | Default | `unset` |
 | Models | all |
-| Per model | `--qwen38-reuse-retained-host`, `--qwen38flashnext-reuse-retained-host` |
+| Per model | `--qwen38-reuse-retained-host`, `--qwen38flashnext-reuse-retained-host`, `--qwen435ba3b-reuse-retained-host` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 Retained slots in one pinned host block reserved at start, ~222 MiB each, a PCIe copy per capture and per claim. Unset, the model's own: two per decode lane on the 27B, 8 on Flash-Next; 0 with prompt reuse off.
@@ -1098,7 +1107,7 @@ Retained slots in one pinned host block reserved at start, ~222 MiB each, a PCIe
 | Kind | `seconds` |
 | Default | `300` |
 | Models | all |
-| Per model | `--qwen38-reuse-retained-interactive-ttl`, `--qwen38flashnext-reuse-retained-interactive-ttl` |
+| Per model | `--qwen38-reuse-retained-interactive-ttl`, `--qwen38flashnext-reuse-retained-interactive-ttl`, `--qwen435ba3b-reuse-retained-interactive-ttl` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 Idle seconds after which a main-conversation checkpoint in KV-RAM ranks as a subagent's. Needs prompt reuse on.
@@ -1112,7 +1121,7 @@ Idle seconds after which a main-conversation checkpoint in KV-RAM ranks as a sub
 | Kind | `bytes` |
 | Default | `2G` |
 | Models | all |
-| Per model | `--qwen38-reuse-kv-host-pool-bytes`, `--qwen38flashnext-reuse-kv-host-pool-bytes` |
+| Per model | `--qwen38-reuse-kv-host-pool-bytes`, `--qwen38flashnext-reuse-kv-host-pool-bytes`, `--qwen435ba3b-reuse-kv-host-pool-bytes` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 The KV-RAM host tier's budget: page-locked whole at start and held for the life of the load, so it is RAM the process holds even idle (and the figure Windows reports as its shared GPU memory). 0 disables the tier.
@@ -1171,7 +1180,7 @@ The models a request may switch to by naming them, each with the artifact it loa
 | Default | `unset` |
 | Rule | one of dflash2, mtp, off |
 | Models | all |
-| Per model | `--qwen38-spec-backend`, `--qwen38flashnext-spec-backend` |
+| Per model | `--qwen38-spec-backend`, `--qwen38flashnext-spec-backend`, `--qwen435ba3b-spec-backend` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 The speculative backend: `dflash2` (the 27B's drafter, every profile's but `rtx-12gb`'s), `mtp` (a model's own MTP head: the 27B's, `rtx-12gb`'s and opt-in elsewhere, or Flash-Next's, with its companion container beside the artifact), or `off`. Unset, no speculation.
@@ -1186,7 +1195,7 @@ The speculative backend: `dflash2` (the 27B's drafter, every profile's but `rtx-
 | Default | `unset` |
 | Rule | 0..=15 |
 | Models | all |
-| Per model | `--qwen38-spec-draft-tokens`, `--qwen38flashnext-spec-draft-tokens` |
+| Per model | `--qwen38-spec-draft-tokens`, `--qwen38flashnext-spec-draft-tokens`, `--qwen435ba3b-spec-draft-tokens` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 The draft window, the most drafts a lane verifies: 1..=15 with `dflash2`, required where no profile gives the 27B one (every built-in profile does, and `dflash2` named for both models takes the 27B's); past 7 the 27B's verify rounds take a base or an extended round shape. With `mtp` on the 27B 0..=7 (default 7, where 0 loads no speculation), on Flash-Next 1..=7 (default 2). Ignored with no backend and under `off`.
@@ -1215,7 +1224,7 @@ Flash-Next's draft row budget: the rows a verify round takes across lanes, 0 (= 
 | Default | `unset` |
 | Rule | 1..=8 |
 | Models | all |
-| Per model | `--qwen38-spec-decode-lanes`, `--qwen38flashnext-spec-decode-lanes` |
+| Per model | `--qwen38-spec-decode-lanes`, `--qwen38flashnext-spec-decode-lanes`, `--qwen435ba3b-spec-decode-lanes` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 The decode lanes: the sequences a model decodes at once. On the 27B each lane reserves its state (~233 MB with `dflash2` under hq-e8-2b) and its share of the round buffers, and takes two of the default host retained slots. On Flash-Next they decode sharing the KV pool — min(524,288 tokens, lanes x `max_context`), never below one `max_context` and a page per retained slot. Unset, the model's own: 8 on the 27B, 3 on Flash-Next.
@@ -1230,7 +1239,7 @@ The decode lanes: the sequences a model decodes at once. On the 27B each lane re
 | Default | `unset` |
 | Rule | one of full, shortlist, auto |
 | Models | all |
-| Per model | `--qwen38-spec-draft-head`, `--qwen38flashnext-spec-draft-head` |
+| Per model | `--qwen38-spec-draft-head`, `--qwen38flashnext-spec-draft-head`, `--qwen435ba3b-spec-draft-head` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 The drafter's proposal head: `full` (the target's output head), `shortlist` (the artifact's Q4 head over the 131,072 most frequent tokens, ~357 MB more VRAM) or `auto` (`full` on every card class: the shortlist frees no VRAM and measured slower). DFlash2's alone: ignored with no backend, under `off` and beside `mtp`, whose one head is `full`, on either model. Unset, `full`.
@@ -2373,7 +2382,8 @@ Where the n-gram cache goes: `model` (beside the artifact), `auto` (Windows LOCA
 | Env var | `IGNIS_NGRAM_HOT_BYTES` |
 | Kind | `bytes\|auto` |
 | Default | `unset` |
-| Models | Qwen3.8-Flash-Next |
+| Models | Qwen3.8-Flash-Next, Qwen4-35B-A3B |
+| Per model | `--qwen38flashnext-ngram-hot-bytes`, `--qwen435ba3b-ngram-hot-bytes` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 The n-gram rows held in RAM, every other row read from NVMe when a step needs it: a byte count, or `auto` — what the host plan leaves after its other lines and the margin, less 256 MiB for the load, the whole ~29 GB table when that fits, never below the default. Unset, 1 GiB.
@@ -2389,7 +2399,7 @@ The n-gram rows held in RAM, every other row read from NVMe when a step needs it
 | Kind | `bytes` |
 | Default | `unset` |
 | Models | all |
-| Per model | `--qwen38-kv-disk-bytes`, `--qwen38flashnext-kv-disk-bytes` |
+| Per model | `--qwen38-kv-disk-bytes`, `--qwen38flashnext-kv-disk-bytes`, `--qwen435ba3b-kv-disk-bytes` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 KV-disk's budget: a ceiling, cut at start to the volume's free space less 10 GiB. Unset, the model's own: 4G on Flash-Next, 0 (off) on the 27B.

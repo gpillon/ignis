@@ -114,6 +114,15 @@ describe("inScope", () => {
     expect(inScope(field("spec.draft_rows"), "qwen38flashnext")).toBe(true);
     expect(inScope(field("vision.enabled"), "qwen38flashnext")).toBe(false);
   });
+
+  it("leaves a field several models keep in their own sections to those models' scopes", () => {
+    const pinned = { ...field("vram.pinned_expert_bytes"), families: ["qwen38flashnext", "qwen435ba3b"], scoped: true };
+    const doc = { vram: { headroom_bytes: "1536M", qwen38flashnext: { pinned_expert_bytes: "2G" }, qwen435ba3b: { pinned_expert_bytes: 0 } } };
+    expect(inScope(pinned, null, doc)).toBe(false);
+    for (const scope of ["qwen38flashnext", "qwen435ba3b"]) expect(inScope(pinned, scope, doc), scope).toBe(true);
+    expect(inScope(pinned, "qwen38", doc)).toBe(false);
+    expect(inScope(field("vram.headroom_bytes"), null, doc)).toBe(true);
+  });
 });
 
 describe("rowView", () => {

@@ -29,12 +29,13 @@ METRICS_BIND ?=
 # MODEL=flash-next serves Qwen3.8-Flash-Next from its own artifact, as
 # qwen3.8-flash-next, with the defaults below (each still a knob). MODEL=27b,
 # or empty, is Qwen3.8-27B, the default. Any other value is the 27B served
-# under that id (--model-id), as before.
+# under that id (--model-id), as before. MODEL=qwen4-35b-a3b is Qwen4-35B-A3B,
+# from the artifact ARTIFACT names.
 MODEL ?=
 # The family MODEL selects, decided here once: every other place reads this.
 # The server still checks it against the artifact's own at start, and refuses
 # a served id that names the other model.
-MODEL_FAMILY := $(if $(filter flash-next,$(MODEL)),flash-next,$(if $(filter image,$(MODEL)),image,27b))
+MODEL_FAMILY := $(if $(filter flash-next,$(MODEL)),flash-next,$(if $(filter image,$(MODEL)),image,$(if $(filter qwen4-35b-a3b,$(MODEL)),qwen4,27b)))
 ifeq ($(MODEL_FAMILY),flash-next)
   ARTIFACT ?= F:/ai/models/Qwen3.8-Flash-Next-ignis/qwen3_8_flash_next_trellis_a25-v2.ninfer
   # 262,144 tokens per lane under hq-e8-2b, the checkpoint's whole trained
@@ -76,6 +77,14 @@ ifeq ($(MODEL_FAMILY),flash-next)
   # with the desktop). The expert cache takes what the budget leaves: 1536M
   # measured +5-13% over 4G, while 1G let WDDM page the model out (finding
   # 2026-10-09-vram-headroom-wddm-paging). VRAM_HEADROOM=4G restores the ceiling.
+endif
+
+ifeq ($(MODEL_FAMILY),qwen4)
+  # No artifact of its own to default to (the catalog does not hold it yet),
+  # and none of the 27B's: no drafter, and no arena for a reuse it has not.
+  ARTIFACT ?=
+  SPEC ?=
+  KV_HOST_POOL_BYTES ?=
 endif
 
 ifeq ($(MODEL_FAMILY),image)

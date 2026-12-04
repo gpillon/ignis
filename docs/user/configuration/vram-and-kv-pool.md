@@ -167,6 +167,11 @@ evicted and what they copied are counters of their own
 A card that holds every expert has no ring, and the 27B has no expert cache:
 both ignore the two settings, with no warning.
 
+Qwen4-35B-A3B (from 0.11.3) takes the expert cache's settings too, which the
+table marks Flash-Next only. On a 32 GB card its experts fit whole: it streams
+none and ignores them, but for the one that lifts the floor, which it has no
+need of.
+
 | Flag | Env | Default | Meaning |
 |---|---|---|---|
 | `--vram-headroom-bytes <b>` | `IGNIS_VRAM_HEADROOM_BYTES` | `1536M` | Derives the budget: the device memory free at start minus this. Not with `--vram-budget-bytes`. |

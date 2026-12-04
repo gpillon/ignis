@@ -145,13 +145,14 @@ async fn a_switch_to_a_model_with_its_companion_missing_is_refused_by_name_and_t
 /// A 27B serving `argv`'s options, fitted to its family, on a server whose
 /// loader fits every load from the running configuration as the production
 /// loader does: `mock-27b` a 27B, `mock-fn` Flash-Next, both built taking
-/// images, as a load with vision on is.
+/// images, as a load with vision on is, and `mock-q4` Qwen4-35B-A3B.
 fn fitted_27b(loader: &Arc<MockLoader>, argv: &[&str]) -> Server {
     let argv: Vec<String> = argv.iter().map(|arg| arg.to_string()).collect();
     let ConfigOutcome::Config(started) = resolve(&argv, |_| None).expect("the start options resolve") else { panic!("a config") };
     let config = started.for_family(ModelFamily::Qwen38_27b).expect("a 27B start");
     let state = Arc::new(ConfigState::new(config.clone(), Arc::new(NoFiles)));
-    loader.fit_from(Arc::clone(&state), &[("mock-27b", ModelFamily::Qwen38_27b), ("mock-fn", ModelFamily::FlashNext)]);
+    let families = [("mock-27b", ModelFamily::Qwen38_27b), ("mock-fn", ModelFamily::FlashNext), ("mock-q4", ModelFamily::Qwen4_35bA3b)];
+    loader.fit_from(Arc::clone(&state), &families);
     loader.vision("mock-27b", acquirer());
     loader.vision("mock-fn", acquirer());
     let server = Server::from_active(loader.model("mock-27b"))
@@ -192,6 +193,26 @@ async fn a_switch_carries_the_27bs_profile_vision_to_flash_next_and_asks_for_its
     assert_eq!(row.map(|row| (row["source"].clone(), row["scoped"].clone())), Some((json!("live"), json!(true))), "{origins}");
     switch_and_settle(&app, "mock-27b").await;
     assert!(loader.fitted_options().last().unwrap().vision.is_some(), "and back on the 27B");
+}
+
+/// GitHub #804: a switch goes between the three text models, each loaded with
+/// its own settings on a card the one before it has left. Qwen4-35B-A3B takes
+/// no images, so nothing is carried to it, and a 27B has its vision back.
+#[tokio::test]
+async fn the_three_text_models_switch_to_one_another_each_with_its_own_settings() {
+    let loader = MockLoader::new();
+    let argv = ["--profile", "rtx5090", "--qwen435ba3b-model-max-context", "131072"];
+    let app = fitted_27b(&loader, &argv).app();
+    for model in ["mock-q4", "mock-fn", "mock-q4", "mock-27b"] {
+        switch_and_settle(&app, model).await;
+    }
+    let loads = loader.fitted_options();
+    let of = |load: usize| (loads[load].basis.family().unwrap(), loads[load].max_context, loads[load].vision.is_some());
+    assert_eq!(of(0), (ModelFamily::Qwen4_35bA3b, 131_072, false));
+    assert_eq!(of(1), (ModelFamily::FlashNext, 589_824, false), "the model before it took no images");
+    assert_eq!(of(2), of(0));
+    assert_eq!(of(3), (ModelFamily::Qwen38_27b, 1_048_576, true));
+    assert_eq!(loader.resident_at_load(), [0; 4], "each model left the card before the next loaded");
 }
 
 /// ADR 0087: vision named off for Flash-Next itself wins over the vision a

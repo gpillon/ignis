@@ -44,7 +44,8 @@ build without CUDA has no card, so `auto` there is `none`.
 :::
 
 Profile values can be scoped to a model family in the same shape as the file:
-`qwen38` for the 27B, `qwen38flashnext` for Flash-Next. A field only one family
+`qwen38` for the 27B, `qwen38flashnext` for Flash-Next, from 0.11.3
+`qwen435ba3b` for Qwen4-35B-A3B. A field only one family
 has, such as the number of decode lanes or the pinned expert bytes, is passed over
 by the other family, not refused. `GET /v1/config/origins` says where each value
 in force came from, `profile` included.

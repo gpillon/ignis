@@ -383,7 +383,8 @@ const BUILT_IN: &str = r#"{
         "vram": {
             "headroom_bytes": "1536M",
             "pinned_expert_bytes": "2G",
-            "qwen38": { "headroom_bytes": "1200M" }
+            "qwen38": { "headroom_bytes": "1200M" },
+            "qwen435ba3b": { "pinned_expert_bytes": 0 }
         },
         "model": {
             "qwen38": { "max_context": 1048576, "prefill_chunk": 2048 },

@@ -914,8 +914,8 @@ impl ModelFamily {
     /// Qwen4-35B-A3B, the same blocks at dimensions of its own (GitHub #804).
     /// What follows the model rather than its program -- its settings, its
     /// trained positions, its name -- is the family's, never asked of this.
-    pub const fn runs_flash_next(self) -> bool {
-        matches!(self, ModelFamily::FlashNext | ModelFamily::Qwen4_35bA3b)
+    pub fn runs_flash_next(self) -> bool {
+        Self::WITH_EXPERTS.contains(&self)
     }
 
     /// The family an artifact's identity `model_id` names, of those
@@ -931,6 +931,10 @@ impl ModelFamily {
     /// companion (GitHub #557, ADR 0087). What the vision and media config
     /// fields apply to.
     pub const WITH_VISION: &'static [ModelFamily] = &[ModelFamily::Qwen38_27b, ModelFamily::FlashNext];
+
+    /// The models Flash-Next's program runs ([`Self::runs_flash_next`]): what
+    /// the config fields of the expert cache and of the n-gram table apply to.
+    pub const WITH_EXPERTS: &'static [ModelFamily] = &[ModelFamily::FlashNext, ModelFamily::Qwen4_35bA3b];
 
     /// The family an artifact's identity `model_id` names, or `None` for an
     /// artifact of no family (a test fixture).

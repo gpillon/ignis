@@ -44,6 +44,10 @@ chunk, speculation, KV format or vision, so `make` passes none of those flags;
 the settings every model shares (`BIND`, `API_KEY`, `IDLE_UNLOAD`, ...) apply as
 before. `make config MODEL=image` prints the server command.
 
+`make MODEL=qwen4-35b-a3b ARTIFACT=<path>` serves
+[Qwen4-35B-A3B](../concepts/models-and-artifacts.md#qwen4-35b-a3b) from that
+artifact, with the server's defaults and no speculation.
+
 With `CUDA=1` the server starts with the 27B's context left to the profile
 (`MAX_CONTEXT` empty: 1,048,576 tokens under `rtx5090`, adapted down to what the
 card has free, [Adaptation](../configuration/index.md)) and the server's `auto` rope scaling

@@ -25,15 +25,18 @@ json` gives the same list to a tool.) A bool's flag may stand bare
 **Precedence**, highest first: flag, env var, config file, profile, built-in
 default. An empty value is an unset one.
 
-**Per model.** A field both models take but want sized differently has a
+**Per model.** A field several models take but want sized differently has a
 family-scoped variant beside it — `qwen38` for Qwen3.8-27B, `qwen38flashnext`
-for Qwen3.8-Flash-Next: `--qwen38flashnext-reuse-kv-host-pool-bytes 1G`,
+for Qwen3.8-Flash-Next, from 0.11.3 `qwen435ba3b` for Qwen4-35B-A3B:
+`--qwen38flashnext-reuse-kv-host-pool-bytes 1G`,
 `IGNIS_QWEN38FLASHNEXT_REUSE_KV_HOST_POOL_BYTES`, or in the file
 `reuse: { qwen38flashnext: { kv_host_pool_bytes: 1G } }`. Within each source
 the family's value wins over the general one, and a model switch takes the
 target model's own. A field only one model has (`--model-prefill-attention`,
 the Flash-Next knobs) is refused at start when set for the other model, and
-dropped with a log line when a switch moves to the other model.
+dropped with a log line when a switch moves to the other model. Qwen4-35B-A3B
+takes the settings of Flash-Next's expert cache and n-gram table, each in its
+own section, and ignores the vision ones.
 
 **The config file.** JSON or YAML, named by `--config <path>` /
 `IGNIS_CONFIG` (it must exist). With neither, a start looks for

@@ -30,8 +30,8 @@ USAGE:
 
 Every field has a flag (--<group>-<field>), an env var (IGNIS_<GROUP>_<FIELD>)
 and a config-file key (<group>.<field>). Precedence, highest first: flag, env
-var, config file, profile, built-in default; a field's qwen38 / qwen38flashnext
-value wins within each. `help --fields` prints every field in full.
+var, config file, profile, built-in default; a field's qwen38 / qwen38flashnext /
+qwen435ba3b value wins within each. `help --fields` prints every field in full.
 
 --profile defaults to `auto`: the built-in profile of the card's total memory
 (12 GB: rtx-12gb, 16 GB: rtx-16gb, 24 GB: rtx-24gb, 32 GB: rtx5090, 96 GB: rtxpro6000); a card of no class is refused, naming --profile. A named profile

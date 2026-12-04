@@ -20,7 +20,7 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
-use super::field::{FieldMeta, FAMILIES};
+use super::field::{scope, FieldMeta, FAMILIES};
 use super::file::{self, Files, Format};
 use super::schema::{all_fields, GROUPS};
 use super::profile::Card;
@@ -61,8 +61,10 @@ pub fn fields_text() -> String {
     let mut text = String::from(
         "Every field ignis-server takes. Precedence, highest first:\n  \
          <family>-flag > flag > <family>-env > env > <family>-file > file > profile > default\n\
-         Families: qwen38 (Qwen3.8-27B), qwen38flashnext (Qwen3.8-Flash-Next).\n",
+         Families: ",
     );
+    let families: Vec<String> = FAMILIES.iter().map(|family| format!("{} ({})", scope(*family), family.name())).collect();
+    text.push_str(&format!("{}.\n", families.join(", ")));
     for (group, fields) in GROUPS {
         text.push_str(&format!("\n[{group}]\n"));
         for meta in *fields {
@@ -77,8 +79,7 @@ pub fn fields_text() -> String {
             }
             text.push_str(&format!("    families:  {}\n", meta.applies.describe()));
             if meta.scoped {
-                let scoped: Vec<String> = FAMILIES.iter().map(|family| meta.scoped_flag(*family)).collect();
-                text.push_str(&format!("    per family: {}\n", scoped.join(", ")));
+                text.push_str(&format!("    per family: {}\n", meta.scoped_flags().join(", ")));
             }
             let mut http = vec![if meta.visible { "shown by GET" } else { "hidden from GET" }];
             http.push(match (meta.patchable, meta.reload_required) {
@@ -109,9 +110,7 @@ pub fn fields_json() -> String {
             let mut field = meta.declaration();
             field.insert("rule".to_owned(), meta.validator.describe().into());
             field.insert("families".to_owned(), meta.applies.describe().into());
-            let scoped_flags: Vec<String> =
-                if meta.scoped { FAMILIES.iter().map(|f| meta.scoped_flag(*f)).collect() } else { Vec::new() };
-            field.insert("scoped_flags".to_owned(), scoped_flags.into());
+            field.insert("scoped_flags".to_owned(), meta.scoped_flags().into());
             field.insert("visible".to_owned(), meta.visible.into());
             Value::Object(field)
         })
@@ -436,16 +435,16 @@ mod tests {
             }
             let document = Format::of_path(&path).unwrap().read(&contents).unwrap();
             for meta in all_fields().filter(|meta| meta.file_key() != "spec.shape_policy") {
-                // A field only one family takes is never written at the
+                // A field only some families take is never written at the
                 // general scope (GitHub #311's family-section fix, now also
-                // `effective_document`'s): it lives in that family's own
-                // section instead, the one place a start of the other
-                // family never reads.
-                let written = match meta.home_family() {
-                    Some(family) => document[meta.group].get(scope(family)).and_then(|s| s.get(meta.name)),
-                    None => document[meta.group].get(meta.name),
+                // `effective_document`'s): it lives in their own sections
+                // instead, the one place a start of another family never
+                // reads.
+                let written = match meta.homes() {
+                    [] => document[meta.group].get(meta.name).is_some(),
+                    homes => homes.iter().all(|family| document[meta.group].get(scope(*family)).is_some_and(|s| s.get(meta.name).is_some())),
                 };
-                assert!(written.is_some(), "{name} writes {}", meta.file_key());
+                assert!(written, "{name} writes {}", meta.file_key());
             }
         }
     }

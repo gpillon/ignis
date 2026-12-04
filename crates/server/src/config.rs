@@ -1182,12 +1182,13 @@ impl Config {
     /// family in particular: the starting point of a switch to another model,
     /// whose family the switch fits it to ([`fit_to_family`]).
     ///
-    /// A field only one family takes is applied in that family's own section
-    /// whatever key the patch named it at ([`source::Layer::homed`]), as the
+    /// A field only some families take is applied in the own section of one of
+    /// them, the running one's where it takes it, whatever key the patch named
+    /// it at ([`source::Layer::homed`]), as the
     /// config file is written: so the configuration running and a start from
     /// the rewritten file agree on it (spec playground/05 follow-up 2).
     pub fn general_with(&self, patch: &source::Layer) -> Result<Config, ConfigError> {
-        patched(self.basis.sources().clone(), patch)
+        patched(self.basis.sources().clone(), patch, self.basis.family())
     }
 
     /// This config with `patch`'s values over everything else, and its
@@ -1220,10 +1221,10 @@ impl Config {
     }
 }
 
-/// `sources` with `patch` over them, resolved for no family in particular
-/// ([`Config::general_with`]).
-fn patched(mut sources: Sources, patch: &source::Layer) -> Result<Config, ConfigError> {
-    let patch = patch.homed();
+/// `sources` with `patch` over them, named while `running` is served, resolved
+/// for no family in particular ([`Config::general_with`]).
+fn patched(mut sources: Sources, patch: &source::Layer, running: Option<ModelFamily>) -> Result<Config, ConfigError> {
+    let patch = patch.homed(running);
     sources.patch.overlay(&patch);
     // A removal (`null`) takes the key out of the config file as well as
     // out of the patches before it, as the rewritten file will not hold
@@ -1249,9 +1250,9 @@ fn refuse_for_family(patch: &source::Layer, family: ModelFamily) -> Result<(), C
         let raw = candidate.raw.trim();
         let value = (meta.canonical)(raw).map_err(|reason| ConfigError(format!("`{}` {reason}", candidate.spelling)))?;
         // GitHub #729: a draft setting only another model's drafter reads is
-        // ignored, as a start ignores it, and so is a lever of an expert
-        // cache the model does not have (GitHub #783).
-        if meta.applies.refused_by(family) && value != (meta.default)() && !meta.ignored_where_not_taken() {
+        // ignored, as a start ignores it, and so are the rest the model
+        // ignores ([`field::FieldMeta::ignored_by`]).
+        if meta.applies.refused_by(family) && value != (meta.default)() && !meta.ignored_by(family) {
             return Err(ConfigError(format!(
                 "`{} {raw}`: {} does not take it (a {} option)",
                 candidate.spelling,
@@ -1337,7 +1338,7 @@ pub fn switch_target(
             patch.set(enabled, Some(family), source::Candidate { raw: "true".to_owned(), spelling: CARRIED_VISION.to_owned() })?;
         }
     }
-    patched(sources, &patch)
+    patched(sources, &patch, Some(family))
 }
 
 /// Whether `resolution`'s vision is off because the operator named it off
@@ -1845,7 +1846,7 @@ pub(crate) const DRAFT_FIELDS: [&str; 10] = [
 ];
 
 /// The `vram.` fields of the expert cache's levers (GitHub #783, #784):
-/// what only a Flash-Next load whose experts stream runs, and what the 27B
+/// what only a load whose experts stream runs, and what the 27B
 /// and a load whose cache holds every expert ignore, neither refused nor
 /// dropped ([`field::FieldMeta::is_expert_cache_lever`]).
 pub(crate) const EXPERT_CACHE_LEVERS: [&str; 7] = [
@@ -2285,8 +2286,8 @@ pub fn help_text() -> String {
          \n\
          Every field has a flag (--<group>-<field>), an env var (IGNIS_<GROUP>_<FIELD>)\n\
          and a config-file key (<group>.<field>). Precedence, highest first: flag, env\n\
-         var, config file, profile, built-in default; a field's qwen38 / qwen38flashnext\n\
-         value wins within each. `help --fields` prints every field in full.\n\
+         var, config file, profile, built-in default; a field's qwen38 / qwen38flashnext /\n\
+         qwen435ba3b value wins within each. `help --fields` prints every field in full.\n\
          \n\
          --profile defaults to `auto`: the built-in profile of the card's total memory\n\
          ({}); a card of no class is refused, naming --profile. A named profile\n\

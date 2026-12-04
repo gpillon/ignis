@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use crate::config::arch::{BuiltArchitectures, GpuGeneration};
 use crate::config::cli::default_text;
-use crate::config::field::{FieldMeta, FAMILIES};
+use crate::config::field::FieldMeta;
 use crate::config::profile::{built_in, CardClass, CardReading, AUTO_PROFILE, DEFAULT_PROFILE, LEGACY_16GB_PROFILE, NONE_PROFILE};
 use crate::config::schema::GROUPS;
 use crate::download::catalog::{Catalog, Unavailable};
@@ -84,7 +84,7 @@ fn field_entry(out: &mut String, meta: &FieldMeta) {
     }
     let _ = writeln!(out, "| Models | {} |", cell(&meta.applies.describe()));
     if meta.scoped {
-        let scoped: Vec<String> = FAMILIES.iter().map(|family| format!("`{}`", meta.scoped_flag(*family))).collect();
+        let scoped: Vec<String> = meta.scoped_flags().iter().map(|flag| format!("`{flag}`")).collect();
         let _ = writeln!(out, "| Per model | {} |", scoped.join(", "));
     }
     let patch = match (meta.patchable, meta.reload_required) {

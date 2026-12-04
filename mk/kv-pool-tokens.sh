@@ -6,11 +6,13 @@
 # per-token costs below are pinned to the Rust ones by a test in
 # crates/server/src/runtime.rs.
 #
-#   kv-pool-tokens.sh <value> <27b|flash-next> <hq-e8-2b|bf16>
+#   kv-pool-tokens.sh <value> <27b|flash-next|qwen4> <hq-e8-2b|bf16>
 v=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -d ' ')
 case "$2:$3" in
   flash-next:bf16) per_token=25344 ;;
   flash-next:*) per_token=4224 ;;
+  qwen4:bf16) per_token=21120 ;;
+  qwen4:*) per_token=3520 ;;
   27b:bf16) per_token=65536 ;;
   *) per_token=9216 ;;
 esac

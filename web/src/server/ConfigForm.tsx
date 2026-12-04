@@ -144,7 +144,7 @@ function Body({
   if (config.state === "error") return <Notice>The configuration could not be read: {config.refusal.message}</Notice>;
   if (fields.state === "loading" || config.state === "loading") return <p className="py-6 text-sm text-ash">Reading the configuration…</p>;
 
-  const shown = fields.value.filter((decl) => inScope(decl, scope));
+  const shown = fields.value.filter((decl) => inScope(decl, scope, config.value));
   const groups = [...new Set(shown.map((decl) => decl.group))];
   const found = shown.flatMap((decl) => {
     const match = fieldMatches(decl, query);

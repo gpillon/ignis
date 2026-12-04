@@ -3356,8 +3356,14 @@ mod tests {
         use ignis_core::KvFormat;
         let script = include_str!("../../../mk/kv-pool-tokens.sh");
         let flash = ignis_core::compute::ModelConfig::qwen38_flash_next();
+        let qwen4 = ignis_core::compute::ModelConfig::flash_next_from(
+            ignis_core::compute::ModelFamily::Qwen4_35bA3b,
+            &ignis_artifact::flash_next::FlashNextGeometry::qwen4_35b_a3b(),
+        );
         let qwen = ignis_core::KvGeometry::qwen38_27b();
         for (case, bytes) in [
+            ("qwen4:bf16", qwen4.paged_sections(KvFormat::Bf16).bytes_per_token()),
+            ("qwen4:*", qwen4.paged_sections(KvFormat::HqE8_2b).bytes_per_token()),
             ("flash-next:bf16", flash.paged_sections(KvFormat::Bf16).bytes_per_token()),
             ("flash-next:*", flash.paged_sections(KvFormat::HqE8_2b).bytes_per_token()),
             ("27b:bf16", KvFormat::Bf16.bytes_per_token(qwen)),

@@ -421,15 +421,15 @@ pub fn resolutions(config: &Config) -> (Resolution, Vec<(ModelFamily, Resolution
 pub fn effective_document(config: &Config) -> Value {
     let (shared, families) = resolutions(config);
     let mut general = shared.settings.render();
-    // A field only one family takes is never written at the general scope,
-    // even when that family's own value is the one it already has there:
-    // the general section is read by every family, and this one refuses it
+    // A field only some families take is never written at the general scope,
+    // even when a family's own value is the one it already has there: the
+    // general section is read by every family, and the others refuse it
     // outright (the same rule `config patch` already writes by, GitHub
     // #311's family-section fix). Removing it here first is what turns its
     // ordinary "does the scoped value differ from the general one" check,
     // below, into "yes" unconditionally for this field -- no second rule
     // needed.
-    for meta in all_fields().filter(|meta| meta.home_family().is_some()) {
+    for meta in all_fields().filter(|meta| !meta.homes().is_empty()) {
         if let Some(group) = general.get_mut(meta.group).and_then(Value::as_object_mut) {
             group.remove(meta.name);
         }

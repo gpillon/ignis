@@ -7,7 +7,7 @@ import type { CatalogRow, ConfigDocument, FieldDecl, OriginRow } from "./routes.
 // the judge of a value: nothing here checks one, a row sends what was typed.
 
 /** The names people give the scopes the server declares: the one thing here that is not read from it. */
-const FAMILY_NAMES: Record<string, string> = { qwen38: "Qwen3.8-27B", qwen38flashnext: "Qwen3.8-Flash-Next" };
+const FAMILY_NAMES: Record<string, string> = { qwen38: "Qwen3.8-27B", qwen38flashnext: "Qwen3.8-Flash-Next", qwen435ba3b: "Qwen4-35B-A3B" };
 
 /** A family's scope name as people say it; a scope with no name here is shown as the server spells it. */
 export const familyName = (scope: string) => FAMILY_NAMES[scope] ?? scope;
@@ -86,13 +86,14 @@ export const section = (doc: ConfigDocument, group: string, scope: string) => {
 const onlyFamily = (decl: FieldDecl) => (decl.families?.length === 1 ? decl.families[0] : null);
 
 /**
- * Whether a scope shows the field: All models (`null`) every field; a family
- * only what it can set for itself, a field that takes a value per family and
+ * Whether a scope shows the field: All models (`null`) every field but one that
+ * several families take, each in its own section (`doc`'s group holds no value
+ * of it); a family only what it can set for itself, a field that takes a value per family and
  * that it takes, or one only it takes. A field with one value for every model
  * is All models', and so is the place to change it.
  */
-export function inScope(decl: FieldDecl, scope: string | null): boolean {
-  if (scope === null) return true;
+export function inScope(decl: FieldDecl, scope: string | null, doc: ConfigDocument | null = null): boolean {
+  if (scope === null) return !(doc && decl.scoped && decl.families !== null && !(decl.name in (doc[decl.group] ?? {})));
   return onlyFamily(decl) === scope || (decl.scoped && (decl.families === null || decl.families.includes(scope)));
 }
 

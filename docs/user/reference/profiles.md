@@ -88,6 +88,7 @@ A profile follows the card's memory, not its generation, and what a card loads f
 | [`vision.residency`](configuration.md#visionresidency) | every model | `host` |
 | [`vram.headroom_bytes`](configuration.md#vramheadroom_bytes) | Qwen3.8-27B | `1200M` |
 | [`vram.headroom_bytes`](configuration.md#vramheadroom_bytes) | every model | `1536M` |
+| [`vram.pinned_expert_bytes`](configuration.md#vrampinned_expert_bytes) | Qwen4-35B-A3B | `0` |
 | [`vram.pinned_expert_bytes`](configuration.md#vrampinned_expert_bytes) | every model | `2G` |
 
 ## rtxpro6000

@@ -26,7 +26,7 @@ export type FieldDecl = {
   rule: Rule;
   /** The rule as `help --fields` prints it; empty with none. */
   rule_text: string;
-  /** `null` for every family, else the scope names (`qwen38`, `qwen38flashnext`) that take it. */
+  /** `null` for every family, else the scope names (`qwen38`, `qwen38flashnext`, `qwen435ba3b`) that take it. */
   families: string[] | null;
   /** It may be given per family, in a `<group>.<family>` section. */
   scoped: boolean;

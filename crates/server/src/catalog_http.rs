@@ -84,7 +84,7 @@ pub(crate) struct CatalogRow {
     /// absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     bytes: Option<u64>,
-    /// The scope name (`qwen38`, `qwen38flashnext`) the artifact's header
+    /// The scope name (`qwen38`, `qwen38flashnext`, `qwen435ba3b`) the artifact's header
     /// names, when it is on disk; for the loaded model always the running
     /// family.
     #[serde(skip_serializing_if = "Option::is_none")]

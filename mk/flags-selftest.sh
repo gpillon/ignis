@@ -77,6 +77,15 @@ has "LANES=1" "$out" "--qwen38flashnext-spec-decode-lanes 1"
 # GitHub #336: the 27B takes the lanes too, in its own section.
 has "27B LANES=2" "$(flags LANES=2)" "--qwen38-spec-decode-lanes 2"
 
+# Qwen4-35B-A3B takes its own lanes, and none of the 27B's defaults it refuses.
+out="$(flags MODEL=qwen4-35b-a3b ARTIFACT=./q4.ninfer LANES=2)"
+has "Qwen4" "$out" "--model-artifact ./q4.ninfer"
+has "Qwen4" "$out" "--model-id qwen4-35b-a3b"
+has "Qwen4 LANES=2" "$out" "--qwen435ba3b-spec-decode-lanes 2"
+lacks "Qwen4" "$out" "--spec-backend"
+lacks "Qwen4" "$out" "--qwen38-spec-decode-lanes"
+lacks "Qwen4" "$(flags MODEL=qwen4-35b-a3b)" "--model-artifact"
+
 # ADR 0045: the default max_tokens, a non-default value on both models, and
 # nothing passed when the knob is empty (the server's own 38912).
 for model in "MODEL=flash-next" "MODEL=27b"; do

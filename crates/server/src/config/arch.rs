@@ -349,7 +349,7 @@ pub fn load_refusal(
     let route = match family {
         ModelFamily::QwenImage21 => Some(Sm120aRoute::ImageModel),
         ModelFamily::Qwen38_27b if nvfp4_body() => Some(Sm120aRoute::Nvfp4Prefill),
-        ModelFamily::FlashNext if staged => Some(Sm120aRoute::FlashNextStagedDecode),
+        family if staged && family.runs_flash_next() => Some(Sm120aRoute::FlashNextStagedDecode),
         _ => None,
     };
     route.and_then(|route| refuse(card, route))
@@ -558,8 +558,9 @@ pub fn prefill_linear_refusal(
 /// start read.
 ///
 /// On, a reusable prompt is cut once, at the opener; off, twice, at the
-/// opener's page floor too, where its imaged prefix is published. Flash-Next
-/// and the 27B ride on every card and with no card read: the second cut
+/// opener's page floor too, where its imaged prefix is published. Flash-Next,
+/// Qwen4-35B-A3B, which its program runs, and the 27B ride on every card and
+/// with no card read: the second cut
 /// measured 45-55 ms per request on the RTX 5090. `second_tail_cut` (the
 /// contributor's `IGNIS_SECOND_TAIL_CUT=1`, as a load reads it,
 /// [`second_tail_cut`]) gives the 27B on Blackwell, and with no card read,
@@ -569,9 +570,9 @@ pub fn prefill_linear_refusal(
 /// capture on any load (GitHub #249, `CaptureLink::ImageSpansFloor`).
 pub fn opener_page_rides_capture(family: ModelFamily, generation: Option<GpuGeneration>, second_tail_cut: bool) -> bool {
     match family {
-        ModelFamily::FlashNext => true,
+        ModelFamily::FlashNext | ModelFamily::Qwen4_35bA3b => true,
         ModelFamily::Qwen38_27b => !second_tail_cut || matches!(generation, Some(GpuGeneration::Ampere | GpuGeneration::Ada)),
-        ModelFamily::QwenImage21 | ModelFamily::Nemotron3Diarization | ModelFamily::Qwen4_35bA3b => false,
+        ModelFamily::QwenImage21 | ModelFamily::Nemotron3Diarization => false,
     }
 }
 
@@ -853,8 +854,10 @@ mod tests {
         let nvfp4 = load_refusal(Some(&ampere), ModelFamily::Qwen38_27b, || true, false).unwrap();
         assert!(nvfp4.contains("W4A4") && nvfp4.contains("--model-id qwen3.8-27b-16g") && nvfp4.contains("`qwen3.8-27b-12g` on a 12 GB card"), "{nvfp4}");
         assert_eq!(load_refusal(Some(&ampere), ModelFamily::Qwen38_27b, || false, false), None, "the trellis artifact loads");
-        let staged = load_refusal(Some(&ampere), ModelFamily::FlashNext, || false, true).unwrap();
-        assert!(staged.contains("IGNIS_FN_MOE_STAGED"), "{staged}");
+        for family in [ModelFamily::FlashNext, ModelFamily::Qwen4_35bA3b] {
+            let staged = load_refusal(Some(&ampere), family, || false, true).unwrap();
+            assert!(staged.contains("IGNIS_FN_MOE_STAGED"), "{staged}");
+        }
         assert_eq!(load_refusal(Some(&ampere), ModelFamily::FlashNext, || false, false), None, "its register kernel is portable");
         for family in [ModelFamily::QwenImage21, ModelFamily::Qwen38_27b, ModelFamily::FlashNext] {
             assert_eq!(load_refusal(Some(&blackwell()), family, never, true), None, "{family:?}");
@@ -972,7 +975,9 @@ mod tests {
         assert!(!qwen(None, true), "the switch, no card read: two cuts");
         for second_cut in [false, true] {
             for generation in [Some(Ampere), Some(Ada), Some(Blackwell), None] {
-                assert!(opener_page_rides_capture(ModelFamily::FlashNext, generation, second_cut), "Flash-Next on {generation:?}");
+                for family in [ModelFamily::FlashNext, ModelFamily::Qwen4_35bA3b] {
+                    assert!(opener_page_rides_capture(family, generation, second_cut), "{family:?} on {generation:?}");
+                }
                 for family in [ModelFamily::QwenImage21, ModelFamily::Nemotron3Diarization] {
                     assert!(!opener_page_rides_capture(family, generation, second_cut), "{family:?} on {generation:?}");
                 }

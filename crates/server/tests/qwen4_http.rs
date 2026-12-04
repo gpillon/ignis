@@ -75,6 +75,10 @@ async fn it_is_served_under_its_own_id_and_answers_text() {
     let chat = json!({ "model": QWEN4, "messages": [{ "role": "user", "content": "hi" }], "max_tokens": 4 });
     let (status, body) = send("POST", "/v1/chat/completions", Some(chat)).await;
     assert_eq!(status, 200, "{body}");
+    let answer = &body["choices"][0]["message"]["content"];
+    let messages = json!([{ "role": "user", "content": "hi" }, { "role": "assistant", "content": answer }, { "role": "user", "content": "again" }]);
+    let (status, body) = send("POST", "/v1/chat/completions", Some(json!({ "model": QWEN4, "messages": messages, "max_tokens": 4 }))).await;
+    assert_eq!(status, 200, "a second turn: {body}");
 }
 
 #[tokio::test]

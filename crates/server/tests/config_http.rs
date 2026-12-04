@@ -658,7 +658,7 @@ async fn the_fields_rule_families_and_nullable_follow_the_declaration() {
         assert_eq!(field["scoped"], meta.scoped);
         assert_eq!((field["patchable"].clone(), field["reload_required"].clone()), (json!(meta.patchable), json!(meta.reload_required)));
     }
-    let only: Vec<_> = all_fields().filter(|meta| meta.visible && meta.home_family() == Some(ModelFamily::FlashNext)).collect();
+    let only: Vec<_> = all_fields().filter(|meta| meta.visible && meta.homes() == [ModelFamily::FlashNext]).collect();
     assert!(!only.is_empty(), "some visible field is Flash-Next's alone");
     assert_eq!(declaration(&fields, &only[0].file_key())["families"], json!(["qwen38flashnext"]));
     assert_eq!(declaration(&fields, "server.request_timeout")["families"], Value::Null, "every family takes it");
@@ -1166,16 +1166,16 @@ async fn the_origins_say_where_each_value_comes_from() {
     assert_eq!(status, StatusCode::OK, "{origins}");
     assert_eq!(origins["object"], "list");
 
-    let (shared, qwen, flash) = (Value::Null, json!("qwen38"), json!("qwen38flashnext"));
+    let (shared, qwen, flash, qwen4) = (Value::Null, json!("qwen38"), json!("qwen38flashnext"), json!("qwen435ba3b"));
     let some = |text: &str| Some(text.to_owned());
     let row = |scope: &Value, source: &str, scoped: bool, spelling: Option<String>| (scope.clone(), source.to_owned(), scoped, spelling);
     assert_eq!(
         origins_of(&origins, "server.request_timeout"),
-        [row(&shared, "default", false, None), row(&qwen, "default", false, None), row(&flash, "default", false, None)]
+        [row(&shared, "default", false, None), row(&qwen, "default", false, None), row(&flash, "default", false, None), row(&qwen4, "default", false, None)]
     );
     assert_eq!(
         origins_of(&origins, "vram.headroom_bytes"),
-        [row(&shared, "profile", false, some("rtx5090")), row(&qwen, "profile", true, some("rtx5090")), row(&flash, "profile", false, some("rtx5090"))],
+        [row(&shared, "profile", false, some("rtx5090")), row(&qwen, "profile", true, some("rtx5090")), row(&flash, "profile", false, some("rtx5090")), row(&qwen4, "profile", false, some("rtx5090"))],
         "the rtx5090 profile's group value, and its own for the 27B"
     );
     assert_eq!(
@@ -1184,6 +1184,7 @@ async fn the_origins_say_where_each_value_comes_from() {
             row(&shared, "file", false, some(&format!("reuse.kv_host_pool_bytes ({file})"))),
             row(&qwen, "file", true, some(&format!("reuse.qwen38.kv_host_pool_bytes ({file})"))),
             row(&flash, "file", false, some(&format!("reuse.kv_host_pool_bytes ({file})"))),
+            row(&qwen4, "file", false, some(&format!("reuse.kv_host_pool_bytes ({file})"))),
         ]
     );
     assert_eq!(
@@ -1193,11 +1194,11 @@ async fn the_origins_say_where_each_value_comes_from() {
     );
     assert_eq!(
         origins_of(&origins, "model.prefill_chunk"),
-        [row(&shared, "flag", false, some("--model-prefill-chunk")), row(&qwen, "flag", false, some("--model-prefill-chunk")), row(&flash, "flag", false, some("--model-prefill-chunk"))]
+        [row(&shared, "flag", false, some("--model-prefill-chunk")), row(&qwen, "flag", false, some("--model-prefill-chunk")), row(&flash, "flag", false, some("--model-prefill-chunk")), row(&qwen4, "flag", false, some("--model-prefill-chunk"))]
     );
     assert_eq!(
         origins_of(&origins, "model.max_context"),
-        [row(&shared, "default", false, None), row(&qwen, "profile", true, some("rtx5090")), row(&flash, "flag", true, some("--qwen38flashnext-model-max-context"))]
+        [row(&shared, "default", false, None), row(&qwen, "profile", true, some("rtx5090")), row(&flash, "flag", true, some("--qwen38flashnext-model-max-context")), row(&qwen4, "default", false, None)]
     );
     assert_eq!(origins_of(&origins, "switch.drain_timeout")[0], row(&shared, "env", false, some("IGNIS_SWITCH_DRAIN_TIMEOUT")));
     assert_eq!(
@@ -1209,14 +1210,14 @@ async fn the_origins_say_where_each_value_comes_from() {
     // Flash-Next's own; the 27B's is its default.
     assert_eq!(
         origins_of(&origins, "spec.decode_lanes"),
-        [row(&shared, "default", false, None), row(&qwen, "default", false, None), row(&flash, "profile", true, some("rtx5090"))]
+        [row(&shared, "default", false, None), row(&qwen, "default", false, None), row(&flash, "profile", true, some("rtx5090")), row(&qwen4, "default", false, None)]
     );
 
     // Every visible field, once per scope, and nothing hidden.
     let keys: Vec<&str> = origins["data"].as_array().unwrap().iter().map(|row| row["key"].as_str().unwrap()).collect();
     for meta in all_fields() {
         let rows = keys.iter().filter(|key| **key == meta.file_key()).count();
-        let families = [ModelFamily::Qwen38_27b, ModelFamily::FlashNext].into_iter().filter(|family| meta.applies.to(*family)).count();
+        let families = ignis_server::config::field::FAMILIES.into_iter().filter(|family| meta.applies.to(*family)).count();
         assert_eq!(rows, if meta.visible { 1 + families } else { 0 }, "{}", meta.file_key());
     }
     for row in origins["data"].as_array().unwrap() {
@@ -1233,7 +1234,7 @@ async fn the_origins_say_where_each_value_comes_from() {
     let (_, origins) = send(&app, Method::GET, "/v1/config/origins", None).await;
     assert_eq!(
         origins_of(&origins, "server.request_timeout"),
-        [row(&shared, "live", false, None), row(&qwen, "live", false, None), row(&flash, "live", false, None)]
+        [row(&shared, "live", false, None), row(&qwen, "live", false, None), row(&flash, "live", false, None), row(&qwen4, "live", false, None)]
     );
     let pool = origins_of(&origins, "reuse.kv_host_pool_bytes");
     assert_eq!(pool[1], row(&qwen, "file", true, some(&format!("reuse.qwen38.kv_host_pool_bytes ({file})"))));

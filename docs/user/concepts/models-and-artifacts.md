@@ -157,6 +157,14 @@ refused, each with an error that names the model:
 Tools, the reuse of an earlier prompt and speculative decoding are not served on
 it yet.
 
+Its settings are its own: a flag, an env var or a config section named
+`qwen435ba3b` sets a field for it alone
+([per model](../configuration/index.md)). No profile sizes it yet, so a start
+takes the built-in defaults: a context of 40,960 tokens (`--model-max-context`
+raises it, up to the 1,048,576 the model was trained for) and 3 decode lanes.
+On a card that cannot hold every expert, the rest sit in host RAM and stream,
+as Flash-Next's do, and a cache below 12 GiB is refused as Flash-Next's is.
+
 ### The image model
 
 Qwen-Image-2.1-Turbo is served on OpenAI's `/v1/images/generations` and

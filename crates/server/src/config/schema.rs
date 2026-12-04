@@ -224,6 +224,8 @@ pub fn field(group: &str, name: &str) -> Option<&'static FieldMeta> {
 const ALL: Applicability = Applicability::AllFamilies;
 const FLASH_NEXT_ONLY: Applicability = Applicability::Only(&[ModelFamily::FlashNext]);
 const QWEN38_ONLY: Applicability = Applicability::Only(&[ModelFamily::Qwen38_27b]);
+/// The models with routed experts and an n-gram table ([`ModelFamily::WITH_EXPERTS`]).
+const EXPERT_MODELS: Applicability = Applicability::Only(ModelFamily::WITH_EXPERTS);
 /// The models with a vision tower ([`ModelFamily::WITH_VISION`]).
 const VISION_MODELS: Applicability = Applicability::Only(ModelFamily::WITH_VISION);
 const NEMOTRON_DIARIZATION_ONLY: Applicability = Applicability::Only(&[ModelFamily::Nemotron3Diarization]);
@@ -588,18 +590,19 @@ config_group! {
         budget_bytes: Opt<Bytes> = None, at_least(1), ALL, [Visible, Patchable, ReloadRequired, Scoped];
         /// Start above free memory, with a warning. Needs `budget_bytes`.
         allow_oversubscription: Bool = false, NO_RULE, ALL, [Visible, Patchable, ReloadRequired, Scoped];
-        /// Start Flash-Next with an expert cache below its 12 GiB floor, with
-        /// a warning — decode slows sharply below it.
-        allow_expert_cache_below_floor: Bool = false, NO_RULE, FLASH_NEXT_ONLY, [Visible, Patchable, ReloadRequired];
-        /// Flash-Next's calibration-hottest experts held in the expert cache
+        /// Start with an expert cache below its 12 GiB floor, with a warning —
+        /// decode slows sharply below it. One that holds every expert has no
+        /// floor.
+        allow_expert_cache_below_floor: Bool = false, NO_RULE, EXPERT_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
+        /// The calibration-hottest experts held in the expert cache
         /// for the whole load, outside its LRU, with no copy in the pinned
         /// host pool: whole experts, hottest first, until they reach this many
         /// bytes. The pool takes that much less RAM; the LRU has those slots
-        /// fewer (on the 5090: nothing measurable at 1 GiB, ~1% of three-lane
-        /// decode at 2 GiB). 0 pins none; the `rtx5090` profile pins 2 GiB. A
-        /// card that holds every expert keeps none in RAM anyway and ignores it.
-        pinned_expert_bytes: Bytes = 0, NO_RULE, FLASH_NEXT_ONLY, [Visible, Patchable, ReloadRequired];
-        /// Flash-Next's expert cache follows the decode traffic across its
+        /// fewer (Flash-Next on the 5090: nothing measurable at 1 GiB, ~1% of three-lane
+        /// decode at 2 GiB). 0 pins none; the `rtx5090` profile pins 2 GiB of
+        /// Flash-Next's. A card that holds every expert keeps none in RAM anyway and ignores it.
+        pinned_expert_bytes: Bytes = 0, NO_RULE, EXPERT_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
+        /// The expert cache follows the decode traffic across its
         /// eight K-class pools: an extent of slots moves from the donor, the
         /// class whose demand misses it would save the fewest bytes of, to the
         /// recipient, the class it would save the most, so a text whose routing leans on one class
@@ -607,11 +610,11 @@ config_group! {
         /// other pools idle. The pools' bytes never change, nor does any
         /// output. `off` keeps the split made at load for the whole load. A
         /// card that holds every expert ignores it, as the 27B does.
-        expert_rebalance: Bool = super::DEFAULT_EXPERT_REBALANCE, NO_RULE, FLASH_NEXT_ONLY, [Visible, Patchable, ReloadRequired];
+        expert_rebalance: Bool = super::DEFAULT_EXPERT_REBALANCE, NO_RULE, EXPERT_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
         /// The decode rounds from one rebalancing check to the next; a check
         /// moves at most one extent.
-        expert_rebalance_rounds: Rounds = super::DEFAULT_EXPERT_REBALANCE_ROUNDS, between(1, 1_000_000), FLASH_NEXT_ONLY,
-            [Visible, Patchable, ReloadRequired];
+        expert_rebalance_rounds: Rounds = super::DEFAULT_EXPERT_REBALANCE_ROUNDS, between(1, 1_000_000), EXPERT_MODELS,
+            [Visible, Patchable, ReloadRequired, Scoped];
         /// The expert cache's unit of movement, the extent: at most these
         /// bytes, as many whole slots of its class as fit. A rebalancing check
         /// moves one, and a class's evictions count toward the misses one more
@@ -619,22 +622,22 @@ config_group! {
         /// lent slots (`expert_lend`) are cut into extents of it too, with
         /// rebalancing off as well.
         expert_extent_bytes: Bytes = super::DEFAULT_EXPERT_EXTENT_BYTES,
-            between(super::MIN_EXPERT_EXTENT_BYTES as i64, super::MAX_EXPERT_EXTENT_BYTES as i64), FLASH_NEXT_ONLY,
-            [Visible, Patchable, ReloadRequired];
+            between(super::MIN_EXPERT_EXTENT_BYTES as i64, super::MAX_EXPERT_EXTENT_BYTES as i64), EXPERT_MODELS,
+            [Visible, Patchable, ReloadRequired, Scoped];
         /// How many times the donor class's missed bytes the recipient
         /// class's must reach for an extent to move.
-        expert_rebalance_ratio: Decimal = super::DEFAULT_EXPERT_REBALANCE_RATIO_PERMILLE, decimal(1.0, 1000.0), FLASH_NEXT_ONLY,
-            [Visible, Patchable, ReloadRequired];
+        expert_rebalance_ratio: Decimal = super::DEFAULT_EXPERT_REBALANCE_RATIO_PERMILLE, decimal(1.0, 1000.0), EXPERT_MODELS,
+            [Visible, Patchable, ReloadRequired, Scoped];
         /// The floor of a move, 0 to 1: the share of the extent's bytes the
         /// recipient class's missed bytes since the last check must reach for
         /// the extent to move. Against a donor that missed nothing the ratio
         /// holds nothing back, and `0` lets one miss move an extent.
-        expert_rebalance_min_gain: Fraction = super::DEFAULT_EXPERT_REBALANCE_MIN_GAIN_PERMILLE, NO_RULE, FLASH_NEXT_ONLY,
-            [Visible, Patchable, ReloadRequired];
-        /// Flash-Next lends its prefill staging ring (two layers' worth of
-        /// experts, read only by a prefill and an image encode; 1.57 GB on
-        /// the RTX 5090) to the expert cache while no prefill runs, and hands
-        /// it back before the next prefill or encode: decode then has that
+        expert_rebalance_min_gain: Fraction = super::DEFAULT_EXPERT_REBALANCE_MIN_GAIN_PERMILLE, NO_RULE, EXPERT_MODELS,
+            [Visible, Patchable, ReloadRequired, Scoped];
+        /// The prefill staging ring (two layers' worth of experts, read only
+        /// by a prefill and an image encode; 1.57 GB for Flash-Next on the
+        /// RTX 5090) is lent to the expert cache while no prefill runs, and goes
+        /// back before the next prefill or encode: decode then has that
         /// many bytes more of cache. A hand-back evicts each K-class pool's
         /// coldest experts, which a cache that never lent would not hold
         /// either, and copies the rest out of the ring on the card. No output
@@ -642,11 +645,11 @@ config_group! {
         /// extents of `expert_extent_bytes`. `off` keeps the ring for
         /// prefills alone. A card that holds every expert has no ring and
         /// ignores it, as the 27B does.
-        expert_lend: Bool = super::DEFAULT_EXPERT_LEND, NO_RULE, FLASH_NEXT_ONLY, [Visible, Patchable, ReloadRequired];
+        expert_lend: Bool = super::DEFAULT_EXPERT_LEND, NO_RULE, EXPERT_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
         /// The decode rounds with no prefill before the ring is lent; 0 lends
         /// it at the first round after every prefill.
-        expert_lend_after_rounds: Rounds = super::DEFAULT_EXPERT_LEND_AFTER_ROUNDS, between(0, 1_000_000), FLASH_NEXT_ONLY,
-            [Visible, Patchable, ReloadRequired];
+        expert_lend_after_rounds: Rounds = super::DEFAULT_EXPERT_LEND_AFTER_ROUNDS, between(0, 1_000_000), EXPERT_MODELS,
+            [Visible, Patchable, ReloadRequired, Scoped];
         /// The 27B's adaptation (ADR 0063): at more than one decode lane, a
         /// context the load lowers is kept only when the KV pool holds it and
         /// a spare reservation of this many tokens, room for a second request;
@@ -1241,7 +1244,7 @@ config_group! {
         /// after its other lines and the margin, less 256 MiB for the
         /// load, the whole ~29 GB table when that fits, never below the
         /// default. Unset, 1 GiB.
-        hot_bytes: Opt<HotBytes> = None, NO_RULE, FLASH_NEXT_ONLY, [Visible, Patchable, ReloadRequired];
+        hot_bytes: Opt<HotBytes> = None, NO_RULE, EXPERT_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
     }
 }
 
@@ -1392,7 +1395,7 @@ mod tests {
             let only = meta.applies == NEMOTRON_DIARIZATION_ONLY;
             assert_eq!(only, !shared.contains(&meta.name), "{}", meta.name);
             assert!(meta.visible && meta.patchable && !meta.reload_required && !meta.scoped, "{}", meta.name);
-            assert_eq!(meta.home_family(), None, "{} keeps its plain key", meta.name);
+            assert!(meta.homes().is_empty(), "{} keeps its plain key", meta.name);
             assert!(only == (meta.validator != NO_RULE) || meta.name == "min_speaker_seconds", "{} is bounded", meta.name);
         }
         let group = DiarizerGroup::default();

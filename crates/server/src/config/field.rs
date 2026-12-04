@@ -15,11 +15,11 @@ use serde_json::Value;
 
 /// Every model family a config value can be scoped to, in the order
 /// `help --fields` and the scoped-name tables list them.
-pub const FAMILIES: [ModelFamily; 2] = [ModelFamily::Qwen38_27b, ModelFamily::FlashNext];
+pub const FAMILIES: [ModelFamily; 3] = [ModelFamily::Qwen38_27b, ModelFamily::FlashNext, ModelFamily::Qwen4_35bA3b];
 
 /// The spelling of `family` as a config scope (spec config-v2/01 §Family
-/// scope): `qwen38` / `qwen38flashnext` in a flag or a file key,
-/// `QWEN38` / `QWEN38FLASHNEXT` in an env var.
+/// scope): `qwen38` / `qwen38flashnext` / `qwen435ba3b` in a flag or a file
+/// key, upper-case in an env var.
 ///
 /// Tied to [`ModelFamily`] by an exhaustive match rather than to a served
 /// model id: a family is one of a fixed few plain identifiers, while a model
@@ -36,7 +36,6 @@ pub fn scope(family: ModelFamily) -> &'static str {
         // their plain keys (spec speech/08), and no text model's section
         // holds one.
         ModelFamily::Nemotron3Diarization => "nemotron3diarization",
-        // Not in FAMILIES yet: GitHub #804 gives Qwen4-35B-A3B its settings.
         ModelFamily::Qwen4_35bA3b => "qwen435ba3b",
     }
 }
@@ -357,15 +356,30 @@ impl FieldMeta {
         format!("{}.{}.{}", self.group, scope(family), self.name)
     }
 
-    /// The one family a field only that family takes belongs to
-    /// (`Only([family])`), when it is a family with a config scope
-    /// ([`FAMILIES`]); `None` for a field more families take, and for one
-    /// only the diarizer takes, which keeps its plain key (spec speech/08).
-    pub fn home_family(&self) -> Option<ModelFamily> {
+    /// The families a field lives in the own sections of, never at its group
+    /// key, which a start of every family reads and one that does not take the
+    /// field refuses: those that take it, where some do not. Empty for a field
+    /// every family takes, for the vision ones, which a text model without a
+    /// vision tower ignores ([`Self::ignored_by`]), and for one only the
+    /// diarizer takes, which keeps its plain key (spec speech/08).
+    pub fn homes(&self) -> &'static [ModelFamily] {
         match self.applies {
-            Applicability::Only([family]) if FAMILIES.contains(family) => Some(*family),
-            _ => None,
+            Applicability::Only(families) if !self.is_vision_setting() && families.iter().all(|family| FAMILIES.contains(family)) => families,
+            _ => &[],
         }
+    }
+
+    /// The family whose section a value named at the group key belongs in
+    /// while `running` is served: `running` where it is one of the field's
+    /// [`Self::homes`], else the first of them; `None` for a field with none.
+    pub fn home_family(&self, running: Option<ModelFamily>) -> Option<ModelFamily> {
+        let homes = self.homes();
+        running.filter(|family| homes.contains(family)).or_else(|| homes.first().copied())
+    }
+
+    /// Whether the field is one of image input's ([`ModelFamily::WITH_VISION`]).
+    pub fn is_vision_setting(&self) -> bool {
+        matches!(self.group, "vision" | "media")
     }
 
     /// GitHub #729: whether the field is a draft setting, read only by a
@@ -378,29 +392,43 @@ impl FieldMeta {
     }
 
     /// GitHub #783: whether the field is one of the expert cache's levers
-    /// ([`super::EXPERT_CACHE_LEVERS`]), which only a Flash-Next load whose
-    /// experts stream runs. The 27B, which has no expert cache, ignores a
-    /// value named for it, neither refused nor dropped, as a Flash-Next load
-    /// whose cache holds every expert does (GitHub #729's rule).
+    /// ([`super::EXPERT_CACHE_LEVERS`]), which only a load whose experts
+    /// stream runs. The 27B, which has no expert cache, ignores a value named
+    /// for it, neither refused nor dropped, as a load whose cache holds every
+    /// expert does (GitHub #729's rule).
     pub fn is_expert_cache_lever(&self) -> bool {
         self.group == "vram" && super::EXPERT_CACHE_LEVERS.contains(&self.name)
     }
 
-    /// Whether a family that does not take the field ignores a value named
+    /// Whether `family`, which does not take the field, ignores a value named
     /// for it rather than refusing it at start or dropping it on a switch: a
-    /// draft setting ([`Self::is_draft_setting`]) or one of the expert
-    /// cache's levers ([`Self::is_expert_cache_lever`]).
-    pub fn ignored_where_not_taken(&self) -> bool {
-        self.is_draft_setting() || self.is_expert_cache_lever()
+    /// draft setting ([`Self::is_draft_setting`]), one of the expert cache's
+    /// levers ([`Self::is_expert_cache_lever`]), and on a text model without
+    /// a vision tower a vision setting (GitHub #804), named for the models
+    /// that take images.
+    pub fn ignored_by(&self, family: ModelFamily) -> bool {
+        let text_only = family.kind() == ModelKind::Text && !family.takes_images();
+        self.is_draft_setting() || self.is_expert_cache_lever() || (self.is_vision_setting() && text_only)
     }
 
     /// Whether a value of the field may sit in `family`'s own section (a
     /// file's `<group>.<family>.<field>`, an env var's `IGNIS_<FAMILY>_…`):
-    /// a scoped field in either family's, and a field only one family takes
-    /// in that family's — where `PATCH /v1/config` writes it, so that a start
-    /// of the other model from the same file never sees it.
+    /// a scoped field in that of a family that takes it, and one only some
+    /// families take in theirs — where `PATCH /v1/config` writes it, so that a
+    /// start of another model from the same file never sees it.
     pub fn takes_scope(&self, family: ModelFamily) -> bool {
-        self.scoped || self.home_family() == Some(family)
+        (self.scoped && self.applies.to(family)) || self.homes().contains(&family)
+    }
+
+    /// The families a scoped field has a flag of its own for: those that take
+    /// it; none for a field that is not scoped.
+    pub fn scoped_families(&self) -> impl Iterator<Item = ModelFamily> + '_ {
+        FAMILIES.into_iter().filter(|family| self.scoped && self.takes_scope(*family))
+    }
+
+    /// The flags that name the field for one family ([`Self::scoped_families`]).
+    pub fn scoped_flags(&self) -> Vec<String> {
+        self.scoped_families().map(|family| self.scoped_flag(family)).collect()
     }
 
     /// The description on one line: rustdoc's leading spaces trimmed, the

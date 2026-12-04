@@ -992,7 +992,7 @@ fn the_pinned_expert_budget_is_0_by_default_2_gib_under_the_rtx5090_profile_and_
     assert_eq!(from_file.pinned_expert_bytes, 1536 << 20);
     assert!(spelled(&from_file).starts_with("vram.pinned_expert_bytes (") && spelled(&from_file).contains("c.yaml"), "{}", spelled(&from_file));
     let meta = schema::field("vram", "pinned_expert_bytes").expect("declared");
-    assert!(meta.visible && meta.patchable && meta.reload_required && !meta.scoped);
+    assert!(meta.visible && meta.patchable && meta.reload_required && meta.scoped);
     assert!(served_model_for(&flag, ModelFamily::FlashNext).is_ok());
     let err = served_model_for(&flag, ModelFamily::Qwen38_27b).expect_err("no expert cache");
     assert!(err.0.contains("--vram-pinned-expert-bytes") && err.0.contains("27B"), "{}", err.0);
@@ -1053,7 +1053,7 @@ fn expert_rebalancing_is_on_by_default_and_flash_next_s() {
         "expert_rebalance_min_gain",
     ] {
         let meta = schema::field("vram", name).expect("declared");
-        assert!(meta.visible && meta.patchable && meta.reload_required && !meta.scoped, "{name}");
+        assert!(meta.visible && meta.patchable && meta.reload_required && meta.scoped, "{name}");
     }
     let env = env_map(&[("IGNIS_VRAM_EXPERT_EXTENT_BYTES", "96M")]);
     assert_eq!(
@@ -1158,7 +1158,7 @@ fn expert_lending_is_on_by_default_and_flash_next_s() {
     assert_eq!(from_file.expert_lend, Some(ExpertLend { after_rounds: 16, ..defaults }));
     for name in ["expert_lend", "expert_lend_after_rounds"] {
         let meta = schema::field("vram", name).expect("declared");
-        assert!(meta.visible && meta.patchable && meta.reload_required && !meta.scoped, "{name}");
+        assert!(meta.visible && meta.patchable && meta.reload_required && meta.scoped, "{name}");
     }
     assert!(refused(&["--vram-expert-lend-after-rounds", "2000000"]).contains("--vram-expert-lend-after-rounds"));
     assert!(served_model_for(&off, ModelFamily::FlashNext).is_ok());
@@ -2935,9 +2935,13 @@ fn every_profiles_effective_document_reads_back_under_every_backend() {
         for backend in &backends {
             let mut flags = vec!["--profile", name.as_str()];
             flags.extend_from_slice(backend);
-            for family in [ModelFamily::Qwen38_27b, ModelFamily::FlashNext] {
+            for family in field::FAMILIES {
                 let started = match config(&flags).for_family(family) {
                     Ok(started) => started,
+                    Err(e) if family == ModelFamily::Qwen4_35bA3b && (backend.contains(&"dflash2") || backend.contains(&"mtp")) => {
+                        assert!(e.0.contains("--spec-backend") && e.0.contains("Qwen4-35B-A3B"), "{flags:?}: {e}");
+                        continue;
+                    }
                     Err(e) if family == ModelFamily::FlashNext && backend.contains(&"dflash2") => {
                         assert!(e.0.contains("--spec-backend dflash2") && e.0.contains("Qwen3.8-Flash-Next drafts with mtp"), "{flags:?}: {e}");
                         continue;
@@ -3394,7 +3398,7 @@ fn a_patch_wins_over_the_command_line_and_is_validated_whole() {
 fn a_patch_of_the_diarizers_fields_is_taken_by_every_active_model_at_its_plain_key() {
     let patch = patch_of(&[("diarizer", "weak_boost_rate", "2"), ("diarizer", "live_chunk_frames", "30")]);
     for meta in [schema::field("diarizer", "weak_boost_rate").unwrap(), schema::field("diarizer", "live_chunk_frames").unwrap()] {
-        assert!(patch.homed().get(meta, None).is_some(), "{} stays at its group key", meta.file_key());
+        assert!(patch.homed(None).get(meta, None).is_some(), "{} stays at its group key", meta.file_key());
     }
     for family in [ModelFamily::Qwen38_27b, ModelFamily::FlashNext, ModelFamily::QwenImage21] {
         let running = config(&["--profile", "none"]).for_family(family).unwrap();
@@ -5572,4 +5576,82 @@ fn every_connector_field_resolves_by_precedence_and_neither_is_patchable() {
         assert_eq!(resolved(&from_flag), canonical(flag), "{name}: the flag over the env var");
     }
     assert_eq!(schema::field("connector", "allow_changes").unwrap().flag(), "--connector-allow-changes");
+}
+
+// ── Qwen4-35B-A3B's own settings (GitHub #804) ───────────────────────────
+
+/// A setting named for Qwen4-35B-A3B, by its flag, its env var or its section
+/// of the config file, is its own: the 27B and Flash-Next keep theirs, and
+/// what is named for Flash-Next never reaches it.
+#[test]
+fn qwen4_35b_a3b_has_settings_of_its_own() {
+    let qwen4 = ModelFamily::Qwen4_35bA3b;
+    let file = MemFiles::with(&[("c.yaml", "profile: none\nspec:\n  qwen435ba3b:\n    decode_lanes: 5\n")]);
+    for (flags, env, files) in [
+        (&["--profile", "none", "--qwen435ba3b-spec-decode-lanes", "5"][..], &[][..], MemFiles::default()),
+        (&["--profile", "none"], &[("IGNIS_QWEN435BA3B_SPEC_DECODE_LANES", "5")], MemFiles::default()),
+        (&["--config", "c.yaml"], &[], file),
+    ] {
+        let started = with_files(flags, env_map(env), &files).unwrap();
+        let lanes = |family: ModelFamily| started.for_family(family).unwrap().settings().spec.decode_lanes;
+        assert_eq!((lanes(qwen4), lanes(ModelFamily::FlashNext), lanes(ModelFamily::Qwen38_27b)), (Some(5), None, None), "{flags:?}");
+    }
+    let tuned = config(&["--profile", "none", "--qwen38flashnext-spec-decode-lanes", "1", "--qwen38flashnext-model-max-context", "65536"]);
+    let untouched = config(&["--profile", "none"]).for_family(qwen4).unwrap();
+    assert_eq!(tuned.for_family(qwen4).unwrap().settings(), untouched.settings());
+}
+
+/// Its context is trained to 1,048,576 tokens, so `auto` rotates no request by
+/// YaRN, where Flash-Next's is past 262,144.
+#[test]
+fn qwen4_35b_a3bs_whole_trained_context_needs_no_yarn() {
+    for context in ["262144", "524288", "1048576"] {
+        let started = config(&["--profile", "none", "--model-max-context", context]);
+        let of = |family: ModelFamily| started.for_family(family).unwrap().rope_scaling;
+        assert_eq!(of(ModelFamily::Qwen4_35bA3b), RopeScaling::NONE, "{context}");
+        assert_eq!(of(ModelFamily::FlashNext) == RopeScaling::NONE, context == "262144", "{context}");
+    }
+}
+
+/// The settings of the expert cache and of the n-gram table are each model's
+/// own that has them (Flash-Next and Qwen4-35B-A3B), by its flag, its env var
+/// and its section: the profile's, measured on Flash-Next, is Flash-Next's, and
+/// a live change or a file written while one is served leaves the other alone.
+#[test]
+fn the_expert_settings_are_each_models_own() {
+    let qwen4 = ModelFamily::Qwen4_35bA3b;
+    let pinned = |config: &Config, family: ModelFamily| config.for_family(family).unwrap().pinned_expert_bytes;
+    let profile = config(&["--profile", "rtx5090"]);
+    assert_eq!((pinned(&profile, ModelFamily::FlashNext), pinned(&profile, qwen4)), (2 * GIB, 0));
+    for (flags, env, files) in [
+        (&["--profile", "none", "--qwen435ba3b-vram-pinned-expert-bytes", "1G"][..], &[][..], MemFiles::default()),
+        (&["--profile", "none"], &[("IGNIS_QWEN435BA3B_VRAM_PINNED_EXPERT_BYTES", "1G")], MemFiles::default()),
+        (&["--config", "c.yaml"], &[], MemFiles::with(&[("c.yaml", "profile: none
+vram:
+  qwen435ba3b:
+    pinned_expert_bytes: 1G
+")])),
+    ] {
+        let started = with_files(flags, env_map(env), &files).unwrap();
+        assert_eq!((pinned(&started, qwen4), pinned(&started, ModelFamily::FlashNext)), (GIB, 0), "{flags:?}");
+    }
+    let patch = patch_of(&[("vram", "pinned_expert_bytes", "3G")]);
+    for (running, other) in [(qwen4, ModelFamily::FlashNext), (ModelFamily::FlashNext, qwen4)] {
+        let patched = config(&["--profile", "none"]).for_family(running).unwrap().with_patch(&patch).unwrap();
+        assert_eq!((patched.pinned_expert_bytes, pinned(&patched, other)), (3 * GIB, 0), "patched on {running:?}");
+        let document = file::effective_document(&patched);
+        assert!(document["vram"].get("pinned_expert_bytes").is_none(), "a start of the 27B reads the group: {document}");
+        assert_eq!(document["vram"][field::scope(running)]["pinned_expert_bytes"], "3G", "{document}");
+        patched.for_family(ModelFamily::Qwen38_27b).unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+/// Vision settings named for every model are the models' that take images: a
+/// start of Qwen4-35B-A3B ignores them, and takes none of its own.
+#[test]
+fn qwen4_35b_a3b_ignores_the_vision_settings_of_the_other_models() {
+    let started = config(&["--profile", "none", "--vision-enabled", "--vision-max-tokens", "8192", "--media-cache-mib", "64"]);
+    assert_eq!(started.for_family(ModelFamily::Qwen4_35bA3b).unwrap().vision, None);
+    assert!(started.for_family(ModelFamily::Qwen38_27b).unwrap().vision.is_some());
+    assert!(refused(&["--qwen435ba3b-vision-enabled"]).contains("unrecognized"), "no setting of its own");
 }

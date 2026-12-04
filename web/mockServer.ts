@@ -272,7 +272,7 @@ export function createServerSim() {
 
   // The kind a family's own id names (`ModelFamily::of_model_id`): all the
   // server says of a model it has not loaded, since it reads no header there.
-  const FAMILY_KINDS: Record<string, string> = { "qwen3.8-27b": "text", "qwen3.8-flash-next": "text", "ignis-image-2.1-turbo": "image" };
+  const FAMILY_KINDS: Record<string, string> = { "qwen3.8-27b": "text", "qwen3.8-flash-next": "text", "qwen4-35b-a3b": "text", "ignis-image-2.1-turbo": "image" };
   // The servable rest of GET /v1/models (spec model-switch/03): every row on
   // disk but the loaded one, in catalog order.
   const servable = () =>

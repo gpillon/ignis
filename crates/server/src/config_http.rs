@@ -80,8 +80,9 @@ impl ConfigState {
     /// config-v2/02 §`PATCH` step 5), by [`file::rewrite`] — the merge
     /// `config patch` writes with.
     ///
-    /// A field only one family takes goes under that family's own section,
-    /// never the general one, its value and its removal alike
+    /// A field only some families take goes under the own section of one of
+    /// them (the running one's where it takes the field), never the general
+    /// one, its value and its removal alike
     /// ([`Layer::homed`], as the running configuration applies it): it can
     /// only ever apply to that family, so there it is both right and enough,
     /// and a start of the other model from the same file never sees it
@@ -97,7 +98,7 @@ impl ConfigState {
         let Some(path) = current.file_path() else {
             return Persisted::No(NO_FILE.to_owned());
         };
-        let patch = patch.homed();
+        let patch = patch.homed(current.basis.family());
         let removals = patch.removals().map(|(meta, family, _)| (meta, family)).collect();
         let written = file::changes_of(&patch)
             .and_then(|changes| file::rewrite(&*self.files, path, changes, removals, None))
@@ -190,7 +191,7 @@ pub const STATUS_HEADER: &str = "ignis-model-status";
     tag = "config",
     operation_id = "get_config",
     summary = "The running configuration",
-    description = "The configuration in force, in the config file's own shape: `<group>: { <field>: value }`, with a `qwen38` / `qwen38flashnext` section beside a group's fields wherever a model family's value differs. A group key is the shared value, resolved for no family; a family's section (the loaded model's too) holds its own values, so what the loaded model runs with is its section's, else the group's. Every live change is on top.\n\nOnly fields declared visible appear: a hidden field (the API key) is absent, not masked. `ignis-server help --fields` lists every field and whether it is shown.\n\nAnswers during a model switch too: until the switch lands it shows the configuration still running, and the `ignis-model-status` header says `switching` (as `GET /v1/models` reports it).\n\n`?format=yaml` answers the same configuration as the config file it amounts to: `application/yaml`, the text `ignis-server config print` writes for it, without the hidden fields. It is the configuration in force — live changes included — not the file on disk, whose comments it does not carry.",
+    description = "The configuration in force, in the config file's own shape: `<group>: { <field>: value }`, with a `qwen38` / `qwen38flashnext` / `qwen435ba3b` section beside a group's fields wherever a model family's value differs. A group key is the shared value, resolved for no family; a family's section (the loaded model's too) holds its own values, so what the loaded model runs with is its section's, else the group's. Every live change is on top.\n\nOnly fields declared visible appear: a hidden field (the API key) is absent, not masked. `ignis-server help --fields` lists every field and whether it is shown.\n\nAnswers during a model switch too: until the switch lands it shows the configuration still running, and the `ignis-model-status` header says `switching` (as `GET /v1/models` reports it).\n\n`?format=yaml` answers the same configuration as the config file it amounts to: `application/yaml`, the text `ignis-server config print` writes for it, without the hidden fields. It is the configuration in force — live changes included — not the file on disk, whose comments it does not carry.",
     params(("format" = inline(Option<ConfigFormat>), Query, description = "The answer's format, JSON when absent; any other value is `400 config_invalid`.")),
     responses(
         (status = 200, description = "The running configuration.",
@@ -297,9 +298,9 @@ pub(crate) struct FieldDeclaration {
     /// bf16, hq-e8-2b`); empty with no rule.
     rule_text: String,
     /// `null` for a field every family takes, else the scope names
-    /// (`qwen38`, `qwen38flashnext`) of the families that do.
+    /// (`qwen38`, `qwen38flashnext`, `qwen435ba3b`) of the families that do.
     families: Option<Vec<String>>,
-    /// The field may be given per family, in a `qwen38` / `qwen38flashnext`
+    /// The field may be given per family, in a `qwen38` / `qwen38flashnext` / `qwen435ba3b`
     /// section beside the group's own value.
     scoped: bool,
     /// `PATCH /v1/config` may change it; else it is set at start.
@@ -456,7 +457,7 @@ pub(crate) struct OriginRow {
     /// The field, as a config file keys it (`reuse.kv_host_pool_bytes`).
     key: String,
     /// `null` for the shared value (the group key), else the scope name of
-    /// a family that takes the field (`qwen38`, `qwen38flashnext`).
+    /// a family that takes the field (`qwen38`, `qwen38flashnext`, `qwen435ba3b`).
     scope: Option<&'static str>,
     /// The source of the value that resolves in this scope.
     source: OriginSource,
@@ -521,7 +522,7 @@ fn visible_origins(config: &Config) -> Vec<OriginRow> {
     tag = "config",
     operation_id = "get_config_origins",
     summary = "Where each configuration value comes from",
-    description = "One row per field `GET /v1/config` shows and per scope: `scope: null` for the shared value (the group key), then one row per model family that takes the field (`qwen38`, `qwen38flashnext`). `source` is where the value in force in that scope comes from: `default` (the hardcoded default), `profile` (the hardware profile in use, a default and never an override), `card` (the card the start read, which decided a value no one named: the prompt attention's FP16 band on a card below compute capability 12.0), `file` (the config file), `env`, `flag`, or `live` (a `PATCH /v1/config` since the server started). `scoped` is true when the value was set for that family itself — a family section of the file or of the profile, a `--<family>-…` flag, an `IGNIS_<FAMILY>_…` env var, a live family value. `spelling` names where, as the startup log does: the flag, the env var, the file key and the file's path, the profile's name, or the card's name and compute capability; it is absent for a default and a live change.\n\nThe value each row describes is the one `GET /v1/config` shows in that scope: one resolution decides both. A family's own value from the file or a live change (`scoped`, `source` `file` or `live`) is the operator's: a patched group value does not reach that family, and a `null` in the family's section removes it. A family's value from a profile, a flag or an env var is not removed by a `null`: a patched group value replaces it while the server runs, and a flag or an env var takes it back at the next start (`shadowed_at_restart` says so).\n\nAnswers during a model switch, showing the configuration still running.",
+    description = "One row per field `GET /v1/config` shows and per scope: `scope: null` for the shared value (the group key), then one row per model family that takes the field (`qwen38`, `qwen38flashnext`, `qwen435ba3b`). `source` is where the value in force in that scope comes from: `default` (the hardcoded default), `profile` (the hardware profile in use, a default and never an override), `card` (the card the start read, which decided a value no one named: the prompt attention's FP16 band on a card below compute capability 12.0), `file` (the config file), `env`, `flag`, or `live` (a `PATCH /v1/config` since the server started). `scoped` is true when the value was set for that family itself — a family section of the file or of the profile, a `--<family>-…` flag, an `IGNIS_<FAMILY>_…` env var, a live family value. `spelling` names where, as the startup log does: the flag, the env var, the file key and the file's path, the profile's name, or the card's name and compute capability; it is absent for a default and a live change.\n\nThe value each row describes is the one `GET /v1/config` shows in that scope: one resolution decides both. A family's own value from the file or a live change (`scoped`, `source` `file` or `live`) is the operator's: a patched group value does not reach that family, and a `null` in the family's section removes it. A family's value from a profile, a flag or an env var is not removed by a `null`: a patched group value replaces it while the server runs, and a flag or an env var takes it back at the next start (`shadowed_at_restart` says so).\n\nAnswers during a model switch, showing the configuration still running.",
     responses(
         (status = 200, description = "Each visible field's origin, shared value first, then each family's.", body = OriginList),
         (status = 401, description = "The server was started with an API key and the request carried no matching bearer token.", body = ApiError),
@@ -766,7 +767,7 @@ fn check_speech(server: &Server, next: &Config, patch: &Layer) -> Result<(), Str
     tag = "config",
     operation_id = "patch_config",
     summary = "Change the running configuration",
-    description = "The body is a partial config document in the config file's own shape — only the fields being changed, a `qwen38` / `qwen38flashnext` section for a family's own value. Each value is checked as the config file's would be; a field the loaded model's family cannot take, or one not patchable (the API key, the bind addresses, the Playground), refuses the **whole** patch, nothing in it applied. `switch.known_models` adds to the models already known.\n\nA `null` removes the key (JSON merge patch): in a family's section, that family's own value, so the group's applies to it again; at a group key, the group's value, so the profile's or the hardcoded default applies — or a flag or an env var that sets the field, which outranks the file (named in `shadowed_at_restart`). The value in force after a removal is the one a start from the rewritten file resolves; the file loses the key, and a family section or group left empty with it. A removal of a key nothing sets changes nothing. Only a field may be `null`, not a whole group or section. A field only one family takes is set and removed in that family's section, whichever key names it — in the configuration running as in the file.\n\nApplied one way, never two. When nothing the patch changes for the loaded model needs a reload — its fields take effect live (the request timeout, the message policies, the thinking defaults, the model switch's own knobs), or the reload fields it names resolve as before for the loaded model's family (a value in the other family's section, a group value the loaded family overrides in its own) — it takes effect at once, no model touched: `200`, with the configuration now running; a value for the other family is used when that family next loads. When a reload field resolves differently for the loaded model, the whole patch — its other fields included — goes through a reload of the loaded model with the patched configuration: the same switch `POST /v1/models/switch` runs, `202` at once, every other `/v1` route answering `503 model_switching` until it lands, and `GET /v1/models` reporting it. A reload that fails leaves the previous model serving with the previous configuration.\n\nA change is written to the config file in use once it has taken — at once, or when the reloaded model serves — keeping every other key in the file. With no config file in use it still applies, and `persisted: false` says why. `shadowed_at_restart` names the fields a flag or an env var also sets — for a group key, a model family's own `--<family>-…` flag or `IGNIS_<FAMILY>_…` variable too: they outrank the file at the next start.",
+    description = "The body is a partial config document in the config file's own shape — only the fields being changed, a `qwen38` / `qwen38flashnext` / `qwen435ba3b` section for a family's own value. Each value is checked as the config file's would be; a field the loaded model's family cannot take, or one not patchable (the API key, the bind addresses, the Playground), refuses the **whole** patch, nothing in it applied. `switch.known_models` adds to the models already known.\n\nA `null` removes the key (JSON merge patch): in a family's section, that family's own value, so the group's applies to it again; at a group key, the group's value, so the profile's or the hardcoded default applies — or a flag or an env var that sets the field, which outranks the file (named in `shadowed_at_restart`). The value in force after a removal is the one a start from the rewritten file resolves; the file loses the key, and a family section or group left empty with it. A removal of a key nothing sets changes nothing. Only a field may be `null`, not a whole group or section. A field only one family takes is set and removed in that family's section, whichever key names it — in the configuration running as in the file.\n\nApplied one way, never two. When nothing the patch changes for the loaded model needs a reload — its fields take effect live (the request timeout, the message policies, the thinking defaults, the model switch's own knobs), or the reload fields it names resolve as before for the loaded model's family (a value in the other family's section, a group value the loaded family overrides in its own) — it takes effect at once, no model touched: `200`, with the configuration now running; a value for the other family is used when that family next loads. When a reload field resolves differently for the loaded model, the whole patch — its other fields included — goes through a reload of the loaded model with the patched configuration: the same switch `POST /v1/models/switch` runs, `202` at once, every other `/v1` route answering `503 model_switching` until it lands, and `GET /v1/models` reporting it. A reload that fails leaves the previous model serving with the previous configuration.\n\nA change is written to the config file in use once it has taken — at once, or when the reloaded model serves — keeping every other key in the file. With no config file in use it still applies, and `persisted: false` says why. `shadowed_at_restart` names the fields a flag or an env var also sets — for a group key, a model family's own `--<family>-…` flag or `IGNIS_<FAMILY>_…` variable too: they outrank the file at the next start.",
     request_body(content = ConfigDocument, description = "The fields to change, nested as the config file nests them."),
     responses(
         (status = 200, description = "Applied live.", body = PatchApplied),
@@ -896,11 +897,11 @@ mod tests {
         assert!(!document.to_string().contains("sk-secret"));
         assert_eq!(document["server"]["bind"], "127.0.0.1:7777");
         for meta in all_fields() {
-            // A field only one family takes lives in that family's own
-            // section, never the general one (GitHub #311's family-section
-            // fix, also `effective_document`'s).
-            let present = match meta.home_family() {
-                Some(family) => document[meta.group].get(scope(family)).and_then(|s| s.get(meta.name)).is_some(),
+            // A field only some families take lives in their own sections,
+            // never the general one (GitHub #311's family-section fix, also
+            // `effective_document`'s).
+            let present = match meta.homes().first() {
+                Some(family) => document[meta.group].get(scope(*family)).and_then(|s| s.get(meta.name)).is_some(),
                 None => document[meta.group].get(meta.name).is_some(),
             };
             assert_eq!(present, meta.visible, "{}", meta.file_key());
