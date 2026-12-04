@@ -204,7 +204,7 @@ struct GdnWeights {
   Linear in_proj_z;    // [6144, hidden]
   Linear in_proj_a;    // [value_heads, hidden] (FP8: 48 rows reach the converter's FP8 minimum)
   Linear in_proj_b;    // [value_heads, hidden]
-  const void *conv = nullptr;     // BF16 conv1d [10240][kernel]
+  const void *conv = nullptr;     // BF16 conv1d [conv channels][kernel]
   const void *a_log = nullptr;    // BF16 [value_heads]
   const void *dt_bias = nullptr;  // BF16 [value_heads]
   const void *norm = nullptr;     // BF16 [gdn_head_dim], plain weight, sigmoid gate
@@ -275,8 +275,8 @@ struct VerifyRecords {
   const int32_t *valid_columns = nullptr;  // DEVICE [lanes]: extent + 1, in [1, tokens]
   int32_t rows = 0;                         // the rows the records hold: a call's lanes * tokens at most
   // GDN layer `ordinal`'s records start at these + ordinal * gdn_layer_bytes: key BF16
-  // [rows][16][128], value BF16 [rows][48][128], {g, beta} fp32 pairs [rows][48], conv inputs BF16
-  // [rows][10240] (the vendored replay record's layouts, and our fold's).
+  // [rows][16][128], value BF16 [rows][value heads][128], {g, beta} fp32 pairs [rows][value heads],
+  // conv inputs BF16 [rows][conv channels] (the vendored replay record's layouts, and our fold's).
   void *gdn_key = nullptr;
   void *gdn_value = nullptr;
   void *gdn_gate = nullptr;

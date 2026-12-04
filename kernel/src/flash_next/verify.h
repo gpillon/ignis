@@ -112,6 +112,7 @@ struct State {
   uint32_t lanes = 0;  // the load's decode lanes
   int32_t attention_layers = 0;
   int32_t gdn_layers = 0;
+  int32_t gdn_value_heads = 0;
   bool mtp = false;
   // GitHub #558: the sections keep an incomplete block's AxisRecord in its key slot (a vision
   // load), which the pass may replace with a key the commit then rejects: save keeps it, restore

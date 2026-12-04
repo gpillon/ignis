@@ -36,6 +36,7 @@
 #include "flash_next/verify.h"
 
 #include "flash_next_s2_test_common.h"
+#include "flash_next_test_geometry.h"
 #include "ignis_fp8_linear.h"
 
 #include "core/arena.h"
@@ -57,10 +58,10 @@ namespace fn = ignis::flash_next;
 
 namespace {
 
-constexpr int H = 2560;
-constexpr int C = fn::gdn::kConvChannels;
-constexpr int VW = fn::gdn::kValueWidth;
-constexpr int VH = fn::gdn::kValueHeads;
+constexpr int H = test_geometry::kHidden;
+constexpr int VH = test_geometry::kGdnValueHeads;
+constexpr int C = fn::gdn::conv_channels(VH);
+constexpr int VW = fn::gdn::value_width(VH);
 constexpr int D = fn::gdn::kHeadDim;
 constexpr int kSlots = 4;
 // Two lanes of kColumns are 8 rows: the widest round the default row budget (8) allows at a full

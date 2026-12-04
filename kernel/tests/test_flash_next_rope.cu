@@ -1,7 +1,7 @@
 // ADR 0059 (spec rope-scaling/02, ACs 7-8): Flash-Next's two rope sites under a YaRN table --
 // OURS. At factor 4 (theta 1e7, rotary 64 of each head, 262,144 original positions):
 //
-//   prepare   qsa::prepare (prepare_kernel: the norms and rope of the 24 query heads and 2 key
+//   prepare   qsa::prepare (prepare_kernel: the norms and rope of the model's query heads and 2 key
 //             heads) at positions 0, 262,143, 262,144, 589,823 and 1,048,575;
 //   queries   indexer::prepare_queries (rope_row on the 4 query heads) at the same positions;
 //   keys      indexer::append_keys (rope_row on a pooled block key, at its block's first
@@ -33,6 +33,7 @@
 #include "flash_next/qsa.h"
 
 #include "flash_next_s2_test_common.h"
+#include "flash_next_test_geometry.h"
 
 #include "core/arena.h"
 
@@ -54,6 +55,7 @@ namespace qsa = ignis::flash_next::qsa;
 
 namespace {
 
+constexpr int QH = test_geometry::kQueryHeads;
 constexpr float kEps = 1e-6F;
 constexpr int kIxHd = ix::kHeadDim;
 constexpr int kIxHeads = 4;
@@ -75,8 +77,8 @@ constexpr int kBlockTopk = 512;
 
 fn::Geometry geometry() {
   fn::Geometry g;
-  g.hidden = 2560;
-  g.q_heads = qsa::kQHeads;
+  g.hidden = test_geometry::kHidden;
+  g.q_heads = QH;
   g.kv_heads = qsa::kKvHeads;
   g.head_dim = qsa::kHeadDim;
   g.rotary_dim = 64;
@@ -268,17 +270,17 @@ int main() {
   DeviceBytes d_slots(64 * 4), d_positions(64 * 4);
   upload(d_slots, std::vector<int32_t>{0, 1, 2, 3, 4});
 
-  // ---- prepare: the QSA's 24 query heads and 2 key heads -----------------------------------
+  // ---- prepare: the QSA's query heads and 2 key heads -----------------------------------
   {
     constexpr int D = qsa::kHeadDim;
-    const std::vector<uint16_t> qg = grid(11, static_cast<std::size_t>(kPositions) * qsa::kQProjWidth);
+    const std::vector<uint16_t> qg = grid(11, static_cast<std::size_t>(kPositions) * qsa::q_proj_width(QH));
     const std::vector<uint16_t> k = grid(12, static_cast<std::size_t>(kPositions) * qsa::kKvWidth);
     const std::vector<uint16_t> q_norm = norm_weights(13, D), k_norm = norm_weights(14, D);
     auto d_qg = device_copy(qg);
     auto d_k = device_copy(k);
     auto d_q_norm = device_copy(q_norm);
     auto d_k_norm = device_copy(k_norm);
-    DeviceBytes d_q(static_cast<std::size_t>(kPositions) * qsa::kOutWidth * 2);
+    DeviceBytes d_q(static_cast<std::size_t>(kPositions) * qsa::out_width(QH) * 2);
     upload(d_positions, std::vector<int32_t>(kRowPositions, kRowPositions + kPositions));
     fn::Batch batch;
     batch.lanes = kPositions;
@@ -287,13 +289,13 @@ int main() {
     IX_OK(qsa::prepare(g, rope, d_q_norm->p, d_k_norm->p, batch, d_qg->as<__nv_bfloat16>(), d_q.as<__nv_bfloat16>(),
                        d_k->as<__nv_bfloat16>(), stream));
     MOE_CUDA(cudaStreamSynchronize(stream));
-    const auto q_out = download<uint16_t>(d_q.p, static_cast<std::size_t>(kPositions) * qsa::kOutWidth);
+    const auto q_out = download<uint16_t>(d_q.p, static_cast<std::size_t>(kPositions) * qsa::out_width(QH));
     const auto k_out = download<uint16_t>(d_k->p, static_cast<std::size_t>(kPositions) * qsa::kKvWidth);
     Tally tally;
     for (int r = 0; r < kPositions; ++r) {
-      for (int h = 0; h < qsa::kQHeads; ++h) {
-        const std::vector<float> n = norm(widen(&qg[(static_cast<std::size_t>(r) * qsa::kQHeads + h) * 2 * D], D), q_norm);
-        tally.add(&q_out[(static_cast<std::size_t>(r) * qsa::kQHeads + h) * D], restate(n, rope, kRowPositions[r]),
+      for (int h = 0; h < QH; ++h) {
+        const std::vector<float> n = norm(widen(&qg[(static_cast<std::size_t>(r) * QH + h) * 2 * D], D), q_norm);
+        tally.add(&q_out[(static_cast<std::size_t>(r) * QH + h) * D], restate(n, rope, kRowPositions[r]),
                   restate(n, linear, kRowPositions[r]));
       }
       for (int h = 0; h < qsa::kKvHeads; ++h) {
@@ -314,7 +316,7 @@ int main() {
   {
     constexpr int D = qsa::kHeadDim;
     constexpr int kRows = 8;
-    const std::vector<uint16_t> qg = grid(31, static_cast<std::size_t>(kRows) * qsa::kQProjWidth);
+    const std::vector<uint16_t> qg = grid(31, static_cast<std::size_t>(kRows) * qsa::q_proj_width(QH));
     const std::vector<uint16_t> k = grid(32, static_cast<std::size_t>(kRows) * qsa::kKvWidth);
     const std::vector<uint16_t> q_norm = norm_weights(33, D), k_norm = norm_weights(34, D);
     auto d_q_norm = device_copy(q_norm);
@@ -329,19 +331,19 @@ int main() {
     const auto run = [&](const fn::Batch &batch) {
       auto d_qg = device_copy(qg);
       auto d_k = device_copy(k);
-      DeviceBytes d_q(static_cast<std::size_t>(kRows) * qsa::kOutWidth * 2);
+      DeviceBytes d_q(static_cast<std::size_t>(kRows) * qsa::out_width(QH) * 2);
       IX_OK(qsa::prepare(g, rope, d_q_norm->p, d_k_norm->p, batch, d_qg->as<__nv_bfloat16>(),
                          d_q.as<__nv_bfloat16>(), d_k->as<__nv_bfloat16>(), stream));
       MOE_CUDA(cudaStreamSynchronize(stream));
-      return Out{download<uint16_t>(d_q.p, static_cast<std::size_t>(kRows) * qsa::kOutWidth),
+      return Out{download<uint16_t>(d_q.p, static_cast<std::size_t>(kRows) * qsa::out_width(QH)),
                  download<uint16_t>(d_k->p, static_cast<std::size_t>(kRows) * qsa::kKvWidth)};
     };
     // Every head of row r against its restatement at `want` and, for the tally's bar, at `other`.
     const auto tally_row = [&](Tally &tally, const Out &out, int r, const std::array<int32_t, 3> &want,
                                const std::array<int32_t, 3> &other) {
-      for (int h = 0; h < qsa::kQHeads; ++h) {
-        const std::vector<float> n = norm(widen(&qg[(static_cast<std::size_t>(r) * qsa::kQHeads + h) * 2 * D], D), q_norm);
-        tally.add(&out.q[(static_cast<std::size_t>(r) * qsa::kQHeads + h) * D], restate_axes(n, rope, want),
+      for (int h = 0; h < QH; ++h) {
+        const std::vector<float> n = norm(widen(&qg[(static_cast<std::size_t>(r) * QH + h) * 2 * D], D), q_norm);
+        tally.add(&out.q[(static_cast<std::size_t>(r) * QH + h) * D], restate_axes(n, rope, want),
                   restate_axes(n, rope, other));
       }
       for (int h = 0; h < qsa::kKvHeads; ++h) {
@@ -373,10 +375,10 @@ int main() {
     for (int r = 0; r < kRows; ++r) {
       tally_row(tally, three, r, axes[r], flat(1000 + r));
       // The pairs on axes 1 and 2 (i % 3 != 0) are not where axis 0's position puts them.
-      for (int h = 0; h < qsa::kQHeads; ++h) {
-        const std::vector<float> n = norm(widen(&qg[(static_cast<std::size_t>(r) * qsa::kQHeads + h) * 2 * D], D), q_norm);
+      for (int h = 0; h < QH; ++h) {
+        const std::vector<float> n = norm(widen(&qg[(static_cast<std::size_t>(r) * QH + h) * 2 * D], D), q_norm);
         const Restated t_only = restate_axes(n, rope, flat(axes[r][0]));
-        const uint16_t *got = &three.q[(static_cast<std::size_t>(r) * qsa::kQHeads + h) * D];
+        const uint16_t *got = &three.q[(static_cast<std::size_t>(r) * QH + h) * D];
         for (int i = 0; i < 32; ++i) {
           if (i % 3 == 0) continue;
           for (int d : {i, i + 32}) {
@@ -451,7 +453,7 @@ int main() {
     // One source at a time: a batch naming both is refused.
     fn::Batch both = span;
     both.rope_deltas = d_deltas.as<int32_t>();
-    DeviceBytes d_q(static_cast<std::size_t>(kRows) * qsa::kOutWidth * 2);
+    DeviceBytes d_q(static_cast<std::size_t>(kRows) * qsa::out_width(QH) * 2);
     auto d_qg = device_copy(qg);
     auto d_k = device_copy(k);
     check(qsa::prepare(g, rope, d_q_norm->p, d_k_norm->p, both, d_qg->as<__nv_bfloat16>(), d_q.as<__nv_bfloat16>(),

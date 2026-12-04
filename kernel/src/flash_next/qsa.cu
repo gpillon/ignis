@@ -17,6 +17,7 @@
 #include "qsa.h"
 
 #include "fusion.h"
+#include "heads.h"
 #include "rope.cuh"
 
 #include "ignis_fp8_linear.h"
@@ -72,8 +73,9 @@ __device__ __forceinline__ int32_t rotation_position(const PrepareArgs &a, int32
   return a.rope_deltas != nullptr ? position + a.rope_deltas[row / a.tokens] : position;
 }
 
-// One warp per (row, head) of the 24 query heads and the 2 key heads; lane l holds elements
+// One warp per (row, head) of the query heads and the 2 key heads; lane l holds elements
 // l + 32 s, so rope pair (i, i + 32) is lane i's x[0], x[1].
+template <int32_t kQHeads>
 __global__ void __launch_bounds__((kQHeads + kKvHeads) * 32) prepare_kernel(PrepareArgs a) {
   const int32_t row = static_cast<int32_t>(blockIdx.x);
   const int warp = static_cast<int>(threadIdx.x >> 5);
@@ -205,9 +207,9 @@ Status launched(const char *what) { return cudaPeekAtLastError() == cudaSuccess 
 constexpr std::size_t aligned(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 
 // The call's activations, in allocation order: qg, k, v, q, out.
-std::size_t activation_bytes(int32_t rows) {
+std::size_t activation_bytes(int32_t q_heads, int32_t rows) {
   const auto r = static_cast<std::size_t>(rows) * sizeof(__nv_bfloat16);
-  return aligned(r * kQProjWidth) + 2 * aligned(r * kKvWidth) + 2 * aligned(r * kOutWidth);
+  return aligned(r * q_proj_width(q_heads)) + 2 * aligned(r * kKvWidth) + 2 * aligned(r * out_width(q_heads));
 }
 
 bool shaped(const Linear &l, int32_t rows, int32_t cols) {
@@ -217,8 +219,9 @@ bool shaped(const Linear &l, int32_t rows, int32_t cols) {
 }  // namespace
 
 Status check_geometry(const Geometry &g) {
-  if (g.q_heads != kQHeads || g.kv_heads != kKvHeads || g.head_dim != kHeadDim || g.rotary_dim != kRotaryDim) {
-    return "qsa: the attention is written for 24 query heads, 2 KV heads of 256, rotary 64";
+  const bool q_heads = g.q_heads == kFlashNextHeads.q_heads || g.q_heads == kQwen4Heads.q_heads;
+  if (!q_heads || g.kv_heads != kKvHeads || g.head_dim != kHeadDim || g.rotary_dim != kRotaryDim) {
+    return "qsa: the attention is written for 24 or 16 query heads, 2 KV heads of 256, rotary 64";
   }
   if (g.hidden <= 0 || g.hidden % 64 != 0) return "qsa: hidden must be a positive multiple of 64";
   return nullptr;
@@ -234,7 +237,14 @@ Status prepare(const Geometry &g, const indexer::Rope &rope, const void *q_norm,
   PrepareArgs a{rope, static_cast<const __nv_bfloat16 *>(q_norm), static_cast<const __nv_bfloat16 *>(k_norm),
                 batch.positions, batch.rope_positions, batch.rope_deltas, batch.rows(), batch.tokens,
                 g.rms_norm_eps, qg, q, k};
-  prepare_kernel<<<batch.rows(), (kQHeads + kKvHeads) * 32, 0, stream>>>(a);
+  const int32_t threads = (g.q_heads + kKvHeads) * 32;
+  if (g.q_heads == kFlashNextHeads.q_heads) {
+    prepare_kernel<kFlashNextHeads.q_heads><<<batch.rows(), threads, 0, stream>>>(a);
+  } else if (g.q_heads == kQwen4Heads.q_heads) {
+    prepare_kernel<kQwen4Heads.q_heads><<<batch.rows(), threads, 0, stream>>>(a);
+  } else {
+    return "qsa prepare: written for 24 or 16 query heads";
+  }
   return launched("qsa prepare: launch failed");
 }
 
@@ -266,8 +276,8 @@ Status append(const Geometry &g, const Kv &kv, const Batch &batch, const __nv_bf
   return "qsa append: unknown KV format";
 }
 
-Status gate(const Batch &batch, const __nv_bfloat16 *qg, __nv_bfloat16 *out, cudaStream_t stream) {
-  const int64_t chunks = static_cast<int64_t>(batch.rows()) * kOutWidth / 8;
+Status gate(const Geometry &g, const Batch &batch, const __nv_bfloat16 *qg, __nv_bfloat16 *out, cudaStream_t stream) {
+  const int64_t chunks = static_cast<int64_t>(batch.rows()) * out_width(g.q_heads) / 8;
   if (chunks <= 0) return "qsa gate: an empty batch";
   gate_kernel<<<static_cast<unsigned>((chunks + 255) / 256), 256, 0, stream>>>(qg, out, chunks);
   return launched("qsa gate: launch failed");
@@ -281,10 +291,11 @@ int32_t run(const Geometry &g, const Kv &kv, const indexer::Rope &rope, const Qs
   };
   if (const Status st = check_geometry(g)) return fail(st);
   if (const sparse::Status st = sparse::check_geometry(g)) return fail(st);
+  const int32_t q_width = q_proj_width(g.q_heads), o_width = out_width(g.q_heads);
   const int32_t rows = batch.rows();
   if (rows <= 0 || x == nullptr || y == nullptr) return fail("an empty batch or null activations");
-  if (!shaped(w.q_proj, kQProjWidth, g.hidden) || !shaped(w.k_proj, kKvWidth, g.hidden) ||
-      !shaped(w.v_proj, kKvWidth, g.hidden) || !shaped(w.o_proj, g.hidden, kOutWidth) || w.q_norm == nullptr ||
+  if (!shaped(w.q_proj, q_width, g.hidden) || !shaped(w.k_proj, kKvWidth, g.hidden) ||
+      !shaped(w.v_proj, kKvWidth, g.hidden) || !shaped(w.o_proj, g.hidden, o_width) || w.q_norm == nullptr ||
       w.k_norm == nullptr) {
     return fail("a weight is missing or has the wrong shape");
   }
@@ -303,17 +314,17 @@ int32_t run(const Geometry &g, const Kv &kv, const indexer::Rope &rope, const Qs
   try {
     auto scope = scratch.scope();
     const auto r = static_cast<std::size_t>(rows) * sizeof(__nv_bfloat16);
-    auto *qg = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(r * kQProjWidth).data);
+    auto *qg = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(r * q_width).data);
     auto *k = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(r * kKvWidth).data);
     auto *v = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(r * kKvWidth).data);
-    auto *q = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(r * kOutWidth).data);
-    auto *out = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(r * kOutWidth).data);
+    auto *q = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(r * o_width).data);
+    auto *out = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(r * o_width).data);
     // GitHub #306, step 6: the three projections of x in one grouped GEMV launch when all three are
     // FP8 and the call is a GEMV's width; a split call's combine takes the output gate.
     const bool fusion = fused(Fusion::Qsa);
     const auto fp8 = [](const Linear &l) { return l.format == WeightFormat::Fp8RowScale; };
     if (fusion && rows <= IGNIS_FP8_GEMV_MAX_TOKENS && fp8(w.q_proj) && fp8(w.k_proj) && fp8(w.v_proj)) {
-      const ignis_fp8_segment segments[3] = {{w.q_proj.data, static_cast<uint32_t>(kQProjWidth), qg},
+      const ignis_fp8_segment segments[3] = {{w.q_proj.data, static_cast<uint32_t>(q_width), qg},
                                              {w.k_proj.data, static_cast<uint32_t>(kKvWidth), k},
                                              {w.v_proj.data, static_cast<uint32_t>(kKvWidth), v}};
       if (ignis_fp8_linear_grouped(segments, 3, static_cast<uint32_t>(g.hidden), x, static_cast<uint32_t>(rows), 0,
@@ -381,7 +392,7 @@ int32_t run(const Geometry &g, const Kv &kv, const indexer::Rope &rope, const Qs
       }
     }
     if (!gated) {
-      if (const Status st = gate(batch, qg, out, stream)) return fail(st);
+      if (const Status st = gate(g, batch, qg, out, stream)) return fail(st);
     }
     return fn_linear(w.o_proj, out, rows, y, false, scratch, stream);
   } catch (const std::exception &e) {
@@ -439,7 +450,7 @@ std::size_t fn_qsa_attention_scratch_bytes(const Geometry &g, int32_t rows, int3
   if (rows <= 0) return 0;
   const std::size_t decoded = std::max(sparse::listed_hq_bytes(g, std::min(rows, listed_rows)),
                                        sparse::visible_hq_bytes(g, g.dense_threshold()));
-  return qsa::activation_bytes(rows) + 2 * qsa::aligned(decoded) + qsa::aligned(sparse::partial_bytes(g, rows));
+  return qsa::activation_bytes(g.q_heads, rows) + 2 * qsa::aligned(decoded) + qsa::aligned(sparse::partial_bytes(g, rows));
 }
 
 }  // namespace ignis::flash_next

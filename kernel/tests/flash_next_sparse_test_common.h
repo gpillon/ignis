@@ -6,6 +6,7 @@
 
 #include "../src/flash_next/qsa_sparse.h"
 
+#include "flash_next_test_geometry.h"
 #include "moe_fixture.h"
 
 #include <algorithm>
@@ -22,7 +23,7 @@ using namespace moe_test;
 namespace fn = ignis::flash_next;
 namespace sp = ignis::flash_next::sparse;
 
-constexpr int kQHeads = 24, kKvHeads = 2, kHd = 256, kWidth = 2051;
+constexpr int kQHeads = test_geometry::kQueryHeads, kKvHeads = 2, kHd = 256, kWidth = 2051;
 constexpr int kSeqTokens = 6000;
 constexpr int kSlots = 3;
 constexpr int kLogicalPages = (kSeqTokens + 63) / 64;
@@ -146,7 +147,7 @@ inline Reference reference(const RowFn &rows, const std::vector<uint16_t> &q, in
   ref.bound.assign(ref.out.size(), 0.0);
   std::vector<double> w(n);
   for (int h = 0; h < kQHeads; ++h) {
-    const int kvh = h / sp::kGroup;
+    const int kvh = h / (kQHeads / kKvHeads);
     const uint16_t *qh = &q[(static_cast<size_t>(row) * kQHeads + h) * kHd];
     double m = -1e300, terms = 0.0;
     for (size_t j = 0; j < n; ++j) {
@@ -310,7 +311,7 @@ inline int coded_mismatches(const Call &c, const std::vector<uint16_t> &got, int
   int bad = 0;
   const auto &list = c.lists[r];
   for (int h = 0; h < kQHeads; ++h) {
-    const int kvh = h / sp::kGroup;
+    const int kvh = h / (kQHeads / kKvHeads);
     std::vector<double> want(kHd, 0.0);
     for (int32_t pos : list) want[code_of(pos, kvh)] += 1.0;
     for (int d = 0; d < kHd; ++d) {

@@ -8,15 +8,16 @@
 //   qkv = in_proj_qkv(x), z = in_proj_z(x), a = in_proj_a(x), b = in_proj_b(x)   BF16 each
 //   qkv = silu(causal_conv1d(qkv))            depthwise, kernel 4, over the 10240 channels, the
 //                                             weight [channels][4] as conv1d.weight stores it
-//   q, k, v = split(qkv, [2048, 2048, 6144])  16 / 16 / 48 heads of 128
+//   q, k, v = split(qkv, [2048, 2048, 6144])  16 / 16 / 48 heads of 128 (Qwen4-35B-A3B: 32 value
+//                                             heads, 4096 wide)
 //   beta = bf16(sigmoid(b));  g = -exp(A_log) * softplus(a + dt_bias)          fp32
 //   o = gated_delta_rule(l2norm(q), l2norm(k), v, g, beta) / sqrt(128)        value head h reads
-//                                                                             q/k head h / 3
+//                                                                             q/k head h / 3 (/ 2)
 //   o = rmsnorm_gated(o, z): bf16(bf16(weight * bf16(o * rsqrt(mean(o^2) + eps))) * sigmoid(z))
 //   y = out_proj(o)
 //
-// The projections are fn_linear; the recurrence is the vendored ninfer op, whose geometry is the
-// 27B's (16 / 48 heads of 128); the convolution, the gating and the sigmoid-gated norm are ours
+// The projections are fn_linear; the recurrence is the vendored ninfer op, which takes both models'
+// head counts; the convolution, the gating and the sigmoid-gated norm are ours
 // (the vendored convolution reads its weight tap-major, the 27B's gating takes FP32 A_log /
 // dt_bias, its norm gates with SiLU).
 //
@@ -37,14 +38,17 @@
 
 namespace ignis::flash_next::gdn {
 
-// The geometry this stage is written for; anything else is refused by name.
+// The geometry this stage is written for; anything else is refused by name. The value heads are a
+// model's of heads.h, and the kernels' template argument.
 inline constexpr int32_t kQkHeads = 16;
-inline constexpr int32_t kValueHeads = 48;
 inline constexpr int32_t kHeadDim = 128;
 inline constexpr int32_t kConvKernel = 4;
 inline constexpr int32_t kKeyWidth = kQkHeads * kHeadDim;        // 2048
-inline constexpr int32_t kValueWidth = kValueHeads * kHeadDim;   // 6144
-inline constexpr int32_t kConvChannels = 2 * kKeyWidth + kValueWidth;  // 10240
+// Flash-Next's and Qwen4-35B-A3B's: 6144 and 4096, 10240 and 8192.
+__host__ __device__ constexpr int32_t value_width(int32_t value_heads) { return value_heads * kHeadDim; }
+__host__ __device__ constexpr int32_t conv_channels(int32_t value_heads) {
+  return 2 * kKeyWidth + value_width(value_heads);
+}
 inline constexpr int32_t kConvStateTaps = kConvKernel - 1;       // 3
 // The vendored snapshot forms take at most this many lanes at one token each.
 inline constexpr int32_t kMaxLanes = 8;
@@ -54,8 +58,8 @@ inline constexpr int32_t kMaxRecordColumns = 16;
 
 // One GDN layer's lane states, every slot (the seq pool's gdn_pool layer, or a test's buffers).
 struct State {
-  void *conv = nullptr;       // BF16 [slots][kConvStateTaps][kConvChannels], oldest tap first
-  float *recurrent = nullptr; // FP32 [slots][kValueHeads][kHeadDim][kHeadDim]
+  void *conv = nullptr;       // BF16 [slots][kConvStateTaps][conv channels], oldest tap first
+  float *recurrent = nullptr; // FP32 [slots][value heads][kHeadDim][kHeadDim]
   int32_t slots = 0;
 };
 
