@@ -118,9 +118,10 @@ def text_config(src, ckpt):
     """The text config the fetched checkpoint publishes, which must be `ckpt`'s: a header cache is one
     checkpoint's, and another's would be read without a word."""
     text = src._json_cached("config.json")["text_config"]
-    if checkpoint.Geometry.of(text) != ckpt.geometry:
-        raise ValueError(f"the config fetched for {ckpt.repo} does not state the dimensions of {ckpt.name}: "
-                         f"is --hub another checkpoint's cache?")
+    stated = checkpoint.Geometry.of(text)
+    if stated != ckpt.geometry:
+        raise ValueError(f"the config fetched for {ckpt.repo} does not state the dimensions of {ckpt.name} "
+                         f"({ckpt.geometry.differences(stated)}): is --hub another checkpoint's cache?")
     return text
 
 
@@ -374,7 +375,7 @@ def cmd_run(a):
         "k_map": {p: rec["k2"][p] for p in ("gu", "dn")},
         "k_hist": {p: dict(zip(("2", "2.5", "3", "4"), rec["k_hist"][p])) for p in ("gu", "dn")},
         "rates": {**rec["rates"], **{f"{p}_stored": rec["stored_rates"][p] for p in ("gu", "dn")}},
-        "k_classes": finish.k_classes([rec]),
+        "k_classes": finish.k_classes([rec], ckpt.geometry.shapes),
         "expert_traffic": rec["expert_traffic"],
         "curve_db": rec["curve_db"],
         "unrouted": rec["unrouted"],

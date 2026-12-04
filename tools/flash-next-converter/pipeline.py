@@ -279,7 +279,8 @@ class Conversion:
         with open(os.path.join(self.work, "frontend", "config.json"), encoding="utf-8") as f:
             stated = checkpoint.Geometry.of(json.load(f)["text_config"])
         if stated != self.g:
-            raise ValueError(f"the config of {ckpt.repo} does not state the dimensions of {ckpt.name}")
+            raise ValueError(f"the config of {ckpt.repo} does not state the dimensions of {ckpt.name}: "
+                             f"{self.g.differences(stated)}")
         self.cfg._attn_implementation = "sdpa"
         self.tok = load_tokenizer(frontend, ckpt)
         self._patch_indexer()

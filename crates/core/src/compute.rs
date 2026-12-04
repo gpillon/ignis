@@ -1556,7 +1556,7 @@ mod tests {
 
     fn qwen4_geometry() -> ignis_artifact::flash_next::FlashNextGeometry {
         let config = serde_json::from_str(include_str!("../../artifact/tests/fixtures/configs/qwen4_35b_a3b.json")).unwrap();
-        ignis_artifact::flash_next::FlashNextGeometry::from_config(&config, 160_002_048).unwrap()
+        ignis_artifact::flash_next::FlashNextGeometry::from_config(&config, 160_003_584).unwrap()
     }
 
     /// GitHub #797: the topology of a Flash-Next model is all its own: none

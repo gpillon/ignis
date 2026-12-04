@@ -4,7 +4,7 @@ its files are the container's frontend, and the dimensions its config states.
 Nothing here falls back on another checkpoint's value: a field the config lacks is refused by its name.
 """
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 
 import layout
 
@@ -25,6 +25,11 @@ class Geometry:
     ngram_layer: int          # the layer (from 0) that holds the n-gram block
     row_dim: int              # an n-gram table row's width
     table_shards: int         # the parts the checkpoint stores the table in
+
+    def differences(self, stated):
+        """Where `stated` (a config's dimensions) is not this: "hidden 2560, not 2048; ..."."""
+        return "; ".join(f"{f.name} {getattr(stated, f.name)}, not {getattr(self, f.name)}" for f in fields(self)
+                         if getattr(stated, f.name) != getattr(self, f.name))
 
     @classmethod
     def of(cls, text):

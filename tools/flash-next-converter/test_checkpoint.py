@@ -25,6 +25,14 @@ def test_the_published_configs_give_each_checkpoints_own_dimensions():
     assert checkpoint.Geometry.of(config("qwen3_8_flash_next.json")) == checkpoint.FLASH_NEXT.geometry
 
 
+def test_a_config_of_other_dimensions_is_named_by_the_ones_that_differ():
+    other = checkpoint.Geometry.of(config("qwen3_8_flash_next.json"))
+    said = checkpoint.QWEN4_35B_A3B.geometry.differences(other)
+    assert "hidden 2560, not 2048" in said and "experts 512, not 256" in said
+    assert "streams" not in said
+    assert checkpoint.FLASH_NEXT.geometry.differences(other) == ""
+
+
 def test_a_config_without_a_dimension_is_refused_by_its_name():
     for field in ("hidden_size", "num_experts", "num_experts_per_tok", "moe_intermediate_size", "ple_embed_dim",
                   "split_ngram_parts"):
