@@ -72,6 +72,11 @@ case(tools_c, "control_tokens_quoted_in_a_tool_result", [U("go"), A("", "r", [th
 case(tools_c, "arguments_as_an_object_and_non_string_values", [U("go"), A("", "r", [{"id": "x", "type": "function",
      "function": {"name": "bash", "arguments": {"command": "echo 'è <think>'", "opts": {"n": 3, "ok": False, "nil": None, "f": 1e3, "s": "è"}}}}]), T("ok", "x")], TOOLS)
 
+NUMBERS = [{"type": "function", "function": {"name": "scale", "description": "Scale a value", "parameters": {"type": "object", "properties": {
+    "factor": {"type": "number", "minimum": 0.1, "maximum": 1e16, "default": 2.0, "multipleOf": 1e-05}, "count": {"type": "integer", "minimum": -3}}}}}]
+case(tools_c, "a_tool_with_decimal_numbers_in_its_schema", [U("Scale it")], NUMBERS)
+case(tools_c, "a_tool_without_parameters", [U("What time is it?")], [{"type": "function", "function": {"name": "now", "description": "The time"}}])
+
 def ids_of(segs): return [i for text, special in segs for i in tok.tokenize_segment(text, allow_special=special)]
 # ---- parsing the model's output ids: (text, is_control) segments; reference = parse_assistant_response_ids
 parse = [
@@ -85,6 +90,9 @@ parse = [
                    ("<tool_call>", True), ("\n<function=bash>\n<parameter=command>\nls <think>\n</parameter>\n</function>\n", False), ("</tool_call>", True), ("<|im_end|>", True)]),
     ("argument_text_that_looks_like_a_number", [("<think>", True), ("r", False), ("</think>", True), ("<tool_call>", True),
                    ("\n<function=bash>\n<parameter=command>\n75001\n</parameter>\n</function>\n", False), ("</tool_call>", True)]),
+    ("text_after_a_call", [("<think>", True), ("r", False), ("</think>", True), ("<tool_call>", True), ("\n<function=read_file>\n<parameter=path>\na.rs\n</parameter>\n</function>\n", False), ("</tool_call>", True), ("\nDone.", False), ("<|im_end|>", True)]),
+    ("text_between_calls", [("<think>", True), ("r", False), ("</think>", True), ("<tool_call>", True), ("\n<function=read_file>\n<parameter=path>\na.rs\n</parameter>\n</function>\n", False), ("</tool_call>", True), ("\nand then\n", False), ("<tool_call>", True), ("\n<function=read_file>\n<parameter=path>\nb.rs\n</parameter>\n</function>\n", False), ("</tool_call>", True), ("<|im_end|>", True)]),
+    ("a_value_that_quotes_a_closing_tag", [("<think>", True), ("r", False), ("</think>", True), ("<tool_call>", True), ("\n<function=read_file>\n<parameter=path>\nsay </parameter> here\n</parameter>\n</function>\n", False), ("</tool_call>", True), ("<|im_end|>", True)]),
     ("unclosed_reasoning_is_an_error", [("<think>", True), ("cut off", False)]),
     ("unclosed_call_is_an_error", [("<think>", True), ("r", False), ("</think>", True), ("<tool_call>", True), ("\n<function=bash>\n", False)]),
 ]

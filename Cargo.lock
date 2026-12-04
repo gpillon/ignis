@@ -1274,6 +1274,7 @@ dependencies = [
  "libc",
  "miniz_oxide 0.9.1",
  "png",
+ "regex",
  "reqwest",
  "rmcp",
  "serde",

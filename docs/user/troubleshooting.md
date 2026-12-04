@@ -791,6 +791,13 @@ held where its schema normalizes and served free where it does not
 as is every tool not sent `strict: true` under `--model-tool-arguments held`
 ([Holding every tool](api/structured-output.md#holding-every-tool)).
 
+### A `400` `model_unsupported` naming `tools` on Qwen4-35B-A3B
+
+This model's calls are not held to a schema. Where the `param` is a tool's
+`strict`, send that tool `strict: false`. Where it is `tools`, the server runs
+with `--model-tool-arguments held`: set it to `as-sent`
+([Holding every tool](api/structured-output.md#holding-every-tool)).
+
 ### WARN `ignis.structured.vocabulary_unreadable`
 
 "the tokenizer's vocabulary cannot be read as bytes: structured output is

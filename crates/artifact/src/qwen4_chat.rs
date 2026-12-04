@@ -7,7 +7,10 @@
 //! published `chat_template.jinja` is not used: a template gives one string, and one string cannot
 //! say which of its `<|im_end|>` are quoted.
 
-use crate::frontend::{ChatMessage, ChatRenderOptions, ContentPart, MessageContent, ReasoningEffort, Role, ThinkingCapabilities, Tokenizer};
+use crate::frontend::{
+    call_parameters, reference_json, ChatMessage, ChatRenderOptions, ContentPart, MessageContent, ReasoningEffort, Role,
+    ThinkingCapabilities, Tokenizer, ToolCall,
+};
 use crate::{fail, Result};
 
 /// The efforts the model was trained on, beside `off`.
@@ -35,8 +38,9 @@ pub struct Encoded {
     pub opener: usize,
 }
 
-/// Encode `messages` and open the assistant's turn.
-pub fn encode(tokenizer: &Tokenizer, messages: &[ChatMessage], options: &ChatRenderOptions) -> Result<Encoded> {
+/// Encode `messages` and open the assistant's turn. `tools` are the functions the model may call,
+/// each the JSON text of its definition, its keys in the client's order.
+pub fn encode(tokenizer: &Tokenizer, messages: &[ChatMessage], tools: &[&str], options: &ChatRenderOptions) -> Result<Encoded> {
     let effort = match options.reasoning_effort {
         _ if !options.enable_thinking => "off",
         None => ReasoningEffort::High.as_str(),
@@ -46,6 +50,9 @@ pub fn encode(tokenizer: &Tokenizer, messages: &[ChatMessage], options: &ChatRen
     let mut prompt = Writer { tokenizer, out: Encoded::default() };
     prompt.control("<|im_start|>system\n")?;
     prompt.data(&format!("Reasoning effort is set to {effort}."))?;
+    if !tools.is_empty() {
+        prompt.tools(tools)?;
+    }
     prompt.control("<|im_end|>\n")?;
     // A tool result or a system message begins no new task of the user's.
     let last_user = messages.iter().rposition(|m| m.role == Role::User);
@@ -67,7 +74,10 @@ pub fn encode(tokenizer: &Tokenizer, messages: &[ChatMessage], options: &ChatRen
             let end = prompt.out.tokens.len();
             prompt.out.part_ends.push(end);
         }
-        prompt.control("<|im_end|>\n")?;
+        for call in &message.tool_calls {
+            prompt.tool_call(call)?;
+        }
+        prompt.control(if message.role == Role::Tool { "\n<|im_end|>\n" } else { "<|im_end|>\n" })?;
     }
     prompt.out.starts.push(prompt.out.tokens.len());
     prompt.control("<|im_start|>assistant\n")?;
@@ -117,6 +127,34 @@ struct Writer<'a> {
 }
 
 impl Writer<'_> {
+    /// The functions the model may call, and the format of a call.
+    fn tools(&mut self, tools: &[&str]) -> Result<()> {
+        self.control("\n\n")?;
+        self.control(
+            "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+             You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+        )?;
+        for tool in tools {
+            self.data(&reference_json(tool)?)?;
+            self.control("\n")?;
+        }
+        self.control("</tools>\n\nIf you choose to call a function, use exactly this format:\n")?;
+        self.control("<tool_call>\n")?;
+        self.data("<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n")?;
+        self.control("</tool_call>")
+    }
+
+    /// A call of an earlier turn. Its body is one segment, as the model wrote it.
+    fn tool_call(&mut self, call: &ToolCall) -> Result<()> {
+        let mut body = format!("<function={}>\n", call.name);
+        for (name, value) in call_parameters(&call.arguments)? {
+            body += &format!("<parameter={name}>\n{value}\n</parameter>\n");
+        }
+        self.control("<tool_call>\n")?;
+        self.data(&(body + "</function>\n"))?;
+        self.control("</tool_call>")
+    }
+
     /// A segment of ignis's own, whose control tokens are read as such.
     fn control(&mut self, text: &str) -> Result<()> {
         let encoded = self.tokenizer.encode_with_offsets(text)?;

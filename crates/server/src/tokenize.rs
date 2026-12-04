@@ -80,7 +80,8 @@ pub(crate) struct TokenizeRequest {
     preserve_thinking: Option<JsonValue>,
     chat_template_kwargs: Option<JsonValue>,
     thinking_budget: Option<JsonValue>,
-    tools: Option<Vec<JsonValue>>,
+    #[schema(value_type = Option<Vec<JsonValue>>)]
+    tools: Option<Vec<crate::api::Sent>>,
     tool_choice: Option<JsonValue>,
     /// A `json_schema` format's schema is described to the model after the
     /// conversation, so the count includes that block, as the same body
@@ -243,7 +244,8 @@ async fn chat(server: &Arc<Server>, req: TokenizeRequest) -> Result<(Vec<u32>, O
         fields.effort(),
         &thinking,
     )?;
-    let (tools, tool_choice) = resolve_tools(req.tools, req.tool_choice)?;
+    let (tools, sent): (Vec<_>, Vec<_>) = req.tools.unwrap_or_default().into_iter().map(|tool| (tool.value, tool.ordered)).unzip();
+    let (tools, tool_choice) = resolve_tools(Some(tools), req.tool_choice)?;
     // A forced call changes no render either, but one chat could not force
     // is refused here as it is there. The cap is a sampling field, inert.
     forced_tool_call(server, &tool_choice, &thinking, None)?;
@@ -268,6 +270,7 @@ async fn chat(server: &Arc<Server>, req: TokenizeRequest) -> Result<(Vec<u32>, O
     let structure = if req.return_text && description.is_none() { Structure::Text } else { Structure::Tokens };
     let return_text = req.return_text;
     let spelled = Arc::clone(&server.active().template);
+    let tools = spelled.tools_in_prompt(&tools, &sent).into_owned();
     let server = Arc::clone(server);
     let prepared =
         blocking(move || render_prompt(&server, &messages, &thinking, &tools, structure, description.as_deref())).await??;

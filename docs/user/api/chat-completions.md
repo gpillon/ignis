@@ -183,4 +183,19 @@ Accepts `messages` (role + content), `model`, `stream`, `max_tokens`,
   [A tool sent without `strict`](structured-output.md#a-tool-sent-without-strict)),
   unless the operator holds every tool, which normalizes them as the
   Responses API does ([Holding every tool](structured-output.md#holding-every-tool));
-  on Flash-Next `strict` is accepted and inert (GitHub #581).
+  on Flash-Next `strict` is accepted and inert (GitHub #581), and
+  Qwen4-35B-A3B refuses `strict: true`
+  ([Held tools](structured-output.md#held-tools-strict-true)).
+- Qwen4-35B-A3B (from 0.11.3) takes tools in its own format, on this route and
+  on the Responses API:
+  - The model reads each tool with its fields in the order you sent them.
+  - Results sent together are put in the order of their calls by
+    `tool_call_id`. If one of them answers none of those calls, they all stay
+    in the order you sent them.
+  - Only the model's own tokens open and close a call, so a `<tool_call>` quoted
+    in a message, a tool result or an answer is text. Text the model writes
+    after its first call is not part of the answer.
+  - A call's `arguments` keep the order the model wrote them in, each value of
+    the type its schema declares: `75001` is text for a `string`. A value that
+    is not of its type stays text, and one with no declared type is read as
+    JSON when it is JSON.

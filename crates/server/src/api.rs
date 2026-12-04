@@ -1723,7 +1723,8 @@ fn normalizes(raw: Option<&ignis_grammar::json::Json>, without_strict: WithoutSt
 /// strict as the operator's `switch` says ([`tool_hold`]); `None` for a
 /// request with no held tool, which changes by no byte, and on a model that
 /// does not serve structured output, where `strict` stays inert and no tool
-/// is normalized (Flash-Next, #581).
+/// is normalized (Flash-Next, #581). Qwen4-35B-A3B refuses a strict tool, and
+/// every tool with the switch at `held` (#803).
 ///
 /// Every strict and normalized tool is compiled when the request arrives,
 /// and the tool calls' grammar with them, once per distinct set of tools
@@ -1756,6 +1757,15 @@ pub(crate) fn held_tools(
     }
     let first_strict = holds.iter().position(|hold| matches!(hold, ToolHold::Strict(_)));
     let active = server.active();
+    if active.family == ignis_core::compute::ModelFamily::Qwen4_35bA3b {
+        let (param, instead) = match first_strict {
+            Some(tool) => (tool_member(raw, tool, "strict"), "send strict: false"),
+            None if switch == ToolArguments::Held => ("tools".to_owned(), "set --model-tool-arguments to as-sent"),
+            None => return Ok(None),
+        };
+        let message = format!("{param}: {} cannot hold a tool's calls to its schema; {instead}", active.family.name());
+        return Err(error_response_naming(StatusCode::BAD_REQUEST, "invalid_request_error", "model_unsupported", message, Some(&param)));
+    }
     if !active.family.serves_structured_output() {
         return Ok(None);
     }
@@ -2502,6 +2512,7 @@ pub(crate) fn split_reasoning(
         match delta.channel {
             Channel::Reasoning => reasoning.push_str(&delta.text),
             Channel::Content => content.push_str(&delta.text),
+            Channel::Call { .. } => {}
         }
     }
     (
@@ -2515,7 +2526,7 @@ pub(crate) fn split_reasoning(
 }
 
 /// [`split_reasoning`] plus tool-call extraction (GitHub #121): the content
-/// channel's text is fed through a fresh [`ToolCallScanner`] so the
+/// and the calls go through a fresh [`ToolCallScanner`] so the
 /// non-streaming path parses tool calls with exactly the same rules as the
 /// streaming path (a call left open is a cut call when the generation ended
 /// `at_length`, GitHub #583, and dropped whole otherwise). Arguments are
@@ -2529,9 +2540,18 @@ fn split_reasoning_and_tools(
     check: Option<CallCheck>,
     at_length: bool,
 ) -> (Option<String>, String, Vec<ScannedToolCall>) {
-    let (reasoning, content_text) = split_reasoning(template, tokens, thinking);
-    let mut scanner = ToolCallScanner::with_schemas(schemas).checking(check);
-    let mut events = scanner.feed(&content_text);
+    let mut decoder = OutputDecoder::new(template.token_decoder(), template.decoder_starts_in_reasoning(thinking));
+    let mut scanner = ToolCallScanner::with_schemas(schemas).reading(&decoder).checking(check);
+    let mut deltas = decoder.push(tokens);
+    deltas.extend(decoder.finish());
+    let mut reasoning = String::new();
+    let mut events = Vec::new();
+    for delta in crate::decoder::join(deltas) {
+        match delta.channel {
+            Channel::Reasoning => reasoning.push_str(&delta.text),
+            _ => events.extend(scanner.read(&delta)),
+        }
+    }
     events.extend(match at_length {
         true => scanner.finish_at_length(),
         false => scanner.finish(),
@@ -2544,7 +2564,7 @@ fn split_reasoning_and_tools(
             ToolEvent::Call(call) => calls.push(call),
         }
     }
-    (reasoning, content, calls)
+    (Some(reasoning).filter(|r| !r.is_empty()), content, calls)
 }
 
 /// Map a [`SubmitError`] from the engine's submit to the OpenAI-shaped
@@ -3699,6 +3719,7 @@ async fn chat_completions(
     // The pipeline that delivers the response checks its calls (#608); the
     // first-token probe's copy below does not.
     let check = CallCheck::new(&tools, server.metrics.as_ref()).map(|check| check.with_held(at_held));
+    let tools = server.active().template.tools_in_prompt(&tools, raw_tools.as_deref().unwrap_or_default());
     let (mut input, model, prompt_tokens, media) =
         match prepare_request(&server, model, &req.messages, params, &thinking, &tools, description.as_deref()).await {
             Ok(prepared) => prepared,
@@ -4121,8 +4142,8 @@ struct AnswerPipeline {
 impl AnswerPipeline {
     fn new(decoder: OutputDecoder, schemas: ToolSchemas, stop: Vec<String>) -> Self {
         Self {
+            scanner: ToolCallScanner::with_schemas(schemas).reading(&decoder),
             decoder,
-            scanner: ToolCallScanner::with_schemas(schemas),
             stop: (!stop.is_empty()).then(|| crate::stop::StopMatcher::new(stop)),
             consumed: 0,
         }
@@ -4222,8 +4243,8 @@ impl AnswerPipeline {
         match delta.channel {
             Channel::Reasoning if !self.fired() => push_piece(pieces, Piece::Reasoning(delta.text)),
             Channel::Reasoning => {}
-            Channel::Content => {
-                for event in self.scanner.feed(&delta.text) {
+            _ => {
+                for event in self.scanner.read(&delta) {
                     self.route_tool_event(event, pieces);
                 }
             }
@@ -4697,7 +4718,7 @@ impl ChunkStream {
                 content: String::new(),
                 tool_calls: None,
             },
-            Channel::Content => Delta {
+            _ => Delta {
                 reasoning_content: None,
                 content: delta.text,
                 tool_calls: None,
@@ -5258,7 +5279,7 @@ mod tests {
             .into_iter()
             .map(|d| match d.channel {
                 Channel::Reasoning => Piece::Reasoning(d.text),
-                Channel::Content => Piece::Content(d.text),
+                _ => Piece::Content(d.text),
             })
             .collect();
         assert_eq!(pieces, expected);

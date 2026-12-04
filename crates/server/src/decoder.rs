@@ -28,6 +28,10 @@ const CLOSE_MARKER: &str = "</think>";
 pub enum Channel {
     Reasoning,
     Content,
+    /// A tool call, whole, on a model that has tokens for its tags
+    /// ([`TokenDecoder::call_tags`]): the text between them. Not `closed`
+    /// when the generation ended inside it.
+    Call { closed: bool },
 }
 
 /// One decoded chunk, ready to append to its channel's accumulated text (or
@@ -57,16 +61,21 @@ pub trait TokenDecoder: Send {
     fn reasoning_end(&self) -> Option<TokenId> {
         None
     }
+    /// The tokens that open and close a tool call, on such a model (GitHub
+    /// #803). `None`: a call is found in the content's text.
+    fn call_tags(&self) -> Option<[TokenId; 2]> {
+        None
+    }
 }
 
 /// `deltas` with each run of adjacent same-channel deltas joined into one: the
 /// same text in the same channels, in fewer pieces. A reasoning delta and a
-/// content delta are never joined.
+/// content delta are never joined, and neither are two calls.
 pub fn join(deltas: Vec<Delta>) -> Vec<Delta> {
     let mut joined: Vec<Delta> = Vec::with_capacity(deltas.len());
     for delta in deltas {
         match joined.last_mut() {
-            Some(last) if last.channel == delta.channel => last.text.push_str(&delta.text),
+            Some(last) if last.channel == delta.channel && !matches!(delta.channel, Channel::Call { .. }) => last.text.push_str(&delta.text),
             _ => joined.push(delta),
         }
     }
@@ -114,6 +123,11 @@ pub struct OutputDecoder {
     /// current channel — gates the leading-newline trim, which only applies
     /// to the *start* of a channel's text.
     started: bool,
+    /// The text of the tool call being generated, where the decoder names
+    /// the calls' tokens ([`TokenDecoder::call_tags`]).
+    call: Option<String>,
+    /// Whether such a call was opened: the text after it is no one's.
+    called: bool,
 }
 
 impl OutputDecoder {
@@ -131,7 +145,15 @@ impl OutputDecoder {
             },
             hold: String::new(),
             started: false,
+            call: None,
+            called: false,
         }
+    }
+
+    /// Whether the calls arrive as [`Channel::Call`], and the content is
+    /// text whatever it spells.
+    pub fn finds_calls(&self) -> bool {
+        self.tokens.call_tags().is_some()
     }
 
     /// Feed the next generated tokens; returns the deltas they make
@@ -140,6 +162,10 @@ impl OutputDecoder {
     pub fn push(&mut self, tokens: &[TokenId]) -> Vec<Delta> {
         let mut deltas = Vec::new();
         for &token in tokens {
+            if let Some(tags) = self.tokens.call_tags().filter(|_| self.channel == Channel::Content) {
+                self.push_answer(token, tags, &mut deltas);
+                continue;
+            }
             let ends = self.channel == Channel::Reasoning && self.tokens.reasoning_end() == Some(token);
             let text = if ends { self.tokens.finish() } else { self.tokens.push(token) };
             if !text.is_empty() {
@@ -150,6 +176,25 @@ impl OutputDecoder {
             }
         }
         deltas
+    }
+
+    /// [`OutputDecoder::push`] for a token of the answer, whose calls stand
+    /// between the tokens `open` and `close`.
+    fn push_answer(&mut self, token: TokenId, [open, close]: [TokenId; 2], deltas: &mut Vec<Delta>) {
+        let tag = if self.call.is_some() { close } else { open };
+        let text = if token == tag { self.tokens.finish() } else { self.tokens.push(token) };
+        match &mut self.call {
+            Some(call) => call.push_str(&text),
+            None if self.called || text.is_empty() => {}
+            None => deltas.push(Delta { channel: Channel::Content, text }),
+        }
+        if token == tag {
+            self.called = true;
+            match self.call.take() {
+                Some(text) => deltas.push(Delta { channel: Channel::Call { closed: true }, text }),
+                None => self.call = Some(String::new()),
+            }
+        }
     }
 
     /// Feed a run of tokens that arrived together — a round's, or whatever
@@ -180,7 +225,10 @@ impl OutputDecoder {
     pub fn finish(&mut self) -> Vec<Delta> {
         let mut deltas = Vec::new();
         let tail = self.tokens.finish();
-        if !tail.is_empty() {
+        if let Some(call) = self.call.take() {
+            return vec![Delta { channel: Channel::Call { closed: false }, text: call + &tail }];
+        }
+        if !tail.is_empty() && !self.called {
             self.feed(&tail, &mut deltas);
         }
         // Whatever is still held: a genuine partial `</think>` prefix is
