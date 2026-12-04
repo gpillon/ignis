@@ -11,7 +11,7 @@
 //! struct -- the model borrows the residency and the device weights, so its
 //! fields drop first (no process-wide singleton, spec flash-next/05).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use ignis_artifact::flash_next::{self, FlashNextGeometry, FlashNextPlan};
 use ignis_artifact::packer::ARTIFACT_FILE_NAME;
@@ -588,14 +588,19 @@ pub struct FlashNextEngine {
 
 impl FlashNextEngine {
     /// Load the artifact in `dir` (`Qwen3.8-Flash-Next-ignis`, spec 01).
+    pub fn load(dir: &Path, options: EngineOptions) -> Result<Self, String> {
+        Self::load_artifact(&dir.join(ARTIFACT_FILE_NAME), options)
+    }
+
+    /// Load the artifact at `path`, of any model Flash-Next's program runs
+    /// ([`ModelFamily::WITH_EXPERTS`]), with its companions beside it.
     /// Refused with lending asked: this engine runs prefills with no
     /// hand-back, which is the server leaf's (`FlashNextLeaf`).
-    pub fn load(dir: &Path, options: EngineOptions) -> Result<Self, String> {
+    pub fn load_artifact(path: &Path, options: EngineOptions) -> Result<Self, String> {
         if options.lend.is_some() {
             return Err("FlashNextEngine lends nothing (EngineOptions::lend): it prefills with no hand-back".to_owned());
         }
-        let path: PathBuf = dir.join(ARTIFACT_FILE_NAME);
-        let reader = Reader::open(&path).map_err(|e| format!("open {}: {e:?}", path.display()))?;
+        let reader = Reader::open(path).map_err(|e| format!("open {}: {e:?}", path.display()))?;
         let geometry = FlashNextGeometry::of(&reader).map_err(|e| e.to_string())?;
         let family = ModelFamily::of_flash_next_program(&reader.identity().model_id)?;
         let config = ModelConfig::flash_next_to_load(family, &geometry)?;
@@ -606,7 +611,7 @@ impl FlashNextEngine {
         // is read.
         let mtp = match options.pool_backend() {
             Some(_) => Some(crate::flash_next_mtp::MtpHead::load(
-                &crate::flash_next_mtp::companion_path(dir),
+                &crate::flash_next_mtp::companion_path(path.parent().unwrap_or(Path::new(""))),
                 &reader,
                 &geometry,
             )?),
@@ -614,7 +619,7 @@ impl FlashNextEngine {
         };
         // GitHub #557: a vision load's tower, from the companion held to this
         // container before any byte of it is read.
-        let tower = crate::flash_next_vision::Tower::for_load(options.vision, &path, &reader, config.hidden)?;
+        let tower = crate::flash_next_vision::Tower::for_load(options.vision, path, &reader, config.hidden)?;
         let planned = plan_flash_next_reservations(
             &plan,
             &geometry,
@@ -624,10 +629,10 @@ impl FlashNextEngine {
         )?;
 
         let weights = DeviceWeights::place(&reader, &plan)?;
-        let residency = build_residency(&path, &plan, &options)?;
+        let residency = build_residency(path, &plan, &options)?;
         let ngram = config.ngram.ok_or("the Flash-Next topology has no n-gram embedding")?;
         let table = NgramTable::from_cached_artifact(
-            &path, reader, &plan, ngram, options.ngram, &options.ngram_cache,
+            path, reader, &plan, ngram, options.ngram, &options.ngram_cache,
         )?;
         let model = load_flash_next(
             &plan,

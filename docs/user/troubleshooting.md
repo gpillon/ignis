@@ -718,7 +718,8 @@ produces) is not decoded yet: send WAV, or convert it. A clip longer than
 
 `vision is disabled for this server`: an `image_url` part was sent and the
 server runs without `--vision-enabled`, whatever the artifact holds. Start with
-`--vision-enabled`.
+`--vision-enabled`. Qwen4-35B-A3B (from 0.11.3) takes no images whatever is set,
+and the message names it: send the image to another model.
 A switch carries the vision of the model it replaces, so after a
 switch a model serves without vision only when the model before it had none,
 or when vision is named off for it (`--qwen38flashnext-vision-enabled false`,
