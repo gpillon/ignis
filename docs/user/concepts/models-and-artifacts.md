@@ -144,18 +144,20 @@ in host RAM. The start's plan says how the card's memory is divided
 ([the VRAM plan](vram-plan.md)).
 
 It answers text on `/v1/chat/completions` and `/v1/responses`, with
-[its own reasoning efforts](reasoning.md#thinking-and-its-budget). These are
-refused, each with an error that names the model:
+[its own reasoning efforts](reasoning.md#thinking-and-its-budget), and calls
+[tools](../api/chat-completions.md) in its own format. These are refused, each
+with an error that names the model:
 
 | Request | Code |
 |---|---|
 | an image part | `vision_disabled` |
 | a video part | `video_unsupported` |
 | structured output (`response_format`, `text.format`) | `model_unsupported` |
+| a tool held to its schema (`strict: true`) | `model_unsupported` |
 | `/v1/decide`, `locate` questions included | `model_unsupported` |
 
-Tools, the reuse of an earlier prompt and speculative decoding are not served on
-it yet.
+The reuse of an earlier prompt and speculative decoding are not served on it
+yet.
 
 Its settings are its own: a flag, an env var or a config section named
 `qwen435ba3b` sets a field for it alone
