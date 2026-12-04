@@ -14,7 +14,7 @@
 use std::sync::Arc;
 
 use ignis_artifact::vision::{PreparedMedia, VisionProcessor};
-use ignis_artifact::{ChatRenderOptions, ChatTemplate, DecodeStreamState, FrontendSet, Role};
+use ignis_artifact::{ChatFormat, ChatRenderOptions, ChatTemplate, DecodeStreamState, FrontendSet, Role};
 use ignis_core::vision::Multimodal;
 use ignis_core::TokenId;
 use serde_json::Value as JsonValue;
@@ -244,6 +244,9 @@ impl ArtifactTemplateProvider {
         description: Option<&str>,
     ) -> Result<RenderedPrompt, TemplateRejection> {
         Self::validate_roles(messages)?;
+        if let ChatFormat::Qwen4 { .. } = self.set.chat_format() {
+            return self.encode_qwen4(messages, options, tools, part_ends, text, description);
+        }
         let rendered = match description {
             Some(description) => self.render(&crate::template::described(messages, description), options, tools),
             None => self.render(messages, options, tools),
@@ -284,6 +287,54 @@ impl ArtifactTemplateProvider {
             system_block_tokens,
             part_ends,
             text: text.then(|| crate::template::PromptText { text: prompt, offsets }),
+        })
+    }
+
+    /// [`Self::render_prompt`] on Qwen4-35B-A3B, whose prompt its own encoder
+    /// writes (GitHub #802). Every block is tokenized on its own, so each
+    /// boundary is an exact token prefix by construction.
+    fn encode_qwen4(
+        &self,
+        messages: &[ChatMessage],
+        options: &ThinkingOptions,
+        tools: &[JsonValue],
+        part_ends: bool,
+        text: bool,
+        description: Option<&str>,
+    ) -> Result<RenderedPrompt, TemplateRejection> {
+        let refused = |message: String| TemplateRejection { code: "render_failed", message };
+        // GitHub #803 encodes them.
+        if !tools.is_empty() || messages.iter().any(|m| m.role == "tool" || m.tool_calls.as_ref().is_some_and(|calls| !calls.is_empty())) {
+            return Err(refused("Qwen4-35B-A3B does not take tools yet".to_owned()));
+        }
+        let described = description.map(|description| crate::template::described(messages, description));
+        let messages = described.as_deref().unwrap_or(messages);
+        let blocks = messages
+            .iter()
+            .map(|message| {
+                let role = Role::parse(&message.role).expect("validate_roles ran");
+                let mut block = ignis_artifact::ChatMessage::text(role, "");
+                block.content = content_as_sent(&message.content);
+                block.reasoning_content = message.reasoning_content.clone();
+                block
+            })
+            .collect::<Vec<_>>();
+        let prompt = ignis_artifact::qwen4_chat::encode(self.set.tokenizer(), &blocks, &render_options(options))
+            .map_err(|err| refused(err.to_string()))?;
+        // The shared prefix ends after the client's first system message.
+        let system = messages.first().is_some_and(|m| m.role == "system");
+        let last_user = messages.iter().rposition(|m| m.role == "user");
+        let parts = match messages.last() {
+            Some(ChatMessage { content: MessageContent::Parts(parts), .. }) if part_ends => parts.len().saturating_sub(1),
+            _ => 0,
+        };
+        Ok(RenderedPrompt {
+            opener_tokens: Some(if description.is_some() { prompt.starts[messages.len() - 1] } else { prompt.opener } as u32),
+            user_turn_tokens: last_user.map(|at| prompt.starts[at] as u32),
+            system_block_tokens: Some(prompt.starts[usize::from(system)] as u32),
+            part_ends: prompt.part_ends[..parts].iter().map(|&end| Some(end as u32)).collect(),
+            text: text.then_some(crate::template::PromptText { text: prompt.text, offsets: prompt.offsets }),
+            tokens: prompt.tokens,
         })
     }
 
@@ -579,6 +630,14 @@ impl TemplateProvider for ArtifactTemplateProvider {
         self.set.thinking_capabilities().clone()
     }
 
+    fn thinking_close_text(&self) -> &'static str {
+        crate::thinking::close_text(self.set.chat_format())
+    }
+
+    fn takes_system_messages_anywhere(&self) -> bool {
+        matches!(self.set.chat_format(), ChatFormat::Qwen4 { .. })
+    }
+
     fn token_decoder(&self) -> Box<dyn TokenDecoder> {
         Box::new(ArtifactTokenDecoder {
             set: Arc::clone(&self.set),
@@ -661,8 +720,15 @@ impl TokenDecoder for ArtifactTokenDecoder {
         }
     }
 
+    fn reasoning_end(&self) -> Option<TokenId> {
+        match self.set.chat_format() {
+            ChatFormat::Template => None,
+            ChatFormat::Qwen4 { think_end } => Some(think_end),
+        }
+    }
+
     fn finish(&mut self) -> String {
-        match self.set.tokenizer().decode_step_finish(&self.state) {
+        match self.set.tokenizer().decode_step_finish(&std::mem::take(&mut self.state)) {
             Ok(text) => text,
             Err(err) => {
                 eprintln!("ignis-server: streaming tokenizer decode failed: {err}");
@@ -804,6 +870,18 @@ fn artifact_content(content: &MessageContent) -> ignis_artifact::MessageContent 
             ignis_artifact::MessageContent::Parts(out)
         }
     }
+}
+
+/// The content of a wire message for a format that takes each text part as
+/// sent, with nothing between them (GitHub #802).
+fn content_as_sent(content: &MessageContent) -> ignis_artifact::MessageContent {
+    use ignis_artifact::ContentPart as Part;
+    let MessageContent::Parts(parts) = content else { return artifact_content(content) };
+    let part = |part: &crate::template::ContentPart| match part.kind.as_deref() {
+        Some("image_url") => Part::Image { url: part.url.clone() },
+        _ => Part::Text(part.text.clone().unwrap_or_default()),
+    };
+    ignis_artifact::MessageContent::Parts(parts.iter().map(part).collect())
 }
 
 #[cfg(test)]

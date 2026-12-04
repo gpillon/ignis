@@ -67,7 +67,7 @@
 //! them (a line break its decoder still held included) and `h` their
 //! [`struck_hash`]. The Playground strikes them through. After `retries`
 //! nudges, the next loop is closed with the thinking budget's own close
-//! ([`crate::thinking::THINKING_CLOSE_TEXT`]).
+//! ([`crate::thinking::close_text`]).
 //!
 //! **Holdback.** With `holdback_chars` (0, off, by default) the client is
 //! kept that many characters of reasoning behind the model. A cut in what it
@@ -1205,6 +1205,9 @@ pub trait GuardOps: Send + Sync + 'static {
     fn decoder(&self) -> OutputDecoder;
     /// `text` as tokens of the loaded tokenizer.
     fn encode(&self, text: &str) -> Option<Vec<TokenId>>;
+    /// What closes the loaded model's reasoning
+    /// ([`TemplateProvider::thinking_close_text`]).
+    fn close_text(&self) -> &'static str;
 }
 
 /// [`GuardOps`] on the live engine and template.
@@ -1274,6 +1277,10 @@ impl GuardOps for EngineOps {
 
     fn encode(&self, text: &str) -> Option<Vec<TokenId>> {
         self.template.encode_literal(text)
+    }
+
+    fn close_text(&self) -> &'static str {
+        self.template.thinking_close_text()
     }
 }
 
@@ -1583,7 +1590,7 @@ impl<O: GuardOps> Guard<O> {
             .then(|| shown(self.ops.decoder(), &self.view.tokens[..self.sent]).chars().skip(kept_chars).collect::<String>());
         let close = self.rewinds >= self.params.retries;
         let full_sentence: Cow<str> =
-            if close { Cow::Borrowed(crate::thinking::THINKING_CLOSE_TEXT) } else { Cow::Owned(self.params.nudge_text(self.rewinds)) };
+            if close { Cow::Borrowed(self.ops.close_text()) } else { Cow::Owned(self.params.nudge_text(self.rewinds)) };
         let sentence = sentence_after(&kept_text, &full_sentence);
         let encoded_tag = match &struck {
             Some(struck) => self.ops.encode(&tag(self.sent - kept, struck)),
@@ -3006,6 +3013,9 @@ mod tests {
         fn encode(&self, text: &str) -> Option<Vec<TokenId>> {
             Some(tokens_of(text))
         }
+        fn close_text(&self) -> &'static str {
+            crate::thinking::THINKING_CLOSE_TEXT
+        }
     }
 
     fn scripted(request: RequestId, text: &str, done: bool) -> EventStream {
@@ -3467,6 +3477,9 @@ mod tests {
         fn encode(&self, text: &str) -> Option<Vec<TokenId>> {
             self.0.encode(text)
         }
+        fn close_text(&self) -> &'static str {
+            self.0.close_text()
+        }
     }
 
     /// A consumer that leaves while the continuation waits for room takes
@@ -3599,6 +3612,9 @@ mod tests {
         }
         fn encode(&self, _: &str) -> Option<Vec<TokenId>> {
             None
+        }
+        fn close_text(&self) -> &'static str {
+            self.0.close_text()
         }
     }
 

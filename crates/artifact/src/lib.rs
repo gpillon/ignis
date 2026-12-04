@@ -35,6 +35,7 @@ pub mod materializer;
 pub mod normalize;
 pub mod nvfp4_27b;
 pub mod packer;
+pub mod qwen4_chat;
 pub mod qwen_image;
 pub mod f64_reference;
 pub mod vision;
@@ -65,7 +66,7 @@ pub use device::{built_cuda_architectures, CudaDevice};
 #[cfg(feature = "cuda")]
 pub use kv_budget::{paged_kv_page_budget, PagedKvBudget, PagedKvPlane};
 pub use frontend::{
-    ChatMessage, ChatRenderOptions, ChatTemplate, ContentPart, DecodeStreamState,
+    ChatFormat, ChatMessage, ChatRenderOptions, ChatTemplate, ContentPart, DecodeStreamState,
     FRONTEND_RESOURCES, FrontendSet,
     MessageContent, ReasoningEffort, Role, ThinkingCapabilities, ToolCall, TokenBytes, Tokenizer,
 };

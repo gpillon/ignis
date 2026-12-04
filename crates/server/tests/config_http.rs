@@ -446,7 +446,7 @@ impl TemplateProvider for NoThinkingControl {
     }
 
     fn thinking_capabilities(&self) -> ignis_server::thinking::ThinkingCapabilities {
-        ignis_server::thinking::ThinkingCapabilities { can_disable: false, supported_efforts: Default::default() }
+        ignis_server::thinking::ThinkingCapabilities::default()
     }
 
     fn token_decoder(&self) -> Box<dyn ignis_server::decoder::TokenDecoder> {

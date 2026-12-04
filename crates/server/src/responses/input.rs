@@ -267,22 +267,20 @@ pub(crate) async fn prepare(
     let effort = req.reasoning_effort.clone().or_else(|| {
         req.reasoning.as_ref().and_then(|r| r.get("effort")).filter(|e| !e.is_null()).cloned()
     });
-    let thinking = api::resolve_thinking(
-        server,
-        ThinkingRequestFields {
-            enable_thinking: req.enable_thinking.as_ref(),
-            reasoning_effort: effort.as_ref(),
-            preserve_thinking: req.preserve_thinking.as_ref(),
-            chat_template_kwargs: req.chat_template_kwargs.as_ref(),
-        },
-    )?;
+    let fields = ThinkingRequestFields {
+        enable_thinking: req.enable_thinking.as_ref(),
+        reasoning_effort: effort.as_ref(),
+        preserve_thinking: req.preserve_thinking.as_ref(),
+        chat_template_kwargs: req.chat_template_kwargs.as_ref(),
+    };
+    let thinking = api::resolve_thinking(server, fields)?;
     let params = req
         .sampling
         .clone()
         .resolve(req.max_output_tokens, req.ignore_eos, thinking.enable_thinking, server.seedless_seed)
         .map_err(api::invalid_sampling_parameter)?;
     let (params, budget_dropped) =
-        api::with_thinking_budget(server, params, req.thinking_budget.as_ref(), effort.as_ref(), &thinking)?;
+        api::with_thinking_budget(server, params, req.thinking_budget.as_ref(), fields.effort(), &thinking)?;
     let cap = req.max_output_tokens.map(|cap| (cap, "max_output_tokens"));
     let forced = api::forced_tool_call(server, &tool_choice, &thinking, cap)?;
     // `text.format`, read as chat reads `response_format` (GitHub #591): a

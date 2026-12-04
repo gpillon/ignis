@@ -20,6 +20,16 @@ defaults for the `enable_thinking` and `reasoning_effort` a request can override
 An effort the template does not take is rounded up to one it does; for Qwen3.8,
 `high` and `max` are `xhigh`.
 
+Qwen4-35B-A3B (from 0.11.3) has efforts of its own, and keeps its reasoning:
+
+- Its efforts are `xhigh`, `high` (its default), `low` and `off`. `max` is
+  `xhigh`, `medium` is `high` and `minimal` is `low`.
+- The reasoning of earlier turns stays in the prompt. Qwen3.8 drops it at your
+  next message. `preserve_thinking: false` on a request drops it here too, and
+  `true` keeps it on Qwen3.8.
+- Only the model's own `</think>` token ends its reasoning, so a `</think>` it
+  quotes there is text.
+
 Reasoning spends the same `max_tokens` as the answer. A block that never closes
 would end the request as `length` with no answer, so there is a **thinking
 budget** (`--model-thinking-budget`, 32,768 reasoning tokens by default). After

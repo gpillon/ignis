@@ -46,10 +46,17 @@ pub trait TokenDecoder: Send {
     /// Feed the next token id; returns the text it makes newly available
     /// (empty when nothing is confirmed yet).
     fn push(&mut self, token: TokenId) -> String;
-    /// Flush whatever is left at the end of generation (a genuinely
-    /// incomplete trailing sequence surfaces as the replacement character,
-    /// never as dropped or corrupted bytes).
+    /// Flush whatever is left at the end of a text (a genuinely incomplete
+    /// trailing sequence surfaces as the replacement character, never as
+    /// dropped or corrupted bytes). The next push begins another.
     fn finish(&mut self) -> String;
+    /// The token that ends the reasoning, on a model whose format tells its
+    /// control tokens from quoted ones by id (GitHub #802): the text is then
+    /// passed on as generated. `None`: the reasoning ends at the text
+    /// `</think>`, and the line breaks around it are dropped.
+    fn reasoning_end(&self) -> Option<TokenId> {
+        None
+    }
 }
 
 /// `deltas` with each run of adjacent same-channel deltas joined into one: the
@@ -68,7 +75,8 @@ pub fn join(deltas: Vec<Delta>) -> Vec<Delta> {
 
 /// The channel-splitting decoder: wraps a [`TokenDecoder`] and emits
 /// `(channel, text)` deltas, switching from `Reasoning` to `Content` exactly
-/// once, at the `</think>` marker.
+/// once, at the `</think>` marker — its token where the decoder names one
+/// ([`TokenDecoder::reasoning_end`]), else its text.
 ///
 /// Which channel a request starts in is not guessed from the text — it is
 /// told up front, from the request's already-resolved thinking options
@@ -132,9 +140,13 @@ impl OutputDecoder {
     pub fn push(&mut self, tokens: &[TokenId]) -> Vec<Delta> {
         let mut deltas = Vec::new();
         for &token in tokens {
-            let text = self.tokens.push(token);
+            let ends = self.channel == Channel::Reasoning && self.tokens.reasoning_end() == Some(token);
+            let text = if ends { self.tokens.finish() } else { self.tokens.push(token) };
             if !text.is_empty() {
                 self.feed(&text, &mut deltas);
+            }
+            if ends {
+                self.channel = Channel::Content;
             }
         }
         deltas
@@ -192,6 +204,10 @@ impl OutputDecoder {
     /// to `Content` there is nothing left to hold back for, so new text
     /// streams straight through (after the one-time leading-newline trim).
     fn feed(&mut self, text: &str, deltas: &mut Vec<Delta>) {
+        if self.tokens.reasoning_end().is_some() {
+            deltas.push(Delta { channel: self.channel, text: text.to_owned() });
+            return;
+        }
         if self.channel == Channel::Content {
             self.emit_content(text, deltas);
             return;

@@ -65,6 +65,11 @@ impl FixtureObject {
 /// Build the closed JSON directory from the object list (identity +
 /// objects with exactly the members the v2 reader accepts).
 pub fn directory(objects: &[FixtureObject]) -> String {
+    directory_as(FIXTURE_IDENTITY.0, objects)
+}
+
+/// [`directory`], the container naming `model_id`.
+fn directory_as(model_id: &str, objects: &[FixtureObject]) -> String {
     let object_values: Vec<Value> = objects
         .iter()
         .map(|o| match o {
@@ -104,7 +109,7 @@ pub fn directory(objects: &[FixtureObject]) -> String {
         .collect();
     json!({
         "identity": {
-            "model_id": FIXTURE_IDENTITY.0,
+            "model_id": model_id,
             "weights_id": FIXTURE_IDENTITY.1,
         },
         "objects": object_values,
@@ -117,7 +122,12 @@ pub fn directory(objects: &[FixtureObject]) -> String {
 ///
 /// `payload` must cover every object's `[offset, offset + bytes)` range.
 pub fn build_file(objects: &[FixtureObject], payload: &[u8]) -> Vec<u8> {
-    let json = directory(objects);
+    build_file_as(FIXTURE_IDENTITY.0, objects, payload)
+}
+
+/// [`build_file`], the container naming `model_id`.
+fn build_file_as(model_id: &str, objects: &[FixtureObject], payload: &[u8]) -> Vec<u8> {
+    let json = directory_as(model_id, objects);
     let json_len = json.len() as u64;
     let metadata_end = PREFIX_BYTES + json_len;
     let payload_start = metadata_end.div_ceil(PAYLOAD_ALIGNMENT) * PAYLOAD_ALIGNMENT;
@@ -141,12 +151,16 @@ pub struct TempArtifact {
 impl TempArtifact {
     /// Write the fixture to a unique tempdir path.
     pub fn write(objects: &[FixtureObject], payload: &[u8], tag: &str) -> std::io::Result<Self> {
+        Self::write_file(&build_file(objects, payload), tag)
+    }
+
+    fn write_file(file: &[u8], tag: &str) -> std::io::Result<Self> {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
             "ignis-fixture-{tag}-{}-{seq}.ninfer",
             std::process::id()
         ));
-        std::fs::write(&path, build_file(objects, payload))?;
+        std::fs::write(&path, file)?;
         Ok(Self { path })
     }
 }
@@ -165,6 +179,17 @@ pub fn write_fixture(
     tag: &str,
 ) -> std::io::Result<TempArtifact> {
     TempArtifact::write(objects, payload, tag)
+}
+
+/// [`write_fixture`], the container naming `model_id`: what says whose chat
+/// format its frontend is.
+pub fn write_fixture_as(
+    model_id: &str,
+    objects: &[FixtureObject],
+    payload: &[u8],
+    tag: &str,
+) -> std::io::Result<TempArtifact> {
+    TempArtifact::write_file(&build_file_as(model_id, objects, payload), tag)
 }
 
 // ---------------------------------------------------------------------------

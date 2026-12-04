@@ -15,6 +15,14 @@ Accepts `messages` (role + content), `model`, `stream`, `max_tokens`,
 - `class` is an **Ignis extension**: the request's lane tag, `interactive`
   (default) or `agent`. The same class can be stated as an `@agent` suffix on
   the model name.
+- `reasoning_effort` is `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or
+  `max`, and from 0.11.3 also `off`, which is `none`. A level the model does not
+  have is the next one up that it has, else its highest
+  ([each model's levels](../concepts/reasoning.md#thinking-and-its-budget)).
+- `enable_thinking` and `preserve_thinking` are **Ignis extensions**: whether
+  the model thinks, and whether the prompt keeps the reasoning of earlier turns.
+  Both are also read from `chat_template_kwargs`, and from 0.11.3 so is
+  `reasoning_effort`. A field sent in both places must have one value.
 - `thinking_budget` is an **Ignis extension**: the reasoning tokens this
   request may spend before its close is forced. Absent takes
   `--model-thinking-budget`, `0` means no budget, and `reasoning_effort: "max"`

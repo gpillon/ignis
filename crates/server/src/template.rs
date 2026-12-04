@@ -661,6 +661,19 @@ pub trait TemplateProvider: Send + Sync {
     /// imposes no capability limits of its own.
     fn thinking_capabilities(&self) -> ThinkingCapabilities;
 
+    /// What closes the model's reasoning when its thinking budget runs out or
+    /// it loops, in the format it writes ([`crate::thinking::close_text`]).
+    fn thinking_close_text(&self) -> &'static str {
+        crate::thinking::THINKING_CLOSE_TEXT
+    }
+
+    /// Whether the model takes a `system` message at any index (GitHub #802):
+    /// the conversation then keeps each as sent
+    /// ([`crate::instruction::InstructionPolicy::place`]).
+    fn takes_system_messages_anywhere(&self) -> bool {
+        false
+    }
+
     /// A fresh incremental token→text decoder for one request (GitHub #68):
     /// the byte-completeness half of the streaming split — see
     /// [`crate::decoder::OutputDecoder`] for the marker-splitting half built

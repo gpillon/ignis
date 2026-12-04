@@ -13,6 +13,7 @@
 
 use serde_json::Value as JsonValue;
 
+use ignis_artifact::ChatFormat;
 pub use ignis_artifact::{ReasoningEffort, ThinkingCapabilities};
 
 /// The resolved thinking semantics for one request — constructed once,
@@ -29,10 +30,10 @@ pub struct ThinkingOptions {
     pub reasoning_effort: Option<ReasoningEffort>,
     /// Always resolved explicitly, like `enable_thinking` — this is what
     /// gets bound to the template's `preserve_thinking` variable (GitHub
-    /// #185). False, the default, does not mean "no history reasoning": it
-    /// means the template's own rule decides, which keeps a tool loop's
-    /// in-flight turns and strips everything before the last real user
-    /// query. True keeps all of it.
+    /// #185). False, the default on Qwen3.8's models, does not mean "no
+    /// history reasoning": it means the template's own rule decides, which
+    /// keeps a tool loop's in-flight turns and strips everything before the
+    /// last real user query. True keeps all of it.
     pub preserve_thinking: bool,
 }
 
@@ -96,6 +97,15 @@ pub struct ThinkingRequestFields<'a> {
     pub chat_template_kwargs: Option<&'a JsonValue>,
 }
 
+impl<'a> ThinkingRequestFields<'a> {
+    /// The effort the request names, as sent: its own field, else the one
+    /// among the template arguments. What [`runs_at_max`] reads.
+    pub fn effort(&self) -> Option<&'a JsonValue> {
+        let nested = self.chat_template_kwargs.and_then(|kwargs| kwargs.get("reasoning_effort"));
+        self.reasoning_effort.filter(|effort| !effort.is_null()).or(nested)
+    }
+}
+
 /// Resolve one request's thinking controls against the server's defaults
 /// and the loaded template's capabilities.
 ///
@@ -110,12 +120,13 @@ pub fn resolve(
     let kwargs = parse_chat_template_kwargs(fields.chat_template_kwargs)?;
 
     let top_enable = optional_bool(fields.enable_thinking, "enable_thinking")?;
-    let enable = merge_bool(top_enable, kwargs.enable_thinking, "enable_thinking")?;
+    let enable = merge(top_enable, kwargs.enable_thinking, "enable_thinking")?;
 
     let top_preserve = optional_bool(fields.preserve_thinking, "preserve_thinking")?;
-    let preserve = merge_bool(top_preserve, kwargs.preserve_thinking, "preserve_thinking")?;
+    let preserve = merge(top_preserve, kwargs.preserve_thinking, "preserve_thinking")?;
 
-    let effort = optional_effort(fields.reasoning_effort)?;
+    let top_effort = optional_effort(fields.reasoning_effort)?;
+    let effort = merge(top_effort, kwargs.reasoning_effort, "reasoning_effort")?;
 
     // Cross-field agreement: an effort implies a thinking state; an
     // explicit enable_thinking that disagrees is the client's mistake,
@@ -130,15 +141,12 @@ pub fn resolve(
         }
     }
 
+    // An effort of `none` is thinking off, the server's default one too.
     let resolved_enable = enable
         .or_else(|| effort.map(|e| e != ReasoningEffort::None))
-        .unwrap_or(defaults.enable_thinking);
+        .unwrap_or(defaults.enable_thinking && defaults.reasoning_effort != Some(ReasoningEffort::None));
     let resolved_effort = if resolved_enable {
-        match effort {
-            Some(ReasoningEffort::None) => None,
-            Some(other) => Some(other),
-            None => defaults.reasoning_effort,
-        }
+        effort.or(defaults.reasoning_effort).filter(|e| *e != ReasoningEffort::None)
     } else {
         None
     };
@@ -161,7 +169,7 @@ pub fn resolve(
     Ok(ThinkingOptions {
         enable_thinking: resolved_enable,
         reasoning_effort: honoured_effort,
-        preserve_thinking: preserve.unwrap_or(false),
+        preserve_thinking: preserve.unwrap_or(capabilities.preserve_thinking),
     })
 }
 
@@ -197,9 +205,10 @@ pub fn honoured_effort(
 struct ChatTemplateKwargs {
     enable_thinking: Option<bool>,
     preserve_thinking: Option<bool>,
+    reasoning_effort: Option<ReasoningEffort>,
 }
 
-const CHAT_TEMPLATE_KWARGS_KEYS: [&str; 2] = ["enable_thinking", "preserve_thinking"];
+const CHAT_TEMPLATE_KWARGS_KEYS: [&str; 3] = ["enable_thinking", "preserve_thinking", "reasoning_effort"];
 
 fn parse_chat_template_kwargs(
     value: Option<&JsonValue>,
@@ -227,6 +236,7 @@ fn parse_chat_template_kwargs(
             obj.get("preserve_thinking"),
             "chat_template_kwargs.preserve_thinking",
         )?,
+        reasoning_effort: optional_effort(obj.get("reasoning_effort"))?,
     })
 }
 
@@ -246,11 +256,11 @@ fn optional_bool(value: Option<&JsonValue>, field: &str) -> Result<Option<bool>,
 /// sides is unset; present on one side wins; present on both with the same
 /// value is accepted; present on both with different values is a 400
 /// naming the conflict.
-fn merge_bool(
-    top: Option<bool>,
-    nested: Option<bool>,
+fn merge<T: PartialEq + std::fmt::Display>(
+    top: Option<T>,
+    nested: Option<T>,
     field: &str,
-) -> Result<Option<bool>, ThinkingError> {
+) -> Result<Option<T>, ThinkingError> {
     match (top, nested) {
         (Some(a), Some(b)) if a != b => Err(ThinkingError::Validation(format!(
             "`{field}` ({a}) conflicts with `chat_template_kwargs.{field}` ({b})"
@@ -306,6 +316,12 @@ pub fn parse_default_reasoning_effort(value: &str) -> Result<Option<ReasoningEff
 // The thinking budget (2026-09-24, `ignis_core::thinking_budget`)
 // ---------------------------------------------------------------------------
 
+macro_rules! hand_off {
+    () => {
+        "My thinking time is over. I must now write the complete final answer from what I already have, without calling any more tools."
+    };
+}
+
 /// What the scheduler forces once a request's thinking budget is spent: a
 /// hand-off sentence, then the block's end marker and the line break before
 /// the answer. It opens with a line break so that the one token of it a
@@ -316,22 +332,33 @@ pub fn parse_default_reasoning_effort(value: &str) -> Result<Option<ReasoningEff
 /// user, I have to give the solution based on the thinking directly now.")
 /// left an agent in a tool loop deferring with one more tool call, turn
 /// after turn (`docs/findings/2026-10-01-a-close-that-answers.md`).
-pub const THINKING_CLOSE_TEXT: &str = "\n\nMy thinking time is over. I must now write the complete final answer from what I already have, without calling any more tools.\n</think>\n\n";
+pub const THINKING_CLOSE_TEXT: &str = concat!("\n\n", hand_off!(), "\n</think>\n\n");
+
+/// [`THINKING_CLOSE_TEXT`] as `format` closes a reasoning block. Qwen4 puts
+/// nothing around its `</think>` (GitHub #802).
+pub fn close_text(format: ChatFormat) -> &'static str {
+    match format {
+        ChatFormat::Template => THINKING_CLOSE_TEXT,
+        ChatFormat::Qwen4 { .. } => concat!("\n\n", hand_off!(), "</think>"),
+    }
+}
 
 /// The reasoning block's end marker.
 pub const THINK_END_TEXT: &str = "</think>";
 
-/// The loaded model's close sequence, tokenized with its own tokenizer.
+/// The loaded model's close sequence, `text` ([`close_text`]) tokenized with
+/// its own tokenizer.
 /// Refused when `</think>` is not one token: then no budget can find where
 /// a block ends.
 pub fn thinking_close(
+    text: &str,
     encode: impl Fn(&str) -> Result<Vec<u32>, String>,
 ) -> Result<ignis_core::thinking_budget::ThinkingClose, String> {
     let end = encode(THINK_END_TEXT)?;
     let [think_end] = end[..] else {
         return Err(format!("`{THINK_END_TEXT}` is {} tokens, not one", end.len()));
     };
-    ignis_core::thinking_budget::ThinkingClose::new(encode(THINKING_CLOSE_TEXT)?, think_end)
+    ignis_core::thinking_budget::ThinkingClose::new(encode(text)?, think_end)
 }
 
 /// A request's thinking budget as the server resolved it (spec server/08),
@@ -605,6 +632,24 @@ mod tests {
     }
 
     #[test]
+    fn the_template_arguments_take_the_effort_as_the_top_level_does() {
+        let effort = |top: Option<&JsonValue>, kwargs: JsonValue| {
+            let fields = fields(None, top, None, Some(&kwargs));
+            let at_max = runs_at_max(fields.effort(), None);
+            resolve(fields, &ThinkingDefaults::default(), &permissive()).map(|o| (o.enable_thinking, o.reasoning_effort, at_max))
+        };
+        let (low, max) = (json!("low"), json!("max"));
+        assert_eq!(effort(None, json!({ "reasoning_effort": "low" })), Ok((true, Some(ReasoningEffort::Low), false)));
+        assert_eq!(effort(Some(&low), json!({ "reasoning_effort": "low" })), Ok((true, Some(ReasoningEffort::Low), false)));
+        assert_eq!(effort(None, json!({ "reasoning_effort": "off" })), Ok((false, None, false)));
+        // `max` runs without a thinking budget wherever it is named.
+        assert_eq!(effort(None, json!({ "reasoning_effort": "max" })), Ok((true, Some(ReasoningEffort::Max), true)));
+        assert_eq!(effort(Some(&max), json!({ "reasoning_effort": null })), Ok((true, Some(ReasoningEffort::Max), true)));
+        let conflict = effort(Some(&low), json!({ "reasoning_effort": "high" })).expect_err("must reject");
+        assert!(conflict.message().contains("`chat_template_kwargs.reasoning_effort` (high)"), "{conflict:?}");
+    }
+
+    #[test]
     fn reasoning_effort_low_enables_thinking_with_that_effort() {
         let opts = resolve(
             fields(None, Some(&json!("low")), None, None),
@@ -656,6 +701,7 @@ mod tests {
         let caps = ThinkingCapabilities {
             can_disable: true,
             supported_efforts: Default::default(),
+            ..Default::default()
         };
         let err = resolve(
             fields(None, Some(&json!("high")), None, None),
@@ -673,6 +719,7 @@ mod tests {
             supported_efforts: [ReasoningEffort::Low, ReasoningEffort::Medium, ReasoningEffort::Xhigh]
                 .into_iter()
                 .collect(),
+            ..Default::default()
         }
     }
 
@@ -702,6 +749,7 @@ mod tests {
         let caps = ThinkingCapabilities {
             can_disable: true,
             supported_efforts: [ReasoningEffort::Low].into_iter().collect(),
+            ..Default::default()
         };
         let opts = resolve(
             fields(None, Some(&json!("high")), None, None),
@@ -723,11 +771,25 @@ mod tests {
         assert_eq!(opts.reasoning_effort, Some(ReasoningEffort::Xhigh));
     }
 
+    /// The template takes no effort `none`, so a default handed on would
+    /// refuse every request that names neither field.
+    #[test]
+    fn a_server_default_of_no_effort_is_thinking_off() {
+        let defaults = ThinkingDefaults { enable_thinking: true, reasoning_effort: Some(ReasoningEffort::None) };
+        let resolved = |enable: Option<&JsonValue>| {
+            let opts = resolve(fields(enable, None, None, None), &defaults, &qwen38()).expect("resolve");
+            (opts.enable_thinking, opts.reasoning_effort)
+        };
+        assert_eq!(resolved(None), (false, None));
+        assert_eq!(resolved(Some(&json!(true))), (true, None));
+    }
+
     #[test]
     fn disabling_thinking_on_a_template_that_cannot_is_a_capability_error() {
         let caps = ThinkingCapabilities {
             can_disable: false,
             supported_efforts: [ReasoningEffort::Low].into_iter().collect(),
+            ..Default::default()
         };
         let err = resolve(
             fields(Some(&json!(false)), None, None, None),
@@ -745,6 +807,7 @@ mod tests {
         let caps = ThinkingCapabilities {
             can_disable: false,
             supported_efforts: Default::default(),
+            ..Default::default()
         };
         let err = resolve(
             fields(Some(&json!(true)), Some(&json!("none")), None, None),
@@ -788,13 +851,13 @@ mod tests {
                 .map(|piece| if piece == "</think>" { 7 } else { piece.len() as u32 + 100 })
                 .collect())
         };
-        let close = thinking_close(encode).expect("close");
+        let close = thinking_close(THINKING_CLOSE_TEXT, encode).expect("close");
         assert_eq!(close.think_end(), 7);
         assert_eq!(close.tokens().iter().filter(|&&t| t == 7).count(), 1);
         // What the scheduler forces is the close text tokenized whole.
         assert_eq!(close.tokens(), &encode(THINKING_CLOSE_TEXT).unwrap()[..]);
         let split = |_: &str| -> Result<Vec<u32>, String> { Ok(vec![1, 2]) };
-        assert!(thinking_close(split).unwrap_err().contains("not one"));
+        assert!(thinking_close(THINKING_CLOSE_TEXT, split).unwrap_err().contains("not one"));
     }
 
     #[test]
@@ -876,6 +939,7 @@ mod tests {
         let caps = ThinkingCapabilities {
             can_disable: true,
             supported_efforts: Default::default(),
+            ..Default::default()
         };
         let bad = ThinkingDefaults {
             enable_thinking: true,

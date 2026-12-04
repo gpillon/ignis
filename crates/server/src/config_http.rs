@@ -715,7 +715,7 @@ fn check_thinking(server: &Server, next: &Config, patch: &Layer) -> Result<(), S
         crate::thinking::validate_defaults(&defaults, &active.template.thinking_capabilities())?;
     }
     if named("thinking_budget") && active.source.is_some() {
-        let close = crate::thinking::thinking_close(|text| {
+        let close = crate::thinking::thinking_close(active.template.thinking_close_text(), |text| {
             active.template.encode_literal(text).ok_or_else(|| "the loaded template has no tokenizer".to_owned())
         });
         crate::thinking::check_default_budget_close(next.thinking_budget, &close)?;

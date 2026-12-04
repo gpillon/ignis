@@ -175,6 +175,7 @@ fn qwen38() -> ThinkingCapabilities {
         supported_efforts: [ReasoningEffort::Low, ReasoningEffort::Medium, ReasoningEffort::Xhigh]
             .into_iter()
             .collect(),
+        ..Default::default()
     }
 }
 
@@ -300,6 +301,7 @@ async fn an_effort_the_template_cannot_honour_is_a_400_with_a_distinct_code() {
     let caps = ThinkingCapabilities {
         can_disable: true,
         supported_efforts: Default::default(),
+        ..Default::default()
     };
     let h = harness_with(RecordingTemplateProvider::new(caps, HashMap::new()));
     let req = serde_json::json!({
@@ -323,6 +325,7 @@ async fn a_high_effort_reaches_a_qwen38_template_as_xhigh() {
         supported_efforts: [ReasoningEffort::Low, ReasoningEffort::Medium, ReasoningEffort::Xhigh]
             .into_iter()
             .collect(),
+        ..Default::default()
     };
     let h = harness_with(RecordingTemplateProvider::new(caps, HashMap::new()));
     let req = serde_json::json!({
@@ -601,7 +604,7 @@ async fn the_served_close_hands_off_with_the_answer_now_sentence() {
     let text = ignis_server::thinking::THINKING_CLOSE_TEXT;
     let end = text.find("</think>").unwrap();
     let (head, tail) = (&text[..end], &text[end + "</think>".len()..]);
-    let close = ignis_server::thinking::thinking_close(|piece| match piece {
+    let close = ignis_server::thinking::thinking_close(text, |piece| match piece {
         "</think>" => Ok(vec![THINK_END]),
         whole if whole == text => Ok(vec![900, THINK_END, 902]),
         other => Err(format!("unexpected text {other:?}")),

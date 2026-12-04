@@ -224,4 +224,8 @@ impl GuardOps for QueuedOps {
     fn encode(&self, text: &str) -> Option<Vec<TokenId>> {
         self.ops.encode(text)
     }
+
+    fn close_text(&self) -> &'static str {
+        self.ops.close_text()
+    }
 }

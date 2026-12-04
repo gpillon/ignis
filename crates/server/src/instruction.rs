@@ -185,6 +185,23 @@ impl InstructionPolicy {
         out.extend(body);
         Ok(out)
     }
+
+    /// [`Self::normalize`] for a model that takes a system message anywhere
+    /// ([`crate::template::TemplateProvider::takes_system_messages_anywhere`],
+    /// GitHub #802): the same messages are refused, and none is joined or
+    /// trimmed. `into-system` and `after-system` both move the `developer`
+    /// messages to right after the system prompt.
+    pub fn place(&self, messages: &[ChatMessage]) -> Result<Vec<ChatMessage>, TemplateRejection> {
+        self.normalize(messages)?;
+        let head = messages.iter().take_while(|m| m.role == "system").count();
+        let (gathered, body): (Vec<_>, Vec<_>) =
+            messages[head..].iter().partition(|m| m.role == "developer" && self.developer.rerenders_history());
+        let as_system = |message: &ChatMessage| match message.role.as_str() {
+            "developer" => ChatMessage { role: "system".to_owned(), ..message.clone() },
+            _ => message.clone(),
+        };
+        Ok(messages[..head].iter().chain(gathered).chain(body).map(as_system).collect())
+    }
 }
 
 /// One `system` message carrying `messages`' texts, trimmed and joined: a
@@ -308,6 +325,18 @@ mod tests {
     fn a_single_system_prompt_is_kept_as_sent() {
         let messages = [("system", "  A  "), ("user", "q")];
         assert_eq!(normalized(InstructionPolicy::default(), &messages), ["system:  A  ", "user:q"]);
+    }
+
+    #[test]
+    fn a_model_that_takes_system_messages_anywhere_gets_each_as_sent() {
+        let messages = [("system", " S "), ("system", "T"), ("user", "q"), ("developer", " D"), ("user", "r")];
+        let placed = |developer| policy(S::Merge, developer).place(&list(&messages)).map(|placed| shape(&placed));
+        let moved = ["system: S ", "system:T", "system: D", "user:q", "user:r"];
+        assert_eq!(placed(D::Inplace).unwrap(), ["system: S ", "system:T", "user:q", "system: D", "user:r"]);
+        assert_eq!(placed(D::IntoSystem).unwrap(), moved);
+        assert_eq!(placed(D::AfterSystem).unwrap(), moved);
+        assert_eq!(placed(D::Reject).unwrap_err().code, "developer_message_position");
+        assert_eq!(policy(S::Strict, D::Inplace).place(&list(&messages)).unwrap_err().code, "system_message_position");
     }
 
     #[test]

@@ -366,8 +366,9 @@ pub fn prepare_model(config: &crate::config::Config, artifact: &std::path::Path)
     // with a default budget configured that is a refusal (spec server/08),
     // since the operator would believe one is active; without one it is said
     // once here rather than discovered per request.
-    let thinking_close =
-        crate::thinking::thinking_close(|text| frontend.tokenizer().encode(text).map_err(|e| e.to_string()));
+    let thinking_close = crate::thinking::thinking_close(crate::thinking::close_text(frontend.chat_format()), |text| {
+        frontend.tokenizer().encode(text).map_err(|e| e.to_string())
+    });
     crate::thinking::check_default_budget_close(config.thinking_budget, &thinking_close)
         .map_err(LoadError::ThinkingBudgetInert)?;
     let thinking_close = match thinking_close {

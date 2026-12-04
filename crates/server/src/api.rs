@@ -919,7 +919,12 @@ pub(crate) fn render_prompt(
 /// assistant reasoning given back as the model saw it (history repair, ADR
 /// 0052), guard on or off.
 fn conversation(server: &Server, messages: &[ChatMessage]) -> Result<Vec<ChatMessage>, Response> {
-    let mut messages = server.live().instruction_policy.normalize(messages).map_err(template_rejection)?;
+    let policy = server.live().instruction_policy;
+    let placed = match server.active().template.takes_system_messages_anywhere() {
+        true => policy.place(messages),
+        false => policy.normalize(messages),
+    };
+    let mut messages = placed.map_err(template_rejection)?;
     crate::loop_guard::repair_history(&mut messages);
     Ok(messages)
 }
@@ -3624,15 +3629,13 @@ async fn chat_completions(
         Ok(parallel) => parallel == Some(false),
         Err(message) => return bad_request_param(&message, "parallel_tool_calls"),
     };
-    let thinking = match resolve_thinking(
-        &server,
-        ThinkingRequestFields {
-            enable_thinking: req.enable_thinking.as_ref(),
-            reasoning_effort: req.reasoning_effort.as_ref(),
-            preserve_thinking: req.preserve_thinking.as_ref(),
-            chat_template_kwargs: req.chat_template_kwargs.as_ref(),
-        },
-    ) {
+    let fields = ThinkingRequestFields {
+        enable_thinking: req.enable_thinking.as_ref(),
+        reasoning_effort: req.reasoning_effort.as_ref(),
+        preserve_thinking: req.preserve_thinking.as_ref(),
+        chat_template_kwargs: req.chat_template_kwargs.as_ref(),
+    };
+    let thinking = match resolve_thinking(&server, fields) {
         Ok(t) => t,
         Err(response) => return response,
     };
@@ -3644,7 +3647,7 @@ async fn chat_completions(
         &server,
         params,
         req.thinking_budget.as_ref(),
-        req.reasoning_effort.as_ref(),
+        fields.effort(),
         &thinking,
     ) {
         Ok(resolved) => resolved,

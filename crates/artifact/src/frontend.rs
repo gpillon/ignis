@@ -113,10 +113,18 @@ impl ReasoningEffort {
         }
     }
 
-    /// Parse a wire-name effort. `None` for anything outside the protocol
-    /// vocabulary (the caller reports the accepted-values list).
+    /// Parse a wire-name effort; `off`, Qwen4's word, is `none`. `None` for
+    /// anything outside the protocol vocabulary (the caller reports the
+    /// accepted-values list).
     pub fn parse(name: &str) -> Option<Self> {
+        let name = if name == "off" { "none" } else { name };
         Self::ALL.into_iter().find(|e| e.as_str() == name)
+    }
+}
+
+impl std::fmt::Display for ReasoningEffort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -133,6 +141,9 @@ pub struct ThinkingCapabilities {
     /// turn — support is decided by whether the render raises, never by
     /// whether the output changed.
     pub supported_efforts: BTreeSet<ReasoningEffort>,
+    /// Whether the reasoning of earlier turns is kept when a request does not
+    /// say (GitHub #802).
+    pub preserve_thinking: bool,
 }
 
 impl ThinkingCapabilities {
@@ -146,6 +157,7 @@ impl ThinkingCapabilities {
                 .into_iter()
                 .filter(|e| *e != ReasoningEffort::None)
                 .collect(),
+            preserve_thinking: false,
         }
     }
 
@@ -175,11 +187,24 @@ pub const FRONTEND_RESOURCES: [&str; 6] = [
     "video_preprocessor_config.json",
 ];
 
+/// How a model's conversations become token ids (GitHub #802), by the model
+/// its container names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatFormat {
+    /// The container's chat template renders one text, which is tokenized
+    /// whole.
+    Template,
+    /// Qwen4-35B-A3B's own encoder ([`crate::qwen4_chat`]); `think_end` is
+    /// the token that ends the model's reasoning.
+    Qwen4 { think_end: u32 },
+}
+
 /// The complete frontend object set carried in the `.ninfer` container:
 /// a parsed [`Tokenizer`] + [`ChatTemplate`], and the four config
 /// resources as raw host bytes.
 pub struct FrontendSet {
     tokenizer: Tokenizer,
+    chat_format: ChatFormat,
     chat_template: ChatTemplate,
     thinking_capabilities: ThinkingCapabilities,
     tokenizer_config: Vec<u8>,
@@ -213,11 +238,26 @@ impl FrontendSet {
     pub fn from_reader(reader: &Reader) -> Result<Self> {
         let tokenizer_bytes = read_resource(reader, "tokenizer.json")?;
         let tokenizer = Tokenizer::from_bytes(&tokenizer_bytes)?;
-        let chat_template =
-            ChatTemplate::from_bytes(&read_resource(reader, "chat_template.jinja")?)?;
-        let thinking_capabilities = chat_template.probe_thinking_capabilities();
+        let template = read_resource(reader, "chat_template.jinja")?;
+        let chat_format = match reader.identity().model_id.as_str() {
+            crate::flash_next::QWEN4_35B_A3B_MODEL_ID => ChatFormat::Qwen4 { think_end: tokenizer.control_token("</think>")? },
+            _ => ChatFormat::Template,
+        };
+        let (chat_template, thinking_capabilities) = match chat_format {
+            ChatFormat::Template => {
+                let template = ChatTemplate::from_bytes(&template)?;
+                let capabilities = template.probe_thinking_capabilities();
+                (template, capabilities)
+            }
+            // A render that takes this path by mistake fails by name.
+            ChatFormat::Qwen4 { .. } => (
+                ChatTemplate::from_source("{{ raise_exception('Qwen4-35B-A3B has its own chat encoder, not a template') }}")?,
+                crate::qwen4_chat::thinking_capabilities(),
+            ),
+        };
         Ok(Self {
             tokenizer,
+            chat_format,
             chat_template,
             thinking_capabilities,
             tokenizer_config: read_resource(reader, "tokenizer_config.json")?,
@@ -232,7 +272,13 @@ impl FrontendSet {
         &self.tokenizer
     }
 
-    /// The compiled container-carried chat template.
+    /// How this model's conversations become token ids.
+    pub fn chat_format(&self) -> ChatFormat {
+        self.chat_format
+    }
+
+    /// The compiled container-carried chat template; on a model with its own
+    /// [`ChatFormat`], one whose every render fails by name.
     pub fn chat_template(&self) -> &ChatTemplate {
         &self.chat_template
     }
@@ -337,6 +383,12 @@ impl Tokenizer {
         Ok(Self { inner })
     }
 
+    /// The id of the control token spelled `text`, or an error naming it.
+    fn control_token(&self, text: &str) -> Result<u32> {
+        let id = self.inner.token_to_id(text);
+        id.ok_or_else(|| fail(format!("tokenizer.json has no `{text}` token")))
+    }
+
     /// Encode text to token ids.
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
         let output = self
@@ -361,6 +413,26 @@ impl Tokenizer {
             .inner
             .encode(text, false)
             .map_err(|e| fail(format!("tokenize: {e}")))?;
+        Ok((output.get_ids().to_vec(), output.get_offsets().to_vec()))
+    }
+
+    /// [`Self::encode_with_offsets`] with `text` read as text throughout
+    /// (GitHub #802): an added token it spells (`<|im_end|>`, `<think>`) is
+    /// tokenized as the characters it is written with.
+    pub fn encode_as_text(&self, text: &str) -> Result<(Vec<u32>, Vec<(usize, usize)>)> {
+        use tokenizers::{Model as _, Normalizer as _, PreTokenizer as _};
+        let encode = || -> tokenizers::Result<tokenizers::Encoding> {
+            let mut pieces = tokenizers::PreTokenizedString::from(text);
+            if let Some(normalizer) = self.inner.get_normalizer() {
+                pieces.normalize(|piece| normalizer.normalize(piece))?;
+            }
+            if let Some(splitter) = self.inner.get_pre_tokenizer() {
+                splitter.pre_tokenize(&mut pieces)?;
+            }
+            pieces.tokenize(|piece| self.inner.get_model().tokenize(piece.get()))?;
+            pieces.into_encoding(None, 0, tokenizers::OffsetType::Byte)
+        };
+        let output = encode().map_err(|e| fail(format!("tokenize: {e}")))?;
         Ok((output.get_ids().to_vec(), output.get_offsets().to_vec()))
     }
 
@@ -843,6 +915,7 @@ impl ChatTemplate {
         ThinkingCapabilities {
             can_disable,
             supported_efforts,
+            preserve_thinking: false,
         }
     }
 }

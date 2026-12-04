@@ -227,22 +227,20 @@ async fn chat(server: &Arc<Server>, req: TokenizeRequest) -> Result<(Vec<u32>, O
         ));
     }
     server.check_content_parts(&messages).map_err(content_rejection)?;
-    let thinking = resolve_thinking(
-        server,
-        ThinkingRequestFields {
-            enable_thinking: req.enable_thinking.as_ref(),
-            reasoning_effort: req.reasoning_effort.as_ref(),
-            preserve_thinking: req.preserve_thinking.as_ref(),
-            chat_template_kwargs: req.chat_template_kwargs.as_ref(),
-        },
-    )?;
+    let fields = ThinkingRequestFields {
+        enable_thinking: req.enable_thinking.as_ref(),
+        reasoning_effort: req.reasoning_effort.as_ref(),
+        preserve_thinking: req.preserve_thinking.as_ref(),
+        chat_template_kwargs: req.chat_template_kwargs.as_ref(),
+    };
+    let thinking = resolve_thinking(server, fields)?;
     // The budget changes no render, but a body chat would refuse for it is
     // refused here for the same reason.
     with_thinking_budget(
         server,
         DecodeParams::default(),
         req.thinking_budget.as_ref(),
-        req.reasoning_effort.as_ref(),
+        fields.effort(),
         &thinking,
     )?;
     let (tools, tool_choice) = resolve_tools(req.tools, req.tool_choice)?;
