@@ -1,0 +1,351 @@
+//! The `.ignis` container (GitHub #809, `docs/formats/ignis-file.md`), on the
+//! reduced Flash-Next fixture: a `.ninfer` main container repacked with its
+//! MTP head and vision companions, opened by the same [`Reader`].
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use ignis_artifact::flash_next::fixture::{self, FixtureArtifact};
+use ignis_artifact::ignis::expert_traffic;
+use ignis_artifact::ignis::pack::{repack, rewrite, set_metadata, verify, Layout, Repack};
+use ignis_artifact::{Object, Reader};
+use serde_json::{json, Value};
+
+/// The fixture model as `.ninfer` files -- its main container, its MTP head's
+/// and its vision companion -- and a folder of its own for `.ignis` files.
+struct Model {
+    main: FixtureArtifact,
+    mtp: PathBuf,
+    vision: PathBuf,
+    out: PathBuf,
+}
+
+impl Model {
+    fn new(tag: &str) -> Self {
+        let main = fixture::build(tag).unwrap();
+        let vision = main.with_vision_companion().unwrap();
+        main.tree.write_mtp(&main.path).unwrap();
+        ignis_artifact::packer::pack(&main.tree.mtp_pack_options(main.path.clone()), &mut |_| {}).unwrap();
+        let out = main.path.with_file_name("ignis");
+        std::fs::create_dir_all(&out).unwrap();
+        Self { mtp: main.tree.mtp_artifact_path(), vision, out, main }
+    }
+
+    /// The model repacked as `name`, in `layout`. Returns its first file.
+    fn repacked(&self, name: &str, layout: Layout) -> PathBuf {
+        self.repacked_with(name, layout, &["mtp", "vision"])
+    }
+
+    /// [`Model::repacked`] with the companions `parts` names alone.
+    fn repacked_with(&self, name: &str, layout: Layout, parts: &[&str]) -> PathBuf {
+        self.try_repacked(name, layout, parts).unwrap()
+    }
+
+    fn try_repacked(&self, name: &str, layout: Layout, parts: &[&str]) -> Result<PathBuf, ignis_artifact::ArtifactError> {
+        let companions = [("mtp", &self.mtp), ("vision", &self.vision)];
+        let options = Repack {
+            main: self.main.path.clone(),
+            companions: companions.iter().filter(|(part, _)| parts.contains(part)).map(|(part, path)| (part.to_string(), path.to_path_buf())).collect(),
+            smallest_card_gb: 32,
+            version: 1,
+            date: "2026-12-04".into(),
+        };
+        repack(&options, &self.out.join(name), layout, &mut |_| {})
+    }
+}
+
+/// What a bind reads of every object: its name, its description and its bytes.
+fn contents(reader: &Reader) -> Vec<(String, String, Vec<u8>)> {
+    reader
+        .objects()
+        .iter()
+        .map(|object| {
+            let shape = match object {
+                Object::Tensor(t) => format!("{} {} {:?}", t.format.name(), t.layout.name(), t.shape),
+                Object::Resource(r) => r.encoding.name().to_owned(),
+            };
+            (object.name().to_owned(), shape, reader.payload_at(object).unwrap().data.to_vec())
+        })
+        .collect()
+}
+
+fn open(path: &Path) -> Reader {
+    Reader::open(path).unwrap()
+}
+
+#[test]
+fn a_model_repacked_as_one_file_holds_the_objects_of_its_ninfer_files() {
+    let model = Model::new("ignis-one");
+    let file = open(&model.repacked("model.ignis", Layout::One));
+
+    assert_eq!(file.identity(), open(&model.main.path).identity());
+    assert_eq!(contents(&file), contents(&open(&model.main.path)));
+    for (part, companion) in [("mtp", &model.mtp), ("vision", &model.vision)] {
+        let part = file.part(part).unwrap();
+        assert_eq!(part.identity(), open(companion).identity());
+        assert_eq!(contents(&part), contents(&open(companion)));
+    }
+}
+
+/// A part loaded on its own, and the model's own parts, all of `reader`'s.
+fn everything(reader: &Reader) -> Vec<Vec<(String, String, Vec<u8>)>> {
+    vec![contents(reader), contents(&reader.part("mtp").unwrap()), contents(&reader.part("vision").unwrap())]
+}
+
+/// The `.ignis` files in `dir`, by name.
+fn files_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> =
+        std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    names
+}
+
+/// The pieces of the fixture model cut at 4 MiB, in a folder of their own.
+fn pieces(model: &Model) -> PathBuf {
+    let dir = model.out.join("pieces");
+    std::fs::create_dir(&dir).unwrap();
+    let one = model.repacked("whole.ignis", Layout::One);
+    rewrite(&one, &dir.join("model.ignis"), Layout::Pieces { bytes: 4 << 20 }, &mut |_| {}).unwrap();
+    dir
+}
+
+#[test]
+fn a_model_is_the_same_from_one_file_from_its_parts_and_from_whichever_piece_is_given() {
+    let model = Model::new("ignis-layouts");
+    let one = open(&model.repacked("one.ignis", Layout::One));
+    let (objects, hash) = (everything(&one), one.content_hash());
+
+    let parts = open(&model.repacked("parts.ignis", Layout::Parts));
+    assert_eq!(files_in(&model.out), ["one.ignis", "parts.ignis", "parts.mtp.ignis", "parts.ngram.ignis", "parts.vision.ignis"]);
+    assert_eq!((everything(&parts), parts.content_hash()), (objects.clone(), hash));
+
+    let dir = pieces(&model);
+    let names = files_in(&dir);
+    assert!(names.len() > 1 && names[0] == format!("model-00001-of-{:05}.ignis", names.len()), "{names:?}");
+    for name in &names {
+        let path = dir.join(name);
+        assert!(std::fs::metadata(&path).unwrap().len() <= 4 << 20, "{name}");
+        let reader = open(&path);
+        assert_eq!((everything(&reader), reader.content_hash()), (objects.clone(), hash), "from {name}");
+    }
+
+    // And joined again: the file it was cut from, byte for byte.
+    let joined = rewrite(&dir.join(&names[1]), &dir.join("whole.ignis"), Layout::One, &mut |_| {}).unwrap();
+    assert!(std::fs::read(joined).unwrap() == std::fs::read(model.out.join("whole.ignis")).unwrap());
+}
+
+/// What `Reader::open` refuses the file at `path` with.
+fn refusal(path: &Path) -> String {
+    Reader::open(path).err().expect("it is refused").to_string()
+}
+
+/// Change the card (`"card"`) or the index (`"index"`) of the `.ignis` file at
+/// `path`, as `docs/formats/ignis-file.md` lays its header out.
+fn edit(path: &Path, what: &str, change: impl FnOnce(&mut Value)) {
+    let mut file = std::fs::read(path).unwrap();
+    let word = |at: usize| u64::from_le_bytes(file[at..at + 8].try_into().unwrap()) as usize;
+    let card_bytes = u32::from_le_bytes(file[12..16].try_into().unwrap()) as usize;
+    let (index_bytes, payload) = (word(16), word(24));
+    let mut card: Value = serde_json::from_slice(&file[32..32 + card_bytes]).unwrap();
+    let mut index: Value = match index_bytes {
+        0 => Value::Null,
+        _ => serde_json::from_slice(&file[32 + card_bytes..32 + card_bytes + index_bytes]).unwrap(),
+    };
+    change(if what == "card" { &mut card } else { &mut index });
+    let card = card.to_string();
+    let index = if index_bytes == 0 { String::new() } else { index.to_string() };
+    let mut header = file[..12].to_vec();
+    header.extend((card.len() as u32).to_le_bytes());
+    header.extend((index.len() as u64).to_le_bytes());
+    header.extend((payload as u64).to_le_bytes());
+    header.extend(card.as_bytes());
+    header.extend(index.as_bytes());
+    header.resize(payload, 0);
+    file[..payload].copy_from_slice(&header);
+    std::fs::write(path, file).unwrap();
+}
+
+#[test]
+fn a_missing_an_incomplete_and_a_foreign_piece_are_refused_by_name() {
+    let model = Model::new("ignis-pieces");
+    let dir = pieces(&model);
+    let names = files_in(&dir);
+    let (first, last) = (dir.join(&names[0]), dir.join(&names[names.len() - 1]));
+    let away = dir.join("away");
+
+    for (missing, given) in [(&last, &first), (&first, &last)] {
+        std::fs::rename(missing, &away).unwrap();
+        let name = missing.file_name().unwrap().to_str().unwrap();
+        let message = refusal(given);
+        assert!(message.contains(name) && message.contains("is missing"), "{message}");
+        std::fs::rename(&away, missing).unwrap();
+    }
+
+    let bytes = std::fs::read(&last).unwrap();
+    for keep in [bytes.len() - 1, 100] {
+        std::fs::write(&last, &bytes[..keep]).unwrap();
+        let message = refusal(&first);
+        assert!(message.contains(&names[names.len() - 1]) && message.contains("is incomplete"), "{keep}: {message}");
+    }
+    std::fs::write(&last, &bytes).unwrap();
+
+    // Another model's piece under this one's name.
+    edit(&last, "card", |card| card["model"]["weights_id"] = json!("another"));
+    let message = refusal(&first);
+    assert!(message.contains(&names[names.len() - 1]) && message.contains("belongs to another model"), "{message}");
+    std::fs::write(&last, &bytes).unwrap();
+
+    // A piece in another's place.
+    std::fs::copy(&first, &last).unwrap();
+    let message = refusal(&first);
+    assert!(message.contains("it says it is piece 1"), "{message}");
+}
+
+#[test]
+fn what_a_load_needs_is_refused_by_name_and_what_ignis_does_not_know_is_ignored() {
+    let model = Model::new("ignis-metadata");
+    let path = model.repacked("model.ignis", Layout::One);
+    let original = std::fs::read(&path).unwrap();
+    let refused = |what: &str, change: fn(&mut Value), named: &str| {
+        std::fs::write(&path, &original).unwrap();
+        edit(&path, what, change);
+        let message = refusal(&path);
+        assert!(message.contains(named), "{named} in {message}");
+    };
+    refused("index", |index| index["requires"] = json!(["zstd-objects"]), "zstd-objects");
+    refused("index", |index| index["requires"] = json!("zstd-objects"), "requires is no list");
+    refused("index", |index| drop(index["metadata"].as_object_mut().unwrap().remove("smallest_card_gb")), "smallest_card_gb");
+    refused("card", |card| drop(card["model"].as_object_mut().unwrap().remove("model_id")), "model_id");
+    refused("card", |card| card["files"][0]["name"] = json!("../model.ignis"), "not beside it");
+    refused("index", |index| index["parts"][1]["model"]["weights_id"] = json!("another"), "the ngram part belongs to another model");
+    refused("index", |index| index["parts"][0]["sha256"] = json!("0".repeat(64)), "hash is not its parts'");
+    refused("index", |index| drop(index["objects"].as_array_mut().unwrap().pop()), "the record part is incomplete");
+
+    // A newer format than this ignis's.
+    let mut newer = original.clone();
+    newer[8] = 2;
+    std::fs::write(&path, newer).unwrap();
+    assert!(refusal(&path).contains("version 2"));
+
+    std::fs::write(&path, &original).unwrap();
+    let known = open(&path).content_hash();
+    edit(&path, "index", |index| {
+        index["later"] = json!(1);
+        index["metadata"]["note"] = json!("anything");
+        index["parts"][0]["later"] = json!(1);
+        index["objects"][0]["later"] = json!(1);
+    });
+    edit(&path, "card", |card| card["later"] = json!(1));
+    let reader = open(&path);
+    assert_eq!((reader.content_hash(), &reader.model().unwrap().metadata()["note"]), (known, &json!("anything")));
+}
+
+#[test]
+fn a_flipped_byte_is_found_by_the_check_and_by_a_join_never_by_a_start() {
+    let model = Model::new("ignis-verify");
+    let path = model.repacked("model.ignis", Layout::One);
+    assert_eq!(verify(&path, &mut |_| {}).unwrap(), Vec::<String>::new());
+
+    let head = open(&path).part("mtp").unwrap();
+    let at = head.payload_at(&head.objects()[3]).unwrap().absolute_offset as usize;
+    drop(head);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[at] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+
+    open(&path);
+    assert_eq!(verify(&path, &mut |_| {}).unwrap(), ["mtp"]);
+    let error = rewrite(&path, &model.out.join("again.ignis"), Layout::Parts, &mut |_| {}).unwrap_err().to_string();
+    assert!(error.contains("the mtp part is damaged"), "{error}");
+    assert_eq!(files_in(&model.out), ["model.ignis"], "nothing is left of a join that failed");
+}
+
+#[test]
+fn the_metadata_is_edited_in_place() {
+    let model = Model::new("ignis-edit");
+    let dir = pieces(&model);
+    let names = files_in(&dir);
+    let before = open(&dir.join(&names[0]));
+    let (hash, objects, bytes) = (before.content_hash(), everything(&before), before.file_bytes());
+    let placed: Vec<u64> = before.objects().iter().map(|o| before.payload_at(o).unwrap().absolute_offset).collect();
+    drop(before);
+
+    // From any piece: the card this model fits is now a smaller one.
+    set_metadata(&dir.join(&names[1]), "smallest_card_gb", Some(json!(16))).unwrap();
+    set_metadata(&dir.join(&names[0]), "note", Some(json!("edited"))).unwrap();
+    let after = open(&dir.join(&names[0]));
+    assert_eq!((after.model().unwrap().smallest_card_gb(), &after.model().unwrap().metadata()["note"]), (16, &json!("edited")));
+    assert_eq!((after.content_hash(), everything(&after), after.file_bytes()), (hash, objects, bytes));
+    assert_eq!(after.objects().iter().map(|o| after.payload_at(o).unwrap().absolute_offset).collect::<Vec<_>>(), placed);
+    drop(after);
+
+    let error = set_metadata(&dir.join(&names[0]), "smallest_card_gb", None).unwrap_err().to_string();
+    assert!(error.contains("smallest_card_gb"), "{error}");
+    let error = set_metadata(&dir.join(&names[0]), "long", Some(json!("x".repeat(2 << 20)))).unwrap_err().to_string();
+    assert!(error.contains("no room"), "{error}");
+    assert_eq!(open(&dir.join(&names[0])).model().unwrap().smallest_card_gb(), 16, "a refused edit changes nothing");
+}
+
+#[test]
+fn each_part_says_its_version_its_date_and_the_model_it_belongs_to() {
+    let model = Model::new("ignis-parts");
+    let reader = open(&model.repacked("model.ignis", Layout::Parts));
+    let described = reader.model().unwrap();
+    let parts: Vec<_> = described.parts().iter().map(|part| (part.name.as_str(), part.version, part.date.as_str())).collect();
+    let of = |name| (name, 1, "2026-12-04");
+    assert_eq!(parts, ["text", "ngram", "mtp", "vision", "record"].map(of));
+    assert!(described.parts().iter().all(|part| part.model == *described.name()));
+    assert_eq!(described.name().model_id, reader.identity().model_id);
+
+    // The hash the state of a conversation names the model by is of its own
+    // parts: another version of its MTP head would leave it as it is.
+    let without_head = model.repacked_with("no-head.ignis", Layout::One, &["vision"]);
+    assert_eq!(open(&without_head).content_hash(), reader.content_hash());
+}
+
+#[test]
+fn the_experts_calibration_traffic_is_in_the_file() {
+    let model = Model::new("ignis-traffic");
+    let sidecar = ignis_artifact::packer::sidecar_path(&model.main.path);
+    let mut record: Value = serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
+    assert_eq!(expert_traffic(&open(&model.repacked("none.ignis", Layout::One))).unwrap(), None);
+
+    record["expert_traffic"] = json!({"layers": [{"layer": 0, "counts": [5, 6, 7]}, {"layer": 1, "counts": [8, 9, 10]}]});
+    std::fs::write(&sidecar, record.to_string()).unwrap();
+    let reader = open(&model.repacked("some.ignis", Layout::Parts));
+    assert_eq!(expert_traffic(&reader).unwrap(), Some(([2, 3], vec![5, 6, 7, 8, 9, 10])));
+
+    record["expert_traffic"]["layers"][1]["counts"] = json!([8, 9]);
+    std::fs::write(&sidecar, record.to_string()).unwrap();
+    let error = model.try_repacked("bad.ignis", Layout::One, &["mtp"]).unwrap_err().to_string();
+    assert!(error.contains("expert_traffic"), "{error}");
+}
+
+#[test]
+fn the_command_repacks_splits_joins_and_checks_a_model() {
+    let model = Model::new("ignis-command");
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_ignis-artifact-file")).args(args).current_dir(&model.out).output().unwrap();
+        (output.status.code().unwrap(), String::from_utf8(output.stdout).unwrap() + &String::from_utf8(output.stderr).unwrap())
+    };
+    let of = |part: &str, path: &Path| format!("{part}={}", path.display());
+    let main = model.main.path.to_str().unwrap();
+    let (mtp, vision) = (of("mtp", &model.mtp), of("vision", &model.vision));
+    let repack = ["repack", "--main", main, "--part", &mtp, "--part", &vision, "--smallest-card", "32", "--date", "2026-12-04"];
+    let (code, said) = run(&[&repack[..], &["--out", "model.ignis"]].concat());
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(run(&["split", "model.ignis", "--out", "cut.ignis", "--piece-mib", "4"]).0, 0);
+    assert!(files_in(&model.out).iter().any(|name| name.starts_with("cut-00002-of-")));
+    assert_eq!(run(&["join", "cut-00001-of-00002.ignis", "--out", "joined.ignis"]), (0, "finished joined.ignis\n".into()));
+    assert_eq!(run(&["check", "joined.ignis"]).0, 0);
+    assert_eq!(run(&["set", "joined.ignis", "smallest_card_gb", "16"]).0, 0);
+    assert_eq!(open(&model.out.join("joined.ignis")).model().unwrap().smallest_card_gb(), 16);
+
+    let inspect = Command::new(env!("CARGO_BIN_EXE_ignis-artifact-inspect")).arg(model.out.join("joined.ignis")).output().unwrap();
+    let said = String::from_utf8(inspect.stdout).unwrap();
+    assert!(said.contains("smallest card: 16 GB") && said.contains("part mtp: version 1 of 2026-12-04"), "{said}");
+
+    assert_eq!(run(&["split", "model.ignis", "--out", "cut2.ignis"]).0, 2, "no layout");
+    let (code, said) = run(&[&repack[..], &["--out", "model.ignis"]].concat());
+    assert!(code == 1 && said.contains("there already"), "{said}");
+}
