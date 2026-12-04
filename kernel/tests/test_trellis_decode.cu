@@ -56,6 +56,12 @@ std::size_t mismatches(const std::vector<uint16_t> &a, const std::vector<uint16_
   return n + (a.size() != b.size() ? 1 : 0);
 }
 
+#ifdef IGNIS_TEST_QWEN4_35B_A3B
+const char *const kChecksums = "trellis_checksums_qwen4.bin";
+#else
+const char *const kChecksums = "trellis_checksums.bin";
+#endif
+
 void fixtures_arm() {
   for (int k = 0; k < 4; ++k) {
     const auto fx = read_fixture(fixture(std::string("trellis_") + kName[k] + ".bin"));
@@ -78,11 +84,11 @@ void fixtures_arm() {
 }
 
 void geometry_arm() {
-  const auto fx = read_fixture(fixture("trellis_checksums.bin"));
+  const auto fx = read_fixture(fixture(kChecksums));
   struct Shape {
     const char *name;
-    int in, out;
-  } shapes[] = {{"gate_up", 2560, 1280}, {"down", 640, 2560}};
+    uint32_t in, out;
+  } shapes[] = {{"gate_up", kGeometry.hidden, 2 * kGeometry.intermediate}, {"down", kGeometry.intermediate, kGeometry.hidden}};
   for (int k = 0; k < 4; ++k) {
     for (const Shape &s : shapes) {
       const std::string key = std::string(s.name) + "_" + kName[k];
@@ -102,19 +108,25 @@ void geometry_arm() {
 }
 
 void records_arm() {
+#ifdef IGNIS_TEST_QWEN4_35B_A3B
+  // 2048 x 1024 and 512 x 2048 at each K: the words, the two fp16 scale vectors, padded to 4 KiB.
+  const uint64_t gu[] = {532480, 663552, 794624, 1056768};
+  const uint64_t dn[] = {270336, 335872, 401408, 532480};
+#else
   // flash-next-layout.md §3's class table, record bytes with padding.
   const uint64_t gu[] = {827392, 1032192, 1236992, 1646592};
   const uint64_t dn[] = {417792, 520192, 622592, 827392};
+#endif
   for (int k = 0; k < 4; ++k) {
     uint64_t b = 0;
-    MOE_RC(ignis_moe_record_bytes(IGNIS_MOE_PROJ_GATE_UP, kK2[k], &b));
+    MOE_RC(ignis_moe_record_bytes(&kGeometry, IGNIS_MOE_PROJ_GATE_UP, kK2[k], &b));
     check(b == gu[k], std::string("gate/up record bytes at ") + kName[k]);
-    MOE_RC(ignis_moe_record_bytes(IGNIS_MOE_PROJ_DOWN, kK2[k], &b));
+    MOE_RC(ignis_moe_record_bytes(&kGeometry, IGNIS_MOE_PROJ_DOWN, kK2[k], &b));
     check(b == dn[k], std::string("down record bytes at ") + kName[k]);
   }
   uint64_t b = 0;
-  check(ignis_moe_record_bytes(IGNIS_MOE_PROJ_DOWN, 7, &b) != 0, "k2 = 7 is refused");
-  check(ignis_moe_record_bytes(2, 4, &b) != 0, "an unknown projection is refused");
+  check(ignis_moe_record_bytes(&kGeometry, IGNIS_MOE_PROJ_DOWN, 7, &b) != 0, "k2 = 7 is refused");
+  check(ignis_moe_record_bytes(&kGeometry, 2, 4, &b) != 0, "an unknown projection is refused");
 }
 
 }  // namespace

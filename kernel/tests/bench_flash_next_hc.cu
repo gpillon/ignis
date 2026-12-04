@@ -23,6 +23,7 @@
 
 #include "ignis_fp8_linear.h"
 #include "ignis_moe.h"
+#include "moe_geometry.h"
 
 #include <cuda_runtime.h>
 
@@ -46,6 +47,7 @@ namespace {
   } while (0)
 
 constexpr int kStreams = 4;
+using moe_test::kGeometry;
 constexpr int kHidden = 2560;
 constexpr int kWidth = kStreams * kHidden;
 constexpr int kRank = 320;
@@ -150,7 +152,7 @@ int main(int argc, char **argv) {
     }
   }
   // ignis_moe_prepare prepares the FP8 linear too; the unfolded combine needs the MoE ops'.
-  if (ignis_moe_prepare() != 0) {
+  if (ignis_moe_prepare(&kGeometry) != 0) {
     std::fprintf(stderr, "ignis_moe_prepare: %s\n", ignis_moe_last_error());
     return 1;
   }

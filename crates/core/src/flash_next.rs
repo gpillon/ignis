@@ -218,7 +218,7 @@ impl Default for EngineOptions {
             max_context_tokens: 32 * 1024,
             kv_format: KvFormat::HqE8_2b,
             decode_lanes: DEFAULT_DECODE_LANES,
-            experts_per_token: crate::moe::TOP_K,
+            experts_per_token: crate::moe::MoeGeometry::FLASH_NEXT.top_k,
             expert_cache_bytes: 12 << 30,
             pinned_expert_bytes: 0,
             rebalance: None,
@@ -373,6 +373,7 @@ pub fn residency_desc(
         // own selection, since a chunk streams it unbudgeted (GitHub #306,
         // docs/findings/2026-10-07-flash-next-agent-turn-tail.md).
         prefill_lookahead_width: options.experts_per_token,
+        top_k: options.experts_per_token,
         prefetch_budget_one_row_bytes: one_row,
         prefetch_budget_per_row_bytes: per_row,
         staging_half_bytes: cache.staging_ring_bytes / 2,
@@ -1493,7 +1494,7 @@ mod tests {
         assert!(pin(&options).expect("0").is_empty(), "0 pins none");
         let asked = EngineOptions { pinned_expert_bytes: 1_000, ..options.clone() };
         let pinned = pin(&asked).expect("1,000 bytes fit");
-        assert_eq!(pinned, pin_hot_experts(&catalog, &traffic, cache.capacity(), class_minimum_slots(1, crate::moe::TOP_K), 1_000));
+        assert_eq!(pinned, pin_hot_experts(&catalog, &traffic, cache.capacity(), class_minimum_slots(1, crate::moe::MoeGeometry::FLASH_NEXT.top_k), 1_000));
         assert_eq!((pinned.experts(), pinned.bytes), (4, 1_200), "whole experts until the budget is reached");
         // Each class keeps 26 LRU slots of 40: at most 14 experts pinned, 4,200 bytes.
         let most = EngineOptions { pinned_expert_bytes: 4_200, ..options.clone() };
@@ -1562,12 +1563,12 @@ mod tests {
         let plain = EngineOptions { decode_lanes: 1, prefill_chunk_tokens: 64, expert_cache_bytes: 60_000, ..EngineOptions::default() };
         let speculative = EngineOptions { speculation: Some(mtp), ..plain.clone() };
         assert_eq!((plain.class_minimum_slots(), speculative.class_minimum_slots()), (26, 78));
-        assert_eq!(EngineOptions::default().class_minimum_slots(), class_minimum_slots(DEFAULT_DECODE_LANES, crate::moe::TOP_K), "MTP off: the lanes");
+        assert_eq!(EngineOptions::default().class_minimum_slots(), class_minimum_slots(DEFAULT_DECODE_LANES, crate::moe::MoeGeometry::FLASH_NEXT.top_k), "MTP off: the lanes");
         // GitHub #329 item 5: a row budget past 8 widens the step -- 8 lanes
         // x 4 columns at 32 rows -- and the minimum with it.
         let wide = FlashNextSpeculation::new(SpeculativeBackend::Mtp, 3, 32).expect("a 32-row budget");
         let wide = EngineOptions { decode_lanes: 8, speculation: Some(wide), ..plain.clone() };
-        assert_eq!((wide.decode_rows(), wide.class_minimum_slots()), (32, class_minimum_slots(32, crate::moe::TOP_K)));
+        assert_eq!((wide.decode_rows(), wide.class_minimum_slots()), (32, class_minimum_slots(32, crate::moe::MoeGeometry::FLASH_NEXT.top_k)));
         let split = |options: &EngineOptions| residency_pools(options, &catalog, &traffic).expect("split").cache.capacity();
         // One lane's step: 26 slots a class first, and the cold classes get
         // little more.

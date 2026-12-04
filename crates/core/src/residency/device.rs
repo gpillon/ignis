@@ -54,6 +54,8 @@ pub struct ResidencyDesc {
     pub max_tokens: u32,
     pub lookahead_width: u32,
     pub prefill_lookahead_width: u32,
+    /// Experts a token selects: the ids a step reads per row.
+    pub top_k: u32,
     /// A one-row decode step's prefetch budget, or [`NO_BUDGET`].
     pub prefetch_budget_one_row_bytes: u64,
     /// Added to it for each further row of a decode step's lookahead.
@@ -356,7 +358,7 @@ const _: () = {
     assert!(offset_of!(RebalanceDesc, max_slots) == 20);
     assert!(size_of::<LendDesc>() == 40 && offset_of!(LendDesc, extent_bytes) == 32);
     assert!(size_of::<ResidencyDesc>() == 288 && offset_of!(ResidencyDesc, lend) == 248);
-    assert!(offset_of!(ResidencyDesc, prefill_lookahead_width) == 112);
+    assert!(offset_of!(ResidencyDesc, prefill_lookahead_width) == 112 && offset_of!(ResidencyDesc, top_k) == 116);
     assert!(offset_of!(ResidencyDesc, prefetch_budget_one_row_bytes) == 120);
     assert!(offset_of!(ResidencyDesc, prefetch_budget_per_row_bytes) == 128);
     assert!(offset_of!(ResidencyDesc, copy_blocks) == 152 && offset_of!(ResidencyDesc, pinned) == 160);

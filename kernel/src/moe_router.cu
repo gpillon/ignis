@@ -1,4 +1,5 @@
-// ignis kernel leaf: Flash-Next's MoE router -- OURS (kernel/include/ignis_moe.h).
+// ignis kernel leaf: the MoE router -- OURS (kernel/include/ignis_moe.h). The numbers below are
+// Flash-Next's; the sizes are the compiled set's (moe_set.cuh).
 //
 // Two launches, both graph-capturable and allocation-free (ignis_moe_router_logits is the first
 // alone; residency's routed demand step runs the second's per-token selection itself):
@@ -23,14 +24,14 @@
 // spreads over the card, and each warp's weight loads are issued before the tokens are staged.
 // Wide calls use groups of 32 so each token tile is staged fewer times.
 
-#include "moe_common.cuh"
 #include "moe_router_select.cuh"
+#include "moe_set.cuh"
 #include "pdl_launch.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
-namespace ignis_moe {
+namespace ignis_moe::IGNIS_MOE_SET {
 namespace {
 
 constexpr int kTokenTile = 16;
@@ -96,7 +97,7 @@ __global__ void router_select_kernel(const float *__restrict__ logits, int token
   const int lane = threadIdx.x & 31;
   const int t = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
   if (t >= tokens) return;
-  ignis_moe_select::select_token(logits, t, lane, ids, weights);
+  ignis_moe_select::select_token<kExperts, kTopK>(logits, t, lane, ids, weights);
 }
 
 }  // namespace
@@ -108,21 +109,16 @@ int32_t prepare_router() {
   return 0;
 }
 
-}  // namespace ignis_moe
-
-using namespace ignis_moe;
-
-namespace {
-
 // The logits launch, after the checks both entry points make.
 int32_t router_logits(const char *op, const void *x, uint32_t tokens, const void *w_router, float *logits,
-                      cudaStream_t s) {
+                      void *stream) {
   if (x == nullptr || w_router == nullptr) return fail(std::string(op) + ": NULL pointer");
-  if (logits == nullptr) return fail(std::string(op) + ": the fp32 logits buffer [tokens][512] is required");
+  if (logits == nullptr) return fail(std::string(op) + ": the fp32 logits buffer [tokens][experts] is required");
   if (tokens == 0) return fail(std::string(op) + ": tokens must be at least 1");
   if ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w_router)) & 15) {
     return fail(std::string(op) + ": x and w_router must be 16-byte aligned");
   }
+  const cudaStream_t s = static_cast<cudaStream_t>(stream);
   const int experts_per_cta = tokens <= kTokenTile ? 4 : 32;
   const int threads = experts_per_cta == 4 ? 128 : 256;
   const dim3 grid((tokens + kTokenTile - 1) / kTokenTile, kExperts / experts_per_cta);
@@ -136,18 +132,11 @@ int32_t router_logits(const char *op, const void *x, uint32_t tokens, const void
   return check_launch((std::string(op) + " (logits)").c_str());
 }
 
-}  // namespace
-
-extern "C" int32_t ignis_moe_router_logits(const void *x, uint32_t tokens, const void *w_router, float *logits,
-                                           void *stream) {
-  return router_logits("ignis_moe_router_logits", x, tokens, w_router, logits, static_cast<cudaStream_t>(stream));
-}
-
-extern "C" int32_t ignis_moe_router(const void *x, uint32_t tokens, const void *w_router,
-                                    int32_t *ids, float *weights, float *logits, void *stream) {
+int32_t router(const void *x, uint32_t tokens, const void *w_router, int32_t *ids, float *weights, float *logits,
+               void *stream) {
   if (ids == nullptr || weights == nullptr) return fail("ignis_moe_router: NULL pointer");
   const cudaStream_t s = static_cast<cudaStream_t>(stream);
-  if (router_logits("ignis_moe_router", x, tokens, w_router, logits, s) != 0) return -1;
+  if (router_logits("ignis_moe_router", x, tokens, w_router, logits, stream) != 0) return -1;
   const int warps = 8;
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = dim3((tokens + warps - 1) / warps);
@@ -163,3 +152,5 @@ extern "C" int32_t ignis_moe_router(const void *x, uint32_t tokens, const void *
   if (err != cudaSuccess) return fail(std::string("ignis_moe_router (select): ") + cudaGetErrorString(err));
   return check_launch("ignis_moe_router (select)");
 }
+
+}  // namespace ignis_moe::IGNIS_MOE_SET

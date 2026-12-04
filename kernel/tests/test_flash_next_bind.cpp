@@ -418,7 +418,8 @@ int main() {
       return rc == 0 ? std::string("(planned)") : std::string(ignis_model_last_error());
     };
     const std::string routed = plan_of([](ignis_topology &t) { t.moe.experts_per_token = 8; }, {});
-    check(routed.find("num_experts_per_tok is 8") != std::string::npos && routed.find("run 10") != std::string::npos,
+    check(routed.find("not for 512 experts, top-8") != std::string::npos &&
+              routed.find("Flash-Next (512 experts, top-10") != std::string::npos,
           "top-8 routing is refused by name: got \"" + routed + "\"");
     const std::string yarn4 = plan_of([](ignis_topology &) {}, {4.0F, 0.1F, 32.0F, 1.0F});
     check(yarn4 == "(planned)", "YaRN plans at the model's trained positions: got \"" + yarn4 + "\"");

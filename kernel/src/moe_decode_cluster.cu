@@ -41,18 +41,19 @@
 
 namespace cg = cooperative_groups;
 
-namespace ignis_moe {
+namespace ignis_moe::IGNIS_MOE_SET {
 namespace {
 
 constexpr int kThreads = 256;
 constexpr int kWarps = kThreads / 32;
 constexpr int kT = kDecodeMaxTokens;
-constexpr int kRun = 10;                        // k-tiles in one work item
+constexpr int kRun = kInter / 64;               // k-tiles in one work item: 10
 constexpr int kColTilesGu = kGateUpOut / 16;    // 80
 constexpr int kKTilesGu = kHidden / 16;         // 160
 constexpr int kColTilesDn = kHidden / 16;       // 160
 constexpr int kKTilesDn = kInter / 16;          // 40
 constexpr int kRunsDn = kKTilesDn / kRun;       // 4
+static_assert(kKTilesDn % kRun == 0, "down split: whole runs of k-tiles");
 
 template <int C> struct Geo {
   static constexpr int kKtGu = kKTilesGu / C;           // gate/up k-tiles of one CTA: 10 or 20
@@ -94,7 +95,7 @@ struct Params {
   long long *acc;
 };
 
-// Item i of a warp: the ten words a lane needs of each of its k-tiles, tile kt at
+// Item i of a warp: the kRun words a lane needs of each of its k-tiles, tile kt at
 // tile0 + kt * stride (u32 words).
 template <int K2>
 __device__ __forceinline__ void load_run(const uint32_t *tile0, int stride, uint32_t (&w)[kRun]) {
@@ -439,7 +440,7 @@ void active_clusters(int *count) {
 }  // namespace
 
 void prepare_decode_clusters(int *cluster_size) {
-  // Sixteen CTAs per expert where the card co-schedules a whole token's ten experts that way,
+  // Sixteen CTAs per expert where the card co-schedules a whole token's kTopK experts that way,
   // else eight (the portable size), else none.
   int sixteen = 0, eight = 0;
   active_clusters<16>(&sixteen);
@@ -463,4 +464,4 @@ int32_t decode_clusters(int cluster_size, const __nv_bfloat16 *x, int tokens, co
   return check_launch("ignis_moe_experts_decode (clusters)");
 }
 
-}  // namespace ignis_moe
+}  // namespace ignis_moe::IGNIS_MOE_SET

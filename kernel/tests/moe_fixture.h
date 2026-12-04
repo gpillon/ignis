@@ -11,6 +11,7 @@
 #define IGNIS_MOE_FIXTURE_H
 
 #include "ignis_moe.h"
+#include "moe_geometry.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -66,8 +67,8 @@ inline uint32_t decode_route_arg(int argc, char **argv) {
   }
   if (registers) return IGNIS_MOE_DECODE_REGISTERS;
   if (!clusters) return IGNIS_MOE_DECODE_TICKETS;
-  MOE_RC(ignis_moe_prepare());
-  if (ignis_moe_decode_cluster_size() == 0) {
+  MOE_RC(ignis_moe_prepare(&kGeometry));
+  if (ignis_moe_decode_cluster_size(&kGeometry) == 0) {
     std::fprintf(stderr, "FATAL: this device runs no decode cluster (ignis_moe_decode_cluster_size() == 0)\n");
     std::exit(EXIT_FAILURE);
   }
@@ -75,7 +76,7 @@ inline uint32_t decode_route_arg(int argc, char **argv) {
 }
 
 inline std::string decode_route_name(uint32_t route) {
-  if (route == IGNIS_MOE_DECODE_CLUSTERS) return "clusters of " + std::to_string(ignis_moe_decode_cluster_size()) + " CTAs";
+  if (route == IGNIS_MOE_DECODE_CLUSTERS) return "clusters of " + std::to_string(ignis_moe_decode_cluster_size(&kGeometry)) + " CTAs";
   return route == IGNIS_MOE_DECODE_REGISTERS ? std::string("registers") : std::string("tickets (staged to 4 tokens)");
 }
 

@@ -17,7 +17,7 @@ use std::path::PathBuf;
 
 use ignis_artifact::{CudaDevice, Device, DeviceBuffer};
 use ignis_core::gpu_profile;
-use ignis_core::moe;
+use ignis_core::moe::{self, MoeGeometry};
 
 fn fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../kernel/tests/fixtures/flash_next")
@@ -60,9 +60,11 @@ fn device() -> Option<CudaDevice> {
             return None;
         }
     };
-    if let Err(e) = moe::prepare() {
-        gpu_profile::skip_or_fail(&format!("ignis_moe_prepare: {e}"));
-        return None;
+    for geometry in [MoeGeometry::FLASH_NEXT, MoeGeometry::QWEN4_35B_A3B] {
+        if let Err(e) = moe::prepare(&geometry) {
+            gpu_profile::skip_or_fail(&format!("ignis_moe_prepare: {e}"));
+            return None;
+        }
     }
     Some(dev)
 }
@@ -136,21 +138,27 @@ fn hash_bf16(stream: u32, i: u64, amplitude: f32) -> u16 {
 #[ignore = "GPU: run under scripts/gpu-profile.ps1"]
 fn router_through_the_bindings_selects_the_checkpoints_experts() {
     let Some(mut dev) = device() else { return };
-    let fx = read_fixture("router_ref.bin");
+    router_selects_the_checkpoints_experts(&mut dev, "router_ref.bin", &MoeGeometry::FLASH_NEXT);
+    router_selects_the_checkpoints_experts(&mut dev, "router_ref_qwen4.bin", &MoeGeometry::QWEN4_35B_A3B);
+}
+
+fn router_selects_the_checkpoints_experts(dev: &mut CudaDevice, fixture: &str, geometry: &MoeGeometry) {
+    let fx = read_fixture(fixture);
     let geo: Vec<i32> = fx["geometry"].chunks(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
     let amp: Vec<f32> = fx["amplitudes"].chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
     let (tokens, hidden, experts) = (geo[0] as usize, geo[1] as usize, geo[2] as usize);
-    assert_eq!((hidden, experts), (moe::HIDDEN as usize, moe::EXPERTS as usize));
+    assert_eq!((hidden, experts), (geometry.hidden as usize, geometry.experts as usize));
     let to_bytes = |v: Vec<u16>| v.into_iter().flat_map(|h| h.to_le_bytes()).collect::<Vec<u8>>();
     let x = to_bytes((0..tokens * hidden).map(|i| hash_bf16(geo[4] as u32, i as u64, amp[0])).collect());
     let w = to_bytes((0..experts * hidden).map(|i| hash_bf16(geo[5] as u32, i as u64, amp[1])).collect());
-    let (dx, dw) = (upload(&mut dev, &x), upload(&mut dev, &w));
-    let k = moe::TOP_K as usize;
+    let (dx, dw) = (upload(dev, &x), upload(dev, &w));
+    let k = geometry.top_k as usize;
     let ids = dev.allocate((tokens * k * 4) as u64).unwrap();
     let weights = dev.allocate((tokens * k * 4) as u64).unwrap();
     let logits = dev.allocate((tokens * experts * 4) as u64).unwrap();
     let call = unsafe {
         moe::router(
+            geometry,
             ptr(&dx),
             tokens as u32,
             ptr(&dw),
@@ -163,13 +171,13 @@ fn router_through_the_bindings_selects_the_checkpoints_experts() {
     if !ran(call, "ignis_moe_router") {
         return;
     }
-    let got: Vec<i32> = download(&mut dev, &ids).chunks(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
+    let got: Vec<i32> = download(dev, &ids).chunks(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
     let want: Vec<i32> = fx["ids"].chunks(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
     // Measured by the CTest on these inputs: every token's set equals the checkpoint router's.
     for t in 0..tokens {
         let a: BTreeSet<i32> = got[t * k..(t + 1) * k].iter().copied().collect();
         let b: BTreeSet<i32> = want[t * k..(t + 1) * k].iter().copied().collect();
-        assert_eq!(a, b, "token {t}: top-10 set differs from the checkpoint router's");
+        assert_eq!(a, b, "token {t}: the top-{k} set differs from the checkpoint router's");
     }
     for buf in [ids, weights, logits, dx, dw] {
         dev.deallocate(buf).unwrap();

@@ -66,7 +66,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-namespace ignis_moe {
+namespace ignis_moe::IGNIS_MOE_SET {
 namespace {
 
 constexpr int kMmaWarps = 16;
@@ -863,4 +863,4 @@ int32_t decode_staged(int grid, const __nv_bfloat16 *x, int tokens, const int32_
   return check_launch("ignis_moe_experts_decode (staged)");
 }
 
-}  // namespace ignis_moe
+}  // namespace ignis_moe::IGNIS_MOE_SET

@@ -19,6 +19,7 @@
 // no-SKIP_RETURN_CODE rule as every GPU test here (ADR 0006).
 
 #include "ignis_residency.h"
+#include "moe_geometry.h"
 
 #include <cuda_runtime.h>
 
@@ -87,7 +88,10 @@ struct Rng {
 };
 
 constexpr uint32_t kLayers = 3;
-constexpr uint32_t kExperts = 64;
+using moe_test::kGeometry;
+// The router's width: the routed step selects over every expert of the geometry.
+constexpr uint32_t kExperts = kGeometry.experts;
+constexpr uint32_t kTopK = kGeometry.top_k;
 constexpr uint32_t kKeys = kLayers * kExperts * 2;
 constexpr uint32_t kMaxRows = 8;
 constexpr uint32_t kWidth = 3;
@@ -155,6 +159,7 @@ int main() {
   desc.max_tokens = kMaxRows;
   desc.lookahead_width = kWidth;
   desc.prefill_lookahead_width = kWidth;
+  desc.top_k = kTopK;
   desc.prefetch_budget_one_row_bytes = 3 * 8192;
   desc.prefetch_budget_per_row_bytes = 8192;
   desc.staging_half_bytes = heaviest;
@@ -219,12 +224,12 @@ int main() {
   float *logits = nullptr;
   float *router_logits = nullptr;
   int32_t *ranked = nullptr;
-  CUDA_OK(cudaMalloc(&ids, kMaxRows * IGNIS_MOE_TOP_K * 4));
-  CUDA_OK(cudaMalloc(&weights, kMaxRows * IGNIS_MOE_TOP_K * 4));
+  CUDA_OK(cudaMalloc(&ids, kMaxRows * kTopK * 4));
+  CUDA_OK(cudaMalloc(&weights, kMaxRows * kTopK * 4));
   CUDA_OK(cudaMalloc(&logits, kMaxRows * kExperts * 4));
-  CUDA_OK(cudaMalloc(&router_logits, kMaxRows * IGNIS_MOE_EXPERTS * 4));
+  CUDA_OK(cudaMalloc(&router_logits, kMaxRows * kExperts * 4));
   CUDA_OK(cudaMalloc(&ranked, kMaxRows * (kWidth + 1) * 4));
-  std::vector<int32_t> host_ids(kMaxRows * IGNIS_MOE_TOP_K);
+  std::vector<int32_t> host_ids(kMaxRows * kTopK);
   for (uint32_t i = 0; i < host_ids.size(); ++i) host_ids[i] = static_cast<int32_t>(i % kExperts);
   upload(ids, host_ids.data(), host_ids.size() * 4, stream);
 
@@ -340,22 +345,22 @@ int main() {
     for (uint32_t row = 0; row < rows; ++row) {
       std::set<int32_t> picked;
       if (rng.below(4) != 0) picked.insert(static_cast<int32_t>(rng.below(kHotExperts)));
-      while (picked.size() < IGNIS_MOE_TOP_K) picked.insert(static_cast<int32_t>(rng.below(kExperts)));
+      while (picked.size() < kTopK) picked.insert(static_cast<int32_t>(rng.below(kExperts)));
       uint32_t j = 0;
       for (int32_t e : picked) {
-        host_ids[row * IGNIS_MOE_TOP_K + j++] = e;
+        host_ids[row * kTopK + j++] = e;
         distinct.insert(static_cast<uint32_t>(e));
       }
     }
-    upload(ids, host_ids.data(), rows * IGNIS_MOE_TOP_K * 4, stream);
+    upload(ids, host_ids.data(), rows * kTopK * 4, stream);
     return distinct;
   };
-  const auto random_logits = [&](float *dst, uint32_t rows, uint32_t experts) {
-    std::vector<float> lg(rows * experts);
+  const auto random_logits = [&](float *dst, uint32_t rows) {
+    std::vector<float> lg(rows * kExperts);
     for (uint32_t i = 0; i < lg.size(); ++i) {
-      const uint32_t e = i % experts;
+      const uint32_t e = i % kExperts;
       // Hot experts rank high now and then, so the lookahead names pinned keys too.
-      lg[i] = e >= kExperts ? -100.0f : static_cast<float>(rng.below(9)) - 4.0f + (e < kHotExperts ? 2.0f : 0.0f);
+      lg[i] = static_cast<float>(rng.below(9)) - 4.0f + (e < kHotExperts ? 2.0f : 0.0f);
     }
     upload(dst, lg.data(), lg.size() * 4, stream);
   };
@@ -400,7 +405,7 @@ int main() {
       if (look == 0) {
         rc = ignis_residency_step(r, layer, phase, ids, rows, nullptr, stream);
       } else if (look == 1) {
-        random_logits(logits, rows, kExperts);
+        random_logits(logits, rows);
         rc = ignis_residency_step(r, layer, phase, ids, rows, logits, stream);
       } else {
         random_ranked(rows);
@@ -413,8 +418,8 @@ int main() {
     }
   }
 
-  // Split steps: the demand half (from ids, or routed from the router's logits over every expert
-  // of IGNIS_MOE_EXPERTS, the hot ones and this catalog's only), then a prefetch half.
+  // Split steps: the demand half (from ids, or routed from the router's logits), then a prefetch
+  // half.
   for (uint32_t round = 0; round < 24; ++round) {
     const bool prefill = round % 4 == 3;
     const uint32_t rows = prefill ? 4 + rng.below(5) : 1 + rng.below(3);
@@ -426,12 +431,12 @@ int main() {
       if (ranked_look) {
         random_ranked(rows);
       } else {
-        random_logits(logits, rows, kExperts);
+        random_logits(logits, rows);
       }
       void *look = nullptr;
       int32_t rc;
       if (routed) {
-        random_logits(router_logits, rows, IGNIS_MOE_EXPERTS);
+        random_logits(router_logits, rows);
         rc = ignis_residency_step_demand_routed(r, layer, phase, router_logits, ids, weights, rows, stream, &look);
       } else {
         distinct = random_ids(rows);
@@ -448,7 +453,7 @@ int main() {
       ok(ignis_residency_join(r, stream), at + " join");
       CUDA_OK(cudaStreamSynchronize(stream));
       if (routed) {
-        std::vector<int32_t> selected(rows * IGNIS_MOE_TOP_K);
+        std::vector<int32_t> selected(rows * kTopK);
         CUDA_OK(cudaMemcpy(selected.data(), ids, selected.size() * 4, cudaMemcpyDeviceToHost));
         for (int32_t e : selected) distinct.insert(static_cast<uint32_t>(e));
       }
@@ -459,9 +464,9 @@ int main() {
   // A captured decode round over the hot experts, replayed.
   {
     ok(ignis_residency_join(r, stream), "join before capture");
-    for (uint32_t i = 0; i < IGNIS_MOE_TOP_K; ++i) host_ids[i] = static_cast<int32_t>(i);
-    upload(ids, host_ids.data(), IGNIS_MOE_TOP_K * 4, stream);
-    random_logits(logits, 1, kExperts);
+    for (uint32_t i = 0; i < kTopK; ++i) host_ids[i] = static_cast<int32_t>(i);
+    upload(ids, host_ids.data(), kTopK * 4, stream);
+    random_logits(logits, 1);
     CUDA_OK(cudaStreamSynchronize(stream));
     cudaGraph_t graph;
     CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
@@ -473,7 +478,7 @@ int main() {
     cudaGraphExec_t exec;
     CUDA_OK(cudaGraphInstantiate(&exec, graph, 0));
     std::set<uint32_t> distinct;
-    for (uint32_t i = 0; i < IGNIS_MOE_TOP_K; ++i) distinct.insert(i);
+    for (uint32_t i = 0; i < kTopK; ++i) distinct.insert(i);
     for (int replay = 0; replay < 3; ++replay) {
       CUDA_OK(cudaGraphLaunch(exec, stream));
       CUDA_OK(cudaStreamSynchronize(stream));

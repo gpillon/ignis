@@ -53,9 +53,9 @@ constexpr double kF64RelL2 = 2e-3;
 constexpr uint32_t kPrefillTokens = 64;
 
 struct Workspace {
-  DeviceBytes base{ignis_moe_workspace_bytes(IGNIS_MOE_DECODE_MAX_TOKENS, kPrefillTokens)};
+  DeviceBytes base{ignis_moe_workspace_bytes(&kGeometry, IGNIS_MOE_DECODE_MAX_TOKENS, kPrefillTokens)};
   DeviceBytes acc{static_cast<std::size_t>(kPrefillTokens) * kH * 8};  // max(decode, prefill) rows
-  ignis_moe_workspace ws{base.p, IGNIS_MOE_DECODE_MAX_TOKENS, kPrefillTokens};
+  ignis_moe_workspace ws{base.p, IGNIS_MOE_DECODE_MAX_TOKENS, kPrefillTokens, IGNIS_MOE_DECODE_TICKETS, kGeometry};
   Workspace() {
     MOE_RC(ignis_moe_workspace_init(&ws, acc.as<int64_t>(), nullptr));
     MOE_CUDA(cudaDeviceSynchronize());
@@ -109,8 +109,8 @@ void compare_routes(const std::string &what, const std::vector<int64_t> &staged,
   }
 }
 
-// Experts that between them use every K class of both projections, then others up to ten.
-std::vector<int32_t> covering_ten() {
+// Experts that between them use every K class of both projections, then others up to a whole selection.
+std::vector<int32_t> covering_selection() {
   std::set<uint32_t> gu, dn;
   std::vector<int32_t> picks;
   for (int e = 0; e < kE && picks.size() < static_cast<std::size_t>(kTop); ++e) {
@@ -126,9 +126,9 @@ std::vector<int32_t> covering_ten() {
 }
 
 void per_expert_arm(Workspace &w, const ExpertSet &set) {
-  const std::vector<int32_t> ten = covering_ten();
-  check(ten.size() == static_cast<std::size_t>(kTop), "ten covering experts");
-  Call c(1, 700, ten);
+  const std::vector<int32_t> picks = covering_selection();
+  check(picks.size() == static_cast<std::size_t>(kTop), "a selection of covering experts");
+  Call c(1, 700, picks);
   Worst routes;
   double f64_worst[2] = {0.0, 0.0};  // staged, registers
   std::vector<double> each;
@@ -155,7 +155,7 @@ void per_expert_arm(Workspace &w, const ExpertSet &set) {
     }
   }
   std::sort(each.begin(), each.end());
-  std::printf("  per expert, 10 experts alone: staged against registers relative L2");
+  std::printf("  per expert, %d experts alone: staged against registers relative L2", kTop);
   for (double v : each) std::printf(" %.1e", v);
   std::printf(" (worst max %.2e); against fp64 worst relative L2 %.2e staged, %.2e registers\n", routes.max, f64_worst[0],
               f64_worst[1]);
@@ -216,7 +216,13 @@ void determinism_arm(Workspace &w, ExpertSet &set) {
 }
 
 // The diagnostic launch: on both kernels the traced call adds the untraced call's bits, and every
-// work unit leaves exactly one record (75 items per distinct expert staged, 60 units registers).
+// work unit leaves exactly one record (Flash-Next: 75 items per distinct expert staged, 60 units
+// registers; Qwen4-35B-A3B: 48 of either).
+#ifdef IGNIS_TEST_QWEN4_35B_A3B
+constexpr std::size_t kStagedItems = 48, kRegisterUnits = 48;
+#else
+constexpr std::size_t kStagedItems = 75, kRegisterUnits = 60;
+#endif
 void trace_arm(Workspace &w, const ExpertSet &set) {
   DeviceBytes trace(IGNIS_MOE_TRACE_BYTES);
   for (uint32_t route : {IGNIS_MOE_DECODE_TICKETS, IGNIS_MOE_DECODE_REGISTERS}) {
@@ -239,7 +245,7 @@ void trace_arm(Workspace &w, const ExpertSet &set) {
       const std::vector<unsigned long long> r = download<unsigned long long>(trace.p, trace.bytes / 8);
       std::size_t units = 0;
       for (int u = 0; u < IGNIS_MOE_TRACE_UNITS; ++u) units += r[static_cast<std::size_t>(u) * IGNIS_MOE_TRACE_WORDS + 2] != 0;
-      const std::size_t want = distinct.size() * (route == IGNIS_MOE_DECODE_TICKETS ? 75 : 60);
+      const std::size_t want = distinct.size() * (route == IGNIS_MOE_DECODE_TICKETS ? kStagedItems : kRegisterUnits);
       check(units == want, what + ": " + std::to_string(units) + " unit records, " + std::to_string(want) + " work units");
     }
   }

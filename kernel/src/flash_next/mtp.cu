@@ -187,11 +187,12 @@ int32_t layer(const Context &ctx, int32_t attention_ordinal, const MtpWeights &w
   if (fn_hc_mix(g, l.mlp_hc, b.residual, rows, b.x, b.inj, scratch, stream) != 0) {
     return fail("MoE mix", fn_last_error());
   }
-  if (ignis_moe_shared_expert(l.moe.shared_gate, l.moe.shared_up, l.moe.shared_down, b.x, static_cast<uint32_t>(rows),
+  const ignis_moe_geometry moe = g.moe();
+  if (ignis_moe_shared_expert(&moe, l.moe.shared_gate, l.moe.shared_up, l.moe.shared_down, b.x, static_cast<uint32_t>(rows),
                               b.shared_h, b.shared_out, stream) != 0) {
     return fail("shared expert", ignis_moe_last_error());
   }
-  if (ignis_moe_router(b.x, static_cast<uint32_t>(rows), l.moe.router, b.router_ids, b.router_weights, b.router_logits,
+  if (ignis_moe_router(&moe, b.x, static_cast<uint32_t>(rows), l.moe.router, b.router_ids, b.router_weights, b.router_logits,
                        stream) != 0) {
     return fail("router", ignis_moe_last_error());
   }
@@ -207,8 +208,8 @@ int32_t layer(const Context &ctx, int32_t attention_ordinal, const MtpWeights &w
     return fail(what, detail.c_str());
   };
   if (rc != 0) return fail_moe("experts");
-  if (ignis_moe_combine(b.acc, b.shared_out, b.x, l.moe.shared_expert_gate, static_cast<uint32_t>(rows), b.y, stream) !=
-      0) {
+  if (ignis_moe_combine(moe.hidden, b.acc, b.shared_out, b.x, l.moe.shared_expert_gate, static_cast<uint32_t>(rows),
+                        b.y, stream) != 0) {
     return fail_moe("combine");
   }
   if (fn_hc_inject(g, b.y, b.inj, rows, b.residual, stream) != 0) return fail("MoE inject", fn_last_error());

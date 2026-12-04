@@ -46,7 +46,7 @@ use ignis_artifact::flash_next::{self, FlashNextGeometry, FlashNextPlan, Project
 use ignis_artifact::packer::ARTIFACT_FILE_NAME;
 use ignis_artifact::{CudaDevice, Device, DeviceBuffer, Reader};
 use ignis_core::gpu_profile;
-use ignis_core::moe::{self, MoeSlot, MoeWorkspace};
+use ignis_core::moe::{self, MoeGeometry, MoeSlot, MoeWorkspace};
 
 const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 const BLOCK_REL_L2: f64 = 1.5e-2;
@@ -54,8 +54,9 @@ const ROUTES_REL_L2: f64 = 2e-4;
 const ROUTES_REL_MAX: f64 = 1e-3;
 const LAYERS: [usize; 3] = [2, 24, 46];
 const BLOCK_FILES: [&str; 6] = ["x.bf16", "y.f32", "ids.i32", "weights.f32", "shared.f32", "manifest.json"];
-const H: usize = moe::HIDDEN as usize;
-const K: usize = moe::TOP_K as usize;
+const G: MoeGeometry = MoeGeometry::FLASH_NEXT;
+const H: usize = G.hidden as usize;
+const K: usize = G.top_k as usize;
 
 struct Artifact {
     reader: Reader,
@@ -98,7 +99,7 @@ fn device() -> Option<CudaDevice> {
             return None;
         }
     };
-    if let Err(e) = moe::prepare() {
+    if let Err(e) = moe::prepare(&G) {
         gpu_profile::skip_or_fail(&format!("ignis_moe_prepare: {e}"));
         return None;
     }
@@ -164,8 +165,8 @@ fn checksum_u16(bytes: &[u8]) -> u64 {
 
 fn shape(projection: Projection) -> (u32, u32) {
     match projection {
-        Projection::GateUp => (moe::HIDDEN, 2 * moe::INTERMEDIATE),
-        Projection::Down => (moe::INTERMEDIATE, moe::HIDDEN),
+        Projection::GateUp => (G.hidden, 2 * G.intermediate),
+        Projection::Down => (G.intermediate, G.hidden),
     }
 }
 
@@ -259,7 +260,7 @@ fn run_block(
     decode: Option<u32>,
 ) -> Option<BlockOut> {
     // Slots for every expert the selection uses, one device copy of each record.
-    let mut slots = vec![MoeSlot::ABSENT; moe::EXPERTS as usize * 2];
+    let mut slots = vec![MoeSlot::ABSENT; G.experts as usize * 2];
     let mut held = Vec::new();
     for e in ids.iter().copied().collect::<BTreeSet<i32>>() {
         for projection in Projection::ALL {
@@ -284,9 +285,9 @@ fn run_block(
     let d_w = upload(dev, &weights.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
     let n = tokens as u32;
     let decode_tokens = if decode.is_some() { n } else { 1 };
-    let workspace = zeroed(dev, moe::workspace_bytes(decode_tokens, n) as usize)?;
+    let workspace = zeroed(dev, moe::workspace_bytes(&G, decode_tokens, n) as usize)?;
     let acc = zeroed(dev, tokens * H * 8)?;
-    let ws = MoeWorkspace { base: ptr(&workspace), decode_tokens, prefill_tokens: n, decode_route: decode.unwrap_or(moe::DECODE_TICKETS) };
+    let ws = MoeWorkspace { base: ptr(&workspace), decode_tokens, prefill_tokens: n, decode_route: decode.unwrap_or(moe::DECODE_TICKETS), geometry: G };
     let null = std::ptr::null_mut();
     if !ran(unsafe { moe::workspace_init(&ws, ptr(&acc) as *mut i64, null) }, "workspace init") {
         return None;
@@ -311,15 +312,15 @@ fn run_block(
     let down = upload(dev, payload("shared_expert.down_proj.weight"))?;
     let w_gate_bytes = payload("shared_expert_gate.weight");
     let w_gate = upload(dev, w_gate_bytes)?;
-    let h = zeroed(dev, tokens * moe::INTERMEDIATE as usize * 2)?;
+    let h = zeroed(dev, tokens * G.intermediate as usize * 2)?;
     let shared = zeroed(dev, tokens * H * 4)?;
     let out = zeroed(dev, tokens * H * 2)?;
-    let call = unsafe { moe::shared_expert(ptr(&gate), ptr(&up), ptr(&down), ptr(&x), n, ptr(&h), ptr(&shared) as *mut f32, null) };
+    let call = unsafe { moe::shared_expert(&G, ptr(&gate), ptr(&up), ptr(&down), ptr(&x), n, ptr(&h), ptr(&shared) as *mut f32, null) };
     if !ran(call, "shared expert") {
         return None;
     }
     let shared_out = f32s(&download(dev, &shared)?);
-    let call = unsafe { moe::combine(ptr(&acc) as *mut i64, ptr(&shared) as *const f32, ptr(&x), ptr(&w_gate), n, ptr(&out), null) };
+    let call = unsafe { moe::combine(G.hidden, ptr(&acc) as *mut i64, ptr(&shared) as *const f32, ptr(&x), ptr(&w_gate), n, ptr(&out), null) };
     if !ran(call, "combine") {
         return None;
     }
@@ -395,9 +396,9 @@ fn whole_block_matches_recorded_activations_at_three_depths() {
         let Some(router_w) = upload(&mut dev, a.reader.payload(&format!("layers.{layer}.mlp.gate.weight")).unwrap().data) else { return };
         let Some(ids) = zeroed(&mut dev, tokens * K * 4) else { return };
         let Some(weights) = zeroed(&mut dev, tokens * K * 4) else { return };
-        let Some(logits) = zeroed(&mut dev, tokens * moe::EXPERTS as usize * 4) else { return };
+        let Some(logits) = zeroed(&mut dev, tokens * G.experts as usize * 4) else { return };
         let call = unsafe {
-            moe::router(ptr(&x), tokens as u32, ptr(&router_w), ptr(&ids) as *mut i32, ptr(&weights) as *mut f32,
+            moe::router(&G, ptr(&x), tokens as u32, ptr(&router_w), ptr(&ids) as *mut i32, ptr(&weights) as *mut f32,
                         ptr(&logits) as *mut f32, std::ptr::null_mut())
         };
         if !ran(call, "router") {

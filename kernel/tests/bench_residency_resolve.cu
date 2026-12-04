@@ -44,7 +44,7 @@ namespace {
     }                                                                                            \
   } while (0)
 
-constexpr uint32_t kLayers = 48, kExperts = 512, kTopK = IGNIS_MOE_TOP_K, kWidth = 16;
+constexpr uint32_t kLayers = 48, kExperts = 512, kTopK = 10, kWidth = 16;
 constexpr uint64_t kRecord = 4096;
 
 double median(std::vector<double> v) {
@@ -77,6 +77,7 @@ int main(int argc, char **argv) {
     desc.record_bytes[c] = kRecord;
   }
   desc.max_tokens = 4096;
+  desc.top_k = kTopK;
   desc.lookahead_width = kWidth;
   desc.prefill_lookahead_width = kTopK;  // as Flash-Next loads it
   desc.prefetch_budget_one_row_bytes = 4 * kRecord;

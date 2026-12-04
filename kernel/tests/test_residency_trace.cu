@@ -63,6 +63,9 @@
 #ifndef IGNIS_RESIDENCY_REBALANCE_FIXTURE_PATH
 #error "IGNIS_RESIDENCY_REBALANCE_FIXTURE_PATH must name kernel/tests/fixtures/residency/trace_rebalance_v1.txt"
 #endif
+#ifndef IGNIS_RESIDENCY_TOP8_FIXTURE_PATH
+#error "IGNIS_RESIDENCY_TOP8_FIXTURE_PATH must name kernel/tests/fixtures/residency/trace_top8_v1.txt"
+#endif
 #ifndef IGNIS_RESIDENCY_LEND_FIXTURE_PATH
 #error "IGNIS_RESIDENCY_LEND_FIXTURE_PATH must name kernel/tests/fixtures/residency/trace_lend_v1.txt"
 #endif
@@ -318,15 +321,17 @@ void upload(void *dst, const void *src, size_t bytes, cudaStream_t stream) {
 }  // namespace
 
 int main(int argc, char **argv) {
-  bool graph_mode = false, split_mode = false, rebalance_mode = false, lend_mode = false;
+  bool graph_mode = false, split_mode = false, rebalance_mode = false, lend_mode = false, top8_mode = false;
   for (int i = 1; i < argc; ++i) {
     graph_mode = graph_mode || std::string(argv[i]) == "graph";
     split_mode = split_mode || std::string(argv[i]) == "split";
     rebalance_mode = rebalance_mode || std::string(argv[i]) == "rebalance";
     lend_mode = lend_mode || std::string(argv[i]) == "lend";
+    top8_mode = top8_mode || std::string(argv[i]) == "top8";
   }
   const Fixture f = load(lend_mode        ? IGNIS_RESIDENCY_LEND_FIXTURE_PATH
                          : rebalance_mode ? IGNIS_RESIDENCY_REBALANCE_FIXTURE_PATH
+                         : top8_mode      ? IGNIS_RESIDENCY_TOP8_FIXTURE_PATH
                                           : IGNIS_RESIDENCY_FIXTURE_PATH);
   if (f.lending != lend_mode || f.rebalancing != (rebalance_mode || lend_mode)) {
     std::fprintf(stderr, "fixture: version %d for %s mode\n", f.lending ? 5 : f.rebalancing ? 4 : 3,
@@ -356,6 +361,7 @@ int main(int argc, char **argv) {
   ignis_residency_desc desc{};
   desc.layers = f.layers;
   desc.experts = f.experts;
+  desc.top_k = f.top_k;
   for (int c = 0; c < 8; ++c) {
     desc.capacity[c] = f.capacity[c];
     desc.record_bytes[c] = f.record_bytes[c];
@@ -999,8 +1005,8 @@ int main(int argc, char **argv) {
 
   // A prefetch that evicts a later candidate of the same lookahead: the candidate is no longer
   // resident at its turn, so it is prefetched again, as the policy walks them one at a time.
-  // Two layers of 16 experts, one class per projection with 12 slots: the warm start holds
-  // layer 1's experts B (hotter) and A; a decode step of layer 0 misses ten experts, which fills
+  // Two layers of 16 experts, one class per projection with two slots past a selection: the warm
+  // start holds layer 1's experts B (hotter) and A; a decode step of layer 0 misses its top-k, which fills
   // both classes, and looks ahead at [X, A]. X evicts the least recent, A; A then evicts B.
   {
     constexpr uint32_t kE = 16, kA = 12, kB = 13, kX = 14;
@@ -1009,8 +1015,9 @@ int main(int argc, char **argv) {
     d2.layers = 2;
     d2.experts = kE;
     for (int c = 0; c < 8; ++c) d2.record_bytes[c] = 4096;
-    d2.capacity[0] = d2.capacity[4] = 12;  // gate/up and down at K = 2
+    d2.capacity[0] = d2.capacity[4] = f.top_k + 2;  // gate/up and down at K = 2
     d2.max_tokens = 1;
+    d2.top_k = f.top_k;
     d2.lookahead_width = 2;
     d2.prefill_lookahead_width = 2;
     d2.prefetch_budget_one_row_bytes = IGNIS_RESIDENCY_NO_BUDGET;
@@ -1029,8 +1036,8 @@ int main(int argc, char **argv) {
     check(warmed == 4, "eviction check: the warm start admits A and B");
     cudaStream_t s2;
     CUDA_OK(cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking));
-    std::vector<int32_t> ids2(IGNIS_MOE_TOP_K);
-    for (uint32_t i = 0; i < IGNIS_MOE_TOP_K; ++i) ids2[i] = static_cast<int32_t>(i);
+    std::vector<int32_t> ids2(f.top_k);
+    for (uint32_t i = 0; i < f.top_k; ++i) ids2[i] = static_cast<int32_t>(i);
     const std::vector<int32_t> look2 = {static_cast<int32_t>(kX), static_cast<int32_t>(kA)};
     int32_t *d_ids2 = nullptr, *d_look2 = nullptr;
     CUDA_OK(cudaMalloc(&d_ids2, ids2.size() * 4));
@@ -1096,8 +1103,8 @@ int main(int argc, char **argv) {
       d4.max_tokens = 2;
       d4.prefetch_budget_one_row_bytes = 4096;
       d4.prefetch_budget_per_row_bytes = UINT64_MAX;
-      std::vector<int32_t> ids4(2 * IGNIS_MOE_TOP_K);
-      for (size_t i = 0; i < ids4.size(); ++i) ids4[i] = static_cast<int32_t>(i % IGNIS_MOE_TOP_K);
+      std::vector<int32_t> ids4(2 * f.top_k);
+      for (size_t i = 0; i < ids4.size(); ++i) ids4[i] = static_cast<int32_t>(i % f.top_k);
       const std::vector<int32_t> look4 = {static_cast<int32_t>(kX), static_cast<int32_t>(kA), -1, -1};
       int32_t *d_ids4 = nullptr, *d_look4 = nullptr;
       CUDA_OK(cudaMalloc(&d_ids4, ids4.size() * 4));

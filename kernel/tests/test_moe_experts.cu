@@ -44,9 +44,9 @@ constexpr double kRelMax = 1e-2;
 constexpr uint32_t kMaxTokens = 4096;
 
 struct Buffers {
-  DeviceBytes workspace{ignis_moe_workspace_bytes(IGNIS_MOE_DECODE_MAX_TOKENS, kMaxTokens)};
+  DeviceBytes workspace{ignis_moe_workspace_bytes(&kGeometry, IGNIS_MOE_DECODE_MAX_TOKENS, kMaxTokens)};
   DeviceBytes acc{static_cast<std::size_t>(kMaxTokens) * kH * 8};
-  ignis_moe_workspace ws{workspace.p, IGNIS_MOE_DECODE_MAX_TOKENS, kMaxTokens};
+  ignis_moe_workspace ws{workspace.p, IGNIS_MOE_DECODE_MAX_TOKENS, kMaxTokens, IGNIS_MOE_DECODE_TICKETS, kGeometry};
   Buffers() {
     MOE_RC(ignis_moe_workspace_init(&ws, acc.as<int64_t>(), nullptr));
     MOE_CUDA(cudaDeviceSynchronize());
@@ -72,8 +72,9 @@ std::vector<int32_t> covering_experts() {
   return picks;
 }
 
-// Prefill routing with skew: expert 7 in every token, 300 in token 0 only, 0 never, half the
+// Prefill routing with skew: expert 7 in every token, kRare in token 0 only, 0 never, half the
 // rest from 32 warm experts.
+constexpr int32_t kRare = kE - 212;  // 300 of 512
 void make_skewed_routing(int tokens, uint32_t stream, std::vector<int32_t> &ids, std::vector<float> &weights) {
   std::vector<float> unused;
   make_routing(tokens, stream, 0, ids, weights);  // for the weights
@@ -82,11 +83,11 @@ void make_skewed_routing(int tokens, uint32_t stream, std::vector<int32_t> &ids,
     int32_t *row = &ids[static_cast<std::size_t>(t) * kTop];
     int n = 0;
     row[n++] = 7;
-    if (t == 0) row[n++] = 300;
+    if (t == 0) row[n++] = kRare;
     while (n < kTop) {
       const uint32_t h = hash_u32(stream + 7, draw++);
       const int32_t e = (h & 1u) ? static_cast<int32_t>(16 + (h >> 1) % 32) : static_cast<int32_t>((h >> 1) % kE);
-      if (e == 0 || e == 7 || e == 300 || std::find(row, row + n, e) != row + n) continue;
+      if (e == 0 || e == 7 || e == kRare || std::find(row, row + n, e) != row + n) continue;
       row[n++] = e;
     }
   }
@@ -268,7 +269,7 @@ int main(int argc, char **argv) {
   int devices = 0;
   MOE_CUDA(cudaGetDeviceCount(&devices));
   const uint32_t route = decode_route_arg(argc, argv);
-  std::printf("routed experts at 2560 / 640 / 512 x top-10, K in {2, 2.5, 3, 4}; decode route: %s\n",
+  std::printf("routed experts at %d / %d / %d x top-%d, K in {2, 2.5, 3, 4}; decode route: %s\n", kH, kI, kE, kTop,
               decode_route_name(route).c_str());
   ExpertSet set;
   std::vector<int> identity(2 * kRecords);

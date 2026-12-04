@@ -1,15 +1,14 @@
-// ignis kernel leaf: what Flash-Next's routed-expert decode kernels share -- OURS
+// ignis kernel leaf: what the routed-expert decode kernels share -- OURS
 // (kernel/include/ignis_moe.h; moe_decode.cu, moe_decode_staged.cu, moe_decode_cluster.cu).
 // Leaf-internal.
 #ifndef IGNIS_MOE_DECODE_COMMON_CUH
 #define IGNIS_MOE_DECODE_COMMON_CUH
 
-#include "moe_common.cuh"
 #include "moe_workspace.cuh"
 
 #include <cstdint>
 
-namespace ignis_moe {
+namespace ignis_moe::IGNIS_MOE_SET {
 
 // The widest call the staged kernel (moe_decode_staged.cu) serves; a wider one on the tickets
 // route takes the register kernel (moe_decode.cu).
@@ -67,6 +66,6 @@ __device__ void build_unique(S &s, const int32_t *ids, const float *weights, int
   __syncthreads();
 }
 
-}  // namespace ignis_moe
+}  // namespace ignis_moe::IGNIS_MOE_SET
 
 #endif  // IGNIS_MOE_DECODE_COMMON_CUH

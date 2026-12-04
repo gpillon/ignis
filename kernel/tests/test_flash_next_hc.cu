@@ -36,6 +36,7 @@
 
 #include "ignis_fp8_linear.h"
 #include "ignis_moe.h"
+#include "moe_geometry.h"
 
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -148,9 +149,10 @@ T *upload(const std::vector<T> &host) {
 }
 
 constexpr int kStreams = 4;
-constexpr int kHidden = 2560;
+using moe_test::kGeometry;
+constexpr int kHidden = static_cast<int>(kGeometry.hidden);
 constexpr int kWidth = kStreams * kHidden;
-constexpr int kRank = 320;
+constexpr int kRank = kHidden / 8;  // both models' mix rank
 constexpr double kEps = 1e-6;
 
 // The reference's weights: hc_norm and block_inject BF16, mix_down / mix_up as
@@ -575,7 +577,7 @@ int main() {
     return 1;
   }
   // The folded combine's unfolded route runs ignis_moe_combine.
-  if (ignis_moe_prepare() != 0) {
+  if (ignis_moe_prepare(&kGeometry) != 0) {
     std::fprintf(stderr, "FATAL: ignis_moe_prepare: %s\n", ignis_moe_last_error());
     return 1;
   }

@@ -14,20 +14,31 @@
 use std::ffi::CStr;
 use std::os::raw::c_void;
 
-/// The MoE block's hidden width.
-pub const HIDDEN: u32 = 2560;
-/// Routed experts per layer.
-pub const EXPERTS: u32 = 512;
-/// Experts the router selects per token.
-pub const TOP_K: u32 = 10;
-/// Each expert's (and the shared expert's) intermediate width.
-pub const INTERMEDIATE: u32 = 640;
+/// A model's MoE sizes, 1:1 with `struct ignis_moe_geometry`. The ops match the whole set against
+/// the ones the leaf compiled and refuse any other by name ([`check_geometry`]).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MoeGeometry {
+    /// The MoE block's hidden width.
+    pub hidden: u32,
+    /// Routed experts per layer.
+    pub experts: u32,
+    /// Experts the router selects per token.
+    pub top_k: u32,
+    /// Each expert's (and the shared expert's) intermediate width.
+    pub intermediate: u32,
+}
+
+impl MoeGeometry {
+    pub const FLASH_NEXT: Self = Self { hidden: 2560, experts: 512, top_k: 10, intermediate: 640 };
+    pub const QWEN4_35B_A3B: Self = Self { hidden: 2048, experts: 256, top_k: 8, intermediate: 512 };
+}
 /// Tokens the decode route serves in one launch.
 pub const DECODE_MAX_TOKENS: u32 = 8;
 
-/// The fused gate/up expert projection, (in, out) = (2560, 1280).
+/// The fused gate/up expert projection, (in, out) = (hidden, 2 x intermediate).
 pub const PROJ_GATE_UP: u32 = 0;
-/// The down expert projection, (in, out) = (640, 2560).
+/// The down expert projection, (in, out) = (intermediate, hidden).
 pub const PROJ_DOWN: u32 = 1;
 
 /// The decode route of a workspace (`MoeWorkspace::decode_route`, `IGNIS_MOE_DECODE_*`): one
@@ -40,7 +51,7 @@ pub const DECODE_REGISTERS: u32 = 2;
 
 /// One slot-table entry, 1:1 with `struct ignis_moe_slot`: the device address of an expert
 /// projection's record (flash-next-layout.md §3) and its bit width as `k2 = 2 K`. A layer's table is
-/// `EXPERTS * 2` entries indexed `expert * 2 + projection`; a selected entry with a NULL
+/// `experts * 2` entries indexed `expert * 2 + projection`; a selected entry with a NULL
 /// record traps the kernel.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,8 +67,8 @@ impl MoeSlot {
 }
 
 /// A MoE workspace, 1:1 with `struct ignis_moe_workspace`: its device base, the two capacities it
-/// was sized for (`workspace_bytes`) and the decode route of the model instance that owns it,
-/// passed to every routed-expert call.
+/// was sized for (`workspace_bytes`), and the decode route and sizes of the model instance that
+/// owns it, passed to every routed-expert call.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MoeWorkspace {
@@ -65,6 +76,7 @@ pub struct MoeWorkspace {
     pub decode_tokens: u32,
     pub prefill_tokens: u32,
     pub decode_route: u32,
+    pub geometry: MoeGeometry,
 }
 
 /// The device buffers one MoE block needs, 1:1 with `struct ignis_moe_plan`: the plan lines a
@@ -81,11 +93,12 @@ pub struct MoePlan {
 
 /// 1:1 with `kernel/include/ignis_moe.h`.
 pub mod ffi {
-    use super::{MoePlan, MoeSlot, MoeWorkspace};
+    use super::{MoeGeometry, MoePlan, MoeSlot, MoeWorkspace};
     use std::os::raw::{c_char, c_void};
 
     unsafe extern "C" {
-        pub fn ignis_moe_record_bytes(projection: u32, k2: u32, bytes: *mut u64) -> i32;
+        pub fn ignis_moe_check_geometry(geometry: *const MoeGeometry) -> i32;
+        pub fn ignis_moe_record_bytes(geometry: *const MoeGeometry, projection: u32, k2: u32, bytes: *mut u64) -> i32;
         pub fn ignis_moe_trellis_reconstruct(
             trellis: *const c_void,
             k2: u32,
@@ -95,6 +108,7 @@ pub mod ffi {
             stream: *mut c_void,
         ) -> i32;
         pub fn ignis_moe_router(
+            geometry: *const MoeGeometry,
             x: *const c_void,
             tokens: u32,
             w_router: *const c_void,
@@ -145,6 +159,7 @@ pub mod ffi {
             stream: *mut c_void,
         ) -> i32;
         pub fn ignis_moe_shared_expert(
+            geometry: *const MoeGeometry,
             gate: *const c_void,
             up: *const c_void,
             down: *const c_void,
@@ -155,6 +170,7 @@ pub mod ffi {
             stream: *mut c_void,
         ) -> i32;
         pub fn ignis_moe_combine(
+            hidden: u32,
             acc: *mut i64,
             shared: *const f32,
             x: *const c_void,
@@ -163,15 +179,20 @@ pub mod ffi {
             out: *mut c_void,
             stream: *mut c_void,
         ) -> i32;
-        pub fn ignis_moe_prepare() -> i32;
-        pub fn ignis_moe_decode_cluster_size() -> i32;
-        pub fn ignis_moe_workspace_bytes(decode_tokens: u32, prefill_tokens: u32) -> u64;
+        pub fn ignis_moe_prepare(geometry: *const MoeGeometry) -> i32;
+        pub fn ignis_moe_decode_cluster_size(geometry: *const MoeGeometry) -> i32;
+        pub fn ignis_moe_workspace_bytes(geometry: *const MoeGeometry, decode_tokens: u32, prefill_tokens: u32) -> u64;
         pub fn ignis_moe_workspace_init(
             workspace: *const MoeWorkspace,
             acc: *mut i64,
             stream: *mut c_void,
         ) -> i32;
-        pub fn ignis_moe_plan_bytes(decode_tokens: u32, prefill_tokens: u32, plan: *mut MoePlan) -> i32;
+        pub fn ignis_moe_plan_bytes(
+            geometry: *const MoeGeometry,
+            decode_tokens: u32,
+            prefill_tokens: u32,
+            plan: *mut MoePlan,
+        ) -> i32;
         pub fn ignis_moe_stream_sync(stream: *mut c_void) -> i32;
         pub fn ignis_moe_last_error() -> *const c_char;
     }
@@ -186,30 +207,35 @@ fn check(rc: i32) -> Result<(), String> {
     if rc == 0 { Ok(()) } else { Err(last_error()) }
 }
 
+/// Whether the leaf's MoE ops are compiled for `geometry`; the reason when not. Reads no device.
+pub fn check_geometry(geometry: &MoeGeometry) -> Result<(), String> {
+    check(unsafe { ffi::ignis_moe_check_geometry(geometry) })
+}
+
 /// Bytes of one expert-projection record, padding included (flash-next-layout.md's class table).
-pub fn record_bytes(projection: u32, k2: u32) -> Result<u64, String> {
+pub fn record_bytes(geometry: &MoeGeometry, projection: u32, k2: u32) -> Result<u64, String> {
     let mut bytes = 0u64;
-    check(unsafe { ffi::ignis_moe_record_bytes(projection, k2, &mut bytes) })?;
+    check(unsafe { ffi::ignis_moe_record_bytes(geometry, projection, k2, &mut bytes) })?;
     Ok(bytes)
 }
 
-/// Prepares the current device for every MoE op and the FP8 linear (kernel attributes, launch
+/// Prepares the current device for every MoE op of `geometry` and the FP8 linear (kernel attributes, launch
 /// geometry); once per device at load, outside any stream capture. The ops refuse to run on a
 /// device that was not prepared.
-pub fn prepare() -> Result<(), String> {
-    check(unsafe { ffi::ignis_moe_prepare() })
+pub fn prepare(geometry: &MoeGeometry) -> Result<(), String> {
+    check(unsafe { ffi::ignis_moe_prepare(geometry) })
 }
 
 /// The CTAs per expert cluster the current device runs `DECODE_CLUSTERS` with (16 or 8), or 0 if
 /// the device was not prepared or runs no such cluster.
-pub fn decode_cluster_size() -> i32 {
-    unsafe { ffi::ignis_moe_decode_cluster_size() }
+pub fn decode_cluster_size(geometry: &MoeGeometry) -> i32 {
+    unsafe { ffi::ignis_moe_decode_cluster_size(geometry) }
 }
 
 /// The routed-expert workspace for `decode_tokens` lanes and prefill chunks of `prefill_tokens`
 /// (the `acc` buffer is the caller's own plan line).
-pub fn workspace_bytes(decode_tokens: u32, prefill_tokens: u32) -> u64 {
-    unsafe { ffi::ignis_moe_workspace_bytes(decode_tokens, prefill_tokens) }
+pub fn workspace_bytes(geometry: &MoeGeometry, decode_tokens: u32, prefill_tokens: u32) -> u64 {
+    unsafe { ffi::ignis_moe_workspace_bytes(geometry, decode_tokens, prefill_tokens) }
 }
 
 /// Zeroes a fresh workspace and `acc` and prepares the device; once at load.
@@ -221,9 +247,9 @@ pub unsafe fn workspace_init(workspace: &MoeWorkspace, acc: *mut i64, stream: *m
 }
 
 /// The MoE block's plan lines for `decode_tokens` lanes and prefill chunks of `prefill_tokens`.
-pub fn plan_bytes(decode_tokens: u32, prefill_tokens: u32) -> Result<MoePlan, String> {
+pub fn plan_bytes(geometry: &MoeGeometry, decode_tokens: u32, prefill_tokens: u32) -> Result<MoePlan, String> {
     let mut plan = MoePlan::default();
-    check(unsafe { ffi::ignis_moe_plan_bytes(decode_tokens, prefill_tokens, &mut plan) })?;
+    check(unsafe { ffi::ignis_moe_plan_bytes(geometry, decode_tokens, prefill_tokens, &mut plan) })?;
     Ok(plan)
 }
 
@@ -247,11 +273,12 @@ pub unsafe fn trellis_reconstruct(
     check(unsafe { ffi::ignis_moe_trellis_reconstruct(trellis, k2, in_features, out_features, w_f16, stream) })
 }
 
-/// The router: ids `[tokens][10]`, weights `[tokens][10]` and fp32 logits `[tokens][512]`.
+/// The router: ids and weights `[tokens][top_k]` and fp32 logits `[tokens][experts]`.
 ///
 /// # Safety
 /// Every pointer is a device pointer of the size `tokens` implies.
 pub unsafe fn router(
+    geometry: &MoeGeometry,
     x: *const c_void,
     tokens: u32,
     w_router: *const c_void,
@@ -260,7 +287,7 @@ pub unsafe fn router(
     logits: *mut f32,
     stream: *mut c_void,
 ) -> Result<(), String> {
-    check(unsafe { ffi::ignis_moe_router(x, tokens, w_router, ids, weights, logits, stream) })
+    check(unsafe { ffi::ignis_moe_router(geometry, x, tokens, w_router, ids, weights, logits, stream) })
 }
 
 /// The routed experts on the decode route (1..=8 tokens), into the fixed-point `acc`.
@@ -314,11 +341,12 @@ pub unsafe fn fp8_linear(
     check(unsafe { ffi::ignis_fp8_linear(weight, rows, cols, x, tokens, y, y_f32 as u32, stream) })
 }
 
-/// The shared expert into fp32 `shared` `[tokens][2560]`, `h` its BF16 `[tokens][640]` scratch.
+/// The shared expert into fp32 `shared` `[tokens][hidden]`, `h` its BF16 `[tokens][intermediate]` scratch.
 ///
 /// # Safety
 /// Every pointer is a device pointer of the size `tokens` implies.
 pub unsafe fn shared_expert(
+    geometry: &MoeGeometry,
     gate: *const c_void,
     up: *const c_void,
     down: *const c_void,
@@ -328,14 +356,15 @@ pub unsafe fn shared_expert(
     shared: *mut f32,
     stream: *mut c_void,
 ) -> Result<(), String> {
-    check(unsafe { ffi::ignis_moe_shared_expert(gate, up, down, x, tokens, h, shared, stream) })
+    check(unsafe { ffi::ignis_moe_shared_expert(geometry, gate, up, down, x, tokens, h, shared, stream) })
 }
 
-/// The combine into BF16 `out`, zeroing the `acc` rows it read.
+/// The combine of rows `hidden` wide into BF16 `out`, zeroing the `acc` rows it read.
 ///
 /// # Safety
 /// Every pointer is a device pointer of the size `tokens` implies.
 pub unsafe fn combine(
+    hidden: u32,
     acc: *mut i64,
     shared: *const f32,
     x: *const c_void,
@@ -344,22 +373,34 @@ pub unsafe fn combine(
     out: *mut c_void,
     stream: *mut c_void,
 ) -> Result<(), String> {
-    check(unsafe { ffi::ignis_moe_combine(acc, shared, x, w_gate, tokens, out, stream) })
+    check(unsafe { ffi::ignis_moe_combine(hidden, acc, shared, x, w_gate, tokens, out, stream) })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const FN: MoeGeometry = MoeGeometry::FLASH_NEXT;
+    const QWEN4: MoeGeometry = MoeGeometry::QWEN4_35B_A3B;
+
     #[test]
     fn workspace_matches_the_c_struct() {
-        // struct ignis_moe_workspace { void *base; uint32_t decode_tokens, prefill_tokens, decode_route; }
-        assert_eq!(std::mem::size_of::<MoeWorkspace>(), 24);
-        let ws = MoeWorkspace { base: std::ptr::null_mut(), decode_tokens: 3, prefill_tokens: 8192, decode_route: DECODE_CLUSTERS };
+        // struct ignis_moe_workspace { void *base; uint32_t decode_tokens, prefill_tokens, decode_route;
+        // struct ignis_moe_geometry geometry; }, the geometry four uint32_t
+        assert_eq!(std::mem::size_of::<MoeGeometry>(), 16);
+        assert_eq!(std::mem::size_of::<MoeWorkspace>(), 40);
+        let ws = MoeWorkspace {
+            base: std::ptr::null_mut(),
+            decode_tokens: 3,
+            prefill_tokens: 8192,
+            decode_route: DECODE_CLUSTERS,
+            geometry: FN,
+        };
         let base = &ws as *const MoeWorkspace as usize;
         assert_eq!(&ws.decode_tokens as *const u32 as usize - base, 8);
         assert_eq!(&ws.prefill_tokens as *const u32 as usize - base, 12);
         assert_eq!(&ws.decode_route as *const u32 as usize - base, 16);
+        assert_eq!(&ws.geometry as *const MoeGeometry as usize - base, 20);
     }
 
     #[test]
@@ -374,15 +415,24 @@ mod tests {
     }
 
     #[test]
+    fn a_mix_of_two_models_sizes_is_refused_by_name() {
+        assert_eq!(check_geometry(&FN), Ok(()));
+        assert_eq!(check_geometry(&QWEN4), Ok(()));
+        let refused = check_geometry(&MoeGeometry { top_k: 8, ..FN }).unwrap_err();
+        assert!(refused.contains("512 experts, top-8"), "{refused}");
+        assert_eq!(workspace_bytes(&MoeGeometry { hidden: 2560, ..QWEN4 }, 8, 4096), 0);
+    }
+
+    #[test]
     fn record_bytes_are_layout_mds_class_table() {
         // docs/formats/flash-next-layout.md §3, record bytes with padding, k2 = 4, 5, 6, 8.
         let gate_up = [827_392u64, 1_032_192, 1_236_992, 1_646_592];
         let down = [417_792u64, 520_192, 622_592, 827_392];
         for (i, k2) in [4u32, 5, 6, 8].into_iter().enumerate() {
-            assert_eq!(record_bytes(PROJ_GATE_UP, k2), Ok(gate_up[i]));
-            assert_eq!(record_bytes(PROJ_DOWN, k2), Ok(down[i]));
+            assert_eq!(record_bytes(&FN, PROJ_GATE_UP, k2), Ok(gate_up[i]));
+            assert_eq!(record_bytes(&FN, PROJ_DOWN, k2), Ok(down[i]));
         }
-        let refused = record_bytes(PROJ_DOWN, 7).unwrap_err();
+        let refused = record_bytes(&FN, PROJ_DOWN, 7).unwrap_err();
         assert!(refused.contains("k2"), "{refused}");
     }
 
@@ -391,21 +441,21 @@ mod tests {
         // By hand from the layout (kernel/src/moe_workspace.cuh) at 4096 tokens: decode counters
         // 2,048 + gate/up sums 6,553,600 + h 1,638,400; prefill chunk histograms 131,072, expert
         // offsets 2,304, item count 256, 1,152 items 9,216, sorted rows 163,840, h 104,857,600.
-        let plan = plan_bytes(8, 4096).unwrap();
+        let plan = plan_bytes(&FN, 8, 4096).unwrap();
         assert_eq!(plan.workspace, 113_358_336);
         assert_eq!(plan.acc, 4096 * 2560 * 8);
         assert_eq!(plan.router, 163_840 + 163_840 + 8_388_608);
         assert_eq!(plan.shared, 5_242_880 + 41_943_040);
         assert_eq!(plan.total, 253_146_624);
-        assert!(plan_bytes(0, 4096).is_err());
-        assert!(plan_bytes(9, 4096).is_err());
-        assert!(plan_bytes(8, 0).is_err());
+        assert!(plan_bytes(&FN, 0, 4096).is_err());
+        assert!(plan_bytes(&FN, 9, 4096).is_err());
+        assert!(plan_bytes(&FN, 8, 0).is_err());
     }
 
     #[test]
     fn workspace_grows_with_the_chunk() {
-        let decode_only = workspace_bytes(1, 1);
-        let chunk = workspace_bytes(1, 4096);
+        let decode_only = workspace_bytes(&FN, 1, 1);
+        let chunk = workspace_bytes(&FN, 1, 4096);
         assert!(decode_only > 0);
         // The prefill rows dominate: at least the SwiGLU outputs of 4096 tokens x 10 experts.
         assert!(chunk - decode_only >= 4096 * 10 * 640 * 4 - 640 * 10 * 4);
@@ -414,8 +464,8 @@ mod tests {
     #[test]
     fn decode_regions_follow_the_lane_count() {
         // gate/up sums int64 [10 D][D][1280] and h f32 [10 D][D][640]: 8 lanes against 3.
-        let eight = workspace_bytes(8, 4096);
-        let three = workspace_bytes(3, 4096);
+        let eight = workspace_bytes(&FN, 8, 4096);
+        let three = workspace_bytes(&FN, 3, 4096);
         assert_eq!(eight - three, (6_553_600 - 921_600) + (1_638_400 - 230_400));
     }
 }

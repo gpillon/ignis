@@ -68,6 +68,7 @@ fn a_device_only_residency_admits_every_projection_then_hits() {
         max_tokens: 4,
         lookahead_width: 2,
         prefill_lookahead_width: 2,
+        top_k: TOP_K as u32,
         prefetch_budget_one_row_bytes: NO_BUDGET,
         prefetch_budget_per_row_bytes: 0,
         staging_half_bytes: 0,

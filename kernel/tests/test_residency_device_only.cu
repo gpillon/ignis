@@ -23,6 +23,7 @@
 // no-SKIP_RETURN_CODE rule as every GPU test here (ADR 0006).
 
 #include "ignis_residency.h"
+#include "moe_geometry.h"
 
 #include <cuda_runtime.h>
 
@@ -92,8 +93,10 @@ struct Rng {
 };
 
 constexpr uint32_t kLayers = 3;
-// The router's width: the routed step selects over every expert of IGNIS_MOE_EXPERTS.
-constexpr uint32_t kExperts = IGNIS_MOE_EXPERTS;
+using moe_test::kGeometry;
+// The router's width: the routed step selects over every expert of the geometry.
+constexpr uint32_t kExperts = kGeometry.experts;
+constexpr uint32_t kTopK = kGeometry.top_k;
 constexpr uint32_t kKeys = kLayers * kExperts * 2;
 constexpr uint32_t kMaxRows = 8;
 constexpr uint32_t kWidth = 3;
@@ -141,6 +144,7 @@ int main() {
   desc.max_tokens = kMaxRows;
   desc.lookahead_width = kWidth;
   desc.prefill_lookahead_width = kWidth;
+  desc.top_k = kTopK;
   desc.prefetch_budget_one_row_bytes = IGNIS_RESIDENCY_NO_BUDGET;
   // No ring: a device-only step never misses, so nothing stages (the load's own desc).
   desc.staging_half_bytes = 0;
@@ -197,12 +201,12 @@ int main() {
   float *logits = nullptr;
   float *router_logits = nullptr;
   int32_t *ranked = nullptr;
-  CUDA_OK(cudaMalloc(&ids, kMaxRows * IGNIS_MOE_TOP_K * 4));
-  CUDA_OK(cudaMalloc(&weights, kMaxRows * IGNIS_MOE_TOP_K * 4));
+  CUDA_OK(cudaMalloc(&ids, kMaxRows * kTopK * 4));
+  CUDA_OK(cudaMalloc(&weights, kMaxRows * kTopK * 4));
   CUDA_OK(cudaMalloc(&logits, kMaxRows * kExperts * 4));
   CUDA_OK(cudaMalloc(&router_logits, kMaxRows * kExperts * 4));
   CUDA_OK(cudaMalloc(&ranked, kMaxRows * (kWidth + 1) * 4));
-  std::vector<int32_t> host_ids(kMaxRows * IGNIS_MOE_TOP_K);
+  std::vector<int32_t> host_ids(kMaxRows * kTopK);
   for (uint32_t i = 0; i < host_ids.size(); ++i) host_ids[i] = static_cast<int32_t>(i % kExperts);
   upload(ids, host_ids.data(), host_ids.size() * 4, stream);
 
@@ -286,14 +290,14 @@ int main() {
     std::set<uint32_t> distinct;
     for (uint32_t row = 0; row < rows; ++row) {
       std::set<int32_t> picked;
-      while (picked.size() < IGNIS_MOE_TOP_K) picked.insert(static_cast<int32_t>(rng.below(kExperts)));
+      while (picked.size() < kTopK) picked.insert(static_cast<int32_t>(rng.below(kExperts)));
       uint32_t j = 0;
       for (int32_t e : picked) {
-        host_ids[row * IGNIS_MOE_TOP_K + j++] = e;
+        host_ids[row * kTopK + j++] = e;
         distinct.insert(static_cast<uint32_t>(e));
       }
     }
-    upload(ids, host_ids.data(), rows * IGNIS_MOE_TOP_K * 4, stream);
+    upload(ids, host_ids.data(), rows * kTopK * 4, stream);
     return distinct;
   };
   const auto random_logits = [&](float *dst, uint32_t rows) {
@@ -379,7 +383,7 @@ int main() {
       ok(ignis_residency_join(r, stream), at + " join");
       CUDA_OK(cudaStreamSynchronize(stream));
       if (routed) {
-        std::vector<int32_t> selected(rows * IGNIS_MOE_TOP_K);
+        std::vector<int32_t> selected(rows * kTopK);
         CUDA_OK(cudaMemcpy(selected.data(), ids, selected.size() * 4, cudaMemcpyDeviceToHost));
         for (int32_t e : selected) distinct.insert(static_cast<uint32_t>(e));
       }
@@ -406,8 +410,8 @@ int main() {
   // A captured decode round, replayed: the graph path hits as well.
   {
     ok(ignis_residency_join(r, stream), "join before capture");
-    for (uint32_t i = 0; i < IGNIS_MOE_TOP_K; ++i) host_ids[i] = static_cast<int32_t>(i);
-    upload(ids, host_ids.data(), IGNIS_MOE_TOP_K * 4, stream);
+    for (uint32_t i = 0; i < kTopK; ++i) host_ids[i] = static_cast<int32_t>(i);
+    upload(ids, host_ids.data(), kTopK * 4, stream);
     CUDA_OK(cudaStreamSynchronize(stream));
     cudaGraph_t graph;
     CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
@@ -425,7 +429,7 @@ int main() {
       ok(ignis_residency_last_report(r, layer, &head, entries.data(), 4 * kExperts), "graph report");
       check(head.status == 0 && head.count[2] == 0 && head.bytes_moved == 0, "the graph's steps hit");
     }
-    selections += 3ull * kLayers * 2 * IGNIS_MOE_TOP_K;
+    selections += 3ull * kLayers * 2 * kTopK;
     CUDA_OK(cudaGraphExecDestroy(exec));
     CUDA_OK(cudaGraphDestroy(graph));
   }

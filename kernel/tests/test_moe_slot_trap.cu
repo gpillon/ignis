@@ -53,11 +53,11 @@ int main(int argc, char **argv) {
     for (int k = 0; k < kH; ++k) x[k] = 0x7FC0;  // token 0: quiet NaN
   }
   std::vector<int32_t> ids(static_cast<std::size_t>(tokens) * kTop);
-  for (std::size_t i = 0; i < ids.size(); ++i) ids[i] = static_cast<int32_t>(i % kTop);  // experts 0..9
-  if (bad_id) ids[3] = 600;
+  for (std::size_t i = 0; i < ids.size(); ++i) ids[i] = static_cast<int32_t>(i % kTop);  // experts 0..kTop-1
+  if (bad_id) ids[3] = kE + 88;
   std::vector<float> w(ids.size(), 0.1f);
 
-  // Resident records for experts 0..9 unless the mode is the missing slot.
+  // Resident records for those experts unless the mode is the missing slot.
   std::vector<ignis_moe_slot> slots(static_cast<std::size_t>(kE) * 2, ignis_moe_slot{nullptr, 0, 0});
   std::vector<std::unique_ptr<DeviceBytes>> records;
   if (bad_id || nan) {
@@ -73,7 +73,7 @@ int main(int argc, char **argv) {
     }
   }
   DeviceBytes dx(x.size() * 2), dids(ids.size() * 4), dw(w.size() * 4), dslots(slots.size() * sizeof(ignis_moe_slot)),
-      wsb(ignis_moe_workspace_bytes(IGNIS_MOE_DECODE_MAX_TOKENS, max_tokens)), acc(static_cast<std::size_t>(max_tokens) * kH * 8);
+      wsb(ignis_moe_workspace_bytes(&kGeometry, IGNIS_MOE_DECODE_MAX_TOKENS, max_tokens)), acc(static_cast<std::size_t>(max_tokens) * kH * 8);
   upload(dx, x);
   upload(dids, ids);
   upload(dw, w);
@@ -81,10 +81,10 @@ int main(int argc, char **argv) {
   const uint32_t route = clusters    ? IGNIS_MOE_DECODE_CLUSTERS
                          : registers ? IGNIS_MOE_DECODE_REGISTERS
                                      : IGNIS_MOE_DECODE_TICKETS;
-  const ignis_moe_workspace ws{wsb.p, IGNIS_MOE_DECODE_MAX_TOKENS, max_tokens, route};
+  const ignis_moe_workspace ws{wsb.p, IGNIS_MOE_DECODE_MAX_TOKENS, max_tokens, route, kGeometry};
   MOE_RC(ignis_moe_workspace_init(&ws, acc.as<int64_t>(), nullptr));
   MOE_CUDA(cudaDeviceSynchronize());
-  if (clusters && ignis_moe_decode_cluster_size() == 0) {
+  if (clusters && ignis_moe_decode_cluster_size(&kGeometry) == 0) {
     std::fprintf(stderr, "test_moe_slot_trap (%s-clusters): this device runs no decode cluster\n", mode.c_str());
     return 1;
   }

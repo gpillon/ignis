@@ -3,15 +3,13 @@
 // (moe_router.cu) and residency's routed demand step (residency.cu, GitHub #306 step 5), so the
 // two make the same selection from the same logits, bit for bit.
 //
-// The 512 logits rounded to BF16 (the transformers module's F.linear output dtype), each packed
-// with its expert into one 32-bit key ordered by (value descending, expert ascending), ten rounds
-// of a one-instruction warp max over the keys, and a softmax over the ten in fp32 rounded to BF16
+// The logits rounded to BF16 (the transformers module's F.linear output dtype), each packed
+// with its expert into one 32-bit key ordered by (value descending, expert ascending), kTopK rounds
+// of a one-instruction warp max over the keys, and a softmax over those in fp32 rounded to BF16
 // as the module returns it. A NaN logit ranks as -inf, so a token whose input is not finite still
-// gets ten distinct ids in range (0..9 when every logit is NaN) and NaN weights.
+// gets kTopK distinct ids in range (0..kTopK-1 when every logit is NaN) and NaN weights.
 #ifndef IGNIS_MOE_ROUTER_SELECT_CUH
 #define IGNIS_MOE_ROUTER_SELECT_CUH
-
-#include "ignis_moe.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -20,13 +18,11 @@
 
 namespace ignis_moe_select {
 
-constexpr int kExperts = IGNIS_MOE_EXPERTS;
-constexpr int kTopK = IGNIS_MOE_TOP_K;
-
 // The ordering key of a logit: its BF16 value (fp32 rounded to nearest even, as the
 // checkpoint's router returns it; NaN as -inf; -0 as +0, which compares equal) mapped
-// monotonically onto an unsigned 16-bit number, then 511 - expert -- so a larger key is a larger
+// monotonically onto an unsigned 16-bit number, then kExperts - 1 - expert -- so a larger key is a larger
 // value or, on equal values, the lower expert. Every key is above 0, the mark of a taken one.
+template <int kExperts>
 __device__ __forceinline__ uint32_t pick_key(float logit, int expert) {
   float v = isnan(logit) ? -INFINITY : logit;
   if (v == 0.0f) v = 0.0f;
@@ -42,14 +38,15 @@ __device__ __forceinline__ float key_value(uint32_t key) {
 }
 
 // Token t's selection from its fp32 logits [kExperts], by the whole calling warp (`lane` its lane):
-// ids[t][0..9] and weights[t][0..9].
+// ids[t][0..kTopK-1] and weights[t][0..kTopK-1].
+template <int kExperts, int kTopK>
 __device__ __forceinline__ void select_token(const float *__restrict__ logits, int t, int lane,
                                              int32_t *__restrict__ ids, float *__restrict__ weights) {
   constexpr int kPerLane = kExperts / 32;
   uint32_t keys[kPerLane];
 #pragma unroll
   for (int i = 0; i < kPerLane; ++i) {
-    keys[i] = pick_key(logits[static_cast<size_t>(t) * kExperts + i * 32 + lane], i * 32 + lane);
+    keys[i] = pick_key<kExperts>(logits[static_cast<size_t>(t) * kExperts + i * 32 + lane], i * 32 + lane);
   }
   float chosen[kTopK];
 #pragma unroll

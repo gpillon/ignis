@@ -4,7 +4,7 @@
 // A set holds a handful of physical expert-projection records (flash-next-layout.md §3: trellis, suh, svh,
 // 4 KiB padding) at every K class, built from counter-hash trellis words (any bit pattern is a
 // valid encoding) and fp16 channel scales, placed in one device buffer in a chosen order. The
-// 512 expert ids map onto them many-to-one through the slot table, so routing can use every id
+// expert ids map onto them many-to-one through the slot table, so routing can use every id
 // while the host keeps only the physical weights. Their inner weights come from the kernel
 // decoder, which test_trellis_decode holds bit-exact to exllamav3's `reconstruct`; the set
 // re-checks one record per K class against the host restatement before trusting them.
@@ -22,10 +22,10 @@
 
 namespace moe_test {
 
-constexpr int kH = IGNIS_MOE_HIDDEN;
-constexpr int kI = IGNIS_MOE_INTERMEDIATE;
-constexpr int kE = IGNIS_MOE_EXPERTS;
-constexpr int kTop = IGNIS_MOE_TOP_K;
+constexpr int kH = static_cast<int>(kGeometry.hidden);
+constexpr int kI = static_cast<int>(kGeometry.intermediate);
+constexpr int kE = static_cast<int>(kGeometry.experts);
+constexpr int kTop = static_cast<int>(kGeometry.top_k);
 
 inline const std::vector<double> &f16_lut() {
   static std::vector<double> lut = [] {
@@ -43,7 +43,7 @@ struct Record {
   std::vector<uint16_t> inner;            // decoded [in][out] fp16 bits
   std::vector<uint8_t> bytes() const {
     uint64_t total = 0;
-    ignis_moe_record_bytes(in == kH ? IGNIS_MOE_PROJ_GATE_UP : IGNIS_MOE_PROJ_DOWN, k2, &total);
+    ignis_moe_record_bytes(&kGeometry, in == kH ? IGNIS_MOE_PROJ_GATE_UP : IGNIS_MOE_PROJ_DOWN, k2, &total);
     std::vector<uint8_t> b(total, 0);
     std::memcpy(b.data(), words.data(), words.size() * 2);
     std::memcpy(b.data() + words.size() * 2, suh.data(), suh.size() * 2);
@@ -79,7 +79,7 @@ inline Record make_record(uint32_t stream, int in, int out, uint32_t k2, float s
 struct ExpertSet {
   std::vector<Record> gu, dn;  // kRecords physical records each
   std::unique_ptr<DeviceBytes> buffer;
-  std::vector<ignis_moe_slot> slots;  // 1024 entries
+  std::vector<ignis_moe_slot> slots;  // two per expert
   DeviceBytes d_slots{static_cast<std::size_t>(kE) * 2 * sizeof(ignis_moe_slot)};
 
   static int gu_record(int expert) { return expert % kRecords; }
@@ -113,7 +113,7 @@ struct ExpertSet {
   }
 
   // Place every record in one device buffer, in `order` (a permutation of 0..2*kRecords-1 over
-  // gate/up records then down records), and point all 512 experts' slots at them.
+  // gate/up records then down records), and point all the experts' slots at them.
   void place(const std::vector<int> &order) {
     std::vector<std::vector<uint8_t>> blobs;
     for (const Record &r : gu) blobs.push_back(r.bytes());
@@ -174,7 +174,7 @@ inline std::vector<double> routed_f64(const ExpertSet &set, const int32_t *ids, 
   return y;
 }
 
-// Distinct ids for `tokens` tokens: token t draws its ten experts from the hash, the first
+// Distinct ids for `tokens` tokens: token t draws its kTop experts from the hash, the first
 // `shared` of them copied from token t - 1 so distinct-expert de-duplication is exercised.
 inline void make_routing(int tokens, uint32_t stream, int shared, std::vector<int32_t> &ids,
                          std::vector<float> &weights) {

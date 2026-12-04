@@ -391,7 +391,28 @@ set_target_properties(ignis_kernel_sm120a PROPERTIES CUDA_ARCHITECTURES "${IGNIS
 target_include_directories(ignis_kernel_sm120a PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/include ${IGNIS_VENDOR_DIR}/src ${IGNIS_VENDOR_DIR}/include)
 target_link_libraries(ignis_kernel_sm120a PRIVATE CUDA::cudart)
-add_library(ignis_kernel STATIC ${IGNIS_KERNEL_SRCS} $<TARGET_OBJECTS:ignis_kernel_sm120a>)
+# GitHub #798: the routed-expert kernels are written from their model's sizes as compile-time
+# constants (src/moe_set.cuh), so a second model has a second build of them: the sources below,
+# compiled for Flash-Next above and for Qwen4-35B-A3B here, each set in its own namespace. The
+# entry points (src/moe_common.cu) run the set of the geometry the caller brings.
+add_library(ignis_kernel_moe_qwen4 OBJECT
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_set.cu
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_decode.cu
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_prefill.cu
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_router.cu)
+# The two of them only the sm_120a set holds (GitHub #456).
+add_library(ignis_kernel_moe_qwen4_sm120a OBJECT
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_decode_cluster.cu
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_decode_staged.cu)
+set_target_properties(ignis_kernel_moe_qwen4_sm120a PROPERTIES CUDA_ARCHITECTURES "${IGNIS_SM120A_ARCHITECTURES}")
+foreach(lib IN ITEMS ignis_kernel_moe_qwen4 ignis_kernel_moe_qwen4_sm120a)
+  target_compile_definitions(${lib} PRIVATE IGNIS_MOE_SET_QWEN4_35B_A3B)
+  target_include_directories(${lib} PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include ${IGNIS_VENDOR_DIR}/src ${IGNIS_VENDOR_DIR}/include)
+  target_link_libraries(${lib} PRIVATE CUDA::cudart)
+endforeach()
+add_library(ignis_kernel STATIC ${IGNIS_KERNEL_SRCS} $<TARGET_OBJECTS:ignis_kernel_sm120a>
+  $<TARGET_OBJECTS:ignis_kernel_moe_qwen4> $<TARGET_OBJECTS:ignis_kernel_moe_qwen4_sm120a>)
 # No PREFIX override: the platform default is what crates/artifact/build.rs
 # expects on each host — "" on MSVC (ignis_kernel.lib), "lib" on Linux, where
 # `-lignis_*` only finds libignis_kernel.a.
