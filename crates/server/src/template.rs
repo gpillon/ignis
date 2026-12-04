@@ -55,11 +55,10 @@ pub struct ChatMessage {
     /// but a prior assistant turn that called a tool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCallIn>>,
-    /// A `role: "tool"` message's correlation id (OpenAI wire field).
-    /// Accepted and otherwise unused: the loaded chat template correlates
-    /// a tool result to its call sequentially, not by id (verified against
-    /// `.qwen/tmp/chat_template.jinja`'s `role == "tool"` branch) — kept
-    /// only so a real client that always sends it is not rejected.
+    /// A `role: "tool"` message's correlation id (OpenAI wire field). The
+    /// chat templates correlate a tool result to its call sequentially, not
+    /// by id; Qwen4-35B-A3B's encoder puts the results of one turn in the
+    /// order of its calls by it (GitHub #803).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
 }
@@ -530,6 +529,15 @@ pub trait TemplateProvider: Send + Sync {
         options: &ThinkingOptions,
         tools: &[JsonValue],
     ) -> Result<RenderedPrompt, TemplateRejection>;
+
+    /// The request's resolved `tools` as the `apply_chat_template` methods
+    /// take them, `sent` the same tools as the client wrote them, key order
+    /// kept. The default is `tools`: a chat template renders their keys
+    /// sorted. Qwen4-35B-A3B's prompt writes each tool as sent, so there it is
+    /// a JSON string, the text of the definition (GitHub #803).
+    fn tools_in_prompt<'a>(&self, tools: &'a [JsonValue], _sent: &[ignis_grammar::json::Json]) -> std::borrow::Cow<'a, [JsonValue]> {
+        tools.into()
+    }
 
     /// [`TemplateProvider::apply_chat_template`], also reporting where each
     /// content part of the last message ends ([`RenderedPrompt::part_ends`],

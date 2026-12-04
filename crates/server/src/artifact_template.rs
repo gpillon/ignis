@@ -17,6 +17,7 @@ use ignis_artifact::vision::{PreparedMedia, VisionProcessor};
 use ignis_artifact::{ChatFormat, ChatRenderOptions, ChatTemplate, DecodeStreamState, FrontendSet, Role};
 use ignis_core::vision::Multimodal;
 use ignis_core::TokenId;
+use ignis_grammar::json::Json;
 use serde_json::Value as JsonValue;
 
 use crate::decoder::TokenDecoder;
@@ -303,12 +304,12 @@ impl ArtifactTemplateProvider {
         description: Option<&str>,
     ) -> Result<RenderedPrompt, TemplateRejection> {
         let refused = |message: String| TemplateRejection { code: "render_failed", message };
-        // GitHub #803 encodes them.
-        if !tools.is_empty() || messages.iter().any(|m| m.role == "tool" || m.tool_calls.as_ref().is_some_and(|calls| !calls.is_empty())) {
-            return Err(refused("Qwen4-35B-A3B does not take tools yet".to_owned()));
-        }
+        let tools = tools
+            .iter()
+            .map(|tool| tool.as_str().ok_or_else(|| refused("Qwen4-35B-A3B's prompt takes a tool as its client wrote it".to_owned())))
+            .collect::<Result<Vec<_>, _>>()?;
         let described = description.map(|description| crate::template::described(messages, description));
-        let messages = described.as_deref().unwrap_or(messages);
+        let messages = results_in_call_order(described.as_deref().unwrap_or(messages));
         let blocks = messages
             .iter()
             .map(|message| {
@@ -316,10 +317,11 @@ impl ArtifactTemplateProvider {
                 let mut block = ignis_artifact::ChatMessage::text(role, "");
                 block.content = content_as_sent(&message.content);
                 block.reasoning_content = message.reasoning_content.clone();
+                block.tool_calls = message.tool_calls.iter().flatten().map(artifact_tool_call).collect();
                 block
             })
             .collect::<Vec<_>>();
-        let prompt = ignis_artifact::qwen4_chat::encode(self.set.tokenizer(), &blocks, &render_options(options))
+        let prompt = ignis_artifact::qwen4_chat::encode(self.set.tokenizer(), &blocks, &tools, &render_options(options))
             .map_err(|err| refused(err.to_string()))?;
         // The shared prefix ends after the client's first system message.
         let system = messages.first().is_some_and(|m| m.role == "system");
@@ -517,7 +519,45 @@ impl ArtifactTemplateProvider {
     }
 }
 
+/// A tool as chat completions sends one, in its client's key order: the Responses API sends the
+/// function's own fields beside the `type`.
+fn definition(tool: &Json) -> Json {
+    match tool {
+        Json::Obj(fields) if tool.get("function").is_none() => {
+            let function = fields.iter().filter(|(key, _)| key != "type").cloned().collect();
+            Json::Obj(vec![("type".to_owned(), Json::Str("function".to_owned())), ("function".to_owned(), Json::Obj(function))])
+        }
+        _ => tool.clone(),
+    }
+}
+
+/// `messages` with each run of tool results in the order of the calls it answers, by id. A run with
+/// a result that answers no call of the last assistant message keeps its order.
+fn results_in_call_order(messages: &[ChatMessage]) -> Vec<&ChatMessage> {
+    let mut ordered: Vec<&ChatMessage> = Vec::with_capacity(messages.len());
+    let mut calls: &[crate::template::ToolCallIn] = &[];
+    for run in messages.chunk_by(|a, b| a.role == "tool" && b.role == "tool") {
+        let call = |result: &ChatMessage| result.tool_call_id.as_ref().and_then(|id| calls.iter().position(|call| call.id.as_ref() == Some(id)));
+        let start = ordered.len();
+        ordered.extend(run);
+        match run[0].role.as_str() {
+            "assistant" => calls = run[0].tool_calls.as_deref().unwrap_or_default(),
+            "tool" if run.iter().all(|result| call(result).is_some()) => ordered[start..].sort_by_key(|result| call(result)),
+            _ => {}
+        }
+    }
+    ordered
+}
+
 impl TemplateProvider for ArtifactTemplateProvider {
+    fn tools_in_prompt<'a>(&self, tools: &'a [JsonValue], sent: &[Json]) -> std::borrow::Cow<'a, [JsonValue]> {
+        match self.set.chat_format() {
+            ChatFormat::Template => tools.into(),
+            // `tools` is empty where the request forbids calls.
+            ChatFormat::Qwen4 { .. } => tools.iter().zip(sent).map(|(_, sent)| JsonValue::String(definition(sent).as_written())).collect(),
+        }
+    }
+
     fn apply_chat_template(
         &self,
         messages: &[ChatMessage],
@@ -723,7 +763,14 @@ impl TokenDecoder for ArtifactTokenDecoder {
     fn reasoning_end(&self) -> Option<TokenId> {
         match self.set.chat_format() {
             ChatFormat::Template => None,
-            ChatFormat::Qwen4 { think_end } => Some(think_end),
+            ChatFormat::Qwen4 { think_end, .. } => Some(think_end),
+        }
+    }
+
+    fn call_tags(&self) -> Option<[TokenId; 2]> {
+        match self.set.chat_format() {
+            ChatFormat::Template => None,
+            ChatFormat::Qwen4 { call, .. } => Some(call),
         }
     }
 

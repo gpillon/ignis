@@ -66,14 +66,25 @@ impl Json {
     /// the exact arithmetic, as written otherwise. The grammar accepts only
     /// this spelling of a literal.
     pub fn write_canonical(&self, out: &mut Vec<u8>) {
+        self.write(out, |number, out| match parse_scaled(number) {
+            Some(v) => out.extend_from_slice(format_scaled(v).as_bytes()),
+            None => out.extend_from_slice(number.as_bytes()),
+        })
+    }
+
+    /// The value as JSON text without whitespace, each number as written.
+    pub fn as_written(&self) -> String {
+        let mut out = Vec::new();
+        self.write(&mut out, |number, out| out.extend_from_slice(number.as_bytes()));
+        String::from_utf8(out).unwrap()
+    }
+
+    fn write(&self, out: &mut Vec<u8>, number: fn(&str, &mut Vec<u8>)) {
         match self {
             Json::Null => out.extend_from_slice(b"null"),
             Json::Bool(true) => out.extend_from_slice(b"true"),
             Json::Bool(false) => out.extend_from_slice(b"false"),
-            Json::Num(t) => match parse_scaled(t) {
-                Some(v) => out.extend_from_slice(format_scaled(v).as_bytes()),
-                None => out.extend_from_slice(t.as_bytes()),
-            },
+            Json::Num(t) => number(t, out),
             Json::Str(s) => write_string(s, out),
             Json::Arr(items) => {
                 out.push(b'[');
@@ -81,7 +92,7 @@ impl Json {
                     if i > 0 {
                         out.push(b',');
                     }
-                    x.write_canonical(out);
+                    x.write(out, number);
                 }
                 out.push(b']');
             }
@@ -93,7 +104,7 @@ impl Json {
                     }
                     write_string(k, out);
                     out.push(b':');
-                    v.write_canonical(out);
+                    v.write(out, number);
                 }
                 out.push(b'}');
             }

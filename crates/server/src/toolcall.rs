@@ -82,6 +82,12 @@
 //! its calls. With the check on, the values of a tool not held from which
 //! the first-occurrence cuts drop text after a tag, text the confirmed close
 //! would keep in the value, are counted ([`CallCheck`]).
+//!
+//! **Qwen4-35B-A3B's calls are found by token, not in the text** (GitHub
+//! #803): the decoder gives each one whole ([`ToolCallScanner::read`]), and
+//! `qwen4` reads it as the model's own parser does.
+
+mod qwen4;
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -89,6 +95,8 @@ use std::sync::Arc;
 
 use ignis_grammar::call;
 use serde_json::Value as JsonValue;
+
+use crate::decoder::{Channel, Delta, OutputDecoder};
 
 /// The tool-call dialect's opening tag: one token on the Qwen tokenizers, which
 /// a turn may write instead of a structured answer (GitHub #592).
@@ -148,6 +156,9 @@ pub struct ToolSchemas {
     /// (`"string"`, `"integer"`, ...). An empty list is an untyped
     /// parameter.
     functions: HashMap<String, HashMap<String, Vec<String>>>,
+    /// function name → parameter name → its one type, as Qwen4-35B-A3B's
+    /// own parser names it ([`qwen4`]).
+    kinds: HashMap<String, HashMap<String, String>>,
     /// The **held tools** (GitHub #611), by function name, with what the
     /// confirmed close knows of each, their parameters in the schema's
     /// order: set only beside the grammar that holds their calls
@@ -416,6 +427,7 @@ impl ToolSchemas {
     /// `enum` values' JSON kinds.
     pub fn from_tools(tools: &[JsonValue]) -> Self {
         let mut functions = HashMap::new();
+        let mut kinds = HashMap::new();
         for tool in tools {
             let Some(function) = tool.get("function") else { continue };
             let Some(name) = function.get("name").and_then(JsonValue::as_str) else { continue };
@@ -431,8 +443,9 @@ impl ToolSchemas {
                 .map(|(param, schema)| (param.clone(), declared_types(schema)))
                 .collect();
             functions.insert(name.to_string(), params);
+            kinds.insert(name.to_string(), properties.iter().filter_map(|(param, schema)| Some((param.clone(), qwen4::kind(schema)?))).collect());
         }
-        Self { functions, held: HashMap::new() }
+        Self { functions, kinds, held: HashMap::new() }
     }
 
     /// The same schemas, whose calls to these held tools (function name →
@@ -450,6 +463,10 @@ impl ToolSchemas {
             .get(function)
             .and_then(|params| params.get(param))
             .map_or(&[], Vec::as_slice)
+    }
+
+    fn kind(&self, function: &str, param: &str) -> Option<&str> {
+        self.kinds.get(function)?.get(param).map(String::as_str)
     }
 }
 
@@ -504,6 +521,9 @@ pub struct ToolCallScanner {
     /// The scan ends at its first call's close (`parallel_tool_calls:
     /// false`).
     ends_at_first_call: bool,
+    /// The decoder finds the calls ([`ToolCallScanner::reading`]): the
+    /// content is not scanned for them.
+    found: bool,
 }
 
 impl Default for ToolCallScanner {
@@ -530,7 +550,13 @@ impl ToolCallScanner {
             schemas,
             check: None,
             ends_at_first_call: false,
+            found: false,
         }
+    }
+
+    /// The scanner of what `decoder` decodes ([`ToolCallScanner::read`]).
+    pub fn reading(self, decoder: &OutputDecoder) -> Self {
+        Self { found: decoder.finds_calls(), ..self }
     }
 
     /// With `on`, the scan ends where its first call closes
@@ -573,12 +599,47 @@ impl ToolCallScanner {
         self.next_index > 0
     }
 
+    /// Read a delta of the answer, its text or a call the decoder found;
+    /// returns the events it makes available, as [`ToolCallScanner::feed`].
+    pub fn read(&mut self, delta: &Delta) -> Vec<ToolEvent> {
+        match delta.channel {
+            Channel::Call { .. } if self.ended() => vec![],
+            Channel::Call { closed: true } => self.found_call(&delta.text).into_iter().collect(),
+            // Delivered, or dropped, by how the generation ended.
+            Channel::Call { closed: false } => {
+                self.state = State::Buffering;
+                self.hold.clone_from(&delta.text);
+                vec![]
+            }
+            _ => self.feed(&delta.text),
+        }
+    }
+
+    /// The call whose text between its tags is `text` (GitHub #803), counted
+    /// and delivered as [`ToolCallScanner::feed`] does one it found.
+    fn found_call(&mut self, text: &str) -> Option<ToolEvent> {
+        let parsed = qwen4::call(text, &self.schemas);
+        if let Some(check) = &self.check {
+            check.count(parsed.as_ref().map(|(name, arguments)| (name.as_str(), arguments.as_str())));
+        }
+        let (name, arguments) = parsed?;
+        let index = self.next_index;
+        self.next_index += 1;
+        if self.ends_at_first_call {
+            self.state = State::Ended;
+        }
+        Some(ToolEvent::Call(ToolCall { index, id: format!("call_{index}"), name, arguments, cut: false }))
+    }
+
     /// Feed newly available content text; returns the events it makes
     /// available (zero, one, or more).
     pub fn feed(&mut self, text: &str) -> Vec<ToolEvent> {
         let mut out = Vec::new();
         if self.ended() {
             return out;
+        }
+        if self.found {
+            return vec![ToolEvent::Content(text.to_owned())];
         }
         self.hold.push_str(text);
         loop {
@@ -687,7 +748,9 @@ impl ToolCallScanner {
         if !matches!(self.state, State::Buffering) {
             return self.finish();
         }
-        let cut = {
+        let cut = if self.found {
+            qwen4::cut_call(&self.hold, &self.schemas)
+        } else {
             let cuts = self.cuts();
             cuts.read_cut(&self.hold).map(|block| {
                 let name = &self.hold[block.name.clone()];

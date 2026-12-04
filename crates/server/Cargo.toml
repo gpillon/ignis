@@ -13,6 +13,9 @@ ignis-runtime = { path = "../runtime" }
 # `response_format` compiled against the loaded tokenizer's vocabulary.
 ignis-grammar = { path = "../grammar" }
 ignis-logging = { path = "../logging" }
+# Qwen4-35B-A3B's tool calls, read by the patterns of its own parser (GitHub
+# #803). Already in the tree under `ignis-core`.
+regex = "1"
 # The speech model's CPU executor (spec speech/01, ADR 0068): pure Rust, in every build.
 ignis-speech = { path = "../speech" }
 serde = { workspace = true }

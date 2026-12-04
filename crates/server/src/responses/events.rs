@@ -282,7 +282,7 @@ impl ResponseEvents {
         schemas: ToolSchemas,
         prompt_tokens: u32,
     ) -> Self {
-        let scanner = ToolCallScanner::with_schemas(schemas).ending_at_first_call(!response.parallel_tool_calls);
+        let scanner = ToolCallScanner::with_schemas(schemas).reading(&decoder).ending_at_first_call(!response.parallel_tool_calls);
         Self {
             response,
             suffix,
@@ -457,8 +457,8 @@ impl ResponseEvents {
             for delta in self.decode(token) {
                 match delta.channel {
                     Channel::Reasoning => reasoning.push_str(&delta.text),
-                    Channel::Content => {
-                        for event in self.scanner.feed(&delta.text) {
+                    _ => {
+                        for event in self.scanner.read(&delta) {
                             match (scanned.last_mut(), event) {
                                 (Some(ToolEvent::Content(last)), ToolEvent::Content(text)) => last.push_str(&text),
                                 (_, event) => scanned.push(event),
@@ -555,8 +555,8 @@ impl ResponseEvents {
                     "delta": delta.text,
                 })));
             }
-            Channel::Content => {
-                for event in self.scanner.feed(&delta.text) {
+            _ => {
+                for event in self.scanner.read(&delta) {
                     self.scanned(event, out);
                 }
             }

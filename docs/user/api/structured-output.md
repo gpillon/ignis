@@ -323,6 +323,9 @@ curl http://localhost:8000/v1/chat/completions -H 'content-type: application/jso
   ([Holding every tool](#holding-every-tool)).
 - **On Qwen3.8-Flash-Next**, `strict` is accepted and inert for now (GitHub
   #581).
+- **On Qwen4-35B-A3B**, a tool sent `strict: true` is a `400`
+  `model_unsupported`, its `param` the tool's `strict`: the model's calls are
+  not held to a schema. Send `strict: false`.
 
 A held call's misses and repairs count beside structured output's, with the
 type `tool`: `ignis_structured_*{type="tool"}` in the
@@ -553,6 +556,8 @@ schema you sent, its length bounds aside.
 - **On Flash-Next the switch changes nothing** until that model holds tool
   calls (GitHub #581): a Flash-Next start takes it, and serves every tool as
   before.
+- **On Qwen4-35B-A3B `held` refuses every request with tools**, a `400`
+  `model_unsupported` on `tools`: the model's calls are not held to a schema.
 
 The switch is patchable live: after `PATCH /v1/config` with `{"model":
 {"tool_arguments": "held"}}` the next request is served under it.

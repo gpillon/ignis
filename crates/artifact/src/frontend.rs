@@ -195,8 +195,9 @@ pub enum ChatFormat {
     /// whole.
     Template,
     /// Qwen4-35B-A3B's own encoder ([`crate::qwen4_chat`]); `think_end` is
-    /// the token that ends the model's reasoning.
-    Qwen4 { think_end: u32 },
+    /// the token that ends the model's reasoning, and `call` the two a tool
+    /// call stands between.
+    Qwen4 { think_end: u32, call: [u32; 2] },
 }
 
 /// The complete frontend object set carried in the `.ninfer` container:
@@ -240,7 +241,10 @@ impl FrontendSet {
         let tokenizer = Tokenizer::from_bytes(&tokenizer_bytes)?;
         let template = read_resource(reader, "chat_template.jinja")?;
         let chat_format = match reader.identity().model_id.as_str() {
-            crate::flash_next::QWEN4_35B_A3B_MODEL_ID => ChatFormat::Qwen4 { think_end: tokenizer.control_token("</think>")? },
+            crate::flash_next::QWEN4_35B_A3B_MODEL_ID => ChatFormat::Qwen4 {
+                think_end: tokenizer.control_token("</think>")?,
+                call: [tokenizer.control_token("<tool_call>")?, tokenizer.control_token("</tool_call>")?],
+            },
             _ => ChatFormat::Template,
         };
         let (chat_template, thinking_capabilities) = match chat_format {
@@ -983,6 +987,18 @@ fn reference_tojson(
     Ok(Value::from_safe_string(out))
 }
 
+/// The JSON `text` as the reference's `json.dumps(ensure_ascii=False)` spells it, its keys in order.
+pub(crate) fn reference_json(text: &str) -> Result<String> {
+    let value = serde_json::from_str(text).map_err(|e| fail(format!("parse JSON: {e}")))?;
+    dump_reference_json(&value)
+}
+
+fn dump_reference_json(value: &Value) -> Result<String> {
+    let mut out = String::new();
+    write_reference_json(&mut out, value, None, 0).map_err(|e| fail(format!("write JSON: {e}")))?;
+    Ok(out)
+}
+
 fn write_reference_json(
     out: &mut String,
     value: &Value,
@@ -1226,6 +1242,20 @@ fn tool_arguments_to_value(arguments: &str) -> Value {
         Ok(value) if value.kind() == ValueKind::Map => value,
         _ => Value::from_iter(std::iter::empty::<(Value, Value)>()),
     }
+}
+
+/// The parameters of a tool call's wire `arguments` ([`tool_arguments_to_value`]), in order, each
+/// its name and its text: a string as it is, any other value its JSON.
+pub(crate) fn call_parameters(arguments: &str) -> Result<Vec<(String, String)>> {
+    let arguments = tool_arguments_to_value(arguments);
+    let names = arguments.try_iter().map_err(|e| fail(format!("read a call's arguments: {e}")))?;
+    names
+        .map(|name| {
+            let value = arguments.get_item(&name).map_err(|e| fail(format!("read a call's arguments: {e}")))?;
+            let text = value.as_str().map_or_else(|| dump_reference_json(&value), |text| Ok(text.to_owned()))?;
+            Ok((name.to_string(), text))
+        })
+        .collect()
 }
 
 /// The JSON of a message's [`MessageContent`] (plain text, or the

@@ -299,6 +299,7 @@ pub(crate) async fn prepare(
     let (model, class) = api::resolve_model_and_class(req.model.clone(), req.class.clone())
         .map_err(|message| api::bad_request(&message))?;
     let check = CallCheck::new(&tools, server.metrics.as_ref()).map(|check| check.with_held(at_held));
+    let tools = server.active().template.tools_in_prompt(&tools, &raw_tools);
     let (mut input, model, mut prompt_tokens, media) =
         api::prepare_request(server, model, &messages, params, &thinking, &tools, description.as_deref()).await?;
     input.warm_up = warm_up;
