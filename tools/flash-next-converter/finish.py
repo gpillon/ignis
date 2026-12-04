@@ -281,8 +281,8 @@ FP8_FLAG_KLD = 0.01
 def verdict(layers, summary, mmlu_rows, redecode_ok, budget, full, study=True):
     """The acceptance verdicts of spec 01 from the pass's measurements (pure, unit-tested).
     `mmlu_rows`: {"ref"|"q"|"f8": [(answer, gold)]}. Returns the record and the exit code.
-    `study`: the layers are Flash-Next's, whose MoE error and KLD have baselines to judge by; another
-    model's are recorded and judged on its rates, its MMLU proxy and the re-decode alone."""
+    `study`: the layers are Flash-Next's, whose MoE error, KLD and MMLU proxy have baselines to judge by;
+    another model's are recorded for the owner, and it is judged on its rates and the re-decode alone."""
     rates = {p: float(np.mean([l["rates"][p] for l in layers])) for p in ("gu", "dn")}
     a2 = all(rates[p] <= budget + 1e-12 for p in rates) and all(
         set(l["k2"][p]) <= set(layout.K2_SET) for l in layers for p in ("gu", "dn"))
@@ -314,10 +314,12 @@ def verdict(layers, summary, mmlu_rows, redecode_ok, budget, full, study=True):
         if v == "q":
             significantly_below = lost > gained and p <= 0.05
             a4_mmlu = mmlu[name] is not None and mmlu[name] >= P.MMLU_FLOOR and not significantly_below
+    if not study:
+        a4_kld = a4_mmlu = None
     a4 = a4_kld and a4_mmlu
     if not full:
         word, code = "DRY-RUN", 0
-    elif a2 and a3 is not False and a4 and redecode_ok:
+    elif a2 and a3 is not False and a4 is not False and redecode_ok:
         word, code = "PASS", 0
     else:
         word, code = "FAIL", 3
@@ -479,12 +481,12 @@ def render_report(r, layers):
                  f"{'ok' if s['within'] else 'OVER'} | {f.get('kld', float('nan')):.4f} | {f.get('run6_fp8')}")
     L.append("head alone in FP8 (BF16 stream, KLD): " + ", ".join(
         f"{k} {v:.4f}" for k, v in r["kld_head_fp8_only"].items()))
-    mm = r["mmlu"]
+    mm, a4 = r["mmlu"], r["acceptance4"]
     L.append(f"MMLU-Pro proxy (n={mm['n']}): BF16 {mm['bf16']}, quantized {mm['quantized']} "
              f"(lost/gained/p {mm['mcnemar']['quantized']}), FP8-only {mm['fp8_only']} "
-             f"({mm['mcnemar']['fp8_only']}); floor {P.MMLU_FLOOR}")
-    a4 = r["acceptance4"]
-    L.append(f"acceptance 4: {'PASS' if a4['pass'] else 'FAIL; fallback: ' + a4['fallback']}")
+             f"({mm['mcnemar']['fp8_only']})" + (f"; floor {P.MMLU_FLOOR}" if a4["pass"] is not None else ""))
+    L.append("acceptance 4: " + (f"not judged; {a4['fallback']}" if a4["pass"] is None else
+                                 "PASS" if a4["pass"] else f"FAIL; fallback: {a4['fallback']}"))
     for fl in r["flags"]:
         L.append(f"FLAG {fl}")
     sc = r["self_check"]["work_files"]

@@ -91,8 +91,8 @@ make gpu-run GPU_LOCK_WAIT=86400 CMD='F:/ai/ngram-venv/Scripts/python.exe tools/
 - The calibration corpus is Flash-Next's: its ids are Qwen4's as they are (the two vocabularies, merges and special ids are the
   same).
 - The canary questions are laid out as Qwen4's encoder does, and its published chat template is not rendered.
-- It is judged on its rates, the MMLU-Pro proxy and the re-decode alone: the MoE error and the KLD are recorded, and have no
-  baselines. A `FAIL` (exit 3) is a verdict on the numbers: the work files are complete.
+- It is judged on its rates and the re-decode alone: the MoE error, the KLD and the MMLU-Pro proxy are in the report, with no
+  baseline, and the owner decides on them. A `FAIL` (exit 3) is a verdict on the numbers: the work files are complete.
 - The container is packed by `ignis-artifact-pack --family qwen4-35b-a3b --work <out>/work`.
 
 ## Departures from the study

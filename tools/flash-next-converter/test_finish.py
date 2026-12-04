@@ -23,6 +23,16 @@ def mmlu(ref_ok=200, q_ok=200, n=281):
             "f8": [(1, 1)] * ref_ok + [(0, 1)] * (n - ref_ok)}
 
 
+def report(v):
+    """The record `render_report` reads, of a verdict."""
+    return {"verdict": v["verdict"], "status": "dry-run", "flags": ["FLAGGED"], "source": {"repo": "r", "revision": "x"},
+            "converter": {"commit": "c", "dirty": False}, "versions": {"exllamav3": "1.5.3", "transformers": "5.17.0"},
+            "rates": {"mean": {"gu": 2.5, "dn": 2.5, "gu_stored": 2.52, "dn_stored": 2.54}},
+            "acceptance2": v["acceptance2"], "acceptance3": v["acceptance3"], "kld": v["kld"],
+            "kld_head_fp8_only": {"code": 0.001}, "mmlu": v["mmlu"], "acceptance4": v["acceptance4"],
+            "self_check": {"work_files": {"projections_checked": 4, "bit_identical": True}}, "time_s": {"total": 3600}}
+
+
 def full_layers(db=None):
     """48 layers at `db`, or by default at run 6's dB or -17, whichever is lower (inside every bound)."""
     return [layer(L, db if db is not None else min(P.RUN6_DB[L], -17.0)) for L in range(48)]
@@ -100,20 +110,30 @@ def test_the_report_names_the_verdict_and_every_domain():
     ls = [dict(layer(L, -17.0), run6_db=P.RUN6_DB[L], run8_db=None, k_hist={"gu": [1, 0, 1, 0], "dn": [2, 0, 0, 0]},
                time_s=700.0) for L in range(2)]
     v, _ = finish.verdict(ls, summary(0.1), mmlu(), True, 2.5, full=False)
-    r = {"verdict": v["verdict"], "status": "dry-run", "flags": ["FLAGGED"], "source": {"repo": "r", "revision": "x"},
-         "converter": {"commit": "c", "dirty": False}, "versions": {"exllamav3": "1.5.3", "transformers": "5.17.0"},
-         "rates": {"mean": {"gu": 2.5, "dn": 2.5, "gu_stored": 2.52, "dn_stored": 2.54}},
-         "acceptance2": v["acceptance2"], "acceptance3": v["acceptance3"], "kld": v["kld"],
-         "kld_head_fp8_only": {"code": 0.001}, "mmlu": v["mmlu"], "acceptance4": v["acceptance4"],
-         "self_check": {"work_files": {"projections_checked": 4, "bit_identical": True}}, "time_s": {"total": 3600}}
-    text = finish.render_report(r, ls)
+    text = finish.render_report(report(v), ls)
     assert text.startswith("Flash-Next conversion: DRY-RUN") and "FLAG FLAGGED" in text
     assert "  code " in text and "  chat " in text and "time: 1.00 h" in text
 
 
-def test_a_model_without_baselines_is_judged_on_its_rates_and_mmlu_alone():
+def test_a_model_without_baselines_is_judged_on_its_rates_alone():
     ls = [dict(layer(L, -5.0), moe_db=-5.0) for L in range(40)]         # far from Flash-Next's error
     v, code = finish.verdict(ls, summary(9.0), mmlu(), True, 3.0, full=True, study=False)
     assert code == 0 and v["verdict"] == "PASS" and v["acceptance3"]["pass"] is None
     assert all(s["limit"] is None for s in v["kld"]["quantized"].values())
     assert finish.verdict(ls, summary(9.0), mmlu(), True, 2.0, full=True, study=False)[1] == 3
+
+
+def test_the_mmlu_proxy_of_a_model_without_baselines_is_reported_and_never_fails_it():
+    ls = [dict(layer(L, -5.0), moe_db=-5.0, run6_db=None, run8_db=None, k_hist={"gu": [2], "dn": [2]}, time_s=1.0) for L in range(40)]
+    v, code = finish.verdict(ls, summary(9.0), mmlu(ref_ok=180, q_ok=140), True, 3.0, full=True, study=False)
+    assert (v["verdict"], code) == ("PASS", 0)                   # 140/281 = 49.8%, 40 answers lost to the original
+    assert v["mmlu"]["quantized"] == 140 / 281 and v["mmlu"]["mcnemar"]["quantized"]["lost"] == 40
+    assert v["acceptance4"] == {"pass": None, "kld_pass": None, "mmlu_pass": None, "fallback": "the owner decides (ADR 0044)"}
+    text = finish.render_report(report(v), ls)
+    assert "floor" not in text and "acceptance 4: not judged; the owner decides (ADR 0044)" in text
+
+
+def test_flash_next_s_report_names_its_floor():
+    ls = [dict(l, run6_db=P.RUN6_DB[l["layer"]], run8_db=None, k_hist={"gu": [2], "dn": [2]}, time_s=1.0) for l in full_layers()]
+    v, _ = finish.verdict(ls, summary(0.10), mmlu(), True, 2.5, full=True)
+    assert "floor 0.71" in finish.render_report(report(v), ls)

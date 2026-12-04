@@ -8,8 +8,8 @@
 Exit codes: 0 done (PASS or dry run); 75 stopped by the stop file; 4 stopped because a
 drive filled during the run (checkpointed first when the checkpoint drives have room);
 2 refused (GPU lock, GPU busy, disk, a work tree of another configuration); 3 done but an acceptance check
-FAILED (rates over --budget, MoE error, KLD/MMLU, or a work-file re-decode mismatch; the
-report names the 3.0-bit fallback), or for verify a container decode mismatch; 1 error
+FAILED (rates over --budget, a work-file re-decode mismatch, or Flash-Next's MoE error or
+KLD/MMLU; the report names Flash-Next's 3.0-bit fallback), or for verify a container decode mismatch; 1 error
 (traceback in the log). See README.md for the full command and its figures.
 """
 import argparse
