@@ -211,6 +211,9 @@ Why each:
 - **Speculation off for Flash-Next.** Decode on this card is bound by the experts
   copied over PCIe, which MTP does not reduce
   ([speculative decoding](speculative-decoding.md)).
+- **Speculation off for Qwen4-35B-A3B** (from 0.11.3). What its MTP head gains
+  has not been measured yet
+  ([speculative decoding](speculative-decoding.md#mtp-for-qwen4-35b-a3b)).
 - **Pinned hot experts.** Keeping the calibration-hottest 2 GiB of experts in the
   cache gives back 2.149 GB of host RAM for 0.1 to 0.2 percent of one-lane and
   0.2 to 1.1 percent of three-lane decode, with greedy text unchanged. At 4 GiB

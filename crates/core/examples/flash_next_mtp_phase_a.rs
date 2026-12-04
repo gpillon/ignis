@@ -12,7 +12,7 @@
 //!   document at 8,192 and 24,576 tokens). Each is continued by 512 greedy
 //!   tokens through decode rounds (three lanes at a time), then the prompt
 //!   and its continuation are prefilled once more with the residual tap
-//!   armed: `<name>.tokens.u32`, `.stacks.bf16` (`[tokens][10240]`),
+//!   armed: `<name>.tokens.u32`, `.stacks.bf16` (`[tokens][4 x hidden]`),
 //!   `.argmax.u32` and `.margin.f32` (the engine's own pick after every
 //!   position) and `manifest.json`.
 //! - **cost.** Decode rounds of 1-8 rows on a load of eight lanes, timed per
@@ -25,8 +25,9 @@
 //! The load matches the served one where it matters for a round's cost: the
 //! hq-e8-2b KV, captured graphs and a 17.0 GB expert cache (the served plan
 //! at the 4G headroom, the default until 2026-10-09, gives 16.2-17.2 GB). Machine-local:
-//! `F:/ai/models/Qwen3.8-Flash-Next-ignis/` or `IGNIS_FLASH_NEXT_DIR`. Needs
-//! the GPU lock and ~38 GB of free RAM for the pinned expert pool.
+//! `F:/ai/models/Qwen3.8-Flash-Next-ignis/` or `IGNIS_FLASH_NEXT_DIR`, which
+//! may name Qwen4-35B-A3B's directory (GitHub #806). Needs the GPU lock, and
+//! for Flash-Next ~38 GB of free RAM for the pinned expert pool.
 
 use std::fs;
 use std::path::{Path, PathBuf};

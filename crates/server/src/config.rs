@@ -2240,7 +2240,7 @@ fn fit_family(
     }
     if s.spec.backend == Some(SpecChoice::Backend(SpeculativeBackend::Mtp)) {
         match family {
-            ModelFamily::FlashNext if s.spec.draft_tokens == Some(0) => {
+            family if family.runs_flash_next() && s.spec.draft_tokens == Some(0) => {
                 return Err(ConfigError(format!(
                     "`{} 0`: {}'s MTP head drafts 1..={} tokens a round; a window of 0 is the \
                      27B's MTP load with no speculation (`{} 0` names it for the 27B alone)",

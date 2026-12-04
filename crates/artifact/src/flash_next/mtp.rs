@@ -6,15 +6,45 @@
 //! `pair.main` to the opened main container: `model_id`, `weights_id` and
 //! `content_hash` ([`Reader::content_hash`], lowercase hex), each mismatch
 //! refused by name. Then every object of the head is bound with its exact
-//! format and shape -- the 29 tensors of [`mtp_entries`] and the 1024 expert
-//! projections -- all on the device: the head's experts are resident for the
-//! life of the load, outside the trunk's expert cache.
+//! format and shape -- the 29 tensors of [`mtp_entries`] and two projections
+//! for each expert -- all on the device: the head's experts are resident for
+//! the life of the load, outside the trunk's expert cache.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
-use super::{fail, mtp_entries, mtp_expert_name, FlashNextGeometry, Projection, ShapeRule, TrellisK, MTP_MODEL_ID};
+use super::{fail, mtp_entries, mtp_expert_name, FlashNextGeometry, Projection, ShapeRule, TrellisK};
 use crate::binder::{Binder, MaterializationPlan, ObjectHandle};
-use crate::{Reader, Result, StorageLayout};
+use crate::packer::{
+    mtp_identity, qwen4_35b_a3b_mtp_identity, sidecar_path, MTP_ARTIFACT_FILE_NAME, QWEN4_35B_A3B_MTP_ARTIFACT_FILE_NAME,
+};
+use crate::{ArtifactIdentity, Reader, Result, StorageLayout};
+
+/// A model's MTP companion (flash-next-layout.md §13.2): its identity, never
+/// the main container's, so neither binds as the other, and its file beside
+/// the main one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Companion {
+    /// The `model_id` of the main container it belongs to.
+    pub main: &'static str,
+    pub identity: ArtifactIdentity,
+    pub file_name: &'static str,
+}
+
+impl Companion {
+    /// The companion of the main container whose `model_id` is `main`; a model
+    /// with none is refused by name.
+    pub fn of(main: &str) -> Result<Self> {
+        let (main, identity, file_name) = match main {
+            super::MODEL_ID => (super::MODEL_ID, mtp_identity(), MTP_ARTIFACT_FILE_NAME),
+            super::QWEN4_35B_A3B_MODEL_ID => {
+                (super::QWEN4_35B_A3B_MODEL_ID, qwen4_35b_a3b_mtp_identity(), QWEN4_35B_A3B_MTP_ARTIFACT_FILE_NAME)
+            }
+            _ => return Err(fail(format!("{main} has no MTP companion"))),
+        };
+        Ok(Self { main, identity, file_name })
+    }
+}
 
 /// One expert projection of the head: where it is, and its K class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,14 +68,38 @@ pub fn check_pair(sidecar: &serde_json::Value, main: &Reader) -> Result<()> {
     super::check_companion_pair(sidecar, main, "MTP")
 }
 
-/// Bind the companion: its identity, then every head object required with
-/// its exact format, layout and shape, all placed on the device, and any
+/// Where the companion of the main container at `artifact`, opened as `main`,
+/// is kept: beside it, under the model's own name for it.
+pub fn companion_path(artifact: &Path, main: &Reader) -> Result<PathBuf> {
+    Ok(artifact.with_file_name(Companion::of(&main.identity().model_id)?.file_name))
+}
+
+/// The companion beside the main container at `artifact`, opened as `main`:
+/// held to that container before any byte of the head is read
+/// ([`check_pair`]), and bound ([`bind`]).
+pub fn open(artifact: &Path, main: &Reader, geometry: &FlashNextGeometry) -> Result<(Reader, MtpPlan)> {
+    let path = companion_path(artifact, main)?;
+    let sidecar = sidecar_path(&path);
+    let text = std::fs::read(&sidecar).map_err(|e| fail(format!("the MTP head: read {}: {e}", sidecar.display())))?;
+    let sidecar: serde_json::Value =
+        serde_json::from_slice(&text).map_err(|e| fail(format!("the MTP head: {}: {e}", sidecar.display())))?;
+    check_pair(&sidecar, main)?;
+    let reader = Reader::open(&path).map_err(|e| fail(format!("the MTP head: open {}: {e}", path.display())))?;
+    let plan = bind(&reader, &Companion::of(&main.identity().model_id)?, geometry)
+        .map_err(|e| fail(format!("bind the MTP head: {e}")))?;
+    Ok((reader, plan))
+}
+
+/// Bind the companion `own`: its identity, then every head object required
+/// with its exact format, layout and shape, all placed on the device, and any
 /// object the inventory does not name refused (ADR 0002).
-pub fn bind(reader: &Reader, geometry: &FlashNextGeometry) -> Result<MtpPlan> {
-    if reader.identity().model_id != MTP_MODEL_ID {
+pub fn bind(reader: &Reader, own: &Companion, geometry: &FlashNextGeometry) -> Result<MtpPlan> {
+    if reader.identity().model_id != own.identity.model_id {
         return Err(fail(format!(
-            "artifact model_id {} is not an MTP companion ({MTP_MODEL_ID})",
-            reader.identity().model_id
+            "artifact model_id {} is not {}'s MTP companion ({})",
+            reader.identity().model_id,
+            own.main,
+            own.identity.model_id
         )));
     }
     let mut binder = Binder::new(reader);
@@ -77,7 +131,7 @@ pub fn bind(reader: &Reader, geometry: &FlashNextGeometry) -> Result<MtpPlan> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::packer::{pack, sidecar_path, PackOutcome};
+    use crate::packer::{pack, PackOutcome};
 
     /// A fixture companion packed beside its main container: the pin holds
     /// against that container and names the field that differs against any
@@ -106,11 +160,12 @@ mod tests {
         assert!(err.contains("no pair.main"), "{err}");
 
         let g = &main.tree.geometry;
-        let plan = bind(&companion, g).expect("bind the companion");
+        let own = Companion::of(&main_reader.identity().model_id).expect("Flash-Next has a head");
+        let plan = bind(&companion, &own, g).expect("bind the companion");
         assert_eq!(plan.handles.len(), mtp_entries(g).len());
         assert_eq!(plan.experts.len(), g.experts as usize * 2);
         assert_eq!(plan.plan.device_objects.len(), plan.handles.len() + plan.experts.len(), "everything on the device");
-        let err = bind(&main_reader, g).err().expect("the main container is no companion").to_string();
-        assert!(err.contains("not an MTP companion"), "{err}");
+        let err = bind(&main_reader, &own, g).err().expect("the main container is no companion").to_string();
+        assert!(err.contains("not qwen3.8-flash-next's MTP companion"), "{err}");
     }
 }

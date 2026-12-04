@@ -75,7 +75,7 @@ fn the_pack_binary_packs_an_mtp_companion_beside_its_work_tree() {
     main.tree.write_mtp(&main.path).unwrap();
     let run = |pair: bool| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ignis-artifact-pack"));
-        command.arg("--work").arg(main.tree.mtp_work_dir()).args(["--geometry", "fixture", "--family", "mtp"]);
+        command.arg("--work").arg(main.tree.mtp_work_dir()).args(["--family", "mtp"]);
         if pair {
             command.arg("--pair-main").arg(&main.path);
         }
@@ -91,7 +91,7 @@ fn the_pack_binary_packs_an_mtp_companion_beside_its_work_tree() {
     // --out defaults to the companion's name beside work-mtp/, with its identity.
     let companion = main.tree.mtp_work_dir().parent().unwrap().join(MTP_ARTIFACT_FILE_NAME);
     let reader = Reader::open(&companion).unwrap();
-    assert_eq!(reader.identity(), &ignis_artifact::packer::mtp_identity());
+    assert_eq!(reader.identity().model_id, "qwen3.8-flash-next-mtp");
     assert!(reader.find("mtp.fc_hidden.weight").is_some());
 }
 

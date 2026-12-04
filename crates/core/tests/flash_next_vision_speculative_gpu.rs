@@ -186,7 +186,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
-use ignis_artifact::packer::ARTIFACT_FILE_NAME;
+use ignis_artifact::packer::{ARTIFACT_FILE_NAME, MTP_ARTIFACT_FILE_NAME};
 use ignis_artifact::vision::VisionProcessor;
 use ignis_artifact::{ChatMessage, ChatRenderOptions, ContentPart, FrontendSet, MessageContent, Reader, Role};
 use ignis_core::compute::ModelConfig;
@@ -1078,7 +1078,7 @@ fn after_an_image_a_verify_round_keeps_the_plain_round_s_state_and_its_routes_dr
         return;
     }
     for (what, companion) in [
-        ("MTP", ignis_core::flash_next_mtp::companion_path(&dir)),
+        ("MTP", dir.join(MTP_ARTIFACT_FILE_NAME)),
         ("vision", ignis_core::flash_next_vision::companion_path(&dir)),
     ] {
         if !companion.exists() && gpu_profile::skip_or_fail(&format!("no {what} companion at {}", companion.display())) {

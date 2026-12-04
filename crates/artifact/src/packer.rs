@@ -77,7 +77,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::flash_next::{
-    expert_name, mtp_expert_name, FlashNextGeometry, Projection, TrellisK, MTP_MODEL_ID, MTP_PREFIX,
+    expert_name, mtp, mtp_expert_name, FlashNextGeometry, Projection, TrellisK, MTP_MODEL_ID, MTP_PREFIX,
 };
 use crate::writer::{entry_json_bytes, ContainerWriter, WriterState};
 use crate::{
@@ -113,6 +113,9 @@ pub fn qwen4_35b_a3b_identity() -> ArtifactIdentity {
 /// The MTP companion container's file name, beside the main one
 /// (flash-next-layout.md §13.1).
 pub const MTP_ARTIFACT_FILE_NAME: &str = "qwen3_8_flash_next_mtp_3p0-v2.ninfer";
+
+/// Qwen4-35B-A3B's, beside its own main container.
+pub const QWEN4_35B_A3B_MTP_ARTIFACT_FILE_NAME: &str = "qwen4_35b_a3b_mtp_3p0-v2.ninfer";
 
 /// The companion's header reservation: its directory is ~0.2 MB.
 pub const MTP_HEADER_BYTES: u64 = 1 << 20;
@@ -182,14 +185,22 @@ pub fn mtp_identity() -> ArtifactIdentity {
     }
 }
 
+/// Qwen4-35B-A3B's, beside its own main container ([`qwen4_35b_a3b_identity`]).
+pub fn qwen4_35b_a3b_mtp_identity() -> ArtifactIdentity {
+    ArtifactIdentity {
+        model_id: "qwen4-35b-a3b-mtp".into(),
+        weights_id: "mtp-trellis-3p0-fp8rows-849378c".into(),
+    }
+}
+
 /// Which container a work tree packs into.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Family {
     /// The model: frontend, globals, the n-gram unit, the layers.
     Main,
-    /// The MTP head's companion (flash-next-layout.md §13): the one unit `mtp/`,
-    /// pinned to the main container `pair_main`.
-    Mtp { pair_main: PathBuf },
+    /// The MTP head's companion `own` (flash-next-layout.md §13): the one unit
+    /// `mtp/`, pinned to the main container `pair_main`.
+    Mtp { own: mtp::Companion, pair_main: PathBuf },
     /// Flash-Next's vision companion (flash-next-layout.md §14): the one unit
     /// `vision/`, holding the inventory at `tower`, pinned to the main
     /// container `pair_main`.
@@ -249,13 +260,19 @@ impl PackOptions {
         Self { identity: qwen4_35b_a3b_identity(), ..Self::new(work_dir, artifact, geometry) }
     }
 
-    /// The defaults for an MTP companion: `work_dir` → `artifact`, pinned to
-    /// the main container `pair_main`.
-    pub fn mtp(work_dir: PathBuf, artifact: PathBuf, geometry: FlashNextGeometry, pair_main: PathBuf) -> Self {
+    /// The defaults for the MTP companion `own`: `work_dir` → `artifact`,
+    /// pinned to the main container `pair_main`.
+    pub fn mtp(
+        own: mtp::Companion,
+        work_dir: PathBuf,
+        artifact: PathBuf,
+        geometry: FlashNextGeometry,
+        pair_main: PathBuf,
+    ) -> Self {
         Self {
-            identity: mtp_identity(),
+            identity: own.identity.clone(),
             header_bytes: MTP_HEADER_BYTES,
-            family: Family::Mtp { pair_main },
+            family: Family::Mtp { own, pair_main },
             ..Self::new(work_dir, artifact, geometry)
         }
     }
@@ -412,7 +429,7 @@ pub fn pack(options: &PackOptions, progress: &mut dyn FnMut(&str)) -> Result<Pac
     let state_file = state_path(&options.artifact);
     let units = family_units(&options.family, options.layers());
     let pair = match &options.family {
-        Family::Mtp { pair_main } | Family::FlashNextVision { pair_main, .. } => Some(pair_record(pair_main)?),
+        Family::Mtp { pair_main, .. } | Family::FlashNextVision { pair_main, .. } => Some(pair_record(pair_main)?),
         Family::Main | Family::QwenImage21 | Family::Qwen27bTrellis | Family::Qwen27bNvfp4 { .. } => None,
     };
 

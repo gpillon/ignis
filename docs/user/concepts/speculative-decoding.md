@@ -469,11 +469,27 @@ is an image placeholder, the head takes the image's row that the model itself
 took there, and it reads the image's positions as the model does. Greedy output
 with MTP on is the same as with it off, up to near-ties, as for text.
 
+## MTP, for Qwen4-35B-A3B
+
+From 0.11.3, [Qwen4-35B-A3B](models-and-artifacts.md#qwen4-35b-a3b) drafts with
+its own MTP head too: one layer, like Flash-Next's, in a companion container
+beside the artifact, `qwen4_35b_a3b_mtp_3p0-v2.ninfer`. Nothing downloads it yet,
+as nothing downloads the artifact.
+
+It is **off until you turn it on** with `--spec-backend mtp`. How much it helps
+has not been measured yet, so no profile turns it on. A load without speculation
+never opens the companion. A load with it refuses, by name, a companion that is
+missing, is another model's, or was made for another copy of the artifact.
+
+It takes the same settings as Flash-Next's: 1 to 7 draft tokens (2 when you name
+none) and the row budget below. Greedy output with it on is the same as with it
+off, up to near-ties.
+
 ## The row budget
 
 A verify round carries `lanes x (drafts + 1)` **rows**. More rows cost more per
-round, so Flash-Next MTP caps the rows a round may take across all lanes
-(`--spec-draft-rows`; `0`, the default, means 8). Each lane drafts
+round, so MTP on Flash-Next and Qwen4-35B-A3B caps the rows a round may take
+across all lanes (`--spec-draft-rows`; `0`, the default, means 8). Each lane drafts
 
 ```text
 min(draft tokens, rows / lanes - 1)
@@ -521,7 +537,8 @@ turns, four agents generated 1.21 times the tokens and eight 1.05 times
 
 ## Where the knobs are
 
-`--spec-backend` (the 27B's `dflash2` or `mtp`, Flash-Next's `mtp`), `--spec-draft-tokens`, `--spec-draft-rows`,
+`--spec-backend` (the 27B's `dflash2` or `mtp`, Flash-Next's and Qwen4-35B-A3B's
+`mtp`), `--spec-draft-tokens`, `--spec-draft-rows`,
 `--spec-draft-head`, `--spec-draft-rule` and the sampled draft's
 `--spec-drafter-temperature-factor` and `--spec-drafter-top-p` are in
 [context, KV and speculation](../configuration/context-and-speculation.md);
@@ -539,16 +556,16 @@ logged for it.
 - **Speculation off.** Under `--spec-backend off`, for both models or for one
   (`--qwen38-spec-backend off`), and with no backend at all, every draft
   setting is ignored: the window, the head, the draft rule and the drafter's
-  two settings, the shape options and Flash-Next's row budget. A config file
+  two settings, the shape options and the row budget. A config file
   keeps them, and a `PATCH` that turns speculation off leaves them there, so
   turning it back on runs them again.
-- **An MTP head.** Beside `--spec-backend mtp`, on either model, the settings
+- **An MTP head.** Beside `--spec-backend mtp`, on any model, the settings
   only DFlash2 reads are ignored: the shortlist head, the draft rule, the
   drafter's two settings and the shape options. The head's own window counts,
   and a window past its range is still refused.
 - **The other model's drafter.** A setting only the 27B's DFlash2 reads is
-  ignored on a Flash-Next load and on a switch to it, and Flash-Next's row
-  budget is ignored on the 27B.
+  ignored on a Flash-Next or Qwen4-35B-A3B load and on a switch to one, and the
+  row budget is ignored on the 27B.
 
 So a profile's DFlash2 settings beside `off` change nothing, and the effective
 configuration (`config print`, `GET /v1/config`) writes them as they resolved

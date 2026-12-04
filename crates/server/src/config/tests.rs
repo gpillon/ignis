@@ -2938,8 +2938,8 @@ fn every_profiles_effective_document_reads_back_under_every_backend() {
             for family in field::FAMILIES {
                 let started = match config(&flags).for_family(family) {
                     Ok(started) => started,
-                    Err(e) if family == ModelFamily::Qwen4_35bA3b && (backend.contains(&"dflash2") || backend.contains(&"mtp")) => {
-                        assert!(e.0.contains("--spec-backend") && e.0.contains("Qwen4-35B-A3B"), "{flags:?}: {e}");
+                    Err(e) if family == ModelFamily::Qwen4_35bA3b && backend.contains(&"dflash2") => {
+                        assert!(e.0.contains("--spec-backend dflash2") && e.0.contains("Qwen4-35B-A3B drafts with mtp"), "{flags:?}: {e}");
                         continue;
                     }
                     Err(e) if family == ModelFamily::FlashNext && backend.contains(&"dflash2") => {
@@ -5599,6 +5599,32 @@ fn qwen4_35b_a3b_has_settings_of_its_own() {
     let tuned = config(&["--profile", "none", "--qwen38flashnext-spec-decode-lanes", "1", "--qwen38flashnext-model-max-context", "65536"]);
     let untouched = config(&["--profile", "none"]).for_family(qwen4).unwrap();
     assert_eq!(tuned.for_family(qwen4).unwrap().settings(), untouched.settings());
+}
+
+/// GitHub #806: Qwen4-35B-A3B drafts with its own MTP head when one is named,
+/// for it or for every model, at the window and the row budget given for it.
+/// No built-in profile turns it on: the gain is not measured yet, and the
+/// `rtx5090` profile's `spec.qwen435ba3b` is where its result goes.
+#[test]
+fn qwen4_35b_a3b_drafts_with_its_own_head_when_named_and_no_profile_turns_it_on() {
+    let qwen4 = ModelFamily::Qwen4_35bA3b;
+    let head = |tokens| Some(Speculation::new(SpeculativeBackend::Mtp, tokens).unwrap());
+    for name in profile::built_in().keys() {
+        let started = |flags: &[&str]| {
+            let mut all = vec!["--profile", name.as_str()];
+            all.extend_from_slice(flags);
+            config(&all).for_family(qwen4).unwrap_or_else(|e| panic!("{all:?}: {e}"))
+        };
+        assert_eq!(started(&[]).speculation, None, "{name}");
+        assert_eq!(started(&["--spec-backend", "mtp"]).speculation, head(FLASH_NEXT_DEFAULT_DRAFT_TOKENS), "{name}");
+        let own = started(&["--qwen435ba3b-spec-backend", "mtp", "--qwen435ba3b-spec-draft-tokens", "3", "--qwen435ba3b-spec-draft-rows", "6"]);
+        assert_eq!((own.speculation, own.draft_rows), (head(3), Some(6)), "{name}");
+    }
+    assert!(config(&["--profile", "rtx5090"]).for_family(qwen4).unwrap().speculation_off, "off by name, where its result goes");
+    let flash_nexts = config(&["--profile", "rtx5090", "--qwen38flashnext-spec-draft-rows", "6"]);
+    assert_eq!(flash_nexts.for_family(qwen4).unwrap().draft_rows, None, "Flash-Next's rows are its own");
+    let err = config(&["--spec-backend", "mtp", "--spec-draft-tokens", "0"]).for_family(qwen4).expect_err("the head drafts 1..=7").0;
+    assert!(err.contains("--spec-draft-tokens 0") && err.contains("Qwen4-35B-A3B's MTP head drafts 1..=7"), "{err}");
 }
 
 /// Its context is trained to 1,048,576 tokens, so `auto` rotates no request by

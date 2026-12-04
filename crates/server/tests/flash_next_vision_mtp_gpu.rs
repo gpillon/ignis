@@ -75,7 +75,7 @@ use axum::Router;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-use ignis_artifact::packer::ARTIFACT_FILE_NAME;
+use ignis_artifact::packer::{ARTIFACT_FILE_NAME, MTP_ARTIFACT_FILE_NAME};
 use ignis_artifact::vision::VisionProcessor;
 use ignis_artifact::{ChatMessage, ChatRenderOptions, ContentPart, FrontendSet, MessageContent, Reader, Role};
 use ignis_core::types::{DecisionRead, DecodeParams, RequestClass, RequestInput, SchedEvent, SpecCounters};
@@ -483,7 +483,7 @@ async fn mtp_on_equals_mtp_off_on_the_canary_images_and_reports_the_acceptance()
     if !path.exists() && gpu_profile::skip_or_fail(&format!("no Flash-Next artifact at {}", path.display())) {
         return;
     }
-    let mtp_companion = ignis_core::flash_next_mtp::companion_path(&dir);
+    let mtp_companion = dir.join(MTP_ARTIFACT_FILE_NAME);
     if !mtp_companion.exists() && gpu_profile::skip_or_fail(&format!("no MTP companion at {}", mtp_companion.display())) {
         return;
     }

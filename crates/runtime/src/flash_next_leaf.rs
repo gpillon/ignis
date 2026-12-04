@@ -217,14 +217,7 @@ impl FlashNextLeaf {
 
         let start = Instant::now();
         let mtp = match options.pool_backend() {
-            Some(_) => {
-                let dir = path.parent().ok_or("the artifact path has no directory")?;
-                Some(ignis_core::flash_next_mtp::MtpHead::load(
-                    &ignis_core::flash_next_mtp::companion_path(dir),
-                    &reader,
-                    &geometry,
-                )?)
-            }
+            Some(_) => Some(ignis_core::flash_next_mtp::MtpHead::load(path, &reader, &geometry)?),
             None => None,
         };
         log_load_phase("mtp", start.elapsed());

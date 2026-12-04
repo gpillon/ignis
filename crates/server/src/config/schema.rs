@@ -222,7 +222,6 @@ pub fn field(group: &str, name: &str) -> Option<&'static FieldMeta> {
 }
 
 const ALL: Applicability = Applicability::AllFamilies;
-const FLASH_NEXT_ONLY: Applicability = Applicability::Only(&[ModelFamily::FlashNext]);
 const QWEN38_ONLY: Applicability = Applicability::Only(&[ModelFamily::Qwen38_27b]);
 /// The models with routed experts and an n-gram table ([`ModelFamily::WITH_EXPERTS`]).
 const EXPERT_MODELS: Applicability = Applicability::Only(ModelFamily::WITH_EXPERTS);
@@ -714,22 +713,24 @@ config_group! {
     SpecGroup = "spec" {
         /// The speculative backend: `dflash2` (the 27B's drafter, every
         /// profile's but `rtx-12gb`'s), `mtp` (a model's own MTP head: the
-        /// 27B's, `rtx-12gb`'s and opt-in elsewhere, or Flash-Next's, with its
-        /// companion container beside the artifact), or `off`. Unset, no
-        /// speculation.
+        /// 27B's, `rtx-12gb`'s and opt-in elsewhere, or Flash-Next's or
+        /// Qwen4-35B-A3B's, with its companion container beside the artifact),
+        /// or `off`. Unset, no speculation.
         backend: Opt<SpecBackend> = None, Validator::OneOf(&["dflash2", "mtp", "off"]), ALL, [Visible, Patchable, ReloadRequired, Scoped];
         /// The draft window, the most drafts a lane verifies: 1..=15 with
         /// `dflash2`, required where no profile gives the 27B one (every
         /// built-in profile does, and `dflash2` named for both models takes
         /// the 27B's); past 7 the 27B's verify rounds take a base or an
         /// extended round shape. With `mtp` on the 27B 0..=7 (default 7,
-        /// where 0 loads no speculation), on Flash-Next 1..=7 (default 2).
+        /// where 0 loads no speculation), on Flash-Next and Qwen4-35B-A3B
+        /// 1..=7 (default 2).
         /// Ignored with no backend and under `off`.
         draft_tokens: Opt<Tokens> = None, between(0, ignis_core::WIDEST_DRAFT_TOKENS as i64), ALL, [Visible, Patchable, ReloadRequired, Scoped];
-        /// Flash-Next's draft row budget: the rows a verify round takes across
-        /// lanes, 0 (= 8) or 2..=32; past 8, five to eight lanes draft too.
-        draft_rows: Opt<DraftRows> = None, between(0, ignis_core::speculation::FLASH_NEXT_MAX_VERIFY_ROWS as i64), FLASH_NEXT_ONLY,
-            [Visible, Patchable, ReloadRequired];
+        /// Flash-Next's and Qwen4-35B-A3B's draft row budget: the rows a
+        /// verify round takes across lanes, 0 (= 8) or 2..=32; past 8, five to
+        /// eight lanes draft too.
+        draft_rows: Opt<DraftRows> = None, between(0, ignis_core::speculation::FLASH_NEXT_MAX_VERIFY_ROWS as i64), EXPERT_MODELS,
+            [Visible, Patchable, ReloadRequired, Scoped];
         /// The decode lanes: the sequences a model decodes at once. On the
         /// 27B each lane reserves its state (~233 MB with `dflash2` under
         /// hq-e8-2b) and its share of the round buffers, and takes two of the

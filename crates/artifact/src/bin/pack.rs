@@ -37,9 +37,11 @@
 //!
 //! `--family mtp` packs the MTP head's companion container (flash-next-layout.md §13)
 //! from the head converter's work tree (its one unit `mtp/`), pinned to the
-//! main container `--pair-main`; `--out` then defaults to
-//! `<work>/../qwen3_8_flash_next_mtp_3p0-v2.ninfer`, the identity and the
-//! 1 MiB header are the companion's.
+//! main container `--pair-main`, whose model it is the head of: the sizes are
+//! that container's, and `--out` then defaults to the model's own companion,
+//! `<work>/../qwen3_8_flash_next_mtp_3p0-v2.ninfer` or
+//! `<work>/../qwen4_35b_a3b_mtp_3p0-v2.ninfer`; the identity and the 1 MiB
+//! header are the companion's.
 //!
 //! `--family qwen4-35b-a3b` packs Qwen4-35B-A3B's container, the units of
 //! Flash-Next's at its own dimensions and under its own identity; `--out`
@@ -76,16 +78,16 @@
 //! synthetic tree. It packs only a whole tree, and refuses one that is not
 //! the inventory's before it writes anything.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use ignis_artifact::flash_next::FlashNextGeometry;
+use ignis_artifact::flash_next::{mtp, FlashNextGeometry};
 use ignis_artifact::nvfp4_27b;
 use ignis_artifact::packer::{
-    pack, Family, PackOptions, PackOutcome, ARTIFACT_FILE_NAME, MTP_ARTIFACT_FILE_NAME,
-    QWEN4_35B_A3B_ARTIFACT_FILE_NAME, QWEN_IMAGE_ARTIFACT_FILE_NAME, TRELLIS_27B_ARTIFACT_FILE_NAME,
-    VISION_ARTIFACT_FILE_NAME,
+    pack, Family, PackOptions, PackOutcome, ARTIFACT_FILE_NAME, QWEN4_35B_A3B_ARTIFACT_FILE_NAME,
+    QWEN_IMAGE_ARTIFACT_FILE_NAME, TRELLIS_27B_ARTIFACT_FILE_NAME, VISION_ARTIFACT_FILE_NAME,
 };
 use ignis_artifact::flash_next::vision;
+use ignis_artifact::{ArtifactError, Reader};
 
 const USAGE: &str = "usage: ignis-artifact-pack --work <dir> [--out <artifact.ninfer>] [--layers N] \
                      [--experts N] [--header-mib N] [--accept-status STATUS] [--keep-work] \
@@ -138,7 +140,10 @@ fn main() {
     let qwen4 = family.as_deref() == Some("qwen4-35b-a3b");
     let family = match (family.as_deref(), pair_main) {
         (None | Some("main" | "qwen4-35b-a3b"), None) => Family::Main,
-        (Some("mtp"), Some(pair_main)) => Family::Mtp { pair_main },
+        (Some("mtp"), Some(pair_main)) => {
+            let own = of_main(&pair_main, |main| mtp::Companion::of(&main.identity().model_id));
+            Family::Mtp { own, pair_main }
+        }
         (Some("mtp"), None) => usage_error("--family mtp needs --pair-main"),
         (Some("flash-next-vision"), Some(pair_main)) => Family::FlashNextVision {
             pair_main,
@@ -164,11 +169,13 @@ fn main() {
         _ => usage_error("--family takes main, mtp, qwen4-35b-a3b, flash-next-vision, qwen-image, qwen3.8-27b-trellis or qwen3.8-27b-nvfp4"),
     };
     let mut geometry = match (&family, geometry_name.as_deref()) {
+        (Family::Mtp { pair_main, .. }, None) => of_main(pair_main, FlashNextGeometry::of),
+        (Family::Mtp { .. }, Some(_)) => usage_error("--geometry is not for --family mtp: the head's sizes are its main container's"),
         (_, None) if qwen4 => FlashNextGeometry::qwen4_35b_a3b(),
         (_, Some(_)) if qwen4 => usage_error("--geometry is not for --family qwen4-35b-a3b: it packs the published model's"),
-        (Family::Main | Family::Mtp { .. }, None | Some("qwen3.8-flash-next")) => FlashNextGeometry::qwen38_flash_next(),
-        (Family::Main | Family::Mtp { .. }, Some("fixture")) => FlashNextGeometry::fixture(),
-        (Family::Main | Family::Mtp { .. }, Some(_)) => usage_error("--geometry takes qwen3.8-flash-next or fixture"),
+        (Family::Main, None | Some("qwen3.8-flash-next")) => FlashNextGeometry::qwen38_flash_next(),
+        (Family::Main, Some("fixture")) => FlashNextGeometry::fixture(),
+        (Family::Main, Some(_)) => usage_error("--geometry takes qwen3.8-flash-next or fixture"),
         (Family::QwenImage21 | Family::Qwen27bTrellis, Some(_)) => not_flash_next(FLASH_NEXT_FLAGS),
         // unused by the other families
         _ => FlashNextGeometry::qwen38_flash_next(),
@@ -186,7 +193,7 @@ fn main() {
             Some(model_dir) => model_dir.join(match family {
                 Family::Main if qwen4 => QWEN4_35B_A3B_ARTIFACT_FILE_NAME,
                 Family::Main => ARTIFACT_FILE_NAME,
-                Family::Mtp { .. } => MTP_ARTIFACT_FILE_NAME,
+                Family::Mtp { ref own, .. } => own.file_name,
                 Family::FlashNextVision { .. } => VISION_ARTIFACT_FILE_NAME,
                 Family::QwenImage21 => QWEN_IMAGE_ARTIFACT_FILE_NAME,
                 Family::Qwen27bTrellis => TRELLIS_27B_ARTIFACT_FILE_NAME,
@@ -203,7 +210,7 @@ fn main() {
     }
 
     let mut options = match family {
-        Family::Mtp { pair_main } => PackOptions::mtp(work_dir, artifact, geometry, pair_main),
+        Family::Mtp { own, pair_main } => PackOptions::mtp(own, work_dir, artifact, geometry, pair_main),
         Family::FlashNextVision { pair_main, tower } => PackOptions::flash_next_vision(work_dir, artifact, pair_main, tower),
         Family::Main if qwen4 => PackOptions::qwen4_35b_a3b(work_dir, artifact, geometry),
         Family::Main => PackOptions::new(work_dir, artifact, geometry),
@@ -261,6 +268,14 @@ fn positive(value: Option<String>, flag: &str) -> u64 {
     match value.and_then(|v| v.parse::<u64>().ok()) {
         Some(n) if n > 0 => n,
         _ => usage_error(&format!("{flag} takes a positive integer")),
+    }
+}
+
+/// What `read` finds in the container `--pair-main` names.
+fn of_main<T>(pair_main: &Path, read: impl Fn(&Reader) -> Result<T, ArtifactError>) -> T {
+    match Reader::open(pair_main).and_then(|main| read(&main)) {
+        Ok(found) => found,
+        Err(e) => usage_error(&format!("--pair-main {}: {e}", pair_main.display())),
     }
 }
 

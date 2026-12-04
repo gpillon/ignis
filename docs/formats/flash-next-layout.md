@@ -821,4 +821,10 @@ container's `frontend/config.json`. What differs from Flash-Next's:
 - **`converter.json` (§9):** a `model` field names the model; the fields that compare with Flash-Next's study (`run6_db`,
   `run8_db`, `run6`, `run6_fp8`, `limit`, `acceptance3.pass`) are null, because it has no such baselines.
 - The G1 fixture (§11) is `g1_qwen4_35b_a3b.json`.
-- The packer's `--family qwen4-35b-a3b` packs it, and the companions of §13 and §14 are Flash-Next's alone.
+- The packer's `--family qwen4-35b-a3b` packs it. The vision companion of §14 is Flash-Next's alone.
+- **The MTP companion (§13, GitHub #806)** is made the same way, from this checkpoint's own 31 `mtp.*` tensors
+  (1.72 GB BF16): `convert_head.py run --model qwen4-35b-a3b`, then `--family mtp`, which takes the identity and
+  the sizes from the `--pair-main` container. What differs from Flash-Next's: `model_id` `qwen4-35b-a3b-mtp`,
+  `weights_id` `mtp-trellis-3p0-fp8rows-849378c`, file `qwen4_35b_a3b_mtp_3p0-v2.ninfer`, 541 objects (29 tensors
+  and the projections of 256 experts), seeds at layer index 40. The load opens only the companion of the main
+  container's model, and refuses another model's by name.

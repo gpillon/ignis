@@ -112,12 +112,13 @@ pass. See [speculative decoding](../concepts/speculative-decoding.md).
 **Draft tokens.** The most tokens a lane drafts per round
 (`--spec-draft-tokens`), the draft window: 1 to 15 for DFlash2
 (past 7 the load holds a *base shape* and an *extended shape*), 1
-to 7 for Flash-Next's MTP head, and 0 to 7 for the 27B's MTP head, where 0
+to 7 for Flash-Next's and Qwen4-35B-A3B's MTP heads, and 0 to 7 for the 27B's MTP head, where 0
 loads no speculation. See
 [speculative decoding](../concepts/speculative-decoding.md).
 
 **Drafter.** Whatever proposes the drafts, one per load: DFlash2 or its own MTP
-head for the 27B (DFlash2 by default, MTP opt-in), the MTP head for Flash-Next.
+head for the 27B (DFlash2 by default, MTP opt-in), the MTP head for Flash-Next
+and Qwen4-35B-A3B.
 See [the 27B's two drafters](../concepts/speculative-decoding.md#the-27bs-two-drafters).
 
 **Expert cache.** On Flash-Next, the pools of VRAM, one per K class, that hold
@@ -147,7 +148,7 @@ served id, published under its own license. The abliterated variant and Swift
 [fine-tunes](../guides/fine-tunes.md).
 
 **Fixed draft.** The way the releases before 0.11.0 drafted for a request that
-samples, and Flash-Next's MTP head always does: the drafter proposes its single
+samples, and Flash-Next's and Qwen4-35B-A3B's MTP heads always do: the drafter proposes its single
 best draft and the round takes it with the model's probability of it. On the 27B
 `--spec-draft-rule fixed` selects it. See
 [speculative decoding](../concepts/speculative-decoding.md#acceptance-under-sampling).

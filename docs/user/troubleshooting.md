@@ -452,6 +452,12 @@ Flash-Next's MTP head needs its companion container
 qwen3.8-flash-next` fetches both
 ([Flash-Next speculation](configuration/flash-next-mtp.md)).
 
+Qwen4-35B-A3B (from 0.11.3) needs its own, `qwen4_35b_a3b_mtp_3p0-v2.ninfer`, which
+nothing downloads yet. A refusal that names `pair.main` or a `model_id` means the
+companion beside the artifact is another model's, or was made for another copy of
+the artifact: use the one converted with yours
+([speculative decoding](concepts/speculative-decoding.md#mtp-for-qwen4-35b-a3b)).
+
 
 ### `` `--spec-shape-stay-accepted …`: an extended round of `--spec-draft-tokens …` takes at most … drafts ``
 

@@ -237,6 +237,9 @@ pub const NONE_PROFILE: &str = "none";
 /// and the wider scratch costs the expert cache 1.03 GiB against 1,024
 /// (1,100,985,088 bytes, planned on the card on 2026-11-06), so from the ~16.6
 /// GiB measured at 1,024 it keeps ~15.6, above the 15 GiB asked for.
+/// Qwen4-35B-A3B's speculation is off until it is measured on the card; its
+/// `spec` entry is the one place that turns it on and gives it a draft count
+/// (GitHub #806).
 ///
 /// `rtxpro6000` is the RTX PRO 6000 Blackwell series (Workstation, Max-Q,
 /// Server Edition: 96 GB each, sm_120, the 5090's architecture). Derived
@@ -393,7 +396,8 @@ const BUILT_IN: &str = r#"{
         "vision": { "residency": "host", "qwen38": { "enabled": true } },
         "spec": {
             "qwen38": { "backend": "dflash2", "draft_tokens": 15, "shape_policy": "mixed" },
-            "qwen38flashnext": { "decode_lanes": 3 }
+            "qwen38flashnext": { "decode_lanes": 3 },
+            "qwen435ba3b": { "backend": "off" }
         }
     },
     "rtxpro6000": {

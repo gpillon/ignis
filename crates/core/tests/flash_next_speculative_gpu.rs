@@ -47,16 +47,18 @@
 //! and a floor of the head's acceptance (`support/logit_drift.rs`).
 //!
 //! Machine-local: `F:/ai/models/Qwen3.8-Flash-Next-ignis/` (or
-//! `IGNIS_FLASH_NEXT_DIR`). Explicit GPU profile (ADR 0006): outside
-//! `IGNIS_GPU_PROFILE=1` a missing artifact or GPU is a skip, under it a
-//! failure. Needs ~38 GB of free RAM for the pinned expert pool.
+//! `IGNIS_FLASH_NEXT_DIR`, which may also name Qwen4-35B-A3B's directory: the
+//! same program, held to the same rules, GitHub #806). Explicit GPU profile
+//! (ADR 0006): outside `IGNIS_GPU_PROFILE=1` a missing artifact or GPU is a
+//! skip, under it a failure. Flash-Next needs ~38 GB of free RAM for the
+//! pinned expert pool.
 
 #![cfg(feature = "cuda")]
 
 use std::path::PathBuf;
 
-use ignis_artifact::packer::ARTIFACT_FILE_NAME;
-use ignis_core::flash_next::{EngineOptions, FlashNextEngine, LaneRound, RoundLogits};
+use ignis_artifact::{flash_next, Reader};
+use ignis_core::flash_next::{artifact_in, EngineOptions, FlashNextEngine, LaneRound, RoundLogits};
 use ignis_core::gpu_profile;
 use ignis_core::kv_format::KvFormat;
 use ignis_core::speculation::{FlashNextSpeculation, SpeculativeBackend, FLASH_NEXT_DEFAULT_VERIFY_ROWS};
@@ -80,6 +82,25 @@ fn model_dir() -> PathBuf {
     std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from)
 }
 
+/// The main container in [`model_dir`], of either model Flash-Next's program
+/// runs, with its MTP companion beside it when `mtp`; None with a skip.
+fn artifact(mtp: bool) -> Option<PathBuf> {
+    let path = artifact_in(&model_dir());
+    if !path.exists() {
+        gpu_profile::skip_or_fail(&format!("no artifact at {}", path.display()));
+        return None;
+    }
+    if mtp {
+        let main = Reader::open(&path).expect("open the artifact");
+        let companion = flash_next::mtp::companion_path(&path, &main).expect("a model with an MTP head");
+        if !companion.exists() {
+            gpu_profile::skip_or_fail(&format!("no MTP companion at {}", companion.display()));
+            return None;
+        }
+    }
+    Some(path)
+}
+
 fn engine(kv_format: KvFormat) -> Option<FlashNextEngine> {
     engine_with(kv_format, SpeculativeBackend::VerifyOnly)
 }
@@ -89,19 +110,11 @@ fn engine_with(kv_format: KvFormat, backend: SpeculativeBackend) -> Option<Flash
 }
 
 fn engine_with_context(kv_format: KvFormat, backend: SpeculativeBackend, max_context_tokens: u32) -> Option<FlashNextEngine> {
-    let dir = model_dir();
-    if !dir.join(ARTIFACT_FILE_NAME).exists() {
-        gpu_profile::skip_or_fail(&format!("no Flash-Next artifact in {}", dir.display()));
-        return None;
-    }
-    if backend == SpeculativeBackend::Mtp && !ignis_core::flash_next_mtp::companion_path(&dir).exists() {
-        gpu_profile::skip_or_fail(&format!("no MTP companion in {}", dir.display()));
-        return None;
-    }
+    let path = artifact(backend == SpeculativeBackend::Mtp)?;
     let speculation = FlashNextSpeculation::new(backend, DRAFT_TOKENS, 0).expect("valid");
     let options =
         EngineOptions { max_context_tokens, kv_format, speculation: Some(speculation), ..EngineOptions::default() };
-    match FlashNextEngine::load(&dir, options) {
+    match FlashNextEngine::load_artifact(&path, options) {
         Ok(engine) => Some(engine),
         Err(e) => {
             gpu_profile::skip_or_fail(&format!("load the Flash-Next engine: {e}"));
@@ -138,9 +151,11 @@ fn test2048_window(window: usize, len: usize) -> Option<Vec<u32>> {
 
 /// The converter's G1 prompts (real text), or None with a skip.
 fn g1_prompts() -> Option<Vec<Vec<u32>>> {
-    let refs = model_dir().join("references").join("g1_flash_next.json");
-    let Ok(text) = std::fs::read_to_string(&refs) else {
-        gpu_profile::skip_or_fail(&format!("no G1 references at {}", refs.display()));
+    let refs = model_dir().join("references");
+    let Some(text) =
+        ["g1_flash_next.json", "g1_qwen4_35b_a3b.json"].iter().find_map(|name| std::fs::read_to_string(refs.join(name)).ok())
+    else {
+        gpu_profile::skip_or_fail(&format!("no G1 references in {}", refs.display()));
         return None;
     };
     let g1: serde_json::Value = serde_json::from_str(&text).expect("the G1 references parse");
@@ -499,11 +514,7 @@ fn the_heads_drafts_never_read_a_rejected_column() {
 /// A load of eight decode lanes with the MTP head at a verify budget of
 /// `rows`, or None with a skip.
 fn budget_engine(kv_format: KvFormat, rows: u32) -> Option<FlashNextEngine> {
-    let dir = model_dir();
-    if !dir.join(ARTIFACT_FILE_NAME).exists() || !ignis_core::flash_next_mtp::companion_path(&dir).exists() {
-        gpu_profile::skip_or_fail(&format!("no Flash-Next artifact or MTP companion in {}", dir.display()));
-        return None;
-    }
+    let path = artifact(true)?;
     let speculation = FlashNextSpeculation::new(SpeculativeBackend::Mtp, DRAFT_TOKENS, rows).expect("valid");
     let options = EngineOptions {
         max_context_tokens: 8192,
@@ -512,7 +523,7 @@ fn budget_engine(kv_format: KvFormat, rows: u32) -> Option<FlashNextEngine> {
         speculation: Some(speculation),
         ..EngineOptions::default()
     };
-    match FlashNextEngine::load(&dir, options) {
+    match FlashNextEngine::load_artifact(&path, options) {
         Ok(engine) => Some(engine),
         Err(e) => {
             gpu_profile::skip_or_fail(&format!("load the Flash-Next engine at {rows} rows: {e}"));

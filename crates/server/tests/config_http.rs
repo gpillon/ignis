@@ -658,9 +658,9 @@ async fn the_fields_rule_families_and_nullable_follow_the_declaration() {
         assert_eq!(field["scoped"], meta.scoped);
         assert_eq!((field["patchable"].clone(), field["reload_required"].clone()), (json!(meta.patchable), json!(meta.reload_required)));
     }
-    let only: Vec<_> = all_fields().filter(|meta| meta.visible && meta.homes() == [ModelFamily::FlashNext]).collect();
-    assert!(!only.is_empty(), "some visible field is Flash-Next's alone");
-    assert_eq!(declaration(&fields, &only[0].file_key())["families"], json!(["qwen38flashnext"]));
+    let only: Vec<_> = all_fields().filter(|meta| meta.visible && meta.homes() == ModelFamily::WITH_EXPERTS).collect();
+    assert!(!only.is_empty(), "some visible field is the models with experts' alone");
+    assert_eq!(declaration(&fields, &only[0].file_key())["families"], json!(["qwen38flashnext", "qwen435ba3b"]));
     assert_eq!(declaration(&fields, "server.request_timeout")["families"], Value::Null, "every family takes it");
     assert_eq!(declaration(&fields, "model.decode_share")["nullable"], true, "Opt<..> may be unset");
     assert_eq!(declaration(&fields, "model.prefill_chunk")["nullable"], false);
@@ -1203,8 +1203,8 @@ async fn the_origins_say_where_each_value_comes_from() {
     assert_eq!(origins_of(&origins, "switch.drain_timeout")[0], row(&shared, "env", false, some("IGNIS_SWITCH_DRAIN_TIMEOUT")));
     assert_eq!(
         origins_of(&origins, "spec.draft_rows"),
-        [row(&shared, "default", false, None), row(&flash, "default", false, None)],
-        "a field only Flash-Next takes has no 27B row"
+        [row(&shared, "default", false, None), row(&flash, "default", false, None), row(&qwen4, "default", false, None)],
+        "a field only the models with experts take has no 27B row"
     );
     // GitHub #336: the decode lanes are both models', and the profile's 3 is
     // Flash-Next's own; the 27B's is its default.

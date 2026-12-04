@@ -292,20 +292,22 @@ impl From<&crate::config::Config> for EngineShape {
 /// A Flash-Next load's speculation (spec flash-next/07): its MTP head only
 /// when `--spec-backend mtp` names it -- off by default, the owner's call after the
 /// head measured PCIe-bound on the 5090 (finding 2026-10-07) -- at the
-/// operator's draft tokens, cut by the row budget. A named head needs its
-/// companion (`companion_present`). The served-model check refused any other
-/// backend before this.
+/// operator's draft tokens, cut by the row budget. A named head needs the
+/// model's own `companion`, which a load without one never opens (GitHub
+/// #806). The served-model check refused any other backend before this.
 pub fn flash_next_speculation(
     shape: &EngineShape,
-    companion_present: bool,
+    companion: &std::path::Path,
 ) -> Result<Option<ignis_core::speculation::FlashNextSpeculation>, String> {
     use ignis_core::speculation::FlashNextSpeculation;
     let Some(speculation) = shape.speculation.filter(|_| !shape.speculation_off) else {
         return Ok(None);
     };
-    if !companion_present {
-        return Err("--spec-backend mtp: the MTP head's companion container is not beside the artifact (spec flash-next/07)"
-            .to_string());
+    if !companion.exists() {
+        return Err(format!(
+            "--spec-backend mtp: the MTP head's companion container {} is not beside the artifact (spec flash-next/07)",
+            companion.display()
+        ));
     }
     FlashNextSpeculation::new(ignis_core::SpeculativeBackend::Mtp, speculation.draft_tokens(), shape.draft_rows)
         .map(Some)
@@ -1779,21 +1781,11 @@ pub(crate) fn flash_next_load(
         .map_err(|e| format!("bind the {} artifact: {e:?}", family.name()))?;
     // Spec flash-next/07: the MTP head, its companion pinned to this container and bound for the
     // plan (its weights are a line of their own, taken from the expert cache).
-    let companion = artifact_path.parent().map(ignis_core::flash_next_mtp::companion_path);
-    let speculation = flash_next_speculation(&shape, companion.as_ref().is_some_and(|path| path.exists()))?;
-    let mtp_plan = match (speculation, &companion) {
-        (Some(_), Some(path)) => {
-            let sidecar = ignis_artifact::packer::sidecar_path(path);
-            let text = std::fs::read(&sidecar).map_err(|e| format!("the MTP head: read {}: {e}", sidecar.display()))?;
-            let sidecar: serde_json::Value =
-                serde_json::from_slice(&text).map_err(|e| format!("the MTP head: {}: {e}", sidecar.display()))?;
-            flash_next::mtp::check_pair(&sidecar, &reader).map_err(|e| e.to_string())?;
-            let companion_reader =
-                Reader::open(path).map_err(|e| format!("the MTP head: open {}: {e}", path.display()))?;
-            Some(flash_next::mtp::bind(&companion_reader, &geometry).map_err(|e| format!("bind the MTP head: {e}"))?)
-        }
-        (Some(_), None) => return Err("the MTP head: the artifact path has no directory".into()),
-        (None, _) => None,
+    let companion = flash_next::mtp::companion_path(artifact_path, &reader).map_err(|e| e.to_string())?;
+    let speculation = flash_next_speculation(&shape, &companion)?;
+    let mtp_plan = match speculation {
+        Some(_) => Some(flash_next::mtp::open(artifact_path, &reader, &geometry).map_err(|e| e.to_string())?.1),
+        None => None,
     };
     // GitHub #557 (ADR 0087): with vision, the companion's tower, held to
     // this container and bound for the plan where its residency keeps it --
@@ -2463,18 +2455,19 @@ mod tests {
     #[test]
     fn flash_next_speculation_is_off_unless_named() {
         let shape = EngineShape { draft_rows: 6, ..EngineShape::default() };
-        assert_eq!(flash_next_speculation(&shape, true).unwrap(), None, "off by default, companion or not");
-        assert_eq!(flash_next_speculation(&shape, false).unwrap(), None);
+        let (present, absent) = (std::path::Path::new(env!("CARGO_MANIFEST_DIR")), std::path::Path::new("no-head-v2.ninfer"));
+        assert_eq!(flash_next_speculation(&shape, present).unwrap(), None, "off by default, companion or not");
+        assert_eq!(flash_next_speculation(&shape, absent).unwrap(), None);
         let named = EngineShape {
             speculation: Some(ignis_core::Speculation::new(ignis_core::SpeculativeBackend::Mtp, 3).unwrap()),
             ..shape
         };
-        let on = flash_next_speculation(&named, true).unwrap().expect("--spec-backend mtp turns it on");
+        let on = flash_next_speculation(&named, present).unwrap().expect("--spec-backend mtp turns it on");
         assert_eq!((on.draft_tokens(), on.row_budget()), (3, 6));
-        let missing = flash_next_speculation(&named, false).unwrap_err();
-        assert!(missing.contains("companion"), "{missing}");
+        let missing = flash_next_speculation(&named, absent).unwrap_err();
+        assert!(missing.contains("companion") && missing.contains("no-head-v2.ninfer"), "{missing}");
         let off = EngineShape { speculation_off: true, ..named };
-        assert_eq!(flash_next_speculation(&off, true).unwrap(), None);
+        assert_eq!(flash_next_speculation(&off, present).unwrap(), None);
     }
 
     #[test]

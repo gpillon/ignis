@@ -10,13 +10,16 @@
 // - every row no run names is the plain call's, bit for bit;
 // - without the runs every placeholder row is another X (the placeholder id's row), so the first
 //   check can fail.
-// Synthetic BF16 weights at Flash-Next's widths; the projections' numerics are fn_linear's own
-// test's, the columns' copy into every stream fn_embed_columns' (test_flash_next_embed_head.cu).
+// Synthetic BF16 weights at the model's widths (flash_next_test_geometry.h); the projections' numerics
+// are fn_linear's own test's, the columns' copy into every stream fn_embed_columns'
+// (test_flash_next_embed_head.cu).
 //
 // GPU test (ADR 0006): no SKIP_RETURN_CODE, a missing device fails.
 
 #include "flash_next/embed_head.h"
 #include "flash_next/mtp.h"
+
+#include "flash_next_test_geometry.h"
 
 #include <cuda_runtime.h>
 
@@ -68,7 +71,7 @@ T *upload(const std::vector<T> &host) {
   return dev;
 }
 
-constexpr int32_t kVocab = 1000, kHidden = 2560, kStreams = 4;
+constexpr int32_t kVocab = 1000, kHidden = test_geometry::kHidden, kStreams = 4;
 constexpr int32_t kPlaceholder = 999;
 constexpr std::size_t kRowElems = static_cast<std::size_t>(kStreams) * kHidden;
 

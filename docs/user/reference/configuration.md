@@ -1183,7 +1183,7 @@ The models a request may switch to by naming them, each with the artifact it loa
 | Per model | `--qwen38-spec-backend`, `--qwen38flashnext-spec-backend`, `--qwen435ba3b-spec-backend` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The speculative backend: `dflash2` (the 27B's drafter, every profile's but `rtx-12gb`'s), `mtp` (a model's own MTP head: the 27B's, `rtx-12gb`'s and opt-in elsewhere, or Flash-Next's, with its companion container beside the artifact), or `off`. Unset, no speculation.
+The speculative backend: `dflash2` (the 27B's drafter, every profile's but `rtx-12gb`'s), `mtp` (a model's own MTP head: the 27B's, `rtx-12gb`'s and opt-in elsewhere, or Flash-Next's or Qwen4-35B-A3B's, with its companion container beside the artifact), or `off`. Unset, no speculation.
 
 ### `spec.draft_tokens`
 
@@ -1198,7 +1198,7 @@ The speculative backend: `dflash2` (the 27B's drafter, every profile's but `rtx-
 | Per model | `--qwen38-spec-draft-tokens`, `--qwen38flashnext-spec-draft-tokens`, `--qwen435ba3b-spec-draft-tokens` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The draft window, the most drafts a lane verifies: 1..=15 with `dflash2`, required where no profile gives the 27B one (every built-in profile does, and `dflash2` named for both models takes the 27B's); past 7 the 27B's verify rounds take a base or an extended round shape. With `mtp` on the 27B 0..=7 (default 7, where 0 loads no speculation), on Flash-Next 1..=7 (default 2). Ignored with no backend and under `off`.
+The draft window, the most drafts a lane verifies: 1..=15 with `dflash2`, required where no profile gives the 27B one (every built-in profile does, and `dflash2` named for both models takes the 27B's); past 7 the 27B's verify rounds take a base or an extended round shape. With `mtp` on the 27B 0..=7 (default 7, where 0 loads no speculation), on Flash-Next and Qwen4-35B-A3B 1..=7 (default 2). Ignored with no backend and under `off`.
 
 ### `spec.draft_rows`
 
@@ -1209,10 +1209,11 @@ The draft window, the most drafts a lane verifies: 1..=15 with `dflash2`, requir
 | Kind | `rows` |
 | Default | `unset` |
 | Rule | 0..=32 |
-| Models | Qwen3.8-Flash-Next |
+| Models | Qwen3.8-Flash-Next, Qwen4-35B-A3B |
+| Per model | `--qwen38flashnext-spec-draft-rows`, `--qwen435ba3b-spec-draft-rows` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-Flash-Next's draft row budget: the rows a verify round takes across lanes, 0 (= 8) or 2..=32; past 8, five to eight lanes draft too.
+Flash-Next's and Qwen4-35B-A3B's draft row budget: the rows a verify round takes across lanes, 0 (= 8) or 2..=32; past 8, five to eight lanes draft too.
 
 ### `spec.decode_lanes`
 

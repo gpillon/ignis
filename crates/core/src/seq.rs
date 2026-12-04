@@ -1921,6 +1921,13 @@ mod tests {
         assert_eq!(spec(&flash, None), (0, 12));
         assert_eq!(spec(&flash, Some(Mtp)), (0, 13));
         assert_eq!(spec(&flash, Some(VerifyOnly)), (2, 12));
+        // GitHub #806: Qwen4-35B-A3B's pool holds its own 10 attention layers
+        // by the same rule, and its head's beside them.
+        let qwen4 = ModelConfig::flash_next_from(
+            crate::compute::ModelFamily::Qwen4_35bA3b,
+            &ignis_artifact::flash_next::FlashNextGeometry::qwen4_35b_a3b(),
+        );
+        assert_eq!((spec(&qwen4, None), spec(&qwen4, Some(Mtp))), ((0, 10), (0, 11)));
         // The geometry a load's KV pool is planned against is the one the pool
         // holds: the 27B's 16 layers of 4 KV heads of 256 under every drafter
         // but the MTP head, and its 17 under the head.

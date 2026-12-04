@@ -19,8 +19,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{
-    expert_name, global_entries, layer_entries, mtp_entries, mtp_expert_name, record_bytes, Entry,
-    FlashNextGeometry, Projection, ShapeRule, TrellisK, FRONTEND_FILES,
+    expert_name, global_entries, layer_entries, mtp, mtp_entries, mtp_expert_name, record_bytes, Entry,
+    FlashNextGeometry, Projection, ShapeRule, TrellisK, FRONTEND_FILES, MODEL_ID,
 };
 use crate::packer::{pack, PackOptions, PackOutcome};
 use crate::{fail, tensor_encoded_size, NumericFormat, Result, StorageLayout};
@@ -141,8 +141,9 @@ impl WorkTree {
 
     /// The packer options for the MTP companion, paired with `main`.
     pub fn mtp_pack_options(&self, main: PathBuf) -> PackOptions {
+        let own = mtp::Companion::of(MODEL_ID).expect("Flash-Next has a head");
         let mut options =
-            PackOptions::mtp(self.mtp_work_dir(), self.mtp_artifact_path(), self.geometry.clone(), main);
+            PackOptions::mtp(own, self.mtp_work_dir(), self.mtp_artifact_path(), self.geometry.clone(), main);
         options.delete_batch_bytes = 1;
         options
     }

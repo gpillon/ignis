@@ -1077,6 +1077,48 @@ mod tests {
         assert_eq!(mtp_expert_name(511, Projection::Down), "mtp.layers.0.mlp.experts.511.down_proj");
     }
 
+    /// GitHub #806: Qwen4-35B-A3B's head is the same 29 tensors at its own
+    /// sizes, as its checkpoint's safetensors headers give them.
+    #[test]
+    fn the_mtp_inventory_of_qwen4_is_its_checkpoints_head() {
+        let entries = mtp_entries(&FlashNextGeometry::qwen4_35b_a3b());
+        let shapes: [(&str, &[u64]); 29] = [
+            ("mtp.fc_embedding.weight", &[2048, 2048]),
+            ("mtp.fc_hidden.weight", &[2048, 2048]),
+            ("mtp.hyper_connection_mixer.hc_norm.weight", &[8192]),
+            ("mtp.hyper_connection_mixer.input_mix_weight_down.weight", &[256, 8192]),
+            ("mtp.hyper_connection_mixer.input_mix_weight_up.weight", &[8192, 256]),
+            ("mtp.layers.0.attn_hyper_connection.block_inject_weight.weight", &[4, 8192]),
+            ("mtp.layers.0.attn_hyper_connection.hc_norm.weight", &[8192]),
+            ("mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight", &[256, 8192]),
+            ("mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight", &[8192, 256]),
+            ("mtp.layers.0.mlp.gate.weight", &[256, 2048]),
+            ("mtp.layers.0.mlp.shared_expert.down_proj.weight", &[2048, 512]),
+            ("mtp.layers.0.mlp.shared_expert.gate_proj.weight", &[512, 2048]),
+            ("mtp.layers.0.mlp.shared_expert.up_proj.weight", &[512, 2048]),
+            ("mtp.layers.0.mlp.shared_expert_gate.weight", &[1, 2048]),
+            ("mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight", &[4, 8192]),
+            ("mtp.layers.0.mlp_hyper_connection.hc_norm.weight", &[8192]),
+            ("mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight", &[256, 8192]),
+            ("mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight", &[8192, 256]),
+            ("mtp.layers.0.self_attn.indexer.index_qk_proj.weight", &[640, 2048]),
+            ("mtp.layers.0.self_attn.indexer.k_layernorm.weight", &[128]),
+            ("mtp.layers.0.self_attn.indexer.q_layernorm.weight", &[128]),
+            ("mtp.layers.0.self_attn.k_norm.weight", &[256]),
+            ("mtp.layers.0.self_attn.k_proj.weight", &[512, 2048]),
+            ("mtp.layers.0.self_attn.o_proj.weight", &[2048, 4096]),
+            ("mtp.layers.0.self_attn.q_norm.weight", &[256]),
+            ("mtp.layers.0.self_attn.q_proj.weight", &[8192, 2048]),
+            ("mtp.layers.0.self_attn.v_proj.weight", &[512, 2048]),
+            ("mtp.pre_fc_norm_embedding.weight", &[2048]),
+            ("mtp.pre_fc_norm_hidden.weight", &[8192]),
+        ];
+        let mut ours: Vec<_> = entries.iter().map(|e| (e.name.as_str(), &e.shape)).collect();
+        ours.sort_by_key(|(name, _)| *name);
+        let exact = shapes.map(|(name, shape)| (name, ShapeRule::Exact(shape.to_vec())));
+        assert_eq!(ours, exact.iter().map(|(name, shape)| (*name, shape)).collect::<Vec<_>>());
+    }
+
     #[test]
     fn a_27b_artifact_is_not_bound_as_flash_next() {
         let objects = crate::fixture::all_layout_objects();

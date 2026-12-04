@@ -6,11 +6,12 @@
 
 use std::path::{Path, PathBuf};
 
-use ignis_artifact::flash_next::{self, fixture, FlashNextGeometry, QWEN4_35B_A3B_MODEL_ID};
+use ignis_artifact::flash_next::{self, fixture, mtp, FlashNextGeometry, QWEN4_35B_A3B_MODEL_ID};
 use ignis_artifact::frontend::Tokenizer;
-use ignis_artifact::packer::{pack, PackOptions, PackOutcome};
+use ignis_artifact::packer::{pack, sidecar_path, PackOptions, PackOutcome};
 use ignis_artifact::Reader;
 use ignis_core::compute::ModelFamily;
+use sha2::{Digest, Sha256};
 
 /// A scratch directory removed on drop.
 struct Scratch(PathBuf);
@@ -92,4 +93,86 @@ fn the_container_carries_the_published_tokenizer_and_chat_template() {
         [7734, 264, 12654, 709, 310, 10562, 1330, 10300, 10278, 11140, 13]
     );
     assert_eq!(tokenizer.encode("<|im_start|>assistant\n<think>").unwrap(), [248_045, 74_455, 198, 248_068]);
+}
+
+/// Copies the committed head's tree into `to`, with the main container at
+/// `main` recorded as the one it belongs to, as the head's conversion records
+/// the one it was calibrated on.
+fn head_work(main: &Path, to: &Path) {
+    let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen4_35b_a3b_work_mtp");
+    std::fs::create_dir_all(to.join("mtp")).unwrap();
+    for file in std::fs::read_dir(from.join("mtp")).unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(file.path(), to.join("mtp").join(file.file_name())).unwrap();
+    }
+    let mut converter: serde_json::Value = serde_json::from_slice(&std::fs::read(from.join("converter.json")).unwrap()).unwrap();
+    let digest: String = Sha256::digest(std::fs::read(main).unwrap()).iter().map(|b| format!("{b:02x}")).collect();
+    converter["pair"] = serde_json::json!({"main": {"file": main.file_name().unwrap().to_str(), "file_sha256": digest}});
+    std::fs::write(to.join("converter.json"), converter.to_string()).unwrap();
+}
+
+/// GitHub #806: the head the converter writes packs beside its model through
+/// the packer's own command, named and shaped by the main container it is
+/// paired with; it binds at the model's dimensions, and neither model's head
+/// is taken for the other's.
+#[test]
+fn the_reduced_head_packs_beside_its_model_and_is_its_own() {
+    let (scratch, main) = packed("head");
+    let main_path = scratch.0.join("reduced-v2.ninfer");
+    let work = scratch.0.join("work-mtp");
+    head_work(&main_path, &work);
+    let done = std::process::Command::new(env!("CARGO_BIN_EXE_ignis-artifact-pack"))
+        .arg("--work")
+        .arg(&work)
+        .args(["--family", "mtp", "--accept-status", "fixture", "--pair-main"])
+        .arg(&main_path)
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
+
+    let own = mtp::Companion::of(&main.identity().model_id).unwrap();
+    assert_eq!((own.identity.model_id.as_str(), own.file_name), ("qwen4-35b-a3b-mtp", "qwen4_35b_a3b_mtp_3p0-v2.ninfer"));
+    let geometry = FlashNextGeometry::of(&main).unwrap();
+    assert_eq!(mtp::companion_path(&main_path, &main).unwrap(), scratch.0.join(own.file_name));
+    let (head, plan) = mtp::open(&main_path, &main, &geometry).expect("the head opens beside its main container");
+    assert_eq!(head.identity(), &own.identity);
+    assert_eq!((plan.handles.len(), plan.experts.len()), (29, 2 * 4));
+
+    let flash_next = mtp::Companion::of("qwen3.8-flash-next").unwrap();
+    let err = mtp::bind(&head, &flash_next, &geometry).err().unwrap().to_string();
+    assert!(err.contains("qwen4-35b-a3b-mtp") && err.contains("qwen3.8-flash-next-mtp"), "{err}");
+    let err = mtp::Companion::of("qwen3.8-27b").err().unwrap().to_string();
+    assert!(err.contains("qwen3.8-27b"), "{err}");
+}
+
+/// GitHub #806: what lies under the head's name beside the model and is not
+/// this model's head is refused naming both: nothing there, and Flash-Next's
+/// head, by its pin and, with the pin rewritten, by its own identity.
+#[test]
+fn another_models_head_beside_the_model_is_refused_by_name() {
+    let (scratch, main) = packed("other-head");
+    let main_path = scratch.0.join("reduced-v2.ninfer");
+    let geometry = FlashNextGeometry::of(&main).unwrap();
+    let open = || mtp::open(&main_path, &main, &geometry).err().expect("refused").to_string();
+    let path = mtp::companion_path(&main_path, &main).unwrap();
+    let missing = open();
+    assert!(missing.contains("qwen4_35b_a3b_mtp_3p0-v2.ninfer"), "{missing}");
+
+    let flash_next = fixture::build("other-head").unwrap();
+    flash_next.tree.write_mtp(&flash_next.path).unwrap();
+    pack(&flash_next.tree.mtp_pack_options(flash_next.path.clone()), &mut |_| {}).unwrap();
+    let theirs = flash_next.tree.mtp_artifact_path();
+    std::fs::copy(&theirs, &path).unwrap();
+    std::fs::copy(sidecar_path(&theirs), sidecar_path(&path)).unwrap();
+    let pinned = open();
+    assert!(pinned.contains("qwen3.8-flash-next") && pinned.contains("qwen4-35b-a3b"), "{pinned}");
+
+    let mut sidecar: serde_json::Value = serde_json::from_slice(&std::fs::read(sidecar_path(&path)).unwrap()).unwrap();
+    let hash: String = main.content_hash().iter().map(|b| format!("{b:02x}")).collect();
+    let identity = main.identity();
+    sidecar["pair"]["main"] =
+        serde_json::json!({"model_id": identity.model_id, "weights_id": identity.weights_id, "content_hash": hash});
+    std::fs::write(sidecar_path(&path), sidecar.to_string()).unwrap();
+    let named = open();
+    assert!(named.contains("qwen3.8-flash-next-mtp") && named.contains("qwen4-35b-a3b-mtp"), "{named}");
 }

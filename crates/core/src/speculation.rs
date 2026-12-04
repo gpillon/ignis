@@ -277,7 +277,7 @@ impl FlashNextSpeculation {
     /// 2..=[`FLASH_NEXT_MAX_VERIFY_ROWS`]; DFlash2 is the 27B's.
     pub fn new(backend: SpeculativeBackend, draft_tokens: u32, row_budget: u32) -> Result<Self, String> {
         if backend == SpeculativeBackend::Dflash2 {
-            return Err("DFlash2 is the 27B's drafter; Qwen3.8-Flash-Next drafts with mtp".to_string());
+            return Err("DFlash2 is the 27B's drafter; this model drafts with mtp".to_string());
         }
         if let Some(refusal) = backend.refuse_window(draft_tokens) {
             return Err(refusal);

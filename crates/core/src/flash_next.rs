@@ -11,10 +11,10 @@
 //! struct -- the model borrows the residency and the device weights, so its
 //! fields drop first (no process-wide singleton, spec flash-next/05).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ignis_artifact::flash_next::{self, FlashNextGeometry, FlashNextPlan};
-use ignis_artifact::packer::ARTIFACT_FILE_NAME;
+use ignis_artifact::packer::{ARTIFACT_FILE_NAME, QWEN4_35B_A3B_ARTIFACT_FILE_NAME};
 use ignis_artifact::{materialize, CudaDevice, Device, MaterializedArtifact, Reader};
 
 use crate::compute::{ModelConfig, ModelFamily};
@@ -586,10 +586,22 @@ pub struct FlashNextEngine {
     planned: IgnisModelReservations,
 }
 
+/// The main container of a model directory as the conversion writes it:
+/// Qwen4-35B-A3B's where `dir` holds that one, else Flash-Next's, there or
+/// not.
+pub fn artifact_in(dir: &Path) -> PathBuf {
+    let qwen4 = dir.join(QWEN4_35B_A3B_ARTIFACT_FILE_NAME);
+    if qwen4.exists() {
+        qwen4
+    } else {
+        dir.join(ARTIFACT_FILE_NAME)
+    }
+}
+
 impl FlashNextEngine {
-    /// Load the artifact in `dir` (`Qwen3.8-Flash-Next-ignis`, spec 01).
+    /// Load the artifact in `dir` ([`artifact_in`]).
     pub fn load(dir: &Path, options: EngineOptions) -> Result<Self, String> {
-        Self::load_artifact(&dir.join(ARTIFACT_FILE_NAME), options)
+        Self::load_artifact(&artifact_in(dir), options)
     }
 
     /// Load the artifact at `path`, of any model Flash-Next's program runs
@@ -610,11 +622,7 @@ impl FlashNextEngine {
         // Spec flash-next/07: the head's companion, pinned to this container before any byte of it
         // is read.
         let mtp = match options.pool_backend() {
-            Some(_) => Some(crate::flash_next_mtp::MtpHead::load(
-                &crate::flash_next_mtp::companion_path(path.parent().unwrap_or(Path::new(""))),
-                &reader,
-                &geometry,
-            )?),
+            Some(_) => Some(crate::flash_next_mtp::MtpHead::load(path, &reader, &geometry)?),
             None => None,
         };
         // GitHub #557: a vision load's tower, from the companion held to this
@@ -1434,6 +1442,19 @@ mod tests {
         assert_eq!(top_with_margin(&row), (1, 0.5));
         let tie: Vec<u16> = [3.0, 1.0, 3.0].iter().map(|&v| bf16(v)).collect();
         assert_eq!(top_with_margin(&tie), (0, 0.0));
+    }
+
+    /// GitHub #806: the GPU tests and examples take a model directory, which
+    /// may be Qwen4-35B-A3B's.
+    #[test]
+    fn a_model_directory_s_artifact_is_the_one_it_holds() {
+        let dir = std::env::temp_dir().join(format!("ignis-artifact-in-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create the directory");
+        assert_eq!(artifact_in(&dir), dir.join("qwen3_8_flash_next_trellis_a25-v2.ninfer"), "Flash-Next's, there or not");
+        let qwen4 = dir.join("qwen4_35b_a3b_trellis_3p0-v2.ninfer");
+        std::fs::write(&qwen4, []).expect("write");
+        assert_eq!(artifact_in(&dir), qwen4);
+        std::fs::remove_dir_all(&dir).expect("remove the directory");
     }
 
     /// ADR 0045: the pool is the plan's pages, shared by the lanes, whenever

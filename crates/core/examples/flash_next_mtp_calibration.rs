@@ -3,44 +3,44 @@
 //! calibration corpus, as the served engine computes them.
 //!
 //! ```text
-//! flash_next_mtp_calibration <calib-dir>
+//! flash_next_mtp_calibration <calib-dir> <main-container>
 //! ```
 //!
 //! `<calib-dir>` holds what `tools/flash-next-mtp/convert_head.py chunks`
 //! wrote: `chunks.json` (`{"chunks": [{"name", "tokens"}, ...]}`) and one
 //! `<name>.tokens.u32` per chunk. Each chunk is prefilled once with the
 //! residual tap armed and its final pre-mixer stacks written to
-//! `<name>.stacks.bf16` (`[tokens][10240]` BF16), through a temporary file
-//! and a rename, so a rerun skips the chunks already written and redoes a
+//! `<name>.stacks.bf16` (`[tokens][4 x hidden]` BF16), through a temporary
+//! file and a rename, so a rerun skips the chunks already written and redoes a
 //! torn one. `tap.json` records what the states came from (the container,
 //! its directory, the KV format), for the converter's record.
 //!
-//! The load is the served one where it matters for the states: the main
-//! container, hq-e8-2b KV, 2,048-token prefill chunks. Machine-local:
-//! `F:/ai/models/Qwen3.8-Flash-Next-ignis/` or `IGNIS_FLASH_NEXT_DIR`. Needs
-//! the GPU lock and ~38 GB of free RAM for the pinned expert pool.
+//! The load is the served one where it matters for the states:
+//! `<main-container>`, the one the head is converted for (Flash-Next's or
+//! Qwen4-35B-A3B's), hq-e8-2b KV, 2,048-token prefill chunks. Needs the GPU
+//! lock, and for Flash-Next ~38 GB of free RAM for the pinned expert pool.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 
+use ignis_artifact::flash_next::FlashNextGeometry;
+use ignis_artifact::Reader;
 use ignis_core::flash_next::{EngineOptions, FlashNextEngine};
 
-const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 const EXPERT_CACHE_BYTES: u64 = 17_000_000_000;
-/// One position's stack: four streams of 2,560.
-const WIDTH: usize = 4 * 2560;
-
-fn model_dir() -> PathBuf {
-    std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from)
-}
 
 fn read_u32s(path: &Path) -> Result<Vec<u32>, String> {
     let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     Ok(bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
 }
 
-fn calibrate(dir: &Path) -> Result<(), String> {
+fn calibrate(dir: &Path, main: &Path) -> Result<(), String> {
+    // One position's stack: every stream side by side.
+    let width = Reader::open(main)
+        .and_then(|reader| FlashNextGeometry::of(&reader))
+        .map_err(|e| format!("{}: {e}", main.display()))?
+        .hc_width() as usize;
     let manifest = dir.join("chunks.json");
     let text = fs::read_to_string(&manifest).map_err(|e| format!("read {}: {e}", manifest.display()))?;
     let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", manifest.display()))?;
@@ -53,7 +53,7 @@ fn calibrate(dir: &Path) -> Result<(), String> {
         ..EngineOptions::default()
     };
     let kv_format = options.kv_format.as_str();
-    let mut engine = FlashNextEngine::load(&model_dir(), options)?;
+    let mut engine = FlashNextEngine::load_artifact(main, options)?;
     let started = Instant::now();
     for (at, chunk) in chunks.iter().enumerate() {
         let name = chunk["name"].as_str().ok_or("a chunk has no name")?;
@@ -62,11 +62,11 @@ fn calibrate(dir: &Path) -> Result<(), String> {
             return Err(format!("{name}: {} tokens, chunks.json says {}", tokens.len(), chunk["tokens"]));
         }
         let out = dir.join(format!("{name}.stacks.bf16"));
-        if fs::metadata(&out).ok().map(|m| m.len() as usize) == Some(tokens.len() * WIDTH * 2) {
+        if fs::metadata(&out).ok().map(|m| m.len() as usize) == Some(tokens.len() * width * 2) {
             continue;
         }
         let span = engine.tapped_span(&tokens)?;
-        if span.width != WIDTH || span.stacks.len() != tokens.len() * WIDTH {
+        if span.width != width || span.stacks.len() != tokens.len() * width {
             return Err(format!("{name}: the tap wrote {} values for {} tokens", span.stacks.len(), tokens.len()));
         }
         let tmp = dir.join(format!("{name}.stacks.bf16.tmp"));
@@ -78,8 +78,8 @@ fn calibrate(dir: &Path) -> Result<(), String> {
         }
     }
     let tap = serde_json::json!({
-        "model_dir": model_dir().display().to_string(),
-        "artifact": ignis_artifact::packer::ARTIFACT_FILE_NAME,
+        "model_dir": main.parent().map(|dir| dir.display().to_string()),
+        "artifact": main.file_name().map(|name| name.to_string_lossy()),
         "kv_format": kv_format,
         "chunks": chunks.len(),
     });
@@ -89,11 +89,11 @@ fn calibrate(dir: &Path) -> Result<(), String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let [_, dir] = args.as_slice() else {
-        eprintln!("usage: flash_next_mtp_calibration <calib-dir>");
+    let [_, dir, main] = args.as_slice() else {
+        eprintln!("usage: flash_next_mtp_calibration <calib-dir> <main-container>");
         std::process::exit(2);
     };
-    if let Err(e) = calibrate(Path::new(dir)) {
+    if let Err(e) = calibrate(Path::new(dir), Path::new(main)) {
         eprintln!("flash_next_mtp_calibration: {e}");
         std::process::exit(1);
     }

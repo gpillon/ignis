@@ -1218,7 +1218,7 @@ confused with the drafter's own 2048-token sliding **drafter window**.
 A `spec` field only a drafter reads: the **draft window**, the proposal head,
 the **draft rule** and the drafter's temperature factor and top-p, the
 **shape rule**'s thresholds, the **shape policy** with its estimate rounds and
-cost table, and Flash-Next's row budget (`spec.draft_rows`). It counts only
+cost table, and Flash-Next's and Qwen4-35B-A3B's row budget (`spec.draft_rows`). It counts only
 where the speculation that reads it runs: under `off`, with no backend, beside
 an **MTP head** (DFlash2's own) and on the model whose drafter does not read
 it, it is ignored, neither refused nor dropped (#729).
@@ -1517,8 +1517,8 @@ chain's cost.
 
 **MTP**:
 The model's native multi-token-prediction head as a drafter
-(`--spec-backend mtp`), its **MTP head**, chosen at load. Flash-Next drafts with
-it (draft window 1..7; a round of several lanes verifies fewer drafts a lane,
+(`--spec-backend mtp`), its **MTP head**, chosen at load. Flash-Next and
+Qwen4-35B-A3B draft with it (draft window 1..7; a round of several lanes verifies fewer drafts a lane,
 down to none, to stay within the load's row budget, `--spec-draft-rows`).
 The 27B drafts with it as its second drafter, in place of **DFlash2** (#623),
 opt-in on every **card class** but the 12 GB one, whose profile defaults to it

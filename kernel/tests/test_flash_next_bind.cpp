@@ -45,7 +45,17 @@ struct Named {
 
 constexpr int32_t H = 2560, HC = 10240, RANK = 320, V = 248320, E = 512, I = 640;
 
-std::vector<Named> flash_next_tensors() {
+// The dimensions a set of tensors and its topology are built at: Flash-Next's, above, or
+// Qwen4-35B-A3B's (GitHub #806).
+struct Dims {
+  int32_t layers, hidden, rank, experts, width, per_token, q_heads, value_heads, trained_positions;
+};
+constexpr Dims kFlashNext{48, H, RANK, E, I, 10, 24, 48, 262144};
+constexpr Dims kQwen4{40, 2048, 256, 256, 512, 8, 16, 32, 1048576};
+
+std::vector<Named> flash_next_tensors(const Dims &d = kFlashNext) {
+  const int32_t H = d.hidden, HC = 4 * d.hidden, RANK = d.rank, E = d.experts, I = d.width;
+  const int32_t VH = d.value_heads, VW = VH * 128, QW = d.q_heads * 256;
   std::vector<Named> out{
       {"embed_tokens.weight", {V, H}, true},
       {"lm_head.weight", {V, H}, true},
@@ -53,7 +63,7 @@ std::vector<Named> flash_next_tensors() {
       {"hyper_connection_mixer.input_mix_weight_down.weight", {RANK, HC}, true},
       {"hyper_connection_mixer.input_mix_weight_up.weight", {HC, RANK}, true},
   };
-  for (int l = 0; l < 48; ++l) {
+  for (int l = 0; l < d.layers; ++l) {
     const std::string p = "layers." + std::to_string(l) + ".";
     for (const char *block : {"attn_hyper_connection", "mlp_hyper_connection"}) {
       const std::string b = p + block;
@@ -63,24 +73,24 @@ std::vector<Named> flash_next_tensors() {
       out.push_back({b + ".input_mix_weight_up.weight", {HC, RANK}, true});
     }
     if ((l + 1) % 4 == 0) {
-      out.push_back({p + "self_attn.q_proj.weight", {12288, H}, true});
+      out.push_back({p + "self_attn.q_proj.weight", {2 * QW, H}, true});
       out.push_back({p + "self_attn.k_proj.weight", {512, H}, true});
       out.push_back({p + "self_attn.v_proj.weight", {512, H}, true});
-      out.push_back({p + "self_attn.o_proj.weight", {H, 6144}, true});
+      out.push_back({p + "self_attn.o_proj.weight", {H, QW}, true});
       out.push_back({p + "self_attn.q_norm.weight", {256}, false});
       out.push_back({p + "self_attn.k_norm.weight", {256}, false});
       out.push_back({p + "self_attn.indexer.index_qk_proj.weight", {640, H}, true});
       out.push_back({p + "self_attn.indexer.q_layernorm.weight", {128}, false});
       out.push_back({p + "self_attn.indexer.k_layernorm.weight", {128}, false});
     } else {
-      out.push_back({p + "linear_attn.in_proj_qkv.weight", {10240, H}, true});
-      out.push_back({p + "linear_attn.in_proj_z.weight", {6144, H}, true});
-      out.push_back({p + "linear_attn.in_proj_a.weight", {48, H}, true});
-      out.push_back({p + "linear_attn.in_proj_b.weight", {48, H}, true});
-      out.push_back({p + "linear_attn.out_proj.weight", {H, 6144}, true});
-      out.push_back({p + "linear_attn.conv1d.weight", {10240, 1, 4}, false});
-      out.push_back({p + "linear_attn.A_log", {48}, false});
-      out.push_back({p + "linear_attn.dt_bias", {48}, false});
+      out.push_back({p + "linear_attn.in_proj_qkv.weight", {4096 + VW, H}, true});
+      out.push_back({p + "linear_attn.in_proj_z.weight", {VW, H}, true});
+      out.push_back({p + "linear_attn.in_proj_a.weight", {VH, H}, true});
+      out.push_back({p + "linear_attn.in_proj_b.weight", {VH, H}, true});
+      out.push_back({p + "linear_attn.out_proj.weight", {H, VW}, true});
+      out.push_back({p + "linear_attn.conv1d.weight", {4096 + VW, 1, 4}, false});
+      out.push_back({p + "linear_attn.A_log", {VH}, false});
+      out.push_back({p + "linear_attn.dt_bias", {VH}, false});
       out.push_back({p + "linear_attn.norm.weight", {128}, false});
     }
     out.push_back({p + "mlp.gate.weight", {E, H}, false});
@@ -100,37 +110,38 @@ std::vector<Named> flash_next_tensors() {
   return out;
 }
 
-ignis_topology flash_next_topology(std::vector<int32_t> &kinds) {
+ignis_topology flash_next_topology(std::vector<int32_t> &kinds, const Dims &d = kFlashNext) {
   kinds.clear();
-  for (int i = 0; i < 48; ++i) {
+  for (int i = 0; i < d.layers; ++i) {
     kinds.push_back((i + 1) % 4 == 0 ? IGNIS_LAYER_GQA : IGNIS_LAYER_GDN);
   }
   ignis_topology t{};
-  t.num_layers = 48;
+  t.num_layers = d.layers;
   t.layer_kinds = kinds.data();
-  t.hidden = H;
+  t.hidden = d.hidden;
   t.vocab = V;
-  t.num_q_heads = 24;
+  t.num_q_heads = d.q_heads;
   t.num_kv_heads = 2;
   t.head_dim = 256;
   t.rotary_dim = 64;
   t.rope_theta = 1e7;
-  t.gdn_state_rows = 6144;
+  t.gdn_state_rows = d.value_heads * 128;
   t.gdn_state_cols = 2048;
-  t.gdn_num_layers = 36;
+  t.gdn_num_layers = d.layers * 3 / 4;
   t.gdn_q_width = 2048;
-  t.gdn_z_width = 6144;
-  t.gdn_ab_width = 96;
+  t.gdn_z_width = d.value_heads * 128;
+  t.gdn_ab_width = 2 * d.value_heads;
   t.rms_norm_eps = 1e-6f;
   t.family = IGNIS_MODEL_FAMILY_FLASH_NEXT;
-  t.gdn_value_heads = 48;
+  t.gdn_value_heads = d.value_heads;
   t.gdn_head_dim = 128;
   t.gdn_conv_kernel = 4;
-  t.moe = {E, 10, I, I};
-  t.hyper = {4, RANK};
+  const auto u = [](int32_t v) { return static_cast<uint64_t>(v); };
+  t.moe = {u(d.experts), u(d.per_token), u(d.width), u(d.width)};
+  t.hyper = {4, u(d.rank)};
   t.indexer = {4, 128, 1, 4, 2048};
-  t.ngram = {3, 8, H, 4, 1};
-  t.trained_positions = 262144;
+  t.ngram = {3, 8, u(d.hidden), 4, 1};
+  t.trained_positions = d.trained_positions;
   return t;
 }
 
@@ -190,7 +201,8 @@ std::size_t index_of(const std::vector<Named> &named, const std::string &name) {
 
 // Spec flash-next/07: the MTP head's 29 tensors (its companion's `mtp.*`): an attention layer's,
 // named as layer 3's under `mtp.layers.0.`, its two input norms and projections, and its mixer.
-std::vector<Named> mtp_head_tensors() {
+std::vector<Named> mtp_head_tensors(const Dims &d = kFlashNext) {
+  const int32_t H = d.hidden, HC = 4 * d.hidden, RANK = d.rank;
   std::vector<Named> out{
       {"mtp.fc_embedding.weight", {H, H}, true},
       {"mtp.fc_hidden.weight", {H, H}, true},
@@ -201,7 +213,7 @@ std::vector<Named> mtp_head_tensors() {
       {"mtp.hyper_connection_mixer.input_mix_weight_up.weight", {HC, RANK}, true},
   };
   const std::string layer = "layers.3.";
-  for (const Named &t : flash_next_tensors()) {
+  for (const Named &t : flash_next_tensors(d)) {
     if (t.name.compare(0, layer.size(), layer) == 0) {
       out.push_back({"mtp.layers.0." + t.name.substr(layer.size()), t.shape, t.linear});
     }
@@ -535,6 +547,36 @@ int main() {
                     static_cast<unsigned long long>(text.activation_bytes),
                     static_cast<unsigned long long>(text.verify_round_bytes));
       }
+    }
+    // GitHub #806: Qwen4-35B-A3B's load binds and plans its own head, at its own dimensions, and
+    // refuses Flash-Next's by the tensor that differs.
+    {
+      std::vector<int32_t> qwen4_kinds;
+      const ignis_topology qwen4 = flash_next_topology(qwen4_kinds, kQwen4);
+      const std::vector<Named> trunk = flash_next_tensors(kQwen4);
+      const auto planned = [&](const std::vector<Named> &head, ignis_model_reservations *r) {
+        std::vector<ignis_bound_tensor> set = descriptors(trunk);
+        const std::vector<ignis_bound_tensor> mtp = descriptors(head);
+        set.insert(set.end(), mtp.begin(), mtp.end());
+        ignis_model_load_options o{};
+        o.size = sizeof(o);
+        o.decode_lanes = 3;
+        if (!head.empty()) {
+          o.speculative_backend = IGNIS_SPECULATIVE_MTP;
+          o.draft_tokens = 3;
+        }
+        *r = ignis_model_reservations{};
+        const int32_t rc = ignis_model_plan_reservations(set.data(), set.size(), &qwen4, 8192, 1048576,
+                                                         IGNIS_KV_FORMAT_HQ_E8_2B, &o, r);
+        return rc == 0 ? std::string("(planned)") : std::string(ignis_model_last_error());
+      };
+      ignis_model_reservations off{}, on{};
+      const std::string plain = planned({}, &off), own = planned(mtp_head_tensors(kQwen4), &on);
+      check(plain == "(planned)" && own == "(planned)", "Qwen4-35B-A3B plans without its head and with it: \"" + plain +
+                                                            "\", \"" + own + "\"");
+      check(on.verify_round_bytes > off.verify_round_bytes, "Qwen4-35B-A3B: the MTP load plans its verify round");
+      const std::string other = planned(mtp_head_tensors(), &on);
+      check(other.find("mtp.") != std::string::npos, "Flash-Next's head is refused by name: got \"" + other + "\"");
     }
     // GitHub #557, #558 (ADR 0087): the encode takes no VRAM of its own. Its
     // share -- the encoder's workspace for one item, and under the host

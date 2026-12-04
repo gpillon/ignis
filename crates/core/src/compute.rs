@@ -1062,13 +1062,14 @@ impl ModelFamily {
 
     /// The speculative backends the model drafts with, its default first:
     /// the 27B's DFlash2 drafter and, chosen at load, its own MTP head (spec
-    /// #618, GitHub #623); Flash-Next's own MTP head (spec flash-next/07).
-    /// The image model and the diarizer decode no tokens and have none.
+    /// #618, GitHub #623); Flash-Next's and Qwen4-35B-A3B's own MTP heads
+    /// (spec flash-next/07, GitHub #806). The image model and the diarizer
+    /// decode no tokens and have none.
     pub fn drafters(self) -> &'static [crate::SpeculativeBackend] {
         match self {
             ModelFamily::Qwen38_27b => &[crate::SpeculativeBackend::Dflash2, crate::SpeculativeBackend::Mtp],
-            ModelFamily::FlashNext => &[crate::SpeculativeBackend::Mtp],
-            ModelFamily::QwenImage21 | ModelFamily::Nemotron3Diarization | ModelFamily::Qwen4_35bA3b => &[],
+            ModelFamily::FlashNext | ModelFamily::Qwen4_35bA3b => &[crate::SpeculativeBackend::Mtp],
+            ModelFamily::QwenImage21 | ModelFamily::Nemotron3Diarization => &[],
         }
     }
 
@@ -1765,6 +1766,7 @@ mod tests {
         assert!(flash.takes_images() && !flash.serves_readouts());
         assert_eq!(flash.drafters(), [crate::SpeculativeBackend::Mtp]);
         assert!(!flash.drafts_with(crate::SpeculativeBackend::Dflash2));
+        assert_eq!(ModelFamily::Qwen4_35bA3b.drafters(), [crate::SpeculativeBackend::Mtp], "GitHub #806: its own head");
     }
 
     const MIB: u64 = 1024 * 1024;
