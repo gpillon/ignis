@@ -1285,7 +1285,10 @@ pub fn server_identity(exe: &std::path::Path) -> Result<String, String> {
 pub struct ServerLauncher {
     pub exe: std::path::PathBuf,
     pub artifact: std::path::PathBuf,
-    pub load: Load,
+    /// The id the artifact is served under.
+    pub model_id: &'static str,
+    /// The flags of the load.
+    pub load_args: Vec<String>,
     /// The config file the arms' patches write to.
     pub config: std::path::PathBuf,
     pub port: u16,
@@ -1308,7 +1311,24 @@ impl ServerLauncher {
         extra: Vec<String>,
         ready_timeout: std::time::Duration,
     ) -> Self {
-        Self { exe, artifact, load, config, port, metrics_port, extra, ready_timeout, child: None }
+        let mut launcher = Self::of_model(MODEL_ID, exe, artifact, config, port, metrics_port, extra, ready_timeout);
+        launcher.load_args = load.launch_args();
+        launcher
+    }
+
+    /// The launcher of another model's artifact, its load's flags to be set.
+    #[allow(clippy::too_many_arguments)]
+    pub fn of_model(
+        model_id: &'static str,
+        exe: std::path::PathBuf,
+        artifact: std::path::PathBuf,
+        config: std::path::PathBuf,
+        port: u16,
+        metrics_port: u16,
+        extra: Vec<String>,
+        ready_timeout: std::time::Duration,
+    ) -> Self {
+        Self { exe, artifact, model_id, load_args: Vec::new(), config, port, metrics_port, extra, ready_timeout, child: None }
     }
 
     /// The command line: the config file, the listeners, the bench's own
@@ -1329,14 +1349,14 @@ impl ServerLauncher {
             "--model-loop-guard",
             "off",
             "--model-id",
-            MODEL_ID,
+            self.model_id,
             "--model-artifact",
             &self.artifact.display().to_string(),
         ]
         .iter()
         .map(|s| s.to_string())
         .collect();
-        args.extend(self.load.launch_args());
+        args.extend(self.load_args.iter().cloned());
         args.extend(self.extra.iter().cloned());
         args
     }

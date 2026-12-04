@@ -31,3 +31,132 @@ fn the_small_cards_default_metrics_port_is_the_servers() {
     let port = DEFAULT_METRICS_BIND.rsplit_once(':').and_then(|(_, port)| port.parse::<u16>().ok());
     assert_eq!(port, Some(DEFAULT_METRICS_PORT), "DEFAULT_METRICS_BIND is {DEFAULT_METRICS_BIND}");
 }
+
+// ── `ignis-bench qwen4` (#807) ───────────────────────────────────────────
+
+mod qwen4 {
+    use ignis_bench::qwen4::{launch_args, plan_in, refusal_in, Plan, Setting};
+    use ignis_core::compute::ModelFamily;
+    use ignis_core::residency::{plan_host, ExpertCachePlanError, HostPlanRequest};
+    use ignis_core::{plan_vram, VramPlan, VramPlanError, VramRequest};
+    use ignis_server::config::{resolve, ConfigOutcome};
+    use ignis_server::load::LoadError;
+    use ignis_server::runtime::{log_flash_next_host_plan, log_flash_next_plan, FlashNextHostDetails, FlashNextLoadError};
+    use tracing_subscriber::layer::SubscriberExt;
+
+    /// The bench crate cannot depend on this one: what it copies is held here.
+    #[test]
+    fn the_model_the_bench_measures_is_the_servers() {
+        use ignis_bench::qwen4::{FAMILY, MODEL_ID, NATIVE_CONTEXT};
+        let family = ModelFamily::Qwen4_35bA3b;
+        assert_eq!(MODEL_ID, family.model_id());
+        assert_eq!(FAMILY, ignis_server::config::field::scope(family));
+        assert_eq!(NATIVE_CONTEXT, family.trained_positions());
+    }
+
+    /// Every launch's flags start the server on the setting the table shows.
+    #[test]
+    fn a_launchs_flags_are_the_setting_it_names() {
+        let whole = Setting { speculation: true, lanes: 8, chunk: 8192, context: 1_048_576, budget_bytes: None };
+        let sixteen = Setting { speculation: false, lanes: 1, chunk: 2048, context: 131_072, budget_bytes: Some(15_753_940_042) };
+        for setting in [whole.clone(), Setting { speculation: false, chunk: 1024, ..whole }, sixteen] {
+            let ConfigOutcome::Config(config) = resolve(&launch_args(&setting), |_| None).unwrap_or_else(|e| panic!("{setting:?}: {e}")) else {
+                panic!("{setting:?}: no config");
+            };
+            let config = config.for_family(ModelFamily::Qwen4_35bA3b).unwrap_or_else(|e| panic!("{setting:?}: {e}"));
+            let s = config.settings();
+            assert_eq!((s.model.max_context, s.model.prefill_chunk), (setting.context, setting.chunk));
+            assert_eq!(s.spec.decode_lanes, Some(setting.lanes));
+            assert_eq!(config.speculation.is_some(), setting.speculation);
+            assert_eq!((s.server.request_timeout, s.server.stream_timeout), (0, 0));
+        }
+    }
+
+    fn vram(free_at_start_bytes: u64) -> Result<VramPlan, VramPlanError> {
+        plan_vram(&VramRequest {
+            mode: ignis_core::VramMode::Derived { headroom_bytes: 1 << 30 },
+            free_at_start_bytes,
+            lines: ignis_core::VramLines { weights: 3 << 30, ..Default::default() },
+            kv_page_bytes: 225_280,
+            max_context_tokens: 262_144,
+            retained_slots: 8,
+            holder_pages: 0,
+            kv_pool: None,
+            residency: ignis_core::Residency::Experts(ignis_core::ExpertResidency {
+                expert_pool_bytes: 12 << 30,
+                staging_ring_bytes: 1 << 30,
+                table_bytes: 3 << 20,
+                decode_lanes: 1,
+            }),
+            embedding_pool_named: false,
+            kv_arena_bytes: &|pages| u64::from(pages) * 225_280,
+            can_page: true,
+        })
+    }
+
+    /// The plan the bench reads is off the events a load logs.
+    #[test]
+    fn the_plan_is_read_off_the_events_a_load_logs() {
+        let request = HostPlanRequest {
+            available_physical_bytes: 64 << 30,
+            scope: "qwen435ba3b",
+            token_embedding_bytes: 0,
+            vision_tower_bytes: 0,
+            vision_pool_bytes: 0,
+            expert_pool_bytes: 12 << 30,
+            load_staging_bytes: 0,
+            ngram_hot_rows_bytes: 1 << 30,
+            staging_bytes: 0,
+            retained_host_slots_bytes: 0,
+            kv_ram_arena_bytes: 2 << 30,
+            margin_bytes: 4 << 30,
+        };
+        let host = plan_host(&request).expect("64 GiB holds it");
+        let details = FlashNextHostDetails {
+            ngram_hot_budget: ignis_core::ngram_table::HotBudget::default(),
+            ngram_hot_budget_bytes: 1 << 30,
+            ngram_whole_table: false,
+            retained_host_slots: 0,
+            vision: None,
+        };
+        let start = ignis_runtime::PlanStart {
+            free_at_start_bytes: 14 << 30,
+            held: ignis_runtime::ProcessHeld { bytes: 0, source: ignis_runtime::HeldSource::PerProcess },
+            context: ignis_runtime::ContextCharge { bytes: 0, source: ignis_runtime::ContextSource::Measured },
+        };
+        let plan = vram(14 << 30).expect("14 GiB streams the experts");
+        let sink = std::sync::Arc::new(ignis_logging::MemorySink::new());
+        let subscriber = tracing_subscriber::registry().with(ignis_logging::JsonLayer::new(sink.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            log_flash_next_host_plan(ModelFamily::Qwen4_35bA3b, &request, &host, details);
+            log_flash_next_plan(ModelFamily::Qwen4_35bA3b, &plan, 0.9, 1, "off", start, None);
+        });
+        let read = plan_in(&sink.lines().join("\n")).expect("both events are read");
+        assert_eq!(read, Plan { expert_cache_bytes: plan.expert_cache_bytes, expert_pool_bytes: 12 << 30, host_needed_bytes: 19 << 30 });
+        assert!((0.01..0.99).contains(&read.experts_in_ram()), "{read:?}");
+    }
+
+    /// A context the card has no room for is refused in words the bench
+    /// answers with a shorter one.
+    #[test]
+    fn a_context_too_long_for_the_card_is_refused_in_words_the_bench_knows() {
+        let below_floor = ExpertCachePlanError::BelowFloor {
+            cache_bytes: 1,
+            floor_bytes: 2,
+            budget_bytes: 3,
+            planned_bytes: 1,
+            staging_ring_bytes: 1,
+            table_bytes: 1,
+        };
+        let below_classes = ExpertCachePlanError::BelowClassMinimum { cache_bytes: 1, needed_bytes: 2, min_slots: 3 };
+        let refused = [vram(5 << 30).expect_err("5 GiB does not hold it").to_string(), below_floor.to_string(), below_classes.to_string()];
+        for error in refused {
+            let sink = std::sync::Arc::new(ignis_logging::MemorySink::new());
+            let subscriber = tracing_subscriber::registry().with(ignis_logging::JsonLayer::new(sink.clone()));
+            tracing::subscriber::with_default(subscriber, || {
+                LoadError::from(FlashNextLoadError::from(error.clone())).log(std::path::Path::new("q.ninfer"), "refusing to start");
+            });
+            assert!(refusal_in(&sink.lines().join("\n")).expect("a refusal").context_too_long, "{error}");
+        }
+    }
+}

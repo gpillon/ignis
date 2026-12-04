@@ -789,6 +789,24 @@ bench-expert-cache: ## Flash-Next's expert cache levers off and on at EXPERT_CAC
 	$(CARGO) build -p ignis-bench $(CARGO_TARGET) --profile $(PROFILE)
 	@$(GPU_RUN)
 
+# GitHub #807: Qwen4-35B-A3B measured (ignis-bench qwen4), under the GPU lock,
+# refused at once while anything else holds it (GPU_LOCK_WAIT=0, as make start)
+# or computes on the card. The bench starts and stops QWEN4_SERVER (this tree's
+# release build) itself, a launch a setting, on ARTIFACT and the MTP companion
+# beside it, and prints one table and the rtx5090 profile's defaults that
+# follow. QWEN4_ARGS passes the rest (--lanes, --chunks, the thresholds).
+QWEN4_SERVER ?= $(SERVER_BIN)
+QWEN4_OUT ?= .scratch/qwen4
+.PHONY: bench-qwen4
+bench-qwen4: export IGNIS_MK_GPU_CMD = '$(BIN_DIR)/ignis-bench$(EXE)' qwen4 --server '$(QWEN4_SERVER)' --artifact '$(ARTIFACT)' --out '$(QWEN4_OUT)' $(QWEN4_ARGS)
+bench-qwen4: GPU_LOCK_WAIT = 0
+bench-qwen4: ## Qwen4-35B-A3B on the card: one table and the profile's defaults it chooses (#807), under the GPU lock (MODEL=qwen4-35b-a3b ARTIFACT=...)
+	@test "$(MODEL_FAMILY)" = qwen4 || { echo "error: MODEL=qwen4-35b-a3b is required"; exit 2; }
+	@test -f "$(ARTIFACT)" || { echo "error: ARTIFACT=<the model's .ninfer> is required, its MTP companion beside it: no file at '$(ARTIFACT)'"; exit 2; }
+	@test -f "$(QWEN4_SERVER)" || { echo "error: $(QWEN4_SERVER) is missing: make build CUDA=1"; exit 2; }
+	$(CARGO) build -p ignis-bench $(CARGO_TARGET) --profile $(PROFILE)
+	@$(GPU_RUN)
+
 # ---------------------------------------------------------------------------
 ##@ Clean
 # ---------------------------------------------------------------------------

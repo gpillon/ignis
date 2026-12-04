@@ -966,7 +966,7 @@ pub(crate) fn ignis_vars() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
 
 /// A Windows tool by name, or from System32, which a PATH handed down
 /// through make and sh does not always carry.
-fn system_tool(name: &str) -> Command {
+pub(crate) fn system_tool(name: &str) -> Command {
     let in_system32 = std::env::var_os("SystemRoot").map(|root| Path::new(&root).join("System32").join(format!("{name}.exe")));
     match in_system32.filter(|p| p.exists()) {
         Some(path) => Command::new(path),

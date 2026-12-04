@@ -211,6 +211,18 @@
 //!   `expert-cache compare --base <expert-cache.json> --new <expert-cache.json> [--decode-within-pct 3]`
 //!       Two records' off arms, #781's baseline: pooled decode within 3%
 //!       either way, the greedy tokens and the VRAM plan lines identical.
+//!   `qwen4 --server <ignis-server> --artifact <artifact.ninfer> [--out <dir>] [--lanes 1,2,4,8]
+//!             [--chunks 1024,2048,4096,8192] [--port 18807] [--metrics-port 19807] [--ready-timeout 900]
+//!             [--server-arg <word>]... [--spec-gain-min 1.03] [--spec-keep-min 0.97] [--lanes-gain-min 1.05]
+//!             [--chunk-slower-max 1.10] [--decode-16gb-min 20] [--context-16gb-min 65536] [--host-ram-gib-max 24]`
+//!       Qwen4-35B-A3B measured (GitHub #807, `make bench-qwen4`): it launches
+//!       each load itself, prints one table, the `rtx5090` profile's defaults
+//!       that follow from it, and whether a simulated 16 GB card can use the
+//!       model; exit 2 when it cannot, 1 when something was not measured. It
+//!       refuses to start while a process computes on the card. Run it under
+//!       the GPU lock. See `ignis_bench::qwen4`.
+//!   `qwen4 --from <qwen4.json> [the thresholds]`
+//!       The same table and defaults from a saved record, without the card.
 //!
 //! `replay`/`canary` drive a live endpoint through the real `HttpEndpoint`
 //! (the `ignis-server`'s OpenAI-compatible API); `report`/`gate` are fully
@@ -259,6 +271,7 @@ fn main() -> ExitCode {
         Some("round-arms") => cmd_round_arms(&args[1..]),
         Some("overtake") => cmd_overtake(&args[1..]),
         Some("expert-cache") => cmd_expert_cache(&args[1..]),
+        Some("qwen4") => cmd_qwen4(&args[1..]),
         Some("g2") => cmd_g2(&args[1..]),
         Some("g3") => cmd_g3(&args[1..]),
         Some("g3-gate") => cmd_g3_gate(&args[1..]),
@@ -309,6 +322,11 @@ fn usage() -> String {
                            [--bytes-per-token-max 0.85] [--decode-16gb-min 1.08] [--decode-32gb-min 0.97]
                            [--itl-p99-max 1.10] [--g3-speed-min 0.97] [--ttft-within-pct 3]
   ignis-bench expert-cache compare --base <expert-cache.json> --new <expert-cache.json> [--decode-within-pct 3]
+  ignis-bench qwen4 --server <ignis-server> --artifact <artifact.ninfer> [--out <dir>] [--lanes 1,2,4,8]
+                    [--chunks 1024,2048,4096,8192] [--port 18807] [--metrics-port 19807] [--ready-timeout 900]
+                    [--server-arg <word>]... [--spec-gain-min 1.03] [--spec-keep-min 0.97] [--lanes-gain-min 1.05]
+                    [--chunk-slower-max 1.10] [--decode-16gb-min 20] [--context-16gb-min 65536] [--host-ram-gib-max 24]
+  ignis-bench qwen4 --from <qwen4.json> [the thresholds]
   ignis-bench overtake --endpoint <url> [--share <1..99>] [--long-tokens 120000] [--entry-gap 3] [--margin 10]
                        [--improve 5] [--reload-timeout 900] [--image <picture.png>] [--out <overtake.json>]
                        [--retry-max 100] [--retry-max-wait 30] [--retry-total-wait 300]
@@ -1287,6 +1305,117 @@ fn cmd_expert_cache(args: &[String]) -> ExitCode {
         Err(e) => eprintln!("error: {}: {e}", path.display()),
     }
     ExitCode::from(expert_cache::exit_code(&record, &verdict))
+}
+
+/// A `qwen4` run as its flags ask.
+struct Qwen4Run {
+    opts: ignis_bench::qwen4::Options,
+    server_args: Vec<String>,
+    port: u16,
+    metrics_port: u16,
+    ready_timeout: std::time::Duration,
+}
+
+fn qwen4_thresholds(args: &[String]) -> Result<ignis_bench::qwen4::Thresholds, String> {
+    let positive = |key: &str, default: f64| -> Result<f64, String> {
+        match opt(args, key) {
+            None => Ok(default),
+            Some(v) => v.parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0).ok_or_else(|| format!("--{key} {v}: not a positive number")),
+        }
+    };
+    let d = ignis_bench::qwen4::Thresholds::default();
+    Ok(ignis_bench::qwen4::Thresholds {
+        spec_gain_min: positive("spec-gain-min", d.spec_gain_min)?,
+        spec_keep_min: positive("spec-keep-min", d.spec_keep_min)?,
+        lanes_gain_min: positive("lanes-gain-min", d.lanes_gain_min)?,
+        chunk_slower_max: positive("chunk-slower-max", d.chunk_slower_max)?,
+        decode_16gb_min: positive("decode-16gb-min", d.decode_16gb_min)?,
+        context_16gb_min: positive("context-16gb-min", f64::from(d.context_16gb_min))? as u32,
+        host_ram_gib_max: positive("host-ram-gib-max", d.host_ram_gib_max)?,
+    })
+}
+
+/// The `qwen4` flags as a run: `--server` and `--artifact` are required.
+fn qwen4_options(args: &[String]) -> Result<Qwen4Run, String> {
+    let numbers = |key: &str, default: Vec<u32>| -> Result<Vec<u32>, String> {
+        match opt(args, key) {
+            None => Ok(default),
+            Some(raw) => raw
+                .split(',')
+                .map(|n| n.trim().parse::<u32>().ok().filter(|&n| n > 0).ok_or_else(|| format!("--{key} {raw}: not a list of whole numbers")))
+                .collect(),
+        }
+    };
+    let port = |key: &str, default: u16| -> Result<u16, String> {
+        opt(args, key).map_or(Ok(default), |v| v.parse().map_err(|_| format!("--{key} {v}: not a port")))
+    };
+    let mut opts = ignis_bench::qwen4::Options::new(require(args, "server")?, require(args, "artifact")?);
+    opts.lanes = numbers("lanes", opts.lanes)?;
+    if opts.lanes[0] != 1 || opts.lanes.windows(2).any(|w| w[0] >= w[1]) {
+        return Err("--lanes: 1 first, then more at each step".to_string());
+    }
+    opts.chunks = numbers("chunks", opts.chunks)?;
+    opts.out = opt(args, "out").map_or(opts.out, PathBuf::from);
+    opts.thresholds = qwen4_thresholds(args)?;
+    let ready = opt(args, "ready-timeout").map_or(Ok(900), |v| v.parse::<u64>().map_err(|_| format!("--ready-timeout {v}: not a number of seconds")))?;
+    Ok(Qwen4Run {
+        opts,
+        server_args: repeated_opt(args, "server-arg"),
+        port: port("port", 18807)?,
+        metrics_port: port("metrics-port", 19807)?,
+        ready_timeout: std::time::Duration::from_secs(ready),
+    })
+}
+
+/// `qwen4` (GitHub #807): Qwen4-35B-A3B measured, the defaults that follow,
+/// the table on stdout and in `<out>`.
+fn cmd_qwen4(args: &[String]) -> ExitCode {
+    match qwen4(args) {
+        Ok(code) => ExitCode::from(code),
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn qwen4(args: &[String]) -> Result<u8, String> {
+    use ignis_bench::{expert_cache, qwen4};
+    if let Some(path) = opt(args, "from") {
+        let thresholds = qwen4_thresholds(args)?;
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+        let record: qwen4::Record = serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
+        if record.schema != qwen4::SCHEMA {
+            return Err(format!("{path}: its schema is {}, this build reads {}", record.schema, qwen4::SCHEMA));
+        }
+        print!("{}", qwen4::render(&record, &thresholds));
+        return Ok(qwen4::exit_code(&record, &thresholds));
+    }
+    let Qwen4Run { mut opts, server_args, port, metrics_port, ready_timeout } = qwen4_options(args)?;
+    let users = qwen4::card_users()?;
+    if !users.is_empty() {
+        return Err(format!("the card is in use by {}: nothing started", users.join(", ")));
+    }
+    // Every path absolute: a server starts in its launch's directory.
+    let absolute = |p: &Path| std::path::absolute(p).map_err(|e| format!("{}: {e}", p.display()));
+    let (exe, artifact) = (absolute(Path::new(&opts.server))?, absolute(Path::new(&opts.artifact))?);
+    if !artifact.is_file() {
+        return Err(format!("--artifact {}: no such file", artifact.display()));
+    }
+    opts.out = absolute(&opts.out)?;
+    opts.server = expert_cache::server_identity(&exe).map_err(|e| format!("--server: {e}"))?;
+    std::fs::create_dir_all(&opts.out).map_err(|e| format!("{}: {e}", opts.out.display()))?;
+    let config = opts.out.join("config.yaml");
+    let mut server =
+        expert_cache::ServerLauncher::of_model(qwen4::MODEL_ID, exe, artifact, config, port, metrics_port, server_args, ready_timeout);
+    let record = qwen4::run(&opts, &mut server);
+    drop(server);
+    let text = qwen4::render(&record, &opts.thresholds);
+    print!("{text}");
+    let path = opts.out.join("table.md");
+    std::fs::write(&path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
+    eprintln!("wrote {} and {}", opts.out.join("qwen4.json").display(), path.display());
+    Ok(qwen4::exit_code(&record, &opts.thresholds))
 }
 
 /// `expert-cache compare`: #781's baseline, the off arm of a build without
@@ -2446,7 +2575,7 @@ mod tests {
     fn the_usage_text_names_every_subcommand_before_its_flags() {
         let text = usage();
         for name in [
-            "replay", "canary", "report", "gate", "record", "oracle", "ttft", "ttft-pool", "small-card", "round-arms", "overtake", "expert-cache", "g2", "g3",
+            "replay", "canary", "report", "gate", "record", "oracle", "ttft", "ttft-pool", "small-card", "round-arms", "overtake", "expert-cache", "qwen4", "g2", "g3",
             "g3-gate", "g4", "g4-gate", "g5", "g5-gate", "g5-equivalence",
         ] {
             assert!(text.contains(&format!("\n  ignis-bench {name} ")), "no usage line for {name}");
@@ -2488,6 +2617,31 @@ mod tests {
             &["--load", "16gb", "--server", "s", "--artifact", "a", "--port", "70000"],
         ] {
             assert!(expert_cache_options(&argv(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_qwen4_flags_become_its_run() {
+        let run = qwen4_options(&argv(&[
+            "--server", "s.exe", "--artifact", "q.ninfer", "--lanes", "1,4", "--chunks", "2048,512", "--decode-16gb-min", "15", "--context-16gb-min",
+            "32768", "--server-arg", "--vram-headroom-bytes", "--server-arg", "1G",
+        ]))
+        .unwrap();
+        let o = &run.opts;
+        assert_eq!((o.lanes.as_slice(), o.chunks.as_slice()), (&[1, 4][..], &[2048, 512][..]));
+        assert_eq!((o.thresholds.decode_16gb_min, o.thresholds.context_16gb_min), (15.0, 32_768));
+        assert_eq!(o.thresholds.lanes_gain_min, 1.05, "the others keep theirs");
+        assert_eq!(run.server_args, ["--vram-headroom-bytes", "1G"]);
+        assert_eq!(o.context, 1_048_576);
+        for bad in [
+            &["--artifact", "q.ninfer"][..],
+            &["--server", "s.exe"],
+            &["--server", "s.exe", "--artifact", "q.ninfer", "--lanes", "2,4"],
+            &["--server", "s.exe", "--artifact", "q.ninfer", "--lanes", "1,4,2"],
+            &["--server", "s.exe", "--artifact", "q.ninfer", "--chunks", "none"],
+            &["--server", "s.exe", "--artifact", "q.ninfer", "--lanes-gain-min", "0"],
+        ] {
+            assert!(qwen4_options(&argv(bad)).is_err(), "{bad:?}");
         }
     }
 

@@ -135,6 +135,7 @@ pub mod gate;
 pub mod metrics;
 pub mod oracle;
 pub mod overtake;
+pub mod qwen4;
 pub mod record;
 pub mod report;
 pub mod round_arms;

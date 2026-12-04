@@ -79,7 +79,7 @@ const AGENT_TURNS: [(&str, &str); 3] = [
 /// sent as one user message, so that the model's own answer runs to several
 /// hundred tokens (460 to 760 on the 27B's 16 GB artifact, greedy, #542).
 /// Written for this preset, never real traces.
-const LONG_REPLIES: [(&str, &str); 4] = [
+pub(crate) const LONG_REPLIES: [(&str, &str); 4] = [
     ("long-lru-cache", include_str!("../fixtures/small_card/long_reply_1.txt")),
     ("long-min-heap", include_str!("../fixtures/small_card/long_reply_2.txt")),
     ("long-ring-buffer", include_str!("../fixtures/small_card/long_reply_3.txt")),

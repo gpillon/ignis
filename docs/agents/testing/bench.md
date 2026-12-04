@@ -581,6 +581,53 @@ no default names one.
   `small-card.json`, `g3.json` and `capture.json`. Exit 0 is no flag, 2 a
   flag, 1 a void run.
 
+## Qwen4-35B-A3B measured, scripted (GitHub #807)
+
+`make bench-qwen4` runs `ignis-bench qwen4` under the GPU lock: it measures
+Qwen4-35B-A3B on the card, prints one table, and names the defaults the
+`rtx5090` profile takes from it, each with its reason. It launches every load
+itself, with the MTP companion beside the artifact:
+
+```sh
+make build CUDA=1
+make bench-qwen4 MODEL=qwen4-35b-a3b ARTIFACT=<qwen4_35b_a3b_...-v2.ninfer>
+```
+
+It starts nothing while another process uses the card: the lock's holder, an
+ignis or ninfer process, or any process that computes on the card (`nvidia-smi
+pmon`'s type `C`, which no desktop application has) is named in the refusal.
+
+- **The launches**, a column each. `spec off` and `spec on` (the model's own
+  MTP head) at 1, 2, 4 and 8 lanes, with a context of 131,072 and a chunk of
+  1,024; `chunk <n>`, the same at 2,048, 4,096 and 8,192; `chosen`, the
+  defaults those chose, at the native 1,048,576 tokens of context; `16 GB`, a
+  16 GB card's budget (15,753,940,042 bytes) at one lane and a context of
+  131,072; `16 GB longest`, the same at the longest context that fits. The last
+  three try a context the card refuses 65,536 tokens shorter, until one loads; a
+  load refused for another reason is not measured, and says why.
+- **The cells.** Decode is the same eight requests for code at every number of
+  lanes, as many at once as there are lanes, their tokens over the time they
+  decode together. Time to first token is a cold prompt of 8,192 tokens, as
+  many at once, and one of 65,536 alone. `chosen` answers one request that all
+  but fills its context.
+- **The choices.** Speculation is on when it decodes 1.03 times faster alone
+  and costs no other number of lanes more than 3%; the lanes are the last step
+  that still decodes 1.05 times faster together; the chunk is the smallest
+  within 1.10 of the best time to first token at both lengths; the context is
+  `chosen`'s, once it answered. A default with a figure missing is not chosen.
+- **The 16 GB card.** Usable is the `16 GB` launch decoding at least 20 tok/s
+  with a context of at least 65,536 tokens, and needing at most 24 GiB of free
+  RAM; `16 GB longest` shows what a longer context costs. A run that misses
+  one, or did not load, says it is not usable and that the owner decides before
+  anything is uploaded.
+- **What it writes.** In `QWEN4_OUT` (`.scratch/qwen4`): `qwen4.json`, the
+  record, written after every launch; `table.md`, what it printed; per launch
+  the server's command line and logs. Each threshold is a flag, and a saved
+  record is judged again without the card:
+  `ignis-bench qwen4 --from .scratch/qwen4/qwen4.json --decode-16gb-min 15`.
+  Exit 0 is every default chosen and the 16 GB card usable, 2 a 16 GB card that
+  is not, 1 something not measured.
+
 ## The harness's own request deadline (GitHub #138)
 
 Every `ignis-bench` subcommand drives its endpoint through one
