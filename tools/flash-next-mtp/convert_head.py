@@ -114,6 +114,13 @@ def hub_cache(ckpt):
     return f"F:/ai/models/{ckpt.repo.split('/')[1]}-ignis/work/state/hub"
 
 
+def source(ckpt, hub=None, weights_dir=None):
+    """The published weights, from the conversion's header cache and, for the files somebody downloaded, from
+    `weights_dir` (the trunk converter's --weights-dir)."""
+    import fetch
+    return fetch.Source(hub or hub_cache(ckpt), ckpt.repo, ckpt.revision, weights_dir=weights_dir)
+
+
 def text_config(src, ckpt):
     """The text config the fetched checkpoint publishes, which must be `ckpt`'s: a header cache is one
     checkpoint's, and another's would be read without a word."""
@@ -281,7 +288,6 @@ def write_tensors(d, weights):
 def cmd_run(a):
     import torch
     import container
-    import fetch
     import finish
     import preflight
     import mtp
@@ -312,7 +318,7 @@ def cmd_run(a):
     # Only the head is fetched; the token embedding is the main container's, as the engine
     # serves it (FP8 decoded).
     ta = time.time()
-    src = fetch.Source(a.hub or hub_cache(ckpt), ckpt.repo, ckpt.revision)
+    src = source(ckpt, a.hub, a.weights_dir)
     text = text_config(src, ckpt)
     weights = src.load(PREFIX)
     embed = container_tensor(container.Container(a.main), "embed_tokens.weight")
@@ -467,7 +473,6 @@ def cmd_alpha(a):
     --trunk main takes them from the main container (FP8), as the engine serves them."""
     import torch
     import container
-    import fetch
     import mtp
     import phase_a
     import preflight
@@ -477,7 +482,7 @@ def cmd_alpha(a):
     dev = "cuda"
     t0 = time.time()
     weights = quantized_head_weights(a.artifact, dev)
-    src = fetch.Source(a.hub or hub_cache(ckpt), ckpt.repo, ckpt.revision)
+    src = source(ckpt, a.hub, a.weights_dir)
     text = text_config(src, ckpt)
     if a.trunk == "bf16":
         embed, lm_head = src.get("model.language_model.embed_tokens.weight"), src.get("lm_head.weight")
@@ -565,6 +570,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     model = dict(default=checkpoint.FLASH_NEXT.name, choices=tuple(checkpoint.CHECKPOINTS))
     hub = dict(default=None, help="the fetcher's header cache (default: the checkpoint's conversion's)")
+    local = dict(default=None, help="files of the checkpoint already downloaded here: each whole one is read instead of the network")
     c = sub.add_parser("chunks", help="the calibration corpus as token files")
     c.add_argument("--ood-dir", required=True)
     c.add_argument("--windows-dir", required=True)
@@ -578,6 +584,7 @@ def main(argv=None):
     r.add_argument("--lock-owner", default=None)
     r.add_argument("--budget", type=float, default=3.0)
     r.add_argument("--hub", **hub)
+    r.add_argument("--weights-dir", **local)
     r.add_argument("--vram-gb", type=float, default=24.0)
     r.set_defaults(fn=cmd_run)
     v = sub.add_parser("verify", help="after packing: decode the sampled projections from the companion")
@@ -593,6 +600,7 @@ def main(argv=None):
     q.add_argument("--out", required=True)
     q.add_argument("--lock-owner", default=None)
     q.add_argument("--hub", **hub)
+    q.add_argument("--weights-dir", **local)
     q.add_argument("--trunk", choices=("bf16", "main"), default="bf16",
                    help="embed_tokens and lm_head: phase A's BF16 (AC2) or the main container's (served)")
     q.add_argument("--main", default=None, help="the main container, for --trunk main")

@@ -44,12 +44,11 @@ R1_MS, C_MS, D_MS, GO = 15.3, 3.8, 0.9, 1.20
 
 
 # ---------------------------------------------------------------------------------- inputs
-def fetch_head(model):
+def fetch_head(model, weights_dir=None):
     """The BF16 head of the checkpoint `model` and the trunk tensors it needs, into RAM, plus the
     text config."""
-    from fetch import Source
     ckpt = checkpoint.CHECKPOINTS[model]
-    src = Source(convert_head.hub_cache(ckpt), ckpt.repo, ckpt.revision)
+    src = convert_head.source(ckpt, weights_dir=weights_dir)
     text = convert_head.text_config(src, ckpt)
     began = time.time()
     weights = src.load("mtp.")
@@ -226,7 +225,7 @@ def check_against_hf(head, stacks, tokens, n=300, lasts=(150, 151, 152, 153)):
 # ---------------------------------------------------------------------------------- run
 def run(args):
     dev = "cuda"
-    text, weights, trunk = fetch_head(args.model)
+    text, weights, trunk = fetch_head(args.model, args.weights_dir)
     cfg = mtp.layer_config(text)
     head = mtp.Head(cfg, weights, trunk["embed"], trunk["lm_head"], device=dev)
     from transformers.models.qwen4_exp import modeling_qwen4_exp as hf
@@ -373,6 +372,8 @@ def main():
     r.add_argument("--model", default=checkpoint.FLASH_NEXT.name, choices=tuple(checkpoint.CHECKPOINTS))
     r.add_argument("--corpus", required=True)
     r.add_argument("--out", required=True)
+    r.add_argument("--weights-dir", default=None,
+                   help="files of the checkpoint already downloaded here: each whole one is read instead of the network")
     q = sub.add_parser("project")
     q.add_argument("--alpha", required=True)
     q.add_argument("--key", default=None, help="run key whose alphas project (default: the best alpha_1)")

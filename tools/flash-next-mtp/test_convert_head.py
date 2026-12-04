@@ -420,3 +420,13 @@ def test_the_experts_step_runs_without_autograd(ckpt, seeds):
     rec, err, hashes = ch._experts_step(Shim(), layer, None, None, None, "d", {})
     assert seen == [False, False, False] and torch.is_grad_enabled()
     assert err["moe_db"] == -20.0 and [h["class"] for h in hashes] == ["gu-2", "dn-2"]
+
+
+def test_the_published_weights_come_from_the_folder_of_downloaded_files_when_one_is_named(monkeypatch, ckpt):
+    import fetch
+    asked = []
+    monkeypatch.setattr(fetch, "Source", lambda *a, **k: asked.append((a, k)))
+    ch.source(ckpt, weights_dir="X")
+    ch.source(ckpt, hub="H")
+    assert asked == [((ch.hub_cache(ckpt), ckpt.repo, ckpt.revision), {"weights_dir": "X"}),
+                     (("H", ckpt.repo, ckpt.revision), {"weights_dir": None})]
