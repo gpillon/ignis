@@ -86,7 +86,8 @@ uint32_t moe_decode_tokens(const FlashNextModel &fn) {
 }
 
 ignis_moe_workspace moe_workspace(const FlashNextModel &fn) {
-  return ignis_moe_workspace{fn.moe_workspace->p, moe_decode_tokens(fn), fn.prefill_chunk_tokens, moe_decode_route()};
+  return ignis_moe_workspace{fn.moe_workspace->p, moe_decode_tokens(fn), fn.prefill_chunk_tokens, moe_decode_route(),
+                             fn.g.moe()};
 }
 
 }  // namespace
@@ -165,6 +166,7 @@ std::size_t prefill_vision_inputs_bytes(const FlashNextModel &fn) {
 
 Sizes plan_sizes(const FlashNextModel &fn) {
   const Geometry &g = fn.g;
+  const ignis_moe_geometry moe = g.moe();
   Sizes s;
   const auto chunk = static_cast<int32_t>(fn.prefill_chunk_tokens);
   const auto lanes = static_cast<int32_t>(fn.decode_lanes);
@@ -183,7 +185,7 @@ Sizes plan_sizes(const FlashNextModel &fn) {
   const std::size_t router = aligned(rows * g.experts_per_token * sizeof(int32_t)) +
                              aligned(rows * g.experts_per_token * sizeof(float)) +
                              aligned(rows * g.experts * sizeof(float));
-  s.moe = aligned(ignis_moe_workspace_bytes(moe_decode_tokens(fn), fn.prefill_chunk_tokens)) +
+  s.moe = aligned(ignis_moe_workspace_bytes(&moe, moe_decode_tokens(fn), fn.prefill_chunk_tokens)) +
           aligned(rows * g.hidden * sizeof(int64_t)) + 2 * router +
           aligned(rows * g.shared_intermediate * sizeof(__nv_bfloat16)) + aligned(rows * g.hidden * sizeof(float));
   // A round's logits, or a verify pass's: one row per column (the head writes them here).
@@ -257,9 +259,11 @@ std::string geometry_refusal(const Geometry &g) {
   if (const char *why = qsa::check_geometry(g)) return why;
   if (const char *why = sparse::check_geometry(g)) return why;
   if (const char *why = indexer::check_geometry(g)) return why;
-  if (g.hidden != IGNIS_MOE_HIDDEN || g.experts != IGNIS_MOE_EXPERTS || g.experts_per_token != IGNIS_MOE_TOP_K ||
-      g.expert_intermediate != IGNIS_MOE_INTERMEDIATE) {
-    return "the MoE ops are written for 512 experts, top-10, of 2560 -> 640 -> 2560";
+  const ignis_moe_geometry moe = g.moe();
+  if (ignis_moe_check_geometry(&moe) != 0) return ignis_moe_last_error();
+  if (g.shared_intermediate != g.expert_intermediate) {
+    return "the shared expert's width is " + std::to_string(g.shared_intermediate) + " and the routed experts' " +
+           std::to_string(g.expert_intermediate) + "; the MoE ops run one";
   }
   if (g.streams <= 0 || g.hc_rank <= 0) return "a hyper-connection geometry of no streams";
   if (g.ngram_layer < 0 || g.ngram_layer >= g.layers) return "the n-gram embedding's layer is not a layer";
@@ -322,6 +326,7 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
                 ninfer::DeviceArena &scratch, cudaStream_t stream, std::string *error,
                 const std::vector<MediaRun> *media) {
   const Geometry &g = fn.g;
+  const ignis_moe_geometry moe = g.moe();
   const Weights &w = *fn.weights;
   const int32_t rows = batch.rows();
   auto *residual = fn.residual->p;
@@ -420,7 +425,7 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     const int32_t shared_rc = run_beside(
         fn.shared_branch, stream,
         [&](cudaStream_t side) {
-          return ignis_moe_shared_expert(layer.moe.shared_gate, layer.moe.shared_up, layer.moe.shared_down, x,
+          return ignis_moe_shared_expert(&moe, layer.moe.shared_gate, layer.moe.shared_up, layer.moe.shared_down, x,
                                          static_cast<uint32_t>(rows), fn.shared_h->p, shared, side);
         },
         &branch_error);
@@ -440,8 +445,8 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     // was never read: the prefetch ranks the logits).
     const bool routed = fused(Fusion::Route);
     const bool select_in_step = routed && phase == IGNIS_RESIDENCY_DECODE;
-    if (select_in_step ? ignis_moe_router_logits(x, static_cast<uint32_t>(rows), layer.moe.router, logits, stream) != 0
-                       : ignis_moe_router(x, static_cast<uint32_t>(rows), layer.moe.router, ids, weights, logits,
+    if (select_in_step ? ignis_moe_router_logits(&moe, x, static_cast<uint32_t>(rows), layer.moe.router, logits, stream) != 0
+                       : ignis_moe_router(&moe, x, static_cast<uint32_t>(rows), layer.moe.router, ids, weights, logits,
                                           stream) != 0) {
       return fail_joined(where + " router", ignis_moe_last_error());
     }
@@ -459,8 +464,8 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     if (branch != nullptr) {
       const void *next_router = w.layers[static_cast<std::size_t>(l + 1)].moe.router;
       auto *lookahead_logits = static_cast<float *>(fn.lookahead_logits->p);
-      if ((routed ? ignis_moe_router_logits(x, static_cast<uint32_t>(rows), next_router, lookahead_logits, branch)
-                  : ignis_moe_router(x, static_cast<uint32_t>(rows), next_router,
+      if ((routed ? ignis_moe_router_logits(&moe, x, static_cast<uint32_t>(rows), next_router, lookahead_logits, branch)
+                  : ignis_moe_router(&moe, x, static_cast<uint32_t>(rows), next_router,
                                      static_cast<int32_t *>(fn.lookahead_ids->p),
                                      static_cast<float *>(fn.lookahead_weights->p), lookahead_logits, branch)) != 0) {
         return fail_joined(where + " lookahead router", ignis_moe_last_error());
@@ -526,12 +531,12 @@ int32_t fn_moe_experts_decode(const void *x, uint32_t rows, const int32_t *ids, 
   if (rows <= launch || launch == 0) {
     return ignis_moe_experts_decode(x, rows, ids, weights, slots, &workspace, acc, stream);
   }
+  const ignis_moe_geometry &moe = workspace.geometry;
   for (uint32_t first = 0; first < rows; first += launch) {
     const auto at = static_cast<std::size_t>(first);
-    if (ignis_moe_experts_decode(static_cast<const __nv_bfloat16 *>(x) + at * IGNIS_MOE_HIDDEN,
-                                 std::min(launch, rows - first), ids + at * IGNIS_MOE_TOP_K,
-                                 weights + at * IGNIS_MOE_TOP_K, slots, &workspace, acc + at * IGNIS_MOE_HIDDEN,
-                                 stream) != 0) {
+    if (ignis_moe_experts_decode(static_cast<const __nv_bfloat16 *>(x) + at * moe.hidden,
+                                 std::min(launch, rows - first), ids + at * moe.top_k, weights + at * moe.top_k, slots,
+                                 &workspace, acc + at * moe.hidden, stream) != 0) {
       return -1;
     }
   }
@@ -801,8 +806,13 @@ ignis_model_reservations reserved(const ignis_model &model) {
 int32_t finish_load(ignis_model &model, std::string *error) {
   FlashNextModel &fn = *model.flash_next;
   const Geometry &g = fn.g;
+  const ignis_moe_geometry moe = g.moe();
   if (fn.residency == nullptr) {
     *error = "a Flash-Next load needs its expert residency (ignis_model_load_options.residency)";
+    return -1;
+  }
+  if (ignis_residency_check_router(fn.residency, moe.experts, moe.top_k) != 0) {
+    *error = std::string("the expert residency does not fit the model: ") + ignis_residency_last_error();
     return -1;
   }
   model.hidden = static_cast<uint64_t>(g.hidden);
@@ -813,7 +823,7 @@ int32_t finish_load(ignis_model &model, std::string *error) {
   model.kv_format = fn.kv_format;
 
   // The MoE ops and the FP8 linear configure the device once, here, outside any capture.
-  if (ignis_moe_prepare() != 0) {
+  if (ignis_moe_prepare(&moe) != 0) {
     *error = std::string("ignis_moe_prepare: ") + ignis_moe_last_error();
     return -1;
   }
@@ -863,7 +873,7 @@ int32_t finish_load(ignis_model &model, std::string *error) {
     fn.slots = buffer(lanes * sizeof(int32_t));
     fn.positions = buffer(positions_bytes(fn));
     fn.ngram_rows = buffer(rows * g.ngram_heads * g.ngram_row_bytes());
-    fn.moe_workspace = buffer(ignis_moe_workspace_bytes(moe_decode_tokens(fn), fn.prefill_chunk_tokens));
+    fn.moe_workspace = buffer(ignis_moe_workspace_bytes(&moe, moe_decode_tokens(fn), fn.prefill_chunk_tokens));
     fn.moe_acc = buffer(rows * g.hidden * sizeof(int64_t));
     fn.router_ids = buffer(rows * g.experts_per_token * sizeof(int32_t));
     fn.router_weights = buffer(rows * g.experts_per_token * sizeof(float));

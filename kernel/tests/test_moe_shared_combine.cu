@@ -29,8 +29,8 @@ using namespace moe_test;
 
 namespace {
 
-constexpr int H = IGNIS_MOE_HIDDEN;
-constexpr int I = IGNIS_MOE_INTERMEDIATE;
+constexpr int H = static_cast<int>(kGeometry.hidden);
+constexpr int I = static_cast<int>(kGeometry.intermediate);
 
 void shared_arm(int tokens) {
   const Fp8Matrix g = make_fp8(5001, I, H, 0.003f), u = make_fp8(5002, I, H, 0.003f), d = make_fp8(5003, H, I, 0.004f);
@@ -42,7 +42,7 @@ void shared_arm(int tokens) {
   upload(du, u.payload);
   upload(dd, d.payload);
   upload(dx, x);
-  MOE_RC(ignis_moe_shared_expert(dg.p, du.p, dd.p, dx.p, tokens, dh.p, ds.as<float>(), nullptr));
+  MOE_RC(ignis_moe_shared_expert(&kGeometry, dg.p, du.p, dd.p, dx.p, tokens, dh.p, ds.as<float>(), nullptr));
   MOE_CUDA(cudaDeviceSynchronize());
   const auto h = download<uint16_t>(dh.p, static_cast<std::size_t>(tokens) * I);
   const auto s = download<float>(ds.p, static_cast<std::size_t>(tokens) * H);
@@ -96,7 +96,7 @@ void combine_arm(int tokens) {
   upload(dwg, wg);
   upload(ds, shared);
   upload(da, acc);
-  MOE_RC(ignis_moe_combine(da.as<int64_t>(), ds.as<float>(), dx.p, dwg.p, tokens, dout.p, nullptr));
+  MOE_RC(ignis_moe_combine(kGeometry.hidden, da.as<int64_t>(), ds.as<float>(), dx.p, dwg.p, tokens, dout.p, nullptr));
   MOE_CUDA(cudaDeviceSynchronize());
   const auto out = download<uint16_t>(dout.p, x.size());
   const auto after = download<int64_t>(da.p, acc.size());
@@ -128,7 +128,7 @@ void combine_arm(int tokens) {
     const int few = 3;
     upload(da, acc);
     DeviceBytes dfew(static_cast<std::size_t>(few) * H * 2);
-    MOE_RC(ignis_moe_combine(da.as<int64_t>(), ds.as<float>(), dx.p, dwg.p, few, dfew.p, nullptr));
+    MOE_RC(ignis_moe_combine(kGeometry.hidden, da.as<int64_t>(), ds.as<float>(), dx.p, dwg.p, few, dfew.p, nullptr));
     MOE_CUDA(cudaDeviceSynchronize());
     const auto narrow = download<uint16_t>(dfew.p, static_cast<std::size_t>(few) * H);
     int differ = 0;
@@ -143,7 +143,7 @@ void combine_arm(int tokens) {
 int main() {
   int devices = 0;
   MOE_CUDA(cudaGetDeviceCount(&devices));
-  MOE_RC(ignis_moe_prepare());
+  MOE_RC(ignis_moe_prepare(&kGeometry));
   std::printf("shared expert (FP8 SwiGLU, sigmoid gate) and combine\n");
   for (int tokens : {1, 3, 300}) shared_arm(tokens);
   for (int tokens : {1, 3, 4096}) combine_arm(tokens);

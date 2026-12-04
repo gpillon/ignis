@@ -12,6 +12,7 @@
 
 #include "ignis_moe.h"
 #include "ignis_residency.h"
+#include "moe_geometry.h"
 
 #include <cuda_runtime.h>
 
@@ -54,9 +55,10 @@ void check(bool ok, const std::string &what) {
 }
 
 constexpr uint32_t kLayers = 2;
-constexpr uint32_t kExperts = IGNIS_MOE_EXPERTS;
-constexpr uint32_t kHidden = IGNIS_MOE_HIDDEN;
-constexpr uint32_t kTopK = IGNIS_MOE_TOP_K;
+using moe_test::kGeometry;
+constexpr uint32_t kExperts = kGeometry.experts;
+constexpr uint32_t kHidden = kGeometry.hidden;
+constexpr uint32_t kTopK = kGeometry.top_k;
 constexpr uint32_t kMaxTokens = 3;
 constexpr uint64_t kRecord = 4096;
 
@@ -96,7 +98,7 @@ struct Outcome {
 
 int main() {
   CUDA_OK(cudaSetDevice(0));
-  API_OK(ignis_moe_prepare(), ignis_moe_last_error);
+  API_OK(ignis_moe_prepare(&kGeometry), ignis_moe_last_error);
   ignis_residency_desc desc{};
   desc.layers = kLayers;
   desc.experts = kExperts;
@@ -105,6 +107,7 @@ int main() {
   desc.max_tokens = kMaxTokens;
   desc.lookahead_width = 4;
   desc.prefill_lookahead_width = 4;
+  desc.top_k = kTopK;
   desc.prefetch_budget_one_row_bytes = IGNIS_RESIDENCY_NO_BUDGET;
   desc.staging_half_bytes = 2ull * kExperts * kRecord;
   desc.host_pool_bytes = static_cast<uint64_t>(kLayers) * 2 * kExperts * kRecord;
@@ -137,10 +140,10 @@ int main() {
   // One step on residency i: the router and the demand step (0), or the routed step (1).
   const auto step = [&](int i, uint32_t layer, uint32_t tokens, cudaStream_t s) {
     if (i == 0) {
-      if (ignis_moe_router(d_x, tokens, d_w, d_ids[0], d_weights[0], d_logits[0], s) != 0) return -1;
+      if (ignis_moe_router(&kGeometry, d_x, tokens, d_w, d_ids[0], d_weights[0], d_logits[0], s) != 0) return -1;
       return ignis_residency_step_demand(r[0], layer, IGNIS_RESIDENCY_DECODE, d_ids[0], tokens, s, nullptr);
     }
-    if (ignis_moe_router_logits(d_x, tokens, d_w, d_logits[1], s) != 0) return -1;
+    if (ignis_moe_router_logits(&kGeometry, d_x, tokens, d_w, d_logits[1], s) != 0) return -1;
     return ignis_residency_step_demand_routed(r[1], layer, IGNIS_RESIDENCY_DECODE, d_logits[1], d_ids[1],
                                               d_weights[1], tokens, s, nullptr);
   };

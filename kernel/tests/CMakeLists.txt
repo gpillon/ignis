@@ -947,20 +947,34 @@ foreach(name IN ITEMS trellis_decode moe_router moe_experts fp8_linear moe_share
     IGNIS_FLASH_NEXT_FIXTURE_DIR="${IGNIS_FLASH_NEXT_FIXTURE_DIR}")
   target_link_libraries(ignis_kernel_${name}_test PRIVATE ignis_kernel ignis_vendor)
   add_test(NAME ignis_kernel_${name}_test COMMAND ignis_kernel_${name}_test)
+  # The same test at Qwen4-35B-A3B's dimensions (moe_geometry.h, GitHub #798).
+  add_executable(ignis_kernel_${name}_qwen4_test test_${name}.cu)
+  target_compile_definitions(ignis_kernel_${name}_qwen4_test PRIVATE IGNIS_MOE_TEST_QWEN4
+    IGNIS_FLASH_NEXT_FIXTURE_DIR="${IGNIS_FLASH_NEXT_FIXTURE_DIR}")
+  target_link_libraries(ignis_kernel_${name}_qwen4_test PRIVATE ignis_kernel ignis_vendor)
+  add_test(NAME ignis_kernel_${name}_qwen4_test COMMAND ignis_kernel_${name}_qwen4_test)
 endforeach()
+# Which sizes the MoE ops take, and the refusal of every other set (GitHub #798). No GPU.
+add_executable(ignis_kernel_moe_geometry_test test_moe_geometry.cpp)
+target_link_libraries(ignis_kernel_moe_geometry_test PRIVATE ignis_kernel ignis_vendor)
+add_test(NAME ignis_kernel_moe_geometry_test COMMAND ignis_kernel_moe_geometry_test)
 # What the expert kernels trap on rather than read as weights or store as a finite wrong answer:
-# a selected slot with no record, an expert id outside [0, 512), a non-finite contribution. A
+# a selected slot with no record, an expert id past the model's, a non-finite contribution. A
 # trap kills the context, so each condition runs in its own process.
 add_executable(ignis_kernel_moe_slot_trap_test test_moe_slot_trap.cu)
 target_link_libraries(ignis_kernel_moe_slot_trap_test PRIVATE ignis_kernel ignis_vendor)
+add_executable(ignis_kernel_moe_slot_trap_qwen4_test test_moe_slot_trap.cu)
+target_compile_definitions(ignis_kernel_moe_slot_trap_qwen4_test PRIVATE IGNIS_MOE_TEST_QWEN4)
+target_link_libraries(ignis_kernel_moe_slot_trap_qwen4_test PRIVATE ignis_kernel ignis_vendor)
 foreach(mode IN ITEMS decode prefill decode-id prefill-id decode-nan decode-clusters decode-id-clusters
                      decode-nan-clusters decode-registers decode-id-registers decode-nan-registers)
   add_test(NAME ignis_kernel_moe_slot_trap_${mode}_test COMMAND ignis_kernel_moe_slot_trap_test ${mode})
+  add_test(NAME ignis_kernel_moe_slot_trap_qwen4_${mode}_test COMMAND ignis_kernel_moe_slot_trap_qwen4_test ${mode})
 endforeach()
 # The decode route's other implementations (IGNIS_MOE_DECODE_CLUSTERS, one thread-block cluster
 # per expert; IGNIS_MOE_DECODE_REGISTERS, the ticket kernel before #306) held to the same tests as
 # the default.
-foreach(name IN ITEMS moe_experts moe_block)
+foreach(name IN ITEMS moe_experts moe_block moe_experts_qwen4 moe_block_qwen4)
   add_test(NAME ignis_kernel_${name}_clusters_test COMMAND ignis_kernel_${name}_test clusters)
   add_test(NAME ignis_kernel_${name}_registers_test COMMAND ignis_kernel_${name}_test registers)
 endforeach()
@@ -1067,6 +1081,13 @@ target_include_directories(ignis_kernel_flash_next_hc_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(ignis_kernel_flash_next_hc_test PRIVATE ignis_kernel ignis_vendor)
 add_test(NAME ignis_kernel_flash_next_hc_test COMMAND ignis_kernel_flash_next_hc_test)
+# At Qwen4-35B-A3B's hidden size, where the folded combine is another kernel (GitHub #798).
+add_executable(ignis_kernel_flash_next_hc_qwen4_test test_flash_next_hc.cu)
+target_compile_definitions(ignis_kernel_flash_next_hc_qwen4_test PRIVATE IGNIS_MOE_TEST_QWEN4)
+target_include_directories(ignis_kernel_flash_next_hc_qwen4_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(ignis_kernel_flash_next_hc_qwen4_test PRIVATE ignis_kernel ignis_vendor)
+add_test(NAME ignis_kernel_flash_next_hc_qwen4_test COMMAND ignis_kernel_flash_next_hc_qwen4_test)
 # Its microbenchmark at the model's geometry and formats (GitHub #306): a tool, NOT a CTest.
 add_executable(ignis_kernel_flash_next_hc_bench bench_flash_next_hc.cu)
 target_include_directories(ignis_kernel_flash_next_hc_bench
@@ -1109,6 +1130,14 @@ foreach(name IN ITEMS gdn qsa side_branch verify moe_rows rope mtp)
   add_test(NAME ignis_kernel_flash_next_${name}_test COMMAND ignis_kernel_flash_next_${name}_test)
 endforeach()
 
+# The verify round's MoE at Qwen4-35B-A3B's dimensions (GitHub #798).
+add_executable(ignis_kernel_flash_next_moe_rows_qwen4_test test_flash_next_moe_rows.cu)
+target_compile_definitions(ignis_kernel_flash_next_moe_rows_qwen4_test PRIVATE IGNIS_MOE_TEST_QWEN4)
+target_include_directories(ignis_kernel_flash_next_moe_rows_qwen4_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(ignis_kernel_flash_next_moe_rows_qwen4_test PRIVATE ignis_kernel ignis_vendor)
+add_test(NAME ignis_kernel_flash_next_moe_rows_qwen4_test COMMAND ignis_kernel_flash_next_moe_rows_qwen4_test)
+
 # GitHub #301 (spec flash-next/03): OURS -- the expert residency miss path measured (copy
 # engine against SM-driven copies from mapped pinned memory). A timing is a finding, not a
 # pass/fail, so a tool and NOT registered with CTest. CUDA runtime only.
@@ -1124,12 +1153,16 @@ add_executable(ignis_kernel_residency_trace_test test_residency_trace.cu)
 target_compile_definitions(ignis_kernel_residency_trace_test PRIVATE
   IGNIS_RESIDENCY_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/residency/trace_v1.txt"
   IGNIS_RESIDENCY_REBALANCE_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/residency/trace_rebalance_v1.txt"
+  IGNIS_RESIDENCY_TOP8_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/residency/trace_top8_v1.txt"
   IGNIS_RESIDENCY_LEND_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/residency/trace_lend_v1.txt")
 target_link_libraries(ignis_kernel_residency_trace_test PRIVATE ignis_kernel ignis_vendor)
 add_test(NAME ignis_kernel_residency_trace_test COMMAND ignis_kernel_residency_trace_test)
 add_test(NAME ignis_kernel_residency_graph_test COMMAND ignis_kernel_residency_trace_test graph)
 add_test(NAME ignis_kernel_residency_split_test COMMAND ignis_kernel_residency_trace_test split)
 add_test(NAME ignis_kernel_residency_graph_split_test COMMAND ignis_kernel_residency_trace_test graph split)
+# Qwen4-35B-A3B selects eight experts a token (GitHub #798): fixtures/residency/trace_top8_v1.txt.
+add_test(NAME ignis_kernel_residency_top8_test COMMAND ignis_kernel_residency_trace_test top8)
+add_test(NAME ignis_kernel_residency_top8_graph_split_test COMMAND ignis_kernel_residency_trace_test top8 graph split)
 # The class pools rebalancing (vram.expert_rebalance): fixtures/residency/trace_rebalance_v1.txt, the
 # same checks with each round's rebalance in the outcomes, the LRU slots per class after every step,
 # and the slot table over extents another class cut (the relocated records' bytes among them).
@@ -1170,6 +1203,13 @@ add_test(NAME ignis_kernel_residency_pinned_test COMMAND ignis_kernel_residency_
 add_executable(ignis_kernel_residency_routed_test test_residency_routed.cu)
 target_link_libraries(ignis_kernel_residency_routed_test PRIVATE ignis_kernel ignis_vendor)
 add_test(NAME ignis_kernel_residency_routed_test COMMAND ignis_kernel_residency_routed_test)
+# The three above at Qwen4-35B-A3B's 256 experts, eight a token (GitHub #798).
+foreach(name IN ITEMS device_only pinned routed)
+  add_executable(ignis_kernel_residency_${name}_qwen4_test test_residency_${name}.cu)
+  target_compile_definitions(ignis_kernel_residency_${name}_qwen4_test PRIVATE IGNIS_MOE_TEST_QWEN4)
+  target_link_libraries(ignis_kernel_residency_${name}_qwen4_test PRIVATE ignis_kernel ignis_vendor)
+  add_test(NAME ignis_kernel_residency_${name}_qwen4_test COMMAND ignis_kernel_residency_${name}_qwen4_test)
+endforeach()
 
 # GitHub #302 (spec flash-next/04, slice S4): OURS -- the n-gram embedding's device side
 # (kernel/src/flash_next/ngram.cu) at the real geometry, against transformers'
@@ -1443,6 +1483,12 @@ set(ignis_sm120a_only_tests
   ignis_kernel_moe_slot_trap_decode-nan-clusters_test
   ignis_kernel_moe_experts_clusters_test
   ignis_kernel_moe_block_clusters_test
+  ignis_kernel_moe_decode_routes_qwen4_test
+  ignis_kernel_moe_slot_trap_qwen4_decode-clusters_test
+  ignis_kernel_moe_slot_trap_qwen4_decode-id-clusters_test
+  ignis_kernel_moe_slot_trap_qwen4_decode-nan-clusters_test
+  ignis_kernel_moe_experts_qwen4_clusters_test
+  ignis_kernel_moe_block_qwen4_clusters_test
   ignis_kernel_fp8_exception_arms_test
   ignis_kernel_image_gemm_test
   ignis_kernel_image_attn_test

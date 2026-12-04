@@ -398,7 +398,12 @@ static_assert(kThreads == ignis_moe::kCombineThreads, "the folded combine's gate
 // Dynamic shared memory: the rows' normed stream, tokens * width BF16.
 enum PendingKind : int { kNothing = 0, kInject = 1, kCombine = 2 };
 
-template <bool kFp8, PendingKind kPending>
+// The hidden widths a combine folds at: the MoE geometries' (ignis_moe.h).
+constexpr int32_t kFlashNextHidden = ignis_moe::kFlashNext.hidden;
+constexpr int32_t kQwen4Hidden = ignis_moe::kQwen4.hidden;
+
+// kCombineHidden: the width of a folded combine's gate (the model's hidden width), 0 without one.
+template <bool kFp8, PendingKind kPending, int kCombineHidden>
 __global__ void hc_norm_down(const __nv_bfloat16 *__restrict__ hidden, const __nv_bfloat16 *__restrict__ w_norm,
                              const __nv_bfloat16 *__restrict__ inject, const void *__restrict__ w_down,
                              __nv_bfloat16 *__restrict__ normed, float *__restrict__ inject_part,
@@ -420,7 +425,7 @@ __global__ void hc_norm_down(const __nv_bfloat16 *__restrict__ hidden, const __n
       const std::int64_t row = static_cast<std::int64_t>(t) * width;
       float gate = 0.0F;
       if constexpr (kPending == kCombine) {
-        gate = ignis_moe::combine_gate(p.x + row, p.w_gate, partial, &gate_slot);
+        gate = ignis_moe::combine_gate<kCombineHidden>(p.x + row, p.w_gate, partial, &gate_slot);
       }
       const float injection = __ldg(p.inj + t * streams + s);
       // The combine's BF16 row, as combine_kernel stores it.
@@ -461,9 +466,13 @@ __global__ void hc_norm_down(const __nv_bfloat16 *__restrict__ hidden, const __n
 
 // The fused down kernel of a weight format for a pending kind.
 template <bool kFp8>
-decltype(&hc_norm_down<kFp8, kNothing>) norm_down_kernel(PendingKind kind) {
-  return kind == kNothing ? hc_norm_down<kFp8, kNothing>
-                          : kind == kInject ? hc_norm_down<kFp8, kInject> : hc_norm_down<kFp8, kCombine>;
+decltype(&hc_norm_down<kFp8, kNothing, 0>) norm_down_kernel(PendingKind kind, int32_t hidden) {
+  if (kind == kNothing) return hc_norm_down<kFp8, kNothing, 0>;
+  if (kind == kInject) return hc_norm_down<kFp8, kInject, 0>;
+  // fn_hc_mix_after refuses a combine at any other width.
+  if (hidden == kFlashNextHidden) return hc_norm_down<kFp8, kCombine, kFlashNextHidden>;
+  if (hidden == kQwen4Hidden) return hc_norm_down<kFp8, kCombine, kQwen4Hidden>;
+  return nullptr;
 }
 
 // The decode route folds the norm into its down launch unless switched off (fusion.h,
@@ -706,8 +715,8 @@ int32_t fn_hc_flush(const Geometry &g, const PendingInject &pending, void *hidde
     return 0;
   }
   if (pending.acc != nullptr &&
-      ignis_moe_combine(pending.acc, pending.shared, pending.x, pending.w_gate, static_cast<uint32_t>(rows), pending.y,
-                        stream) != 0) {
+      ignis_moe_combine(static_cast<uint32_t>(g.hidden), pending.acc, pending.shared, pending.x, pending.w_gate,
+                        static_cast<uint32_t>(rows), pending.y, stream) != 0) {
     fn_set_error(std::string("the MoE combine: ") + ignis_moe_last_error());
     return -1;
   }
@@ -724,7 +733,7 @@ int32_t fn_hc_mix_after(const Geometry &g, const HcWeights &w, const PendingInje
   }
   if (pending.y == nullptr || pending.inj == inj || pending.y == x || pending.y == hidden ||
       (pending.acc != nullptr && (pending.shared == nullptr || pending.x == nullptr || pending.w_gate == nullptr ||
-                                  g.hidden != IGNIS_MOE_HIDDEN))) {
+                                  (g.hidden != kFlashNextHidden && g.hidden != kQwen4Hidden)))) {
     fn_set_error("fn_hc_mix_after: a pending inject needs y and the combine's operands (at the MoE's hidden width), "
                  "and its injection weights and y apart from the mix's outputs");
     return -1;
@@ -813,7 +822,7 @@ int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t r
         const std::size_t fused_bytes = static_cast<std::size_t>(n) * g.hidden * sizeof(__nv_bfloat16);
         const auto *norm_w = static_cast<const __nv_bfloat16 *>(w.hc_norm);
         const PendingKind kind = pending.inj == nullptr ? kNothing : pending.acc == nullptr ? kInject : kCombine;
-        const auto kernel = down_fp8 ? norm_down_kernel<true>(kind) : norm_down_kernel<false>(kind);
+        const auto kernel = down_fp8 ? norm_down_kernel<true>(kind, g.hidden) : norm_down_kernel<false>(kind, g.hidden);
         kernel<<<fused_grid, kThreads, fused_bytes, stream>>>(in, norm_w, block_inject, w.mix_down.data, normed,
                                                               inject_part, down_part, g.hc_rank, g.streams, g.hidden, n,
                                                               g.rms_norm_eps, pending);

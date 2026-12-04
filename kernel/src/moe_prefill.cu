@@ -22,7 +22,6 @@
 // blocks beyond its rows skip their MMAs. Everything is deterministic: a row's result does not depend on the
 // other rows of its tile, and the cross-expert sum is integer.
 
-#include "moe_common.cuh"
 #include "moe_workspace.cuh"
 #include "trellis_decode.cuh"
 
@@ -30,7 +29,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-namespace ignis_moe {
+namespace ignis_moe::IGNIS_MOE_SET {
 namespace {
 
 constexpr int kThreads = 256;
@@ -447,17 +446,11 @@ int32_t prepare_prefill() {
   return 0;
 }
 
-}  // namespace ignis_moe
-
-using namespace ignis_moe;
-
-extern "C" int32_t ignis_moe_experts_prefill(const void *x, uint32_t tokens, const int32_t *ids,
-                                             const float *weights, const struct ignis_moe_slot *slots,
-                                             const struct ignis_moe_workspace *workspace, int64_t *acc, void *stream) {
+int32_t experts_prefill(const void *x, uint32_t tokens, const int32_t *ids, const float *weights,
+                        const ignis_moe_slot *slots, const ignis_moe_workspace *workspace, int64_t *acc, void *stream) {
   if (x == nullptr || ids == nullptr || weights == nullptr || slots == nullptr || acc == nullptr) {
     return fail("ignis_moe_experts_prefill: NULL pointer");
   }
-  if (check_workspace("ignis_moe_experts_prefill", workspace) != 0) return -1;
   if (tokens == 0 || tokens > workspace->prefill_tokens) {
     return fail("ignis_moe_experts_prefill: tokens must be 1.." + std::to_string(workspace->prefill_tokens) +
                 " (the workspace's prefill_tokens)");
@@ -490,3 +483,5 @@ extern "C" int32_t ignis_moe_experts_prefill(const void *x, uint32_t tokens, con
   prefill_down_kernel<<<dim3(items, kDownBlocks), kThreads, kSmemBytes, s>>>(p);
   return check_launch("ignis_moe_experts_prefill (down)");
 }
+
+}  // namespace ignis_moe::IGNIS_MOE_SET

@@ -3,18 +3,18 @@
 #ifndef IGNIS_MOE_WORKSPACE_CUH
 #define IGNIS_MOE_WORKSPACE_CUH
 
-#include "moe_common.cuh"
+#include "moe_set.cuh"
 
 #include <cstddef>
 #include <cstdint>
 
-namespace ignis_moe {
+namespace ignis_moe::IGNIS_MOE_SET {
 
 constexpr int kDecodeMaxTokens = IGNIS_MOE_DECODE_MAX_TOKENS;
 constexpr int kDecodeMaxUnique = kDecodeMaxTokens * kTopK;  // distinct experts in one decode call
-constexpr int kGateUpBlocks = kInter / 128;                  // 5 output blocks of gate (and of up)
-constexpr int kDownBlocks = kHidden / 128;                   // 20 output blocks of down
-constexpr int kDecodeSplits = 4;                             // k-splits of a gate/up unit (640 each)
+constexpr int kGateUpBlocks = kInter / 128;                  // output blocks of gate (and of up): 5 on Flash-Next
+constexpr int kDownBlocks = kHidden / 128;                   // output blocks of down: 20
+constexpr int kDecodeSplits = 4;                             // k-splits of a gate/up unit (hidden / 4 each)
 
 inline std::size_t align256(std::size_t v) { return (v + 255) / 256 * 256; }
 
@@ -41,6 +41,7 @@ inline uint32_t max_items(uint32_t tokens) {
   return assignments / kTileRows + partial;
 }
 
+// The sizes in the comments are Flash-Next's.
 struct WorkspaceLayout {
   std::size_t decode_counters = 0;
   std::size_t decode_gate_up = 0;   // int64 [10 D][D][1280], fixed point (D = decode tokens)
@@ -78,21 +79,6 @@ inline WorkspaceLayout workspace_layout(uint32_t decode_tokens, uint32_t max_tok
   return l;
 }
 
-// 0 when the description is usable, else -1 with the reason recorded for `op`.
-inline int32_t check_workspace(const char *op, const ignis_moe_workspace *ws) {
-  if (ws == nullptr || ws->base == nullptr) return fail(std::string(op) + ": workspace is NULL");
-  if (ws->decode_tokens == 0 || ws->decode_tokens > static_cast<uint32_t>(kDecodeMaxTokens)) {
-    return fail(std::string(op) + ": workspace decode_tokens must be 1.." + std::to_string(kDecodeMaxTokens));
-  }
-  if (ws->prefill_tokens == 0) return fail(std::string(op) + ": workspace prefill_tokens must be at least 1");
-  if (ws->decode_route != IGNIS_MOE_DECODE_TICKETS && ws->decode_route != IGNIS_MOE_DECODE_CLUSTERS &&
-      ws->decode_route != IGNIS_MOE_DECODE_REGISTERS) {
-    return fail(std::string(op) + ": workspace decode_route " + std::to_string(ws->decode_route) +
-                " is none of IGNIS_MOE_DECODE_TICKETS, IGNIS_MOE_DECODE_CLUSTERS, IGNIS_MOE_DECODE_REGISTERS");
-  }
-  return 0;
-}
-
-}  // namespace ignis_moe
+}  // namespace ignis_moe::IGNIS_MOE_SET
 
 #endif  // IGNIS_MOE_WORKSPACE_CUH

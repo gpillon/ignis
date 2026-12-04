@@ -1,7 +1,8 @@
-// ignis kernel leaf: Flash-Next's routed experts for 1..8 decode tokens, in ONE launch for all
+// ignis kernel leaf: the routed experts for 1..8 decode tokens, in ONE launch for all
 // experts and all four K -- OURS (kernel/include/ignis_moe.h): the register kernel, the whole of
 // IGNIS_MOE_DECODE_REGISTERS and the tickets route past the staged kernel's 4 tokens
-// (moe_decode_staged.cu); ignis_moe_experts_decode's dispatch lives here.
+// (moe_decode_staged.cu); ignis_moe_experts_decode's dispatch lives here. The numbers below are
+// Flash-Next's; the sizes are the compiled set's (moe_set.cuh).
 //
 // The launch is a persistent grid (two CTAs per SM) that takes work units by ticket from a
 // counter in the workspace, each CTA one ticket ahead of the unit it is running. Every unit is
@@ -45,13 +46,14 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-namespace ignis_moe {
+namespace ignis_moe::IGNIS_MOE_SET {
 namespace {
 
 constexpr int kThreads = 256;
 constexpr int kWarps = kThreads / 32;
-constexpr int kSplitK = kHidden / kDecodeSplits;  // 640: the k range of every unit, both kinds
-constexpr int kKTiles = kSplitK / 16;              // 40
+constexpr int kSplitK = kHidden / kDecodeSplits;  // the k range of every unit, both kinds (640 on Flash-Next)
+static_assert(kSplitK == kInter, "gate/up and down units are one shape");
+constexpr int kKTiles = kSplitK / 16;              // 40 on Flash-Next
 constexpr int kAStride = kSplitK + 8;              // fp16 per A row, padded off the bank stride
 
 struct Shared {
@@ -380,9 +382,6 @@ __global__ void __launch_bounds__(kThreads, 2) experts_decode_kernel(Params p) {
 }
 
 }  // namespace
-}  // namespace ignis_moe
-
-namespace ignis_moe {
 
 int32_t prepare_decode(int *grid) {
   int device = 0, sms = 0, per_sm = 0;
@@ -397,51 +396,12 @@ int32_t prepare_decode(int *grid) {
   return 0;
 }
 
-}  // namespace ignis_moe
-
-using namespace ignis_moe;
-
-extern "C" uint64_t ignis_moe_workspace_bytes(uint32_t decode_tokens, uint32_t prefill_tokens) {
-  return workspace_layout(decode_tokens, prefill_tokens).total;
-}
-
-extern "C" int32_t ignis_moe_plan_bytes(uint32_t decode_tokens, uint32_t prefill_tokens, struct ignis_moe_plan *plan) {
-  if (plan == nullptr) return fail("ignis_moe_plan_bytes: plan is NULL");
-  if (decode_tokens == 0 || decode_tokens > static_cast<uint32_t>(kDecodeMaxTokens) || prefill_tokens == 0) {
-    return fail("ignis_moe_plan_bytes: decode_tokens must be 1.." + std::to_string(kDecodeMaxTokens) +
-                " and prefill_tokens at least 1");
-  }
-  const uint64_t t = decode_tokens > prefill_tokens ? decode_tokens : prefill_tokens;
-  plan->workspace = align256(workspace_layout(decode_tokens, prefill_tokens).total);
-  plan->acc = align256(t * kHidden * 8);
-  plan->router = align256(t * kTopK * 4) + align256(t * kTopK * 4) + align256(t * kExperts * 4);
-  plan->shared = align256(t * kInter * 2) + align256(t * kHidden * 4);
-  plan->total = plan->workspace + plan->acc + plan->router + plan->shared;
-  return 0;
-}
-
-extern "C" int32_t ignis_moe_workspace_init(const struct ignis_moe_workspace *workspace, int64_t *acc, void *stream) {
-  if (check_workspace("ignis_moe_workspace_init", workspace) != 0) return -1;
-  if (acc == nullptr) return fail("ignis_moe_workspace_init: acc is NULL");
-  if (ignis_moe_prepare() != 0) return -1;
-  const cudaStream_t s = static_cast<cudaStream_t>(stream);
-  const uint64_t rows = workspace->decode_tokens > workspace->prefill_tokens ? workspace->decode_tokens : workspace->prefill_tokens;
-  cudaError_t err =
-      cudaMemsetAsync(workspace->base, 0, workspace_layout(workspace->decode_tokens, workspace->prefill_tokens).total, s);
-  if (err == cudaSuccess) err = cudaMemsetAsync(acc, 0, rows * kHidden * sizeof(int64_t), s);
-  if (err != cudaSuccess) return fail(std::string("ignis_moe_workspace_init: ") + cudaGetErrorString(err));
-  return 0;
-}
-
-namespace {
-
 int32_t experts_decode(const char *op, const void *x, uint32_t tokens, const int32_t *ids, const float *weights,
                        const struct ignis_moe_slot *slots, const struct ignis_moe_workspace *workspace, int64_t *acc,
                        unsigned long long *trace, void *stream) {
   if (x == nullptr || ids == nullptr || weights == nullptr || slots == nullptr || acc == nullptr) {
     return fail(std::string(op) + ": NULL pointer");
   }
-  if (check_workspace(op, workspace) != 0) return -1;
   if (tokens == 0 || tokens > workspace->decode_tokens) {
     return fail(std::string(op) + ": tokens must be 1.." + std::to_string(workspace->decode_tokens) +
                 " (the workspace's decode_tokens)");
@@ -487,18 +447,4 @@ int32_t experts_decode(const char *op, const void *x, uint32_t tokens, const int
   return check_launch(op);
 }
 
-}  // namespace
-
-extern "C" int32_t ignis_moe_experts_decode(const void *x, uint32_t tokens, const int32_t *ids,
-                                            const float *weights, const struct ignis_moe_slot *slots,
-                                            const struct ignis_moe_workspace *workspace, int64_t *acc, void *stream) {
-  return experts_decode("ignis_moe_experts_decode", x, tokens, ids, weights, slots, workspace, acc, nullptr, stream);
-}
-
-extern "C" int32_t ignis_moe_experts_decode_trace(const void *x, uint32_t tokens, const int32_t *ids, const float *weights,
-                                                  const struct ignis_moe_slot *slots,
-                                                  const struct ignis_moe_workspace *workspace, int64_t *acc,
-                                                  unsigned long long *trace, void *stream) {
-  if (trace == nullptr) return fail("ignis_moe_experts_decode_trace: trace is NULL");
-  return experts_decode("ignis_moe_experts_decode_trace", x, tokens, ids, weights, slots, workspace, acc, trace, stream);
-}
+}  // namespace ignis_moe::IGNIS_MOE_SET

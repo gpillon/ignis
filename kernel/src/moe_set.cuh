@@ -1,0 +1,84 @@
+// ignis kernel leaf: the sizes one compiled set of MoE ops is written for, and what its sources
+// share -- OURS (see kernel/include/ignis_moe.h).
+//
+// The sources that include this header (moe_set.cu, moe_decode.cu, moe_decode_staged.cu,
+// moe_decode_cluster.cu, moe_prefill.cu, moe_router.cu) are compiled once per geometry
+// (kernel/CMakeLists.txt, GitHub #798): the sizes are compile-time constants because the kernels'
+// grids, unroll counts and shared memory are written from them. IGNIS_MOE_SET_QWEN4_35B_A3B, the
+// compile definition of the second set, picks it; each set's code lives in its own namespace.
+#ifndef IGNIS_MOE_SET_CUH
+#define IGNIS_MOE_SET_CUH
+
+#include "moe_common.cuh"
+
+#if defined(IGNIS_MOE_SET_QWEN4_35B_A3B)
+#define IGNIS_MOE_SET qwen4_35b_a3b
+#define IGNIS_MOE_SET_NAME "Qwen4-35B-A3B"
+#define IGNIS_MOE_SET_GEOMETRY IGNIS_MOE_QWEN4_35B_A3B
+#else
+#define IGNIS_MOE_SET flash_next
+#define IGNIS_MOE_SET_NAME "Flash-Next"
+#define IGNIS_MOE_SET_GEOMETRY IGNIS_MOE_FLASH_NEXT
+#endif
+
+namespace ignis_moe::IGNIS_MOE_SET {
+
+constexpr ignis_moe_geometry kGeometry = IGNIS_MOE_SET_GEOMETRY;
+constexpr int kHidden = static_cast<int>(kGeometry.hidden);
+constexpr int kExperts = static_cast<int>(kGeometry.experts);
+constexpr int kTopK = static_cast<int>(kGeometry.top_k);
+constexpr int kInter = static_cast<int>(kGeometry.intermediate);
+constexpr int kGateUpOut = 2 * kInter;
+static_assert(kExperts <= IGNIS_MOE_MAX_EXPERTS && kTopK <= IGNIS_MOE_MAX_TOP_K, "the geometries' maxima");
+
+// ---- per-device preparation (host) -----------------------------------------------------------
+
+// What ignis_moe_prepare records for a device: the register ticket kernel's grid (0: not
+// prepared), the staged kernel's grid, and the cluster decode route's CTAs per cluster (0: the
+// device runs none). require_prepared fails the op, naming it, on a device nobody prepared;
+// nothing configures itself lazily, so an op's first call inside a stream capture is like any
+// other.
+struct DecodeLaunch {
+  int grid = 0;
+  int staged_grid = 0;
+  int cluster_size = 0;
+};
+int32_t require_prepared(const char *op, DecodeLaunch *decode);
+// Each translation unit's share of ignis_moe_prepare: its kernels' attributes.
+int32_t prepare_router();
+int32_t prepare_prefill();
+int32_t prepare_decode(int *grid);
+int32_t prepare_decode_staged(int *grid);
+// The cluster route (moe_decode_cluster.cu): 16 CTAs per expert where the device co-schedules
+// a token's kTopK such clusters, else 8, else 0 (the route is then refused); never fails.
+void prepare_decode_clusters(int *cluster_size);
+int32_t decode_clusters(int cluster_size, const __nv_bfloat16 *x, int tokens, const int32_t *ids,
+                        const float *weights, const ignis_moe_slot *slots, long long *acc,
+                        cudaStream_t stream);
+// The staged kernel (moe_decode_staged.cu): the tickets route's 1..kStagedMaxTokens tokens.
+struct DecodeCounters;
+int32_t decode_staged(int grid, const __nv_bfloat16 *x, int tokens, const int32_t *ids, const float *weights,
+                      const ignis_moe_slot *slots, DecodeCounters *counters, int cap, long long *gate_up,
+                      long long *acc, unsigned long long *trace, cudaStream_t stream);
+
+// ---- slots -----------------------------------------------------------------------------------
+
+// An expert id the router could not have produced traps: it would index outside the slot table
+// and the grouping buffers.
+__device__ __forceinline__ void check_expert(int expert) {
+  if (static_cast<unsigned>(expert) >= static_cast<unsigned>(kExperts)) { __trap(); }
+}
+
+// The slot of (expert, projection), trapped if it is not resident: a selected projection without
+// a record is a residency bug, and reading it as weights would only hide it.
+__device__ __forceinline__ ignis_moe_slot load_slot(const ignis_moe_slot *slots, int expert,
+                                                    int projection) {
+  check_expert(expert);
+  const ignis_moe_slot s = slots[expert * 2 + projection];
+  if (s.record == nullptr || !valid_k2(s.k2)) { __trap(); }
+  return s;
+}
+
+}  // namespace ignis_moe::IGNIS_MOE_SET
+
+#endif  // IGNIS_MOE_SET_CUH

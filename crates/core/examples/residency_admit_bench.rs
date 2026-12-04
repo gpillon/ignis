@@ -121,6 +121,7 @@ fn main() {
         max_tokens: 8,
         lookahead_width: 4,
         prefill_lookahead_width: 4,
+        top_k: 10,
         prefetch_budget_one_row_bytes: NO_BUDGET,
         prefetch_budget_per_row_bytes: 0,
         // As the load's: a device-only residency stages nothing (GitHub #329 item 2).

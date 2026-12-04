@@ -148,12 +148,14 @@ struct ignis_residency_lend_desc {
 
 struct ignis_residency_desc {
   uint32_t layers;
-  uint32_t experts;                                  /* <= IGNIS_MOE_EXPERTS */
+  uint32_t experts;                                  /* <= IGNIS_MOE_MAX_EXPERTS */
   uint32_t capacity[IGNIS_RESIDENCY_CLASSES];        /* slots per class (< 2^20) */
   uint64_t record_bytes[IGNIS_RESIDENCY_CLASSES];    /* one record, a multiple of 16 */
   uint32_t max_tokens;          /* most tokens a step serves: decode lanes or the prefill chunk */
   uint32_t lookahead_width;     /* W: experts taken from each lookahead row; 0 = none */
   uint32_t prefill_lookahead_width; /* the same for a prefill step's rows (<= W); 0 = none */
+  uint32_t top_k;               /* experts a token selects: the width of a step's `ids` rows (<= experts and
+                                 * IGNIS_MOE_MAX_TOP_K; 0 is refused) */
   uint64_t prefetch_budget_one_row_bytes; /* a one-row decode step's prefetch budget, or
                                            * IGNIS_RESIDENCY_NO_BUDGET */
   uint64_t prefetch_budget_per_row_bytes; /* added per further row of a decode step's lookahead
@@ -179,6 +181,7 @@ static_assert(sizeof(struct ignis_residency_lend_desc) == 40 && offsetof(struct 
               "ignis_residency_lend_desc drifted from crates/core/src/residency/device.rs LendDesc");
 static_assert(sizeof(struct ignis_residency_desc) == 288 && offsetof(struct ignis_residency_desc, lend) == 248 &&
                   offsetof(struct ignis_residency_desc, prefill_lookahead_width) == 112 &&
+                  offsetof(struct ignis_residency_desc, top_k) == 116 &&
                   offsetof(struct ignis_residency_desc, prefetch_budget_one_row_bytes) == 120 &&
                   offsetof(struct ignis_residency_desc, prefetch_budget_per_row_bytes) == 128 &&
                   offsetof(struct ignis_residency_desc, copy_blocks) == 152 &&
@@ -213,6 +216,10 @@ struct ignis_residency;
 int32_t ignis_residency_create(const struct ignis_residency_desc *desc, const uint8_t *k2,
                                const uint64_t *pool_offsets, struct ignis_residency **out);
 
+/* 0 when the residency was created for `experts` experts a layer and `top_k` a token, else -1 with both
+ * named: a load whose model has other sizes than its residency's desc would index another layout. */
+int32_t ignis_residency_check_router(const struct ignis_residency *r, uint32_t experts, uint32_t top_k);
+
 /* Frees everything `create` reserved; waits for its work first. NULL is a no-op. */
 void ignis_residency_free(struct ignis_residency *r);
 
@@ -243,7 +250,7 @@ int32_t ignis_residency_admit(struct ignis_residency *r, const uint32_t *keys, u
                               const uint8_t *src, const uint64_t *src_offsets);
 int32_t ignis_residency_admit_finish(struct ignis_residency *r);
 
-/* One layer step. `ids` is the router's selection, device int32 `[tokens][IGNIS_MOE_TOP_K]`
+/* One layer step. `ids` is the router's selection, device int32 `[tokens][top_k]`
  * (decode: one row per lane; prefill: one per token of the chunk). `lookahead_logits` is the
  * next layer's router applied to this layer's MoE input, device fp32 `[tokens][experts]` (the
  * `logits` scratch of ignis_moe_router), or NULL for none (the last layer, or no prefetch):
@@ -290,10 +297,12 @@ int32_t ignis_residency_step_prefetch_ranked(struct ignis_residency *r, const in
                                              uint32_t rows, uint32_t stride);
 
 /* GitHub #306: ignis_residency_step_demand with the router's selection made in the same launch.
- * `logits` is the router's device fp32 `[tokens][IGNIS_MOE_EXPERTS]` (ignis_moe_router_logits,
+ * `logits` is the router's device fp32 `[tokens][experts]` (ignis_moe_router_logits,
  * enqueued just before on `stream`); the step writes the selection ignis_moe_router would write
  * -- the same `ids` and `weights`, bit for bit -- and then resolves it as
- * ignis_residency_step_demand resolves `ids`. Everything else is that call's. */
+ * ignis_residency_step_demand resolves `ids`. The selection is compiled for the geometries
+ * ignis_moe.h lists: a residency whose `experts` and `top_k` are another's refuses the call. Everything
+ * else is that call's. */
 int32_t ignis_residency_step_demand_routed(struct ignis_residency *r, uint32_t layer, uint32_t phase,
                                            const float *logits, int32_t *ids, float *weights,
                                            uint32_t tokens, void *stream, void **lookahead_stream);

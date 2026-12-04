@@ -15,8 +15,9 @@ namespace ignis_moe {
 constexpr int kCombineThreads = 256;
 
 // sigmoid(x . w_gate) of one token's row by the whole CTA (kCombineThreads threads): each thread's
-// strided fmaf chain over the kHidden inputs, the warp butterfly, the warps' partials summed in
+// strided fmaf chain over the kHidden inputs (the model's hidden width), the warp butterfly, the warps' partials summed in
 // order by thread 0, broadcast through `slot`. `partial` holds kCombineThreads / 32 floats.
+template <int kHidden>
 __device__ __forceinline__ float combine_gate(const __nv_bfloat16 *__restrict__ x,
                                               const __nv_bfloat16 *__restrict__ w_gate, float *partial,
                                               float *slot) {

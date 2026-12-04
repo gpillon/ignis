@@ -48,7 +48,7 @@ int main() {
   const Fp8Matrix fp8 = make_fp8(4244, kI, kH, 0.003f);
   std::vector<ignis_moe_slot> slots(static_cast<std::size_t>(kE) * 2, ignis_moe_slot{nullptr, 0, 0});
   std::vector<std::unique_ptr<DeviceBytes>> records;
-  // Four physical record pairs, one per K class, shared by all 512 experts through the table.
+  // Four physical record pairs, one per K class, shared by all the experts through the table.
   const uint32_t k2s[4] = {4, 5, 6, 8};
   for (int i = 0; i < 4; ++i) {
     for (int p = 0; p < 2; ++p) {
@@ -62,23 +62,23 @@ int main() {
   }
   DeviceBytes dx(x.size() * 2), drouter(router_w.size() * 2), dfp8(fp8.payload.size()), dslots(slots.size() * sizeof(ignis_moe_slot)),
       ids(tokens * kTop * 4), w(tokens * kTop * 4), logits(tokens * kE * 4), y(tokens * kI * 4), shared(tokens * kH * 4),
-      h(tokens * kI * 2), out(tokens * kH * 2), wsb(ignis_moe_workspace_bytes(IGNIS_MOE_DECODE_MAX_TOKENS, max_tokens)),
+      h(tokens * kI * 2), out(tokens * kH * 2), wsb(ignis_moe_workspace_bytes(&kGeometry, IGNIS_MOE_DECODE_MAX_TOKENS, max_tokens)),
       acc(max_tokens * kH * 8);
   upload(dx, x);
   upload(drouter, router_w);
   upload(dfp8, fp8.payload);
   upload(dslots, slots);
-  const ignis_moe_workspace ws{wsb.p, IGNIS_MOE_DECODE_MAX_TOKENS, max_tokens};
+  const ignis_moe_workspace ws{wsb.p, IGNIS_MOE_DECODE_MAX_TOKENS, max_tokens, IGNIS_MOE_DECODE_TICKETS, kGeometry};
 
   std::printf("MoE ops before and after the device is prepared\n");
-  refused(ignis_moe_router(dx.p, tokens, drouter.p, ids.as<int32_t>(), w.as<float>(), logits.as<float>(), nullptr), "router");
+  refused(ignis_moe_router(&kGeometry, dx.p, tokens, drouter.p, ids.as<int32_t>(), w.as<float>(), logits.as<float>(), nullptr), "router");
   refused(ignis_moe_experts_decode(dx.p, tokens, ids.as<int32_t>(), w.as<float>(), dslots.as<ignis_moe_slot>(), &ws,
                                    acc.as<int64_t>(), nullptr),
           "routed decode");
   refused(ignis_moe_experts_prefill(dx.p, tokens, ids.as<int32_t>(), w.as<float>(), dslots.as<ignis_moe_slot>(), &ws,
                                     acc.as<int64_t>(), nullptr),
           "routed prefill");
-  refused(ignis_moe_combine(acc.as<int64_t>(), shared.as<float>(), dx.p, dx.p, tokens, out.p, nullptr), "combine");
+  refused(ignis_moe_combine(kGeometry.hidden, acc.as<int64_t>(), shared.as<float>(), dx.p, dx.p, tokens, out.p, nullptr), "combine");
   refused(ignis_fp8_linear(dfp8.p, kI, kH, dx.p, tokens, y.p, 1, nullptr), "fp8 linear");
   refused(ignis_fp8_linear_swiglu(dfp8.p, dfp8.p, kI, kH, dx.p, tokens, h.p, nullptr), "fp8 swiglu");
   MOE_CUDA(cudaDeviceSynchronize());
@@ -89,7 +89,7 @@ int main() {
   cudaStream_t stream;
   MOE_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
   auto enqueue = [&](cudaStream_t s) {
-    MOE_RC(ignis_moe_router(dx.p, tokens, drouter.p, ids.as<int32_t>(), w.as<float>(), logits.as<float>(), s));
+    MOE_RC(ignis_moe_router(&kGeometry, dx.p, tokens, drouter.p, ids.as<int32_t>(), w.as<float>(), logits.as<float>(), s));
     MOE_RC(ignis_fp8_linear(dfp8.p, kI, kH, dx.p, tokens, y.p, 1, s));
     MOE_CUDA(cudaMemsetAsync(acc.p, 0, static_cast<std::size_t>(tokens) * kH * 8, s));
     MOE_RC(ignis_moe_experts_decode(dx.p, tokens, ids.as<int32_t>(), w.as<float>(), dslots.as<ignis_moe_slot>(), &ws,

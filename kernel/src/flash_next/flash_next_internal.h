@@ -121,6 +121,11 @@ struct Geometry {
   float rms_norm_eps = 0.0F;
 
   int32_t residual_width() const { return streams * hidden; }
+  // The MoE ops' sizes: what they pick their compiled set from (ignis_moe.h).
+  ignis_moe_geometry moe() const {
+    return {static_cast<uint32_t>(hidden), static_cast<uint32_t>(experts), static_cast<uint32_t>(experts_per_token),
+            static_cast<uint32_t>(expert_intermediate)};
+  }
   // The most visible tokens attention reads densely; also the widest
   // selection: budget/compress blocks of compress tokens plus a tail of up to
   // compress-1 (2051 on Flash-Next).

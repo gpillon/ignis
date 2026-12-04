@@ -1,16 +1,20 @@
-/* ignis kernel leaf: Flash-Next's mixture-of-experts ops -- OURS (spec flash-next/02, GitHub
- * #300; ADR 0043, ADR 0044).
+/* ignis kernel leaf: Flash-Next's and Qwen4-35B-A3B's mixture-of-experts ops -- OURS (spec
+ * flash-next/02, GitHub #300, #798; ADR 0043, ADR 0044).
  *
  * Every op here is our own implementation. None is vendored, patched or translated from
  * another engine, and none carries a port claim (ADR 0010 / ADR 0043). ExLlamaV3's
  * `reconstruct` and the checkpoint's transformers modules are the oracles their tests are held
  * to (kernel/tests/fixtures/flash_next/), not sources.
  *
- * The block, per token: a router picks 10 of 512 experts from the BF16 router weight; each
- * selected expert is a SwiGLU MLP 2560 -> 640 -> 2560 stored as two trellis-coded *expert
- * projections* (ADR 0044, docs/formats/flash-next-layout.md §3) at its own bit width K; a shared
- * expert (FP8 row-scale, gated by a sigmoid of a BF16 2560 -> 1 projection) runs on every token;
- * the combine sums them.
+ * The block, per token: a router picks `top_k` of `experts` experts from the BF16 router weight;
+ * each selected expert is a SwiGLU MLP hidden -> intermediate -> hidden stored as two trellis-coded
+ * *expert projections* (ADR 0044, docs/formats/flash-next-layout.md §3) at its own bit width K; a
+ * shared expert (FP8 row-scale, gated by a sigmoid of a BF16 hidden -> 1 projection) runs on every
+ * token; the combine sums them.
+ *
+ * The ops are compiled once per geometry (`struct ignis_moe_geometry` below) and every entry point
+ * takes the model's: a geometry no set was compiled for is refused, with the sets that exist named.
+ * The sizes written in this header's comments are Flash-Next's.
  *
  * Conventions shared by every entry point:
  * - Activations are device-resident, token-major: token t's hidden vector is the `hidden`
@@ -38,16 +42,34 @@
 extern "C" {
 #endif
 
-/* Flash-Next's MoE geometry. The ops are written for it and refuse anything else. */
-#define IGNIS_MOE_HIDDEN 2560
-#define IGNIS_MOE_EXPERTS 512
-#define IGNIS_MOE_TOP_K 10
-#define IGNIS_MOE_INTERMEDIATE 640
+/* A model's MoE sizes. The whole set is matched against the geometries this build compiled the ops
+ * for, so a mix of two models' sizes is refused as an unknown model is. A zero-initialized one is
+ * none of them. */
+struct ignis_moe_geometry {
+  uint32_t hidden;        /* the activations' width */
+  uint32_t experts;       /* experts per layer */
+  uint32_t top_k;         /* experts a token selects */
+  uint32_t intermediate;  /* an expert's (and the shared expert's) SwiGLU width */
+};
+
+/* The geometries the ops are compiled for (initializers). */
+#define IGNIS_MOE_FLASH_NEXT {2560u, 512u, 10u, 640u}
+#define IGNIS_MOE_QWEN4_35B_A3B {2048u, 256u, 8u, 512u}
+
+/* The largest `experts` and `top_k` of them: what residency's per-expert tables are sized by. */
+#define IGNIS_MOE_MAX_EXPERTS 512
+#define IGNIS_MOE_MAX_TOP_K 10
+
+/* 0 when the ops are compiled for `geometry`, else -1 with the reason. Host only: reads no device
+ * state. */
+int32_t ignis_moe_check_geometry(const struct ignis_moe_geometry *geometry);
+
 /* The decode route serves 1..IGNIS_MOE_DECODE_MAX_TOKENS tokens in one launch. */
 #define IGNIS_MOE_DECODE_MAX_TOKENS 8
 
-/* Expert projections (flash-next-layout.md §3): the fused gate/up plane, (in, out) = (2560, 1280) with
- * output columns [0, 640) gate and [640, 1280) up; and down, (640, 2560). */
+/* Expert projections (flash-next-layout.md §3): the fused gate/up plane, (in, out) = (hidden, 2 x
+ * intermediate) with output columns [0, intermediate) gate and [intermediate, 2 x intermediate) up;
+ * and down, (intermediate, hidden). */
 #define IGNIS_MOE_PROJ_GATE_UP 0
 #define IGNIS_MOE_PROJ_DOWN 1
 
@@ -56,7 +78,7 @@ extern "C" {
  * then suh (fp16, `in`), then svh (fp16, `out`), each 16-byte aligned; the record itself must
  * be 16-byte aligned.
  *
- * The table of a layer is `IGNIS_MOE_EXPERTS * 2` entries indexed `expert * 2 + projection`.
+ * The table of a layer is `experts * 2` entries indexed `expert * 2 + projection`.
  * Residency (spec 03) fills it and guarantees that every projection the router selected is
  * resident before an expert op runs; the kernels never wait, copy or read host memory. An
  * entry that is selected but not resident is a programming error: a NULL `record` or a `k2`
@@ -68,9 +90,10 @@ struct ignis_moe_slot {
   uint32_t reserved;
 };
 
-/* The bytes of one expert-projection record of `projection` at `k2`, padding included
+/* The bytes of one expert-projection record of `projection` at `k2` in `geometry`, padding included
  * (flash-next-layout.md's class table), into `*bytes`. */
-int32_t ignis_moe_record_bytes(uint32_t projection, uint32_t k2, uint64_t *bytes);
+int32_t ignis_moe_record_bytes(const struct ignis_moe_geometry *geometry, uint32_t projection, uint32_t k2,
+                               uint64_t *bytes);
 
 /* ---- trellis decode ------------------------------------------------------------------------
  * The inner (rotated-basis) weight of a trellis tensor, decoded to an fp16 [in][out] row-major
@@ -82,22 +105,22 @@ int32_t ignis_moe_trellis_reconstruct(const void *trellis, uint32_t k2, uint32_t
 
 /* ---- router ----------------------------------------------------------------------------------
  * For each of `tokens` tokens of `x` (BF16), the checkpoint's router: logits = x . W^T over the
- * BF16 weight `w_router` [512][2560], accumulated in fp32 and rounded once to BF16 as the
- * transformers module returns them; the 10 largest BF16 logits, ties to the lower expert id,
- * written to `ids` [tokens][10] in descending order; their weights, a softmax over those ten
+ * BF16 weight `w_router` [experts][hidden], accumulated in fp32 and rounded once to BF16 as the
+ * transformers module returns them; the `top_k` largest BF16 logits, ties to the lower expert id,
+ * written to `ids` [tokens][top_k] in descending order; their weights, a softmax over those
  * logits in fp32 rounded to BF16 (the module's `.to(bfloat16)`), written as fp32 to `weights`
- * [tokens][10]. `logits` [tokens][512] receives the fp32 logits before rounding; it is required
+ * [tokens][top_k]. `logits` [tokens][experts] receives the fp32 logits before rounding; it is required
  * (the op's scratch between its two launches, a plan line). Any `tokens` >= 1; `x` and
  * `w_router` 16-byte aligned. A token's results do not depend on how many tokens share the
  * call. */
-int32_t ignis_moe_router(const void *x, uint32_t tokens, const void *w_router, int32_t *ids,
-                         float *weights, float *logits, void *stream);
+int32_t ignis_moe_router(const struct ignis_moe_geometry *geometry, const void *x, uint32_t tokens,
+                         const void *w_router, int32_t *ids, float *weights, float *logits, void *stream);
 
 /* The router's first launch alone (GitHub #306): `logits` as ignis_moe_router writes them, for a
  * caller that ranks them itself (residency's lookahead) or selects from them in a later launch
  * (ignis_residency_step_demand_routed, the same selection bit for bit). */
-int32_t ignis_moe_router_logits(const void *x, uint32_t tokens, const void *w_router, float *logits,
-                                void *stream);
+int32_t ignis_moe_router_logits(const struct ignis_moe_geometry *geometry, const void *x, uint32_t tokens,
+                                const void *w_router, float *logits, void *stream);
 
 /* ---- preparation -----------------------------------------------------------------------------
  * Prepares the current device for every op in this header (and the FP8 linear's): kernel
@@ -105,7 +128,7 @@ int32_t ignis_moe_router_logits(const void *x, uint32_t tokens, const void *w_ro
  * The ops never configure themselves lazily -- on a device that was not prepared they refuse to
  * run -- so a first call inside a CUDA graph capture behaves like any other. Thread-safe; a
  * failure is not remembered, the next call retries. */
-int32_t ignis_moe_prepare(void);
+int32_t ignis_moe_prepare(const struct ignis_moe_geometry *geometry);
 
 /* ---- workspace -------------------------------------------------------------------------------
  * One MoE workspace serves both routes: its decode regions are sized for `decode_tokens` (the
@@ -136,10 +159,13 @@ struct ignis_moe_workspace {
   uint32_t decode_tokens;
   uint32_t prefill_tokens;
   uint32_t decode_route;
+  struct ignis_moe_geometry geometry;  /* the model's; the ops run its set */
 };
 
-/* The bytes `base` must hold (the routed accumulator `acc` is separate, see below). */
-uint64_t ignis_moe_workspace_bytes(uint32_t decode_tokens, uint32_t prefill_tokens);
+/* The bytes `base` must hold (the routed accumulator `acc` is separate, see below); 0 for a
+ * geometry the ops are not compiled for. */
+uint64_t ignis_moe_workspace_bytes(const struct ignis_moe_geometry *geometry, uint32_t decode_tokens,
+                                   uint32_t prefill_tokens);
 
 /* Makes a fresh workspace ready (and zeroes `acc`, int64 [max(decode, prefill)][2560]); enqueued
  * on `stream`, and prepares the device (ignis_moe_prepare). Call once at load. Every op leaves
@@ -156,8 +182,8 @@ struct ignis_moe_plan {
   uint64_t shared;     /* the shared expert's h BF16 [max][640] and output fp32 [max][2560] */
   uint64_t total;      /* the four lines, each rounded up to 256 bytes */
 };
-int32_t ignis_moe_plan_bytes(uint32_t decode_tokens, uint32_t prefill_tokens,
-                             struct ignis_moe_plan *plan);
+int32_t ignis_moe_plan_bytes(const struct ignis_moe_geometry *geometry, uint32_t decode_tokens,
+                             uint32_t prefill_tokens, struct ignis_moe_plan *plan);
 
 /* ---- routed experts ------------------------------------------------------------------------
  * The ten selected experts of every token, weighted by their routing weights and summed into
@@ -193,19 +219,21 @@ int32_t ignis_moe_experts_prefill(const void *x, uint32_t tokens, const int32_t 
 /* The CTAs per expert cluster the current device runs IGNIS_MOE_DECODE_CLUSTERS with (16, or the
  * portable 8), set by ignis_moe_prepare; 0 if it was not prepared or runs no such cluster (that
  * route then refuses to run). */
-int32_t ignis_moe_decode_cluster_size(void);
+int32_t ignis_moe_decode_cluster_size(const struct ignis_moe_geometry *geometry);
 
 /* ---- shared expert and combine ---------------------------------------------------------------
  * The shared expert's SwiGLU on the FP8 row-scale linear (ignis_fp8_linear.h; gate_proj and
  * up_proj [640][2560], down_proj [2560][640]) into `shared` (fp32 [tokens][2560]); `h` is BF16
  * [tokens][640] scratch from the plan. */
-int32_t ignis_moe_shared_expert(const void *gate, const void *up, const void *down, const void *x,
-                                uint32_t tokens, void *h, float *shared, void *stream);
+int32_t ignis_moe_shared_expert(const struct ignis_moe_geometry *geometry, const void *gate, const void *up,
+                                const void *down, const void *x, uint32_t tokens, void *h, float *shared,
+                                void *stream);
 
-/* out[t] = acc[t] * 2^-32 + sigmoid(x_t . w_gate) * shared[t], fp32, rounded once to BF16;
- * `w_gate` is the BF16 shared_expert_gate [2560]. Zeroes `acc` [tokens][2560] behind it. */
-int32_t ignis_moe_combine(int64_t *acc, const float *shared, const void *x, const void *w_gate,
-                          uint32_t tokens, void *out, void *stream);
+/* out[t] = acc[t] * 2^-32 + sigmoid(x_t . w_gate) * shared[t], fp32, rounded once to BF16, at the
+ * `hidden` of one of the geometries; `w_gate` is the BF16 shared_expert_gate [2560]. Zeroes `acc`
+ * [tokens][2560] behind it. */
+int32_t ignis_moe_combine(uint32_t hidden, int64_t *acc, const float *shared, const void *x,
+                          const void *w_gate, uint32_t tokens, void *out, void *stream);
 
 /* Blocks the host until `stream` (NULL: the legacy default stream) has finished its work; for
  * tests and tools that drive the ops directly. */

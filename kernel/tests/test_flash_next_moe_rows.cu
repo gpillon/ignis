@@ -41,9 +41,9 @@ constexpr uint32_t kWidest = 32;
 constexpr uint32_t kPrefillTokens = 64;
 
 struct Workspace {
-  DeviceBytes base{ignis_moe_workspace_bytes(IGNIS_MOE_DECODE_MAX_TOKENS, kPrefillTokens)};
+  DeviceBytes base{ignis_moe_workspace_bytes(&kGeometry, IGNIS_MOE_DECODE_MAX_TOKENS, kPrefillTokens)};
   DeviceBytes acc{static_cast<std::size_t>(kPrefillTokens) * kH * 8};
-  ignis_moe_workspace ws{base.p, IGNIS_MOE_DECODE_MAX_TOKENS, kPrefillTokens, IGNIS_MOE_DECODE_REGISTERS};
+  ignis_moe_workspace ws{base.p, IGNIS_MOE_DECODE_MAX_TOKENS, kPrefillTokens, IGNIS_MOE_DECODE_REGISTERS, kGeometry};
   Workspace() {
     MOE_RC(ignis_moe_workspace_init(&ws, acc.as<int64_t>(), nullptr));
     MOE_CUDA(cudaDeviceSynchronize());

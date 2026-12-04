@@ -98,7 +98,7 @@ void linear_arm(int rows, int cols, int tokens, bool f32_out) {
 }
 
 void swiglu_arm(int tokens) {
-  const int rows = IGNIS_MOE_INTERMEDIATE, cols = IGNIS_MOE_HIDDEN;
+  const int rows = kGeometry.intermediate, cols = kGeometry.hidden;
   const Fp8Matrix g = make_fp8(3001, rows, cols, 0.003f), u = make_fp8(3002, rows, cols, 0.003f);
   std::vector<uint16_t> x(static_cast<std::size_t>(tokens) * cols);
   for (std::size_t i = 0; i < x.size(); ++i) x[i] = f32_to_bf16(hash_uniform(78, i, 2.0f));
@@ -137,7 +137,7 @@ void swiglu_arm(int tokens) {
 // segment, bit for bit -- GDN's four projections of one input at Flash-Next's shapes, every
 // output poisoned first -- and what it refuses.
 void grouped_arm(int tokens, bool f32_out) {
-  const int cols = IGNIS_MOE_HIDDEN;
+  const int cols = kGeometry.hidden;
   const int shapes[4] = {10240, 6144, 48, 48};
   const std::size_t out_bytes = f32_out ? 4 : 2;
   std::vector<uint16_t> x(static_cast<std::size_t>(tokens) * cols);
@@ -339,8 +339,8 @@ int main() {
   MOE_CUDA(cudaGetDeviceCount(&devices));
   MOE_RC(ignis_fp8_linear_prepare());
   std::printf("FP8 row-scale linear (E4M3 + BF16 row scale), BF16 activations, fp32 accumulation\n");
-  for (int tokens : {1, 3, 8, 9, 200, 2048}) linear_arm(640, 2560, tokens, tokens % 2 == 1);
-  for (int tokens : {1, 8, 129, 1000}) linear_arm(2560, 640, tokens, true);
+  for (int tokens : {1, 3, 8, 9, 200, 2048}) linear_arm(kGeometry.intermediate, kGeometry.hidden, tokens, tokens % 2 == 1);
+  for (int tokens : {1, 8, 129, 1000}) linear_arm(kGeometry.hidden, kGeometry.intermediate, tokens, true);
   for (int tokens : {2, 300}) linear_arm(48, 2560, tokens, false);
   // GitHub #341: the 27B's exception shapes, on both routes.
   for (int tokens : {8, 9, 128, 200}) linear_arm(5120, 6144, tokens, tokens % 2 == 0);
@@ -352,7 +352,7 @@ int main() {
   // lane's chunks take past or up to a row's end: Flash-Next GDN's four projections at 2560, and one
   // segment at 640, 4096 and 6144 columns.
   paired_arm({6144, 1024, 6144, 1024}, 5120, "q|k|gate|v [14336][5120]");
-  paired_arm({10240, 6144, 48, 48}, IGNIS_MOE_HIDDEN, "GDN [16480][2560]");
+  paired_arm({10240, 6144, 48, 48}, kGeometry.hidden, "GDN [16480][2560]");
   paired_arm({2560}, 640, "[2560][640]");
   paired_arm({512}, 4096, "[512][4096]");
   paired_arm({5120}, 6144, "[5120][6144]");

@@ -47,7 +47,7 @@ pub const LOOKAHEAD_WIDTH: u32 = 16;
 /// The lookahead residency ranks per token of a prefill chunk: the next
 /// router's own top-k, since a chunk streams it unbudgeted (GitHub #306,
 /// `docs/findings/2026-10-07-flash-next-agent-turn-tail.md`).
-pub const PREFILL_LOOKAHEAD_WIDTH: u32 = crate::moe::TOP_K;
+pub const PREFILL_LOOKAHEAD_WIDTH: u32 = crate::moe::MoeGeometry::FLASH_NEXT.top_k;
 
 /// The decode lanes a Flash-Next load serves by default (spec flash-next/04:
 /// three agents); the leaf's own default for a load option of 0. The
@@ -257,7 +257,7 @@ pub fn expert_traffic(path: &Path, catalog: &ExpertCatalog) -> Result<ExpertTraf
 /// selection and lookahead, as if all of them fell in that class. A load
 /// asks it of its widest step ([`EngineOptions::class_minimum_slots`]).
 pub fn class_minimum_slots(rows: u32) -> u32 {
-    min_slots_per_class(rows, crate::moe::TOP_K, LOOKAHEAD_WIDTH)
+    min_slots_per_class(rows, crate::moe::MoeGeometry::FLASH_NEXT.top_k, LOOKAHEAD_WIDTH)
 }
 
 /// The rebalancing a load of `options` runs over `catalog`, the policy
@@ -361,6 +361,7 @@ pub fn residency_desc(
         max_tokens: residency_max_tokens(options),
         lookahead_width: LOOKAHEAD_WIDTH,
         prefill_lookahead_width: PREFILL_LOOKAHEAD_WIDTH,
+        top_k: crate::moe::MoeGeometry::FLASH_NEXT.top_k,
         prefetch_budget_one_row_bytes: one_row,
         prefetch_budget_per_row_bytes: per_row,
         staging_half_bytes: cache.staging_ring_bytes / 2,

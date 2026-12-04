@@ -453,8 +453,8 @@ int main(int argc, char **argv) {
   }
   DeviceBytes d_slots(pool->slots.size() * sizeof(ignis_moe_slot));
   upload(d_slots, pool->slots);
-  DeviceBytes workspace(ignis_moe_workspace_bytes(IGNIS_MOE_DECODE_MAX_TOKENS, 64)), acc(64 * kH * 8);
-  const ignis_moe_workspace ws{workspace.p, IGNIS_MOE_DECODE_MAX_TOKENS, 64};
+  DeviceBytes workspace(ignis_moe_workspace_bytes(&kGeometry, IGNIS_MOE_DECODE_MAX_TOKENS, 64)), acc(64 * kH * 8);
+  const ignis_moe_workspace ws{workspace.p, IGNIS_MOE_DECODE_MAX_TOKENS, 64, IGNIS_MOE_DECODE_TICKETS, kGeometry};
   MOE_RC(ignis_moe_workspace_init(&ws, acc.as<int64_t>(), nullptr));
   const std::vector<uint16_t> x = make_tokens(8, 31, 2.0f);
   DeviceBytes dx(x.size() * 2);
@@ -493,7 +493,7 @@ int main(int argc, char **argv) {
   // counts as met if one meets it.
   bool floor_ok = false;
   std::vector<uint32_t> routes = {IGNIS_MOE_DECODE_REGISTERS, IGNIS_MOE_DECODE_TICKETS};
-  if (ignis_moe_decode_cluster_size() > 0) {
+  if (ignis_moe_decode_cluster_size(&kGeometry) > 0) {
     routes.push_back(IGNIS_MOE_DECODE_CLUSTERS);
   } else {
     std::printf("  (this device runs no decode cluster: the clusters route is not measured)\n");
@@ -627,7 +627,7 @@ int main(int argc, char **argv) {
     MOE_CUDA(cudaMemset(rw.p, 0x3c, wbytes * copies));
     for (int tokens : {1, 3}) {
       const double us = time_us(256, [&](int c, cudaStream_t st) {
-        MOE_RC(ignis_moe_router(dx.p, tokens, static_cast<char *>(rw.p) + (c % copies) * wbytes, ids.as<int32_t>(),
+        MOE_RC(ignis_moe_router(&kGeometry, dx.p, tokens, static_cast<char *>(rw.p) + (c % copies) * wbytes, ids.as<int32_t>(),
                                 w.as<float>(), logits.as<float>(), st));
       });
       const double gbs = wbytes / (us * 1e-6) / 1e9;
@@ -647,7 +647,7 @@ int main(int argc, char **argv) {
     for (int tokens : {1, 3}) {
       const double us = time_us(256, [&](int c, cudaStream_t st) {
         const char *base = static_cast<const char *>(weights.p) + (c % copies) * set;
-        MOE_RC(ignis_moe_shared_expert(base, base + (gu_bytes + 15) / 16 * 16, base + 2 * ((gu_bytes + 15) / 16 * 16), dx.p, tokens,
+        MOE_RC(ignis_moe_shared_expert(&kGeometry, base, base + (gu_bytes + 15) / 16 * 16, base + 2 * ((gu_bytes + 15) / 16 * 16), dx.p, tokens,
                                        h.p, shared.as<float>(), st));
       });
       const double gbs = bytes / (us * 1e-6) / 1e9;
@@ -658,7 +658,7 @@ int main(int argc, char **argv) {
     DeviceBytes wg(kH * 2), out(8 * kH * 2);
     MOE_CUDA(cudaMemset(wg.p, 0, kH * 2));
     const double us = time_us(256, [&](int, cudaStream_t st) {
-      MOE_RC(ignis_moe_combine(acc.as<int64_t>(), shared.as<float>(), dx.p, wg.p, 1, out.p, st));
+      MOE_RC(ignis_moe_combine(kGeometry.hidden, acc.as<int64_t>(), shared.as<float>(), dx.p, wg.p, 1, out.p, st));
     });
     std::printf("  combine, 1 token: %.1f us\n", us);
   }
@@ -667,8 +667,8 @@ int main(int argc, char **argv) {
     // and the shared expert's FP8 linears; TFLOP/s against the BF16/FP16 dense tensor peak.
     const int tokens = 2048;
     const double peak_tflops = 209.5;  // RTX 5090, dense FP16/BF16 tensor (NVIDIA's figure)
-    DeviceBytes pws(ignis_moe_workspace_bytes(1, tokens)), pacc(static_cast<std::size_t>(tokens) * kH * 8);
-    const ignis_moe_workspace pdesc{pws.p, 1, static_cast<uint32_t>(tokens)};
+    DeviceBytes pws(ignis_moe_workspace_bytes(&kGeometry, 1, tokens)), pacc(static_cast<std::size_t>(tokens) * kH * 8);
+    const ignis_moe_workspace pdesc{pws.p, 1, static_cast<uint32_t>(tokens), IGNIS_MOE_DECODE_TICKETS, kGeometry};
     MOE_RC(ignis_moe_workspace_init(&pdesc, pacc.as<int64_t>(), nullptr));
     const std::vector<uint16_t> px = make_tokens(tokens, 32, 2.0f);
     std::vector<int32_t> ids(static_cast<std::size_t>(tokens) * kTop);
@@ -694,7 +694,7 @@ int main(int argc, char **argv) {
     MOE_CUDA(cudaMemset(uw.p, 0x22, gu_bytes));
     MOE_CUDA(cudaMemset(dn.p, 0x22, dn.bytes));
     const double sus = time_us(8, [&](int, cudaStream_t st) {
-      MOE_RC(ignis_moe_shared_expert(gw.p, uw.p, dn.p, dpx.p, tokens, h.p, shared.as<float>(), st));
+      MOE_RC(ignis_moe_shared_expert(&kGeometry, gw.p, uw.p, dn.p, dpx.p, tokens, h.p, shared.as<float>(), st));
     });
     const double sflops = 2.0 * tokens * 3.0 * kH * kI;
     std::printf("  shared expert prefill, %d tokens: %.0f us, %.1f TFLOP/s = %.1f%% of peak\n", tokens, sus,

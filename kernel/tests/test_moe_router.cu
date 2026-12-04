@@ -1,4 +1,5 @@
-// Flash-Next's MoE router at its real geometry (512 experts x 2560) -- OURS (spec flash-next/02
+// The MoE router at its real geometry (Flash-Next: 512 experts x 2560, top-10; a second build runs
+// Qwen4-35B-A3B's 256 x 2048, top-8) -- OURS (spec flash-next/02
 // Acceptance 1, GitHub #300).
 //
 //   fp64        the fp32 logits against an fp64 dot product, within the bound recursive fp32
@@ -12,7 +13,7 @@
 //               Weights against an fp64 softmax over the same ten values, within BF16's
 //               half-ulp plus fp32 slack.
 //   checkpoint  against transformers' Qwen4ExpTextTopKRouter recorded on the same inputs
-//               (fixtures/flash_next/router_ref.bin): BF16 logits differ by at most one ulp
+//               (fixtures/flash_next/router_ref.bin, router_ref_qwen4.bin): BF16 logits differ by at most one ulp
 //               where cuBLAS's fp32 accumulation rounds differently, sets differ only where
 //               such a logit is involved, and the BF16 weights agree.
 //   ties        every logit equal (ids 0..9, weights 0.1 in BF16), and twelve experts tied at
@@ -39,9 +40,14 @@ using namespace moe_test;
 
 namespace {
 
-constexpr int H = IGNIS_MOE_HIDDEN;
-constexpr int E = IGNIS_MOE_EXPERTS;
-constexpr int K = IGNIS_MOE_TOP_K;
+constexpr int H = static_cast<int>(kGeometry.hidden);
+constexpr int E = static_cast<int>(kGeometry.experts);
+constexpr int K = static_cast<int>(kGeometry.top_k);
+#ifdef IGNIS_MOE_TEST_QWEN4
+const char *const kReference = "/router_ref_qwen4.bin";
+#else
+const char *const kReference = "/router_ref.bin";
+#endif
 // Recursive fp32 summation over the kernel's chain (80 products per lane, then 5 butterfly
 // levels) errs by at most ~85 u sum|x w|, u = 2^-24: 5.1e-6. Stated with margin.
 constexpr double kLogitRel = 6e-6;
@@ -55,7 +61,7 @@ struct Out {
 Out run(const void *d_x, int tokens, const void *d_w) {
   DeviceBytes ids(static_cast<std::size_t>(tokens) * K * 4), w(static_cast<std::size_t>(tokens) * K * 4),
       lg(static_cast<std::size_t>(tokens) * E * 4);
-  MOE_RC(ignis_moe_router(d_x, tokens, d_w, ids.as<int32_t>(), w.as<float>(), lg.as<float>(), nullptr));
+  MOE_RC(ignis_moe_router(&kGeometry, d_x, tokens, d_w, ids.as<int32_t>(), w.as<float>(), lg.as<float>(), nullptr));
   MOE_CUDA(cudaDeviceSynchronize());
   return Out{download<int32_t>(ids.p, static_cast<std::size_t>(tokens) * K),
              download<float>(w.p, static_cast<std::size_t>(tokens) * K),
@@ -199,7 +205,7 @@ void ties_arm() {
   for (std::size_t i = 0; i < x.size(); ++i) x[i] = f32_to_bf16(hash_uniform(11, i, 1.0f));
   DeviceBytes dx(x.size() * 2), dw(w.size() * 2);
   upload(dx, x);
-  // Every row equal: all 512 logits tie.
+  // Every row equal: all the logits tie.
   for (int e = 0; e < E; ++e) {
     for (int k = 0; k < H; ++k) w[static_cast<std::size_t>(e) * H + k] = f32_to_bf16(hash_uniform(12, k, 0.03f));
   }
@@ -207,21 +213,22 @@ void ties_arm() {
   Out o = run(dx.p, T, dw.p);
   for (int t = 0; t < T; ++t) {
     for (int r = 0; r < K; ++r) {
-      check(o.ids[t * K + r] == r, "all-equal logits: ids are 0..9 ascending");
-      check(f32_to_bf16(o.weights[t * K + r]) == f32_to_bf16(0.1f), "all-equal logits: weights are bf16(0.1)");
+      check(o.ids[t * K + r] == r, "all-equal logits: the lowest ids, ascending");
+      check(f32_to_bf16(o.weights[t * K + r]) == f32_to_bf16(1.0f / K), "all-equal logits: weights are bf16(1 / top-k)");
     }
   }
-  // Twelve experts (500..511) tied far above the rest: the ten lowest of them win, ascending.
+  // The last twelve experts tied far above the rest: the lowest of them win, ascending.
+  const int first = E - 12;
   for (int e = 0; e < E; ++e) {
     for (int k = 0; k < H; ++k) {
-      const float base = e >= 500 ? (bf16_to_f32(x[k]) > 0 ? 0.05f : -0.05f) : hash_uniform(13 + e, k, 0.01f);
+      const float base = e >= first ? (bf16_to_f32(x[k]) > 0 ? 0.05f : -0.05f) : hash_uniform(13 + e, k, 0.01f);
       w[static_cast<std::size_t>(e) * H + k] = f32_to_bf16(base);
     }
   }
   upload(dw, w);
   o = run(dx.p, 1, dw.p);
-  for (int r = 0; r < K; ++r) check(o.ids[r] == 500 + r, "twelve tied at the top: ids 500..509 ascending");
-  std::printf("  ties: all-equal -> %d..%d, twelve tied -> %d..%d\n", o.ids[0] - 500, o.ids[K - 1] - 500, o.ids[0], o.ids[K - 1]);
+  for (int r = 0; r < K; ++r) check(o.ids[r] == first + r, "twelve tied at the top: the lowest of them, ascending");
+  std::printf("  ties: all-equal -> %d..%d, twelve tied -> %d..%d\n", o.ids[0] - first, o.ids[K - 1] - first, o.ids[0], o.ids[K - 1]);
 }
 
 }  // namespace
@@ -229,12 +236,12 @@ void ties_arm() {
 int main() {
   int devices = 0;
   MOE_CUDA(cudaGetDeviceCount(&devices));
-  MOE_RC(ignis_moe_prepare());
-  const auto fx = read_fixture(std::string(IGNIS_FLASH_NEXT_FIXTURE_DIR) + "/router_ref.bin");
+  MOE_RC(ignis_moe_prepare(&kGeometry));
+  const auto fx = read_fixture(std::string(IGNIS_FLASH_NEXT_FIXTURE_DIR) + kReference);
   const auto geo = need(fx, "geometry").as<int32_t>();
   const auto amp = need(fx, "amplitudes").as<float>();
   const int T = geo[0];
-  check(geo[1] == H && geo[2] == E && geo[3] == K, "fixture geometry is 512 x 2560, top-10");
+  check(geo[1] == H && geo[2] == E && geo[3] == K, "the fixture is at this geometry");
   std::vector<uint16_t> x(static_cast<std::size_t>(T) * H), w(static_cast<std::size_t>(E) * H);
   for (std::size_t i = 0; i < x.size(); ++i) x[i] = f32_to_bf16(hash_uniform(static_cast<uint32_t>(geo[4]), i, amp[0]));
   for (std::size_t i = 0; i < w.size(); ++i) w[i] = f32_to_bf16(hash_uniform(static_cast<uint32_t>(geo[5]), i, amp[1]));
@@ -242,7 +249,7 @@ int main() {
   upload(dx, x);
   upload(dw, w);
 
-  std::printf("router at 512 x 2560, %d tokens\n", T);
+  std::printf("router at %d x %d, top-%d, %d tokens\n", E, H, K, T);
   const Out o = run(dx.p, T, dw.p);
   fp64_and_selection_arms(x, w, T, o, need(fx, "logits").as<uint16_t>(), need(fx, "ids").as<int32_t>(),
                           need(fx, "weights").as<uint16_t>());
@@ -275,7 +282,7 @@ int main() {
     const Out n = run(dxn.p, count, dw.p);
     bool ok = true;
     for (int r = 0; r < K; ++r) ok = ok && n.ids[3 * K + r] == r && std::isnan(n.weights[3 * K + r]);
-    check(ok, "a NaN token gets ids 0..9 and NaN weights");
+    check(ok, "a NaN token gets the lowest ids and NaN weights");
     bool others = true;
     for (int t = 0; t < count; ++t) {
       if (t == 3) continue;

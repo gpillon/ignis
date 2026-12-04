@@ -26,6 +26,7 @@
 
 #include "ignis_residency.h"
 
+#include "moe_common.cuh"
 #include "moe_router_select.cuh"
 #include "pdl_launch.cuh"
 
@@ -61,9 +62,8 @@ int32_t fail(const std::string &message) {
   } while (0)
 
 constexpr uint32_t kClasses = IGNIS_RESIDENCY_CLASSES;
-constexpr uint32_t kTopK = IGNIS_MOE_TOP_K;
 constexpr uint32_t kThreads = 1024;
-constexpr uint32_t kMaxKeysPerLayer = 2 * IGNIS_MOE_EXPERTS;  // one thread per key
+constexpr uint32_t kMaxKeysPerLayer = 2 * IGNIS_MOE_MAX_EXPERTS;  // one thread per key
 static_assert(kMaxKeysPerLayer <= kThreads, "the resolve classifies one key per thread");
 constexpr uint32_t kNone = 0xFFFFFFFFu;
 constexpr uint32_t kKeyBits = 20;  // keys and slot indices fit below 2^20
@@ -144,6 +144,7 @@ struct State {
 // Everything the kernels read, by value.
 struct Dev {
   uint32_t layers, experts, width, prefill_width;  // a decode and a prefill step's lookahead width
+  uint32_t top_k;                                  // experts a token selects
   unsigned long long record_bytes[kClasses];  // the LRU slots per class are State::cap
   unsigned long long budget_one_row, budget_per_row;  // a decode step's prefetch budget
   unsigned long long half_bytes;
@@ -811,7 +812,7 @@ __global__ void hand_back_finish_kernel(Dev d) {
 __device__ __forceinline__ void resolve_demand_step(const Dev &d, uint32_t layer, uint32_t phase, const int32_t *ids,
                                                     uint32_t tokens, const int32_t *lookahead, uint32_t rows,
                                                     uint32_t stride) {
-  __shared__ uint32_t s_sel[IGNIS_MOE_EXPERTS / 32];
+  __shared__ uint32_t s_sel[IGNIS_MOE_MAX_EXPERTS / 32];
   __shared__ uint32_t s_list[kMaxKeysPerLayer];
   // s_held: the class's LRU slots this step's hits hold (stamped `now`), not the pinned hot set.
   __shared__ uint32_t s_need[kClasses], s_held[kClasses], s_hits[kClasses];
@@ -828,7 +829,7 @@ __device__ __forceinline__ void resolve_demand_step(const Dev &d, uint32_t layer
       d.report_entries != nullptr ? d.report_entries + layer * kLists * 4 * d.experts : nullptr;
   const bool repeat = st->last_layer == layer;
 
-  if (t < IGNIS_MOE_EXPERTS / 32) s_sel[t] = 0;
+  if (t < IGNIS_MOE_MAX_EXPERTS / 32) s_sel[t] = 0;
   if (t < kClasses) s_need[t] = s_held[t] = s_hits[t] = 0;
   if (t == 0) s_status = s_n = s_prefetch_hits = 0;
   // The relocation copy launched after this step copies only what this step's rebalance queues.
@@ -837,7 +838,7 @@ __device__ __forceinline__ void resolve_demand_step(const Dev &d, uint32_t layer
 
   // 1. The selection, and the lookahead when the step was given it whole, validated before
   //    anything changes.
-  for (uint32_t i = t; i < tokens * kTopK; i += blockDim.x) {
+  for (uint32_t i = t; i < tokens * d.top_k; i += blockDim.x) {
     const int32_t e = ids[i];
     if (e < 0 || static_cast<uint32_t>(e) >= E) {
       s_status = IGNIS_RESIDENCY_STATUS_INVALID;
@@ -1061,13 +1062,15 @@ __global__ void __launch_bounds__(kThreads)
 // (moe_router_select.cuh: the same ids and weights, bit for bit), the CTA meets, and the demand
 // half resolves the selection it just wrote. A programmatic dependent of the logits launch: it
 // waits for the logits here, before reading anything.
+template <int kExperts, int kTopK>
 __global__ void __launch_bounds__(kThreads)
     resolve_demand_routed(Dev d, uint32_t layer, uint32_t phase, const float *logits, int32_t *ids, float *weights,
                           uint32_t tokens) {
   ignis::pdl::wait();
   const uint32_t warps = blockDim.x >> 5;
   for (uint32_t row = threadIdx.x >> 5; row < tokens; row += warps) {
-    ignis_moe_select::select_token(logits, static_cast<int>(row), static_cast<int>(threadIdx.x & 31), ids, weights);
+    ignis_moe_select::select_token<kExperts, kTopK>(logits, static_cast<int>(row), static_cast<int>(threadIdx.x & 31),
+                                                    ids, weights);
   }
   __syncthreads();
   resolve_demand_step(d, layer, phase, ids, tokens, nullptr, 0, 0);
@@ -1080,8 +1083,8 @@ __global__ void __launch_bounds__(kThreads)
 __global__ void __launch_bounds__(kThreads)
     resolve_prefetch(Dev d, uint32_t layer, uint32_t phase, const int32_t *lookahead,
                      uint32_t rows, uint32_t stride) {
-  __shared__ uint32_t s_pos[IGNIS_MOE_EXPERTS];
-  __shared__ uint32_t s_order[IGNIS_MOE_EXPERTS];  // a candidate expert's place in s_list / 2
+  __shared__ uint32_t s_pos[IGNIS_MOE_MAX_EXPERTS];
+  __shared__ uint32_t s_order[IGNIS_MOE_MAX_EXPERTS];  // a candidate expert's place in s_list / 2
   __shared__ uint32_t s_list[kMaxKeysPerLayer];
   __shared__ uint8_t s_skip[kMaxKeysPerLayer];     // s_list[i] is resident or staged now
   __shared__ unsigned long long s_scratch[32];
@@ -1096,7 +1099,7 @@ __global__ void __launch_bounds__(kThreads)
   uint32_t *entries =
       d.report_entries != nullptr ? d.report_entries + layer * kLists * 4 * d.experts : nullptr;
 
-  if (t < IGNIS_MOE_EXPERTS) s_pos[t] = s_order[t] = kNone;
+  if (t < IGNIS_MOE_MAX_EXPERTS) s_pos[t] = s_order[t] = kNone;
   if (t == 0) s_status = s_n_cand = 0;
   __syncthreads();
 
@@ -1240,7 +1243,7 @@ __global__ void rank_lookahead(const float *logits, uint32_t rows, uint32_t expe
   const uint32_t lane = threadIdx.x & 31;
   const uint32_t row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (row >= rows) return;
-  constexpr uint32_t kPerLane = IGNIS_MOE_EXPERTS / 32;
+  constexpr uint32_t kPerLane = IGNIS_MOE_MAX_EXPERTS / 32;
   float v[kPerLane];
   uint32_t taken = 0;
   for (uint32_t i = 0; i < kPerLane; ++i) {
@@ -1431,8 +1434,12 @@ Carve carve(const ignis_residency_desc &d) {
 int32_t check_desc(const ignis_residency_desc *d) {
   if (d == nullptr) return fail("residency: no descriptor");
   if (d->layers == 0) return fail("residency: layers must be at least 1");
-  if (d->experts == 0 || d->experts > IGNIS_MOE_EXPERTS) {
-    return fail("residency: experts must be in 1.." + std::to_string(IGNIS_MOE_EXPERTS));
+  if (d->experts == 0 || d->experts > IGNIS_MOE_MAX_EXPERTS) {
+    return fail("residency: experts must be in 1.." + std::to_string(IGNIS_MOE_MAX_EXPERTS));
+  }
+  if (d->top_k == 0 || d->top_k > IGNIS_MOE_MAX_TOP_K || d->top_k > d->experts) {
+    return fail("residency: top_k must be in 1.." + std::to_string(IGNIS_MOE_MAX_TOP_K) + " and at most the experts (got " +
+                std::to_string(d->top_k) + ")");
   }
   if (static_cast<uint64_t>(d->layers) * d->experts * 2 >= (1ull << kKeyBits)) {
     return fail("residency: layers * experts * 2 must stay below 2^20");
@@ -1450,7 +1457,7 @@ int32_t check_desc(const ignis_residency_desc *d) {
   if (d->staging_half_bytes % 16 != 0) {
     return fail("residency: staging_half_bytes must be a multiple of 16 (the copies store 16-byte units)");
   }
-  if (d->lookahead_width > IGNIS_MOE_EXPERTS) return fail("residency: lookahead_width exceeds the experts");
+  if (d->lookahead_width > IGNIS_MOE_MAX_EXPERTS) return fail("residency: lookahead_width exceeds the experts");
   if (d->prefill_lookahead_width > d->lookahead_width) {
     // The ranked lookahead's scratch is sized for lookahead_width rows' worth.
     return fail("residency: prefill_lookahead_width exceeds lookahead_width");
@@ -1769,6 +1776,7 @@ int32_t ignis_residency_create(const ignis_residency_desc *desc, const uint8_t *
   v.experts = d.experts;
   v.width = d.lookahead_width;
   v.prefill_width = d.prefill_lookahead_width;
+  v.top_k = d.top_k;
   for (uint32_t k = 0; k < kClasses; ++k) {
     v.record_bytes[k] = d.record_bytes[k];
     v.pool[k] = r->pool[k];
@@ -1843,6 +1851,14 @@ int32_t ignis_residency_create(const ignis_residency_desc *desc, const uint8_t *
   if (e != cudaSuccess) return cleanup(fail(std::string("residency: the fork/join events: ") + cudaGetErrorString(e)));
   *out = r;
   return 0;
+}
+
+int32_t ignis_residency_check_router(const ignis_residency *r, uint32_t experts, uint32_t top_k) {
+  if (r == nullptr) return fail("residency: no residency");
+  if (r->desc.experts == experts && r->desc.top_k == top_k) return 0;
+  return fail("residency: created for " + std::to_string(r->desc.experts) + " experts, top-" +
+              std::to_string(r->desc.top_k) + ", and the model has " + std::to_string(experts) + " experts, top-" +
+              std::to_string(top_k));
 }
 
 void ignis_residency_free(ignis_residency *r) {
@@ -2101,6 +2117,17 @@ int32_t ignis_residency_step_ranked(ignis_residency *r, uint32_t layer, uint32_t
 
 namespace {
 
+using ignis_moe::kFlashNext;
+using ignis_moe::kQwen4;
+
+// The routed resolve compiled for `d`'s router (its experts and its top-k, both), or null.
+decltype(&resolve_demand_routed<kFlashNext.experts, kFlashNext.top_k>) routed_resolve(const ignis_residency_desc &d) {
+  const auto is = [&](const ignis_moe_geometry &g) { return d.experts == g.experts && d.top_k == g.top_k; };
+  if (is(kFlashNext)) return resolve_demand_routed<kFlashNext.experts, kFlashNext.top_k>;
+  if (is(kQwen4)) return resolve_demand_routed<kQwen4.experts, kQwen4.top_k>;
+  return nullptr;
+}
+
 // The split step's demand half: the resolve `logits` names (resolve_demand_routed from the
 // router's logits, else resolve_demand of `ids`), then the fork and the demand copy.
 int32_t step_demand(ignis_residency *r, uint32_t layer, uint32_t phase, const float *logits, int32_t *ids,
@@ -2132,8 +2159,7 @@ int32_t step_demand(ignis_residency *r, uint32_t layer, uint32_t phase, const fl
     attr.val.programmaticStreamSerializationAllowed = 1;
     cfg.attrs = &attr;
     cfg.numAttrs = ignis::pdl::available() ? 1 : 0;
-    RESIDENCY_CUDA(cudaLaunchKernelEx(&cfg, resolve_demand_routed, r->dev, layer, phase, logits, ids, weights,
-                                      tokens));
+    RESIDENCY_CUDA(cudaLaunchKernelEx(&cfg, routed_resolve(d), r->dev, layer, phase, logits, ids, weights, tokens));
   } else {
     resolve_demand<<<1, kThreads, 0, s>>>(r->dev, layer, phase, ids, tokens, nullptr, 0, 0);
   }
@@ -2175,6 +2201,10 @@ int32_t ignis_residency_step_demand_routed(ignis_residency *r, uint32_t layer, u
   if (lookahead_stream != nullptr) *lookahead_stream = nullptr;
   if (logits == nullptr || weights == nullptr) {
     return fail("residency: a routed step takes the router's logits and writes its ids and weights");
+  }
+  if (r != nullptr && routed_resolve(r->desc) == nullptr) {
+    return fail("residency: no routed step is compiled for a router of " + std::to_string(r->desc.experts) +
+                " experts, top-" + std::to_string(r->desc.top_k));
   }
   return step_demand(r, layer, phase, logits, ids, weights, tokens, stream, lookahead_stream);
 }
