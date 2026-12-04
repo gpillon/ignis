@@ -48,7 +48,8 @@ CONVERTER = os.path.join(HERE, "..", "flash-next-converter")
 sys.path.insert(0, CONVERTER)
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 
-import layout  # noqa: E402  (the converter's modules, flat files)
+import checkpoint  # noqa: E402  (the converter's modules, flat files)
+import layout  # noqa: E402
 
 SCHEMA = "flash-next-mtp-converter-v1"
 PREFIX = "mtp."
@@ -136,7 +137,7 @@ def _shim(dev, budget, work, cal, test, kind, kinds):
     import torch
     import trellis
     from pipeline import Conversion
-    s = _Shim(dev=dev, args=types.SimpleNamespace(budget=budget), exl3_debug=trellis.debug_dir(work),
+    s = _Shim(g=checkpoint.FLASH_NEXT.geometry, study=True, dev=dev, args=types.SimpleNamespace(budget=budget), exl3_debug=trellis.debug_dir(work),
               cal_mask=torch.from_numpy(cal).to(dev), tmask=torch.from_numpy(test).to(dev),
               test_kind=torch.from_numpy(kind).to(dev), kind_names=kinds)
     for f in ("_convert_experts", "_fallback_hessians", "_decode_experts", "_moe_error"):

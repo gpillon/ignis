@@ -38,8 +38,9 @@ class Container:
         """(k2, exllamav3 tensors) of one expert projection, read from the container's bytes."""
         o = self.objects[expert_name(layer, expert, proj)]
         k2 = K2_OF_FORMAT[o["format"]]
-        if o["bytes"] != layout.record_bytes(proj, k2):
+        shapes = {proj: tuple(reversed(o["shape"]))}     # the container's are (out, in)
+        if o["bytes"] != layout.record_bytes(proj, k2, shapes):
             raise ValueError(f"{o['name']}: {o['bytes']} bytes, a {proj} K={k2 / 2:g} record is "
-                             f"{layout.record_bytes(proj, k2)}")
+                             f"{layout.record_bytes(proj, k2, shapes)}")
         entry = layout.IndexEntry(expert, proj, k2, o["bytes"], self.payload_start + o["offset"])
-        return k2, layout.read_record(self.path, entry)
+        return k2, layout.read_record(self.path, entry, shapes)

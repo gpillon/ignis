@@ -64,6 +64,16 @@ def test_rate_counts_scales_but_not_padding():
     assert layout.stored_rate("dn", 4) == pytest.approx(417792 * 8 / (640 * 2560))
 
 
+def test_another_models_experts_are_sized_by_their_own_shapes():
+    # Qwen4-35B-A3B: gate/up 2048 -> 1024, down 512 -> 2048. At K = 3 a gate/up is 786,432 bytes of trellis
+    # and 6,144 of scales, 194 pages; its rate is 3 + 16 * 3072 / 2097152
+    shapes = layout.shapes(2048, 512)
+    assert [layout.record_bytes("gu", k2, shapes) for k2 in (4, 5, 6, 8)] == [532480, 663552, 794624, 1056768]
+    assert [layout.record_bytes("dn", k2, shapes) for k2 in (4, 5, 6, 8)] == [270336, 335872, 401408, 532480]
+    assert layout.rate("gu", 6, shapes) == 3 + 16 * 3072 / 2097152
+    assert layout.stored_rate("dn", 6, shapes) == 401408 * 8 / 1048576
+
+
 def test_encodings_follow_the_contract_table():
     # flash-next-layout.md §6.2, from the checkpoint's own names and shapes
     cases = {
@@ -121,7 +131,7 @@ def test_the_reduced_tree_has_every_k_class_and_the_real_inventory(tmp_path):
     for L in range(2):
         d = tmp_path / "work" / "layers" / f"L{L:02d}"
         assert layout.verify_done(d)
-        index = layout.read_index(d / "experts.idx", fixture.REDUCED_SHAPES)
+        index = layout.read_index(d / "experts.idx", layout.shapes(256, 128))
         classes |= {(e.proj, e.k2) for e in index}
         names |= {t["name"] for t in __import__("json").load(open(d / "tensors.json"))["tensors"]}
     assert len(classes) == 8

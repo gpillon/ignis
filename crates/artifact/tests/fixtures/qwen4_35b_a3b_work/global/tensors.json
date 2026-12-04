@@ -1,0 +1,68 @@
+{
+ "tensors": [
+  {
+   "name": "embed_tokens.weight",
+   "file": "embed_tokens.weight.bin",
+   "format": "FP8_E4M3FN_ROW_BF16S",
+   "layout": "row-scale-v1",
+   "shape": [
+    512,
+    128
+   ],
+   "bytes": 66560,
+   "sha256": "984825f86565dd809cefbaf8a2f1b9d5df197d46db18784cf808dae8ea920665",
+   "fp8_measured_by_study": false
+  },
+  {
+   "name": "lm_head.weight",
+   "file": "lm_head.weight.bin",
+   "format": "FP8_E4M3FN_ROW_BF16S",
+   "layout": "row-scale-v1",
+   "shape": [
+    512,
+    128
+   ],
+   "bytes": 66560,
+   "sha256": "8cc85d219f472d2a5f4cebbd9c2f1b68d74247c91522c74f38c76bf37a1df9a4",
+   "fp8_measured_by_study": false
+  },
+  {
+   "name": "hyper_connection_mixer.hc_norm.weight",
+   "file": "hyper_connection_mixer.hc_norm.weight.bin",
+   "format": "BF16",
+   "layout": "contiguous-le-v1",
+   "shape": [
+    512
+   ],
+   "bytes": 1024,
+   "sha256": "65138be4073ae16fad9e55c31201f27f11feb4942319cd5e8c56fbaa36c4cd1f",
+   "fp8_measured_by_study": null
+  },
+  {
+   "name": "hyper_connection_mixer.input_mix_weight_down.weight",
+   "file": "hyper_connection_mixer.input_mix_weight_down.weight.bin",
+   "format": "FP8_E4M3FN_ROW_BF16S",
+   "layout": "row-scale-v1",
+   "shape": [
+    16,
+    512
+   ],
+   "bytes": 8224,
+   "sha256": "01655ad7d9dccab37c29a455180f4104abc6a28216ea784ac09f9e9c35d0eb19",
+   "fp8_measured_by_study": false
+  },
+  {
+   "name": "hyper_connection_mixer.input_mix_weight_up.weight",
+   "file": "hyper_connection_mixer.input_mix_weight_up.weight.bin",
+   "format": "FP8_E4M3FN_ROW_BF16S",
+   "layout": "row-scale-v1",
+   "shape": [
+    512,
+    16
+   ],
+   "bytes": 9216,
+   "sha256": "792818a8418a2fd2f609a83dfef82b0ad916aa2e425f00122c8ac3805e7a11f1",
+   "fp8_measured_by_study": false
+  }
+ ]
+}

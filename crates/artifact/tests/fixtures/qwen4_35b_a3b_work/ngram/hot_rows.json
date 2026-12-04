@@ -1,0 +1,8 @@
+{
+ "rows": 100,
+ "bytes": 7200,
+ "table_rows": 512,
+ "row_bytes": 72,
+ "shards": 2,
+ "complete": true
+}

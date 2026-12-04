@@ -1,0 +1,32 @@
+{
+ "files": {
+  "chat_template.jinja": {
+   "bytes": 11897,
+   "sha256": "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
+  },
+  "config.json": {
+   "bytes": 2094,
+   "sha256": "1757158749dbd8a7bef9edce3ac6efef1c95f44855f97d545d9b2b299ca22962"
+  },
+  "generation_config.json": {
+   "bytes": 201,
+   "sha256": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+  },
+  "preprocessor_config.json": {
+   "bytes": 476,
+   "sha256": "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b"
+  },
+  "tokenizer.json": {
+   "bytes": 16577,
+   "sha256": "8e19d13e1cb2ea36672275e4c52052c912df30d20f9666b71f547f3256217963"
+  },
+  "tokenizer_config.json": {
+   "bytes": 8645,
+   "sha256": "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9"
+  },
+  "video_preprocessor_config.json": {
+   "bytes": 471,
+   "sha256": "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a"
+  }
+ }
+}

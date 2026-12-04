@@ -15,8 +15,9 @@ from concurrent.futures import ThreadPoolExecutor
 import httpx
 import torch
 
-REPO = "Qwen/Qwen3.8-Flash-Next"
-REVISION = "de4b8e4d43b917e7706784d8bb445c9af86a3540"
+from checkpoint import FLASH_NEXT
+
+REPO, REVISION = FLASH_NEXT.repo, FLASH_NEXT.revision
 PART = 32 << 20
 WORKERS = 16
 DT = {"BF16": torch.bfloat16, "F32": torch.float32, "F16": torch.float16, "I64": torch.int64,

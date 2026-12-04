@@ -17,6 +17,21 @@ def test_a_lock_held_by_someone_else_refuses(tmp_path):
         preflight.check_gpu("flash-next-convert", lock_dir=str(tmp_path / "absent"))
 
 
+def test_without_a_swarm_lock_the_run_must_hold_the_repos(tmp_path, monkeypatch):
+    import json
+    import os
+    monkeypatch.setenv("IGNIS_GPU_LOCK_DIR", str(tmp_path))
+    ok = dict(names=lambda: ["dwm.exe"], vram_used=lambda: 2900)
+    with pytest.raises(preflight.Refused, match="make gpu-run"):
+        preflight.check_gpu(None, **ok)
+    # held by another process than the one this runs inside
+    (tmp_path / "gpu-0.lock").write_text(json.dumps({"pid": 4, "command": "someone else's"}))
+    with pytest.raises(preflight.Refused, match="someone else"):
+        preflight.check_gpu(None, **ok)
+    (tmp_path / "gpu-0.lock").write_text(json.dumps({"pid": os.getppid(), "command": "this run"}))
+    assert preflight.check_gpu(None, **ok) == 2900
+
+
 def test_disk_refuses_below_need_plus_margin(tmp_path):
     with pytest.raises(preflight.Refused, match="margin"):
         preflight.check_disk(str(tmp_path), 10 ** 15, 15 * 10 ** 9, "output")

@@ -1,6 +1,8 @@
 """The command's guards that need no GPU: one work tree, one configuration."""
 import os
 
+import pytest
+
 import convert
 
 
@@ -29,10 +31,29 @@ def test_the_disk_estimate_is_the_readme_figure():
 
 def test_the_output_drive_is_checked_against_the_rest_of_the_run(tmp_path):
     import argparse
-    a = argparse.Namespace(out=str(tmp_path), layers=48, table_shards=128, disk_floor_gb=5.0)
+    a = argparse.Namespace(out=str(tmp_path), layers=48, table_shards=128, disk_floor_gb=5.0, ckpt=None)
     rest = convert.expected_output_bytes(48, 128)
     assert convert.output_space(a, free=lambda p: rest + 6e9) is None
     why = convert.output_space(a, free=lambda p: rest + 4e9)
     assert why and "floor" in why
     (tmp_path / "written.bin").write_bytes(b"x" * 10 ** 6)       # what is written no longer counts
     assert convert.output_space(a, free=lambda p: rest + 5e9 - 10 ** 6 + 1) is None
+
+
+def test_a_run_takes_its_defaults_from_the_model_it_converts():
+    import argparse
+    a = argparse.Namespace(model="qwen4-35b-a3b", out=None, layers=None, table_shards=None, budget=None,
+                           table_cache=None)
+    convert.resolve_model(a)
+    assert (a.out, a.layers, a.table_shards, a.budget) == ("F:/ai/models/Qwen4-35B-A3B-ignis", 40, 128, 3.0)
+    assert 24e9 < convert.expected_output_bytes(a.layers, a.table_shards, a.ckpt) < 32e9
+    b = argparse.Namespace(model="qwen3.8-flash-next", out=None, layers=2, table_shards=4, budget=3.0, table_cache="t")
+    convert.resolve_model(b)
+    assert (b.out, b.layers, b.table_shards, b.budget) == ("F:/ai/models/Qwen3.8-Flash-Next-ignis", 2, 4, 3.0)
+
+
+def test_the_table_cache_is_flash_nexts_alone():
+    import argparse
+    for model, cache in (("qwen4-35b-a3b", "t"), ("qwen3.8-flash-next", None)):
+        with pytest.raises(SystemExit, match="--table-cache"):
+            convert.resolve_model(argparse.Namespace(model=model, table_cache=cache))

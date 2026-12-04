@@ -1,0 +1,24 @@
+{
+ "files": {
+  "hot_rows.json": {
+   "bytes": 103,
+   "sha256": "60c2ee15c4ee05cea1828a5d30ac04459c9d70bb0ed4c60133da92a8fc349bf3"
+  },
+  "hot_rows.u32": {
+   "bytes": 400,
+   "sha256": "57135178aa3292af2c833d0e44d9ca0406dfa2d148377e4c8c607774121f4840"
+  },
+  "layer_multipliers.i64": {
+   "bytes": 24,
+   "sha256": "f5a9e21994203979e4f07882ac21a86d88556f0f5a436677c35e1923dfa61127"
+  },
+  "ngram_heads_offsets.i64": {
+   "bytes": 16,
+   "sha256": "1c37ea4dc3ec3ddcd94d926eeb24f3563c6d7623b323681ce8aad3e52621e259"
+  },
+  "ngram_heads_vocab_sizes.i64": {
+   "bytes": 16,
+   "sha256": "c4db56a07764745dcf260fe62a8bd44907963c310eefa686474b6427e10953d8"
+  }
+ }
+}

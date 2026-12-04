@@ -10,8 +10,6 @@ import os
 import numpy as np
 import torch
 
-import layout
-
 EXLLAMAV3_VERSION = "1.5.3"
 
 
@@ -66,7 +64,7 @@ def quantize_batch(W, hds, k2, seeds, debug_dir, device):
 def decode(rec, k2, proj, device):
     """(out, in) float32 weight a record stands for (flash-next-layout.md §3's oracle)."""
     ext, xq = _ext()
-    i, o = layout.SHAPES[proj]
+    i, o = len(rec["suh"]), len(rec["svh"])
     w = torch.empty((i, o), dtype=torch.half, device=device)
     ext.reconstruct(w, torch.from_numpy(np.array(rec["trellis"])).to(device), k_value(k2), False, True)
     w = xq.preapply_had_l(w.float(), 128)
@@ -85,7 +83,7 @@ def debug_dir(work):
 def reconstruct_raw(rec, k2, proj, device):
     """exllamav3's reconstruct output alone: the (in, out) fp16 weight in the rotated basis."""
     ext, _ = _ext()
-    i, o = layout.SHAPES[proj]
+    i, o = len(rec["suh"]), len(rec["svh"])
     w = torch.empty((i, o), dtype=torch.half, device=device)
     ext.reconstruct(w, torch.from_numpy(np.array(rec["trellis"])).to(device), k_value(k2), False, True)
     return w

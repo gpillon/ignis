@@ -28,7 +28,8 @@ n-gram cache and the coverage sample's parquet files are passed by command-line 
 | `fetch.py` | HTTP range fetcher at the pinned revision (the study's, ported). |
 | `trellis.py` | The only exllamav3 user: batch quantizer, the decode oracle, the reconstruct checksum. |
 | `preflight.py` | GPU lock owner, GPU workloads by name, VRAM in use (the Makefile's gpu-guard rules), VRAM cap, disk. |
-| `fixture.py` | The reduced work tree (2 layers, 8 experts in >= 3 K classes, 1,000 table rows). |
+| `checkpoint.py` | The checkpoints it takes (Flash-Next, Qwen4-35B-A3B): where each is published, its dimensions, its frontend files. Every dimension the pass reads comes from here, and a config that states another is refused. |
+| `fixture.py` | The reduced work trees (Flash-Next's 2 layers and 8 experts, Qwen4-35B-A3B's one block; the tests' `crates/artifact/tests/fixtures/`). |
 | `launch.ps1` | Detached launch: hidden process, streams to files, exit-code sentinels, GPU lock held for the whole chain (pass, packer, verify) and released at its end. |
 | `test_*.py` | Unit tests (CPU only). |
 
@@ -74,6 +75,25 @@ other streams' on `C:/flash-next-ckpt-small`, the packer at `target/x86_64-pc-wi
   checkpoint is missing, torn or past a redone layer.
 - **One configuration per tree:** a dry run goes to its own `-Out`, e.g.
   `-Out F:/ai/models/fn-dryrun -Extra "--layers 2 --table-shards 4 --ckpt-every 1"`.
+
+## Qwen4-35B-A3B
+
+The same pass at the model's own dimensions (GitHub #800), reading the checkpoint at its pinned revision over HTTP,
+with no local copy of its 114 GB. The experts are allocated a mean of 3 bits per weight. The run must hold the repo's
+GPU lock, so it goes through `make gpu-run`, from the repository root:
+
+```
+make gpu-run GPU_LOCK_WAIT=86400 CMD='F:/ai/ngram-venv/Scripts/python.exe tools/flash-next-converter/convert.py run --model qwen4-35b-a3b --ood-dir <ood> --windows-dir <windows> --ckpt-dir <dir> --ckpt-small-dir <dir> --prefetch 0'
+```
+
+- It writes `F:/ai/models/Qwen4-35B-A3B-ignis` (`--out`), about 30 GB. The n-gram table comes from the checkpoint
+  too (41 GB of downloads, one part at a time). An interrupted run resumes by the same command.
+- The calibration corpus is Flash-Next's: its ids are Qwen4's as they are (the two vocabularies, merges and special ids are the
+  same).
+- The canary questions are laid out as Qwen4's encoder does, and its published chat template is not rendered.
+- It is judged on its rates, the MMLU-Pro proxy and the re-decode alone: the MoE error and the KLD are recorded, and have no
+  baselines. A `FAIL` (exit 3) is a verdict on the numbers: the work files are complete.
+- The container is packed by `ignis-artifact-pack --family qwen4-35b-a3b --work <out>/work`.
 
 ## Departures from the study
 

@@ -109,3 +109,11 @@ def test_the_report_names_the_verdict_and_every_domain():
     text = finish.render_report(r, ls)
     assert text.startswith("Flash-Next conversion: DRY-RUN") and "FLAG FLAGGED" in text
     assert "  code " in text and "  chat " in text and "time: 1.00 h" in text
+
+
+def test_a_model_without_baselines_is_judged_on_its_rates_and_mmlu_alone():
+    ls = [dict(layer(L, -5.0), moe_db=-5.0) for L in range(40)]         # far from Flash-Next's error
+    v, code = finish.verdict(ls, summary(9.0), mmlu(), True, 3.0, full=True, study=False)
+    assert code == 0 and v["verdict"] == "PASS" and v["acceptance3"]["pass"] is None
+    assert all(s["limit"] is None for s in v["kld"]["quantized"].values())
+    assert finish.verdict(ls, summary(9.0), mmlu(), True, 2.0, full=True, study=False)[1] == 3

@@ -1,0 +1,362 @@
+{
+ "tensors": [
+  {
+   "name": "layers.1.linear_attn.dt_bias",
+   "file": "linear_attn.dt_bias.bin",
+   "format": "BF16",
+   "layout": "contiguous-le-v1",
+   "shape": [
+    16
+   ],
+   "bytes": 32,
+   "sha256": "43e9b271c478056ccf1da6dd9d70abf1b22c9c42b0e6b5b158696b52daa16da7",
+   "fp8_measured_by_study": null
+  },
+  {
+   "name": "layers.1.linear_attn.A_log",
+   "file": "linear_attn.A_log.bin",
+   "format": "BF16",
+   "layout": "contiguous-le-v1",
+   "shape": [
+    16
+   ],
+   "bytes": 32,
+   "sha256": "73fcf8b3463fb53fd45546ea387af99bb9eebc380a7a2f43048dc6cb82126d69",
+   "fp8_measured_by_study": null
+  },
+  {
+   "name": "layers.1.linear_attn.conv1d.weight",
+   "file": "linear_attn.conv1d.weight.bin",
+   "format": "BF16",
+   "layout": "contiguous-le-v1",
+   "shape": [
+    256,
+    1,
+    4
+   ],
+   "bytes": 2048,
+   "sha256": "6e2e2ecc32eb6025d2f2693335bd00a4e4c33cdb7f355e996dcbf8b90b0f32fd",
+   "fp8_measured_by_study": null
+  },
+  {
+   "name": "layers.1.linear_attn.norm.weight",
+   "file": "linear_attn.norm.weight.bin",
+   "format": "BF16",
+   "layout": "contiguous-le-v1",
+   "shape": [
+    8
+   ],
+   "bytes": 16,
+   "sha256": "b09ce4ba6d3f4bdd818705a9a0d551f7eee67f66e572d67678589ee3020a24a5",
+   "fp8_measured_by_study": null
+  },
+  {
+   "name": "layers.1.linear_attn.out_proj.weight",
+   "file": "linear_attn.out_proj.weight.bin",
+   "format": "FP8_E4M3FN_ROW_BF16S",
+   "layout": "row-scale-v1",
+   "shape": [
+    128,
+    128
+   ],
+   "bytes": 16640,
+   "sha256": "4bf7ecb8b42e3ca641677d32cf669486a43d1c3b8d26073eb548ead2f3ff5500",
+   "fp8_measured_by_study": true
+  },
+  {
+   "name": "layers.1.linear_attn.in_proj_qkv.weight",
+   "file": "linear_attn.in_proj_qkv.weight.bin",
+   "format": "FP8_E4M3FN_ROW_BF16S",
+   "layout": "row-scale-v1",
+   "shape": [
+    256,
+    128
+   ],
+   "bytes": 33280,
+   "sha256": "d97a85d0624ab406c80e5b749f17843d445852a8ba55031bb18e91b0a322e8b8",
+   "fp8_measured_by_study": true
+  },
+  {
+   "name": "layers.1.linear_attn.in_proj_z.weight",
+   "file": "linear_attn.in_proj_z.weight.bin",
+   "format": "FP8_E4M3FN_ROW_BF16S",
+   "layout": "row-scale-v1",
+   "shape": [
+    128,
+    128
+   ],
+   "bytes": 16640,
+   "sha256": "de5254c2adc05cec845c562636da24318719b538c1ebe89ff821b518fdb828f0",
+   "fp8_measured_by_study": true
+  },
+  {
+   "name": "layers.1.linear_attn.in_proj_b.weight",
+   "file": "linear_attn.in_proj_b.weight.bin",
+   "format": "FP8_E4M3FN_ROW_BF16S",
+   "layout": "row-scale-v1",
+   "shape": [
+    16,
+    128
+   ],
+   "bytes": 2080,
+   "sha256": "94a275a1f218789d9282ae214bdc1ee5eba1eef1c149536827833a4083dae101",
+   "fp8_measured_by_study": true
+  },
+  {
+   "name": "layers.1.linear_attn.in_proj_a.weight",
+   "file": "linear_attn.in_proj_a.weight.bin",
+   "format": "FP8_E4M3FN_ROW_BF16S",
+   "layout": "row-scale-v1",
+   "shape": [
+    16,
+    128
+   ],
+   "bytes": 2080,
+   "sha256": "a1a18eb03ca43a88194b9c352b6feacb8ce11f1a1fa141dc4d51d35ed0ad0d34",
+   "fp8_measured_by_study": true
+  },
+  {
+   "name": "layers.1.mlp.gate.weight",
+   "file": "mlp.gate.weight.bin",
+   "format": "BF16",
+   "layout": "contiguous-le-v1",
+   "shape": [
+    4,
+    128
+   ],
+   "bytes": 1024,
+   "sha256": "a1cf5b8cf19bbfe77c6975a7e47818c664be3fd036ae8117b62af132e17e0d82",
+   "fp8_measured_by_study": null
+  },
+  {
+   "name": "layers.1.mlp.shared_expert.gate_proj.weight",
+   "file": "mlp.shared_expert.gate_proj.weight.bin",
+   "format": "FP8_E4M3FN_ROW_BF16S",
+   "layout": "row-scale-v1",
+   "shape": [
+    128,
+    128
+   ],
+   "bytes": 16640,
+   "sha256": "20f2d597ff1fdd6b2bdde250316a4886a0b3a6b5471593167eeef2f869a4f17a",
+   "fp8_measured_by_study": true
+  },
+  {
+   "name": "layers.1.mlp.shared_expert.up_proj.weight",
+   "file": "mlp.shared_expert.up_proj.weight.bin",
+   "format": "FP8_E4M3FN_ROW_BF16S",
+   "layout": "row-scale-v1",
+   "shape": [
+    128,
+    128
+   ],
+   "bytes": 16640,
+   "sha256": "9ddbd353ce10b272e114e795053422f94460734165e737b9043b003548905c60",
+   "fp8_measured_by_study": true
+  },
+  {
+   "name": "layers.1.mlp.shared_expert.down_proj.weight",
+   "file": "mlp.shared_expert.down_proj.weight.bin",
+   "format": "FP8_E4M3FN_ROW_BF16S",
+   "layout": "row-scale-v1",
+   "shape": [
+    128,
+    128
+   ],
+   "bytes": 16640,
+   "sha256": "04e359b0eb2073a9ac2db5d9bbf8bc2ac636b8e83aabf6a5c6037da783ec8161",
+   "fp8_measured_by_study": true
+  },
+  {
+   "name": "layers.1.mlp.shared_expert_gate.weight",
+   "file": "mlp.shared_expert_gate.weight.bin",
+   "format": "BF16",
+   "layout": "contiguous-le-v1",
+   "shape": [
+    1,
+    128
+   ],
+   "bytes": 256,
+   "sha256": "a184487243309ebd4c7f156bf29c2735010d99bce872c5f59bcabffe52c93e71",
+   "fp8_measured_by_study": null
+  },
+  {
+   "name": "layers.1.ple.key_proj.weight",
+   "file": "ple.key_proj.weight.bin",
+   "format": "FP8_E4M3FN_ROW_BF16S",
+   "layout": "row-scale-v1",
+   "shape": [
+    512,
+    256
+   ],
+   "bytes": 132096,
+   "sha256": "b6ec506a1ca2a8e6cf4b5a5cca46a1a49d7a524a483cec407da5cc02523993ec",
+   "fp8_measured_by_study": false
+  },
+  {
+   "name": "layers.1.ple.value_proj.weight",
+   "file": "ple.value_proj.weight.bin",
+   "format": "FP8_E4M3FN_ROW_BF16S",
+   "layout": "row-scale-v1",
+   "shape": [
+    128,
+    256
+   ],
+   "bytes": 33024,
+   "sha256": "6dc132125b970f6b28fd24f890533e34dc75887d5814c3464f47293d9d9ca003",
+   "fp8_measured_by_study": false
+  },
+  {
+   "name": "layers.1.ple.norm_key.weight",
+   "file": "ple.norm_key.weight.bin",
+   "format": "BF16",
+   "layout": "contiguous-le-v1",
+   "shape": [
+    512
+   ],
+   "bytes": 1024,
+   "sha256": "a86fa4d7e627ce7418a651e7b6a8240bbd790d41c0208cb5d3bd593b3c400978",
+   "fp8_measured_by_study": null
+  },
+  {
+   "name": "layers.1.ple.norm_query.weight",
+   "file": "ple.norm_query.weight.bin",
+   "format": "BF16",
+   "layout": "contiguous-le-v1",
+   "shape": [
+    512
+   ],
+   "bytes": 1024,
+   "sha256": "bf769616e77d7d7ab1feacc27ae41e4cc39cbf827e0db83bebc0207b553a82df",
+   "fp8_measured_by_study": null
+  },
+  {
+   "name": "layers.1.ple.norm_conv.weight",
+   "file": "ple.norm_conv.weight.bin",
+   "format": "BF16",
+   "layout": "contiguous-le-v1",
+   "shape": [
+    512
+   ],
+   "bytes": 1024,
+   "sha256": "472d7b57546f9075b88927fb8eed95c0e461967d31f13cf70eef72d34cb875d2",
+   "fp8_measured_by_study": null
+  },
+  {
+   "name": "layers.1.ple.conv1d.weight",
+   "file": "ple.conv1d.weight.bin",
+   "format": "BF16",
+   "layout": "contiguous-le-v1",
+   "shape": [
+    512,
+    1,
+    4
+   ],
+   "bytes": 4096,
+   "sha256": "139b09776c01c620f18091e28a3629e678133251f6a323ed2a7e191bb136203b",
+   "fp8_measured_by_study": null
+  },
+  {
+   "name": "layers.1.attn_hyper_connection.hc_norm.weight",
+   "file": "attn_hyper_connection.hc_norm.weight.bin",
+   "format": "BF16",
+   "layout": "contiguous-le-v1",
+   "shape": [
+    512
+   ],
+   "bytes": 1024,
+   "sha256": "f4eebae25d87b136294a7fab1926ae3e3b5b1d9ba5787b79efd2bfbf6b242556",
+   "fp8_measured_by_study": null
+  },
+  {
+   "name": "layers.1.attn_hyper_connection.input_mix_weight_down.weight",
+   "file": "attn_hyper_connection.input_mix_weight_down.weight.bin",
+   "format": "FP8_E4M3FN_ROW_BF16S",
+   "layout": "row-scale-v1",
+   "shape": [
+    16,
+    512
+   ],
+   "bytes": 8224,
+   "sha256": "8fdbd066e7244cd817cc31b6ef8d6bdae4c6d2fa7715867715d9e5bc317c5c61",
+   "fp8_measured_by_study": false
+  },
+  {
+   "name": "layers.1.attn_hyper_connection.input_mix_weight_up.weight",
+   "file": "attn_hyper_connection.input_mix_weight_up.weight.bin",
+   "format": "FP8_E4M3FN_ROW_BF16S",
+   "layout": "row-scale-v1",
+   "shape": [
+    512,
+    16
+   ],
+   "bytes": 9216,
+   "sha256": "f0b193d46022a13948a2c0ac42dc4d83a82ae8657c154b9a4f0b4e169b27b126",
+   "fp8_measured_by_study": false
+  },
+  {
+   "name": "layers.1.attn_hyper_connection.block_inject_weight.weight",
+   "file": "attn_hyper_connection.block_inject_weight.weight.bin",
+   "format": "BF16",
+   "layout": "contiguous-le-v1",
+   "shape": [
+    4,
+    512
+   ],
+   "bytes": 4096,
+   "sha256": "16af841bb9fc2516771a5143eaad91b8913975e98a7150f973751c1bf2a9e34b",
+   "fp8_measured_by_study": null
+  },
+  {
+   "name": "layers.1.mlp_hyper_connection.hc_norm.weight",
+   "file": "mlp_hyper_connection.hc_norm.weight.bin",
+   "format": "BF16",
+   "layout": "contiguous-le-v1",
+   "shape": [
+    512
+   ],
+   "bytes": 1024,
+   "sha256": "59db4e7eea189542790aa4a782477a20dfe1905c26b5402031b28b3391b87c4b",
+   "fp8_measured_by_study": null
+  },
+  {
+   "name": "layers.1.mlp_hyper_connection.input_mix_weight_down.weight",
+   "file": "mlp_hyper_connection.input_mix_weight_down.weight.bin",
+   "format": "FP8_E4M3FN_ROW_BF16S",
+   "layout": "row-scale-v1",
+   "shape": [
+    16,
+    512
+   ],
+   "bytes": 8224,
+   "sha256": "ebc97065d4d957b0e5c4876b54f54d58ac1c46c99eb88703b7aeaa5f6419fbe6",
+   "fp8_measured_by_study": false
+  },
+  {
+   "name": "layers.1.mlp_hyper_connection.input_mix_weight_up.weight",
+   "file": "mlp_hyper_connection.input_mix_weight_up.weight.bin",
+   "format": "FP8_E4M3FN_ROW_BF16S",
+   "layout": "row-scale-v1",
+   "shape": [
+    512,
+    16
+   ],
+   "bytes": 9216,
+   "sha256": "868e515dba0121953ffe6496aabb4f3a191681693e5dcec2b3e0461c18d1c87e",
+   "fp8_measured_by_study": false
+  },
+  {
+   "name": "layers.1.mlp_hyper_connection.block_inject_weight.weight",
+   "file": "mlp_hyper_connection.block_inject_weight.weight.bin",
+   "format": "BF16",
+   "layout": "contiguous-le-v1",
+   "shape": [
+    4,
+    512
+   ],
+   "bytes": 4096,
+   "sha256": "bd5981bda7d5ec515cfdbdbbd12a7b0d991907b9a16ba252c2c5eaf8ce9f6097",
+   "fp8_measured_by_study": null
+  }
+ ]
+}

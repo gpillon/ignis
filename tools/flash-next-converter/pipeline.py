@@ -1,4 +1,4 @@
-"""The conversion pass: Qwen3.8-Flash-Next, layer by layer, three streams, one pass.
+"""The conversion pass over a checkpoint of Flash-Next's architecture, layer by layer, three streams, one pass.
 
 Per decoder layer (the study's run 8 pipeline, `real/e2e8.py`, extended to the artifact):
 1. the **BF16** stream (the checkpoint) runs every window and captures the MoE inputs
@@ -28,6 +28,7 @@ import torch
 import torch.nn.functional as F
 
 import allocate
+import checkpoint
 import corpus as corpus_mod
 import fetch
 import fp8
@@ -37,23 +38,27 @@ import scoring
 import table
 import trellis
 
-E, I, HID, HC = 512, 640, 2560, 4
 CH = 2048
-N_LAYERS = 48
 BQ = 32
 PFX = "model.language_model."
-FRONTEND = ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "generation_config.json",
-            "preprocessor_config.json", "video_preprocessor_config.json", "config.json")
-TABLE_SHARDS, SHARD_ROWS = 128, 2_500_012
-HOT_CAP_ROWS = (2 << 30) // table.ROW_BYTES
+HOT_CAP_BYTES = 2 << 30
 CONVERTER_SCHEMA = "flash-next-converter-v1"
-# kernel-level recordings for spec 02 (flash-next-layout.md §10): whole-MoE-block inputs/outputs and
-# full-shape reconstruct checksums at three depths
-MOE_BLOCK_LAYERS, MOE_BLOCK_TOKENS, MOE_BLOCK_FIRST = (2, 24, 46), 64, 1024
-CHECKSUM_LAYERS, CHECKSUMS_PER_CLASS = (0, 24, 47), 2
+MOE_BLOCK_TOKENS, MOE_BLOCK_FIRST = 64, 1024
+CHECKSUMS_PER_CLASS = 2
 FALLBACK_TOKENS = 65536
 
-# the study's per-layer MoE error (dB, held-out tokens): run 6 dA250f_fp8_t4, run 8 exl3_a25
+
+# kernel-level recordings for spec 02 (flash-next-layout.md §10): whole-MoE-block inputs/outputs and
+# full-shape reconstruct checksums at three depths
+def moe_block_layers(g):
+    return 2, g.layers // 2, g.layers - 2
+
+
+def checksum_layers(g):
+    return 0, g.layers // 2, g.layers - 1
+
+
+# Flash-Next's study: the per-layer MoE error (dB, held-out tokens): run 6 dA250f_fp8_t4, run 8 exl3_a25
 RUN6_DB = [-19.96, -17.28, -16.26, -16.61, -15.67, -12.71, -12.91, -14.84, -14.66, -14.39, -14.42, -14.23, -13.91,
            -15.2, -13.69, -13.8, -12.97, -13.15, -13.38, -12.51, -12.53, -12.18, -12.73, -11.87, -12.9, -13.0, -12.97,
            -13.17, -11.8, -13.79, -13.32, -12.98, -12.31, -12.57, -12.47, -12.62, -13.31, -12.58, -13.47, -12.93,
@@ -73,6 +78,49 @@ def gb(x):
     return x / 1e9
 
 
+# ---------------------------------------------------------------- what a checkpoint brings of its own
+
+def text_config(frontend, ckpt):
+    """The model's text config, from the `config.json` the checkpoint publishes. Qwen4-35B-A3B's model type
+    has no class in the pinned transformers: its config class is Flash-Next's, which holds every field."""
+    if ckpt is checkpoint.FLASH_NEXT:
+        from transformers import AutoConfig
+        return AutoConfig.from_pretrained(frontend).text_config
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
+    with open(os.path.join(frontend, "config.json"), encoding="utf-8") as f:
+        text = json.load(f)["text_config"]
+    text.pop("model_type", None)
+    return Qwen4ExpTextConfig(**text)
+
+
+def load_tokenizer(frontend, ckpt):
+    """The checkpoint's tokenizer. Qwen4-35B-A3B publishes its own tokenizer code, which is never run:
+    `tokenizer.json` holds the tokens it gives."""
+    if ckpt is checkpoint.FLASH_NEXT:
+        from transformers import AutoTokenizer
+        return AutoTokenizer.from_pretrained(frontend)
+    from transformers import PreTrainedTokenizerFast
+    return PreTrainedTokenizerFast(tokenizer_file=os.path.join(frontend, "tokenizer.json"))
+
+
+# A question with reasoning off, as Qwen4's encoder lays it out: each text is tokenized on its own, so a
+# marker typed in one stays text. Its published chat template is not rendered.
+QWEN4_CANARY = ("<|im_start|>system\n", "Reasoning effort is set to off.", "<|im_end|>\n<|im_start|>user\n", "{}",
+                "<|im_end|>\n<|im_start|>assistant\n<think></think>")
+
+
+def canary_prompt(tok, prompt, ckpt):
+    """(the canary question's ids, how they were laid out)."""
+    if ckpt is checkpoint.FLASH_NEXT:
+        text = tok.apply_chat_template([{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True,
+                                       enable_thinking=False)
+        return tok(text, add_special_tokens=False)["input_ids"], {
+            "template": f"chat_template.jinja@{ckpt.revision}", "enable_thinking": False, "add_generation_prompt": True}
+    ids = [i for s in QWEN4_CANARY
+           for i in tok(prompt if s == "{}" else s, add_special_tokens=False)["input_ids"]]
+    return ids, {"encoding": "segments", "reasoning_effort": "off", "add_generation_prompt": True}
+
+
 # ---------------------------------------------------------------- study helpers (real/e2e*.py)
 
 def expert_hessians(X, idx, w, Wgu, Wdn, experts):
@@ -83,15 +131,15 @@ def expert_hessians(X, idx, w, Wgu, Wdn, experts):
         g = w[t, s]
         Xe = X[t].float()
         Hg.append((Xe * g[:, None] ** 2).T @ Xe)
-        y = Xe @ Wgu[e].float().T
-        a = F.silu(y[:, :I]) * y[:, I:]
+        gate, up = (Xe @ Wgu[e].float().T).chunk(2, -1)
+        a = F.silu(gate) * up
         Hd.append((a * g[:, None] ** 2).T @ a)
     return torch.stack(Hg), torch.stack(Hd)
 
 
 def layer_H(X, mask, block=32768):
     idx = mask.nonzero()[:, 0]
-    H = torch.zeros(HID, HID, device=X.device)
+    H = torch.zeros(X.shape[1], X.shape[1], device=X.device)
     for s in range(0, idx.numel(), block):
         xb = X[idx[s:s + block]].float()
         H += xb.T @ xb
@@ -138,8 +186,8 @@ def peak_ws_gb():
 # ---------------------------------------------------------------- the n-gram table sweep
 
 class TableSweep(threading.Thread):
-    """One pass over the table's 128 BF16 shards (the study's local cache): writes the INT4
-    shard files and gathers the rows every stream needs for layer 1's PLE input."""
+    """One pass over the table's BF16 shards (the study's local cache): writes the INT4
+    shard files and gathers the rows every stream needs for the n-gram layer's input."""
 
     def __init__(self, conv, gather):
         super().__init__(daemon=True)
@@ -155,41 +203,43 @@ class TableSweep(threading.Thread):
 
     def _run(self):
         c = self.conv
+        hidden, dim, shard_rows = c.g.hidden, c.g.row_dim, c.ckpt.shard_rows
+        row_bytes = table.row_bytes(dim)
         out_dir = os.path.join(c.work, "ngram", "table")
         os.makedirs(out_dir, exist_ok=True)
         flats, q_flats = {}, {}
         if self.gather:
             for name, ng in c.ngram_ids.items():
                 flats[name] = ng.reshape(-1)
-                self.ple_bf16[name] = torch.zeros(flats[name].numel(), table.DIM, dtype=torch.bfloat16)
+                self.ple_bf16[name] = torch.zeros(flats[name].numel(), dim, dtype=torch.bfloat16)
             for name, (src, rows) in c.q_ple_sets.items():
                 q_flats[name] = c.ngram_ids[src][rows].reshape(-1)
-                self.ple_q[name] = torch.zeros(q_flats[name].numel(), table.DIM, dtype=torch.bfloat16)
+                self.ple_q[name] = torch.zeros(q_flats[name].numel(), dim, dtype=torch.bfloat16)
         t0 = time.time()
         for n in range(c.table_shards):
             path = os.path.join(out_dir, f"shard_{n:03d}.int4")
-            need_write = not (os.path.exists(path) and os.path.getsize(path) == SHARD_ROWS * table.ROW_BYTES)
+            need_write = not (os.path.exists(path) and os.path.getsize(path) == shard_rows * row_bytes)
             if not need_write and not self.gather:
                 continue
-            src = torch.load(os.path.join(c.args.table_cache, f"shard_{n}.weight.pt"), mmap=True, weights_only=True)
-            if tuple(src.shape) != (SHARD_ROWS, table.DIM) or src.dtype != torch.bfloat16:
+            src = c.table_shard(n)
+            if tuple(src.shape) != (shard_rows, dim) or src.dtype != torch.bfloat16:
                 raise RuntimeError(f"table shard {n}: {src.dtype} {tuple(src.shape)}")
             if need_write:
-                enc = np.empty((SHARD_ROWS, table.ROW_BYTES), dtype=np.uint8)
-                for s in range(0, SHARD_ROWS, 1 << 18):
+                enc = np.empty((shard_rows, row_bytes), dtype=np.uint8)
+                for s in range(0, shard_rows, 1 << 18):
                     enc[s:s + (1 << 18)] = table.encode_rows(src[s:s + (1 << 18)])
                 enc.tofile(path + ".tmp")
                 os.replace(path + ".tmp", path)
             else:
-                enc = np.fromfile(path, dtype=np.uint8).reshape(SHARD_ROWS, table.ROW_BYTES)
+                enc = np.fromfile(path, dtype=np.uint8).reshape(shard_rows, row_bytes)
             if self.gather:
-                off = n * SHARD_ROWS
+                off = n * shard_rows
                 for name, flat in flats.items():
-                    m = (flat >= off) & (flat < off + SHARD_ROWS)
+                    m = (flat >= off) & (flat < off + shard_rows)
                     if m.any():
                         self.ple_bf16[name][m] = src[flat[m] - off]
                 for name, flat in q_flats.items():
-                    m = (flat >= off) & (flat < off + SHARD_ROWS)
+                    m = (flat >= off) & (flat < off + shard_rows)
                     if m.any():
                         local = (flat[m] - off).numpy()
                         self.ple_q[name][m] = table.decode_rows(enc[local]).to(torch.bfloat16)
@@ -197,8 +247,8 @@ class TableSweep(threading.Thread):
             if n % 16 == 15:
                 c.log(f"table: {n + 1}/{c.table_shards} shards, {time.time() - t0:.0f}s, RSS {rss_gb():.1f} GB")
         if self.gather:
-            self.ple_bf16 = {k: v.view(*c.ngram_ids[k].shape[:2], HID) for k, v in self.ple_bf16.items()}
-            self.ple_q = {k: v.view(*c.ngram_ids[src][rows].shape[:2], HID)
+            self.ple_bf16 = {k: v.view(*c.ngram_ids[k].shape[:2], hidden) for k, v in self.ple_bf16.items()}
+            self.ple_q = {k: v.view(*c.ngram_ids[src][rows].shape[:2], hidden)
                           for (k, v), (src, rows) in zip(self.ple_q.items(), c.q_ple_sets.values())}
         c.finish_ngram_dir()
 
@@ -206,7 +256,10 @@ class TableSweep(threading.Thread):
 # ---------------------------------------------------------------- the conversion
 
 class Conversion:
-    def __init__(self, args, log):
+    def __init__(self, args, log, ckpt=checkpoint.FLASH_NEXT):
+        self.ckpt, self.g = ckpt, ckpt.geometry
+        # the baselines below (RUN6_DB, RUN8_DB) are the study's of Flash-Next: another model's error is recorded, not judged
+        self.study = ckpt is checkpoint.FLASH_NEXT
         self.args = args
         self.log = log
         self.out = args.out
@@ -217,19 +270,23 @@ class Conversion:
         for d in ("state", "frontend", "global", "ngram", "layers"):
             os.makedirs(os.path.join(self.work, d), exist_ok=True)
         torch.backends.cuda.matmul.allow_tf32 = False
-        self.src = fetch.Source(os.path.join(self.work, "state", "hub"), log=log)
+        self.src = fetch.Source(os.path.join(self.work, "state", "hub"), ckpt.repo, ckpt.revision, log=log)
         self._frontend()
-        from transformers import AutoConfig, AutoTokenizer
         from transformers.models.qwen4_exp import modeling_qwen4_exp as mq
         self.mq = mq
-        self.cfg = AutoConfig.from_pretrained(os.path.join(self.work, "frontend")).text_config
+        frontend = os.path.join(self.work, "frontend")
+        self.cfg = text_config(frontend, ckpt)
+        with open(os.path.join(self.work, "frontend", "config.json"), encoding="utf-8") as f:
+            stated = checkpoint.Geometry.of(json.load(f)["text_config"])
+        if stated != self.g:
+            raise ValueError(f"the config of {ckpt.repo} does not state the dimensions of {ckpt.name}")
         self.cfg._attn_implementation = "sdpa"
-        self.tok = AutoTokenizer.from_pretrained(os.path.join(self.work, "frontend"))
+        self.tok = load_tokenizer(frontend, ckpt)
         self._patch_indexer()
         self.corpus = corpus_mod.load(args.ood_dir, args.windows_dir)
         self._sets()
         self.routers = torch.stack([self.src.get(f"{PFX}layers.{L}.mlp.gate.weight")
-                                    for L in range(N_LAYERS)]).to(self.dev)
+                                    for L in range(self.g.layers)]).to(self.dev)
         self._pe, self._masks = {}, {}
         self.prefetch = fetch.Prefetch(self._load_layer, depth=args.prefetch)
         self.sweep = None
@@ -241,10 +298,7 @@ class Conversion:
         d = os.path.join(self.work, "frontend")
         if layout.is_done(d):
             return
-        for f in FRONTEND:
-            raw = self.src.file_bytes(f)
-            with open(os.path.join(d, f), "wb") as out:
-                out.write(raw)
+        checkpoint.write_frontend(d, self.ckpt, self.src.file_bytes)
         layout.mark_done(d)
 
     def _patch_indexer(self):
@@ -274,9 +328,7 @@ class Conversion:
                                  encoding="utf-8"))
         self.canary = []
         for p in fixture["prompts"]:
-            text = self.tok.apply_chat_template([{"role": "user", "content": p["prompt"]}], tokenize=False,
-                                                add_generation_prompt=True, enable_thinking=False)
-            prompt_ids = self.tok(text, add_special_tokens=False)["input_ids"]
+            prompt_ids, self.canary_render = canary_prompt(self.tok, p["prompt"], self.ckpt)
             comp_ids = self.tok(p["text"], add_special_tokens=False)["input_ids"]
             self.canary.append({"id": p["id"], "prompt": p["prompt"], "text": p["text"], "prompt_ids": prompt_ids,
                                 "token_ids": comp_ids})
@@ -307,7 +359,7 @@ class Conversion:
     def run_record(self):
         """Everything the work tree depends on: a tree made with another value is refused."""
         man = json.load(open(corpus_mod.MANIFEST))
-        return {"schema": CONVERTER_SCHEMA, "revision": fetch.REVISION, "corpus": self.corpus.manifest,
+        return {"schema": CONVERTER_SCHEMA, "revision": self.ckpt.revision, "corpus": self.corpus.manifest,
                 "canary": [x["prompt_ids"] + x["token_ids"] for x in self.canary], "layers": self.n_layers,
                 "table_shards": self.table_shards, "budget": self.args.budget,
                 "hot_sample": man["hot_sample"], "long8192": man["long8192"]}
@@ -322,10 +374,10 @@ class Conversion:
     def _ngram_ids(self):
         """(n, T, 16) table rows of every set, from the checkpoint's own hashing."""
         mq, cfg = self.mq, self.cfg
-        pre = f"{PFX}layers.1.ple.ple_embedding."
+        pre = f"{PFX}layers.{self.g.ngram_layer}.ple.ple_embedding."
         bufs = self.src.load(pre, skip=("ngram_embedding.shard_",))
         with torch.device("meta"):
-            ng = mq.Qwen4ExpTextNGramEmbedding(cfg, cfg.ple_embed_dim, 1, 0)
+            ng = mq.Qwen4ExpTextNGramEmbedding(cfg, cfg.ple_embed_dim, self.g.ngram_layer, 0)
         for k, v in bufs.items():
             ng._buffers[k] = v
         ng.ngram_embedding = IdCap()
@@ -346,15 +398,17 @@ class Conversion:
                          if x["cal"]]).numpy().ravel()
         sample, sample_tokens = self._hot_sample_rows()
         ids = np.concatenate([cal, sample])
-        hot = table.hot_rows(ids, HOT_CAP_ROWS)
+        row_bytes = table.row_bytes(self.g.row_dim)
+        cap_rows = HOT_CAP_BYTES // row_bytes
+        hot = table.hot_rows(ids, cap_rows)
         hot.astype("<u4").tofile(os.path.join(d, "hot_rows.u32"))
         counts = np.unique(ids, return_counts=True)[1]
         layout.write_json_atomic(os.path.join(d, "hot_rows.json"), {
-            "rows": int(hot.size), "bytes": int(hot.size * table.ROW_BYTES), "cap_rows": HOT_CAP_ROWS,
+            "rows": int(hot.size), "bytes": int(hot.size * row_bytes), "cap_rows": cap_rows,
             "calibration_lookups": int(cal.size), "sample_lookups": int(sample.size), "sample_tokens": sample_tokens,
             "lookups_covered": int(np.sort(counts)[::-1][:hot.size].sum()),
-            "table_rows": TABLE_SHARDS * SHARD_ROWS, "row_bytes": table.ROW_BYTES, "shards": self.table_shards,
-            "complete": self.table_shards == TABLE_SHARDS})
+            "table_rows": self.g.table_shards * self.ckpt.shard_rows, "row_bytes": row_bytes, "shards": self.table_shards,
+            "complete": self.table_shards == self.g.table_shards})
         layout.mark_done(os.path.join(d, "table"))
         layout.mark_done(d)
 
@@ -377,22 +431,29 @@ class Conversion:
             tokens[name] = n
         return np.concatenate(rows), tokens
 
+    def table_shard(self, n):
+        """Part n of the table, (rows, dim) bf16: from the run's local cache, or the checkpoint itself."""
+        if self.args.table_cache:
+            return torch.load(os.path.join(self.args.table_cache, f"shard_{n}.weight.pt"), mmap=True, weights_only=True)
+        return self.src.get(f"{PFX}layers.{self.g.ngram_layer}.ple.ple_embedding.ngram_embedding.shard_{n}.weight")
+
     def _verify_table_cache(self):
         """The study's cache (fetched from `main`) must match the manifest's pins, and its first
-        MiB of shards 0 and 127 the pinned revision's bytes."""
+        MiB of its first and last shard the pinned revision's bytes."""
         corpus_mod.check_table_cache(self.args.table_cache, self.table_shards)
-        for n in (0, TABLE_SHARDS - 1):
-            name = f"{PFX}layers.1.ple.ple_embedding.ngram_embedding.shard_{n}.weight"
+        for n in (0, self.g.table_shards - 1):
+            name = f"{PFX}layers.{self.g.ngram_layer}.ple.ple_embedding.ngram_embedding.shard_{n}.weight"
             f = self.src.index[name]
             s0 = self.src.meta(name)["data_offsets"][0] + self.src.headers[f]["base"]
             hub = self.src._range(f, s0, s0 + (1 << 20))
             cache = torch.load(os.path.join(self.args.table_cache, f"shard_{n}.weight.pt"), mmap=True, weights_only=True)
             if cache.view(-1)[:1 << 19].view(torch.int16).numpy().tobytes() != hub:
-                raise RuntimeError(f"table cache shard {n} differs from revision {fetch.REVISION}")
+                raise RuntimeError(f"table cache shard {n} differs from revision {self.ckpt.revision}")
 
     def start_table(self, need_gather):
         if need_gather or not layout.is_done(os.path.join(self.work, "ngram")):
-            self._verify_table_cache()
+            if self.args.table_cache:
+                self._verify_table_cache()
             self.ngram_bufs, self.ngram_ids = self._ngram_ids()
             # quantized stream's PLE rows: test chunks, long windows, canaries
             self.q_ple_sets = {"test": ("chunks", self.test_idx), "long": ("long", slice(None)),
@@ -436,7 +497,7 @@ class Conversion:
         for stream, sets in self.stream_sets.items():
             src = embed if stream == "bf16" else embed_q
             for s in sets:
-                state[f"{stream}.{s}"] = src[self.ids[s]].repeat(1, 1, HC)
+                state[f"{stream}.{s}"] = src[self.ids[s]].repeat(1, 1, self.g.streams)
         del embed, embed_q
         return state
 
@@ -445,7 +506,7 @@ class Conversion:
         key = (n, T)
         if key not in self._pe:
             mq, cfg = self.mq, self.cfg
-            dummy = torch.zeros(n, T, HID, device=self.dev, dtype=torch.bfloat16)
+            dummy = torch.zeros(n, T, self.g.hidden, device=self.dev, dtype=torch.bfloat16)
             p_ = torch.arange(T, device=self.dev).view(1, 1, -1).expand(4, n, -1)
             rotary = mq.Qwen4ExpTextRotaryEmbedding(cfg, device=self.dev)
             self._pe[key] = rotary(dummy, p_[1:])
@@ -485,17 +546,18 @@ class Conversion:
                 states[b[0]:b[-1] + 1] = out.to("cpu")
                 del h, out
                 if capture:
-                    xs.append(cap["x"].reshape(-1, HID))
+                    xs.append(cap["x"].reshape(-1, self.g.hidden))
                     ri.append(cap["r"][2])
                     rw.append(cap["r"][1].float())
                 if route:
-                    x = cap["x"].reshape(-1, HID)
+                    x = cap["x"].reshape(-1, self.g.hidden)
+                    ahead = 2 * self.g.experts_per_token
                     rec["experts"].append(cap["r"][2].to(torch.int16).cpu())
                     rec["weights"].append(cap["r"][1].to(torch.float16).cpu())
-                    if L + 1 < N_LAYERS:
-                        la = torch.topk(F.linear(x, self.routers[L + 1]), 20, dim=-1).indices.to(torch.int16)
+                    if L + 1 < self.g.layers:
+                        la = torch.topk(F.linear(x, self.routers[L + 1]), ahead, dim=-1).indices.to(torch.int16)
                     else:
-                        la = torch.full((x.shape[0], 20), -1, dtype=torch.int16, device=x.device)
+                        la = torch.full((x.shape[0], ahead), -1, dtype=torch.int16, device=x.device)
                     rec["lookahead"].append(la.cpu())
                 cap.clear()
         finally:
@@ -535,14 +597,15 @@ class Conversion:
     def _decode_experts(self, d, L, convert):
         """The layer's expert weights as decoded from its experts.bin (bf16, HF layout). When
         converting, also the self-check samples (first expert of each K class: sha256 of its
-        decoded bf16 weight) and, at CHECKSUM_LAYERS, kern's reconstruct checksums."""
-        index = layout.read_index(os.path.join(d, "experts.idx"))
+        decoded bf16 weight) and, at checksum_layers, kern's reconstruct checksums."""
+        g = self.g
+        index = layout.read_index(os.path.join(d, "experts.idx"), g.shapes)
         path = os.path.join(d, "experts.bin")
-        gq = torch.empty((E, 2 * I, HID), dtype=torch.bfloat16, device=self.dev)
-        dq = torch.empty((E, HID, I), dtype=torch.bfloat16, device=self.dev)
+        gq = torch.empty((g.experts, 2 * g.expert_width, g.hidden), dtype=torch.bfloat16, device=self.dev)
+        dq = torch.empty((g.experts, g.hidden, g.expert_width), dtype=torch.bfloat16, device=self.dev)
         sample, checks = [], []
         for en in index:
-            rec = layout.read_record(path, en)
+            rec = layout.read_record(path, en, g.shapes)
             w = trellis.decode(rec, en.k2, en.proj, self.dev).to(torch.bfloat16)
             (gq if en.proj == "gu" else dq)[en.expert] = w
             if not convert:
@@ -552,7 +615,7 @@ class Conversion:
                 sample.append({"layer": L, "class": cls, "proj": en.proj, "k2": en.k2, "expert": en.expert,
                                "sha256": hashlib.sha256(w.cpu().view(torch.int16).numpy().tobytes()).hexdigest()})
             same = sum(x["proj"] == en.proj and x["k2"] == en.k2 for x in checks)
-            if L in CHECKSUM_LAYERS and same < CHECKSUMS_PER_CLASS:
+            if L in checksum_layers(g) and same < CHECKSUMS_PER_CLASS:
                 raw = trellis.reconstruct_raw(rec, en.k2, en.proj, self.dev)
                 checks.append({"layer": L, "expert": en.expert, "proj": en.proj, "k2": en.k2,
                                "checksum": f"{trellis.checksum_u16(raw):016x}"})
@@ -609,7 +672,7 @@ class Conversion:
             experts.gate_up_proj.data, experts.down_proj.data = gq, dq
             restore = self._swap_fp8(layer, fp8w)
             routes = {}
-            if convert and L in MOE_BLOCK_LAYERS:
+            if convert and L in moe_block_layers(self.g):
                 self._record_moe_block(layer, state, L, d)
             for s in self.stream_sets["q"]:
                 r = self._run(layer, state, "q", s, route=convert and s in ("test", "long"), L=L)
@@ -626,8 +689,8 @@ class Conversion:
             for s, r in routes.items():
                 for k, v in r.items():
                     np.save(os.path.join(d, f"route_{s}_{k}.npy"), v)
-        if L == 1 and self.ple_bf16 is not None:
-            self.ple_bf16 = self.ple_q = None    # the n-gram rows feed layer 1 only
+        if L == self.g.ngram_layer and self.ple_bf16 is not None:
+            self.ple_bf16 = self.ple_q = None    # the n-gram rows feed that layer only
             if self.sweep is not None:
                 self.sweep.ple_bf16 = self.sweep.ple_q = None
         del layer, experts, Wgu0, Wdn0, fp8w
@@ -649,15 +712,16 @@ class Conversion:
 
     def _layer_line(self, r):
         L = r["layer"]
-        ref6 = RUN6_DB[L]
-        ref8 = f"{RUN8_DB[L]:.2f}" if L < len(RUN8_DB) else "-"
+        ref6 = f"{RUN6_DB[L]:.2f}" if self.study else "-"
+        ref8 = f"{RUN8_DB[L]:.2f}" if self.study and L < len(RUN8_DB) else "-"
         return (f"layer {L} {r['time_s']:.0f}s | RSS {r['rss_gb']:.1f} GB (peak so far {r['peak_ws_gb']:.1f}) | "
                 f"VRAM peak {r['vram_peak_gb']:.1f} GB | "
-                f"MoE {r['moe_db']:.2f} dB (run6 {ref6:.2f}, run8 {ref8}) | rate gu/dn {r['rates']['gu']:.4f}/"
+                f"MoE {r['moe_db']:.2f} dB (run6 {ref6}, run8 {ref8}) | rate gu/dn {r['rates']['gu']:.4f}/"
                 f"{r['rates']['dn']:.4f} | K hist gu {r['k_hist']['gu']} dn {r['k_hist']['dn']} | "
                 + " ".join(f"{k} {v:.0f}" for k, v in r["time_split_s"].items()))
 
     def _convert_experts(self, L, layer, X, ridx, rw, d, rec, tm):
+        E, shapes = self.g.experts, self.g.shapes
         experts = layer.mlp.experts
         Wgu0, Wdn0 = experts.gate_up_proj.data, experts.down_proj.data
         ta = time.time()
@@ -672,7 +736,7 @@ class Conversion:
         store = {p: [[None] * E for _ in layout.K2_SET] for p in ("gu", "dn")}
         Dv = {p: torch.empty(E, len(layout.K2_SET), device=self.dev) for p in ("gu", "dn")}
         en = {p: torch.empty(E, device=self.dev) for p in ("gu", "dn")}
-        eye = torch.eye(I, device=self.dev)
+        eye = torch.eye(self.g.expert_width, device=self.dev)
         for b0 in range(0, E, BQ):
             sl = slice(b0, b0 + BQ)
             ta = time.time()
@@ -699,16 +763,16 @@ class Conversion:
                     tm["dec"] += time.time() - ta
                 del hds
             del mats, Hg, Hd
-        picks = {p: allocate.allocate(en[p], Dv[p], p, self.args.budget) for p in ("gu", "dn")}
+        picks = {p: allocate.allocate(en[p], Dv[p], p, self.args.budget, shapes=shapes) for p in ("gu", "dn")}
         ta = time.time()
         _, digests = layout.write_experts(
-            d, E, lambda e, p: (picks[p][e], store[p][layout.K2_SET.index(picks[p][e])][e]))
+            d, E, lambda e, p: (picks[p][e], store[p][layout.K2_SET.index(picks[p][e])][e]), shapes)
         tm["write"] += time.time() - ta
         del store
         rec["k2"] = picks
         rec["k_hist"] = {p: [picks[p].count(k) for k in layout.K2_SET] for p in ("gu", "dn")}
-        rec["rates"] = {p: sum(layout.rate(p, k) for k in picks[p]) / E for p in ("gu", "dn")}
-        rec["stored_rates"] = {p: sum(layout.stored_rate(p, k) for k in picks[p]) / E for p in ("gu", "dn")}
+        rec["rates"] = {p: sum(layout.rate(p, k, shapes) for k in picks[p]) / E for p in ("gu", "dn")}
+        rec["stored_rates"] = {p: sum(layout.stored_rate(p, k, shapes) for k in picks[p]) / E for p in ("gu", "dn")}
         rec["curve_db"] = {p: (10 * Dv[p][en[p] > 0].log10().mean(0)).tolist() for p in ("gu", "dn")}
         rec["unrouted"] = {p: int((en[p] <= 0).sum()) for p in ("gu", "dn")}
         rec["record_sha256"] = digests
@@ -746,12 +810,13 @@ class Conversion:
         cap["r"][1][rows].float().cpu().numpy().astype("<f4").tofile(os.path.join(out, "weights.f32"))
         shared.float().cpu().numpy().astype("<f4").tofile(os.path.join(out, "shared.f32"))
         c = self.chunks[self.test_sel[0]]
+        H, k = self.g.hidden, self.g.experts_per_token
         layout.write_json_atomic(os.path.join(out, "manifest.json"), {
             "layer": L, "tokens": MOE_BLOCK_TOKENS, "first_position": MOE_BLOCK_FIRST, "test_chunk": 0,
-            "kind": c["kind"], "source": c["source"], "revision": fetch.REVISION, "stream": "quantized",
-            "files": {"x.bf16": "(N, 2560) bf16, the block's input", "y.f32": "(N, 2560) block output, bf16 upcast",
-                      "ids.i32": "(N, 10) router top-10, descending", "weights.f32": "(N, 10) routing weights",
-                      "shared.f32": "(N, 2560) sigmoid(shared_expert_gate(x)) * shared_expert(x)"}})
+            "kind": c["kind"], "source": c["source"], "revision": self.ckpt.revision, "stream": "quantized",
+            "files": {"x.bf16": f"(N, {H}) bf16, the block's input", "y.f32": f"(N, {H}) block output, bf16 upcast",
+                      "ids.i32": f"(N, {k}) router top-{k}, descending", "weights.f32": f"(N, {k}) routing weights",
+                      "shared.f32": f"(N, {H}) sigmoid(shared_expert_gate(x)) * shared_expert(x)"}})
 
     def _fallback_hessians(self, X, Hl, Wgu, Hg, Hd, b0, rec):
         """Spec 01: an expert no calibration token was routed to is quantized with the layer's
@@ -765,8 +830,8 @@ class Conversion:
         Qg, Qd = Hg.clone(), Hd.clone()
         xs = X[self.cal_mask.nonzero()[:FALLBACK_TOKENS, 0]].float()
         for b in empty:
-            y = xs @ Wgu[b0 + b].float().T
-            a = F.silu(y[:, :I]) * y[:, I:]
+            gate, up = (xs @ Wgu[b0 + b].float().T).chunk(2, -1)
+            a = F.silu(gate) * up
             Qg[b] = Hl
             Qd[b] = a.T @ a / a.shape[0]
             rec.setdefault("hessian_fallback", []).append(b0 + b)
@@ -786,5 +851,5 @@ class Conversion:
         rec["moe_db_kind"] = {k: scoring.db(float(e2[self.test_kind == i].sum() / m["r2"][self.test_kind == i].sum()))
                               for i, k in enumerate(self.kind_names)}
         L = rec["layer"]
-        rec["run6_db"] = RUN6_DB[L]
-        rec["run8_db"] = RUN8_DB[L] if L < len(RUN8_DB) else None
+        rec["run6_db"] = RUN6_DB[L] if self.study else None
+        rec["run8_db"] = RUN8_DB[L] if self.study and L < len(RUN8_DB) else None

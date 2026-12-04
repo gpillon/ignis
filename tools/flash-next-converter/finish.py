@@ -52,7 +52,7 @@ class Head:
         self.lm = lm.to(dev, torch.bfloat16)
 
     def logits(self, h):
-        """(T, 4*2560) bf16 states -> (T, vocab) fp32 logits (bf16 matmul, upcast)."""
+        """(T, streams * hidden) bf16 states -> (T, vocab) fp32 logits (bf16 matmul, upcast)."""
         return (self.mixer(h[None])[0] @ self.lm.T).float()
 
 
@@ -192,11 +192,9 @@ def head_pass(conv, state, refs_root):
                        "expected_argmax": aq[lp - 1:lp - 1 + n].tolist(),
                        "bf16_argmax": ar[lp - 1:lp - 1 + n].tolist()})
         w.close()
-    fixture = {"model": "qwen3.8-flash-next-ignis", "max_tokens": 32, "prompts": g1,
-               "render": {"template": f"chat_template.jinja@{P.fetch.REVISION}", "enable_thinking": False,
-                          "add_generation_prompt": True},
+    fixture = {"model": f"{conv.ckpt.name}-ignis", "max_tokens": 32, "prompts": g1, "render": conv.canary_render,
                "reference": "quantized", "canary_source_model": conv.canary_fixture_model}
-    layout.write_json_atomic(os.path.join(refs_root, "g1_flash_next.json"), fixture)
+    layout.write_json_atomic(os.path.join(refs_root, f"g1_{conv.ckpt.slug}.json"), fixture)
     del heads
     torch.cuda.empty_cache()
     return acc, long_acc, canary_acc, fixture
@@ -233,8 +231,9 @@ def traces(conv, root):
         rows = np.concatenate([j * T + np.arange(v) for j, v in zip(js, valids)])
         d = os.path.join(root, name)
         os.makedirs(d, exist_ok=True)
-        for what, dt, width, fname in (("experts", "<i2", 10, "experts.i16"), ("weights", "<f2", 10, "weights.f16"),
-                                       ("lookahead", "<i2", 20, "lookahead.i16")):
+        k = conv.g.experts_per_token
+        for what, dt, width, fname in (("experts", "<i2", k, "experts.i16"), ("weights", "<f2", k, "weights.f16"),
+                                       ("lookahead", "<i2", 2 * k, "lookahead.i16")):
             arr = np.empty((rows.size, conv.n_layers, width), dtype=dt)
             for L in range(conv.n_layers):
                 arr[:, L] = np.load(os.path.join(conv.layer_dir(L), f"route_{s}_{what}.npy"), mmap_mode="r")[rows]
@@ -249,12 +248,12 @@ def traces(conv, root):
 def redecode_work_files(conv, samples):
     """Re-decodes the sampled projections from the work files: catches a work file that changed
     after the pass. The check of the container itself is `convert.py verify` after packing."""
-    bad = []
+    bad, shapes = [], conv.g.shapes
     for s in samples:
         d = conv.layer_dir(s["layer"])
-        index = {(e.expert, e.proj): e for e in layout.read_index(os.path.join(d, "experts.idx"))}
+        index = {(e.expert, e.proj): e for e in layout.read_index(os.path.join(d, "experts.idx"), shapes)}
         en = index[(s["expert"], s["proj"])]
-        w = trellis.decode(layout.read_record(os.path.join(d, "experts.bin"), en), en.k2, en.proj, conv.dev)
+        w = trellis.decode(layout.read_record(os.path.join(d, "experts.bin"), en, shapes), en.k2, en.proj, conv.dev)
         if hashlib.sha256(w.to(torch.bfloat16).cpu().view(torch.int16).numpy().tobytes()).hexdigest() != s["sha256"]:
             bad.append(f"L{s['layer']} {s['class']} expert {s['expert']}")
     return {"projections_checked": len(samples), "bit_identical": not bad, "mismatches": bad}
@@ -265,7 +264,7 @@ def kernel_references(conv, layers, refs_root):
     checks = [c for l in layers for c in l.get("trellis_checksums", [])]
     layout.write_json_atomic(os.path.join(refs_root, "trellis_checksums.json"), {
         "checksum": "sum_i u16(reconstruct fp16 bits[i]) * (lowbias32(i) | 1) mod 2^64, row-major (in, out)",
-        "revision": P.fetch.REVISION, "entries": checks})
+        "revision": conv.ckpt.revision, "entries": checks})
     for l in layers:
         src = os.path.join(conv.layer_dir(l["layer"]), "moe_block")
         if os.path.isdir(src):
@@ -279,26 +278,29 @@ def kernel_references(conv, layers, refs_root):
 FP8_FLAG_KLD = 0.01
 
 
-def verdict(layers, summary, mmlu_rows, redecode_ok, budget, full):
+def verdict(layers, summary, mmlu_rows, redecode_ok, budget, full, study=True):
     """The acceptance verdicts of spec 01 from the pass's measurements (pure, unit-tested).
-    `mmlu_rows`: {"ref"|"q"|"f8": [(answer, gold)]}. Returns the record and the exit code."""
+    `mmlu_rows`: {"ref"|"q"|"f8": [(answer, gold)]}. Returns the record and the exit code.
+    `study`: the layers are Flash-Next's, whose MoE error and KLD have baselines to judge by; another
+    model's are recorded and judged on its rates, its MMLU proxy and the re-decode alone."""
     rates = {p: float(np.mean([l["rates"][p] for l in layers])) for p in ("gu", "dn")}
     a2 = all(rates[p] <= budget + 1e-12 for p in rates) and all(
         set(l["k2"][p]) <= set(layout.K2_SET) for l in layers for p in ("gu", "dn"))
     dbs = [l["moe_db"] for l in layers]
     mean15 = float(np.mean(dbs[1:6])) if len(dbs) >= 6 else None
-    worse = [l["layer"] for l in layers if l["moe_db"] > P.RUN6_DB[l["layer"]] + 1.0]
-    a3 = mean15 is not None and mean15 <= P.RUN8_MEAN_1_5 + 0.5
+    worse = [l["layer"] for l in layers if study and l["moe_db"] > P.RUN6_DB[l["layer"]] + 1.0]
+    a3 = (mean15 is not None and mean15 <= P.RUN8_MEAN_1_5 + 0.5) if study else None
     kld = {"quantized": {}, "fp8_only": {}}
     a4_kld = True
     for kind, s in summary["q"].items():
-        lim = 1.1 * P.RUN6_KLD[kind] if kind in P.RUN6_KLD else None
+        lim = 1.1 * P.RUN6_KLD[kind] if study and kind in P.RUN6_KLD else None
         ok = lim is None or s["kld"] <= lim
         a4_kld &= ok
-        kld["quantized"][kind] = dict(s, run6=P.RUN6_KLD.get(kind, P.RUN6_KLD_INFO.get(kind)), limit=lim, within=ok)
+        kld["quantized"][kind] = dict(
+            s, run6=P.RUN6_KLD.get(kind, P.RUN6_KLD_INFO.get(kind)) if study else None, limit=lim, within=ok)
     flags = []
     for kind, s in summary["f8"].items():
-        kld["fp8_only"][kind] = dict(s, run6_fp8=P.RUN6_FP8_KLD.get(kind))
+        kld["fp8_only"][kind] = dict(s, run6_fp8=P.RUN6_FP8_KLD.get(kind) if study else None)
         if s["kld"] > FP8_FLAG_KLD:
             flags.append(f"FP8-only KLD {s['kld']:.4f} > {FP8_FLAG_KLD} on {kind}: the FP8 non-experts cost measurably")
     ok_ref = [a == g for a, g in mmlu_rows.get("ref", [])]
@@ -315,18 +317,18 @@ def verdict(layers, summary, mmlu_rows, redecode_ok, budget, full):
     a4 = a4_kld and a4_mmlu
     if not full:
         word, code = "DRY-RUN", 0
-    elif a2 and a3 and a4 and redecode_ok:
+    elif a2 and a3 is not False and a4 and redecode_ok:
         word, code = "PASS", 0
     else:
         word, code = "FAIL", 3
     return {"verdict": word, "rates": rates, "flags": flags,
             "acceptance2": {"pass": a2, "budget": budget},
-            "acceptance3": {"mean_db_layers_1_5": mean15, "run8_mean_db_layers_1_5": P.RUN8_MEAN_1_5,
+            "acceptance3": {"mean_db_layers_1_5": mean15, "run8_mean_db_layers_1_5": P.RUN8_MEAN_1_5 if study else None,
                             "named_layers_worse_than_run6_by_1db": worse, "pass": a3},
             "kld": kld, "mmlu": mmlu,
             "acceptance4": {"pass": a4, "kld_pass": a4_kld, "mmlu_pass": a4_mmlu,
                             "fallback": "re-convert at a 3.0-bit mean into a new -Out: -Extra \"--budget 3.0\" "
-                                        "(45.3 GB pinned)"}}, code
+                                        "(45.3 GB pinned)" if study else "the owner decides (ADR 0044)"}}, code
 
 
 def _tokens(chunks, cal):
@@ -337,7 +339,7 @@ def _tokens(chunks, cal):
     return dict(out)
 
 
-def k_classes(layers):
+def k_classes(layers, shapes=layout.SHAPES):
     """Per K class: projection count, record bytes, calibration selections landing on it, share."""
     counts, selections = defaultdict(int), defaultdict(int)
     for l in layers:
@@ -351,7 +353,7 @@ def k_classes(layers):
     for p in ("gu", "dn"):
         for k2 in layout.K2_SET:
             out.append({"class": f"{p}-{k2 / 2:g}", "k2": k2, "projections": counts[(p, k2)],
-                        "record_bytes": layout.record_bytes(p, k2), "selections": selections[(p, k2)],
+                        "record_bytes": layout.record_bytes(p, k2, shapes), "selections": selections[(p, k2)],
                         "traffic_share": selections[(p, k2)] / total if total else 0.0})
     return out
 
@@ -370,8 +372,8 @@ def finish(conv, state, t_start):
     samples = [s for l in layers for s in l["decode_sha256"]]
     rd = redecode_work_files(conv, samples)
     n_checks = kernel_references(conv, layers, refs_root)
-    full = conv.n_layers == P.N_LAYERS and conv.table_shards == P.TABLE_SHARDS
-    v, code = verdict(layers, summary, acc["mmlu"], rd["bit_identical"], conv.args.budget, full)
+    full = conv.n_layers == conv.g.layers and conv.table_shards == conv.g.table_shards
+    v, code = verdict(layers, summary, acc["mmlu"], rd["bit_identical"], conv.args.budget, full, conv.study)
     hot = json.load(open(os.path.join(conv.work, "ngram", "hot_rows.json")))
     man = json.load(open(corpus_mod.MANIFEST))
     sources = [s for e in conv.corpus.manifest for s in e["sources"]] + man["canary"]["sources"] + \
@@ -380,10 +382,11 @@ def finish(conv, state, t_start):
     stored = {p: float(np.mean([l["stored_rates"][p] for l in layers])) for p in ("gu", "dn")}
     record = {
         "schema": P.CONVERTER_SCHEMA,
+        **({} if conv.study else {"model": conv.ckpt.name}),
         "status": "complete" if full else "dry-run",
         "verdict": v["verdict"],
         "flags": v["flags"],
-        "source": {"repo": P.fetch.REPO, "revision": P.fetch.REVISION},
+        "source": {"repo": conv.ckpt.repo, "revision": conv.ckpt.revision},
         "converter": {"commit": _git(repo, "rev-parse", "HEAD"),
                       "dirty": bool(_git(repo, "status", "--porcelain", "--", "tools/flash-next-converter")),
                       "seed_rule": "exllamav3 seed L*10000 + proj*1000 + expert (proj 0 gate/up, 1 down)",
@@ -413,7 +416,7 @@ def finish(conv, state, t_start):
                                 for l in layers],
                   "mean": {"gu": v["rates"]["gu"], "dn": v["rates"]["dn"], "gu_stored": stored["gu"],
                            "dn_stored": stored["dn"]}},
-        "k_classes": k_classes(layers),
+        "k_classes": k_classes(layers, conv.g.shapes),
         "expert_traffic": {"layers": [{"layer": l["layer"], "counts": l["expert_traffic"]} for l in layers]},
         "moe_error_db": [{"layer": l["layer"], "db": l["moe_db"], "run6_db": l["run6_db"], "run8_db": l["run8_db"],
                           "per_kind_db": l["moe_db_kind"]} for l in layers],
@@ -428,11 +431,11 @@ def finish(conv, state, t_start):
         "decode_sha256": [{"layer": s["layer"], "class": s["class"], "expert": s["expert"], "sha256": s["sha256"]}
                           for s in samples],
         "self_check": {"work_files": rd, "container": "convert.py verify, after packing"},
-        "ngram": {"rows": P.TABLE_SHARDS * P.SHARD_ROWS, "row_bytes": 90, "hot_rows": hot["rows"],
+        "ngram": {"rows": hot["table_rows"], "row_bytes": hot["row_bytes"], "hot_rows": hot["rows"],
                   "hot_rows_bytes": hot["bytes"], "shards_converted": conv.table_shards},
-        "references": {"dir": "references", "sets": ["test2048", "long8192", "canary"], "g1": "g1_flash_next.json",
+        "references": {"dir": "references", "sets": ["test2048", "long8192", "canary"], "g1": f"g1_{conv.ckpt.slug}.json",
                        "trellis_checksums": n_checks,
-                       "moe_block": [f"L{L:02d}" for L in P.MOE_BLOCK_LAYERS if L < conv.n_layers]},
+                       "moe_block": [f"L{L:02d}" for L in P.moe_block_layers(conv.g) if L < conv.n_layers]},
         "traces": {"dir": "traces", "domains": tr},
         "time_s": {"total": time.time() - t_start, "per_layer": [l["time_s"] for l in layers]},
     }
@@ -446,7 +449,7 @@ def finish(conv, state, t_start):
 
 def render_report(r, layers):
     L = []
-    L.append(f"Flash-Next conversion: {r['verdict']} ({r['status']})")
+    L.append(f"{r.get('model', 'Flash-Next')} conversion: {r['verdict']} ({r['status']})")
     L.append(f"source {r['source']['repo']}@{r['source']['revision']}  converter {r['converter']['commit']}"
              f"{' (dirty)' if r['converter']['dirty'] else ''}  exllamav3 {r['versions']['exllamav3']}  "
              f"transformers {r['versions']['transformers']}")
@@ -459,11 +462,12 @@ def render_report(r, layers):
     L.append("layer | MoE dB | run 6 | run 8 | K hist gu [2,2.5,3,4] | K hist dn | time s")
     for l in layers:
         r8 = f"{l['run8_db']:.2f}" if l["run8_db"] is not None else "  -  "
-        L.append(f"{l['layer']:5d} | {l['moe_db']:6.2f} | {l['run6_db']:6.2f} | {r8:>6} | {l['k_hist']['gu']} | "
+        r6 = f"{l['run6_db']:.2f}" if l["run6_db"] is not None else "  -  "
+        L.append(f"{l['layer']:5d} | {l['moe_db']:6.2f} | {r6:>6} | {r8:>6} | {l['k_hist']['gu']} | "
                  f"{l['k_hist']['dn']} | {l['time_s']:.0f}")
     a3 = r["acceptance3"]
     L.append(f"mean dB layers 1-5 {a3['mean_db_layers_1_5']} (run 8 {a3['run8_mean_db_layers_1_5']}, limit +0.5): "
-             f"{'PASS' if a3['pass'] else 'FAIL'}; layers worse than run 6 by > 1 dB: "
+             f"{'not judged (no baseline)' if a3['pass'] is None else 'PASS' if a3['pass'] else 'FAIL'}; layers worse than run 6 by > 1 dB: "
              f"{a3['named_layers_worse_than_run6_by_1db'] or 'none'}")
     L.append("")
     L.append("KLD vs BF16 (test chunks) | quantized exact / top-64 / top-1 | limit (run 6 x 1.1) | "

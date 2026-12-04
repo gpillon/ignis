@@ -13,9 +13,9 @@ import torch
 import layout
 
 
-def allocate(en, Dv, proj, budget, iters=200):
+def allocate(en, Dv, proj, budget, iters=200, shapes=layout.SHAPES):
     """Returns one k2 per expert (list of ints) with mean `layout.rate` <= budget."""
-    R = torch.tensor([layout.rate(proj, k2) for k2 in layout.K2_SET], dtype=torch.float64,
+    R = torch.tensor([layout.rate(proj, k2, shapes) for k2 in layout.K2_SET], dtype=torch.float64,
                      device=Dv.device).expand(Dv.shape[0], -1)
     cost = en.double()[:, None] * Dv.double()
     lo, hi = 1e-20, 1e20
@@ -25,7 +25,7 @@ def allocate(en, Dv, proj, budget, iters=200):
         lo, hi = (mu, hi) if R.gather(1, pick[:, None]).mean() > budget else (lo, mu)
     pick = torch.argmin(cost + hi * R, 1)
     out = [layout.K2_SET[j] for j in pick.tolist()]
-    mean = sum(layout.rate(proj, k) for k in out) / len(out)
+    mean = sum(layout.rate(proj, k, shapes) for k in out) / len(out)
     if mean > budget + 1e-12:
         raise RuntimeError(f"{proj}: allocation mean {mean} over budget {budget}")
     return out

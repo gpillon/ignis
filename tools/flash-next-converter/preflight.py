@@ -4,6 +4,7 @@ The card fits one run at a time and the loser dies with no diagnostic, so the co
 refuses to start unless the shared GPU lock is held by the owner it was launched as, no
 known GPU workload is running and little VRAM is in use (the Makefile's gpu-guard rules).
 """
+import json
 import os
 import shutil
 import subprocess
@@ -14,6 +15,24 @@ GB = 1e9
 
 class Refused(RuntimeError):
     pass
+
+
+def repo_lock_holder():
+    """The process that holds the repo's GPU lock (`make gpu-run`, ADR 0006), or None."""
+    default = os.path.join(os.environ["ProgramData"], "ignis", "gpu-lock") if os.name == "nt" else "/tmp/ignis-gpu-lock"
+    path = os.path.join(os.environ.get("IGNIS_GPU_LOCK_DIR") or default, f"gpu-{os.environ.get('IGNIS_GPU_CARD') or 0}.lock")
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def under_repo_lock():
+    """Whether this process runs inside the command that holds the repo's GPU lock."""
+    import psutil
+    holder = repo_lock_holder()
+    return holder is not None and int(holder["pid"]) in {p.pid for p in psutil.Process().parents()}
 
 
 def lock_owner(lock_dir=LOCK_DIR):
@@ -52,7 +71,11 @@ def process_names():
 
 def check_gpu(expected_owner, lock_dir=LOCK_DIR, names=process_names, vram_used=vram_used_mib):
     owner = lock_owner(lock_dir)
-    if owner != expected_owner:
+    if expected_owner is None:
+        if not under_repo_lock():
+            raise Refused("the GPU lock is not held for this run: start it with make gpu-run CMD='...' "
+                          f"(held by {repo_lock_holder()})")
+    elif owner != expected_owner:
         raise Refused(f"the GPU lock is held by {owner!r}, not {expected_owner!r}: take it first "
                       f"(bash .swarm/gpu-lock.sh try {expected_owner} ...)")
     held = gpu_holders(names())

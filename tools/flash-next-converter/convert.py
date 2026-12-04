@@ -1,6 +1,7 @@
-"""Qwen3.8-Flash-Next -> ignis work files, references and traces (spec 01, GitHub #299).
+"""A checkpoint of Flash-Next's architecture -> ignis work files, references and traces (spec 01, GitHub #299).
 
     python convert.py run --lock-owner flash-next-convert --ood-dir ... --windows-dir ... --table-cache ...
+    make gpu-run CMD='python convert.py run --model qwen4-35b-a3b --ood-dir ... --windows-dir ...'
     python convert.py verify --lock-owner ... --artifact X.ninfer   # after packing: decode from the container
     python convert.py fixture --out DIR          # a reduced work tree for the packer's tests
 
@@ -35,13 +36,17 @@ class Log:
             f.write(line + "\n")
 
 
-def expected_output_bytes(n_layers, table_shards):
-    """Work files + references + traces, for the disk preflight (README's figures)."""
+def expected_output_bytes(n_layers, table_shards, ckpt=None):
+    """Work files + references + traces, for the disk preflight (README's figures; the other model's own
+    non-experts, references and traces are no larger than Flash-Next's, which these are)."""
+    import checkpoint
     import layout
-    import pipeline as P
-    experts = P.E * (layout.record_bytes("gu", 5) + layout.record_bytes("dn", 5))   # mean ~2.5 bits
+    import table as ngram
+    ckpt = ckpt or checkpoint.FLASH_NEXT
+    g, k2 = ckpt.geometry, {2.5: 5, 3.0: 6}[ckpt.budget]                                  # the mean bits
+    experts = g.experts * (layout.record_bytes("gu", k2, g.shapes) + layout.record_bytes("dn", k2, g.shapes))
     per_layer = experts + 0.08 * GB + 0.017 * GB                                     # non-experts, routing
-    table = table_shards * P.SHARD_ROWS * 90
+    table = table_shards * ckpt.shard_rows * ngram.row_bytes(ckpt.geometry.row_dim)
     return n_layers * per_layer + 1.28 * GB + table + 1.2 * GB
 
 
@@ -50,7 +55,7 @@ def state_bytes(conv):
     for stream, sets in conv.stream_sets.items():
         for s in sets:
             n, T = conv.ids[s].shape
-            b = n * T * 4 * 2560 * 2
+            b = n * T * conv.g.streams * conv.g.hidden * 2
             if stream == "bf16":
                 big += b
             else:
@@ -74,7 +79,7 @@ def preflight_run(a, log):
     import preflight
     import trellis
     preflight.check_gpu(a.lock_owner)
-    out_need = max(expected_output_bytes(a.layers, a.table_shards) - dir_bytes(a.out), 0)
+    out_need = max(expected_output_bytes(a.layers, a.table_shards, a.ckpt) - dir_bytes(a.out), 0)
     small_dir = a.ckpt_small_dir or os.path.join(a.out, "work", "state", "ckpt")
     big_ck, small_ck = 13.6 * GB, 6.9 * GB      # the state sizes of the run 8 corpus (README)
     same_drive = os.path.splitdrive(os.path.abspath(small_dir))[0].lower() == \
@@ -101,7 +106,7 @@ def output_space(a, free=None):
     """None while the output drive holds the rest of the run plus the floor, else why not.
     Checked before each layer, so a drive filled by someone else stops the run cleanly."""
     import preflight
-    rest = max(expected_output_bytes(a.layers, a.table_shards) - dir_bytes(a.out), 0)
+    rest = max(expected_output_bytes(a.layers, a.table_shards, a.ckpt) - dir_bytes(a.out), 0)
     have = (free or preflight.free_bytes)(a.out)
     if have < rest + a.disk_floor_gb * GB:
         return (f"{a.out}: {have / GB:.1f} GB free, the rest of the run writes {rest / GB:.1f} GB "
@@ -125,9 +130,23 @@ def check_run_record(conv):
     return None
 
 
+def resolve_model(a):
+    """Fills in what the run leaves out from the checkpoint it converts."""
+    import checkpoint
+    a.ckpt = checkpoint.CHECKPOINTS[a.model]
+    if (a.table_cache is None) == (a.ckpt is checkpoint.FLASH_NEXT):
+        raise SystemExit("--table-cache is Flash-Next's n-gram table: its run needs it, and another model's "
+                         "reads its own from the checkpoint")
+    a.out = a.out or f"F:/ai/models/{a.ckpt.repo.split('/')[1]}-ignis"
+    a.layers = a.layers or a.ckpt.geometry.layers
+    a.table_shards = a.table_shards or a.ckpt.geometry.table_shards
+    a.budget = a.budget or a.ckpt.budget
+
+
 def cmd_run(a):
     import driver
     import preflight
+    resolve_model(a)
     os.makedirs(a.out, exist_ok=True)
     log = Log(os.path.join(a.out, "convert.log"))
     log(f"convert {' '.join(sys.argv[1:])}")
@@ -143,7 +162,7 @@ def cmd_run(a):
     try:
         import finish
         import pipeline
-        conv = pipeline.Conversion(a, log)
+        conv = pipeline.Conversion(a, log, a.ckpt)
         why = check_run_record(conv)
         if why:
             log(f"REFUSED: {why}")
@@ -155,7 +174,7 @@ def cmd_run(a):
         if ck_dirs:
             ck = driver.Checkpoint(ck_dirs, placement=lambda name: 0 if name.startswith("bf16.") else 1)
         peek = ck.next_layer(conv.fingerprint()) if ck else None
-        conv.start_table(need_gather=not (peek and peek >= 2))
+        conv.start_table(need_gather=not (peek and peek > conv.g.ngram_layer))
         loop = driver.LayerLoop(a.layers, conv.layer_dir, stop_file=a.stop_file, checkpoint=ck,
                                 every=a.ckpt_every, log=log, space_check=lambda L: output_space(a))
         code, state = loop.run(conv)
@@ -210,10 +229,17 @@ def cmd_verify(a):
 
 
 def cmd_fixture(a):
+    import checkpoint
     import fixture
+    ckpt = checkpoint.CHECKPOINTS[a.model]
     if a.reduced:
-        fixture.make_reduced(a.out)
-        print(f"reduced-geometry work tree written to {a.out}")
+        read = None
+        if ckpt is not checkpoint.FLASH_NEXT:        # its tree carries its published frontend
+            import tempfile
+            import fetch
+            read = fetch.Source(tempfile.mkdtemp(), ckpt.repo, ckpt.revision).file_bytes
+        fixture.make_reduced(a.out, ckpt, read)
+        print(f"{ckpt.name}'s reduced-geometry work tree written to {a.out}")
     else:
         fixture.make(a.out)
         print(f"fixture work tree written to {a.out}/work")
@@ -224,15 +250,20 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="convert (resumes by itself)")
-    r.add_argument("--out", default="F:/ai/models/Qwen3.8-Flash-Next-ignis")
+    r.add_argument("--model", default="qwen3.8-flash-next", choices=("qwen3.8-flash-next", "qwen4-35b-a3b"))
+    r.add_argument("--out", default=None, help="default: F:/ai/models/<the checkpoint's name>-ignis")
     r.add_argument("--ood-dir", required=True, help="the study's real/ood (corpus files, pinned by sha256)")
     r.add_argument("--windows-dir", required=True, help="the 27B KLD study's windows directory")
-    r.add_argument("--table-cache", required=True, help="the study's BF16 n-gram table cache (read only)")
+    r.add_argument("--table-cache", default=None,
+                   help="the study's BF16 n-gram table cache (read only): Flash-Next's run needs it, another model's "
+                        "table comes from its checkpoint")
     r.add_argument("--repo", default=REPO, help="this repository (canary fixture, commit id)")
-    r.add_argument("--lock-owner", required=True, help="the name the GPU lock is held under")
-    r.add_argument("--layers", type=int, default=48, help="convert layers 0..N-1 (dry runs: 2)")
-    r.add_argument("--table-shards", type=int, default=128, help="n-gram shards to convert (dry runs only)")
-    r.add_argument("--budget", type=float, default=2.5, help="mean bits per weight incl. scales (fallback 3.0)")
+    r.add_argument("--lock-owner", default=None,
+                   help="the name the swarm's GPU lock is held under; without it the run must hold make gpu-run's lock")
+    r.add_argument("--layers", type=int, default=None, help="convert layers 0..N-1 (dry runs: 2; default: all)")
+    r.add_argument("--table-shards", type=int, default=None, help="n-gram shards to convert (dry runs only; default: all)")
+    r.add_argument("--budget", type=float, default=None,
+                   help="mean bits per weight incl. scales (default: the checkpoint's, 2.5 on Flash-Next)")
     r.add_argument("--stop-file", default=None, help="checked before each layer: checkpoint and exit 75")
     r.add_argument("--ckpt-dir", default="E:/flash-next-ckpt", help="the BF16 stream's checkpoint (~13.6 GB)")
     r.add_argument("--ckpt-small-dir", default=None, help="the other streams' checkpoint (~6.9 GB)")
@@ -247,13 +278,15 @@ def main(argv=None):
     v = sub.add_parser("verify", help="after packing: decode the sampled projections from the container")
     v.add_argument("--artifact", required=True)
     v.add_argument("--sidecar", default=None, help="default: <artifact>.conversion.json")
-    v.add_argument("--lock-owner", required=True)
+    v.add_argument("--lock-owner", default=None)
     v.add_argument("--vram-gb", type=float, default=24.0)
     v.set_defaults(fn=cmd_verify)
     f = sub.add_parser("fixture", help="a reduced work tree (2 layers, 8 experts, 1000 table rows), CPU only")
     f.add_argument("--out", required=True)
     f.add_argument("--reduced", action="store_true",
                    help="the packer's reduced geometry from the HF modeling code; --out is the work root")
+    f.add_argument("--model", default="qwen3.8-flash-next", choices=("qwen3.8-flash-next", "qwen4-35b-a3b"),
+                   help="the checkpoint a --reduced tree is the small form of")
     f.set_defaults(fn=cmd_fixture)
     a = ap.parse_args(argv)
     return a.fn(a)

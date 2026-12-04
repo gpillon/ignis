@@ -37,7 +37,7 @@ def test_quantizing_a_gathered_row_equals_the_stored_row():
     assert np.array_equal(table.encode_rows(x[rows]), stored[rows])
     # the 16-head gathered embedding (tokens, 2560) quantizes row by row
     emb = x[torch.tensor([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])].reshape(1, 2560)
-    assert torch.equal(table.fake_quant(emb), table.decode_rows(stored[:16]).reshape(1, 2560).to(torch.bfloat16))
+    assert torch.equal(table.fake_quant(emb, 160), table.decode_rows(stored[:16]).reshape(1, 2560).to(torch.bfloat16))
 
 
 def test_hot_rows_rank_by_count_then_row_and_are_deterministic():
@@ -46,3 +46,18 @@ def test_hot_rows_rank_by_count_then_row_and_are_deterministic():
     assert table.hot_rows(ids, cap_rows=2).tolist() == [5, 7]
     perm = ids.ravel()[np.random.default_rng(0).permutation(8)]
     assert table.hot_rows(perm, cap_rows=10).tolist() == [5, 7, 9, 2]
+
+
+def test_a_row_of_another_width_is_stored_at_its_own_size():
+    # Qwen4-35B-A3B's rows are 128 wide: 64 bytes of nibbles, then four fp16 scales
+    g = torch.Generator().manual_seed(2)
+    x = (torch.randn(32, 128, generator=g) * 0.1).to(torch.bfloat16)
+    raw = table.encode_rows(x)
+    assert raw.shape == (32, 72) and (table.row_bytes(128), table.row_bytes(160)) == (72, 90)
+    one = torch.zeros(1, 128)
+    one[0, 96], one[0, 97] = 7.0, -7.0                   # the last group: amax 7 -> scale 1.0
+    stored = table.encode_rows(one)[0]
+    assert stored[48] == (7 + 8) | ((-7 + 8) << 4) and stored[64:].copy().view(np.float16).tolist() == [0, 0, 0, 1]
+    # the 16 gathered rows (tokens, 2048) quantize row by row, each on its own four scales
+    emb = x.reshape(2, 2048)
+    assert torch.equal(table.fake_quant(emb, 128), table.decode_rows(raw).reshape(2, 2048).to(torch.bfloat16))

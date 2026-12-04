@@ -13,8 +13,14 @@ from dataclasses import dataclass
 import numpy as np
 
 PAGE = 4096
-# (in, out) of each expert projection as exllamav3 takes it (§3)
-SHAPES = {"gu": (2560, 1280), "dn": (640, 2560)}
+
+
+def shapes(hidden, width):
+    """(in, out) of each expert projection as exllamav3 takes it (§3), for experts of `width`."""
+    return {"gu": (hidden, 2 * width), "dn": (width, hidden)}
+
+
+SHAPES = shapes(2560, 640)   # Flash-Next's
 PROJ_CODE = {"gu": 0, "dn": 1}
 PROJ_NAME = {0: "gu", 1: "dn"}
 K2_SET = (4, 5, 6, 8)  # 2K for K in {2, 2.5, 3, 4}
@@ -34,21 +40,21 @@ def trellis_bytes(proj, k2, shapes=SHAPES):
 
 def record_bytes(proj, k2, shapes=SHAPES):
     """Bytes of one record: trellis, suh, svh, zero padding to a 4096 multiple (§3).
-    `shapes` (proj -> (in, out)) is the real model's unless a reduced fixture passes its own."""
+    `shapes` (proj -> (in, out)) is Flash-Next's unless another model's pass or a reduced fixture gives its own."""
     i, o = shapes[proj]
     data = trellis_bytes(proj, k2, shapes) + 2 * (i + o)
     return -(-data // PAGE) * PAGE
 
 
-def rate(proj, k2):
+def rate(proj, k2, shapes=SHAPES):
     """Acceptance 2's bits per weight: K plus the fp16 channel scales, padding excluded (§5)."""
-    i, o = SHAPES[proj]
+    i, o = shapes[proj]
     return k2 / 2 + 16 * (i + o) / (i * o)
 
 
-def stored_rate(proj, k2):
-    i, o = SHAPES[proj]
-    return record_bytes(proj, k2) * 8 / (i * o)
+def stored_rate(proj, k2, shapes=SHAPES):
+    i, o = shapes[proj]
+    return record_bytes(proj, k2, shapes) * 8 / (i * o)
 
 
 @dataclass(frozen=True)

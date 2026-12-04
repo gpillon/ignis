@@ -1,0 +1,12 @@
+{
+ "files": {
+  "shard_000.int4": {
+   "bytes": 18432,
+   "sha256": "5b0d0171867b1e6a2eaecec78af088881b90dc28f17eba54cc5f8974e137d564"
+  },
+  "shard_001.int4": {
+   "bytes": 18432,
+   "sha256": "ae5edfe9dfc3c64fbd1220e65966e4206a94805c7288e543201d7d5b57e0cdb1"
+  }
+ }
+}
