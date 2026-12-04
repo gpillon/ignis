@@ -270,7 +270,8 @@ class Conversion:
         for d in ("state", "frontend", "global", "ngram", "layers"):
             os.makedirs(os.path.join(self.work, d), exist_ok=True)
         torch.backends.cuda.matmul.allow_tf32 = False
-        self.src = fetch.Source(os.path.join(self.work, "state", "hub"), ckpt.repo, ckpt.revision, log=log)
+        self.src = fetch.Source(os.path.join(self.work, "state", "hub"), ckpt.repo, ckpt.revision, log=log,
+                                weights_dir=getattr(args, "weights_dir", None))
         self._frontend()
         from transformers.models.qwen4_exp import modeling_qwen4_exp as mq
         self.mq = mq
