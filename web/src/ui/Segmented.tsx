@@ -3,7 +3,7 @@ import { caption } from "./classes.ts";
 /**
  * A row of mutually exclusive options. `value` null checks none of them;
  * `disabled` greys the row and takes every option out of reach;
- * `columns` lays the options in rows of three, for more than one row holds;
+ * `columns` lays the options out in rows of three, where they do not fit one;
  * `legendHidden` keeps the legend for screen readers only, for a row that
  * names the field beside it. An option's `accent` fills it with the heat,
  * its words said to a screen reader after the label (the running family's

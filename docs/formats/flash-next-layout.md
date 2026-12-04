@@ -380,7 +380,7 @@ requires); each side read-modify-writes only its own keys. Fields:
   "kld_long8192": {...}, "kld_head_fp8_only": {"<domain>": ...},
   "mmlu": {"n": 281, "bf16": ..., "quantized": ..., "fp8_only": ...,
            "mcnemar": {"quantized": {"lost": n, "gained": n, "p": ...}, "fp8_only": {...}}},
-  "acceptance4": {"pass": true, "kld_pass": true, "mmlu_pass": true, "fallback": "..."},
+  "acceptance4": {"pass": true, "kld_pass": true, "mmlu_pass": true, "fallback": "..."},   // every pass of 3 and 4 is null for a model without baselines
   "experts_bin": [{"layer": 0, "bytes": n, "sha256": "..."}],     // each layer's experts.bin, as DONE has it
   "decode_sha256": [{"layer": 0, "class": "gu-2.5", "expert": 7, "sha256": "..."}],
   "self_check": {"work_files": {"projections_checked": n, "bit_identical": true, "mismatches": []},
