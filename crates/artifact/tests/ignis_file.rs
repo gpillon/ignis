@@ -216,7 +216,12 @@ fn what_a_load_needs_is_refused_by_name_and_what_ignis_does_not_know_is_ignored(
     refused("index", |index| index["requires"] = json!("zstd-objects"), "requires is no list");
     refused("index", |index| drop(index["metadata"].as_object_mut().unwrap().remove("smallest_card_gb")), "smallest_card_gb");
     refused("card", |card| drop(card["model"].as_object_mut().unwrap().remove("model_id")), "model_id");
+    // A path, as Windows and Linux spell one.
     refused("card", |card| card["files"][0]["name"] = json!("../model.ignis"), "not beside it");
+    refused("card", |card| card["files"][0]["name"] = json!("sub\\model.ignis"), "not beside it");
+    refused("card", |card| card["files"][0]["name"] = json!("C:model.ignis"), "not beside it");
+    refused("card", |card| card["files"][0]["name"] = json!("/model.ignis"), "not beside it");
+    refused("card", |card| card["files"][0]["name"] = json!(".."), "not beside it");
     refused("index", |index| index["parts"][1]["model"]["weights_id"] = json!("another"), "the ngram part belongs to another model");
     refused("index", |index| index["parts"][0]["sha256"] = json!("0".repeat(64)), "hash is not its parts'");
     refused("index", |index| drop(index["objects"].as_array_mut().unwrap().pop()), "the record part is incomplete");

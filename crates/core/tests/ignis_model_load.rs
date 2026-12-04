@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use ignis_artifact::flash_next::{self, fixture, mtp, vision, FlashNextGeometry};
 use ignis_artifact::ignis::pack::Layout;
-use ignis_artifact::{Reader, VisionResidency};
+use ignis_artifact::{materialize, CpuDevice, Device, Reader, VisionResidency};
 use ignis_core::compute::{ModelConfig, ModelFamily};
 use ignis_core::flash_next_vision::{Companion, CompanionRefused};
 use ignis_core::ngram_table::{NgramTable, NgramTableOptions};
@@ -76,6 +76,32 @@ fn what_is_read_by_offset_is_the_ninfers_from_every_file_of_the_model() {
     assert!(files.len() >= 1 + 4 + 2, "{files:?}");
     for file in files {
         assert!(loaded(&file) == expected, "{}", file.display());
+    }
+}
+
+/// What a load places, its weights on the device and its resources in host
+/// memory, is the `.ninfer`'s byte for byte, read from several files at once;
+/// the MTP head and the vision encoder are in the files and in no plan.
+#[test]
+fn a_load_places_the_ninfers_bytes_and_nothing_of_a_part_that_is_off() {
+    let artifact = fixture::build("ignis-load-device").expect("fixture artifact");
+    let placed = |path: &Path| {
+        let reader = Reader::open(path).unwrap();
+        let plan = flash_next::bind(&reader, &FlashNextGeometry::of(&reader).unwrap()).unwrap().plan;
+        let names: Vec<_> = plan.device_objects.iter().map(|o| reader.objects()[o.handle.index].name().to_owned()).collect();
+        assert!(!names.iter().any(|name| name.starts_with("mtp") || name.starts_with("vision")), "{names:?}");
+        let mut device = CpuDevice::new();
+        let mut model = materialize(&reader, &plan, &mut device, None).unwrap();
+        let arena = model.arena().expect("it places weights");
+        let mut bytes = vec![0u8; plan.device_capacity_bytes as usize];
+        device.copy_d2h(arena, 0, &mut bytes).unwrap();
+        let resources: Vec<Vec<u8>> = plan.host_objects.iter().map(|o| model.take_resource_bytes(o.handle).unwrap()).collect();
+        (names, bytes, resources)
+    };
+    let expected = placed(&artifact.path);
+    assert!(expected.1.iter().any(|&byte| byte != 0));
+    for file in files(&artifact) {
+        assert!(placed(&file) == expected, "{}", file.display());
     }
 }
 
