@@ -322,7 +322,7 @@ describe("the pictures make_image makes, with a workspace", () => {
     // The server's base64 "AAA" is two zero bytes, kept once in the image store.
     const bytes = new Blob([new Uint8Array([0, 0])], { type: "image/png" });
     expect(latest(file)).toMatchObject({ author: { by: "chat", chat: "chat-a" }, bytes: { store: "image", id: await sha256(bytes), width: 2752, height: 1536 } });
-    expect(imageToolResult(ran)).toBe("Made made-1: 2752x1536, seed 41. It is in the workspace as made-1.png.\nThe user sees the pictures in the conversation.");
+    expect(imageToolResult(ran)).toBe("Made made-1: 2752x1536, seed 41. It is in the workspace as made-1.png.\nThe user sees the pictures in the conversation. To look at one yourself, when you can see pictures, read its file with `read_file`.");
   });
 
   it("send a landed picture's bytes from the workspace when a later call edits it", async () => {

@@ -243,7 +243,8 @@ kept with the call's result, and every later request sends the same bytes: an
 `image_url` part on the `tool` message over chat completions, an
 `input_image` part of the `function_call_output` over the Responses socket.
 Its row in the reply reads **Read** *name*, **seen**. Agents read pictures the
-same way.
+same way. A picture the model made with `make_image` is one of these files: ask
+it to check the picture, and it looks at it before it changes it.
 
 Without vision, `read_file` answers with that line alone, the picture's name,
 its size in pixels and in bytes, and says that the model has no vision: with

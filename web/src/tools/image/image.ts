@@ -68,14 +68,14 @@ export const IMAGE_TOOL: ToolDefinition = {
 
 /** What the tool adds to the ignis system prompt. */
 export const IMAGE_IGNIS_PROMPT = `# Pictures
-You can make and edit pictures with \`make_image\`. The user sees each picture in the conversation; you do not.
+You can make and edit pictures with \`make_image\`. The user sees each picture in the conversation; you get its name, not the picture.
 - Call it when the user asks for a picture or for a change to one, not otherwise: a call unloads you for about half a minute, and the conversation goes on once you are loaded again.
 - Describe the picture you want in the prompt, concretely: subject, setting, light, style, composition. Put any text to render in quotes.
 - To change pictures, or to keep a person or a product the same across pictures, list them in \`references\` by name: the user's are user-1, user-2… in the order they sent them; yours are made-1, made-2… as the results name them. The prompt calls them image 1, image 2… in the order you list them.
 - A picture the user marked — a circle, strokes in a colour — asks for a change there: pass it in \`references\` and say in the prompt what the marked part becomes, naming the colour of the marks.
 - Call it once for several variants (\`count\`), not several times.
 - Do not pass the seed of a picture you are editing: the same noise again builds up into grain. Leave \`seed\` out of edits.
-- Afterwards, say in a sentence what you made. Do not describe it as if you could see it.`;
+- Afterwards, say in a sentence what you made. Do not describe a picture you have not looked at.`;
 
 export type ImageStatus = "queued" | "switching" | "making" | "returning" | "done" | "failed" | "stopped";
 
@@ -229,7 +229,8 @@ export function imageToolResult(run: ImageRun): string {
     return [`The make_image call failed: ${run.error ?? "unknown error"}`, ...(made.length ? ["Before it failed:", ...lines] : [])].join("\n");
   }
   if (made.length === 0) return "The make_image call made no picture.";
-  return [...dropped, ...lines, "The user sees the pictures in the conversation."].join("\n");
+  const look = made.some((p) => p.file) ? " To look at one yourself, when you can see pictures, read its file with `read_file`." : "";
+  return [...dropped, ...lines, `The user sees the pictures in the conversation.${look}`].join("\n");
 }
 
 /** `2 pictures: 1 making, 1 done`. */
