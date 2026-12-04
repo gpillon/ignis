@@ -28,9 +28,9 @@ const GIB: u64 = 1024 * 1024 * 1024;
 /// 6 GiB left Flash-Next no room for its KV-RAM arena.
 pub const DEFAULT_HOST_MARGIN_BYTES: u64 = 4 * GIB;
 
-/// The smallest VRAM expert cache a load accepts (spec flash-next/03: "12
-/// GB", taken as GiB). Below it the hit rate, and with it decode speed,
-/// collapses.
+/// The smallest VRAM expert cache a load whose experts stream accepts (spec
+/// flash-next/03: "12 GB", taken as GiB). Below it the hit rate, and with it
+/// decode speed, collapses.
 pub const EXPERT_CACHE_FLOOR_BYTES: u64 = 12 * GIB;
 
 /// What the host plan is made from.
@@ -655,7 +655,8 @@ impl std::fmt::Display for ExpertCachePlanError {
 
 impl std::error::Error for ExpertCachePlanError {}
 
-/// The expert cache line and its split, or a refusal below the floor.
+/// The expert cache line and its split, or a refusal below the floor, which a
+/// cache that holds every expert has none of.
 ///
 /// Every class with projections first gets `min(min_slots, projections)`
 /// slots. The rest is split the way **one LRU over all classes** would hold
@@ -681,7 +682,10 @@ pub fn plan_expert_cache(
         .saturating_sub(request.planned_bytes)
         .saturating_sub(request.staging_ring_bytes)
         .saturating_sub(request.table_bytes);
-    let below_floor = cache < request.floor_bytes;
+    // GitHub #804: the floor is for a cache that misses, and one that holds the
+    // whole catalog never does, however small the catalog is.
+    let whole = holds_every_expert(request.catalog, cache);
+    let below_floor = !whole && cache < request.floor_bytes;
     if below_floor && !request.allow_below_floor {
         return Err(ExpertCachePlanError::BelowFloor {
             cache_bytes: cache,
@@ -702,7 +706,7 @@ pub fn plan_expert_cache(
     // floors each class's share: at exactly the catalog's bytes it left 244
     // projections slotless at one lane and 1,944 at eight (1.2 GB unused) on
     // the trellis-a25 artifact, so those were copied from RAM on a miss.
-    if holds_every_expert(catalog, cache) {
+    if whole {
         let pools = std::array::from_fn(|i| ClassPool { slots: projections[i] as u32, bytes: projections[i] * slot_bytes[i] });
         return Ok(ExpertCachePlan {
             cache_bytes: cache,

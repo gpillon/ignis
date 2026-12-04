@@ -394,6 +394,87 @@ fn a_cache_below_its_floor_refuses_naming_what_to_shrink() {
     }
 }
 
+/// GitHub #804: the floor is where a cache that misses slows decode, and a
+/// cache that holds every expert never misses. Qwen4-35B-A3B's experts are
+/// ~11 GiB, below Flash-Next's 12 GiB floor: a set that fits whole is resident
+/// however small it is, with no word of the floor, and a byte short of it the
+/// floor holds as before.
+#[test]
+fn a_set_of_experts_that_fits_whole_is_resident_however_small() {
+    let (catalog, traffic) = hot_and_cold();
+    assert_eq!(catalog.total_bytes(), 4_000);
+    let at = |cache_bytes: u64| {
+        plan_expert_cache(&ExpertCacheRequest {
+            budget_bytes: 1_800 + cache_bytes,
+            floor_bytes: 12 * GIB,
+            ..cache_request(&catalog, &traffic)
+        })
+    };
+    let whole = at(4_000).expect("every expert fits");
+    assert_eq!((whole.pooled_bytes(), whole.expected_hit_rate, whole.below_floor), (4_000, 1.0, false));
+    assert!(matches!(at(3_999), Err(ExpertCachePlanError::BelowFloor { cache_bytes: 3_999, .. })));
+}
+
+/// The two plans a load makes, on a 32 GB card with Qwen4-35B-A3B's experts:
+/// 40 layers of 256, each 2048 x 512 in gate, up and down at 3 bits, 11.25 GiB
+/// in all. Every expert is in VRAM with no ring to stage through, the KV pool
+/// takes the rest, and the 12 GiB floor has nothing to say.
+#[test]
+fn qwen4_35b_a3bs_experts_are_resident_on_a_32_gb_card() {
+    use ignis_core::{ExpertResidency, KvPoolPolicy, Residency, VramLines, VramMode, VramRequest, plan_vram};
+    let (gate_up, down) = (2 * 2048 * 512 * 3 / 8, 2048 * 512 * 3 / 8);
+    let map = vec![(KBits::K3, KBits::K3); 40 * 256];
+    let catalog = ExpertCatalog::new(40, 256, map, [0, 0, gate_up, 0, 0, 0, down, 0]).expect("catalog");
+    let total = 12_079_595_520;
+    assert_eq!(catalog.total_bytes(), total);
+    let traffic = ExpertTraffic::new(&catalog, vec![1; 40 * 256]).expect("traffic");
+    let tables = residency_table_bytes(40, 256, 8192, 16);
+    let page_bytes = 200_000;
+    let plan = |budget_bytes| {
+        let vram = plan_vram(&VramRequest {
+            mode: VramMode::Explicit { budget_bytes, allow_oversubscription: false },
+            free_at_start_bytes: budget_bytes,
+            lines: VramLines { weights: 4 * GIB, workspace: 2 * GIB, ..VramLines::default() },
+            kv_page_bytes: page_bytes,
+            max_context_tokens: 262_144,
+            retained_slots: 0,
+            holder_pages: 0,
+            kv_pool: None,
+            residency: Residency::Experts(ExpertResidency {
+                expert_pool_bytes: catalog.total_bytes(),
+                staging_ring_bytes: prefill_staging_ring_bytes(&catalog),
+                table_bytes: tables,
+                decode_lanes: 3,
+            }),
+            embedding_pool_named: false,
+            kv_arena_bytes: &|pages| u64::from(pages) * page_bytes,
+            can_page: true,
+        })
+        .expect("fits");
+        let cache = plan_expert_cache(&ExpertCacheRequest {
+            budget_bytes: vram.total_bytes,
+            planned_bytes: vram.total_bytes - vram.residency_bytes - vram.expert_cache_bytes,
+            staging_ring_bytes: vram.staging_ring_bytes,
+            table_bytes: tables,
+            floor_bytes: ignis_core::residency::EXPERT_CACHE_FLOOR_BYTES,
+            allow_below_floor: false,
+            catalog: &catalog,
+            traffic: &traffic,
+            min_slots: min_slots_per_class(3, 8, 16),
+        });
+        (vram, cache)
+    };
+    let (vram, cache) = plan(30 * GIB);
+    assert_eq!((vram.kv_pool_policy, vram.staging_ring_bytes, vram.expert_cache_bytes), (KvPoolPolicy::Resident, 0, total));
+    let cache = cache.expect("resident, whatever the floor");
+    assert_eq!((cache.pooled_bytes(), cache.below_floor), (total, false));
+    assert!(holds_every_expert(&catalog, cache.cache_bytes), "no expert has a copy in host RAM (ADR 0054)");
+    // A 16 GB card's budget holds no whole set, and the floor is asked again.
+    let (vram, cache) = plan(15 * GIB);
+    assert_eq!(vram.kv_pool_policy, KvPoolPolicy::Offloaded);
+    assert!(matches!(cache, Err(ExpertCachePlanError::BelowFloor { .. })), "{cache:?}");
+}
+
 #[test]
 fn the_floor_opt_in_plans_the_cache_below_it_and_says_so() {
     // ADR 0045 (AC 6): `--vram-allow-expert-cache-below-floor` turns the refusal

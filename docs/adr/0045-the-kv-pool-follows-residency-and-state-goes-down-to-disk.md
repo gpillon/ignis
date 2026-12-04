@@ -4,7 +4,7 @@ status: accepted
 
 # The KV pool is sized by whether the model is resident, and evicted state goes down to disk
 
-The KV pool and Flash-Next's expert cache trade VRAM byte for byte, and the cache sets decode speed, so a load sizes
+The KV pool and a model's expert cache trade VRAM byte for byte, and the cache sets decode speed, so a load sizes
 its pool by whether every weight is on the device: a **resident** load gives the pool the rest of the budget, which
 has no other use, and an **offloaded** one, its experts streaming over PCIe, reserves a default pool first and gives
 the cache the rest. A request reserves its whole bound at admission, and when the pool runs out the lowest-ranked
@@ -17,9 +17,10 @@ never waits for a file to commit. How the modules carry it out is in
 
 ## The pool
 
-- **Resident** is the 27B always, and Flash-Next when the budget holds its fixed lines, residency's tables, every
-  expert projection and the minimum pool, a card around 96 GB; such a load stages nothing, so no prefill staging ring
-  is in the test (ADR 0054). The test is plan arithmetic, done before anything is allocated.
+- **Resident** is the 27B always, and a model with routed experts when the budget holds its fixed lines, residency's
+  tables, every expert projection and the minimum pool: Flash-Next on a card around 96 GB, Qwen4-35B-A3B on one of
+  32 GB. Such a load stages nothing, so no prefill staging ring is in the test (ADR 0054). The test is plan
+  arithmetic, done before anything is allocated.
 - **Offloaded**, the default is the owner's, `OFFLOADED_KV_POOL_TOKENS`, capped at every lane's whole context, since
   a larger pool can hold only retained pages and a one-lane load so keeps its expert cache, and floored at the
   invariant, which wins, so a `--model-max-context` at the default or past it starts instead of being refused.
@@ -32,8 +33,9 @@ never waits for a file to commit. How the modules carry it out is in
   tokens: a byte figure is a different context on every model and KV format, a token count the same on each, and
   the quantity the owner decided in. The pages are still what the plan derives (ADR 0022), and the load's plan
   validates the size, where the model is known; the config only parses.
-- **The expert cache's floor** (`EXPERT_CACHE_FLOOR_BYTES`) refuses the start unless
-  `--vram-allow-expert-cache-below-floor`, which warns, on the pattern of ADR 0030's
+- **The expert cache's floor** (`EXPERT_CACHE_FLOOR_BYTES`) is an offloaded load's: a set of experts that fits whole
+  is resident however small it is, since the floor is where misses slow decode and it has none. Below the floor an
+  offloaded load refuses the start unless `--vram-allow-expert-cache-below-floor`, which warns, on the pattern of ADR 0030's
   `--vram-allow-oversubscription`, and which a 27B load refuses. The class-minimum refusal is not overridable: a
   cache that cannot hold every K class's minimum cannot run a step.
 
