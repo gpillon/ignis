@@ -765,8 +765,10 @@ impl ExpertSizes {
 
 /// Every set of expert sizes this build's kernels run
 /// (`kernel/include/ignis_moe.h`): one per model they are built for.
-const EXPERT_SIZES: &[ExpertSizes] =
-    &[ExpertSizes { hidden: 2560, experts: 512, experts_per_token: 10, intermediate: 640, shared_intermediate: 640 }];
+const EXPERT_SIZES: &[ExpertSizes] = &[
+    ExpertSizes { hidden: 2560, experts: 512, experts_per_token: 10, intermediate: 640, shared_intermediate: 640 },
+    ExpertSizes { hidden: 2048, experts: 256, experts_per_token: 8, intermediate: 512, shared_intermediate: 512 },
+];
 
 // ---------------------------------------------------------------------------
 // A sequence's state, section by section (ADR 0024)
@@ -1503,8 +1505,12 @@ mod tests {
     /// A published sibling of Flash-Next, its dimensions its own wherever the
     /// two models' differ.
     fn qwen4() -> ModelConfig {
+        ModelConfig::flash_next_from(&qwen4_geometry())
+    }
+
+    fn qwen4_geometry() -> ignis_artifact::flash_next::FlashNextGeometry {
         let config = serde_json::from_str(include_str!("../../artifact/tests/fixtures/configs/qwen4_35b_a3b.json")).unwrap();
-        ModelConfig::flash_next_from(&ignis_artifact::flash_next::FlashNextGeometry::from_config(&config, 160_002_048).unwrap())
+        ignis_artifact::flash_next::FlashNextGeometry::from_config(&config, 160_002_048).unwrap()
     }
 
     /// GitHub #797: the topology of a Flash-Next model is all its own: none
@@ -1547,6 +1553,31 @@ mod tests {
             let refusal = ModelConfig::flash_next_to_load(&other).unwrap_err();
             assert!(refusal.contains(&format!("{name} is {has}")) && refusal.contains(&runs.to_string()), "{refusal}");
         }
+    }
+
+    /// GitHub #798: every set of sizes a load accepts is one the kernels run.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn the_expert_sizes_a_load_accepts_are_the_kernels() {
+        for s in EXPERT_SIZES {
+            let [hidden, experts, top_k, intermediate] =
+                [s.hidden, s.experts, s.experts_per_token, s.intermediate].map(|v| v as u32);
+            assert_eq!(crate::moe::check_geometry(&crate::moe::MoeGeometry { hidden, experts, top_k, intermediate }), Ok(()));
+            assert_eq!(s.shared_intermediate, s.intermediate);
+        }
+    }
+
+    /// GitHub #798: the expert kernels run Qwen4-35B-A3B's sizes, so its load
+    /// is refused by none of them, and by the nearest set's name for one it
+    /// does not have.
+    #[test]
+    fn the_second_models_expert_sizes_are_ones_this_build_runs() {
+        let refusal = ModelConfig::flash_next_to_load(&qwen4_geometry()).unwrap_err();
+        assert!(refusal.contains("max_position_embeddings") && !refusal.contains("expert kernels"), "{refusal}");
+        let mut top6 = qwen4_geometry();
+        top6.experts_per_token = 6;
+        let refusal = ModelConfig::flash_next_to_load(&top6).unwrap_err();
+        assert!(refusal.ends_with("num_experts_per_tok is 6 and this build's expert kernels run 8"), "{refusal}");
     }
 
     /// The artifact crate's reduced fixture geometry gives a consistent
