@@ -21,7 +21,8 @@ from checkpoint import FLASH_NEXT
 REPO, REVISION = FLASH_NEXT.repo, FLASH_NEXT.revision
 PART = 8 << 20
 WORKERS = 48             # small parts on many connections: each server gives a connection about 1 MB/s
-STALL_S, STALL_BYTES = 10, 4 << 20      # a connection that gives less than this in that time is dropped
+STALL_S, STALL_BYTES = 10, 1 << 20      # a connection that gives less than this in that time is dropped: the host
+                                        # often gives all 48 together no more than 7 MB/s
 UNKNOWN_SPEED = 20e6                    # bytes/s, of a server not measured yet or not lately: tried early
 SPEED_TTL_S, RESOLVE_S = 600, 60
 DT = {"BF16": torch.bfloat16, "F32": torch.float32, "F16": torch.float16, "I64": torch.int64,
