@@ -315,7 +315,7 @@ export function createServerSim() {
       const context = Number((state.store.model?.[family] as Record<string, unknown> | undefined)?.max_context ?? state.store.model?.max_context);
       return {
         object: "list",
-        data: dead ? [] : [{ id: loaded, object: "model", owned_by: "ignis", active: true, kind: "text", max_model_len: context }, ...servable()],
+        data: dead ? [] : [{ id: loaded, object: "model", owned_by: "ignis", active: true, kind: "text", max_model_len: context, reasoning_efforts: ["none", "low", "medium", "xhigh", "max"] }, ...servable()],
         status: status(),
         ...(running ? { switching: { from: running.from, to: running.to } } : {}),
         ...(restoring || dead ? { reason: (restoring ?? dead)!.reason } : {}),

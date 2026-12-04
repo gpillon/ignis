@@ -36,6 +36,12 @@ describe("SessionLog and the thinking budget", () => {
     expect(h.indexOf("Budget")).toBe(h.indexOf("Thinking") + 1);
   });
 
+  it("shows the effort each request sent, default for none", () => {
+    const effort = (r: LogRow) => cells(r)[headers().indexOf("Thinking")];
+    expect(effort(row({ reasoningEffort: "high" }))).toBe("High");
+    expect(effort(row({ reasoningEffort: null }))).toBe("Default");
+  });
+
   const budget = (r: LogRow) => cells(r)[headers().indexOf("Budget")];
 
   it("shows the budget each request sent: a count, off for 0, default for none sent", () => {

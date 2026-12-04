@@ -3,6 +3,7 @@ import { caption } from "./classes.ts";
 /**
  * A row of mutually exclusive options. `value` null checks none of them;
  * `disabled` greys the row and takes every option out of reach;
+ * `columns` lays the options in rows of three, for more than one row holds;
  * `legendHidden` keeps the legend for screen readers only, for a row that
  * names the field beside it. An option's `accent` fills it with the heat,
  * its words said to a screen reader after the label (the running family's
@@ -16,6 +17,7 @@ export function Segmented<T extends string>(props: {
   onChange: (value: T) => void;
   disabled?: boolean;
   legendHidden?: boolean;
+  columns?: 3;
 }) {
   const disabled = props.disabled ?? false;
   return (
@@ -23,7 +25,7 @@ export function Segmented<T extends string>(props: {
     // a scrolling container does not clip, so a row below the fold scrolled the whole page.
     <fieldset className="relative flex flex-col gap-2" disabled={disabled}>
       <legend className={props.legendHidden ? "sr-only" : `${caption} mb-2`}>{props.legend}</legend>
-      <div className={`flex border border-line bg-surface p-0.5 ${disabled ? "opacity-50" : ""}`}>
+      <div className={`${props.columns ? "grid grid-cols-3" : "flex"} border border-line bg-surface p-0.5 ${disabled ? "opacity-50" : ""}`}>
         {props.options.map((o) => (
           <label key={o.value} className="relative flex-1">
             <input

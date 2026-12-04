@@ -184,10 +184,11 @@ async fn the_list_is_the_active_model_then_the_catalog_on_disk_then_the_known_mo
     assert_eq!(entries[0]["kind"], "text");
     assert!(entries[0]["max_model_len"].is_u64(), "{list}");
     assert!(entries[0]["decode_lanes"].is_u64() && entries[0]["adapted"].is_string(), "{list}");
+    assert!(entries[0]["reasoning_efforts"].is_array(), "{list}");
     for entry in &entries[1..] {
         assert_eq!(entry["active"], false, "{entry}");
         assert_eq!((entry["object"].as_str(), entry["owned_by"].as_str()), (Some("model"), Some("ignis")), "{entry}");
-        for field in ["max_model_len", "decode_lanes", "adapted", "prefill_chunk_solo"] {
+        for field in ["max_model_len", "decode_lanes", "adapted", "prefill_chunk_solo", "reasoning_efforts"] {
             assert!(entry.get(field).is_none(), "{field}: {entry}");
         }
         let kind = if entry["id"] == "qwen3.8-flash-next" { Some("text") } else { None };

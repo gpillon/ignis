@@ -41,6 +41,10 @@ describe("buildResponseCreate", () => {
     });
   });
 
+  it("sends no effort until one is picked", () => {
+    expect("reasoning_effort" in buildResponseCreate({ settings: { ...settings, reasoningEffort: null }, turns: [] }, "s", [])).toBe(false);
+  });
+
   it("asks for a reply held to a schema as text.format, its members flat beside the type", () => {
     const responseFormat = { name: "verdict", schema: { type: "object" } };
     const body = buildResponseCreate({ settings, turns: [], responseFormat }, "s", []);

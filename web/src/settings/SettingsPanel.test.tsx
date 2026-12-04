@@ -1,9 +1,10 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vitest";
+import type { ReasoningEffort } from "../api/request.ts";
 import { activeTransport, chooseTransport, fallBackToHttp } from "../api/transport.ts";
 import { chooseSilence, dictationSilence } from "../speech/silence.ts";
 import { ALL_TOOLS, NO_TOOLS, type ToolsState } from "../tools/index.ts";
-import { DEFAULT_SETTINGS, type PlaygroundSettings } from "./defaults.ts";
+import { DEFAULT_SETTINGS, effortHere, type PlaygroundSettings } from "./defaults.ts";
 import { type KeepView, KeepSessions, SettingsPanel, ToolsSetting } from "./SettingsPanel.tsx";
 import { readBudgetInput } from "./ThinkingBudgetField.tsx";
 
@@ -44,10 +45,11 @@ describe("ToolsSetting", () => {
 // the server's default, no budget, or a count, and nothing to set while the
 // effort cannot use one.
 
-const panel = (change: Partial<PlaygroundSettings> = {}) =>
+const panel = (change: Partial<PlaygroundSettings> = {}, efforts?: ReasoningEffort[]) =>
   renderToStaticMarkup(
     <SettingsPanel
       open
+      efforts={efforts}
       settings={{ ...DEFAULT_SETTINGS, ...change }}
       set={() => {}}
       tools={NO_TOOLS}
@@ -76,11 +78,32 @@ const checked = (region: string) => radios(region).filter((r) => r.checked).map(
 /** The typed-count box's attributes. */
 const box = (region: string) => /<input([^>]*name="thinking-budget"[^>]*)\/>/.exec(region)?.[1] ?? "";
 
+/** The thinking efforts' part of the panel, right above the budget's. */
+const effortRegion = (html: string) => html.slice(0, html.indexOf("Thinking budget"));
+
+describe("SettingsPanel: the thinking efforts", () => {
+  it("offers the model's own efforts after Default, which is what is picked at first", () => {
+    const html = effortRegion(panel({}, ["none", "low", "high", "xhigh", "max"]));
+    expect(radios(html).map((r) => r.label)).toEqual(["Default", "Off", "Low", "High", "Xhigh", "Max"]);
+    expect(checked(html)).toEqual(["Default"]);
+    expect(checked(effortRegion(panel({ reasoningEffort: "low" }, ["none", "low", "high"])))).toEqual(["Low"]);
+  });
+
+  it("offers Qwen3.8's efforts while the model has named none", () => {
+    expect(radios(effortRegion(panel())).map((r) => r.label)).toEqual(["Default", "Off", "Low", "Medium", "Xhigh", "Max"]);
+  });
+
+  it("leaves out an effort picked for another model, and keeps it where the model has it or none is named", () => {
+    expect(effortHere("medium", ["none", "low", "high", "xhigh", "max"])).toBe(null);
+    expect(effortHere("medium", ["none", "low", "medium"])).toBe("medium");
+    expect(effortHere("medium", undefined)).toBe("medium");
+    expect(effortHere(null, ["none"])).toBe(null);
+  });
+});
+
 describe("SettingsPanel: the thinking budget", () => {
-  it("offers max after Xhigh among the efforts, and the budget right after them", () => {
+  it("is right after the efforts", () => {
     const html = panel();
-    const efforts = radios(html.slice(0, html.indexOf("Thinking budget"))).map((r) => r.label);
-    expect(efforts.slice(-2)).toEqual(["Xhigh", "Max"]);
     expect(html.indexOf("Thinking budget")).toBeLessThan(html.indexOf("Temperature"));
   });
 

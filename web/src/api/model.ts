@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { authHeaders, keyRequired, useAuth } from "./auth.ts";
+import { REASONING_EFFORTS, type ReasoningEffort } from "./request.ts";
 
 // The model ignis serves, asked from GET /v1/models when the page opens,
 // whenever the API key changes, and when a turn starts: another client may
@@ -68,14 +69,17 @@ export type SpeechStatus = { available: boolean; reason?: string; id?: string; d
  */
 export type DiarizerStatus = { id?: string; loaded: boolean; available: boolean; reason?: string };
 
+/** The thinking efforts the model has (`reasoning_efforts` of `GET /v1/models`); absent on the image model and from an older server. */
+type Efforts = { efforts?: ReasoningEffort[] };
+
 export type ModelState = (
   /** The page's own first read of the model, under way. */
   | { state: "reading" }
-  | { state: "ready"; id: string; contextLimit: number | null; kind?: ModelKind; lastSwitch?: LastSwitch }
+  | { state: "ready"; id: string; contextLimit: number | null; kind?: ModelKind; lastSwitch?: LastSwitch } & Efforts
   /** `since`: when this page first saw this switch, for the seconds it has run. */
   | { state: "switching"; from: string; to: string; since: number; lastSwitch?: LastSwitch }
   /** Unloaded while idle (`status: unloaded`): the next message loads `id` again. */
-  | { state: "unloaded"; id: string; contextLimit: number | null; kind?: ModelKind; lastSwitch?: LastSwitch }
+  | { state: "unloaded"; id: string; contextLimit: number | null; kind?: ModelKind; lastSwitch?: LastSwitch } & Efforts
   /** A model loads while none is loaded (`status: loading`): `to` is the one loading, `since` as for a switch. */
   | { state: "loading"; to: string; since: number; lastSwitch?: LastSwitch }
   /** `failed`: the server reports a switch that failed (`status: failed`), not a read that did. */
@@ -84,7 +88,7 @@ export type ModelState = (
 
 type ModelList = {
   /** The servable models (spec model-switch/03): the loaded one `active`, and first; an older server lists it alone, with no `active`. */
-  data?: { id: string; active?: boolean; max_model_len?: number; kind?: string }[];
+  data?: { id: string; active?: boolean; max_model_len?: number; kind?: string; reasoning_efforts?: string[] }[];
   status?: string;
   switching?: { from: string; to: string };
   reason?: string;
@@ -147,9 +151,11 @@ export async function readModel(fetcher: typeof fetch = fetch, now = Date.now())
     const contextLimit = entry?.max_model_len ?? null;
     const reported = entry?.kind;
     const kind: { kind?: ModelKind } = reported === "image" || reported === "text" || reported === "speech" ? { kind: reported } : {};
-    if (body.status === "unloaded") return { state: "unloaded", id, contextLimit, ...kind, ...beside };
+    const named = entry?.reasoning_efforts;
+    const efforts: Efforts = named ? { efforts: REASONING_EFFORTS.filter((effort) => named.includes(effort)) } : {};
+    if (body.status === "unloaded") return { state: "unloaded", id, contextLimit, ...kind, ...efforts, ...beside };
     if (body.status === "loading") return { state: "loading", to: body.switching?.to ?? id, since: now, ...beside };
-    return { state: "ready", id, contextLimit, ...kind, ...beside };
+    return { state: "ready", id, contextLimit, ...kind, ...efforts, ...beside };
   } catch (err) {
     return { state: "error", message: String(err) };
   }

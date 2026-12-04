@@ -22,7 +22,7 @@ import { ImageStudio, type StudioDrawer } from "../image/Studio.tsx";
 import { useImageSessions } from "../image/useImageSessions.ts";
 import { ServerView } from "../server/ServerView.tsx";
 import { useServer, useTick } from "../server/useServer.ts";
-import { DEFAULT_SETTINGS, type PlaygroundSettings } from "../settings/defaults.ts";
+import { DEFAULT_SETTINGS, effortHere, type PlaygroundSettings } from "../settings/defaults.ts";
 import { escapeFree } from "../ui/Sheet.tsx";
 import { type ImageId, namedBy } from "../store/imageStore.ts";
 import { pageStore } from "../store/index.ts";
@@ -78,7 +78,9 @@ export function App() {
   const [model, refreshModel] = useModel();
   const monitorVisible = useMonitorVisible();
   const [view, setView] = useState<View>("chat");
-  const [settings, setSettings] = useState(DEFAULT_SETTINGS);
+  const [picked, setSettings] = useState(DEFAULT_SETTINGS);
+  const efforts = canSend(model) ? model.efforts : undefined;
+  const settings = { ...picked, reasoningEffort: effortHere(picked.reasoningEffort, efforts) };
   const [tools, setTools] = useState<ToolsState>(ALL_TOOLS);
   const [markdown, setMarkdown] = useState(true);
   // Off: the page runs one turn at a time, whichever session it is in. Stored,
@@ -451,6 +453,7 @@ export function App() {
 
           <SettingsPanel
             open={drawer === "settings"}
+            efforts={efforts}
             settings={settings}
             set={set}
             tools={tools}

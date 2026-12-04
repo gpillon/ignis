@@ -103,6 +103,10 @@ describe("buildChatRequest", () => {
     });
   });
 
+  it("sends no effort until one is picked, so the server's default and the model's own apply", () => {
+    expect("reasoning_effort" in buildChatRequest({ ...settings, reasoningEffort: null }, [{ role: "user", content: "hi" }])).toBe(false);
+  });
+
   it("turns thinking off with the `none` effort alone, never a conflicting enable_thinking", () => {
     const body = buildChatRequest({ ...settings, reasoningEffort: "none" }, [{ role: "user", content: "hi" }]);
     expect(body.reasoning_effort).toBe("none");

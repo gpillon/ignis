@@ -40,7 +40,7 @@ export type ResponseCreate = {
   temperature: number;
   top_p: number;
   max_output_tokens?: number;
-  reasoning_effort: ReasoningEffort;
+  reasoning_effort?: ReasoningEffort;
   thinking_budget?: number;
   class: ConversationRequest["settings"]["laneTag"];
   /** A reply held to a JSON schema: `text.format`, its members flat beside the type (#591). */
@@ -121,7 +121,7 @@ export function buildResponseCreate(
     temperature: settings.temperature,
     top_p: settings.topP,
     ...(settings.maxTokens !== null ? { max_output_tokens: settings.maxTokens } : {}),
-    reasoning_effort: settings.reasoningEffort,
+    ...(settings.reasoningEffort !== null ? { reasoning_effort: settings.reasoningEffort } : {}),
     ...(thinkingBudget !== undefined ? { thinking_budget: thinkingBudget } : {}),
     class: settings.laneTag,
     ...(request.responseFormat ? { text: { format: { type: "json_schema" as const, ...request.responseFormat, strict: true as const } } } : {}),

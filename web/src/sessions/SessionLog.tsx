@@ -78,7 +78,7 @@ function Log({ rows, open, onToggle }: { rows: LogRow[]; open: boolean; onToggle
                           row.laneTag
                         )}
                       </td>
-                      <td className="px-3 py-1.5">{EFFORT_LABELS[row.reasoningEffort]}</td>
+                      <td className="px-3 py-1.5">{row.reasoningEffort === null ? "Default" : EFFORT_LABELS[row.reasoningEffort]}</td>
                       <td className="px-3 py-1.5 whitespace-nowrap">
                         <BudgetCell row={row} />
                       </td>

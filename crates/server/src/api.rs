@@ -2817,7 +2817,7 @@ pub(crate) fn now() -> u64 {
     tag = "models",
     operation_id = "list_models",
     summary = "The servable models, the loaded one first",
-    description = "The models a request may name and be served by now, without a download. `data[0]` is always the model this server loaded (`active: true`), with its `kind` (`text` or `image`: the routes it serves; the speech model's is `speech`) and for a text model the context a single request may spend (`max_model_len`, prompt plus completion), how many requests it decodes at once (`decode_lanes`) and every adaptation its load took to fit the VRAM plan (`adapted`, in the order taken, as the `ignis.runtime.vram_plan` log line spells them; `\"\"` when it took none — the 27B under `rtx-16gb` in a 13 GiB budget (16 GiB less 3 GiB of desktop) says `max_context 262144 -> 65536 (adapt_context_step 65536, adapt_spare_tokens 65536)`), and the prefill chunk a prompt takes while no lane is decoding (`prefill_chunk_solo`: the solo width the load resolved, a number even when configured `auto`; the prefill chunk itself when it is no wider). `max_model_len`, `decode_lanes` and `prefill_chunk_solo` are the values the load runs, after any adaptation; `GET /v1/config` keeps the values configured. The other entries (`active: false`) are the models a request naming them switches to: every catalog entry whose artifact is under `download.path` (catalog order), then every known model (`switch.known_models`, and the model the server started on) whose artifact is a file (id order) — read at each request, so a model downloaded into a running server is listed at once. Their `kind` is given only when the id is a model family's own, and `max_model_len`, `decode_lanes`, `adapted` and `prefill_chunk_solo` never: they are known once a model is loaded. No entry carries a path. With `switch.allow_implicit` false only `data[0]` is listed. Among the others, a catalog entry on disk whose `card_class` is above this card's (ADR 0064), or whose `generation` is newer than the card's GPU generation (ADR 0079: the RTX 30 and RTX 40 cards load no Blackwell-only entry), is listed with `available: false` and the `reason`, naming what it needs and the card: a request naming it is refused `409 model_above_card_class` or `409 model_above_gpu_generation` and never switches to it — or, on a card where another entry answers to its id (on a 16 GB card or an RTX 3090 `qwen3.8-27b-16g` to `qwen3.8-27b`), is served by that one, which the reason names. Every other entry is `available: true`. A server serves one text or image model at a time: a request naming another entry waits while it replaces the loaded one; a text request naming the image model is refused `409 model_kind_mismatch`. The speech model is loaded beside it, not instead of it (ADR 0067): it is listed right after `data[0]`, with `kind: \"speech\"`, `active: true` and `available: true`, only while it is available -- turned on by `speech.model`, its files on disk and the host able to run it -- whether or not it is loaded right now, and never as a model a switch goes to. Its compat names (`speech.compat_names`) are not listed.
+    description = "The models a request may name and be served by now, without a download. `data[0]` is always the model this server loaded (`active: true`), with its `kind` (`text` or `image`: the routes it serves; the speech model's is `speech`) and for a text model the context a single request may spend (`max_model_len`, prompt plus completion), how many requests it decodes at once (`decode_lanes`) and every adaptation its load took to fit the VRAM plan (`adapted`, in the order taken, as the `ignis.runtime.vram_plan` log line spells them; `\"\"` when it took none — the 27B under `rtx-16gb` in a 13 GiB budget (16 GiB less 3 GiB of desktop) says `max_context 262144 -> 65536 (adapt_context_step 65536, adapt_spare_tokens 65536)`), and the prefill chunk a prompt takes while no lane is decoding (`prefill_chunk_solo`: the solo width the load resolved, a number even when configured `auto`; the prefill chunk itself when it is no wider), and the `reasoning_effort` values it has (`reasoning_efforts`; any other is the next one up that it has). `max_model_len`, `decode_lanes` and `prefill_chunk_solo` are the values the load runs, after any adaptation; `GET /v1/config` keeps the values configured. The other entries (`active: false`) are the models a request naming them switches to: every catalog entry whose artifact is under `download.path` (catalog order), then every known model (`switch.known_models`, and the model the server started on) whose artifact is a file (id order) — read at each request, so a model downloaded into a running server is listed at once. Their `kind` is given only when the id is a model family's own, and `max_model_len`, `decode_lanes`, `adapted` and `prefill_chunk_solo` never: they are known once a model is loaded. No entry carries a path. With `switch.allow_implicit` false only `data[0]` is listed. Among the others, a catalog entry on disk whose `card_class` is above this card's (ADR 0064), or whose `generation` is newer than the card's GPU generation (ADR 0079: the RTX 30 and RTX 40 cards load no Blackwell-only entry), is listed with `available: false` and the `reason`, naming what it needs and the card: a request naming it is refused `409 model_above_card_class` or `409 model_above_gpu_generation` and never switches to it — or, on a card where another entry answers to its id (on a 16 GB card or an RTX 3090 `qwen3.8-27b-16g` to `qwen3.8-27b`), is served by that one, which the reason names. Every other entry is `available: true`. A server serves one text or image model at a time: a request naming another entry waits while it replaces the loaded one; a text request naming the image model is refused `409 model_kind_mismatch`. The speech model is loaded beside it, not instead of it (ADR 0067): it is listed right after `data[0]`, with `kind: \"speech\"`, `active: true` and `available: true`, only while it is available -- turned on by `speech.model`, its files on disk and the host able to run it -- whether or not it is loaded right now, and never as a model a switch goes to. Its compat names (`speech.compat_names`) are not listed.
 
 The top-level `speech` object, `{\"available\": bool, \"reason\": string, \"diarizer\": {...}}`, is always present, beside `status`: `reason` says why the speech model cannot serve (turned off, its files missing and the command that fetches them, or the CPU lacking AVX2) and is absent while it can, so a page can disable its microphone before it is pressed. Its `diarizer` member, `{\"id\": string, \"loaded\": bool, \"available\": bool, \"reason\": string}`, says the same of the diarizer that gives a Realtime session its speakers (`diarizer.model`; it is no entry of `data`, no request names it): `id` is the model `diarizer.model` names and is absent when it names none, `loaded` whether its weights are in memory now (the first session that asks for speakers loads them, the speech model's idle unload frees them), `available` and `reason` as the speech model's, the reason naming `ignis-server model download <id>` when its files are missing.
 
@@ -2996,6 +2996,7 @@ fn models_now(server: &Server) -> ModelList {
         // GitHub #489: the solo width the load resolved, beside the values it
         // adapted.
         prefill_chunk_solo: loaded.engine().and_then(Engine::prefill_chunk_solo),
+        reasoning_efforts: (loaded.kind() == ModelKind::Text).then(|| thinking::offered_efforts(&loaded.template.thinking_capabilities())),
         available: true,
         reason: None,
     }];
@@ -3020,6 +3021,7 @@ fn models_now(server: &Server) -> ModelList {
             decode_lanes: None,
             adapted: None,
             prefill_chunk_solo: None,
+            reasoning_efforts: None,
             available: true,
             reason: None,
         });
@@ -3035,6 +3037,7 @@ fn models_now(server: &Server) -> ModelList {
         decode_lanes: None,
         adapted: None,
         prefill_chunk_solo: None,
+        reasoning_efforts: None,
         available: servable.unavailable.is_none(),
         reason: servable.unavailable,
     }));
@@ -3450,6 +3453,11 @@ struct ModelInfo {
     /// wider. The active text model's only.
     #[serde(skip_serializing_if = "Option::is_none")]
     prefill_chunk_solo: Option<u32>,
+    /// The `reasoning_effort` values the model has, in order: its own, `none`
+    /// (thinking off) where it can turn thinking off, and `max`. Any other
+    /// value is the next one up that it has. The active text model's only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_efforts: Option<Vec<&'static str>>,
     /// Whether a request naming it is served now (ADR 0064, ADR 0079):
     /// `false` for a catalog entry on disk whose `card_class` is above this
     /// card's, or whose `generation` is newer than the card's GPU generation,

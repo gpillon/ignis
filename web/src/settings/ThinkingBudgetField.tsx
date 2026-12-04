@@ -50,7 +50,7 @@ function choiceOf(budget: number | null): Choice | null {
 
 export function ThinkingBudgetField(props: {
   budget: number | null;
-  effort: ReasoningEffort;
+  effort: ReasoningEffort | null;
   maxTokens: number | null;
   onChange: (budget: number | null) => void;
 }) {

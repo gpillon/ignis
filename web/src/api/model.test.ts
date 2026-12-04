@@ -38,6 +38,15 @@ describe("readModel", () => {
     expect(await readModel(answering(reordered))).toMatchObject({ state: "ready", id: "qwen3.8-27b", contextLimit: 786432 });
   });
 
+  it("reads the efforts the loaded model has, loaded or not, and none from a server that names none", async () => {
+    saveKey("sk");
+    const listed = { data: [{ id: "qwen4-35b-a3b", active: true, kind: "text", reasoning_efforts: ["none", "low", "high", "xhigh", "max", "later"] }] };
+    const efforts = ["none", "low", "high", "xhigh", "max"];
+    expect(await readModel(answering({ ...listed, status: "serving" }))).toMatchObject({ state: "ready", efforts });
+    expect(await readModel(answering({ ...listed, status: "unloaded" }))).toMatchObject({ state: "unloaded", efforts });
+    expect("efforts" in (await readModel(listing("qwen3.8-27b")))).toBe(false);
+  });
+
   it("is an error when nothing is listed or ignis refuses", async () => {
     saveKey("sk");
     const empty = (async () => new Response(JSON.stringify({ data: [] }))) as typeof fetch;

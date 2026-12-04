@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { REASONING_EFFORTS } from "../api/request.ts";
+import type { ReasoningEffort } from "../api/request.ts";
 import { chooseTransport, useTransport } from "../api/transport.ts";
 import { ignisPrompt, setAllTools, type ToolsState, toolsInUse } from "../tools/index.ts";
 import { useMemoryNotes } from "../tools/local/memory.ts";
@@ -22,7 +22,7 @@ import { chooseSilence, SILENCE_CHOICES, useSilence } from "../speech/silence.ts
 import { Segmented } from "../ui/Segmented.tsx";
 import { Slider } from "../ui/Slider.tsx";
 import { Switch } from "../ui/Switch.tsx";
-import { EFFORT_LABELS, type PlaygroundSettings } from "./defaults.ts";
+import { EFFORT_LABELS, type PlaygroundSettings, UNNAMED_EFFORTS } from "./defaults.ts";
 import { SystemPromptField } from "./SystemPromptField.tsx";
 import { ThinkingBudgetField } from "./ThinkingBudgetField.tsx";
 
@@ -31,6 +31,8 @@ type Tab = "general" | "tools";
 /** The right-hand panel, in two tabs: request settings and display, and the tools. A drawer below `lg`, shown when `open`. */
 export function SettingsPanel(props: {
   open: boolean;
+  /** The thinking efforts the model has, where it names them. */
+  efforts?: ReasoningEffort[];
   settings: PlaygroundSettings;
   set: <K extends keyof PlaygroundSettings>(key: K, value: PlaygroundSettings[K]) => void;
   tools: ToolsState;
@@ -78,6 +80,7 @@ export function SettingsPanel(props: {
 }
 
 function GeneralSettings(props: {
+  efforts?: ReasoningEffort[];
   settings: PlaygroundSettings;
   set: <K extends keyof PlaygroundSettings>(key: K, value: PlaygroundSettings[K]) => void;
   tools: ToolsState;
@@ -86,7 +89,7 @@ function GeneralSettings(props: {
   parallel: boolean;
   onParallelChange: (on: boolean) => void;
 }) {
-  const { settings, set } = props;
+  const { settings, set, efforts = UNNAMED_EFFORTS } = props;
   // ignis refuses greedy sampling with a top_p it would ignore.
   const greedyConflict = settings.temperature === 0 && settings.topP !== 1;
   return (
@@ -101,9 +104,10 @@ function GeneralSettings(props: {
         <Segmented
           legend="Thinking"
           name="effort"
-          value={settings.reasoningEffort}
-          options={REASONING_EFFORTS.map((effort) => ({ value: effort, label: EFFORT_LABELS[effort] }))}
-          onChange={(v) => set("reasoningEffort", v)}
+          columns={3}
+          value={settings.reasoningEffort ?? "default"}
+          options={[{ value: "default", label: "Default" }, ...efforts.map((effort) => ({ value: effort, label: EFFORT_LABELS[effort] }))]}
+          onChange={(v) => set("reasoningEffort", v === "default" ? null : v)}
         />
         <ThinkingBudgetField
           budget={settings.thinkingBudget}

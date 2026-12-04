@@ -201,6 +201,16 @@ pub fn honoured_effort(
         .or_else(|| supported.filter(|e| *e < effort).max())
 }
 
+/// The efforts a client can offer for a template with `capabilities`, in
+/// order: those it takes, and `max`, which thinks at its highest with no
+/// budget ([`runs_at_max`]). Each is one the template does not map to
+/// another.
+pub fn offered_efforts(capabilities: &ThinkingCapabilities) -> Vec<&'static str> {
+    let thinks = !capabilities.supported_efforts.is_empty();
+    let offered = ReasoningEffort::ALL.into_iter().filter(|e| capabilities.supports(*e) || (thinks && *e == ReasoningEffort::Max));
+    offered.map(ReasoningEffort::as_str).collect()
+}
+
 #[derive(Debug, Default)]
 struct ChatTemplateKwargs {
     enable_thinking: Option<bool>,
@@ -721,6 +731,14 @@ mod tests {
                 .collect(),
             ..Default::default()
         }
+    }
+
+    /// What `GET /v1/models` says of Qwen3.8, and of a template with no
+    /// thinking control at all.
+    #[test]
+    fn a_client_is_offered_the_efforts_the_template_takes_and_max() {
+        assert_eq!(offered_efforts(&qwen38()), ["none", "low", "medium", "xhigh", "max"]);
+        assert!(offered_efforts(&ThinkingCapabilities::default()).is_empty());
     }
 
     #[test]

@@ -106,7 +106,8 @@ export type LogRow = {
   n: number;
   at: string;
   laneTag: LaneTag;
-  reasoningEffort: ReasoningEffort;
+  /** The effort the request sent, or `null` for none. */
+  reasoningEffort: ReasoningEffort | null;
   /** The `thinking_budget` the request sent; absent when it sent none. Whether the budget closed it is on the figures. */
   thinkingBudget?: number;
   figures: Figures | null;

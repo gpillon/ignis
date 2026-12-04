@@ -118,6 +118,15 @@ async fn every_effort_a_client_may_name_is_one_the_model_has() {
     }
 }
 
+/// A client can offer the efforts the model has: its own, and ignis's `max`, `xhigh` with no budget.
+#[tokio::test]
+async fn the_models_entry_names_its_own_efforts() {
+    let request = Request::get("/v1/models").body(Body::empty()).unwrap();
+    let response = server().app().oneshot(request).await.unwrap();
+    let list: Value = serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(list["data"][0]["reasoning_efforts"], json!(["none", "low", "high", "xhigh", "max"]), "{list}");
+}
+
 /// The model takes a system message anywhere, so each stays a block of its own, where it stands and
 /// as sent. The shared prefix ends after the first.
 #[tokio::test]

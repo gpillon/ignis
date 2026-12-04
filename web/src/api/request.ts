@@ -18,13 +18,14 @@ export const CHAT_PATH = "/v1/chat/completions";
 export type LaneTag = "interactive" | "agent";
 
 /**
- * The efforts the loaded Qwen 3.8 template accepts (`high` is refused).
- * `none` turns thinking off, so the request never also sends
- * `enable_thinking` — ignis rejects the two when they disagree. `max` is
- * ignis's own (spec server/08): the template renders it as `xhigh`, and it
- * thinks with no budget at all, ignoring any `thinking_budget`.
+ * The efforts a request can name, in order; a model has some of them
+ * (`efforts` of the model's state). `none` turns thinking off, so the request
+ * never also sends `enable_thinking` — ignis rejects the two when they
+ * disagree. `max` is ignis's own (spec server/08): the template renders it as
+ * `xhigh`, and it thinks with no budget at all, ignoring any
+ * `thinking_budget`.
  */
-export const REASONING_EFFORTS = ["none", "low", "medium", "xhigh", "max"] as const;
+export const REASONING_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
 
 export type Settings = {
@@ -33,7 +34,8 @@ export type Settings = {
   topP: number;
   /** `null` leaves the cap to the engine. */
   maxTokens: number | null;
-  reasoningEffort: ReasoningEffort;
+  /** `null` sends none, and the server's default or the model's own applies. */
+  reasoningEffort: ReasoningEffort | null;
   /**
    * How many tokens a reply may reason before ignis closes its thinking
    * (spec server/08): `null` leaves it to the server's `--model-thinking-budget`,
@@ -108,7 +110,7 @@ export type ChatRequest = {
   temperature: number;
   top_p: number;
   max_tokens?: number;
-  reasoning_effort: ReasoningEffort;
+  reasoning_effort?: ReasoningEffort;
   thinking_budget?: number;
   class: LaneTag;
   response_format?: { type: "json_schema"; json_schema: { name: string; schema: object; strict: true } };
@@ -213,7 +215,7 @@ export function buildChatRequest(settings: Settings, turns: Turn[], extras: Tool
     temperature: settings.temperature,
     top_p: settings.topP,
     ...(settings.maxTokens !== null ? { max_tokens: settings.maxTokens } : {}),
-    reasoning_effort: settings.reasoningEffort,
+    ...(settings.reasoningEffort !== null ? { reasoning_effort: settings.reasoningEffort } : {}),
     ...(thinkingBudget !== undefined ? { thinking_budget: thinkingBudget } : {}),
     class: settings.laneTag,
     ...(responseFormat ? { response_format: { type: "json_schema" as const, json_schema: { ...responseFormat, strict: true as const } } } : {}),
