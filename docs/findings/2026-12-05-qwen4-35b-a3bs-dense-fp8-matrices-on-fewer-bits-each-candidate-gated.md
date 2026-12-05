@@ -59,8 +59,8 @@ domain, both 6-bit forms fail on two domains' top-1 while their KLD passes in ev
 points under f6b16 at a KLD ratio of 1.0001 while de's rises 0.37 to 0.51: a domain of 8,188 positions moves its top-1
 by that much for any change of the weights. f4 was not run on the GDN input projections or the rest: the head, the
 smallest family, alone takes the pooled KLD 22% past today's and top-1 2.2 points down, four times the margin on
-each. The 6-bit forms were not run family by family: the union of all four passes, so each family alone is inside
-it (the singles queued were displaced by the card's other runs and are owed as information).
+each. The 6-bit forms were not run family by family: the union of all four passes, and that each family alone passes
+is inferred, not run (the singles queued were displaced by the card's other runs and are owed as information).
 
 **The kernel the emulation stands for.** A f6b16 GEMV in #580's decode GEMV candidates bench, set to the GDN layer of
 Qwen4-35B-A3B (two output rows a warp, every plane load of the warp's rows before its first multiply-add, lane l's
@@ -69,7 +69,8 @@ of each chunk, 12.5 bytes a chunk against 16; each code is decoded to fp32 by bu
 exponent from the chunk's shift, so a chunk of tiny values needs no other path), then the 16 products in today's
 order. On 4 layers of the bench's synthetic weights requantized to f6b16 values (none the form could not hold), its
 BF16 and fp32 outputs are today's and the paired form's bit for bit at 1, 3 and 8 rows, both projections (`same`
-yes, 0.00% of fp32 outputs apart). Numerics only: no time was taken.
+yes, 0.00% of fp32 outputs apart; the bench writes fp32 and BF16 outputs by turns into the same buffers, so a kernel
+that wrote nothing would not read as today's). Numerics only: no time was taken.
 
 **b. The head screened on fewer bits, an exact pass on its candidates.** Read, not run: every reader of lm_head's whole
 row on Qwen4-35B-A3B's program, and what a screen gives it.
@@ -87,8 +88,7 @@ row on Qwen4-35B-A3B's program, and what a screen gives it.
 A screen whose candidates provably hold the maximum (or the top 20) needs a bound on the screen's error per logit; the
 only bounds that need no data at run time (the per-row error norm of the 4-bit copy times the activation's norm, or the
 sum of its per-weight errors times |x|) are about sqrt(2048) = 45 times the typical error, so they keep most of the
-vocabulary; a fixed top-N, as another open-source engine runs it, has no such bound and moves a pick whenever the true maximum
-falls outside N. And the screen is a second copy: a 4.5-bit copy of the head is 286 MB beside the 509 MB FP8 head the
+vocabulary; a fixed top-N has no such bound and moves a pick whenever the true maximum falls outside N. And the screen is a second copy: a 4.5-bit copy of the head is 286 MB beside the 509 MB FP8 head the
 exact pass reads, so the room for conversations shrinks by it. **Dropped**: no reader of the row is guaranteed today's
 result, and it adds VRAM.
 
@@ -102,7 +102,7 @@ GEMV. On Qwen4-35B-A3B, ADR 0056's two tests that hold rounds of exactly 8 rows:
 | Test | today's routes (control c0) | 8-row projections on tensor cores |
 |---|---|---|
 | DFlash2's own drafts keep none's text and state (BF16 KV), 1 / 2 / 4 lanes sharing 8 rows | pass | 1 and 2 lanes pass; **4 lanes: the drafts changed the committed text** (lane 0 at token 37) |
-| the default budget's 8-row rounds, teacher-forced against spec-off (BF16, 2 lanes x 4 columns) | 44 rows compared, drift max 29.5 ulps, median 7.2 (#806's figures to the digit) | **20 rows compared** (at least 39 required): both lanes' picks moved earlier |
+| the default budget's 8-row rounds, teacher-forced against spec-off (BF16, 2 lanes x 4 columns) | 44 rows compared, drift max 29.5 ulps, median 7.2 (#806's figures to the digit) | **20 rows compared** (at least 39 required; the test stops there, before it names the lanes that left) |
 
 What it breaks: a route picked by the round's row count makes a lane's arithmetic depend on its neighbours. With
 DFlash2 at four lanes the round holds 8 rows while every lane drafts, and 6 once a lane finishes and the rest take
