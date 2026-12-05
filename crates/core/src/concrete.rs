@@ -632,6 +632,23 @@ pub const KV_DISK_WRITE_BACKOFF: Duration = Duration::from_secs(1);
 /// starting the same failing copy again in the advance it failed in.
 pub const KV_RAM_MOVE_BACKOFF: Duration = Duration::from_secs(1);
 
+/// How KV-RAM keeps room standing for the checkpoint the device pushes to it
+/// next (GitHub #828, ADR 0045), through the write to KV-disk that push would
+/// start, started ahead. A load keeps the default; the other two are for
+/// tests ([`ConcreteScheduler::with_room_standing`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RoomStanding {
+    /// None kept: the push makes its room itself, as before #828.
+    Off,
+    /// The write ahead only when the disk takes its blob without deleting a
+    /// file.
+    #[default]
+    WithoutDeleting,
+    /// The write ahead also when the disk deletes files ranking below its
+    /// blob for it, the files the push's write would delete.
+    Displacing,
+}
+
 /// Whether a victim moved, and how (spec vram-budget/03).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Moved {
@@ -880,6 +897,7 @@ pub struct ConcreteScheduler {
     /// The device checkpoint KV-RAM last kept room standing for and its
     /// blob's bytes (GitHub #828), so the leaf is asked its size once.
     standing_for: Option<(crate::checkpoint::CheckpointId, u64)>,
+    room_standing: RoomStanding,
 }
 
 impl ConcreteScheduler {
@@ -977,6 +995,7 @@ impl ConcreteScheduler {
             disk_refusing: false,
             transfer_pass_micros: 0,
             standing_for: None,
+            room_standing: RoomStanding::default(),
             config,
             compute,
             request_ids: RequestIds::default(),
@@ -1061,6 +1080,13 @@ impl ConcreteScheduler {
     /// chunks and rounds that take time).
     pub fn with_clock(mut self, clock: Clock) -> Self {
         self.clock = clock;
+        self
+    }
+
+    /// Keep KV-RAM's room standing as `room` says (GitHub #828): a test seam,
+    /// for the bench replay's control and for what a write ahead may delete.
+    pub fn with_room_standing(mut self, room: RoomStanding) -> Self {
+        self.room_standing = room;
         self
     }
 
@@ -1780,7 +1806,8 @@ impl ConcreteScheduler {
     /// leaves its blob in KV-RAM, and what the push gives up it gives up when
     /// it comes, as it always did.
     fn keep_room_standing(&mut self, events: &mut Vec<SchedEvent>) {
-        if self.disk.is_none()
+        if self.room_standing == RoomStanding::Off
+            || self.disk.is_none()
             || self.spilling.is_some()
             || self.retained.capacity() == 0
             || self.retained.in_use() < self.retained.capacity()

@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use ignis_core::checkpoint::{RetainedKind, ReuseSource};
 use ignis_core::types::{DecodeParams, RequestClass, RequestInput, SchedEvent};
-use ignis_core::{ConcreteScheduler, FakeDisk, MockCompute, MockSections, Scheduler, SchedulerConfig};
+use ignis_core::{ConcreteScheduler, FakeDisk, MockCompute, MockSections, RoomStanding, Scheduler, SchedulerConfig};
 
 const MODEL: &str = "qwen4-35b-a3b";
 const GAP: Duration = Duration::from_millis(45);
@@ -58,7 +58,7 @@ struct Bench {
 }
 
 impl Bench {
-    fn new(compute: Arc<MockCompute>, disk_bytes: u64) -> Self {
+    fn new(compute: Arc<MockCompute>, disk_bytes: u64, room: RoomStanding) -> Self {
         let config = SchedulerConfig {
             model: MODEL.into(),
             max_in_flight: 8,
@@ -76,7 +76,9 @@ impl Bench {
             kv_disk_restore_floor_tokens: 8192,
             ..SchedulerConfig::default()
         };
-        let mut sched = ConcreteScheduler::with_config(config, compute.clone()).with_clock(compute.clock());
+        let mut sched = ConcreteScheduler::with_config(config, compute.clone())
+            .with_clock(compute.clock())
+            .with_room_standing(room);
         let woken = Arc::new(AtomicUsize::new(0));
         let wake = woken.clone();
         sched.set_transfer_waker(Arc::new(move || {
@@ -138,11 +140,12 @@ impl Bench {
     }
 }
 
-/// The bench on `compute`: the warm-up, then the six agent requests twice.
-/// For each long prompt of the second pass, its length and the checkpoint it
-/// resumed from, `None` for one that resumed from none.
-fn replay(compute: Arc<MockCompute>, disk_bytes: u64) -> Vec<(u32, Option<ReuseSource>)> {
-    let mut bench = Bench::new(compute, disk_bytes);
+/// The bench on `compute`, KV-RAM keeping its room standing as `room` says:
+/// the warm-up, then the six agent requests twice. For each long prompt of
+/// the second pass, its length and the checkpoint it resumed from, `None` for
+/// one that resumed from none.
+fn replay(compute: Arc<MockCompute>, disk_bytes: u64, room: RoomStanding) -> Vec<(u32, Option<ReuseSource>)> {
+    let mut bench = Bench::new(compute, disk_bytes, room);
     bench.one(26, 9);
     for n in [81, 77, 76, 73, 73, 73, 122, 122, 122, 63, 63, 63] {
         bench.one(n, 512);
@@ -215,17 +218,35 @@ fn every_one() -> Vec<(u32, Option<ReuseSource>)> {
     ]
 }
 
-/// Before #828's fix (3f3ae4c2, this test's first commit, with KV-RAM
-/// writing to the disk a 32 MiB window an advance and no arena modelled) the
-/// replay resumed 3 of the 5: 21,530 and 101,239 from the disk, 46,920 from
-/// KV-RAM. 30,064 and 24,798 missed, as on the card's runs with drafting off:
-/// each was pushed off the device into a KV-RAM whose room went through a
-/// write to the disk, and was the bet given up while the file committed.
+/// Before #828's fix: KV-RAM writing to the disk a 32 MiB window an advance,
+/// and no room standing. 30,064 and 24,798 miss, as on the card's runs with
+/// drafting off: each was pushed off the device into a KV-RAM whose room went
+/// through a write to the disk, and was the bet given up while the file
+/// committed.
+#[test]
+fn before_the_fix_the_bench_replayed_resumes_three_of_the_five() {
+    let resumed = replay(Arc::new(bench_compute()), DISK_BYTES, RoomStanding::Off);
+    assert_eq!(
+        resumed,
+        vec![
+            (21_530, Some(ReuseSource::Disk)),
+            (101_239, Some(ReuseSource::Disk)),
+            (30_064, None),
+            (24_798, None),
+            (46_920, Some(ReuseSource::KvRam)),
+        ]
+    );
+}
+
 #[test]
 fn the_bench_replayed_resumes_every_long_prompt_it_sends_again() {
     // KV-RAM writes to the disk at 1.2 GB/s (ADR 0045's figure), its windows
     // queued at once, and keeps room standing for the device's next push.
-    let resumed = replay(Arc::new(bench_compute().with_disk_speed(1_200_000_000)), DISK_BYTES);
+    let resumed = replay(
+        Arc::new(bench_compute().with_disk_speed(1_200_000_000)),
+        DISK_BYTES,
+        RoomStanding::default(),
+    );
     assert_eq!(resumed, every_one());
 }
 
@@ -233,5 +254,5 @@ fn the_bench_replayed_resumes_every_long_prompt_it_sends_again() {
 fn the_room_standing_alone_resumes_every_one_in_this_replay() {
     // As above with KV-RAM writing a window an advance: the pushes here are
     // seconds apart, longer than a write at either pace.
-    assert_eq!(replay(Arc::new(bench_compute()), DISK_BYTES), every_one());
+    assert_eq!(replay(Arc::new(bench_compute()), DISK_BYTES, RoomStanding::default()), every_one());
 }

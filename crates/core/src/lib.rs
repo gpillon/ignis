@@ -141,7 +141,7 @@ pub use checkpoint::{
 pub use compute::{LayerKind, ModelConfig};
 pub use decision::{AnswerAlphabet, AnswerToken, LabelTokenizer, Readout};
 pub use concrete::{
-    Clock, ConcreteScheduler, DEFAULT_SERVING_CHUNK_TOKENS, MAX_PREFILL_ATTEMPTS, SchedulerConfig,
+    Clock, ConcreteScheduler, DEFAULT_SERVING_CHUNK_TOKENS, MAX_PREFILL_ATTEMPTS, RoomStanding, SchedulerConfig,
     resolve_serving_chunk_tokens,
 };
 pub use host::{HostEntry, HostError, HostTier, KvRamVictim, RetainedKvRamEntry, Tier};
