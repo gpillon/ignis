@@ -150,6 +150,8 @@ def test_a_family_is_compared_against_another_familys_earlier_record_of_the_same
     record_path = tmp_path / "source" / "visual.json"
     cached = json.loads(record_path.read_text())
     cached["config"]["vision_config"]["model_type"] = "qwen4_moe_vision"
+    # Its ranges are in four files: the record names each.
+    cached["files"] = [{"file": cached.pop("file"), "offset": cached.pop("offset"), "bytes": cached["bytes"]}]
     record_path.write_text(json.dumps(cached))
     model = tower_check.reference_model(str(tmp_path / "source"))
     grids = {"a": (1, 4, 4), "b": (1, 2, 8), "c": (1, 6, 2), "d": (1, 2, 2)}

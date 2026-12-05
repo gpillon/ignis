@@ -209,7 +209,8 @@ def reference_model(source):
     tensors = convert.source_tensors(open(data_path, "rb").read(), record)
     load_state(model, tensors)
     model.float().eval()
-    model.source = {k: record[k] for k in ("repo", "revision", "file", "offset", "bytes", "sha256")}
+    # One range (`file`, `offset`) or one per file (`files`, GitHub #827).
+    model.source = {k: record[k] for k in ("repo", "revision", "file", "offset", "files", "bytes", "sha256") if k in record}
     return model
 
 
