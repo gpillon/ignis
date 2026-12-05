@@ -16,7 +16,12 @@
 //            1025..2560, a call of up to 4096 columns on a kernel sized to them; wider calls and
 //            the residual add keep the one-row form.
 //   MMA route, more tokens: 128 x 128 tiles on BF16 tensor cores (m16n8k16, fp32 accumulate),
-//            the codes widened to BF16 exactly in registers; a three-stage cp.async pipeline.
+//            the codes widened to BF16 exactly in registers; a three-stage cp.async pipeline. Since
+//            GitHub #822 the single calls and the residual add take its tiled form
+//            (fp8_linear_tiled.cu) wherever the device holds that form's image (the sm_120a set):
+//            each output's instructions in the same order, so the same bits, on a tile sized to the
+//            call. This kernel is the portable route: every call on any other card, the SwiGLU form
+//            everywhere, and the reference ignis_fp8_linear_portable runs.
 //
 // The SwiGLU form runs the gate and up weights in the same CTA and writes silu(g) * u in BF16.
 // The row quantizer (GitHub #341) writes that payload from a BF16 weight on the device, for the 27B's
@@ -25,6 +30,7 @@
 
 #include "ignis_fp8_linear.h"
 #include "fp8_gemv_rows.cuh"
+#include "fp8_linear_internal.cuh"
 #include "moe_common.cuh"
 
 #include <cuda_bf16.h>
@@ -38,31 +44,6 @@ namespace ignis_moe {
 namespace {
 
 constexpr int kGemvMaxTokens = IGNIS_FP8_GEMV_MAX_TOKENS;
-
-__host__ __device__ inline size_t scale_offset(uint32_t rows, uint32_t cols) {
-  return (static_cast<size_t>(rows) * cols + 255) / 256 * 256;
-}
-
-__device__ __forceinline__ float2 e4m3x2_to_float2(uint16_t v) {
-  const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(v), __NV_E4M3);
-  return __half22float2(*reinterpret_cast<const __half2 *>(&h));
-}
-
-__device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint16_t v) {
-  const float2 f = e4m3x2_to_float2(v);
-  const __nv_bfloat162 b = __floats2bfloat162_rn(f.x, f.y);  // exact: E4M3 fits BF16
-  return *reinterpret_cast<const uint32_t *>(&b);
-}
-
-struct Fp8Weight {
-  const uint8_t *codes;
-  const __nv_bfloat16 *scales;
-};
-
-__host__ inline Fp8Weight fp8_weight(const void *payload, uint32_t rows, uint32_t cols) {
-  const uint8_t *p = static_cast<const uint8_t *>(payload);
-  return Fp8Weight{p, reinterpret_cast<const __nv_bfloat16 *>(p + scale_offset(rows, cols))};
-}
 
 // ---- GEMV route -----------------------------------------------------------------------------
 
@@ -642,9 +623,11 @@ int32_t require_fp8_prepared(const char *op) {
 }
 
 // `one_row`: the GEMV route's one-row form at every width (ignis_fp8_linear_swiglu_one_row's).
+// `portable`: past the GEMV route, this file's MMA kernel whatever the device holds
+// (ignis_fp8_linear_portable's).
 template <int MODE>
 int32_t launch(const char *op, Fp8Weight w0, Fp8Weight w1, uint32_t rows, uint32_t cols, const void *x,
-               uint32_t tokens, void *y, uint32_t y_f32, cudaStream_t s, bool one_row = false) {
+               uint32_t tokens, void *y, uint32_t y_f32, cudaStream_t s, bool one_row = false, bool portable = false) {
   if (require_fp8_prepared(op) != 0) return -1;
   const __nv_bfloat16 *xb = static_cast<const __nv_bfloat16 *>(x);
   if (tokens <= static_cast<uint32_t>(kGemvMaxTokens) && y_f32 != static_cast<uint32_t>(kGemvAdd) && !one_row) {
@@ -666,6 +649,11 @@ int32_t launch(const char *op, Fp8Weight w0, Fp8Weight w1, uint32_t rows, uint32
     const int warps = 8;
     fp8_gemv_kernel<MODE><<<(rows + warps - 1) / warps, warps * 32, 0, s>>>(xb, static_cast<int>(tokens), static_cast<int>(rows),
                                                                           static_cast<int>(cols), w0, w1, y, static_cast<int>(y_f32));
+  } else if (int device = 0; MODE == 0 && !portable && cudaGetDevice(&device) == cudaSuccess && fp8_tiled_here(device)) {
+    // GitHub #822: the tiled form, the same bits on a tile sized to the call.
+    const Fp8YMode mode = y_f32 == static_cast<uint32_t>(kGemvAdd) ? kYAdd : y_f32 != 0 ? kYF32 : kYBf16;
+    fp8_tiled_launch(fp8_tiled_pick(device, rows, tokens), mode, xb, static_cast<int>(tokens), static_cast<int>(rows),
+                     static_cast<int>(cols), w0.codes, w0.scales, y, s);
   } else {
     const int cols_per_cta = MODE == 0 ? kBN : kBN / 2;
     const dim3 grid((rows + cols_per_cta - 1) / cols_per_cta, (tokens + kBM - 1) / kBM);
@@ -730,6 +718,9 @@ extern "C" int32_t ignis_fp8_linear_prepare(void) {
   }
   if (err != cudaSuccess) return fail(std::string("ignis_fp8_linear_prepare: ") + cudaGetErrorString(err));
   if (device < 0 || device >= kMaxDevices) return fail("ignis_fp8_linear_prepare: device id out of range");
+  // GitHub #822: the tiled route, where the device holds its image.
+  bool tiled = false;
+  if (fp8_tiled_prepare(device, tiled) != 0) return -1;
   g_prepared[device].store(true);
   return 0;
 }
@@ -836,3 +827,64 @@ extern "C" int32_t ignis_fp8_linear_swiglu_one_row(const void *gate, const void 
   return launch<1>(op, fp8_weight(gate, rows, cols), fp8_weight(up, rows, cols), rows, cols, x, tokens, h, 0,
                    static_cast<cudaStream_t>(stream), true);
 }
+
+// ---- GitHub #822: the tensor-core route's two forms, for the tests and the bench ----------------
+
+static_assert(IGNIS_FP8_Y_BF16 == kYBf16 && IGNIS_FP8_Y_F32 == kYF32 && IGNIS_FP8_Y_ADD == kYAdd,
+              "the header's output forms are the tiled route's");
+static_assert(IGNIS_FP8_TILES == kTileCount, "the header counts the tiled route's tiles");
+
+namespace {
+
+// The single linear's and the residual add's checks, then `run` on the weight.
+template <class Run>
+int32_t checked(const char *op, const void *weight, uint32_t rows, uint32_t cols, const void *x, uint32_t tokens, void *y,
+                uint32_t y_mode, Run run) {
+  if (weight == nullptr || x == nullptr || y == nullptr) return fail(std::string(op) + ": NULL pointer");
+  if (y_mode > IGNIS_FP8_Y_ADD) return fail(std::string(op) + ": y_mode is 0 (BF16), 1 (fp32) or 2 (the residual add)");
+  if (validate(op, rows, cols, tokens, y) != 0) return -1;
+  if ((reinterpret_cast<uintptr_t>(weight) | reinterpret_cast<uintptr_t>(x)) & 15) {
+    return fail(std::string(op) + ": weight and x must be 16-byte aligned");
+  }
+  return run(fp8_weight(weight, rows, cols));
+}
+
+}  // namespace
+
+extern "C" int32_t ignis_fp8_linear_portable(const void *weight, uint32_t rows, uint32_t cols, const void *x,
+                                             uint32_t tokens, void *y, uint32_t y_mode, void *stream) {
+  const char *op = "ignis_fp8_linear_portable";
+  return checked(op, weight, rows, cols, x, tokens, y, y_mode, [&](Fp8Weight w) {
+    if (tokens <= static_cast<uint32_t>(kGemvMaxTokens)) {
+      return fail(std::string(op) + ": the tensor-core route's widths, past " + std::to_string(kGemvMaxTokens) + " tokens");
+    }
+    const uint32_t y_f32 = y_mode == IGNIS_FP8_Y_ADD ? static_cast<uint32_t>(kGemvAdd) : y_mode;
+    return launch<0>(op, w, w, rows, cols, x, tokens, y, y_f32, static_cast<cudaStream_t>(stream), false, true);
+  });
+}
+
+extern "C" int32_t ignis_fp8_linear_tiled(const void *weight, uint32_t rows, uint32_t cols, const void *x, uint32_t tokens,
+                                          void *y, uint32_t y_mode, uint32_t tile, void *stream) {
+  const char *op = "ignis_fp8_linear_tiled";
+  return checked(op, weight, rows, cols, x, tokens, y, y_mode, [&](Fp8Weight w) {
+    if (tile >= IGNIS_FP8_TILES) {
+      return fail(std::string(op) + ": tile " + std::to_string(tile) + " of 0.." + std::to_string(IGNIS_FP8_TILES - 1));
+    }
+    if (require_fp8_prepared(op) != 0) return -1;
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess || !fp8_tiled_here(device)) {
+      return fail(std::string(op) + ": this device holds no image of the tiled route (the sm_120a set)");
+    }
+    fp8_tiled_launch(static_cast<Fp8Tile>(tile), static_cast<Fp8YMode>(y_mode), static_cast<const __nv_bfloat16 *>(x),
+                     static_cast<int>(tokens), static_cast<int>(rows), static_cast<int>(cols), w.codes, w.scales, y,
+                     static_cast<cudaStream_t>(stream));
+    return check_launch(op);
+  });
+}
+
+extern "C" int32_t ignis_fp8_linear_tiled_here(void) {
+  int device = 0;
+  return cudaGetDevice(&device) == cudaSuccess && fp8_tiled_here(device) ? 1 : 0;
+}
+
+extern "C" uint64_t ignis_fp8_linear_tiled_launches(void) { return fp8_tiled_launches(); }
