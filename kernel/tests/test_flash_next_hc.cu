@@ -27,15 +27,18 @@
 // the first mix keeps three launches. And the previous sublayer's inject (and
 // combine) folded into the next mix (fn_hc_mix_after) against the combine, the
 // inject and the mix one after another: x, the injection weights, the residual,
-// the combined y and the zeroed accumulator, bit for bit (after_case).
+// the combined y and the zeroed accumulator, bit for bit (after_case); past
+// one row (GitHub #823) the inject inside the overlap route's mix up to its
+// geometry's kInjectFoldRows, and a combine and its inject in one launch.
 // The overlap route (FP8 projections, every independent load at its launches'
-// entry, at one row the up launch a programmatic dependent of the down launch;
-// GitHub #819: no switch of its own, at both models' geometries) against the
-// decode route it replaced (fn_hc_mix_without_overlap) at 1..8 rows, every
-// kind of call, bit for bit, eager and from its captured graph, and at one row
-// with its up launch a plain launch, as a card below compute capability 9.0
-// runs it (overlap_case); its old switch IGNIS_FN_HC_OVERLAP_FUSED=0, set at
-// the start, turns it off nowhere.
+// entry, up to two or three rows by the geometry the up launch a programmatic
+// dependent of the down launch; GitHub #819, #823: no switch of its own, at
+// both models' geometries) against the decode route it replaced
+// (fn_hc_mix_without_overlap) at 1..8 rows, every kind of call, bit for bit,
+// eager and from its captured graph, and at every width with its up launch a
+// plain launch, as a card below compute capability 9.0 runs it (overlap_case);
+// its old switch IGNIS_FN_HC_OVERLAP_FUSED=0, set at the start, turns it off
+// nowhere.
 //
 // GPU test (ADR 0006): no SKIP_RETURN_CODE, a missing device fails.
 
@@ -161,6 +164,9 @@ using moe_test::kGeometry;
 constexpr int kHidden = static_cast<int>(kGeometry.hidden);
 constexpr int kWidth = kStreams * kHidden;
 constexpr int kRank = kHidden / 8;  // both models' mix rank
+// The rows up to which the overlap route folds a pending inject with no combine into its down launch
+// past one row (hc.cu's kInjectFoldRows, GitHub #823): Qwen4-35B-A3B's 4, Flash-Next's 3.
+constexpr int kInjectFoldRows = kHidden == 2048 ? 4 : 3;
 constexpr double kEps = 1e-6;
 
 // The reference's weights: hc_norm and block_inject BF16, mix_down / mix_up as
@@ -459,7 +465,9 @@ int captured_kernels(Launch launch) {
 // inject and the mix launched one after another: the mix's x and injection weights, the residual
 // it leaves, the combined y it stores and the accumulator it zeroes, bit for bit, each run over a
 // poisoned arena and poisoned outputs; 2 launches folded at one row, 3 (4 with the combine)
-// unfolded; past one row (the fold's ceiling) the switch changes nothing.
+// unfolded; past one row, folded (GitHub #823), the inject inside the mix where the overlap route
+// takes it (FP8 projections) up to kInjectFoldRows, and the combine and the inject in one launch
+// before the mix, where unfolded they take one and two.
 void after_case(const ignis::flash_next::HcWeights &dw, const char *format, int rows, bool combine,
                 ninfer::DeviceArena &scratch) {
   namespace fn = ignis::flash_next;
@@ -569,9 +577,10 @@ void after_case(const ignis::flash_next::HcWeights &dw, const char *format, int 
           label + ": " + std::to_string(unfolded) + " launches unfolded, 2 folded (got " + std::to_string(nodes[0]) +
               ", " + std::to_string(nodes[1]) + ")");
   } else {
-    check(nodes[0] == unfolded && nodes[1] == unfolded,
-          label + ": past one row the switch changes no launch (got " + std::to_string(nodes[0]) + ", " +
-              std::to_string(nodes[1]) + ")");
+    const int folded = unfolded - (combine || (overlap_takes(dw, rows) && rows <= kInjectFoldRows) ? 1 : 0);
+    check(nodes[0] == unfolded && nodes[1] == folded,
+          label + ": past one row " + std::to_string(unfolded) + " launches unfolded, " + std::to_string(folded) +
+              " folded (got " + std::to_string(nodes[0]) + ", " + std::to_string(nodes[1]) + ")");
   }
   cudaFree(d_hidden);
   cudaFree(d_y);
@@ -724,9 +733,10 @@ void overlap_case(const ignis::flash_next::HcWeights &dw, int rows, int kind, ni
   };
   const Out replayed = replay();
   // GitHub #819: the route a card below compute capability 9.0 runs, its up launch a plain launch
-  // (fn_hc_set_overlap_dependent), forced here at one row, where it is otherwise a programmatic
-  // dependent: eagerly and from its captured graph, the same bits.
-  if (rows <= 1) {
+  // (fn_hc_set_overlap_dependent), forced here at every width (GitHub #823: up to two or three rows
+  // by the geometry, it is otherwise a programmatic dependent): eagerly and from its captured graph,
+  // the same bits.
+  {
     fn::fn_hc_set_overlap_dependent(false);
     reset();
     check(call(nullptr) == 0, label + ": the plain up launch runs: " + fn::fn_last_error());
@@ -753,11 +763,13 @@ void overlap_case(const ignis::flash_next::HcWeights &dw, int rows, int kind, ni
             replayed.acc == out[1].acc &&
             std::memcmp(replayed.inj.data(), out[1].inj.data(), out[1].inj.size() * 4) == 0,
         label + ": a replay of its graph gives its eager bits");
-  // The mix in two launches on the route; without it, three past three rows; a flush's combine
-  // and inject before it past one row (the fold's ceiling).
-  const int flush = after && rows > 1 ? (combine ? 2 : 1) : 0;
-  const int expected_on = flush + 2;
-  const int expected_off = flush + (rows <= 3 ? 2 : 3);
+  // The mix in two launches on the route, an inject inside it up to kInjectFoldRows (GitHub #823);
+  // without it, three past three rows. Past one row a combine and the inject before the mix: in one
+  // launch on the route (GitHub #823), in two without it, where the inject alone takes one.
+  const int flush_on = rows > 1 && (combine || (after && rows > kInjectFoldRows)) ? 1 : 0;
+  const int flush_off = after && rows > 1 ? (combine ? 2 : 1) : 0;
+  const int expected_on = flush_on + 2;
+  const int expected_off = flush_off + (rows <= 3 ? 2 : 3);
   check(nodes[1] == expected_on && nodes[0] == expected_off,
         label + ": " + std::to_string(expected_on) + " launches on the route, " + std::to_string(expected_off) +
             " without it (got " + std::to_string(nodes[1]) + ", " + std::to_string(nodes[0]) + ")");

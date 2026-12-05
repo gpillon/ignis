@@ -14,7 +14,8 @@
 //   fusion study, where every down CTA runs the norm of its own stream itself
 //   (hc_norm_down); at a model's geometry with FP8 projections, two at every
 //   decode width on the overlap route below (GitHub #819), which issues every
-//   load its launches do not produce first;
+//   load its launches do not produce first, the up launch a programmatic
+//   dependent of the down launch up to the geometry's kDependentRows;
 // - the prefill route: mix_down and mix_up through fn_linear (tensor cores),
 //   the activation and the reduce on their own.
 // Both routes round to BF16 at the module's points (hc.h); they differ only in
@@ -25,7 +26,10 @@
 // fused decode route too (fn_hc_mix_after, GitHub #306 step 2): every down CTA
 // rebuilds its stream as the inject would have left it -- recomputing the
 // combine's gate and row where there is one -- and hc_up_reduce, which runs
-// after every down CTA has read the residual, stores it.
+// after every down CTA has read the residual, stores it. That at one row; past
+// it (GitHub #823) an inject with no combine rides the overlap route's down
+// launch up to its geometry's kInjectFoldRows, and a combine and its inject take
+// one launch of their own (hc_combine_inject) where they took two.
 
 #include "hc.h"
 
@@ -640,9 +644,10 @@ __global__ void hc_up_reduce(const void *__restrict__ w, const __nv_bfloat16 *__
 // on its own results: the down CTAs' weights (a lane's 16-byte vectors of a row), the writer's
 // block-inject weights, every row's norm inputs (with a pending combine, its gate's operands too);
 // the rows' reductions then share one barrier pair, and the norm rides the down launch at every
-// decode width. At one row the up launch is a programmatic dependent of the down launch
-// (pdl_launch.cuh): it is resident while the down launch runs, fetches its weights then, and
-// waits for the down launch's results only when it reads them. Every value is computed by the
+// decode width. Up to the geometry's kDependentRows (one row before GitHub #823) the up launch is a
+// programmatic dependent of the down launch (pdl_launch.cuh): it is resident while the down launch
+// runs, fetches its weights then, and waits for the down launch's results only when it reads them.
+// Every value is computed by the
 // expressions of the kernels above in the same order: the same bits (test_flash_next_hc.cu holds
 // it at 1..8 rows, at both models' geometries). That bench, Flash-Next, a layer's two mixes from
 // DRAM: 1 row 26.3 -> 16.1 us, 2 rows 31.0 -> 22.6, 3 rows 38.2 -> 25.3, 4 rows 45.3 -> 27.7, 8 rows
@@ -651,11 +656,16 @@ __global__ void hc_up_reduce(const void *__restrict__ w, const __nv_bfloat16 *__
 // The geometries the route is written for (flash_next_internal.h's contract: 4 streams; Flash-Next's
 // 2560 wide at rank 320, Qwen4-35B-A3B's 2048 at rank 256, GitHub #819): a thread's elements of a
 // stream, a lane's FP8 vectors of a mix_down row and of a mix_up row, a thread's block-inject
-// vectors. The route's kernels take one as their template argument.
-template <int32_t kHiddenOf, int32_t kRankOf>
+// vectors, and the rows up to which the up launch is the down launch's dependent (overlap_launch).
+// The route's kernels take one as their template argument.
+template <int32_t kHiddenOf, int32_t kRankOf, int32_t kDependentRowsOf, int32_t kInjectFoldRowsOf>
 struct OverlapDims {
   static constexpr int32_t kHidden = kHiddenOf;
   static constexpr int32_t kRank = kRankOf;
+  // The rows up to which the up launch is a programmatic dependent of the down launch (overlap_launch).
+  static constexpr int32_t kDependentRows = kDependentRowsOf;
+  // The rows up to which a pending inject with no combine rides the down launch (folds_inject_in_overlap).
+  static constexpr int32_t kInjectFoldRows = kInjectFoldRowsOf;
   static constexpr int32_t kWidth = kDecodeStreams * kHidden;
   static constexpr int32_t kSpan = kHidden / kThreads;
   static constexpr int32_t kDownVectors = kHidden / 16 / 32;
@@ -665,8 +675,17 @@ struct OverlapDims {
                     kRank % kWarps == 0,
                 "the overlap route's loads cover its geometry exactly");
 };
-using FlashNextOverlap = OverlapDims<2560, 320>;
-using Qwen4Overlap = OverlapDims<2048, 256>;
+// kDependentRows: the up launch as a programmatic dependent pays at one row and loses at three and
+// eight on Flash-Next (#580's round-kernel bench, 2026-11-11, a run of its own and not the one the
+// route's figures above come from, so its plain figures at 3 and 8 rows differ from those by up to
+// 0.6 us: us a layer's two mixes with the dependency against without it, 1 row 15.98 against 17.79,
+// 3 rows 26.68 against 24.93, 8 rows 45.00 against 39.66). GitHub #823 (bench_flash_next_hc, 24
+// weight sets, two passes, us a mix, the dependency at every width against without it): Flash-Next
+// pays at two rows too (8.05 against 8.98) and loses at three (11.06 against 10.10); Qwen4-35B-A3B
+// pays at two and three (6.11 against 7.02, 7.40 against 8.04) and loses at four (9.42 against
+// 9.12) and at six to eight (14.83 against 12.95 at eight). kInjectFoldRows: folds_inject_in_overlap.
+using FlashNextOverlap = OverlapDims<2560, 320, 2, 3>;
+using Qwen4Overlap = OverlapDims<2048, 256, 3, 4>;
 
 // hc_norm_down of `kRows` rows: its grid (rank / 8 down CTAs and a writer per stream), its values.
 // Dynamic shared memory: the rows' normed stream, kRows * hidden BF16.
@@ -1119,6 +1138,47 @@ __global__ void hc_inject_kernel(const __nv_bfloat16 *__restrict__ y, const floa
   hidden[i] = __float2bfloat16(__bfloat162float(hidden[i]) + injection);
 }
 
+// The MoE combine and the inject after it in one launch (GitHub #823), where past one row they took
+// two (ignis_moe_combine, then hc_inject_kernel): ignis_moe_combine's grid, one CTA a (row, 256
+// columns), each its row's gate by combine_gate (combine_kernel's code, so its order) and its columns'
+// y by combine_value, y stored and the accumulator zeroed as combine_kernel does, then every stream's
+// residual + bf16(y * inj_s) as hc_inject_kernel computes it from the stored y. Every load the gate
+// does not decide (the shared expert's value, the accumulator, the four streams, the injection
+// weights) is issued before the gate's reduction: one memory round trip, not three launches' worth.
+template <int kHidden>
+__global__ void __launch_bounds__(kThreads)
+    hc_combine_inject(long long *__restrict__ acc, const float *__restrict__ shared, const __nv_bfloat16 *__restrict__ x,
+                      const __nv_bfloat16 *__restrict__ w_gate, __nv_bfloat16 *__restrict__ y,
+                      const float *__restrict__ inj, __nv_bfloat16 *__restrict__ hidden) {
+  __shared__ float partial[kThreads / 32];
+  __shared__ float gate_slot;
+  const int32_t t = static_cast<int32_t>(blockIdx.x);
+  const int32_t h = static_cast<int32_t>(blockIdx.y) * kThreads + static_cast<int32_t>(threadIdx.x);
+  const std::int64_t row = static_cast<std::int64_t>(t) * kHidden;
+  const float shared_v = __ldg(shared + row + h);
+  const long long routed = acc[row + h];
+  float residual[kDecodeStreams];
+  float injection[kDecodeStreams];
+#pragma unroll
+  for (int32_t s = 0; s < kDecodeStreams; ++s) {
+    residual[s] = __bfloat162float(hidden[(static_cast<std::int64_t>(t) * kDecodeStreams + s) * kHidden + h]);
+    injection[s] = __ldg(inj + t * kDecodeStreams + s);
+  }
+  const float gate = ignis_moe::combine_gate<kHidden>(x + row, w_gate, partial, &gate_slot);
+  const __nv_bfloat16 combined = ignis_moe::combine_value(gate, shared_v, routed);
+  y[row + h] = combined;
+  acc[row + h] = 0;
+  const float yv = __bfloat162float(combined);
+#pragma unroll
+  for (int32_t s = 0; s < kDecodeStreams; ++s) {
+    hidden[(static_cast<std::int64_t>(t) * kDecodeStreams + s) * kHidden + h] =
+        __float2bfloat16(residual[s] + bf(yv * injection[s]));
+  }
+}
+
+static_assert(kFlashNextHidden % kThreads == 0 && kQwen4Hidden % kThreads == 0,
+              "hc_combine_inject's CTA takes 256 columns of a row");
+
 std::size_t aligned(std::size_t bytes) {
   return (bytes + 255) / 256 * 256;
 }
@@ -1161,20 +1221,13 @@ static_assert(kDecodeRows * FlashNextOverlap::kHidden * sizeof(__nv_bfloat16) +
                   48 * 1024,
               "the overlap route's rows outgrow the default dynamic shared memory");
 
-// The rows up to which the overlap route's up launch is a programmatic dependent of its down
-// launch: it pays at one row and loses at three and eight on Flash-Next (#580's round-kernel bench,
-// 2026-11-11, a run of its own and not the one the route's figures above come from, so its plain
-// figures at 3 and 8 rows differ from those by up to 0.6 us: us a layer's two mixes with the
-// dependency against without it, 1 row 15.98 against 17.79, 3 rows 26.68 against 24.93, 8 rows
-// 45.00 against 39.66).
-constexpr int32_t kOverlapDependentRows = 1;
-
-// Whether that up launch is a programmatic dependent where the device has them; off, a plain launch
-// at every width, as on a card below compute capability 9.0 (fn_hc_set_overlap_dependent).
+// Whether the overlap route's up launch is a programmatic dependent where the device has them, up to
+// the geometry's kDependentRows; off, a plain launch at every width, as on a card below compute
+// capability 9.0 (fn_hc_set_overlap_dependent).
 std::atomic<bool> g_overlap_dependent{true};
 
-// The overlap route's two launches for `kRows` rows at the geometry D; `kind` other than kNothing
-// only at one row (folds()).
+// The overlap route's two launches for `kRows` rows at the geometry D; `kind` kInject at any of its
+// widths (folds_inject_in_overlap(), GitHub #823), kCombine only at one row (folds()).
 template <class D, int32_t kRows>
 bool overlap_launch(const HcWeights &w, const __nv_bfloat16 *in, const __nv_bfloat16 *block_inject,
                     __nv_bfloat16 *normed, float *inject_part, float *down_part, __nv_bfloat16 *out,
@@ -1188,25 +1241,23 @@ bool overlap_launch(const HcWeights &w, const __nv_bfloat16 *in, const __nv_bflo
     hc_overlap_down<D, kRows, kNothing><<<down_grid, kThreads, bytes, stream>>>(in, norm_w, block_inject, down_w,
                                                                                 normed, inject_part, down_part, eps,
                                                                                 pending);
+  } else if (kind == kInject) {
+    hc_overlap_down<D, kRows, kInject><<<down_grid, kThreads, bytes, stream>>>(in, norm_w, block_inject, down_w, normed,
+                                                                               inject_part, down_part, eps, pending);
   } else if constexpr (kRows == 1) {
-    if (kind == kInject) {
-      hc_overlap_down<D, 1, kInject><<<down_grid, kThreads, bytes, stream>>>(in, norm_w, block_inject, down_w, normed,
-                                                                             inject_part, down_part, eps, pending);
-    } else {
-      hc_overlap_down<D, 1, kCombine><<<down_grid, kThreads, bytes, stream>>>(in, norm_w, block_inject, down_w, normed,
-                                                                              inject_part, down_part, eps, pending);
-    }
+    hc_overlap_down<D, 1, kCombine><<<down_grid, kThreads, bytes, stream>>>(in, norm_w, block_inject, down_w, normed,
+                                                                            inject_part, down_part, eps, pending);
   } else {
-    fn_set_error("fn_hc_mix: a folded inject past one row");
+    fn_set_error("fn_hc_mix: a folded combine past one row");
     return false;
   }
   if (!launched("fn_hc_mix: norm and down (overlap)")) {
     return false;
   }
-  // At one row a programmatic dependent of the down launch where the device has them
+  // Up to D::kDependentRows a programmatic dependent of the down launch where the device has them
   // (pdl_launch.cuh); past it a plain launch, with no wait compiled in (kDependent). The
-  // dependency's own figures are kOverlapDependentRows'.
-  constexpr bool kDependent = kRows <= kOverlapDependentRows;
+  // dependency's own figures are at the geometries' OverlapDims.
+  constexpr bool kDependent = kRows <= D::kDependentRows;
   const bool dependent = kDependent && g_overlap_dependent.load(std::memory_order_relaxed);
   const auto *up_w = static_cast<const uint8_t *>(w.mix_up.data);
   const float *parts = block_inject != nullptr ? inject_part : nullptr;
@@ -1280,7 +1331,9 @@ namespace {
 // in turn (and recomputes each row's combine gate), so the fold wins at one row and loses from
 // two (bench_flash_next_hc --fold 1|0, 2026-10-08, us a mix, inject / inject and combine: 1 row
 // 11.48 / 13.19 folded against 11.81 / 14.56 apart; 2 rows 14.33 / 19.36 against 13.71 / 16.51;
-// 3 rows 18.66 / 25.74 against 17.81 / 20.59); past it the inject runs on its own.
+// 3 rows 18.66 / 25.74 against 17.81 / 20.59); past it the inject runs on its own, but on the overlap
+// route, whose down launch takes it up to its geometry's kInjectFoldRows, and a combine runs in one
+// launch with its inject (GitHub #823: combines_in_one, folds_inject_in_overlap).
 constexpr int32_t kMaxFoldRows = 1;
 
 bool folds(const Geometry &g, const HcWeights &w, int32_t rows) {
@@ -1324,10 +1377,65 @@ int32_t fn_hc_flush(const Geometry &g, const PendingInject &pending, void *hidde
 
 namespace {
 
+// Past the fold's row (kMaxFoldRows) and up to the decode route's rows, a pending combine and its
+// inject in one launch (hc_combine_inject, GitHub #823) where fn_hc_flush takes two: at the MoE's
+// hidden widths, while fusion.h's Inject is on. Not by the tests' reference (`overlap` false).
+bool combines_in_one(const Geometry &g, const PendingInject &pending, int32_t rows, bool overlap) {
+  return overlap && pending.pending() && pending.acc != nullptr && rows > kMaxFoldRows && rows <= kDecodeRows &&
+         g.streams == kDecodeStreams && (g.hidden == kFlashNextHidden || g.hidden == kQwen4Hidden) &&
+         fused(Fusion::Inject);
+}
+
+int32_t combine_inject(const Geometry &g, const PendingInject &pending, void *hidden, int32_t rows,
+                       cudaStream_t stream) {
+  if (pending.y == nullptr || pending.shared == nullptr || pending.x == nullptr || pending.w_gate == nullptr ||
+      pending.y == hidden) {
+    fn_set_error("fn_hc_mix_after: a pending combine needs y, the shared expert's output, x and the gate weight, "
+                 "y apart from the residual");
+    return -1;
+  }
+  const dim3 grid(static_cast<uint32_t>(rows), static_cast<uint32_t>(g.hidden / kThreads));
+  auto *acc = reinterpret_cast<long long *>(pending.acc);
+  const auto *cx = static_cast<const __nv_bfloat16 *>(pending.x);
+  const auto *w_gate = static_cast<const __nv_bfloat16 *>(pending.w_gate);
+  auto *y = static_cast<__nv_bfloat16 *>(pending.y);
+  auto *residual = static_cast<__nv_bfloat16 *>(hidden);
+  if (g.hidden == kQwen4Hidden) {
+    hc_combine_inject<kQwen4Hidden><<<grid, kThreads, 0, stream>>>(acc, pending.shared, cx, w_gate, y, pending.inj,
+                                                                   residual);
+  } else {
+    hc_combine_inject<kFlashNextHidden><<<grid, kThreads, 0, stream>>>(acc, pending.shared, cx, w_gate, y,
+                                                                       pending.inj, residual);
+  }
+  return launched("fn_hc_mix_after: the combine and the inject") ? 0 : -1;
+}
+
+// Past the fold's row and up to the geometry's kInjectFoldRows, a pending inject with no combine rides
+// the overlap route's down launch (GitHub #823): its rows' loads issued with the rest at the launch's
+// entry, every value hc_inject_kernel's. Past those rows it loses to the launch it saves
+// (bench_flash_next_hc, 24 weight sets, three passes, us a mix after an inject, folded against
+// today's: Qwen4-35B-A3B 2 rows 7.32 against 8.09, 3 rows 8.43 against 9.12, 4 rows 9.69 against
+// 10.22, 5 rows 11.34 against 11.15, 8 rows 15.00 against 14.03; Flash-Next 2 rows 9.54 against
+// 10.08, 3 rows 11.12 against 11.24, 4 rows 12.71 against 12.54, 8 rows 20.59 against 18.47). Not
+// by the tests' reference (`overlap` false).
+bool folds_inject_in_overlap(const Geometry &g, const HcWeights &w, const PendingInject &pending, int32_t rows,
+                             bool overlap) {
+  const int32_t fold_rows =
+      g.hidden == FlashNextOverlap::kHidden ? FlashNextOverlap::kInjectFoldRows : Qwen4Overlap::kInjectFoldRows;
+  return overlap && pending.pending() && pending.acc == nullptr && rows > kMaxFoldRows && rows <= fold_rows &&
+         overlap_route(g, w, rows) && fused(Fusion::Inject);
+}
+
 // fn_hc_mix_after; `overlap` as mix() takes it.
 int32_t mix_after(const Geometry &g, const HcWeights &w, const PendingInject &pending, void *hidden, int32_t rows,
                   void *x, float *inj, ninfer::DeviceArena &scratch, cudaStream_t stream, bool overlap) {
-  if (!pending.pending() || !folds(g, w, rows)) {
+  if (combines_in_one(g, pending, rows, overlap)) {
+    if (combine_inject(g, pending, hidden, rows, stream) != 0) {
+      return -1;
+    }
+    return mix(g, w, hidden, rows, x, inj, scratch, stream, PendingArgs{}, nullptr, nullptr, overlap);
+  }
+  if (!pending.pending() || !(folds(g, w, rows) || folds_inject_in_overlap(g, w, pending, rows, overlap))) {
     if (fn_hc_flush(g, pending, hidden, rows, stream) != 0) {
       return -1;
     }
@@ -1414,7 +1522,7 @@ int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t r
     float *out_inj = with_inject ? inj + static_cast<std::int64_t>(first) * g.streams : nullptr;
     const bool decode = decode_route(g, w, n);
     const bool fused = decode && n <= kMaxFusedRows && decode_fused();
-    if (pending.inj != nullptr && (!fused || n != rows)) {
+    if (pending.inj != nullptr && (!(fused || (overlap && overlap_route(g, w, n))) || n != rows)) {
       fn_set_error("fn_hc_mix: a folded inject outside the fused decode route");
       return -1;
     }

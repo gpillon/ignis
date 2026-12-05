@@ -34,7 +34,8 @@ void fn_hc_set_decode_fused(bool on);
 // For the tests (GitHub #819): off, the overlap route's (hc.cu: a mix at Flash-Next's or
 // Qwen4-35B-A3B's geometry with FP8 projections, up to the decode route's rows) up launch is a plain
 // launch at every width, the route a card below compute capability 9.0 runs; on (the default), a
-// programmatic dependent of its down launch at one row where the device has them.
+// programmatic dependent of its down launch where the device has them, up to two rows on
+// Flash-Next and three on Qwen4-35B-A3B (GitHub #823).
 void fn_hc_set_overlap_dependent(bool on);
 
 // hidden_s += y * inj_s for every stream, in place, in BF16 (each product and
@@ -57,9 +58,12 @@ struct PendingInject {
 
 // fn_hc_mix of `hidden` after `pending` is applied to it. On the fused decode route at one row
 // (fusion.h's HcNorm and Inject; past it the fold loses to the launches it saves) one down launch rebuilds each stream as the inject (and the
-// combine) would leave it and the up launch stores it, the combine's accumulator zeroed: the same
-// bits as ignis_moe_combine, fn_hc_inject and fn_hc_mix one after another, which is what runs
-// anywhere else. `inj` (this mix's) must not be `pending.inj`, nor `pending.y` the mix's x.
+// combine) would leave it and the up launch stores it, the combine's accumulator zeroed. Past one
+// row, while Inject is on (GitHub #823): an inject with no combine rides the overlap route's down
+// launch the same way up to four rows on Qwen4-35B-A3B and three on Flash-Next, and a combine and its
+// inject run in one launch before the mix, up to the decode route's rows. All of it the same bits
+// as ignis_moe_combine, fn_hc_inject and fn_hc_mix one after another, which is what runs anywhere
+// else. `inj` (this mix's) must not be `pending.inj`, nor `pending.y` the mix's x.
 int32_t fn_hc_mix_after(const Geometry &g, const HcWeights &w, const PendingInject &pending, void *hidden,
                         int32_t rows, void *x, float *inj, ninfer::DeviceArena &scratch, cudaStream_t stream);
 
