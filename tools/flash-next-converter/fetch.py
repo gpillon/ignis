@@ -6,7 +6,6 @@ parallel range requests on the CDN URL the hub redirects to. Nothing touches a d
 the small caches. The study fetched `main`; this fetches the revision the converter is
 pinned to, and the index comes from that revision too.
 """
-import hashlib
 import json
 import os
 import socket
@@ -18,6 +17,7 @@ import httpx
 import torch
 
 from checkpoint import FLASH_NEXT
+from local_files import LocalFiles
 
 REPO, REVISION = FLASH_NEXT.repo, FLASH_NEXT.revision
 PART = 8 << 20
@@ -63,46 +63,6 @@ class Servers:
         with self._lock:
             self._busy[ip] -= 1
             self._speed[ip] = (got / max(seconds, 1e-3), time.monotonic())
-
-
-class LocalFiles:
-    """Files of the revision that somebody downloaded beside the run. One is used only when it is whole: its size and
-    SHA-256 are the ones the hub gives for it; a file still being written is looked at again when it changes."""
-
-    def __init__(self, folder, stated, log=print):
-        self.folder, self.stated, self.log = folder, stated, log     # stated(file) -> (size, sha256)
-        self._lock, self._seen, self._whole, self._expect = threading.Lock(), {}, {}, {}
-
-    def path(self, f):
-        path = os.path.join(self.folder, f)
-        with self._lock:
-            if f in self._whole:
-                return self._whole[f]
-            try:
-                st = os.stat(path)
-            except OSError:
-                return None
-            if self._seen.get(f) == (st.st_size, st.st_mtime_ns):
-                return None
-            if f not in self._expect:
-                try:
-                    self._expect[f] = self.stated(f)
-                except Exception:                           # the download goes on without the file
-                    return None
-            size, sha = self._expect[f]
-            if st.st_size != size:
-                return None
-            self._seen[f] = (st.st_size, st.st_mtime_ns)
-            h = hashlib.sha256()
-            with open(path, "rb") as r:
-                while chunk := r.read(8 << 20):
-                    h.update(chunk)
-            if h.hexdigest() != sha:
-                self.log(f"local file {f}: not the revision's bytes, downloading instead")
-                return None
-            self.log(f"local file {f}: whole, used instead of the download")
-            self._whole[f] = path
-            return path
 
 
 class Source:

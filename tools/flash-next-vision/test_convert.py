@@ -1,5 +1,6 @@
 """The vision companion's builder on a synthetic checkpoint (CPU, no network): the companion it makes, a second
 run's bytes, the reads it makes of the checkpoint, and its refusals."""
+import dataclasses
 import hashlib
 import json
 import os
@@ -192,22 +193,11 @@ def edited(change):
     ("dtype", {"tensors": edited(lambda t: t.update({"model.visual.pos_embed.weight": t["model.visual.pos_embed.weight"].float()}))},
      "model.visual.pos_embed.weight"),
     ("width", {"cfg": __import__("conftest").config(out_hidden_size=4 * VH)}, "out_hidden_size"),
-    ("shards", {"visual_shard": 1}, None),
 ])
 def test_a_checkpoint_that_is_not_flash_nexts_tower_is_refused_by_name_writing_nothing(tmp_path, pack_exe, capsys, case, kwargs, named):
     os.makedirs(tmp_path / "main")
     write_main(str(tmp_path / "main" / MAIN))
-    if case == "shards":
-        # the tower split over two shards: half of it in the second
-        tensors = visual_tensors()
-        make_checkpoint(str(tmp_path / "checkpoint"), tensors=tensors)
-        index_path = tmp_path / "checkpoint" / "model.safetensors.index.json"
-        index = json.load(open(index_path))
-        index["weight_map"]["model.visual.pos_embed.weight"] = SHARDS[1]
-        json.dump(index, open(index_path, "w"))
-        named = SHARDS[1]
-    else:
-        make_checkpoint(str(tmp_path / "checkpoint"), **kwargs)
+    make_checkpoint(str(tmp_path / "checkpoint"), **kwargs)
     err = refuse(tmp_path, pack_exe, capsys)
     assert named in err, err
     assert not (tmp_path / "run" / "work").exists() or not os.listdir(tmp_path / "run" / "work")
@@ -232,10 +222,82 @@ def test_a_work_tree_that_is_not_empty_is_refused(tmp_path, sources, pack_exe, c
     assert os.listdir(tmp_path / "run" / "work") == ["left-over"]
 
 
+def test_a_tower_over_several_shards_is_read_from_each_and_gives_the_same_companion(tmp_path, sources, pack_exe):
+    # GitHub #827: Qwen4-35B-A3B's 333 tensors are in four of its files, one range in each.
+    checkpoint, tensors, _ = sources
+    assert convert.main(argv(tmp_path, "one", pack_exe, "whole"), hub=LocalHub(checkpoint)) == 0
+    make_checkpoint(str(tmp_path / "split"), tensors=tensors, split=True)
+    hub = LocalHub(str(tmp_path / "split"))
+    assert convert.main(argv(tmp_path, "two", pack_exe), hub=hub) == 0
+    one, two = (container.Container(tmp_path / run / COMPANION) for run in ("one", "two"))
+    assert [o["name"] for o in two.objects] == expected_names()
+    assert all(one.read(o["name"]) == two.read(o["name"]) for o in two.objects)
+    source = json.load(open(str(tmp_path / "two" / COMPANION) + ".conversion.json", encoding="utf-8"))["source"]
+    assert [f["file"] for f in source["files"]] == list(SHARDS) and "file" not in source
+    assert sum(f["bytes"] for f in source["files"]) == source["bytes"] == sum(t.numel() * 2 for t in tensors.values())
+    read = {name: [(a, b) for n, a, b in hub.reads if n == name and a is not None][2:] for name in SHARDS}
+    for f in source["files"]:
+        assert min(a for a, _ in read[f["file"]]) == f["offset"]
+        assert max(b for _, b in read[f["file"]]) == f["offset"] + f["bytes"], "the range and no more"
+
+
+def test_the_companion_is_of_the_model_its_main_container_names(tmp_path, pack_exe, capsys):
+    make_checkpoint(str(tmp_path / "checkpoint"))
+    os.makedirs(tmp_path / "main")
+    write_main(str(tmp_path / "main" / MAIN), model_id="qwen4-35b-a3b")
+    args = [a for a in argv(tmp_path, "run", pack_exe)]
+    out = args.index("--out")
+    del args[out:out + 2]
+    assert convert.main(args, hub=LocalHub(str(tmp_path / "checkpoint"))) == 0
+    companion = tmp_path / "main" / "qwen4_35b_a3b_vision-v2.ninfer"
+    assert container.Container(companion).identity == {"model_id": "qwen4-35b-a3b-vision", "weights_id": "vision-w8-bf16-849378c"}
+    source = json.load(open(str(companion) + ".conversion.json", encoding="utf-8"))["source"]
+    assert (source["repo"], source["revision"]) == ("Qwen/Qwen4-35B-A3B", "849378c8db0d4537b7c6731738147378729d8920")
+
+    write_main(str(tmp_path / "main" / MAIN), model_id="qwen3.8-27b")
+    assert convert.main(argv(tmp_path, "other", pack_exe), hub=OfflineHub()) == 2
+    assert "qwen3.8-27b" in capsys.readouterr().err
+
+
+def test_qwen4_35b_a3bs_tower_is_flash_nexts_with_a_merger_2048_wide():
+    ours = {o.name: o for o in convert.tower_objects(convert.GEOMETRIES["qwen4-35b-a3b"])}
+    flash_next = {o.name: o for o in convert.tower_objects(convert.GEOMETRIES["qwen3.8-flash-next"])}
+    assert list(ours) == list(flash_next)
+    assert {n: (o.format, o.shape) for n, o in ours.items() if (o.format, o.shape) != (flash_next[n].format, flash_next[n].shape)} == {
+        "vision/merger/fc2": (inventory.W8, (2048, 4608)), "vision/merger/fc2_bias": (inventory.BF16, (2048,))}
+
+
+def test_a_file_downloaded_beside_the_run_is_read_instead_of_the_hubs(tmp_path, sources):
+    checkpoint, tensors, _ = sources
+    whole = open(os.path.join(checkpoint, SHARDS[0]), "rb").read()
+
+    class Hub(LocalHub):
+        def stated(self, name):
+            return len(whole), hashlib.sha256(whole).hexdigest()
+    os.makedirs(tmp_path / "downloads")
+    open(tmp_path / "downloads" / SHARDS[0], "wb").write(whole)
+    hub = Hub(checkpoint)
+    data, _ = convert.fetch(convert.Downloaded(hub, str(tmp_path / "downloads")), str(tmp_path / "source"),
+                            convert.GEOMETRIES["fixture"])
+    assert len(data) == sum(t.numel() * 2 for t in tensors.values())
+    assert {name for name, _, _ in hub.reads} == {"config.json", "model.safetensors.index.json"}
+    # One of other bytes is not the revision's, so it is fetched.
+    open(tmp_path / "downloads" / SHARDS[0], "wb").write(bytes(len(whole)))
+    assert convert.Downloaded(hub, str(tmp_path / "downloads")).range(SHARDS[0], 0, 8) == whole[:8]
+
+
 def test_the_pinned_revisions_tower_is_pinned_by_its_bytes():
     pin = convert.GEOMETRIES["qwen3.8-flash-next"]
     assert pin.shard == "model-00001-of-00131.safetensors"
     assert (pin.span_bytes, len(pin.span_sha256)) == (897_862_112, 64)
+
+
+def test_a_tower_pinned_to_one_shard_is_refused_in_others(tmp_path):
+    make_checkpoint(str(tmp_path / "split"), split=True)
+    hub = LocalHub(str(tmp_path / "split"))
+    pinned = dataclasses.replace(convert.GEOMETRIES["fixture"], shard=SHARDS[0])
+    with pytest.raises(convert.Refused, match=SHARDS[1]):
+        convert.fetch(hub, str(tmp_path / "source"), pinned)
 
 
 def test_the_cache_holds_the_checkpoint_it_was_read_from_and_refuses_another(tmp_path, sources):

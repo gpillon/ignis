@@ -66,14 +66,20 @@ def config(**vision):
             "vision_config": v}
 
 
-def make_checkpoint(root, tensors=None, cfg=None, visual_shard=0):
-    """A checkpoint in `root`: the visual tensors in shard `visual_shard` between two others; returns them."""
+def make_checkpoint(root, tensors=None, cfg=None, visual_shard=0, split=False):
+    """A checkpoint in `root`: the visual tensors in shard `visual_shard` between two others, or with `split` the
+    first half of them (in name order) in the first shard and the rest in the second; returns them."""
     os.makedirs(root, exist_ok=True)
     tensors = visual_tensors() if tensors is None else tensors
     first = {"model.language_model.embed_tokens.weight": torch.ones((8, OUT), dtype=torch.bfloat16),
              "mtp.fc.weight": torch.full((4, 4), 2.0, dtype=torch.bfloat16)}
     second = {"model.language_model.norm.weight": torch.ones((OUT,), dtype=torch.bfloat16)}
-    (first if visual_shard == 0 else second).update(tensors)
+    if split:
+        half = sorted(tensors)[:len(tensors) // 2]
+        first.update({name: tensors[name] for name in half})
+        second.update({name: t for name, t in tensors.items() if name not in half})
+    else:
+        (first if visual_shard == 0 else second).update(tensors)
     weight_map = {}
     for shard, part in zip(SHARDS, (first, second)):
         save_file(part, os.path.join(root, shard))
@@ -85,9 +91,9 @@ def make_checkpoint(root, tensors=None, cfg=None, visual_shard=0):
     return tensors
 
 
-def write_main(path, weights_id="fixture-main"):
-    """A stand-in main container: one 4096-byte resource under a Flash-Next identity."""
-    directory = json.dumps({"identity": {"model_id": "qwen3.8-flash-next", "weights_id": weights_id},
+def write_main(path, weights_id="fixture-main", model_id="qwen3.8-flash-next"):
+    """A stand-in main container: one 4096-byte resource under the model's identity."""
+    directory = json.dumps({"identity": {"model_id": model_id, "weights_id": weights_id},
                             "objects": [{"name": "frontend/config.json", "kind": "resource",
                                          "encoding": "raw-bytes-v1", "offset": 0, "bytes": 4096}]}).encode()
     start = (16 + len(directory) + 4095) // 4096 * 4096

@@ -1,19 +1,23 @@
-"""Flash-Next's vision companion container (ADR 0087, docs/formats/flash-next-layout.md §14).
+"""The vision companion container of Flash-Next and of Qwen4-35B-A3B (ADR 0087, docs/formats/flash-next-layout.md
+§14).
 
     python tools/flash-next-vision/convert.py build --main <main .ninfer> --work <absent or empty dir>
-                                                   --source <cache dir> [--out <companion>] [--packer <exe>]
-    python tools/flash-next-vision/convert.py fetch --source <cache dir>
+                                                   --source <cache dir> [--weights-dir <dir>] [--out <companion>]
+                                                   [--packer <exe>]
+    python tools/flash-next-vision/convert.py fetch --source <cache dir> [--geometry <model>] [--weights-dir <dir>]
 
-`build` is the one command. It reads the pinned revision's 333 `model.visual.*` tensors, which are one
-contiguous byte range of the checkpoint's first shard: the index and `config.json`, that shard's header by
-HTTP range, then the range itself. No other byte of the checkpoint is read. The range is cached in
-`--source` (`visual.bin`, its record `visual.json`) and held to its pin, the range's SHA-256; a later run
-reads the cache and nothing from the hub. The tower is encoded in Flash-Next's own recipe (GitHub #556, the
-owner's decision on #560's alarm): the 27B served tower's objects under their names, at Flash-Next's widths,
-where the merger writes 2,560 columns, every matrix W8G32_F16S and the norms, biases and position table BF16
-(`flash_next_objects`), through the 27B converter's routes and encoders (`tools/27b-nvfp4-converter`,
-unchanged), into the work tree's one unit `vision/`; `converter.json` records the source range, the pair with
-`--main` (its whole-file SHA-256) and the tool's commit. Then the packer
+`build` is the one command, and the model is the one `--main` names. It reads the pinned revision's 333
+`model.visual.*` tensors, one contiguous byte range of each file that holds any (Flash-Next's first shard; four of
+Qwen4-35B-A3B's 33): the index and `config.json`, each such shard's header by HTTP range, then the ranges
+themselves. No other byte of the checkpoint is read, and a whole file somebody downloaded to `--weights-dir`, held
+to the hub's size and SHA-256, is read instead. The ranges are cached in `--source` (`visual.bin`, their record
+`visual.json`) and held to their pin, the SHA-256 of all of them; a later run reads the cache and nothing from the
+hub. The tower is encoded in Flash-Next's own recipe (GitHub #556, the owner's decision on #560's alarm): the 27B
+served tower's objects under their names, at the model's widths, where the merger writes the text model's hidden
+width (2,560 columns on Flash-Next, 2,048 on Qwen4-35B-A3B), every matrix W8G32_F16S and the norms, biases and
+position table BF16 (`flash_next_objects`), through the 27B converter's routes and encoders
+(`tools/27b-nvfp4-converter`, unchanged), into the work tree's one unit `vision/`; `converter.json` records the
+source ranges, the pair with `--main` (its whole-file SHA-256) and the tool's commit. Then the packer
 (`ignis-artifact-pack --family flash-next-vision`) assembles the companion, pins it to `--main` and merges
 the record into `<companion>.conversion.json`; the build reads the companion back against the bytes it
 encoded and writes `<companion>.sha256`.
@@ -22,7 +26,7 @@ A second run gives the same bytes: the companion, its sidecar and its checksum. 
 depends on the clock or on a local path (`converter.command` names `--main` and `--out` by file name and
 the directories by placeholders), and the sidecar carries measured values only.
 
-`fetch` fills the cache alone: the BF16 tower of shard 1, for anything that compares against it.
+`fetch` fills the cache alone: the BF16 tower, for anything that compares against it.
 
 Exit status: 0 done, 2 refused (nothing written to `--work` or `--out`), 1 the packer failed.
 """
@@ -41,6 +45,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 RECIPE_TOOL = os.path.join(REPO_ROOT, "tools", "27b-nvfp4-converter")
 sys.path.insert(1, RECIPE_TOOL)
+sys.path.append(os.path.join(REPO_ROOT, "tools", "flash-next-converter"))     # last: its modules' names are theirs too
 
 import torch  # noqa: E402
 
@@ -49,12 +54,10 @@ import encode  # noqa: E402
 import inventory  # noqa: E402
 import recipe  # noqa: E402
 import work  # noqa: E402
+from local_files import LocalFiles  # noqa: E402  (the Flash-Next converter's)
 
-REPO = "Qwen/Qwen3.8-Flash-Next"
-REVISION = "de4b8e4d43b917e7706784d8bb445c9af86a3540"
 PREFIX = "model.visual."
 SCHEMA = "flash-next-vision-converter-v1"
-IDENTITY = {"model_id": "qwen3.8-flash-next-vision", "weights_id": "vision-w8-bf16-de4b8e4"}
 PART = 32 << 20
 WORKERS = 8
 DTYPE = {"BF16": torch.bfloat16}
@@ -69,9 +72,31 @@ RECIPE_OF = {FLASH_NEXT_W8: "Flash-Next's own: every matrix W8G32_F16S, the rest
 
 
 @dataclasses.dataclass(frozen=True)
+class Model:
+    """A text model with a vision companion: its checkpoint, at the revision its main container is from, the
+    companion's identity and its name beside the main container (`ignis_artifact::flash_next::vision::Companion`)."""
+    repo: str
+    revision: str
+    identity: dict
+    file_name: str
+
+
+FLASH_NEXT, QWEN4_35B_A3B = "qwen3.8-flash-next", "qwen4-35b-a3b"
+MODELS = {
+    FLASH_NEXT: Model("Qwen/Qwen3.8-Flash-Next", "de4b8e4d43b917e7706784d8bb445c9af86a3540",
+                      {"model_id": "qwen3.8-flash-next-vision", "weights_id": "vision-w8-bf16-de4b8e4"},
+                      "qwen3_8_flash_next_vision-v2.ninfer"),
+    QWEN4_35B_A3B: Model("Qwen/Qwen4-35B-A3B", "849378c8db0d4537b7c6731738147378729d8920",
+                         {"model_id": "qwen4-35b-a3b-vision", "weights_id": "vision-w8-bf16-849378c"},
+                         "qwen4_35b_a3b_vision-v2.ninfer"),
+}
+REPO, REVISION = MODELS[FLASH_NEXT].repo, MODELS[FLASH_NEXT].revision
+
+
+@dataclasses.dataclass(frozen=True)
 class Tower:
-    """A tower's widths (the packer's `--geometry`), its recipe and, for the real one, the pin of its source
-    range."""
+    """A tower's widths (the packer's `--geometry`), its recipe and, for a real one, the pin of its source
+    ranges: the one shard that holds them where there is one, their bytes and their SHA-256."""
     name: str
     hidden: int
     intermediate: int
@@ -97,9 +122,11 @@ class Tower:
 
 
 GEOMETRIES = {
-    "qwen3.8-flash-next": Tower("qwen3.8-flash-next", 1152, 4304, 16, 48 * 48, 2560,
-                                shard="model-00001-of-00131.safetensors", span_bytes=897_862_112,
-                                span_sha256="665127beaa6d168ab9ff4e22c6c3df3ea012bf0097550e6fb52d0a84103d4eb0"),
+    FLASH_NEXT: Tower(FLASH_NEXT, 1152, 4304, 16, 48 * 48, 2560,
+                      shard="model-00001-of-00131.safetensors", span_bytes=897_862_112,
+                      span_sha256="665127beaa6d168ab9ff4e22c6c3df3ea012bf0097550e6fb52d0a84103d4eb0"),
+    QWEN4_35B_A3B: Tower(QWEN4_35B_A3B, 1152, 4304, 16, 48 * 48, 2048, span_bytes=893_142_496,
+                         span_sha256="f4a49a203a1bb0ae01a6ed1a23f151b533f19787a7c7c3f0ba4d7e7e38d9b964"),
     "fixture": Tower("fixture", 32, 64, 4, 4 * 4, 64),
 }
 
@@ -139,6 +166,29 @@ class HttpHub:
 
     def range(self, name, start, end):
         return self._get(name, {"Range": f"bytes={start}-{end - 1}"}, end - start)
+
+    def stated(self, name):
+        """The size and SHA-256 the hub gives for a file of the revision."""
+        h = self.client.head(self.base + name, follow_redirects=False).headers
+        return int(h["x-linked-size"]), h["x-linked-etag"].strip('"')
+
+
+class Downloaded:
+    """`hub`'s files, a whole one that somebody downloaded to `folder` read from there."""
+
+    def __init__(self, hub, folder):
+        self.hub, self.local = hub, LocalFiles(folder, hub.stated, log)
+
+    def file(self, name):
+        return self.hub.file(name)
+
+    def range(self, name, start, end):
+        path = self.local.path(name)
+        if path is None:
+            return self.hub.range(name, start, end)
+        with open(path, "rb") as f:
+            f.seek(start)
+            return f.read(end - start)
 
 
 # ---------------------------------------------------------------------------------------------- the tower
@@ -196,9 +246,10 @@ def check_config(cfg, tower):
 
 
 def locate(index, header_of, tower):
-    """(shard, header base, {tensor: (dtype, shape, start, end)}, span start, span end) of the visual tensors,
-    refusing a set that is not the recipe's (a missing, extra, mis-shaped or non-BF16 tensor), a tower over two
-    shards or a range with another tensor inside it."""
+    """The visual tensors' ranges, `[(shard, start, end)]` in the shards' order, and `{tensor: (dtype, shape, start,
+    end)}`, where a tensor's bytes are in the ranges one after another, refusing a set that is not the recipe's (a
+    missing, extra, mis-shaped or non-BF16 tensor), a tower outside its pinned shard or a range with another tensor
+    inside it."""
     routes = tower_routes(tower)
     want = {name: shape for name, shape, _ in routes.values()}
     found = sorted(n for n in index if n.startswith(PREFIX))
@@ -207,14 +258,26 @@ def locate(index, header_of, tower):
         raise Refused("the checkpoint's visual tensors are not the tower's: "
                       + "; ".join([f"missing {n}" for n in missing] + [f"extra {n}" for n in extra]))
     shards = sorted({index[n] for n in found})
-    if len(shards) != 1:
-        raise Refused(f"the visual tensors are in {len(shards)} shards ({', '.join(shards)}), not one")
-    shard = shards[0]
-    if tower.shard is not None and shard != tower.shard:
-        raise Refused(f"the visual tensors are in {shard}, the pin's are in {tower.shard}")
+    if tower.shard is not None and shards != [tower.shard]:
+        raise Refused(f"the visual tensors are in {', '.join(shards)}, the pin's are in {tower.shard}")
+    spans, tensors = [], {}
+    for shard in shards:
+        lo, hi, inside = span(shard, header_of, [n for n in found if index[n] == shard], want, tower)
+        at = sum(end - start for _, start, end in spans)
+        spans.append((shard, lo, hi))
+        tensors.update({name: (dtype, shape, at + start - lo, at + end - lo)
+                        for name, (dtype, shape, start, end) in inside.items()})
+    total = sum(end - start for _, start, end in spans)
+    if tower.span_bytes is not None and total != tower.span_bytes:
+        raise Refused(f"the visual range of {', '.join(shards)} is {total} bytes, the pin's {tower.span_bytes}")
+    return spans, tensors
+
+
+def span(shard, header_of, names, want, tower):
+    """(start, end, {tensor: (dtype, shape, start, end)}) of one shard's visual tensors, at their bytes in it."""
     base, header = header_of(shard)
     tensors = {}
-    for name in found:
+    for name in names:
         meta = header.get(name)
         if meta is None:
             raise Refused(f"{shard}'s header has no {name}, which the index puts there")
@@ -230,9 +293,7 @@ def locate(index, header_of, tower):
               and base + meta["data_offsets"][1] > lo]
     if inside or sum(t[3] - t[2] for t in tensors.values()) != hi - lo:
         raise Refused(f"the visual tensors are not one contiguous range of {shard}: {', '.join(inside) or 'gaps'}")
-    if tower.span_bytes is not None and hi - lo != tower.span_bytes:
-        raise Refused(f"the visual range of {shard} is {hi - lo} bytes, the pin's {tower.span_bytes}")
-    return shard, tensors, lo, hi
+    return lo, hi, tensors
 
 
 def shard_header(hub, shard):
@@ -245,10 +306,11 @@ def shard_header(hub, shard):
 
 # ---------------------------------------------------------------------------------------------- the source cache
 def fetch(hub, source, tower, repo=REPO, revision=REVISION):
-    """The visual range as bytes and its record, from the cache or (once) from the hub, held to the record
-    and the pin. The cache is `visual.bin` and `visual.json` (the revision, the shard, the range, its
-    SHA-256 and every tensor's place in it). `repo` and `revision` name the checkpoint `hub` reads: Flash-Next's
-    pin by default; `tower_check.py` caches the 27B's tower the same way, as the bar its check sets."""
+    """The visual ranges as bytes, one after another, and their record, from the cache or (once) from the hub, held
+    to the record and the pin. The cache is `visual.bin` and `visual.json` (the revision, the shards and their
+    ranges, the SHA-256 of all of them and every tensor's place among them). `repo` and `revision` name the
+    checkpoint `hub` reads: Flash-Next's pin by default; `tower_check.py` caches the 27B's tower the same way, as
+    the bar its check sets."""
     os.makedirs(source, exist_ok=True)
     data_path, record_path = os.path.join(source, "visual.bin"), os.path.join(source, "visual.json")
     if os.path.isfile(record_path):
@@ -275,14 +337,14 @@ def fetch(hub, source, tower, repo=REPO, revision=REVISION):
         def header_of(shard):
             headers[shard] = shard_header(hub, shard)
             return headers[shard]
-        shard, tensors, lo, hi = locate(index, header_of, tower)
-        parts = [(a, min(a + PART, hi)) for a in range(lo, hi, PART)]
+        spans, tensors = locate(index, header_of, tower)
+        parts = [(shard, a, min(a + PART, hi)) for shard, lo, hi in spans for a in range(lo, hi, PART)]
         with ThreadPoolExecutor(WORKERS) as pool:
-            data = b"".join(pool.map(lambda p: hub.range(shard, *p), parts))
+            data = b"".join(pool.map(lambda p: hub.range(*p), parts))
         digest = hashlib.sha256(data).hexdigest()
-        record = {"repo": repo, "revision": revision, "file": shard, "offset": lo, "bytes": hi - lo, "sha256": digest,
+        record = {"repo": repo, "revision": revision, **place(spans), "bytes": len(data), "sha256": digest,
                   "config": {"vision_config": cfg["vision_config"]},
-                  "tensors": {name: {"dtype": t[0], "shape": list(t[1]), "start": t[2] - lo, "end": t[3] - lo}
+                  "tensors": {name: {"dtype": t[0], "shape": list(t[1]), "start": t[2], "end": t[3]}
                               for name, t in sorted(tensors.items())}}
         with open(data_path + ".tmp", "wb") as f:
             f.write(data)
@@ -290,10 +352,16 @@ def fetch(hub, source, tower, repo=REPO, revision=REVISION):
             os.fsync(f.fileno())
         os.replace(data_path + ".tmp", data_path)
         work.write_json_atomic(record_path, record)
-        log(f"fetched {hi - lo} bytes of {shard} [{lo}, {hi}): sha256 {digest}")
+        log(f"fetched {len(data)} bytes of {', '.join(shard for shard, _, _ in spans)}: sha256 {digest}")
     if tower.span_sha256 is not None and record["sha256"] != tower.span_sha256:
         raise Refused(f"the visual range's sha256 is {record['sha256']}, the pin's {tower.span_sha256}")
     return data, record
+
+
+def place(spans):
+    """Where a tower's bytes are, as its record says it: its one range, or a range per file."""
+    files = [{"file": shard, "offset": lo, "bytes": hi - lo} for shard, lo, hi in spans]
+    return {"file": files[0]["file"], "offset": files[0]["offset"]} if len(files) == 1 else {"files": files}
 
 
 def source_tensors(data, record):
@@ -345,8 +413,6 @@ def default_packer():
 
 
 def check_outputs(args):
-    if not os.path.isfile(args.main):
-        raise Refused(f"--main {args.main} is not a file")
     if os.path.exists(args.work) and (not os.path.isdir(args.work) or os.listdir(args.work)):
         raise Refused(f"--work {args.work} is not empty")
     for path in (args.out, args.out + ".conversion.json", args.out + ".pack-state.json"):
@@ -386,11 +452,11 @@ def write_unit(directory, encoded):
     return by_object
 
 
-def read_back(path, digests):
+def read_back(path, digests, identity):
     """The packed companion against what was encoded: its identity, its objects in order, every payload."""
     c = container.Container(path)
-    if c.identity != IDENTITY:
-        raise RuntimeError(f"{path} has identity {c.identity}, not {IDENTITY}")
+    if c.identity != identity:
+        raise RuntimeError(f"{path} has identity {c.identity}, not {identity}")
     names = [o["name"] for o in c.objects]
     if names != list(digests):
         raise RuntimeError(f"{path}'s objects are not the ones encoded")
@@ -399,14 +465,27 @@ def read_back(path, digests):
             raise RuntimeError(f"{path}: {name}'s payload is not the one encoded")
 
 
+def model_of(main):
+    """The model a main container is of, by its identity."""
+    if not os.path.isfile(main):
+        raise Refused(f"--main {main} is not a file")
+    name = container.Container(main).identity["model_id"]
+    if name not in MODELS:
+        raise Refused(f"--main {os.path.basename(main)} is {name}, which has no vision companion here")
+    return name
+
+
 def run_build(args, hub):
+    name = model_of(args.main)
+    model, args.geometry = MODELS[name], args.geometry or name
+    hub = hub or hub_of(args, name)
     tower = GEOMETRIES[args.geometry]
-    args.out = args.out or os.path.join(os.path.dirname(os.path.abspath(args.main)), "qwen3_8_flash_next_vision-v2.ninfer")
+    args.out = args.out or os.path.join(os.path.dirname(os.path.abspath(args.main)), model.file_name)
     # absolute: Windows does not start a relative path with forward slashes
     args.packer = os.path.abspath(args.packer) if args.packer else default_packer()
     check_outputs(args)
     t0 = time.time()
-    data, record = fetch(hub, args.source, tower)
+    data, record = fetch(hub, args.source, tower, model.repo, model.revision)
     tensors = source_tensors(data, record)
     log(f"source: {len(tensors)} tensors, {record['bytes']} bytes, {time.time() - t0:.0f} s")
     t1 = time.time()
@@ -424,9 +503,9 @@ def run_build(args, hub):
     converter = {
         "schema": SCHEMA,
         "status": "complete",
-        "source": {"repo": REPO, "revision": REVISION, "file": record["file"], "prefix": PREFIX,
-                   "tensors": len(record["tensors"]), "offset": record["offset"], "bytes": record["bytes"],
-                   "sha256": record["sha256"]},
+        "source": {"repo": model.repo, "revision": model.revision, "prefix": PREFIX,
+                   **{key: record[key] for key in ("file", "offset", "files") if key in record},
+                   "tensors": len(record["tensors"]), "bytes": record["bytes"], "sha256": record["sha256"]},
         "pair": {"main": {"file": os.path.basename(args.main), "file_sha256": main_sha256}},
         "tower": {"layers": inventory.VISION_LAYERS, "hidden": tower.hidden, "intermediate": tower.intermediate,
                   "patch": tower.geometry().vision_patch, "positions": tower.positions,
@@ -447,7 +526,7 @@ def run_build(args, hub):
     if done.returncode != 0:
         log(f"the packer exited {done.returncode}")
         return 1
-    read_back(args.out, digests)
+    read_back(args.out, digests, model.identity)
     digest = work.file_digest(args.out)
     with open(args.out + ".sha256", "w", encoding="utf-8", newline="\n") as f:
         f.write(f"{digest}  {os.path.basename(args.out)}\n")
@@ -457,9 +536,19 @@ def run_build(args, hub):
 
 
 def run_fetch(args, hub):
-    _, record = fetch(hub, args.source, GEOMETRIES[args.geometry])
-    log(f"{record['file']} [{record['offset']}, {record['offset'] + record['bytes']}): sha256 {record['sha256']}")
+    name = args.geometry or FLASH_NEXT
+    model = MODELS.get(name, MODELS[FLASH_NEXT])
+    _, record = fetch(hub or hub_of(args, name), args.source, GEOMETRIES[name], model.repo, model.revision)
+    files = record.get("files") or [record]
+    log(f"{', '.join(f['file'] for f in files)}: {record['bytes']} bytes, sha256 {record['sha256']}")
     return 0
+
+
+def hub_of(args, name):
+    """The checkpoint's files on the hub, or those of them that are whole in `--weights-dir`."""
+    model = MODELS.get(name, MODELS[FLASH_NEXT])
+    hub = HttpHub(model.repo, model.revision)
+    return Downloaded(hub, args.weights_dir) if args.weights_dir else hub
 
 
 def parser():
@@ -472,8 +561,11 @@ def parser():
     b.add_argument("--packer", help="ignis-artifact-pack (default: IGNIS_ARTIFACT_PACK, else this checkout's build)")
     f = sub.add_parser("fetch", help="the visual range into the cache, alone")
     for s in (b, f):
-        s.add_argument("--source", required=True, help="the cache of the visual range (visual.bin, visual.json)")
-        s.add_argument("--geometry", choices=sorted(GEOMETRIES), default="qwen3.8-flash-next")
+        s.add_argument("--source", required=True, help="the cache of the visual ranges (visual.bin, visual.json)")
+        s.add_argument("--weights-dir", help="a folder of the checkpoint's files somebody downloaded: a whole one is "
+                                             "read instead of the hub's")
+        s.add_argument("--geometry", choices=sorted(GEOMETRIES),
+                       help="the tower's widths (build: --main's own model; fetch: qwen3.8-flash-next)")
     b.set_defaults(fn=run_build)
     f.set_defaults(fn=run_fetch)
     return ap
@@ -482,7 +574,7 @@ def parser():
 def main(argv=None, hub=None):
     args = parser().parse_args(argv)
     try:
-        return args.fn(args, hub or HttpHub())
+        return args.fn(args, hub)
     except Refused as e:
         print(f"refused: {e}", file=sys.stderr, flush=True)
         return 2

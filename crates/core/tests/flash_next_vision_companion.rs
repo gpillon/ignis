@@ -14,7 +14,7 @@ use ignis_artifact::flash_next::FlashNextGeometry;
 use ignis_artifact::packer::ARTIFACT_FILE_NAME;
 use ignis_artifact::{Reader, VisionResidency};
 use ignis_core::compute::{ModelConfig, ModelFamily};
-use ignis_core::flash_next_vision::{companion_path, Companion};
+use ignis_core::flash_next_vision::{companion_in, Companion};
 
 const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 
@@ -22,7 +22,7 @@ const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 /// companion; `None`, with the reason printed, otherwise.
 fn model_dir() -> Option<PathBuf> {
     let dir = std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from);
-    for path in [dir.join(ARTIFACT_FILE_NAME), companion_path(&dir)] {
+    for path in [dir.join(ARTIFACT_FILE_NAME), companion_in(&dir)] {
         if !path.exists() {
             eprintln!("skip: {} does not exist", path.display());
             return None;

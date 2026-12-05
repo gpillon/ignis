@@ -41,7 +41,7 @@
 //! pins the main container it belongs to (`pair.main`, read from the main
 //! container itself, so its hash is the one the binder computes).
 //!
-//! And Flash-Next's vision companion ([`Family::FlashNextVision`],
+//! And the vision companion of a model Flash-Next's program runs ([`Family::FlashNextVision`],
 //! flash-next-layout.md §14, ADR 0087): one unit, `vision/`, planned from
 //! [`crate::flash_next::vision::entries`] as the 27B NVFP4 family's units are
 //! from theirs, and the MTP companion's pin of its main container.
@@ -77,7 +77,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::flash_next::{
-    expert_name, mtp, mtp_expert_name, FlashNextGeometry, Projection, TrellisK, MTP_MODEL_ID, MTP_PREFIX,
+    expert_name, mtp, mtp_expert_name, vision, FlashNextGeometry, Projection, TrellisK, MTP_MODEL_ID, MTP_PREFIX,
 };
 use crate::writer::{entry_json_bytes, ContainerWriter, WriterState};
 use crate::{
@@ -123,6 +123,9 @@ pub const MTP_HEADER_BYTES: u64 = 1 << 20;
 /// The vision companion container's file name, beside the main one
 /// (flash-next-layout.md §14.1).
 pub const VISION_ARTIFACT_FILE_NAME: &str = "qwen3_8_flash_next_vision-v2.ninfer";
+
+/// Qwen4-35B-A3B's, beside its own main container (GitHub #827).
+pub const QWEN4_35B_A3B_VISION_ARTIFACT_FILE_NAME: &str = "qwen4_35b_a3b_vision-v2.ninfer";
 
 /// The vision companion's header reservation: its directory is ~0.1 MB.
 pub const VISION_HEADER_BYTES: u64 = 1 << 20;
@@ -203,10 +206,10 @@ pub enum Family {
     /// The MTP head's companion `own` (flash-next-layout.md §13): the one unit
     /// `mtp/`, pinned to the main container `pair_main`.
     Mtp { own: mtp::Companion, pair_main: PathBuf },
-    /// Flash-Next's vision companion (flash-next-layout.md §14): the one unit
-    /// `vision/`, holding the inventory at `tower`, pinned to the main
+    /// A model's vision companion `own` (flash-next-layout.md §14): the one
+    /// unit `vision/`, holding the inventory at `tower`, pinned to the main
     /// container `pair_main`.
-    FlashNextVision { pair_main: PathBuf, tower: crate::nvfp4_27b::VisionTower },
+    FlashNextVision { own: vision::Companion, pair_main: PathBuf, tower: crate::nvfp4_27b::VisionTower },
     /// The image model (spec image-model/01): `frontend/` and the four
     /// tensor units of [`crate::qwen_image::WORK_UNITS`].
     QwenImage21,
@@ -279,10 +282,10 @@ impl PackOptions {
         }
     }
 
-    /// The defaults for Flash-Next's vision companion: `work_dir` →
-    /// `artifact`, the inventory at `tower`, pinned to the main container
-    /// `pair_main`.
+    /// The defaults for the vision companion `own`: `work_dir` → `artifact`,
+    /// the inventory at `tower`, pinned to the main container `pair_main`.
     pub fn flash_next_vision(
+        own: vision::Companion,
         work_dir: PathBuf,
         artifact: PathBuf,
         pair_main: PathBuf,
@@ -292,12 +295,12 @@ impl PackOptions {
             work_dir,
             artifact,
             geometry: None,
-            identity: crate::flash_next::vision::identity(),
+            identity: own.identity.clone(),
             header_bytes: VISION_HEADER_BYTES,
             keep_work: false,
             delete_batch_bytes: DEFAULT_DELETE_BATCH_BYTES,
             accept_status: vec!["complete".into()],
-            family: Family::FlashNextVision { pair_main, tower },
+            family: Family::FlashNextVision { own, pair_main, tower },
         }
     }
 
@@ -817,7 +820,7 @@ fn plan_unit(
         return Ok(Some(plan));
     }
     if let Family::FlashNextVision { tower, .. } = family {
-        let expected = crate::flash_next::vision::entries(tower).into_iter().filter(|e| e.unit() == unit).collect();
+        let expected = vision::entries(tower).into_iter().filter(|e| e.unit() == unit).collect();
         plan_inventory(&mut plan, &done, unit, expected, "the Flash-Next vision inventory")?;
         return Ok(Some(plan));
     }
@@ -2152,7 +2155,7 @@ mod tests {
         assert!(!tree.vision_work_dir().join("vision").exists(), "the unit is deleted once appended");
 
         let companion = Reader::open(&tree.vision_artifact_path()).unwrap();
-        assert_eq!(companion.identity(), &crate::flash_next::vision::identity());
+        assert_eq!(companion.identity(), &vision::Companion::of(crate::flash_next::MODEL_ID).unwrap().identity);
         assert_eq!(companion.identity().model_id, "qwen3.8-flash-next-vision");
         let entries = crate::flash_next::vision::entries(&crate::flash_next::vision::fixture_geometry());
         assert_eq!(object_count, entries.len());

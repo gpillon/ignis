@@ -124,7 +124,7 @@ fn vision_crosses_a_switch_between_the_27b_and_flash_next_and_a_missing_companio
     let artifact_27b = std::env::var("IGNIS_ARTIFACT_27B").unwrap_or_else(|_| ARTIFACT_27B.to_owned());
     let dir = std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(FLASH_NEXT_DIR), PathBuf::from);
     let flash_next = dir.join(ARTIFACT_FILE_NAME);
-    let companion = ignis_core::flash_next_vision::companion_path(&dir);
+    let companion = ignis_core::flash_next_vision::companion_in(&dir);
     for path in [&flash_next, &companion] {
         if !path.exists() && gpu_profile::skip_or_fail(&format!("absent: {}", path.display())) {
             return;

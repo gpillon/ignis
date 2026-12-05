@@ -132,9 +132,10 @@ fn a_part_binds_when_it_is_asked_for_and_is_refused_by_name_when_the_model_has_n
 
     // The fixture's encoder writes rows of its own width.
     let hidden = vision::fixture_geometry().out_hidden;
+    let own = vision::Companion::of(&main.identity().model_id).unwrap();
     let tower = |path: &Path, reader: &Reader| {
         let companion = Companion::open(path, reader, hidden).unwrap();
-        let plan = vision::bind(companion.reader(), &vision::fixture_geometry(), VisionResidency::Device).unwrap().plan;
+        let plan = vision::bind(companion.reader(), &own, &vision::fixture_geometry(), VisionResidency::Device).unwrap().plan;
         let bytes: Vec<Vec<u8>> = companion.reader().objects().iter().map(|o| companion.reader().payload_at(o).unwrap().data.to_vec()).collect();
         (companion.width(), plan.device_capacity_bytes, bytes)
     };

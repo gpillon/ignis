@@ -189,6 +189,7 @@ impl WorkTree {
     /// paired with `main`.
     pub fn vision_pack_options(&self, main: PathBuf) -> PackOptions {
         let mut options = PackOptions::flash_next_vision(
+            super::vision::Companion::of(MODEL_ID).expect("Flash-Next has a tower"),
             self.vision_work_dir(),
             self.vision_artifact_path(),
             main,
@@ -370,7 +371,7 @@ impl FixtureArtifact {
     /// put where a load looks for it: beside the main container under the
     /// companion's file name, its sidecar beside it. Returns its path.
     pub fn with_vision_companion(&self) -> Result<PathBuf> {
-        self.with_vision_companion_of(super::vision::identity())
+        self.with_vision_companion_of(super::vision::Companion::of(MODEL_ID)?.identity)
     }
 
     /// [`Self::with_vision_companion`] under `identity`: a companion of

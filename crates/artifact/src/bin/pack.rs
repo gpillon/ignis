@@ -47,14 +47,15 @@
 //! Flash-Next's at its own dimensions and under its own identity; `--out`
 //! defaults to `<work>/../qwen4_35b_a3b_trellis_3p0-v2.ninfer`.
 //!
-//! `--family flash-next-vision` packs Flash-Next's vision companion
-//! (flash-next-layout.md §14, ADR 0087) from `tools/flash-next-vision`'s work
+//! `--family flash-next-vision` packs a vision companion (flash-next-layout.md
+//! §14, ADR 0087) from `tools/flash-next-vision`'s work
 //! tree (its one unit `vision/`, holding exactly the objects of
 //! `ignis_artifact::flash_next::vision::entries`), pinned to the main
-//! container `--pair-main`; `--out` then defaults to
-//! `<work>/../qwen3_8_flash_next_vision-v2.ninfer`, the identity and the
-//! 1 MiB header are the companion's. `--geometry fixture` packs the tool's
-//! synthetic tower; `--layers` and `--experts` are refused.
+//! container `--pair-main`, whose model it is: `--out` then defaults to
+//! `<work>/../qwen3_8_flash_next_vision-v2.ninfer`, for Qwen4-35B-A3B to
+//! `<work>/../qwen4_35b_a3b_vision-v2.ninfer`, and the identity, the tower's
+//! widths and the 1 MiB header are the companion's. `--geometry fixture` packs
+//! the tool's synthetic tower; `--layers` and `--experts` are refused.
 //!
 //! `--family qwen-image` packs the image model's container (spec
 //! image-model/01) from `tools/image-converter`'s work tree: `frontend/` and
@@ -84,7 +85,7 @@ use ignis_artifact::flash_next::{mtp, FlashNextGeometry};
 use ignis_artifact::nvfp4_27b;
 use ignis_artifact::packer::{
     pack, Family, PackOptions, PackOutcome, ARTIFACT_FILE_NAME, QWEN4_35B_A3B_ARTIFACT_FILE_NAME,
-    QWEN_IMAGE_ARTIFACT_FILE_NAME, TRELLIS_27B_ARTIFACT_FILE_NAME, VISION_ARTIFACT_FILE_NAME,
+    QWEN_IMAGE_ARTIFACT_FILE_NAME, TRELLIS_27B_ARTIFACT_FILE_NAME,
 };
 use ignis_artifact::flash_next::vision;
 use ignis_artifact::{ArtifactError, Reader};
@@ -144,14 +145,16 @@ fn main() {
             Family::Mtp { own, pair_main }
         }
         (Some("mtp"), None) => usage_error("--family mtp needs --pair-main"),
-        (Some("flash-next-vision"), Some(pair_main)) => Family::FlashNextVision {
-            pair_main,
-            tower: match geometry_name.as_deref() {
-                None | Some("qwen3.8-flash-next") => vision::geometry(),
+        (Some("flash-next-vision"), Some(pair_main)) => {
+            let own = of_main(&pair_main, |main| vision::Companion::of(&main.identity().model_id));
+            let tower = match geometry_name.as_deref() {
+                None => own.tower(),
+                Some(model) if model == own.main => own.tower(),
                 Some("fixture") => vision::fixture_geometry(),
-                Some(_) => usage_error("--geometry takes qwen3.8-flash-next or fixture for --family flash-next-vision"),
-            },
-        },
+                Some(_) => usage_error("--geometry takes --pair-main's own model or fixture for --family flash-next-vision"),
+            };
+            Family::FlashNextVision { own, pair_main, tower }
+        }
         (Some("flash-next-vision"), None) => usage_error("--family flash-next-vision needs --pair-main"),
         (Some("qwen-image"), None) => Family::QwenImage21,
         (Some("qwen3.8-27b-trellis"), None) => Family::Qwen27bTrellis,
@@ -193,7 +196,7 @@ fn main() {
                 Family::Main => ARTIFACT_FILE_NAME,
                 Family::Qwen4_35bA3b => QWEN4_35B_A3B_ARTIFACT_FILE_NAME,
                 Family::Mtp { ref own, .. } => own.file_name,
-                Family::FlashNextVision { .. } => VISION_ARTIFACT_FILE_NAME,
+                Family::FlashNextVision { ref own, .. } => own.file_name,
                 Family::QwenImage21 => QWEN_IMAGE_ARTIFACT_FILE_NAME,
                 Family::Qwen27bTrellis => TRELLIS_27B_ARTIFACT_FILE_NAME,
                 Family::Qwen27bNvfp4 { .. } => usage_error("--family qwen3.8-27b-nvfp4 needs --out: the build's own file name"),
@@ -210,7 +213,7 @@ fn main() {
 
     let mut options = match family {
         Family::Mtp { own, pair_main } => PackOptions::mtp(own, work_dir, artifact, geometry, pair_main),
-        Family::FlashNextVision { pair_main, tower } => PackOptions::flash_next_vision(work_dir, artifact, pair_main, tower),
+        Family::FlashNextVision { own, pair_main, tower } => PackOptions::flash_next_vision(own, work_dir, artifact, pair_main, tower),
         Family::Main => PackOptions::new(work_dir, artifact, geometry),
         Family::Qwen4_35bA3b => PackOptions::qwen4_35b_a3b(work_dir, artifact, geometry),
         Family::QwenImage21 => PackOptions::qwen_image(work_dir, artifact),

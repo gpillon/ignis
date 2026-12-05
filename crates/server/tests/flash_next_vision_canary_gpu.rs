@@ -137,7 +137,7 @@ fn flash_next_answers_the_four_canary_images_on_both_apis() {
     let _ = tracing_subscriber::fmt().with_max_level(tracing::Level::INFO).try_init();
     let dir = std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(FLASH_NEXT_DIR), PathBuf::from);
     let artifact = dir.join(ARTIFACT_FILE_NAME);
-    let companion = ignis_core::flash_next_vision::companion_path(&dir);
+    let companion = ignis_core::flash_next_vision::companion_in(&dir);
     for path in [&artifact, &companion] {
         if !path.exists() && gpu_profile::skip_or_fail(&format!("absent: {}", path.display())) {
             return;

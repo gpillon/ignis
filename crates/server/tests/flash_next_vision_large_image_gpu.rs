@@ -183,7 +183,7 @@ fn answers_the_screenshot_sized_images(live: &SwitchingLiveServer) {
 fn artifact() -> Option<String> {
     let dir = std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(FLASH_NEXT_DIR), PathBuf::from);
     let artifact = dir.join(ARTIFACT_FILE_NAME);
-    for path in [&artifact, &ignis_core::flash_next_vision::companion_path(&dir)] {
+    for path in [&artifact, &ignis_core::flash_next_vision::companion_in(&dir)] {
         if !path.exists() && gpu_profile::skip_or_fail(&format!("absent: {}", path.display())) {
             return None;
         }

@@ -285,7 +285,7 @@ fn write_dump(family: &str, artifact: &Path, hidden: usize, encoded: &[Encoded])
 fn flash_nexts_companion_encodes_the_set_as_served() {
     let dir = std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(FLASH_NEXT_DIR), PathBuf::from);
     let artifact = dir.join(ARTIFACT_FILE_NAME);
-    let companion = ignis_core::flash_next_vision::companion_path(&dir);
+    let companion = ignis_core::flash_next_vision::companion_in(&dir);
     for path in [&artifact, &companion] {
         if !path.exists() && gpu_profile::skip_or_fail(&format!("absent: {}", path.display())) {
             return;
