@@ -296,7 +296,8 @@ int32_t run_heads(const Geometry &g, const State &state, const GdnWeights &w, co
     return -1;
   }
   // A decode call on the decode chain (gdn_decode.h, fusion.h's GdnChain): this route's bits in
-  // three launches, each a programmatic dependent of the one before it, the recurrence at 32 warps.
+  // three launches, the second and third each a programmatic dependent of the one before it, the
+  // recurrence at 32 warps.
   if (fused(Fusion::GdnChain) && decode_chain_admits(g, w, batch)) {
     DecodeRoute route;
     route.fused = true;

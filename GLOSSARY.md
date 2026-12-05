@@ -697,9 +697,13 @@ delta rule, which carries the sequence's GDN slot from the span's first token
 to its last. The 27B's has two routes: ignis's own (ADR 0080), every card's
 route, and the vendored chunked kernels, which run only when
 the measurement switch names them and stay the oracle of ignis's; Flash-Next's
-GDN layers keep their own vendored kernels whatever the switch says. A shorter
-span, a
-decode round or a verify round runs the vendored recurrent kernel on either.
+and Qwen4-35B-A3B's GDN prefill keeps its own vendored kernels whatever the
+switch says. A shorter span runs the vendored recurrent kernel on every model,
+and so does a decode or verify round on the 27B. On Flash-Next and
+Qwen4-35B-A3B a decode or verify round whose
+shape the GDN decode chain takes runs the chain's recurrence kernels instead,
+adapted from the vendored one (ADR 0051); the shapes it refuses run the
+vendored recurrent kernel.
 _Avoid_: GDN chunked kernel (one route's name, not the pass)
 
 **Band**:

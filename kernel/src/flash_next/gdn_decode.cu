@@ -1,5 +1,26 @@
-// ignis kernel leaf -- the Flash-Next decode round's GDN chain (OURS, ADR 0043). See
-// gdn_decode.h for the stages and the bits.
+// ignis kernel leaf -- the Flash-Next decode round's GDN chain (GitHub #580, #819; gdn_decode.h for
+// the stages and the bits): OURS (ADR 0043), but for its two recurrence kernels, recurrence_kernel
+// and record_kernel, which are ADAPTED (ADR 0051 tier 2).
+//
+// The ADAPTED part: the two kernels restate the vendored recurrence's per-token body around that
+// header's own device functions.
+//   Upstream: the reference, gpillon/ninfer, commit a00648cb828457986cf5b4b4f712b4cbcd7af0d1
+//   (the commit kernel/vendor/manifest.json pins), Apache-2.0 (kernel/vendor/LICENSE):
+//   src/ops/linear_attention/gated_delta_net/recurrent.cuh  recurrent_bf16_body's control flow
+//       in its Snapshot form (recurrence_kernel: the state loaded, the raw key loaded and
+//       normalized, then the token's gate, value, transition and readout, the state stored) and in
+//       its Record form (record_kernel: the same over a lane's valid columns from its slot's
+//       state, with the raw key, value and gate stores, the next key loaded after each
+//       transition, and an invalid column's exact zero).
+//   From the vendored reference, called and not copied: load_qk_lane, store_qk_lane,
+//   load_raw_qk_lane, normalize_qk_lane, load_source_gate, load_value_lane, apply_gdn_transition
+//   and readout_and_store (the same header, included below with its one non-template kernel
+//   renamed), and store_vec (ops/common/memory.cuh).
+//   Changed here: one CTA per (value head, lane), each warp walking groups of four of the head's
+//   value rows; the state loaded before the dependency wait; the readouts meeting in shared memory
+//   for the head's gated norm (gdn.cu's, ours) in the same kernel; compiled once per model of
+//   heads.h.
+// The rest of the file is our own.
 //
 // Each kernel here restates, at a decode call's shapes (one token per lane), operations gdn::run
 // launches elsewhere, with the same operands, the same operations and the same order:
@@ -773,12 +794,13 @@ int32_t run_decode_dims(const Geometry &g, const State &state, const GdnWeights 
       fn_set_error(std::string("gdn decode chain: ") + ignis_fp8_linear_last_error());
       return -1;
     }
+    // The projections launch plainly (gdn_decode.h): they start once everything before them is done.
     const bool paired = form == 1;
     const cudaError_t proj_err =
         paired ? ignis::pdl::launch(proj_paired<M>(route.fused, rows), dim3(M::kProjRows / (kPairRows * kPairWarps)),
-                                    dim3(kPairThreads), 0, stream, route.pdl, pa)
+                                    dim3(kPairThreads), 0, stream, false, pa)
                : ignis::pdl::launch(route.fused ? proj_kernel<M, true> : proj_kernel<M, false>,
-                                    dim3(M::kProjRows / kGemvWarps), dim3(kGemvThreads), 0, stream, route.pdl, pa);
+                                    dim3(M::kProjRows / kGemvWarps), dim3(kGemvThreads), 0, stream, false, pa);
     if (!launched(proj_err, "the projections")) return -1;
     const __nv_bfloat16 *normed = nullptr;
     if (route.fused) {
@@ -824,7 +846,8 @@ int32_t run_decode_dims(const Geometry &g, const State &state, const GdnWeights 
       }
       normed = split;
     }
-    OutArgs oa{fp8_rows(w.out_proj), normed, rows, static_cast<__nv_bfloat16 *>(y), route.pdl};
+    // The out projection releases nothing (gdn_decode.h): what follows starts once it is done.
+    OutArgs oa{fp8_rows(w.out_proj), normed, rows, static_cast<__nv_bfloat16 *>(y), false};
     const cudaError_t out_err =
         paired ? ignis::pdl::launch(out_paired<M>(rows), dim3(M::kHidden / (kPairRows * kPairWarps)), dim3(kPairThreads),
                                     0, stream, route.pdl, oa)
@@ -894,12 +917,13 @@ int32_t run_verify_dims(const Geometry &g, const State &state, const GdnWeights 
       fn_set_error(std::string("gdn verify chain: ") + ignis_fp8_linear_last_error());
       return -1;
     }
+    // Plainly, as run_decode's (gdn_decode.h).
     const bool paired = form == 1;
     const cudaError_t proj_err =
         paired ? ignis::pdl::launch(proj_paired_verify<M>(rows), dim3(M::kProjRows / (kPairRows * kPairWarps)),
-                                    dim3(kPairThreads), 0, stream, route.pdl, pa)
+                                    dim3(kPairThreads), 0, stream, false, pa)
                : ignis::pdl::launch(proj_kernel<M, true, true>, dim3(M::kProjRows / kGemvWarps), dim3(kGemvThreads), 0,
-                                    stream, route.pdl, pa);
+                                    stream, false, pa);
     if (!launched(proj_err, "the verify projections")) return -1;
 
     const float scale = 1.0F / std::sqrt(static_cast<float>(kHeadDim));
@@ -921,7 +945,7 @@ int32_t run_verify_dims(const Geometry &g, const State &state, const GdnWeights 
     }
     if (!launched(err, "the verify recurrence")) return -1;
 
-    OutArgs oa{fp8_rows(w.out_proj), qkv, rows, static_cast<__nv_bfloat16 *>(y), route.pdl};
+    OutArgs oa{fp8_rows(w.out_proj), qkv, rows, static_cast<__nv_bfloat16 *>(y), false};  // releases nothing
     const cudaError_t out_err =
         paired ? ignis::pdl::launch(out_paired<M>(rows), dim3(M::kHidden / (kPairRows * kPairWarps)), dim3(kPairThreads),
                                     0, stream, route.pdl, oa)
@@ -954,6 +978,11 @@ int32_t run_decode(const Geometry &g, const State &state, const GdnWeights &w, c
   }
   if (x == nullptr || y == nullptr || state.conv == nullptr || state.recurrent == nullptr || state.slots <= 0) {
     fn_set_error("gdn decode chain: null activations or state");
+    return -1;
+  }
+  // The GEMVs read x in 16-byte vectors (gdn::run's own route refuses it in the grouped GEMV).
+  if ((reinterpret_cast<std::uintptr_t>(x) & 15U) != 0) {
+    fn_set_error("gdn decode chain: x must be 16-byte aligned");
     return -1;
   }
   const int32_t warps = route.recurrence_warps;
@@ -989,6 +1018,11 @@ int32_t run_verify(const Geometry &g, const State &state, const GdnWeights &w, c
   if (x == nullptr || y == nullptr || state.conv == nullptr || state.recurrent == nullptr || state.slots <= 0 ||
       ordinal < 0) {
     fn_set_error("gdn verify chain: null activations or state, or no layer");
+    return -1;
+  }
+  // The GEMVs read x in 16-byte vectors (gdn::run's own route refuses it in the grouped GEMV).
+  if ((reinterpret_cast<std::uintptr_t>(x) & 15U) != 0) {
+    fn_set_error("gdn verify chain: x must be 16-byte aligned");
     return -1;
   }
   const int32_t warps = route.recurrence_warps;

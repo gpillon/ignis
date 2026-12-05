@@ -69,7 +69,8 @@ uint64_t ignis_fp8_linear_paired_launches(void);
  * (a decode graph keeps the form its capture read): 1, the paired form, unset or `1`; 0, the
  * one-row form, `0`; -1 for any other value, naming the variable in ignis_fp8_linear_last_error().
  * The single and SwiGLU calls read it for their GEMV route, Flash-Next's grouped callers to pick
- * ignis_fp8_linear_grouped_paired or ignis_fp8_linear_grouped. */
+ * ignis_fp8_linear_grouped_paired or ignis_fp8_linear_grouped. IGNIS_FN_FUSION=0, which turns
+ * Flash-Next's own decode routes off, does not reach it. */
 int32_t ignis_fp8_linear_paired_form(void);
 
 /* GitHub #341: the residual add, residual[t][r] = BF16(residual[t][r] + y[t][r]) in place, y the

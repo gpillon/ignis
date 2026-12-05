@@ -467,6 +467,13 @@ int main() {
   paired_route_arm(kGeometry.hidden, 6144, false, true, "[hidden][6144]");
   paired_route_arm(kGeometry.hidden, 4096, false, true, "[hidden][4096]");
   paired_route_arm(1024, 5120, false, true, "[1024][5120]");
+  // Rows whose last batch runs past them: 2048 and 1088 columns in the 5-chunk kernel, 3072 and
+  // 4032 in the 8-chunk one, whose second batch of 6 holds 0 and 2 chunks of the row; 1088 and 4032
+  // end in a chunk only some lanes hold.
+  paired_route_arm(256, 2048, false, true, "[256][2048]");
+  paired_route_arm(128, 1088, false, true, "[128][1088]");
+  paired_route_arm(256, 3072, false, true, "[256][3072]");
+  paired_route_arm(128, 4032, false, true, "[128][4032]");
   paired_route_arm(64, 7168, false, false, "[64][7168]");
   paired_route_arm(kGeometry.intermediate, kGeometry.hidden, true, true, "shared gate|up");
   paired_route_arm(256, 640, true, false, "[256][640]");
