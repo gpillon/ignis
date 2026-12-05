@@ -315,6 +315,14 @@ impl<L: StepLeaf> RuntimeCompute<L> {
             cancel: Arc::new(AtomicBool::new(false)),
             report: None,
         });
+        // A spill from KV-RAM moves from here on with no advance: its windows
+        // go to the writer now, and each wakes the engine as it lands (GitHub
+        // #828), so one started in an advance that leaves the engine idle
+        // still commits.
+        if from == DiskSource::KvRam {
+            let i = tier.transfers.len() - 1;
+            self.issue_kv_ram_windows(tier, i);
+        }
         Ok(blob_bytes)
     }
 
@@ -667,55 +675,55 @@ impl<L: StepLeaf> RuntimeCompute<L> {
         if matches!(from, DiskSource::Device) {
             return self.copy_spill_slice(tier, i);
         }
+        self.issue_kv_ram_windows(tier, i);
+        None
+    }
 
-        // Every window not yet issued, in order, to the writer at once
-        // (GitHub #828): the disk's speed, not a window an advance. A window
-        // that needs a staging slot and finds none waits for the next advance.
+    /// Hand the writer every window of KV-RAM spill `i` not yet issued, in
+    /// order (GitHub #828): the disk's speed, not a window an advance. A window
+    /// that needs a staging slot and finds none waits for the advance on the
+    /// wake of the transfer that frees one.
+    fn issue_kv_ram_windows(&self, tier: &mut DiskTier<L>, i: usize) {
+        let window_bytes = tier.store.window_bytes;
         while tier.transfers[i].issued < tier.transfers[i].windows {
             let transfer = &tier.transfers[i];
             let index = transfer.issued;
             let window = transfer.window(index, window_bytes);
-            match from {
-                DiskSource::Device => unreachable!("copied off the device a slice at a time"),
-                DiskSource::KvRam => {
-                    let (src_ptr, aligned_src) = {
-                        let Kind::Spill { source: Some(buf), .. } = &tier.transfers[i].kind else {
-                            unreachable!("a KV-RAM spill owns its span");
-                        };
-                        let ptr = buf.as_ref()[window.offset as usize..].as_ptr();
-                        (ptr, (ptr as usize) % kv_disk::ALIGNMENT as usize == 0)
-                    };
-                    let whole = window.bytes % kv_disk::ALIGNMENT == 0;
-                    let padded = kv_disk::aligned(window.bytes) as usize;
-                    // Straight from the span when it is on the boundary and
-                    // the window whole sectors; else through a slot the
-                    // writer itself copies into.
-                    let (slot, bytes, copy_from) = if aligned_src && whole {
-                        (None, Bytes { ptr: src_ptr as *mut u8, len: padded }, None)
-                    } else {
-                        let Some(slot) = tier.free_slot() else {
-                            return None;
-                        };
-                        let bytes = Bytes { len: padded, ..tier.slot_bytes(slot) };
-                        (Some(slot), bytes, Some(Bytes { ptr: src_ptr as *mut u8, len: window.bytes as usize }))
-                    };
-                    let Kind::Spill { writer: Some(writer), .. } = &tier.transfers[i].kind else {
-                        unreachable!("a spill holds its writer until it ends");
-                    };
-                    let job = Job::Write {
-                        file: Arc::clone(writer),
-                        offset: HEADER_BYTES as u64 + window.offset,
-                        bytes,
-                        crc_len: window.bytes as usize,
-                        copy_from,
-                    };
-                    let ticket = tier.store.io.submit_with(job, tier.transfers[i].control());
-                    tier.transfers[i].ops.push_back(Op::Writing { index, slot, ticket });
-                    tier.transfers[i].issued += 1;
-                }
-            }
+            let (src_ptr, aligned_src) = {
+                let Kind::Spill { source: Some(buf), .. } = &tier.transfers[i].kind else {
+                    unreachable!("a KV-RAM spill owns its span");
+                };
+                let ptr = buf.as_ref()[window.offset as usize..].as_ptr();
+                (ptr, (ptr as usize) % kv_disk::ALIGNMENT as usize == 0)
+            };
+            let whole = window.bytes % kv_disk::ALIGNMENT == 0;
+            let padded = kv_disk::aligned(window.bytes) as usize;
+            // Straight from the span when it is on the boundary and
+            // the window whole sectors; else through a slot the
+            // writer itself copies into.
+            let (slot, bytes, copy_from) = if aligned_src && whole {
+                (None, Bytes { ptr: src_ptr as *mut u8, len: padded }, None)
+            } else {
+                let Some(slot) = tier.free_slot() else {
+                    return;
+                };
+                let bytes = Bytes { len: padded, ..tier.slot_bytes(slot) };
+                (Some(slot), bytes, Some(Bytes { ptr: src_ptr as *mut u8, len: window.bytes as usize }))
+            };
+            let Kind::Spill { writer: Some(writer), .. } = &tier.transfers[i].kind else {
+                unreachable!("a spill holds its writer until it ends");
+            };
+            let job = Job::Write {
+                file: Arc::clone(writer),
+                offset: HEADER_BYTES as u64 + window.offset,
+                bytes,
+                crc_len: window.bytes as usize,
+                copy_from,
+            };
+            let ticket = tier.store.io.submit_with(job, tier.transfers[i].control());
+            tier.transfers[i].ops.push_back(Op::Writing { index, slot, ticket });
+            tier.transfers[i].issued += 1;
         }
-        None
     }
 
     /// A spill from the device puts one slice of the move-out pace on the

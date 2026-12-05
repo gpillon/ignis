@@ -249,3 +249,46 @@ fn a_write_that_outlives_its_request_lands_on_the_wake_with_no_request_running()
     assert!(!sched.disk_busy(), "with nothing left under way");
     assert_eq!(sched.host().retained_count(), 1, "and a blob of room standing in KV-RAM");
 }
+
+#[test]
+fn a_write_ahead_started_on_a_wake_lands_on_the_wakes_that_follow() {
+    // The arena case above, on a disk writing from KV-RAM at a byte a second:
+    // turn 0's blob, written ahead once turn 3 has captured, is still being
+    // written when turn 3 ends. From then on nothing advances but on the
+    // backend's wakes. The advance that commits turn 0's file starts turn
+    // 1's write, the second the room needs, and that write lands on the
+    // wakes alone too.
+    let sections = MockSections { image_bytes: 0, bytes_per_token: 1 };
+    let compute = Arc::new(
+        MockCompute::with_sections(sections)
+            .with_arena(300)
+            .with_virtual_time(Duration::from_millis(250), Duration::from_millis(3))
+            .with_disk(slow_disk())
+            .with_disk_speed(1),
+    );
+    let mut sched = ConcreteScheduler::with_config(
+        SchedulerConfig { host_capacity_bytes: 300, kv_disk_capacity_bytes: 8 * disk_file_bytes(150), ..config(8) },
+        compute.clone(),
+    )
+    .with_clock(compute.clock());
+    let woken = Arc::new(AtomicUsize::new(0));
+    let wake = woken.clone();
+    sched.set_transfer_waker(Arc::new(move || {
+        wake.fetch_add(1, Ordering::SeqCst);
+    }));
+    for (k, opener) in [(0, 100), (1, 50), (2, 100), (3, 150)] {
+        send(&mut sched, turn_to(k, opener));
+    }
+    assert_eq!(compute.disk_spills().len(), 1, "turn 0's blob is being written");
+    assert!(compute.disk_files().is_empty(), "and is not on the disk yet");
+    for _ in 0..4 {
+        compute.pass_time(Duration::from_secs(1000));
+        while woken.swap(0, Ordering::SeqCst) > 0 {
+            sched.advance();
+        }
+    }
+    let files: Vec<_> = compute.disk_spills().into_iter().map(|(blob, _)| blob).collect();
+    assert_eq!(files, vec![DiskBlob::Checkpoint(0), DiskBlob::Checkpoint(1)], "turn 1's write started on a wake");
+    assert!(compute.disk_files().contains_key(&DiskBlob::Checkpoint(1)), "and its file committed on the wakes that followed");
+    assert!(!sched.disk_busy(), "with nothing left under way");
+}

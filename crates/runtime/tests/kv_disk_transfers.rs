@@ -356,11 +356,12 @@ fn until_woken(woken: &AtomicU64, calls: u64) {
 }
 
 #[test]
-fn a_kv_ram_spill_hands_the_writer_every_window_at_once_and_commits_on_its_wakes() {
-    // Six windows. One advance hands all six to the writer; each wakes the
-    // engine as it lands; the advance on the sixth wake queues the header,
-    // which wakes it once more; the advance on that wake commits the file.
-    // Three advances in all, none but the first without a wake.
+fn a_kv_ram_spill_hands_the_writer_every_window_as_it_starts_and_commits_on_its_wakes() {
+    // Six windows, all handed to the writer by the spill itself, so a spill
+    // started in an advance that leaves the engine idle still moves: each
+    // wakes the engine as it lands, with no advance between. The advance on
+    // the sixth wake queues the header, which wakes it once more; the advance
+    // on that wake commits the file. Two advances in all, each on a wake.
     let rig = new_rig("kvram-together");
     let twin = new_rig("kvram-together-twin");
     for r in [&rig, &twin] {
@@ -371,12 +372,11 @@ fn a_kv_ram_spill_hands_the_writer_every_window_at_once_and_commits_on_its_wakes
     let woken = counting_waker(&rig);
     let blob = DiskBlob::Live(4);
     rig.compute.disk_spill(blob, DiskSource::KvRam, live_meta()).unwrap();
-    assert!(rig.compute.disk_advance().is_empty());
     until_woken(&woken, 6);
     assert!(rig.compute.disk_advance().is_empty(), "the header is written last");
     until_woken(&woken, 7);
     let ended = rig.compute.disk_advance();
-    assert_eq!(ended.len(), 1, "the third advance commits it: {ended:?}");
+    assert_eq!(ended.len(), 1, "the second advance commits it: {ended:?}");
     assert!(matches!(ended[0].outcome, DiskOutcome::Spilled { .. }), "{ended:?}");
     rig.compute
         .disk_restore(blob, DiskTarget::Sequence { request: 4, context_tokens: 64 })

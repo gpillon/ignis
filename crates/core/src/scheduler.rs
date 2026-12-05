@@ -1019,7 +1019,9 @@ pub trait Compute: Send + Sync {
     /// Start writing `blob` to a file of its own from `from`, the header
     /// naming `meta`. Returns the blob's length, which the file's header
     /// records. Nothing is given up yet: the source keeps its bytes until
-    /// [`Compute::disk_advance`] reports the spill.
+    /// [`Compute::disk_advance`] reports the spill. A spill from KV-RAM hands
+    /// the writer its windows here (GitHub #828), so it moves with no advance
+    /// and calls the waker ([`Compute::set_transfer_waker`]) as it lands.
     fn disk_spill(&self, _blob: DiskBlob, _from: DiskSource, _meta: DiskBlobMeta) -> Result<u64, ComputeError> {
         Err(ComputeError::Kernel(-1))
     }
