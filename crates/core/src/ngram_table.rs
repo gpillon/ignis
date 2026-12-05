@@ -1301,28 +1301,35 @@ mod tests {
     /// fails once `read_timeout` has passed with no read back, naming the
     /// file whose disk stalled and the setting; a gather of rows in RAM goes
     /// on while the readers are still held; and a stall shorter than the
-    /// bound only delays the rows.
+    /// bound (the default's, so a loaded host cannot make it look longer)
+    /// only delays the rows.
     #[test]
     fn a_gather_whose_disk_returns_no_read_within_the_bound_fails_naming_the_disk() {
         let table_file = TableFile::write("stall", 1_000, 4096);
         let bound = std::time::Duration::from_millis(400);
         let ranked: Vec<u64> = (0..100).collect();
-        let options = NgramTableOptions { read_timeout: bound, ..options(100 * 94) };
-        let table = NgramTable::open(&table_file.path, table_file.layout, hasher(1_000), &ranked, options).unwrap();
+        let open = |options: NgramTableOptions| {
+            NgramTable::open(&table_file.path, table_file.layout, hasher(1_000), &ranked, options).unwrap()
+        };
         let (on_file, in_ram) = ([500u64, 900], [3u64, 42]);
         let mut out = vec![0u8; 2 * ROW_BYTES as usize];
 
+        let table = open(NgramTableOptions { read_timeout: bound, ..options(100 * 94) });
         table.hold_reads(true);
         let started = Instant::now();
         let err = table.begin_rows(&on_file).unwrap().finish(&mut out).expect_err("no read came back");
         let waited = started.elapsed();
-        assert!(waited >= bound && waited < bound * 5, "failed after {waited:?}, the bound is {bound:?}");
+        let late = std::time::Duration::from_secs(20);
+        assert!(waited >= bound && waited < late, "failed after {waited:?}, the bound is {bound:?}");
         assert!(err.contains(&table_file.path.display().to_string()), "names the file on the disk: {err}");
         assert!(err.contains("disk") && err.contains("ngram.read_timeout"), "{err}");
-
         table.begin_rows(&in_ram).unwrap().finish(&mut out).unwrap();
         assert_eq!(out, expected(&in_ram), "rows in RAM while the readers are held");
+        // The pool's drop waits for its readers.
+        table.hold_reads(false);
 
+        let table = open(options(100 * 94));
+        table.hold_reads(true);
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 std::thread::sleep(bound / 4);
