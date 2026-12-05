@@ -5,8 +5,8 @@
 //! held to it, the tower staged from host memory under the RTX 5090
 //! profile's `host` residency, the encode in the prefill scratch), answers
 //! the four vision canary images through chat completions and through
-//! Responses alike. With its MTP companion beside the artifact the four are
-//! asked again of a load drafting with the head (2 draft tokens).
+//! Responses alike, then again of a load drafting with its MTP head (2 draft
+//! tokens).
 //!
 //! The images are the 27B canary's (`fixtures/vision_canary/`: a number, a
 //! colour, circles to count, a line of text), each small enough to stay
@@ -18,7 +18,8 @@
 //! answer is printed beside its verdict.
 //!
 //! Run under `scripts/gpu-profile.ps1` only (`IGNIS_GPU_PROFILE=1`): it
-//! needs the real artifact and its vision companion
+//! needs the real artifact, its vision companion and its MTP head, each a
+//! skip outside the profile and a failure under it
 //! (`F:/ai/models/Qwen3.8-Flash-Next-ignis/`, or `IGNIS_FLASH_NEXT_DIR`, which
 //! may name Qwen4-35B-A3B's directory), the card exclusively, and about 40 GiB
 //! of host RAM for Flash-Next's expert pool.
@@ -143,13 +144,12 @@ fn flash_next_answers_the_four_canary_images_on_both_apis() {
             return;
         }
     }
-    let mut wrong = answers(&artifact, family, &[]);
     let head = flash_next::mtp::companion_path(&artifact, &Reader::open(&artifact).expect("the artifact")).expect("a head's file");
-    if head.exists() {
-        wrong.extend(answers(&artifact, family, &["--spec-backend", "mtp", "--spec-draft-tokens", "2"]));
-    } else {
-        println!("no MTP companion at {}: the canary with MTP on is not run", head.display());
+    if !head.exists() && gpu_profile::skip_or_fail(&format!("absent: {}, the canary with MTP on", head.display())) {
+        return;
     }
+    let mut wrong = answers(&artifact, family, &[]);
+    wrong.extend(answers(&artifact, family, &["--spec-backend", "mtp", "--spec-draft-tokens", "2"]));
     assert!(wrong.is_empty(), "answered wrongly: {wrong:#?}");
 }
 

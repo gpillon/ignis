@@ -3379,7 +3379,7 @@ fn a_switch_drops_the_values_only_the_other_model_takes_and_names_them() {
     let (fitted, dropped) = fit_to_family(&started, ModelFamily::FlashNext).unwrap();
     assert_eq!(dropped, ["--spec-backend", "--spec-draft-tokens"]);
     assert!(fitted.speculation.is_none());
-    // GitHub #557: vision is both models' since Flash-Next takes images.
+    // GitHub #557: vision is every text model's since Flash-Next takes images.
     assert_eq!(fitted.vision.map(|v| v.max_tokens()), Some(8192), "a switch keeps vision");
     assert_eq!(fitted.model, "qwen3.8-flash-next");
 
@@ -3743,7 +3743,7 @@ fn help_lists_the_vision_residency_and_both_values() {
     assert!(block.contains("host") && block.contains("device"), "{block}");
 }
 
-/// The residency is both models', as vision is (GitHub #557): a switch to
+/// The residency is every model's, as vision is (GitHub #557): a switch to
 /// Flash-Next keeps it with the rest of the vision group.
 #[test]
 fn a_flash_next_switch_keeps_the_vision_residency_with_vision() {
@@ -3801,10 +3801,11 @@ fn a_switch_carries_vision_unless_it_is_named_off_for_the_target_itself() {
     assert!(switched(&from_generated).is_some(), "named off for every model, on for the 27B: carried");
 }
 
-/// GitHub #557: a built-in profile turns vision on for the 27B alone, so a
+/// GitHub #557: a built-in profile turns vision on for the 27B (and
+/// `rtx5090` for Qwen4-35B-A3B, GitHub #827) and not for Flash-Next, so a
 /// vision or media knob named beside it is the 27B's, not a mistake: the
 /// start takes it, the 27B's load runs it, and Flash-Next's, whose vision
-/// stays off, leaves it unused. With vision off for both models it is
+/// stays off, leaves it unused. With vision off for every model it is
 /// refused as before.
 #[test]
 fn a_vision_knob_named_beside_the_27bs_profile_vision_is_the_27bs() {
@@ -3824,7 +3825,7 @@ fn a_vision_knob_named_beside_the_27bs_profile_vision_is_the_27bs() {
 /// vision on, by either spelling, the model takes it.
 #[test]
 fn a_vision_knob_named_for_a_model_whose_vision_is_off_is_refused() {
-    // The 5090's profile turns vision on for the 27B alone.
+    // The 5090's profile leaves Flash-Next's vision off.
     for flags in [
         &["--profile", "rtx5090", "--qwen38flashnext-vision-max-tokens", "4096"][..],
         &["--profile", "rtx5090", "--qwen38flashnext-vision-residency", "device"],

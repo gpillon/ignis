@@ -88,14 +88,9 @@ fn filler(sentences: usize) -> String {
     out
 }
 
-/// The id the model in the test's directory is served under.
-fn model() -> &'static str {
-    support::flash_next_program_model().2.model_id()
-}
-
 fn ask(runtime: &tokio::runtime::Runtime, url: &str, image: &str, text: &str) -> (String, u64) {
     let body = json!({
-        "model": model(),
+        "model": support::flash_next_program_model_id(),
         "messages": [{ "role": "user", "content": [
             { "type": "image_url", "image_url": { "url": image } },
             { "type": "text", "text": text },

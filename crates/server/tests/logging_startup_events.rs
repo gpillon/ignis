@@ -442,8 +442,9 @@ fn no_artifact_emits_placeholder_template_then_process_started() {
 }
 
 /// GitHub #557: a vision option named for every model beside a profile that
-/// turns vision on for the 27B alone is taken, and the start says, before
-/// anything is loaded, which models it applies to and which have vision off.
+/// turns vision on for some models is taken, and the start says, before
+/// anything is loaded, which models it applies to and which have vision off:
+/// under `rtx5090` the 27B and Qwen4-35B-A3B (GitHub #827), not Flash-Next.
 #[test]
 fn the_start_names_the_models_a_vision_option_applies_to() {
     let records = run_until(&["--profile", "rtx5090", "--vision-max-tokens", "4096"], &[], &["ignis.process.started"]);
@@ -456,7 +457,7 @@ fn the_start_names_the_models_a_vision_option_applies_to() {
     }
     let record = &records[options];
     assert_eq!(record["attributes"]["options"], "--vision-max-tokens", "{record}");
-    assert_eq!(record["attributes"]["applies_to"], "qwen3.8-27b", "{record}");
+    assert_eq!(record["attributes"]["applies_to"], "qwen3.8-27b,qwen4-35b-a3b", "{record}");
     assert_eq!(record["attributes"]["vision_off"], "qwen3.8-flash-next", "{record}");
 }
 

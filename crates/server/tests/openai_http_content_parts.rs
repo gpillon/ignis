@@ -18,6 +18,7 @@ use axum::http::Request;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
+use ignis_core::compute::ModelFamily;
 use ignis_core::mock::MockCompute;
 use ignis_core::{ConcreteScheduler, SchedulerConfig};
 use ignis_server::engine::Engine;
@@ -30,6 +31,11 @@ const MODEL: &str = "test-model";
 /// new engine, so its first request is request id 0 — two harnesses given
 /// equivalent requests produce identical responses.
 fn app() -> axum::Router {
+    app_of(ModelFamily::Qwen38_27b)
+}
+
+/// [`app`] serving a model of `family`.
+fn app_of(family: ModelFamily) -> axum::Router {
     let scheduler = ConcreteScheduler::with_config(
         SchedulerConfig {
             model: MODEL.into(),
@@ -41,6 +47,7 @@ fn app() -> axum::Router {
         Engine::new(Box::new(scheduler)),
         Box::new(SimpleTemplateProvider),
     )
+    .with_family(family)
     .with_request_timeout(Duration::from_secs(5))
     .with_seedless_seed(0)
     .app()
@@ -181,16 +188,21 @@ async fn image_parts_are_recognised_on_assistant_and_tool_messages() {
     }
 }
 
+/// GitHub #827: the refusal names the model serving, whichever it is.
 #[tokio::test]
 async fn a_video_url_part_is_refused_as_video_unsupported() {
-    let (status, body) = chat(json!([
+    let messages = json!([
         { "role": "user", "content": [
             { "type": "text", "text": "watch" },
             { "type": "video_url", "video_url": { "url": "https://example.com/a.mp4" } }
         ] }
-    ]))
-    .await;
-    assert_refused(status, &body, "video_unsupported", &["message 0", "part 1"]);
+    ]);
+    for family in [ModelFamily::Qwen38_27b, ModelFamily::FlashNext] {
+        let body = json!({ "model": MODEL, "messages": messages, "max_tokens": 4 });
+        let (status, body) = post(&app_of(family), "/v1/chat/completions", body).await;
+        let named = format!("{} takes no videos", family.name());
+        assert_refused(status, &body, "video_unsupported", &["message 0", "part 1", &named]);
+    }
 }
 
 #[tokio::test]

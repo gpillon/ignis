@@ -64,6 +64,8 @@ use ignis_core::{gpu_profile, EmbeddingWidth, Vision, VisionResidency};
 
 #[path = "support/embedding_rows.rs"]
 mod embedding_rows;
+#[path = "support/flash_next_program.rs"]
+mod flash_next_program;
 
 use embedding_rows::embedding_rows;
 
@@ -73,7 +75,7 @@ const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 /// at 8,192 tokens and 128-token chunks holds no encode with the tower's
 /// staging slots, so a `host` vision load would be refused.
 fn max_context() -> u32 {
-    if artifact_in(&model_dir()).ends_with(ignis_artifact::packer::QWEN4_35B_A3B_ARTIFACT_FILE_NAME) {
+    if flash_next_program::family_of(&artifact_in(&model_dir())) == ModelFamily::Qwen4_35bA3b {
         16_384
     } else {
         8192

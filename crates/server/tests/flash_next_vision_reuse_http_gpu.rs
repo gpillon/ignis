@@ -140,7 +140,7 @@ fn picture_then(image: &str, question: &str) -> Value {
 /// tokens and its `cached_tokens`.
 async fn chat(url: &str, messages: Value) -> (String, u64, u64) {
     let body = json!({
-        "model": support::flash_next_program_model().2.model_id(),
+        "model": support::flash_next_program_model_id(),
         "messages": messages,
         "max_tokens": 32,
         "temperature": 0,
@@ -247,7 +247,7 @@ fn a_fan_out_encodes_the_picture_once(live: &SwitchingLiveServer) {
 fn a_follow_up_turn_reuses_the_prompt_and_a_fan_out_encodes_the_picture_once() {
     events();
     let Some(artifact) = artifact() else { return };
-    let Some(live) = SwitchingLiveServer::start(options(), &artifact, support::flash_next_program_model().2.model_id()) else { return };
+    let Some(live) = SwitchingLiveServer::start(options(), &artifact, support::flash_next_program_model_id()) else { return };
     a_follow_up_turn_resumes_past_the_picture(&live);
     a_fan_out_encodes_the_picture_once(&live);
 }

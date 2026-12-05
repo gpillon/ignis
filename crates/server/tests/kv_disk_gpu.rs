@@ -19,7 +19,10 @@
 //!   load with vision on, A's prompt carrying a 16 x 16 merged image of
 //!   synthetic patches 1,000 tokens in: its state, the image's three-axis
 //!   positions and rope delta among it, goes to the file and back, and its
-//!   greedy tokens are its lone run's.
+//!   greedy tokens are its lone run's. Tokens, as on every leg here: the
+//!   scheduler a served load runs shows no logits. The next logits after a
+//!   restore through a file, in the windows this tier moves, are compared bit
+//!   for bit at the leaf, by `flash_next_vision_reuse_gpu` in `ignis-runtime`.
 //!
 //! Every model cuts its pool to one context with `--vram-kv-pool-bytes`'s token
 //! form (#309 P1). A load whose pool still holds both requests cannot force
@@ -454,7 +457,8 @@ fn qwen4_35b_a3b_a_forced_overflow_moves_through_the_disk_bit_exact_and_kv_ram_d
 }
 
 /// GitHub #827: a conversation with an image survives KV-disk on
-/// Qwen4-35B-A3B, its greedy tokens its lone run's.
+/// Qwen4-35B-A3B, its greedy tokens its lone run's (its next logits:
+/// `flash_next_vision_reuse_gpu`).
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its vision companion"]
 fn qwen4_35b_a3b_a_request_with_an_image_moves_through_the_disk_bit_exact() {

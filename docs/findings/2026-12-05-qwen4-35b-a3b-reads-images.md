@@ -91,6 +91,9 @@ the 27B in #560; paired difference 0.0 against each, McNemar p 1.0, no alarm.
 - a sequence with an image through a checkpoint claim (host and device slots), KV-RAM and a spill, at two
   frontiers inside blocks begun on image tokens: every path computes the cold prefill's logits bit for bit; and
   through KV-disk, its 96 greedy tokens its lone run's;
+- (2026-12-05, after the review) the same sequence spilled at each frontier and mid-decode through a file, in
+  KV-disk's windows cut at Flash-Next's pace (the leaf's `snapshot_window` and `restore_window`, without the tier's
+  header page and CRCs): its next logits, rounds and probe the cold prefill's bit for bit;
 - greedy MTP on against off on the canary images (MTP-3, BF16 KV, the tower in VRAM): 3 of 8 runs split, each a
   near tie of 2-3 BF16 ulps (ADR 0056's 16); acceptance 42.8% on image prompts (149 of 348 drafts) against 36.6% on
   text (130 of 355);
@@ -158,7 +161,8 @@ Inferred:
 - The known-answer set is small and at its ceiling for all three models: it shows a gross loss only.
 - The MTP figures are four canary images at 64 tokens, BF16 KV, the tower in VRAM.
 - The short-context item bounds are plans at default engine options, not served starts.
-- The KV-disk leg compares greedy tokens, not logits; the KV-RAM and checkpoint paths compare logits.
+- KV-disk's logits are compared at the leaf, through a file in the tier's windows; the tier itself, its header
+  page and CRCs included, is held by greedy tokens, since the scheduler a served load runs shows no logits.
 - Flash-Next's own image checks were not run again: its GPU tests, edited to take either model, ran on
   Qwen4-35B-A3B only.
 
