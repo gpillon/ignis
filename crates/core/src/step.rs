@@ -171,6 +171,11 @@ pub(crate) mod ffi {
             rows: *const IgnisNgramRowsSource,
         ) -> i32;
 
+        /// GitHub #820: where a Flash-Next load's n-gram rows come from, and
+        /// what its round graphs hold (`ignis_step.h`).
+        pub fn ignis_flash_next_ngram_rows_in_ram(model: *mut IgnisModel, in_ram: i32) -> i32;
+        pub fn ignis_flash_next_round_graphs(model: *const IgnisModel, out_flags: *mut u32) -> i32;
+
         /// GitHub #586: a repair of `seq`'s pending token (`ignis_step.h`).
         pub fn ignis_program_repair(
             model: *mut IgnisModel,
@@ -696,6 +701,49 @@ pub fn capture_decode_graphs(model: &Model, pool: &SeqPool) -> Result<DecodeGrap
     Ok(DecodeGraphCapture {
         capture_micros,
         ready_mask,
+    })
+}
+
+/// GitHub #820: tells a Flash-Next load whether every n-gram row its rounds
+/// read comes from RAM (its table holds the whole of it,
+/// [`crate::ngram_table::NgramTable::is_whole`]), before
+/// [`capture_decode_graphs`]: such a load's round graphs leave the n-gram
+/// gate out and stage their rows before the launch, since the gate pays only
+/// where rows are read from disk. A load never told holds the gate.
+pub fn flash_next_ngram_rows_in_ram(model: &Model, in_ram: bool) -> Result<(), String> {
+    let rc = unsafe { ffi::ignis_flash_next_ngram_rows_in_ram(model.handle(), i32::from(in_ram)) };
+    if rc != 0 {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
+/// What a Flash-Next load's round graphs hold, as its latest
+/// [`capture_decode_graphs`] made them (GitHub #820).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RoundGraphs {
+    /// The plain rounds' graphs hold the n-gram gate.
+    pub gate: bool,
+    /// And hand their draws back through mapped memory.
+    pub hand_back: bool,
+    /// A verify round's passes hold the gate.
+    pub verify_gate: bool,
+    /// And its pass and commit hand back.
+    pub verify_hand_back: bool,
+}
+
+pub fn flash_next_round_graphs(model: &Model) -> Result<RoundGraphs, String> {
+    let mut flags = 0u32;
+    let rc = unsafe { ffi::ignis_flash_next_round_graphs(model.handle(), &mut flags) };
+    if rc != 0 {
+        return Err(last_error());
+    }
+    // The bits of ignis_step.h's IGNIS_ROUND_GRAPHS_*.
+    Ok(RoundGraphs {
+        gate: flags & 1 != 0,
+        hand_back: flags & 2 != 0,
+        verify_gate: flags & 4 != 0,
+        verify_hand_back: flags & 8 != 0,
     })
 }
 

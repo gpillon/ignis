@@ -8,14 +8,20 @@
 //!   with the MTP head drafting and (Qwen4-35B-A3B) with DFlash2 -- the text,
 //!   each round's extents and commits, the head's drafts -- the round graphs
 //!   waiting on the card for rows that come a few milliseconds late.
-//! - **A disk that stalls makes a round wait, never fail it**: rows that come
-//!   2.5 s late on one round -- past the 1 s after which #580's research
-//!   failed the request, past the 2 s after which Windows resets a display
-//!   card whose kernel runs on, and 25 slices of the gate's wait -- decode the
-//!   same text.
+//! - **A disk that stalls makes a round wait**: rows that come 2.5 s late on
+//!   one round -- past the 1 s after which #580's research failed the
+//!   request, past the 2 s after which Windows resets a display card whose
+//!   kernel runs on, and 25 slices of the gate's wait, within the table's
+//!   read bound -- decode the same text. A read that never returns is the
+//!   table's to end (`ngram_table.rs`, `ngram.read_timeout`), and its gather
+//!   then fails as the failing one below.
 //! - **A gather that fails after the launch fails its round by name**, never
 //!   decoding on stale rows, and the load serves on: a fresh lane decodes as
 //!   before.
+//! - **Only a load that reads rows from disk holds the gate**: with part of
+//!   the table in RAM the round graphs hold it; with the whole table they do
+//!   not and keep the mapped hand-backs, and their plain and verify rounds,
+//!   rows staged or deferred, decode what the gated load decodes.
 //!
 //! Machine-local: `F:/ai/models/Qwen3.8-Flash-Next-ignis/` (or
 //! `IGNIS_FLASH_NEXT_DIR`, which may name Qwen4-35B-A3B's directory: the same
@@ -32,6 +38,7 @@ use std::time::Duration;
 use ignis_artifact::{flash_next, Reader};
 use ignis_core::flash_next::{artifact_in, DeferredRows, EngineOptions, FlashNextEngine, LaneRound, SpeculativeRun};
 use ignis_core::gpu_profile;
+use ignis_core::ngram_table::NgramTableOptions;
 use ignis_core::speculation::{FlashNextSpeculation, SpeculativeBackend};
 
 const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
@@ -74,7 +81,13 @@ fn artifact(backend: Option<SpeculativeBackend>) -> Option<PathBuf> {
     Some(path)
 }
 
+/// A load with the default 1 GiB of n-gram rows in RAM: the rest are read
+/// from disk.
 fn engine(backend: Option<SpeculativeBackend>) -> Option<FlashNextEngine> {
+    engine_with(backend, NgramTableOptions::default())
+}
+
+fn engine_with(backend: Option<SpeculativeBackend>, ngram: NgramTableOptions) -> Option<FlashNextEngine> {
     let path = artifact(backend)?;
     let speculation = backend.map(|backend| FlashNextSpeculation::new(backend, 3, 0).expect("valid"));
     let options = EngineOptions {
@@ -82,6 +95,7 @@ fn engine(backend: Option<SpeculativeBackend>) -> Option<FlashNextEngine> {
         max_context_tokens: 4096,
         decode_lanes: 3,
         speculation,
+        ngram,
         ..EngineOptions::default()
     };
     match FlashNextEngine::load_artifact(&path, options) {
@@ -116,6 +130,8 @@ fn seen(run: SpeculativeRun<'_>) -> Seen {
 fn plain_rounds_decode_rows_gathered_after_the_launch_as_staged_rows() {
     let Some(mut engine) = engine(None) else { return };
     assert_ne!(engine.graphs_ready(), 0, "the gate rides the round graphs");
+    let graphs = engine.round_graphs().unwrap_or_else(|e| panic!("round graphs: {e}"));
+    assert!(graphs.gate && graphs.hand_back, "rows on disk: the round graphs hold the gate: {graphs:?}");
     let (a, b, c) = (prompt(300, 2), prompt(317, 3), prompt(334, 4));
     let alone = engine.generate(&[a.clone()], TOKENS).unwrap_or_else(|e| panic!("generate: {e}"));
     let deferred = engine.generate_deferred(&[a.clone()], TOKENS, late()).unwrap_or_else(|e| panic!("deferred: {e}"));
@@ -145,6 +161,8 @@ fn plain_rounds_decode_rows_gathered_after_the_launch_as_staged_rows() {
 fn verify_rounds_take_their_rows_after_the_pass_launch(backend: SpeculativeBackend) {
     let Some(engine) = engine(Some(backend)) else { return };
     assert_eq!(engine.verify_graphs_ready(), Ok(0b111), "a verify graph did not capture: {:?}", engine.graph_error());
+    let graphs = engine.round_graphs().unwrap_or_else(|e| panic!("round graphs: {e}"));
+    assert!(graphs.verify_gate && graphs.verify_hand_back, "rows on disk: the passes hold the gate: {graphs:?}");
     let prompts = [prompt(450, 3), prompt(300, 2), prompt(317, 5)];
     let mut one_lane = None;
     for (lanes, what) in [(1, "one lane"), (3, "three lanes")] {
@@ -189,4 +207,46 @@ fn mtp_verify_rounds_take_their_rows_after_the_pass_launch() {
 #[ignore = "GPU profile only: Qwen4-35B-A3B and its DFlash2 drafter"]
 fn dflash2_verify_rounds_take_their_rows_after_the_pass_launch() {
     verify_rounds_take_their_rows_after_the_pass_launch(SpeculativeBackend::Dflash2);
+}
+
+/// What one load decodes: plain rounds with their rows staged and deferred,
+/// and MTP verify rounds the same.
+type Decoded = (Vec<Vec<u32>>, Vec<Vec<u32>>, Seen, Seen);
+
+fn decoded(engine: &mut FlashNextEngine, prompts: &[Vec<u32>]) -> Decoded {
+    let staged = engine.generate(prompts, TOKENS).unwrap_or_else(|e| panic!("plain, staged: {e}"));
+    let deferred = engine.generate_deferred(prompts, TOKENS, late()).unwrap_or_else(|e| panic!("plain, deferred: {e}"));
+    let verified = seen(engine.generate_speculative(prompts, TOKENS, None).unwrap_or_else(|e| panic!("MTP, staged: {e}")));
+    let verified_deferred = seen(
+        engine.generate_speculative_deferred(prompts, TOKENS, late()).unwrap_or_else(|e| panic!("MTP, deferred: {e}")),
+    );
+    (staged, deferred, verified, verified_deferred)
+}
+
+/// With the whole table in RAM a round's rows come from RAM, so the load
+/// captures its round graphs without the n-gram gate -- its rounds stage
+/// their rows before the launch, as before #820 -- and keeps the mapped
+/// hand-backs; its plain and MTP verify rounds, rows staged or deferred,
+/// decode what a load with part of the table in RAM decodes, whose graphs
+/// hold the gate. The whole table takes its RAM: 11.5 GB on Qwen4-35B-A3B,
+/// 28.8 GB on Flash-Next.
+#[test]
+#[ignore = "GPU profile only: the real artifact, its MTP head and its whole n-gram table in RAM"]
+fn a_load_with_the_whole_table_in_ram_rounds_without_the_gate() {
+    let prompts = [prompt(450, 3), prompt(300, 2)];
+    let whole = {
+        let ngram = NgramTableOptions { hot_bytes: u64::MAX, ..NgramTableOptions::default() };
+        let Some(mut engine) = engine_with(Some(SpeculativeBackend::Mtp), ngram) else { return };
+        assert_eq!(engine.verify_graphs_ready(), Ok(0b111), "a verify graph did not capture: {:?}", engine.graph_error());
+        let graphs = engine.round_graphs().unwrap_or_else(|e| panic!("round graphs: {e}"));
+        assert!(!graphs.gate && !graphs.verify_gate, "the whole table in RAM: no gate: {graphs:?}");
+        assert!(graphs.hand_back && graphs.verify_hand_back, "the hand-backs ride graphs with no gate: {graphs:?}");
+        decoded(&mut engine, &prompts)
+    };
+    assert_eq!(whole.1, whole.0, "the whole table: plain rounds, rows deferred against rows staged");
+    assert_eq!(whole.3, whole.2, "the whole table: verify rounds, rows deferred against rows staged");
+    let Some(mut engine) = engine(Some(SpeculativeBackend::Mtp)) else { return };
+    let graphs = engine.round_graphs().unwrap_or_else(|e| panic!("round graphs: {e}"));
+    assert!(graphs.gate && graphs.verify_gate, "1 GiB of rows in RAM: the gate: {graphs:?}");
+    assert_eq!(decoded(&mut engine, &prompts), whole, "graphs with no gate decode what graphs with the gate decode");
 }

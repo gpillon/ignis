@@ -2389,6 +2389,20 @@ Where the n-gram cache goes: `model` (beside the artifact), `auto` (Windows LOCA
 
 The n-gram rows held in RAM, every other row read from NVMe when a step needs it: a byte count, or `auto` — what the host plan leaves after its other lines and the margin, less 256 MiB for the load, the whole ~29 GB table when that fits, never below the default. Unset, 1 GiB.
 
+### `ngram.read_timeout`
+
+| | |
+|---|---|
+| Flag | `--ngram-read-timeout` |
+| Env var | `IGNIS_NGRAM_READ_TIMEOUT` |
+| Kind | `seconds` |
+| Default | `30` |
+| Rule | 1..=3600 |
+| Models | all |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+How long a step waits for n-gram rows from a disk that answers none of its reads, in seconds: past it the round or the prompt fails with an error naming the disk, and the model serves on. A disk that answers late within it only pauses the answer.
+
 ## kv_disk
 
 ### `kv_disk.bytes`

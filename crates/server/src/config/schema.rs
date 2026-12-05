@@ -1254,6 +1254,12 @@ config_group! {
         /// load, the whole ~29 GB table when that fits, never below the
         /// default. Unset, 1 GiB.
         hot_bytes: Opt<HotBytes> = None, NO_RULE, EXPERT_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
+        /// How long a step waits for n-gram rows from a disk that answers
+        /// none of its reads, in seconds: past it the round or the prompt
+        /// fails with an error naming the disk, and the model serves on. A
+        /// disk that answers late within it only pauses the answer.
+        read_timeout: Secs = ignis_core::ngram_table::DEFAULT_READ_TIMEOUT_SECS, between(1, 3600), ALL,
+            [Visible, Patchable, ReloadRequired];
     }
 }
 

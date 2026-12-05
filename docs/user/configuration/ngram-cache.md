@@ -10,6 +10,7 @@ sidebar:
 | `--ngram-hot-bytes <bytes\|auto>` | `IGNIS_NGRAM_HOT_BYTES` | `1G` | The Flash-Next n-gram rows held in RAM, index included (accepts `K`/`M`/`G`; `0` holds none). Every other row is read from the artifact on NVMe when a step needs it. `auto`: what the host plan leaves after its other lines and its margin (below). The 27B has no n-gram table and refuses the flag; Qwen4-35B-A3B (from 0.11.3) has one of its own and takes it: every built-in profile sets it to `auto` for that model, which holds the whole table (11.5 GB) when the host has the RAM. (`make` knob `NGRAM_HOT_BYTES`.) |
 | `--ngram-persist <true\|false>` | `IGNIS_NGRAM_PERSIST` | `true` | Keep a compact copy of the selected Flash-Next hot rows on disk. `false` reads and writes no persistent n-gram cache. |
 | `--ngram-persist-path <model\|auto\|dir>` | `IGNIS_NGRAM_PERSIST_PATH` | `model` | Cache directory. `model` is the artifact's own directory, on the disk that already holds the model. An explicit relative directory is relative to the server's working directory. |
+| `--ngram-read-timeout <seconds>` | `IGNIS_NGRAM_READ_TIMEOUT` | `30` | From 0.11.3: how long a step waits for n-gram rows from a disk that answers none of its reads, `1` to `3600`. Past it the round, or the prompt being read in, fails with an error naming the disk, and the model serves on ([below](#the-rows-of-a-decode-round)). |
 
 The table is 28.8 GB (320,001,536 rows of 90 bytes); the artifact ranks its
 15,642,665 most frequent rows (1.37 GiB with their index), and the hot rows
@@ -70,19 +71,28 @@ file per artifact remains. This cache is separate from prompt/KV reuse.
 
 ## The rows of a decode round
 
-From 0.11.3 a Flash-Next or Qwen4-35B-A3B decode round starts on the card
-before its n-gram rows are in: the server sends the reads of the rows not held
-in RAM before the round, and gathers the rows while the card runs the
-embedding and the first layer; the second layer, where the rows are first
-used, waits for them on the card. The rows are the same bytes as before, so
-the output does not change. The gain is where rows are read from NVMe, a
-budget that holds part of the table; with the whole table in RAM a round
-gathers its rows in microseconds and the card hardly waited for them before.
+From 0.11.3, with part of the table in RAM, a Flash-Next or Qwen4-35B-A3B
+decode round starts on the card before its n-gram rows are in: the server
+sends the reads of the rows not held in RAM before the round, and gathers the
+rows while the card runs the embedding and the first layer; the second layer,
+where the rows are first used, waits for them on the card. The rows are the
+same bytes as before, so the output does not change. With the whole table in
+RAM (`auto` on a host with the room for it) a round gathers its
+rows in microseconds, before it starts, as before 0.11.3: the wait on the card
+would only cost there, so the load leaves it out.
 
 A disk that stops answering for a while (something else saturating it, a
-drive that stalls) makes the round wait for its rows on the card as long as
-the disk takes, and the answer goes on once they come: the request pauses, it
-does not fail, as before 0.11.3. The card waits in slices of 100 ms, well
-under the 2 s after which Windows resets a display card. A read that fails
-outright ends the requests decoding in that round with an error, as a failed
-read always did ([troubleshooting](../troubleshooting.md#a-flash-next-answer-pauses-then-goes-on)).
+drive that stalls) makes the round wait for its rows as long as the disk
+takes, and the answer goes on once they come: the request pauses. A round
+that started on the card waits there in slices of 100 ms, well under the 2 s
+after which Windows resets a display card. From 0.11.3 the wait has a bound,
+`--ngram-read-timeout` (30 s): once the artifact's disk has answered none of
+the n-gram reads for that long, the round, or the prompt being read in, fails
+with an error naming the artifact's file and its disk (`no n-gram read from
+<artifact> came back for 30s: the disk holding it stopped answering`), the
+requests in that round end with it, and the model serves on. Before 0.11.3 a
+read that never returned held its request, and every request behind it, for
+good. A disk that answers other reads within the bound is slow, not stalled,
+and the round keeps waiting. A read that fails outright ends the requests
+decoding in that round with an error, as a failed read always did
+([troubleshooting](../troubleshooting.md#a-flash-next-answer-pauses-then-goes-on)).

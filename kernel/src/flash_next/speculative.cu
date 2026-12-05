@@ -419,7 +419,8 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
     // The previous round's graphs are done with the block: its host saw their hand-backs, or
     // synchronized.
     ticket = fn.ngram_gate.begin();
-    if (!rows_after_launch) {
+    // A pass with no gate (the whole table in RAM) stages its rows below: the block takes none.
+    if (gated && !rows_after_launch) {
       std::memcpy(fn.ngram_gate.rows(), host_rows, ngram_bytes);
       fn.ngram_gate.deliver(ticket);
     }

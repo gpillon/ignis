@@ -3934,6 +3934,29 @@ extern "C" int32_t ignis_program_decode_deferred(struct ignis_model *model, stru
                                            rows);
 }
 
+// GitHub #820: where a Flash-Next load's n-gram rows come from, which its next capture reads.
+extern "C" int32_t ignis_flash_next_ngram_rows_in_ram(struct ignis_model *model, int32_t in_ram) {
+  if (model == nullptr || !model->flash_next) {
+    set_error("ignis_flash_next_ngram_rows_in_ram: the 27B has no n-gram rows");
+    return -1;
+  }
+  model->flash_next->ngram_gate.set_rows_in_ram(in_ram != 0);
+  return 0;
+}
+
+// GitHub #820: what a Flash-Next load's round graphs hold.
+extern "C" int32_t ignis_flash_next_round_graphs(const struct ignis_model *model, uint32_t *out_flags) {
+  if (model == nullptr || !model->flash_next || out_flags == nullptr) {
+    set_error("ignis_flash_next_round_graphs: a Flash-Next load and an out pointer");
+    return -1;
+  }
+  const ignis::flash_next::NgramGate &gate = model->flash_next->ngram_gate;
+  *out_flags = (gate.gated() ? IGNIS_ROUND_GRAPHS_GATE : 0u) | (gate.publishes() ? IGNIS_ROUND_GRAPHS_HAND_BACK : 0u) |
+               (gate.verify_gated() ? IGNIS_ROUND_GRAPHS_VERIFY_GATE : 0u) |
+               (gate.verify_publishes() ? IGNIS_ROUND_GRAPHS_VERIFY_HAND_BACK : 0u);
+  return 0;
+}
+
 // GitHub #586 (spec #287): a **repair** of a sequence's pending token -- the
 // contract is in ignis_step.h. Fail-closed everywhere: a repair it cannot make
 // exactly is refused with the sequence as it was, never approximated.

@@ -976,13 +976,23 @@ decode together, or use `--spec-draft-rows 3`
 ### A Flash-Next answer pauses, then goes on
 
 The disk under the artifact stopped answering while a decode round waited for
-its n-gram rows: from 0.11.3 the round has already started on the card and
-waits there for the rows as long as the disk takes, then goes on, so the
-request pauses and does not fail. Something else saturating the disk, or a
-failing drive, causes it. Holding more rows in RAM (`--ngram-hot-bytes`) reads
-the disk less. A read that fails outright ends the requests decoding in that
-round with an error: the `ignis.runtime.leaf_error` line names the n-gram rows
-and the read ([n-gram cache](configuration/ngram-cache.md#the-rows-of-a-decode-round)).
+its n-gram rows: the round waits for them as long as the disk takes, then goes
+on, so the request pauses (from 0.11.3, with part of the table in RAM, it
+waits on the card, the round already started). Something else saturating the
+disk, or a failing drive, causes it. Holding more rows in RAM
+(`--ngram-hot-bytes`) reads the disk less; the whole table reads it only at
+start.
+
+From 0.11.3 a disk that answers none of the n-gram reads for
+`--ngram-read-timeout` (30 s) fails the round, or the prompt being read in:
+the requests in it end with an error, and the `ignis.runtime.leaf_error` line
+says `no n-gram read from <artifact> came back for 30s: the disk holding it
+stopped answering`. The model serves on, and the next request reads the disk
+again. A read the operating system never returns keeps one of the server's
+n-gram reader threads in it; the others read on. A read that fails outright
+ends the requests decoding in that round with an error: the
+`ignis.runtime.leaf_error` line names the n-gram rows and the read
+([n-gram cache](configuration/ngram-cache.md#the-rows-of-a-decode-round)).
 
 ### Flash-Next prefill is slow with the n-gram table on disk
 

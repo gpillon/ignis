@@ -1618,7 +1618,8 @@ int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
   if (gated || published) {
     // The previous round's graph is done with the block: its host saw its draws, or synchronized.
     ticket = fn.ngram_gate.begin();
-    if (!rows_after_launch) {
+    // A graph with no gate (the whole table in RAM) stages its rows below: the block takes none.
+    if (gated && !rows_after_launch) {
       std::memcpy(fn.ngram_gate.rows(), host_rows, ngram_bytes);
       fn.ngram_gate.deliver(ticket);
     }
@@ -1812,17 +1813,20 @@ int32_t capture_decode_graphs(ignis_model *model, ignis_seq_pool *pool, uint32_t
   // load's widest call (a verify round's columns too, capture_verify_graphs); a block that cannot be
   // made leaves the graphs without them, their rounds staging their rows and synchronizing as
   // before, never the capture failed.
-  bool gate = true;
+  bool block = true;
   {
     std::string why;
     const std::size_t row_bytes = static_cast<std::size_t>(fn.g.ngram_heads) * fn.g.ngram_row_bytes();
     if (fn.ngram_gate.prepare(fn.decode_rows, row_bytes, &why) != 0) {
-      gate = false;
+      block = false;
       *error = "ignis_decode_graph_capture: " + why;
     }
   }
-  // The mapped hand-back rides the same block.
-  fn.ngram_gate.set_captured(gate, gate);
+  // The gate only where a round's rows may come from disk: with the whole table in RAM the host has
+  // them before the round could start, and the graphs stage them as before the gate. The mapped
+  // hand-back rides the block either way.
+  const bool gate = block && !fn.ngram_gate.rows_in_ram();
+  fn.ngram_gate.set_captured(gate, block);
   for (uint32_t width = 1; width <= fn.decode_lanes; ++width) {
     std::string failure;
     cudaGraph_t graph = nullptr;
@@ -1830,7 +1834,7 @@ int32_t capture_decode_graphs(ignis_model *model, ignis_seq_pool *pool, uint32_t
     bool ok = check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture",
                          &failure);
     if (ok) {
-      fn.ngram_gate.arm(gate, gate);
+      fn.ngram_gate.arm(gate, block);
       ok = run_round(model, fn, views.ctx, width, /*constrained=*/false, &failure) == 0;
       fn.ngram_gate.disarm();
       if (!ok) {

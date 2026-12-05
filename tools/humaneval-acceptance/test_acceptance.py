@@ -78,6 +78,34 @@ def test_a_load_that_read_another_config_file_or_says_none_is_named():
     assert "does not say" in acceptance.config_source_problem("plain text\n", "run/config.yaml")
 
 
+def test_mtbench_rows_are_two_turn_conversations_and_the_figure_is_grouped_by_turn_and_category():
+    import json
+    import os
+    import tempfile
+    line = {"question_id": 81, "category": "writing", "turns": ["first", "second"]}
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "question.jsonl")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(json.dumps(line) + "\n\n")
+        assert acceptance.load_rows(path, "mtbench") == [{"id": 81, "category": "writing", "turns": ["first", "second"]}]
+    body = acceptance.chat_body("m", [{"role": "user", "content": "x"}], 2048)
+    assert body["temperature"] == 0 and body["enable_thinking"] is True and body["max_tokens"] == 2048
+    assert acceptance.MAX_TOKENS == {"humaneval": 1024, "mtbench": 2048}
+    records = [
+        {"turn": 1, "category": "a", "completion_tokens": 10, "rounds": 2, "accepted": 6, "drafted": 14},
+        {"turn": 2, "category": "a", "completion_tokens": 9, "rounds": 3, "accepted": 4, "drafted": 21},
+        {"turn": 2, "category": "b", "completion_tokens": 8, "rounds": 2, "accepted": 4, "drafted": 14},
+    ]
+    assert acceptance.grouped(records, "turn")["1"]["tokens_a_round"] == 5
+    assert acceptance.grouped(records, "turn")["2"]["tokens_a_round"] == 17 / 5
+    assert acceptance.grouped(records, "category")["b"]["requests"] == 1
+
+
+def test_the_mtp_head_is_served_at_its_two_drafts():
+    cmd = acceptance.server_command("srv.exe", "m.ninfer", "c.yaml", 1, 2, spec="mtp")
+    assert cmd[cmd.index("--spec-backend") + 1] == "mtp" and cmd[cmd.index("--spec-draft-tokens") + 1] == "2"
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:

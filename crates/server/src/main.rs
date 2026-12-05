@@ -223,6 +223,8 @@ async fn main() {
         // GitHub #306: read through `EngineShape`, like the other load-shape
         // knobs.
         ngram_hot_bytes: _,
+        // GitHub #820: read through `EngineShape` too.
+        ngram_read_timeout_secs: _,
         // Spec vram-budget/03: the budget through `EngineShape`, the
         // location handed to the loader through `start_options`.
         kv_disk_bytes: _,
