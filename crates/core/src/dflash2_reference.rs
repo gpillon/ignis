@@ -26,7 +26,9 @@
 //!     {"text": "code0", "position": 1500, "anchor": 1234,
 //!      "drafts": [7 token ids],
 //!      "candidates": [[16 token ids] per draft column],
-//!      "scores": [[16 numbers] per draft column]}
+//!      "scores": [[16 numbers] per draft column],
+//!      "logits": [[16 numbers] per draft column],                       // optional
+//!      "runners_up": [[[token id, logit, score] x 16] per draft column]} // optional
 //!   ]
 //! }
 //! ```
@@ -38,17 +40,28 @@
 //! the head, in its descending order, and `scores[s][i]` is the selector's
 //! score of `candidates[s][i]` after the reference's own pick at column
 //! `s - 1` (after the anchor at column 0): the row its walk took `drafts[s]`
-//! from. Both are what the near-tie rule reads; a reference that has no
-//! scores cannot grant a near tie.
+//! from. `logits[s][i]` is the head's logit of `candidates[s][i]`, and
+//! `runners_up[s]` the next 16 tokens of the head's order, each with its
+//! logit and the score it would have had as a candidate. All are what the
+//! near-tie rule reads; a reference that leaves the optional ones out grants
+//! no near tie of the head's top 16.
 //!
 //! # The rule
 //!
 //! The drafts agree, or they agree up to a first column `s` where the
-//! reference rates ignis's pick within [`NEAR_TIE_ULPS`] BF16 ulps of its own:
-//! both among its candidates of column `s`, `scores[s][theirs] -
-//! scores[s][ours]` at most that many ulps of the larger score -- ADR 0056's
-//! near tie for a moved pick. Columns after the first difference follow other
-//! predecessors, so they are not compared.
+//! reference rates ignis's pick within [`NEAR_TIE_ULPS`] BF16 ulps of its own
+//! -- ADR 0056's near tie for a moved pick, in ulps of the larger value:
+//!
+//! - ignis's pick among its candidates of column `s`: `scores[s][theirs] -
+//!   scores[s][ours]` at most that many ulps;
+//! - ignis's pick a runner-up of the head (its top 16 holds the reference's
+//!   16th candidate instead): the 16th candidate's logit at most that many
+//!   ulps above the pick's, which the head's top 16 left out at a near tie,
+//!   and the pick's score as a candidate within that many ulps of the
+//!   reference's pick's.
+//!
+//! Columns after the first difference follow other predecessors, so they are
+//! not compared.
 
 use std::path::Path;
 
@@ -84,6 +97,11 @@ pub struct Record {
     pub drafts: Vec<u32>,
     pub candidates: Vec<Vec<u32>>,
     pub scores: Vec<Vec<f32>>,
+    /// The candidates' head logits, per column; empty where the file has none.
+    pub logits: Vec<Vec<f32>>,
+    /// The head's next 16 tokens per column, each with its logit and its score as a candidate;
+    /// empty where the file has none.
+    pub runners_up: Vec<Vec<(u32, f32, f32)>>,
 }
 
 /// A reference file's content.
@@ -132,11 +150,28 @@ impl Record {
             return differs("the reference lists no candidates or scores for the column".to_owned());
         };
         let at = |token: u32| candidates.iter().position(|&c| c == token);
-        let (Some(t), Some(o)) = (at(theirs), at(mine)) else {
-            return differs(format!("{mine} is not among the reference's candidates of the column"));
+        let Some(t) = at(theirs) else {
+            return differs(format!("the reference's pick {theirs} is not among its own candidates"));
         };
-        let (st, so) = (scores[t], scores[o]);
-        let gap_ulps = (st - so) / bf16_ulp(st.abs().max(so.abs()));
+        let ulps = |high: f32, low: f32| (high - low) / bf16_ulp(high.abs().max(low.abs()));
+        let st = scores[t];
+        let so = match at(mine) {
+            Some(o) => scores[o],
+            None => {
+                // A runner-up of the head: its top 16 left the pick out at a near tie.
+                let runner = self.runners_up.get(column).and_then(|r| r.iter().find(|(id, _, _)| *id == mine));
+                let last = self.logits.get(column).and_then(|l| l.get(CANDIDATES - 1));
+                let (Some(&(_, logit, score)), Some(&last)) = (runner, last) else {
+                    return differs(format!("{mine} is not among the reference's candidates of the column, nor its runners-up"));
+                };
+                let left_out = ulps(last, logit);
+                if left_out > NEAR_TIE_ULPS {
+                    return differs(format!("the reference's head rates {mine} {left_out} BF16 ulps below its 16th candidate"));
+                }
+                score
+            }
+        };
+        let gap_ulps = ulps(st, so);
         if gap_ulps <= NEAR_TIE_ULPS {
             Verdict::NearTie { column, ours: mine, theirs, gap_ulps }
         } else {
@@ -208,6 +243,24 @@ impl Reference {
                 let row = row.filter(|row| row.len() == CANDIDATES).ok_or(format!("{at} column {s}'s scores are not {CANDIDATES} numbers"))?;
                 scores.push(row);
             }
+            let mut logits = Vec::new();
+            if record.get("logits").is_some_and(|v| !v.is_null()) {
+                for (s, column) in columns("logits")?.iter().enumerate() {
+                    let row: Option<Vec<f32>> = column.as_array().and_then(|a| a.iter().map(|v| v.as_f64().map(|x| x as f32)).collect());
+                    logits.push(row.filter(|row| row.len() == CANDIDATES).ok_or(format!("{at} column {s}'s logits are not {CANDIDATES} numbers"))?);
+                }
+            }
+            let mut runners_up = Vec::new();
+            if record.get("runners_up").is_some_and(|v| !v.is_null()) {
+                for (s, column) in columns("runners_up")?.iter().enumerate() {
+                    let entry = |v: &Value| -> Option<(u32, f32, f32)> {
+                        let e = v.as_array().filter(|e| e.len() == 3)?;
+                        Some((u32::try_from(e[0].as_u64()?).ok()?, e[1].as_f64()? as f32, e[2].as_f64()? as f32))
+                    };
+                    let row: Option<Vec<(u32, f32, f32)>> = column.as_array().and_then(|a| a.iter().map(entry).collect());
+                    runners_up.push(row.ok_or(format!("{at} column {s}'s runners-up are not [token, logit, score] triples"))?);
+                }
+            }
             records.push(Record {
                 text: field(record, "text", &at)?.as_str().ok_or(format!("{at}'s text is no name"))?.to_owned(),
                 position: field(record, "position", &at)?.as_u64().ok_or(format!("{at}'s position is no position"))?,
@@ -215,6 +268,8 @@ impl Reference {
                 drafts,
                 candidates,
                 scores,
+                logits,
+                runners_up,
             });
         }
         Ok(Self { provenance, window, records })
@@ -232,8 +287,17 @@ impl Reference {
             .records
             .iter()
             .map(|r| {
-                json!({"text": r.text, "position": r.position, "anchor": r.anchor, "drafts": r.drafts,
-                       "candidates": r.candidates, "scores": r.scores})
+                let runners: Vec<Vec<Value>> =
+                    r.runners_up.iter().map(|c| c.iter().map(|&(id, logit, score)| json!([id, logit, score])).collect()).collect();
+                let mut record = json!({"text": r.text, "position": r.position, "anchor": r.anchor, "drafts": r.drafts,
+                                        "candidates": r.candidates, "scores": r.scores});
+                if !r.logits.is_empty() {
+                    record["logits"] = json!(r.logits);
+                }
+                if !r.runners_up.is_empty() {
+                    record["runners_up"] = json!(runners);
+                }
+                record
             })
             .collect();
         let p = &self.provenance;
@@ -257,7 +321,13 @@ mod tests {
         scores[1][0] = 20.0;
         scores[1][1] = 20.0 - 2.0 * 0.125;
         scores[1][2] = 20.0 - 40.0 * 0.125;
-        Record { text: "t".into(), position: 9, anchor: 5, drafts: vec![0, 100, 200], candidates, scores }
+        // Column 1's head: its 16th candidate at 10.0; runner-up 900 at 10.0 - 3 ulps (one ulp at 10 is
+        // 0.0625) scoring 20.0 - 1 ulp as a candidate, 901 at 3 ulps scoring far below, 902 at 30 ulps.
+        let mut logits = vec![vec![12.0f32; 16]; 3];
+        logits[1][15] = 10.0;
+        let mut runners_up = vec![Vec::new(); 3];
+        runners_up[1] = vec![(900, 10.0 - 3.0 * 0.0625, 20.0 - 0.125), (901, 10.0 - 3.0 * 0.0625, 10.0), (902, 10.0 - 30.0 * 0.0625, 25.0)];
+        Record { text: "t".into(), position: 9, anchor: 5, drafts: vec![0, 100, 200], candidates, scores, logits, runners_up }
     }
 
     /// The drafts agree, or part at a first column the reference rates as a
@@ -275,6 +345,13 @@ mod tests {
         let outside = r.verdict(&[999, 100, 200]);
         assert!(matches!(&outside, Verdict::Differs { column: 0, why, .. } if why.contains("not among")), "{outside:?}");
         assert!(!outside.holds());
+        // A runner-up the head's top 16 left out at a near tie, scoring as a candidate within one.
+        assert!(matches!(r.verdict(&[0, 900, 1]), Verdict::NearTie { column: 1, ours: 900, .. }));
+        // Left out at a near tie, but scoring far below the reference's pick; left out far below.
+        let low = r.verdict(&[0, 901, 1]);
+        assert!(matches!(&low, Verdict::Differs { why, .. } if why.contains("above ignis's")), "{low:?}");
+        let far_out = r.verdict(&[0, 902, 1]);
+        assert!(matches!(&far_out, Verdict::Differs { why, .. } if why.contains("below its 16th")), "{far_out:?}");
     }
 
     /// The file round-trips, and one that is not this format, or whose record

@@ -64,11 +64,11 @@ fn text(name: &str) -> Option<Vec<u32>> {
 }
 
 fn engine(decode_lanes: u32, max_context_tokens: u32) -> Option<FlashNextEngine> {
-    engine_with(decode_lanes, max_context_tokens, true)
+    engine_with(decode_lanes, max_context_tokens, true, EngineOptions::default().prefill_chunk_tokens)
 }
 
-/// [`engine`], its rounds replayed from captured graphs or run eagerly.
-fn engine_with(decode_lanes: u32, max_context_tokens: u32, capture_graphs: bool) -> Option<FlashNextEngine> {
+/// [`engine`], its rounds replayed from captured graphs or run eagerly, at a prefill chunk.
+fn engine_with(decode_lanes: u32, max_context_tokens: u32, capture_graphs: bool, prefill_chunk_tokens: u32) -> Option<FlashNextEngine> {
     let dir = path_of("IGNIS_QWEN4_DIR", QWEN4_DIR);
     let speculation = FlashNextSpeculation::new(SpeculativeBackend::Dflash2, DRAFTS, 0).expect("valid");
     let options = EngineOptions {
@@ -76,6 +76,7 @@ fn engine_with(decode_lanes: u32, max_context_tokens: u32, capture_graphs: bool)
         decode_lanes,
         speculation: Some(speculation),
         capture_graphs,
+        prefill_chunk_tokens,
         ..EngineOptions::default()
     };
     match FlashNextEngine::load(&dir, options) {
@@ -105,6 +106,8 @@ fn record_of(proposal: &Dflash2Proposal, position: u64, anchor: u32) -> Record {
         drafts: proposal.drafts.iter().map(|&d| d as u32).collect(),
         candidates: (0..window).map(|c| proposal.candidates(c).iter().map(|&t| t as u32).collect()).collect(),
         scores,
+        logits: proposal.candidate_logits.chunks_exact(TOP_K).map(<[f32]>::to_vec).collect(),
+        runners_up: Vec::new(),
     }
 }
 
@@ -273,7 +276,7 @@ fn the_program_feeds_the_drafter_while_it_reads_a_prompt_and_in_a_verify_round()
     };
 
     // Run eagerly, the same rounds commit the same tokens: the graphs replay what the eager rounds run.
-    let Some(eager) = engine_with(2, 8192, false) else { return };
+    let Some(eager) = engine_with(2, 8192, false, EngineOptions::default().prefill_chunk_tokens) else { return };
     assert_eq!(eager.verify_graphs_ready().expect("stats"), 0, "an eager load captures nothing");
     let run = eager.generate_speculative(&prompts, TOKENS, None).expect("drafting with DFlash2, eagerly");
     assert_eq!(run.tokens, on, "the eager rounds' text");
@@ -301,15 +304,38 @@ fn ignis_proposes_the_reference_drafts_on_the_recorded_texts() {
     let mut names: Vec<&str> = reference.records.iter().map(|r| r.text.as_str()).collect();
     names.dedup();
     let longest = names.iter().filter_map(|name| text(name)).map(|t| t.len()).max().unwrap_or(0) as u32;
-    let Some(mut engine) = engine(1, longest.next_multiple_of(2048).max(4096)) else { return };
+    // The dump's route to each position (`examples/qwen4_dflash2_taps.rs`): one prefill from the
+    // text's start in chunks of 2,048, so that the window holds the taps the reference read, up to
+    // what a chunk's rows owe to its length.
+    let Some(mut engine) = engine_with(1, longest.next_multiple_of(2048).max(4096), true, 2048) else { return };
 
     let (mut same, mut ties, mut differs, mut skipped) = (0usize, 0usize, Vec::new(), 0usize);
     let (mut ours_confirmed, mut theirs_confirmed) = (0usize, 0usize);
+    // How far ignis's head logits sit from the reference's on the tokens both list, by draft
+    // column, in BF16 ulps: each column's head reads the block's hidden alone, whatever the walk.
+    let mut drift: Vec<Vec<f32>> = vec![Vec::new(); DRAFTS as usize];
+    // The same, between two of ignis's own routes to a proposal: the text read from its start to
+    // one position at a time, and read in pieces ending at each record's position -- how far the
+    // program's own chunking alone moves them, under the hq-e8-2b KV that read the dump.
+    let mut floor: Vec<Vec<f32>> = vec![Vec::new(); DRAFTS as usize];
+    let gap_of = |a: f32, b: f32| (a - b).abs() / bf16_ulp(a.abs().max(b.abs()));
     for name in names {
         let Some(tokens) = text(name) else { return };
         let records: Vec<&Record> = reference.records.iter().filter(|r| r.text == name).collect();
         let cuts: Vec<usize> = records.iter().map(|r| r.position as usize).collect();
-        let proposals = engine.dflash2_proposals(&tokens, &cuts).expect("the readouts");
+        let pieces = engine.dflash2_proposals(&tokens, &cuts).expect("the readouts in pieces");
+        let mut proposals = Vec::with_capacity(cuts.len());
+        for (&cut, (_, pieced)) in cuts.iter().zip(&pieces) {
+            let (anchor, whole) = engine.dflash2_proposals(&tokens, &[cut]).expect("a readout from the start").remove(0);
+            for (column, spread) in floor.iter_mut().enumerate() {
+                for (i, &token) in pieced.candidates(column).iter().enumerate() {
+                    if let Some(j) = whole.candidates(column).iter().position(|&t| t == token) {
+                        spread.push(gap_of(pieced.candidate_logits[column * TOP_K + i], whole.candidate_logits[column * TOP_K + j]));
+                    }
+                }
+            }
+            proposals.push((anchor, whole));
+        }
         for (record, (anchor, proposal)) in records.iter().zip(proposals) {
             if anchor != record.anchor {
                 skipped += 1;
@@ -320,10 +346,36 @@ fn ignis_proposes_the_reference_drafts_on_the_recorded_texts() {
             let next = &tokens[(record.position as usize + 1).min(tokens.len())..];
             ours_confirmed += confirmed(&ours, next);
             theirs_confirmed += confirmed(&record.drafts, next);
+            for (column, spread) in drift.iter_mut().enumerate() {
+                let theirs = |token: i32| {
+                    let token = token as u32;
+                    let listed = record.candidates[column].iter().position(|&c| c == token).map(|i| record.logits[column][i]);
+                    listed.or_else(|| record.runners_up[column].iter().find(|r| r.0 == token).map(|r| r.1))
+                };
+                for (i, &token) in proposal.candidates(column).iter().enumerate() {
+                    if let Some(reference) = theirs(token) {
+                        spread.push(gap_of(proposal.candidate_logits[column * TOP_K + i], reference));
+                    }
+                }
+            }
             match record.verdict(&ours) {
                 Verdict::Same => same += 1,
-                Verdict::NearTie { .. } => ties += 1,
-                verdict => differs.push(format!("{name} at {}: ours {ours:?}, theirs {:?}: {verdict:?}", record.position, record.drafts)),
+                tie @ Verdict::NearTie { .. } => {
+                    ties += 1;
+                    println!("{name} at {}: {tie:?}", record.position);
+                }
+                verdict => {
+                    // ignis's own view of the column: its candidates, their head logits and its walk's scores.
+                    let mine = record_of(&proposal, record.position, anchor);
+                    let column = match verdict {
+                        Verdict::Differs { column, .. } => column,
+                        _ => 0,
+                    };
+                    differs.push(format!(
+                        "{name} at {}: ours {ours:?}, theirs {:?}: {verdict:?}; ignis's column {column}: candidates {:?}, logits {:?}, scores {:?}",
+                        record.position, record.drafts, mine.candidates[column], mine.logits[column], mine.scores[column]
+                    ));
+                }
             }
         }
     }
@@ -337,6 +389,19 @@ fn ignis_proposes_the_reference_drafts_on_the_recorded_texts() {
         ours_confirmed as f64 / compared.max(1) as f64,
         theirs_confirmed as f64 / compared.max(1) as f64
     );
+    for (what, table) in [("ignis and the reference", &mut drift), ("two of ignis's own routes", &mut floor)] {
+        for (column, spread) in table.iter_mut().enumerate() {
+            spread.sort_by(f32::total_cmp);
+            let at = |q: f64| spread.get(((spread.len() as f64 - 1.0) * q) as usize).copied().unwrap_or(f32::NAN);
+            println!(
+                "{what}, draft column {column}: head logits apart by a median {:.1}, 90th percentile {:.1}, most {:.1}                  BF16 ulps over {} shared tokens",
+                at(0.5),
+                at(0.9),
+                at(1.0),
+                spread.len()
+            );
+        }
+    }
     for line in &differs {
         println!("{line}");
     }

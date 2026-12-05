@@ -392,9 +392,19 @@ fn forward(d: &Drafter, layers: &[Layer], win: &Window, embed: &Matrix, anchor: 
     rmsnorm(&residual[hidden..], hidden, &final_norm, eps)
 }
 
-/// The selector over the head's top-16 of each draft column: the drafts, the candidates and the
-/// rows of scores the walk took them from.
-fn select(d: &Drafter, head: &Matrix, hidden: &[f64], anchor: u32) -> Result<(Vec<u32>, Vec<Vec<u32>>, Vec<Vec<f32>>), String> {
+/// What the selector chose for one proposal, per draft column: its draft, its candidates with
+/// their scores after its predecessor and their head logits, and the head's next 16 tokens with
+/// their logits and scores.
+struct Selection {
+    drafts: Vec<u32>,
+    candidates: Vec<Vec<u32>>,
+    scores: Vec<Vec<f32>>,
+    logits: Vec<Vec<f32>>,
+    runners_up: Vec<Vec<(u32, f32, f32)>>,
+}
+
+/// The selector over the head's top-16 of each draft column, and its walk.
+fn select(d: &Drafter, head: &Matrix, hidden: &[f64], anchor: u32) -> Result<Selection, String> {
     let g = &d.g;
     let h = g.hidden as usize;
     let cols = columns(hidden, h);
@@ -409,7 +419,7 @@ fn select(d: &Drafter, head: &Matrix, hidden: &[f64], anchor: u32) -> Result<(Ve
         m.row(token as usize, &mut row);
         row
     };
-    let (mut drafts, mut candidates, mut rows) = (Vec::new(), Vec::new(), Vec::new());
+    let mut out = Selection { drafts: Vec::new(), candidates: Vec::new(), scores: Vec::new(), logits: Vec::new(), runners_up: Vec::new() };
     let mut previous: Vec<u32> = vec![anchor; CANDIDATES];
     let mut pred = 0usize;
     for (s, column) in logits.iter().enumerate() {
@@ -417,21 +427,23 @@ fn select(d: &Drafter, head: &Matrix, hidden: &[f64], anchor: u32) -> Result<(Ve
         order.sort_by(|&a, &b| column[b as usize].total_cmp(&column[a as usize]).then(a.cmp(&b)));
         let top: Vec<u32> = order[..CANDIDATES].to_vec();
         let pred_code = code(&predecessor, previous[pred]);
-        let scores: Vec<f64> = top
-            .iter()
-            .map(|&token| {
-                let succ = code(&successor, token);
-                column[token as usize] + (0..rank).map(|e| succ[e] * pred_code[e] * projected[s][e]).sum::<f64>()
-            })
-            .collect();
+        let score = |token: u32| {
+            let succ = code(&successor, token);
+            column[token as usize] + (0..rank).map(|e| succ[e] * pred_code[e] * projected[s][e]).sum::<f64>()
+        };
+        let scores: Vec<f64> = top.iter().map(|&token| score(token)).collect();
         let best = (0..CANDIDATES).fold(0, |best, i| if scores[i] > scores[best] { i } else { best });
-        drafts.push(top[best]);
-        rows.push(scores.iter().map(|&x| x as f32).collect());
-        candidates.push(top.clone());
+        out.drafts.push(top[best]);
+        out.scores.push(scores.iter().map(|&x| x as f32).collect());
+        out.logits.push(top.iter().map(|&t| column[t as usize] as f32).collect());
+        out.runners_up.push(
+            order[CANDIDATES..2 * CANDIDATES].iter().map(|&t| (t, column[t as usize] as f32, score(t) as f32)).collect(),
+        );
+        out.candidates.push(top.clone());
         previous = top;
         pred = best;
     }
-    Ok((drafts, candidates, rows))
+    Ok(out)
 }
 
 fn read_u32s(path: &Path) -> Result<Vec<u32>, String> {
@@ -482,9 +494,18 @@ fn run(taps_dir: &Path, out: &Path, per_text: usize, threads: usize) -> Result<(
         for &position in &positions {
             let anchor = tokens[position];
             let hidden = forward(&d, &layers, &win, &embed, anchor, position);
-            let (drafts, candidates, scores) = select(&d, &head, &hidden, anchor)?;
-            eprintln!("{name} at {position}: anchor {anchor}, drafts {drafts:?}, text {:?}", &tokens[position + 1..(position + 1 + drafts.len()).min(tokens.len())]);
-            records.push(Record { text: name.to_owned(), position: position as u64, anchor, drafts, candidates, scores });
+            let s = select(&d, &head, &hidden, anchor)?;
+            eprintln!("{name} at {position}: anchor {anchor}, drafts {:?}, text {:?}", s.drafts, &tokens[position + 1..(position + 1 + s.drafts.len()).min(tokens.len())]);
+            records.push(Record {
+                text: name.to_owned(),
+                position: position as u64,
+                anchor,
+                drafts: s.drafts,
+                candidates: s.candidates,
+                scores: s.scores,
+                logits: s.logits,
+                runners_up: s.runners_up,
+            });
         }
         eprintln!("{name}: {} positions in {:.0} s", positions.len(), started.elapsed().as_secs_f64());
     }
