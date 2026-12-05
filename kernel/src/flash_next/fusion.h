@@ -31,6 +31,11 @@ enum class Fusion : int32_t {
   // launch at 1-8 rows, at one row the up launch a programmatic dependent of the down launch
   // (hc.cu's overlap route)                                                    IGNIS_FN_HC_OVERLAP_FUSED
   HcOverlap,
+  // QsaBranch's half for a verify call too (qsa_decode.h), while QsaBranch is on IGNIS_FN_QSA_BRANCH_VERIFY
+  QsaBranchVerify,
+  // GdnChain's chain for a verify call too, its records written as the vendored replay record writes
+  // them (gdn_decode.h), while GdnChain is on                                 IGNIS_FN_GDN_CHAIN_VERIFY
+  GdnChainVerify,
   kCount
 };
 

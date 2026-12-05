@@ -44,14 +44,13 @@ bool fp8_shaped(const Linear &l, int32_t rows, int32_t cols) {
 
 const char *last_cuda_error() { return cudaGetErrorString(cudaGetLastError()); }
 
-}  // namespace
-
-bool decode_half_admits(const Geometry &g, const Kv &kv, const QsaWeights &w, const Batch &batch) {
+// The half's terms but for the call's shape (decode_half_admits, verify_half_admits).
+bool half_fits(const Geometry &g, const Kv &kv, const QsaWeights &w, const Batch &batch) {
   return check_geometry(g) == nullptr && sparse::check_geometry(g) == nullptr && ix::check_geometry(g) == nullptr &&
          kv.kv_format == IGNIS_KV_FORMAT_HQ_E8_2B && kv.k != nullptr && kv.v != nullptr && kv.k_meta != nullptr &&
          kv.v_meta != nullptr && kv.block_tables != nullptr && kv.logical_pages > 0 && kv.slots > 0 &&
          (kv.residual_k == nullptr) == (kv.ring == nullptr) && (kv.residual_k == nullptr) == (kv.residual_v == nullptr) &&
-         batch.verify == nullptr && batch.tokens == 1 && batch.lanes >= 1 && batch.lanes <= kMaxDecodeLanes &&
+         batch.lanes >= 1 && batch.lanes <= kMaxDecodeLanes &&
          batch.slots != nullptr && batch.positions != nullptr && batch.rope_positions == nullptr &&
          batch.max_visible > g.dense_threshold() && batch.rows() <= IGNIS_FP8_GEMV_MAX_TOKENS &&
          fp8_shaped(w.q_proj, q_proj_width(g.q_heads), g.hidden) && fp8_shaped(w.k_proj, kKvWidth, g.hidden) &&
@@ -63,14 +62,29 @@ bool decode_half_admits(const Geometry &g, const Kv &kv, const QsaWeights &w, co
              2 * aligned(sparse::listed_hq_bytes(g, batch.rows()));
 }
 
+}  // namespace
+
+bool decode_half_admits(const Geometry &g, const Kv &kv, const QsaWeights &w, const Batch &batch) {
+  return batch.verify == nullptr && batch.tokens == 1 && half_fits(g, kv, w, batch);
+}
+
 bool decode_half_taken(const Geometry &g, const Kv &kv, const QsaWeights &w, const Batch &batch) {
   return fused(Fusion::QsaBranch) && decode_half_admits(g, kv, w, batch);
+}
+
+bool verify_half_admits(const Geometry &g, const Kv &kv, const QsaWeights &w, const Batch &batch) {
+  return batch.verify != nullptr && batch.verify->indexer_keys != nullptr && batch.tokens >= 2 &&
+         batch.rows() <= batch.verify->rows && half_fits(g, kv, w, batch);
+}
+
+bool verify_half_taken(const Geometry &g, const Kv &kv, const QsaWeights &w, const Batch &batch) {
+  return fused(Fusion::QsaBranch) && fused(Fusion::QsaBranchVerify) && verify_half_admits(g, kv, w, batch);
 }
 
 int32_t run_decode(const Geometry &g, const Kv &kv, const indexer::Paged &paged, const indexer::Rope &rope,
                    const QsaWeights &w, const Batch &batch, const void *x, const Selection &selection, void *y,
                    ninfer::DeviceArena &scratch, cudaStream_t stream, const SideBranch &side,
-                   const DecodeRoute &route) {
+                   const DecodeRoute &route, int32_t attn_ordinal) {
   // Once anything is forked, the side branch holds work the stream has not waited for: every
   // return after that joins it first.
   bool side_open = false;
@@ -94,11 +108,12 @@ int32_t run_decode(const Geometry &g, const Kv &kv, const indexer::Paged &paged,
   if ((route.fork || route.post) && (side.stream == nullptr || side.fork == nullptr || side.join == nullptr)) {
     return fail("the route needs the side branch");
   }
-  if (!decode_half_admits(g, kv, w, batch)) {
+  if (!decode_half_admits(g, kv, w, batch) && !verify_half_admits(g, kv, w, batch)) {
     return fail("a call of 1.." + std::to_string(kMaxDecodeLanes) +
-                " lanes of one token past dense_threshold(), no verify records or span axes, hq-e8-2b K/V and FP8 "
-                "q/k/v only");
+                " lanes of one token, or a verify call's columns with its records, past dense_threshold(), no span "
+                "axes, hq-e8-2b K/V and FP8 q/k/v only");
   }
+  if (batch.verify != nullptr && attn_ordinal < 0) return fail("a verify call names its attention layer");
   if (selection.dense || selection.tokens == nullptr || selection.counts == nullptr || x == nullptr || y == nullptr ||
       paged.block_tables == nullptr || paged.block_keys == nullptr || paged.tail_keys == nullptr) {
     return fail("a dense selection, or null activations, lists or indexer section");
@@ -135,11 +150,30 @@ int32_t run_decode(const Geometry &g, const Kv &kv, const indexer::Paged &paged,
       ix_stream = side.stream;
     }
     if (fn_linear(w.indexer.qk_proj, x, rows, qk, false, scratch, ix_stream) != 0) return fail(fn_last_error());
+    // A verify call's raw keys, copied out as indexer::run copies them (the commit rebuilds the tail
+    // of the frontier it keeps from these, verify.h).
+    if (batch.verify != nullptr) {
+      const std::size_t head_bytes = static_cast<std::size_t>(g.indexer_head_dim) * 2;
+      const std::size_t key_bytes = static_cast<std::size_t>(g.indexer_kv_heads) * head_bytes;
+      const std::size_t qk_pitch = static_cast<std::size_t>(g.indexer_heads + g.indexer_kv_heads) * head_bytes;
+      const auto *keys = static_cast<const unsigned char *>(qk) + static_cast<std::size_t>(g.indexer_heads) * head_bytes;
+      void *record = static_cast<unsigned char *>(batch.verify->indexer_keys) +
+                     static_cast<std::size_t>(attn_ordinal) * batch.verify->indexer_layer_bytes;
+      if (cudaMemcpy2DAsync(record, key_bytes, keys, qk_pitch, key_bytes, r, cudaMemcpyDeviceToDevice, ix_stream) !=
+          cudaSuccess) {
+        return fail(std::string("recording the verify keys: ") + last_cuda_error());
+      }
+    }
     ix::Status ist = ix::append_keys(g, paged, rope, w.indexer.k_norm, batch, qk, ix_stream);
-    if (ist == nullptr) ist = ix::prepare_queries(g, rope, w.indexer.q_norm, batch, 0, rows, qk, iq, ix_stream);
-    if (ist == nullptr) ist = ix::score(g, paged, batch, 0, rows, iq, max_blocks, scores, max_blocks, ix_stream);
-    if (ist == nullptr) {
-      ist = ix::select_blocks(g, batch, 0, rows, scores, max_blocks, selection.tokens, selection.counts, ix_stream);
+    // The selection: a decode call's rows in one wave, a verify call's lane by lane, as
+    // indexer::select waves them (a score tile shares one lane's keys).
+    const int32_t span = batch.tokens == 1 ? rows : batch.tokens;
+    for (int32_t first = 0; ist == nullptr && first < rows; first += span) {
+      ist = ix::prepare_queries(g, rope, w.indexer.q_norm, batch, first, span, qk, iq, ix_stream);
+      if (ist == nullptr) ist = ix::score(g, paged, batch, first, span, iq, max_blocks, scores, max_blocks, ix_stream);
+      if (ist == nullptr) {
+        ist = ix::select_blocks(g, batch, first, span, scores, max_blocks, selection.tokens, selection.counts, ix_stream);
+      }
     }
     if (ist != nullptr) return fail(ist);
     if (route.fork && cudaEventRecord(side.join, side.stream) != cudaSuccess) {
@@ -215,7 +249,8 @@ bool fn_qsa_decode_half_admits(const Context &ctx, int32_t attn_ordinal, const Q
     return false;
   }
   qsa::Kv kv;
-  return qsa::pool_kv(ctx, attn_ordinal, &kv).empty() && qsa::decode_half_taken(ctx.g, kv, w, batch);
+  return qsa::pool_kv(ctx, attn_ordinal, &kv).empty() &&
+         (qsa::decode_half_taken(ctx.g, kv, w, batch) || qsa::verify_half_taken(ctx.g, kv, w, batch));
 }
 
 int32_t fn_qsa_decode_half(const Context &ctx, int32_t attn_ordinal, const QsaWeights &w, const Batch &batch,
@@ -231,7 +266,7 @@ int32_t fn_qsa_decode_half(const Context &ctx, int32_t attn_ordinal, const QsaWe
     return -1;
   }
   return qsa::run_decode(ctx.g, kv, indexer::paged_of(ctx, attn_ordinal), indexer::rope_from(ctx.rope), w, batch, x,
-                         selection, y, scratch, stream, side);
+                         selection, y, scratch, stream, side, qsa::DecodeRoute{}, attn_ordinal);
 }
 
 }  // namespace ignis::flash_next

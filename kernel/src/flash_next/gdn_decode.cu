@@ -14,6 +14,10 @@
 //   functions (as verify.cu's fold runs them), one call per group of four value rows -- a value
 //   row's transition and readout read only its own state, the key, its value and the head's gate;
 // - the gated norm: gdn.cu's gated_norm_kernel, one warp per (lane, value head).
+// A verify call's form (run_verify) restates the same at its columns: the convolution as
+// conv_kernel's keep_taps call over a lane's columns, the conv inputs recorded as gdn::run copies
+// them, and the recurrence as the vendored replay record's (recurrent.cuh's Record mode) with its
+// records' stores; test_flash_next_verify holds it to gdn::run bit for bit.
 // A producer's output is read with plain loads after the wait, never through the read-only
 // cache. A kernel releases its dependent at entry only on the pdl route (`release`): the vendored
 // recurrence launches as a programmatic dependent on every route, so a plain route must not
@@ -201,12 +205,31 @@ struct ProjArgs {
   const __nv_bfloat16 *a_log, *dt_bias;
   float *g, *beta;
   bool release;
+  // A verify call's (kVerify): its columns a lane (token t is lane t / columns' column t % columns)
+  // and the layer's conv-input record [tokens][conv channels].
+  int32_t columns;
+  __nv_bfloat16 *conv_record;
 };
 
+// A verify call's convolution input i (0..2, oldest first) at column j of a lane: the projection of
+// its column j - 3 + i -- `rounded(column)`, that column's BF16 output -- or, before its first
+// column, tap j + i: conv_kernel's u at one thread's chunk 0.
+template <class Rounded>
+__device__ __forceinline__ void verify_conv_inputs(const float (&old)[kConvStateTaps], int j, Rounded rounded,
+                                                   float (&u)[kConvStateTaps]) {
+#pragma unroll
+  for (int i = 0; i < kConvStateTaps; ++i) {
+    const int column = j - kConvStateTaps + i;
+    u[i] = column >= 0 ? __bfloat162float(rounded(column)) : old[j + i];
+  }
+}
+
 // kFused: a qkv row's epilogue is its channel's convolution (the taps rewritten in place), an a
-// row's g, a b row's beta; z is stored either way.
-template <class M, bool kFused>
+// row's g, a b row's beta; z is stored either way. kVerify (fused only): a verify call's, the
+// convolution over the lane's columns, the taps left and the projection recorded.
+template <class M, bool kFused, bool kVerify = false>
 __global__ void __launch_bounds__(kGemvThreads) proj_kernel(const __grid_constant__ ProjArgs p) {
+  static_assert(kFused || !kVerify, "a verify call's projections are the fused route's");
   if (p.release) ignis::pdl::launch_dependents();
   const int lane = static_cast<int>(threadIdx.x & 31);
   const int row = static_cast<int>(blockIdx.x) * kGemvWarps + static_cast<int>(threadIdx.x >> 5);
@@ -222,7 +245,7 @@ __global__ void __launch_bounds__(kGemvThreads) proj_kernel(const __grid_constan
   float a_log = 0.0F, dt_bias = 0.0F;
   if constexpr (kFused) {
     if (seg == 0 && lane < p.tokens) {
-      const int32_t slot = p.slots[lane];
+      const int32_t slot = p.slots[kVerify ? lane / p.columns : lane];
       if (slot < 0 || slot >= p.slot_count) __trap();
       tap = p.taps + static_cast<int64_t>(slot) * kConvStateTaps * M::kConvChannels + r;
       for (int32_t j = 0; j < kConvStateTaps; ++j) old[j] = __bfloat162float(tap[static_cast<int64_t>(j) * M::kConvChannels]);
@@ -245,8 +268,19 @@ __global__ void __launch_bounds__(kGemvThreads) proj_kernel(const __grid_constan
   }
   const float xt = __bfloat162float(out);
   if (seg == 0) {
-    *conv_out<M>(p.q, p.k, p.v, lane, r) = conv_token(cw, old, xt);
-    shift_taps<M>(tap, old, out);
+    if constexpr (kVerify) {
+      // Every lane holds every token's sum (row_sums' butterfly): the column's earlier ones here.
+      const int j = lane % p.columns;
+      float u[kConvStateTaps];
+      verify_conv_inputs(old, j, [&](int column) { return __float2bfloat16_rn(scaled(acc, scale, lane - j + column)); },
+                         u);
+      *conv_out<M>(p.q, p.k, p.v, lane, r) = conv_token(cw, u, xt);
+      p.conv_record[static_cast<size_t>(lane) * M::kConvChannels + r] = out;
+      (void)tap;  // the commit's fold writes the taps
+    } else {
+      *conv_out<M>(p.q, p.k, p.v, lane, r) = conv_token(cw, old, xt);
+      shift_taps<M>(tap, old, out);
+    }
   } else if (seg == 2) {
     p.g[lane * M::kValueHeads + r] = gate_g(xt, dt_bias, a_log);
   } else {
@@ -261,9 +295,10 @@ constexpr int32_t kPairRows = 2;
 constexpr int32_t kPairWarps = 2;
 constexpr int32_t kPairThreads = kPairWarps * 32;
 
-template <class M, bool kFused, int TOK>
+template <class M, bool kFused, int TOK, bool kVerify = false>
 __global__ void __launch_bounds__(kPairThreads) proj_paired_kernel(const __grid_constant__ ProjArgs p) {
   namespace fr = ignis::fp8_rows;
+  static_assert(kFused || !kVerify, "a verify call's projections are the fused route's");
   static_assert(M::kConvChannels % kPairRows == 0 && M::kValueWidth % kPairRows == 0 && M::kValueHeads % kPairRows == 0,
                 "a warp's rows are one segment's");
   static_assert(M::kProjRows % (kPairRows * kPairWarps) == 0, "the paired CTAs are whole");
@@ -290,7 +325,7 @@ __global__ void __launch_bounds__(kPairThreads) proj_paired_kernel(const __grid_
   float a_log = 0.0F, dt_bias = 0.0F;
   if constexpr (kFused) {
     if (seg == 0 && holds) {
-      const int32_t slot = p.slots[t];
+      const int32_t slot = p.slots[kVerify ? t / p.columns : t];
       if (slot < 0 || slot >= p.slot_count) __trap();
       tap = p.taps + static_cast<int64_t>(slot) * kConvStateTaps * M::kConvChannels + r;
       for (int32_t j = 0; j < kConvStateTaps; ++j) old[j] = __bfloat162float(tap[static_cast<int64_t>(j) * M::kConvChannels]);
@@ -316,8 +351,19 @@ __global__ void __launch_bounds__(kPairThreads) proj_paired_kernel(const __grid_
   }
   const float xt = __bfloat162float(out);
   if (seg == 0) {
-    *conv_out<M>(p.q, p.k, p.v, t, r) = conv_token(cw, old, xt);
-    shift_taps<M>(tap, old, out);
+    if constexpr (kVerify) {
+      // Every lane holds every (row, token) sum (finish's butterfly): row rr's earlier columns here.
+      const int j = t % p.columns;
+      float u[kConvStateTaps];
+      verify_conv_inputs(
+          old, j, [&](int column) { return __float2bfloat16_rn(fr::pick(acc, rr * TOK + t - j + column) * scale); }, u);
+      *conv_out<M>(p.q, p.k, p.v, t, r) = conv_token(cw, u, xt);
+      p.conv_record[static_cast<size_t>(t) * M::kConvChannels + r] = out;
+      (void)tap;  // the commit's fold writes the taps
+    } else {
+      *conv_out<M>(p.q, p.k, p.v, t, r) = conv_token(cw, old, xt);
+      shift_taps<M>(tap, old, out);
+    }
   } else if (seg == 2) {
     p.g[t * M::kValueHeads + r] = gate_g(xt, dt_bias, a_log);
   } else {
@@ -448,6 +494,94 @@ __global__ void __launch_bounds__(kWarps * 32) recurrence_kernel(const __grid_co
   }
 }
 
+// ---- the verify call's recurrence -------------------------------------------------------------
+
+struct RecordArgs {
+  RecurrenceArgs r;              // its q, k, v, g, beta, z rows [lanes * columns], the lane's (row's) slot
+  int32_t columns;               // columns a lane
+  const int32_t *valid;          // [lanes]: each lane's valid columns (1..columns), staged before the call
+  __nv_bfloat16 *key_record;     // the layer's: [lanes * columns][kQkHeads][kHeadDim]
+  __nv_bfloat16 *value_record;   // [lanes * columns][value heads][kHeadDim]
+  uint2 *gate_record;            // [lanes * columns][value heads]: {g, beta} bits
+};
+
+// CTA (value head, lane), kWarps warps over the head's value rows as recurrence_kernel's: the
+// vendored record mode's step (recurrent_bf16_body<Record>) over the lane's valid columns from the
+// slot's state, which stays as it is -- each warp the same per-row transitions and readouts, each
+// raw key stored by the head group's first head's warp 0, each value by its row's lane, each gate
+// by thread 0 -- the readouts meeting in shared memory, an invalid column's exact zero; then warp c
+// runs column c's gated norm.
+template <class M, int kWarps>
+__global__ void __launch_bounds__(kWarps * 32) record_kernel(const __grid_constant__ RecordArgs a) {
+  constexpr int kGroups = gd::kStateDim / gd::kDvPerWarp / kWarps;
+  static_assert(kGroups >= 1 && kGroups * gd::kDvPerWarp * kWarps == gd::kStateDim, "whole groups of four rows");
+  static_assert(kWarps >= kMaxTokens, "a warp per column for the gated norms");
+  const RecurrenceArgs &p = a.r;
+  if (p.release) ignis::pdl::launch_dependents();
+  __shared__ __align__(16) __nv_bfloat16 o[kMaxTokens][gd::kStateDim];
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  const int warp = static_cast<int>(threadIdx.x >> 5);
+  const int h = static_cast<int>(blockIdx.x);
+  const int seq = static_cast<int>(blockIdx.y);
+  const int qk = h / (M::kValueHeads / kQkHeads);
+  const auto dqk_base = static_cast<uint32_t>(lane * gd::kQkPerLane);
+  const int32_t slot = p.slots[seq];
+  if (slot < 0 || slot >= p.slot_count) __trap();
+  const float *head = p.states + static_cast<int64_t>(slot) * M::kSlotFloats + static_cast<int64_t>(h) * kStateFloats;
+  const auto dv_of = [&](int gi) { return static_cast<uint32_t>((gi * kWarps + warp) * gd::kDvPerWarp); };
+  __align__(16) float state[kGroups][gd::kDvPerWarp][gd::kQkPerLane];
+#pragma unroll
+  for (int gi = 0; gi < kGroups; ++gi) {
+#pragma unroll
+    for (int r = 0; r < gd::kDvPerWarp; ++r) {
+      gd::load_qk_lane(state[gi][r], head + static_cast<int64_t>(dv_of(gi) + r) * gd::kStateDim, dqk_base);
+    }
+  }
+  const int32_t valid = a.valid[seq];
+  ignis::pdl::wait();
+  const int64_t first = static_cast<int64_t>(seq) * a.columns;
+  const bool keys = warp == 0 && h % (M::kValueHeads / kQkHeads) == 0;
+  const auto key_at = [&](int64_t row) { return (row * kQkHeads + qk) * gd::kStateDim; };
+  gd::RawQkLane key = gd::load_raw_qk_lane(p.k + key_at(first), dqk_base);
+  if (keys) ninfer::ops::store_vec(a.key_record + key_at(first) + dqk_base, key.bits);
+  gd::normalize_qk_lane<true>(key.value, lane);
+  for (int32_t j = 0; j < valid; ++j) {
+    const int64_t row = first + j;
+    const int64_t unit = row * M::kValueHeads + h;
+    const gd::RawGatePair gate = gd::load_source_gate(p.g, p.beta, unit);
+    if (warp == 0 && lane == 0) a.gate_record[unit] = gate.bits;
+    const __nv_bfloat16 *values = p.v + unit * gd::kStateDim;
+#pragma unroll
+    for (int gi = 0; gi < kGroups; ++gi) {
+      const uint32_t dv = dv_of(gi);
+      const gd::RawValueLane value = gd::load_value_lane(values, lane, dv);
+      if (lane < gd::kDvPerWarp) a.value_record[unit * gd::kStateDim + dv + lane] = value.bits;
+      gd::apply_gdn_transition(state[gi], key.value, value.value, gate.g, gate.beta);
+    }
+    if (j + 1 < valid) {
+      key = gd::load_raw_qk_lane(p.k + key_at(row + 1), dqk_base);
+      if (keys) ninfer::ops::store_vec(a.key_record + key_at(row + 1) + dqk_base, key.bits);
+      gd::normalize_qk_lane<true>(key.value, lane);
+    }
+    const __nv_bfloat16 *query = p.q + key_at(row);
+#pragma unroll
+    for (int gi = 0; gi < kGroups; ++gi) {
+      gd::readout_and_store<true>(state[gi], query, o[j], dqk_base, dv_of(gi), lane, p.scale);
+    }
+  }
+  for (int32_t j = valid; j < a.columns; ++j) {
+#pragma unroll
+    for (int gi = 0; gi < kGroups; ++gi) {
+      if (lane < gd::kDvPerWarp) o[j][dv_of(gi) + lane] = __float2bfloat16(0.0f);
+    }
+  }
+  __syncthreads();
+  if (warp < a.columns) {
+    const int64_t unit = ((first + warp) * M::kValueHeads + h) * kHeadDim;
+    gated_norm_unit(o[warp], p.z + unit, p.norm, p.eps, p.out + unit, lane);
+  }
+}
+
 // ---- the out projection -----------------------------------------------------------------------
 
 struct OutArgs {
@@ -529,6 +663,20 @@ ProjKernel proj_paired(bool fused, int32_t rows) {
   case 6: return proj_paired_of<M, 6>(fused);
   case 7: return proj_paired_of<M, 7>(fused);
   default: return proj_paired_of<M, 8>(fused);
+  }
+}
+
+// A verify call's paired projections (fused) of `rows` tokens, 2..kMaxTokens (verify_chain_admits).
+template <class M>
+ProjKernel proj_paired_verify(int32_t rows) {
+  switch (rows) {
+  case 2: return proj_paired_kernel<M, true, 2, true>;
+  case 3: return proj_paired_kernel<M, true, 3, true>;
+  case 4: return proj_paired_kernel<M, true, 4, true>;
+  case 5: return proj_paired_kernel<M, true, 5, true>;
+  case 6: return proj_paired_kernel<M, true, 6, true>;
+  case 7: return proj_paired_kernel<M, true, 7, true>;
+  default: return proj_paired_kernel<M, true, 8, true>;
   }
 }
 
@@ -690,6 +838,103 @@ int32_t run_decode_dims(const Geometry &g, const State &state, const GdnWeights 
   }
 }
 
+// run_verify at the model M's dimensions.
+template <class M>
+int32_t run_verify_dims(const Geometry &g, const State &state, const GdnWeights &w, const Batch &batch, const void *x,
+                        void *y, ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t ordinal,
+                        const DecodeRoute &route) {
+  const int32_t warps = route.recurrence_warps;
+  try {
+    auto scope = scratch.scope();
+    const int32_t rows = batch.rows();
+    const auto r = static_cast<std::size_t>(rows);
+    // run_decode's buffers.
+    auto *qkv = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(r * M::kConvChannels * 2).data);
+    auto *split = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(r * M::kConvChannels * 2).data);
+    auto *z = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(r * M::kValueWidth * 2).data);
+    auto *a = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(r * M::kValueHeads * 2).data);
+    auto *b = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(r * M::kValueHeads * 2).data);
+    auto *gf = static_cast<float *>(scratch.alloc_bytes(r * M::kValueHeads * 4).data);
+    auto *beta = static_cast<float *>(scratch.alloc_bytes(r * M::kValueHeads * 4).data);
+    __nv_bfloat16 *q = split;
+    __nv_bfloat16 *k = q + r * kKeyWidth;
+    __nv_bfloat16 *v = k + r * kKeyWidth;
+    const VerifyRecords &record = *batch.verify;
+    const auto layer_at = [&](void *plane) {
+      return static_cast<unsigned char *>(plane) + static_cast<std::size_t>(ordinal) * record.gdn_layer_bytes;
+    };
+
+    ProjArgs pa{};
+    pa.w[0] = fp8_rows(w.in_proj_qkv);
+    pa.w[1] = fp8_rows(w.in_proj_z);
+    pa.w[2] = fp8_rows(w.in_proj_a);
+    pa.w[3] = fp8_rows(w.in_proj_b);
+    pa.y[0] = qkv;
+    pa.y[1] = z;
+    pa.y[2] = a;
+    pa.y[3] = b;
+    pa.x = static_cast<const __nv_bfloat16 *>(x);
+    pa.tokens = rows;
+    pa.conv = static_cast<const __nv_bfloat16 *>(w.conv);
+    pa.taps = static_cast<__nv_bfloat16 *>(state.conv);
+    pa.slots = batch.slots;
+    pa.slot_count = state.slots;
+    pa.q = q;
+    pa.k = k;
+    pa.v = v;
+    pa.a_log = static_cast<const __nv_bfloat16 *>(w.a_log);
+    pa.dt_bias = static_cast<const __nv_bfloat16 *>(w.dt_bias);
+    pa.g = gf;
+    pa.beta = beta;
+    pa.release = route.pdl;
+    pa.columns = batch.tokens;
+    pa.conv_record = reinterpret_cast<__nv_bfloat16 *>(layer_at(record.gdn_conv));
+    const int32_t form = ignis_fp8_linear_paired_form();
+    if (form < 0) {
+      fn_set_error(std::string("gdn verify chain: ") + ignis_fp8_linear_last_error());
+      return -1;
+    }
+    const bool paired = form == 1;
+    const cudaError_t proj_err =
+        paired ? ignis::pdl::launch(proj_paired_verify<M>(rows), dim3(M::kProjRows / (kPairRows * kPairWarps)),
+                                    dim3(kPairThreads), 0, stream, route.pdl, pa)
+               : ignis::pdl::launch(proj_kernel<M, true, true>, dim3(M::kProjRows / kGemvWarps), dim3(kGemvThreads), 0,
+                                    stream, route.pdl, pa);
+    if (!launched(proj_err, "the verify projections")) return -1;
+
+    const float scale = 1.0F / std::sqrt(static_cast<float>(kHeadDim));
+    RecordArgs ra{RecurrenceArgs{q, k, v, gf, beta, state.recurrent, batch.slots, state.slots, scale, z,
+                                 static_cast<const __nv_bfloat16 *>(w.norm), g.rms_norm_eps, qkv, route.pdl},
+                  batch.tokens,
+                  record.valid_columns,
+                  reinterpret_cast<__nv_bfloat16 *>(layer_at(record.gdn_key)),
+                  reinterpret_cast<__nv_bfloat16 *>(layer_at(record.gdn_value)),
+                  reinterpret_cast<uint2 *>(layer_at(record.gdn_gate))};
+    const dim3 grid(M::kValueHeads, static_cast<unsigned>(batch.lanes));
+    cudaError_t err = cudaSuccess;
+    if (warps == 8) {
+      err = ignis::pdl::launch(record_kernel<M, 8>, grid, dim3(8 * 32), 0, stream, route.pdl, ra);
+    } else if (warps == 16) {
+      err = ignis::pdl::launch(record_kernel<M, 16>, grid, dim3(16 * 32), 0, stream, route.pdl, ra);
+    } else {
+      err = ignis::pdl::launch(record_kernel<M, 32>, grid, dim3(32 * 32), 0, stream, route.pdl, ra);
+    }
+    if (!launched(err, "the verify recurrence")) return -1;
+
+    OutArgs oa{fp8_rows(w.out_proj), qkv, rows, static_cast<__nv_bfloat16 *>(y), route.pdl};
+    const cudaError_t out_err =
+        paired ? ignis::pdl::launch(out_paired<M>(rows), dim3(M::kHidden / (kPairRows * kPairWarps)), dim3(kPairThreads),
+                                    0, stream, route.pdl, oa)
+               : ignis::pdl::launch(out_kernel<M>, dim3(M::kHidden / kGemvWarps), dim3(kGemvThreads), 0, stream,
+                                    route.pdl, oa);
+    if (!launched(out_err, "the verify out projection")) return -1;
+    return 0;
+  } catch (const std::exception &e) {
+    fn_set_error(std::string("gdn verify chain: ") + e.what());
+    return -1;
+  }
+}
+
 }  // namespace
 
 bool decode_chain_admits(const Geometry &g, const GdnWeights &w, const Batch &batch) {
@@ -719,6 +964,42 @@ int32_t run_decode(const Geometry &g, const State &state, const GdnWeights &w, c
   return g.hidden == FlashNextDims::kHidden
              ? run_decode_dims<FlashNextDims>(g, state, w, batch, x, y, scratch, stream, route)
              : run_decode_dims<Qwen4Dims>(g, state, w, batch, x, y, scratch, stream, route);
+}
+
+bool verify_chain_admits(const Geometry &g, const GdnWeights &w, const Batch &batch) {
+  const VerifyRecords *record = batch.verify;
+  return check_geometry(g) == nullptr && (model_shaped<FlashNextDims>(g, w) || model_shaped<Qwen4Dims>(g, w)) &&
+         record != nullptr && record->valid_columns != nullptr && record->gdn_key != nullptr &&
+         record->gdn_value != nullptr && record->gdn_gate != nullptr && record->gdn_conv != nullptr &&
+         batch.tokens >= kMinRecordColumns && batch.lanes >= 1 && batch.lanes <= kMaxLanes &&
+         batch.rows() <= kMaxTokens && batch.rows() <= record->rows && batch.slots != nullptr && w.conv != nullptr &&
+         w.a_log != nullptr && w.dt_bias != nullptr && w.norm != nullptr;
+}
+
+int32_t run_verify(const Geometry &g, const State &state, const GdnWeights &w, const Batch &batch, const void *x,
+                   void *y, ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t ordinal,
+                   const DecodeRoute &route) {
+  if (!verify_chain_admits(g, w, batch)) {
+    fn_set_error("gdn verify chain: a verify call of 1.." + std::to_string(kMaxLanes) + " lanes of " +
+                 std::to_string(kMinRecordColumns) + " or more columns in at most " + std::to_string(kMaxTokens) +
+                 " rows with its records, " + kFlashNextHeads.model + "'s or " + kQwen4Heads.model +
+                 "'s hidden and value heads and FP8 projections only");
+    return -1;
+  }
+  if (x == nullptr || y == nullptr || state.conv == nullptr || state.recurrent == nullptr || state.slots <= 0 ||
+      ordinal < 0) {
+    fn_set_error("gdn verify chain: null activations or state, or no layer");
+    return -1;
+  }
+  const int32_t warps = route.recurrence_warps;
+  if (!route.fused || (warps != 8 && warps != 16 && warps != 32)) {
+    fn_set_error("gdn verify chain: the fused route, its recurrence at 8, 16 or 32 warps (got " +
+                 std::to_string(warps) + ")");
+    return -1;
+  }
+  return g.hidden == FlashNextDims::kHidden
+             ? run_verify_dims<FlashNextDims>(g, state, w, batch, x, y, scratch, stream, ordinal, route)
+             : run_verify_dims<Qwen4Dims>(g, state, w, batch, x, y, scratch, stream, ordinal, route);
 }
 
 }  // namespace ignis::flash_next::gdn

@@ -19,6 +19,19 @@
 // cards below compute capability 9.0). Every value is computed by the same operations in the
 // same order as gdn::run's, so the bits are its bits.
 //
+// A verify call (Batch::verify: k + 1 columns a lane, the state left as it is, the records the
+// commit's fold reads) runs the same three launches in its verify form, fused only:
+//   projections  the epilogue convolves a qkv channel at column j over the lane's columns j - 3 ..
+//                j - 1 (the warp holds every column's sum, rounded as that column's lane rounds it)
+//                or its taps, as conv_kernel's keep_taps call does, leaves the taps and stores the
+//                projection to the layer's conv-input record (gdn::run's copy of qkv);
+//   recurrence   one CTA per (value head, lane): the vendored replay record's per-token step
+//                (recurrent.cuh's Record mode) over the lane's valid columns from its slot's state,
+//                which it does not write, the raw keys, values and gates to the records as that
+//                mode stores them, an invalid column's readout exact zero; then each column's gated
+//                norm;
+//   out          the out projection's GEMV over every column.
+//
 // The kernels are compiled once per model of heads.h (GitHub #819): Flash-Next's hidden 2560 and
 // 48 value heads, Qwen4-35B-A3B's 2048 and 32. A call of any other hidden and value heads is not
 // admitted and keeps gdn::run's route.
@@ -44,5 +57,19 @@ bool decode_chain_admits(const Geometry &g, const GdnWeights &w, const Batch &ba
 // fn_set_error. Its scratch is gdn::run's (fn_gdn_layer_scratch_bytes).
 int32_t run_decode(const Geometry &g, const State &state, const GdnWeights &w, const Batch &batch, const void *x,
                    void *y, ninfer::DeviceArena &scratch, cudaStream_t stream, const DecodeRoute &route);
+
+// Whether run_verify takes the call: a verify call (with its records' valid columns and GDN planes)
+// of 1..kMaxLanes lanes of kMinRecordColumns or more columns, at most IGNIS_FP8_GEMV_MAX_TOKENS rows
+// and within its records' rows, the hidden and value heads of a model of heads.h, all five
+// projections FP8 row-scale.
+bool verify_chain_admits(const Geometry &g, const GdnWeights &w, const Batch &batch);
+
+// gdn::run's output and records for a verify call verify_chain_admits takes, GDN layer `ordinal`'s
+// records: the conv inputs of every column, each lane's valid columns' raw keys, values and gates,
+// every column's output; every slot's state and taps left as they were. The fused route only
+// (route.fused); 0, or -1 with fn_set_error. Its scratch is gdn::run's.
+int32_t run_verify(const Geometry &g, const State &state, const GdnWeights &w, const Batch &batch, const void *x,
+                   void *y, ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t ordinal,
+                   const DecodeRoute &route);
 
 }  // namespace ignis::flash_next::gdn

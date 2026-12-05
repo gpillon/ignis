@@ -30,9 +30,23 @@
 // refused by name before anything is written -- by every verify step and by the GDN layer's record
 // call.
 //
+// verify chain (fusion.h's GdnChainVerify, gdn_decode.h): gdn::run hands a verify call of up to 4
+// columns and 3 lanes to the decode chain's verify form; with it on (the default) the fold arms
+// above run it. The form itself (run_verify, its recurrence at 32 and at 8 warps, and at 32 without
+// its programmatic dependencies as a card below compute capability 9.0 runs it) against gdn::run's
+// own verify route (the switch off: the vendored replay record), bit for bit: every row's output,
+// the layer's records -- conv inputs, raw keys, values and gates, an invalid column's as the poison
+// left them -- and every slot's taps and state (both left as they were), eagerly and from a captured
+// graph, under both forms of the FP8 GEMV (IGNIS_FP8_GEMV_PAIRED), at windows of 1, 2, 3 and 7 drafts on one lane, 1, 2 and
+// 3 on two lanes and 1 on three (8 rows at most), every column valid and short extents; the form
+// captures 3 kernels where the route captures 5, and gdn::run with the switch on takes it exactly
+// within its shapes.
+//
 // ADR 0006 / docs/agents/testing.md: no SKIP_RETURN_CODE; a missing GPU fails.
 
+#include "flash_next/fusion.h"
 #include "flash_next/gdn.h"
+#include "flash_next/gdn_decode.h"
 #include "flash_next/verify.h"
 
 #include "flash_next_s2_test_common.h"
@@ -44,6 +58,11 @@
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -156,6 +175,41 @@ void upload_to(ninfer::DeviceBuffer &buffer, const std::vector<int32_t> &v) {
 
 bool same_slot(const std::vector<uint8_t> &a, const std::vector<uint8_t> &b, int slot, std::size_t slot_bytes) {
   return std::memcmp(a.data() + slot * slot_bytes, b.data() + slot * slot_bytes, slot_bytes) == 0;
+}
+
+// Sets (or, with null, removes) a variable in the operating system's environment, where the leaf's
+// measurement switches are read (process_environment.h).
+void set_environment(const char *name, const char *value) {
+#ifdef _WIN32
+  SetEnvironmentVariableA(name, value);
+#else
+  if (value != nullptr) {
+    setenv(name, value, 1);
+  } else {
+    unsetenv(name);
+  }
+#endif
+}
+
+// The kernel nodes `launch()` captures on `stream`, or -1 when it fails.
+template <class Launch>
+int captured_kernels(cudaStream_t stream, Launch launch) {
+  cudaGraph_t graph = nullptr;
+  MOE_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+  const int32_t rc = launch();
+  MOE_CUDA(cudaStreamEndCapture(stream, &graph));
+  std::size_t count = 0;
+  MOE_CUDA(cudaGraphGetNodes(graph, nullptr, &count));
+  std::vector<cudaGraphNode_t> nodes(count);
+  MOE_CUDA(cudaGraphGetNodes(graph, nodes.data(), &count));
+  int kernels = 0;
+  for (cudaGraphNode_t node : nodes) {
+    cudaGraphNodeType type;
+    MOE_CUDA(cudaGraphNodeGetType(node, &type));
+    kernels += type == cudaGraphNodeTypeKernel ? 1 : 0;
+  }
+  MOE_CUDA(cudaGraphDestroy(graph));
+  return rc == 0 ? kernels : -1;
 }
 
 // ---- restore_head -----------------------------------------------------------------------------
@@ -633,6 +687,130 @@ int main() {
     compare("graph", commit, y, pool.conv_bytes(), pool.state_bytes());
     cudaGraphExecDestroy(exec);
     cudaGraphDestroy(graph);
+  }
+
+  // The verify chain (fusion.h's GdnChainVerify) against gdn::run's own verify route, bit for bit.
+  {
+    // A three-lane load at a window of 7: one lane drafts 7 (8 rows), two 3 and three 1.
+    auto wide = fn::verify::create(g, IGNIS_KV_FORMAT_BF16, 3, 7, 0, 1, 1, false, &error);
+    check(wide != nullptr && wide->records.rows == kMaxRows, "verify::create for the chain arm: " + error);
+    if (wide == nullptr) return EXIT_FAILURE;
+    struct Shape {
+      std::vector<int32_t> slots;
+      int columns;
+      std::vector<int32_t> valid;  // each lane's extent + 1
+    };
+    const Shape shapes[] = {{{2}, 2, {2}},          {{2}, 3, {3}},          {{0}, 4, {4}},
+                            {{2}, 8, {8}},          {{0}, 8, {5}},          {{2}, 3, {1}},
+                            {{2, 0}, 2, {2, 2}},    {{0, 2}, 3, {3, 1}},    {{2, 0}, 4, {4, 4}},
+                            {{2, 0}, 4, {2, 3}},    {{2, 0, 3}, 2, {2, 2, 2}}, {{3, 2, 0}, 2, {1, 2, 1}}};
+    const std::size_t record_bytes = wide->sizes.gdn_records;
+    const auto record_now = [&] { return download<uint8_t>(wide->gdn_records->p, record_bytes); };
+    for (const uint32_t paired : {1U, 0U}) {
+      set_environment("IGNIS_FP8_GEMV_PAIRED", paired != 0 ? nullptr : "0");
+      for (const Shape &shape : shapes) {
+        const int lanes_n = static_cast<int>(shape.slots.size());
+        const int rows = lanes_n * shape.columns;
+        std::string name = "verify chain, " + std::to_string(lanes_n) + " lane(s) of " + std::to_string(shape.columns) +
+                           " columns, valid";
+        for (const int32_t v : shape.valid) name += " " + std::to_string(v);
+        name += paired != 0 ? ", paired GEMV" : ", one-row GEMV";
+        std::vector<uint16_t> x;
+        for (int r = 0; r < rows; ++r) {
+          const auto xt = token_input(7 + static_cast<uint32_t>(r % 3), 40 + r);
+          x.insert(x.end(), xt.begin(), xt.end());
+        }
+        upload(d_x, x);
+        upload(d_slots, shape.slots);
+        upload_to(*wide->valid_columns, shape.valid);
+        fn::Batch batch;
+        batch.lanes = lanes_n;
+        batch.tokens = shape.columns;
+        batch.slots = d_slots.as<int32_t>();
+        batch.verify = &wide->records;
+        // gdn::run's own verify route (the switch off), then the chain's verify form itself at the
+        // recurrence's 32 warps (gdn.cu's), at 8, and at 32 without its programmatic dependencies.
+        const auto run = [&] { return fn::gdn::run(g, pool.state(), wv, batch, d_x.p, d_y.p, arena, stream); };
+        int warps = 32;
+        bool pdl = true;
+        const auto chain_run = [&] {
+          return fn::gdn::run_verify(g, pool.state(), wv, batch, d_x.p, d_y.p, arena, stream, 0,
+                                     fn::gdn::DecodeRoute{true, pdl, warps});
+        };
+        // [route, chain at 32 warps, chain at 8, chain at 32 without the dependencies][eager, graph]
+        constexpr int kForms = 4;
+        std::vector<uint16_t> y[kForms][2];
+        std::vector<uint8_t> records[kForms][2], conv_after[kForms][2], state_after[kForms][2];
+        int kernels[kForms] = {};
+        fn::set_fused(fn::Fusion::GdnChainVerify, false);
+        for (int chain = 0; chain < kForms; ++chain) {
+          warps = chain == 2 ? 8 : 32;
+          pdl = chain != 3;
+          const auto call = [&] { return chain == 0 ? run() : chain_run(); };
+          kernels[chain] = captured_kernels(stream, call);
+          for (int graph = 0; graph < 2; ++graph) {
+            pool.restore(conv0, state0);
+            MOE_CUDA(cudaMemset(wide->gdn_records->p, 0xA5, record_bytes));
+            MOE_CUDA(cudaMemset(arena.base(), 0xFF, arena.capacity()));
+            MOE_CUDA(cudaMemset(d_y.p, 0xFF, d_y.bytes));
+            MOE_CUDA(cudaDeviceSynchronize());
+            if (graph == 0) {
+              FN_RC(call());
+            } else {
+              cudaGraph_t captured = nullptr;
+              MOE_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+              const int32_t rc = call();
+              MOE_CUDA(cudaStreamEndCapture(stream, &captured));
+              check(rc == 0, name + ": the capture's call: " + fn::fn_last_error());
+              cudaGraphExec_t exec = nullptr;
+              MOE_CUDA(cudaGraphInstantiate(&exec, captured, 0));
+              MOE_CUDA(cudaGraphLaunch(exec, stream));
+              MOE_CUDA(cudaStreamSynchronize(stream));
+              MOE_CUDA(cudaGraphExecDestroy(exec));
+              MOE_CUDA(cudaGraphDestroy(captured));
+            }
+            MOE_CUDA(cudaStreamSynchronize(stream));
+            y[chain][graph] = download<uint16_t>(d_y.p, static_cast<std::size_t>(rows) * H);
+            records[chain][graph] = record_now();
+            conv_after[chain][graph] = pool.conv_bytes();
+            state_after[chain][graph] = pool.state_bytes();
+          }
+        }
+        // gdn::run with the switch on takes the chain where gdn.cu's shapes say (up to 4 columns and
+        // 3 lanes), the route anywhere else.
+        fn::set_fused(fn::Fusion::GdnChainVerify, true);
+        const int taken = captured_kernels(stream, run);
+        const int want = shape.columns <= 4 && lanes_n <= 3 ? 3 : 5;
+        check(taken == want, name + ": gdn::run with the switch on captures " + std::to_string(want) + " kernels (got " +
+                                 std::to_string(taken) + ")");
+        const bool finite =
+            std::all_of(y[0][0].begin(), y[0][0].end(), [](uint16_t v) { return (v & 0x7F80U) != 0x7F80U; });
+        const std::vector<uint8_t> poison(record_bytes, 0xA5);
+        check(finite && records[0][0] != poison,
+              name + ": the route's output is finite and it records (the comparison has power)");
+        for (int chain = 1; chain < kForms; ++chain) {
+          for (int graph = 0; graph < 2; ++graph) {
+            const char *form = chain == 1 ? ", 32 warps" : chain == 2 ? ", 8 warps" : ", 32 warps, no programmatic dependency";
+            const std::string how = std::string(form) + (graph == 0 ? " (eager)" : " (graph)");
+            check(y[chain][graph] == y[0][graph], name + how + ": every row's output is the route's, bit for bit");
+            check(records[chain][graph] == records[0][graph], name + how + ": the records are the route's, bit for bit");
+          }
+        }
+        for (int chain = 0; chain < kForms; ++chain) {
+          for (int graph = 0; graph < 2; ++graph) {
+            check(conv_after[chain][graph] == conv0 && state_after[chain][graph] == state0,
+                  name + (chain == 0 ? ", route" : ", chain") + ": every slot's taps and state are left as they were");
+          }
+        }
+        check(y[0][1] == y[0][0] && records[0][1] == records[0][0], name + ": the route's graph replay is its eager call");
+        check(kernels[0] == 5 && kernels[1] == 3 && kernels[2] == 3 && kernels[3] == 3,
+              name + ": the chain captures 3 kernels, the route 5 (got " + std::to_string(kernels[1]) + " and " +
+                  std::to_string(kernels[0]) + ")");
+      }
+    }
+    set_environment("IGNIS_FP8_GEMV_PAIRED", nullptr);
+    pool.restore(conv0, state0);
+    upload(d_slots, std::vector<int32_t>(slot_of, slot_of + kLanes));
   }
 
   // Refusals: a call the state was not sized for, by name, before it writes anything. Three lanes
