@@ -236,7 +236,8 @@ RETAINED_HOST ?=
 # VISION=1 passes --vision-enabled, VISION=0 --vision-enabled false, and empty
 # passes neither, so the profile decides: every built-in profile turns vision
 # on for the 27B (GitHub #491) and leaves it off on Flash-Next, which VISION=1
-# turns on (GitHub #557: its vision companion beside the artifact). A load
+# turns on (GitHub #557: its vision companion beside the artifact); rtx5090
+# turns it on for Qwen4-35B-A3B too (GitHub #827: its vision part). A load
 # whose vision resolves off refuses every `image_url` part with
 # `vision_disabled`, whatever the artifact holds.
 # VISION_MAX_TOKENS caps one request's vision tokens (--vision-max-tokens),
