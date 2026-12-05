@@ -292,3 +292,100 @@ fn a_write_ahead_started_on_a_wake_lands_on_the_wakes_that_follow() {
     assert!(compute.disk_files().contains_key(&DiskBlob::Checkpoint(1)), "and its file committed on the wakes that followed");
     assert!(!sched.disk_busy(), "with nothing left under way");
 }
+
+#[test]
+fn a_retained_prefix_kv_ram_gives_up_first_holds_no_room_back() {
+    // KV-RAM, 264 bytes at a byte a token, holds a retained prefix the device
+    // gave up for a request needing its pages (64 bytes, an Agent's, the
+    // oldest), then turn 0's and turn 1's checkpoints (100 bytes each): full.
+    // The device's next push, turn 2's checkpoint, needs 100 bytes: the
+    // prefix's and turn 0's. A prefix never goes to the disk, and the push
+    // gives it up when it comes; turn 0's blob, the one that push would
+    // write, is written ahead. Turn 3's capture pushes turn 2's checkpoint,
+    // which takes the room turn 0's write made at once, and the prefix stays.
+    // Before, the prefix held the room back: the push gave it up, started
+    // turn 0's write itself, and turn 2's checkpoint was the bet given up.
+    let sections = MockSections { image_bytes: 0, bytes_per_token: 1 };
+    let compute = Arc::new(MockCompute::with_sections(sections).with_disk(slow_disk()));
+    let mut sched = ConcreteScheduler::with_config(
+        SchedulerConfig { host_capacity_bytes: 264, kv_capacity_pages: 64 + 1, ..config(8) },
+        compute.clone(),
+    );
+    // Requests 0 and 1: the block's publisher, and one needing its pages.
+    let block = RequestInput {
+        system_block_tokens: Some(64),
+        opener_tokens: None,
+        tokens: (1..105).collect(),
+        ..turn(100)
+    };
+    send(&mut sched, block);
+    let pool = RequestInput { tokens: (500_000..501_000).collect(), opener_tokens: None, ..turn(101) };
+    send(&mut sched, pool);
+    assert_eq!(compute.spilled_prefixes(), vec![(0, 64)], "the device gave the prefix to KV-RAM");
+    // Turn k is request k + 2, its checkpoint `Checkpoint(k + 2)`.
+    for k in 0..3 {
+        send(&mut sched, turn_to(k, 100));
+    }
+    let spills: Vec<_> = compute.disk_spills().into_iter().map(|(blob, _)| blob).collect();
+    assert_eq!(spills, vec![DiskBlob::Checkpoint(2)], "turn 0's blob was written ahead");
+    assert_eq!(sched.host().retained_count(), 2, "and KV-RAM holds the prefix and turn 1's");
+
+    sched.submit(turn_to(3, 100), RequestClass::Agent).unwrap();
+    let pushed = sched.advance();
+    assert_eq!(retained(&pushed, RetainedStateOperation::Spill, ReuseSource::KvRam), 1, "turn 2's checkpoint went to KV-RAM");
+    assert_eq!(compute.disk_spills().len(), 1, "with no write on its path");
+    assert_eq!(discards(&pushed), 0, "and nothing given up for it");
+    assert!(compute.discarded_spilled_prefixes().is_empty(), "the prefix kept");
+    to_idle(&mut sched);
+}
+
+/// [`turn`] answering 40 tokens: some forty advances after its capture, with
+/// nothing KV-RAM's room standing plans from changing.
+fn long_turn(k: u32) -> RequestInput {
+    RequestInput {
+        params: DecodeParams { max_tokens: Some(40), ..DecodeParams::default() },
+        ..turn(k)
+    }
+}
+
+#[test]
+fn a_write_ahead_the_volume_refuses_is_not_asked_again_while_nothing_changes() {
+    // As in the first case, on a volume with no room: the ledger takes turn
+    // 0's blob, the volume does not. Turn 2's capture leaves KV-RAM full and
+    // the write ahead is refused, its blob kept in KV-RAM. The volume, a
+    // free-space query on a real one, is asked that once over the forty
+    // advances of turn 2's answer, as nothing it was asked for changes.
+    let compute = Arc::new(MockCompute::new().with_disk(FakeDisk { room_bytes: 0, ..slow_disk() }));
+    let mut sched = ConcreteScheduler::with_config(config(8), compute.clone());
+    for k in 0..2 {
+        send(&mut sched, turn(k));
+    }
+    let asked = compute.disk_fits_asked();
+    send(&mut sched, long_turn(2));
+    assert!(compute.disk_spills().is_empty(), "nothing was written ahead");
+    assert_eq!(sched.host().retained_count(), 2, "both blobs stay in KV-RAM");
+    assert_eq!(compute.disk_fits_asked() - asked, 1, "the volume was asked once");
+}
+
+#[test]
+fn a_write_ahead_that_failed_is_not_started_again_while_nothing_changes() {
+    // As in the first case, on a volume that fails every write, and with
+    // 30 ms decode rounds: the write ahead of turn 0's blob, started at turn
+    // 2's capture, fails, and the tier pauses its writes for a second. Turn
+    // 2's answer goes on for longer than that, and the write is not started
+    // again: nothing it planned from changed.
+    let compute = Arc::new(
+        MockCompute::new()
+            .with_virtual_time(Duration::from_millis(250), Duration::from_millis(30))
+            .with_disk(slow_disk()),
+    );
+    let mut sched = ConcreteScheduler::with_config(config(8), compute.clone()).with_clock(compute.clock());
+    compute.fail_disk_writes(true);
+    for k in 0..2 {
+        send(&mut sched, turn(k));
+    }
+    let events = send(&mut sched, long_turn(2));
+    assert!(events.iter().any(|e| matches!(e, SchedEvent::DiskFailure { op: DiskOp::Write })), "the write ahead failed");
+    assert_eq!(compute.disk_spills().len(), 1, "and was not started again");
+    assert_eq!(sched.host().retained_count(), 2, "both blobs are in KV-RAM");
+}

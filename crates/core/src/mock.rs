@@ -334,6 +334,9 @@ struct FakeDiskState {
     /// the next advance, its source kept.
     withdrawals: Vec<DiskBlob>,
     withdrawn: Vec<DiskBlob>,
+    /// How many times the volume was asked whether a file fits
+    /// ([`Compute::disk_fits`]): a free-space query on a real one.
+    fits_asked: usize,
     /// For each `disk_advance` call, the blobs that moved a window.
     windows: Vec<Vec<DiskBlob>>,
 }
@@ -660,6 +663,7 @@ impl MockCompute {
             discards: Vec::new(),
             withdrawals: Vec::new(),
             withdrawn: Vec::new(),
+            fits_asked: 0,
             windows: Vec::new(),
         });
         self
@@ -763,6 +767,12 @@ impl MockCompute {
     /// The spills the scheduler withdrew, in order (GitHub #828).
     pub fn disk_withdrawals(&self) -> Vec<DiskBlob> {
         self.with_fake_disk(|disk| disk.withdrawals.clone())
+    }
+
+    /// How many times the scheduler asked the volume whether a file fits
+    /// (GitHub #828): a free-space query on a real one.
+    pub fn disk_fits_asked(&self) -> usize {
+        self.with_fake_disk(|disk| disk.fits_asked)
     }
 
     /// For each `disk_advance` call so far, the blobs that moved a window.
@@ -1661,10 +1671,11 @@ impl Compute for MockCompute {
     // a scenario check that a moved request's output continues unbroken.
 
     fn disk_fits(&self, bytes: u64) -> bool {
-        let g = self.inner.lock().unwrap();
-        let Some(disk) = g.disk.as_ref() else {
+        let mut g = self.inner.lock().unwrap();
+        let Some(disk) = g.disk.as_mut() else {
             return false;
         };
+        disk.fits_asked += 1;
         let held: u64 = disk.files.values().map(|&(file, _)| file).sum::<u64>()
             + disk.transfers.iter().filter(|t| t.from.is_some()).map(|t| t.file_bytes).sum::<u64>();
         held.saturating_add(crate::disk::disk_file_bytes(bytes)) <= disk.shape.room_bytes

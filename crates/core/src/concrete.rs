@@ -649,6 +649,15 @@ pub enum RoomStanding {
     Displacing,
 }
 
+/// What KV-RAM's room standing plans from (GitHub #828): the device's next
+/// push, and what KV-RAM and the disk hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RoomPlan {
+    next: crate::checkpoint::CheckpointId,
+    kv_ram: (u64, usize, usize),
+    disk: (u64, usize, usize),
+}
+
 /// Whether a victim moved, and how (spec vram-budget/03).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Moved {
@@ -898,6 +907,10 @@ pub struct ConcreteScheduler {
     /// blob's bytes (GitHub #828), so the leaf is asked its size once.
     standing_for: Option<(crate::checkpoint::CheckpointId, u64)>,
     room_standing: RoomStanding,
+    /// What room standing last planned from when it started no write, or
+    /// its write failed (GitHub #828): it plans again only once that
+    /// changes, so a volume that refuses or fails is not asked every advance.
+    room_settled: Option<RoomPlan>,
 }
 
 impl ConcreteScheduler {
@@ -996,6 +1009,7 @@ impl ConcreteScheduler {
             transfer_pass_micros: 0,
             standing_for: None,
             room_standing: RoomStanding::default(),
+            room_settled: None,
             config,
             compute,
             request_ids: RequestIds::default(),
@@ -1714,35 +1728,19 @@ impl ConcreteScheduler {
         }
     }
 
-    /// Give up KV-RAM blob `blob`, whichever kind it is (GitHub #190).
-    fn discard_kv_ram_blob(&mut self, blob: RetainedBlob, events: &mut Vec<SchedEvent>) {
-        match blob {
-            RetainedBlob::Checkpoint(id) => {
-                if let Some(entry) = self.checkpoints.discard(id) {
-                    self.discard_checkpoint(entry, events);
-                }
-            }
-            RetainedBlob::Prefix(_) => {
-                if let Some(entry) = self.host.discard_retained(blob) {
-                    self.forget_kv_ram_blob(entry, events);
-                }
-            }
-        }
-    }
-
     /// Make room in KV-RAM for a retained blob of `bytes`, captured by
     /// `owner` and last used at `used_at` (GitHub #190, #213). `true` when
     /// the tier can both hold it and place it.
     ///
-    /// Two questions, one order. The budget's is "which entries make `bytes`
-    /// free" ([`HostTier::plan_retained_room`]); the arena's is "is there a
-    /// span long enough", which free bytes scattered between live blobs do
-    /// not answer. So the same victim order keeps running past the byte
-    /// plan, one entry at a time, until the backend says the blob fits — and
-    /// stops, as the plan does, at the first entry ranking at or above this
-    /// one. A bet never displaces something the tier values more, however
-    /// badly it is fragmented, and a spill that cannot be placed simply does
-    /// not happen.
+    /// Two questions, one order ([`HostTier::retained_room_order`]). The
+    /// budget's is "which entries make `bytes` free"; the arena's is "is
+    /// there a span long enough", which free bytes scattered between live
+    /// blobs do not answer. So the victim order keeps running past the bytes,
+    /// one entry at a time, until the backend says the blob fits
+    /// ([`Self::kv_ram_room_stands`]), and stops at the first entry ranking
+    /// at or above this one. A bet never displaces something the tier values
+    /// more, however badly it is fragmented, and a spill that cannot be
+    /// placed simply does not happen.
     ///
     /// Asked before any copy, so a refusal costs no device work. Whatever it
     /// gave up on the way stays given up, exactly as a refused spill's
@@ -1755,10 +1753,13 @@ impl ConcreteScheduler {
         events: &mut Vec<SchedEvent>,
     ) -> bool {
         let now = self.now();
-        let Some(victims) = self.host.plan_retained_room(bytes, owner, used_at, now) else {
+        let Some(order) = self.host.retained_room_order(bytes, owner, used_at, now) else {
             return false;
         };
-        for victim in victims {
+        for victim in order {
+            if self.kv_ram_room_stands(bytes) {
+                return true;
+            }
             // Spec vram-budget/03: with KV-disk the victim leaves for the
             // disk instead of for nowhere. Its bytes are KV-RAM's until its
             // file commits, so the newcomer has no room now: it is the bet
@@ -1769,25 +1770,45 @@ impl ConcreteScheduler {
             if self.demote_retained(victim, RoomFor::Retained, events) != Demotion::Refused {
                 return false;
             }
-            self.discard_kv_ram_blob(victim, events);
-        }
-        while !self.compute.host_blob_fits(bytes) {
-            let now = self.now();
-            let Some(blob) = self.host.next_retained_victim_below(owner, used_at, now) else {
-                return false;
-            };
-            if self.demote_retained(blob, RoomFor::Retained, events) != Demotion::Refused {
-                return false;
-            }
-            // Out of the tier first, then freed at the backend: the pair
-            // `make_host_room_for_bytes` uses for the same job, and what
-            // makes this loop shrink the tier on every turn.
-            let Some(entry) = self.host.discard_retained(blob) else {
+            let Some(entry) = self.host.discard_retained(victim) else {
                 return false;
             };
             self.forget_kv_ram_blob(entry, events);
         }
-        true
+        self.kv_ram_room_stands(bytes)
+    }
+
+    /// Whether KV-RAM can take a retained blob of `bytes` now: the bytes free
+    /// in its budget, and a span long enough in its arena.
+    fn kv_ram_room_stands(&self, bytes: u64) -> bool {
+        self.host.free_bytes() >= bytes && self.compute.host_blob_fits(bytes)
+    }
+
+    /// The entry the push of a retained blob of `bytes`, captured by `owner`
+    /// and last used at `used_at`, would write to the disk first, if its
+    /// room in KV-RAM needs a write (GitHub #828): the push's own order
+    /// ([`Self::make_kv_ram_room_for_retained`]), passing over a retained
+    /// prefix, which never goes to the disk and which the push gives up
+    /// when it comes. `None` when the room stands, cannot be made, or waits
+    /// only on a span the prefixes passed over may make, which the arena
+    /// answers only once they are gone.
+    fn first_room_write(&self, bytes: u64, owner: RequestClass, used_at: Instant) -> Option<RetainedBlob> {
+        let order = self.host.retained_room_order(bytes, owner, used_at, self.now())?;
+        let mut free = self.host.free_bytes();
+        let mut passed = false;
+        for victim in order {
+            if free >= bytes && (passed || self.compute.host_blob_fits(bytes)) {
+                return None;
+            }
+            match victim {
+                RetainedBlob::Checkpoint(_) => return Some(victim),
+                RetainedBlob::Prefix(_) => {
+                    free = free.saturating_add(self.host.retained(victim).map_or(0, |e| e.bytes));
+                    passed = true;
+                }
+            }
+        }
+        None
     }
 
     /// KV-RAM keeps room standing for the checkpoint the device would push
@@ -1800,11 +1821,14 @@ impl ConcreteScheduler {
     /// Asked at the end of every advance once the device has no retained
     /// slot free, so the next publish or capture that lands pushes, and what
     /// it pushes is [`CheckpointPool::retained_slot_victim`]'s pick. One write
-    /// at a time: the first entry that push would send to the disk, and only
-    /// when the disk takes it without deleting a file for it. Nothing is
-    /// given up ahead of need: a write refused, busy, given way or failed
-    /// leaves its blob in KV-RAM, and what the push gives up it gives up when
-    /// it comes, as it always did.
+    /// at a time: the first entry that push would send to the disk
+    /// ([`Self::first_room_write`]), and only when the disk takes it without
+    /// deleting a file for it. Nothing is given up ahead of need: a write
+    /// refused, busy, given way or failed leaves its blob in KV-RAM, and what
+    /// the push gives up it gives up when it comes, as it always did. A plan
+    /// that started no write, or whose write failed, is made again only once
+    /// what it planned from changes ([`RoomPlan`]), so a volume that refuses
+    /// or fails is not asked every advance.
     fn keep_room_standing(&mut self, events: &mut Vec<SchedEvent>) {
         if self.room_standing == RoomStanding::Off
             || self.disk.is_none()
@@ -1812,6 +1836,7 @@ impl ConcreteScheduler {
             || self.retained.capacity() == 0
             || self.retained.in_use() < self.retained.capacity()
             || self.checkpoints.tiers().below(ReuseSource::Device) != Some(ReuseSource::KvRam)
+            || self.disk_writes_paused()
         {
             return;
         }
@@ -1819,41 +1844,54 @@ impl ConcreteScheduler {
         let Some(next) = self.checkpoints.retained_slot_victim(&claimed) else {
             return;
         };
+        let plan = self.room_plan(next.id);
+        if self.room_settled == Some(plan) {
+            return;
+        }
+        let started = self.start_room_write(next, events);
+        self.room_settled = (!started).then_some(plan);
+    }
+
+    /// What room standing plans from for the device's next push `next`.
+    fn room_plan(&self, next: crate::checkpoint::CheckpointId) -> RoomPlan {
+        let disk = self.disk.as_ref().map_or((0, 0, 0), |disk| {
+            (disk.used_bytes(), disk.held().retained_count(), disk.held().entry_count())
+        });
+        RoomPlan {
+            next,
+            kv_ram: (self.host.used_bytes(), self.host.retained_count(), self.host.entry_count()),
+            disk,
+        }
+    }
+
+    /// Start the write ahead the push of `next` would start (GitHub #828), if
+    /// its room needs one and the disk takes the blob without deleting a
+    /// file. Whether a write started.
+    fn start_room_write(&mut self, next: CheckpointEntry, events: &mut Vec<SchedEvent>) -> bool {
         let bytes = match self.standing_for {
             Some((id, bytes)) if id == next.id => bytes,
             _ => {
                 let Ok(bytes) = self.compute.checkpoint_snapshot_size(next.publisher) else {
-                    return;
+                    return false;
                 };
                 self.standing_for = Some((next.id, bytes));
                 bytes
             }
         };
-        // The push's own two questions, in its order: the bytes, then a span
-        // long enough.
-        let now = self.now();
-        let Some(victims) = self.host.plan_retained_room(bytes, next.class, next.used_at, now) else {
-            return;
-        };
-        let victim = match victims.first() {
-            Some(&victim) => victim,
-            None if self.compute.host_blob_fits(bytes) => return,
-            None => match self.host.next_retained_victim_below(next.class, next.used_at, now) {
-                Some(victim) => victim,
-                None => return,
-            },
+        let Some(victim) = self.first_room_write(bytes, next.class, next.used_at) else {
+            return false;
         };
         let Some(entry) = self.host.retained(victim) else {
-            return;
+            return false;
         };
         let file = disk_file_bytes(entry.bytes);
+        let now = self.now();
         let room = self
             .disk
             .as_ref()
             .and_then(|disk| disk.plan_retained_room(file, entry.owner, entry.used_at, now));
-        if room.is_some_and(|files| files.is_empty()) {
-            self.demote_retained(victim, RoomFor::Retained, events);
-        }
+        room.is_some_and(|files| files.is_empty())
+            && self.demote_retained(victim, RoomFor::Retained, events) == Demotion::Started
     }
 
     /// A KV-RAM entry already out of the tier's budget: drop what names it,
@@ -4950,7 +4988,12 @@ impl ConcreteScheduler {
                     self.requests[idx].moving = false;
                 }
             }
-            Spill::Retained { blob, .. } => self.host.end_move_retained(blob),
+            Spill::Retained { blob, .. } => {
+                self.host.end_move_retained(blob);
+                // Room standing plans again only once what it planned from
+                // changes (GitHub #828): what this write leaves is that.
+                self.room_settled = self.standing_for.map(|(next, _)| self.room_plan(next));
+            }
         }
         self.disk_writes_paused_until = Some(self.now() + KV_DISK_WRITE_BACKOFF);
         events.push(SchedEvent::DiskFailure { op: DiskOp::Write });
