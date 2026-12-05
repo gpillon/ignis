@@ -27,6 +27,7 @@
 #include "ignis_step.h"
 
 #include "attention_readout.h"
+#include "dflash2_drafter.h"
 #include "dflash2_small_t.h"
 #include "dflash2_window.h"
 #include "draft_window.h"
@@ -1937,19 +1938,21 @@ std::unique_ptr<ignis_model> validate_and_bind(const struct ignis_bound_tensor *
                                           static_cast<std::int32_t>(std::min(vision_max_tokens, max_context_tokens)),
                                           vision_embedding_pool_request);
     // GitHub #307 (spec flash-next/07): MTP, or the verify round alone for a
-    // test's drafts; DFlash2 is the 27B's.
-    if (speculative_backend == IGNIS_SPECULATIVE_DFLASH2) {
-      set_error("ignis_model_load: DFlash2 is the 27B's drafter; Qwen3.8-Flash-Next drafts with its MTP head");
-      return nullptr;
-    }
-    // Without vision a `vision/*` tensor stays among the program's, whose
-    // binder refuses it as an extra.
+    // test's drafts. GitHub #814: or the DFlash2 drafter a model of the program
+    // has (Qwen4-35B-A3B's), whose `dflash2/*` tensors bind into the 27B's
+    // drafter schema at its file's geometry, which the program checks first
+    // (kernel/src/flash_next/dflash2.h). Without it a `vision/*` or
+    // `dflash2/*` tensor stays among the program's, whose binder refuses it as
+    // an extra.
+    const bool dflash2 = speculative_backend == IGNIS_SPECULATIVE_DFLASH2;
     std::vector<ignis_bound_tensor> text;
     std::vector<ignis_bound_tensor> tower;
+    std::vector<ignis_bound_tensor> drafter;
     for (uint64_t i = 0; i < count; ++i) {
       const bool is_tower = vision_max_tokens > 0 && tensors[i].name != nullptr &&
                             std::strncmp(tensors[i].name, "vision/", 7) == 0;
-      (is_tower ? tower : text).push_back(tensors[i]);
+      const bool is_drafter = dflash2 && tensors[i].name != nullptr && std::strncmp(tensors[i].name, "dflash2/", 8) == 0;
+      (is_tower ? tower : is_drafter ? drafter : text).push_back(tensors[i]);
     }
     std::string error;
     auto program = ignis::flash_next::bind_model(text.data(), text.size(), *topology, prefill_chunk_tokens,
@@ -1962,6 +1965,10 @@ std::unique_ptr<ignis_model> validate_and_bind(const struct ignis_bound_tensor *
     }
     auto model = std::make_unique<ignis_model>();
     model->flash_next.reset(program.release());
+    if (dflash2 && !ignis_dflash2_bind(drafter.data(), drafter.size(), *options->dflash2, model->dflash2, &error)) {
+      set_error("ignis_model_load: the DFlash2 drafter: " + error);
+      return nullptr;
+    }
     if (vision_max_tokens > 0) {
       ModelBinder binder(tower.data(), tower.size());
       if (!binder.build_index(tower.size()) ||
@@ -2000,6 +2007,12 @@ std::unique_ptr<ignis_model> validate_and_bind(const struct ignis_bound_tensor *
                              options->mtp_expert_slots != nullptr)) {
     set_error("ignis_model_load: residency, draft_row_budget and mtp_expert_slots are "
               "Qwen3.8-Flash-Next's options");
+    return nullptr;
+  }
+  // GitHub #814: the 27B's taps are its layers' outputs at the drafter's tap_layers.
+  if (options != nullptr && options->dflash2_attention_inputs != nullptr) {
+    set_error("ignis_model_load: dflash2_attention_inputs are Flash-Next's program's; the 27B's DFlash2 taps "
+              "are its layers' outputs at the drafter's tap_layers");
     return nullptr;
   }
   // GitHub #336: the 27B's decode lanes are a load option too -- the widest
@@ -2704,6 +2717,26 @@ ignis_model_reservations reserved_of(const ignis_model &model) {
 }
 
 } // namespace
+
+// GitHub #814: the drafter's scratch arithmetic and its binder, for Flash-Next's program too
+// (kernel/src/flash_next/dflash2.h): the 27B's, at the geometry handed in.
+std::size_t ignis_dflash2_prefill_scratch_bytes(const ignis_dflash2_geometry &d, std::int32_t chunk) {
+  return dflash2_prefill_scratch_bytes(d, chunk);
+}
+
+std::size_t ignis_dflash2_round_scratch_bytes(const ignis_dflash2_geometry &d, std::int32_t window, uint32_t lanes) {
+  return dflash2_round_scratch_bytes(d, window, lanes);
+}
+
+bool ignis_dflash2_bind(const ignis_bound_tensor *tensors, uint64_t count, const ignis_dflash2_geometry &d,
+                        Dflash2Weights &w, std::string *error) {
+  ModelBinder binder(tensors, count);
+  if (!binder.build_index(count) || !bind_dflash2(binder, d, w) || !binder.require_no_extras()) {
+    *error = g_last_error;
+    return false;
+  }
+  return true;
+}
 
 MappedHostRegion::MappedHostRegion(std::size_t size_bytes) {
   cudaError_t err = cudaHostAlloc(&host, size_bytes, cudaHostAllocMapped | cudaHostAllocPortable);

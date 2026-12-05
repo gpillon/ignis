@@ -260,9 +260,11 @@ pub fn flash_next_window_within(window: u32, mtp: bool, room: u64) -> u32 {
 }
 
 /// A Flash-Next load's speculation (spec flash-next/07): its backend
-/// ([`SpeculativeBackend::Mtp`], or [`SpeculativeBackend::VerifyOnly`] for a
-/// test's fake drafter), the most drafts a lane verifies per round, and the
-/// row budget that cuts them as lanes join ([`flash_next_window`]).
+/// ([`SpeculativeBackend::Mtp`], [`SpeculativeBackend::VerifyOnly`] for a
+/// test's fake drafter, or GitHub #814 [`SpeculativeBackend::Dflash2`] on a
+/// model with a DFlash2 drafter of its own), the most drafts a lane verifies
+/// per round, and the row budget that cuts them as lanes join
+/// ([`flash_next_window`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FlashNextSpeculation {
     backend: SpeculativeBackend,
@@ -274,11 +276,10 @@ impl FlashNextSpeculation {
     /// `draft_tokens` in `1..=` the backend's
     /// [`SpeculativeBackend::max_draft_tokens`], a row budget of 0 (the
     /// default's [`FLASH_NEXT_DEFAULT_VERIFY_ROWS`]) or
-    /// 2..=[`FLASH_NEXT_MAX_VERIFY_ROWS`]; DFlash2 is the 27B's.
+    /// 2..=[`FLASH_NEXT_MAX_VERIFY_ROWS`]. DFlash2 drafts with the model's
+    /// own drafter, which the load opens: a model with none is refused there
+    /// by name, as are more drafts than its drafter proposes a round.
     pub fn new(backend: SpeculativeBackend, draft_tokens: u32, row_budget: u32) -> Result<Self, String> {
-        if backend == SpeculativeBackend::Dflash2 {
-            return Err("DFlash2 is the 27B's drafter; this model drafts with mtp".to_string());
-        }
         if let Some(refusal) = backend.refuse_window(draft_tokens) {
             return Err(refusal);
         }
@@ -1279,11 +1280,12 @@ mod tests {
     }
 
     #[test]
-    fn flash_next_speculation_refuses_dflash2_and_out_of_range_options() {
+    fn flash_next_speculation_refuses_out_of_range_options() {
         let spec = FlashNextSpeculation::new(SpeculativeBackend::Mtp, 3, 6).expect("valid");
         assert_eq!((spec.window(1), spec.window(2), spec.window(3)), (3, 2, 1));
-        let err = FlashNextSpeculation::new(SpeculativeBackend::Dflash2, 3, 0).expect_err("the 27B's drafter");
-        assert!(err.contains("DFlash2") && err.contains("mtp"), "{err}");
+        // GitHub #814: DFlash2 on a model with a drafter of its own; the load refuses one without.
+        let dflash2 = FlashNextSpeculation::new(SpeculativeBackend::Dflash2, 7, 0).expect("Qwen4-35B-A3B's drafter");
+        assert_eq!((dflash2.window(1), dflash2.window(2)), (7, 3));
         for draft in [0, 8] {
             let err = FlashNextSpeculation::new(SpeculativeBackend::Mtp, draft, 0).expect_err("out of range");
             assert!(err.contains("1..7") && err.contains("mtp"), "{err}");

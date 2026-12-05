@@ -46,6 +46,8 @@ pub mod decode_attention;
 pub mod dflash2_readout;
 // GitHub #812: a DFlash2 drafter's dimensions, which the loader hands the leaf.
 pub mod dflash2_geometry;
+// GitHub #814: reference drafts of a DFlash2 drafter, and the near-tie rule ignis's are held to.
+pub mod dflash2_reference;
 pub mod disk;
 #[cfg(feature = "cuda")]
 pub mod flash_next;

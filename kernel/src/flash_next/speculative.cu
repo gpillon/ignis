@@ -18,6 +18,7 @@
 #include "program.h"
 
 #include "bind.h"
+#include "dflash2.h"
 #include "embed_head.h"
 #include "verify.h"
 
@@ -72,6 +73,12 @@ int32_t run_pass(ignis_model *model, FlashNextModel &fn, const Context &ctx, con
   batch.verify = &state.records;
   // GitHub #557: a vision load's columns rotate at their positions plus their lane's rope delta.
   batch.rope_deltas = fn.rope_deltas;
+  // GitHub #814: a DFlash2 load taps every column; the commit appends the committed ones.
+  FeatureTaps taps;
+  if (fn.dflash2 != nullptr) {
+    taps = fn.dflash2->sink(fn.dflash2->features->p, 0);
+    batch.taps = &taps;
+  }
   if (forward(fn, ctx, batch, IGNIS_RESIDENCY_DECODE, scratch, stream, error) != 0) return -1;
   if (fn_head(fn.g, fn.weights->final_mixer, fn.weights->head, fn.residual->p, batch.rows(),
               model->sampling_decode_logits->p, scratch, stream) != 0) {
@@ -172,9 +179,17 @@ int32_t run_commit(ignis_model *model, FlashNextModel &fn, const Context &ctx, c
   const auto *slots = static_cast<const int32_t *>(fn.slots->p);
   if (verify::fold(state, sections, width, window, slots, model->stream, error) != 0) return -1;
   if (fn.mtp != nullptr && run_drafts(model, fn, ctx, sections, width, error) != 0) return -1;
-  return verify::restore(state, sections, fn.g, width, window, slots, static_cast<const int32_t *>(fn.positions->p),
-                         model->stream, error,
-                         fn.rope_deltas);
+  if (verify::restore(state, sections, fn.g, width, window, slots, static_cast<const int32_t *>(fn.positions->p),
+                      model->stream, error,
+                      fn.rope_deltas) != 0) {
+    return -1;
+  }
+  // GitHub #814: a DFlash2 load's committed columns join their windows, and the next round is drafted
+  // from each lane's new pending token at its new frontier (dflash2.h).
+  return fn.dflash2 == nullptr
+             ? 0
+             : dflash2::append_and_propose(*model, fn, ctx.pool, width, window,
+                                           static_cast<const int32_t *>(state.commit->p), error);
 }
 
 // Begins a capture, runs `body`, ends it and instantiates. A failure leaves *exec null.
@@ -256,8 +271,10 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
   }
   if (options->out_committed_counts == nullptr) return refuse("out_committed_counts is null for a verify round");
   // On an MTP load the head drafts each lane's next round at the end of this one (out_drafts);
-  // the caller hands them back as this round's drafts, having hashed their n-gram rows.
+  // the caller hands them back as this round's drafts, having hashed their n-gram rows. GitHub #814:
+  // a DFlash2 load's drafter as well.
   const bool mtp = fn.mtp != nullptr;
+  const bool drafts_next = mtp || fn.dflash2 != nullptr;
   const uint32_t columns = k + 1;
   const auto rows = static_cast<std::size_t>(width) * columns;
 
@@ -278,6 +295,12 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
     if (seq->position + written > room) {
       return refuse("the lane has no room for the " + std::to_string(written) + " positions a verify round writes" + at +
                     "; run it in a one-token round");
+    }
+    // GitHub #814: its drafter's window holds every position before the frontier, or the round would
+    // draft from a stale one.
+    if (fn.dflash2 != nullptr && seq->dflash2_position != seq->position) {
+      return refuse("the lane's DFlash2 window stands at " + std::to_string(seq->dflash2_position) +
+                    ", not at its frontier " + std::to_string(seq->position) + at);
     }
     const ignis_sampling_params &lane = sampling[i];
     if (!step::sampling_size_ok(lane)) return refuse("unrecognized ignis_sampling_params size" + at);
@@ -394,7 +417,29 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
                  sizeof(int32_t), "a redirected successor");
     }
   }
-  std::vector<int32_t> next_drafts(mtp ? static_cast<std::size_t>(width) * k : 0, -1);
+  std::vector<int32_t> next_drafts(drafts_next ? static_cast<std::size_t>(width) * k : 0, -1);
+  // GitHub #814: what a DFlash2 load's commit reads (dflash2.h): each column's position for the append,
+  // and for the next round's proposal each lane's new pending token, its new frontier, the columns
+  // its room holds there, and its slot.
+  std::vector<int32_t> append_positions, next_anchors, next_bases, next_valid;
+  if (ok && fn.dflash2 != nullptr) {
+    for (uint64_t i = 0; i < batch_size; ++i) {
+      for (uint32_t j = 0; j < columns; ++j) append_positions.push_back(positions[i] + static_cast<int32_t>(j));
+      const int64_t room = static_cast<int64_t>(
+          std::min<uint64_t>(ignis_seq_token_capacity(*sequences[i]), fn.max_context_tokens));
+      next_anchors.push_back(pending[i]);
+      next_bases.push_back(positions[i] + committed[i]);
+      next_valid.push_back(static_cast<int32_t>(
+          std::clamp<int64_t>(room - next_bases.back(), 1, static_cast<int64_t>(columns))));
+    }
+    const IgnisVerifyRound &round = fn.dflash2->round;
+    ok = stage(fn.dflash2->append_positions->p, append_positions.data(), append_positions.size() * sizeof(int32_t),
+               "the DFlash2 append's positions") &&
+         stage(round.anchors->p, next_anchors.data(), lane_bytes, "the DFlash2 anchors") &&
+         stage(round.base_positions->p, next_bases.data(), lane_bytes, "the DFlash2 base positions") &&
+         stage(round.valid_columns->p, next_valid.data(), lane_bytes, "the DFlash2 valid columns") &&
+         stage(model->decode_graph_slots->p, slots.data(), lane_bytes, "the DFlash2 slots");
+  }
   if (ok && mtp && k > 1) {
     std::vector<int32_t> chain(static_cast<std::size_t>(k - 1) * width);
     for (uint32_t step = 1; step < k; ++step) {
@@ -410,6 +455,10 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
   ok = ok && (!mtp || check_cuda(cudaMemcpyAsync(next_drafts.data(), state.drafts_out->p,
                                                  next_drafts.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream),
                                  "reading the drafts", &error));
+  ok = ok && (fn.dflash2 == nullptr ||
+              check_cuda(cudaMemcpyAsync(next_drafts.data(), fn.dflash2->round.drafts->p,
+                                         next_drafts.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream),
+                         "reading the DFlash2 drafts", &error));
   ok = ok && check_cuda(cudaStreamSynchronize(stream), "the commit's synchronize", &error);
   if (!ok) return fail(error);
 
@@ -434,8 +483,9 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
   for (uint64_t i = 0; i < batch_size; ++i) {
     sequences[i]->pending_token = pending[i];
     advance_frontiers(sequences[i], static_cast<uint32_t>(committed[i]));
+    if (fn.dflash2 != nullptr) sequences[i]->dflash2_position = sequences[i]->position;
     if (options->out_drafts != nullptr) {
-      for (uint32_t j = 0; j < k; ++j) options->out_drafts[i * k + j] = mtp ? next_drafts[i * k + j] : -1;
+      for (uint32_t j = 0; j < k; ++j) options->out_drafts[i * k + j] = drafts_next ? next_drafts[i * k + j] : -1;
     }
     options->out_committed_counts[i] = committed[i];
     if (options->out_reasoning_redirected != nullptr) options->out_reasoning_redirected[i] = redirected[i] ? 1 : 0;

@@ -158,9 +158,12 @@ impl EngineOptions {
     }
 
     /// The speculative backend the pool is built for: an MTP load's head is
-    /// one more attention section of it; nothing else changes the pool.
+    /// one more attention section of it, a DFlash2 load's lanes keep its
+    /// drafter's window (GitHub #814); nothing else changes the pool.
     pub fn pool_backend(&self) -> Option<SpeculativeBackend> {
-        self.speculation.map(|s| s.backend()).filter(|&b| b == SpeculativeBackend::Mtp)
+        self.speculation
+            .map(|s| s.backend())
+            .filter(|&b| b == SpeculativeBackend::Mtp || b == SpeculativeBackend::Dflash2)
     }
 
     /// Every retained slot, device and host: the scheduler's slot indices,
@@ -202,7 +205,19 @@ pub fn pool_device_bytes(
     budget: &SeqPoolBudget,
     backend: Option<SpeculativeBackend>,
 ) -> Result<u64, String> {
-    let plan = SeqPool::plan(config, budget, backend)?;
+    pool_device_bytes_with_drafter(config, budget, backend, None)
+}
+
+/// [`pool_device_bytes`] of a pool whose DFlash2 window is the drafter
+/// `dflash2`'s (GitHub #814; `None`: the 27B's), the window in its lanes'
+/// state.
+pub fn pool_device_bytes_with_drafter(
+    config: &ModelConfig,
+    budget: &SeqPoolBudget,
+    backend: Option<SpeculativeBackend>,
+    dflash2: Option<&crate::dflash2_geometry::Dflash2Geometry>,
+) -> Result<u64, String> {
+    let plan = SeqPool::plan_with_drafter(config, budget, backend, dflash2)?;
     Ok(plan.kv_bytes
         + plan.lane_state_bytes
         + plan.retained_state_bytes
@@ -583,6 +598,8 @@ pub struct FlashNextEngine {
     _mtp: Option<crate::flash_next_mtp::MtpHead>,
     // A vision load's tower (GitHub #557): the model points into it too.
     _tower: Option<crate::flash_next_vision::Tower>,
+    // A DFlash2 load's drafter (GitHub #814): the model points into it too.
+    _dflash2: Option<crate::flash_next_dflash2::Dflash2Drafter>,
     residency: DeviceResidency,
     table: NgramTable,
     _weights: DeviceWeights,
@@ -629,8 +646,16 @@ impl FlashNextEngine {
         // Spec flash-next/07: the head's companion, pinned to this container before any byte of it
         // is read.
         let mtp = match options.pool_backend() {
-            Some(_) => Some(crate::flash_next_mtp::MtpHead::load(path, &reader, &geometry)?),
-            None => None,
+            Some(SpeculativeBackend::Mtp) => Some(crate::flash_next_mtp::MtpHead::load(path, &reader, &geometry)?),
+            _ => None,
+        };
+        // GitHub #814: a DFlash2 load's drafter, the model's own, held to this container before any
+        // byte of it is read: a model with none (Flash-Next) is refused by name.
+        let dflash2 = match options.pool_backend() {
+            Some(SpeculativeBackend::Dflash2) => {
+                Some(crate::flash_next_dflash2::Dflash2Drafter::load(path, &reader, &geometry)?)
+            }
+            _ => None,
         };
         // GitHub #557: a vision load's tower, from the companion held to this
         // container before any byte of it is read.
@@ -641,6 +666,7 @@ impl FlashNextEngine {
             options.load_shape(),
             mtp.as_ref().map(|head| head.plan()),
             tower.as_ref().map(|tower| tower.plan()),
+            dflash2.as_ref().map(|drafter| drafter.leaf()),
         )?;
 
         let weights = DeviceWeights::place(&reader, &plan)?;
@@ -657,12 +683,14 @@ impl FlashNextEngine {
             &residency,
             mtp.as_ref(),
             tower.as_ref(),
+            dflash2.as_ref().map(|drafter| drafter.leaf()),
         )?;
         // The pool is planned against what is free before it is created, so a
         // context the card cannot hold is a refusal naming it, not an
         // allocation failure.
         let budget = options.pool_budget();
-        let pool_bytes = pool_device_bytes(&config, &budget, options.pool_backend())?;
+        let drafter = dflash2.as_ref().map(|drafter| drafter.leaf().geometry());
+        let pool_bytes = pool_device_bytes_with_drafter(&config, &budget, options.pool_backend(), drafter)?;
         let free = weights.device().free_bytes().unwrap_or(u64::MAX);
         if pool_bytes > free {
             return Err(format!(
@@ -672,7 +700,7 @@ impl FlashNextEngine {
                 options.decode_lanes, options.max_context_tokens
             ));
         }
-        let pool = SeqPool::create_with_speculation(&config, &budget, options.pool_backend())?;
+        let pool = SeqPool::create_with_drafter(&config, &budget, options.pool_backend(), drafter)?;
         let (graphs_ready, graph_error) = if options.capture_graphs {
             let capture = capture_decode_graphs(&model, &pool)?;
             let mask = (1..=options.decode_lanes).filter(|&w| capture.is_ready(w)).fold(0, |mask, w| mask | 1 << (w - 1));
@@ -686,6 +714,7 @@ impl FlashNextEngine {
             pool,
             _mtp: mtp,
             _tower: tower,
+            _dflash2: dflash2,
             residency,
             table,
             _weights: weights,
@@ -976,6 +1005,52 @@ impl FlashNextEngine {
             return Err(format!("the tap wrote {written} positions and the span {} picks for {} tokens", argmax.len(), tokens.len()));
         }
         Ok(TappedInputs { width: layers.len() * hidden, rows, argmax })
+    }
+
+    /// GitHub #814 (test-only): what a DFlash2 load's drafter proposes along
+    /// `tokens`, prefilled from position 0 on a fresh sequence, greedy, in
+    /// pieces ending at each of `cuts` (ascending, each in 1..tokens.len()):
+    /// at each cut the readout of the next round's drafts
+    /// ([`crate::dflash2_readout::propose`]) for the sequence's pending token
+    /// at its frontier, with that token. The drafter's window is the one the
+    /// program's own prefill fed. No serving path calls it.
+    #[doc(hidden)]
+    #[cfg(feature = "cuda")]
+    pub fn dflash2_proposals(
+        &mut self,
+        tokens: &[u32],
+        cuts: &[usize],
+    ) -> Result<Vec<(u32, crate::dflash2_readout::Dflash2Proposal)>, String> {
+        let speculation = self.options.speculation.filter(|s| s.backend() == SpeculativeBackend::Dflash2);
+        let window = speculation.ok_or("this engine was loaded without the DFlash2 drafter")?.draft_tokens();
+        if cuts.windows(2).any(|pair| pair[0] >= pair[1]) || cuts.iter().any(|&cut| cut == 0 || cut >= tokens.len()) {
+            return Err(format!("cuts {cuts:?} are not ascending in 1..{}", tokens.len()));
+        }
+        let mut seq = self.pool.alloc(self.options.max_context_tokens)?;
+        let mut context = self.table.new_context();
+        let mut from = 0usize;
+        let mut out = Vec::with_capacity(cuts.len());
+        for &cut in cuts {
+            let piece = &tokens[from..cut];
+            let mut rows = vec![0u8; piece.len() * self.table.token_bytes()];
+            self.table.stage(&mut context, piece, &mut rows)?;
+            let ids: Vec<i32> = piece.iter().map(|&t| t as i32).collect();
+            prefill_flash_next(&self.model, &self.pool, &mut seq, &ids, from as u64, None, false, SamplingParams::greedy(), &[], Redirect::NONE, &rows, None, None, None)?;
+            let anchor = seq.pending_token().ok_or("the prefill drew no pending token")? as u32;
+            out.push((anchor, crate::dflash2_readout::propose(&self.model, &self.pool, &seq, window, window, false)?));
+            from = cut;
+        }
+        Ok(out)
+    }
+
+    /// GitHub #814 (test-only): the readout of the next round's drafts of a
+    /// sequence a run of this DFlash2 load left standing, at its frontier.
+    #[doc(hidden)]
+    #[cfg(feature = "cuda")]
+    pub fn dflash2_proposal_of(&self, seq: &crate::seq::Seq<'_>) -> Result<crate::dflash2_readout::Dflash2Proposal, String> {
+        let speculation = self.options.speculation.filter(|s| s.backend() == SpeculativeBackend::Dflash2);
+        let window = speculation.ok_or("this engine was loaded without the DFlash2 drafter")?.draft_tokens();
+        crate::dflash2_readout::propose(&self.model, &self.pool, seq, window, window, false)
     }
 
     /// Greedy generation of `count` tokens after `prompt`, on lanes of one

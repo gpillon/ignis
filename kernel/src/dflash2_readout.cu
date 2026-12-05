@@ -10,6 +10,9 @@
 #include "model_internal.h"
 #include "step_internal.h"
 
+#include "flash_next/dflash2.h"
+#include "flash_next/program.h"
+
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -40,6 +43,70 @@ std::string shape_windows(const ignis_model &model) {
          std::to_string(model.base_shape->window);
 }
 
+// GitHub #814: the readout of Flash-Next's program's drafter (kernel/src/flash_next/dflash2.h), the
+// same contract at its load's one window and its fixed draft: a sampling lane's drafts are the walk's
+// too, and q is one-hot on them.
+int32_t flash_next_readout(ignis_model *model, ignis_seq_pool *pool, const ignis_seq *seq,
+                           const struct ignis_dflash2_readout *readout) {
+  ignis::flash_next::FlashNextModel &fn = *model->flash_next;
+  if (fn.dflash2 == nullptr) {
+    return fail("ignis_dflash2_readout: this model was loaded without the DFlash2 drafter");
+  }
+  if (!pool->has_dflash2()) {
+    return fail("ignis_dflash2_readout: the sequence pool was not built for this model's drafter");
+  }
+  if (!ignis_seq_belongs_to(*pool, *seq)) {
+    return fail("ignis_dflash2_readout: the sequence was not drawn from this pool");
+  }
+  const std::uint32_t k = fn.draft_tokens;
+  if (readout->window != k) {
+    return fail("ignis_dflash2_readout: window " + std::to_string(readout->window) + " is not the load's draft window " +
+                std::to_string(k));
+  }
+  if (readout->extent > k) {
+    return fail("ignis_dflash2_readout: extent " + std::to_string(readout->extent) +
+                " is past the load's window of " + std::to_string(k));
+  }
+  if (seq->position + readout->extent >= ignis_seq_token_capacity(*seq)) {
+    return fail("ignis_dflash2_readout: extent " + std::to_string(readout->extent) +
+                " runs past the sequence's capacity at position " + std::to_string(seq->position));
+  }
+  if (seq->dflash2_position != seq->position) {
+    return fail("ignis_dflash2_readout: the sequence's window stands at " + std::to_string(seq->dflash2_position) +
+                ", not at its frontier " + std::to_string(seq->position));
+  }
+  if (readout->sampling != nullptr && !ignis::step::sampling_size_ok(*readout->sampling)) {
+    return fail("ignis_dflash2_readout: unrecognized ignis_sampling_params size " +
+                std::to_string(readout->sampling->size));
+  }
+  if (seq->pending_token < 0) {
+    return fail("ignis_dflash2_readout: the sequence has no pending token (it was not prefilled)");
+  }
+  const Dflash2ProposalReadout sink{readout->out_candidate_ids, readout->out_candidate_logits, readout->out_scores,
+                                    readout->out_drafter_logits, nullptr};
+  std::string error;
+  if (ignis::flash_next::dflash2::propose_one(*model, fn, pool, seq->pending_token,
+                                              static_cast<std::int32_t>(seq->position),
+                                              static_cast<std::int32_t>(readout->extent + 1), seq->slot, &sink,
+                                              &error) != 0) {
+    return fail("ignis_dflash2_readout: " + error);
+  }
+  if (const cudaError_t err = cudaMemcpy(readout->out_drafts, fn.dflash2->round.drafts->p, k * sizeof(std::int32_t),
+                                         cudaMemcpyDeviceToHost);
+      err != cudaSuccess) {
+    return fail(std::string("ignis_dflash2_readout: cudaMemcpy(drafts) failed: ") + cudaGetErrorString(err));
+  }
+  if (readout->out_q != nullptr) {
+    constexpr std::uint32_t top_k = IGNIS_DFLASH2_READOUT_TOP_K;
+    for (std::uint32_t s = 0; s < k; ++s) {
+      for (std::uint32_t i = 0; i < top_k; ++i) {
+        readout->out_q[s * top_k + i] = readout->out_candidate_ids[s * top_k + i] == readout->out_drafts[s] ? 1.0f : 0.0f;
+      }
+    }
+  }
+  return 0;
+}
+
 } // namespace
 
 extern "C" int32_t ignis_dflash2_readout(struct ignis_model *model, struct ignis_seq_pool *pool,
@@ -56,6 +123,9 @@ extern "C" int32_t ignis_dflash2_readout(struct ignis_model *model, struct ignis
       readout->out_candidate_logits == nullptr || readout->out_scores == nullptr) {
     return fail("ignis_dflash2_readout: the drafts, candidates, candidate logits and scores "
                 "outputs are required");
+  }
+  if (model->flash_next) {
+    return flash_next_readout(model, pool, seq, readout);
   }
   if (model->base_shape == nullptr || model->drafter != IgnisDrafter::kDflash2) {
     return fail("ignis_dflash2_readout: this model was loaded without the DFlash2 drafter");

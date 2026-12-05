@@ -1,0 +1,304 @@
+//! Reference drafts for a DFlash2 drafter, and the rule ignis's are held to
+//! (GitHub #814): given the same text, ignis proposes what a reference
+//! implementation of the drafter proposes, a difference allowed only at a
+//! near tie.
+//!
+//! The reference is a file, so that any implementation can produce it: the
+//! drafter's publisher's own code (owed: running it waits on the owner's
+//! yes), or meanwhile ignis's FP64 oracle of the published architecture
+//! (`crates/core/examples/qwen4_dflash2_reference.rs`), which is **not** the
+//! publisher's code and says so in its `producer`.
+//!
+//! # The file (`ignis-dflash2-reference-v1`)
+//!
+//! One JSON object:
+//!
+//! ```text
+//! {
+//!   "format": "ignis-dflash2-reference-v1",
+//!   "producer": "what computed it, in words",
+//!   "publisher": false,            // true only for the publisher's own code
+//!   "drafter": {"model_id": .., "weights_id": ..},   // the converted drafter it ran
+//!   "target": {"model_id": .., "content_hash": ..},  // whose embedding and head it used
+//!   "taps": "the recorded inputs it read (the dump's directory and its manifest's text)",
+//!   "window": 7,                   // drafts a record proposes
+//!   "records": [
+//!     {"text": "code0", "position": 1500, "anchor": 1234,
+//!      "drafts": [7 token ids],
+//!      "candidates": [[16 token ids] per draft column],
+//!      "scores": [[16 numbers] per draft column]}
+//!   ]
+//! }
+//! ```
+//!
+//! A record is one proposal: the drafter's window holds the text's taps at
+//! positions before `position` (its last `sliding_window` of them), and its
+//! block is `anchor` at `position` and mask tokens after it. `drafts` are
+//! what it proposes; `candidates[s]` are draft column `s`'s top-16 tokens of
+//! the head, in its descending order, and `scores[s][i]` is the selector's
+//! score of `candidates[s][i]` after the reference's own pick at column
+//! `s - 1` (after the anchor at column 0): the row its walk took `drafts[s]`
+//! from. Both are what the near-tie rule reads; a reference that has no
+//! scores cannot grant a near tie.
+//!
+//! # The rule
+//!
+//! The drafts agree, or they agree up to a first column `s` where the
+//! reference rates ignis's pick within [`NEAR_TIE_ULPS`] BF16 ulps of its own:
+//! both among its candidates of column `s`, `scores[s][theirs] -
+//! scores[s][ours]` at most that many ulps of the larger score -- ADR 0056's
+//! near tie for a moved pick. Columns after the first difference follow other
+//! predecessors, so they are not compared.
+
+use std::path::Path;
+
+use serde_json::{json, Value};
+
+/// The format a reference file names.
+pub const FORMAT: &str = "ignis-dflash2-reference-v1";
+
+/// The candidates of a draft column the file lists.
+pub const CANDIDATES: usize = 16;
+
+/// How far apart, in BF16 ulps of the larger score, the reference may rate
+/// its pick and ignis's for them to differ: ADR 0056's near tie for a moved
+/// pick on Qwen4-35B-A3B (`tests/support/logit_drift.rs` `PICK_GAP_ULPS`).
+pub const NEAR_TIE_ULPS: f32 = 16.0;
+
+/// Who made a reference and of what.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Provenance {
+    pub producer: String,
+    pub publisher: bool,
+    pub drafter: Value,
+    pub target: Value,
+    pub taps: String,
+}
+
+/// One proposal of the reference.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Record {
+    pub text: String,
+    pub position: u64,
+    pub anchor: u32,
+    pub drafts: Vec<u32>,
+    pub candidates: Vec<Vec<u32>>,
+    pub scores: Vec<Vec<f32>>,
+}
+
+/// A reference file's content.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reference {
+    pub provenance: Provenance,
+    pub window: u32,
+    pub records: Vec<Record>,
+}
+
+/// How ignis's drafts stand against a record.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Verdict {
+    /// Every draft is the reference's.
+    Same,
+    /// The first difference, at `column`, is a near tie of the reference's:
+    /// it rates the two `gap_ulps` apart.
+    NearTie { column: usize, ours: u32, theirs: u32, gap_ulps: f32 },
+    /// The first difference, at `column`, is no near tie, for `why`.
+    Differs { column: usize, ours: u32, theirs: u32, why: String },
+}
+
+impl Verdict {
+    /// Whether ignis's drafts are held to the reference: the same, or apart
+    /// at a near tie.
+    pub fn holds(&self) -> bool {
+        !matches!(self, Verdict::Differs { .. })
+    }
+}
+
+/// One BF16 ulp at `x`'s magnitude.
+pub fn bf16_ulp(x: f32) -> f32 {
+    let exponent = ((x.abs().to_bits() >> 23) & 0xff) as i32 - 127;
+    2f32.powi(exponent - 7)
+}
+
+impl Record {
+    /// ignis's `ours` drafts against this record ([module docs](self)).
+    pub fn verdict(&self, ours: &[u32]) -> Verdict {
+        let Some(column) = self.drafts.iter().zip(ours).position(|(a, b)| a != b) else {
+            return Verdict::Same;
+        };
+        let (theirs, mine) = (self.drafts[column], ours[column]);
+        let differs = |why: String| Verdict::Differs { column, ours: mine, theirs, why };
+        let (Some(candidates), Some(scores)) = (self.candidates.get(column), self.scores.get(column)) else {
+            return differs("the reference lists no candidates or scores for the column".to_owned());
+        };
+        let at = |token: u32| candidates.iter().position(|&c| c == token);
+        let (Some(t), Some(o)) = (at(theirs), at(mine)) else {
+            return differs(format!("{mine} is not among the reference's candidates of the column"));
+        };
+        let (st, so) = (scores[t], scores[o]);
+        let gap_ulps = (st - so) / bf16_ulp(st.abs().max(so.abs()));
+        if gap_ulps <= NEAR_TIE_ULPS {
+            Verdict::NearTie { column, ours: mine, theirs, gap_ulps }
+        } else {
+            differs(format!("the reference rates its pick {gap_ulps} BF16 ulps above ignis's"))
+        }
+    }
+}
+
+fn field<'a>(value: &'a Value, name: &str, at: &str) -> Result<&'a Value, String> {
+    value.get(name).filter(|v| !v.is_null()).ok_or_else(|| format!("{at} states no {name}"))
+}
+
+fn ids(value: &Value, name: &str, at: &str) -> Result<Vec<u32>, String> {
+    field(value, name, at)?
+        .as_array()
+        .and_then(|a| a.iter().map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok())).collect())
+        .ok_or_else(|| format!("{at}'s {name} is no list of token ids"))
+}
+
+impl Reference {
+    /// The reference in `text`, refused by name when it is not this format,
+    /// or a record does not fit its window.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let root: Value = serde_json::from_str(text).map_err(|e| format!("the reference is no JSON: {e}"))?;
+        let format = field(&root, "format", "the reference")?;
+        if format.as_str() != Some(FORMAT) {
+            return Err(format!("the reference's format is {format}, not {FORMAT}"));
+        }
+        let text_of = |name: &str| -> Result<String, String> {
+            Ok(field(&root, name, "the reference")?.as_str().ok_or(format!("the reference's {name} is no text"))?.to_owned())
+        };
+        let provenance = Provenance {
+            producer: text_of("producer")?,
+            publisher: field(&root, "publisher", "the reference")?.as_bool().ok_or("the reference's publisher is no boolean")?,
+            drafter: field(&root, "drafter", "the reference")?.clone(),
+            target: field(&root, "target", "the reference")?.clone(),
+            taps: text_of("taps")?,
+        };
+        let window = field(&root, "window", "the reference")?
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .ok_or("the reference's window is no count of drafts")?;
+        let mut records = Vec::new();
+        for (index, record) in field(&root, "records", "the reference")?.as_array().ok_or("the reference's records are no list")?.iter().enumerate() {
+            let at = format!("record {index}");
+            let drafts = ids(record, "drafts", &at)?;
+            if drafts.len() != window as usize {
+                return Err(format!("{at} proposes {} drafts, not the window's {window}", drafts.len()));
+            }
+            let columns = |name: &str| -> Result<&Vec<Value>, String> {
+                let list = field(record, name, &at)?.as_array().ok_or(format!("{at}'s {name} is no list"))?;
+                if list.len() != window as usize {
+                    return Err(format!("{at} lists {} columns of {name}, not the window's {window}", list.len()));
+                }
+                Ok(list)
+            };
+            let mut candidates = Vec::new();
+            for (s, column) in columns("candidates")?.iter().enumerate() {
+                let row = ids(&json!({ "c": column }), "c", &format!("{at} column {s}"))?;
+                if row.len() != CANDIDATES {
+                    return Err(format!("{at} column {s} lists {} candidates, not {CANDIDATES}", row.len()));
+                }
+                candidates.push(row);
+            }
+            let mut scores = Vec::new();
+            for (s, column) in columns("scores")?.iter().enumerate() {
+                let row: Option<Vec<f32>> = column.as_array().and_then(|a| a.iter().map(|v| v.as_f64().map(|x| x as f32)).collect());
+                let row = row.filter(|row| row.len() == CANDIDATES).ok_or(format!("{at} column {s}'s scores are not {CANDIDATES} numbers"))?;
+                scores.push(row);
+            }
+            records.push(Record {
+                text: field(record, "text", &at)?.as_str().ok_or(format!("{at}'s text is no name"))?.to_owned(),
+                position: field(record, "position", &at)?.as_u64().ok_or(format!("{at}'s position is no position"))?,
+                anchor: ids(&json!({ "a": [field(record, "anchor", &at)?] }), "a", &at)?[0],
+                drafts,
+                candidates,
+                scores,
+            });
+        }
+        Ok(Self { provenance, window, records })
+    }
+
+    /// The reference at `path` ([`Reference::parse`]).
+    pub fn read(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        Self::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// The file's text.
+    pub fn to_json(&self) -> String {
+        let records: Vec<Value> = self
+            .records
+            .iter()
+            .map(|r| {
+                json!({"text": r.text, "position": r.position, "anchor": r.anchor, "drafts": r.drafts,
+                       "candidates": r.candidates, "scores": r.scores})
+            })
+            .collect();
+        let p = &self.provenance;
+        serde_json::to_string_pretty(&json!({
+            "format": FORMAT, "producer": p.producer, "publisher": p.publisher, "drafter": p.drafter,
+            "target": p.target, "taps": p.taps, "window": self.window, "records": records,
+        }))
+        .expect("a reference serializes")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record() -> Record {
+        let candidates: Vec<Vec<u32>> = (0..3).map(|s| (0..16).map(|i| 100 * s + i).collect()).collect();
+        // Column 1: candidate 0 at 20.0, candidate 1 at 20.0 - 2 ulps (one ulp at 20 is 0.125),
+        // candidate 2 at 20.0 - 40 ulps.
+        let mut scores = vec![vec![0.0f32; 16]; 3];
+        scores[1][0] = 20.0;
+        scores[1][1] = 20.0 - 2.0 * 0.125;
+        scores[1][2] = 20.0 - 40.0 * 0.125;
+        Record { text: "t".into(), position: 9, anchor: 5, drafts: vec![0, 100, 200], candidates, scores }
+    }
+
+    /// The drafts agree, or part at a first column the reference rates as a
+    /// near tie; past it nothing is compared, and a pick outside its
+    /// candidates, or one it rates far below its own, is no near tie.
+    #[test]
+    fn ignis_is_held_to_the_reference_up_to_a_near_tie() {
+        let r = record();
+        assert_eq!(r.verdict(&[0, 100, 200]), Verdict::Same);
+        let tie = r.verdict(&[0, 101, 999]);
+        assert!(matches!(tie, Verdict::NearTie { column: 1, ours: 101, theirs: 100, gap_ulps } if gap_ulps == 2.0), "{tie:?}");
+        assert!(tie.holds());
+        let far = r.verdict(&[0, 102, 200]);
+        assert!(matches!(&far, Verdict::Differs { column: 1, why, .. } if why.contains("40")), "{far:?}");
+        let outside = r.verdict(&[999, 100, 200]);
+        assert!(matches!(&outside, Verdict::Differs { column: 0, why, .. } if why.contains("not among")), "{outside:?}");
+        assert!(!outside.holds());
+    }
+
+    /// The file round-trips, and one that is not this format, or whose record
+    /// does not fit its window, is refused by name.
+    #[test]
+    fn the_file_round_trips_and_a_wrong_one_is_refused_by_name() {
+        let reference = Reference {
+            provenance: Provenance {
+                producer: "a test, not the publisher's code".into(),
+                publisher: false,
+                drafter: json!({"model_id": "d"}),
+                target: json!({"model_id": "t"}),
+                taps: "nowhere".into(),
+            },
+            window: 3,
+            records: vec![record()],
+        };
+        let text = reference.to_json();
+        assert_eq!(Reference::parse(&text).unwrap(), reference);
+        let err = Reference::parse(&text.replace(FORMAT, "other-v9")).unwrap_err();
+        assert!(err.contains("other-v9") && err.contains(FORMAT), "{err}");
+        let err = Reference::parse(&text.replace("\"window\": 3", "\"window\": 4")).unwrap_err();
+        assert!(err.contains("record 0") && err.contains("window's 4"), "{err}");
+        let err = Reference::parse(&text.replace("\"publisher\": false,", "")).unwrap_err();
+        assert!(err.contains("publisher"), "{err}");
+    }
+}

@@ -87,6 +87,11 @@ required-features = ["cuda", "residual-tap"]
 [[example]]
 name = "qwen4_dflash2_taps"
 required-features = ["cuda", "residual-tap"]
+# GitHub #814: reference drafts of that drafter from ignis's FP64 oracle over
+# the dump (not the publisher's code), in dflash2_reference's file format.
+[[example]]
+name = "qwen4_dflash2_reference"
+required-features = ["cuda"]
 # Spec flash-next/07 phase B: the tapped trunk states over the calibration
 # corpus that the MTP head's expert Hessians are computed from.
 [[example]]

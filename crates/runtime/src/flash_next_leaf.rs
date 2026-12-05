@@ -587,6 +587,8 @@ impl StepLeaf for FlashNextLeaf {
             &self.residency,
             self.mtp.as_ref(),
             self.tower.as_ref(),
+            // GitHub #814: serving DFlash2 on this program is #815's.
+            None,
         )
         .map_err(|e| leaf_error("model load", e))?;
         let pool =

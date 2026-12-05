@@ -665,6 +665,14 @@ struct ignis_model_load_options {
    * name; read nowhere else. Not owned: read during the call. Appended at the end: the struct
    * grew by a pointer. */
   const struct ignis_dflash2_geometry *dflash2;
+  /* GitHub #814: under IGNIS_SPECULATIVE_DFLASH2 on Flash-Next's program (Qwen4-35B-A3B's
+   * drafter), the program layer whose attention input -- its hyper-connection read's mixed row,
+   * before attention -- fills each feature tap, `dflash2->taps` of them in the geometry's tap
+   * order. The model's drafter names them (crates/artifact/src/flash_next/dflash2.rs
+   * `Companion::tapped_layers`): the program reads the layers it is told, and decides none. Required
+   * there, and refused on the 27B, whose taps are its layers' outputs at `dflash2->tap_layers`.
+   * Not owned: read during the call. Appended at the end: the struct grew by a pointer. */
+  const uint32_t *dflash2_attention_inputs;
 };
 
 #ifdef __cplusplus
@@ -672,7 +680,7 @@ struct ignis_model_load_options {
  * #414), so the size check cannot tell those layouts apart: both sides pin
  * every field (ADR 0016; here, and crates/core/src/model_load.rs's mirror
  * test, GitHub #762). */
-static_assert(sizeof(struct ignis_model_load_options) == 200,
+static_assert(sizeof(struct ignis_model_load_options) == 208,
               "ignis_model_load_options drifted from crates/core/src/model_load.rs IgnisModelLoadOptions");
 static_assert(offsetof(struct ignis_model_load_options, size) == 0 &&
                   offsetof(struct ignis_model_load_options, speculative_backend) == 4 &&
@@ -702,7 +710,8 @@ static_assert(offsetof(struct ignis_model_load_options, size) == 0 &&
                   offsetof(struct ignis_model_load_options, shape_period_ratios) == 120 &&
                   offsetof(struct ignis_model_load_options, retained_device_slots) == 136 &&
                   offsetof(struct ignis_model_load_options, shape_mixed_period_ratios) == 140 &&
-                  offsetof(struct ignis_model_load_options, dflash2) == 192,
+                  offsetof(struct ignis_model_load_options, dflash2) == 192 &&
+                  offsetof(struct ignis_model_load_options, dflash2_attention_inputs) == 200,
               "ignis_model_load_options's field offsets drifted from crates/core/src/model_load.rs IgnisModelLoadOptions");
 #endif
 

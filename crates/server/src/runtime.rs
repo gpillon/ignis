@@ -1820,6 +1820,7 @@ pub(crate) fn flash_next_load(
         options.load_shape(),
         mtp_plan.as_ref(),
         tower.as_ref().map(|(tower, _)| tower),
+        None,
     )?;
     // The sequence pool at any page count (ADR 0045): the lanes' state, the
     // retained slots, the residual window and the n-gram state do not move
@@ -1894,6 +1895,7 @@ pub(crate) fn flash_next_load(
         options.load_shape(),
         mtp_plan.as_ref(),
         tower.as_ref().map(|(tower, _)| tower),
+        None,
         vram.staging_ring_bytes,
     )?;
     let shape = EngineShape { vision: shape.vision.map(|vision| vision.with_item_max_tokens(item_max_tokens)), ..shape };

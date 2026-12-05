@@ -19,6 +19,12 @@ namespace ignis::flash_next {
 int32_t fn_embed(const Geometry &g, const Linear &embed, const int32_t *ids, int32_t rows,
                  void *residual, cudaStream_t stream);
 
+// GitHub #814: `out` (BF16 [rows][hidden]) = each token's embedding row once, unscaled: what a
+// DFlash2 drafter embeds its block with (kernel/src/flash_next/dflash2.h), fn_embed's row without
+// the repeat into the streams.
+int32_t fn_embed_one(const Geometry &g, const Linear &embed, const int32_t *ids, int32_t rows, void *out,
+                     cudaStream_t stream);
+
 // GitHub #557: a media item's vision rows over its placeholders' embeddings
 // (transformers: inputs_embeds.masked_scatter(image_mask, image_embeds), before
 // the repeat into the streams): column i of `columns` (BF16 [count][hidden],

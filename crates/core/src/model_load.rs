@@ -155,6 +155,11 @@ pub(crate) mod ffi {
         /// GitHub #812: under DFlash2 the drafter's dimensions as its file
         /// states them; null is Qwen3.8-27B's.
         pub dflash2: *const crate::dflash2_geometry::Dflash2Geometry,
+        /// GitHub #814: under DFlash2 on Flash-Next's program, the program
+        /// layer whose attention input fills each feature tap, `dflash2.taps`
+        /// of them ([`crate::flash_next_dflash2::Dflash2Load`]); null on the
+        /// 27B, which taps its layers' outputs.
+        pub dflash2_attention_inputs: *const u32,
     }
 
     /// 1:1 with `struct ignis_moe_slot` (`kernel/include/ignis_moe.h`): an
@@ -630,6 +635,8 @@ fn load_options(
             shape_mixed_period_ratios: speculation.map_or([0; 12], |s| s.shape_estimate().period_table(body).mixed()),
             // GitHub #812: the 27B's container states no drafter config: its own.
             dflash2: std::ptr::null(),
+            // GitHub #814: its taps are its layers' outputs.
+            dflash2_attention_inputs: std::ptr::null(),
         }
     })
 }
@@ -1295,6 +1302,45 @@ pub fn mtp_bound_tensors(
     bound_tensors(&flash_next::mtp_entries(geometry), &plan.handles, placement)
 }
 
+/// GitHub #814: a DFlash2 drafter's descriptors -- the 27B drafter's
+/// objects at its file's sizes (`entries`, [`ignis_artifact::flash_next::dflash2::Dflash2Geometry::entries`],
+/// the config resource skipped), weight-only NVFP4 as the 27B's drafter's
+/// -- each placed through `placement`, a plan's or a materialized one's.
+pub(crate) fn dflash2_bound_tensors(
+    reader: &Reader,
+    entries: &[ignis_artifact::nvfp4_27b::Entry],
+    handles: &std::collections::BTreeMap<String, ObjectHandle>,
+    placement: impl Fn(ObjectHandle) -> Result<(u64, *const c_void, *const c_void), String>,
+) -> Result<(Vec<CString>, Vec<ffi::IgnisBoundTensor>), String> {
+    let mut names = Vec::with_capacity(entries.len());
+    let mut tensors = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let ignis_artifact::nvfp4_27b::Entry::Tensor { name, format, layout, shape } = entry else {
+            continue;
+        };
+        let handle = *handles.get(name).ok_or_else(|| format!("{name}: not bound by the DFlash2 drafter's plan"))?;
+        let (bytes, qdata, scales) = placement(handle)?;
+        let view = TensorPlacement {
+            format: *format,
+            layout: *layout,
+            shape: shape.clone(),
+            bytes,
+            qdata,
+            qhigh: std::ptr::null(),
+            scales,
+        };
+        let (weight_scale_divisor, input_scale_divisor) = if *format == NumericFormat::Nvfp4 {
+            (read_weight_divisor(reader, name, shape)?, WEIGHT_ONLY_NVFP4_INPUT_DIVISOR)
+        } else {
+            (0.0, 0.0)
+        };
+        let (name, tensor) = placed_descriptor(name, &view, weight_scale_divisor, input_scale_divisor)?;
+        tensors.push(tensor);
+        names.push(name);
+    }
+    Ok((names, tensors))
+}
+
 /// What a Flash-Next plan and its load are both asked under: one value of
 /// each, so the two cannot disagree (ADR 0059). Built from the engine's
 /// options ([`crate::flash_next::EngineOptions::load_shape`]).
@@ -1325,6 +1371,7 @@ fn flash_next_options(
     speculation: Option<FlashNextSpeculation>,
     rope_scaling: RopeScaling,
     vision: Option<Vision>,
+    dflash2: Option<&crate::flash_next_dflash2::Dflash2Load>,
 ) -> ffi::IgnisModelLoadOptions {
     ffi::IgnisModelLoadOptions {
         size: std::mem::size_of::<ffi::IgnisModelLoadOptions>() as u32,
@@ -1359,7 +1406,10 @@ fn flash_next_options(
         shape_period_ratios: [0; 4],
         retained_device_slots: 0,
         shape_mixed_period_ratios: [0; 12],
-        dflash2: std::ptr::null(),
+        // GitHub #814: a DFlash2 load's drafter: its file's geometry and the
+        // layers its model names for its taps.
+        dflash2: dflash2.map_or(std::ptr::null(), |d| d.geometry() as *const _),
+        dflash2_attention_inputs: dflash2.map_or(std::ptr::null(), |d| d.attention_inputs().as_ptr()),
     }
 }
 
@@ -1368,8 +1418,10 @@ fn flash_next_options(
 /// [`ignis_artifact::flash_next::bind`] took them), under `shape` (its
 /// decode lanes, its speculation and its rotary table among them), with the
 /// expert residency it borrows, and with vision (GitHub #557) its
-/// companion's `tower`. The returned model must be dropped before
-/// `residency`, `tower` and `artifact` (GitHub #302).
+/// companion's `tower`; with DFlash2 (GitHub #814) its drafter `dflash2`,
+/// placed. The returned model must be dropped before `residency`, `tower`,
+/// `dflash2` and `artifact` (GitHub #302).
+#[allow(clippy::too_many_arguments)]
 pub fn load_flash_next(
     fn_plan: &FlashNextPlan,
     geometry: &FlashNextGeometry,
@@ -1378,6 +1430,7 @@ pub fn load_flash_next(
     residency: &crate::residency::device::DeviceResidency,
     mtp: Option<&crate::flash_next_mtp::MtpHead>,
     tower: Option<&crate::flash_next_vision::Tower>,
+    dflash2: Option<&crate::flash_next_dflash2::Dflash2Load>,
 ) -> Result<Model, String> {
     let FlashNextLoadShape {
         prefill_chunk_tokens,
@@ -1396,12 +1449,16 @@ pub fn load_flash_next(
     let (_names, tensors) = build_flash_next_bound_tensors(fn_plan, geometry, placement)?;
     let config = ModelConfig::flash_next_to_load(ModelFamily::of_flash_next_program(&fn_plan.model_id)?, geometry)?;
     let topology = config.topology_abi();
-    let mut options = flash_next_options(decode_lanes, residency.as_raw(), speculation, rope_scaling, vision);
+    let mut options = flash_next_options(decode_lanes, residency.as_raw(), speculation, rope_scaling, vision, dflash2);
     // Spec flash-next/07: the MTP head's tensors beside the trunk's, and its expert slots.
     let mut tensors = tensors;
     if let Some(head) = mtp {
         tensors.extend_from_slice(head.bound_tensors());
         options.mtp_expert_slots = head.slots().as_ptr();
+    }
+    // GitHub #814: the DFlash2 drafter's tensors beside the trunk's.
+    if let Some(drafter) = dflash2 {
+        tensors.extend_from_slice(drafter.bound_tensors());
     }
     // GitHub #557: the vision companion's tower, which the leaf binds into
     // the 27B's tower schema; a load with vision needs it.
@@ -1438,14 +1495,18 @@ pub fn load_flash_next(
 /// fixture's refusal still says its descriptors bind. With vision (GitHub
 /// #557), `tower` is its companion's bind, whose descriptors the leaf binds
 /// beside the trunk's; the item bound moves no line of the plan (ADR 0087).
+///
+/// With DFlash2 (GitHub #814), `dflash2` is its drafter, whose descriptors
+/// and geometry the leaf binds and checks beside the trunk's.
 pub fn plan_flash_next_reservations(
     fn_plan: &FlashNextPlan,
     geometry: &FlashNextGeometry,
     shape: FlashNextLoadShape,
     mtp: Option<&ignis_artifact::flash_next::mtp::MtpPlan>,
     tower: Option<&crate::flash_next_vision::TowerPlan>,
+    dflash2: Option<&crate::flash_next_dflash2::Dflash2Load>,
 ) -> Result<IgnisModelReservations, String> {
-    FlashNextPlanCall::new(fn_plan, geometry, shape, mtp, tower)?.reservations()
+    FlashNextPlanCall::new(fn_plan, geometry, shape, mtp, tower, dflash2)?.reservations()
 }
 
 /// With vision (GitHub #557, #558), the item bound a load of the same
@@ -1460,12 +1521,13 @@ pub fn plan_flash_next_item_bound(
     shape: FlashNextLoadShape,
     mtp: Option<&ignis_artifact::flash_next::mtp::MtpPlan>,
     tower: Option<&crate::flash_next_vision::TowerPlan>,
+    dflash2: Option<&crate::flash_next_dflash2::Dflash2Load>,
     staging_ring_bytes: u64,
 ) -> Result<u32, String> {
     if shape.vision.is_none() {
         return Ok(0);
     }
-    FlashNextPlanCall::new(fn_plan, geometry, shape, mtp, tower)?.item_bound(staging_ring_bytes)
+    FlashNextPlanCall::new(fn_plan, geometry, shape, mtp, tower, dflash2)?.item_bound(staging_ring_bytes)
 }
 
 /// The vision companion's `tower` a Flash-Next `call` (a load, a plan) binds
@@ -1498,6 +1560,7 @@ impl FlashNextPlanCall {
         shape: FlashNextLoadShape,
         mtp: Option<&ignis_artifact::flash_next::mtp::MtpPlan>,
         tower: Option<&crate::flash_next_vision::TowerPlan>,
+        dflash2: Option<&crate::flash_next_dflash2::Dflash2Load>,
     ) -> Result<Self, String> {
         let FlashNextLoadShape {
             prefill_chunk_tokens,
@@ -1538,12 +1601,16 @@ impl FlashNextPlanCall {
             None => (Vec::new(), Vec::new()),
         };
         tensors.extend(tower);
+        // GitHub #814: the DFlash2 drafter's (its own names, which outlive the call).
+        if let Some(drafter) = dflash2 {
+            tensors.extend_from_slice(drafter.bound_tensors());
+        }
         Ok(Self {
             _names: [names, head_names, tower_names],
             tensors,
             topology: ModelConfig::flash_next_from(ModelFamily::of_flash_next_program(&fn_plan.model_id)?, geometry)
                 .topology_abi(),
-            options: flash_next_options(decode_lanes, std::ptr::null_mut(), speculation, rope_scaling, vision),
+            options: flash_next_options(decode_lanes, std::ptr::null_mut(), speculation, rope_scaling, vision, dflash2),
             prefill_chunk_tokens,
             max_context_tokens,
             kv_format,
@@ -1633,7 +1700,7 @@ mod tests {
                 rope_scaling: scaling,
                 vision: None,
             };
-            let err = plan_flash_next_reservations(&fn_plan, &tree.geometry, shape, None, None)
+            let err = plan_flash_next_reservations(&fn_plan, &tree.geometry, shape, None, None, None)
                 .expect_err("the fixture's geometry is not one the program runs");
             assert!(err.contains("does not run this geometry (its weights bind)"), "{scaling}: {err}");
         }
@@ -1906,10 +1973,10 @@ mod tests {
             [o.rope_scaling_factor, o.rope_scaling_temperature, o.rope_scaling_beta_fast, o.rope_scaling_beta_slow]
         };
         let scaling = RopeScaling::parse("yarn:2.25,t=0.25,bf=16,bs=2").unwrap();
-        let options = flash_next_options(3, std::ptr::null_mut(), None, scaling, None);
+        let options = flash_next_options(3, std::ptr::null_mut(), None, scaling, None, None);
         assert_eq!(scalars(&options), [2.25, 0.25, 16.0, 2.0]);
         assert_eq!(scalars(&options), scalars(&load_options(None, None, scaling, 0, PrefillAttention::Fp8, PrefillLinear::default(), LANES, Body27b::Nvfp4).expect("options")), "the 27B's");
-        let none = flash_next_options(3, std::ptr::null_mut(), None, RopeScaling::NONE, None);
+        let none = flash_next_options(3, std::ptr::null_mut(), None, RopeScaling::NONE, None, None);
         assert_eq!(scalars(&none), [0.0, 0.1, 32.0, 1.0], "the factor 0 is the leaf's linear table");
         assert_eq!((none.decode_lanes, none.speculative_backend), (3, 0));
     }
@@ -2000,7 +2067,7 @@ mod tests {
         let with_vision = load_options(None, Some(Vision::new(8192).unwrap()), RopeScaling::NONE, 0, PrefillAttention::Fp8, PrefillLinear::default(), LANES, Body27b::Nvfp4)
             .expect("options");
         assert_eq!(with_vision.prefill_attention, 0);
-        let flash = flash_next_options(3, std::ptr::null_mut(), None, RopeScaling::NONE, None);
+        let flash = flash_next_options(3, std::ptr::null_mut(), None, RopeScaling::NONE, None, None);
         assert_eq!(flash.prefill_attention, 0, "Flash-Next's attention is QSA");
     }
 
@@ -2017,12 +2084,12 @@ mod tests {
         let fields = |o: &ffi::IgnisModelLoadOptions| {
             (o.vision_max_tokens, o.vision_embedding_pool_bytes, o.vision_item_max_tokens, o.vision_residency)
         };
-        let flash = flash_next_options(3, std::ptr::null_mut(), None, RopeScaling::NONE, Some(vision));
+        let flash = flash_next_options(3, std::ptr::null_mut(), None, RopeScaling::NONE, Some(vision), None);
         assert_eq!(fields(&flash), (8192, 50_000_000, 4096, 1));
         let ours = load_options(None, Some(vision), RopeScaling::NONE, 0, PrefillAttention::Fp8, PrefillLinear::default(), LANES, Body27b::Nvfp4)
             .expect("options");
         assert_eq!(fields(&flash), fields(&ours), "the 27B's");
-        let text = flash_next_options(3, std::ptr::null_mut(), None, RopeScaling::NONE, None);
+        let text = flash_next_options(3, std::ptr::null_mut(), None, RopeScaling::NONE, None, None);
         assert_eq!(fields(&text), (0, 0, 0, 0));
     }
 
@@ -2074,8 +2141,10 @@ mod tests {
         // (kernel/include/ignis_model.h, GitHub #762): an append into the
         // padding leaves the size as it was.
         // GitHub #812: then the drafter's geometry, a pointer.
-        assert_eq!(std::mem::size_of::<ffi::IgnisModelLoadOptions>(), 200);
+        // GitHub #814: then the program layers its taps read, a pointer.
+        assert_eq!(std::mem::size_of::<ffi::IgnisModelLoadOptions>(), 208);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, dflash2), 192);
+        assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, dflash2_attention_inputs), 200);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, size), 0);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, speculative_backend), 4);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, draft_tokens), 8);

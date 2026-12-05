@@ -295,6 +295,18 @@ struct VerifyRecords {
 
 // ---------------------------------------------------------------------------
 // A call's sequences.
+// GitHub #814: where a forward copies a DFlash2 drafter's feature taps (kernel/src/flash_next/
+// dflash2.h): row r >= first_row's attention input of program layer layers[j] -- the layer's
+// hyper-connection read's mixed row, before attention -- lands at `rows + ((r - first_row) * taps +
+// j) * hidden`, BF16, device to device on the call's stream. Only a DFlash2 load's prefill chunk
+// and verify pass name one; every other call copies nothing.
+struct FeatureTaps {
+  void *rows = nullptr;
+  int32_t first_row = 0;
+  int32_t taps = 0;
+  const int32_t *layers = nullptr;  // HOST [taps]
+};
+
 struct Batch {
   int32_t lanes = 0;   // sequences in the call
   int32_t tokens = 0;  // consecutive tokens per sequence; rows = lanes * tokens
@@ -323,6 +335,8 @@ struct Batch {
   int32_t max_visible = 0;
   // HOST: a verify call's records (above), or null for every other call.
   const VerifyRecords *verify = nullptr;
+  // HOST: GitHub #814, the call's DFlash2 feature taps, or null.
+  const FeatureTaps *taps = nullptr;
   int32_t rows() const { return lanes * tokens; }
 };
 

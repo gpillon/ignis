@@ -44,6 +44,9 @@ struct Weights;
 namespace verify {
 struct State;
 }
+namespace dflash2 {
+struct Drafter;
+}
 
 // The decode lanes a load serves when its options name none (spec 04: three
 // agents), and the most it may name: the MoE decode route's and the GDN
@@ -61,6 +64,7 @@ struct Sizes {
   std::size_t sampling_logits = 0;  // [IGNIS_DECODE_MAX_BATCH][vocab] BF16
   std::size_t sampling_workspace = 0;
   std::size_t verify = 0;           // the verify round's buffers (verify.h), 0 without speculation
+  std::size_t drafter = 0;          // GitHub #814: a DFlash2 load's round buffers (dflash2.h), else 0
 };
 
 struct FlashNextModel {
@@ -87,6 +91,9 @@ struct FlashNextModel {
   std::vector<ignis_moe_slot> mtp_slot_table;
   std::unique_ptr<ninfer::DeviceBuffer> mtp_slots;
   std::unique_ptr<ninfer::DeviceBuffer> mtp_tokens;
+  // GitHub #814: a DFlash2 load's drafter (dflash2.h; its weights are the handle's `dflash2`), null
+  // on every other load, which then taps nothing and reserves nothing for it.
+  std::unique_ptr<dflash2::Drafter> dflash2;
   Sizes sizes;
 
   // The rows every activation buffer holds: a chunk's, or a round's widest call.

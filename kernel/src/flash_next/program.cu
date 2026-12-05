@@ -23,6 +23,8 @@
 
 #include "program.h"
 
+#include "dflash2.h"
+
 #include "bind.h"
 #include "embed_head.h"
 #include "fusion.h"
@@ -213,6 +215,12 @@ Sizes plan_sizes(const FlashNextModel &fn) {
   // inputs 160 KiB at an 8,192-token chunk with MTP), so the line is a text load's; past that it
   // grows to them.
   if (fn.vision()) s.decode_scratch = std::max(s.decode_scratch, prefill_vision_inputs_bytes(fn));
+  // GitHub #814: a DFlash2 load's round buffers, and each chunk's taps and their append beside the
+  // forward's own peak.
+  if (fn.dflash2 != nullptr) {
+    s.drafter = dflash2::plan(fn.dflash2->geometry, fn.decode_lanes, fn.draft_tokens, fn.draft_row_budget).total();
+    s.prefill_scratch += dflash2::prefill_scratch_bytes(fn.dflash2->geometry, chunk);
+  }
   return s;
 }
 
@@ -288,6 +296,16 @@ std::string pool_refusal(const FlashNextModel &fn, const ignis_seq_pool &pool) {
     return "the pool has no n-gram conv state of this model's";
   }
   if (pool.vocab != g.vocab) return "the pool's penalty rows are not this model's vocab";
+  // GitHub #814: a DFlash2 load's lanes keep its drafter's window.
+  if (fn.dflash2 != nullptr) {
+    const ignis_dflash2_geometry &d = fn.dflash2->geometry;
+    if (!pool.has_dflash2() || pool.dflash2_window->layer_count() != d.layers ||
+        pool.dflash2_window->capacity() != d.window_tokens ||
+        pool.dflash2_window->num_kv_heads() != static_cast<int32_t>(d.kv_heads) ||
+        pool.dflash2_window->head_dim() != static_cast<int32_t>(d.head_dim)) {
+      return "the pool keeps no window of this load's DFlash2 drafter";
+    }
+  }
   return {};
 }
 
@@ -318,6 +336,25 @@ bool check_cuda(cudaError_t err, const std::string &what, std::string *error) {
   if (err == cudaSuccess) return true;
   *error = what + " failed: " + cudaGetErrorString(err);
   return false;
+}
+
+// GitHub #814: layer `layer`'s attention input `x` (BF16 [rows][hidden]) into the call's feature taps
+// when one of them reads it: each row past the sink's first at its tap's place, one pitched copy.
+bool copy_feature_tap(const FeatureTaps &taps, int32_t layer, const void *x, int32_t rows, int32_t hidden,
+                      cudaStream_t stream, std::string *error) {
+  int32_t tap = -1;
+  for (int32_t j = 0; j < taps.taps; ++j) {
+    if (taps.layers[j] == layer) tap = j;
+  }
+  if (tap < 0 || rows <= taps.first_row) return true;
+  const auto row_bytes = static_cast<std::size_t>(hidden) * sizeof(__nv_bfloat16);
+  return check_cuda(cudaMemcpy2DAsync(static_cast<unsigned char *>(taps.rows) + static_cast<std::size_t>(tap) * row_bytes,
+                                      static_cast<std::size_t>(taps.taps) * row_bytes,
+                                      static_cast<const unsigned char *>(x) +
+                                          static_cast<std::size_t>(taps.first_row) * row_bytes,
+                                      row_bytes, row_bytes, static_cast<std::size_t>(rows - taps.first_row),
+                                      cudaMemcpyDeviceToDevice, stream),
+                    "the feature tap at layer " + std::to_string(layer), error);
 }
 
 }  // namespace
@@ -394,6 +431,10 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     if (phase == IGNIS_RESIDENCY_PREFILL &&
         ignis_fn_attention_input_tap_record(l, batch.max_visible - rows, rows, g.hidden, x, stream) != 0) {
       return fail(where + " attention-input tap", ignis_fn_residual_tap_last_error());
+    }
+    // GitHub #814: a DFlash2 load's feature taps (dflash2.h), on the calls that name them.
+    if (batch.taps != nullptr && !copy_feature_tap(*batch.taps, l, x, rows, g.hidden, stream, error)) {
+      return -1;
     }
     if (layer.attention) {
       auto scope = scratch.scope();
@@ -761,6 +802,20 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
     }
     fn->decode_rows = verify::decode_rows(fn->decode_lanes, fn->draft_tokens, fn->draft_row_budget);
   }
+  // GitHub #814: a DFlash2 load's drafter -- its file's geometry and the layers its taps read, which
+  // its companion names (dflash2.h); its weights bind beside the program's (model.cu).
+  if (fn->speculative_backend == IGNIS_SPECULATIVE_DFLASH2) {
+    if (const std::string why = dflash2::refusal(fn->g, options->dflash2, options->dflash2_attention_inputs,
+                                                 fn->decode_lanes, fn->draft_tokens, fn->draft_row_budget);
+        !why.empty()) {
+      *error = "Flash-Next's program's DFlash2 drafter: " + why;
+      return nullptr;
+    }
+    fn->dflash2 = dflash2::bind(*options->dflash2, options->dflash2_attention_inputs);
+  } else if (options != nullptr && (options->dflash2 != nullptr || options->dflash2_attention_inputs != nullptr)) {
+    *error = "dflash2 and dflash2_attention_inputs name a DFlash2 drafter, and this load's backend is not DFlash2";
+    return nullptr;
+  }
   try {
     if (rope_scaling.is_yarn() && topology.trained_positions == 0) {
       *error = "Qwen3.8-Flash-Next's plan: trained_positions is 0, and a YaRN table is built from the model's";
@@ -782,6 +837,7 @@ ignis_model_reservations reservations(const FlashNextModel &fn) {
   out.decode_graph_bytes = fn.sizes.decode_scratch;
   out.activation_bytes = fn.sizes.activations + fn.sizes.moe;
   out.verify_round_bytes = fn.sizes.verify;
+  out.drafter_round_bytes = fn.sizes.drafter;
   // GitHub #557: the embedding pool where it takes VRAM; a host-resident one is not in the plan.
   out.media_embedding_bytes = fn.vision_pool_host ? 0 : fn.vision_pool_bytes;
   return out;
@@ -803,8 +859,8 @@ ignis_model_reservations reserved(const ignis_model &model) {
                        bytes(model.sampling_decode_logits) + bytes(model.sampling_decode_permitted) +
                        bytes(model.sampling_decode_permitted_counts) + bytes(model.sampling_decode_permitted_probs) +
                        capacity(model.sampling_workspace);
-  out.decode_graph_bytes =
-      capacity(model.decode_graph_scratch) + bytes(model.decode_graph_token_ids) + bytes(model.decode_graph_slots);
+  // GitHub #814: the handle's slots are a DFlash2 load's alone, on its drafter's line.
+  out.decode_graph_bytes = capacity(model.decode_graph_scratch) + bytes(model.decode_graph_token_ids);
   for (const auto *buffer : {&fn.residual, &fn.x, &fn.y, &fn.injections, &fn.token_ids, &fn.slots, &fn.positions,
                              &fn.ngram_rows, &fn.moe_workspace, &fn.moe_acc, &fn.router_ids, &fn.router_weights,
                              &fn.router_logits, &fn.lookahead_ids, &fn.lookahead_weights, &fn.lookahead_logits,
@@ -812,6 +868,7 @@ ignis_model_reservations reserved(const ignis_model &model) {
     out.activation_bytes += bytes(*buffer);
   }
   out.verify_round_bytes = fn.verify != nullptr ? fn.verify->device_bytes() : 0;
+  out.drafter_round_bytes = fn.dflash2 != nullptr ? dflash2::device_bytes(model, *fn.dflash2) : 0;
   out.media_embedding_bytes = model.vision_pool.device_bytes();
   return out;
 }
@@ -941,6 +998,11 @@ int32_t finish_load(ignis_model &model, std::string *error) {
       *error = "Flash-Next's verify round: " + *error;
       return -1;
     }
+  }
+  // GitHub #814: a DFlash2 load's round buffers (dflash2.h).
+  if (fn.dflash2 != nullptr &&
+      dflash2::allocate(model, *fn.dflash2, fn.decode_lanes, fn.draft_tokens, fn.draft_row_budget, error) != 0) {
+    return -1;
   }
   if (fn.mtp != nullptr) {
     // The head's experts are all resident: every slot names a record and a K class.
@@ -1137,7 +1199,33 @@ int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq
         head_media = media_runs(model->vision_pool, g, *options->media, column_of(head_first),
                                 static_cast<int32_t>(head_rows.size()), head_at);
       }
+      // GitHub #814: on a DFlash2 load, the chunk's rows its drafter's window keeps -- the span's last
+      // window_tokens positions, none below the drafter floor -- are tapped, then appended (dflash2.h).
+      FeatureTaps taps;
+      void *tapped = nullptr;
+      int32_t tap_first = chunk;
+      if (fn.dflash2 != nullptr) {
+        const uint64_t from = dflash2::tap_from(start_position, num_tokens, options->drafter_floor,
+                                                fn.dflash2->geometry.window_tokens);
+        tap_first = from <= static_cast<uint64_t>(position)
+                        ? 0
+                        : static_cast<int32_t>(std::min<uint64_t>(from - static_cast<uint64_t>(position), chunk));
+        if (tap_first < chunk) {
+          tapped = model->scratch
+                       ->alloc_bytes(static_cast<std::size_t>(chunk - tap_first) * fn.dflash2->tap_width() *
+                                     sizeof(std::uint16_t))
+                       .data;
+          taps = fn.dflash2->sink(tapped, tap_first);
+          batch.taps = &taps;
+        }
+      }
       if (forward(fn, views.ctx, batch, IGNIS_RESIDENCY_PREFILL, *model->scratch, stream, &error, &media) != 0) {
+        return false;
+      }
+      std::vector<int32_t> dflash2_scalars;
+      if (tapped != nullptr && dflash2::append_chunk(*model, pool, tapped, chunk - tap_first, position + tap_first,
+                                                     seq->slot, dflash2_scalars, *model->scratch, stream,
+                                                     &error) != 0) {
         return false;
       }
       // Test-only residual-stack tap (kernel/include/ignis_fn_residual_tap.h): one flag load when
@@ -1253,6 +1341,9 @@ int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq
       return -1;
     }
     advance_frontiers(seq, static_cast<uint32_t>(chunk));
+    // GitHub #814: the window holds the chunk's positions it keeps; the ones below the tap start no
+    // later window reads (the 27B's rule, kernel/src/step.cu).
+    if (fn.dflash2 != nullptr) seq->dflash2_position = seq->position;
     if (last) {
       // -1 on a span that does not draw (GitHub #519).
       seq->pending_token = successor;
@@ -1302,7 +1393,18 @@ int32_t run_round(ignis_model *model, FlashNextModel &fn, const Context &ctx, ui
   // GitHub #557: a vision load's lanes rotate at their positions plus their rope deltas (0 for a
   // lane that never saw an image), staged with the positions.
   batch.rope_deltas = fn.rope_deltas;
+  // GitHub #814: on a DFlash2 load each lane's position joins its window, as a verify round's committed
+  // columns do (dflash2.h): a one-token round leaves no hole in it.
+  FeatureTaps taps;
+  if (fn.dflash2 != nullptr) {
+    taps = fn.dflash2->sink(fn.dflash2->features->p, 0);
+    batch.taps = &taps;
+  }
   if (forward(fn, ctx, batch, IGNIS_RESIDENCY_DECODE, scratch, stream, error) != 0) {
+    return -1;
+  }
+  if (fn.dflash2 != nullptr &&
+      dflash2::append_lanes(*model, *fn.dflash2, ctx.pool, width, batch.positions, batch.slots, error) != 0) {
     return -1;
   }
   if (fn_head(g, fn.weights->final_mixer, fn.weights->head, fn.residual->p, batch.lanes,
@@ -1555,6 +1657,7 @@ int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
     out_token_ids[i] = sequences[i]->pending_token;
     sequences[i]->pending_token = cuts[i].next_pending;
     advance_frontiers(sequences[i], 1);
+    if (fn.dflash2 != nullptr) sequences[i]->dflash2_position = sequences[i]->position;
   }
   model->last_step_micros = static_cast<uint64_t>(
       std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count());

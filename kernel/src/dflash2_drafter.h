@@ -21,8 +21,10 @@
 #include "core/arena.h"
 #include "core/tensor.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <string>
 
 // GitHub #812: every size and constant below is the drafter's geometry's
 // (`Dflash2Weights::geometry`, kernel/include/ignis_dflash2.h): Qwen3.8-27B's,
@@ -115,3 +117,13 @@ void ignis_dflash2_propose(ignis_model *model, ignis_seq_pool *pool, IgnisVerify
 // branch beside the extended group's.
 void ignis_dflash2_append_round(ignis_model *model, ignis_seq_pool *pool, const IgnisVerifyRound &verify,
                                 const ignis::round_layout::Layout &layout);
+
+// GitHub #814: what Flash-Next's program borrows of the 27B's load for a DFlash2 drafter
+// (kernel/src/flash_next/dflash2.h), all at the geometry handed in (kernel/src/model.cu): the
+// scratch a prefill chunk's taps and their append add, the round scratch at window `window` across
+// `lanes`, and the binder of the drafter's `dflash2/*` tensors into `w` -- every one required and
+// nothing else accepted, false and *error naming the first fault.
+std::size_t ignis_dflash2_prefill_scratch_bytes(const ignis_dflash2_geometry &d, std::int32_t chunk);
+std::size_t ignis_dflash2_round_scratch_bytes(const ignis_dflash2_geometry &d, std::int32_t window, uint32_t lanes);
+bool ignis_dflash2_bind(const ignis_bound_tensor *tensors, uint64_t count, const ignis_dflash2_geometry &d,
+                        Dflash2Weights &w, std::string *error);

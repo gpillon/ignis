@@ -82,14 +82,13 @@ int32_t fn_embed_columns(const Geometry &g, const void *columns, const int32_t *
   return 0;
 }
 
-int32_t fn_embed(const Geometry &g, const Linear &embed, const int32_t *ids, int32_t rows,
-                 void *residual, cudaStream_t stream) {
-  if (embed.data == nullptr || ids == nullptr || residual == nullptr || rows <= 0) {
-    fn_set_error("fn_embed: null operand or no rows");
-    return -1;
-  }
+namespace {
+
+// fn_embed's launch into `streams` copies of each row.
+int32_t embed_into(const Geometry &g, const Linear &embed, const int32_t *ids, int32_t rows, int32_t streams,
+                   void *out, cudaStream_t stream, const char *op) {
   if (embed.rows != g.vocab || embed.cols != g.hidden) {
-    fn_set_error("fn_embed: embed_tokens is [" + std::to_string(embed.rows) + "," +
+    fn_set_error(std::string(op) + ": embed_tokens is [" + std::to_string(embed.rows) + "," +
                  std::to_string(embed.cols) + "], not [vocab, hidden]");
     return -1;
   }
@@ -98,13 +97,33 @@ int32_t fn_embed(const Geometry &g, const Linear &embed, const int32_t *ids, int
   const int64_t codes = static_cast<int64_t>(embed.rows) * embed.cols;
   const int64_t scales_at = (codes + 255) / 256 * 256;
   embed_rows<<<rows, kThreads, 0, stream>>>(static_cast<const uint8_t *>(embed.data), fp8, scales_at,
-                                            ids, g.vocab, g.hidden, g.streams,
-                                            static_cast<__nv_bfloat16 *>(residual));
+                                            ids, g.vocab, g.hidden, streams,
+                                            static_cast<__nv_bfloat16 *>(out));
   if (const cudaError_t err = cudaGetLastError(); err != cudaSuccess) {
-    fn_set_error(std::string("fn_embed: launch failed: ") + cudaGetErrorString(err));
+    fn_set_error(std::string(op) + ": launch failed: " + cudaGetErrorString(err));
     return -1;
   }
   return 0;
+}
+
+}  // namespace
+
+int32_t fn_embed_one(const Geometry &g, const Linear &embed, const int32_t *ids, int32_t rows, void *out,
+                     cudaStream_t stream) {
+  if (embed.data == nullptr || ids == nullptr || out == nullptr || rows <= 0) {
+    fn_set_error("fn_embed_one: null operand or no rows");
+    return -1;
+  }
+  return embed_into(g, embed, ids, rows, /*streams=*/1, out, stream, "fn_embed_one");
+}
+
+int32_t fn_embed(const Geometry &g, const Linear &embed, const int32_t *ids, int32_t rows,
+                 void *residual, cudaStream_t stream) {
+  if (embed.data == nullptr || ids == nullptr || residual == nullptr || rows <= 0) {
+    fn_set_error("fn_embed: null operand or no rows");
+    return -1;
+  }
+  return embed_into(g, embed, ids, rows, g.streams, residual, stream, "fn_embed");
 }
 
 std::size_t fn_head_scratch_bytes(const Geometry &g, int32_t rows) {

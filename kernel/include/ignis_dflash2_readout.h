@@ -60,6 +60,11 @@
  * what a round would read, and closing that gap would write the window.
  * Likewise a sequence whose window frontier trails its program frontier.
  *
+ * GitHub #814: on Flash-Next's program (Qwen4-35B-A3B's drafter,
+ * kernel/src/flash_next/dflash2.h) the same, at its load's one window and its
+ * fixed draft: a sampling lane's drafts are the walk's too, and `out_q` is
+ * one-hot on them.
+ *
  * Returns 0, or -1 with `ignis_dflash2_readout_last_error()` set: a null
  * argument, a size this leaf does not recognize (of the readout or of its
  * `sampling`), a load without the drafter,

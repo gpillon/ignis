@@ -55,6 +55,7 @@
 #ifndef IGNIS_SEQ_H
 #define IGNIS_SEQ_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus

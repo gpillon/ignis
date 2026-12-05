@@ -652,6 +652,7 @@ fn pool_spec(
     cfg: &ModelConfig,
     budget: &SeqPoolBudget,
     speculative_backend: Option<crate::SpeculativeBackend>,
+    dflash2: Option<&crate::dflash2_geometry::Dflash2Geometry>,
 ) -> ffi::IgnisSeqPoolSpec {
     ffi::IgnisSeqPoolSpec {
         num_kv_heads: cfg.num_kv_heads as u32,
@@ -673,8 +674,9 @@ fn pool_spec(
         indexer_compress_tokens: cfg.indexer.map_or(0, |i| i.compress_ratio as u32),
         ngram_conv_columns: cfg.ngram.map_or(0, |n| n.conv_state_tokens() as u32),
         ngram_conv_channels: cfg.ngram.map_or(0, |_| cfg.residual_width() as u32),
-        // GitHub #812: Qwen3.8-27B's drafter, the one a load names today.
-        dflash2: std::ptr::null(),
+        // GitHub #812: Qwen3.8-27B's drafter where none is named; GitHub
+        // #814: Qwen4-35B-A3B's, whose window is its own.
+        dflash2: dflash2.map_or(std::ptr::null(), |d| d as *const _),
     }
 }
 
@@ -730,7 +732,18 @@ impl SeqPool {
         budget: &SeqPoolBudget,
         speculative_backend: Option<crate::SpeculativeBackend>,
     ) -> Result<Self, String> {
-        let spec = pool_spec(cfg, budget, speculative_backend);
+        Self::create_with_drafter(cfg, budget, speculative_backend, None)
+    }
+
+    /// [`SeqPool::create_with_speculation`] whose DFlash2 window is the
+    /// drafter `dflash2`'s (GitHub #814), or the 27B's where `None`.
+    pub fn create_with_drafter(
+        cfg: &ModelConfig,
+        budget: &SeqPoolBudget,
+        speculative_backend: Option<crate::SpeculativeBackend>,
+        dflash2: Option<&crate::dflash2_geometry::Dflash2Geometry>,
+    ) -> Result<Self, String> {
+        let spec = pool_spec(cfg, budget, speculative_backend, dflash2);
         let mut handle: *mut ffi::IgnisSeqPool = std::ptr::null_mut();
         let rc = unsafe { ffi::ignis_seq_pool_create(&spec, &mut handle) };
         if rc != 0 || handle.is_null() {
@@ -748,7 +761,17 @@ impl SeqPool {
         budget: &SeqPoolBudget,
         speculative_backend: Option<crate::SpeculativeBackend>,
     ) -> Result<IgnisSeqPoolPlan, String> {
-        let spec = pool_spec(cfg, budget, speculative_backend);
+        Self::plan_with_drafter(cfg, budget, speculative_backend, None)
+    }
+
+    /// [`SeqPool::plan`] of [`SeqPool::create_with_drafter`]'s pool.
+    pub fn plan_with_drafter(
+        cfg: &ModelConfig,
+        budget: &SeqPoolBudget,
+        speculative_backend: Option<crate::SpeculativeBackend>,
+        dflash2: Option<&crate::dflash2_geometry::Dflash2Geometry>,
+    ) -> Result<IgnisSeqPoolPlan, String> {
+        let spec = pool_spec(cfg, budget, speculative_backend, dflash2);
         let mut plan = IgnisSeqPoolPlan::default();
         let rc = unsafe { ffi::ignis_seq_pool_plan(&spec, &mut plan) };
         if rc != 0 {
@@ -1888,11 +1911,11 @@ mod tests {
             retained_slot_count: 0,
             retained_host_slot_count: 0,
         };
-        assert_eq!(pool_spec(&ModelConfig::qwen38_27b(), &budget, None).kv_num_layers, 16);
-        let flash = pool_spec(&ModelConfig::qwen38_flash_next(), &budget, None);
+        assert_eq!(pool_spec(&ModelConfig::qwen38_27b(), &budget, None, None).kv_num_layers, 16);
+        let flash = pool_spec(&ModelConfig::qwen38_flash_next(), &budget, None, None);
         assert_eq!((flash.kv_num_layers, flash.num_kv_heads, flash.head_dim), (12, 2, 256));
         // Spec flash-next/07: the MTP head's attention section, and no drafter window.
-        let mtp = pool_spec(&ModelConfig::qwen38_flash_next(), &budget, Some(crate::SpeculativeBackend::Mtp));
+        let mtp = pool_spec(&ModelConfig::qwen38_flash_next(), &budget, Some(crate::SpeculativeBackend::Mtp), None);
         assert_eq!((mtp.kv_num_layers, mtp.speculative_backend), (13, 0));
         assert_eq!((flash.gdn_num_layers, flash.gdn_value_heads), (36, 48));
     }
@@ -1914,7 +1937,7 @@ mod tests {
             retained_host_slot_count: 0,
         };
         let spec = |cfg: &ModelConfig, backend| {
-            let spec = pool_spec(cfg, &budget, backend);
+            let spec = pool_spec(cfg, &budget, backend, None);
             (spec.speculative_backend, spec.kv_num_layers)
         };
         let dense = ModelConfig::qwen38_27b();
@@ -1982,10 +2005,10 @@ mod tests {
             retained_slot_count: 0,
             retained_host_slot_count: 0,
         };
-        let flash = pool_spec(&ModelConfig::qwen38_flash_next(), &budget, None);
+        let flash = pool_spec(&ModelConfig::qwen38_flash_next(), &budget, None, None);
         assert_eq!((flash.indexer_key_dim, flash.indexer_compress_tokens), (128, 4));
         assert_eq!((flash.ngram_conv_columns, flash.ngram_conv_channels), (9, 10_240));
-        let dense = pool_spec(&ModelConfig::qwen38_27b(), &budget, None);
+        let dense = pool_spec(&ModelConfig::qwen38_27b(), &budget, None, None);
         assert_eq!((dense.indexer_key_dim, dense.indexer_compress_tokens), (0, 0));
         assert_eq!((dense.ngram_conv_columns, dense.ngram_conv_channels), (0, 0));
     }
