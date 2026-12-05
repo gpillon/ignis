@@ -150,6 +150,10 @@ pub struct FlashNextLeaf {
     /// A vision load's tower (GitHub #557), its companion pinned to this
     /// artifact at open; the model points into it.
     tower: Option<ignis_core::flash_next_vision::Tower>,
+    /// A DFlash2 load's drafter (GitHub #815), its part or its container held
+    /// to this artifact at open; the model points into it, and the pool keeps
+    /// its window.
+    dflash2: Option<ignis_core::flash_next_dflash2::Dflash2Drafter>,
     /// When the staging ring is lent to the expert cache and handed back
     /// (`vram.expert_lend`): `None` on a load that lends nothing. Under the
     /// engine's one lock, as every step.
@@ -218,10 +222,22 @@ impl FlashNextLeaf {
 
         let start = Instant::now();
         let mtp = match options.pool_backend() {
-            Some(_) => Some(ignis_core::flash_next_mtp::MtpHead::load(path, &reader, &geometry)?),
-            None => None,
+            Some(SpeculativeBackend::Mtp) => Some(ignis_core::flash_next_mtp::MtpHead::load(path, &reader, &geometry)?),
+            _ => None,
         };
         log_load_phase("mtp", start.elapsed());
+
+        // GitHub #815: a DFlash2 load's drafter, the model's own, held to this
+        // artifact before any byte of it is read: a model with none, or a
+        // drafter missing or another model's, is refused by name.
+        let start = Instant::now();
+        let dflash2 = match options.pool_backend() {
+            Some(SpeculativeBackend::Dflash2) => {
+                Some(ignis_core::flash_next_dflash2::Dflash2Drafter::load(path, &reader, &geometry)?)
+            }
+            _ => None,
+        };
+        log_load_phase("dflash2", start.elapsed());
 
         let start = Instant::now();
         let table = NgramTable::from_cached_artifact(
@@ -253,6 +269,7 @@ impl FlashNextLeaf {
             artifact_hash,
             mtp,
             tower,
+            dflash2,
             lending,
             weights,
         })
@@ -609,13 +626,13 @@ impl StepLeaf for FlashNextLeaf {
             &self.residency,
             self.mtp.as_ref(),
             self.tower.as_ref(),
-            // GitHub #814: serving DFlash2 on this program is #815's.
-            None,
+            self.dflash2.as_ref().map(|drafter| drafter.leaf()),
         )
         .map_err(|e| leaf_error("model load", e))?;
-        let pool =
-            SeqPool::create_with_speculation(&self.config, &o.pool_budget(), o.pool_backend())
-                .map_err(|e| leaf_error("seq pool create", e))?;
+        // GitHub #815: a DFlash2 load's lanes keep its drafter's window, at the sizes its file states.
+        let drafter = self.dflash2.as_ref().map(|drafter| drafter.leaf().geometry());
+        let pool = SeqPool::create_with_drafter(&self.config, &o.pool_budget(), o.pool_backend(), drafter)
+            .map_err(|e| leaf_error("seq pool create", e))?;
         let _ = self.layout_version.set(pool.snapshot_format_version());
         if o.capture_graphs {
             let capture = step::capture_decode_graphs(&model, &pool).map_err(|e| leaf_error("graph capture", e))?;

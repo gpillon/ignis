@@ -439,6 +439,7 @@ describe("deriveSpeculation", () => {
     positionAccepted: [at1[1], at2[1], 0, 0, 0, 0, 0],
     shapeRounds: shapes && { mixed: null, ...shapes },
     splitRounds: null,
+    drafter: null as "dflash2" | "mtp" | null,
   });
 
   it("reads acceptance, tokens per round and each position's share over the window", () => {
@@ -479,6 +480,13 @@ describe("deriveSpeculation", () => {
 
   it("is absent from the dashboard until a verify round ran", () => {
     expect(deriveDashboard([at(0, {})], 60_000)!.speculation).toBeNull();
+  });
+
+  // GitHub #815: which drafter the load runs, its last scrape's, where the server names it.
+  it("names the drafter the last scrape names, and none from a server that does not", () => {
+    const named = { ...spec(110, 220, 135, [110, 78], [110, 57]), drafter: "dflash2" as const };
+    expect(deriveSpeculation([at(0, { speculation: spec(100, 200, 120, [100, 70], [100, 50]) }), at(60_000, { speculation: named })], 0).drafter).toBe("dflash2");
+    expect(deriveSpeculation([at(0, { speculation: spec(100, 200, 120, [100, 70], [100, 50]) })], 0).drafter).toBeNull();
   });
 });
 

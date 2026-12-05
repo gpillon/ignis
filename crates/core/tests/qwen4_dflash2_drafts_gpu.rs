@@ -148,8 +148,9 @@ fn plan(
 }
 
 /// A DFlash2 load the program cannot run is refused by name before anything is placed: taps
-/// that read no layer of the model or one layer twice, more drafts than the drafter proposes,
-/// lanes whose round fits no draft. A load that does not draft with it plans no line for it.
+/// that read no layer of the model or one layer twice, more drafts than the drafter proposes.
+/// GitHub #815: lanes whose round fits no draft in the row budget plan, their rounds one-token
+/// rounds that still feed the window. A load that does not draft with it plans no line for it.
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifacts"]
 fn a_dflash2_load_the_program_cannot_run_is_refused_by_name_and_one_without_plans_nothing() {
@@ -164,8 +165,8 @@ fn a_dflash2_load_the_program_cannot_run_is_refused_by_name_and_one_without_plan
     // The verify round's own bound names it first; the drafter's is the same seven.
     let err = plan(dflash2(8), 3, |load| load).unwrap().unwrap_err();
     assert!(err.contains("8 tokens") && err.contains("1..7"), "{err}");
-    let err = plan(dflash2(DRAFTS), 5, |load| load).unwrap().unwrap_err();
-    assert!(err.contains("a round of 5 lanes fits no draft"), "{err}");
+    let eight = plan(dflash2(DRAFTS), 8, |load| load).unwrap().expect("eight lanes, five of them stepping aside");
+    assert!(eight.drafter_round_bytes >= planned.drafter_round_bytes, "{eight:?}");
     for speculation in [None, FlashNextSpeculation::new(SpeculativeBackend::VerifyOnly, 3, 0).ok()] {
         let off = plan(speculation, 3, |load| load).unwrap().expect("a load without the drafter");
         assert_eq!(off.drafter_round_bytes, 0, "{speculation:?}: {off:?}");

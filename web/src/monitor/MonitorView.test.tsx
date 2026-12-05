@@ -363,6 +363,21 @@ describe("MonitorView", () => {
     expect(text).not.toContain("Condition prefixes");
   });
 
+  // GitHub #815: the Speculation card names the drafter the load runs, where the server names it.
+  it("names the running drafter in the Speculation card, and no drafter a server does not name", () => {
+    const spec = ["ignis_speculative_rounds_total 10", "ignis_speculative_drafted_tokens_total 20", "ignis_speculative_accepted_tokens_total 15"].join("\n");
+    const now = Date.now();
+    const render = (text: string) => renderToStaticMarkup(<MonitorView state={applyScrape(initialMonitor(), { kind: "ok", text }, now, 3)} />);
+    const named = render(`${FLASH_NEXT_EXPOSITION}${spec}\nignis_speculative_drafter_info{drafter="dflash2"} 1\n`);
+    expect(named).toContain("Speculation");
+    expect(named).toContain(">Drafter<");
+    expect(named).toContain("DFlash2");
+    expect(render(`${FLASH_NEXT_EXPOSITION}${spec}\nignis_speculative_drafter_info{drafter="mtp"} 1\n`)).toContain("MTP head");
+    const unnamed = render(`${FLASH_NEXT_EXPOSITION}${spec}\n`);
+    expect(unnamed).toContain("Speculation");
+    expect(unnamed).not.toContain(">Drafter<");
+  });
+
   it("says when the key is wanted instead of drawing charts", () => {
     const html = renderToStaticMarkup(<MonitorView state={applyScrape(initialMonitor(), { kind: "unauthorized" }, 0, 1)} />);
     expect(html).toContain("ignis wants the API key for its metrics");

@@ -362,6 +362,15 @@ const ACTIVATIONS: &[Activation] = &[
         when: "after the first request that ran speculative verify rounds",
         activate: |m| m.record_speculation(&ignis_core::types::SpecCounters::round(1, 1)),
     },
+    Activation {
+        when: "on a load that drafts, from its start",
+        activate: |m| {
+            m.set_load_reservations(LoadReservations {
+                drafter: Some(ignis_core::SpeculativeBackend::Mtp),
+                ..LoadReservations::none()
+            })
+        },
+    },
     Activation { when: "after the first call to a counting route", activate: |m| m.record_tokenize(TokenizeRoute::Tokenize) },
     Activation { when: "on a server that has seen an image job", activate: |m| m.set_image_queue(0, 0) },
     Activation { when: "on a server that has been asked for a transcription", activate: |m| m.set_speech_gauges(0, 0) },

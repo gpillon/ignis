@@ -299,23 +299,31 @@ impl From<&crate::config::Config> for EngineShape {
 /// head measured PCIe-bound on the 5090 (finding 2026-10-07) -- at the
 /// operator's draft tokens, cut by the row budget. A named head needs the
 /// model's own `companion`, which a load without one never opens (GitHub
-/// #806). The served-model check refused any other backend before this.
+/// #806). GitHub #815: or, when `--spec-backend dflash2` names it, the
+/// model's DFlash2 drafter at its draft tokens and the row budget, whose own
+/// file the plan opens and refuses by name, missing or another model's,
+/// before any weight is read. The served-model check refused any other
+/// backend before this, DFlash2 on Flash-Next among them.
 pub fn flash_next_speculation(
     shape: &EngineShape,
     companion: &std::path::Path,
 ) -> Result<Option<ignis_core::speculation::FlashNextSpeculation>, String> {
     use ignis_core::speculation::FlashNextSpeculation;
+    use ignis_core::SpeculativeBackend;
     let Some(speculation) = shape.speculation.filter(|_| !shape.speculation_off) else {
         return Ok(None);
     };
-    if !companion.exists() {
+    let backend = match speculation.backend() {
+        SpeculativeBackend::Dflash2 => SpeculativeBackend::Dflash2,
+        _ => SpeculativeBackend::Mtp,
+    };
+    if backend == SpeculativeBackend::Mtp && !companion.exists() {
         return Err(format!(
             "--spec-backend mtp: the MTP head's companion container {} is not beside the artifact (spec flash-next/07)",
             companion.display()
         ));
     }
-    FlashNextSpeculation::new(ignis_core::SpeculativeBackend::Mtp, speculation.draft_tokens(), shape.draft_rows)
-        .map(Some)
+    FlashNextSpeculation::new(backend, speculation.draft_tokens(), shape.draft_rows).map(Some)
 }
 
 impl EngineShape {
@@ -1078,6 +1086,37 @@ fn program_model(family: ignis_core::compute::ModelFamily) -> &'static str {
     }
 }
 
+/// What a Flash-Next load's drafter takes of its VRAM plan (GitHub #815),
+/// the MTP head's or the DFlash2 drafter's: its weights, inside the plan's
+/// `weights` line, and its window in the sequence pool's lanes and device
+/// retained slots, inside `lane_state` and `retained_slots`. Its round
+/// buffers are a line of their own (`verify_round`, `drafter_round`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DrafterBytes {
+    pub weights: u64,
+    pub window: u64,
+}
+
+/// The `speculation` a Flash-Next load's plan names (GitHub #815): `off`, or
+/// the drafter, its draft tokens, the row budget and the window a round of
+/// each lane count of the load verifies at, 0 where it steps aside to a
+/// one-token round.
+pub fn flash_next_speculation_text(speculation: Option<ignis_core::speculation::FlashNextSpeculation>, lanes: u32) -> String {
+    speculation.map_or_else(
+        || "off".to_owned(),
+        |s| {
+            let windows: Vec<String> = (1..=lanes).map(|w| s.window(w).to_string()).collect();
+            format!(
+                "{} draft tokens {} rows {} (k at 1..{lanes} lanes: {})",
+                s.backend().as_str(),
+                s.draft_tokens(),
+                s.row_budget(),
+                windows.join("/")
+            )
+        },
+    )
+}
+
 /// The startup report of a Flash-Next load's VRAM plan, or Qwen4-35B-A3B's,
 /// which the same program runs: one
 /// `ignis.runtime.flash_next_plan` event with the model, the budget, the lines the load
@@ -1091,10 +1130,13 @@ fn program_model(family: ignis_core::compute::ModelFamily) -> &'static str {
 /// or the fallback, as `ignis.runtime.vram_plan` carries them. With vision (GitHub #557,
 /// ADR 0087), where it keeps its tower and pool, the pool's VRAM line, and
 /// the item bound the prefill scratch and the staging ring hold (GitHub
-/// #558), which the processor serves.
+/// #558), which the processor serves. GitHub #815: the drafter that runs,
+/// in `speculation` ([`flash_next_speculation_text`]), and what it takes
+/// ([`DrafterBytes`], and the plan's `drafter_round` line).
+#[allow(clippy::too_many_arguments)]
 pub fn log_flash_next_plan(
-    family: ignis_core::compute::ModelFamily, plan: &ignis_core::VramPlan, expected_hit_rate: f64, lanes: u32, speculation: &str, start: ignis_runtime::PlanStart,
-    vision: Option<ignis_core::Vision>,
+    family: ignis_core::compute::ModelFamily, plan: &ignis_core::VramPlan, expected_hit_rate: f64, lanes: u32, speculation: &str,
+    drafter: DrafterBytes, start: ignis_runtime::PlanStart, vision: Option<ignis_core::Vision>,
 ) {
     let lines = plan.lines;
     // hotpath-lint-allow: one line per model load.
@@ -1120,6 +1162,9 @@ pub fn log_flash_next_plan(
         lanes,
         verify_round_bytes = lines.verify_round,
         speculation,
+        drafter_weights_bytes = drafter.weights,
+        drafter_window_bytes = drafter.window,
+        drafter_round_bytes = lines.drafter_round,
         process_held_bytes = start.held.bytes,
         process_held_source = start.held.source.as_str(),
         vision_residency = vision.map(|vision| vision.residency().as_str()),
@@ -1661,6 +1706,8 @@ pub fn qwen27b_load(
         flash_next: None,
         // GitHub #685: the positions its rounds report, by its own window.
         draft_positions: shape.speculation.map_or(0, |s| s.draft_positions()),
+        // GitHub #815: and the drafter it runs, for `/metrics` to name.
+        drafter,
     };
     Ok((sched, reserved, shape, adapted.steps))
 }
@@ -1794,10 +1841,28 @@ pub(crate) fn flash_next_load(
     // plan (its weights are a line of their own, taken from the expert cache).
     let companion = flash_next::mtp::companion_path(artifact_path, &reader).map_err(|e| e.to_string())?;
     let speculation = flash_next_speculation(&shape, &companion)?;
-    let mtp_plan = match speculation {
-        Some(_) => Some(flash_next::mtp::open(artifact_path, &reader, &geometry).map_err(|e| e.to_string())?.1),
-        None => None,
+    let backend = speculation.map(|s| s.backend());
+    let mtp_plan = match backend {
+        Some(ignis_core::SpeculativeBackend::Mtp) => {
+            Some(flash_next::mtp::open(artifact_path, &reader, &geometry).map_err(|e| e.to_string())?.1)
+        }
+        _ => None,
     };
+    // GitHub #815: a DFlash2 load's drafter, its part or its container held to
+    // this one and bound for the plan before any of its weights is read --
+    // refused by name when it is missing, incomplete or another model's, and
+    // on a model that has none. The plan reads its sizes from its file: its
+    // weights a line of their own, its round buffers and window the leaf's.
+    let dflash2 = match backend {
+        Some(ignis_core::SpeculativeBackend::Dflash2) => {
+            let opened = flash_next::dflash2::open(artifact_path, &reader, &geometry).map_err(|e| e.to_string())?;
+            let load = ignis_core::flash_next_dflash2::Dflash2Load::planned(&opened)?;
+            Some((opened, load))
+        }
+        _ => None,
+    };
+    let dflash2_load = dflash2.as_ref().map(|(_, load)| load);
+    let drafter_geometry = dflash2_load.map(|load| *load.geometry());
     // GitHub #557 (ADR 0087): with vision, the companion's tower, held to
     // this container and bound for the plan where its residency keeps it --
     // its descriptors in the reservation plan, its bytes a host line (host)
@@ -1820,15 +1885,32 @@ pub(crate) fn flash_next_load(
         options.load_shape(),
         mtp_plan.as_ref(),
         tower.as_ref().map(|(tower, _)| tower),
-        None,
+        dflash2_load,
     )?;
     // The sequence pool at any page count (ADR 0045): the lanes' state, the
     // retained slots, the residual window and the n-gram state do not move
     // with it; the arena its pages take -- KV and the indexer's keys, both
-    // paged -- is the plan's KV pool.
-    let pool_plan_at = |pages: u32| SeqPool::plan(&config, &options.pool_budget_of(pages), options.pool_backend());
+    // paged -- is the plan's KV pool. GitHub #815: a DFlash2 load's lanes
+    // keep its drafter's window at the sizes its file states.
+    let pool_plan_at = |pages: u32| {
+        SeqPool::plan_with_drafter(&config, &options.pool_budget_of(pages), options.pool_backend(), drafter_geometry.as_ref())
+    };
     let pool_plan = pool_plan_at(1)?;
     let kv_arena_bytes = |pages: u32| pool_plan_at(pages).map_or(u64::MAX, |plan| plan.kv_bytes + plan.indexer_bytes);
+    // GitHub #815: what the drafter takes, for the start to say: its weights,
+    // and its window, the slots' state beyond a pool without it.
+    let drafter_bytes = match backend {
+        Some(_) => {
+            let without = SeqPool::plan(&config, &options.pool_budget_of(1), None)?;
+            let slots = |plan: &ignis_core::seq::IgnisSeqPoolPlan| plan.lane_state_bytes + plan.retained_state_bytes;
+            DrafterBytes {
+                weights: mtp_plan.as_ref().map_or(0, |p| p.plan.device_capacity_bytes)
+                    + dflash2.as_ref().map_or(0, |(opened, _)| opened.device_bytes()),
+                window: slots(&pool_plan).saturating_sub(slots(&without)),
+            }
+        }
+        None => DrafterBytes::default(),
+    };
     let cat = catalog(&plan.experts)?;
     let max_tokens = shape.solo_width().max(lanes);
     let staging_ring = prefill_staging_ring_bytes(&cat);
@@ -1840,12 +1922,15 @@ pub(crate) fn flash_next_load(
     );
     let lines = with_flash_next_vision(
         ignis_core::VramLines {
-            weights: plan.plan.device_capacity_bytes + mtp_plan.as_ref().map_or(0, |p| p.plan.device_capacity_bytes),
+            weights: plan.plan.device_capacity_bytes
+                + mtp_plan.as_ref().map_or(0, |p| p.plan.device_capacity_bytes)
+                + dflash2.as_ref().map_or(0, |(opened, _)| opened.device_bytes()),
             cuda_context: start.context.bytes,
             workspace: reserved.workspace_bytes + reserved.activation_bytes,
             sampling: reserved.sampling_bytes,
             decode_graph: reserved.decode_graph_bytes,
             verify_round: reserved.verify_round_bytes,
+            drafter_round: reserved.drafter_round_bytes,
             lane_state: pool_plan.lane_state_bytes + pool_plan.ngram_conv_bytes,
             retained_slots: pool_plan.retained_state_bytes,
             hq_residual_window: pool_plan.hq_residual_bytes,
@@ -1895,7 +1980,7 @@ pub(crate) fn flash_next_load(
         options.load_shape(),
         mtp_plan.as_ref(),
         tower.as_ref().map(|(tower, _)| tower),
-        None,
+        dflash2_load,
         vram.staging_ring_bytes,
     )?;
     let shape = EngineShape { vision: shape.vision.map(|vision| vision.with_item_max_tokens(item_max_tokens)), ..shape };
@@ -1919,12 +2004,8 @@ pub(crate) fn flash_next_load(
     .map_err(|e| e.to_string())?;
     log_vram_warnings(&vram);
     warn_expert_cache_below_floor(&plan_split, EXPERT_CACHE_FLOOR_BYTES);
-    let speculation_text = speculation.map_or_else(
-        || "off".to_owned(),
-        |s| format!("mtp draft tokens {} rows {} (k at 1/2/3 lanes: {}/{}/{})", s.draft_tokens(), s.row_budget(),
-                    s.window(1), s.window(2), s.window(3)),
-    );
-    log_flash_next_plan(family, &vram, plan_split.expected_hit_rate, lanes, &speculation_text, start, shape.vision);
+    let speculation_text = flash_next_speculation_text(speculation, lanes);
+    log_flash_next_plan(family, &vram, plan_split.expected_hit_rate, lanes, &speculation_text, drafter_bytes, start, shape.vision);
     options.kv_pool_pages = Some(vram.kv_page_count);
     options.expert_cache_bytes = vram.expert_cache_bytes;
     // GitHub #329 item 12: the load's pools and pinned hot set, from the call
@@ -2044,6 +2125,8 @@ pub(crate) fn flash_next_load(
         );
     }
     drop(reader);
+    // The leaf opens and places the drafter itself; the plan's copy maps its file.
+    drop(dflash2);
     let experts_stream = !device_only(&options, &cat);
     let leaf = FlashNextLeaf::open(artifact_path, options)?;
     // ADR 0059: KV-disk labels its files with the table the leaf rotates at.
@@ -2107,6 +2190,7 @@ pub(crate) fn flash_next_load(
         kv_disk_bytes,
         flash_next: Some(counters),
         draft_positions: speculation.map_or(0, |s| s.draft_positions()),
+        drafter: backend,
     };
     Ok((sched, reserved, shape))
 }
@@ -2495,6 +2579,14 @@ mod tests {
         assert!(missing.contains("companion") && missing.contains("no-head-v2.ninfer"), "{missing}");
         let off = EngineShape { speculation_off: true, ..named };
         assert_eq!(flash_next_speculation(&off, present).unwrap(), None);
+        // GitHub #815: `--spec-backend dflash2` drafts with the model's DFlash2 drafter at its draft tokens and
+        // the row budget; the head's companion is not its, its own file is opened by name at the plan.
+        let dflash2 = EngineShape {
+            speculation: Some(ignis_core::Speculation::new(ignis_core::SpeculativeBackend::Dflash2, 7).unwrap()),
+            ..shape
+        };
+        let on = flash_next_speculation(&dflash2, absent).unwrap().expect("--spec-backend dflash2 turns it on");
+        assert_eq!((on.backend(), on.draft_tokens(), on.row_budget()), (ignis_core::SpeculativeBackend::Dflash2, 7, 6));
     }
 
     #[test]
@@ -3450,7 +3542,7 @@ mod tests {
             use tracing_subscriber::layer::SubscriberExt;
             let sink = std::sync::Arc::new(ignis_logging::MemorySink::new());
             let subscriber = tracing_subscriber::registry().with(ignis_logging::JsonLayer::new(sink.clone()));
-            tracing::subscriber::with_default(subscriber, || log_flash_next_plan(family, plan, 0.5, 3, "off", start, None));
+            tracing::subscriber::with_default(subscriber, || log_flash_next_plan(family, plan, 0.5, 3, "off", DrafterBytes::default(), start, None));
             let records: Vec<serde_json::Value> =
                 sink.lines().iter().map(|line| serde_json::from_str(line).expect("json")).collect();
             assert_eq!(records.len(), 1, "{records:?}");
@@ -3496,6 +3588,63 @@ mod tests {
         assert_eq!((field("model"), field("body")), ("qwen4-35b-a3b".into(), "qwen4-35b-a3b vram plan".into()));
         assert_eq!((field("kv_pool_policy"), field("expert_cache_bytes")), ("resident".into(), (11u64 << 30).into()));
         assert_eq!(field("prefill_staging_bytes"), 0);
+    }
+
+    /// GitHub #815: the start says which drafter runs and what it takes: its
+    /// window at each lane count of the load (0 where a round of that many
+    /// lanes steps aside to one-token rounds), its weights, its window in the
+    /// lanes' state and its round buffers, each a figure of the plan.
+    #[test]
+    fn the_flash_next_plan_event_names_the_drafter_and_its_memory() {
+        use ignis_core::speculation::FlashNextSpeculation;
+        use ignis_core::SpeculativeBackend;
+        let dflash2 = FlashNextSpeculation::new(SpeculativeBackend::Dflash2, 7, 0).ok();
+        assert_eq!(flash_next_speculation_text(dflash2, 5), "dflash2 draft tokens 7 rows 0 (k at 1..5 lanes: 7/3/1/1/0)");
+        let mtp = FlashNextSpeculation::new(SpeculativeBackend::Mtp, 2, 16).ok();
+        assert_eq!(flash_next_speculation_text(mtp, 3), "mtp draft tokens 2 rows 16 (k at 1..3 lanes: 2/2/2)");
+        assert_eq!(flash_next_speculation_text(None, 3), "off");
+        let lines = ignis_core::VramLines { weights: 15 << 30, drafter_round: 3 << 20, ..Default::default() };
+        let plan = ignis_core::plan_vram(&ignis_core::VramRequest {
+            mode: ignis_core::VramMode::Derived { headroom_bytes: 1 << 30 },
+            free_at_start_bytes: 30 << 30,
+            lines,
+            kv_page_bytes: 4_224 * 64,
+            max_context_tokens: 65_536,
+            retained_slots: 0,
+            holder_pages: 0,
+            kv_pool: None,
+            residency: ignis_core::Residency::Experts(ignis_core::ExpertResidency {
+                expert_pool_bytes: 11 << 30,
+                staging_ring_bytes: 0,
+                table_bytes: 0,
+                decode_lanes: 3,
+            }),
+            embedding_pool_named: false,
+            kv_arena_bytes: &|pages| u64::from(pages) * 4_224 * 64,
+            can_page: true,
+        })
+        .expect("fits");
+        let start = ignis_runtime::PlanStart {
+            free_at_start_bytes: 30 << 30,
+            held: ignis_runtime::ProcessHeld { bytes: 0, source: ignis_runtime::HeldSource::PerProcess },
+            context: ignis_runtime::ContextCharge { bytes: 0, source: ignis_runtime::ContextSource::Measured },
+        };
+        use tracing_subscriber::layer::SubscriberExt;
+        let sink = std::sync::Arc::new(ignis_logging::MemorySink::new());
+        let subscriber = tracing_subscriber::registry().with(ignis_logging::JsonLayer::new(sink.clone()));
+        let text = flash_next_speculation_text(dflash2, 3);
+        let drafter = DrafterBytes { weights: 223_000_000, window: 10 << 20 };
+        tracing::subscriber::with_default(subscriber, || {
+            log_flash_next_plan(ignis_core::compute::ModelFamily::Qwen4_35bA3b, &plan, 1.0, 3, &text, drafter, start, None)
+        });
+        let event: serde_json::Value = serde_json::from_str(&sink.lines()[0]).expect("json");
+        let field = |name: &str| event["attributes"][name].clone();
+        assert_eq!(field("speculation"), "dflash2 draft tokens 7 rows 0 (k at 1..3 lanes: 7/3/1)", "{event}");
+        assert_eq!(
+            (field("drafter_weights_bytes"), field("drafter_window_bytes"), field("drafter_round_bytes")),
+            (223_000_000u64.into(), (10u64 << 20).into(), (3u64 << 20).into()),
+            "{event}"
+        );
     }
 
     /// GitHub #557, #558 (ADR 0087): on the RTX 5090 profile's settings a

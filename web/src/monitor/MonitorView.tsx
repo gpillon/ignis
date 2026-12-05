@@ -29,6 +29,7 @@ import { formatAgo, formatBound, formatBytes, formatCount, formatMs, formatNumbe
 import { bucketCounts } from "./quantile.ts";
 import type { MonitorState } from "./scrape.ts";
 import {
+  type Drafter,
   IMAGE_OUTCOMES,
   SPEECH_OUTCOMES,
   LOOP_OUTCOMES,
@@ -1143,7 +1144,10 @@ function ExpertsCard({ experts, chart, win }: { experts: Experts; chart: ChartFr
   );
 }
 
-/** Speculative decoding (GitHub #307): how many drafts the verify rounds kept, overall and by draft position. */
+/** The drafter a load runs, as the card names it (GitHub #815). */
+const DRAFTER_LABEL: Record<Drafter, string> = { dflash2: "DFlash2", mtp: "MTP head" };
+
+/** Speculative decoding (GitHub #307): how many drafts the verify rounds kept, overall and by draft position, and by which drafter (#815). */
 function SpeculationCard({ speculation, win }: { speculation: Speculation; win: string }) {
   const positions = speculation.byPosition
     .map((share, j) => [`Draft ${j + 1}`, asShare(share)] as [string, string])
@@ -1152,6 +1156,7 @@ function SpeculationCard({ speculation, win }: { speculation: Speculation; win: 
     <Card title="Speculation" subtitle={`Drafts the verify rounds committed · last ${win}`}>
       <Figures
         items={[
+          ...(speculation.drafter === null ? [] : [["Drafter", DRAFTER_LABEL[speculation.drafter]] as [string, string]]),
           ["Acceptance", asShare(speculation.acceptance)],
           ["Tokens per round", speculation.tokensPerRound === null ? "-" : speculation.tokensPerRound.toFixed(2)],
           ["Rounds", formatCount(speculation.rounds.window)],

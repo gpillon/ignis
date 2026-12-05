@@ -99,7 +99,11 @@ round for every lane](decode-round.md).
   `ignis_speculative_shape_split_rounds_total`
   ([metrics](../reference/metrics.md)).
   They appear after the first speculative request; accepted over rounds is
-  your live tokens-per-round.
+  your live tokens-per-round. From 0.11.3 `ignis_speculative_drafter_info`
+  names the loaded model's drafter, `dflash2` or `mtp`, from its start.
+- **Qwen4-35B-A3B** has a DFlash2 drafter of its own from 0.11.3, opt-in
+  beside its MTP head
+  ([its two drafters](../concepts/speculative-decoding.md#qwen4-35b-a3bs-two-drafters)).
 - **Playground**: the [Monitor](../playground/monitor.md) and the timings
   beside each reply in [Chat](../playground/chat.md).
 

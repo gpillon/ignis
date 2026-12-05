@@ -213,6 +213,7 @@ ignis_retained_state_hits_total{tier="tape",kind="prefix"} 1
       positionAccepted: [8, 7, 0, 0, 0, 0, 0],
       shapeRounds: null,
       splitRounds: null,
+      drafter: null,
     });
     expect(readSnapshot(parseExposition(FLASH_NEXT_EXPOSITION)).speculation).toBeNull();
     const stray = readSnapshot(parseExposition(`${FLASH_NEXT_EXPOSITION}${spec}\nignis_speculative_position_drafted_total{position="0"} 1\n`));
@@ -239,6 +240,14 @@ ignis_retained_state_hits_total{tier="tape",kind="prefix"} 1
     expect(split.speculation?.splitRounds).toBe(4);
     expect(shaped.speculation?.splitRounds).toBeNull();
     expect(shapes('ignis_speculative_shape_split_rounds_total{shape="base"} 1').unknown).toHaveLength(1);
+    // The drafter the load runs (#815), the 27B's or Qwen4-35B-A3B's, either one: read, not unknown; one it does not name is.
+    for (const drafter of ["dflash2", "mtp"] as const) {
+      const named = shapes(`ignis_speculative_drafter_info{drafter="${drafter}"} 1`);
+      expect(named.unknown).toEqual([]);
+      expect(named.speculation?.drafter).toBe(drafter);
+    }
+    expect(shapes('ignis_speculative_drafter_info{drafter="medusa"} 1').unknown).toHaveLength(1);
+    expect(shapes('ignis_speculative_drafter_info{drafter="medusa"} 1').speculation?.drafter).toBeNull();
   });
 
   // GitHub #330: the loop guard's family, all at once after the first watched request, and the budget's own close counter.

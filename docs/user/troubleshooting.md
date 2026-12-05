@@ -263,6 +263,17 @@ feature this ignis does not have, or a newer version of the format, means the
 file needs a newer ignis. If a model starts and answers wrongly,
 `ignis-artifact-file check <file>` reads every byte and names the damaged part.
 
+### `--qwen435ba3b-spec-backend dflash2` on Qwen4-35B-A3B: name its window
+
+From 0.11.3. Qwen4-35B-A3B's DFlash2 drafter takes no window but one named for it,
+and the window a profile gives the model's MTP head (2 under `rtx5090`) is the
+head's. Add `--qwen435ba3b-spec-draft-tokens N`, N from 1 to 7 (7 drafts the
+most a round), or `--spec-draft-tokens N` for every model. A start whose
+drafter file is missing or another model's is refused naming the file: put
+`qwen4_35b_a3b_dflash2_nvfp4-v2.ninfer` beside the artifact, use a `.ignis`
+file that holds the `dflash2` part, or draft with the head
+([Qwen4-35B-A3B's two drafters](concepts/speculative-decoding.md#qwen4-35b-a3bs-two-drafters)).
+
 ### `… is already being downloaded into …, by … (process …)`
 
 Another fetch of the same entry into the same folder holds its lock, and the

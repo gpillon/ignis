@@ -2,6 +2,7 @@ import { formatCount, formatSeconds, formatShare, formatWindow } from "./format.
 import { type CounterPick, increaseOver, type Point, rollingRate, windowHistogram } from "./history.ts";
 import { histogramMean, histogramQuantile } from "./quantile.ts";
 import {
+  type Drafter,
   EXPERT_CLASSES,
   EXPERT_PHASES,
   type ExpertClass,
@@ -208,6 +209,8 @@ export type Speculation = {
   extendedShare: number | null;
   /** Verify rounds that were mixed rounds over all verify rounds, in the window (#719); null where the server does not print the mixed shape or no round ran. */
   mixedShare: number | null;
+  /** The drafter the loaded model runs, as the last scrape names it (#815); null where it names none. */
+  drafter: Drafter | null;
 };
 
 /**
@@ -791,6 +794,7 @@ export function deriveSpeculation(points: Point[], since: number): Speculation {
     byPosition,
     extendedShare: shareOf(extendedRounds, shapedRounds),
     mixedShare: shareOf(mixedRounds, shapedRounds),
+    drafter: last.speculation?.drafter ?? null,
   };
 }
 

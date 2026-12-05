@@ -103,24 +103,28 @@ token, replayed from a CUDA graph for the exact number of lanes. See
 prefills (`--model-decode-share`, 25 percent by default). See
 [how ignis serves a request](../concepts/how-ignis-serves.md).
 
-**DFlash2.** The 27B's default speculative-decoding drafter, grafted into its
-artifact: a five-layer, sliding-window model that proposes 1 to 15 tokens per
-round. See [speculative decoding](../concepts/speculative-decoding.md).
+**DFlash2.** A speculative-decoding drafter: a five-layer, sliding-window model
+beside the target. The 27B's is its default, grafted into its artifact, and
+proposes 1 to 15 tokens per round; from 0.11.3 Qwen4-35B-A3B's, in a file of its
+own beside the model, proposes 1 to 7 when you choose it. See
+[speculative decoding](../concepts/speculative-decoding.md).
 
 **Draft.** A token a drafter proposes ahead of the model, to be verified in the same
 pass. See [speculative decoding](../concepts/speculative-decoding.md).
 
 **Draft tokens.** The most tokens a lane drafts per round
-(`--spec-draft-tokens`), the draft window: 1 to 15 for DFlash2
-(past 7 the load holds a *base shape* and an *extended shape*), 1
+(`--spec-draft-tokens`), the draft window: 1 to 15 for the 27B's DFlash2
+(past 7 the load holds a *base shape* and an *extended shape*), 1 to 7 for
+Qwen4-35B-A3B's DFlash2 (named for it), 1
 to 7 for Flash-Next's and Qwen4-35B-A3B's MTP heads, and 0 to 7 for the 27B's MTP head, where 0
 loads no speculation. See
 [speculative decoding](../concepts/speculative-decoding.md).
 
 **Drafter.** Whatever proposes the drafts, one per load: DFlash2 or its own MTP
-head for the 27B (DFlash2 by default, MTP opt-in), the MTP head for Flash-Next
-and Qwen4-35B-A3B.
-See [the 27B's two drafters](../concepts/speculative-decoding.md#the-27bs-two-drafters).
+head for the 27B (DFlash2 by default, MTP opt-in), the MTP head or DFlash2 for
+Qwen4-35B-A3B (the head by default, DFlash2 opt-in), the MTP head for
+Flash-Next. See [the 27B's two drafters](../concepts/speculative-decoding.md#the-27bs-two-drafters)
+and [Qwen4-35B-A3B's](../concepts/speculative-decoding.md#qwen4-35b-a3bs-two-drafters).
 
 **Expert cache.** On Flash-Next, the pools of VRAM, one per K class, that hold
 the experts in use, replaced least-recently-used. It takes what the KV pool
@@ -149,7 +153,7 @@ served id, published under its own license. The abliterated variant and Swift
 [fine-tunes](../guides/fine-tunes.md).
 
 **Fixed draft.** The way the releases before 0.11.0 drafted for a request that
-samples, and Flash-Next's and Qwen4-35B-A3B's MTP heads always do: the drafter proposes its single
+samples, and Flash-Next's and Qwen4-35B-A3B's drafters always do: the drafter proposes its single
 best draft and the round takes it with the model's probability of it. On the 27B
 `--spec-draft-rule fixed` selects it. See
 [speculative decoding](../concepts/speculative-decoding.md#acceptance-under-sampling).

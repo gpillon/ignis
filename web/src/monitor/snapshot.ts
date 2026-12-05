@@ -143,6 +143,10 @@ export type ExpertPhase = (typeof EXPERT_PHASES)[number];
 export const NGRAM_SOURCES = ["hot", "file"] as const;
 export type NgramSource = (typeof NGRAM_SOURCES)[number];
 
+/** The drafters a load runs (GitHub #815): `ignis_speculative_drafter_info`'s `drafter` label. */
+export const DRAFTERS = ["dflash2", "mtp"] as const;
+export type Drafter = (typeof DRAFTERS)[number];
+
 /**
  * Speculative decoding (GitHub #307): verify rounds, drafts verified and
  * committed, and per draft position how many rounds proposed it and committed
@@ -158,6 +162,8 @@ export type Speculation = {
   shapeRounds: { base: number | null; extended: number | null; mixed: number | null } | null;
   /** Of the verify rounds, those of two lanes or more some but not all of whose lanes asked the extended shape (#690); null where not printed. */
   splitRounds: number | null;
+  /** The drafter the loaded model runs (#815); null from a server that does not name it. */
+  drafter: Drafter | null;
 };
 
 /** One expert-cache family: a count per K class and phase. */
@@ -414,6 +420,7 @@ const SPEC_FAMILIES = {
   positionAccepted: "ignis_speculative_position_accepted_total",
   shapeRounds: "ignis_speculative_shape_rounds_total",
   splitRounds: "ignis_speculative_shape_split_rounds_total",
+  drafterInfo: "ignis_speculative_drafter_info",
 } as const;
 
 /** The image families (GitHub #324). */
@@ -640,6 +647,7 @@ export function readSnapshot({ families }: Exposition): Snapshot {
         ? { base: valueOf(SPEC_FAMILIES.shapeRounds, ["shape", "base"]), extended: valueOf(SPEC_FAMILIES.shapeRounds, ["shape", "extended"]), mixed: valueOf(SPEC_FAMILIES.shapeRounds, ["shape", "mixed"]) }
         : null,
       splitRounds: valueOf(SPEC_FAMILIES.splitRounds),
+      drafter: DRAFTERS.find((drafter) => valueOf(SPEC_FAMILIES.drafterInfo, ["drafter", drafter]) === 1) ?? null,
     };
   }
 
@@ -782,6 +790,8 @@ function inContract(family: string, s: Sample): boolean {
       return oneOf(NGRAM_SOURCES, s.labels.source) && Object.keys(s.labels).length === 1;
     case SPEC_FAMILIES.shapeRounds:
       return (s.labels.shape === "base" || s.labels.shape === "extended" || s.labels.shape === "mixed") && Object.keys(s.labels).length === 1;
+    case SPEC_FAMILIES.drafterInfo:
+      return oneOf(DRAFTERS, s.labels.drafter) && Object.keys(s.labels).length === 1;
     case SPEC_FAMILIES.positionDrafted:
     case SPEC_FAMILIES.positionAccepted: {
       const position = Number(s.labels.position);

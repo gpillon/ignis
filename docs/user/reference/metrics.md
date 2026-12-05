@@ -81,6 +81,7 @@ The metrics listener (on by default, keyless, on loopback) serves these in the P
 | `ignis_scheduler_requests` | gauge | Current requests by observable scheduler state. | always |
 | `ignis_speculative_accepted_tokens_total` | counter | Draft tokens committed. | after the first request that ran speculative verify rounds |
 | `ignis_speculative_drafted_tokens_total` | counter | Draft tokens verified. | after the first request that ran speculative verify rounds |
+| `ignis_speculative_drafter_info` | gauge | The drafter the loaded model runs, by name (dflash2 or mtp), with value 1. | on a load that drafts, from its start |
 | `ignis_speculative_position_accepted_total` | counter | Verify rounds that committed the draft at the position. | after the first request that ran speculative verify rounds |
 | `ignis_speculative_position_drafted_total` | counter | Verify rounds that proposed a draft at the position. | after the first request that ran speculative verify rounds |
 | `ignis_speculative_rounds_total` | counter | Verify rounds run. | after the first request that ran speculative verify rounds |

@@ -1,0 +1,40 @@
+---
+status: accepted
+---
+
+# Qwen4-35B-A3B has two drafters, its MTP head by default until the recorded agent requests choose
+
+Qwen4-35B-A3B drafts with its own MTP head or with a DFlash2 drafter, a second small model of its publisher's, one
+drafter a load, chosen at start with the settings the 27B's two drafters take (ADR 0095): `--spec-backend`,
+`--spec-draft-tokens`, the row budget of Flash-Next's program (`--spec-draft-rows`), and the model's own scope
+(`--qwen435ba3b-spec-backend dflash2`). The head stays every profile's default until spec #810's measurement chooses.
+
+- **The default is the faster drafter on the recorded agent requests.** A real agent session, sent again to the
+  server, which the model answers in its own format, decides each profile's default, and for a 16 GB card it is
+  chosen under a simulated 16 GB budget: agent work is what this model is served for, and both drafters' figures on
+  short code, JSON or prose requests go to the guide.
+- **The drafter's dimensions are its file's.** Its sizes come from the `config.json` its container carries; the
+  plan sizes its weights, its round buffers and its window (about 10 MiB a lane and device retained slot) from them,
+  and a load without it opens neither its file nor any memory for it (ADR 0109: a part of the model's file of its
+  own). A drafter missing, incomplete or another model's is refused by name before a weight is read.
+- **Its window is named for it.** DFlash2 has no default window here: a window a profile gives the head beside its
+  own choice is the head's, so a DFlash2 named without one of its own is refused at start, naming the flag, and
+  dropped on a switch, as a backend a model does not draft with is (make's start names an unscoped `dflash2` for the
+  27B).
+- **Lanes share the round's verify rows**, 8 by default: at 7 drafts one lane drafts 7, two 3, three and four 1, and
+  from five lanes a round is a one-token round. That round still taps and appends, so the drafter's window has no
+  hole, and it drafts again once fewer lanes share the rows. A load of eight lanes is no refusal.
+- **A lane that samples verifies the fixed draft**, the drafter's single best path. The 27B's DFlash2 settings (the
+  sampled draft, the shortlist head, the round shapes) are the 27B's alone and ignored here.
+- **The text is the model's.** Greedy output is the spec-off text under ADR 0056's near-tie rule, and the state a
+  verify round leaves is the one a round with no drafts leaves.
+- **Flash-Next has no DFlash2 drafter** and refuses one by name, at start and in the program's load.
+
+## Considered Options
+
+- **DFlash2 as the default at once.** The publisher's acceptance was measured on another target format and another
+  engine; the default waits for the measurement on ignis's own build.
+- **A profile's window carried to DFlash2.** It is the head's, measured for the head; taking it would run the drafter
+  at a window nobody chose for it.
+- **Refusing a load whose widest round fits no draft**, as the program did first: a server whose eight lanes are
+  rarely all busy would lose DFlash2 for its quiet hours, when it helps most.
