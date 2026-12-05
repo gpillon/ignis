@@ -111,11 +111,13 @@ is kept whole in VRAM however small it is: the 12 GiB floor holds only for a
 cache that leaves some of them in host RAM. Its
 [DFlash2 drafter](speculative-decoding.md#qwen4-35b-a3bs-two-drafters), when you
 choose it, adds its weights (about 0.22 GB) to the weights line, its round to
-the `drafter_round` line and its window (10 MiB a lane and device retained slot)
-to the lanes' state, each sized from the drafter's own file, and the start's
-`ignis.runtime.flash_next_plan` line names it (`speculation`) with
-`drafter_weights_bytes`, `drafter_window_bytes` and `drafter_round_bytes`; the
-KV pool, the remainder there, shrinks by those bytes and no more.
+the `drafter_round` line, a verify round and its taps' scratch to theirs, and
+its window (10 MiB a lane and device retained slot) to the lanes' state, each
+sized from the drafter's own file; the start's `ignis.runtime.flash_next_plan`
+line names it (`speculation`) with `drafter_weights_bytes`,
+`drafter_window_bytes` and `drafter_round_bytes`. The KV pool, the remainder
+there, shrinks by those bytes and no more: about 0.43 GB at the `rtx5090`
+profile's eight lanes, 3.7% of the pool.
 The pool policy, resident or offloaded, is chosen by whether every
 weight fits on the device ([the KV cache](kv-cache-and-prompt-reuse.md),
 [VRAM budget and the KV pool](../configuration/vram-and-kv-pool.md)).

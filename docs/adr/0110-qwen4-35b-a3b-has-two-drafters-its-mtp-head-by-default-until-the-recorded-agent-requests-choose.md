@@ -18,9 +18,10 @@ drafter a load, chosen at start with the settings the 27B's two drafters take (A
   and a load without it opens neither its file nor any memory for it (ADR 0109: a part of the model's file of its
   own). A drafter missing, incomplete or another model's is refused by name before a weight is read.
 - **Its window is named for it.** DFlash2 has no default window here: a window a profile gives the head beside its
-  own choice is the head's, so a DFlash2 named without one of its own is refused at start, naming the flag, and
-  dropped on a switch, as a backend a model does not draft with is (make's start names an unscoped `dflash2` for the
-  27B).
+  own choice is the head's, so a DFlash2 named without one of its own is refused at start, naming the flag. A switch
+  drops one with no window of its own or with one past the 7 Flash-Next's program verifies, the 27B's (make's start
+  names an unscoped `dflash2` at the profile's window), as it drops a backend a model does not draft with, and a live
+  change that names it so is refused with the flags it needs.
 - **Lanes share the round's verify rows**, 8 by default: at 7 drafts one lane drafts 7, two 3, three and four 1, and
   from five lanes a round is a one-token round. That round still taps and appends, so the drafter's window has no
   hole, and it drafts again once fewer lanes share the rows. A load of eight lanes is no refusal.

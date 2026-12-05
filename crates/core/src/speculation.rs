@@ -190,6 +190,13 @@ impl SpeculativeBackend {
 /// (`verify::kDefaultRows`, `kernel/src/flash_next/verify.h`).
 pub const FLASH_NEXT_DEFAULT_VERIFY_ROWS: u32 = 8;
 
+/// The widest draft window Flash-Next's program verifies, whichever drafter
+/// proposes (`verify::kMaxWindow`, `kernel/src/flash_next/verify.h`): its
+/// replay records hold that many columns past the anchor. A load past it is
+/// refused by the leaf, naming it; GitHub #815: a switch to a model of the
+/// program drops a DFlash2 window past it, the 27B's drafter's.
+pub const FLASH_NEXT_MAX_DRAFT_TOKENS: u32 = 7;
+
 /// The widest row budget a Flash-Next load takes (`verify::kMaxRows`): past
 /// the default's 8 rows a round's MoE runs the decode route in launches of
 /// 8 and its linears on tensor cores (GitHub #329 item 5).

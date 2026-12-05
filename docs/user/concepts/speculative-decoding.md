@@ -516,9 +516,13 @@ another model's.
 
 **Name its window.** A window a profile gives the head is the head's: under
 `rtx5090`, `--qwen435ba3b-spec-backend dflash2` alone refuses the start and asks
-for `--qwen435ba3b-spec-draft-tokens N`. A switch from the 27B started with an
-unscoped `--spec-backend dflash2` (what `make start` passes) drops it for
-Qwen4-35B-A3B and names the flag, as it did before this model had a drafter.
+for `--qwen435ba3b-spec-draft-tokens N`; `--spec-backend dflash2
+--spec-draft-tokens N` for every model works too, N up to 7. A switch to
+Qwen4-35B-A3B drops a DFlash2 with no window of its own or with the 27B's past
+7, which were named for the 27B (`make start` passes an unscoped
+`--spec-backend dflash2` at the profile's window), and names the flag, as it did
+before this model had a drafter; a live change that names it so is refused
+with the flags it needs.
 The 27B's own DFlash2 settings (the sampled draft, the shortlist head, the round
 shapes) are ignored here: a request that samples verifies the drafter's fixed
 draft.
@@ -528,12 +532,16 @@ draft.
 join, and from five at once a round is a plain one. That round still feeds
 DFlash2's window, so it drafts again as soon as fewer requests are running.
 
-**How to choose.** DFlash2 proposes up to 7 tokens a round where the head
-proposes 2, so it gains where its drafts are accepted: one or two requests at a
+**How to choose.** DFlash2 proposes up to 7 tokens a round, where the head
+drafts 2 under `rtx5090` (past its second draft it lands few), so DFlash2 gains
+where its longer drafts are accepted: one or two requests at a
 time, on text the model writes predictably, such as code and JSON. With three
 or more requests each lane drafts one token or none and the head's cheaper
-round is the safer choice, and DFlash2 takes about 0.22 GB and 10 MiB a lane
-from the room for conversations. Its speed on the RTX 5090 is being measured
+round is the safer choice. Of the room for conversations DFlash2 takes less:
+about 0.43 GB at the `rtx5090` profile's eight lanes (its
+weights, a 10 MiB window a lane, its round and its scratch), 3.7% of the KV
+pool's tokens, where the head costs about 12% of them, its attention section
+being in every page. Its speed on the RTX 5090 is being measured
 against the head on recorded agent sessions; that measurement decides the
 default, and until then the head stays it. Both are verified by the same
 rounds, so neither changes the text: greedy output is the spec-off text up to

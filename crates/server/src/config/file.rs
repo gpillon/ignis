@@ -453,6 +453,20 @@ pub fn effective_document(config: &Config) -> Value {
                 written.insert("draft_tokens".to_owned(), Value::from(runs.draft_tokens()));
             }
         }
+        // GitHub #815: Qwen4-35B-A3B's DFlash2 does not take a window a
+        // profile gave its head; written as it resolved, it would read back
+        // as the operator's. The document writes the general window there,
+        // so a start reading it back refuses it and a switch drops it, as
+        // this configuration does.
+        if super::without_its_window(&resolution, Some(family)) {
+            let shared_window = general.get("spec").and_then(|spec| spec.get("draft_tokens")).cloned();
+            if let Some(written) = scoped.get_mut("spec").and_then(Value::as_object_mut) {
+                match shared_window {
+                    Some(window) => written.insert("draft_tokens".to_owned(), window),
+                    None => written.remove("draft_tokens"),
+                };
+            }
+        }
         for meta in all_fields().filter(|meta| meta.takes_scope(family)) {
             let at = |groups: &Map<String, Value>| groups.get(meta.group).and_then(|group| group.get(meta.name)).cloned();
             let value = at(&scoped);
