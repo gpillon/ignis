@@ -71,9 +71,10 @@ impl Companion {
     /// The target layers whose **attention input** the drafter reads, in its
     /// order: layer `k + 1` for each tapped layer `k` of `geometry`, its
     /// hyper-connection read's mixed row before attention, with no norm after
-    /// it. The config's ids name the layer before the one read (the
-    /// publisher's training code shifts them by one); the 27B's drafter reads
-    /// its layers' outputs instead, which no config says either.
+    /// it. The config's ids name the layer before the one read: the public
+    /// code that serves this drafter reads the layer after each id, which
+    /// accepted drafts are to confirm (#814); the 27B's drafter reads its
+    /// layers' outputs instead, which no config says either.
     pub fn tapped_layers(&self, geometry: &Dflash2Geometry) -> Vec<usize> {
         geometry.target_layer_ids.iter().map(|&id| id as usize + 1).collect()
     }
@@ -228,6 +229,9 @@ impl Dflash2Geometry {
             r.only("partial_rotary_factor", &Value::from(1.0), not_run)?;
             r.only("use_fope", &Value::Bool(false), not_run)?;
         }
+        c.only("hidden_act", &Value::from("silu"), not_run)?;
+        c.only("use_gemma_norm", &Value::Bool(false), not_run)?;
+        d.only("attention_mode", &Value::from("gqa"), not_run)?;
         c.only("attention_bias", &Value::Bool(false), not_run)?;
         c.only("attention_sink_bias", &Value::Bool(false), not_run)?;
         d.only("attention_sink_bias", &Value::Bool(false), not_run)?;
@@ -425,7 +429,7 @@ mod tests {
     /// as the pinned revision states them).
     fn published() -> Value {
         json!({
-            "hidden_size": 2048, "vocab_size": 248320, "num_hidden_layers": 5, "intermediate_size": 6144,
+            "hidden_size": 2048, "vocab_size": 248320, "hidden_act": "silu", "use_gemma_norm": false, "num_hidden_layers": 5, "intermediate_size": 6144,
             "rms_norm_eps": 1e-06, "num_attention_heads": 16, "attention_bias": false, "is_causal": true,
             "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention"],
             "sliding_window": 2048, "rope_theta": 10000000,
@@ -484,7 +488,7 @@ mod tests {
     /// by their name in it: never a value assumed in their place.
     #[test]
     fn a_missing_or_unsupported_member_is_refused_by_name() {
-        let cases: [(&str, fn(&mut Value)); 9] = [
+        let cases: [(&str, fn(&mut Value)); 12] = [
             ("is_causal", |c| drop(c.as_object_mut().unwrap().remove("is_causal"))),
             ("dflash_config.mask_token_id", |c| drop(c["dflash_config"].as_object_mut().unwrap().remove("mask_token_id"))),
             ("dflash_config.target_layer_ids", |c| c["dflash_config"]["target_layer_ids"] = json!([19, 19])),
@@ -494,6 +498,9 @@ mod tests {
             ("dflash_config.final_logit_softcapping", |c| c["dflash_config"]["final_logit_softcapping"] = json!(30.0)),
             ("rope_theta", |c| c["rope_theta"] = json!(1000)),
             ("layer_types", |c| c["layer_types"][2] = json!("full_attention")),
+            ("hidden_act", |c| c["hidden_act"] = json!("gelu")),
+            ("use_gemma_norm", |c| c["use_gemma_norm"] = json!(true)),
+            ("dflash_config.attention_mode", |c| c["dflash_config"]["attention_mode"] = json!("mla")),
         ];
         for (named, edit) in cases {
             let mut config = published();

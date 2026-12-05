@@ -68,6 +68,7 @@ fn run(texts: &Path, out: &Path) -> Result<(), String> {
         capture_graphs: false,
         ..EngineOptions::default()
     };
+    let options_kv_format = options.kv_format.as_str();
     let mut engine = FlashNextEngine::load_artifact(&main_path, options)?;
     fs::create_dir_all(out).map_err(|e| format!("create {}: {e}", out.display()))?;
     let mut written = Vec::new();
@@ -90,7 +91,7 @@ fn run(texts: &Path, out: &Path) -> Result<(), String> {
                  "weights_id": main.identity().weights_id, "content_hash": hex(&main.content_hash())},
         "drafter": {"model_id": drafter.reader.identity().model_id, "weights_id": drafter.reader.identity().weights_id,
                     "target_layer_ids": drafter.geometry.target_layer_ids},
-        "kv_format": "the engine's default",
+        "kv_format": options_kv_format,
         "texts": written,
     });
     write(&out.join("manifest.json"), serde_json::to_string_pretty(&json).unwrap().as_bytes())
