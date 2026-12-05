@@ -92,6 +92,11 @@ required-features = ["cuda", "residual-tap"]
 [[example]]
 name = "qwen4_dflash2_reference"
 required-features = ["cuda"]
+# GitHub #817: the sampled draft priced on that drafter without building it,
+# along chains the target sampled at temperature 1 (sampled_draft::price).
+[[example]]
+name = "qwen4_dflash2_sampled_price"
+required-features = ["cuda", "residual-tap"]
 # Spec flash-next/07 phase B: the tapped trunk states over the calibration
 # corpus that the MTP head's expert Hessians are computed from.
 [[example]]

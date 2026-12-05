@@ -63,6 +63,8 @@ impl<'a> Distribution<'a> {
     }
 }
 
+pub mod price;
+
 /// The two uniforms a draft column's accept reads, each a draw of its own.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ColumnUniforms {
