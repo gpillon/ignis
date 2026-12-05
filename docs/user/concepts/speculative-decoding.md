@@ -590,7 +590,11 @@ Japanese test text), the tokenizer's 65,536 most frequent tokens and every
 special token of the model's tokenizer, the tool call's among them. The verify round still reads the whole head, so the list
 changes no answer: greedy output is the spec-off text up to near-ties, as before.
 A token outside the list is still written; it is only never drafted, so a text
-made mostly of such tokens drafts less. The start's
+made mostly of such tokens drafts less: Japanese, whose tokens the list holds
+least, drafts about 5% fewer tokens a round with the head. On the RTX 5090 the
+list takes about 0.4 ms off each round of the MTP head and 0.2 ms off each of
+DFlash2's, with the drafts within a few percent of the whole head's
+([finding](../../findings/2026-12-05-qwen4-35b-a3bs-drafting-head-on-a-draft-vocabulary.md)). The start's
 `ignis.runtime.flash_next_plan` line names the list (`draft vocabulary 81878 ids`
 in its `speculation` attribute), and its ids, under a megabyte, are part of the
 drafter's line of the VRAM plan.
