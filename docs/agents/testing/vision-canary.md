@@ -200,5 +200,16 @@ $PY -I tools/vision-known-answers/score.py run --url http://127.0.0.1:8000 --ima
 make stop
 $PY -I tools/vision-known-answers/score.py compare --flash-next $W/known-runs/qwen4.jsonl \
   --qwen27b H:/fn-vision-560/known-runs/flash-next.jsonl --names qwen4,flash_next --out $W/known-runs/vs-flash-next.json
+
+# The decode gate: four starts, off on on off, vision the one difference, the VRAM budget pinned.
+for leg in off-1:0 on-1:1 on-2:1 off-2:0; do
+  make start MODEL=qwen4-35b-a3b ARTIFACT=$M/qwen4_35b_a3b_trellis_3p0-v2.ninfer IDLE_UNLOAD=0 LOOP_GUARD=off \
+    VISION=${leg#*:} VRAM_BUDGET=27G
+  $PY -I tools/flash-next-vision/decode_gate.py run --url http://127.0.0.1:8000 --label ${leg%:*} \
+    --vision $([ ${leg#*:} = 1 ] && echo on || echo off) --out $W/gate --server-log .scratch/serve/ignis-server.log
+  make stop
+done
+$PY -I tools/flash-next-vision/decode_gate.py verdict --legs $W/gate/off-1.json $W/gate/on-1.json \
+  $W/gate/on-2.json $W/gate/off-2.json --out $W/gate/verdict.json
 ```
 
