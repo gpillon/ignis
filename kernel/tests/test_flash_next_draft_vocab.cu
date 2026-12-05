@@ -6,8 +6,9 @@
 //   best, they are the whole head's own (its argmax, DFlash2's top-16), at Qwen4-35B-A3B's and
 //   Flash-Next's hidden widths, from one row to eight.
 // - An empty context row never wins.
-// - A round's committed tokens outside the list become context rows, the oldest replaced first;
-//   a prompt's latest 768 do too; a listed token takes none.
+// - With the context rows, a round's committed tokens outside the list become context rows, the
+//   oldest replaced first; a prompt's latest 768 do too; a listed token takes none. Without them
+//   (the served load's) the list's rows are all a draft step scores, whatever was written.
 // - Past the share of committed tokens outside the list, every row of the head is scored, and
 //   below it the list's rows again.
 // - In a captured graph the calls give what they give eagerly.
@@ -194,9 +195,9 @@ bool same(const Run &r, const std::vector<std::vector<Pick>> &want, int32_t k) {
   return true;
 }
 
-std::unique_ptr<dv::Vocab> make(const std::vector<int32_t> &ids, int32_t max_rows = 8) {
+std::unique_ptr<dv::Vocab> make(const std::vector<int32_t> &ids, bool context = true, int32_t max_rows = 8) {
   std::string error;
-  auto v = dv::create(ids.data(), static_cast<uint32_t>(ids.size()), kVocab, max_rows, &error);
+  auto v = dv::create(ids.data(), static_cast<uint32_t>(ids.size()), kVocab, max_rows, context, &error);
   check(v != nullptr, "create: " + error);
   if (v == nullptr) std::exit(EXIT_FAILURE);
   return v;
@@ -424,6 +425,39 @@ void notes_case() {
   cudaFree(h.device);
 }
 
+// Without the context rows the list alone is scored: notes leave it as it is, and no whole head.
+void list_only_case() {
+  const int32_t cols = 2048;
+  const Head h = make_head(cols, 81U);
+  const auto x = random_x(1, cols, 83U);
+  auto *x_dev = upload(x);
+  const auto logits = whole_logits(h, x_dev, 1);
+  std::vector<int32_t> all(kVocab);
+  std::iota(all.begin(), all.end(), 0);
+  const int32_t winner = argmax_of(logits, 0, all);
+  std::vector<int32_t> ids;
+  for (int32_t id = 0; id < kVocab && ids.size() < 3000; ++id) {
+    if (id != winner && id % 2 == winner % 2) ids.push_back(id);
+  }
+  const auto v = make(ids, /*context=*/false);
+  check(v->rows() == static_cast<int32_t>(ids.size()), "the list's rows alone");
+  const std::vector<int32_t> outside(300, winner);
+  auto *d_outside = upload(outside);
+  const std::vector<int32_t> ones(300, 1);
+  auto *d_ones = upload(ones);
+  check(dv::note_committed(*v, d_outside, d_ones, 300, 1, nullptr) == 0, "note_committed runs");
+  const std::vector<int32_t> prompt(100, winner);
+  check(dv::note_prompt(*v, prompt.data(), prompt.size(), nullptr) == 0, "note_prompt runs");
+  dv::Control c{};
+  check(dv::read_control(*v, &c, nullptr) == 0 && c.noted == 0 && c.whole == 0, "no row noted, no whole head");
+  check(same(run_top(*v, h, x_dev, 1, dv::kMaxTop), {best(logits, 0, ids, dv::kMaxTop)}, dv::kMaxTop),
+        "the list's own top 16, the committed outside token never drafted");
+  cudaFree(d_outside);
+  cudaFree(d_ones);
+  cudaFree(x_dev);
+  cudaFree(h.device);
+}
+
 // Captured once, replayed with other committed tokens: what the eager calls give.
 void graph_case() {
   const int32_t cols = 2048;
@@ -515,6 +549,7 @@ int main() {
   tie_case();
   empty_rows_case();
   notes_case();
+  list_only_case();
   graph_case();
   if (g_failed != 0) {
     std::fprintf(stderr, "flash_next draft_vocab: %d check(s) failed\n", g_failed);

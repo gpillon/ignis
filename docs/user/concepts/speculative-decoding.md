@@ -533,9 +533,8 @@ draft.
 **A conversation that comes back keeps drafting.** DFlash2's window is part of
 a conversation's state, so prompt reuse, KV-RAM, KV-disk and a live move carry
 it, with the drafts its next round takes: a conversation brought back from host
-RAM or from disk, or claimed from a checkpoint, writes the same text, and drafts
-the tokens it would have drafted had it never left, up to the context rows of
-the draft vocabulary below, which are the server's, not the conversation's. Each of its retained
+RAM or from disk, or claimed from a checkpoint, drafts the tokens it would have
+drafted had it never left, and writes the same text. Each of its retained
 images is 10 MiB larger for it. State a load with another drafter left, the MTP
 head's or none, is never read as DFlash2's, nor the reverse: that conversation
 reads its prompt again
@@ -579,30 +578,22 @@ the [Monitor](../playground/monitor.md) names it beside its acceptance.
 
 From 0.11.3 both of Qwen4-35B-A3B's drafters score a **draft vocabulary**: a
 draft step reads the model's output head only for a list of 37,969 tokens, about
-15% of its 248,320, plus 1,024 context rows, where reading the whole head was most
-of what a draft step cost. Nothing turns it on or off: the list is built into
-ignis for this model, so it needs no download and no new file. Flash-Next and the
-27B draft over the whole head, as before
-([ADR 0111](../../adr/0111-qwen4-35b-a3bs-drafting-head-scores-a-draft-vocabulary-built-into-the-program-and-the-loads-context-rows.md)).
+15% of its 248,320, where reading the whole head was most of what a draft step
+cost. Nothing turns it on or off: the list is built into ignis for this model, so
+it needs no download and no new file. Flash-Next and the 27B draft over the whole
+head, as before
+([ADR 0111](../../adr/0111-qwen4-35b-a3bs-drafting-head-scores-a-draft-vocabulary-built-into-the-program.md)).
 
-- **The list** is every token of the corpus the MTP head was converted on (code
-  and documentation, chat turns, English, Italian, Chinese, German and Japanese
-  text, maths) and every special token of the model's tokenizer, the tool call's
-  among them.
-- **The context rows** catch what the list lacks: every token a request writes
-  outside it, and the latest 768 of its prompt, from the second time it is used.
-  They are the server's, shared by its requests, the oldest replaced first.
-- **A text the list does not hold** (Japanese, German, a rare script) drafts over
-  the whole head as before, while more than 15% of the tokens it writes are
-  outside the list, and goes back to the list once the share falls.
-
-The verify round still reads the whole head, so the draft vocabulary changes no
-answer: greedy output is the spec-off text up to near-ties, as before. A token
-outside the rows is still written; it is only never drafted. The start's
-`ignis.runtime.flash_next_plan` line names the list
-(`draft vocabulary 37969 ids` in its `speculation` attribute), and its rows and
-context ring, about half a megabyte, are part of the drafter's line of the VRAM
-plan.
+The list is every token of the corpus the MTP head was converted on (code and
+documentation, chat turns, English, Italian and Chinese text, maths, German and
+Japanese test text) and every special token of the model's tokenizer, the tool
+call's among them. The verify round still reads the whole head, so the list
+changes no answer: greedy output is the spec-off text up to near-ties, as before.
+A token outside the list is still written; it is only never drafted, so a text
+made mostly of such tokens drafts less. The start's
+`ignis.runtime.flash_next_plan` line names the list (`draft vocabulary 37969 ids`
+in its `speculation` attribute), and its ids, about 0.4 MB, are part of the
+drafter's line of the VRAM plan.
 
 ## The row budget
 

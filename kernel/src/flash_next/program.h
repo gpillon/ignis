@@ -100,6 +100,7 @@ struct FlashNextModel {
   // GitHub #829: the drafter's head on the model's draft vocabulary (draft_vocab.h): its ids as the
   // load named them (bind_model), then its state (finish_load); null drafts over the whole head.
   std::vector<int32_t> draft_vocab_ids;
+  bool draft_vocab_context = false;
   std::unique_ptr<draft_vocab::Vocab> draft_vocab;
   Sizes sizes;
 

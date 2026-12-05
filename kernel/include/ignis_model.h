@@ -679,10 +679,13 @@ struct ignis_model_load_options {
    * (kernel/src/flash_next/draft_vocab.h); the verify round still reads the whole head. NULL
    * drafts over the whole head. A list that is no list of the model's vocabulary (no id, an id
    * outside it, an id twice) is refused by name, as is one under another backend or on the 27B.
-   * Not owned: copied during the call. Appended at the end: the struct grew by a pointer and a
-   * uint32, padded to the pointer's alignment. */
+   * Not owned: copied during the call. `draft_vocab_context` nonzero adds the load's context rows
+   * and the whole-head mode beside the list (draft_vocab.h), a measurement's arm: both are the
+   * load's, shared by its lanes, so a draft then depends on what other conversations wrote;
+   * refused without a list. Appended at the end: the struct grew by a pointer and two uint32. */
   const int32_t *draft_vocab;
   uint32_t draft_vocab_count;
+  uint32_t draft_vocab_context;
 };
 
 #ifdef __cplusplus
@@ -723,7 +726,8 @@ static_assert(offsetof(struct ignis_model_load_options, size) == 0 &&
                   offsetof(struct ignis_model_load_options, dflash2) == 192 &&
                   offsetof(struct ignis_model_load_options, dflash2_attention_inputs) == 200 &&
                   offsetof(struct ignis_model_load_options, draft_vocab) == 208 &&
-                  offsetof(struct ignis_model_load_options, draft_vocab_count) == 216,
+                  offsetof(struct ignis_model_load_options, draft_vocab_count) == 216 &&
+                  offsetof(struct ignis_model_load_options, draft_vocab_context) == 220,
               "ignis_model_load_options's field offsets drifted from crates/core/src/model_load.rs IgnisModelLoadOptions");
 #endif
 

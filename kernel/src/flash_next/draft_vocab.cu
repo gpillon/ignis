@@ -307,8 +307,8 @@ std::string refusal(const int32_t *ids, uint32_t count, int32_t vocab) {
   return {};
 }
 
-std::size_t device_bytes(uint32_t listed, int32_t vocab, int32_t max_rows) {
-  return aligned((static_cast<std::size_t>(listed) + kContextRows) * sizeof(int32_t)) +
+std::size_t device_bytes(uint32_t listed, int32_t vocab, int32_t max_rows, bool context) {
+  return aligned((static_cast<std::size_t>(listed) + (context ? kContextRows : 0)) * sizeof(int32_t)) +
          aligned(static_cast<std::size_t>(vocab)) + aligned(sizeof(Control)) + aligned(partial_bytes(vocab, max_rows)) +
          aligned(static_cast<std::size_t>(kPromptRows) * sizeof(int32_t));
 }
@@ -319,7 +319,7 @@ std::size_t held_bytes(const Vocab &v) {
          bytes(v.staged.get());
 }
 
-std::unique_ptr<Vocab> create(const int32_t *ids, uint32_t count, int32_t vocab, int32_t max_rows,
+std::unique_ptr<Vocab> create(const int32_t *ids, uint32_t count, int32_t vocab, int32_t max_rows, bool context,
                               std::string *error) {
   if (const std::string why = refusal(ids, count, vocab); !why.empty()) {
     *error = why;
@@ -329,9 +329,10 @@ std::unique_ptr<Vocab> create(const int32_t *ids, uint32_t count, int32_t vocab,
   v->listed = static_cast<int32_t>(count);
   v->vocab = vocab;
   v->max_rows = std::max(max_rows, 1);
+  v->context = context;
   v->in_list.assign(static_cast<std::size_t>(vocab), 0);
   std::vector<int32_t> rows(ids, ids + count);
-  rows.resize(static_cast<std::size_t>(count) + kContextRows, -1);
+  rows.resize(static_cast<std::size_t>(v->rows()), -1);
   std::vector<uint8_t> member(static_cast<std::size_t>(vocab), 0);
   for (uint32_t i = 0; i < count; ++i) {
     member[static_cast<std::size_t>(ids[i])] = 1;
@@ -419,6 +420,7 @@ int32_t note_committed(const Vocab &v, const int32_t *licensed, const int32_t *c
     fn_set_error("draft vocabulary: a round's committed tokens are null or empty");
     return -1;
   }
+  if (!v.context) return 0;
   note_committed_kernel<<<1, 1, 0, stream>>>(licensed, commit, lanes, columns, static_cast<int32_t *>(v.ids->p),
                                              v.listed, static_cast<uint8_t *>(v.member->p), v.vocab,
                                              static_cast<Control *>(v.control->p));
@@ -426,7 +428,7 @@ int32_t note_committed(const Vocab &v, const int32_t *licensed, const int32_t *c
 }
 
 int32_t note_prompt(Vocab &v, const int32_t *tokens, uint64_t count, cudaStream_t stream) {
-  if (tokens == nullptr || count == 0) return 0;
+  if (!v.context || tokens == nullptr || count == 0) return 0;
   // The prompt's latest kPromptRows distinct tokens outside the list, then in the prompt's order.
   std::vector<int32_t> latest;
   std::vector<uint8_t> seen(static_cast<std::size_t>(v.vocab), 0);

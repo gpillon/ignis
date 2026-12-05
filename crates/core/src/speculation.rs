@@ -280,6 +280,7 @@ pub struct FlashNextSpeculation {
     draft_tokens: u32,
     row_budget: u32,
     draft_vocab: Option<&'static crate::draft_vocab::DraftVocab>,
+    draft_context: bool,
 }
 
 impl FlashNextSpeculation {
@@ -298,7 +299,7 @@ impl FlashNextSpeculation {
                 "a draft row budget of {row_budget}: 0 (= {FLASH_NEXT_DEFAULT_VERIFY_ROWS}) or 2..{FLASH_NEXT_MAX_VERIFY_ROWS}"
             ));
         }
-        Ok(Self { backend, draft_tokens, row_budget, draft_vocab: None })
+        Ok(Self { backend, draft_tokens, row_budget, draft_vocab: None, draft_context: false })
     }
 
     /// This speculation with the drafter's head on `draft_vocab` (GitHub
@@ -311,6 +312,18 @@ impl FlashNextSpeculation {
 
     pub fn draft_vocab(&self) -> Option<&'static crate::draft_vocab::DraftVocab> {
         self.draft_vocab
+    }
+
+    /// This speculation with the load's context rows and whole-head mode
+    /// beside its draft vocabulary (`kernel/src/flash_next/draft_vocab.h`):
+    /// a measurement's arm, which the server never names, since both are the
+    /// load's and a draft would then depend on other conversations.
+    pub fn with_draft_context(self, draft_context: bool) -> Self {
+        Self { draft_context, ..self }
+    }
+
+    pub fn draft_context(&self) -> bool {
+        self.draft_context
     }
 
     pub fn backend(&self) -> SpeculativeBackend {

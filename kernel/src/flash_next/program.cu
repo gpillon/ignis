@@ -227,7 +227,7 @@ Sizes plan_sizes(const FlashNextModel &fn) {
   // GitHub #829: the draft vocabulary's rows, ring and selection, on the drafter's line.
   if (!fn.draft_vocab_ids.empty()) {
     s.drafter += draft_vocab::device_bytes(static_cast<uint32_t>(fn.draft_vocab_ids.size()), g.vocab,
-                                           static_cast<int32_t>(fn.decode_rows));
+                                           static_cast<int32_t>(fn.decode_rows), fn.draft_vocab_context);
   }
   return s;
 }
@@ -856,6 +856,10 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
       return nullptr;
     }
     fn->draft_vocab_ids.assign(options->draft_vocab, options->draft_vocab + options->draft_vocab_count);
+    fn->draft_vocab_context = options->draft_vocab_context != 0;
+  } else if (options != nullptr && options->draft_vocab_context != 0) {
+    *error = "draft_vocab_context without a draft vocabulary";
+    return nullptr;
   }
   try {
     if (rope_scaling.is_yarn() && topology.trained_positions == 0) {
@@ -1049,7 +1053,7 @@ int32_t finish_load(ignis_model &model, std::string *error) {
   // GitHub #829: the draft vocabulary's state, its context rows empty.
   if (!fn.draft_vocab_ids.empty()) {
     fn.draft_vocab = draft_vocab::create(fn.draft_vocab_ids.data(), static_cast<uint32_t>(fn.draft_vocab_ids.size()),
-                                         g.vocab, static_cast<int32_t>(fn.decode_rows), error);
+                                         g.vocab, static_cast<int32_t>(fn.decode_rows), fn.draft_vocab_context, error);
     if (fn.draft_vocab == nullptr) {
       *error = "Flash-Next's program's draft vocabulary: " + *error;
       return -1;

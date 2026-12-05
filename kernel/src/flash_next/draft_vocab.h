@@ -6,11 +6,13 @@
 // what a round commits is the target's choice: a token outside the rows is still written, only
 // never drafted.
 //
-//   rows      the listed ids, in the list's order, then kContextRows context rows: the tokens
-//             outside the list that the load's conversations used, each lane's committed tokens
-//             of every round (`note_committed`, in the commit) and a prompt's latest kPromptRows
-//             (`note_prompt`, in the prefill), oldest replaced first. An empty context row scores
-//             -inf and never wins. The rows are the load's, shared by its lanes.
+//   rows      the listed ids, in the list's order. With `context` (a measurement's arm, off where
+//             the server loads it), then kContextRows context rows: the tokens outside the list
+//             that the load's conversations used, each lane's committed tokens of every round
+//             (`note_committed`, in the commit) and a prompt's latest kPromptRows (`note_prompt`,
+//             in the prefill), oldest replaced first. An empty context row scores -inf and never
+//             wins. The rows are the load's, shared by its lanes: a draft then depends on what
+//             other conversations wrote, which a list alone never makes it do.
 //   score     each row's logit is the FP8 head row's sum in the order of fp8_gemv_rows.cuh, scaled
 //             and rounded as the head's GEMV route stores it: up to IGNIS_FP8_GEMV_MAX_TOKENS
 //             rows, the whole head's logit at that id, bit for bit (past them the head takes its
@@ -18,8 +20,8 @@
 //   top       each row's k best, the larger value first and on a tie the SMALLER TOKEN ID, the
 //             whole head's rule: where the rows hold the whole head's k best, these are its ids,
 //             in its order, with its values.
-//   whole     the share of committed tokens outside the list, a running mean over about
-//             kRateTokens, past kWholeHeadRate scores every row of the head instead (the ids
+//   whole     with `context`, the share of committed tokens outside the list, a running mean over
+//             about kRateTokens, past kWholeHeadRate scores every row of the head instead (the ids
 //             0..vocab - 1): a text in a language the list does not hold drafts as with no list.
 //
 // Everything a round reads lives at fixed device addresses and the mode is read on the device,
@@ -63,6 +65,7 @@ struct Vocab {
   int32_t listed = 0;
   int32_t vocab = 0;
   int32_t max_rows = 0;
+  bool context = false;  // the context rows and the whole-head mode
   std::vector<uint8_t> in_list;                       // host [vocab]: 1 for a listed id
   std::unique_ptr<ninfer::DeviceBuffer> ids;          // I32 [listed + kContextRows], -1 an empty row
   std::unique_ptr<ninfer::DeviceBuffer> member;       // U8 [vocab]: 0 none, 1 listed, 2 a context row
@@ -72,21 +75,22 @@ struct Vocab {
   std::unique_ptr<ninfer::PinnedHostBuffer> staging;  // the host side of `staged`
   cudaEvent_t staged_copy = nullptr;                  // the last copy out of `staging`
   ~Vocab();
-  int32_t rows() const { return listed + kContextRows; }
+  int32_t rows() const { return listed + (context ? kContextRows : 0); }
 };
 
 // Why `count` ids cannot be a draft vocabulary of a `vocab`-row head, or empty: none, an id
 // outside 0..vocab - 1, an id twice.
 std::string refusal(const int32_t *ids, uint32_t count, int32_t vocab);
 
-// The device bytes `create` holds for a list of `listed` ids, a `vocab`-row head and calls of up
-// to `max_rows` rows (the plan's line; `held_bytes` of what it made is the same).
-std::size_t device_bytes(uint32_t listed, int32_t vocab, int32_t max_rows);
+// The device bytes `create` holds for a list of `listed` ids, a `vocab`-row head, calls of up to
+// `max_rows` rows and the context rows or not (the plan's line; `held_bytes` of what it made is
+// the same).
+std::size_t device_bytes(uint32_t listed, int32_t vocab, int32_t max_rows, bool context);
 std::size_t held_bytes(const Vocab &v);
 
-// The state of a list `refusal` accepted, its context rows empty and the mode off; null and
-// *error on a refusal or an allocation's failure.
-std::unique_ptr<Vocab> create(const int32_t *ids, uint32_t count, int32_t vocab, int32_t max_rows,
+// The state of a list `refusal` accepted, with its context rows (empty) and the mode (off) when
+// `context`; null and *error on a refusal or an allocation's failure.
+std::unique_ptr<Vocab> create(const int32_t *ids, uint32_t count, int32_t vocab, int32_t max_rows, bool context,
                               std::string *error);
 
 // The k best of each of `rows` rows of `x` (BF16 [rows][head.cols]) against the FP8 head `head`
@@ -97,12 +101,14 @@ int32_t top(const Vocab &v, const Linear &head, const void *x, int32_t rows, int
             void *values, cudaStream_t stream);
 
 // A round's committed tokens into the context rows and the mode: lane l's `commit[l]` leading
-// tokens of `licensed` (I32 [lanes][columns], DEVICE, as the verify round leaves them). Graph-safe.
+// tokens of `licensed` (I32 [lanes][columns], DEVICE, as the verify round leaves them). Graph-safe;
+// nothing without `context`.
 int32_t note_committed(const Vocab &v, const int32_t *licensed, const int32_t *commit, int32_t lanes,
                        int32_t columns, cudaStream_t stream);
 
 // A prompt's latest kPromptRows distinct tokens outside the list (HOST `tokens`, `count` of them)
-// into the context rows, in the prompt's order; the mode is the committed tokens' alone. Eager.
+// into the context rows, in the prompt's order; the mode is the committed tokens' alone. Eager;
+// nothing without `context`.
 int32_t note_prompt(Vocab &v, const int32_t *tokens, uint64_t count, cudaStream_t stream);
 
 // The control word, copied to the host (a test's readout; synchronizes `stream`).

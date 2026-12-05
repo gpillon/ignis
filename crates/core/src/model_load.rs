@@ -165,6 +165,9 @@ pub(crate) mod ffi {
         /// the whole head. Flash-Next's program alone, under MTP or DFlash2.
         pub draft_vocab: *const i32,
         pub draft_vocab_count: u32,
+        /// GitHub #829: nonzero adds the load's context rows and the
+        /// whole-head mode beside the list, a measurement's arm.
+        pub draft_vocab_context: u32,
     }
 
     /// 1:1 with `struct ignis_moe_slot` (`kernel/include/ignis_moe.h`): an
@@ -645,6 +648,7 @@ fn load_options(
             // GitHub #829: its drafter's head is its own.
             draft_vocab: std::ptr::null(),
             draft_vocab_count: 0,
+            draft_vocab_context: 0,
         }
     })
 }
@@ -1421,6 +1425,7 @@ fn flash_next_options(
         // GitHub #829: the drafter's head on the model's draft vocabulary.
         draft_vocab: speculation.and_then(|s| s.draft_vocab()).map_or(std::ptr::null(), |v| v.ids().as_ptr()),
         draft_vocab_count: speculation.and_then(|s| s.draft_vocab()).map_or(0, |v| v.len() as u32),
+        draft_vocab_context: speculation.is_some_and(|s| s.draft_vocab().is_some() && s.draft_context()) as u32,
     }
 }
 
@@ -2153,11 +2158,11 @@ mod tests {
         // padding leaves the size as it was.
         // GitHub #812: then the drafter's geometry, a pointer.
         // GitHub #814: then the program layers its taps read, a pointer.
-        // GitHub #829: then the draft vocabulary, a pointer and a uint32,
-        // padded to the pointer's alignment.
+        // GitHub #829: then the draft vocabulary, a pointer and two uint32.
         assert_eq!(std::mem::size_of::<ffi::IgnisModelLoadOptions>(), 224);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, draft_vocab), 208);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, draft_vocab_count), 216);
+        assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, draft_vocab_context), 220);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, dflash2), 192);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, dflash2_attention_inputs), 200);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, size), 0);

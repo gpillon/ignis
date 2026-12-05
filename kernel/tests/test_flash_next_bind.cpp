@@ -666,7 +666,8 @@ int main() {
       std::vector<int32_t> list(4000);
       for (int32_t i = 0; i < 4000; ++i) list[static_cast<std::size_t>(i)] = i * 7;
       const std::vector<Named> head = mtp_head_tensors(kQwen4);
-      const auto listed = [&](uint32_t backend, const std::vector<int32_t> &ids, ignis_model_reservations *r) {
+      const auto listed = [&](uint32_t backend, const std::vector<int32_t> &ids, ignis_model_reservations *r,
+                              uint32_t context = 0) {
         std::vector<ignis_bound_tensor> set = descriptors(trunk);
         const std::vector<ignis_bound_tensor> extra = backend == IGNIS_SPECULATIVE_DFLASH2 ? descriptors(drafter)
                                                       : backend == IGNIS_SPECULATIVE_MTP ? descriptors(head)
@@ -681,8 +682,9 @@ int main() {
           o.dflash2 = &kQwen4Drafter;
           o.dflash2_attention_inputs = inputs;
         }
-        o.draft_vocab = ids.data();
+        o.draft_vocab = ids.empty() ? nullptr : ids.data();
         o.draft_vocab_count = static_cast<uint32_t>(ids.size());
+        o.draft_vocab_context = context;
         *r = ignis_model_reservations{};
         const int32_t rc = ignis_model_plan_reservations(set.data(), set.size(), &qwen4, 8192, 1048576,
                                                          IGNIS_KV_FORMAT_HQ_E8_2B, &o, r);
@@ -698,6 +700,14 @@ int main() {
       const std::string undrafted = listed(IGNIS_SPECULATIVE_NONE, list, &none);
       check(undrafted.find("a drafter's") != std::string::npos,
             "a draft vocabulary without a drafter is refused by name: got \"" + undrafted + "\"");
+      // The context rows (a measurement's arm) plan beside the list, and are refused without one.
+      ignis_model_reservations with_context{};
+      const std::string context = listed(IGNIS_SPECULATIVE_MTP, list, &with_context, 1);
+      check(context == "(planned)" && with_context.drafter_round_bytes > head_listed.drafter_round_bytes,
+            "the context rows plan beside the list: got \"" + context + "\"");
+      const std::string bare = listed(IGNIS_SPECULATIVE_MTP, {}, &none, 1);
+      check(bare.find("draft_vocab_context without") != std::string::npos,
+            "context rows without a list are refused by name: got \"" + bare + "\"");
       list[17] = list[3];
       const std::string twice = listed(IGNIS_SPECULATIVE_MTP, list, &none);
       check(twice.find("twice") != std::string::npos, "an id twice is refused by name: got \"" + twice + "\"");
