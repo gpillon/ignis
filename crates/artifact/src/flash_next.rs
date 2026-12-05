@@ -30,6 +30,7 @@ use crate::binder::{Binder, MaterializationPlan, ObjectHandle};
 use crate::{fail, NumericFormat, Object, Reader, ResourceEncoding, Result, StorageLayout};
 
 mod config;
+pub mod dflash2;
 pub mod fixture;
 pub mod mtp;
 pub mod vision;

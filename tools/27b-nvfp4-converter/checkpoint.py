@@ -49,6 +49,10 @@ PINNED = {
         "ranking_sha256": tuple(RANKING_ORIGINS),
         "tokenizer_ids": 248077,
     },
+    # its drafter alone is converted here (`drafter.py`)
+    "qwen4-35b-a3b": {
+        "drafter": ("RadixArk/Qwen4-35B-A3B-Dflash2", "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7"),
+    },
     "fixture": {
         "mrope_section": [2, 1, 1], "vision_heads": 2,
         "drafter": ("someone/drafter", "d1f1a5b2d1f1a5b2d1f1a5b2d1f1a5b2d1f1a5b2"),
@@ -115,24 +119,23 @@ def checkpoint_tensors(g):
     return out
 
 
-def drafter_tensors(g):
-    """The DFlash2 drafter's tensors at geometry `g`: name -> shape (all BF16)."""
-    H, I = g.hidden, g.intermediate
-    dA, dKv, dD, dC, dS = (g.dflash2_heads, g.dflash2_kv_heads, g.dflash2_head_dim, g.dflash2_conv_rows,
-                           g.dflash2_selector_rank)
-    out = {"fc.weight": (H, g.dflash2_taps * H), "hidden_norm.weight": (H,), "norm.weight": (H,),
-           "candidate_selector.hidden_projection.weight": (dS, H),
-           "candidate_selector.predecessor_codebook": (g.vocab, dS),
-           "candidate_selector.successor_codebook": (g.vocab, dS)}
-    for l in range(inventory.DFLASH2_LAYERS):
+def drafter_tensors(d):
+    """The DFlash2 drafter's tensors at the sizes `d`: name -> shape (all BF16)."""
+    H, I, q, kv = d.hidden, d.intermediate, d.heads * d.head_dim, d.kv_heads * d.head_dim
+    out = {"fc.weight": (H, d.taps * H), "hidden_norm.weight": (H,), "norm.weight": (H,),
+           "candidate_selector.hidden_projection.weight": (d.selector_rank, H),
+           "candidate_selector.predecessor_codebook": (d.vocab, d.selector_rank),
+           "candidate_selector.successor_codebook": (d.vocab, d.selector_rank)}
+    for l in range(d.layers):
         p = f"layers.{l}."
         out.update({p + "input_layernorm.weight": (H,), p + "post_attention_layernorm.weight": (H,),
-                    p + "self_attn.q_proj.weight": (dA * dD, H), p + "self_attn.k_proj.weight": (dKv * dD, H),
-                    p + "self_attn.v_proj.weight": (dKv * dD, H), p + "self_attn.o_proj.weight": (H, dA * dD),
-                    p + "self_attn.q_norm.weight": (dD,), p + "self_attn.k_norm.weight": (dD,),
-                    p + "attention_conv.base_kernel": (2, 2, H), p + "attention_conv.kernel_projection.weight": (dC, H),
+                    p + "self_attn.q_proj.weight": (q, H), p + "self_attn.k_proj.weight": (kv, H),
+                    p + "self_attn.v_proj.weight": (kv, H), p + "self_attn.o_proj.weight": (H, q),
+                    p + "self_attn.q_norm.weight": (d.head_dim,), p + "self_attn.k_norm.weight": (d.head_dim,),
+                    p + "attention_conv.base_kernel": (2, 2, H),
+                    p + "attention_conv.kernel_projection.weight": (d.conv_rows, H),
                     p + "mlp.gate_proj.weight": (I, H), p + "mlp.up_proj.weight": (I, H), p + "mlp.down_proj.weight": (H, I),
-                    p + "mlp_conv.base_kernel": (2, 2, H), p + "mlp_conv.kernel_projection.weight": (dC, H)})
+                    p + "mlp_conv.base_kernel": (2, 2, H), p + "mlp_conv.kernel_projection.weight": (d.conv_rows, H)})
     return out
 
 
@@ -191,17 +194,17 @@ def config_mismatches(actual, expected, scope=""):
     return out
 
 
-def signature_problems(actual, expected, what):
+def signature_problems(actual, expected, what, whose="the 27B's"):
     """The tensors `actual` (name -> (dtype, shape)) holds that `expected` (name -> shape) does not, or
     holds otherwise, and those it lacks."""
     out = [f"{what} has no {name}" for name in sorted(set(expected) - set(actual))]
-    out += [f"{what} has {name}, which the 27B's has not" for name in sorted(set(actual) - set(expected))]
+    out += [f"{what} has {name}, which {whose} has not" for name in sorted(set(actual) - set(expected))]
     for name in sorted(set(actual) & set(expected)):
         dtype, shape = actual[name]
         if tuple(shape) != tuple(expected[name]):
-            out.append(f"{what}'s {name} is {list(shape)}, the 27B's is {list(expected[name])}")
+            out.append(f"{what}'s {name} is {list(shape)}, {whose} is {list(expected[name])}")
         elif dtype != "BF16":
-            out.append(f"{what}'s {name} is {dtype}, the 27B's is BF16")
+            out.append(f"{what}'s {name} is {dtype}, {whose} is BF16")
     return out
 
 
@@ -426,7 +429,7 @@ def check_drafter(root, g):
     _, etags = records(root, [CONFIG, DRAFTER_FILE], {DRAFTER_FILE}, f"{what} ({repo})", revision)
     refuse_if(config_mismatches(read_json(os.path.join(root, CONFIG), "the drafter's config.json"), drafter_config(g)),
               f"the drafter's config.json is not the base's drafter's ({repo} at {revision})")
-    refuse_if(signature_problems(shards.header(os.path.join(root, DRAFTER_FILE)), drafter_tensors(g), what),
+    refuse_if(signature_problems(shards.header(os.path.join(root, DRAFTER_FILE)), drafter_tensors(g.drafter), what),
               f"the drafter's tensors are not the base's drafter's ({repo})")
     return etags
 

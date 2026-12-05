@@ -153,7 +153,7 @@ def drafter_config_json():
 def make_drafter(root, seed=467, config=None):
     os.makedirs(root)
     rng = torch.Generator().manual_seed(seed)
-    tensors = checkpoint.drafter_tensors(G)
+    tensors = checkpoint.drafter_tensors(G.drafter)
     save_file({n: _values(n, s, rng) for n, s in sorted(tensors.items())}, os.path.join(root, "model.safetensors"))
     write_json(os.path.join(root, "config.json"), config or drafter_config_json())
     download_records(root, ["config.json", "model.safetensors"], checkpoint.PINNED["fixture"]["drafter"][1])
