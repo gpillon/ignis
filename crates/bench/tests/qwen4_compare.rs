@@ -65,6 +65,8 @@ struct Fake {
     beside: Vec<String>,
     /// The first build's clock.
     clock: bool,
+    /// The n-gram rows each start's load reports, (hot_bytes, whole_table), by start number; the last repeats.
+    rows: Vec<(u64, bool)>,
     started: Vec<(usize, Vec<String>)>,
     stop: Arc<AtomicBool>,
 }
@@ -81,7 +83,15 @@ impl Servers for Fake {
             return Err("the server exited (exit code: 2) before it served".to_string());
         }
         let source = json!({ "event_name": "ignis.config.source", "attributes": { "source": self.config_source, "path": "config.yaml" } });
-        std::fs::write(dir.join("server.log"), source.to_string()).unwrap();
+        let n = self.started.len() - 1;
+        let log = match self.rows.get(n).or(self.rows.last()) {
+            Some((hot_bytes, whole_table)) => {
+                let rows = json!({ "event_name": "ignis.ngram.hot_rows", "attributes": { "hot_bytes": hot_bytes, "whole_table": whole_table } });
+                format!("{source}\n{rows}\n")
+            }
+            None => source.to_string(),
+        };
+        std::fs::write(dir.join("server.log"), log).unwrap();
         if self.clock {
             self.stop = Arc::new(AtomicBool::new(false));
             keep_time(dir.join("server.log.err"), Arc::clone(&self.stop));
@@ -153,6 +163,7 @@ fn run_drafting(opts: &Options, drafts: bool, change: impl FnOnce(&mut Fake)) ->
         config_source: "explicit",
         beside: Vec::new(),
         clock: true,
+        rows: vec![(11_500_000_000, true)],
         started: Vec::new(),
         stop: Arc::default(),
     };
@@ -232,6 +243,26 @@ fn a_compiler_beside_a_start_or_another_config_file_voids_the_run_and_the_tables
         assert!(ran.text.contains("| writing code, tok/s |"), "its tables are still there");
         assert_eq!(exit_code(&ran.record), 1);
     }
+}
+
+#[test]
+fn starts_that_held_different_n_gram_rows_void_the_run_and_the_tables_say_what_each_held() {
+    let same = run(&Options { kernels: false, ..options("rows-same") }, |_| {});
+    assert!(!same.text.contains("VOID"), "{}", same.text);
+    assert!(same.text.contains("n-gram rows in RAM, by start:") && same.text.contains("before: 2 starts, the whole table, 11.50 GB"), "{}", same.text);
+    assert_eq!(exit_code(&same.record), 0);
+
+    let ran = run(&Options { kernels: false, ..options("rows-differ") }, |f| f.rows = vec![(1_170_000_000, false), (11_500_000_000, true)]);
+    assert!(ran.text.contains("VOID") && ran.text.contains("did not hold the same n-gram rows"), "{}", ran.text);
+    assert!(ran.text.contains("before: 1.17 GB of the table, then the whole table, 11.50 GB"), "{}", ran.text);
+    assert_eq!(exit_code(&ran.record), 1);
+}
+
+#[test]
+fn a_load_that_does_not_report_its_n_gram_rows_voids_the_run() {
+    let ran = run(&Options { kernels: false, ..options("rows-none") }, |f| f.rows = Vec::new());
+    assert!(ran.text.contains("does not say how many n-gram rows"), "{}", ran.text);
+    assert_eq!(exit_code(&ran.record), 1);
 }
 
 #[test]
