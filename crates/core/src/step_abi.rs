@@ -1,11 +1,14 @@
 //! `struct ignis_decode_options` and `struct ignis_prefill_options`
 //! (`kernel/include/ignis_step.h`) as plain `repr(C)` mirrors, and (GitHub
-//! #711) `struct ignis_program_stats` with its round shapes': no kernel is
+//! #711) `struct ignis_program_stats` with its round shapes', and (GitHub
+//! #820) `struct ignis_ngram_rows_source` with its fill's trampoline: no kernel is
 //! needed to lay them out, so their layout pins run in the CPU suite (GitHub
 //! #340, #520) while [`crate::step`], which fills and reads them, is
 //! `cuda`-only.
 
 #![cfg_attr(not(feature = "cuda"), allow(dead_code))]
+
+use std::ffi::c_void;
 
 /// 1:1 with `struct ignis_decode_options` (ADR 0016; P5-04, GitHub
 /// #153). `size` must be `sizeof(struct ignis_decode_options)`; a null
@@ -75,6 +78,64 @@ pub struct IgnisDecodeOptions {
     /// round; null for the shape any round's choice gives -- see
     /// `step::decode_program_verify_mixed`.
     pub forced_lane_shapes: *const u8,
+}
+
+/// 1:1 with `struct ignis_ngram_rows_source` (GitHub #820): a Flash-Next
+/// round's n-gram rows, which the leaf asks for through `fill` -- after the
+/// graph's launch when the round's graphs hold the n-gram gate, before its
+/// staging otherwise -- in place of `IgnisDecodeOptions::ngram_rows`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct IgnisNgramRowsSource {
+    pub size: u32,
+    pub reserved: u32,
+    pub fill: Option<unsafe extern "C" fn(context: *mut c_void, rows: *mut u8, bytes: u64) -> i32>,
+    pub context: *mut c_void,
+}
+
+/// The Rust side of an [`IgnisNgramRowsSource`]: the caller's fill, and the
+/// error it returned, which the leaf cannot carry back. A panic in the fill
+/// is caught at the boundary and kept as its error.
+pub struct RowsFill<'a> {
+    fill: &'a mut dyn FnMut(&mut [u8]) -> Result<(), String>,
+    pub error: Option<String>,
+}
+
+impl<'a> RowsFill<'a> {
+    pub fn new(fill: &'a mut dyn FnMut(&mut [u8]) -> Result<(), String>) -> Self {
+        Self { fill, error: None }
+    }
+
+    /// The source the leaf calls, pointing at `self`, which must stay put
+    /// and outlive the call it is handed to.
+    pub fn source(&mut self) -> IgnisNgramRowsSource {
+        IgnisNgramRowsSource {
+            size: std::mem::size_of::<IgnisNgramRowsSource>() as u32,
+            reserved: 0,
+            fill: Some(fill_rows),
+            context: (self as *mut Self).cast(),
+        }
+    }
+}
+
+/// `fill`'s trampoline: 0 when the caller's fill wrote the rows, -1 when it
+/// returned an error or panicked (kept in its [`RowsFill`]).
+unsafe extern "C" fn fill_rows(context: *mut c_void, rows: *mut u8, bytes: u64) -> i32 {
+    // SAFETY: `context` is the `RowsFill` that made the source, alive for
+    // the call (`RowsFill::source`); `rows` is the leaf's `bytes`-long block.
+    let state = unsafe { &mut *context.cast::<RowsFill<'_>>() };
+    let out = unsafe { std::slice::from_raw_parts_mut(rows, bytes as usize) };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (state.fill)(out))) {
+        Ok(Ok(())) => 0,
+        Ok(Err(error)) => {
+            state.error = Some(error);
+            -1
+        }
+        Err(_) => {
+            state.error = Some("the n-gram rows' fill panicked".to_string());
+            -1
+        }
+    }
 }
 
 /// 1:1 with `struct ignis_prefill_options` (ADR 0016, P2-02, GitHub
@@ -340,5 +401,56 @@ mod tests {
         assert_eq!(std::mem::offset_of!(IgnisPrefillOptions, keeps_draw), 220);
         assert_eq!(std::mem::offset_of!(IgnisPrefillOptions, keeps_scores), 224);
         assert_eq!(std::mem::offset_of!(IgnisPrefillOptions, out_span_hidden), 232);
+    }
+
+    /// GitHub #820: `ignis_ngram_rows_source`, two u32, the fill and its
+    /// context; the leaf pins the same numbers.
+    #[test]
+    fn the_rows_source_mirror_is_the_leaf_structs_layout() {
+        assert_eq!(std::mem::size_of::<IgnisNgramRowsSource>(), 24);
+        assert_eq!(std::mem::offset_of!(IgnisNgramRowsSource, fill), 8);
+        assert_eq!(std::mem::offset_of!(IgnisNgramRowsSource, context), 16);
+    }
+
+    /// What the leaf does with a source: calls its fill once with its block.
+    fn call(source: &IgnisNgramRowsSource, rows: &mut [u8]) -> i32 {
+        let fill = source.fill.expect("a fill");
+        unsafe { fill(source.context, rows.as_mut_ptr(), rows.len() as u64) }
+    }
+
+    /// The leaf's call reaches the caller's fill with its block, and comes
+    /// back 0 with the rows written.
+    #[test]
+    fn a_source_hands_the_leafs_block_to_the_fill() {
+        let mut fill = |out: &mut [u8]| -> Result<(), String> {
+            for (i, byte) in out.iter_mut().enumerate() {
+                *byte = i as u8;
+            }
+            Ok(())
+        };
+        let mut state = RowsFill::new(&mut fill);
+        let source = state.source();
+        assert_eq!((source.size, source.reserved), (24, 0));
+        let mut rows = vec![0u8; 40];
+        assert_eq!(call(&source, &mut rows), 0);
+        assert_eq!(rows, (0..40).collect::<Vec<u8>>());
+        assert_eq!(state.error, None);
+    }
+
+    /// A fill's error, and a panic, come back as -1 with the error kept for
+    /// the caller; the panic never crosses into the leaf.
+    #[test]
+    fn a_failed_or_panicking_fill_answers_minus_one_and_keeps_why() {
+        let mut failing = |_: &mut [u8]| -> Result<(), String> { Err("n-gram read 3: gone".to_string()) };
+        let mut state = RowsFill::new(&mut failing);
+        let source = state.source();
+        assert_eq!(call(&source, &mut [0u8; 8]), -1);
+        assert_eq!(state.error.as_deref(), Some("n-gram read 3: gone"));
+
+        let mut panicking = |_: &mut [u8]| -> Result<(), String> { panic!("a reader thread stopped") };
+        let mut state = RowsFill::new(&mut panicking);
+        let source = state.source();
+        assert_eq!(call(&source, &mut [0u8; 8]), -1);
+        assert_eq!(state.error.as_deref(), Some("the n-gram rows' fill panicked"));
     }
 }

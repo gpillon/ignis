@@ -36,10 +36,14 @@ class GpuClock {
     if (on_) ended_ = began_ && cudaEventRecord(end_, stream) == cudaSuccess;
   }
 
-  // Counts the piece, once the caller has synchronized the stream.
+  // Counts the piece. A caller that took the piece's results through mapped memory (GitHub #820)
+  // did not synchronize the stream: its end stamp is waited for here, and only while the clock runs.
   void add() {
     float ms = 0.0F;
-    if (on_ && ended_ && cudaEventElapsedTime(&ms, begin_, end_) == cudaSuccess) worked_ms_ += ms;
+    if (on_ && ended_ && cudaEventSynchronize(end_) == cudaSuccess &&
+        cudaEventElapsedTime(&ms, begin_, end_) == cudaSuccess) {
+      worked_ms_ += ms;
+    }
     began_ = ended_ = false;
   }
 

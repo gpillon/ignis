@@ -3342,6 +3342,36 @@ int32_t run_granted_round(ignis_model *model, ignis_seq_pool *pool, ignis_seq *c
 
 } // namespace
 
+namespace {
+
+// What a Flash-Next round's options name that only the 27B's verify round has, refused before the
+// dispatch -- read only from options of this leaf's size, a shorter one is the program's own to
+// refuse. Empty when none.
+std::string flash_next_options_refusal(const struct ignis_decode_options *options) {
+  if (options == nullptr || options->size != sizeof(struct ignis_decode_options)) return {};
+  // GitHub #267: teacher forcing is the 27B verify round's; Flash-Next's
+  // program has none, and a forced round run there would commit what its
+  // target samples.
+  if (options->forced_tokens != nullptr) {
+    return "forced_tokens is the 27B verify round's; a Flash-Next load has none";
+  }
+  // GitHub #692: and so are the forced drafts and the forced shape (GitHub
+  // #713: and each lane's).
+  if (options->forced_drafts != nullptr || options->forced_shape_window != 0 ||
+      options->forced_lane_shapes != nullptr) {
+    return "forced_drafts, forced_shape_window and forced_lane_shapes are the 27B "
+           "verify round's; a Flash-Next load has none";
+  }
+  // GitHub #590: so is a host cut -- Flash-Next keeps no scores a repair
+  // reads (#581), so a cut there would leave a miss nobody can repair.
+  if (options->host_cut != nullptr || options->host_cut_lanes != nullptr) {
+    return "a host cut is the 27B verify round's; a Flash-Next load has none (GitHub #581)";
+  }
+  return {};
+}
+
+} // namespace
+
 extern "C" int32_t ignis_program_decode(struct ignis_model *model,
                                           struct ignis_seq_pool *pool,
                                           struct ignis_seq *const *sequences,
@@ -3351,30 +3381,8 @@ extern "C" int32_t ignis_program_decode(struct ignis_model *model,
                                           const struct ignis_decode_options *options) {
   // GitHub #302: a Flash-Next load runs its own program.
   if (model != nullptr && model->flash_next) {
-    // GitHub #267: teacher forcing is the 27B verify round's; Flash-Next's
-    // program has none, and a forced round run there would commit what its
-    // target samples. Refused before the dispatch -- read only from options
-    // of this leaf's size, a shorter one is the program's own to refuse.
-    if (options != nullptr && options->size == sizeof(struct ignis_decode_options) &&
-        options->forced_tokens != nullptr) {
-      set_error("ignis_program_decode: forced_tokens is the 27B verify round's; a Flash-Next load has none");
-      return -1;
-    }
-    // GitHub #692: and so are the forced drafts and the forced shape (GitHub
-    // #713: and each lane's).
-    if (options != nullptr && options->size == sizeof(struct ignis_decode_options) &&
-        (options->forced_drafts != nullptr || options->forced_shape_window != 0 ||
-         options->forced_lane_shapes != nullptr)) {
-      set_error("ignis_program_decode: forced_drafts, forced_shape_window and forced_lane_shapes are the 27B "
-                "verify round's; a Flash-Next load has none");
-      return -1;
-    }
-    // GitHub #590: so is a host cut -- Flash-Next keeps no scores a repair
-    // reads (#581), so a cut there would leave a miss nobody can repair.
-    if (options != nullptr && options->size == sizeof(struct ignis_decode_options) &&
-        (options->host_cut != nullptr || options->host_cut_lanes != nullptr)) {
-      set_error("ignis_program_decode: a host cut is the 27B verify round's; a Flash-Next load has none "
-                "(GitHub #581)");
+    if (const std::string why = flash_next_options_refusal(options); !why.empty()) {
+      set_error("ignis_program_decode: " + why);
       return -1;
     }
     return ignis::flash_next::program_decode(model, pool, sequences, batch_size, sampling, out_token_ids,
@@ -3900,6 +3908,30 @@ extern "C" int32_t ignis_program_decode(struct ignis_model *model,
       std::chrono::duration_cast<std::chrono::microseconds>(
           std::chrono::steady_clock::now() - began).count());
   return 0;
+}
+
+// GitHub #820: a Flash-Next round whose n-gram rows the host gives when the round asks for them.
+extern "C" int32_t ignis_program_decode_deferred(struct ignis_model *model, struct ignis_seq_pool *pool,
+                                                 struct ignis_seq *const *sequences, uint64_t batch_size,
+                                                 const struct ignis_sampling_params *sampling,
+                                                 int32_t *out_token_ids,
+                                                 const struct ignis_decode_options *options,
+                                                 const struct ignis_ngram_rows_source *rows) {
+  const auto refuse = [](const std::string &why) {
+    set_error("ignis_program_decode_deferred: " + why);
+    return -1;
+  };
+  if (model == nullptr || !model->flash_next) return refuse("the 27B has no n-gram rows to defer");
+  if (rows == nullptr || rows->size != sizeof(struct ignis_ngram_rows_source) || rows->fill == nullptr) {
+    return refuse("the n-gram rows' source needs its size and a fill");
+  }
+  if (options == nullptr || options->size != sizeof(struct ignis_decode_options)) {
+    return refuse("a Flash-Next round needs its options");
+  }
+  if (options->ngram_rows != nullptr) return refuse("the rows come from their source, not ngram_rows");
+  if (const std::string why = flash_next_options_refusal(options); !why.empty()) return refuse(why);
+  return ignis::flash_next::program_decode(model, pool, sequences, batch_size, sampling, out_token_ids, options,
+                                           rows);
 }
 
 // GitHub #586 (spec #287): a **repair** of a sequence's pending token -- the

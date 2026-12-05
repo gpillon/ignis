@@ -970,6 +970,17 @@ three lanes. It is off by default there; leave it off when several agents
 decode together, or use `--spec-draft-rows 3`
 ([Flash-Next speculation](configuration/flash-next-mtp.md)).
 
+### A Flash-Next answer pauses, then goes on
+
+The disk under the artifact stopped answering while a decode round waited for
+its n-gram rows: from 0.11.3 the round has already started on the card and
+waits there for the rows as long as the disk takes, then goes on, so the
+request pauses and does not fail. Something else saturating the disk, or a
+failing drive, causes it. Holding more rows in RAM (`--ngram-hot-bytes`) reads
+the disk less. A read that fails outright ends the requests decoding in that
+round with an error: the `ignis.runtime.leaf_error` line names the n-gram rows
+and the read ([n-gram cache](configuration/ngram-cache.md#the-rows-of-a-decode-round)).
+
 ### Flash-Next prefill is slow with the n-gram table on disk
 
 N-gram rows not held in RAM are read from NVMe when a step needs them. Raise
