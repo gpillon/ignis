@@ -102,6 +102,12 @@ pub enum LoadError {
     /// artifact or is not its own (`ignis.vision.companion_refused`, GitHub
     /// #557, ADR 0087): the refusal names the file.
     VisionCompanion(ignis_core::flash_next_vision::CompanionRefused),
+    /// The load drafts with DFlash2, and the model's drafter -- the `dflash2`
+    /// part of its `.ignis` file, or its container beside the artifact -- is
+    /// missing, incomplete or another model's
+    /// (`ignis.model.dflash2_drafter_refused`, GitHub #816): the refusal
+    /// names the file or the part.
+    Dflash2Drafter(String),
     /// `generation_config.json` carries no `eos_token_id`
     /// (`ignis.model.eos_missing`): a backend that can never stop on EOS
     /// would run every request to its cap.
@@ -170,6 +176,7 @@ impl std::fmt::Display for LoadError {
             | Self::ThinkingInvalid(message)
             | Self::VisionProcessorInvalid(message)
             | Self::RouteUnsupported(message)
+            | Self::Dflash2Drafter(message)
             | Self::LoadFailed(message) => write!(f, "{message}"),
             Self::VisionCompanion(refusal) => write!(f, "{refusal}"),
             Self::HostPlan(refusal) => write!(f, "{refusal}"),
@@ -219,6 +226,9 @@ impl LoadError {
             }
             Self::VisionCompanion(error) => {
                 tracing::error!(name: "ignis.vision.companion_refused", %artifact, %error, "{outcome}")
+            }
+            Self::Dflash2Drafter(error) => {
+                tracing::error!(name: "ignis.model.dflash2_drafter_refused", %artifact, %error, "{outcome}")
             }
             Self::EosMissing => tracing::error!(
                 name: "ignis.model.eos_missing",
@@ -340,8 +350,9 @@ pub fn prepare_model(config: &crate::config::Config, artifact: &std::path::Path)
         }
     }
     // GitHub #557 (ADR 0087): before the checksum is read and before anything
-    // loads.
+    // loads. GitHub #816: and so is a DFlash2 load's drafter.
     check_vision_companion(config, named, artifact)?;
+    check_dflash2_drafter(config, named, artifact)?;
     // The image model's container holds no text frontend (spec
     // image-model/01): it is verified, and its runner reads the rest.
     if named.map(ModelFamily::kind) == Some(ModelKind::Image) {
@@ -445,6 +456,32 @@ pub(crate) fn check_vision_companion(
     let main = ignis_artifact::Reader::open(artifact).map_err(|e| LoadError::ArtifactInvalid(e.to_string()))?;
     let geometry = ignis_artifact::flash_next::FlashNextGeometry::of(&main).map_err(|e| LoadError::ArtifactInvalid(e.to_string()))?;
     ignis_core::flash_next_vision::Companion::open(artifact, &main, geometry.hidden).map(drop).map_err(LoadError::VisionCompanion)
+}
+
+/// GitHub #816 (#815's): a load that drafts with DFlash2 on a model of the
+/// program Flash-Next and Qwen4-35B-A3B share opens the model's drafter --
+/// the `dflash2` part of its `.ignis` file, or its container beside the
+/// artifact -- held to the artifact before the checksum is read and before
+/// any weight loads, and is refused by name when it is missing, incomplete or
+/// another model's ([`ignis_artifact::flash_next::dflash2::open`]). A load
+/// that drafts otherwise, or not at all, never opens it.
+pub(crate) fn check_dflash2_drafter(
+    config: &crate::config::Config,
+    family: Option<ModelFamily>,
+    artifact: &std::path::Path,
+) -> Result<(), LoadError> {
+    let Some(family) = family.filter(|family| family.runs_flash_next()) else { return Ok(()) };
+    let drafts = fitted(config, family).is_ok_and(|c| {
+        !c.speculation_off && c.speculation.is_some_and(|s| s.backend() == ignis_core::SpeculativeBackend::Dflash2)
+    });
+    if !drafts {
+        return Ok(());
+    }
+    let main = ignis_artifact::Reader::open(artifact).map_err(|e| LoadError::ArtifactInvalid(e.to_string()))?;
+    let geometry = ignis_artifact::flash_next::FlashNextGeometry::of(&main).map_err(|e| LoadError::ArtifactInvalid(e.to_string()))?;
+    ignis_artifact::flash_next::dflash2::open(artifact, &main, &geometry)
+        .map(drop)
+        .map_err(|e| LoadError::Dflash2Drafter(e.to_string()))
 }
 
 /// The options fitted to `family` (spec config-v2/01): at start, its scoped
@@ -1350,6 +1387,77 @@ pub(crate) mod tests {
         let hidden = ignis_artifact::flash_next::FlashNextGeometry::of(&main).expect("its geometry").hidden;
         ignis_artifact::flash_next::fixture::vision_companion_beside(&artifact.0, hidden).expect("a tower of its widths beside it");
         assert!(companion(&["--qwen435ba3b-vision-enabled"]).is_none(), "its own companion opens");
+    }
+
+    /// GitHub #816 (#815's): a Qwen4-35B-A3B start that drafts with DFlash2
+    /// opens its drafter before the checksum is read and before anything
+    /// loads, from the `dflash2` part of a `.ignis` file or its container
+    /// beside the artifact, and refuses by name one that is missing, a file
+    /// without the part, and another model's container in its place. A start
+    /// that drafts with the MTP head, or not at all, opens none. The drafter is
+    /// the reduced one its converter wrote (#813), packed beside the reduced model.
+    #[test]
+    fn a_qwen4_35b_a3b_start_with_dflash2_reads_its_drafter_and_refuses_a_missing_or_foreign_one_by_name() {
+        use ignis_artifact::flash_next::{dflash2, QWEN4_35B_A3B_MODEL_ID};
+        use ignis_artifact::ignis::pack::{repack, Layout, Repack};
+        use ignis_artifact::packer::{pack, PackOptions};
+        let config = |flags: &[&str]| {
+            let args: Vec<String> = ["--profile", "none"].iter().chain(flags).map(|flag| flag.to_string()).collect();
+            let crate::config::ConfigOutcome::Config(config) = crate::config::resolve(&args, |_| None).expect("the options resolve") else {
+                panic!("a config")
+            };
+            config
+        };
+        const DFLASH2: [&str; 4] = ["--qwen435ba3b-spec-backend", "dflash2", "--qwen435ba3b-spec-draft-tokens", "3"];
+        const MTP: [&str; 2] = ["--qwen435ba3b-spec-backend", "mtp"];
+        let refused = |flags: &[&str], artifact: &std::path::Path| match prepare_model(&config(flags), artifact) {
+            Err(LoadError::Dflash2Drafter(why)) => Some(why),
+            Ok(_) => None,
+            Err(other) => panic!("refused for another reason: {other}"),
+        };
+        let artifact = qwen4_artifact("dflash2-drafter");
+        let dir = artifact.0.parent().expect("its directory").to_path_buf();
+        let own = dflash2::Companion::of(QWEN4_35B_A3B_MODEL_ID).expect("Qwen4-35B-A3B has a drafter");
+        let drafter = dir.join(own.file_name);
+
+        assert!(refused(&[], &artifact.0).is_none() && refused(&MTP, &artifact.0).is_none(), "no drafter asked for");
+        let missing = refused(&DFLASH2, &artifact.0).expect("no drafter beside it");
+        assert!(missing.contains(own.file_name) && missing.contains("not beside"), "{missing}");
+
+        let work = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../artifact/tests/fixtures/qwen4_35b_a3b_work_dflash2");
+        let tree = dir.join("work-dflash2");
+        copy_tree(&work, &tree);
+        let options = PackOptions::dflash2(own.clone(), tree, drafter.clone(), artifact.0.clone());
+        let options = PackOptions { keep_work: true, accept_status: vec!["fixture".into()], ..options };
+        pack(&options, &mut |_| {}).expect("the reduced drafter packs beside its model");
+        assert_eq!(refused(&DFLASH2, &artifact.0), None, "its own drafter beside it opens");
+
+        let repacked = |name: &str, parts: Vec<(String, std::path::PathBuf)>| {
+            let options = Repack { main: artifact.0.clone(), companions: parts, smallest_card_gb: 32, version: 1, date: "2026-12-05".into() };
+            repack(&options, &dir.join(name), Layout::Parts, &mut |_| {}).expect("it repacks")
+        };
+        let with_part = repacked("with.ignis", vec![(dflash2::PART.into(), drafter.clone())]);
+        let bare = repacked("bare.ignis", Vec::new());
+        assert_eq!(refused(&DFLASH2, &with_part), None, "the drafter is read from its part");
+        let no_part = refused(&DFLASH2, &bare).expect("a file without the part");
+        assert!(no_part.contains("no dflash2 part"), "{no_part}");
+
+        // Another model's container under the drafter's name, with its pin.
+        std::fs::copy(&artifact.0, &drafter).expect("the main container in the drafter's place");
+        let foreign = refused(&DFLASH2, &artifact.0).expect("another model's container");
+        assert!(foreign.contains("qwen4-35b-a3b-dflash2") && foreign.contains("artifact model_id qwen4-35b-a3b "), "{foreign}");
+    }
+
+    fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).expect("a directory");
+        for entry in std::fs::read_dir(from).expect("a fixture tree") {
+            let entry = entry.expect("an entry");
+            if entry.file_type().expect("a type").is_dir() {
+                copy_tree(&entry.path(), &to.join(entry.file_name()));
+            } else {
+                std::fs::copy(entry.path(), to.join(entry.file_name())).expect("a copy");
+            }
+        }
     }
 
     /// GitHub #576: the load's log names the draft rule and the drafter's

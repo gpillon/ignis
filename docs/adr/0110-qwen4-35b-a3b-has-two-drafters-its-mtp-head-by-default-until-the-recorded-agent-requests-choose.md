@@ -16,7 +16,8 @@ drafter a load, chosen at start with the settings the 27B's two drafters take (A
 - **The drafter's dimensions are its file's.** Its sizes come from the `config.json` its container carries; the
   plan sizes its weights, its round buffers and its window (about 10 MiB a lane and device retained slot) from them,
   and a load without it opens neither its file nor any memory for it (ADR 0109: a part of the model's file of its
-  own). A drafter missing, incomplete or another model's is refused by name before a weight is read.
+  own). A drafter missing, incomplete or another model's is refused by name before the checksum is read and before a
+  weight is read, at a start and on a switch.
 - **Its window is named for it.** DFlash2 has no default window here: a window a profile gives the head beside its
   own choice is the head's, so a DFlash2 named without one of its own is refused at start, naming the flag. A switch
   drops one with no window of its own or with one past the 7 Flash-Next's program verifies, the 27B's (make's start

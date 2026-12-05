@@ -503,7 +503,8 @@ file of its own beside the artifact, `qwen4_35b_a3b_dflash2_nvfp4-v2.ninfer`, or
 the `dflash2` part of a `.ignis` file that holds it. Nothing downloads it yet. A
 load that does not draft with it never opens the file and spends no memory on
 it; one that does refuses, by name, a drafter that is missing, incomplete or
-another model's.
+another model's, before the model's checksum is read and anything loads
+(`ignis.model.dflash2_drafter_refused`), at a start and on a switch alike.
 
 | | MTP head | DFlash2 |
 |---|---|---|
