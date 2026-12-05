@@ -18,8 +18,13 @@
 //   128 x 128   2 x 4 warps of 64 x 32, three 32-wide K stages, 48 KB: two CTAs an SM;
 //   64 x 64     2 x 2 warps of 32 x 32, four stages, 32 KB;
 //   32 x 64     2 x 2 warps of 16 x 32, four stages, 22.5 KB.
-// A call takes the largest tile whose grid gives every SM a full set of resident CTAs, else the
-// smallest (fp8_tiled_pick). The K loop stays rolled: one instantiation a tile and output form.
+// A call takes the largest tile no taller than twice its tokens whose grid gives the SMs at least 0.6
+// CTA each, else the smallest (fp8_tiled_pick): the rule that picked the fastest tile of each, within
+// noise, among the dense FP8 calls of a Qwen4-35B-A3B chunk of 16, 48, 512, 2,048 and 8,192 tokens and
+// a Flash-Next chunk of 2,048 (GitHub #822's sweep). The 128 x 128 tile does the most work an SM
+// issue: below 0.6 CTA an SM its idle SMs cost more than a smaller tile's slower inner loop, and a
+// tile much taller than the call multiplies padding. The K loop stays rolled: one instantiation a tile
+// and output form.
 // Deterministic: no atomics, a fixed order per output.
 
 #include "fp8_linear_internal.cuh"
@@ -164,9 +169,14 @@ __global__ void __launch_bounds__(T::THREADS, T::MIN_CTAS)
 constexpr int kMaxDevices = 64;
 // Per device: 0 not prepared, 1 the image is here, 2 it is not.
 std::atomic<int> g_state[kMaxDevices];
-// Per device and tile: the resident CTAs an SM times the SMs.
-std::atomic<int> g_capacity[kMaxDevices][kTileCount];
+// Per device: its SMs.
+std::atomic<int> g_sms[kMaxDevices];
 std::atomic<uint64_t> g_launches{0};
+
+// fp8_tiled_pick's rule: a tile no taller than kTallest times the call's tokens, whose grid gives at
+// least kFillTenths / 10 CTA an SM.
+constexpr uint32_t kTallest = 2;
+constexpr uint64_t kFillTenths = 6;
 
 template <class T> cudaError_t set_attributes() {
   cudaError_t err = cudaSuccess;
@@ -179,14 +189,6 @@ template <class T> cudaError_t set_attributes() {
       err = cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
     }
   }
-  return err;
-}
-
-template <class T> cudaError_t capacity(int sms, int &out) {
-  int per_sm = 0;
-  const cudaError_t err =
-      cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, fp8_mma_tiled_kernel<T, kYBf16>, T::THREADS, T::SMEM);
-  out = per_sm * sms;
   return err;
 }
 
@@ -224,15 +226,11 @@ int32_t fp8_tiled_prepare(int device, bool &here) {
   }
   int sms = 0;
   cudaError_t err = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
-  int cap[kTileCount] = {};
   if (err == cudaSuccess) err = set_attributes<Tile128>();
   if (err == cudaSuccess) err = set_attributes<Tile64>();
   if (err == cudaSuccess) err = set_attributes<Tile32>();
-  if (err == cudaSuccess) err = capacity<Tile128>(sms, cap[kTile128x128]);
-  if (err == cudaSuccess) err = capacity<Tile64>(sms, cap[kTile64x64]);
-  if (err == cudaSuccess) err = capacity<Tile32>(sms, cap[kTile32x64]);
   if (err != cudaSuccess) return fail(std::string("fp8_tiled_prepare: ") + cudaGetErrorString(err));
-  for (int t = 0; t < kTileCount; ++t) g_capacity[device][t].store(cap[t]);
+  g_sms[device].store(sms);
   g_state[device].store(1);
   here = true;
   return 0;
@@ -241,12 +239,12 @@ int32_t fp8_tiled_prepare(int device, bool &here) {
 bool fp8_tiled_here(int device) { return device >= 0 && device < kMaxDevices && g_state[device].load() == 1; }
 
 Fp8Tile fp8_tiled_pick(int device, uint32_t rows, uint32_t tokens) {
-  const uint64_t tiles[kTileCount] = {
-      static_cast<uint64_t>((rows + Tile128::BN - 1) / Tile128::BN) * ((tokens + Tile128::BM - 1) / Tile128::BM),
-      static_cast<uint64_t>((rows + Tile64::BN - 1) / Tile64::BN) * ((tokens + Tile64::BM - 1) / Tile64::BM),
-      static_cast<uint64_t>((rows + Tile32::BN - 1) / Tile32::BN) * ((tokens + Tile32::BM - 1) / Tile32::BM)};
+  const uint32_t bm[kTileCount] = {Tile128::BM, Tile64::BM, Tile32::BM};
+  const uint32_t bn[kTileCount] = {Tile128::BN, Tile64::BN, Tile32::BN};
+  const uint64_t sms = static_cast<uint64_t>(g_sms[device].load());
   for (int t = 0; t < kTileCount - 1; ++t) {
-    if (tiles[t] >= static_cast<uint64_t>(g_capacity[device][t].load())) return static_cast<Fp8Tile>(t);
+    const uint64_t tiles = static_cast<uint64_t>((rows + bn[t] - 1) / bn[t]) * ((tokens + bm[t] - 1) / bm[t]);
+    if (bm[t] <= kTallest * tokens && tiles * 10 >= sms * kFillTenths) return static_cast<Fp8Tile>(t);
   }
   return kTile32x64;
 }

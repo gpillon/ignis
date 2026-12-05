@@ -65,8 +65,8 @@ int32_t fp8_tiled_prepare(int device, bool &here);
 // Whether the device's prepare found the image.
 bool fp8_tiled_here(int device);
 
-// The tile a call of `rows` x `tokens` takes on `device`: the largest whose grid gives every SM a
-// full set of resident CTAs, else the smallest.
+// The tile a call of `rows` x `tokens` takes on `device`: the largest no taller than twice the call's
+// tokens whose grid gives the SMs at least 0.6 CTA each, else the smallest.
 Fp8Tile fp8_tiled_pick(int device, uint32_t rows, uint32_t tokens);
 
 // Enqueues y = the linear of x on `tile` (counted in fp8_tiled_launches), the weight's codes and
