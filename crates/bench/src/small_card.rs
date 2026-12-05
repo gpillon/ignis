@@ -352,6 +352,27 @@ impl Metrics {
         })
     }
 
+    /// The verify rounds the server has run; `None` before the first.
+    pub fn speculative_rounds(&self) -> Option<f64> {
+        self.value("ignis_speculative_rounds_total")
+    }
+
+    /// A family labelled by draft position (`position="1"`, ...), in
+    /// position order; a position the family lacks reads 0.
+    pub fn by_position(&self, name: &str) -> Vec<f64> {
+        let at: Vec<(usize, f64)> = self
+            .samples
+            .iter()
+            .filter(|s| s.name == name)
+            .filter_map(|s| Some((s.labels.get("position")?.parse::<usize>().ok().filter(|&j| j >= 1)?, s.value)))
+            .collect();
+        let mut out = vec![0.0; at.iter().map(|&(j, _)| j).max().unwrap_or(0)];
+        for (j, value) in at {
+            out[j - 1] = value;
+        }
+        out
+    }
+
     /// The speculative counters; `None` while the server has run no verify
     /// round (it exports none until one has ended) or has no speculation.
     pub fn speculative(&self) -> Option<Speculative> {

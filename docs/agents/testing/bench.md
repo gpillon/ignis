@@ -680,7 +680,12 @@ records a baseline.
 - **The first table**, one for each way of drafting: each measure's mean over a
   build's starts, how far apart its starts were, and the candidate against the
   baseline. A difference inside the larger of the starts' ranges and the 95%
-  interval is the same; past it, faster or slower.
+  interval is the same; past it, faster or slower. Under it, for a drafter, its
+  drafts by position (GitHub #829), from the server's per-position counters before
+  and after each kind of text written alone, each count of requests at once at
+  temperature 0 and the agent requests at temperature 0, a build's starts summed:
+  the rounds, the tokens a round commits, and of the rounds that verified a draft
+  at each position, the share that committed it.
 - **The second table**, where the time goes: writing a token, the first token of a
   long prompt, and of a short one, each request alone, on the MTP head's starts.
   The items add up to the time the client measured, and what they leave is a line

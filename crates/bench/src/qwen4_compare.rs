@@ -145,11 +145,50 @@ pub struct Start {
     /// The row budget it was started with, when its arm names one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows: Option<u32>,
+    /// GitHub #829: what each phase's verify rounds drafted, position by
+    /// position.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drafted: Vec<Drafted>,
 }
 
 impl Start {
     pub fn arm(&self) -> Arm {
         Arm { drafting: self.drafting, rows: self.rows }
+    }
+}
+
+/// GitHub #829: the drafts a phase's verify rounds verified and committed at
+/// each position, from the server's counters before and after it
+/// (`ignis_speculative_position_*_total`): how many of a round's drafts pass,
+/// by position, on what was written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Drafted {
+    /// The phase: a kind of text written alone, requests at once, the agent
+    /// requests.
+    pub what: String,
+    pub rounds: u64,
+    /// Rounds that verified a draft at position `j + 1`, and those that
+    /// committed it.
+    pub verified_at: Vec<u64>,
+    pub committed_at: Vec<u64>,
+}
+
+impl Drafted {
+    /// The change across a phase; `None` when the read after it has no
+    /// counters (no verify round has run). A counter the read before lacks
+    /// counts from zero.
+    pub fn between(what: &str, before: &Metrics, after: &Metrics) -> Option<Self> {
+        let rounds = after.speculative_rounds()?;
+        let change = |name: &str| -> Vec<u64> {
+            let (b, a) = (before.by_position(name), after.by_position(name));
+            a.iter().enumerate().map(|(j, &n)| (n - b.get(j).copied().unwrap_or(0.0)).max(0.0) as u64).collect()
+        };
+        Some(Self {
+            what: what.to_string(),
+            rounds: (rounds - before.speculative_rounds().unwrap_or(0.0)).max(0.0) as u64,
+            verified_at: change("ignis_speculative_position_drafted_total"),
+            committed_at: change("ignis_speculative_position_accepted_total"),
+        })
     }
 }
 
@@ -430,6 +469,7 @@ fn measure(opts: &Options, servers: &mut dyn Servers, build: usize, arm: Arm, di
         errors: Vec::new(),
         void: Vec::new(),
         ngram_rows: None,
+        drafted: Vec::new(),
     };
     // A start that never ran writes no log: an earlier run's is not its.
     let _ = std::fs::remove_dir_all(dir);
@@ -570,6 +610,19 @@ impl Client {
         }
     }
 
+    /// The server's metrics now; empty when the read fails.
+    fn counters(&self) -> Metrics {
+        self.metrics.get_text("/metrics").map(|text| Metrics::parse(&text)).unwrap_or_default()
+    }
+
+    /// GitHub #829: what `phase` drafted since `before`, kept on the start.
+    fn count_drafts(&self, start: &mut Start, what: &str, before: &Metrics) {
+        if start.drafting == Drafting::Off {
+            return;
+        }
+        start.drafted.extend(Drafted::between(what, before, &self.counters()));
+    }
+
     /// What the server wrote on its standard error since the last call.
     fn written_since(&mut self) -> String {
         let (text, read) = crate::round_arms::read_from(&self.clock, self.read);
@@ -614,6 +667,7 @@ impl Client {
     fn write_alone(&mut self, opts: &Options, start: &mut Start) {
         for kind in WRITTEN {
             let mut outcomes = Vec::new();
+            let before = self.counters();
             for variant in 0..opts.samples {
                 match self.alone(&chat(format!("{kind}-{variant}"), written(kind, variant), opts.reply_tokens), None) {
                     Ok((outcome, timed, log)) => {
@@ -623,6 +677,7 @@ impl Client {
                     Err(e) => start.errors.push(format!("writing {kind}: {}", status_of(&e))),
                 }
             }
+            self.count_drafts(start, kind, &before);
             push(start, format!("writing {kind}"), Unit::TokensPerSecond, speed(&outcomes));
         }
     }
@@ -637,6 +692,7 @@ impl Client {
             let rounds = WRITTEN.len() / gcd(n, WRITTEN.len());
             for (temperature, sampling) in [(0, None), (1, Some(warm))] {
                 let (mut tokens, mut seconds) = (0.0, 0.0);
+                let before = self.counters();
                 for round in 0..rounds {
                     // Texts that no request alone was answered to.
                     let asked: Vec<Request> = (round * n..(round + 1) * n)
@@ -649,6 +705,9 @@ impl Client {
                         }
                         Err(e) => start.errors.push(format!("writing, {n} at once: {}", status_of(&e))),
                     }
+                }
+                if temperature == 0 {
+                    self.count_drafts(start, &format!("{n} requests at once"), &before);
                 }
                 let value = (tokens > 0.0 && seconds > 0.0).then(|| tokens / seconds);
                 push(start, format!("writing, {n} requests at once, temperature {temperature}"), Unit::TokensPerSecond, value);
@@ -731,6 +790,7 @@ impl Client {
         for (temperature, sampling) in [(0, None), (1, Some(warm))] {
             let mut outcomes = Vec::new();
             let (mut tokens, mut us, mut clocked) = (0.0, 0u64, true);
+            let before = self.counters();
             for request in requests {
                 match self.alone(request, sampling) {
                     Ok((outcome, _, log)) => {
@@ -742,6 +802,9 @@ impl Client {
                     }
                     Err(e) => start.errors.push(format!("agent request {}: {}", request.id, status_of(&e))),
                 }
+            }
+            if temperature == 0 {
+                self.count_drafts(start, "agent requests", &before);
             }
             let writing = (clocked && us > 0 && tokens > 0.0).then(|| tokens * 1e6 / us as f64);
             // A name of its own: a record saved before #817 holds the client's span under the old one.
@@ -1022,6 +1085,10 @@ pub fn render(record: &Record) -> String {
     arms.dedup();
     for arm in arms {
         out.push_str(&format!("\n## Drafting: {}\n\n{}", arm.name(), figures(record, arm)));
+        let drafts = drafts_table(record, arm);
+        if !drafts.is_empty() {
+            out.push_str(&format!("\n{drafts}"));
+        }
     }
     if !rows.is_empty() {
         out.push_str(&format!("\nn-gram rows in RAM, by start:\n{rows}"));
@@ -1175,6 +1242,46 @@ fn figures(record: &Record, arm: Arm) -> String {
     out
 }
 
+/// GitHub #829: one way of drafting's drafts, by phase and build, a build's
+/// starts summed: the rounds, the tokens a round commits, and of the rounds
+/// that verified a draft at each position, the share that committed it.
+/// Empty where no start counted any.
+fn drafts_table(record: &Record, arm: Arm) -> String {
+    let starts: Vec<&Start> = record.starts.iter().filter(|s| s.arm() == arm).collect();
+    let mut phases: Vec<&str> = Vec::new();
+    for d in starts.iter().flat_map(|s| &s.drafted) {
+        if !phases.contains(&d.what.as_str()) {
+            phases.push(&d.what);
+        }
+    }
+    if phases.is_empty() {
+        return String::new();
+    }
+    let positions =
+        starts.iter().flat_map(|s| &s.drafted).map(|d| d.verified_at.iter().rposition(|&n| n > 0).map_or(0, |j| j + 1)).max().unwrap_or(0);
+    let mut out = "Drafts by position: of the rounds that verified a draft there, the share that committed it.\n\n| written | build | rounds | tokens a round |".to_string();
+    (1..=positions).for_each(|j| out.push_str(&format!(" {j} |")));
+    out.push_str(&format!("\n|---|---|--:|--:|{}\n", "--:|".repeat(positions)));
+    for what in phases {
+        for (b, build) in record.builds.iter().enumerate() {
+            let of: Vec<&Drafted> = starts.iter().filter(|s| s.build == b).flat_map(|s| &s.drafted).filter(|d| d.what == what).collect();
+            let rounds: u64 = of.iter().map(|d| d.rounds).sum();
+            if rounds == 0 {
+                continue;
+            }
+            let sum = |pick: fn(&Drafted) -> &Vec<u64>, j: usize| -> u64 { of.iter().map(|d| pick(d).get(j).copied().unwrap_or(0)).sum() };
+            let committed: u64 = (0..positions).map(|j| sum(|d| &d.committed_at, j)).sum();
+            out.push_str(&format!("| {what} | {} | {rounds} | {:.2} |", build.name, 1.0 + committed as f64 / rounds as f64));
+            for j in 0..positions {
+                let verified = sum(|d| &d.verified_at, j);
+                out.push_str(&if verified == 0 { " - |".to_string() } else { format!(" {:.2} |", sum(|d| &d.committed_at, j) as f64 / verified as f64) });
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
 fn shown(stat: &ArmStat, unit: Unit) -> String {
     let value = if unit == Unit::Seconds { format!("{:.3}", stat.mean) } else { format!("{:.1}", stat.mean) };
     match stat.legs.len() {
@@ -1230,6 +1337,7 @@ mod tests {
             void: Vec::new(),
             ngram_rows: None,
             rows: None,
+            drafted: Vec::new(),
         }
     }
 
@@ -1259,6 +1367,47 @@ mod tests {
         // ranges (3.9%).
         assert_eq!(rows[4], "| writing code, tok/s | 102.0 (3.9%) | 111.0 (1.8%) | **faster**, +8.8% |");
         assert_eq!(rows[5], "| first token of a short prompt, s | 1.000 (0.0%) | 1.200 (0.0%) | **slower**, +20.0% |");
+    }
+
+    /// GitHub #829: what a phase drafted, position by position, is the change
+    /// of the server's per-position counters across it; a server that has run
+    /// no verify round yet exports none, and its phase starts from zero.
+    #[test]
+    fn a_phase_counts_the_drafts_each_position_verified_and_committed() {
+        let read = |rounds: u64, verified: [u64; 3], committed: [u64; 3]| {
+            let mut text = format!("ignis_speculative_rounds_total {rounds}\n");
+            for (j, (v, c)) in verified.iter().zip(&committed).enumerate() {
+                text.push_str(&format!("ignis_speculative_position_drafted_total{{position=\"{}\"}} {v}\n", j + 1));
+                text.push_str(&format!("ignis_speculative_position_accepted_total{{position=\"{}\"}} {c}\n", j + 1));
+            }
+            Metrics::parse(&text)
+        };
+        let before = read(10, [10, 10, 10], [8, 5, 2]);
+        let after = read(30, [30, 30, 20], [24, 15, 6]);
+        let code = Drafted { what: "code".to_string(), rounds: 20, verified_at: vec![20, 20, 10], committed_at: vec![16, 10, 4] };
+        assert_eq!(Drafted::between("code", &before, &after), Some(code));
+        let fresh = Drafted::between("JSON", &Metrics::parse(""), &after).expect("counted from zero");
+        assert_eq!((fresh.rounds, fresh.committed_at), (30, vec![24, 15, 6]));
+        assert_eq!(Drafted::between("prose", &before, &Metrics::parse("")), None, "no counters after the phase: nothing to say");
+    }
+
+    /// The drafts table: by phase and build, the rounds, the tokens a round
+    /// commits (its own and the drafts), and the share of the rounds that
+    /// verified a draft at each position which committed it, a build's starts
+    /// summed.
+    #[test]
+    fn the_drafts_table_gives_tokens_a_round_and_each_positions_share() {
+        let drafted = |what: &str| Drafted { what: what.to_string(), rounds: 20, verified_at: vec![20, 20, 10], committed_at: vec![16, 10, 4] };
+        let mut starts = vec![start(0, 100.0, 1.0), start(0, 100.0, 1.0), start(1, 100.0, 1.0)];
+        starts[0].drafted = vec![drafted("code"), drafted("prose")];
+        starts[1].drafted = vec![drafted("code")];
+        let table = drafts_table(&record(starts), Drafting::Mtp.into());
+        let rows: Vec<&str> = table.lines().collect();
+        assert_eq!(rows[2], "| written | build | rounds | tokens a round | 1 | 2 | 3 |", "{table}");
+        assert_eq!(rows[4], "| code | A | 40 | 2.50 | 0.80 | 0.50 | 0.40 |", "{table}");
+        assert_eq!(rows[5], "| prose | A | 20 | 2.50 | 0.80 | 0.50 | 0.40 |", "{table}");
+        assert_eq!(rows.len(), 6, "B drafted nothing it counted: no row of its own\n{table}");
+        assert_eq!(drafts_table(&record(vec![start(0, 100.0, 1.0)]), Drafting::Mtp.into()), "", "no counts, no table");
     }
 
     #[test]
