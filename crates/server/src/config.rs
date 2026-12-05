@@ -1253,21 +1253,24 @@ impl Config {
                 refuse_for_family(patch, family)?;
                 let (fitted, dropped) = fit_to_family(&config, family)?;
                 let window = schema::field("spec", "draft_tokens").expect("declared");
-                // GitHub #815: a backend the patch names that the fit dropped is
-                // Qwen4-35B-A3B's DFlash2 with no window of its own, or the 27B's
-                // ([`dropped_on_switch`]): refused naming what it needs, never
-                // accepted to run nothing.
+                // GitHub #815: a backend or a window the patch names, where the fit
+                // dropped the backend, is Qwen4-35B-A3B's DFlash2 with no window of
+                // its own, or the 27B's ([`dropped_on_switch`]): refused naming what
+                // it needs, never accepted to run nothing.
                 let backend = schema::field("spec", "backend").expect("declared");
-                let named = patch.get(backend, None).or_else(|| patch.get(backend, Some(family)));
+                let named = [backend, window]
+                    .into_iter()
+                    .find_map(|meta| patch.get(meta, None).or_else(|| patch.get(meta, Some(family))));
                 if let Some(named) = named.filter(|_| dropped.contains(&backend.flag())) {
                     return Err(ConfigError(format!(
-                        "`{} {}`: {} drafts with it at a window of its own, 1..={}: `{} {} {} N`",
+                        "`{} {}`: {} drafts with {} at a window of its own, 1..={}: `{} {} {} N`",
                         named.spelling,
                         named.raw.trim(),
                         family.name(),
+                        SpeculativeBackend::Dflash2.as_str(),
                         ignis_core::speculation::FLASH_NEXT_MAX_DRAFT_TOKENS,
                         backend.scoped_flag(family),
-                        named.raw.trim(),
+                        SpeculativeBackend::Dflash2.as_str(),
                         window.scoped_flag(family)
                     )));
                 }

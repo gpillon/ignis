@@ -5741,6 +5741,16 @@ fn qwen4_35b_a3b_drafts_with_dflash2_when_named_and_flash_next_refuses_it() {
         let err = running.with_patch(&patch).expect_err("dropped by a switch").0;
         assert!(err.contains("dflash2") && err.contains("--qwen435ba3b-spec-draft-tokens"), "{err}");
     }
+    // A window past the program's, on a Qwen4-35B-A3B drafting with DFlash2, is refused too, never run as none:
+    // in its own scope, and for every model where its window is every model's.
+    let unscoped = config(&["--profile", "rtx5090", "--spec-backend", "dflash2", "--spec-draft-tokens", "7"]).for_family(qwen4).unwrap();
+    assert_eq!(unscoped.speculation, dflash2(7));
+    for (running, patch) in [(&ok, scoped(&[("draft_tokens", "9")])), (&unscoped, patch_of(&[("spec", "draft_tokens", "9")]))] {
+        let err = running.with_patch(&patch).expect_err("past the program's window").0;
+        assert!(err.contains("9") && err.contains("--qwen435ba3b-spec-draft-tokens"), "{err}");
+    }
+    // Its own window, in its scope, wins over one for every model, as at start.
+    assert_eq!(ok.with_patch(&patch_of(&[("spec", "draft_tokens", "9")])).expect("its own window stands").speculation, dflash2(7));
     // The effective document of make's start reads back to the same loads: the profile's window stays the head's.
     for document in [file::effective_document(&make), file::generated_document(&make)] {
         let files = MemFiles::with(&[("c.yaml", &Format::Yaml.write(&document))]);
