@@ -540,8 +540,8 @@ or more requests each lane drafts one token or none and the head's cheaper
 round is the safer choice. Of the room for conversations DFlash2 takes less:
 about 0.43 GB at the `rtx5090` profile's eight lanes (its
 weights, a 10 MiB window a lane, its round and its scratch), 3.7% of the KV
-pool's tokens, where the head costs about 12% of them, its attention section
-being in every page. Its speed on the RTX 5090 is being measured
+pool's tokens on a 28 GiB budget, where the head costs about 12% of them, its
+attention section being in every page. Its speed on the RTX 5090 is being measured
 against the head on recorded agent sessions; that measurement decides the
 default, and until then the head stays it. Both are verified by the same
 rounds, so neither changes the text: greedy output is the spec-off text up to

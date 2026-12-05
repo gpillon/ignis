@@ -117,7 +117,7 @@ sized from the drafter's own file; the start's `ignis.runtime.flash_next_plan`
 line names it (`speculation`) with `drafter_weights_bytes`,
 `drafter_window_bytes` and `drafter_round_bytes`. The KV pool, the remainder
 there, shrinks by those bytes and no more: about 0.43 GB at the `rtx5090`
-profile's eight lanes, 3.7% of the pool.
+profile's eight lanes, 3.7% of the pool on a 28 GiB budget.
 The pool policy, resident or offloaded, is chosen by whether every
 weight fits on the device ([the KV cache](kv-cache-and-prompt-reuse.md),
 [VRAM budget and the KV pool](../configuration/vram-and-kv-pool.md)).
