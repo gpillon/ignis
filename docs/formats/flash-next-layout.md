@@ -832,3 +832,13 @@ container's `frontend/config.json`. What differs from Flash-Next's:
   `weights_id` `mtp-trellis-3p0-fp8rows-849378c`, file `qwen4_35b_a3b_mtp_3p0-v2.ninfer`, 541 objects (29 tensors
   and the projections of 256 experts), seeds at layer index 40. The load opens only the companion of the main
   container's model, and refuses another model's by name.
+- **The DFlash2 drafter (GitHub #813)** is a container of its own beside the main one, as the MTP head's is, made from
+  the published drafter alone (`config.json` and `model.safetensors` at a pinned revision): `tools/27b-nvfp4-converter`'s
+  `convert.py drafter --model qwen4-35b-a3b` writes the one unit `dflash2/` with the 27B drafter's objects and encoder
+  (its matrices NVFP4, weight-only; its norms and conv base kernels BF16) at the drafter's own sizes, and its
+  `config.json` byte for byte as `dflash2/config.json`; then `--family dflash2 --pair-main <main>` packs it, pinned to
+  that main container (`pair.main`, §13.2). `model_id` `qwen4-35b-a3b-dflash2`, `weights_id` `dflash2-nvfp4-cb9d9b2`,
+  file `qwen4_35b_a3b_dflash2_nvfp4-v2.ninfer`, 67 objects, 223,491,076 bytes. A load reads every size and setting
+  from `dflash2/config.json` (`ignis_artifact::flash_next::dflash2::Dflash2Geometry`), the layers it reads and whether
+  its block is causal among them, refuses a member that is missing or that it does not run by its name, and holds the
+  sizes to the main container's. In a `.ignis` model it is the part `dflash2`, loaded on its own.

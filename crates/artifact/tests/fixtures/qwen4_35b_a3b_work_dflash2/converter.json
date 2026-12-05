@@ -1,0 +1,41 @@
+{
+ "schema": "dflash2-nvfp4-converter-v1",
+ "status": "fixture",
+ "model": "fixture",
+ "source": {
+  "repo": "someone/drafter",
+  "revision": "d1f1a5b2d1f1a5b2d1f1a5b2d1f1a5b2d1f1a5b2",
+  "files": {
+   "config.json": {
+    "bytes": 796,
+    "sha256": "040bfa97f725dcc5c334066136ec9a1c7c26a7b3e977f3abd7cf8223defee746"
+   },
+   "model.safetensors": {
+    "bytes": 926992,
+    "sha256": "c1b25a59b11385723ff52cdcde1c288649af2f15bb09a2c6be447868d0e75033"
+   }
+  }
+ },
+ "nvfp4": {
+  "encoder_profile": "NVFP4_MAXABS_DIVISOR_RNE_V1",
+  "relative_frobenius_error": {
+   "dflash2/feature_projection": 0.09593704375656216,
+   "dflash2/layers/0/attention/query_key_value": 0.0950596719952443,
+   "dflash2/layers/0/attention/output": 0.09542144183631435,
+   "dflash2/layers/0/attention/conv_proj": 0.09468664539067355,
+   "dflash2/layers/0/mlp/gate_up": 0.09537805631565847,
+   "dflash2/layers/0/mlp/down": 0.09528715348953744,
+   "dflash2/layers/0/mlp/conv_proj": 0.09485681747999113,
+   "dflash2/layers/1/attention/query_key_value": 0.09551380548543688,
+   "dflash2/layers/1/attention/output": 0.09485716349337434,
+   "dflash2/layers/1/attention/conv_proj": 0.09594503711218065,
+   "dflash2/layers/1/mlp/gate_up": 0.09568668227868765,
+   "dflash2/layers/1/mlp/down": 0.09495775910720654,
+   "dflash2/layers/1/mlp/conv_proj": 0.09542217083547604,
+   "dflash2/selector/hidden": 0.09486692368600051,
+   "dflash2/selector/predecessor": 0.09489572638276442,
+   "dflash2/selector/successor": 0.09558104881366375
+  },
+  "relative_frobenius_error_max": 0.09594503711218065
+ }
+}

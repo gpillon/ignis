@@ -203,6 +203,31 @@ through `shards.ShardReader`, which holds one and closes it before it opens the 
 handle costs its file's size in commit: GitHub #422's `os error 1455`); the checkpoint's reader is closed before
 the drafter's opens. ninfer's calibration kept a handle on every shard it read.
 
+## `drafter`
+
+GitHub #813: another model's DFlash2 drafter alone, for a container of its own beside that model's
+(`docs/formats/flash-next-layout.md` §15). Qwen4-35B-A3B's is `RadixArk/Qwen4-35B-A3B-Dflash2` at `cb9d9b21`:
+its 81 BF16 tensors become the 27B drafter's 66 objects under the same names, by the same routes and encoder
+(`inventory.drafter_objects`, `recipe.drafter_recipes`), at the sizes the drafter's own `config.json` states
+(`drafter.sizes`), and that file goes into the unit byte for byte. No calibration: the matrices are weight-only.
+
+```
+F:/ai/ngram-venv/Scripts/hf.exe download RadixArk/Qwen4-35B-A3B-Dflash2 config.json model.safetensors \
+    --revision cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7 --local-dir H:/qwen4-dflash2/source
+F:/ai/ngram-venv/Scripts/python.exe -u tools/27b-nvfp4-converter/convert.py drafter --model qwen4-35b-a3b \
+    --dflash2 H:/qwen4-dflash2/source --work H:/qwen4-dflash2/work --device cpu
+target/x86_64-pc-windows-msvc/debug/ignis-artifact-pack --family dflash2 --work H:/qwen4-dflash2/work \
+    --pair-main F:/ai/models/Qwen4-35B-A3B-ignis/qwen4_35b_a3b_trellis_3p0-v2.ninfer
+```
+
+- Refused (exit 2), writing nothing: a `--work` that is not empty; a file with no download record, from another
+  revision, or whose bytes are not its record's; a config that lacks a member the sizes are read from; tensors
+  that are not the ones the config's sizes give.
+- The work tree is 222,460,505 bytes, the container 223,491,076 (2026-12-05). `converter.json` records the source's revision and files, each NVFP4 matrix's relative
+  reconstruction error, the device, the versions and the tool's commit.
+- `drafter_fixture.py` writes the reduced drafter the packer's CI test packs
+  (`crates/artifact/tests/fixtures/qwen4_35b_a3b_work_dflash2`); `test_drafter.py` holds it to the writers.
+
 ## `converter.json`
 
 The converter's half of the sidecar (`docs/formats/27b-nvfp4-work-tree.md` §6), with no local path:

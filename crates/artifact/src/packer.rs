@@ -216,6 +216,11 @@ pub enum Family {
     /// An NVFP4 container of the 27B (GitHub #467): the units of
     /// [`crate::nvfp4_27b::UNITS`], holding the inventory at `geometry`.
     Qwen27bNvfp4 { geometry: crate::nvfp4_27b::Geometry },
+    /// A model's DFlash2 drafter `own` (GitHub #813): the one unit
+    /// `dflash2/`, holding its `config.json` and the objects that config's
+    /// sizes give ([`crate::flash_next::dflash2::Dflash2Geometry::entries`]),
+    /// pinned to the main container `pair_main`.
+    Dflash2 { own: crate::flash_next::dflash2::Companion, pair_main: PathBuf },
 }
 
 /// What one [`pack`] call is asked to do.
@@ -349,6 +354,22 @@ impl PackOptions {
         }
     }
 
+    /// The defaults for the DFlash2 drafter `own`: `work_dir` → `artifact`,
+    /// pinned to the main container `pair_main`.
+    pub fn dflash2(own: crate::flash_next::dflash2::Companion, work_dir: PathBuf, artifact: PathBuf, pair_main: PathBuf) -> Self {
+        Self {
+            work_dir,
+            artifact,
+            geometry: None,
+            identity: own.identity.clone(),
+            header_bytes: crate::flash_next::dflash2::HEADER_BYTES,
+            keep_work: false,
+            delete_batch_bytes: DEFAULT_DELETE_BATCH_BYTES,
+            accept_status: vec!["complete".into()],
+            family: Family::Dflash2 { own, pair_main },
+        }
+    }
+
     /// The layer count the state records: Flash-Next's, 0 for the image model.
     fn layers(&self) -> usize {
         self.geometry.as_ref().map_or(0, |g| g.layers)
@@ -402,6 +423,7 @@ pub fn family_units(family: &Family, layers: usize) -> Vec<String> {
             std::iter::once("frontend").chain(TRELLIS_27B_UNITS.iter().copied()).map(String::from).collect()
         }
         Family::Qwen27bNvfp4 { .. } => crate::nvfp4_27b::UNITS.map(String::from).to_vec(),
+        Family::Dflash2 { .. } => vec![crate::flash_next::dflash2::PART.into()],
     }
 }
 
@@ -431,7 +453,9 @@ pub fn pack(options: &PackOptions, progress: &mut dyn FnMut(&str)) -> Result<Pac
     let state_file = state_path(&options.artifact);
     let units = family_units(&options.family, options.layers());
     let pair = match &options.family {
-        Family::Mtp { pair_main, .. } | Family::FlashNextVision { pair_main, .. } => Some(pair_record(pair_main)?),
+        Family::Mtp { pair_main, .. } | Family::FlashNextVision { pair_main, .. } | Family::Dflash2 { pair_main, .. } => {
+            Some(pair_record(pair_main)?)
+        }
         Family::Main | Family::Qwen4_35bA3b | Family::QwenImage21 | Family::Qwen27bTrellis | Family::Qwen27bNvfp4 { .. } => None,
     };
 
@@ -504,7 +528,9 @@ pub fn pack(options: &PackOptions, progress: &mut dyn FnMut(&str)) -> Result<Pac
     }
     if converter.exists() {
         check_status(&converter, &read_json(&converter)?, &options.accept_status)?;
-        if let Some(pair) = &pair {
+        // The drafter is not made from the main container (its converter reads
+        // the published drafter alone): the pin is the packer's own record.
+        if let Some(pair) = pair.as_ref().filter(|_| !matches!(options.family, Family::Dflash2 { .. })) {
             let paired = if let Family::FlashNextVision { .. } = options.family { "vision tower" } else { "head" };
             check_pair(&read_json(&converter)?, pair, paired)?;
         }
@@ -821,6 +847,13 @@ fn plan_unit(
         plan_inventory(&mut plan, &done, unit, expected, "the Flash-Next vision inventory")?;
         return Ok(Some(plan));
     }
+    if let Family::Dflash2 { .. } = family {
+        // The objects are the ones its own config's sizes give.
+        let config = dir_config(&plan.dir, &done)?;
+        let geometry = crate::flash_next::dflash2::Dflash2Geometry::from_config(&config)?;
+        plan_inventory(&mut plan, &done, unit, geometry.entries(), "the DFlash2 drafter's inventory")?;
+        return Ok(Some(plan));
+    }
     // Only the files flash-next-layout.md names are read; anything else in a unit
     // directory (a layer's `layer.json`, `route_*.npy`) is the converter's
     // own record. A container object the converter forgot to list is caught
@@ -971,7 +1004,14 @@ fn plan_inventory(
     }
     for entry in expected {
         let Entry::Tensor { name, format, layout, shape } = entry else {
-            return Err(fail(format!("{} is a resource outside frontend/", entry.name())));
+            // A resource of the unit, as its DONE lists it (a drafter's config).
+            let name = entry.name();
+            let file = name.strip_prefix(&format!("{unit}/")).filter(|file| done.contains_key(*file));
+            let file = file.ok_or_else(|| fail(format!("the work tree has no {name}: {unit}/DONE does not list it")))?;
+            let index = plan.file(done, file)?;
+            let bytes = plan.files[index].bytes;
+            plan.objects.push(Planned { name: name.to_owned(), spec: Spec::Resource { bytes }, slices: vec![Slice { file: index, offset: 0, len: bytes }] });
+            continue;
         };
         let Some(tensor) = listed.remove(&name) else {
             return Err(fail(format!("the work tree has no {name}: {unit}/tensors.json does not list it")));
@@ -989,6 +1029,14 @@ fn plan_inventory(
         plan.listed(done, tensor)?;
     }
     Ok(())
+}
+
+/// The `config.json` of the unit at `dir`, which its `DONE` lists.
+fn dir_config(dir: &Path, done: &Done) -> Result<Value> {
+    if !done.contains_key("config.json") {
+        return Err(fail(format!("{}'s DONE does not list config.json", dir.display())));
+    }
+    read_json(&dir.join("config.json"))
 }
 
 /// A layer's expert projections: `experts.bin` sliced by `experts.idx`

@@ -948,6 +948,36 @@ impl FlashNextEngine {
         Ok(TappedSpan { width, stacks, argmax, margin })
     }
 
+    /// GitHub #813: `tokens` prefilled from position 0 on a fresh sequence
+    /// with the attention-input tap armed on `layers`, Qwen4-35B-A3B only:
+    /// every position's attention input of each layer -- its
+    /// hyper-connection read's mixed row, before attention, what its DFlash2
+    /// drafter reads -- and the engine's own greedy pick after it, from one
+    /// prefill.
+    #[cfg(feature = "residual-tap")]
+    pub fn tapped_attention_inputs(&mut self, tokens: &[u32], layers: &[usize]) -> Result<TappedInputs, String> {
+        if self.config.family != ModelFamily::Qwen4_35bA3b {
+            return Err(format!("the attention-input tap is Qwen4-35B-A3B's alone, not {}'s", self.config.family.name()));
+        }
+        if let Some(layer) = layers.iter().find(|&&layer| layer >= self.config.num_layers) {
+            return Err(format!("layer {layer} is not one of the model's {}", self.config.num_layers));
+        }
+        let hidden = self.config.hidden as usize;
+        let vocab = self.vocab();
+        let mut argmax = Vec::with_capacity(tokens.len());
+        let (result, rows, written) = crate::residual_tap::with_attention_input_tap(0, tokens.len(), hidden, layers, || {
+            self.span_logits(tokens, &mut |_, rows| {
+                argmax.extend(rows.chunks_exact(vocab).map(|row| top_with_margin(row).0));
+                Ok(())
+            })
+        })?;
+        result?;
+        if written != tokens.len() || argmax.len() != tokens.len() {
+            return Err(format!("the tap wrote {written} positions and the span {} picks for {} tokens", argmax.len(), tokens.len()));
+        }
+        Ok(TappedInputs { width: layers.len() * hidden, rows, argmax })
+    }
+
     /// Greedy generation of `count` tokens after `prompt`, on lanes of one
     /// prompt each (all of them at once: one round of `prompts.len()` lanes
     /// per token).
@@ -1413,6 +1443,16 @@ pub struct TappedSpan {
     pub stacks: Vec<u16>,
     pub argmax: Vec<u32>,
     pub margin: Vec<f32>,
+}
+
+/// What [`FlashNextEngine::tapped_attention_inputs`] captured: `rows` is BF16
+/// bits `[tokens][width]`, a position's layers concatenated (`width` = layers
+/// x hidden); `argmax[p]` is the greedy pick after position p.
+#[cfg(feature = "residual-tap")]
+pub struct TappedInputs {
+    pub width: usize,
+    pub rows: Vec<u16>,
+    pub argmax: Vec<u32>,
 }
 
 /// One BF16 row's argmax (the lowest id among equals) and its lead over the

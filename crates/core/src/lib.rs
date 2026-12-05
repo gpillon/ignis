@@ -49,6 +49,8 @@ pub mod disk;
 #[cfg(feature = "cuda")]
 pub mod flash_next;
 #[cfg(feature = "cuda")]
+pub mod flash_next_dflash2;
+#[cfg(feature = "cuda")]
 pub mod flash_next_mtp;
 pub mod flash_next_vision;
 pub mod flash_next_counters;

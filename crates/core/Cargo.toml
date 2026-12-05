@@ -82,6 +82,11 @@ required-features = ["cuda"]
 [[example]]
 name = "flash_next_mtp_phase_a"
 required-features = ["cuda", "residual-tap"]
+# GitHub #813: what Qwen4-35B-A3B's DFlash2 drafter reads (the attention input
+# of the layers it taps), from the engine's prefill of recorded texts.
+[[example]]
+name = "qwen4_dflash2_taps"
+required-features = ["cuda", "residual-tap"]
 # Spec flash-next/07 phase B: the tapped trunk states over the calibration
 # corpus that the MTP head's expert Hessians are computed from.
 [[example]]

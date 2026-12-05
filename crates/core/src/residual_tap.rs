@@ -20,6 +20,15 @@ mod ffi {
         pub fn ignis_fn_residual_tap_arm(out_rows: *mut u16, first_position: i64, max_rows: i64, row_elems: i32) -> i32;
         pub fn ignis_fn_residual_tap_disarm(rows_written: *mut i64) -> i32;
         pub fn ignis_fn_residual_tap_last_error() -> *const c_char;
+        pub fn ignis_fn_attention_input_tap_arm(
+            out_rows: *mut u16,
+            first_position: i64,
+            max_rows: i64,
+            hidden: i32,
+            layers: *const i32,
+            layer_count: i32,
+        ) -> i32;
+        pub fn ignis_fn_attention_input_tap_disarm(rows_written: *mut i64) -> i32;
     }
 }
 
@@ -63,6 +72,53 @@ pub fn with_residual_tap<T>(
     Ok((value, out, written as usize))
 }
 
+/// GitHub #813: [`with_residual_tap`]'s seam for a DFlash2 drafter's inputs.
+/// Arm the attention-input tap of `layers` for positions `[first_position,
+/// first_position + rows)` of `hidden` BF16 elements a layer, run `f` (one
+/// sequence's prefill), and disarm -- always, even when `f` panics. Returns
+/// `f`'s value, the captured rows (`[rows][layers][hidden]`, a position's
+/// layers concatenated in `layers`' order) and how many positions the
+/// prefill wrote.
+///
+/// The arm is process-wide: nothing else may prefill while `f` runs.
+pub fn with_attention_input_tap<T>(
+    first_position: i64,
+    rows: usize,
+    hidden: usize,
+    layers: &[usize],
+    f: impl FnOnce() -> T,
+) -> Result<(T, Vec<u16>, usize), String> {
+    let mut out = vec![0u16; rows * layers.len() * hidden];
+    let ids: Vec<i32> = layers.iter().map(|&layer| layer as i32).collect();
+    let rc = unsafe {
+        ffi::ignis_fn_attention_input_tap_arm(
+            out.as_mut_ptr(),
+            first_position,
+            rows as i64,
+            hidden as i32,
+            ids.as_ptr(),
+            ids.len() as i32,
+        )
+    };
+    if rc != 0 {
+        return Err(last_error());
+    }
+    struct Disarm(bool);
+    impl Drop for Disarm {
+        fn drop(&mut self) {
+            if !self.0 {
+                unsafe { ffi::ignis_fn_attention_input_tap_disarm(std::ptr::null_mut()) };
+            }
+        }
+    }
+    let mut guard = Disarm(false);
+    let value = f();
+    let mut written = 0i64;
+    unsafe { ffi::ignis_fn_attention_input_tap_disarm(&mut written) };
+    guard.0 = true;
+    Ok((value, out, written as usize))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,5 +143,27 @@ mod tests {
         let caught = std::panic::catch_unwind(|| with_residual_tap(0, 2, 2, || panic!("prefill failed")));
         assert!(caught.is_err());
         with_residual_tap(0, 1, 1, || ()).expect("the panic disarmed the tap");
+    }
+
+    /// GitHub #813: the attention-input tap refuses what it cannot copy
+    /// into, a layer named twice and a second arm, and always disarms. No
+    /// GPU: arming touches none.
+    #[test]
+    fn the_attention_input_tap_refuses_bad_arms_and_always_disarms() {
+        let err = with_attention_input_tap(0, 4, 8, &[], || ()).unwrap_err();
+        assert!(err.contains("layer_count 0"), "{err}");
+        let err = with_attention_input_tap(0, 4, 8, &[20, 24, 20], || ()).unwrap_err();
+        assert!(err.contains("layer 20") && err.contains("twice"), "{err}");
+        let err = with_attention_input_tap(0, 4, 0, &[20], || ()).unwrap_err();
+        assert!(err.contains("hidden 0"), "{err}");
+
+        let (inner, out, written) =
+            with_attention_input_tap(0, 4, 8, &[20, 24], || with_attention_input_tap(0, 4, 8, &[20], || ())).unwrap();
+        assert!(inner.unwrap_err().contains("already armed"));
+        assert_eq!((out.len(), written), (4 * 2 * 8, 0));
+
+        let caught = std::panic::catch_unwind(|| with_attention_input_tap(0, 2, 2, &[1], || panic!("prefill failed")));
+        assert!(caught.is_err());
+        with_attention_input_tap(0, 1, 1, &[1], || ()).expect("the panic disarmed the tap");
     }
 }

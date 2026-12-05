@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -31,6 +32,19 @@ struct Tap {
 };
 
 Tap g_tap;
+
+// The attention-input tap (GitHub #813): the layers armed, in their slot order.
+struct InputTap {
+  std::atomic<bool> armed{false};
+  std::uint16_t *out = nullptr;
+  std::int64_t first = 0;
+  std::int64_t max_rows = 0;
+  std::int32_t hidden = 0;
+  std::vector<std::int32_t> layers;
+  std::int64_t written = 0;
+};
+
+InputTap g_input_tap;
 
 }  // namespace
 
@@ -90,5 +104,78 @@ int32_t ignis_fn_residual_tap_record(int64_t position, int32_t rows, int32_t row
     return -1;
   }
   g_tap.written += end - begin;
+  return 0;
+}
+
+extern "C" int32_t ignis_fn_attention_input_tap_arm(uint16_t *out_rows, int64_t first_position, int64_t max_rows,
+                                                    int32_t hidden, const int32_t *layers, int32_t layer_count) {
+  if (out_rows == nullptr || layers == nullptr) {
+    set_error("ignis_fn_attention_input_tap_arm: null out_rows or layers");
+    return -1;
+  }
+  if (first_position < 0 || max_rows <= 0 || hidden <= 0 || layer_count <= 0) {
+    set_error("ignis_fn_attention_input_tap_arm: first_position " + std::to_string(first_position) + ", max_rows " +
+              std::to_string(max_rows) + ", hidden " + std::to_string(hidden) + ", layer_count " +
+              std::to_string(layer_count) + ": the first must be >= 0 and the others > 0");
+    return -1;
+  }
+  std::vector<std::int32_t> armed(layers, layers + layer_count);
+  for (std::size_t at = 0; at < armed.size(); ++at) {
+    if (armed[at] < 0 || std::find(armed.begin(), armed.begin() + at, armed[at]) != armed.begin() + at) {
+      set_error("ignis_fn_attention_input_tap_arm: layer " + std::to_string(armed[at]) +
+                " is negative or named twice");
+      return -1;
+    }
+  }
+  if (g_input_tap.armed.load()) {
+    set_error("ignis_fn_attention_input_tap_arm: already armed (one arm per process)");
+    return -1;
+  }
+  g_input_tap.out = out_rows;
+  g_input_tap.first = first_position;
+  g_input_tap.max_rows = max_rows;
+  g_input_tap.hidden = hidden;
+  g_input_tap.layers = std::move(armed);
+  g_input_tap.written = 0;
+  g_input_tap.armed.store(true);
+  return 0;
+}
+
+extern "C" int32_t ignis_fn_attention_input_tap_disarm(int64_t *rows_written) {
+  if (rows_written != nullptr) *rows_written = g_input_tap.armed.load() ? g_input_tap.written : 0;
+  g_input_tap.armed.store(false);
+  g_input_tap.out = nullptr;
+  g_input_tap.layers.clear();
+  g_input_tap.written = 0;
+  return 0;
+}
+
+int32_t ignis_fn_attention_input_tap_record(int32_t layer, int64_t position, int32_t rows, int32_t hidden,
+                                            const void *device_rows, cudaStream_t stream) {
+  if (!g_input_tap.armed.load()) return 0;
+  const auto &layers = g_input_tap.layers;
+  const auto slot = std::find(layers.begin(), layers.end(), layer);
+  if (slot == layers.end()) return 0;
+  if (hidden != g_input_tap.hidden) {
+    set_error("the attention-input tap was armed for rows of " + std::to_string(g_input_tap.hidden) +
+              " elements, layer " + std::to_string(layer) + "'s rows have " + std::to_string(hidden));
+    return -1;
+  }
+  const std::int64_t begin = std::max<std::int64_t>(position, g_input_tap.first);
+  const std::int64_t end = std::min<std::int64_t>(position + rows, g_input_tap.first + g_input_tap.max_rows);
+  if (begin >= end) return 0;
+  const auto row_bytes = static_cast<std::size_t>(hidden) * sizeof(std::uint16_t);
+  const auto count = static_cast<std::size_t>(layers.size());
+  // Each position's row of this layer at its slot of the position's concatenation: a pitched copy.
+  const cudaError_t err = cudaMemcpy2DAsync(
+      g_input_tap.out + ((begin - g_input_tap.first) * static_cast<std::int64_t>(count) + (slot - layers.begin())) * hidden,
+      count * row_bytes,
+      static_cast<const unsigned char *>(device_rows) + static_cast<std::size_t>(begin - position) * row_bytes, row_bytes,
+      row_bytes, static_cast<std::size_t>(end - begin), cudaMemcpyDeviceToHost, stream);
+  if (err != cudaSuccess) {
+    set_error(std::string("the attention-input tap's copy: ") + cudaGetErrorString(err));
+    return -1;
+  }
+  if (slot == layers.begin()) g_input_tap.written += end - begin;
   return 0;
 }
