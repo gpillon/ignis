@@ -5703,6 +5703,21 @@ vram:
     }
 }
 
+/// GitHub #827: the rtx5090 profile turns Qwen4-35B-A3B's vision on, and the
+/// remedy its refusals and `make start VISION=0` name, `--vision-enabled
+/// false`, turns it off as its own flag does: an operator's flag beats the
+/// profile's scoped field.
+#[test]
+fn the_rtx5090_profile_turns_qwen4_35b_a3bs_vision_on_and_vision_off_turns_it_off() {
+    let qwen4 = |config: &Config| config.for_family(ModelFamily::Qwen4_35bA3b).unwrap().vision;
+    let profile = config(&["--profile", "rtx5090"]);
+    assert_eq!(qwen4(&profile).map(|v| v.residency()), Some(ignis_core::VisionResidency::Host), "on, its tower in host memory");
+    assert_eq!(qwen4(&config(&["--profile", "rtx5090", "--vision-enabled", "false"])), None, "vision off is off for it");
+    let own = config(&["--profile", "rtx5090", "--qwen435ba3b-vision-enabled", "false"]);
+    assert_eq!(qwen4(&own), None, "its own flag turns it off");
+    assert!(own.for_family(ModelFamily::Qwen38_27b).unwrap().vision.is_some(), "and leaves the 27B's on");
+}
+
 /// GitHub #827: Qwen4-35B-A3B takes images, so the vision settings named for
 /// every model are its too, and each has a flag, an environment variable and a
 /// config field for it alone.

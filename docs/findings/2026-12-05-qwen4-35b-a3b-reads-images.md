@@ -28,7 +28,7 @@ The measures, bars and alarm rules are #560's, fixed before its runs (the
 [Flash-Next finding](2026-11-10-flash-next-images-checked-without-the-bf16-checkpoint.md)); this run applies them to
 a second model, with Flash-Next's figures of that run as the bar. The commands are in
 [docs/agents/testing/vision-canary.md](../agents/testing/vision-canary.md#qwen4-35b-a3bs-image-checks-github-827).
-Raw output in `H:/qwen4-vision-827/` (the companion's build, the dump, `tower-check.json`, `known-runs/`, `gate/`)
+Raw output in `H:/qwen4-vision-827/` (the companion's build, the dump, `tower-check.json`, `known-runs/`, the gate's two runs in `gate-a/` and `gate-b/`)
 and the GPU tests' logs in the worktree's `.scratch/827/`.
 
 **The companion.** Built from `Qwen/Qwen4-35B-A3B` at `849378c8`: its 333 `model.visual.*` tensors are in four

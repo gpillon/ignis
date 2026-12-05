@@ -201,12 +201,16 @@ make stop
 $PY -I tools/vision-known-answers/score.py compare --flash-next $W/known-runs/qwen4.jsonl \
   --qwen27b H:/fn-vision-560/known-runs/flash-next.jsonl --names qwen4,flash_next --out $W/known-runs/vs-flash-next.json
 
-# The decode gate: four starts, off on on off, vision the one difference, the VRAM budget pinned.
-for leg in off-1:0 on-1:1 on-2:1 off-2:0; do
+# The decode gate: four starts, off on on off, its own vision flag the one difference, the VRAM budget pinned.
+# A pinned budget is refused beside a headroom of the config file, any model's: --config names a file of the
+# settings that apply to this model alone (here the file of the user's that carried other models' headrooms,
+# less them). Check each leg's host plan: `vision_tower_bytes` 480194560 on, 0 off.
+printf 'server:\n  request_timeout: 2402\nmodel:\n  host_margin_bytes: 1G\n' > $W/gate-config.yaml
+for leg in off-1:false on-1:true on-2:true off-2:false; do
   make start MODEL=qwen4-35b-a3b ARTIFACT=$M/qwen4_35b_a3b_trellis_3p0-v2.ninfer IDLE_UNLOAD=0 LOOP_GUARD=off \
-    VISION=${leg#*:} VRAM_BUDGET=27G
+    VRAM_BUDGET=27G ARGS="--config $W/gate-config.yaml --qwen435ba3b-vision-enabled ${leg#*:}"
   $PY -I tools/flash-next-vision/decode_gate.py run --url http://127.0.0.1:8000 --label ${leg%:*} \
-    --vision $([ ${leg#*:} = 1 ] && echo on || echo off) --out $W/gate --server-log .scratch/serve/ignis-server.log
+    --vision $([ ${leg#*:} = true ] && echo on || echo off) --out $W/gate --server-log .scratch/serve/ignis-server.log
   make stop
 done
 $PY -I tools/flash-next-vision/decode_gate.py verdict --legs $W/gate/off-1.json $W/gate/on-1.json \
