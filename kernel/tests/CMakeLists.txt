@@ -1147,6 +1147,10 @@ add_executable(ignis_kernel_flash_next_layers_bench bench_flash_next_layers.cu)
 target_include_directories(ignis_kernel_flash_next_layers_bench
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(ignis_kernel_flash_next_layers_bench PRIVATE ignis_kernel ignis_vendor)
+# The dense FP8 matrices of one decode round at one model's shapes, timed kind by kind (GitHub #821):
+# a tool, NOT a CTest.
+add_executable(ignis_kernel_fp8_decode_bench bench_fp8_decode.cu)
+target_link_libraries(ignis_kernel_fp8_decode_bench PRIVATE ignis_kernel ignis_vendor)
 # The token embedding and the head (kernel/src/flash_next/embed_head.cu). GPU.
 add_executable(ignis_kernel_flash_next_embed_head_test test_flash_next_embed_head.cu)
 target_include_directories(ignis_kernel_flash_next_embed_head_test
