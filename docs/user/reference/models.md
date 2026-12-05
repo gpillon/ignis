@@ -27,6 +27,7 @@ The models the server knows how to fetch without an operator catalog. Each is pi
 | [`swift-1.5-27b-16g`](#swift-15-27b-16g) | [`gpillon/Swift-1.5-Qwen3.8-27B-trellis-3bpw-ignis`](https://huggingface.co/gpillon/Swift-1.5-Qwen3.8-27B-trellis-3bpw-ignis) | 12.5 GiB | [`swift-open-license-1.0`](https://huggingface.co/gpillon/Swift-1.5-Qwen3.8-27B-trellis-3bpw-ignis/blob/3fe94555a30b3df89a283bf61338281243642166/LICENSE) | `qwen3_8_27b_trellis_sc30-v2-ukisai-swift-1.5.ninfer` |
 | [`qwen3.8-27b-12g`](#qwen38-27b-12g) | [`gpillon/Qwen3.8-27B-trellis-2.8bpw-ignis`](https://huggingface.co/gpillon/Qwen3.8-27B-trellis-2.8bpw-ignis) | 11.9 GiB | [`apache-2.0`](https://huggingface.co/gpillon/Qwen3.8-27B-trellis-2.8bpw-ignis/blob/15333a0829f055e7ee25d6d5ef84fd8d521518c6/LICENSE) | `qwen3_8_27b_trellis_ig28-v2.ninfer` |
 | [`qwen3.8-27b-abliterated-12g`](#qwen38-27b-abliterated-12g) | [`gpillon/Qwen3.8-27B-trellis-2.8bpw-abliterated-ignis`](https://huggingface.co/gpillon/Qwen3.8-27B-trellis-2.8bpw-abliterated-ignis) | 11.9 GiB | [`apache-2.0`](https://huggingface.co/gpillon/Qwen3.8-27B-trellis-2.8bpw-abliterated-ignis/blob/e8c856577476cedd7a0b762e8a13512bb4a2c089/LICENSE) | `qwen3_8_27b_trellis_ig28-v2-huihui-abliterated.ninfer` |
+| [`qwen4-35b-a3b`](#qwen4-35b-a3b) | [`gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis) | 25.5 GiB | [`apache-2.0`](https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis/blob/d3144f025312f89092fb8e43b1a87eb8016a0223/LICENSE) | `qwen4_35b_a3b.ignis` |
 | [`qwen3-asr-1.7b`](#qwen3-asr-17b) | [`gpillon/Qwen3-ASR-1.7B-GGUF-ignis`](https://huggingface.co/gpillon/Qwen3-ASR-1.7B-GGUF-ignis) | 1.5 GiB | [`apache-2.0`](https://huggingface.co/gpillon/Qwen3-ASR-1.7B-GGUF-ignis/blob/f8a5263e398c1b3606abedc6b9c74dcbced9f93f/LICENSE) | `Qwen3-ASR-1.7B-Q4_K_M.gguf` |
 | [`qwen3-asr-1.7b-q8`](#qwen3-asr-17b-q8) | [`gpillon/Qwen3-ASR-1.7B-GGUF-ignis`](https://huggingface.co/gpillon/Qwen3-ASR-1.7B-GGUF-ignis) | 2.3 GiB | [`apache-2.0`](https://huggingface.co/gpillon/Qwen3-ASR-1.7B-GGUF-ignis/blob/f8a5263e398c1b3606abedc6b9c74dcbced9f93f/LICENSE) | `Qwen3-ASR-1.7B-Q8_0.gguf` |
 | [`qwen3-asr-0.6b`](#qwen3-asr-06b) | [`gpillon/Qwen3-ASR-0.6B-GGUF-ignis`](https://huggingface.co/gpillon/Qwen3-ASR-0.6B-GGUF-ignis) | 0.9 GiB | [`apache-2.0`](https://huggingface.co/gpillon/Qwen3-ASR-0.6B-GGUF-ignis/blob/af02916ea7a532a667a907c2a163b16a8c04b433/LICENSE) | `Qwen3-ASR-0.6B-Q8_0.gguf` |
@@ -49,6 +50,7 @@ Each built-in model on each card ignis runs on, as the server decides it from th
 | `swift-1.5-27b-16g` | loads | loads | loads | refused (class) | loads | refused (class) | loads | loads | refused (class) |
 | `qwen3.8-27b-12g` | loads | loads | loads | loads | loads | loads | loads | loads | loads |
 | `qwen3.8-27b-abliterated-12g` | loads | loads | loads | loads | loads | loads | loads | loads | loads |
+| `qwen4-35b-a3b` | loads | loads | refused (class) | refused (class) | refused (class, generation) | refused (class, generation) | refused (class, generation) | refused (class, generation) | refused (class, generation) |
 
 The speech models and the diarizer (`qwen3-asr-1.7b`, `qwen3-asr-1.7b-q8`, `qwen3-asr-0.6b`, `nemotron-3-diarization`) run on the CPU, beside whichever model the card holds, on every card.
 
@@ -146,6 +148,14 @@ The speech models and the diarizer (`qwen3-asr-1.7b`, `qwen3-asr-1.7b-q8`, `qwen
 | `qwen3_8_27b_trellis_ig28-v2-huihui-abliterated.ninfer.conversion.json` | 340,043 | `8538a616e669fd99f341e46f56ca33677984bd2b31f414e16f9c3dc0e326078d` |
 | `qwen3_8_27b_trellis_ig28-v2-huihui-abliterated.ninfer` | 12,754,663,684 | `8075d0b73c367625b30b90a4d147182fd767ba76784f0080a784b3a0875fb329` |
 
+## qwen4-35b-a3b
+
+[`gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis) at revision `d3144f025312f89092fb8e43b1a87eb8016a0223`, 27,423,106,707 bytes in 1 file.
+
+| File | Bytes | SHA-256 |
+|---|---|---|
+| `qwen4_35b_a3b.ignis` | 27,423,106,707 | `4122a420f7eef61df9daee120b0be4f0a567f88e1547af2ca880bf57b748b741` |
+
 ## qwen3-asr-1.7b
 
 [`gpillon/Qwen3-ASR-1.7B-GGUF-ignis`](https://huggingface.co/gpillon/Qwen3-ASR-1.7B-GGUF-ignis) at revision `f8a5263e398c1b3606abedc6b9c74dcbced9f93f`, 1,638,144,608 bytes in 2 files.
@@ -175,7 +185,7 @@ The speech models and the diarizer (`qwen3-asr-1.7b`, `qwen3-asr-1.7b-q8`, `qwen
 
 ## nemotron-3-diarization
 
-[`gpillon/Nemotron-3-Diarization-GGUF-ignis`](https://huggingface.co/gpillon/Nemotron-3-Diarization-GGUF-ignis) at revision `d46d59d03be709db18e223b6bf92e8c32d14f422`, 198,805,760 bytes in 1 files.
+[`gpillon/Nemotron-3-Diarization-GGUF-ignis`](https://huggingface.co/gpillon/Nemotron-3-Diarization-GGUF-ignis) at revision `d46d59d03be709db18e223b6bf92e8c32d14f422`, 198,805,760 bytes in 1 file.
 
 | File | Bytes | SHA-256 |
 |---|---|---|

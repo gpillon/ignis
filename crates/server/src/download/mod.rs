@@ -740,7 +740,8 @@ mod tests {
     /// with no artifact named, under `rtx-24gb`, serves the 27B's default id
     /// from the 16 GB entry, which states no generation, under its own id, and
     /// one naming Swift 1.5 from Swift's 16 GB build (GitHub #529); one naming
-    /// Flash-Next or the image model is refused before anything is fetched, by
+    /// Flash-Next, the image model or Qwen4-35B-A3B (GitHub #808) is refused
+    /// before anything is fetched, by
     /// generation, naming the card and its capability.
     #[test]
     fn a_start_on_an_rtx_3090_serves_the_16gb_entry_and_refuses_the_blackwell_only_ones() {
@@ -755,12 +756,52 @@ mod tests {
         assert_eq!(serving.model, "qwen3.8-27b-16g");
         let options = start_config_reading(&["--model-id", "swift-1.5-27b"], Card::Read(rtx_3090()));
         assert_eq!(start_model(&catalog, &options.model, options.card()).unwrap(), "swift-1.5-27b-16g");
-        for model in ["qwen3.8-flash-next", "ignis-image-2.1-turbo"] {
+        for model in ["qwen3.8-flash-next", "ignis-image-2.1-turbo", "qwen4-35b-a3b"] {
             let options = start_config_reading(&["--model-id", model], Card::Read(rtx_3090()));
             let refusal = start_model(&catalog, &options.model, options.card()).unwrap_err();
             assert_eq!(refusal.code(), "model_above_gpu_generation", "{model}");
             assert!(refusal.to_string().contains("NVIDIA GeForce RTX 3090 (compute capability 8.6), is of the Ampere generation"), "{refusal}");
         }
+    }
+
+    /// GitHub #808, `main`'s start path on an RTX 5090: a start naming
+    /// `qwen4-35b-a3b` and no artifact finds the catalog entry's one `.ignis`
+    /// file under `--download-path`, asks nothing, and prepares the model from
+    /// it under its own id, with no sidecar beside it (the reduced model the
+    /// converter wrote, repacked as one file under the entry's name). A start
+    /// naming no model still serves the 27B, the default: Qwen4-35B-A3B's file
+    /// on disk changes nothing, and the 27B's is what it fetches.
+    #[test]
+    fn a_start_naming_qwen4_35b_a3b_loads_its_ignis_file_from_the_download_path() {
+        use ignis_artifact::ignis::pack::{repack, Layout, Repack};
+        let catalog = catalog::testing::built_in();
+        let entry = catalog.entry("qwen4-35b-a3b").expect("built in");
+        let converted = crate::load::tests::qwen4_artifact("start-from-catalog");
+        let dir = converted.0.parent().unwrap().join("models");
+        std::fs::create_dir(&dir).unwrap();
+        let options = Repack { main: converted.0.clone(), companions: Vec::new(), smallest_card_gb: 32, version: 1, date: "2026-12-05".into() };
+        let file = repack(&options, &entry.artifact_path(&dir), Layout::One, &mut |_| {}).expect("it repacks");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "one file, no sidecar");
+
+        let dir_text = dir.display().to_string();
+        let options = start_config_with(&["--model-id", "qwen4-35b-a3b", "--profile", "none", "--download-path", &dir_text], crate::config::profile::RTX_5090_TOTAL_BYTES);
+        let served = start_model(&catalog, &options.model, options.card()).unwrap();
+        assert_eq!(served, "qwen4-35b-a3b");
+        let mut named = settings(&served, &options.model_download_path);
+        named.catalog = &catalog;
+        let ArtifactSource::Use(path) = artifact_source(&named, |path| path.exists(), never_asked) else { panic!("on disk") };
+        assert_eq!(path, file);
+        let options = served_start_options(options.clone(), &served, Some(&path), &catalog, options.card(), &|_| panic!("its own entry")).unwrap();
+        let prepared = crate::load::prepare_model(&options, &path).unwrap_or_else(|refused| panic!("{refused}"));
+        assert_eq!((prepared.family, prepared.model.as_str()), (ModelFamily::Qwen4_35bA3b, "qwen4-35b-a3b"));
+
+        let options = start_config_with(&["--download-path", &dir_text], crate::config::profile::RTX_5090_TOTAL_BYTES);
+        let served = start_model(&catalog, &options.model, options.card()).unwrap();
+        assert_eq!(served, "qwen3.8-27b", "the default model");
+        let mut default = settings(&served, &options.model_download_path);
+        default.catalog = &catalog;
+        let ArtifactSource::Download { entry, .. } = artifact_source(&default, |path| path.exists(), |_, _| None) else { panic!("fetched") };
+        assert_eq!((entry.id.as_str(), entry.artifact.as_str()), ("qwen3.8-27b", "qwen3_8_27b_nvfp4full-v2.ninfer"));
     }
 
     /// ADR 0064: a start whose model no entry loads on this card is

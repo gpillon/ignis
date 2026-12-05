@@ -472,9 +472,10 @@ with MTP on is the same as with it off, up to near-ties, as for text.
 ## MTP, for Qwen4-35B-A3B
 
 From 0.11.3, [Qwen4-35B-A3B](models-and-artifacts.md#qwen4-35b-a3b) drafts with
-its own MTP head too: one layer, like Flash-Next's, in a companion container
-beside the artifact, `qwen4_35b_a3b_mtp_3p0-v2.ninfer`. Nothing downloads it yet,
-as nothing downloads the artifact.
+its own MTP head too: one layer, like Flash-Next's, the `mtp` part of the
+model's `.ignis` file, so the catalog's download brings it with the model; a
+`.ninfer` artifact of the model takes it from a companion container beside it,
+`qwen4_35b_a3b_mtp_3p0-v2.ninfer`.
 
 The `rtx5090` profile turns it on, at 2 draft tokens: on that card it decodes
 1.65 times as fast as speculation off at one lane, 1.44 at two and 1.22 at four,

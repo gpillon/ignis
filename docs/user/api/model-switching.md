@@ -8,7 +8,7 @@ sidebar:
 `POST /v1/models/switch` with `{"artifact": "<path>", "model": "<id>"}` — or
 with `{"model": "<id>"}` alone, see below — moves
 the running server to another model — the 27B to Qwen3.8-Flash-Next and back,
-or, from 0.11.3, to a local [Qwen4-35B-A3B](../concepts/models-and-artifacts.md#qwen4-35b-a3b) —
+or, from 0.11.3, to [Qwen4-35B-A3B](../concepts/models-and-artifacts.md#qwen4-35b-a3b) —
 without a restart. It answers `202 {"status": "switching", "from", "to"}` at
 once; a second switch while one runs is a `409 switch_in_progress`.
 

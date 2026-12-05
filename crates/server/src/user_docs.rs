@@ -210,11 +210,12 @@ pub fn models() -> String {
         let _ = writeln!(out, "## {}\n", entry.id);
         let _ = writeln!(
             out,
-            "[`{repo}`](https://huggingface.co/{repo}) at revision `{rev}`, {bytes} bytes in {n} files.\n",
+            "[`{repo}`](https://huggingface.co/{repo}) at revision `{rev}`, {bytes} bytes in {n} file{s}.\n",
             repo = entry.repo,
             rev = entry.revision,
             bytes = thousands(entry.total_bytes()),
-            n = entry.files.len()
+            n = entry.files.len(),
+            s = if entry.files.len() == 1 { "" } else { "s" }
         );
         let _ = writeln!(out, "| File | Bytes | SHA-256 |\n|---|---|---|");
         for file in entry.files_by_size() {
@@ -638,6 +639,9 @@ mod tests {
         assert!(page.contains("| License |"), "{page}");
         assert!(page.contains("[`qwen-community-1.0`](https://huggingface.co/gpillon/Qwen3.8-Flash-Next-trellis-a25-ignis/blob/6457921d4e2d4869452b373053b0374381046ba2/LICENSE)"));
         assert!(page.contains("[`openmdw-1.1`]"));
+        // An entry of one file says so in the singular (GitHub #808).
+        assert!(page.contains("`d3144f025312f89092fb8e43b1a87eb8016a0223`, 27,423,106,707 bytes in 1 file.\n"), "{page}");
+        assert!(page.contains("19,406,949,449 bytes in 2 files.\n"), "{page}");
     }
 
     /// The built-in models page says where each model loads: a row per text
@@ -686,7 +690,7 @@ mod tests {
         let swift = "served by `swift-1.5-27b-16g`";
         assert_eq!(row("swift-1.5-27b"), format!("| `swift-1.5-27b` | loads | loads | {swift} | {class} | {swift} | {both} | {swift} | {swift} | {both} |"));
         assert_eq!(row("swift-1.5-27b-16g"), format!("| `swift-1.5-27b-16g` | loads | loads | loads | {class} | loads | {class} | loads | loads | {class} |"), "GitHub #529");
-        for id in ["qwen3.8-flash-next", "ignis-image-2.1-turbo"] {
+        for id in ["qwen3.8-flash-next", "ignis-image-2.1-turbo", "qwen4-35b-a3b"] {
             assert_eq!(row(id), format!("| `{id}` | loads | loads | {class} | {class} | {both} | {both} | {both} | {both} | {both} |"));
         }
         assert!(!page.contains("| *Status* |"), "how far a card is verified stays on What it runs on: {page}");

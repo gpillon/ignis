@@ -601,7 +601,7 @@ mod tests {
             path.ends_with(&entry.artifact).then_some(ModelFamily::Qwen38_27b)
         };
         let rows = list_rows(&catalog, Path::new("m"), &sizes(&on), &family_of);
-        assert_eq!(rows.len(), 15);
+        assert_eq!(rows.len(), 16);
         assert_eq!(
             rows.iter().map(|row| (row.entry.id.as_str(), row.on_disk, row.family)).collect::<Vec<_>>(),
             [
@@ -615,6 +615,7 @@ mod tests {
                 ("swift-1.5-27b-16g", OnDisk::Absent, None),
                 ("qwen3.8-27b-12g", OnDisk::Absent, None),
                 ("qwen3.8-27b-abliterated-12g", OnDisk::Absent, None),
+                ("qwen4-35b-a3b", OnDisk::Absent, None),
                 ("qwen3-asr-1.7b", OnDisk::Absent, None),
                 ("qwen3-asr-1.7b-q8", OnDisk::Absent, None),
                 ("qwen3-asr-0.6b", OnDisk::Absent, None),
@@ -690,7 +691,7 @@ mod tests {
         assert_eq!(fetched(&catalog, &["QWEN3.8-27B", "qwen3.8-27b-16g"], false, sixteen), Ok(vec!["qwen3.8-27b-16g".to_owned()]));
         for card in [Some(&on(CardClass::Gb32)), None] {
             assert_eq!(fetched(&catalog, &["qwen3.8-27b"], false, card), Ok(vec!["qwen3.8-27b".to_owned()]), "{card:?}: nothing changes");
-            assert_eq!(fetched(&catalog, &[], true, card).unwrap().len(), 14, "{card:?}");
+            assert_eq!(fetched(&catalog, &[], true, card).unwrap().len(), 15, "{card:?}");
         }
     }
 
@@ -759,9 +760,9 @@ mod tests {
         let catalog = super::super::catalog::testing::built_in();
         let sixteen_gb = on(CardClass::Gb16);
         let sixteen = Some(&sixteen_gb);
-        let err = fetched(&catalog, &["qwen3.8-27b-16g", "qwen3.8-flash-next", "ignis-image-2.1-turbo"], false, sixteen).unwrap_err();
+        let err = fetched(&catalog, &["qwen3.8-27b-16g", "qwen3.8-flash-next", "ignis-image-2.1-turbo", "qwen4-35b-a3b"], false, sixteen).unwrap_err();
         assert!(err.starts_with("nothing fetched"), "{err}");
-        for said in ["qwen3.8-flash-next needs a 32 GB card", "ignis-image-2.1-turbo needs a 32 GB card", "16 GB class"] {
+        for said in ["qwen3.8-flash-next needs a 32 GB card", "ignis-image-2.1-turbo needs a 32 GB card", "qwen4-35b-a3b needs a 32 GB card", "16 GB class"] {
             assert!(err.contains(said), "{said}: {err}");
         }
         // `--all` names every entry, each through the same resolve step: the
@@ -790,7 +791,7 @@ mod tests {
         for id in ["swift-1.5-27b", "swift-1.5-27b-16g"] {
             assert_eq!(fetched(&catalog, &[id], false, card), Ok(vec!["swift-1.5-27b-16g".to_owned()]), "{id}");
         }
-        for id in ["qwen3.8-flash-next", "ignis-image-2.1-turbo"] {
+        for id in ["qwen3.8-flash-next", "ignis-image-2.1-turbo", "qwen4-35b-a3b"] {
             let err = fetched(&catalog, &[id], false, card).unwrap_err();
             for said in ["nothing fetched", id, "Blackwell generation", "NVIDIA GeForce RTX 3090 (compute capability 8.6), is of the Ampere generation"] {
                 assert!(err.contains(said), "{said}: {err}");
@@ -873,7 +874,7 @@ mod tests {
             let line = lines.iter().find(|line| line.split_whitespace().next() == Some(id)).unwrap_or_else(|| panic!("{id}: {text}"));
             line.split_whitespace().rev().nth(1).unwrap()
         };
-        for id in ["qwen3.8-27b", "qwen3.8-flash-next", "ignis-image-2.1-turbo", "swift-1.5-27b"] {
+        for id in ["qwen3.8-27b", "qwen3.8-flash-next", "ignis-image-2.1-turbo", "swift-1.5-27b", "qwen4-35b-a3b"] {
             assert_eq!(available(id), "no", "{id}: {text}");
         }
         for id in ["qwen3.8-27b-16g", "qwen3.8-27b-abliterated-16g", "swift-1.5-27b-16g", "qwen3-asr-1.7b", "nemotron-3-diarization"] {

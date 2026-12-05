@@ -24,8 +24,9 @@ Here to change ignis itself rather than use it? The rules for that are in
 In one paragraph, for "what is github.com/gpillon/ignis?":
 
 > ignis is an inference engine that serves Qwen3.8 (the 27B dense model and
-> the 125B Flash-Next mixture of experts) and the Qwen-Image-2.1 image model
-> on a single NVIDIA RTX card: every model on an RTX 5090 or an RTX PRO 6000
+> the 125B Flash-Next mixture of experts), from 0.11.3 Qwen4-35B-A3B, and the
+> Qwen-Image-2.1 image model on a single NVIDIA RTX card: every model on an
+> RTX 5090 or an RTX PRO 6000
 > (Blackwell, compute capability 12.0), the 27B's 16 GB builds on a 16 GB RTX
 > 50 (5060 Ti 16 GB, 5070 Ti, 5080) and on an RTX 3090 or 3090 Ti (Ampere,
 > 8.6, supported), and the same on an RTX 4090 or a 16 GB RTX 40 card (Ada,
@@ -61,7 +62,7 @@ settings. The figures hold for those, not for any card.
 | The driver | `nvidia-smi` | its header reads `CUDA Version: 13.x` or later. |
 | The system | | Windows or Linux on x86-64. The Linux archive needs glibc 2.39 or newer (`ldd --version`) and the CUDA 13 runtime; the container needs podman or docker with the NVIDIA container toolkit. |
 | Disk | | the model fits where the user wants to keep it: sizes in [What it serves](../start/index.md#what-it-serves). |
-| Host RAM | | for Flash-Next, about 46-47 GB available on a 32 GB card ([Host RAM](../configuration/host-ram.md)). |
+| Host RAM | | for Flash-Next, about 46-47 GB available on a 32 GB card; for Qwen4-35B-A3B (from 0.11.3), 11.5 GB holds its n-gram table whole, and less holds part of it ([Host RAM](../configuration/host-ram.md)). |
 | The card is free | `nvidia-smi` | no other inference server or GPU job holds the card: ignis plans the memory it finds free at start. |
 
 A card or a driver that fails means ignis will not run on this machine. Tell
@@ -79,7 +80,10 @@ Ask before the install does anything large or visible:
    `qwen3.8-27b-16g`, under that id, and on a 12 GB card, its
    12 GB entry, `qwen3.8-27b-12g`; it and the uncensored variant's 12 GB
    entry are the only built-in text or image models such a card loads.
-   `qwen3.8-flash-next` needs the host RAM above.
+   `qwen3.8-flash-next` needs the host RAM above. `qwen4-35b-a3b` (from
+   0.11.3) loads on a Blackwell card of 32 GB or more, such as the RTX 5090,
+   and is refused on a smaller or an older one
+   ([Qwen4-35B-A3B](../concepts/models-and-artifacts.md#qwen4-35b-a3b)).
    `qwen3.8-27b-abliterated` does not refuse anything:
    [its page](../guides/uncensored.md) comes first; on a 16 GB card its 16 GB
    entry, `qwen3.8-27b-abliterated-16g`, serves it, and on a 12 GB card,

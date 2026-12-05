@@ -1016,7 +1016,8 @@ mod tests {
     /// leave it out, a built-in one never does), the 32 GB one for each but
     /// the three 16 GB entries and the two 12 GB ones, and its generation by
     /// one rule (spec #474, ADR 0079): `blackwell` for an NVFP4 artifact,
-    /// Flash-Next and the image model, none for the trellis builds (Swift
+    /// Flash-Next, Qwen4-35B-A3B and the image model, none for the 27B's
+    /// trellis builds (Swift
     /// 1.5's since GitHub #529, the 12 GB 27B's by ADR 0098, and the
     /// uncensored variant's 12 GB build's as the 12 GB 27B's, spec #701). The
     /// trellis builds are the only ones with an alias: the 16 GB 27B's
@@ -1028,7 +1029,7 @@ mod tests {
     /// alias's, or the one it states — the abliterated 27B's, Swift's and
     /// their trellis builds', whose ids name none.
     #[allow(clippy::type_complexity)]
-    const RELEASES: [(&str, &str, &str, &str, u32, Option<GpuGeneration>, ModelFamily, &[&str], &[(&str, u64, &str)]); 10] = [
+    const RELEASES: [(&str, &str, &str, &str, u32, Option<GpuGeneration>, ModelFamily, &[&str], &[(&str, u64, &str)]); 11] = [
         (
             "qwen3.8-27b",
             "gpillon/Qwen3.8-27B-nvfp4full-dflash2-NInfer",
@@ -1229,6 +1230,19 @@ mod tests {
                     "8075d0b73c367625b30b90a4d147182fd767ba76784f0080a784b3a0875fb329",
                 ),
             ],
+        ),
+        // Qwen4-35B-A3B (spec #796, GitHub #808): its one `.ignis` file and no
+        // sidecar, the upload's hub commit.
+        (
+            "qwen4-35b-a3b",
+            "gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis",
+            "d3144f025312f89092fb8e43b1a87eb8016a0223",
+            "qwen4_35b_a3b.ignis",
+            32,
+            Some(GpuGeneration::Blackwell),
+            ModelFamily::Qwen4_35bA3b,
+            &[],
+            &[("qwen4_35b_a3b.ignis", 27_423_106_707, "4122a420f7eef61df9daee120b0be4f0a567f88e1547af2ca880bf57b748b741")],
         ),
     ];
 
@@ -1494,7 +1508,7 @@ mod tests {
         let json = serde_json::to_string(&Format::Yaml.read(OPERATOR).unwrap()).unwrap();
         let from_json = parse_operator(&json, Format::Json, "acme.catalog.json").expect("valid");
         assert_eq!(from_yaml, from_json);
-        assert_eq!(from_yaml.ids(), ["qwen3.8-27b", "qwen3.8-27b-abliterated", "qwen3.8-flash-next", "ignis-image-2.1-turbo", "qwen3.8-27b-16g", "qwen3.8-27b-abliterated-16g", "swift-1.5-27b", "swift-1.5-27b-16g", "qwen3.8-27b-12g", "qwen3.8-27b-abliterated-12g", "qwen3-asr-1.7b", "qwen3-asr-1.7b-q8", "qwen3-asr-0.6b", "nemotron-3-diarization", "acme-qwen3.8-27b-ft"]);
+        assert_eq!(from_yaml.ids(), ["qwen3.8-27b", "qwen3.8-27b-abliterated", "qwen3.8-flash-next", "ignis-image-2.1-turbo", "qwen3.8-27b-16g", "qwen3.8-27b-abliterated-16g", "swift-1.5-27b", "swift-1.5-27b-16g", "qwen3.8-27b-12g", "qwen3.8-27b-abliterated-12g", "qwen4-35b-a3b", "qwen3-asr-1.7b", "qwen3-asr-1.7b-q8", "qwen3-asr-0.6b", "nemotron-3-diarization", "acme-qwen3.8-27b-ft"]);
         let acme = from_yaml.entry("acme-qwen3.8-27b-ft").unwrap();
         assert_eq!(acme.layer, CatalogLayer::Operator);
         assert_eq!(acme.revision, "v1");
@@ -1681,6 +1695,7 @@ mod tests {
             ("swift-1.5-27b-16g", "swift-open-license-1.0", "https://huggingface.co/gpillon/Swift-1.5-Qwen3.8-27B-trellis-3bpw-ignis/blob/3fe94555a30b3df89a283bf61338281243642166/LICENSE"),
             ("qwen3.8-27b-12g", "apache-2.0", "https://huggingface.co/gpillon/Qwen3.8-27B-trellis-2.8bpw-ignis/blob/15333a0829f055e7ee25d6d5ef84fd8d521518c6/LICENSE"),
             ("qwen3.8-27b-abliterated-12g", "apache-2.0", "https://huggingface.co/gpillon/Qwen3.8-27B-trellis-2.8bpw-abliterated-ignis/blob/e8c856577476cedd7a0b762e8a13512bb4a2c089/LICENSE"),
+            ("qwen4-35b-a3b", "apache-2.0", "https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis/blob/d3144f025312f89092fb8e43b1a87eb8016a0223/LICENSE"),
             ("qwen3-asr-1.7b", "apache-2.0", "https://huggingface.co/gpillon/Qwen3-ASR-1.7B-GGUF-ignis/blob/f8a5263e398c1b3606abedc6b9c74dcbced9f93f/LICENSE"),
             ("qwen3-asr-1.7b-q8", "apache-2.0", "https://huggingface.co/gpillon/Qwen3-ASR-1.7B-GGUF-ignis/blob/f8a5263e398c1b3606abedc6b9c74dcbced9f93f/LICENSE"),
             ("qwen3-asr-0.6b", "apache-2.0", "https://huggingface.co/gpillon/Qwen3-ASR-0.6B-GGUF-ignis/blob/af02916ea7a532a667a907c2a163b16a8c04b433/LICENSE"),
@@ -2125,6 +2140,47 @@ mod tests {
             for id in ["qwen3.8-flash-next", "ignis-image-2.1-turbo"] {
                 assert_eq!(catalog.answering(id, card).map_err(|refusal| refusal.code()), Err("model_above_gpu_generation"), "{id} on {generation}");
             }
+        }
+    }
+
+    /// GitHub #808: Qwen4-35B-A3B's entry is its one `.ignis` file, of its own
+    /// family, for the 32 GB class and the Blackwell generation, as
+    /// Flash-Next's is: an RTX 5090 and a 96 GB Blackwell card load it. On every
+    /// other card it is unavailable, its own class or generation the reason,
+    /// and no entry answers to its id there, so a switch, a start or a
+    /// download naming it is refused before anything is fetched.
+    #[test]
+    fn qwen4_35b_a3b_is_one_ignis_file_a_32gb_blackwell_card_loads() {
+        let catalog = Catalog::built_in();
+        let entry = catalog.entry("qwen4-35b-a3b").expect("built in");
+        assert_eq!((entry.artifact.as_str(), entry.files.len(), entry.sidecar()), ("qwen4_35b_a3b.ignis", 1, None));
+        assert_eq!((entry.family(), entry.kind, entry.aliases.as_slice()), (Some(ModelFamily::Qwen4_35bA3b), None, &[][..]));
+        let license = entry.license.as_ref().map(|license| (license.id.as_str(), license.url.as_str()));
+        let url = "https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis/blob/d3144f025312f89092fb8e43b1a87eb8016a0223/LICENSE";
+        assert_eq!(license, Some(("apache-2.0", url)), "the LICENSE in its repo at the pinned revision");
+        assert_eq!(format!("{:.1}", entry.gib()), "25.5", "27.4 GB, the guide's size");
+        for card in [rtx_5090(), on(CardClass::Gb96)] {
+            assert_eq!(catalog.unavailable("qwen4-35b-a3b", Some(&card)), None, "{}", card.name);
+            assert_eq!(catalog.answering("qwen4-35b-a3b", Some(&card)), Ok(None), "{}", card.name);
+        }
+        let older = "needs a card of the Blackwell generation (RTX 50, RTX PRO) or newer (its catalog entry's generation)";
+        let class = "needs a 32 GB card or larger (its catalog entry's card_class)";
+        let mut cards: Vec<(CardReading, &str, &str)> = vec![
+            (on(CardClass::Gb24), "model_above_card_class", class),
+            (on(CardClass::Gb16), "model_above_card_class", class),
+            (rtx_3090(), "model_above_gpu_generation", older),
+            (rtx_4090(), "model_above_gpu_generation", older),
+        ];
+        cards.extend(twelve_gb_cards().into_iter().map(|card| match card.generation() {
+            Some(GpuGeneration::Blackwell) => (card, "model_above_card_class", class),
+            _ => (card, "model_above_gpu_generation", older),
+        }));
+        for (card, code, says) in cards {
+            let unavailable = catalog.unavailable("qwen4-35b-a3b", Some(&card)).unwrap_or_else(|| panic!("unavailable on {}", card.name));
+            assert_eq!((unavailable.code(), unavailable.served_by.as_deref()), (code, None), "{}", card.name);
+            let said = unavailable.to_string();
+            assert!(said.starts_with("qwen4-35b-a3b ") && said.contains(says), "{}: {said}", card.name);
+            assert_eq!(catalog.answering("qwen4-35b-a3b", Some(&card)).map_err(|refusal| refusal.code()), Err(code), "{}", card.name);
         }
     }
 

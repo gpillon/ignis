@@ -54,9 +54,9 @@ or not the part is used.
 From 0.11.3 ignis also loads a model kept as `.ignis`, a format that holds the
 whole model: the text weights, the MTP head, the vision encoder and what ignis
 otherwise reads from the files beside them. It needs no sidecar and no companion
-container. Every `.ninfer` artifact loads as before, and the catalog's models
-are still `.ninfer`. ignis tells the two apart by what is in the file, not by
-its name.
+container. Every `.ninfer` artifact loads as before. In the catalog,
+Qwen4-35B-A3B is one `.ignis` file, and every other model is still `.ninfer`.
+ignis tells the two apart by what is in the file, not by its name.
 
 - **One file or several.** A `.ignis` model can be one file, a file for each of
   its parts, or pieces of a given size. Keep them in one folder and point
@@ -92,7 +92,7 @@ n-gram table ([the format](../../formats/ignis-file.md)).
 |---|---|---|---|
 | Qwen3.8-27B | Dense, 64 layers: 16 full-attention layers and 48 linear-attention (GDN) layers | 18.1 GiB | Entirely in VRAM |
 | Qwen3.8-Flash-Next | 125B mixture of experts, 6B active per token, 48 layers, 512 routed experts per layer, 10 chosen per token | 68.2 GiB with its two companions | Trunk in VRAM; experts in a VRAM cache backed by host RAM |
-| Qwen4-35B-A3B (from 0.11.3) | Mixture of experts, 3B active per token, 40 layers, 256 routed experts per layer, 8 chosen per token | Your own: not in the catalog yet | Trunk and every expert in VRAM on a 32 GB card |
+| Qwen4-35B-A3B (from 0.11.3) | Mixture of experts, 3B active per token, 40 layers, 256 routed experts per layer, 8 chosen per token | 25.5 GiB, one `.ignis` file with its MTP head and vision tower | Trunk and every expert in VRAM on a 32 GB card |
 | Qwen-Image-2.1-Turbo | Image model: a Qwen3-VL text encoder, a 7B diffusion transformer and a VAE | 15.6 GiB | Reached by a switch; never loaded beside a text model |
 
 The family is not the same thing as the model name. Several artifacts can
@@ -171,14 +171,27 @@ dropped with a log line when a switch moves to the other family
 
 ### Qwen4-35B-A3B
 
-From 0.11.3 ignis serves Qwen4-35B-A3B, as `qwen4-35b-a3b`. It is **not in the
-catalog yet**: nothing downloads it, and you point the server at an artifact on
-your disk, with `--model-artifact` or with a
-[switch](../api/model-switching.md) that names its `artifact`. Its
+From 0.11.3 ignis serves Qwen4-35B-A3B, as `qwen4-35b-a3b`, from its built-in
+catalog: `ignis-server model download qwen4-35b-a3b` fetches it, and
+`ignis-server --model-id qwen4-35b-a3b` loads it, fetching it first when it is
+not under `--download-path` ([Get a model](../guides/models.md)). The entry is
+one `.ignis` file, its MTP head, vision tower and n-gram table inside it, for a
+card of the 32 GB class or larger and of the Blackwell generation, such as the
+RTX 5090. On any other card it is listed as unavailable, with the reason, and
+its download is refused before a byte is fetched
+([Where each model loads](../reference/models.md#where-each-model-loads)). Its
 architecture is Flash-Next's at smaller sizes, so its experts fit whole in a
 32 GB card's budget: they are then read straight into VRAM, and none has a copy
 in host RAM. The start's plan says how the card's memory is divided
 ([the VRAM plan](vram-plan.md)).
+
+What it needs beside the card:
+
+- **Disk**: 27 GB (25.5 GiB) for its file, under `--download-path`.
+- **Host RAM**: its n-gram table, 11.5 GB, held whole in RAM where the host has
+  room for it, and in part where it has less, the rest read from the file on
+  disk; images take 0.6 GB more
+  ([host RAM](../configuration/host-ram.md#host-ram-for-qwen4-35b-a3b)).
 
 It answers text and images on `/v1/chat/completions` and `/v1/responses`,
 with [its own reasoning efforts](reasoning.md#thinking-and-its-budget), and
@@ -195,8 +208,8 @@ refused, each with an error that names the model:
 | `/v1/decide`, `locate` questions included | `model_unsupported` |
 
 A conversation's next turn reads only what is new
-([prompt reuse](kv-cache-and-prompt-reuse.md)). Speculative decoding needs the model's
-[own MTP companion](speculative-decoding.md#mtp-for-qwen4-35b-a3b).
+([prompt reuse](kv-cache-and-prompt-reuse.md)). Speculative decoding uses the model's
+[own MTP head](speculative-decoding.md#mtp-for-qwen4-35b-a3b).
 
 Its settings are its own: a flag, an env var or a config section named
 `qwen435ba3b` sets a field for it alone
@@ -227,14 +240,15 @@ reports. It tells artifacts of one family apart: `qwen3.8-27b` and
 operator's `--model-id`, or the family's default when none is named.
 
 The **catalog** is the set of models the server knows how to fetch
-([ADR 0047](../../adr/0047-a-catalog-the-operator-can-extend.md)). Fourteen entries
+([ADR 0047](../../adr/0047-a-catalog-the-operator-can-extend.md)). Fifteen entries
 are built into the binary, each pinned file by file at a fixed revision of its
-Hugging Face repository: ten text and image models, `qwen3.8-27b`,
+Hugging Face repository: eleven text and image models, `qwen3.8-27b`,
 `qwen3.8-27b-16g`, `qwen3.8-27b-12g`, `qwen3.8-27b-abliterated`,
 `qwen3.8-27b-abliterated-16g`, `qwen3.8-27b-abliterated-12g`,
-`swift-1.5-27b`, `swift-1.5-27b-16g`, `qwen3.8-flash-next` and
-`ignis-image-2.1-turbo`, plus three speech models and a diarizer. Each of the
-ten states the smallest **card class** it loads on: 32 GB for all but the
+`swift-1.5-27b`, `swift-1.5-27b-16g`, `qwen3.8-flash-next`,
+`ignis-image-2.1-turbo` and, from 0.11.3, `qwen4-35b-a3b`, plus three speech
+models and a diarizer. Each of the
+eleven states the smallest **card class** it loads on: 32 GB for all but the
 three `-16g` entries, which load on 16 GB and answer to `qwen3.8-27b`, to
 `qwen3.8-27b-abliterated` and to `swift-1.5-27b` on a 16 or 24 GB card, and
 the two `-12g` entries, which load on 12 GB and answer to `qwen3.8-27b` and to
