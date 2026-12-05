@@ -49,6 +49,10 @@ with the top-64 scorer: its KLD is the quantization's own within 0.003 nats in e
 8192-token windows (code 0.0282 against 0.0281, prose 0.0389 against 0.0390), and 98.0% of the teacher-forced picks agree
 with the quantized reference.
 
+**On hq-e8-2b KV**, the served default, the same test (its KV format changed for one run, nothing judged) read code 0.0403
+and prose 0.0526 on the 8192-token windows, 0.012 and 0.014 nats above BF16 KV and above the rule's limits (0.0381 and
+0.0490), which are set for BF16 KV. The 2048-token windows read the same to the last digit on both formats.
+
 **Its size in VRAM.** The served load's plan states 3,211,771,392 bytes of non-expert weights and 12,130,058,240 of
 experts: 15,341,829,632 bytes, 14.3 GiB, with the MTP head and without the vision tower. The spec computed 14.6 GiB with
 the vision tower in it.
@@ -66,17 +70,19 @@ Observed:
   quantization's, not the engine's arithmetic.
 
 Inferred: with only its non-expert weights in FP8 the model is already 0.012-0.046 nats from the original, half of the
-whole distance in English and up to two thirds in prose, so more bits for the experts alone cannot recover that part.
+whole distance in English and two thirds in prose and code, so more bits for the experts alone cannot recover that part.
 
 ## Implications
 
 - The artifact is the one #804 to #809 build on.
-- The FP8 non-experts are the cheaper lever if the KLD must fall: 2.66 GiB of them.
+- The FP8 non-expert weights are the cheaper lever if the KLD must fall: 2.99 GiB of them, the MTP head included.
+- The served KV format is a second source of distance beside the weights, on prompts longer than one prefill chunk.
 
 ## Limits and unknowns
 
 - The MMLU-Pro proxy reads one letter after a prompt and is no benchmark score.
-- The engine was held on BF16 KV. The served default, hq-e8-2b, is another question.
+- The quality rule is held on BF16 KV. What hq-e8-2b costs past 8192 tokens was not measured; on the 27B it
+  [grew with the context](2026-09-24-kld-against-bf16.md).
 - No window is longer than 8192 tokens.
 
 ## Follow-ups
