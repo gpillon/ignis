@@ -631,7 +631,8 @@ __global__ void hc_up_reduce(const void *__restrict__ w, const __nv_bfloat16 *__
 // ---- the overlap route (fusion.h's HcOverlap) -----------------------------------------------
 //
 // The decode route's two launches at a model's geometry with FP8 projections, rewritten so no
-// load waits behind one it does not depend on (bench_flash_next_round_kernels, 2026-11-11). In
+// load waits behind one it does not depend on (#580's round-kernel bench on Flash-Next, 2026-11-11,
+// a tool of the research branch this tree does not carry). In
 // their SASS, hc_norm_down issues its weight loads only after the norm (a memory round trip and
 // three barriers) and then in four dependent waves, its writer CTA loads the block-inject weights
 // one vector at a time, and hc_up_reduce loads its weights one vector at a time after rebuilding
@@ -643,8 +644,9 @@ __global__ void hc_up_reduce(const void *__restrict__ w, const __nv_bfloat16 *__
 // (pdl_launch.cuh): it is resident while the down launch runs, fetches its weights then, and
 // waits for the down launch's results only when it reads them. Every value is computed by the
 // expressions of the kernels above in the same order: the same bits (test_flash_next_hc.cu holds
-// it at 1..8 rows). bench_flash_next_round_kernels, 2026-11-11, a layer's two mixes from DRAM: 1 row
-// 26.3 -> 16.1 us, 2 rows 31.0 -> 22.6, 3 rows 38.2 -> 25.3, 4 rows 45.3 -> 27.7, 8 rows 61.4 -> 40.2.
+// it at 1..8 rows, at both models' geometries). That bench, Flash-Next, a layer's two mixes from
+// DRAM: 1 row 26.3 -> 16.1 us, 2 rows 31.0 -> 22.6, 3 rows 38.2 -> 25.3, 4 rows 45.3 -> 27.7, 8 rows
+// 61.4 -> 40.2; Qwen4-35B-A3B is measured served (#819).
 
 // The geometries the route is written for (flash_next_internal.h's contract: 4 streams; Flash-Next's
 // 2560 wide at rank 320, Qwen4-35B-A3B's 2048 at rank 256, GitHub #819): a thread's elements of a
@@ -1160,7 +1162,7 @@ static_assert(kDecodeRows * FlashNextOverlap::kHidden * sizeof(__nv_bfloat16) +
               "the overlap route's rows outgrow the default dynamic shared memory");
 
 // The rows up to which the overlap route's up launch is a programmatic dependent of its down
-// launch: it pays at one row and loses at three and eight (bench_flash_next_round_kernels,
+// launch: it pays at one row and loses at three and eight on Flash-Next (#580's round-kernel bench,
 // 2026-11-11, a run of its own and not the one the route's figures above come from, so its plain
 // figures at 3 and 8 rows differ from those by up to 0.6 us: us a layer's two mixes with the
 // dependency against without it, 1 row 15.98 against 17.79, 3 rows 26.68 against 24.93, 8 rows
