@@ -30,8 +30,8 @@ Flash-Next's hidden width, half the 27B's. Flash-Next takes images with the 27B'
   costs while serving: an encode, like any prefill, starts with a hand-back: the ring's lent slots go back, so the
   decode after it misses what a cache that never lent would. The tower and the embedding pool follow ADR 0075's
   residency, `host` on the RTX 5090's profile, so a vision load with no image in flight costs no VRAM.
-- **Vision stays a load option, off by default**: the vision and media fields apply to both text families, each
-  family its own, and the built-in profiles turn vision on for the 27B only. A start or a switch that asks for it
+- **Vision stays a load option, off by default**: the vision and media fields apply to every text family, each
+  family its own, and the built-in profiles turn vision on for the 27B, and `rtx5090` for Qwen4-35B-A3B too. A start or a switch that asks for it
   without the companion is refused naming the file, before anything is torn down.
 - **A switch carries the vision of the model it replaces**, to the target's own vision settings, unless vision is
   named off for the target itself, which wins; naming it off for every model does not stop the carry. A model
@@ -43,6 +43,11 @@ Flash-Next's hidden width, half the 27B's. Flash-Next takes images with the 27B'
   attention and the indexer, exact against the reference implementation on synthetic tensors; and accuracy on images
   with known answers, reported beside the 27B's. A KLD against BF16 on image prompts runs only if those raise an
   alarm ([the results](../findings/2026-11-10-flash-next-images-checked-without-the-bf16-checkpoint.md)).
+- **Qwen4-35B-A3B's tower follows the same rules** (GitHub #827): a companion of its own, the `vision` part of its
+  `.ignis` file, every matrix W8, held to its main container by its own pair pin and checked against its BF16 tower
+  on Flash-Next's tower's error as the bar. Its load holds every expert (ADR 0054), so there is no ring: the prefill
+  scratch alone bounds the item, and at the `rtx5090` profile's whole context it holds the processor's largest, so
+  that profile's vision load plans what its text load plans and turns vision on.
 
 ## Considered Options
 

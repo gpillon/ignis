@@ -2274,6 +2274,8 @@ mod tests {
     /// Flash-Next does, and on the RTX 5090's profile Qwen4-35B-A3B's own is
     /// on: its companion missing, the switch is refused by its file's name
     /// before anything is prepared; named off for it, nothing asks for one.
+    // The reduced artifact is the load tests' helper, built without `cuda`.
+    #[cfg(not(feature = "cuda"))]
     #[test]
     fn a_switch_to_qwen4_35b_a3b_without_its_companion_is_refused_by_name() {
         use ignis_artifact::packer::QWEN4_35B_A3B_VISION_ARTIFACT_FILE_NAME;
