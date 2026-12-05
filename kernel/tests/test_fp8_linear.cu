@@ -9,7 +9,11 @@
 //            each, bit for bit, 1..8 tokens; and its refusals.
 //   paired   (GitHub #678) the grouped GEMV's paired form against its one-row form, bit for bit,
 //            1..8 tokens, at the 27B's q | k | gate | v and at four other column widths; and its
-//            refusal past 6144 columns.
+//            refusal past 6144 columns. GitHub #819: at Flash-Next's and Qwen4-35B-A3B's grouped
+//            projections and one-segment widths, which the form's sized kernels take (2, 5 or 8
+//            chunks a lane); and ignis_fp8_linear's and ignis_fp8_linear_swiglu's GEMV route, whose
+//            paired form (the default) is held to the one-row form IGNIS_FP8_GEMV_PAIRED=0 names,
+//            byte for byte, the paired launches counted, with the switch's refusal of any other value.
 //   add      (GitHub #341) the residual add on both routes against BF16(residual + the fp32
 //            linear), bit for bit.
 //   quantize (GitHub #341) a BF16 weight to the row-scale-v1 payload, every code and scale
@@ -27,6 +31,11 @@
 #include "ignis_fp8_linear.h"
 #include "ignis_moe.h"
 #include "moe_fixture.h"
+
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -231,6 +240,90 @@ void paired_refusal() {
         "fp8 grouped GEMV paired: 7168 columns refused");
 }
 
+// Sets (or, with null, removes) a variable in the operating system's environment, where the leaf's
+// measurement switches are read (process_environment.h).
+void set_environment(const char *name, const char *value) {
+#ifdef _WIN32
+  SetEnvironmentVariableA(name, value);
+#else
+  if (value != nullptr) {
+    setenv(name, value, 1);
+  } else {
+    unsetenv(name);
+  }
+#endif
+}
+
+// GitHub #819: ignis_fp8_linear (`swiglu` false) or ignis_fp8_linear_swiglu over [rows][cols] at
+// 1..8 tokens, the GEMV route's paired form (IGNIS_FP8_GEMV_PAIRED unset) against its one-row form
+// (`0`), byte for byte, every output poisoned first; fp32 outputs at even token counts for the
+// linear. `paired`: whether the paired form takes these columns (one paired launch a call), else
+// neither run launches it.
+void paired_route_arm(int rows, int cols, bool swiglu, bool paired, const std::string &what) {
+  const Fp8Matrix g = make_fp8(static_cast<uint32_t>(6100 + cols), rows, cols, 0.004f);
+  const Fp8Matrix u = make_fp8(static_cast<uint32_t>(6200 + cols), rows, cols, 0.004f);
+  DeviceBytes dg(g.payload.size()), du(u.payload.size());
+  upload(dg, g.payload);
+  upload(du, u.payload);
+  for (int tokens = 1; tokens <= IGNIS_FP8_GEMV_MAX_TOKENS; ++tokens) {
+    const bool f32_out = !swiglu && tokens % 2 == 0;
+    std::vector<uint16_t> x(static_cast<std::size_t>(tokens) * cols);
+    for (std::size_t i = 0; i < x.size(); ++i) x[i] = f32_to_bf16(hash_uniform(86, i, 2.0f));
+    DeviceBytes dx(x.size() * 2);
+    upload(dx, x);
+    const std::size_t bytes = static_cast<std::size_t>(tokens) * rows * (f32_out ? 4 : 2);
+    std::vector<uint8_t> out[2];
+    uint64_t launches[2] = {};
+    for (int form = 0; form < 2; ++form) {  // 0: paired (unset), 1: one-row (`0`)
+      set_environment("IGNIS_FP8_GEMV_PAIRED", form == 0 ? nullptr : "0");
+      DeviceBytes dy(bytes);
+      MOE_CUDA(cudaMemset(dy.p, 0xFF, bytes));
+      const uint64_t before = ignis_fp8_linear_paired_launches();
+      if (swiglu) {
+        MOE_RC(ignis_fp8_linear_swiglu(dg.p, du.p, rows, cols, dx.p, tokens, dy.p, nullptr));
+      } else {
+        MOE_RC(ignis_fp8_linear(dg.p, rows, cols, dx.p, tokens, dy.p, f32_out ? 1 : 0, nullptr));
+      }
+      launches[form] = ignis_fp8_linear_paired_launches() - before;
+      MOE_CUDA(cudaDeviceSynchronize());
+      out[form] = download<uint8_t>(dy.p, bytes);
+    }
+    set_environment("IGNIS_FP8_GEMV_PAIRED", nullptr);
+    const std::string name = what + " x " + std::to_string(tokens) + (f32_out ? " (fp32)" : " (bf16)");
+    check(out[0] == out[1], name + ": the paired route's bytes are the one-row route's");
+    check(launches[0] == (paired ? 1U : 0U) && launches[1] == 0,
+          name + ": " + (paired ? "one paired launch, none under IGNIS_FP8_GEMV_PAIRED=0" : "no paired launch") +
+              " (got " + std::to_string(launches[0]) + " and " + std::to_string(launches[1]) + ")");
+  }
+  std::printf("  %s route %s x 1..8 tokens: paired against one-row, byte for byte (%s)\n", swiglu ? "swiglu" : "linear",
+              what.c_str(), paired ? "paired" : "one-row either way");
+}
+
+// GitHub #819: the switch's spellings: `1` is the default's, any other value refuses a GEMV call by
+// name and ignis_fp8_linear_paired_form says so; the MMA route does not read it.
+void paired_switch_arm() {
+  const int rows = 64, cols = 2560;
+  const Fp8Matrix m = make_fp8(6300, rows, cols, 0.004f);
+  DeviceBytes dw(m.payload.size()), dx(static_cast<std::size_t>(16) * cols * 2), dy(static_cast<std::size_t>(16) * rows * 4);
+  upload(dw, m.payload);
+  MOE_CUDA(cudaMemset(dx.p, 0, dx.bytes));
+  check(ignis_fp8_linear_paired_form() == 1, "paired switch: unset is the paired form");
+  set_environment("IGNIS_FP8_GEMV_PAIRED", "1");
+  check(ignis_fp8_linear_paired_form() == 1, "paired switch: `1` is the paired form");
+  set_environment("IGNIS_FP8_GEMV_PAIRED", "0");
+  check(ignis_fp8_linear_paired_form() == 0, "paired switch: `0` is the one-row form");
+  set_environment("IGNIS_FP8_GEMV_PAIRED", "yes");
+  check(ignis_fp8_linear_paired_form() < 0 &&
+            std::strstr(ignis_fp8_linear_last_error(), "IGNIS_FP8_GEMV_PAIRED") != nullptr,
+        "paired switch: another value is refused by name");
+  check(ignis_fp8_linear(dw.p, rows, cols, dx.p, 1, dy.p, 0, nullptr) != 0 &&
+            std::strstr(ignis_fp8_linear_last_error(), "IGNIS_FP8_GEMV_PAIRED") != nullptr,
+        "paired switch: another value refuses a GEMV call by name");
+  check(ignis_fp8_linear(dw.p, rows, cols, dx.p, 16, dy.p, 0, nullptr) == 0, "paired switch: the MMA route does not read it");
+  set_environment("IGNIS_FP8_GEMV_PAIRED", nullptr);
+  MOE_CUDA(cudaDeviceSynchronize());
+}
+
 // GitHub #341: the residual add against the fp32 linear plus the add on the host, bit for bit, on
 // both routes.
 void linear_add_arm(int tokens) {
@@ -356,7 +449,36 @@ int main() {
   paired_arm({2560}, 640, "[2560][640]");
   paired_arm({512}, 4096, "[512][4096]");
   paired_arm({5120}, 6144, "[5120][6144]");
+  // GitHub #819: the grouped projections of Flash-Next's and Qwen4-35B-A3B's decode rounds (GDN's four,
+  // QSA's three) and their one-segment widths on the sized kernels (2048, 2560, 4096 columns; the
+  // shared expert's down projection at 512 and 640).
+  paired_arm({10240, 6144, 48, 48}, 2560, "Flash-Next GDN [16480][2560]");
+  paired_arm({8192, 4096, 32, 32}, 2048, "Qwen4 GDN [12352][2048]");
+  paired_arm({12288, 512, 512}, 2560, "Flash-Next q|k|v [13312][2560]");
+  paired_arm({8192, 512, 512}, 2048, "Qwen4 q|k|v [9216][2048]");
+  paired_arm({2048}, 4096, "[2048][4096]");
+  paired_arm({2048}, 512, "[2048][512]");
   paired_refusal();
+  // ignis_fp8_linear's and ignis_fp8_linear_swiglu's GEMV route: this model's shared expert (gate
+  // and up over hidden, down over the intermediate), its out projections (6144 / 4096 columns),
+  // the 27B's 5120-wide rows, and widths the paired form leaves to the one-row route.
+  paired_route_arm(kGeometry.intermediate, kGeometry.hidden, false, true, "shared up");
+  paired_route_arm(kGeometry.hidden, kGeometry.intermediate, false, true, "shared down");
+  paired_route_arm(kGeometry.hidden, 6144, false, true, "[hidden][6144]");
+  paired_route_arm(kGeometry.hidden, 4096, false, true, "[hidden][4096]");
+  paired_route_arm(1024, 5120, false, true, "[1024][5120]");
+  // Rows whose last batch runs past them: 2048 and 1088 columns in the 5-chunk kernel, 3072 and
+  // 4032 in the 8-chunk one, whose second batch of 6 holds 0 and 2 chunks of the row; 1088 and 4032
+  // end in a chunk only some lanes hold.
+  paired_route_arm(256, 2048, false, true, "[256][2048]");
+  paired_route_arm(128, 1088, false, true, "[128][1088]");
+  paired_route_arm(256, 3072, false, true, "[256][3072]");
+  paired_route_arm(128, 4032, false, true, "[128][4032]");
+  paired_route_arm(64, 7168, false, false, "[64][7168]");
+  paired_route_arm(kGeometry.intermediate, kGeometry.hidden, true, true, "shared gate|up");
+  paired_route_arm(256, 640, true, false, "[256][640]");
+  paired_route_arm(256, 3072, true, false, "[256][3072]");
+  paired_switch_arm();
   quantize_arm(64, 5120);
   quantize_arm(16, 6144);
   quantize_arm(3, 2560);

@@ -33,6 +33,7 @@
 #include "hc.h"
 #include "indexer.h"
 #include "qsa.h"
+#include "qsa_decode.h"
 #include "mtp.h"
 #include "qsa_sparse.h"
 #include "verify.h"
@@ -443,10 +444,17 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
           scratch.alloc_bytes(static_cast<std::size_t>(rows) * g.selection_width() * sizeof(int32_t)).data);
       selection.counts =
           static_cast<int32_t *>(scratch.alloc_bytes(static_cast<std::size_t>(rows) * sizeof(int32_t)).data);
-      if (fn_indexer_select(ctx, attention_ordinal, layer.qsa.indexer, batch, x, selection, scratch, stream) != 0) {
+      // A decode or verify call the QSA half takes runs it on the side branch, idle until the MoE's
+      // fork (fusion.h's QsaBranch and QsaBranchVerify, qsa_decode.h); every other call (a prefill
+      // chunk of several tokens, BF16 K/V, a context at or below the dense threshold, ...) as before.
+      if (fn_qsa_decode_half_admits(ctx, attention_ordinal, layer.qsa, batch)) {
+        if (fn_qsa_decode_half(ctx, attention_ordinal, layer.qsa, batch, x, selection, y, scratch, stream,
+                               fn.shared_branch) != 0) {
+          return fail(where + " QSA half", fn_last_error());
+        }
+      } else if (fn_indexer_select(ctx, attention_ordinal, layer.qsa.indexer, batch, x, selection, scratch, stream) != 0) {
         return fail(where + " indexer", fn_last_error());
-      }
-      if (fn_qsa_attention(ctx, attention_ordinal, layer.qsa, batch, x, selection, y, scratch, stream) != 0) {
+      } else if (fn_qsa_attention(ctx, attention_ordinal, layer.qsa, batch, x, selection, y, scratch, stream) != 0) {
         return fail(where + " attention", fn_last_error());
       }
       ++attention_ordinal;
@@ -896,6 +904,12 @@ int32_t finish_load(ignis_model &model, std::string *error) {
   // The MoE ops and the FP8 linear configure the device once, here, outside any capture.
   if (ignis_moe_prepare(&moe) != 0) {
     *error = std::string("ignis_moe_prepare: ") + ignis_moe_last_error();
+    return -1;
+  }
+  // GitHub #819: the FP8 GEMV's measurement switch, which every FP8 call of a GEMV's width reads
+  // again: a value it does not know refuses the load by name.
+  if (ignis_fp8_linear_paired_form() < 0) {
+    *error = ignis_fp8_linear_last_error();
     return -1;
   }
   if (!check_cuda(cudaStreamCreate(&model.stream), "cudaStreamCreate", error)) {

@@ -31,6 +31,11 @@ std::size_t fn_hc_mix_scratch_bytes(const Geometry &g, int32_t rows);
 // IGNIS_FN_HC_FUSED=0 is set at the first mix.
 void fn_hc_set_decode_fused(bool on);
 
+// For the tests (GitHub #819): off, the overlap route's (fusion.h's HcOverlap) up launch is a plain
+// launch at every width, the route a card below compute capability 9.0 runs; on (the default), a
+// programmatic dependent of its down launch at one row where the device has them.
+void fn_hc_set_overlap_dependent(bool on);
+
 // hidden_s += y * inj_s for every stream, in place, in BF16 (each product and
 // each sum rounded, as the reference's bf16 ops do).
 int32_t fn_hc_inject(const Geometry &g, const void *y, const float *inj, int32_t rows, void *hidden,

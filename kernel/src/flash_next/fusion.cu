@@ -1,4 +1,5 @@
-// ignis kernel leaf -- the switches of GitHub #306's decode fusions (OURS, ADR 0043). See fusion.h.
+// ignis kernel leaf -- the switches of the Flash-Next decode round's routes (OURS, ADR 0043). See
+// fusion.h.
 
 #include "fusion.h"
 
@@ -14,7 +15,8 @@ constexpr int32_t kCount = static_cast<int32_t>(Fusion::kCount);
 
 constexpr const char *kEnv[] = {"IGNIS_FN_HC_FUSED",  "IGNIS_FN_INJECT_FUSED", "IGNIS_FN_SCORE_FUSED",
                                 "IGNIS_FN_GDN_FUSED", "IGNIS_FN_ROUTE_FUSED",  "IGNIS_FN_QSA_FUSED",
-                                "IGNIS_FN_STAGING_FUSED"};
+                                "IGNIS_FN_STAGING_FUSED", "IGNIS_FN_QSA_BRANCH_FUSED", "IGNIS_FN_GDN_CHAIN_FUSED",
+                                "IGNIS_FN_HC_OVERLAP_FUSED", "IGNIS_FN_QSA_BRANCH_VERIFY", "IGNIS_FN_GDN_CHAIN_VERIFY"};
 static_assert(sizeof(kEnv) / sizeof(kEnv[0]) == kCount, "every fusion names its environment variable");
 
 // kUnread (zero-initialized, so a fusion added later starts there too) until the first read

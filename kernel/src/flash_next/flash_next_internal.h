@@ -61,6 +61,7 @@
 
 #pragma once
 
+#include "ignis_fp8_linear.h"
 #include "ignis_model.h"
 #include "ignis_moe.h"
 #include "ignis_seq.h"
@@ -202,6 +203,13 @@ struct Linear {
 // commit; until it lands a slice's test may shim it over ignis_fp8_linear.]
 int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_f32,
                   ninfer::DeviceArena &scratch, cudaStream_t stream);
+
+// GitHub #819: FP8 row-scale linears of one x in one GEMV launch (ignis_fp8_linear_grouped's
+// segments, BF16 out, 1..IGNIS_FP8_GEMV_MAX_TOKENS rows) in the form IGNIS_FP8_GEMV_PAIRED names:
+// the paired form (ignis_fp8_linear_grouped_paired) unless `0` names the one-row one, the same bits
+// either way. 0, or -1 with fn_set_error. [linear.cu]
+int32_t fn_linear_grouped(const ignis_fp8_segment *segments, uint32_t count, int32_t cols, const void *x, int32_t rows,
+                          cudaStream_t stream);
 
 // A GDN layer's own weights (between its HC mix and inject).
 struct GdnWeights {

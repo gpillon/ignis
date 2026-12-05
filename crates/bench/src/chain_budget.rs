@@ -29,7 +29,9 @@ const GROUPS: [(&str, &[&str]); 11] = [
     ("KV cache: encoding", &["append_hq", "append_blocks", "append_tail", "slot_copy"]),
     ("KV cache: reading", &["hq_rows"]),
     ("hyper-connections", &["::hc_"]),
-    ("dense matrices in FP8", &["fp8_"]),
+    // The GDN decode chain's projections and out projection (GitHub #819) are its FP8 GEMVs, the
+    // convolution and the gating riding the first one's epilogue.
+    ("dense matrices in FP8", &["fp8_", "flash_next::gdn::<unnamed>::proj_", "flash_next::gdn::<unnamed>::out_"]),
     ("experts: which are on the card", &["rank_lookahead", "resolve_", "copy_jobs"]),
     ("experts", &["ignis_moe::"]),
     ("GDN layers", &["flash_next::gdn::", "gated_delta_net", "l2norm"]),
@@ -393,6 +395,16 @@ mod tests {
         let shares = shares((HEADER.to_string() + &rows.concat()).as_bytes()).unwrap();
         assert_eq!(shares.reading, [("dense matrices in FP8".to_string(), 0.75), ("attention".to_string(), 0.25)]);
         assert_eq!(shares.writing.len(), 2);
+    }
+
+    #[test]
+    fn the_gdn_chains_gemvs_are_dense_matrices_and_its_recurrence_a_gdn_layer() {
+        let dims = "ignis::flash_next::gdn::<unnamed>::Dims<(int)2048, (int)32>";
+        assert_eq!(group_of(&format!("ignis::flash_next::gdn::<unnamed>::proj_kernel<{dims}, (bool)1>")), "dense matrices in FP8");
+        assert_eq!(group_of(&format!("ignis::flash_next::gdn::<unnamed>::out_kernel<{dims}>")), "dense matrices in FP8");
+        assert_eq!(group_of(&format!("ignis::flash_next::gdn::<unnamed>::recurrence_kernel<{dims}, (int)32>")), "GDN layers");
+        assert_eq!(group_of(&format!("ignis::flash_next::gdn::<unnamed>::conv_decode_kernel<{dims}>")), "GDN layers");
+        assert_eq!(group_of("ignis::flash_next::gdn::<unnamed>::gated_norm_decode_kernel"), "GDN layers");
     }
 
     #[test]

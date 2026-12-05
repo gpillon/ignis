@@ -106,4 +106,8 @@ Status gate(const Geometry &g, const Batch &batch, const __nv_bfloat16 *qg, __nv
 int32_t run(const Geometry &g, const Kv &kv, const indexer::Rope &rope, const QsaWeights &w, const Batch &batch,
             const void *x, const Selection &selection, void *y, ninfer::DeviceArena &scratch, cudaStream_t stream);
 
+// Attention layer `attn_ordinal`'s K/V in the load's seq pool, as fn_qsa_attention reads it: an
+// empty string, or what is refused.
+std::string pool_kv(const Context &ctx, int32_t attn_ordinal, Kv *kv);
+
 }  // namespace ignis::flash_next::qsa

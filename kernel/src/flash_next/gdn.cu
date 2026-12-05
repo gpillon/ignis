@@ -24,6 +24,7 @@
 #include "gdn.h"
 
 #include "fusion.h"
+#include "gdn_decode.h"
 #include "heads.h"
 
 #include "ignis_fp8_linear.h"
@@ -46,6 +47,15 @@ namespace {
 
 constexpr int32_t kThreads = 256;
 constexpr int32_t kConvChunk = 64;  // tokens one convolution thread walks
+// The verify calls the chain's verify form takes (gdn_decode.h) and its recurrence's warps per
+// (value head, lane) CTA, measured on Flash-Next by #580's round bench (2026-11-11, quiet card, us a
+// layer saved against the vendored replay record at 32 warps, the paired GEMV on both sides): 1 lane of
+// 2 / 3 / 4 columns 3.85 / 1.88 / 2.13, 2 lanes 3.73 / 2.57 / 0.96, 3 lanes of 2 3.86; it loses at
+// 4 lanes of 2 (-1.15) and 1 lane of 8 (-3.12), where one CTA a head and lane walks too many
+// columns beside too few CTAs: those keep the replay record.
+constexpr int32_t kVerifyChainColumns = 4;
+constexpr int32_t kVerifyChainLanes = 3;
+constexpr int32_t kVerifyRecurrenceWarps = 32;
 
 __device__ __forceinline__ float round_bf16(float v) { return __bfloat162float(__float2bfloat16_rn(v)); }
 
@@ -285,6 +295,27 @@ int32_t run_heads(const Geometry &g, const State &state, const GdnWeights &w, co
     fn_set_error("gdn: a weight is missing or has the wrong shape");
     return -1;
   }
+  // A decode call on the decode chain (gdn_decode.h, fusion.h's GdnChain): this route's bits in
+  // three launches, the second and third each a programmatic dependent of the one before it, the
+  // recurrence at 32 warps.
+  if (fused(Fusion::GdnChain) && decode_chain_admits(g, w, batch)) {
+    DecodeRoute route;
+    route.fused = true;
+    route.pdl = true;
+    route.recurrence_warps = 32;
+    return run_decode(g, state, w, batch, x, y, scratch, stream, route);
+  }
+  // A verify call on the chain's verify form (gdn_decode.h, fusion.h's GdnChainVerify): this
+  // route's output and records in three launches, the recurrence at kVerifyRecurrenceWarps, for
+  // the shapes where it pays (kVerifyChainColumns, kVerifyChainLanes).
+  if (record != nullptr && fused(Fusion::GdnChain) && fused(Fusion::GdnChainVerify) &&
+      batch.tokens <= kVerifyChainColumns && batch.lanes <= kVerifyChainLanes && verify_chain_admits(g, w, batch)) {
+    DecodeRoute route;
+    route.fused = true;
+    route.pdl = true;
+    route.recurrence_warps = kVerifyRecurrenceWarps;
+    return run_verify(g, state, w, batch, x, y, scratch, stream, ordinal, route);
+  }
 
   try {
     auto scope = scratch.scope();
@@ -312,9 +343,8 @@ int32_t run_heads(const Geometry &g, const State &state, const GdnWeights &w, co
                                              {w.in_proj_z.data, static_cast<uint32_t>(kValueWidth), z},
                                              {w.in_proj_a.data, static_cast<uint32_t>(kValueHeads), a},
                                              {w.in_proj_b.data, static_cast<uint32_t>(kValueHeads), b}};
-      if (ignis_fp8_linear_grouped(segments, 4, static_cast<uint32_t>(g.hidden), x, static_cast<uint32_t>(rows), 0,
-                                   stream) != 0) {
-        fn_set_error(std::string("gdn: the grouped projections: ") + ignis_fp8_linear_last_error());
+      if (fn_linear_grouped(segments, 4, g.hidden, x, rows, stream) != 0) {
+        fn_set_error(std::string("gdn: the grouped projections: ") + fn_last_error());
         return -1;
       }
     } else if (fn_linear(w.in_proj_qkv, x, rows, qkv, false, scratch, stream) != 0 ||
