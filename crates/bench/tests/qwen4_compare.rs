@@ -198,6 +198,16 @@ fn each_build_starts_twice_in_mirrored_order_and_every_measure_has_a_figure() {
 }
 
 #[test]
+fn every_start_pins_vision_off_in_the_spelling_both_builds_know() {
+    let ran = run(&Options { kernels: false, ..options("vision-pin") }, |_| {});
+    assert!(!ran.started.is_empty());
+    for (build, args) in &ran.started {
+        assert_eq!(flag(args, "--vision-enabled"), Some("false"), "build {build}: {args:?}");
+        assert!(args.iter().all(|a| !a.contains("qwen435ba3b")), "a build without the vision companion refuses the model's own flag: {args:?}");
+    }
+}
+
+#[test]
 fn a_drafter_a_build_does_not_have_is_skipped_by_name_and_not_started_again() {
     let ran = run(&Options { drafting: vec![Drafting::Off, Drafting::Dflash2], kernels: false, ..options("drafters") }, |_| {});
     let backends: Vec<_> = ran.started.iter().map(|(build, args)| (*build, flag(args, "--spec-backend").unwrap())).collect();

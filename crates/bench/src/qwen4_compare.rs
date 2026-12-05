@@ -229,6 +229,10 @@ pub fn launch_args(opts: &Options, drafting: Drafting) -> Vec<String> {
         ("--model-prefill-chunk-solo", "2048".to_string()),
         ("--spec-decode-lanes", if sim { opts.at_once } else { opts.at_once.max(8) }.to_string()),
         ("--spec-backend", drafting.flag().to_string()),
+        // The rtx5090 profile turns Qwen4-35B-A3B's vision on when its companion is beside the artifact; the
+        // baseline has no vision there. The flag for every model is one both builds know, where the model's
+        // own (`--qwen435ba3b-vision-enabled`) is unrecognized by a build older than the vision companion.
+        ("--vision-enabled", "false".to_string()),
         // A 16 GB card's host is not asked to hold the whole table.
         ("--ngram-hot-bytes", if sim { "1G" } else { "auto" }.to_string()),
         ("--server-request-timeout", "0".to_string()),
