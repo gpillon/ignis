@@ -18,6 +18,11 @@
 //            linear), bit for bit.
 //   quantize (GitHub #341) a BF16 weight to the row-scale-v1 payload, every code and scale
 //            against the contract; and its refusals.
+//   tiled    (GitHub #822) the tensor-core route's tiled form against its portable form, byte for
+//            byte, at this model's dense prefill shapes (the GDN, attention, indexer, shared expert
+//            and hyper-connection products) and the 27B's, widths 9..4100, every output form, at
+//            the route the call picks and at each tile; the tiled launches counted; on a card with
+//            no image of the tiled form, the portable form taken and the tiled entry refused.
 //
 // Tolerance: E4M3 x BF16 products are exact in fp32, so the error is fp32 accumulation, bounded
 // by (cols / 8 + 64) u sum|terms| (fp8_test_common.h), plus the output's own rounding: one fp32
@@ -309,6 +314,110 @@ void paired_route_arm(int rows, int cols, bool swiglu, bool paired, const std::s
               swiglu ? "swiglu" : "linear", what.c_str(), paired ? "paired" : "one-row");
 }
 
+// GitHub #822: a hash of each index, on the device: E4M3 codes with no NaN (|value| < 2) and BF16
+// row scales of 2^-7 in a row-scale-v1 payload of `codes` codes, or BF16 values in [-2, 2).
+__global__ void fill_hash(uint8_t *p, size_t codes, size_t total, uint32_t seed, bool bf16) {
+  for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < total; i += gridDim.x * static_cast<size_t>(blockDim.x)) {
+    uint32_t h = static_cast<uint32_t>(i) * 2654435761u ^ seed;
+    h ^= h >> 15;
+    h *= 2246822519u;
+    h ^= h >> 13;
+    if (bf16) {
+      if (i % 2 == 0) {
+        const float v = static_cast<float>(h & 0xFFFFu) / 16384.0f - 2.0f;
+        *reinterpret_cast<uint16_t *>(p + i) = static_cast<uint16_t>(__float_as_uint(v) >> 16);
+      }
+    } else {
+      p[i] = i < codes ? static_cast<uint8_t>(h) & 0xBF : (i & 1) ? 0x3C : 0x00;
+    }
+  }
+}
+
+void device_hash(DeviceBytes &d, size_t codes, uint32_t seed, bool bf16) {
+  fill_hash<<<1024, 256>>>(static_cast<uint8_t *>(d.p), codes, d.bytes, seed, bf16);
+  MOE_CUDA(cudaGetLastError());
+}
+
+// GitHub #822: ignis_fp8_linear (`y_mode` BF16 or fp32) or ignis_fp8_linear_add (the residual add)
+// over [rows][cols] at `tokens`, and ignis_fp8_linear_tiled at each tile, against
+// ignis_fp8_linear_portable, byte for byte, every output poisoned first (the add's residual the
+// same hash in each). Where the device holds the tiled form the call takes it, one tiled launch;
+// elsewhere none, and the tiled entry refuses.
+void tiled_arm(int rows, int cols, int tokens, uint32_t y_mode, const std::string &what) {
+  DeviceBytes dw(ignis_fp8_payload_bytes(rows, cols)), dx(static_cast<size_t>(tokens) * cols * 2);
+  device_hash(dw, static_cast<size_t>(rows) * cols, static_cast<uint32_t>(rows * 31 + cols), false);
+  device_hash(dx, 0, static_cast<uint32_t>(tokens * 17 + cols), true);
+  const size_t bytes = static_cast<size_t>(tokens) * rows * (y_mode == IGNIS_FP8_Y_F32 ? 4 : 2);
+  const std::string form = y_mode == IGNIS_FP8_Y_ADD ? "add" : y_mode == IGNIS_FP8_Y_F32 ? "fp32" : "bf16";
+  const std::string name = "fp8 tiled " + what + " [" + std::to_string(rows) + "][" + std::to_string(cols) + "] x " +
+                           std::to_string(tokens) + " (" + form + ")";
+  auto fresh = [&](DeviceBytes &y) {
+    if (y_mode == IGNIS_FP8_Y_ADD) {
+      device_hash(y, 0, 0x822u + static_cast<uint32_t>(tokens), true);
+    } else {
+      MOE_CUDA(cudaMemset(y.p, 0xFF, y.bytes));
+    }
+  };
+  DeviceBytes dref(bytes), dy(bytes);
+  fresh(dref);
+  const uint64_t before_ref = ignis_fp8_linear_tiled_launches();
+  MOE_RC(ignis_fp8_linear_portable(dw.p, rows, cols, dx.p, tokens, dref.p, y_mode, nullptr));
+  MOE_CUDA(cudaDeviceSynchronize());
+  check(ignis_fp8_linear_tiled_launches() == before_ref, name + ": the portable reference launches no tiled kernel");
+  const std::vector<uint8_t> reference = download<uint8_t>(dref.p, bytes);
+
+  const bool here = ignis_fp8_linear_tiled_here() != 0;
+  fresh(dy);
+  const uint64_t before = ignis_fp8_linear_tiled_launches();
+  MOE_RC(y_mode == IGNIS_FP8_Y_ADD ? ignis_fp8_linear_add(dw.p, rows, cols, dx.p, tokens, dy.p, nullptr)
+                                   : ignis_fp8_linear(dw.p, rows, cols, dx.p, tokens, dy.p, y_mode, nullptr));
+  MOE_CUDA(cudaDeviceSynchronize());
+  const uint64_t launches = ignis_fp8_linear_tiled_launches() - before;
+  check(launches == (here ? 1U : 0U), name + ": " + (here ? "the call takes the tiled form" : "the call keeps the portable form") +
+                                          " (" + std::to_string(launches) + " tiled launches)");
+  check(download<uint8_t>(dy.p, bytes) == reference, name + ": the call's bytes are the portable form's");
+  for (uint32_t tile = 0; tile < IGNIS_FP8_TILES; ++tile) {
+    fresh(dy);
+    const int32_t rc = ignis_fp8_linear_tiled(dw.p, rows, cols, dx.p, tokens, dy.p, y_mode, tile, nullptr);
+    MOE_CUDA(cudaDeviceSynchronize());
+    if (!here) {
+      check(rc != 0, name + ": tile " + std::to_string(tile) + " refused where the device holds no tiled image");
+      continue;
+    }
+    check(rc == 0, name + ": tile " + std::to_string(tile) + " runs (" + (rc == 0 ? std::string("ok") : ignis_fp8_linear_last_error()) + ")");
+    check(download<uint8_t>(dy.p, bytes) == reference, name + ": tile " + std::to_string(tile) + "'s bytes are the portable form's");
+  }
+  std::printf("  %s: %s\n", name.c_str(), here ? "the call and every tile against the portable form, byte for byte" : "portable form kept");
+}
+
+// GitHub #822: this model's dense prefill shapes (GDN's in and out projections, attention's q, k, v
+// and o, the indexer's, the shared expert's down, the hyper-connection mix's down and up products of
+// rank hidden / 8 over four streams) and the 27B's FP8 exception shapes, through tiled_arm.
+void tiled_shapes() {
+  const int h = kGeometry.hidden, shared = kGeometry.intermediate;
+  const bool qwen4 = h == 2048;
+  const int value = qwen4 ? 4096 : 6144, conv = 2 * 2048 + value, ab = qwen4 ? 32 : 48, q = qwen4 ? 8192 : 12288;
+  const int rank = h / 8, streams = 4 * h;
+  tiled_arm(conv, h, 2048, IGNIS_FP8_Y_BF16, "GDN qkv");
+  tiled_arm(conv, h, 4100, IGNIS_FP8_Y_BF16, "GDN qkv");
+  tiled_arm(conv, h, 9, IGNIS_FP8_Y_F32, "GDN qkv");
+  tiled_arm(value, h, 600, IGNIS_FP8_Y_BF16, "GDN z");
+  tiled_arm(ab, h, 2048, IGNIS_FP8_Y_BF16, "GDN a");
+  tiled_arm(ab, h, 17, IGNIS_FP8_Y_BF16, "GDN b");
+  tiled_arm(h, value, 2048, IGNIS_FP8_Y_BF16, "GDN out");
+  tiled_arm(h, value, 48, IGNIS_FP8_Y_F32, "GDN out");
+  tiled_arm(q, h, 129, IGNIS_FP8_Y_BF16, "QSA q");
+  tiled_arm(512, h, 1024, IGNIS_FP8_Y_BF16, "QSA k");
+  tiled_arm(640, h, 300, IGNIS_FP8_Y_BF16, "indexer qk");
+  tiled_arm(h, shared, 2048, IGNIS_FP8_Y_F32, "shared down");
+  tiled_arm(rank, streams, 1024, IGNIS_FP8_Y_BF16, "HC mix down");
+  tiled_arm(rank, streams, 605, IGNIS_FP8_Y_BF16, "HC mix down");
+  tiled_arm(streams, rank, 1024, IGNIS_FP8_Y_BF16, "HC mix up");
+  tiled_arm(5120, 6144, 200, IGNIS_FP8_Y_ADD, "27B output");
+  tiled_arm(5120, 6144, 2048, IGNIS_FP8_Y_ADD, "27B output");
+  tiled_arm(6144, 5120, 128, IGNIS_FP8_Y_BF16, "27B q");
+}
+
 // GitHub #341: the residual add against the fp32 linear plus the add on the host, bit for bit, on
 // both routes.
 void linear_add_arm(int tokens) {
@@ -466,6 +575,7 @@ int main() {
   quantize_arm(64, 5120);
   quantize_arm(16, 6144);
   quantize_arm(3, 2560);
+  tiled_shapes();
   if (g_failed != 0) {
     std::fprintf(stderr, "test_fp8_linear: %d failure(s)\n", g_failed);
     return 1;

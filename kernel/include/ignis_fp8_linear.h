@@ -9,7 +9,9 @@
  *
  * Calls of up to 8 tokens take a GEMV route, wider ones BF16 tensor cores. The single and SwiGLU
  * calls' GEMV route runs the paired form below (GitHub #819) wherever it takes the columns, the
- * one-row form past them: the same bits either way. Every call enqueues
+ * one-row form past them: the same bits either way. The single and residual-add calls' tensor-core
+ * route runs its tiled form below (GitHub #822) wherever the device holds it: the same bits as its
+ * portable form. Every call enqueues
  * on `stream` (NULL: the legacy stream), allocates nothing, is graph-capturable and
  * deterministic. Return 0, or -1 with the reason in ignis_fp8_linear_last_error().
  */
@@ -78,6 +80,32 @@ int32_t ignis_fp8_linear_swiglu_one_row(const void *gate, const void *up, uint32
  * BF16 [tokens][rows], 8-byte aligned. The 27B's output projections with BF16 activations. */
 int32_t ignis_fp8_linear_add(const void *weight, uint32_t rows, uint32_t cols, const void *x,
                              uint32_t tokens, void *residual, void *stream);
+
+/* GitHub #822: the tensor-core route's two forms, past IGNIS_FP8_GEMV_MAX_TOKENS tokens. The portable
+ * form runs every output on 128 tokens x 128 outputs a CTA, one CTA an SM, on any card. The tiled form
+ * (the sm_120a set's image alone, so cards of compute capability 12.0) runs each output's
+ * instructions in the portable form's order, so the same bits, on a tile sized to the call: 128 x
+ * 128 two CTAs an SM, 64 x 64 or 32 x 64 where fewer tiles would leave SMs idle. ignis_fp8_linear
+ * and ignis_fp8_linear_add take the tiled form wherever the device holds it, ignis_fp8_linear_swiglu
+ * the portable one.
+ *
+ * ignis_fp8_linear_portable and ignis_fp8_linear_tiled run one form whatever the device holds (the
+ * tiled one at the named tile, refused where the device has no image of it): the references the
+ * tests hold the forms to each other with and the bench's arms; nothing in the program calls them.
+ * `y_mode` is the output's form: IGNIS_FP8_Y_BF16, IGNIS_FP8_Y_F32 or IGNIS_FP8_Y_ADD (y holds the
+ * residual, as ignis_fp8_linear_add's). ignis_fp8_linear_tiled_here says whether the current device
+ * runs the tiled form, ignis_fp8_linear_tiled_launches counts its launches since the process
+ * started: how a test tells which form a caller ran. */
+#define IGNIS_FP8_Y_BF16 0
+#define IGNIS_FP8_Y_F32 1
+#define IGNIS_FP8_Y_ADD 2
+#define IGNIS_FP8_TILES 3
+int32_t ignis_fp8_linear_portable(const void *weight, uint32_t rows, uint32_t cols, const void *x,
+                                  uint32_t tokens, void *y, uint32_t y_mode, void *stream);
+int32_t ignis_fp8_linear_tiled(const void *weight, uint32_t rows, uint32_t cols, const void *x,
+                               uint32_t tokens, void *y, uint32_t y_mode, uint32_t tile, void *stream);
+int32_t ignis_fp8_linear_tiled_here(void);
+uint64_t ignis_fp8_linear_tiled_launches(void);
 
 /* GitHub #341: the bytes of a row-scale-v1 payload [rows][cols] -- the codes, zero padding to a
  * multiple of 256, the BF16 scales. */
