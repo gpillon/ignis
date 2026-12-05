@@ -744,7 +744,8 @@ impl Client {
                 }
             }
             let writing = (clocked && us > 0 && tokens > 0.0).then(|| tokens * 1e6 / us as f64);
-            push(start, format!("writing, agent requests, temperature {temperature}"), Unit::TokensPerSecond, writing);
+            // A name of its own: a record saved before #817 holds the client's span under the old one.
+            push(start, format!("writing, agent requests by the server's clock, temperature {temperature}"), Unit::TokensPerSecond, writing);
             let times: Vec<f64> = outcomes.iter().map(|o| o.ttft_ms / 1000.0).collect();
             // The second pass sends the prompts the first one left behind.
             let measure = match temperature {

@@ -200,9 +200,9 @@ fn each_build_starts_twice_in_mirrored_order_and_every_measure_has_a_figure() {
                 "first token of a short prompt",
                 "first token of 200 tokens, one request",
                 "first token of 200 tokens, 2 requests at once",
-                "writing, agent requests, temperature 0",
+                "writing, agent requests by the server's clock, temperature 0",
                 "first token, agent requests",
-                "writing, agent requests, temperature 1",
+                "writing, agent requests by the server's clock, temperature 1",
                 "first token, agent requests sent again, their prompts reused",
             ]
         );
@@ -278,7 +278,7 @@ fn without_the_recorded_requests_the_rest_is_measured() {
     let opts = Options { agent_trace: opts.out.join("gone.jsonl"), kernels: false, ..opts };
     let ran = run(&opts, |_| {});
     assert!(ran.text.contains("no recorded agent requests at") && ran.text.contains("gone.jsonl"), "{}", ran.text);
-    assert!(!ran.text.contains("agent requests, temperature") && ran.text.contains("| writing prose, tok/s |"), "{}", ran.text);
+    assert!(!ran.text.contains("writing, agent requests") && ran.text.contains("| writing prose, tok/s |"), "{}", ran.text);
 }
 
 #[test]
@@ -345,7 +345,7 @@ fn the_recorded_agent_requests_are_written_at_the_servers_clock_or_not_at_all() 
     let ran = run(&Options { kernels: false, ..options("agent-clock") }, |_| {});
     for start in &ran.record.starts {
         for t in [0, 1] {
-            let measure = format!("writing, agent requests, temperature {t}");
+            let measure = format!("writing, agent requests by the server's clock, temperature {t}");
             let figure = start.figures.iter().find(|f| f.measure == measure).unwrap_or_else(|| panic!("{measure}: {:?}", start.figures));
             // 16 tokens each, the 15 after the first in the 10 ms the fake's clock gives every request.
             let expected = 15.0 * 1e6 / WRITING_US as f64;
@@ -353,7 +353,7 @@ fn the_recorded_agent_requests_are_written_at_the_servers_clock_or_not_at_all() 
         }
     }
     let unclocked = run(&Options { kernels: false, ..options("agent-no-clock") }, |f| f.clock = false);
-    assert!(!unclocked.text.contains("| writing, agent requests, temperature 0, tok/s |"), "{}", unclocked.text);
+    assert!(!unclocked.text.contains("| writing, agent requests"), "{}", unclocked.text);
     assert!(unclocked.text.contains("| writing code, tok/s |"), "the rest is measured");
     assert_eq!(exit_code(&unclocked.record), 0, "an older build is no failure");
 }

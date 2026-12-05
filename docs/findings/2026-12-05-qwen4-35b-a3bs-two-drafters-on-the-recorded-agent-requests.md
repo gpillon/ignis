@@ -12,7 +12,7 @@
   [the baseline of #810](2026-12-05-qwen4-35b-a3b-baseline-and-what-the-round-kernels-of-819-give.md),
   [the sampled draft served on the 27B](2026-11-13-the-sampled-draft-served-on-the-27b.md)
 - Superseded by: none
-- Summary: RTX 5090, by the server's clock: the head writes recorded agent requests at 366 tok/s, DFlash2 280, none 260; DFlash2 wins code alone (643 vs 425) but is slower than none at 3-4 requests; its sampled draft prices at +3.7%
+- Summary: RTX 5090, VOID by builds, server's clock: on recorded agent requests the MTP head writes 1.3x DFlash2 and 1.4x none; DFlash2 1.5x the head on code alone, slower than none at 3-4 requests; 16 GB head +21%; sampled draft +3.7%
 
 ## Question
 
@@ -150,6 +150,12 @@ the target takes with about 9%, while the sampled draft takes nearly all seven. 
 
 - One build, two starts an arm; the whole card's run and the second 16 GB run VOID by builds: their margins past 5%
   decide, the rest is for a quiet rerun.
+- The agent figures come from the starts' logs, by `agent_marks.py` beside them in #817's worktree scratch
+  (`.scratch/817/`, with each run's `qwen4-compare.json` and `tables.md`); those tables still print the client's
+  span for the agent rows, the definition the command had before #817.
+- The 16 GB runs load as the bench does (131,072 tokens of context, 1 GiB of n-gram rows, no profile), not as
+  `rtx-16gb` would (40,960 and the whole table where the host has it); the loss at three requests depends on that
+  shape. At two requests rows 5 against 8 is a comparison across the two runs.
 - Six agent requests, whose texts diverge between arms; DFlash2's window was not swept (a row budget of 5 is a
   window of 4 at one lane, and wrote the agent requests faster than 7).
 - DFlash2's tokens a round on conversation (2.54) and prose (1.89) are below the publisher's MT-Bench figure (3.0

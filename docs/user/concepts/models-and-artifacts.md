@@ -205,7 +205,10 @@ Its settings are its own: a flag, an env var or a config section named
 ([per model](../configuration/index.md)). The `rtx5090` profile sizes it: a context of 1,048,576 tokens, the most the model
 was trained for, 8 decode lanes and [MTP](speculative-decoding.md#mtp-for-qwen4-35b-a3b).
 On any other card a start takes the built-in defaults: a context of 40,960 tokens
-(`--model-max-context` raises it) and 3 decode lanes.
+(`--model-max-context` raises it) and 3 decode lanes; on a 16 GB card the
+`rtx-16gb` profile turns its MTP head on too, at 2 drafts and a row budget of 5,
+so its companion is needed there as under `rtx5090`
+([profiles](profiles.md#rtx-16gb)).
 On a card that cannot hold every expert, the rest sit in host RAM and stream,
 as Flash-Next's do, and a cache below 12 GiB is refused as Flash-Next's is.
 

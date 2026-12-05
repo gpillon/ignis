@@ -669,7 +669,8 @@ records a baseline.
   by default), spread over the session, at temperature 0 and again at 1, whose
   first tokens then come from the prompts the first pass left behind, and say so.
   Their answers are written at the server's clock, from its `first_token` mark to
-  its `done`: an agent's answer is mostly a tool call, which the server sends
+  its `done` (the row says so: a record saved before #817 holds the client's span
+  under the plain name): an agent's answer is mostly a tool call, which the server sends
   whole at its end and the client times as no token, so the client's own span
   made them look several times faster than one request alone writes (GitHub
   #817). A build without the clock does not say how fast it writes them.
