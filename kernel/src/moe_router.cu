@@ -89,9 +89,10 @@ __global__ void router_logits_kernel(const __nv_bfloat16 *__restrict__ x, int to
 }
 
 // One warp per token: moe_router_select.cuh's select_token, which residency's routed demand step
-// (GitHub #306) runs too.
-__global__ void router_select_kernel(const float *__restrict__ logits, int tokens,
-                                     int32_t *__restrict__ ids, float *__restrict__ weights) {
+// (GitHub #306) runs too. `logits` is the logits kernel's output, read after the wait: not
+// __restrict__, for select_token's coherent loads.
+__global__ void router_select_kernel(const float *logits, int tokens, int32_t *__restrict__ ids,
+                                     float *__restrict__ weights) {
   // Launched as a programmatic dependent of the logits kernel: wait for its results here.
   ignis::pdl::wait();
   const int lane = threadIdx.x & 31;

@@ -38,15 +38,18 @@ __device__ __forceinline__ float key_value(uint32_t key) {
 }
 
 // Token t's selection from its fp32 logits [kExperts], by the whole calling warp (`lane` its lane):
-// ids[t][0..kTopK-1] and weights[t][0..kTopK-1].
+// ids[t][0..kTopK-1] and weights[t][0..kTopK-1]. Both callers are programmatic dependents of the
+// logits launch, so the logits are read with coherent loads through a pointer that is not
+// __restrict__: ptxas keeps those below griddepcontrol.wait, where it may move a non-coherent load
+// of what another grid writes above it.
 template <int kExperts, int kTopK>
-__device__ __forceinline__ void select_token(const float *__restrict__ logits, int t, int lane,
-                                             int32_t *__restrict__ ids, float *__restrict__ weights) {
+__device__ __forceinline__ void select_token(const float *logits, int t, int lane, int32_t *__restrict__ ids,
+                                             float *__restrict__ weights) {
   constexpr int kPerLane = kExperts / 32;
   uint32_t keys[kPerLane];
 #pragma unroll
   for (int i = 0; i < kPerLane; ++i) {
-    keys[i] = pick_key<kExperts>(logits[static_cast<size_t>(t) * kExperts + i * 32 + lane], i * 32 + lane);
+    keys[i] = pick_key<kExperts>(__ldcg(logits + static_cast<size_t>(t) * kExperts + i * 32 + lane), i * 32 + lane);
   }
   float chosen[kTopK];
 #pragma unroll
