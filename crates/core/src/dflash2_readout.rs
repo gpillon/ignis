@@ -142,6 +142,16 @@ mod ffi {
             seq: *const IgnisSeq,
             readout: *const IgnisDflash2Readout,
         ) -> i32;
+        pub fn ignis_dflash2_readout_taps(
+            model: *mut IgnisModel,
+            pool: *mut IgnisSeqPool,
+            seq: *mut IgnisSeq,
+            taps: *const u16,
+            count: u32,
+            first_position: u64,
+            anchor: i32,
+            readout: *const IgnisDflash2Readout,
+        ) -> i32;
         pub fn ignis_verify_readout_logits(model: *mut IgnisModel, lanes: u32, window: u32, out_logits: *mut u16) -> i32;
         pub fn ignis_verify_readout_mixed_logits(
             model: *mut IgnisModel,
@@ -251,6 +261,64 @@ fn read(
         drafter_logits,
         q,
     })
+}
+
+/// GitHub #814 (test-only): the drafter of a Flash-Next program's DFlash2
+/// load fed recorded feature taps (`taps`, BF16 `[count][tap_width]`, a
+/// column's taps concatenated, at positions `first_position..`) in a fresh
+/// `sequence`'s window, then its
+/// proposals from `anchor` at the window's end, at the load's `window`: the
+/// drafter alone on a reference's inputs. `sequence` keeps only its window:
+/// release it after.
+#[cfg(feature = "cuda")]
+pub fn propose_from_taps(
+    model: &crate::model_load::Model,
+    pool: &crate::seq::SeqPool,
+    sequence: &mut crate::seq::Seq<'_>,
+    taps: &[u16],
+    tap_width: usize,
+    first_position: u64,
+    anchor: i32,
+    window: u32,
+) -> Result<Dflash2Proposal, String> {
+    let k = window as usize;
+    let mut drafts = vec![-1i32; k];
+    let mut candidate_ids = vec![-1i32; k * TOP_K];
+    let mut candidate_logits = vec![0f32; k * TOP_K];
+    let mut scores = vec![0f32; k * TOP_K * TOP_K];
+    let readout = abi::IgnisDflash2Readout {
+        size: std::mem::size_of::<abi::IgnisDflash2Readout>() as u32,
+        window,
+        extent: window,
+        out_drafts: drafts.as_mut_ptr(),
+        out_candidate_ids: candidate_ids.as_mut_ptr(),
+        out_candidate_logits: candidate_logits.as_mut_ptr(),
+        out_scores: scores.as_mut_ptr(),
+        out_drafter_logits: std::ptr::null_mut(),
+        sampling: std::ptr::null(),
+        out_q: std::ptr::null_mut(),
+    };
+    if tap_width == 0 || taps.is_empty() || taps.len() % tap_width != 0 {
+        return Err(format!("dflash2 readout: {} tap values are no whole columns of {tap_width}", taps.len()));
+    }
+    let count = (taps.len() / tap_width) as u32;
+    let rc = unsafe {
+        ffi::ignis_dflash2_readout_taps(
+            model.handle(),
+            pool.handle(),
+            sequence.handle(),
+            taps.as_ptr(),
+            count,
+            first_position,
+            anchor,
+            &readout,
+        )
+    };
+    if rc != 0 {
+        return Err(last_error());
+    }
+    let q = (0..k * TOP_K).map(|i| if candidate_ids[i] == drafts[i / TOP_K] { 1.0 } else { 0.0 }).collect();
+    Ok(Dflash2Proposal { drafts, candidate_ids, candidate_logits, scores, drafter_logits: None, q })
 }
 
 /// The most recent verify round's target logits for its first `lanes` lanes,

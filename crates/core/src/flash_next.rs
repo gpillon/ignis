@@ -1043,6 +1043,28 @@ impl FlashNextEngine {
         Ok(out)
     }
 
+    /// GitHub #814 (test-only): what this DFlash2 load's drafter proposes
+    /// from `anchor` fed the recorded feature taps `taps` (BF16
+    /// `[count][taps x hidden]`) at positions `first_position..` in place of
+    /// the program's: the drafter alone, on a reference's inputs
+    /// ([`crate::dflash2_readout::propose_from_taps`]), in a sequence of its
+    /// own, released after.
+    #[doc(hidden)]
+    #[cfg(feature = "cuda")]
+    pub fn dflash2_proposal_from_taps(
+        &self,
+        taps: &[u16],
+        first_position: u64,
+        anchor: u32,
+    ) -> Result<crate::dflash2_readout::Dflash2Proposal, String> {
+        let speculation = self.options.speculation.filter(|s| s.backend() == SpeculativeBackend::Dflash2);
+        let window = speculation.ok_or("this engine was loaded without the DFlash2 drafter")?.draft_tokens();
+        let geometry = self._dflash2.as_ref().ok_or("this engine holds no DFlash2 drafter")?.leaf().geometry();
+        let tap_width = (geometry.taps * geometry.hidden) as usize;
+        let mut seq = self.pool.alloc(self.options.max_context_tokens)?;
+        crate::dflash2_readout::propose_from_taps(&self.model, &self.pool, &mut seq, taps, tap_width, first_position, anchor as i32, window)
+    }
+
     /// GitHub #814 (test-only): the readout of the next round's drafts of a
     /// sequence a run of this DFlash2 load left standing, at its frontier.
     #[doc(hidden)]

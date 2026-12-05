@@ -15,9 +15,11 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <exception>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -253,6 +255,68 @@ extern "C" int32_t ignis_dflash2_readout(struct ignis_model *model, struct ignis
         row[i] = readout->out_candidate_ids[s * top_k + i] == readout->out_drafts[s] ? 1.0f : 0.0f;
       }
     }
+  }
+  return 0;
+}
+
+extern "C" int32_t ignis_dflash2_readout_taps(struct ignis_model *model, struct ignis_seq_pool *pool,
+                                              struct ignis_seq *seq, const uint16_t *taps, uint32_t count,
+                                              uint64_t first_position, int32_t anchor,
+                                              const struct ignis_dflash2_readout *readout) {
+  if (model == nullptr || pool == nullptr || seq == nullptr || taps == nullptr || readout == nullptr) {
+    return fail("ignis_dflash2_readout_taps: null argument");
+  }
+  if (readout->size != sizeof(struct ignis_dflash2_readout) || readout->out_drafts == nullptr ||
+      readout->out_candidate_ids == nullptr || readout->out_candidate_logits == nullptr ||
+      readout->out_scores == nullptr) {
+    return fail("ignis_dflash2_readout_taps: an unrecognized readout, or one without its required outputs");
+  }
+  if (!model->flash_next || model->flash_next->dflash2 == nullptr || !pool->has_dflash2()) {
+    return fail("ignis_dflash2_readout_taps: a Flash-Next program's DFlash2 load and its pool, not these");
+  }
+  ignis::flash_next::FlashNextModel &fn = *model->flash_next;
+  if (!ignis_seq_belongs_to(*pool, *seq) || seq->position != 0 || seq->pending_token >= 0) {
+    return fail("ignis_dflash2_readout_taps: the sequence is not a fresh one of this pool");
+  }
+  const ignis_dflash2_geometry &d = fn.dflash2->geometry;
+  if (count == 0 || count > d.window_tokens || count > fn.prefill_chunk_tokens) {
+    return fail("ignis_dflash2_readout_taps: " + std::to_string(count) + " columns, not 1.." +
+                std::to_string(std::min<uint32_t>(d.window_tokens, fn.prefill_chunk_tokens)));
+  }
+  if (readout->window != fn.draft_tokens || readout->extent > fn.draft_tokens) {
+    return fail("ignis_dflash2_readout_taps: window " + std::to_string(readout->window) + ", extent " +
+                std::to_string(readout->extent) + ": the load's window is " + std::to_string(fn.draft_tokens));
+  }
+  if (anchor < 0 || static_cast<uint32_t>(anchor) >= d.vocab || first_position + count + fn.draft_tokens >= fn.max_context_tokens) {
+    return fail("ignis_dflash2_readout_taps: anchor " + std::to_string(anchor) + " at " +
+                std::to_string(first_position + count) + " is no token at a position of this load");
+  }
+  std::string error;
+  {
+    ninfer::DeviceArena::Scope scope = model->scratch->scope();
+    const std::size_t bytes = static_cast<std::size_t>(count) * ignis::dflash2::tap_width(d) * sizeof(uint16_t);
+    void *device = model->scratch->alloc_bytes(bytes).data;
+    std::vector<int32_t> scalars;
+    if (cudaMemcpyAsync(device, taps, bytes, cudaMemcpyHostToDevice, model->stream) != cudaSuccess ||
+        ignis::flash_next::dflash2::append_chunk(*model, pool, device, static_cast<int32_t>(count),
+                                                 static_cast<int32_t>(first_position), seq->slot, scalars,
+                                                 *model->scratch, model->stream, &error) != 0 ||
+        cudaStreamSynchronize(model->stream) != cudaSuccess) {
+      (void)cudaStreamSynchronize(model->stream);
+      return fail("ignis_dflash2_readout_taps: the append: " + (error.empty() ? std::string(cudaGetErrorString(cudaGetLastError())) : error));
+    }
+  }
+  const Dflash2ProposalReadout sink{readout->out_candidate_ids, readout->out_candidate_logits, readout->out_scores,
+                                    readout->out_drafter_logits, nullptr};
+  if (ignis::flash_next::dflash2::propose_one(*model, fn, pool, anchor, static_cast<int32_t>(first_position + count),
+                                              static_cast<int32_t>(readout->extent + 1), seq->slot, &sink,
+                                              &error) != 0) {
+    return fail("ignis_dflash2_readout_taps: " + error);
+  }
+  if (const cudaError_t err = cudaMemcpy(readout->out_drafts, fn.dflash2->round.drafts->p,
+                                         fn.draft_tokens * sizeof(std::int32_t), cudaMemcpyDeviceToHost);
+      err != cudaSuccess) {
+    return fail(std::string("ignis_dflash2_readout_taps: cudaMemcpy(drafts) failed: ") + cudaGetErrorString(err));
   }
   return 0;
 }

@@ -120,6 +120,18 @@ static_assert(sizeof(struct ignis_dflash2_readout) == 72 &&
 int32_t ignis_dflash2_readout(struct ignis_model *model, struct ignis_seq_pool *pool,
                               const struct ignis_seq *seq, const struct ignis_dflash2_readout *readout);
 
+/* GitHub #814 (test-only): the same readout of Flash-Next's program's drafter fed recorded feature
+ * taps instead of the program's own, so that its drafts can be held to a reference's on the same
+ * inputs: `count` columns of `taps` (host BF16 [count][taps * hidden], the drafter's tap order) at
+ * positions `first_position` .. + count are appended into `seq`'s window, and the readout proposes
+ * from `anchor` at `first_position + count`. `seq` must be fresh -- drawn from `pool` and never
+ * prefilled -- and is left so, but for its window: release it after. `count` is at most the window
+ * and the load's prefill chunk, whose scratch the append runs in. Synchronous; 0, or -1 with
+ * `ignis_dflash2_readout_last_error()` set. */
+int32_t ignis_dflash2_readout_taps(struct ignis_model *model, struct ignis_seq_pool *pool, struct ignis_seq *seq,
+                                   const uint16_t *taps, uint32_t count, uint64_t first_position, int32_t anchor,
+                                   const struct ignis_dflash2_readout *readout);
+
 /* The most recent verify round's target logits, BF16 `[lanes][k + 1][vocab]`
  * for its first `lanes` lanes, `k` the caller's `window`, which must be the
  * load's draft window (it sizes `out_logits`): row `j` of lane `i` is the target's

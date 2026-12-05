@@ -283,6 +283,17 @@ fn the_program_feeds_the_drafter_while_it_reads_a_prompt_and_in_a_verify_round()
     assert_eq!(rounds_of(&run), rounds, "the eager rounds' extents and commits");
 }
 
+/// `count` positions of a recorded text's taps from `first`, BF16 `[count][width]`.
+fn recorded_taps(name: &str, first: usize, count: usize, width: usize) -> Option<Vec<u16>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let path = path_of("IGNIS_QWEN4_DFLASH2_TAPS", TAPS_DIR).join(format!("{name}.taps.bf16"));
+    let mut file = std::fs::File::open(&path).ok()?;
+    file.seek(SeekFrom::Start((first * width * 2) as u64)).ok()?;
+    let mut bytes = vec![0u8; count * width * 2];
+    file.read_exact(&mut bytes).ok()?;
+    Some(bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect())
+}
+
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifacts and a reference file"]
 fn ignis_proposes_the_reference_drafts_on_the_recorded_texts() {
@@ -301,100 +312,72 @@ fn ignis_proposes_the_reference_drafts_on_the_recorded_texts() {
         reference.records.len()
     );
     assert_eq!(reference.window, DRAFTS, "the reference proposes the drafter's block");
-    let mut names: Vec<&str> = reference.records.iter().map(|r| r.text.as_str()).collect();
-    names.dedup();
-    let longest = names.iter().filter_map(|name| text(name)).map(|t| t.len()).max().unwrap_or(0) as u32;
-    // The dump's route to each position (`examples/qwen4_dflash2_taps.rs`): one prefill from the
-    // text's start in chunks of 2,048, so that the window holds the taps the reference read, up to
-    // what a chunk's rows owe to its length.
-    let Some(mut engine) = engine_with(1, longest.next_multiple_of(2048).max(4096), true, 2048) else { return };
+    // The drafter alone on the reference's inputs: its window holds the recorded taps of the 2,048
+    // positions before each record's (the program's own are the other test's), in a load whose
+    // prefill chunk holds a whole window.
+    let Some(engine) = engine_with(1, 32_768, true, 2048) else { return };
+    const WINDOW: usize = 2048;
+    let width = 5 * 2048;
 
-    let (mut same, mut ties, mut differs, mut skipped) = (0usize, 0usize, Vec::new(), 0usize);
+    let (mut same, mut ties, mut differs) = (0usize, 0usize, Vec::new());
     let (mut ours_confirmed, mut theirs_confirmed) = (0usize, 0usize);
-    // How far ignis's head logits sit from the reference's on the tokens both list, by draft
-    // column, in BF16 ulps: each column's head reads the block's hidden alone, whatever the walk.
-    let mut drift: Vec<Vec<f32>> = vec![Vec::new(); DRAFTS as usize];
-    // The same, between two of ignis's own routes to a proposal: the text read from its start to
-    // one position at a time, and read in pieces ending at each record's position -- how far the
-    // program's own chunking alone moves them, under the hq-e8-2b KV that read the dump.
-    let mut floor: Vec<Vec<f32>> = vec![Vec::new(); DRAFTS as usize];
-    let gap_of = |a: f32, b: f32| (a - b).abs() / bf16_ulp(a.abs().max(b.abs()));
-    for name in names {
-        let Some(tokens) = text(name) else { return };
-        let records: Vec<&Record> = reference.records.iter().filter(|r| r.text == name).collect();
-        let cuts: Vec<usize> = records.iter().map(|r| r.position as usize).collect();
-        let pieces = engine.dflash2_proposals(&tokens, &cuts).expect("the readouts in pieces");
-        let mut proposals = Vec::with_capacity(cuts.len());
-        for (&cut, (_, pieced)) in cuts.iter().zip(&pieces) {
-            let (anchor, whole) = engine.dflash2_proposals(&tokens, &[cut]).expect("a readout from the start").remove(0);
-            for (column, spread) in floor.iter_mut().enumerate() {
-                for (i, &token) in pieced.candidates(column).iter().enumerate() {
-                    if let Some(j) = whole.candidates(column).iter().position(|&t| t == token) {
-                        spread.push(gap_of(pieced.candidate_logits[column * TOP_K + i], whole.candidate_logits[column * TOP_K + j]));
-                    }
+    // How far ignis's head logits sit from the reference's on the tokens both list, by draft column,
+    // in BF16 ulps -- each column's head reads the block's hidden alone, whatever the walk -- for
+    // records whose window has wrapped its ring and for the others.
+    let mut drift: [Vec<Vec<f32>>; 2] = [vec![Vec::new(); DRAFTS as usize], vec![Vec::new(); DRAFTS as usize]];
+    for record in &reference.records {
+        let Some(tokens) = text(&record.text) else { return };
+        let p = record.position as usize;
+        let first = p.saturating_sub(WINDOW);
+        let Some(taps) = recorded_taps(&record.text, first, p - first, width) else {
+            gpu_profile::skip_or_fail(&format!("no recorded taps of {}", record.text));
+            return;
+        };
+        let proposal = engine.dflash2_proposal_from_taps(&taps, first as u64, record.anchor).expect("the readout");
+        let ours: Vec<u32> = proposal.drafts.iter().map(|&d| d as u32).collect();
+        let next = &tokens[(p + 1).min(tokens.len())..];
+        ours_confirmed += confirmed(&ours, next);
+        theirs_confirmed += confirmed(&record.drafts, next);
+        for (column, spread) in drift[usize::from(p >= WINDOW)].iter_mut().enumerate() {
+            for (i, &token) in proposal.candidates(column).iter().enumerate() {
+                let token = token as u32;
+                let listed = record.candidates[column].iter().position(|&c| c == token).map(|j| record.logits[column][j]);
+                if let Some(theirs) = listed.or_else(|| record.runners_up[column].iter().find(|r| r.0 == token).map(|r| r.1)) {
+                    let mine = proposal.candidate_logits[column * TOP_K + i];
+                    spread.push((mine - theirs).abs() / bf16_ulp(mine.abs().max(theirs.abs())));
                 }
             }
-            proposals.push((anchor, whole));
         }
-        for (record, (anchor, proposal)) in records.iter().zip(proposals) {
-            if anchor != record.anchor {
-                skipped += 1;
-                println!("{name} at {}: the engine draws {anchor}, the reference's anchor is {}: skipped", record.position, record.anchor);
-                continue;
+        match record.verdict(&ours) {
+            Verdict::Same => same += 1,
+            tie @ Verdict::NearTie { .. } => {
+                ties += 1;
+                println!("{} at {p}: {tie:?}", record.text);
             }
-            let ours: Vec<u32> = proposal.drafts.iter().map(|&d| d as u32).collect();
-            let next = &tokens[(record.position as usize + 1).min(tokens.len())..];
-            ours_confirmed += confirmed(&ours, next);
-            theirs_confirmed += confirmed(&record.drafts, next);
-            for (column, spread) in drift.iter_mut().enumerate() {
-                let theirs = |token: i32| {
-                    let token = token as u32;
-                    let listed = record.candidates[column].iter().position(|&c| c == token).map(|i| record.logits[column][i]);
-                    listed.or_else(|| record.runners_up[column].iter().find(|r| r.0 == token).map(|r| r.1))
-                };
-                for (i, &token) in proposal.candidates(column).iter().enumerate() {
-                    if let Some(reference) = theirs(token) {
-                        spread.push(gap_of(proposal.candidate_logits[column * TOP_K + i], reference));
-                    }
-                }
-            }
-            match record.verdict(&ours) {
-                Verdict::Same => same += 1,
-                tie @ Verdict::NearTie { .. } => {
-                    ties += 1;
-                    println!("{name} at {}: {tie:?}", record.position);
-                }
-                verdict => {
-                    // ignis's own view of the column: its candidates, their head logits and its walk's scores.
-                    let mine = record_of(&proposal, record.position, anchor);
-                    let column = match verdict {
-                        Verdict::Differs { column, .. } => column,
-                        _ => 0,
-                    };
-                    differs.push(format!(
-                        "{name} at {}: ours {ours:?}, theirs {:?}: {verdict:?}; ignis's column {column}: candidates {:?}, logits {:?}, scores {:?}",
-                        record.position, record.drafts, mine.candidates[column], mine.logits[column], mine.scores[column]
-                    ));
-                }
+            verdict => {
+                let column = if let Verdict::Differs { column, .. } = verdict { column } else { 0 };
+                let mine = record_of(&proposal, record.position, record.anchor);
+                differs.push(format!(
+                    "{} at {p}: ours {ours:?}, theirs {:?}: {verdict:?}; ignis's column {column}: candidates {:?}, logits {:?}, scores {:?}",
+                    record.text, record.drafts, mine.candidates[column], mine.logits[column], mine.scores[column]
+                ));
             }
         }
     }
     let compared = same + ties + differs.len();
-    println!(
-        "{compared} proposals compared: {same} the same, {ties} apart at a near tie, {} apart; {skipped} skipped",
-        differs.len()
-    );
+    println!("{compared} proposals compared: {same} the same, {ties} apart at a near tie, {} apart", differs.len());
     println!(
         "drafts the text confirms, a proposal: ignis {:.3}, reference {:.3} (add 1 for the token a round adds)",
         ours_confirmed as f64 / compared.max(1) as f64,
         theirs_confirmed as f64 / compared.max(1) as f64
     );
-    for (what, table) in [("ignis and the reference", &mut drift), ("two of ignis's own routes", &mut floor)] {
+    for (wrapped, table) in drift.iter_mut().enumerate() {
         for (column, spread) in table.iter_mut().enumerate() {
             spread.sort_by(f32::total_cmp);
             let at = |q: f64| spread.get(((spread.len() as f64 - 1.0) * q) as usize).copied().unwrap_or(f32::NAN);
             println!(
-                "{what}, draft column {column}: head logits apart by a median {:.1}, 90th percentile {:.1}, most {:.1}                  BF16 ulps over {} shared tokens",
+                "{} records, draft column {column}: head logits apart by a median {:.1}, 90th percentile {:.1}, most {:.1}                  BF16 ulps over {} shared tokens",
+                if wrapped == 1 { "wrapped" } else { "unwrapped" },
                 at(0.5),
                 at(0.9),
                 at(1.0),
@@ -405,6 +388,6 @@ fn ignis_proposes_the_reference_drafts_on_the_recorded_texts() {
     for line in &differs {
         println!("{line}");
     }
-    assert!(compared > 0 && skipped * 10 <= compared + skipped, "{skipped} of {} proposals skipped", compared + skipped);
+    assert!(compared == reference.records.len(), "every record compared");
     assert!(differs.is_empty(), "{} proposals apart past a near tie", differs.len());
 }
