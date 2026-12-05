@@ -271,12 +271,16 @@ pub fn flash_next_window_within(window: u32, mtp: bool, room: u64) -> u32 {
 /// test's fake drafter, or GitHub #814 [`SpeculativeBackend::Dflash2`] on a
 /// model with a DFlash2 drafter of its own), the most drafts a lane verifies
 /// per round, and the row budget that cuts them as lanes join
-/// ([`flash_next_window`]).
+/// ([`flash_next_window`]). GitHub #829: with the model's draft vocabulary,
+/// the drafter's head scores its rows and the load's context rows only
+/// ([`crate::draft_vocab`]); without, the whole head.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FlashNextSpeculation {
     backend: SpeculativeBackend,
     draft_tokens: u32,
     row_budget: u32,
+    draft_vocab: Option<&'static crate::draft_vocab::DraftVocab>,
+    draft_context: bool,
 }
 
 impl FlashNextSpeculation {
@@ -295,7 +299,31 @@ impl FlashNextSpeculation {
                 "a draft row budget of {row_budget}: 0 (= {FLASH_NEXT_DEFAULT_VERIFY_ROWS}) or 2..{FLASH_NEXT_MAX_VERIFY_ROWS}"
             ));
         }
-        Ok(Self { backend, draft_tokens, row_budget })
+        Ok(Self { backend, draft_tokens, row_budget, draft_vocab: None, draft_context: false })
+    }
+
+    /// This speculation with the drafter's head on `draft_vocab` (GitHub
+    /// #829), or on the whole head with `None`. The MTP head and DFlash2
+    /// draft on one; a test's fake drafter drafts no head.
+    pub fn with_draft_vocab(self, draft_vocab: Option<&'static crate::draft_vocab::DraftVocab>) -> Self {
+        let drafts = matches!(self.backend, SpeculativeBackend::Mtp | SpeculativeBackend::Dflash2);
+        Self { draft_vocab: draft_vocab.filter(|_| drafts), ..self }
+    }
+
+    pub fn draft_vocab(&self) -> Option<&'static crate::draft_vocab::DraftVocab> {
+        self.draft_vocab
+    }
+
+    /// This speculation with the load's context rows and whole-head mode
+    /// beside its draft vocabulary (`kernel/src/flash_next/draft_vocab.h`):
+    /// a measurement's arm, which the server never names, since both are the
+    /// load's and a draft would then depend on other conversations.
+    pub fn with_draft_context(self, draft_context: bool) -> Self {
+        Self { draft_context, ..self }
+    }
+
+    pub fn draft_context(&self) -> bool {
+        self.draft_context
     }
 
     pub fn backend(&self) -> SpeculativeBackend {

@@ -2015,6 +2015,12 @@ std::unique_ptr<ignis_model> validate_and_bind(const struct ignis_bound_tensor *
               "are its layers' outputs at the drafter's tap_layers");
     return nullptr;
   }
+  // GitHub #829: the 27B's drafter scores its own heads (the target's, or its shortlist head).
+  if (options != nullptr &&
+      (options->draft_vocab != nullptr || options->draft_vocab_count != 0 || options->draft_vocab_context != 0)) {
+    set_error("ignis_model_load: draft_vocab is Flash-Next's program's; the 27B's drafter scores its own heads");
+    return nullptr;
+  }
   // GitHub #336: the 27B's decode lanes are a load option too -- the widest
   // round, which every round reservation below is sized for and every round
   // graph is captured up to. 0 is the most a round serves.

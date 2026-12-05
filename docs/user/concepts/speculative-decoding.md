@@ -574,6 +574,32 @@ near-ties, and sampling keeps its distribution. The start's
 `ignis.runtime.flash_next_plan` line names the drafter and what it takes, and
 the [Monitor](../playground/monitor.md) names it beside its acceptance.
 
+### The draft vocabulary
+
+From 0.11.3 both of Qwen4-35B-A3B's drafters score a **draft vocabulary**: a
+draft step reads the model's output head only for a list of 81,878 tokens, a
+third of its 248,320, where reading the whole head was most of what a draft step
+cost. Nothing turns it on or off: the list is built into ignis for this model, so
+it needs no download and no new file. Flash-Next and the 27B draft over the whole
+head, as before
+([ADR 0111](../../adr/0111-qwen4-35b-a3bs-drafting-head-scores-a-draft-vocabulary-built-into-the-program.md)).
+
+The list is every token of the corpus the MTP head was converted on (code and
+documentation, chat turns, English, Italian and Chinese text, maths, German and
+Japanese test text), the first 65,536 of the tokenizer's tokens (it numbers them
+in the order it learned them, the most common first) and every special token of
+the model's tokenizer, the tool call's among them. The verify round still reads the whole head, so the list
+changes no answer: greedy output is the spec-off text up to near-ties, as before.
+A token outside the list is still written; it is only never drafted, so a text
+made mostly of such tokens drafts less, as Japanese, whose tokens the list holds
+least, can. On the RTX 5090 the
+list takes about 0.4 ms off each round of the MTP head and 0.2 ms off each of
+DFlash2's, with the drafts within a few percent of the whole head's
+([finding](../../findings/2026-12-05-qwen4-35b-a3bs-drafting-head-on-a-draft-vocabulary.md)). The start's
+`ignis.runtime.flash_next_plan` line names the list (`draft vocabulary 81878 ids`
+in its `speculation` attribute), and its ids, under a megabyte, are part of the
+drafter's line of the VRAM plan.
+
 ## The row budget
 
 A verify round carries `lanes x (drafts + 1)` **rows**. More rows cost more per

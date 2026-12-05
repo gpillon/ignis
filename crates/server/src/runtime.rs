@@ -1114,8 +1114,10 @@ pub fn flash_next_speculation_text(speculation: Option<ignis_core::speculation::
         || "off".to_owned(),
         |s| {
             let windows: Vec<String> = (1..=lanes).map(|w| s.window(w).to_string()).collect();
+            // GitHub #829: and the draft vocabulary its head scores, where it has one.
+            let vocabulary = s.draft_vocab().map_or_else(String::new, |v| format!(", draft vocabulary {} ids", v.len()));
             format!(
-                "{} draft tokens {} rows {} (k at 1..{lanes} lanes: {})",
+                "{} draft tokens {} rows {} (k at 1..{lanes} lanes: {}){vocabulary}",
                 s.backend().as_str(),
                 s.draft_tokens(),
                 s.row_budget(),
@@ -1849,6 +1851,15 @@ pub(crate) fn flash_next_load(
     // plan (its weights are a line of their own, taken from the expert cache).
     let companion = flash_next::mtp::companion_path(artifact_path, &reader).map_err(|e| e.to_string())?;
     let speculation = flash_next_speculation(&shape, &companion)?;
+    // GitHub #829: the drafter's head on the model's draft vocabulary, where it has one; a list that
+    // cannot be read is refused here, by name, before anything is placed.
+    let speculation = match speculation {
+        Some(s) => {
+            let vocab = u32::try_from(geometry.vocab).map_err(|_| format!("a vocabulary of {} rows", geometry.vocab))?;
+            Some(s.with_draft_vocab(ignis_core::draft_vocab::DraftVocab::of_model(family.model_id(), vocab)?))
+        }
+        None => None,
+    };
     let backend = speculation.map(|s| s.backend());
     let mtp_plan = match backend {
         Some(ignis_core::SpeculativeBackend::Mtp) => {
@@ -3638,6 +3649,13 @@ mod tests {
         let mtp = FlashNextSpeculation::new(SpeculativeBackend::Mtp, 2, 16).ok();
         assert_eq!(flash_next_speculation_text(mtp, 3), "mtp draft tokens 2 rows 16 (k at 1..3 lanes: 2/2/2)");
         assert_eq!(flash_next_speculation_text(None, 3), "off");
+        // GitHub #829: and the draft vocabulary its head scores, where the model has one.
+        let list = ignis_core::draft_vocab::DraftVocab::of_model("qwen4-35b-a3b", 248_320).unwrap();
+        let listed = mtp.map(|s| s.with_draft_vocab(list));
+        assert_eq!(
+            flash_next_speculation_text(listed, 3),
+            "mtp draft tokens 2 rows 16 (k at 1..3 lanes: 2/2/2), draft vocabulary 81878 ids"
+        );
         let lines = ignis_core::VramLines { weights: 15 << 30, drafter_round: 3 << 20, ..Default::default() };
         let plan = ignis_core::plan_vram(&ignis_core::VramRequest {
             mode: ignis_core::VramMode::Derived { headroom_bytes: 1 << 30 },

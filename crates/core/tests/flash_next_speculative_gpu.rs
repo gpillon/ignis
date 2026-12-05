@@ -58,6 +58,10 @@
 //! Flash-Next has no DFlash2 drafter: on its directory those tests skip, its
 //! refusal by name being the configuration's and the drafter's file's.
 //!
+//! GitHub #829: on Qwen4-35B-A3B's draft vocabulary both drafters score the
+//! list's and the context rows of the head alone and keep the text by the same
+//! rules; their tokens a round with the list and without are printed.
+//!
 //! Machine-local: `F:/ai/models/Qwen3.8-Flash-Next-ignis/` (or
 //! `IGNIS_FLASH_NEXT_DIR`, which may also name Qwen4-35B-A3B's directory: the
 //! same program, held to the same rules, GitHub #806). Explicit GPU profile
@@ -72,6 +76,7 @@ use std::path::PathBuf;
 use ignis_artifact::packer::QWEN4_35B_A3B_ARTIFACT_FILE_NAME;
 use ignis_artifact::{flash_next, Reader};
 use ignis_core::flash_next::{artifact_in, EngineOptions, FlashNextEngine, LaneRound, RoundLogits};
+use ignis_core::draft_vocab::DraftVocab;
 use ignis_core::gpu_profile;
 use ignis_core::kv_format::KvFormat;
 use ignis_core::speculation::{FlashNextSpeculation, SpeculativeBackend, FLASH_NEXT_DEFAULT_VERIFY_ROWS};
@@ -1112,4 +1117,170 @@ fn a_twenty_four_row_budget_is_numerically_equivalent_to_speculation_off() {
 #[ignore = "GPU profile only: the real Flash-Next artifact and its MTP companion"]
 fn a_thirty_two_row_budget_is_numerically_equivalent_to_speculation_off() {
     budget(32, &[8]);
+}
+
+/// GitHub #829: what a load's drafter scores: the whole head, its draft
+/// vocabulary (the server's), or the list with the load's context rows and
+/// whole-head mode (a measurement's arm).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Head {
+    Whole,
+    List,
+    ListAndContext,
+}
+
+/// A load of `backend` at `draft_tokens` drafts scoring `head`; None with a
+/// skip where the model has no list or no such drafter.
+fn listed_engine(kv_format: KvFormat, backend: SpeculativeBackend, draft_tokens: u32, head: Head) -> Option<FlashNextEngine> {
+    let path = if backend == SpeculativeBackend::Dflash2 { dflash2_artifact()? } else { artifact(true)? };
+    let main = Reader::open(&path).expect("open the artifact");
+    let vocab = flash_next::FlashNextGeometry::of(&main).expect("the geometry").vocab as u32;
+    let Some(list) = DraftVocab::of_model(&main.identity().model_id, vocab).expect("the list reads") else {
+        println!("skip: {} has no draft vocabulary", main.identity().model_id);
+        return None;
+    };
+    let speculation = FlashNextSpeculation::new(backend, draft_tokens, 0)
+        .expect("valid")
+        .with_draft_vocab((head != Head::Whole).then_some(list))
+        .with_draft_context(head == Head::ListAndContext);
+    let options =
+        EngineOptions { max_context_tokens: 8192, kv_format, speculation: Some(speculation), ..EngineOptions::default() };
+    match FlashNextEngine::load_artifact(&path, options) {
+        Ok(engine) => {
+            // The list's rows, ring and selection are on the plan's drafter line, byte for byte.
+            assert_eq!(engine.reserved(), engine.planned(), "{backend:?} {head:?}: the load holds what its plan laid out");
+            Some(engine)
+        }
+        Err(e) => {
+            gpu_profile::skip_or_fail(&format!("load {} with its {backend:?} drafter: {e}", path.display()));
+            None
+        }
+    }
+}
+
+/// Requests written for this test, so that no token of theirs is the list's
+/// by construction (the G1 prompts and the reference windows may be the
+/// conversion corpus's own text): code, conversation, JSON, and prose in
+/// Italian, German and Japanese, each in the model's chat markup.
+fn written_prompts() -> Option<Vec<(&'static str, Vec<u32>)>> {
+    let path = artifact(false)?;
+    let reader = Reader::open(&path).expect("open the artifact");
+    let frontend = ignis_artifact::FrontendSet::from_reader(&reader).expect("the frontend");
+    let asks = [
+        ("code", "Write a Rust function that merges two sorted vectors of integers into one sorted vector, with tests."),
+        ("conversation", "My sister is moving to a new city next month. How can I help her settle in, and what should she do first?"),
+        ("json", "Return a JSON array of four cities, each an object with name, country, population and a list of three landmarks."),
+        ("italian", "Raccontami in qualche paragrafo come si prepara il risotto alla milanese e quali errori evitare."),
+        ("german", "Erkläre in einigen Absätzen, wie ein Kühlschrank funktioniert und warum er Wärme nach außen abgibt."),
+        ("japanese", "日本の四季について、それぞれの季節の特徴と代表的な行事を説明してください。"),
+    ];
+    Some(
+        asks.iter()
+            .map(|(name, ask)| {
+                let text = format!("<|im_start|>user\n{ask}<|im_end|>\n<|im_start|>assistant\n");
+                (*name, frontend.tokenizer().encode(&text).expect("the prompt tokenizes"))
+            })
+            .collect(),
+    )
+}
+
+/// GitHub #829: on Qwen4-35B-A3B's draft vocabulary both drafters keep the
+/// text as on the whole head (ADR 0056): their drafts against none's, bit for
+/// bit in BF16 KV and up to the near-tie rule under hq-e8-2b, and spec-on
+/// against spec-off up to the near-tie rule, at one lane, at three sharing
+/// the verify rows and on a Japanese request; in BF16 KV the whole head runs
+/// the same cases beside the list, so a fault that is the round's and not
+/// the list's names itself. First the tokens a round of each head, one
+/// request at a time, 256 tokens each, on written requests and on the G1
+/// prompts and reference windows, printed: a list that loses acceptance costs
+/// the speed it saves.
+#[test]
+#[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact, its MTP head and its DFlash2 drafter"]
+fn on_the_draft_vocabulary_both_drafters_keep_the_text() {
+    let (Some(g1), Some(eight), Some(written)) = (g1_prompts(), eight_prompts(), written_prompts()) else { return };
+    // BF16 state faults by (backend, case, lane) and head: the list may show only those the whole
+    // head shows (GitHub #829 found three lanes at the served windows parting from none's state on
+    // the whole head too: the round's, not the list's).
+    let mut faults: Vec<(String, Head, String)> = Vec::new();
+    for (backend, drafts) in [(SpeculativeBackend::Mtp, 2), (SpeculativeBackend::Dflash2, 7)] {
+        // Tokens a round, the served KV format, one request at a time, each head.
+        for head in [Head::Whole, Head::List, Head::ListAndContext] {
+            let Some(engine) = listed_engine(KvFormat::HqE8_2b, backend, drafts, head) else { return };
+            let rows = engine.options().speculation.and_then(|s| s.draft_vocab()).map_or(248_320, |v| v.len());
+            let sets: [(&str, Vec<(&str, Vec<u32>)>); 2] = [
+                ("written", written.clone()),
+                ("G1 and reference windows", eight.iter().map(|p| ("", p.clone())).collect()),
+            ];
+            let list: std::collections::HashSet<u32> = engine
+                .options()
+                .speculation
+                .and_then(|s| s.draft_vocab())
+                .or_else(|| DraftVocab::of_model("qwen4-35b-a3b", 248_320).ok().flatten())
+                .map_or_else(Default::default, |v| v.ids().iter().map(|&id| id as u32).collect());
+            for (set, prompts) in sets {
+                let (mut rounds, mut tokens, mut outside) = (0usize, 0u32, 0usize);
+                let mut each = Vec::new();
+                for (name, prompt) in &prompts {
+                    let run = engine
+                        .generate_speculative_with_logits(std::slice::from_ref(prompt), 256, None, None)
+                        .unwrap_or_else(|e| panic!("{backend:?} {head:?}: {e}"));
+                    let (r, t) = (run.rounds.len(), run.rounds.iter().flatten().map(|l| l.committed).sum::<u32>());
+                    let out = run.tokens[0].iter().filter(|id| !list.contains(id)).count();
+                    if !name.is_empty() {
+                        each.push(format!("{name} {:.2} ({out} outside)", f64::from(t) / r as f64));
+                    }
+                    rounds += r;
+                    tokens += t;
+                    outside += out;
+                }
+                println!(
+                    "tokens a round: {backend:?} at {drafts} drafts, {head:?} ({rows} rows), {set}: {:.3} ({tokens} tokens in {rounds} rounds, {outside} written tokens outside its list) {}",
+                    f64::from(tokens) / rounds as f64,
+                    each.join(", ")
+                );
+            }
+        }
+        for (kv_format, head) in [(KvFormat::Bf16, Head::Whole), (KvFormat::Bf16, Head::List), (KvFormat::HqE8_2b, Head::List)] {
+            let Some(mut engine) = listed_engine(kv_format, backend, drafts, head) else { return };
+            for (prompts, what) in [
+                (g1[..1].to_vec(), format!("{kv_format:?} {backend:?} {head:?}, one lane")),
+                (g1[..3].to_vec(), format!("{kv_format:?} {backend:?} {head:?}, three lanes")),
+                (vec![written[5].1.clone()], format!("{kv_format:?} {backend:?} {head:?}, Japanese")),
+            ] {
+                let none = run(&engine, &prompts, Some(&mut |_, _, _| Vec::new()));
+                let own = run(&engine, &prompts, None);
+                let drafted: u32 = own.rounds.iter().flatten().map(|l| l.committed - 1).sum();
+                let mut alpha = vec![(0u32, 0u32); drafts as usize];
+                for lane in own.rounds.iter().flatten() {
+                    for j in 0..lane.extent.min(lane.committed) {
+                        alpha[j as usize].1 += 1;
+                        alpha[j as usize].0 += u32::from(j + 1 < lane.committed);
+                    }
+                }
+                println!("{what}: {} rounds, {drafted} drafts accepted, per position {alpha:?}", own.rounds.len());
+                let case = format!("{backend:?} {}", what.rsplit(", ").next().unwrap_or(""));
+                assert!(drafted > 0, "{what}: no draft was accepted");
+                if kv_format == KvFormat::Bf16 {
+                    assert_eq!(own.tokens, none.tokens, "{what}: the drafts changed the committed text");
+                    for (lane, (p, q)) in own.probes.iter().zip(&none.probes).enumerate() {
+                        let moved = same_bits(p, q);
+                        if moved != 0 {
+                            println!("FAULT {what}: lane {lane}'s state after the drafts is not none's ({moved} logits)");
+                            faults.push((case.clone(), head, format!("lane {lane}")));
+                        }
+                    }
+                } else {
+                    assert_near_tie(&mut engine, &prompts, &none.tokens, &own.tokens, &format!("{what} drafter vs none"));
+                }
+                let off = engine.generate(&prompts, TOKENS).unwrap_or_else(|e| panic!("{what}: spec-off generate: {e}"));
+                assert_near_tie(&mut engine, &prompts, &off, &own.tokens, &format!("{what} spec-on vs spec-off"));
+            }
+            drop(engine);
+        }
+    }
+    let listed_only: Vec<_> = faults
+        .iter()
+        .filter(|(case, head, lane)| *head != Head::Whole && !faults.iter().any(|f| f.0 == *case && f.1 == Head::Whole && f.2 == *lane))
+        .collect();
+    assert!(listed_only.is_empty(), "state faults the list shows and the whole head does not: {listed_only:#?}");
 }

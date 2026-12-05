@@ -70,6 +70,14 @@ cuda     tiled_atomic_kernel              kernel/src/tiled_argmax.cu    # #718: 
 cuda     zero_kernel                      kernel/src/tiled_argmax.cu    # #718: each slice's winners zeroed before its tiles
 cuda     zero_bytes_kernel                kernel/src/device_zero.cu     # #718: a BF16 KV cache's attention workspace zeroed
 
+# Qwen4-35B-A3B's drafting head on its draft vocabulary (#829), on every card: the listed rows' FP8
+# sums, their top-k and the context rows' notes, CUDA cores.
+cuda     score_kernel                     kernel/src/flash_next/draft_vocab.cu # #829: the listed head rows against a draft step's rows
+cuda     top_partial_kernel               kernel/src/flash_next/draft_vocab.cu # #829: a slice's k best of a row
+cuda     top_merge_kernel                 kernel/src/flash_next/draft_vocab.cu # #829: the slices' lists down to a row's k best
+cuda     note_committed_kernel            kernel/src/flash_next/draft_vocab.cu # #829: a round's committed tokens into the context rows
+cuda     note_prompt_kernel               kernel/src/flash_next/draft_vocab.cu # #829: a prompt's latest tokens into the context rows
+
 # The kernels of the prompt prefill that predate the rule and stay as they are
 # (#488, parked): each leaves the list when #488 converts it.
 exempt   nvfp4_a16_mma_kernel                       # #488: the DFlash2 drafter's prompt prefill, BF16 MMA

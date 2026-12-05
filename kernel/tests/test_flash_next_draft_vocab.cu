@@ -1,0 +1,580 @@
+// GitHub #829: the drafting head on a draft vocabulary (kernel/src/flash_next/draft_vocab.cu) --
+// OURS, not vendored.
+//
+// - The k best of a list's rows are the whole head's k best over those ids, ids and values bit for
+//   bit, larger value first and ties to the smaller token id; where the list holds the whole head's
+//   best, they are the whole head's own (its argmax, DFlash2's top-16), at Qwen4-35B-A3B's and
+//   Flash-Next's hidden widths, from one row to eight.
+// - An empty context row never wins.
+// - With the context rows, a round's committed tokens outside the list become context rows, the
+//   oldest replaced first; a prompt's latest 768 do too; a listed token takes none. Without them
+//   (the served load's) the list's rows are all a draft step scores, whatever was written.
+// - Past the share of committed tokens outside the list, every row of the head is scored, and
+//   below it the list's rows again.
+// - In a captured graph the calls give what they give eagerly.
+// - A list is refused by name: no id, too few, one outside the vocabulary, one twice.
+//
+// GPU test (ADR 0006): no SKIP_RETURN_CODE, a missing device fails.
+
+#include "flash_next/draft_vocab.h"
+
+#include "ignis_dflash2_topk.h"
+#include "ignis_fp8_linear.h"
+
+#include "ninfer/ops/argmax.h"
+
+#include <cuda_fp8.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <numeric>
+#include <string>
+#include <vector>
+
+namespace dv = ignis::flash_next::draft_vocab;
+
+namespace {
+
+int g_failed = 0;
+
+void check(bool ok, const std::string &label) {
+  if (!ok) {
+    std::fprintf(stderr, "  FAIL: %s\n", label.c_str());
+    ++g_failed;
+  }
+}
+
+void cuda_ok(cudaError_t err, const char *what) {
+  if (err != cudaSuccess) {
+    std::fprintf(stderr, "FATAL: %s: %s\n", what, cudaGetErrorString(err));
+    std::exit(EXIT_FAILURE);
+  }
+}
+
+uint32_t lcg(uint32_t &state) {
+  state = state * 1664525U + 1013904223U;
+  return state;
+}
+
+uint16_t bf16_bits(float v) {
+  uint32_t u;
+  std::memcpy(&u, &v, 4);
+  return static_cast<uint16_t>((u + 0x7FFFU + ((u >> 16) & 1U)) >> 16);
+}
+
+float bf16_value(uint16_t bits) {
+  const uint32_t u = static_cast<uint32_t>(bits) << 16;
+  float v;
+  std::memcpy(&v, &u, 4);
+  return v;
+}
+
+template <typename T>
+T *upload(const std::vector<T> &host) {
+  T *dev = nullptr;
+  cuda_ok(cudaMalloc(&dev, std::max<std::size_t>(host.size(), 1) * sizeof(T)), "cudaMalloc");
+  if (!host.empty()) cuda_ok(cudaMemcpy(dev, host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice), "upload");
+  return dev;
+}
+
+template <typename T>
+std::vector<T> download(const T *dev, std::size_t n) {
+  std::vector<T> host(n);
+  cuda_ok(cudaMemcpy(host.data(), dev, n * sizeof(T), cudaMemcpyDeviceToHost), "download");
+  return host;
+}
+
+constexpr int32_t kVocab = 6000;
+
+// An FP8 row-scale head (codes [vocab][cols], padding to 256 bytes, BF16 scales [vocab]); rows
+// `twins` are copies of row twins[0].
+struct Head {
+  int32_t cols = 0;
+  std::vector<uint8_t> payload;
+  void *device = nullptr;
+  ignis::flash_next::Linear linear() const {
+    return {device, kVocab, cols, ignis::flash_next::WeightFormat::Fp8RowScale};
+  }
+};
+
+Head make_head(int32_t cols, uint32_t seed, const std::vector<int32_t> &twins = {}) {
+  Head h;
+  h.cols = cols;
+  const std::size_t codes = static_cast<std::size_t>(kVocab) * cols;
+  const std::size_t scales_at = (codes + 255) / 256 * 256;
+  h.payload.assign(scales_at + static_cast<std::size_t>(kVocab) * 2, 0);
+  for (std::size_t i = 0; i < codes; ++i) {
+    auto code = static_cast<uint8_t>(lcg(seed) >> 24);
+    if ((code & 0x7F) == 0x7F) code = static_cast<uint8_t>(code - 1);
+    h.payload[i] = code;
+  }
+  for (int32_t r = 0; r < kVocab; ++r) {
+    const uint16_t s = bf16_bits(0.0005F * static_cast<float>(1 + lcg(seed) % 40));
+    std::memcpy(&h.payload[scales_at + static_cast<std::size_t>(r) * 2], &s, 2);
+  }
+  for (std::size_t i = 1; i < twins.size(); ++i) {
+    std::memcpy(&h.payload[static_cast<std::size_t>(twins[i]) * cols],
+                &h.payload[static_cast<std::size_t>(twins[0]) * cols], cols);
+    std::memcpy(&h.payload[scales_at + static_cast<std::size_t>(twins[i]) * 2],
+                &h.payload[scales_at + static_cast<std::size_t>(twins[0]) * 2], 2);
+  }
+  h.device = upload(h.payload);
+  return h;
+}
+
+std::vector<uint16_t> random_x(int32_t rows, int32_t cols, uint32_t seed) {
+  std::vector<uint16_t> x(static_cast<std::size_t>(rows) * cols);
+  for (auto &v : x) v = bf16_bits((static_cast<float>(lcg(seed) >> 8) / 16777216.0F * 2.0F - 1.0F));
+  return x;
+}
+
+// The whole head's logits (BF16 [rows][vocab]) by the head's own route.
+std::vector<uint16_t> whole_logits(const Head &h, const uint16_t *x_dev, int32_t rows) {
+  void *y = nullptr;
+  cuda_ok(cudaMalloc(&y, static_cast<std::size_t>(rows) * kVocab * 2), "cudaMalloc y");
+  check(ignis_fp8_linear(h.device, kVocab, static_cast<uint32_t>(h.cols), x_dev, static_cast<uint32_t>(rows), y, 0,
+                         nullptr) == 0,
+        std::string("the whole head runs: ") + ignis_fp8_linear_last_error());
+  cuda_ok(cudaDeviceSynchronize(), "sync");
+  auto out = download(static_cast<const uint16_t *>(y), static_cast<std::size_t>(rows) * kVocab);
+  cudaFree(y);
+  return out;
+}
+
+struct Pick {
+  int32_t id;
+  uint16_t value;
+};
+
+// The reference: row t's k best of `candidates` in the whole head's logits, larger value first,
+// ties to the smaller id.
+std::vector<Pick> best(const std::vector<uint16_t> &logits, int32_t t, std::vector<int32_t> candidates, int32_t k) {
+  const auto value = [&](int32_t id) { return bf16_value(logits[static_cast<std::size_t>(t) * kVocab + id]); };
+  std::sort(candidates.begin(), candidates.end(), [&](int32_t a, int32_t b) {
+    return value(a) > value(b) || (value(a) == value(b) && a < b);
+  });
+  std::vector<Pick> out;
+  for (int32_t i = 0; i < k && i < static_cast<int32_t>(candidates.size()); ++i) {
+    out.push_back({candidates[i], logits[static_cast<std::size_t>(t) * kVocab + candidates[i]]});
+  }
+  return out;
+}
+
+struct Run {
+  std::vector<int32_t> ids;
+  std::vector<uint16_t> values;
+};
+
+Run run_top(const dv::Vocab &v, const Head &h, const uint16_t *x_dev, int32_t rows, int32_t k) {
+  void *logits = nullptr;
+  int32_t *ids = nullptr;
+  void *values = nullptr;
+  cuda_ok(cudaMalloc(&logits, static_cast<std::size_t>(rows) * kVocab * 2), "cudaMalloc logits");
+  cuda_ok(cudaMalloc(&ids, static_cast<std::size_t>(rows) * k * 4), "cudaMalloc ids");
+  cuda_ok(cudaMalloc(&values, static_cast<std::size_t>(rows) * k * 2), "cudaMalloc values");
+  check(dv::top(v, h.linear(), x_dev, rows, k, logits, ids, values, nullptr) == 0,
+        std::string("top runs: ") + ignis::flash_next::fn_last_error());
+  cuda_ok(cudaDeviceSynchronize(), "sync");
+  Run r{download(ids, static_cast<std::size_t>(rows) * k),
+        download(static_cast<const uint16_t *>(values), static_cast<std::size_t>(rows) * k)};
+  cudaFree(logits);
+  cudaFree(ids);
+  cudaFree(values);
+  return r;
+}
+
+bool same(const Run &r, const std::vector<std::vector<Pick>> &want, int32_t k) {
+  for (std::size_t t = 0; t < want.size(); ++t) {
+    for (int32_t i = 0; i < k; ++i) {
+      const std::size_t at = t * k + i;
+      if (r.ids[at] != want[t][i].id || r.values[at] != want[t][i].value) return false;
+    }
+  }
+  return true;
+}
+
+std::unique_ptr<dv::Vocab> make(const std::vector<int32_t> &ids, bool context = true, int32_t max_rows = 8) {
+  std::string error;
+  auto v = dv::create(ids.data(), static_cast<uint32_t>(ids.size()), kVocab, max_rows, context, &error);
+  check(v != nullptr, "create: " + error);
+  if (v == nullptr) std::exit(EXIT_FAILURE);
+  return v;
+}
+
+// A shuffled list of `count` ids, `must` among them.
+std::vector<int32_t> list_of(int32_t count, const std::vector<int32_t> &must, uint32_t seed) {
+  std::vector<int32_t> all(kVocab);
+  std::iota(all.begin(), all.end(), 0);
+  for (int32_t i = kVocab - 1; i > 0; --i) std::swap(all[i], all[lcg(seed) % (i + 1)]);
+  std::vector<int32_t> out(must);
+  for (int32_t id : all) {
+    if (static_cast<int32_t>(out.size()) == count) break;
+    if (std::find(must.begin(), must.end(), id) == must.end()) out.push_back(id);
+  }
+  for (int32_t i = static_cast<int32_t>(out.size()) - 1; i > 0; --i) std::swap(out[i], out[lcg(seed) % (i + 1)]);
+  return out;
+}
+
+// The k best of a list are the whole head's over those ids, from one row to eight, at both widths;
+// where the list holds the whole head's best they are its argmax and DFlash2's top-16 exactly.
+void subset_case(int32_t cols) {
+  const std::string at = " (hidden " + std::to_string(cols) + ")";
+  const Head h = make_head(cols, 100U + static_cast<uint32_t>(cols));
+  for (int32_t rows : {1, 3, 7, 8}) {
+    const auto x = random_x(rows, cols, 7U * static_cast<uint32_t>(rows));
+    auto *x_dev = upload(x);
+    const auto logits = whole_logits(h, x_dev, rows);
+    std::vector<int32_t> all(kVocab);
+    std::iota(all.begin(), all.end(), 0);
+    // A list of 1,500 that holds every row's whole-head top 16.
+    std::vector<int32_t> must;
+    for (int32_t t = 0; t < rows; ++t) {
+      for (const Pick &p : best(logits, t, all, dv::kMaxTop)) {
+        if (std::find(must.begin(), must.end(), p.id) == must.end()) must.push_back(p.id);
+      }
+    }
+    const auto holding = make(list_of(1500, must, 5U + rows));
+    std::vector<std::vector<Pick>> want16, want1;
+    for (int32_t t = 0; t < rows; ++t) {
+      want16.push_back(best(logits, t, all, dv::kMaxTop));
+      want1.push_back(best(logits, t, all, 1));
+    }
+    const std::string r = " at " + std::to_string(rows) + " rows" + at;
+    check(same(run_top(*holding, h, x_dev, rows, dv::kMaxTop), want16, dv::kMaxTop),
+          "a list holding the whole head's top 16 gives them, ids and values" + r);
+    check(same(run_top(*holding, h, x_dev, rows, 1), want1, 1), "and its argmax" + r);
+    // The whole head's own top-16, the op DFlash2 runs today, agrees with the reference.
+    {
+      void *y = upload(logits);
+      int32_t *ids = nullptr;
+      void *values = nullptr;
+      cuda_ok(cudaMalloc(&ids, static_cast<std::size_t>(rows) * dv::kMaxTop * 4), "cudaMalloc");
+      cuda_ok(cudaMalloc(&values, static_cast<std::size_t>(rows) * dv::kMaxTop * 2), "cudaMalloc");
+      const ninfer::Tensor lt(y, ninfer::DType::BF16, {kVocab, rows, 1, 1});
+      ninfer::Tensor it(ids, ninfer::DType::I32, {dv::kMaxTop, rows, 1, 1});
+      ninfer::Tensor vt(values, ninfer::DType::BF16, {dv::kMaxTop, rows, 1, 1});
+      void *ws = nullptr;
+      const std::size_t wb = std::max<std::size_t>(ignis_dflash2_topk_workspace_bytes(kVocab, rows, dv::kMaxTop), 1);
+      cuda_ok(cudaMalloc(&ws, wb), "cudaMalloc ws");
+      ignis_dflash2_topk(lt, dv::kMaxTop, it, vt, ws, wb, nullptr);
+      cuda_ok(cudaDeviceSynchronize(), "sync");
+      const Run whole{download(ids, static_cast<std::size_t>(rows) * dv::kMaxTop),
+                      download(static_cast<const uint16_t *>(values), static_cast<std::size_t>(rows) * dv::kMaxTop)};
+      check(same(whole, want16, dv::kMaxTop), "the whole head's top-16 op is the reference" + r);
+      cudaFree(y);
+      cudaFree(ids);
+      cudaFree(values);
+      cudaFree(ws);
+    }
+    // Any list: its own best, bit for bit (every logit of the list is someone's best somewhere).
+    for (uint32_t trial = 0; trial < 4; ++trial) {
+      const auto ids = list_of(200 + 400 * static_cast<int32_t>(trial), {}, 11U * trial + rows);
+      const auto v = make(ids);
+      std::vector<std::vector<Pick>> want;
+      for (int32_t t = 0; t < rows; ++t) want.push_back(best(logits, t, ids, dv::kMaxTop));
+      check(same(run_top(*v, h, x_dev, rows, dv::kMaxTop), want, dv::kMaxTop),
+            "a list of " + std::to_string(ids.size()) + " gives its own top 16" + r);
+    }
+    cudaFree(x_dev);
+  }
+  cudaFree(h.device);
+}
+
+// Equal rows: the smaller token id first, whatever the list's order.
+void tie_case() {
+  const int32_t cols = 2048;
+  const Head h = make_head(cols, 41U, {4321, 17, 2999});
+  const auto x = random_x(2, cols, 43U);
+  auto *x_dev = upload(x);
+  const auto logits = whole_logits(h, x_dev, 2);
+  check(logits[4321] == logits[17] && logits[17] == logits[2999], "the twins score alike");
+  // Lift the twins to the top: a list of the twins and of rows scoring below them.
+  std::vector<int32_t> ids = {4321, 2999, 17};
+  for (int32_t id = 0; id < kVocab && ids.size() < 40; ++id) {
+    if (id != 4321 && id != 17 && id != 2999 && bf16_value(logits[id]) < bf16_value(logits[17]) &&
+        bf16_value(logits[kVocab + id]) < bf16_value(logits[kVocab + 17])) {
+      ids.push_back(id);
+    }
+  }
+  const auto v = make(ids);
+  const Run r = run_top(*v, h, x_dev, 2, 3);
+  check(r.ids[0] == 17 && r.ids[1] == 2999 && r.ids[2] == 4321 && r.ids[3] == 17,
+        "ties go to the smaller token id, not the list's order");
+  // The whole head's own argmax (the op the MTP head drafted with) over the same rows, the rest at
+  // -inf, takes the same twin.
+  std::vector<uint16_t> masked(logits.size(), 0xFF80);
+  for (int32_t t = 0; t < 2; ++t) {
+    for (int32_t id : ids) masked[static_cast<std::size_t>(t) * kVocab + id] = logits[static_cast<std::size_t>(t) * kVocab + id];
+  }
+  auto *d_masked = upload(masked);
+  int32_t *d_pick = nullptr;
+  cuda_ok(cudaMalloc(&d_pick, 2 * sizeof(int32_t)), "cudaMalloc pick");
+  const ninfer::Tensor all(d_masked, ninfer::DType::BF16, {kVocab, 2, 1, 1});
+  ninfer::Tensor picks(d_pick, ninfer::DType::I32, {2, 1, 1, 1});
+  ninfer::ops::argmax(all, picks, kVocab, nullptr);
+  cuda_ok(cudaDeviceSynchronize(), "sync");
+  const auto argmax = download(d_pick, 2);
+  check(argmax[0] == r.ids[0] && argmax[1] == r.ids[3], "the whole head's argmax takes the twin top-1 takes: " +
+                                                             std::to_string(argmax[0]) + ", " + std::to_string(argmax[1]));
+  cudaFree(d_masked);
+  cudaFree(d_pick);
+  cudaFree(x_dev);
+  cudaFree(h.device);
+}
+
+// An empty context row never wins, even over rows that score very low.
+void empty_rows_case() {
+  const int32_t cols = 2048;
+  const Head h = make_head(cols, 51U);
+  auto x = random_x(1, cols, 53U);
+  auto *x_dev = upload(x);
+  const auto logits = whole_logits(h, x_dev, 1);
+  std::vector<int32_t> all(kVocab);
+  std::iota(all.begin(), all.end(), 0);
+  // The 16 rows that score lowest.
+  std::sort(all.begin(), all.end(), [&](int32_t a, int32_t b) { return bf16_value(logits[a]) < bf16_value(logits[b]); });
+  const std::vector<int32_t> ids(all.begin(), all.begin() + dv::kMaxTop);
+  const auto v = make(ids);
+  const Run r = run_top(*v, h, x_dev, 1, dv::kMaxTop);
+  std::vector<int32_t> got = r.ids;
+  std::sort(got.begin(), got.end());
+  std::vector<int32_t> want = ids;
+  std::sort(want.begin(), want.end());
+  check(got == want, "the 16 listed rows, however low, and no empty row");
+  cudaFree(x_dev);
+  cudaFree(h.device);
+}
+
+// The id whose whole-head logit is row t's highest among `among`.
+int32_t argmax_of(const std::vector<uint16_t> &logits, int32_t t, const std::vector<int32_t> &among) {
+  return best(logits, t, among, 1)[0].id;
+}
+
+// Committed tokens outside the list become context rows (listed ones do not), oldest out first;
+// a prompt's latest 768 do too; past the outside share the whole head, then the list again.
+void notes_case() {
+  const int32_t cols = 2048;
+  const Head h = make_head(cols, 61U);
+  const auto x = random_x(1, cols, 63U);
+  auto *x_dev = upload(x);
+  const auto logits = whole_logits(h, x_dev, 1);
+  std::vector<int32_t> all(kVocab);
+  std::iota(all.begin(), all.end(), 0);
+  const int32_t winner = argmax_of(logits, 0, all);
+  // The list: 3,000 ids, the whole head's argmax not among them.
+  std::vector<int32_t> ids;
+  for (int32_t id = 0; id < kVocab && ids.size() < 3000; ++id) {
+    if (id != winner && id % 2 == winner % 2) ids.push_back(id);
+  }
+  const auto v = make(ids);
+  std::vector<int32_t> outside;
+  for (int32_t id = 0; id < kVocab; ++id) {
+    if (std::find(ids.begin(), ids.end(), id) == ids.end() && id != winner) outside.push_back(id);
+  }
+  const auto pick = [&] { return run_top(*v, h, x_dev, 1, 1).ids[0]; };
+  check(pick() == argmax_of(logits, 0, ids), "before any note, the list's own best");
+  // A round of two lanes, three columns: lane 0 commits 2 (a listed token, then `winner`), lane 1
+  // commits 1 (listed). The commit reads only each lane's leading `commit` columns.
+  const std::vector<int32_t> licensed = {ids[5], winner, outside[0], ids[6], outside[1], outside[2]};
+  const std::vector<int32_t> commit = {2, 1};
+  auto *d_licensed = upload(licensed);
+  auto *d_commit = upload(commit);
+  check(dv::note_committed(*v, d_licensed, d_commit, 2, 3, nullptr) == 0, "note_committed runs");
+  check(pick() == winner, "a committed token outside the list is drafted next");
+  dv::Control c{};
+  check(dv::read_control(*v, &c, nullptr) == 0 && c.noted == 1 && c.whole == 0,
+        "one context row, only the committed outside token, the mode off (" + std::to_string(c.noted) + ")");
+  cudaFree(d_licensed);
+  cudaFree(d_commit);
+  // A prompt of 2,000 tokens: listed ones, `winner` again, and 900 distinct outside ones (some
+  // twice): its latest 768 become rows; the earlier ones are not.
+  std::vector<int32_t> prompt;
+  for (int32_t i = 0; i < 900; ++i) {
+    prompt.push_back(ids[i % 100]);
+    prompt.push_back(outside[3 + i]);
+    if (i % 10 == 0) prompt.push_back(outside[3 + i]);
+  }
+  check(dv::note_prompt(*v, prompt.data(), prompt.size(), nullptr) == 0, "note_prompt runs");
+  check(dv::read_control(*v, &c, nullptr) == 0 && c.noted == 1 + dv::kPromptRows && c.whole == 0,
+        "768 rows more, the mode untouched (" + std::to_string(c.noted) + ")");
+  const auto first_kept = std::vector<int32_t>(outside.begin() + 3 + 900 - dv::kPromptRows, outside.begin() + 3 + 900);
+  {
+    // The rows the list now scores: listed, `winner`, the prompt's latest 768.
+    std::vector<int32_t> rows_now(ids);
+    rows_now.push_back(winner);
+    rows_now.insert(rows_now.end(), first_kept.begin(), first_kept.end());
+    const auto want = best(logits, 0, rows_now, dv::kMaxTop);
+    check(same(run_top(*v, h, x_dev, 1, dv::kMaxTop), {want}, dv::kMaxTop),
+          "the top 16 over the list, the committed row and the prompt's latest 768");
+  }
+  // Fill past the ring: 300 more outside tokens committed one lane at a time push out the oldest
+  // (`winner` first), and their share turns the whole head on.
+  std::vector<int32_t> more(outside.begin() + 1000, outside.begin() + 1300);
+  auto *d_more = upload(more);
+  const std::vector<int32_t> ones(300, 1);
+  auto *d_ones = upload(ones);
+  check(dv::note_committed(*v, d_more, d_ones, 300, 1, nullptr) == 0, "a round of 300 one-column lanes");
+  check(dv::read_control(*v, &c, nullptr) == 0 && c.whole == 1, "300 outside tokens: the whole head");
+  check(same(run_top(*v, h, x_dev, 1, dv::kMaxTop), {best(logits, 0, all, dv::kMaxTop)}, dv::kMaxTop),
+        "the whole head's top 16, every row");
+  // Listed tokens bring the share back down: the list's rows again, `winner` gone from the ring.
+  std::vector<int32_t> listed_run(400, ids[7]);
+  auto *d_listed = upload(listed_run);
+  const std::vector<int32_t> ones400(400, 1);
+  auto *d_ones400 = upload(ones400);
+  check(dv::note_committed(*v, d_listed, d_ones400, 400, 1, nullptr) == 0, "a round of 400 listed tokens");
+  check(dv::read_control(*v, &c, nullptr) == 0 && c.whole == 0, "the share fell: the list again");
+  {
+    std::vector<int32_t> rows_now(ids);
+    // The ring after 1 + 768 + 300 notes of 1,024 rows: the 1,024 newest.
+    std::vector<int32_t> noted = {winner};
+    noted.insert(noted.end(), first_kept.begin(), first_kept.end());
+    noted.insert(noted.end(), more.begin(), more.end());
+    rows_now.insert(rows_now.end(), noted.end() - dv::kContextRows, noted.end());
+    check(pick() == argmax_of(logits, 0, rows_now), "the oldest rows were replaced first");
+  }
+  cudaFree(d_more);
+  cudaFree(d_ones);
+  cudaFree(d_listed);
+  cudaFree(d_ones400);
+  cudaFree(x_dev);
+  cudaFree(h.device);
+}
+
+// Without the context rows the list alone is scored: notes leave it as it is, and no whole head.
+void list_only_case() {
+  const int32_t cols = 2048;
+  const Head h = make_head(cols, 81U);
+  const auto x = random_x(1, cols, 83U);
+  auto *x_dev = upload(x);
+  const auto logits = whole_logits(h, x_dev, 1);
+  std::vector<int32_t> all(kVocab);
+  std::iota(all.begin(), all.end(), 0);
+  const int32_t winner = argmax_of(logits, 0, all);
+  std::vector<int32_t> ids;
+  for (int32_t id = 0; id < kVocab && ids.size() < 3000; ++id) {
+    if (id != winner && id % 2 == winner % 2) ids.push_back(id);
+  }
+  const auto v = make(ids, /*context=*/false);
+  check(v->rows() == static_cast<int32_t>(ids.size()), "the list's rows alone");
+  const std::vector<int32_t> outside(300, winner);
+  auto *d_outside = upload(outside);
+  const std::vector<int32_t> ones(300, 1);
+  auto *d_ones = upload(ones);
+  check(dv::note_committed(*v, d_outside, d_ones, 300, 1, nullptr) == 0, "note_committed runs");
+  const std::vector<int32_t> prompt(100, winner);
+  check(dv::note_prompt(*v, prompt.data(), prompt.size(), nullptr) == 0, "note_prompt runs");
+  dv::Control c{};
+  check(dv::read_control(*v, &c, nullptr) == 0 && c.noted == 0 && c.whole == 0, "no row noted, no whole head");
+  check(same(run_top(*v, h, x_dev, 1, dv::kMaxTop), {best(logits, 0, ids, dv::kMaxTop)}, dv::kMaxTop),
+        "the list's own top 16, the committed outside token never drafted");
+  cudaFree(d_outside);
+  cudaFree(d_ones);
+  cudaFree(x_dev);
+  cudaFree(h.device);
+}
+
+// Captured once, replayed with other committed tokens: what the eager calls give.
+void graph_case() {
+  const int32_t cols = 2048;
+  const Head h = make_head(cols, 71U);
+  const auto x = random_x(3, cols, 73U);
+  auto *x_dev = upload(x);
+  const auto logits = whole_logits(h, x_dev, 3);
+  std::vector<int32_t> ids;
+  for (int32_t id = 0; id < 2000; ++id) ids.push_back(id * 3);
+  const auto v = make(ids);
+  int32_t *d_licensed = upload(std::vector<int32_t>(3, 1));
+  int32_t *d_commit = upload(std::vector<int32_t>{1, 1, 1});
+  void *d_logits = nullptr;
+  int32_t *d_ids = nullptr;
+  cuda_ok(cudaMalloc(&d_logits, 3 * kVocab * 2), "cudaMalloc");
+  cuda_ok(cudaMalloc(&d_ids, 3 * 4), "cudaMalloc");
+  cudaStream_t s;
+  cuda_ok(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
+  cudaGraph_t graph;
+  cudaGraphExec_t exec;
+  cuda_ok(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "begin capture");
+  const bool ok = dv::note_committed(*v, d_licensed, d_commit, 3, 1, s) == 0 &&
+                  dv::top(*v, h.linear(), x_dev, 3, 1, d_logits, d_ids, nullptr, s) == 0;
+  cuda_ok(cudaStreamEndCapture(s, &graph), "end capture");
+  check(ok, "both calls capture");
+  cuda_ok(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+  // Replay: the three lanes commit three outside tokens, each row's best of the whole head made
+  // the lanes' tokens; the drafts are then those tokens.
+  std::vector<int32_t> all(kVocab);
+  std::iota(all.begin(), all.end(), 0);
+  std::vector<int32_t> winners;
+  for (int32_t t = 0; t < 3; ++t) winners.push_back(argmax_of(logits, t, all));
+  cuda_ok(cudaMemcpy(d_licensed, winners.data(), 12, cudaMemcpyHostToDevice), "stage");
+  cuda_ok(cudaGraphLaunch(exec, s), "launch");
+  cuda_ok(cudaStreamSynchronize(s), "sync");
+  const auto got = download(d_ids, 3);
+  check(got == winners, "the replay drafts the committed tokens, as the eager calls would");
+  cudaGraphExecDestroy(exec);
+  cudaGraphDestroy(graph);
+  cudaStreamDestroy(s);
+  cudaFree(d_licensed);
+  cudaFree(d_commit);
+  cudaFree(d_logits);
+  cudaFree(d_ids);
+  cudaFree(x_dev);
+  cudaFree(h.device);
+}
+
+void refusal_case() {
+  const auto refused = [](const std::vector<int32_t> &ids, const char *needle) {
+    const std::string why = dv::refusal(ids.data(), static_cast<uint32_t>(ids.size()), kVocab);
+    return why.find(needle) != std::string::npos;
+  };
+  std::vector<int32_t> fine(dv::kMaxTop);
+  std::iota(fine.begin(), fine.end(), 100);
+  check(dv::refusal(fine.data(), static_cast<uint32_t>(fine.size()), kVocab).empty(), "16 distinct ids are a list");
+  check(refused({}, "no token id"), "an empty list is refused by name");
+  check(refused(std::vector<int32_t>(fine.begin(), fine.end() - 1), "fewer than"), "15 ids are too few");
+  auto past = fine;
+  past[3] = kVocab;
+  check(refused(past, "outside"), "an id past the vocabulary");
+  auto negative = fine;
+  negative[0] = -1;
+  check(refused(negative, "outside"), "a negative id");
+  auto twice = fine;
+  twice[9] = twice[2];
+  check(refused(twice, "twice"), "an id twice");
+  std::vector<int32_t> most(kVocab - dv::kContextRows + 1);
+  std::iota(most.begin(), most.end(), 0);
+  check(refused(most, "saves nothing"), "a list that leaves fewer than its context rows out of the head");
+}
+
+}  // namespace
+
+int main() {
+  int device_count = 0;
+  if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
+    std::fprintf(stderr, "FATAL: no CUDA device\n");
+    return EXIT_FAILURE;
+  }
+  cuda_ok(cudaSetDevice(0), "cudaSetDevice");
+  if (ignis_fp8_linear_prepare() != 0) {
+    std::fprintf(stderr, "FATAL: ignis_fp8_linear_prepare: %s\n", ignis_fp8_linear_last_error());
+    return EXIT_FAILURE;
+  }
+  refusal_case();
+  subset_case(2048);  // Qwen4-35B-A3B
+  subset_case(2560);  // Flash-Next
+  tie_case();
+  empty_rows_case();
+  notes_case();
+  list_only_case();
+  graph_case();
+  if (g_failed != 0) {
+    std::fprintf(stderr, "flash_next draft_vocab: %d check(s) failed\n", g_failed);
+    return EXIT_FAILURE;
+  }
+  std::printf("flash_next draft_vocab: all checks passed\n");
+  return EXIT_SUCCESS;
+}

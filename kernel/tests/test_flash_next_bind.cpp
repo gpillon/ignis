@@ -660,6 +660,61 @@ int main() {
       check(three_lanes == "(planned)" && eight_lanes == "(planned)" &&
                 eight.drafter_round_bytes >= three.drafter_round_bytes,
             "eight lanes of DFlash2 plan, the widths past four stepping aside: got \"" + eight_lanes + "\"");
+      // GitHub #829: a draft vocabulary plans its rows, ring and selection on the drafter's line under
+      // the MTP head and under DFlash2; one without a drafter, or that is no list of the model's
+      // vocabulary, is refused by name.
+      std::vector<int32_t> list(4000);
+      for (int32_t i = 0; i < 4000; ++i) list[static_cast<std::size_t>(i)] = i * 7;
+      const std::vector<Named> head = mtp_head_tensors(kQwen4);
+      const auto listed = [&](uint32_t backend, const std::vector<int32_t> &ids, ignis_model_reservations *r,
+                              uint32_t context = 0) {
+        std::vector<ignis_bound_tensor> set = descriptors(trunk);
+        const std::vector<ignis_bound_tensor> extra = backend == IGNIS_SPECULATIVE_DFLASH2 ? descriptors(drafter)
+                                                      : backend == IGNIS_SPECULATIVE_MTP ? descriptors(head)
+                                                                                          : std::vector<ignis_bound_tensor>{};
+        set.insert(set.end(), extra.begin(), extra.end());
+        ignis_model_load_options o{};
+        o.size = sizeof(o);
+        o.decode_lanes = 3;
+        o.speculative_backend = backend;
+        o.draft_tokens = backend == IGNIS_SPECULATIVE_DFLASH2 ? 7 : backend == IGNIS_SPECULATIVE_NONE ? 0 : 3;
+        if (backend == IGNIS_SPECULATIVE_DFLASH2) {
+          o.dflash2 = &kQwen4Drafter;
+          o.dflash2_attention_inputs = inputs;
+        }
+        o.draft_vocab = ids.empty() ? nullptr : ids.data();
+        o.draft_vocab_count = static_cast<uint32_t>(ids.size());
+        o.draft_vocab_context = context;
+        *r = ignis_model_reservations{};
+        const int32_t rc = ignis_model_plan_reservations(set.data(), set.size(), &qwen4, 8192, 1048576,
+                                                         IGNIS_KV_FORMAT_HQ_E8_2B, &o, r);
+        return rc == 0 ? std::string("(planned)") : std::string(ignis_model_last_error());
+      };
+      ignis_model_reservations head_listed{}, drafter_listed{}, none{};
+      const std::string head_list = listed(IGNIS_SPECULATIVE_MTP, list, &head_listed);
+      const std::string drafter_list = listed(IGNIS_SPECULATIVE_DFLASH2, list, &drafter_listed);
+      check(head_list == "(planned)" && head_listed.drafter_round_bytes > on.drafter_round_bytes,
+            "the MTP head on a draft vocabulary plans it on the drafter's line: got \"" + head_list + "\"");
+      check(drafter_list == "(planned)" && drafter_listed.drafter_round_bytes > three.drafter_round_bytes,
+            "DFlash2 on a draft vocabulary plans it beside its round: got \"" + drafter_list + "\"");
+      const std::string undrafted = listed(IGNIS_SPECULATIVE_NONE, list, &none);
+      check(undrafted.find("a drafter's") != std::string::npos,
+            "a draft vocabulary without a drafter is refused by name: got \"" + undrafted + "\"");
+      // The context rows (a measurement's arm) plan beside the list, and are refused without one.
+      ignis_model_reservations with_context{};
+      const std::string context = listed(IGNIS_SPECULATIVE_MTP, list, &with_context, 1);
+      check(context == "(planned)" && with_context.drafter_round_bytes > head_listed.drafter_round_bytes,
+            "the context rows plan beside the list: got \"" + context + "\"");
+      const std::string bare = listed(IGNIS_SPECULATIVE_MTP, {}, &none, 1);
+      check(bare.find("draft_vocab_context without") != std::string::npos,
+            "context rows without a list are refused by name: got \"" + bare + "\"");
+      list[17] = list[3];
+      const std::string twice = listed(IGNIS_SPECULATIVE_MTP, list, &none);
+      check(twice.find("twice") != std::string::npos, "an id twice is refused by name: got \"" + twice + "\"");
+      list[17] = 248320;
+      const std::string outside = listed(IGNIS_SPECULATIVE_DFLASH2, list, &none);
+      check(outside.find("outside") != std::string::npos,
+            "an id past the vocabulary is refused by name: got \"" + outside + "\"");
     }
     // GitHub #557, #558 (ADR 0087): the encode takes no VRAM of its own. Its
     // share -- the encoder's workspace for one item, and under the host

@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include "draft_vocab.h"
 #include "flash_next_internal.h"
 #include "gpu_clock.h"
 #include "mtp.h"
@@ -96,6 +97,11 @@ struct FlashNextModel {
   // GitHub #814: a DFlash2 load's drafter (dflash2.h; its weights are the handle's `dflash2`), null
   // on every other load, which then taps nothing and reserves nothing for it.
   std::unique_ptr<dflash2::Drafter> dflash2;
+  // GitHub #829: the drafter's head on the model's draft vocabulary (draft_vocab.h): its ids as the
+  // load named them (bind_model), then its state (finish_load); null drafts over the whole head.
+  std::vector<int32_t> draft_vocab_ids;
+  bool draft_vocab_context = false;
+  std::unique_ptr<draft_vocab::Vocab> draft_vocab;
   Sizes sizes;
 
   // The rows every activation buffer holds: a chunk's, or a round's widest call.

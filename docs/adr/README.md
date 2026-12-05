@@ -108,3 +108,4 @@ edit it by hand.
 | [0108](0108-qwen4-35b-a3bs-experts-are-trellis-coded-at-3-bits-one-artifact-for-every-card.md) | Qwen4-35B-A3B's experts are trellis-coded at 3 bits, one artifact for every card | accepted |
 | [0109](0109-a-model-ships-as-one-ignis-file-that-says-what-it-is.md) | A model ships as one `.ignis` file that says what it is | accepted |
 | [0110](0110-qwen4-35b-a3b-has-two-drafters-its-mtp-head-by-default-which-the-recorded-agent-requests-chose.md) | Qwen4-35B-A3B has two drafters, its MTP head by default, which the recorded agent requests chose | accepted |
+| [0111](0111-qwen4-35b-a3bs-drafting-head-scores-a-draft-vocabulary-built-into-the-program.md) | Qwen4-35B-A3B's drafting head scores a draft vocabulary built into the program | proposed |

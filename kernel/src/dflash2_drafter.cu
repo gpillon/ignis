@@ -348,27 +348,36 @@ void ignis_dflash2_propose(ignis_model *model, ignis_seq_pool *pool, IgnisVerify
   // trellis one on a trellis body (the shortlist head is the served Q4 one on
   // either body).
   const bool shortlist = target == nullptr && model->proposal_token_ids != nullptr;
+  // GitHub #829: a target that picks the candidates itself reads no whole head here.
+  const bool picked = target != nullptr && static_cast<bool>(target->candidates);
   const std::int32_t head_rows = shortlist ? model->proposal_head.n : vocab;
-  ninfer::Tensor logits = arena.alloc(ninfer::DType::BF16, {head_rows, draft_columns, 1, 1});
-  if (target != nullptr) {
-    target->head(proposal_hidden, logits, stream);
-  } else if (shortlist) {
-    ninfer::ops::linear(proposal_hidden, model->proposal_head, logits, stream);
-  } else {
-    ignis::trellis_body::output_head(*model, proposal_hidden, logits, stream);
+  ninfer::Tensor logits;
+  if (!picked) {
+    logits = arena.alloc(ninfer::DType::BF16, {head_rows, draft_columns, 1, 1});
+    if (target != nullptr) {
+      target->head(proposal_hidden, logits, stream);
+    } else if (shortlist) {
+      ninfer::ops::linear(proposal_hidden, model->proposal_head, logits, stream);
+    } else {
+      ignis::trellis_body::output_head(*model, proposal_hidden, logits, stream);
+    }
   }
   ninfer::Tensor candidate_ids    = arena.alloc(ninfer::DType::I32, {top_k, draft_columns, 1, 1});
   ninfer::Tensor candidate_values = arena.alloc(ninfer::DType::BF16, {top_k, draft_columns, 1, 1});
-  // Ours rather than the vendored op (kernel/include/ignis_dflash2_topk.h): the
-  // vendored one gives a single warp to a column and spends 3.1 ms of every
-  // decode round selecting 16 rows of 248,046. Same contract and the same
-  // answer bit-for-bit; a shape it does not specialize it forwards.
-  const std::size_t topk_workspace_bytes =
-      ignis_dflash2_topk_workspace_bytes(head_rows, draft_columns, top_k);
-  const ninfer::DeviceSpan topk_workspace =
-      arena.alloc_bytes(std::max<std::size_t>(topk_workspace_bytes, 1));
-  ignis_dflash2_topk(logits, top_k, candidate_ids, candidate_values, topk_workspace.data,
-                     topk_workspace.bytes, stream);
+  if (picked) {
+    target->candidates(proposal_hidden, candidate_ids, candidate_values, stream);
+  } else {
+    // Ours rather than the vendored op (kernel/include/ignis_dflash2_topk.h): the
+    // vendored one gives a single warp to a column and spends 3.1 ms of every
+    // decode round selecting 16 rows of 248,046. Same contract and the same
+    // answer bit-for-bit; a shape it does not specialize it forwards.
+    const std::size_t topk_workspace_bytes =
+        ignis_dflash2_topk_workspace_bytes(head_rows, draft_columns, top_k);
+    const ninfer::DeviceSpan topk_workspace =
+        arena.alloc_bytes(std::max<std::size_t>(topk_workspace_bytes, 1));
+    ignis_dflash2_topk(logits, top_k, candidate_ids, candidate_values, topk_workspace.data,
+                       topk_workspace.bytes, stream);
+  }
   if (shortlist) {
     // The op takes one contiguous vector: every candidate of every column.
     ninfer::Tensor flat_ids = candidate_ids.view({top_k * draft_columns});
@@ -441,7 +450,10 @@ void ignis_dflash2_propose(ignis_model *model, ignis_seq_pool *pool, IgnisVerify
     copy_out(readout->candidate_ids, candidate_ids, "candidates");
     copy_out(readout->candidate_logits, unary, "candidate logits");
     copy_out(readout->scores, scores, "scores");
-    copy_out(readout->head_logits, logits, "head logits");
+    if (picked && readout->head_logits != nullptr) {
+      throw std::runtime_error("the readout's head logits: this target picked its candidates from no whole head");
+    }
+    if (!picked) copy_out(readout->head_logits, logits, "head logits");
     if (verify.sampled_draft) {
       // The draw's q: a sampling lane's rows; a greedy lane's are stale (the
       // readout's caller writes its own one-hot rows for one).
