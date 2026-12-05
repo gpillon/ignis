@@ -446,6 +446,28 @@ async fn a_second_turn_reads_only_what_follows_the_first_turns_prompt() {
     assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], from, "{usage}");
 }
 
+/// The Responses API sends a picture as chat completions does: the same prompt, the same picture
+/// where the reference puts it (GitHub #827).
+#[tokio::test]
+async fn the_responses_api_sends_an_image_as_chat_completions_does() {
+    let image = media::data_uri(&picture("circles.png"));
+    let chat = json!({ "messages": [{ "role": "user", "content": [
+        { "type": "text", "text": "How many?" }, { "type": "image_url", "image_url": { "url": image } }] }] });
+    let responses = json!({ "input": [{ "role": "user", "content": [
+        { "type": "input_text", "text": "How many?" }, { "type": "input_image", "image_url": image }] }] });
+    let mut sent = Vec::new();
+    for (path, body) in [("/v1/chat/completions", chat), ("/v1/responses", responses)] {
+        let (server, model) = server_with_vision(&[]);
+        let (status, answer) = post(&server, path, &body).await;
+        assert_eq!(status, 200, "{path}: {answer}");
+        let jobs: Vec<_> = model.prefill_calls().into_iter().flatten().collect();
+        let tokens: Vec<u32> = jobs.iter().flat_map(|job| job.tokens.clone()).collect();
+        sent.push((tokens, jobs[0].multimodal.clone().expect("a multimodal prompt")));
+    }
+    assert_eq!(sent[0], sent[1]);
+    assert_eq!(sent[0].1.media.len(), 1);
+}
+
 /// A question about a picture of an earlier turn reads neither the picture nor what came before it
 /// again, and the rest of the prompt is the one a server that has seen nothing reads (GitHub #827).
 #[tokio::test]

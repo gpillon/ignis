@@ -2127,11 +2127,11 @@ fn refuse_without_vision(
     }
 }
 
-/// Whether vision resolves on for a load of either model that takes it
-/// (GitHub #557, ADR 0087): a built-in profile turns it on for the 27B alone,
-/// so a vision or media knob named for every model beside it -- which a
-/// resolution for Flash-Next, or for no family, sees with vision off -- is
-/// the 27B's, not a mistake to refuse.
+/// Whether vision resolves on for a load of any model that takes it (GitHub
+/// #557, ADR 0087): a built-in profile turns it on for the 27B (and
+/// `rtx5090` for Qwen4-35B-A3B), so a vision or media knob named for every
+/// model beside it -- which a resolution for Flash-Next, or for no family,
+/// sees with vision off -- is theirs, not a mistake to refuse.
 fn vision_on_for_a_model(sources: &Sources) -> bool {
     !vision_by_model(sources).0.is_empty()
 }

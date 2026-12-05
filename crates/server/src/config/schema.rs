@@ -840,13 +840,15 @@ config_group! {
 }
 
 config_group! {
-    /// The vision tower: the 27B's, in its container, and Flash-Next's, in
-    /// the vision companion beside its container (ADR 0087).
+    /// The vision tower: the 27B's, in its container, and Flash-Next's and
+    /// Qwen4-35B-A3B's, in the vision companion beside its container or a part
+    /// of its `.ignis` file (ADR 0087).
     VisionGroup = "vision" {
-        /// Load the vision tower and reserve its workspace. Flash-Next's needs
-        /// its vision companion beside the artifact, and a start without it
-        /// is refused naming the file. Per family: the built-in profiles turn
-        /// it on for the 27B alone.
+        /// Load the vision tower and reserve its workspace. Flash-Next's and
+        /// Qwen4-35B-A3B's need their vision companion beside the artifact or
+        /// in its `.ignis` file, and a start without it is refused naming the
+        /// file. Per family: the built-in profiles turn it on for the 27B, and
+        /// `rtx5090` for Qwen4-35B-A3B too.
         enabled: Bool = false, NO_RULE, VISION_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
         /// Merged vision tokens per request. An image over it is shrunk to
         /// fit, aspect kept; refused only when its aspect ratio cannot fit.
@@ -865,8 +867,8 @@ config_group! {
         /// `device`, in VRAM for the life of the load (today's encode
         /// latency), or `host`, in pinned host RAM, the weights copied to the
         /// GPU for each image encode (the tower, ~300 MB on the 27B and ~480 MB
-        /// on Flash-Next, and the pool less VRAM, so more KV pool, a few ms
-        /// more an encode). A `host` start the host RAM
+        /// on Flash-Next and Qwen4-35B-A3B, and the pool less VRAM, so more KV
+        /// pool, a few ms more an encode). A `host` start the host RAM
         /// cannot hold is refused, never moved to the device. Needs vision on.
         residency: VisionResidencyKind = ignis_core::VisionResidency::default(), Validator::OneOf(&ignis_core::VisionResidency::NAMES), VISION_MODELS,
             [Visible, Patchable, ReloadRequired, Scoped];

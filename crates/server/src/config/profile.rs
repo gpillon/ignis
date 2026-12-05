@@ -381,10 +381,14 @@ pub const NONE_PROFILE: &str = "none";
 /// card ships a profile; a config file's `profiles:` defines one for any other
 /// card.
 ///
-/// Every built-in profile turns vision on for the 27B alone, in its `qwen38`
-/// section (GitHub #557, ADR 0087): Flash-Next takes images only when the
-/// operator turns vision on, and then with the profile's residency and
-/// envelope, which are both models'.
+/// Every built-in profile turns vision on for the 27B, in its `qwen38`
+/// section (GitHub #557, ADR 0087), and `rtx5090` for Qwen4-35B-A3B too, in
+/// its own (GitHub #827): with every expert in VRAM its encode fits the prefill
+/// scratch a 1,048,576-token context already holds, a 16,384-token item at
+/// any prefill chunk, and under the `host` residency its tower and pool take
+/// no VRAM, so its plan is a text load's line for line. Flash-Next takes
+/// images only when the operator turns vision on, and then with the
+/// profile's residency and envelope, which are every model's.
 const BUILT_IN: &str = r#"{
     "rtx5090": {
         "vram": {
@@ -398,7 +402,7 @@ const BUILT_IN: &str = r#"{
             "qwen38flashnext": { "max_context": 589824, "prefill_chunk": 8192 },
             "qwen435ba3b": { "max_context": 1048576, "prefill_chunk": 2048 }
         },
-        "vision": { "residency": "host", "qwen38": { "enabled": true } },
+        "vision": { "residency": "host", "qwen38": { "enabled": true }, "qwen435ba3b": { "enabled": true } },
         "ngram": { "qwen435ba3b": { "hot_bytes": "auto" } },
         "spec": {
             "qwen38": { "backend": "dflash2", "draft_tokens": 15, "shape_policy": "mixed" },
@@ -697,10 +701,13 @@ mod tests {
         let rope = field("model", "rope_scaling").unwrap();
         assert!(rtx5090.get(rope, None).is_none(), "unset: `auto` follows the 27B's own context");
 
-        // GitHub #557: vision on for the 27B alone, its residency both models'.
+        // GitHub #557, #827: vision on for the 27B and Qwen4-35B-A3B, its
+        // residency every model's.
         let vision = field("vision", "enabled").unwrap();
         assert_eq!(rtx5090.get(vision, Some(ModelFamily::Qwen38_27b)).unwrap().raw, "true");
+        assert_eq!(rtx5090.get(vision, Some(ModelFamily::Qwen4_35bA3b)).unwrap().raw, "true");
         assert!(rtx5090.get(vision, None).is_none(), "Flash-Next keeps vision off here");
+        assert!(rtx5090.get(vision, Some(ModelFamily::FlashNext)).is_none(), "Flash-Next keeps vision off here");
         let residency = field("vision", "residency").unwrap();
         assert_eq!(rtx5090.get(residency, None).unwrap().raw, "host", "ADR 0075: the 5090 stages the tower");
 

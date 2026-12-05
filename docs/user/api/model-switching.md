@@ -42,8 +42,11 @@ Flash-Next's is off unless named on. The carried value is the target's own
 while it serves: `GET /v1/config/origins` shows it as `live` in that model's
 scope, and a `null` there takes it away (a reload). It is never written to
 the config file.
-Qwen4-35B-A3B (from 0.11.3) takes no images: a switch to it carries no vision,
-and a switch from it has none to carry.
+Qwen4-35B-A3B (from 0.11.3) takes images too: a switch to it carries vision as
+one to Flash-Next does, and asks for its vision tower, refused with a `409
+vision_companion_missing` naming the file before anything is unloaded; its own
+vision is on under the `rtx5090` profile
+([Qwen4-35B-A3B's vision](../configuration/vision.md#qwen4-35b-a3b)).
 
 Vision named off for the target itself wins over the carry: its own flag
 (`--qwen38flashnext-vision-enabled false`), its env var

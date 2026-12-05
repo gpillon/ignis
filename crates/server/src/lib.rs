@@ -545,9 +545,9 @@ impl Server {
 
     /// The content-part check every endpoint runs before admission (GitHub
     /// #175, #179): an image is refused on a load without vision, a video on
-    /// every one, and on a model with no vision tower
-    /// ([`ignis_core::compute::ModelFamily::takes_images`]: Qwen4-35B-A3B has
-    /// none) the refusal names the model.
+    /// every one, naming the model (GitHub #827), and on a model with no
+    /// vision tower ([`ignis_core::compute::ModelFamily::takes_images`]) an
+    /// image's refusal names it too.
     pub fn check_content_parts(
         &self,
         messages: &[template::ChatMessage],
@@ -559,7 +559,7 @@ impl Server {
                 "video_unsupported" => "videos",
                 _ => return rejection,
             };
-            if !model.family.takes_images() {
+            if media == "videos" || !model.family.takes_images() {
                 rejection.message = format!("{}: {} takes no {media}", rejection.message, model.family.name());
             }
             rejection

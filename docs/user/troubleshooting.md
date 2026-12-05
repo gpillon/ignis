@@ -492,6 +492,13 @@ pair is one revision's: a file already there at another size is left alone, so
 move the companion and its `.conversion.json` aside first
 ([Flash-Next's vision](configuration/vision.md#flash-next)).
 
+Qwen4-35B-A3B (from 0.11.3) refuses its start the same way for its own tower,
+`qwen4_35b_a3b_vision-v2.ninfer` beside a `.ninfer` artifact, or the `vision`
+part of its `.ignis` file (the refusal names the file and the part): use a
+`.ignis` file that holds the part, or start without vision, which the `rtx5090`
+profile turns on for it (`--qwen435ba3b-vision-enabled false`)
+([Qwen4-35B-A3B's vision](configuration/vision.md#qwen4-35b-a3b)).
+
 ### `` `--qwen38flashnext-vision-max-tokens …` requires vision on for Qwen3.8-Flash-Next ``
 
 A vision or media option named for one model (a `--qwen38flashnext-…` or
@@ -499,8 +506,8 @@ A vision or media option named for one model (a `--qwen38flashnext-…` or
 `vision.qwen38flashnext` section of the config file) is that model's alone,
 and that model's vision is off: every built-in profile turns vision on for the
 27B and leaves it off on Flash-Next. Turn it on for that model
-(`--qwen38flashnext-vision-enabled`, or `--vision-enabled` for both), or drop
-the option. The same option named for both models (`--vision-max-tokens`) is
+(`--qwen38flashnext-vision-enabled`, or `--vision-enabled` for every model), or drop
+the option. The same option named for every model (`--vision-max-tokens`) is
 taken while one has vision on, and the start's `ignis.config.vision_options`
 line names the models it applies to
 ([Flash-Next's vision](configuration/vision.md#flash-next)).
@@ -735,8 +742,7 @@ produces) is not decoded yet: send WAV, or convert it. A clip longer than
 
 `vision is disabled for this server`: an `image_url` part was sent and the
 server runs without `--vision-enabled`, whatever the artifact holds. Start with
-`--vision-enabled`. Qwen4-35B-A3B (from 0.11.3) takes no images whatever is set,
-and the message names it: send the image to another model.
+`--vision-enabled`.
 A switch carries the vision of the model it replaces, so after a
 switch a model serves without vision only when the model before it had none,
 or when vision is named off for it (`--qwen38flashnext-vision-enabled false`,

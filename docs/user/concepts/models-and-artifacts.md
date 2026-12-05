@@ -180,14 +180,15 @@ architecture is Flash-Next's at smaller sizes, so its experts fit whole in a
 in host RAM. The start's plan says how the card's memory is divided
 ([the VRAM plan](vram-plan.md)).
 
-It answers text on `/v1/chat/completions` and `/v1/responses`, with
-[its own reasoning efforts](reasoning.md#thinking-and-its-budget), and calls
-[tools](../api/chat-completions.md) in its own format. These are refused, each
-with an error that names the model:
+It answers text and images on `/v1/chat/completions` and `/v1/responses`,
+with [its own reasoning efforts](reasoning.md#thinking-and-its-budget), and
+calls [tools](../api/chat-completions.md) in its own format. Its images go
+through its own vision tower, a part of its `.ignis` file
+([Qwen4-35B-A3B's vision](../configuration/vision.md#qwen4-35b-a3b)). These are
+refused, each with an error that names the model:
 
 | Request | Code |
 |---|---|
-| an image part | `vision_disabled` |
 | a video part | `video_unsupported` |
 | structured output (`response_format`, `text.format`) | `model_unsupported` |
 | a tool held to its schema (`strict: true`) | `model_unsupported` |
