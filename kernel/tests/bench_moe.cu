@@ -7,13 +7,18 @@
 // 33.5%), so the leaf's CTest stage stays usable; run it by hand on a free card:
 //
 //   kernel/build/tests/ignis_kernel_moe_bench.exe [--check-floor] [--decode-only] [--trace]
-//       [--route registers|tickets|clusters] [--pool <file>]
+//       [--route registers|selected|tickets|clusters] [--pool <file>] [--tokens 1,2,3] [--shared <fraction>]
+//
+// ignis_kernel_moe_bench_qwen4 is the same tool at Qwen4-35B-A3B's sizes (moe_geometry.h).
 //
 // --decode-only measures the routed decode routes alone; --trace adds each route's phase trace
 // (moe_trace.h): the 1- and 3-token launch from DRAM and from the L2, stamped per unit; --route
 // keeps one route; --pool times the routes on one layer's real expert records instead of the
 // synthetic pool (crates/artifact/examples/dump_expert_pool.rs writes the file; the diagnostics
-// below keep their synthetic pools).
+// below keep their synthetic pools). --tokens names the decode widths timed (1..8; default 1,2,3);
+// --shared f lets the rows of a call share experts as a verify round's do: a call of t rows routes
+// to max(top_k, round((1 - f) * t * top_k)) distinct experts, each row top_k consecutive ones of
+// them (0, the default: every row its own).
 //
 // The roofline is the device's theoretical DRAM bandwidth (memory clock x bus width x 2, from
 // the device attributes); a sustained read measured by a plain streaming kernel is printed beside
@@ -46,7 +51,7 @@ using namespace moe_test;
 
 namespace {
 
-constexpr int kPool = 320;
+constexpr int kPool = kE < 320 ? kE : 320;  // distinct experts of the synthetic pool
 constexpr double kDecodeFloor = 0.50;
 
 double theoretical_dram_gbs() {
@@ -212,12 +217,27 @@ std::unique_ptr<Pool> load_pool(const std::string &path, int *layer) {
 // `calls` routings of `tokens` tokens, each call's 10 * tokens experts distinct and taken from a
 // window of the pool that the next several calls (well past the L2) do not touch; `windows` = 1
 // routes every call to the same experts, which then live in the L2.
-std::vector<int32_t> make_calls(int calls, int tokens, int pool_size, int windows = 0) {
+// `shared` > 0: the call's rows share experts (--shared), `distinct_of` of them in all.
+int distinct_of(int tokens, double shared) {
+  const int all = kTop * tokens;
+  const int d = static_cast<int>(std::lround((1.0 - shared) * all));
+  return std::min(all, std::max(kTop, d));
+}
+
+std::vector<int32_t> make_calls(int calls, int tokens, int pool_size, int windows = 0, double shared = 0.0) {
   const int width = kTop * tokens;
-  if (windows == 0) windows = pool_size / width;
+  const int distinct = distinct_of(tokens, shared);
+  if (windows == 0) windows = pool_size / distinct;
   std::vector<int32_t> ids(static_cast<std::size_t>(calls) * width);
   for (int c = 0; c < calls; ++c) {
-    for (int i = 0; i < width; ++i) ids[static_cast<std::size_t>(c) * width + i] = (c % windows) * width + i;
+    for (int t = 0; t < tokens; ++t) {
+      // Row t takes top_k consecutive experts of the call's `distinct`, its start spread so the rows
+      // cover them all.
+      const int start = tokens > 1 ? t * (distinct - kTop) / (tokens - 1) : 0;
+      for (int r = 0; r < kTop; ++r) {
+        ids[static_cast<std::size_t>(c) * width + t * kTop + r] = (c % windows) * distinct + (start + r) % distinct;
+      }
+    }
   }
   return ids;
 }
@@ -414,8 +434,10 @@ void print_trace(const char *what, int tokens, std::vector<CallTrace> calls) {
 
 int main(int argc, char **argv) {
   bool check_floor = false, decode_only = false, traced = false;
-  std::string only_route;  // --route registers|tickets|clusters: that decode route alone
+  std::string only_route;  // --route registers|selected|tickets|clusters: that decode route alone
   std::string pool_path;   // --pool <file>: real expert records (dump_expert_pool) for the routes
+  std::vector<int> widths = {1, 2, 3};
+  double shared = 0.0;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     check_floor = check_floor || a == "--check-floor";
@@ -423,6 +445,20 @@ int main(int argc, char **argv) {
     traced = traced || a == "--trace";
     if (a == "--route" && i + 1 < argc) only_route = argv[++i];
     if (a == "--pool" && i + 1 < argc) pool_path = argv[++i];
+    if (a == "--shared" && i + 1 < argc) shared = std::atof(argv[++i]);
+    if (a == "--tokens" && i + 1 < argc) {
+      widths.clear();
+      for (const char *p = argv[++i]; *p != '\0';) {
+        char *end = nullptr;
+        const long t = std::strtol(p, &end, 10);
+        if (end == p || t < 1 || t > IGNIS_MOE_DECODE_MAX_TOKENS) {
+          std::fprintf(stderr, "FATAL: --tokens takes widths 1..%d separated by commas\n", IGNIS_MOE_DECODE_MAX_TOKENS);
+          return 2;
+        }
+        widths.push_back(static_cast<int>(t));
+        p = *end == ',' ? end + 1 : end;
+      }
+    }
   }
   std::setvbuf(stdout, nullptr, _IONBF, 0);  // every line out as it is printed, even if a launch dies
   int devices = 0;
@@ -492,21 +528,21 @@ int main(int argc, char **argv) {
   // Every decode route (the workspace's decode_route), in one process so they compare; the floor
   // counts as met if one meets it.
   bool floor_ok = false;
-  std::vector<uint32_t> routes = {IGNIS_MOE_DECODE_REGISTERS, IGNIS_MOE_DECODE_TICKETS};
+  std::vector<uint32_t> routes = {IGNIS_MOE_DECODE_REGISTERS, IGNIS_MOE_DECODE_SELECTED, IGNIS_MOE_DECODE_TICKETS};
   if (ignis_moe_decode_cluster_size(&kGeometry) > 0) {
     routes.push_back(IGNIS_MOE_DECODE_CLUSTERS);
   } else {
     std::printf("  (this device runs no decode cluster: the clusters route is not measured)\n");
   }
   for (const uint32_t route : routes) {
-    const char *names[] = {"tickets", "clusters", "registers"};
+    const char *names[] = {"tickets", "clusters", "registers", "selected"};
     if (!only_route.empty() && only_route != names[route]) continue;
     ignis_moe_workspace wsr = ws;
     wsr.decode_route = route;
     std::printf("  decode route: %s\n", decode_route_name(route).c_str());
-    for (int tokens : {1, 2, 3}) {
+    for (int tokens : widths) {
       const int calls = 320;
-      const std::vector<int32_t> ids = make_calls(calls, tokens, pool_size);
+      const std::vector<int32_t> ids = make_calls(calls, tokens, pool_size, 0, shared);
       std::vector<float> w(ids.size(), 0.1f);
       DeviceBytes dids(ids.size() * 4), dw(w.size() * 4);
       upload(dids, ids);
@@ -528,8 +564,8 @@ int main(int argc, char **argv) {
                                         d_slots.as<ignis_moe_slot>(), &wsr, acc.as<int64_t>(), st));
       });
       const double gbs = bytes / (us * 1e-6) / 1e9;
-      std::printf("  routed decode, %d token(s): %.1f us per layer, %.2f MB read, %.0f GB/s = %.1f%% of roofline (%.1f%% of streaming read)\n",
-                  tokens, us, bytes / 1e6, gbs, 100.0 * gbs / roof, 100.0 * gbs / sustained);
+      std::printf("  routed decode, %d token(s), %d distinct experts: %.1f us per layer, %.2f MB read, %.0f GB/s = %.1f%% of roofline (%.1f%% of streaming read)\n",
+                  tokens, distinct_of(tokens, shared), us, bytes / 1e6, gbs, 100.0 * gbs / roof, 100.0 * gbs / sustained);
       if (tokens == 1 && gbs >= kDecodeFloor * roof) floor_ok = true;
     }
 
@@ -537,23 +573,27 @@ int main(int argc, char **argv) {
     // DRAM is out of the picture), and pools of one K class (all K = 2 against all K = 4: twice the
     // bytes for the same weights -- time that follows the bytes is memory-bound, time that does not
     // is compute- or latency-bound).
-    auto decode_us = [&](const Pool &pl, int windows, double *mb) {
+    auto decode_us = [&](const Pool &pl, int windows, double *mb, int tokens = 1) {
       DeviceBytes slots(pl.slots.size() * sizeof(ignis_moe_slot));
       upload(slots, pl.slots);
       const int calls = 256;
-      const std::vector<int32_t> ids = make_calls(calls, 1, pl.size, windows);
+      const std::vector<int32_t> ids = make_calls(calls, tokens, pl.size, windows, shared);
       std::vector<float> w(ids.size(), 0.1f);
       DeviceBytes dids(ids.size() * 4), dw(w.size() * 4);
       upload(dids, ids);
       upload(dw, w);
       double bytes = 0.0;
       for (int c = 0; c < calls; ++c) {
-        for (int r = 0; r < kTop; ++r) bytes += static_cast<double>(pl.data_bytes[ids[static_cast<std::size_t>(c) * kTop + r]]);
+        std::vector<int32_t> u(ids.begin() + static_cast<std::ptrdiff_t>(c) * tokens * kTop,
+                               ids.begin() + static_cast<std::ptrdiff_t>(c + 1) * tokens * kTop);
+        std::sort(u.begin(), u.end());
+        u.erase(std::unique(u.begin(), u.end()), u.end());
+        for (int32_t e : u) bytes += static_cast<double>(pl.data_bytes[e]);
       }
       *mb = bytes / calls / 1e6;
       return time_us(calls, [&](int c, cudaStream_t st) {
-        MOE_RC(ignis_moe_experts_decode(dx.p, 1, dids.as<int32_t>() + static_cast<std::size_t>(c) * kTop,
-                                        dw.as<float>() + static_cast<std::size_t>(c) * kTop, slots.as<ignis_moe_slot>(),
+        MOE_RC(ignis_moe_experts_decode(dx.p, tokens, dids.as<int32_t>() + static_cast<std::size_t>(c) * tokens * kTop,
+                                        dw.as<float>() + static_cast<std::size_t>(c) * tokens * kTop, slots.as<ignis_moe_slot>(),
                                         &wsr, acc.as<int64_t>(), st));
       });
     };
@@ -561,6 +601,12 @@ int main(int argc, char **argv) {
       double mb = 0.0;
       const double l2 = decode_us(*pool, 1, &mb);
       std::printf("  diagnostic: 1-token decode with its experts L2-resident: %.1f us (%.2f MB)\n", l2, mb);
+      // The same at the other widths timed: what is left when the DRAM is out of the picture.
+      for (int tokens : widths) {
+        if (tokens == 1) continue;
+        const double us = decode_us(*pool, 1, &mb, tokens);
+        std::printf("  diagnostic: %d-token decode with its experts L2-resident: %.1f us (%.2f MB)\n", tokens, us, mb);
+      }
       for (uint32_t k2 : {4u, 8u}) {
         const auto uniform = make_pool(128, k2);
         const double us = decode_us(*uniform, 0, &mb);
@@ -575,7 +621,7 @@ int main(int argc, char **argv) {
       for (int tokens : {1, 3}) {
         for (int windows : {0, 1}) {
           const int calls = 64, first = 40, n_traced = 8;
-          const std::vector<int32_t> ids = make_calls(calls, tokens, pool_size, windows);
+          const std::vector<int32_t> ids = make_calls(calls, tokens, pool_size, windows, shared);
           std::vector<float> w(ids.size(), 0.1f);
           DeviceBytes dids(ids.size() * 4), dw(w.size() * 4), tr(static_cast<std::size_t>(n_traced) * IGNIS_MOE_TRACE_BYTES);
           upload(dids, ids);

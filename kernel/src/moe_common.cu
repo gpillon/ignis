@@ -83,9 +83,10 @@ const MoeSet *workspace_set(const char *op, const ignis_moe_workspace *ws) {
     return nullptr;
   }
   if (ws->decode_route != IGNIS_MOE_DECODE_TICKETS && ws->decode_route != IGNIS_MOE_DECODE_CLUSTERS &&
-      ws->decode_route != IGNIS_MOE_DECODE_REGISTERS) {
+      ws->decode_route != IGNIS_MOE_DECODE_REGISTERS && ws->decode_route != IGNIS_MOE_DECODE_SELECTED) {
     fail(std::string(op) + ": workspace decode_route " + std::to_string(ws->decode_route) +
-         " is none of IGNIS_MOE_DECODE_TICKETS, IGNIS_MOE_DECODE_CLUSTERS, IGNIS_MOE_DECODE_REGISTERS");
+         " is none of IGNIS_MOE_DECODE_TICKETS, IGNIS_MOE_DECODE_CLUSTERS, IGNIS_MOE_DECODE_REGISTERS, "
+         "IGNIS_MOE_DECODE_SELECTED");
     return nullptr;
   }
   return set;
