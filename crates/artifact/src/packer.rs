@@ -819,9 +819,9 @@ fn plan_unit(
         plan_inventory(&mut plan, &done, unit, expected, "the 27B NVFP4 inventory")?;
         return Ok(Some(plan));
     }
-    if let Family::FlashNextVision { tower, .. } = family {
+    if let Family::FlashNextVision { own, tower, .. } = family {
         let expected = vision::entries(tower).into_iter().filter(|e| e.unit() == unit).collect();
-        plan_inventory(&mut plan, &done, unit, expected, "the Flash-Next vision inventory")?;
+        plan_inventory(&mut plan, &done, unit, expected, &format!("the {} inventory", own.identity.model_id))?;
         return Ok(Some(plan));
     }
     // Only the files flash-next-layout.md names are read; anything else in a unit
@@ -2219,7 +2219,7 @@ mod tests {
         });
         let err = pack(&options, &mut quiet()).unwrap_err().to_string();
         assert!(err.contains("vision/merger/fc2 is W8G32_F16S row-split-k128-v1 [128, 128] in vision/tensors.json; \
-                              the Flash-Next vision inventory has W8G32_F16S row-split-k128-v1 [64, 128]"), "{err}");
+                              the qwen3.8-flash-next-vision inventory has W8G32_F16S row-split-k128-v1 [64, 128]"), "{err}");
 
         edit_vision_listing(tree, |tensors| {
             let fc2 = tensors.iter_mut().find(|t| t["name"] == "vision/merger/fc2").unwrap();
@@ -2229,7 +2229,7 @@ mod tests {
             tensors.push(stray);
         });
         let err = pack(&options, &mut quiet()).unwrap_err().to_string();
-        assert!(err.contains("lists vision/merger/fc3, which is not a vision/ object of the Flash-Next vision inventory"), "{err}");
+        assert!(err.contains("lists vision/merger/fc3, which is not a vision/ object of the qwen3.8-flash-next-vision inventory"), "{err}");
 
         edit_vision_listing(tree, |tensors| tensors.retain(|t| t["name"] != "vision/merger/fc3" && t["name"] != "vision/layers/26/norm2/bias"));
         let err = pack(&options, &mut quiet()).unwrap_err().to_string();
