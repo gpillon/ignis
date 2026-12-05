@@ -10,6 +10,9 @@
 
 #include <cuda_runtime.h>
 
+#include <cstddef>
+#include <utility>
+
 namespace ignis::pdl {
 
 // Wait for the producer grid's writes: a consumer's first step before it reads them.
@@ -39,6 +42,26 @@ inline bool available() {
     return major >= 9;
   }();
   return available;
+}
+
+// `kernel` on `stream`; with `dependent`, as a programmatic dependent of the kernel before it in
+// the stream where available(): it may then start before that kernel completes, and reads nothing
+// that kernel writes before its wait(). Without, or below compute capability 9.0, an ordinary
+// launch, whose wait() returns at once.
+template <typename... Params, typename... Args>
+cudaError_t launch(void (*kernel)(Params...), dim3 grid, dim3 block, std::size_t smem, cudaStream_t stream,
+                   bool dependent, Args &&...args) {
+  cudaLaunchAttribute attr{};
+  attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr.val.programmaticStreamSerializationAllowed = 1;
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = grid;
+  cfg.blockDim = block;
+  cfg.dynamicSmemBytes = smem;
+  cfg.stream = stream;
+  cfg.attrs = &attr;
+  cfg.numAttrs = dependent && available() ? 1 : 0;
+  return cudaLaunchKernelEx(&cfg, kernel, std::forward<Args>(args)...);
 }
 
 }  // namespace ignis::pdl

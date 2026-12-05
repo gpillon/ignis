@@ -1,0 +1,568 @@
+// ignis kernel leaf -- the Flash-Next decode round's GDN chain (OURS, ADR 0043). See
+// gdn_decode.h for the stages and the bits.
+//
+// Each kernel here restates, at a decode call's shapes (one token per lane), operations gdn::run
+// launches elsewhere, with the same operands, the same operations and the same order:
+// - the FP8 GEMV: fp8_linear.cu's GEMV route (gemv_row, store_scaled), one warp per output row,
+//   lane l summing its 16-code chunks l, l + 32, ... in that order, then the same butterfly; its
+//   codes are loaded before the producer wait instead of chunk by chunk;
+// - the convolution and the gating: gdn.cu's conv_kernel at one token and its gate_one;
+// - the recurrence: the vendored snapshot form's per-token step, recurrent.cuh's own device
+//   functions (as verify.cu's fold runs them), one call per group of four value rows -- a value
+//   row's transition and readout read only its own state, the key, its value and the head's gate;
+// - the gated norm: gdn.cu's gated_norm_kernel, one warp per (lane, value head).
+// A producer's output is read with plain loads after the wait, never through the read-only
+// cache. A kernel releases its dependent at entry only on the pdl route (`release`): the vendored
+// recurrence launches as a programmatic dependent on every route, so a plain route must not
+// release it early. Every kernel takes the model's dimensions (Dims) as its template argument, one
+// instantiation per model of heads.h. test_flash_next_gdn.cu holds every route to gdn::run bit for
+// bit at both models' dimensions.
+
+#include "gdn_decode.h"
+
+#include "fp8_gemv_decode.cuh"
+#include "heads.h"
+#include "../pdl_launch.cuh"
+
+#include "ignis_fp8_linear.h"
+
+#include "ninfer/ops/gated_delta_net.h"
+// The header also defines one non-template kernel, which the vendored library compiles itself:
+// renamed in this object so the two libraries do not both define it (as verify.cu does).
+#define recurrent_fp32_kernel ignis_fn_gdn_decode_unused_recurrent_fp32_kernel
+#include "ops/linear_attention/gated_delta_net/recurrent.cuh"
+#undef recurrent_fp32_kernel
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+
+#include <cmath>
+#include <cstdint>
+#include <exception>
+#include <string>
+
+namespace ignis::flash_next::gdn {
+
+namespace {
+
+namespace gd = ninfer::ops::detail::gated_delta_net;
+
+constexpr int32_t kMaxTokens = IGNIS_FP8_GEMV_MAX_TOKENS;
+constexpr int32_t kGemvWarps = 8;  // the GEMV route's: one output row per warp
+constexpr int32_t kGemvThreads = kGemvWarps * 32;
+constexpr int32_t kThreads = 256;
+constexpr int64_t kStateFloats = static_cast<int64_t>(kHeadDim) * kHeadDim;
+
+static_assert(kHeadDim == gd::kStateDim && gd::kQkPerLane * 32 == kHeadDim,
+              "the vendored step's lane holds four key columns of a 128-wide head");
+static_assert(kMaxLanes <= kMaxTokens, "a decode call's lanes are GEMV tokens");
+
+// A model's dimensions (heads.h): the GEMVs' columns are compile-time.
+template <int32_t kHiddenOf, int32_t kValueHeadsOf>
+struct Dims {
+  static constexpr int32_t kHidden = kHiddenOf;
+  static constexpr int32_t kValueHeads = kValueHeadsOf;
+  static constexpr int32_t kValueWidth = value_width(kValueHeads);
+  static constexpr int32_t kConvChannels = conv_channels(kValueHeads);
+  static constexpr int32_t kInChunks = kHidden / 16 / 32;       // 16-byte code vectors per lane
+  static constexpr int32_t kOutChunks = kValueWidth / 16 / 32;
+  static constexpr int32_t kProjRows = kConvChannels + kValueWidth + 2 * kValueHeads;
+  static constexpr int64_t kSlotFloats = kValueHeads * kStateFloats;
+
+  static_assert(kHidden % 512 == 0 && kValueWidth % 512 == 0, "a GEMV lane holds whole 16-code chunks");
+  static_assert(kConvChannels % kGemvWarps == 0 && kValueWidth % kGemvWarps == 0 && kValueHeads % kGemvWarps == 0,
+                "every projection CTA's rows are one segment's");
+  static_assert(kHidden % kGemvWarps == 0, "the out projection's CTAs are whole");
+  static_assert(kConvChannels % kThreads == 0, "the unfused convolution's CTAs are whole");
+  static_assert(kValueHeads % kQkHeads == 0, "a q/k head serves whole value heads");
+};
+
+using FlashNextDims = Dims<kFlashNextHeads.hidden, kFlashNextHeads.gdn_value_heads>;
+using Qwen4Dims = Dims<kQwen4Heads.hidden, kQwen4Heads.gdn_value_heads>;
+
+// ---- the FP8 GEMV (fp8_linear.cu's GEMV route, fp8_gemv_decode.cuh) ---------------------------
+
+using fp8_gemv::Fp8Rows;
+using fp8_gemv::fp8_rows;
+using fp8_gemv::load_codes;
+using fp8_gemv::row_sums;
+using fp8_gemv::scaled;
+
+// ---- the convolution, the gating and the gated norm (gdn.cu's) --------------------------------
+
+__device__ __forceinline__ float round_bf16(float v) { return __bfloat162float(__float2bfloat16_rn(v)); }
+
+// gate_one's g of an a value, and its beta of a b value.
+__device__ __forceinline__ float gate_g(float a, float dt_bias, float a_log) {
+  const float x = a + dt_bias;
+  const float softplus = x > 20.0F ? x : log1pf(expf(x));
+  return -expf(a_log) * softplus;
+}
+
+__device__ __forceinline__ float gate_beta(float b) {
+  const float sig = 1.0F / (1.0F + expf(-b));
+  return round_bf16(sig);
+}
+
+// conv_kernel's step of one channel at one token: u the lane's taps, oldest first, xt the token's
+// BF16 projection.
+__device__ __forceinline__ __nv_bfloat16 conv_token(const float (&w)[kConvKernel], const float (&u)[kConvStateTaps],
+                                                    float xt) {
+  const float s = round_bf16(fmaf(w[3], xt, fmaf(w[2], u[2], fmaf(w[1], u[1], w[0] * u[0]))));
+  return __float2bfloat16_rn(s / (1.0F + expf(-s)));
+}
+
+// Where conv_kernel writes channel c of lane `lane`: q | k | v.
+template <class M>
+__device__ __forceinline__ __nv_bfloat16 *conv_out(__nv_bfloat16 *q, __nv_bfloat16 *k, __nv_bfloat16 *v, int lane,
+                                                   int c) {
+  if (c < kKeyWidth) return q + static_cast<int64_t>(lane) * kKeyWidth + c;
+  if (c < 2 * kKeyWidth) return k + static_cast<int64_t>(lane) * kKeyWidth + (c - kKeyWidth);
+  return v + static_cast<int64_t>(lane) * M::kValueWidth + (c - 2 * kKeyWidth);
+}
+
+// The taps after one token: the two newest old ones, then the token's projection.
+template <class M>
+__device__ __forceinline__ void shift_taps(__nv_bfloat16 *tap, const float (&old)[kConvStateTaps], __nv_bfloat16 xt) {
+  tap[0] = __float2bfloat16_rn(old[1]);
+  tap[M::kConvChannels] = __float2bfloat16_rn(old[2]);
+  tap[2 * M::kConvChannels] = xt;
+}
+
+// gated_norm_kernel's warp over one unit of kHeadDim: o, z and out at the unit.
+__device__ __forceinline__ void gated_norm_unit(const __nv_bfloat16 *o, const __nv_bfloat16 *z,
+                                                const __nv_bfloat16 *weight, float eps, __nv_bfloat16 *out,
+                                                int lane) {
+  const int at = lane * 4;
+  const uint2 ov = *reinterpret_cast<const uint2 *>(o + at);
+  const uint2 zv = *reinterpret_cast<const uint2 *>(z + at);
+  const uint2 wv = *reinterpret_cast<const uint2 *>(weight + at);
+  const auto *oh = reinterpret_cast<const __nv_bfloat16 *>(&ov);
+  const auto *zh = reinterpret_cast<const __nv_bfloat16 *>(&zv);
+  const auto *wh = reinterpret_cast<const __nv_bfloat16 *>(&wv);
+  float x[4];
+  float sum = 0.0F;
+  for (int32_t i = 0; i < 4; ++i) {
+    x[i] = __bfloat162float(oh[i]);
+    sum = fmaf(x[i], x[i], sum);
+  }
+  for (int32_t offset = 16; offset > 0; offset /= 2) sum += __shfl_xor_sync(0xffffffffU, sum, offset);
+  const float r = 1.0F / sqrtf(sum / static_cast<float>(kHeadDim) + eps);
+  uint2 result;
+  auto *rh = reinterpret_cast<__nv_bfloat16 *>(&result);
+  for (int32_t i = 0; i < 4; ++i) {
+    const float n = round_bf16(x[i] * r);
+    const float m = round_bf16(__bfloat162float(wh[i]) * n);
+    const float gate = 1.0F / (1.0F + expf(-__bfloat162float(zh[i])));
+    rh[i] = __float2bfloat16_rn(m * gate);
+  }
+  *reinterpret_cast<uint2 *>(out + at) = result;
+}
+
+// ---- the projections --------------------------------------------------------------------------
+
+// The four projections' rows one after another (qkv, z, a, b), as ignis_fp8_linear_grouped lays
+// them out for gdn::run.
+template <class M>
+__device__ __forceinline__ int segment_of(int row) {
+  return row < M::kConvChannels                                     ? 0
+         : row < M::kConvChannels + M::kValueWidth                  ? 1
+         : row < M::kConvChannels + M::kValueWidth + M::kValueHeads ? 2
+                                                                    : 3;
+}
+template <class M>
+__device__ __forceinline__ int segment_first(int seg) {
+  return seg == 0 ? 0
+         : seg == 1 ? M::kConvChannels
+         : seg == 2 ? M::kConvChannels + M::kValueWidth
+                    : M::kConvChannels + M::kValueWidth + M::kValueHeads;
+}
+template <class M>
+__device__ __forceinline__ int segment_rows(int seg) {
+  return seg == 0 ? M::kConvChannels : seg == 1 ? M::kValueWidth : M::kValueHeads;
+}
+
+struct ProjArgs {
+  Fp8Rows w[4];               // qkv, z, a, b
+  __nv_bfloat16 *y[4];        // unfused: where each is stored; fused: z's only
+  const __nv_bfloat16 *x;     // [tokens][hidden], the producer's
+  int32_t tokens;
+  // The fused epilogue's.
+  const __nv_bfloat16 *conv;  // [conv channels][kConvKernel]
+  __nv_bfloat16 *taps;        // [slots][kConvStateTaps][conv channels]
+  const int32_t *slots;
+  int32_t slot_count;
+  __nv_bfloat16 *q, *k, *v;
+  const __nv_bfloat16 *a_log, *dt_bias;
+  float *g, *beta;
+  bool release;
+};
+
+// kFused: a qkv row's epilogue is its channel's convolution (the taps rewritten in place), an a
+// row's g, a b row's beta; z is stored either way.
+template <class M, bool kFused>
+__global__ void __launch_bounds__(kGemvThreads) proj_kernel(const __grid_constant__ ProjArgs p) {
+  if (p.release) ignis::pdl::launch_dependents();
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  const int row = static_cast<int>(blockIdx.x) * kGemvWarps + static_cast<int>(threadIdx.x >> 5);
+  const int seg = segment_of<M>(row);
+  const int r = row - segment_first<M>(seg);
+  uint4 codes[M::kInChunks];
+  load_codes<M::kInChunks>(p.w[seg].codes + static_cast<size_t>(r) * M::kHidden, lane, codes);
+  const float scale = __bfloat162float(p.w[seg].scales[r]);
+  // The epilogue's own operands, none of them the producer's.
+  float cw[kConvKernel] = {};
+  float old[kConvStateTaps] = {};
+  __nv_bfloat16 *tap = nullptr;
+  float a_log = 0.0F, dt_bias = 0.0F;
+  if constexpr (kFused) {
+    if (seg == 0 && lane < p.tokens) {
+      const int32_t slot = p.slots[lane];
+      if (slot < 0 || slot >= p.slot_count) __trap();
+      tap = p.taps + static_cast<int64_t>(slot) * kConvStateTaps * M::kConvChannels + r;
+      for (int32_t j = 0; j < kConvStateTaps; ++j) old[j] = __bfloat162float(tap[static_cast<int64_t>(j) * M::kConvChannels]);
+      const uint2 wv = *reinterpret_cast<const uint2 *>(p.conv + static_cast<int64_t>(r) * kConvKernel);
+      const auto *wh = reinterpret_cast<const __nv_bfloat16 *>(&wv);
+      for (int32_t j = 0; j < kConvKernel; ++j) cw[j] = __bfloat162float(wh[j]);
+    } else if (seg == 2) {
+      a_log = __bfloat162float(p.a_log[r]);
+      dt_bias = __bfloat162float(p.dt_bias[r]);
+    }
+  }
+  ignis::pdl::wait();
+  float acc[kMaxTokens];
+  row_sums<M::kInChunks>(codes, p.x, p.tokens, lane, acc);
+  if (lane >= p.tokens) return;
+  const __nv_bfloat16 out = __float2bfloat16_rn(scaled(acc, scale, lane));
+  if (!kFused || seg == 1) {
+    p.y[seg][static_cast<size_t>(lane) * segment_rows<M>(seg) + r] = out;
+    return;
+  }
+  const float xt = __bfloat162float(out);
+  if (seg == 0) {
+    *conv_out<M>(p.q, p.k, p.v, lane, r) = conv_token(cw, old, xt);
+    shift_taps<M>(tap, old, out);
+  } else if (seg == 2) {
+    p.g[lane * M::kValueHeads + r] = gate_g(xt, dt_bias, a_log);
+  } else {
+    p.beta[lane * M::kValueHeads + r] = gate_beta(xt);
+  }
+}
+
+// ---- the unfused convolution and gated norm ---------------------------------------------------
+
+struct ConvArgs {
+  const __nv_bfloat16 *qkv;  // [lanes][conv channels], the producer's
+  const __nv_bfloat16 *conv;
+  __nv_bfloat16 *taps;
+  const int32_t *slots;
+  int32_t slot_count;
+  __nv_bfloat16 *q, *k, *v;
+  const __nv_bfloat16 *a, *b;  // [lanes][value heads], the producer's
+  const __nv_bfloat16 *a_log, *dt_bias;
+  float *g, *beta;
+  bool release;
+};
+
+// conv_kernel at one token per lane, grid (conv channels / kThreads, lanes): CTA (0, lane) gates
+// the lane's heads.
+template <class M>
+__global__ void __launch_bounds__(kThreads) conv_decode_kernel(const __grid_constant__ ConvArgs p) {
+  if (p.release) ignis::pdl::launch_dependents();
+  const int lane = static_cast<int>(blockIdx.y);
+  const int c = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  const int32_t slot = p.slots[lane];
+  if (slot < 0 || slot >= p.slot_count) __trap();
+  __nv_bfloat16 *tap = p.taps + static_cast<int64_t>(slot) * kConvStateTaps * M::kConvChannels + c;
+  float old[kConvStateTaps];
+  for (int32_t j = 0; j < kConvStateTaps; ++j) old[j] = __bfloat162float(tap[static_cast<int64_t>(j) * M::kConvChannels]);
+  const uint2 wv = *reinterpret_cast<const uint2 *>(p.conv + static_cast<int64_t>(c) * kConvKernel);
+  const auto *wh = reinterpret_cast<const __nv_bfloat16 *>(&wv);
+  float cw[kConvKernel];
+  for (int32_t j = 0; j < kConvKernel; ++j) cw[j] = __bfloat162float(wh[j]);
+  ignis::pdl::wait();
+  if (blockIdx.x == 0 && threadIdx.x < static_cast<unsigned>(M::kValueHeads)) {
+    const int h = static_cast<int>(threadIdx.x);
+    const int i = lane * M::kValueHeads + h;
+    p.g[i] = gate_g(__bfloat162float(p.a[i]), __bfloat162float(p.dt_bias[h]), __bfloat162float(p.a_log[h]));
+    p.beta[i] = gate_beta(__bfloat162float(p.b[i]));
+  }
+  const __nv_bfloat16 x = p.qkv[static_cast<int64_t>(lane) * M::kConvChannels + c];
+  *conv_out<M>(p.q, p.k, p.v, lane, c) = conv_token(cw, old, __bfloat162float(x));
+  shift_taps<M>(tap, old, x);
+}
+
+// gated_norm_kernel: one warp per (lane, value head) unit; o and z the producers'.
+__global__ void __launch_bounds__(kThreads) gated_norm_decode_kernel(const __nv_bfloat16 *o, const __nv_bfloat16 *z,
+                                                                     const __nv_bfloat16 *weight, float eps,
+                                                                     __nv_bfloat16 *out, int32_t units,
+                                                                     bool release) {
+  if (release) ignis::pdl::launch_dependents();
+  const int32_t unit = static_cast<int32_t>((blockIdx.x * blockDim.x + threadIdx.x) / 32);
+  const int lane = static_cast<int>(threadIdx.x % 32);
+  ignis::pdl::wait();
+  if (unit >= units) return;
+  const int64_t at = static_cast<int64_t>(unit) * kHeadDim;
+  gated_norm_unit(o + at, z + at, weight, eps, out + at, lane);
+}
+
+// ---- the fused recurrence ---------------------------------------------------------------------
+
+struct RecurrenceArgs {
+  const __nv_bfloat16 *q, *k, *v;  // the projections' (the producer's)
+  const float *g, *beta;
+  float *states;                   // [slots][value heads][kHeadDim][kHeadDim]
+  const int32_t *slots;
+  int32_t slot_count;
+  float scale;
+  const __nv_bfloat16 *z;          // [lanes][value width], the producer's
+  const __nv_bfloat16 *norm;
+  float eps;
+  __nv_bfloat16 *out;              // [lanes][value width]: the gated norm's
+  bool release;
+};
+
+// CTA (value head, lane), kWarps warps: warp w's groups of four value rows are gi * kWarps + w.
+// The head's state is loaded before the wait; its readout meets in shared memory for the norm.
+template <class M, int kWarps>
+__global__ void __launch_bounds__(kWarps * 32) recurrence_kernel(const __grid_constant__ RecurrenceArgs p) {
+  constexpr int kGroups = gd::kStateDim / gd::kDvPerWarp / kWarps;
+  static_assert(kGroups >= 1 && kGroups * gd::kDvPerWarp * kWarps == gd::kStateDim, "whole groups of four rows");
+  if (p.release) ignis::pdl::launch_dependents();
+  __shared__ __align__(16) __nv_bfloat16 o[gd::kStateDim];
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  const int warp = static_cast<int>(threadIdx.x >> 5);
+  const int h = static_cast<int>(blockIdx.x);
+  const int row = static_cast<int>(blockIdx.y);
+  const int qk = h / (M::kValueHeads / kQkHeads);
+  const auto dqk_base = static_cast<uint32_t>(lane * gd::kQkPerLane);
+  const int32_t slot = p.slots[row];
+  if (slot < 0 || slot >= p.slot_count) __trap();
+  float *head = p.states + static_cast<int64_t>(slot) * M::kSlotFloats + static_cast<int64_t>(h) * kStateFloats;
+  const auto dv_of = [&](int gi) { return static_cast<uint32_t>((gi * kWarps + warp) * gd::kDvPerWarp); };
+  __align__(16) float state[kGroups][gd::kDvPerWarp][gd::kQkPerLane];
+#pragma unroll
+  for (int gi = 0; gi < kGroups; ++gi) {
+#pragma unroll
+    for (int r = 0; r < gd::kDvPerWarp; ++r) {
+      gd::load_qk_lane(state[gi][r], head + static_cast<int64_t>(dv_of(gi) + r) * gd::kStateDim, dqk_base);
+    }
+  }
+  ignis::pdl::wait();
+  gd::RawQkLane key = gd::load_raw_qk_lane(p.k + (static_cast<int64_t>(row) * kQkHeads + qk) * gd::kStateDim, dqk_base);
+  gd::normalize_qk_lane<true>(key.value, lane);
+  const gd::RawGatePair gate = gd::load_source_gate(p.g, p.beta, static_cast<int64_t>(row) * M::kValueHeads + h);
+  const __nv_bfloat16 *values = p.v + (static_cast<int64_t>(row) * M::kValueHeads + h) * gd::kStateDim;
+  const __nv_bfloat16 *query = p.q + (static_cast<int64_t>(row) * kQkHeads + qk) * gd::kStateDim;
+#pragma unroll
+  for (int gi = 0; gi < kGroups; ++gi) {
+    const uint32_t dv = dv_of(gi);
+    const gd::RawValueLane value = gd::load_value_lane(values, lane, dv);
+    gd::apply_gdn_transition(state[gi], key.value, value.value, gate.g, gate.beta);
+    gd::readout_and_store<true>(state[gi], query, o, dqk_base, dv, lane, p.scale);
+#pragma unroll
+    for (int r = 0; r < gd::kDvPerWarp; ++r) {
+      gd::store_qk_lane(state[gi][r], head + static_cast<int64_t>(dv + r) * gd::kStateDim, dqk_base);
+    }
+  }
+  __syncthreads();
+  if (warp == 0) {
+    const int64_t unit = (static_cast<int64_t>(row) * M::kValueHeads + h) * kHeadDim;
+    gated_norm_unit(o, p.z + unit, p.norm, p.eps, p.out + unit, lane);
+  }
+}
+
+// ---- the out projection -----------------------------------------------------------------------
+
+struct OutArgs {
+  Fp8Rows w;                // [hidden][value width]
+  const __nv_bfloat16 *x;   // [tokens][value width], the producer's
+  int32_t tokens;
+  __nv_bfloat16 *y;         // [tokens][hidden]
+  bool release;
+};
+
+template <class M>
+__global__ void __launch_bounds__(kGemvThreads) out_kernel(const __grid_constant__ OutArgs p) {
+  if (p.release) ignis::pdl::launch_dependents();
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  const int r = static_cast<int>(blockIdx.x) * kGemvWarps + static_cast<int>(threadIdx.x >> 5);
+  uint4 codes[M::kOutChunks];
+  load_codes<M::kOutChunks>(p.w.codes + static_cast<size_t>(r) * M::kValueWidth, lane, codes);
+  const float scale = __bfloat162float(p.w.scales[r]);
+  ignis::pdl::wait();
+  float acc[kMaxTokens];
+  row_sums<M::kOutChunks>(codes, p.x, p.tokens, lane, acc);
+  if (lane >= p.tokens) return;
+  p.y[static_cast<size_t>(lane) * M::kHidden + r] = __float2bfloat16_rn(scaled(acc, scale, lane));
+}
+
+bool fp8_shaped(const Linear &l, int32_t rows, int32_t cols) {
+  return l.data != nullptr && l.format == WeightFormat::Fp8RowScale && l.rows == rows && l.cols == cols &&
+         (reinterpret_cast<std::uintptr_t>(l.data) & 15U) == 0;
+}
+
+bool launched(cudaError_t err, const char *what) {
+  if (err == cudaSuccess) err = cudaGetLastError();
+  if (err == cudaSuccess) return true;
+  fn_set_error(std::string("gdn decode chain: ") + what + ": " + cudaGetErrorString(err));
+  return false;
+}
+
+// Whether `g` is the model M's and `w` its five FP8 projections.
+template <class M>
+bool model_shaped(const Geometry &g, const GdnWeights &w) {
+  return g.hidden == M::kHidden && g.gdn_value_heads == M::kValueHeads &&
+         fp8_shaped(w.in_proj_qkv, M::kConvChannels, M::kHidden) && fp8_shaped(w.in_proj_z, M::kValueWidth, M::kHidden) &&
+         fp8_shaped(w.in_proj_a, M::kValueHeads, M::kHidden) && fp8_shaped(w.in_proj_b, M::kValueHeads, M::kHidden) &&
+         fp8_shaped(w.out_proj, M::kHidden, M::kValueWidth);
+}
+
+// run_decode at the model M's dimensions.
+template <class M>
+int32_t run_decode_dims(const Geometry &g, const State &state, const GdnWeights &w, const Batch &batch, const void *x,
+                        void *y, ninfer::DeviceArena &scratch, cudaStream_t stream, const DecodeRoute &route) {
+  const int32_t warps = route.recurrence_warps;
+  try {
+    auto scope = scratch.scope();
+    const int32_t rows = batch.rows();
+    const auto r = static_cast<std::size_t>(rows);
+    // gdn::run's buffers, in its order (fn_gdn_layer_scratch_bytes): qkv the unfused projection
+    // then the recurrence's output, or the fused gated norm's; split q | k | v, then the unfused
+    // gated norm's output.
+    auto *qkv = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(r * M::kConvChannels * 2).data);
+    auto *split = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(r * M::kConvChannels * 2).data);
+    auto *z = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(r * M::kValueWidth * 2).data);
+    auto *a = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(r * M::kValueHeads * 2).data);
+    auto *b = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(r * M::kValueHeads * 2).data);
+    auto *gf = static_cast<float *>(scratch.alloc_bytes(r * M::kValueHeads * 4).data);
+    auto *beta = static_cast<float *>(scratch.alloc_bytes(r * M::kValueHeads * 4).data);
+    __nv_bfloat16 *q = split;
+    __nv_bfloat16 *k = q + r * kKeyWidth;
+    __nv_bfloat16 *v = k + r * kKeyWidth;
+    const auto *conv = static_cast<const __nv_bfloat16 *>(w.conv);
+    auto *taps = static_cast<__nv_bfloat16 *>(state.conv);
+    const auto *a_log = static_cast<const __nv_bfloat16 *>(w.a_log);
+    const auto *dt_bias = static_cast<const __nv_bfloat16 *>(w.dt_bias);
+    const auto *norm = static_cast<const __nv_bfloat16 *>(w.norm);
+    const float scale = 1.0F / std::sqrt(static_cast<float>(kHeadDim));
+
+    ProjArgs pa{};
+    pa.w[0] = fp8_rows(w.in_proj_qkv);
+    pa.w[1] = fp8_rows(w.in_proj_z);
+    pa.w[2] = fp8_rows(w.in_proj_a);
+    pa.w[3] = fp8_rows(w.in_proj_b);
+    pa.y[0] = qkv;
+    pa.y[1] = z;
+    pa.y[2] = a;
+    pa.y[3] = b;
+    pa.x = static_cast<const __nv_bfloat16 *>(x);
+    pa.tokens = rows;
+    pa.conv = conv;
+    pa.taps = taps;
+    pa.slots = batch.slots;
+    pa.slot_count = state.slots;
+    pa.q = q;
+    pa.k = k;
+    pa.v = v;
+    pa.a_log = a_log;
+    pa.dt_bias = dt_bias;
+    pa.g = gf;
+    pa.beta = beta;
+    pa.release = route.pdl;
+    const dim3 proj_grid(M::kProjRows / kGemvWarps);
+    if (!launched(ignis::pdl::launch(route.fused ? proj_kernel<M, true> : proj_kernel<M, false>, proj_grid,
+                                     dim3(kGemvThreads), 0, stream, route.pdl, pa),
+                  "the projections")) {
+      return -1;
+    }
+    const __nv_bfloat16 *normed = nullptr;
+    if (route.fused) {
+      RecurrenceArgs ra{q, k, v, gf, beta, state.recurrent, batch.slots, state.slots, scale, z, norm,
+                        g.rms_norm_eps, qkv, route.pdl};
+      const dim3 grid(M::kValueHeads, static_cast<unsigned>(rows));
+      cudaError_t err = cudaSuccess;
+      if (warps == 8) {
+        err = ignis::pdl::launch(recurrence_kernel<M, 8>, grid, dim3(8 * 32), 0, stream, route.pdl, ra);
+      } else if (warps == 16) {
+        err = ignis::pdl::launch(recurrence_kernel<M, 16>, grid, dim3(16 * 32), 0, stream, route.pdl, ra);
+      } else {
+        err = ignis::pdl::launch(recurrence_kernel<M, 32>, grid, dim3(32 * 32), 0, stream, route.pdl, ra);
+      }
+      if (!launched(err, "the recurrence")) return -1;
+      normed = qkv;
+    } else {
+      ConvArgs ca{qkv, conv, taps, batch.slots, state.slots, q, k, v, a, b, a_log, dt_bias, gf, beta, route.pdl};
+      if (!launched(ignis::pdl::launch(conv_decode_kernel<M>, dim3(M::kConvChannels / kThreads, static_cast<unsigned>(rows)),
+                                       dim3(kThreads), 0, stream, route.pdl, ca),
+                    "the convolution")) {
+        return -1;
+      }
+      // The vendored snapshot form, as gdn::run calls it (it launches as a programmatic dependent
+      // of its own accord).
+      const ninfer::Tensor lane_slots(const_cast<int32_t *>(batch.slots), ninfer::DType::I32, {batch.lanes, 1, 1, 1});
+      ninfer::Tensor states(state.recurrent, ninfer::DType::FP32, {kHeadDim, kHeadDim, M::kValueHeads, state.slots});
+      ninfer::Tensor out(qkv, ninfer::DType::BF16, {kHeadDim, M::kValueHeads, 1, rows});
+      ninfer::ops::gated_delta_net_snapshot(
+          ninfer::Tensor(q, ninfer::DType::BF16, {kHeadDim, kQkHeads, 1, rows}),
+          ninfer::Tensor(k, ninfer::DType::BF16, {kHeadDim, kQkHeads, 1, rows}),
+          ninfer::Tensor(v, ninfer::DType::BF16, {kHeadDim, M::kValueHeads, 1, rows}),
+          ninfer::Tensor(gf, ninfer::DType::FP32, {M::kValueHeads, 1, rows, 1}),
+          ninfer::Tensor(beta, ninfer::DType::FP32, {M::kValueHeads, 1, rows, 1}), scale, /*normalize_qk=*/true, states,
+          ninfer::Tensor{}, lane_slots, lane_slots, out, stream);
+      const int32_t units = rows * M::kValueHeads;
+      if (!launched(ignis::pdl::launch(gated_norm_decode_kernel, dim3((units * 32 + kThreads - 1) / kThreads),
+                                       dim3(kThreads), 0, stream, route.pdl, static_cast<const __nv_bfloat16 *>(qkv),
+                                       static_cast<const __nv_bfloat16 *>(z), norm, g.rms_norm_eps, split, units,
+                                       route.pdl),
+                    "the gated norm")) {
+        return -1;
+      }
+      normed = split;
+    }
+    OutArgs oa{fp8_rows(w.out_proj), normed, rows, static_cast<__nv_bfloat16 *>(y), route.pdl};
+    if (!launched(ignis::pdl::launch(out_kernel<M>, dim3(M::kHidden / kGemvWarps), dim3(kGemvThreads), 0, stream,
+                                     route.pdl, oa),
+                  "the out projection")) {
+      return -1;
+    }
+    return 0;
+  } catch (const std::exception &e) {
+    fn_set_error(std::string("gdn decode chain: ") + e.what());
+    return -1;
+  }
+}
+
+}  // namespace
+
+bool decode_chain_admits(const Geometry &g, const GdnWeights &w, const Batch &batch) {
+  return check_geometry(g) == nullptr && (model_shaped<FlashNextDims>(g, w) || model_shaped<Qwen4Dims>(g, w)) &&
+         batch.verify == nullptr && batch.tokens == 1 && batch.lanes >= 1 && batch.lanes <= kMaxLanes &&
+         batch.slots != nullptr && w.conv != nullptr && w.a_log != nullptr && w.dt_bias != nullptr &&
+         w.norm != nullptr;
+}
+
+int32_t run_decode(const Geometry &g, const State &state, const GdnWeights &w, const Batch &batch, const void *x,
+                   void *y, ninfer::DeviceArena &scratch, cudaStream_t stream, const DecodeRoute &route) {
+  if (!decode_chain_admits(g, w, batch)) {
+    fn_set_error("gdn decode chain: a call of 1.." + std::to_string(kMaxLanes) +
+                 " lanes of one token, no verify records, " + kFlashNextHeads.model + "'s or " + kQwen4Heads.model +
+                 "'s hidden and value heads and FP8 projections only");
+    return -1;
+  }
+  if (x == nullptr || y == nullptr || state.conv == nullptr || state.recurrent == nullptr || state.slots <= 0) {
+    fn_set_error("gdn decode chain: null activations or state");
+    return -1;
+  }
+  const int32_t warps = route.recurrence_warps;
+  if (route.fused && warps != 8 && warps != 16 && warps != 32) {
+    fn_set_error("gdn decode chain: the recurrence takes 8, 16 or 32 warps (got " + std::to_string(warps) + ")");
+    return -1;
+  }
+  return g.hidden == FlashNextDims::kHidden
+             ? run_decode_dims<FlashNextDims>(g, state, w, batch, x, y, scratch, stream, route)
+             : run_decode_dims<Qwen4Dims>(g, state, w, batch, x, y, scratch, stream, route);
+}
+
+}  // namespace ignis::flash_next::gdn

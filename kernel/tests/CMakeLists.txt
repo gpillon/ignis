@@ -1170,7 +1170,10 @@ add_test(NAME ignis_kernel_flash_next_embed_head_test COMMAND ignis_kernel_flash
 # against a host restatement. GPU.
 # GitHub #564: the MTP head's combine takes the vision rows an image's placeholders took, bit for
 # bit the entries of the ids those rows embed, from a VRAM and a mapped host page. GPU.
-foreach(name IN ITEMS gdn qsa side_branch verify moe_rows rope mtp)
+# The decode round's QSA half (kernel/src/flash_next/qsa_decode.cu, fusion.h's QsaBranch): its
+# routes against indexer::run then qsa::run, bit for bit, eager and from captured graphs, and the
+# calls it refuses. GPU.
+foreach(name IN ITEMS gdn qsa side_branch verify moe_rows rope mtp qsa_half)
   add_executable(ignis_kernel_flash_next_${name}_test test_flash_next_${name}.cu)
   target_include_directories(ignis_kernel_flash_next_${name}_test
                              PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
@@ -1309,8 +1312,9 @@ endforeach()
 target_compile_definitions(ignis_kernel_flash_next_sparse_attention_hq_test PRIVATE
   IGNIS_HQ_KV_FLASH_NEXT_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/hq_kv_rows_flash_next.bin")
 # GitHub #799, #806: the attention, GDN and MTP combine tests again at Qwen4-35B-A3B's dimensions
-# (flash_next_test_geometry.h), the recorded rotations and the real KV rows included. GPU.
-foreach(name IN ITEMS gdn qsa verify rope mrope indexer sparse_attention sparse_attention_hq mtp)
+# (flash_next_test_geometry.h), the recorded rotations and the real KV rows included; GitHub #819:
+# the decode round's QSA half too. GPU.
+foreach(name IN ITEMS gdn qsa verify rope mrope indexer sparse_attention sparse_attention_hq mtp qsa_half)
   add_executable(ignis_kernel_flash_next_${name}_qwen4_test test_flash_next_${name}.cu)
   target_include_directories(ignis_kernel_flash_next_${name}_qwen4_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
   target_compile_definitions(ignis_kernel_flash_next_${name}_qwen4_test PRIVATE IGNIS_TEST_QWEN4_35B_A3B

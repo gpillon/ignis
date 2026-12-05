@@ -13,7 +13,9 @@
 // [channels][4] (conv1d.weight), random per tap, so a tap-major read cannot pass. Then
 // fn_gdn_layer itself on a seq pool: its layer and slot, and its refusals. And (GitHub #306) the
 // fused route -- one grouped projection launch, the gating inside the convolution's -- against
-// the five launches, bit for bit, at decode and prefill shapes.
+// the five launches, bit for bit, at decode and prefill shapes; and fusion.h's GdnChain -- a decode
+// call on the decode chain (gdn_decode.h) -- against gdn::run's own route, bit for bit, eager and
+// from a captured graph. With GdnChain on (its default) the decode rounds above run the chain.
 //
 // Tolerance: the layer's output inherits the vendored recurrence's own criterion (relative L2
 // 4.1e-3, gross 5.5e-3 of the largest reference; vendor/tests/ops/test_gated_delta_net.cpp),
@@ -25,6 +27,7 @@
 
 #include "flash_next/fusion.h"
 #include "flash_next/gdn.h"
+#include "flash_next/gdn_decode.h"
 
 #include "flash_next_s2_test_common.h"
 #include "flash_next_test_geometry.h"
@@ -472,7 +475,9 @@ int main() {
   // and every slot's conv taps and recurrent state, each run from the same state over a poisoned
   // arena -- for 1, 3 and 5 decode lanes and one-lane prefills of 6 tokens (grouped) and 70 (past
   // the GEMV's 8 rows: only the gating moves). Fused, a call captures 4 fewer kernels (1 past 8 rows).
+  // gdn::run's own routes: the decode chain (fusion.h's GdnChain, the arm after this one) is off.
   {
+    fn::set_fused(fn::Fusion::GdnChain, false);
     const std::size_t conv_bytes = dev.conv.bytes, rec_bytes = dev.recurrent.bytes;
     const std::vector<uint8_t> conv0 = download<uint8_t>(dev.conv.p, conv_bytes);
     const std::vector<uint8_t> rec0 = download<uint8_t>(dev.recurrent.p, rec_bytes);
@@ -529,6 +534,154 @@ int main() {
     }
     upload(dev.conv, conv0);
     upload(dev.recurrent, rec0);
+    fn::set_fused(fn::Fusion::GdnChain, true);
+  }
+
+  // fusion.h's GdnChain: gdn::run hands a decode call to the decode chain (gdn_decode.h: three
+  // launches, each a programmatic dependent of the one before it, the recurrence at 32 warps) --
+  // against gdn::run's own route (GdnChain off), bit for bit: the output and every slot's conv taps
+  // and recurrent state, each run from the same state over a poisoned arena, eagerly and replaying
+  // a captured graph twice (its second replay from the first's state), for 1, 3 and 5 decode lanes.
+  // A one-lane prefill of 6 tokens is not the chain's: the same kernels either way.
+  {
+    const std::size_t conv_bytes = dev.conv.bytes, rec_bytes = dev.recurrent.bytes;
+    const std::vector<uint8_t> conv0 = download<uint8_t>(dev.conv.p, conv_bytes);
+    const std::vector<uint8_t> rec0 = download<uint8_t>(dev.recurrent.p, rec_bytes);
+    struct Shape {
+      std::vector<int32_t> slots;
+      int tokens;
+    };
+    const Shape shapes[] = {{{3}, 1}, {{3, 0, 4}, 1}, {{4, 3, 2, 1, 0}, 1}, {{0}, 6}};
+    for (const Shape &shape : shapes) {
+      const int lanes_n = static_cast<int>(shape.slots.size());
+      const int rows = lanes_n * shape.tokens;
+      const std::string name = "GDN chain, " + std::to_string(lanes_n) + " lane(s) of " + std::to_string(shape.tokens);
+      std::vector<uint16_t> x;
+      for (int r = 0; r < rows; ++r) {
+        const std::vector<uint16_t> xt = token_input(11, 2000 + r);
+        x.insert(x.end(), xt.begin(), xt.end());
+      }
+      upload(d_x, x);
+      upload(d_slots, shape.slots);
+      MOE_CUDA(cudaDeviceSynchronize());
+      fn::Batch batch;
+      batch.lanes = lanes_n;
+      batch.tokens = shape.tokens;
+      batch.slots = d_slots.as<int32_t>();
+      const auto run = [&] { return fn::gdn::run(g, dev.state(), wv, batch, d_x.p, d_y.p, arena, stream); };
+      // [chain][eager, graph]: the output after one call, the state after it (eager) or after two
+      // replays (graph).
+      std::vector<uint16_t> y[2][2];
+      std::vector<uint8_t> conv_after[2][2], rec_after[2][2];
+      int kernels[2] = {};
+      for (int chain = 0; chain < 2; ++chain) {
+        fn::set_fused(fn::Fusion::GdnChain, chain == 1);
+        kernels[chain] = captured_kernels(stream, run);
+        for (int graph = 0; graph < 2; ++graph) {
+          upload(dev.conv, conv0);
+          upload(dev.recurrent, rec0);
+          MOE_CUDA(cudaMemset(arena.base(), 0xFF, arena.capacity()));
+          MOE_CUDA(cudaMemset(d_y.p, 0xFF, d_y.bytes));
+          MOE_CUDA(cudaDeviceSynchronize());
+          if (graph == 0) {
+            FN_RC(run());
+            FN_RC(run());
+          } else {
+            cudaGraph_t captured = nullptr;
+            MOE_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            const int32_t rc = run();
+            MOE_CUDA(cudaStreamEndCapture(stream, &captured));
+            check(rc == 0, name + ": the capture's call: " + fn::fn_last_error());
+            cudaGraphExec_t exec = nullptr;
+            MOE_CUDA(cudaGraphInstantiate(&exec, captured, 0));
+            MOE_CUDA(cudaGraphLaunch(exec, stream));
+            MOE_CUDA(cudaGraphLaunch(exec, stream));
+            MOE_CUDA(cudaStreamSynchronize(stream));
+            MOE_CUDA(cudaGraphExecDestroy(exec));
+            MOE_CUDA(cudaGraphDestroy(captured));
+          }
+          MOE_CUDA(cudaStreamSynchronize(stream));
+          y[chain][graph] = download<uint16_t>(d_y.p, static_cast<std::size_t>(rows) * H);
+          conv_after[chain][graph] = download<uint8_t>(dev.conv.p, conv_bytes);
+          rec_after[chain][graph] = download<uint8_t>(dev.recurrent.p, rec_bytes);
+        }
+      }
+      fn::set_fused(fn::Fusion::GdnChain, true);
+      const bool finite =
+          std::all_of(y[0][0].begin(), y[0][0].end(), [](uint16_t v) { return (v & 0x7F80U) != 0x7F80U; });
+      check(finite && conv_after[0][0] != conv0 && rec_after[0][0] != rec0,
+            name + ": gdn::run's own output is finite and its state moved (the comparison has power)");
+      for (int graph = 0; graph < 2; ++graph) {
+        const std::string how = graph == 0 ? " (eager)" : " (graph)";
+        check(y[1][graph] == y[0][graph], name + how + ": the output is gdn::run's own, bit for bit");
+        check(conv_after[1][graph] == conv_after[0][graph], name + how + ": the conv taps are gdn::run's own, bit for bit");
+        check(rec_after[1][graph] == rec_after[0][graph],
+              name + how + ": the recurrent state is gdn::run's own, bit for bit");
+      }
+      check(y[0][1] == y[0][0] && conv_after[0][1] == conv_after[0][0] && rec_after[0][1] == rec_after[0][0],
+            name + ": gdn::run's own graph replays are its eager calls'");
+      const int expected = shape.tokens == 1 ? 3 : kernels[0];
+      check(kernels[1] == expected, name + ": the chain on captures " + std::to_string(expected) + " kernels (got " +
+                                        std::to_string(kernels[1]) + ", " + std::to_string(kernels[0]) + " off)");
+      // GitHub #819: the chain's other routes, called directly (gdn_decode.h's DecodeRoute) -- without
+      // the programmatic dependencies (the route a card below compute capability 9.0 takes, forced
+      // here), unfused (the vendored recurrence between the chain's own kernels), and the fused
+      // recurrence at 8 and 16 warps -- each run twice eagerly from the same state, against gdn::run's own.
+      if (shape.tokens == 1) {
+        struct Route {
+          bool fused, pdl;
+          int warps;
+          const char *what;
+        };
+        const Route routes[] = {{true, false, 32, "fused, no programmatic dependency"},
+                                {false, true, 32, "unfused"},
+                                {false, false, 32, "unfused, no programmatic dependency"},
+                                {true, true, 8, "fused, 8 warps"},
+                                {true, false, 16, "fused, 16 warps, no programmatic dependency"}};
+        for (const Route &rt : routes) {
+          fn::gdn::DecodeRoute route;
+          route.fused = rt.fused;
+          route.pdl = rt.pdl;
+          route.recurrence_warps = rt.warps;
+          upload(dev.conv, conv0);
+          upload(dev.recurrent, rec0);
+          MOE_CUDA(cudaMemset(arena.base(), 0xFF, arena.capacity()));
+          MOE_CUDA(cudaMemset(d_y.p, 0xFF, d_y.bytes));
+          MOE_CUDA(cudaDeviceSynchronize());
+          FN_RC(fn::gdn::run_decode(g, dev.state(), wv, batch, d_x.p, d_y.p, arena, stream, route));
+          FN_RC(fn::gdn::run_decode(g, dev.state(), wv, batch, d_x.p, d_y.p, arena, stream, route));
+          MOE_CUDA(cudaStreamSynchronize(stream));
+          const std::string how = name + " (" + rt.what + ")";
+          check(download<uint16_t>(d_y.p, static_cast<std::size_t>(rows) * H) == y[0][0],
+                how + ": the output is gdn::run's own, bit for bit");
+          check(download<uint8_t>(dev.conv.p, conv_bytes) == conv_after[0][0],
+                how + ": the conv taps are gdn::run's own, bit for bit");
+          check(download<uint8_t>(dev.recurrent.p, rec_bytes) == rec_after[0][0],
+                how + ": the recurrent state is gdn::run's own, bit for bit");
+        }
+      }
+    }
+    upload(dev.conv, conv0);
+    upload(dev.recurrent, rec0);
+    // What the chain does not take keeps gdn::run's route: a prefill chunk, a geometry that is no
+    // model's of heads.h (this model's value heads at the other model's hidden), a BF16 projection.
+    fn::Batch one;
+    one.lanes = 1;
+    one.tokens = 1;
+    one.slots = d_slots.as<int32_t>();
+    check(fn::gdn::decode_chain_admits(g, wv, one), "the chain admits a one-token decode call");
+    fn::Batch chunk = one;
+    chunk.tokens = 6;
+    check(!fn::gdn::decode_chain_admits(g, wv, chunk), "the chain does not admit a prefill chunk");
+    fn::Geometry other = g;
+    other.hidden = H == 2560 ? 2048 : 2560;
+    check(!fn::gdn::decode_chain_admits(other, wv, one), "the chain does not admit another model's hidden");
+    fn::GdnWeights bf16_out = wv;
+    bf16_out.out_proj.format = fn::WeightFormat::Bf16;
+    check(!fn::gdn::decode_chain_admits(g, bf16_out, one), "the chain does not admit a BF16 projection");
+    check(fn::gdn::run_decode(other, dev.state(), wv, one, d_x.p, d_y.p, arena, stream, fn::gdn::DecodeRoute{}) != 0 &&
+              std::strstr(fn::fn_last_error(), "hidden and value heads") != nullptr,
+          "the chain refuses another model's hidden by name");
   }
 
   // Refusals by name.

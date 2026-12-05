@@ -24,6 +24,7 @@
 #include "gdn.h"
 
 #include "fusion.h"
+#include "gdn_decode.h"
 #include "heads.h"
 
 #include "ignis_fp8_linear.h"
@@ -284,6 +285,15 @@ int32_t run_heads(const Geometry &g, const State &state, const GdnWeights &w, co
       w.dt_bias == nullptr || w.norm == nullptr) {
     fn_set_error("gdn: a weight is missing or has the wrong shape");
     return -1;
+  }
+  // A decode call on the decode chain (gdn_decode.h, fusion.h's GdnChain): this route's bits in
+  // three launches, each a programmatic dependent of the one before it, the recurrence at 32 warps.
+  if (fused(Fusion::GdnChain) && decode_chain_admits(g, w, batch)) {
+    DecodeRoute route;
+    route.fused = true;
+    route.pdl = true;
+    route.recurrence_warps = 32;
+    return run_decode(g, state, w, batch, x, y, scratch, stream, route);
   }
 
   try {

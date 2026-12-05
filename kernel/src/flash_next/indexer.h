@@ -142,4 +142,12 @@ Status select(const Geometry &g, const Paged &paged, const Rope &rope, const voi
               cudaStream_t stream);
 std::size_t select_scratch_bytes(const Geometry &g, int32_t rows, int32_t max_visible);
 
+// [indexer_entry.cu] fn_indexer_select's body on the section `paged`: the projection of x, a verify
+// call's raw keys to its records (attention layer `attn_ordinal`'s), append_keys, then select. 0, or
+// -1 with fn_set_error. Its scratch is fn_indexer_select_scratch_bytes.
+int32_t run(const Geometry &g, const Paged &paged, const Rope &rope, int32_t attn_ordinal, const IndexerWeights &w,
+            const Batch &batch, const void *x, Selection &out, ninfer::DeviceArena &scratch, cudaStream_t stream);
+// [indexer_entry.cu] Attention layer `attn_ordinal`'s indexer section of a load's seq pool.
+Paged paged_of(const Context &ctx, int32_t attn_ordinal);
+
 }  // namespace ignis::flash_next::indexer
