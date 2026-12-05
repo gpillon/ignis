@@ -24,6 +24,7 @@
 // ADR 0006 / docs/agents/testing.md: no SKIP_RETURN_CODE, so nothing here can
 // read as a skip.
 
+#include "dflash2_test_geometry.h"
 #include "ignis_model.h"
 #include "ignis_seq.h"
 
@@ -407,6 +408,46 @@ int main() {
     const std::string m = load_error({}, &sampled);
     check(contains(m, "text/token_embedding"),
           "the sampled draft at a window of " + std::to_string(window) + " reaches the binding: " + m);
+  }
+
+  // GitHub #812: the drafter's dimensions, as its file states them (NULL above: Qwen3.8-27B's). One no
+  // operation runs, one that is another model's, and a window past its own drafts are refused by name,
+  // before anything binds; Qwen3.8-27B's named reaches the binding as NULL does.
+  {
+    const ignis_dflash2_geometry dense = test_dflash2::kQwen38_27b;
+    ignis_model_load_options named = dflash2(15);
+    named.dflash2 = &dense;
+    const struct {
+      const char *what;
+      ignis_dflash2_geometry geometry;
+      uint32_t draft_tokens;
+      std::initializer_list<const char *> refusal;
+    } arms[] = {
+        {"Qwen4-35B-A3B's drafter on a model of hidden 5120", test_dflash2::kQwen4_35bA3b, 7,
+         {"DFlash2 drafter reads hidden 2048", "the model's are 5120"}},
+        {"24 query heads at hidden 5120", [] { auto g = test_dflash2::kQwen38_27b; g.query_heads = 24; return g; }(), 7,
+         {"drafter's query_heads is 24", "Qwen3.8-27B's 32"}},
+        {"a causal block at hidden 5120", [] { auto g = test_dflash2::kQwen38_27b; g.causal = 1; return g; }(), 7,
+         {"drafter's causal is 1"}},
+        {"a window past the drafter's drafts", [] { auto g = test_dflash2::kQwen38_27b; g.max_draft_tokens = 7; return g; }(), 8,
+         {"draft_tokens 8", "7 drafts"}},
+        {"a tap past the model's layers", test_dflash2::kQwen38_27b, 7, {"taps layer 61", "the model has 0"}},
+    };
+    for (const auto &arm : arms) {
+      ignis_model_load_options options = dflash2(arm.draft_tokens);
+      options.dflash2 = &arm.geometry;
+      const std::string m = load_error(concat(text, drafter), &options);
+      bool all = true;
+      for (const char *part : arm.refusal) all = all && contains(m, part);
+      check(all && !contains(m, "text/"), std::string(arm.what) + " is refused by name before binding: " + m);
+    }
+    // Read under DFLASH2 alone: the MTP head's load never looks at it.
+    ignis_model_load_options mtp = dflash2(3);
+    mtp.speculative_backend = IGNIS_SPECULATIVE_MTP;
+    const ignis_dflash2_geometry nothing{};
+    mtp.dflash2 = &nothing;
+    const std::string m = load_error({}, &mtp);
+    check(contains(m, "text/token_embedding"), "the MTP head's load reads no DFlash2 geometry: " + m);
   }
 
   // --- 2. the drafter schema ------------------------------------------------

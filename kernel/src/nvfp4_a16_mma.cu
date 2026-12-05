@@ -20,6 +20,7 @@
 // BF16 GEMM. The decoded tile is shared by every token column of the CTA, so
 // the decode costs one pass over the weight per 128 tokens.
 
+#include "dflash2_shapes.h"
 #include "ignis_nvfp4_a16_mma.h"
 
 #include "core/device.h"
@@ -373,12 +374,18 @@ std::int32_t ignis_nvfp4_a16_mma_min_tokens(int compute_major, IgnisA16Call call
 bool ignis_nvfp4_a16_mma_applies(std::int32_t output_rows, std::int32_t input_rows,
                                  std::int32_t tokens, IgnisA16Call call) {
   return tokens >= ignis_nvfp4_a16_mma_min_tokens(device_compute_major(), call, output_rows) &&
-         ninfer::ops::detail::is_nvfp4_linear_problem(output_rows, input_rows);
+         (ninfer::ops::detail::is_nvfp4_linear_problem(output_rows, input_rows) ||
+          ignis::dflash2::Qwen4Nvfp4Shapes::has(output_rows, input_rows));
 }
 
 void ignis_nvfp4_a16_mma(const ninfer::Tensor &x, const ninfer::Weight &w, ninfer::Tensor &out,
                          cudaStream_t stream) {
   using namespace ninfer::ops::detail;
+  // GitHub #812: the matrices of Qwen4-35B-A3B's DFlash2 drafter, which the registry does not know.
+  if (x.ne[1] >= 1 && ignis::dflash2::Qwen4Nvfp4Shapes::visit(
+                          w.n, w.k, [&]<class Geometry>() { launch_geometry<Geometry>(x, w, out, stream); })) {
+    return;
+  }
   if (x.ne[1] < 1 || !is_nvfp4_linear_problem(w.n, w.k)) {
     throw std::invalid_argument("ignis_nvfp4_a16_mma: unsupported shape");
   }

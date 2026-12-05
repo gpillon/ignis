@@ -28,6 +28,7 @@
 
 #include "attention_readout.h"
 #include "dflash2_small_t.h"
+#include "dflash2_window.h"
 #include "draft_window.h"
 #include "extended_attention.h"
 #include "fp8_exception.h"
@@ -451,60 +452,52 @@ bool bind_gdn_layer_trellis(ModelBinder &binder, const std::string &prefix, cons
 
 // ---------------------------------------------------------------------------
 // P5-02 (GitHub #150): the DFlash2 drafter's weights (the reference's
-// `docs/maintainer/qwen3.8-27b-artifact.md` §15). Its hidden and MLP widths
-// are the target's; the rest are the module's own constants.
-constexpr int64_t kDflash2FeatureTaps = 5;   // target layers 5, 19, 33, 47, 61
-constexpr int64_t kDflash2QueryHeads = 32;
-constexpr int64_t kDflash2KvHeads = 8;
-constexpr int64_t kDflash2HeadDim = 128;
-constexpr int64_t kDflash2ConvTaps = 2;
-constexpr int64_t kDflash2ConvProjRows = 1280; // 320 groups x 2 taps x 2
-constexpr int64_t kDflash2SelectorRank = 256;
+// `docs/maintainer/qwen3.8-27b-artifact.md` §15). GitHub #812: at the sizes of
+// the geometry the load was given (kernel/src/dflash2_geometry.h).
 // The shortlist proposal head's rows (`text/draft_head`): the 131,072 most
 // frequent tokens, each mapped back by `text/draft_head_token_ids`.
 constexpr int64_t kProposalHeadRows = 131072;
-constexpr int64_t kDflash2WindowTokens = 2048;
 
-bool bind_dflash2_layer(ModelBinder &binder, const std::string &prefix, const Geometry &g,
+bool bind_dflash2_layer(ModelBinder &binder, const std::string &prefix, const ignis::dflash2::Geometry &d,
                         Dflash2LayerWeights &w) {
-  const int64_t q_width = kDflash2QueryHeads * kDflash2HeadDim;
-  const int64_t kv_width = kDflash2KvHeads * kDflash2HeadDim;
-  const std::initializer_list<int64_t> conv_base{kDflash2ConvTaps, kDflash2ConvTaps, g.hidden};
-  return binder.bind(prefix + "input_norm", {g.hidden}, w.input_norm) &&
-         binder.bind(prefix + "attention/query_key_value", {q_width + 2 * kv_width, g.hidden},
+  const int64_t hidden = d.hidden;
+  const int64_t head_dim = d.head_dim;
+  const int64_t conv_rows = ignis::dflash2::conv_proj_rows(d);
+  const std::initializer_list<int64_t> conv_base{2, int64_t{d.conv_taps}, hidden};
+  return binder.bind(prefix + "input_norm", {hidden}, w.input_norm) &&
+         binder.bind(prefix + "attention/query_key_value", {ignis::dflash2::qkv_rows(d), hidden},
                      w.query_key_value) &&
-         binder.bind(prefix + "attention/query_norm", {kDflash2HeadDim}, w.query_norm) &&
-         binder.bind(prefix + "attention/key_norm", {kDflash2HeadDim}, w.key_norm) &&
-         binder.bind(prefix + "attention/output", {g.hidden, q_width}, w.output) &&
+         binder.bind(prefix + "attention/query_norm", {head_dim}, w.query_norm) &&
+         binder.bind(prefix + "attention/key_norm", {head_dim}, w.key_norm) &&
+         binder.bind(prefix + "attention/output", {hidden, ignis::dflash2::query_width(d)}, w.output) &&
          binder.bind(prefix + "attention/conv_base", conv_base, w.attention_conv_base) &&
-         binder.bind(prefix + "attention/conv_proj", {kDflash2ConvProjRows, g.hidden},
-                     w.attention_conv_proj) &&
-         binder.bind(prefix + "post_attention_norm", {g.hidden}, w.post_attention_norm) &&
-         binder.bind(prefix + "mlp/gate_up", {2 * g.ffn_intermediate, g.hidden}, w.mlp_gate_up) &&
-         binder.bind(prefix + "mlp/down", {g.hidden, g.ffn_intermediate}, w.mlp_down) &&
+         binder.bind(prefix + "attention/conv_proj", {conv_rows, hidden}, w.attention_conv_proj) &&
+         binder.bind(prefix + "post_attention_norm", {hidden}, w.post_attention_norm) &&
+         binder.bind(prefix + "mlp/gate_up", {2 * int64_t{d.intermediate}, hidden}, w.mlp_gate_up) &&
+         binder.bind(prefix + "mlp/down", {hidden, int64_t{d.intermediate}}, w.mlp_down) &&
          binder.bind(prefix + "mlp/conv_base", conv_base, w.mlp_conv_base) &&
-         binder.bind(prefix + "mlp/conv_proj", {kDflash2ConvProjRows, g.hidden}, w.mlp_conv_proj);
+         binder.bind(prefix + "mlp/conv_proj", {conv_rows, hidden}, w.mlp_conv_proj);
 }
 
-bool bind_dflash2(ModelBinder &binder, const Geometry &g, Dflash2Weights &w) {
-  if (!binder.bind("dflash2/feature_projection", {g.hidden, kDflash2FeatureTaps * g.hidden},
-                   w.feature_projection) ||
-      !binder.bind("dflash2/context_norm", {g.hidden}, w.context_norm)) {
+bool bind_dflash2(ModelBinder &binder, const ignis::dflash2::Geometry &d, Dflash2Weights &w) {
+  const int64_t hidden = d.hidden;
+  const int64_t rank = d.selector_rank;
+  if (!binder.bind("dflash2/feature_projection", {hidden, ignis::dflash2::tap_width(d)}, w.feature_projection) ||
+      !binder.bind("dflash2/context_norm", {hidden}, w.context_norm)) {
     return false;
   }
   for (std::size_t l = 0; l < kDflash2Layers; ++l) {
     const std::string prefix = "dflash2/layers/" + std::to_string(l) + "/";
-    if (!bind_dflash2_layer(binder, prefix, g, w.layers[l])) {
+    if (!bind_dflash2_layer(binder, prefix, d, w.layers[l])) {
       return false;
     }
   }
-  return binder.bind("dflash2/final_norm", {g.hidden}, w.final_norm) &&
-         binder.bind("dflash2/selector/hidden", {kDflash2SelectorRank, g.hidden},
-                     w.selector_hidden) &&
-         binder.bind("dflash2/selector/predecessor", {g.vocab, kDflash2SelectorRank},
-                     w.selector_predecessor) &&
-         binder.bind("dflash2/selector/successor", {g.vocab, kDflash2SelectorRank},
-                     w.selector_successor);
+  w.geometry = d;
+  w.rope = ninfer::ops::rope_linear_frequencies(d.rope_theta, static_cast<int>(d.head_dim));
+  return binder.bind("dflash2/final_norm", {hidden}, w.final_norm) &&
+         binder.bind("dflash2/selector/hidden", {rank, hidden}, w.selector_hidden) &&
+         binder.bind("dflash2/selector/predecessor", {int64_t{d.vocab}, rank}, w.selector_predecessor) &&
+         binder.bind("dflash2/selector/successor", {int64_t{d.vocab}, rank}, w.selector_successor);
 }
 
 // GitHub #620 (spec #618): the 27B's MTP head, the container's 12 `mtp/`
@@ -541,16 +534,9 @@ bool check_mtp_head_formats(const MtpHeadWeights &w) {
 }
 
 // P5-03 (GitHub #152): the drafter's window lives in the sequence pool, one
-// lane per slot (kernel/src/seq.cu), and the context append in step.cu writes
-// the query/key/value widths below into it -- the three places must agree.
-static_assert(kDflash2Layers == kIgnisDflash2Layers &&
-                  kDflash2WindowTokens == kIgnisDflash2WindowTokens &&
-                  kDflash2KvHeads == kIgnisDflash2KvHeads &&
-                  kDflash2HeadDim == kIgnisDflash2HeadDim,
-              "the drafter geometry bound here has drifted from the sequence pool's window");
-static_assert(kDflash2FeatureTaps == static_cast<int64_t>(kDflash2TapLayers.size()) &&
-                  kDflash2QueryHeads * kDflash2HeadDim == kDflash2QuerySize,
-              "the drafter geometry bound here has drifted from step.cu's context append");
+// lane per slot (kernel/src/seq.cu), at the layers every drafter has.
+static_assert(kDflash2Layers == kIgnisDflash2Layers,
+              "the drafter's layers have drifted from the sequence pool's window");
 
 // ---------------------------------------------------------------------------
 // P2-01 (GitHub #83): the program scratch reservation.
@@ -1071,20 +1057,19 @@ void bind_mixed_base_records(ignis_model &model, const ignis_topology &topology)
 // columns. The taps are live across the target layers and the rest after
 // them, so the sum is conservative rather than exact; one drafter layer's
 // buffers are live at a time.
-std::size_t dflash2_prefill_scratch_bytes(const ignis_topology &topology, std::int32_t chunk) {
-  const auto hidden = static_cast<int64_t>(topology.hidden);
-  const int64_t columns =
-      std::min<int64_t>(chunk, static_cast<int64_t>(kIgnisDflash2WindowTokens));
-  const int64_t kv_width = kDflash2KvHeads * kDflash2HeadDim;
+std::size_t dflash2_prefill_scratch_bytes(const ignis::dflash2::Geometry &d, std::int32_t chunk) {
+  const auto hidden = static_cast<int64_t>(d.hidden);
+  const int64_t columns = std::min<int64_t>(chunk, static_cast<int64_t>(d.window_tokens));
+  const int64_t kv_width = ignis::dflash2::kv_width(d);
 
   std::size_t bytes = 0;
-  bytes += bf16_bytes(kDflash2FeatureTaps * hidden * columns); // features
+  bytes += bf16_bytes(ignis::dflash2::tap_width(d) * columns);    // features
   bytes += i32_bytes(columns);                                 // positions
   bytes += i32_bytes(1);                                       // commit count
   bytes += i32_bytes(1);                                       // lane
   bytes += bf16_bytes(hidden * columns);                       // projected
   bytes += bf16_bytes(hidden * columns);                       // context
-  bytes += bf16_bytes((kDflash2QuerySize + 2 * kv_width) * columns); // query_key_value
+  bytes += bf16_bytes(ignis::dflash2::qkv_rows(d) * columns);   // query_key_value
   bytes += bf16_bytes(kv_width * columns);                     // key_raw
   bytes += bf16_bytes(kv_width * columns);                     // key
   bytes += bf16_bytes(kv_width * columns);                     // value
@@ -1119,14 +1104,17 @@ struct Dflash2RoundActivations {
   std::size_t append = 0; // the round's context append
 };
 
-Dflash2RoundActivations dflash2_round_activations(const ignis_topology &topology, std::int32_t window,
+Dflash2RoundActivations dflash2_round_activations(const ignis::dflash2::Geometry &d, std::int32_t window,
                                                   uint32_t lanes) {
-  const auto hidden = static_cast<int64_t>(topology.hidden);
-  const auto vocab = static_cast<int64_t>(topology.vocab);
-  const auto intermediate = static_cast<int64_t>(topology.ffn_intermediate);
+  const auto hidden = static_cast<int64_t>(d.hidden);
+  const auto vocab = static_cast<int64_t>(d.vocab);
+  const auto intermediate = static_cast<int64_t>(d.intermediate);
   const int64_t columns = static_cast<int64_t>(window + 1) * lanes;
   const int64_t drafts = static_cast<int64_t>(window) * lanes;
-  const int64_t kv_width = kDflash2KvHeads * kDflash2HeadDim;
+  const int64_t kv_width = ignis::dflash2::kv_width(d);
+  const int64_t query_size = ignis::dflash2::query_width(d);
+  const int64_t conv_rows = ignis::dflash2::conv_proj_rows(d);
+  const int64_t rank = d.selector_rank;
   const int64_t top_k = kDflash2SelectorTopK;
 
   std::size_t forward = 0;
@@ -1134,13 +1122,13 @@ Dflash2RoundActivations dflash2_round_activations(const ignis_topology &topology
   forward += bf16_bytes(hidden * columns);                          // residual
   const std::size_t query = forward;
   forward += bf16_bytes(hidden * columns) * 2;                      // attention: normed, conv
-  forward += bf16_bytes(kDflash2ConvProjRows * columns);            // dynamic
-  forward += bf16_bytes((kDflash2QuerySize + 2 * kv_width) * columns); // query_key_value
-  forward += bf16_bytes(kDflash2QuerySize * columns) * 3;           // query_raw, query, attention
+  forward += bf16_bytes(conv_rows * columns);                       // dynamic
+  forward += bf16_bytes((query_size + 2 * kv_width) * columns);     // query_key_value
+  forward += bf16_bytes(query_size * columns) * 3;                  // query_raw, query, attention
   forward += bf16_bytes(kv_width * columns) * 3;                    // key_raw, value, key
   forward += bf16_bytes(hidden * columns) * 2;                      // projected, conv_attention
   forward += bf16_bytes(hidden * columns) * 2;                      // mlp: normed, conv_hidden
-  forward += bf16_bytes(kDflash2ConvProjRows * columns);            // dynamic
+  forward += bf16_bytes(conv_rows * columns);                       // dynamic
   forward += bf16_bytes(intermediate * columns);                    // intermediate
   forward += bf16_bytes(hidden * columns) * 2;                      // projected, conv_projected
   const std::size_t layers = forward - query;
@@ -1157,13 +1145,13 @@ Dflash2RoundActivations dflash2_round_activations(const ignis_topology &topology
                                          static_cast<std::int32_t>(top_k)),
       1);                                                             // top-k partials
   forward += fp32_bytes(top_k * drafts) + i32_bytes(top_k * drafts); // unary, predecessors
-  forward += bf16_bytes(kDflash2SelectorRank * drafts);             // hidden_proj
-  forward += fp32_bytes(kDflash2SelectorRank * drafts);             // hidden_proj_f32
+  forward += bf16_bytes(rank * drafts);                             // hidden_proj
+  forward += fp32_bytes(rank * drafts);                             // hidden_proj_f32
   forward += fp32_bytes(top_k * top_k * drafts);                    // scores
 
   std::size_t append = 0;
   append += bf16_bytes(hidden * columns) * 2;                       // projected, context
-  append += bf16_bytes((kDflash2QuerySize + 2 * kv_width) * columns); // query_key_value
+  append += bf16_bytes((query_size + 2 * kv_width) * columns);      // query_key_value
   append += bf16_bytes(kv_width * columns) * 3;                     // key_raw, key, value
   return Dflash2RoundActivations{query, layers, forward - query - layers, append};
 }
@@ -1171,8 +1159,8 @@ Dflash2RoundActivations dflash2_round_activations(const ignis_topology &topology
 // P5-05 (GitHub #155): the drafter's round scratch at window `k` across
 // `lanes`: the forward's activations summed, or the append's, with the
 // allowance for the vendored workspaces (kDflash2RoundWorkspaceBytes).
-std::size_t dflash2_round_scratch_bytes(const ignis_topology &topology, std::int32_t window, uint32_t lanes) {
-  const Dflash2RoundActivations bytes = dflash2_round_activations(topology, window, lanes);
+std::size_t dflash2_round_scratch_bytes(const ignis::dflash2::Geometry &d, std::int32_t window, uint32_t lanes) {
+  const Dflash2RoundActivations bytes = dflash2_round_activations(d, window, lanes);
   return std::max(bytes.query + bytes.layers + bytes.head, bytes.append) + kDflash2RoundWorkspaceBytes;
 }
 
@@ -1183,9 +1171,9 @@ std::size_t dflash2_round_scratch_bytes(const ignis_topology &topology, std::int
 // is larger than the base one's at 8 lanes (4 x 15 draft columns against 8 x
 // 7), yet it fits what the base shape's sum reserves, so the shared scratch
 // stays the base shape's at every lane count and window.
-std::size_t dflash2_extended_round_scratch_bytes(const ignis_topology &topology, std::int32_t window,
+std::size_t dflash2_extended_round_scratch_bytes(const ignis::dflash2::Geometry &d, std::int32_t window,
                                                  uint32_t lanes) {
-  const Dflash2RoundActivations bytes = dflash2_round_activations(topology, window, lanes);
+  const Dflash2RoundActivations bytes = dflash2_round_activations(d, window, lanes);
   return std::max(bytes.query + std::max(bytes.layers + kDflash2RoundWorkspaceBytes, bytes.head),
                   bytes.append + kDflash2RoundWorkspaceBytes);
 }
@@ -2035,6 +2023,34 @@ std::unique_ptr<ignis_model> validate_and_bind(const struct ignis_bound_tensor *
     return nullptr;
   }
 
+  // GitHub #812: the drafter's dimensions, as its file states them or Qwen3.8-27B's, refused by name
+  // where no operation runs them or they are not this model's.
+  const ignis::dflash2::Geometry drafter =
+      options != nullptr && options->dflash2 != nullptr ? *options->dflash2 : kIgnisDflash2Qwen38_27b;
+  if (speculative_backend == IGNIS_SPECULATIVE_DFLASH2) {
+    if (const std::string why = ignis::dflash2::refusal(drafter); !why.empty()) {
+      set_error("ignis_model_load: " + why);
+      return nullptr;
+    }
+    if (drafter.hidden != topology->hidden || drafter.vocab != topology->vocab) {
+      set_error("ignis_model_load: the DFlash2 drafter reads hidden " + std::to_string(drafter.hidden) +
+                " over a vocabulary of " + std::to_string(drafter.vocab) + "; the model's are " +
+                std::to_string(topology->hidden) + " and " + std::to_string(topology->vocab));
+      return nullptr;
+    }
+    if (draft_tokens > drafter.max_draft_tokens) {
+      set_error("ignis_model_load: draft_tokens " + std::to_string(draft_tokens) + " is past the " +
+                std::to_string(drafter.max_draft_tokens) + " drafts the DFlash2 drafter proposes a round");
+      return nullptr;
+    }
+    if (options != nullptr && options->dflash2 != nullptr && drafter.tap_layers[drafter.taps - 1] >= topology->num_layers) {
+      set_error("ignis_model_load: the DFlash2 drafter taps layer " +
+                std::to_string(drafter.tap_layers[drafter.taps - 1]) + "; the model has " +
+                std::to_string(topology->num_layers));
+      return nullptr;
+    }
+  }
+
   ModelBinder binder(tensors, count);
   if (!binder.build_index(count)) {
     return nullptr;
@@ -2087,7 +2103,7 @@ std::unique_ptr<ignis_model> validate_and_bind(const struct ignis_bound_tensor *
   model->drafter = ignis_drafter_of(speculative_backend);
   switch (model->drafter) {
   case IgnisDrafter::kDflash2:
-    if (!bind_dflash2(binder, g, model->dflash2)) {
+    if (!bind_dflash2(binder, drafter, model->dflash2)) {
       return nullptr;
     }
     // The shortlist proposal head is the caller's choice (the artifact always
@@ -2128,16 +2144,17 @@ std::unique_ptr<ignis_model> validate_and_bind(const struct ignis_bound_tensor *
 // The drafter round's vendored workspaces (`swa`, `linear_swiglu`) at the
 // load's `lanes`, checked against their fixed allowance; see
 // kDflash2RoundWorkspaceBytes.
-void check_dflash2_round_workspace(const ignis_model &model, const Geometry &g,
-                                   uint32_t max_context_tokens, uint32_t draft_tokens,
+void check_dflash2_round_workspace(const ignis_model &model, uint32_t max_context_tokens, uint32_t draft_tokens,
                                    uint32_t lanes) {
+  const ignis::dflash2::Geometry &d = model.dflash2.geometry;
   const auto block = static_cast<std::int32_t>(draft_tokens + 1);
   const std::size_t workspace_bytes =
-      ninfer::ops::swa_workspace_capacity_bytes({0, max_context_tokens}, 1, block,
-                                                static_cast<std::int32_t>(lanes)) +
+      ignis::dflash2::attention_workspace_bytes(static_cast<std::int32_t>(d.query_heads),
+                                                static_cast<std::int32_t>(d.kv_heads), {0, max_context_tokens},
+                                                block, static_cast<std::int32_t>(lanes)) +
       ninfer::ops::linear_swiglu_workspace_capacity_bytes(
-          model.dflash2.layers[0].mlp_gate_up.qtype, static_cast<std::int32_t>(2 * g.ffn_intermediate),
-          static_cast<std::int32_t>(g.hidden), ninfer::ops::LinearPolicy::A16Only, 1, 16);
+          model.dflash2.layers[0].mlp_gate_up.qtype, static_cast<std::int32_t>(2 * d.intermediate),
+          static_cast<std::int32_t>(d.hidden), ninfer::ops::LinearPolicy::A16Only, 1, 16);
   if (workspace_bytes > kDflash2RoundWorkspaceBytes) {
     throw std::runtime_error("the drafter's vendored workspaces need " +
                              std::to_string(workspace_bytes) + " bytes, past the " +
@@ -2574,16 +2591,17 @@ LoadSizes plan_load_sizes(const ignis_model &model, const ignis_topology &topolo
   switch (model.drafter) {
   case IgnisDrafter::kDflash2: {
     // P5-03 (GitHub #152): the chunk's feature taps and their context append.
+    const ignis::dflash2::Geometry &drafter = model.dflash2.geometry;
+    const auto tap_width = static_cast<std::size_t>(ignis::dflash2::tap_width(drafter));
     sizes.prefill_scratch +=
-        dflash2_prefill_scratch_bytes(topology, static_cast<std::int32_t>(prefill_chunk_tokens));
+        dflash2_prefill_scratch_bytes(drafter, static_cast<std::int32_t>(prefill_chunk_tokens));
     // P5-05 (GitHub #155): the drafter's round buffers.
-    check_dflash2_round_workspace(model, g, max_context_tokens, sizes.base_window, lanes);
+    check_dflash2_round_workspace(model, max_context_tokens, sizes.base_window, lanes);
     const auto block = static_cast<std::size_t>(sizes.base_window + 1);
-    sizes.drafter_features = kDflash2TapLayers.size() * static_cast<std::size_t>(g.hidden) * block *
-                             lanes * sizeof(std::uint16_t);
+    sizes.drafter_features = tap_width * block * lanes * sizeof(std::uint16_t);
     sizes.drafter_append_counts = sizeof(std::int32_t) * lanes;
     sizes.drafter_scratch =
-        dflash2_round_scratch_bytes(topology, static_cast<std::int32_t>(sizes.base_window), lanes);
+        dflash2_round_scratch_bytes(drafter, static_cast<std::int32_t>(sizes.base_window), lanes);
     if (options.draft_rule == IGNIS_DRAFT_RULE_SAMPLED) {
       sizes.drafter_draws = dflash2_draw_bytes(sizes.base_window, lanes);
     }
@@ -2591,14 +2609,13 @@ LoadSizes plan_load_sizes(const ignis_model &model, const ignis_topology &topolo
     // larger of the two shapes' (its lanes are never more than the base
     // shape's, so the append counts are the base shape's).
     if (two_shapes) {
-      check_dflash2_round_workspace(model, g, max_context_tokens, sizes.extended_window, sizes.extended_lanes);
+      check_dflash2_round_workspace(model, max_context_tokens, sizes.extended_window, sizes.extended_lanes);
       sizes.drafter_features =
-          std::max(sizes.drafter_features, kDflash2TapLayers.size() * static_cast<std::size_t>(g.hidden) *
-                                               (sizes.extended_window + 1) * sizes.extended_lanes *
-                                               sizeof(std::uint16_t));
+          std::max(sizes.drafter_features,
+                   tap_width * (sizes.extended_window + 1) * sizes.extended_lanes * sizeof(std::uint16_t));
       sizes.drafter_scratch = std::max(
           sizes.drafter_scratch, dflash2_extended_round_scratch_bytes(
-                                     topology, static_cast<std::int32_t>(sizes.extended_window), sizes.extended_lanes));
+                                     drafter, static_cast<std::int32_t>(sizes.extended_window), sizes.extended_lanes));
       if (options.draft_rule == IGNIS_DRAFT_RULE_SAMPLED) {
         sizes.drafter_draws =
             std::max(sizes.drafter_draws, dflash2_draw_bytes(sizes.extended_window, sizes.extended_lanes));

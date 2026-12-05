@@ -44,6 +44,8 @@ pub mod decode_attention;
 // replay of recorded turns (its leaf call is cuda-only; the lattice walk is
 // not).
 pub mod dflash2_readout;
+// GitHub #812: a DFlash2 drafter's dimensions, which the loader hands the leaf.
+pub mod dflash2_geometry;
 pub mod disk;
 #[cfg(feature = "cuda")]
 pub mod flash_next;

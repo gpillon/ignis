@@ -32,6 +32,7 @@
 // state transfer, _NO_HOST_ROOM for a KV-RAM arena with no span long enough),
 // no C++ types across the boundary.
 
+#include "dflash2_geometry.h"
 #include "drafter.h"
 #include "ignis_model.h"
 #include "ignis_seq.h"
@@ -800,6 +801,13 @@ bool validate_pool_spec(const struct ignis_seq_pool_spec &spec, const std::strin
               " is not an ignis_speculative_backend");
     return false;
   }
+  // GitHub #812: a drafter whose window no operation runs, by name.
+  if (spec.speculative_backend == IGNIS_SPECULATIVE_DFLASH2 && spec.dflash2 != nullptr) {
+    if (const std::string why = ignis::dflash2::refusal(*spec.dflash2); !why.empty()) {
+      set_error(fn + ": " + why);
+      return false;
+    }
+  }
   // GitHub #620: backend 3 is the 27B's MTP head. Flash-Next's own head names
   // no drafter in its pool spec, so a pool with Flash-Next's sections and
   // backend 3 is a contradiction.
@@ -912,10 +920,12 @@ PoolLayout plan_pool_layout(const struct ignis_seq_pool_spec &spec) {
   case IgnisDrafter::kDflash2: {
     ninfer::LayoutBuilder dflash2_builder;
     const auto lanes = static_cast<std::int32_t>(state_slots);
+    // GitHub #812: the window of the pool's drafter.
+    const ignis_dflash2_geometry &drafter = spec.dflash2 != nullptr ? *spec.dflash2 : kIgnisDflash2Qwen38_27b;
     out.dflash2 = true;
     out.dflash2_window_layout = ninfer::plan_cyclic_kv_cache(
-        dflash2_builder, kIgnisDflash2Layers, kIgnisDflash2WindowTokens, kIgnisDflash2KvHeads,
-        kIgnisDflash2HeadDim, lanes);
+        dflash2_builder, drafter.layers, drafter.window_tokens, static_cast<std::int32_t>(drafter.kv_heads),
+        static_cast<std::int32_t>(drafter.head_dim), lanes);
     out.dflash2_bytes = dflash2_builder.finish(256);
     break;
   }

@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "dflash2_geometry.h"
 #include "drafter.h"
 #include "gdn_gating_home.h"
 #include "ignis_model.h"
@@ -113,25 +114,18 @@ struct Dflash2LayerWeights {
   ninfer::Weight mlp_conv_proj;
 };
 
+// GitHub #812: the sizes every drafter this build runs shares (kernel/src/dflash2_geometry.cu
+// refuses any other): its layers, the per-column candidates its selector scores, and its
+// attention scale, 1/sqrt(128). The rest of its sizes and constants are its geometry's.
 inline constexpr std::size_t kDflash2Layers = 5;
-
-// P5-03 (GitHub #152): the target layers whose outputs the drafter consumes,
-// in the order their features are concatenated (5 x 5120 = the
-// `feature_projection` input width), and the constants the context append
-// (kernel/src/step.cu) projects them with -- the reference's `DFlash2Config`.
-inline constexpr std::array<std::uint32_t, 5> kDflash2TapLayers{5, 19, 33, 47, 61};
-inline constexpr std::int64_t kDflash2QuerySize = 4096; // 32 query heads x 128
-inline constexpr float kDflash2RmsEps          = 1.0e-6F;
-inline constexpr float kDflash2RopeTheta       = 1.0e7F;
-// P5-05 (GitHub #155): the drafter's forward (kernel/src/dflash2_drafter.cu)
-// -- the mask token its query block pads with, the per-column candidates its
-// selector scores, and its attention scale (1/sqrt(128), the one the
-// vendored `swa` admits).
-inline constexpr std::int32_t kDflash2MaskToken    = 248070;
 inline constexpr std::int32_t kDflash2SelectorTopK = 16;
 inline constexpr float kDflash2AttentionScale      = 0.08838834764831845F;
 
 struct Dflash2Weights {
+  // GitHub #812: what the drafter's file says of it, Qwen3.8-27B's where the load names none, and
+  // the rotation its rope theta gives every position, built where the weights bind.
+  ignis::dflash2::Geometry geometry = IGNIS_DFLASH2_QWEN38_27B;
+  ninfer::ops::RopeFrequencies rope{};
   ninfer::Weight feature_projection;
   ninfer::Weight context_norm;
   std::array<Dflash2LayerWeights, kDflash2Layers> layers{};
@@ -523,7 +517,7 @@ struct IgnisVerifyRound {
   // a load with the drafter (null under VERIFY_ONLY, whose drafts come per
   // call). `features` holds the traversal's feature taps -- the target's
   // layer-5/19/33/47/61 outputs for every verify column, concatenated per
-  // column in kDflash2TapLayers order, lane-major like `positions` -- which
+  // column in the geometry's tap order, lane-major like `positions` -- which
   // the commit appends to each lane's window for its committed columns;
   // `append_counts` is that column count per lane (0 at extent 0).
   // `drafter_scratch` backs the drafter's forward (inside the verify graph)

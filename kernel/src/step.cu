@@ -762,7 +762,7 @@ bool drafter_matches_load(const ignis_model *model, const ignis_seq_pool *pool, 
 }
 
 // The first absolute position of a prefill span whose target features reach
-// the drafter's window: the span's last kIgnisDflash2WindowTokens positions,
+// the drafter's window: the span's last `window_tokens` positions (GitHub #812: its geometry's),
 // or all of it when it is shorter. Anything earlier would be overwritten in
 // the ring before the span ends, so it is never tapped or projected -- which
 // is what bounds the drafter's TTFT cost by the window, not by the prompt.
@@ -773,9 +773,9 @@ bool drafter_matches_load(const ignis_model *model, const ignis_seq_pool *pool, 
 // the window taps nothing at all, so the drafter's cost is bounded by where
 // the window is read, not by how many jobs the prompt was cut into.
 std::uint64_t dflash2_tap_from(std::uint64_t span_start, std::uint64_t num_tokens,
-                               std::uint64_t drafter_floor) {
+                               std::uint64_t drafter_floor, std::uint64_t window_tokens) {
   return std::max<std::uint64_t>(
-      span_start + num_tokens - std::min<std::uint64_t>(num_tokens, kIgnisDflash2WindowTokens),
+      span_start + num_tokens - std::min<std::uint64_t>(num_tokens, window_tokens),
       drafter_floor);
 }
 
@@ -825,9 +825,8 @@ bool append_dflash2_pending(ignis_model *model, ignis_seq_pool *pool, const igni
   if (!seq.dflash2_pending) {
     return false;
   }
-  const auto hidden = static_cast<std::int32_t>(model->hidden);
   ninfer::Tensor features = model->scratch->alloc(
-      ninfer::DType::BF16, {static_cast<std::int32_t>(kDflash2TapLayers.size()) * hidden, 1, 1, 1});
+      ninfer::DType::BF16, {ignis::dflash2::tap_width(model->dflash2.geometry), 1, 1, 1});
   if (seq.dflash2_pending_features.size() != features.bytes()) {
     throw std::runtime_error("the carried anchor taps are " +
                              std::to_string(seq.dflash2_pending_features.size()) +
@@ -1280,7 +1279,7 @@ int32_t run_program_chunk(ignis_model *model, ignis_seq_pool *pool, ignis_seq *s
     if (tap_count > 0) {
       features = model->scratch->alloc(
           ninfer::DType::BF16,
-          {static_cast<std::int32_t>(kDflash2TapLayers.size()) * hidden, tap_count, 1, 1});
+          {ignis::dflash2::tap_width(model->dflash2.geometry), tap_count, 1, 1});
       dflash2_scalars.reserve(static_cast<std::size_t>(tap_count) + 2);
       dflash2_scalars.push_back(tap_count);
       dflash2_scalars.push_back(seq->slot);
@@ -1412,9 +1411,9 @@ int32_t run_program_chunk(ignis_model *model, ignis_seq_pool *pool, ignis_seq *s
       if (tap_count > 0) {
         // `left` is this layer's output now. Tap j occupies rows
         // [j * hidden, (j + 1) * hidden) of every feature column.
-        const auto tap = std::find(kDflash2TapLayers.begin(), kDflash2TapLayers.end(), layer);
-        if (tap != kDflash2TapLayers.end()) {
-          const auto j = static_cast<std::size_t>(tap - kDflash2TapLayers.begin());
+        const std::int32_t tap = ignis::dflash2::tap_of(model->dflash2.geometry, layer);
+        if (tap >= 0) {
+          const auto j = static_cast<std::size_t>(tap);
           const std::size_t row_bytes = static_cast<std::size_t>(hidden) * sizeof(std::uint16_t);
           err = cudaMemcpy2DAsync(
               static_cast<std::uint8_t *>(features.data) + j * row_bytes,
@@ -1698,7 +1697,8 @@ int32_t run_program_prefill_chunked(ignis_model *model, ignis_seq_pool *pool, ig
                                     bool draws, bool keeps_scores, std::uint16_t *span_hidden) {
   const uint64_t chunk_width = model->prefill_chunk_tokens;
   ChunkProfiler::instance().begin_span(num_tokens, model->prefill_chunk_tokens);
-  const uint64_t tap_from = dflash2_tap_from(seq->position, num_tokens, drafter_floor);
+  const uint64_t tap_from =
+      dflash2_tap_from(seq->position, num_tokens, drafter_floor, model->dflash2.geometry.window_tokens);
   uint64_t offset = 0;
   while (offset < num_tokens) {
     const uint64_t chunk_len = std::min<uint64_t>(chunk_width, num_tokens - offset);
@@ -2869,7 +2869,7 @@ int32_t run_verify_round(ignis_model *model, ignis_seq_pool *pool, IgnisVerifyRo
         ignis_dflash2_append_round(model, pool, verify, layout);
       }
       const std::size_t column_bytes =
-          kDflash2TapLayers.size() * static_cast<std::size_t>(hidden) * sizeof(std::uint16_t);
+          static_cast<std::size_t>(ignis::dflash2::tap_width(model->dflash2.geometry)) * sizeof(std::uint16_t);
       for (uint64_t i = 0; i < batch_size; ++i) {
         if (extents[i] != 0) {
           continue;

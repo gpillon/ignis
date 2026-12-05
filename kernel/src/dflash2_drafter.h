@@ -22,17 +22,22 @@
 #include "core/tensor.h"
 
 #include <cstdint>
+#include <functional>
 
+// GitHub #812: every size and constant below is the drafter's geometry's
+// (`Dflash2Weights::geometry`, kernel/include/ignis_dflash2.h): Qwen3.8-27B's,
+// or Qwen4-35B-A3B's, whose block is causal, in one build.
+//
 // The drafter's context append over `[width, batch]` columns of feature taps
 // (P5-03, GitHub #152, generalized to a batch here): `features` is BF16
-// `[5 x hidden, width * batch]`, lane-major, the target's layer-5/19/33/47/61
-// outputs concatenated per column; `positions` is device I32 `[width, batch]`
+// `[taps x hidden, width * batch]`, lane-major, the target's tapped layers'
+// vectors concatenated per column; `positions` is device I32 `[width, batch]`
 // (each column's absolute position); `counts` and `lanes` are device I32
 // `[batch]` -- how many leading columns of each lane are appended, and the
 // pool slot whose window lane receives them. The features are projected and
 // normalized once, then every drafter layer's keys (normalized and roped at
-// their absolute positions) and values land in ring slot `p mod 2048` of the
-// lane. A lane with count 0 writes nothing. Allocations come from `arena`,
+// their absolute positions) and values land in ring slot `p mod window` of
+// the lane. A lane with count 0 writes nothing. Allocations come from `arena`,
 // under the caller's scope. GitHub #521: `call` names the projections' route
 // widths, `IgnisA16Call::PrefillTaps` from a prefill chunk's taps,
 // `IgnisA16Call::General` from the verify round and a carried anchor.
@@ -85,9 +90,19 @@ struct Dflash2ProposalReadout {
   std::uint16_t *head_logits  = nullptr; // BF16 [width * k][head rows]
   float *q                    = nullptr; // F32 [width][k][top_k], under the sampled draft
 };
+
+// GitHub #812: what the forward borrows of the model it drafts for -- the
+// target's token embedding of the block's ids, BF16 `[hidden, columns]`, and
+// its output head over the draft columns' hidden, BF16 `[vocab, drafts]` --
+// where they are not the 27B program's (a null `target`).
+struct Dflash2Target {
+  std::function<void(const ninfer::Tensor &ids, ninfer::Tensor &embedded, cudaStream_t)> embed;
+  std::function<void(const ninfer::Tensor &hidden, ninfer::Tensor &logits, cudaStream_t)> head;
+};
 void ignis_dflash2_propose(ignis_model *model, ignis_seq_pool *pool, IgnisVerifyRound &verify,
                            const ignis::round_layout::Layout &layout,
-                           const Dflash2ProposalReadout *readout = nullptr);
+                           const Dflash2ProposalReadout *readout = nullptr,
+                           const Dflash2Target *target = nullptr);
 
 // The verify round's half of the append: the committed columns' feature
 // taps (`verify.features`, written by the traversal) at the round's

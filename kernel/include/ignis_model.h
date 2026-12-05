@@ -659,6 +659,12 @@ struct ignis_model_load_options {
    * (kernel/src/round_shape.h `kDefaultMixedPeriodRatios`). Appended at the
    * end, in the padding and on: the struct grew by twelve words. */
   uint32_t shape_mixed_period_ratios[12];
+  /* GitHub #812: under IGNIS_SPECULATIVE_DFLASH2, the drafter's dimensions as its file states them
+   * (ignis_dflash2.h); NULL is Qwen3.8-27B's, whose container states none. One no operation
+   * runs, or whose hidden size, vocabulary or tapped layers are not the model's, is refused by
+   * name; read nowhere else. Not owned: read during the call. Appended at the end: the struct
+   * grew by a pointer. */
+  const struct ignis_dflash2_geometry *dflash2;
 };
 
 #ifdef __cplusplus
@@ -666,7 +672,7 @@ struct ignis_model_load_options {
  * #414), so the size check cannot tell those layouts apart: both sides pin
  * every field (ADR 0016; here, and crates/core/src/model_load.rs's mirror
  * test, GitHub #762). */
-static_assert(sizeof(struct ignis_model_load_options) == 192,
+static_assert(sizeof(struct ignis_model_load_options) == 200,
               "ignis_model_load_options drifted from crates/core/src/model_load.rs IgnisModelLoadOptions");
 static_assert(offsetof(struct ignis_model_load_options, size) == 0 &&
                   offsetof(struct ignis_model_load_options, speculative_backend) == 4 &&
@@ -695,7 +701,8 @@ static_assert(offsetof(struct ignis_model_load_options, size) == 0 &&
                   offsetof(struct ignis_model_load_options, shape_estimate_rounds) == 116 &&
                   offsetof(struct ignis_model_load_options, shape_period_ratios) == 120 &&
                   offsetof(struct ignis_model_load_options, retained_device_slots) == 136 &&
-                  offsetof(struct ignis_model_load_options, shape_mixed_period_ratios) == 140,
+                  offsetof(struct ignis_model_load_options, shape_mixed_period_ratios) == 140 &&
+                  offsetof(struct ignis_model_load_options, dflash2) == 192,
               "ignis_model_load_options's field offsets drifted from crates/core/src/model_load.rs IgnisModelLoadOptions");
 #endif
 

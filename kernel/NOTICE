@@ -284,6 +284,38 @@ product on 4 warps a CTA, each a launch of the vendored NVFP4 A16 small-T kernel
   is off (`kernel/src/dflash2_small_t.h`); the launches are held to it byte for byte
   (`kernel/tests/test_dflash2_small_t.cpp`).
 
+### The DFlash2 drafter's window at every drafter's heads, `kernel/src/dflash2_window.cuh` and `kernel/src/dflash2_window.cu` (spec #810, GitHub #812)
+`ignis::dflash2::attend`, `rotate`, `rotate_keys` and `append`: the drafter's attention over a lane's
+window and its block, its rotation and its append, at Qwen4-35B-A3B's 16 query heads over 2 (a causal
+block), leaf-internal; Qwen3.8-27B's 32 over 8 keep the vendored ops.
+- Upstream: the reference, `gpillon/ninfer`, commit `a00648cb828457986cf5b4b4f712b4cbcd7af0d1`
+  (the commit `kernel/vendor/manifest.json` pins), Apache-2.0 (`kernel/vendor/LICENSE`):
+  `src/ops/kernel/bidirectional_gqa_attention.cuh`'s `noncausal_gqa_split_partial_body` in its
+  cyclic, split form, `bidirectional_gqa_stage_tile` and `swa_reduce_kernel`, restated as
+  `window_attention_kernel`, `stage_tile` and `window_reduce_kernel`.
+- Called and not copied: the tensor-core, shuffle and exponential helpers
+  (`src/ops/common/{mma,warp,math}.cuh`), and the kernel template `rope_fixed_kernel` in its
+  `DflashText1D` mode (`src/ops/kernel/rope.cuh`), launched at heads the vendored launcher has no
+  arm for. Changed here: the query and key heads are template parameters where they were 32 over
+  8, so a key head answers `QueryHeads / KvHeads` query heads and a block's warps follow; a block
+  may be causal; the paged context, the direct route and their branches are gone. The append is
+  ignis's own kernel. At 32 over 8 the attention's bits are the vendored op's
+  (`kernel/tests/test_dflash2_window.cu`).
+
+### Qwen4-35B-A3B's drafter's NVFP4 products, `kernel/src/dflash2_linear.cu` (spec #810, GitHub #812)
+`ignis::dflash2::nvfp4_a16` and `gate_up_swiglu`: the products of the drafter's seven NVFP4
+matrices at hidden 2048 below the tensor-core route's widths, which `ninfer::ops::linear` and
+`ninfer::ops::linear_swiglu` (`kernel/src/linear.cu`, `linear_swiglu.cu`) call, leaf-internal.
+- Upstream: the reference, `gpillon/ninfer`, commit `a00648cb828457986cf5b4b4f712b4cbcd7af0d1`
+  (the commit `kernel/vendor/manifest.json` pins), Apache-2.0 (`kernel/vendor/LICENSE`):
+  `src/ops/linear/nvfp4/nvfp4_gemv.cu`'s and `nvfp4_small_t.cu`'s `launch_exact` and
+  `launchers`, and `nvfp4_dispatch.cpp`'s `launch_a16` (32 columns a launch), restated over the
+  shapes of `kernel/src/dflash2_shapes.h`.
+- Called and not copied: `nvfp4_gemv_kernel` and `nvfp4_small_t_kernel`, their production
+  schedules, the contiguous output and the identity epilogue (`src/ops/linear/nvfp4/`). The
+  activation of the gate | up product is the vendored `ninfer::ops::silu_mul`. Held to the
+  vendored harness's FP64 oracle and A16 criteria (`kernel/tests/test_dflash2_linear.cpp`).
+
 ### `kernel/src/prefill_swiglu.cuh` and `kernel/src/prefill_swiglu.cu` (spec #646, GitHub #651, #653)
 The 27B prefill's MLP gate and up product with SwiGLU in its epilogue
 (`ignis::prefill_swiglu::swiglu_tma_kernel`), and its launchers

@@ -842,6 +842,48 @@ target_include_directories(ignis_kernel_dflash2_small_t_test PRIVATE ${IGNIS_VEN
 target_link_libraries(ignis_kernel_dflash2_small_t_test PRIVATE ignis_kernel ignis_vendor)
 add_test(NAME ignis_kernel_dflash2_small_t_test COMMAND ignis_kernel_dflash2_small_t_test)
 
+# GitHub #812: which DFlash2 drafters the drafter's operations run (kernel/include/ignis_dflash2.h), and
+# the refusal of every other by the field that differs. No GPU.
+add_executable(ignis_kernel_dflash2_geometry_test test_dflash2_geometry.cpp)
+target_link_libraries(ignis_kernel_dflash2_geometry_test PRIVATE ignis_kernel ignis_vendor)
+add_test(NAME ignis_kernel_dflash2_geometry_test COMMAND ignis_kernel_dflash2_geometry_test)
+# The drafter's window (kernel/src/dflash2_window.h): its rotation, its attention and its append at each
+# drafter's heads, against an FP64 oracle and, at Qwen3.8-27B's, the vendored op bit for bit. No
+# SKIP_RETURN_CODE (ADR 0006).
+add_executable(ignis_kernel_dflash2_window_test test_dflash2_window.cu)
+add_executable(ignis_kernel_dflash2_window_qwen4_test test_dflash2_window.cu)
+target_compile_definitions(ignis_kernel_dflash2_window_qwen4_test PRIVATE IGNIS_TEST_QWEN4_35B_A3B)
+foreach(name IN ITEMS dflash2_window dflash2_window_qwen4)
+  target_include_directories(ignis_kernel_${name}_test PRIVATE ${IGNIS_VENDOR_DIR}/tests
+                             ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+  target_link_libraries(ignis_kernel_${name}_test PRIVATE ignis_kernel ignis_vendor)
+  add_test(NAME ignis_kernel_${name}_test COMMAND ignis_kernel_${name}_test)
+endforeach()
+# The drafter's NVFP4 matrices at hidden 2048 (kernel/src/dflash2_linear.h), on the GEMV kernels and the
+# tensor cores alike. No SKIP_RETURN_CODE (ADR 0006).
+add_executable(ignis_kernel_dflash2_linear_test
+  test_dflash2_linear.cpp
+  ${IGNIS_VENDOR_DIR}/tests/ops/linear/linear_test_common.cpp
+)
+target_include_directories(ignis_kernel_dflash2_linear_test PRIVATE ${IGNIS_VENDOR_DIR}/tests
+                           ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(ignis_kernel_dflash2_linear_test PRIVATE ignis_kernel ignis_vendor)
+add_test(NAME ignis_kernel_dflash2_linear_test COMMAND ignis_kernel_dflash2_linear_test)
+# The drafter's operations end to end (kernel/src/dflash2_drafter.h) -- the append into two lanes'
+# windows, the forward of their blocks and the selector -- at each drafter's sizes, against an FP64
+# oracle. No SKIP_RETURN_CODE (ADR 0006).
+add_executable(ignis_kernel_dflash2_forward_test test_dflash2_forward.cu
+  ${IGNIS_VENDOR_DIR}/tests/ops/linear/linear_test_common.cpp)
+add_executable(ignis_kernel_dflash2_forward_qwen4_test test_dflash2_forward.cu
+  ${IGNIS_VENDOR_DIR}/tests/ops/linear/linear_test_common.cpp)
+target_compile_definitions(ignis_kernel_dflash2_forward_qwen4_test PRIVATE IGNIS_TEST_QWEN4_35B_A3B)
+foreach(name IN ITEMS dflash2_forward dflash2_forward_qwen4)
+  target_include_directories(ignis_kernel_${name}_test PRIVATE ${IGNIS_VENDOR_DIR}/tests
+                             ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+  target_link_libraries(ignis_kernel_${name}_test PRIVATE ignis_kernel ignis_vendor)
+  add_test(NAME ignis_kernel_${name}_test COMMAND ignis_kernel_${name}_test)
+endforeach()
+
 # GitHub #718 (spec #711): OURS, an adapted op -- the target argmax of a mixed round with its
 # zeroing by a kernel (kernel/src/tiled_argmax.h) against the vendored argmax bit for bit, at the
 # 27B's verify logits and each mix's columns, eagerly and from a graph of two kernel nodes and no

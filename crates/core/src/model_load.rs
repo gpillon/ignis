@@ -152,6 +152,9 @@ pub(crate) mod ffi {
         /// ([`crate::speculation::PeriodTable::mixed`]), read by the shape
         /// policy `mixed` alone; 0 is each's default.
         pub shape_mixed_period_ratios: [u32; 12],
+        /// GitHub #812: under DFlash2 the drafter's dimensions as its file
+        /// states them; null is Qwen3.8-27B's.
+        pub dflash2: *const crate::dflash2_geometry::Dflash2Geometry,
     }
 
     /// 1:1 with `struct ignis_moe_slot` (`kernel/include/ignis_moe.h`): an
@@ -625,6 +628,8 @@ fn load_options(
             // GitHub #714: set by the loads that name their pool's slots.
             retained_device_slots: 0,
             shape_mixed_period_ratios: speculation.map_or([0; 12], |s| s.shape_estimate().period_table(body).mixed()),
+            // GitHub #812: the 27B's container states no drafter config: its own.
+            dflash2: std::ptr::null(),
         }
     })
 }
@@ -1354,6 +1359,7 @@ fn flash_next_options(
         shape_period_ratios: [0; 4],
         retained_device_slots: 0,
         shape_mixed_period_ratios: [0; 12],
+        dflash2: std::ptr::null(),
     }
 }
 
@@ -2067,7 +2073,9 @@ mod tests {
         // Every field is pinned, the leaf's static_asserts the same list
         // (kernel/include/ignis_model.h, GitHub #762): an append into the
         // padding leaves the size as it was.
-        assert_eq!(std::mem::size_of::<ffi::IgnisModelLoadOptions>(), 192);
+        // GitHub #812: then the drafter's geometry, a pointer.
+        assert_eq!(std::mem::size_of::<ffi::IgnisModelLoadOptions>(), 200);
+        assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, dflash2), 192);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, size), 0);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, speculative_backend), 4);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, draft_tokens), 8);
