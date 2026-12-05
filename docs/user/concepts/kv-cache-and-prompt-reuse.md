@@ -25,6 +25,11 @@ A sequence (a request in flight) holds three kinds of state:
   Qwen4-35B-A3B 60 MiB.
 - **Small extras**: the convolution history of those layers, the position, and
   the window of exact recent keys that the compressed KV format keeps.
+- **The drafter's state**, on a load that drafts: the DFlash2 drafter's window
+  of the last 2,048 positions (40 MiB on the 27B; on Qwen4-35B-A3B, from 0.11.3,
+  10 MiB) or an MTP head's attention state. It moves with the rest, so a
+  conversation that comes back from KV-RAM or from disk drafts as it would have
+  ([speculative decoding](speculative-decoding.md#qwen4-35b-a3bs-two-drafters)).
 
 The **KV pool** is the device memory for the pages. It is shared by all the
 lanes, and a request is charged for the pages it has used, so a lane costs its
@@ -236,9 +241,11 @@ retained tokens:
   lowest-ranked first. `--reuse-retained-interactive-ttl` (300 s) lets an idle
   main-conversation checkpoint in KV-RAM rank as a subagent's.
 - **Reuse is off.** `--reuse-prompt off` captures and reuses nothing.
-- **A different artifact or KV format.** Retained state is stamped with the
-  artifact's structural hash, the KV format and the drafter's presence, and a
-  mismatch is refused before any byte moves.
+- **A different artifact, KV format or drafter.** Retained state is stamped
+  with the artifact's structural hash, the KV format and the drafter, and a
+  mismatch is refused before any byte moves. On Qwen4-35B-A3B (from 0.11.3) a
+  load that drafts with DFlash2 reads no state of a load that drafts with the
+  head or not at all, nor they its state.
 - **An image inside the matched part.** A prefix never ends inside an image; it
   walks back to before it, and an image's identity is part of the match. The
   prompt checkpoint at the opener still forms after a picture, even when a

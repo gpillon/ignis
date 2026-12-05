@@ -515,6 +515,57 @@ fn the_dflash2_drafter_drafts_and_the_text_is_kept_as_lanes_share_the_verify_row
     }
 }
 
+/// GitHub #816 (#815's "a request that samples uses the fixed draft"): a lane
+/// that samples, at temperature 1 as the model's authors advise, verifies the
+/// DFlash2 drafter's fixed draft. The drafts a round hands it are the
+/// selector's walk, which the readout proposes at the state the lane stands
+/// at (the sampled draft would draw them from the drafter's distribution at
+/// the lane's temperature), and the accept takes each with the target's
+/// probability of it, so its drafts land, its text is not the greedy one,
+/// and its seed writes the same text again.
+#[test]
+#[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its DFlash2 drafter"]
+fn on_a_dflash2_load_a_sampling_lane_verifies_the_fixed_draft() {
+    let Some(g1) = g1_prompts() else { return };
+    let Some(engine) = dflash2_engine(KvFormat::Bf16, 7, 1) else { return };
+    let sampling = SamplingParams { temperature: 1.0, top_k: 20, top_p: 0.95, seed: 0x816, ..SamplingParams::greedy() };
+    let mut differs_from_greedy = false;
+    for (i, prompt) in g1.iter().take(3).enumerate() {
+        let prompts = std::slice::from_ref(prompt);
+        // The run's text and counters, its lane given back before the next run.
+        let (tokens, drafted, accepted) = {
+            let run = engine
+                .generate_speculative_sampling(prompts, TOKENS, sampling, None)
+                .unwrap_or_else(|e| panic!("prompt {i}: a sampled run: {e}"));
+            // What the lane's next round would verify, against the walk at the state it stands at.
+            let handed: Vec<i32> =
+                run.head_drafts.last().and_then(|lanes| lanes.first()).expect("the last round's drafts").iter().map(|&t| t as i32).collect();
+            let walk = engine.dflash2_proposal_of(&run.sequences[0]).unwrap_or_else(|e| panic!("prompt {i}: the readout: {e}")).drafts;
+            assert!(!handed.is_empty(), "prompt {i}: the sampling lane is handed drafts");
+            assert_eq!(handed, walk, "prompt {i}: the sampling lane is handed the selector's walk, the fixed draft");
+            let (drafted, accepted) = run
+                .rounds
+                .iter()
+                .flatten()
+                .fold((0, 0), |(d, a), lane| (d + lane.extent, a + (lane.committed - 1).min(lane.extent)));
+            (run.tokens.clone(), drafted, accepted)
+        };
+        assert!(drafted > 0 && accepted > 0, "prompt {i}: the sampling lane's drafts land ({accepted} of {drafted})");
+        let again = engine
+            .generate_speculative_sampling(prompts, TOKENS, sampling, None)
+            .unwrap_or_else(|e| panic!("prompt {i}: the sampled run again: {e}"))
+            .tokens;
+        assert_eq!(again, tokens, "prompt {i}: the seed writes the same text again");
+        let greedy = engine
+            .generate_speculative(prompts, TOKENS, None)
+            .unwrap_or_else(|e| panic!("prompt {i}: the greedy run: {e}"))
+            .tokens;
+        differs_from_greedy |= greedy != tokens;
+        println!("prompt {i}: sampled at temperature 1, {accepted} of {drafted} fixed drafts accepted");
+    }
+    assert!(differs_from_greedy, "the lane sampled: its text is not the greedy one on every prompt");
+}
+
 /// Each draft position's acceptance over `rounds`: of the rounds that
 /// verified a draft at position j with every draft before it accepted, the
 /// share that accepted it too (a run cut by its budget counts as far as it

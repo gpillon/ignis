@@ -13,7 +13,8 @@
 //! program layer whose attention input fills each feature tap -- the layers
 //! its model names ([`ignis_artifact::flash_next::dflash2::Companion::tapped_layers`],
 //! the one place that decides them), which Flash-Next's program reads as it
-//! is told. The drafter's window as a state section comes with #816.
+//! is told. GitHub #816: its window is a state section of the pool, carried by
+//! every move of a sequence.
 
 use std::ffi::{c_void, CString};
 use std::path::Path;

@@ -25,10 +25,13 @@
 //   one-token      each lane's row is tapped and appended at its position (`append_lanes`), so a
 //   round          round with no room for a verify round leaves no hole in the window.
 //
-// The window frontier (`ignis_seq::dflash2_position`) follows the sequence's; a lane whose window
-// trails it -- a sequence restored without its window, which #816 makes a state section -- is
-// refused a verify round by name, never drafted from a stale window. A width whose round fits no
-// draft in the row budget runs one-token rounds only, which keep the window whole (GitHub #815).
+// The window frontier (`ignis_seq::dflash2_position`) follows the sequence's. The window is a state
+// section of the pool (GitHub #816, kernel/include/ignis_seq_sections.h), so every move of a sequence
+// -- a prefix or a checkpoint claimed, a blob restored whole or a window at a time -- carries it and
+// its frontier with it, and a moved lane drafts as it would have. A lane whose window trails its
+// frontier is therefore a bug no path makes, still refused a verify round by name, never drafted from
+// a stale window. A width whose round fits no draft in the row budget runs one-token rounds only,
+// which keep the window whole (GitHub #815).
 
 #pragma once
 

@@ -51,7 +51,7 @@
 //! rule governs where a checkpoint is cut.
 
 use crate::kv_format::KvFormat;
-use crate::speculation::{DraftRule, DrafterSampling, Speculation};
+use crate::speculation::{DraftRule, DrafterSampling, FlashNextSpeculation, Speculation, SpeculativeBackend};
 use crate::types::TokenId;
 use crate::vision::MediaItem;
 
@@ -180,6 +180,27 @@ impl BlobIdentity {
             layout_version,
             drafter: drafter.map(|spec| spec.with_draft_rule(DraftRule::Fixed, DrafterSampling::default())),
         }
+    }
+
+    /// GitHub #816: the identity of state a load of the program Flash-Next and
+    /// Qwen4-35B-A3B share produces under `speculation`, assembled as
+    /// [`Self::of_load`]'s. Its drafter is named where the drafter keeps state
+    /// of its own in every slot, DFlash2's window, with its draft window as
+    /// the 27B's is; nowhere else: the MTP head's attention state is one more
+    /// layer of every KV page, which the leaf's own geometry check refuses
+    /// across loads, and a verify-only load keeps none. So a DFlash2 load
+    /// reads no state of another drafter's load, nor another its state.
+    pub fn of_flash_next_load(
+        artifact: ArtifactHash,
+        kv_format: KvFormat,
+        speculation: Option<FlashNextSpeculation>,
+        layout_version: u32,
+    ) -> Self {
+        let drafter = speculation.filter(|s| s.backend() == SpeculativeBackend::Dflash2).map(|s| {
+            Speculation::new(s.backend(), s.draft_tokens())
+                .expect("a Flash-Next speculation's window passed the same backend's range")
+        });
+        Self::of_load(artifact, kv_format, drafter, layout_version)
     }
 
     /// Whether state carrying `blob`'s identity may be written into a sequence
@@ -706,7 +727,6 @@ impl MatchKeyChain {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::speculation::SpeculativeBackend;
 
     fn artifact(byte: u8) -> ArtifactHash {
         ArtifactHash::from_bytes([byte; 32])
@@ -1044,6 +1064,39 @@ mod tests {
         let other = BlobIdentity::of_load(artifact(1), KvFormat::HqE8_2b, Some(sampled), 2);
         assert_eq!(fixed.accepts(&other), Ok(()));
         assert_eq!(other.accepts(&fixed), Ok(()));
+    }
+
+    /// GitHub #816: a load of the program Flash-Next and Qwen4-35B-A3B share
+    /// names its drafter where the drafter keeps state of its own in every
+    /// slot, DFlash2's window, and nowhere else. A DFlash2 load refuses a blob
+    /// of a load with no drafter, of an MTP load and of the 27B's DFlash2 by
+    /// the field that differs, and is refused by them; an MTP, a verify-only
+    /// and a plain load name none, as before.
+    #[test]
+    fn a_program_load_names_its_dflash2_drafter_and_no_other() {
+        use crate::speculation::FlashNextSpeculation;
+        let load = |backend: Option<SpeculativeBackend>| {
+            BlobIdentity::of_flash_next_load(
+                artifact(4),
+                KvFormat::HqE8_2b,
+                backend.map(|b| FlashNextSpeculation::new(b, 7, 0).unwrap()),
+                0x103,
+            )
+        };
+        let drafting = load(Some(SpeculativeBackend::Dflash2));
+        assert_eq!(drafting.drafter, Some(dflash2(7)), "a DFlash2 load names its drafter and its window");
+        let plain = BlobIdentity::of_load(artifact(4), KvFormat::HqE8_2b, None, 0x103);
+        for other in [None, Some(SpeculativeBackend::Mtp), Some(SpeculativeBackend::VerifyOnly)] {
+            let blob = load(other);
+            assert_eq!(blob, plain, "{other:?} names no drafter");
+            let refused = drafting.accepts(&blob).expect_err("a blob of another drafter");
+            assert_eq!(refused.field, IdentityField::Drafter, "{refused}");
+            assert_eq!((refused.expected.as_str(), refused.found.as_str()), ("dflash2 window 7", "none"));
+            assert_eq!(blob.accepts(&drafting).expect_err("the drafter's blob").field, IdentityField::Drafter);
+        }
+        let the_27b = BlobIdentity::of_load(artifact(27), KvFormat::HqE8_2b, Some(dflash2(7)), 6);
+        assert_eq!(drafting.accepts(&the_27b).expect_err("the 27B's drafter").field, IdentityField::Artifact);
+        assert_eq!(drafting.accepts(&drafting), Ok(()));
     }
 
     #[test]

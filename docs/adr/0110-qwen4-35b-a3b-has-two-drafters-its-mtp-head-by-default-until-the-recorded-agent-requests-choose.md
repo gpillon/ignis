@@ -16,7 +16,8 @@ drafter a load, chosen at start with the settings the 27B's two drafters take (A
 - **The drafter's dimensions are its file's.** Its sizes come from the `config.json` its container carries; the
   plan sizes its weights, its round buffers and its window (about 10 MiB a lane and device retained slot) from them,
   and a load without it opens neither its file nor any memory for it (ADR 0109: a part of the model's file of its
-  own). A drafter missing, incomplete or another model's is refused by name before a weight is read.
+  own). A drafter missing, incomplete or another model's is refused by name before the checksum is read and before a
+  weight is read, at a start and on a switch.
 - **Its window is named for it.** DFlash2 has no default window here: a window a profile gives the head beside its
   own choice is the head's, so a DFlash2 named without one of its own is refused at start, naming the flag. A switch
   drops one with no window of its own or with one past the 7 Flash-Next's program verifies, the 27B's (make's start
@@ -25,6 +26,11 @@ drafter a load, chosen at start with the settings the 27B's two drafters take (A
 - **Lanes share the round's verify rows**, 8 by default: at 7 drafts one lane drafts 7, two 3, three and four 1, and
   from five lanes a round is a one-token round. That round still taps and appends, so the drafter's window has no
   hole, and it drafts again once fewer lanes share the rows. A load of eight lanes is no refusal.
+- **Its window moves with the conversation** (#816). It is a state section of the pool, so prompt reuse, KV-RAM,
+  KV-disk and live moves carry it and its frontier, and the drafts the next verify round takes ride the sequence's
+  blob: a conversation moved and brought back drafts and writes as one never moved. The blob identity names DFlash2,
+  the drafter on this program that keeps a window in every slot, so no state of a load with the head or with no
+  drafter is read as its own, nor the reverse.
 - **A lane that samples verifies the fixed draft**, the drafter's single best path. The 27B's DFlash2 settings (the
   sampled draft, the shortlist head, the round shapes) are the 27B's alone and ignored here.
 - **The text is the model's.** Greedy output is the spec-off text under ADR 0056's near-tie rule, and the state a
@@ -37,5 +43,8 @@ drafter a load, chosen at start with the settings the 27B's two drafters take (A
   engine; the default waits for the measurement on ignis's own build.
 - **A profile's window carried to DFlash2.** It is the head's, measured for the head; taking it would run the drafter
   at a window nobody chose for it.
+- **Proposing a moved lane's next drafts again from its restored window**, rather than carrying them: an eager
+  proposal outside the round's graphs that serving needs for nothing else, where the drafts are at most 7 ids beside
+  the n-gram context the blob already carries.
 - **Refusing a load whose widest round fits no draft**, as the program did first: a server whose eight lanes are
   rarely all busy would lose DFlash2 for its quiet hours, when it helps most.

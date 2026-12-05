@@ -82,8 +82,11 @@ inline constexpr std::uint32_t kIgnisSeqSnapshotFormatVersion = 6;
  * flash_next_leaf.rs) puts its n-gram hashing context in a 256-byte block
  * before these bytes and names this version in its blob identity: changing
  * that block bumps it. 2 (GitHub #689): the progress image the two families
- * share grew by the 27B's ask of the shape rule, always 0 here. */
-inline constexpr std::uint32_t kIgnisSeqSnapshotFormatVersionFlashNext = 0x102;
+ * share grew by the 27B's ask of the shape rule, always 0 here. 3 (GitHub
+ * #816): on a DFlash2 load the leaf's block carries, after the context, the
+ * drafts the sequence's next verify round takes, which the commit before the
+ * move made; a version-2 blob says nothing of them. */
+inline constexpr std::uint32_t kIgnisSeqSnapshotFormatVersionFlashNext = 0x103;
 
 /* 'IGNISSNP' little-endian: the first thing a restore checks, so a foreign
  * buffer is refused before any of its fields are believed. */
@@ -550,7 +553,12 @@ inline std::vector<ignis_seq_section> ignis_seq_section_table(const ignis_seq_po
   // writes it from its first step. Consistent with the sections above at the
   // same completed chunk boundary, because the prefill chunk that writes it
   // synchronizes once for both (and advances `dflash2_position` with the
-  // rest of the progress scalars).
+  // rest of the progress scalars). GitHub #816: on Flash-Next's program
+  // (Qwen4-35B-A3B's drafter, at the sizes its file states) the same: a
+  // prefill chunk appends its tapped rows before the chunk's synchronize, a
+  // verify round's commit appends the committed columns and a one-token round
+  // its row before theirs, and each moves `dflash2_position` to the frontier
+  // only after it.
   if (pool.has_dflash2()) {
     push(IGNIS_SEQ_SECTION_DFLASH_WINDOW, IGNIS_SEQ_SECTION_CLONE, pool.dflash2_lane_bytes());
   }

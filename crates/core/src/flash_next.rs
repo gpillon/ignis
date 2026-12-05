@@ -1297,9 +1297,53 @@ impl FlashNextEngine {
         drafter: Option<&mut dyn FnMut(usize, &[u32], u32) -> Vec<u32>>,
         on_round: Option<&mut dyn FnMut(RoundLogits<'_>)>,
     ) -> Result<SpeculativeRun<'_>, String> {
+        self.generate_speculative_under(prompts, count, SamplingParams::greedy(), drafter, on_round)
+    }
+
+    /// GitHub #816 (#815's): [`generate_speculative`](Self::generate_speculative)
+    /// whose lanes draw under `sampling` -- the prompt's last token and every
+    /// round's -- rather than greedily.
+    ///
+    /// Test-only: `tests/flash_next_speculative_gpu.rs` holds a sampling lane
+    /// on a DFlash2 load to the drafter's fixed draft with it. No serving path
+    /// calls it.
+    #[doc(hidden)]
+    pub fn generate_speculative_sampling(
+        &self,
+        prompts: &[Vec<u32>],
+        count: usize,
+        sampling: SamplingParams,
+        drafter: Option<&mut dyn FnMut(usize, &[u32], u32) -> Vec<u32>>,
+    ) -> Result<SpeculativeRun<'_>, String> {
+        self.generate_speculative_under(prompts, count, sampling, drafter, None)
+    }
+
+    /// The speculative run of `prompts`, each lane drawing under `sampling`.
+    fn generate_speculative_under(
+        &self,
+        prompts: &[Vec<u32>],
+        count: usize,
+        sampling: SamplingParams,
+        drafter: Option<&mut dyn FnMut(usize, &[u32], u32) -> Vec<u32>>,
+        on_round: Option<&mut dyn FnMut(RoundLogits<'_>)>,
+    ) -> Result<SpeculativeRun<'_>, String> {
         self.options.speculation.ok_or("this engine was loaded without speculation")?;
-        let (seqs, contexts) = self.prefilled(prompts)?;
-        self.speculative_on(seqs, contexts, count, drafter, on_round, None)
+        if prompts.is_empty() || prompts.len() > self.options.decode_lanes as usize {
+            return Err(format!("{} prompts on {} lanes", prompts.len(), self.options.decode_lanes));
+        }
+        let mut seqs = Vec::with_capacity(prompts.len());
+        let mut contexts = Vec::with_capacity(prompts.len());
+        for prompt in prompts {
+            let mut seq = self.pool.alloc(self.options.max_context_tokens)?;
+            let mut context = self.table.new_context();
+            let mut rows = vec![0u8; prompt.len() * self.table.token_bytes()];
+            self.table.stage(&mut context, prompt, &mut rows)?;
+            let ids: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
+            prefill_flash_next(&self.model, &self.pool, &mut seq, &ids, 0, None, false, sampling, &[], Redirect::NONE, &rows, None, None, None)?;
+            seqs.push(seq);
+            contexts.push(context);
+        }
+        self.speculative_on(seqs, contexts, count, sampling, drafter, on_round, None)
     }
 
     /// GitHub #820: [`generate_speculative`](Self::generate_speculative)
@@ -1321,7 +1365,7 @@ impl FlashNextEngine {
     ) -> Result<SpeculativeRun<'_>, String> {
         self.options.speculation.ok_or("this engine was loaded without speculation")?;
         let (seqs, contexts) = self.prefilled(prompts)?;
-        self.speculative_on(seqs, contexts, count, None, None, Some(rows))
+        self.speculative_on(seqs, contexts, count, SamplingParams::greedy(), None, None, Some(rows))
     }
 
     /// GitHub #564: [`generate_speculative_with_logits`](Self::generate_speculative_with_logits)
@@ -1343,17 +1387,20 @@ impl FlashNextEngine {
     ) -> Result<SpeculativeRun<'p>, String> {
         self.options.speculation.ok_or("this engine was loaded without speculation")?;
         self.check_standing(sequences.len(), contexts.len())?;
-        self.speculative_on(sequences, contexts, count, drafter, on_round, None)
+        self.speculative_on(sequences, contexts, count, SamplingParams::greedy(), drafter, on_round, None)
     }
 
     /// The speculative rounds over standing sequences until every lane has
-    /// `count` tokens; with `deferred`, every round through the deferred
-    /// round ([`generate_speculative_deferred`](Self::generate_speculative_deferred)).
+    /// `count` tokens, each lane drawing under `sampling`; with `deferred`,
+    /// every round through the deferred round
+    /// ([`generate_speculative_deferred`](Self::generate_speculative_deferred)).
+    #[allow(clippy::too_many_arguments)]
     fn speculative_on<'p>(
         &'p self,
         mut seqs: Vec<crate::seq::Seq<'p>>,
         mut contexts: Vec<NgramContext>,
         count: usize,
+        sampling: SamplingParams,
         mut drafter: Option<&mut dyn FnMut(usize, &[u32], u32) -> Vec<u32>>,
         on_round: Option<&mut dyn FnMut(RoundLogits<'_>)>,
         deferred: Option<DeferredRows>,
@@ -1401,9 +1448,9 @@ impl FlashNextEngine {
                                 .collect();
                             self.table.begin_batch(&mut batch)?.finish(&mut rows)?;
                         }
-                        let greedy = vec![(SamplingParams::greedy(), &[][..]); handles.len()];
+                        let lanes = vec![(sampling, &[][..]); handles.len()];
                         let read = logits.round(active.len());
-                        decode_flash_next(&self.model, &self.pool, &mut handles, &greedy, &rows, read)?
+                        decode_flash_next(&self.model, &self.pool, &mut handles, &lanes, &rows, read)?
                     }
                     Some(deferred) => {
                         let index = rounds.len();
@@ -1418,7 +1465,7 @@ impl FlashNextEngine {
                             table.begin_batch(&mut batch)?.finish(out)
                         };
                         let draws: Vec<LaneDraw<'_>> =
-                            (0..handles.len()).map(|_| LaneDraw::free(SamplingParams::greedy())).collect();
+                            (0..handles.len()).map(|_| LaneDraw::free(sampling)).collect();
                         decode_program_round_deferred(&self.model, &self.pool, &mut handles, &draws, &mut fill)?
                             .into_iter()
                             .map(|drawn| (drawn.token, drawn.probability))
@@ -1461,7 +1508,7 @@ impl FlashNextEngine {
                     .iter()
                     .zip(&drafts)
                     .map(|(&i, d)| VerifyLane {
-                        sampling: SamplingParams::greedy(),
+                        sampling,
                         remaining_tokens: (count - out[i].len()) as u32,
                         stop_ids: &[],
                         drafts: d,

@@ -503,7 +503,8 @@ file of its own beside the artifact, `qwen4_35b_a3b_dflash2_nvfp4-v2.ninfer`, or
 the `dflash2` part of a `.ignis` file that holds it. Nothing downloads it yet. A
 load that does not draft with it never opens the file and spends no memory on
 it; one that does refuses, by name, a drafter that is missing, incomplete or
-another model's.
+another model's, before the model's checksum is read and anything loads
+(`ignis.model.dflash2_drafter_refused`), at a start and on a switch alike.
 
 | | MTP head | DFlash2 |
 |---|---|---|
@@ -526,6 +527,16 @@ with the flags it needs.
 The 27B's own DFlash2 settings (the sampled draft, the shortlist head, the round
 shapes) are ignored here: a request that samples verifies the drafter's fixed
 draft.
+
+**A conversation that comes back keeps drafting.** DFlash2's window is part of
+a conversation's state, so prompt reuse, KV-RAM, KV-disk and a live move carry
+it, with the drafts its next round takes: a conversation brought back from host
+RAM or from disk, or claimed from a checkpoint, drafts the tokens it would have
+drafted had it never left, and writes the same text. Each of its retained
+images is 10 MiB larger for it. State a load with another drafter left, the MTP
+head's or none, is never read as DFlash2's, nor the reverse: that conversation
+reads its prompt again
+([the KV cache and prompt reuse](kv-cache-and-prompt-reuse.md#when-reuse-misses)).
 
 **Several requests share the rounds.** Lanes share the round's verify rows
 ([the row budget](#the-row-budget)), so each drafts fewer tokens as requests
