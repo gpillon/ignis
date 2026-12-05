@@ -729,6 +729,8 @@ impl FlashNextEngine {
         }
         let pool = SeqPool::create_with_drafter(&config, &budget, options.pool_backend(), drafter)?;
         let (graphs_ready, graph_error) = if options.capture_graphs {
+            // GitHub #820: the n-gram gate only where rows come from disk.
+            crate::step::flash_next_ngram_rows_in_ram(&model, table.is_whole())?;
             let capture = capture_decode_graphs(&model, &pool)?;
             let mask = (1..=options.decode_lanes).filter(|&w| capture.is_ready(w)).fold(0, |mask, w| mask | 1 << (w - 1));
             let complete = mask == (1u32 << options.decode_lanes) - 1;
@@ -770,6 +772,12 @@ impl FlashNextEngine {
     /// and commit graphs (spec flash-next/07); 0 without speculation.
     pub fn verify_graphs_ready(&self) -> Result<u32, String> {
         crate::step::program_stats(&self.model, &self.pool).map(|stats| stats.verify_graph_ready_mask)
+    }
+
+    /// What the round graphs hold (GitHub #820): the n-gram gate where the
+    /// table is not whole in RAM, the mapped hand-backs.
+    pub fn round_graphs(&self) -> Result<crate::step::RoundGraphs, String> {
+        crate::step::flash_next_round_graphs(&self.model)
     }
 
     /// Why a width's graph did not capture (the leaf's last capture error),

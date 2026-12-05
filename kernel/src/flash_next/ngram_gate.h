@@ -5,9 +5,12 @@
 // layer `ngram_layer`'s n-gram add, for its rows in page-locked mapped memory, so the host gathers
 // them (the hot-row cache's from RAM, the rest from the file) while the embedding and the layers
 // before it run. The gate copies them into the same device buffer the staged copy wrote, so the
-// add reads the same bytes. A load whose graphs cannot hold the gate (no mapped block, a driver
-// with no conditional graph node) captures them without it, and its rounds stage their rows before
-// the launch, as an eager round always does.
+// add reads the same bytes. The gate pays only where rows are read from disk: a load whose host
+// holds the whole table in RAM (set_rows_in_ram) gathers a round's rows before the round could
+// start, and there the gate's WHILE node and its mapped copy only cost, so that load captures its
+// graphs without it. So does a load whose graphs cannot hold it (no mapped block, a driver with no
+// conditional graph node); the rounds of either stage their rows before the launch, as an eager
+// round always does.
 //
 // The wait is a conditional WHILE node whose body is one slice of at most kGateSliceNanos, far
 // under the display driver's 2 s watchdog: a slice that ends with no rows leaves the condition set
@@ -86,6 +89,10 @@ class NgramGate {
   // driver that builds the conditional node the wait is. 0, or -1 and *error: the graphs are then
   // captured without the gate.
   int32_t prepare(uint32_t rows, std::size_t row_bytes, std::string *error);
+  // Whether the host gathers every row from RAM (its whole table): the next capture then leaves the
+  // gate out and keeps the hand-backs. False until the host says so.
+  void set_rows_in_ram(bool in_ram) { rows_in_ram_ = in_ram; }
+  bool rows_in_ram() const { return rows_in_ram_; }
   // Around a capture: wait() adds the gate to the graph, and the publishes their hand-backs, while
   // armed.
   void arm(bool gate, bool publish);
@@ -145,6 +152,7 @@ class NgramGate {
   std::size_t row_bytes_ = 0;
   uint64_t next_ticket_ = 0;
   uint64_t slice_nanos_ = kGateSliceNanos;
+  bool rows_in_ram_ = false;
   bool armed_ = false;
   bool armed_publish_ = false;
   bool captured_ = false;

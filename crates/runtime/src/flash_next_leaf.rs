@@ -8,7 +8,9 @@
 //! RAM and the rest read from the file) before the leaf runs. A decode round
 //! sends its rows' reads before it calls the leaf and gathers them when the
 //! round asks for them (GitHub #820): after the graph's launch when the
-//! round's graphs hold the n-gram gate. The model borrows the leaf's expert residency, so
+//! round's graphs hold the n-gram gate, which they do where rows are read
+//! from disk; with the whole table in RAM the graphs hold no gate and the
+//! round gathers its rows before the call. The model borrows the leaf's expert residency, so
 //! the leaf outlives every model it loads -- [`crate::Model`] holds the leaf
 //! by `Arc` and releases its model first.
 //!
@@ -421,7 +423,8 @@ impl FlashNextLeaf {
             column_tokens.push(tokens);
         }
         // GitHub #820: every column's rows, their reads sent now and gathered
-        // when the round asks for them (Self::rows_when_asked).
+        // when the round asks for them (Self::rows_when_asked), or before the
+        // call with the whole table in RAM (Self::rows_now).
         let pending = {
             let mut scratch: Vec<NgramContext> = sequences.iter().map(|s| s.context.clone()).collect();
             let mut batch: Vec<(&mut NgramContext, &[u32])> =
@@ -444,9 +447,14 @@ impl FlashNextLeaf {
             .collect();
         let mut seqs: Vec<&mut Seq<'static>> = sequences.iter_mut().map(|s| &mut s.seq).collect();
         chain_timing::lap(Part::Scheduler);
-        let mut fill = Self::rows_when_asked(pending);
-        let runs = step::decode_flash_next_verify_deferred(&model.model, &model.pool, &mut seqs, &verify, window, &mut fill)
-            .map_err(|e| leaf_error("decode", e))?;
+        let runs = if self.table.is_whole() {
+            let rows = Self::rows_now(pending, seqs.len() * columns * self.table.token_bytes())?;
+            step::decode_flash_next_verify(&model.model, &model.pool, &mut seqs, &verify, window, &rows, None)
+        } else {
+            let mut fill = Self::rows_when_asked(pending);
+            step::decode_flash_next_verify_deferred(&model.model, &model.pool, &mut seqs, &verify, window, &mut fill)
+        }
+        .map_err(|e| leaf_error("decode", e))?;
         Self::ran_on_the_gpu(model);
         let context_tokens = self.table.new_context().recent().len();
         let mut out = Vec::with_capacity(runs.len());
@@ -481,12 +489,23 @@ impl FlashNextLeaf {
         Ok(pending)
     }
 
+    /// The rows of a round on a load whose whole table is in RAM, gathered
+    /// before the call: its graphs hold no n-gram gate (Self::load_model said
+    /// so at capture), so the round stages them before its launch, as
+    /// before the gate.
+    fn rows_now(pending: PendingRows<'_>, bytes: usize) -> Result<Vec<u8>, i32> {
+        let mut rows = vec![0u8; bytes];
+        pending.finish(&mut rows).map_err(|e| leaf_error("n-gram rows", e))?;
+        chain_timing::lap(Part::NgramMemory);
+        Ok(rows)
+    }
+
     /// The fill a deferred round calls for its rows (`step::decode_program_round_deferred`):
     /// the reads [`Self::rows_sent`] sent waited for and every row copied
     /// into the block the round reads -- after the graph's launch on a load
-    /// whose round graphs hold the n-gram gate, so the wait overlaps the
-    /// card's first layers, which wait for the rows on the card for as long
-    /// as the disk takes.
+    /// whose round graphs hold the n-gram gate (part of the table in RAM), so
+    /// the wait overlaps the card's first layers, which wait for the rows on
+    /// the card for as long as the disk takes.
     fn rows_when_asked(pending: PendingRows<'_>) -> impl FnMut(&mut [u8]) -> Result<(), String> + '_ {
         let mut pending = Some(pending);
         move |out: &mut [u8]| {
@@ -713,6 +732,10 @@ impl StepLeaf for FlashNextLeaf {
             .map_err(|e| leaf_error("seq pool create", e))?;
         let _ = self.layout_version.set(pool.snapshot_format_version());
         if o.capture_graphs {
+            // GitHub #820: the n-gram gate only where rows come from disk
+            // (Self::decode, Self::verify).
+            step::flash_next_ngram_rows_in_ram(&model, self.table.is_whole())
+                .map_err(|e| leaf_error("graph capture", e))?;
             let capture = step::capture_decode_graphs(&model, &pool).map_err(|e| leaf_error("graph capture", e))?;
             // hotpath-lint-allow: model-load-time only, once per process start (GitHub #80).
             tracing::info!(
@@ -1035,7 +1058,8 @@ impl StepLeaf for FlashNextLeaf {
         // every sequence is left as it was.
         let mut contexts: Vec<NgramContext> = sequences.iter().map(|s| s.context.clone()).collect();
         // GitHub #820: the rows' reads sent now, the rows gathered when the
-        // round asks for them (Self::rows_when_asked).
+        // round asks for them (Self::rows_when_asked), or before the call
+        // with the whole table in RAM (Self::rows_now).
         let rows = {
             let mut batch: Vec<(&mut NgramContext, &[u32])> =
                 contexts.iter_mut().zip(&pending).map(|(c, t)| (c, &t[..])).collect();
@@ -1062,9 +1086,14 @@ impl StepLeaf for FlashNextLeaf {
             .collect();
         let mut seqs: Vec<&mut Seq<'static>> = sequences.iter_mut().map(|s| &mut s.seq).collect();
         chain_timing::lap(Part::Scheduler);
-        let mut fill = Self::rows_when_asked(rows);
-        let drawn = step::decode_program_round_deferred(&model.model, &model.pool, &mut seqs, &draws, &mut fill)
-            .map_err(|e| leaf_error("decode", e))?;
+        let drawn = if self.table.is_whole() {
+            let rows = Self::rows_now(rows, seqs.len() * self.table.token_bytes())?;
+            step::decode_program_round(&model.model, &model.pool, &mut seqs, &draws, Some(&rows))
+        } else {
+            let mut fill = Self::rows_when_asked(rows);
+            step::decode_program_round_deferred(&model.model, &model.pool, &mut seqs, &draws, &mut fill)
+        }
+        .map_err(|e| leaf_error("decode", e))?;
         Self::ran_on_the_gpu(model);
         for (sequence, context) in sequences.iter_mut().zip(contexts) {
             sequence.context = context;

@@ -70,14 +70,15 @@ file per artifact remains. This cache is separate from prompt/KV reuse.
 
 ## The rows of a decode round
 
-From 0.11.3 a Flash-Next or Qwen4-35B-A3B decode round starts on the card
-before its n-gram rows are in: the server sends the reads of the rows not held
-in RAM before the round, and gathers the rows while the card runs the
-embedding and the first layer; the second layer, where the rows are first
-used, waits for them on the card. The rows are the same bytes as before, so
-the output does not change. The gain is where rows are read from NVMe, a
-budget that holds part of the table; with the whole table in RAM a round
-gathers its rows in microseconds and the card hardly waited for them before.
+From 0.11.3, with part of the table in RAM, a Flash-Next or Qwen4-35B-A3B
+decode round starts on the card before its n-gram rows are in: the server
+sends the reads of the rows not held in RAM before the round, and gathers the
+rows while the card runs the embedding and the first layer; the second layer,
+where the rows are first used, waits for them on the card. The rows are the
+same bytes as before, so the output does not change. With the whole table in
+RAM (`auto` on a host with the room for it) a round gathers its
+rows in microseconds, before it starts, as before 0.11.3: the wait on the card
+would only cost there, so the load leaves it out.
 
 A disk that stops answering for a while (something else saturating it, a
 drive that stalls) makes the round wait for its rows on the card as long as

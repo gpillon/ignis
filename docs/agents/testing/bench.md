@@ -700,8 +700,9 @@ records a baseline.
   prompt's GPU work is one line, not split. The GPU's clock opens on a round's
   first copy to the card, before its launch, so the host's staging counts as GPU
   work: the line of the GPU standing idle is a floor, not the whole of it. From
-  #820 a decode round gathers its n-gram rows after its graph's launch: the
-  n-gram lines of writing a token are host time while the GPU runs the round's
+  #820 a decode round with part of the table in RAM gathers its n-gram rows
+  after its graph's launch (with the whole table it gathers them before, as
+  before #820): the n-gram lines of writing a token are host time while the GPU runs the round's
   first layers, and the GPU's wait for the rows at the n-gram gate is GPU work,
   so with the rows on disk the idle line falls whether or not the token got
   faster; read the speed. A

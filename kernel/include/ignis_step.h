@@ -1094,6 +1094,25 @@ int32_t ignis_program_decode_deferred(struct ignis_model *model, struct ignis_se
                                       const struct ignis_decode_options *options,
                                       const struct ignis_ngram_rows_source *rows);
 
+/* GitHub #820: whether every n-gram row a Flash-Next load's rounds read comes
+ * from RAM -- the host's table holds the whole of it -- which the next
+ * `ignis_decode_graph_capture` reads: such a load captures its round graphs
+ * without the n-gram gate, its rounds staging their rows before the launch
+ * as before the gate, since a gather from RAM is done before the round could
+ * start; any other load, and one that never said, captures them with the
+ * gate, which pays where rows are read from disk. The mapped hand-backs ride
+ * the graphs either way. The 27B, which has no n-gram rows, is refused. */
+int32_t ignis_flash_next_ngram_rows_in_ram(struct ignis_model *model, int32_t in_ram);
+
+/* GitHub #820: what a Flash-Next load's round graphs hold, as its latest
+ * `ignis_decode_graph_capture` made them: `out_flags` gets the
+ * IGNIS_ROUND_GRAPHS_* bits. The 27B is refused. */
+#define IGNIS_ROUND_GRAPHS_GATE 1u             /* the plain rounds' graphs hold the n-gram gate */
+#define IGNIS_ROUND_GRAPHS_HAND_BACK 2u        /* and hand their draws back through mapped memory */
+#define IGNIS_ROUND_GRAPHS_VERIFY_GATE 4u      /* a verify round's passes hold the gate */
+#define IGNIS_ROUND_GRAPHS_VERIFY_HAND_BACK 8u /* and its pass and commit hand back */
+int32_t ignis_flash_next_round_graphs(const struct ignis_model *model, uint32_t *out_flags);
+
 /* GitHub #586 (spec #287): a **repair** of `seq`'s pending token, which the
  * next round consumes and the scheduler has not let it consume yet. The
  * position is drawn again from the scores the call that drew it kept,

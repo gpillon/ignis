@@ -677,6 +677,13 @@ impl NgramTable {
         self.hot.bytes()
     }
 
+    /// Whether the cache holds the whole table, so no gather reads the file:
+    /// the state a load's round graphs are captured by (GitHub #820, the
+    /// n-gram gate only where rows come from disk).
+    pub fn is_whole(&self) -> bool {
+        self.hot.is_whole()
+    }
+
     /// Whether the reads bypass the page cache (false only where the file
     /// system refuses unbuffered reads, and on macOS, which has no
     /// `O_DIRECT`: GitHub #496).
@@ -1204,6 +1211,8 @@ mod tests {
         let whole = 5_000 * ROW_BYTES;
         let table = NgramTable::open(&table_file.path, table_file.layout, hasher(5_000), &[3, 17], options(whole)).unwrap();
         assert_eq!((table.hot_rows(), table.hot_bytes()), (5_000, whole));
+        // GitHub #820: and says so, for the rounds' n-gram gate.
+        assert!(table.is_whole());
         let rows = [4_999u64, 0, 3, 17, 17, 2_500, 1, 4_998, 45, 46];
         let mut out = vec![0u8; rows.len() * ROW_BYTES as usize];
         table.begin_rows(&rows).unwrap().finish(&mut out).unwrap();
@@ -1215,6 +1224,7 @@ mod tests {
         // ranking says which other rows the rest of the budget should hold.
         let short = NgramTable::open(&table_file.path, table_file.layout, hasher(5_000), &[3, 17], options(whole - 1)).unwrap();
         assert_eq!((short.hot_rows(), short.hot_bytes()), (2, 2 * 94));
+        assert!(!short.is_whole());
     }
 
     #[test]

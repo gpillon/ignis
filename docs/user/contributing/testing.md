@@ -196,9 +196,9 @@ the other. They are no configuration fields: `GET /v1/config` and
   disk, the expert cache changing shape, the call that runs a round or a
   prompt's chunks, the tokens on their way: the parts between the scheduler and
   the call are Flash-Next's and Qwen4-35B-A3B's), and on those two models the
-  GPU's clock counts how long the GPU worked on each chunk and round. There a
-  decode round's n-gram rows are gathered inside the call, after its graph's
-  launch (GitHub #820): their parts overlap the GPU's first layers, the GPU's
+  GPU's clock counts how long the GPU worked on each chunk and round. There,
+  with part of the table in RAM, a decode round's n-gram rows are gathered
+  inside the call, after its graph's launch (GitHub #820): their parts overlap the GPU's first layers, the GPU's
   wait for them at the n-gram gate counts as its work, and a round that hands
   its tokens back through mapped memory has its clock's end stamp waited for
   only while the switch is on. At each
