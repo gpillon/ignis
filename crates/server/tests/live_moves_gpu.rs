@@ -19,10 +19,16 @@
 //! - **KV-disk leg.** No arena: each move is a windowed spill to a file and a
 //!   windowed read back.
 //!
+//! GitHub #816: Qwen4-35B-A3B drafting with DFlash2 runs both legs too, and A
+//! drafts across its moves as it does alone: its rounds, the drafts they
+//! verified and the drafts they accepted are its lone run's, since its
+//! drafter's window and the drafts its next round takes move with it.
+//!
 //! The admission moving a decoding victim *through the server's own load* is
 //! AC 23's first leg, `kv_disk_gpu.rs`. Machine-local artifacts
-//! (`IGNIS_ARTIFACT_27B`, `IGNIS_FLASH_NEXT_DIR`); explicit GPU profile (ADR
-//! 0006): a missing artifact or GPU is a skip outside it, a failure under it.
+//! (`IGNIS_ARTIFACT_27B`, `IGNIS_FLASH_NEXT_DIR`, `IGNIS_QWEN4_DIR`); explicit
+//! GPU profile (ADR 0006): a missing artifact or GPU is a skip outside it, a
+//! failure under it.
 //! The files go under this checkout's `.scratch/kv-disk-gpu/` (or
 //! `IGNIS_KV_DISK_TEST_DIR`), emptied after each leg.
 
@@ -32,12 +38,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use ignis_artifact::packer::ARTIFACT_FILE_NAME;
+use ignis_artifact::packer::{ARTIFACT_FILE_NAME, QWEN4_35B_A3B_ARTIFACT_FILE_NAME};
 use ignis_artifact::{FrontendSet, Reader};
 use ignis_core::ngram_cache::CacheLocation;
 use ignis_core::scheduler::DiskSource;
-use ignis_core::types::{DecodeParams, FinishReason, RequestClass, RequestId, RequestInput, SchedEvent};
-use ignis_core::{gpu_profile, ConcreteScheduler, Scheduler};
+use ignis_core::types::{DecodeParams, FinishReason, RequestClass, RequestId, RequestInput, SchedEvent, SpecCounters};
+use ignis_core::{gpu_profile, ConcreteScheduler, Scheduler, Speculation, SpeculativeBackend};
 use ignis_server::runtime::{cuda_scheduler_with_thinking_close, flash_next_scheduler_with_ngram_cache, EngineShape};
 
 const ARTIFACT_27B: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
@@ -46,6 +52,8 @@ const FLASH_NEXT_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 const MODEL_FLASH_NEXT: &str = "qwen3.8-flash-next";
 /// Flash-Next's EOS (generation_config.json).
 const EOS_FLASH_NEXT: u32 = 248_044;
+const QWEN4_DIR: &str = "F:/ai/models/Qwen4-35B-A3B-ignis";
+const MODEL_QWEN4: &str = "qwen4-35b-a3b";
 const PAGE_TOKENS: u32 = 64;
 const CONTEXT: u32 = 8192;
 /// A's prompt and tokens: over half the context, so no arrival of the same
@@ -65,6 +73,8 @@ const MAX_RUN: std::time::Duration = std::time::Duration::from_secs(600);
 enum Family {
     Qwen27b,
     FlashNext,
+    /// GitHub #816: Qwen4-35B-A3B drafting with DFlash2, 7 drafts a round.
+    Qwen4Dflash2,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +149,12 @@ fn shape(family: Family, tier: Tier) -> EngineShape {
     match family {
         Family::Qwen27b => base,
         Family::FlashNext => EngineShape { decode_lanes: 2, prefill_chunk: 2048, ..base },
+        Family::Qwen4Dflash2 => EngineShape {
+            decode_lanes: 2,
+            prefill_chunk: 2048,
+            speculation: Some(Speculation::new(SpeculativeBackend::Dflash2, 7).expect("a window of 7")),
+            ..base
+        },
     }
 }
 
@@ -172,6 +188,26 @@ fn load(family: Family, tier: Tier, blobs: &BlobDir) -> Option<(ConcreteSchedule
                 &location,
             )
             .map(|(s, r)| (s, r, MODEL_FLASH_NEXT.to_owned()))
+        }
+        Family::Qwen4Dflash2 => {
+            let dir = std::env::var_os("IGNIS_QWEN4_DIR").map_or_else(|| PathBuf::from(QWEN4_DIR), PathBuf::from);
+            let path = dir.join(QWEN4_35B_A3B_ARTIFACT_FILE_NAME);
+            if !path.exists() && gpu_profile::skip_or_fail(&format!("no Qwen4-35B-A3B artifact at {}", path.display())) {
+                return None;
+            }
+            let reader = Reader::open(&path).expect("open the Qwen4-35B-A3B artifact");
+            let eos = FrontendSet::from_reader(&reader).expect("frontend").eos_token_id().expect("an eos token");
+            drop(reader);
+            flash_next_scheduler_with_ngram_cache(
+                &path,
+                MODEL_QWEN4.into(),
+                eos,
+                shape(family, tier),
+                None,
+                Default::default(),
+                &location,
+            )
+            .map(|(s, r)| (s, r, MODEL_QWEN4.to_owned()))
         }
     };
     match loaded {
@@ -255,6 +291,15 @@ impl Run {
         self.has(|e| matches!(e, SchedEvent::Done { request: r, reason: FinishReason::Length, .. } if *r == request))
     }
 
+    /// The speculative counters `request` ended with: its verify rounds, the
+    /// drafts they verified and those they accepted (None without a drafter).
+    fn drafting(&self, request: RequestId) -> Option<SpecCounters> {
+        self.events.iter().find_map(|(_, e)| match e {
+            SchedEvent::Done { request: r, spec, .. } if *r == request => *spec,
+            _ => None,
+        })
+    }
+
     fn assert_no_work_lost(&self) {
         assert!(!self.has(|e| matches!(e, SchedEvent::SnapshotDropped { .. })), "a live snapshot was dropped");
         assert!(!self.has(|e| matches!(e, SchedEvent::Requeued { .. })), "a request lost its work");
@@ -299,6 +344,10 @@ fn a_live_move_resumes_bit_exact(family: Family, tier: Tier) {
     assert!(reference.finished_at_length(a0));
     let want = reference.tokens(a0).to_vec();
     assert_eq!(want.len(), A_TOKENS as usize);
+    let want_drafts = reference.drafting(a0);
+    if matches!(family, Family::Qwen4Dflash2) {
+        assert!(want_drafts.is_some_and(|d| d.accepted > 0), "A's drafter landed no draft alone: {want_drafts:?}");
+    }
 
     // A again, moved at a third and at two thirds of its tokens.
     let mut run = Run::default();
@@ -337,6 +386,9 @@ fn a_live_move_resumes_bit_exact(family: Family, tier: Tier) {
         want.as_slice(),
         "{family:?} {tier:?}: A's tokens across two moves differ from its lone run's (first at {first_difference:?})"
     );
+    // GitHub #816: and its drafts, round by round in sum: a move that lost the
+    // drafter's window, or the drafts its next round takes, drafts otherwise.
+    assert_eq!(run.drafting(a), want_drafts, "{family:?} {tier:?}: A drafts across two moves as it does alone");
     println!(
         "{family:?} {tier:?}: A's {} greedy tokens equal its lone run's across moves at tokens {at:?} \
          (out: the advance that reported A off the device returned {out_ms:?} ms after the arrival, its first \
@@ -368,4 +420,16 @@ fn flash_next_a_live_move_resumes_bit_exact_through_kv_ram() {
 #[ignore = "GPU profile only: the real Flash-Next artifact"]
 fn flash_next_a_live_move_resumes_bit_exact_through_kv_disk() {
     a_live_move_resumes_bit_exact(Family::FlashNext, Tier::KvDisk);
+}
+
+#[test]
+#[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its DFlash2 drafter"]
+fn qwen4_dflash2_a_live_move_resumes_bit_exact_and_drafts_as_alone_through_kv_ram() {
+    a_live_move_resumes_bit_exact(Family::Qwen4Dflash2, Tier::KvRam);
+}
+
+#[test]
+#[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its DFlash2 drafter"]
+fn qwen4_dflash2_a_live_move_resumes_bit_exact_and_drafts_as_alone_through_kv_disk() {
+    a_live_move_resumes_bit_exact(Family::Qwen4Dflash2, Tier::KvDisk);
 }
