@@ -41,6 +41,23 @@ int32_t ignis_fn_residual_tap_disarm(int64_t *rows_written);
 
 const char *ignis_fn_residual_tap_last_error(void);
 
+/* GitHub #813: the attention-input tap, the same kind of seam for a DFlash2
+ * drafter's inputs. Armed with `layer_count` target layers, every prefill
+ * chunk's attention input of each -- the layer's hyper-connection read's mixed
+ * rows, BF16 [rows][hidden], before attention -- at positions
+ * [first_position, first_position + max_rows) is copied to
+ * `out_rows + ((position - first_position) * layer_count + slot) * hidden`,
+ * slot being the layer's place in `layers`: a position's rows of every layer,
+ * concatenated in that order. A chunk of another width than `hidden` is
+ * refused by the record. Decode and verify rounds are never copied. 0 on
+ * success, -1 (see last_error) on a bad argument or when already armed. */
+int32_t ignis_fn_attention_input_tap_arm(uint16_t *out_rows, int64_t first_position, int64_t max_rows,
+                                         int32_t hidden, const int32_t *layers, int32_t layer_count);
+
+/* Disarm, and report how many positions were captured (rows_written may be
+ * null). Disarming an unarmed tap is not an error. */
+int32_t ignis_fn_attention_input_tap_disarm(int64_t *rows_written);
+
 #ifdef __cplusplus
 }
 
@@ -51,6 +68,12 @@ const char *ignis_fn_residual_tap_last_error(void);
  * synchronize completes it). 0 when disarmed, without touching the stream. */
 int32_t ignis_fn_residual_tap_record(int64_t position, int32_t rows, int32_t row_elems,
                                      const void *device_rows, cudaStream_t stream);
+
+/* The hook the prefill's forward calls after layer `layer`'s attention mix of
+ * a chunk of `rows` rows at `position`: copies the armed overlap on `stream`
+ * when the layer is armed. 0 when disarmed, without touching the stream. */
+int32_t ignis_fn_attention_input_tap_record(int32_t layer, int64_t position, int32_t rows, int32_t hidden,
+                                            const void *device_rows, cudaStream_t stream);
 #endif
 
 #endif /* IGNIS_FN_RESIDUAL_TAP_H */
