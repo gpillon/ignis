@@ -1229,6 +1229,10 @@ mod tests {
         assert_eq!(widths(7, 0), [7, 3, 1, 1, 0, 0, 0, 0]);
         // A budget of 6 rows: one lane k = 5 at most, two lanes 2, three 1.
         assert_eq!(widths(7, 6), [5, 2, 1, 0, 0, 0, 0, 0]);
+        // GitHub #817: Qwen4-35B-A3B's DFlash2 at 7 drafts one token a lane at
+        // three and four lanes, slower than none; at 5 rows it steps aside from
+        // three, drafting 4 alone and 1 at two lanes.
+        assert_eq!(widths(7, 5), [4, 1, 0, 0, 0, 0, 0, 0]);
         assert_eq!(widths(1, 2), [1, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(flash_next_window(0, 8, 1), 0, "no draft tokens, no window");
         // GitHub #329 item 5: a budget past the default's lets five to eight

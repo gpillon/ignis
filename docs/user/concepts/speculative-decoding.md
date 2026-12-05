@@ -478,9 +478,11 @@ as nothing downloads the artifact.
 
 The `rtx5090` profile turns it on, at 2 draft tokens: on that card it decodes
 1.65 times as fast as speculation off at one lane, 1.44 at two and 1.22 at four,
-and 4-5% slower with all eight lanes busy, where it drafts nothing. On any other
-card it is **off until you turn it on** with `--spec-backend mtp`, and
-`--spec-backend off` turns it off. A load without speculation never opens the
+and 4-5% slower with all eight lanes busy, where it drafts nothing. The
+`rtx-16gb` profile turns it on at 2 draft tokens and a row budget of 5, so that
+it drafts for one or two requests and steps aside from three
+([profiles](profiles.md#rtx-16gb)). On any other card it is **off until you turn
+it on** with `--spec-backend mtp`, and `--spec-backend off` turns it off. A load without speculation never opens the
 companion. A load with it refuses, by name, a companion that is
 missing, is another model's, or was made for another copy of the artifact.
 
@@ -516,7 +518,7 @@ another model's, before the model's checksum is read and anything loads
 | Drafts a lane at 1, 2, 3, 4 and 5 or more lanes, 8 rows | 2, 2, 1, 1, 0 (at 2) | 7, 3, 1, 1, 0 (at 7) |
 
 **Name its window.** A window a profile gives the head is the head's: under
-`rtx5090`, `--qwen435ba3b-spec-backend dflash2` alone refuses the start and asks
+`rtx5090` and `rtx-16gb`, `--qwen435ba3b-spec-backend dflash2` alone refuses the start and asks
 for `--qwen435ba3b-spec-draft-tokens N`; `--spec-backend dflash2
 --spec-draft-tokens N` for every model works too, N up to 7. A switch to
 Qwen4-35B-A3B drops a DFlash2 with no window of its own or with the 27B's past
@@ -543,18 +545,30 @@ reads its prompt again
 join, and from five at once a round is a plain one. That round still feeds
 DFlash2's window, so it drafts again as soon as fewer requests are running.
 
-**How to choose.** DFlash2 proposes up to 7 tokens a round, where the head
-drafts 2 under `rtx5090` (past its second draft it lands few), so DFlash2 gains
-where its longer drafts are accepted: one or two requests at a
-time, on text the model writes predictably, such as code and JSON. With three
-or more requests each lane drafts one token or none and the head's cheaper
-round is the safer choice. Of the room for conversations DFlash2 takes less:
+**How to choose.** On the RTX 5090 the head writes recorded agent requests
+faster than DFlash2, so it stays the default: an agent's answers are mostly tool
+calls and their arguments, where DFlash2's long drafts are seldom taken (about
+2.5 tokens a round at 7 drafts, against 5 to 6 on code) while each of its
+rounds costs more than the head's. DFlash2 is the better choice for one or two
+requests at a time on text the model writes predictably, such as code and JSON,
+which it writes about one and a half times as fast as the head. On conversation
+the two are about even, and on prose DFlash2 is slower than no drafting. With
+three or more requests at once DFlash2 at 7 drafts verifies one token a lane,
+which is slower than no drafting: name a row budget of 5 with it
+(`--qwen435ba3b-spec-draft-rows 5`), which drafts 4 at one request and 1 at two
+and steps aside from three, where it is about as fast as none. The head at its 2
+drafts is faster than no drafting at one to three requests, about even at four,
+and steps aside from five. On a 16 GB card, where a drafter's memory comes out
+of the expert cache, DFlash2 is slower than no drafting on agent requests, and
+the head, `rtx-16gb`'s, writes them about a fifth faster than none
+([finding](../../findings/2026-12-05-qwen4-35b-a3bs-two-drafters-on-the-recorded-agent-requests.md)).
+Of the room for conversations DFlash2 takes less:
 about 0.43 GB at the `rtx5090` profile's eight lanes (its
 weights, a 10 MiB window a lane, its round and its scratch), 3.7% of the KV
 pool's tokens on a 28 GiB budget, where the head costs about 12% of them, its
-attention section being in every page. Its speed on the RTX 5090 is being measured
-against the head on recorded agent sessions; that measurement decides the
-default, and until then the head stays it. Both are verified by the same
+attention section being in every page. A request that samples verifies either
+drafter's fixed draft; DFlash2's sampled draft, the 27B's, was priced on this
+model at under 5% more tokens a round and is not built. Both are verified by the same
 rounds, so neither changes the text: greedy output is the spec-off text up to
 near-ties, and sampling keeps its distribution. The start's
 `ignis.runtime.flash_next_plan` line names the drafter and what it takes, and

@@ -266,7 +266,8 @@ file needs a newer ignis. If a model starts and answers wrongly,
 ### `--qwen435ba3b-spec-backend dflash2` on Qwen4-35B-A3B: name its window
 
 From 0.11.3. Qwen4-35B-A3B's DFlash2 drafter takes no window but one named for it,
-and the window a profile gives the model's MTP head (2 under `rtx5090`) is the
+and the window a profile gives the model's MTP head (2 under `rtx5090` and
+`rtx-16gb`) is the
 head's. Add `--qwen435ba3b-spec-draft-tokens N`, N from 1 to 7 (7 drafts the
 most a round), or `--spec-draft-tokens N` for every model. A switch from the
 27B drops a DFlash2 named with no window or with the 27B's past 7, and a live

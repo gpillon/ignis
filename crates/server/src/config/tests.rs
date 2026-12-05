@@ -5635,7 +5635,8 @@ fn qwen4_35b_a3b_has_settings_of_its_own() {
 /// GitHub #806: Qwen4-35B-A3B drafts with its own MTP head when one is named,
 /// for it or for every model, at the window and the row budget given for it.
 /// The `rtx5090` profile turns it on at 2 drafts and 8 lanes, as measured
-/// (GitHub #807); no other built-in profile does.
+/// (GitHub #807), and `rtx-16gb` at 2 drafts and a row budget of 5, which steps
+/// it aside from three lanes (GitHub #817); no other built-in profile does.
 #[test]
 fn qwen4_35b_a3b_drafts_with_its_own_head_when_named_or_under_the_rtx5090_profile() {
     let qwen4 = ModelFamily::Qwen4_35bA3b;
@@ -5646,8 +5647,9 @@ fn qwen4_35b_a3b_drafts_with_its_own_head_when_named_or_under_the_rtx5090_profil
             all.extend_from_slice(flags);
             config(&all).for_family(qwen4).unwrap_or_else(|e| panic!("{all:?}: {e}"))
         };
-        let measured = name == "rtx5090";
+        let measured = name == "rtx5090" || name == "rtx-16gb";
         assert_eq!(started(&[]).speculation, if measured { head(2) } else { None }, "{name}");
+        assert_eq!(started(&[]).draft_rows, (name == "rtx-16gb").then_some(5), "{name}");
         assert_eq!(started(&["--spec-backend", "mtp"]).speculation, head(FLASH_NEXT_DEFAULT_DRAFT_TOKENS), "{name}");
         let own = started(&["--qwen435ba3b-spec-backend", "mtp", "--qwen435ba3b-spec-draft-tokens", "3", "--qwen435ba3b-spec-draft-rows", "6"]);
         assert_eq!((own.speculation, own.draft_rows), (head(3), Some(6)), "{name}");
@@ -5681,7 +5683,9 @@ fn qwen4_35b_a3b_drafts_with_dflash2_when_named_and_flash_next_refuses_it() {
         ] {
             let mut all = vec!["--profile", name.as_str()];
             all.extend_from_slice(&flags);
-            assert_eq!(on(&all, qwen4).unwrap_or_else(|e| panic!("{all:?}: {e}")), (dflash2(5), None), "{all:?}");
+            // A profile's row budget is the model's, whichever drafter runs.
+            let rows = (name == "rtx-16gb").then_some(5);
+            assert_eq!(on(&all, qwen4).unwrap_or_else(|e| panic!("{all:?}: {e}")), (dflash2(5), rows), "{all:?}");
         }
         let rows = ["--profile", name.as_str(), "--qwen435ba3b-spec-backend", "dflash2", "--qwen435ba3b-spec-draft-tokens", "7", "--qwen435ba3b-spec-draft-rows", "16"];
         assert_eq!(on(&rows, qwen4).unwrap(), (dflash2(7), Some(16)), "{name}");

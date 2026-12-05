@@ -243,7 +243,9 @@ pub const NONE_PROFILE: &str = "none";
 /// Qwen4-35B-A3B's values are measured on this card (`make bench-qwen4`, GitHub
 /// #807): 8 lanes, its whole trained context, 2,048 tokens a chunk. Its MTP head
 /// drafts 2 tokens, 1.65x speculation off at one lane, 1.44x at two and 1.22x at
-/// four; at eight lanes, which draft nothing, it costs 4-5%.
+/// four; at eight lanes, which draft nothing, it costs 4-5%. It writes the
+/// recorded agent requests faster than the model's DFlash2 drafter (GitHub #817),
+/// so it stays the drafter, at the default row budget of 8.
 ///
 /// `rtxpro6000` is the RTX PRO 6000 Blackwell series (Workstation, Max-Q,
 /// Server Edition: 96 GB each, sm_120, the 5090's architecture). Derived
@@ -311,6 +313,13 @@ pub const NONE_PROFILE: &str = "none";
 /// 2,048 (4,096 leaves less than the spare reservation past the context), its
 /// pool 352,768 tokens against 386,048. Flash-Next's `prefill_chunk` 2,048 is
 /// a placeholder no card of the class has measured (GitHub #526).
+/// Qwen4-35B-A3B drafts with its MTP head at 2 tokens and a row budget of 5,
+/// chosen on the RTX 5090 under a 16 GB budget (GitHub #817): one request
+/// drafts 2 a round and writes the recorded agent requests about a fifth
+/// faster than no drafting, two draft 1 each and stay faster than none, and
+/// from three the head steps aside, where its memory, taken from the expert
+/// cache, still leaves it slower than no drafting. DFlash2 was the slower
+/// drafter there, alone and at once.
 ///
 /// `rtx-12gb` is the 12 GB class (spec #630, ADR 0098): the RTX 5070, the
 /// 12 GB RTX 4070 family, the RTX 3060 12 GB and the RTX 3080 Ti, the cards
@@ -433,7 +442,8 @@ const BUILT_IN: &str = r#"{
         "vision": { "max_tokens": 4096, "residency": "host", "qwen38": { "enabled": true } },
         "ngram": { "qwen435ba3b": { "hot_bytes": "auto" } },
         "spec": {
-            "qwen38": { "backend": "dflash2", "draft_tokens": 7, "decode_lanes": 2, "draft_head": "auto" }
+            "qwen38": { "backend": "dflash2", "draft_tokens": 7, "decode_lanes": 2, "draft_head": "auto" },
+            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 2, "draft_rows": 5 }
         }
     },
     "rtx-12gb": {

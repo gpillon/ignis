@@ -221,7 +221,10 @@ Why each:
   ([speculative decoding](speculative-decoding.md)).
 - **MTP for Qwen4-35B-A3B** (from 0.11.3). Every expert is on the card, so nothing
   crosses PCIe, and its head gains 22 to 65 percent of decode at one to four lanes
-  ([speculative decoding](speculative-decoding.md#mtp-for-qwen4-35b-a3b)).
+  ([speculative decoding](speculative-decoding.md#mtp-for-qwen4-35b-a3b)). It
+  writes recorded agent requests faster than the model's DFlash2 drafter, which
+  is the faster one for code and JSON alone
+  ([how to choose](speculative-decoding.md#qwen4-35b-a3bs-two-drafters)).
 - **Pinned hot experts.** Keeping the calibration-hottest 2 GiB of experts in the
   cache gives back 2.149 GB of host RAM for 0.1 to 0.2 percent of one-lane and
   0.2 to 1.1 percent of three-lane decode, with greedy text unchanged. At 4 GiB
@@ -281,12 +284,12 @@ from the catalog's 16 GB entry, `qwen3.8-27b-16g`; the profile names no
 model, and a start with no artifact resolves the default id `qwen3.8-27b` to
 that entry ([Get a model](../guides/models.md)).
 
-| Field | 27B |
-|---|---|
-| Context | 262,144, the positions it was trained on |
-| Vision | on, 4,096 tokens an image, tower and pool in host RAM |
-| Speculation | DFlash2, 7 draft tokens, the drafter's head `auto` (the full head) |
-| Decode lanes | 2 |
+| Field | 27B | Qwen4-35B-A3B (from 0.11.3) |
+|---|---|---|
+| Context | 262,144, the positions it was trained on | the default, 40,960 |
+| Vision | on, 4,096 tokens an image, tower and pool in host RAM | off |
+| Speculation | DFlash2, 7 draft tokens, the drafter's head `auto` (the full head) | its MTP head, 2 draft tokens, a row budget of 5 |
+| Decode lanes | 2 | 3, the model's own |
 | Prefill chunk | 1,024 (the default), with no lane decoding too ([the solo width](../configuration/context-and-speculation.md#the-solo-width) pinned) |
 | VRAM headroom | 1,200 MiB |
 
@@ -301,6 +304,15 @@ Why each:
   `--vision-max-tokens` sets your own envelope. The pinned host RAM it needs is
   [host RAM for the 27B](../configuration/host-ram.md#host-ram-for-the-27b).
 - **Two lanes.** Eight would leave no room for the context.
+- **Qwen4-35B-A3B's MTP head, at a row budget of 5.** Chosen on the RTX 5090
+  held to a 16 GB budget, on recorded agent requests: one request alone drafts
+  2 tokens a round and writes them faster than no drafting, by about a fifth;
+  two at once draft 1 each and stay faster than none; from three the head steps
+  aside. Its memory comes out of the expert cache here, so at three requests at
+  once the load is still slower than one with no drafting, which
+  `--qwen435ba3b-spec-backend off` gives. DFlash2 was slower there, alone and
+  at once
+  ([finding](../../findings/2026-12-05-qwen4-35b-a3bs-two-drafters-on-the-recorded-agent-requests.md)).
 - **DFlash2 at 7 drafts.** Up to 15 is yours to name
   (`--spec-draft-tokens`): the load then holds the
   [extended round shape](speculative-decoding.md#past-seven-drafts-two-round-shapes)
