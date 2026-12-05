@@ -74,10 +74,12 @@ deleted:
 | 2.91 GB | empty | 3; 2, 2 (0), 0 | 5; 0, 4 (0), 0 | 5; 0, 4 (0), 0 |
 | 1 GiB | empty | 3; 2, 2 (0), 0 | 5; 0, 4 (0), 0 | 5; 0, 4 (0), 0 |
 | 512 MiB | empty | 1; 2, 2 (0), 1 | 1; 1, 2 (0), 1 | 0; 0, 9 (5), 7 |
+| 4 GiB, a volume no larger | 48 earlier requests | 0; 8, 8 (0), 0 | 0; 2, 0 (0), 0 | 0; 2, 0 (0), 0 |
 
 With room standing the 48 earlier requests leave 102,617,088 bytes free, less than the bench's smallest file
 (21,527 tokens, 152 MB): the ledger is full. Without it they leave 1.56 GB free. The volume has the tier's 10 GiB
-margin beyond the budget, as a real start's budget leaves. Every write here runs at 1.2 GB/s; on the 2.91 GB
+room past its margin beyond the budget, as a start whose budget was not cut to the volume's free space has, but in
+the last row, where it has none, as when the budget was cut. Every write here runs at 1.2 GB/s; on the 2.91 GB
 ledger, room standing with writes a window an advance resumes the same five
 (`the_room_standing_alone_resumes_every_one_in_this_replay`), and no room standing with writes a window an advance,
 0.11.2's writer, resumes the same as at 1.2 GB/s on the 2.91 GB and 512 MiB ledgers, 3 and 1 of 5.
@@ -107,7 +109,10 @@ Observed:
 - The writer's pace changes nothing here: room standing with writes a window an advance resumes the same five.
 - On a 4 GiB ledger full of earlier files, a write ahead that deletes no file keeps no room standing, and 2 of 5
   resume, fewer than with no room standing on an empty ledger. One that deletes the files below its blob resumes
-  all five; it writes 22 blobs and deletes 23 files over the run, none in the second pass, which writes nothing.
+  all five; over the run it writes 22 blobs, none in the second pass, and deletes 23 files.
+- On a volume with no room past its margin beyond the full ledger, none of the five resume, whatever the rule: the
+  volume is asked for the new file before the files the write displaces are deleted, so it refuses every write,
+  the push's own as well, and what KV-RAM gives up is dropped.
 - On a 512 MiB ledger, which holds one long checkpoint, the write ahead that deletes resumes none of the five and
   writes nine blobs, five in the second pass; with none deleted, or no room standing, one resumes.
 
@@ -133,6 +138,9 @@ Inferred:
   block and checkpoint in one); a push from the page path, which picks the least recently used checkpoint whatever
   its class; a retained prefix the device pushes, for which no room is planned; and a first checkpoint the disk
   will not take, a ledger whose files rank at or above it among the reasons.
+- A budget cut at start to the volume's free space less the margin takes no new file once it is full, until the
+  order of the volume's question and the deletions changes: a write could ask the volume for its file less the
+  files it displaces.
 
 ## Limits and unknowns
 

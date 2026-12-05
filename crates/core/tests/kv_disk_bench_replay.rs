@@ -323,10 +323,12 @@ const LEDGER: u64 = 4 << 30;
 const EARLIER: usize = 48;
 
 /// The replay after [`EARLIER`] agent requests, on a ledger of [`LEDGER`] and
-/// a volume with the tier's 10 GiB margin beyond it, as a real start's budget
-/// leaves, KV-RAM writing at 1.2 GB/s; and asserts that the ledger is full
-/// when the bench starts: what is left free holds none of the bench's files,
-/// the smallest of which holds 21,527 tokens.
+/// a volume with 10 GiB free past its margin beyond the ledger, as a start
+/// whose budget was not cut to the volume's free space has, KV-RAM writing
+/// at 1.2 GB/s; and asserts that the ledger is full when the bench starts:
+/// what is left free holds none of the bench's files, the smallest of which
+/// holds 21,527 tokens. On a volume with no room beyond the ledger, the
+/// finding's last row, a full ledger takes no write at all.
 fn replay_on_a_full_ledger(room: RoomStanding) -> (Vec<(u32, Option<ReuseSource>)>, Tally) {
     let compute = Arc::new(bench_compute_on(LEDGER + (10 << 30)).with_disk_speed(1_200_000_000));
     let (resumed, tally, free) = replay_after(compute, LEDGER, room, EARLIER);

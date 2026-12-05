@@ -54,7 +54,11 @@ and, from 0.11.3, on Qwen4-35B-A3B, 16,384 on the 27B) over re-prefilling.
   - the device moves down a retained system block, for which no room is kept;
   - the disk would have to delete a file that ranks above the state to write
     for it, such as the main conversation's recent checkpoint for a
-    subagent's.
+    subagent's;
+  - the volume has no room past its margin for a new file until older files
+    go, as when the budget was cut at start to its free space (the WARN
+    above) and the files fill it: the disk then takes no new file, and what
+    KV-RAM gives up is dropped.
 
   A budget far below the default keeps less: one that holds a single long
   checkpoint replaces it with each newer one, and in the bench's replay a
