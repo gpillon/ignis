@@ -304,10 +304,13 @@ struct FakeTransfer {
     windows_left: u64,
     /// Advances before the next window moves.
     wait: u32,
-    /// On a disk with a speed, a write from KV-RAM: when it lands, on the
-    /// virtual clock, and whether the waker was told (GitHub #828).
+    /// On a disk with a speed, a write from KV-RAM: when its windows land, on
+    /// the virtual clock, whether the waker was told, and whether its header
+    /// page was queued, which an advance does and the next one commits
+    /// (GitHub #828).
     lands_at: Option<Duration>,
     woken: bool,
+    header_queued: bool,
 }
 
 #[derive(Debug)]
@@ -702,10 +705,12 @@ impl MockCompute {
 
     /// A mock with virtual time and a fake disk whose writes from KV-RAM run
     /// at `bytes_per_second` on the clock, every window queued at once
-    /// (GitHub #828): each lands that long after it started, whatever the
-    /// advances, and calls the scheduler's waker when time has passed it
-    /// ([`Self::pass_time`]). Writes from the device and restores still move
-    /// a window per `advances_per_window` advances.
+    /// (GitHub #828), as the real tier's do: their windows land that long
+    /// after the write started, whatever the advances, and call the
+    /// scheduler's waker once time has passed them ([`Self::pass_time`]); the
+    /// next advance queues the header page, which lands at once and calls it
+    /// again; the advance after commits the file. Writes from the device and
+    /// restores still move a window per `advances_per_window` advances.
     ///
     /// Panics on a mock without virtual time or a fake disk.
     pub fn with_disk_speed(self, bytes_per_second: u64) -> Self {
@@ -1687,6 +1692,7 @@ impl Compute for MockCompute {
             wait: disk.shape.advances_per_window.saturating_sub(1),
             lands_at,
             woken: false,
+            header_queued: false,
         });
         disk.spills.push((blob, from));
         Ok(bytes)
@@ -1711,6 +1717,7 @@ impl Compute for MockCompute {
             wait: disk.shape.advances_per_window.saturating_sub(1),
             lands_at: None,
             woken: false,
+            header_queued: false,
         });
         disk.restores.push(blob);
         Ok(())
@@ -1719,19 +1726,27 @@ impl Compute for MockCompute {
     fn disk_advance(&self) -> Vec<DiskEvent> {
         let now = self.elapsed();
         let mut g = self.inner.lock().unwrap();
+        let waker = g.waker.clone();
         let Some(disk) = g.disk.as_mut() else {
             return Vec::new();
         };
+        let mut headers = 0;
         let mut moved = Vec::new();
         let mut ended = Vec::new();
         let mut kv_ram_freed = Vec::new();
         let per_window = disk.shape.advances_per_window.saturating_sub(1);
         let mut keep = Vec::with_capacity(disk.transfers.len());
         for mut t in std::mem::take(&mut disk.transfers) {
-            // A write at the disk's speed lands when the clock has passed it,
-            // or fails at the first advance on a failing volume.
+            // A write at the disk's speed fails at the first advance on a
+            // failing volume. Otherwise, once the clock has passed its
+            // windows, an advance queues its header page, which lands at once
+            // and wakes the engine, and the next advance commits it.
             if let Some(at) = t.lands_at {
-                if at > now && !disk.failing_writes {
+                if !disk.failing_writes && (at > now || !t.header_queued) {
+                    if at <= now {
+                        t.header_queued = true;
+                        headers += 1;
+                    }
                     keep.push(t);
                     continue;
                 }
@@ -1799,6 +1814,12 @@ impl Compute for MockCompute {
                     DiskBlob::Checkpoint(publisher) => MockBlob::Checkpoint(publisher),
                     DiskBlob::Prefix(publisher, tokens) => MockBlob::Prefix(publisher, tokens),
                 });
+            }
+        }
+        drop(g);
+        if let Some(waker) = waker {
+            for _ in 0..headers {
+                waker();
             }
         }
         ended

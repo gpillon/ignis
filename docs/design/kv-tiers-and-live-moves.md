@@ -230,13 +230,17 @@ on every advance it waits, and a return that cannot fit gives nothing up.
   it names when the disk takes it without deleting a file. The push then
   finds the room and spills at once. Nothing is given up ahead of the push: a
   write refused, busy, given way or failed leaves its blob in KV-RAM, and
-  what the push gives up it gives up under the rules above. Not covered: a
-  second push before the write lands (the publishes and captures of a batch
-  landing in one advance, or a short prompt's publish and capture in one
-  chunk), and a push from the first-victim pass (page pressure, least
-  recently used alone), which may pick another checkpoint; both meet those
-  rules. While the device's slots are full, KV-RAM so holds up to one blob
-  less, and the disk that blob more.
+  what the push gives up it gives up under the rules above. Not covered, and
+  so under those rules: a second push before the write lands (the publishes
+  and captures of a batch landing in one advance, or a short prompt's publish
+  and capture in one chunk); a push from the first-victim pass (page
+  pressure, least recently used alone), which may pick another checkpoint; a
+  retained prefix the slot path pushes, which nothing plans for; a first
+  entry the disk will not take, a retained prefix among them, which holds the
+  room back until it goes; and a disk that would have to delete a file for
+  the write, which keeps no room standing at all once the ledger is full of
+  files ranking below it. While the device's slots are full, KV-RAM so holds
+  up to one blob less, and the disk that blob more.
 - **The ledger** (`crates/core/src/disk.rs`) is a byte ledger walked in the
   eviction priority's order. On a load with the tier, a checkpoint leaving
   KV-RAM moves to the disk and a retained prefix leaving it is discarded;

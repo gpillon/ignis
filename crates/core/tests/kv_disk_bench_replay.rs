@@ -92,22 +92,23 @@ impl Bench {
     }
 
     /// Send `inputs` together as `class`, run them to their end, and let the
-    /// gap to the next request pass, advancing once more when the waker was
-    /// called meanwhile, as the engine does. What reused what, for the
-    /// requests sent.
+    /// gap to the next request pass, advancing once on every call of the
+    /// waker an advance did not serve, as the engine does. What reused what,
+    /// for the requests sent.
     fn send(&mut self, inputs: Vec<RequestInput>, class: RequestClass) -> Vec<(ReuseSource, RetainedKind, u32)> {
         let ids: Vec<_> = inputs.into_iter().map(|i| self.sched.submit(i, class).unwrap()).collect();
         let mut events = Vec::new();
         let mut steps = 0;
         while !self.sched.is_idle() {
+            // This advance serves every wake so far.
+            self.woken.store(0, Ordering::SeqCst);
             events.extend(self.sched.advance());
             steps += 1;
             assert!(steps < 1_000_000, "the scheduler never went idle");
         }
+        self.idle_wakes(&mut events);
         self.compute.pass_time(GAP);
-        if self.woken.swap(0, Ordering::SeqCst) > 0 {
-            events.extend(self.sched.advance());
-        }
+        self.idle_wakes(&mut events);
         events
             .iter()
             .filter_map(|e| match *e {
@@ -117,6 +118,13 @@ impl Bench {
                 _ => None,
             })
             .collect()
+    }
+
+    /// With no request running, an advance on each wake not yet served.
+    fn idle_wakes(&mut self, events: &mut Vec<SchedEvent>) {
+        while self.woken.swap(0, Ordering::SeqCst) > 0 {
+            events.extend(self.sched.advance());
+        }
     }
 
     fn one(&mut self, n: u32, max: u32) {
@@ -186,31 +194,44 @@ fn qwen4() -> MockSections {
 
 const DISK_BYTES: u64 = 2_910_822_400;
 
+/// The bench's backend: KV-RAM one 2 GiB arena its blobs are placed in first
+/// fit, and a disk of the budget's room writing a 32 MiB window an advance.
 fn bench_compute() -> MockCompute {
     MockCompute::with_sections(qwen4())
+        .with_arena(2 << 30)
         .with_virtual_time(Duration::from_millis(250), Duration::from_millis(3))
         .with_disk(FakeDisk { room_bytes: DISK_BYTES, window_bytes: 32 << 20, advances_per_window: 1 })
 }
 
+/// What the replay resumes from with KV-RAM keeping room standing for the
+/// device's next push.
+fn every_one() -> Vec<(u32, Option<ReuseSource>)> {
+    vec![
+        (21_530, Some(ReuseSource::Disk)),
+        (101_239, Some(ReuseSource::Disk)),
+        (30_064, Some(ReuseSource::Disk)),
+        (24_798, Some(ReuseSource::Disk)),
+        (46_920, Some(ReuseSource::Device)),
+    ]
+}
+
 /// Before #828's fix (3f3ae4c2, this test's first commit, with KV-RAM
-/// writing to the disk a 32 MiB window an advance) the replay resumed 3 of
-/// the 5: 21,530 and 101,239 from the disk, 46,920 from KV-RAM. 30,064 and
-/// 24,798 missed, as on the card's runs with drafting off: each was pushed off
-/// the device into a KV-RAM whose room went through a write to the disk, and
-/// was the bet given up while the file committed.
+/// writing to the disk a 32 MiB window an advance and no arena modelled) the
+/// replay resumed 3 of the 5: 21,530 and 101,239 from the disk, 46,920 from
+/// KV-RAM. 30,064 and 24,798 missed, as on the card's runs with drafting off:
+/// each was pushed off the device into a KV-RAM whose room went through a
+/// write to the disk, and was the bet given up while the file committed.
 #[test]
 fn the_bench_replayed_resumes_every_long_prompt_it_sends_again() {
     // KV-RAM writes to the disk at 1.2 GB/s (ADR 0045's figure), its windows
     // queued at once, and keeps room standing for the device's next push.
     let resumed = replay(Arc::new(bench_compute().with_disk_speed(1_200_000_000)), DISK_BYTES);
-    assert_eq!(
-        resumed,
-        vec![
-            (21_530, Some(ReuseSource::Disk)),
-            (101_239, Some(ReuseSource::Disk)),
-            (30_064, Some(ReuseSource::Disk)),
-            (24_798, Some(ReuseSource::KvRam)),
-            (46_920, Some(ReuseSource::Device)),
-        ]
-    );
+    assert_eq!(resumed, every_one());
+}
+
+#[test]
+fn the_room_standing_alone_resumes_every_one_in_this_replay() {
+    // As above with KV-RAM writing a window an advance: the pushes here are
+    // seconds apart, longer than a write at either pace.
+    assert_eq!(replay(Arc::new(bench_compute()), DISK_BYTES), every_one());
 }

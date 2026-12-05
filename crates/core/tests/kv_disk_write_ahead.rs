@@ -216,8 +216,9 @@ fn a_write_that_outlives_its_request_lands_on_the_wake_with_no_request_running()
     // As in the first case, on a disk writing from KV-RAM at a byte a
     // second, so turn 0's blob, written ahead once turn 2 has captured, is
     // still being written when turn 2 ends. No request runs and nothing
-    // advances; the write lands a second after it started, and the backend
-    // calls the waker once. One advance on it commits the file.
+    // advances; the write's windows land a second after it started, and the
+    // backend calls the waker. The advance on it queues the header page,
+    // which wakes it again, and the advance on that commits the file.
     let compute = Arc::new(
         MockCompute::new()
             .with_virtual_time(Duration::from_millis(250), Duration::from_millis(3))
@@ -239,8 +240,11 @@ fn a_write_that_outlives_its_request_lands_on_the_wake_with_no_request_running()
     assert_eq!(woken.load(Ordering::SeqCst), 0, "no wake before it lands");
     compute.pass_time(Duration::from_secs(1));
     assert_eq!(woken.load(Ordering::SeqCst), 1, "one wake once it has");
+    sched.advance();
+    assert!(compute.disk_files().is_empty(), "the header is queued");
+    assert_eq!(woken.load(Ordering::SeqCst), 2, "and wakes the engine as it lands");
     let events = sched.advance();
-    assert!(compute.disk_files().contains_key(&DiskBlob::Checkpoint(0)), "one advance committed the file");
+    assert!(compute.disk_files().contains_key(&DiskBlob::Checkpoint(0)), "the advance on it committed the file");
     assert_eq!(retained(&events, RetainedStateOperation::Spill, ReuseSource::Disk), 1, "and the scheduler holds it on the disk");
     assert!(!sched.disk_busy(), "with nothing left under way");
     assert_eq!(sched.host().retained_count(), 1, "and a blob of room standing in KV-RAM");

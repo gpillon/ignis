@@ -113,8 +113,8 @@ never waits for a file to commit. How the modules carry it out is in
 - **Lazy, one push ahead**: a blob reaches disk only when the tier above gives it up, never as a copy of state still
   resident. The one exception is ahead of a push: while the device has no retained slot free, KV-RAM keeps room
   standing for the checkpoint the device would push to it next, by starting the write that push would start, when
-  the disk takes the blob without deleting a file. A push then never waits on a write. Nothing is given up ahead of
-  it: a write refused, given way or failed leaves its blob in KV-RAM.
+  the disk takes the blob without deleting a file. A push that finds that room waits on no write. Nothing is given up
+  ahead of it: a write refused, given way or failed leaves its blob in KV-RAM, and no file is deleted for one.
 - **A write from KV-RAM runs at the disk's speed and lands with no request running**; a write from the device is
   paced by the advances, as a move is.
 - **The budget is a ceiling, not a reservation**: nothing is preallocated, and a write that would cross the

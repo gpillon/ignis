@@ -4811,6 +4811,10 @@ impl ConcreteScheduler {
         // discarded meanwhile (its lineage superseded it) let go of a span the
         // backend did not hold then, so it goes now.
         if let Some(at) = self.withdrawn.iter().position(|&(blob, _)| blob == event.blob) {
+            debug_assert!(
+                matches!(event.outcome, DiskOutcome::Failed { .. }),
+                "a withdrawn spill is reported as one that failed (`Compute::disk_withdraw`)"
+            );
             let (disk_blob, blob) = self.withdrawn.swap_remove(at);
             self.host.end_move_retained(blob);
             if self.host.retained(blob).is_none()
