@@ -780,6 +780,15 @@ impl FlashNextEngine {
         crate::step::flash_next_round_graphs(&self.model)
     }
 
+    /// GitHub #829 (test-only): this load's DFlash2 rounds choose their draft
+    /// length by `draft_length` from now on. The leaf is the same either way
+    /// (it captured every window a DFlash2 round may run at), so one load
+    /// writes with the rule and without it. No serving path calls it.
+    #[doc(hidden)]
+    pub fn set_draft_length(&mut self, draft_length: crate::speculation::DraftLength) {
+        self.options.speculation = self.options.speculation.map(|s| s.with_draft_length(draft_length));
+    }
+
     /// Why a width's graph did not capture (the leaf's last capture error),
     /// when one did not.
     pub fn graph_error(&self) -> Option<&str> {
@@ -1421,8 +1430,12 @@ impl FlashNextEngine {
         let mut times = Vec::new();
         let context_tokens = self.table.new_context().recent().len();
         let mtp = speculation.backend() == SpeculativeBackend::Mtp;
+        // GitHub #829: how many of its drafts a DFlash2 lane verifies.
+        let draft_length = speculation.draft_length();
         // An MTP load's drafts for each lane's next round: none after a prefill or a one-token round.
         let mut head_drafts: Vec<Vec<u32>> = vec![Vec::new(); lanes];
+        let mut head_chances: Vec<Vec<f32>> = vec![Vec::new(); lanes];
+        let mut chances = Vec::new();
         let mut logits = LogitsSink::new(on_round, self.vocab());
         loop {
             let active: Vec<usize> = (0..lanes).filter(|&i| out[i].len() < count).collect();
@@ -1431,7 +1444,11 @@ impl FlashNextEngine {
             }
             let began = std::time::Instant::now();
             let width = active.len() as u32;
-            let window = speculation.window(width);
+            // GitHub #829: the width's window, the drafts its next round is handed; a round of the
+            // load's own drafts runs at its lanes' longest draft length.
+            let drafted = speculation.window(width);
+            let longest = active.iter().map(|&i| head_drafts[i].len()).max().unwrap_or(0);
+            let window = if drafter.is_some() { drafted } else { draft_length.round_window(drafted, longest) };
             let anchors: Vec<u32> = active
                 .iter()
                 .map(|&i| seqs[i].pending_token().map(|t| t as u32).ok_or("a lane has no pending token"))
@@ -1485,6 +1502,7 @@ impl FlashNextEngine {
                     out[lane].push(token as u32);
                     contexts[lane] = context;
                     head_drafts[lane].clear();
+                    head_chances[lane].clear();
                     round.push(LaneRound { extent: 0, committed: 1 });
                 }
             } else {
@@ -1493,6 +1511,7 @@ impl FlashNextEngine {
                     .iter()
                     .map(|&i| {
                         let head = std::mem::take(&mut head_drafts[i]);
+                        head_chances[i].clear();
                         let mut proposed = match drafter.as_mut() {
                             Some(drafter) => drafter(i, &out[i], window),
                             None => head,
@@ -1534,7 +1553,7 @@ impl FlashNextEngine {
                             self.table.begin_batch(&mut batch)?.finish(&mut rows)?;
                         }
                         let read = logits.round(active.len() * columns);
-                        decode_flash_next_verify(&self.model, &self.pool, &mut handles, &lanes, window, &rows, read)?
+                        decode_flash_next_verify(&self.model, &self.pool, &mut handles, &lanes, window, drafted, &rows, read)?
                     }
                     Some(deferred) => {
                         let index = rounds.len();
@@ -1545,7 +1564,7 @@ impl FlashNextEngine {
                                 scratch.iter_mut().zip(&column_tokens).map(|(c, t)| (c, &t[..])).collect();
                             table.begin_batch(&mut batch)?.finish(out)
                         };
-                        decode_flash_next_verify_deferred(&self.model, &self.pool, &mut handles, &lanes, window, &mut fill)?
+                        decode_flash_next_verify_deferred(&self.model, &self.pool, &mut handles, &lanes, window, drafted, &mut fill)?
                     }
                 };
                 logits.hand(&active, columns);
@@ -1558,14 +1577,18 @@ impl FlashNextEngine {
                         NgramContext::from_recent(self.table.hasher(), &history[history.len() - context_tokens..])?;
                     round.push(LaneRound { extent: run.extent, committed: committed.len() as u32 });
                     out[lane].extend_from_slice(&committed);
-                    head_drafts[lane] = run.next_drafts.iter().map(|&t| t as u32).collect();
+                    // GitHub #829: the drafts that pay, of the drafter's block.
+                    let keep = draft_length.drafts(&run.next_chances, run.next_drafts.len(), width);
+                    head_drafts[lane] = run.next_drafts[..keep].iter().map(|&t| t as u32).collect();
+                    head_chances[lane] = run.next_chances.get(..keep).map_or_else(Vec::new, <[f32]>::to_vec);
                 }
             }
             times.push(began.elapsed());
             rounds.push(round);
             proposals.push(active.iter().map(|&i| head_drafts[i].clone()).collect());
+            chances.push(active.iter().map(|&i| head_chances[i].clone()).collect());
         }
-        Ok(SpeculativeRun { tokens: out, rounds, head_drafts: proposals, times, sequences: seqs, contexts })
+        Ok(SpeculativeRun { tokens: out, rounds, head_drafts: proposals, head_chances: chances, times, sequences: seqs, contexts })
     }
 
     /// The logits after one more token on a sequence `generate_speculative`
@@ -1699,8 +1722,12 @@ pub struct SpeculativeRun<'p> {
     pub rounds: Vec<Vec<LaneRound>>,
     /// Every round's lanes' drafts the MTP head made for their next round,
     /// whether or not a drafter overrides them (empty after a one-token round
-    /// and on a verify-only load).
+    /// and on a verify-only load). GitHub #829: a DFlash2 load's, those its
+    /// draft length keeps of the drafter's block.
     pub head_drafts: Vec<Vec<Vec<u32>>>,
+    /// GitHub #829: the chance the DFlash2 drafter stated for each of
+    /// `head_drafts`' drafts (empty on any other load).
+    pub head_chances: Vec<Vec<Vec<f32>>>,
     pub times: Vec<std::time::Duration>,
     pub sequences: Vec<crate::seq::Seq<'p>>,
     pub contexts: Vec<NgramContext>,

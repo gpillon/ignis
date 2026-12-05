@@ -97,6 +97,11 @@ name = "qwen4_dflash2_reference"
 [[example]]
 name = "qwen4_dflash2_sampled_price"
 required-features = ["cuda", "residual-tap"]
+# GitHub #829: what DFlash2 drafts are worth by the chance the drafter states
+# for each, and the tokens a round of the draft length rule (untimed).
+[[example]]
+name = "qwen4_dflash2_lengths"
+required-features = ["cuda"]
 # Spec flash-next/07 phase B: the tapped trunk states over the calibration
 # corpus that the MTP head's expert Hessians are computed from.
 [[example]]

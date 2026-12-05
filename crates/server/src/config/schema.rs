@@ -737,6 +737,19 @@ config_group! {
         /// one-token rounds.
         draft_rows: Opt<DraftRows> = None, between(0, ignis_core::speculation::FLASH_NEXT_MAX_VERIFY_ROWS as i64), EXPERT_MODELS,
             [Visible, Patchable, ReloadRequired, Scoped];
+        /// Qwen4-35B-A3B's DFlash2 draft length (GitHub #829): what one
+        /// verified draft column adds to a round's time, as a share of the
+        /// time of a round that verifies none, 0 to 1. Each round a lane
+        /// verifies those of its drafter's drafts that pay for their columns
+        /// at this cost, by the chance the drafter states for each, and the
+        /// round runs at its lanes' longest; `0` verifies the whole window
+        /// every round. The default is the RTX 5090's measurement. A speed
+        /// setting only: every length commits the target's text, which a
+        /// round's width moves only at a near tie. Read by
+        /// `dflash2` alone: beside the MTP head and on Flash-Next it is
+        /// ignored.
+        draft_column_cost: Decimal = ignis_core::speculation::DraftLength::DEFAULT_COLUMN_COST_MILLI, decimal(0.0, 1.0),
+            EXPERT_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
         /// The decode lanes: the sequences a model decodes at once. On the
         /// 27B each lane reserves its state (~233 MB with `dflash2` under
         /// hq-e8-2b) and its share of the round buffers, and takes two of the

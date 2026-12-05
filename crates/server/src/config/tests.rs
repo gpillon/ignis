@@ -2090,6 +2090,20 @@ fn spec_mtp_spec_off_and_draft_rows_parse() {
     }
 }
 
+/// GitHub #829: Qwen4-35B-A3B's DFlash2 draft length reads a column cost, the
+/// measured one unless named, 0 to 1 in thousandths, 0 the whole window.
+#[test]
+fn the_draft_column_cost_parses_from_zero_to_one() {
+    use ignis_core::speculation::DraftLength;
+    assert_eq!(config(&[]).draft_column_cost, DraftLength::DEFAULT_COLUMN_COST_MILLI);
+    assert_eq!(config(&["--spec-draft-column-cost", "0.25"]).draft_column_cost, 250);
+    assert_eq!(config(&["--spec-draft-column-cost", "0"]).draft_column_cost, 0);
+    for raw in ["1.5", "-0.1", "cheap"] {
+        let err = refused(&["--spec-backend", "dflash2", "--spec-draft-tokens", "7", "--spec-draft-column-cost", raw]);
+        assert!(err.contains("--spec-draft-column-cost") && err.contains(raw), "{err}");
+    }
+}
+
 /// With no window anywhere, not named and not a profile's (GitHub #733: a
 /// profile's window for the 27B is the unscoped backend's too).
 #[test]

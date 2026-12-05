@@ -266,6 +266,8 @@ pub fn flash_next_window_within(window: u32, mtp: bool, room: u64) -> u32 {
     }
 }
 
+pub use crate::draft_length::DraftLength;
+
 /// A Flash-Next load's speculation (spec flash-next/07): its backend
 /// ([`SpeculativeBackend::Mtp`], [`SpeculativeBackend::VerifyOnly`] for a
 /// test's fake drafter, or GitHub #814 [`SpeculativeBackend::Dflash2`] on a
@@ -273,7 +275,9 @@ pub fn flash_next_window_within(window: u32, mtp: bool, room: u64) -> u32 {
 /// per round, and the row budget that cuts them as lanes join
 /// ([`flash_next_window`]). GitHub #829: with the model's draft vocabulary,
 /// the drafter's head scores its rows and the load's context rows only
-/// ([`crate::draft_vocab`]); without, the whole head.
+/// ([`crate::draft_vocab`]); without, the whole head. And a DFlash2 lane
+/// verifies the drafts that pay of those its drafter proposed, by the
+/// [`DraftLength`] rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FlashNextSpeculation {
     backend: SpeculativeBackend,
@@ -281,6 +285,7 @@ pub struct FlashNextSpeculation {
     row_budget: u32,
     draft_vocab: Option<&'static crate::draft_vocab::DraftVocab>,
     draft_context: bool,
+    draft_length: DraftLength,
 }
 
 impl FlashNextSpeculation {
@@ -299,7 +304,20 @@ impl FlashNextSpeculation {
                 "a draft row budget of {row_budget}: 0 (= {FLASH_NEXT_DEFAULT_VERIFY_ROWS}) or 2..{FLASH_NEXT_MAX_VERIFY_ROWS}"
             ));
         }
-        Ok(Self { backend, draft_tokens, row_budget, draft_vocab: None, draft_context: false })
+        Ok(Self { backend, draft_tokens, row_budget, draft_vocab: None, draft_context: false, draft_length: DraftLength::default() })
+    }
+
+    /// This speculation with its DFlash2 rounds' draft length chosen by
+    /// `draft_length` (GitHub #829); the MTP head and a test's fake drafter
+    /// verify their window every round, whatever it says.
+    pub fn with_draft_length(self, draft_length: DraftLength) -> Self {
+        Self { draft_length, ..self }
+    }
+
+    /// The draft length rule this load's rounds run: [`DraftLength`]'s off
+    /// (every round at the width's window) but on a DFlash2 load.
+    pub fn draft_length(&self) -> DraftLength {
+        if self.backend == SpeculativeBackend::Dflash2 { self.draft_length } else { DraftLength::new(0) }
     }
 
     /// This speculation with the drafter's head on `draft_vocab` (GitHub

@@ -431,6 +431,10 @@ void ignis_dflash2_propose(ignis_model *model, ignis_seq_pool *pool, IgnisVerify
           static_cast<float *>(verify.draft_q->p) + group.first_draft * top_k, on,
           verify.forced_tokens != nullptr ? verify.forced_tokens + group.first_column : nullptr);
     }
+    // GitHub #829: the chance the target's drafter states for each draft, from what the walk read.
+    if (target != nullptr && target->chances) {
+      target->chances(group_scores, group.first_draft, on);
+    }
   });
 
   // GitHub #267: the measurement's readout, device to host on this stream.

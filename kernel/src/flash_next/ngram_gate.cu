@@ -306,13 +306,15 @@ int32_t NgramGate::publish_accept(const int32_t *licensed, uint32_t rows, const 
   return err == cudaSuccess ? 0 : fail(std::string("the mapped accept's launch: ") + cudaGetErrorString(err));
 }
 
-int32_t NgramGate::publish_drafts(const int32_t *drafts, uint32_t count, cudaStream_t stream) {
+int32_t NgramGate::publish_drafts(const int32_t *drafts, uint32_t count, const float *chances, cudaStream_t stream) {
   if (!armed_publish_) return 0;
   if (count > kGateMaxRows) {
     return fail("the mapped drafts hold " + std::to_string(kGateMaxRows) + " drafts, not " + std::to_string(count));
   }
+  // The chances ride as their bits: the kernel copies words.
   publish_kernel<<<1, 32, 0, stream>>>(device_, device_field<int32_t>(device_, offsetof(NgramGateControl, drafts)),
-                                       drafts, count, nullptr, nullptr, 0,
+                                       drafts, count, device_field<int32_t>(device_, offsetof(NgramGateControl, chances)),
+                                       reinterpret_cast<const int32_t *>(chances), chances == nullptr ? 0 : count,
                                        device_field<unsigned long long>(device_, offsetof(NgramGateControl, drawn)));
   const cudaError_t err = cudaGetLastError();
   return err == cudaSuccess ? 0 : fail(std::string("the mapped drafts' launch: ") + cudaGetErrorString(err));

@@ -515,7 +515,7 @@ another model's, before the model's checksum is read and anything loads
 | State per lane and retained slot | one more attention section in the pool | a drafter window of 10 MiB |
 | Draft tokens | 1 to 7, 2 when you name none | 1 to 7, always named for it |
 | Draft rule | the fixed draft | the fixed draft |
-| Drafts a lane at 1, 2, 3, 4 and 5 or more lanes, 8 rows | 2, 2, 1, 1, 0 (at 2) | 7, 3, 1, 1, 0 (at 7) |
+| Drafts a lane at 1, 2, 3, 4 and 5 or more lanes, 8 rows | 2, 2, 1, 1, 0 (at 2) | at most 7, 3, 1, 1, 0 (at 7): those that pay, each round |
 
 **Name its window.** A window a profile gives the head is the head's: under
 `rtx5090` and `rtx-16gb`, `--qwen435ba3b-spec-backend dflash2` alone refuses the start and asks
@@ -544,6 +544,26 @@ reads its prompt again
 ([the row budget](#the-row-budget)), so each drafts fewer tokens as requests
 join, and from five at once a round is a plain one. That round still feeds
 DFlash2's window, so it drafts again as soon as fewer requests are running.
+
+**It verifies the drafts that pay.** From 0.11.3 DFlash2 proposes its whole
+block every round and says how sure it is of each draft: the share its pick
+holds of the 16 candidates its selector scored. A round then verifies, request
+by request, the drafts whose chance of being taken pays for the time their
+columns add to the round, at least one, and runs at the longest of its
+requests', within the drafts the row budget leaves them: most of the block on
+code and JSON, one or two on prose. Every draft verified and found wrong was
+time spent: on the RTX 5090 a round with one draft takes about 5.1 ms and each
+further draft about 0.36 ms more, so verifying all 7 every round wrote prose,
+which takes 1.9 tokens a round of them, at 266 tokens a second, against 263
+with no drafting and 339 at 2 drafts a round. `--spec-draft-column-cost` is that
+cost of a column, as a share of a round that verifies none (`0.075` measured
+there); `0` verifies the whole window every round, as before. The text is the
+model's at any length, every token the target's choice: a round's width can only
+move a near tie, as a round's rows always could, so greedy output is the same as
+with drafting off up to near ties, and the same on every run
+([ADR 0112](../../adr/0112-qwen4-35b-a3bs-dflash2-lanes-verify-the-drafts-that-pay-by-the-chance-the-drafter-states-and-the-measured-cost-of-a-column.md)).
+The length goes with the drafts a conversation carries, so one that comes back
+verifies what it would have.
 
 **How to choose.** On the RTX 5090 the head writes recorded agent requests
 faster than DFlash2, so it stays the default: an agent's answers are mostly tool

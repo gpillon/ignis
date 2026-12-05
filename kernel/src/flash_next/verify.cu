@@ -557,16 +557,29 @@ std::size_t State::device_bytes() const {
 
 uint32_t State::ready_mask() const {
   uint32_t mask = 0;
-  for (uint32_t w = 0; w < kMaxLanes; ++w) mask |= ready[w] ? 1U << w : 0U;
+  for (uint32_t w = 1; w <= kMaxLanes; ++w) {
+    const uint32_t k = window(w);
+    const uint32_t wanted = k == 0 ? 0 : narrow_windows ? (1U << k) - 1 : 1U << (k - 1);
+    mask |= wanted != 0 && (windows_ready(w) & wanted) == wanted ? 1U << (w - 1) : 0U;
+  }
+  return mask;
+}
+
+uint32_t State::windows_ready(uint32_t width) const {
+  uint32_t mask = 0;
+  for (uint32_t k = 1; width >= 1 && width <= kMaxLanes && k <= kMaxWindow; ++k) {
+    mask |= ready[width - 1][k - 1] ? 1U << (k - 1) : 0U;
+  }
   return mask;
 }
 
 State::~State() {
-  for (auto &exec : pass_exec) {
-    if (exec != nullptr) cudaGraphExecDestroy(exec);
-  }
-  for (auto &exec : commit_exec) {
-    if (exec != nullptr) cudaGraphExecDestroy(exec);
+  for (const auto &execs : {pass_exec, commit_exec}) {
+    for (const auto &by_window : execs) {
+      for (cudaGraphExec_t exec : by_window) {
+        if (exec != nullptr) cudaGraphExecDestroy(exec);
+      }
+    }
   }
 }
 

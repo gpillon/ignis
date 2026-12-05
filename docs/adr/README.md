@@ -109,3 +109,4 @@ edit it by hand.
 | [0109](0109-a-model-ships-as-one-ignis-file-that-says-what-it-is.md) | A model ships as one `.ignis` file that says what it is | accepted |
 | [0110](0110-qwen4-35b-a3b-has-two-drafters-its-mtp-head-by-default-which-the-recorded-agent-requests-chose.md) | Qwen4-35B-A3B has two drafters, its MTP head by default, which the recorded agent requests chose | accepted |
 | [0111](0111-qwen4-35b-a3bs-drafting-head-scores-a-draft-vocabulary-built-into-the-program.md) | Qwen4-35B-A3B's drafting head scores a draft vocabulary built into the program | proposed |
+| [0112](0112-qwen4-35b-a3bs-dflash2-lanes-verify-the-drafts-that-pay-by-the-chance-the-drafter-states-and-the-measured-cost-of-a-column.md) | Qwen4-35B-A3B's DFlash2 lanes verify the drafts that pay, by the chance the drafter states and the measured cost of a column | proposed |

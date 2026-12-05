@@ -383,12 +383,14 @@ impl FieldMeta {
     }
 
     /// GitHub #729: whether the field is a draft setting, read only by a
-    /// model's drafter: one of [`super::DRAFT_FIELDS`] or the draft rows of
-    /// Flash-Next and Qwen4-35B-A3B. A model whose drafter does not read it
+    /// model's drafter: one of [`super::DRAFT_FIELDS`], the draft rows of
+    /// Flash-Next and Qwen4-35B-A3B, or (GitHub #829) Qwen4-35B-A3B's DFlash2
+    /// draft length's column cost. A model whose drafter does not read it
     /// ignores a value named for it, neither refused nor dropped, as a load
     /// whose speculation does not run ignores every one.
     pub fn is_draft_setting(&self) -> bool {
-        self.group == "spec" && (super::DRAFT_FIELDS.contains(&self.name) || self.name == "draft_rows")
+        self.group == "spec"
+            && (super::DRAFT_FIELDS.contains(&self.name) || matches!(self.name, "draft_rows" | "draft_column_cost"))
     }
 
     /// GitHub #783: whether the field is one of the expert cache's levers

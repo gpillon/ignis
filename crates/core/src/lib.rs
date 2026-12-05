@@ -50,6 +50,8 @@ pub mod dflash2_geometry;
 // GitHub #814: reference drafts of a DFlash2 drafter, and the near-tie rule ignis's are held to.
 pub mod dflash2_reference;
 pub mod disk;
+// GitHub #829: how many of its drafts a DFlash2 lane verifies a round.
+pub mod draft_length;
 // GitHub #829: a model's draft vocabulary, the rows its drafting head scores.
 pub mod draft_vocab;
 #[cfg(feature = "cuda")]

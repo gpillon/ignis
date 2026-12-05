@@ -596,6 +596,10 @@ pub struct Config {
     /// round of w lanes verifies min(draft tokens, rows / w - 1) drafts per
     /// lane. `None`: the default's 8 rows; up to 32 (GitHub #329).
     pub draft_rows: Option<u32>,
+    /// Qwen4-35B-A3B's DFlash2 draft length (`--spec-draft-column-cost`,
+    /// GitHub #829): what a verified draft column adds to a round's time, in
+    /// thousandths of a round that verifies none; 0 verifies the whole window.
+    pub draft_column_cost: u32,
     /// The decode lanes (`--spec-decode-lanes`, GitHub #306; the 27B's too
     /// since GitHub #336), 1..=[`ignis_core::N_DECODE_LANES`], family-scoped.
     /// `None`: the model's own default
@@ -1672,6 +1676,7 @@ fn derive(
         speculation,
         speculation_off,
         draft_rows: s.spec.draft_rows,
+        draft_column_cost: s.spec.draft_column_cost,
         decode_lanes: s.spec.decode_lanes,
         vision,
         rope_scaling,
