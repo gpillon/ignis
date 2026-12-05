@@ -1,0 +1,190 @@
+//! A round's n-gram rows gathered after its graph's launch (GitHub #820,
+//! kernel/src/flash_next/ngram_gate.h) on the real artifact: the deferred
+//! rounds the server's leaf runs, held to rounds whose rows are staged before
+//! the launch.
+//!
+//! - **Rows after the launch decode as rows staged before it**, bit for bit:
+//!   the text of plain rounds on one lane and on three, and of verify rounds
+//!   with the MTP head drafting and (Qwen4-35B-A3B) with DFlash2 -- the text,
+//!   each round's extents and commits, the head's drafts -- the round graphs
+//!   waiting on the card for rows that come a few milliseconds late.
+//! - **A disk that stalls makes a round wait, never fail it**: rows that come
+//!   1.2 s late on one round -- past the 1 s after which #580's research
+//!   failed the request, and twelve slices of the gate's wait -- decode the
+//!   same text.
+//! - **A gather that fails after the launch fails its round by name**, never
+//!   decoding on stale rows, and the load serves on: a fresh lane decodes as
+//!   before.
+//!
+//! Machine-local: `F:/ai/models/Qwen3.8-Flash-Next-ignis/` (or
+//! `IGNIS_FLASH_NEXT_DIR`, which may name Qwen4-35B-A3B's directory: the same
+//! program, GitHub #806); the real artifact, its MTP head and (Qwen4-35B-A3B)
+//! its DFlash2 drafter are on the owner's machine only, so CI cannot have
+//! these. Explicit GPU profile (ADR 0006): outside `IGNIS_GPU_PROFILE=1` a
+//! missing artifact or GPU is a skip, under it a failure.
+
+#![cfg(feature = "cuda")]
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use ignis_artifact::{flash_next, Reader};
+use ignis_core::flash_next::{artifact_in, DeferredRows, EngineOptions, FlashNextEngine, LaneRound, SpeculativeRun};
+use ignis_core::gpu_profile;
+use ignis_core::speculation::{FlashNextSpeculation, SpeculativeBackend};
+
+const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
+const TOKENS: usize = 24;
+/// A few milliseconds: the graph is well past its launch when its rows come.
+const LATE: Duration = Duration::from_millis(3);
+/// A disk that stops answering for longer than the research's bound.
+const STALL: Duration = Duration::from_millis(1_200);
+
+fn model_dir() -> PathBuf {
+    std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from)
+}
+
+/// The main container, with the companion `backend` drafts with beside it,
+/// or None with a skip (a model with no DFlash2 drafter skips at any
+/// profile: Flash-Next has none).
+fn artifact(backend: Option<SpeculativeBackend>) -> Option<PathBuf> {
+    let path = artifact_in(&model_dir());
+    if !path.exists() {
+        gpu_profile::skip_or_fail(&format!("no artifact at {}", path.display()));
+        return None;
+    }
+    let main = Reader::open(&path).expect("open the artifact");
+    let companion = match backend {
+        Some(SpeculativeBackend::Mtp) => Some(flash_next::mtp::companion_path(&path, &main).expect("an MTP head")),
+        Some(SpeculativeBackend::Dflash2) => match flash_next::dflash2::companion_path(&path, &main) {
+            Ok(companion) => Some(companion),
+            Err(_) => {
+                println!("skip: {} has no DFlash2 drafter", main.identity().model_id);
+                return None;
+            }
+        },
+        _ => None,
+    };
+    if let Some(companion) = companion.filter(|c| !c.exists()) {
+        gpu_profile::skip_or_fail(&format!("no companion at {}", companion.display()));
+        return None;
+    }
+    Some(path)
+}
+
+fn engine(backend: Option<SpeculativeBackend>) -> Option<FlashNextEngine> {
+    let path = artifact(backend)?;
+    let speculation = backend.map(|backend| FlashNextSpeculation::new(backend, 3, 0).expect("valid"));
+    let options = EngineOptions {
+        prefill_chunk_tokens: 256,
+        max_context_tokens: 4096,
+        decode_lanes: 3,
+        speculation,
+        ..EngineOptions::default()
+    };
+    match FlashNextEngine::load_artifact(&path, options) {
+        Ok(engine) => Some(engine),
+        Err(e) => {
+            gpu_profile::skip_or_fail(&format!("load {}: {e}", path.display()));
+            None
+        }
+    }
+}
+
+fn prompt(len: usize, salt: u32) -> Vec<u32> {
+    (0..len as u32).map(|i| 1000 + (i * 7919 + salt * 104_729) % 60_000).collect()
+}
+
+fn late() -> DeferredRows {
+    DeferredRows { delay: LATE, ..DeferredRows::default() }
+}
+
+/// A run's text, its rounds' extents and commits, and the head's drafts.
+type Seen = (Vec<Vec<u32>>, Vec<Vec<LaneRound>>, Vec<Vec<Vec<u32>>>);
+
+fn seen(run: SpeculativeRun<'_>) -> Seen {
+    (run.tokens, run.rounds, run.head_drafts)
+}
+
+/// Plain rounds: rows after the launch, late or stalled, decode the staged
+/// rounds' text; a gather that fails after the launch fails its round, and
+/// the load serves on.
+#[test]
+#[ignore = "GPU profile only: the real artifact"]
+fn plain_rounds_decode_rows_gathered_after_the_launch_as_staged_rows() {
+    let Some(mut engine) = engine(None) else { return };
+    assert_ne!(engine.graphs_ready(), 0, "the gate rides the round graphs");
+    let (a, b, c) = (prompt(300, 2), prompt(317, 3), prompt(334, 4));
+    let alone = engine.generate(&[a.clone()], TOKENS).unwrap_or_else(|e| panic!("generate: {e}"));
+    let deferred = engine.generate_deferred(&[a.clone()], TOKENS, late()).unwrap_or_else(|e| panic!("deferred: {e}"));
+    assert_eq!(deferred, alone, "one lane: rows after the launch against rows staged");
+    let staged = engine.generate(&[a.clone(), b.clone(), c.clone()], TOKENS).unwrap_or_else(|e| panic!("generate: {e}"));
+    let deferred = engine
+        .generate_deferred(&[a.clone(), b.clone(), c.clone()], TOKENS, DeferredRows::default())
+        .unwrap_or_else(|e| panic!("deferred: {e}"));
+    assert_eq!(deferred, staged, "three lanes, rows as soon as asked");
+
+    let stalled = DeferredRows { stall: Some((5, STALL)), ..late() };
+    let deferred = engine.generate_deferred(&[a.clone()], TOKENS, stalled).unwrap_or_else(|e| panic!("stalled: {e}"));
+    assert_eq!(deferred, alone, "a round whose rows came 1.2 s late");
+
+    let failing = DeferredRows { fail_round: Some(4), ..late() };
+    let err = engine.generate_deferred(&[b.clone()], 8, failing).expect_err("a round with no rows fails");
+    assert!(err.contains("round 4 has no rows"), "{err}");
+    assert!(err.contains("after the graph's launch"), "the round gathered after its launch: {err}");
+    let again = engine.generate_deferred(&[a.clone()], TOKENS, late()).unwrap_or_else(|e| panic!("after the failure: {e}"));
+    assert_eq!(again, alone, "after a failed round, a fresh lane decodes as staged rows do");
+}
+
+/// Verify rounds with `backend` drafting: every column's rows after the
+/// pass's launch, late or stalled, verify as staged rows do -- the text,
+/// the rounds, the head's drafts -- on one lane and on three; a gather that
+/// fails after the launch fails its round, and the load serves on.
+fn verify_rounds_take_their_rows_after_the_pass_launch(backend: SpeculativeBackend) {
+    let Some(engine) = engine(Some(backend)) else { return };
+    assert_eq!(engine.verify_graphs_ready(), Ok(0b111), "a verify graph did not capture: {:?}", engine.graph_error());
+    let prompts = [prompt(450, 3), prompt(300, 2), prompt(317, 5)];
+    let mut one_lane = None;
+    for (lanes, what) in [(1, "one lane"), (3, "three lanes")] {
+        let staged = seen(engine.generate_speculative(&prompts[..lanes], TOKENS, None).unwrap_or_else(|e| panic!("{what}: staged: {e}")));
+        let deferred = seen(
+            engine
+                .generate_speculative_deferred(&prompts[..lanes], TOKENS, late())
+                .unwrap_or_else(|e| panic!("{what}: deferred: {e}")),
+        );
+        assert_eq!(deferred, staged, "{what}: rows after the pass's launch against rows staged");
+        if lanes == 1 {
+            one_lane = Some(staged);
+        }
+    }
+    let one_lane = one_lane.expect("the one-lane run");
+    let stalled = DeferredRows { stall: Some((3, STALL)), ..late() };
+    let deferred = seen(
+        engine.generate_speculative_deferred(&prompts[..1], TOKENS, stalled).unwrap_or_else(|e| panic!("stalled: {e}")),
+    );
+    assert_eq!(deferred, one_lane, "a round whose rows came 1.2 s late");
+
+    let failing = DeferredRows { fail_round: Some(3), ..late() };
+    let err = match engine.generate_speculative_deferred(&prompts[..1], TOKENS, failing) {
+        Ok(_) => panic!("a verify round with no rows must fail"),
+        Err(e) => e,
+    };
+    assert!(err.contains("round 3 has no rows"), "{err}");
+    assert!(err.contains("after the pass's launch"), "the round gathered after its launch: {err}");
+    let again = seen(
+        engine.generate_speculative_deferred(&prompts[..1], TOKENS, late()).unwrap_or_else(|e| panic!("after the failure: {e}")),
+    );
+    assert_eq!(again, one_lane, "after a failed round, a fresh lane verifies as staged rows do");
+}
+
+#[test]
+#[ignore = "GPU profile only: the real artifact and its MTP head"]
+fn mtp_verify_rounds_take_their_rows_after_the_pass_launch() {
+    verify_rounds_take_their_rows_after_the_pass_launch(SpeculativeBackend::Mtp);
+}
+
+#[test]
+#[ignore = "GPU profile only: Qwen4-35B-A3B and its DFlash2 drafter"]
+fn dflash2_verify_rounds_take_their_rows_after_the_pass_launch() {
+    verify_rounds_take_their_rows_after_the_pass_launch(SpeculativeBackend::Dflash2);
+}
