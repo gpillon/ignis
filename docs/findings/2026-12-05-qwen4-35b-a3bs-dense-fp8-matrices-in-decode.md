@@ -9,7 +9,8 @@
 - Topic: flash-next
 - Related: [GitHub #821](https://github.com/gpillon/ignis/issues/821), [GitHub #810](https://github.com/gpillon/ignis/issues/810),
   [GitHub #580](https://github.com/gpillon/ignis/issues/580), [GitHub #819](https://github.com/gpillon/ignis/issues/819),
-  [Qwen4-35B-A3B measured on the RTX 5090](2026-12-05-qwen4-35b-a3b-measured-on-the-rtx-5090.md)
+  [Qwen4-35B-A3B measured on the RTX 5090](2026-12-05-qwen4-35b-a3b-measured-on-the-rtx-5090.md),
+  [the baseline of #810 and its time budget](2026-12-05-qwen4-35b-a3b-baseline-and-what-the-round-kernels-of-819-give.md)
 - Superseded by: none
 - Summary: RTX 5090, Qwen4-35B-A3B decode: 1,953 MB of dense FP8 a round (floor 1,090 us); a 25 MB call streams at 82% of peak, the head at 93%; no form that keeps the bits is 2% faster; tensor cores win at 8 rows only
 
