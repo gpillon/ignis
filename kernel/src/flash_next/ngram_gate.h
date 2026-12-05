@@ -16,7 +16,9 @@
 // under the display driver's 2 s watchdog: a slice that ends with no rows leaves the condition set
 // and the node runs it again. A disk that stalls makes the round wait for its rows on the device as
 // long as the host waits for the disk, and the round goes on once they come, as a round that stages
-// its rows waits for them before its launch; nothing fails it.
+// its rows waits for them before its launch. The host's wait has a bound (the table's
+// `ngram.read_timeout`, a disk that answers none of its reads): past it the gather fails naming the
+// disk, the host aborts the ticket, and the gate ends within one slice.
 //
 // The same block hands a round's results back (the mapped hand-backs): a plain round's graph writes
 // its drawn ids there last and then its ticket as `drawn`, a verify round's pass its accept (the

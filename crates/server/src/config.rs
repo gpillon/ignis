@@ -445,6 +445,10 @@ pub struct Config {
     /// #306): a size, or `auto` for what the host plan leaves. `None`: the
     /// 1 GiB default. The 27B has no n-gram table and refuses it.
     pub ngram_hot_bytes: Option<ignis_core::ngram_table::HotBudget>,
+    /// How long an n-gram gather waits while the artifact's disk answers
+    /// none of its reads, in seconds (`--ngram-read-timeout`, GitHub #820):
+    /// past it the step fails naming the disk.
+    pub ngram_read_timeout_secs: u32,
     /// KV-disk, Tier 2 (spec vram-budget/03): its budget in bytes
     /// (`--kv-disk-bytes`), a ceiling cut at start to the volume's free space
     /// above its 10 GiB margin. `None`: the model family's (4 GiB on
@@ -1578,6 +1582,7 @@ fn derive(
             location: s.ngram.persist_path.clone(),
         },
         ngram_hot_bytes: s.ngram.hot_bytes,
+        ngram_read_timeout_secs: s.ngram.read_timeout,
         kv_disk_bytes: s.kv_disk.bytes,
         kv_disk_restore_floor_tokens: s.kv_disk.restore_floor_tokens,
         kv_disk_location: s.kv_disk.path.clone(),

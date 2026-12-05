@@ -8,11 +8,13 @@
 //!   with the MTP head drafting and (Qwen4-35B-A3B) with DFlash2 -- the text,
 //!   each round's extents and commits, the head's drafts -- the round graphs
 //!   waiting on the card for rows that come a few milliseconds late.
-//! - **A disk that stalls makes a round wait, never fail it**: rows that come
-//!   2.5 s late on one round -- past the 1 s after which #580's research
-//!   failed the request, past the 2 s after which Windows resets a display
-//!   card whose kernel runs on, and 25 slices of the gate's wait -- decode the
-//!   same text.
+//! - **A disk that stalls makes a round wait**: rows that come 2.5 s late on
+//!   one round -- past the 1 s after which #580's research failed the
+//!   request, past the 2 s after which Windows resets a display card whose
+//!   kernel runs on, and 25 slices of the gate's wait, within the table's
+//!   read bound -- decode the same text. A read that never returns is the
+//!   table's to end (`ngram_table.rs`, `ngram.read_timeout`), and its gather
+//!   then fails as the failing one below.
 //! - **A gather that fails after the launch fails its round by name**, never
 //!   decoding on stale rows, and the load serves on: a fresh lane decodes as
 //!   before.

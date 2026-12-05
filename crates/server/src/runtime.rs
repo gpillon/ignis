@@ -167,6 +167,10 @@ pub struct EngineShape {
     /// #306): 1 GiB unless named; `auto` is resolved against the host plan
     /// at load.
     pub ngram_hot_bytes: ignis_core::ngram_table::HotBudget,
+    /// How long an n-gram gather waits while the artifact's disk answers
+    /// none of its reads (`--ngram-read-timeout`, GitHub #820): 30 s unless
+    /// named.
+    pub ngram_read_timeout: std::time::Duration,
     /// KV-disk's budget (`--kv-disk-bytes`, spec vram-budget/03); `None`
     /// takes the family's ([`EngineShape::kv_disk_bytes_for`]). Where its
     /// files go is not a shape's: the loader is handed it.
@@ -231,6 +235,9 @@ impl Default for EngineShape {
             prefill_linear: ignis_core::PrefillLinear::default(),
             exception_weights: ignis_core::ExceptionWeights::default(),
             ngram_hot_bytes: ignis_core::ngram_table::HotBudget::default(),
+            ngram_read_timeout: std::time::Duration::from_secs(u64::from(
+                ignis_core::ngram_table::DEFAULT_READ_TIMEOUT_SECS,
+            )),
             kv_disk_bytes: None,
             kv_disk_restore_floor_tokens: None,
             transfer_pace: None,
@@ -287,6 +294,7 @@ impl From<&crate::config::Config> for EngineShape {
             prefill_linear: config.prefill_linear,
             exception_weights: config.exception_weights,
             ngram_hot_bytes: config.ngram_hot_bytes.unwrap_or_default(),
+            ngram_read_timeout: std::time::Duration::from_secs(u64::from(config.ngram_read_timeout_secs)),
             kv_disk_bytes: config.kv_disk_bytes,
             kv_disk_restore_floor_tokens: config.kv_disk_restore_floor_tokens,
             transfer_pace: None,
@@ -2093,6 +2101,9 @@ pub(crate) fn flash_next_load(
     // table can hold at it.
     options.ngram.hot_bytes = shape.ngram_hot_bytes.resolve(&footprint, host_request.as_ref().map(ngram_hot_rows_room));
     let ngram_hot_rows_bytes = footprint.line_bytes(options.ngram.hot_bytes);
+    // GitHub #820: how long a gather waits on a disk that answers none of
+    // its reads.
+    options.ngram.read_timeout = shape.ngram_read_timeout;
     if let Some(note) = shape.ngram_hot_bytes.warning(&footprint, host_request.is_some()) {
         // hotpath-lint-allow: one line per model load.
         tracing::warn!(
@@ -2605,6 +2616,29 @@ mod tests {
         assert_eq!(shape_of(&["--ngram-hot-bytes", "32G"]), HotBudget::Bytes(32 << 30));
     }
 
+    /// GitHub #820: how long a round waits for a disk that answers none of
+    /// its n-gram reads, `ngram.read_timeout` in seconds, reaches the engine
+    /// shape: 30 s unless named; 0, which would fail every round whose rows
+    /// are read, is refused, and so is a bound past an hour.
+    #[test]
+    fn the_ngram_read_timeout_reaches_the_engine_shape_and_defaults_to_thirty_seconds() {
+        let resolved = |flags: &[&str]| {
+            let args: Vec<String> = flags.iter().map(|s| s.to_string()).collect();
+            crate::config::resolve(&args, |_| None)
+        };
+        let shape_of = |flags: &[&str]| {
+            let Ok(crate::config::ConfigOutcome::Config(config)) = resolved(flags) else {
+                panic!("expected a runnable config");
+            };
+            EngineShape::from(&config).ngram_read_timeout
+        };
+        assert_eq!(shape_of(&[]), std::time::Duration::from_secs(30));
+        assert_eq!(shape_of(&["--ngram-read-timeout", "5"]), std::time::Duration::from_secs(5));
+        for raw in ["0", "3601"] {
+            assert!(resolved(&["--ngram-read-timeout", raw]).is_err(), "{raw} s is refused");
+        }
+    }
+
     /// Spec vram-budget/03 AC 12: KV-disk is on at 4 GiB on Flash-Next and
     /// off on the 27B unless named; a named budget, 0 included, is the
     /// operator's on both, as a named restore floor is. The shape alone never
@@ -2720,6 +2754,7 @@ mod tests {
             prefill_linear: ignis_core::PrefillLinear::default(),
             exception_weights: ignis_core::ExceptionWeights::default(),
             ngram_hot_bytes: ignis_core::ngram_table::HotBudget::Auto,
+            ngram_read_timeout: std::time::Duration::from_secs(1),
             kv_disk_bytes: None,
             kv_disk_restore_floor_tokens: None,
             transfer_pace: None,
