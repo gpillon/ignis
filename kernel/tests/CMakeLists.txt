@@ -1135,6 +1135,12 @@ add_executable(ignis_kernel_flash_next_hc_bench bench_flash_next_hc.cu)
 target_include_directories(ignis_kernel_flash_next_hc_bench
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(ignis_kernel_flash_next_hc_bench PRIVATE ignis_kernel ignis_vendor)
+# The same at Qwen4-35B-A3B's geometry (GitHub #823): a tool, NOT a CTest.
+add_executable(ignis_kernel_flash_next_hc_qwen4_bench bench_flash_next_hc.cu)
+target_compile_definitions(ignis_kernel_flash_next_hc_qwen4_bench PRIVATE IGNIS_TEST_QWEN4_35B_A3B)
+target_include_directories(ignis_kernel_flash_next_hc_qwen4_bench
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(ignis_kernel_flash_next_hc_qwen4_bench PRIVATE ignis_kernel ignis_vendor)
 # The indexer's decode score on the graph's grid, a fitted one and the strided one (GitHub #306,
 # step 3): a tool, NOT a CTest.
 add_executable(ignis_kernel_flash_next_score_bench bench_flash_next_score.cu)

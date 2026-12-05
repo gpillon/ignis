@@ -2,7 +2,9 @@
 // test (a timing is a finding, not a pass/fail; docs/agents/testing.md). GitHub #306.
 //
 // The real weight formats (FP8 row-scale mix_down / mix_up, BF16 hc_norm and block_inject) at
-// 4 streams of 2560, rank 320. For each row count, `--calls` mixes (and, separately, injects)
+// 4 streams of 2560, rank 320, or, where CMakeLists.txt compiles it a second time with
+// IGNIS_TEST_QWEN4_35B_A3B (ignis_kernel_flash_next_hc_qwen4_bench, GitHub #823), Qwen4-35B-A3B's
+// 4 streams of 2048, rank 256. For each row count, `--calls` mixes (and, separately, injects)
 // are captured into one CUDA graph, as the decode round replays them; the graph is replayed
 // after a warm-up and the median replay is divided by the calls. Decode lanes (1-5, 8) and
 // prefill chunks (256, 2048: two 1024-row waves). The calls cycle through `--sets` distinct
@@ -48,9 +50,9 @@ namespace {
 
 constexpr int kStreams = 4;
 using moe_test::kGeometry;
-constexpr int kHidden = 2560;
+constexpr int kHidden = static_cast<int>(kGeometry.hidden);
 constexpr int kWidth = kStreams * kHidden;
-constexpr int kRank = 320;
+constexpr int kRank = kHidden / 8;  // both models' mix rank
 
 uint32_t lcg(uint32_t &state) {
   state = state * 1664525U + 1013904223U;
@@ -173,11 +175,11 @@ int main(int argc, char **argv) {
 
   cudaStream_t stream = nullptr;
   CUDA_OK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-  std::printf("flash-next HC mix, 4 x 2560 streams, rank 320, FP8 mix_down/mix_up; %d calls per graph over %d weight sets\n",
-              calls, sets);
+  std::printf("HC mix, 4 x %d streams, rank %d, FP8 mix_down/mix_up; %d calls per graph over %d weight sets\n", kHidden,
+              kRank, calls, sets);
   std::printf("%6s %12s %12s %12s %14s %12s %12s\n", "rows", "mix us", "final us", "inject us", "mix us / row",
               "+inject us", "+combine us");
-  for (int rows : {1, 2, 3, 4, 5, 8, 256, 2048}) {
+  for (int rows : {1, 2, 3, 4, 5, 6, 7, 8, 256, 2048}) {
     if (only_rows > 0 && rows != only_rows) {
       continue;
     }
