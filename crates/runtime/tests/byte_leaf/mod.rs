@@ -19,6 +19,26 @@ use ignis_runtime::{DecodeLane, LaneRun, RuntimeCompute, RuntimeStats, StepLeaf,
 pub const BLOB_BYTES: usize = 5 * 8192 + 1000;
 pub const WINDOW: u64 = 8192;
 
+/// A KV-RAM blob, on the 4 KiB boundary the leaf's arena places blobs on
+/// (GitHub #828), so a spill writes its whole windows straight from it as it
+/// writes a real arena's.
+pub struct Span {
+    buf: ignis_artifact::AlignedBuffer,
+    len: usize,
+}
+
+impl AsRef<[u8]> for Span {
+    fn as_ref(&self) -> &[u8] {
+        &self.buf.as_slice()[..self.len]
+    }
+}
+
+impl AsMut<[u8]> for Span {
+    fn as_mut(&mut self) -> &mut [u8] {
+        &mut self.buf.as_mut_slice()[..self.len]
+    }
+}
+
 #[derive(Default)]
 pub struct Calls {
     pub released: u32,
@@ -91,7 +111,7 @@ impl StepLeaf for ByteLeaf {
     type Model = ();
     type Sequence = ByteSeq;
     type Prefix = ();
-    type SnapshotBuf = Vec<u8>;
+    type SnapshotBuf = Span;
     type Media = ();
     type Checkpoint = ();
 
@@ -167,8 +187,9 @@ impl StepLeaf for ByteLeaf {
             })
             .collect())
     }
-    fn alloc_snapshot_buf(&self, bytes: u64) -> Result<Vec<u8>, i32> {
-        Ok(vec![0; bytes as usize])
+    fn alloc_snapshot_buf(&self, bytes: u64) -> Result<Span, i32> {
+        let buf = ignis_artifact::AlignedBuffer::new(bytes as usize).map_err(|_| -1)?;
+        Ok(Span { buf, len: bytes as usize })
     }
     fn snapshot_bytes(&self, _model: &(), sequence: &ByteSeq) -> Result<u64, i32> {
         Ok(sequence.bytes.len() as u64)

@@ -648,6 +648,13 @@ pub enum DiskOutcome {
     Failed { op: DiskOp },
 }
 
+/// What a backend calls when a write from KV-RAM to the disk has moved on
+/// between advances and wants the next one (GitHub #828): a window landed,
+/// the header page landed, or the write failed. The engine advances once on
+/// it, so a write that outlives its request lands with no request running
+/// and no poll. Called on the backend's own IO thread.
+pub type TransferWaker = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 /// One KV-disk transfer that ended, as [`Compute::disk_advance`] reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiskEvent {
@@ -1037,6 +1044,19 @@ pub trait Compute: Send + Sync {
     /// Abandon the restore into `request` under way, leaving the file it
     /// reads: a checkpoint claimant cancelled before its state landed.
     fn disk_abandon_restore(&self, _request: RequestId) {}
+
+    /// Withdraw the spill of `blob` from KV-RAM under way, its file deleted,
+    /// its windows not yet written dropped (GitHub #828): a write for retained
+    /// state giving way to a live move. Unlike [`Compute::disk_discard`] the
+    /// source keeps its bytes. They are back where they came from once the
+    /// windows already being written have drained, and
+    /// [`Compute::disk_advance`] then reports the spill as one that failed.
+    fn disk_withdraw(&self, _blob: DiskBlob) {}
+
+    /// Call `waker` whenever a write from KV-RAM moves on between advances
+    /// ([`TransferWaker`], GitHub #828). A backend whose transfers move only
+    /// at advances, the default, has nothing to call it for.
+    fn set_transfer_waker(&self, _waker: TransferWaker) {}
 }
 
 /// The engine's scheduling interface — what the server drives.
@@ -1127,6 +1147,13 @@ pub trait Scheduler: Send {
 
     /// True when no request is in flight (nothing to schedule).
     fn is_idle(&self) -> bool;
+
+    /// Hand the backend `waker`, which it calls when a write to the disk
+    /// moves on with no advance to move it (GitHub #828): the engine advances
+    /// once on each call, idle or not. The default has no such write.
+    fn set_transfer_waker(&mut self, waker: TransferWaker) {
+        let _ = waker;
+    }
 
     /// The loaded model id (for `GET /v1/models`).
     fn model_id(&self) -> &str;

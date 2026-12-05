@@ -211,8 +211,32 @@ on every advance it waits, and a return that cannot fit gives nothing up.
 
 ## KV-disk
 
-- **Lazy.** A blob reaches the disk only when the tier above gives it up,
-  never as a copy of state still resident, and only from a snapshot point.
+- **Lazy, one push ahead.** A blob reaches the disk only when the tier above
+  gives it up, never as a copy of state still resident, and only from a
+  snapshot point, with one exception: room standing for the device's next
+  push (below).
+- **Room standing in KV-RAM** (`keep_room_standing`, GitHub #828). A
+  checkpoint the device pushes into a full KV-RAM needs the room a write to
+  the disk makes, and the write's blob keeps its bytes until its file
+  commits, so a push that has to start the write itself finds no room and
+  gives its checkpoint up (`make_kv_ram_room_for_retained`). So at the end of
+  every advance, once the
+  device has no retained slot free, the scheduler plans the room for the
+  checkpoint the next publish or capture would push
+  (`CheckpointPool::retained_slot_victim`, the slot path's pick: class, then
+  least recently used) with that push's own two questions, the bytes
+  (`plan_retained_room`) and then a span long enough
+  (`next_retained_victim_below`), and starts the write of the first entry
+  it names when the disk takes it without deleting a file. The push then
+  finds the room and spills at once. Nothing is given up ahead of the push: a
+  write refused, busy, given way or failed leaves its blob in KV-RAM, and
+  what the push gives up it gives up under the rules above. Not covered: a
+  second push before the write lands (the publishes and captures of a batch
+  landing in one advance, or a short prompt's publish and capture in one
+  chunk), and a push from the first-victim pass (page pressure, least
+  recently used alone), which may pick another checkpoint; both meet those
+  rules. While the device's slots are full, KV-RAM so holds up to one blob
+  less, and the disk that blob more.
 - **The ledger** (`crates/core/src/disk.rs`) is a byte ledger walked in the
   eviction priority's order. On a load with the tier, a checkpoint leaving
   KV-RAM moves to the disk and a retained prefix leaving it is discarded;
@@ -232,13 +256,15 @@ on every advance it waits, and a return that cannot fit gives nothing up.
   down for a live victim does, and counts as the move under way
   (`moving_out`, `RoomFor::Live`). One sent to make room for other retained
   state does not. A live move that has to go to the disk (`spill_to_disk`)
-  abandons it and gives the blob up (`give_way_to_live_move`), once the disk
-  is known to take the live blob then: its ledger read with that write's
+  withdraws it (`give_way_to_live_move`, `Compute::disk_withdraw`), once the
+  disk is known to take the live blob then: its ledger read with that write's
   charge lifted (`disk_takes_live`), and its volume beside every file being
   written now (`Compute::disk_fits`), whose refusal leaves the write to carry
-  on and is told as any other. Abandoning a spill lets its source go
-  (`Compute::disk_discard`), so the blob cannot stay in KV-RAM, and the
-  backend frees its span once the writes of it drain. A move into KV-RAM
+  on and is told as any other. The withdrawn write's windows not yet written
+  are dropped, so the live move waits behind at most the one being written,
+  and the blob stays in KV-RAM: the backend puts its span back once that
+  window drains and then reports the spill failed, and until then the blob
+  is out of every ranking (`withdrawn`). A move into KV-RAM
   short of room waits for that write instead, whose commit gives the room
   back: any demotion it could start would wait behind it. The admission
   counts neither a move the disk's ledger would not take nor one that waits.
@@ -256,7 +282,15 @@ on every advance it waits, and a return that cannot fit gives nothing up.
   crossing PCIe while the other is written or read. The model thread issues a
   window's copy on the transfer stream between steps and polls for it at the
   next advance; it never waits on the disk or on a copy, and pays a few
-  microseconds per window to issue a copy and poll it.
+  microseconds per window to issue a copy and poll it. A spill from KV-RAM
+  crosses no link, so its windows go to the writer together (GitHub #828),
+  each its own request, so the n-gram gate and a withdrawal act between them;
+  it runs at the disk's speed, not a window an advance. Each of its windows
+  and its header page calls the waker the scheduler handed the backend
+  (`Compute::set_transfer_waker`) as it lands, and the engine advances once on
+  it (`Command::Wake`), so the header is queued and the commit settled with no
+  request running and no poll. The waker holds the command channel weakly, so
+  it keeps no engine alive.
 - **The n-gram table goes first.** While a prefill's n-gram gather is pending
   the tier issues no new request; one already issued finishes its window.
   Decode gathers do not hold the tier: they are small, and the tier keeps at

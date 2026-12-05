@@ -6,9 +6,11 @@
 //! read back is the same blob, its source given up only when the header
 //! commits the file; a file torn, corrupt or foreign is never restored; a
 //! spill's source keeps its bytes when the spill fails or is abandoned; the
-//! n-gram table's prefill gathers go before the tier's IO; and a restore is
+//! n-gram table's prefill gathers go before the tier's IO; a restore is
 //! fed onto the device in order, a slice of the move-in pace at a time
-//! (GitHub #309).
+//! (GitHub #309); and a spill from KV-RAM hands the writer every window at
+//! once, wakes the engine as it lands, and gives way with its source kept
+//! (GitHub #828).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -330,6 +332,90 @@ fn a_discarded_spill_deletes_its_file_and_frees_its_source() {
     advance_until(&rig, |rig| files_in(rig).is_empty());
     assert!(files_in(&rig).is_empty(), "its file is deleted once its writes drained");
     assert!(rig.compute.restore(1, 64).is_err(), "the KV-RAM span went with the discard, not back to the map");
+}
+
+// ── GitHub #828: a spill from KV-RAM runs at the disk's speed ───────────────
+
+/// A waker counting its calls.
+fn counting_waker(rig: &Rig) -> Arc<AtomicU64> {
+    let woken = Arc::new(AtomicU64::new(0));
+    let wake = Arc::clone(&woken);
+    rig.compute.set_transfer_waker(Arc::new(move || {
+        wake.fetch_add(1, Ordering::SeqCst);
+    }));
+    woken
+}
+
+/// Wait, advancing nothing, until `woken` has counted `calls`, or 5 s pass.
+fn until_woken(woken: &AtomicU64, calls: u64) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while woken.load(Ordering::SeqCst) < calls && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(woken.load(Ordering::SeqCst), calls, "the waker was called {calls} times");
+}
+
+#[test]
+fn a_kv_ram_spill_hands_the_writer_every_window_at_once_and_commits_on_its_wakes() {
+    // Six windows. One advance hands all six to the writer; each wakes the
+    // engine as it lands; the advance on the sixth wake queues the header,
+    // which wakes it once more; the advance on that wake commits the file.
+    // Three advances in all, none but the first without a wake.
+    let rig = new_rig("kvram-together");
+    let twin = new_rig("kvram-together-twin");
+    for r in [&rig, &twin] {
+        prefill(&r.compute, 4);
+        decode(&r.compute, 4, 2);
+    }
+    rig.compute.evict(4).unwrap();
+    let woken = counting_waker(&rig);
+    let blob = DiskBlob::Live(4);
+    rig.compute.disk_spill(blob, DiskSource::KvRam, live_meta()).unwrap();
+    assert!(rig.compute.disk_advance().is_empty());
+    until_woken(&woken, 6);
+    assert!(rig.compute.disk_advance().is_empty(), "the header is written last");
+    until_woken(&woken, 7);
+    let ended = rig.compute.disk_advance();
+    assert_eq!(ended.len(), 1, "the third advance commits it: {ended:?}");
+    assert!(matches!(ended[0].outcome, DiskOutcome::Spilled { .. }), "{ended:?}");
+    rig.compute
+        .disk_restore(blob, DiskTarget::Sequence { request: 4, context_tokens: 64 })
+        .unwrap();
+    assert!(matches!(run(&rig.compute, blob).0, DiskOutcome::Restored { .. }));
+    assert_eq!(decode(&rig.compute, 4, 5), decode(&twin.compute, 4, 5), "and the file holds the same sequence");
+}
+
+#[test]
+fn a_withdrawn_kv_ram_spill_drops_its_queued_windows_and_has_its_span_back_when_reported() {
+    // Every window queued behind a pending gather, then the spill withdrawn
+    // for a live move: once the gather is done the windows are dropped
+    // unwritten, the file goes, and the spill is reported failed only once
+    // its span is back in KV-RAM, where the blob comes back onto the device
+    // from.
+    let rig = new_rig("withdraw");
+    let twin = new_rig("withdraw-twin");
+    for r in [&rig, &twin] {
+        prefill(&r.compute, 1);
+        decode(&r.compute, 1, 2);
+    }
+    rig.compute.evict(1).unwrap();
+    let blob = DiskBlob::Live(1);
+    let held = rig.gate.enter();
+    rig.compute.disk_spill(blob, DiskSource::KvRam, live_meta()).unwrap();
+    rig.compute.disk_advance();
+    rig.compute.disk_withdraw(blob);
+    drop(held);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut ended = Vec::new();
+    while ended.is_empty() && std::time::Instant::now() < deadline {
+        ended.extend(rig.compute.disk_advance());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(ended.len(), 1, "{ended:?}");
+    assert_eq!(ended[0].outcome, DiskOutcome::Failed { op: DiskOp::Write });
+    assert!(rig.compute.restore(1, 64).is_ok(), "the span was back when it was reported");
+    assert!(files_once_deleted(&rig).is_empty(), "the file went");
+    assert_eq!(decode(&rig.compute, 1, 5), decode(&twin.compute, 1, 5), "and the blob is the sequence's own");
 }
 
 // ── AC 22: the n-gram table goes first ──────────────────────────────────────

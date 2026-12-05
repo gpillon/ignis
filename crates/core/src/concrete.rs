@@ -189,7 +189,7 @@ use crate::retained_slot::{RetainedHolder, RetainedSkip, RetainedSlotLedger};
 use crate::scheduler::{
     CheckpointClaim, Compute, DecodeJob, DecodeOutcome, DiskBlob, DiskBlobMeta, DiskEvent, DiskOp, DiskOutcome,
     DiskSource, DiskTarget, KvRamEvent, KvRamMove, KvRamOutcome, Occupancy, PrefillJob, PrefillOutcome, RepairJob,
-    RetainedAt, Scheduler, SharedPrefixClaim, PendingToken,
+    RetainedAt, Scheduler, SharedPrefixClaim, PendingToken, TransferWaker,
 };
 use crate::structured::Verdict;
 use crate::types::{
@@ -857,6 +857,10 @@ pub struct ConcreteScheduler {
     /// 0045: one request per direction), by the blob each moves.
     spilling: Option<(DiskBlob, Spill)>,
     restoring: Option<(DiskBlob, Restore)>,
+    /// Writes for retained state withdrawn for a live move (GitHub #828),
+    /// whose blob stays out of KV-RAM's ranking until the backend reports its
+    /// span back.
+    withdrawn: Vec<(DiskBlob, RetainedBlob)>,
     /// The live move into KV-RAM and the one out of it under way, a window
     /// at a time (GitHub #309): at most one each way, and none into the
     /// device beside a restore from the disk.
@@ -873,6 +877,9 @@ pub struct ConcreteScheduler {
     /// The model thread's wall time in the last advance's transfer passes
     /// (GitHub #309): what pumping the moves cost it, apart from the link.
     transfer_pass_micros: u64,
+    /// The device checkpoint KV-RAM last kept room standing for and its
+    /// blob's bytes (GitHub #828), so the leaf is asked its size once.
+    standing_for: Option<(crate::checkpoint::CheckpointId, u64)>,
 }
 
 impl ConcreteScheduler {
@@ -962,12 +969,14 @@ impl ConcreteScheduler {
                 .then(|| DiskTier::new(config.kv_disk_capacity_bytes, config.retained_interactive_ttl)),
             spilling: None,
             restoring: None,
+            withdrawn: Vec::new(),
             kv_ram_out: None,
             kv_ram_in: None,
             disk_writes_paused_until: None,
             moves_out_paused_until: None,
             disk_refusing: false,
             transfer_pass_micros: 0,
+            standing_for: None,
             config,
             compute,
             request_ids: RequestIds::default(),
@@ -1753,6 +1762,71 @@ impl ConcreteScheduler {
             self.forget_kv_ram_blob(entry, events);
         }
         true
+    }
+
+    /// KV-RAM keeps room standing for the checkpoint the device would push
+    /// to it next (GitHub #828, ADR 0045): the room that push would make
+    /// through the disk, made ahead through the same write. The push then
+    /// takes its room at once, with no write on its path, where it would be
+    /// the bet given up while the write's file commits
+    /// ([`Self::make_kv_ram_room_for_retained`]).
+    ///
+    /// Asked at the end of every advance once the device has no retained
+    /// slot free, so the next publish or capture that lands pushes, and what
+    /// it pushes is [`CheckpointPool::retained_slot_victim`]'s pick. One write
+    /// at a time: the first entry that push would send to the disk, and only
+    /// when the disk takes it without deleting a file for it. Nothing is
+    /// given up ahead of need: a write refused, busy, given way or failed
+    /// leaves its blob in KV-RAM, and what the push gives up it gives up when
+    /// it comes, as it always did.
+    fn keep_room_standing(&mut self, events: &mut Vec<SchedEvent>) {
+        if self.disk.is_none()
+            || self.spilling.is_some()
+            || self.retained.capacity() == 0
+            || self.retained.in_use() < self.retained.capacity()
+            || self.checkpoints.tiers().below(ReuseSource::Device) != Some(ReuseSource::KvRam)
+        {
+            return;
+        }
+        let claimed = self.claimed_device_checkpoints();
+        let Some(next) = self.checkpoints.retained_slot_victim(&claimed) else {
+            return;
+        };
+        let bytes = match self.standing_for {
+            Some((id, bytes)) if id == next.id => bytes,
+            _ => {
+                let Ok(bytes) = self.compute.checkpoint_snapshot_size(next.publisher) else {
+                    return;
+                };
+                self.standing_for = Some((next.id, bytes));
+                bytes
+            }
+        };
+        // The push's own two questions, in its order: the bytes, then a span
+        // long enough.
+        let now = self.now();
+        let Some(victims) = self.host.plan_retained_room(bytes, next.class, next.used_at, now) else {
+            return;
+        };
+        let victim = match victims.first() {
+            Some(&victim) => victim,
+            None if self.compute.host_blob_fits(bytes) => return,
+            None => match self.host.next_retained_victim_below(next.class, next.used_at, now) {
+                Some(victim) => victim,
+                None => return,
+            },
+        };
+        let Some(entry) = self.host.retained(victim) else {
+            return;
+        };
+        let file = disk_file_bytes(entry.bytes);
+        let room = self
+            .disk
+            .as_ref()
+            .and_then(|disk| disk.plan_retained_room(file, entry.owner, entry.used_at, now));
+        if room.is_some_and(|files| files.is_empty()) {
+            self.demote_retained(victim, RoomFor::Retained, events);
+        }
     }
 
     /// A KV-RAM entry already out of the tier's budget: drop what names it,
@@ -4355,7 +4429,7 @@ impl ConcreteScheduler {
                 self.refuse_disk_write(bytes, events);
                 return Moved::Nothing;
             }
-            self.give_way_to_live_move(events);
+            self.give_way_to_live_move();
         }
         if !self.make_disk_room_for_live(bytes, events) {
             return Moved::Nothing;
@@ -4464,24 +4538,21 @@ impl ConcreteScheduler {
 
     /// A retained blob KV-RAM is writing to the disk to make room for other
     /// retained state gives way to a live move that needs the disk (GitHub
-    /// #765, ADR 0045): the write is abandoned and the blob is given up, as
-    /// retained state always may be (ADR 0029), since an abandoned spill lets
-    /// its source go ([`Compute::disk_discard`]). The disk's ledger takes its
-    /// charge back now; KV-RAM's span comes back once the backend's writes
-    /// of it drain. Returns whether a write gave way.
-    fn give_way_to_live_move(&mut self, events: &mut Vec<SchedEvent>) -> bool {
+    /// #765, ADR 0045): the write is withdrawn, its windows not yet written
+    /// dropped, and the disk's ledger takes its charge back now. The blob
+    /// stays in KV-RAM (GitHub #828): nothing needed its room yet. It ranks
+    /// again once the backend reports its span back ([`Self::disk_event`]).
+    /// Returns whether a write gave way.
+    fn give_way_to_live_move(&mut self) -> bool {
         let Some((disk_blob, Spill::Retained { blob, room_for: RoomFor::Retained })) = self.spilling else {
             return false;
         };
         self.spilling = None;
-        self.compute.disk_discard(disk_blob);
+        self.compute.disk_withdraw(disk_blob);
         if let Some(disk) = self.disk.as_mut() {
             disk.end_landing(disk_blob);
         }
-        self.host.end_move_retained(blob);
-        if let Some(entry) = self.host.discard_retained(blob) {
-            self.forget_kv_ram_blob(entry, events);
-        }
+        self.withdrawn.push((disk_blob, blob));
         true
     }
 
@@ -4733,6 +4804,19 @@ impl ConcreteScheduler {
             match event.outcome {
                 DiskOutcome::Restored { micros } => self.restored(restore, micros, events),
                 _ => self.restore_failed(restore, events),
+            }
+            return;
+        }
+        // A withdrawn write's blob has its span back: it ranks again. One
+        // discarded meanwhile (its lineage superseded it) let go of a span the
+        // backend did not hold then, so it goes now.
+        if let Some(at) = self.withdrawn.iter().position(|&(blob, _)| blob == event.blob) {
+            let (disk_blob, blob) = self.withdrawn.swap_remove(at);
+            self.host.end_move_retained(blob);
+            if self.host.retained(blob).is_none()
+                && let DiskBlob::Checkpoint(publisher) = disk_blob
+            {
+                self.compute.release_checkpoint(publisher);
             }
         }
         // Anything else is a transfer this scheduler already abandoned.
@@ -6329,12 +6413,17 @@ impl Scheduler for ConcreteScheduler {
         // restores instead of re-prefilling.
         self.restore_pass(&mut events);
 
+        self.keep_room_standing(&mut events);
         self.report_retained_slots(&mut events);
         events
     }
 
     fn is_idle(&self) -> bool {
         self.in_flight() == 0
+    }
+
+    fn set_transfer_waker(&mut self, waker: TransferWaker) {
+        self.compute.set_transfer_waker(waker);
     }
 
     fn model_id(&self) -> &str {

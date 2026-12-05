@@ -1440,9 +1440,10 @@ fn a_write_for_retained_state_gives_way_to_a_live_move_that_needs_the_disk() {
     // I, Interactive, needs 63: P's checkpoint and A's move cover it. P's
     // checkpoint goes first, and KV-RAM starts sending X's blob to the disk
     // to take it, too late for it. A can only go to the disk: the write for
-    // retained state gives way, X's blob goes, A's file starts in the advance
-    // I arrives, and I enters once it commits. Before #765 A waited for X's
-    // file, and I entered a write later.
+    // retained state gives way, A's file starts in the advance I arrives, and
+    // I enters once it commits. X's blob stays in KV-RAM. Before #765 A waited
+    // for X's file, and I entered a write later; before #828 X's blob went
+    // with the write.
     let compute = Arc::new(
         MockCompute::with_sections(MockSections { image_bytes: 1, bytes_per_token: 1 })
             .with_disk(FakeDisk::with_room(1 << 30)),
@@ -1465,12 +1466,14 @@ fn a_write_for_retained_state_gives_way_to_a_live_move_that_needs_the_disk() {
         vec![(DiskBlob::Checkpoint(x), DiskSource::KvRam), (DiskBlob::Live(a), DiskSource::Device)],
         "X's write started for P's checkpoint, and A's in the advance I arrived"
     );
-    assert_eq!(compute.disk_discards(), vec![DiskBlob::Checkpoint(x)], "X's write gave way to A's");
-    assert_eq!(run.sched.host().retained_count(), 0, "and X's blob went with it");
+    assert_eq!(compute.disk_withdrawals(), vec![DiskBlob::Checkpoint(x)], "X's write gave way to A's");
+    assert!(compute.disk_discards().is_empty(), "nothing was deleted for it");
+    assert_eq!(run.sched.host().retained_count(), 1, "and X's blob stays in KV-RAM");
     run.step();
     assert_eq!(run.state(i), Some(RequestState::Running), "I entered once A's file committed");
     run.to_idle();
-    assert!(!compute.disk_files().contains_key(&DiskBlob::Checkpoint(x)), "X never reached the disk");
+    let x_held = run.sched.checkpoint_pool().entries().iter().any(|e| e.publisher == x);
+    assert!(x_held, "X's checkpoint is still held");
     for (r, max) in [(a, 476), (p, 100), (i, 1000)] {
         assert_eq!(run.tokens(r), expected(&compute, r, max), "{r} generated all of it, unbroken");
     }

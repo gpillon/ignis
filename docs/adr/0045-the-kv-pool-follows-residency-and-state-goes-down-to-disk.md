@@ -108,9 +108,15 @@ never waits for a file to commit. How the modules carry it out is in
   spill displaces only what ranks below it.
 - **A write holds back a live move only when it makes that move's room**: a retained blob KV-RAM sends to the disk
   for a live victim does; one sent to make room for retained state does not, and gives way to a live move that needs
-  the disk and that the disk then takes, its blob given up, since a bet never makes certain work wait (ADR 0029). A
-  move whose KV-RAM room is still being written out waits for it, and counts for no admission meanwhile.
-- **Lazy**: a blob reaches disk only when the tier above gives it up, never as a copy of state still resident.
+  the disk and that the disk then takes, its blob kept in KV-RAM, since a bet never makes certain work wait (ADR
+  0029). A move whose KV-RAM room is still being written out waits for it, and counts for no admission meanwhile.
+- **Lazy, one push ahead**: a blob reaches disk only when the tier above gives it up, never as a copy of state still
+  resident. The one exception is ahead of a push: while the device has no retained slot free, KV-RAM keeps room
+  standing for the checkpoint the device would push to it next, by starting the write that push would start, when
+  the disk takes the blob without deleting a file. A push then never waits on a write. Nothing is given up ahead of
+  it: a write refused, given way or failed leaves its blob in KV-RAM.
+- **A write from KV-RAM runs at the disk's speed and lands with no request running**; a write from the device is
+  paced by the advances, as a move is.
 - **The budget is a ceiling, not a reservation**: nothing is preallocated, and a write that would cross the
   volume's margin, or that fails, is refused with the blob left where it was. The tier never refuses a start: it
   is a cache, like the n-gram one.
@@ -152,7 +158,10 @@ never waits for a file to commit. How the modules carry it out is in
 - **Raising the in-flight cap so that a burst beyond the lanes queues.** That changes HTTP backpressure, is not a
   tier decision, and is left to the owner.
 - **Writing to disk eagerly**, at request end or on every spill. It writes state that may never be needed and wears
-  the drive.
+  the drive. The one write made ahead is the one the device's next push would make.
+- **Copying KV-RAM's lowest blobs to the disk while they stay in KV-RAM**, so a push drops a copy at once. A state in
+  two tiers breaks the one tier each entry is ledgered in, and on the card a hit from the disk costs the first token
+  what a hit from KV-RAM does.
 - **Restoring disk to KV-RAM to device.** It needs arena room the host does not have, and it is still one PCIe
   crossing.
 - **One preallocated arena file for the disk.** NTFS zero-fills up to any write past the valid data length, and

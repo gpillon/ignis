@@ -31,14 +31,27 @@ and, from 0.11.3, on Qwen4-35B-A3B, 16,384 on the 27B) over re-prefilling.
   request whose file is refused is prefilled again from its tokens.
 - The model thread never waits on the disk: a move is a few steps during
   which the other lanes keep decoding, and a Flash-Next prefill's n-gram
-  reads go before the tier's.
+  reads go before the tier's. From 0.11.3 a write from KV-RAM runs at the
+  disk's speed, not a window a step, and finishes with no request running
+  (0.11.2 left one still under way at a request's end until the next
+  request).
+- From 0.11.3 KV-RAM keeps room for the prompt checkpoint the device will
+  move down next: once the device's retained slots are full, the state that
+  move would send to the disk is written there ahead, when the disk can take
+  it without deleting a file, so the checkpoint finds its room at once.
+  0.11.2 dropped it when its room had to come through a write to the disk,
+  so a long prompt sent again could resume only from a shorter match.
+  KV-RAM so holds up to one checkpoint less, which the disk holds instead.
+  Two checkpoints moved down within one write (several requests reaching
+  their checkpoints in the same step) can still cost the second.
 - When the device, KV-RAM and the disk are all full of live work, a new
   request waits in the queue until room returns: nothing is refused or loses
   work for it (the in-flight cap's 503 is unchanged).
 - A live sequence's move comes before retained state's: when the disk is
   writing a prompt checkpoint only to make room in KV-RAM for other retained
   state, a live sequence that has to go to the disk, and that the disk can
-  take, is written first and that checkpoint is dropped; one moving into
-  KV-RAM waits for the space the checkpoint's file frees.
+  take, is written first; from 0.11.3 that checkpoint stays in KV-RAM
+  (0.11.2 dropped it). One moving into KV-RAM waits for the space the
+  checkpoint's file frees.
 - With metrics on (the default) the tier is `tier="disk"` on the retained-state series and
   `ignis_kv_disk_*` (bytes, spills, failures); the Monitor shows a Disk row.

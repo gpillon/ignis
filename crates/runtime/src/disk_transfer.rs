@@ -17,7 +17,11 @@
 //!   window's CRC -- commits the file; only then is it released.
 //! - **A spill from KV-RAM** writes straight from the blob's span (aligned,
 //!   since the arena places blobs on 4 KiB boundaries), and the span is the
-//!   transfer's until the commit, which frees it.
+//!   transfer's until the commit, which frees it. Its windows go to the
+//!   writer together, so it runs at the disk's speed rather than a window an
+//!   advance, and each of them and its header page wakes the engine when it
+//!   lands, so a spill that outlives its request commits with none running
+//!   (GitHub #828).
 //! - **A restore** allocates its sequence at once (the scheduler charged it),
 //!   reads and checks the header page, then reads each window into a slot,
 //!   checks its CRC and feeds it to the leaf's windowed restore -- in window
@@ -28,22 +32,26 @@
 //!   bytes reach the device.
 //!
 //! A transfer that ends any other way than committing is **drained** before
-//! anything it touches is let go: its copies' fences and its IO requests'
-//! tickets are polled to completion, then its slots come back, its sequence
-//! is released and its file deleted. The one wait the model thread ever pays
-//! is on a cancelled restore's copies already issued into the sequence it is
-//! about to release -- PCIe, never the disk.
+//! anything it touches is let go: its IO requests not yet started are
+//! dropped, its copies' fences and the rest of its tickets are polled to
+//! completion, then its slots come back, its sequence is released and its
+//! file deleted. A spill **withdrawn** for a live move (GitHub #828) keeps its
+//! KV-RAM span, which goes back where it came from once drained, and is
+//! reported then as a spill that failed. The one wait the model thread ever
+//! pays is on a cancelled restore's copies already issued into the sequence
+//! it is about to release -- PCIe, never the disk.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use ignis_artifact::{AlignedBuffer, DirectReader, DirectWriter};
 use ignis_core::scheduler::{DiskBlob, DiskBlobMeta, DiskEvent, DiskOp, DiskOutcome, DiskSource, DiskTarget};
 use ignis_core::{ComputeError, RequestId};
 
-use crate::kv_disk::{self, BlobKind, Bytes, DiskStore, FileHeader, Job, Ticket, HEADER_BYTES};
+use crate::kv_disk::{self, BlobKind, Bytes, DiskStore, FileHeader, Job, JobControl, Ticket, HEADER_BYTES};
 use crate::{LiveSequence, RuntimeCompute, RuntimeError, StepLeaf, TransferWindow};
 
 /// A pinned staging window: [`kv_disk::WINDOW_BYTES`] of host memory on an
@@ -123,13 +131,27 @@ struct Transfer<L: StepLeaf> {
     /// checkpoint claim, whose file is a retained one.
     delete_file: bool,
     /// Whether a drained spill's KV-RAM span goes back where it came from:
-    /// yes for a spill that failed (the scheduler keeps its victim there), no
-    /// for one the scheduler discarded (its request ended), whose span is
-    /// let go with it.
+    /// yes for a spill that failed or was withdrawn (the scheduler keeps its
+    /// victim there), no for one the scheduler discarded (its request ended),
+    /// whose span is let go with it.
     return_source: bool,
+    /// Set once the transfer ends before its time: its IO requests not yet
+    /// started are dropped (GitHub #828).
+    cancel: Arc<AtomicBool>,
+    /// What a drained transfer reports once drained: a withdrawn spill's
+    /// failure, its source back.
+    report: Option<DiskOutcome>,
 }
 
 impl<L: StepLeaf> Transfer<L> {
+    /// What each IO request of this transfer is submitted under: its cancel
+    /// flag, and a wake for the requests of a spill from KV-RAM, which moves
+    /// on between advances (GitHub #828).
+    fn control(&self) -> JobControl {
+        let wake = matches!(self.kind, Kind::Spill { from: DiskSource::KvRam, .. });
+        JobControl { cancel: Some(Arc::clone(&self.cancel)), wake }
+    }
+
     fn window(&self, index: usize, window_bytes: u64) -> TransferWindow {
         let offset = index as u64 * window_bytes;
         TransferWindow {
@@ -148,6 +170,8 @@ pub(crate) struct DiskTier<L: StepLeaf> {
     pub(crate) files: HashMap<DiskBlob, DiskFile>,
     transfers: Vec<Transfer<L>>,
     draining: Vec<Transfer<L>>,
+    /// What drained transfers report at the next advance.
+    drained: Vec<DiskEvent>,
 }
 
 impl<L: StepLeaf> DiskTier<L> {
@@ -158,6 +182,7 @@ impl<L: StepLeaf> DiskTier<L> {
             files: HashMap::new(),
             transfers: Vec::new(),
             draining: Vec::new(),
+            drained: Vec::new(),
         }
     }
 
@@ -286,6 +311,8 @@ impl<L: StepLeaf> RuntimeCompute<L> {
             },
             delete_file: true,
             return_source: true,
+            cancel: Arc::new(AtomicBool::new(false)),
+            report: None,
         });
         Ok(blob_bytes)
     }
@@ -363,6 +390,8 @@ impl<L: StepLeaf> RuntimeCompute<L> {
             // retained one's stays (a claim never consumes).
             delete_file: matches!(blob, DiskBlob::Live(_)),
             return_source: true,
+            cancel: Arc::new(AtomicBool::new(false)),
+            report: None,
         });
         Ok(())
     }
@@ -381,6 +410,7 @@ impl<L: StepLeaf> RuntimeCompute<L> {
                     let transfer = tier.transfers.remove(i);
                     let blob = transfer.blob;
                     if !matches!(outcome, DiskOutcome::Spilled { .. } | DiskOutcome::Restored { .. }) {
+                        transfer.cancel.store(true, Ordering::Release);
                         tier.draining.push(transfer);
                     }
                     events.push(DiskEvent { blob, outcome });
@@ -391,6 +421,7 @@ impl<L: StepLeaf> RuntimeCompute<L> {
         // A failure's resources are let go as soon as its ops have drained,
         // which for most is now.
         self.drain(tier);
+        events.append(&mut tier.drained);
         events
     }
 
@@ -409,6 +440,18 @@ impl<L: StepLeaf> RuntimeCompute<L> {
         }
         if let Some(file) = tier.files.remove(&blob) {
             tier.store.io.submit(Job::Delete { path: file.path });
+        }
+    }
+
+    pub(crate) fn tier_withdraw(&self, blob: DiskBlob) {
+        let mut guard = self.disk.lock().unwrap();
+        let Some(tier) = guard.as_mut() else {
+            return;
+        };
+        if let Some(at) = tier.transfers.iter().position(|t| t.blob == blob) {
+            let mut transfer = tier.transfers.remove(at);
+            transfer.report = Some(DiskOutcome::Failed { op: DiskOp::Write });
+            self.abandon(tier, transfer, true);
         }
     }
 
@@ -433,6 +476,7 @@ impl<L: StepLeaf> RuntimeCompute<L> {
     /// its pages are anyone else's.
     fn abandon(&self, tier: &mut DiskTier<L>, mut transfer: Transfer<L>, delete_file: bool) {
         transfer.delete_file = delete_file;
+        transfer.cancel.store(true, Ordering::Release);
         if let Kind::Restore { sequence, .. } = &mut transfer.kind {
             // A fed slice's slot is let go with the rest, once the copy that
             // reads it has landed.
@@ -517,6 +561,9 @@ impl<L: StepLeaf> RuntimeCompute<L> {
                 tier.files.remove(&transfer.blob);
                 tier.store.io.submit(Job::Delete { path: transfer.path });
             }
+            if let Some(outcome) = transfer.report {
+                tier.drained.push(DiskEvent { blob: transfer.blob, outcome });
+            }
         }
     }
 
@@ -553,13 +600,14 @@ impl<L: StepLeaf> RuntimeCompute<L> {
                             let Kind::Spill { writer: Some(writer), .. } = &tier.transfers[i].kind else {
                                 unreachable!("a spill holds its writer until it ends");
                             };
-                            let ticket = tier.store.io.submit(Job::Write {
+                            let job = Job::Write {
                                 file: Arc::clone(writer),
                                 offset: HEADER_BYTES as u64 + window.offset,
                                 bytes,
                                 crc_len: window.bytes as usize,
                                 copy_from: None,
-                            });
+                            };
+                            let ticket = tier.store.io.submit_with(job, tier.transfers[i].control());
                             keep.push_back(Op::Writing { index, slot: Some(slot), ticket });
                         }
                         Err(_) => {
@@ -619,8 +667,11 @@ impl<L: StepLeaf> RuntimeCompute<L> {
             return self.copy_spill_slice(tier, i);
         }
 
-        // One new window.
-        if transfer.issued < transfer.windows {
+        // Every window not yet issued, in order, to the writer at once
+        // (GitHub #828): the disk's speed, not a window an advance. A window
+        // that needs a staging slot and finds none waits for the next advance.
+        while tier.transfers[i].issued < tier.transfers[i].windows {
+            let transfer = &tier.transfers[i];
             let index = transfer.issued;
             let window = transfer.window(index, window_bytes);
             match from {
@@ -650,13 +701,14 @@ impl<L: StepLeaf> RuntimeCompute<L> {
                     let Kind::Spill { writer: Some(writer), .. } = &tier.transfers[i].kind else {
                         unreachable!("a spill holds its writer until it ends");
                     };
-                    let ticket = tier.store.io.submit(Job::Write {
+                    let job = Job::Write {
                         file: Arc::clone(writer),
                         offset: HEADER_BYTES as u64 + window.offset,
                         bytes,
                         crc_len: window.bytes as usize,
                         copy_from,
-                    });
+                    };
+                    let ticket = tier.store.io.submit_with(job, tier.transfers[i].control());
                     tier.transfers[i].ops.push_back(Op::Writing { index, slot, ticket });
                     tier.transfers[i].issued += 1;
                 }
@@ -736,7 +788,7 @@ impl<L: StepLeaf> RuntimeCompute<L> {
     /// Every window landed: queue the header page, with every CRC.
     fn write_header(&self, tier: &mut DiskTier<L>, i: usize) -> Option<DiskOutcome> {
         let transfer = &mut tier.transfers[i];
-        let Kind::Spill { writer: Some(writer), meta, crcs, header, .. } = &mut transfer.kind else {
+        let Kind::Spill { writer: Some(writer), meta, crcs, .. } = &transfer.kind else {
             unreachable!("a spill holds its writer until it ends");
         };
         let page = FileHeader {
@@ -763,14 +815,18 @@ impl<L: StepLeaf> RuntimeCompute<L> {
             ptr: buffer.as_mut_slice().as_mut_ptr(),
             len: HEADER_BYTES,
         };
-        let ticket = tier.store.io.submit(Job::Write {
+        let job = Job::Write {
             file: Arc::clone(writer),
             offset: 0,
             bytes,
             crc_len: 0,
             copy_from: None,
-        });
-        *header = Some((buffer, ticket));
+        };
+        let control = transfer.control();
+        let Kind::Spill { header, .. } = &mut transfer.kind else {
+            unreachable!("a spill");
+        };
+        *header = Some((buffer, tier.store.io.submit_with(job, control)));
         None
     }
 
