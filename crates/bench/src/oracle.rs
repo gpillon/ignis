@@ -129,11 +129,13 @@ impl FixturePrompt {
 
 /// How a fixture's recorder rendered its prompts (flash-next-layout.md §11).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FixtureRender {
-    /// The chat template and the revision it came from.
-    pub template: String,
-    pub enable_thinking: bool,
-    pub add_generation_prompt: bool,
+#[serde(untagged)]
+pub enum FixtureRender {
+    /// With a chat template: its name and the revision it came from.
+    Template { template: String, enable_thinking: bool, add_generation_prompt: bool },
+    /// With the encoder published beside the model, which has no template
+    /// that renders it (Qwen4-35B-A3B): the encoding's name.
+    Encoder { encoding: String, reasoning_effort: String, add_generation_prompt: bool },
 }
 
 /// The canary oracle fixture: `oracle record`'s output, `oracle compare`'s
@@ -903,9 +905,11 @@ mod tests {
     fn a_flash_next_fixture_parses_and_writes_back_whole() {
         let fixture = Fixture::from_json(FLASH_NEXT_FIXTURE).expect("parse");
         assert_eq!(fixture.reference.as_deref(), Some("quantized"));
-        let render = fixture.render.as_ref().expect("render");
-        assert_eq!(render.template, "chat_template.jinja@de4b8e4");
-        assert!(!render.enable_thinking && render.add_generation_prompt);
+        let template = "chat_template.jinja@de4b8e4".to_string();
+        assert_eq!(
+            fixture.render,
+            Some(FixtureRender::Template { template, enable_thinking: false, add_generation_prompt: true })
+        );
         let prompt = &fixture.prompts[0];
         assert_eq!(prompt.prompt_token_ids.as_deref(), Some(&[1, 2, 3, 4][..]));
         assert_eq!(prompt.bf16_argmax.as_deref(), Some(&[11, 12, 13][..]));
@@ -913,6 +917,25 @@ mod tests {
         let rewritten: serde_json::Value =
             serde_json::from_str(&fixture.to_json().expect("serialize")).expect("json");
         assert_eq!(rewritten, original, "no field of flash-next-layout.md §11 is dropped");
+    }
+
+    /// GitHub #804: Qwen4-35B-A3B's converter renders with the model's own
+    /// encoder and names that, where Flash-Next's names a template.
+    #[test]
+    fn a_fixture_rendered_by_an_encoder_names_the_encoding() {
+        let text = FLASH_NEXT_FIXTURE.replace(
+            r#"{"template": "chat_template.jinja@de4b8e4", "enable_thinking": false, "add_generation_prompt": true}"#,
+            r#"{"encoding": "segments", "reasoning_effort": "off", "add_generation_prompt": true}"#,
+        );
+        let fixture = Fixture::from_json(&text).expect("parse");
+        let (encoding, reasoning_effort) = ("segments".to_string(), "off".to_string());
+        assert_eq!(
+            fixture.render,
+            Some(FixtureRender::Encoder { encoding, reasoning_effort, add_generation_prompt: true })
+        );
+        let original: serde_json::Value = serde_json::from_str(&text).expect("json");
+        let rewritten: serde_json::Value = serde_json::from_str(&fixture.to_json().expect("serialize")).expect("json");
+        assert_eq!(rewritten, original);
     }
 
     /// The prompt a canary is fed: the fixture's own rendered tokens when it

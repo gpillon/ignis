@@ -473,6 +473,10 @@ Top level adds `"render": {"template": "chat_template.jinja@de4b8e4…",
 "enable_thinking": false, "add_generation_prompt": true}` and
 `"reference": "quantized"`. `model` is `qwen3.8-flash-next-ignis`.
 
+Qwen4-35B-A3B's is `g1_qwen4_35b_a3b.json`: its `render` names the encoder that
+made the prompts, `{"encoding": "segments", "reasoning_effort": "off",
+"add_generation_prompt": true}`, as that model's published template is not rendered.
+
 ## 12. Routing traces and traffic
 
 `traces/<domain>/` for every domain of the test chunks (`chat`, `code`, `prose`, `en`,
