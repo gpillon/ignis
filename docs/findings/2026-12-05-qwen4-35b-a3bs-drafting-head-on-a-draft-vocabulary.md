@@ -44,13 +44,14 @@ the MTP head, 2.77 and 2.76 with DFlash2, the MTP head's loss all on the Japanes
 round's extra columns cost more than the head: a 3-column MTP pass spans 30% more than a plain round and an 8-column
 DFlash2 pass 74% more. The captures after ran with no build beside them; before, another session's cargo build ran.
 
-**Another open-source engine.** Read in its source (its Qwen4 path; hidden 2,048 and a Q8_0 head, so its 2-bit
-screens of the head, built for 2,560, do not run for this model): both drafters score a draft vocabulary, a list of
+**Another open-source engine.** Read in its source (its Qwen4 path; hidden 2,048 and a Q8_0 head; its 2-bit
+screens of the head are gated on the hidden width and, inferred from the gates, built for 2,560, so they do not run for
+this model): both drafters score a draft vocabulary, a list of
 40,282 base ids (a frequency subset of another model's carried by token string) plus context rows; the MTP head's rows
 are gathered into a compact copy and scored exactly, DFlash2's read in place through an id map, each logit the whole
 head's. The MTP head reads a second tier of 65,774 ids for 32 rounds after a token only that tier holds. Its context
-rows are shared by every conversation (DFlash2: a 1,024-row ring, never reset; MTP: 512 rows cleared by any request's
-start). It also aligns the MTP head after a verify round with a key/value catch-up over the window and the layer and
+rows are shared by every conversation (DFlash2: a 1,024-row ring, never reset; MTP: 512 rows its request start
+clears, any slot's request by its call sites, inferred). It also aligns the MTP head after a verify round with a key/value catch-up over the window and the layer and
 head on the last accepted row only, where ours runs the head's layer and head over every column.
 
 **Tokens a round with each list** (`crates/core/tests/flash_next_speculative_gpu.rs`
@@ -71,7 +72,8 @@ prompts and four reference windows; in brackets, written tokens outside the list
 On the corpus's ids alone about a tenth of the written tokens fell outside the list, more than its coverage of the
 corpus's held-out text (98-99% on chat and code) promised, and the drafters committed 6% and 8% fewer tokens a round:
 a missed token ends a DFlash2 path at that draft. A byte-level BPE numbers its tokens in the order it learned their
-merges, the most frequent first, so the tokenizer's first ids are a frequency list the artifact already holds:
+merges, the most frequent first (Qwen4-35B-A3B's `tokenizer.json`: merge i makes id 256 + i), so the tokenizer's
+first ids are a frequency list the artifact already holds:
 with them the drafts are within the runs' spread of the whole head's. Japanese is drafted least: its tokens sit in
 the tokenizer's extended range (35-45 of 256 written tokens outside every list up to 100,000). The context rows win
 back about half of what the narrow list lost, and move the shipped list by 1-2% either way.
@@ -80,7 +82,8 @@ back about half of what the narrow list lost, and move the shipped list by 1-2% 
 the same text in BF16 KV and within the near-tie rule under hq-e8-2b, and spec-on against spec-off within it, at one
 lane, three lanes and a Japanese request. In BF16 KV at three lanes the state a probe reads after the drafts parts
 from the draft-free run's, on the whole head exactly as on the list (MTP lane 0, 245,036 of 248,320 logits; DFlash2
-lanes 0 and 2): the round's, not the list's. The existing tests run three lanes only with the MTP head at three
+lanes 0 and 2): the round's, not the list's, and inferred to predate #829, whose path without a list is unchanged
+(identical device code), though it was not run on 554f9a5f itself. The existing tests run three lanes only with the MTP head at three
 drafts, where it holds. A conversation moved to KV-RAM or KV-disk and back still drafts as it does alone through the
 server, whose loads take the list (`live_moves_gpu`'s Qwen4-35B-A3B legs).
 

@@ -586,12 +586,13 @@ head, as before
 
 The list is every token of the corpus the MTP head was converted on (code and
 documentation, chat turns, English, Italian and Chinese text, maths, German and
-Japanese test text), the tokenizer's 65,536 most frequent tokens and every
-special token of the model's tokenizer, the tool call's among them. The verify round still reads the whole head, so the list
+Japanese test text), the first 65,536 of the tokenizer's tokens (it numbers them
+in the order it learned them, the most common first) and every special token of
+the model's tokenizer, the tool call's among them. The verify round still reads the whole head, so the list
 changes no answer: greedy output is the spec-off text up to near-ties, as before.
 A token outside the list is still written; it is only never drafted, so a text
-made mostly of such tokens drafts less: Japanese, whose tokens the list holds
-least, drafts about 5% fewer tokens a round with the head. On the RTX 5090 the
+made mostly of such tokens drafts less, as Japanese, whose tokens the list holds
+least, can. On the RTX 5090 the
 list takes about 0.4 ms off each round of the MTP head and 0.2 ms off each of
 DFlash2's, with the drafts within a few percent of the whole head's
 ([finding](../../findings/2026-12-05-qwen4-35b-a3bs-drafting-head-on-a-draft-vocabulary.md)). The start's

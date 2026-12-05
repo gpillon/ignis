@@ -1146,7 +1146,11 @@ fn listed_engine(kv_format: KvFormat, backend: SpeculativeBackend, draft_tokens:
     let options =
         EngineOptions { max_context_tokens: 8192, kv_format, speculation: Some(speculation), ..EngineOptions::default() };
     match FlashNextEngine::load_artifact(&path, options) {
-        Ok(engine) => Some(engine),
+        Ok(engine) => {
+            // The list's rows, ring and selection are on the plan's drafter line, byte for byte.
+            assert_eq!(engine.reserved(), engine.planned(), "{backend:?} {head:?}: the load holds what its plan laid out");
+            Some(engine)
+        }
         Err(e) => {
             gpu_profile::skip_or_fail(&format!("load {} with its {backend:?} drafter: {e}", path.display()));
             None

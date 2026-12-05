@@ -21,6 +21,8 @@
 #include "ignis_dflash2_topk.h"
 #include "ignis_fp8_linear.h"
 
+#include "ninfer/ops/argmax.h"
+
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -302,6 +304,24 @@ void tie_case() {
   const Run r = run_top(*v, h, x_dev, 2, 3);
   check(r.ids[0] == 17 && r.ids[1] == 2999 && r.ids[2] == 4321 && r.ids[3] == 17,
         "ties go to the smaller token id, not the list's order");
+  // The whole head's own argmax (the op the MTP head drafted with) over the same rows, the rest at
+  // -inf, takes the same twin.
+  std::vector<uint16_t> masked(logits.size(), 0xFF80);
+  for (int32_t t = 0; t < 2; ++t) {
+    for (int32_t id : ids) masked[static_cast<std::size_t>(t) * kVocab + id] = logits[static_cast<std::size_t>(t) * kVocab + id];
+  }
+  auto *d_masked = upload(masked);
+  int32_t *d_pick = nullptr;
+  cuda_ok(cudaMalloc(&d_pick, 2 * sizeof(int32_t)), "cudaMalloc pick");
+  const ninfer::Tensor all(d_masked, ninfer::DType::BF16, {kVocab, 2, 1, 1});
+  ninfer::Tensor picks(d_pick, ninfer::DType::I32, {2, 1, 1, 1});
+  ninfer::ops::argmax(all, picks, kVocab, nullptr);
+  cuda_ok(cudaDeviceSynchronize(), "sync");
+  const auto argmax = download(d_pick, 2);
+  check(argmax[0] == r.ids[0] && argmax[1] == r.ids[3], "the whole head's argmax takes the twin top-1 takes: " +
+                                                             std::to_string(argmax[0]) + ", " + std::to_string(argmax[1]));
+  cudaFree(d_masked);
+  cudaFree(d_pick);
   cudaFree(x_dev);
   cudaFree(h.device);
 }
