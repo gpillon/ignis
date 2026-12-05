@@ -165,8 +165,8 @@ constexpr int kHidden = static_cast<int>(kGeometry.hidden);
 constexpr int kWidth = kStreams * kHidden;
 constexpr int kRank = kHidden / 8;  // both models' mix rank
 // The rows up to which the overlap route folds a pending inject with no combine into its down launch
-// past one row (hc.cu's kInjectFoldRows, GitHub #823): Qwen4-35B-A3B's 4, Flash-Next's 3.
-constexpr int kInjectFoldRows = kHidden == 2048 ? 4 : 3;
+// past one row (hc.cu's kInjectFoldRows, GitHub #823): Qwen4-35B-A3B's 4, Flash-Next's 2.
+constexpr int kInjectFoldRows = kHidden == 2048 ? 4 : 2;
 constexpr double kEps = 1e-6;
 
 // The reference's weights: hc_norm and block_inject BF16, mix_down / mix_up as

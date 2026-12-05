@@ -381,7 +381,7 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
   };
   // GitHub #306, step 2: a sublayer's inject -- the MoE's with its combine -- is left pending and
   // applied by the next mix (fn_hc_mix_after: inside its down launch on the fused decode route at
-  // one row and, with no combine, on the overlap route up to three or four rows; past one row a
+  // one row and, with no combine, on the overlap route up to two or four rows; past one row a
   // combine and its inject in one launch first (GitHub #823); else on its own first, as it always
   // ran); the n-gram add and the end of the forward, which read the residual, flush it first. A
   // mix's injection weights alternate between two buffers, so no mix overwrites the weights its

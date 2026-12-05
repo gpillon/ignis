@@ -684,7 +684,7 @@ struct OverlapDims {
 // pays at two rows too (8.05 against 8.98) and loses at three (11.06 against 10.10); Qwen4-35B-A3B
 // pays at two and three (6.11 against 7.02, 7.40 against 8.04) and loses at four (9.42 against
 // 9.12) and at six to eight (14.83 against 12.95 at eight). kInjectFoldRows: folds_inject_in_overlap.
-using FlashNextOverlap = OverlapDims<2560, 320, 2, 3>;
+using FlashNextOverlap = OverlapDims<2560, 320, 2, 2>;
 using Qwen4Overlap = OverlapDims<2048, 256, 3, 4>;
 
 // hc_norm_down of `kRows` rows: its grid (rank / 8 down CTAs and a writer per stream), its values.
@@ -1416,8 +1416,8 @@ int32_t combine_inject(const Geometry &g, const PendingInject &pending, void *hi
 // (bench_flash_next_hc, 24 weight sets, three passes, us a mix after an inject, folded against
 // today's: Qwen4-35B-A3B 2 rows 7.32 against 8.09, 3 rows 8.43 against 9.12, 4 rows 9.69 against
 // 10.22, 5 rows 11.34 against 11.15, 8 rows 15.00 against 14.03; Flash-Next 2 rows 9.54 against
-// 10.08, 3 rows 11.12 against 11.24, 4 rows 12.71 against 12.54, 8 rows 20.59 against 18.47). Not
-// by the tests' reference (`overlap` false).
+// 10.08, 3 rows 11.12 against 11.24 but 11.30 against 11.21 in two passes more, 4 rows 12.71
+// against 12.54, 8 rows 20.59 against 18.47). Not by the tests' reference (`overlap` false).
 bool folds_inject_in_overlap(const Geometry &g, const HcWeights &w, const PendingInject &pending, int32_t rows,
                              bool overlap) {
   const int32_t fold_rows =

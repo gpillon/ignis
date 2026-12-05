@@ -60,7 +60,7 @@ struct PendingInject {
 // (fusion.h's HcNorm and Inject; past it the fold loses to the launches it saves) one down launch rebuilds each stream as the inject (and the
 // combine) would leave it and the up launch stores it, the combine's accumulator zeroed. Past one
 // row, while Inject is on (GitHub #823): an inject with no combine rides the overlap route's down
-// launch the same way up to four rows on Qwen4-35B-A3B and three on Flash-Next, and a combine and its
+// launch the same way up to four rows on Qwen4-35B-A3B and two on Flash-Next, and a combine and its
 // inject run in one launch before the mix, up to the decode route's rows. All of it the same bits
 // as ignis_moe_combine, fn_hc_inject and fn_hc_mix one after another, which is what runs anywhere
 // else. `inj` (this mix's) must not be `pending.inj`, nor `pending.y` the mix's x.
