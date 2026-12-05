@@ -50,16 +50,19 @@ below in RAM. The tables and the records are in `.scratch/810/`: `quiet-baseline
 | writing conversation, alone | 216.4 | 286.6 |
 | writing prose, alone | 216.7 | 259.4 |
 | writing, 4 requests at once | 561.3 | 604.9 |
-| agent requests, temperature 0 | 384.3 | 515.2 |
-| agent requests, temperature 1 | 411.7 | 431.4 |
+| agent requests, temperature 0 | 207.5 | 310.1 |
+| agent requests, temperature 1 | 207.3 | 285.5 |
 
 The first token of a short prompt takes 0.062 s; of 8,192 tokens, 0.958 s alone and 2.437 s with four requests at once;
 of 65,536 tokens, 7.84 s (MTP: 0.063, 0.993, 2.522 and 8.15 s). The recorded agent requests' first token takes 3.34 s,
 and 0.214 s when they are sent again and their prompts are reused.
 
+The agent rows are timed by the server's clock, from a request's first token to its end (an earlier version of this finding had
+the client's figures, which count a tool call as no tokens and so were inflated). `a32b7191` has no clock, so its two agent
+rows are those of `aa8fc41a` (the same kernels; two starts, spread 0.0-0.6%).
+
 **The clock's cost** (`aa8fc41a` against `a32b7191`): with no drafting, +0.3% to +0.7% in the single-request writing rows
-(the starts' spread is 0.2-0.5%), -0.2% at four lanes; under MTP, -1.3% to -1.7% on the four alone rows, -0.8% and -1.1% on the
-agent rows, and -0.7% at four lanes (inside the spread).
+(the starts' spread is 0.2-0.5%), -0.2% at four lanes (the agent rows cannot be compared: `a32b7191` has no clock); under MTP, -1.3% to -1.7% on the four alone rows, and -0.7% at four lanes (inside the spread).
 
 **What #819 gives** (`8ba07ffd` against `aa8fc41a`, whole card, whole n-gram table, tok/s):
 
@@ -70,16 +73,16 @@ agent rows, and -0.7% at four lanes (inside the spread).
 | writing conversation, alone | 217.4 to 283.9 (+30.6%) | 282.6 to 345.6 (+22.3%) |
 | writing prose, alone | 217.7 to 285.9 (+31.3%) | 254.8 to 311.2 (+22.1%) |
 | writing, 4 requests at once | 561.7 to 703.5 (+25.2%) | 602.2 to 750.9 (+24.7%) |
-| agent requests, temperature 0 | 386.4 to 500.4 (+29.5%) | 510.6 to 621.4 (+21.7%) |
-| agent requests, temperature 1 | 413.4 to 538.3 (+30.2%) | 425.6 to 518.1 (+21.7%) |
+| agent requests, temperature 0 | 207.6 to 269.2 (+29.7%) | 309.4 to 375.9 (+21.5%) |
+| agent requests, temperature 1 | 206.9 to 269.2 (+30.2%) | 284.9 to 347.0 (+21.8%) |
 
 Every first-token row is the same within the starts' spread (8,192 tokens 0.954 s, 65,536 tokens 7.83 s without drafting),
 except three of MTP's: the 8,192-token ones are 0.2% and 0.6% faster (one request, four at once), and the agent requests sent again 3.5% slower (0.103 to 0.106 s,
 the spread of the baseline's starts being 1.6%).
 
 **A 16 GB budget** (same two builds, the n-gram hot rows at 1 GiB, one run): with no drafting #819 gives +16.1% (code, 195.3
-to 226.8) to +22.7% (prose, 201.8 to 247.5) alone, +2.4% at four lanes (338.1 to 346.1) and +16.5% and +18.0% on the agent
-rows. Under MTP it gives +7.0% (code) to +16.3% (prose) alone, +1.7% at four lanes and +8% on the agent rows. First tokens
+to 226.8) to +22.7% (prose, 201.8 to 247.5) alone, +2.4% at four lanes (338.1 to 346.1) and +16.4% and +16.7% on the agent
+rows (184.8 to 215.2, 185.2 to 216.1). Under MTP it gives +7.0% (code) to +16.3% (prose) alone, +1.7% at four lanes and +6.5% and +7.0% on the agent rows (231.1 to 246.1, 216.7 to 231.8). First tokens
 are the same: 8,192 tokens 1.82 s, 65,536 tokens 14.2 s without drafting.
 
 **Where the time goes** (the budget the clock gives; each row a share of the round measured from outside):
