@@ -13,7 +13,7 @@
   [the baseline of #810 and its time budget](2026-12-05-qwen4-35b-a3b-baseline-and-what-the-round-kernels-of-819-give.md),
   [the image model's kernels on the 5090](2026-10-13-image-model-kernels-on-the-5090.md)
 - Superseded by: none
-- Summary: RTX 5090, Qwen4-35B-A3B prefill at chunk 2,048: dense FP8 alone 310 of 808 ms (6,749 tokens), 42% of it a 16-CTA launch; tiles sized to the call, same bits, take it to 164 ms (window 684) and a chunk's bench 92 to 51 ms
+- Summary: RTX 5090, Qwen4-35B-A3B prefill at chunk 2,048: dense FP8 alone 310 of 808 ms (6,749 tokens), 42% of it a 16-CTA launch; tiles sized to the call, same bits, take it to 164 ms and a chunk's bench 92 to 51 ms
 
 ## Question
 
@@ -26,16 +26,17 @@ which kernel, keeping the bits or holding #810's quality rule, reads a prompt fa
 **In the served prefill.** The release server of 810-integration 5d38fc3b's product code (820c-3-e6840d51), the
 rtx5090 profile's flags of the bench (hq-e8-2b, chunk 2,048, the whole n-gram table, drafting off), under `nsys profile
 --trace=cuda`; a warm-up prompt, then a cold prompt of 6,749 tokens (three chunks of 2,048 and one of 605), its
-kernels read off the trace (`.scratch/822/trace_fp8.py`, the capture deleted):
+kernels read off the trace (`.scratch/822/trace_fp8.py`, the capture deleted). The kernels' times are valid under the
+GPU lock; the window is indicative only: the second capture started with nine compilers at work on the host and its
+idle gaps grew (73 to 100 ms), and a served speed is the coordinator's bench's to measure.
 
 | | before (5d38fc3b) | after (53a4a13e) |
 |---|--:|--:|
-| the prompt's GPU window, ms | 807.7 | 683.7 |
-| GPU busy, ms | 734.6 | 583.5 |
 | dense FP8 kernels at work, ms | 330.0 | 182.7 |
 | of it alone, nothing else on the card (the critical path), ms | **309.8** | **164.3** |
 | the hyper-connection mix's down product, ms | 138.5 | 31.2 |
-| the client's time for the request, s | 1.060 | 0.911 |
+| GPU busy, ms | 734.6 | 583.5 |
+| the prompt's GPU window, ms (indicative) | 807.7 | 683.7 |
 
 Everything runs on one stream but the shared expert, on a side stream beside the router and the routed experts. Before,
 the one largest item was the hyper-connection mix's down product, `[rank 256][4 x 2,048]` over a wave of at most 1,024
@@ -71,8 +72,9 @@ portable route: dropped.
 at Qwen4-35B-A3B's and Flash-Next's prefill shapes (GDN qkv, z, a, b, out; QSA q, k; the indexer; the shared expert's
 down; the mix's down and up) and the 27B's ([5120][6144] residual add, [6144][5120]), at 9 to 4,100 tokens, in BF16,
 fp32 and residual-add outputs: green on both models; with the dispatch held off the same tests fail 18 checks each
-(the tiled form not taken), every byte equal. Served, greedy, the base build and the new one answer a 40-token prompt
-and two cold 6,749-token prompts with the same text.
+(the tiled form not taken), every byte equal. Served, greedy, the base build and a build of the route with its first tile rule
+(775fbb93) answer a 40-token prompt and two cold 6,749-token prompts with the same text; the tile does not enter an
+output's bits, as the tests above hold at every tile.
 
 **Speed, kind by kind** (the bench, portable route against the served route, three passes interleaved, the median
 of each, `.scratch/822/m6`; no compiler on the host in two of the three passes), us a chunk:
@@ -101,7 +103,7 @@ in `.scratch/822/m5`, one pass each.
 ## Finding
 
 - Observed: the family's critical path in a 6,749-token prompt read at chunk 2,048 was 309.8 ms of 807.7 (38%);
-  with the tiled route it is 164.3 ms and the prompt's GPU window 683.7 ms (-15%).
+  with the tiled route it is 164.3 ms, 145.5 ms less, the rest of the GPU's work unchanged.
 - Observed: the time was not the tensor cores' rate. 42% of it was one launch shape that filled 16 of 170 SMs, and the
   big shapes lost a quarter of their rate to one CTA an SM.
 - Inferred: the gain grows as the chunk shrinks (the narrow shapes' grids shrink with it, and a call of 9 to 48 tokens,
