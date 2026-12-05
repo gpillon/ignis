@@ -539,6 +539,14 @@ impl MockCompute {
         Arc::new(move || time.start + Duration::from_micros(time.elapsed_micros.load(Ordering::SeqCst)))
     }
 
+    /// On a mock with virtual time, let `gap` pass with no call (GitHub
+    /// #828): the time between one request's end and the next one's arrival.
+    ///
+    /// Panics on a mock without virtual time.
+    pub fn pass_time(&self, gap: Duration) {
+        self.time.as_ref().expect("time passes on a mock with MockCompute::with_virtual_time").spend(gap);
+    }
+
     /// When each of [`Self::prefill_calls`] started, on a mock with virtual
     /// time, since its clock's start.
     pub fn prefill_call_times(&self) -> Vec<Duration> {
