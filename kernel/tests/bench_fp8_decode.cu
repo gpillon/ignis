@@ -125,8 +125,13 @@ void check(int rc, const char *what) {
 }
 
 double g_total_us = 0, g_total_bytes = 0;
+bool g_timed = true;  // false: the profiler's run, nothing timed
 
 void report(const char *name, double us, double bytes) {
+  if (!g_timed) {
+    std::printf("  %-28s launched once, not timed\n", name);
+    return;
+  }
   g_total_us += us;
   g_total_bytes += bytes;
   std::printf("  %-28s %9.1f us %9.1f MB %7.0f GB/s  floor %8.1f us  %4.0f%% of peak\n", name, us, bytes / 1e6,
@@ -147,6 +152,7 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "usage: %s [qwen4-35b-a3b|flash-next] [rows 1..%d] [replays]\n", argv[0], IGNIS_FP8_GEMV_MAX_TOKENS);
     return 2;
   }
+  g_timed = replays > 0;
   MOE_CUDA(cudaSetDevice(0));
   check(ignis_fp8_linear_prepare(), "prepare");
   cudaStream_t stream;
@@ -196,9 +202,11 @@ int main(int argc, char **argv) {
   report("lm head", graph_us(1, replays, stream, [&](int) {
            check(ignis_fp8_linear(head.layer[0].p, m->vocab, H, x.p, rows, y0.p, 0, stream), "head");
          }), bytes_of(head));
-  std::printf("  %-28s %9.1f us %9.1f MB %7.0f GB/s  floor %8.1f us  %4.0f%% of peak\n", "all", g_total_us,
-              g_total_bytes / 1e6, g_total_bytes / g_total_us / 1e3, g_total_bytes / kPeak * 1e6,
-              g_total_bytes / g_total_us * 1e6 / kPeak * 100);
+  if (g_timed) {
+    std::printf("  %-28s %9.1f us %9.1f MB %7.0f GB/s  floor %8.1f us  %4.0f%% of peak\n", "all", g_total_us,
+                g_total_bytes / 1e6, g_total_bytes / g_total_us / 1e3, g_total_bytes / kPeak * 1e6,
+                g_total_bytes / g_total_us * 1e6 / kPeak * 100);
+  }
   MOE_CUDA(cudaStreamDestroy(stream));
   return 0;
 }
