@@ -87,7 +87,9 @@ in-projection and the out-projection together (floor 18.83):
 | BF16 tensor cores (codes widened exactly) | no | 25.01 | 25.60 | 24.42 |
 | E4M3 tensor cores, activations to E4M3 | no | 27.13 | 27.52 | 27.09 |
 
-The tensor-core forms move up to 0.05% of the BF16 outputs by up to 48 ulp (BF16), or 92% of them (E4M3 activations).
+The BF16 tensor-core forms move 0.01-0.05% of a projection's BF16 outputs by up to 48 ulp, 84-96% of its fp32 outputs
+are not bit-equal to today's, and the GDN layer's output (the out-projection on the gated norm of the moved z) differs
+on 0.01-0.70% of its values; the E4M3 forms move 92% of the BF16 outputs.
 
 ## Finding
 
@@ -107,8 +109,9 @@ off the dense matrices' time in a round, short of starting a call's weight loads
   bits). Nothing changes on Qwen4-35B-A3B, Flash-Next or the 27B.
 - What is left, each an owner's decision: fewer bytes made at load from the published FP8 (the only way under the
   floor; a 4.5-bit form would take about 450 us off a round, but every logit moves and #810's quality rule must run);
-  tensor cores at eight rows (about 7 us a GDN layer at eight rows, the bits move, and a lane's logits would then depend
-  on how many rows share its round, where today they do not up to eight); and the GDN in-projection's ramp started
+  tensor cores at eight rows (about 7 us a GDN layer at eight rows, the bits move, and a lane's dense projections would
+  then depend on how many rows share its round, where today they are the same bits at 1 to 8 rows); and the GDN
+  in-projection's ramp started
   during the hyper-connection launch before it, which today releases nothing early (#580's a3a575eb), a change of the
   hyper-connection kernels rather than of these.
 - The time budget's 0.69 ms a token for this family counts instants it shares with work beside it: at one row the
@@ -117,8 +120,10 @@ off the dense matrices' time in a round, short of starting a call's weight loads
 ## Limits and unknowns
 
 - The served speed was not measured: nothing changed.
-- The candidates run on synthetic weights of the real shapes and format; the GDN chain's fused projection kernel is not
-  among them (its own call measured 21.1 us at one row and 24.9 at three, alone).
+- The candidates run on synthetic weights of Qwen4-35B-A3B's shapes only (Flash-Next's are in #580's own runs); the GDN
+  chain's fused projection kernel is not among them. Alone, its decode form took 21.1 us at one lane and 24.9 at three
+  lanes; the verify form an MTP round runs was not profiled alone.
+- No compiler ran during the candidates run (counted); the server captures and the per-kind runs did not record it.
 - Only the RTX 5090 was measured; the tensor-core and BF16-operand forms are not portable as they stand (the latter needs
   sm_100 and up).
 
