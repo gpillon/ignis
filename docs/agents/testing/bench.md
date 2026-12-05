@@ -685,7 +685,12 @@ records a baseline.
   when its shares are read. That start reads one long prompt, so a short
   prompt's GPU work is one line, not split. The GPU's clock opens on a round's
   first copy to the card, before its launch, so the host's staging counts as GPU
-  work: the line of the GPU standing idle is a floor, not the whole of it. A
+  work: the line of the GPU standing idle is a floor, not the whole of it. From
+  #820 a decode round gathers its n-gram rows after its graph's launch: the
+  n-gram lines of writing a token are host time while the GPU runs the round's
+  first layers, and the GPU's wait for the rows at the n-gram gate is GPU work,
+  so with the rows on disk the idle line falls whether or not the token got
+  faster; read the speed. A
   build whose server writes no clock is still compared, is not started under the
   profiler, and the table says it does not say where its time goes.
 - **What voids it.** A load that reads another config file than the run's own

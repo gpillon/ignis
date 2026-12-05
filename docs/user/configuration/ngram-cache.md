@@ -67,3 +67,22 @@ The cache is disposable and does not change the model artifact. With the
 default 1 GiB hot-row RAM budget a compact file is about 980 MiB. Saving a new
 key removes the same artifact's older cache files in that directory, so one
 file per artifact remains. This cache is separate from prompt/KV reuse.
+
+## The rows of a decode round
+
+From 0.11.3 a Flash-Next or Qwen4-35B-A3B decode round starts on the card
+before its n-gram rows are in: the server sends the reads of the rows not held
+in RAM before the round, and gathers the rows while the card runs the
+embedding and the first layer; the second layer, where the rows are first
+used, waits for them on the card. The rows are the same bytes as before, so
+the output does not change. The gain is where rows are read from NVMe, a
+budget that holds part of the table; with the whole table in RAM a round
+gathers its rows in microseconds and the card hardly waited for them before.
+
+A disk that stops answering for a while (something else saturating it, a
+drive that stalls) makes the round wait for its rows on the card as long as
+the disk takes, and the answer goes on once they come: the request pauses, it
+does not fail, as before 0.11.3. The card waits in slices of 100 ms, well
+under the 2 s after which Windows resets a display card. A read that fails
+outright ends the requests decoding in that round with an error, as a failed
+read always did ([troubleshooting](../troubleshooting.md#a-flash-next-answer-pauses-then-goes-on)).

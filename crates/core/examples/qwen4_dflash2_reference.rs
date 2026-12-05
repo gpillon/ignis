@@ -5,6 +5,7 @@
 //!
 //! ```text
 //! qwen4_dflash2_reference <taps-dir> <out.json> [--per-text N] [--threads T]
+//!                         [--anchors text|greedy] [--original <dir>]
 //! ```
 //!
 //! `<taps-dir>` is #813's dump (`qwen4_dflash2_taps`: each text's attention
@@ -13,7 +14,21 @@
 //! 4) where the text continues as the engine's greedy pick (so a served
 //! prefill to there draws the anchor), from its end back: the drafter's
 //! window holds the text's taps at the last 2,048 positions before the
-//! anchor, and its block is the anchor and seven mask tokens.
+//! anchor, and its block is the anchor and seven mask tokens. With
+//! `--anchors greedy` (GitHub #813) an anchor's next seven tokens are the
+//! engine's greedy picks too ([`greedy_anchors`]), so that every draft is
+//! judged against the target's pick. Either way the run ends with the drafts
+//! the target's greedy picks accept, a proposal ([`accepted_by_picks`]).
+//!
+//! `--original <dir>` (GitHub #813): the drafter's weights are the
+//! publisher's own BF16 ones, its `config.json` and `model.safetensors` in
+//! `<dir>`, put together into the container's objects as the converter's
+//! recipe does (`tools/27b-nvfp4-converter/recipe.py`, `drafter_recipes`:
+//! q, k and v stacked by rows, gate and up too), in place of the converted
+//! NVFP4 ones; the target's embedding and head stay the main container's.
+//! Before it runs, the original's BF16 objects must be the container's byte
+//! for byte, and it prints how far each NVFP4 one of the container is from
+//! it (the converter's `relative_frobenius_error`, about 0.095).
 //!
 //! The oracle is #812's (`kernel/tests/test_dflash2_forward.cu`) on the real
 //! weights: the converted drafter's NVFP4 matrices and BF16 gains from its
@@ -25,17 +40,20 @@
 //! selector's walk. Bounded host work: `T` threads (default 4).
 //!
 //! Machine-local: `F:/ai/models/Qwen4-35B-A3B-ignis/` or `IGNIS_QWEN4_DIR`,
-//! the drafter's container beside the main one. No GPU.
+//! the drafter's container beside the main one. No GPU, and no `cuda`
+//! feature: the oracle is host work only.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use ignis_artifact::flash_next::{dflash2, FlashNextGeometry};
+use ignis_artifact::nvfp4_27b::Entry;
+use ignis_artifact::packer::QWEN4_35B_A3B_ARTIFACT_FILE_NAME;
 use ignis_artifact::{block_scale_geometry, NumericFormat, Object, Reader, StorageLayout};
-use ignis_core::dflash2_reference::{Provenance, Record, Reference, CANDIDATES};
-use ignis_core::flash_next::artifact_in;
-use serde_json::json;
+use ignis_core::dflash2_reference::{accepted_by_picks, greedy_anchors, Provenance, Record, Reference, CANDIDATES};
+use serde_json::{json, Value};
 
 const QWEN4_DIR: &str = "F:/ai/models/Qwen4-35B-A3B-ignis";
 const SCALE: f64 = 0.08838834764831845; // 1 / sqrt(head_dim)
@@ -76,8 +94,147 @@ enum Kind {
     Bf16,
 }
 
+/// Where a tensor is read: a container, or the publisher's own drafter.
+#[derive(Clone, Copy)]
+enum Weights<'a> {
+    Container(&'a Reader),
+    Original(&'a Original),
+}
+
+/// The publisher's own drafter (`--original`): each object of the converted
+/// container, BF16, put together from the publisher's tensors as the
+/// converter's recipe does.
+struct Original {
+    objects: BTreeMap<String, (Vec<u64>, Vec<u8>)>,
+}
+
+/// The publisher's tensors an object of the drafter is made of
+/// (`tools/27b-nvfp4-converter/recipe.py`, `drafter_recipes`): one, or
+/// several whose rows it stacks in this order.
+fn publisher_sources(object: &str) -> Option<Vec<String>> {
+    let whole = match object {
+        "dflash2/feature_projection" => Some("fc.weight"),
+        "dflash2/context_norm" => Some("hidden_norm.weight"),
+        "dflash2/final_norm" => Some("norm.weight"),
+        "dflash2/selector/hidden" => Some("candidate_selector.hidden_projection.weight"),
+        "dflash2/selector/predecessor" => Some("candidate_selector.predecessor_codebook"),
+        "dflash2/selector/successor" => Some("candidate_selector.successor_codebook"),
+        _ => None,
+    };
+    if let Some(name) = whole {
+        return Some(vec![name.to_owned()]);
+    }
+    let (layer, what) = object.strip_prefix("dflash2/layers/")?.split_once('/')?;
+    let names: &[&str] = match what {
+        "input_norm" => &["input_layernorm.weight"],
+        "attention/query_key_value" => &["self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight"],
+        "attention/query_norm" => &["self_attn.q_norm.weight"],
+        "attention/key_norm" => &["self_attn.k_norm.weight"],
+        "attention/output" => &["self_attn.o_proj.weight"],
+        "attention/conv_base" => &["attention_conv.base_kernel"],
+        "attention/conv_proj" => &["attention_conv.kernel_projection.weight"],
+        "post_attention_norm" => &["post_attention_layernorm.weight"],
+        "mlp/gate_up" => &["mlp.gate_proj.weight", "mlp.up_proj.weight"],
+        "mlp/down" => &["mlp.down_proj.weight"],
+        "mlp/conv_base" => &["mlp_conv.base_kernel"],
+        "mlp/conv_proj" => &["mlp_conv.kernel_projection.weight"],
+        _ => return None,
+    };
+    Some(names.iter().map(|name| format!("layers.{layer}.{name}")).collect())
+}
+
+impl Original {
+    /// The objects `entries` names, from `<dir>/model.safetensors`; refused by
+    /// name where a tensor is missing, not BF16, stacks to another shape, or
+    /// is one no object reads.
+    fn open(dir: &Path, entries: &[Entry]) -> Result<Self, String> {
+        let path = dir.join("model.safetensors");
+        let mut file = File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let mut size = [0u8; 8];
+        file.read_exact(&mut size).map_err(|e| format!("{}: {e}", path.display()))?;
+        let size = u64::from_le_bytes(size);
+        let mut text = vec![0u8; usize::try_from(size).map_err(|e| e.to_string())?];
+        file.read_exact(&mut text).map_err(|e| format!("{}: its header: {e}", path.display()))?;
+        let header: Value = serde_json::from_slice(&text).map_err(|e| format!("{}: its header: {e}", path.display()))?;
+        let tensors = header.as_object().ok_or("the publisher's header is no table")?;
+        let mut unread: BTreeSet<&str> = tensors.keys().map(String::as_str).filter(|k| *k != "__metadata__").collect();
+        let mut objects = BTreeMap::new();
+        for entry in entries {
+            let Entry::Tensor { name, shape, .. } = entry else { continue };
+            let sources = publisher_sources(name).ok_or(format!("{name}: no tensor of the publisher's stands for it"))?;
+            let (mut rows, mut rest, mut bytes) = (0u64, None::<Vec<u64>>, Vec::new());
+            for source in &sources {
+                let tensor = tensors.get(source).ok_or(format!("the publisher's file has no {source} ({name})"))?;
+                if tensor["dtype"] != "BF16" {
+                    return Err(format!("the publisher's {source} is {}, not BF16", tensor["dtype"]));
+                }
+                let dims: Vec<u64> = tensor["shape"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+                let at: Vec<u64> = tensor["data_offsets"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+                let ([first, ..], [begin, end]) = (dims.as_slice(), at.as_slice()) else {
+                    return Err(format!("the publisher's {source} states no shape or offsets"));
+                };
+                if end.checked_sub(*begin) != Some(2 * dims.iter().product::<u64>()) {
+                    return Err(format!("the publisher's {source} holds {} bytes, not those of {dims:?} in BF16", end.saturating_sub(*begin)));
+                }
+                if rest.get_or_insert_with(|| dims[1..].to_vec()) != &dims[1..] {
+                    return Err(format!("{name}: the publisher's {source} is {dims:?}, which does not stack on the others"));
+                }
+                rows += first;
+                file.seek(SeekFrom::Start(8 + size + begin)).map_err(|e| e.to_string())?;
+                let mut data = vec![0u8; usize::try_from(end - begin).map_err(|e| e.to_string())?];
+                file.read_exact(&mut data).map_err(|e| format!("{}: {source}: {e}", path.display()))?;
+                bytes.extend_from_slice(&data);
+                unread.remove(source.as_str());
+            }
+            let stacked: Vec<u64> = std::iter::once(rows).chain(rest.unwrap_or_default()).collect();
+            if &stacked != shape {
+                return Err(format!("{name}: the publisher's {sources:?} stack to {stacked:?}, the container's object is {shape:?}"));
+            }
+            objects.insert(name.clone(), (shape.clone(), bytes));
+        }
+        if !unread.is_empty() {
+            return Err(format!("the publisher's file holds tensors no object reads: {unread:?}"));
+        }
+        Ok(Self { objects })
+    }
+
+    /// Its BF16 objects are the container's byte for byte; how far each
+    /// NVFP4 one of the container is from it is printed (relative Frobenius).
+    fn check(&self, container: &Reader) -> Result<(), String> {
+        for (name, (_, bytes)) in &self.objects {
+            let stored = Matrix::of(Weights::Container(container), name)?;
+            match stored.kind {
+                Kind::Bf16 if stored.payload == bytes.as_slice() => {}
+                Kind::Bf16 => return Err(format!("{name}: the publisher's BF16 bytes are not the container's")),
+                Kind::Nvfp4 { .. } => {
+                    let original = Matrix::of(Weights::Original(self), name)?;
+                    let (mut a, mut b) = (vec![0.0; stored.cols], vec![0.0; stored.cols]);
+                    let (mut off, mut norm) = (0.0f64, 0.0f64);
+                    for row in 0..stored.rows {
+                        stored.row(row, &mut a);
+                        original.row(row, &mut b);
+                        off += a.iter().zip(&b).map(|(x, y)| (x - y) * (x - y)).sum::<f64>();
+                        norm += b.iter().map(|y| y * y).sum::<f64>();
+                    }
+                    eprintln!("{name}: the container's NVFP4 is {:.6} off the publisher's BF16 (relative Frobenius)", (off / norm).sqrt());
+                }
+                _ => return Err(format!("{name}: the container stores it in a format the check does not read")),
+            }
+        }
+        Ok(())
+    }
+}
+
 impl<'a> Matrix<'a> {
-    fn of(reader: &'a Reader, name: &str) -> Result<Self, String> {
+    fn of(weights: Weights<'a>, name: &str) -> Result<Self, String> {
+        let reader = match weights {
+            Weights::Container(reader) => reader,
+            Weights::Original(original) => {
+                let (shape, payload) = original.objects.get(name).ok_or(format!("{name}: no object of the publisher's drafter"))?;
+                let (rows, cols) = (shape[0] as usize, shape.get(1).copied().unwrap_or(1) as usize);
+                return Ok(Self { rows, cols, payload, kind: Kind::Bf16 });
+            }
+        };
         let Some(Object::Tensor(entry)) = reader.find(name) else {
             return Err(format!("{name}: no tensor of the container"));
         };
@@ -160,8 +317,8 @@ impl<'a> Matrix<'a> {
     }
 }
 
-fn vector(reader: &Reader, name: &str) -> Result<Vec<f64>, String> {
-    let m = Matrix::of(reader, name)?;
+fn vector(weights: Weights, name: &str) -> Result<Vec<f64>, String> {
+    let m = Matrix::of(weights, name)?;
     // Every element, whatever the rank (a conv base is [2, 2, hidden]).
     let mut out = vec![0.0; m.payload.len() / 2];
     match m.kind {
@@ -202,7 +359,7 @@ fn rotate(x: &mut [f64], heads: usize, head_dim: usize, position: usize, theta: 
 }
 
 struct Drafter<'a> {
-    reader: &'a Reader,
+    weights: Weights<'a>,
     g: dflash2::Dflash2Geometry,
     threads: usize,
 }
@@ -226,18 +383,18 @@ impl<'a> Drafter<'a> {
     fn layer(&self, l: usize) -> Result<Layer<'a>, String> {
         let p = |name: &str| format!("dflash2/layers/{l}/{name}");
         Ok(Layer {
-            input_norm: vector(self.reader, &p("input_norm"))?,
-            post_norm: vector(self.reader, &p("post_attention_norm"))?,
-            q_norm: vector(self.reader, &p("attention/query_norm"))?,
-            k_norm: vector(self.reader, &p("attention/key_norm"))?,
-            attention_base: vector(self.reader, &p("attention/conv_base"))?,
-            mlp_base: vector(self.reader, &p("mlp/conv_base"))?,
-            qkv: Matrix::of(self.reader, &p("attention/query_key_value"))?,
-            output: Matrix::of(self.reader, &p("attention/output"))?,
-            attention_conv: Matrix::of(self.reader, &p("attention/conv_proj"))?,
-            mlp_conv: Matrix::of(self.reader, &p("mlp/conv_proj"))?,
-            gate_up: Matrix::of(self.reader, &p("mlp/gate_up"))?,
-            down: Matrix::of(self.reader, &p("mlp/down"))?,
+            input_norm: vector(self.weights, &p("input_norm"))?,
+            post_norm: vector(self.weights, &p("post_attention_norm"))?,
+            q_norm: vector(self.weights, &p("attention/query_norm"))?,
+            k_norm: vector(self.weights, &p("attention/key_norm"))?,
+            attention_base: vector(self.weights, &p("attention/conv_base"))?,
+            mlp_base: vector(self.weights, &p("mlp/conv_base"))?,
+            qkv: Matrix::of(self.weights, &p("attention/query_key_value"))?,
+            output: Matrix::of(self.weights, &p("attention/output"))?,
+            attention_conv: Matrix::of(self.weights, &p("attention/conv_proj"))?,
+            mlp_conv: Matrix::of(self.weights, &p("mlp/conv_proj"))?,
+            gate_up: Matrix::of(self.weights, &p("mlp/gate_up"))?,
+            down: Matrix::of(self.weights, &p("mlp/down"))?,
         })
     }
 }
@@ -290,8 +447,8 @@ fn window(d: &Drafter, layers: &[Layer], taps: &[Vec<f64>], first: usize) -> Res
     let g = &d.g;
     let (hidden, hd) = (g.hidden as usize, g.head_dim as usize);
     let (qw, kvw) = (g.attention_heads as usize * hd, g.kv_heads as usize * hd);
-    let fc = Matrix::of(d.reader, "dflash2/feature_projection")?;
-    let context_norm = vector(d.reader, "dflash2/context_norm")?;
+    let fc = Matrix::of(d.weights, "dflash2/feature_projection")?;
+    let context_norm = vector(d.weights, "dflash2/context_norm")?;
     let projected = fc.product(0, hidden, taps, d.threads, true);
     let context: Vec<Vec<f64>> = projected.iter().map(|p| rmsnorm(p, hidden, &context_norm, f64::from(g.rms_norm_eps))).collect();
     let mut keys = vec![Vec::new(); taps.len()];
@@ -388,7 +545,7 @@ fn forward(d: &Drafter, layers: &[Layer], win: &Window, embed: &Matrix, anchor: 
             *x = r(*x + m);
         }
     }
-    let final_norm = vector(d.reader, "dflash2/final_norm").expect("the final norm");
+    let final_norm = vector(d.weights, "dflash2/final_norm").expect("the final norm");
     rmsnorm(&residual[hidden..], hidden, &final_norm, eps)
 }
 
@@ -409,10 +566,10 @@ fn select(d: &Drafter, head: &Matrix, hidden: &[f64], anchor: u32) -> Result<Sel
     let h = g.hidden as usize;
     let cols = columns(hidden, h);
     let logits = head.product(0, head.rows, &cols, d.threads, true);
-    let selector = Matrix::of(d.reader, "dflash2/selector/hidden")?;
+    let selector = Matrix::of(d.weights, "dflash2/selector/hidden")?;
     let projected = selector.product(0, selector.rows, &cols, d.threads, true);
-    let successor = Matrix::of(d.reader, "dflash2/selector/successor")?;
-    let predecessor = Matrix::of(d.reader, "dflash2/selector/predecessor")?;
+    let successor = Matrix::of(d.weights, "dflash2/selector/successor")?;
+    let predecessor = Matrix::of(d.weights, "dflash2/selector/predecessor")?;
     let rank = g.selector_rank as usize;
     let code = |m: &Matrix, token: u32| {
         let mut row = vec![0.0; rank];
@@ -451,16 +608,47 @@ fn read_u32s(path: &Path) -> Result<Vec<u32>, String> {
     Ok(bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
 }
 
-fn run(taps_dir: &Path, out: &Path, per_text: usize, threads: usize) -> Result<(), String> {
+/// Which positions of a text are anchors.
+#[derive(Clone, Copy, PartialEq)]
+enum Anchors {
+    /// Where the text continues as the engine's greedy pick (#814's reference).
+    Text,
+    /// Where it does, and its next seven tokens are the engine's picks too ([`greedy_anchors`]).
+    Greedy,
+}
+
+struct Options {
+    per_text: usize,
+    threads: usize,
+    anchors: Anchors,
+    /// The publisher's own drafter's directory, in place of the converted one.
+    original: Option<PathBuf>,
+}
+
+fn run(taps_dir: &Path, out: &Path, o: &Options) -> Result<(), String> {
     let dir = std::env::var_os("IGNIS_QWEN4_DIR").map_or_else(|| PathBuf::from(QWEN4_DIR), PathBuf::from);
-    let main_path = artifact_in(&dir);
-    let main = Reader::open(&main_path).map_err(|e| e.to_string())?;
+    let main_path = dir.join(QWEN4_35B_A3B_ARTIFACT_FILE_NAME);
+    let main = Reader::open(&main_path).map_err(|e| format!("open {}: {e}", main_path.display()))?;
     let target = FlashNextGeometry::of(&main).map_err(|e| e.to_string())?;
     let opened = dflash2::open(&main_path, &main, &target).map_err(|e| e.to_string())?;
-    let d = Drafter { reader: &opened.reader, g: opened.geometry.clone(), threads };
+    let original = match &o.original {
+        None => None,
+        Some(source) => {
+            let config = std::fs::read(source.join("config.json")).map_err(|e| format!("read the publisher's config.json: {e}"))?;
+            let carried = opened.reader.payload(dflash2::CONFIG).map_err(|e| e.to_string())?.data;
+            if config != carried {
+                return Err(format!("{}: the publisher's config.json is not the one the converted drafter carries", source.display()));
+            }
+            let original = Original::open(source, &opened.geometry.entries())?;
+            original.check(&opened.reader)?;
+            Some(original)
+        }
+    };
+    let weights = original.as_ref().map_or(Weights::Container(&opened.reader), Weights::Original);
+    let d = Drafter { weights, g: opened.geometry.clone(), threads: o.threads };
     let layers: Vec<Layer> = (0..d.g.layers).map(|l| d.layer(l)).collect::<Result<_, _>>()?;
-    let embed = Matrix::of(&main, "embed_tokens.weight")?;
-    let head = Matrix::of(&main, "lm_head.weight")?;
+    let embed = Matrix::of(Weights::Container(&main), "embed_tokens.weight")?;
+    let head = Matrix::of(Weights::Container(&main), "lm_head.weight")?;
     let manifest: serde_json::Value = serde_json::from_slice(
         &std::fs::read(taps_dir.join("manifest.json")).map_err(|e| format!("read the dump's manifest: {e}"))?,
     )
@@ -469,22 +657,29 @@ fn run(taps_dir: &Path, out: &Path, per_text: usize, threads: usize) -> Result<(
     let window_tokens = d.g.sliding_window as usize;
     let block = d.g.block_size as usize;
     let mut records = Vec::new();
+    let (mut accepted, mut judged, mut unknown) = (0usize, 0usize, 0usize);
     for text in manifest["texts"].as_array().ok_or("the dump lists no texts")? {
         let name = text["name"].as_str().ok_or("a text without a name")?;
         let tokens = read_u32s(&taps_dir.join(format!("{name}.tokens.u32")))?;
         let argmax = read_u32s(&taps_dir.join(format!("{name}.argmax.u32")))?;
-        // Anchors the engine's own greedy pick draws, from the end back, a block apart at least.
-        let mut positions = Vec::new();
-        let mut p = tokens.len().saturating_sub(block);
-        while positions.len() < per_text && p > 1 {
-            if tokens[p] == argmax[p - 1] {
-                positions.push(p);
-                p = p.saturating_sub(61);
-            } else {
-                p -= 1;
+        let positions = match o.anchors {
+            Anchors::Greedy => greedy_anchors(&tokens, &argmax, block - 1, o.per_text, 61),
+            Anchors::Text => {
+                // Anchors the engine's own greedy pick draws, from the end back, a block apart at least.
+                let mut positions = Vec::new();
+                let mut p = tokens.len().saturating_sub(block);
+                while positions.len() < o.per_text && p > 1 {
+                    if tokens[p] == argmax[p - 1] {
+                        positions.push(p);
+                        p = p.saturating_sub(61);
+                    } else {
+                        p -= 1;
+                    }
+                }
+                positions.reverse();
+                positions
             }
-        }
-        positions.reverse();
+        };
         let Some(&lowest) = positions.first() else { continue };
         let first = lowest.saturating_sub(window_tokens);
         let last = *positions.last().unwrap();
@@ -495,7 +690,16 @@ fn run(taps_dir: &Path, out: &Path, per_text: usize, threads: usize) -> Result<(
             let anchor = tokens[position];
             let hidden = forward(&d, &layers, &win, &embed, anchor, position);
             let s = select(&d, &head, &hidden, anchor)?;
-            eprintln!("{name} at {position}: anchor {anchor}, drafts {:?}, text {:?}", s.drafts, &tokens[position + 1..(position + 1 + s.drafts.len()).min(tokens.len())]);
+            let taken = accepted_by_picks(&s.drafts, position, &tokens, &argmax);
+            match taken {
+                Some(n) => (accepted, judged) = (accepted + n, judged + 1),
+                None => unknown += 1,
+            }
+            eprintln!(
+                "{name} at {position}: anchor {anchor}, drafts {:?}, text {:?}, the target's picks accept {taken:?}",
+                s.drafts,
+                &tokens[position + 1..(position + 1 + s.drafts.len()).min(tokens.len())]
+            );
             records.push(Record {
                 text: name.to_owned(),
                 position: position as u64,
@@ -509,13 +713,22 @@ fn run(taps_dir: &Path, out: &Path, per_text: usize, threads: usize) -> Result<(
         }
         eprintln!("{name}: {} positions in {:.0} s", positions.len(), started.elapsed().as_secs_f64());
     }
+    println!(
+        "drafts the target's greedy picks accept, a proposal: {:.4} over {judged} proposals ({unknown} more unknown: the text leaves the picks first)",
+        accepted as f64 / judged.max(1) as f64
+    );
+    let drafter = match &o.original {
+        None => json!({"model_id": opened.reader.identity().model_id, "weights_id": opened.reader.identity().weights_id}),
+        Some(source) => json!({"model_id": opened.reader.identity().model_id,
+                               "weights": format!("the publisher's BF16 drafter, {}", source.join("model.safetensors").display())}),
+    };
     let reference = Reference {
         provenance: Provenance {
             producer: "ignis's FP64 oracle of the published architecture (crates/core/examples/qwen4_dflash2_reference.rs, \
                        kernel/tests/test_dflash2_forward.cu's on the real weights): NOT the drafter's publisher's code"
                 .to_owned(),
             publisher: false,
-            drafter: json!({"model_id": opened.reader.identity().model_id, "weights_id": opened.reader.identity().weights_id}),
+            drafter,
             target: json!({"model_id": main.identity().model_id, "weights_id": main.identity().weights_id}),
             taps: format!("{} ({} texts)", taps_dir.display(), manifest["texts"].as_array().map_or(0, Vec::len)),
         },
@@ -530,9 +743,8 @@ fn run(taps_dir: &Path, out: &Path, per_text: usize, threads: usize) -> Result<(
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let flag = |name: &str, default: usize| {
-        args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(default)
-    };
+    let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1));
+    let flag = |name: &str, default: usize| value(name).and_then(|v| v.parse().ok()).unwrap_or(default);
     let mut positional = Vec::new();
     let mut at = 0;
     while at < args.len() {
@@ -543,11 +755,21 @@ fn main() {
             at += 1;
         }
     }
+    let usage = "usage: qwen4_dflash2_reference <taps-dir> <out.json> [--per-text N] [--threads T] [--anchors text|greedy] [--original <dir>]";
+    let anchors = match value("--anchors").map(String::as_str) {
+        None | Some("text") => Anchors::Text,
+        Some("greedy") => Anchors::Greedy,
+        Some(other) => {
+            eprintln!("--anchors {other}: neither text nor greedy\n{usage}");
+            std::process::exit(2);
+        }
+    };
     let [taps, out] = positional.as_slice() else {
-        eprintln!("usage: qwen4_dflash2_reference <taps-dir> <out.json> [--per-text N] [--threads T]");
+        eprintln!("{usage}");
         std::process::exit(2);
     };
-    if let Err(e) = run(Path::new(taps.as_str()), Path::new(out.as_str()), flag("--per-text", 4), flag("--threads", 4)) {
+    let options = Options { per_text: flag("--per-text", 4), threads: flag("--threads", 4), anchors, original: value("--original").map(PathBuf::from) };
+    if let Err(e) = run(Path::new(taps.as_str()), Path::new(out.as_str()), &options) {
         eprintln!("error: {e}");
         std::process::exit(1);
     }

@@ -4,9 +4,11 @@
 //!
 //! What it adds to a step is the n-gram embedding's host half: each
 //! sequence carries its hashing context ([`NgramContext`]), and every
-//! prefill span and every decode round stages its tokens' table rows
-//! (`NgramTable`, the hot rows in RAM and the rest read from the file)
-//! before the leaf runs. The model borrows the leaf's expert residency, so
+//! prefill span stages its tokens' table rows (`NgramTable`, the hot rows in
+//! RAM and the rest read from the file) before the leaf runs. A decode round
+//! sends its rows' reads before it calls the leaf and gathers them when the
+//! round asks for them (GitHub #820): after the graph's launch when the
+//! round's graphs hold the n-gram gate. The model borrows the leaf's expert residency, so
 //! the leaf outlives every model it loads -- [`crate::Model`] holds the leaf
 //! by `Arc` and releases its model first.
 //!
@@ -39,7 +41,7 @@ use ignis_core::flash_next::{build_residency, DeviceWeights, EngineOptions};
 use ignis_core::flash_next_counters::FlashNextCounterSource;
 use ignis_core::model_load::{self, Model as CoreModel};
 use ignis_core::ngram::NgramContext;
-use ignis_core::ngram_table::{GatherGate, NgramTable};
+use ignis_core::ngram_table::{GatherGate, NgramTable, PendingRows};
 use ignis_core::residency::device::{DeviceResidency, LendDesc};
 use ignis_core::residency::{LendSchedule, ResidencyMirror};
 use ignis_core::seq::{ArenaBuffer, HostArena, PinnedAllocError, Seq, SeqCheckpoint, SeqPool, SeqPrefix, Window};
@@ -418,18 +420,14 @@ impl FlashNextLeaf {
             drafts.push(proposed.iter().map(|&t| t as i32).collect());
             column_tokens.push(tokens);
         }
-        let mut rows = vec![0u8; sequences.len() * columns * self.table.token_bytes()];
-        {
+        // GitHub #820: every column's rows, their reads sent now and gathered
+        // when the round asks for them (Self::rows_when_asked).
+        let pending = {
             let mut scratch: Vec<NgramContext> = sequences.iter().map(|s| s.context.clone()).collect();
             let mut batch: Vec<(&mut NgramContext, &[u32])> =
                 scratch.iter_mut().zip(&column_tokens).map(|(c, t)| (c, &t[..])).collect();
-            chain_timing::lap(Part::Scheduler);
-            self.table
-                .begin_batch(&mut batch)
-                .and_then(|pending| pending.finish(&mut rows))
-                .map_err(|e| leaf_error("n-gram rows", e))?;
-            chain_timing::lap(Part::NgramMemory);
-        }
+            self.rows_sent(&mut batch)?
+        };
         let stop_ids: Vec<Vec<i32>> =
             lanes.iter().map(|lane| lane.stop_ids.iter().map(|&id| id as i32).collect()).collect();
         let verify: Vec<step::VerifyLane<'_>> = lanes
@@ -446,7 +444,8 @@ impl FlashNextLeaf {
             .collect();
         let mut seqs: Vec<&mut Seq<'static>> = sequences.iter_mut().map(|s| &mut s.seq).collect();
         chain_timing::lap(Part::Scheduler);
-        let runs = step::decode_flash_next_verify(&model.model, &model.pool, &mut seqs, &verify, window, &rows, None)
+        let mut fill = Self::rows_when_asked(pending);
+        let runs = step::decode_flash_next_verify_deferred(&model.model, &model.pool, &mut seqs, &verify, window, &mut fill)
             .map_err(|e| leaf_error("decode", e))?;
         Self::ran_on_the_gpu(model);
         let context_tokens = self.table.new_context().recent().len();
@@ -469,6 +468,35 @@ impl FlashNextLeaf {
             });
         }
         Ok(out)
+    }
+
+    /// GitHub #820: a round's n-gram rows hashed and planned against the
+    /// hot-row cache, and the reads of the rows it does not hold sent to the
+    /// table's readers, before the round's staging: the disk works while the
+    /// host stages and launches the round.
+    fn rows_sent<'t>(&'t self, batch: &mut [(&mut NgramContext, &[u32])]) -> Result<PendingRows<'t>, i32> {
+        chain_timing::lap(Part::Scheduler);
+        let pending = self.table.begin_batch(batch).map_err(|e| leaf_error("n-gram rows", e))?;
+        chain_timing::lap(Part::NgramMemory);
+        Ok(pending)
+    }
+
+    /// The fill a deferred round calls for its rows (`step::decode_program_round_deferred`):
+    /// the reads [`Self::rows_sent`] sent waited for and every row copied
+    /// into the block the round reads -- after the graph's launch on a load
+    /// whose round graphs hold the n-gram gate, so the wait overlaps the
+    /// card's first layers, which wait for the rows on the card for as long
+    /// as the disk takes.
+    fn rows_when_asked(pending: PendingRows<'_>) -> impl FnMut(&mut [u8]) -> Result<(), String> + '_ {
+        let mut pending = Some(pending);
+        move |out: &mut [u8]| {
+            // The time since the call was the round's: its staging and its launch.
+            chain_timing::lap(Part::Round);
+            let rows = pending.take().ok_or("the round asked for its n-gram rows twice")?;
+            rows.finish(out)?;
+            chain_timing::lap(Part::NgramMemory);
+            Ok(())
+        }
     }
 
     fn rows_for(&self, context: &mut NgramContext, tokens: &[u32]) -> Result<Vec<u8>, String> {
@@ -1006,17 +1034,13 @@ impl StepLeaf for FlashNextLeaf {
         // Each lane's context moves only once the round has run: on an error
         // every sequence is left as it was.
         let mut contexts: Vec<NgramContext> = sequences.iter().map(|s| s.context.clone()).collect();
-        let mut rows = vec![0u8; sequences.len() * self.table.token_bytes()];
-        {
+        // GitHub #820: the rows' reads sent now, the rows gathered when the
+        // round asks for them (Self::rows_when_asked).
+        let rows = {
             let mut batch: Vec<(&mut NgramContext, &[u32])> =
                 contexts.iter_mut().zip(&pending).map(|(c, t)| (c, &t[..])).collect();
-            chain_timing::lap(Part::Scheduler);
-            self.table
-                .begin_batch(&mut batch)
-                .and_then(|pending| pending.finish(&mut rows))
-                .map_err(|e| leaf_error("n-gram rows", e))?;
-            chain_timing::lap(Part::NgramMemory);
-        }
+            self.rows_sent(&mut batch)?
+        };
         let permitted: Vec<Vec<i32>> =
             lanes.iter().map(|lane| lane.permitted.iter().map(|&t| t as i32).collect()).collect();
         let stop_ids: Vec<Vec<i32>> =
@@ -1038,7 +1062,8 @@ impl StepLeaf for FlashNextLeaf {
             .collect();
         let mut seqs: Vec<&mut Seq<'static>> = sequences.iter_mut().map(|s| &mut s.seq).collect();
         chain_timing::lap(Part::Scheduler);
-        let drawn = step::decode_program_round(&model.model, &model.pool, &mut seqs, &draws, Some(&rows))
+        let mut fill = Self::rows_when_asked(rows);
+        let drawn = step::decode_program_round_deferred(&model.model, &model.pool, &mut seqs, &draws, &mut fill)
             .map_err(|e| leaf_error("decode", e))?;
         Self::ran_on_the_gpu(model);
         for (sequence, context) in sequences.iter_mut().zip(contexts) {
