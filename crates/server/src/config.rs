@@ -1217,7 +1217,19 @@ impl Config {
         match self.basis.family() {
             Some(family) => {
                 refuse_for_family(patch, family)?;
-                fit_to_family(&config, family).map(|(config, _)| config)
+                let (fitted, dropped) = fit_to_family(&config, family)?;
+                let window = schema::field("spec", "draft_tokens").expect("declared");
+                match patch.get(window, None).zip(fitted.speculation).filter(|_| dropped.contains(&window.flag())) {
+                    Some((named, speculation)) => Err(ConfigError(format!(
+                        "`{} {}`: {} drafts 1..={} tokens a round with {}",
+                        named.spelling,
+                        named.raw.trim(),
+                        family.name(),
+                        speculation.backend().max_draft_tokens(),
+                        speculation.backend().as_str()
+                    ))),
+                    None => Ok(fitted),
+                }
             }
             None => Ok(config),
         }
@@ -1414,11 +1426,7 @@ fn derive(
     }
 
     let drafters = drafters_window(sources, &resolution, family, fit)?;
-    let other_drafters = fit == Fit::Switch && window_of_another_drafter(&resolution);
-    if other_drafters {
-        dropped.push(schema::field("spec", "draft_tokens").expect("declared").flag());
-    }
-    let (speculation, speculation_off) = derive_speculation(&resolution, family, &spelled, drafters, other_drafters)?;
+    let (speculation, speculation_off) = derive_speculation(&resolution, family, &spelled, drafters)?;
     let vision = derive_vision(&resolution, sources, family, &spelled)?;
     let media = derive_media(&resolution, sources, family, vision.is_some())?;
 
@@ -1905,24 +1913,11 @@ fn drafters_window(
     Ok(None)
 }
 
-/// Whether the draft window is one the operator named for every model and only
-/// a profile chose this model's drafter, which cannot draft it: 10 for the
-/// 27B's DFlash2 says nothing of Qwen4-35B-A3B's head, which drafts up to 7.
-/// A switch drops it; a start for this model refuses it.
-fn window_of_another_drafter(resolution: &Resolution) -> bool {
-    let s = &resolution.settings.spec;
-    let past_its_cap = s.backend.and_then(SpecChoice::backend).zip(s.draft_tokens).is_some_and(|(backend, tokens)| tokens > backend.max_draft_tokens());
-    past_its_cap
-        && resolution.origin("spec", "backend").is_some_and(|origin| origin.source == source::Source::Profile)
-        && resolution.origin("spec", "draft_tokens").is_some_and(|origin| origin.source.explicit() && !origin.scoped)
-}
-
 fn derive_speculation(
     resolution: &Resolution,
     family: Option<ModelFamily>,
     spelled: &impl Fn(&str, &str) -> String,
     drafters: Option<u32>,
-    other_drafters: bool,
 ) -> Result<(Option<Speculation>, bool), ConfigError> {
     let s = &resolution.settings.spec;
     // GitHub #729: a draft setting counts only where its speculation runs;
@@ -1937,7 +1932,7 @@ fn derive_speculation(
     // chose MTP too; the window a profile gives beside its own DFlash2
     // is that drafter's, not the head's.
     let the_27bs_mtp = the_27bs_mtp(family, Some(backend));
-    let window = s.draft_tokens.filter(|_| !other_drafters && (!the_27bs_mtp || mtp_takes_window(resolution)));
+    let window = s.draft_tokens.filter(|_| !the_27bs_mtp || mtp_takes_window(resolution));
     let tokens = match window {
         Some(tokens) => tokens,
         None if the_27bs_mtp => QWEN38_MTP_DEFAULT_DRAFT_TOKENS,

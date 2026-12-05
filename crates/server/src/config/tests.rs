@@ -2855,16 +2855,19 @@ fn a_draft_setting_named_with_no_backend_is_taken_where_a_backend_runs_and_ignor
 /// drops it, and a start for that model refuses it by name.
 #[test]
 fn a_window_for_the_27b_leaves_a_profiles_mtp_head_its_own() {
-    for (profile, family, section) in [("rtx5090", ModelFamily::Qwen4_35bA3b, "qwen435ba3b"), ("rtxpro6000", ModelFamily::FlashNext, "qwen38flashnext")] {
+    for (profile, family, section, own) in [("rtx5090", ModelFamily::Qwen4_35bA3b, "qwen435ba3b", 2), ("rtxpro6000", ModelFamily::FlashNext, "qwen38flashnext", 3)] {
         let started = config(&["--profile", profile, "--spec-draft-tokens", "10"]);
         assert_eq!(started.for_family(ModelFamily::Qwen38_27b).unwrap().speculation.unwrap().draft_tokens(), 10, "{profile}");
         let (switched, dropped) = fit_to_family(&started, family).unwrap_or_else(|e| panic!("{profile}: {e}"));
-        assert_eq!(switched.speculation, Some(mtp(FLASH_NEXT_DEFAULT_DRAFT_TOKENS)), "{profile}");
+        assert_eq!(switched.speculation, Some(mtp(own)), "{profile}: the profile's window");
         assert!(dropped.contains(&"--spec-draft-tokens".to_string()), "{profile}: {dropped:?}");
         let refused = started.for_family(family).expect_err("named for this load").0;
         assert!(refused.contains("--spec-draft-tokens 10") && refused.contains("1..=7"), "{refused}");
         let written = file::generated_document(&started);
-        assert_eq!(written["spec"][section]["draft_tokens"], FLASH_NEXT_DEFAULT_DRAFT_TOKENS, "{profile}: {}", written["spec"]);
+        assert_eq!(written["spec"][section]["draft_tokens"], own, "{profile}: {}", written["spec"]);
+        let running = config(&["--profile", profile]).for_family(family).unwrap();
+        let refused = running.with_patch(&patch_of(&[("spec", "draft_tokens", "10")])).expect_err("a live change is refused as a start refuses it").0;
+        assert!(refused.contains("10") && refused.contains("1..=7"), "{refused}");
     }
 }
 

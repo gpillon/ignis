@@ -445,13 +445,10 @@ pub fn effective_document(config: &Config) -> Value {
         // that reads them back ignores them.
         let spec = &resolution.settings.spec;
         let the_27bs_mtp = super::the_27bs_mtp(Some(family), spec.backend.and_then(super::SpecChoice::backend));
-        // The same for a window named for another model's drafter, which this
-        // model's head, a profile's choice, cannot draft.
-        let other_drafters = super::window_of_another_drafter(&resolution);
-        if (the_27bs_mtp || other_drafters) && spec.draft_tokens.is_some() {
+        if the_27bs_mtp && spec.draft_tokens.is_some() {
             let spelled = |group: &str, name: &str| resolution.spelled(group, name);
             if let (Ok((Some(runs), _)), Some(written)) =
-                (super::derive_speculation(&resolution, Some(family), &spelled, None, other_drafters), scoped.get_mut("spec").and_then(Value::as_object_mut))
+                (super::derive_speculation(&resolution, Some(family), &spelled, None), scoped.get_mut("spec").and_then(Value::as_object_mut))
             {
                 written.insert("draft_tokens".to_owned(), Value::from(runs.draft_tokens()));
             }

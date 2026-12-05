@@ -565,7 +565,9 @@ logged for it.
 - **An MTP head.** Beside `--spec-backend mtp`, on any model, the settings
   only DFlash2 reads are ignored: the shortlist head, the draft rule, the
   drafter's two settings and the shape options. The head's own window counts,
-  and a window past its range is still refused.
+  and a window past its range is still refused, except on a switch where a
+  profile chose the head: `--spec-draft-tokens 10` for the 27B's DFlash2 leaves
+  Qwen4-35B-A3B's head the window of its profile, and the log names the flag.
 - **The other model's drafter.** A setting only the 27B's DFlash2 reads is
   ignored on a Flash-Next or Qwen4-35B-A3B load and on a switch to one, and the
   row budget is ignored on the 27B.

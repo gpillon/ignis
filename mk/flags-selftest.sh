@@ -174,7 +174,7 @@ case "$disk" in off*) ;; *) fail "27B KV-DISK is not off by default: $disk" ;; e
 disk="$(make config CUDA=1 MODEL=qwen4-35b-a3b ARTIFACT=D:/m/q4.ninfer 2>/dev/null | sed -n 's/^KV-DISK (CUDA=1) //p')"
 case "$disk" in *"budget=4G"*"dir=D:/m/ignis-kv-disk/"*) ;; *) fail "Qwen4-35B-A3B KV-DISK: $disk" ;; esac
 engine="$(make config CUDA=1 MODEL=qwen4-35b-a3b 2>/dev/null | sed -n 's/^engine (CUDA=1) //p')"
-case "$engine" in *"spec=off (SPEC=mtp"*) ;; *) fail "Qwen4-35B-A3B speculation: $engine" ;; esac
+case "$engine" in *"spec=the profile's (MTP"*) ;; *) fail "Qwen4-35B-A3B speculation: $engine" ;; esac
 
 # The abliterated variant is served under its own catalog id (ADR 0047, spec
 # model-download/02 AC 15), still from its artifact path; the default 27B

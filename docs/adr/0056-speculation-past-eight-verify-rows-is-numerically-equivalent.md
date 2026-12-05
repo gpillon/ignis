@@ -54,6 +54,9 @@ measurement and its reason, are `crates/core/tests/support/logit_drift.rs`'s, wh
 - The rows come from a measurement's copy of the round's logits (`ignis_decode_options::out_logits`, appended by
   ADR 0016's rule), not a readout: the round still samples. No serving path sets it, and the 27B and a round with a
   permitted set refuse it, each by name.
-- These bounds are Flash-Next's. The method, a round past 8 rows held teacher-forced, row by row, reaches the 27B's
-  DFlash2 round past 8 columns a lane, whose reference is its base round rather than speculation off and whose bounds
+- The near-tie rule at 8 rows is one BF16 ulp on Flash-Next and 16 on Qwen4-35B-A3B, where a free-running text parted
+  at a gap of 3 (GitHub #806): its rounds' logits sit a median of 7-10 ulps from speculation off's, as Flash-Next's do,
+  and the wider one is the near tie a moved pick is held to past 8 rows.
+- The rest of these bounds are Flash-Next's. The method, a round past 8 rows held teacher-forced, row by row, reaches
+  the 27B's DFlash2 round past 8 columns a lane, whose reference is its base round rather than speculation off and whose bounds
   are its own (ADR 0104): on that model the base round itself already sits past these.

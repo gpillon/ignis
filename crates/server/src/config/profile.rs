@@ -1002,7 +1002,7 @@ mod tests {
     /// the host has room, under every built-in profile. Flash-Next keeps its
     /// own default where a profile gives none, and the 27B passes the value over.
     #[test]
-    fn every_built_in_profile_holds_qwen4s_ngram_table_in_ram() {
+    fn every_built_in_profile_holds_qwen4_35b_a3bs_ngram_table_in_ram() {
         use super::super::source::{resolve_settings, Fit, Sources};
         use ignis_core::compute::ModelFamily::{FlashNext, Qwen38_27b, Qwen4_35bA3b};
 

@@ -95,11 +95,11 @@ pub fn default_bytes(family: ModelFamily) -> u64 {
 
 /// The fewest tokens a disk restore must save over the tier above it to be
 /// taken (spec vram-budget/03), when `--kv-disk-restore-floor-tokens` is
-/// unnamed: a read of a short prefix costs more than its prefill. Flash-Next's prefill is the slower, so its floor is the lower:
-/// one prefill chunk there, the break-even at the default context on the 27B
+/// unnamed: a read of a short prefix costs more than its prefill. Flash-Next's
+/// prefill is the slower, so its floor is the lower: one prefill chunk there,
+/// the break-even at the default context on the 27B
 /// (`docs/findings/2026-10-07-kv-disk-arithmetic-on-the-rtx-5090-host.md`).
-/// Qwen4-35B-A3B takes Flash-Next's until its own prefill is measured (GitHub
-/// #807).
+/// Qwen4-35B-A3B takes Flash-Next's: its own break-even is not measured.
 /// The image model has no tier: no restore is ever worth it.
 pub fn restore_floor_tokens(family: ModelFamily) -> u32 {
     match family {

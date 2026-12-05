@@ -46,7 +46,7 @@ use ignis_core::compute::ModelFamily;
 use super::field::{scope, FieldMeta, FAMILIES};
 use super::kind::FieldKind;
 use super::schema::{all_fields, Settings};
-use super::ConfigError;
+use super::{ConfigError, SpecChoice};
 
 /// A source, in precedence order: the earlier variant wins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -435,7 +435,35 @@ impl Resolution {
 
 /// Resolve every field of `sources` for `family` (`None`: before any
 /// artifact has named one, so only general values and no applicability).
+///
+/// On a switch, a draft window the operator named for every model gives way
+/// where only a profile chose this model's drafter and that drafter cannot
+/// draft it: 10 for the 27B's DFlash2 says nothing of an MTP head, which drafts
+/// up to 7 and keeps the profile's own window. A start for the model refuses it.
 pub fn resolve_settings(sources: &Sources, family: Option<ModelFamily>, fit: Fit) -> Result<Resolution, ConfigError> {
+    let resolution = resolve_once(sources, family, fit)?;
+    if fit == Fit::Start || !window_of_another_drafter(&resolution) {
+        return Ok(resolution);
+    }
+    let window = super::schema::field("spec", "draft_tokens").expect("a declared field");
+    let mut without = sources.clone();
+    for layer in [&mut without.patch, &mut without.flags, &mut without.env, &mut without.file] {
+        layer.unset(window, None);
+    }
+    let mut resolution = resolve_once(&without, family, fit)?;
+    resolution.dropped.push(window.flag());
+    Ok(resolution)
+}
+
+fn window_of_another_drafter(resolution: &Resolution) -> bool {
+    let spec = &resolution.settings.spec;
+    let past_its_cap = spec.backend.and_then(SpecChoice::backend).zip(spec.draft_tokens).is_some_and(|(backend, tokens)| tokens > backend.max_draft_tokens());
+    past_its_cap
+        && resolution.origin("spec", "backend").is_some_and(|origin| origin.source == Source::Profile)
+        && resolution.origin("spec", "draft_tokens").is_some_and(|origin| origin.source.explicit() && !origin.scoped)
+}
+
+fn resolve_once(sources: &Sources, family: Option<ModelFamily>, fit: Fit) -> Result<Resolution, ConfigError> {
     let resolver = Resolver { sources, family, fit, origins: RefCell::default(), dropped: RefCell::default() };
     let mut settings = Settings::resolve(&resolver)?;
     let mut origins = resolver.origins.into_inner();
