@@ -222,7 +222,7 @@ impl CatalogEntry {
 
     /// The file among [`CatalogEntry::files`] that is the artifact's
     /// sidecar, as the loader looks for it; `None` for an entry that lists
-    /// none (a speech model, the diarizer).
+    /// none (a speech model, the diarizer, a `.ignis` model).
     pub fn sidecar(&self) -> Option<&CatalogFile> {
         sidecar_of(&self.artifact, &self.files)
     }
@@ -748,14 +748,23 @@ fn read_entry(value: &Value, layer: CatalogLayer) -> Result<CatalogEntry, String
         if files.len() != 1 {
             return Err(format!("a diarizer is one GGUF: its `files` list `{artifact}` alone, with no sidecar"));
         }
-    } else if sidecar_of(&artifact, &files).is_none() {
+    } else if !is_ignis_name(&artifact) && sidecar_of(&artifact, &files).is_none() {
         let sidecars: Vec<String> = crate::loader::SIDECAR_SUFFIXES.iter().map(|suffix| format!("{artifact}{suffix}")).collect();
         return Err(format!(
-            "no file is the artifact's sidecar ({}): the loader refuses a load without one",
+            "no file is the artifact's sidecar ({}): the loader refuses a load without one (a `.ignis` artifact needs none)",
             sidecars.join(" or ")
         ));
     }
     Ok(CatalogEntry { id, repo, revision, artifact, kind, card_class, generation, family, aliases, license, files, layer })
+}
+
+/// Whether the artifact named `artifact` is a `.ignis` model (ADR 0109), by
+/// its name, the one thing the catalog has of it before it is fetched: its
+/// index records what a sidecar would, so it lists none. The load tells it by
+/// its magic, and refuses a `.ignis`-named file that is not one for the
+/// sidecar it then lacks.
+fn is_ignis_name(artifact: &str) -> bool {
+    artifact.ends_with(".ignis")
 }
 
 /// The file of `files` that is `artifact`'s sidecar: its name the artifact's
@@ -1368,6 +1377,31 @@ mod tests {
         // A text entry without a kind still needs its sidecar.
         let text = OPERATOR.replace("acme_ft.ninfer.graft.json", "acme_ft.ninfer.notes.json");
         assert!(operator(&text).expect_err("sidecar").to_string().contains("sidecar"));
+    }
+
+    /// GitHub #808 (ADR 0109): a `.ignis` model carries what a sidecar would in
+    /// its own index, so an entry whose artifact is one lists no sidecar: one
+    /// file is the whole entry. A `.ninfer` artifact still needs its sidecar.
+    #[test]
+    fn an_entry_whose_artifact_is_a_ignis_file_needs_no_sidecar() {
+        let one_file = "models:
+  - id: acme-moe
+    repo: acme/moe-ignis
+    revision: v1
+    artifact: acme_moe.ignis
+    card_class: 32
+    generation: blackwell
+    files:
+      - { name: acme_moe.ignis, bytes: 27423106707, sha256: abb1000000000000000000000000000000000000000000000000000000000002 }
+";
+        let catalog = operator(one_file).unwrap_or_else(|refused| panic!("{refused}"));
+        let acme = catalog.entry("acme-moe").expect("the entry");
+        assert_eq!((acme.files.len(), acme.sidecar(), acme.total_bytes()), (1, None, 27_423_106_707));
+        assert_eq!(acme.artifact_path(Path::new("models")), Path::new("models").join("acme_moe.ignis"));
+        // The name says it: the same file under a `.ninfer` name is refused for
+        // its missing sidecar, as before.
+        let refused = operator(&one_file.replace("acme_moe.ignis", "acme_moe.ninfer")).expect_err("no sidecar").to_string();
+        assert!(refused.contains("acme-moe") && refused.contains("sidecar") && refused.contains("acme_moe.ninfer.graft.json"), "{refused}");
     }
     /// A minimal valid diarizer entry, YAML.
     const DIARIZER_OPERATOR: &str = "models:

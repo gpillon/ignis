@@ -31,12 +31,15 @@ cannot be read, or when an entry has an unknown key, an empty or duplicate id
 (case-insensitive), **an id the built-in catalog already has**, a `repo` not of
 the form `<owner>/<name>`, an empty `revision`, an `artifact` not among its
 `files`, no sidecar (the artifact's name plus `.graft.json` or
-`.conversion.json`), a `sha256` that is not 64 lowercase hex digits, a `bytes`
+`.conversion.json`; from 0.11.3 an `artifact` named `*.ignis`, a
+[`.ignis` model](../concepts/models-and-artifacts.md#a-ignis-model), takes
+none: its index records what a sidecar would), a `sha256` that is not 64 lowercase hex digits, a `bytes`
 of 0, a file name that is not a plain name (a path separator, `..`, an
 absolute path), a `card_class` that is not 12, 16, 24, 32 or 96, a `generation`
 that is not `ampere`, `ada` or `blackwell` (lowercase), a `family` that is
 not a model family's default id (`qwen3.8-27b`, `qwen3.8-flash-next`,
-`ignis-image-2.1-turbo`, `nemotron-3-diarization`) or that contradicts what
+`ignis-image-2.1-turbo`, `nemotron-3-diarization`, from 0.11.3
+`qwen4-35b-a3b`) or that contradicts what
 the entry's id or an alias says, no `family` where one is required (below), or
 an alias that is neither a model family's default id nor another entry's id
 (matched exactly), is the entry's own id, names another family than the
