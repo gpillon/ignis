@@ -220,27 +220,33 @@ on every advance it waits, and a return that cannot fit gives nothing up.
   the disk makes, and the write's blob keeps its bytes until its file
   commits, so a push that has to start the write itself finds no room and
   gives its checkpoint up (`make_kv_ram_room_for_retained`). So at the end of
-  every advance, once the
-  device has no retained slot free, the scheduler plans the room for the
-  checkpoint the next publish or capture would push
+  every advance, once the device has no retained slot free, the scheduler
+  plans the room for the checkpoint the next publish or capture would push
   (`CheckpointPool::retained_slot_victim`, the slot path's pick: class, then
-  least recently used) with that push's own two questions, the bytes
-  (`plan_retained_room`) and then a span long enough
-  (`next_retained_victim_below`), and starts the write of the first entry
-  it names when the disk takes it without deleting a file. The push then
-  finds the room and spills at once. Nothing is given up ahead of the push: a
-  write refused, busy, given way or failed leaves its blob in KV-RAM, and
-  what the push gives up it gives up under the rules above. Not covered, and
-  so under those rules: a second push before the write lands (the publishes
-  and captures of a batch landing in one advance, or a short prompt's publish
-  and capture in one chunk); a push from the first-victim pass (page
-  pressure, least recently used alone), which may pick another checkpoint; a
-  retained prefix the slot path pushes, which nothing plans for; a first
-  entry the disk will not take, a retained prefix among them, which holds the
-  room back until it goes; and a disk that would have to delete a file for
-  the write, which keeps no room standing at all once the ledger is full of
-  files ranking below it. While the device's slots are full, KV-RAM so holds
-  up to one blob less, and the disk that blob more.
+  least recently used) in that push's own order (`retained_room_order`: the
+  entries that free the bytes, then the next ones while no span is long
+  enough), and starts the write of the first entry the push would write
+  (`first_room_write`): a retained prefix before it, which the push gives up
+  without a write, is passed over, and one passed over while the room waits
+  only on a span stops the plan, since the arena answers that only once the
+  prefix is gone. The write deletes the files ranking below its blob, as the
+  push's own write would (`RoomStanding::Displacing`, the default): a long
+  session fills the ledger with such files, and a write that deleted none
+  would keep no room standing from then on. The push then finds the room and
+  spills at once. KV-RAM gives nothing up ahead of the push: a write refused,
+  busy, given way or failed leaves its blob there, and what the push gives up
+  it gives up under the rules above. A plan that started no write, or whose
+  write failed, is made again only once the next push or what KV-RAM and the
+  disk hold changes (`RoomPlan`), so a refusing volume is not asked every
+  advance. Not covered, and so under those rules: a second push before the
+  write lands (the publishes and captures of a batch landing in one advance,
+  or a short prompt's publish and capture in one chunk); a push from the
+  first-victim pass (page pressure, least recently used alone), which may
+  pick another checkpoint; a retained prefix the slot path pushes, which
+  nothing plans for; and a first checkpoint the disk will not take, a ledger
+  whose files rank at or above it among the reasons, which holds the room
+  back until it goes. While the device's slots are full, KV-RAM so holds up
+  to one blob less, and the disk that blob more.
 - **The ledger** (`crates/core/src/disk.rs`) is a byte ledger walked in the
   eviction priority's order. On a load with the tier, a checkpoint leaving
   KV-RAM moves to the disk and a retained prefix leaving it is discarded;
@@ -287,14 +293,15 @@ on every advance it waits, and a return that cannot fit gives nothing up.
   window's copy on the transfer stream between steps and polls for it at the
   next advance; it never waits on the disk or on a copy, and pays a few
   microseconds per window to issue a copy and poll it. A spill from KV-RAM
-  crosses no link, so its windows go to the writer together (GitHub #828),
-  each its own request, so the n-gram gate and a withdrawal act between them;
-  it runs at the disk's speed, not a window an advance. Each of its windows
-  and its header page calls the waker the scheduler handed the backend
-  (`Compute::set_transfer_waker`) as it lands, and the engine advances once on
-  it (`Command::Wake`), so the header is queued and the commit settled with no
-  request running and no poll. The waker holds the command channel weakly, so
-  it keeps no engine alive.
+  crosses no link, so its windows go to the writer together when it starts
+  (GitHub #828), each its own request, so the n-gram gate and a withdrawal act
+  between them; it runs at the disk's speed, not a window an advance. Every
+  IO request of a transfer calls the waker the scheduler handed the backend
+  (`Compute::set_transfer_waker`) as it ends, and the engine advances once on
+  it (`Command::Wake`), so a KV-RAM spill's header is queued and its commit
+  settled with no request running and no poll, and a window of one waiting
+  for a staging slot goes out once the request holding the slot ends. The
+  waker holds the command channel weakly, so it keeps no engine alive.
 - **The n-gram table goes first.** While a prefill's n-gram gather is pending
   the tier issues no new request; one already issued finishes its window.
   Decode gathers do not hold the tier: they are small, and each of the

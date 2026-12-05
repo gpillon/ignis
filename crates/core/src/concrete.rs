@@ -641,11 +641,13 @@ pub enum RoomStanding {
     /// None kept: the push makes its room itself, as before #828.
     Off,
     /// The write ahead only when the disk takes its blob without deleting a
-    /// file.
-    #[default]
+    /// file: on a ledger full of older files, none.
     WithoutDeleting,
     /// The write ahead also when the disk deletes files ranking below its
-    /// blob for it, the files the push's write would delete.
+    /// blob for it, the files the push's own write would delete. The default:
+    /// a full ledger is a long session's steady state, and there it keeps the
+    /// room standing (`kv_disk_bench_replay.rs`).
+    #[default]
     Displacing,
 }
 
@@ -1767,7 +1769,7 @@ impl ConcreteScheduler {
             // the next spill finds the room. A disk busy with another
             // transfer keeps the victim for a later demotion the same way;
             // only one the disk refuses goes for nowhere.
-            if self.demote_retained(victim, RoomFor::Retained, events) != Demotion::Refused {
+            if self.demote_retained(victim, RoomFor::Retained, true, events) != Demotion::Refused {
                 return false;
             }
             let Some(entry) = self.host.discard_retained(victim) else {
@@ -1822,10 +1824,11 @@ impl ConcreteScheduler {
     /// slot free, so the next publish or capture that lands pushes, and what
     /// it pushes is [`CheckpointPool::retained_slot_victim`]'s pick. One write
     /// at a time: the first entry that push would send to the disk
-    /// ([`Self::first_room_write`]), and only when the disk takes it without
-    /// deleting a file for it. Nothing is given up ahead of need: a write
-    /// refused, busy, given way or failed leaves its blob in KV-RAM, and what
-    /// the push gives up it gives up when it comes, as it always did. A plan
+    /// ([`Self::first_room_write`]), which deletes the files ranking below
+    /// its blob that the push's own write would delete ([`RoomStanding`]).
+    /// KV-RAM gives nothing up ahead of need: a write refused, busy, given
+    /// way or failed leaves its blob there, and what the push gives up it
+    /// gives up when it comes, as it always did. A plan
     /// that started no write, or whose write failed, is made again only once
     /// what it planned from changes ([`RoomPlan`]), so a volume that refuses
     /// or fails is not asked every advance.
@@ -1865,8 +1868,8 @@ impl ConcreteScheduler {
     }
 
     /// Start the write ahead the push of `next` would start (GitHub #828), if
-    /// its room needs one and the disk takes the blob without deleting a
-    /// file. Whether a write started.
+    /// its room needs one and the disk takes the blob, deleting no file for
+    /// it but under [`RoomStanding::Displacing`]. Whether a write started.
     fn start_room_write(&mut self, next: CheckpointEntry, events: &mut Vec<SchedEvent>) -> bool {
         let bytes = match self.standing_for {
             Some((id, bytes)) if id == next.id => bytes,
@@ -1881,17 +1884,8 @@ impl ConcreteScheduler {
         let Some(victim) = self.first_room_write(bytes, next.class, next.used_at) else {
             return false;
         };
-        let Some(entry) = self.host.retained(victim) else {
-            return false;
-        };
-        let file = disk_file_bytes(entry.bytes);
-        let now = self.now();
-        let room = self
-            .disk
-            .as_ref()
-            .and_then(|disk| disk.plan_retained_room(file, entry.owner, entry.used_at, now));
-        room.is_some_and(|files| files.is_empty())
-            && self.demote_retained(victim, RoomFor::Retained, events) == Demotion::Started
+        let deletes = self.room_standing == RoomStanding::Displacing;
+        self.demote_retained(victim, RoomFor::Retained, deletes, events) == Demotion::Started
     }
 
     /// A KV-RAM entry already out of the tier's budget: drop what names it,
@@ -3520,7 +3514,7 @@ impl ConcreteScheduler {
             match self.host.peek_for_live(now) {
                 None if self.host.is_moving() => return KvRamRoom::Coming,
                 None => return KvRamRoom::None,
-                Some(KvRamVictim::Retained(entry)) => match self.demote_retained(entry.blob, RoomFor::Live, events) {
+                Some(KvRamVictim::Retained(entry)) => match self.demote_retained(entry.blob, RoomFor::Live, true, events) {
                     Demotion::Started | Demotion::Busy => return KvRamRoom::Coming,
                     Demotion::Refused => {
                         if let Some(entry) = self.host.discard_retained(entry.blob) {
@@ -4553,8 +4547,16 @@ impl ConcreteScheduler {
     /// Move KV-RAM's retained `blob` to the disk, when it outranks the
     /// disk's lowest file: `Refused` otherwise, and the caller discards it as
     /// it always did. A prefix is not moved: nothing would bring it back
-    /// (spec vram-budget/03 builds the return of checkpoints).
-    fn demote_retained(&mut self, blob: RetainedBlob, room_for: RoomFor, events: &mut Vec<SchedEvent>) -> Demotion {
+    /// (spec vram-budget/03 builds the return of checkpoints). Without
+    /// `deletes`, also `Refused` when the disk would delete a file for it (a
+    /// write ahead, GitHub #828).
+    fn demote_retained(
+        &mut self,
+        blob: RetainedBlob,
+        room_for: RoomFor,
+        deletes: bool,
+        events: &mut Vec<SchedEvent>,
+    ) -> Demotion {
         if self.disk.is_none()
             || self.checkpoints.tiers().rank(ReuseSource::Disk).is_none()
             || self.disk_writes_paused()
@@ -4585,6 +4587,9 @@ impl ConcreteScheduler {
         }) else {
             return Demotion::Refused;
         };
+        if !(deletes || victims.is_empty()) {
+            return Demotion::Refused;
+        }
         if !self.compute.disk_fits(entry.bytes) {
             self.refuse_disk_write(entry.bytes, events);
             return Demotion::Refused;

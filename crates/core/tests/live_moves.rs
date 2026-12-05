@@ -18,6 +18,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ignis_core::checkpoint::{RetainedKind, RetainedStateOperation, ReuseSource};
 use ignis_core::disk::disk_file_bytes;
@@ -1443,10 +1444,16 @@ fn a_write_for_retained_state_gives_way_to_a_live_move_that_needs_the_disk() {
     // retained state gives way, A's file starts in the advance I arrives, and
     // I enters once it commits. X's blob stays in KV-RAM. Before #765 A waited
     // for X's file, and I entered a write later; before #828 X's blob went
-    // with the write.
+    // with the write. The disk writes from KV-RAM at a byte a second, every
+    // window of X's write handed over at once, so it would land 67 s on: a
+    // live move does not wait behind those windows, which the withdrawal
+    // drops. That they never reach the writer's queue is the runtime's
+    // (`kv_disk_transfers.rs`, a withdrawn spill's queued windows).
     let compute = Arc::new(
         MockCompute::with_sections(MockSections { image_bytes: 1, bytes_per_token: 1 })
-            .with_disk(FakeDisk::with_room(1 << 30)),
+            .with_virtual_time(Duration::from_millis(250), Duration::from_millis(3))
+            .with_disk(FakeDisk::with_room(1 << 30))
+            .with_disk_speed(1),
     );
     let mut run = Run::new(ConcreteScheduler::with_config(
         SchedulerConfig { host_capacity_bytes: 100, kv_disk_capacity_bytes: 1 << 20, ..reuse_pool() },
@@ -1471,6 +1478,7 @@ fn a_write_for_retained_state_gives_way_to_a_live_move_that_needs_the_disk() {
     assert_eq!(run.sched.host().retained_count(), 1, "and X's blob stays in KV-RAM");
     run.step();
     assert_eq!(run.state(i), Some(RequestState::Running), "I entered once A's file committed");
+    assert!(!compute.disk_files().contains_key(&DiskBlob::Checkpoint(x)), "long before X's write would have landed");
     run.to_idle();
     let x_held = run.sched.checkpoint_pool().entries().iter().any(|e| e.publisher == x);
     assert!(x_held, "X's checkpoint is still held");

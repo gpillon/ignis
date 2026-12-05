@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use ignis_core::checkpoint::{RetainedKind, ReuseSource};
+use ignis_core::checkpoint::{RetainedKind, RetainedStateOperation, ReuseSource};
 use ignis_core::types::{DecodeParams, RequestClass, RequestInput, SchedEvent};
 use ignis_core::{ConcreteScheduler, FakeDisk, MockCompute, MockSections, RoomStanding, Scheduler, SchedulerConfig};
 
@@ -55,6 +55,20 @@ struct Bench {
     /// The waker's calls not yet answered: the engine advances once on them.
     woken: Arc<AtomicUsize>,
     next: u32,
+    /// What the replay did, once it counts.
+    tally: Tally,
+    counting: bool,
+}
+
+/// What a replay did beside what it resumed, from the warm-up on: device
+/// checkpoints given up, writes from KV-RAM to the disk started, the second
+/// pass's among them, and disk files deleted.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Tally {
+    given_up: usize,
+    writes: usize,
+    resent_writes: usize,
+    deleted: usize,
 }
 
 impl Bench {
@@ -84,7 +98,7 @@ impl Bench {
         sched.set_transfer_waker(Arc::new(move || {
             wake.fetch_add(1, Ordering::SeqCst);
         }));
-        Self { sched, compute, woken, next: 1000 }
+        Self { sched, compute, woken, next: 1000, tally: Tally::default(), counting: false }
     }
 
     fn fresh(&mut self, n: u32) -> Vec<u32> {
@@ -111,6 +125,21 @@ impl Bench {
         self.idle_wakes(&mut events);
         self.compute.pass_time(GAP);
         self.idle_wakes(&mut events);
+        if self.counting {
+            for e in &events {
+                match e {
+                    SchedEvent::RetainedState {
+                        operation: RetainedStateOperation::Discard,
+                        source: ReuseSource::Device,
+                        kind: RetainedKind::Checkpoint,
+                    } => self.tally.given_up += 1,
+                    SchedEvent::RetainedState { operation: RetainedStateOperation::Discard, source: ReuseSource::Disk, .. } => {
+                        self.tally.deleted += 1
+                    }
+                    _ => {}
+                }
+            }
+        }
         events
             .iter()
             .filter_map(|e| match *e {
@@ -145,7 +174,26 @@ impl Bench {
 /// the second pass, its length and the checkpoint it resumed from, `None` for
 /// one that resumed from none.
 fn replay(compute: Arc<MockCompute>, disk_bytes: u64, room: RoomStanding) -> Vec<(u32, Option<ReuseSource>)> {
+    replay_after(compute, disk_bytes, room, 0).0
+}
+
+/// What KV-disk's ledger holds after `earlier` agent requests of 30,000
+/// tokens, one at a time, a session's older subagents, before the bench.
+fn replay_after(
+    compute: Arc<MockCompute>,
+    disk_bytes: u64,
+    room: RoomStanding,
+    earlier: usize,
+) -> (Vec<(u32, Option<ReuseSource>)>, Tally, u64) {
     let mut bench = Bench::new(compute, disk_bytes, room);
+    for _ in 0..earlier {
+        let t = bench.fresh(30_000);
+        bench.send(vec![input(t, None, 8)], RequestClass::Agent);
+    }
+    let disk = bench.sched.disk_tier().expect("the bench runs with KV-disk");
+    let free = disk.capacity_bytes() - disk.used_bytes();
+    bench.counting = true;
+    let writes_before = bench.compute.disk_spills().len();
     bench.one(26, 9);
     for n in [81, 77, 76, 73, 73, 73, 122, 122, 122, 63, 63, 63] {
         bench.one(n, 512);
@@ -176,7 +224,11 @@ fn replay(compute: Arc<MockCompute>, disk_bytes: u64, room: RoomStanding) -> Vec
         prompts.push(prompt);
     }
     let mut resumed = Vec::new();
+    let mut resent_from = 0;
     for pass in 0..2 {
+        if pass == 1 {
+            resent_from = bench.compute.disk_spills().len();
+        }
         for (i, &(n, system)) in shapes.iter().enumerate() {
             // The first is the trace's main conversation, the rest its
             // subagents.
@@ -188,7 +240,10 @@ fn replay(compute: Arc<MockCompute>, disk_bytes: u64, room: RoomStanding) -> Vec
             }
         }
     }
-    resumed
+    let spills = bench.compute.disk_spills().len();
+    bench.tally.writes = spills - writes_before;
+    bench.tally.resent_writes = spills - resent_from;
+    (resumed, bench.tally, free)
 }
 
 fn qwen4() -> MockSections {
@@ -200,10 +255,15 @@ const DISK_BYTES: u64 = 2_910_822_400;
 /// The bench's backend: KV-RAM one 2 GiB arena its blobs are placed in first
 /// fit, and a disk of the budget's room writing a 32 MiB window an advance.
 fn bench_compute() -> MockCompute {
+    bench_compute_on(DISK_BYTES)
+}
+
+/// [`bench_compute`] on a volume with `room` bytes for files.
+fn bench_compute_on(room: u64) -> MockCompute {
     MockCompute::with_sections(qwen4())
         .with_arena(2 << 30)
         .with_virtual_time(Duration::from_millis(250), Duration::from_millis(3))
-        .with_disk(FakeDisk { room_bytes: DISK_BYTES, window_bytes: 32 << 20, advances_per_window: 1 })
+        .with_disk(FakeDisk { room_bytes: room, window_bytes: 32 << 20, advances_per_window: 1 })
 }
 
 /// What the replay resumes from with KV-RAM keeping room standing for the
@@ -255,4 +315,51 @@ fn the_room_standing_alone_resumes_every_one_in_this_replay() {
     // As above with KV-RAM writing a window an advance: the pushes here are
     // seconds apart, longer than a write at either pace.
     assert_eq!(replay(Arc::new(bench_compute()), DISK_BYTES, RoomStanding::default()), every_one());
+}
+
+/// Qwen4-35B-A3B's default KV-disk budget, and a long session's older
+/// subagents before the bench: enough of them to fill it.
+const LEDGER: u64 = 4 << 30;
+const EARLIER: usize = 48;
+
+/// The replay after [`EARLIER`] agent requests, on a ledger of [`LEDGER`] and
+/// a volume with the tier's 10 GiB margin beyond it, as a real start's budget
+/// leaves, KV-RAM writing at 1.2 GB/s; and asserts that the ledger is full
+/// when the bench starts: what is left free holds none of the bench's files,
+/// the smallest of which holds 21,527 tokens.
+fn replay_on_a_full_ledger(room: RoomStanding) -> (Vec<(u32, Option<ReuseSource>)>, Tally) {
+    let compute = Arc::new(bench_compute_on(LEDGER + (10 << 30)).with_disk_speed(1_200_000_000));
+    let (resumed, tally, free) = replay_after(compute, LEDGER, room, EARLIER);
+    assert!(free < qwen4().blob_bytes(21_527), "the ledger is full of the earlier files: {free} bytes free");
+    (resumed, tally)
+}
+
+/// A long session fills the ledger with files ranking below the bench's own
+/// blobs, the older subagents' checkpoints, and no file leaves it but
+/// superseded or displaced. A write ahead that deletes those below its blob,
+/// as the push's own write would, keeps the room standing: every long prompt
+/// resumes, and the five sent again write nothing.
+#[test]
+fn on_a_full_ledger_writes_ahead_displace_its_older_files_and_every_long_prompt_resumes() {
+    let (resumed, tally) = replay_on_a_full_ledger(RoomStanding::Displacing);
+    assert_eq!(resumed, every_one());
+    assert_eq!(tally.resent_writes, 0, "{tally:?}");
+}
+
+/// The case above with writes ahead that delete no file: none is made once
+/// the ledger is full, the pushes make their own room, and two of the five
+/// resume.
+#[test]
+fn on_a_full_ledger_writes_ahead_that_delete_nothing_resume_two_of_the_five() {
+    let (resumed, _) = replay_on_a_full_ledger(RoomStanding::WithoutDeleting);
+    assert_eq!(
+        resumed,
+        vec![
+            (21_530, Some(ReuseSource::KvRam)),
+            (101_239, None),
+            (30_064, None),
+            (24_798, None),
+            (46_920, Some(ReuseSource::KvRam)),
+        ]
+    );
 }

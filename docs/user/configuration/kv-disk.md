@@ -37,17 +37,29 @@ and, from 0.11.3, on Qwen4-35B-A3B, 16,384 on the 27B) over re-prefilling.
   request).
 - From 0.11.3 KV-RAM keeps room for the prompt checkpoint the device will
   move down next: once the device's retained slots are full, the state that
-  move would send to the disk is written there ahead, when the disk can take
-  it without deleting a file, so the checkpoint finds its room at once.
-  0.11.2 dropped it when its room had to come through a write to the disk,
-  so a long prompt sent again could resume only from a shorter match.
-  KV-RAM so holds up to one checkpoint less, which the disk holds instead;
-  one that saves fewer tokens than the restore floor is never read back from
-  there, so for a short checkpoint the room costs its reuse one move early.
-  Two checkpoints moved down within one write (several requests reaching
-  their checkpoints in the same step) can still cost the second, and once
-  the disk can take nothing more without deleting a file, no room is kept and
-  a checkpoint can be dropped as before.
+  move would send to the disk is written there ahead, deleting for it, as
+  that move would, the files that rank below it, so the checkpoint finds its
+  room at once. 0.11.2 dropped it when its room had to come through a write
+  to the disk, so a long prompt sent again could resume only from a shorter
+  match. KV-RAM so holds up to one checkpoint less, which the disk holds
+  instead; one that saves fewer tokens than the restore floor is never read
+  back from there, so for a short checkpoint the room costs its reuse one
+  move early. A checkpoint can still be dropped as before when no room
+  stands for it:
+  - it is the second moved down within one write: several requests reaching
+    their checkpoints in the same step, or a short prompt reaching its system
+    block and its checkpoint in one;
+  - it moves down to free KV pages for a request rather than a retained slot,
+    which can pick another checkpoint than the one the room stands for;
+  - the device moves down a retained system block, for which no room is kept;
+  - the disk would have to delete a file that ranks above the state to write
+    for it, such as the main conversation's recent checkpoint for a
+    subagent's.
+
+  A budget far below the default keeps less: one that holds a single long
+  checkpoint replaces it with each newer one, and in the bench's replay a
+  512 MiB budget resumes none of the five re-sent prompts, where 0.11.2
+  resumed one.
 - When the device, KV-RAM and the disk are all full of live work, a new
   request waits in the queue until room returns: nothing is refused or loses
   work for it (the in-flight cap's 503 is unchanged).

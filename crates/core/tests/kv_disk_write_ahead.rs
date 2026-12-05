@@ -18,7 +18,7 @@ use ignis_core::checkpoint::{RetainedKind, RetainedStateOperation, ReuseSource};
 use ignis_core::disk::disk_file_bytes;
 use ignis_core::scheduler::{DiskBlob, DiskOp};
 use ignis_core::types::{DecodeParams, RequestClass, RequestInput, SchedEvent};
-use ignis_core::{ConcreteScheduler, FakeDisk, MockCompute, MockSections, Scheduler, SchedulerConfig};
+use ignis_core::{ConcreteScheduler, FakeDisk, MockCompute, MockSections, RoomStanding, Scheduler, SchedulerConfig};
 
 const MODEL: &str = "qwen3.8-27b";
 const PAGE: u32 = 16;
@@ -168,16 +168,40 @@ fn the_room_standing_is_a_span_long_enough_in_the_arena() {
 }
 
 #[test]
-fn nothing_is_given_up_ahead_of_the_push_that_needs_its_room() {
+fn a_write_ahead_deletes_only_the_files_the_push_would_delete() {
     // As above, with a disk ledger of one file. Turn 0's blob is written
-    // ahead into it. Once turn 3's capture has taken the room, the next push's
-    // write would be turn 1's blob, which the disk takes only by deleting turn
-    // 0's file: nothing is written ahead, nothing is deleted or given up, and
-    // turn 1's blob stays in KV-RAM. Turn 4's capture is that push, under the
-    // rules before #828: turn 0's file goes for turn 1's, whose write holds its
-    // bytes, and turn 3's checkpoint is the bet given up.
+    // ahead into it. Once turn 3's capture has taken the room, the next
+    // push's write is turn 1's blob, which the disk takes only by deleting
+    // turn 0's file, which ranks below it: the write ahead deletes it, as
+    // that push's own write would, and nothing else is given up. Turn 4's
+    // capture pushes turn 3's checkpoint, which takes its room at once.
     let compute = Arc::new(MockCompute::new().with_disk(slow_disk()));
     let mut sched = ConcreteScheduler::with_config(config(1), compute.clone());
+    for k in 0..3 {
+        send(&mut sched, turn(k));
+    }
+    assert!(compute.disk_files().contains_key(&DiskBlob::Checkpoint(0)), "turn 0's blob was written ahead");
+    let events = send(&mut sched, turn(3));
+    assert_eq!(compute.disk_discards(), vec![DiskBlob::Checkpoint(0)], "turn 0's file went for turn 1's");
+    assert_eq!(discards(&events), 1, "and nothing else was given up");
+    assert!(compute.disk_files().contains_key(&DiskBlob::Checkpoint(1)), "turn 1's blob was written ahead");
+
+    let events = send(&mut sched, turn(4));
+    assert_eq!(retained(&events, RetainedStateOperation::Spill, ReuseSource::KvRam), 1, "turn 3's checkpoint went to KV-RAM");
+    assert_eq!(retained(&events, RetainedStateOperation::Discard, ReuseSource::Device), 0, "and was not given up");
+}
+
+#[test]
+fn without_deleting_ahead_a_full_ledger_keeps_no_room_standing() {
+    // The case above under `RoomStanding::WithoutDeleting`, the replay's
+    // comparison: the write ahead of turn 1's blob would delete turn 0's
+    // file, so nothing is written ahead, nothing is deleted or given up, and
+    // turn 1's blob stays in KV-RAM. Turn 4's capture is that push, under the
+    // rules before #828: turn 0's file goes for turn 1's, whose write holds
+    // its bytes, and turn 3's checkpoint is the bet given up.
+    let compute = Arc::new(MockCompute::new().with_disk(slow_disk()));
+    let mut sched = ConcreteScheduler::with_config(config(1), compute.clone())
+        .with_room_standing(RoomStanding::WithoutDeleting);
     for k in 0..3 {
         send(&mut sched, turn(k));
     }
