@@ -12,9 +12,9 @@
 //            Its paired form (GitHub #678, ignis_fp8_linear_grouped_paired; up to 6144 columns):
 //            two rows a warp, every code load of a batch issued before its first FMA, each output
 //            in the same order and so the same bits (fp8_gemv_rows.cuh). Since GitHub #819 the
-//            single and SwiGLU calls' GEMV route takes it too unless IGNIS_FP8_GEMV_PAIRED=0, and
-//            a call of up to 4096 columns runs a kernel sized to them; the residual add keeps the
-//            one-row form.
+//            single calls' GEMV route takes it too up to 6144 columns and the SwiGLU calls' at
+//            1025..2560, a call of up to 4096 columns on a kernel sized to them; wider calls and
+//            the residual add keep the one-row form.
 //   MMA route, more tokens: 128 x 128 tiles on BF16 tensor cores (m16n8k16, fp32 accumulate),
 //            the codes widened to BF16 exactly in registers; a three-stage cp.async pipeline.
 //
@@ -26,7 +26,6 @@
 #include "ignis_fp8_linear.h"
 #include "fp8_gemv_rows.cuh"
 #include "moe_common.cuh"
-#include "process_environment.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -34,7 +33,6 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
-#include <exception>
 
 namespace ignis_moe {
 namespace {
@@ -193,6 +191,7 @@ constexpr int kPairRows = 2;
 constexpr int kPairWarps = 2;
 constexpr int kPairChunks = 12;
 constexpr uint32_t kPairMaxCols = kPairChunks * 512;
+static_assert(kPairMaxCols == IGNIS_FP8_PAIRED_MAX_COLS, "the header names the paired form's columns");
 
 template <int TOK>
 __global__ void __launch_bounds__(kPairWarps * 32) fp8_gemv_paired_kernel(const __nv_bfloat16 *__restrict__ x, int cols,
@@ -391,13 +390,6 @@ void launch_paired_any(int tokens, cudaStream_t st, const __nv_bfloat16 *x, int 
     launch_paired(tokens, st, x, cols, s, y_f32);
   }
 }
-
-// The GEMV route's form for the single and SwiGLU calls, as the measurement switch
-// IGNIS_FP8_GEMV_PAIRED names it at each call (process_environment.h: a decode graph keeps the form
-// its capture read; fp8_exception.h reads the same switch for the 27B's projection): unset or `1`
-// the paired form, `0` the one-row form. Throws std::invalid_argument, naming the variable, on any
-// other value.
-bool paired_form() { return ignis::named_switch("IGNIS_FP8_GEMV_PAIRED", true, {{"0", false}, {"1", true}}); }
 
 // A single linear's segment table.
 Segments one_segment(Fp8Weight w, uint32_t rows, void *y) {
@@ -649,27 +641,22 @@ int32_t require_fp8_prepared(const char *op) {
   return 0;
 }
 
+// `one_row`: the GEMV route's one-row form at every width (ignis_fp8_linear_swiglu_one_row's).
 template <int MODE>
 int32_t launch(const char *op, Fp8Weight w0, Fp8Weight w1, uint32_t rows, uint32_t cols, const void *x,
-               uint32_t tokens, void *y, uint32_t y_f32, cudaStream_t s) {
+               uint32_t tokens, void *y, uint32_t y_f32, cudaStream_t s, bool one_row = false) {
   if (require_fp8_prepared(op) != 0) return -1;
   const __nv_bfloat16 *xb = static_cast<const __nv_bfloat16 *>(x);
-  if (tokens <= static_cast<uint32_t>(kGemvMaxTokens) && y_f32 != static_cast<uint32_t>(kGemvAdd)) {
-    // GitHub #819: the paired form, unless IGNIS_FP8_GEMV_PAIRED=0 names the one-row form; the
-    // residual add keeps the one-row form, which measured faster there (GitHub #678).
-    bool paired = false;
-    try {
-      paired = paired_form();
-    } catch (const std::exception &e) {
-      return fail(std::string(op) + ": " + e.what());
-    }
-    const int chunks = paired ? sized_chunks(cols, MODE) : 0;
+  if (tokens <= static_cast<uint32_t>(kGemvMaxTokens) && y_f32 != static_cast<uint32_t>(kGemvAdd) && !one_row) {
+    // GitHub #819: the paired form wherever it takes the columns; the residual add keeps the
+    // one-row form, which measured faster there (GitHub #678).
+    const int chunks = sized_chunks(cols, MODE);
     if (chunks != 0) {
       launch_sized<MODE>(static_cast<int>(tokens), chunks, s, xb, static_cast<int>(cols), one_segment(w0, rows, y), w1,
                          static_cast<int>(y_f32));
       return check_launch(op);
     }
-    if (paired && MODE == 0 && cols <= kPairMaxCols) {
+    if (MODE == 0 && cols <= kPairMaxCols) {
       launch_paired(static_cast<int>(tokens), s, xb, static_cast<int>(cols), one_segment(w0, rows, y),
                     static_cast<int>(y_f32));
       return check_launch(op);
@@ -787,14 +774,6 @@ extern "C" int32_t ignis_fp8_linear_grouped_paired(const ignis_fp8_segment *segm
 
 extern "C" uint64_t ignis_fp8_linear_paired_launches(void) { return g_paired_launches.load(std::memory_order_relaxed); }
 
-extern "C" int32_t ignis_fp8_linear_paired_form(void) {
-  try {
-    return paired_form() ? 1 : 0;
-  } catch (const std::exception &e) {
-    return fail(std::string("ignis_fp8_linear_paired_form: ") + e.what());
-  }
-}
-
 extern "C" int32_t ignis_fp8_linear_add(const void *weight, uint32_t rows, uint32_t cols, const void *x,
                                         uint32_t tokens, void *residual, void *stream) {
   const char *op = "ignis_fp8_linear_add";
@@ -841,4 +820,19 @@ extern "C" int32_t ignis_fp8_linear_swiglu(const void *gate, const void *up, uin
   }
   return launch<1>("ignis_fp8_linear_swiglu", fp8_weight(gate, rows, cols), fp8_weight(up, rows, cols), rows, cols, x,
                    tokens, h, 0, static_cast<cudaStream_t>(stream));
+}
+
+extern "C" int32_t ignis_fp8_linear_swiglu_one_row(const void *gate, const void *up, uint32_t rows, uint32_t cols,
+                                                   const void *x, uint32_t tokens, void *h, void *stream) {
+  const char *op = "ignis_fp8_linear_swiglu_one_row";
+  if (gate == nullptr || up == nullptr || x == nullptr || h == nullptr) return fail(std::string(op) + ": NULL pointer");
+  if (validate(op, rows, cols, tokens, h) != 0) return -1;
+  if (tokens > static_cast<uint32_t>(kGemvMaxTokens)) {
+    return fail(std::string(op) + ": the GEMV route's 1.." + std::to_string(kGemvMaxTokens) + " tokens");
+  }
+  if ((reinterpret_cast<uintptr_t>(gate) | reinterpret_cast<uintptr_t>(up) | reinterpret_cast<uintptr_t>(x)) & 15) {
+    return fail(std::string(op) + ": weights and x must be 16-byte aligned");
+  }
+  return launch<1>(op, fp8_weight(gate, rows, cols), fp8_weight(up, rows, cols), rows, cols, x, tokens, h, 0,
+                   static_cast<cudaStream_t>(stream), true);
 }

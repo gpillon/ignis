@@ -30,24 +30,22 @@
 // refused by name before anything is written -- by every verify step and by the GDN layer's record
 // call.
 //
-// verify chain (fusion.h's GdnChainVerify, gdn_decode.h): gdn::run hands a verify call of up to 4
-// columns, 3 lanes and 8 rows to the decode chain's verify form; with it on (the default) the fold
-// arms above run it. The form itself (run_verify, its recurrence at 32 and at 8 warps, and at 32
-// without its programmatic dependencies as a card below compute capability 9.0 runs it) against
-// gdn::run's own verify route (the switch off: the vendored replay record), bit for bit: every row's
-// output, the layer's records -- conv inputs, raw keys, values and gates, an invalid column's as the
-// poison left them -- and every slot's taps and state (both left as they were), eagerly and from a
-// captured graph, under both forms of the FP8 GEMV (IGNIS_FP8_GEMV_PAIRED), at windows of 1, 2, 3
-// and 7 drafts on one lane, 1, 2 and 3 on two lanes and 1 on three (8 rows at most), every column
-// valid, short extents and no valid column; the form captures 3 kernels where the route captures 5,
-// gdn::run with the switch on takes it exactly within its shapes, and with GdnChain off it takes it
-// nowhere. Then the form between a producer that releases its dependent at entry and writes the
-// lanes' state late, and a reader launched as its programmatic dependent; and its refusal of an `x`
-// off 16 bytes.
+// verify chain (gdn_decode.h, GitHub #819): gdn::run hands a verify call of up to 4 columns, 3 lanes
+// and 8 rows to the decode chain's verify form, so the fold arms above run it. The form itself
+// (run_verify, its recurrence at 32 and at 8 warps, and at 32 without its programmatic dependencies
+// as a card below compute capability 9.0 runs it) against gdn::run's own verify route
+// (gdn::run_route: the vendored replay record), bit for bit: every row's output, the layer's records
+// -- conv inputs, raw keys, values and gates, an invalid column's as the poison left them -- and
+// every slot's taps and state (both left as they were), eagerly and from a captured graph, at
+// windows of 1, 2, 3 and 7 drafts on one lane, 1, 2 and 3 on two lanes and 1 on three (8 rows at
+// most), every column valid, short extents and no valid column; the form captures 3 kernels where
+// the route captures 5, and gdn::run takes it exactly within its shapes, with its old switches set
+// to `0` from the start, which no longer turn it off. Then the form between a producer that
+// releases its dependent at entry and writes the lanes' state late, and a reader launched as its
+// programmatic dependent; and its refusal of an `x` off 16 bytes.
 //
 // ADR 0006 / docs/agents/testing.md: no SKIP_RETURN_CODE; a missing GPU fails.
 
-#include "flash_next/fusion.h"
 #include "flash_next/gdn.h"
 #include "flash_next/gdn_decode.h"
 #include "flash_next/verify.h"
@@ -62,11 +60,6 @@
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
-
-#ifdef _WIN32
-#define NOMINMAX
-#include <windows.h>
-#endif
 
 #include <algorithm>
 #include <cmath>
@@ -179,20 +172,6 @@ void upload_to(ninfer::DeviceBuffer &buffer, const std::vector<int32_t> &v) {
 
 bool same_slot(const std::vector<uint8_t> &a, const std::vector<uint8_t> &b, int slot, std::size_t slot_bytes) {
   return std::memcmp(a.data() + slot * slot_bytes, b.data() + slot * slot_bytes, slot_bytes) == 0;
-}
-
-// Sets (or, with null, removes) a variable in the operating system's environment, where the leaf's
-// measurement switches are read (process_environment.h).
-void set_environment(const char *name, const char *value) {
-#ifdef _WIN32
-  SetEnvironmentVariableA(name, value);
-#else
-  if (value != nullptr) {
-    setenv(name, value, 1);
-  } else {
-    unsetenv(name);
-  }
-#endif
 }
 
 // A producer that releases its programmatic dependent at entry and writes late: after `wait_ns`
@@ -539,6 +518,15 @@ void axis_records_arm(const fn::Geometry &g, uint32_t k, const std::vector<int32
 }  // namespace
 
 int main() {
+  // GitHub #819: the chain's old switches, set before any call where fusion.cu would have read them
+  // (the C runtime's environment), change nothing: every chain check below holds with them.
+#ifdef _WIN32
+  _putenv_s("IGNIS_FN_GDN_CHAIN_FUSED", "0");
+  _putenv_s("IGNIS_FN_GDN_CHAIN_VERIFY", "0");
+#else
+  setenv("IGNIS_FN_GDN_CHAIN_FUSED", "0", 1);
+  setenv("IGNIS_FN_GDN_CHAIN_VERIFY", "0", 1);
+#endif
   MOE_CUDA(cudaSetDevice(0));
   if (ignis_fp8_linear_prepare() != 0) {
     std::fprintf(stderr, "FATAL: ignis_fp8_linear_prepare: %s\n", ignis_fp8_linear_last_error());
@@ -714,7 +702,7 @@ int main() {
     cudaGraphDestroy(graph);
   }
 
-  // The verify chain (fusion.h's GdnChainVerify) against gdn::run's own verify route, bit for bit.
+  // The verify chain against gdn::run's own verify route (gdn::run_route), bit for bit.
   {
     // A three-lane load at a window of 7: one lane drafts 7 (8 rows), two 3 and three 1.
     auto wide = fn::verify::create(g, IGNIS_KV_FORMAT_BF16, 3, 7, 0, 1, 1, false, &error);
@@ -732,15 +720,13 @@ int main() {
                             {{2}, 3, {0}},          {{0, 2}, 2, {0, 2}}};
     const std::size_t record_bytes = wide->sizes.gdn_records;
     const auto record_now = [&] { return download<uint8_t>(wide->gdn_records->p, record_bytes); };
-    for (const uint32_t paired : {1U, 0U}) {
-      set_environment("IGNIS_FP8_GEMV_PAIRED", paired != 0 ? nullptr : "0");
+    {
       for (const Shape &shape : shapes) {
         const int lanes_n = static_cast<int>(shape.slots.size());
         const int rows = lanes_n * shape.columns;
         std::string name = "verify chain, " + std::to_string(lanes_n) + " lane(s) of " + std::to_string(shape.columns) +
                            " columns, valid";
         for (const int32_t v : shape.valid) name += " " + std::to_string(v);
-        name += paired != 0 ? ", paired GEMV" : ", one-row GEMV";
         std::vector<uint16_t> x;
         for (int r = 0; r < rows; ++r) {
           const auto xt = token_input(7 + static_cast<uint32_t>(r % 3), 40 + r);
@@ -754,9 +740,12 @@ int main() {
         batch.tokens = shape.columns;
         batch.slots = d_slots.as<int32_t>();
         batch.verify = &wide->records;
-        // gdn::run's own verify route (the switch off), then the chain's verify form itself at the
+        // gdn::run's own verify route (gdn::run_route), then the chain's verify form itself at the
         // recurrence's 32 warps (gdn.cu's), at 8, and at 32 without its programmatic dependencies.
         const auto run = [&] { return fn::gdn::run(g, pool.state(), wv, batch, d_x.p, d_y.p, arena, stream); };
+        const auto route_run = [&] {
+          return fn::gdn::run_route(g, pool.state(), wv, batch, d_x.p, d_y.p, arena, stream);
+        };
         int warps = 32;
         bool pdl = true;
         const auto chain_run = [&] {
@@ -768,11 +757,10 @@ int main() {
         std::vector<uint16_t> y[kForms][2];
         std::vector<uint8_t> records[kForms][2], conv_after[kForms][2], state_after[kForms][2];
         int kernels[kForms] = {};
-        fn::set_fused(fn::Fusion::GdnChainVerify, false);
         for (int chain = 0; chain < kForms; ++chain) {
           warps = chain == 2 ? 8 : 32;
           pdl = chain != 3;
-          const auto call = [&] { return chain == 0 ? run() : chain_run(); };
+          const auto call = [&] { return chain == 0 ? route_run() : chain_run(); };
           kernels[chain] = captured_kernels(stream, call);
           for (int graph = 0; graph < 2; ++graph) {
             pool.restore(conv0, state0);
@@ -802,18 +790,12 @@ int main() {
             state_after[chain][graph] = pool.state_bytes();
           }
         }
-        // gdn::run with the switch on takes the chain where gdn.cu's shapes say (up to 4 columns, 3
-        // lanes and 8 rows), the route anywhere else; with GdnChain off, nowhere.
-        fn::set_fused(fn::Fusion::GdnChainVerify, true);
+        // gdn::run takes the chain where gdn.cu's shapes say (up to 4 columns, 3 lanes and 8 rows),
+        // the route anywhere else.
         const int taken = captured_kernels(stream, run);
         const int want = shape.columns <= 4 && lanes_n <= 3 && rows <= 8 ? 3 : 5;
-        check(taken == want, name + ": gdn::run with the switch on captures " + std::to_string(want) + " kernels (got " +
+        check(taken == want, name + ": gdn::run captures " + std::to_string(want) + " kernels (got " +
                                  std::to_string(taken) + ")");
-        fn::set_fused(fn::Fusion::GdnChain, false);
-        const int parent_off = captured_kernels(stream, run);
-        fn::set_fused(fn::Fusion::GdnChain, true);
-        check(parent_off == 5, name + ": with GdnChain off gdn::run captures the route's 5 kernels (got " +
-                                   std::to_string(parent_off) + ")");
         const bool finite =
             std::all_of(y[0][0].begin(), y[0][0].end(), [](uint16_t v) { return (v & 0x7F80U) != 0x7F80U; });
         const std::vector<uint8_t> poison(record_bytes, 0xA5);
@@ -839,7 +821,6 @@ int main() {
                   std::to_string(kernels[0]) + ")");
       }
     }
-    set_environment("IGNIS_FP8_GEMV_PAIRED", nullptr);
 
     // The verify form's two ends, as test_flash_next_gdn.cu holds the decode form's: it starts only
     // once the launch before it completes, and releases the launch after it only once it completes.

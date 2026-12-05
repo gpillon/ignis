@@ -276,17 +276,17 @@ the other. They are no configuration fields: `GET /v1/config` and
   the launch that did not finish; `IGNIS_HQ_ONEPASS_SOAK=<n>` makes it launch
   the one pass n times the same way before each of its 302 shapes' own runs.
 - `IGNIS_FP8_GEMV_PAIRED=0` gives the 27B's grouped q, k, gate
-  and v exception projection under `fp8` exception weights, and every FP8
-  projection of Flash-Next and Qwen4-35B-A3B, their one-row GEMV back, one
-  output row a warp, the comparison a speed measurement of the paired GEMV
-  needs. Unset, or `1`, a call of 1 to 8 tokens over at most 6,144 columns
-  runs the paired GEMV, two output rows a warp, whose outputs are the one-row
-  GEMV's byte for byte (`ignis_kernel_fp8_linear_test`, and for the GDN
-  layer's decode chain `ignis_kernel_flash_next_gdn_test`). The 27B's
-  residual-add exception product keeps the one-row GEMV either way, and a
-  `bf16` load runs neither. It is read at each call, so a decode graph keeps
-  the form its capture read; any other value refuses the load, naming the
-  variable.
+  and v exception projection under `fp8` exception weights its one-row GEMV
+  back, one output row a warp, the comparison a speed measurement of the
+  paired GEMV needs. Unset, or `1`, a call of 1 to 8 tokens runs the paired
+  GEMV, two output rows a warp, whose outputs are the one-row GEMV's byte for
+  byte (`ignis_kernel_fp8_linear_test`). The residual-add exception product
+  keeps the one-row GEMV either way, and a `bf16` load runs neither. It is
+  read at each call, so a decode graph keeps the form its capture read; any
+  other value refuses the load, naming the variable, a Flash-Next or
+  Qwen4-35B-A3B load too. Their FP8 projections do not read it: they run the
+  paired GEMV at 1 to 8 tokens wherever it takes the call's columns, with no
+  switch.
 - `IGNIS_FP8_W8A8_TILE16=0` gives the 27B's exception products
   under `fp8` exception weights their 128-token tile back for a call of 9 to
   16 tokens, the comparison a speed measurement of the 16-token tile needs.

@@ -400,8 +400,8 @@ mod tests {
     #[test]
     fn the_gdn_chains_gemvs_are_dense_matrices_and_its_recurrence_a_gdn_layer() {
         let dims = "ignis::flash_next::gdn::<unnamed>::Dims<(int)2048, (int)32>";
-        assert_eq!(group_of(&format!("ignis::flash_next::gdn::<unnamed>::proj_kernel<{dims}, (bool)1>")), "dense matrices in FP8");
-        assert_eq!(group_of(&format!("ignis::flash_next::gdn::<unnamed>::out_kernel<{dims}>")), "dense matrices in FP8");
+        assert_eq!(group_of(&format!("ignis::flash_next::gdn::<unnamed>::proj_paired_kernel<{dims}, (bool)1, (int)3, (bool)0>")), "dense matrices in FP8");
+        assert_eq!(group_of(&format!("ignis::flash_next::gdn::<unnamed>::out_paired_kernel<{dims}, (int)3>")), "dense matrices in FP8");
         assert_eq!(group_of(&format!("ignis::flash_next::gdn::<unnamed>::recurrence_kernel<{dims}, (int)32>")), "GDN layers");
         assert_eq!(group_of(&format!("ignis::flash_next::gdn::<unnamed>::conv_decode_kernel<{dims}>")), "GDN layers");
         assert_eq!(group_of("ignis::flash_next::gdn::<unnamed>::gated_norm_decode_kernel"), "GDN layers");

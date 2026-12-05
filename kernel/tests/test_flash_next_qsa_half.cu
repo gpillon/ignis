@@ -1,25 +1,24 @@
-// The decode round's QSA half (kernel/src/flash_next/qsa_decode.h) -- OURS: the route fusion.h's
-// QsaBranch takes against the one it replaces, bit for bit, at a model's real geometry (Flash-Next's
-// hidden 2560 and 24 query heads, or Qwen4-35B-A3B's 2048 and 16 where CMake builds the test again
-// with IGNIS_TEST_QWEN4_35B_A3B: flash_next_test_geometry.h; 2 KV heads of 256, the indexer's 4
-// heads of 128, FP8 projections, hq-e8-2b K/V).
+// The decode round's QSA half (kernel/src/flash_next/qsa_decode.h) -- OURS: the route the program
+// takes for a call the half admits against the one it replaces, bit for bit, at a model's real
+// geometry (Flash-Next's hidden 2560 and 24 query heads, or Qwen4-35B-A3B's 2048 and 16 where CMake
+// builds the test again with IGNIS_TEST_QWEN4_35B_A3B: flash_next_test_geometry.h; 2 KV heads of
+// 256, the indexer's 4 heads of 128, FP8 projections, hq-e8-2b K/V).
 //
-//   admits   decode_half_admits and decode_half_taken (CPU): one-token decode calls of 1..8 lanes
-//            past the dense threshold are taken while the switch is on and not while it is off;
-//            prefill chunks of several tokens, nine lanes, BF16 K/V, span axes, a dense bound, a
-//            BF16 projection and a bound whose scores outgrow the decoded rows' region are refused
-//            (so they keep today's chain), and so is a verify call, which verify_half_admits takes
-//            instead (`verify` below).
+//   admits   decode_half_admits (CPU): one-token decode calls of 1..8 lanes past the dense
+//            threshold are taken; prefill chunks of several tokens, nine lanes, BF16 K/V, span axes,
+//            a dense bound, a BF16 projection and a bound whose scores outgrow the decoded rows'
+//            region are refused (so they keep today's chain), and so is a verify call, which
+//            verify_half_admits takes instead (`verify` below).
 //   bits     two attention layers sharing the ring words, as the seq pool shares them, lanes at
 //            scattered slots on shuffled pages at contexts on both sides of the dense threshold
 //            (2,051 tokens) and every block phase, three consecutive rounds (each round reads the
-//            rows the one before appended): indexer::run then qsa::run (the switch off) against
-//            run_decode's routes -- fork, post, and both (the switch on) -- from the same store,
-//            eagerly and replaying captured graphs; every layer's output and selection of every
+//            rows the one before appended): indexer::run then qsa::run (the route it replaces)
+//            against run_decode's routes -- fork, post, and both (the program's) -- from the same
+//            store, eagerly and replaying captured graphs; every layer's output and selection of every
 //            round, and the whole store after the last (K/V codes and metadata, block and tail
 //            keys, residual window, ring), word for word. At 1, 2, 3, 4 and 8 lanes, and at 3 lanes
 //            with rope deltas (a decode after an image).
-//   verify   the same for verify calls (fusion.h's QsaBranchVerify: k + 1 columns a lane, each
+//   verify   the same for verify calls (verify_half_admits: k + 1 columns a lane, each
 //            column attending to its lane's earlier columns as fresh rows): indexer::run then
 //            qsa::run with the call's records against run_decode's routes, every round's output,
 //            selection and recorded raw keys and the store after the last, at windows of 1, 2, 3
@@ -29,7 +28,6 @@
 //
 // ADR 0006 / docs/agents/testing.md: no SKIP_RETURN_CODE; a missing GPU fails.
 
-#include "flash_next/fusion.h"
 #include "flash_next/indexer.h"
 #include "flash_next/qsa.h"
 #include "flash_next/qsa_decode.h"
@@ -361,10 +359,6 @@ int main() {
                                                                   " lane(s) is taken");
     }
     b.lanes = 3;
-    fn::set_fused(fn::Fusion::QsaBranch, false);
-    check(!qsa::decode_half_taken(g, store.kv(0), w[0], b), "admits: the switch off keeps today's chain");
-    fn::set_fused(fn::Fusion::QsaBranch, true);
-    check(qsa::decode_half_taken(g, store.kv(0), w[0], b), "admits: the switch on takes the half");
     const auto refused = [&](fn::Batch call, const fn::QsaWeights &weights, const qsa::Kv &kv, const char *what) {
       check(!qsa::decode_half_admits(g, kv, weights, call), std::string("admits: refuses ") + what);
     };
@@ -404,7 +398,7 @@ int main() {
     fn::Batch deltas_call = b;
     deltas_call.rope_deltas = d_deltas;
     check(qsa::decode_half_admits(g, store.kv(0), w[0], deltas_call), "admits: rope deltas are taken");
-    // Verify calls (QsaBranchVerify).
+    // Verify calls.
     std::vector<uint8_t> no_keys(1);
     fn::VerifyRecords verify_records;
     verify_records.rows = 8;
@@ -419,13 +413,6 @@ int main() {
     }
     verify.lanes = 2;
     verify.tokens = 3;
-    check(qsa::verify_half_taken(g, store.kv(0), w[0], verify), "admits: both switches on take a verify call");
-    fn::set_fused(fn::Fusion::QsaBranchVerify, false);
-    check(!qsa::verify_half_taken(g, store.kv(0), w[0], verify), "admits: QsaBranchVerify off keeps today's verify chain");
-    fn::set_fused(fn::Fusion::QsaBranchVerify, true);
-    fn::set_fused(fn::Fusion::QsaBranch, false);
-    check(!qsa::verify_half_taken(g, store.kv(0), w[0], verify), "admits: QsaBranch off keeps today's verify chain");
-    fn::set_fused(fn::Fusion::QsaBranch, true);
     const auto verify_refused = [&](fn::Batch call, const char *what) {
       check(!qsa::verify_half_admits(g, store.kv(0), w[0], call), std::string("admits: the verify half refuses ") + what);
     };

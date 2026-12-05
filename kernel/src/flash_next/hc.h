@@ -31,7 +31,8 @@ std::size_t fn_hc_mix_scratch_bytes(const Geometry &g, int32_t rows);
 // IGNIS_FN_HC_FUSED=0 is set at the first mix.
 void fn_hc_set_decode_fused(bool on);
 
-// For the tests (GitHub #819): off, the overlap route's (fusion.h's HcOverlap) up launch is a plain
+// For the tests (GitHub #819): off, the overlap route's (hc.cu: a mix at Flash-Next's or
+// Qwen4-35B-A3B's geometry with FP8 projections, up to the decode route's rows) up launch is a plain
 // launch at every width, the route a card below compute capability 9.0 runs; on (the default), a
 // programmatic dependent of its down launch at one row where the device has them.
 void fn_hc_set_overlap_dependent(bool on);
@@ -66,5 +67,14 @@ int32_t fn_hc_mix_after(const Geometry &g, const HcWeights &w, const PendingInje
 // residual. Nothing pending: nothing launched.
 int32_t fn_hc_flush(const Geometry &g, const PendingInject &pending, void *hidden, int32_t rows,
                     cudaStream_t stream);
+
+// For the tests (GitHub #819): fn_hc_mix and fn_hc_mix_after on the decode route wherever the overlap
+// route would run, the route it replaced there and the reference test_flash_next_hc holds it to, bit
+// for bit. Nothing in the program calls them.
+int32_t fn_hc_mix_without_overlap(const Geometry &g, const HcWeights &w, const void *hidden, int32_t rows, void *x,
+                                  float *inj, ninfer::DeviceArena &scratch, cudaStream_t stream);
+int32_t fn_hc_mix_after_without_overlap(const Geometry &g, const HcWeights &w, const PendingInject &pending,
+                                        void *hidden, int32_t rows, void *x, float *inj, ninfer::DeviceArena &scratch,
+                                        cudaStream_t stream);
 
 }  // namespace ignis::flash_next

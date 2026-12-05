@@ -3,7 +3,7 @@
 //
 // fn_linear routes a Linear by its stored format (flash-next-layout.md section 6.1):
 // - FP8 row-scale: kern's ignis_fp8_linear (GEMV up to 8 tokens, its paired form
-//   unless IGNIS_FP8_GEMV_PAIRED=0; tensor cores beyond).
+//   wherever it takes the columns; tensor cores beyond).
 // - BF16: the route below. The vendored BF16 linear only admits its own
 //   registered 27B problems, and any Flash-Next linear may be re-converted to
 //   BF16 (the coordinator's decision of 2026-10-05: a part whose FP8 cost the
@@ -217,11 +217,10 @@ int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_
 
 int32_t fn_linear_grouped(const ignis_fp8_segment *segments, uint32_t count, int32_t cols, const void *x, int32_t rows,
                           cudaStream_t stream) {
-  const int32_t paired = ignis_fp8_linear_paired_form();
   const auto columns = static_cast<uint32_t>(cols), tokens = static_cast<uint32_t>(rows);
-  if (paired < 0 ||
-      (paired == 1 ? ignis_fp8_linear_grouped_paired(segments, count, columns, x, tokens, 0, stream)
-                   : ignis_fp8_linear_grouped(segments, count, columns, x, tokens, 0, stream)) != 0) {
+  if ((columns <= IGNIS_FP8_PAIRED_MAX_COLS
+           ? ignis_fp8_linear_grouped_paired(segments, count, columns, x, tokens, 0, stream)
+           : ignis_fp8_linear_grouped(segments, count, columns, x, tokens, 0, stream)) != 0) {
     fn_set_error(ignis_fp8_linear_last_error());
     return -1;
   }

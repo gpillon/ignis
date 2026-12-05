@@ -28,12 +28,14 @@
 // combine) folded into the next mix (fn_hc_mix_after) against the combine, the
 // inject and the mix one after another: x, the injection weights, the residual,
 // the combined y and the zeroed accumulator, bit for bit (after_case).
-// The overlap route (fusion.h's HcOverlap: FP8 projections, every independent
-// load at its launches' entry, at one row the up launch a programmatic
-// dependent of the down launch) against the decode route at 1..8 rows, every
+// The overlap route (FP8 projections, every independent load at its launches'
+// entry, at one row the up launch a programmatic dependent of the down launch;
+// GitHub #819: no switch of its own, at both models' geometries) against the
+// decode route it replaced (fn_hc_mix_without_overlap) at 1..8 rows, every
 // kind of call, bit for bit, eager and from its captured graph, and at one row
 // with its up launch a plain launch, as a card below compute capability 9.0
-// runs it (overlap_case; GitHub #819: at both models' geometries).
+// runs it (overlap_case); its old switch IGNIS_FN_HC_OVERLAP_FUSED=0, set at
+// the start, turns it off nowhere.
 //
 // GPU test (ADR 0006): no SKIP_RETURN_CODE, a missing device fails.
 
@@ -356,12 +358,12 @@ int kernel_nodes(const ignis::flash_next::Geometry &g, const ignis::flash_next::
   return rc == 0 ? kernels : -1;
 }
 
-// Whether a fused mix of these weights at `rows` rows takes the overlap route (hc.cu, fusion.h's
-// HcOverlap): FP8 mix_down and mix_up at the model's geometry, up to the decode route's 8 rows.
+// Whether a fused mix of these weights at `rows` rows takes the overlap route (hc.cu): FP8 mix_down
+// and mix_up at the model's geometry, up to the decode route's 8 rows.
 bool overlap_takes(const ignis::flash_next::HcWeights &w, int rows) {
   namespace fn = ignis::flash_next;
   return rows <= 8 && w.mix_down.format == fn::WeightFormat::Fp8RowScale &&
-         w.mix_up.format == fn::WeightFormat::Fp8RowScale && fn::fused(fn::Fusion::HcOverlap);
+         w.mix_up.format == fn::WeightFormat::Fp8RowScale;
 }
 
 // GitHub #306 (fusion study): the decode route with its norm folded into the down projection
@@ -582,9 +584,10 @@ void after_case(const ignis::flash_next::HcWeights &dw, const char *format, int 
   cudaFree(d_inj);
 }
 
-// The overlap route (hc.cu, fusion.h's HcOverlap: FP8 projections at the model's geometry) against
-// the decode route it replaces, bit for bit, at `rows` rows: `kind` 0 the mix, 1 the final mixer
-// (no inject weights), 2 the mix after an inject (fn_hc_mix_after), 3 after a combine and inject --
+// The overlap route (hc.cu: FP8 projections at the model's geometry) against the decode route it
+// replaces (fn_hc_mix_without_overlap, fn_hc_mix_after_without_overlap), bit for bit, at `rows`
+// rows: `kind` 0 the mix, 1 the final mixer (no inject weights), 2 the mix after an inject
+// (fn_hc_mix_after), 3 after a combine and inject --
 // folded at one row, flushed past it. Every output each run leaves (x, the injection weights, the
 // residual, the combined y, the accumulator) over a poisoned arena and poisoned outputs; the
 // launches a captured call holds (the mix in two on the route, the norm's own launch past three
@@ -660,7 +663,12 @@ void overlap_case(const ignis::flash_next::HcWeights &dw, int rows, int kind, ni
     cuda_ok(cudaMemset(d_inj, 0xFF, static_cast<std::size_t>(rows) * kStreams * 4), "poison inj");
     cuda_ok(cudaDeviceSynchronize(), "sync");
   };
-  const auto call = [&](cudaStream_t stream) {
+  // `overlap` false: the decode route the overlap route replaces.
+  const auto call = [&](cudaStream_t stream, bool overlap = true) {
+    if (!overlap) {
+      return after ? fn::fn_hc_mix_after_without_overlap(g, weights, pending, d_hidden, rows, d_x, inj, scratch, stream)
+                   : fn::fn_hc_mix_without_overlap(g, weights, d_hidden, rows, d_x, inj, scratch, stream);
+    }
     return after ? fn::fn_hc_mix_after(g, weights, pending, d_hidden, rows, d_x, inj, scratch, stream)
                  : fn::fn_hc_mix(g, weights, d_hidden, rows, d_x, inj, scratch, stream);
   };
@@ -686,18 +694,16 @@ void overlap_case(const ignis::flash_next::HcWeights &dw, int rows, int kind, ni
   Out out[2];
   int nodes[2] = {};
   for (int on = 0; on < 2; ++on) {
-    fn::set_fused(fn::Fusion::HcOverlap, on == 1);
     reset();
-    check(call(nullptr) == 0, label + ": runs: " + fn::fn_last_error());
+    check(call(nullptr, on == 1) == 0, label + ": runs: " + fn::fn_last_error());
     cuda_ok(cudaDeviceSynchronize(), "sync");
     out[on] = collect();
     reset();
-    nodes[on] = captured_kernels(call);
+    nodes[on] = captured_kernels([&](cudaStream_t stream) { return call(stream, on == 1); });
   }
   // A replay of the route's captured graph.
   const auto replay = [&] {
     Out replayed;
-    fn::set_fused(fn::Fusion::HcOverlap, true);
     cudaStream_t stream = nullptr;
     cuda_ok(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "cudaStreamCreate");
     reset();
@@ -755,7 +761,6 @@ void overlap_case(const ignis::flash_next::HcWeights &dw, int rows, int kind, ni
   check(nodes[1] == expected_on && nodes[0] == expected_off,
         label + ": " + std::to_string(expected_on) + " launches on the route, " + std::to_string(expected_off) +
             " without it (got " + std::to_string(nodes[1]) + ", " + std::to_string(nodes[0]) + ")");
-  fn::set_fused(fn::Fusion::HcOverlap, true);
   cudaFree(d_hidden);
   cudaFree(d_y);
   cudaFree(d_inj_prev);
@@ -807,6 +812,14 @@ int main() {
                 ignis::flash_next::WeightFormat::Fp8RowScale};
 
   ninfer::DeviceArena scratch(64u << 20);
+
+  // GitHub #819: the overlap route's old switch, set before any mix, changes nothing: every overlap
+  // check below holds with it.
+#ifdef _WIN32
+  _putenv_s("IGNIS_FN_HC_OVERLAP_FUSED", "0");
+#else
+  setenv("IGNIS_FN_HC_OVERLAP_FUSED", "0", 1);
+#endif
 
   // Every fusion switch (fusion.h) is seeded from the environment at its first read:
   // IGNIS_FN_FUSION=0 turns all of them off; set_fused turns one back on.
