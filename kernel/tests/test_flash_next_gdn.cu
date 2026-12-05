@@ -15,7 +15,8 @@
 // fused route -- one grouped projection launch, the gating inside the convolution's -- against
 // the five launches, bit for bit, at decode and prefill shapes; and fusion.h's GdnChain -- a decode
 // call on the decode chain (gdn_decode.h) -- against gdn::run's own route, bit for bit, eager and
-// from a captured graph. With GdnChain on (its default) the decode rounds above run the chain.
+// from a captured graph, under both forms of the FP8 GEMV (IGNIS_FP8_GEMV_PAIRED). With GdnChain on
+// (its default) the decode rounds above run the chain.
 //
 // Tolerance: the layer's output inherits the vendored recurrence's own criterion (relative L2
 // 4.1e-3, gross 5.5e-3 of the largest reference; vendor/tests/ops/test_gated_delta_net.cpp),
@@ -40,11 +41,17 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -52,6 +59,20 @@ using namespace s2_test;
 namespace fn = ignis::flash_next;
 
 namespace {
+
+// Sets (or, with null, removes) a variable in the operating system's environment, where the leaf's
+// measurement switches are read (process_environment.h).
+void set_environment(const char *name, const char *value) {
+#ifdef _WIN32
+  SetEnvironmentVariableA(name, value);
+#else
+  if (value != nullptr) {
+    setenv(name, value, 1);
+  } else {
+    unsetenv(name);
+  }
+#endif
+}
 
 constexpr int H = test_geometry::kHidden;
 constexpr int VH = test_geometry::kGdnValueHeads;
@@ -552,10 +573,19 @@ int main() {
       int tokens;
     };
     const Shape shapes[] = {{{3}, 1}, {{3, 0, 4}, 1}, {{4, 3, 2, 1, 0}, 1}, {{0}, 6}};
-    for (const Shape &shape : shapes) {
+    // GitHub #819: every shape under both forms of the FP8 GEMV, the route's and the chain's alike:
+    // the paired form (IGNIS_FP8_GEMV_PAIRED unset, the default), then the one-row form (`0`); the
+    // outputs of the two forms are the same bits too.
+    const int shape_count = static_cast<int>(std::size(shapes));
+    std::vector<std::vector<uint16_t>> paired_y(static_cast<std::size_t>(shape_count));
+    for (int pass = 0; pass < 2 * shape_count; ++pass) {
+      const Shape &shape = shapes[pass % shape_count];
+      const bool paired = pass < shape_count;
+      set_environment("IGNIS_FP8_GEMV_PAIRED", paired ? nullptr : "0");
       const int lanes_n = static_cast<int>(shape.slots.size());
       const int rows = lanes_n * shape.tokens;
-      const std::string name = "GDN chain, " + std::to_string(lanes_n) + " lane(s) of " + std::to_string(shape.tokens);
+      const std::string name = "GDN chain, " + std::to_string(lanes_n) + " lane(s) of " + std::to_string(shape.tokens) +
+                               (paired ? ", paired GEMV" : ", one-row GEMV");
       std::vector<uint16_t> x;
       for (int r = 0; r < rows; ++r) {
         const std::vector<uint16_t> xt = token_input(11, 2000 + r);
@@ -620,6 +650,12 @@ int main() {
       }
       check(y[0][1] == y[0][0] && conv_after[0][1] == conv_after[0][0] && rec_after[0][1] == rec_after[0][0],
             name + ": gdn::run's own graph replays are its eager calls'");
+      if (paired) {
+        paired_y[static_cast<std::size_t>(pass)] = y[0][0];
+      } else {
+        check(y[0][0] == paired_y[static_cast<std::size_t>(pass % shape_count)],
+              name + ": the output is the paired GEMV's, bit for bit");
+      }
       const int expected = shape.tokens == 1 ? 3 : kernels[0];
       check(kernels[1] == expected, name + ": the chain on captures " + std::to_string(expected) + " kernels (got " +
                                         std::to_string(kernels[1]) + ", " + std::to_string(kernels[0]) + " off)");
@@ -661,6 +697,7 @@ int main() {
         }
       }
     }
+    set_environment("IGNIS_FP8_GEMV_PAIRED", nullptr);
     upload(dev.conv, conv0);
     upload(dev.recurrent, rec0);
     // What the chain does not take keeps gdn::run's route: a prefill chunk, a geometry that is no

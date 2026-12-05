@@ -327,9 +327,8 @@ int32_t run(const Geometry &g, const Kv &kv, const indexer::Rope &rope, const Qs
       const ignis_fp8_segment segments[3] = {{w.q_proj.data, static_cast<uint32_t>(q_width), qg},
                                              {w.k_proj.data, static_cast<uint32_t>(kKvWidth), k},
                                              {w.v_proj.data, static_cast<uint32_t>(kKvWidth), v}};
-      if (ignis_fp8_linear_grouped(segments, 3, static_cast<uint32_t>(g.hidden), x, static_cast<uint32_t>(rows), 0,
-                                   stream) != 0) {
-        return fail(std::string("the grouped projections: ") + ignis_fp8_linear_last_error());
+      if (fn_linear_grouped(segments, 3, g.hidden, x, rows, stream) != 0) {
+        return fail(std::string("the grouped projections: ") + fn_last_error());
       }
     } else if (fn_linear(w.q_proj, x, rows, qg, false, scratch, stream) != 0 ||
                fn_linear(w.k_proj, x, rows, k, false, scratch, stream) != 0 ||

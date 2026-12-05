@@ -7,7 +7,9 @@
  * token-major (token t's row at x + t * cols), and fp32 accumulation: an E4M3 x BF16 product is
  * exact in fp32, so the only roundings are the accumulation's and the output's.
  *
- * Calls of up to 8 tokens take a GEMV route, wider ones BF16 tensor cores. Every call enqueues
+ * Calls of up to 8 tokens take a GEMV route, wider ones BF16 tensor cores. The single and SwiGLU
+ * calls' GEMV route runs the paired form below (GitHub #819) unless IGNIS_FP8_GEMV_PAIRED=0 names
+ * the one-row form: the same bits either way. Every call enqueues
  * on `stream` (NULL: the legacy stream), allocates nothing, is graph-capturable and
  * deterministic. Return 0, or -1 with the reason in ignis_fp8_linear_last_error().
  */
@@ -52,14 +54,23 @@ int32_t ignis_fp8_linear_grouped(const ignis_fp8_segment *segments, uint32_t cou
                                  const void *x, uint32_t tokens, uint32_t y_f32, void *stream);
 
 /* GitHub #678 (spec #672): ignis_fp8_linear_grouped's paired form, the 27B's grouped q | k | gate |
- * v exception projection at decode widths: two output rows a warp, every code load of a batch
- * issued before its first multiply-add, each output summed in the one-row form's order, so every
- * segment's y holds the bytes ignis_fp8_linear_grouped writes. That call's arguments and limits,
- * and `cols` at most 6144. ignis_fp8_linear_paired_launches counts its launches since the process
- * started: how a test tells which form a caller ran. */
+ * v exception projection at decode widths, and since GitHub #819 Flash-Next's and Qwen4-35B-A3B's
+ * grouped projections: two output rows a warp, every code load of a batch issued before its first
+ * multiply-add, each output summed in the one-row form's order, so every segment's y holds the
+ * bytes ignis_fp8_linear_grouped writes. That call's arguments and limits, and `cols` at most
+ * 6144; up to 4096 columns its kernel is sized to them. ignis_fp8_linear_paired_launches counts the
+ * paired form's launches since the process started, the single and SwiGLU calls' among them: how
+ * a test tells which form a caller ran. */
 int32_t ignis_fp8_linear_grouped_paired(const ignis_fp8_segment *segments, uint32_t count, uint32_t cols,
                                         const void *x, uint32_t tokens, uint32_t y_f32, void *stream);
 uint64_t ignis_fp8_linear_paired_launches(void);
+
+/* GitHub #819: the GEMV form the measurement switch IGNIS_FP8_GEMV_PAIRED names, read at each call
+ * (a decode graph keeps the form its capture read): 1, the paired form, unset or `1`; 0, the
+ * one-row form, `0`; -1 for any other value, naming the variable in ignis_fp8_linear_last_error().
+ * The single and SwiGLU calls read it for their GEMV route, Flash-Next's grouped callers to pick
+ * ignis_fp8_linear_grouped_paired or ignis_fp8_linear_grouped. */
+int32_t ignis_fp8_linear_paired_form(void);
 
 /* GitHub #341: the residual add, residual[t][r] = BF16(residual[t][r] + y[t][r]) in place, y the
  * fp32 value ignis_fp8_linear computes on the same route (one fp32 add, one rounding); `residual`

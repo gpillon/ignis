@@ -322,9 +322,8 @@ int32_t run_heads(const Geometry &g, const State &state, const GdnWeights &w, co
                                              {w.in_proj_z.data, static_cast<uint32_t>(kValueWidth), z},
                                              {w.in_proj_a.data, static_cast<uint32_t>(kValueHeads), a},
                                              {w.in_proj_b.data, static_cast<uint32_t>(kValueHeads), b}};
-      if (ignis_fp8_linear_grouped(segments, 4, static_cast<uint32_t>(g.hidden), x, static_cast<uint32_t>(rows), 0,
-                                   stream) != 0) {
-        fn_set_error(std::string("gdn: the grouped projections: ") + ignis_fp8_linear_last_error());
+      if (fn_linear_grouped(segments, 4, g.hidden, x, rows, stream) != 0) {
+        fn_set_error(std::string("gdn: the grouped projections: ") + fn_last_error());
         return -1;
       }
     } else if (fn_linear(w.in_proj_qkv, x, rows, qkv, false, scratch, stream) != 0 ||

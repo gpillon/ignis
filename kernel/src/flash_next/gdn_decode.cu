@@ -5,7 +5,10 @@
 // launches elsewhere, with the same operands, the same operations and the same order:
 // - the FP8 GEMV: fp8_linear.cu's GEMV route (gemv_row, store_scaled), one warp per output row,
 //   lane l summing its 16-code chunks l, l + 32, ... in that order, then the same butterfly; its
-//   codes are loaded before the producer wait instead of chunk by chunk;
+//   codes are loaded before the producer wait instead of chunk by chunk. While the route's paired
+//   form is on (ignis_fp8_linear_paired_form, the default) the projections and the out projection
+//   run that form's row sums instead (../fp8_gemv_rows.cuh: two rows a warp, the lanes fixed at
+//   compile time), so a decode call has one GEMV whichever chain is on; the same bits either way;
 // - the convolution and the gating: gdn.cu's conv_kernel at one token and its gate_one;
 // - the recurrence: the vendored snapshot form's per-token step, recurrent.cuh's own device
 //   functions (as verify.cu's fold runs them), one call per group of four value rows -- a value
@@ -22,6 +25,7 @@
 
 #include "fp8_gemv_decode.cuh"
 #include "heads.h"
+#include "../fp8_gemv_rows.cuh"
 #include "../pdl_launch.cuh"
 
 #include "ignis_fp8_linear.h"
@@ -250,6 +254,77 @@ __global__ void __launch_bounds__(kGemvThreads) proj_kernel(const __grid_constan
   }
 }
 
+// The paired form (../fp8_gemv_rows.cuh, the FP8 GEMV route's default): two output rows a warp,
+// two warps a CTA, TOK the call's lanes. Lane rr * TOK + t holds row rr's sum against lane t's
+// token and runs proj_kernel's epilogue for it; every other operand and operation is proj_kernel's.
+constexpr int32_t kPairRows = 2;
+constexpr int32_t kPairWarps = 2;
+constexpr int32_t kPairThreads = kPairWarps * 32;
+
+template <class M, bool kFused, int TOK>
+__global__ void __launch_bounds__(kPairThreads) proj_paired_kernel(const __grid_constant__ ProjArgs p) {
+  namespace fr = ignis::fp8_rows;
+  static_assert(M::kConvChannels % kPairRows == 0 && M::kValueWidth % kPairRows == 0 && M::kValueHeads % kPairRows == 0,
+                "a warp's rows are one segment's");
+  static_assert(M::kProjRows % (kPairRows * kPairWarps) == 0, "the paired CTAs are whole");
+  static_assert(fr::batch_chunks(kPairRows, M::kInChunks) == M::kInChunks, "a row's codes in one batch");
+  if (p.release) ignis::pdl::launch_dependents();
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  const int row = (static_cast<int>(blockIdx.x) * kPairWarps + static_cast<int>(threadIdx.x >> 5)) * kPairRows;
+  const int seg = segment_of<M>(row);
+  const int first = row - segment_first<M>(seg);
+  const uint8_t *rows_at[kPairRows];
+#pragma unroll
+  for (int i = 0; i < kPairRows; ++i) rows_at[i] = p.w[seg].codes + static_cast<size_t>(first + i) * M::kHidden;
+  uint4 codes[kPairRows][M::kInChunks];
+  fr::load_batch(rows_at, M::kHidden, lane, 0, codes);
+  const bool holds = lane < kPairRows * TOK;
+  const int rr = holds ? lane / TOK : 0;
+  const int t = lane - rr * TOK;
+  const int r = first + rr;
+  const float scale = __bfloat162float(p.w[seg].scales[r]);
+  // The epilogue's own operands, none of them the producer's.
+  float cw[kConvKernel] = {};
+  float old[kConvStateTaps] = {};
+  __nv_bfloat16 *tap = nullptr;
+  float a_log = 0.0F, dt_bias = 0.0F;
+  if constexpr (kFused) {
+    if (seg == 0 && holds) {
+      const int32_t slot = p.slots[t];
+      if (slot < 0 || slot >= p.slot_count) __trap();
+      tap = p.taps + static_cast<int64_t>(slot) * kConvStateTaps * M::kConvChannels + r;
+      for (int32_t j = 0; j < kConvStateTaps; ++j) old[j] = __bfloat162float(tap[static_cast<int64_t>(j) * M::kConvChannels]);
+      const uint2 wv = *reinterpret_cast<const uint2 *>(p.conv + static_cast<int64_t>(r) * kConvKernel);
+      const auto *wh = reinterpret_cast<const __nv_bfloat16 *>(&wv);
+      for (int32_t j = 0; j < kConvKernel; ++j) cw[j] = __bfloat162float(wh[j]);
+    } else if (seg == 2) {
+      a_log = __bfloat162float(p.a_log[r]);
+      dt_bias = __bfloat162float(p.dt_bias[r]);
+    }
+  }
+  fr::hold();
+  ignis::pdl::wait();
+  float acc[kPairRows][TOK];
+  fr::start(acc);
+  fr::accumulate<false>(codes, p.x, M::kHidden, lane, 0, acc);
+  fr::finish(acc);
+  if (!holds) return;
+  const __nv_bfloat16 out = __float2bfloat16_rn(fr::pick(acc, lane) * scale);
+  if (!kFused || seg == 1) {
+    p.y[seg][static_cast<size_t>(t) * segment_rows<M>(seg) + r] = out;
+    return;
+  }
+  const float xt = __bfloat162float(out);
+  if (seg == 0) {
+    *conv_out<M>(p.q, p.k, p.v, t, r) = conv_token(cw, old, xt);
+    shift_taps<M>(tap, old, out);
+  } else if (seg == 2) {
+    p.g[t * M::kValueHeads + r] = gate_g(xt, dt_bias, a_log);
+  } else {
+    p.beta[t * M::kValueHeads + r] = gate_beta(xt);
+  }
+}
+
 // ---- the unfused convolution and gated norm ---------------------------------------------------
 
 struct ConvArgs {
@@ -398,6 +473,79 @@ __global__ void __launch_bounds__(kGemvThreads) out_kernel(const __grid_constant
   p.y[static_cast<size_t>(lane) * M::kHidden + r] = __float2bfloat16_rn(scaled(acc, scale, lane));
 }
 
+// out_kernel's paired form, as proj_paired_kernel is proj_kernel's.
+template <class M, int TOK>
+__global__ void __launch_bounds__(kPairThreads) out_paired_kernel(const __grid_constant__ OutArgs p) {
+  namespace fr = ignis::fp8_rows;
+  static_assert(M::kHidden % (kPairRows * kPairWarps) == 0, "the paired CTAs are whole");
+  if (p.release) ignis::pdl::launch_dependents();
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  const int first = (static_cast<int>(blockIdx.x) * kPairWarps + static_cast<int>(threadIdx.x >> 5)) * kPairRows;
+  constexpr int kBatch = fr::batch_chunks(kPairRows, M::kOutChunks);
+  const uint8_t *rows_at[kPairRows];
+#pragma unroll
+  for (int i = 0; i < kPairRows; ++i) rows_at[i] = p.w.codes + static_cast<size_t>(first + i) * M::kValueWidth;
+  // The first batch before the producer wait, the rest after it (the codes are not the producer's).
+  uint4 codes[kPairRows][kBatch];
+  fr::load_batch(rows_at, M::kValueWidth, lane, 0, codes);
+  const bool holds = lane < kPairRows * TOK;
+  const int rr = holds ? lane / TOK : 0;
+  const int t = lane - rr * TOK;
+  const int r = first + rr;
+  const float scale = __bfloat162float(p.w.scales[r]);
+  fr::hold();
+  ignis::pdl::wait();
+  float acc[kPairRows][TOK];
+  fr::start(acc);
+  fr::accumulate<false>(codes, p.x, M::kValueWidth, lane, 0, acc);
+#pragma unroll
+  for (int j0 = kBatch; j0 < M::kOutChunks; j0 += kBatch) {
+    fr::load_batch(rows_at, M::kValueWidth, lane, j0, codes);
+    fr::hold();
+    fr::accumulate<false>(codes, p.x, M::kValueWidth, lane, j0, acc);
+  }
+  fr::finish(acc);
+  if (!holds) return;
+  p.y[static_cast<size_t>(t) * M::kHidden + r] = __float2bfloat16_rn(fr::pick(acc, lane) * scale);
+}
+
+// The paired kernels of a call of `rows` lanes (1..kMaxLanes).
+using ProjKernel = void (*)(ProjArgs);
+using OutKernel = void (*)(OutArgs);
+
+template <class M, int TOK>
+ProjKernel proj_paired_of(bool fused) {
+  return fused ? proj_paired_kernel<M, true, TOK> : proj_paired_kernel<M, false, TOK>;
+}
+
+template <class M>
+ProjKernel proj_paired(bool fused, int32_t rows) {
+  switch (rows) {
+  case 1: return proj_paired_of<M, 1>(fused);
+  case 2: return proj_paired_of<M, 2>(fused);
+  case 3: return proj_paired_of<M, 3>(fused);
+  case 4: return proj_paired_of<M, 4>(fused);
+  case 5: return proj_paired_of<M, 5>(fused);
+  case 6: return proj_paired_of<M, 6>(fused);
+  case 7: return proj_paired_of<M, 7>(fused);
+  default: return proj_paired_of<M, 8>(fused);
+  }
+}
+
+template <class M>
+OutKernel out_paired(int32_t rows) {
+  switch (rows) {
+  case 1: return out_paired_kernel<M, 1>;
+  case 2: return out_paired_kernel<M, 2>;
+  case 3: return out_paired_kernel<M, 3>;
+  case 4: return out_paired_kernel<M, 4>;
+  case 5: return out_paired_kernel<M, 5>;
+  case 6: return out_paired_kernel<M, 6>;
+  case 7: return out_paired_kernel<M, 7>;
+  default: return out_paired_kernel<M, 8>;
+  }
+}
+
 bool fp8_shaped(const Linear &l, int32_t rows, int32_t cols) {
   return l.data != nullptr && l.format == WeightFormat::Fp8RowScale && l.rows == rows && l.cols == cols &&
          (reinterpret_cast<std::uintptr_t>(l.data) & 15U) == 0;
@@ -471,12 +619,19 @@ int32_t run_decode_dims(const Geometry &g, const State &state, const GdnWeights 
     pa.g = gf;
     pa.beta = beta;
     pa.release = route.pdl;
-    const dim3 proj_grid(M::kProjRows / kGemvWarps);
-    if (!launched(ignis::pdl::launch(route.fused ? proj_kernel<M, true> : proj_kernel<M, false>, proj_grid,
-                                     dim3(kGemvThreads), 0, stream, route.pdl, pa),
-                  "the projections")) {
+    // The GEMVs' form: the FP8 GEMV route's paired form while it is on, else one row a warp.
+    const int32_t form = ignis_fp8_linear_paired_form();
+    if (form < 0) {
+      fn_set_error(std::string("gdn decode chain: ") + ignis_fp8_linear_last_error());
       return -1;
     }
+    const bool paired = form == 1;
+    const cudaError_t proj_err =
+        paired ? ignis::pdl::launch(proj_paired<M>(route.fused, rows), dim3(M::kProjRows / (kPairRows * kPairWarps)),
+                                    dim3(kPairThreads), 0, stream, route.pdl, pa)
+               : ignis::pdl::launch(route.fused ? proj_kernel<M, true> : proj_kernel<M, false>,
+                                    dim3(M::kProjRows / kGemvWarps), dim3(kGemvThreads), 0, stream, route.pdl, pa);
+    if (!launched(proj_err, "the projections")) return -1;
     const __nv_bfloat16 *normed = nullptr;
     if (route.fused) {
       RecurrenceArgs ra{q, k, v, gf, beta, state.recurrent, batch.slots, state.slots, scale, z, norm,
@@ -522,11 +677,12 @@ int32_t run_decode_dims(const Geometry &g, const State &state, const GdnWeights 
       normed = split;
     }
     OutArgs oa{fp8_rows(w.out_proj), normed, rows, static_cast<__nv_bfloat16 *>(y), route.pdl};
-    if (!launched(ignis::pdl::launch(out_kernel<M>, dim3(M::kHidden / kGemvWarps), dim3(kGemvThreads), 0, stream,
-                                     route.pdl, oa),
-                  "the out projection")) {
-      return -1;
-    }
+    const cudaError_t out_err =
+        paired ? ignis::pdl::launch(out_paired<M>(rows), dim3(M::kHidden / (kPairRows * kPairWarps)), dim3(kPairThreads),
+                                    0, stream, route.pdl, oa)
+               : ignis::pdl::launch(out_kernel<M>, dim3(M::kHidden / kGemvWarps), dim3(kGemvThreads), 0, stream,
+                                    route.pdl, oa);
+    if (!launched(out_err, "the out projection")) return -1;
     return 0;
   } catch (const std::exception &e) {
     fn_set_error(std::string("gdn decode chain: ") + e.what());

@@ -1,7 +1,9 @@
 // ignis kernel leaf: the FP8 row-scale GEMV's row sums at decode widths -- OURS (ADR 0043).
 //
 // fp8_linear.cu's paired GEMV (ignis_fp8_linear_grouped_paired: the 27B's grouped q | k | gate | v
-// exception projection, GitHub #678) sums its rows here. A warp holds R output rows of row-scale
+// exception projection, GitHub #678; since GitHub #819 the single and SwiGLU calls' GEMV route and
+// Flash-Next's grouped projections too) and the Flash-Next decode chain (flash_next/gdn_decode.cu)
+// sum their rows here. A warp holds R output rows of row-scale
 // payloads (flash-next-layout.md 6.1); lane l sums its 16-code chunks l, l + 32, ... (< cols / 16)
 // of each row in that order, the 16 products of a chunk in order as fmaf of the fp32 code and the
 // fp32 activation, then the xor butterfly 16, 8, 4, 2, 1: fp8_linear.cu's gemv_row order for every

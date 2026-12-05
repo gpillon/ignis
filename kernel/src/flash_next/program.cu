@@ -848,6 +848,12 @@ int32_t finish_load(ignis_model &model, std::string *error) {
     *error = std::string("ignis_moe_prepare: ") + ignis_moe_last_error();
     return -1;
   }
+  // GitHub #819: the FP8 GEMV's measurement switch, which every FP8 call of a GEMV's width reads
+  // again: a value it does not know refuses the load by name.
+  if (ignis_fp8_linear_paired_form() < 0) {
+    *error = ignis_fp8_linear_last_error();
+    return -1;
+  }
   if (!check_cuda(cudaStreamCreate(&model.stream), "cudaStreamCreate", error)) {
     model.stream = nullptr;
     return -1;

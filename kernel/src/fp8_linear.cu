@@ -9,9 +9,12 @@
 //
 //   GEMV route, 1..8 tokens: one warp per output row, each lane streaming 16 codes at a time
 //            and accumulating every token in registers in a fixed order, then a fixed butterfly.
-//            Its grouped call's paired form (GitHub #678, ignis_fp8_linear_grouped_paired; up to
-//            6144 columns): two rows a warp, every code load of a batch issued before its first
-//            FMA, each output in the same order and so the same bits (fp8_gemv_rows.cuh).
+//            Its paired form (GitHub #678, ignis_fp8_linear_grouped_paired; up to 6144 columns):
+//            two rows a warp, every code load of a batch issued before its first FMA, each output
+//            in the same order and so the same bits (fp8_gemv_rows.cuh). Since GitHub #819 the
+//            single and SwiGLU calls' GEMV route takes it too unless IGNIS_FP8_GEMV_PAIRED=0, and
+//            a call of up to 4096 columns runs a kernel sized to them; the residual add keeps the
+//            one-row form.
 //   MMA route, more tokens: 128 x 128 tiles on BF16 tensor cores (m16n8k16, fp32 accumulate),
 //            the codes widened to BF16 exactly in registers; a three-stage cp.async pipeline.
 //
@@ -23,6 +26,7 @@
 #include "ignis_fp8_linear.h"
 #include "fp8_gemv_rows.cuh"
 #include "moe_common.cuh"
+#include "process_environment.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -30,6 +34,7 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <exception>
 
 namespace ignis_moe {
 namespace {
@@ -254,6 +259,155 @@ void launch_paired(int tokens, cudaStream_t st, const __nv_bfloat16 *x, int cols
   default: fp8_gemv_paired_kernel<8><<<ctas, threads, 0, st>>>(x, cols, s, y_f32); break;
   }
   g_paired_launches.fetch_add(1, std::memory_order_relaxed);
+}
+
+// ---- the paired form sized to the call (GitHub #819) ------------------------------------------
+//
+// fp8_gemv_paired_kernel's rows, order and bits in a kernel built for the call's columns: CHUNKS
+// bounds a lane's 16-code chunks (cols <= CHUNKS * 512), 2, 5 or 8, so a 2560-column row of
+// Flash-Next or a 2048-column one of Qwen4-35B-A3B runs no idle batch (the research of GitHub #580
+// measured these bounds on Flash-Next's decode GEMVs). MODE 0 takes up to four segments (a single
+// linear is one); MODE 1 SwiGLU's gate (the one segment) and up (`up`) weights as four rows of one
+// warp, h = bf16(silu(gate) * up) as fp8_gemv_kernel<1> stores it. A MODE 0 call past 8 chunks
+// takes fp8_gemv_paired_kernel above, built for 12, the 27B's projection's own kernel.
+template <int MODE, int TOK, int CHUNKS>
+__global__ void __launch_bounds__(kPairWarps * 32)
+    fp8_gemv_paired_sized_kernel(const __nv_bfloat16 *__restrict__ x, int cols, const __grid_constant__ Segments s,
+                                 Fp8Weight up, int y_f32) {
+  namespace fr = ignis::fp8_rows;
+  const int lane = threadIdx.x & 31;
+  const int row = (blockIdx.x * kPairWarps + (threadIdx.x >> 5)) * kPairRows;
+  if (row >= s.first[s.count]) return;
+  // The rows' segment, by constant indices only (kPairRows divides every segment's rows).
+  Fp8Weight w = s.w[0];
+  void *y = s.y[0];
+  int first = 0, rows = s.first[1];
+#pragma unroll
+  for (int j = 1; j < IGNIS_FP8_MAX_SEGMENTS; ++j) {
+    if (j < s.count && row >= s.first[j]) {
+      w = s.w[j];
+      y = s.y[j];
+      first = s.first[j];
+      rows = s.first[j + 1] - s.first[j];
+    }
+  }
+  const int r0 = row - first;
+  constexpr int kRows = MODE == 0 ? kPairRows : 2 * kPairRows;
+  constexpr int kBatch = fr::batch_chunks(kRows, CHUNKS);
+  const uint8_t *rows_at[kRows];
+#pragma unroll
+  for (int i = 0; i < kRows; ++i) {
+    rows_at[i] = (MODE == 1 && i >= kPairRows ? up.codes : w.codes) + static_cast<size_t>(r0 + i % kPairRows) * cols;
+  }
+  float acc[kRows][TOK];
+  fr::start(acc);
+#pragma unroll
+  for (int j0 = 0; j0 < CHUNKS; j0 += kBatch) {
+    uint4 codes[kRows][kBatch];
+    fr::load_batch(rows_at, cols, lane, j0, codes);
+    fr::hold();
+    fr::accumulate<true>(codes, x, cols, lane, j0, acc);
+  }
+  fr::finish(acc);
+  // Lane l stores row l / TOK's sum against token l % TOK, scaled and rounded as the one-row form does.
+  if (lane >= kPairRows * TOK) return;
+  const int rr = lane / TOK;
+  const int t = lane - rr * TOK;
+  const int r = r0 + rr;
+  const size_t at = static_cast<size_t>(t) * rows + r;
+  if constexpr (MODE == 0) {
+    const float v = fr::pick(acc, lane) * __bfloat162float(w.scales[r]);
+    if (y_f32) {
+      static_cast<float *>(y)[at] = v;
+    } else {
+      static_cast<__nv_bfloat16 *>(y)[at] = __float2bfloat16_rn(v);
+    }
+  } else {
+    // Gate row rr's sum against token t is acc[rr][t], up's acc[kPairRows + rr][t].
+    float g = 0.0f, u = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kPairRows; ++i)
+#pragma unroll
+      for (int k = 0; k < TOK; ++k) {
+        g = i == rr && k == t ? acc[i][k] : g;
+        u = i == rr && k == t ? acc[kPairRows + i][k] : u;
+      }
+    g *= __bfloat162float(w.scales[r]);
+    u *= __bfloat162float(up.scales[r]);
+    static_cast<__nv_bfloat16 *>(y)[at] = __float2bfloat16_rn(silu(g) * u);
+  }
+}
+
+// The sized form's chunk bound for `cols`: 2, 5 or 8, 0 past 4096 columns. SwiGLU's kernel is built
+// for 5 alone, so it takes 1025..2560 columns (Flash-Next's and Qwen4-35B-A3B's hidden widths).
+int sized_chunks(uint32_t cols, int mode) {
+  const uint32_t need = (cols + 511) / 512;
+  const int chunks = need <= 2 ? 2 : need <= 5 ? 5 : need <= 8 ? 8 : 0;
+  return mode == 1 && chunks != 5 ? 0 : chunks;
+}
+
+template <int MODE, int TOK>
+void launch_sized_tok(int chunks, unsigned ctas, cudaStream_t st, const __nv_bfloat16 *x, int cols, const Segments &s,
+                      Fp8Weight up, int y_f32) {
+  const unsigned threads = kPairWarps * 32;
+  if constexpr (MODE == 1) {
+    fp8_gemv_paired_sized_kernel<1, TOK, 5><<<ctas, threads, 0, st>>>(x, cols, s, up, y_f32);
+  } else if (chunks == 2) {
+    fp8_gemv_paired_sized_kernel<0, TOK, 2><<<ctas, threads, 0, st>>>(x, cols, s, up, y_f32);
+  } else if (chunks == 5) {
+    fp8_gemv_paired_sized_kernel<0, TOK, 5><<<ctas, threads, 0, st>>>(x, cols, s, up, y_f32);
+  } else {
+    fp8_gemv_paired_sized_kernel<0, TOK, 8><<<ctas, threads, 0, st>>>(x, cols, s, up, y_f32);
+  }
+}
+
+// The sized form for a call sized_chunks takes: `s` the segments (one for a single linear or
+// SwiGLU's gate), `up` SwiGLU's up weight.
+template <int MODE>
+void launch_sized(int tokens, int chunks, cudaStream_t st, const __nv_bfloat16 *x, int cols, const Segments &s,
+                  Fp8Weight up, int y_f32) {
+  const int warps = s.first[s.count] / kPairRows;
+  const unsigned ctas = static_cast<unsigned>((warps + kPairWarps - 1) / kPairWarps);
+  switch (tokens) {
+  case 1: launch_sized_tok<MODE, 1>(chunks, ctas, st, x, cols, s, up, y_f32); break;
+  case 2: launch_sized_tok<MODE, 2>(chunks, ctas, st, x, cols, s, up, y_f32); break;
+  case 3: launch_sized_tok<MODE, 3>(chunks, ctas, st, x, cols, s, up, y_f32); break;
+  case 4: launch_sized_tok<MODE, 4>(chunks, ctas, st, x, cols, s, up, y_f32); break;
+  case 5: launch_sized_tok<MODE, 5>(chunks, ctas, st, x, cols, s, up, y_f32); break;
+  case 6: launch_sized_tok<MODE, 6>(chunks, ctas, st, x, cols, s, up, y_f32); break;
+  case 7: launch_sized_tok<MODE, 7>(chunks, ctas, st, x, cols, s, up, y_f32); break;
+  default: launch_sized_tok<MODE, 8>(chunks, ctas, st, x, cols, s, up, y_f32); break;
+  }
+  g_paired_launches.fetch_add(1, std::memory_order_relaxed);
+}
+
+// The paired form of a grouped MODE 0 call of at most kPairMaxCols columns: the sized kernel up to
+// 8 chunks a lane, fp8_gemv_paired_kernel past them.
+void launch_paired_any(int tokens, cudaStream_t st, const __nv_bfloat16 *x, int cols, const Segments &s, int y_f32) {
+  const int chunks = sized_chunks(static_cast<uint32_t>(cols), 0);
+  if (chunks != 0) {
+    launch_sized<0>(tokens, chunks, st, x, cols, s, s.w[0], y_f32);
+  } else {
+    launch_paired(tokens, st, x, cols, s, y_f32);
+  }
+}
+
+// The GEMV route's form for the single and SwiGLU calls, as the measurement switch
+// IGNIS_FP8_GEMV_PAIRED names it at each call (process_environment.h: a decode graph keeps the form
+// its capture read; fp8_exception.h reads the same switch for the 27B's projection): unset or `1`
+// the paired form, `0` the one-row form. Throws std::invalid_argument, naming the variable, on any
+// other value.
+bool paired_form() { return ignis::named_switch("IGNIS_FP8_GEMV_PAIRED", true, {{"0", false}, {"1", true}}); }
+
+// A single linear's segment table.
+Segments one_segment(Fp8Weight w, uint32_t rows, void *y) {
+  Segments one{};
+  one.w[0] = w;
+  one.y[0] = y;
+  one.first[0] = 0;
+  one.first[1] = static_cast<int>(rows);
+  one.count = 1;
+  return one;
 }
 
 // ---- MMA route ------------------------------------------------------------------------------
@@ -500,6 +654,27 @@ int32_t launch(const char *op, Fp8Weight w0, Fp8Weight w1, uint32_t rows, uint32
                uint32_t tokens, void *y, uint32_t y_f32, cudaStream_t s) {
   if (require_fp8_prepared(op) != 0) return -1;
   const __nv_bfloat16 *xb = static_cast<const __nv_bfloat16 *>(x);
+  if (tokens <= static_cast<uint32_t>(kGemvMaxTokens) && y_f32 != static_cast<uint32_t>(kGemvAdd)) {
+    // GitHub #819: the paired form, unless IGNIS_FP8_GEMV_PAIRED=0 names the one-row form; the
+    // residual add keeps the one-row form, which measured faster there (GitHub #678).
+    bool paired = false;
+    try {
+      paired = paired_form();
+    } catch (const std::exception &e) {
+      return fail(std::string(op) + ": " + e.what());
+    }
+    const int chunks = paired ? sized_chunks(cols, MODE) : 0;
+    if (chunks != 0) {
+      launch_sized<MODE>(static_cast<int>(tokens), chunks, s, xb, static_cast<int>(cols), one_segment(w0, rows, y), w1,
+                         static_cast<int>(y_f32));
+      return check_launch(op);
+    }
+    if (paired && MODE == 0 && cols <= kPairMaxCols) {
+      launch_paired(static_cast<int>(tokens), s, xb, static_cast<int>(cols), one_segment(w0, rows, y),
+                    static_cast<int>(y_f32));
+      return check_launch(op);
+    }
+  }
   if (tokens <= static_cast<uint32_t>(kGemvMaxTokens)) {
     const int warps = 8;
     fp8_gemv_kernel<MODE><<<(rows + warps - 1) / warps, warps * 32, 0, s>>>(xb, static_cast<int>(tokens), static_cast<int>(rows),
@@ -605,12 +780,20 @@ extern "C" int32_t ignis_fp8_linear_grouped_paired(const ignis_fp8_segment *segm
   if (cols > kPairMaxCols) return fail(std::string(op) + ": at most " + std::to_string(kPairMaxCols) + " columns");
   Segments s{};
   if (grouped_segments(op, segments, count, cols, x, tokens, s) != 0) return -1;
-  launch_paired(static_cast<int>(tokens), static_cast<cudaStream_t>(stream), static_cast<const __nv_bfloat16 *>(x),
-                static_cast<int>(cols), s, y_f32 != 0 ? 1 : 0);
+  launch_paired_any(static_cast<int>(tokens), static_cast<cudaStream_t>(stream), static_cast<const __nv_bfloat16 *>(x),
+                    static_cast<int>(cols), s, y_f32 != 0 ? 1 : 0);
   return check_launch(op);
 }
 
 extern "C" uint64_t ignis_fp8_linear_paired_launches(void) { return g_paired_launches.load(std::memory_order_relaxed); }
+
+extern "C" int32_t ignis_fp8_linear_paired_form(void) {
+  try {
+    return paired_form() ? 1 : 0;
+  } catch (const std::exception &e) {
+    return fail(std::string("ignis_fp8_linear_paired_form: ") + e.what());
+  }
+}
 
 extern "C" int32_t ignis_fp8_linear_add(const void *weight, uint32_t rows, uint32_t cols, const void *x,
                                         uint32_t tokens, void *residual, void *stream) {
