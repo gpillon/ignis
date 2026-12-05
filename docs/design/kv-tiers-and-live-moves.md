@@ -297,8 +297,9 @@ on every advance it waits, and a return that cannot fit gives nothing up.
   it keeps no engine alive.
 - **The n-gram table goes first.** While a prefill's n-gram gather is pending
   the tier issues no new request; one already issued finishes its window.
-  Decode gathers do not hold the tier: they are small, and the tier keeps at
-  most one request in flight per direction.
+  Decode gathers do not hold the tier: they are small, and each of the
+  tier's two threads runs one request at a time, a write from KV-RAM's
+  windows queued one after another.
 - **A write that fails, or that would cross the volume's margin, is refused**
   and the blob stays where it was; the tier then takes no new write for a
   moment (`KV_DISK_WRITE_BACKOFF`).

@@ -160,8 +160,8 @@ never waits for a file to commit. How the modules carry it out is in
 - **Writing to disk eagerly**, at request end or on every spill. It writes state that may never be needed and wears
   the drive. The one write made ahead is the one the device's next push would make.
 - **Copying KV-RAM's lowest blobs to the disk while they stay in KV-RAM**, so a push drops a copy at once. A state in
-  two tiers breaks the one tier each entry is ledgered in, and on the card a hit from the disk costs the first token
-  what a hit from KV-RAM does.
+  two tiers breaks the one tier each entry is ledgered in, and on the card a hit from the disk past its restore floor
+  costs the first token what a hit from KV-RAM does.
 - **Restoring disk to KV-RAM to device.** It needs arena room the host does not have, and it is still one PCIe
   crossing.
 - **One preallocated arena file for the disk.** NTFS zero-fills up to any write past the valid data length, and

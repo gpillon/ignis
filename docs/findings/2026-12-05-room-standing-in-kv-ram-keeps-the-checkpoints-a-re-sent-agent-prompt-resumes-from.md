@@ -110,7 +110,9 @@ Inferred:
 ## Implications
 
 - While the device's retained slots are full, KV-RAM holds up to one blob less, the room for the next push, and
-  the disk holds that blob instead. A hit from either costs the first token about the same on the card.
+  the disk holds that blob instead. A hit from either costs the first token about the same on the card for a
+  checkpoint past the disk's restore floor (8,192 tokens on Qwen4-35B-A3B); a shorter one written ahead is never
+  read back from the disk, so it is in effect given up one push early.
 - Two pushes inside one write's time (a batch's checkpoints landing in one step), a push from the page path, which
   picks the least recently used checkpoint whatever its class, and a push into a KV-RAM whose room the disk can take
   only by deleting a file still meet the rules from before: the checkpoint is given up if its room needs a write.

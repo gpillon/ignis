@@ -3,9 +3,10 @@
 //!
 //! A transfer is a blob moved a window at a time between the device (or a
 //! KV-RAM span) and its file, pumped by [`Compute::disk_advance`] between
-//! steps: at most one new window per transfer per call, each window a copy
-//! on the leaf's transfer stream and an IO request on the store's threads,
-//! each polled -- never waited for -- on the model thread.
+//! steps: at most one new window per transfer per call but for a spill from
+//! KV-RAM (below), each window a copy on the leaf's transfer stream and an IO
+//! request on the store's threads, each polled -- never waited for -- on the
+//! model thread.
 //!
 //! - **A spill from the device** copies window `i` into a staging slot (D2H)
 //!   in slices of the move-out pace
@@ -567,8 +568,8 @@ impl<L: StepLeaf> RuntimeCompute<L> {
         }
     }
 
-    /// Advance transfer `i` by what has landed and at most one new window;
-    /// its outcome when it ended.
+    /// Advance transfer `i` by what has landed and at most one new window (a
+    /// spill from KV-RAM: every window it can); its outcome when it ended.
     fn pump(&self, tier: &mut DiskTier<L>, i: usize) -> Option<DiskOutcome> {
         match tier.transfers[i].kind {
             Kind::Spill { .. } => self.pump_spill(tier, i),

@@ -41,7 +41,9 @@ and, from 0.11.3, on Qwen4-35B-A3B, 16,384 on the 27B) over re-prefilling.
   it without deleting a file, so the checkpoint finds its room at once.
   0.11.2 dropped it when its room had to come through a write to the disk,
   so a long prompt sent again could resume only from a shorter match.
-  KV-RAM so holds up to one checkpoint less, which the disk holds instead.
+  KV-RAM so holds up to one checkpoint less, which the disk holds instead;
+  one that saves fewer tokens than the restore floor is never read back from
+  there, so for a short checkpoint the room costs its reuse one move early.
   Two checkpoints moved down within one write (several requests reaching
   their checkpoints in the same step) can still cost the second, and once
   the disk can take nothing more without deleting a file, no room is kept and

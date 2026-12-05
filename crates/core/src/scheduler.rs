@@ -1003,10 +1003,11 @@ pub trait Compute: Send + Sync {
     // The tier's policy — what it holds, what goes first, when a request
     // waits — is the scheduler's, over `crate::disk::DiskTier`, testable on a
     // CPU like KV-RAM's. These calls are where it meets the files. A transfer
-    // is never one call: it is started, then advanced a window at a time by
-    // `disk_advance` between steps, so the model thread waits on neither the
-    // disk nor a copy. The defaults are a backend with no disk, which takes
-    // nothing.
+    // is never one call: it is started, then advanced by `disk_advance`
+    // between steps (a window at a time, but for a write from KV-RAM, whose
+    // windows go to the writer together, GitHub #828), so the model thread
+    // waits on neither the disk nor a copy. The defaults are a backend with
+    // no disk, which takes nothing.
 
     /// Whether the volume can take a file holding a blob of `bytes` now:
     /// room above its margin, and a store not refusing writes. The tier's own
@@ -1031,8 +1032,9 @@ pub trait Compute: Send + Sync {
         Err(ComputeError::Kernel(-1))
     }
 
-    /// Advance every transfer under way by at most one window, and report
-    /// the ones that ended.
+    /// Advance every transfer under way, by at most one new window but a
+    /// write from KV-RAM, which issues every window it can (GitHub #828), and
+    /// report the ones that ended.
     fn disk_advance(&self) -> Vec<DiskEvent> {
         Vec::new()
     }

@@ -5278,9 +5278,10 @@ impl Scheduler for ConcreteScheduler {
             self.release_request(idx);
         }
 
-        // Spec vram-budget/03: KV-disk moves a window per transfer per
-        // advance, and settles what ended -- before anything below decides
-        // what fits. So do the windowed moves through KV-RAM (GitHub #309).
+        // Spec vram-budget/03: KV-disk moves its transfers on (a window per
+        // advance, but a write from KV-RAM, GitHub #828) and settles what
+        // ended -- before anything below decides what fits. So do the
+        // windowed moves through KV-RAM (GitHub #309).
         let pumped = Instant::now();
         self.disk_pass(&mut events);
         self.kv_ram_pass(&mut events);
