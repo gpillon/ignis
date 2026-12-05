@@ -19,10 +19,13 @@
 //! - **A spill from KV-RAM** writes straight from the blob's span (aligned,
 //!   since the arena places blobs on 4 KiB boundaries), and the span is the
 //!   transfer's until the commit, which frees it. Its windows go to the
-//!   writer together, so it runs at the disk's speed rather than a window an
-//!   advance, and each of them and its header page wakes the engine when it
-//!   lands, so a spill that outlives its request commits with none running
-//!   (GitHub #828).
+//!   writer together as it starts, so it runs at the disk's speed rather than
+//!   a window an advance, and each of them and its header page wakes the
+//!   engine when it lands, so a spill that outlives its request, or starts
+//!   in an advance that leaves none running, commits with none running
+//!   (GitHub #828). Every IO request of any transfer wakes the engine as it
+//!   ends, so a window of one waiting for a staging slot goes out once the
+//!   request holding the slot ends.
 //! - **A restore** allocates its sequence at once (the scheduler charged it),
 //!   reads and checks the header page, then reads each window into a slot,
 //!   checks its CRC and feeds it to the leaf's windowed restore -- in window

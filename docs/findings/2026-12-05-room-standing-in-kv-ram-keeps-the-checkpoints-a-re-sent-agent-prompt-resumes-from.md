@@ -79,7 +79,8 @@ With room standing the 48 earlier requests leave 102,617,088 bytes free, less th
 (21,527 tokens, 152 MB): the ledger is full. Without it they leave 1.56 GB free. The volume has the tier's 10 GiB
 margin beyond the budget, as a real start's budget leaves. Every write here runs at 1.2 GB/s; on the 2.91 GB
 ledger, room standing with writes a window an advance resumes the same five
-(`the_room_standing_alone_resumes_every_one_in_this_replay`).
+(`the_room_standing_alone_resumes_every_one_in_this_replay`), and no room standing with writes a window an advance,
+0.11.2's writer, resumes the same as at 1.2 GB/s on the 2.91 GB and 512 MiB ledgers, 3 and 1 of 5.
 
 **On the fake disk** (`crates/core/tests/kv_disk_write_ahead.rs`): a checkpoint pushed into a full KV-RAM takes the
 room standing for it with no write on its path; the room is a span long enough in an arena, not only free bytes; a
