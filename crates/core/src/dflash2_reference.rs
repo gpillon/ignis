@@ -180,6 +180,46 @@ impl Record {
     }
 }
 
+/// The leading `drafts` of a proposal at `position` of a recorded text that
+/// the target's greedy picks accept (GitHub #813): `tokens` are the text,
+/// `picks[i]` the target's greedy pick after `tokens[..=i]`. A draft is judged
+/// against the pick only where the text before it is the drafts' own path,
+/// each accepted draft the text's next token; where the text leaves that
+/// path, or ends, before a draft is refused, the count is unknown: `None`.
+pub fn accepted_by_picks(drafts: &[u32], position: usize, tokens: &[u32], picks: &[u32]) -> Option<usize> {
+    for (j, &draft) in drafts.iter().enumerate() {
+        if j > 0 && tokens.get(position + j) != Some(&drafts[j - 1]) {
+            return None;
+        }
+        if draft != *picks.get(position + j)? {
+            return Some(j);
+        }
+    }
+    Some(drafts.len())
+}
+
+/// Anchors of a recorded text whose proposals of `drafts` drafts the
+/// target's greedy picks judge whole (GitHub #813): positions whose token is
+/// the target's pick after the text before it, as a served greedy round's
+/// correction is, and whose next `drafts` tokens are its picks too, so that
+/// [`accepted_by_picks`] is known whatever the drafts. At most `count`, taken
+/// from the text's end back at least `spacing` apart, in ascending order.
+pub fn greedy_anchors(tokens: &[u32], picks: &[u32], drafts: usize, count: usize, spacing: usize) -> Vec<usize> {
+    let followed = |p: usize| (0..=drafts).all(|j| p + j >= 1 && tokens.get(p + j) == picks.get(p + j - 1));
+    let mut anchors = Vec::new();
+    let mut p = tokens.len().saturating_sub(drafts + 1);
+    while anchors.len() < count && p >= 1 {
+        if followed(p) {
+            anchors.push(p);
+            p = p.saturating_sub(spacing.max(1));
+        } else {
+            p -= 1;
+        }
+    }
+    anchors.reverse();
+    anchors
+}
+
 fn field<'a>(value: &'a Value, name: &str, at: &str) -> Result<&'a Value, String> {
     value.get(name).filter(|v| !v.is_null()).ok_or_else(|| format!("{at} states no {name}"))
 }
@@ -352,6 +392,46 @@ mod tests {
         assert!(matches!(&low, Verdict::Differs { why, .. } if why.contains("above ignis's")), "{low:?}");
         let far_out = r.verdict(&[0, 902, 1]);
         assert!(matches!(&far_out, Verdict::Differs { why, .. } if why.contains("below its 16th")), "{far_out:?}");
+    }
+
+    /// A draft is judged against the target's greedy pick where the text
+    /// before it is the drafts' own path; the count stops at the first draft
+    /// the pick refuses, and is unknown where the text leaves the picks first.
+    #[test]
+    fn the_target_picks_accept_the_leading_drafts_along_the_text() {
+        // Text 10 11 12 13 14 15; the target picks 12 after 11, 13 after 12, 99 after 13 (the text
+        // goes on with 14 there), 15 after 14.
+        let tokens = [10, 11, 12, 13, 14, 15];
+        let picks = [11, 12, 13, 99, 15, 16];
+        // At the anchor 11 (position 1): drafts 12 13 accepted, 7 refused (the target picks 99).
+        assert_eq!(accepted_by_picks(&[12, 13, 7], 1, &tokens, &picks), Some(2));
+        // The first draft refused.
+        assert_eq!(accepted_by_picks(&[5, 13, 99], 1, &tokens, &picks), Some(0));
+        // 12 13 99 all the target's picks: the third is judged after 13, the text's own path.
+        assert_eq!(accepted_by_picks(&[12, 13, 99], 1, &tokens, &picks), Some(3));
+        // Past 99 the text says 14, not the draft's 99: what the target picks after 99 is unknown.
+        assert_eq!(accepted_by_picks(&[12, 13, 99, 15], 1, &tokens, &picks), None);
+        // Past the text's end: unknown.
+        assert_eq!(accepted_by_picks(&[16, 17], 5, &tokens, &picks), None);
+        assert_eq!(accepted_by_picks(&[0, 17], 5, &tokens, &picks), Some(0));
+    }
+
+    /// An anchor is the target's pick, and so are the tokens its drafts
+    /// stand for; anchors are taken from the end back, `spacing` apart.
+    #[test]
+    fn greedy_anchors_are_picks_followed_by_a_block_of_picks() {
+        // Text 0..=11, each token the target's pick after the one before, but after 5 it picks 99.
+        let tokens: Vec<u32> = (0..12).collect();
+        let mut picks: Vec<u32> = (1..13).collect();
+        picks[5] = 99;
+        // Two drafts: 4 and 5 lead to 6, which is no pick; 6 is no pick itself; 10 and 11 run past the
+        // text. So 1, 2, 3, 7, 8, 9.
+        assert_eq!(greedy_anchors(&tokens, &picks, 2, 10, 1), vec![1, 2, 3, 7, 8, 9]);
+        assert_eq!(greedy_anchors(&tokens, &picks, 2, 10, 2), vec![1, 3, 7, 9]);
+        assert_eq!(greedy_anchors(&tokens, &picks, 2, 3, 2), vec![3, 7, 9]);
+        assert_eq!(greedy_anchors(&tokens, &picks, 2, 0, 2), Vec::<usize>::new());
+        // A text the target never follows has none.
+        assert_eq!(greedy_anchors(&tokens, &[7; 12], 2, 10, 1), Vec::<usize>::new());
     }
 
     /// The file round-trips, and one that is not this format, or whose record
