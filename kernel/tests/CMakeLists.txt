@@ -983,7 +983,7 @@ add_test(NAME ignis_kernel_seq_checkpoint_test COMMAND ignis_kernel_seq_checkpoi
 # test here (ADR 0006).
 set(IGNIS_FLASH_NEXT_FIXTURE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/flash_next")
 foreach(name IN ITEMS trellis_decode moe_router moe_experts fp8_linear moe_shared_combine moe_block
-                     moe_prepare moe_decode_routes)
+                     moe_prepare moe_decode_routes moe_decode_selected)
   add_executable(ignis_kernel_${name}_test test_${name}.cu)
   target_compile_definitions(ignis_kernel_${name}_test PRIVATE
     IGNIS_FLASH_NEXT_FIXTURE_DIR="${IGNIS_FLASH_NEXT_FIXTURE_DIR}")
@@ -1009,16 +1009,19 @@ add_executable(ignis_kernel_moe_slot_trap_qwen4_test test_moe_slot_trap.cu)
 target_compile_definitions(ignis_kernel_moe_slot_trap_qwen4_test PRIVATE IGNIS_TEST_QWEN4_35B_A3B)
 target_link_libraries(ignis_kernel_moe_slot_trap_qwen4_test PRIVATE ignis_kernel ignis_vendor)
 foreach(mode IN ITEMS decode prefill decode-id prefill-id decode-nan decode-clusters decode-id-clusters
-                     decode-nan-clusters decode-registers decode-id-registers decode-nan-registers)
+                     decode-nan-clusters decode-registers decode-id-registers decode-nan-registers decode-selected
+                     decode-id-selected decode-nan-selected)
   add_test(NAME ignis_kernel_moe_slot_trap_${mode}_test COMMAND ignis_kernel_moe_slot_trap_test ${mode})
   add_test(NAME ignis_kernel_moe_slot_trap_qwen4_${mode}_test COMMAND ignis_kernel_moe_slot_trap_qwen4_test ${mode})
 endforeach()
 # The decode route's other implementations (IGNIS_MOE_DECODE_CLUSTERS, one thread-block cluster
-# per expert; IGNIS_MOE_DECODE_REGISTERS, the ticket kernel before #306) held to the same tests as
+# per expert; IGNIS_MOE_DECODE_REGISTERS, the ticket kernel before #306; IGNIS_MOE_DECODE_SELECTED,
+# its units on each expert's selecting tokens only, GitHub #824) held to the same tests as
 # the default.
 foreach(name IN ITEMS moe_experts moe_block moe_experts_qwen4 moe_block_qwen4)
   add_test(NAME ignis_kernel_${name}_clusters_test COMMAND ignis_kernel_${name}_test clusters)
   add_test(NAME ignis_kernel_${name}_registers_test COMMAND ignis_kernel_${name}_test registers)
+  add_test(NAME ignis_kernel_${name}_selected_test COMMAND ignis_kernel_${name}_test selected)
 endforeach()
 # --- the 27B's dense trellis linear (spec 27b-16gb/02, GitHub #337): OURS ---------------------
 #
@@ -1061,6 +1064,10 @@ target_link_libraries(ignis_kernel_trellis_linear_bench PRIVATE ignis_kernel ign
 # stays green for everyone else. Timing wants the card to itself.
 add_executable(ignis_kernel_moe_bench bench_moe.cu)
 target_link_libraries(ignis_kernel_moe_bench PRIVATE ignis_kernel ignis_vendor)
+# The same tool at Qwen4-35B-A3B's sizes (moe_geometry.h, GitHub #824).
+add_executable(ignis_kernel_moe_bench_qwen4 bench_moe.cu)
+target_compile_definitions(ignis_kernel_moe_bench_qwen4 PRIVATE IGNIS_TEST_QWEN4_35B_A3B)
+target_link_libraries(ignis_kernel_moe_bench_qwen4 PRIVATE ignis_kernel ignis_vendor)
 
 # GitHub #302 (spec flash-next/04): OURS -- the GDN layer count and value-head count as two
 # topology numbers at the binder. Host-only (every arm fails at binding), like the other
@@ -1188,6 +1195,9 @@ target_include_directories(ignis_kernel_flash_next_moe_rows_qwen4_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(ignis_kernel_flash_next_moe_rows_qwen4_test PRIVATE ignis_kernel ignis_vendor)
 add_test(NAME ignis_kernel_flash_next_moe_rows_qwen4_test COMMAND ignis_kernel_flash_next_moe_rows_qwen4_test)
+# Both, on the register kernel's route too (the program loads the selected route, GitHub #824).
+add_test(NAME ignis_kernel_flash_next_moe_rows_registers_test COMMAND ignis_kernel_flash_next_moe_rows_test registers)
+add_test(NAME ignis_kernel_flash_next_moe_rows_qwen4_registers_test COMMAND ignis_kernel_flash_next_moe_rows_qwen4_test registers)
 
 # GitHub #301 (spec flash-next/03): OURS -- the expert residency miss path measured (copy
 # engine against SM-driven copies from mapped pinned memory). A timing is a finding, not a

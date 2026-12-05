@@ -66,14 +66,16 @@ namespace {
 
 std::size_t aligned(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 
-// The routed experts' decode kernel (#306 step 8). The register kernel is the default: the staged
-// one is faster alone (20.9 against 25.4 us a layer at one token) but served it is within noise
-// and its reduction order moves every text (docs/findings/2026-10-08-flash-next-routed-experts-
-// staged.md). IGNIS_FN_MOE_STAGED=1 opts in to it, read once per process.
+// The routed experts' decode kernel. The default is the selected route (#824): the register
+// kernel's units and bits, each expert's on the tokens that selected it, which a round of several
+// rows pays for once per selection instead of once per row. The staged kernel is faster alone at
+// one token (20.9 against 25.4 us a layer on Flash-Next) but served it was within noise there and
+// its reduction order moves every text (docs/findings/2026-10-08-flash-next-routed-experts-
+// staged.md): IGNIS_FN_MOE_STAGED=1 opts in to it, read once per process.
 uint32_t moe_decode_route() {
   static const uint32_t route = [] {
     const char *env = std::getenv("IGNIS_FN_MOE_STAGED");
-    return env != nullptr && env[0] == '1' ? IGNIS_MOE_DECODE_TICKETS : IGNIS_MOE_DECODE_REGISTERS;
+    return env != nullptr && env[0] == '1' ? IGNIS_MOE_DECODE_TICKETS : IGNIS_MOE_DECODE_SELECTED;
   }();
   return route;
 }

@@ -60,12 +60,14 @@ inline void check(bool ok, const std::string &what) {
 // that runs no decode cluster fails the test rather than skipping it), "registers"
 // IGNIS_MOE_DECODE_REGISTERS, neither IGNIS_MOE_DECODE_TICKETS.
 inline uint32_t decode_route_arg(int argc, char **argv) {
-  bool clusters = false, registers = false;
+  bool clusters = false, registers = false, selected = false;
   for (int i = 1; i < argc; ++i) {
     clusters = clusters || std::string(argv[i]) == "clusters";
     registers = registers || std::string(argv[i]) == "registers";
+    selected = selected || std::string(argv[i]) == "selected";
   }
   if (registers) return IGNIS_MOE_DECODE_REGISTERS;
+  if (selected) return IGNIS_MOE_DECODE_SELECTED;
   if (!clusters) return IGNIS_MOE_DECODE_TICKETS;
   MOE_RC(ignis_moe_prepare(&kGeometry));
   if (ignis_moe_decode_cluster_size(&kGeometry) == 0) {
@@ -77,6 +79,7 @@ inline uint32_t decode_route_arg(int argc, char **argv) {
 
 inline std::string decode_route_name(uint32_t route) {
   if (route == IGNIS_MOE_DECODE_CLUSTERS) return "clusters of " + std::to_string(ignis_moe_decode_cluster_size(&kGeometry)) + " CTAs";
+  if (route == IGNIS_MOE_DECODE_SELECTED) return "selected";
   return route == IGNIS_MOE_DECODE_REGISTERS ? std::string("registers") : std::string("tickets (staged to 4 tokens)");
 }
 

@@ -34,6 +34,17 @@
 // cross-unit sums are integer, and nothing reads the slot address except to load from it. The
 // last CTA out resets the counters, so the launch replays from a CUDA graph.
 //
+// The selected route (IGNIS_MOE_DECODE_SELECTED, GitHub #824) is this kernel with each expert's units
+// carrying only the tokens that selected it (<kSelected>). Above, every distinct expert runs on
+// every token of the call, and down keeps at the very end the contributions of the tokens that
+// selected it; with eight tokens and 45 distinct experts an expert has 1.4 selecting tokens on
+// average, so most of the rotations, fp16 conversions, gate/up atomics, SwiGLU rows, h rows and
+// down rotations are for rows nobody reads. On the selected route row i of expert u's units is the
+// i-th token (in token order) whose selection holds u, and the work scales with u's own rows. A
+// row's values do not depend on the other rows of its unit (an MMA output element depends on its
+// own row of A only, and each row keeps its own scale), so every value that reaches the output is
+// the bits of the route above (test_moe_decode_selected). At one token the two are one.
+//
 // The <kTrace> instantiation stamps each unit's phases with the global timer into a trace buffer
 // (ignis_moe_experts_decode_trace, moe_trace.h) for the microbenchmark; production launches the
 // other one.
@@ -70,6 +81,13 @@ struct Shared {
   float xh[kDecodeMaxTokens][kSplitK];  // rotated rows; the epilogues' scratch afterwards
   __half a[kDecodeMaxTokens][kAStride];
 };
+
+// The selected route's row i of a unit of the expert whose selecting tokens are the set bits of
+// `sel`: the token of its i-th set bit, counted from bit 0.
+__device__ __forceinline__ int row_token(uint32_t sel, int i) {
+  for (int j = 0; j < i; ++j) sel &= sel - 1u;
+  return __ffs(static_cast<int>(sel)) - 1;
+}
 
 // Rotate `tokens` rows of 640 inputs (input `in(t, k)` times suh[k]) into s.a as fp16, each
 // row scaled by its own power of two (s.scale) so its largest entry sits in [2^13, 2^14).
@@ -160,13 +178,15 @@ struct Params {
   unsigned long long *trace;  // kTrace only (moe_trace.h)
 };
 
-template <int K2, bool kTrace>
+template <int K2, bool kTrace, bool kSelected>
 __device__ void gate_up_unit(Shared &s, const Params &p, int ticket, int u, int cb, int split, const ignis_moe_slot &slot) {
   UnitStamps st;
   if constexpr (kTrace) st.begin = global_ns();
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
-  const int tokens = p.tokens;
+  // The unit's rows: every token, or on the selected route u's selecting tokens.
+  const uint32_t sel = s.unique_sel[u];
+  const int tokens = kSelected ? __popc(sel) : p.tokens;
   const RecordPlanes planes = record_planes(slot, kHidden, kGateUpOut, K2);
   const uint32_t *trellis = planes.trellis;
   const __half *suh = planes.suh;
@@ -179,7 +199,8 @@ __device__ void gate_up_unit(Shared &s, const Params &p, int ticket, int u, int 
   uint32_t w[kKTiles];
   load_tiles<K2>(trellis + (static_cast<size_t>(k0 / 16) * tiles_n + 8 * cb + warp) * words, tiles_n * words, w);
   prepare_a(s, tokens, suh + k0, [&](int t, int k) {
-    return __bfloat162float(p.x[static_cast<size_t>(t) * kHidden + k0 + k]);
+    const int token = kSelected ? row_token(sel, t) : t;
+    return __bfloat162float(p.x[static_cast<size_t>(token) * kHidden + k0 + k]);
   });
   if constexpr (kTrace) st.ready = global_ns();
   float acc[2][4] = {};
@@ -258,13 +279,14 @@ __device__ void gate_up_unit(Shared &s, const Params &p, int ticket, int u, int 
   }
 }
 
-template <int K2, bool kTrace>
+template <int K2, bool kTrace, bool kSelected>
 __device__ void down_unit(Shared &s, const Params &p, int ticket, int u, int cb, const ignis_moe_slot &slot) {
   UnitStamps st;
   if constexpr (kTrace) st.begin = global_ns();
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
-  const int tokens = p.tokens;
+  const uint32_t sel = s.unique_sel[u];
+  const int tokens = kSelected ? __popc(sel) : p.tokens;
   const RecordPlanes planes = record_planes(slot, kInter, kHidden, K2);
   const uint32_t *trellis = planes.trellis;
   const __half *suh = planes.suh;
@@ -303,11 +325,13 @@ __device__ void down_unit(Shared &s, const Params &p, int ticket, int u, int cb,
     }
   }
   __syncthreads();
-  if (warp < tokens && (s.unique_sel[u] >> warp & 1u)) {
-    const int t = warp;
+  // Row `warp` of the unit is token t: on the selected route every row selected u, else the token
+  // whose selection holds u.
+  if (warp < tokens && (kSelected || (sel >> warp & 1u))) {
+    const int t = kSelected ? row_token(sel, warp) : warp;
     float v[4];
 #pragma unroll
-    for (int q = 0; q < 4; ++q) v[q] = y[t][4 * lane + q];
+    for (int q = 0; q < 4; ++q) v[q] = y[warp][4 * lane + q];
     warp_hadamard128(v);
     const float wt = s.unique_w[u][t];
 #pragma unroll
@@ -323,7 +347,7 @@ __device__ void down_unit(Shared &s, const Params &p, int ticket, int u, int cb,
   }
 }
 
-template <bool kTrace>
+template <bool kTrace, bool kSelected>
 __global__ void __launch_bounds__(kThreads, 2) experts_decode_kernel(Params p) {
   __shared__ Shared s;
   if constexpr (kTrace) {
@@ -352,13 +376,15 @@ __global__ void __launch_bounds__(kThreads, 2) experts_decode_kernel(Params p) {
       const int cb = ticket / kDecodeSplits % (2 * kGateUpBlocks);
       const int split = ticket % kDecodeSplits;
       const ignis_moe_slot slot = load_slot(p.slots, s.unique_id[u], IGNIS_MOE_PROJ_GATE_UP);
-      dispatch_k2(slot.k2, [&](auto k2) { gate_up_unit<decltype(k2)::value, kTrace>(s, p, ticket, u, cb, split, slot); });
+      dispatch_k2(slot.k2, [&](auto k2) {
+        gate_up_unit<decltype(k2)::value, kTrace, kSelected>(s, p, ticket, u, cb, split, slot);
+      });
     } else {
       const int d = ticket - n_gate_up;
       const int u = d / kDownBlocks;
       const int cb = d % kDownBlocks;
       const ignis_moe_slot slot = load_slot(p.slots, s.unique_id[u], IGNIS_MOE_PROJ_DOWN);
-      dispatch_k2(slot.k2, [&](auto k2) { down_unit<decltype(k2)::value, kTrace>(s, p, ticket, u, cb, slot); });
+      dispatch_k2(slot.k2, [&](auto k2) { down_unit<decltype(k2)::value, kTrace, kSelected>(s, p, ticket, u, cb, slot); });
     }
     __syncthreads();
     if (threadIdx.x == 0) s.ticket = static_cast<int>(next);
@@ -387,7 +413,13 @@ int32_t prepare_decode(int *grid) {
   int device = 0, sms = 0, per_sm = 0;
   cudaError_t err = cudaGetDevice(&device);
   if (err == cudaSuccess) err = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
-  if (err == cudaSuccess) err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, experts_decode_kernel<false>, kThreads, 0);
+  // Both routes' kernels: the grid is the one that fits both (they share Shared and the bounds).
+  int per_sm_selected = 0;
+  if (err == cudaSuccess) err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, experts_decode_kernel<false, false>, kThreads, 0);
+  if (err == cudaSuccess) {
+    err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm_selected, experts_decode_kernel<false, true>, kThreads, 0);
+  }
+  per_sm = per_sm < per_sm_selected ? per_sm : per_sm_selected;
   if (err != cudaSuccess) return fail(std::string("ignis_moe_prepare (decode): ") + cudaGetErrorString(err));
   if (per_sm <= 0) return fail("ignis_moe_prepare (decode): the decode kernel fits no CTA on an SM");
   // Every CTA resident at once when the launch runs alone; the ticket scheme does not need it,
@@ -438,11 +470,18 @@ int32_t experts_decode(const char *op, const void *x, uint32_t tokens, const int
     return decode_staged(launch.staged_grid, p.x, p.tokens, ids, weights, slots, p.counters, p.cap, p.gate_up, p.acc,
                          trace, s);
   }
+  const bool selected = workspace->decode_route == IGNIS_MOE_DECODE_SELECTED;
   if (trace != nullptr) {
     if (launch.grid > IGNIS_MOE_TRACE_CTAS) return fail(std::string(op) + ": the grid has more CTAs than the trace holds");
-    experts_decode_kernel<true><<<launch.grid, kThreads, 0, s>>>(p);
+    if (selected) {
+      experts_decode_kernel<true, true><<<launch.grid, kThreads, 0, s>>>(p);
+    } else {
+      experts_decode_kernel<true, false><<<launch.grid, kThreads, 0, s>>>(p);
+    }
+  } else if (selected) {
+    experts_decode_kernel<false, true><<<launch.grid, kThreads, 0, s>>>(p);
   } else {
-    experts_decode_kernel<false><<<launch.grid, kThreads, 0, s>>>(p);
+    experts_decode_kernel<false, false><<<launch.grid, kThreads, 0, s>>>(p);
   }
   return check_launch(op);
 }

@@ -31,7 +31,8 @@ using namespace moe_test;
 
 int main(int argc, char **argv) {
   // A "-clusters" suffix runs a decode mode on the clusters route, "-registers" on the register
-  // ticket kernel; without one, the tickets route (its staged kernel at these 2 tokens).
+  // ticket kernel, "-selected" on the selected route; without one, the tickets route (its staged kernel
+  // at these 2 tokens).
   std::string mode = argc > 1 ? argv[1] : "decode";
   auto strip = [&](const std::string &suffix) {
     const bool has = mode.size() > suffix.size() && mode.compare(mode.size() - suffix.size(), suffix.size(), suffix) == 0;
@@ -40,6 +41,7 @@ int main(int argc, char **argv) {
   };
   const bool clusters = strip("-clusters");
   const bool registers = strip("-registers");
+  const bool selected = strip("-selected");
   const bool prefill = mode.rfind("prefill", 0) == 0;
   const bool bad_id = mode.find("-id") != std::string::npos;
   const bool nan = mode == "decode-nan";
@@ -80,6 +82,7 @@ int main(int argc, char **argv) {
   upload(dslots, slots);
   const uint32_t route = clusters    ? IGNIS_MOE_DECODE_CLUSTERS
                          : registers ? IGNIS_MOE_DECODE_REGISTERS
+                         : selected  ? IGNIS_MOE_DECODE_SELECTED
                                      : IGNIS_MOE_DECODE_TICKETS;
   const ignis_moe_workspace ws{wsb.p, IGNIS_MOE_DECODE_MAX_TOKENS, max_tokens, route, kGeometry};
   MOE_RC(ignis_moe_workspace_init(&ws, acc.as<int64_t>(), nullptr));
