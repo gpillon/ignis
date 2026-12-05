@@ -315,13 +315,13 @@ int32_t ignis_verify_graph_run_batch(ignis_model *model, ignis_seq_pool *pool, I
       // layer every column's output lands in rows [j * hidden, (j + 1) *
       // hidden) of `features` -- the prefill chunk's own tap, over the round's
       // columns. DFlash2's alone (GitHub #619).
-      const auto tap = std::find(kDflash2TapLayers.begin(), kDflash2TapLayers.end(), layer);
-      if (model->drafter == IgnisDrafter::kDflash2 && tap != kDflash2TapLayers.end()) {
-        const auto j = static_cast<std::size_t>(tap - kDflash2TapLayers.begin());
+      const std::int32_t tap = ignis::dflash2::tap_of(model->dflash2.geometry, layer);
+      if (model->drafter == IgnisDrafter::kDflash2 && tap >= 0) {
+        const auto j = static_cast<std::size_t>(tap);
         const std::size_t row_bytes = static_cast<std::size_t>(hidden) * sizeof(std::uint16_t);
         const cudaError_t tap_err = cudaMemcpy2DAsync(
             static_cast<std::uint8_t *>(verify.features->p) + j * row_bytes,
-            kDflash2TapLayers.size() * row_bytes, left.data, static_cast<std::size_t>(left.nb[1]),
+            model->dflash2.geometry.taps * row_bytes, left.data, static_cast<std::size_t>(left.nb[1]),
             row_bytes, static_cast<std::size_t>(columns), cudaMemcpyDeviceToDevice, model->stream);
         if (tap_err != cudaSuccess) {
           set_error("ignis_verify_graph: feature tap at layer " + std::to_string(layer) +

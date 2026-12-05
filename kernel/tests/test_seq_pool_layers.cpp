@@ -8,6 +8,7 @@
 //
 // Host-only (the plan allocates nothing). ADR 0006: no SKIP_RETURN_CODE.
 
+#include "dflash2_test_geometry.h"
 #include "ignis_model.h"
 #include "ignis_seq.h"
 
@@ -190,6 +191,35 @@ int main() {
             "kv_num_layers " + std::to_string(layers) + " under backend " + std::to_string(backend) +
                 " is refused by name: got \"" + message + "\"");
     }
+  }
+
+  // GitHub #812: a pool keeps the window of its drafter -- Qwen4-35B-A3B's 5 layers of 2048 positions of
+  // 2 key heads of 128, a quarter of Qwen3.8-27B's -- and refuses one no operation runs, by name.
+  {
+    ignis_seq_pool_spec none = spec_of(IGNIS_KV_FORMAT_BF16, 16);
+    ignis_seq_pool_spec dense = none;
+    dense.speculative_backend = IGNIS_SPECULATIVE_DFLASH2;
+    ignis_seq_pool_spec qwen4 = dense;
+    const ignis_dflash2_geometry qwen4_drafter = test_dflash2::kQwen4_35bA3b;
+    qwen4.dflash2 = &qwen4_drafter;
+    struct ignis_seq_pool_plan without{}, with_dense{}, with_qwen4{};
+    check(plan(none, without) && plan(dense, with_dense) && plan(qwen4, with_qwen4),
+          std::string("pools without a drafter and with either drafter plan: ") + ignis_seq_last_error());
+    const uint64_t window = 5ull * 2048 * 2 * 128 * 2 * 2;
+    check(with_qwen4.slot_state_bytes - without.slot_state_bytes == window,
+          "a slot keeps Qwen4-35B-A3B's window: got " + std::to_string(with_qwen4.slot_state_bytes - without.slot_state_bytes));
+    check(with_dense.slot_state_bytes - without.slot_state_bytes == 4 * window, "and Qwen3.8-27B's, four times as wide");
+    check(with_qwen4.lane_state_bytes - without.lane_state_bytes == 3 * window, "each of the 3 lanes keeps one");
+    ignis_dflash2_geometry other = test_dflash2::kQwen4_35bA3b;
+    other.kv_heads = 4;
+    qwen4.dflash2 = &other;
+    struct ignis_seq_pool_plan out{};
+    const bool planned = plan(qwen4, out);
+    const std::string message = ignis_seq_last_error();
+    check(!planned && message.find("kv_heads is 4") != std::string::npos,
+          "a drafter of 4 key heads at hidden 2048 is refused by name: got \"" + message + "\"");
+    none.dflash2 = &other;
+    check(plan(none, out), "a pool with no drafter reads no DFlash2 geometry");
   }
 
   if (g_failed != 0) {

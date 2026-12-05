@@ -104,6 +104,9 @@ pub(crate) mod ffi {
         /// channels per slot; 0 and 0 for none.
         pub ngram_conv_columns: u32,
         pub ngram_conv_channels: u32,
+        /// GitHub #812: under DFlash2 the drafter whose window every slot
+        /// keeps; null is Qwen3.8-27B's.
+        pub dflash2: *const crate::dflash2_geometry::Dflash2Geometry,
     }
 
     /// 1:1 with `struct ignis_seq_pool_stats`.
@@ -670,6 +673,8 @@ fn pool_spec(
         indexer_compress_tokens: cfg.indexer.map_or(0, |i| i.compress_ratio as u32),
         ngram_conv_columns: cfg.ngram.map_or(0, |n| n.conv_state_tokens() as u32),
         ngram_conv_channels: cfg.ngram.map_or(0, |_| cfg.residual_width() as u32),
+        // GitHub #812: Qwen3.8-27B's drafter, the one a load names today.
+        dflash2: std::ptr::null(),
     }
 }
 
@@ -1863,10 +1868,11 @@ mod tests {
     use crate::compute::ModelConfig;
 
     /// `struct ignis_seq_pool_spec` has no `size` field: both sides pin it
-    /// (`kernel/include/ignis_seq.h` static_asserts the same 60 bytes).
+    /// (`kernel/include/ignis_seq.h` static_asserts the same 88 bytes).
     #[test]
     fn the_pool_spec_mirror_is_the_leafs_size() {
-        assert_eq!(std::mem::size_of::<ffi::IgnisSeqPoolSpec>(), 76);
+        assert_eq!(std::mem::size_of::<ffi::IgnisSeqPoolSpec>(), 88);
+        assert_eq!(std::mem::offset_of!(ffi::IgnisSeqPoolSpec, dflash2), 80);
         assert_eq!(std::mem::offset_of!(ffi::IgnisSeqPoolSpec, kv_num_layers), 56);
         assert_eq!(std::mem::offset_of!(ffi::IgnisSeqPoolSpec, ngram_conv_channels), 72);
     }

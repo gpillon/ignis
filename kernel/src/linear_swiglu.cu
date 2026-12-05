@@ -25,6 +25,10 @@
 
 #include "ninfer/ops/linear_swiglu.h"
 
+#include "dflash2_linear.h"
+#include "dflash2_shapes.h"
+
+#include "core/layout.h"
 #include "ops/linear/nvfp4/nvfp4_config.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
 #include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_plan.h"
@@ -50,6 +54,13 @@ void validate_policy(LinearPolicy policy) {
     throw std::invalid_argument("linear_swiglu: invalid compute policy");
 }
 
+// GitHub #812: the gate | up matrix of Qwen4-35B-A3B's DFlash2 drafter, A16 alone as its other
+// matrices are (kernel/src/dflash2_linear.h).
+bool drafter_gate_up(std::int32_t gate_up_rows, std::int32_t input_rows, LinearPolicy policy) {
+    return policy == LinearPolicy::A16Only && gate_up_rows == ignis::dflash2::Nvfp4GateUp::kOutputRows &&
+           input_rows == ignis::dflash2::Nvfp4GateUp::kInputRows;
+}
+
 } // namespace
 
 std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gate_up_rows,
@@ -69,6 +80,11 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
         throw std::invalid_argument("linear_swiglu workspace: invalid profile or token interval");
     }
     if (qtype == QType::NVFP4) {
+        if (drafter_gate_up(gate_up_rows, input_rows, policy)) {
+            WorkspaceLayoutBuilder layout;
+            (void)layout.alloc(DType::BF16, {gate_up_rows, max_tokens});
+            return layout.peak_bytes(1);
+        }
         if (gate_up_rows != detail::Nvfp4MlpGateUpGeometry::kOutputRows ||
             input_rows != detail::Nvfp4MlpGateUpGeometry::kInputRows ||
             (policy != LinearPolicy::A16Only && policy != LinearPolicy::AllowA4)) {
@@ -121,6 +137,10 @@ void validate_call(const Tensor& x, const Weight& gate_up_weight, const Tensor& 
 
 void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, LinearPolicy policy,
                    WorkspaceArena& ws, cudaStream_t stream) {
+    if (gate_up_weight.qtype == QType::NVFP4 && drafter_gate_up(gate_up_weight.n, gate_up_weight.k, policy)) {
+        ignis::dflash2::gate_up_swiglu(x, gate_up_weight, out, ws, stream);
+        return;
+    }
     validate_call(x, gate_up_weight, out, policy);
     detail::nvfp4_linear_swiglu_dispatch(x, gate_up_weight, out, policy, ws, stream);
 }

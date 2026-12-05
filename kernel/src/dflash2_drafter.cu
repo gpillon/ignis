@@ -3,6 +3,7 @@
 
 #include "dflash2_drafter.h"
 #include "dflash2_small_t.h"
+#include "dflash2_window.h"
 #include "sampled_draft.h"
 #include "trellis_body.h"
 
@@ -20,9 +21,7 @@
 #include "ninfer/ops/prepare_masked_block.h"
 #include "ninfer/ops/residual_add.h"
 #include "ninfer/ops/rmsnorm.h"
-#include "ninfer/ops/rope.h"
 #include "ninfer/ops/speculative_round.h"
-#include "ninfer/ops/swa.h"
 
 #include <cuda_runtime.h>
 
@@ -57,14 +56,6 @@ void copy_bf16_rows(ninfer::Tensor &dst, const ninfer::Tensor &src, std::int32_t
   }
 }
 
-// The drafter's own unscaled base-1e7 RoPE table, shared by the context
-// append (keys) and the forward (queries and keys).
-const ninfer::ops::RopeFrequencies &drafter_rope() {
-  static const ninfer::ops::RopeFrequencies frequencies =
-      ninfer::ops::rope_linear_frequencies(kDflash2RopeTheta, kIgnisDflash2HeadDim);
-  return frequencies;
-}
-
 // The NVFP4 A16 `linear_swiglu` route is registered through T=16 (the
 // reference slices the drafter's MLP the same way, dflash2_impl.h); the
 // drafter's block carries (k+1) x width columns, up to 64.
@@ -77,18 +68,19 @@ template <class Append>
 void project_and_append(ignis_model *model, ninfer::DeviceArena &arena, const ninfer::Tensor &features,
                         const ninfer::Tensor &positions, std::int32_t columns, IgnisA16Call call, Append &&append) {
   const cudaStream_t stream     = model->stream;
-  const auto hidden             = static_cast<std::int32_t>(model->hidden);
-  const std::int32_t head_dim   = kIgnisDflash2HeadDim;
-  const std::int32_t kv_heads   = kIgnisDflash2KvHeads;
-  const std::int32_t kv_width   = head_dim * kv_heads;
-  const auto query_size         = static_cast<std::int32_t>(kDflash2QuerySize);
   const Dflash2Weights &weights = model->dflash2;
+  const ignis::dflash2::Geometry &g = weights.geometry;
+  const auto hidden             = static_cast<std::int32_t>(g.hidden);
+  const auto head_dim           = static_cast<std::int32_t>(g.head_dim);
+  const auto kv_heads           = static_cast<std::int32_t>(g.kv_heads);
+  const std::int32_t kv_width   = head_dim * kv_heads;
+  const std::int32_t query_size = ignis::dflash2::query_width(g);
 
   ninfer::Tensor projected = arena.alloc(ninfer::DType::BF16, {hidden, columns, 1, 1});
   ignis_linear_a16(features, weights.feature_projection, projected, call, stream);
   ninfer::Tensor context = arena.alloc(ninfer::DType::BF16, {hidden, columns, 1, 1});
   ninfer::ops::rmsnorm(projected, bf16_tensor(weights.context_norm, {hidden, 1, 1, 1}),
-                       kDflash2RmsEps, /*unit_offset=*/false, context, stream);
+                       g.rms_norm_eps, /*unit_offset=*/false, context, stream);
 
   for (std::size_t layer = 0; layer < kDflash2Layers; ++layer) {
     ninfer::DeviceArena::Scope layer_scope = arena.scope();
@@ -113,10 +105,9 @@ void project_and_append(ignis_model *model, ninfer::DeviceArena &arena, const ni
 
     ninfer::Tensor key_heads = key.view({head_dim, kv_heads, columns});
     ninfer::ops::rmsnorm(key_raw.view({head_dim, kv_heads, columns}),
-                         bf16_tensor(w.key_norm, {head_dim, 1, 1, 1}), kDflash2RmsEps,
+                         bf16_tensor(w.key_norm, {head_dim, 1, 1, 1}), g.rms_norm_eps,
                          /*unit_offset=*/false, key_heads, stream);
-    ninfer::ops::rope(positions.view({columns}), head_dim, drafter_rope(), key_heads,
-                      ninfer::ops::RopeSide::Key, stream);
+    ignis::dflash2::rotate_keys(positions.view({columns}), weights.rope, key_heads, stream);
     append(static_cast<std::uint32_t>(layer), key, value);
   }
 }
@@ -129,33 +120,36 @@ void ignis_dflash2_append_context(ignis_model *model, ignis_seq_pool *pool,
                                   const ninfer::Tensor &lanes,
                                   ninfer::ops::KVCacheAppendPrefixExecutionEnvelope envelope,
                                   IgnisA16Call call) {
-  const std::int32_t head_dim = kIgnisDflash2HeadDim;
-  const std::int32_t kv_heads = kIgnisDflash2KvHeads;
+  const auto head_dim = static_cast<std::int32_t>(model->dflash2.geometry.head_dim);
+  const auto kv_heads = static_cast<std::int32_t>(model->dflash2.geometry.kv_heads);
   const std::int32_t width    = positions.ne[0];
   const std::int32_t batch    = positions.ne[1];
   project_and_append(model, arena, features, positions, width * batch, call,
                      [&](std::uint32_t layer, ninfer::Tensor &key, ninfer::Tensor &value) {
-                       ninfer::ops::kv_cache_append_prefix(
+                       ignis::dflash2::append(
                            key.view({head_dim, kv_heads, width, batch}), value.view({head_dim, kv_heads, width, batch}),
                            positions, counts, lanes, envelope, pool->dflash2_window->layer_view(layer), model->stream);
                      });
 }
 
 void ignis_dflash2_propose(ignis_model *model, ignis_seq_pool *pool, IgnisVerifyRound &verify,
-                           const ignis::round_layout::Layout &layout, const Dflash2ProposalReadout *readout) {
+                           const ignis::round_layout::Layout &layout, const Dflash2ProposalReadout *readout,
+                           const Dflash2Target *target) {
   ninfer::DeviceArena &arena  = *verify.drafter_scratch;
   ninfer::DeviceArena::Scope scope = arena.scope();
   const cudaStream_t stream   = model->stream;
   const Dflash2Weights &weights = model->dflash2;
-  const auto hidden           = static_cast<std::int32_t>(model->hidden);
-  const auto vocab            = static_cast<std::int32_t>(model->vocab);
+  const ignis::dflash2::Geometry &g = weights.geometry;
+  const auto hidden           = static_cast<std::int32_t>(g.hidden);
+  const auto vocab            = static_cast<std::int32_t>(g.vocab);
   const auto columns          = static_cast<std::int32_t>(layout.columns());
   const auto draft_columns    = static_cast<std::int32_t>(layout.drafts());
-  const std::int32_t head_dim = kIgnisDflash2HeadDim;
-  const std::int32_t kv_heads = kIgnisDflash2KvHeads;
+  const auto head_dim         = static_cast<std::int32_t>(g.head_dim);
+  const auto kv_heads         = static_cast<std::int32_t>(g.kv_heads);
   const std::int32_t kv_width = head_dim * kv_heads;
-  const auto query_size       = static_cast<std::int32_t>(kDflash2QuerySize);
-  const std::int32_t query_heads = query_size / head_dim;
+  const std::int32_t query_size = ignis::dflash2::query_width(g);
+  const auto query_heads      = static_cast<std::int32_t>(g.query_heads);
+  const bool causal           = g.causal != 0;
   const std::int32_t top_k    = kDflash2SelectorTopK;
   const auto rank             = static_cast<std::int32_t>(weights.selector_hidden.n);
 
@@ -184,7 +178,8 @@ void ignis_dflash2_propose(ignis_model *model, ignis_seq_pool *pool, IgnisVerify
     ninfer::Tensor group_ids       = from(ids, group.first_column, {block, lanes, 1, 1});
     ninfer::Tensor group_positions = from(positions, group.first_column, {block, lanes, 1, 1});
     ninfer::ops::prepare_masked_block(lane_rows(*verify.anchors, group), lane_rows(*verify.base_positions, group),
-                                      lane_rows(*verify.valid_columns, group), kDflash2MaskToken, group_ids,
+                                      lane_rows(*verify.valid_columns, group), static_cast<std::int32_t>(g.mask_token),
+                                      group_ids,
                                       group_positions, on);
   };
   // GitHub #718: the round's first op; a mixed round's under the mixed graph's build one group after
@@ -198,7 +193,11 @@ void ignis_dflash2_propose(ignis_model *model, ignis_seq_pool *pool, IgnisVerify
     ignis_each_group(*model, layout, masked_block);
   }
   ninfer::Tensor residual = arena.alloc(ninfer::DType::BF16, {hidden, columns, 1, 1});
-  ninfer::ops::embedding(ids.view({columns}), model->token_embedding, residual, stream);
+  if (target != nullptr) {
+    target->embed(ids.view({columns}), residual, stream);
+  } else {
+    ninfer::ops::embedding(ids.view({columns}), model->token_embedding, residual, stream);
+  }
 
   // The whole context the load admits: a fixed launch profile, so a captured
   // graph replays at any lane frontier (the decode graphs' own conservative
@@ -222,7 +221,7 @@ void ignis_dflash2_propose(ignis_model *model, ignis_seq_pool *pool, IgnisVerify
     {
       ninfer::DeviceArena::Scope attention_scope = arena.scope();
       ninfer::Tensor normed = arena.alloc(ninfer::DType::BF16, {hidden, columns, 1, 1});
-      ninfer::ops::rmsnorm(residual, bf16_tensor(w.input_norm, {hidden, 1, 1, 1}), kDflash2RmsEps,
+      ninfer::ops::rmsnorm(residual, bf16_tensor(w.input_norm, {hidden, 1, 1, 1}), g.rms_norm_eps,
                            /*unit_offset=*/false, normed, stream);
       ninfer::Tensor dynamic = arena.alloc(
           ninfer::DType::BF16, {static_cast<std::int32_t>(w.attention_conv_proj.n), columns, 1, 1});
@@ -244,14 +243,13 @@ void ignis_dflash2_propose(ignis_model *model, ignis_seq_pool *pool, IgnisVerify
       ninfer::Tensor key   = arena.alloc(ninfer::DType::BF16, {kv_width, columns, 1, 1});
       ninfer::Tensor query_normed = query.view({head_dim, query_heads, columns});
       ninfer::ops::rmsnorm(query_raw.view({head_dim, query_heads, columns}),
-                           bf16_tensor(w.query_norm, {head_dim, 1, 1, 1}), kDflash2RmsEps,
+                           bf16_tensor(w.query_norm, {head_dim, 1, 1, 1}), g.rms_norm_eps,
                            /*unit_offset=*/false, query_normed, stream);
       ninfer::Tensor key_normed = key.view({head_dim, kv_heads, columns});
       ninfer::ops::rmsnorm(key_raw.view({head_dim, kv_heads, columns}),
-                           bf16_tensor(w.key_norm, {head_dim, 1, 1, 1}), kDflash2RmsEps,
+                           bf16_tensor(w.key_norm, {head_dim, 1, 1, 1}), g.rms_norm_eps,
                            /*unit_offset=*/false, key_normed, stream);
-      ninfer::ops::rope(positions.view({columns}), head_dim, drafter_rope(), query_normed,
-                        key_normed, stream);
+      ignis::dflash2::rotate(positions.view({columns}), weights.rope, query_normed, key_normed, stream);
       ninfer::Tensor attention = arena.alloc(ninfer::DType::BF16, {query_size, columns, 1, 1});
       // GitHub #713: each group's window attention over its blocks; a mixed round's two on
       // workspaces of their own, so that they run side by side, a uniform round's on the arena.
@@ -260,7 +258,7 @@ void ignis_dflash2_propose(ignis_model *model, ignis_seq_pool *pool, IgnisVerify
         for (std::size_t i = 0; i < layout.groups.size(); ++i) {
           const auto block = static_cast<std::int32_t>(layout.groups[i].lane_columns());
           swa_workspaces[i] = arena.alloc_bytes(std::max<std::size_t>(
-              ninfer::ops::swa_workspace_capacity_bytes(swa_envelope, block, block,
+              ignis::dflash2::attention_workspace_bytes(query_heads, kv_heads, swa_envelope, block,
                                                         static_cast<std::int32_t>(layout.groups[i].lanes)),
               1));
         }
@@ -270,12 +268,13 @@ void ignis_dflash2_propose(ignis_model *model, ignis_seq_pool *pool, IgnisVerify
         const auto lanes = static_cast<std::int32_t>(group.lanes);
         ninfer::Tensor group_attention = from(attention, group.first_column, {head_dim, query_heads, block, lanes});
         const auto attend = [&](ninfer::DeviceArena &workspace) {
-          ninfer::ops::swa(from(query, group.first_column, {head_dim, query_heads, block, lanes}),
+          ignis::dflash2::attend(from(query, group.first_column, {head_dim, query_heads, block, lanes}),
                            from(key, group.first_column, {head_dim, kv_heads, block, lanes}),
                            from(value, group.first_column, {head_dim, kv_heads, block, lanes}),
                            from(positions, group.first_column, {block, lanes, 1, 1}),
                            lane_rows(*verify.valid_columns, group), lane_rows(*model->decode_graph_slots, group),
-                           kDflash2AttentionScale, pool->dflash2_window->layer_view(static_cast<std::uint32_t>(layer)),
+                           kDflash2AttentionScale, causal,
+                           pool->dflash2_window->layer_view(static_cast<std::uint32_t>(layer)),
                            swa_envelope, workspace, group_attention, on);
         };
         if (layout.uniform()) {
@@ -295,7 +294,7 @@ void ignis_dflash2_propose(ignis_model *model, ignis_seq_pool *pool, IgnisVerify
       ninfer::DeviceArena::Scope mlp_scope = arena.scope();
       ninfer::Tensor normed = arena.alloc(ninfer::DType::BF16, {hidden, columns, 1, 1});
       ninfer::ops::rmsnorm(residual, bf16_tensor(w.post_attention_norm, {hidden, 1, 1, 1}),
-                           kDflash2RmsEps, /*unit_offset=*/false, normed, stream);
+                           g.rms_norm_eps, /*unit_offset=*/false, normed, stream);
       ninfer::Tensor dynamic = arena.alloc(
           ninfer::DType::BF16, {static_cast<std::int32_t>(w.mlp_conv_proj.n), columns, 1, 1});
       ignis::dflash2_small_t::forward_linear(normed, w.mlp_conv_proj, dynamic, stream);
@@ -337,7 +336,7 @@ void ignis_dflash2_propose(ignis_model *model, ignis_seq_pool *pool, IgnisVerify
     }
   });
   ninfer::Tensor proposal_hidden = arena.alloc(ninfer::DType::BF16, {hidden, draft_columns, 1, 1});
-  ninfer::ops::rmsnorm(packed, bf16_tensor(weights.final_norm, {hidden, 1, 1, 1}), kDflash2RmsEps,
+  ninfer::ops::rmsnorm(packed, bf16_tensor(weights.final_norm, {hidden, 1, 1, 1}), g.rms_norm_eps,
                        /*unit_offset=*/false, proposal_hidden, stream);
 
   // The proposal head over the draft columns, their top-k, and the selector
@@ -348,10 +347,12 @@ void ignis_dflash2_propose(ignis_model *model, ignis_seq_pool *pool, IgnisVerify
   // sees token ids either way. GitHub #339: the target's own head is the
   // trellis one on a trellis body (the shortlist head is the served Q4 one on
   // either body).
-  const bool shortlist = model->proposal_token_ids != nullptr;
+  const bool shortlist = target == nullptr && model->proposal_token_ids != nullptr;
   const std::int32_t head_rows = shortlist ? model->proposal_head.n : vocab;
   ninfer::Tensor logits = arena.alloc(ninfer::DType::BF16, {head_rows, draft_columns, 1, 1});
-  if (shortlist) {
+  if (target != nullptr) {
+    target->head(proposal_hidden, logits, stream);
+  } else if (shortlist) {
     ninfer::ops::linear(proposal_hidden, model->proposal_head, logits, stream);
   } else {
     ignis::trellis_body::output_head(*model, proposal_hidden, logits, stream);
@@ -454,8 +455,9 @@ void ignis_dflash2_append_round(ignis_model *model, ignis_seq_pool *pool, const 
                                 const ignis::round_layout::Layout &layout) {
   ninfer::DeviceArena &arena = *verify.drafter_scratch;
   ninfer::DeviceArena::Scope scope = arena.scope();
-  const auto hidden          = static_cast<std::int32_t>(model->hidden);
-  const auto taps            = static_cast<std::int32_t>(kDflash2TapLayers.size());
+  const ignis::dflash2::Geometry &g = model->dflash2.geometry;
+  const auto hidden          = static_cast<std::int32_t>(g.hidden);
+  const auto taps            = static_cast<std::int32_t>(g.taps);
   const std::size_t column_bytes =
       static_cast<std::size_t>(taps) * static_cast<std::size_t>(hidden) * sizeof(std::uint16_t);
   // GitHub #713: a mixed round's projections once over its columns, then each group's keys and
@@ -464,8 +466,8 @@ void ignis_dflash2_append_round(ignis_model *model, ignis_seq_pool *pool, const 
     const auto columns = static_cast<std::int32_t>(layout.columns());
     const ninfer::Tensor features(verify.features->p, ninfer::DType::BF16, {taps * hidden, columns, 1, 1});
     const ninfer::Tensor positions(verify.positions->p, ninfer::DType::I32, {columns, 1, 1, 1});
-    const std::int32_t head_dim = kIgnisDflash2HeadDim;
-    const std::int32_t kv_heads = kIgnisDflash2KvHeads;
+    const auto head_dim = static_cast<std::int32_t>(g.head_dim);
+    const auto kv_heads = static_cast<std::int32_t>(g.kv_heads);
     project_and_append(
         model, arena, features, positions, columns, IgnisA16Call::General,
         [&](std::uint32_t layer, ninfer::Tensor &key, ninfer::Tensor &value) {
@@ -474,7 +476,7 @@ void ignis_dflash2_append_round(ignis_model *model, ignis_seq_pool *pool, const 
             const auto batch = static_cast<std::int32_t>(group.lanes);
             const auto first = static_cast<std::int32_t>(group.first_column);
             const auto count = static_cast<std::int32_t>(group.columns());
-            ninfer::ops::kv_cache_append_prefix(
+            ignis::dflash2::append(
                 key.slice(1, first, count).view({head_dim, kv_heads, block, batch}),
                 value.slice(1, first, count).view({head_dim, kv_heads, block, batch}),
                 ninfer::Tensor(static_cast<std::int32_t *>(verify.positions->p) + group.first_column,

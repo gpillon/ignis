@@ -11,6 +11,7 @@
 #ifndef IGNIS_SEQ_INTERNAL_H
 #define IGNIS_SEQ_INTERNAL_H
 
+#include "ignis_dflash2.h"
 #include "ignis_model.h"
 #include "ignis_seq.h"
 
@@ -66,15 +67,16 @@ inline constexpr int32_t kIgnisMtpHidden = 5120;
  * one frontier per layer, exactly as `gqa_positions` does for the 16 above. */
 inline constexpr int32_t kIgnisGdnLayerCount = 48;
 
-/* The DFlash2 drafter's per-sequence window geometry (P5-03, GitHub #152;
+/* Qwen3.8-27B's DFlash2 drafter's per-sequence window geometry (P5-03, GitHub #152;
  * the reference's `DFlash2Config` and `qwen3.8-27b-artifact.md` §15.1):
  * five sliding-attention layers, each keeping BF16 K and V for the last
- * 2048 positions of 8 KV heads of 128. kernel/src/model.cu binds the
- * drafter's weights against the same numbers and checks it. */
-inline constexpr std::uint32_t kIgnisDflash2Layers       = 5;
-inline constexpr std::uint32_t kIgnisDflash2WindowTokens = 2048;
-inline constexpr std::int32_t kIgnisDflash2KvHeads       = 8;
-inline constexpr std::int32_t kIgnisDflash2HeadDim       = 128;
+ * 2048 positions of 8 KV heads of 128. GitHub #812: a pool built for
+ * another drafter (`ignis_seq_pool_spec::dflash2`) keeps that one's. */
+inline constexpr ignis_dflash2_geometry kIgnisDflash2Qwen38_27b = IGNIS_DFLASH2_QWEN38_27B;
+inline constexpr std::uint32_t kIgnisDflash2Layers       = kIgnisDflash2Qwen38_27b.layers;
+inline constexpr std::uint32_t kIgnisDflash2WindowTokens = kIgnisDflash2Qwen38_27b.window_tokens;
+inline constexpr std::int32_t kIgnisDflash2KvHeads       = kIgnisDflash2Qwen38_27b.kv_heads;
+inline constexpr std::int32_t kIgnisDflash2HeadDim       = kIgnisDflash2Qwen38_27b.head_dim;
 
 /* The hq-e8-2b per-row plane extents (`ops/kernel/hq_codec.cuh`'s
  * kHqRowBudgetBytes / kHqMetaBytes, restated here so this header stays

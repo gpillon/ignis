@@ -225,13 +225,18 @@ struct ignis_seq_pool_spec {
    * none. */
   uint32_t ngram_conv_columns;
   uint32_t ngram_conv_channels;
+  /* GitHub #812: under IGNIS_SPECULATIVE_DFLASH2, the drafter whose window every slot keeps
+   * (ignis_dflash2.h): its layers, positions and key heads. NULL is Qwen3.8-27B's; one no
+   * operation runs is refused by name. Not read under any other backend. Not owned: read at
+   * the call. Appended at the end: the struct grew by its padding and a pointer. */
+  const struct ignis_dflash2_geometry *dflash2;
   /* A pool with either section holds no retained slot and takes no
    * snapshot, clone or prefix: those carry the sections the table in
    * ignis_seq_sections.h lists, and these are not in it yet (spec
    * flash-next/05). */
 };
 #ifdef __cplusplus
-static_assert(sizeof(struct ignis_seq_pool_spec) == 76,
+static_assert(sizeof(struct ignis_seq_pool_spec) == 88 && offsetof(struct ignis_seq_pool_spec, dflash2) == 80,
               "ignis_seq_pool_spec drifted from crates/core/src/seq.rs IgnisSeqPoolSpec");
 #endif
 

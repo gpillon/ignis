@@ -30,9 +30,14 @@
 // (docs/findings/2026-09-29-a16-nvfp4-on-the-tensor-cores.md). GitHub #521:
 // how wide is the call's to say, through `ignis_linear_a16`, our own entry
 // beside the reference's overloads, which keep the general widths.
+//
+// GitHub #812: the NVFP4 matrices of Qwen4-35B-A3B's DFlash2 drafter, which the vendored registry
+// does not know, run on the same kernels from kernel/src/dflash2_linear.cu.
 
 #include "ninfer/ops/linear.h"
 
+#include "dflash2_linear.h"
+#include "dflash2_shapes.h"
 #include "ignis_nvfp4_a16_mma.h"
 
 #include "ops/linear/bf16/bf16_dispatch.h"
@@ -120,6 +125,11 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
             ignis_nvfp4_a16_mma_applies(w.n, w.k, x.ne[1], call)) {
             (void)detail::validate_nvfp4_weight(w, "nvfp4 linear");
             ignis_nvfp4_a16_mma(x, w, out, stream);
+            return;
+        }
+        if (policy == LinearPolicy::A16Only && ignis::dflash2::Qwen4Nvfp4Shapes::has(w.n, w.k)) {
+            (void)detail::validate_nvfp4_weight(w, "nvfp4 linear");
+            ignis::dflash2::nvfp4_a16(x, w, out, stream);
             return;
         }
         detail::nvfp4_dispatch(x, w, out, policy, workspace, stream);
