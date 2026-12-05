@@ -1278,6 +1278,15 @@ target_compile_definitions(ignis_kernel_flash_next_ngram_test PRIVATE
   IGNIS_FLASH_NEXT_NGRAM_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/flash_next_ngram")
 target_link_libraries(ignis_kernel_flash_next_ngram_test PRIVATE ignis_kernel ignis_vendor)
 add_test(NAME ignis_kernel_flash_next_ngram_test COMMAND ignis_kernel_flash_next_ngram_test)
+# GitHub #820: OURS -- a round's n-gram gate (kernel/src/flash_next/ngram_gate.h): the rows the
+# device reads are the rows the host delivered, before the launch, after it, or after a stall of
+# many slices of the gate's wait; an abort leaves zero rows and a refusal; the previous round's
+# ticket never passes; a block of a verify round's widest call. GPU.
+add_executable(ignis_kernel_flash_next_ngram_gate_test test_flash_next_ngram_gate.cu)
+target_include_directories(ignis_kernel_flash_next_ngram_gate_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(ignis_kernel_flash_next_ngram_gate_test PRIVATE ignis_kernel ignis_vendor)
+add_test(NAME ignis_kernel_flash_next_ngram_gate_test COMMAND ignis_kernel_flash_next_ngram_gate_test)
 # The resolve's cost per layer step at Flash-Next's geometry (48 x 512, real pool capacities,
 # 4 KiB records so PCIe is not what it times). A timing is a finding, not a pass/fail: a tool,
 # NOT registered with CTest.

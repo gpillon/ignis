@@ -914,8 +914,8 @@ section.
 **State section**:
 One part of what a sequence is made of: its KV pages, its GDN slot, its conv
 taps, its position and last token, its penalty-count row, on a pool built with
-DFlash2 its **drafter window**, and on an hq-e8-2b pool its **residual
-window**. Each is either shareable read-only (KV pages) or must be cloned per
+DFlash2 (the 27B's or Qwen4-35B-A3B's) its **drafter window**, and on an
+hq-e8-2b pool its **residual window**. Each is either shareable read-only (KV pages) or must be cloned per
 sequence (everything mutable). A pool built for the 27B's **MTP head** holds
 the head's attention state in its KV pages (and under hq-e8-2b its layer of
 the residual window, with its own ring words) and the **continuation hidden**
@@ -931,8 +931,10 @@ one.
 What state was produced under, carried in the **snapshot blob**'s header and in
 the retained entry alike: the artifact's content hash, the **KV format**, the
 blob layout version the leaf writes, and the drafter's presence and draft
-window. It answers whether these bytes may be written into a sequence at all,
-and a mismatch is refused before one of them moves.
+window (on the program Flash-Next and Qwen4-35B-A3B share, DFlash2 alone is
+named: the drafter that keeps a window in every slot, #816). It answers whether
+these bytes may be written into a sequence at all, and a mismatch is refused
+before one of them moves.
 
 **Residency tier**:
 Where sequence state lives, in three levels: **Tier 0 — device** (VRAM), **Tier
@@ -1252,9 +1254,11 @@ it, it is ignored, neither refused nor dropped (#729).
 A sequence's DFlash2 context: every drafter layer's BF16 K and V for the last
 2048 positions, at the drafter's own KV heads (40 MiB on the 27B, 10 MiB on
 Qwen4-35B-A3B). Per-sequence state in the sequence pool, one lane per slot,
-and one **state section** of a 27B pool built with the drafter; on
-Qwen4-35B-A3B's not one yet (#816), and a one-token round appends to it as a
-verify round's committed columns do.
+and one **state section** of a pool built with the drafter, so prompt reuse,
+KV-RAM, KV-disk and live moves carry it with its frontier (#816). On
+Qwen4-35B-A3B a one-token round appends to it as a verify round's committed
+columns do, and the drafts the sequence's next verify round takes ride its
+blob beside it, so a moved sequence drafts as one never moved.
 
 **Feature taps**:
 The target's vectors a **DFlash2** drafter reads, one a tapped layer,

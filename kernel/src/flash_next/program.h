@@ -21,6 +21,7 @@
 #include "flash_next_internal.h"
 #include "gpu_clock.h"
 #include "mtp.h"
+#include "ngram_gate.h"
 #include "side_branch.h"
 
 #include "ignis_model.h"
@@ -150,6 +151,9 @@ struct FlashNextModel {
   SideBranch shared_branch;
   // GitHub #811: how long the GPU has worked, under IGNIS_ROUND_TIMING=1.
   GpuClock gpu_clock;
+  // GitHub #820: the round graphs' n-gram gate (ngram_gate.h): its mapped block, made by the first
+  // capture, and whether the graphs hold it.
+  NgramGate ngram_gate;
 
   // The lane-state views of the pool the decode graphs were captured
   // against (a replay reads these addresses): one indexer section per
@@ -187,9 +191,12 @@ int32_t finish_load(ignis_model &model, std::string *error);
 int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, const int32_t *token_ids,
                         uint64_t num_tokens, uint64_t start_position, const ignis_sampling_params *sampling,
                         const ignis_prefill_options *options, float *out_logits);
+// GitHub #820: `source` (ignis_program_decode_deferred, or null) gives the round's n-gram rows in
+// place of `options->ngram_rows`: after the graph's launch when the graphs hold the n-gram gate,
+// before the staging copies otherwise.
 int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *const *sequences,
                        uint64_t batch_size, const ignis_sampling_params *sampling, int32_t *out_token_ids,
-                       const ignis_decode_options *options);
+                       const ignis_decode_options *options, const ignis_ngram_rows_source *source = nullptr);
 // Captures a round's graph per width 1..decode_lanes; never fails a width
 // for good (it stays eager). *error names the last width that failed.
 int32_t capture_decode_graphs(ignis_model *model, ignis_seq_pool *pool, uint32_t *out_ready_mask,
@@ -222,10 +229,11 @@ int32_t mtp_entries(FlashNextModel &fn, const Context &ctx, const Batch &batch, 
                     const std::vector<MediaRun> *media = nullptr);
 
 // The verify round (spec flash-next/07, speculative.cu): ignis_program_decode with a speculative
-// window on a load with one, after program_decode's own checks.
+// window on a load with one, after program_decode's own checks. `source` as program_decode's: every
+// column's rows, after the pass's launch when its graphs hold the n-gram gate.
 int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *const *sequences,
                        uint64_t batch_size, const ignis_sampling_params *sampling, int32_t *out_token_ids,
-                       const ignis_decode_options *options);
+                       const ignis_decode_options *options, const ignis_ngram_rows_source *source = nullptr);
 // Its pass and commit graphs per width that verifies; a width that fails stays eager.
 int32_t capture_verify_graphs(ignis_model *model, ignis_seq_pool *pool, std::string *error);
 // ignis_program_stats' verify_graph_ready_mask.

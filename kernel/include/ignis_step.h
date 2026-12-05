@@ -1020,6 +1020,34 @@ static_assert(sizeof(struct ignis_decode_options) == 152 &&
               "ignis_decode_options drifted from crates/core/src/step_abi.rs IgnisDecodeOptions");
 #endif
 
+/* GitHub #820: a Flash-Next round's n-gram rows, given when the round asks
+ * for them (`ignis_program_decode_deferred`): `fill` writes the rows of every
+ * row the call carries -- a plain round's lane, a verify round's column --
+ * `[rows][ngram_heads][ngram_row_bytes]` as `ignis_decode_options::ngram_rows`
+ * holds them, into `rows` (`bytes` long) and returns 0, or nonzero when it
+ * has none. A round whose graph holds the n-gram gate asks after the graph's
+ * launch, into the page-locked block the graph reads, and the graph waits for
+ * them on the device for as long as the fill takes; any other round asks
+ * before its staging copies. A fill that fails fails the round: after the
+ * launch its lanes are not usable past it, as any failed round's. `fill` is
+ * called once, on the calling thread, and must not call back into the
+ * leaf. */
+struct ignis_ngram_rows_source {
+  uint32_t size;     /* sizeof(struct ignis_ngram_rows_source) */
+  uint32_t reserved; /* 0 */
+  int32_t (*fill)(void *context, uint8_t *rows, uint64_t bytes);
+  void *context;
+};
+
+#ifdef __cplusplus
+/* Both sides pin the layout (here, and crates/core/src/step_abi.rs's mirror
+ * test, on CPU). */
+static_assert(sizeof(struct ignis_ngram_rows_source) == 24 &&
+                  offsetof(struct ignis_ngram_rows_source, fill) == 8 &&
+                  offsetof(struct ignis_ngram_rows_source, context) == 16,
+              "ignis_ngram_rows_source drifted from crates/core/src/step_abi.rs IgnisNgramRowsSource");
+#endif
+
 /* Complete one decode round for a batch of sequence handles.  Each output is
  * the successor made ready by prefill/the prior round; that token is
  * consumed before return to make the next successor ready.
@@ -1052,6 +1080,19 @@ int32_t ignis_program_decode(struct ignis_model *model, struct ignis_seq_pool *p
                              const struct ignis_sampling_params *sampling,
                              int32_t *out_token_ids,
                              const struct ignis_decode_options *options);
+
+/* GitHub #820: `ignis_program_decode` on a Flash-Next load -- a plain round,
+ * or a verify round with `speculative_window` -- its n-gram rows given by
+ * `rows` (`struct ignis_ngram_rows_source`) in place of
+ * `options->ngram_rows`, which must be NULL: the host gathers them while the
+ * graph's first layers run when the round's graphs hold the n-gram gate. The
+ * 27B, which has no n-gram rows, is refused. */
+int32_t ignis_program_decode_deferred(struct ignis_model *model, struct ignis_seq_pool *pool,
+                                      struct ignis_seq *const *sequences, uint64_t batch_size,
+                                      const struct ignis_sampling_params *sampling,
+                                      int32_t *out_token_ids,
+                                      const struct ignis_decode_options *options,
+                                      const struct ignis_ngram_rows_source *rows);
 
 /* GitHub #586 (spec #287): a **repair** of `seq`'s pending token, which the
  * next round consumes and the scheduler has not let it consume yet. The

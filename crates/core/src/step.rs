@@ -75,7 +75,7 @@ pub(crate) mod ffi {
 
     /// 1:1 with `struct ignis_decode_options`, kept beside the kernel-free
     /// mirrors so its layout pin runs in the CPU suite.
-    pub use crate::step_abi::IgnisDecodeOptions;
+    pub use crate::step_abi::{IgnisDecodeOptions, IgnisNgramRowsSource};
 
     /// 1:1 with `struct ignis_prefill_options` and the opaque
     /// `struct ignis_media_embedding` it points at, kept beside the
@@ -156,6 +156,19 @@ pub(crate) mod ffi {
             sampling: *const IgnisSamplingParams,
             out_token_ids: *mut i32,
             options: *const IgnisDecodeOptions,
+        ) -> i32;
+
+        /// GitHub #820: a Flash-Next round whose n-gram rows the host gives
+        /// when the round asks for them (`ignis_step.h`).
+        pub fn ignis_program_decode_deferred(
+            model: *mut IgnisModel,
+            pool: *mut IgnisSeqPool,
+            sequences: *const *mut IgnisSeq,
+            batch_size: u64,
+            sampling: *const IgnisSamplingParams,
+            out_token_ids: *mut i32,
+            options: *const IgnisDecodeOptions,
+            rows: *const IgnisNgramRowsSource,
         ) -> i32;
 
         /// GitHub #586: a repair of `seq`'s pending token (`ignis_step.h`).
@@ -1353,7 +1366,7 @@ pub fn decode_flash_next(
             ..LaneDraw::free(sampling)
         })
         .collect();
-    Ok(program_round(model, pool, sequences, &lanes, Some(ngram_rows), out_logits)?
+    Ok(program_round(model, pool, sequences, &lanes, Some(ngram_rows), out_logits, None)?
         .into_iter()
         .map(|drawn| (drawn.token, drawn.probability))
         .collect())
@@ -1385,11 +1398,40 @@ pub fn decode_program_round(
     lanes: &[LaneDraw<'_>],
     ngram_rows: Option<&[u8]>,
 ) -> Result<Vec<RoundDraw>, String> {
-    program_round(model, pool, sequences, lanes, ngram_rows, std::ptr::null_mut())
+    program_round(model, pool, sequences, lanes, ngram_rows, std::ptr::null_mut(), None)
+}
+
+/// GitHub #820: [`decode_program_round`] on a Flash-Next load, its lanes'
+/// n-gram rows written by `fill` when the round asks for them
+/// (`ignis_program_decode_deferred`): after the graph's launch on a load
+/// whose round graphs hold the n-gram gate, the graph waiting for them on
+/// the card for as long as the fill takes; before the round's staging
+/// otherwise. A fill that fails fails the round, its error first.
+pub fn decode_program_round_deferred(
+    model: &Model,
+    pool: &SeqPool,
+    sequences: &mut [&mut Seq<'_>],
+    lanes: &[LaneDraw<'_>],
+    fill: &mut dyn FnMut(&mut [u8]) -> Result<(), String>,
+) -> Result<Vec<RoundDraw>, String> {
+    let mut state = crate::step_abi::RowsFill::new(fill);
+    let source = state.source();
+    let drawn = program_round(model, pool, sequences, lanes, None, std::ptr::null_mut(), Some(&source));
+    rows_first(&mut state, drawn)
+}
+
+/// A deferred round's error with its fill's first, which the leaf cannot
+/// carry back.
+fn rows_first<T>(state: &mut crate::step_abi::RowsFill<'_>, result: Result<T, String>) -> Result<T, String> {
+    result.map_err(|error| match state.error.take() {
+        Some(rows) => format!("the n-gram rows: {rows}; {error}"),
+        None => error,
+    })
 }
 
 /// [`decode_program_round`], its logits copied through `out_logits` (null:
-/// none; else [`out_logits_ptr`]'s, sized for these lanes).
+/// none; else [`out_logits_ptr`]'s, sized for these lanes), its n-gram rows
+/// from `source` when given ([`decode_program_round_deferred`]).
 fn program_round(
     model: &Model,
     pool: &SeqPool,
@@ -1397,6 +1439,7 @@ fn program_round(
     lanes: &[LaneDraw<'_>],
     ngram_rows: Option<&[u8]>,
     out_logits: *mut u16,
+    source: Option<&ffi::IgnisNgramRowsSource>,
 ) -> Result<Vec<RoundDraw>, String> {
     if lanes.len() != sequences.len() {
         return Err(format!("decode_program_round: {} lanes for {} sequences", lanes.len(), sequences.len()));
@@ -1444,17 +1487,7 @@ fn program_round(
         forced_lane_shapes: std::ptr::null(),
     };
     let mut tokens = vec![-1; handles.len()];
-    let rc = unsafe {
-        ffi::ignis_program_decode(
-            model.handle(),
-            pool.handle(),
-            handles.as_mut_ptr(),
-            handles.len() as u64,
-            params.as_ptr(),
-            tokens.as_mut_ptr(),
-            &options,
-        )
-    };
+    let rc = unsafe { decode_call(model, pool, &mut handles, &params, &mut tokens, &options, source) };
     if rc != 0 {
         return Err(last_error());
     }
@@ -1468,6 +1501,39 @@ fn program_round(
             redirected: redirected == 1,
         })
         .collect())
+}
+
+/// `ignis_program_decode`, or with `source` its deferred form.
+///
+/// # Safety
+///
+/// As the leaf's calls: `handles`, `params` and `tokens` sized for one
+/// batch, `options` and `source` alive for the call.
+unsafe fn decode_call(
+    model: &Model,
+    pool: &SeqPool,
+    handles: &mut [*mut IgnisSeq],
+    params: &[ffi::IgnisSamplingParams],
+    tokens: &mut [i32],
+    options: &ffi::IgnisDecodeOptions,
+    source: Option<&ffi::IgnisNgramRowsSource>,
+) -> i32 {
+    let (model, pool, batch) = (model.handle(), pool.handle(), handles.len() as u64);
+    unsafe {
+        match source {
+            None => ffi::ignis_program_decode(model, pool, handles.as_mut_ptr(), batch, params.as_ptr(), tokens.as_mut_ptr(), options),
+            Some(source) => ffi::ignis_program_decode_deferred(
+                model,
+                pool,
+                handles.as_mut_ptr(),
+                batch,
+                params.as_ptr(),
+                tokens.as_mut_ptr(),
+                options,
+                source,
+            ),
+        }
+    }
 }
 
 /// Emit one greedy token for each sequence and prepare the following round.
@@ -1739,7 +1805,7 @@ pub fn decode_program_verify_runs(
     lanes: &[VerifyLane<'_>],
     window: u32,
 ) -> Result<Vec<LaneVerifyRun>, String> {
-    verify_round(model, pool, sequences, lanes, window, std::ptr::null(), std::ptr::null_mut(), ForcedOptions::NONE, None)
+    verify_round(model, pool, sequences, lanes, window, std::ptr::null(), std::ptr::null_mut(), ForcedOptions::NONE, None, None)
 }
 
 /// GitHub #713 (spec #711, test-only): [`decode_program_verify_runs`] with
@@ -1762,7 +1828,7 @@ pub fn decode_program_verify_mixed(
 ) -> Result<Vec<LaneVerifyRun>, String> {
     let shapes = lane_shape_flags(extended, sequences.len(), "decode_program_verify_mixed")?;
     let forced = ForcedOptions { lane_shapes: shapes.as_ptr(), ..ForcedOptions::NONE };
-    verify_round(model, pool, sequences, lanes, window, std::ptr::null(), std::ptr::null_mut(), forced, None)
+    verify_round(model, pool, sequences, lanes, window, std::ptr::null(), std::ptr::null_mut(), forced, None, None)
 }
 
 /// GitHub #713: a forced mix's flags as the decode options carry them, one a
@@ -1861,6 +1927,7 @@ fn verify_cut_round(
         std::ptr::null_mut(),
         forced,
         Some((&flags, &mut context)),
+        None,
     );
     if let Some(payload) = context.panic.take() {
         std::panic::resume_unwind(payload);
@@ -2024,7 +2091,7 @@ pub fn decode_program_verify_forced_with(
         shape_window: forcing.shape_window.unwrap_or(0),
         lane_shapes: if forcing.lane_shapes.is_some() { shapes.as_ptr() } else { std::ptr::null() },
     };
-    verify_round(model, pool, sequences, lanes, window, std::ptr::null(), std::ptr::null_mut(), options, None)
+    verify_round(model, pool, sequences, lanes, window, std::ptr::null(), std::ptr::null_mut(), options, None, None)
 }
 
 /// A teacher-forced round's inputs as the decode options carry them
@@ -2075,7 +2142,38 @@ pub fn decode_flash_next_verify(
     }
     let out_logits =
         out_logits_ptr(out_logits, sequences.len() * columns, model.vocab(), "decode_flash_next_verify")?;
-    verify_round(model, pool, sequences, lanes, window, ngram_rows.as_ptr(), out_logits, ForcedOptions::NONE, None)
+    verify_round(model, pool, sequences, lanes, window, ngram_rows.as_ptr(), out_logits, ForcedOptions::NONE, None, None)
+}
+
+/// GitHub #820: [`decode_flash_next_verify`] with every column's n-gram rows
+/// written by `fill` when the round asks for them
+/// (`ignis_program_decode_deferred`): after the pass's launch on a load whose
+/// verify graphs hold the n-gram gate, the pass waiting for them on the card
+/// for as long as the fill takes; before the round's staging otherwise. A
+/// fill that fails fails the round, its error first.
+pub fn decode_flash_next_verify_deferred(
+    model: &Model,
+    pool: &SeqPool,
+    sequences: &mut [&mut Seq<'_>],
+    lanes: &[VerifyLane<'_>],
+    window: u32,
+    fill: &mut dyn FnMut(&mut [u8]) -> Result<(), String>,
+) -> Result<Vec<LaneVerifyRun>, String> {
+    let mut state = crate::step_abi::RowsFill::new(fill);
+    let source = state.source();
+    let runs = verify_round(
+        model,
+        pool,
+        sequences,
+        lanes,
+        window,
+        std::ptr::null(),
+        std::ptr::null_mut(),
+        ForcedOptions::NONE,
+        None,
+        Some(&source),
+    );
+    rows_first(&mut state, runs)
 }
 
 fn verify_round(
@@ -2088,6 +2186,7 @@ fn verify_round(
     out_logits: *mut u16,
     forced: ForcedOptions,
     host_cut: Option<(&[u8], &mut HostCutContext<'_>)>,
+    source: Option<&ffi::IgnisNgramRowsSource>,
 ) -> Result<Vec<LaneVerifyRun>, String> {
     if lanes.len() != sequences.len() {
         return Err(format!(
@@ -2172,17 +2271,7 @@ fn verify_round(
         out_shape_asks: &mut shape_asks,
         forced_lane_shapes: forced.lane_shapes,
     };
-    let rc = unsafe {
-        ffi::ignis_program_decode(
-            model.handle(),
-            pool.handle(),
-            handles.as_mut_ptr(),
-            handles.len() as u64,
-            params.as_ptr(),
-            tokens.as_mut_ptr(),
-            &options,
-        )
-    };
+    let rc = unsafe { decode_call(model, pool, &mut handles, &params, &mut tokens, &options, source) };
     if rc != 0 {
         return Err(last_error());
     }

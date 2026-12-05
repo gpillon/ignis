@@ -386,7 +386,7 @@ fn reuse_is_bit_exact(path: &Path, kv_format: KvFormat, expert_cache_bytes: u64)
     // ADR 0029's identity, read off the load: this artifact, this format, no
     // drafter, this program's own blob layout -- which the 27B's refuses.
     let identity = leaf.blob_identity();
-    assert_eq!((identity.kv_format, identity.drafter, identity.layout_version), (kv_format, None, 0x102));
+    assert_eq!((identity.kv_format, identity.drafter, identity.layout_version), (kv_format, None, 0x103));
     // The leaf drops its map of the file after open (GitHub #306) and keeps
     // the hash it read then.
     let reader = Reader::open(path).expect("open the artifact");

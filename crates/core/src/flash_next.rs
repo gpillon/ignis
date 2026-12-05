@@ -37,8 +37,9 @@ use crate::rope_scaling::RopeScaling;
 use crate::seq::{SeqPool, SeqPoolBudget};
 use crate::speculation::{FlashNextSpeculation, SpeculativeBackend};
 use crate::step::{
-    capture_decode_graphs, decode_flash_next, decode_flash_next_verify, prefill_flash_next, MediaEmbedding,
-    MultimodalPrefill, Redirect, SamplingParams, VerifyLane,
+    capture_decode_graphs, decode_flash_next, decode_flash_next_verify, decode_flash_next_verify_deferred,
+    decode_program_round_deferred, prefill_flash_next, LaneDraw, MediaEmbedding, MultimodalPrefill, Redirect,
+    SamplingParams, VerifyLane,
 };
 
 /// The prefetch lookahead residency ranks per lane: the next layer's top 16.
@@ -622,6 +623,32 @@ pub fn artifact_in(dir: &Path) -> PathBuf {
     }
 }
 
+/// GitHub #820, test-only: how a deferred round's n-gram rows come
+/// ([`FlashNextEngine::generate_deferred`],
+/// [`FlashNextEngine::generate_speculative_deferred`]): `delay` after the
+/// round asks for them, on every round; `stall` longer on the round it names
+/// (a disk that stops answering for that long); none at all on `fail_round`,
+/// whose fill fails.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DeferredRows {
+    pub delay: std::time::Duration,
+    pub stall: Option<(usize, std::time::Duration)>,
+    pub fail_round: Option<usize>,
+}
+
+impl DeferredRows {
+    /// What round `round`'s fill does before it gathers.
+    fn before(&self, round: usize) -> Result<(), String> {
+        if self.fail_round == Some(round) {
+            return Err(format!("round {round} has no rows, by the test"));
+        }
+        let stall = self.stall.filter(|(at, _)| *at == round).map_or(std::time::Duration::ZERO, |(_, d)| d);
+        std::thread::sleep(self.delay + stall);
+        Ok(())
+    }
+}
+
 impl FlashNextEngine {
     /// Load the artifact in `dir` ([`artifact_in`]).
     pub fn load(dir: &Path, options: EngineOptions) -> Result<Self, String> {
@@ -1110,6 +1137,52 @@ impl FlashNextEngine {
         count: usize,
         on_round: Option<&mut dyn FnMut(RoundLogits<'_>)>,
     ) -> Result<(Vec<Vec<u32>>, Vec<std::time::Duration>), String> {
+        let (seqs, contexts) = self.prefilled(prompts)?;
+        self.rounds_on(seqs, contexts, count, on_round)
+    }
+
+    /// GitHub #820: [`generate`](Self::generate) through the deferred round
+    /// the server's leaf runs (`step::decode_program_round_deferred`), each
+    /// round's rows written when the round asks for them, as `rows` says:
+    /// after the graph's launch on a load whose graphs hold the n-gram gate,
+    /// so the graph waits for them on the card.
+    ///
+    /// Test-only: its caller, `tests/ngram_gate_gpu.rs`, is an integration
+    /// test outside the crate. No serving path calls it.
+    #[doc(hidden)]
+    pub fn generate_deferred(
+        &mut self,
+        prompts: &[Vec<u32>],
+        count: usize,
+        rows: DeferredRows,
+    ) -> Result<Vec<Vec<u32>>, String> {
+        let (mut seqs, mut contexts) = self.prefilled(prompts)?;
+        let mut out = vec![Vec::with_capacity(count); seqs.len()];
+        for round in 0..count {
+            let pending: Vec<[u32; 1]> = seqs
+                .iter()
+                .map(|seq| seq.pending_token().map(|t| [t as u32]).ok_or("a lane has no pending token"))
+                .collect::<Result<_, _>>()?;
+            let table = &self.table;
+            let mut fill = |out: &mut [u8]| -> Result<(), String> {
+                rows.before(round)?;
+                let mut lanes: Vec<(&mut NgramContext, &[u32])> =
+                    contexts.iter_mut().zip(pending.iter()).map(|(c, t)| (c, &t[..])).collect();
+                table.begin_batch(&mut lanes)?.finish(out)
+            };
+            let mut handles: Vec<_> = seqs.iter_mut().collect();
+            let draws: Vec<LaneDraw<'_>> = (0..handles.len()).map(|_| LaneDraw::free(SamplingParams::greedy())).collect();
+            let drawn = decode_program_round_deferred(&self.model, &self.pool, &mut handles, &draws, &mut fill)?;
+            for (lane, drawn) in drawn.into_iter().enumerate() {
+                out[lane].push(drawn.token as u32);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Each prompt prefilled on a sequence of its own, with its n-gram
+    /// context at its end.
+    fn prefilled(&self, prompts: &[Vec<u32>]) -> Result<(Vec<crate::seq::Seq<'_>>, Vec<NgramContext>), String> {
         if prompts.is_empty() || prompts.len() > self.options.decode_lanes as usize {
             return Err(format!("{} prompts on {} lanes", prompts.len(), self.options.decode_lanes));
         }
@@ -1125,7 +1198,7 @@ impl FlashNextEngine {
             seqs.push(seq);
             contexts.push(context);
         }
-        self.rounds_on(seqs, contexts, count, on_round)
+        Ok((seqs, contexts))
     }
 
     /// GitHub #564: [`generate_with_logits`](Self::generate_with_logits) on
@@ -1224,6 +1297,36 @@ impl FlashNextEngine {
         drafter: Option<&mut dyn FnMut(usize, &[u32], u32) -> Vec<u32>>,
         on_round: Option<&mut dyn FnMut(RoundLogits<'_>)>,
     ) -> Result<SpeculativeRun<'_>, String> {
+        self.generate_speculative_under(prompts, count, SamplingParams::greedy(), drafter, on_round)
+    }
+
+    /// GitHub #816 (#815's): [`generate_speculative`](Self::generate_speculative)
+    /// whose lanes draw under `sampling` -- the prompt's last token and every
+    /// round's -- rather than greedily.
+    ///
+    /// Test-only: `tests/flash_next_speculative_gpu.rs` holds a sampling lane
+    /// on a DFlash2 load to the drafter's fixed draft with it. No serving path
+    /// calls it.
+    #[doc(hidden)]
+    pub fn generate_speculative_sampling(
+        &self,
+        prompts: &[Vec<u32>],
+        count: usize,
+        sampling: SamplingParams,
+        drafter: Option<&mut dyn FnMut(usize, &[u32], u32) -> Vec<u32>>,
+    ) -> Result<SpeculativeRun<'_>, String> {
+        self.generate_speculative_under(prompts, count, sampling, drafter, None)
+    }
+
+    /// The speculative run of `prompts`, each lane drawing under `sampling`.
+    fn generate_speculative_under(
+        &self,
+        prompts: &[Vec<u32>],
+        count: usize,
+        sampling: SamplingParams,
+        drafter: Option<&mut dyn FnMut(usize, &[u32], u32) -> Vec<u32>>,
+        on_round: Option<&mut dyn FnMut(RoundLogits<'_>)>,
+    ) -> Result<SpeculativeRun<'_>, String> {
         self.options.speculation.ok_or("this engine was loaded without speculation")?;
         if prompts.is_empty() || prompts.len() > self.options.decode_lanes as usize {
             return Err(format!("{} prompts on {} lanes", prompts.len(), self.options.decode_lanes));
@@ -1236,11 +1339,33 @@ impl FlashNextEngine {
             let mut rows = vec![0u8; prompt.len() * self.table.token_bytes()];
             self.table.stage(&mut context, prompt, &mut rows)?;
             let ids: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
-            prefill_flash_next(&self.model, &self.pool, &mut seq, &ids, 0, None, false, SamplingParams::greedy(), &[], Redirect::NONE, &rows, None, None, None)?;
+            prefill_flash_next(&self.model, &self.pool, &mut seq, &ids, 0, None, false, sampling, &[], Redirect::NONE, &rows, None, None, None)?;
             seqs.push(seq);
             contexts.push(context);
         }
-        self.speculative_on(seqs, contexts, count, drafter, on_round)
+        self.speculative_on(seqs, contexts, count, sampling, drafter, on_round, None)
+    }
+
+    /// GitHub #820: [`generate_speculative`](Self::generate_speculative)
+    /// with the load's own drafts, every round through the deferred round the
+    /// server's leaf runs (`step::decode_flash_next_verify_deferred`, and
+    /// `step::decode_program_round_deferred` for a one-token round), each
+    /// round's rows written when the round asks for them, as `rows` says:
+    /// after the pass's launch on a load whose verify graphs hold the n-gram
+    /// gate, so the pass waits for them on the card.
+    ///
+    /// Test-only: its caller, `tests/ngram_gate_gpu.rs`, is an integration
+    /// test outside the crate. No serving path calls it.
+    #[doc(hidden)]
+    pub fn generate_speculative_deferred(
+        &self,
+        prompts: &[Vec<u32>],
+        count: usize,
+        rows: DeferredRows,
+    ) -> Result<SpeculativeRun<'_>, String> {
+        self.options.speculation.ok_or("this engine was loaded without speculation")?;
+        let (seqs, contexts) = self.prefilled(prompts)?;
+        self.speculative_on(seqs, contexts, count, SamplingParams::greedy(), None, None, Some(rows))
     }
 
     /// GitHub #564: [`generate_speculative_with_logits`](Self::generate_speculative_with_logits)
@@ -1262,18 +1387,23 @@ impl FlashNextEngine {
     ) -> Result<SpeculativeRun<'p>, String> {
         self.options.speculation.ok_or("this engine was loaded without speculation")?;
         self.check_standing(sequences.len(), contexts.len())?;
-        self.speculative_on(sequences, contexts, count, drafter, on_round)
+        self.speculative_on(sequences, contexts, count, SamplingParams::greedy(), drafter, on_round, None)
     }
 
     /// The speculative rounds over standing sequences until every lane has
-    /// `count` tokens.
+    /// `count` tokens, each lane drawing under `sampling`; with `deferred`,
+    /// every round through the deferred round
+    /// ([`generate_speculative_deferred`](Self::generate_speculative_deferred)).
+    #[allow(clippy::too_many_arguments)]
     fn speculative_on<'p>(
         &'p self,
         mut seqs: Vec<crate::seq::Seq<'p>>,
         mut contexts: Vec<NgramContext>,
         count: usize,
+        sampling: SamplingParams,
         mut drafter: Option<&mut dyn FnMut(usize, &[u32], u32) -> Vec<u32>>,
         on_round: Option<&mut dyn FnMut(RoundLogits<'_>)>,
+        deferred: Option<DeferredRows>,
     ) -> Result<SpeculativeRun<'p>, String> {
         let speculation = self.options.speculation.ok_or("this engine was loaded without speculation")?;
         let lanes = seqs.len();
@@ -1304,21 +1434,44 @@ impl FlashNextEngine {
                 .all(|&i| seqs[i].stats().position + u64::from(written) <= u64::from(self.options.max_context_tokens));
             let mut round = Vec::with_capacity(active.len());
             if window == 0 || !fits {
-                let mut rows = vec![0u8; active.len() * self.table.token_bytes()];
                 let mut lane_contexts: Vec<NgramContext> = active.iter().map(|&i| contexts[i].clone()).collect();
-                {
-                    let mut batch: Vec<(&mut NgramContext, &[u32])> = lane_contexts
-                        .iter_mut()
-                        .zip(&anchors)
-                        .map(|(c, t)| (c, std::slice::from_ref(t)))
-                        .collect();
-                    self.table.begin_batch(&mut batch)?.finish(&mut rows)?;
-                }
                 let mut handles: Vec<_> =
                     seqs.iter_mut().enumerate().filter(|(i, _)| active.contains(i)).map(|(_, s)| s).collect();
-                let greedy = vec![(SamplingParams::greedy(), &[][..]); handles.len()];
-                let read = logits.round(active.len());
-                let emitted = decode_flash_next(&self.model, &self.pool, &mut handles, &greedy, &rows, read)?;
+                let emitted = match deferred {
+                    None => {
+                        let mut rows = vec![0u8; active.len() * self.table.token_bytes()];
+                        {
+                            let mut batch: Vec<(&mut NgramContext, &[u32])> = lane_contexts
+                                .iter_mut()
+                                .zip(&anchors)
+                                .map(|(c, t)| (c, std::slice::from_ref(t)))
+                                .collect();
+                            self.table.begin_batch(&mut batch)?.finish(&mut rows)?;
+                        }
+                        let lanes = vec![(sampling, &[][..]); handles.len()];
+                        let read = logits.round(active.len());
+                        decode_flash_next(&self.model, &self.pool, &mut handles, &lanes, &rows, read)?
+                    }
+                    Some(deferred) => {
+                        let index = rounds.len();
+                        let table = &self.table;
+                        let mut fill = |out: &mut [u8]| -> Result<(), String> {
+                            deferred.before(index)?;
+                            let mut batch: Vec<(&mut NgramContext, &[u32])> = lane_contexts
+                                .iter_mut()
+                                .zip(&anchors)
+                                .map(|(c, t)| (c, std::slice::from_ref(t)))
+                                .collect();
+                            table.begin_batch(&mut batch)?.finish(out)
+                        };
+                        let draws: Vec<LaneDraw<'_>> =
+                            (0..handles.len()).map(|_| LaneDraw::free(sampling)).collect();
+                        decode_program_round_deferred(&self.model, &self.pool, &mut handles, &draws, &mut fill)?
+                            .into_iter()
+                            .map(|drawn| (drawn.token, drawn.probability))
+                            .collect()
+                    }
+                };
                 logits.hand(&active, 1);
                 for ((&lane, (token, _)), context) in active.iter().zip(emitted).zip(lane_contexts) {
                     out[lane].push(token as u32);
@@ -1350,18 +1503,12 @@ impl FlashNextEngine {
                         tokens
                     })
                     .collect();
-                let mut rows = vec![0u8; active.len() * columns * self.table.token_bytes()];
-                {
-                    let mut scratch: Vec<NgramContext> = active.iter().map(|&i| contexts[i].clone()).collect();
-                    let mut batch: Vec<(&mut NgramContext, &[u32])> =
-                        scratch.iter_mut().zip(&column_tokens).map(|(c, t)| (c, &t[..])).collect();
-                    self.table.begin_batch(&mut batch)?.finish(&mut rows)?;
-                }
+                let mut scratch: Vec<NgramContext> = active.iter().map(|&i| contexts[i].clone()).collect();
                 let lanes: Vec<VerifyLane<'_>> = active
                     .iter()
                     .zip(&drafts)
                     .map(|(&i, d)| VerifyLane {
-                        sampling: SamplingParams::greedy(),
+                        sampling,
                         remaining_tokens: (count - out[i].len()) as u32,
                         stop_ids: &[],
                         drafts: d,
@@ -1370,8 +1517,29 @@ impl FlashNextEngine {
                     .collect();
                 let mut handles: Vec<_> =
                     seqs.iter_mut().enumerate().filter(|(i, _)| active.contains(i)).map(|(_, s)| s).collect();
-                let read = logits.round(active.len() * columns);
-                let runs = decode_flash_next_verify(&self.model, &self.pool, &mut handles, &lanes, window, &rows, read)?;
+                let runs = match deferred {
+                    None => {
+                        let mut rows = vec![0u8; active.len() * columns * self.table.token_bytes()];
+                        {
+                            let mut batch: Vec<(&mut NgramContext, &[u32])> =
+                                scratch.iter_mut().zip(&column_tokens).map(|(c, t)| (c, &t[..])).collect();
+                            self.table.begin_batch(&mut batch)?.finish(&mut rows)?;
+                        }
+                        let read = logits.round(active.len() * columns);
+                        decode_flash_next_verify(&self.model, &self.pool, &mut handles, &lanes, window, &rows, read)?
+                    }
+                    Some(deferred) => {
+                        let index = rounds.len();
+                        let table = &self.table;
+                        let mut fill = |out: &mut [u8]| -> Result<(), String> {
+                            deferred.before(index)?;
+                            let mut batch: Vec<(&mut NgramContext, &[u32])> =
+                                scratch.iter_mut().zip(&column_tokens).map(|(c, t)| (c, &t[..])).collect();
+                            table.begin_batch(&mut batch)?.finish(out)
+                        };
+                        decode_flash_next_verify_deferred(&self.model, &self.pool, &mut handles, &lanes, window, &mut fill)?
+                    }
+                };
                 logits.hand(&active, columns);
                 for (&lane, run) in active.iter().zip(runs) {
                     let committed: Vec<u32> = run.tokens.iter().map(|&t| t as u32).collect();

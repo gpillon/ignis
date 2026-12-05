@@ -270,8 +270,9 @@ and the window a profile gives the model's MTP head (2 under `rtx5090`) is the
 head's. Add `--qwen435ba3b-spec-draft-tokens N`, N from 1 to 7 (7 drafts the
 most a round), or `--spec-draft-tokens N` for every model. A switch from the
 27B drops a DFlash2 named with no window or with the 27B's past 7, and a live
-change that names it so is refused naming the same flags. A start whose
-drafter file is missing or another model's is refused naming the file: put
+change that names it so is refused naming the same flags. A start or a switch
+whose drafter file is missing, incomplete or another model's is refused before
+anything loads, as `ignis.model.dflash2_drafter_refused`, naming the file: put
 `qwen4_35b_a3b_dflash2_nvfp4-v2.ninfer` beside the artifact, use a `.ignis`
 file that holds the `dflash2` part, or draft with the head
 ([Qwen4-35B-A3B's two drafters](concepts/speculative-decoding.md#qwen4-35b-a3bs-two-drafters)).
@@ -968,6 +969,17 @@ On a 5090 the MTP head pays at one active request and costs 7-15% at two or
 three lanes. It is off by default there; leave it off when several agents
 decode together, or use `--spec-draft-rows 3`
 ([Flash-Next speculation](configuration/flash-next-mtp.md)).
+
+### A Flash-Next answer pauses, then goes on
+
+The disk under the artifact stopped answering while a decode round waited for
+its n-gram rows: from 0.11.3 the round has already started on the card and
+waits there for the rows as long as the disk takes, then goes on, so the
+request pauses and does not fail. Something else saturating the disk, or a
+failing drive, causes it. Holding more rows in RAM (`--ngram-hot-bytes`) reads
+the disk less. A read that fails outright ends the requests decoding in that
+round with an error: the `ignis.runtime.leaf_error` line names the n-gram rows
+and the read ([n-gram cache](configuration/ngram-cache.md#the-rows-of-a-decode-round)).
 
 ### Flash-Next prefill is slow with the n-gram table on disk
 
