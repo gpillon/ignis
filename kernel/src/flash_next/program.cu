@@ -1456,6 +1456,11 @@ int32_t run_round(ignis_model *model, FlashNextModel &fn, const Context &ctx, ui
           0) {
     return -1;
   }
+  // GitHub #820: a graph captured with the mapped hand-back hands its draws back last (ngram_gate.h).
+  if (fn.ngram_gate.publish(static_cast<const int32_t *>(model->sampling_decode_out->p), width, stream) != 0) {
+    *error = std::string("the mapped draw: ") + ngram_gate_error();
+    return -1;
+  }
   return 0;
 }
 
@@ -1549,6 +1554,9 @@ int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
   // asked for first.
   const bool gated = use_graph && fn.ngram_gate.gated();
   const bool rows_after_launch = gated && source != nullptr;
+  // And one captured with the mapped hand-back returns its draws there, unless the round's logits are
+  // copied out: that round waits for its stream as before.
+  const bool published = use_graph && fn.ngram_gate.publishes() && options->out_logits == nullptr;
   std::vector<uint8_t> sourced;
   const uint8_t *host_rows = options->ngram_rows;
   if (source != nullptr && !rows_after_launch) {
@@ -1559,8 +1567,8 @@ int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
     host_rows = sourced.data();
   }
   uint64_t ticket = 0;
-  if (gated) {
-    // The previous round's graph is done with the block: its host synchronized.
+  if (gated || published) {
+    // The previous round's graph is done with the block: its host saw its draws, or synchronized.
     ticket = fn.ngram_gate.begin();
     if (!rows_after_launch) {
       std::memcpy(fn.ngram_gate.rows(), host_rows, ngram_bytes);
@@ -1640,11 +1648,12 @@ int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
     Views views = views_of(fn, pool);
     ok = run_round(model, fn, views.ctx, width, constrained, &error) == 0;
   }
-  // GitHub #820: the rows from the source while the graph's first layers run -- the driver's queue
-  // flushed first, so the graph starts now rather than at the next submission -- delivered, or the
-  // ticket aborted (the gate then zeroes the device's rows, and the round fails below).
+  // GitHub #820: a host that will not block in a synchronize flushes the driver's queue once, so the
+  // graph starts now rather than at the next submission; then the rows from the source while the
+  // graph's first layers run, delivered, or the ticket aborted (the gate then zeroes the device's
+  // rows, and the round fails below).
+  if (ok && (rows_after_launch || published) && cudaStreamQuery(stream) == cudaErrorNotReady) (void)cudaGetLastError();
   if (rows_after_launch) {
-    if (ok && cudaStreamQuery(stream) == cudaErrorNotReady) (void)cudaGetLastError();
     if (ok && source->fill(source->context, fn.ngram_gate.rows(), ngram_bytes) == 0) {
       fn.ngram_gate.deliver(ticket);
     } else {
@@ -1670,12 +1679,19 @@ int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
                                          cudaMemcpyDeviceToHost, stream),
                          "copying the logits", &error));
   std::vector<int32_t> successors(batch_size, -1);
-  ok = ok &&
-       check_cuda(cudaMemcpyAsync(successors.data(), model->sampling_decode_out->p, batch_size * sizeof(int32_t),
-                                  cudaMemcpyDeviceToHost, stream),
-                  "copying the drawn ids", &error);
-  fn.gpu_clock.end(stream);
-  ok = ok && check_cuda(cudaStreamSynchronize(stream), "the round's synchronize", &error);
+  if (published && ok) {
+    fn.gpu_clock.end(stream);
+    // The graph's last kernel wrote the draws, then the ticket: every node before it is done.
+    ok = fn.ngram_gate.await_drawn(ticket, stream, &error) == 0;
+    if (ok) std::copy(fn.ngram_gate.drawn_ids(), fn.ngram_gate.drawn_ids() + batch_size, successors.begin());
+  } else {
+    ok = ok &&
+         check_cuda(cudaMemcpyAsync(successors.data(), model->sampling_decode_out->p, batch_size * sizeof(int32_t),
+                                    cudaMemcpyDeviceToHost, stream),
+                    "copying the drawn ids", &error);
+    fn.gpu_clock.end(stream);
+    ok = ok && check_cuda(cudaStreamSynchronize(stream), "the round's synchronize", &error);
+  }
   fn.gpu_clock.add();
   // The rows the gate let through were this round's, or the round fails.
   if (ok && gated) {
@@ -1744,9 +1760,10 @@ int32_t capture_decode_graphs(ignis_model *model, ignis_seq_pool *pool, uint32_t
     *error = std::string("ignis_decode_graph_capture: ignis_residency_join: ") + ignis_residency_last_error();
     return -1;
   }
-  // GitHub #820: the n-gram gate (ngram_gate.h), its block sized for the load's widest call (a
-  // verify round's columns too, capture_verify_graphs); a block that cannot be made leaves the
-  // graphs without it, their rounds staging their rows as before, never the capture failed.
+  // GitHub #820: the n-gram gate and the mapped hand-backs (ngram_gate.h), their block sized for the
+  // load's widest call (a verify round's columns too, capture_verify_graphs); a block that cannot be
+  // made leaves the graphs without them, their rounds staging their rows and synchronizing as
+  // before, never the capture failed.
   bool gate = true;
   {
     std::string why;
@@ -1756,7 +1773,8 @@ int32_t capture_decode_graphs(ignis_model *model, ignis_seq_pool *pool, uint32_t
       *error = "ignis_decode_graph_capture: " + why;
     }
   }
-  fn.ngram_gate.set_captured(gate);
+  // The mapped hand-back rides the same block.
+  fn.ngram_gate.set_captured(gate, gate);
   for (uint32_t width = 1; width <= fn.decode_lanes; ++width) {
     std::string failure;
     cudaGraph_t graph = nullptr;
@@ -1764,7 +1782,7 @@ int32_t capture_decode_graphs(ignis_model *model, ignis_seq_pool *pool, uint32_t
     bool ok = check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture",
                          &failure);
     if (ok) {
-      fn.ngram_gate.arm(gate);
+      fn.ngram_gate.arm(gate, gate);
       ok = run_round(model, fn, views.ctx, width, /*constrained=*/false, &failure) == 0;
       fn.ngram_gate.disarm();
       if (!ok) {

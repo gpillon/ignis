@@ -89,8 +89,18 @@ int32_t run_pass(ignis_model *model, FlashNextModel &fn, const Context &ctx, con
     *error = std::string("the head: ") + fn_last_error();
     return -1;
   }
-  return verify::accept(state, fn.g, width, window, model->sampling_decode_logits->p, model->sampling_decode_configs->p,
-                        stream, error);
+  if (verify::accept(state, fn.g, width, window, model->sampling_decode_logits->p, model->sampling_decode_configs->p,
+                     stream, error) != 0) {
+    return -1;
+  }
+  // GitHub #820: a pass graph captured with the mapped hand-back hands its accept back last
+  // (ngram_gate.h).
+  if (fn.ngram_gate.publish_accept(static_cast<const int32_t *>(state.licensed->p), width * (window + 1),
+                                   static_cast<const int32_t *>(state.accepted->p), width, stream) != 0) {
+    *error = std::string("the mapped accept: ") + ngram_gate_error();
+    return -1;
+  }
+  return 0;
 }
 
 // The MTP head's drafting between the fold and the restore (spec flash-next/07 phase D): the
@@ -190,10 +200,20 @@ int32_t run_commit(ignis_model *model, FlashNextModel &fn, const Context &ctx, c
   }
   // GitHub #814: a DFlash2 load's committed columns join their windows, and the next round is drafted
   // from each lane's new pending token at its new frontier (dflash2.h).
-  return fn.dflash2 == nullptr
-             ? 0
-             : dflash2::append_and_propose(*model, fn, ctx.pool, width, window,
-                                           static_cast<const int32_t *>(state.commit->p), error);
+  if (fn.dflash2 != nullptr && dflash2::append_and_propose(*model, fn, ctx.pool, width, window,
+                                                           static_cast<const int32_t *>(state.commit->p), error) != 0) {
+    return -1;
+  }
+  // GitHub #820: a commit graph captured with the mapped hand-back hands the next round's drafts back
+  // last (ngram_gate.h): the MTP head's, the DFlash2 drafter's, none on a load without a drafter.
+  const int32_t *drafts = fn.mtp != nullptr        ? static_cast<const int32_t *>(state.drafts_out->p)
+                          : fn.dflash2 != nullptr ? static_cast<const int32_t *>(fn.dflash2->round.drafts->p)
+                                                  : nullptr;
+  if (fn.ngram_gate.publish_drafts(drafts, drafts == nullptr ? 0 : width * window, model->stream) != 0) {
+    *error = std::string("the mapped drafts: ") + ngram_gate_error();
+    return -1;
+  }
+  return 0;
 }
 
 // Begins a capture, runs `body`, ends it and instantiates. A failure leaves *exec null.
@@ -231,12 +251,14 @@ int32_t capture_verify_graphs(ignis_model *model, ignis_seq_pool *pool, std::str
   verify::Sections sections;
   if (!verify::sections_of(*pool, fn.g, gdn_layers_of(fn), &sections, error)) return -1;
   cudaStream_t stream = model->stream;
-  // GitHub #820: the pass takes the n-gram gate as the decode graphs just did (capture_decode_graphs
-  // made its block, sized for these columns too); the commit reads no n-gram rows.
+  // GitHub #820: the pass takes the n-gram gate and both graphs the mapped hand-backs as the decode
+  // graphs just did (capture_decode_graphs made their block, sized for these columns too); the
+  // commit reads no n-gram rows.
   const bool gate = fn.ngram_gate.gated();
-  const auto gated_pass = [&](uint32_t width, std::string *failure) {
-    fn.ngram_gate.arm(gate);
-    const int32_t rc = run_pass(model, fn, views.ctx, sections, width, failure);
+  const bool publish = fn.ngram_gate.publishes();
+  const auto armed = [&](bool with_gate, auto body) {
+    fn.ngram_gate.arm(with_gate, publish);
+    const int32_t rc = body();
     fn.ngram_gate.disarm();
     return rc;
   };
@@ -250,13 +272,14 @@ int32_t capture_verify_graphs(ignis_model *model, ignis_seq_pool *pool, std::str
     if (state.window(width) == 0) continue;
     std::string failure;
     const bool ok =
-        capture(stream, fn, &state.pass_exec[at], &failure, [&] { return gated_pass(width, &failure); }) &&
+        capture(stream, fn, &state.pass_exec[at], &failure,
+                [&] { return armed(gate, [&] { return run_pass(model, fn, views.ctx, sections, width, &failure); }); }) &&
         capture(stream, fn, &state.commit_exec[at], &failure,
-                [&] { return run_commit(model, fn, views.ctx, sections, width, &failure); });
+                [&] { return armed(false, [&] { return run_commit(model, fn, views.ctx, sections, width, &failure); }); });
     state.ready[at] = ok;
     if (!ok) *error = "width " + std::to_string(width) + " verify: " + failure;
   }
-  fn.ngram_gate.set_verify_captured(gate);
+  fn.ngram_gate.set_verify_captured(gate, publish);
   return 0;
 }
 
@@ -356,6 +379,9 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
   // before it, a source's asked for first.
   const bool gated = use_graph && fn.ngram_gate.verify_gated();
   const bool rows_after_launch = gated && source != nullptr;
+  // And with the mapped hand-backs the pass returns its accept there and the commit the next drafts,
+  // unless the round's logits are copied out: that round waits for its stream as before.
+  const bool published = use_graph && fn.ngram_gate.verify_publishes() && options->out_logits == nullptr;
   std::vector<uint8_t> sourced;
   const uint8_t *host_rows = options->ngram_rows;
   if (source != nullptr && !rows_after_launch) {
@@ -366,8 +392,9 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
     host_rows = sourced.data();
   }
   uint64_t ticket = 0;
-  if (gated) {
-    // The previous round's graphs are done with the block: its host synchronized.
+  if (gated || published) {
+    // The previous round's graphs are done with the block: its host saw their hand-backs, or
+    // synchronized.
     ticket = fn.ngram_gate.begin();
     if (!rows_after_launch) {
       std::memcpy(fn.ngram_gate.rows(), host_rows, ngram_bytes);
@@ -408,11 +435,12 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
   } else {
     ok = run_pass(model, fn, views.ctx, sections, width, &error) == 0;
   }
-  // GitHub #820: every column's rows from the source while the pass's first layers run -- the
-  // driver's queue flushed first, so the pass starts now -- delivered, or the ticket aborted (the
-  // gate then zeroes the device's rows, and the round fails below).
+  // GitHub #820: a host that will not block in a synchronize flushes the driver's queue once, so the
+  // pass starts now; then every column's rows from the source while the pass's first layers run,
+  // delivered, or the ticket aborted (the gate then zeroes the device's rows, and the round fails
+  // below).
+  if (ok && (rows_after_launch || published) && cudaStreamQuery(stream) == cudaErrorNotReady) (void)cudaGetLastError();
   if (rows_after_launch) {
-    if (ok && cudaStreamQuery(stream) == cudaErrorNotReady) (void)cudaGetLastError();
     if (ok && source->fill(source->context, fn.ngram_gate.rows(), ngram_bytes) == 0) {
       fn.ngram_gate.deliver(ticket);
     } else {
@@ -422,21 +450,31 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
     }
   }
   std::vector<int32_t> licensed(rows, 0), accepted(batch_size, 0);
-  // The round's logits copy (GitHub #329 item 5): every column's row, read before the commit, whose
-  // MTP head writes its own logits into the same buffer.
-  ok = ok && (options->out_logits == nullptr ||
-              check_cuda(cudaMemcpyAsync(options->out_logits, model->sampling_decode_logits->p,
-                                         rows * static_cast<std::size_t>(g.vocab) * sizeof(uint16_t),
-                                         cudaMemcpyDeviceToHost, stream),
-                         "reading the logits", &error));
-  ok = ok &&
-       check_cuda(cudaMemcpyAsync(licensed.data(), state.licensed->p, rows * sizeof(int32_t), cudaMemcpyDeviceToHost,
-                                  stream),
-                  "reading the licensed tokens", &error) &&
-       check_cuda(cudaMemcpyAsync(accepted.data(), state.accepted->p, lane_bytes, cudaMemcpyDeviceToHost, stream),
-                  "reading the accepted counts", &error);
-  fn.gpu_clock.end(stream);
-  ok = ok && check_cuda(cudaStreamSynchronize(stream), "the pass's synchronize", &error);
+  if (published && ok) {
+    fn.gpu_clock.end(stream);
+    // The pass's last kernel wrote its accept, then the ticket: every node before it is done.
+    ok = fn.ngram_gate.await_accepted(ticket, stream, &error) == 0;
+    if (ok) {
+      std::copy(fn.ngram_gate.licensed(), fn.ngram_gate.licensed() + rows, licensed.begin());
+      std::copy(fn.ngram_gate.accepted(), fn.ngram_gate.accepted() + batch_size, accepted.begin());
+    }
+  } else {
+    // The round's logits copy (GitHub #329 item 5): every column's row, read before the commit, whose
+    // MTP head writes its own logits into the same buffer.
+    ok = ok && (options->out_logits == nullptr ||
+                check_cuda(cudaMemcpyAsync(options->out_logits, model->sampling_decode_logits->p,
+                                           rows * static_cast<std::size_t>(g.vocab) * sizeof(uint16_t),
+                                           cudaMemcpyDeviceToHost, stream),
+                           "reading the logits", &error));
+    ok = ok &&
+         check_cuda(cudaMemcpyAsync(licensed.data(), state.licensed->p, rows * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                    stream),
+                    "reading the licensed tokens", &error) &&
+         check_cuda(cudaMemcpyAsync(accepted.data(), state.accepted->p, lane_bytes, cudaMemcpyDeviceToHost, stream),
+                    "reading the accepted counts", &error);
+    fn.gpu_clock.end(stream);
+    ok = ok && check_cuda(cudaStreamSynchronize(stream), "the pass's synchronize", &error);
+  }
   fn.gpu_clock.add();
   // The rows the gate let through were this round's, or the round fails.
   if (ok && gated) {
@@ -508,18 +546,27 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
   }
   if (ok && use_graph) {
     ok = check_cuda(cudaGraphLaunch(state.commit_exec[at], stream), "cudaGraphLaunch(verify commit)", &error);
+    // A host that will not block in a synchronize flushes the driver's queue once (GitHub #820).
+    if (ok && published && cudaStreamQuery(stream) == cudaErrorNotReady) (void)cudaGetLastError();
   } else if (ok) {
     ok = run_commit(model, fn, views.ctx, sections, width, &error) == 0;
   }
-  ok = ok && (!mtp || check_cuda(cudaMemcpyAsync(next_drafts.data(), state.drafts_out->p,
-                                                 next_drafts.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream),
-                                 "reading the drafts", &error));
-  ok = ok && (fn.dflash2 == nullptr ||
-              check_cuda(cudaMemcpyAsync(next_drafts.data(), fn.dflash2->round.drafts->p,
-                                         next_drafts.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream),
-                         "reading the DFlash2 drafts", &error));
-  fn.gpu_clock.end(stream);
-  ok = ok && check_cuda(cudaStreamSynchronize(stream), "the commit's synchronize", &error);
+  if (published && ok) {
+    fn.gpu_clock.end(stream);
+    // The commit's last kernel wrote the next drafts, then the ticket: every node before it is done.
+    ok = fn.ngram_gate.await_drawn(ticket, stream, &error) == 0;
+    if (ok) std::copy(fn.ngram_gate.drafts(), fn.ngram_gate.drafts() + next_drafts.size(), next_drafts.begin());
+  } else {
+    ok = ok && (!mtp || check_cuda(cudaMemcpyAsync(next_drafts.data(), state.drafts_out->p,
+                                                   next_drafts.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream),
+                                   "reading the drafts", &error));
+    ok = ok && (fn.dflash2 == nullptr ||
+                check_cuda(cudaMemcpyAsync(next_drafts.data(), fn.dflash2->round.drafts->p,
+                                           next_drafts.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream),
+                           "reading the DFlash2 drafts", &error));
+    fn.gpu_clock.end(stream);
+    ok = ok && check_cuda(cudaStreamSynchronize(stream), "the commit's synchronize", &error);
+  }
   fn.gpu_clock.add();
   if (!ok) return fail(error);
 
