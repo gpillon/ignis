@@ -24,7 +24,7 @@ def strings(value):
 
 with open(os.path.join(d, "cases.json"), encoding="utf-8") as f:
     cases = json.load(f)
-recorded = [case for group in ("chat", "tools", "parse") for case in cases[group]]
+recorded = [case for group in ("chat", "tools", "images", "parse") for case in cases[group]]
 texts = [s for case in recorded for s in strings(case)]
 full = Tokenizer.from_file(published)
 texts += [full.decode(case["ids"], skip_special_tokens=False) for case in recorded if "ids" in case]

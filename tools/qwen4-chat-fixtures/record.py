@@ -1,4 +1,4 @@
-"""Record the expected token ids of Qwen4-35B-A3B's chat format (#802, #803) from the published encoder.
+"""Record the expected token ids of Qwen4-35B-A3B's chat format (#802, #803, #827) from the published encoder.
 
 Reference: Qwen/Qwen4-35B-A3B @ 849378c8db0d4537b7c6731738147378729d8920, `encoding_qwen4.py` (sha256 checked below).
   python -I -B record.py <download dir> <out.json>      # fresh venv with tiktoken==0.14.0; run from any other directory
@@ -35,7 +35,9 @@ TOOLS = [
 ]
 three = [call("call_a", "read_file", '{"path": "a.rs", "limit": 20}'), call("call_b", "bash", '{"command": "ls -la", "opts": {"x": [1, 2.5, null, true]}}'),
          call("call_c", "read_file", '{"path": "c.txt"}')]
-chat, tools_c = [], []
+I = lambda name: {"type": "image_url", "image_url": {"url": name}}     # a file of vision_canary/; the encoder reads no picture
+P = lambda t: {"type": "text", "text": t}
+chat, tools_c, images = [], [], []
 def case(where, name, messages, tools=None, **kw): where.append({"name": name, "messages": messages, "tools": tools, "kw": kw})
 
 # ---- #802: text chat
@@ -77,6 +79,18 @@ NUMBERS = [{"type": "function", "function": {"name": "scale", "description": "Sc
 case(tools_c, "a_tool_with_decimal_numbers_in_its_schema", [U("Scale it")], NUMBERS)
 case(tools_c, "a_tool_without_parameters", [U("What time is it?")], [{"type": "function", "function": {"name": "now", "description": "The time"}}])
 
+# ---- #827: pictures. The encoder writes each as one `<|image_pad|>`; record_images.py expands it.
+case(images, "one_image", [U([I("number.png"), P("What number is this?")])])
+case(images, "several_images", [U([P("Compare these: "), I("number.png"), I("colour.png"), P(" and "), I("circles.png")])])
+case(images, "an_image_between_two_texts", [S("Answer briefly."), U([P("First part. "), I("text.png"), P(" Second part.")])])
+case(images, "an_image_in_an_earlier_turn", [U([I("circles.png"), P("How many?")]), A("Three.", "I count them"), U("And what colour?")])
+case(images, "an_image_in_a_tool_result", [U("go"), A("", "r", [three[0]]), T([P("The screenshot: "), I("text.png")], "call_a")], TOOLS)
+case(images, "images_in_tool_results_out_of_order", [U("go"), A("Let me look.", "r", three), T([I("circles.png")], "call_c"),
+     T([P("A"), I("number.png")], "call_a"), T([I("colour.png"), P("B")], "call_b")], TOOLS)
+case(images, "image_tokens_quoted_beside_an_image", [U([P("Explain <|vision_start|><|image_pad|><|vision_end|> and "), I("colour.png")])])
+case(images, "an_image_in_an_answer_stops_the_trim", [U("q"), A([P("\n  a  "), I("colour.png"), P("  b \n")], "r"), A([I("colour.png"), P("\n c \n")]), U("ok")])
+case(images, "an_image_with_thinking_off", [U([I("colour.png"), P("Colour?")])], reasoning_effort="off")
+
 def ids_of(segs): return [i for text, special in segs for i in tok.tokenize_segment(text, allow_special=special)]
 # ---- parsing the model's output ids: (text, is_control) segments; reference = parse_assistant_response_ids
 parse = [
@@ -114,6 +128,6 @@ for name, segs in parse:
     except ValueError as e: r["error"] = str(e)
     parsed.append(r)
 doc = {"reference": {"repo": "Qwen/Qwen4-35B-A3B", "revision": REVISION, "file": "encoding_qwen4.py", "sha256": PINNED_SHA},
-       "chat": rec(chat), "tools": rec(tools_c), "parse": parsed}
+       "chat": rec(chat), "tools": rec(tools_c), "images": rec(images), "parse": parsed}
 json.dump(doc, open(out_path, "w", encoding="utf-8", newline="\n"), ensure_ascii=False, indent=1)
-print("chat", len(chat), "tools", len(tools_c), "parse", len(parsed))
+print("chat", len(chat), "tools", len(tools_c), "images", len(images), "parse", len(parsed))

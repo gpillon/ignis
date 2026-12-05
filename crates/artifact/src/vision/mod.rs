@@ -427,6 +427,23 @@ fn check_budget(budget: Budget, limit: u64, requested: u64) -> Result<(), Proces
     Ok(())
 }
 
+/// Expanded token ids with `media` placed: their types, positions and spans.
+fn lay_out(token_ids: Vec<u32>, frontiers: Vec<Option<u32>>, grids: &[Grid], media: Vec<PreparedMedia>) -> Result<PreparedPrompt, ProcessorError> {
+    let token_types = layout::token_types(&token_ids);
+    let (positions, spans, rope_delta) = layout::assign_positions(&token_types, grids)?;
+    let media = media
+        .into_iter()
+        .zip(spans)
+        .map(|(m, token_span)| MediaItem {
+            grid: m.grid,
+            token_span,
+            patches: m.patches,
+            content_digest: m.content_digest,
+        })
+        .collect();
+    Ok(PreparedPrompt { token_ids, token_types, positions, rope_delta, media, frontiers })
+}
+
 /// Prepares image prompts for one artifact frontend. Built once at load:
 /// construction validates the tokenizer's placeholder ids and reads the
 /// pixel bounds.
@@ -525,19 +542,7 @@ impl VisionProcessor {
         media: Vec<PreparedMedia>,
         boundaries: &[usize],
     ) -> Result<PreparedPrompt, ProcessorError> {
-        let options = &self.options;
-        check_budget(
-            Budget::EncodedBytes,
-            options.max_encoded_media_bytes,
-            media.iter().map(|m| m.encoded_bytes as u64).sum(),
-        )?;
-        check_budget(Budget::RawPatches, options.max_raw_patches, media.iter().map(|m| m.grid.raw_patches()).sum())?;
-        check_budget(
-            Budget::VisionTokens,
-            options.max_vision_tokens,
-            media.iter().map(|m| m.grid.vision_tokens()).sum(),
-        )?;
-        let grids: Vec<Grid> = media.iter().map(|m| m.grid).collect();
+        let grids = self.grids_of(&media)?;
         let expanded = layout::expand_placeholders(rendered, &grids, boundaries)?;
         let tokenize = |e: crate::ArtifactError| ProcessorError::Tokenize(e.to_string());
         // GitHub #647: the expanded prompt is encoded once, with its byte
@@ -555,19 +560,35 @@ impl VisionProcessor {
                 Ok(head.filter(|&n| n > 0).map(|n| n as u32))
             })
             .collect::<Result<_, ProcessorError>>()?;
-        let token_types = layout::token_types(&token_ids);
-        let (positions, spans, rope_delta) = layout::assign_positions(&token_types, &grids)?;
-        let media = media
-            .into_iter()
-            .zip(spans)
-            .map(|(m, token_span)| MediaItem {
-                grid: m.grid,
-                token_span,
-                patches: m.patches,
-                content_digest: m.content_digest,
-            })
-            .collect();
-        Ok(PreparedPrompt { token_ids, token_types, positions, rope_delta, media, frontiers })
+        lay_out(token_ids, frontiers, &grids, media)
+    }
+
+    /// [`Self::prepare_prompt`] of a prompt whose encoder gives token ids
+    /// (Qwen4-35B-A3B's, GitHub #827): each image stands in `tokens` as one
+    /// placeholder, expanded there, never by tokenizing the text again, where
+    /// a placeholder a message quotes would read as one. `frontiers` count
+    /// leading tokens, which the expansion moves.
+    pub fn place_media(&self, tokens: &[u32], media: Vec<PreparedMedia>, frontiers: &[Option<u32>]) -> Result<PreparedPrompt, ProcessorError> {
+        let grids = self.grids_of(&media)?;
+        let (token_ids, frontiers) = layout::expand_pad_tokens(tokens, &grids, frontiers)?;
+        lay_out(token_ids, frontiers, &grids, media)
+    }
+
+    /// The grids of a request's media, within the request's limits.
+    fn grids_of(&self, media: &[PreparedMedia]) -> Result<Vec<Grid>, ProcessorError> {
+        let options = &self.options;
+        check_budget(
+            Budget::EncodedBytes,
+            options.max_encoded_media_bytes,
+            media.iter().map(|m| m.encoded_bytes as u64).sum(),
+        )?;
+        check_budget(Budget::RawPatches, options.max_raw_patches, media.iter().map(|m| m.grid.raw_patches()).sum())?;
+        check_budget(
+            Budget::VisionTokens,
+            options.max_vision_tokens,
+            media.iter().map(|m| m.grid.vision_tokens()).sum(),
+        )?;
+        Ok(media.iter().map(|m| m.grid).collect())
     }
 
     /// [`Self::prepare_media`] for every image in prompt order, then
