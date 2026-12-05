@@ -1,6 +1,6 @@
 ---
 title: "Speculative decoding"
-description: "How DFlash2 and the MTP heads draft tokens that the model then verifies, the 27B's two drafters and how to choose, what acceptance means, how a draft is accepted under sampling, how the row budget is shared across lanes, and why Flash-Next's MTP is off on the RTX 5090."
+description: "How DFlash2 and the MTP heads draft tokens that the model then verifies, the 27B's and Qwen4-35B-A3B's two drafters and how to choose, what acceptance means, how a draft is accepted under sampling, how the row budget is shared across lanes, and why Flash-Next's MTP is off on the RTX 5090."
 sidebar:
   order: 5
 ---
@@ -488,11 +488,73 @@ It takes the same settings as Flash-Next's: 1 to 7 draft tokens (2 when you name
 none) and the row budget below. Greedy output with it on is the same as with it
 off, up to near-ties.
 
+## Qwen4-35B-A3B's two drafters
+
+From 0.11.3, Qwen4-35B-A3B drafts with its MTP head or with **DFlash2**, one per
+load, chosen at start with the 27B's settings. The head stays the default,
+where a profile turns drafting on; DFlash2 is opt-in:
+
+```sh
+ignis-server --qwen435ba3b-spec-backend dflash2 --qwen435ba3b-spec-draft-tokens 7
+```
+
+DFlash2 here is the model publisher's drafter, converted to NVFP4 by ignis, in a
+file of its own beside the artifact, `qwen4_35b_a3b_dflash2_nvfp4-v2.ninfer`, or
+the `dflash2` part of a `.ignis` file that holds it. Nothing downloads it yet. A
+load that does not draft with it never opens the file and spends no memory on
+it; one that does refuses, by name, a drafter that is missing, incomplete or
+another model's.
+
+| | MTP head | DFlash2 |
+|---|---|---|
+| What it is | the checkpoint's own draft layer | a second small model, five layers over a window of the last 2,048 positions |
+| Weights | 0.36 GB, in its companion | about 0.22 GB, NVFP4, in its own file |
+| State per lane and retained slot | one more attention section in the pool | a drafter window of 10 MiB |
+| Draft tokens | 1 to 7, 2 when you name none | 1 to 7, always named for it |
+| Draft rule | the fixed draft | the fixed draft |
+| Drafts a lane at 1, 2, 3, 4 and 5 or more lanes, 8 rows | 2, 2, 1, 1, 0 (at 2) | 7, 3, 1, 1, 0 (at 7) |
+
+**Name its window.** A window a profile gives the head is the head's: under
+`rtx5090`, `--qwen435ba3b-spec-backend dflash2` alone refuses the start and asks
+for `--qwen435ba3b-spec-draft-tokens N`; `--spec-backend dflash2
+--spec-draft-tokens N` for every model works too, N up to 7. A switch to
+Qwen4-35B-A3B drops a DFlash2 with no window of its own or with the 27B's past
+7, which were named for the 27B (`make start` passes an unscoped
+`--spec-backend dflash2` at the profile's window), and names the flag, as it did
+before this model had a drafter; a live change that names it so is refused
+with the flags it needs.
+The 27B's own DFlash2 settings (the sampled draft, the shortlist head, the round
+shapes) are ignored here: a request that samples verifies the drafter's fixed
+draft.
+
+**Several requests share the rounds.** Lanes share the round's verify rows
+([the row budget](#the-row-budget)), so each drafts fewer tokens as requests
+join, and from five at once a round is a plain one. That round still feeds
+DFlash2's window, so it drafts again as soon as fewer requests are running.
+
+**How to choose.** DFlash2 proposes up to 7 tokens a round, where the head
+drafts 2 under `rtx5090` (past its second draft it lands few), so DFlash2 gains
+where its longer drafts are accepted: one or two requests at a
+time, on text the model writes predictably, such as code and JSON. With three
+or more requests each lane drafts one token or none and the head's cheaper
+round is the safer choice. Of the room for conversations DFlash2 takes less:
+about 0.43 GB at the `rtx5090` profile's eight lanes (its
+weights, a 10 MiB window a lane, its round and its scratch), 3.7% of the KV
+pool's tokens on a 28 GiB budget, where the head costs about 12% of them, its
+attention section being in every page. Its speed on the RTX 5090 is being measured
+against the head on recorded agent sessions; that measurement decides the
+default, and until then the head stays it. Both are verified by the same
+rounds, so neither changes the text: greedy output is the spec-off text up to
+near-ties, and sampling keeps its distribution. The start's
+`ignis.runtime.flash_next_plan` line names the drafter and what it takes, and
+the [Monitor](../playground/monitor.md) names it beside its acceptance.
+
 ## The row budget
 
 A verify round carries `lanes x (drafts + 1)` **rows**. More rows cost more per
-round, so MTP on Flash-Next and Qwen4-35B-A3B caps the rows a round may take
-across all lanes (`--spec-draft-rows`; `0`, the default, means 8). Each lane drafts
+round, so a drafter on Flash-Next or Qwen4-35B-A3B (either of its two) caps the
+rows a round may take across all lanes (`--spec-draft-rows`; `0`, the default,
+means 8). Each lane drafts
 
 ```text
 min(draft tokens, rows / lanes - 1)
@@ -540,7 +602,7 @@ turns, four agents generated 1.21 times the tokens and eight 1.05 times
 
 ## Where the knobs are
 
-`--spec-backend` (the 27B's `dflash2` or `mtp`, Flash-Next's and Qwen4-35B-A3B's
+`--spec-backend` (the 27B's and Qwen4-35B-A3B's `dflash2` or `mtp`, Flash-Next's
 `mtp`), `--spec-draft-tokens`, `--spec-draft-rows`,
 `--spec-draft-head`, `--spec-draft-rule` and the sampled draft's
 `--spec-drafter-temperature-factor` and `--spec-drafter-top-p` are in
@@ -569,8 +631,8 @@ logged for it.
   profile chose the head: `--spec-draft-tokens 10` for the 27B's DFlash2 leaves
   Qwen4-35B-A3B's head the window of its profile, and the log names the flag.
 - **The other model's drafter.** A setting only the 27B's DFlash2 reads is
-  ignored on a Flash-Next or Qwen4-35B-A3B load and on a switch to one, and the
-  row budget is ignored on the 27B.
+  ignored on a Flash-Next or Qwen4-35B-A3B load, Qwen4-35B-A3B's DFlash2 among
+  them, and on a switch to one, and the row budget is ignored on the 27B.
 
 So a profile's DFlash2 settings beside `off` change nothing, and the effective
 configuration (`config print`, `GET /v1/config`) writes them as they resolved

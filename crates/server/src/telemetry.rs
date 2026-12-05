@@ -2648,6 +2648,7 @@ mod tests {
             kv_disk_bytes: Some(16 << 30),
             flash_next: None,
             draft_positions: 0,
+            drafter: None,
         });
         let mut telemetry = telemetry();
         telemetry.with_metrics(Arc::clone(&metrics));

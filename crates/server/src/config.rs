@@ -786,6 +786,40 @@ pub(crate) fn the_27bs_mtp(family: Option<ModelFamily>, backend: Option<Speculat
     family == Some(ModelFamily::Qwen38_27b) && backend == Some(SpeculativeBackend::Mtp)
 }
 
+/// Whether `backend` is a drafter of `family` other than its default (GitHub
+/// #815): the 27B's MTP head and Qwen4-35B-A3B's DFlash2 drafter, each beside
+/// the one its profile chooses. Such a drafter takes a profile's window only
+/// where the profile chose it too ([`mtp_takes_window`]).
+fn second_drafter(family: Option<ModelFamily>, backend: SpeculativeBackend) -> bool {
+    family.is_some_and(|family| family.drafts_with(backend) && family.drafters().first() != Some(&backend))
+}
+
+/// GitHub #815: whether `resolution` names, for `family`, a second drafter
+/// that has no default window and takes none it resolved: Qwen4-35B-A3B's
+/// DFlash2 with no window, or only the one its profile gave its head.
+fn without_its_window(resolution: &Resolution, family: Option<ModelFamily>) -> bool {
+    let s = &resolution.settings.spec;
+    let Some(SpecChoice::Backend(backend)) = s.backend else { return false };
+    second_drafter(family, backend)
+        && !the_27bs_mtp(family, Some(backend))
+        && !(s.draft_tokens.is_some() && mtp_takes_window(resolution))
+}
+
+/// GitHub #815: whether a switch to `family` drops the drafter `resolution`
+/// names: Qwen4-35B-A3B's DFlash2 with no window of its own
+/// ([`without_its_window`]), or with one past what Flash-Next's program
+/// verifies, which only the 27B's drafter takes. Either was named for the
+/// 27B (make's start names an unscoped `dflash2`, at the profile's window),
+/// so a switch drops it, as it did before Qwen4-35B-A3B had a drafter; a
+/// start refuses the one and the load the other, each by name.
+fn dropped_on_switch(resolution: &Resolution, family: Option<ModelFamily>) -> bool {
+    let s = &resolution.settings.spec;
+    let past_the_program = family.is_some_and(ModelFamily::runs_flash_next)
+        && s.draft_tokens.is_some_and(|tokens| tokens > ignis_core::speculation::FLASH_NEXT_MAX_DRAFT_TOKENS);
+    without_its_window(resolution, family)
+        || (past_the_program && s.backend == Some(SpecChoice::Backend(SpeculativeBackend::Dflash2)))
+}
+
 /// How image parts are acquired (GitHub #179).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MediaOptions {
@@ -1219,6 +1253,27 @@ impl Config {
                 refuse_for_family(patch, family)?;
                 let (fitted, dropped) = fit_to_family(&config, family)?;
                 let window = schema::field("spec", "draft_tokens").expect("declared");
+                // GitHub #815: a backend or a window the patch names, where the fit
+                // dropped the backend, is Qwen4-35B-A3B's DFlash2 with no window of
+                // its own, or the 27B's ([`dropped_on_switch`]): refused naming what
+                // it needs, never accepted to run nothing.
+                let backend = schema::field("spec", "backend").expect("declared");
+                let named = [backend, window]
+                    .into_iter()
+                    .find_map(|meta| patch.get(meta, None).or_else(|| patch.get(meta, Some(family))));
+                if let Some(named) = named.filter(|_| dropped.contains(&backend.flag())) {
+                    return Err(ConfigError(format!(
+                        "`{} {}`: {} drafts with {} at a window of its own, 1..={}: `{} {} {} N`",
+                        named.spelling,
+                        named.raw.trim(),
+                        family.name(),
+                        SpeculativeBackend::Dflash2.as_str(),
+                        ignis_core::speculation::FLASH_NEXT_MAX_DRAFT_TOKENS,
+                        backend.scoped_flag(family),
+                        SpeculativeBackend::Dflash2.as_str(),
+                        window.scoped_flag(family)
+                    )));
+                }
                 match patch.get(window, None).zip(fitted.speculation).filter(|_| dropped.contains(&window.flag())) {
                     Some((named, speculation)) => Err(ConfigError(format!(
                         "`{} {}`: {} drafts 1..={} tokens a round with {}",
@@ -1427,7 +1482,19 @@ fn derive(
     }
 
     let drafters = drafters_window(sources, &resolution, family, fit)?;
-    let (speculation, speculation_off) = derive_speculation(&resolution, family, &spelled, drafters)?;
+    // GitHub #815: on a switch, Qwen4-35B-A3B's DFlash2 without a window of
+    // its own or at the 27B's (make's unscoped `dflash2`) is dropped, as a
+    // backend the model does not draft with is ([`dropped_on_switch`]); a
+    // start refuses it, by name ([`derive_speculation`], the load).
+    let (speculation, speculation_off) = if fit == Fit::Switch && dropped_on_switch(&resolution, family) {
+        dropped.push(schema::field("spec", "backend").expect("declared").flag());
+        dropped.extend(DRAFT_FIELDS.into_iter().filter(|name| explicit("spec", name)).map(|name| {
+            schema::field("spec", name).expect("declared").flag()
+        }));
+        (None, false)
+    } else {
+        derive_speculation(&resolution, family, &spelled, drafters)?
+    };
     let vision = derive_vision(&resolution, sources, family, &spelled)?;
     let media = derive_media(&resolution, sources, family, vision.is_some())?;
 
@@ -1931,14 +1998,33 @@ fn derive_speculation(
     };
     // GitHub #623: the 27B's MTP window is the operator's, or a profile's that
     // chose MTP too; the window a profile gives beside its own DFlash2
-    // is that drafter's, not the head's.
+    // is that drafter's, not the head's. GitHub #815: and Qwen4-35B-A3B's
+    // DFlash2 window, beside the head its profile chose.
     let the_27bs_mtp = the_27bs_mtp(family, Some(backend));
-    let window = s.draft_tokens.filter(|_| !the_27bs_mtp || mtp_takes_window(resolution));
+    let second = second_drafter(family, backend);
+    let window = s.draft_tokens.filter(|_| !second || mtp_takes_window(resolution));
     let tokens = match window {
         Some(tokens) => tokens,
         None if the_27bs_mtp => QWEN38_MTP_DEFAULT_DRAFT_TOKENS,
         // GitHub #307: Flash-Next's head has a measured default window.
         None if backend == SpeculativeBackend::Mtp => FLASH_NEXT_DEFAULT_DRAFT_TOKENS,
+        // GitHub #815: Qwen4-35B-A3B's drafter has no window but one named for it.
+        None if second => {
+            return Err(ConfigError(format!(
+                "`{} {}` on {}: name its window, `{} N` (N from 1 to the drafts its drafter proposes a round){}",
+                spelled("spec", "backend"),
+                backend.as_str(),
+                family.map_or("this model", ModelFamily::name),
+                family.map_or_else(
+                    || "--spec-draft-tokens".to_owned(),
+                    |family| schema::field("spec", "draft_tokens").expect("declared").scoped_flag(family)
+                ),
+                s.draft_tokens.map_or_else(String::new, |tokens| format!(
+                    ": `{} {tokens}` is the window of the drafter its profile chose",
+                    spelled("spec", "draft_tokens")
+                ))
+            )));
+        }
         // GitHub #733: DFlash2's, the window of the model that drafts with it.
         None => drafters.ok_or_else(|| {
             ConfigError(format!(
@@ -1982,7 +2068,9 @@ fn derive_speculation(
     // (the shortlist head, the draft rule and the drafter's sampling, the
     // shape rule, the shape policy's three): beside `mtp` each is ignored, at
     // any value, and the head drafts the fixed draft from its own logits.
-    if backend == SpeculativeBackend::Mtp {
+    // GitHub #815: so does Qwen4-35B-A3B's DFlash2 drafter, those settings
+    // being the 27B's alone: a lane that samples verifies its fixed draft.
+    if backend == SpeculativeBackend::Mtp || family.is_some_and(ModelFamily::runs_flash_next) {
         return Ok((Some(speculation.with_draft_rule(DraftRule::Fixed, DrafterSampling::default())), false));
     }
     // ADR 0063: `auto` resolves here, where the load's speculation is
@@ -2015,8 +2103,9 @@ fn derive_speculation(
 }
 
 /// Whether the 27B's MTP load takes the window `resolution` resolved
-/// (GitHub #623): one the operator named, or a profile's when the profile
-/// chose the backend too. A profile's window beside a backend the operator
+/// (GitHub #623), or Qwen4-35B-A3B's DFlash2 load (GitHub #815,
+/// [`second_drafter`]): one the operator named, or a profile's when the
+/// profile chose the backend too. A profile's window beside a backend the operator
 /// named is the profile's own drafter's, and the load takes the head's
 /// default.
 fn mtp_takes_window(resolution: &Resolution) -> bool {

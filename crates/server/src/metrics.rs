@@ -145,6 +145,9 @@ pub struct LoadReservations {
     /// speculative families, which print the most positions any load of
     /// the process reported.
     pub draft_positions: u32,
+    /// The drafter this load runs (GitHub #815), `None` on a load with no
+    /// speculation: `ignis_speculative_drafter_info` names it.
+    pub drafter: Option<ignis_core::SpeculativeBackend>,
 }
 
 impl LoadReservations {
@@ -167,6 +170,7 @@ impl LoadReservations {
             kv_disk_bytes: None,
             flash_next: None,
             draft_positions: 0,
+            drafter: None,
         }
     }
 
@@ -846,6 +850,9 @@ pub struct Metrics {
     /// [`ignis_core::speculation::MIN_DRAFT_POSITIONS`], and never lowered,
     /// so an unload or a narrower next load takes no series away.
     spec_positions: AtomicU64,
+    /// The loaded model's drafter (GitHub #815), its
+    /// [`ignis_core::SpeculativeBackend::abi_code`]; 0 with none.
+    spec_drafter: AtomicU64,
     /// Per [`TokenizeRoute::ALL`] (GitHub #285). Absent from the exposition
     /// until one of them moves. Counts calls, not requests of the lifecycle
     /// above: a counting route never enters the scheduler.
@@ -1065,6 +1072,7 @@ impl Metrics {
             spec_drafted_at: std::array::from_fn(|_| AtomicU64::new(0)),
             spec_accepted_at: std::array::from_fn(|_| AtomicU64::new(0)),
             spec_positions: AtomicU64::new(u64::from(ignis_core::speculation::MIN_DRAFT_POSITIONS)),
+            spec_drafter: AtomicU64::new(0),
             tokenize_calls: Default::default(),
             locates: Default::default(),
             image_jobs: Default::default(),
@@ -1473,6 +1481,7 @@ impl Metrics {
         self.kv_disk_loaded.store(u64::from(reserved.kv_disk_bytes.is_some()), Ordering::Relaxed);
         self.kv_disk_capacity_bytes.store(reserved.kv_disk_bytes.unwrap_or(0), Ordering::Relaxed);
         self.spec_positions.fetch_max(u64::from(reserved.draft_positions), Ordering::Relaxed);
+        self.spec_drafter.store(reserved.drafter.map_or(0, |d| d.abi_code() as u64), Ordering::Relaxed);
     }
 
     /// Nothing is loaded (spec model-switch/02: the idle clock unloaded the
@@ -2007,6 +2016,17 @@ impl Metrics {
         // position p counts in `drafted` when a round proposed it and in
         // `accepted` when the round committed it too. GitHub #685: as many
         // positions as the loads reported.
+        // GitHub #815: which drafter the loaded model runs, from its load,
+        // on a load that drafts: the counters below sum every load's.
+        let drafter = read(&self.spec_drafter);
+        if let Some(backend) = [ignis_core::SpeculativeBackend::Dflash2, ignis_core::SpeculativeBackend::Mtp]
+            .into_iter()
+            .find(|backend| backend.abi_code() as u64 == drafter)
+        {
+            let name = "ignis_speculative_drafter_info";
+            declare(&mut out, name, "gauge", "The drafter the loaded model runs, by name (dflash2 or mtp), with value 1.");
+            let _ = writeln!(out, "{name}{{drafter=\"{}\"}} 1", backend.as_str());
+        }
         let rounds = read(&self.spec_rounds);
         if rounds > 0 {
             let positions = read(&self.spec_positions) as usize;
@@ -2516,6 +2536,29 @@ mod tests {
         assert_eq!(value(&text, "ignis_speculative_shape_rounds_total", "shape=\"extended\""), "0");
     }
 
+    /// GitHub #815: which drafter the loaded model runs, the 27B's or
+    /// Qwen4-35B-A3B's, either of each: a gauge of 1 under its name from the
+    /// load, beside the counters of its accepted drafts, and absent on a load
+    /// that drafts with none and once the model is unloaded.
+    #[test]
+    fn the_drafter_the_load_runs_is_named_from_the_load_on() {
+        use ignis_core::SpeculativeBackend;
+        let metrics = Metrics::new();
+        assert!(!metrics.render().contains("ignis_speculative_drafter_info"));
+        for (drafter, name) in [(SpeculativeBackend::Dflash2, "dflash2"), (SpeculativeBackend::Mtp, "mtp")] {
+            metrics.set_load_reservations(LoadReservations { drafter: Some(drafter), ..LoadReservations::none() });
+            let text = metrics.render();
+            declared_once(&text, &[("ignis_speculative_drafter_info", "gauge")]);
+            assert_eq!(value(&text, "ignis_speculative_drafter_info", &format!("drafter=\"{name}\"")), "1");
+            assert_eq!(text.lines().filter(|line| line.starts_with("ignis_speculative_drafter_info{")).count(), 1, "{text}");
+        }
+        metrics.set_load_reservations(LoadReservations::none());
+        assert!(!metrics.render().contains("ignis_speculative_drafter_info"), "a load that drafts with none");
+        metrics.set_load_reservations(LoadReservations { drafter: Some(SpeculativeBackend::Dflash2), ..LoadReservations::none() });
+        metrics.set_unloaded();
+        assert!(!metrics.render().contains("ignis_speculative_drafter_info"), "nothing loaded");
+    }
+
     /// GitHub #689: a load of two round shapes counts its rounds per shape,
     /// and drafted and accepted tokens per position up to its window: two
     /// requests, one of an extended round that took 12 of 15 drafts and a
@@ -2654,6 +2697,7 @@ mod tests {
             kv_disk_bytes,
             flash_next: None,
             draft_positions: 0,
+            drafter: None,
         }
     }
 
@@ -3117,6 +3161,7 @@ mod tests {
             kv_disk_bytes: None,
             flash_next: None,
             draft_positions: 0,
+            drafter: None,
         });
 
         let text = metrics.render();

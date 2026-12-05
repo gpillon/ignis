@@ -711,24 +711,29 @@ config_group! {
 config_group! {
     /// Speculative decoding, and the decode lanes.
     SpecGroup = "spec" {
-        /// The speculative backend: `dflash2` (the 27B's drafter, every
-        /// profile's but `rtx-12gb`'s), `mtp` (a model's own MTP head: the
-        /// 27B's, `rtx-12gb`'s and opt-in elsewhere, or Flash-Next's or
-        /// Qwen4-35B-A3B's, with its companion container beside the artifact),
-        /// or `off`. Unset, no speculation.
+        /// The speculative backend: `dflash2` (a DFlash2 drafter: the 27B's,
+        /// every profile's but `rtx-12gb`'s, or Qwen4-35B-A3B's, opt-in, its
+        /// container beside the artifact or its `.ignis` file's part; Flash-Next
+        /// has none and refuses it), `mtp` (a model's own MTP head: the 27B's,
+        /// `rtx-12gb`'s and opt-in elsewhere, or Flash-Next's or
+        /// Qwen4-35B-A3B's, the `rtx5090` profile's for it, with its companion
+        /// container beside the artifact), or `off`. Unset, no speculation.
         backend: Opt<SpecBackend> = None, Validator::OneOf(&["dflash2", "mtp", "off"]), ALL, [Visible, Patchable, ReloadRequired, Scoped];
         /// The draft window, the most drafts a lane verifies: 1..=15 with
-        /// `dflash2`, required where no profile gives the 27B one (every
-        /// built-in profile does, and `dflash2` named for both models takes
-        /// the 27B's); past 7 the 27B's verify rounds take a base or an
-        /// extended round shape. With `mtp` on the 27B 0..=7 (default 7,
+        /// `dflash2` on the 27B, required where no profile gives the 27B one
+        /// (every built-in profile does, and `dflash2` named for every model
+        /// takes the 27B's); past 7 the 27B's verify rounds take a base or an
+        /// extended round shape. With `dflash2` on Qwen4-35B-A3B 1..=7, named
+        /// for it or for every model: a window a profile gives its MTP head is
+        /// not the drafter's. With `mtp` on the 27B 0..=7 (default 7,
         /// where 0 loads no speculation), on Flash-Next and Qwen4-35B-A3B
         /// 1..=7 (default 2).
         /// Ignored with no backend and under `off`.
         draft_tokens: Opt<Tokens> = None, between(0, ignis_core::WIDEST_DRAFT_TOKENS as i64), ALL, [Visible, Patchable, ReloadRequired, Scoped];
         /// Flash-Next's and Qwen4-35B-A3B's draft row budget: the rows a
-        /// verify round takes across lanes, 0 (= 8) or 2..=32; past 8, five to
-        /// eight lanes draft too.
+        /// verify round takes across lanes, 0 (= 8) or 2..=32, either drafter;
+        /// past 8, five to eight lanes draft too, where at 8 they run
+        /// one-token rounds.
         draft_rows: Opt<DraftRows> = None, between(0, ignis_core::speculation::FLASH_NEXT_MAX_VERIFY_ROWS as i64), EXPERT_MODELS,
             [Visible, Patchable, ReloadRequired, Scoped];
         /// The decode lanes: the sequences a model decodes at once. On the

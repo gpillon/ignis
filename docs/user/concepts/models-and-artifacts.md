@@ -196,7 +196,9 @@ refused, each with an error that names the model:
 
 A conversation's next turn reads only what is new
 ([prompt reuse](kv-cache-and-prompt-reuse.md)). Speculative decoding needs the model's
-[own MTP companion](speculative-decoding.md#mtp-for-qwen4-35b-a3b).
+[own MTP companion](speculative-decoding.md#mtp-for-qwen4-35b-a3b), or, for its
+[DFlash2 drafter](speculative-decoding.md#qwen4-35b-a3bs-two-drafters), the
+drafter's own file beside the artifact or its `.ignis` file's `dflash2` part.
 
 Its settings are its own: a flag, an env var or a config section named
 `qwen435ba3b` sets a field for it alone

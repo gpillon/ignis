@@ -129,7 +129,7 @@ mod qwen4 {
         let subscriber = tracing_subscriber::registry().with(ignis_logging::JsonLayer::new(sink.clone()));
         tracing::subscriber::with_default(subscriber, || {
             log_flash_next_host_plan(ModelFamily::Qwen4_35bA3b, &request, &host, details);
-            log_flash_next_plan(ModelFamily::Qwen4_35bA3b, &plan, 0.9, 1, "off", start, None);
+            log_flash_next_plan(ModelFamily::Qwen4_35bA3b, &plan, 0.9, 1, "off", Default::default(), start, None);
         });
         let read = plan_in(&sink.lines().join("\n")).expect("both events are read");
         assert_eq!(read, Plan { expert_cache_bytes: plan.expert_cache_bytes, expert_pool_bytes: 12 << 30, host_needed_bytes: 19 << 30 });

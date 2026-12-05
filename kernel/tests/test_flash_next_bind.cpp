@@ -651,9 +651,15 @@ int main() {
       const std::string foreign = drafting(&the_27b, inputs, 3, &drafts);
       check(foreign.find("hidden 5120") != std::string::npos,
             "another model's drafter is refused by its hidden size: got \"" + foreign + "\"");
-      const std::string narrow = drafting(&kQwen4Drafter, inputs, 5, &drafts);
-      check(narrow.find("a round of 5 lanes fits no draft") != std::string::npos,
-            "lanes whose round fits no draft are refused by name: got \"" + narrow + "\"");
+      // GitHub #815: a width whose round fits no draft in the 8-row budget (5 lanes and more at 7
+      // drafts) runs one-token rounds, which still feed the window: eight lanes plan, their round
+      // buffers holding a one-token round of every lane.
+      ignis_model_reservations three{}, eight{};
+      const std::string three_lanes = drafting(&kQwen4Drafter, inputs, 3, &three);
+      const std::string eight_lanes = drafting(&kQwen4Drafter, inputs, 8, &eight);
+      check(three_lanes == "(planned)" && eight_lanes == "(planned)" &&
+                eight.drafter_round_bytes >= three.drafter_round_bytes,
+            "eight lanes of DFlash2 plan, the widths past four stepping aside: got \"" + eight_lanes + "\"");
     }
     // GitHub #557, #558 (ADR 0087): the encode takes no VRAM of its own. Its
     // share -- the encoder's workspace for one item, and under the host

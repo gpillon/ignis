@@ -94,6 +94,24 @@ pub struct Start {
     pub errors: Vec<String>,
     /// What makes its figures no measurement.
     pub void: Vec<String>,
+    /// The n-gram rows it held in RAM, from its `ignis.ngram.hot_rows` event.
+    #[serde(default)]
+    pub ngram_rows: Option<NgramRows>,
+}
+
+/// What a start's load put of the n-gram table in RAM: `--ngram-hot-bytes auto`
+/// sizes it from the free RAM at that moment, so two starts of one run can differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NgramRows {
+    pub hot_bytes: u64,
+    pub whole_table: bool,
+}
+
+impl NgramRows {
+    fn say(self) -> String {
+        let gb = self.hot_bytes as f64 / 1e9;
+        if self.whole_table { format!("the whole table, {gb:.2} GB") } else { format!("{gb:.2} GB of the table") }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -344,6 +362,7 @@ fn measure(opts: &Options, servers: &mut dyn Servers, build: usize, drafting: Dr
         skipped: None,
         errors: Vec::new(),
         void: Vec::new(),
+        ngram_rows: None,
     };
     // A start that never ran writes no log: an earlier run's is not its.
     let _ = std::fs::remove_dir_all(dir);
@@ -355,6 +374,10 @@ fn measure(opts: &Options, servers: &mut dyn Servers, build: usize, drafting: Dr
         Ok(launched) => {
             if let Err(e) = own_config(dir) {
                 start.void.push(e);
+            }
+            match ngram_rows(dir) {
+                Some(rows) => start.ngram_rows = Some(rows),
+                None => start.void.push("the load does not say how many n-gram rows it held in RAM".to_string()),
             }
             Client::new(&launched, dir).measure(opts, agent, &mut start);
         }
@@ -374,6 +397,13 @@ fn refused_drafter(dir: &Path) -> Option<String> {
     let names = |text: &str| text.to_ascii_lowercase().contains("dflash2");
     let logged = crate::qwen4::events(&read("server.log")).into_iter().find_map(|(_, attributes)| attributes["error"].as_str().filter(|e| names(e)).map(str::to_string));
     logged.or_else(|| read("server.log.err").lines().find(|l| names(l)).map(|l| l.trim().to_string()))
+}
+
+/// The n-gram rows the load held in RAM, from its `ignis.ngram.hot_rows` event.
+fn ngram_rows(dir: &Path) -> Option<NgramRows> {
+    let log = std::fs::read_to_string(dir.join("server.log")).unwrap_or_default();
+    let event = crate::qwen4::events(&log).into_iter().find(|e| e.0 == "ignis.ngram.hot_rows")?.1;
+    Some(NgramRows { hot_bytes: event["hot_bytes"].as_u64()?, whole_table: event["whole_table"].as_bool()? })
 }
 
 /// The load read the run's own config file, and no other.
@@ -878,11 +908,15 @@ pub fn render(record: &Record) -> String {
     if !void.is_empty() {
         out.push_str(&format!("\nVOID, the figures are no measurement:\n{}\n", void.iter().map(|v| format!("- {v}\n")).collect::<String>()));
     }
+    let rows = ngram_lines(record);
     let mut drafting: Vec<Drafting> = record.starts.iter().map(|s| s.drafting).collect();
     drafting.sort_unstable();
     drafting.dedup();
     for d in drafting {
         out.push_str(&format!("\n## Drafting: {}\n\n{}", d.name(), figures(record, d)));
+    }
+    if !rows.is_empty() {
+        out.push_str(&format!("\nn-gram rows in RAM, by start:\n{rows}"));
     }
     for (of, title) in BUDGETS {
         out.push_str(&format!("\n## {title}\n\n"));
@@ -912,9 +946,28 @@ pub fn render(record: &Record) -> String {
     out
 }
 
+/// Each build's n-gram rows in RAM, one line a build: the rows of its starts in order.
+fn ngram_lines(record: &Record) -> String {
+    record
+        .builds
+        .iter()
+        .enumerate()
+        .filter_map(|(i, build)| {
+            let mut rows: Vec<String> = record.starts.iter().filter(|s| s.build == i).filter_map(|s| s.ngram_rows).map(NgramRows::say).collect();
+            let all = rows.len();
+            rows.dedup();
+            (all > 0).then(|| format!("- {}: {}\n", build.name, if rows.len() == 1 { format!("{all} starts, {}", rows[0]) } else { rows.join(", then ") }))
+        })
+        .collect()
+}
+
 fn voids(record: &Record) -> BTreeSet<String> {
     let mut void: BTreeSet<String> =
         record.starts.iter().flat_map(|s| s.void.iter().map(|v| format!("{}: {v}", record.builds[s.build].name))).collect();
+    let held: BTreeSet<(u64, bool)> = record.starts.iter().filter_map(|s| s.ngram_rows).map(|r| (r.hot_bytes, r.whole_table)).collect();
+    if held.len() > 1 {
+        void.insert("the starts did not hold the same n-gram rows in RAM, so some read rows from disk that others had in RAM".to_string());
+    }
     if record.smoke {
         void.insert("the smallest run, to see that the command works".to_string());
     }
@@ -1067,6 +1120,7 @@ mod tests {
             skipped: None,
             errors: Vec::new(),
             void: Vec::new(),
+            ngram_rows: None,
         }
     }
 

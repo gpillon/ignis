@@ -46,6 +46,18 @@
 //! (exact), to themselves run to run, and to spec-off's mean log-probability
 //! and a floor of the head's acceptance (`support/logit_drift.rs`).
 //!
+//! GitHub #815: the fake drafters run on a DFlash2 load too, Qwen4-35B-A3B's
+//! drafter proposing every round beside them, its proposals set aside for
+//! theirs: their rules hold there, and the drafter's own state is held too --
+//! none, reject and random leave it proposing the same drafts, bit for bit,
+//! every round, as the commit appends a lane's committed columns alone. Its
+//! own drafts keep the text as the MTP head's do, at one lane and at several
+//! sharing the round's 8 verify rows (7, 3, 1 and 1 drafts at one to four
+//! lanes); past four lanes its rounds are one-token rounds that still feed
+//! its window, and the text is spec-off's under the near-tie rule there too.
+//! Flash-Next has no DFlash2 drafter: on its directory those tests skip, its
+//! refusal by name being the configuration's and the drafter's file's.
+//!
 //! Machine-local: `F:/ai/models/Qwen3.8-Flash-Next-ignis/` (or
 //! `IGNIS_FLASH_NEXT_DIR`, which may also name Qwen4-35B-A3B's directory: the
 //! same program, held to the same rules, GitHub #806). Explicit GPU profile
@@ -100,6 +112,45 @@ fn artifact(mtp: bool) -> Option<PathBuf> {
         }
     }
     Some(path)
+}
+
+/// GitHub #815: the main container in [`model_dir`] with its DFlash2 drafter
+/// beside it, or None: a skip where the model has none (Flash-Next), at any
+/// profile, and where its drafter's file is missing, a skip outside the
+/// profile and a failure under it.
+fn dflash2_artifact() -> Option<PathBuf> {
+    let path = artifact(false)?;
+    let main = Reader::open(&path).expect("open the artifact");
+    let Ok(companion) = flash_next::dflash2::companion_path(&path, &main) else {
+        println!("skip: {} has no DFlash2 drafter", main.identity().model_id);
+        return None;
+    };
+    if !companion.exists() {
+        gpu_profile::skip_or_fail(&format!("no DFlash2 drafter at {}", companion.display()));
+        return None;
+    }
+    Some(path)
+}
+
+/// A DFlash2 load of `decode_lanes` lanes at `draft_tokens` drafts and the
+/// default's 8 verify rows, or None with a skip.
+fn dflash2_engine(kv_format: KvFormat, draft_tokens: u32, decode_lanes: u32) -> Option<FlashNextEngine> {
+    let path = dflash2_artifact()?;
+    let speculation = FlashNextSpeculation::new(SpeculativeBackend::Dflash2, draft_tokens, 0).expect("valid");
+    let options = EngineOptions {
+        max_context_tokens: 8192,
+        kv_format,
+        decode_lanes,
+        speculation: Some(speculation),
+        ..EngineOptions::default()
+    };
+    match FlashNextEngine::load_artifact(&path, options) {
+        Ok(engine) => Some(engine),
+        Err(e) => {
+            gpu_profile::skip_or_fail(&format!("load Qwen4-35B-A3B with its DFlash2 drafter: {e}"));
+            None
+        }
+    }
 }
 
 fn engine(kv_format: KvFormat) -> Option<FlashNextEngine> {
@@ -319,6 +370,10 @@ fn exercise(engine: &mut FlashNextEngine, kv_format: KvFormat, prompts: &[Vec<u3
         for (lane, (p, q)) in outcome.probes.iter().zip(&none.probes).enumerate() {
             assert_eq!(same_bits(p, q), 0, "{what}: lane {lane}'s state after the {name} drafter's rounds is not none's");
         }
+        // GitHub #815: and the load's own drafter's state (none on the verify substrate alone): a
+        // DFlash2 load's drafter proposes beside the fake drafter every round, from a window the
+        // commit fed with the committed columns alone.
+        assert_eq!(outcome.head_drafts, none.head_drafts, "{what}: the load's drafter proposed otherwise after the {name} drafter's rounds");
     }
     let drafted: u32 = reject.rounds.iter().flatten().map(|l| l.extent).sum();
     assert!(drafted > 0, "{what}: the reject drafter's drafts were never verified");
@@ -365,6 +420,97 @@ fn a_rejected_draft_is_a_draft_never_made_on_every_state_component() {
         exercise(&mut engine, kv_format, &g1[..1], &format!("{kv_format:?} one lane, dense"));
         exercise(&mut engine, kv_format, &g1[..3], &format!("{kv_format:?} three lanes, dense"));
         exercise(&mut engine, kv_format, std::slice::from_ref(&long), &format!("{kv_format:?} one lane, sparse"));
+        drop(engine);
+    }
+}
+
+/// GitHub #815: the fake drafters on a DFlash2 load, Qwen4-35B-A3B's drafter
+/// proposing beside them every round: their rules hold, and the drafter is
+/// left proposing what it proposes after none's rounds.
+#[test]
+#[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its DFlash2 drafter"]
+fn on_a_dflash2_load_a_rejected_draft_is_a_draft_never_made_and_leaves_the_drafter_as_none_does() {
+    let Some(g1) = g1_prompts() else { return };
+    let long = long_prompt(&g1);
+    for kv_format in [KvFormat::Bf16, KvFormat::HqE8_2b] {
+        let Some(mut engine) = dflash2_engine(kv_format, DRAFT_TOKENS, ignis_core::flash_next::DEFAULT_DECODE_LANES)
+        else {
+            return;
+        };
+        assert_eq!(
+            engine.verify_graphs_ready(),
+            Ok(every_width_verifies()),
+            "{kv_format:?}: a DFlash2 verify graph did not capture: {:?}",
+            engine.graph_error()
+        );
+        exercise(&mut engine, kv_format, &g1[..1], &format!("{kv_format:?} DFlash2 one lane, dense"));
+        exercise(&mut engine, kv_format, &g1[..3], &format!("{kv_format:?} DFlash2 three lanes, dense"));
+        exercise(&mut engine, kv_format, std::slice::from_ref(&long), &format!("{kv_format:?} DFlash2 one lane, sparse"));
+        drop(engine);
+    }
+}
+
+/// GitHub #815: Qwen4-35B-A3B's DFlash2 drafter drafts every round, and the
+/// verify round keeps the text, as the MTP head's drafts do: bit for bit what
+/// the same load commits without drafts in BF16 KV, up to the near-tie rule
+/// under hq-e8-2b and against spec-off. At its 7 drafts a lane, one to four
+/// lanes share the round's 8 verify rows (7, 3, 1 and 1 drafts each); the
+/// load's eight lanes run five at once in one-token rounds, which still feed
+/// the window, and the text is spec-off's there too. Prints each draft
+/// position's acceptance.
+#[test]
+#[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its DFlash2 drafter"]
+fn the_dflash2_drafter_drafts_and_the_text_is_kept_as_lanes_share_the_verify_rows() {
+    const DRAFTS: u32 = 7;
+    let (Some(g1), Some(eight)) = (g1_prompts(), eight_prompts()) else { return };
+    let long = long_prompt(&g1);
+    for kv_format in [KvFormat::Bf16, KvFormat::HqE8_2b] {
+        let Some(mut engine) = dflash2_engine(kv_format, DRAFTS, 8) else { return };
+        let speculation = engine.options().speculation.expect("speculation");
+        assert_eq!((1..=8).map(|w| speculation.window(w)).collect::<Vec<_>>(), [7, 3, 1, 1, 0, 0, 0, 0]);
+        assert_eq!(engine.verify_graphs_ready(), Ok(0b1111), "{kv_format:?}: {:?}", engine.graph_error());
+        for (prompts, what) in [
+            (g1[..1].to_vec(), format!("{kv_format:?} DFlash2 one lane, dense")),
+            (g1[..2].to_vec(), format!("{kv_format:?} DFlash2 two lanes, dense")),
+            (g1[..4].to_vec(), format!("{kv_format:?} DFlash2 four lanes, dense")),
+            (vec![long.clone()], format!("{kv_format:?} DFlash2 one lane, sparse")),
+            (eight[..5].to_vec(), format!("{kv_format:?} DFlash2 five lanes, stepping aside")),
+        ] {
+            let none = run(&engine, &prompts, Some(&mut |_, _, _| Vec::new()));
+            let own = run(&engine, &prompts, None);
+            // The round's window as it starts; lanes that finish first leave the rest a wider one.
+            let window = speculation.window(prompts.len() as u32);
+            let mut at = vec![(0u32, 0u32); DRAFTS as usize];
+            for lane in own.rounds.iter().flatten() {
+                let accepted = lane.committed - 1;
+                for j in 0..lane.extent.min(accepted + 1) {
+                    at[j as usize].1 += 1;
+                    if j < accepted {
+                        at[j as usize].0 += 1;
+                    }
+                }
+            }
+            let tokens: u32 = own.rounds.iter().flatten().map(|l| l.committed).sum();
+            println!(
+                "{what}: {} rounds for {tokens} tokens, acceptance per position (accepted/reached) {at:?}",
+                own.rounds.len()
+            );
+            if window == 0 {
+                assert!(own.rounds.iter().flatten().all(|l| l.extent == 0 && l.committed == 1), "{what}: drafted past the rows");
+            } else {
+                assert!(at[0].0 > 0, "{what}: the drafter's first drafts were never accepted: {at:?}");
+            }
+            if kv_format == KvFormat::Bf16 {
+                assert_eq!(own.tokens, none.tokens, "{what}: the drafter's drafts changed the committed text");
+                for (lane, (p, q)) in own.probes.iter().zip(&none.probes).enumerate() {
+                    assert_eq!(same_bits(p, q), 0, "{what}: lane {lane}'s state after the drafter's rounds is not none's");
+                }
+            } else {
+                assert_near_tie(&mut engine, &prompts, &none.tokens, &own.tokens, &format!("{what} drafter vs none"));
+            }
+            let off = engine.generate(&prompts, TOKENS).unwrap_or_else(|e| panic!("{what}: spec-off generate: {e}"));
+            assert_near_tie(&mut engine, &prompts, &off, &own.tokens, &format!("{what} spec-on vs spec-off"));
+        }
         drop(engine);
     }
 }

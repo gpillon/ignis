@@ -724,6 +724,7 @@ async fn a_load_with_kv_disk_exports_the_tier_from_the_first_scrape_within_bound
             kv_disk_bytes: Some(16 << 30),
             flash_next: None,
             draft_positions: 0,
+            drafter: None,
         },
     );
     let (api, metrics) = apps(server);

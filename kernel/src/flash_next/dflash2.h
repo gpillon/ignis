@@ -27,8 +27,8 @@
 //
 // The window frontier (`ignis_seq::dflash2_position`) follows the sequence's; a lane whose window
 // trails it -- a sequence restored without its window, which #816 makes a state section -- is
-// refused a verify round by name, never drafted from a stale window. A load with a width whose
-// round fits no draft is refused at bind.
+// refused a verify round by name, never drafted from a stale window. A width whose round fits no
+// draft in the row budget runs one-token rounds only, which keep the window whole (GitHub #815).
 
 #pragma once
 
@@ -85,10 +85,11 @@ struct Drafter {
 
 // Why a load of these options cannot draft with `geometry` on a model of `g`, or empty: a geometry
 // no operation runs or not the model's, attention inputs missing, repeated or past the model's
-// layers, more drafts than the drafter proposes, or a width of the load's lanes whose round fits no
-// draft (window_for 0).
+// layers, or more drafts than the drafter proposes. GitHub #815: a width of the load's lanes whose
+// round fits no draft in the row budget (window_for 0) is no refusal: it runs one-token rounds,
+// which tap and append, so the drafter steps aside there and drafts once fewer lanes share the rows.
 std::string refusal(const Geometry &g, const ignis_dflash2_geometry *geometry, const uint32_t *inputs,
-                    uint32_t decode_lanes, uint32_t draft_tokens, uint32_t row_budget);
+                    uint32_t draft_tokens);
 
 // Every device byte the drafter's rounds keep (ADR 0030), at the load's widest round.
 struct Plan {

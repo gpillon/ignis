@@ -84,7 +84,7 @@ FeatureTaps Drafter::sink(void *rows, int32_t first_row) const {
 }
 
 std::string refusal(const Geometry &g, const ignis_dflash2_geometry *geometry, const uint32_t *inputs,
-                    uint32_t decode_lanes, uint32_t draft_tokens, uint32_t row_budget) {
+                    uint32_t draft_tokens) {
   if (geometry == nullptr) {
     return "a DFlash2 load names its drafter's dimensions (ignis_model_load_options.dflash2): its file states them";
   }
@@ -111,12 +111,6 @@ std::string refusal(const Geometry &g, const ignis_dflash2_geometry *geometry, c
   if (draft_tokens == 0 || draft_tokens > geometry->max_draft_tokens) {
     return "draft_tokens " + std::to_string(draft_tokens) + " is not in 1.." +
            std::to_string(geometry->max_draft_tokens) + ", the drafts the DFlash2 drafter proposes a round";
-  }
-  for (uint32_t lanes = 1; lanes <= decode_lanes; ++lanes) {
-    if (verify::window_for(draft_tokens, row_budget, lanes) == 0) {
-      return "a round of " + std::to_string(lanes) + " lanes fits no draft in the row budget, and the DFlash2 "
-             "drafter runs in verify rounds only: fewer decode_lanes or a wider draft_row_budget";
-    }
   }
   return {};
 }

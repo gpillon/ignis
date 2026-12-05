@@ -2944,9 +2944,10 @@ fn a_draft_setting_only_the_other_models_drafter_reads_is_ignored_where_it_is_na
 /// the profile's window and each window that holds two round shapes, the
 /// effective document of each model's start, and the file `config generate`
 /// writes of it, read back, in both formats, to the same load. Every start
-/// starts but the one refused by design, Flash-Next's beside an unscoped
-/// `dflash2`, refused naming its drafter (GitHub #733), which has no document
-/// to read back.
+/// starts but those refused by design, which have no document to read back:
+/// Flash-Next's beside an unscoped `dflash2`, refused naming its drafter
+/// (GitHub #733), and Qwen4-35B-A3B's beside one with no window, refused
+/// naming the window its own drafter needs (GitHub #815).
 #[test]
 fn every_profiles_effective_document_reads_back_under_every_backend() {
     let windows: Vec<String> = (8..=15).map(|window| window.to_string()).collect();
@@ -2966,8 +2967,9 @@ fn every_profiles_effective_document_reads_back_under_every_backend() {
             for family in field::FAMILIES {
                 let started = match config(&flags).for_family(family) {
                     Ok(started) => started,
-                    Err(e) if family == ModelFamily::Qwen4_35bA3b && backend.contains(&"dflash2") => {
-                        assert!(e.0.contains("--spec-backend dflash2") && e.0.contains("Qwen4-35B-A3B drafts with mtp"), "{flags:?}: {e}");
+                    // GitHub #815: its drafter takes no window but one named for it.
+                    Err(e) if family == ModelFamily::Qwen4_35bA3b && backend == &["--spec-backend", "dflash2"] => {
+                        assert!(e.0.contains("--spec-backend dflash2") && e.0.contains("--qwen435ba3b-spec-draft-tokens"), "{flags:?}: {e}");
                         continue;
                     }
                     Err(e) if family == ModelFamily::FlashNext && backend.contains(&"dflash2") => {
@@ -5657,6 +5659,115 @@ fn qwen4_35b_a3b_drafts_with_its_own_head_when_named_or_under_the_rtx5090_profil
     assert_eq!(flash_nexts.for_family(qwen4).unwrap().draft_rows, None, "Flash-Next's rows are its own");
     let err = config(&["--spec-backend", "mtp", "--spec-draft-tokens", "0"]).for_family(qwen4).expect_err("the head drafts 1..=7").0;
     assert!(err.contains("--spec-draft-tokens 0") && err.contains("Qwen4-35B-A3B's MTP head drafts 1..=7"), "{err}");
+}
+
+/// GitHub #815: Qwen4-35B-A3B drafts with DFlash2 when it is named, with the
+/// settings the 27B's drafter takes -- for it or for every model, by flag or
+/// by file, at the window and the row budget given -- and the profile keeps
+/// its head. A window the `rtx5090` profile gives beside its head is the
+/// head's, so a DFlash2 named with none of its own is refused at start naming
+/// the window it needs, and dropped on a switch (make's start names an
+/// unscoped `dflash2` for the 27B), as before Qwen4-35B-A3B had a drafter.
+/// Flash-Next has none, and refuses it by name.
+#[test]
+fn qwen4_35b_a3b_drafts_with_dflash2_when_named_and_flash_next_refuses_it() {
+    let qwen4 = ModelFamily::Qwen4_35bA3b;
+    let dflash2 = |tokens| Some(Speculation::new(SpeculativeBackend::Dflash2, tokens).unwrap());
+    let on = |flags: &[&str], family| config(flags).for_family(family).map(|fitted| (fitted.speculation, fitted.draft_rows));
+    for name in profile::built_in().keys() {
+        for flags in [
+            vec!["--qwen435ba3b-spec-backend", "dflash2", "--qwen435ba3b-spec-draft-tokens", "5"],
+            vec!["--spec-backend", "dflash2", "--spec-draft-tokens", "5"],
+        ] {
+            let mut all = vec!["--profile", name.as_str()];
+            all.extend_from_slice(&flags);
+            assert_eq!(on(&all, qwen4).unwrap_or_else(|e| panic!("{all:?}: {e}")), (dflash2(5), None), "{all:?}");
+        }
+        let rows = ["--profile", name.as_str(), "--qwen435ba3b-spec-backend", "dflash2", "--qwen435ba3b-spec-draft-tokens", "7", "--qwen435ba3b-spec-draft-rows", "16"];
+        assert_eq!(on(&rows, qwen4).unwrap(), (dflash2(7), Some(16)), "{name}");
+        // The 27B keeps its own: a DFlash2 named for Qwen4-35B-A3B alone is not the 27B's.
+        let mut own = vec!["--profile", name.as_str()];
+        own.extend_from_slice(&rows[2..]);
+        assert_eq!(on(&own, ModelFamily::Qwen38_27b).unwrap().0, on(&["--profile", name.as_str()], ModelFamily::Qwen38_27b).unwrap().0, "{name}");
+    }
+    let file = "spec:\n  qwen435ba3b:\n    backend: dflash2\n    draft_tokens: 7\n";
+    let read = with_files(&["--config", "c.yaml", "--profile", "rtx5090"], no_env, &MemFiles::with(&[("c.yaml", file)])).unwrap();
+    assert_eq!(read.for_family(qwen4).unwrap().speculation, dflash2(7), "the config file's fields");
+
+    // The profile's window of 2 is its head's.
+    let alone = ["--profile", "rtx5090", "--qwen435ba3b-spec-backend", "dflash2"];
+    let err = config(&alone).for_family(qwen4).expect_err("no window of its own").0;
+    assert!(err.contains("--qwen435ba3b-spec-backend dflash2") && err.contains("--qwen435ba3b-spec-draft-tokens"), "{err}");
+    // make's start: an unscoped `dflash2`, the 27B's window from the profile.
+    let make = config(&["--profile", "rtx5090", "--spec-backend", "dflash2"]);
+    let err = make.for_family(qwen4).expect_err("no window of its own at start").0;
+    assert!(err.contains("--spec-backend dflash2") && err.contains("Qwen4-35B-A3B"), "{err}");
+    let (switched, dropped) = fit_to_family(&make.for_family(ModelFamily::Qwen38_27b).unwrap(), qwen4).expect("a switch");
+    assert_eq!(switched.speculation, None);
+    assert!(dropped.iter().any(|flag| flag == "--spec-backend"), "{dropped:?}");
+    // A switch drops it without a window of its own or at the 27B's 15, past what the program verifies: either
+    // was named for the 27B. A window named for every model within the program's is the drafter's too.
+    for flags in [
+        &["--profile", "rtx5090", "--spec-backend", "dflash2", "--spec-draft-tokens", "15"][..],
+        &["--profile", "rtx5090", "--qwen435ba3b-spec-backend", "dflash2"],
+    ] {
+        let (switched, dropped) = fit_to_family(&config(flags).for_family(ModelFamily::Qwen38_27b).unwrap(), qwen4).expect("a switch");
+        assert_eq!(switched.speculation, None, "{flags:?}");
+        assert!(dropped.iter().any(|flag| flag == "--spec-backend"), "{flags:?}: {dropped:?}");
+    }
+    for flags in [
+        &["--profile", "rtx5090", "--qwen435ba3b-spec-backend", "dflash2", "--qwen435ba3b-spec-draft-tokens", "7"][..],
+        &["--profile", "none", "--spec-backend", "dflash2", "--spec-draft-tokens", "7"],
+    ] {
+        let (switched, _) = fit_to_family(&config(flags).for_family(ModelFamily::Qwen38_27b).unwrap(), qwen4).expect("a switch");
+        assert_eq!(switched.speculation, dflash2(7), "{flags:?}");
+    }
+    // A live change on a running Qwen4-35B-A3B is judged as a start: one named for it with its window runs, one
+    // that a switch would drop is refused naming what it needs, never accepted to run nothing.
+    let running = config(&["--profile", "rtx5090"]).for_family(qwen4).unwrap();
+    let scoped = |entries: &[(&str, &str)]| {
+        let mut patch = source::Layer::default();
+        for (name, raw) in entries {
+            let meta = schema::field("spec", name).unwrap();
+            patch.set(meta, Some(qwen4), source::Candidate { raw: raw.to_string(), spelling: meta.file_key() }).unwrap();
+        }
+        patch
+    };
+    let ok = running.with_patch(&scoped(&[("backend", "dflash2"), ("draft_tokens", "7")])).expect("the drafter with its window");
+    assert_eq!(ok.speculation, dflash2(7));
+    let every = running.with_patch(&patch_of(&[("spec", "backend", "dflash2"), ("spec", "draft_tokens", "7")]));
+    assert_eq!(every.expect("named for every model with a window").speculation, dflash2(7));
+    for patch in [scoped(&[("backend", "dflash2")]), patch_of(&[("spec", "backend", "dflash2")])] {
+        let err = running.with_patch(&patch).expect_err("dropped by a switch").0;
+        assert!(err.contains("dflash2") && err.contains("--qwen435ba3b-spec-draft-tokens"), "{err}");
+    }
+    // A window past the program's, on a Qwen4-35B-A3B drafting with DFlash2, is refused too, never run as none:
+    // in its own scope, and for every model where its window is every model's.
+    let unscoped = config(&["--profile", "rtx5090", "--spec-backend", "dflash2", "--spec-draft-tokens", "7"]).for_family(qwen4).unwrap();
+    assert_eq!(unscoped.speculation, dflash2(7));
+    for (running, patch) in [(&ok, scoped(&[("draft_tokens", "9")])), (&unscoped, patch_of(&[("spec", "draft_tokens", "9")]))] {
+        let err = running.with_patch(&patch).expect_err("past the program's window").0;
+        assert!(err.contains("9") && err.contains("--qwen435ba3b-spec-draft-tokens"), "{err}");
+    }
+    // Its own window, in its scope, wins over one for every model, as at start.
+    assert_eq!(ok.with_patch(&patch_of(&[("spec", "draft_tokens", "9")])).expect("its own window stands").speculation, dflash2(7));
+    // The effective document of make's start reads back to the same loads: the profile's window stays the head's.
+    for document in [file::effective_document(&make), file::generated_document(&make)] {
+        let files = MemFiles::with(&[("c.yaml", &Format::Yaml.write(&document))]);
+        let read = with_files(&["--config", "c.yaml", "--profile", "rtx5090"], no_env, &files).expect("it reads back");
+        let err = read.for_family(qwen4).expect_err("no window of its own, read back").0;
+        assert!(err.contains("--qwen435ba3b-spec-draft-tokens"), "{err}: {document}");
+        assert_eq!(read.for_family(ModelFamily::Qwen38_27b).unwrap().speculation, make.for_family(ModelFamily::Qwen38_27b).unwrap().speculation);
+    }
+
+    // Flash-Next refuses it at start naming its drafter, unscoped or for it alone.
+    for flags in [
+        &["--spec-backend", "dflash2", "--spec-draft-tokens", "7"][..],
+        &["--qwen38flashnext-spec-backend", "dflash2", "--qwen38flashnext-spec-draft-tokens", "7"],
+    ] {
+        let err = on(flags, ModelFamily::FlashNext).expect_err("Flash-Next has no DFlash2 drafter").0;
+        assert!(err.contains("dflash2") && err.contains("Qwen3.8-Flash-Next drafts with mtp"), "{flags:?}: {err}");
+    }
 }
 
 /// Its context is trained to 1,048,576 tokens, so `auto` rotates no request by

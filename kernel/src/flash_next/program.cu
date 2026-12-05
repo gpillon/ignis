@@ -814,8 +814,8 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
   // GitHub #814: a DFlash2 load's drafter -- its file's geometry and the layers its taps read, which
   // its companion names (dflash2.h); its weights bind beside the program's (model.cu).
   if (fn->speculative_backend == IGNIS_SPECULATIVE_DFLASH2) {
-    if (const std::string why = dflash2::refusal(fn->g, options->dflash2, options->dflash2_attention_inputs,
-                                                 fn->decode_lanes, fn->draft_tokens, fn->draft_row_budget);
+    if (const std::string why =
+            dflash2::refusal(fn->g, options->dflash2, options->dflash2_attention_inputs, fn->draft_tokens);
         !why.empty()) {
       *error = "Flash-Next's program's DFlash2 drafter: " + why;
       return nullptr;

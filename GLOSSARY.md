@@ -1212,20 +1212,32 @@ hq-e8-2b: eight lanes at a 40,960-token context are ~20 GiB of BF16 KV against
 ~3.02 GB of hq (**KV format**).
 
 **DFlash2**:
-The 5-layer sliding-window (2048) speculative-decoding drafter (hidden 5120,
-draft tokens 1..15, native acceptance 3.4–3.7 tokens/round at 7). Selected at load
-(`--spec-backend dflash2 --spec-draft-tokens N`); without it none of the 66
-`dflash2/*` objects is bound.
+A 5-layer sliding-window (2048) speculative-decoding drafter, a second small
+model beside the target, reading its **feature taps**, its token embedding and
+its output head. Two models have one, of the same 66 `dflash2/*` objects at
+their own sizes: the 27B's (hidden 5120, draft tokens 1..15, a non-causal
+block, native acceptance 3.4–3.7 tokens/round at 7), every profile's default
+but `rtx-12gb`'s, grafted into its artifact; and Qwen4-35B-A3B's (hidden 2048,
+16 query and 2 KV heads, a causal block, draft tokens 1..7, NVFP4, about
+0.22 GB), opt-in beside its **MTP head** (ADR 0110), in a container of its own
+beside the main one or its `.ignis` file's `dflash2` part, its sizes read from
+the `config.json` it carries (#812, #813). Selected at load (`--spec-backend
+dflash2 --spec-draft-tokens N`); without it nothing of it is bound or opened.
+Flash-Next has none.
 
 **Draft window**:
 The most tokens the drafter proposes per round (`--spec-draft-tokens`), fixed
-for the life of a load: 1..15 under **DFlash2** (required; #687), 1..7 under
-Flash-Next's **MTP head** (default 2) and the verify substrate alone; 0..7
-under the 27B's MTP head (default 7), where 0 is a load with no speculation,
-the load `off` makes, nothing of the head bound (#623). Past 7 it is the
-load's widest window, its **extended shape**'s, and a round at its **base
-shape** drafts 7: the window a round drafts is its round shape's. Not to be
-confused with the drafter's own 2048-token sliding **drafter window**.
+for the life of a load: 1..15 under the 27B's **DFlash2** (required; #687),
+1..7 under Qwen4-35B-A3B's (named for it: a profile's window beside its head is
+the head's; #815), 1..7 under Flash-Next's and Qwen4-35B-A3B's **MTP head**
+(default 2) and the verify substrate alone; 0..7 under the 27B's MTP head
+(default 7), where 0 is a load with no speculation, the load `off` makes,
+nothing of the head bound (#623). Past 7 it is the 27B's load's widest window,
+its **extended shape**'s, and a round at its **base shape** drafts 7: the
+window a round drafts is its round shape's. On Flash-Next's program the row
+budget cuts it as lanes join, to 0 where a round of that many lanes runs
+one-token rounds. Not to be confused with the drafter's own 2048-token sliding
+**drafter window**.
 
 **Draft setting**:
 A `spec` field only a drafter reads: the **draft window**, the proposal head,
@@ -1238,14 +1250,21 @@ it, it is ignored, neither refused nor dropped (#729).
 
 **Drafter window**:
 A sequence's DFlash2 context: every drafter layer's BF16 K and V for the last
-2048 positions (40 MiB). Per-sequence state in the sequence pool, one lane per
-slot, and one **state section** of a pool built with the drafter.
+2048 positions, at the drafter's own KV heads (40 MiB on the 27B, 10 MiB on
+Qwen4-35B-A3B). Per-sequence state in the sequence pool, one lane per slot,
+and one **state section** of a 27B pool built with the drafter; on
+Qwen4-35B-A3B's not one yet (#816), and a one-token round appends to it as a
+verify round's committed columns do.
 
 **Feature taps**:
-The target's hidden states at layers 5, 19, 33, 47 and 61, concatenated and
-projected into the drafter's context. Taken by a prefill chunk and by the
-verify traversal; scoped to that chunk or round: never persisted, never a state
-section.
+The target's vectors a **DFlash2** drafter reads, one a tapped layer,
+concatenated and projected into its context: on the 27B the hidden states
+after layers 5, 19, 33, 47 and 61; on Qwen4-35B-A3B the attention input of
+layers 20, 24, 28, 32 and 36, each its hyper-connection read's mixed row before
+attention (the drafter's config names the layer before each,
+`Companion::tapped_layers`). Taken by a prefill chunk and by the verify
+traversal, and on Flash-Next's program by a one-token round; scoped to that
+chunk or round: never persisted, never a state section.
 
 **Drafter floor**:
 The first prompt position whose **feature taps** a later **drafter window**
@@ -1463,8 +1482,10 @@ pass that verifies them, or a fake drafter in the substrate's own tests
 per call). The 27B has two, one per load: **DFlash2**, every profile's, and its
 **MTP head** (ADR 0095), chosen with `--spec-backend mtp`: a load built for it
 binds the head and keeps its state current; its chain proposes in the verify
-round (#621). `ModelFamily::drafters` lists a model's, its default first
-(#623).
+round (#621). Qwen4-35B-A3B has two too (ADR 0110): its MTP head, the
+default, and its DFlash2, chosen with `--spec-backend dflash2`, whose commit
+drafts each lane's next round as the head's does. Flash-Next has its head
+alone. `ModelFamily::drafters` lists a model's, its default first (#623).
 
 **Draft rule**:
 How a **verify round**'s sampling lanes draft and accept (`--spec-draft-rule`,
