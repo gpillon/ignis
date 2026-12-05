@@ -294,8 +294,13 @@ fn flash_nexts_companion_encodes_the_set_as_served() {
     let frontend = FrontendSet::from_reader(&reader).expect("frontend");
     let geometry = FlashNextGeometry::of(&reader).expect("its geometry");
     let hidden = ModelConfig::flash_next_from(family, &geometry).hidden as usize;
+    // Qwen4-35B-A3B holds every expert on the card, so no staging ring lends
+    // the encode room: its prefill scratch alone holds the set's largest
+    // item (2,025 merged tokens) at a longer context (9,858 at 262,144 tokens
+    // under `host`, 488 at 8,192). The rows do not depend on the context.
+    let context = if family == ignis_core::compute::ModelFamily::Qwen4_35bA3b { 262_144 } else { MAX_CONTEXT };
     let options = EngineOptions {
-        max_context_tokens: MAX_CONTEXT,
+        max_context_tokens: context,
         prefill_chunk_tokens: PREFILL_CHUNK,
         vision: Some(Vision::new(MAX_CONTEXT).expect("an envelope").with_residency(VisionResidency::Host)),
         ..EngineOptions::default()

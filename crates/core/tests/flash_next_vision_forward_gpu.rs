@@ -68,7 +68,17 @@ mod embedding_rows;
 use embedding_rows::embedding_rows;
 
 const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
-const MAX_CONTEXT: u32 = 8192;
+/// Flash-Next's context; Qwen4-35B-A3B's is twice it (GitHub #827): with
+/// every expert on the card it has no staging ring, and its prefill scratch
+/// at 8,192 tokens and 128-token chunks holds no encode with the tower's
+/// staging slots, so a `host` vision load would be refused.
+fn max_context() -> u32 {
+    if artifact_in(&model_dir()).ends_with(ignis_artifact::packer::QWEN4_35B_A3B_ARTIFACT_FILE_NAME) {
+        16_384
+    } else {
+        8192
+    }
+}
 /// Small chunks, so a span of a few hundred tokens crosses chunk boundaries.
 const CHUNK: u32 = 128;
 
@@ -79,7 +89,7 @@ fn model_dir() -> PathBuf {
 /// The vision every vision load here takes: the context's envelope, the
 /// pool at its floor, the tower where `residency` puts it.
 fn vision(residency: VisionResidency) -> Vision {
-    Vision::new(MAX_CONTEXT).expect("an envelope").with_residency(residency)
+    Vision::new(max_context()).expect("an envelope").with_residency(residency)
 }
 
 /// A load with `vision` (`None`: a text load), or `None` through
@@ -91,7 +101,7 @@ fn engine(vision: Option<Vision>) -> Option<FlashNextEngine> {
         return None;
     }
     let options =
-        EngineOptions { max_context_tokens: MAX_CONTEXT, prefill_chunk_tokens: CHUNK, vision, ..EngineOptions::default() };
+        EngineOptions { max_context_tokens: max_context(), prefill_chunk_tokens: CHUNK, vision, ..EngineOptions::default() };
     match FlashNextEngine::load(&dir, options) {
         Ok(engine) => Some(engine),
         Err(e) => {
@@ -200,7 +210,7 @@ fn media_columns_replace_their_placeholders_in_every_stream() {
         let vocab = engine.vocab();
         let pool = match residency {
             VisionResidency::Host => 0,
-            VisionResidency::Device => asked.pool_bytes(MAX_CONTEXT, width),
+            VisionResidency::Device => asked.pool_bytes(max_context(), width),
         };
         assert_eq!(engine.planned().media_embedding_bytes, pool, "{residency:?}: the plan's pool line");
         assert_eq!(engine.reserved().media_embedding_bytes, pool, "{residency:?}: the pool the load holds");

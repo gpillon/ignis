@@ -128,9 +128,16 @@ fn model() -> (PathBuf, PathBuf, ModelFamily) {
 }
 
 /// The vision both loads take: the context's envelope, the tower in host
-/// memory (the RTX 5090 profile's residency).
+/// memory (the RTX 5090 profile's residency). Qwen4-35B-A3B's in VRAM
+/// (GitHub #827): with every expert on the card it has no staging ring, and
+/// its prefill scratch at BF16 KV and 128-token chunks holds no encode with
+/// the tower's staging slots (705 merged tokens without them).
 fn vision() -> Vision {
-    Vision::new(MAX_CONTEXT).expect("an envelope").with_residency(VisionResidency::Host)
+    let residency = match model().2 {
+        ModelFamily::Qwen4_35bA3b => VisionResidency::Device,
+        _ => VisionResidency::Host,
+    };
+    Vision::new(MAX_CONTEXT).expect("an envelope").with_residency(residency)
 }
 
 // ── the loads ───────────────────────────────────────────────────────────────

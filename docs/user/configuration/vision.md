@@ -151,7 +151,11 @@ What it costs, on the RTX 5090 at the profile's 1,048,576-token context:
   16,384 tokens (4096 x 4096 pixels) at any prefill chunk. The VRAM plan is a
   text load's line for line; the `ignis.runtime.flash_next_plan` event names
   the bound as `vision_item_max_tokens`. At a shorter context the scratch is
-  smaller, and a larger image is shrunk to what it holds, aspect kept. Under
+  smaller, and a larger image is shrunk to what it holds, aspect kept, so the
+  bound falls with the context (about a tenth of it at 40,960 tokens and
+  1,024-token chunks); `device` raises it, needing no staging slots in the
+  scratch. A short context with narrow chunks can hold no image at all under
+  `host`: the start is then refused, naming the prefill scratch. Under
   `device` the tower (479 MB) and the embedding pool (128 MiB at the default
   32,768-token envelope) come out of the KV pool.
 - **Host RAM under `host`**: the tower's 480 MB (480,194,560 bytes with its

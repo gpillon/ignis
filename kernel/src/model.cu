@@ -1992,7 +1992,7 @@ std::unique_ptr<ignis_model> validate_and_bind(const struct ignis_bound_tensor *
         const uint32_t bound =
             vision_item_bound(scratch, ring, slot, std::min(out.vision_item_max_tokens, max_context_tokens));
         if (bound == 0) {
-          set_error("ignis_model_load: Qwen3.8-Flash-Next's prefill scratch of " + std::to_string(scratch) +
+          set_error("ignis_model_load: the prefill scratch of " + std::to_string(scratch) +
                     " bytes" +
                     (ring == 0 ? std::string(" holds")
                                : " and its expert staging ring of " + std::to_string(ring) + " bytes hold") +
