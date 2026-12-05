@@ -41,10 +41,9 @@ mod support;
 use std::path::{Path, PathBuf};
 
 use ignis_artifact::flash_next::FlashNextGeometry;
-use ignis_artifact::packer::ARTIFACT_FILE_NAME;
 use ignis_artifact::vision::{PreparedMedia, PATCH_FEATURES};
 use ignis_artifact::{bind_model_scope_27b_with, materialize, CudaDevice, FrontendSet, Reader};
-use ignis_core::compute::{ModelConfig, ModelFamily};
+use ignis_core::compute::ModelConfig;
 use ignis_core::flash_next::EngineOptions;
 use ignis_core::gpu_profile;
 use ignis_core::model_load::{load_qwen38_27b_with_options, model_scope};
@@ -54,7 +53,6 @@ use ignis_core::{ExceptionWeights, KvFormat, RopeScaling, Vision, VisionResidenc
 use ignis_runtime::{FlashNextLeaf, StepLeaf};
 use serde_json::json;
 
-const FLASH_NEXT_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 const ARTIFACT_27B: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
 /// The loads' context and vision envelope: room for every item, whole.
 const MAX_CONTEXT: u32 = 8192;
@@ -283,16 +281,19 @@ fn write_dump(family: &str, artifact: &Path, hidden: usize, encoded: &[Encoded])
 #[test]
 #[ignore = "GPU profile only: the Flash-Next artifact, its vision companion and the card exclusively"]
 fn flash_nexts_companion_encodes_the_set_as_served() {
-    let dir = std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(FLASH_NEXT_DIR), PathBuf::from);
-    let artifact = dir.join(ARTIFACT_FILE_NAME);
+    // GitHub #827: `IGNIS_FLASH_NEXT_DIR` may name Qwen4-35B-A3B's directory,
+    // whose dump is `<out>/qwen4-35b-a3b/`.
+    let (dir, artifact, family) = support::flash_next_program_model();
     let companion = ignis_core::flash_next_vision::companion_in(&dir);
     for path in [&artifact, &companion] {
         if !path.exists() && gpu_profile::skip_or_fail(&format!("absent: {}", path.display())) {
             return;
         }
     }
-    let frontend = FrontendSet::from_reader(&Reader::open(&artifact).expect("open the artifact")).expect("frontend");
-    let hidden = ModelConfig::flash_next_from(ModelFamily::FlashNext, &FlashNextGeometry::qwen38_flash_next()).hidden as usize;
+    let reader = Reader::open(&artifact).expect("open the artifact");
+    let frontend = FrontendSet::from_reader(&reader).expect("frontend");
+    let geometry = FlashNextGeometry::of(&reader).expect("its geometry");
+    let hidden = ModelConfig::flash_next_from(family, &geometry).hidden as usize;
     let options = EngineOptions {
         max_context_tokens: MAX_CONTEXT,
         prefill_chunk_tokens: PREFILL_CHUNK,
@@ -307,13 +308,13 @@ fn flash_nexts_companion_encodes_the_set_as_served() {
         }
     };
     let model = leaf.load_model().unwrap_or_else(|code| panic!("load the model: leaf code {code}"));
-    let encoded = encode_set("qwen3.8-flash-next", &frontend, hidden, |item| {
+    let encoded = encode_set(family.model_id(), &frontend, hidden, |item| {
         let media = leaf.encode_media(&model, item).unwrap_or_else(|code| panic!("encode: leaf code {code}"));
         let rows = media.read_bits(hidden as u64).unwrap_or_else(|e| panic!("read the embedding: {e}"));
         leaf.release_media(&model, media);
         rows
     });
-    write_dump("qwen3.8-flash-next", &artifact, hidden, &encoded);
+    write_dump(family.model_id(), &artifact, hidden, &encoded);
     leaf.release_model(model);
 }
 

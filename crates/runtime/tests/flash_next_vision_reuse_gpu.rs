@@ -51,7 +51,9 @@
 //! ```
 //!
 //! Machine-local: `F:/ai/models/Qwen3.8-Flash-Next-ignis/` with its vision
-//! companion (or `IGNIS_FLASH_NEXT_DIR`). Explicit GPU profile (ADR 0006):
+//! companion (or `IGNIS_FLASH_NEXT_DIR`, which may name Qwen4-35B-A3B's
+//! directory, GitHub #827: its indexer blocks and dense range are Flash-Next's,
+//! so the frontiers are the same). Explicit GPU profile (ADR 0006):
 //! outside `IGNIS_GPU_PROFILE=1` a missing artifact or GPU is a skip, under it
 //! a failure. Needs ~40 GB of free RAM: the pinned expert pool, the tower and
 //! the embedding pool, two host retained slots and a 1 GiB arena.
@@ -60,11 +62,10 @@
 
 use std::path::PathBuf;
 
-use ignis_artifact::packer::ARTIFACT_FILE_NAME;
 use ignis_artifact::vision::layout::{assign_positions, token_types};
 use ignis_artifact::vision::{IMAGE_PAD_ID, PATCH_FEATURES};
 use ignis_core::compute::ModelConfig;
-use ignis_core::flash_next::EngineOptions;
+use ignis_core::flash_next::{artifact_in, EngineOptions};
 use ignis_core::gpu_profile;
 use ignis_core::vision::{Grid, MediaItem, Multimodal};
 use ignis_core::{DecodeParams, KvFormat, Vision, VisionResidency};
@@ -98,9 +99,9 @@ fn model_dir() -> PathBuf {
 /// A vision load with prompt reuse's slots and arena, or `None` through
 /// `skip_or_fail` when the artifact, its companion or the GPU is not there.
 fn leaf() -> Option<FlashNextLeaf> {
-    let path = model_dir().join(ARTIFACT_FILE_NAME);
+    let path = artifact_in(&model_dir());
     if !path.exists() {
-        gpu_profile::skip_or_fail(&format!("no Flash-Next artifact at {}", path.display()));
+        gpu_profile::skip_or_fail(&format!("no artifact at {}", path.display()));
         return None;
     }
     let vision = Vision::new(MAX_CONTEXT).expect("an envelope").with_residency(VisionResidency::Host);
@@ -342,6 +343,7 @@ fn an_image_s_state_travels_through_checkpoints_and_spills_bit_for_bit() {
     let (tokens, multimodal) = prompt();
     let item = multimodal.media[0].token_span;
     assert_eq!((item.begin, item.count), (HEAD, (SIDE * SIDE) as usize), "the image's placeholders");
+    // Qwen4-35B-A3B's indexer compresses and selects as Flash-Next's.
     let indexer = ModelConfig::qwen38_flash_next().indexer.expect("Flash-Next's indexer");
     let block = indexer.compress_ratio as usize;
     // The geometry this rests on, said rather than hoped for.

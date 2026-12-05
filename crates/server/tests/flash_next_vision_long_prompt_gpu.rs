@@ -22,10 +22,8 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::PathBuf;
 use std::time::Duration;
 
-use ignis_artifact::packer::ARTIFACT_FILE_NAME;
 use ignis_artifact::{FrontendSet, Reader};
 use ignis_core::gpu_profile;
 use serde_json::{json, Value};
@@ -37,8 +35,6 @@ use support::live_server::SwitchingLiveServer;
 use support::media::data_uri;
 use support::vision_canary::fixture_dir;
 
-const FLASH_NEXT_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
-const MODEL: &str = "qwen3.8-flash-next";
 /// The indexer's dense range: a row with more visible tokens reads a
 /// selection of blocks (`Geometry::dense_threshold`, budget 2,048 + 3).
 const DENSE_RANGE: usize = 2051;
@@ -92,9 +88,14 @@ fn filler(sentences: usize) -> String {
     out
 }
 
+/// The id the model in the test's directory is served under.
+fn model() -> &'static str {
+    support::flash_next_program_model().2.model_id()
+}
+
 fn ask(runtime: &tokio::runtime::Runtime, url: &str, image: &str, text: &str) -> (String, u64) {
     let body = json!({
-        "model": MODEL,
+        "model": model(),
         "messages": [{ "role": "user", "content": [
             { "type": "image_url", "image_url": { "url": image } },
             { "type": "text", "text": text },
@@ -123,9 +124,8 @@ fn ask(runtime: &tokio::runtime::Runtime, url: &str, image: &str, text: &str) ->
 #[test]
 #[ignore = "GPU profile only: the real Flash-Next artifact and its vision companion"]
 fn a_long_prompt_reads_an_image_early_in_it_past_the_dense_range() {
-    let dir = std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(FLASH_NEXT_DIR), PathBuf::from);
-    let path = dir.join(ARTIFACT_FILE_NAME);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("no Flash-Next artifact at {}", path.display())) {
+    let (_, path, family) = support::flash_next_program_model();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("no artifact at {}", path.display())) {
         return;
     }
     let artifact = path.to_string_lossy().into_owned();
@@ -134,7 +134,7 @@ fn a_long_prompt_reads_an_image_early_in_it_past_the_dense_range() {
     let after_image = frontend.tokenizer().encode(&long).expect("tokenize the filler").len();
     println!("text after the image: {after_image} tokens");
     assert!(after_image > DENSE_RANGE + 200, "the text after the image passes the indexer's dense range");
-    let Some(live) = SwitchingLiveServer::start(options(), &artifact, MODEL) else { return };
+    let Some(live) = SwitchingLiveServer::start(options(), &artifact, family.model_id()) else { return };
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("client runtime");
 
     let cases = [

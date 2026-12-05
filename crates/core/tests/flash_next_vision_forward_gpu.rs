@@ -54,11 +54,11 @@
 use std::fs;
 use std::path::PathBuf;
 
-use ignis_artifact::packer::ARTIFACT_FILE_NAME;
+use ignis_artifact::flash_next::FlashNextGeometry;
 use ignis_artifact::vision::IMAGE_PAD_ID;
 use ignis_artifact::Reader;
-use ignis_core::compute::ModelConfig;
-use ignis_core::flash_next::{EngineOptions, FlashNextEngine};
+use ignis_core::compute::{ModelConfig, ModelFamily};
+use ignis_core::flash_next::{artifact_in, EngineOptions, FlashNextEngine};
 use ignis_core::step::{MultimodalPrefill, SamplingParams, SpanMediaColumns};
 use ignis_core::{gpu_profile, EmbeddingWidth, Vision, VisionResidency};
 
@@ -86,8 +86,8 @@ fn vision(residency: VisionResidency) -> Vision {
 /// `skip_or_fail` when the artifact or the GPU is not there.
 fn engine(vision: Option<Vision>) -> Option<FlashNextEngine> {
     let dir = model_dir();
-    if !dir.join(ARTIFACT_FILE_NAME).exists() {
-        gpu_profile::skip_or_fail(&format!("no Flash-Next artifact in {}", dir.display()));
+    if !artifact_in(&dir).exists() {
+        gpu_profile::skip_or_fail(&format!("no artifact in {}", dir.display()));
         return None;
     }
     let options =
@@ -112,9 +112,17 @@ fn prompt(count: usize) -> Option<Vec<u32>> {
     Some(tokens[..count].to_vec())
 }
 
+/// The model in the directory, as its artifact says it: its config and its id.
+fn model_config() -> (ModelConfig, String) {
+    let reader = artifact();
+    let family = ModelFamily::of_flash_next_program(&reader.identity().model_id).expect("a model of Flash-Next's program");
+    let geometry = FlashNextGeometry::of(&reader).expect("its geometry");
+    (ModelConfig::flash_next_to_load(family, &geometry).expect("its config"), family.model_id().to_owned())
+}
+
 /// The artifact, for its embedding table.
 fn artifact() -> Reader {
-    let path = model_dir().join(ARTIFACT_FILE_NAME);
+    let path = artifact_in(&model_dir());
     Reader::open(&path).unwrap_or_else(|e| panic!("open {}: {e:?}", path.display()))
 }
 
@@ -181,10 +189,10 @@ fn media_columns_replace_their_placeholders_in_every_stream() {
     let columns = embedding_rows(&artifact(), &tokens[first..first + count]);
     let scatter: Vec<i32> = (first as i32..(first + count) as i32).collect();
     let axes = equal_axes(tokens.len());
-    let config = ModelConfig::qwen38_flash_next();
-    let tower = ignis_artifact::flash_next::vision::geometry();
+    let (config, model_id) = model_config();
+    let tower = ignis_artifact::flash_next::vision::Companion::of(&model_id).expect("a model with a tower").tower();
     let width = EmbeddingWidth::from_inventory(&ignis_artifact::flash_next::vision::scope(&tower), config.hidden)
-        .expect("Flash-Next's merger writes its hidden width");
+        .expect("the model's merger writes its hidden width");
     let mut placed_by_residency = Vec::new();
     for residency in [VisionResidency::Host, VisionResidency::Device] {
         let asked = vision(residency);
@@ -217,7 +225,7 @@ fn media_columns_replace_their_placeholders_in_every_stream() {
         drop(media);
         placed_by_residency.push(placed);
     }
-    let vocab = ModelConfig::qwen38_flash_next().vocab as usize;
+    let vocab = config.vocab as usize;
     assert_bit_identical(&placed_by_residency[0], &placed_by_residency[1], vocab, "the host and the device pool");
 }
 

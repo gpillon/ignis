@@ -1,10 +1,12 @@
-//! Flash-Next answers a small image (GitHub #557, ADR 0087): one load with
+//! Flash-Next answers a small image (GitHub #557, ADR 0087), and so does
+//! Qwen4-35B-A3B with its own tower (GitHub #827), with MTP off and on: a load with
 //! vision on, built the way `main` builds it (`load::prepare_model` then
 //! `load::load_model`: the vision companion opened beside the artifact and
 //! held to it, the tower staged from host memory under the RTX 5090
 //! profile's `host` residency, the encode in the prefill scratch), answers
 //! the four vision canary images through chat completions and through
-//! Responses alike.
+//! Responses alike. With its MTP companion beside the artifact the four are
+//! asked again of a load drafting with the head (2 draft tokens).
 //!
 //! The images are the 27B canary's (`fixtures/vision_canary/`: a number, a
 //! colour, circles to count, a line of text), each small enough to stay
@@ -17,14 +19,15 @@
 //!
 //! Run under `scripts/gpu-profile.ps1` only (`IGNIS_GPU_PROFILE=1`): it
 //! needs the real artifact and its vision companion
-//! (`F:/ai/models/Qwen3.8-Flash-Next-ignis/`, or `IGNIS_FLASH_NEXT_DIR`), the
-//! card exclusively, and about 40 GiB of host RAM for the expert pool.
+//! (`F:/ai/models/Qwen3.8-Flash-Next-ignis/`, or `IGNIS_FLASH_NEXT_DIR`, which
+//! may name Qwen4-35B-A3B's directory), the card exclusively, and about 40 GiB
+//! of host RAM for Flash-Next's expert pool.
 
 #![cfg(feature = "cuda")]
 
 use std::path::PathBuf;
 
-use ignis_artifact::packer::ARTIFACT_FILE_NAME;
+use ignis_artifact::{flash_next, Reader};
 use ignis_core::gpu_profile;
 use serde_json::{json, Value};
 
@@ -33,9 +36,6 @@ mod support;
 
 use support::live_server::SwitchingLiveServer;
 use support::media::data_uri;
-
-const FLASH_NEXT_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
-const MODEL: &str = "qwen3.8-flash-next";
 
 /// One canary image, its question, and what a correct answer holds.
 struct Canary {
@@ -72,9 +72,9 @@ const CANARIES: [Canary; 4] = [
 /// The start options: vision on (a built-in profile leaves it off on
 /// Flash-Next), the RTX 5090 profile's `host` residency, a context the
 /// canary needs, no retained host slots and no idle unload, the loop guard
-/// off.
-fn options() -> ignis_server::config::Config {
-    let args: Vec<String> = [
+/// off; and `extra`.
+fn options(extra: &[&str]) -> ignis_server::config::Config {
+    let mut args: Vec<String> = [
         "--vision-enabled",
         "--model-max-context",
         "16384",
@@ -87,6 +87,7 @@ fn options() -> ignis_server::config::Config {
     ]
     .map(String::from)
     .to_vec();
+    args.extend(extra.iter().map(|flag| flag.to_string()));
     match ignis_server::config::resolve(&args, |_| None).expect("the options resolve") {
         ignis_server::config::ConfigOutcome::Config(config) => config,
         _ => unreachable!("flags without --help are a config"),
@@ -135,16 +136,29 @@ fn post(runtime: &tokio::runtime::Runtime, url: &str, body: Value) -> Value {
 #[ignore = "GPU profile only: the real Flash-Next artifact, its vision companion, and the card exclusively"]
 fn flash_next_answers_the_four_canary_images_on_both_apis() {
     let _ = tracing_subscriber::fmt().with_max_level(tracing::Level::INFO).try_init();
-    let dir = std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(FLASH_NEXT_DIR), PathBuf::from);
-    let artifact = dir.join(ARTIFACT_FILE_NAME);
+    let (dir, artifact, family) = support::flash_next_program_model();
     let companion = ignis_core::flash_next_vision::companion_in(&dir);
     for path in [&artifact, &companion] {
         if !path.exists() && gpu_profile::skip_or_fail(&format!("absent: {}", path.display())) {
             return;
         }
     }
-    let Some(live) = SwitchingLiveServer::start(options(), &artifact.to_string_lossy(), MODEL) else {
-        return;
+    let mut wrong = answers(&artifact, family, &[]);
+    let head = flash_next::mtp::companion_path(&artifact, &Reader::open(&artifact).expect("the artifact")).expect("a head's file");
+    if head.exists() {
+        wrong.extend(answers(&artifact, family, &["--spec-backend", "mtp", "--spec-draft-tokens", "2"]));
+    } else {
+        println!("no MTP companion at {}: the canary with MTP on is not run", head.display());
+    }
+    assert!(wrong.is_empty(), "answered wrongly: {wrong:#?}");
+}
+
+/// The four canaries asked of a load of `family`'s `artifact` with `extra`
+/// options, through both APIs: the wrong answers.
+fn answers(artifact: &std::path::Path, family: ignis_core::compute::ModelFamily, extra: &[&str]) -> Vec<String> {
+    let model = family.model_id();
+    let Some(live) = SwitchingLiveServer::start(options(extra), &artifact.to_string_lossy(), model) else {
+        return Vec::new();
     };
     let runtime = tokio::runtime::Runtime::new().expect("a client runtime");
     let mut wrong = Vec::new();
@@ -154,7 +168,7 @@ fn flash_next_answers_the_four_canary_images_on_both_apis() {
             &runtime,
             &format!("{}/v1/chat/completions", live.url),
             json!({
-                "model": MODEL,
+                "model": model,
                 "temperature": 0,
                 "enable_thinking": false,
                 "max_tokens": 64,
@@ -171,7 +185,7 @@ fn flash_next_answers_the_four_canary_images_on_both_apis() {
             &runtime,
             &format!("{}/v1/responses", live.url),
             json!({
-                "model": MODEL,
+                "model": model,
                 "temperature": 0,
                 "enable_thinking": false,
                 "max_output_tokens": 64,
@@ -187,11 +201,11 @@ fn flash_next_answers_the_four_canary_images_on_both_apis() {
         for (api, answer) in [("chat completions", chat_text(&chat)), ("responses", responses_text(&responses))] {
             let lower = answer.to_lowercase();
             let right = canary.needles.iter().all(|spellings| spellings.iter().any(|needle| lower.contains(needle)));
-            println!("{} via {api}: {} -- {answer:?}", canary.image, if right { "right" } else { "WRONG" });
+            println!("{model} {extra:?}: {} via {api}: {} -- {answer:?}", canary.image, if right { "right" } else { "WRONG" });
             if !right {
-                wrong.push(format!("{} via {api}: {answer:?}", canary.image));
+                wrong.push(format!("{model} {extra:?}: {} via {api}: {answer:?}", canary.image));
             }
         }
     }
-    assert!(wrong.is_empty(), "answered wrongly: {wrong:#?}");
+    wrong
 }

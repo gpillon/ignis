@@ -142,6 +142,42 @@ def test_a_dump_and_its_reference_compare_to_a_record_per_image_and_the_bar(tmp_
     assert len((tmp_path / "check.csv").read_text().strip().splitlines()) == 1 + 6
 
 
+
+def test_a_family_is_compared_against_another_familys_earlier_record_of_the_same_images(tmp_path):
+    # GitHub #827: Qwen4-35B-A3B's tower (its config's model type is qwen4_moe_vision) against Flash-Next's
+    # figures from the record of #560, with no Flash-Next dump.
+    fixture_record(tmp_path)
+    record_path = tmp_path / "source" / "visual.json"
+    cached = json.loads(record_path.read_text())
+    cached["config"]["vision_config"]["model_type"] = "qwen4_moe_vision"
+    record_path.write_text(json.dumps(cached))
+    model = tower_check.reference_model(str(tmp_path / "source"))
+    grids = {"a": (1, 4, 4), "b": (1, 2, 8), "c": (1, 6, 2), "d": (1, 2, 2)}
+    earlier = {"families": {"qwen3.8-flash-next": {"artifact": "fn.ninfer", "pooled_rel_l2": 0.05, "median_rel_l2": 0.05,
+                                                   "items": []}}}
+    items = {}
+    for item_id, grid in grids.items():
+        patches = bits(np.random.default_rng(len(item_id) + grid[2]).uniform(-1, 1, (int(np.prod(grid)), 96)))
+        exact = tower_check.reference_rows(model, patches, grid)
+        items[item_id] = (grid, patches, exact + 0.001 * np.abs(exact).mean() * RNG.standard_normal(exact.shape).astype(np.float32))
+        if item_id != "d":
+            earlier["families"]["qwen3.8-flash-next"]["items"].append({"id": item_id, "rel_l2": 0.05, "sq_err": 25.0, "sq_ref": 1e4})
+    dump = tmp_path / "dump"
+    write_dump(dump / "qwen4-35b-a3b", "qwen4-35b-a3b", items, OUT)
+    assert tower_check.main(["reference", "--family", "qwen4-35b-a3b", "--source", str(tmp_path / "source"),
+                             "--dump", str(dump), "--threads", "2"]) == 0
+    (tmp_path / "fn.json").write_text(json.dumps(earlier))
+    out = tmp_path / "check.json"
+    assert tower_check.main(["compare", "--dump", str(dump), "--family", "qwen4-35b-a3b", "--against", "qwen3.8-flash-next",
+                             "--against-record", str(tmp_path / "fn.json"), "--out", str(out)]) == 0
+    record = json.loads(out.read_text())
+    assert list(record["families"]) == ["qwen4-35b-a3b"]
+    assert record["against_record"]["family"] == "qwen3.8-flash-next"
+    assert record["bar"]["images"] == 3, "the images both have"
+    assert record["bar"]["qwen4_at_most_flash_next"] is True and record["bar"]["qwen4_lower_on"] == 3
+    assert record["bar"]["flash_next_pooled_rel_l2"] == pytest.approx(0.05)
+
+
 # ---------------------------------------------------------------------------------------------- the diagnosis
 import struct  # noqa: E402
 

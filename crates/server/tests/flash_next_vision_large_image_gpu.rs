@@ -21,6 +21,12 @@
 //!   does not hold of the encode, the staging ring does (the leaf's bind test
 //!   prints the bound such a scratch holds on its own).
 //!
+//! Qwen4-35B-A3B (GitHub #827, `IGNIS_FLASH_NEXT_DIR` naming its directory)
+//! holds every expert on the card, so it has no staging ring: its scratch
+//! alone, at the profile's 1,048,576-token context, holds the bound at
+//! either chunk. Its vision is on under the profile, so its text-only start
+//! names it off.
+//!
 //! The image is a vision canary's (`fixtures/vision_canary`) scaled to 4096 x
 //! 4096 pixels, nearest neighbour: 128 x 128 merged tokens, the item bound
 //! exactly. Its answer is the fact it shows (47, red), greedy, thinking off,
@@ -35,11 +41,10 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use ignis_artifact::packer::ARTIFACT_FILE_NAME;
+use ignis_core::compute::ModelFamily;
 use ignis_core::gpu_profile;
 use serde_json::{json, Value};
 
@@ -50,8 +55,6 @@ use support::live_server::SwitchingLiveServer;
 use support::media::data_uri;
 use support::vision_canary::fixture_dir;
 
-const FLASH_NEXT_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
-const MODEL: &str = "qwen3.8-flash-next";
 /// The processor's item bound: a 4096 x 4096 image, one merged token per
 /// 32 x 32 pixels.
 const ITEM_BOUND: u64 = 16_384;
@@ -137,9 +140,14 @@ fn screenshot_sized(name: &str) -> Vec<u8> {
 }
 
 /// The answer and the prompt's tokens.
+/// The id the model in the test's directory is served under.
+fn model() -> &'static str {
+    support::flash_next_program_model().2.model_id()
+}
+
 fn ask(runtime: &tokio::runtime::Runtime, url: &str, image: &str, question: &str) -> (String, u64) {
     let body = json!({
-        "model": MODEL,
+        "model": model(),
         "messages": [{ "role": "user", "content": [
             { "type": "image_url", "image_url": { "url": image } },
             { "type": "text", "text": question },
@@ -180,15 +188,14 @@ fn answers_the_screenshot_sized_images(live: &SwitchingLiveServer) {
     }
 }
 
-fn artifact() -> Option<String> {
-    let dir = std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(FLASH_NEXT_DIR), PathBuf::from);
-    let artifact = dir.join(ARTIFACT_FILE_NAME);
+fn artifact() -> Option<(String, ModelFamily)> {
+    let (dir, artifact, family) = support::flash_next_program_model();
     for path in [&artifact, &ignis_core::flash_next_vision::companion_in(&dir)] {
         if !path.exists() && gpu_profile::skip_or_fail(&format!("absent: {}", path.display())) {
             return None;
         }
     }
-    Some(artifact.to_string_lossy().into_owned())
+    Some((artifact.to_string_lossy().into_owned(), family))
 }
 
 /// The plan's lines a text and a vision start share, printed beside each
@@ -208,12 +215,13 @@ const SHARED: [&str; 8] = [
 #[ignore = "GPU profile only: the real Flash-Next artifact, its vision companion, and the card exclusively"]
 fn vision_on_and_off_plan_the_same_expert_cache_and_a_16384_token_image_is_answered() {
     events();
-    let Some(artifact) = artifact() else { return };
+    let Some((artifact, family)) = artifact() else { return };
+    let vision = support::scoped_flag(family, "vision-enabled");
     let text_plan = {
-        let Some(_live) = SwitchingLiveServer::start(options(&[]), &artifact, MODEL) else { return };
+        let Some(_live) = SwitchingLiveServer::start(options(&[&vision, "false"]), &artifact, family.model_id()) else { return };
         last_plan()
     };
-    let Some(live) = SwitchingLiveServer::start(options(&["--qwen38flashnext-vision-enabled"]), &artifact, MODEL) else {
+    let Some(live) = SwitchingLiveServer::start(options(&[&vision]), &artifact, family.model_id()) else {
         return;
     };
     let vision_plan = last_plan();
@@ -243,9 +251,10 @@ fn vision_on_and_off_plan_the_same_expert_cache_and_a_16384_token_image_is_answe
 #[ignore = "GPU profile only: the real Flash-Next artifact, its vision companion, and the card exclusively"]
 fn at_a_narrow_chunk_the_encode_takes_the_staging_ring_and_the_16384_token_image_is_answered() {
     events();
-    let Some(artifact) = artifact() else { return };
-    let flags = ["--qwen38flashnext-vision-enabled", "--qwen38flashnext-model-prefill-chunk", "1024"];
-    let Some(live) = SwitchingLiveServer::start(options(&flags), &artifact, MODEL) else { return };
+    let Some((artifact, family)) = artifact() else { return };
+    let flags = [support::scoped_flag(family, "vision-enabled"), support::scoped_flag(family, "model-prefill-chunk"), "1024".into()];
+    let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
+    let Some(live) = SwitchingLiveServer::start(options(&flags), &artifact, family.model_id()) else { return };
     let plan = last_plan();
     println!(
         "a 1,024-token chunk: program {} bytes, staging ring {} bytes, item bound {}",
@@ -253,7 +262,9 @@ fn at_a_narrow_chunk_the_encode_takes_the_staging_ring_and_the_16384_token_image
         field(&plan, "prefill_staging_bytes"),
         field(&plan, "vision_item_max_tokens")
     );
-    assert!(field(&plan, "prefill_staging_bytes") > 0, "a 32 GB card stages its prefill misses");
+    if family == ModelFamily::FlashNext {
+        assert!(field(&plan, "prefill_staging_bytes") > 0, "a 32 GB card stages Flash-Next's prefill misses");
+    }
     assert_eq!(field(&plan, "vision_item_max_tokens"), ITEM_BOUND, "the ring lends the encode what the scratch lacks");
     answers_the_screenshot_sized_images(&live);
 }

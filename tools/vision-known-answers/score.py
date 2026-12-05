@@ -4,7 +4,7 @@
                                                --out <dir> [--manifest <manifest.json>] [--model <id>]
                                                [--max-tokens 64]
     python tools/vision-known-answers/score.py compare --flash-next <label>.jsonl --qwen27b <label>.jsonl
-                                               [--out <json>]
+                                               [--names <first>,<second>] [--out <json>]
 
 `run` sends every image of the manifest (`manifest.json` beside this file: the vision canary's four images and
 the public ones `fetch.py` downloads) with its question to `POST /v1/chat/completions`, one at a time: the
@@ -24,7 +24,8 @@ right, and the questions ask for one word or one number to keep that rare.
 accuracy, the images only one got right, the paired bootstrap 95% interval of the accuracy difference
 (Flash-Next less the 27B, images resampled, 10,000 draws, seed 560) and the exact McNemar p. Its alarms, for
 the owner: a canary Flash-Next answered wrongly, and Flash-Next clearly below the 27B, meaning the interval
-lies wholly below zero.
+lies wholly below zero. `--names` names the two runs otherwise (GitHub #827: `qwen4,flash_next` puts
+Qwen4-35B-A3B's run beside Flash-Next's): the record's keys and the alarms say those names.
 
 Standard library only: any Python 3.9+.
 """
@@ -151,8 +152,10 @@ def mcnemar_p(b, c):
     return min(1.0, 2 * tail)
 
 
-def compare(flash_next, qwen27b, seed=BOOTSTRAP_SEED, resamples=BOOTSTRAP_RESAMPLES):
-    """The paired comparison of two runs' `.jsonl` (module docstring)."""
+def compare(flash_next, qwen27b, seed=BOOTSTRAP_SEED, resamples=BOOTSTRAP_RESAMPLES, names=("flash_next", "qwen27b")):
+    """The paired comparison of two runs' `.jsonl` (module docstring), the first named `names[0]`, the second
+    `names[1]`."""
+    first, second = names
     a, b = read_run(flash_next), read_run(qwen27b)
     ids = [i for i in a if i in b]
     if not ids:
@@ -165,28 +168,33 @@ def compare(flash_next, qwen27b, seed=BOOTSTRAP_SEED, resamples=BOOTSTRAP_RESAMP
     means = sorted(sum(d[rng.randrange(n)] for _ in range(n)) / n for _ in range(resamples))
     low, high = means[int(0.025 * resamples)], means[int(0.975 * resamples) - 1]
     fn_only, b27_only = d.count(1), d.count(-1)
-    out = {"images": n, "flash_next": {"right": sum(x), "accuracy": sum(x) / n},
-           "qwen27b": {"right": sum(y), "accuracy": sum(y) / n},
-           "difference": (sum(x) - sum(y)) / n, "flash_next_only": fn_only, "qwen27b_only": b27_only,
+    out = {"images": n, first: {"right": sum(x), "accuracy": sum(x) / n},
+           second: {"right": sum(y), "accuracy": sum(y) / n},
+           "difference": (sum(x) - sum(y)) / n, f"{first}_only": fn_only, f"{second}_only": b27_only,
            "bootstrap": {"low": low, "high": high, "resamples": resamples, "seed": seed},
            "mcnemar_p": mcnemar_p(fn_only, b27_only), "alarms": []}
     for i in ids:
         if a[i]["kind"] == "canary" and not a[i]["right"]:
-            out["alarms"].append(f"Flash-Next answered canary {i} wrongly: {a[i]['answer']!r}")
+            out["alarms"].append(f"{label(first)} answered canary {i} wrongly: {a[i]['answer']!r}")
     if high < 0:
-        out["alarms"].append(f"Flash-Next is clearly below the 27B: {sum(x)}/{n} against {sum(y)}/{n}, the "
+        out["alarms"].append(f"{label(first)} is clearly below {label(second)}: {sum(x)}/{n} against {sum(y)}/{n}, the "
                              f"difference's 95% interval [{low:+.3f}, {high:+.3f}] lies below zero")
     out["by_kind"] = {}
     for i in ids:
-        k = out["by_kind"].setdefault(a[i]["kind"], {"images": 0, "flash_next": 0, "qwen27b": 0})
+        k = out["by_kind"].setdefault(a[i]["kind"], {"images": 0, first: 0, second: 0})
         k["images"] += 1
-        k["flash_next"] += int(a[i]["right"])
-        k["qwen27b"] += int(b[i]["right"])
+        k[first] += int(a[i]["right"])
+        k[second] += int(b[i]["right"])
     return out
 
 
+def label(name):
+    """A run's name as an alarm says it."""
+    return {"flash_next": "Flash-Next", "qwen27b": "the 27B", "qwen4": "Qwen4-35B-A3B"}.get(name, name)
+
+
 def run_compare(args):
-    out = compare(args.flash_next, args.qwen27b)
+    out = compare(args.flash_next, args.qwen27b, names=tuple(args.names.split(",")))
     print(json.dumps({k: v for k, v in out.items() if k != "by_kind"}, indent=1))
     for alarm in out["alarms"]:
         print(f"ALARM: {alarm}", flush=True)
@@ -211,6 +219,7 @@ def parser():
     c = sub.add_parser("compare", help="Flash-Next's run against the 27B's, paired")
     c.add_argument("--flash-next", required=True)
     c.add_argument("--qwen27b", required=True)
+    c.add_argument("--names", default="flash_next,qwen27b", help="the two runs' names, first then second")
     c.add_argument("--out")
     c.set_defaults(fn=run_compare)
     return ap

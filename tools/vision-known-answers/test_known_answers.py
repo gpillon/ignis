@@ -143,6 +143,11 @@ def test_the_comparison_is_paired_and_names_a_clear_gap_to_the_27b(tmp_path):
     assert low["bootstrap"]["high"] < 0 and low["mcnemar_p"] < 0.001
     assert any("canary i002" in a for a in low["alarms"])
     assert any("clearly below" in a for a in low["alarms"])
+    # GitHub #827: Qwen4-35B-A3B's run beside Flash-Next's, under their names.
+    named = score.compare(str(tmp_path / "low-fn.jsonl"), str(tmp_path / "low-27b.jsonl"), names=("qwen4", "flash_next"))
+    assert (named["qwen4"]["right"], named["flash_next"]["right"], named["qwen4_only"]) == (low["flash_next"]["right"], low["qwen27b"]["right"], low["flash_next_only"])
+    assert any("Qwen4-35B-A3B answered canary i002" in a for a in named["alarms"])
+    assert any("Qwen4-35B-A3B is clearly below Flash-Next" in a for a in named["alarms"])
 
 
 def test_fetch_keeps_the_original_it_pins_and_scores_a_copy_no_longer_than_the_bound(tmp_path, monkeypatch):
