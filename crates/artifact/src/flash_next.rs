@@ -25,6 +25,7 @@
 //! does not name fails the bind (ADR 0002).
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use crate::binder::{Binder, MaterializationPlan, ObjectHandle};
 use crate::{fail, NumericFormat, Object, Reader, ResourceEncoding, Result, StorageLayout};
@@ -375,6 +376,21 @@ pub fn expert_name(layer: usize, expert: u64, projection: Projection) -> String 
 /// An MTP expert projection's object name (flash-next-layout.md §13.3).
 pub fn mtp_expert_name(expert: u64, projection: Projection) -> String {
     format!("{MTP_PREFIX}layers.0.mlp.experts.{expert}.{}", projection.suffix())
+}
+
+/// Where a companion of the main container at `artifact`, opened as `main`,
+/// is kept (flash-next-layout.md §13, §14): beside it, under `file_name` of
+/// the model's id, the model's own name for it (a model with none refused by
+/// name); a `.ignis` model's companion is a part of its own file.
+pub(crate) fn companion_path(
+    artifact: &Path,
+    main: &Reader,
+    file_name: impl FnOnce(&str) -> Result<&'static str>,
+) -> Result<PathBuf> {
+    if main.model().is_some() {
+        return Ok(artifact.to_path_buf());
+    }
+    Ok(artifact.with_file_name(file_name(&main.identity().model_id)?))
 }
 
 /// The pair pin of a companion container (flash-next-layout.md §13.2, §14):
