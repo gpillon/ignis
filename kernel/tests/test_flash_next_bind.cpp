@@ -15,6 +15,7 @@
 #include "flash_next/bind.h"
 #include "flash_next/verify.h"
 
+#include "ignis_dflash2.h"
 #include "ignis_model.h"
 #include "ignis_seq.h"
 #include "model_internal.h"
@@ -197,6 +198,41 @@ std::size_t index_of(const std::vector<Named> &named, const std::string &name) {
     if (named[i].name == name) return i;
   }
   return named.size();
+}
+
+// GitHub #814: Qwen4-35B-A3B's DFlash2 drafter -- its geometry as its config.json states it, and its
+// 66 tensors at those sizes (the 27B drafter's objects, crates/artifact/src/nvfp4_27b.rs).
+const ignis_dflash2_geometry kQwen4Drafter{5u,  2048u, 248320u, 6144u, 16u, 2u,
+                                           128u, 2u,    16u,     256u,  16u, 7u,
+                                           2048u, 248077u, 1u, 5u, {19u, 23u, 27u, 31u, 35u}, 1.0e-6f, 1.0e7f};
+
+std::vector<Named> qwen4_drafter_tensors() {
+  const int32_t h = 2048, v = 248320, f = 6144;
+  std::vector<Named> out{{"dflash2/feature_projection", {h, 5 * h}, false}, {"dflash2/context_norm", {h}, false}};
+  for (int l = 0; l < 5; ++l) {
+    const std::string p = "dflash2/layers/" + std::to_string(l) + "/";
+    for (const auto &[name, shape] : std::initializer_list<std::pair<const char *, std::vector<int32_t>>>{
+             {"input_norm", {h}},
+             {"attention/query_key_value", {2560, h}},
+             {"attention/query_norm", {128}},
+             {"attention/key_norm", {128}},
+             {"attention/output", {h, 2048}},
+             {"attention/conv_base", {2, 2, h}},
+             {"attention/conv_proj", {512, h}},
+             {"post_attention_norm", {h}},
+             {"mlp/gate_up", {2 * f, h}},
+             {"mlp/down", {h, f}},
+             {"mlp/conv_base", {2, 2, h}},
+             {"mlp/conv_proj", {512, h}},
+         }) {
+      out.push_back({p + name, shape, false});
+    }
+  }
+  out.push_back({"dflash2/final_norm", {h}, false});
+  out.push_back({"dflash2/selector/hidden", {256, h}, false});
+  out.push_back({"dflash2/selector/predecessor", {v, 256}, false});
+  out.push_back({"dflash2/selector/successor", {v, 256}, false});
+  return out;
 }
 
 // Spec flash-next/07: the MTP head's 29 tensors (its companion's `mtp.*`): an attention layer's,
@@ -577,6 +613,47 @@ int main() {
       check(on.verify_round_bytes > off.verify_round_bytes, "Qwen4-35B-A3B: the MTP load plans its verify round");
       const std::string other = planned(mtp_head_tensors(), &on);
       check(other.find("mtp.") != std::string::npos, "Flash-Next's head is refused by name: got \"" + other + "\"");
+      // GitHub #814: its DFlash2 drafter -- the geometry its file states, its tensors, the layers its
+      // taps read -- plans a line of its own and widens the prefill scratch by its taps and their
+      // append; a load the program cannot run is refused by name; one without it plans nothing for it.
+      const std::vector<Named> drafter = qwen4_drafter_tensors();
+      uint32_t inputs[5] = {20, 24, 28, 32, 36};
+      const auto drafting = [&](const ignis_dflash2_geometry *geometry, const uint32_t *read, uint32_t lanes,
+                                ignis_model_reservations *r) {
+        std::vector<ignis_bound_tensor> set = descriptors(trunk);
+        const std::vector<ignis_bound_tensor> d = descriptors(drafter);
+        set.insert(set.end(), d.begin(), d.end());
+        ignis_model_load_options o{};
+        o.size = sizeof(o);
+        o.decode_lanes = lanes;
+        o.speculative_backend = IGNIS_SPECULATIVE_DFLASH2;
+        o.draft_tokens = 7;
+        o.dflash2 = geometry;
+        o.dflash2_attention_inputs = read;
+        *r = ignis_model_reservations{};
+        const int32_t rc = ignis_model_plan_reservations(set.data(), set.size(), &qwen4, 8192, 1048576,
+                                                         IGNIS_KV_FORMAT_HQ_E8_2B, &o, r);
+        return rc == 0 ? std::string("(planned)") : std::string(ignis_model_last_error());
+      };
+      ignis_model_reservations drafts{};
+      const std::string own_drafter = drafting(&kQwen4Drafter, inputs, 3, &drafts);
+      check(own_drafter == "(planned)" && drafts.drafter_round_bytes > 0 && drafts.workspace_bytes > off.workspace_bytes,
+            "Qwen4-35B-A3B plans its DFlash2 drafter's line and its chunks' taps: got \"" + own_drafter + "\"");
+      check(off.drafter_round_bytes == 0 && on.drafter_round_bytes == 0, "a load without the drafter plans no line for it");
+      const std::string no_inputs = drafting(&kQwen4Drafter, nullptr, 3, &drafts);
+      check(no_inputs.find("dflash2_attention_inputs") != std::string::npos,
+            "a DFlash2 load that names no layer for its taps is refused by name: got \"" + no_inputs + "\"");
+      inputs[4] = 40;
+      const std::string past = drafting(&kQwen4Drafter, inputs, 3, &drafts);
+      check(past.find("layer 40") != std::string::npos, "a tap past the model's layers is refused by name: got \"" + past + "\"");
+      inputs[4] = 36;
+      const ignis_dflash2_geometry the_27b = IGNIS_DFLASH2_QWEN38_27B;
+      const std::string foreign = drafting(&the_27b, inputs, 3, &drafts);
+      check(foreign.find("hidden 5120") != std::string::npos,
+            "another model's drafter is refused by its hidden size: got \"" + foreign + "\"");
+      const std::string narrow = drafting(&kQwen4Drafter, inputs, 5, &drafts);
+      check(narrow.find("a round of 5 lanes fits no draft") != std::string::npos,
+            "lanes whose round fits no draft are refused by name: got \"" + narrow + "\"");
     }
     // GitHub #557, #558 (ADR 0087): the encode takes no VRAM of its own. Its
     // share -- the encoder's workspace for one item, and under the host
@@ -666,15 +743,22 @@ int main() {
     const std::string rule = plan(&sampled);
     check(rule.find("draft_rule is the 27B's") != std::string::npos,
           "the sampled draft on a Flash-Next load is refused by name: got \"" + rule + "\"");
-    // GitHub #307 (spec flash-next/07): Flash-Next drafts with its MTP head; the 27B's drafter is
-    // refused by name, and so is a row budget no verify round fits.
+    // GitHub #307 (spec flash-next/07): Flash-Next drafts with its MTP head; GitHub #814: a DFlash2
+    // load names its drafter's dimensions, and Qwen4-35B-A3B's is refused on Flash-Next by its hidden
+    // size; so is a row budget no verify round fits.
     ignis_model_load_options dflash2{};
     dflash2.size = sizeof(dflash2);
     dflash2.speculative_backend = IGNIS_SPECULATIVE_DFLASH2;
     dflash2.draft_tokens = 3;
     const std::string not_ours = plan(&dflash2);
-    check(not_ours.find("DFlash2 is the 27B's drafter") != std::string::npos,
-          "DFlash2 on a Flash-Next load is refused by name: got \"" + not_ours + "\"");
+    check(not_ours.find("names its drafter's dimensions") != std::string::npos,
+          "DFlash2 with no drafter on a Flash-Next load is refused by name: got \"" + not_ours + "\"");
+    const uint32_t qwen4_inputs[5] = {20, 24, 28, 32, 36};
+    dflash2.dflash2 = &kQwen4Drafter;
+    dflash2.dflash2_attention_inputs = qwen4_inputs;
+    const std::string foreign = plan(&dflash2);
+    check(foreign.find("reads hidden 2048") != std::string::npos,
+          "Qwen4-35B-A3B's drafter on Flash-Next is refused by its hidden size: got \"" + foreign + "\"");
     ignis_model_load_options verify_only{};
     verify_only.size = sizeof(verify_only);
     verify_only.speculative_backend = IGNIS_SPECULATIVE_VERIFY_ONLY;

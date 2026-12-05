@@ -22,10 +22,13 @@
 //                  committed columns and drafts the lane's next round from its new pending token at
 //                  its new frontier (`append_and_propose`), as the MTP head does: the caller hands
 //                  those drafts back as the next round's, having fetched their n-gram rows.
+//   one-token      each lane's row is tapped and appended at its position (`append_lanes`), so a
+//   round          round with no room for a verify round leaves no hole in the window.
 //
-// A plain one-token round taps nothing, so a lane whose window trails its frontier is refused a
-// verify round by name (never drafted from a stale window); a load whose widest rounds would run
-// one-token rounds is refused at bind.
+// The window frontier (`ignis_seq::dflash2_position`) follows the sequence's; a lane whose window
+// trails it -- a sequence restored without its window, which #816 makes a state section -- is
+// refused a verify round by name, never drafted from a stale window. A load with a width whose
+// round fits no draft is refused at bind.
 
 #pragma once
 

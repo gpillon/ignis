@@ -72,9 +72,11 @@ impl Companion {
     /// order: layer `k + 1` for each tapped layer `k` of `geometry`, its
     /// hyper-connection read's mixed row before attention, with no norm after
     /// it. The config's ids name the layer before the one read: the public
-    /// code that serves this drafter reads the layer after each id, which
-    /// accepted drafts are to confirm (#814); the 27B's drafter reads its
-    /// layers' outputs instead, which no config says either.
+    /// code that serves this drafter reads the layer after each id; the 27B's
+    /// drafter reads its layers' outputs instead, which no config says
+    /// either. GitHub #814: the one place that decides it -- a load hands
+    /// these layers to the program (`ignis_model_load_options::dflash2_attention_inputs`),
+    /// which reads the layers it is told.
     pub fn tapped_layers(&self, geometry: &Dflash2Geometry) -> Vec<usize> {
         geometry.target_layer_ids.iter().map(|&id| id as usize + 1).collect()
     }
@@ -287,20 +289,21 @@ impl Dflash2Geometry {
     }
 
     /// Refuse a drafter of another target than `target`: its hidden width
-    /// and vocabulary are the target's, and every layer it reads (the one
-    /// after each tapped id) is one of the target's.
-    pub fn check_target(&self, target: &FlashNextGeometry) -> Result<()> {
+    /// and vocabulary are the target's, and every layer it reads, `read`
+    /// ([`Companion::tapped_layers`], in its taps' order), is one of the
+    /// target's.
+    pub fn check_target(&self, target: &FlashNextGeometry, read: &[usize]) -> Result<()> {
         if self.hidden != target.hidden {
             return Err(refused("hidden_size", self.hidden, &format!("is not its target's, {}", target.hidden)));
         }
         if self.vocab != target.vocab {
             return Err(refused("vocab_size", self.vocab, &format!("is not its target's, {}", target.vocab)));
         }
-        if let Some(id) = self.target_layer_ids.iter().find(|&&id| id + 1 >= target.layers as u64) {
+        if let Some((id, layer)) = self.target_layer_ids.iter().zip(read).find(|(_, layer)| **layer >= target.layers) {
             return Err(refused(
                 "dflash_config.target_layer_ids",
                 format!("{:?}", self.target_layer_ids),
-                &format!("names layer {id}, after which its target has no layer of its {} to read", target.layers),
+                &format!("names layer {id}, whose read is layer {layer}, and its target has {} layers", target.layers),
             ));
         }
         Ok(())
@@ -381,7 +384,7 @@ pub fn open(artifact: &Path, main: &Reader, target: &FlashNextGeometry) -> Resul
     };
     check_identity(&reader, &companion)?;
     let geometry = Dflash2Geometry::of(&reader)?;
-    geometry.check_target(target)?;
+    geometry.check_target(target, &companion.tapped_layers(&geometry))?;
     let plan = bind(&reader, &companion, &geometry).map_err(|e| fail(format!("bind the DFlash2 drafter: {e}")))?;
     Ok(Opened { reader, companion, geometry, plan })
 }
@@ -515,13 +518,14 @@ mod tests {
     #[test]
     fn a_drafter_of_another_target_is_refused_by_name() {
         let g = Dflash2Geometry::from_config(&published()).unwrap();
+        let read = Companion::of(QWEN4_35B_A3B_MODEL_ID).unwrap().tapped_layers(&g);
         let qwen4 = FlashNextGeometry::qwen4_35b_a3b();
-        g.check_target(&qwen4).expect("its own target");
-        let err = g.check_target(&FlashNextGeometry::qwen38_flash_next()).unwrap_err().to_string();
+        g.check_target(&qwen4, &read).expect("its own target");
+        let err = g.check_target(&FlashNextGeometry::qwen38_flash_next(), &read).unwrap_err().to_string();
         assert!(err.contains("hidden_size is 2048") && err.contains("2560"), "{err}");
         let short = FlashNextGeometry { layers: 36, ..qwen4 };
-        let err = g.check_target(&short).unwrap_err().to_string();
-        assert!(err.contains("target_layer_ids") && err.contains("layer 35"), "{err}");
+        let err = g.check_target(&short, &read).unwrap_err().to_string();
+        assert!(err.contains("target_layer_ids") && err.contains("layer 35") && err.contains("layer 36"), "{err}");
         let err = Companion::of(super::super::MODEL_ID).unwrap_err().to_string();
         assert!(err.contains("qwen3.8-flash-next has no DFlash2 drafter"), "{err}");
     }

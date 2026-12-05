@@ -36,6 +36,7 @@ use ignis_core::flash_next_dflash2::Dflash2Load;
 use ignis_core::model_load::{plan_flash_next_reservations, IgnisModelReservations};
 use ignis_core::gpu_profile;
 use ignis_core::speculation::{FlashNextSpeculation, SpeculativeBackend};
+use ignis_core::step::SamplingParams;
 
 const QWEN4_DIR: &str = "F:/ai/models/Qwen4-35B-A3B-ignis";
 const TAPS_DIR: &str = "H:/qwen4-dflash2/taps";
@@ -63,12 +64,18 @@ fn text(name: &str) -> Option<Vec<u32>> {
 }
 
 fn engine(decode_lanes: u32, max_context_tokens: u32) -> Option<FlashNextEngine> {
+    engine_with(decode_lanes, max_context_tokens, true)
+}
+
+/// [`engine`], its rounds replayed from captured graphs or run eagerly.
+fn engine_with(decode_lanes: u32, max_context_tokens: u32, capture_graphs: bool) -> Option<FlashNextEngine> {
     let dir = path_of("IGNIS_QWEN4_DIR", QWEN4_DIR);
     let speculation = FlashNextSpeculation::new(SpeculativeBackend::Dflash2, DRAFTS, 0).expect("valid");
     let options = EngineOptions {
         max_context_tokens,
         decode_lanes,
         speculation: Some(speculation),
+        capture_graphs,
         ..EngineOptions::default()
     };
     match FlashNextEngine::load(&dir, options) {
@@ -162,76 +169,115 @@ fn a_dflash2_load_the_program_cannot_run_is_refused_by_name_and_one_without_plan
     }
 }
 
+/// The window a run left standing at `seq` against the one reading `prompt`, its committed
+/// `emitted` and its pending token feeds: the same drafts, or apart at a near tie of the latter's.
+fn same_window(engine: &mut FlashNextEngine, standing: (Dflash2Proposal, u32), prompt: &[u32], emitted: &[u32], what: &str) {
+    let (proposal, pending) = standing;
+    let mut text = prompt.to_vec();
+    text.extend_from_slice(emitted);
+    let frontier = text.len();
+    text.push(pending);
+    let fresh = engine.dflash2_proposals(&text, &[frontier]).expect("the fresh readout");
+    let (anchor, fresh) = &fresh[0];
+    if *anchor != pending {
+        println!("{what}: reading the text draws {anchor}, the run left {pending} pending: no comparison");
+        return;
+    }
+    let ours: Vec<u32> = proposal.drafts.iter().map(|&d| d as u32).collect();
+    let verdict = record_of(fresh, frontier as u64, pending).verdict(&ours);
+    println!("{what}: the run's window proposes {ours:?}, the text's {:?}: {verdict:?}", fresh.drafts);
+    assert!(verdict.holds(), "{what}: {verdict:?}");
+}
+
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifacts"]
 fn the_program_feeds_the_drafter_while_it_reads_a_prompt_and_in_a_verify_round() {
     let (Some(code), Some(chat)) = (text("code0"), text("chat4")) else { return };
-    let Some(mut engine) = engine(2, 8192) else { return };
-    let planned = engine.planned();
-    assert_eq!(planned, engine.reserved(), "the load holds what it planned");
-    assert!(planned.drafter_round_bytes > 0, "the drafter's round line: {planned:?}");
-
     const TOKENS: usize = 96;
     let prompts = vec![code[..1024].to_vec(), chat[..1024].to_vec()];
-    let off = engine.generate(&prompts, TOKENS).expect("drafting off");
-    let run = engine.generate_speculative(&prompts, TOKENS, None).expect("drafting with DFlash2");
-    let on = run.tokens.clone();
+    let rounds_of = |run: &ignis_core::flash_next::SpeculativeRun<'_>| -> Vec<Vec<(u32, u32)>> {
+        run.rounds.iter().map(|round| round.iter().map(|lane| (lane.extent, lane.committed)).collect()).collect()
+    };
+    let (on, rounds) = {
+        let Some(mut engine) = engine(2, 8192) else { return };
+        let planned = engine.planned();
+        assert_eq!(planned, engine.reserved(), "the load holds what it planned");
+        assert!(planned.drafter_round_bytes > 0, "the drafter's round line: {planned:?}");
+        // Every width's round and verify round replay their graphs, the drafter inside them.
+        assert_eq!(engine.graphs_ready(), 0b11, "{:?}", engine.graph_error());
+        assert_eq!(engine.verify_graphs_ready().expect("stats"), 0b11);
 
-    // Drafting does not collapse: a round whose drafts the program fed commits more than its anchor.
-    let (mut rounds, mut committed) = (0usize, 0usize);
-    for round in &run.rounds {
-        for lane in round.iter().filter(|lane| lane.extent > 0) {
-            rounds += 1;
-            committed += lane.committed as usize;
+        let off = engine.generate(&prompts, TOKENS).expect("drafting off");
+        let run = engine.generate_speculative(&prompts, TOKENS, None).expect("drafting with DFlash2");
+        let on = run.tokens.clone();
+        let rounds = rounds_of(&run);
+
+        // Drafting does not collapse: a round whose drafts the program fed commits more than its anchor.
+        let (mut drafted, mut committed) = (0usize, 0usize);
+        for lane in rounds.iter().flatten().filter(|(extent, _)| *extent > 0) {
+            drafted += 1;
+            committed += lane.1 as usize;
         }
-    }
-    let per_round = committed as f64 / rounds.max(1) as f64;
-    println!("DFlash2 rounds with drafts: {rounds}, {per_round:.2} tokens committed a round");
-    assert!(rounds > 0 && per_round >= 1.5, "drafting collapsed: {per_round:.2} tokens a round over {rounds} rounds");
+        let per_round = committed as f64 / drafted.max(1) as f64;
+        println!("DFlash2 rounds with drafts: {drafted}, {per_round:.2} tokens committed a round");
+        assert!(drafted > 0 && per_round >= 1.5, "drafting collapsed: {per_round:.2} tokens a round over {drafted} rounds");
 
-    // The window a run of verify rounds left (and the one-token rounds of the width that drafts
-    // nothing more) proposes what a window fed by reading the same text proposes.
-    let standing: Vec<(Dflash2Proposal, u32)> = run
-        .sequences
-        .iter()
-        .map(|seq| {
-            let pending = seq.pending_token().expect("a pending token") as u32;
-            (engine.dflash2_proposal_of(seq).expect("the standing readout"), pending)
-        })
-        .collect();
-    drop(run);
-    for (lane, (prompt, (proposal, pending))) in prompts.iter().zip(standing).enumerate() {
-        let mut text = prompt.clone();
-        text.extend_from_slice(&on[lane]);
-        let frontier = text.len();
-        text.push(pending);
-        let fresh = engine.dflash2_proposals(&text, &[frontier]).expect("the fresh readout");
-        let (anchor, fresh) = &fresh[0];
-        if *anchor != pending {
-            println!("lane {lane}: reading the text draws {anchor}, the run left {pending} pending: no comparison");
-            continue;
+        // The window a run of verify rounds left proposes what a window fed by reading the same text proposes.
+        let standing: Vec<(Dflash2Proposal, u32)> = run
+            .sequences
+            .iter()
+            .map(|seq| {
+                let pending = seq.pending_token().expect("a pending token") as u32;
+                (engine.dflash2_proposal_of(seq).expect("the standing readout"), pending)
+            })
+            .collect();
+        drop(run);
+        for (lane, (prompt, standing)) in prompts.iter().zip(standing).enumerate() {
+            same_window(&mut engine, standing, prompt, &on[lane], &format!("verify rounds, lane {lane}"));
         }
-        let ours: Vec<u32> = proposal.drafts.iter().map(|&d| d as u32).collect();
-        let verdict = record_of(fresh, frontier as u64, pending).verdict(&ours);
-        println!("lane {lane}: the run's window proposes {ours:?}, the text's {:?}: {verdict:?}", fresh.drafts);
-        assert!(verdict.holds(), "lane {lane}: {verdict:?}");
-    }
 
-    // The text: drafting off's, or apart at a near tie the prefill route rates.
-    for (lane, ((prompt, a), b)) in prompts.iter().zip(&off).zip(&on).enumerate() {
-        let Some(at) = a.iter().zip(b).position(|(x, y)| x != y) else {
-            assert_eq!(a.len(), b.len(), "lane {lane}: lengths");
-            continue;
+        // And so does the one a run of one-token rounds left, each of whose lanes joins its window.
+        let (standing, emitted) = {
+            let (seq, context, _) = engine.span(&prompts[0], None, None).expect("the prompt");
+            let (mut seqs, mut contexts) = (vec![seq], vec![context]);
+            let mut emitted = Vec::new();
+            for _ in 0..24 {
+                let drawn = engine
+                    .decode_standing(&mut seqs, &mut contexts, &[(SamplingParams::greedy(), &[][..])], None)
+                    .expect("a one-token round");
+                emitted.push(drawn[0].0 as u32);
+            }
+            assert_eq!(seqs[0].stats().position as usize, prompts[0].len() + emitted.len());
+            let pending = seqs[0].pending_token().expect("a pending token") as u32;
+            ((engine.dflash2_proposal_of(&seqs[0]).expect("the standing readout"), pending), emitted)
         };
-        let mut text = prompt.clone();
-        text.extend_from_slice(&a[..at]);
-        let logits = engine.last_logits(&text).expect("near-tie probe");
-        let first = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let gap = logits[a[at] as usize] - logits[b[at] as usize];
-        let line = format!("lane {lane}: diverges at {at}: off {} on {}, prefill gap {gap} (ulp {})", a[at], b[at], bf16_ulp(first));
-        println!("{line}");
-        assert!(gap <= ignis_core::dflash2_reference::NEAR_TIE_ULPS * bf16_ulp(first), "{line}: past a near tie");
-    }
+        same_window(&mut engine, standing, &prompts[0], &emitted, "one-token rounds");
+
+        // The text: drafting off's, or apart at a near tie the prefill route rates.
+        for (lane, ((prompt, a), b)) in prompts.iter().zip(&off).zip(&on).enumerate() {
+            let Some(at) = a.iter().zip(b).position(|(x, y)| x != y) else {
+                assert_eq!(a.len(), b.len(), "lane {lane}: lengths");
+                continue;
+            };
+            let mut text = prompt.clone();
+            text.extend_from_slice(&a[..at]);
+            let logits = engine.last_logits(&text).expect("near-tie probe");
+            let first = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let gap = logits[a[at] as usize] - logits[b[at] as usize];
+            let line =
+                format!("lane {lane}: diverges at {at}: off {} on {}, prefill gap {gap} (ulp {})", a[at], b[at], bf16_ulp(first));
+            println!("{line}");
+            assert!(gap <= ignis_core::dflash2_reference::NEAR_TIE_ULPS * bf16_ulp(first), "{line}: past a near tie");
+        }
+        (on, rounds)
+    };
+
+    // Run eagerly, the same rounds commit the same tokens: the graphs replay what the eager rounds run.
+    let Some(eager) = engine_with(2, 8192, false) else { return };
+    assert_eq!(eager.verify_graphs_ready().expect("stats"), 0, "an eager load captures nothing");
+    let run = eager.generate_speculative(&prompts, TOKENS, None).expect("drafting with DFlash2, eagerly");
+    assert_eq!(run.tokens, on, "the eager rounds' text");
+    assert_eq!(rounds_of(&run), rounds, "the eager rounds' extents and commits");
 }
 
 #[test]
