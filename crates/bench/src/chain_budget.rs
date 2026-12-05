@@ -246,6 +246,14 @@ fn between(from: &Mark, to: &Mark, wall_ms: f64, units: f64) -> Spent {
     Spent { wall_ms, units, gpu_ms, parts }
 }
 
+/// The server's own time from a request's first token to its end, in µs:
+/// how fast it wrote an answer its client cannot time, such as a tool call the
+/// server sends whole at its end (GitHub #817).
+pub fn writing_us(marks: &[Mark]) -> Result<u64, String> {
+    let [first, done] = of_request(marks, ["first_token", "done"])?;
+    Ok(done.unix_us.saturating_sub(first.unix_us))
+}
+
 /// From the request's send to its first token.
 pub fn reading(marks: &[Mark], timed: &Timed) -> Result<Spent, String> {
     let [submitted, first] = of_request(marks, ["submitted", "first_token"])?;

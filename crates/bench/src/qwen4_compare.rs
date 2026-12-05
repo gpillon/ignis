@@ -721,17 +721,30 @@ impl Client {
         }
     }
 
+    /// The recorded agent requests, each alone, at temperature 0 then 1. An
+    /// agent's answer is mostly a tool call, which the server sends whole at its
+    /// end and the client times as no token, so the answers are written at the
+    /// server's clock, from its first token to its end (GitHub #817); a build
+    /// without the clock does not say how fast it writes them.
     fn agent(&mut self, requests: &[Request], start: &mut Start) {
         let warm = Sampling { temperature: 1.0, top_p: 0.95, top_k: 20, base_seed: 811 };
         for (temperature, sampling) in [(0, None), (1, Some(warm))] {
             let mut outcomes = Vec::new();
+            let (mut tokens, mut us, mut clocked) = (0.0, 0u64, true);
             for request in requests {
                 match self.alone(request, sampling) {
-                    Ok((outcome, _, _)) => outcomes.push(outcome),
+                    Ok((outcome, _, log)) => {
+                        match chain_budget::writing_us(&chain_budget::marks_in(&log)) {
+                            Ok(span) => (tokens, us) = (tokens + f64::from(outcome.n_tokens.saturating_sub(1)), us + span),
+                            Err(_) => clocked = false,
+                        }
+                        outcomes.push(outcome);
+                    }
                     Err(e) => start.errors.push(format!("agent request {}: {}", request.id, status_of(&e))),
                 }
             }
-            push(start, format!("writing, agent requests, temperature {temperature}"), Unit::TokensPerSecond, speed(&outcomes));
+            let writing = (clocked && us > 0 && tokens > 0.0).then(|| tokens * 1e6 / us as f64);
+            push(start, format!("writing, agent requests, temperature {temperature}"), Unit::TokensPerSecond, writing);
             let times: Vec<f64> = outcomes.iter().map(|o| o.ttft_ms / 1000.0).collect();
             // The second pass sends the prompts the first one left behind.
             let measure = match temperature {

@@ -42,14 +42,20 @@ async fn drafted_nothing() -> String {
     String::new()
 }
 
+/// The server's clock, as the fake writes it: a request's first token
+/// [`WRITING_US`] before its end.
+const WRITING_US: u64 = 10_000;
+
 /// Writes the marks of a request every few milliseconds, whoever asks.
 fn keep_time(path: PathBuf, stop: Arc<AtomicBool>) {
     std::thread::spawn(move || {
         let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+        let mut at = 1_000_000u64;
         while !stop.load(Ordering::SeqCst) {
             let parts: BTreeMap<&str, u64> = PARTS.iter().map(|p| (p.0, 1)).collect();
-            let lines: String = ["submitted", "first_token", "done"]
-                .map(|mark| format!("ignis chain timing {}\n", json!({ "mark": mark, "unix_us": 1, "gpu_us": 1, "parts": parts })))
+            at += 2 * WRITING_US;
+            let lines: String = [("submitted", at), ("first_token", at + 1000), ("done", at + 1000 + WRITING_US)]
+                .map(|(mark, unix_us)| format!("ignis chain timing {}\n", json!({ "mark": mark, "unix_us": unix_us, "gpu_us": 1, "parts": parts })))
                 .concat();
             log.write_all(lines.as_bytes()).unwrap();
             std::thread::sleep(Duration::from_millis(2));
@@ -328,4 +334,26 @@ fn a_drafter_at_a_row_budget_of_its_own_is_started_with_it_and_reported_apart() 
     assert!(ran.text.contains("## Drafting: the MTP head\n"), "{}", ran.text);
     assert!(ran.text.contains("## Drafting: the MTP head, a row budget of 4\n"), "{}", ran.text);
     assert_eq!(ran.record.starts.iter().filter(|s| s.rows == Some(4)).count(), 4);
+}
+
+/// An agent's answer is mostly a tool call, which the server sends whole at
+/// its end and the client times as no token: the recorded requests are written
+/// at the server's clock, from its first token to its end (GitHub #817), and a
+/// build that writes no clock does not say how fast it writes them.
+#[test]
+fn the_recorded_agent_requests_are_written_at_the_servers_clock_or_not_at_all() {
+    let ran = run(&Options { kernels: false, ..options("agent-clock") }, |_| {});
+    for start in &ran.record.starts {
+        for t in [0, 1] {
+            let measure = format!("writing, agent requests, temperature {t}");
+            let figure = start.figures.iter().find(|f| f.measure == measure).unwrap_or_else(|| panic!("{measure}: {:?}", start.figures));
+            // 16 tokens each, the 15 after the first in the 10 ms the fake's clock gives every request.
+            let expected = 15.0 * 1e6 / WRITING_US as f64;
+            assert!((figure.value - expected).abs() < 1e-6, "{measure}: {} against {expected}", figure.value);
+        }
+    }
+    let unclocked = run(&Options { kernels: false, ..options("agent-no-clock") }, |f| f.clock = false);
+    assert!(!unclocked.text.contains("| writing, agent requests, temperature 0, tok/s |"), "{}", unclocked.text);
+    assert!(unclocked.text.contains("| writing code, tok/s |"), "the rest is measured");
+    assert_eq!(exit_code(&unclocked.record), 0, "an older build is no failure");
 }

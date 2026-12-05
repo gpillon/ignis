@@ -668,6 +668,11 @@ records a baseline.
   recorded agent requests (`QWEN4_AGENT_TRACE`, `bench/traces/reuse-191-trace.jsonl`
   by default), spread over the session, at temperature 0 and again at 1, whose
   first tokens then come from the prompts the first pass left behind, and say so.
+  Their answers are written at the server's clock, from its `first_token` mark to
+  its `done`: an agent's answer is mostly a tool call, which the server sends
+  whole at its end and the client times as no token, so the client's own span
+  made them look several times faster than one request alone writes (GitHub
+  #817). A build without the clock does not say how fast it writes them.
   That file is never committed: without it the run says so and measures the
   rest, and the record holds no text of its requests, nor of their errors. A
   start that drafts and whose server counted no draft is not measured.
