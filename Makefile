@@ -807,6 +807,30 @@ bench-qwen4: ## Qwen4-35B-A3B on the card: one table and the profile's defaults 
 	$(CARGO) build -p ignis-bench $(CARGO_TARGET) --profile $(PROFILE)
 	@$(GPU_RUN)
 
+# GitHub #811: two builds of the server compared on Qwen4-35B-A3B
+# (ignis-bench qwen4-compare), under the GPU lock as gpu-run, which waits for it.
+# The bench starts and stops each build itself, QWEN4_BASELINE first and
+# QWEN4_CANDIDATE (this tree's release build) after it, each start in mirrored
+# order, on ARTIFACT and the MTP companion beside it, and prints which writes
+# faster and answers sooner and where the time of each goes. With no
+# QWEN4_BASELINE it measures QWEN4_CANDIDATE alone, started as often. The
+# recorded agent requests are QWEN4_AGENT_TRACE's (never committed: without
+# the file the run says so and measures the rest).
+# QWEN4_COMPARE_ARGS passes the rest (--drafting, --starts, --16gb, --smoke).
+QWEN4_BASELINE ?=
+QWEN4_CANDIDATE ?= $(SERVER_BIN)
+QWEN4_COMPARE_OUT ?= .scratch/qwen4-compare
+QWEN4_AGENT_TRACE ?= bench/traces/reuse-191-trace.jsonl
+.PHONY: bench-qwen4-compare
+bench-qwen4-compare: export IGNIS_MK_GPU_CMD = '$(BIN_DIR)/ignis-bench$(EXE)' qwen4-compare --baseline '$(or $(QWEN4_BASELINE),$(QWEN4_CANDIDATE))' $(if $(QWEN4_BASELINE),--candidate '$(QWEN4_CANDIDATE)') --artifact '$(ARTIFACT)' --agent-trace '$(QWEN4_AGENT_TRACE)' --out '$(QWEN4_COMPARE_OUT)' $(QWEN4_COMPARE_ARGS)
+bench-qwen4-compare: ## Two builds compared on Qwen4-35B-A3B and where their time goes (#811), under the GPU lock (MODEL=qwen4-35b-a3b ARTIFACT=... QWEN4_BASELINE=...)
+	@test "$(MODEL_FAMILY)" = qwen4 || { echo "error: MODEL=qwen4-35b-a3b is required"; exit 2; }
+	@test -f "$(ARTIFACT)" || { echo "error: ARTIFACT=<the model's .ninfer> is required, its MTP companion beside it: no file at '$(ARTIFACT)'"; exit 2; }
+	@test -f "$(QWEN4_CANDIDATE)" || { echo "error: $(QWEN4_CANDIDATE) is missing: make build CUDA=1"; exit 2; }
+	@test -z "$(QWEN4_BASELINE)" || test -f "$(QWEN4_BASELINE)" || { echo "error: QWEN4_BASELINE=$(QWEN4_BASELINE): no such server"; exit 2; }
+	$(CARGO) build -p ignis-bench $(CARGO_TARGET) --profile $(PROFILE)
+	@$(GPU_RUN)
+
 # ---------------------------------------------------------------------------
 ##@ Clean
 # ---------------------------------------------------------------------------

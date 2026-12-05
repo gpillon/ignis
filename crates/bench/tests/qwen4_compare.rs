@@ -1,0 +1,229 @@
+//! `ignis-bench qwen4-compare` (#811) against a fake server: the in-process
+//! mock engine with the server's `/v1/tokenize`, and a fake in place of
+//! `ignis-server` that writes the lines a load would. CPU-only (ADR 0006).
+//!
+//! What the unit tests cannot give: which builds start in which order on which
+//! flags, what is skipped, what voids a run, and that the requests of a
+//! recorded session are sent and not kept. The figures off a mock's timers say
+//! nothing; no test reads a ratio here.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::routing::post;
+use axum::{Json, Router};
+use common::{MockEngine, MAX_MODEL_LEN};
+use ignis_bench::chain_budget::{KernelShares, PARTS};
+use ignis_bench::expert_cache::Launched;
+use ignis_bench::qwen4_compare::{self, exit_code, render, Drafting, Options, Record, Servers};
+use serde_json::{json, Value};
+
+async fn tokenize(Json(body): Json<Value>) -> Json<Value> {
+    let ids: Vec<u32> = body["messages"][0]["content"]
+        .as_str()
+        .unwrap_or("")
+        .split_whitespace()
+        .map(|w| w.bytes().fold(7u32, |a, b| a.wrapping_mul(131).wrapping_add(b as u32)))
+        .collect();
+    Json(json!({ "count": ids.len(), "max_model_len": MAX_MODEL_LEN, "token_ids": ids }))
+}
+
+/// Writes the marks of a request every few milliseconds, whoever asks.
+fn keep_time(path: PathBuf, stop: Arc<AtomicBool>) {
+    std::thread::spawn(move || {
+        let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+        while !stop.load(Ordering::SeqCst) {
+            let parts: BTreeMap<&str, u64> = PARTS.iter().map(|p| (p.0, 1)).collect();
+            let lines: String = ["submitted", "first_token", "done"]
+                .map(|mark| format!("ignis chain timing {}\n", json!({ "mark": mark, "unix_us": 1, "gpu_us": 1, "parts": parts })))
+                .concat();
+            log.write_all(lines.as_bytes()).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    });
+}
+
+struct Fake {
+    url: String,
+    /// The second build has no DFlash2.
+    config_source: &'static str,
+    /// The compilers that run beside the first start.
+    beside: Vec<String>,
+    /// The first build's clock.
+    clock: bool,
+    started: Vec<(usize, Vec<String>)>,
+    stop: Arc<AtomicBool>,
+}
+
+fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter().position(|a| a == name).map(|i| args[i + 1].as_str())
+}
+
+impl Servers for Fake {
+    fn start(&mut self, build: usize, args: &[String], dir: &Path) -> Result<Launched, String> {
+        self.started.push((build, args.to_vec()));
+        if build == 1 && flag(args, "--spec-backend") == Some("dflash2") {
+            std::fs::write(dir.join("server.log.err"), "error: --spec-backend dflash2: Qwen4-35B-A3B drafts with mtp\n").unwrap();
+            return Err("the server exited (exit code: 2) before it served".to_string());
+        }
+        let source = json!({ "event_name": "ignis.config.source", "attributes": { "source": self.config_source, "path": "config.yaml" } });
+        std::fs::write(dir.join("server.log"), source.to_string()).unwrap();
+        if self.clock {
+            self.stop = Arc::new(AtomicBool::new(false));
+            keep_time(dir.join("server.log.err"), Arc::clone(&self.stop));
+        }
+        Ok(Launched { base: self.url.clone(), metrics: self.url.clone() })
+    }
+
+    fn stop(&mut self) -> Vec<String> {
+        self.stop.store(true, Ordering::SeqCst);
+        std::mem::take(&mut self.beside)
+    }
+
+    fn kernels(&mut self, _: usize, _: &[String], _: &Path, drive: &mut dyn FnMut(&Launched)) -> Result<KernelShares, String> {
+        drive(&Launched { base: self.url.clone(), metrics: self.url.clone() });
+        Ok(KernelShares { reading: vec![("attention".to_string(), 1.0)], writing: vec![("experts".to_string(), 1.0)] })
+    }
+}
+
+/// A recorded session of three requests, one secret in each.
+fn session(dir: &Path) -> PathBuf {
+    let lines: String = (0..3)
+        .map(|i| {
+            let body = json!({ "messages": [{ "role": "user", "content": format!("the secret {i}") }] });
+            let line = json!({ "id": format!("req-{i}"), "t_arrive_ms": i, "prompt": body.to_string(), "max_tokens": 32000, "stream": true });
+            format!("{line}\n")
+        })
+        .collect();
+    let path = dir.join("session.jsonl");
+    std::fs::write(&path, lines).unwrap();
+    path
+}
+
+/// The run at lengths a mock answers quickly.
+fn options(name: &str) -> Options {
+    let out = std::env::temp_dir().join(format!("ignis-qwen4-compare-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).unwrap();
+    let trace = session(&out);
+    let builds = ["before", "after"].map(|b| (b.to_string(), format!("{b}.exe sha256 0123")));
+    Options {
+        drafting: vec![Drafting::Mtp],
+        at_once: 2,
+        reply_tokens: 16,
+        long_tokens: 200,
+        longest_tokens: 0,
+        samples: 1,
+        agent_requests: 2,
+        ..Options::new(out, "qwen4.ninfer".to_string(), builds.to_vec(), trace)
+    }
+}
+
+struct Ran {
+    record: Record,
+    started: Vec<(usize, Vec<String>)>,
+    /// The bodies the engine was sent.
+    bodies: Vec<Value>,
+    text: String,
+}
+
+fn run(opts: &Options, change: impl FnOnce(&mut Fake)) -> Ran {
+    let engine = MockEngine::start_with(Router::new().route("/v1/tokenize", post(tokenize)));
+    let mut fake = Fake {
+        url: engine.url().to_string(),
+        config_source: "explicit",
+        beside: Vec::new(),
+        clock: true,
+        started: Vec::new(),
+        stop: Arc::default(),
+    };
+    change(&mut fake);
+    let record = qwen4_compare::run(opts, &mut fake);
+    let saved = std::fs::read_to_string(opts.out.join("qwen4-compare.json")).unwrap();
+    assert_eq!(serde_json::from_str::<Record>(&saved).unwrap(), record, "the record is on disk");
+    assert!(!saved.contains("the secret"), "the recorded requests stay where they are");
+    Ran { text: render(&record), record, started: std::mem::take(&mut fake.started), bodies: engine.state.bodies() }
+}
+
+#[test]
+fn each_build_starts_twice_in_mirrored_order_and_every_measure_has_a_figure() {
+    let ran = run(&options("whole"), |_| {});
+    assert_eq!(ran.started.iter().map(|s| s.0).collect::<Vec<_>>(), [0, 1, 1, 0]);
+    for start in &ran.record.starts {
+        assert!(start.errors.is_empty() && start.void.is_empty() && start.no_budget.is_none(), "{start:?}");
+        let measures: Vec<&str> = start.figures.iter().map(|f| f.measure.as_str()).collect();
+        assert_eq!(
+            measures,
+            [
+                "writing code",
+                "writing JSON",
+                "writing conversation",
+                "writing prose",
+                "writing, 2 requests at once",
+                "first token of a short prompt",
+                "first token of 200 tokens, one request",
+                "first token of 200 tokens, 2 requests at once",
+                "writing, agent requests, temperature 0",
+                "first token, agent requests, temperature 0",
+                "writing, agent requests, temperature 1",
+                "first token, agent requests, temperature 1",
+            ]
+        );
+    }
+    let sampled: Vec<f64> = ran.bodies.iter().filter(|b| b.to_string().contains("the secret")).map(|b| b["temperature"].as_f64().unwrap()).collect();
+    assert_eq!(sampled, [0.0, 0.0, 1.0, 1.0].repeat(4));
+    for section in ["| experts |", "| attention |", "| writing code, tok/s |", "| what these do not explain |"] {
+        assert!(ran.text.contains(section), "{section}: {}", ran.text);
+    }
+    assert_eq!(exit_code(&ran.record), 0, "{}", ran.text);
+}
+
+#[test]
+fn a_drafter_a_build_does_not_have_is_skipped_by_name_and_not_started_again() {
+    let ran = run(&Options { drafting: vec![Drafting::Off, Drafting::Dflash2], kernels: false, ..options("drafters") }, |_| {});
+    let backends: Vec<_> = ran.started.iter().map(|(build, args)| (*build, flag(args, "--spec-backend").unwrap())).collect();
+    assert_eq!(
+        backends,
+        [(0, "off"), (1, "off"), (1, "off"), (0, "off"), (0, "dflash2"), (1, "dflash2"), (0, "dflash2")],
+        "the second build's refusal is enough"
+    );
+    let skipped = "after does not have it, so it was skipped: error: --spec-backend dflash2: Qwen4-35B-A3B drafts with mtp";
+    assert!(ran.text.contains(skipped), "{}", ran.text);
+    assert_eq!(exit_code(&ran.record), 0, "a drafter that is not there is no failure: {}", ran.text);
+}
+
+#[test]
+fn a_compiler_beside_a_start_or_another_config_file_voids_the_run_and_the_tables_say_so() {
+    for (name, change, why) in [
+        ("compiler", (|f: &mut Fake| f.beside = vec!["rustc.exe".to_string()]) as fn(&mut Fake), "before: a build ran beside it: rustc.exe"),
+        ("config", |f| f.config_source = "discovered", "the load read a config file that is not the run's"),
+    ] {
+        let ran = run(&Options { kernels: false, ..options(name) }, change);
+        assert!(ran.text.contains("VOID") && ran.text.contains(why), "{}", ran.text);
+        assert!(ran.text.contains("| writing code, tok/s |"), "its tables are still there");
+        assert_eq!(exit_code(&ran.record), 1);
+    }
+}
+
+#[test]
+fn without_the_recorded_requests_the_rest_is_measured() {
+    let opts = options("no-session");
+    let opts = Options { agent_trace: opts.out.join("gone.jsonl"), kernels: false, ..opts };
+    let ran = run(&opts, |_| {});
+    assert!(ran.text.contains("no recorded agent requests at") && ran.text.contains("gone.jsonl"), "{}", ran.text);
+    assert!(!ran.text.contains("agent requests, temperature") && ran.text.contains("| writing prose, tok/s |"), "{}", ran.text);
+}
+
+#[test]
+fn a_build_without_the_clock_is_compared_and_has_no_budget() {
+    let ran = run(&Options { kernels: false, ..options("no-clock") }, |f| f.clock = false);
+    assert!(ran.text.contains("before does not say where its time goes"), "{}", ran.text);
+    assert!(ran.text.contains("| writing code, tok/s |"));
+    assert_eq!(exit_code(&ran.record), 0, "an older build is no failure");
+}

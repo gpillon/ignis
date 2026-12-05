@@ -697,8 +697,8 @@ static_assert(sizeof(struct ignis_program_stats) == 984 &&
  * that flips a measurement switch read at capture), it destroys every graph
  * the earlier call captured and captures each width afresh. Each call reads
  * IGNIS_ROUND_TIMING: under `1` every replayed decode and verify round of
- * the 27B is timed on the GPU's clock (kernel/src/step.cu); Flash-Next's
- * rounds never are.
+ * the 27B is timed on the GPU's clock (kernel/src/step.cu), and Flash-Next's
+ * program counts how long the GPU works (`ignis_program_gpu_worked`).
  *
  * GitHub #677, #680: each call decides, from the card and
  * IGNIS_DECODE_GRAPH_COPIES, which widths' decode rounds and whether the
@@ -1108,6 +1108,12 @@ int32_t ignis_program_repair(struct ignis_model *model, struct ignis_seq_pool *p
 int32_t ignis_program_stats(const struct ignis_model *model,
                             const struct ignis_seq_pool *pool,
                             struct ignis_program_stats *out_stats);
+
+/* GitHub #811: how long the GPU has worked on this load's prompts and rounds,
+ * in nanoseconds of its own clock, with no tracer: Flash-Next's program under
+ * IGNIS_ROUND_TIMING=1, read at each `ignis_decode_graph_capture`, where it
+ * starts from zero. 0 on any other load, and without the switch. */
+uint64_t ignis_program_gpu_worked(const struct ignis_model *model);
 
 #ifdef __cplusplus
 }

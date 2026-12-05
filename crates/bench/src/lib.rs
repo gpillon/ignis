@@ -120,6 +120,7 @@
 //! (`flash_next::SpanLogits`).
 
 pub mod canary;
+pub mod chain_budget;
 pub mod client;
 pub mod equivalence;
 pub mod expert_cache;
@@ -136,6 +137,7 @@ pub mod metrics;
 pub mod oracle;
 pub mod overtake;
 pub mod qwen4;
+pub mod qwen4_compare;
 pub mod record;
 pub mod report;
 pub mod round_arms;

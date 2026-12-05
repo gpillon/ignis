@@ -685,6 +685,7 @@ FlashNextModel::FlashNextModel() = default;
 FlashNextModel::~FlashNextModel() {
   if (lookahead_read != nullptr) cudaEventDestroy(lookahead_read);
   shared_branch.destroy();
+  gpu_clock.destroy();
 }
 
 std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, uint64_t count,
@@ -1036,6 +1037,7 @@ int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq
     std::vector<std::uint16_t> host_logits;
     const bool ok = [&] {
       auto scope = model->scratch->scope();
+      fn.gpu_clock.begin(stream);
       if (!check_cuda(cudaMemcpyAsync(fn.token_ids->p, token_ids + offset, chunk * sizeof(int32_t),
                                       cudaMemcpyHostToDevice, stream),
                       "staging the chunk's ids", &error) ||
@@ -1232,8 +1234,10 @@ int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq
           return false;
         }
       }
+      fn.gpu_clock.end(stream);
       return check_cuda(cudaStreamSynchronize(stream), "the chunk's synchronize", &error);
     }();
+    fn.gpu_clock.add();
     if (!ok) {
       // A chunk that stops inside a layer may leave residency's prefetch forked.
       (void)ignis_residency_join(fn.residency, stream);
@@ -1445,6 +1449,7 @@ int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
     if (fn.vision()) src_rope_deltas = put(at.rope_deltas, rope_deltas.data(), lane_bytes);
   }
   std::string error;
+  fn.gpu_clock.begin(stream);
   const bool staged =
       check_cuda(cudaMemcpyAsync(model->sampling_decode_configs->p, src_configs, config_bytes, cudaMemcpyHostToDevice,
                                  stream),
@@ -1508,8 +1513,10 @@ int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
   ok = ok &&
        check_cuda(cudaMemcpyAsync(successors.data(), model->sampling_decode_out->p, batch_size * sizeof(int32_t),
                                   cudaMemcpyDeviceToHost, stream),
-                  "copying the drawn ids", &error) &&
-       check_cuda(cudaStreamSynchronize(stream), "the round's synchronize", &error);
+                  "copying the drawn ids", &error);
+  fn.gpu_clock.end(stream);
+  ok = ok && check_cuda(cudaStreamSynchronize(stream), "the round's synchronize", &error);
+  fn.gpu_clock.add();
   if (!ok) {
     (void)ignis_residency_join(fn.residency, stream);
     (void)cudaStreamSynchronize(stream);

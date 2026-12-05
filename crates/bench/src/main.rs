@@ -223,6 +223,19 @@
 //!       the GPU lock. See `ignis_bench::qwen4`.
 //!   `qwen4 --from <qwen4.json> [the thresholds]`
 //!       The same table and defaults from a saved record, without the card.
+//!   `qwen4-compare --baseline <ignis-server> [--candidate <ignis-server>] --artifact <artifact.ninfer> [--out <dir>]
+//!             [--drafting off,mtp,dflash2] [--starts 2] [--at-once 4] [--16gb] [--smoke]
+//!             [--agent-trace <trace.jsonl>] [--agent-requests 6] [--reply-tokens 512] [--long-tokens 8192]
+//!             [--longest-tokens 65536] [--samples 3] [--no-kernels] [--nsys <nsys>] [--port 18811]
+//!             [--metrics-port 19811] [--ready-timeout 900]`
+//!       Two builds of the server compared on Qwen4-35B-A3B (GitHub #811,
+//!       `make bench-qwen4-compare`): each build started `--starts` times for
+//!       each way of drafting, in mirrored order, one table of which writes
+//!       faster and answers sooner, and the time budget of the whole chain;
+//!       exit 1 when the run is void or something was not measured. Run it
+//!       under the GPU lock. See `ignis_bench::qwen4_compare`.
+//!   `qwen4-compare --from <qwen4-compare.json>`
+//!       The same tables from a saved record, without the card.
 //!
 //! `replay`/`canary` drive a live endpoint through the real `HttpEndpoint`
 //! (the `ignis-server`'s OpenAI-compatible API); `report`/`gate` are fully
@@ -272,6 +285,7 @@ fn main() -> ExitCode {
         Some("overtake") => cmd_overtake(&args[1..]),
         Some("expert-cache") => cmd_expert_cache(&args[1..]),
         Some("qwen4") => cmd_qwen4(&args[1..]),
+        Some("qwen4-compare") => cmd_qwen4_compare(&args[1..]),
         Some("g2") => cmd_g2(&args[1..]),
         Some("g3") => cmd_g3(&args[1..]),
         Some("g3-gate") => cmd_g3_gate(&args[1..]),
@@ -327,6 +341,12 @@ fn usage() -> String {
                     [--server-arg <word>]... [--spec-gain-min 1.03] [--spec-keep-min 0.97] [--lanes-gain-min 1.05]
                     [--chunk-slower-max 1.10] [--decode-16gb-min 20] [--context-16gb-min 65536] [--host-ram-gib-max 24]
   ignis-bench qwen4 --from <qwen4.json> [the thresholds]
+  ignis-bench qwen4-compare --baseline <ignis-server> [--candidate <ignis-server>] --artifact <artifact.ninfer>
+                            [--out <dir>] [--drafting off,mtp,dflash2] [--starts 2] [--at-once 4] [--16gb] [--smoke]
+                            [--agent-trace <trace.jsonl>] [--agent-requests 6] [--reply-tokens 512] [--long-tokens 8192]
+                            [--longest-tokens 65536] [--samples 3] [--no-kernels] [--nsys <nsys>] [--port 18811]
+                            [--metrics-port 19811] [--ready-timeout 900]
+  ignis-bench qwen4-compare --from <qwen4-compare.json>
   ignis-bench overtake --endpoint <url> [--share <1..99>] [--long-tokens 120000] [--entry-gap 3] [--margin 10]
                        [--improve 5] [--reload-timeout 900] [--image <picture.png>] [--out <overtake.json>]
                        [--retry-max 100] [--retry-max-wait 30] [--retry-total-wait 300]
@@ -1416,6 +1436,104 @@ fn qwen4(args: &[String]) -> Result<u8, String> {
     std::fs::write(&path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
     eprintln!("wrote {} and {}", opts.out.join("qwen4.json").display(), path.display());
     Ok(qwen4::exit_code(&record, &opts.thresholds))
+}
+
+/// `qwen4-compare` (GitHub #811): two builds compared on Qwen4-35B-A3B, the
+/// tables on stdout and in `<out>`.
+fn cmd_qwen4_compare(args: &[String]) -> ExitCode {
+    match qwen4_compare(args) {
+        Ok(code) => ExitCode::from(code),
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn qwen4_compare(args: &[String]) -> Result<u8, String> {
+    use ignis_bench::qwen4_compare::{self as compare, Drafting, IgnisServers, Options, Record};
+    use ignis_bench::{expert_cache, qwen4};
+    if let Some(path) = opt(args, "from") {
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+        let record: Record = serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
+        if record.schema != compare::SCHEMA {
+            return Err(format!("{path}: its schema is {}, this build reads {}", record.schema, compare::SCHEMA));
+        }
+        print!("{}", compare::render(&record));
+        return Ok(compare::exit_code(&record));
+    }
+    let absolute = |p: &Path| std::path::absolute(p).map_err(|e| format!("{}: {e}", p.display()));
+    let whole = |key: &str, default: usize| -> Result<usize, String> {
+        opt(args, key).map_or(Ok(default), |v| v.parse::<usize>().map_err(|_| format!("--{key} {v}: not a whole number")))
+    };
+    let port = |key: &str, default: u16| -> Result<u16, String> {
+        opt(args, key).map_or(Ok(default), |v| v.parse().map_err(|_| format!("--{key} {v}: not a port")))
+    };
+    let mut exes = vec![("baseline", absolute(Path::new(&require(args, "baseline")?))?)];
+    if let Some(candidate) = opt(args, "candidate") {
+        exes.push(("candidate", absolute(Path::new(&candidate))?));
+    }
+    let artifact = absolute(Path::new(&require(args, "artifact")?))?;
+    if !artifact.is_file() {
+        return Err(format!("--artifact {}: no such file", artifact.display()));
+    }
+    let out = absolute(&opt(args, "out").map_or(PathBuf::from(".scratch/qwen4-compare"), PathBuf::from))?;
+    let builds = exes
+        .iter()
+        .map(|(name, exe)| Ok((name.to_string(), expert_cache::server_identity(exe).map_err(|e| format!("--{name}: {e}"))?)))
+        .collect::<Result<Vec<_>, String>>()?;
+    let trace = opt(args, "agent-trace").map_or(PathBuf::from("bench/traces/reuse-191-trace.jsonl"), PathBuf::from);
+    let mut opts = Options::new(out.clone(), artifact.display().to_string(), builds, absolute(&trace)?);
+    if args.iter().any(|a| a == "--smoke") {
+        opts = opts.smallest();
+    }
+    if let Some(raw) = opt(args, "drafting") {
+        opts.drafting = raw.split(',').map(|d| Drafting::parse(d.trim())).collect::<Result<_, _>>()?;
+    }
+    opts.starts = whole("starts", opts.starts)?;
+    if opts.starts < 2 && !opts.smoke {
+        return Err("--starts: at least 2, or the run cannot say how far apart a build's starts are (--smoke runs one)".to_string());
+    }
+    opts.at_once = whole("at-once", opts.at_once)?.max(2);
+    opts.simulated_16gb = args.iter().any(|a| a == "--16gb");
+    opts.agent_requests = whole("agent-requests", opts.agent_requests)?;
+    opts.reply_tokens = whole("reply-tokens", opts.reply_tokens as usize)?.max(16) as u32;
+    opts.long_tokens = whole("long-tokens", opts.long_tokens as usize)?.max(256) as u32;
+    opts.longest_tokens = whole("longest-tokens", opts.longest_tokens as usize)? as u32;
+    opts.samples = whole("samples", opts.samples)?.max(1);
+    opts.kernels = !args.iter().any(|a| a == "--no-kernels");
+    let ready = opt(args, "ready-timeout").map_or(Ok(900), |v| v.parse::<u64>().map_err(|_| format!("--ready-timeout {v}: not a number of seconds")))?;
+    let users = qwen4::card_users()?;
+    if !users.is_empty() {
+        return Err(format!("the card is in use by {}: nothing started", users.join(", ")));
+    }
+    std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let (port, metrics_port) = (port("port", 18811)?, port("metrics-port", 19811)?);
+    let launchers = exes
+        .into_iter()
+        .map(|(_, exe)| {
+            expert_cache::ServerLauncher::of_model(
+                qwen4::MODEL_ID,
+                exe,
+                artifact.clone(),
+                out.join("config.yaml"),
+                port,
+                metrics_port,
+                Vec::new(),
+                std::time::Duration::from_secs(ready),
+            )
+        })
+        .collect::<Vec<_>>();
+    let nsys = opt(args, "nsys").map(PathBuf::from).or_else(compare::find_nsys);
+    let mut servers = IgnisServers::new(launchers, nsys);
+    let record = compare::run(&opts, &mut servers);
+    drop(servers);
+    let text = compare::render(&record);
+    print!("{text}");
+    let path = out.join("tables.md");
+    std::fs::write(&path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
+    eprintln!("wrote {} and {}", out.join("qwen4-compare.json").display(), path.display());
+    Ok(compare::exit_code(&record))
 }
 
 /// `expert-cache compare`: #781's baseline, the off arm of a build without

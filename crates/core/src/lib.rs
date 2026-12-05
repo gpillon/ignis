@@ -35,6 +35,7 @@ pub(crate) mod arena;
 // linked (`cuda`) and the non-default `attn-tap` feature on.
 #[cfg(all(feature = "cuda", feature = "attn-tap"))]
 pub mod attn_tap;
+pub mod chain_timing;
 pub mod checkpoint;
 pub mod compute;
 pub mod concrete;

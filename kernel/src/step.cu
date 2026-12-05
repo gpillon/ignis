@@ -4096,6 +4096,11 @@ ignis_round_shape_stats round_shape_stats(const IgnisVerifyRound &shape, const I
 
 } // namespace
 
+extern "C" uint64_t ignis_program_gpu_worked(const struct ignis_model *model) {
+  if (model == nullptr || !model->flash_next) return 0;
+  return static_cast<uint64_t>(model->flash_next->gpu_clock.worked_ms() * 1e6);
+}
+
 extern "C" int32_t ignis_program_stats(const struct ignis_model *model,
                                          const struct ignis_seq_pool *pool,
                                          struct ignis_program_stats *out_stats) {

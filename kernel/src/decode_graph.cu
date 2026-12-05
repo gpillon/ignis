@@ -599,9 +599,11 @@ void release_graph(cudaGraphExec_t &exec, bool &ready, uint32_t &nodes) {
 // GitHub #674: the round timing's switch (kernel/src/step.cu), read at each capture: its events
 // are made the first time it is on, and every capture starts its blocks afresh. False (error set)
 // on a value other than `0` or `1`, or when CUDA cannot make the events.
+bool round_timing_switch() {
+  return ignis::named_switch("IGNIS_ROUND_TIMING", false, {{"0", false}, {"1", true}});
+}
 bool read_round_timing(ignis_model *model) {
-  const auto read = [] { return ignis::named_switch("IGNIS_ROUND_TIMING", false, {{"0", false}, {"1", true}}); };
-  if (!capture_switch(read, model->round_timing)) {
+  if (!capture_switch(round_timing_switch, model->round_timing)) {
     return false;
   }
   for (RoundTiming *timing : {&model->plain_timing, &model->verify_timing}) {
@@ -826,6 +828,15 @@ extern "C" int32_t ignis_decode_graph_capture(struct ignis_model *model, struct 
     const auto began = std::chrono::steady_clock::now();
     uint32_t ready_mask = 0;
     std::string error;
+    // GitHub #811: the GPU's clock, under the switch the 27B's round timing reads.
+    bool timed = false;
+    if (!capture_switch(round_timing_switch, timed)) {
+      return -1;
+    }
+    if (!model->flash_next->gpu_clock.enable(timed, &error)) {
+      set_error("ignis_decode_graph_capture: " + error);
+      return -1;
+    }
     const int32_t rc = ignis::flash_next::capture_decode_graphs(model, pool, &ready_mask, &error);
     set_error(error);
     if (out_capture_micros != nullptr) {

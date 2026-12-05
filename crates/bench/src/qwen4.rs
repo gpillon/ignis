@@ -752,7 +752,7 @@ fn words_for(room: usize, count: &mut dyn FnMut(usize) -> Result<usize, String>)
 
 /// The events of a server's log (one JSON object a line when its output is no
 /// terminal) in order: each one's name and attributes.
-fn events(log: &str) -> Vec<(String, Value)> {
+pub(crate) fn events(log: &str) -> Vec<(String, Value)> {
     log.lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .filter_map(|mut event| Some((event["event_name"].as_str()?.to_string(), event["attributes"].take())))

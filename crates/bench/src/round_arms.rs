@@ -710,7 +710,7 @@ impl ArmStat {
         Some(Self { n, mean, sd, legs })
     }
 
-    fn leg_range(&self) -> f64 {
+    pub(crate) fn leg_range(&self) -> f64 {
         let max = self.legs.iter().copied().fold(f64::MIN, f64::max);
         let min = self.legs.iter().copied().fold(f64::MAX, f64::min);
         max - min
@@ -1009,7 +1009,7 @@ impl Log {
 }
 
 /// The bytes a file gained since `offset`, and its new length.
-fn read_from(path: &Path, offset: u64) -> (String, u64) {
+pub(crate) fn read_from(path: &Path, offset: u64) -> (String, u64) {
     let Ok(mut f) = File::open(path) else { return (String::new(), offset) };
     let len = f.metadata().map(|m| m.len()).unwrap_or(offset);
     if len <= offset || f.seek(SeekFrom::Start(offset)).is_err() {

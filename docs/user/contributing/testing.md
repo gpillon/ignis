@@ -190,7 +190,17 @@ the other. They are no configuration fields: `GET /v1/config` and
   ~400 us more on the RTX 5090's host, so a launch read off a trace is the
   tracer's. It is read at each capture of the decode graphs, once per load;
   unset, or `0`, nothing is timed and the rounds pay nothing. Any other value
-  refuses the load, naming the variable. Flash-Next's rounds are never timed.
+  refuses the load, naming the variable. The same switch times the whole chain
+  too (GitHub #811): the model thread's own clock says where its time went
+  (waiting, taking a request, the scheduler, the n-gram rows from RAM and from
+  disk, the expert cache changing shape, the call that runs a round or a
+  prompt's chunks, the tokens on their way: the parts between the scheduler and
+  the call are Flash-Next's and Qwen4-35B-A3B's), and on those two models the
+  GPU's clock counts how long the GPU worked on each chunk and round. At each
+  request's submission, first token and end the server's standard error gets one
+  line, `ignis chain timing {"mark":"first_token","unix_us":…,"gpu_us":…,
+  "parts":{…}}`, the totals since the load in microseconds, which
+  `make bench-qwen4-compare` reads.
 - `IGNIS_DEFER_VERIFY=0|1` picks, at each capture of the decode
   graphs, how a verify round of the 27B with DFlash2 waits on the host. `1`, or
   unset: one kernel copies the round's inputs from page-locked host memory the
