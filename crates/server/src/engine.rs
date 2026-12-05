@@ -44,6 +44,7 @@ use tokio::sync::{oneshot, watch};
 
 use crate::media::MediaStats;
 use crate::metrics::Metrics;
+use ignis_core::chain_timing::{self, Part};
 use ignis_core::flash_next_counters::FlashNextCounterSource;
 use crate::telemetry::{
     CancelCause, IntervalCounters, IntervalStatsProvider, SystemClock, Telemetry, TelemetryClock,
@@ -600,6 +601,9 @@ fn model_thread_loop(
     // submission handled before that step still finds the engine full.
     let mut cancelled = false;
     loop {
+        // GitHub #811: the model thread's clock (`ignis_core::chain_timing`):
+        // what the last step left to do, then the commands.
+        chain_timing::lap(Part::Scheduler);
         loop {
             match commands.try_recv() {
                 Ok(Command::Shutdown) => return end_in_flight(&mut *scheduler, &mut streams, &facts),
@@ -613,20 +617,27 @@ fn model_thread_loop(
                 Err(std_mpsc::TryRecvError::Disconnected) => return,
             }
         }
+        chain_timing::lap(Part::Requests);
         if !scheduler.is_idle() {
             // #518: what the step's prefill phase emitted -- a prompt's first
             // token among it -- is routed before its decode round runs, and a
             // first token that completes a stop sequence ends its request
             // before the lane deal.
             let events = scheduler.advance_with(&mut |prefilled| {
+                chain_timing::lap(Part::Scheduler);
                 let stopped = first_token_stops(&prefilled, &mut first_stops);
                 route_events(&prefilled, &mut streams, &facts, &freed);
+                chain_timing::lap(Part::Tokens);
+                mark_chain(&prefilled, true);
                 stopped
             });
+            chain_timing::lap(Part::Scheduler);
             // A round's tokens follow the lane deal: a stop among them is the
             // handler's to act on, as it always was.
             let _ = first_token_stops(&events, &mut first_stops);
             route_events(&events, &mut streams, &facts, &freed);
+            chain_timing::lap(Part::Tokens);
+            mark_chain(&events, false);
             if std::mem::take(&mut cancelled) {
                 free(&freed);
             }
@@ -648,13 +659,32 @@ fn model_thread_loop(
         // waking on exactly that costs strictly less than a bounded wait
         // that would poll on a timer for no reason (an idle server costs
         // ~no CPU either way, but this is the tighter of the two).
-        match commands.recv() {
+        chain_timing::lap(Part::Scheduler);
+        let command = commands.recv();
+        chain_timing::lap(Part::Waiting);
+        match command {
             Ok(Command::Shutdown) => return end_in_flight(&mut *scheduler, &mut streams, &facts),
             Ok(command) => {
                 cancelled |= handle_command(command, &mut *scheduler, &mut streams, &mut first_stops, &facts, &freed)
             }
             Err(_) => return,
         }
+        chain_timing::lap(Part::Requests);
+    }
+}
+
+/// GitHub #811: the model thread's clock where `events` hold a request's
+/// first token (a prefill's `events`, `first`) or its end, under
+/// `IGNIS_ROUND_TIMING=1`; nothing without it.
+fn mark_chain(events: &[SchedEvent], first: bool) {
+    if !chain_timing::on() {
+        return;
+    }
+    if first && events.iter().any(|event| matches!(event, SchedEvent::Token { .. })) {
+        chain_timing::mark("first_token");
+    }
+    if events.iter().any(|event| matches!(event, SchedEvent::Done { .. })) {
+        chain_timing::mark("done");
     }
 }
 
@@ -704,6 +734,7 @@ fn handle_command(
 ) -> bool {
     match command {
         Command::Submit { input, class, notes, first_stop, reply } => {
+            chain_timing::mark("submitted");
             // P3-06: the request log's `prompt_tokens` field is read here,
             // before `input` moves into `submit` — the scheduler's own
             // `Request` is not reachable from the telemetry consumer.

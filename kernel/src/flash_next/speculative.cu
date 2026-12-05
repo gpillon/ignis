@@ -337,6 +337,7 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
     return check_cuda(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream), std::string("staging ") + what,
                       &error);
   };
+  fn.gpu_clock.begin(stream);
   bool ok = stage(model->sampling_decode_configs->p, configs.data(), batch_size * sizeof(configs[0]), "the configs") &&
             stage(fn.token_ids->p, ids.data(), rows * sizeof(int32_t), "the ids") &&
             stage(fn.slots->p, slots.data(), lane_bytes, "the slots") &&
@@ -383,8 +384,10 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
                                   stream),
                   "reading the licensed tokens", &error) &&
        check_cuda(cudaMemcpyAsync(accepted.data(), state.accepted->p, lane_bytes, cudaMemcpyDeviceToHost, stream),
-                  "reading the accepted counts", &error) &&
-       check_cuda(cudaStreamSynchronize(stream), "the pass's synchronize", &error);
+                  "reading the accepted counts", &error);
+  fn.gpu_clock.end(stream);
+  ok = ok && check_cuda(cudaStreamSynchronize(stream), "the pass's synchronize", &error);
+  fn.gpu_clock.add();
   if (!ok) return fail(error);
 
   // The host half: each lane's run, [a, d_1 .. d_n] with licensed[n] after it, and its cut.
@@ -410,6 +413,7 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
   // past each lane's new frontier. A redirected lane's successor of its last committed column is
   // `</think>`, not the stop id the pass licensed there: the head's entry and first draft at that
   // column read it from the licensed tokens, so it goes in first.
+  fn.gpu_clock.begin(stream);
   ok = stage(state.commit->p, committed.data(), lane_bytes, "the committed counts");
   for (uint64_t i = 0; ok && mtp && i < batch_size; ++i) {
     if (redirected[i]) {
@@ -459,7 +463,9 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
               check_cuda(cudaMemcpyAsync(next_drafts.data(), fn.dflash2->round.drafts->p,
                                          next_drafts.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream),
                          "reading the DFlash2 drafts", &error));
+  fn.gpu_clock.end(stream);
   ok = ok && check_cuda(cudaStreamSynchronize(stream), "the commit's synchronize", &error);
+  fn.gpu_clock.add();
   if (!ok) return fail(error);
 
   // The penalty rows: at temperature > 0 the accept counted every licensed token; the ones past a

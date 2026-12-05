@@ -1296,6 +1296,8 @@ pub struct ServerLauncher {
     /// Added after the load's flags (`--server-arg`).
     pub extra: Vec<String>,
     pub ready_timeout: std::time::Duration,
+    /// The `IGNIS_` variables the server is given, every other one taken out.
+    pub env: Vec<(String, String)>,
     child: Option<std::process::Child>,
 }
 
@@ -1328,7 +1330,7 @@ impl ServerLauncher {
         extra: Vec<String>,
         ready_timeout: std::time::Duration,
     ) -> Self {
-        Self { exe, artifact, model_id, load_args: Vec::new(), config, port, metrics_port, extra, ready_timeout, child: None }
+        Self { exe, artifact, model_id, load_args: Vec::new(), config, port, metrics_port, extra, ready_timeout, env: Vec::new(), child: None }
     }
 
     /// The command line: the config file, the listeners, the bench's own
@@ -1391,7 +1393,9 @@ impl Launcher for ServerLauncher {
         for (key, _) in crate::round_arms::ignis_vars() {
             cmd.env_remove(&key);
         }
-        std::fs::write(dir.join("command.txt"), format!("{} {}\n", self.exe.display(), args.join(" "))).map_err(|e| e.to_string())?;
+        cmd.envs(self.env.iter().map(|(key, value)| (key, value)));
+        let env: String = self.env.iter().map(|(key, value)| format!("{key}={value} ")).collect();
+        std::fs::write(dir.join("command.txt"), format!("{env}{} {}\n", self.exe.display(), args.join(" "))).map_err(|e| e.to_string())?;
         let log = dir.join("server.log");
         cmd.stdout(std::fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?);
         cmd.stderr(std::fs::File::create(dir.join("server.log.err")).map_err(|e| e.to_string())?);

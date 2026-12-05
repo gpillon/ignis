@@ -160,3 +160,69 @@ mod qwen4 {
         }
     }
 }
+
+// ── `ignis-bench qwen4-compare` (#811) ───────────────────────────────────
+
+mod qwen4_compare {
+    use ignis_bench::chain_budget::{marks_in, PARTS};
+    use ignis_bench::qwen4_compare::{launch_args, Drafting, Options};
+    use ignis_core::chain_timing::{Clock, Part};
+    use ignis_core::compute::ModelFamily;
+    use ignis_server::config::{resolve, ConfigOutcome};
+
+    fn options(simulated_16gb: bool) -> Options {
+        let builds = vec![("baseline".to_string(), "ignis-server.exe".to_string())];
+        Options { simulated_16gb, ..Options::new("out".into(), "q.ninfer".to_string(), builds, "trace.jsonl".into()) }
+    }
+
+    /// Both builds start on the flags the bench names, whatever their
+    /// profiles say.
+    #[test]
+    fn every_start_is_the_load_the_bench_names() {
+        for (sim, drafting, window, lanes, context) in [
+            (false, Drafting::Off, None, 8, 262_144),
+            (false, Drafting::Mtp, Some(2), 8, 262_144),
+            (true, Drafting::Mtp, Some(2), 4, 131_072),
+        ] {
+            let args = launch_args(&options(sim), drafting);
+            let ConfigOutcome::Config(config) = resolve(&args, |_| None).unwrap_or_else(|e| panic!("{args:?}: {e}")) else {
+                panic!("{args:?}: no config");
+            };
+            let config = config.for_family(ModelFamily::Qwen4_35bA3b).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            let s = config.settings();
+            assert_eq!((s.model.max_context, s.model.prefill_chunk, s.spec.decode_lanes), (context, 2048, Some(lanes)), "{args:?}");
+            assert_eq!(config.speculation.map(|s| s.draft_tokens()), window, "{args:?}");
+        }
+    }
+
+    /// Where a build cannot draft with DFlash2, its refusal names it: the
+    /// bench skips the drafter on those words.
+    #[test]
+    fn a_build_without_dflash2_refuses_it_by_name() {
+        let args = launch_args(&options(false), Drafting::Dflash2);
+        match resolve(&args, |_| None).map(|outcome| match outcome {
+            ConfigOutcome::Config(config) => config.for_family(ModelFamily::Qwen4_35bA3b).map(|_| ()).map_err(|e| e.to_string()),
+            _ => Ok(()),
+        }) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => assert!(e.to_ascii_lowercase().contains("dflash2"), "{e}"),
+            Err(e) => assert!(e.to_string().to_ascii_lowercase().contains("dflash2"), "{e}"),
+        }
+    }
+
+    /// The server's clock writes what the bench reads.
+    #[test]
+    fn the_servers_clock_writes_the_marks_the_bench_reads() {
+        let start = std::time::Instant::now();
+        let mut clock = Clock::new(true);
+        clock.lap_at(Part::NgramDisk, start + std::time::Duration::from_millis(3));
+        let marks = marks_in(&clock.line("first_token", std::time::Duration::from_secs(1_700_000_000)));
+        assert_eq!(marks.len(), 1);
+        assert_eq!((marks[0].mark.as_str(), marks[0].unix_us), ("first_token", 1_700_000_000_000_000));
+        let names: Vec<&str> = marks[0].parts.keys().map(String::as_str).collect();
+        let mut known: Vec<&str> = PARTS.iter().map(|p| p.0).collect();
+        known.sort_unstable();
+        assert_eq!(names, known, "every part the server counts is an item of the bench's budget");
+        assert!(marks[0].parts["ngram_disk"] >= 2_000, "{:?}", marks[0]);
+    }
+}

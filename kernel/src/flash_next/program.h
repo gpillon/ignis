@@ -19,6 +19,7 @@
 #pragma once
 
 #include "flash_next_internal.h"
+#include "gpu_clock.h"
 #include "mtp.h"
 #include "side_branch.h"
 
@@ -147,6 +148,8 @@ struct FlashNextModel {
   // The shared expert's branch: forked from the layer's stream after the MoE mix, joined before
   // the combine.
   SideBranch shared_branch;
+  // GitHub #811: how long the GPU has worked, under IGNIS_ROUND_TIMING=1.
+  GpuClock gpu_clock;
 
   // The lane-state views of the pool the decode graphs were captured
   // against (a replay reads these addresses): one indexer section per

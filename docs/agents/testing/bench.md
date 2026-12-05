@@ -628,6 +628,77 @@ pmon`'s type `C`, which no desktop application has) is named in the refusal.
   Exit 0 is every default chosen and the 16 GB card usable, 2 a 16 GB card that
   is not, 1 something not measured.
 
+## Two builds compared on Qwen4-35B-A3B, scripted (GitHub #811)
+
+`make bench-qwen4-compare` runs `ignis-bench qwen4-compare` under the GPU lock,
+waiting for it: it starts two builds of the server on Qwen4-35B-A3B, prints one
+table of which writes faster and answers sooner, and a second of where the time
+of each goes. Every change of spec #810 shows with it that it pays:
+
+```sh
+make build CUDA=1
+make bench-qwen4-compare MODEL=qwen4-35b-a3b ARTIFACT=<qwen4_35b_a3b_...-v2.ninfer> \
+  QWEN4_BASELINE=<the release ignis-server compared against>
+```
+
+`QWEN4_CANDIDATE` is this tree's release build unless named. Without
+`QWEN4_BASELINE` the one build is measured alone, started as often: the run that
+records a baseline.
+
+- **The starts.** For each way of drafting (no drafting, the MTP head at 2 drafts,
+  DFlash2 at 7), each build is started twice (`--starts`), in mirrored order:
+  baseline, candidate, candidate, baseline. Every start has the same flags,
+  whatever the builds' profiles say: the `rtx5090` profile, a context of 262,144
+  tokens, hq-e8-2b KV, a prefill chunk of 2,048, 8 lanes and the whole n-gram
+  table in RAM. A build that refuses DFlash2 naming it is skipped for it, and the
+  table says so with the refusal. `--16gb` simulates a 16 GB card: a budget of
+  15,753,940,042 bytes with the expert cache's floor lifted, a context of 131,072,
+  4 lanes and 1 GiB of n-gram table.
+- **The requests.** Answers of code, JSON, conversation and prose, one request at a
+  time and four at once; the first token of a short prompt, of a cold prompt of
+  8,192 tokens alone and four at once, and of one of 65,536 alone; and six of the
+  recorded agent requests (`QWEN4_AGENT_TRACE`, `bench/traces/reuse-191-trace.jsonl`
+  by default), spread over the session, at temperature 0 and again at 1, whose
+  first tokens then come from the prompts the first pass left behind, and say so.
+  That file is never committed: without it the run says so and measures the
+  rest, and the record holds no text of its requests, nor of their errors. A
+  start that drafts and whose server counted no draft is not measured.
+- **The first table**, one for each way of drafting: each measure's mean over a
+  build's starts, how far apart its starts were, and the candidate against the
+  baseline. A difference inside the larger of the starts' ranges and the 95%
+  interval is the same; past it, faster or slower.
+- **The second table**, where the time goes: writing a token, the first token of a
+  long prompt, and of a short one, each request alone, on the MTP head's starts.
+  The items add up to the time the client measured, and what they leave is a line
+  of its own; they are ranked by size, the candidate's. The server's clock
+  (`IGNIS_ROUND_TIMING=1`, which every start runs under) gives the model thread's
+  parts (the CPU's work before and between rounds, the n-gram rows from RAM and
+  from disk, the expert cache changing shape, starting the GPU and waking after
+  it, sending the tokens) and how long the GPU worked, by its own clock: under a
+  tracer the GPU looks idler than it is. The request's way in (HTTP, the chat
+  template, the tokenizer) is the time from the send to the server taking it. The
+  GPU's work is split by kernels (the dense matrices in FP8, the
+  hyper-connections, the experts, attention, the KV cache's encoding and reading,
+  drafting, verification, sampling, other kernels) from one more start of each
+  build under Nsight Systems, whose capture holds the process's environment: the
+  profiled server gets none of the user's variables, and the capture is deleted
+  when its shares are read. That start reads one long prompt, so a short
+  prompt's GPU work is one line, not split. The GPU's clock opens on a round's
+  first copy to the card, before its launch, so the host's staging counts as GPU
+  work: the line of the GPU standing idle is a floor, not the whole of it. A
+  build whose server writes no clock is still compared, is not started under the
+  profiler, and the table says it does not say where its time goes.
+- **What voids it.** A load that reads another config file than the run's own
+  (empty), and a compiler at work beside a start: the tables are printed under
+  `VOID`. `--smoke` runs the smallest run that uses every part, one start, never a
+  measurement.
+- **What it writes.** In `QWEN4_COMPARE_OUT` (`.scratch/qwen4-compare`):
+  `qwen4-compare.json`, the record, written after every start; `tables.md`, what it
+  printed; per start the server's command line and logs. A saved record is
+  printed again without the card: `ignis-bench qwen4-compare --from
+  .scratch/qwen4-compare/qwen4-compare.json`. Exit 0 is a run whose figures count
+  and are all there, 1 otherwise.
+
 ## The harness's own request deadline (GitHub #138)
 
 Every `ignis-bench` subcommand drives its endpoint through one

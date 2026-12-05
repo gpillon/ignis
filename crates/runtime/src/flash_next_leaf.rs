@@ -33,6 +33,7 @@ use std::time::Instant;
 
 use ignis_artifact::flash_next::{self, FlashNextGeometry, FlashNextPlan};
 use ignis_artifact::{Device, Reader};
+use ignis_core::chain_timing::{self, Part};
 use ignis_core::compute::{ModelConfig, ModelFamily};
 use ignis_core::flash_next::{build_residency, DeviceWeights, EngineOptions};
 use ignis_core::flash_next_counters::FlashNextCounterSource;
@@ -266,11 +267,13 @@ impl FlashNextLeaf {
     fn hand_back(&self, model: &FlashNextModel) -> Result<(), i32> {
         let Some(schedule) = &self.lending else { return Ok(()) };
         let stream = model.model.stream();
+        chain_timing::lap(Part::Scheduler);
         schedule
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .prefill_with(|| self.residency.hand_back(stream))
             .map_err(|e| leaf_error("expert cache hand-back", e))?;
+        chain_timing::lap(Part::ExpertCache);
         Ok(())
     }
 
@@ -281,12 +284,23 @@ impl FlashNextLeaf {
     fn lend_before_round(&self, model: &FlashNextModel) -> Result<(), i32> {
         let Some(schedule) = &self.lending else { return Ok(()) };
         let stream = model.model.stream();
+        chain_timing::lap(Part::Scheduler);
         schedule
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .round_with(|| self.residency.lend(stream))
             .map_err(|e| leaf_error("expert cache lend", e))?;
+        chain_timing::lap(Part::ExpertCache);
         Ok(())
+    }
+
+    /// GitHub #811: the model thread's clock after a call that ran on the GPU
+    /// ([`chain_timing`]), and how long the GPU has worked.
+    fn ran_on_the_gpu(model: &FlashNextModel) {
+        if chain_timing::on() {
+            chain_timing::lap(Part::Round);
+            chain_timing::gpu_worked(step::gpu_worked(&model.model));
+        }
     }
 
     /// Test-only (spec #781, `tests/flash_next_lend_gpu.rs`; no serving path
@@ -380,10 +394,12 @@ impl FlashNextLeaf {
             let mut scratch: Vec<NgramContext> = sequences.iter().map(|s| s.context.clone()).collect();
             let mut batch: Vec<(&mut NgramContext, &[u32])> =
                 scratch.iter_mut().zip(&column_tokens).map(|(c, t)| (c, &t[..])).collect();
+            chain_timing::lap(Part::Scheduler);
             self.table
                 .begin_batch(&mut batch)
                 .and_then(|pending| pending.finish(&mut rows))
                 .map_err(|e| leaf_error("n-gram rows", e))?;
+            chain_timing::lap(Part::NgramMemory);
         }
         let stop_ids: Vec<Vec<i32>> =
             lanes.iter().map(|lane| lane.stop_ids.iter().map(|&id| id as i32).collect()).collect();
@@ -400,8 +416,10 @@ impl FlashNextLeaf {
             })
             .collect();
         let mut seqs: Vec<&mut Seq<'static>> = sequences.iter_mut().map(|s| &mut s.seq).collect();
+        chain_timing::lap(Part::Scheduler);
         let runs = step::decode_flash_next_verify(&model.model, &model.pool, &mut seqs, &verify, window, &rows, None)
             .map_err(|e| leaf_error("decode", e))?;
+        Self::ran_on_the_gpu(model);
         let context_tokens = self.table.new_context().recent().len();
         let mut out = Vec::with_capacity(runs.len());
         for (sequence, run) in sequences.iter_mut().zip(runs) {
@@ -484,10 +502,13 @@ impl FlashNextLeaf {
         out_logits: Option<&mut [f32]>,
     ) -> Result<f32, (&'static str, String)> {
         let mut context = sequence.context.clone();
+        chain_timing::lap(Part::Scheduler);
         let rows = self.rows_for(&mut context, tokens).map_err(|e| ("n-gram rows", e))?;
+        chain_timing::lap(Part::NgramMemory);
         let ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
         let permitted: Vec<i32> = permitted.iter().map(|&t| t as i32).collect();
         let stop_ids = redirect_stop_ids(redirect.as_deref());
+        chain_timing::lap(Part::Scheduler);
         let drawn = step::prefill_flash_next(
             &model.model,
             &model.pool,
@@ -508,6 +529,7 @@ impl FlashNextLeaf {
             out_logits,
         )
         .map_err(|e| ("prefill", e))?;
+        Self::ran_on_the_gpu(model);
         sequence.context = context;
         sequence.drafts.clear();
         if let Some(redirect) = redirect.as_deref_mut() {
@@ -917,10 +939,12 @@ impl StepLeaf for FlashNextLeaf {
         {
             let mut batch: Vec<(&mut NgramContext, &[u32])> =
                 contexts.iter_mut().zip(&pending).map(|(c, t)| (c, &t[..])).collect();
+            chain_timing::lap(Part::Scheduler);
             self.table
                 .begin_batch(&mut batch)
                 .and_then(|pending| pending.finish(&mut rows))
                 .map_err(|e| leaf_error("n-gram rows", e))?;
+            chain_timing::lap(Part::NgramMemory);
         }
         let permitted: Vec<Vec<i32>> =
             lanes.iter().map(|lane| lane.permitted.iter().map(|&t| t as i32).collect()).collect();
@@ -942,8 +966,10 @@ impl StepLeaf for FlashNextLeaf {
             })
             .collect();
         let mut seqs: Vec<&mut Seq<'static>> = sequences.iter_mut().map(|s| &mut s.seq).collect();
+        chain_timing::lap(Part::Scheduler);
         let drawn = step::decode_program_round(&model.model, &model.pool, &mut seqs, &draws, Some(&rows))
             .map_err(|e| leaf_error("decode", e))?;
+        Self::ran_on_the_gpu(model);
         for (sequence, context) in sequences.iter_mut().zip(contexts) {
             sequence.context = context;
             sequence.drafts.clear();

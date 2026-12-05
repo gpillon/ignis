@@ -175,6 +175,8 @@ pub(crate) mod ffi {
             out_stats: *mut IgnisProgramStats,
         ) -> i32;
 
+        pub fn ignis_program_gpu_worked(model: *const IgnisModel) -> u64;
+
         pub fn ignis_decode_graph_capture(
             model: *mut IgnisModel,
             pool: *mut IgnisSeqPool,
@@ -2663,6 +2665,14 @@ fn prefill_program_reading(
         redirected: redirected == 1,
     };
     Ok((drawn, read == 1))
+}
+
+/// How long the GPU has worked on the load's prompts and rounds, by its own
+/// clock and with no tracer (GitHub #811): Flash-Next's program under
+/// `IGNIS_ROUND_TIMING=1` ([`crate::chain_timing`]), from its last graph
+/// capture; zero on any other load and without the switch.
+pub fn gpu_worked(model: &Model) -> std::time::Duration {
+    std::time::Duration::from_nanos(unsafe { ffi::ignis_program_gpu_worked(model.handle()) })
 }
 
 /// Read full-program telemetry without exposing a device pointer or stream.
