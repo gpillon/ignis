@@ -13,12 +13,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::chain_budget::{self, Budget, KernelShares, Spent, Timed};
+use crate::chain_budget::{self, Budget, KernelShares, Shares, Spent, Timed};
 use crate::client::{Endpoint, HttpEndpoint, Outcome, Request};
 use crate::expert_cache::{Launched, BUDGET_16GB_BYTES};
 use crate::round_arms::{compare, short_messages, ArmStat, Text};
 use crate::sampling::Sampling;
-use crate::small_card::{ServerTemplate, LONG_REPLIES};
+use crate::small_card::{Metrics, ServerTemplate, LONG_REPLIES};
 use crate::trace::{RequestClass, Trace};
 use crate::ttft::{generate_run_prompt_sets, median, PromptSetSpec};
 
@@ -295,6 +295,13 @@ pub fn run(opts: &Options, servers: &mut dyn Servers) -> Record {
     }
     for build in 0..opts.builds.len() {
         let Some(drafting) = budget_drafting(&record, build).filter(|_| opts.kernels) else { continue };
+        // A build without the clock has no budget to split.
+        let of_build = || record.starts.iter().filter(|s| s.build == build);
+        if of_build().all(|s| s.writing.is_empty() && s.reading.is_empty() && s.short.is_empty()) {
+            record.builds[build].no_kernels = Some("it has no budget to split, so it was not started under the profiler".to_string());
+            save(&mut record);
+            continue;
+        }
         say(&format!("{}, under the profiler", opts.builds[build].0));
         let dir = opts.out.join(format!("kernels-{}", opts.builds[build].0));
         let shares = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|()| {
@@ -435,6 +442,7 @@ fn status_of(error: &str) -> String {
 /// What a load is measured with.
 struct Client {
     api: HttpEndpoint,
+    metrics: HttpEndpoint,
     template: ServerTemplate,
     /// Where the server writes its clock's marks, and how far it was read.
     clock: PathBuf,
@@ -445,6 +453,7 @@ impl Client {
     fn new(launched: &Launched, dir: &Path) -> Self {
         Self {
             api: HttpEndpoint::with_timeout(&launched.base, Some(Duration::from_secs(1800))).as_recorded(true),
+            metrics: HttpEndpoint::with_timeout(&launched.metrics, Some(Duration::from_secs(30))),
             template: ServerTemplate::new(&launched.base),
             clock: dir.join("server.log.err"),
             read: 0,
@@ -483,6 +492,13 @@ impl Client {
         self.write_together(opts, start);
         self.first_tokens(opts, start);
         self.agent(agent, start);
+        // A load that takes a drafter and drafts nothing is not measuring it.
+        if start.drafting != Drafting::Off {
+            let drafted = self.metrics.get_text("/metrics").ok().and_then(|text| Metrics::parse(&text).speculative()).map_or(0.0, |s| s.drafted);
+            if drafted <= 0.0 {
+                start.errors.push(format!("the load drafted nothing with {}", start.drafting.name()));
+            }
+        }
     }
 
     fn write_alone(&mut self, opts: &Options, start: &mut Start) {
@@ -589,7 +605,12 @@ impl Client {
             }
             push(start, format!("writing, agent requests, temperature {temperature}"), Unit::TokensPerSecond, speed(&outcomes, false));
             let times: Vec<f64> = outcomes.iter().map(|o| o.ttft_ms / 1000.0).collect();
-            push(start, format!("first token, agent requests, temperature {temperature}"), Unit::Seconds, median(&times));
+            // The second pass sends the prompts the first one left behind.
+            let measure = match temperature {
+                0 => "first token, agent requests".to_string(),
+                _ => "first token, agent requests sent again, their prompts reused".to_string(),
+            };
+            push(start, measure, Unit::Seconds, median(&times));
         }
     }
 }
@@ -923,8 +944,14 @@ fn budget(record: &Record, build: usize, of: Of) -> Option<Budget> {
             Of::ShortPrompt => &s.short,
         })
         .collect();
+    // The trace's prompt is a long one: a short prompt's kernels are not
+    // assumed to share the GPU as a long one's do.
     let kernels = record.builds[build].kernels.clone().unwrap_or_default();
-    let shares = if of == Of::Writing { kernels.writing } else { kernels.reading };
+    let shares = match of {
+        Of::Writing => kernels.writing,
+        Of::Reading => kernels.reading,
+        Of::ShortPrompt => Shares::new(),
+    };
     (!spent.is_empty()).then(|| Budget::new(&spent, &shares))
 }
 

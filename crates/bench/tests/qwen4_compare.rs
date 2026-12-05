@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use common::{MockEngine, MAX_MODEL_LEN};
 use ignis_bench::chain_budget::{KernelShares, PARTS};
@@ -32,6 +32,14 @@ async fn tokenize(Json(body): Json<Value>) -> Json<Value> {
         .map(|w| w.bytes().fold(7u32, |a, b| a.wrapping_mul(131).wrapping_add(b as u32)))
         .collect();
     Json(json!({ "count": ids.len(), "max_model_len": MAX_MODEL_LEN, "token_ids": ids }))
+}
+
+async fn drafted() -> String {
+    "ignis_speculative_rounds_total 10\nignis_speculative_drafted_tokens_total 20\nignis_speculative_accepted_tokens_total 15\n".to_string()
+}
+
+async fn drafted_nothing() -> String {
+    String::new()
 }
 
 /// Writes the marks of a request every few milliseconds, whoever asks.
@@ -134,7 +142,12 @@ struct Ran {
 }
 
 fn run(opts: &Options, change: impl FnOnce(&mut Fake)) -> Ran {
-    let engine = MockEngine::start_with(Router::new().route("/v1/tokenize", post(tokenize)));
+    run_drafting(opts, true, change)
+}
+
+fn run_drafting(opts: &Options, drafts: bool, change: impl FnOnce(&mut Fake)) -> Ran {
+    let metrics = if drafts { get(drafted) } else { get(drafted_nothing) };
+    let engine = MockEngine::start_with(Router::new().route("/v1/tokenize", post(tokenize)).route("/metrics", metrics));
     let mut fake = Fake {
         url: engine.url().to_string(),
         config_source: "explicit",
@@ -170,9 +183,9 @@ fn each_build_starts_twice_in_mirrored_order_and_every_measure_has_a_figure() {
                 "first token of 200 tokens, one request",
                 "first token of 200 tokens, 2 requests at once",
                 "writing, agent requests, temperature 0",
-                "first token, agent requests, temperature 0",
+                "first token, agent requests",
                 "writing, agent requests, temperature 1",
-                "first token, agent requests, temperature 1",
+                "first token, agent requests sent again, their prompts reused",
             ]
         );
     }
@@ -221,9 +234,17 @@ fn without_the_recorded_requests_the_rest_is_measured() {
 }
 
 #[test]
-fn a_build_without_the_clock_is_compared_and_has_no_budget() {
-    let ran = run(&Options { kernels: false, ..options("no-clock") }, |f| f.clock = false);
+fn a_build_without_the_clock_is_compared_has_no_budget_and_is_not_profiled() {
+    let ran = run(&options("no-clock"), |f| f.clock = false);
     assert!(ran.text.contains("before does not say where its time goes"), "{}", ran.text);
     assert!(ran.text.contains("| writing code, tok/s |"));
+    assert!(ran.record.builds.iter().all(|b| b.kernels.is_none() && b.no_kernels.as_deref().is_some_and(|e| e.contains("no budget"))));
     assert_eq!(exit_code(&ran.record), 0, "an older build is no failure");
+}
+
+#[test]
+fn a_load_that_drafts_nothing_is_not_measuring_its_drafter() {
+    let ran = run_drafting(&Options { kernels: false, ..options("drafted-nothing") }, false, |_| {});
+    assert!(ran.text.contains("the load drafted nothing with the MTP head"), "{}", ran.text);
+    assert_eq!(exit_code(&ran.record), 1);
 }

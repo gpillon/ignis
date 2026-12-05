@@ -658,9 +658,11 @@ records a baseline.
   time and four at once; the first token of a short prompt, of a cold prompt of
   8,192 tokens alone and four at once, and of one of 65,536 alone; and six of the
   recorded agent requests (`QWEN4_AGENT_TRACE`, `bench/traces/reuse-191-trace.jsonl`
-  by default), spread over the session, at temperature 0 and at 1. That file is
-  never committed: without it the run says so and measures the rest, and the
-  record holds no text of its requests, nor of their errors.
+  by default), spread over the session, at temperature 0 and again at 1, whose
+  first tokens then come from the prompts the first pass left behind, and say so.
+  That file is never committed: without it the run says so and measures the
+  rest, and the record holds no text of its requests, nor of their errors. A
+  start that drafts and whose server counted no draft is not measured.
 - **The first table**, one for each way of drafting: each measure's mean over a
   build's starts, how far apart its starts were, and the candidate against the
   baseline. A difference inside the larger of the starts' ranges and the 95%
@@ -680,8 +682,12 @@ records a baseline.
   drafting, verification, sampling, other kernels) from one more start of each
   build under Nsight Systems, whose capture holds the process's environment: the
   profiled server gets none of the user's variables, and the capture is deleted
-  when its shares are read. A build whose server writes no clock is still
-  compared, and the table says it does not say where its time goes.
+  when its shares are read. That start reads one long prompt, so a short
+  prompt's GPU work is one line, not split. The GPU's clock opens on a round's
+  first copy to the card, before its launch, so the host's staging counts as GPU
+  work: the line of the GPU standing idle is a floor, not the whole of it. A
+  build whose server writes no clock is still compared, is not started under the
+  profiler, and the table says it does not say where its time goes.
 - **What voids it.** A load that reads another config file than the run's own
   (empty), and a compiler at work beside a start: the tables are printed under
   `VOID`. `--smoke` runs the smallest run that uses every part, one start, never a

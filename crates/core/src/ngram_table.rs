@@ -923,13 +923,15 @@ fn collect_and_gather(
     hot: &[u8],
     out: &mut [u8],
 ) -> Result<(), String> {
+    // GitHub #811: the rows planned and the reads sent, from RAM; then the
+    // wait for the reads, on the disk.
+    crate::chain_timing::lap(crate::chain_timing::Part::NgramMemory);
     let buffers = results
         .wait()
         .into_iter()
         .enumerate()
         .map(|(index, outcome)| outcome.map_err(|e| format!("n-gram read {index}: {e}")))
         .collect::<Result<Vec<_>, String>>()?;
-    // GitHub #811: until the reads are in, the model thread waits on the disk.
     crate::chain_timing::lap(crate::chain_timing::Part::NgramDisk);
     let reads: Vec<&[u8]> = buffers.iter().map(|(buffer, got)| &buffer.as_slice()[..*got]).collect();
     plan.gather(hot, &reads, out)
