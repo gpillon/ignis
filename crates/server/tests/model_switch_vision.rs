@@ -165,7 +165,7 @@ fn fitted_27b(loader: &Arc<MockLoader>, argv: &[&str]) -> Server {
 }
 
 /// ADR 0087: a 27B on its built-in profile's vision, which the profile
-/// turns on for the 27B alone, carries it to Flash-Next: without Flash-Next's
+/// leaves off on Flash-Next, carries it to Flash-Next: without Flash-Next's
 /// companion the switch is refused `409` by the file's name, nothing
 /// prepared, the 27B serving on; with it, Flash-Next loads with vision on.
 #[tokio::test]

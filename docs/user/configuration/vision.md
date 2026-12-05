@@ -42,7 +42,8 @@ not in its 72 GB container: it ships in a
 which `ignis-server model download qwen3.8-flash-next` fetches with the model.
 The tower has the 27B's shape, retrained with Flash-Next, its merger writing
 Flash-Next's 2,560 columns. Vision stays off on a Flash-Next start unless you
-turn it on: every built-in profile turns it on for the 27B alone, so a
+turn it on: every built-in profile turns it on for the 27B (and `rtx5090` for
+Qwen4-35B-A3B too) and leaves Flash-Next's off, so a
 Flash-Next start holds nothing for it until `--vision-enabled` (or `make
 MODEL=flash-next VISION=1`). A switch is not a start: it carries the vision of
 the model it replaces, so a 27B serving images on its profile's
