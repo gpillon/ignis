@@ -261,31 +261,76 @@ pub fn inventory(g: &Geometry) -> Vec<Entry> {
     // vision/: the tower, its merger writing the text model's width.
     o.0.extend(vision_tower(&g.vision_tower()));
 
-    // dflash2/: weight-only NVFP4 matrices (no divisor sites), BF16 norms
-    // and conv base kernels.
-    let dq = g.dflash2_heads * g.dflash2_head_dim;
-    let dkv = g.dflash2_kv_heads * g.dflash2_head_dim;
-    o.tensor("dflash2/feature_projection", NVFP4, &[h, g.dflash2_taps * h]);
+    // dflash2/: the drafter module.
+    o.0.extend(drafter_objects(&g.drafter()));
+    o.0
+}
+
+/// A DFlash2 drafter's widths: the 27B's ([`Geometry::drafter`]), or another
+/// model's drafter of the same objects (Qwen4-35B-A3B's, read from its own
+/// config, [`crate::flash_next::dflash2::Dflash2Geometry::sizes`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrafterSizes {
+    pub layers: usize,
+    pub hidden: u64,
+    pub vocab: u64,
+    pub intermediate: u64,
+    pub heads: u64,
+    pub kv_heads: u64,
+    pub head_dim: u64,
+    /// The target layers it reads: its feature projection takes `taps x hidden`.
+    pub taps: u64,
+    /// The rows of each `conv_proj`: groups x 2 taps x 2.
+    pub conv_rows: u64,
+    pub selector_rank: u64,
+}
+
+impl Geometry {
+    /// The 27B's drafter, at the target's hidden width, vocabulary and MLP.
+    pub fn drafter(&self) -> DrafterSizes {
+        DrafterSizes {
+            layers: DFLASH2_LAYERS,
+            hidden: self.hidden,
+            vocab: self.vocab,
+            intermediate: self.intermediate,
+            heads: self.dflash2_heads,
+            kv_heads: self.dflash2_kv_heads,
+            head_dim: self.dflash2_head_dim,
+            taps: self.dflash2_taps,
+            conv_rows: self.dflash2_conv_rows,
+            selector_rank: self.dflash2_selector_rank,
+        }
+    }
+}
+
+/// A drafter's objects in container order: weight-only NVFP4 matrices (no
+/// divisor sites), BF16 norms and conv base kernels.
+pub fn drafter_objects(d: &DrafterSizes) -> Vec<Entry> {
+    let h = d.hidden;
+    let dq = d.heads * d.head_dim;
+    let dkv = d.kv_heads * d.head_dim;
+    let mut o = Objects(Vec::with_capacity(6 + d.layers * 12));
+    o.tensor("dflash2/feature_projection", NVFP4, &[h, d.taps * h]);
     o.tensor("dflash2/context_norm", BF16, &[h]);
-    for l in 0..DFLASH2_LAYERS {
+    for l in 0..d.layers {
         let n = |suffix: &str| format!("dflash2/layers/{l}/{suffix}");
         o.tensor(n("input_norm"), BF16, &[h]);
         o.tensor(n("attention/query_key_value"), NVFP4, &[dq + 2 * dkv, h]);
-        o.tensor(n("attention/query_norm"), BF16, &[g.dflash2_head_dim]);
-        o.tensor(n("attention/key_norm"), BF16, &[g.dflash2_head_dim]);
+        o.tensor(n("attention/query_norm"), BF16, &[d.head_dim]);
+        o.tensor(n("attention/key_norm"), BF16, &[d.head_dim]);
         o.tensor(n("attention/output"), NVFP4, &[h, dq]);
         o.tensor(n("attention/conv_base"), BF16, &[2, 2, h]);
-        o.tensor(n("attention/conv_proj"), NVFP4, &[g.dflash2_conv_rows, h]);
+        o.tensor(n("attention/conv_proj"), NVFP4, &[d.conv_rows, h]);
         o.tensor(n("post_attention_norm"), BF16, &[h]);
-        o.tensor(n("mlp/gate_up"), NVFP4, &[2 * g.intermediate, h]);
-        o.tensor(n("mlp/down"), NVFP4, &[h, g.intermediate]);
+        o.tensor(n("mlp/gate_up"), NVFP4, &[2 * d.intermediate, h]);
+        o.tensor(n("mlp/down"), NVFP4, &[h, d.intermediate]);
         o.tensor(n("mlp/conv_base"), BF16, &[2, 2, h]);
-        o.tensor(n("mlp/conv_proj"), NVFP4, &[g.dflash2_conv_rows, h]);
+        o.tensor(n("mlp/conv_proj"), NVFP4, &[d.conv_rows, h]);
     }
     o.tensor("dflash2/final_norm", BF16, &[h]);
-    o.tensor("dflash2/selector/hidden", NVFP4, &[g.dflash2_selector_rank, h]);
-    o.tensor("dflash2/selector/predecessor", NVFP4, &[g.vocab, g.dflash2_selector_rank]);
-    o.tensor("dflash2/selector/successor", NVFP4, &[g.vocab, g.dflash2_selector_rank]);
+    o.tensor("dflash2/selector/hidden", NVFP4, &[d.selector_rank, h]);
+    o.tensor("dflash2/selector/predecessor", NVFP4, &[d.vocab, d.selector_rank]);
+    o.tensor("dflash2/selector/successor", NVFP4, &[d.vocab, d.selector_rank]);
     o.0
 }
 

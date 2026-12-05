@@ -1,0 +1,328 @@
+{
+ "tensors": [
+  {
+   "name": "dflash2/feature_projection",
+   "file": "feature_projection.bin",
+   "format": "NVFP4",
+   "layout": "blockscale-k16-m128x4-v1",
+   "shape": [
+    128,
+    384
+   ],
+   "bytes": 27652
+  },
+  {
+   "name": "dflash2/context_norm",
+   "file": "context_norm.bin",
+   "format": "BF16",
+   "layout": "contiguous-le-v1",
+   "shape": [
+    128
+   ],
+   "bytes": 256
+  },
+  {
+   "name": "dflash2/layers/0/input_norm",
+   "file": "layers.0.input_norm.bin",
+   "format": "BF16",
+   "layout": "contiguous-le-v1",
+   "shape": [
+    128
+   ],
+   "bytes": 256
+  },
+  {
+   "name": "dflash2/layers/0/attention/query_key_value",
+   "file": "layers.0.attention.query_key_value.bin",
+   "format": "NVFP4",
+   "layout": "blockscale-k16-m128x4-v1",
+   "shape": [
+    128,
+    128
+   ],
+   "bytes": 9220
+  },
+  {
+   "name": "dflash2/layers/0/attention/query_norm",
+   "file": "layers.0.attention.query_norm.bin",
+   "format": "BF16",
+   "layout": "contiguous-le-v1",
+   "shape": [
+    32
+   ],
+   "bytes": 64
+  },
+  {
+   "name": "dflash2/layers/0/attention/key_norm",
+   "file": "layers.0.attention.key_norm.bin",
+   "format": "BF16",
+   "layout": "contiguous-le-v1",
+   "shape": [
+    32
+   ],
+   "bytes": 64
+  },
+  {
+   "name": "dflash2/layers/0/attention/output",
+   "file": "layers.0.attention.output.bin",
+   "format": "NVFP4",
+   "layout": "blockscale-k16-m128x4-v1",
+   "shape": [
+    128,
+    64
+   ],
+   "bytes": 4612
+  },
+  {
+   "name": "dflash2/layers/0/attention/conv_base",
+   "file": "layers.0.attention.conv_base.bin",
+   "format": "BF16",
+   "layout": "contiguous-le-v1",
+   "shape": [
+    2,
+    2,
+    128
+   ],
+   "bytes": 1024
+  },
+  {
+   "name": "dflash2/layers/0/attention/conv_proj",
+   "file": "layers.0.attention.conv_proj.bin",
+   "format": "NVFP4",
+   "layout": "blockscale-k16-m128x4-v1",
+   "shape": [
+    128,
+    128
+   ],
+   "bytes": 9220
+  },
+  {
+   "name": "dflash2/layers/0/post_attention_norm",
+   "file": "layers.0.post_attention_norm.bin",
+   "format": "BF16",
+   "layout": "contiguous-le-v1",
+   "shape": [
+    128
+   ],
+   "bytes": 256
+  },
+  {
+   "name": "dflash2/layers/0/mlp/gate_up",
+   "file": "layers.0.mlp.gate_up.bin",
+   "format": "NVFP4",
+   "layout": "blockscale-k16-m128x4-v1",
+   "shape": [
+    384,
+    128
+   ],
+   "bytes": 27652
+  },
+  {
+   "name": "dflash2/layers/0/mlp/down",
+   "file": "layers.0.mlp.down.bin",
+   "format": "NVFP4",
+   "layout": "blockscale-k16-m128x4-v1",
+   "shape": [
+    128,
+    192
+   ],
+   "bytes": 13828
+  },
+  {
+   "name": "dflash2/layers/0/mlp/conv_base",
+   "file": "layers.0.mlp.conv_base.bin",
+   "format": "BF16",
+   "layout": "contiguous-le-v1",
+   "shape": [
+    2,
+    2,
+    128
+   ],
+   "bytes": 1024
+  },
+  {
+   "name": "dflash2/layers/0/mlp/conv_proj",
+   "file": "layers.0.mlp.conv_proj.bin",
+   "format": "NVFP4",
+   "layout": "blockscale-k16-m128x4-v1",
+   "shape": [
+    128,
+    128
+   ],
+   "bytes": 9220
+  },
+  {
+   "name": "dflash2/layers/1/input_norm",
+   "file": "layers.1.input_norm.bin",
+   "format": "BF16",
+   "layout": "contiguous-le-v1",
+   "shape": [
+    128
+   ],
+   "bytes": 256
+  },
+  {
+   "name": "dflash2/layers/1/attention/query_key_value",
+   "file": "layers.1.attention.query_key_value.bin",
+   "format": "NVFP4",
+   "layout": "blockscale-k16-m128x4-v1",
+   "shape": [
+    128,
+    128
+   ],
+   "bytes": 9220
+  },
+  {
+   "name": "dflash2/layers/1/attention/query_norm",
+   "file": "layers.1.attention.query_norm.bin",
+   "format": "BF16",
+   "layout": "contiguous-le-v1",
+   "shape": [
+    32
+   ],
+   "bytes": 64
+  },
+  {
+   "name": "dflash2/layers/1/attention/key_norm",
+   "file": "layers.1.attention.key_norm.bin",
+   "format": "BF16",
+   "layout": "contiguous-le-v1",
+   "shape": [
+    32
+   ],
+   "bytes": 64
+  },
+  {
+   "name": "dflash2/layers/1/attention/output",
+   "file": "layers.1.attention.output.bin",
+   "format": "NVFP4",
+   "layout": "blockscale-k16-m128x4-v1",
+   "shape": [
+    128,
+    64
+   ],
+   "bytes": 4612
+  },
+  {
+   "name": "dflash2/layers/1/attention/conv_base",
+   "file": "layers.1.attention.conv_base.bin",
+   "format": "BF16",
+   "layout": "contiguous-le-v1",
+   "shape": [
+    2,
+    2,
+    128
+   ],
+   "bytes": 1024
+  },
+  {
+   "name": "dflash2/layers/1/attention/conv_proj",
+   "file": "layers.1.attention.conv_proj.bin",
+   "format": "NVFP4",
+   "layout": "blockscale-k16-m128x4-v1",
+   "shape": [
+    128,
+    128
+   ],
+   "bytes": 9220
+  },
+  {
+   "name": "dflash2/layers/1/post_attention_norm",
+   "file": "layers.1.post_attention_norm.bin",
+   "format": "BF16",
+   "layout": "contiguous-le-v1",
+   "shape": [
+    128
+   ],
+   "bytes": 256
+  },
+  {
+   "name": "dflash2/layers/1/mlp/gate_up",
+   "file": "layers.1.mlp.gate_up.bin",
+   "format": "NVFP4",
+   "layout": "blockscale-k16-m128x4-v1",
+   "shape": [
+    384,
+    128
+   ],
+   "bytes": 27652
+  },
+  {
+   "name": "dflash2/layers/1/mlp/down",
+   "file": "layers.1.mlp.down.bin",
+   "format": "NVFP4",
+   "layout": "blockscale-k16-m128x4-v1",
+   "shape": [
+    128,
+    192
+   ],
+   "bytes": 13828
+  },
+  {
+   "name": "dflash2/layers/1/mlp/conv_base",
+   "file": "layers.1.mlp.conv_base.bin",
+   "format": "BF16",
+   "layout": "contiguous-le-v1",
+   "shape": [
+    2,
+    2,
+    128
+   ],
+   "bytes": 1024
+  },
+  {
+   "name": "dflash2/layers/1/mlp/conv_proj",
+   "file": "layers.1.mlp.conv_proj.bin",
+   "format": "NVFP4",
+   "layout": "blockscale-k16-m128x4-v1",
+   "shape": [
+    128,
+    128
+   ],
+   "bytes": 9220
+  },
+  {
+   "name": "dflash2/final_norm",
+   "file": "final_norm.bin",
+   "format": "BF16",
+   "layout": "contiguous-le-v1",
+   "shape": [
+    128
+   ],
+   "bytes": 256
+  },
+  {
+   "name": "dflash2/selector/hidden",
+   "file": "selector.hidden.bin",
+   "format": "NVFP4",
+   "layout": "blockscale-k16-m128x4-v1",
+   "shape": [
+    128,
+    128
+   ],
+   "bytes": 9220
+  },
+  {
+   "name": "dflash2/selector/predecessor",
+   "file": "selector.predecessor.bin",
+   "format": "NVFP4",
+   "layout": "blockscale-k16-m128x4-v1",
+   "shape": [
+    512,
+    128
+   ],
+   "bytes": 36868
+  },
+  {
+   "name": "dflash2/selector/successor",
+   "file": "selector.successor.bin",
+   "format": "NVFP4",
+   "layout": "blockscale-k16-m128x4-v1",
+   "shape": [
+    512,
+    128
+   ],
+   "bytes": 36868
+  }
+ ]
+}

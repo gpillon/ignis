@@ -388,6 +388,13 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
       return fail_pending(where + " attention mix", fn_last_error());
     }
     pending = PendingInject{};
+    // Test-only attention-input tap (GitHub #813, kernel/include/ignis_fn_residual_tap.h): a prefill
+    // chunk's (one lane, at max_visible - rows) is copied for the armed layers; one flag load when
+    // disarmed, none in a decode or verify round.
+    if (phase == IGNIS_RESIDENCY_PREFILL &&
+        ignis_fn_attention_input_tap_record(l, batch.max_visible - rows, rows, g.hidden, x, stream) != 0) {
+      return fail(where + " attention-input tap", ignis_fn_residual_tap_last_error());
+    }
     if (layer.attention) {
       auto scope = scratch.scope();
       Selection selection;

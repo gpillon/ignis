@@ -134,12 +134,20 @@ def recipes(g):
                      ("fc2_bias", "linear_fc2.bias"), ("norm/weight", "norm.weight"), ("norm/bias", "norm.bias")):
         out[f"vision/merger/{obj}"] = Recipe("official", (_all(v + "merger." + src),))
 
+    out.update(drafter_recipes(inventory.DFLASH2_LAYERS))
+    return out
+
+
+def drafter_recipes(layers):
+    """object name -> Recipe, for every object of a DFlash2 drafter of `layers` layers."""
+    out = {}
+
     def drafter(name, *sources):
         out[name] = Recipe("dflash2", tuple(_all(s) for s in sources))
 
     drafter("dflash2/feature_projection", "fc.weight")
     drafter("dflash2/context_norm", "hidden_norm.weight")
-    for l in range(inventory.DFLASH2_LAYERS):
+    for l in range(layers):
         s, o = f"layers.{l}.", f"dflash2/layers/{l}/"
         drafter(o + "input_norm", s + "input_layernorm.weight")
         drafter(o + "attention/query_key_value", s + "self_attn.q_proj.weight", s + "self_attn.k_proj.weight",

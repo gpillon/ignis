@@ -9,6 +9,7 @@ weights id of its own.
       --calibration CALIBRATION.json --weights-id ID [--device cuda] [--report R.json]
   python convert.py compare --served SERVED.ninfer --artifact A.ninfer --checkpoint DIR --report R.json \\
       [--device cpu]
+  python convert.py drafter --model qwen4-35b-a3b --dflash2 DIR --work DIR [--device cuda]
 
 - `calibrate` measures the 247 activation divisors on the checkpoint (`calibrate.py`, the GPU step).
 - `run` writes the work tree: every object of the inventory from its route (`recipe.py`), every one of the
@@ -20,6 +21,7 @@ weights id of its own.
   byte-equal, each divisor the calibration's word). It prints VERIFY PASS or VERIFY FAILED (exit 3).
 - `compare` (GitHub #469, `compare.py`) sets an artifact built from the base checkpoint beside the served one
   in three tiers, the first binding: TIER 1 PASS or TIER 1 FAILED (exit 3).
+- `drafter` (GitHub #813, `drafter.py`) converts another model's DFlash2 drafter alone.
 
 Every refusal (exit 2) names what failed and comes before anything is written. At most one safetensors
 shard is open at a time (`shards.py`).
@@ -439,14 +441,24 @@ def parser():
     s.add_argument("--report", required=True, help="the JSON report to write; the summary goes beside it as .txt")
     s.add_argument("--device", default="cpu")
     s.add_argument("--geometry", default="qwen3.8-27b", choices=("qwen3.8-27b", "fixture"))
+
+    s = sub.add_parser("drafter", help="#813: a DFlash2 drafter alone, for a container of its own")
+    s.add_argument("--model", required=True, choices=("qwen4-35b-a3b", "fixture"), help="the model it drafts for")
+    s.add_argument("--dflash2", required=True, help="the published drafter, with its download records")
+    s.add_argument("--work", required=True, help="the work tree to write: absent or empty")
+    s.add_argument("--device", default="cuda")
     return p
 
 
 def main(argv=None, disk_free=None):
     args = parser().parse_args(argv)
-    g = inventory.Geometry.named(args.geometry)
     try:
         device = device_of(args.device)
+        if args.command == "drafter":
+            import drafter  # it builds on this module (`write_tree`)
+            drafter.run(args.dflash2, args.model, args.work, device)
+            return 0
+        g = inventory.Geometry.named(args.geometry)
         if args.command == "calibrate":
             run_calibrate(args, g, device)
         elif args.command == "run":

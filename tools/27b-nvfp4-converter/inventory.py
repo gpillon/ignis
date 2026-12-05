@@ -36,6 +36,21 @@ LAYOUT_OF = {BF16: CONTIGUOUS, FP32: CONTIGUOUS, I32: CONTIGUOUS,
 
 
 @dataclass(frozen=True)
+class Drafter:
+    """Every size a DFlash2 drafter's objects are generated from (the Rust `drafter_objects`' argument)."""
+    layers: int
+    hidden: int
+    vocab: int
+    intermediate: int
+    heads: int
+    kv_heads: int
+    head_dim: int
+    taps: int
+    conv_rows: int
+    selector_rank: int
+
+
+@dataclass(frozen=True)
 class Geometry:
     """Every width the inventory is generated from (the Rust `Geometry`'s fields)."""
     name: str
@@ -104,6 +119,12 @@ class Geometry:
     @property
     def qkvz_rows(self):
         return self.gdn_conv_channels + self.gdn_value_width
+
+    @property
+    def drafter(self):
+        return Drafter(DFLASH2_LAYERS, self.hidden, self.vocab, self.intermediate, self.dflash2_heads,
+                       self.dflash2_kv_heads, self.dflash2_head_dim, self.dflash2_taps, self.dflash2_conv_rows,
+                       self.dflash2_selector_rank)
 
 
 def is_gqa(layer):
@@ -205,24 +226,28 @@ def objects(g):
             Obj("vision/merger/fc2", W8, (H, 4 * vH)), Obj("vision/merger/fc2_bias", BF16, (H,)),
             Obj("vision/merger/norm/weight", BF16, (vH,)), Obj("vision/merger/norm/bias", BF16, (vH,))]
 
-    dA, dKv, dD, dC = g.dflash2_heads, g.dflash2_kv_heads, g.dflash2_head_dim, g.dflash2_conv_rows
-    out += [Obj("dflash2/feature_projection", NVFP4, (H, g.dflash2_taps * H)),
-            Obj("dflash2/context_norm", BF16, (H,))]
-    for l in range(DFLASH2_LAYERS):
+    return out + drafter_objects(g.drafter)
+
+
+def drafter_objects(d):
+    """A DFlash2 drafter's objects, in the container's order."""
+    H, I = d.hidden, d.intermediate
+    out = [Obj("dflash2/feature_projection", NVFP4, (H, d.taps * H)),
+           Obj("dflash2/context_norm", BF16, (H,))]
+    for l in range(d.layers):
         p = f"dflash2/layers/{l}/"
         out += [Obj(p + "input_norm", BF16, (H,)),
-                Obj(p + "attention/query_key_value", NVFP4, ((dA + 2 * dKv) * dD, H)),
-                Obj(p + "attention/query_norm", BF16, (dD,)), Obj(p + "attention/key_norm", BF16, (dD,)),
-                Obj(p + "attention/output", NVFP4, (H, dA * dD)),
-                Obj(p + "attention/conv_base", BF16, (2, 2, H)), Obj(p + "attention/conv_proj", NVFP4, (dC, H)),
+                Obj(p + "attention/query_key_value", NVFP4, ((d.heads + 2 * d.kv_heads) * d.head_dim, H)),
+                Obj(p + "attention/query_norm", BF16, (d.head_dim,)), Obj(p + "attention/key_norm", BF16, (d.head_dim,)),
+                Obj(p + "attention/output", NVFP4, (H, d.heads * d.head_dim)),
+                Obj(p + "attention/conv_base", BF16, (2, 2, H)), Obj(p + "attention/conv_proj", NVFP4, (d.conv_rows, H)),
                 Obj(p + "post_attention_norm", BF16, (H,)),
                 Obj(p + "mlp/gate_up", NVFP4, (2 * I, H)), Obj(p + "mlp/down", NVFP4, (H, I)),
-                Obj(p + "mlp/conv_base", BF16, (2, 2, H)), Obj(p + "mlp/conv_proj", NVFP4, (dC, H))]
-    out += [Obj("dflash2/final_norm", BF16, (H,)),
-            Obj("dflash2/selector/hidden", NVFP4, (g.dflash2_selector_rank, H)),
-            Obj("dflash2/selector/predecessor", NVFP4, (g.vocab, g.dflash2_selector_rank)),
-            Obj("dflash2/selector/successor", NVFP4, (g.vocab, g.dflash2_selector_rank))]
-    return out
+                Obj(p + "mlp/conv_base", BF16, (2, 2, H)), Obj(p + "mlp/conv_proj", NVFP4, (d.conv_rows, H))]
+    return out + [Obj("dflash2/final_norm", BF16, (H,)),
+                  Obj("dflash2/selector/hidden", NVFP4, (d.selector_rank, H)),
+                  Obj("dflash2/selector/predecessor", NVFP4, (d.vocab, d.selector_rank)),
+                  Obj("dflash2/selector/successor", NVFP4, (d.vocab, d.selector_rank))]
 
 
 GROUP = {W8: (32, 8), Q4: (64, 4), Q5: (64, 5), Q6: (64, 6)}
