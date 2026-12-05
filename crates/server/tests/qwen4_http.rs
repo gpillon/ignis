@@ -1,9 +1,10 @@
 //! A server over a mock engine reporting Qwen4-35B-A3B's identity (GitHub
 //! #804): with no `--model-id` it is served under its own id and answers
-//! text, and what it does not serve yet -- an image, a video, structured
-//! output, `/v1/decide` and its `locate` question -- is a 400 naming the
-//! model, never a silent degradation. Over the real axum router, CPU-only
-//! (ADR 0006).
+//! text, and what it does not serve yet -- a video, structured output,
+//! `/v1/decide` and its `locate` question -- is a 400 naming the model, never
+//! a silent degradation. An image is the model's to take (GitHub #827): a load
+//! without vision refuses one as the other models do. Over the real axum
+//! router, CPU-only (ADR 0006).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -59,15 +60,6 @@ async fn assert_refused_by_name(path: &str, body: Value, code: &str) {
     assert!(answer["error"]["message"].as_str().is_some_and(|m| m.contains("Qwen4-35B-A3B")), "{path}: {answer}");
 }
 
-/// The same content part to chat completions and to the Responses API.
-async fn assert_part_refused(chat: Value, responses: Value, code: &str) {
-    let text = json!({ "type": "text", "text": "what is this?" });
-    let messages = json!([{ "role": "user", "content": [text, chat] }]);
-    assert_refused_by_name("/v1/chat/completions", json!({ "model": QWEN4, "messages": messages, "max_tokens": 4 }), code).await;
-    let input = json!([{ "role": "user", "content": [{ "type": "input_text", "text": "what is this?" }, responses] }]);
-    assert_refused_by_name("/v1/responses", json!({ "model": QWEN4, "input": input, "max_output_tokens": 4 }), code).await;
-}
-
 #[tokio::test]
 async fn it_is_served_under_its_own_id_and_answers_text() {
     let (status, body) = send("GET", "/v1/models", None).await;
@@ -82,10 +74,18 @@ async fn it_is_served_under_its_own_id_and_answers_text() {
 }
 
 #[tokio::test]
-async fn an_image_is_refused_by_name() {
+async fn an_image_on_a_load_without_vision_is_refused_for_that() {
     const PIXEL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
-    let chat = json!({ "type": "image_url", "image_url": { "url": PIXEL } });
-    assert_part_refused(chat, json!({ "type": "input_image", "image_url": PIXEL }), "vision_disabled").await;
+    let messages = json!([{ "role": "user", "content": [{ "type": "image_url", "image_url": { "url": PIXEL } }] }]);
+    let input = json!([{ "role": "user", "content": [{ "type": "input_image", "image_url": PIXEL }] }]);
+    for (path, body) in [
+        ("/v1/chat/completions", json!({ "model": QWEN4, "messages": messages, "max_tokens": 4 })),
+        ("/v1/responses", json!({ "model": QWEN4, "input": input, "max_output_tokens": 4 })),
+    ] {
+        let (status, answer) = send("POST", path, Some(body)).await;
+        assert_eq!((status, answer["error"]["code"].as_str()), (400, Some("vision_disabled")), "{path}: {answer}");
+        assert_eq!(answer["error"]["message"], "message 0 content part 0: vision is disabled for this server", "{path}");
+    }
 }
 
 #[tokio::test]

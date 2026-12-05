@@ -94,6 +94,7 @@ A profile follows the card's memory, not its generation, and what a card loads f
 | [`spec.draft_tokens`](configuration.md#specdraft_tokens) | Qwen4-35B-A3B | `2` |
 | [`spec.shape_policy`](configuration.md#specshape_policy) | Qwen3.8-27B | `mixed` |
 | [`vision.enabled`](configuration.md#visionenabled) | Qwen3.8-27B | `true` |
+| [`vision.enabled`](configuration.md#visionenabled) | Qwen4-35B-A3B | `true` |
 | [`vision.residency`](configuration.md#visionresidency) | every model | `host` |
 | [`vram.headroom_bytes`](configuration.md#vramheadroom_bytes) | Qwen3.8-27B | `1200M` |
 | [`vram.headroom_bytes`](configuration.md#vramheadroom_bytes) | every model | `1536M` |

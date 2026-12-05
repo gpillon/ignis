@@ -15,6 +15,12 @@
 //!   second. C runs alone, then A and B come back and finish; nothing is
 //!   dropped or re-queued. C's tokens are its lone run's.
 //!
+//! - **Leg 1 with an image** (GitHub #827, Qwen4-35B-A3B). The same leg on a
+//!   load with vision on, A's prompt carrying a 16 x 16 merged image of
+//!   synthetic patches 1,000 tokens in: its state, the image's three-axis
+//!   positions and rope delta among it, goes to the file and back, and its
+//!   greedy tokens are its lone run's.
+//!
 //! Every model cuts its pool to one context with `--vram-kv-pool-bytes`'s token
 //! form (#309 P1). A load whose pool still holds both requests cannot force
 //! the overflow, and the test says so rather than passing.
@@ -55,6 +61,27 @@ enum Family {
     Qwen27b,
     FlashNext,
     Qwen4,
+}
+
+/// [`prompt`] with a 16 x 16 merged image of synthetic patches from token
+/// `at` on, and its multimodal part, laid out by the processor's own rule.
+fn with_image(tokens: Vec<u32>, at: usize) -> (Vec<u32>, std::sync::Arc<ignis_core::vision::Multimodal>) {
+    use ignis_artifact::vision::layout::{assign_positions, token_types};
+    use ignis_artifact::vision::{IMAGE_PAD_ID, PATCH_FEATURES};
+    use ignis_core::vision::{Grid, MediaItem, Multimodal};
+    const SIDE: u32 = 16;
+    let mut tokens = tokens;
+    tokens[at..at + (SIDE * SIDE) as usize].fill(IMAGE_PAD_ID);
+    let grid = Grid { t: 1, h: 2 * SIDE, w: 2 * SIDE };
+    let (positions, spans, rope_delta) = assign_positions(&token_types(&tokens), &[grid]).expect("the layout");
+    let patches = (0..grid.raw_patches() as u32 * PATCH_FEATURES as u32)
+        .map(|i| {
+            let unit = (i.wrapping_mul(2_654_435_761) >> 8) as f32 / (1u32 << 24) as f32;
+            ((unit * 2.0 - 1.0).to_bits() >> 16) as u16
+        })
+        .collect();
+    let media = vec![MediaItem { grid, token_span: spans[0], patches, content_digest: [0x27; 32] }];
+    (tokens, std::sync::Arc::new(Multimodal { positions, rope_delta, media }))
 }
 
 /// A distinct, deterministic prompt of `n` tokens.
@@ -271,13 +298,28 @@ impl Spilled {
 
 /// Leg 1 (AC 23, AC 24): the forced overflow, bit-exact.
 fn forced_overflow_restores_bit_exact(family: Family) -> Option<Spilled> {
+    forced_overflow_of(family, false)
+}
+
+/// Leg 1, A's prompt carrying an image when `image` (GitHub #827), on a load
+/// with vision on.
+fn forced_overflow_of(family: Family, image: bool) -> Option<Spilled> {
     const CONTEXT: u32 = 8192;
     const A_PROMPT: u32 = 4400;
     const A_TOKENS: u32 = 96;
     const B_PROMPT: u32 = 4300;
     const B_TOKENS: u32 = 32;
-    let blobs = BlobDir::new(&format!("leg1-{family:?}"));
-    let (mut sched, reserved, model) = load(family, shape(family, CONTEXT, 0), &blobs)?;
+    let blobs = BlobDir::new(&format!("leg1-{family:?}{}", if image { "-image" } else { "" }));
+    let vision = image.then(|| ignis_core::Vision::new(CONTEXT).expect("an envelope"));
+    let (mut sched, reserved, model) = load(family, EngineShape { vision, ..shape(family, CONTEXT, 0) }, &blobs)?;
+    let a_input = |model: &str| {
+        let mut a = input(model, prompt(1, A_PROMPT), A_TOKENS);
+        if image {
+            let (tokens, multimodal) = with_image(a.tokens, 1000);
+            a = RequestInput { tokens, multimodal: Some(multimodal), ..a };
+        }
+        a
+    };
     assert!(reserved.kv_disk_bytes.is_some(), "the tier is on");
     let both = A_PROMPT + A_TOKENS + B_PROMPT + B_TOKENS;
     if pool_tokens(&reserved) >= both {
@@ -292,7 +334,7 @@ fn forced_overflow_restores_bit_exact(family: Family) -> Option<Spilled> {
 
     // A alone: the reference.
     let mut reference = Run::default();
-    let a0 = sched.submit(input(&model, prompt(1, A_PROMPT), A_TOKENS), RequestClass::Agent).expect("submit A");
+    let a0 = sched.submit(a_input(&model), RequestClass::Agent).expect("submit A");
     reference.to_idle(&mut sched);
     assert!(reference.finished_at_length(a0));
     let want = reference.tokens(a0).to_vec();
@@ -300,7 +342,7 @@ fn forced_overflow_restores_bit_exact(family: Family) -> Option<Spilled> {
 
     // A again, and B when A is mid-decode.
     let mut run = Run::default();
-    let a = sched.submit(input(&model, prompt(1, A_PROMPT), A_TOKENS), RequestClass::Agent).expect("submit A");
+    let a = sched.submit(a_input(&model), RequestClass::Agent).expect("submit A");
     run.until_tokens(&mut sched, a, (A_TOKENS / 3) as usize);
     let b = sched.submit(input(&model, prompt(2, B_PROMPT), B_TOKENS), RequestClass::Interactive).expect("submit B");
     let (mut file_bytes, mut generated_at_spill) = (0, None);
@@ -324,10 +366,10 @@ fn forced_overflow_restores_bit_exact(family: Family) -> Option<Spilled> {
     assert_eq!(
         got,
         want.as_slice(),
-        "{family:?}: A's tokens after the disk differ from its lone run's (first at {first_difference:?})"
+        "{family:?} (image {image}): A's tokens after the disk differ from its lone run's (first at {first_difference:?})"
     );
     println!(
-        "{family:?} leg 1: A's {} greedy tokens equal its lone run's across a device -> disk -> device move \
+        "{family:?} leg 1 (image {image}): A's {} greedy tokens equal its lone run's across a device -> disk -> device move \
          at token {generated_at_spill}; the file held {file_bytes} bytes",
         got.len()
     );
@@ -409,6 +451,14 @@ fn flash_next_a_forced_overflow_moves_through_the_disk_bit_exact_and_kv_ram_demo
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact"]
 fn qwen4_35b_a3b_a_forced_overflow_moves_through_the_disk_bit_exact_and_kv_ram_demotes_to_it() {
     both_legs(Family::Qwen4);
+}
+
+/// GitHub #827: a conversation with an image survives KV-disk on
+/// Qwen4-35B-A3B, its greedy tokens its lone run's.
+#[test]
+#[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its vision companion"]
+fn qwen4_35b_a3b_a_request_with_an_image_moves_through_the_disk_bit_exact() {
+    forced_overflow_of(Family::Qwen4, true);
 }
 
 /// AC 41: the 27B at its defaults has no tier -- no directory, nothing on

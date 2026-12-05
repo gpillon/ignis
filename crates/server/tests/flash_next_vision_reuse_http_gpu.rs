@@ -40,11 +40,9 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use ignis_artifact::packer::ARTIFACT_FILE_NAME;
 use ignis_core::gpu_profile;
 use serde_json::{json, Value};
 
@@ -55,8 +53,6 @@ use support::live_server::SwitchingLiveServer;
 use support::media::data_uri;
 use support::vision_canary::fixture_dir;
 
-const FLASH_NEXT_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
-const MODEL: &str = "qwen3.8-flash-next";
 
 /// The events this binary's load emits, as JSON lines, beside the usual
 /// console output.
@@ -144,7 +140,7 @@ fn picture_then(image: &str, question: &str) -> Value {
 /// tokens and its `cached_tokens`.
 async fn chat(url: &str, messages: Value) -> (String, u64, u64) {
     let body = json!({
-        "model": MODEL,
+        "model": support::flash_next_program_model().2.model_id(),
         "messages": messages,
         "max_tokens": 32,
         "temperature": 0,
@@ -169,9 +165,8 @@ async fn chat(url: &str, messages: Value) -> (String, u64, u64) {
 }
 
 fn artifact() -> Option<String> {
-    let dir = std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(FLASH_NEXT_DIR), PathBuf::from);
-    let artifact = dir.join(ARTIFACT_FILE_NAME);
-    for path in [&artifact, &ignis_core::flash_next_vision::companion_path(&dir)] {
+    let (dir, artifact, _) = support::flash_next_program_model();
+    for path in [&artifact, &ignis_core::flash_next_vision::companion_in(&dir)] {
         if !path.exists() && gpu_profile::skip_or_fail(&format!("absent: {}", path.display())) {
             return None;
         }
@@ -252,7 +247,7 @@ fn a_fan_out_encodes_the_picture_once(live: &SwitchingLiveServer) {
 fn a_follow_up_turn_reuses_the_prompt_and_a_fan_out_encodes_the_picture_once() {
     events();
     let Some(artifact) = artifact() else { return };
-    let Some(live) = SwitchingLiveServer::start(options(), &artifact, MODEL) else { return };
+    let Some(live) = SwitchingLiveServer::start(options(), &artifact, support::flash_next_program_model().2.model_id()) else { return };
     a_follow_up_turn_resumes_past_the_picture(&live);
     a_fan_out_encodes_the_picture_once(&live);
 }

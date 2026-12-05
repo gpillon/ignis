@@ -14,14 +14,15 @@ family's own vision processor and media encode, the way the server does, and wri
 image, grid in patches `[t, h, w]` and merged tokens) and per item `<id>.patches.bf16` (the processor's BF16
 patch rows, `[t*h*w][3*2*16*16]`, the encode's very input) and `<id>.embedding.bf16` (the embedding rows the
 pool holds, `[tokens][hidden]`). Every file is little-endian, BF16 as its bits. The families are
-`qwen3.8-flash-next` (hidden 2,560) and `qwen3.8-27b` (5,120).
+`qwen3.8-flash-next` (hidden 2,560), `qwen4-35b-a3b` (2,048, GitHub #827) and `qwen3.8-27b` (5,120).
 
 `fetch-27b` caches the 27B's BF16 tower, the 333 `model.visual.*` tensors of the first shard of
 `Qwen/Qwen3.8-27B` at the revision its served tower was converted from, by HTTP range (`convert.fetch`; the
 rest of the checkpoint is never read). Flash-Next's is `convert.py fetch`'s cache.
 
 `reference` runs, on the CPU, the checkpoint's own tower as transformers implements it (ADR 0043): the vision
-model of the cached config's model type (`qwen4_exp` for Flash-Next, `qwen3_5` for the 27B), built from the
+model of the cached config's model type (`qwen4_exp` for Flash-Next, `qwen3_5` for the 27B; Qwen4-35B-A3B's
+`qwen4_moe_vision` is `qwen4_exp`'s tower at its own widths, which transformers 5.17 has under that name), built from the
 cached BF16 tensors, computing in float32, on each item's dumped patches; it writes `<id>.reference.f32`
 (`[tokens][hidden]`) and `reference.json` beside the dump. Both sides read the same patches, so what differs is
 the tower: its stored formats and the encode's arithmetic.
@@ -37,6 +38,9 @@ the tower: its stored formats and the encode's arithmetic.
 - the bar: on the images both families encoded, the mean over images of Flash-Next's `rel_l2` less the 27B's,
   with a paired bootstrap interval (images resampled); Flash-Next's tower is "at most the 27B's" when that mean
   is not above zero. An excess is the owner's to weigh, with the interval saying whether it is beyond noise.
+  With `--family` and `--against` it is one family against another, and with `--against-record` the other
+  family's figures are read from an earlier record of the same images (GitHub #827: Qwen4-35B-A3B against
+  Flash-Next's, measured without loading Flash-Next again).
 
 `diagnose` says where an encoded tower's error comes from (GitHub #560: Flash-Next's was above the 27B's). It
 runs the reference tower of `reference` with its matrices taken, kind by kind, from one of three sources: the
@@ -87,8 +91,10 @@ import torch  # noqa: E402
 DUMP_SCHEMA = "ignis-vision-tower-dump/1"
 REFERENCE_SCHEMA = "ignis-vision-tower-reference/1"
 CHECK_SCHEMA = "ignis-vision-tower-check/1"
-FLASH_NEXT, QWEN27B = "qwen3.8-flash-next", "qwen3.8-27b"
-FAMILIES = (FLASH_NEXT, QWEN27B)
+FLASH_NEXT, QWEN27B, QWEN4 = "qwen3.8-flash-next", "qwen3.8-27b", "qwen4-35b-a3b"
+FAMILIES = (FLASH_NEXT, QWEN27B, QWEN4)
+# A family's keys in a bar's record: its prefix, and the short name another family is "at most".
+BAR_NAMES = {FLASH_NEXT: ("flash_next", "flash_next"), QWEN27B: ("qwen27b", "27b"), QWEN4: ("qwen4", "qwen4")}
 # The 27B's served tower is the converter's from this revision, byte for byte (finding 2026-11-03, the NVFP4
 # converter reproduces the served 27B): its BF16 tower is the first shard's visual range, pinned by its bytes.
 REPO_27B = "Qwen/Qwen3.8-27B"
@@ -102,7 +108,8 @@ BOOTSTRAP_SEED = 560
 DIAGNOSIS_SCHEMA = "ignis-vision-tower-diagnosis/1"
 # Each family's tower in its own recipe (GitHub #556: Flash-Next's every matrix W8, the 27B's grouped), and the
 # tests' narrow widths in each.
-TOWERS = {FLASH_NEXT: convert.GEOMETRIES[FLASH_NEXT], QWEN27B: TOWER_27B, "fixture": convert.GEOMETRIES["fixture"],
+TOWERS = {FLASH_NEXT: convert.GEOMETRIES[FLASH_NEXT], QWEN27B: TOWER_27B, QWEN4: convert.GEOMETRIES[QWEN4],
+          "fixture": convert.GEOMETRIES["fixture"],
           "fixture-27b": dataclasses.replace(convert.GEOMETRIES["fixture"], recipe=convert.GROUPED_27B)}
 KINDS = ("patch_embedding", "qkv", "attention_output", "fc1", "fc2", "merger_fc1", "merger_fc2")
 FORMATS = {"Q4": inventory.Q4, "Q5": inventory.Q5, "Q6": inventory.Q6, "W8": inventory.W8, "BF16": inventory.BF16}
@@ -165,7 +172,7 @@ def item_reference(directory, manifest, item):
 # ---------------------------------------------------------------------------------------------- the reference
 def vision_classes(model_type):
     """(config class, model class) of the checkpoint's vision tower, as transformers names its model type."""
-    if model_type == "qwen4_exp":
+    if model_type in ("qwen4_exp", "qwen4_moe_vision"):
         from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpVisionConfig
         from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpVisionModel
         return Qwen4ExpVisionConfig, Qwen4ExpVisionModel
@@ -202,7 +209,8 @@ def reference_model(source):
     tensors = convert.source_tensors(open(data_path, "rb").read(), record)
     load_state(model, tensors)
     model.float().eval()
-    model.source = {k: record[k] for k in ("repo", "revision", "file", "offset", "bytes", "sha256")}
+    # One range (`file`, `offset`) or one per file (`files`, GitHub #827).
+    model.source = {k: record[k] for k in ("repo", "revision", "file", "offset", "files", "bytes", "sha256") if k in record}
     return model
 
 
@@ -257,9 +265,11 @@ def measures(served, reference, centre, other=None):
     return out
 
 
-def bar(flash_next, qwen27b, seed=BOOTSTRAP_SEED, resamples=BOOTSTRAP_RESAMPLES):
-    """Flash-Next's per-image errors against the 27B's on the images both have (`{id: measures}` each): the mean
-    paired difference of `rel_l2`, its bootstrap interval, and the pooled errors and their ratio."""
+def bar(flash_next, qwen27b, seed=BOOTSTRAP_SEED, resamples=BOOTSTRAP_RESAMPLES, families=(FLASH_NEXT, QWEN27B)):
+    """Flash-Next's per-image errors against the 27B's on the images both have (`{id: measures}` each), or those
+    of `families`' first against its second: the mean paired difference of `rel_l2`, its bootstrap interval, and
+    the pooled errors and their ratio."""
+    (first, _), (second, short) = BAR_NAMES[families[0]], BAR_NAMES[families[1]]
     ids = sorted(set(flash_next) & set(qwen27b))
     if not ids:
         raise Refused("no image both families encoded")
@@ -273,12 +283,12 @@ def bar(flash_next, qwen27b, seed=BOOTSTRAP_SEED, resamples=BOOTSTRAP_RESAMPLES)
     def pooled(m):
         return float(np.sqrt(sum(m[i]["sq_err"] for i in ids) / sum(m[i]["sq_ref"] for i in ids)))
     return {"images": len(ids), "mean_difference": float(d.mean()), "median_difference": float(np.median(d)),
-            "flash_next_lower_on": int(np.sum(d <= 0)),
+            f"{first}_lower_on": int(np.sum(d <= 0)),
             "bootstrap": {"low": float(np.percentile(means, 2.5)), "high": float(np.percentile(means, 97.5)),
                           "resamples": resamples, "seed": seed},
-            "flash_next_pooled_rel_l2": pooled(flash_next), "qwen27b_pooled_rel_l2": pooled(qwen27b),
+            f"{first}_pooled_rel_l2": pooled(flash_next), f"{second}_pooled_rel_l2": pooled(qwen27b),
             "pooled_ratio": pooled(flash_next) / pooled(qwen27b),
-            "flash_next_at_most_27b": bool(d.mean() <= 0)}
+            f"{first}_at_most_{short}": bool(d.mean() <= 0)}
 
 
 # ---------------------------------------------------------------------------------------------- commands
@@ -354,12 +364,20 @@ def run_compare(args):
         by_family[family] = {i["id"]: i for i in items}
         log(f"{family}: {len(items)} images, pooled rel L2 {record['families'][family]['pooled_rel_l2']:.4g}, "
             f"median {record['families'][family]['median_rel_l2']:.4g}")
-    if len(by_family) == 2:
-        record["bar"] = bar(by_family[FLASH_NEXT], by_family[QWEN27B])
+    if args.against_record:
+        earlier = json.load(open(args.against_record, encoding="utf-8"))["families"].get(args.against)
+        if earlier is None:
+            raise Refused(f"{args.against_record} records no {args.against}")
+        record["against_record"] = {"file": os.path.basename(args.against_record), "family": args.against,
+                                    **{k: earlier[k] for k in ("artifact", "pooled_rel_l2", "median_rel_l2")}}
+        by_family.setdefault(args.against, {i["id"]: i for i in earlier["items"]})
+    if args.family in by_family and args.against in by_family:
+        record["bar"] = bar(by_family[args.family], by_family[args.against], families=(args.family, args.against))
         b = record["bar"]
-        log(f"bar: Flash-Next - 27B rel L2 mean {b['mean_difference']:+.4g} "
+        (first, _), (_, short) = BAR_NAMES[args.family], BAR_NAMES[args.against]
+        log(f"bar: {args.family} - {args.against} rel L2 mean {b['mean_difference']:+.4g} "
             f"[{b['bootstrap']['low']:+.4g}, {b['bootstrap']['high']:+.4g}] over {b['images']} images: "
-            f"{'at most the 27B' if b['flash_next_at_most_27b'] else 'ABOVE the 27B: to the owner'}")
+            f"{'at most ' + args.against if b[f'{first}_at_most_{short}'] else 'ABOVE ' + args.against + ': to the owner'}")
     if args.out:
         with open(args.out, "w", encoding="utf-8") as f:
             json.dump(record, f, indent=1)
@@ -775,6 +793,9 @@ def parser():
     r.set_defaults(fn=run_reference)
     c = sub.add_parser("compare", help="the record: per image, per family, and the bar")
     c.add_argument("--dump", required=True)
+    c.add_argument("--family", choices=FAMILIES, default=FLASH_NEXT, help="the family the bar is of")
+    c.add_argument("--against", choices=FAMILIES, default=QWEN27B, help="the family whose error is the bar")
+    c.add_argument("--against-record", help="an earlier record holding --against's figures on the same images")
     c.add_argument("--out")
     c.add_argument("--csv")
     c.set_defaults(fn=run_compare)

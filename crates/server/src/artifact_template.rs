@@ -309,7 +309,8 @@ impl ArtifactTemplateProvider {
             .map(|tool| tool.as_str().ok_or_else(|| refused("Qwen4-35B-A3B's prompt takes a tool as its client wrote it".to_owned())))
             .collect::<Result<Vec<_>, _>>()?;
         let described = description.map(|description| crate::template::described(messages, description));
-        let messages = results_in_call_order(described.as_deref().unwrap_or(messages));
+        let sent = described.as_deref().unwrap_or(messages);
+        let messages: Vec<&ChatMessage> = results_in_call_order(sent).into_iter().map(|at| &sent[at]).collect();
         let blocks = messages
             .iter()
             .map(|message| {
@@ -340,6 +341,35 @@ impl ArtifactTemplateProvider {
         })
     }
 
+    /// [`Self::prepare_prompt`] on Qwen4-35B-A3B (GitHub #827): its encoder
+    /// gives token ids, so each image's placeholder is expanded among them.
+    fn place_qwen4_media(
+        &self,
+        processor: &VisionProcessor,
+        (messages, options, tools): (&[ChatMessage], &ThinkingOptions, &[JsonValue]),
+        media: Vec<PreparedMedia>,
+        part_ends: bool,
+        description: Option<&str>,
+    ) -> Result<(RenderedPrompt, Multimodal), ContentRejection> {
+        let rendered = self
+            .encode_qwen4(messages, options, tools, part_ends, false, description)
+            .map_err(|rejection| ContentRejection { code: rejection.code, message: rejection.message })?;
+        // The encoder writes tool results in their calls' order, their images with them.
+        let mut media = media.into_iter();
+        let mut of_message: Vec<Vec<PreparedMedia>> =
+            messages.iter().map(|message| media.by_ref().take(images_in(&message.content)).collect()).collect();
+        let media = results_in_call_order(messages).into_iter().flat_map(|at| std::mem::take(&mut of_message[at])).collect();
+        let mut frontiers = vec![rendered.opener_tokens, rendered.system_block_tokens, rendered.user_turn_tokens];
+        frontiers.extend(rendered.part_ends);
+        let mut prompt = processor.place_media(&rendered.tokens, media, &frontiers).map_err(processor_rejection)?;
+        let part_ends = prompt.frontiers.split_off(3);
+        let [opener_tokens, system_block_tokens, user_turn_tokens] = prompt.frontiers[..] else {
+            unreachable!("a frontier for each one given")
+        };
+        let (tokens, multimodal) = Multimodal::from_prepared(prompt);
+        Ok((RenderedPrompt { tokens, opener_tokens, user_turn_tokens, system_block_tokens, part_ends, text: None }, multimodal))
+    }
+
     /// [`TemplateProvider::prepare_multimodal`], and the last message's part
     /// ends when `part_ends` asks for them, carried across the placeholder
     /// expansion with the other boundaries; with a schema `description` as
@@ -363,6 +393,9 @@ impl ArtifactTemplateProvider {
             code: rejection.code,
             message: rejection.message,
         })?;
+        if let ChatFormat::Qwen4 { .. } = self.set.chat_format() {
+            return self.place_qwen4_media(processor, (messages, options, tools), media, part_ends, description);
+        }
         let rendered = match description {
             Some(description) => self.render(&crate::template::described(messages, description), options, tools),
             None => self.render(messages, options, tools),
@@ -531,18 +564,18 @@ fn definition(tool: &Json) -> Json {
     }
 }
 
-/// `messages` with each run of tool results in the order of the calls it answers, by id. A run with
-/// a result that answers no call of the last assistant message keeps its order.
-fn results_in_call_order(messages: &[ChatMessage]) -> Vec<&ChatMessage> {
-    let mut ordered: Vec<&ChatMessage> = Vec::with_capacity(messages.len());
+/// The positions of `messages` with each run of tool results in the order of the calls it answers, by
+/// id. A run with a result that answers no call of the last assistant message keeps its order.
+fn results_in_call_order(messages: &[ChatMessage]) -> Vec<usize> {
+    let mut ordered: Vec<usize> = Vec::with_capacity(messages.len());
     let mut calls: &[crate::template::ToolCallIn] = &[];
     for run in messages.chunk_by(|a, b| a.role == "tool" && b.role == "tool") {
         let call = |result: &ChatMessage| result.tool_call_id.as_ref().and_then(|id| calls.iter().position(|call| call.id.as_ref() == Some(id)));
         let start = ordered.len();
-        ordered.extend(run);
+        ordered.extend(start..start + run.len());
         match run[0].role.as_str() {
             "assistant" => calls = run[0].tool_calls.as_deref().unwrap_or_default(),
-            "tool" if run.iter().all(|result| call(result).is_some()) => ordered[start..].sort_by_key(|result| call(result)),
+            "tool" if run.iter().all(|result| call(result).is_some()) => ordered[start..].sort_by_key(|&at| call(&messages[at])),
             _ => {}
         }
     }
@@ -916,6 +949,14 @@ fn artifact_content(content: &MessageContent) -> ignis_artifact::MessageContent 
             }
             ignis_artifact::MessageContent::Parts(out)
         }
+    }
+}
+
+/// How many images `content` carries.
+fn images_in(content: &MessageContent) -> usize {
+    match content {
+        MessageContent::Parts(parts) => parts.iter().filter(|part| part.kind.as_deref() == Some("image_url")).count(),
+        _ => 0,
     }
 }
 

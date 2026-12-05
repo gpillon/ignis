@@ -100,7 +100,9 @@ The default: a 32 GB RTX 5090.
 
 Qwen4-35B-A3B (from 0.11.3) runs here at a context of 1,048,576 tokens, with 8
 lanes, 2,048 tokens a prefill chunk and MTP at 2 draft tokens, as measured on the
-card ([speculative decoding](speculative-decoding.md#mtp-for-qwen4-35b-a3b)). Every
+card ([speculative decoding](speculative-decoding.md#mtp-for-qwen4-35b-a3b)), and
+its vision on, which costs it no VRAM
+([Qwen4-35B-A3B's vision](../configuration/vision.md#qwen4-35b-a3b)). Every
 built-in profile keeps its whole n-gram table in RAM when the host has the room
 ([n-gram cache](../configuration/ngram-cache.md)).
 

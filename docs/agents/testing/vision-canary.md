@@ -168,3 +168,52 @@ stored-weight rows:
 ```bash
 $PY tools/flash-next-vision/tower_check.py $FN --out $D/flash-next-w8-stored.json --variant stored
 ```
+
+## Qwen4-35B-A3B's image checks (GitHub #827)
+
+Qwen4-35B-A3B's tower is checked as Flash-Next's was, by the same tools, with
+Flash-Next's figures of #560 as the bar: its GPU tests are Flash-Next's, which
+take the model `IGNIS_FLASH_NEXT_DIR` names, and its tower is compared on the
+same 32 images against Flash-Next's record, so Flash-Next is not loaded again.
+
+```bash
+PY=F:/ai/ngram-venv/Scripts/python.exe; W=H:/qwen4-vision-827; M=F:/ai/models/Qwen4-35B-A3B-ignis
+
+# The companion, beside the main container (CPU and network, ~5 minutes; a whole file of the checkpoint in
+# --weights-dir is read instead of fetched).
+$PY tools/flash-next-vision/convert.py build --main $M/qwen4_35b_a3b_trellis_3p0-v2.ninfer --work $W/work \
+  --source $W/source --weights-dir F:/ai/models/qwen4-src
+
+# The GPU tests, under the profile (the model's loads hold every expert on the card, ~30 s each).
+IGNIS_FLASH_NEXT_DIR=$M IGNIS_TOWER_IMAGES=H:/fn-vision-560/tower-images IGNIS_TOWER_OUT=$W/tower-dump \
+  make gpu-profile GPU_PROFILE_ARGS='-SkipKernelBuild -Test flash_next_answers_the_four_canary_images_on_both_apis,flash_nexts_companion_encodes_the_set_as_served'
+
+# The BF16 tower on the same patches, and the bar against Flash-Next's record.
+$PY tools/flash-next-vision/tower_check.py reference --family qwen4-35b-a3b --source $W/source --dump $W/tower-dump
+$PY tools/flash-next-vision/tower_check.py compare --dump $W/tower-dump --family qwen4-35b-a3b \
+  --against qwen3.8-flash-next --against-record H:/fn-vision-560/tower-check.json --out $W/tower-check.json
+
+# Known answers, beside Flash-Next's and the 27B's runs of #560.
+make start MODEL=qwen4-35b-a3b ARTIFACT=$M/qwen4_35b_a3b_trellis_3p0-v2.ninfer IDLE_UNLOAD=0 LOOP_GUARD=off
+$PY -I tools/vision-known-answers/score.py run --url http://127.0.0.1:8000 --images H:/fn-vision-560/known \
+  --label qwen4 --out $W/known-runs
+make stop
+$PY -I tools/vision-known-answers/score.py compare --flash-next $W/known-runs/qwen4.jsonl \
+  --qwen27b H:/fn-vision-560/known-runs/flash-next.jsonl --names qwen4,flash_next --out $W/known-runs/vs-flash-next.json
+
+# The decode gate: four starts, off on on off, its own vision flag the one difference, the VRAM budget pinned.
+# A pinned budget is refused beside a headroom of the config file, any model's: --config names a file of the
+# settings that apply to this model alone (here the file of the user's that carried other models' headrooms,
+# less them). Check each leg's host plan: `vision_tower_bytes` 480194560 on, 0 off.
+printf 'server:\n  request_timeout: 2402\nmodel:\n  host_margin_bytes: 1G\n' > $W/gate-config.yaml
+for leg in off-1:false on-1:true on-2:true off-2:false; do
+  make start MODEL=qwen4-35b-a3b ARTIFACT=$M/qwen4_35b_a3b_trellis_3p0-v2.ninfer IDLE_UNLOAD=0 LOOP_GUARD=off \
+    VRAM_BUDGET=27G ARGS="--config $W/gate-config.yaml --qwen435ba3b-vision-enabled ${leg#*:}"
+  $PY -I tools/flash-next-vision/decode_gate.py run --url http://127.0.0.1:8000 --label ${leg%:*} \
+    --vision $([ ${leg#*:} = true ] && echo on || echo off) --out $W/gate --server-log .scratch/serve/ignis-server.log
+  make stop
+done
+$PY -I tools/flash-next-vision/decode_gate.py verdict --legs $W/gate/off-1.json $W/gate/on-1.json \
+  $W/gate/on-2.json $W/gate/off-2.json --out $W/gate/verdict.json
+```
+

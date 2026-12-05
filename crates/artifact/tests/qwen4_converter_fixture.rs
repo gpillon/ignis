@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use ignis_artifact::flash_next::{self, fixture, mtp, FlashNextGeometry, QWEN4_35B_A3B_MODEL_ID};
+use ignis_artifact::flash_next::{self, fixture, mtp, vision, FlashNextGeometry, QWEN4_35B_A3B_MODEL_ID};
 use ignis_artifact::frontend::Tokenizer;
 use ignis_artifact::packer::{pack, sidecar_path, PackOptions, PackOutcome};
 use ignis_artifact::Reader;
@@ -175,4 +175,37 @@ fn another_models_head_beside_the_model_is_refused_by_name() {
     std::fs::write(sidecar_path(&path), sidecar.to_string()).unwrap();
     let named = open();
     assert!(named.contains("qwen3.8-flash-next-mtp") && named.contains("qwen4-35b-a3b-mtp"), "{named}");
+}
+
+/// GitHub #827: the vision tower the converter writes packs beside its model
+/// through the packer's own command, named by the main container it is paired
+/// with; its merger writes the model's 2,048, and neither model's tower is
+/// taken for the other's.
+#[test]
+fn the_reduced_models_vision_tower_packs_beside_it_and_is_its_own() {
+    let (scratch, main) = packed("vision");
+    let main_path = scratch.0.join("reduced-v2.ninfer");
+    let tree = fixture::WorkTree::new("qwen4-vision").unwrap();
+    tree.write_vision(&main_path).unwrap();
+    let own = vision::Companion::of(&main.identity().model_id).unwrap();
+    let done = std::process::Command::new(env!("CARGO_BIN_EXE_ignis-artifact-pack"))
+        .arg("--work")
+        .arg(tree.vision_work_dir())
+        .args(["--family", "flash-next-vision", "--geometry", "fixture", "--pair-main"])
+        .arg(&main_path)
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
+
+    assert_eq!((own.identity.model_id.as_str(), own.identity.weights_id.as_str()), ("qwen4-35b-a3b-vision", "vision-w8-bf16-849378c"));
+    assert_eq!(own.file_name, "qwen4_35b_a3b_vision-v2.ninfer");
+    let flash_next = vision::Companion::of("qwen3.8-flash-next").unwrap();
+    assert_eq!((own.tower().out_hidden, flash_next.tower().out_hidden), (2048, 2560));
+    let packed = tree.vision_work_dir().with_file_name(own.file_name);
+    let tower = Reader::open(&packed).expect("the tower, under its own name");
+    vision::check_identity(&tower, &own).expect("its own tower");
+    let err = vision::check_identity(&tower, &flash_next).unwrap_err().to_string();
+    assert!(err.contains("qwen4-35b-a3b-vision") && err.contains("qwen3.8-flash-next-vision"), "{err}");
+    let err = vision::Companion::of("qwen3.8-27b").err().unwrap().to_string();
+    assert!(err.contains("qwen3.8-27b"), "{err}");
 }

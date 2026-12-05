@@ -9,6 +9,7 @@ use axum::body::{to_bytes, Body};
 use axum::http::Request;
 use serde_json::value::RawValue;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
 use ignis_artifact::fixture::{write_fixture_as, FixtureObject};
@@ -19,9 +20,13 @@ use ignis_server::api::ToolArguments;
 use ignis_server::artifact_template::ArtifactTemplateProvider;
 use ignis_server::decoder::{Channel, OutputDecoder};
 use ignis_server::engine::Engine;
+use ignis_server::media::{MediaAcquirer, MediaPolicy};
 use ignis_server::template::{ChatMessage, TemplateProvider};
 use ignis_server::thinking::{thinking_close, ThinkingOptions};
 use ignis_server::Server;
+
+#[path = "support/media.rs"]
+mod media;
 
 fn recorded() -> Value {
     serde_json::from_str(include_str!("fixtures/qwen4_chat/cases.json")).expect("the recorded cases")
@@ -62,13 +67,25 @@ fn server() -> Server {
 
 /// A server of Qwen4-35B-A3B whose first answer is `ids`.
 fn server_writing(ids: &[u32]) -> (Server, Arc<MockCompute>) {
+    server_over(ArtifactTemplateProvider::new(frontend()), ids)
+}
+
+/// [`server_writing`] of a load with vision on (GitHub #827).
+fn server_with_vision(ids: &[u32]) -> (Server, Arc<MockCompute>) {
+    let frontend = frontend();
+    let processor = frontend.vision_processor().expect("the model's image processor");
+    let acquirer = MediaAcquirer::new(Arc::new(processor.clone()), processor.options().clone(), MediaPolicy::new(false, 0));
+    let (server, model) = server_over(ArtifactTemplateProvider::new(frontend).with_vision(processor), ids);
+    (server.with_media(Arc::new(acquirer)), model)
+}
+
+fn server_over(template: ArtifactTemplateProvider, ids: &[u32]) -> (Server, Arc<MockCompute>) {
     let model = Arc::new(MockCompute::new());
     model.script(0, ids);
     // What a load of the model reuses by: whole KV pages, the opener's with its checkpoint.
     let config = SchedulerConfig { kv_page_tokens: 64, opener_page_rides_capture: true, ..SchedulerConfig::default() };
     let scheduler = ConcreteScheduler::with_config(config, model.clone());
-    let template = Box::new(ArtifactTemplateProvider::new(frontend()));
-    (Server::new(Engine::new(Box::new(scheduler)), template).with_family(ModelFamily::Qwen4_35bA3b), model)
+    (Server::new(Engine::new(Box::new(scheduler)), Box::new(template)).with_family(ModelFamily::Qwen4_35bA3b), model)
 }
 
 /// The reasoning and the answer a client gets for `ids`, generated one at a time.
@@ -284,6 +301,72 @@ fn arguments_as_text(messages: &str) -> String {
     out + rest
 }
 
+/// A recorded conversation with pictures (GitHub #827), as written.
+#[derive(serde::Deserialize)]
+struct ImageCase<'a> {
+    name: String,
+    #[serde(borrow)]
+    messages: &'a RawValue,
+    #[serde(borrow, default)]
+    tools: Option<&'a RawValue>,
+    options: Value,
+}
+
+/// A picture of `fixtures/vision_canary`, the ones the reference read.
+fn picture(name: &str) -> Vec<u8> {
+    std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/vision_canary").join(name)).expect(name)
+}
+
+/// The prompt of a conversation with pictures is the reference's: the token ids, each picture's
+/// placeholders among them, the three-axis positions and the rope delta, and the patches of the
+/// pictures in the order the reference reads them -- which, for tool results sent out of order, is
+/// the calls'.
+#[tokio::test]
+async fn a_conversation_with_images_is_sent_as_the_reference_encodes_it() {
+    #[derive(serde::Deserialize)]
+    struct Recorded<'a> {
+        #[serde(borrow)]
+        images: Vec<ImageCase<'a>>,
+    }
+    let cases = serde_json::from_str::<Recorded>(include_str!("fixtures/qwen4_chat/cases.json")).expect("the recorded cases").images;
+    let read: Value = serde_json::from_str(include_str!("fixtures/qwen4_chat/images.json")).expect("the recorded pictures");
+    assert_eq!((cases.len(), read["cases"].as_array().unwrap().len()), (9, 9));
+    for (case, expected) in cases.iter().zip(read["cases"].as_array().unwrap()) {
+        assert_eq!(expected["name"], case.name, "the two files record the same cases");
+        let mut messages = arguments_as_text(case.messages.get());
+        for name in ["number.png", "colour.png", "circles.png", "text.png"] {
+            messages = messages.replace(&format!("\"{name}\""), &format!("\"{}\"", media::data_uri(&picture(name))));
+        }
+        let mut body = format!(r#"{{"messages":{messages},"max_tokens":1"#);
+        if let Some(tools) = case.tools {
+            body += &format!(r#","tools":{tools}"#);
+        }
+        if let Some(effort) = case.options.get("reasoning_effort") {
+            body += &format!(r#","reasoning_effort":{effort}"#);
+        }
+        let (server, model) = server_with_vision(&[]);
+        let (status, answer) = post(&server, "/v1/chat/completions", body + "}").await;
+        assert_eq!(status, 200, "{}: {answer}", case.name);
+        let jobs: Vec<_> = model.prefill_calls().into_iter().flatten().collect();
+        let sent: Vec<u32> = jobs.iter().flat_map(|job| job.tokens.clone()).collect();
+        assert_eq!(json!(sent), expected["ids"], "{}: the token ids", case.name);
+        let prompt = jobs[0].multimodal.as_ref().expect("a multimodal prompt");
+        let axes: Vec<&[i32]> = prompt.positions.chunks(sent.len()).collect();
+        assert_eq!(json!(axes), expected["positions"], "{}: the positions", case.name);
+        assert_eq!(json!(prompt.rope_delta), expected["rope_delta"], "{}: the rope delta", case.name);
+        let pictures: Vec<_> = expected["images"].as_array().unwrap().iter().map(|name| name.as_str().unwrap()).collect();
+        assert_eq!(prompt.media.len(), pictures.len(), "{}", case.name);
+        for (item, name) in prompt.media.iter().zip(pictures) {
+            let digest: [u8; 32] = Sha256::digest(picture(name)).into();
+            assert_eq!(item.content_digest, digest, "{}: {name} stands where the reference has it", case.name);
+            assert_eq!(json!([item.grid.t, item.grid.h, item.grid.w]), read["images"][name]["grid"], "{name}");
+            let patches: Vec<u8> = item.patches.iter().flat_map(|word| word.to_le_bytes()).collect();
+            let digest: String = Sha256::digest(&patches).iter().map(|byte| format!("{byte:02x}")).collect();
+            assert_eq!(digest, read["images"][name]["patches_sha256"], "{name}: the patches");
+        }
+    }
+}
+
 /// What a container cannot back is refused by name.
 #[test]
 fn a_tokenizer_without_the_control_tokens_is_refused() {
@@ -361,6 +444,52 @@ async fn a_second_turn_reads_only_what_follows_the_first_turns_prompt() {
     assert!(new[1..].starts_with(&written), "the answer as the model wrote it");
     let usage = &serde_json::from_str::<Value>(&text).unwrap()["usage"];
     assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], from, "{usage}");
+}
+
+/// The Responses API sends a picture as chat completions does: the same prompt, the same picture
+/// where the reference puts it (GitHub #827).
+#[tokio::test]
+async fn the_responses_api_sends_an_image_as_chat_completions_does() {
+    let image = media::data_uri(&picture("circles.png"));
+    let chat = json!({ "messages": [{ "role": "user", "content": [
+        { "type": "text", "text": "How many?" }, { "type": "image_url", "image_url": { "url": image } }] }] });
+    let responses = json!({ "input": [{ "role": "user", "content": [
+        { "type": "input_text", "text": "How many?" }, { "type": "input_image", "image_url": image }] }] });
+    let mut sent = Vec::new();
+    for (path, body) in [("/v1/chat/completions", chat), ("/v1/responses", responses)] {
+        let (server, model) = server_with_vision(&[]);
+        let (status, answer) = post(&server, path, &body).await;
+        assert_eq!(status, 200, "{path}: {answer}");
+        let jobs: Vec<_> = model.prefill_calls().into_iter().flatten().collect();
+        let tokens: Vec<u32> = jobs.iter().flat_map(|job| job.tokens.clone()).collect();
+        sent.push((tokens, jobs[0].multimodal.clone().expect("a multimodal prompt")));
+    }
+    assert_eq!(sent[0], sent[1]);
+    assert_eq!(sent[0].1.media.len(), 1);
+}
+
+/// A question about a picture of an earlier turn reads neither the picture nor what came before it
+/// again, and the rest of the prompt is the one a server that has seen nothing reads (GitHub #827).
+#[tokio::test]
+async fn a_question_about_an_earlier_image_reads_only_what_follows_the_first_turns_prompt() {
+    let image = json!({ "type": "image_url", "image_url": { "url": media::data_uri(&picture("number.png")) } });
+    let question = json!({ "role": "user", "content": [image, { "type": "text", "text": "What number is this?" }] });
+    let (written, _) = generated("reasoning_then_answer");
+    let (server, model) = server_with_vision(&written);
+    let (status, text) = post(&server, "/v1/chat/completions", json!({ "messages": [question] })).await;
+    assert_eq!(status, 200, "{text}");
+    let said = serde_json::from_str::<Value>(&text).unwrap()["choices"][0]["message"].clone();
+    let (_, first) = read_by(&model, 0);
+
+    let second = json!({ "messages": [question, said, { "role": "user", "content": "go" }] });
+    let (status, text) = post(&server, "/v1/chat/completions", &second).await;
+    assert_eq!(status, 200, "{text}");
+    let (from, new) = read_by(&model, 1);
+    assert_eq!((from as usize, first.last()), (first.len() - 1, Some(&OPENER[3])));
+    let (fresh, whole) = server_with_vision(&[]);
+    let (status, text) = post(&fresh, "/v1/chat/completions", &second).await;
+    assert_eq!(status, 200, "{text}");
+    assert_eq!([&first[..first.len() - 1], &new].concat(), read_by(&whole, 0).1);
 }
 
 /// Another conversation with the same tools and the same system message reads neither again.

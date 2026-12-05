@@ -3536,7 +3536,7 @@ fn the_vision_and_media_fields_apply_to_the_models_that_take_images() {
             assert_eq!(meta.applies.to(family), family.takes_images(), "{}.{} on {family:?}", meta.group, meta.name);
         }
     }
-    assert_eq!(ModelFamily::WITH_VISION, [ModelFamily::Qwen38_27b, ModelFamily::FlashNext]);
+    assert_eq!(ModelFamily::WITH_VISION, [ModelFamily::Qwen38_27b, ModelFamily::FlashNext, ModelFamily::Qwen4_35bA3b]);
 }
 
 #[test]
@@ -3874,11 +3874,11 @@ fn the_start_says_which_models_a_vision_knob_named_for_every_model_applies_to() 
     let event = &lines[0];
     assert_eq!(event["event_name"], "ignis.config.vision_options", "{event}");
     assert_eq!(field(event, "options"), Some("--vision-max-tokens,--media-cache-mib".into()), "{event}");
-    assert_eq!(field(event, "applies_to"), Some("qwen3.8-27b".into()), "{event}");
+    assert_eq!(field(event, "applies_to"), Some("qwen3.8-27b,qwen4-35b-a3b".into()), "{event}");
     assert_eq!(field(event, "vision_off"), Some("qwen3.8-flash-next".into()), "{event}");
     let both = logged(&config(&["--profile", "rtx5090", "--vision-enabled", "--vision-residency", "device"]));
     assert_eq!(field(&both[0], "options"), Some("--vision-residency".into()), "{both:?}");
-    assert_eq!(field(&both[0], "applies_to"), Some("qwen3.8-27b,qwen3.8-flash-next".into()), "{both:?}");
+    assert_eq!(field(&both[0], "applies_to"), Some("qwen3.8-27b,qwen3.8-flash-next,qwen4-35b-a3b".into()), "{both:?}");
     assert_eq!(field(&both[0], "vision_off"), Some("none".into()), "{both:?}");
     assert!(logged(&config(&["--profile", "rtx5090"])).is_empty());
     assert!(logged(&config(&["--profile", "rtx5090", "--qwen38-vision-max-tokens", "8192"])).is_empty(), "the 27B's own");
@@ -5703,12 +5703,50 @@ vram:
     }
 }
 
-/// Vision settings named for every model are the models' that take images: a
-/// start of Qwen4-35B-A3B ignores them, and takes none of its own.
+/// GitHub #827: the rtx5090 profile turns Qwen4-35B-A3B's vision on, and the
+/// remedy its refusals and `make start VISION=0` name, `--vision-enabled
+/// false`, turns it off as its own flag does: an operator's flag beats the
+/// profile's scoped field.
 #[test]
-fn qwen4_35b_a3b_ignores_the_vision_settings_of_the_other_models() {
-    let started = config(&["--profile", "none", "--vision-enabled", "--vision-max-tokens", "8192", "--media-cache-mib", "64"]);
-    assert_eq!(started.for_family(ModelFamily::Qwen4_35bA3b).unwrap().vision, None);
-    assert!(started.for_family(ModelFamily::Qwen38_27b).unwrap().vision.is_some());
-    assert!(refused(&["--qwen435ba3b-vision-enabled"]).contains("unrecognized"), "no setting of its own");
+fn the_rtx5090_profile_turns_qwen4_35b_a3bs_vision_on_and_vision_off_turns_it_off() {
+    let qwen4 = |config: &Config| config.for_family(ModelFamily::Qwen4_35bA3b).unwrap().vision;
+    let profile = config(&["--profile", "rtx5090"]);
+    assert_eq!(qwen4(&profile).map(|v| v.residency()), Some(ignis_core::VisionResidency::Host), "on, its tower in host memory");
+    assert_eq!(qwen4(&config(&["--profile", "rtx5090", "--vision-enabled", "false"])), None, "vision off is off for it");
+    let own = config(&["--profile", "rtx5090", "--qwen435ba3b-vision-enabled", "false"]);
+    assert_eq!(qwen4(&own), None, "its own flag turns it off");
+    assert!(own.for_family(ModelFamily::Qwen38_27b).unwrap().vision.is_some(), "and leaves the 27B's on");
+}
+
+/// GitHub #827: Qwen4-35B-A3B takes images, so the vision settings named for
+/// every model are its too, and each has a flag, an environment variable and a
+/// config field for it alone.
+#[test]
+fn qwen4_35b_a3b_has_vision_settings_of_its_own() {
+    let qwen4 = |config: &Config| config.for_family(ModelFamily::Qwen4_35bA3b).unwrap().vision;
+    let shared = config(&["--profile", "none", "--vision-enabled", "--vision-max-tokens", "8192"]);
+    assert_eq!(qwen4(&shared).map(|v| v.max_tokens()), Some(8192));
+    assert_eq!(qwen4(&config(&["--profile", "none"])), None, "off unless something turns it on");
+    let files = MemFiles::with(&[("c.yaml", "profile: none
+vision:
+  qwen435ba3b:
+    enabled: true
+    max_tokens: 4096
+")]);
+    let own = [
+        config(&["--profile", "none", "--qwen435ba3b-vision-enabled", "--qwen435ba3b-vision-max-tokens", "4096"]),
+        expect_config(
+            resolve(
+                &args(&["--profile", "none"]),
+                env_map(&[("IGNIS_QWEN435BA3B_VISION_ENABLED", "true"), ("IGNIS_QWEN435BA3B_VISION_MAX_TOKENS", "4096")]),
+            )
+            .unwrap(),
+        ),
+        with_files(&["--config", "c.yaml"], no_env, &files).unwrap(),
+    ];
+    for started in &own {
+        assert_eq!(qwen4(started).map(|v| v.max_tokens()), Some(4096));
+        assert!(started.for_family(ModelFamily::FlashNext).unwrap().vision.is_none(), "no other model's");
+        assert!(started.for_family(ModelFamily::Qwen38_27b).unwrap().vision.is_none(), "no other model's");
+    }
 }

@@ -1079,7 +1079,7 @@ fn after_an_image_a_verify_round_keeps_the_plain_round_s_state_and_its_routes_dr
     }
     for (what, companion) in [
         ("MTP", dir.join(MTP_ARTIFACT_FILE_NAME)),
-        ("vision", ignis_core::flash_next_vision::companion_path(&dir)),
+        ("vision", ignis_core::flash_next_vision::companion_in(&dir)),
     ] {
         if !companion.exists() && gpu_profile::skip_or_fail(&format!("no {what} companion at {}", companion.display())) {
             return;

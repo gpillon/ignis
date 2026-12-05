@@ -11,12 +11,13 @@
 //            merged tokens (the ceiling the tower's Q arms and the W8 K-4608 arm share): the tower's
 //            linears at 4 x tokens patches, the merger's fc1 at the tokens, its fc2 once per
 //            embedding pool page at the page's width (1 .. IGNIS_MEDIA_EMBEDDING_PAGE_COLUMNS), at
-//            2,560 (Flash-Next, every matrix W8) and 5,120 (the 27B, grouped). Asked of
+//            2,560 (Flash-Next, every matrix W8), 2,048 (Qwen4-35B-A3B, every matrix W8, GitHub #827)
+//            and 5,120 (the 27B, grouped). Asked of
 //            ops::linear_workspace_capacity_bytes, which asks the dispatch the op takes. Negative
 //            control: a 3,072-wide merger, which the dispatch does not register, has no route.
 //            Host-only: no device call.
 //   encode   ignis_media_encode end to end, through ignis_model_load: the 27B program with no text
-//            layers at hidden 2,560 and 5,120 (bind_vision binds the merger's fc2 at the model's
+//            layers at hidden 2,560, 2,048 and 5,120 (bind_vision binds the merger's fc2 at the model's
 //            hidden, the pool's pages and the encode take it from there, as a Flash-Next load
 //            does), under each vision residency. The tower is the family's companion's: its 333
 //            tensors in their stored formats, each a 4 KiB-aligned span of one allocation (VRAM, or
@@ -58,6 +59,7 @@ using namespace moe_test;
 namespace {
 
 constexpr int32_t kFlashNextHidden = 2560;
+constexpr int32_t kQwen4Hidden = 2048;
 constexpr int32_t k27bHidden = 5120;
 
 // A family's companion: its merger's width and its tower's stored formats (crates/artifact's
@@ -71,7 +73,9 @@ constexpr Family kFlashNext{"Flash-Next", kFlashNextHidden, ninfer::QType::W8G32
                             ninfer::QType::W8G32_F16S, ninfer::QType::W8G32_F16S, ninfer::QType::W8G32_F16S};
 constexpr Family k27b{"27B", k27bHidden, ninfer::QType::Q6G64_F16S, ninfer::QType::Q4G64_F16S,
                       ninfer::QType::Q5G64_F16S, ninfer::QType::Q4G64_F16S, ninfer::QType::Q5G64_F16S};
-constexpr std::array<Family, 2> kFamilies{kFlashNext, k27b};
+constexpr Family kQwen4{"Qwen4-35B-A3B", kQwen4Hidden, ninfer::QType::W8G32_F16S, ninfer::QType::W8G32_F16S,
+                        ninfer::QType::W8G32_F16S, ninfer::QType::W8G32_F16S, ninfer::QType::W8G32_F16S};
+constexpr std::array<Family, 3> kFamilies{kFlashNext, kQwen4, k27b};
 // The most merged tokens an item may hold: past it the tower's Q arms (131,072 patches) and the
 // W8 K-4608 arm (the merger's fc1) have no route.
 constexpr int32_t kMaxItemTokens = 32768;
@@ -537,8 +541,8 @@ std::vector<std::vector<uint16_t>> encode_items(const Image &im, int32_t hidden,
 }
 
 void case_encode(double bound) {
-  std::printf("encode: ignis_media_encode on a no-layer load, the merger %d and %d wide, both residencies\n",
-              kFlashNextHidden, k27bHidden);
+  std::printf("encode: ignis_media_encode on a no-layer load, the merger %d, %d and %d wide, both residencies\n",
+              kFlashNextHidden, kQwen4Hidden, k27bHidden);
   const Tower t;
   std::vector<Call> calls;
   std::vector<Reference> refs;

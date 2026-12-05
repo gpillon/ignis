@@ -55,7 +55,9 @@
 //! ```
 //!
 //! Machine-local: `F:/ai/models/Qwen3.8-Flash-Next-ignis/` (or
-//! `IGNIS_FLASH_NEXT_DIR`) with its MTP and vision companions. Explicit GPU
+//! `IGNIS_FLASH_NEXT_DIR`, which may name Qwen4-35B-A3B's directory, GitHub
+//! #827: its prompts are its own encoder's, through the server's provider)
+//! with its MTP and vision companions. Explicit GPU
 //! profile (ADR 0006): outside `IGNIS_GPU_PROFILE=1` a missing artifact,
 //! companion or GPU is a skip, under it a failure. Two loads one after the
 //! other, each pinning the ~38 GB expert pool.
@@ -75,9 +77,9 @@ use axum::Router;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-use ignis_artifact::packer::{ARTIFACT_FILE_NAME, MTP_ARTIFACT_FILE_NAME};
 use ignis_artifact::vision::VisionProcessor;
-use ignis_artifact::{ChatMessage, ChatRenderOptions, ContentPart, FrontendSet, MessageContent, Reader, Role};
+use ignis_artifact::{flash_next, FrontendSet, Reader};
+use ignis_core::compute::ModelFamily;
 use ignis_core::types::{DecisionRead, DecodeParams, RequestClass, RequestInput, SchedEvent, SpecCounters};
 use ignis_core::vision::Multimodal;
 use ignis_core::{gpu_profile, KvFormat, Speculation, SpeculativeBackend, Vision, VisionResidency};
@@ -86,6 +88,8 @@ use ignis_server::engine::{collect_readout, Engine};
 use ignis_server::media::{load_processor, MediaAcquirer, MediaPolicy};
 use ignis_server::runtime::{flash_next_scheduler, EngineShape};
 use ignis_server::telemetry::SystemClock;
+use ignis_server::template::{ChatMessage, TemplateProvider};
+use ignis_server::thinking::ThinkingOptions;
 use ignis_server::Server;
 
 use support::media::data_uri;
@@ -98,8 +102,6 @@ mod logit_drift;
 
 use logit_drift::{bf16_ulp, PICK_GAP_ULPS};
 
-const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
-const MODEL: &str = "qwen3.8-flash-next";
 const MAX_CONTEXT: u32 = 8192;
 /// Narrower than a canary image's placeholder run.
 const PREFILL_CHUNK: u32 = 128;
@@ -120,14 +122,22 @@ const TEXT_QUESTIONS: [&str; 4] = [
     "List the planets of the solar system, with one fact about each.",
 ];
 
-fn model_dir() -> PathBuf {
-    std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from)
+/// The model's directory, its main container and its family.
+fn model() -> (PathBuf, PathBuf, ModelFamily) {
+    support::flash_next_program_model()
 }
 
 /// The vision both loads take: the context's envelope, the tower in host
-/// memory (the RTX 5090 profile's residency).
+/// memory (the RTX 5090 profile's residency). Qwen4-35B-A3B's in VRAM
+/// (GitHub #827): with every expert on the card it has no staging ring, and
+/// its prefill scratch at BF16 KV and 128-token chunks holds no encode with
+/// the tower's staging slots (705 merged tokens without them).
 fn vision() -> Vision {
-    Vision::new(MAX_CONTEXT).expect("an envelope").with_residency(VisionResidency::Host)
+    let residency = match model().2 {
+        ModelFamily::Qwen4_35bA3b => VisionResidency::Device,
+        _ => VisionResidency::Host,
+    };
+    Vision::new(MAX_CONTEXT).expect("an envelope").with_residency(residency)
 }
 
 // ── the loads ───────────────────────────────────────────────────────────────
@@ -166,8 +176,8 @@ impl Load {
 
 /// A Flash-Next load with vision, and with the MTP head when `mtp`, or `None`
 /// through `skip_or_fail`.
-fn load(dir: &Path, mtp: bool) -> Option<Load> {
-    let path = dir.join(ARTIFACT_FILE_NAME);
+fn load(path: &Path, mtp: bool) -> Option<Load> {
+    let path = path.to_path_buf();
     let reader = Reader::open(&path).unwrap_or_else(|e| panic!("open {}: {e:?}", path.display()));
     let frontend = FrontendSet::from_reader(&reader).unwrap_or_else(|e| panic!("frontend: {e}"));
     let eos = frontend.eos_token_id().expect("eos");
@@ -185,7 +195,7 @@ fn load(dir: &Path, mtp: bool) -> Option<Load> {
         vision: Some(vision()),
         ..EngineShape::default()
     };
-    let scheduler = match flash_next_scheduler(&path, MODEL.into(), eos, shape, None) {
+    let scheduler = match flash_next_scheduler(&path, model().2.model_id().into(), eos, shape, None) {
         Ok((scheduler, _reservations)) => scheduler,
         Err(e) => {
             gpu_profile::skip_or_fail(&format!("load Flash-Next with vision (MTP {mtp}): {e}"));
@@ -231,37 +241,28 @@ struct Prompt {
     multimodal: Option<Multimodal>,
 }
 
-/// Thinking off, as the vision canary renders (`vision_dflash2_gpu.rs`'s
-/// `prompt_for`), with the image first when there is one.
-fn prepare(frontend: &FrontendSet, processor: &VisionProcessor, name: String, image: Option<Vec<u8>>, question: &str) -> Prompt {
-    let mut parts = Vec::new();
-    if image.is_some() {
-        parts.push(ContentPart::Image { url: None });
-    }
-    parts.push(ContentPart::Text(question.to_owned()));
-    let messages = [ChatMessage {
-        role: Role::User,
-        content: MessageContent::Parts(parts),
-        tool_calls: Vec::new(),
-        reasoning_content: None,
-    }];
-    let options = ChatRenderOptions { enable_thinking: false, ..Default::default() };
+/// Thinking off, as the server's provider prepares a request (the model's
+/// own chat format: Qwen4-35B-A3B's encoder, Flash-Next's template), with the
+/// image first when there is one.
+fn prepare(provider: &ArtifactTemplateProvider, processor: &VisionProcessor, name: String, image: Option<Vec<u8>>, question: &str) -> Prompt {
+    let picture = json!({ "type": "image_url", "image_url": { "url": "data:," } });
+    let text = json!({ "type": "text", "text": question });
+    let content = if image.is_some() { json!([picture, text]) } else { json!([text]) };
+    let messages: Vec<ChatMessage> = serde_json::from_value(json!([{ "role": "user", "content": content }])).expect("messages");
+    let options = ThinkingOptions { enable_thinking: false, ..ThinkingOptions::default() };
     let (tokens, multimodal) = match &image {
         Some(bytes) => {
-            let prepared = frontend
-                .prepare_prompt(processor, &messages, &[bytes.as_slice()], options, None)
-                .unwrap_or_else(|e| panic!("{name}: prepare the prompt: {e}"));
-            let (tokens, multimodal) = Multimodal::from_prepared(prepared);
+            let media = processor.prepare_media(0, bytes).unwrap_or_else(|e| panic!("{name}: prepare the image: {e}"));
+            let (rendered, multimodal) = provider
+                .prepare_multimodal(&messages, &options, &[], vec![media])
+                .unwrap_or_else(|e| panic!("{name}: prepare the prompt: {}", e.message));
             assert_eq!(multimodal.media.len(), 1, "{name}: one image");
             assert_ne!(multimodal.rope_delta, 0, "{name}: an image's rope delta");
-            (tokens, Some(multimodal))
+            (rendered.tokens, Some(multimodal))
         }
         None => {
-            let rendered = frontend
-                .chat_template()
-                .render_with_thinking_and_tools(&messages, options, None)
-                .unwrap_or_else(|e| panic!("{name}: render: {e}"));
-            (frontend.tokenizer().encode(&rendered).unwrap_or_else(|e| panic!("{name}: tokenize: {e}")), None)
+            let rendered = provider.apply_chat_template(&messages, &options, &[]).unwrap_or_else(|e| panic!("{name}: render: {}", e.message));
+            (rendered.tokens, None)
         }
     };
     Prompt { name, image, question: question.to_owned(), tokens, multimodal }
@@ -269,12 +270,14 @@ fn prepare(frontend: &FrontendSet, processor: &VisionProcessor, name: String, im
 
 /// The four canaries with their own question and the long one, then the text
 /// prompts.
-fn prompts(dir: &Path) -> (Vec<Prompt>, Vec<Prompt>) {
-    let reader = Reader::open(&dir.join(ARTIFACT_FILE_NAME)).expect("open the artifact");
+fn prompts(path: &Path) -> (Vec<Prompt>, Vec<Prompt>) {
+    let reader = Reader::open(path).expect("open the artifact");
     let frontend = FrontendSet::from_reader(&reader).expect("frontend");
     let processor = load_processor(&frontend, vision(), MAX_CONTEXT).expect("the vision processor");
+    let canaries = load_canaries(&frontend);
+    let frontend = ArtifactTemplateProvider::new(frontend).with_vision(processor.clone());
     let mut images = Vec::new();
-    for canary in load_canaries(&frontend) {
+    for canary in canaries {
         for (kind, question) in [("own", canary.question.as_str()), ("detail", DETAIL_QUESTION)] {
             let name = format!("{} ({kind})", canary.id);
             images.push(prepare(&frontend, &processor, name, Some(canary.image.clone()), question));
@@ -292,7 +295,7 @@ fn prompts(dir: &Path) -> (Vec<Prompt>, Vec<Prompt>) {
 fn input(tokens: Vec<u32>, multimodal: Option<Multimodal>, decision: Option<DecisionRead>) -> RequestInput {
     RequestInput {
         decision,
-        model: MODEL.into(),
+        model: model().2.model_id().into(),
         tokens,
         params: DecodeParams { max_tokens: Some(TOTAL), ..DecodeParams::default() },
         multimodal: multimodal.map(Arc::new),
@@ -399,7 +402,7 @@ async fn judge(off_load: &Load, prompt: &Prompt, eos: u32, off: &[u32], on: &[u3
 async fn chat(app: &Router, prompt: &Prompt) -> String {
     let image = prompt.image.as_ref().expect("an image prompt");
     let body = json!({
-        "model": MODEL,
+        "model": model().2.model_id(),
         "messages": [{ "role": "user", "content": [
             { "type": "image_url", "image_url": { "url": data_uri(image) } },
             { "type": "text", "text": prompt.question },
@@ -478,16 +481,15 @@ fn acceptance_line(what: &str, spec: &SpecCounters) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "GPU profile only: Flash-Next with its MTP and vision companions on the RTX 5090"]
 async fn mtp_on_equals_mtp_off_on_the_canary_images_and_reports_the_acceptance() {
-    let dir = model_dir();
-    let path = dir.join(ARTIFACT_FILE_NAME);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("no Flash-Next artifact at {}", path.display())) {
+    let (_, path, _) = model();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("no artifact at {}", path.display())) {
         return;
     }
-    let mtp_companion = dir.join(MTP_ARTIFACT_FILE_NAME);
+    let mtp_companion = flash_next::mtp::companion_path(&path, &Reader::open(&path).expect("the artifact")).expect("a head");
     if !mtp_companion.exists() && gpu_profile::skip_or_fail(&format!("no MTP companion at {}", mtp_companion.display())) {
         return;
     }
-    let (images, texts) = prompts(&dir);
+    let (images, texts) = prompts(&path);
     let frontend = {
         let reader = Reader::open(&path).expect("open the artifact");
         FrontendSet::from_reader(&reader).expect("frontend")
@@ -498,7 +500,7 @@ async fn mtp_on_equals_mtp_off_on_the_canary_images_and_reports_the_acceptance()
     // MTP on: every prompt through the engine, each image's long description
     // through the route too.
     let (on_images, on_texts) = {
-        let Some(on) = load(&dir, true) else { return };
+        let Some(on) = load(&path, true) else { return };
         let mut on_images = Vec::new();
         for prompt in &images {
             on_images.push(run(&on, prompt).await);
@@ -537,7 +539,7 @@ async fn mtp_on_equals_mtp_off_on_the_canary_images_and_reports_the_acceptance()
     wait_for_host_memory(before);
 
     // MTP off: the image prompts again, and each split judged on this load.
-    let Some(off) = load(&dir, false) else { return };
+    let Some(off) = load(&path, false) else { return };
     let mut splits = Vec::new();
     for (prompt, on_run) in images.iter().zip(&on_images) {
         let off_run = run(&off, prompt).await;

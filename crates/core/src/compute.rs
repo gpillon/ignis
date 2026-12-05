@@ -927,10 +927,10 @@ impl ModelFamily {
     }
 
     /// The models with a vision tower to take image parts with, the one list
-    /// of them: the 27B's in its container, Flash-Next's in its vision
-    /// companion (GitHub #557, ADR 0087). What the vision and media config
-    /// fields apply to.
-    pub const WITH_VISION: &'static [ModelFamily] = &[ModelFamily::Qwen38_27b, ModelFamily::FlashNext];
+    /// of them: the 27B's in its container, Flash-Next's and Qwen4-35B-A3B's
+    /// in their vision companions (GitHub #557, #827, ADR 0087). What the
+    /// vision and media config fields apply to.
+    pub const WITH_VISION: &'static [ModelFamily] = &[ModelFamily::Qwen38_27b, ModelFamily::FlashNext, ModelFamily::Qwen4_35bA3b];
 
     /// The models Flash-Next's program runs ([`Self::runs_flash_next`]): what
     /// the config fields of the expert cache and of the n-gram table apply to.

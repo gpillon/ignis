@@ -132,9 +132,10 @@ fn a_part_binds_when_it_is_asked_for_and_is_refused_by_name_when_the_model_has_n
 
     // The fixture's encoder writes rows of its own width.
     let hidden = vision::fixture_geometry().out_hidden;
+    let own = vision::Companion::of(&main.identity().model_id).unwrap();
     let tower = |path: &Path, reader: &Reader| {
         let companion = Companion::open(path, reader, hidden).unwrap();
-        let plan = vision::bind(companion.reader(), &vision::fixture_geometry(), VisionResidency::Device).unwrap().plan;
+        let plan = vision::bind(companion.reader(), &own, &vision::fixture_geometry(), VisionResidency::Device).unwrap().plan;
         let bytes: Vec<Vec<u8>> = companion.reader().objects().iter().map(|o| companion.reader().payload_at(o).unwrap().data.to_vec()).collect();
         (companion.width(), plan.device_capacity_bytes, bytes)
     };
@@ -201,4 +202,50 @@ fn the_calibration_traffic_is_the_files_own_and_another_models_is_refused() {
     assert_eq!((own.len(), own[0], own[usize::from(experts.experts())]), (usize::from(experts.layers() * experts.experts()), 0, 10));
     let refused = traffic("other", usize::from(experts.experts()) + 1).unwrap_err();
     assert!(refused.contains("and the model has"), "{refused}");
+}
+
+/// GitHub #827: Qwen4-35B-A3B's vision tower is the part `vision` of its
+/// `.ignis` file: a load with vision on opens it there, held to the model and
+/// its width, and a file of the model without the part is refused by its name.
+#[test]
+fn qwen4_35b_a3bs_vision_tower_is_the_vision_part_of_its_ignis_file() {
+    let work = Path::new(env!("CARGO_MANIFEST_DIR")).join("../artifact/tests/fixtures/qwen4_35b_a3b_work");
+    let dir = std::env::temp_dir().join(format!("ignis-qwen4-vision-part-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = serde_json::from_slice(&std::fs::read(work.join("frontend/config.json")).unwrap()).unwrap();
+    let geometry = FlashNextGeometry::from_config(&config, 512).unwrap();
+    let main = dir.join("reduced-v2.ninfer");
+    let options = ignis_artifact::packer::PackOptions::qwen4_35b_a3b(work, main.clone(), geometry);
+    let options = ignis_artifact::packer::PackOptions {
+        keep_work: true,
+        accept_status: vec!["fixture".into()],
+        header_bytes: 1 << 20,
+        ..options
+    };
+    ignis_artifact::packer::pack(&options, &mut |_| {}).unwrap();
+    let hidden = FlashNextGeometry::of(&Reader::open(&main).unwrap()).unwrap().hidden;
+    let tower = fixture::vision_companion_beside(&main, hidden).unwrap();
+    let repack = |name: &str, companions: Vec<(String, PathBuf)>| {
+        let options = ignis_artifact::ignis::pack::Repack { main: main.clone(), companions, smallest_card_gb: 32, version: 1, date: "2026-12-05".into() };
+        ignis_artifact::ignis::pack::repack(&options, &dir.join(name), Layout::One, &mut |_| {}).unwrap()
+    };
+
+    let with = repack("with.ignis", vec![("vision".into(), tower)]);
+    let reader = Reader::open(&with).unwrap();
+    assert_eq!(reader.identity().model_id, "qwen4-35b-a3b");
+    let companion = Companion::open(&with, &reader, hidden).unwrap_or_else(|refused| panic!("{refused}"));
+    assert_eq!(companion.width().hidden(), hidden);
+    assert_eq!(companion.reader().identity().model_id, "qwen4-35b-a3b-vision");
+    // The fixture's tower, at the model's width.
+    let own = vision::Companion::of("qwen4-35b-a3b").unwrap();
+    let tower = ignis_artifact::nvfp4_27b::VisionTower { out_hidden: hidden, ..vision::fixture_geometry() };
+    let plan = vision::bind(companion.reader(), &own, &tower, VisionResidency::Host).expect("the part binds");
+    assert_eq!(plan.handles.len(), 333);
+
+    let without = repack("plain.ignis", Vec::new());
+    let reader = Reader::open(&without).unwrap();
+    let refused = Companion::open(&without, &reader, hidden).err().expect("no tower");
+    assert!(matches!(refused, CompanionRefused::NoPart { .. }) && refused.to_string().contains("plain.ignis"), "{refused}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

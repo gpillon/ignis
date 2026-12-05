@@ -59,7 +59,7 @@ pub fn encode(tokenizer: &Tokenizer, messages: &[ChatMessage], tools: &[&str], o
     for (index, message) in messages.iter().enumerate() {
         prompt.out.starts.push(prompt.out.tokens.len());
         prompt.out.part_ends.clear();
-        let mut content = texts(&message.content)?;
+        let mut content = parts(&message.content)?;
         prompt.control(&format!("<|im_start|>{}\n", message.role.name()))?;
         if message.role == Role::Assistant {
             let kept = options.preserve_thinking || last_user.is_none_or(|user| index > user);
@@ -70,7 +70,10 @@ pub fn encode(tokenizer: &Tokenizer, messages: &[ChatMessage], tools: &[&str], o
             trim_ends(&mut content);
         }
         for part in content {
-            prompt.data(part)?;
+            match part {
+                Part::Text(text) => prompt.data(text)?,
+                Part::Image => prompt.control(IMAGE)?,
+            }
             let end = prompt.out.tokens.len();
             prompt.out.part_ends.push(end);
         }
@@ -86,31 +89,43 @@ pub fn encode(tokenizer: &Tokenizer, messages: &[ChatMessage], tools: &[&str], o
     Ok(prompt.out)
 }
 
-/// The text parts of a message, each a data segment of its own with nothing between them.
-fn texts(content: &MessageContent) -> Result<Vec<&str>> {
+/// What an image is written as: one placeholder, which the vision processor expands to its tokens
+/// ([`crate::vision::VisionProcessor::place_media`]).
+const IMAGE: &str = "<|vision_start|><|image_pad|><|vision_end|>";
+
+/// A part of a message's content, each a segment of its own with nothing between them.
+enum Part<'a> {
+    Text(&'a str),
+    Image,
+}
+
+fn parts(content: &MessageContent) -> Result<Vec<Part<'_>>> {
     match content {
-        MessageContent::Text(text) => Ok(vec![text]),
+        MessageContent::Text(text) => Ok(vec![Part::Text(text)]),
         MessageContent::Parts(parts) => parts
             .iter()
             .map(|part| match part {
-                ContentPart::Text(text) => Ok(text.as_str()),
-                _ => Err(fail("Qwen4-35B-A3B's prompt takes text only")),
+                ContentPart::Text(text) => Ok(Part::Text(text)),
+                ContentPart::Image { .. } => Ok(Part::Image),
+                ContentPart::Video { .. } => Err(fail("Qwen4-35B-A3B's prompt takes no videos")),
             })
             .collect(),
     }
 }
 
-/// Trim an answer's outer whitespace, through the parts it empties.
-fn trim_ends(parts: &mut [&str]) {
+/// Trim an answer's outer whitespace, through the parts it empties and up to an image.
+fn trim_ends(parts: &mut [Part]) {
     for part in parts.iter_mut() {
-        *part = part.trim_start_matches(is_space);
-        if !part.is_empty() {
+        let Part::Text(text) = part else { break };
+        *text = text.trim_start_matches(is_space);
+        if !text.is_empty() {
             break;
         }
     }
     for part in parts.iter_mut().rev() {
-        *part = part.trim_end_matches(is_space);
-        if !part.is_empty() {
+        let Part::Text(text) = part else { break };
+        *text = text.trim_end_matches(is_space);
+        if !text.is_empty() {
             break;
         }
     }

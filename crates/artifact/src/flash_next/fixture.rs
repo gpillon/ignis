@@ -189,6 +189,7 @@ impl WorkTree {
     /// paired with `main`.
     pub fn vision_pack_options(&self, main: PathBuf) -> PackOptions {
         let mut options = PackOptions::flash_next_vision(
+            super::vision::Companion::of(MODEL_ID).expect("Flash-Next has a tower"),
             self.vision_work_dir(),
             self.vision_artifact_path(),
             main,
@@ -202,12 +203,17 @@ impl WorkTree {
     /// `DONE`) and its `converter.json`, recording `main` (its name and
     /// SHA-256) as the main container.
     pub fn write_vision(&self, main: &Path) -> Result<()> {
+        self.write_vision_of(main, &super::vision::fixture_geometry())
+    }
+
+    /// [`Self::write_vision`] of the fixture tower's objects at `tower`.
+    pub fn write_vision_of(&self, main: &Path, tower: &crate::nvfp4_27b::VisionTower) -> Result<()> {
         let main_file = main.file_name().and_then(|n| n.to_str()).ok_or_else(|| fail("main has no file name"))?;
         let main_sha256 = hex_digest(&std::fs::read(main).map_err(io(main))?);
         let dir = self.vision_work_dir().join("vision");
         std::fs::create_dir_all(&dir).map_err(io(&dir))?;
         let mut records = Vec::new();
-        for entry in super::vision::entries(&super::vision::fixture_geometry()) {
+        for entry in super::vision::entries(tower) {
             let crate::nvfp4_27b::Entry::Tensor { name, format, layout, shape } = entry else {
                 return Err(fail(format!("{} is a resource", entry.name())));
             };
@@ -370,7 +376,7 @@ impl FixtureArtifact {
     /// put where a load looks for it: beside the main container under the
     /// companion's file name, its sidecar beside it. Returns its path.
     pub fn with_vision_companion(&self) -> Result<PathBuf> {
-        self.with_vision_companion_of(super::vision::identity())
+        self.with_vision_companion_of(super::vision::Companion::of(MODEL_ID)?.identity)
     }
 
     /// [`Self::with_vision_companion`] under `identity`: a companion of
@@ -389,6 +395,23 @@ impl FixtureArtifact {
         let sidecar = crate::packer::sidecar_path(&packed);
         std::fs::rename(&sidecar, crate::packer::sidecar_path(&beside)).map_err(io(&sidecar))?;
         Ok(beside)
+    }
+}
+
+/// The vision companion of the main container at `main`, of any model that
+/// has one (GitHub #827): the fixture tower with its merger writing `hidden`
+/// rows, packed and put where a load looks for it, beside `main` under the
+/// model's own name for it, its sidecar beside it. Returns its path.
+pub fn vision_companion_beside(main: &Path, hidden: u64) -> Result<PathBuf> {
+    let own = super::vision::Companion::of(&crate::Reader::open(main)?.identity().model_id)?;
+    let tree = WorkTree::new("vision-beside")?;
+    let tower = crate::nvfp4_27b::VisionTower { out_hidden: hidden, ..super::vision::fixture_geometry() };
+    tree.write_vision_of(main, &tower)?;
+    let beside = main.with_file_name(own.file_name);
+    let options = PackOptions::flash_next_vision(own, tree.vision_work_dir(), beside.clone(), main.to_path_buf(), tower);
+    match pack(&options, &mut |_| {})? {
+        PackOutcome::Finished { .. } => Ok(beside),
+        other => Err(fail(format!("the fixture vision tree did not pack: {other:?}"))),
     }
 }
 

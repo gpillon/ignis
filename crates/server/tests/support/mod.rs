@@ -16,6 +16,26 @@ pub mod live_server;
 /// Media fixtures for the image-input tests (GitHub #179).
 pub mod media;
 
+/// The model the GPU tests of Flash-Next's program run on (GitHub #806,
+/// #827): the directory `IGNIS_FLASH_NEXT_DIR` names, else Flash-Next's, its
+/// main container -- Qwen4-35B-A3B's where the directory holds that one --
+/// and the model's family, whose id it is served under and whose scope its own
+/// flags take (`--qwen435ba3b-vision-enabled`).
+#[cfg(feature = "cuda")]
+pub fn flash_next_program_model() -> (std::path::PathBuf, std::path::PathBuf, ignis_core::compute::ModelFamily) {
+    use ignis_core::compute::ModelFamily;
+    let dir = std::env::var_os("IGNIS_FLASH_NEXT_DIR")
+        .map_or_else(|| std::path::PathBuf::from("F:/ai/models/Qwen3.8-Flash-Next-ignis"), std::path::PathBuf::from);
+    let artifact = ignis_core::flash_next::artifact_in(&dir);
+    let qwen4 = artifact.ends_with(ignis_artifact::packer::QWEN4_35B_A3B_ARTIFACT_FILE_NAME);
+    (dir, artifact, if qwen4 { ModelFamily::Qwen4_35bA3b } else { ModelFamily::FlashNext })
+}
+
+/// `family`'s own spelling of the flag `--<name>`: `--<scope>-<name>`.
+pub fn scoped_flag(family: ignis_core::compute::ModelFamily, name: &str) -> String {
+    format!("--{}-{name}", ignis_server::config::field::scope(family))
+}
+
 /// The vision canary fixture, and the multimodal prefill the GPU canary
 /// binaries drive it through (GitHub #178, GitHub #195). Behind the same
 /// feature gate as `live_server`: only a `cuda` binary has a model to

@@ -424,8 +424,9 @@ pub fn prepare_model(config: &crate::config::Config, artifact: &std::path::Path)
 }
 
 /// GitHub #557 (ADR 0087): Flash-Next sees with its vision companion's tower,
-/// so a load of `artifact`, of `family`, under `config` with vision on for
-/// Flash-Next is refused, naming the file, when the companion is not beside
+/// and Qwen4-35B-A3B with its own (GitHub #827), so a load of `artifact`, of
+/// `family`, under `config` with vision on for that model is refused, naming
+/// the file, when the companion is not beside
 /// the artifact or is not its own -- held to it by its pair pin, its identity
 /// and the width its merger writes, against the model's hidden width
 /// ([`ignis_core::flash_next_vision::Companion::open`]). Nothing of the
@@ -437,7 +438,8 @@ pub(crate) fn check_vision_companion(
     family: Option<ModelFamily>,
     artifact: &std::path::Path,
 ) -> Result<(), LoadError> {
-    if family != Some(ModelFamily::FlashNext) || !fitted(config, ModelFamily::FlashNext).is_ok_and(|c| c.vision.is_some()) {
+    let Some(family) = family.filter(|family| family.runs_flash_next()) else { return Ok(()) };
+    if !fitted(config, family).is_ok_and(|c| c.vision.is_some()) {
         return Ok(());
     }
     let main = ignis_artifact::Reader::open(artifact).map_err(|e| LoadError::ArtifactInvalid(e.to_string()))?;
@@ -959,7 +961,7 @@ fn mixed_at_another_window(speculation: Option<ignis_core::Speculation>, given: 
 }
 
 #[cfg(all(test, not(feature = "cuda")))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ignis_core::image::ImageSize;
 
@@ -1251,7 +1253,7 @@ mod tests {
 
     /// The reduced Qwen4-35B-A3B the converter wrote (GitHub #800), packed in
     /// `name`'s scratch directory, which goes with it.
-    struct Qwen4Artifact(std::path::PathBuf);
+    pub(crate) struct Qwen4Artifact(pub(crate) std::path::PathBuf);
 
     impl Drop for Qwen4Artifact {
         fn drop(&mut self) {
@@ -1259,7 +1261,7 @@ mod tests {
         }
     }
 
-    fn qwen4_artifact(name: &str) -> Qwen4Artifact {
+    pub(crate) fn qwen4_artifact(name: &str) -> Qwen4Artifact {
         use ignis_artifact::packer::{pack, PackOptions};
         let work = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../artifact/tests/fixtures/qwen4_35b_a3b_work");
         let dir = std::env::temp_dir().join(format!("ignis-load-qwen4-{name}-{}", std::process::id()));
@@ -1314,6 +1316,40 @@ mod tests {
         let Some(LoadError::VisionCompanion(elsewhere)) = refusal(true, &main.path) else { panic!("refused for its pin") };
         let elsewhere = elsewhere.to_string();
         assert!(elsewhere.contains(VISION_ARTIFACT_FILE_NAME) && elsewhere.contains("pair.main.content_hash is 00"), "{elsewhere}");
+    }
+
+    /// GitHub #827: a Qwen4-35B-A3B start with vision on asks for its own
+    /// vision companion, refused before anything loads by its file's name when
+    /// none is beside the artifact; the one of its widths opens, and with
+    /// vision off nothing asks for one.
+    #[test]
+    fn a_qwen4_35b_a3b_start_with_vision_refuses_a_missing_companion_by_name() {
+        use ignis_artifact::packer::QWEN4_35B_A3B_VISION_ARTIFACT_FILE_NAME;
+        use ignis_core::flash_next_vision::CompanionRefused;
+        let config = |flags: &[&str]| {
+            let args: Vec<String> = ["--profile", "none"].iter().chain(flags).map(|flag| flag.to_string()).collect();
+            let crate::config::ConfigOutcome::Config(config) = crate::config::resolve(&args, |_| None).expect("the options resolve") else {
+                panic!("a config")
+            };
+            config
+        };
+        let artifact = qwen4_artifact("vision-companion");
+        let companion = |flags: &[&str]| match prepare_model(&config(flags), &artifact.0) {
+            Err(LoadError::VisionCompanion(refused)) => Some(refused),
+            _ => None,
+        };
+        assert!(companion(&[]).is_none(), "vision off asks for no companion");
+        let missing = companion(&["--qwen435ba3b-vision-enabled"]).expect("refused for its companion");
+        assert!(matches!(missing, CompanionRefused::Missing { family: ModelFamily::Qwen4_35bA3b, .. }), "{missing:?}");
+        let text = missing.to_string();
+        assert!(text.contains(QWEN4_35B_A3B_VISION_ARTIFACT_FILE_NAME) && text.contains("Qwen4-35B-A3B"), "{text}");
+        // No catalog entry downloads its tower alone: the refusal says where it comes from.
+        assert!(!text.contains("model download") && text.contains("`vision` part"), "{text}");
+
+        let main = ignis_artifact::Reader::open(&artifact.0).expect("the artifact");
+        let hidden = ignis_artifact::flash_next::FlashNextGeometry::of(&main).expect("its geometry").hidden;
+        ignis_artifact::flash_next::fixture::vision_companion_beside(&artifact.0, hidden).expect("a tower of its widths beside it");
+        assert!(companion(&["--qwen435ba3b-vision-enabled"]).is_none(), "its own companion opens");
     }
 
     /// GitHub #576: the load's log names the draft rule and the drafter's

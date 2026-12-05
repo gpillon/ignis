@@ -1,4 +1,5 @@
-//! Flash-Next's vision tower at load (GitHub #557, ADR 0087): its vision
+//! The vision tower of a model Flash-Next's program runs, at load (GitHub
+//! #557, ADR 0087): its vision
 //! companion opened beside the main container and held to it before any
 //! byte of the tower is read -- the sidecar's pair pin
 //! ([`ignis_artifact::flash_next::vision::check_pair`]), the container's
@@ -12,30 +13,34 @@
 use std::path::{Path, PathBuf};
 
 use ignis_artifact::flash_next::vision;
-use ignis_artifact::packer::{sidecar_path, VISION_ARTIFACT_FILE_NAME};
-use ignis_artifact::nvfp4_27b::VisionTower;
+use ignis_artifact::packer::{
+    sidecar_path, QWEN4_35B_A3B_ARTIFACT_FILE_NAME, QWEN4_35B_A3B_VISION_ARTIFACT_FILE_NAME, VISION_ARTIFACT_FILE_NAME,
+};
 use ignis_artifact::{InventoryEntry, Reader, VisionResidency};
 
+use crate::compute::ModelFamily;
 use crate::vision::EmbeddingWidth;
 
 /// The part of a `.ignis` model that holds its vision encoder.
 const PART: &str = "vision";
 
-/// Where a model directory keeps the vision companion.
-pub fn companion_path(model_dir: &Path) -> PathBuf {
-    model_dir.join(VISION_ARTIFACT_FILE_NAME)
+/// Where a model directory keeps the vision companion of the model it holds:
+/// Qwen4-35B-A3B's where it holds that one, else Flash-Next's.
+pub fn companion_in(model_dir: &Path) -> PathBuf {
+    let qwen4 = model_dir.join(QWEN4_35B_A3B_ARTIFACT_FILE_NAME).exists();
+    model_dir.join(if qwen4 { QWEN4_35B_A3B_VISION_ARTIFACT_FILE_NAME } else { VISION_ARTIFACT_FILE_NAME })
 }
 
-/// Why a load with vision on refuses Flash-Next's vision companion: each
-/// names the companion's file.
+/// Why a load with vision on refuses a model's vision companion: each names
+/// the companion's file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompanionRefused {
-    /// No companion beside the artifact.
-    Missing { path: PathBuf },
+    /// No companion beside the artifact of `family`.
+    Missing { family: ModelFamily, path: PathBuf },
     /// One that is not this artifact's: its sidecar unreadable, its pair pin
     /// another main container's, another container in its place, or a
     /// merger writing another width than the model's.
-    Mismatched { path: PathBuf, reason: String },
+    Mismatched { family: ModelFamily, path: PathBuf, reason: String },
     /// A `.ignis` model whose vision part cannot be had: it has none, or the
     /// file that holds it is missing.
     NoPart { path: PathBuf, reason: String },
@@ -44,15 +49,19 @@ pub enum CompanionRefused {
 impl std::fmt::Display for CompanionRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Missing { path } => write!(
-                f,
-                "vision is on, and Qwen3.8-Flash-Next's vision companion {} is not beside its artifact: \
-                 `ignis-server model download qwen3.8-flash-next` fetches it, or turn vision off \
-                 (--vision-enabled false)",
-                path.display()
-            ),
-            Self::Mismatched { path, reason } => {
-                write!(f, "Qwen3.8-Flash-Next's vision companion {} is not this artifact's: {reason}", path.display())
+            Self::Missing { family, path } => {
+                write!(f, "vision is on, and {}'s vision companion {} is not beside its artifact: ", family.name(), path.display())?;
+                // Flash-Next's catalog entry downloads the companion beside
+                // its artifact; Qwen4-35B-A3B's tower ships in its `.ignis`
+                // file alone (GitHub #827).
+                match family {
+                    ModelFamily::FlashNext => write!(f, "`ignis-server model download {}` fetches it", family.model_id())?,
+                    _ => write!(f, "its `.ignis` file holds it as its `vision` part")?,
+                }
+                write!(f, ", or turn vision off (--vision-enabled false)")
+            }
+            Self::Mismatched { family, path, reason } => {
+                write!(f, "{}'s vision companion {} is not this artifact's: {reason}", family.name(), path.display())
             }
             Self::NoPart { path, reason } => write!(
                 f,
@@ -67,6 +76,7 @@ impl std::error::Error for CompanionRefused {}
 
 /// The vision companion, opened beside the main container and held to it.
 pub struct Companion {
+    own: vision::Companion,
     path: PathBuf,
     reader: Reader,
     width: EmbeddingWidth,
@@ -75,18 +85,20 @@ pub struct Companion {
 impl Companion {
     /// The companion beside the main container at `main_path` (opened as
     /// `main`), for a text model `model_hidden` wide: its sidecar's pair pin
-    /// against `main`, its identity (a vision companion of the encoding this
-    /// build binds), then its merger's width against the model's, each
-    /// refused naming the file.
+    /// against `main`, its identity (the model's own vision companion, of the
+    /// encoding this build binds), then its merger's width against the
+    /// model's, each refused naming the file. A model with no vision
+    /// companion is refused by name.
     pub fn open(main_path: &Path, main: &Reader, model_hidden: u64) -> Result<Self, CompanionRefused> {
-        let path = match main.model() {
-            Some(_) => main_path.to_path_buf(),
-            None => companion_path(main_path.parent().unwrap_or_else(|| Path::new("."))),
-        };
+        let model_id = &main.identity().model_id;
+        let no_tower = |reason: String| CompanionRefused::NoPart { path: main_path.to_path_buf(), reason };
+        let own = vision::Companion::of(model_id).map_err(|e| no_tower(e.to_string()))?;
+        let path = vision::companion_path(main_path, main).map_err(|e| no_tower(e.to_string()))?;
+        let family = ModelFamily::of_flash_next_program(model_id).map_err(no_tower)?;
         if !path.exists() {
-            return Err(CompanionRefused::Missing { path });
+            return Err(CompanionRefused::Missing { family, path });
         }
-        let mismatched = |reason: String| CompanionRefused::Mismatched { path: path.clone(), reason };
+        let mismatched = |reason: String| CompanionRefused::Mismatched { family, path: path.clone(), reason };
         // A `.ignis` model's part is held to it by its file's index.
         let reader = if main.model().is_some() {
             main.part(PART).map_err(|e| CompanionRefused::NoPart { path: path.clone(), reason: e.to_string() })?
@@ -98,10 +110,10 @@ impl Companion {
             vision::check_pair(&sidecar, main).map_err(|e| mismatched(e.to_string()))?;
             Reader::open(&path).map_err(|e| mismatched(format!("open: {e}")))?
         };
-        vision::check_identity(&reader).map_err(|e| mismatched(e.to_string()))?;
+        vision::check_identity(&reader, &own).map_err(|e| mismatched(e.to_string()))?;
         let rows = vision::merger_width(&reader).map_err(|e| mismatched(e.to_string()))?;
-        let width = EmbeddingWidth::from_inventory(&vision::scope(&tower_at(rows)), model_hidden).map_err(|e| mismatched(e.to_string()))?;
-        Ok(Self { path, reader, width })
+        let width = EmbeddingWidth::from_inventory(&vision::scope(&own.tower_writing(rows)), model_hidden).map_err(|e| mismatched(e.to_string()))?;
+        Ok(Self { own, path, reader, width })
     }
 
     pub fn path(&self) -> &Path {
@@ -120,17 +132,12 @@ impl Companion {
     /// Bind the tower where `residency` keeps it, every object of the
     /// companion consumed, in the companion's own formats.
     pub fn bind(&self, residency: VisionResidency) -> Result<TowerPlan, String> {
-        let tower = tower_at(self.width.hidden());
-        let plan = vision::bind(&self.reader, &tower, residency)
+        let tower = self.own.tower_writing(self.width.hidden());
+        let plan = vision::bind(&self.reader, &self.own, &tower, residency)
             .map_err(|e| format!("bind the vision companion {}: {e}", self.path.display()))?;
         let host_mapped_bytes = ignis_artifact::vision_host_mapped_bytes(&self.reader, &plan.plan);
         Ok(TowerPlan { entries: vision::scope(&tower), plan, host_mapped_bytes })
     }
-}
-
-/// Flash-Next's tower with its merger writing `rows`.
-fn tower_at(rows: u64) -> VisionTower {
-    VisionTower { out_hidden: rows, ..vision::geometry() }
 }
 
 /// The tower's bind: what the reservation plan, the host plan and the load
@@ -243,24 +250,46 @@ mod tests {
         let alone = fixture::build("vision-companion-missing").expect("the main fixture");
         let main = Reader::open(&alone.path).expect("open the main container");
         let err = Companion::open(&alone.path, &main, tower.out_hidden).err().expect("no companion");
-        let path = companion_path(alone.path.parent().unwrap());
-        assert_eq!(err, CompanionRefused::Missing { path: path.clone() });
+        let path = companion_in(alone.path.parent().unwrap());
+        assert_eq!(err, CompanionRefused::Missing { family: ModelFamily::FlashNext, path: path.clone() });
         let text = err.to_string();
         assert!(text.contains(&path.display().to_string()) && text.contains("--vision-enabled false"), "{text}");
 
         let paired = fixture::build("vision-companion-paired").expect("the main fixture");
         let beside = paired.with_vision_companion().expect("its vision companion");
-        assert_eq!(beside, companion_path(paired.path.parent().unwrap()));
+        assert_eq!(beside, companion_in(paired.path.parent().unwrap()));
         let main = Reader::open(&paired.path).expect("open the main container");
         let companion = Companion::open(&paired.path, &main, tower.out_hidden).expect("its own companion");
         assert_eq!((companion.path(), companion.width().hidden()), (beside.as_path(), tower.out_hidden));
 
         let err = Companion::open(&paired.path, &main, 2560).err().expect("another width").to_string();
         assert!(err.contains("vision/merger/fc2") && err.contains("2560") && err.contains(&tower.out_hidden.to_string()), "{err}");
-        // Another container in the main one's place: the pin names the field.
-        let other = Reader::open(companion.path()).expect("another container");
-        let err = Companion::open(&paired.path, &other, tower.out_hidden).err().expect("pinned elsewhere").to_string();
-        assert!(err.contains("pair.main.model_id") && err.contains(VISION_ARTIFACT_FILE_NAME), "{err}");
+        // Pinned to another main container: the pin names the field.
+        let sidecar = sidecar_path(&beside);
+        let mut pinned: serde_json::Value = serde_json::from_slice(&std::fs::read(&sidecar).expect("the sidecar")).expect("json");
+        pinned["pair"]["main"]["weights_id"] = serde_json::json!("another");
+        std::fs::write(&sidecar, pinned.to_string()).expect("pin it elsewhere");
+        let err = Companion::open(&paired.path, &main, tower.out_hidden).err().expect("pinned elsewhere").to_string();
+        assert!(err.contains("pair.main.weights_id is another") && err.contains(VISION_ARTIFACT_FILE_NAME), "{err}");
+        // A model with no tower has no companion to open.
+        let vision = Reader::open(&beside).expect("a container of no text model");
+        let err = Companion::open(&paired.path, &vision, tower.out_hidden).err().expect("no text model").to_string();
+        assert!(err.contains("qwen3.8-flash-next-vision has no vision companion"), "{err}");
+    }
+
+    /// GitHub #827: Qwen4-35B-A3B's companion is its own, under its own name,
+    /// its merger 2,048 wide, and a missing one is refused naming the model
+    /// and its `.ignis` file's part, where Flash-Next's names the download.
+    #[test]
+    fn qwen4_35b_a3b_opens_the_companion_of_its_own_name() {
+        let own = vision::Companion::of(ModelFamily::Qwen4_35bA3b.model_id()).expect("it has a tower");
+        assert_eq!((own.tower().out_hidden, own.file_name), (2048, QWEN4_35B_A3B_VISION_ARTIFACT_FILE_NAME));
+        let refused = CompanionRefused::Missing { family: ModelFamily::Qwen4_35bA3b, path: own.file_name.into() };
+        let text = refused.to_string();
+        assert!(text.contains("Qwen4-35B-A3B's vision companion") && text.contains("its `vision` part"), "{text}");
+        assert!(!text.contains("model download"), "no catalog entry downloads its tower alone: {text}");
+        let flash_next = CompanionRefused::Missing { family: ModelFamily::FlashNext, path: VISION_ARTIFACT_FILE_NAME.into() };
+        assert!(flash_next.to_string().contains("`ignis-server model download qwen3.8-flash-next` fetches it"), "{flash_next}");
     }
 
     /// GitHub #556: a companion of the grouped encoding first shipped,

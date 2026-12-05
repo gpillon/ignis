@@ -62,6 +62,37 @@ pub fn expand_placeholders(rendered: &str, grids: &[Grid], boundaries: &[usize])
     Ok(Expanded { text, boundaries: shifted })
 }
 
+/// [`expand_placeholders`] over token ids (GitHub #827): the i-th
+/// `<|image_pad|>` of `ids` becomes as many as `grids[i]` has merged tokens,
+/// and each of `frontiers`, a count of leading tokens, moves with the
+/// placeholders before it.
+pub fn expand_pad_tokens(ids: &[u32], grids: &[Grid], frontiers: &[Option<u32>]) -> Result<(Vec<u32>, Vec<Option<u32>>), ProcessorError> {
+    let mut expanded = Vec::with_capacity(ids.len() + grids.iter().map(|g| g.vision_tokens() as usize).sum::<usize>());
+    let mut moved = frontiers.to_vec();
+    let mut grids = grids.iter();
+    for (at, &id) in ids.iter().enumerate() {
+        if id == VIDEO_PAD_ID {
+            return Err(ProcessorError::PlaceholderMismatch("chat media order does not match rendered placeholders"));
+        }
+        if id != IMAGE_PAD_ID {
+            expanded.push(id);
+            continue;
+        }
+        let grid = grids.next().ok_or(ProcessorError::PlaceholderMismatch("rendered chat has unbound vision placeholders"))?;
+        let copies = grid.vision_tokens() as usize;
+        expanded.extend(std::iter::repeat_n(IMAGE_PAD_ID, copies));
+        for (frontier, moved) in frontiers.iter().zip(&mut moved) {
+            if frontier.is_some_and(|frontier| frontier as usize > at) {
+                *moved = moved.map(|n| n + copies as u32 - 1);
+            }
+        }
+    }
+    if grids.next().is_some() {
+        return Err(ProcessorError::PlaceholderMismatch("chat media order does not match rendered placeholders"));
+    }
+    Ok((expanded, moved))
+}
+
 /// Per-token modality: [`IMAGE`] / [`VIDEO`] for the pad ids, [`TEXT`]
 /// otherwise.
 pub fn token_types(ids: &[u32]) -> Vec<u8> {
@@ -170,6 +201,22 @@ mod tests {
             expand_placeholders(&rendered, &[grid(2, 2)], &[3]),
             Err(ProcessorError::BoundaryInsidePlaceholder)
         );
+    }
+
+    /// GitHub #827: over token ids, a count of leading tokens moves past the
+    /// placeholders before it and not past the rest, and a prompt with another
+    /// number of placeholders than images is refused.
+    #[test]
+    fn placeholders_among_token_ids_expand_in_place() {
+        let grids = [grid(4, 4), grid(2, 4)];
+        let ids = [1, IMAGE_PAD_ID, 2, IMAGE_PAD_ID, 3];
+        let (expanded, moved) = expand_pad_tokens(&ids, &grids, &[Some(1), Some(2), None, Some(5)]).unwrap();
+        assert_eq!(expanded, [vec![1], vec![IMAGE_PAD_ID; 4], vec![2], vec![IMAGE_PAD_ID; 2], vec![3]].concat());
+        assert_eq!(moved, [Some(1), Some(5), None, Some(9)]);
+        for grids in [&grids[..1], &[grid(4, 4), grid(2, 4), grid(2, 2)]] {
+            assert!(matches!(expand_pad_tokens(&ids, grids, &[]), Err(ProcessorError::PlaceholderMismatch(_))));
+        }
+        assert!(matches!(expand_pad_tokens(&[VIDEO_PAD_ID], &[], &[]), Err(ProcessorError::PlaceholderMismatch(_))));
     }
 
     #[test]

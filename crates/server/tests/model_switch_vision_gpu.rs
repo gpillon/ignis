@@ -16,13 +16,15 @@
 //! `scripts/gpu-profile.ps1` only (`IGNIS_GPU_PROFILE=1`): both artifacts,
 //! Flash-Next's companion, the card exclusively. Machine-local paths: the
 //! 27B at [`ARTIFACT_27B`] (or `IGNIS_ARTIFACT_27B`), Flash-Next under
-//! [`FLASH_NEXT_DIR`] (or `IGNIS_FLASH_NEXT_DIR`).
+//! [`FLASH_NEXT_DIR`] (or `IGNIS_FLASH_NEXT_DIR`, which may name
+//! Qwen4-35B-A3B's directory, GitHub #827: the switch then goes between the
+//! 27B and it, and the copy without a tower lacks its own).
 
 #![cfg(feature = "cuda")]
 
 use std::path::PathBuf;
 
-use ignis_artifact::packer::{sidecar_path, ARTIFACT_FILE_NAME, VISION_ARTIFACT_FILE_NAME};
+use ignis_artifact::packer::sidecar_path;
 use ignis_core::gpu_profile;
 use serde_json::{json, Value};
 
@@ -33,9 +35,7 @@ use support::live_server::SwitchingLiveServer;
 use support::media::data_uri;
 
 const ARTIFACT_27B: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
-const FLASH_NEXT_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 const MODEL_27B: &str = "qwen3.8-27b";
-const MODEL_FLASH_NEXT: &str = "qwen3.8-flash-next";
 
 /// `(image, question, the spellings of each needle)`.
 type Canary = (&'static str, &'static str, &'static [&'static [&'static str]]);
@@ -122,9 +122,9 @@ fn answers_all(live: &SwitchingLiveServer, model: &str, wrong: &mut Vec<String>)
 fn vision_crosses_a_switch_between_the_27b_and_flash_next_and_a_missing_companion_is_a_409() {
     let _ = tracing_subscriber::fmt().with_max_level(tracing::Level::INFO).try_init();
     let artifact_27b = std::env::var("IGNIS_ARTIFACT_27B").unwrap_or_else(|_| ARTIFACT_27B.to_owned());
-    let dir = std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(FLASH_NEXT_DIR), PathBuf::from);
-    let flash_next = dir.join(ARTIFACT_FILE_NAME);
-    let companion = ignis_core::flash_next_vision::companion_path(&dir);
+    let (dir, flash_next, family) = support::flash_next_program_model();
+    let model_flash_next = family.model_id();
+    let companion = ignis_core::flash_next_vision::companion_in(&dir);
     for path in [&flash_next, &companion] {
         if !path.exists() && gpu_profile::skip_or_fail(&format!("absent: {}", path.display())) {
             return;
@@ -137,9 +137,9 @@ fn vision_crosses_a_switch_between_the_27b_and_flash_next_and_a_missing_companio
     };
     let mut wrong = Vec::new();
     answers_all(&live, MODEL_27B, &mut wrong);
-    println!("27B -> Flash-Next: {:?}", live.switch_to(&flash_next_s, MODEL_FLASH_NEXT));
-    answers_all(&live, MODEL_FLASH_NEXT, &mut wrong);
-    println!("Flash-Next -> 27B: {:?}", live.switch_to(&artifact_27b, MODEL_27B));
+    println!("27B -> {model_flash_next}: {:?}", live.switch_to(&flash_next_s, model_flash_next));
+    answers_all(&live, model_flash_next, &mut wrong);
+    println!("{model_flash_next} -> 27B: {:?}", live.switch_to(&artifact_27b, MODEL_27B));
     answers_all(&live, MODEL_27B, &mut wrong);
 
     // The same artifact with no companion beside it: hard links to the
@@ -147,7 +147,7 @@ fn vision_crosses_a_switch_between_the_27b_and_flash_next_and_a_missing_companio
     let name = dir.file_name().expect("a directory name").to_string_lossy().into_owned();
     let bare = dir.with_file_name(format!("{name}-no-companion-{}", std::process::id()));
     std::fs::create_dir_all(&bare).expect("the copy's directory");
-    let linked = bare.join(ARTIFACT_FILE_NAME);
+    let linked = bare.join(flash_next.file_name().expect("a file name"));
     for (from, to) in [(flash_next.clone(), linked.clone()), (sidecar_path(&flash_next), sidecar_path(&linked))] {
         std::fs::hard_link(&from, &to)
             .unwrap_or_else(|e| panic!("hard-link {} (one volume with the model directory?): {e}", from.display()));
@@ -156,20 +156,21 @@ fn vision_crosses_a_switch_between_the_27b_and_flash_next_and_a_missing_companio
         let response = reqwest::Client::new()
             .post(format!("{}/v1/models/switch", live.url))
             .header("content-type", "application/json")
-            .body(json!({ "artifact": linked.to_string_lossy(), "model": MODEL_FLASH_NEXT }).to_string())
+            .body(json!({ "artifact": linked.to_string_lossy(), "model": model_flash_next }).to_string())
             .send()
             .await
             .expect("the switch request");
         let status = response.status().as_u16();
         (status, serde_json::from_str::<Value>(&response.text().await.expect("the body")).unwrap_or(Value::Null))
     });
-    println!("switch to Flash-Next without its companion: {refused:?}");
+    println!("switch to {model_flash_next} without its companion: {refused:?}");
     let message = refused.1["error"]["message"].as_str().unwrap_or_default().to_owned();
     // The 27B was never torn down: it answers an image still.
     answers_all(&live, MODEL_27B, &mut wrong);
     let _ = std::fs::remove_dir_all(&bare);
     assert_eq!(refused.0, 409, "{refused:?}");
     assert_eq!(refused.1["error"]["code"], "vision_companion_missing", "{refused:?}");
-    assert!(message.contains(VISION_ARTIFACT_FILE_NAME), "names the file: {message}");
+    let tower = companion.file_name().expect("a file name").to_string_lossy().into_owned();
+    assert!(message.contains(&tower), "names the file: {message}");
     assert!(wrong.is_empty(), "answered wrongly: {wrong:#?}");
 }

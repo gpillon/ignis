@@ -237,16 +237,21 @@ impl ModelLoader for ArtifactLoader {
     /// The load's own prepare-time check of the vision companion
     /// ([`crate::load::check_vision_companion`]), asked early, on the
     /// configuration this switch would load the target with ([`fit_options`],
-    /// which says nothing: the prepare after it logs the fit). Only a
-    /// Flash-Next load with vision on has a companion to check, so the target's
-    /// artifact is read only then: a switch that needs none answers its 202
-    /// without touching the file, which may be slow or never end. A switch
-    /// from a model serving images carries its vision (ADR 0087), so from
-    /// one the header is read to tell a Flash-Next target.
+    /// which says nothing: the prepare after it logs the fit). Only a load
+    /// of a model Flash-Next's program runs with vision on has a companion to
+    /// check, so the target's artifact is read only when one of those would
+    /// load with vision: a switch that needs none answers its 202 without
+    /// touching the file, which may be slow or never end. A switch from a
+    /// model serving images carries its vision (ADR 0087), so from one the
+    /// header is read to tell the target's model.
     fn companion_refusal(&self, target: &ModelSource) -> Option<String> {
-        let (options, _) = fit_options(&self.state.current(), target, ModelFamily::FlashNext, None).ok()?;
-        options.vision.as_ref()?;
+        let running = self.state.current();
+        let sees = |family| fit_options(&running, target, family, None).is_ok_and(|(options, _)| options.vision.is_some());
+        if !ModelFamily::WITH_EXPERTS.iter().any(|&family| sees(family)) {
+            return None;
+        }
         let family = crate::loader::artifact_family(&target.artifact).ok().flatten()?;
+        let (options, _) = fit_options(&running, target, family, None).ok()?;
         crate::load::check_vision_companion(&options, Some(family), &target.artifact).err().map(|refusal| refusal.to_string())
     }
 }
@@ -2263,6 +2268,23 @@ mod tests {
         assert!(width.contains(VISION_ARTIFACT_FILE_NAME) && !width.contains("is missing"), "{width}");
         let missing = ModelSource { artifact: main.path.with_file_name("not-there.ninfer"), model: "other".to_owned() };
         assert_eq!(loader(true).companion_refusal(&missing), None, "a file that is no artifact lacks nothing here; prepare says so");
+    }
+
+    /// GitHub #827: a switch to Qwen4-35B-A3B carries vision as one to
+    /// Flash-Next does, and on the RTX 5090's profile Qwen4-35B-A3B's own is
+    /// on: its companion missing, the switch is refused by its file's name
+    /// before anything is prepared; named off for it, nothing asks for one.
+    // The reduced artifact is the load tests' helper, built without `cuda`.
+    #[cfg(not(feature = "cuda"))]
+    #[test]
+    fn a_switch_to_qwen4_35b_a3b_without_its_companion_is_refused_by_name() {
+        use ignis_artifact::packer::QWEN4_35B_A3B_VISION_ARTIFACT_FILE_NAME;
+        let artifact = crate::load::tests::qwen4_artifact("switch-vision-companion");
+        let target = ModelSource { artifact: artifact.0.clone(), model: "qwen4-35b-a3b".to_owned() };
+        let refusal = ArtifactLoader::new(running_27b(&["--profile", "rtx5090"])).companion_refusal(&target).expect("refused");
+        assert!(refusal.contains(QWEN4_35B_A3B_VISION_ARTIFACT_FILE_NAME) && refusal.contains("Qwen4-35B-A3B"), "{refusal}");
+        let own_off = running_27b(&["--profile", "rtx5090", "--qwen435ba3b-vision-enabled", "false"]);
+        assert_eq!(ArtifactLoader::new(own_off).companion_refusal(&target), None, "named off, no companion to check");
     }
 
     /// `flags` started, fitted to the 27B: the options a 27B serves with.

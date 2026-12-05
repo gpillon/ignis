@@ -825,7 +825,7 @@ container's `frontend/config.json`. What differs from Flash-Next's:
 - **`converter.json` (§9):** a `model` field names the model; the fields that compare with Flash-Next's study (`run6_db`,
   `run8_db`, `run6`, `run6_fp8`, `limit`, `acceptance3.pass`) are null, because it has no such baselines.
 - The G1 fixture (§11) is `g1_qwen4_35b_a3b.json`.
-- The packer's `--family qwen4-35b-a3b` packs it. The vision companion of §14 is Flash-Next's alone.
+- The packer's `--family qwen4-35b-a3b` packs it.
 - **The MTP companion (§13, GitHub #806)** is made the same way, from this checkpoint's own 31 `mtp.*` tensors
   (1.72 GB BF16): `convert_head.py run --model qwen4-35b-a3b`, then `--family mtp`, which takes the identity and
   the sizes from the `--pair-main` container. What differs from Flash-Next's: `model_id` `qwen4-35b-a3b-mtp`,
@@ -842,3 +842,17 @@ container's `frontend/config.json`. What differs from Flash-Next's:
   from `dflash2/config.json` (`ignis_artifact::flash_next::dflash2::Dflash2Geometry`), the layers it reads and whether
   its block is causal among them, refuses a member that is missing or that it does not run by its name, and holds the
   sizes to the main container's. In a `.ignis` model it is the part `dflash2`, loaded on its own.
+
+- **The vision companion (§14, GitHub #827)** is made the same way, `convert.py build --main <this container>`
+  (the tool takes the model from `--main`'s identity), from this checkpoint's own 333 `model.visual.*` tensors.
+  They are in four files, one contiguous range in each: 19,850,656 bytes of `model-00011-of-00033`, 188,157,248
+  of `-00031-`, 383,602,880 of `-00032-` and 301,531,712 of `-00033-`, 893,142,496 bytes in all, pinned by the
+  SHA-256 of the four ranges one after another (`f4a49a20…b964`); the cache's record and the sidecar's `source`
+  list them as `files` (`{file, offset, bytes}`) where Flash-Next's one range is `file` and `offset`, and
+  `--weights-dir` names a folder of files somebody downloaded, a whole one read instead of the hub's. What
+  differs from Flash-Next's: `model_id` `qwen4-35b-a3b-vision`, `weights_id` `vision-w8-bf16-849378c`, file
+  `qwen4_35b_a3b_vision-v2.ninfer`, the merger's fc2 `[2048, 4608]` and its bias `[2048]`, every matrix W8 as
+  §14.3's; payload 478,937,440 bytes. Built from the pinned revision: 479,992,064 bytes, SHA-256
+  `a4bddca3…2acf`, its sidecar 2,211 bytes. The packer's `--family flash-next-vision` takes the companion's
+  identity, widths and file name from the `--pair-main` container; the load opens only the companion of the
+  main container's model, and refuses another model's by name. In a `.ignis` file it is the part `vision`.

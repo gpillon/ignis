@@ -1,13 +1,13 @@
 ---
 title: "Vision"
-description: "The vision tower of either text model: on, off, its token budget, and where it lives."
+description: "The vision tower of each text model: on, off, its token budget, and where it lives."
 sidebar:
   order: 10
 ---
 
 | Flag | Env | Default | Meaning |
 |---|---|---|---|
-| `--vision-enabled` | `IGNIS_VISION_ENABLED` | off; on for the 27B under the `rtx5090`, `rtxpro6000`, `rtx-16gb` and `rtx-24gb` profiles, off for Flash-Next under every one (`--vision-enabled` turns it on for both and `--qwen38flashnext-vision-enabled` for Flash-Next alone; `--vision-enabled false` turns it off for both; a switch carries the vision of the model it replaces, [Flash-Next](#flash-next)) | Load the vision tower and reserve its workspace. Flash-Next's tower is its vision companion's, beside the artifact ([Flash-Next](#flash-next)). Without it every `image_url` part is refused with `vision_disabled`, whatever the artifact holds. |
+| `--vision-enabled` | `IGNIS_VISION_ENABLED` | off; on for the 27B under the `rtx5090`, `rtxpro6000`, `rtx-16gb` and `rtx-24gb` profiles and for Qwen4-35B-A3B under `rtx5090` (from 0.11.3), off for Flash-Next under every one (`--vision-enabled` turns it on for every model, `--qwen38flashnext-vision-enabled` for Flash-Next alone and `--qwen435ba3b-vision-enabled` for Qwen4-35B-A3B alone; `--vision-enabled false` turns it off for every model; a switch carries the vision of the model it replaces, [Flash-Next](#flash-next)) | Load the vision tower and reserve its workspace. Flash-Next's and Qwen4-35B-A3B's towers are their vision companions', beside the artifact or a part of its `.ignis` file ([Flash-Next](#flash-next), [Qwen4-35B-A3B](#qwen4-35b-a3b)). Without it every `image_url` part is refused with `vision_disabled`, whatever the artifact holds. |
 | `--vision-max-tokens <n>` | `IGNIS_VISION_MAX_TOKENS` | `32768` with `--vision-enabled` (`4096` under the `rtx-16gb` profile) | Merged vision tokens per request, 1..1,048,576. An image whose natural size is past the cap is downscaled to fit (aspect ratio kept, one token = 32 x 32 pixels), not refused, unless its aspect ratio is too extreme for the cap (a side cannot go below 32 pixels); the request log reports both sizes, `media.vision_tokens` (admitted) and `media.natural_vision_tokens` ([telemetry](../guides/telemetry.md)). Several images whose total is past the cap, or past the 256 MiB media byte budget, are not refused: the oldest are dropped, a block of images holding half the cap at a time, and the model reads `[image omitted: past this request's vision budget]` where each was, so a harness that resends an agent's whole image history every turn keeps its session and its prefix reuse ([ADR 0102](../../adr/0102-a-request-whose-images-pass-the-vision-budget-together-drops-its-oldest-a-block-at-a-time-as-text.md)); the request log counts them, `media.dropped_items` ([telemetry](../guides/telemetry.md)). |
 | `--vision-embedding-pool-mib <n>` | `IGNIS_VISION_EMBEDDING_POOL_MIB` | one envelope-wide embedding | Encoded images kept for reuse across requests, 1..65536, counted where `--vision-residency` puts the pool ([below](#where-the-vision-tower-and-the-embedding-pool-live)). |
 | `--vision-residency <host\|device>` | `IGNIS_VISION_RESIDENCY` | `host`; `device` under `rtxpro6000` | Needs `--vision-enabled`. Where the vision tower's weights and the embedding pool live: `device` in VRAM, `host` in pinned host RAM, the weights copied to the GPU for each image ([below](#where-the-vision-tower-and-the-embedding-pool-live)). Read at load: a change takes effect at the next one. |
@@ -30,8 +30,8 @@ image encoder sets that arena's size, and 256 bytes of a round's scratch at
 eight lanes. Flash-Next's MTP head drafts after images too
 ([Flash-Next](#flash-next)).
 
-These settings are the 27B's and Flash-Next's. Qwen4-35B-A3B (from 0.11.3) takes
-no images and ignores them.
+These settings are every text model's: the 27B's, Flash-Next's and, from 0.11.3,
+Qwen4-35B-A3B's ([Qwen4-35B-A3B](#qwen4-35b-a3b)).
 
 ## Flash-Next
 
@@ -50,17 +50,18 @@ vision switches to Flash-Next with vision on, at Flash-Next's own vision
 settings, unless vision is named off for Flash-Next itself
 (`--qwen38flashnext-vision-enabled false`, its env var or its section of the
 config file), which wins ([Model switching](../api/model-switching.md)).
-The profile's residency is both models': `host` under `rtx5090`,
+The profile's residency is every model's: `host` under `rtx5090`,
 `device` under `rtxpro6000`. Every vision and media field also has a form for
 one model alone, which needs that model's vision on:
 `--qwen38flashnext-vision-enabled --qwen38flashnext-vision-residency device`,
 or `vision: { qwen38flashnext: { enabled: true, residency: device } }` in a
 config file. Named for a model whose vision is off, such a form is refused,
-naming the model. One named for both models (`--vision-max-tokens`, `make
-VISION_MAX_TOKENS=…`) is refused only when vision is off for both; otherwise
+naming the model. One named for every model (`--vision-max-tokens`, `make
+VISION_MAX_TOKENS=…`) is refused only when vision is off for all; otherwise
 it applies to the models with vision on, which the start's
 `ignis.config.vision_options` line names (`applies_to`, and `vision_off` for
-the others): under a built-in profile, the 27B alone.
+the others): under a built-in profile, the 27B, and under `rtx5090`
+Qwen4-35B-A3B too.
 
 With vision on, a Flash-Next start opens the companion and holds it to the main
 container it was built for (the pair its sidecar records), its merger's width to
@@ -114,6 +115,59 @@ retained slot, to KV-RAM and back.
 
 The reasons are in
 [ADR 0087](../../adr/0087-flash-nexts-vision-encoder-ships-in-a-companion-container-and-encodes-in-memory-its-prefill-already-reserves.md).
+
+## Qwen4-35B-A3B
+
+From 0.11.3 Qwen4-35B-A3B takes images as Flash-Next does, through the same
+requests, limits and media cache. A picture reaches the model as its own
+encoder writes it, `<|vision_start|><|image_pad|><|vision_end|>` where the
+picture stands in the message, a tool result's included; the text around it
+keeps its own tokens, so a placeholder a message quotes stays text. Its vision
+tower is its own, the 27B's shape retrained with the model, its merger writing
+2,048 columns: the `vision` part of the model's `.ignis` file, or beside a
+`.ninfer` artifact `qwen4_35b_a3b_vision-v2.ninfer` (480 MB), every matrix
+8-bit as Flash-Next's.
+
+Under the `rtx5090` profile its vision is on, in its own `qwen435ba3b` section,
+with the profile's `host` residency; elsewhere it is off until
+`--vision-enabled` or `--qwen435ba3b-vision-enabled` (env
+`IGNIS_QWEN435BA3B_VISION_ENABLED`, `vision.qwen435ba3b.enabled` in a config
+file) turns it on, and every vision and media field has its
+`--qwen435ba3b-…` form. A switch to it carries the vision of the model it
+replaces, as to Flash-Next ([Model switching](../api/model-switching.md)).
+With vision on, a start opens the tower and holds it to the artifact it was
+built for: a missing tower, or one of another model, refuses the start before
+anything loads, naming the file
+([troubleshooting](../troubleshooting.md#flash-next-refuses-the-start-for-its-vision-companion)),
+and a switch with a `409 vision_companion_missing` before the model serving is
+unloaded. With vision off nothing asks for the tower, and a `.ignis` file
+without its `vision` part loads as it is.
+
+What it costs, on the RTX 5090 at the profile's 1,048,576-token context:
+
+- **No VRAM under `host`.** Every expert is on the card, so there is no staging
+  ring: an image is encoded in the prefill scratch the long context already
+  reserves, idle while an image encodes, and that holds the processor's whole
+  16,384 tokens (4096 x 4096 pixels) at any prefill chunk. The VRAM plan is a
+  text load's line for line; the `ignis.runtime.flash_next_plan` event names
+  the bound as `vision_item_max_tokens`. At a shorter context the scratch is
+  smaller, and a larger image is shrunk to what it holds, aspect kept, so the
+  bound falls with the context (about a tenth of it at 40,960 tokens and
+  1,024-token chunks); `device` raises it, needing no staging slots in the
+  scratch. A short context with narrow chunks can hold no image at all under
+  `host`: the start is then refused, naming the prefill scratch. Under
+  `device` the tower (479 MB) and the embedding pool (128 MiB at the default
+  32,768-token envelope) come out of the KV pool.
+- **Host RAM under `host`**: the tower's 480 MB (480,194,560 bytes with its
+  page padding) and the embedding pool at 2,048 columns, 128 MiB at the
+  default envelope, two lines of the start's host plan.
+- **No decode speed** with no image in flight: within 1% of a start without
+  vision, at one lane and at three.
+
+A conversation about an image reuses its prompt and its encoding, its next
+turn resuming past the picture, and the MTP head drafts after images. A video
+is refused with `video_unsupported`, naming the model, as structured output and
+`/v1/decide` are ([Qwen4-35B-A3B](../concepts/models-and-artifacts.md#qwen4-35b-a3b)).
 
 ## Where the vision tower and the embedding pool live
 
