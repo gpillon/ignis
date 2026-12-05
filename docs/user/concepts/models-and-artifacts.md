@@ -194,15 +194,15 @@ with an error that names the model:
 | `/v1/decide`, `locate` questions included | `model_unsupported` |
 
 A conversation's next turn reads only what is new
-([prompt reuse](kv-cache-and-prompt-reuse.md)). Speculative decoding is off until
-you turn it on, and needs the model's
+([prompt reuse](kv-cache-and-prompt-reuse.md)). Speculative decoding needs the model's
 [own MTP companion](speculative-decoding.md#mtp-for-qwen4-35b-a3b).
 
 Its settings are its own: a flag, an env var or a config section named
 `qwen435ba3b` sets a field for it alone
-([per model](../configuration/index.md)). No profile sizes it yet, so a start
-takes the built-in defaults: a context of 40,960 tokens (`--model-max-context`
-raises it, up to the 1,048,576 the model was trained for) and 3 decode lanes.
+([per model](../configuration/index.md)). The `rtx5090` profile sizes it: a context of 1,048,576 tokens, the most the model
+was trained for, 8 decode lanes and [MTP](speculative-decoding.md#mtp-for-qwen4-35b-a3b).
+On any other card a start takes the built-in defaults: a context of 40,960 tokens
+(`--model-max-context` raises it) and 3 decode lanes.
 On a card that cannot hold every expert, the rest sit in host RAM and stream,
 as Flash-Next's do, and a cache below 12 GiB is refused as Flash-Next's is.
 

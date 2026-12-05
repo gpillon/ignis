@@ -237,9 +237,13 @@ pub const NONE_PROFILE: &str = "none";
 /// and the wider scratch costs the expert cache 1.03 GiB against 1,024
 /// (1,100,985,088 bytes, planned on the card on 2026-11-06), so from the ~16.6
 /// GiB measured at 1,024 it keeps ~15.6, above the 15 GiB asked for.
-/// Qwen4-35B-A3B's speculation is off until it is measured on the card; its
-/// `spec` entry is the one place that turns it on and gives it a draft count
-/// (GitHub #806).
+/// Every built-in profile holds Qwen4-35B-A3B's whole n-gram table in RAM where
+/// the host has room for it (`ngram.hot_bytes: auto`, the owner's call): 11.5 GB
+/// that a long prompt would otherwise wait for.
+/// Qwen4-35B-A3B's values are measured on this card (`make bench-qwen4`, GitHub
+/// #807): 8 lanes, its whole trained context, 2,048 tokens a chunk. Its MTP head
+/// drafts 2 tokens, 1.65x speculation off at one lane, 1.44x at two and 1.22x at
+/// four; at eight lanes, which draft nothing, it costs 4-5%.
 ///
 /// `rtxpro6000` is the RTX PRO 6000 Blackwell series (Workstation, Max-Q,
 /// Server Edition: 96 GB each, sm_120, the 5090's architecture). Derived
@@ -391,13 +395,15 @@ const BUILT_IN: &str = r#"{
         },
         "model": {
             "qwen38": { "max_context": 1048576, "prefill_chunk": 2048 },
-            "qwen38flashnext": { "max_context": 589824, "prefill_chunk": 8192 }
+            "qwen38flashnext": { "max_context": 589824, "prefill_chunk": 8192 },
+            "qwen435ba3b": { "max_context": 1048576, "prefill_chunk": 2048 }
         },
         "vision": { "residency": "host", "qwen38": { "enabled": true } },
+        "ngram": { "qwen435ba3b": { "hot_bytes": "auto" } },
         "spec": {
             "qwen38": { "backend": "dflash2", "draft_tokens": 15, "shape_policy": "mixed" },
             "qwen38flashnext": { "decode_lanes": 3 },
-            "qwen435ba3b": { "backend": "off" }
+            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 2, "decode_lanes": 8 }
         }
     },
     "rtxpro6000": {
@@ -421,6 +427,7 @@ const BUILT_IN: &str = r#"{
             "qwen38flashnext": { "prefill_chunk": 2048 }
         },
         "vision": { "max_tokens": 4096, "residency": "host", "qwen38": { "enabled": true } },
+        "ngram": { "qwen435ba3b": { "hot_bytes": "auto" } },
         "spec": {
             "qwen38": { "backend": "dflash2", "draft_tokens": 7, "decode_lanes": 2, "draft_head": "auto" }
         }
@@ -434,6 +441,7 @@ const BUILT_IN: &str = r#"{
             "qwen38": { "max_context": 131072, "prefill_chunk": 512, "prefill_chunk_solo": 512 }
         },
         "vision": { "max_tokens": 4096, "residency": "host", "qwen38": { "enabled": true } },
+        "ngram": { "qwen435ba3b": { "hot_bytes": "auto" } },
         "spec": {
             "qwen38": { "backend": "mtp", "draft_tokens": QWEN38_MTP_DEFAULT_DRAFT_TOKENS, "decode_lanes": 1 }
         }
@@ -450,6 +458,7 @@ const BUILT_IN: &str = r#"{
             "qwen38": { "retained_device": RTX_24GB_RETAINED_DEVICE_SLOTS }
         },
         "vision": { "residency": "host", "qwen38": { "enabled": true } },
+        "ngram": { "qwen435ba3b": { "hot_bytes": "auto" } },
         "spec": {
             "qwen38": { "backend": "dflash2", "draft_tokens": 7 }
         }
@@ -987,6 +996,25 @@ mod tests {
             held.push(name);
         }
         assert_eq!(held, ["rtx-12gb", "rtx-16gb", "rtx-24gb", "rtxpro6000"], "the profiles held");
+    }
+
+    /// The owner's call for Qwen4-35B-A3B: its whole n-gram table in RAM where
+    /// the host has room, under every built-in profile. Flash-Next keeps its
+    /// own default where a profile gives none, and the 27B passes the value over.
+    #[test]
+    fn every_built_in_profile_holds_qwen4s_ngram_table_in_ram() {
+        use super::super::source::{resolve_settings, Fit, Sources};
+        use ignis_core::compute::ModelFamily::{FlashNext, Qwen38_27b, Qwen4_35bA3b};
+
+        let hot = |profile: &Layer, family| {
+            let sources = Sources { profile: profile.clone(), ..Sources::default() };
+            resolve_settings(&sources, Some(family), Fit::Start).unwrap().settings.ngram.hot_bytes.map(|bytes| bytes.to_string())
+        };
+        for (name, profile) in built_in() {
+            assert_eq!(hot(&profile, Qwen4_35bA3b).as_deref(), Some("auto"), "{name}");
+            assert_eq!(hot(&profile, Qwen38_27b), None, "{name}");
+        }
+        assert_eq!(hot(&built_in()["rtx5090"], FlashNext), None, "Flash-Next's 1 GiB default on the 5090");
     }
 
     /// The 27B started under `rtxpro6000` takes the profile's Flash-Next-only

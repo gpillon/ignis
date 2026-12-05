@@ -2850,6 +2850,24 @@ fn a_draft_setting_named_with_no_backend_is_taken_where_a_backend_runs_and_ignor
     }
 }
 
+/// A window named for every model, past what the head a profile gives one model
+/// can draft, is another model's: the start resolves, a switch to that model
+/// drops it, and a start for that model refuses it by name.
+#[test]
+fn a_window_for_the_27b_leaves_a_profiles_mtp_head_its_own() {
+    for (profile, family, section) in [("rtx5090", ModelFamily::Qwen4_35bA3b, "qwen435ba3b"), ("rtxpro6000", ModelFamily::FlashNext, "qwen38flashnext")] {
+        let started = config(&["--profile", profile, "--spec-draft-tokens", "10"]);
+        assert_eq!(started.for_family(ModelFamily::Qwen38_27b).unwrap().speculation.unwrap().draft_tokens(), 10, "{profile}");
+        let (switched, dropped) = fit_to_family(&started, family).unwrap_or_else(|e| panic!("{profile}: {e}"));
+        assert_eq!(switched.speculation, Some(mtp(FLASH_NEXT_DEFAULT_DRAFT_TOKENS)), "{profile}");
+        assert!(dropped.contains(&"--spec-draft-tokens".to_string()), "{profile}: {dropped:?}");
+        let refused = started.for_family(family).expect_err("named for this load").0;
+        assert!(refused.contains("--spec-draft-tokens 10") && refused.contains("1..=7"), "{refused}");
+        let written = file::generated_document(&started);
+        assert_eq!(written["spec"][section]["draft_tokens"], FLASH_NEXT_DEFAULT_DRAFT_TOKENS, "{profile}: {}", written["spec"]);
+    }
+}
+
 /// GitHub #729: an MTP head drafts with none of DFlash2's own settings, so
 /// each of them named beside `mtp`, at any value, is ignored: the 27B's head
 /// loads as `mtp` alone loads it, at its default window and at a named one,
@@ -5610,10 +5628,10 @@ fn qwen4_35b_a3b_has_settings_of_its_own() {
 
 /// GitHub #806: Qwen4-35B-A3B drafts with its own MTP head when one is named,
 /// for it or for every model, at the window and the row budget given for it.
-/// No built-in profile turns it on: the gain is not measured yet, and the
-/// `rtx5090` profile's `spec.qwen435ba3b` is where its result goes.
+/// The `rtx5090` profile turns it on at 2 drafts and 8 lanes, as measured
+/// (GitHub #807); no other built-in profile does.
 #[test]
-fn qwen4_35b_a3b_drafts_with_its_own_head_when_named_and_no_profile_turns_it_on() {
+fn qwen4_35b_a3b_drafts_with_its_own_head_when_named_or_under_the_rtx5090_profile() {
     let qwen4 = ModelFamily::Qwen4_35bA3b;
     let head = |tokens| Some(Speculation::new(SpeculativeBackend::Mtp, tokens).unwrap());
     for name in profile::built_in().keys() {
@@ -5622,12 +5640,15 @@ fn qwen4_35b_a3b_drafts_with_its_own_head_when_named_and_no_profile_turns_it_on(
             all.extend_from_slice(flags);
             config(&all).for_family(qwen4).unwrap_or_else(|e| panic!("{all:?}: {e}"))
         };
-        assert_eq!(started(&[]).speculation, None, "{name}");
+        let measured = name == "rtx5090";
+        assert_eq!(started(&[]).speculation, if measured { head(2) } else { None }, "{name}");
         assert_eq!(started(&["--spec-backend", "mtp"]).speculation, head(FLASH_NEXT_DEFAULT_DRAFT_TOKENS), "{name}");
         let own = started(&["--qwen435ba3b-spec-backend", "mtp", "--qwen435ba3b-spec-draft-tokens", "3", "--qwen435ba3b-spec-draft-rows", "6"]);
         assert_eq!((own.speculation, own.draft_rows), (head(3), Some(6)), "{name}");
     }
-    assert!(config(&["--profile", "rtx5090"]).for_family(qwen4).unwrap().speculation_off, "off by name, where its result goes");
+    let measured = config(&["--profile", "rtx5090"]).for_family(qwen4).unwrap();
+    assert_eq!((measured.max_context, measured.prefill_chunk), (1_048_576, 2048));
+    assert!(config(&["--profile", "rtx5090", "--qwen435ba3b-spec-backend", "off"]).for_family(qwen4).unwrap().speculation_off);
     let flash_nexts = config(&["--profile", "rtx5090", "--qwen38flashnext-spec-draft-rows", "6"]);
     assert_eq!(flash_nexts.for_family(qwen4).unwrap().draft_rows, None, "Flash-Next's rows are its own");
     let err = config(&["--spec-backend", "mtp", "--spec-draft-tokens", "0"]).for_family(qwen4).expect_err("the head drafts 1..=7").0;

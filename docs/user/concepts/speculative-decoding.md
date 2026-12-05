@@ -476,9 +476,12 @@ its own MTP head too: one layer, like Flash-Next's, in a companion container
 beside the artifact, `qwen4_35b_a3b_mtp_3p0-v2.ninfer`. Nothing downloads it yet,
 as nothing downloads the artifact.
 
-It is **off until you turn it on** with `--spec-backend mtp`. How much it helps
-has not been measured yet, so no profile turns it on. A load without speculation
-never opens the companion. A load with it refuses, by name, a companion that is
+The `rtx5090` profile turns it on, at 2 draft tokens: on that card it decodes
+1.65 times as fast as speculation off at one lane, 1.44 at two and 1.22 at four,
+and 4-5% slower with all eight lanes busy, where it drafts nothing. On any other
+card it is **off until you turn it on** with `--spec-backend mtp`, and
+`--spec-backend off` turns it off. A load without speculation never opens the
+companion. A load with it refuses, by name, a companion that is
 missing, is another model's, or was made for another copy of the artifact.
 
 It takes the same settings as Flash-Next's: 1 to 7 draft tokens (2 when you name

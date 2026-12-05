@@ -98,6 +98,12 @@ The default: a 32 GB RTX 5090.
 | VRAM headroom | 1,200 MiB | 1,536 MiB (the default) |
 | Pinned hot experts | not applicable | 2 GiB |
 
+Qwen4-35B-A3B (from 0.11.3) runs here at a context of 1,048,576 tokens, with 8
+lanes, 2,048 tokens a prefill chunk and MTP at 2 draft tokens, as measured on the
+card ([speculative decoding](speculative-decoding.md#mtp-for-qwen4-35b-a3b)). Every
+built-in profile keeps its whole n-gram table in RAM when the host has the room
+([n-gram cache](../configuration/ngram-cache.md)).
+
 Why each:
 
 - **The 27B's context and headroom.** The profile asks for 1,048,576 tokens,
