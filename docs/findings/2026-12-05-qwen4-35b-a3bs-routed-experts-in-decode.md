@@ -98,6 +98,16 @@ takes 67.5), so fewer of its rows are wasted and the served gain (13%) is below 
   requests. The served comparison of builds is #810's bench, not this finding's.
 - The 16 GB line ran with most of a round in residency's copies (3.3 ms a token), where the kernel's gain is noise.
 
+## The staged route, tried after
+
+The staged kernel beat the selected route at one to four rows in the bench (25.5 against 28.5 us a layer at three rows) and moves the output bits, so
+it was tried under #810's gates, on 2026-12-05, as a route for every width the decode takes (launches of at most four rows past four), held to the
+register kernel's results within float rounding (worst relative L2 3.4e-05 at one to four tokens). It fails the first gate, ADR 0056's: with the
+MTP head, two lanes of four columns at a budget of eight rows keep only 16 teacher-forced rows where the test needs them, because the text with
+drafting leaves the text without it; the selected route passes the same test with 44 rows. So it is dropped before its quality and speed gates,
+and no product code changes (branch `824-staged`, not merged). A decode kernel that moves bits must keep a lane's answer independent of how many
+rows its rounds carry, which neither this route nor #821's tensor cores do.
+
 ## Follow-ups
 
 - [GitHub #824](https://github.com/gpillon/ignis/issues/824): the served table of the builds.
