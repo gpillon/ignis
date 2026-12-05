@@ -265,16 +265,16 @@ def measures(served, reference, centre, other=None):
     return out
 
 
-def bar(flash_next, qwen27b, seed=BOOTSTRAP_SEED, resamples=BOOTSTRAP_RESAMPLES, families=(FLASH_NEXT, QWEN27B)):
-    """Flash-Next's per-image errors against the 27B's on the images both have (`{id: measures}` each), or those
-    of `families`' first against its second: the mean paired difference of `rel_l2`, its bootstrap interval, and
-    the pooled errors and their ratio."""
+def bar(ours, theirs, seed=BOOTSTRAP_SEED, resamples=BOOTSTRAP_RESAMPLES, families=(FLASH_NEXT, QWEN27B)):
+    """`families`' first's per-image errors (`ours`) against its second's (`theirs`), Flash-Next's against the
+    27B's unless given, on the images both have (`{id: measures}` each): the mean paired difference of `rel_l2`,
+    its bootstrap interval, and the pooled errors and their ratio."""
     (first, _), (second, short) = BAR_NAMES[families[0]], BAR_NAMES[families[1]]
-    ids = sorted(set(flash_next) & set(qwen27b))
+    ids = sorted(set(ours) & set(theirs))
     if not ids:
         raise Refused("no image both families encoded")
-    a = np.array([flash_next[i]["rel_l2"] for i in ids])
-    b = np.array([qwen27b[i]["rel_l2"] for i in ids])
+    a = np.array([ours[i]["rel_l2"] for i in ids])
+    b = np.array([theirs[i]["rel_l2"] for i in ids])
     d = a - b
     rng = np.random.default_rng(seed)
     draws = rng.integers(0, len(ids), size=(resamples, len(ids)))
@@ -286,8 +286,8 @@ def bar(flash_next, qwen27b, seed=BOOTSTRAP_SEED, resamples=BOOTSTRAP_RESAMPLES,
             f"{first}_lower_on": int(np.sum(d <= 0)),
             "bootstrap": {"low": float(np.percentile(means, 2.5)), "high": float(np.percentile(means, 97.5)),
                           "resamples": resamples, "seed": seed},
-            f"{first}_pooled_rel_l2": pooled(flash_next), f"{second}_pooled_rel_l2": pooled(qwen27b),
-            "pooled_ratio": pooled(flash_next) / pooled(qwen27b),
+            f"{first}_pooled_rel_l2": pooled(ours), f"{second}_pooled_rel_l2": pooled(theirs),
+            "pooled_ratio": pooled(ours) / pooled(theirs),
             f"{first}_at_most_{short}": bool(d.mean() <= 0)}
 
 

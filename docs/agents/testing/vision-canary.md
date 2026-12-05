@@ -96,8 +96,8 @@ make start VISION=1 IDLE_UNLOAD=0 LOOP_GUARD=off
 $PY -I tools/vision-known-answers/score.py run --url http://127.0.0.1:8000 --images $W/known \
   --label qwen27b --out $W/known-runs
 make stop
-$PY -I tools/vision-known-answers/score.py compare --flash-next $W/known-runs/flash-next.jsonl \
-  --qwen27b $W/known-runs/qwen27b.jsonl --out $W/known-runs/compare.json
+$PY -I tools/vision-known-answers/score.py compare --first $W/known-runs/flash-next.jsonl \
+  --second $W/known-runs/qwen27b.jsonl --out $W/known-runs/compare.json
 
 # 4. The decode gate (GPU, ~30 minutes): four legs, vision the only difference,
 #    the context pinned so no leg adapts it and the VRAM budget so no leg plans
@@ -175,6 +175,11 @@ Qwen4-35B-A3B's tower is checked as Flash-Next's was, by the same tools, with
 Flash-Next's figures of #560 as the bar: its GPU tests are Flash-Next's, which
 take the model `IGNIS_FLASH_NEXT_DIR` names, and its tower is compared on the
 same 32 images against Flash-Next's record, so Flash-Next is not loaded again.
+`IGNIS_FLASH_NEXT_DIR` names the directory of whichever model these tests of
+Flash-Next's program load, either model's. `IGNIS_QWEN4_DIR` names
+Qwen4-35B-A3B's directory alone, for the tests that run it in a leg of its own
+beside Flash-Next's (`kv_disk_gpu`, `qwen4_acceptance_gpu`, and
+`flash_next_reuse_gpu` in `ignis-runtime`).
 
 ```bash
 PY=F:/ai/ngram-venv/Scripts/python.exe; W=H:/qwen4-vision-827; M=F:/ai/models/Qwen4-35B-A3B-ignis
@@ -198,8 +203,8 @@ make start MODEL=qwen4-35b-a3b ARTIFACT=$M/qwen4_35b_a3b_trellis_3p0-v2.ninfer I
 $PY -I tools/vision-known-answers/score.py run --url http://127.0.0.1:8000 --images H:/fn-vision-560/known \
   --label qwen4 --out $W/known-runs
 make stop
-$PY -I tools/vision-known-answers/score.py compare --flash-next $W/known-runs/qwen4.jsonl \
-  --qwen27b H:/fn-vision-560/known-runs/flash-next.jsonl --names qwen4,flash_next --out $W/known-runs/vs-flash-next.json
+$PY -I tools/vision-known-answers/score.py compare --first $W/known-runs/qwen4.jsonl \
+  --second H:/fn-vision-560/known-runs/flash-next.jsonl --names qwen4,flash_next --out $W/known-runs/vs-flash-next.json
 
 # The decode gate: four starts, off on on off, its own vision flag the one difference, the VRAM budget pinned.
 # A pinned budget is refused beside a headroom of the config file, any model's: --config names a file of the
