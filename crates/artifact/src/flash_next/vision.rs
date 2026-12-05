@@ -131,10 +131,7 @@ pub fn scope(tower: &VisionTower) -> Vec<InventoryEntry> {
 /// is kept: beside it, under the model's own name for it. A `.ignis` model's
 /// tower is a part of its own file.
 pub fn companion_path(artifact: &Path, main: &Reader) -> Result<PathBuf> {
-    if main.model().is_some() {
-        return Ok(artifact.to_path_buf());
-    }
-    Ok(artifact.with_file_name(Companion::of(&main.identity().model_id)?.file_name))
+    super::companion_path(artifact, main, |model| Ok(Companion::of(model)?.file_name))
 }
 
 /// The companion's sidecar `pair.main` against the opened main container

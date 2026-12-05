@@ -1078,8 +1078,8 @@ async fn under_auto_a_24gb_card_runs_rtx_24gb_and_the_config_says_so() {
         assert_eq!(qwen.0["prefill_chunk_solo"], 2048, "the profile pins the 27B's to its chunk: {document}");
         assert_eq!((&qwen.1["backend"], &qwen.1["draft_tokens"]), (&json!("dflash2"), &json!(7)), "{band}: {document}");
         assert_eq!(qwen.2["headroom_bytes"], "1200M", "{band}: {document}");
-        // GitHub #557: vision is both models' and on for the 27B alone; its
-        // envelope and residency are both models'.
+        // GitHub #557: vision is each model's, and rtx-24gb turns it on for
+        // the 27B alone; its envelope and residency are every model's.
         let vision = &document["vision"];
         assert_eq!((&vision["qwen38"]["enabled"], &vision["residency"], &vision["max_tokens"]), (&json!(true), &json!("host"), &json!(32768)), "{band}: {document}");
         assert_eq!(vision["enabled"], false, "Flash-Next's stays off: {document}");

@@ -42,7 +42,8 @@ not in its 72 GB container: it ships in a
 which `ignis-server model download qwen3.8-flash-next` fetches with the model.
 The tower has the 27B's shape, retrained with Flash-Next, its merger writing
 Flash-Next's 2,560 columns. Vision stays off on a Flash-Next start unless you
-turn it on: every built-in profile turns it on for the 27B alone, so a
+turn it on: every built-in profile turns it on for the 27B (and `rtx5090` for
+Qwen4-35B-A3B too) and leaves Flash-Next's off, so a
 Flash-Next start holds nothing for it until `--vision-enabled` (or `make
 MODEL=flash-next VISION=1`). A switch is not a start: it carries the vision of
 the model it replaces, so a 27B serving images on its profile's
@@ -161,8 +162,10 @@ What it costs, on the RTX 5090 at the profile's 1,048,576-token context:
 - **Host RAM under `host`**: the tower's 480 MB (480,194,560 bytes with its
   page padding) and the embedding pool at 2,048 columns, 128 MiB at the
   default envelope, two lines of the start's host plan.
-- **No decode speed** with no image in flight: within 1% of a start without
-  vision, at one lane and at three.
+- **Decode speed** with no image in flight, measured over two runs of four
+  starts each (vision off, on, on, off): 99.72% of a start without vision at
+  one lane and 100.29% at three, where the starts without vision alone spread
+  over 1.6% at one lane.
 
 A conversation about an image reuses its prompt and its encoding, its next
 turn resuming past the picture, and the MTP head drafts after images. A video
