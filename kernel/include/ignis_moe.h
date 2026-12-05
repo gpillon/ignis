@@ -149,7 +149,7 @@ int32_t ignis_moe_prepare(const struct ignis_moe_geometry *geometry);
  *                                  hold their weights in registers, two CTAs per SM;
  *   IGNIS_MOE_DECODE_SELECTED  (3) REGISTERS' work units, each expert's on the tokens that selected
  *                                  it only, so its rotations, sums and SwiGLU skip the other rows
- *                                  (GitHub #824): REGISTERS' bits.
+ *                                  (GitHub #824): REGISTERS' bits; below 3 tokens it is REGISTERS.
  * The routes differ only in where partial sums are rounded (fp32 inside a work item, exact fixed
  * point across items), within the same fp64 bounds; SELECTED computes REGISTERS' bits. A captured
  * graph keeps the kernel it was captured with. Flash-Next loads REGISTERS (the staged kernel

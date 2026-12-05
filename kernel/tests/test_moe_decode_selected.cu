@@ -7,7 +7,8 @@
 // arrival's SwiGLU. Only the rows a unit carries change: an expert's units carry the tokens that
 // selected it, compacted, where the register kernel carries every token of the call and drops the
 // others at the end. A row's values do not depend on the unit's other rows, so it claims the
-// register kernel's bits, and every arm here compares accumulators bit for bit:
+// register kernel's bits, and every arm here compares accumulators bit for bit. Below 3 tokens the
+// route launches the register kernel itself, so the widths that exercise it are 3 to 8:
 //
 //   per call     1 to 8 tokens, three routings each: rows sharing none, three and all but one of
 //                their experts with the row before;

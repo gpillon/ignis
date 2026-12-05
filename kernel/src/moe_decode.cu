@@ -43,7 +43,10 @@
 // i-th token (in token order) whose selection holds u, and the work scales with u's own rows. A
 // row's values do not depend on the other rows of its unit (an MMA output element depends on its
 // own row of A only, and each row keeps its own scale), so every value that reaches the output is
-// the bits of the route above (test_moe_decode_selected). At one token the two are one.
+// the bits of the route above (test_moe_decode_selected). Below kSelectedMinTokens tokens the
+// selected route launches the instantiation above, whose bits are the same: there an expert's
+// selecting tokens are most of the call's, and the selected instantiation measured 2-3% slower at
+// one and two tokens on Qwen4-35B-A3B's records (GitHub #824).
 //
 // The <kTrace> instantiation stamps each unit's phases with the global timer into a trace buffer
 // (ignis_moe_experts_decode_trace, moe_trace.h) for the microbenchmark; production launches the
@@ -66,6 +69,7 @@ constexpr int kSplitK = kHidden / kDecodeSplits;  // the k range of every unit, 
 static_assert(kSplitK == kInter, "gate/up and down units are one shape");
 constexpr int kKTiles = kSplitK / 16;              // 40 on Flash-Next
 constexpr int kAStride = kSplitK + 8;              // fp16 per A row, padded off the bank stride
+constexpr int kSelectedMinTokens = 3;              // the selected route's narrowest call on <kSelected>
 
 struct Shared {
   int n_unique;
@@ -470,7 +474,7 @@ int32_t experts_decode(const char *op, const void *x, uint32_t tokens, const int
     return decode_staged(launch.staged_grid, p.x, p.tokens, ids, weights, slots, p.counters, p.cap, p.gate_up, p.acc,
                          trace, s);
   }
-  const bool selected = workspace->decode_route == IGNIS_MOE_DECODE_SELECTED;
+  const bool selected = workspace->decode_route == IGNIS_MOE_DECODE_SELECTED && p.tokens >= kSelectedMinTokens;
   if (trace != nullptr) {
     if (launch.grid > IGNIS_MOE_TRACE_CTAS) return fail(std::string(op) + ": the grid has more CTAs than the trace holds");
     if (selected) {
