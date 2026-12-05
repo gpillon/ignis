@@ -640,6 +640,20 @@ int main() {
     vision.vision_residency = IGNIS_VISION_RESIDENCY_HOST;
     vision.vision_item_max_tokens = 64;
     check(item_bound(&vision) == "(planned)" && item == 64, "an item bound the scratch holds is kept");
+    // GitHub #827: a prefill scratch that holds no item's encode with the tower's staging slots is
+    // refused naming the scratch and the ways out, not a model: the rule is every model's that
+    // Flash-Next's program runs. A 128-token chunk at 4,096 tokens of context, no ring.
+    item = 0;
+    const int32_t starved_rc = ignis_model_plan_vision_item_max_tokens(
+        tensors.data(), tensors.size(), &topology, 128, 4096, IGNIS_KV_FORMAT_HQ_E8_2B, &vision, 0, &item);
+    const std::string starved =
+        starved_rc == 0 ? "(planned, " + std::to_string(item) + " tokens)" : std::string(ignis_model_last_error());
+    check(starved.rfind("ignis_model_load: the prefill scratch of ", 0) == 0 &&
+              starved.find(" bytes holds no media item's encode with the vision tower's staging slots -- a wider "
+                          "--model-prefill-chunk, or the tower in VRAM (--vision-residency device)") !=
+                  std::string::npos,
+          "a prefill scratch that holds no item is refused naming it and the ways out: got \"" + starved + "\"");
+    std::printf("  a 128-token chunk at 4,096 tokens of context, residency host, no ring: %s\n", starved.c_str());
     tensors = text_tensors;
     check(item_bound(nullptr) == "(planned)" && item == 0, "no vision, no item bound");
     ignis_model_load_options readouts{};
