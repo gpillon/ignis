@@ -42,7 +42,9 @@ Before, the head and its pick were 58% of the MTP head's drafting graph and 37% 
 shorter and a DFlash2 round's 206 us; on these six requests the servers committed 2.13 and 2.10 tokens a round with
 the MTP head, 2.77 and 2.76 with DFlash2, the MTP head's loss all on the Japanese request (1.98 to 1.83). The verify
 round's extra columns cost more than the head: a 3-column MTP pass spans 30% more than a plain round and an 8-column
-DFlash2 pass 74% more. The captures after ran with no build beside them; before, another session's cargo build ran.
+DFlash2 pass 74% more. The captures after ran with no build beside them; another session's cargo build ran beside
+both captures before, which agree within 1 us a stage, and the whole head's kernel in the verify pass reads the same
+299 and 325 us in the captures before and after.
 
 **Another open-source engine.** Read in its source (its Qwen4 path; hidden 2,048 and a Q8_0 head; its 2-bit
 screens of the head are gated on the hidden width and, inferred from the gates, built for 2,560, so they do not run for
