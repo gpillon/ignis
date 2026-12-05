@@ -82,8 +82,10 @@ to them for the reasons behind a behaviour.
 
 ## Ahead of the release
 
-The guide describes the latest release: the newest `v*` tag, `git describe
---tags --abbrev=0 --match 'v*'`, which `docs.yml` deploys. A user-visible
+The guide describes the latest release: the newest `vX.Y.Z` tag with no
+prerelease part, `git tag -l 'v*.*.*' --sort=-v:refname | grep -E
+'^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1`, which `docs.yml` deploys (an alpha
+or a beta is a GitHub prerelease, never deployed). A user-visible
 change merged ahead of it is still documented in the same commit, as it will
 ship, and marked **"from X.Y.Z"** wherever a reader of the latest release
 would be misled: the sentence that introduces it on the page that owns it, the
@@ -97,7 +99,8 @@ generated `reference/` none.
   markings already in the README and the guide name it
   (`grep -rni "from 0\." README.md docs/user docs/site`). When none does, ask;
   never infer it from the change.
-- **At release time** the version-bump commit removes that version's markings
+- **At release time** the version-bump commit of the final X.Y.Z, never an
+  alpha's or a beta's, removes that version's markings
   and the clauses about the release before it, so the guide reads as the
   release again (`grep -rni "from X.Y.Z" README.md docs/user docs/site`).
 
