@@ -126,7 +126,10 @@ in `.scratch/822/m5`, one pass each.
 
 - The served table of the coordinator's bench (`822-1-53a4a13e` against `820c-3-e6840d51`) is the measure of record;
   the captures above are one start each, under nsys.
-- The portable route on an RTX 30 or 40 is unchanged and unmeasured here; the tiled route never runs there.
+- The portable route on an RTX 30 or 40 is unchanged and unmeasured here; the tiled route never runs there, and the
+  fallback (a build or card with no image of it) has not run on a real card.
+- Flash-Next is timed at a chunk of 2,048 only; its 512 and 8,192 chunks, and the served identity on the build with the
+  final tile rule (53a4a13e), are left to run (`.scratch/822/gpu-7.sh`).
 - The bench's codes are synthetic; the kernels' time does not depend on the values.
 
 ## Follow-ups
