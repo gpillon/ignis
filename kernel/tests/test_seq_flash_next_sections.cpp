@@ -17,8 +17,14 @@
 // The program writes these sections; here the test writes known bytes into
 // them and moves the frontier by hand, as a program's chunk would.
 //
+// GitHub #816: on a pool built with Qwen4-35B-A3B's DFlash2 drafter its
+// window is one more of them, 10 MiB a slot at the drafter's geometry, and
+// every move above carries it and its frontier; a blob of a pool without the
+// drafter, or with the MTP head's layer, is refused by name, and the reverse.
+//
 // GPU test (ADR 0006): no SKIP_RETURN_CODE, a missing device fails.
 
+#include "dflash2_test_geometry.h"
 #include "ignis_model.h"
 #include "ignis_seq.h"
 #include "ignis_seq_internal.h"
@@ -134,6 +140,206 @@ ignis_seq_pool_spec small_flash_next_spec() {
   spec.retained_slot_count = 1;
   spec.retained_host_slot_count = 1;
   return spec;
+}
+
+// GitHub #816: slot `slot`'s lane of the drafter window, every layer's K then V, as the section packs it.
+std::vector<unsigned char> window_of(const ignis_seq_pool &pool, int32_t slot) {
+  std::vector<unsigned char> out;
+  for (uint32_t layer = 0; layer < pool.dflash2_window->layer_count(); ++layer) {
+    const ninfer::CyclicKVCacheLayerView view = pool.dflash2_window->layer_view(layer);
+    for (const ninfer::Tensor *plane : {&view.k, &view.v}) {
+      const ninfer::Tensor lane = plane->slice(3, slot, 1);
+      const auto bytes = read(lane.data, lane.bytes());
+      out.insert(out.end(), bytes.begin(), bytes.end());
+    }
+  }
+  return out;
+}
+
+void write_window(const ignis_seq_pool &pool, int32_t slot, unsigned char value) {
+  for (uint32_t layer = 0; layer < pool.dflash2_window->layer_count(); ++layer) {
+    const ninfer::CyclicKVCacheLayerView view = pool.dflash2_window->layer_view(layer);
+    const ninfer::Tensor k = view.k.slice(3, slot, 1), v = view.v.slice(3, slot, 1);
+    cudaMemset(k.data, value + 2 * layer, k.bytes());
+    cudaMemset(v.data, value + 2 * layer + 1, v.bytes());
+  }
+}
+
+// What a DFlash2 load's chunk or round leaves: the window's frontier with the sequence's.
+void stand_drafting_at(ignis_seq &seq, uint64_t position) {
+  stand_at(seq, position);
+  seq.dflash2_position = position;
+}
+
+// GitHub #816: the drafter window of Qwen4-35B-A3B's DFlash2 load moves with every other section of
+// its sequence, and its frontier with it; a blob is never read by a pool of another drafter.
+void check_the_drafter_window_travels() {
+  ignis_seq_pool_spec spec = small_flash_next_spec();
+  spec.speculative_backend = IGNIS_SPECULATIVE_DFLASH2;
+  spec.dflash2 = &test_dflash2::kQwen4_35bA3b;
+  ignis_seq_pool *pool = nullptr;
+  if (ignis_seq_pool_create(&spec, &pool) != 0) {
+    check(false, std::string("window: pool create: ") + ignis_seq_last_error());
+    return;
+  }
+  // 5 layers x 2,048 positions x 2 KV heads x 128 x (K + V) in BF16, from the drafter's geometry.
+  check(pool->dflash2_lane_bytes() == 10ull << 20, "window: 10 MiB a slot at Qwen4-35B-A3B's drafter geometry");
+  check(ignis_seq_pool_snapshot_format_version(pool) == kIgnisSeqSnapshotFormatVersionFlashNext,
+        "window: the pool writes Flash-Next's layout");
+
+  ignis_seq *first = nullptr;
+  check(ignis_seq_alloc(pool, 256, &first) == 0, std::string("window: alloc: ") + ignis_seq_last_error());
+  if (first == nullptr) {
+    ignis_seq_pool_free(pool);
+    return;
+  }
+  const int32_t reused = first->slot;
+  write_window(*pool, reused, 0x81);
+  cudaDeviceSynchronize();
+  ignis_seq_release(pool, first);
+  ignis_seq *a = nullptr;
+  check(ignis_seq_alloc(pool, 256, &a) == 0 && a->slot == reused, std::string("window: alloc A: ") + ignis_seq_last_error());
+  if (a == nullptr) {
+    ignis_seq_pool_free(pool);
+    return;
+  }
+  const std::vector<unsigned char> zero = window_of(*pool, a->slot);
+  check(std::all_of(zero.begin(), zero.end(), [](unsigned char b) { return b == 0; }),
+        "window: a slot's window is zero for its next sequence");
+
+  // A at 64 publishes a prefix into the device retained slot, then at 100 captures into the host one.
+  write_state(*pool, a->slot, 0x20);
+  write_window(*pool, a->slot, 0x21);
+  stand_drafting_at(*a, 64);
+  cudaDeviceSynchronize();
+  const std::vector<unsigned char> at_prefix = window_of(*pool, a->slot);
+  ignis_seq_prefix *prefix = nullptr;
+  check(ignis_seq_prefix_publish(pool, a, 64, 0, &prefix) == 0, std::string("window: publish: ") + ignis_seq_last_error());
+  write_state(*pool, a->slot, 0x40);
+  write_window(*pool, a->slot, 0x41);
+  stand_drafting_at(*a, 100);
+  cudaDeviceSynchronize();
+  const std::vector<unsigned char> at_opener = window_of(*pool, a->slot);
+  check(at_opener != at_prefix, "window: A's window moved on past the prefix");
+  ignis_seq_checkpoint *checkpoint = nullptr;
+  check(ignis_seq_checkpoint_capture(pool, a, 100, 1, &checkpoint) == 0,
+        std::string("window: capture: ") + ignis_seq_last_error());
+
+  const auto holds = [&](ignis_seq *s, const std::vector<unsigned char> &window, uint64_t position, const std::string &what) {
+    check(window_of(*pool, s->slot) == window, "window: " + what + " holds the window");
+    check(s->position == position && s->dflash2_position == position,
+          "window: " + what + "'s window stands at its frontier, " + std::to_string(position));
+  };
+  ignis_seq *c = nullptr;
+  check(ignis_seq_alloc_shared(pool, 256, prefix, &c) == 0, std::string("window: claim the prefix: ") + ignis_seq_last_error());
+  if (c != nullptr) {
+    holds(c, at_prefix, 64, "the prefix's claimant (device retained slot)");
+    ignis_seq_release(pool, c);
+  }
+  ignis_seq *d = nullptr;
+  check(ignis_seq_alloc_from_checkpoint(pool, 256, checkpoint, &d) == 0,
+        std::string("window: claim the checkpoint: ") + ignis_seq_last_error());
+  if (d != nullptr) {
+    holds(d, at_opener, 100, "the checkpoint's claimant (host retained slot)");
+    ignis_seq_release(pool, d);
+  }
+
+  // A snapshotted, whole and a window at a time, and the checkpoint's and the prefix's blobs.
+  uint64_t bytes = 0;
+  check(ignis_seq_snapshot_size(pool, a, &bytes) == 0, std::string("window: size: ") + ignis_seq_last_error());
+  std::vector<unsigned char> blob(bytes);
+  check(ignis_seq_snapshot(pool, a, blob.data(), blob.size(), nullptr) == 0,
+        std::string("window: snapshot: ") + ignis_seq_last_error());
+  const auto restored = [&](const std::vector<unsigned char> &from, uint64_t window, const std::string &what) {
+    ignis_seq *r = nullptr;
+    check(ignis_seq_alloc(pool, 256, &r) == 0, "window: alloc for " + what + ": " + ignis_seq_last_error());
+    if (r == nullptr) {
+      return r;
+    }
+    const int32_t rc = window == 0 ? ignis_seq_restore(pool, r, from.data(), from.size(), nullptr)
+                                   : seq_restore_windows(pool, r, from, window);
+    check(rc == 0, "window: " + what + ": " + ignis_seq_last_error());
+    return r;
+  };
+  if (ignis_seq *e = restored(blob, 0, "the whole restore")) {
+    holds(e, at_opener, 100, "a sequence restored whole");
+    ignis_seq_release(pool, e);
+  }
+  for (const uint64_t window : seq_window_sizes()) {
+    const std::string at = " (window " + std::to_string(window) + ")";
+    check(seq_take_windows(pool, blob.size(), window,
+                           [&](unsigned char *dst, uint64_t n, const ignis_seq_transfer &t) {
+                             return ignis_seq_snapshot(pool, a, dst, n, &t);
+                           }) == blob,
+          "window: the windows are the whole snapshot's bytes" + at);
+    if (ignis_seq *w = restored(blob, window, "the windowed restore" + at)) {
+      holds(w, at_opener, 100, "a sequence restored window by window" + at);
+      ignis_seq_release(pool, w);
+    }
+  }
+  uint64_t ckpt_bytes = 0;
+  check(ignis_seq_checkpoint_snapshot_size(pool, checkpoint, &ckpt_bytes) == 0,
+        std::string("window: checkpoint blob size: ") + ignis_seq_last_error());
+  std::vector<unsigned char> ckpt_blob(ckpt_bytes);
+  check(ignis_seq_checkpoint_snapshot(pool, checkpoint, ckpt_blob.data(), ckpt_blob.size(), nullptr) == 0,
+        std::string("window: checkpoint blob: ") + ignis_seq_last_error());
+  if (ignis_seq *f = restored(ckpt_blob, 0, "the checkpoint blob's restore")) {
+    holds(f, at_opener, 100, "the checkpoint's blob");
+    ignis_seq_release(pool, f);
+  }
+  uint64_t prefix_bytes = 0;
+  check(ignis_seq_prefix_snapshot_size(pool, prefix, &prefix_bytes) == 0,
+        std::string("window: prefix blob size: ") + ignis_seq_last_error());
+  std::vector<unsigned char> prefix_blob(prefix_bytes);
+  check(ignis_seq_prefix_snapshot(pool, prefix, prefix_blob.data(), prefix_blob.size(), nullptr) == 0,
+        std::string("window: prefix blob: ") + ignis_seq_last_error());
+  if (ignis_seq *p = restored(prefix_blob, 32ull << 20, "the prefix blob's windowed restore")) {
+    holds(p, at_prefix, 64, "the prefix's blob");
+    ignis_seq_release(pool, p);
+  }
+
+  // A pool of another drafter reads none of it, and none of its blobs is read here.
+  for (const int32_t added : {0, 1}) {
+    const std::string what = added == 0 ? "a pool without a drafter" : "a pool with the MTP head's layer";
+    ignis_seq_pool_spec other_spec = small_flash_next_spec();
+    other_spec.kv_num_layers = kLayers + added;
+    ignis_seq_pool *other = nullptr;
+    if (ignis_seq_pool_create(&other_spec, &other) != 0) {
+      check(false, "window: " + what + ": " + ignis_seq_last_error());
+      continue;
+    }
+    ignis_seq *o = nullptr;
+    check(ignis_seq_alloc(other, 256, &o) == 0, "window: alloc in " + what);
+    if (o != nullptr) {
+      const int32_t into = ignis_seq_restore(other, o, blob.data(), blob.size(), nullptr);
+      const std::string why = ignis_seq_last_error();
+      check(into == IGNIS_SEQ_ERR_BAD_SNAPSHOT &&
+                why.find(added == 0 ? "dflash2 drafter state" : "kv plane count") != std::string::npos,
+            "window: the drafter's blob is refused by name by " + what + ": " + why);
+      stand_at(*o, 100);
+      uint64_t theirs_bytes = 0;
+      check(ignis_seq_snapshot_size(other, o, &theirs_bytes) == 0, "window: size in " + what);
+      std::vector<unsigned char> theirs(theirs_bytes);
+      check(ignis_seq_snapshot(other, o, theirs.data(), theirs.size(), nullptr) == 0, "window: snapshot in " + what);
+      ignis_seq *back = nullptr;
+      check(ignis_seq_alloc(pool, 256, &back) == 0, "window: alloc for a blob of " + what);
+      if (back != nullptr) {
+        const int32_t from = ignis_seq_restore(pool, back, theirs.data(), theirs.size(), nullptr);
+        const std::string refused = ignis_seq_last_error();
+        check(from == IGNIS_SEQ_ERR_BAD_SNAPSHOT &&
+                  refused.find(added == 0 ? "dflash2 drafter state" : "kv plane count") != std::string::npos,
+              "window: a blob of " + what + " is refused by name by the drafter's pool: " + refused);
+        ignis_seq_release(pool, back);
+      }
+      ignis_seq_release(other, o);
+    }
+    ignis_seq_pool_free(other);
+  }
+
+  ignis_seq_checkpoint_release(pool, checkpoint);
+  ignis_seq_release(pool, a);
+  ignis_seq_prefix_release(pool, prefix);
+  ignis_seq_pool_free(pool);
 }
 
 double ms_since(std::chrono::steady_clock::time_point began) {
@@ -576,6 +782,7 @@ int main() {
   ignis_seq_prefix_release(pool, prefix);
   ignis_seq_pool_free(pool);
 
+  check_the_drafter_window_travels();
   check_runs_with_a_gap();
   report_transfer_cost();
   if (g_failed != 0) {

@@ -55,9 +55,10 @@ use crate::{
 };
 
 /// The block before the pool's bytes in a Flash-Next blob: the n-gram
-/// context's token count and tokens, `u32` little-endian, zero-padded to
-/// the pool's own 256-byte section alignment so its blob stays aligned in
-/// the arena. Part of the blob layout the identity's version names
+/// context's token count and tokens, then (GitHub #816) the count and ids of
+/// the drafts the sequence's next verify round takes, `u32` little-endian,
+/// zero-padded to the pool's own 256-byte section alignment so its blob stays
+/// aligned in the arena. Part of the blob layout the identity's version names
 /// (`kIgnisSeqSnapshotFormatVersionFlashNext`): changing it bumps that.
 const CONTEXT_BLOCK_BYTES: usize = 256;
 
@@ -107,8 +108,19 @@ pub struct FlashNextSequence {
     /// Spec flash-next/07: the MTP head's drafts for this sequence's next
     /// verify round, made at the end of its last one; empty after anything
     /// else moved it (a prefill, a one-token round), so that round runs at
-    /// extent 0 and drafts again.
+    /// extent 0 and drafts again. GitHub #816: a DFlash2 load's ride the
+    /// sequence's blob, so a sequence moved and brought back verifies the
+    /// drafts it would have; an MTP load's do not, and that round runs at
+    /// extent 0.
     drafts: Vec<u32>,
+}
+
+impl FlashNextSequence {
+    /// Test-only: the drafts this sequence's next verify round takes.
+    #[doc(hidden)]
+    pub fn pending_drafts(&self) -> &[u32] {
+        &self.drafts
+    }
 }
 
 /// A shared prefix and the n-gram context at its end, which a claimant
@@ -560,20 +572,67 @@ impl FlashNextLeaf {
         CONTEXT_BLOCK_BYTES as u64 + pool_bytes
     }
 
-    /// Write `context` into the block at the head of `dst` and hand back
-    /// the rest, where the pool's blob goes.
-    fn write_context<'a>(context: &NgramContext, dst: &'a mut [u8]) -> Result<&'a mut [u8], i32> {
-        let recent = context.recent();
-        if dst.len() < CONTEXT_BLOCK_BYTES || 4 * (recent.len() + 1) > CONTEXT_BLOCK_BYTES {
-            return Err(leaf_error("snapshot", format!("a {}-byte buffer holds no context block", dst.len())));
+    /// The drafts a blob of `sequence` carries (GitHub #816): its next
+    /// round's on a DFlash2 load, whose drafter made them from the window the
+    /// blob carries too; none on any other, whose blob is what it was.
+    fn carried_drafts<'a>(&self, sequence: &'a FlashNextSequence) -> &'a [u32] {
+        match self.dflash2 {
+            Some(_) => &sequence.drafts,
+            None => &[],
+        }
+    }
+
+    /// Write `context` and `drafts` into the block at the head of `dst` and
+    /// hand back the rest, where the pool's blob goes.
+    fn write_context<'a>(context: &NgramContext, drafts: &[u32], dst: &'a mut [u8]) -> Result<&'a mut [u8], i32> {
+        Self::write_block(context.recent(), drafts, dst)
+    }
+
+    /// [`Self::write_context`] of the context's last tokens `recent`: their
+    /// count and ids, then the drafts' count and ids, the rest zeros.
+    fn write_block<'a>(recent: &[u32], drafts: &[u32], dst: &'a mut [u8]) -> Result<&'a mut [u8], i32> {
+        if dst.len() < CONTEXT_BLOCK_BYTES || 4 * (recent.len() + drafts.len() + 2) > CONTEXT_BLOCK_BYTES {
+            return Err(leaf_error(
+                "snapshot",
+                format!(
+                    "a {}-byte buffer holds no context block of {} tokens and {} drafts",
+                    dst.len(),
+                    recent.len(),
+                    drafts.len()
+                ),
+            ));
         }
         let (block, rest) = dst.split_at_mut(CONTEXT_BLOCK_BYTES);
         block.fill(0);
-        block[..4].copy_from_slice(&(recent.len() as u32).to_le_bytes());
-        for (word, token) in block[4..].chunks_exact_mut(4).zip(recent) {
-            word.copy_from_slice(&token.to_le_bytes());
+        let words = std::iter::once(recent.len() as u32)
+            .chain(recent.iter().copied())
+            .chain(std::iter::once(drafts.len() as u32))
+            .chain(drafts.iter().copied());
+        for (word, value) in block.chunks_exact_mut(4).zip(words) {
+            word.copy_from_slice(&value.to_le_bytes());
         }
         Ok(rest)
+    }
+
+    /// The block at the head of `src`, as [`Self::write_block`] wrote it:
+    /// the context's last tokens, the drafts, and the pool's blob after it.
+    fn read_block(src: &[u8]) -> Result<(Vec<u32>, Vec<u32>, &[u8]), String> {
+        if src.len() < CONTEXT_BLOCK_BYTES {
+            return Err(format!("a {}-byte blob has no context block", src.len()));
+        }
+        let (block, rest) = src.split_at(CONTEXT_BLOCK_BYTES);
+        let word = |i: usize| u32::from_le_bytes(block[4 * i..4 * i + 4].try_into().expect("four bytes"));
+        let count = word(0) as usize;
+        if 4 * (count + 2) > CONTEXT_BLOCK_BYTES {
+            return Err(format!("a context block of {count} tokens"));
+        }
+        let drafts = word(count + 1) as usize;
+        if 4 * (count + drafts + 2) > CONTEXT_BLOCK_BYTES {
+            return Err(format!("a context block of {count} tokens and {drafts} drafts"));
+        }
+        let recent = (1..=count).map(word).collect();
+        let drafted = (count + 2..count + 2 + drafts).map(word).collect();
+        Ok((recent, drafted, rest))
     }
 
     /// The part of a blob window that is the pool's: the window less the
@@ -589,20 +648,11 @@ impl FlashNextLeaf {
         Some(Window { offset: offset - block, bytes: end - offset, blob_bytes: window.blob_bytes - block })
     }
 
-    /// The context in the block at the head of `src`, and the pool's blob
-    /// after it.
-    fn read_context<'a>(&self, src: &'a [u8]) -> Result<(NgramContext, &'a [u8]), String> {
-        if src.len() < CONTEXT_BLOCK_BYTES {
-            return Err(format!("a {}-byte blob has no context block", src.len()));
-        }
-        let (block, rest) = src.split_at(CONTEXT_BLOCK_BYTES);
-        let word = |i: usize| u32::from_le_bytes(block[4 * i..4 * i + 4].try_into().expect("four bytes"));
-        let count = word(0) as usize;
-        if 4 * (count + 1) > CONTEXT_BLOCK_BYTES {
-            return Err(format!("a context block of {count} tokens"));
-        }
-        let recent: Vec<u32> = (1..=count).map(word).collect();
-        Ok((NgramContext::from_recent(self.table.hasher(), &recent)?, rest))
+    /// The context and the drafts in the block at the head of `src`, and
+    /// the pool's blob after it.
+    fn read_context<'a>(&self, src: &'a [u8]) -> Result<(NgramContext, Vec<u32>, &'a [u8]), String> {
+        let (recent, drafts, rest) = Self::read_block(src)?;
+        Ok((NgramContext::from_recent(self.table.hasher(), &recent)?, drafts, rest))
     }
 }
 
@@ -789,7 +839,8 @@ impl StepLeaf for FlashNextLeaf {
         checkpoint: &Self::Checkpoint,
         dst: &mut [u8],
     ) -> Result<(), i32> {
-        let rest = Self::write_context(&checkpoint.context, dst)?;
+        // A checkpoint is taken after a prefill, which leaves no drafts.
+        let rest = Self::write_context(&checkpoint.context, &[], dst)?;
         checkpoint.checkpoint.snapshot_into(rest).map_err(|e| leaf_error("checkpoint snapshot", e.to_string()))
     }
 
@@ -802,18 +853,21 @@ impl StepLeaf for FlashNextLeaf {
     }
 
     fn prefix_snapshot_into(&self, _model: &Self::Model, prefix: &Self::Prefix, dst: &mut [u8]) -> Result<(), i32> {
-        let rest = Self::write_context(&prefix.context, dst)?;
+        // A prefix is published after a prefill, which leaves no drafts.
+        let rest = Self::write_context(&prefix.context, &[], dst)?;
         prefix.prefix.snapshot_into(rest).map_err(|e| leaf_error("prefix snapshot", e.to_string()))
     }
 
     /// ADR 0029's identity (spec flash-next/05): this artifact's content
-    /// hash, the KV format, the Flash-Next pool's own layout version, and no
-    /// drafter. A 27B blob differs in the artifact and the version both.
+    /// hash, the KV format, the Flash-Next pool's own layout version, and
+    /// (GitHub #816) the drafter where it keeps a window in every slot,
+    /// DFlash2's ([`BlobIdentity::of_flash_next_load`]). A 27B blob differs in
+    /// the artifact and the version both.
     fn blob_identity(&self) -> BlobIdentity {
-        BlobIdentity::of_load(
+        BlobIdentity::of_flash_next_load(
             self.artifact_hash,
             self.options.kv_format,
-            None,
+            self.options.speculation,
             self.layout_version.get().copied().unwrap_or(0),
         )
     }
@@ -1022,15 +1076,15 @@ impl StepLeaf for FlashNextLeaf {
     }
 
     fn snapshot_into(&self, _model: &Self::Model, sequence: &Self::Sequence, dst: &mut [u8]) -> Result<(), i32> {
-        let rest = Self::write_context(&sequence.context, dst)?;
+        let rest = Self::write_context(&sequence.context, self.carried_drafts(sequence), dst)?;
         sequence.seq.snapshot_into(rest).map_err(|e| leaf_error("snapshot", e.to_string()))
     }
 
     fn restore_sequence(&self, _model: &Self::Model, sequence: &mut Self::Sequence, src: &[u8]) -> Result<(), i32> {
-        let (context, blob) = self.read_context(src).map_err(|e| leaf_error("restore", e))?;
+        let (context, drafts, blob) = self.read_context(src).map_err(|e| leaf_error("restore", e))?;
         sequence.seq.restore(blob).map_err(|e| leaf_error("restore", e.to_string()))?;
         sequence.context = context;
-        sequence.drafts.clear();
+        sequence.drafts = drafts;
         Ok(())
     }
 
@@ -1050,7 +1104,7 @@ impl StepLeaf for FlashNextLeaf {
         let block = CONTEXT_BLOCK_BYTES as u64;
         if window.offset < block {
             let mut bytes = [0u8; CONTEXT_BLOCK_BYTES];
-            Self::write_context(&sequence.context, &mut bytes)?;
+            Self::write_context(&sequence.context, self.carried_drafts(sequence), &mut bytes)?;
             let take = ((window.offset + window.bytes).min(block) - window.offset) as usize;
             let (head, rest) = std::mem::take(&mut dst).split_at_mut(take);
             head.copy_from_slice(&bytes[window.offset as usize..][..take]);
@@ -1077,9 +1131,9 @@ impl StepLeaf for FlashNextLeaf {
         // landed, so its context changing first is never seen.
         let mut src = src;
         if window.offset == 0 {
-            let (context, rest) = self.read_context(src).map_err(|e| leaf_error("restore window", e))?;
+            let (context, drafts, rest) = self.read_context(src).map_err(|e| leaf_error("restore window", e))?;
             sequence.context = context;
-            sequence.drafts.clear();
+            sequence.drafts = drafts;
             src = rest;
         } else if window.offset < CONTEXT_BLOCK_BYTES as u64 {
             return Err(leaf_error("restore window", format!("a window at {} splits the context block", window.offset)));
@@ -1134,5 +1188,36 @@ mod tests {
             }
             assert_eq!(next, 10_000, "size {size}");
         }
+    }
+
+    /// GitHub #816: the block carries the n-gram context and, after it, the
+    /// drafts the sequence's next verify round takes, so a moved sequence
+    /// verifies the drafts it would have. With none its bytes are the
+    /// context's alone, as before; a block that cannot hold them, or names
+    /// more than it holds, is refused rather than cut or read past.
+    #[test]
+    fn the_block_carries_the_context_and_the_next_rounds_drafts() {
+        let recent = [11u32, 12, 13];
+        let drafts = [7u32, 8, 9, 10, 11, 12, 13];
+        let mut blob = vec![0xEEu8; CONTEXT_BLOCK_BYTES + 8];
+        let rest = FlashNextLeaf::write_block(&recent, &drafts, &mut blob).expect("it fits").len();
+        assert_eq!(rest, 8, "the pool's bytes start past the block");
+        let (got_recent, got_drafts, rest) = FlashNextLeaf::read_block(&blob).expect("it reads");
+        assert_eq!((got_recent.as_slice(), got_drafts.as_slice(), rest.len()), (&recent[..], &drafts[..], 8));
+
+        let mut bare = vec![0xEEu8; CONTEXT_BLOCK_BYTES];
+        FlashNextLeaf::write_block(&recent, &[], &mut bare).expect("no drafts");
+        let mut context_alone = vec![0u8; CONTEXT_BLOCK_BYTES];
+        for (i, word) in [3u32, 11, 12, 13].into_iter().enumerate() {
+            context_alone[4 * i..4 * i + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        assert_eq!(bare, context_alone, "a block with no drafts is the context's alone");
+        assert_eq!(FlashNextLeaf::read_block(&bare).expect("it reads").1, Vec::<u32>::new());
+
+        assert!(FlashNextLeaf::write_block(&recent, &[1; 61], &mut blob).is_err(), "61 drafts and 3 tokens do not fit");
+        FlashNextLeaf::write_block(&recent, &drafts, &mut blob).expect("it fits");
+        blob[16..20].copy_from_slice(&60u32.to_le_bytes());
+        let past = FlashNextLeaf::read_block(&blob).expect_err("a count past the block");
+        assert!(past.contains("60 drafts"), "{past}");
     }
 }

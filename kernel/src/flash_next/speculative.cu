@@ -297,7 +297,8 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
                     "; run it in a one-token round");
     }
     // GitHub #814: its drafter's window holds every position before the frontier, or the round would
-    // draft from a stale one.
+    // draft from a stale one. GitHub #816: every move carries the window and its frontier (a state
+    // section), so a restored or claimed lane stands here as one never moved: no path trails.
     if (fn.dflash2 != nullptr && seq->dflash2_position != seq->position) {
       return refuse("the lane's DFlash2 window stands at " + std::to_string(seq->dflash2_position) +
                     ", not at its frontier " + std::to_string(seq->position) + at);
