@@ -148,6 +148,21 @@ Inferred: in (c), a lane whose round is 8 rows at one moment and 6 at another (f
   bench, every round's bits moved).
 - For the owner: ADR 0082's 1.05 and 0.5 points read per domain fail both 6-bit forms on two domains' top-1.
 
+## The speed gate, run
+
+Run on 2026-12-05 under the GPU lock, the candidates bench as the gate above names it (`--replays 25 --only paired,f6b16`); a compiler may have been
+running elsewhere on the host, so the figures are a reading, not a quiet-card measurement. Microseconds a GDN layer for its two projections, cold weights:
+
+| rows | today | paired | f6b16 | f6b16 against paired |
+|---:|---:|---:|---:|---:|
+| 1 | 32.95 | 24.02 | 23.49 | 2.2% less |
+| 3 | 40.05 | 26.15 | 26.67 | 2.0% more |
+| 8 | 54.30 | 31.05 | 36.56 | 17.7% more |
+
+f6b16 computes `paired`'s bits on its requantized codes at 1, 3 and 8 rows, and fails the gate: it is not 10% faster at one and three rows, and it is
+slower at three and eight. So no 6-bit kernel is built, and #821 changes no product code. The next form named above (E4M3 bytes built four at a time) is
+not tried: the bytes allow at most 22% on these projections, about 6% of a written token at best, before the quality cost the per-domain reading leaves open.
+
 ## Limits and unknowns
 
 - #804's set is teacher-forced through prefill; the 6-bit values are the same in decode, and every route widens
