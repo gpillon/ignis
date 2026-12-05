@@ -130,5 +130,7 @@ off the dense matrices' time in a round, short of starting a call's weight loads
 ## Follow-ups
 
 - [GitHub #810](https://github.com/gpillon/ignis/issues/810): the three options above for the owner.
+- [Phase 2](2026-12-05-qwen4-35b-a3bs-dense-fp8-matrices-on-fewer-bits-each-candidate-gated.md): fewer bytes, a
+  screened head and tensor cores at eight rows, each against its gate.
 - Raw captures and logs: `.scratch/821/` in the worktree that ran them (`nsys-off`, `nsys-mtp`, `ncu`, `cands-qwen4.txt`,
   `kinds.txt`).
