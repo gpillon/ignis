@@ -4,8 +4,10 @@
 # a message ends with the issue it belongs to, `(#347)`; a merge says what it
 # brings in like any other commit, never git's default "Merge branch 'x'";
 # and no commit carries a Co-Authored-By trailer. The one exception is the
-# release commit mk/version.sh prints, `ignis X.Y.Z`. A clone turns it on with
-# `make setup` (core.hooksPath); `make commit-msg-selftest` is its test.
+# release commit mk/version.sh prints, `ignis X.Y.Z`, or `ignis X.Y.Z-alpha.1`
+# for a version with a prerelease part, as version.sh accepts. A clone turns
+# it on with `make setup` (core.hooksPath); `make commit-msg-selftest` is its
+# test.
 
 msg=$(sed '/^#/d' "$1")
 first=$(printf '%s\n' "$msg" | sed -n '/[^[:space:]]/{p;q;}')
@@ -21,7 +23,7 @@ if printf '%s\n' "$msg" | grep -qi '^co-authored-by:'; then
     fail "a commit carries no Co-Authored-By trailer"
 fi
 
-if [ "$first" = "$last" ] && printf '%s\n' "$first" | grep -Eq '^ignis [0-9]+\.[0-9]+\.[0-9]+$'; then
+if [ "$first" = "$last" ] && printf '%s\n' "$first" | grep -Eq '^ignis [0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
     exit 0
 fi
 

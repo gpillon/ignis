@@ -36,6 +36,10 @@ expect accept "a catch-up merge with a message of its own" \
     "Merge 374-integration into the T2 branch before the report (#377)"
 expect accept "the release commit mk/version.sh prints" \
     "ignis 0.9.0"
+expect accept "the release commit of a prerelease, an alpha" \
+    "ignis 0.11.3-alpha.1"
+expect accept "the release commit of a prerelease, a release candidate" \
+    "ignis 1.0.0-rc.1"
 
 expect refuse "no issue at the end" \
     "The server downloads a catalog entry in the background"
@@ -51,6 +55,10 @@ expect refuse "a Co-Authored-By trailer" \
     "$(printf 'The change and its reason (#376)\n\nCo-Authored-By: Someone <someone@example.com>\n')"
 expect refuse "a Co-Authored-By trailer in lower case" \
     "$(printf 'The change and its reason (#376)\n\nco-authored-by: Someone <someone@example.com>\n')"
+expect refuse "a release-shaped subject with an empty prerelease part" \
+    "ignis 0.11.3-"
+expect refuse "a release-shaped subject with a prerelease part after a space" \
+    "ignis 0.11.3 alpha"
 expect refuse "a release-shaped subject with more after it" \
     "$(printf 'ignis 0.9.0\n\nand a body with no issue\n')"
 
