@@ -90,8 +90,8 @@ You can add models of your own with an
     11 GB is read as the class and refused by its VRAM plan, which names the
     bytes it misses.
   - *Blackwell only.* The NVFP4 builds (the 27B, its uncensored variant,
-    Swift 1.5), Flash-Next and the image model, which also need a card of
-    32 GB or more, by their card class. On an RTX 30 or RTX 40 card the server
+    Swift 1.5), Flash-Next, Qwen4-35B-A3B (from 0.11.3) and the image model,
+    which also need a card of 32 GB or more, by their card class. On an RTX 30 or RTX 40 card the server
     refuses them, and the NVFP4 builds' ids are served by their 16 GB entries
     (on a 12 GB card, the 27B's and its uncensored variant's by
     their 12 GB entries).

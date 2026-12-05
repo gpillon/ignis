@@ -646,7 +646,8 @@ catalog states, are wrong ([an operator catalog](guides/operator-catalog.md#an-e
 
 The request, the switch or the download names a catalog entry that needs a
 newer GPU generation than this card's: an entry that states `generation:
-blackwell` (the NVFP4 builds, Flash-Next, the image model) on an RTX 30
+blackwell` (the NVFP4 builds, Flash-Next, from 0.11.3 Qwen4-35B-A3B, the
+image model) on an RTX 30
 or RTX 40 card. The message names the generation the entry needs and the card,
 its name, compute capability and generation, and the entry's class as well
 when that is above the card's too; the loaded model keeps serving, and a start
