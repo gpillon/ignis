@@ -53,6 +53,19 @@ with the quantized reference.
 and prose 0.0526 on the 8192-token windows, 0.012 and 0.014 nats above BF16 KV and above the rule's limits (0.0381 and
 0.0490), which are set for BF16 KV. The 2048-token windows read the same to the last digit on both formats.
 
+**hq-e8-2b against BF16 KV on long texts**: the same engine on both formats, on six windows of this repository's code and
+documentation (four of 32,768 tokens, two of 65,536), every 32nd position, top-64 KL in nats and the share of positions
+that keep the same top token:
+
+| Depth | KL | Same top token |
+|---|---:|---:|
+| 0-2K, inside the first prefill chunk | 0.0000 | 100.0% |
+| 2-8K | 0.0288 | 94.4% |
+| 8-16K | 0.0343 | 93.6% |
+| 16-32K | 0.0360 | 93.8% |
+| 32-48K | 0.0346 | 93.8% |
+| 48-64K | 0.0341 | 93.1% |
+
 **Its size in VRAM.** The served load's plan states 3,211,771,392 bytes of non-expert weights and 12,130,058,240 of
 experts: 15,341,829,632 bytes, 14.3 GiB, with the MTP head and without the vision tower. The spec computed 14.6 GiB with
 the vision tower in it.
@@ -76,14 +89,15 @@ whole distance in English and two thirds in prose and code, so more bits for the
 
 - The artifact is the one #804 to #809 build on.
 - The FP8 non-expert weights are the cheaper lever if the KLD must fall: 2.99 GiB of them, the MTP head included.
-- The served KV format is a second source of distance beside the weights, on prompts longer than one prefill chunk.
+- The served KV format is a second source of distance beside the weights, on prompts longer than one prefill chunk. It
+  does not grow with the depth, up to 64K tokens.
 
 ## Limits and unknowns
 
 - The MMLU-Pro proxy reads one letter after a prompt and is no benchmark score.
-- The quality rule is held on BF16 KV. What hq-e8-2b costs past 8192 tokens was not measured; on the 27B it
-  [grew with the context](2026-09-24-kld-against-bf16.md).
-- No window is longer than 8192 tokens.
+- The quality rule is held on BF16 KV, and no window scored against the original is longer than 8192 tokens.
+- The long-text comparison is of one KV format with the other, not with the original: an error common to both would not
+  show. Nothing was measured past 64K tokens.
 
 ## Follow-ups
 
