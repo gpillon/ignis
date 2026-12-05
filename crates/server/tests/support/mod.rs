@@ -16,6 +16,10 @@ pub mod live_server;
 /// Media fixtures for the image-input tests (GitHub #179).
 pub mod media;
 
+#[cfg(feature = "cuda")]
+#[path = "../../../core/tests/support/flash_next_program.rs"]
+mod flash_next_program;
+
 /// The model the GPU tests of Flash-Next's program run on (GitHub #806,
 /// #827): the directory `IGNIS_FLASH_NEXT_DIR` names, else Flash-Next's, its
 /// main container -- Qwen4-35B-A3B's where the directory holds that one --
@@ -23,12 +27,17 @@ pub mod media;
 /// flags take (`--qwen435ba3b-vision-enabled`).
 #[cfg(feature = "cuda")]
 pub fn flash_next_program_model() -> (std::path::PathBuf, std::path::PathBuf, ignis_core::compute::ModelFamily) {
-    use ignis_core::compute::ModelFamily;
     let dir = std::env::var_os("IGNIS_FLASH_NEXT_DIR")
         .map_or_else(|| std::path::PathBuf::from("F:/ai/models/Qwen3.8-Flash-Next-ignis"), std::path::PathBuf::from);
     let artifact = ignis_core::flash_next::artifact_in(&dir);
-    let qwen4 = artifact.ends_with(ignis_artifact::packer::QWEN4_35B_A3B_ARTIFACT_FILE_NAME);
-    (dir, artifact, if qwen4 { ModelFamily::Qwen4_35bA3b } else { ModelFamily::FlashNext })
+    let family = flash_next_program::family_of(&artifact);
+    (dir, artifact, family)
+}
+
+/// The id [`flash_next_program_model`]'s model is served under.
+#[cfg(feature = "cuda")]
+pub fn flash_next_program_model_id() -> &'static str {
+    flash_next_program_model().2.model_id()
 }
 
 /// `family`'s own spelling of the flag `--<name>`: `--<scope>-<name>`.
