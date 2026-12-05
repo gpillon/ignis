@@ -3,7 +3,9 @@
 //! head (`kernel/src/flash_next/draft_vocab.h`).
 //!
 //! The list is made at the model's conversion: every token id of the MTP
-//! head's conversion corpus and every added token of its tokenizer
+//! head's conversion corpus, the tokenizer's first 65,536 ids (a byte-level
+//! BPE numbers its tokens in the order it learned their merges, the most
+//! frequent first) and every added token of its tokenizer
 //! (`tools/flash-next-mtp/draft_vocab.py`). It is kept in this crate as text
 //! and built into the program for the model it was made for, which a load
 //! names by its model id: a model without one drafts over the whole head, as
@@ -194,7 +196,7 @@ mod tests {
     fn qwen4_has_its_list_and_flash_next_none() {
         let v = DraftVocab::of_model("qwen4-35b-a3b", 248_320).expect("readable").expect("Qwen4-35B-A3B has one");
         assert_eq!(v.name(), "qwen4_35b_a3b.draft-vocab.txt");
-        assert_eq!(v.len(), 37_969, "every id of the conversion corpus and the tokenizer's 33 added tokens");
+        assert_eq!(v.len(), 81_878, "the conversion corpus's ids, the tokenizer's first 65,536 and its 33 added tokens");
         // The chat markup a reply writes: <|im_end|>, <tool_call>, </tool_call>, <think>, </think>.
         for id in [248_046, 248_058, 248_059, 248_068, 248_069] {
             assert!(v.ids().contains(&id), "{id}");

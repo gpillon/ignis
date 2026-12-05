@@ -9,7 +9,8 @@ not all 248,320 (#829). The verify round still reads the whole head, so the text
 ADR 0056 on both drafters.
 
 - **The list is made at the conversion and built into the program.** It is every token id of the MTP head's
-  conversion corpus and every added token of the model's tokenizer (`tools/flash-next-mtp/draft_vocab.py`), kept as
+  conversion corpus, the tokenizer's first ids, which its merges number most frequent first, and every added token
+  of the model's tokenizer (`tools/flash-next-mtp/draft_vocab.py`), kept as
   text in `crates/core/data/` and found by the model's id (`crates/core/src/draft_vocab.rs`). No file is
   downloaded or added beside the artifact, and the same build serves every copy of the model. A list that cannot
   be read is refused by name at the start; a model without one (Flash-Next, the 27B) drafts over the whole head.
@@ -30,5 +31,7 @@ ADR 0056 on both drafters.
   (`ignis_model_load_options::draft_vocab_context`), never named by the server. Both are the load's, so a draft
   would depend on the other conversations and a moved conversation would draft otherwise than one never moved.
   Per conversation they would be a state section of the pool, or rows the server stages a round.
+- **The conversion corpus's ids alone** (a list of 15% of the head): about a tenth of the tokens the model writes
+  fall outside it, and its drafts lost more tokens a round than the head it saves was worth.
 - **A screen of the whole head through a low-bit copy, rescoring its best rows**: cheaper again, but not exact, and
   a copy of the head besides the list.

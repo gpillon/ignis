@@ -25,10 +25,10 @@ def test_every_id_of_every_chunk_once_in_id_order(tmp_path):
     out = tmp_path / "list.txt"
     assert draft_vocab.main(["--calib", str(tmp_path), "--vocab", "100", "--model", "m", "--out", str(out)]) == 0
     lines = out.read_text().splitlines()
-    assert lines[4] == "vocab 100"
-    gaps = [int(t) for line in lines[5:] for t in line.split()]
+    assert lines[5] == "vocab 100"
+    gaps = [int(t) for line in lines[6:] for t in line.split()]
     assert gaps == [0, 3, 4, 5, 87], "ids 0, 3, 7, 12, 99 as gaps"
-    assert all(line.startswith("#") for line in lines[:4])
+    assert all(line.startswith("#") for line in lines[:5])
     assert "2 chunks, 7 tokens" in lines[1]
 
 
@@ -40,13 +40,23 @@ def test_the_tokenizers_added_tokens_join_the_list(tmp_path):
     assert draft_vocab.main(["--calib", str(tmp_path), "--vocab", "100", "--tokenizer", str(tok), "--model", "m",
                              "--out", str(out)]) == 0
     lines = out.read_text().splitlines()
-    assert [int(t) for line in lines[5:] for t in line.split()] == [1, 4, 85]
-    assert "the tokenizer's 2" in lines[1]
+    assert [int(t) for line in lines[6:] for t in line.split()] == [1, 4, 85]
+    assert "its 2" in lines[2]
+
+
+def test_the_tokenizers_first_ids_join_the_list(tmp_path):
+    write_corpus(str(tmp_path), [("code", False, [50, 2])])
+    out = tmp_path / "list.txt"
+    assert draft_vocab.main(["--calib", str(tmp_path), "--vocab", "100", "--ids-below", "4", "--model", "m",
+                             "--out", str(out)]) == 0
+    lines = out.read_text().splitlines()
+    assert [int(t) for line in lines[6:] for t in line.split()] == [0, 1, 1, 1, 47], "ids 0, 1, 2, 3, 50"
+    assert "ids below 4" in lines[1]
 
 
 def test_thirty_two_gaps_a_line():
     text = draft_vocab.render(list(range(70)), 100, "m", 70, 1)
-    rows = text.splitlines()[5:]
+    rows = text.splitlines()[6:]
     assert [len(r.split()) for r in rows] == [32, 32, 6]
 
 

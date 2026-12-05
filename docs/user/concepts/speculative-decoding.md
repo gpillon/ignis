@@ -577,8 +577,8 @@ the [Monitor](../playground/monitor.md) names it beside its acceptance.
 ### The draft vocabulary
 
 From 0.11.3 both of Qwen4-35B-A3B's drafters score a **draft vocabulary**: a
-draft step reads the model's output head only for a list of 37,969 tokens, about
-15% of its 248,320, where reading the whole head was most of what a draft step
+draft step reads the model's output head only for a list of 81,878 tokens, a
+third of its 248,320, where reading the whole head was most of what a draft step
 cost. Nothing turns it on or off: the list is built into ignis for this model, so
 it needs no download and no new file. Flash-Next and the 27B draft over the whole
 head, as before
@@ -586,13 +586,13 @@ head, as before
 
 The list is every token of the corpus the MTP head was converted on (code and
 documentation, chat turns, English, Italian and Chinese text, maths, German and
-Japanese test text) and every special token of the model's tokenizer, the tool
-call's among them. The verify round still reads the whole head, so the list
+Japanese test text), the tokenizer's 65,536 most frequent tokens and every
+special token of the model's tokenizer, the tool call's among them. The verify round still reads the whole head, so the list
 changes no answer: greedy output is the spec-off text up to near-ties, as before.
 A token outside the list is still written; it is only never drafted, so a text
 made mostly of such tokens drafts less. The start's
-`ignis.runtime.flash_next_plan` line names the list (`draft vocabulary 37969 ids`
-in its `speculation` attribute), and its ids, about 0.4 MB, are part of the
+`ignis.runtime.flash_next_plan` line names the list (`draft vocabulary 81878 ids`
+in its `speculation` attribute), and its ids, under a megabyte, are part of the
 drafter's line of the VRAM plan.
 
 ## The row budget

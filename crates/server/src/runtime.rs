@@ -3619,7 +3619,7 @@ mod tests {
         let listed = mtp.map(|s| s.with_draft_vocab(list));
         assert_eq!(
             flash_next_speculation_text(listed, 3),
-            "mtp draft tokens 2 rows 16 (k at 1..3 lanes: 2/2/2), draft vocabulary 37969 ids"
+            "mtp draft tokens 2 rows 16 (k at 1..3 lanes: 2/2/2), draft vocabulary 81878 ids"
         );
         let lines = ignis_core::VramLines { weights: 15 << 30, drafter_round: 3 << 20, ..Default::default() };
         let plan = ignis_core::plan_vram(&ignis_core::VramRequest {
