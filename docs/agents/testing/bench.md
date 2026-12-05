@@ -649,14 +649,22 @@ records a baseline.
   DFlash2 at 7), each build is started twice (`--starts`), in mirrored order:
   baseline, candidate, candidate, baseline. Every start has the same flags,
   whatever the builds' profiles say: the `rtx5090` profile, a context of 262,144
-  tokens, hq-e8-2b KV, a prefill chunk of 2,048, 8 lanes and the whole n-gram
-  table in RAM. A build that refuses DFlash2 naming it is skipped for it, and the
-  table says so with the refusal. `--16gb` simulates a 16 GB card: a budget of
-  15,753,940,042 bytes with the expert cache's floor lifted, a context of 131,072,
-  4 lanes and 1 GiB of n-gram table.
+  tokens, hq-e8-2b KV, a prefill chunk of 2,048, 8 lanes (or the most requests
+  at once, past 8) and the whole n-gram table in RAM. A build that refuses
+  DFlash2 naming it is skipped for it, and the table says so with the refusal.
+  `--drafting` lists the ways (`off,mtp,dflash2`), and a drafter may name the
+  row budget its lanes share (`dflash2:rows=7`, `--spec-draft-rows`): an arm of
+  its own, with its own table, so that one build tries how many lanes draft
+  (GitHub #817). `--16gb` simulates a 16 GB card: a budget of 15,753,940,042
+  bytes with the expert cache's floor lifted, a context of 131,072, as many lanes
+  as the most requests at once (4 by default) and 1 GiB of n-gram table.
 - **The requests.** Answers of code, JSON, conversation and prose, one request at a
-  time and four at once; the first token of a short prompt, of a cold prompt of
-  8,192 tokens alone and four at once, and of one of 65,536 alone; and six of the
+  time, and at each count of `--at-once` (4 by default; `2,3,4,8` lists several)
+  at temperature 0 and again at 1, in as many rounds of that count as make each
+  kind of text a quarter of the requests (two rounds of 2, four of 3, one of 4 or
+  8), the tokens over the rounds' time; the first token of a short prompt, of a
+  cold prompt of 8,192 tokens alone and as many at once as the most of
+  `--at-once`, and of one of 65,536 alone; and six of the
   recorded agent requests (`QWEN4_AGENT_TRACE`, `bench/traces/reuse-191-trace.jsonl`
   by default), spread over the session, at temperature 0 and again at 1, whose
   first tokens then come from the prompts the first pass left behind, and say so.

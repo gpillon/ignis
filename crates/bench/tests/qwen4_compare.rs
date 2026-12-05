@@ -21,7 +21,7 @@ use axum::{Json, Router};
 use common::{MockEngine, MAX_MODEL_LEN};
 use ignis_bench::chain_budget::{KernelShares, PARTS};
 use ignis_bench::expert_cache::Launched;
-use ignis_bench::qwen4_compare::{self, exit_code, render, Drafting, Options, Record, Servers};
+use ignis_bench::qwen4_compare::{self, exit_code, render, Arm, Drafting, Options, Record, Servers};
 use serde_json::{json, Value};
 
 async fn tokenize(Json(body): Json<Value>) -> Json<Value> {
@@ -132,8 +132,8 @@ fn options(name: &str) -> Options {
     let trace = session(&out);
     let builds = ["before", "after"].map(|b| (b.to_string(), format!("{b}.exe sha256 0123")));
     Options {
-        drafting: vec![Drafting::Mtp],
-        at_once: 2,
+        drafting: vec![Drafting::Mtp.into()],
+        at_once: vec![2],
         reply_tokens: 16,
         long_tokens: 200,
         longest_tokens: 0,
@@ -189,7 +189,8 @@ fn each_build_starts_twice_in_mirrored_order_and_every_measure_has_a_figure() {
                 "writing JSON",
                 "writing conversation",
                 "writing prose",
-                "writing, 2 requests at once",
+                "writing, 2 requests at once, temperature 0",
+                "writing, 2 requests at once, temperature 1",
                 "first token of a short prompt",
                 "first token of 200 tokens, one request",
                 "first token of 200 tokens, 2 requests at once",
@@ -220,7 +221,7 @@ fn every_start_pins_vision_off_in_the_spelling_both_builds_know() {
 
 #[test]
 fn a_drafter_a_build_does_not_have_is_skipped_by_name_and_not_started_again() {
-    let ran = run(&Options { drafting: vec![Drafting::Off, Drafting::Dflash2], kernels: false, ..options("drafters") }, |_| {});
+    let ran = run(&Options { drafting: vec![Drafting::Off.into(), Drafting::Dflash2.into()], kernels: false, ..options("drafters") }, |_| {});
     let backends: Vec<_> = ran.started.iter().map(|(build, args)| (*build, flag(args, "--spec-backend").unwrap())).collect();
     assert_eq!(
         backends,
@@ -288,4 +289,43 @@ fn a_load_that_drafts_nothing_is_not_measuring_its_drafter() {
     let ran = run_drafting(&Options { kernels: false, ..options("drafted-nothing") }, false, |_| {});
     assert!(ran.text.contains("the load drafted nothing with the MTP head"), "{}", ran.text);
     assert_eq!(exit_code(&ran.record), 1);
+}
+
+#[test]
+fn each_count_at_once_writes_every_kind_of_text_alike_at_temperature_0_and_1_on_lanes_for_the_most() {
+    let ran = run(&Options { at_once: vec![2, 3], kernels: false, ..options("at-once") }, |_| {});
+    for (_, args) in &ran.started {
+        assert_eq!(flag(args, "--spec-decode-lanes"), Some("8"), "the whole card keeps its 8 lanes: {args:?}");
+    }
+    for start in &ran.record.starts {
+        let measures: Vec<&str> = start.figures.iter().map(|f| f.measure.as_str()).collect();
+        for n in [2, 3] {
+            for t in [0, 1] {
+                let measure = format!("writing, {n} requests at once, temperature {t}");
+                assert!(measures.contains(&measure.as_str()), "{measure}: {measures:?}");
+            }
+        }
+        assert!(measures.contains(&"first token of 200 tokens, 3 requests at once"), "the most at once read a long prompt: {measures:?}");
+    }
+    // At temperature 1 and with no recorded request in it: 2 at once in two
+    // rounds and 3 at once in four, so each kind is a quarter of the requests
+    // whatever the count, code among them (its ask names a usage example).
+    let warm: Vec<&Value> = ran.bodies.iter().filter(|b| b["temperature"].as_f64() == Some(1.0) && !b.to_string().contains("the secret")).collect();
+    assert_eq!(warm.len(), 4 * (2 * 2 + 4 * 3), "four starts");
+    assert_eq!(warm.iter().filter(|b| b.to_string().contains("usage example")).count(), 4 * (1 + 3));
+    assert_eq!(exit_code(&ran.record), 0, "{}", ran.text);
+
+    let small = Options { at_once: vec![2, 3], simulated_16gb: true, ..options("at-once-16gb") };
+    assert_eq!(flag(&qwen4_compare::launch_args(&small, Drafting::Mtp.into()), "--spec-decode-lanes"), Some("3"));
+}
+
+#[test]
+fn a_drafter_at_a_row_budget_of_its_own_is_started_with_it_and_reported_apart() {
+    let rows = Arm::parse("mtp:rows=4").unwrap();
+    let ran = run(&Options { drafting: vec![Drafting::Mtp.into(), rows], kernels: false, ..options("rows") }, |_| {});
+    let budgets: Vec<Option<&str>> = ran.started.iter().map(|(_, args)| flag(args, "--spec-draft-rows")).collect();
+    assert_eq!(budgets, [None, None, None, None, Some("4"), Some("4"), Some("4"), Some("4")]);
+    assert!(ran.text.contains("## Drafting: the MTP head\n"), "{}", ran.text);
+    assert!(ran.text.contains("## Drafting: the MTP head, a row budget of 4\n"), "{}", ran.text);
+    assert_eq!(ran.record.starts.iter().filter(|s| s.rows == Some(4)).count(), 4);
 }

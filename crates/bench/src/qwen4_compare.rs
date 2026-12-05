@@ -59,6 +59,51 @@ impl Drafting {
     }
 }
 
+/// One way of drafting a run measures (GitHub #817): the drafter, and the
+/// row budget a round's lanes share when it names one of its own
+/// (`--spec-draft-rows`), so that one build tries how many lanes draft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Arm {
+    pub drafting: Drafting,
+    pub rows: Option<u32>,
+}
+
+impl From<Drafting> for Arm {
+    fn from(drafting: Drafting) -> Self {
+        Self { drafting, rows: None }
+    }
+}
+
+impl Arm {
+    /// `off`, `mtp`, `dflash2`, or a drafter at a row budget: `dflash2:rows=7`.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let (drafter, budget) = raw.split_once(':').map_or((raw, None), |(d, b)| (d, Some(b)));
+        let drafting = Drafting::parse(drafter)?;
+        let Some(budget) = budget else { return Ok(drafting.into()) };
+        let rows = budget.strip_prefix("rows=").and_then(|n| n.parse::<u32>().ok());
+        match rows {
+            Some(_) if drafting == Drafting::Off => Err(format!("--drafting {raw}: no drafter, no row budget")),
+            Some(rows) => Ok(Self { drafting, rows: Some(rows) }),
+            None => Err(format!("--drafting {raw}: a drafter takes `:rows=<n>` and nothing else")),
+        }
+    }
+
+    fn name(self) -> String {
+        match self.rows {
+            Some(rows) => format!("{}, a row budget of {rows}", self.drafting.name()),
+            None => self.drafting.name().to_string(),
+        }
+    }
+
+    /// The start's directory name.
+    fn dir(self) -> String {
+        match self.rows {
+            Some(rows) => format!("{}-rows{rows}", self.drafting.flag()),
+            None => self.drafting.flag().to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Unit {
     /// Higher is better.
@@ -97,6 +142,15 @@ pub struct Start {
     /// The n-gram rows it held in RAM, from its `ignis.ngram.hot_rows` event.
     #[serde(default)]
     pub ngram_rows: Option<NgramRows>,
+    /// The row budget it was started with, when its arm names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u32>,
+}
+
+impl Start {
+    pub fn arm(&self) -> Arm {
+        Arm { drafting: self.drafting, rows: self.rows }
+    }
 }
 
 /// What a start's load put of the n-gram table in RAM: `--ngram-hot-bytes auto`
@@ -159,11 +213,12 @@ pub struct Options {
     pub artifact: String,
     /// The builds' names and servers, the one compared against first.
     pub builds: Vec<(String, String)>,
-    pub drafting: Vec<Drafting>,
+    pub drafting: Vec<Arm>,
     /// How often each build is started for each way of drafting.
     pub starts: usize,
-    /// How many requests "at once" is.
-    pub at_once: usize,
+    /// How many requests "at once" is, each count written at temperature 0
+    /// and 1; the most of them sets the lanes and reads long prompts at once.
+    pub at_once: Vec<usize>,
     pub simulated_16gb: bool,
     pub smoke: bool,
     /// What an answer may be long.
@@ -187,9 +242,9 @@ impl Options {
             out,
             artifact,
             builds,
-            drafting: vec![Drafting::Off, Drafting::Mtp, Drafting::Dflash2],
+            drafting: vec![Drafting::Off.into(), Drafting::Mtp.into(), Drafting::Dflash2.into()],
             starts: 2,
-            at_once: 4,
+            at_once: vec![4],
             simulated_16gb: false,
             smoke: false,
             reply_tokens: 512,
@@ -205,9 +260,9 @@ impl Options {
     /// The smallest run that uses every part of the command.
     pub fn smallest(mut self) -> Self {
         self.smoke = true;
-        self.drafting = vec![Drafting::Mtp];
+        self.drafting = vec![Drafting::Mtp.into()];
         self.starts = 1;
-        self.at_once = 2;
+        self.at_once = vec![2];
         self.reply_tokens = 128;
         self.long_tokens = 2048;
         self.longest_tokens = 0;
@@ -235,17 +290,24 @@ const CONTEXT: u32 = 262_144;
 /// And of the simulated 16 GB card, as #807 measured it.
 const CONTEXT_16GB: u32 = 131_072;
 
+impl Options {
+    /// The most requests the run sends at once.
+    fn most_at_once(&self) -> usize {
+        self.at_once.iter().copied().max().unwrap_or(2)
+    }
+}
+
 /// The flags of a load. Both builds run on the same ones, whatever their
 /// profiles say.
-pub fn launch_args(opts: &Options, drafting: Drafting) -> Vec<String> {
-    let sim = opts.simulated_16gb;
+pub fn launch_args(opts: &Options, arm: Arm) -> Vec<String> {
+    let (sim, drafting) = (opts.simulated_16gb, arm.drafting);
     let mut args: Vec<String> = [
         ("--profile", if sim { "none" } else { "rtx5090" }.to_string()),
         ("--model-max-context", if sim { CONTEXT_16GB } else { CONTEXT }.to_string()),
         ("--model-kv-format", "hq-e8-2b".to_string()),
         ("--model-prefill-chunk", "2048".to_string()),
         ("--model-prefill-chunk-solo", "2048".to_string()),
-        ("--spec-decode-lanes", if sim { opts.at_once } else { opts.at_once.max(8) }.to_string()),
+        ("--spec-decode-lanes", if sim { opts.most_at_once() } else { opts.most_at_once().max(8) }.to_string()),
         ("--spec-backend", drafting.flag().to_string()),
         // The rtx5090 profile turns Qwen4-35B-A3B's vision on when its companion is beside the artifact; the
         // baseline has no vision there. The flag for every model is one both builds know, where the model's
@@ -263,6 +325,9 @@ pub fn launch_args(opts: &Options, drafting: Drafting) -> Vec<String> {
         Drafting::Off => {}
         Drafting::Mtp => args.extend(["--spec-draft-tokens".to_string(), "2".to_string()]),
         Drafting::Dflash2 => args.extend(["--spec-draft-tokens".to_string(), "7".to_string()]),
+    }
+    if let Some(rows) = arm.rows {
+        args.extend(["--spec-draft-rows".to_string(), rows.to_string()]);
     }
     if sim {
         args.extend(["--vram-budget-bytes".to_string(), BUDGET_16GB_BYTES.to_string()]);
@@ -303,20 +368,20 @@ pub fn run(opts: &Options, servers: &mut dyn Servers) -> Record {
         }
     };
     let agent = agent.unwrap_or_default();
-    for &drafting in &opts.drafting {
+    for &arm in &opts.drafting {
         for (turn, build) in mirrored(opts.builds.len(), opts.starts).into_iter().enumerate() {
-            if record.starts.iter().any(|s| s.build == build && s.drafting == drafting && s.skipped.is_some()) {
+            if record.starts.iter().any(|s| s.build == build && s.drafting == arm.drafting && s.skipped.is_some()) {
                 continue;
             }
-            let dir = opts.out.join(format!("{}-{}-{}", drafting.flag(), turn + 1, opts.builds[build].0));
-            say(&format!("{}, {}, start {}", opts.builds[build].0, drafting.name(), turn + 1));
-            let start = measure(opts, servers, build, drafting, &dir, &agent);
+            let dir = opts.out.join(format!("{}-{}-{}", arm.dir(), turn + 1, opts.builds[build].0));
+            say(&format!("{}, {}, start {}", opts.builds[build].0, arm.name(), turn + 1));
+            let start = measure(opts, servers, build, arm, &dir, &agent);
             record.starts.push(start);
             save(&mut record);
         }
     }
     for build in 0..opts.builds.len() {
-        let Some(drafting) = budget_drafting(&record, build).filter(|_| opts.kernels) else { continue };
+        let Some(arm) = budget_drafting(&record, build).filter(|_| opts.kernels) else { continue };
         // A build without the clock has no budget to split.
         let of_build = || record.starts.iter().filter(|s| s.build == build);
         if of_build().all(|s| s.writing.is_empty() && s.reading.is_empty() && s.short.is_empty()) {
@@ -327,7 +392,7 @@ pub fn run(opts: &Options, servers: &mut dyn Servers) -> Record {
         say(&format!("{}, under the profiler", opts.builds[build].0));
         let dir = opts.out.join(format!("kernels-{}", opts.builds[build].0));
         let shares = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|()| {
-            servers.kernels(build, &launch_args(opts, drafting), &dir, &mut |launched| warm_and_ask_once(opts, launched))
+            servers.kernels(build, &launch_args(opts, arm), &dir, &mut |launched| warm_and_ask_once(opts, launched))
         });
         match shares {
             Ok(shares) => record.builds[build].kernels = Some(shares),
@@ -350,10 +415,12 @@ fn agent_requests(opts: &Options) -> Result<Vec<Request>, String> {
     Ok((0..wanted).map(|i| Request { max_tokens: opts.reply_tokens, stream: true, ..lines[i * lines.len() / wanted].request() }).collect())
 }
 
-fn measure(opts: &Options, servers: &mut dyn Servers, build: usize, drafting: Drafting, dir: &Path, agent: &[Request]) -> Start {
+fn measure(opts: &Options, servers: &mut dyn Servers, build: usize, arm: Arm, dir: &Path, agent: &[Request]) -> Start {
+    let drafting = arm.drafting;
     let mut start = Start {
         build,
         drafting,
+        rows: arm.rows,
         figures: Vec::new(),
         writing: Vec::new(),
         reading: Vec::new(),
@@ -370,7 +437,7 @@ fn measure(opts: &Options, servers: &mut dyn Servers, build: usize, drafting: Dr
         start.errors.push(format!("{}: {e}", dir.display()));
         return start;
     }
-    match servers.start(build, &launch_args(opts, drafting), dir) {
+    match servers.start(build, &launch_args(opts, arm), dir) {
         Ok(launched) => {
             if let Err(e) = own_config(dir) {
                 start.void.push(e);
@@ -454,17 +521,26 @@ fn written(kind: &str, variant: usize) -> Value {
     }
 }
 
-/// Every token after the first over the time they took, from the first reply's
-/// first chunk to the last one's last when they were written together.
-fn speed(outcomes: &[Outcome], together: bool) -> Option<f64> {
+/// Every token after the first over the time they took, of requests each sent
+/// alone.
+fn speed(outcomes: &[Outcome]) -> Option<f64> {
     let last = |o: &Outcome| o.token_times_ms.last().copied().unwrap_or(o.ttft_ms);
     let tokens: f64 = outcomes.iter().map(|o| f64::from(o.n_tokens.saturating_sub(1))).sum();
-    let ms = if together {
-        outcomes.iter().map(last).fold(0.0, f64::max) - outcomes.iter().map(|o| o.ttft_ms).fold(f64::INFINITY, f64::min)
-    } else {
-        outcomes.iter().map(|o| last(o) - o.ttft_ms).sum()
-    };
+    let ms: f64 = outcomes.iter().map(|o| last(o) - o.ttft_ms).sum();
     (ms > 0.0 && tokens > 0.0).then(|| tokens * 1000.0 / ms)
+}
+
+/// The tokens after each reply's first, and the seconds from the first reply's
+/// first chunk to the last one's last, of requests written together.
+fn written_together(outcomes: &[Outcome]) -> (f64, f64) {
+    let last = |o: &Outcome| o.token_times_ms.last().copied().unwrap_or(o.ttft_ms);
+    let tokens: f64 = outcomes.iter().map(|o| f64::from(o.n_tokens.saturating_sub(1))).sum();
+    let ms = outcomes.iter().map(last).fold(0.0, f64::max) - outcomes.iter().map(|o| o.ttft_ms).fold(f64::INFINITY, f64::min);
+    (tokens, ms.max(0.0) / 1000.0)
+}
+
+fn gcd(a: usize, b: usize) -> usize {
+    if b == 0 { a } else { gcd(b, a % b) }
 }
 
 /// What a request's failure may say: a server's error can quote the prompt.
@@ -547,25 +623,43 @@ impl Client {
                     Err(e) => start.errors.push(format!("writing {kind}: {}", status_of(&e))),
                 }
             }
-            push(start, format!("writing {kind}"), Unit::TokensPerSecond, speed(&outcomes, false));
+            push(start, format!("writing {kind}"), Unit::TokensPerSecond, speed(&outcomes));
         }
     }
 
+    /// Each count of requests at once, at temperature 0 and 1: as many
+    /// rounds of that many as make every kind of text a quarter of them (two
+    /// rounds of 2, four of 3, one of 4 or 8), the tokens over the rounds'
+    /// time, so that the counts write the same mix.
     fn write_together(&mut self, opts: &Options, start: &mut Start) {
-        // Texts that no request alone was answered to.
-        let asked: Vec<Request> = (0..opts.at_once)
-            .map(|i| chat(format!("together-{i}"), written(WRITTEN[i % WRITTEN.len()], opts.samples + i), opts.reply_tokens))
-            .collect();
-        let outcomes = self.together(&asked);
-        match outcomes {
-            Ok(outcomes) => push(start, format!("writing, {} requests at once", opts.at_once), Unit::TokensPerSecond, speed(&outcomes, true)),
-            Err(e) => start.errors.push(format!("writing at once: {}", status_of(&e))),
+        let warm = Sampling { temperature: 1.0, top_p: 0.95, top_k: 20, base_seed: 817 };
+        for &n in &opts.at_once {
+            let rounds = WRITTEN.len() / gcd(n, WRITTEN.len());
+            for (temperature, sampling) in [(0, None), (1, Some(warm))] {
+                let (mut tokens, mut seconds) = (0.0, 0.0);
+                for round in 0..rounds {
+                    // Texts that no request alone was answered to.
+                    let asked: Vec<Request> = (round * n..(round + 1) * n)
+                        .map(|i| chat(format!("together-{i}"), written(WRITTEN[i % WRITTEN.len()], opts.samples + i), opts.reply_tokens))
+                        .collect();
+                    match self.together(&asked, sampling) {
+                        Ok(outcomes) => {
+                            let (t, s) = written_together(&outcomes);
+                            (tokens, seconds) = (tokens + t, seconds + s);
+                        }
+                        Err(e) => start.errors.push(format!("writing, {n} at once: {}", status_of(&e))),
+                    }
+                }
+                let value = (tokens > 0.0 && seconds > 0.0).then(|| tokens / seconds);
+                push(start, format!("writing, {n} requests at once, temperature {temperature}"), Unit::TokensPerSecond, value);
+            }
         }
     }
 
-    fn together(&self, asked: &[Request]) -> Result<Vec<Outcome>, String> {
+    fn together(&self, asked: &[Request], sampling: Option<Sampling>) -> Result<Vec<Outcome>, String> {
+        let api = self.api.clone().with_sampling(sampling);
         std::thread::scope(|scope| {
-            let sent: Vec<_> = asked.iter().map(|request| scope.spawn(|| self.api.complete(request))).collect();
+            let sent: Vec<_> = asked.iter().map(|request| scope.spawn(|| api.complete(request))).collect();
             sent.into_iter().map(|s| s.join().expect("a request's thread")).collect()
         })
     }
@@ -584,7 +678,7 @@ impl Client {
         push(start, "first token of a short prompt".to_string(), Unit::Seconds, median(&short).map(|ms| ms / 1000.0));
 
         // (requests at once, the prompt's tokens, how often).
-        let mut asked = vec![(1, opts.long_tokens, opts.samples), (opts.at_once, opts.long_tokens, 1)];
+        let mut asked = vec![(1, opts.long_tokens, opts.samples), (opts.most_at_once(), opts.long_tokens, 1)];
         if opts.longest_tokens > 0 {
             asked.push((1, opts.longest_tokens, 1));
         }
@@ -604,7 +698,7 @@ impl Client {
             };
             let requests: Vec<Request> = set.prompts.iter().enumerate().map(|(i, p)| chat(format!("long-{tokens}-{at_once}-{i}"), one_message(p), 8)).collect();
             let outcomes: Result<Vec<Outcome>, String> = if at_once > 1 {
-                self.together(&requests)
+                self.together(&requests, None)
             } else {
                 requests.iter().map(|request| {
                     let (outcome, timed, log) = self.alone(request, None)?;
@@ -637,7 +731,7 @@ impl Client {
                     Err(e) => start.errors.push(format!("agent request {}: {}", request.id, status_of(&e))),
                 }
             }
-            push(start, format!("writing, agent requests, temperature {temperature}"), Unit::TokensPerSecond, speed(&outcomes, false));
+            push(start, format!("writing, agent requests, temperature {temperature}"), Unit::TokensPerSecond, speed(&outcomes));
             let times: Vec<f64> = outcomes.iter().map(|o| o.ttft_ms / 1000.0).collect();
             // The second pass sends the prompts the first one left behind.
             let measure = match temperature {
@@ -887,9 +981,9 @@ fn traced(nsys: &Path, launcher: &crate::expert_cache::ServerLauncher, dir: &Pat
 
 /// The drafting whose requests make the build's budget: the MTP head's, which
 /// is the profile's, else the first measured.
-fn budget_drafting(record: &Record, build: usize) -> Option<Drafting> {
-    let measured = |d: Drafting| record.starts.iter().any(|s| s.build == build && s.drafting == d && !s.figures.is_empty());
-    [Drafting::Mtp, Drafting::Off, Drafting::Dflash2].into_iter().find(|&d| measured(d))
+fn budget_drafting(record: &Record, build: usize) -> Option<Arm> {
+    let measured = |arm: Arm| record.starts.iter().any(|s| s.build == build && s.arm() == arm && !s.figures.is_empty());
+    [Drafting::Mtp, Drafting::Off, Drafting::Dflash2].into_iter().map(Arm::from).find(|&arm| measured(arm))
 }
 
 /// Everything the run says: what spoils it, which build is faster at what, and
@@ -909,11 +1003,11 @@ pub fn render(record: &Record) -> String {
         out.push_str(&format!("\nVOID, the figures are no measurement:\n{}\n", void.iter().map(|v| format!("- {v}\n")).collect::<String>()));
     }
     let rows = ngram_lines(record);
-    let mut drafting: Vec<Drafting> = record.starts.iter().map(|s| s.drafting).collect();
-    drafting.sort_unstable();
-    drafting.dedup();
-    for d in drafting {
-        out.push_str(&format!("\n## Drafting: {}\n\n{}", d.name(), figures(record, d)));
+    let mut arms: Vec<Arm> = record.starts.iter().map(Start::arm).collect();
+    arms.sort_unstable();
+    arms.dedup();
+    for arm in arms {
+        out.push_str(&format!("\n## Drafting: {}\n\n{}", arm.name(), figures(record, arm)));
     }
     if !rows.is_empty() {
         out.push_str(&format!("\nn-gram rows in RAM, by start:\n{rows}"));
@@ -938,7 +1032,7 @@ pub fn render(record: &Record) -> String {
     let errors: BTreeSet<String> = record
         .starts
         .iter()
-        .flat_map(|s| s.errors.iter().map(|e| format!("{}, {}: {e}\n", record.builds[s.build].name, s.drafting.name())))
+        .flat_map(|s| s.errors.iter().map(|e| format!("{}, {}: {e}\n", record.builds[s.build].name, s.arm().name())))
         .collect();
     if !errors.is_empty() {
         out.push_str(&format!("\nNot measured:\n{}", errors.into_iter().collect::<String>()));
@@ -990,11 +1084,11 @@ const BUDGETS: [(Of, &str); 3] = [
 
 /// The build's budget, its starts together.
 fn budget(record: &Record, build: usize, of: Of) -> Option<Budget> {
-    let drafting = budget_drafting(record, build)?;
+    let arm = budget_drafting(record, build)?;
     let spent: Vec<&Spent> = record
         .starts
         .iter()
-        .filter(|s| s.build == build && s.drafting == drafting)
+        .filter(|s| s.build == build && s.arm() == arm)
         .flat_map(|s| match of {
             Of::Writing => &s.writing,
             Of::Reading => &s.reading,
@@ -1014,8 +1108,8 @@ fn budget(record: &Record, build: usize, of: Of) -> Option<Budget> {
 
 /// One way of drafting: each measure's figure by build, the mean of its
 /// starts, and how far apart they were.
-fn figures(record: &Record, drafting: Drafting) -> String {
-    let starts: Vec<&Start> = record.starts.iter().filter(|s| s.drafting == drafting).collect();
+fn figures(record: &Record, arm: Arm) -> String {
+    let starts: Vec<&Start> = record.starts.iter().filter(|s| s.arm() == arm).collect();
     let mut out = String::new();
     for start in &starts {
         if let Some(refusal) = &start.skipped {
@@ -1121,6 +1215,7 @@ mod tests {
             errors: Vec::new(),
             void: Vec::new(),
             ngram_rows: None,
+            rows: None,
         }
     }
 
@@ -1143,7 +1238,7 @@ mod tests {
     fn a_figure_is_the_mean_of_a_builds_starts_and_says_how_far_apart_they_were() {
         // A B B A: A writes 100 and 104 tok/s, B 110 and 112; B's first token
         // takes 1.2 s against A's 1.0.
-        let table = figures(&record(vec![start(0, 100.0, 1.0), start(1, 110.0, 1.2), start(1, 112.0, 1.2), start(0, 104.0, 1.0)]), Drafting::Mtp);
+        let table = figures(&record(vec![start(0, 100.0, 1.0), start(1, 110.0, 1.2), start(1, 112.0, 1.2), start(0, 104.0, 1.0)]), Drafting::Mtp.into());
         let rows: Vec<&str> = table.lines().collect();
         assert_eq!(rows[2], "| measure | A | B | B against A |");
         // The spread is the larger of the 95% interval (4.3%) and the starts'
@@ -1154,10 +1249,20 @@ mod tests {
 
     #[test]
     fn a_difference_the_starts_spread_covers_is_none() {
-        let table = figures(&record(vec![start(0, 100.0, 1.0), start(1, 104.0, 1.0), start(1, 106.0, 1.0), start(0, 110.0, 1.0)]), Drafting::Mtp);
+        let table = figures(&record(vec![start(0, 100.0, 1.0), start(1, 104.0, 1.0), start(1, 106.0, 1.0), start(0, 110.0, 1.0)]), Drafting::Mtp.into());
         assert!(table.contains("| writing code, tok/s | 105.0 (9.5%) | 105.0 (1.9%) | +0.0%, the same within 9.5% |"), "{table}");
-        let one = figures(&record(vec![start(0, 100.0, 1.0), start(1, 120.0, 1.0)]), Drafting::Mtp);
+        let one = figures(&record(vec![start(0, 100.0, 1.0), start(1, 120.0, 1.0)]), Drafting::Mtp.into());
         assert!(one.contains("| 100.0 (one start) | 120.0 (one start) | +20.0%, too few starts to say |"), "{one}");
+    }
+
+    #[test]
+    fn an_arm_names_its_drafter_and_may_name_a_row_budget() {
+        assert_eq!(Arm::parse("dflash2"), Ok(Arm { drafting: Drafting::Dflash2, rows: None }));
+        assert_eq!(Arm::parse("dflash2:rows=7"), Ok(Arm { drafting: Drafting::Dflash2, rows: Some(7) }));
+        assert_eq!(Arm::parse("off"), Ok(Drafting::Off.into()));
+        for refused in ["dflash2:rows=x", "off:rows=4", "mtp:window=3", "eagle"] {
+            assert!(Arm::parse(refused).is_err(), "{refused}");
+        }
     }
 
     #[test]

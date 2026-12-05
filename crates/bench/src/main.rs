@@ -224,7 +224,7 @@
 //!   `qwen4 --from <qwen4.json> [the thresholds]`
 //!       The same table and defaults from a saved record, without the card.
 //!   `qwen4-compare --baseline <ignis-server> [--candidate <ignis-server>] --artifact <artifact.ninfer> [--out <dir>]
-//!             [--drafting off,mtp,dflash2] [--starts 2] [--at-once 4] [--16gb] [--smoke]
+//!             [--drafting off,mtp,dflash2[:rows=<n>]] [--starts 2] [--at-once 4[,8...]] [--16gb] [--smoke]
 //!             [--agent-trace <trace.jsonl>] [--agent-requests 6] [--reply-tokens 512] [--long-tokens 8192]
 //!             [--longest-tokens 65536] [--samples 3] [--no-kernels] [--nsys <nsys>] [--port 18811]
 //!             [--metrics-port 19811] [--ready-timeout 900]`
@@ -342,7 +342,7 @@ fn usage() -> String {
                     [--chunk-slower-max 1.10] [--decode-16gb-min 20] [--context-16gb-min 65536] [--host-ram-gib-max 24]
   ignis-bench qwen4 --from <qwen4.json> [the thresholds]
   ignis-bench qwen4-compare --baseline <ignis-server> [--candidate <ignis-server>] --artifact <artifact.ninfer>
-                            [--out <dir>] [--drafting off,mtp,dflash2] [--starts 2] [--at-once 4] [--16gb] [--smoke]
+                            [--out <dir>] [--drafting off,mtp,dflash2[:rows=<n>]] [--starts 2] [--at-once 4[,8...]] [--16gb] [--smoke]
                             [--agent-trace <trace.jsonl>] [--agent-requests 6] [--reply-tokens 512] [--long-tokens 8192]
                             [--longest-tokens 65536] [--samples 3] [--no-kernels] [--nsys <nsys>] [--port 18811]
                             [--metrics-port 19811] [--ready-timeout 900]
@@ -1451,7 +1451,7 @@ fn cmd_qwen4_compare(args: &[String]) -> ExitCode {
 }
 
 fn qwen4_compare(args: &[String]) -> Result<u8, String> {
-    use ignis_bench::qwen4_compare::{self as compare, Drafting, IgnisServers, Options, Record};
+    use ignis_bench::qwen4_compare::{self as compare, Arm, IgnisServers, Options, Record};
     use ignis_bench::{expert_cache, qwen4};
     if let Some(path) = opt(args, "from") {
         let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
@@ -1488,13 +1488,17 @@ fn qwen4_compare(args: &[String]) -> Result<u8, String> {
         opts = opts.smallest();
     }
     if let Some(raw) = opt(args, "drafting") {
-        opts.drafting = raw.split(',').map(|d| Drafting::parse(d.trim())).collect::<Result<_, _>>()?;
+        opts.drafting = raw.split(',').map(|d| Arm::parse(d.trim())).collect::<Result<_, _>>()?;
     }
     opts.starts = whole("starts", opts.starts)?;
     if opts.starts < 2 && !opts.smoke {
         return Err("--starts: at least 2, or the run cannot say how far apart a build's starts are (--smoke runs one)".to_string());
     }
-    opts.at_once = whole("at-once", opts.at_once)?.max(2);
+    if let Some(raw) = opt(args, "at-once") {
+        // Each count at least 2: one request alone is measured anyway.
+        let counts = raw.split(',').map(|n| n.trim().parse::<usize>().map(|n| n.max(2)).map_err(|_| format!("--at-once {raw}: whole numbers, `,` between")));
+        opts.at_once = counts.collect::<Result<_, _>>()?;
+    }
     opts.simulated_16gb = args.iter().any(|a| a == "--16gb");
     opts.agent_requests = whole("agent-requests", opts.agent_requests)?;
     opts.reply_tokens = whole("reply-tokens", opts.reply_tokens as usize)?.max(16) as u32;
