@@ -152,7 +152,7 @@ no card read, every entry is available.
 ```
 ignis-server model download                          # the configured --model-id (qwen3.8-27b by default)
 ignis-server model download qwen3.8-flash-next       # one or more ids
-ignis-server model download qwen4-35b-a3b            # from 0.11.3: one .ignis file, no sidecar
+ignis-server model download qwen4-35b-a3b            # one .ignis file, no sidecar
 ignis-server model download --all                    # every entry (refused when the card cannot load one)
 ignis-server model download qwen3.8-27b --out /mnt/usb   # somewhere other than --download-path
 ```
@@ -399,7 +399,7 @@ whole entry when it is not there
 ```
 ignis-server                                      # asks first: the size, the source, the destination
 ignis-server --model-id qwen3.8-flash-next        # the same, for another catalog entry
-ignis-server --model-id qwen4-35b-a3b             # from 0.11.3: finds or fetches qwen4_35b_a3b.ignis
+ignis-server --model-id qwen4-35b-a3b             # finds or fetches qwen4_35b_a3b.ignis
 ignis-server --download-enabled false             # never fetches: the placeholder template and the CPU mock
 ignis-server --download-path /weights
 ```

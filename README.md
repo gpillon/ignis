@@ -641,7 +641,7 @@ ignis-server model download qwen3.8-27b-abliterated-12g
 ignis-server model download swift-1.5-27b
 ignis-server model download swift-1.5-27b-16g
 ignis-server model download qwen3.8-flash-next
-ignis-server model download qwen4-35b-a3b           # from 0.11.3
+ignis-server model download qwen4-35b-a3b
 ignis-server model download ignis-image-2.1-turbo
 ```
 
