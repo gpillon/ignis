@@ -12,7 +12,7 @@
   [the baseline of #810](2026-12-05-qwen4-35b-a3b-baseline-and-what-the-round-kernels-of-819-give.md),
   [the staged kernel](2026-10-08-flash-next-routed-experts-staged.md)
 - Superseded by: none
-- Summary: RTX 5090, Qwen4-35B-A3B: the experts' decode kernel keeps 80-88% of its time with every expert in the L2; each expert on its selecting rows only, same bits, takes 8 rows from 67.5 to 50.7 us a layer and a served DFlash2 launch 14% less
+- Summary: RTX 5090, Qwen4-35B-A3B: the experts' decode kernel keeps 80-89% of its time with every expert in the L2; each expert on its selecting rows only, same bits, takes 8 rows from 67.5 to 50.7 us a layer and a served DFlash2 launch 13% less
 
 ## Question
 
@@ -42,19 +42,23 @@ The register kernel, the route both models loaded, and the selected route (us a 
 
 Flash-Next's sizes, synthetic records: 8 rows (56 distinct) 122.2 to 88.1 us, 3 rows 40.7 to 40.5.
 
-Served (expert launch at work / on the critical path, us), before #824 (`d8faed85`) and with the selected route at every
-width (`956cd1f6`):
+Served (an expert launch at work / on the critical path, us), before #824 (`d8faed85`) and after it: the final build
+(`60bde481`, the register kernel below 3 tokens) for DFlash2 and without drafting, and the selected route at every width
+(`956cd1f6`, the same code from 3 rows) for the MTP head and the simulated 16 GB card, those two traced while a kernel
+build ran on the host:
 
-| drafting, rows a launch | before | selected | round span a token, ms |
+| drafting, rows a launch | before | after | rounds, before and after |
 |---|--:|--:|--:|
-| DFlash2, 8 | 52.7 / 48.6 | 45.5 / 42.2 | 1.818 to 1.734 |
-| MTP head, 3 | 32.3 / 30.7 | 31.1 / 29.6 | 2.372 to 2.355 |
-| none, 1 | 21.2 / 20.1 | 22.8 / 21.8 | 3.346 to 3.409 |
-| DFlash2, 8, simulated 16 GB | 53.7 / 51.1 | 46.9 / 44.5 | 3.803 to 3.826 |
+| DFlash2, 8 | 52.7 / 48.6 | 45.7 / 42.4 | 504, 504 |
+| MTP head, 3 | 32.3 / 30.7 | 31.1 / 29.6 | 1,537, 1,537 |
+| none, 1 | 21.2 / 20.1 | 21.0 / 20.0 | 1,801, 1,800 |
+| DFlash2, 8, simulated 16 GB | 53.7 / 51.1 | 46.9 / 44.5 | 504, 504 |
 
-The one-row line is why the route launches the register kernel below 3 tokens (`60bde481`): its own instantiation read
-2-3% slower there in the bench and 7.5% served. The staged kernel (`IGNIS_FN_MOE_STAGED=1`) takes 26.4 us a launch at 3
-rows served, and its round 3% less a token.
+With drafting the same requests took the same number of rounds before and after, as the same bits would; without it
+one more round graph was traced before. With the selected instantiation at one row too (`956cd1f6`) a launch without
+drafting took 22.8 us, which is why the route launches the register kernel below 3 tokens: its own instantiation read
+2-3% slower there in the bench as well. The staged kernel (`IGNIS_FN_MOE_STAGED=1`) takes 26.4 us a launch at 3 rows
+served, and its round 3% less a token.
 
 ## Finding
 
@@ -67,7 +71,8 @@ Observed:
   the end. At 8 rows and 45 distinct experts an expert has 1.4 selecting rows on average: about 80% of the rotations,
   atomics, SwiGLU rows and h rows are for rows nobody reads. Carrying only the selecting rows, compacted, keeps every
   value that is read bit for bit (an MMA output element depends on its own row of A only, each row keeps its own scale)
-  and takes the 8-row call from 67.5 to 50.7 us; served, a DFlash2 launch from 52.7 to 45.5 us and its round 4.6% less.
+  and takes the 8-row call from 67.5 to 50.7 us; served, a DFlash2 launch from 52.7 to 45.7 us (the round 4.6% less a
+  token where the selected route was the only change, `956cd1f6` against `d8faed85`).
 - At 90% of the time on the critical path (0.92 under DFlash2, 0.95 under the MTP head and without drafting), the
   experts' critical-path share of a written token was 0.69 ms of 2.66 under DFlash2 and 0.58 of 2.69 under the MTP head,
   on #811's untraced budget; the selected route takes the DFlash2 figure to about 0.60 ms.
@@ -77,7 +82,7 @@ Observed:
   (overlapping the next unit's fetch; trims on a grouped schedule) are dead too.
 
 Inferred: a served round's rows share more experts than the bench's (its 8-row launch takes 52.7 us where the bench's
-takes 67.5), so fewer of its rows are wasted and the served gain (14%) is below the bench's (25%).
+takes 67.5), so fewer of its rows are wasted and the served gain (13%) is below the bench's (25%).
 
 ## Implications
 
