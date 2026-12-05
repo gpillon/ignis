@@ -1198,7 +1198,7 @@ async fn the_origins_say_where_each_value_comes_from() {
     );
     assert_eq!(
         origins_of(&origins, "model.max_context"),
-        [row(&shared, "default", false, None), row(&qwen, "profile", true, some("rtx5090")), row(&flash, "flag", true, some("--qwen38flashnext-model-max-context")), row(&qwen4, "default", false, None)]
+        [row(&shared, "default", false, None), row(&qwen, "profile", true, some("rtx5090")), row(&flash, "flag", true, some("--qwen38flashnext-model-max-context")), row(&qwen4, "profile", true, some("rtx5090"))]
     );
     assert_eq!(origins_of(&origins, "switch.drain_timeout")[0], row(&shared, "env", false, some("IGNIS_SWITCH_DRAIN_TIMEOUT")));
     assert_eq!(
@@ -1206,11 +1206,11 @@ async fn the_origins_say_where_each_value_comes_from() {
         [row(&shared, "default", false, None), row(&flash, "default", false, None), row(&qwen4, "default", false, None)],
         "a field only the models with experts take has no 27B row"
     );
-    // GitHub #336: the decode lanes are both models', and the profile's 3 is
-    // Flash-Next's own; the 27B's is its default.
+    // GitHub #336: the decode lanes are every text model's, and the profile's
+    // 3 is Flash-Next's own and its 8 Qwen4-35B-A3B's; the 27B's is its default.
     assert_eq!(
         origins_of(&origins, "spec.decode_lanes"),
-        [row(&shared, "default", false, None), row(&qwen, "default", false, None), row(&flash, "profile", true, some("rtx5090")), row(&qwen4, "default", false, None)]
+        [row(&shared, "default", false, None), row(&qwen, "default", false, None), row(&flash, "profile", true, some("rtx5090")), row(&qwen4, "profile", true, some("rtx5090"))]
     );
 
     // Every visible field, once per scope, and nothing hidden.
