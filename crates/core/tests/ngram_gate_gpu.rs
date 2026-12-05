@@ -9,8 +9,9 @@
 //!   each round's extents and commits, the head's drafts -- the round graphs
 //!   waiting on the card for rows that come a few milliseconds late.
 //! - **A disk that stalls makes a round wait, never fail it**: rows that come
-//!   1.2 s late on one round -- past the 1 s after which #580's research
-//!   failed the request, and twelve slices of the gate's wait -- decode the
+//!   2.5 s late on one round -- past the 1 s after which #580's research
+//!   failed the request, past the 2 s after which Windows resets a display
+//!   card whose kernel runs on, and 25 slices of the gate's wait -- decode the
 //!   same text.
 //! - **A gather that fails after the launch fails its round by name**, never
 //!   decoding on stale rows, and the load serves on: a fresh lane decodes as
@@ -37,8 +38,9 @@ const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 const TOKENS: usize = 24;
 /// A few milliseconds: the graph is well past its launch when its rows come.
 const LATE: Duration = Duration::from_millis(3);
-/// A disk that stops answering for longer than the research's bound.
-const STALL: Duration = Duration::from_millis(1_200);
+/// A disk that stops answering for longer than the research's bound and the
+/// display driver's watchdog.
+const STALL: Duration = Duration::from_millis(2_500);
 
 fn model_dir() -> PathBuf {
     std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from)
@@ -126,7 +128,7 @@ fn plain_rounds_decode_rows_gathered_after_the_launch_as_staged_rows() {
 
     let stalled = DeferredRows { stall: Some((5, STALL)), ..late() };
     let deferred = engine.generate_deferred(&[a.clone()], TOKENS, stalled).unwrap_or_else(|e| panic!("stalled: {e}"));
-    assert_eq!(deferred, alone, "a round whose rows came 1.2 s late");
+    assert_eq!(deferred, alone, "a round whose rows came 2.5 s late");
 
     let failing = DeferredRows { fail_round: Some(4), ..late() };
     let err = engine.generate_deferred(&[b.clone()], 8, failing).expect_err("a round with no rows fails");
@@ -162,7 +164,7 @@ fn verify_rounds_take_their_rows_after_the_pass_launch(backend: SpeculativeBacke
     let deferred = seen(
         engine.generate_speculative_deferred(&prompts[..1], TOKENS, stalled).unwrap_or_else(|e| panic!("stalled: {e}")),
     );
-    assert_eq!(deferred, one_lane, "a round whose rows came 1.2 s late");
+    assert_eq!(deferred, one_lane, "a round whose rows came 2.5 s late");
 
     let failing = DeferredRows { fail_round: Some(3), ..late() };
     let err = match engine.generate_speculative_deferred(&prompts[..1], TOKENS, failing) {

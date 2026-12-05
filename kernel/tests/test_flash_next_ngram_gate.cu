@@ -7,6 +7,9 @@
 //             launch, reach it byte for byte;
 //   stall     rows delivered after many slices of the gate's wait -- a disk that stalled -- still
 //             reach it byte for byte, the round passes, and nothing failed it;
+//   watchdog  at the gate's own slice, rows delivered 3 s late -- past the 2 s after which Windows
+//             resets a display card whose kernel runs on -- reach the device, the round passes and
+//             the card stays up;
 //   abort     an aborted ticket leaves the device zero rows -- never the previous round's -- and
 //             the round's refusal says so;
 //   stale     a `ready` that holds the previous round's ticket never lets this round's gate pass:
@@ -59,7 +62,7 @@ __global__ void consume(const unsigned char *rows, unsigned char *seen, uint32_t
   for (uint32_t i = threadIdx.x; i < bytes; i += blockDim.x) seen[i] = rows[i];
 }
 
-enum class Delivery { Before, After, Stall, Abort, Stale };
+enum class Delivery { Before, After, Stall, Watchdog, Abort, Stale };
 
 std::vector<unsigned char> pattern(std::size_t bytes, uint32_t seed) {
   std::vector<unsigned char> out(bytes);
@@ -179,6 +182,13 @@ int main() {
         std::memcpy(gate.rows(), host_rows.data(), kBytes);
         gate.deliver(ticket);
         break;
+      case Delivery::Watchdog:
+        std::this_thread::sleep_for(std::chrono::milliseconds(3000));
+        check(cudaStreamQuery(stream) == cudaErrorNotReady, "watchdog: the round still waits on the device");
+        (void)cudaGetLastError();
+        std::memcpy(gate.rows(), host_rows.data(), kBytes);
+        gate.deliver(ticket);
+        break;
       case Delivery::Abort:
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         // Rows of the aborted round sit in the block: the gate must still not take them.
@@ -224,6 +234,15 @@ int main() {
     const Round stalled = run(Delivery::Stall, c);
     check(stalled.seen == c, "stall: the device read the rows that came after many slices");
     check(stalled.refusal.empty(), "stall: passed: " + stalled.refusal);
+  }
+  // watchdog: the production slice, rows 3 s late.
+  {
+    gate.set_slice_nanos(ignis::flash_next::kGateSliceNanos);
+    const auto w = pattern(kBytes, 9);
+    const Round late = run(Delivery::Watchdog, w);
+    check(late.seen == w, "watchdog: the device read the rows that came 3 s late");
+    check(late.refusal.empty(), "watchdog: passed: " + late.refusal);
+    gate.set_slice_nanos(kSlice);
   }
   // abort, then recovery
   {
