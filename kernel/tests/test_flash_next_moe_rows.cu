@@ -5,8 +5,10 @@
 // the workspace's decode tokens, each adding its rows into the routed accumulator. That is exact
 // only if a row's sums do not depend on the rows sharing its launch: the register kernel's units
 // run one fp32 chain per token (the tokens are MMA rows, each scaled by its own power of two) and
-// the cross-unit sums are exact fixed point (ignis_moe.h). Held here, on the route Flash-Next
-// loads (IGNIS_MOE_DECODE_REGISTERS):
+// the cross-unit sums are exact fixed point (ignis_moe.h); the selected route carries only each
+// expert's selecting tokens, each still its own chain. Held here on the route the program loads
+// (IGNIS_MOE_DECODE_SELECTED, GitHub #824), and with the argument "registers" on the register
+// kernel's route:
 //
 //   per row      9, 16, 24 and 32 rows through fn_moe_experts_decode, routed as a verify round's
 //                columns are (each row sharing experts with the one before): every accumulator
@@ -43,8 +45,9 @@ constexpr uint32_t kPrefillTokens = 64;
 struct Workspace {
   DeviceBytes base{ignis_moe_workspace_bytes(&kGeometry, IGNIS_MOE_DECODE_MAX_TOKENS, kPrefillTokens)};
   DeviceBytes acc{static_cast<std::size_t>(kPrefillTokens) * kH * 8};
-  ignis_moe_workspace ws{base.p, IGNIS_MOE_DECODE_MAX_TOKENS, kPrefillTokens, IGNIS_MOE_DECODE_REGISTERS, kGeometry};
-  Workspace() {
+  ignis_moe_workspace ws{base.p, IGNIS_MOE_DECODE_MAX_TOKENS, kPrefillTokens, IGNIS_MOE_DECODE_SELECTED, kGeometry};
+  explicit Workspace(uint32_t route) {
+    ws.decode_route = route;
     MOE_RC(ignis_moe_workspace_init(&ws, acc.as<int64_t>(), nullptr));
     MOE_CUDA(cudaDeviceSynchronize());
   }
@@ -144,15 +147,17 @@ void graph_arm(Workspace &w, const ExpertSet &set) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char **argv) {
   int devices = 0;
   MOE_CUDA(cudaGetDeviceCount(&devices));
-  std::printf("flash_next moe rows: a verify round's MoE past the decode route's one launch\n");
+  const bool registers = argc > 1 && std::string(argv[1]) == "registers";
+  std::printf("flash_next moe rows: a verify round's MoE past the decode route's one launch, %s route\n",
+              registers ? "registers" : "selected");
   ExpertSet set;
   std::vector<int> identity(2 * kRecords);
   std::iota(identity.begin(), identity.end(), 0);
   set.place(identity);
-  Workspace w;
+  Workspace w(registers ? IGNIS_MOE_DECODE_REGISTERS : IGNIS_MOE_DECODE_SELECTED);
   per_row_arm(w, set);
   one_launch_arm(w, set);
   graph_arm(w, set);
