@@ -57,12 +57,16 @@ so its durations are not times): the down launch 132 CTAs of 256 threads on 170 
 8 rows, 2 / 2 / 1 CTA a SM), the up launch 128 CTAs; about two warps a scheduler, the top stall a long scoreboard on
 global loads.
 
-**The candidates, each gated before it was built** (the design was written before #580 was read; `.scratch/823`):
+**The candidates** (the design was written before #580 was read; `.scratch/823`). The gates of the first three were
+written before their runs; the rule that decided (a), (b) and (c), faster at each width where taken, was set after the
+first batch had measured them, and their product code was written while that batch waited for the card. The design's
+rule for a one-launch mix, 10% a mix at one row and 20% at three and eight, is not met by them: 0% at one row, 9-16%
+at three, 0-8% at eight (the table below). The binding gate for them is #811's served table:
 
 | candidate | the same bits | gate | measured | verdict |
 |---|---|---|---|---|
 | the next mix's weights warmed into L2 | yes | >= 1.0 us a mix at one row, 1.5 at three | ceiling 0.94 / 1.73 / 1.06 at 1 / 3 / 8 rows (hot against cold, before any prefetch cost); #580 measured the real thing a loss | dropped |
-| a call's rows split over row groups of CTAs | yes | faster at the widths it takes | +-0.3 us, slower at 6-8 rows | dropped |
+| a call's rows split over row groups of CTAs | yes | faster at the widths it takes | +-0.3 us, slower at 6-8 rows (one compiler ran beside this batch) | dropped |
 | one launch a mix, a counter hand-off | yes | >= 10% at one row, 20% at three and eight | not built: its gain over the dependent up is the hand-off; the dependent up loses from four rows, the hot ceiling bounds its fetch, #580 rejected a single-launch mix | not built |
 | (a) the combine and its inject in one launch past one row | yes | faster at every width 2-8 | 1.0-2.1 us a mix after a combine, every width 2-8, both models | kept |
 | (b) the inject folded into the overlap down past one row | yes | faster where taken | 0.5-0.8 us at 2-4 rows (Qwen4), 0.5 at 2 (Flash-Next), level at 3 (-0.12 and +0.09 in two runs); 0.2-1.0 and 0.2-2.1 us slower past them | kept up to 4 rows (Qwen4), 2 (Flash-Next) |
@@ -70,26 +74,25 @@ global loads.
 | fewer bits for mix_down / mix_up | no | #810's quality rule | not run: the matrices are FP8 already; their DRAM time is the 0.94-1.73 us ceiling above | not a candidate |
 | tensor cores for the up at eight rows | no | width invariance (ADR 0056) | not run: #821 showed a route that changes with the round's width changes DFlash2's text | not a candidate |
 
-**Kept, against today's** (the build with (a), (b) at every width and (c), against d59a8240, the same bench, three
-interleaved passes, the median, no compiler running; us a mix, after an inject, after a combine and its inject):
+**Kept, against today's.** The committed build (538eb717: (b) up to four rows on Qwen4-35B-A3B) against d59a8240, the
+same bench, two interleaved passes, the median, no compiler running; us a mix, after an inject, after a combine and
+its inject:
 
 | rows | mix, today | with them | after an inject, today | with them | after a combine, today | with them |
 |--:|--:|--:|--:|--:|--:|--:|
-| 1 | 4.76 | 4.75 | 5.22 | 5.23 | 6.03 | 6.05 |
-| 2 | 7.00 | 6.10 | 8.09 | 6.08 | 11.54 | 8.32 |
-| 3 | 8.03 | 7.39 | 9.12 | 8.07 | 11.42 | 9.60 |
-| 4 | 9.12 | 9.11 | 10.22 | 9.69 | 12.56 | 11.50 |
-| 5 | 10.10 | 10.12 | 11.15 | 11.38 | 13.49 | 12.48 |
-| 8 | 12.95 | 12.92 | 14.03 | 15.00 | 16.53 | 15.22 |
+| 1 | 4.75 | 4.75 | 5.19 | 5.20 | 6.02 | 6.02 |
+| 2 | 7.04 | 6.12 | 8.14 | 6.05 | 11.48 | 8.37 |
+| 3 | 8.09 | 7.39 | 9.15 | 8.07 | 11.48 | 9.63 |
+| 4 | 9.18 | 9.27 | 10.77 | 9.86 | 12.73 | 11.52 |
+| 8 | 12.87 | 12.89 | 14.03 | 14.00 | 16.55 | 15.25 |
 
-Flash-Next at 2 / 3 / 8 rows: a mix 8.99 to 7.94, 10.09 to 10.10, 17.21 to 17.19; after an inject 10.08 to 8.25, 11.24
-to 11.13, 18.47 to 20.59; after a combine 12.78 to 10.42, 13.98 to 12.83, 21.19 to 19.92. Past its rows (5-8 on
-Qwen4-35B-A3B, 3-8 on Flash-Next) the fold of (b) was slower or level, so the committed build keeps today's inject
-there; the prototype of (a) against a combine left alone and its inject folded (the other way to save the launch) won
-at every width from three rows. The committed build (538eb717, its fold to three rows on Flash-Next) against today's
-in two more passes, Qwen4-35B-A3B, us off a mix after an inject / after a combine: 2.08 / 3.12 at two rows, 1.08 / 1.85
-at three, 0.91 / 1.21 at four, 1.1-2.2 after a combine at five to eight; one row and a plain mix past three rows
-unchanged within 0.4 us.
+From five rows a mix after an inject runs today's route in both builds (their spread there reached 0.6 us). The build
+before it, with (b) at every width, in three passes: after an inject 11.15 to 11.38 us at five rows and 14.03 to 15.00
+at eight, so (b) stops at four; on Flash-Next it read 10.08 to 8.25 at two rows and 11.24 to 11.13, then 11.21 to 11.30
+in two more passes, at three, so it stops at two there (55a0ef4f). Flash-Next, the committed build: a mix 8.91 to 8.00
+at two rows, unchanged from three; after a combine 12.66 to 10.41 at two rows, 13.99 to 12.75 at three, 21.27 to 19.80
+at eight. The prototype of (a) against a combine left alone and its inject folded (the other way to save the launch)
+won at every width from three rows.
 
 **In the round again, at the end.** The same capture of the release servers before (d59a8240) and after (538eb717),
 one after the other on the same card (a compiler ran beside part of the first), the HC kernels together with the MoE
@@ -97,14 +100,15 @@ combine (which (a) takes into an `hc_` launch), the time nothing else runs, us a
 
 | rows | before: round | HC + combine alone | after: round | HC + combine alone |
 |--:|--:|--:|--:|--:|
-| 1 | 4,161 | 537 | 4,077 | 526 |
-| 3 (MTP) | 5,562 | 891 | 5,340 | 798 |
-| 4 (four lanes) | 5,810 | 941 | 5,610 | 882 |
-| 8 (MTP, four lanes) | 8,054 | 1,280 | 7,919 | 1,230 |
+| 1 | 4,161 | 499 | 4,077 | 489 |
+| 3 (MTP) | 5,562 | 853 | 5,340 | 760 |
+| 4 (four lanes) | 5,810 | 906 | 5,610 | 847 |
+| 8 (MTP, four lanes) | 8,054 | 1,256 | 7,919 | 1,207 |
 
 The one-row round, which runs the same kernels in both builds, moved 2% between them: the rounds' totals carry that much
-noise in this session, their HC parts less. In the served round the combine launch takes about 4.8-5 us a call before
-and after (the joint launch about what the combine alone took), against about 2.3 us in the bench.
+noise in this session, their HC parts less. The MoE combine took 4.0 us a call at three rows before (`combine_kernel`,
+then a 1.0 us inject); the joint launch takes 3.9 (`hc_combine_inject`, 38 a round), against about 2.3 us for a combine
+in the bench.
 
 `test_flash_next_hc.cu` holds every output of (a), (b) and (c) (x, the injection weights, the residual, the combined
 y, the zeroed accumulator) to the route each replaces, bit for bit, eager and from a captured graph, at 1 to 8 rows,
@@ -116,17 +120,19 @@ runs it; hc.cu compiles for compute_86 with no programmatic-dependency instructi
 Observed: in Qwen4-35B-A3B's decode round no other kernel runs while a hyper-connection mix does, so the mixes'
 479, 714 and 1,130 us a round at one, three and eight rows (14.5-16.6% of it) are what a change of them could take off
 at most, less a floor of about 193 us for their 346 MB. With their weights already in the L2 a mix is only 0.9-1.7 us
-faster; splitting a call's rows over more CTAs gains nothing; what grows with the rows is total work spread over SMs
-already busy. Three changes that keep every bit are faster where they are taken: past one row a combine and its
+faster; splitting a call's rows over more CTAs gains nothing. Three changes that keep every bit are faster where they
+are taken: past one row a combine and its
 inject in one launch (1.0-2.1 us a mix after a combine at 2-8 rows), the inject folded into the mix (0.5-0.8 us at 2-4
 rows) and the up launch as its down launch's dependent (0.6-0.9 us at 2-3 rows); at one row nothing changes.
 
-Observed in the round: the HC kernels and the MoE combine, the time nothing else runs, 891 to 798 us a three-row round
-(-93 us, 1.7% of it), 941 to 882 at four rows (-59), 1,280 to 1,230 at eight (-50), one row unchanged (537 and 526).
+Observed in the round: the HC kernels and the MoE combine, the time nothing else runs, 853 to 760 us a three-row round
+(-93 us, 1.7% of it), 906 to 847 at four rows (-59), 1,256 to 1,207 at eight (-49), one row unchanged (499 and 489).
 
 Inferred: from the bench, at three rows these take about 115 us off a round (40 mixes after a combine at 1.8 us, 40
-after an inject at 1.05), at four about 64, at eight about 52; the captures measured 93, 59 and 50. What a served
-round gains is #811's command's to say.
+after an inject at 1.05), at four about 64, at eight about 52; the captures measured 93, 59 and 49. What grows with a
+call's rows is then the work every CTA does for each row, spread over SMs the launches already fill, not a CTA's own
+serial chain (the row split, which shortens that chain, gained nothing); this was not profiled. What a served round
+gains is #811's command's to say: the rounds with drafting and several lanes, not one lane without drafting.
 
 ## Implications
 
@@ -134,10 +140,10 @@ round gains is #811's command's to say.
   rest of the fold); Flash-Next takes them at once, since they move no bit; the 27B does not run this file.
 - A served gain from these is expected with drafting and several lanes only, about 1-3% of a round; drafting off at
   one lane is unchanged. The command's table (#811) decides it, by the coordinator.
-- The mixes cannot get much closer to their bytes' floor while keeping the bits: their remaining time is the norm
-  every down CTA computes again, the activation every up CTA rebuilds, and one hand-off between two launches. A
-  larger step needs other arithmetic (a mix whose rank-256 projections take tensor cores at every width 1-8, so that
-  width invariance holds), held to #810's quality rule; it is not built here.
+- Inferred, not profiled: what is left of a mix keeping the bits is the norm every down CTA computes again, the
+  activation every up CTA rebuilds and one hand-off between two launches, so a larger step would need other
+  arithmetic (a mix whose rank-256 projections take tensor cores at every width 1-8, so that width invariance holds),
+  held to #810's quality rule; it is not built here.
 
 ## Limits and unknowns
 
@@ -148,8 +154,8 @@ round gains is #811's command's to say.
 - The round's HC times before any change are #821's capture of 549b9265, whose hc.cu is this work's starting point;
   the end captures ran on a busier card (a one-row round 4,161 us against 3,311 there), with one compiler beside part
   of the first build's: compare them with each other, not with #821's.
-- Why the MoE combine takes about 5 us a call in the served round and about 2.3 in the bench is not known: its 24
+- Why the MoE combine takes about 4 us a call in the served round and about 2.3 in the bench is not known: its 24
   CTAs at three rows recompute their row's gate, and the round's accumulator and the shared expert's output come from
-  other streams.
+  other streams. Nsight Compute gave no usable split of a mix's time (its cold single calls ran at idle clocks).
 - The combine and the inject past one row move from the experts' group of #811's budget to the HC group, since
   `hc_combine_inject` holds `::hc_`: compare the two groups together across this change.

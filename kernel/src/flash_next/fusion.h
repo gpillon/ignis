@@ -26,6 +26,8 @@ namespace ignis::flash_next {
 enum class Fusion : int32_t {
   HcNorm,   // step 1: the HC norm inside the mix's down launch (1-3 rows)     IGNIS_FN_HC_FUSED
   Inject,   // step 2: the pending inject (and combine) in the next mix (1 row) IGNIS_FN_INJECT_FUSED
+            //   and past one row (GitHub #823) the inject in the overlap route's mix, the combine with
+            //   its inject in one launch
   Score,    // step 3: the decode score's keys staged in 16-byte loads         IGNIS_FN_SCORE_FUSED
   Gdn,      // step 4: one grouped GEMV for qkv, z, a, b; the gating in conv   IGNIS_FN_GDN_FUSED
   Route,    // step 5: the router's select inside residency's demand resolve   IGNIS_FN_ROUTE_FUSED
