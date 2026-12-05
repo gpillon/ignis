@@ -12,7 +12,9 @@
 //   rebuilds the activation from the down partials in every CTA. Three
 //   launches, all wide -- two at up to kMaxFusedRows rows since GitHub #306's
 //   fusion study, where every down CTA runs the norm of its own stream itself
-//   (hc_norm_down);
+//   (hc_norm_down); at a model's geometry with FP8 projections, two at every
+//   decode width on the overlap route below (fusion.h's HcOverlap), which
+//   issues every load its launches do not produce first;
 // - the prefill route: mix_down and mix_up through fn_linear (tensor cores),
 //   the activation and the reduce on their own.
 // Both routes round to BF16 at the module's points (hc.h); they differ only in
@@ -30,12 +32,14 @@
 #include "fusion.h"
 
 #include "../moe_combine.cuh"
+#include "../pdl_launch.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <string>
 
@@ -621,6 +625,479 @@ __global__ void hc_up_reduce(const void *__restrict__ w, const __nv_bfloat16 *__
   }
 }
 
+// ---- the overlap route (fusion.h's HcOverlap) -----------------------------------------------
+//
+// The decode route's two launches at a model's geometry with FP8 projections, rewritten so no
+// load waits behind one it does not depend on (bench_flash_next_round_kernels, 2026-11-11). In
+// their SASS, hc_norm_down issues its weight loads only after the norm (a memory round trip and
+// three barriers) and then in four dependent waves, its writer CTA loads the block-inject weights
+// one vector at a time, and hc_up_reduce loads its weights one vector at a time after rebuilding
+// the activation from the partials. Here each launch issues first every load that does not depend
+// on its own results: the down CTAs' weights (a lane's 16-byte vectors of a row), the writer's
+// block-inject weights, every row's norm inputs (with a pending combine, its gate's operands too);
+// the rows' reductions then share one barrier pair, and the norm rides the down launch at every
+// decode width. At one row the up launch is a programmatic dependent of the down launch
+// (pdl_launch.cuh): it is resident while the down launch runs, fetches its weights then, and
+// waits for the down launch's results only when it reads them. Every value is computed by the
+// expressions of the kernels above in the same order: the same bits (test_flash_next_hc.cu holds
+// it at 1..8 rows). bench_flash_next_round_kernels, 2026-11-11, a layer's two mixes from DRAM: 1 row
+// 26.3 -> 16.1 us, 2 rows 31.0 -> 22.6, 3 rows 38.2 -> 25.3, 4 rows 45.3 -> 27.7, 8 rows 61.4 -> 40.2.
+
+// The geometries the route is written for (flash_next_internal.h's contract: 4 streams; Flash-Next's
+// 2560 wide at rank 320, Qwen4-35B-A3B's 2048 at rank 256, GitHub #819): a thread's elements of a
+// stream, a lane's FP8 vectors of a mix_down row and of a mix_up row, a thread's block-inject
+// vectors. The route's kernels take one as their template argument.
+template <int32_t kHiddenOf, int32_t kRankOf>
+struct OverlapDims {
+  static constexpr int32_t kHidden = kHiddenOf;
+  static constexpr int32_t kRank = kRankOf;
+  static constexpr int32_t kWidth = kDecodeStreams * kHidden;
+  static constexpr int32_t kSpan = kHidden / kThreads;
+  static constexpr int32_t kDownVectors = kHidden / 16 / 32;
+  static constexpr int32_t kUpVectors = kRank / 16 / 4;
+  static constexpr int32_t kInjectVectors = (kHidden / 8 + kThreads - 1) / kThreads;
+  static_assert(kSpan * kThreads == kHidden && kDownVectors * 32 * 16 == kHidden && kUpVectors * 64 == kRank &&
+                    kRank % kWarps == 0,
+                "the overlap route's loads cover its geometry exactly");
+};
+using FlashNextOverlap = OverlapDims<2560, 320>;
+using Qwen4Overlap = OverlapDims<2048, 256>;
+
+// hc_norm_down of `kRows` rows: its grid (rank / 8 down CTAs and a writer per stream), its values.
+// Dynamic shared memory: the rows' normed stream, kRows * hidden BF16.
+template <class D, int32_t kRows, PendingKind kPending>
+__global__ void __launch_bounds__(kThreads, kRows <= 3 ? 2 : 1)
+    hc_overlap_down(const __nv_bfloat16 *__restrict__ hidden, const __nv_bfloat16 *__restrict__ w_norm,
+                    const __nv_bfloat16 *__restrict__ inject, const uint8_t *__restrict__ w_down,
+                    __nv_bfloat16 *__restrict__ normed, float *__restrict__ inject_part,
+                    float *__restrict__ down_part, float eps, PendingArgs p) {
+  extern __shared__ __align__(16) unsigned char overlap_smem[];
+  __shared__ float partial[kRows][kWarps];
+  __shared__ float gate_partial[kPending == kCombine ? kRows : 1][kWarps];
+  __shared__ float gates[kRows];
+  __shared__ float inject_partial[kRows][kDecodeStreams][kWarps];
+  auto *rows_normed = reinterpret_cast<__nv_bfloat16 *>(overlap_smem);
+  // The up launch may be scheduled now: it waits for this grid before reading what it writes.
+  ignis::pdl::launch_dependents();
+  constexpr int32_t streams = kDecodeStreams;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp = tid / 32;
+  const int32_t lane = tid % 32;
+  const int32_t s = static_cast<int32_t>(blockIdx.y);
+  const bool writer = blockIdx.x == gridDim.x - 1;
+  const int32_t k = static_cast<int32_t>(blockIdx.x) * kWarps + warp;
+
+  // 1. The weights: a down CTA's mix_down rows, the writer's block-inject columns.
+  uint4 wv[D::kDownVectors];
+  uint4 iw[D::kInjectVectors][kDecodeStreams];
+  if (!writer) {
+    const auto *codes =
+        reinterpret_cast<const uint4 *>(w_down + static_cast<std::int64_t>(k) * D::kWidth + s * D::kHidden);
+#pragma unroll
+    for (int32_t i = 0; i < D::kDownVectors; ++i) {
+      wv[i] = __ldcs(codes + lane + 32 * i);
+    }
+  } else if (inject != nullptr) {
+#pragma unroll
+    for (int32_t cc = 0; cc < D::kInjectVectors; ++cc) {
+      const int32_t c = tid + kThreads * cc;
+      if (c < D::kHidden / 8) {
+#pragma unroll
+        for (int32_t j = 0; j < streams; ++j) {
+          const auto *wr =
+              reinterpret_cast<const uint4 *>(inject + static_cast<std::int64_t>(j) * D::kWidth + s * D::kHidden);
+          iw[cc][j] = __ldg(wr + c);
+        }
+      }
+    }
+  }
+
+  // 2. Every row's norm inputs: norm_stream_of's values (and with a pending inject or combine,
+  //    hc_norm_down's rebuild of them), thread t holding elements t, t + kThreads, ...
+  float scale[D::kSpan];
+#pragma unroll
+  for (int32_t j = 0; j < D::kSpan; ++j) {
+    scale[j] = 1.0F + __bfloat162float(w_norm[s * D::kHidden + tid + j * kThreads]);
+  }
+  float v[kRows][D::kSpan];
+  __nv_bfloat16 combined[kPending == kCombine ? kRows : 1][D::kSpan];
+  if constexpr (kPending == kNothing) {
+#pragma unroll
+    for (int32_t t = 0; t < kRows; ++t) {
+#pragma unroll
+      for (int32_t j = 0; j < D::kSpan; ++j) {
+        v[t][j] = __bfloat162float(hidden[(t * streams + s) * D::kHidden + tid + j * kThreads]);
+      }
+    }
+  } else if constexpr (kPending == kInject) {
+#pragma unroll
+    for (int32_t t = 0; t < kRows; ++t) {
+      const float injection = __ldg(p.inj + t * streams + s);
+#pragma unroll
+      for (int32_t j = 0; j < D::kSpan; ++j) {
+        const int32_t i = tid + j * kThreads;
+        const float y = __bfloat162float(__ldg(p.y + t * D::kHidden + i));
+        v[t][j] = bf(__bfloat162float(hidden[(t * streams + s) * D::kHidden + i]) + bf(y * injection));
+      }
+    }
+  } else {
+    // The combine's gate in ignis_moe::combine_gate's order (each thread's strided chain, the warp
+    // butterfly, the warps' partials summed in order), every row's at once.
+    float shared_v[kRows][D::kSpan];
+    long long acc_v[kRows][D::kSpan];
+    float hid[kRows][D::kSpan];
+    float dot[kRows];
+    float injection[kRows];
+#pragma unroll
+    for (int32_t t = 0; t < kRows; ++t) {
+      injection[t] = __ldg(p.inj + t * streams + s);
+      dot[t] = 0.0F;
+#pragma unroll
+      for (int32_t j = 0; j < D::kSpan; ++j) {
+        const int32_t i = tid + j * kThreads;
+        dot[t] = fmaf(__bfloat162float(p.x[t * D::kHidden + i]), __bfloat162float(p.w_gate[i]), dot[t]);
+        shared_v[t][j] = __ldg(p.shared + t * D::kHidden + i);
+        acc_v[t][j] = __ldg(p.acc + t * D::kHidden + i);
+        hid[t][j] = __bfloat162float(hidden[(t * streams + s) * D::kHidden + i]);
+      }
+    }
+#pragma unroll
+    for (int32_t t = 0; t < kRows; ++t) {
+      const float d = ignis_moe::warp_sum(dot[t]);
+      if (lane == 0) {
+        gate_partial[t][warp] = d;
+      }
+    }
+    __syncthreads();
+    if (tid < kRows) {
+      float sum = 0.0f;
+#pragma unroll
+      for (int32_t w = 0; w < kWarps; ++w) {
+        sum += gate_partial[tid][w];
+      }
+      gates[tid] = 1.0f / (1.0f + expf(-sum));
+    }
+    __syncthreads();
+#pragma unroll
+    for (int32_t t = 0; t < kRows; ++t) {
+      const float gate = gates[t];
+#pragma unroll
+      for (int32_t j = 0; j < D::kSpan; ++j) {
+        combined[t][j] = ignis_moe::combine_value(gate, shared_v[t][j], acc_v[t][j]);
+        v[t][j] = bf(hid[t][j] + bf(__bfloat162float(combined[t][j]) * injection[t]));
+      }
+    }
+  }
+
+  // 3. The rows' squares, block_sum's order, one barrier for all rows; the normed rows to shared
+  //    memory and, from the writer, to `normed` (and stream 0's writer stores the combined y).
+  float inv[kRows];
+#pragma unroll
+  for (int32_t t = 0; t < kRows; ++t) {
+    float squares = 0.0F;
+#pragma unroll
+    for (int32_t j = 0; j < D::kSpan; ++j) {
+      squares = fmaf(v[t][j], v[t][j], squares);
+    }
+    squares = warp_sum(squares);
+    if (lane == 0) {
+      partial[t][warp] = squares;
+    }
+  }
+  __syncthreads();
+#pragma unroll
+  for (int32_t t = 0; t < kRows; ++t) {
+    float total = 0.0F;
+#pragma unroll
+    for (int32_t w = 0; w < kWarps; ++w) {
+      total += partial[t][w];
+    }
+    inv[t] = rsqrtf(total / static_cast<float>(D::kHidden) + eps);
+  }
+#pragma unroll
+  for (int32_t t = 0; t < kRows; ++t) {
+#pragma unroll
+    for (int32_t j = 0; j < D::kSpan; ++j) {
+      const int32_t i = tid + j * kThreads;
+      const __nv_bfloat16 n = __float2bfloat16(v[t][j] * inv[t] * scale[j]);
+      rows_normed[t * D::kHidden + i] = n;
+      if (writer) {
+        normed[(t * streams + s) * D::kHidden + i] = n;
+      }
+    }
+  }
+  if constexpr (kPending == kCombine) {
+    if (writer && s == 0) {
+#pragma unroll
+      for (int32_t t = 0; t < kRows; ++t) {
+#pragma unroll
+        for (int32_t j = 0; j < D::kSpan; ++j) {
+          p.y[t * D::kHidden + tid + j * kThreads] = combined[t][j];
+        }
+      }
+    }
+  }
+  __syncthreads();
+
+  // 4. The writer: inject_partials' values for every row. The down CTAs: down_split's.
+  if (writer) {
+    if (inject == nullptr) {
+      return;
+    }
+    float dots[kRows][kDecodeStreams];
+#pragma unroll
+    for (int32_t t = 0; t < kRows; ++t) {
+#pragma unroll
+      for (int32_t j = 0; j < streams; ++j) {
+        dots[t][j] = 0.0F;
+      }
+    }
+#pragma unroll
+    for (int32_t cc = 0; cc < D::kInjectVectors; ++cc) {
+      const int32_t c = tid + kThreads * cc;
+      if (c < D::kHidden / 8) {
+#pragma unroll
+        for (int32_t t = 0; t < kRows; ++t) {
+          const uint4 nv = reinterpret_cast<const uint4 *>(rows_normed + t * D::kHidden)[c];
+#pragma unroll
+          for (int32_t j = 0; j < streams; ++j) {
+            dots[t][j] = dot8(iw[cc][j], nv, dots[t][j]);
+          }
+        }
+      }
+    }
+#pragma unroll
+    for (int32_t t = 0; t < kRows; ++t) {
+#pragma unroll
+      for (int32_t j = 0; j < streams; ++j) {
+        const float d = warp_sum(dots[t][j]);
+        if (lane == 0) {
+          inject_partial[t][j][warp] = d;
+        }
+      }
+    }
+    __syncthreads();
+    if (tid < kRows * streams) {
+      const int32_t t = tid / streams;
+      const int32_t j = tid % streams;
+      float total = 0.0F;
+      for (int32_t w = 0; w < kWarps; ++w) {
+        total += inject_partial[t][j][w];
+      }
+      inject_part[(t * streams + s) * streams + j] = total;
+    }
+    return;
+  }
+  float acc[kRows];
+#pragma unroll
+  for (int32_t t = 0; t < kRows; ++t) {
+    acc[t] = 0.0F;
+  }
+#pragma unroll
+  for (int32_t n = 0; n < D::kDownVectors; ++n) {
+    const int32_t vv = lane + 32 * n;
+    const auto *cp = reinterpret_cast<const uint16_t *>(&wv[n]);
+    float2 wf[8];
+#pragma unroll
+    for (int32_t i = 0; i < 8; ++i) {
+      wf[i] = e4m3x2(cp[i]);
+    }
+#pragma unroll
+    for (int32_t t = 0; t < kRows; ++t) {
+      const auto *xr = reinterpret_cast<const uint4 *>(rows_normed + t * D::kHidden) + 2 * vv;
+      const uint4 x0 = xr[0];
+      const uint4 x1 = xr[1];
+      const auto *xb0 = reinterpret_cast<const __nv_bfloat162 *>(&x0);
+      const auto *xb1 = reinterpret_cast<const __nv_bfloat162 *>(&x1);
+#pragma unroll
+      for (int32_t i = 0; i < 4; ++i) {
+        const float2 a = __bfloat1622float2(xb0[i]);
+        acc[t] = fmaf(wf[i].x, a.x, acc[t]);
+        acc[t] = fmaf(wf[i].y, a.y, acc[t]);
+      }
+#pragma unroll
+      for (int32_t i = 0; i < 4; ++i) {
+        const float2 a = __bfloat1622float2(xb1[i]);
+        acc[t] = fmaf(wf[4 + i].x, a.x, acc[t]);
+        acc[t] = fmaf(wf[4 + i].y, a.y, acc[t]);
+      }
+    }
+  }
+#pragma unroll
+  for (int32_t t = 0; t < kRows; ++t) {
+    const float d = warp_sum(acc[t]);
+    if (lane == 0) {
+      down_part[(s * kRows + t) * D::kRank + k] = d;
+    }
+  }
+}
+
+// hc_up_reduce of `kRows` rows: its grid, lane map and values. Its weights, the scales and what the
+// down launch does not write (the pending injection weights, the residual it reads) are loaded
+// before griddepcontrol.wait; what the down launch writes (the partials, the normed rows, the
+// inject partials, a combine's y) after it, with coherent loads through pointers that are not
+// __restrict__ (ptxas scheduled a non-coherent load of the partials above the wait). The partials
+// of every row are loaded before any is summed. kDependent: launched as the down launch's
+// programmatic dependent (the wait compiled in only then).
+template <class D, int32_t kRows, bool kPending, bool kDependent>
+__global__ void __launch_bounds__(kThreads)
+    hc_overlap_up(const uint8_t *__restrict__ w, const __nv_bfloat16 *__restrict__ up_scales,
+                  const float *down_part, const __nv_bfloat16 *__restrict__ down_scales,
+                  const __nv_bfloat16 *normed, const float *inject_part, __nv_bfloat16 *__restrict__ x,
+                  float *__restrict__ inj, PendingArgs pending, __nv_bfloat16 *residual,
+                  long long *__restrict__ acc_zero) {
+  constexpr int32_t streams = kDecodeStreams;
+  constexpr int32_t kIters = (kRows * D::kRank + kThreads - 1) / kThreads;
+  __shared__ __align__(16) float act[kRows * D::kRank];
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp = tid / 32;
+  const int32_t lane = tid % 32;
+  const int32_t pair = lane / 16;
+  const int32_t s = (lane / 4) % 4;
+  const int32_t quarter = lane % 4;
+  const int32_t h = (static_cast<int32_t>(blockIdx.x) * kWarps + warp) * 2 + pair;
+  const std::int64_t o = static_cast<std::int64_t>(s) * D::kHidden + h;  // the mix_up row
+
+  uint4 wv[D::kUpVectors];
+  {
+    const auto *codes = reinterpret_cast<const uint4 *>(w + o * D::kRank);
+#pragma unroll
+    for (int32_t i = 0; i < D::kUpVectors; ++i) {
+      wv[i] = __ldcs(codes + quarter + 4 * i);
+    }
+  }
+  // The scales by coherent loads too: ptxas keeps them above griddepcontrol.wait (it moved
+  // non-coherent ones below it, a memory round trip after the wait).
+  const float scale = __bfloat162float(__ldcs(up_scales + o));
+  float dscale[kIters];
+#pragma unroll
+  for (int32_t it = 0; it < kIters; ++it) {
+    const int32_t i = tid + it * kThreads;
+    dscale[it] = i < kRows * D::kRank ? __bfloat162float(__ldcs(down_scales + i % D::kRank)) : 0.0F;
+  }
+  float pending_inj[kRows];
+  float res[kRows];
+  if constexpr (kPending) {
+    if (quarter == 0) {
+#pragma unroll
+      for (int32_t t = 0; t < kRows; ++t) {
+        pending_inj[t] = pending.inj[t * streams + s];
+        res[t] = __bfloat162float(residual[t * D::kWidth + o]);
+      }
+    }
+  }
+  if constexpr (kDependent) {
+    ignis::pdl::wait();
+  }
+
+  float dp[kIters][kDecodeStreams];
+#pragma unroll
+  for (int32_t it = 0; it < kIters; ++it) {
+    const int32_t i = tid + it * kThreads;
+    if (i < kRows * D::kRank) {
+      const int32_t t = i / D::kRank;
+      const int32_t kk = i % D::kRank;
+#pragma unroll
+      for (int32_t q = 0; q < streams; ++q) {
+        dp[it][q] = __ldcg(down_part + (q * kRows + t) * D::kRank + kk);
+      }
+    }
+  }
+  float nrm[kRows];
+#pragma unroll
+  for (int32_t t = 0; t < kRows; ++t) {
+    nrm[t] = __bfloat162float(__ldcg(normed + t * D::kWidth + o));
+  }
+  float py[kRows];
+  if constexpr (kPending) {
+    if (quarter == 0) {
+#pragma unroll
+      for (int32_t t = 0; t < kRows; ++t) {
+        py[t] = __bfloat162float(__ldcg(pending.y + t * D::kHidden + h));
+      }
+    }
+  }
+#pragma unroll
+  for (int32_t it = 0; it < kIters; ++it) {
+    const int32_t i = tid + it * kThreads;
+    if (i < kRows * D::kRank) {
+      float sum = 0.0F;
+#pragma unroll
+      for (int32_t q = 0; q < streams; ++q) {
+        sum += dp[it][q];
+      }
+      const float down = bf(sum * dscale[it]);
+      const float d = bf(down / static_cast<float>(streams));
+      act[i] = bf(d / (1.0F + __expf(-d)));
+    }
+  }
+  if (inject_part != nullptr && blockIdx.x == 0 && tid < kRows * streams) {
+    const int32_t t = tid / streams;
+    const int32_t q = tid % streams;
+    inj[t * streams + q] = inject_weight(inject_part + t * streams * streams, q, streams);
+  }
+  __syncthreads();
+
+  float acc[kRows];
+#pragma unroll
+  for (int32_t t = 0; t < kRows; ++t) {
+    acc[t] = 0.0F;
+  }
+#pragma unroll
+  for (int32_t n = 0; n < D::kUpVectors; ++n) {
+    const int32_t vv = quarter + 4 * n;
+    const auto *cp = reinterpret_cast<const uint16_t *>(&wv[n]);
+    float2 wf[8];
+#pragma unroll
+    for (int32_t i = 0; i < 8; ++i) {
+      wf[i] = e4m3x2(cp[i]);
+    }
+#pragma unroll
+    for (int32_t t = 0; t < kRows; ++t) {
+      const float4 *a = reinterpret_cast<const float4 *>(&act[t * D::kRank + vv * 16]);
+#pragma unroll
+      for (int32_t i = 0; i < 4; ++i) {
+        const float4 av = a[i];
+        acc[t] = fmaf(wf[2 * i].x, av.x, acc[t]);
+        acc[t] = fmaf(wf[2 * i].y, av.y, acc[t]);
+        acc[t] = fmaf(wf[2 * i + 1].x, av.z, acc[t]);
+        acc[t] = fmaf(wf[2 * i + 1].y, av.w, acc[t]);
+      }
+    }
+  }
+  const int32_t leader = lane & ~15;  // stream 0, quarter 0 of this lane's h
+#pragma unroll
+  for (int32_t t = 0; t < kRows; ++t) {
+    float dot = acc[t];
+    dot += __shfl_xor_sync(0xffffffffU, dot, 1);
+    dot += __shfl_xor_sync(0xffffffffU, dot, 2);
+    const float up = bf(dot * scale);
+    const float m = bf(sigmoid(up));
+    const float term = bf(m * nrm[t]);
+    float sum = 0.0F;
+#pragma unroll
+    for (int32_t q = 0; q < streams; ++q) {
+      sum += __shfl_sync(0xffffffffU, term, leader + 4 * q);
+    }
+    if (lane == leader) {
+      x[t * D::kHidden + h] = __float2bfloat16(sum / static_cast<float>(streams));
+    }
+  }
+  if constexpr (kPending) {
+    if (quarter == 0) {
+#pragma unroll
+      for (int32_t t = 0; t < kRows; ++t) {
+        const float injection = bf(py[t] * pending_inj[t]);
+        residual[t * D::kWidth + o] = __float2bfloat16(res[t] + injection);
+        if (acc_zero != nullptr && s == 0) {
+          acc_zero[t * D::kHidden + h] = 0;
+        }
+      }
+    }
+  }
+}
+
+
 // hidden[r][s][h] = bf16(hidden + bf16(y[r][h] * inj[r][s])).
 __global__ void hc_inject_kernel(const __nv_bfloat16 *__restrict__ y, const float *__restrict__ inj,
                                  __nv_bfloat16 *__restrict__ hidden, int32_t streams, int32_t width,
@@ -664,9 +1141,118 @@ bool decode_route(const Geometry &g, const HcWeights &w, int32_t rows) {
          aligned16(w.mix_up.data);
 }
 
+// The overlap route takes the decode route's `rows` rows at a geometry it is written for (Flash-Next's
+// or Qwen4-35B-A3B's hidden and rank) with FP8 projections, the norm folded into the down launch
+// (HcNorm) and HcOverlap on (fusion.h).
+bool overlap_route(const Geometry &g, const HcWeights &w, int32_t rows) {
+  const bool geometry = (g.hidden == FlashNextOverlap::kHidden && g.hc_rank == FlashNextOverlap::kRank) ||
+                        (g.hidden == Qwen4Overlap::kHidden && g.hc_rank == Qwen4Overlap::kRank);
+  return decode_route(g, w, rows) && geometry && w.mix_down.format == WeightFormat::Fp8RowScale &&
+         w.mix_up.format == WeightFormat::Fp8RowScale && decode_fused() && fused(Fusion::HcOverlap);
+}
+
+static_assert(kDecodeRows * FlashNextOverlap::kHidden * sizeof(__nv_bfloat16) +
+                      (kDecodeRows * kWarps * (2 + kDecodeStreams) + kDecodeRows) * sizeof(float) <=
+                  48 * 1024,
+              "the overlap route's rows outgrow the default dynamic shared memory");
+
+// The rows up to which the overlap route's up launch is a programmatic dependent of its down
+// launch (measured at 1, 3 and 8 rows: it pays at one).
+constexpr int32_t kOverlapDependentRows = 1;
+
+// Whether that up launch is a programmatic dependent where the device has them; off, a plain launch
+// at every width, as on a card below compute capability 9.0 (fn_hc_set_overlap_dependent).
+std::atomic<bool> g_overlap_dependent{true};
+
+// The overlap route's two launches for `kRows` rows at the geometry D; `kind` other than kNothing
+// only at one row (folds()).
+template <class D, int32_t kRows>
+bool overlap_launch(const HcWeights &w, const __nv_bfloat16 *in, const __nv_bfloat16 *block_inject,
+                    __nv_bfloat16 *normed, float *inject_part, float *down_part, __nv_bfloat16 *out,
+                    float *out_inj, float eps, PendingKind kind, const PendingArgs &pending,
+                    __nv_bfloat16 *residual, long long *acc_zero, cudaStream_t stream) {
+  const dim3 down_grid(D::kRank / kWarps + 1, kDecodeStreams);
+  const std::size_t bytes = static_cast<std::size_t>(kRows) * D::kHidden * sizeof(__nv_bfloat16);
+  const auto *norm_w = static_cast<const __nv_bfloat16 *>(w.hc_norm);
+  const auto *down_w = static_cast<const uint8_t *>(w.mix_down.data);
+  if (kind == kNothing) {
+    hc_overlap_down<D, kRows, kNothing><<<down_grid, kThreads, bytes, stream>>>(in, norm_w, block_inject, down_w,
+                                                                                normed, inject_part, down_part, eps,
+                                                                                pending);
+  } else if constexpr (kRows == 1) {
+    if (kind == kInject) {
+      hc_overlap_down<D, 1, kInject><<<down_grid, kThreads, bytes, stream>>>(in, norm_w, block_inject, down_w, normed,
+                                                                             inject_part, down_part, eps, pending);
+    } else {
+      hc_overlap_down<D, 1, kCombine><<<down_grid, kThreads, bytes, stream>>>(in, norm_w, block_inject, down_w, normed,
+                                                                              inject_part, down_part, eps, pending);
+    }
+  } else {
+    fn_set_error("fn_hc_mix: a folded inject past one row");
+    return false;
+  }
+  if (!launched("fn_hc_mix: norm and down (overlap)")) {
+    return false;
+  }
+  // At one row a programmatic dependent of the down launch where the device has them
+  // (pdl_launch.cuh); past it a plain launch, whose griddepcontrol.wait returns at once
+  // (bench_flash_next_round_kernels, 2026-11-11, us a layer's two mixes against the same route
+  // without the dependency: 1 row 15.98 against 17.79, 3 rows 26.68 against 24.93, 8 rows 45.00
+  // against 39.66).
+  constexpr bool kDependent = kRows <= kOverlapDependentRows;
+  const bool dependent = kDependent && g_overlap_dependent.load(std::memory_order_relaxed);
+  const auto *up_w = static_cast<const uint8_t *>(w.mix_up.data);
+  const float *parts = block_inject != nullptr ? inject_part : nullptr;
+  const dim3 up_grid(D::kHidden / (2 * kWarps));
+  const cudaError_t err =
+      pending.inj != nullptr
+          ? ignis::pdl::launch(hc_overlap_up<D, kRows, true, kDependent>, up_grid, dim3(kThreads), 0, stream, dependent,
+                               up_w, fp8_scales(w.mix_up), static_cast<const float *>(down_part),
+                               fp8_scales(w.mix_down), static_cast<const __nv_bfloat16 *>(normed), parts, out, out_inj,
+                               pending, residual, acc_zero)
+          : ignis::pdl::launch(hc_overlap_up<D, kRows, false, kDependent>, up_grid, dim3(kThreads), 0, stream,
+                               dependent, up_w, fp8_scales(w.mix_up), static_cast<const float *>(down_part),
+                               fp8_scales(w.mix_down), static_cast<const __nv_bfloat16 *>(normed), parts, out, out_inj,
+                               pending, residual, acc_zero);
+  if (err != cudaSuccess) {
+    (void)cudaGetLastError();
+    fn_set_error(std::string("fn_hc_mix: up and reduce (overlap): launch failed: ") + cudaGetErrorString(err));
+    return false;
+  }
+  return launched("fn_hc_mix: up and reduce (overlap)");
+}
+
+template <class D>
+bool overlap_mix(int32_t rows, const HcWeights &w, const __nv_bfloat16 *in, const __nv_bfloat16 *block_inject,
+                 __nv_bfloat16 *normed, float *inject_part, float *down_part, __nv_bfloat16 *out, float *out_inj,
+                 float eps, PendingKind kind, const PendingArgs &pending, __nv_bfloat16 *residual,
+                 long long *acc_zero, cudaStream_t stream) {
+  switch (rows) {
+    case 1: return overlap_launch<D, 1>(w, in, block_inject, normed, inject_part, down_part, out, out_inj, eps, kind,
+                                        pending, residual, acc_zero, stream);
+    case 2: return overlap_launch<D, 2>(w, in, block_inject, normed, inject_part, down_part, out, out_inj, eps, kind,
+                                        pending, residual, acc_zero, stream);
+    case 3: return overlap_launch<D, 3>(w, in, block_inject, normed, inject_part, down_part, out, out_inj, eps, kind,
+                                        pending, residual, acc_zero, stream);
+    case 4: return overlap_launch<D, 4>(w, in, block_inject, normed, inject_part, down_part, out, out_inj, eps, kind,
+                                        pending, residual, acc_zero, stream);
+    case 5: return overlap_launch<D, 5>(w, in, block_inject, normed, inject_part, down_part, out, out_inj, eps, kind,
+                                        pending, residual, acc_zero, stream);
+    case 6: return overlap_launch<D, 6>(w, in, block_inject, normed, inject_part, down_part, out, out_inj, eps, kind,
+                                        pending, residual, acc_zero, stream);
+    case 7: return overlap_launch<D, 7>(w, in, block_inject, normed, inject_part, down_part, out, out_inj, eps, kind,
+                                        pending, residual, acc_zero, stream);
+    case 8: return overlap_launch<D, 8>(w, in, block_inject, normed, inject_part, down_part, out, out_inj, eps, kind,
+                                        pending, residual, acc_zero, stream);
+    default: fn_set_error("fn_hc_mix: the overlap route takes 1.." + std::to_string(kDecodeRows) + " rows"); return false;
+  }
+}
+
 }  // namespace
 
 void fn_hc_set_decode_fused(bool on) { set_fused(Fusion::HcNorm, on); }
+
+void fn_hc_set_overlap_dependent(bool on) { g_overlap_dependent.store(on, std::memory_order_relaxed); }
 
 std::size_t fn_hc_mix_scratch_bytes(const Geometry &g, int32_t rows) {
   const auto wave = static_cast<std::size_t>(std::min(rows, kWaveRows));
@@ -802,6 +1388,15 @@ int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t r
     if (pending.inj != nullptr && (!fused || n != rows)) {
       fn_set_error("fn_hc_mix: a folded inject outside the fused decode route");
       return -1;
+    }
+    if (overlap_route(g, w, n)) {
+      const PendingKind kind = pending.inj == nullptr ? kNothing : pending.acc == nullptr ? kInject : kCombine;
+      const auto run = g.hidden == FlashNextOverlap::kHidden ? overlap_mix<FlashNextOverlap> : overlap_mix<Qwen4Overlap>;
+      if (!run(n, w, in, block_inject, normed, inject_part, down_part, out, out_inj, g.rms_norm_eps, kind, pending,
+               residual, acc_zero, stream)) {
+        return -1;
+      }
+      continue;
     }
     if (!fused) {
       hc_norm<<<dim3(static_cast<uint32_t>(g.streams), static_cast<uint32_t>(n)), kThreads, 0, stream>>>(

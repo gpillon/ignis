@@ -14,7 +14,8 @@ constexpr int32_t kCount = static_cast<int32_t>(Fusion::kCount);
 
 constexpr const char *kEnv[] = {"IGNIS_FN_HC_FUSED",  "IGNIS_FN_INJECT_FUSED", "IGNIS_FN_SCORE_FUSED",
                                 "IGNIS_FN_GDN_FUSED", "IGNIS_FN_ROUTE_FUSED",  "IGNIS_FN_QSA_FUSED",
-                                "IGNIS_FN_STAGING_FUSED", "IGNIS_FN_QSA_BRANCH_FUSED", "IGNIS_FN_GDN_CHAIN_FUSED"};
+                                "IGNIS_FN_STAGING_FUSED", "IGNIS_FN_QSA_BRANCH_FUSED", "IGNIS_FN_GDN_CHAIN_FUSED",
+                                "IGNIS_FN_HC_OVERLAP_FUSED"};
 static_assert(sizeof(kEnv) / sizeof(kEnv[0]) == kCount, "every fusion names its environment variable");
 
 // kUnread (zero-initialized, so a fusion added later starts there too) until the first read

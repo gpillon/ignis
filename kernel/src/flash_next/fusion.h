@@ -27,6 +27,10 @@ enum class Fusion : int32_t {
   // A decode call's GDN core in three launches, each a programmatic dependent of the one before
   // it (gdn_decode.h)                                                          IGNIS_FN_GDN_CHAIN_FUSED
   GdnChain,
+  // The HC mix's decode launches with every independent load at entry, the norm in the down
+  // launch at 1-8 rows, at one row the up launch a programmatic dependent of the down launch
+  // (hc.cu's overlap route)                                                    IGNIS_FN_HC_OVERLAP_FUSED
+  HcOverlap,
   kCount
 };
 
