@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use ignis_core::identity::MatchKey;
 use ignis_core::ngram_table::GatherGate;
-use ignis_core::scheduler::{DiskBlob, DiskBlobMeta, DiskOp, DiskOutcome, DiskSource, DiskTarget};
+use ignis_core::scheduler::{DiskBlob, DiskBlobMeta, DiskEvent, DiskOp, DiskOutcome, DiskSource, DiskTarget};
 use ignis_core::{Compute, DecodeJob, DecodeParams};
 use ignis_runtime::kv_disk::{self, DiskIdentity, DiskStore, FileHeader, HEADER_BYTES};
 use ignis_runtime::{Model, RuntimeCompute, TransferPace, TransferWindow};
@@ -73,6 +73,11 @@ fn new_rig(tag: &str) -> Rig {
 
 /// A rig whose moves onto the device are fed at `pace` (GitHub #309).
 fn new_rig_paced(tag: &str, pace: TransferPace) -> Rig {
+    new_rig_with(tag, pace, WINDOW)
+}
+
+/// [`new_rig_paced`] with windows of `window` bytes.
+fn new_rig_with(tag: &str, pace: TransferPace, window: u64) -> Rig {
     let location = temp_location(tag);
     let leaf = Arc::new(ByteLeaf::new());
     let model = Arc::new(Model::load(Arc::clone(&leaf)).unwrap());
@@ -83,13 +88,13 @@ fn new_rig_paced(tag: &str, pace: TransferPace) -> Rig {
         identity(),
         gate.clone(),
         Box::new(|| Ok(100 << 30)),
-        WINDOW,
+        window,
         10 << 30,
     )
     .unwrap()
     .unwrap();
     let staging: Vec<ignis_runtime::StagingWindow> = (0..kv_disk::STAGING_WINDOWS)
-        .map(|_| Box::new(ignis_artifact::AlignedBuffer::new(WINDOW as usize).unwrap()) as ignis_runtime::StagingWindow)
+        .map(|_| Box::new(ignis_artifact::AlignedBuffer::new(window as usize).unwrap()) as ignis_runtime::StagingWindow)
         .collect();
     let compute = RuntimeCompute::new(model, 0).with_kv_disk(store, staging).with_transfer_pace(pace);
     let cleanup = TempDir(location.clone());
@@ -383,6 +388,57 @@ fn a_kv_ram_spill_hands_the_writer_every_window_as_it_starts_and_commits_on_its_
         .unwrap();
     assert!(matches!(run(&rig.compute, blob).0, DiskOutcome::Restored { .. }));
     assert_eq!(decode(&rig.compute, 4, 5), decode(&twin.compute, 4, 5), "and the file holds the same sequence");
+}
+
+#[test]
+fn a_kv_ram_window_waiting_for_a_staging_slot_moves_on_the_wake_of_the_transfer_that_frees_it() {
+    // Each blob one window whose tail is not whole sectors, so a spill from
+    // KV-RAM writes it through a staging slot. Both slots hold the windows of
+    // two spills from the device, their writes queued behind a pending
+    // gather, and the KV-RAM spill finds none free. The device spills are
+    // discarded: their writes, dropped unrun, wake the engine as they end,
+    // and the advance on that gives their slots back and hands the KV-RAM
+    // window to the writer, which commits on its own wakes. Nothing advances
+    // but on a wake.
+    let rig = new_rig_with("kvram-slot", TransferPace::UNPACED, 64 << 10);
+    for r in [1, 2, 3] {
+        prefill(&rig.compute, r);
+    }
+    let held = rig.gate.enter();
+    for r in [1, 2] {
+        rig.compute.disk_spill(DiskBlob::Live(r), DiskSource::Device, live_meta()).unwrap();
+    }
+    for _ in 0..3 {
+        assert!(rig.compute.disk_advance().is_empty());
+    }
+    assert_eq!(rig.compute.disk_staging_busy(), 2, "both slots hold a device window");
+    rig.compute.evict(3).unwrap();
+    let woken = counting_waker(&rig);
+    let blob = DiskBlob::Live(3);
+    rig.compute.disk_spill(blob, DiskSource::KvRam, live_meta()).unwrap();
+    for r in [1, 2] {
+        rig.compute.disk_discard(DiskBlob::Live(r));
+    }
+    until_woken(&woken, 2);
+    drop(held);
+    assert!(rig.compute.disk_advance().is_empty(), "the advance on the wake hands the KV-RAM window over");
+    until_woken(&woken, 3);
+    assert!(rig.compute.disk_advance().is_empty(), "the header is written last");
+    until_woken(&woken, 4);
+    let ended = rig.compute.disk_advance();
+    assert_eq!(ended.len(), 1, "{ended:?}");
+    assert!(matches!(ended[0].outcome, DiskOutcome::Spilled { .. }), "{ended:?}");
+}
+
+#[test]
+fn a_withdrawal_that_finds_no_spill_under_way_is_reported_at_the_next_advance() {
+    // The scheduler withdraws only a spill it holds under way, and waits for
+    // the report: one that finds none is reported all the same.
+    let rig = new_rig("withdraw-none");
+    let blob = DiskBlob::Checkpoint(9);
+    rig.compute.disk_withdraw(blob);
+    let ended = rig.compute.disk_advance();
+    assert_eq!(ended, vec![DiskEvent { blob, outcome: DiskOutcome::Failed { op: DiskOp::Write } }]);
 }
 
 #[test]

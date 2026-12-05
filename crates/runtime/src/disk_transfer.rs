@@ -146,11 +146,12 @@ struct Transfer<L: StepLeaf> {
 
 impl<L: StepLeaf> Transfer<L> {
     /// What each IO request of this transfer is submitted under: its cancel
-    /// flag, and a wake for the requests of a spill from KV-RAM, which moves
-    /// on between advances (GitHub #828).
+    /// flag, and a wake when it ends (GitHub #828). A spill from KV-RAM moves
+    /// on between advances on those wakes, and a window of one waiting for a
+    /// staging slot on the wake of the request whose end frees it, a
+    /// draining transfer's included.
     fn control(&self) -> JobControl {
-        let wake = matches!(self.kind, Kind::Spill { from: DiskSource::KvRam, .. });
-        JobControl { cancel: Some(Arc::clone(&self.cancel)), wake }
+        JobControl { cancel: Some(Arc::clone(&self.cancel)), wake: true }
     }
 
     fn window(&self, index: usize, window_bytes: u64) -> TransferWindow {
@@ -457,10 +458,15 @@ impl<L: StepLeaf> RuntimeCompute<L> {
         let Some(tier) = guard.as_mut() else {
             return;
         };
-        if let Some(at) = tier.transfers.iter().position(|t| t.blob == blob) {
-            let mut transfer = tier.transfers.remove(at);
-            transfer.report = Some(DiskOutcome::Failed { op: DiskOp::Write });
-            self.abandon(tier, transfer, true);
+        match tier.transfers.iter().position(|t| t.blob == blob) {
+            Some(at) => {
+                let mut transfer = tier.transfers.remove(at);
+                transfer.report = Some(DiskOutcome::Failed { op: DiskOp::Write });
+                self.abandon(tier, transfer, true);
+            }
+            // Nothing under way to withdraw: whatever the scheduler waits on
+            // is where it was, and is reported so at the next advance.
+            None => tier.drained.push(DiskEvent { blob, outcome: DiskOutcome::Failed { op: DiskOp::Write } }),
         }
     }
 
@@ -1010,12 +1016,13 @@ impl<L: StepLeaf> RuntimeCompute<L> {
             let Kind::Restore { reader, .. } = &tier.transfers[i].kind else {
                 unreachable!("a restore");
             };
-            let ticket = tier.store.io.submit(Job::Read {
+            let job = Job::Read {
                 file: Arc::clone(reader),
                 offset: HEADER_BYTES as u64 + window.offset,
                 bytes,
                 crc_len: window.bytes as usize,
-            });
+            };
+            let ticket = tier.store.io.submit_with(job, tier.transfers[i].control());
             tier.transfers[i].ops.push_back(Op::Reading { index, slot, ticket });
             tier.transfers[i].issued += 1;
         }

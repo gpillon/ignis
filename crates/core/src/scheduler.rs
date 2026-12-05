@@ -648,11 +648,12 @@ pub enum DiskOutcome {
     Failed { op: DiskOp },
 }
 
-/// What a backend calls when a write from KV-RAM to the disk has moved on
-/// between advances and wants the next one (GitHub #828): a window landed,
-/// the header page landed, or the write failed. The engine advances once on
-/// it, so a write that outlives its request lands with no request running
-/// and no poll. Called on the backend's own IO thread.
+/// What a backend calls when a KV-disk transfer has moved on between
+/// advances and wants the next one (GitHub #828): one of its IO requests
+/// ended, a window of a write from KV-RAM or its header page among them, or a
+/// request whose end frees a staging slot another waits for. The engine
+/// advances once on it, so a write that outlives its request lands with no
+/// request running and no poll. Called on the backend's own IO thread.
 pub type TransferWaker = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 /// One KV-disk transfer that ended, as [`Compute::disk_advance`] reports it.
@@ -1057,7 +1058,7 @@ pub trait Compute: Send + Sync {
     /// [`Compute::disk_advance`] then reports the spill as one that failed.
     fn disk_withdraw(&self, _blob: DiskBlob) {}
 
-    /// Call `waker` whenever a write from KV-RAM moves on between advances
+    /// Call `waker` whenever a transfer moves on between advances
     /// ([`TransferWaker`], GitHub #828). A backend whose transfers move only
     /// at advances, the default, has nothing to call it for.
     fn set_transfer_waker(&self, _waker: TransferWaker) {}
@@ -1152,9 +1153,10 @@ pub trait Scheduler: Send {
     /// True when no request is in flight (nothing to schedule).
     fn is_idle(&self) -> bool;
 
-    /// Hand the backend `waker`, which it calls when a write to the disk
-    /// moves on with no advance to move it (GitHub #828): the engine advances
-    /// once on each call, idle or not. The default has no such write.
+    /// Hand the backend `waker`, which it calls when a transfer to or from
+    /// the disk moves on with no advance to move it (GitHub #828): the engine
+    /// advances once on each call, idle or not. The default has no such
+    /// transfer.
     fn set_transfer_waker(&mut self, waker: TransferWaker) {
         let _ = waker;
     }

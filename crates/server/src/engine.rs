@@ -16,7 +16,7 @@
 //!   reply. The model thread drains every queued command *before* each
 //!   `advance()`, so command latency is bounded by "at most one decode
 //!   step," not by however long the current generation runs. The backend
-//!   sends one more, a wake, when a write to KV-disk moves on between
+//!   sends one more, a wake, when a KV-disk transfer moves on between
 //!   advances (GitHub #828): the thread advances once on it, idle or not.
 //! - **`model_id`** — immutable for the engine's life, captured once at
 //!   construction and read lock-free off the `Engine` handle; it never
@@ -106,7 +106,7 @@ enum Command {
     /// (spec model-switch/01): every request still routed ends with an
     /// error, and the thread returns, dropping the scheduler.
     Shutdown,
-    /// The backend's IO thread: a write to KV-disk moved on with no advance
+    /// The backend's IO thread: a KV-disk transfer moved on with no advance
     /// to move it (GitHub #828, [`transfer_waker`]). The thread advances
     /// once, idle or not.
     Wake,
@@ -607,7 +607,8 @@ impl Drop for Unread<'_> {
 /// The model thread's loop (GitHub #69): drains every queued command
 /// (non-blocking), performs exactly one `Scheduler::advance()` when
 /// anything is in flight or the backend woke it ([`Command::Wake`], GitHub
-/// #828), and blocks on the command channel (no busy-spin) when idle. Returns — a clean shutdown — once every [`Engine`] handle has
+/// #828), and blocks on the command channel (no busy-spin) when idle.
+/// Returns — a clean shutdown — once every [`Engine`] handle has
 /// been dropped (the command channel disconnects), or at once on
 /// [`Command::Shutdown`] (spec model-switch/01), after ending what is still
 /// in flight ([`end_in_flight`]).
