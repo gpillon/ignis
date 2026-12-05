@@ -85,13 +85,15 @@ again, and `GET /v1/models` says `failed` with a reason until one serves.
 
 Vision crosses a switch: a switch carries the vision of the
 model it replaces, so a 27B serving images, on `--vision-enabled` or on a
-built-in profile's vision (which turns it on for the 27B alone), switches to
-Flash-Next with vision on, and back. A model serving without vision carries
+built-in profile's vision (which turns it on for the 27B, and under `rtx5090`
+for Qwen4-35B-A3B too, never for Flash-Next), switches to Flash-Next with
+vision on, and back. A model serving without vision carries
 nothing, and vision named off for the target itself
 (`--qwen38flashnext-vision-enabled false`) wins, which the switch logs as
 `ignis.model.switch_vision_off`. The request size cap follows the model that
-is serving. A switch to Flash-Next with vision on, its own or carried, whose
-vision companion is missing beside its artifact is a
+is serving. A switch to Flash-Next or Qwen4-35B-A3B with vision on, its own
+or carried, whose vision tower is missing (the companion beside its
+artifact, or for Qwen4-35B-A3B the `vision` part of its `.ignis` file) is a
 `409 vision_companion_missing` naming the file, answered before anything is
 torn down ([Model switching](../api/model-switching.md)).
 

@@ -41,7 +41,13 @@
 //! - the checkpoint through KV-RAM;
 //! - a sequence spilled at the frontier and restored;
 //! - a sequence spilled mid-decode and restored, whose rounds after it rotate
-//!   by the rope delta its blob carried and nothing else.
+//!   by the rope delta its blob carried and nothing else;
+//! - those two spills through a file, as KV-disk moves a sequence (GitHub
+//!   #827): copied off the device and fed back in the tier's windows cut at
+//!   Flash-Next's pace (`snapshot_window`, `restore_window`), the blob written
+//!   and read in between. The tier's own header page and window CRCs are
+//!   `kv_disk_transfers`' on the CPU and `kv_disk_gpu`'s through a served
+//!   load, whose scheduler shows tokens and no logits.
 //!
 //! The reference runs again at the end, on the expert cache all of that
 //! warmed: the two agree too.
@@ -56,11 +62,13 @@
 //! so the frontiers are the same). Explicit GPU profile (ADR 0006):
 //! outside `IGNIS_GPU_PROFILE=1` a missing artifact or GPU is a skip, under it
 //! a failure. Needs ~40 GB of free RAM: the pinned expert pool, the tower and
-//! the embedding pool, two host retained slots and a 1 GiB arena.
+//! the embedding pool, two host retained slots and a 1 GiB arena. The files go
+//! under this checkout's `.scratch/vision-kv-disk-gpu/`, which the test
+//! empties after itself.
 
 #![cfg(feature = "cuda")]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ignis_artifact::vision::layout::{assign_positions, token_types};
 use ignis_artifact::vision::{IMAGE_PAD_ID, PATCH_FEATURES};
@@ -70,7 +78,8 @@ use ignis_core::gpu_profile;
 use ignis_core::vision::{Grid, MediaItem, Multimodal};
 use ignis_core::{DecodeParams, KvFormat, Vision, VisionResidency};
 use ignis_runtime::{
-    DecodeLane, FlashNextLeaf, FlashNextModel, FlashNextSequence, MultimodalSpan, SpanMedia, StepLeaf, KV_PAGE_TOKENS,
+    kv_disk, DecodeLane, FlashNextLeaf, FlashNextModel, FlashNextSequence, MultimodalSpan, SpanMedia, StepLeaf,
+    TransferPace, TransferWindow, KV_PAGE_TOKENS,
 };
 
 const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
@@ -272,11 +281,80 @@ impl Run<'_> {
         self.leaf.restore_sequence(self.model, &mut restored, &blob).expect("restore the spilled sequence");
         restored
     }
+
+    /// `seq` spilled to `file` and restored from it into a fresh sequence, as
+    /// KV-disk moves a request: copied off the device a slice at a time, the
+    /// blob written and read back, then fed a slice at a time ([`slices`]).
+    fn spilled_through_a_file(&self, seq: FlashNextSequence, file: &Path) -> FlashNextSequence {
+        let bytes = self.leaf.snapshot_bytes(self.model, &seq).expect("snapshot size");
+        let pace = TransferPace::default();
+        let mut staged = self.leaf.alloc_snapshot_buf(bytes).unwrap_or_else(|code| panic!("arena span: {code}"));
+        for slice in slices(bytes, pace.move_out_bytes) {
+            let dst = &mut staged.as_mut()[slice.offset as usize..][..slice.bytes as usize];
+            self.leaf.snapshot_window(self.model, &seq, slice, dst).unwrap_or_else(|code| panic!("copy off: leaf code {code}"));
+        }
+        self.transfers_landed();
+        std::fs::write(file, staged.as_ref()).expect("write the blob's file");
+        self.leaf.release_sequence(self.model, seq);
+        staged.as_mut().fill(0);
+        staged.as_mut().copy_from_slice(&std::fs::read(file).expect("read the blob's file"));
+        let mut restored = self.fresh();
+        for slice in slices(bytes, pace.move_in_bytes) {
+            let src = &staged.as_ref()[slice.offset as usize..][..slice.bytes as usize];
+            self.leaf.restore_window(self.model, &mut restored, slice, src).unwrap_or_else(|code| panic!("feed: leaf code {code}"));
+        }
+        self.transfers_landed();
+        std::fs::remove_file(file).expect("remove the blob's file");
+        restored
+    }
+
+    /// Wait for every copy issued on the transfer stream so far.
+    fn transfers_landed(&self) {
+        let fence = self.leaf.transfer_fence(self.model).unwrap_or_else(|code| panic!("transfer fence: leaf code {code}"));
+        self.leaf.transfer_wait(self.model, fence).unwrap_or_else(|code| panic!("transfer wait: leaf code {code}"));
+    }
+}
+
+/// The slices a KV-disk transfer of a `blob_bytes` blob moves, in order: the
+/// file's windows ([`kv_disk::WINDOW_BYTES`]) cut at `pace` bytes, as the tier
+/// copies each off the device and feeds each back.
+fn slices(blob_bytes: u64, pace: u64) -> Vec<TransferWindow> {
+    let mut out = Vec::new();
+    let mut window = 0;
+    while window < blob_bytes {
+        let end = (window + kv_disk::WINDOW_BYTES).min(blob_bytes);
+        let mut offset = window;
+        while offset < end {
+            let bytes = pace.min(end - offset);
+            out.push(TransferWindow { offset, bytes, blob_bytes });
+            offset += bytes;
+        }
+        window = end;
+    }
+    out
+}
+
+/// Where the legs' files go: emptied before the test and after it.
+struct FileDir(PathBuf);
+
+impl FileDir {
+    fn new() -> Self {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.scratch/vision-kv-disk-gpu");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("the files' directory");
+        Self(dir)
+    }
+}
+
+impl Drop for FileDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Every way a sequence's state moves, against the cold prefill split at
-/// `frontier`.
-fn the_state_at_an_image_frontier_travels(run: &Run<'_>, frontier: usize, label: &str) {
+/// `frontier`; the files through KV-disk's moves go under `files`.
+fn the_state_at_an_image_frontier_travels(run: &Run<'_>, frontier: usize, label: &str, files: &FileDir) {
     let (leaf, model) = (run.leaf, run.model);
     let reference = |run: &Run<'_>| {
         let mut seq = run.fresh();
@@ -332,6 +410,24 @@ fn the_state_at_an_image_frontier_travels(run: &Run<'_>, frontier: usize, label:
     assert_eq!(Outcome { logits, tokens, probe }, cold, "{label}: a sequence spilled mid-decode and restored");
     println!("{label}: a sequence spilled mid-decode and restored computes the reference");
 
+    // The two spills through a file, as KV-disk moves them (GitHub #827).
+    let file = files.0.join("blob");
+    let mut seq = run.fresh();
+    run.prefill(&mut seq, 0, frontier);
+    let seq = run.spilled_through_a_file(seq, &file);
+    assert_eq!(run.finish(seq, frontier), cold, "{label}: a sequence spilled at the frontier through a file and restored");
+    println!("{label}: a sequence spilled at the frontier through a file and restored computes the reference");
+    let mut seq = run.fresh();
+    run.prefill(&mut seq, 0, frontier);
+    let logits = run.prefill(&mut seq, frontier, run.tokens.len());
+    let mut tokens = run.decode(&mut seq, DECODED / 2);
+    let mut seq = run.spilled_through_a_file(seq, &file);
+    tokens.extend(run.decode(&mut seq, DECODED - DECODED / 2));
+    let probe = run.probe(&mut seq);
+    leaf.release_sequence(model, seq);
+    assert_eq!(Outcome { logits, tokens, probe }, cold, "{label}: a sequence spilled mid-decode through a file and restored");
+    println!("{label}: a sequence spilled mid-decode through a file and restored computes the reference");
+
     assert_eq!(reference(run), cold, "{label}: a warm expert cache computes what a cold one did");
     let (capacity, used) = leaf.kv_ram_arena_stats();
     assert_eq!(used, 0, "{label}: every blob went back to the {capacity}-byte arena");
@@ -364,8 +460,9 @@ fn an_image_s_state_travels_through_checkpoints_and_spills_bit_for_bit() {
     let model = leaf.load_model().expect("load the model");
     let media = leaf.encode_media(&model, &multimodal.media[0]).expect("encode the image");
     let run = Run { leaf: &leaf, model: &model, tokens: &tokens, multimodal: &multimodal, media: &media };
+    let files = FileDir::new();
     for (frontier, label) in FRONTIERS {
-        the_state_at_an_image_frontier_travels(&run, frontier, label);
+        the_state_at_an_image_frontier_travels(&run, frontier, label, &files);
     }
     leaf.release_media(&model, media);
     leaf.release_model(model);

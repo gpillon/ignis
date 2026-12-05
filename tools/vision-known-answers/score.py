@@ -3,7 +3,7 @@
     python tools/vision-known-answers/score.py run --url http://127.0.0.1:8000 --images <dir> --label <label>
                                                --out <dir> [--manifest <manifest.json>] [--model <id>]
                                                [--max-tokens 64]
-    python tools/vision-known-answers/score.py compare --flash-next <label>.jsonl --qwen27b <label>.jsonl
+    python tools/vision-known-answers/score.py compare --first <label>.jsonl --second <label>.jsonl
                                                [--names <first>,<second>] [--out <json>]
 
 `run` sends every image of the manifest (`manifest.json` beside this file: the vision canary's four images and
@@ -20,12 +20,13 @@ test's (`crates/server/tests/flash_next_vision_canary_gpu.rs`: 47; red; 3 or thr
 found). Nothing else is normalised and nothing is judged: a reply naming the answer among others counts as
 right, and the questions ask for one word or one number to keep that rare.
 
-`compare` pairs two runs on the images both scored (Flash-Next's and the 27B's, one server at a time): each
-accuracy, the images only one got right, the paired bootstrap 95% interval of the accuracy difference
-(Flash-Next less the 27B, images resampled, 10,000 draws, seed 560) and the exact McNemar p. Its alarms, for
-the owner: a canary Flash-Next answered wrongly, and Flash-Next clearly below the 27B, meaning the interval
-lies wholly below zero. `--names` names the two runs otherwise (GitHub #827: `qwen4,flash_next` puts
-Qwen4-35B-A3B's run beside Flash-Next's): the record's keys and the alarms say those names.
+`compare` pairs two runs on the images both scored, `--first` and `--second` (one server at a time; #560's
+were Flash-Next's and the 27B's): each accuracy, the images only one got right, the paired bootstrap 95%
+interval of the accuracy difference (the first less the second, images resampled, 10,000 draws, seed 560) and
+the exact McNemar p. Its alarms, for the owner: a canary the first answered wrongly, and the first clearly below
+the second, meaning the interval lies wholly below zero. `--names` names the two runs, `flash_next,qwen27b`
+unless given (GitHub #827: `qwen4,flash_next` puts Qwen4-35B-A3B's run beside Flash-Next's): the record's keys
+and the alarms say those names.
 
 Standard library only: any Python 3.9+.
 """
@@ -152,11 +153,11 @@ def mcnemar_p(b, c):
     return min(1.0, 2 * tail)
 
 
-def compare(flash_next, qwen27b, seed=BOOTSTRAP_SEED, resamples=BOOTSTRAP_RESAMPLES, names=("flash_next", "qwen27b")):
+def compare(first_run, second_run, seed=BOOTSTRAP_SEED, resamples=BOOTSTRAP_RESAMPLES, names=("flash_next", "qwen27b")):
     """The paired comparison of two runs' `.jsonl` (module docstring), the first named `names[0]`, the second
     `names[1]`."""
     first, second = names
-    a, b = read_run(flash_next), read_run(qwen27b)
+    a, b = read_run(first_run), read_run(second_run)
     ids = [i for i in a if i in b]
     if not ids:
         raise Refused("the two runs share no image")
@@ -194,7 +195,7 @@ def label(name):
 
 
 def run_compare(args):
-    out = compare(args.flash_next, args.qwen27b, names=tuple(args.names.split(",")))
+    out = compare(args.first, args.second, names=tuple(args.names.split(",")))
     print(json.dumps({k: v for k, v in out.items() if k != "by_kind"}, indent=1))
     for alarm in out["alarms"]:
         print(f"ALARM: {alarm}", flush=True)
@@ -216,9 +217,9 @@ def parser():
     r.add_argument("--model", help="the model id to ask for (default: the server's first in /v1/models)")
     r.add_argument("--max-tokens", type=int, default=64)
     r.set_defaults(fn=run)
-    c = sub.add_parser("compare", help="Flash-Next's run against the 27B's, paired")
-    c.add_argument("--flash-next", required=True)
-    c.add_argument("--qwen27b", required=True)
+    c = sub.add_parser("compare", help="one run against another, paired")
+    c.add_argument("--first", required=True, help="the run whose shortfall raises the alarms")
+    c.add_argument("--second", required=True)
     c.add_argument("--names", default="flash_next,qwen27b", help="the two runs' names, first then second")
     c.add_argument("--out")
     c.set_defaults(fn=run_compare)

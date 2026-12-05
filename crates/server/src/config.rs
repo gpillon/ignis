@@ -1375,8 +1375,9 @@ const CARRIED_VISION: &str = "the vision of the model switched from";
 /// artifact and id ([`target_patch`]) and, when the model switched from has
 /// vision on (`carry_vision`), vision on for `family`, the target's (ADR
 /// 0087). Vision is each model's, and a built-in profile turns it on for the
-/// 27B alone: a switch from a model serving images would otherwise leave a
-/// target whose own vision is off without it. Vision named off for the
+/// 27B, and `rtx5090` for Qwen4-35B-A3B too, never for Flash-Next: a switch
+/// from a model serving images would otherwise leave a target whose own
+/// vision is off without it. Vision named off for the
 /// target itself wins ([`named_off_for`]). The carry is a value of the
 /// target's own section, as a live change would set it, so it survives
 /// [`fit_to_family`], which resolves the options again from their sources,
@@ -2188,7 +2189,8 @@ fn derive_vision(
 /// that model's, so it is refused naming the model and how to turn its
 /// vision on. One named for every model is refused only when no model that
 /// takes images has vision on; otherwise it applies where vision is on --
-/// the 27B alone under a built-in profile -- and the start says so
+/// under a built-in profile the 27B, and under `rtx5090` Qwen4-35B-A3B too --
+/// and the start says so
 /// ([`log_vision_options`]). A profile's own values are never named.
 fn refuse_without_vision(
     resolution: &Resolution,
@@ -2261,7 +2263,8 @@ fn derive_media(
 /// with it off (`vision_off`, `none` when every one has it on), which leave
 /// them unused. Such a knob is taken when some model has vision on
 /// ([`refuse_without_vision`]): under a built-in profile, which turns vision
-/// on for the 27B alone, a Flash-Next start says it applies to the 27B.
+/// on for the 27B (and `rtx5090` for Qwen4-35B-A3B) and not for Flash-Next,
+/// a Flash-Next start says it applies to those.
 /// Nothing is said when none is named; a knob named for one model is that
 /// model's. `main` logs it beside [`log_source`], before the load begins.
 pub fn log_vision_options(config: &Config) {

@@ -41,9 +41,9 @@ pub struct ActiveModel {
     /// The chat-template / tokenizer seam (artifact-02 plugs the real
     /// frontend object set in here).
     pub template: Arc<dyn TemplateProvider>,
-    /// The loaded model's family (ADR 0043). Flash-Next has no vision tower
-    /// and no readouts: an image or a `/v1/decide` request to it is refused
-    /// naming it (spec flash-next/04). The 27B by default.
+    /// The loaded model's family (ADR 0043). A model with no vision tower
+    /// refuses an image naming itself, and one with no readouts a
+    /// `/v1/decide` request (spec flash-next/04). The 27B by default.
     pub family: ModelFamily,
     /// The heads `/v1/decide` reads to answer a `point` or a `box` in one
     /// pass (GitHub #260, #263), looked up once from the calibration table

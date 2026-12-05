@@ -150,6 +150,17 @@ def test_the_comparison_is_paired_and_names_a_clear_gap_to_the_27b(tmp_path):
     assert any("Qwen4-35B-A3B is clearly below Flash-Next" in a for a in named["alarms"])
 
 
+def test_the_command_takes_its_two_runs_as_first_and_second_whichever_models_they_are(tmp_path):
+    # GitHub #827: Qwen4-35B-A3B's run beside Flash-Next's, neither handed to a flag named for another model.
+    write_run(tmp_path / "qwen4.jsonl", [True] * 14)
+    write_run(tmp_path / "flash-next.jsonl", [True] * 4 + [False] * 10)
+    out = tmp_path / "vs-flash-next.json"
+    assert score.main(["compare", "--first", str(tmp_path / "qwen4.jsonl"), "--second", str(tmp_path / "flash-next.jsonl"),
+                       "--names", "qwen4,flash_next", "--out", str(out)]) == 0
+    record = json.loads(out.read_text())
+    assert (record["qwen4"]["right"], record["flash_next"]["right"], record["qwen4_only"]) == (14, 4, 10)
+
+
 def test_fetch_keeps_the_original_it_pins_and_scores_a_copy_no_longer_than_the_bound(tmp_path, monkeypatch):
     from PIL import Image
     buffer = io.BytesIO()
