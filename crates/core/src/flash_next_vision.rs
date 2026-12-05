@@ -49,15 +49,17 @@ pub enum CompanionRefused {
 impl std::fmt::Display for CompanionRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Missing { family, path } => write!(
-                f,
-                "vision is on, and {}'s vision companion {} is not beside its artifact: \
-                 `ignis-server model download {}` fetches it, or turn vision off \
-                 (--vision-enabled false)",
-                family.name(),
-                path.display(),
-                family.model_id()
-            ),
+            Self::Missing { family, path } => {
+                write!(f, "vision is on, and {}'s vision companion {} is not beside its artifact: ", family.name(), path.display())?;
+                // Flash-Next's catalog entry downloads the companion beside
+                // its artifact; Qwen4-35B-A3B's tower ships in its `.ignis`
+                // file alone (GitHub #827).
+                match family {
+                    ModelFamily::FlashNext => write!(f, "`ignis-server model download {}` fetches it", family.model_id())?,
+                    _ => write!(f, "its `.ignis` file holds it as its `vision` part")?,
+                }
+                write!(f, ", or turn vision off (--vision-enabled false)")
+            }
             Self::Mismatched { family, path, reason } => {
                 write!(f, "{}'s vision companion {} is not this artifact's: {reason}", family.name(), path.display())
             }
@@ -276,14 +278,18 @@ mod tests {
     }
 
     /// GitHub #827: Qwen4-35B-A3B's companion is its own, under its own name,
-    /// its merger 2,048 wide, and a missing one is refused naming the model.
+    /// its merger 2,048 wide, and a missing one is refused naming the model
+    /// and its `.ignis` file's part, where Flash-Next's names the download.
     #[test]
     fn qwen4_35b_a3b_opens_the_companion_of_its_own_name() {
         let own = vision::Companion::of(ModelFamily::Qwen4_35bA3b.model_id()).expect("it has a tower");
         assert_eq!((own.tower().out_hidden, own.file_name), (2048, QWEN4_35B_A3B_VISION_ARTIFACT_FILE_NAME));
         let refused = CompanionRefused::Missing { family: ModelFamily::Qwen4_35bA3b, path: own.file_name.into() };
         let text = refused.to_string();
-        assert!(text.contains("Qwen4-35B-A3B's vision companion") && text.contains("download qwen4-35b-a3b"), "{text}");
+        assert!(text.contains("Qwen4-35B-A3B's vision companion") && text.contains("its `vision` part"), "{text}");
+        assert!(!text.contains("model download"), "no catalog entry downloads its tower alone: {text}");
+        let flash_next = CompanionRefused::Missing { family: ModelFamily::FlashNext, path: VISION_ARTIFACT_FILE_NAME.into() };
+        assert!(flash_next.to_string().contains("`ignis-server model download qwen3.8-flash-next` fetches it"), "{flash_next}");
     }
 
     /// GitHub #556: a companion of the grouped encoding first shipped,

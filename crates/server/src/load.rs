@@ -1343,6 +1343,8 @@ pub(crate) mod tests {
         assert!(matches!(missing, CompanionRefused::Missing { family: ModelFamily::Qwen4_35bA3b, .. }), "{missing:?}");
         let text = missing.to_string();
         assert!(text.contains(QWEN4_35B_A3B_VISION_ARTIFACT_FILE_NAME) && text.contains("Qwen4-35B-A3B"), "{text}");
+        // No catalog entry downloads its tower alone: the refusal says where it comes from.
+        assert!(!text.contains("model download") && text.contains("`vision` part"), "{text}");
 
         let main = ignis_artifact::Reader::open(&artifact.0).expect("the artifact");
         let hidden = ignis_artifact::flash_next::FlashNextGeometry::of(&main).expect("its geometry").hidden;

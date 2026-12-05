@@ -581,7 +581,11 @@ model serving: a 27B on a built-in profile serves images, so a switch from it
 needs the companion. Nothing was unloaded, and the old model serves on. Fetch
 the companion (`ignis-server model download qwen3.8-flash-next`), or name
 Flash-Next's vision off (`--qwen38flashnext-vision-enabled false`) to switch
-without images ([Model switching](api/model-switching.md)). A switch a request
+without images ([Model switching](api/model-switching.md)). A switch to
+Qwen4-35B-A3B is refused the same way for its own tower
+(`qwen4_35b_a3b_vision-v2.ninfer`), which its `.ignis` file holds as its
+`vision` part: switch to that file, or name its vision off
+(`--qwen435ba3b-vision-enabled false`). A switch a request
 begins by naming Flash-Next is refused for the same reason before anything is
 unloaded, as `503 model_switch_failed` below.
 
