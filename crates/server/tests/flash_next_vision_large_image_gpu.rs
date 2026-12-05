@@ -15,7 +15,10 @@
 //!   the same expert cache (each start reads the card's free memory itself,
 //!   so the comparison is the budget less the cache: every other line) -- the
 //!   same KV pool and the same staging ring, and the vision start's item
-//!   bound is the processor's 16,384 tokens, whose image it answers;
+//!   bound is the processor's 16,384 tokens, whose image it answers. Both
+//!   starts name one VRAM budget, 27 GiB, as the decode gate's legs do (#560):
+//!   a resident load's KV pool takes what the plan leaves, so the card's free
+//!   memory moving between the two starts would move it;
 //! - at a 1,024-token prefill chunk, an eighth of the profile's, the bound is
 //!   still 16,384 and the image is answered: what the narrow chunk's scratch
 //!   does not hold of the encode, the staging ring does (the leaf's bind test
@@ -218,10 +221,13 @@ fn vision_on_and_off_plan_the_same_expert_cache_and_a_16384_token_image_is_answe
     let Some((artifact, family)) = artifact() else { return };
     let vision = support::scoped_flag(family, "vision-enabled");
     let text_plan = {
-        let Some(_live) = SwitchingLiveServer::start(options(&[&vision, "false"]), &artifact, family.model_id()) else { return };
+        let Some(_live) = SwitchingLiveServer::start(options(&[&vision, "false", "--vram-budget-bytes", "27G"]), &artifact, family.model_id())
+        else {
+            return;
+        };
         last_plan()
     };
-    let Some(live) = SwitchingLiveServer::start(options(&[&vision]), &artifact, family.model_id()) else {
+    let Some(live) = SwitchingLiveServer::start(options(&[&vision, "--vram-budget-bytes", "27G"]), &artifact, family.model_id()) else {
         return;
     };
     let vision_plan = last_plan();
