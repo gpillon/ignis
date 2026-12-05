@@ -72,4 +72,11 @@ const char *check_geometry(const Geometry &g);
 int32_t run(const Geometry &g, const State &state, const GdnWeights &w, const Batch &batch,
             const void *x, void *y, ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t ordinal = 0);
 
+// GitHub #819: run's own launches for every call it takes, never the decode chain or its verify form
+// (gdn_decode.h), which run takes wherever their shapes admit the call: the route those shapes
+// replaced, and the reference test_flash_next_gdn and test_flash_next_verify hold the chain to, bit
+// for bit. Nothing in the program calls it.
+int32_t run_route(const Geometry &g, const State &state, const GdnWeights &w, const Batch &batch, const void *x, void *y,
+                  ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t ordinal = 0);
+
 }  // namespace ignis::flash_next::gdn

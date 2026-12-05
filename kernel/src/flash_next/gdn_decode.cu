@@ -24,12 +24,10 @@
 //
 // Each kernel here restates, at a decode call's shapes (one token per lane), operations gdn::run
 // launches elsewhere, with the same operands, the same operations and the same order:
-// - the FP8 GEMV: fp8_linear.cu's GEMV route (gemv_row, store_scaled), one warp per output row,
-//   lane l summing its 16-code chunks l, l + 32, ... in that order, then the same butterfly; its
-//   codes are loaded before the producer wait instead of chunk by chunk. While the route's paired
-//   form is on (ignis_fp8_linear_paired_form, the default) the projections and the out projection
-//   run that form's row sums instead (../fp8_gemv_rows.cuh: two rows a warp, the lanes fixed at
-//   compile time), so a decode call has one GEMV whichever chain is on; the same bits either way;
+// - the FP8 GEMV: the paired form of fp8_linear.cu's GEMV route, the form gdn::run's own grouped
+//   projections and out projection run at a decode call's width (../fp8_gemv_rows.cuh: two output
+//   rows a warp, lane l summing its 16-code chunks l, l + 32, ... in that order, then the same
+//   butterfly, the lanes fixed at compile time), its codes loaded before the producer wait;
 // - the convolution and the gating: gdn.cu's conv_kernel at one token and its gate_one;
 // - the recurrence: the vendored snapshot form's per-token step, recurrent.cuh's own device
 //   functions (as verify.cu's fold runs them), one call per group of four value rows -- a value
@@ -48,7 +46,6 @@
 
 #include "gdn_decode.h"
 
-#include "fp8_gemv_decode.cuh"
 #include "heads.h"
 #include "../fp8_gemv_rows.cuh"
 #include "../pdl_launch.cuh"
@@ -78,8 +75,6 @@ namespace {
 namespace gd = ninfer::ops::detail::gated_delta_net;
 
 constexpr int32_t kMaxTokens = IGNIS_FP8_GEMV_MAX_TOKENS;
-constexpr int32_t kGemvWarps = 8;  // the GEMV route's: one output row per warp
-constexpr int32_t kGemvThreads = kGemvWarps * 32;
 constexpr int32_t kThreads = 256;
 constexpr int64_t kStateFloats = static_cast<int64_t>(kHeadDim) * kHeadDim;
 
@@ -100,9 +95,6 @@ struct Dims {
   static constexpr int64_t kSlotFloats = kValueHeads * kStateFloats;
 
   static_assert(kHidden % 512 == 0 && kValueWidth % 512 == 0, "a GEMV lane holds whole 16-code chunks");
-  static_assert(kConvChannels % kGemvWarps == 0 && kValueWidth % kGemvWarps == 0 && kValueHeads % kGemvWarps == 0,
-                "every projection CTA's rows are one segment's");
-  static_assert(kHidden % kGemvWarps == 0, "the out projection's CTAs are whole");
   static_assert(kConvChannels % kThreads == 0, "the unfused convolution's CTAs are whole");
   static_assert(kValueHeads % kQkHeads == 0, "a q/k head serves whole value heads");
 };
@@ -110,13 +102,19 @@ struct Dims {
 using FlashNextDims = Dims<kFlashNextHeads.hidden, kFlashNextHeads.gdn_value_heads>;
 using Qwen4Dims = Dims<kQwen4Heads.hidden, kQwen4Heads.gdn_value_heads>;
 
-// ---- the FP8 GEMV (fp8_linear.cu's GEMV route, fp8_gemv_decode.cuh) ---------------------------
+// ---- the FP8 GEMV's weights ------------------------------------------------------------------
 
-using fp8_gemv::Fp8Rows;
-using fp8_gemv::fp8_rows;
-using fp8_gemv::load_codes;
-using fp8_gemv::row_sums;
-using fp8_gemv::scaled;
+struct Fp8Rows {
+  const uint8_t *codes = nullptr;
+  const __nv_bfloat16 *scales = nullptr;
+};
+
+// A row-scale payload's codes [rows][cols] and its BF16 scales at the next multiple of 256 bytes.
+Fp8Rows fp8_rows(const Linear &l) {
+  const auto *p = static_cast<const uint8_t *>(l.data);
+  const std::size_t scales_at = (static_cast<std::size_t>(l.rows) * l.cols + 255) / 256 * 256;
+  return Fp8Rows{p, reinterpret_cast<const __nv_bfloat16 *>(p + scales_at)};
+}
 
 // ---- the convolution, the gating and the gated norm (gdn.cu's) --------------------------------
 
@@ -245,73 +243,12 @@ __device__ __forceinline__ void verify_conv_inputs(const float (&old)[kConvState
   }
 }
 
-// kFused: a qkv row's epilogue is its channel's convolution (the taps rewritten in place), an a
-// row's g, a b row's beta; z is stored either way. kVerify (fused only): a verify call's, the
-// convolution over the lane's columns, the taps left and the projection recorded.
-template <class M, bool kFused, bool kVerify = false>
-__global__ void __launch_bounds__(kGemvThreads) proj_kernel(const __grid_constant__ ProjArgs p) {
-  static_assert(kFused || !kVerify, "a verify call's projections are the fused route's");
-  if (p.release) ignis::pdl::launch_dependents();
-  const int lane = static_cast<int>(threadIdx.x & 31);
-  const int row = static_cast<int>(blockIdx.x) * kGemvWarps + static_cast<int>(threadIdx.x >> 5);
-  const int seg = segment_of<M>(row);
-  const int r = row - segment_first<M>(seg);
-  uint4 codes[M::kInChunks];
-  load_codes<M::kInChunks>(p.w[seg].codes + static_cast<size_t>(r) * M::kHidden, lane, codes);
-  const float scale = __bfloat162float(p.w[seg].scales[r]);
-  // The epilogue's own operands, none of them the producer's.
-  float cw[kConvKernel] = {};
-  float old[kConvStateTaps] = {};
-  __nv_bfloat16 *tap = nullptr;
-  float a_log = 0.0F, dt_bias = 0.0F;
-  if constexpr (kFused) {
-    if (seg == 0 && lane < p.tokens) {
-      const int32_t slot = p.slots[kVerify ? lane / p.columns : lane];
-      if (slot < 0 || slot >= p.slot_count) __trap();
-      tap = p.taps + static_cast<int64_t>(slot) * kConvStateTaps * M::kConvChannels + r;
-      for (int32_t j = 0; j < kConvStateTaps; ++j) old[j] = __bfloat162float(tap[static_cast<int64_t>(j) * M::kConvChannels]);
-      const uint2 wv = *reinterpret_cast<const uint2 *>(p.conv + static_cast<int64_t>(r) * kConvKernel);
-      const auto *wh = reinterpret_cast<const __nv_bfloat16 *>(&wv);
-      for (int32_t j = 0; j < kConvKernel; ++j) cw[j] = __bfloat162float(wh[j]);
-    } else if (seg == 2) {
-      a_log = __bfloat162float(p.a_log[r]);
-      dt_bias = __bfloat162float(p.dt_bias[r]);
-    }
-  }
-  ignis::pdl::wait();
-  float acc[kMaxTokens];
-  row_sums<M::kInChunks>(codes, p.x, p.tokens, lane, acc);
-  if (lane >= p.tokens) return;
-  const __nv_bfloat16 out = __float2bfloat16_rn(scaled(acc, scale, lane));
-  if (!kFused || seg == 1) {
-    p.y[seg][static_cast<size_t>(lane) * segment_rows<M>(seg) + r] = out;
-    return;
-  }
-  const float xt = __bfloat162float(out);
-  if (seg == 0) {
-    if constexpr (kVerify) {
-      // Every lane holds every token's sum (row_sums' butterfly): the column's earlier ones here.
-      const int j = lane % p.columns;
-      float u[kConvStateTaps];
-      verify_conv_inputs(old, j, [&](int column) { return __float2bfloat16_rn(scaled(acc, scale, lane - j + column)); },
-                         u);
-      *conv_out<M>(p.q, p.k, p.v, lane, r) = conv_token(cw, u, xt);
-      p.conv_record[static_cast<size_t>(lane) * M::kConvChannels + r] = out;
-      (void)tap;  // the commit's fold writes the taps
-    } else {
-      *conv_out<M>(p.q, p.k, p.v, lane, r) = conv_token(cw, old, xt);
-      shift_taps<M>(tap, old, out);
-    }
-  } else if (seg == 2) {
-    p.g[lane * M::kValueHeads + r] = gate_g(xt, dt_bias, a_log);
-  } else {
-    p.beta[lane * M::kValueHeads + r] = gate_beta(xt);
-  }
-}
-
-// The paired form (../fp8_gemv_rows.cuh, the FP8 GEMV route's default): two output rows a warp,
-// two warps a CTA, TOK the call's lanes. Lane rr * TOK + t holds row rr's sum against lane t's
-// token and runs proj_kernel's epilogue for it; every other operand and operation is proj_kernel's.
+// The projections in the FP8 GEMV route's paired form (../fp8_gemv_rows.cuh): two output rows a
+// warp, two warps a CTA, TOK the call's lanes; lane rr * TOK + t holds row rr's sum against lane t's
+// token and runs the epilogue for it. kFused: a qkv row's epilogue is its channel's convolution (the
+// taps rewritten in place), an a row's g, a b row's beta; z is stored either way. kVerify (fused
+// only): a verify call's, the convolution over the lane's columns, the taps left and the
+// projection recorded.
 constexpr int32_t kPairRows = 2;
 constexpr int32_t kPairWarps = 2;
 constexpr int32_t kPairThreads = kPairWarps * 32;
@@ -613,22 +550,7 @@ struct OutArgs {
   bool release;
 };
 
-template <class M>
-__global__ void __launch_bounds__(kGemvThreads) out_kernel(const __grid_constant__ OutArgs p) {
-  if (p.release) ignis::pdl::launch_dependents();
-  const int lane = static_cast<int>(threadIdx.x & 31);
-  const int r = static_cast<int>(blockIdx.x) * kGemvWarps + static_cast<int>(threadIdx.x >> 5);
-  uint4 codes[M::kOutChunks];
-  load_codes<M::kOutChunks>(p.w.codes + static_cast<size_t>(r) * M::kValueWidth, lane, codes);
-  const float scale = __bfloat162float(p.w.scales[r]);
-  ignis::pdl::wait();
-  float acc[kMaxTokens];
-  row_sums<M::kOutChunks>(codes, p.x, p.tokens, lane, acc);
-  if (lane >= p.tokens) return;
-  p.y[static_cast<size_t>(lane) * M::kHidden + r] = __float2bfloat16_rn(scaled(acc, scale, lane));
-}
-
-// out_kernel's paired form, as proj_paired_kernel is proj_kernel's.
+// The out projection in the paired form, as proj_paired_kernel runs the projections.
 template <class M, int TOK>
 __global__ void __launch_bounds__(kPairThreads) out_paired_kernel(const __grid_constant__ OutArgs p) {
   namespace fr = ignis::fp8_rows;
@@ -788,19 +710,10 @@ int32_t run_decode_dims(const Geometry &g, const State &state, const GdnWeights 
     pa.g = gf;
     pa.beta = beta;
     pa.release = route.pdl;
-    // The GEMVs' form: the FP8 GEMV route's paired form while it is on, else one row a warp.
-    const int32_t form = ignis_fp8_linear_paired_form();
-    if (form < 0) {
-      fn_set_error(std::string("gdn decode chain: ") + ignis_fp8_linear_last_error());
-      return -1;
-    }
     // The projections launch plainly (gdn_decode.h): they start once everything before them is done.
-    const bool paired = form == 1;
-    const cudaError_t proj_err =
-        paired ? ignis::pdl::launch(proj_paired<M>(route.fused, rows), dim3(M::kProjRows / (kPairRows * kPairWarps)),
-                                    dim3(kPairThreads), 0, stream, false, pa)
-               : ignis::pdl::launch(route.fused ? proj_kernel<M, true> : proj_kernel<M, false>,
-                                    dim3(M::kProjRows / kGemvWarps), dim3(kGemvThreads), 0, stream, false, pa);
+    const cudaError_t proj_err = ignis::pdl::launch(proj_paired<M>(route.fused, rows),
+                                                    dim3(M::kProjRows / (kPairRows * kPairWarps)), dim3(kPairThreads),
+                                                    0, stream, false, pa);
     if (!launched(proj_err, "the projections")) return -1;
     const __nv_bfloat16 *normed = nullptr;
     if (route.fused) {
@@ -848,11 +761,8 @@ int32_t run_decode_dims(const Geometry &g, const State &state, const GdnWeights 
     }
     // The out projection releases nothing (gdn_decode.h): what follows starts once it is done.
     OutArgs oa{fp8_rows(w.out_proj), normed, rows, static_cast<__nv_bfloat16 *>(y), false};
-    const cudaError_t out_err =
-        paired ? ignis::pdl::launch(out_paired<M>(rows), dim3(M::kHidden / (kPairRows * kPairWarps)), dim3(kPairThreads),
-                                    0, stream, route.pdl, oa)
-               : ignis::pdl::launch(out_kernel<M>, dim3(M::kHidden / kGemvWarps), dim3(kGemvThreads), 0, stream,
-                                    route.pdl, oa);
+    const cudaError_t out_err = ignis::pdl::launch(out_paired<M>(rows), dim3(M::kHidden / (kPairRows * kPairWarps)),
+                                                   dim3(kPairThreads), 0, stream, route.pdl, oa);
     if (!launched(out_err, "the out projection")) return -1;
     return 0;
   } catch (const std::exception &e) {
@@ -912,18 +822,10 @@ int32_t run_verify_dims(const Geometry &g, const State &state, const GdnWeights 
     pa.release = route.pdl;
     pa.columns = batch.tokens;
     pa.conv_record = reinterpret_cast<__nv_bfloat16 *>(layer_at(record.gdn_conv));
-    const int32_t form = ignis_fp8_linear_paired_form();
-    if (form < 0) {
-      fn_set_error(std::string("gdn verify chain: ") + ignis_fp8_linear_last_error());
-      return -1;
-    }
     // Plainly, as run_decode's (gdn_decode.h).
-    const bool paired = form == 1;
-    const cudaError_t proj_err =
-        paired ? ignis::pdl::launch(proj_paired_verify<M>(rows), dim3(M::kProjRows / (kPairRows * kPairWarps)),
-                                    dim3(kPairThreads), 0, stream, false, pa)
-               : ignis::pdl::launch(proj_kernel<M, true, true>, dim3(M::kProjRows / kGemvWarps), dim3(kGemvThreads), 0,
-                                    stream, false, pa);
+    const cudaError_t proj_err = ignis::pdl::launch(proj_paired_verify<M>(rows),
+                                                    dim3(M::kProjRows / (kPairRows * kPairWarps)), dim3(kPairThreads),
+                                                    0, stream, false, pa);
     if (!launched(proj_err, "the verify projections")) return -1;
 
     const float scale = 1.0F / std::sqrt(static_cast<float>(kHeadDim));
@@ -946,11 +848,8 @@ int32_t run_verify_dims(const Geometry &g, const State &state, const GdnWeights 
     if (!launched(err, "the verify recurrence")) return -1;
 
     OutArgs oa{fp8_rows(w.out_proj), qkv, rows, static_cast<__nv_bfloat16 *>(y), false};  // releases nothing
-    const cudaError_t out_err =
-        paired ? ignis::pdl::launch(out_paired<M>(rows), dim3(M::kHidden / (kPairRows * kPairWarps)), dim3(kPairThreads),
-                                    0, stream, route.pdl, oa)
-               : ignis::pdl::launch(out_kernel<M>, dim3(M::kHidden / kGemvWarps), dim3(kGemvThreads), 0, stream,
-                                    route.pdl, oa);
+    const cudaError_t out_err = ignis::pdl::launch(out_paired<M>(rows), dim3(M::kHidden / (kPairRows * kPairWarps)),
+                                                   dim3(kPairThreads), 0, stream, route.pdl, oa);
     if (!launched(out_err, "the verify out projection")) return -1;
     return 0;
   } catch (const std::exception &e) {

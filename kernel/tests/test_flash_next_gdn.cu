@@ -13,12 +13,13 @@
 // [channels][4] (conv1d.weight), random per tap, so a tap-major read cannot pass. Then
 // fn_gdn_layer itself on a seq pool: its layer and slot, and its refusals. And (GitHub #306) the
 // fused route -- one grouped projection launch, the gating inside the convolution's -- against
-// the five launches, bit for bit, at decode and prefill shapes; and fusion.h's GdnChain -- a decode
-// call on the decode chain (gdn_decode.h) -- against gdn::run's own route, bit for bit, eager and
-// from a captured graph, under both forms of the FP8 GEMV (IGNIS_FP8_GEMV_PAIRED), at 1 to 5 and 8
-// lanes. With GdnChain on (its default) the decode rounds above run the chain. Then the chain
-// between a producer that releases its dependent at entry and writes the lanes' state late, and a
-// reader launched as the chain's programmatic dependent; and its refusal of an `x` off 16 bytes.
+// the five launches, bit for bit, at decode and prefill shapes; and (GitHub #819) the decode chain
+// (gdn_decode.h), which gdn::run takes for every decode call it admits, against gdn::run's own
+// route (gdn::run_route), bit for bit, eager and from a captured graph, at 1 to 5 and 8 lanes, with
+// its old switches set to `0` from the start, which no longer turn it off. The decode rounds above
+// run the chain. Then the chain between a producer that releases its dependent at entry and writes
+// the lanes' state late, and a reader launched as the chain's programmatic dependent; and its
+// refusal of an `x` off 16 bytes.
 //
 // Tolerance: the layer's output inherits the vendored recurrence's own criterion (relative L2
 // 4.1e-3, gross 5.5e-3 of the largest reference; vendor/tests/ops/test_gated_delta_net.cpp),
@@ -44,17 +45,11 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
-#ifdef _WIN32
-#define NOMINMAX
-#include <windows.h>
-#endif
-
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <iterator>
 #include <string>
 #include <vector>
 
@@ -62,20 +57,6 @@ using namespace s2_test;
 namespace fn = ignis::flash_next;
 
 namespace {
-
-// Sets (or, with null, removes) a variable in the operating system's environment, where the leaf's
-// measurement switches are read (process_environment.h).
-void set_environment(const char *name, const char *value) {
-#ifdef _WIN32
-  SetEnvironmentVariableA(name, value);
-#else
-  if (value != nullptr) {
-    setenv(name, value, 1);
-  } else {
-    unsetenv(name);
-  }
-#endif
-}
 
 constexpr int H = test_geometry::kHidden;
 constexpr int VH = test_geometry::kGdnValueHeads;
@@ -299,6 +280,15 @@ fn::Geometry geometry() {
 }  // namespace
 
 int main() {
+  // GitHub #819: the chain's old switches, set before any call where fusion.cu would have read them
+  // (the C runtime's environment), change nothing: every chain check below holds with them.
+#ifdef _WIN32
+  _putenv_s("IGNIS_FN_GDN_CHAIN_FUSED", "0");
+  _putenv_s("IGNIS_FN_GDN_CHAIN_VERIFY", "0");
+#else
+  setenv("IGNIS_FN_GDN_CHAIN_FUSED", "0", 1);
+  setenv("IGNIS_FN_GDN_CHAIN_VERIFY", "0", 1);
+#endif
   MOE_CUDA(cudaSetDevice(0));
   if (ignis_fp8_linear_prepare() != 0) {
     std::fprintf(stderr, "FATAL: ignis_fp8_linear_prepare: %s\n", ignis_fp8_linear_last_error());
@@ -520,9 +510,8 @@ int main() {
   // and every slot's conv taps and recurrent state, each run from the same state over a poisoned
   // arena -- for 1, 3 and 5 decode lanes and one-lane prefills of 6 tokens (grouped) and 70 (past
   // the GEMV's 8 rows: only the gating moves). Fused, a call captures 4 fewer kernels (1 past 8 rows).
-  // gdn::run's own routes: the decode chain (fusion.h's GdnChain, the arm after this one) is off.
+  // gdn::run's own routes (gdn::run_route), never the decode chain the arm after this one checks.
   {
-    fn::set_fused(fn::Fusion::GdnChain, false);
     const std::size_t conv_bytes = dev.conv.bytes, rec_bytes = dev.recurrent.bytes;
     const std::vector<uint8_t> conv0 = download<uint8_t>(dev.conv.p, conv_bytes);
     const std::vector<uint8_t> rec0 = download<uint8_t>(dev.recurrent.p, rec_bytes);
@@ -557,12 +546,12 @@ int main() {
         MOE_CUDA(cudaMemset(arena.base(), 0xFF, arena.capacity()));
         MOE_CUDA(cudaMemset(d_y.p, 0xFF, d_y.bytes));
         MOE_CUDA(cudaDeviceSynchronize());
-        FN_RC(fn::gdn::run(g, dev.state(), wv, batch, d_x.p, d_y.p, arena, stream));
+        FN_RC(fn::gdn::run_route(g, dev.state(), wv, batch, d_x.p, d_y.p, arena, stream));
         MOE_CUDA(cudaStreamSynchronize(stream));
         y[fused] = download<uint16_t>(d_y.p, static_cast<std::size_t>(rows) * H);
         conv_after[fused] = download<uint8_t>(dev.conv.p, conv_bytes);
         rec_after[fused] = download<uint8_t>(dev.recurrent.p, rec_bytes);
-        kernels[fused] = captured_kernels(stream, [&] { return fn::gdn::run(g, dev.state(), wv, batch, d_x.p, d_y.p, arena, stream); });
+        kernels[fused] = captured_kernels(stream, [&] { return fn::gdn::run_route(g, dev.state(), wv, batch, d_x.p, d_y.p, arena, stream); });
       }
       fn::set_fused(fn::Fusion::Gdn, true);
       const bool finite = std::all_of(y[0].begin(), y[0].end(), [](uint16_t v) { return (v & 0x7F80U) != 0x7F80U; });
@@ -579,16 +568,15 @@ int main() {
     }
     upload(dev.conv, conv0);
     upload(dev.recurrent, rec0);
-    fn::set_fused(fn::Fusion::GdnChain, true);
   }
 
-  // fusion.h's GdnChain: gdn::run hands a decode call to the decode chain (gdn_decode.h: three
-  // launches, the second and third each a programmatic dependent of the one before it, the
-  // recurrence at 32 warps) -- against gdn::run's own route (GdnChain off), bit for bit: the
-  // output and every slot's conv taps and recurrent state, each run from the same state over a
-  // poisoned arena, eagerly and replaying
-  // a captured graph twice (its second replay from the first's state), for 1, 2, 3, 4, 5 and 8
-  // decode lanes. A one-lane prefill of 6 tokens is not the chain's: the same kernels either way.
+  // GitHub #819: gdn::run hands a decode call to the decode chain (gdn_decode.h: three launches,
+  // the second and third each a programmatic dependent of the one before it, the recurrence at 32
+  // warps) -- against gdn::run's own route (gdn::run_route), bit for bit: the output and every
+  // slot's conv taps and recurrent state, each run from the same state over a poisoned arena,
+  // eagerly and replaying a captured graph twice (its second replay from the first's state), for
+  // 1, 2, 3, 4, 5 and 8 decode lanes. A one-lane prefill of 6 tokens is not the chain's: the same
+  // kernels either way.
   {
     const std::size_t conv_bytes = dev.conv.bytes, rec_bytes = dev.recurrent.bytes;
     const std::vector<uint8_t> conv0 = download<uint8_t>(dev.conv.p, conv_bytes);
@@ -599,19 +587,10 @@ int main() {
     };
     const Shape shapes[] = {{{3}, 1}, {{1, 4}, 1}, {{3, 0, 4}, 1}, {{2, 0, 3, 1}, 1}, {{4, 3, 2, 1, 0}, 1},
                             {{7, 6, 5, 4, 3, 2, 1, 0}, 1}, {{0}, 6}};
-    // GitHub #819: every shape under both forms of the FP8 GEMV, the route's and the chain's alike:
-    // the paired form (IGNIS_FP8_GEMV_PAIRED unset, the default), then the one-row form (`0`); the
-    // outputs of the two forms are the same bits too.
-    const int shape_count = static_cast<int>(std::size(shapes));
-    std::vector<std::vector<uint16_t>> paired_y(static_cast<std::size_t>(shape_count));
-    for (int pass = 0; pass < 2 * shape_count; ++pass) {
-      const Shape &shape = shapes[pass % shape_count];
-      const bool paired = pass < shape_count;
-      set_environment("IGNIS_FP8_GEMV_PAIRED", paired ? nullptr : "0");
+    for (const Shape &shape : shapes) {
       const int lanes_n = static_cast<int>(shape.slots.size());
       const int rows = lanes_n * shape.tokens;
-      const std::string name = "GDN chain, " + std::to_string(lanes_n) + " lane(s) of " + std::to_string(shape.tokens) +
-                               (paired ? ", paired GEMV" : ", one-row GEMV");
+      const std::string name = "GDN chain, " + std::to_string(lanes_n) + " lane(s) of " + std::to_string(shape.tokens);
       std::vector<uint16_t> x;
       for (int r = 0; r < rows; ++r) {
         const std::vector<uint16_t> xt = token_input(11, 2000 + r);
@@ -624,14 +603,16 @@ int main() {
       batch.lanes = lanes_n;
       batch.tokens = shape.tokens;
       batch.slots = d_slots.as<int32_t>();
-      const auto run = [&] { return fn::gdn::run(g, dev.state(), wv, batch, d_x.p, d_y.p, arena, stream); };
-      // [chain][eager, graph]: the output after one call, the state after it (eager) or after two
-      // replays (graph).
+      // [the route, gdn::run][eager, graph]: the output after one call, the state after it (eager)
+      // or after two replays (graph).
       std::vector<uint16_t> y[2][2];
       std::vector<uint8_t> conv_after[2][2], rec_after[2][2];
       int kernels[2] = {};
       for (int chain = 0; chain < 2; ++chain) {
-        fn::set_fused(fn::Fusion::GdnChain, chain == 1);
+        const auto run = [&] {
+          return chain == 1 ? fn::gdn::run(g, dev.state(), wv, batch, d_x.p, d_y.p, arena, stream)
+                            : fn::gdn::run_route(g, dev.state(), wv, batch, d_x.p, d_y.p, arena, stream);
+        };
         kernels[chain] = captured_kernels(stream, run);
         for (int graph = 0; graph < 2; ++graph) {
           upload(dev.conv, conv0);
@@ -662,7 +643,6 @@ int main() {
           rec_after[chain][graph] = download<uint8_t>(dev.recurrent.p, rec_bytes);
         }
       }
-      fn::set_fused(fn::Fusion::GdnChain, true);
       const bool finite =
           std::all_of(y[0][0].begin(), y[0][0].end(), [](uint16_t v) { return (v & 0x7F80U) != 0x7F80U; });
       check(finite && conv_after[0][0] != conv0 && rec_after[0][0] != rec0,
@@ -676,15 +656,9 @@ int main() {
       }
       check(y[0][1] == y[0][0] && conv_after[0][1] == conv_after[0][0] && rec_after[0][1] == rec_after[0][0],
             name + ": gdn::run's own graph replays are its eager calls'");
-      if (paired) {
-        paired_y[static_cast<std::size_t>(pass)] = y[0][0];
-      } else {
-        check(y[0][0] == paired_y[static_cast<std::size_t>(pass % shape_count)],
-              name + ": the output is the paired GEMV's, bit for bit");
-      }
       const int expected = shape.tokens == 1 ? 3 : kernels[0];
-      check(kernels[1] == expected, name + ": the chain on captures " + std::to_string(expected) + " kernels (got " +
-                                        std::to_string(kernels[1]) + ", " + std::to_string(kernels[0]) + " off)");
+      check(kernels[1] == expected, name + ": gdn::run captures " + std::to_string(expected) + " kernels (got " +
+                                        std::to_string(kernels[1]) + ", " + std::to_string(kernels[0]) + " on its own route)");
       // GitHub #819: the chain's other routes, called directly (gdn_decode.h's DecodeRoute) -- without
       // the programmatic dependencies (the route a card below compute capability 9.0 takes, forced
       // here), unfused (the vendored recurrence between the chain's own kernels), and the fused
@@ -723,7 +697,6 @@ int main() {
         }
       }
     }
-    set_environment("IGNIS_FP8_GEMV_PAIRED", nullptr);
     upload(dev.conv, conv0);
     upload(dev.recurrent, rec0);
     // What the chain does not take keeps gdn::run's route: a prefill chunk, a geometry that is no

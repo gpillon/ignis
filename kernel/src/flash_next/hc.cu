@@ -13,8 +13,8 @@
 //   launches, all wide -- two at up to kMaxFusedRows rows since GitHub #306's
 //   fusion study, where every down CTA runs the norm of its own stream itself
 //   (hc_norm_down); at a model's geometry with FP8 projections, two at every
-//   decode width on the overlap route below (fusion.h's HcOverlap), which
-//   issues every load its launches do not produce first;
+//   decode width on the overlap route below (GitHub #819), which issues every
+//   load its launches do not produce first;
 // - the prefill route: mix_down and mix_up through fn_linear (tensor cores),
 //   the activation and the reduce on their own.
 // Both routes round to BF16 at the module's points (hc.h); they differ only in
@@ -628,7 +628,7 @@ __global__ void hc_up_reduce(const void *__restrict__ w, const __nv_bfloat16 *__
   }
 }
 
-// ---- the overlap route (fusion.h's HcOverlap) -----------------------------------------------
+// ---- the overlap route (GitHub #580, #819) ----------------------------------------------------
 //
 // The decode route's two launches at a model's geometry with FP8 projections, rewritten so no
 // load waits behind one it does not depend on (#580's round-kernel bench on Flash-Next, 2026-11-11,
@@ -1148,12 +1148,12 @@ bool decode_route(const Geometry &g, const HcWeights &w, int32_t rows) {
 
 // The overlap route takes the decode route's `rows` rows at a geometry it is written for (Flash-Next's
 // or Qwen4-35B-A3B's hidden and rank) with FP8 projections, the norm folded into the down launch
-// (HcNorm) and HcOverlap on (fusion.h).
+// (fusion.h's HcNorm). Any other mix keeps the decode or the prefill route.
 bool overlap_route(const Geometry &g, const HcWeights &w, int32_t rows) {
   const bool geometry = (g.hidden == FlashNextOverlap::kHidden && g.hc_rank == FlashNextOverlap::kRank) ||
                         (g.hidden == Qwen4Overlap::kHidden && g.hc_rank == Qwen4Overlap::kRank);
   return decode_route(g, w, rows) && geometry && w.mix_down.format == WeightFormat::Fp8RowScale &&
-         w.mix_up.format == WeightFormat::Fp8RowScale && decode_fused() && fused(Fusion::HcOverlap);
+         w.mix_up.format == WeightFormat::Fp8RowScale && decode_fused();
 }
 
 static_assert(kDecodeRows * FlashNextOverlap::kHidden * sizeof(__nv_bfloat16) +
@@ -1290,16 +1290,22 @@ bool folds(const Geometry &g, const HcWeights &w, int32_t rows) {
 
 // fn_hc_mix, and, with `pending` (only where folds() holds), the inject folded in: the fused down
 // launch rebuilds the residual, hc_up_reduce stores it to `residual` (the mix's own input) and
-// zeroes `acc_zero`.
+// zeroes `acc_zero`. `overlap` false: the decode route where the overlap route would run (the
+// tests' reference, fn_hc_mix_without_overlap).
 int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t rows, void *x, float *inj,
             ninfer::DeviceArena &scratch, cudaStream_t stream, const PendingArgs &pending,
-            __nv_bfloat16 *residual, long long *acc_zero);
+            __nv_bfloat16 *residual, long long *acc_zero, bool overlap);
 
 }  // namespace
 
 int32_t fn_hc_mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t rows, void *x,
                   float *inj, ninfer::DeviceArena &scratch, cudaStream_t stream) {
-  return mix(g, w, hidden, rows, x, inj, scratch, stream, PendingArgs{}, nullptr, nullptr);
+  return mix(g, w, hidden, rows, x, inj, scratch, stream, PendingArgs{}, nullptr, nullptr, true);
+}
+
+int32_t fn_hc_mix_without_overlap(const Geometry &g, const HcWeights &w, const void *hidden, int32_t rows, void *x,
+                                  float *inj, ninfer::DeviceArena &scratch, cudaStream_t stream) {
+  return mix(g, w, hidden, rows, x, inj, scratch, stream, PendingArgs{}, nullptr, nullptr, false);
 }
 
 int32_t fn_hc_flush(const Geometry &g, const PendingInject &pending, void *hidden, int32_t rows,
@@ -1316,13 +1322,16 @@ int32_t fn_hc_flush(const Geometry &g, const PendingInject &pending, void *hidde
   return fn_hc_inject(g, pending.y, pending.inj, rows, hidden, stream);
 }
 
-int32_t fn_hc_mix_after(const Geometry &g, const HcWeights &w, const PendingInject &pending, void *hidden,
-                        int32_t rows, void *x, float *inj, ninfer::DeviceArena &scratch, cudaStream_t stream) {
+namespace {
+
+// fn_hc_mix_after; `overlap` as mix() takes it.
+int32_t mix_after(const Geometry &g, const HcWeights &w, const PendingInject &pending, void *hidden, int32_t rows,
+                  void *x, float *inj, ninfer::DeviceArena &scratch, cudaStream_t stream, bool overlap) {
   if (!pending.pending() || !folds(g, w, rows)) {
     if (fn_hc_flush(g, pending, hidden, rows, stream) != 0) {
       return -1;
     }
-    return fn_hc_mix(g, w, hidden, rows, x, inj, scratch, stream);
+    return mix(g, w, hidden, rows, x, inj, scratch, stream, PendingArgs{}, nullptr, nullptr, overlap);
   }
   if (pending.y == nullptr || pending.inj == inj || pending.y == x || pending.y == hidden ||
       (pending.acc != nullptr && (pending.shared == nullptr || pending.x == nullptr || pending.w_gate == nullptr ||
@@ -1339,14 +1348,27 @@ int32_t fn_hc_mix_after(const Geometry &g, const HcWeights &w, const PendingInje
   p.x = static_cast<const __nv_bfloat16 *>(pending.x);
   p.w_gate = static_cast<const __nv_bfloat16 *>(pending.w_gate);
   return mix(g, w, hidden, rows, x, inj, scratch, stream, p, static_cast<__nv_bfloat16 *>(hidden),
-             reinterpret_cast<long long *>(pending.acc));
+             reinterpret_cast<long long *>(pending.acc), overlap);
+}
+
+}  // namespace
+
+int32_t fn_hc_mix_after(const Geometry &g, const HcWeights &w, const PendingInject &pending, void *hidden,
+                        int32_t rows, void *x, float *inj, ninfer::DeviceArena &scratch, cudaStream_t stream) {
+  return mix_after(g, w, pending, hidden, rows, x, inj, scratch, stream, true);
+}
+
+int32_t fn_hc_mix_after_without_overlap(const Geometry &g, const HcWeights &w, const PendingInject &pending,
+                                        void *hidden, int32_t rows, void *x, float *inj, ninfer::DeviceArena &scratch,
+                                        cudaStream_t stream) {
+  return mix_after(g, w, pending, hidden, rows, x, inj, scratch, stream, false);
 }
 
 namespace {
 
 int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t rows, void *x, float *inj,
             ninfer::DeviceArena &scratch, cudaStream_t stream, const PendingArgs &pending,
-            __nv_bfloat16 *residual, long long *acc_zero) {
+            __nv_bfloat16 *residual, long long *acc_zero, bool overlap) {
   if (hidden == nullptr || x == nullptr || w.hc_norm == nullptr || rows <= 0) {
     fn_set_error("fn_hc_mix: null operand or no rows");
     return -1;
@@ -1396,7 +1418,7 @@ int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t r
       fn_set_error("fn_hc_mix: a folded inject outside the fused decode route");
       return -1;
     }
-    if (overlap_route(g, w, n)) {
+    if (overlap && overlap_route(g, w, n)) {
       const PendingKind kind = pending.inj == nullptr ? kNothing : pending.acc == nullptr ? kInject : kCombine;
       const auto run = g.hidden == FlashNextOverlap::kHidden ? overlap_mix<FlashNextOverlap> : overlap_mix<Qwen4Overlap>;
       if (!run(n, w, in, block_inject, normed, inject_part, down_part, out, out_inj, g.rms_norm_eps, kind, pending,

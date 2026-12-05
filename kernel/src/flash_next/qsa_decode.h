@@ -19,14 +19,14 @@
 // and the plan's line for it does not grow. The side branch is the forward's (side_branch.h), idle
 // during the attention sublayer: every return joins it, so no capture is left open.
 //
-// The program takes the half for a call of one token a lane when fusion.h's QsaBranch is on and the
-// call is one decode_half_admits takes -- a decode round's, or an eager one-token prefill chunk past
-// the dense threshold, which is the same call -- and for a verify call as below; any other call
-// (a prefill chunk of several tokens, BF16 K/V, a context at or below the dense threshold, ...)
-// runs as before.
+// The program takes the half for a call of one token a lane that decode_half_admits takes -- a
+// decode round's, or an eager one-token prefill chunk past the dense threshold, which is the same
+// call -- and for a verify call as below; any other call (a prefill chunk of several tokens, BF16
+// K/V, a context at or below the dense threshold, ...) runs indexer::run then qsa::run as before.
+// No switch turns it off (GitHub #819).
 //
-// A verify call (k + 1 columns a lane, Batch::verify) takes the half too, with QsaBranchVerify on
-// beside it: the indexer records the call's raw keys first (indexer::run's copy) and selects lane by
+// A verify call (k + 1 columns a lane, Batch::verify) that verify_half_admits takes runs the half
+// too: the indexer records the call's raw keys first (indexer::run's copy) and selects lane by
 // lane (indexer::select's waves), and the rest is the decode call's, because the same order holds
 // for its columns: a column's own lane's earlier columns are fresh rows of the call (the hq rows
 // read them from q/k/v's outputs, never from the pages), so the attention again reads nothing the
@@ -56,16 +56,10 @@ struct DecodeRoute {
 // four million tokens).
 bool decode_half_admits(const Geometry &g, const Kv &kv, const QsaWeights &w, const Batch &batch);
 
-// decode_half_admits with fusion.h's QsaBranch on: the program's test.
-bool decode_half_taken(const Geometry &g, const Kv &kv, const QsaWeights &w, const Batch &batch);
-
 // Whether run_decode takes a verify call: decode_half_admits's terms but for its shape -- a verify
 // call with its indexer records, 1..kMaxDecodeLanes lanes of 2 or more columns within its records'
 // rows (and the GEMV's 8).
 bool verify_half_admits(const Geometry &g, const Kv &kv, const QsaWeights &w, const Batch &batch);
-
-// verify_half_admits with fusion.h's QsaBranch and QsaBranchVerify on: the program's test.
-bool verify_half_taken(const Geometry &g, const Kv &kv, const QsaWeights &w, const Batch &batch);
 
 // One attention layer's indexer (on `paged`) and attention (on `kv`) for a call decode_half_admits
 // or verify_half_admits takes: the selection into `selection`, the output into y, the stores of
@@ -80,7 +74,7 @@ int32_t run_decode(const Geometry &g, const Kv &kv, const indexer::Paged &paged,
 }  // namespace qsa
 
 // The program's: whether attention layer `attn_ordinal`'s call takes the decode half (its K/V and
-// indexer section in the load's seq pool, decode_half_taken or verify_half_taken), and the half
+// indexer section in the load's seq pool, decode_half_admits or verify_half_admits), and the half
 // itself (run_decode, fork and post, on the forward's side branch).
 bool fn_qsa_decode_half_admits(const Context &ctx, int32_t attn_ordinal, const QsaWeights &w, const Batch &batch);
 int32_t fn_qsa_decode_half(const Context &ctx, int32_t attn_ordinal, const QsaWeights &w, const Batch &batch,

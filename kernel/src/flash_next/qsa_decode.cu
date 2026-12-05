@@ -5,8 +5,6 @@
 
 #include "qsa_decode.h"
 
-#include "fusion.h"
-
 #include "ignis_fp8_linear.h"
 #include "ignis_seq.h"
 
@@ -68,17 +66,9 @@ bool decode_half_admits(const Geometry &g, const Kv &kv, const QsaWeights &w, co
   return batch.verify == nullptr && batch.tokens == 1 && half_fits(g, kv, w, batch);
 }
 
-bool decode_half_taken(const Geometry &g, const Kv &kv, const QsaWeights &w, const Batch &batch) {
-  return fused(Fusion::QsaBranch) && decode_half_admits(g, kv, w, batch);
-}
-
 bool verify_half_admits(const Geometry &g, const Kv &kv, const QsaWeights &w, const Batch &batch) {
   return batch.verify != nullptr && batch.verify->indexer_keys != nullptr && batch.tokens >= 2 &&
          batch.rows() <= batch.verify->rows && half_fits(g, kv, w, batch);
-}
-
-bool verify_half_taken(const Geometry &g, const Kv &kv, const QsaWeights &w, const Batch &batch) {
-  return fused(Fusion::QsaBranch) && fused(Fusion::QsaBranchVerify) && verify_half_admits(g, kv, w, batch);
 }
 
 int32_t run_decode(const Geometry &g, const Kv &kv, const indexer::Paged &paged, const indexer::Rope &rope,
@@ -244,13 +234,12 @@ int32_t run_decode(const Geometry &g, const Kv &kv, const indexer::Paged &paged,
 }  // namespace qsa
 
 bool fn_qsa_decode_half_admits(const Context &ctx, int32_t attn_ordinal, const QsaWeights &w, const Batch &batch) {
-  if (!fused(Fusion::QsaBranch) || ctx.indexer == nullptr ||
-      ctx.indexer[attn_ordinal].blocks_per_page != indexer::kBlocksPerPage) {
+  if (ctx.indexer == nullptr || ctx.indexer[attn_ordinal].blocks_per_page != indexer::kBlocksPerPage) {
     return false;
   }
   qsa::Kv kv;
   return qsa::pool_kv(ctx, attn_ordinal, &kv).empty() &&
-         (qsa::decode_half_taken(ctx.g, kv, w, batch) || qsa::verify_half_taken(ctx.g, kv, w, batch));
+         (qsa::decode_half_admits(ctx.g, kv, w, batch) || qsa::verify_half_admits(ctx.g, kv, w, batch));
 }
 
 int32_t fn_qsa_decode_half(const Context &ctx, int32_t attn_ordinal, const QsaWeights &w, const Batch &batch,

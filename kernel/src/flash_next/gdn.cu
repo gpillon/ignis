@@ -254,10 +254,11 @@ std::size_t activation_bytes(int32_t value_heads, int32_t rows) {
          2 * aligned(r * value_heads * sizeof(__nv_bfloat16)) + 2 * aligned(r * value_heads * sizeof(float));
 }
 
-// run() at the load's value heads.
+// run() at the load's value heads; `chain` false, run_route()'s: never the decode chain.
 template <int32_t kValueHeads>
 int32_t run_heads(const Geometry &g, const State &state, const GdnWeights &w, const Batch &batch,
-                  const void *x, void *y, ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t ordinal) {
+                  const void *x, void *y, ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t ordinal,
+                  bool chain) {
   constexpr int32_t kValueWidth = value_width(kValueHeads);
   constexpr int32_t kConvChannels = conv_channels(kValueHeads);
   constexpr std::size_t kRecurrentSlotBytes = recurrent_slot_bytes(kValueHeads);
@@ -295,21 +296,20 @@ int32_t run_heads(const Geometry &g, const State &state, const GdnWeights &w, co
     fn_set_error("gdn: a weight is missing or has the wrong shape");
     return -1;
   }
-  // A decode call on the decode chain (gdn_decode.h, fusion.h's GdnChain): this route's bits in
-  // three launches, the second and third each a programmatic dependent of the one before it, the
-  // recurrence at 32 warps.
-  if (fused(Fusion::GdnChain) && decode_chain_admits(g, w, batch)) {
+  // A decode call on the decode chain (gdn_decode.h): this route's bits in three launches, the
+  // second and third each a programmatic dependent of the one before it, the recurrence at 32 warps.
+  if (chain && decode_chain_admits(g, w, batch)) {
     DecodeRoute route;
     route.fused = true;
     route.pdl = true;
     route.recurrence_warps = 32;
     return run_decode(g, state, w, batch, x, y, scratch, stream, route);
   }
-  // A verify call on the chain's verify form (gdn_decode.h, fusion.h's GdnChainVerify): this
-  // route's output and records in three launches, the recurrence at kVerifyRecurrenceWarps, for
-  // the shapes where it pays (kVerifyChainColumns, kVerifyChainLanes).
-  if (record != nullptr && fused(Fusion::GdnChain) && fused(Fusion::GdnChainVerify) &&
-      batch.tokens <= kVerifyChainColumns && batch.lanes <= kVerifyChainLanes && verify_chain_admits(g, w, batch)) {
+  // A verify call on the chain's verify form (gdn_decode.h): this route's output and records in
+  // three launches, the recurrence at kVerifyRecurrenceWarps, for the shapes where it pays
+  // (kVerifyChainColumns, kVerifyChainLanes).
+  if (chain && record != nullptr && batch.tokens <= kVerifyChainColumns && batch.lanes <= kVerifyChainLanes &&
+      verify_chain_admits(g, w, batch)) {
     DecodeRoute route;
     route.fused = true;
     route.pdl = true;
@@ -466,15 +466,29 @@ const char *check_geometry(const Geometry &g) {
   return nullptr;
 }
 
-int32_t run(const Geometry &g, const State &state, const GdnWeights &w, const Batch &batch,
-            const void *x, void *y, ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t ordinal) {
+namespace {
+
+int32_t run_any(const Geometry &g, const State &state, const GdnWeights &w, const Batch &batch, const void *x, void *y,
+                ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t ordinal, bool chain) {
   if (const char *why = check_geometry(g)) {
     fn_set_error(why);
     return -1;
   }
   return g.gdn_value_heads == kFlashNextHeads.gdn_value_heads
-             ? run_heads<kFlashNextHeads.gdn_value_heads>(g, state, w, batch, x, y, scratch, stream, ordinal)
-             : run_heads<kQwen4Heads.gdn_value_heads>(g, state, w, batch, x, y, scratch, stream, ordinal);
+             ? run_heads<kFlashNextHeads.gdn_value_heads>(g, state, w, batch, x, y, scratch, stream, ordinal, chain)
+             : run_heads<kQwen4Heads.gdn_value_heads>(g, state, w, batch, x, y, scratch, stream, ordinal, chain);
+}
+
+}  // namespace
+
+int32_t run(const Geometry &g, const State &state, const GdnWeights &w, const Batch &batch,
+            const void *x, void *y, ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t ordinal) {
+  return run_any(g, state, w, batch, x, y, scratch, stream, ordinal, true);
+}
+
+int32_t run_route(const Geometry &g, const State &state, const GdnWeights &w, const Batch &batch, const void *x, void *y,
+                  ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t ordinal) {
+  return run_any(g, state, w, batch, x, y, scratch, stream, ordinal, false);
 }
 
 }  // namespace gdn

@@ -1170,7 +1170,7 @@ add_test(NAME ignis_kernel_flash_next_embed_head_test COMMAND ignis_kernel_flash
 # against a host restatement. GPU.
 # GitHub #564: the MTP head's combine takes the vision rows an image's placeholders took, bit for
 # bit the entries of the ids those rows embed, from a VRAM and a mapped host page. GPU.
-# The decode round's QSA half (kernel/src/flash_next/qsa_decode.cu, fusion.h's QsaBranch): its
+# The decode round's QSA half (kernel/src/flash_next/qsa_decode.cu): its
 # routes against indexer::run then qsa::run, bit for bit, eager and from captured graphs, and the
 # calls it refuses. GPU.
 foreach(name IN ITEMS gdn qsa side_branch verify moe_rows rope mtp qsa_half)
