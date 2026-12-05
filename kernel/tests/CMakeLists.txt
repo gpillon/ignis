@@ -1170,6 +1170,12 @@ target_include_directories(ignis_kernel_flash_next_embed_head_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(ignis_kernel_flash_next_embed_head_test PRIVATE ignis_kernel ignis_vendor)
 add_test(NAME ignis_kernel_flash_next_embed_head_test COMMAND ignis_kernel_flash_next_embed_head_test)
+# The drafting head on a draft vocabulary (kernel/src/flash_next/draft_vocab.cu, GitHub #829). GPU.
+add_executable(ignis_kernel_flash_next_draft_vocab_test test_flash_next_draft_vocab.cu)
+target_include_directories(ignis_kernel_flash_next_draft_vocab_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(ignis_kernel_flash_next_draft_vocab_test PRIVATE ignis_kernel ignis_vendor)
+add_test(NAME ignis_kernel_flash_next_draft_vocab_test COMMAND ignis_kernel_flash_next_draft_vocab_test)
 # Slice S2 (kern): the GDN layer core (kernel/src/flash_next/gdn.cu) at the real geometry against
 # an fp64 restatement of the checkpoint's Qwen4ExpTextGatedDeltaNet: prefill chunks, decode lanes
 # eager and as a replayed graph, state carry and slot isolation. GPU.

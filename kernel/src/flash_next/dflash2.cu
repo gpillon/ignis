@@ -48,8 +48,10 @@ Widest widest(const ignis_dflash2_geometry &geometry, uint32_t decode_lanes, uin
 }
 
 // What the drafter reads of the program it drafts for: the target's embedding, one unscaled row an
-// id, and its bare lm_head, over `arena` (which neither needs).
-Dflash2Target target_of(FlashNextModel &fn, ninfer::DeviceArena &arena) {
+// id, and its bare lm_head, over `arena` (which neither needs). GitHub #829: on a load with a draft
+// vocabulary and `listed`, the head's candidates from the list's and the context rows alone
+// (draft_vocab.h), their logits in `arena` where the whole head's would be.
+Dflash2Target target_of(FlashNextModel &fn, ninfer::DeviceArena &arena, bool listed) {
   Dflash2Target target;
   target.embed = [&fn](const ninfer::Tensor &ids, ninfer::Tensor &embedded, cudaStream_t stream) {
     if (fn_embed_one(fn.g, fn.weights->embed, static_cast<const int32_t *>(ids.data), ids.ne[0], embedded.data,
@@ -62,6 +64,17 @@ Dflash2Target target_of(FlashNextModel &fn, ninfer::DeviceArena &arena) {
       throw std::runtime_error(std::string("the target's lm_head: ") + fn_last_error());
     }
   };
+  if (listed && fn.draft_vocab != nullptr) {
+    target.candidates = [&fn, &arena](const ninfer::Tensor &hidden, ninfer::Tensor &ids, ninfer::Tensor &values,
+                                      cudaStream_t stream) {
+      const int32_t rows = hidden.ne[1];
+      ninfer::Tensor logits = arena.alloc(ninfer::DType::BF16, {fn.g.vocab, rows, 1, 1});
+      if (draft_vocab::top(*fn.draft_vocab, fn.weights->head, hidden.data, rows, ids.ne[0], logits.data,
+                           static_cast<int32_t *>(ids.data), values.data, stream) != 0) {
+        throw std::runtime_error(std::string("the target's head on the draft vocabulary: ") + fn_last_error());
+      }
+    };
+  }
   return target;
 }
 
@@ -259,7 +272,7 @@ int32_t append_and_propose(ignis_model &model, FlashNextModel &fn, ignis_seq_poo
       ignis_dflash2_append_context(&model, pool, arena, taps, at, counts, slots,
                                    {0, static_cast<uint32_t>(columns)}, IgnisA16Call::General);
     }
-    const Dflash2Target target = target_of(fn, arena);
+    const Dflash2Target target = target_of(fn, arena, /*listed=*/true);
     ignis_dflash2_propose(&model, pool, round, ignis::round_layout::uniform(lanes, window, false), nullptr, &target);
   } catch (const std::exception &e) {
     *error = std::string("the DFlash2 drafter: ") + e.what();
@@ -284,7 +297,8 @@ int32_t propose_one(ignis_model &model, FlashNextModel &fn, ignis_seq_pool *pool
     }
   }
   try {
-    const Dflash2Target target = target_of(fn, *round.drafter_scratch);
+    // The readout reads the drafter's own proposal over the whole head (GitHub #829: never the list).
+    const Dflash2Target target = target_of(fn, *round.drafter_scratch, /*listed=*/false);
     ignis_dflash2_propose(&model, pool, round, ignis::round_layout::uniform(1, fn.draft_tokens, false), readout,
                           &target);
   } catch (const std::exception &e) {

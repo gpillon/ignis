@@ -224,6 +224,11 @@ Sizes plan_sizes(const FlashNextModel &fn) {
     s.drafter = dflash2::plan(fn.dflash2->geometry, fn.decode_lanes, fn.draft_tokens, fn.draft_row_budget).total();
     s.prefill_scratch += dflash2::prefill_scratch_bytes(fn.dflash2->geometry, chunk);
   }
+  // GitHub #829: the draft vocabulary's rows, ring and selection, on the drafter's line.
+  if (!fn.draft_vocab_ids.empty()) {
+    s.drafter += draft_vocab::device_bytes(static_cast<uint32_t>(fn.draft_vocab_ids.size()), g.vocab,
+                                           static_cast<int32_t>(fn.decode_rows));
+  }
   return s;
 }
 
@@ -832,6 +837,26 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
     *error = "dflash2 and dflash2_attention_inputs name a DFlash2 drafter, and this load's backend is not DFlash2";
     return nullptr;
   }
+  // GitHub #829: the drafter's draft vocabulary, under the MTP head or DFlash2, over an FP8 row-scale
+  // head (draft_vocab.h).
+  if (options != nullptr && (options->draft_vocab != nullptr || options->draft_vocab_count != 0)) {
+    if (fn->speculative_backend != IGNIS_SPECULATIVE_MTP && fn->speculative_backend != IGNIS_SPECULATIVE_DFLASH2) {
+      *error = "a draft vocabulary is a drafter's (MTP or DFlash2), and this load drafts with neither";
+      return nullptr;
+    }
+    const Linear &head = fn->weights->head;
+    if (head.format != WeightFormat::Fp8RowScale || head.cols % 64 != 0 || head.cols > 4096) {
+      *error = "a draft vocabulary scores an FP8 row-scale head of at most 4096 columns, a multiple of 64; this "
+               "model's is not one";
+      return nullptr;
+    }
+    if (const std::string why = draft_vocab::refusal(options->draft_vocab, options->draft_vocab_count, fn->g.vocab);
+        !why.empty()) {
+      *error = "Flash-Next's program's draft vocabulary: " + why;
+      return nullptr;
+    }
+    fn->draft_vocab_ids.assign(options->draft_vocab, options->draft_vocab + options->draft_vocab_count);
+  }
   try {
     if (rope_scaling.is_yarn() && topology.trained_positions == 0) {
       *error = "Qwen3.8-Flash-Next's plan: trained_positions is 0, and a YaRN table is built from the model's";
@@ -885,6 +910,7 @@ ignis_model_reservations reserved(const ignis_model &model) {
   }
   out.verify_round_bytes = fn.verify != nullptr ? fn.verify->device_bytes() : 0;
   out.drafter_round_bytes = fn.dflash2 != nullptr ? dflash2::device_bytes(model, *fn.dflash2) : 0;
+  out.drafter_round_bytes += fn.draft_vocab != nullptr ? draft_vocab::held_bytes(*fn.draft_vocab) : 0;
   out.media_embedding_bytes = model.vision_pool.device_bytes();
   return out;
 }
@@ -1020,6 +1046,15 @@ int32_t finish_load(ignis_model &model, std::string *error) {
       dflash2::allocate(model, *fn.dflash2, fn.decode_lanes, fn.draft_tokens, fn.draft_row_budget, error) != 0) {
     return -1;
   }
+  // GitHub #829: the draft vocabulary's state, its context rows empty.
+  if (!fn.draft_vocab_ids.empty()) {
+    fn.draft_vocab = draft_vocab::create(fn.draft_vocab_ids.data(), static_cast<uint32_t>(fn.draft_vocab_ids.size()),
+                                         g.vocab, static_cast<int32_t>(fn.decode_rows), error);
+    if (fn.draft_vocab == nullptr) {
+      *error = "Flash-Next's program's draft vocabulary: " + *error;
+      return -1;
+    }
+  }
   if (fn.mtp != nullptr) {
     // The head's experts are all resident: every slot names a record and a K class.
     if (fn.mtp_slot_table.size() != static_cast<std::size_t>(g.experts) * 2) {
@@ -1110,6 +1145,11 @@ int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq
   const std::size_t row_bytes = static_cast<std::size_t>(g.ngram_heads) * g.ngram_row_bytes();
   std::uint16_t *span_logits = options->out_span_logits;
   const auto vocab = static_cast<std::size_t>(g.vocab);
+  // GitHub #829: the span's latest tokens outside the draft vocabulary become context rows, ahead of
+  // the rounds that draft after it.
+  if (fn.draft_vocab != nullptr && draft_vocab::note_prompt(*fn.draft_vocab, token_ids, num_tokens, stream) != 0) {
+    return refuse(std::string("the draft vocabulary's context rows: ") + fn_last_error());
+  }
 
   uint64_t offset = 0;
   while (offset < num_tokens) {

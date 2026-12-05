@@ -20,6 +20,7 @@
 #include "bind.h"
 #include "dflash2.h"
 #include "embed_head.h"
+#include "hc.h"
 #include "verify.h"
 
 #include "ignis_reasoning_redirect.h"
@@ -132,6 +133,18 @@ int32_t run_drafts(ignis_model *model, FlashNextModel &fn, const Context &ctx, c
   auto *drafts = static_cast<int32_t *>(state.drafts_out->p);
   void *logits = model->sampling_decode_logits->p;
   const auto head = [&](int32_t rows, int32_t *out) {
+    // GitHub #829: on a draft vocabulary, the head's best of its rows (the mixer's rows, then the
+    // list's and the context rows' logits); the whole head's argmax otherwise.
+    if (fn.draft_vocab != nullptr) {
+      auto mixed = scratch.scope();
+      void *x = scratch.alloc_bytes(static_cast<std::size_t>(rows) * fn.g.hidden * 2).data;
+      if (fn_hc_mix(fn.g, fn.mtp->mixer, fn.residual->p, rows, x, nullptr, scratch, stream) != 0 ||
+          draft_vocab::top(*fn.draft_vocab, fn.weights->head, x, rows, 1, logits, out, nullptr, stream) != 0) {
+        *error = std::string("the MTP head's draft vocabulary: ") + fn_last_error();
+        return -1;
+      }
+      return 0;
+    }
     if (fn_head(fn.g, fn.mtp->mixer, fn.weights->head, fn.residual->p, rows, logits, scratch, stream) != 0) {
       *error = std::string("the MTP head's logits: ") + fn_last_error();
       return -1;
@@ -192,6 +205,15 @@ int32_t run_commit(ignis_model *model, FlashNextModel &fn, const Context &ctx, c
   const uint32_t window = state.window(width);
   const auto *slots = static_cast<const int32_t *>(fn.slots->p);
   if (verify::fold(state, sections, width, window, slots, model->stream, error) != 0) return -1;
+  // GitHub #829: the round's committed tokens join the draft vocabulary's context rows before the
+  // next round is drafted.
+  if (fn.draft_vocab != nullptr &&
+      draft_vocab::note_committed(*fn.draft_vocab, static_cast<const int32_t *>(state.licensed->p),
+                                  static_cast<const int32_t *>(state.commit->p), static_cast<int32_t>(width),
+                                  static_cast<int32_t>(window + 1), model->stream) != 0) {
+    *error = std::string("the draft vocabulary's context rows: ") + fn_last_error();
+    return -1;
+  }
   if (fn.mtp != nullptr && run_drafts(model, fn, ctx, sections, width, error) != 0) return -1;
   if (verify::restore(state, sections, fn.g, width, window, slots, static_cast<const int32_t *>(fn.positions->p),
                       model->stream, error,

@@ -58,6 +58,10 @@
 //! Flash-Next has no DFlash2 drafter: on its directory those tests skip, its
 //! refusal by name being the configuration's and the drafter's file's.
 //!
+//! GitHub #829: on Qwen4-35B-A3B's draft vocabulary both drafters score the
+//! list's and the context rows of the head alone and keep the text by the same
+//! rules; their tokens a round with the list and without are printed.
+//!
 //! Machine-local: `F:/ai/models/Qwen3.8-Flash-Next-ignis/` (or
 //! `IGNIS_FLASH_NEXT_DIR`, which may also name Qwen4-35B-A3B's directory: the
 //! same program, held to the same rules, GitHub #806). Explicit GPU profile
@@ -72,6 +76,7 @@ use std::path::PathBuf;
 use ignis_artifact::packer::QWEN4_35B_A3B_ARTIFACT_FILE_NAME;
 use ignis_artifact::{flash_next, Reader};
 use ignis_core::flash_next::{artifact_in, EngineOptions, FlashNextEngine, LaneRound, RoundLogits};
+use ignis_core::draft_vocab::DraftVocab;
 use ignis_core::gpu_profile;
 use ignis_core::kv_format::KvFormat;
 use ignis_core::speculation::{FlashNextSpeculation, SpeculativeBackend, FLASH_NEXT_DEFAULT_VERIFY_ROWS};
@@ -1112,4 +1117,82 @@ fn a_twenty_four_row_budget_is_numerically_equivalent_to_speculation_off() {
 #[ignore = "GPU profile only: the real Flash-Next artifact and its MTP companion"]
 fn a_thirty_two_row_budget_is_numerically_equivalent_to_speculation_off() {
     budget(32, &[8]);
+}
+
+/// GitHub #829: a load of `backend` at `draft_tokens` drafts, its drafter's
+/// head on the model's draft vocabulary or on the whole head; None with a
+/// skip where the model has no list or no such drafter.
+fn listed_engine(kv_format: KvFormat, backend: SpeculativeBackend, draft_tokens: u32, listed: bool) -> Option<FlashNextEngine> {
+    let path = if backend == SpeculativeBackend::Dflash2 { dflash2_artifact()? } else { artifact(true)? };
+    let main = Reader::open(&path).expect("open the artifact");
+    let vocab = flash_next::FlashNextGeometry::of(&main).expect("the geometry").vocab as u32;
+    let Some(list) = DraftVocab::of_model(&main.identity().model_id, vocab).expect("the list reads") else {
+        println!("skip: {} has no draft vocabulary", main.identity().model_id);
+        return None;
+    };
+    let speculation = FlashNextSpeculation::new(backend, draft_tokens, 0).expect("valid").with_draft_vocab(listed.then_some(list));
+    let options =
+        EngineOptions { max_context_tokens: 8192, kv_format, speculation: Some(speculation), ..EngineOptions::default() };
+    match FlashNextEngine::load_artifact(&path, options) {
+        Ok(engine) => Some(engine),
+        Err(e) => {
+            gpu_profile::skip_or_fail(&format!("load {} with its {backend:?} drafter: {e}", path.display()));
+            None
+        }
+    }
+}
+
+/// GitHub #829: on Qwen4-35B-A3B's draft vocabulary both drafters keep the
+/// text as on the whole head (ADR 0056): their drafts against none's, bit for
+/// bit in BF16 KV and up to the near-tie rule under hq-e8-2b, and spec-on
+/// against spec-off up to the near-tie rule, at one lane and at three
+/// sharing the verify rows. Then the tokens a round with the list and
+/// without, on the G1 prompts and four windows of real text, 256 tokens a
+/// lane, printed: a list that loses acceptance costs the speed it saves.
+#[test]
+#[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact, its MTP head and its DFlash2 drafter"]
+fn on_the_draft_vocabulary_both_drafters_keep_the_text() {
+    let (Some(g1), Some(eight)) = (g1_prompts(), eight_prompts()) else { return };
+    for (backend, drafts) in [(SpeculativeBackend::Mtp, 2), (SpeculativeBackend::Dflash2, 7)] {
+        for kv_format in [KvFormat::Bf16, KvFormat::HqE8_2b] {
+            let Some(mut engine) = listed_engine(kv_format, backend, drafts, true) else { return };
+            assert!(engine.options().speculation.and_then(|s| s.draft_vocab()).is_some());
+            for (prompts, what) in [
+                (g1[..1].to_vec(), format!("{kv_format:?} {backend:?} on the list, one lane")),
+                (g1[..3].to_vec(), format!("{kv_format:?} {backend:?} on the list, three lanes")),
+            ] {
+                let none = run(&engine, &prompts, Some(&mut |_, _, _| Vec::new()));
+                let own = run(&engine, &prompts, None);
+                let drafted: u32 = own.rounds.iter().flatten().map(|l| l.committed - 1).sum();
+                assert!(drafted > 0, "{what}: no draft was accepted");
+                if kv_format == KvFormat::Bf16 {
+                    assert_eq!(own.tokens, none.tokens, "{what}: the drafts changed the committed text");
+                    for (lane, (p, q)) in own.probes.iter().zip(&none.probes).enumerate() {
+                        assert_eq!(same_bits(p, q), 0, "{what}: lane {lane}'s state after the drafts is not none's");
+                    }
+                } else {
+                    assert_near_tie(&mut engine, &prompts, &none.tokens, &own.tokens, &format!("{what} drafter vs none"));
+                }
+                let off = engine.generate(&prompts, TOKENS).unwrap_or_else(|e| panic!("{what}: spec-off generate: {e}"));
+                assert_near_tie(&mut engine, &prompts, &off, &own.tokens, &format!("{what} spec-on vs spec-off"));
+            }
+            drop(engine);
+        }
+        // Tokens a round, the served KV format, one lane at a time: with the list and without.
+        let mut per_round = Vec::new();
+        for listed in [false, true] {
+            let Some(engine) = listed_engine(KvFormat::HqE8_2b, backend, drafts, listed) else { return };
+            let (mut rounds, mut tokens) = (0usize, 0u32);
+            for prompt in &eight {
+                let run = engine
+                    .generate_speculative_with_logits(std::slice::from_ref(prompt), 256, None, None)
+                    .unwrap_or_else(|e| panic!("{backend:?} listed {listed}: {e}"));
+                rounds += run.rounds.len();
+                tokens += run.rounds.iter().flatten().map(|l| l.committed).sum::<u32>();
+            }
+            per_round.push(f64::from(tokens) / rounds as f64);
+            println!("{backend:?} at {drafts} drafts, list {listed}: {tokens} tokens in {rounds} rounds, {:.3} a round", per_round[per_round.len() - 1]);
+        }
+        println!("{backend:?}: tokens a round {:.3} on the whole head, {:.3} on the list ({:+.1}%)", per_round[0], per_round[1], (per_round[1] / per_round[0] - 1.0) * 100.0);
+    }
 }

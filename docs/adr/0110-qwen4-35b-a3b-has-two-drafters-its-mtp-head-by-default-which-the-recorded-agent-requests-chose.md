@@ -41,7 +41,8 @@ drafter a load, chosen at start with the settings the 27B's two drafters take (A
   is still slower than no drafting, the price of its gain for one agent at a time.
 - **Its window moves with the conversation** (#816). It is a state section of the pool, so prompt reuse, KV-RAM,
   KV-disk and live moves carry it and its frontier, and the drafts the next verify round takes ride the sequence's
-  blob: a conversation moved and brought back drafts and writes as one never moved. The blob identity names DFlash2,
+  blob: a conversation moved and brought back writes as one never moved, and drafts as one, up to the
+  draft vocabulary's context rows, which are the load's (ADR 0111). The blob identity names DFlash2,
   the drafter on this program that keeps a window in every slot, so no state of a load with the head or with no
   drafter is read as its own, nor the reverse.
 - **A lane that samples verifies the fixed draft**, the drafter's single best path. The 27B's DFlash2 settings (the

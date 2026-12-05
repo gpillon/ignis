@@ -97,9 +97,15 @@ struct Dflash2ProposalReadout {
 // target's token embedding of the block's ids, BF16 `[hidden, columns]`, and
 // its output head over the draft columns' hidden, BF16 `[vocab, drafts]` --
 // where they are not the 27B program's (a null `target`).
+// GitHub #829: with `candidates`, the target picks each draft column's top-k itself -- token ids
+// `[top_k, drafts]` and their logits, best first, from the draft columns' hidden -- in place of
+// `head` and the top-k over the whole head (Flash-Next's program's draft vocabulary,
+// kernel/src/flash_next/draft_vocab.h); the readout's head logits are then not there to copy.
 struct Dflash2Target {
   std::function<void(const ninfer::Tensor &ids, ninfer::Tensor &embedded, cudaStream_t)> embed;
   std::function<void(const ninfer::Tensor &hidden, ninfer::Tensor &logits, cudaStream_t)> head;
+  std::function<void(const ninfer::Tensor &hidden, ninfer::Tensor &ids, ninfer::Tensor &values, cudaStream_t)>
+      candidates;
 };
 void ignis_dflash2_propose(ignis_model *model, ignis_seq_pool *pool, IgnisVerifyRound &verify,
                            const ignis::round_layout::Layout &layout,
