@@ -7,7 +7,9 @@
 //            BF16, so ldmatrix's eight rows hit eight different bank quads); S = Q K^T with each
 //            warp on 8 tokens; the online softmax over the tile's 16 x 32 scores in fp32; O += P V
 //            with each warp on 64 of the 256 output columns. One split writes O / l in BF16, several
-//            write (O, m, l) partials.
+//            write (O, m, l) partials. Two walks of the tiles run these same steps (qsa_sparse.h,
+//            Walk): PerTile gathers a tile and then computes it; Staged (a wide prefill call's) copies
+//            the next tile's K and V with cp.async while the current tile computes.
 //   combine  one CTA per (row, query head): the partials merged by their maxima.
 //   hq rows  (hq-e8-2b only) eight lanes per (token, KV head, role) row: the fresh, residual or
 //            codec source of qsa_sparse.h, a codec row decoded by the vendored hq_decode_row_group
@@ -67,6 +69,16 @@ __device__ __forceinline__ void mma_bf16(float (&c)[4], const uint32_t (&a)[4], 
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
+// 16 bytes into shared memory asynchronously, through L2 only; zeros when !valid.
+__device__ __forceinline__ void cp_async16(void *dst, const void *src, bool valid) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr(dst)), "l"(src), "r"(valid ? 16 : 0));
+}
+__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+  asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+}
+
 struct AttendArgs {
   KvSource kv;
   const int32_t *slots;
@@ -91,6 +103,150 @@ struct Smem {
   float m[kRowsM], l[kRowsM], alpha[kRowsM];
   int32_t pos[kTileTokens];
 };
+
+// The Staged walk's: the same tiles, and each tile's K/V row offsets (in rows of kHeadDim, -1 past
+// the list) in two slots, tile j's at rows[j & 1].
+struct StagedSmem {
+  __nv_bfloat16 k[kTileTokens * kPitch];  // also stages Q before the loop
+  __nv_bfloat16 v[kTileTokens * kPitch];
+  float s[kRowsM][kTileTokens];
+  __nv_bfloat16 p[kRowsM * kPPitch];
+  float m[kRowsM], l[kRowsM], alpha[kRowsM];
+  int64_t rows[2][kTileTokens];
+};
+
+// The PerTile walk's steps on a tile (attend_kernel, below), as functions the Staged walk calls: the same
+// instructions in the same order (qsa_sparse.h, Walk). attend_kernel keeps its own copy, so a decode or verify
+// call's code is the one it ran before the Staged walk.
+
+// Q: the group's query rows into the K buffer (the rest of the 16 zero); the running maxima and sums reset.
+template <int32_t kGroup>
+__device__ __forceinline__ void stage_q(StagedSmem &sm, const __nv_bfloat16 *qsrc, int tid) {
+  for (int c = tid; c < kRowsM * (kHeadDim / 8); c += kThreads) {
+    const int r = c / (kHeadDim / 8), part = c % (kHeadDim / 8);
+    uint4 v = make_uint4(0, 0, 0, 0);
+    if (r < kGroup) v = *reinterpret_cast<const uint4 *>(qsrc + r * kHeadDim + part * 8);
+    *reinterpret_cast<uint4 *>(&sm.k[r * kPitch + part * 8]) = v;
+  }
+  if (tid < kRowsM) {
+    sm.m[tid] = neg_inf();
+    sm.l[tid] = 0.0F;
+  }
+}
+
+// The staged Q as m16n8k16 A fragments.
+__device__ __forceinline__ void q_fragments(uint32_t (&qf)[kHeadDim / 16][4], const __nv_bfloat16 *k, int lane) {
+#pragma unroll
+  for (int ks = 0; ks < kHeadDim / 16; ++ks) ldsm_x4(qf[ks], &k[(lane & 15) * kPitch + ks * 16 + (lane >> 4) * 8]);
+}
+
+// S = Q K^T of the tile at t0: warp `warp` on tokens 8 warp .. 8 warp + 7, scaled; -inf past `end`.
+__device__ __forceinline__ void tile_scores(StagedSmem &sm, const uint32_t (&qf)[kHeadDim / 16][4], int32_t t0,
+                                            int32_t end, float scale, int warp, int lane) {
+  const int g = lane >> 2, tig = lane & 3;
+  float s[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+#pragma unroll
+  for (int ks = 0; ks < kHeadDim / 16; ks += 2) {
+    uint32_t b[4];
+    ldsm_x4(b, &sm.k[(8 * warp + (lane & 7)) * kPitch + ks * 16 + (lane >> 3) * 8]);
+    mma_bf16(s, qf[ks], b[0], b[1]);
+    mma_bf16(s, qf[ks + 1], b[2], b[3]);
+  }
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int r = g + (j >> 1) * 8, t = 8 * warp + 2 * tig + (j & 1);
+    sm.s[r][t] = t0 + t < end ? s[j] * scale : neg_inf();
+  }
+}
+
+// Online softmax: 8 threads per query row, 4 tokens each.
+__device__ __forceinline__ void tile_softmax(StagedSmem &sm, int tid) {
+  const int r = tid >> 3, part = tid & 7;
+  float x[4], mt = neg_inf();
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    x[j] = sm.s[r][part * 4 + j];
+    mt = fmaxf(mt, x[j]);
+  }
+#pragma unroll
+  for (int off = 1; off < 8; off <<= 1) mt = fmaxf(mt, __shfl_xor_sync(0xFFFFFFFFu, mt, off));
+  const float m_old = sm.m[r];
+  const float m_new = fmaxf(m_old, mt);
+  float lt = 0.0F;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const __nv_bfloat16 p = __float2bfloat16_rn(m_new == neg_inf() ? 0.0F : exp2f(x[j] - m_new));
+    sm.p[r * kPPitch + part * 4 + j] = p;
+    lt += __bfloat162float(p);  // the weights P V uses
+  }
+#pragma unroll
+  for (int off = 1; off < 8; off <<= 1) lt += __shfl_xor_sync(0xFFFFFFFFu, lt, off);
+  __syncwarp();
+  if (part == 0) {
+    const float alpha = m_new == neg_inf() ? 1.0F : exp2f(m_old - m_new);
+    sm.alpha[r] = alpha;
+    sm.l[r] = sm.l[r] * alpha + lt;
+    sm.m[r] = m_new;
+  }
+}
+
+// O = alpha O + P V: warp `warp` on columns 64 warp .. 64 warp + 63.
+__device__ __forceinline__ void tile_pv(const StagedSmem &sm, float (&o)[8][4], int warp, int lane) {
+  const int g = lane >> 2;
+  const float a_lo = sm.alpha[g], a_hi = sm.alpha[g + 8];
+#pragma unroll
+  for (int nt = 0; nt < 8; ++nt) {
+    o[nt][0] *= a_lo;
+    o[nt][1] *= a_lo;
+    o[nt][2] *= a_hi;
+    o[nt][3] *= a_hi;
+  }
+#pragma unroll
+  for (int ks = 0; ks < kTileTokens / 16; ++ks) {
+    uint32_t pa[4];
+    ldsm_x4(pa, &sm.p[(lane & 15) * kPPitch + ks * 16 + (lane >> 4) * 8]);
+#pragma unroll
+    for (int nt = 0; nt < 8; nt += 2) {
+      uint32_t b[4];
+      ldsm_x4_trans(b, &sm.v[(ks * 16 + (lane & 7) + ((lane >> 3) & 1) * 8) * kPitch + 64 * warp + nt * 8 +
+                            (lane >> 4) * 8]);
+      mma_bf16(o[nt], pa, b[0], b[1]);
+      mma_bf16(o[nt + 1], pa, b[2], b[3]);
+    }
+  }
+}
+
+// Rows g and g + 8 of this thread's fragments; only the first kGroup are heads. One split writes O / l
+// in BF16, several their (O, m, l) partials.
+template <int32_t kGroup>
+__device__ __forceinline__ void write_out(const StagedSmem &sm, const AttendArgs &a, const float (&o)[8][4], int row,
+                                          int kvh, int split, int warp, int lane) {
+  const int g = lane >> 2, tig = lane & 3;
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    const int r = g + half * 8;
+    if (r >= kGroup) continue;
+    if (a.splits == 1) {
+      const float inv = sm.l[r] > 0.0F ? 1.0F / sm.l[r] : 0.0F;
+      __nv_bfloat16 *dst = a.out + (static_cast<size_t>(row) * a.q_heads + kvh * kGroup + r) * kHeadDim;
+#pragma unroll
+      for (int nt = 0; nt < 8; ++nt) {
+        const int col = 64 * warp + nt * 8 + 2 * tig;
+        *reinterpret_cast<__nv_bfloat162 *>(dst + col) =
+            __floats2bfloat162_rn(o[nt][2 * half] * inv, o[nt][2 * half + 1] * inv);
+      }
+    } else {
+      const size_t unit = (static_cast<size_t>(row) * a.kv.kv_heads + kvh) * a.splits + split;
+      float *dst = a.partial_o + (unit * kGroup + r) * kHeadDim;
+#pragma unroll
+      for (int nt = 0; nt < 8; ++nt) {
+        const int col = 64 * warp + nt * 8 + 2 * tig;
+        *reinterpret_cast<float2 *>(dst + col) = make_float2(o[nt][2 * half], o[nt][2 * half + 1]);
+      }
+      if (warp == 0 && tig == 0) a.partial_ml[unit * kGroup + r] = make_float2(sm.m[r], sm.l[r]);
+    }
+  }
+}
 
 template <int32_t kGroup>
 __global__ void __launch_bounds__(kThreads) attend_kernel(AttendArgs a) {
@@ -252,6 +408,98 @@ __global__ void __launch_bounds__(kThreads) attend_kernel(AttendArgs a) {
       if (warp == 0 && tig == 0) a.partial_ml[unit * kGroup + r] = make_float2(sm.m[r], sm.l[r]);
     }
   }
+}
+
+// One role's rows of a tile into its buffer, copied asynchronously: thread tid copies 16-byte pieces
+// tid, tid + 128, ... (a warp a row, coalesced); a row past the list (offset -1) is zero-filled, as the
+// PerTile walk stores zeros there.
+__device__ __forceinline__ void stage_rows(__nv_bfloat16 *dst, const __nv_bfloat16 *src, const int64_t *rows, int tid) {
+#pragma unroll
+  for (int i = 0; i < kTileTokens * (kHeadDim / 8) / kThreads; ++i) {
+    const int c = tid + i * kThreads;
+    const int t = c / (kHeadDim / 8), part = c % (kHeadDim / 8);
+    const int64_t r = rows[t];
+    cp_async16(&dst[t * kPitch + part * 8], src + (r >= 0 ? r * kHeadDim + part * 8 : 0), r >= 0);
+  }
+}
+
+// The Staged walk (qsa_sparse.h): the PerTile walk's tiles and arithmetic, its gathers moved off the
+// critical path. Tile j's K is copied while tile j - 1 runs its softmax and P V, tile j's V while tile j
+// runs S and its softmax; warp 0 computes tile j + 1's row offsets while tile j runs S (a block-table
+// read on the pages, issued before it and used after), from list entries it read a tile earlier.
+template <int32_t kGroup>
+__global__ void __launch_bounds__(kThreads) staged_attend_kernel(AttendArgs a) {
+  __shared__ __align__(16) StagedSmem sm;
+  const int split = blockIdx.x, kvh = blockIdx.y, row = blockIdx.z;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int32_t count = a.counts[row];
+  const int32_t begin = split * a.chunk;
+  const int32_t end = min(count, begin + a.chunk);
+  const int32_t kv_heads = a.kv.kv_heads;
+
+  stage_q<kGroup>(sm, a.q + (static_cast<size_t>(row) * a.q_heads + kvh * kGroup) * kHeadDim, tid);
+  const int32_t slot = a.slots[row / a.tokens];
+  const int32_t *list = a.list + static_cast<size_t>(row) * a.width;
+  const auto entry = [&](int32_t i) { return i < end ? list[i] : -1; };
+  const auto page_of = [&](int32_t pos) {
+    return a.kv.mode == KvSource::Mode::Paged && pos >= 0
+               ? a.kv.block_tables[static_cast<size_t>(slot) * a.kv.logical_pages + (pos >> kPagedKVPageShift)]
+               : 0;
+  };
+  // The row of list entry i (at pos, on page `page` when paged) in its role's plane: the PerTile walk's
+  // address over kHeadDim.
+  const auto row_of = [&](int32_t i, int32_t pos, int32_t page) -> int64_t {
+    if (pos < 0) return -1;
+    if (a.kv.mode == KvSource::Mode::ByIndex) return (static_cast<int64_t>(row) * a.width + i) * kv_heads + kvh;
+    if (a.kv.mode == KvSource::Mode::ByPosition) return static_cast<int64_t>(pos) * kv_heads + kvh;
+    return (static_cast<int64_t>(page) * kv_heads + kvh) * kPagedKVPageSize + (pos & kPagedKVPageMask);
+  };
+  int32_t ahead = -1;  // warp 0, lane t: token t of the tile after the next one's offsets are written
+  if (warp == 0) {
+    const int32_t pos = entry(begin + lane);
+    ahead = entry(begin + kTileTokens + lane);
+    sm.rows[0][lane] = row_of(begin + lane, pos, page_of(pos));
+  }
+  __syncthreads();
+  uint32_t qf[kHeadDim / 16][4];
+  q_fragments(qf, sm.k, lane);
+  __syncthreads();  // Q is in registers: the K buffer takes the tiles
+
+  const int32_t tiles = end > begin ? (end - begin + kTileTokens - 1) / kTileTokens : 0;
+  if (tiles > 0) stage_rows(sm.k, a.kv.k, sm.rows[0], tid);
+  cp_async_commit();
+  if (tiles > 0) stage_rows(sm.v, a.kv.v, sm.rows[0], tid);
+  cp_async_commit();
+
+  float o[8][4];
+#pragma unroll
+  for (int nt = 0; nt < 8; ++nt) o[nt][0] = o[nt][1] = o[nt][2] = o[nt][3] = 0.0F;
+  const float scale = kLog2e / sqrtf(static_cast<float>(kHeadDim));
+  for (int32_t j = 0; j < tiles; ++j) {
+    const int32_t t0 = begin + j * kTileTokens;
+    const int32_t pos_next = ahead;
+    int32_t page_next = 0;
+    if (warp == 0) {
+      page_next = page_of(pos_next);
+      ahead = entry(t0 + 2 * kTileTokens + lane);
+    }
+    cp_async_wait<1>();  // tile j's K is in (its V may still be coming)
+    __syncthreads();
+    tile_scores(sm, qf, t0, end, scale, warp, lane);
+    if (warp == 0) sm.rows[(j + 1) & 1][lane] = row_of(t0 + kTileTokens + lane, pos_next, page_next);
+    __syncthreads();  // every warp is past tile j's K; S and tile j + 1's offsets are visible
+    if (j + 1 < tiles) stage_rows(sm.k, a.kv.k, sm.rows[(j + 1) & 1], tid);
+    cp_async_commit();
+    tile_softmax(sm, tid);
+    cp_async_wait<1>();  // tile j's V is in (tile j + 1's K may still be coming)
+    __syncthreads();
+    tile_pv(sm, o, warp, lane);
+    __syncthreads();  // every warp is past tile j's V and P
+    if (j + 1 < tiles) stage_rows(sm.v, a.kv.v, sm.rows[(j + 1) & 1], tid);
+    cp_async_commit();
+  }
+  cp_async_wait<0>();
+  write_out<kGroup>(sm, a, o, row, kvh, split, warp, lane);
 }
 
 // With `gate`, the output gate of qsa.cu's gate_kernel on the combined value: the same two
@@ -432,9 +680,19 @@ std::size_t partial_bytes(const Geometry &g, int32_t rows) {
   return (units * kHeadDim * sizeof(float) + 255) / 256 * 256 + units * sizeof(float2);
 }
 
+Walk walk_for(const Batch &batch) {
+  return batch.verify == nullptr && batch.tokens > kOneRowSplitRows ? Walk::Staged : Walk::PerTile;
+}
+
 Status attend(const Geometry &g, const KvSource &kv, const Batch &batch, const __nv_bfloat16 *q,
               const Selection &selection, __nv_bfloat16 *out, void *partials, cudaStream_t stream,
               const __nv_bfloat16 *gate) {
+  return attend_walk(walk_for(batch), g, kv, batch, q, selection, out, partials, stream, gate);
+}
+
+Status attend_walk(Walk walk, const Geometry &g, const KvSource &kv, const Batch &batch, const __nv_bfloat16 *q,
+                   const Selection &selection, __nv_bfloat16 *out, void *partials, cudaStream_t stream,
+                   const __nv_bfloat16 *gate) {
   if (const Status st = check_geometry(g)) return st;
   if (selection.dense) return "sparse attention: the selection is dense";
   if (kv.kv_heads != g.kv_heads) return "sparse attention: KV source head count is not the topology's";
@@ -468,7 +726,13 @@ Status attend(const Geometry &g, const KvSource &kv, const Batch &batch, const _
   }
   const bool flash_next = g.q_heads == kFlashNextHeads.q_heads;
   const dim3 grid(splits, g.kv_heads, rows);
-  if (flash_next) {
+  if (walk == Walk::Staged) {
+    if (flash_next) {
+      staged_attend_kernel<kFlashNextGroup><<<grid, kThreads, 0, stream>>>(a);
+    } else {
+      staged_attend_kernel<kQwen4Group><<<grid, kThreads, 0, stream>>>(a);
+    }
+  } else if (flash_next) {
     attend_kernel<kFlashNextGroup><<<grid, kThreads, 0, stream>>>(a);
   } else {
     attend_kernel<kQwen4Group><<<grid, kThreads, 0, stream>>>(a);

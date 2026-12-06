@@ -13,6 +13,11 @@
 //   rows     GitHub #831: every row of a call of 1 to 8 rows over 1 to 4 lanes against its own
 //            one-row call, from the pages and by index: bit for bit on Qwen4-35B-A3B, while
 //            Flash-Next's split still follows the call's rows (until #826);
+//   staged   GitHub #837: a prefill call's Staged walk (each tile's K/V copied while the tile
+//            before it computes) against the PerTile walk on the same call, bit for bit, from the
+//            pages, by position and by index, one split a row and several with the gate in the
+//            combine, lists of 0, 1, 31, 32, 33 and 100 tokens beside full ones; which walk a
+//            prefill, a decode and a verify call take;
 //   coded    position-coded pages (flash_next_sparse_test_common.h): with every weight exactly 1
 //            the output is exactly the listed positions' code histogram, so one wrong, missing or
 //            repeated row of 2051 shows as ~16 BF16 ulps -- prefill and decode, and a MUTATION arm
@@ -206,6 +211,118 @@ int main() {
       }
       check(sp::splits_for(g, 128) == 1 && sp::splits_for(g, 127) == 3, "Flash-Next's prefill split moved");
     }
+  }
+
+  // GitHub #837: a prefill call's rows walk their lists Staged and give the PerTile walk's bits: every source
+  // a prefill reads (the pages on BF16 KV, by position on hq-e8-2b) and by list index, a call of one split a
+  // row (300 rows) and one of several with the output gate in the combine (50 rows), some rows' lists cut to
+  // 0, 1, 31, 32, 33 and 100 tokens so that empty, single, exact and partial tiles run beside full lists.
+  {
+    fn::Batch prefill, decode, verify;
+    prefill.lanes = 1;
+    prefill.tokens = kMaxRows;
+    decode.lanes = 3;
+    decode.tokens = 1;
+    const fn::VerifyRecords records{};
+    verify.lanes = 1;
+    verify.tokens = 9;
+    verify.verify = &records;
+    check(sp::walk_for(prefill) == sp::Walk::Staged, "a prefill call does not walk Staged");
+    check(sp::walk_for(decode) == sp::Walk::PerTile, "a decode call does not walk PerTile");
+    check(sp::walk_for(verify) == sp::Walk::PerTile, "a verify call does not walk PerTile");
+    fn::Batch narrow = prefill;
+    narrow.tokens = sp::kOneRowSplitRows;
+    check(sp::walk_for(narrow) == sp::Walk::PerTile, "a prefill call of kOneRowSplitRows rows does not walk PerTile");
+
+    const int first = 5000;
+    // Slot 0's K/V by position, [kSeqTokens][kv_heads][256]: the hq route's prefill source.
+    const size_t pos_elems = static_cast<size_t>(kSeqTokens) * kKvHeads * kHd;
+    std::vector<uint16_t> bk(pos_elems), bv(pos_elems);
+    for (int p = 0; p < kSeqTokens; ++p) {
+      for (int h = 0; h < kKvHeads; ++h) {
+        const size_t src = pg.row_at(0, p, h), dst = (static_cast<size_t>(p) * kKvHeads + h) * kHd;
+        std::copy(&pg.k[src], &pg.k[src] + kHd, &bk[dst]);
+        std::copy(&pg.v[src], &pg.v[src] + kHd, &bv[dst]);
+      }
+    }
+    DeviceBytes pos_k(pos_elems * 2), pos_v(pos_elems * 2);
+    upload(pos_k, bk);
+    upload(pos_v, bv);
+    sp::KvSource by_position;
+    by_position.k = pos_k.as<__nv_bfloat16>();
+    by_position.v = pos_v.as<__nv_bfloat16>();
+    by_position.kv_heads = kKvHeads;
+    by_position.mode = sp::KvSource::Mode::ByPosition;
+    const size_t cut[6] = {0, 1, 31, 32, 33, 100};
+    auto call_of = [&](int rows) {
+      Call c;
+      c.slots = {0};
+      c.positions = {first};
+      c.tokens = rows;
+      for (int r = 0; r < rows; ++r) {
+        std::vector<int32_t> list = make_list(first + r, 3);
+        if (r % 8 < 6) list.resize(std::min(list.size(), cut[r % 8]));
+        c.lists.push_back(list);
+      }
+      return c;
+    };
+    // A call's listed K/V by list index, [rows][width][kv_heads][256].
+    auto by_index_of = [&](const Call &c, DeviceBytes &k, DeviceBytes &v) {
+      const size_t row_elems = static_cast<size_t>(kWidth) * kKvHeads * kHd;
+      std::vector<uint16_t> sk(c.lists.size() * row_elems, 0), sv(sk.size(), 0);
+      for (size_t r = 0; r < c.lists.size(); ++r) {
+        for (size_t i = 0; i < c.lists[r].size(); ++i) {
+          for (int h = 0; h < kKvHeads; ++h) {
+            const size_t src = pg.row_at(0, c.lists[r][i], h);
+            const size_t dst = r * row_elems + (i * kKvHeads + h) * kHd;
+            std::copy(&pg.k[src], &pg.k[src] + kHd, &sk[dst]);
+            std::copy(&pg.v[src], &pg.v[src] + kHd, &sv[dst]);
+          }
+        }
+      }
+      k = DeviceBytes(sk.size() * 2);
+      v = DeviceBytes(sv.size() * 2);
+      upload(k, sk);
+      upload(v, sv);
+      sp::KvSource kv;
+      kv.k = k.as<__nv_bfloat16>();
+      kv.v = v.as<__nv_bfloat16>();
+      kv.kv_heads = kKvHeads;
+      kv.mode = sp::KvSource::Mode::ByIndex;
+      return kv;
+    };
+    std::vector<uint16_t> gate(static_cast<size_t>(kMaxRows) * kQHeads * 2 * kHd);
+    for (size_t i = 0; i < gate.size(); ++i) gate[i] = f32_to_bf16(hash_uniform(kQ + 7, i, 4.0F));
+    DeviceBytes d_gate(gate.size() * 2), walk_partials(sp::partial_bytes(g, 50));
+    upload(d_gate, gate);
+    auto walk_on = [&](sp::Walk walk, const sp::KvSource &kv, bool gated) -> Enqueue {
+      return [&, walk, kv, gated](const fn::Batch &b, const fn::Selection &sel, cudaStream_t s) {
+        SP_OK(sp::attend_walk(walk, g, kv, b, d.q.as<__nv_bfloat16>(), sel, d.out.as<__nv_bfloat16>(),
+                              walk_partials.p, s, gated ? d_gate.as<__nv_bfloat16>() : nullptr));
+      };
+    };
+    int calls = 0;
+    for (int rows : {kMaxRows, 50}) {
+      const Call c = call_of(rows);
+      const bool split = sp::splits_for(g, rows) > 1;
+      check(split == (rows == 50), "the staged arm's 50-row call does not split, or its 300-row call does");
+      DeviceBytes ik, iv;
+      const sp::KvSource index = rows == 50 ? by_index_of(c, ik, iv) : sp::KvSource{};
+      for (int source = 0; source < (rows == 50 ? 3 : 2); ++source) {
+        const sp::KvSource &kv = source == 0 ? paged : source == 1 ? by_position : index;
+        const char *name = source == 0 ? "pages" : source == 1 ? "by position" : "by index";
+        for (bool gated : {false, true}) {
+          if (gated && !split) continue;
+          const auto per_tile = run(d, c, walk_on(sp::Walk::PerTile, kv, gated), stream);
+          const auto staged = run(d, c, walk_on(sp::Walk::Staged, kv, gated), stream);
+          check(staged == per_tile, std::string("staged walk, ") + name + ", " + std::to_string(rows) + " rows" +
+                                        (gated ? " gated" : "") + ": not the PerTile walk's bits");
+          ++calls;
+        }
+      }
+    }
+    // (The prefill arm above holds the walk attend() picks for a prefill call, Staged, to fp64 attention.)
+    std::printf("  staged walk: %d calls bit for bit the PerTile walk's\n", calls);
   }
 
   // Coded pages: every weight exactly 1 (q = 1, K = 0), or a needle.
