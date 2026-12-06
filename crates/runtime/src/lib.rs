@@ -304,7 +304,9 @@ pub fn qwen27b_state_after(load: Qwen27bLoad) -> Qwen27bState {
     });
     let lanes_state = match load.speculation.map(|s| s.backend()) {
         Some(ignis_core::SpeculativeBackend::Mtp) => QWEN27B_MTP_PROCESS_STATE_BYTES,
-        _ => QWEN27B_PROCESS_STATE_BYTES_BY_LANES[lanes as usize - 1],
+        Some(ignis_core::SpeculativeBackend::Dflash2 | ignis_core::SpeculativeBackend::VerifyOnly) | None => {
+            QWEN27B_PROCESS_STATE_BYTES_BY_LANES[lanes as usize - 1]
+        }
     };
     let charged_bytes = QWEN27B_PROCESS_STATE_BYTES + extended_bytes + load.mixed_graphs;
     Qwen27bState { held_bytes: (lanes_state + extended_bytes + load.mixed_graphs).min(charged_bytes), charged_bytes }

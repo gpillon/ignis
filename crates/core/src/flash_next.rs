@@ -674,7 +674,7 @@ impl FlashNextEngine {
         // is read.
         let mtp = match options.pool_backend() {
             Some(SpeculativeBackend::Mtp) => Some(crate::flash_next_mtp::MtpHead::load(path, &reader, &geometry)?),
-            _ => None,
+            Some(SpeculativeBackend::Dflash2 | SpeculativeBackend::VerifyOnly) | None => None,
         };
         // GitHub #814: a DFlash2 load's drafter, the model's own, held to this container before any
         // byte of it is read: a model with none (Flash-Next) is refused by name.
@@ -682,7 +682,7 @@ impl FlashNextEngine {
             Some(SpeculativeBackend::Dflash2) => {
                 Some(crate::flash_next_dflash2::Dflash2Drafter::load(path, &reader, &geometry)?)
             }
-            _ => None,
+            Some(SpeculativeBackend::Mtp | SpeculativeBackend::VerifyOnly) | None => None,
         };
         // GitHub #557: a vision load's tower, from the companion held to this
         // container before any byte of it is read.

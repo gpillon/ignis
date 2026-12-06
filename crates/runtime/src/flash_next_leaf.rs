@@ -239,7 +239,7 @@ impl FlashNextLeaf {
         let start = Instant::now();
         let mtp = match options.pool_backend() {
             Some(SpeculativeBackend::Mtp) => Some(ignis_core::flash_next_mtp::MtpHead::load(path, &reader, &geometry)?),
-            _ => None,
+            Some(SpeculativeBackend::Dflash2 | SpeculativeBackend::VerifyOnly) | None => None,
         };
         log_load_phase("mtp", start.elapsed());
 
@@ -251,7 +251,7 @@ impl FlashNextLeaf {
             Some(SpeculativeBackend::Dflash2) => {
                 Some(ignis_core::flash_next_dflash2::Dflash2Drafter::load(path, &reader, &geometry)?)
             }
-            _ => None,
+            Some(SpeculativeBackend::Mtp | SpeculativeBackend::VerifyOnly) | None => None,
         };
         log_load_phase("dflash2", start.elapsed());
 
