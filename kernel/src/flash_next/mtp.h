@@ -80,6 +80,13 @@ int32_t layer(const Context &ctx, int32_t attention_ordinal, const MtpWeights &w
               const Batch &batch, const Buffers &b, ninfer::DeviceArena &scratch, cudaStream_t stream,
               const int32_t *last = nullptr);
 
+// GitHub #837: the part of `layer` that writes the head's section, for entries whose S' nothing
+// reads (a prompt's): the attention mix, then the indexer's and the attention's state updates
+// (fn_indexer_keys, fn_qsa_keys), the section left as `layer` leaves it. No selection, attention,
+// inject or MoE sublayer; `b.residual` keeps X.
+int32_t keys(const Context &ctx, int32_t attention_ordinal, const MtpWeights &w, const Batch &batch, const Buffers &b,
+             ninfer::DeviceArena &scratch, cudaStream_t stream);
+
 // The argmax of each of `rows` BF16 logits rows into `out` DEVICE [rows] (the lowest id among
 // equal maxima: the draft a greedy proposal names).
 int32_t argmax(const Geometry &g, const void *logits, int32_t rows, int32_t *out, cudaStream_t stream);

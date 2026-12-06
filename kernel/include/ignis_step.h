@@ -1113,6 +1113,22 @@ int32_t ignis_program_decode_deferred(struct ignis_model *model, struct ignis_se
                                       const struct ignis_decode_options *options,
                                       const struct ignis_ngram_rows_source *rows);
 
+/* GitHub #837: `ignis_program_prefill` on a Flash-Next load, the span's n-gram
+ * rows given by `rows` in place of `options->ngram_rows`, which must be NULL:
+ * `fill` writes every row of the span (`[num_tokens][ngram_heads]
+ * [ngram_row_bytes]`, as `ngram_rows` holds them) once, when the first
+ * chunk's forward reaches the n-gram layer, so the host gathers them while
+ * the card runs the embedding and the layers before it. A fill that fails fails that chunk after those
+ * layers ran: the sequence is not usable past it, as after any failed chunk.
+ * The 27B, which has no n-gram rows, is refused. */
+int32_t ignis_program_prefill_deferred(struct ignis_model *model, struct ignis_seq_pool *pool,
+                                       struct ignis_seq *seq, const int32_t *token_ids,
+                                       uint64_t num_tokens, uint64_t start_position,
+                                       const struct ignis_sampling_params *sampling,
+                                       const struct ignis_prefill_options *options,
+                                       float *out_logits,
+                                       const struct ignis_ngram_rows_source *rows);
+
 /* GitHub #820: whether every n-gram row a Flash-Next load's rounds read comes
  * from RAM -- the host's table holds the whole of it -- which the next
  * `ignis_decode_graph_capture` reads: such a load captures its round graphs

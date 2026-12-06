@@ -23,6 +23,10 @@
 //               a YaRN table (ADR 0059) reaching qsa::run with its attention factor.
 //   fused       (GitHub #306) the grouped q/k/v projection and the gate in the split combine
 //               against the unfused launches, bit for bit: output and store, both formats.
+//   keys        (GitHub #837) qsa::run_keys leaves every plane of the store as qsa::run does, bit
+//               for bit, in fewer kernels: decode rows of one lane and three, a ragged prefill
+//               chunk, one wider than the ring and a sparse one past dense_threshold(), both
+//               formats, fused and not.
 //   one-row     (GitHub #838) a verify call's rows against the one-row calls at their positions,
 //               on two hq-e8-2b stores filled by the same calls: the listed rows each row decodes
 //               and the layer's output, within 8 rows and past them. Qwen4-35B-A3B: bit for bit;
@@ -907,6 +911,94 @@ int main() {
                                                 " and " + std::to_string(kernels[1]) + ")");
       }
     }
+
+    // GitHub #837: the K/V alone. Each case from the same store, run's planes against run_keys',
+    // the store put back after; the frontiers do not move.
+    const auto keys_case = [&](const std::string &what, const std::vector<int> &lanes, int tokens, bool listed) {
+      const int rows = static_cast<int>(lanes.size()) * tokens;
+      std::vector<uint16_t> x;
+      // The selection's buffers hold kSparseRows rows: a listed case has at most that many.
+      std::vector<int32_t> slots, firsts, tok(listed ? static_cast<std::size_t>(rows) * kWidth : 0, -1),
+          counts(listed ? rows : 0);
+      if (listed && rows > kSparseRows) {
+        check(false, what + ": a listed case of at most " + std::to_string(kSparseRows) + " rows");
+        return;
+      }
+      int32_t max_visible = 0;
+      for (std::size_t l = 0; l < lanes.size(); ++l) {
+        const int lane = lanes[l];
+        for (int t = 0; t < tokens; ++t) {
+          const std::vector<uint16_t> xt = token_input(lane, frontier[lane] + t);
+          x.insert(x.end(), xt.begin(), xt.end());
+          if (listed) {
+            const int r = static_cast<int>(l) * tokens + t;
+            const std::vector<int32_t> list = selection_at(frontier[lane] + t);
+            std::copy(list.begin(), list.end(), tok.begin() + static_cast<std::size_t>(r) * kWidth);
+            counts[r] = static_cast<int32_t>(list.size());
+          }
+        }
+        slots.push_back(slot_of[lane]);
+        firsts.push_back(frontier[lane]);
+        max_visible = std::max(max_visible, frontier[lane] + tokens);
+      }
+      upload(d_x, x);
+      upload(d_slots, slots);
+      upload(d_positions, firsts);
+      if (listed) {
+        upload(d_sel_tokens, tok);
+        upload(d_sel_counts, counts);
+      }
+      MOE_CUDA(cudaDeviceSynchronize());
+      fn::Batch batch;
+      batch.lanes = static_cast<int32_t>(lanes.size());
+      batch.tokens = tokens;
+      batch.slots = d_slots.as<int32_t>();
+      batch.positions = d_positions.as<int32_t>();
+      batch.max_visible = tokens == 1 ? 4096 : max_visible;
+      fn::Selection selection;
+      selection.dense = !listed;
+      if (listed) {
+        selection.tokens = d_sel_tokens.as<int32_t>();
+        selection.counts = d_sel_counts.as<int32_t>();
+      }
+      for (int f = 0; f < 2; ++f) {
+        const Store &store = f == 0 ? bf16_store : hq_store;
+        const qsa::Kv &kv = f == 0 ? kv_bf16 : kv_hq;
+        const auto before = planes_of(store);
+        for (int fused = 0; fused < 2; ++fused) {
+          const std::string name = "keys (" + std::string(f == 0 ? "bf16" : "hq-e8-2b") + (fused ? ", fused" : "") +
+                                   "), " + what;
+          fn::set_fused(fn::Fusion::Qsa, fused == 1);
+          std::vector<std::vector<uint8_t>> after[2];
+          int kernels[2] = {};
+          for (int only_keys = 0; only_keys < 2; ++only_keys) {
+            const auto launch = [&] {
+              return only_keys ? qsa::run_keys(g, kv, ix_rope, wv, batch, d_x.p, arena, stream)
+                               : qsa::run(g, kv, ix_rope, wv, batch, d_x.p, selection, d_y_bf16.p, arena, stream);
+            };
+            put_back(store, before);
+            MOE_CUDA(cudaMemset(arena.base(), 0xFF, arena.capacity()));
+            MOE_CUDA(cudaDeviceSynchronize());
+            FN_RC(launch());
+            MOE_CUDA(cudaStreamSynchronize(stream));
+            after[only_keys] = planes_of(store);
+            put_back(store, before);
+            kernels[only_keys] = kernels_of(launch);
+          }
+          check(after[0] != before, name + ": the call writes the store (the comparison has power)");
+          check(after[1] == after[0], name + ": the store is run's, bit for bit");
+          check(kernels[1] > 0 && kernels[1] < kernels[0], name + ": fewer kernels (got " + std::to_string(kernels[1]) +
+                                                               " of run's " + std::to_string(kernels[0]) + ")");
+        }
+        fn::set_fused(fn::Fusion::Qsa, true);
+        put_back(store, before);
+      }
+    };
+    keys_case("decode, 1 lane", {1}, 1, true);
+    keys_case("decode, 3 lanes", {2, 0, 1}, 1, true);
+    keys_case("lane C, a ragged prefill chunk of 5", {2}, 5, false);
+    keys_case("lane B, a prefill chunk of 600 (wider than the ring)", {1}, 600, false);
+    keys_case("lane A, a sparse prefill chunk of 40 past dense_threshold", {0}, kSparseRows, true);
   }
 
   // A prefill chunk past dense_threshold: every row its own selection, on S3's sparse route.

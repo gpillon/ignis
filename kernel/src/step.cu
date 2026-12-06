@@ -3934,6 +3934,25 @@ extern "C" int32_t ignis_program_decode_deferred(struct ignis_model *model, stru
                                            rows);
 }
 
+// GitHub #837: a Flash-Next span whose n-gram rows the host gives when its first chunk asks for them.
+extern "C" int32_t ignis_program_prefill_deferred(struct ignis_model *model, struct ignis_seq_pool *pool,
+                                                  struct ignis_seq *seq, const int32_t *token_ids,
+                                                  uint64_t num_tokens, uint64_t start_position,
+                                                  const struct ignis_sampling_params *sampling,
+                                                  const struct ignis_prefill_options *options, float *out_logits,
+                                                  const struct ignis_ngram_rows_source *rows) {
+  const auto refuse = [](const std::string &why) {
+    set_error("ignis_program_prefill_deferred: " + why);
+    return -1;
+  };
+  if (model == nullptr || !model->flash_next) return refuse("the 27B has no n-gram rows to defer");
+  if (rows == nullptr || rows->size != sizeof(struct ignis_ngram_rows_source) || rows->fill == nullptr) {
+    return refuse("the n-gram rows' source needs its size and a fill");
+  }
+  return ignis::flash_next::program_prefill(model, pool, seq, token_ids, num_tokens, start_position, sampling, options,
+                                            out_logits, rows);
+}
+
 // GitHub #820: where a Flash-Next load's n-gram rows come from, which its next capture reads.
 extern "C" int32_t ignis_flash_next_ngram_rows_in_ram(struct ignis_model *model, int32_t in_ram) {
   if (model == nullptr || !model->flash_next) {

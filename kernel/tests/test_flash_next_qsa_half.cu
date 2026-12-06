@@ -25,6 +25,10 @@
 //            and 7 drafts on one lane, 1 and 3 on two, 1 on three (8 rows at most), and 2 on two
 //            lanes with rope deltas; admits takes them and refuses a verify call's other shapes.
 //   power    the same comparison sees a round from another input in all three parts.
+//   keys     (GitHub #837) indexer::run_keys leaves the store (block and tail keys of both
+//            layers, with and without axis records) as indexer::run does, word for word: prefill
+//            chunks on either side of the dense threshold and at every block phase, and a decode
+//            call of three lanes.
 //
 // ADR 0006 / docs/agents/testing.md: no SKIP_RETURN_CODE; a missing GPU fails.
 
@@ -704,6 +708,67 @@ int main() {
     CUDA_OK(cudaFree(xs));
     CUDA_OK(cudaFree(xs_other));
     std::printf("test_flash_next_qsa_half (%s): %s compared\n", test_geometry::kModel, label.c_str());
+  }
+
+  // ---- keys -----------------------------------------------------------------------------------
+  // GitHub #837: the indexer's state writes alone. {first lane, lanes, tokens a lane, layer, axis
+  // records}; each case from the saved store, run's store against run_keys'. Every copy and fill on
+  // g_stream, which does not wait for the legacy stream's work, as the calls run there.
+  {
+    struct KeysCase {
+      int lane, lanes, tokens, layer;
+      bool axis_records;
+    };
+    const KeysCase cases[] = {{2, 1, 300, 0, false}, {1, 1, 37, 1, false}, {5, 1, 10, 0, true},
+                              {3, 1, 6, 1, true},    {0, 3, 1, 0, false}};
+    std::vector<uint8_t> before(store.bytes);
+    CUDA_OK(cudaStreamSynchronize(g_stream));
+    CUDA_OK(cudaMemcpy(before.data(), store.saved, store.bytes, cudaMemcpyDeviceToHost));
+    for (const KeysCase &c : cases) {
+      const int rows = c.lanes * c.tokens;
+      std::vector<int32_t> positions(kMaxLanes);
+      int32_t max_visible = 0;
+      for (int i = 0; i < kMaxLanes; ++i) positions[static_cast<std::size_t>(i)] = kFirst[i];
+      for (int i = c.lane; i < c.lane + c.lanes; ++i) max_visible = std::max(max_visible, kFirst[i] + c.tokens);
+      CUDA_OK(cudaMemcpyAsync(d_positions, positions.data(), kMaxLanes * 4, cudaMemcpyHostToDevice, g_stream));
+      fn::Batch batch;
+      batch.lanes = c.lanes;
+      batch.tokens = c.tokens;
+      batch.slots = d_slots + c.lane;
+      batch.positions = d_positions + c.lane;
+      batch.max_visible = c.tokens == 1 ? kBound : max_visible;
+      auto *x = static_cast<__nv_bfloat16 *>(device_alloc(static_cast<std::size_t>(rows) * kHidden * 2));
+      bf16_fill(x, static_cast<std::size_t>(rows) * kHidden, 0x3C + rows, -1.0F, 1.0F);
+      auto *tokens = static_cast<int32_t *>(device_alloc(static_cast<std::size_t>(rows) * (kSelWidth + 1) * 4));
+      fn::Selection selection;
+      selection.tokens = tokens;
+      selection.counts = tokens + static_cast<std::size_t>(rows) * kSelWidth;
+      ninfer::DeviceArena scratch(fn::fn_indexer_select_scratch_bytes(g, rows, batch.max_visible) + (1u << 20));
+      ix::Paged paged = store.paged(c.layer);
+      paged.axis_records = c.axis_records;
+      const std::string label = "keys: layer " + std::to_string(c.layer) + ", " + std::to_string(c.lanes) +
+                                " lane(s) of " + std::to_string(c.tokens) + " token(s) from " +
+                                std::to_string(kFirst[c.lane]) + (c.axis_records ? ", axis records" : "");
+      std::vector<uint8_t> after[2];
+      for (int only_keys = 0; only_keys < 2; ++only_keys) {
+        CUDA_OK(cudaMemcpyAsync(store.base, store.saved, store.bytes, cudaMemcpyDeviceToDevice, g_stream));
+        CUDA_OK(cudaMemsetAsync(scratch.base(), 0xFF, scratch.capacity(), g_stream));
+        const fn::IndexerWeights &iw = w[static_cast<std::size_t>(c.layer)].indexer;
+        const int32_t rc = only_keys ? ix::run_keys(g, paged, rope, c.layer, iw, batch, x, scratch, g_stream)
+                                     : ix::run(g, paged, rope, c.layer, iw, batch, x, selection, scratch, g_stream);
+        check(rc == 0, label + (only_keys ? ", run_keys: " : ", run: ") + (rc == 0 ? "" : fn::fn_last_error()));
+        CUDA_OK(cudaStreamSynchronize(g_stream));
+        after[only_keys].resize(store.bytes);
+        CUDA_OK(cudaMemcpy(after[only_keys].data(), store.base, store.bytes, cudaMemcpyDeviceToHost));
+      }
+      check(after[0] != before, label + ": the call writes the store (the comparison has power)");
+      check(after[1] == after[0], label + ": the store is run's, word for word");
+      CUDA_OK(cudaFree(x));
+      CUDA_OK(cudaFree(tokens));
+    }
+    CUDA_OK(cudaMemcpyAsync(store.base, store.saved, store.bytes, cudaMemcpyDeviceToDevice, g_stream));
+    CUDA_OK(cudaStreamSynchronize(g_stream));
+    std::printf("test_flash_next_qsa_half (%s): keys compared\n", test_geometry::kModel);
   }
 
   side.destroy();

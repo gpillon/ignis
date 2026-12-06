@@ -398,6 +398,23 @@ bool copy_feature_tap(const FeatureTaps &taps, int32_t layer, const void *x, int
 
 }  // namespace
 
+namespace {
+
+// GitHub #837: the deferred prefill's rows: its source's fill writes the span's into the host block,
+// then the chunk's go to the card through the page-locked block, queued after the launches before
+// the n-gram layer. An empty string, or what failed.
+std::string take_late_rows(FlashNextModel &fn, cudaStream_t stream) {
+  const FlashNextModel::LateRows late = fn.late_rows;
+  fn.late_rows = FlashNextModel::LateRows{};
+  if (late.source->fill(late.source->context, late.host, late.span_bytes) != 0) return "the source's fill failed";
+  std::memcpy(fn.late_rows_pinned->data(), late.host, late.chunk_bytes);
+  const cudaError_t err =
+      cudaMemcpyAsync(fn.ngram_rows->p, fn.late_rows_pinned->data(), late.chunk_bytes, cudaMemcpyHostToDevice, stream);
+  return err == cudaSuccess ? std::string{} : std::string("staging them: ") + cudaGetErrorString(err);
+}
+
+}  // namespace
+
 // The call's whole forward to the final residual: embed (and the media runs over their rows),
 // every layer. `phase` is residency's.
 int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint32_t phase,
@@ -458,6 +475,11 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
         return fail_pending(where + " pending inject", fn_last_error());
       }
       pending = PendingInject{};
+      // GitHub #837: a deferred prefill's first chunk takes its rows here, the host gathering them
+      // while the card runs the launches before this layer.
+      if (fn.late_rows.source != nullptr) {
+        if (const std::string why = take_late_rows(fn, stream); !why.empty()) return fail(where + " n-gram rows", why.c_str());
+      }
       // GitHub #820: a round's graph captured with the n-gram gate takes its rows here, after its
       // launch (ngram_gate.h).
       if (fn.ngram_gate.wait(fn.ngram_rows->p, rows, stream) != 0) return fail(where + " n-gram gate", ngram_gate_error());
@@ -657,9 +679,9 @@ int32_t fn_moe_experts_decode(const void *x, uint32_t rows, const int32_t *ids, 
   return 0;
 }
 
-int32_t mtp_entries(FlashNextModel &fn, const Context &ctx, const Batch &batch, const int32_t *tokens,
-                    ninfer::DeviceArena &scratch, cudaStream_t stream, std::string *error,
-                    const std::vector<MediaRun> *media, const int32_t *last) {
+namespace {
+
+mtp::Buffers mtp_buffers(FlashNextModel &fn) {
   mtp::Buffers b;
   b.residual = fn.residual->p;
   b.x = fn.x->p;
@@ -673,9 +695,30 @@ int32_t mtp_entries(FlashNextModel &fn, const Context &ctx, const Batch &batch, 
   b.router_logits = static_cast<float *>(fn.router_logits->p);
   b.shared_h = fn.shared_h->p;
   b.shared_out = static_cast<float *>(fn.shared_out->p);
+  return b;
+}
+
+}  // namespace
+
+int32_t mtp_entries(FlashNextModel &fn, const Context &ctx, const Batch &batch, const int32_t *tokens,
+                    ninfer::DeviceArena &scratch, cudaStream_t stream, std::string *error,
+                    const std::vector<MediaRun> *media, const int32_t *last) {
+  const mtp::Buffers b = mtp_buffers(fn);
   if (mtp::combine(fn.g, *fn.mtp, fn.weights->embed, tokens, batch, b, scratch, stream, media) != 0 ||
       mtp::layer(ctx, attention_layers(fn), *fn.mtp, static_cast<const ignis_moe_slot *>(fn.mtp_slots->p), batch, b,
                  scratch, stream, last) != 0) {
+    *error = std::string("the MTP head: ") + fn_last_error();
+    return -1;
+  }
+  return 0;
+}
+
+int32_t mtp_prompt_entries(FlashNextModel &fn, const Context &ctx, const Batch &batch, const int32_t *tokens,
+                           ninfer::DeviceArena &scratch, cudaStream_t stream, std::string *error,
+                           const std::vector<MediaRun> *media) {
+  const mtp::Buffers b = mtp_buffers(fn);
+  if (mtp::combine(fn.g, *fn.mtp, fn.weights->embed, tokens, batch, b, scratch, stream, media) != 0 ||
+      mtp::keys(ctx, attention_layers(fn), *fn.mtp, batch, b, scratch, stream) != 0) {
     *error = std::string("the MTP head: ") + fn_last_error();
     return -1;
   }
@@ -726,9 +769,10 @@ std::string multimodal_refusal(const ignis_model &model, const ignis_prefill_opt
 }
 
 // What a Flash-Next prefill's options may ask for: the chunked route at the engine's policy, the
-// span's n-gram rows, its permitted draw's probability and the span-logits readout, and (GitHub
-// #557, multimodal_refusal's to admit) a multimodal span's inputs -- no attention readout.
-std::string prefill_options_refusal(const ignis_prefill_options *options, bool &span_logits_ok) {
+// span's n-gram rows (or, `deferred`, none: GitHub #837), its permitted draw's probability and the
+// span-logits readout, and (GitHub #557, multimodal_refusal's to admit) a multimodal span's inputs --
+// no attention readout.
+std::string prefill_options_refusal(const ignis_prefill_options *options, bool &span_logits_ok, bool deferred) {
   if (options == nullptr) return "a Flash-Next prefill needs its options: the span's n-gram rows";
   if (options->size != sizeof(ignis_prefill_options)) {
     return "unrecognized ignis_prefill_options size " + std::to_string(options->size);
@@ -743,7 +787,9 @@ std::string prefill_options_refusal(const ignis_prefill_options *options, bool &
   }
   // GitHub #620: the readout of the hiddens the 27B's MTP head reads.
   if (options->out_span_hidden != nullptr) return "out_span_hidden is the 27B's MTP head's readout";
-  if (options->ngram_rows == nullptr) return "a Flash-Next prefill needs the span's n-gram rows";
+  // GitHub #837: a deferred span's rows come from its source alone.
+  if (deferred && options->ngram_rows != nullptr) return "the rows come from their source, not ngram_rows";
+  if (!deferred && options->ngram_rows == nullptr) return "a Flash-Next prefill needs the span's n-gram rows";
   span_logits_ok = true;
   return {};
 }
@@ -1157,7 +1203,8 @@ int32_t finish_load(ignis_model &model, std::string *error) {
 
 int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, const int32_t *token_ids,
                         uint64_t num_tokens, uint64_t start_position, const ignis_sampling_params *sampling,
-                        const ignis_prefill_options *options, float *out_logits) {
+                        const ignis_prefill_options *options, float *out_logits,
+                        const ignis_ngram_rows_source *source) {
   const auto refuse = [](const std::string &why) {
     step::set_error("ignis_program_prefill: " + why);
     return -1;
@@ -1170,7 +1217,9 @@ int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq
   FlashNextModel &fn = *model->flash_next;
   const Geometry &g = fn.g;
   bool span_ok = false;
-  if (const std::string why = prefill_options_refusal(options, span_ok); !why.empty()) return refuse(why);
+  if (const std::string why = prefill_options_refusal(options, span_ok, source != nullptr); !why.empty()) {
+    return refuse(why);
+  }
   if (const std::string why = step::next_prompt_token_refusal(g.vocab, *sampling, options, out_logits); !why.empty()) {
     return refuse(why);
   }
@@ -1207,6 +1256,22 @@ int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq
   cudaStream_t stream = model->stream;
   Views views = views_of(fn, pool);
   const std::size_t row_bytes = static_cast<std::size_t>(g.ngram_heads) * g.ngram_row_bytes();
+  // GitHub #837: a deferred span's rows, which its first chunk asks its source for; the later
+  // chunks stage theirs from here as a staged span's do.
+  std::vector<uint8_t> late_host;
+  const uint8_t *span_rows = options->ngram_rows;
+  if (source != nullptr) {
+    try {
+      late_host.resize(num_tokens * row_bytes);
+      if (fn.late_rows_pinned == nullptr) {
+        fn.late_rows_pinned =
+            std::make_unique<ninfer::PinnedHostBuffer>(static_cast<std::size_t>(fn.prefill_chunk_tokens) * row_bytes);
+      }
+    } catch (const std::exception &e) {
+      return refuse(std::string("the deferred rows' blocks: ") + e.what());
+    }
+    span_rows = late_host.data();
+  }
   std::uint16_t *span_logits = options->out_span_logits;
   const auto vocab = static_cast<std::size_t>(g.vocab);
   // GitHub #829: the span's latest tokens outside the draft vocabulary become context rows, ahead of
@@ -1226,12 +1291,14 @@ int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq
     const bool ok = [&] {
       auto scope = model->scratch->scope();
       fn.gpu_clock.begin(stream);
+      // GitHub #837: a deferred span's first chunk takes its rows in its forward (late_rows).
+      const bool late = source != nullptr && offset == 0;
       if (!check_cuda(cudaMemcpyAsync(fn.token_ids->p, token_ids + offset, chunk * sizeof(int32_t),
                                       cudaMemcpyHostToDevice, stream),
                       "staging the chunk's ids", &error) ||
-          !check_cuda(cudaMemcpyAsync(fn.ngram_rows->p, options->ngram_rows + offset * row_bytes, chunk * row_bytes,
-                                      cudaMemcpyHostToDevice, stream),
-                      "staging the chunk's n-gram rows", &error) ||
+          (!late && !check_cuda(cudaMemcpyAsync(fn.ngram_rows->p, span_rows + offset * row_bytes, chunk * row_bytes,
+                                                cudaMemcpyHostToDevice, stream),
+                                "staging the chunk's n-gram rows", &error)) ||
           !check_cuda(cudaMemcpyAsync(fn.slots->p, &seq->slot, sizeof(int32_t), cudaMemcpyHostToDevice, stream),
                       "staging the slot", &error) ||
           !check_cuda(cudaMemcpyAsync(fn.positions->p, &position, sizeof(int32_t), cudaMemcpyHostToDevice, stream),
@@ -1340,7 +1407,15 @@ int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq
           batch.taps = &taps;
         }
       }
-      if (forward(fn, views.ctx, batch, IGNIS_RESIDENCY_PREFILL, *model->scratch, stream, &error, &media) != 0) {
+      if (late) {
+        fn.late_rows = FlashNextModel::LateRows{source, late_host.data(), num_tokens * row_bytes, chunk * row_bytes};
+      }
+      const int32_t forwarded = forward(fn, views.ctx, batch, IGNIS_RESIDENCY_PREFILL, *model->scratch, stream, &error, &media);
+      const bool asked = fn.late_rows.source == nullptr;
+      fn.late_rows = FlashNextModel::LateRows{};
+      if (forwarded != 0) return false;
+      if (!asked) {
+        error = "the forward never asked for the deferred n-gram rows";
         return false;
       }
       std::vector<int32_t> dflash2_scalars;
@@ -1443,8 +1518,8 @@ int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq
         // an image placeholder embeds the vision row the trunk took for it (ADR 0087).
         batch.rope_positions = trunk.rope_positions;
         batch.rope_deltas = trunk.rope_deltas;
-        if (mtp_entries(fn, views.ctx, batch, next, *model->scratch, stream, &error,
-                        head_media.empty() ? nullptr : &head_media) != 0) {
+        if (mtp_prompt_entries(fn, views.ctx, batch, next, *model->scratch, stream, &error,
+                               head_media.empty() ? nullptr : &head_media) != 0) {
           return false;
         }
       }
