@@ -23,7 +23,7 @@
 //! with q one-hot on them.
 
 /// The selector's candidates per draft column (`kDflash2SelectorTopK`).
-pub const TOP_K: usize = 16;
+pub const TOP_K: usize = crate::dflash2_geometry::SELECTOR_TOP_K;
 
 /// One readout: the drafter's proposals at a sequence's frontier for one
 /// anchor, and the lattice the selector walked to choose them. `k` is the

@@ -56,6 +56,10 @@ pub struct Dflash2Geometry {
 /// The target layers a drafter reads (`IGNIS_DFLASH2_TAPS`).
 pub const TAPS: usize = 5;
 
+/// The selector's candidates per draft column (`kDflash2SelectorTopK`), in
+/// both drafters.
+pub const SELECTOR_TOP_K: usize = 16;
+
 impl Dflash2Geometry {
     /// Qwen3.8-27B's drafter (`IGNIS_DFLASH2_QWEN38_27B`).
     pub const QWEN38_27B: Self = Self {

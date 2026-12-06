@@ -24,6 +24,8 @@
 //! `decode_program_verify_mixed_cut`), and GitHub #713: the decode options'
 //! `forced_lane_shapes`, which only they set. The replays that call the seams
 //! are examples (`crates/runtime/examples/`), outside every directory scanned.
+//! GitHub #814: the Flash-Next engine's DFlash2 readouts
+//! (`flash_next/readout.rs`) define test-only entry points on the seam too.
 
 use std::path::{Path, PathBuf};
 
@@ -71,6 +73,10 @@ const SEAMS: [&str; 15] = [
 /// declares the readouts' modules.
 const DEFINING: [&str; 5] = ["dflash2_readout.rs", "mtp_readout.rs", "step.rs", "step_abi.rs", "lib.rs"];
 
+/// GitHub #814: the module, under the core crate's sources, of the Flash-Next
+/// engine's test-only DFlash2 readouts, kept apart from its serving code.
+const DEFINING_NESTED: [&str; 1] = ["flash_next/readout.rs"];
+
 #[test]
 fn no_serving_path_names_the_forced_round_or_the_readout() {
     let root = repo_root();
@@ -78,9 +84,10 @@ fn no_serving_path_names_the_forced_round_or_the_readout() {
     let mut offenders = Vec::new();
     for dir in ["crates/core/src", "crates/runtime/src", "crates/server/src", "crates/bench/src"] {
         for path in rust_files(&root.join(dir)) {
+            let core = root.join("crates/core/src");
             let defining = dir == "crates/core/src"
-                && path.parent() == Some(&root.join(dir))
-                && DEFINING.iter().any(|name| path.file_name().is_some_and(|f| f == *name));
+                && (path.parent() == Some(&core) && DEFINING.iter().any(|name| path.file_name().is_some_and(|f| f == *name))
+                    || DEFINING_NESTED.iter().any(|nested| path.strip_prefix(&core).is_ok_and(|rel| rel == Path::new(nested))));
             if defining {
                 continue;
             }

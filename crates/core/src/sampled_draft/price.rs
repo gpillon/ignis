@@ -24,7 +24,7 @@
 //! ([`super::drafter_distribution`]).
 
 use super::{drafter_distribution, Distribution};
-use crate::dflash2_readout::TOP_K;
+use crate::dflash2_geometry::SELECTOR_TOP_K as TOP_K;
 
 /// The target's sampling distribution over its top logits in descending
 /// order, as its sampler draws: the logits over `temperature`, the smallest
