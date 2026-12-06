@@ -910,9 +910,10 @@ jobs:
               cards are verified for correctness, and reports are welcome;
             - RTX 50 and RTX PRO 6000 cards (Blackwell).
 
-            The NVFP4 27B, Flash-Next and the image model load on Blackwell
-            alone. The engine needs a `.ninfer` artifact, which is not part of
-            this release. The Linux tarball needs the CUDA 13
+            The NVFP4 27B, Flash-Next, Qwen4-35B-A3B and the image model load
+            on Blackwell alone. The engine needs a model artifact, a `.ninfer`
+            or Qwen4-35B-A3B's `.ignis`, which is not part of this release:
+            the server downloads one from its catalog. The Linux tarball needs the CUDA 13
             runtime on the host; the Windows zip carries `cudart64_*.dll`.
             Both need an NVIDIA driver new enough for CUDA 13.
 
