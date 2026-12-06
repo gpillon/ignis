@@ -494,26 +494,39 @@ template <int kWidth, typename In>
 __device__ __forceinline__ void prepare_row(In in, const __half *suh, __half *dst, float *scale) {
   constexpr int kBlocks = kWidth / 128;
   const int lane = threadIdx.x & 31;
-  float v[kBlocks][4];
   float bound = 0.0f;
-#pragma unroll
   for (int blk = 0; blk < kBlocks; ++blk) {
     float ss = 0.0f;
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
       const int k = blk * 128 + 4 * lane + q;
-      v[blk][q] = in(k) * __half2float(suh[k]);
-      ss = fmaf(v[blk][q], v[blk][q], ss);
+      const float v = in(k) * __half2float(suh[k]);
+      ss = fmaf(v, v, ss);
     }
     bound = fmaxf(bound, warp_sum(ss));
   }
   bound = sqrtf(bound) * 1.0001f;  // margin for the rounding of the norm itself
   const float s = fp16_operand_scale(bound);
-#pragma unroll
   for (int blk = 0; blk < kBlocks; ++blk) {
-    warp_hadamard128(v[blk]);
+    const int k = blk * 128 + 4 * lane;
+    float x[4], u[4];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      x[q] = in(k + q);
+      u[q] = __half2float(suh[k + q]);
+    }
+    // prepare_a's rotation of the products as its code compiles (its SASS): the first stage's sum
+    // and difference of elements 0 and 1, and of 2 and 3, fuse the even element's product into
+    // one rounding, the odd one rounded first. Spelled out, so that this function computes the
+    // same values whatever the compiler would fuse here; test_moe_prefill_route holds the two
+    // routes to the same bits, should a compiler fuse prepare_a otherwise.
+    const float p1 = x[1] * u[1], p3 = x[3] * u[3];
+    const float a = fmaf(x[0], u[0], p1), b = fmaf(x[0], u[0], -p1);
+    const float c = fmaf(x[2], u[2], p3), d = fmaf(x[2], u[2], -p3);
+    float v[4] = {a + c, b + d, a - c, b - d};
+    warp_hadamard128_lanes(v);
     *reinterpret_cast<uint2 *>(dst + blk * 128 + 4 * lane) =
-        make_uint2(pack_half2(v[blk][0] * s, v[blk][1] * s), pack_half2(v[blk][2] * s, v[blk][3] * s));
+        make_uint2(pack_half2(v[0] * s, v[1] * s), pack_half2(v[2] * s, v[3] * s));
   }
   if (lane == 0) *scale = s;
 }
