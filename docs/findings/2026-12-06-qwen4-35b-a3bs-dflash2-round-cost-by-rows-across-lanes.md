@@ -56,7 +56,9 @@ Median ms a round, the none drafter (window in brackets):
   > 8 rows, every row with speculation off's bits. The none drafter's 16-row rounds (MTP load, prompt 42, BF16 and
   > hq-e8-2b alike) at four, five and eight lanes took 15.2 to 16.7 ms against 20.7 to 22.1 before, and 8 rows at four
   > lanes 8.5 ms: about 1.8 times a round of 8, where the build before took 2.4 (3 interleaved passes, each 24 to 28%
-  > faster). Whether a wider window pays at that cost is not measured again here.
+  > faster). Taken under the GPU lock with no compiler at a run's start, not on a declared quiet card: from the
+  > second pass every time of both builds rose about 20%, so each ratio is a pass's own pair. Whether a wider window
+  > pays at that cost is not measured again here.
 
 - **A one-draft round at three and four lanes costs 1.72 times a plain one** (8.57 against 4.99 ms, 9.91 against
   5.74): it commits at most two tokens a lane, so it is faster than no drafting only where a lane's first draft is
