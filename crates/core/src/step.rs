@@ -111,6 +111,7 @@ pub(crate) mod ffi {
 
     // GitHub #711: the program's stats, laid out where the CPU suite pins them.
     pub use crate::step_abi::{IgnisProgramStats, IGNIS_MIXED_FALLBACK_REASONS, IGNIS_ROUND_MIXES, IGNIS_ROUND_SHAPES_MAX};
+    pub use crate::step_abi::IgnisLaunchWait;
 
     unsafe extern "C" {
         pub fn ignis_prefill(
@@ -194,6 +195,8 @@ pub(crate) mod ffi {
         ) -> i32;
 
         pub fn ignis_program_gpu_worked(model: *const IgnisModel) -> u64;
+
+        pub fn ignis_program_launch_wait(model: *const IgnisModel, out: *mut IgnisLaunchWait);
 
         pub fn ignis_decode_graph_capture(
             model: *mut IgnisModel,
@@ -2828,6 +2831,23 @@ fn prefill_program_reading(
 /// capture; zero on any other load and without the switch.
 pub fn gpu_worked(model: &Model) -> std::time::Duration {
     std::time::Duration::from_nanos(unsafe { ffi::ignis_program_gpu_worked(model.handle()) })
+}
+
+/// The rounds' graph launches and the time around them, by kind (GitHub
+/// #836), from the same capture, under the same switch
+/// ([`crate::chain_timing::Launches`]).
+pub fn launch_waited(model: &Model) -> crate::chain_timing::LaunchWait {
+    let mut out = ffi::IgnisLaunchWait::default();
+    unsafe { ffi::ignis_program_launch_wait(model.handle(), &mut out) };
+    let ns = std::time::Duration::from_nanos;
+    std::array::from_fn(|k| crate::chain_timing::Launches {
+        n: out.launches[k],
+        card: ns(out.card_nanos[k]),
+        staged: ns(out.staged_nanos[k]),
+        copies: ns(out.copies_nanos[k]),
+        call: ns(out.call_nanos[k]),
+        flush: ns(out.flush_nanos[k]),
+    })
 }
 
 /// Read full-program telemetry without exposing a device pointer or stream.

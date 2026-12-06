@@ -1689,9 +1689,12 @@ int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
 
   bool ok = true;
   if (use_graph) {
-    // The prefetch copies of eager work before this replay join first (ignis_residency.h).
+    // The GPU clock's stamp of the inputs' end (GitHub #836); the prefetch copies of eager work
+    // before this replay join first (ignis_residency.h).
+    fn.gpu_clock.staged(stream, kRoundLaunch);
     ok = ignis_residency_join(fn.residency, stream) == 0 &&
          check_cuda(cudaGraphLaunch(model->decode_graph_exec[width - 1], stream), "cudaGraphLaunch", &error);
+    fn.gpu_clock.launched();
     if (!ok && error.empty()) error = std::string("ignis_residency_join: ") + ignis_residency_last_error();
   } else {
     Views views = views_of(fn, pool);
@@ -1702,6 +1705,7 @@ int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
   // graph's first layers run, delivered, or the ticket aborted (the gate then zeroes the device's
   // rows, and the round fails below).
   if (ok && (rows_after_launch || published) && cudaStreamQuery(stream) == cudaErrorNotReady) (void)cudaGetLastError();
+  fn.gpu_clock.flushed();
   if (rows_after_launch) {
     if (ok && source->fill(source->context, fn.ngram_gate.rows(), ngram_bytes) == 0) {
       fn.ngram_gate.deliver(ticket);
@@ -1833,6 +1837,12 @@ int32_t capture_decode_graphs(ignis_model *model, ignis_seq_pool *pool, uint32_t
     cudaGraphExec_t exec = nullptr;
     bool ok = check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture",
                          &failure);
+    // GitHub #836: under the switch the graph opens with the GPU clock's head stamp.
+    if (ok && !fn.gpu_clock.head(stream)) {
+      ok = false;
+      failure = "the GPU clock's head stamp";
+      (void)cudaStreamEndCapture(stream, &graph);
+    }
     if (ok) {
       fn.ngram_gate.arm(gate, block);
       ok = run_round(model, fn, views.ctx, width, /*constrained=*/false, &failure) == 0;

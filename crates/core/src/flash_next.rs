@@ -780,6 +780,15 @@ impl FlashNextEngine {
         crate::step::flash_next_round_graphs(&self.model)
     }
 
+    /// GitHub #836 (test-only): the GPU's clock since the load's capture,
+    /// under `IGNIS_ROUND_TIMING=1`: how long the GPU worked and its wait for
+    /// the rounds' launches; nothing without the switch. No serving path
+    /// calls it.
+    #[doc(hidden)]
+    pub fn gpu_clock(&self) -> (std::time::Duration, crate::chain_timing::LaunchWait) {
+        (crate::step::gpu_worked(&self.model), crate::step::launch_waited(&self.model))
+    }
+
     /// GitHub #829 (test-only): this load's DFlash2 rounds choose their draft
     /// length by `draft_length` from now on. The leaf is the same either way
     /// (it captured every window a DFlash2 round may run at), so one load

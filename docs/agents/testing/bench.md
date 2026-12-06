@@ -705,6 +705,11 @@ records a baseline.
   prompt's GPU work is one line, not split. The GPU's clock opens on a round's
   first copy to the card, before its launch, so the host's staging counts as GPU
   work: the line of the GPU standing idle is a floor, not the whole of it. From
+  #836 the time from a round's first copy to its graph's first node (a verify
+  round launches two graphs, its pass and its commit) is a line of its own,
+  taken out of the GPU's work and counted in its idle time: the gap between
+  the clock's opening event and an event the graph's first node records. A
+  build before #836 shows none. From
   #820 a decode round with part of the table in RAM gathers its n-gram rows
   after its graph's launch (with the whole table it gathers them before, as
   before #820): the n-gram lines of writing a token are host time while the GPU runs the round's

@@ -196,7 +196,12 @@ the other. They are no configuration fields: `GET /v1/config` and
   disk, the expert cache changing shape, the call that runs a round or a
   prompt's chunks, the tokens on their way: the parts between the scheduler and
   the call are Flash-Next's and Qwen4-35B-A3B's), and on those two models the
-  GPU's clock counts how long the GPU worked on each chunk and round. There,
+  GPU's clock counts how long the GPU worked on each chunk and round, and of
+  each round's graph launches (GitHub #836: each graph then opens with a node
+  that records an event), by kind, how many there were, the GPU's time from
+  the round's first input copy to the graph's first node and of it from the
+  copies' end, and the host's time in the copies', the launch's and the
+  queue's flush's calls. There,
   with part of the table in RAM, a decode round's n-gram rows are gathered
   inside the call, after its graph's launch (GitHub #820): their parts overlap
   the GPU's first layers, the GPU's wait for them at the n-gram gate counts as
@@ -205,7 +210,10 @@ the other. They are no configuration fields: `GET /v1/config` and
   only while the switch is on. At each
   request's submission, first token and end the server's standard error gets one
   line, `ignis chain timing {"mark":"first_token","unix_us":…,"gpu_us":…,
-  "parts":{…}}`, the totals since the load in microseconds, which
+  "launch":{"round":{"n":…,"card_us":…,"staged_us":…,"copies_us":…,
+  "call_us":…,"flush_us":…},"pass":{…},"commit":{…}},"parts":{…}}`, the totals
+  since the load in microseconds (`round` a plain round's graph, `pass` and
+  `commit` a verify round's), which
   `make bench-qwen4-compare` reads.
 - `IGNIS_DEFER_VERIFY=0|1` picks, at each capture of the decode
   graphs, how a verify round of the 27B with DFlash2 waits on the host. `1`, or

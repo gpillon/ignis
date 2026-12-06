@@ -162,8 +162,10 @@ fn shares_of(kernels: &[(u64, u64, usize)], groups: &[&str]) -> Shares {
 /// The model thread's parts as the server's lines name them
 /// (`ignis_core::chain_timing`), and the budget's item each belongs to. The
 /// call that runs a round or a chunk is split: what the GPU did not work of it
-/// is [`WAKE`].
-pub const PARTS: [(&str, &str); 8] = [
+/// is [`WAKE`], and of what the GPU's clock counts as work, the time from a
+/// round's first input copy to its graph's first node is [`LAUNCH`] (GitHub
+/// #836), which the lines give beside the parts.
+pub const PARTS: [(&str, &str); 9] = [
     ("waiting", "the model thread waiting for work"),
     ("requests", CPU),
     ("scheduler", CPU),
@@ -171,11 +173,13 @@ pub const PARTS: [(&str, &str); 8] = [
     ("ngram_disk", "n-gram rows read from disk"),
     ("expert_cache", "the expert cache changing shape"),
     ("round", WAKE),
+    ("launch", LAUNCH),
     ("tokens", TOKENS),
 ];
 const WAY_IN: &str = "the request's way in: HTTP, chat template, tokenizer";
 const CPU: &str = "the CPU's work before and between rounds";
 const WAKE: &str = "starting the GPU and waking after it";
+const LAUNCH: &str = "the GPU waiting for each round's inputs and graph";
 const TOKENS: &str = "sending the tokens";
 /// The GPU's work where no trace splits it.
 const GPU: &str = "the GPU's work, not split by kernels";
@@ -189,6 +193,10 @@ pub struct Mark {
     pub unix_us: u64,
     /// How long the GPU has worked, by its own clock, since the load.
     pub gpu_us: u64,
+    /// The rounds' graph launches by kind (`round`, `pass`, `commit`); a
+    /// build whose lines do not give them measured none.
+    #[serde(default)]
+    pub launch: BTreeMap<String, Launches>,
     /// How long the model thread has spent on each part; they leave no hole.
     pub parts: BTreeMap<String, u64>,
 }
@@ -224,6 +232,20 @@ fn ms(from_us: u64, to_us: u64) -> f64 {
     (to_us as f64 - from_us as f64) / 1000.0
 }
 
+/// One kind of the rounds' graph launches at a mark
+/// (`ignis_core::chain_timing::Launches`), in µs: on the GPU's clock from the
+/// first input copy to the graph's first node, and of it from the copies' end;
+/// on the host's the copies', the launch's and the flush's calls.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
+pub struct Launches {
+    pub n: u64,
+    pub card_us: u64,
+    pub staged_us: u64,
+    pub copies_us: u64,
+    pub call_us: u64,
+    pub flush_us: u64,
+}
+
 /// The marks of the one request `marks` are of, `names` in order: of its
 /// submission, its first token, its end.
 fn of_request<'m, const N: usize>(marks: &'m [Mark], names: [&str; N]) -> Result<[&'m Mark; N], String> {
@@ -241,9 +263,12 @@ fn of_request<'m, const N: usize>(marks: &'m [Mark], names: [&str; N]) -> Result
 fn between(from: &Mark, to: &Mark, wall_ms: f64, units: f64) -> Spent {
     let mut parts: BTreeMap<String, f64> =
         to.parts.iter().map(|(name, &at)| (name.clone(), ms(from.parts.get(name).copied().unwrap_or(0), at))).collect();
-    let gpu_ms = ms(from.gpu_us, to.gpu_us);
-    *parts.entry("round".to_string()).or_default() -= gpu_ms;
-    Spent { wall_ms, units, gpu_ms, parts }
+    let worked_ms = ms(from.gpu_us, to.gpu_us);
+    let card = |mark: &Mark| mark.launch.values().map(|l| l.card_us).sum::<u64>();
+    let launch_ms = ms(card(from), card(to));
+    *parts.entry("round".to_string()).or_default() -= worked_ms;
+    parts.insert("launch".to_string(), launch_ms);
+    Spent { wall_ms, units, gpu_ms: worked_ms - launch_ms, parts }
 }
 
 /// The server's own time from a request's first token to its end, in µs:
@@ -420,10 +445,10 @@ mod tests {
         assert!(shares("a,b\n1,2\n".as_bytes()).unwrap_err().contains("Start (ns)"));
     }
 
-    /// The server's clock as it stands at a mark, in µs: the parts in
-    /// [`PARTS`]' order.
+    /// The server's clock as it stands at a mark, in µs: the model thread's
+    /// parts in [`PARTS`]' order.
     fn mark(name: &str, unix_us: u64, gpu_us: u64, parts: [u64; 8]) -> String {
-        let parts: BTreeMap<&str, u64> = PARTS.iter().map(|p| p.0).zip(parts).collect();
+        let parts: BTreeMap<&str, u64> = PARTS.iter().map(|p| p.0).filter(|p| *p != "launch").zip(parts).collect();
         format!("ignis chain timing {}", serde_json::json!({ "mark": name, "unix_us": unix_us, "gpu_us": gpu_us, "parts": parts }))
     }
 
@@ -476,6 +501,43 @@ mod tests {
         assert_eq!(item(&budget, WAKE), 0.58);
         assert!((budget.unexplained_ms() - (5.0 - 4.0 - 0.3 - 0.58 - 0.03 - 0.08)).abs() < 1e-9, "{budget:?}");
         assert_eq!(budget.idle_ms, 1.0);
+    }
+
+    /// A mark's line that also gives the GPU's time from the rounds' first
+    /// input copies to their graphs' first nodes, in µs, a plain round's
+    /// graphs' and a verify round's commits'.
+    fn launched(line: &str, round_us: u64, commit_us: u64) -> String {
+        let mut mark: serde_json::Value = serde_json::from_str(line.split_once("ignis chain timing ").unwrap().1).unwrap();
+        mark["launch"] = serde_json::json!({
+            "round": { "n": 1, "card_us": round_us, "staged_us": 0, "copies_us": 0, "call_us": 0, "flush_us": 0 },
+            "commit": { "n": 1, "card_us": commit_us, "staged_us": 0, "copies_us": 0, "call_us": 0, "flush_us": 0 },
+        });
+        format!("ignis chain timing {mark}")
+    }
+
+    #[test]
+    fn the_wait_for_the_rounds_launches_is_its_own_line_and_no_work_of_the_gpu() {
+        // Of the GPU's 25 ms before the first token, 1 ms went from rounds'
+        // first input copies to their graphs' first nodes; of its 400 ms of
+        // writing, 20, the plain rounds' and the commits' together.
+        let log = log();
+        let lines =
+            [log[0].clone(), launched(&log[1], 100, 0), launched(&log[2], 600, 500), launched(&log[3], 10_600, 10_500)];
+        let marks = marks_in(&lines.join("\n"));
+        let reading = Budget::new(&[&reading(&marks, &TIMED).unwrap()], &vec![("experts".to_string(), 1.0)]);
+        assert_eq!((item(&reading, LAUNCH), item(&reading, "experts"), item(&reading, WAKE)), (1.0, 24.0, 3.0));
+        assert!(reading.unexplained_ms().abs() < 1e-9, "{reading:?}");
+        assert_eq!(reading.idle_ms, 43.0);
+        let writing = Budget::new(&[&writing(&marks, &TIMED).unwrap()], &Vec::new());
+        // Over the 100 tokens after the first.
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(close(item(&writing, LAUNCH), 0.2) && close(item(&writing, GPU), 3.8), "{writing:?}");
+        assert!(close(item(&writing, WAKE), 0.58), "{writing:?}");
+        assert!((writing.unexplained_ms() - (5.0 - 4.0 - 0.3 - 0.58 - 0.03 - 0.08)).abs() < 1e-9, "{writing:?}");
+        assert!(close(writing.idle_ms, 1.2), "{writing:?}");
+        // A build whose lines do not give it waited for none it measured.
+        let older = Budget::new(&[&super::writing(&marks_in(&log.join("\n")), &TIMED).unwrap()], &Vec::new());
+        assert_eq!((item(&older, LAUNCH), item(&older, GPU), item(&older, WAKE)), (0.0, 4.0, 0.58));
     }
 
     #[test]

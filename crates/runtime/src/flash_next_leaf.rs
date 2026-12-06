@@ -328,11 +328,13 @@ impl FlashNextLeaf {
     }
 
     /// GitHub #811: the model thread's clock after a call that ran on the GPU
-    /// ([`chain_timing`]), and how long the GPU has worked.
+    /// ([`chain_timing`]), how long the GPU has worked, and of it how long it
+    /// waited for the rounds' launches (GitHub #836).
     fn ran_on_the_gpu(model: &FlashNextModel) {
         if chain_timing::on() {
             chain_timing::lap(Part::Round);
             chain_timing::gpu_worked(step::gpu_worked(&model.model));
+            chain_timing::launch_waited(step::launch_waited(&model.model));
         }
     }
 

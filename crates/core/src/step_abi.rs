@@ -342,6 +342,24 @@ pub struct IgnisProgramStats {
     pub mixed_rounds: [u64; IGNIS_ROUND_MIXES],
 }
 
+/// `IGNIS_LAUNCH_KINDS`: a plain round's graph, a verify round's pass, its
+/// commit.
+pub const IGNIS_LAUNCH_KINDS: usize = 3;
+
+/// 1:1 with `struct ignis_launch_wait` (GitHub #836): the program's graph
+/// launches and the time around them by kind, read back by
+/// `step::launch_waited`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IgnisLaunchWait {
+    pub launches: [u64; IGNIS_LAUNCH_KINDS],
+    pub card_nanos: [u64; IGNIS_LAUNCH_KINDS],
+    pub staged_nanos: [u64; IGNIS_LAUNCH_KINDS],
+    pub copies_nanos: [u64; IGNIS_LAUNCH_KINDS],
+    pub call_nanos: [u64; IGNIS_LAUNCH_KINDS],
+    pub flush_nanos: [u64; IGNIS_LAUNCH_KINDS],
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,6 +427,15 @@ mod tests {
         assert_eq!(std::mem::offset_of!(IgnisPrefillOptions, keeps_draw), 220);
         assert_eq!(std::mem::offset_of!(IgnisPrefillOptions, keeps_scores), 224);
         assert_eq!(std::mem::offset_of!(IgnisPrefillOptions, out_span_hidden), 232);
+    }
+
+    /// GitHub #836: `ignis_launch_wait`, six arrays of three u64; the leaf
+    /// pins the same numbers.
+    #[test]
+    fn the_launch_wait_mirror_is_the_leaf_structs_layout() {
+        assert_eq!(std::mem::size_of::<IgnisLaunchWait>(), 144);
+        assert_eq!(std::mem::offset_of!(IgnisLaunchWait, card_nanos), 24);
+        assert_eq!(std::mem::offset_of!(IgnisLaunchWait, flush_nanos), 120);
     }
 
     /// GitHub #820: `ignis_ngram_rows_source`, two u32, the fill and its

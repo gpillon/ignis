@@ -256,6 +256,12 @@ bool capture(cudaStream_t stream, FlashNextModel &fn, cudaGraphExec_t *exec, std
   cudaGraph_t graph = nullptr;
   bool ok = check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture",
                        failure);
+  // GitHub #836: under the switch the graph opens with the GPU clock's head stamp.
+  if (ok && !fn.gpu_clock.head(stream)) {
+    ok = false;
+    *failure = "the GPU clock's head stamp";
+    (void)cudaStreamEndCapture(stream, &graph);
+  }
   if (ok) {
     ok = body() == 0;
     // A pass that stopped after a lookahead step left residency's prefetch forked (ignis_residency.h
@@ -476,8 +482,11 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
 
   // The pass.
   if (use_graph) {
+    // The GPU clock's stamp of the inputs' end, before the launch (GitHub #836).
+    fn.gpu_clock.staged(stream, kPassLaunch);
     ok = ignis_residency_join(fn.residency, stream) == 0 &&
          check_cuda(cudaGraphLaunch(state.pass_exec[at][k - 1], stream), "cudaGraphLaunch(verify pass)", &error);
+    fn.gpu_clock.launched();
     if (!ok && error.empty()) error = std::string("ignis_residency_join: ") + ignis_residency_last_error();
   } else {
     ok = run_pass(model, fn, views.ctx, sections, width, k, &error) == 0;
@@ -487,6 +496,7 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
   // delivered, or the ticket aborted (the gate then zeroes the device's rows, and the round fails
   // below).
   if (ok && (rows_after_launch || published) && cudaStreamQuery(stream) == cudaErrorNotReady) (void)cudaGetLastError();
+  fn.gpu_clock.flushed();
   if (rows_after_launch) {
     if (ok && source->fill(source->context, fn.ngram_gate.rows(), ngram_bytes) == 0) {
       fn.ngram_gate.deliver(ticket);
@@ -594,9 +604,12 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
     ok = stage(state.chain_positions->p, chain.data(), chain.size() * sizeof(int32_t), "the chain's positions");
   }
   if (ok && use_graph) {
+    fn.gpu_clock.staged(stream, kCommitLaunch);
     ok = check_cuda(cudaGraphLaunch(state.commit_exec[at][k - 1], stream), "cudaGraphLaunch(verify commit)", &error);
+    fn.gpu_clock.launched();
     // A host that will not block in a synchronize flushes the driver's queue once (GitHub #820).
     if (ok && published && cudaStreamQuery(stream) == cudaErrorNotReady) (void)cudaGetLastError();
+    fn.gpu_clock.flushed();
   } else if (ok) {
     ok = run_commit(model, fn, views.ctx, sections, width, k, &error) == 0;
   }

@@ -4156,6 +4156,12 @@ extern "C" uint64_t ignis_program_gpu_worked(const struct ignis_model *model) {
   return static_cast<uint64_t>(model->flash_next->gpu_clock.worked_ms() * 1e6);
 }
 
+extern "C" void ignis_program_launch_wait(const struct ignis_model *model, struct ignis_launch_wait *out) {
+  if (out == nullptr) return;
+  *out = ignis_launch_wait{};
+  if (model != nullptr && model->flash_next) model->flash_next->gpu_clock.launch_wait(out);
+}
+
 extern "C" int32_t ignis_program_stats(const struct ignis_model *model,
                                          const struct ignis_seq_pool *pool,
                                          struct ignis_program_stats *out_stats) {
