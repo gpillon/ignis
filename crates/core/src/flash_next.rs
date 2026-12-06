@@ -35,7 +35,7 @@ use crate::residency::{
 };
 use crate::rope_scaling::RopeScaling;
 use crate::seq::{SeqPool, SeqPoolBudget};
-use crate::speculation::{FlashNextSpeculation, SpeculativeBackend};
+use crate::speculation::{FlashNextSpeculation, Proposed, SpeculativeBackend};
 use crate::step::{
     capture_decode_graphs, decode_flash_next, decode_flash_next_verify, decode_flash_next_verify_deferred,
     decode_program_round_deferred, prefill_flash_next, LaneDraw, MediaEmbedding, MultimodalPrefill, Redirect,
@@ -1335,6 +1335,25 @@ impl FlashNextEngine {
         self.generate_speculative_under(prompts, count, sampling, drafter, None)
     }
 
+    /// GitHub #834: [`generate_speculative`](Self::generate_speculative)
+    /// whose every round runs at the window `shape` names for it, given each
+    /// running lane's tokens so far (at most the width's; on a DFlash2 load
+    /// any narrower one from 1 up): draft-free rounds of the shapes another
+    /// run's rounds had, whose state a drafted run's is held to.
+    ///
+    /// Test-only: `tests/flash_next_speculative_gpu.rs` holds the draft
+    /// length's rounds across lanes to them. No serving path calls it.
+    #[doc(hidden)]
+    pub fn generate_speculative_shaped(
+        &self,
+        prompts: &[Vec<u32>],
+        count: usize,
+        drafter: Option<&mut dyn FnMut(usize, &[u32], u32) -> Vec<u32>>,
+        shape: &mut dyn FnMut(&[usize]) -> u32,
+    ) -> Result<SpeculativeRun<'_>, String> {
+        self.generate_speculative_shaped_under(prompts, count, SamplingParams::greedy(), drafter, None, Some(shape))
+    }
+
     /// The speculative run of `prompts`, each lane drawing under `sampling`.
     fn generate_speculative_under(
         &self,
@@ -1343,6 +1362,21 @@ impl FlashNextEngine {
         sampling: SamplingParams,
         drafter: Option<&mut dyn FnMut(usize, &[u32], u32) -> Vec<u32>>,
         on_round: Option<&mut dyn FnMut(RoundLogits<'_>)>,
+    ) -> Result<SpeculativeRun<'_>, String> {
+        self.generate_speculative_shaped_under(prompts, count, sampling, drafter, on_round, None)
+    }
+
+    /// [`Self::generate_speculative_under`], every round at the window
+    /// `shape` names for it when there is one.
+    #[allow(clippy::too_many_arguments)]
+    fn generate_speculative_shaped_under(
+        &self,
+        prompts: &[Vec<u32>],
+        count: usize,
+        sampling: SamplingParams,
+        drafter: Option<&mut dyn FnMut(usize, &[u32], u32) -> Vec<u32>>,
+        on_round: Option<&mut dyn FnMut(RoundLogits<'_>)>,
+        shape: Option<&mut dyn FnMut(&[usize]) -> u32>,
     ) -> Result<SpeculativeRun<'_>, String> {
         self.options.speculation.ok_or("this engine was loaded without speculation")?;
         if prompts.is_empty() || prompts.len() > self.options.decode_lanes as usize {
@@ -1360,7 +1394,7 @@ impl FlashNextEngine {
             seqs.push(seq);
             contexts.push(context);
         }
-        self.speculative_on(seqs, contexts, count, sampling, drafter, on_round, None)
+        self.speculative_on(seqs, contexts, count, sampling, drafter, on_round, None, shape)
     }
 
     /// GitHub #820: [`generate_speculative`](Self::generate_speculative)
@@ -1382,7 +1416,7 @@ impl FlashNextEngine {
     ) -> Result<SpeculativeRun<'_>, String> {
         self.options.speculation.ok_or("this engine was loaded without speculation")?;
         let (seqs, contexts) = self.prefilled(prompts)?;
-        self.speculative_on(seqs, contexts, count, SamplingParams::greedy(), None, None, Some(rows))
+        self.speculative_on(seqs, contexts, count, SamplingParams::greedy(), None, None, Some(rows), None)
     }
 
     /// GitHub #564: [`generate_speculative_with_logits`](Self::generate_speculative_with_logits)
@@ -1404,13 +1438,15 @@ impl FlashNextEngine {
     ) -> Result<SpeculativeRun<'p>, String> {
         self.options.speculation.ok_or("this engine was loaded without speculation")?;
         self.check_standing(sequences.len(), contexts.len())?;
-        self.speculative_on(sequences, contexts, count, SamplingParams::greedy(), drafter, on_round, None)
+        self.speculative_on(sequences, contexts, count, SamplingParams::greedy(), drafter, on_round, None, None)
     }
 
     /// The speculative rounds over standing sequences until every lane has
     /// `count` tokens, each lane drawing under `sampling`; with `deferred`,
     /// every round through the deferred round
-    /// ([`generate_speculative_deferred`](Self::generate_speculative_deferred)).
+    /// ([`generate_speculative_deferred`](Self::generate_speculative_deferred));
+    /// with `shape`, every round at the window it names
+    /// ([`generate_speculative_shaped`](Self::generate_speculative_shaped)).
     #[allow(clippy::too_many_arguments)]
     fn speculative_on<'p>(
         &'p self,
@@ -1421,6 +1457,7 @@ impl FlashNextEngine {
         mut drafter: Option<&mut dyn FnMut(usize, &[u32], u32) -> Vec<u32>>,
         on_round: Option<&mut dyn FnMut(RoundLogits<'_>)>,
         deferred: Option<DeferredRows>,
+        mut shape: Option<&mut dyn FnMut(&[usize]) -> u32>,
     ) -> Result<SpeculativeRun<'p>, String> {
         let speculation = self.options.speculation.ok_or("this engine was loaded without speculation")?;
         let lanes = seqs.len();
@@ -1428,6 +1465,7 @@ impl FlashNextEngine {
         let mut rounds = Vec::new();
         let mut proposals = Vec::new();
         let mut times = Vec::new();
+        let mut windows = Vec::new();
         let context_tokens = self.table.new_context().recent().len();
         let mtp = speculation.backend() == SpeculativeBackend::Mtp;
         // GitHub #829: how many of its drafts a DFlash2 lane verifies.
@@ -1448,7 +1486,11 @@ impl FlashNextEngine {
             // load's own drafts runs at its lanes' longest draft length.
             let drafted = speculation.window(width);
             let longest = active.iter().map(|&i| head_drafts[i].len()).max().unwrap_or(0);
-            let window = if drafter.is_some() { drafted } else { draft_length.round_window(drafted, longest, width) };
+            let window = match shape.as_mut() {
+                Some(shape) => shape(&active.iter().map(|&i| out[i].len()).collect::<Vec<_>>()).min(drafted),
+                None if drafter.is_some() => drafted,
+                None => draft_length.round_window(drafted, longest, width),
+            };
             let anchors: Vec<u32> = active
                 .iter()
                 .map(|&i| seqs[i].pending_token().map(|t| t as u32).ok_or("a lane has no pending token"))
@@ -1569,7 +1611,12 @@ impl FlashNextEngine {
                     }
                 };
                 logits.hand(&active, columns);
-                for (&lane, run) in active.iter().zip(runs) {
+                // GitHub #829, #834: the drafts that pay, of each lane's block, allotted
+                // across the round's lanes.
+                let keeps = draft_length.allot(
+                    &runs.iter().map(|run| Proposed { drafts: run.next_drafts.len(), chances: &run.next_chances }).collect::<Vec<_>>(),
+                );
+                for ((&lane, run), keep) in active.iter().zip(runs).zip(keeps) {
                     let committed: Vec<u32> = run.tokens.iter().map(|&t| t as u32).collect();
                     // The context after the run: its last tokens.
                     let mut history = contexts[lane].recent().to_vec();
@@ -1578,18 +1625,26 @@ impl FlashNextEngine {
                         NgramContext::from_recent(self.table.hasher(), &history[history.len() - context_tokens..])?;
                     round.push(LaneRound { extent: run.extent, committed: committed.len() as u32 });
                     out[lane].extend_from_slice(&committed);
-                    // GitHub #829: the drafts that pay, of the drafter's block.
-                    let keep = draft_length.drafts(&run.next_chances, run.next_drafts.len(), width);
                     head_drafts[lane] = run.next_drafts[..keep].iter().map(|&t| t as u32).collect();
                     head_chances[lane] = run.next_chances.get(..keep).map_or_else(Vec::new, <[f32]>::to_vec);
                 }
             }
             times.push(began.elapsed());
+            windows.push(if window == 0 || !fits { 0 } else { window });
             rounds.push(round);
             proposals.push(active.iter().map(|&i| head_drafts[i].clone()).collect());
             chances.push(active.iter().map(|&i| head_chances[i].clone()).collect());
         }
-        Ok(SpeculativeRun { tokens: out, rounds, head_drafts: proposals, head_chances: chances, times, sequences: seqs, contexts })
+        Ok(SpeculativeRun {
+            tokens: out,
+            rounds,
+            head_drafts: proposals,
+            head_chances: chances,
+            windows,
+            times,
+            sequences: seqs,
+            contexts,
+        })
     }
 
     /// The logits after one more token on a sequence `generate_speculative`
@@ -1729,6 +1784,9 @@ pub struct SpeculativeRun<'p> {
     /// GitHub #829: the chance the DFlash2 drafter stated for each of
     /// `head_drafts`' drafts (empty on any other load).
     pub head_chances: Vec<Vec<Vec<f32>>>,
+    /// GitHub #834: each round's window, the columns past its anchor every
+    /// lane of it carried (0 for a one-token round).
+    pub windows: Vec<u32>,
     pub times: Vec<std::time::Duration>,
     pub sequences: Vec<crate::seq::Seq<'p>>,
     pub contexts: Vec<NgramContext>,

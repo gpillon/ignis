@@ -1246,22 +1246,24 @@ nothing of the head bound (#623). Past 7 it is the 27B's load's widest window,
 its **extended shape**'s, and a round at its **base shape** drafts 7: the
 window a round drafts is its round shape's. On Flash-Next's program the row
 budget cuts it as lanes join, to 0 where a round of that many lanes runs
-one-token rounds, and on Qwen4-35B-A3B's DFlash2 a lane alone verifies its
-**draft length** of it (#829). Not to be confused with the drafter's own
+one-token rounds, and on Qwen4-35B-A3B's DFlash2 a lane verifies its
+**draft length** of it (#829, #834). Not to be confused with the drafter's own
 2048-token sliding **drafter window**.
 
 **Draft length**:
 On Qwen4-35B-A3B's **DFlash2**, and its **MTP head** on its draft vocabulary
-(#833), how many of the drafter's drafts a lane alone in its rounds verifies in
-a **verify round**, 1 to the **draft window**: those that pay for the columns
-they take at the measured cost of a column (`spec.draft_column_cost`; 0
-verifies the whole window), by each draft's **stated chance**. It is chosen
-when the drafts are handed back, so a moved conversation carries it as the
-drafts it keeps; the round runs at that length. DFlash2 still proposes its
-whole block every round; the MTP head drafts one more only while its drafts so
-far pay for another's column and chain step (`spec.draft_step_cost`), the
-commit's chain steps conditional on the device. Two lanes or more keep the
-width's window (#829).
+(#833), how many of the drafter's drafts a lane verifies in a **verify round**,
+1 to the **draft window**: those that pay for the columns they take at the
+measured cost of a column (`spec.draft_column_cost`; 0 verifies the whole
+window), by each draft's **stated chance** (#829). The lanes of a round run one
+window, so a round of several lanes takes the one that pays over all their
+chances, a column costing each lane's row, and each lane verifies its drafts up
+to it (#834). It is chosen when the drafts are handed back, so a moved
+conversation carries it as the drafts it keeps; the round runs at its lanes'
+longest. DFlash2 still proposes its whole block every round; the MTP head, a
+lane alone, drafts one more only while its drafts so far pay for another's
+column and chain step (`spec.draft_step_cost`), the commit's chain steps
+conditional on the device (#833).
 
 **Stated chance**:
 The chance a drafter states for a draft, in (0, 1]: a **DFlash2** drafter's,

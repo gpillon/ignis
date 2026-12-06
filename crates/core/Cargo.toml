@@ -107,6 +107,11 @@ required-features = ["cuda"]
 [[example]]
 name = "qwen4_mtp_lengths"
 required-features = ["cuda"]
+# GitHub #834: what a DFlash2 verify round costs by its total rows at one to
+# four lanes, the draft length's cost across lanes (timed).
+[[example]]
+name = "qwen4_dflash2_round_costs"
+required-features = ["cuda"]
 # Spec flash-next/07 phase B: the tapped trunk states over the calibration
 # corpus that the MTP head's expert Hessians are computed from.
 [[example]]

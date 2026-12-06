@@ -75,7 +75,7 @@ use std::path::PathBuf;
 
 use ignis_artifact::packer::QWEN4_35B_A3B_ARTIFACT_FILE_NAME;
 use ignis_artifact::{flash_next, Reader};
-use ignis_core::flash_next::{artifact_in, EngineOptions, FlashNextEngine, LaneRound, RoundLogits};
+use ignis_core::flash_next::{artifact_in, EngineOptions, FlashNextEngine, LaneRound, RoundLogits, SpeculativeRun};
 use ignis_core::draft_vocab::DraftVocab;
 use ignis_core::gpu_profile;
 use ignis_core::kv_format::KvFormat;
@@ -140,8 +140,13 @@ fn dflash2_artifact() -> Option<PathBuf> {
 /// A DFlash2 load of `decode_lanes` lanes at `draft_tokens` drafts and the
 /// default's 8 verify rows, or None with a skip.
 fn dflash2_engine(kv_format: KvFormat, draft_tokens: u32, decode_lanes: u32) -> Option<FlashNextEngine> {
+    dflash2_engine_rows(kv_format, draft_tokens, decode_lanes, 0)
+}
+
+/// [`dflash2_engine`] at a row budget of `rows` (0: the default's 8).
+fn dflash2_engine_rows(kv_format: KvFormat, draft_tokens: u32, decode_lanes: u32, rows: u32) -> Option<FlashNextEngine> {
     let path = dflash2_artifact()?;
-    let speculation = FlashNextSpeculation::new(SpeculativeBackend::Dflash2, draft_tokens, 0).expect("valid");
+    let speculation = FlashNextSpeculation::new(SpeculativeBackend::Dflash2, draft_tokens, rows).expect("valid");
     let options = EngineOptions {
         max_context_tokens: 8192,
         kv_format,
@@ -573,10 +578,11 @@ fn at_a_narrower_window_a_dflash2_round_keeps_the_text_and_the_state_of_one_with
 /// BF16 KV and under hq-e8-2b; the same text and state on a second run (no
 /// clock is read). At one lane the rule verifies fewer drafts a round than the
 /// window, and the drafts each round handed on are the drafter's, each with
-/// the chance it stated, in (0, 1]. Two to four lanes keep the width's window
-/// (3, 1 and 1 drafts); a lane that goes on alone once the others finish
-/// chooses again, so their text too is held to the near-tie rule. Prints the
-/// tokens a round and the drafts verified a round both ways.
+/// the chance it stated, in (0, 1]. GitHub #834: two to four lanes are
+/// allotted one window by all their chances, within the width's (3 drafts at
+/// two lanes, where the rule verifies fewer too, 1 at three and four, where
+/// it can only keep it); their text too is held to the near-tie rule. Prints
+/// the tokens a round and the drafts verified a round both ways.
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its DFlash2 drafter"]
 fn the_draft_length_rule_verifies_the_drafts_that_pay_and_keeps_the_text() {
@@ -621,7 +627,7 @@ fn the_draft_length_rule_verifies_the_drafts_that_pay_and_keeps_the_text() {
                 whole_tokens as f64 / whole_rounds as f64,
                 chosen_tokens as f64 / chosen_rounds as f64
             );
-            if prompts.len() == 1 {
+            if prompts.len() <= 2 {
                 assert!(chosen_verified < whole_verified, "{what}: the rule verified no fewer drafts a round ({chosen_verified:.2})");
             }
             assert_eq!(again, chosen, "{what}: the rule's text again");
@@ -631,6 +637,84 @@ fn the_draft_length_rule_verifies_the_drafts_that_pay_and_keeps_the_text() {
             assert_near_tie(&mut engine, &prompts, &whole, &chosen, &format!("{what} the rule vs the whole window"));
             let off = engine.generate(&prompts, WRITTEN).unwrap_or_else(|e| panic!("{what}: spec-off generate: {e}"));
             assert_near_tie(&mut engine, &prompts, &off, &chosen, &format!("{what} the rule vs spec-off"));
+        }
+        drop(engine);
+    }
+}
+
+/// GitHub #834: the draft length across lanes keeps ADR 0056's state. Its
+/// rounds run at the windows their lanes' chances choose, and until GitHub
+/// #831 the rows a round carries move a lane's attention in its last bits, so
+/// a drafted run's state is held, bit for bit in BF16 KV, to draft-free
+/// rounds of the same shapes: the same prompt on every lane keeps the lanes
+/// together, so each token is written by a round of one width and one
+/// window, and a run with no drafts whose rounds take those windows
+/// (`generate_speculative_shaped`) commits the rule's text and leaves its
+/// state. At the default 8 rows (two lanes: windows 1 to 3) and at 16, where
+/// the width's windows are 7, 4 and 3 at two to four lanes and the rule's stay
+/// within the decode route's 8 rows (up to 3, 1 and 1); the rule must verify
+/// drafts at a narrower window than the width's at least once. Against
+/// draft-free rounds at the width's window the shapes differ: what parts there
+/// is printed as `DRIFT`, not held, #831's where the width's window is within
+/// 8 rows and ADR 0056's wide routes too past them.
+#[test]
+#[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its DFlash2 drafter"]
+fn across_lanes_the_draft_length_leaves_the_state_draft_free_rounds_of_its_shapes_leave() {
+    const WRITTEN: usize = 160;
+    let Some(g1) = g1_prompts() else { return };
+    for rows in [0u32, 16] {
+        let Some(engine) = dflash2_engine_rows(KvFormat::Bf16, 7, 4, rows) else { return };
+        let speculation = engine.options().speculation.expect("speculation");
+        let lanes: &[usize] = if rows == 0 { &[2] } else { &[2, 3, 4] };
+        for &count in lanes {
+            let prompts = vec![g1[0].clone(); count];
+            let what = format!("{} rows, {count} lanes", if rows == 0 { 8 } else { rows });
+            let finished = |mut run: SpeculativeRun<'_>| {
+                let mut probes = Vec::new();
+                for (seq, context) in run.sequences.iter_mut().zip(run.contexts.iter_mut()) {
+                    probes.push(engine.probe_logits(seq, context).unwrap_or_else(|e| panic!("{what}: probe: {e}")));
+                }
+                (run.tokens, run.rounds, run.windows, probes)
+            };
+            let (tokens, rounds, windows, probes) =
+                finished(engine.generate_speculative(&prompts, WRITTEN, None).unwrap_or_else(|e| panic!("{what}: the rule: {e}")));
+            assert!(tokens.iter().all(|t| t == &tokens[0]), "{what}: the lanes of one prompt kept together");
+            let widest = speculation.window(count as u32);
+            let narrower = rounds.iter().zip(&windows).filter(|(round, w)| **w < widest && round.iter().any(|l| l.extent > 0)).count();
+            println!("{what}: the rule's {} rounds ran at windows {windows:?} (the width's {widest})", windows.len());
+            assert!(narrower > 0, "{what}: the rule never verified drafts at a window narrower than the width's");
+            // Each token's round's window, by the token's index in its lane.
+            let mut written_at = Vec::new();
+            for (round, &window) in rounds.iter().zip(&windows) {
+                written_at.extend(std::iter::repeat(window).take(round[0].committed as usize));
+            }
+            let mut shape = |emitted: &[usize]| {
+                assert!(emitted.iter().all(|&e| e == emitted[0]), "{what}: the draft-free lanes kept together");
+                written_at[emitted[0]]
+            };
+            let (free_tokens, free_rounds, free_windows, free_probes) = finished(
+                engine
+                    .generate_speculative_shaped(&prompts, WRITTEN, Some(&mut |_, _, _| Vec::new()), &mut shape)
+                    .unwrap_or_else(|e| panic!("{what}: draft-free rounds of the rule's shapes: {e}")),
+            );
+            assert!(free_rounds.iter().flatten().all(|l| l.extent == 0 && l.committed == 1), "{what}: draft-free");
+            assert_eq!(free_windows, written_at[..free_windows.len()], "{what}: the draft-free rounds took the rule's shapes");
+            assert_eq!(free_tokens, tokens, "{what}: the rule's text is not draft-free rounds' of its shapes");
+            for (lane, (p, q)) in probes.iter().zip(&free_probes).enumerate() {
+                assert_eq!(same_bits(p, q), 0, "{what}: lane {lane}'s state is not draft-free rounds' of the rule's shapes");
+            }
+            // The width's window throughout: other shapes, so what parts is #831's drift, and past
+            // 8 rows ADR 0056's wide routes'.
+            let why = if count as u32 * (widest + 1) > FLASH_NEXT_DEFAULT_VERIFY_ROWS { "#831, ADR 0056 past 8 rows" } else { "#831" };
+            let (wide_tokens, _, _, wide_probes) = finished(
+                engine.generate_speculative(&prompts, WRITTEN, Some(&mut |_, _, _| Vec::new())).unwrap_or_else(|e| panic!("{what}: draft-free: {e}")),
+            );
+            for (lane, ((a, b), (p, q))) in tokens.iter().zip(&wide_tokens).zip(probes.iter().zip(&wide_probes)).enumerate() {
+                let (at, moved) = (a.iter().zip(b).position(|(x, y)| x != y), same_bits(p, q));
+                if at.is_some() || moved != 0 {
+                    println!("DRIFT ({why}) {what}: lane {lane} parts from draft-free rounds at the width's window at {at:?}, its state by {moved} logits");
+                }
+            }
         }
         drop(engine);
     }

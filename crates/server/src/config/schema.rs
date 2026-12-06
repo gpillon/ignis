@@ -739,11 +739,13 @@ config_group! {
             [Visible, Patchable, ReloadRequired, Scoped];
         /// Qwen4-35B-A3B's draft length (GitHub #829, #833): what one
         /// verified draft column adds to a round's time, as a share of the
-        /// time of a round that verifies none, 0 to 1. Each round a lane
-        /// verifies those of its drafter's drafts that pay for their columns
-        /// at this cost, by the chance the drafter states for each, and the
-        /// round runs at its lanes' longest; `0` verifies the whole window
-        /// every round. The default is the RTX 5090's measurement. A speed
+        /// time of a round that verifies none, 0 to 1, for each lane of the
+        /// round (GitHub #834: a column is a row for each). Each round its
+        /// lanes verify the number of their drafters' drafts that pays for
+        /// its columns at this cost over all of them, by the chance the
+        /// drafter states for each, a lane alone its own, within 8 rows a
+        /// round (past them a round costs the RTX 5090 about twice a round of
+        /// 8); `0` verifies the whole window every round. The default is the RTX 5090's measurement. A speed
         /// setting only: every length commits the target's text, which a
         /// round's width moves only at a near tie. Read by both of
         /// Qwen4-35B-A3B's drafters, DFlash2 and the MTP head (which also
