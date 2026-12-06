@@ -53,8 +53,8 @@ out, o 133-135 (64%), the mix's up 107, SwiGLU 126, but the mix's down 17.5 TFLO
 SwiGLU epilogue's, sized for the plain form too), 16.7% theoretical occupancy, 0.18 eligible warps a scheduler, the
 big shapes at 62% SM throughput with DRAM at 3-6%.
 
-**The other engine** (a design reference, nothing taken): it dequantizes each dense matrix to FP16 on every call and
-runs the vendor library's FP16 GEMM with FP32 accumulation, one algorithm pinned per weight shape so a row's bits do
+**Another route considered**: dequantizing each dense matrix to FP16 on every call and running the vendor library's FP16
+GEMM with FP32 accumulation, one algorithm pinned per weight shape so a row's bits do
 not depend on the chunk; a library GEMM runs near the tensor rate on every shape, the narrow ones included.
 
 **The route built.** The tensor-core route's tiled form (`fp8_linear_tiled.cu`, compiled for the sm_120a set only):

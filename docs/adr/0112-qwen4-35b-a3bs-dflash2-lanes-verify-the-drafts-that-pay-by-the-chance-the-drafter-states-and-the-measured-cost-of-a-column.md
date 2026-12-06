@@ -39,7 +39,7 @@ are `crates/core/src/draft_length.rs`'s.
 
 ## Considered Options
 
-- **A threshold on the joint chance**, another open-source engine's rule: it reads no cost, so it cuts code and
+- **A threshold on the joint chance**: it reads no cost, so it cuts code and
   prose alike where a column costs one price.
 - **The lane's recent acceptance**: one figure for a stretch of text, where the chance moves draft by draft, and a
   state the blob would carry.

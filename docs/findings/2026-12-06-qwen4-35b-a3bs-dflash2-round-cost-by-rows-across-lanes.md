@@ -58,7 +58,7 @@ Median ms a round, the none drafter (window in brackets):
 chances and how many were taken; text continuations and chat answers, `.scratch/834/replay/` of the 810-834
 worktree), drawn at random into rounds of two to four lanes, 20,000 each, a lane committing `1 + min(taken, k)` at
 window k, the round timed at the costs above: the width's window (today), the draft length across lanes (ADR 0112),
-another open-source engine's batch rule made uniform (each lane's leading drafts while their joint chance stays
+a threshold rule made uniform (each lane's leading drafts while their joint chance stays
 above a threshold, 2 to 4, the round at the longest within the width's window) and plain rounds. At two lanes, with
 #829's served costs (6.44, 7.42, 8.18 ms at windows 1 to 3), the rule commits 1.7% more tokens a ms than the width's
 window (code 2.5%, chat 1.7%, the prose continuations 0.9% fewer), the other rule 0.7% more; with this run's costs,
@@ -102,8 +102,8 @@ against the head's 528, 620 and 710, and the agent requests at 362 against the h
   and four requests on conversation, prose and agent work.
 - **Served, the rule is faster at two to four requests at once** (+5.3%, +3.0% and +3.6%) and level alone, the
   most at two requests, the only width with a window to choose at 8 rows.
-- **The other engine's batch rule needs its rounds**: its windows give each request its own rows (dozens a round),
-  so its drafts go to the requests that use them; made uniform at 8 rows, it replays within 1% of the width's window.
+- **A threshold rule needs rounds of its own shape**: with windows that give each request its own rows (dozens a
+  round), its drafts go to the requests that use them; made uniform at 8 rows, it replays within 1% of the width's window.
 
 ## Implications
 
