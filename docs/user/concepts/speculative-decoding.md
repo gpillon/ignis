@@ -477,9 +477,12 @@ model's `.ignis` file, so the catalog's download brings it with the model; a
 `.ninfer` artifact of the model takes it from a companion container beside it,
 `qwen4_35b_a3b_mtp_3p0-v2.ninfer`.
 
-The `rtx5090` profile turns it on, at 2 draft tokens: on that card it decodes
-1.65 times as fast as speculation off at one lane, 1.44 at two and 1.22 at four,
-and 4-5% slower with all eight lanes busy, where it drafts nothing. The
+The `rtx5090` profile turns it on, at 2 draft tokens. On that card a request
+alone writes 1.23 (prose) to 1.69 (code) times as fast as with speculation off,
+about 370 to 505 tokens a second against 300. Recorded agent requests write 1.56
+times as fast, and four requests at once 1.08 to 1.12 times. With all eight
+lanes busy it drafts nothing
+([finding](../../findings/2026-12-06-qwen4-35b-a3bs-speed-at-the-end-of-810.md)). The
 `rtx-16gb` profile turns it on at 2 draft tokens and a row budget of 5, so that
 it drafts for one or two requests and steps aside from three
 ([profiles](profiles.md#rtx-16gb)). On any other card it is **off until you turn
