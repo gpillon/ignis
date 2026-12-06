@@ -14,6 +14,9 @@
 // are fn_linear's own test's, the columns' copy into every stream fn_embed_columns'
 // (test_flash_next_embed_head.cu).
 //
+// GitHub #833: the chain's stop (mtp::chain_decide, append_drafts' `go`): the rule's answers worked by
+// hand, a stopped lane's hand-back, and a commit graph's conditional step run only where a lane goes on.
+//
 // GPU test (ADR 0006): no SKIP_RETURN_CODE, a missing device fails.
 
 #include "flash_next/embed_head.h"
@@ -221,6 +224,145 @@ void media_case(bool mapped) {
   cudaFree(d_rows);
 }
 
+// GitHub #833: the chain's stop. chain_decide's answers are the rule's, worked by hand below: at a
+// column of 0.109 and a step of 0.066, one more after drafts of chance 0.9 (p q C = 0.898 against
+// (column + step) E = 0.3325) and not after 0.3 (0.0998 against 0.2275); after 0.9 and 0.5 not
+// (0.2889 against 0.411), after 0.95 and 0.9 yes (0.988 against 0.491); the arm's binned cut at
+// 0.35 goes on after 0.6 (0.50) and stops after 0.45 (0.32). A lane that stops hands -1 and 0 past
+// its drafts, keeps stopping, and appends nothing; a commit graph's conditional runs its body only
+// where a lane goes on, and the eager calls hand on what the graph does.
+std::vector<int32_t> decided(const fnx::mtp::MtpChain &rule, const std::vector<float> &chances, int32_t lanes,
+                             int32_t width, int32_t drafted, std::vector<int32_t> &drafts, std::vector<float> &out,
+                             int32_t *d_go) {
+  float *d_chances = nullptr;
+  int32_t *d_drafts = nullptr;
+  cuda_ok(cudaMalloc(&d_chances, chances.size() * 4), "cudaMalloc chances");
+  cuda_ok(cudaMalloc(&d_drafts, drafts.size() * 4), "cudaMalloc drafts");
+  cuda_ok(cudaMemcpy(d_chances, chances.data(), chances.size() * 4, cudaMemcpyHostToDevice), "upload chances");
+  cuda_ok(cudaMemcpy(d_drafts, drafts.data(), drafts.size() * 4, cudaMemcpyHostToDevice), "upload drafts");
+  check(fnx::mtp::chain_decide(rule, d_chances, lanes, width, drafted, d_go, d_drafts, d_chances, 0, false, nullptr) == 0,
+        "chain_decide runs");
+  cuda_ok(cudaDeviceSynchronize(), "sync");
+  std::vector<int32_t> go(static_cast<std::size_t>(lanes));
+  out.assign(chances.size(), -1.0F);
+  cuda_ok(cudaMemcpy(go.data(), d_go, go.size() * 4, cudaMemcpyDeviceToHost), "download go");
+  cuda_ok(cudaMemcpy(drafts.data(), d_drafts, drafts.size() * 4, cudaMemcpyDeviceToHost), "download drafts");
+  cuda_ok(cudaMemcpy(out.data(), d_chances, out.size() * 4, cudaMemcpyDeviceToHost), "download chances");
+  cudaFree(d_chances);
+  cudaFree(d_drafts);
+  return go;
+}
+
+__global__ void mark_kernel(int32_t *flag) { *flag += 1; }
+
+void chain_case() {
+  const fnx::mtp::MtpChain costs{0.109F, 0.066F, 0.0F};
+  int32_t *d_go = nullptr;
+  cuda_ok(cudaMalloc(&d_go, 4 * 4), "cudaMalloc go");
+  // Two lanes after one draft of a window of 3: lane 0 sure (0.9), lane 1 not (0.3).
+  std::vector<int32_t> drafts{11, 12, 13, 21, 22, 23};
+  std::vector<float> out;
+  auto go = decided(costs, {0.9F, 0.8F, 0.7F, 0.3F, 0.8F, 0.7F}, 2, 3, 1, drafts, out, d_go);
+  check(go == std::vector<int32_t>{1, 0}, "after one draft: 0.9 goes on, 0.3 stops");
+  check(drafts == std::vector<int32_t>{11, 12, 13, 21, -1, -1}, "a stopped lane hands -1 past its draft");
+  check(out[4] == 0.0F && out[5] == 0.0F && out[0] == 0.9F && out[3] == 0.3F, "and chance 0 past it, the rest kept");
+  // After two drafts: 0.9 then 0.5 stops, 0.95 then 0.9 goes on; a lane already stopped stays so.
+  drafts = {11, 12, 13, 21, 22, 23};
+  cuda_ok(cudaMemcpy(d_go, std::vector<int32_t>{1, 1}.data(), 8, cudaMemcpyHostToDevice), "go");
+  go = decided(costs, {0.9F, 0.5F, 0.0F, 0.95F, 0.9F, 0.0F}, 2, 3, 2, drafts, out, d_go);
+  check(go == std::vector<int32_t>{0, 1}, "after two drafts: 0.9, 0.5 stops and 0.95, 0.9 goes on");
+  check(drafts == std::vector<int32_t>{11, 12, -1, 21, 22, 23}, "the stopped lane keeps its two drafts");
+  cuda_ok(cudaMemcpy(d_go, std::vector<int32_t>{0, 1}.data(), 8, cudaMemcpyHostToDevice), "go");
+  drafts = {11, 12, 13, 21, 22, 23};
+  go = decided(costs, {0.99F, 0.99F, 0.0F, 0.95F, 0.9F, 0.0F}, 2, 3, 2, drafts, out, d_go);
+  check(go == std::vector<int32_t>{0, 1}, "a lane stopped before stays stopped, however sure its drafts");
+  // The arm: the binned cut at 0.35.
+  const fnx::mtp::MtpChain cut{0.0F, 0.0F, 0.35F};
+  drafts = {11, 12, 21, 22};
+  go = decided(cut, {0.6F, 0.0F, 0.45F, 0.0F}, 2, 2, 1, drafts, out, d_go);
+  check(go == std::vector<int32_t>{1, 0}, "the binned cut: 0.6 (0.50) goes on, 0.45 (0.32) stops");
+  // append_drafts skips a stopped lane.
+  {
+    int32_t *d_tokens = nullptr, *d_drafts = nullptr;
+    float *d_chain = nullptr, *d_out = nullptr;
+    cuda_ok(cudaMalloc(&d_tokens, 8), "cudaMalloc");
+    cuda_ok(cudaMalloc(&d_drafts, 6 * 4), "cudaMalloc");
+    cuda_ok(cudaMalloc(&d_chain, 8), "cudaMalloc");
+    cuda_ok(cudaMalloc(&d_out, 6 * 4), "cudaMalloc");
+    const std::vector<int32_t> tokens{30, 40}, before{11, 12, -1, 21, 22, -1};
+    const std::vector<float> chain{0.5F, 0.6F}, zero(6, 0.0F);
+    cuda_ok(cudaMemcpy(d_tokens, tokens.data(), 8, cudaMemcpyHostToDevice), "upload");
+    cuda_ok(cudaMemcpy(d_drafts, before.data(), 24, cudaMemcpyHostToDevice), "upload");
+    cuda_ok(cudaMemcpy(d_chain, chain.data(), 8, cudaMemcpyHostToDevice), "upload");
+    cuda_ok(cudaMemcpy(d_out, zero.data(), 24, cudaMemcpyHostToDevice), "upload");
+    cuda_ok(cudaMemcpy(d_go, std::vector<int32_t>{0, 1}.data(), 8, cudaMemcpyHostToDevice), "go");
+    check(fnx::mtp::append_drafts(d_tokens, 2, 3, 2, d_drafts, nullptr, d_chain, d_out, d_go) == 0, "append runs");
+    std::vector<int32_t> after(6);
+    cuda_ok(cudaMemcpy(after.data(), d_drafts, 24, cudaMemcpyDeviceToHost), "download");
+    check(after == std::vector<int32_t>{11, 12, -1, 21, 22, 40}, "only the lane that went on appends its draft");
+    cudaFree(d_tokens);
+    cudaFree(d_drafts);
+    cudaFree(d_chain);
+    cudaFree(d_out);
+  }
+  // A graph: the decision, then a conditional node whose body marks a flag, captured as the commit does.
+  for (const float first : {0.9F, 0.3F}) {
+    cudaStream_t stream = nullptr, side = nullptr;
+    cuda_ok(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
+    cuda_ok(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking), "side");
+    float *d_chances = nullptr;
+    int32_t *d_drafts = nullptr, *d_flag = nullptr;
+    cuda_ok(cudaMalloc(&d_chances, 3 * 4), "cudaMalloc");
+    cuda_ok(cudaMalloc(&d_drafts, 3 * 4), "cudaMalloc");
+    cuda_ok(cudaMalloc(&d_flag, 4), "cudaMalloc");
+    cuda_ok(cudaMemcpy(d_chances, std::vector<float>{first, 0.0F, 0.0F}.data(), 12, cudaMemcpyHostToDevice), "upload");
+    cuda_ok(cudaMemcpy(d_drafts, std::vector<int32_t>{5, 6, 7}.data(), 12, cudaMemcpyHostToDevice), "upload");
+    cuda_ok(cudaMemset(d_flag, 0, 4), "memset");
+    cudaGraph_t graph = nullptr, body = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    cudaGraphConditionalHandle handle = 0;
+    const cudaGraphNode_t *deps = nullptr;
+    const cudaGraphEdgeData *edges = nullptr;
+    std::size_t count = 0;
+    cudaGraphNodeParams params{};
+    params.type = cudaGraphNodeTypeConditional;
+    params.conditional.type = cudaGraphCondTypeIf;
+    params.conditional.size = 1;
+    cudaGraphNode_t node = nullptr;
+    bool ok = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess &&
+              cudaStreamGetCaptureInfo(stream, &status, nullptr, &graph) == cudaSuccess &&
+              cudaGraphConditionalHandleCreate(&handle, graph, 0, cudaGraphCondAssignDefault) == cudaSuccess;
+    ok = ok && fnx::mtp::chain_decide(costs, d_chances, 1, 3, 1, d_go, d_drafts, d_chances, handle, true, stream) == 0;
+    params.conditional.handle = handle;
+    ok = ok && cudaStreamGetCaptureInfo(stream, &status, nullptr, &graph, &deps, &edges, &count) == cudaSuccess &&
+         cudaGraphAddNode(&node, graph, deps, edges, count, &params) == cudaSuccess &&
+         cudaStreamUpdateCaptureDependencies(stream, &node, nullptr, 1, cudaStreamSetCaptureDependencies) == cudaSuccess &&
+         cudaStreamBeginCaptureToGraph(side, params.conditional.phGraph_out[0], nullptr, nullptr, 0,
+                                       cudaStreamCaptureModeThreadLocal) == cudaSuccess;
+    if (ok) mark_kernel<<<1, 1, 0, side>>>(d_flag);
+    ok = ok && cudaStreamEndCapture(side, &body) == cudaSuccess;
+    cudaGraph_t top = nullptr;
+    ok = cudaStreamEndCapture(stream, &top) == cudaSuccess && ok;
+    ok = ok && cudaGraphInstantiate(&exec, top, 0) == cudaSuccess;
+    check(ok, std::string("the decision and its conditional step capture: ") + cudaGetErrorString(cudaGetLastError()));
+    for (int replay = 0; ok && replay < 2; ++replay) cuda_ok(cudaGraphLaunch(exec, stream), "launch");
+    cuda_ok(cudaStreamSynchronize(stream), "sync");
+    int32_t flag = -1;
+    cuda_ok(cudaMemcpy(&flag, d_flag, 4, cudaMemcpyDeviceToHost), "download");
+    check(flag == (first == 0.9F ? 2 : 0),
+          "the step ran on each replay where the lane went on and never where it stopped: " + std::to_string(flag));
+    if (exec != nullptr) cudaGraphExecDestroy(exec);
+    if (top != nullptr) cudaGraphDestroy(top);
+    cudaFree(d_chances);
+    cudaFree(d_drafts);
+    cudaFree(d_flag);
+    cudaStreamDestroy(stream);
+    cudaStreamDestroy(side);
+  }
+  cudaFree(d_go);
+}
+
 }  // namespace
 
 int main() {
@@ -232,6 +374,7 @@ int main() {
   }
   media_case(false);
   media_case(true);
+  chain_case();
   if (g_failed != 0) {
     std::fprintf(stderr, "flash-next MTP combine test: %d check(s) failed\n", g_failed);
     return 1;
