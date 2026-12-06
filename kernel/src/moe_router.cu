@@ -24,8 +24,8 @@
 // spreads over the card, and each warp's weight loads are issued before the tokens are staged.
 // GitHub #837: a wide call (more tokens than a tile, a prompt chunk) is FMA-bound instead. Its
 // kernel stages a token tile for groups of 32 experts, and each warp runs its four experts' chains
-// for all sixteen tokens at once: 64 independent chains a lane, each weight chunk loaded and
-// converted once for sixteen tokens. Every chain is the narrow kernel's (the
+// for all sixteen tokens at once: 64 independent chains a lane, each weight chunk converted once for
+// sixteen tokens and the next chunk's loads in flight. Every chain is the narrow kernel's (the
 // accumulator from 0, the lane's chunks in order, each chunk's products in order, the same
 // butterfly), so a logit has the same bits on either kernel.
 
@@ -99,7 +99,7 @@ __global__ void router_logits_kernel(const __nv_bfloat16 *__restrict__ x, int to
 constexpr int kWideWarps = 8;
 constexpr int kWideExperts = 4;  // per warp
 
-__global__ void __launch_bounds__(kWideWarps * 32, 2) router_logits_wide_kernel(const __nv_bfloat16 *__restrict__ x,
+__global__ void __launch_bounds__(kWideWarps * 32) router_logits_wide_kernel(const __nv_bfloat16 *__restrict__ x,
                                                                              int tokens,
                                                                              const __nv_bfloat16 *__restrict__ w,
                                                                              float *__restrict__ logits) {
@@ -130,9 +130,10 @@ __global__ void __launch_bounds__(kWideWarps * 32, 2) router_logits_wide_kernel(
     for (int e = 0; e < kWideExperts; ++e) acc[t][e] = 0.0f;
   }
   for (int i = 0; i < kChunks; ++i) {
-    if (i > 0) {
+    uint4 next[kWideExperts];
+    if (i + 1 < kChunks) {
 #pragma unroll
-      for (int e = 0; e < kWideExperts; ++e) wr[e] = __ldg(wg + e * (kHidden / 8) + i * 32 + lane);
+      for (int e = 0; e < kWideExperts; ++e) next[e] = __ldg(wg + e * (kHidden / 8) + (i + 1) * 32 + lane);
     }
     float2 wf[kWideExperts][4];
 #pragma unroll
@@ -154,6 +155,10 @@ __global__ void __launch_bounds__(kWideWarps * 32, 2) router_logits_wide_kernel(
           acc[t][e] = fmaf(xf.y, wf[e][p].y, acc[t][e]);
         }
       }
+    }
+    if (i + 1 < kChunks) {
+#pragma unroll
+      for (int e = 0; e < kWideExperts; ++e) wr[e] = next[e];
     }
   }
 #pragma unroll
