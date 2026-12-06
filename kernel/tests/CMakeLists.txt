@@ -983,7 +983,7 @@ add_test(NAME ignis_kernel_seq_checkpoint_test COMMAND ignis_kernel_seq_checkpoi
 # test here (ADR 0006).
 set(IGNIS_FLASH_NEXT_FIXTURE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/flash_next")
 foreach(name IN ITEMS trellis_decode moe_router moe_experts fp8_linear moe_shared_combine moe_block
-                     moe_prepare moe_decode_routes moe_decode_selected)
+                     moe_prepare moe_decode_routes moe_decode_selected moe_prefill_route)
   add_executable(ignis_kernel_${name}_test test_${name}.cu)
   target_compile_definitions(ignis_kernel_${name}_test PRIVATE
     IGNIS_FLASH_NEXT_FIXTURE_DIR="${IGNIS_FLASH_NEXT_FIXTURE_DIR}")

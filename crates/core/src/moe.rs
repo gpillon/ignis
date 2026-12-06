@@ -455,6 +455,16 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_workspace_holds_the_prepared_prompt_operands() {
+        // By hand from the layout (kernel/src/moe_workspace.cuh) at 8 lanes and a 2,048-token
+        // chunk: decode counters 1,536 + gate/up sums 4,194,304 + h 1,048,576; prefill chunk
+        // histograms 32,768, expert offsets 1,280, item count 256, 512 items 4,096, sorted rows
+        // 65,536, h 33,554,432; then each sorted row's prepared operand, fp16 [16,384][2,048]
+        // 67,108,864, and its scale, 65,536 (GitHub #837). Flash-Next's set has neither.
+        assert_eq!(workspace_bytes(&QWEN4, 8, 2048), 106_077_184);
+    }
+
+    #[test]
     fn workspace_grows_with_the_chunk() {
         let decode_only = workspace_bytes(&FN, 1, 1);
         let chunk = workspace_bytes(&FN, 1, 4096);

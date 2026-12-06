@@ -52,6 +52,9 @@ struct WorkspaceLayout {
   std::size_t items = 0;            // int2 [max_items]: (expert, first row within the expert)
   std::size_t sorted = 0;           // i32 [10 T]: assignment (t * 10 + rank) of each sorted row
   std::size_t prefill_h = 0;        // f32 [10 T][640]: each sorted row's SwiGLU output
+  std::size_t prefill_a = 0;        // fp16 [10 T][max(hidden, inter)], kPreparedPrefill only: each
+                                    // sorted row's prepared operand, gate/up's then down's
+  std::size_t prefill_scale = 0;    // f32 [10 T], kPreparedPrefill only: each sorted row's scale
   std::size_t total = 0;
 };
 
@@ -75,6 +78,9 @@ inline WorkspaceLayout workspace_layout(uint32_t decode_tokens, uint32_t max_tok
   l.items = take(sizeof(int2) * max_items(max_tokens));
   l.sorted = take(sizeof(int32_t) * static_cast<std::size_t>(max_tokens) * kTopK);
   l.prefill_h = take(sizeof(float) * static_cast<std::size_t>(max_tokens) * kTopK * kInter);
+  const std::size_t rows = kPreparedPrefill ? static_cast<std::size_t>(max_tokens) * kTopK : 0;
+  l.prefill_a = take(sizeof(uint16_t) * rows * (kHidden > kInter ? kHidden : kInter));
+  l.prefill_scale = take(sizeof(float) * rows);
   l.total = off;
   return l;
 }

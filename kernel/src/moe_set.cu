@@ -16,8 +16,9 @@ int32_t router(const void *x, uint32_t tokens, const void *w_router, int32_t *id
 int32_t experts_decode(const char *op, const void *x, uint32_t tokens, const int32_t *ids, const float *weights,
                        const ignis_moe_slot *slots, const ignis_moe_workspace *workspace, int64_t *acc,
                        unsigned long long *trace, void *stream);
-int32_t experts_prefill(const void *x, uint32_t tokens, const int32_t *ids, const float *weights,
-                        const ignis_moe_slot *slots, const ignis_moe_workspace *workspace, int64_t *acc, void *stream);
+int32_t experts_prefill(const char *op, const void *x, uint32_t tokens, const int32_t *ids, const float *weights,
+                        const ignis_moe_slot *slots, const ignis_moe_workspace *workspace, int64_t *acc, bool columns,
+                        void *stream);
 
 namespace {
 

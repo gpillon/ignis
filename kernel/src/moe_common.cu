@@ -2,6 +2,7 @@
 // (kernel/include/ignis_moe.h).
 
 #include "moe_common.cuh"
+#include "moe_prefill_columns.h"
 #include "trellis_decode.cuh"
 
 #include <cuda_runtime.h>
@@ -291,8 +292,18 @@ extern "C" int32_t ignis_moe_experts_decode_trace(const void *x, uint32_t tokens
 extern "C" int32_t ignis_moe_experts_prefill(const void *x, uint32_t tokens, const int32_t *ids, const float *weights,
                                              const struct ignis_moe_slot *slots,
                                              const struct ignis_moe_workspace *workspace, int64_t *acc, void *stream) {
-  const MoeSet *set = workspace_set("ignis_moe_experts_prefill", workspace);
-  return set != nullptr ? set->experts_prefill(x, tokens, ids, weights, slots, workspace, acc, stream) : -1;
+  const char *op = "ignis_moe_experts_prefill";
+  const MoeSet *set = workspace_set(op, workspace);
+  return set != nullptr ? set->experts_prefill(op, x, tokens, ids, weights, slots, workspace, acc, false, stream) : -1;
+}
+
+extern "C" int32_t ignis_moe_experts_prefill_columns(const void *x, uint32_t tokens, const int32_t *ids,
+                                                     const float *weights, const struct ignis_moe_slot *slots,
+                                                     const struct ignis_moe_workspace *workspace, int64_t *acc,
+                                                     void *stream) {
+  const char *op = "ignis_moe_experts_prefill_columns";
+  const MoeSet *set = workspace_set(op, workspace);
+  return set != nullptr ? set->experts_prefill(op, x, tokens, ids, weights, slots, workspace, acc, true, stream) : -1;
 }
 
 extern "C" int32_t ignis_moe_stream_sync(void *stream) {

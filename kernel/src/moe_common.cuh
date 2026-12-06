@@ -47,9 +47,9 @@ struct MoeSet {
   int32_t (*experts_decode)(const char *op, const void *x, uint32_t tokens, const int32_t *ids, const float *weights,
                             const ignis_moe_slot *slots, const ignis_moe_workspace *workspace, int64_t *acc,
                             unsigned long long *trace, void *stream);
-  int32_t (*experts_prefill)(const void *x, uint32_t tokens, const int32_t *ids, const float *weights,
+  int32_t (*experts_prefill)(const char *op, const void *x, uint32_t tokens, const int32_t *ids, const float *weights,
                              const ignis_moe_slot *slots, const ignis_moe_workspace *workspace, int64_t *acc,
-                             void *stream);
+                             bool columns, void *stream);
 };
 
 // The set compiled for `geometry`; null, with the reason recorded for `op`, when there is none.
