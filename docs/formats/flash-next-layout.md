@@ -842,7 +842,6 @@ container's `frontend/config.json`. What differs from Flash-Next's:
   from `dflash2/config.json` (`ignis_artifact::flash_next::dflash2::Dflash2Geometry`), the layers it reads and whether
   its block is causal among them, refuses a member that is missing or that it does not run by its name, and holds the
   sizes to the main container's. In a `.ignis` model it is the part `dflash2`, loaded on its own.
-
 - **The vision companion (§14, GitHub #827)** is made the same way, `convert.py build --main <this container>`
   (the tool takes the model from `--main`'s identity), from this checkpoint's own 333 `model.visual.*` tensors.
   They are in four files, one contiguous range in each: 19,850,656 bytes of `model-00011-of-00033`, 188,157,248
