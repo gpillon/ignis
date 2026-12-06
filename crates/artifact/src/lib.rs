@@ -1200,10 +1200,11 @@ impl Reader {
     }
 
     /// A `.ignis` model's part that is loaded on its own (its MTP head, its
-    /// vision encoder), by its name in the model's index: a reader of that
-    /// part's objects, named by the part's own identity, and refused by its
-    /// file's name when one is missing. A `.ninfer` has none: its companions
-    /// are containers of their own.
+    /// vision encoder), by its name in the model's index, or else from the
+    /// file of added parts beside the model's (`<model>.<part>.ignis`): a
+    /// reader of that part's objects, named by the part's own identity, and
+    /// refused by its file's name when one is missing. A `.ninfer` has none:
+    /// its companions are containers of their own.
     pub fn part(&self, name: &str) -> Result<Reader> {
         match &self.model {
             Some(model) => model.part(name, &self.files),
