@@ -996,7 +996,10 @@ the requests in it end with an error, and the `ignis.runtime.leaf_error` line
 says `no n-gram read from <artifact> came back for 30s: the disk holding it
 stopped answering`. The model serves on, and the next request reads the disk
 again. A read the operating system never returns keeps one of the server's
-n-gram reader threads in it; the others read on. A read that fails outright
+n-gram reader threads in it; the others read on. An unload or a switch waits
+for that one while the disk answers, as a round does, and leaves it in its read
+once `--ngram-read-timeout` passes with no read back, saying so as
+`ignis.ngram.readers_left`. A read that fails outright
 ends the requests decoding in that round with an error: the
 `ignis.runtime.leaf_error` line names the n-gram rows and the read
 ([n-gram cache](configuration/ngram-cache.md#the-rows-of-a-decode-round)).

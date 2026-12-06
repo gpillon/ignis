@@ -23,8 +23,10 @@
 //! A gather waits only while the artifact's disk answers (GitHub #820): once
 //! [`NgramTableOptions::read_timeout`] has passed with none of the readers'
 //! reads back, it fails naming the file on that disk, and the table serves
-//! on. The reader in the read that never returned stays in it: the pool's
-//! drop waits for it.
+//! on. The reader in the read that never returned stays in it. The table's
+//! drop waits for its readers as a gather does, while the disk answers, and
+//! then leaves that one in its read (the review of #810), so an unload never
+//! hangs on the disk.
 //!
 //! A budget that holds the whole table (`--ngram-hot-bytes`, GitHub #306)
 //! loads every row with one sequential scan of its file range, whatever the
@@ -436,10 +438,44 @@ struct Job {
     reply: Reply,
 }
 
+/// The readers still in their loop: the pool's drop waits on these, not on
+/// their threads' joins, so that one in a read that never returns can be left
+/// there (the review of #810).
+#[derive(Default)]
+struct Running {
+    count: Mutex<usize>,
+    ended: Condvar,
+}
+
+impl Running {
+    /// A reader's mark, held by its thread and dropped as the thread ends,
+    /// by a panic's unwinding too.
+    fn enter(self: &Arc<Self>) -> RunningMark {
+        *self.count.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        RunningMark(Arc::clone(self))
+    }
+}
+
+struct RunningMark(Arc<Running>);
+
+impl Drop for RunningMark {
+    fn drop(&mut self) {
+        let mut count = self.0.count.lock().unwrap_or_else(PoisonError::into_inner);
+        *count -= 1;
+        if *count == 0 {
+            self.0.ended.notify_all();
+        }
+    }
+}
+
 /// Worker threads, each with its own unbuffered handle, running reads.
 struct ReadPool {
     jobs: Option<mpsc::Sender<Job>>,
     workers: Vec<JoinHandle<()>>,
+    running: Arc<Running>,
+    /// How long the drop waits for its readers while the disk answers none
+    /// of their reads: the table's `read_timeout`.
+    drop_bound: Duration,
     unbuffered: bool,
     /// The file the readers read: what a stalled gather names.
     path: PathBuf,
@@ -450,7 +486,7 @@ struct ReadPool {
 }
 
 impl ReadPool {
-    fn new(path: &Path, threads: usize) -> Result<Self, String> {
+    fn new(path: &Path, threads: usize, drop_bound: Duration) -> Result<Self, String> {
         if threads == 0 {
             return Err("an n-gram reader needs at least one thread".to_string());
         }
@@ -458,6 +494,7 @@ impl ReadPool {
         let queue = Arc::new(Mutex::new(queue));
         let returns = Arc::new(ReadReturns::new());
         let hold = Arc::new(ReadHold::default());
+        let running = Arc::new(Running::default());
         let mut workers = Vec::with_capacity(threads);
         let mut unbuffered = true;
         for worker in 0..threads {
@@ -465,28 +502,32 @@ impl ReadPool {
             unbuffered &= reader.is_unbuffered();
             let queue = Arc::clone(&queue);
             let (returns, hold) = (Arc::clone(&returns), Arc::clone(&hold));
+            let mark = running.enter();
             let handle = std::thread::Builder::new()
                 .name(format!("ngram-read-{worker}"))
-                .spawn(move || loop {
-                    let job = match queue.lock() {
-                        Ok(queue) => queue.recv(),
-                        Err(_) => return,
-                    };
-                    let Ok(Job { read, reply }) = job else { return };
-                    hold.pass();
-                    let result = AlignedBuffer::new(read.len as usize)
-                        .and_then(|mut buffer| {
-                            let got = reader.read_at(read.offset, buffer.as_mut_slice())?;
-                            Ok((buffer, got))
-                        })
-                        .map_err(|e| e.to_string());
-                    returns.mark();
-                    reply.deliver(result);
+                .spawn(move || {
+                    let _running = mark;
+                    loop {
+                        let job = match queue.lock() {
+                            Ok(queue) => queue.recv(),
+                            Err(_) => return,
+                        };
+                        let Ok(Job { read, reply }) = job else { return };
+                        hold.pass();
+                        let result = AlignedBuffer::new(read.len as usize)
+                            .and_then(|mut buffer| {
+                                let got = reader.read_at(read.offset, buffer.as_mut_slice())?;
+                                Ok((buffer, got))
+                            })
+                            .map_err(|e| e.to_string());
+                        returns.mark();
+                        reply.deliver(result);
+                    }
                 })
                 .map_err(|e| format!("spawn an n-gram reader thread: {e}"))?;
             workers.push(handle);
         }
-        Ok(Self { jobs: Some(jobs), workers, unbuffered, path: path.to_path_buf(), returns, hold })
+        Ok(Self { jobs: Some(jobs), workers, running, drop_bound, unbuffered, path: path.to_path_buf(), returns, hold })
     }
 
     /// The error of a gather whose disk returned none of its reads for
@@ -519,11 +560,39 @@ impl ReadPool {
 
 impl Drop for ReadPool {
     fn drop(&mut self) {
-        // Closing the queue ends every worker's loop.
+        // Closing the queue ends every worker's loop once its read is back.
         self.jobs.take();
-        for worker in self.workers.drain(..) {
-            let _ = worker.join();
+        // The review of #810 (GitHub #820): the readers are waited for while
+        // the disk answers, as a gather waits (`Results::wait_within`); one
+        // still in a read once the bound has passed with none back is left
+        // in it, its thread detached, so an unload never hangs on the disk.
+        let began = Instant::now();
+        let mut running = self.running.count.lock().unwrap_or_else(PoisonError::into_inner);
+        while *running > 0 {
+            let deadline = self.returns.last().max(began) + self.drop_bound;
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            running = self.running.ended.wait_timeout(running, deadline - now).unwrap_or_else(PoisonError::into_inner).0;
         }
+        let left = *running;
+        drop(running);
+        if left == 0 {
+            for worker in self.workers.drain(..) {
+                let _ = worker.join();
+            }
+            return;
+        }
+        // Dropping a handle detaches its thread.
+        self.workers.clear();
+        tracing::warn!(
+            name: "ignis.ngram.readers_left",
+            readers = left,
+            path = %self.path.display(),
+            "n-gram readers still in a read of the artifact after ngram.read_timeout with no read back: the table is \
+             dropped without them"
+        );
     }
 }
 
@@ -629,7 +698,7 @@ impl NgramTable {
             hot_data: Vec::new(),
             layout,
             policy,
-            pool: ReadPool::new(path, options.read_threads)?,
+            pool: ReadPool::new(path, options.read_threads, options.read_timeout)?,
             read_timeout: options.read_timeout,
             counts: Arc::default(),
             prefill_gate: GatherGate::default(),
@@ -1325,7 +1394,7 @@ mod tests {
         assert!(err.contains("disk") && err.contains("ngram.read_timeout"), "{err}");
         table.begin_rows(&in_ram).unwrap().finish(&mut out).unwrap();
         assert_eq!(out, expected(&in_ram), "rows in RAM while the readers are held");
-        // The pool's drop waits for its readers.
+        // The disk answers again.
         table.hold_reads(false);
 
         let table = open(options(100 * 94));
@@ -1338,6 +1407,32 @@ mod tests {
             table.begin_rows(&on_file).unwrap().finish(&mut out).unwrap();
         });
         assert_eq!(out, expected(&on_file), "a stall shorter than the bound delays the rows");
+    }
+
+    /// The review of #810 (GitHub #820): an unload does not hang on a reader
+    /// in a read that never returns. The table's drop waits for its readers
+    /// while the disk answers, as a gather does, and once `read_timeout` has
+    /// passed with no read back it leaves the one still in its read.
+    #[test]
+    fn an_unload_does_not_wait_on_a_reader_in_a_read_that_never_returns() {
+        let table_file = TableFile::write("stuck-unload", 1_000, 4096);
+        let bound = std::time::Duration::from_millis(300);
+        let ranked: Vec<u64> = (0..100).collect();
+        let options = NgramTableOptions { read_timeout: bound, ..options(100 * 94) };
+        let table = NgramTable::open(&table_file.path, table_file.layout, hasher(1_000), &ranked, options).unwrap();
+        let hold = Arc::clone(&table.pool.hold);
+        hold.set(true);
+        let mut out = vec![0u8; 2 * ROW_BYTES as usize];
+        table.begin_rows(&[500, 900]).unwrap().finish(&mut out).expect_err("no read came back");
+        let (dropped, unloaded) = mpsc::channel();
+        std::thread::spawn(move || {
+            drop(table);
+            let _ = dropped.send(());
+        });
+        let outcome = unloaded.recv_timeout(std::time::Duration::from_secs(20));
+        // The disk answers again: the reader left in its read ends.
+        hold.set(false);
+        outcome.expect("an unload waited on a reader in a read that never returns");
     }
 
     #[test]
