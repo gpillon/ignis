@@ -710,6 +710,7 @@ const LINE_LABEL: Record<VramLine, string> = {
   verify_round: "Verify round",
   drafter_round: "Drafter round",
   mixed_graphs: "Mixed round graphs",
+  draft_length_graphs: "Draft length graphs",
   lane_state: "Lane state",
   retained_slots: "Retained slots",
   hq_residual_window: "hq residual window",

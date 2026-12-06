@@ -575,6 +575,8 @@ pub fn vram_lines(weights_bytes: u64, cuda_context_bytes: u64, reserved: Reserve
         verify_round: reserved.verify_round,
         drafter_round: reserved.drafter_round,
         mixed_graphs: reserved.mixed_graphs,
+        // The draft length's graphs are the Flash-Next program's alone.
+        draft_length_graphs: 0,
         lane_state: reserved.lane_state,
         retained_slots: reserved.retained_slots,
         hq_residual_window: reserved.hq_residual_window,

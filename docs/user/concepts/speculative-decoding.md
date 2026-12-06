@@ -625,8 +625,9 @@ of the expert cache, DFlash2 verifying all its drafts was slower than no draftin
 on agent requests, and the head, `rtx-16gb`'s, writes them about a fifth faster than none
 ([finding](../../findings/2026-12-05-qwen4-35b-a3bs-two-drafters-on-the-recorded-agent-requests.md)).
 Of the room for conversations DFlash2 takes less:
-about 0.43 GB at the `rtx5090` profile's eight lanes (its
-weights, a 10 MiB window a lane, its round and its scratch), 3.7% of the KV
+about 0.45 GB at the `rtx5090` profile's eight lanes (its
+weights, a 10 MiB window a lane, its round, its scratch and its narrower
+rounds' graphs), 3.8% of the KV
 pool's tokens on a 28 GiB budget, where the head costs about 12% of them, its
 attention section being in every page. A request that samples verifies either
 drafter's fixed draft; DFlash2's sampled draft, the 27B's, was priced on this

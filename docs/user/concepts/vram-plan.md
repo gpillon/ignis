@@ -81,6 +81,15 @@ include:
   fewer, in 2 MiB pages. 0 on every other load. The driver keeps their pages once the load
   is gone, so a reload adds them back as it adds back the CUDA context
   ([ADR 0106](../../adr/0106-the-27bs-dflash2-verify-round-may-carry-lanes-of-both-shapes-and-a-mixed-round-is-held-to-its-base-rounds-numerical-class.md));
+- from 0.11.3, on a Qwen4-35B-A3B load whose drafter
+  [verifies the drafts that pay](speculative-decoding.md#qwen4-35b-a3bs-two-drafters)
+  (DFlash2, or the MTP head on its draft vocabulary), the **draft length's
+  graphs** (`draft_length_graphs`): a verify graph pair for each window
+  narrower than a round's own, at each lane count, planned at 0.4 MiB a verified
+  row in 2 MiB pages, what the RTX 5090 measured them to take or a little more:
+  16 MiB for DFlash2 at 7 drafts and 8 lanes at the default 8 rows, 188 MiB at
+  `--spec-draft-rows 32`, and 4 MiB for the head at 2 drafts. 0 on every other
+  load;
 - the **drafter**, when one is loaded: DFlash2's weights, its window in every
   lane and retained slot (40 MiB each) and its round, or the 27B's MTP head's
   weights (0.45 GB), one call over the widest round in the decode graph's line,
@@ -115,11 +124,13 @@ cache that leaves some of them in host RAM. Its
 choose it, adds its weights (about 0.22 GB) to the weights line, its round to
 the `drafter_round` line, a verify round and its taps' scratch to theirs, and
 its window (10 MiB a lane and device retained slot) to the lanes' state, each
-sized from the drafter's own file; the start's `ignis.runtime.flash_next_plan`
+sized from the drafter's own file, and the graphs of its narrower rounds to
+`draft_length_graphs`; the start's `ignis.runtime.flash_next_plan`
 line names it (`speculation`) with `drafter_weights_bytes`,
-`drafter_window_bytes` and `drafter_round_bytes`. The KV pool, the remainder
-there, shrinks by those bytes and no more: about 0.43 GB at the `rtx5090`
-profile's eight lanes, 3.7% of the pool on a 28 GiB budget.
+`drafter_window_bytes`, `drafter_round_bytes` and `draft_length_graphs_bytes`.
+The KV pool, the remainder there, shrinks by those bytes and no more: about
+0.45 GB at the `rtx5090` profile's eight lanes, 3.8% of the pool on a 28 GiB
+budget.
 The pool policy, resident or offloaded, is chosen by whether every
 weight fits on the device ([the KV cache](kv-cache-and-prompt-reuse.md),
 [VRAM budget and the KV pool](../configuration/vram-and-kv-pool.md)).

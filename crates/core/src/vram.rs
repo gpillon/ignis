@@ -182,6 +182,13 @@ pub struct VramLines {
     /// bytes. 0 but on a DFlash2 load of the 27B at 15 drafts, of either
     /// body, with mixed rounds asked.
     pub mixed_graphs: u64,
+    /// The draft length's graphs (the review of #810): the verify graph
+    /// pairs a Flash-Next program's load captures at each width's narrower
+    /// windows, at the bytes measured a verified row
+    /// ([`crate::speculation::FlashNextSpeculation::draft_length_graph_bytes`]).
+    /// 0 but on a load whose drafter states its drafts' chances: DFlash2,
+    /// or the MTP head on a draft vocabulary.
+    pub draft_length_graphs: u64,
     /// Every lane's mutable state in the sequence pool: GDN recurrent and
     /// conv state, penalty counts, the drafter's window.
     pub lane_state: u64,
@@ -205,7 +212,7 @@ pub struct VramLines {
 impl VramLines {
     /// How many lines a plan has. The arity of [`VramLines::entries`], named
     /// so a reader of the plan does not have to write the number out again.
-    pub const LINES: usize = 16;
+    pub const LINES: usize = 17;
 
     /// `(name, bytes)` in plan order; the names are the `*_bytes` fields of
     /// `ignis.runtime.vram_plan` without the suffix.
@@ -223,6 +230,7 @@ impl VramLines {
             ("verify_round", self.verify_round),
             ("drafter_round", self.drafter_round),
             ("mixed_graphs", self.mixed_graphs),
+            ("draft_length_graphs", self.draft_length_graphs),
             ("lane_state", self.lane_state),
             ("retained_slots", self.retained_slots),
             ("hq_residual_window", self.hq_residual_window),
@@ -683,6 +691,7 @@ mod tests {
             verify_round: 100 * MIB,
             drafter_round: 150 * MIB,
             mixed_graphs: 0,
+            draft_length_graphs: 0,
             lane_state: 1800 * MIB,
             retained_slots: 1800 * MIB,
             hq_residual_window: 272 * MIB,
@@ -1328,6 +1337,7 @@ mod tests {
                 "verify_round",
                 "drafter_round",
                 "mixed_graphs",
+                "draft_length_graphs",
                 "lane_state",
                 "retained_slots",
                 "hq_residual_window",

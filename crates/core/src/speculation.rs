@@ -293,6 +293,17 @@ pub struct FlashNextSpeculation {
     chain_threshold_milli: u32,
 }
 
+/// The device memory the draft length's graphs take (the review of #810) a
+/// row of a narrower window's pass, its pass and commit graphs together:
+/// the RTX 5090's `memory.used` after a DFlash2 load at 7 drafts and 8 lanes
+/// gained about 10 MiB for its 8 narrower windows of 37 rows at the default 8
+/// rows, and 179 MiB for its 35 of 469 rows at 32 (finding
+/// 2026-12-05-qwen4-35b-a3bs-dflash2-draft-length): 0.27 and 0.38 MiB a row,
+/// held at 0.4 MiB, so that the line covers the larger reading.
+pub const DRAFT_LENGTH_GRAPH_ROW_BYTES: u64 = (2 << 20) / 5;
+/// The driver's pages the draft length's graphs are counted in.
+pub const DRAFT_LENGTH_GRAPHS_PAGE_BYTES: u64 = 2 << 20;
+
 /// GitHub #833: what a chain step of Qwen4-35B-A3B's MTP head adds to a
 /// verify round, in thousandths of a round with one draft, measured on the
 /// RTX 5090 (a round of one draft about 4.2 ms traced, a step about 0.28 ms).
@@ -390,12 +401,41 @@ impl FlashNextSpeculation {
     /// chance for each draft: a DFlash2 drafter's selector, and GitHub #833
     /// an MTP head scoring a draft vocabulary, its pick's share of the rows.
     pub fn draft_length(&self) -> DraftLength {
-        let states_chances = match self.backend {
+        if self.narrow_rounds() { self.draft_length } else { DraftLength::new(0) }
+    }
+
+    /// Whether this load's drafter states a chance for each draft, so that
+    /// its rounds may verify fewer drafts than their width's window, and its
+    /// leaf captures a verify graph pair at each narrower window too, at any
+    /// column cost (`kernel/src/flash_next/speculative.cu` `narrow_rounds`):
+    /// DFlash2 (GitHub #829) and the MTP head on a draft vocabulary (GitHub
+    /// #833); not the whole head, nor a test's fake drafter.
+    pub fn narrow_rounds(&self) -> bool {
+        match self.backend {
             SpeculativeBackend::Dflash2 => true,
             SpeculativeBackend::Mtp => self.draft_vocab.is_some(),
-            _ => false,
-        };
-        if states_chances { self.draft_length } else { DraftLength::new(0) }
+            SpeculativeBackend::VerifyOnly => false,
+        }
+    }
+
+    /// The narrower windows, `(width, window)`, a load of `lanes` lanes
+    /// captures a verify graph pair for: each width's windows below its own
+    /// ([`Self::window`]), where its rounds may be narrower
+    /// ([`Self::narrow_rounds`]).
+    pub fn narrow_windows(&self, lanes: u32) -> impl Iterator<Item = (u32, u32)> {
+        let this = *self;
+        (1..=lanes)
+            .filter(move |_| this.narrow_rounds())
+            .flat_map(move |width| (1..this.window(width)).map(move |window| (width, window)))
+    }
+
+    /// The plan's `draft_length_graphs` line at `lanes` lanes (the review of
+    /// #810): the narrower windows' graph pairs, each its pass's rows
+    /// (`width * (window + 1)`) at [`DRAFT_LENGTH_GRAPH_ROW_BYTES`], in whole
+    /// pages of [`DRAFT_LENGTH_GRAPHS_PAGE_BYTES`]; 0 where there are none.
+    pub fn draft_length_graph_bytes(&self, lanes: u32) -> u64 {
+        let rows: u64 = self.narrow_windows(lanes).map(|(width, window)| u64::from(width) * u64::from(window + 1)).sum();
+        (rows * DRAFT_LENGTH_GRAPH_ROW_BYTES).div_ceil(DRAFT_LENGTH_GRAPHS_PAGE_BYTES) * DRAFT_LENGTH_GRAPHS_PAGE_BYTES
     }
 
     /// This speculation with the drafter's head on `draft_vocab` (GitHub
@@ -1356,6 +1396,33 @@ mod tests {
         assert!(!mtp.with_draft_vocab(Some(list)).with_draft_length(DraftLength::new(0)).draft_length().chooses());
         let fake = FlashNextSpeculation::new(SpeculativeBackend::VerifyOnly, 3, 0).unwrap().with_draft_vocab(Some(list));
         assert!(!fake.draft_length().chooses(), "a fake drafter verifies what it is handed");
+    }
+
+    /// The review of #810: the verify graph pairs a load captures at each
+    /// width's narrower windows are planned, a line of the VRAM plan. The RTX
+    /// 5090 measured a DFlash2 load at 7 drafts and 8 lanes to hold 12 pairs
+    /// against 4 at the default 8 rows, about 10 MiB more, and 43 against 8
+    /// at 32 rows, 179 MiB more (finding
+    /// 2026-12-05-qwen4-35b-a3bs-dflash2-draft-length): the line holds at
+    /// least that, and not far more. The MTP head on a draft vocabulary has
+    /// them too, at a column cost of 0 as well, which the leaf captures
+    /// alike; the whole head and a test's fake drafter none.
+    #[test]
+    fn the_draft_length_graphs_are_planned_for_every_narrower_window_a_load_captures() {
+        let dflash2 = |rows| FlashNextSpeculation::new(SpeculativeBackend::Dflash2, 7, rows).unwrap();
+        assert_eq!(dflash2(0).narrow_windows(8).count(), 12 - 4);
+        assert_eq!(dflash2(32).narrow_windows(8).count(), 43 - 8);
+        let bytes = |s: FlashNextSpeculation| s.draft_length_graph_bytes(8);
+        let mib = 1u64 << 20;
+        assert!((10 * mib..=16 * mib).contains(&bytes(dflash2(0))), "{}", bytes(dflash2(0)));
+        assert!((179 * mib..=192 * mib).contains(&bytes(dflash2(32))), "{}", bytes(dflash2(32)));
+        assert_eq!(bytes(dflash2(0).with_draft_length(DraftLength::new(0))), bytes(dflash2(0)), "captured at any cost");
+        let list = crate::draft_vocab::DraftVocab::of_model("qwen4-35b-a3b", 248_320).unwrap().expect("Qwen4-35B-A3B's list");
+        let head = FlashNextSpeculation::new(SpeculativeBackend::Mtp, 2, 0).unwrap();
+        assert_eq!(head.with_draft_vocab(Some(list)).narrow_windows(8).collect::<Vec<_>>(), [(1, 1), (2, 1)]);
+        assert!(bytes(head.with_draft_vocab(Some(list))) > 0);
+        assert_eq!(bytes(head), 0, "the whole head keeps its window");
+        assert_eq!(bytes(FlashNextSpeculation::new(SpeculativeBackend::VerifyOnly, 3, 0).unwrap()), 0);
     }
 
     /// GitHub #833: an MTP head on a draft vocabulary stops its chain where

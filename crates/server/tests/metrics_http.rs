@@ -630,9 +630,10 @@ async fn labels_stay_within_the_bounded_sets() {
     .collect();
     assert_eq!(names, expected, "{text}");
 
-    /// The plan's sixteen lines, in the plan's own spellings (ADR 0030;
+    /// The plan's seventeen lines, in the plan's own spellings (ADR 0030;
     /// GitHub #339 added `trellis_workspace`, #509 `trellis_dense`, #650
-    /// `tma_descriptors`, #714 `mixed_graphs`), then Flash-Next's
+    /// `tma_descriptors`, #714 `mixed_graphs`, the review of #810
+    /// `draft_length_graphs`), then Flash-Next's
     /// two and the image model's condition budget.
     const VRAM_LINES: &[&str] = &[
         "weights",
@@ -647,6 +648,7 @@ async fn labels_stay_within_the_bounded_sets() {
         "verify_round",
         "drafter_round",
         "mixed_graphs",
+        "draft_length_graphs",
         "lane_state",
         "retained_slots",
         "hq_residual_window",
