@@ -95,6 +95,15 @@ attention row for row the same there), handed back the same texts and drafts, bi
 the 16 texts at one, two and three lanes in BF16 KV and one lane under hq-e8-2b (`qwen4_mtp_lengths` digests). Chunking
 `fc_hidden`'s 12 stacks into GEMV calls would take 16.4 to about 8 us and move the drafts' bits: not done.
 
+**After** (the release server of 0cf8126f, the same capture with the chain stop off so that no conditional node is
+traced; nsys's node trace stalled a start whose commit graphs hold them, which start and serve in 15 s without the
+profiler): the alignment 280.1 us (298.8 before: the head over one row 101.2, its experts 25.9, its
+hyper-connections 24.5) and a chain step 237.1 (238.7), each with the head's chance pass, 4.6 us a step (14.2 in its
+first form); the commit graph spans 578 us (595). The head stays 2.10 tokens a round with the chain stop off. Served
+without the profiler, three greedy requests of 256 tokens: 365 verify rounds and 650 drafts verified with the chain
+stop and the rule, against 360 and 710 before, 403 and 408 drafts taken; the whole n-gram table in RAM in both
+(`ignis.ngram.hot_rows` `whole_table`).
+
 ## Conclusions
 
 - The head's cost a round is mostly its verified columns (0.109 of a 1-draft round each) and chain steps (0.066):
@@ -104,8 +113,10 @@ the 16 texts at one, two and three lanes in BF16 KV and one lane under hq-e8-2b 
   0.075, where the head's own measures 0.109 and would give 1.8%); the window stays 2 (3 is not faster).
 - The other engine's binned cut is no better than today on this head; it stays a measurement's arm.
 - The alignment's layer past the attention on the last committed column keeps the drafts bit for bit and takes
-  about 25 us off a one-lane commit and 35 off a two-lane one; the head's experts gain that much and no more without
-  a new expert format.
+  about 23 us off a one-lane alignment (18.7 with the chance pass it now pays); the head's experts gain that much
+  (38.5 to 25.9 us) and no more without a new expert format.
+- A served build whose commit graphs hold conditional nodes is profiled with `--spec-draft-column-cost 0` (no
+  chain stop) or a graph-level trace: the node trace stalled its start.
 - Not adopted: the head's experts on 2 bits (the other engine's): a new conversion of the head whose cost in
   accepted drafts is unmeasured. Its ceiling is the head's routed experts' whole kernel time, 63 us of a 2-draft
   round's commit at one lane (38.5 in the alignment, 24.5 in the chain step) before this change; fewer bits take
@@ -115,10 +126,11 @@ the 16 texts at one, two and three lanes in BF16 KV and one lane under hq-e8-2b 
 
 - Served speed: #811's command on the release pair (`.scratch/810/exes/833-0-278b6112.exe` and the after build).
 - The head's chain stop timed untraced; the replay assumes a skipped step and column save what they cost traced.
-- Flash-Next's real artifact: the gathered alignment is on there (same bits by construction, held on Qwen4-35B-A3B);
-  the rule and the chain stop are not (its head states no chance).
+- Flash-Next's real artifact: the gathered alignment is on there (its device code changed; same bits by
+  construction, held on Qwen4-35B-A3B only); the rule and the chain stop are not (its head states no chance).
+- The served rounds' time: the counters above are untimed; #811's command on the release pair decides.
 
 ## Raw material
 
-`.scratch/833/` in the worktree that ran them: `design.md`, `mtp_stages.py`, `replay.py`, `nsys-0/` (trace CSVs only;
-the captures, which embed the environment, deleted), `calib-1/`, `calib-3/`, `../baseline/833/`.
+`.scratch/833/` in the worktree that ran them: `design.md`, `mtp_stages.py`, `replay.py`, `nsys-0/`, `nsys-2/` (trace CSVs only;
+the captures, which embed the environment, deleted), `calib-1/`, `calib-3/`, `start-*/`, `../baseline/833/`.
