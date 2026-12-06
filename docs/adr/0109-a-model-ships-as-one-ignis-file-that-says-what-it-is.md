@@ -16,6 +16,11 @@ before (ADR 0002), and the published models move later.
 - **A file that holds only parts loaded on their own may be absent** while they are off (the MTP head, the vision
   encoder), so the text model can be downloaded alone. A part that is asked for is refused by its file's name, before
   anything is loaded.
+- **Such a part can come later, in a file of its own beside the model's**, as Qwen4-35B-A3B's DFlash2 drafter, made
+  after its model was published (#818). The file names the model it is added to, hash included, and holds its own index of
+  the parts it adds; a reader looks for it under `<model>.<part>.ignis` when the model's index has no such part. So
+  whoever has the model downloads the new part alone, and the model's file, its hash and the state it names stay as
+  they are. The file requires a feature, so an older ignis refuses it by name.
 - **A start checks the index and the sizes, and costs no time.** A command checks every byte. The hash that names the
   model in retained state is recorded in the index, so nothing is hashed at start.
 - **The model's hash covers its own parts, not those loaded on their own** (the MTP head, the vision encoder), so a
@@ -31,3 +36,5 @@ before (ADR 0002), and the published models move later.
   before a load.
 - **The index repeated in every piece**: any copy could be edited, and they would then disagree. A piece names the
   file that holds the one index instead.
+- **A part that comes later, written into the model's file**: whoever has the model would download it again, and a
+  file that was checked would change under them.

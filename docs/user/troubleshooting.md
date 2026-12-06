@@ -260,7 +260,11 @@ own names, at their own sizes. The refusal names the file: copy or download it
 again. One that names the `mtp` or the `vision` part also goes away with that
 part off (`--spec-backend off`, `--vision-enabled false`). A refusal that names a
 feature this ignis does not have, or a newer version of the format, means the
-file needs a newer ignis. If a model starts and answers wrongly,
+file needs a newer ignis. A file of
+[added parts](concepts/models-and-artifacts.md#a-ignis-model), such as
+`qwen4_35b_a3b.dflash2.ignis`, is not a model: a start given it in place of the
+model's file is refused, naming it; point `--model-artifact` at the model's
+file beside it. If a model starts and answers wrongly,
 `ignis-artifact-file check <file>` reads every byte and names the damaged part.
 
 ### `--qwen435ba3b-spec-backend dflash2` on Qwen4-35B-A3B: name its window
@@ -275,7 +279,8 @@ change that names it so is refused naming the same flags. A start or a switch
 whose drafter file is missing, incomplete or another model's is refused before
 anything loads, as `ignis.model.dflash2_drafter_refused`, naming the file: put
 `qwen4_35b_a3b_dflash2_nvfp4-v2.ninfer` beside the artifact, use a `.ignis`
-file that holds the `dflash2` part, or draft with the head
+file that holds the `dflash2` part, put `qwen4_35b_a3b.dflash2.ignis` beside a
+`.ignis` file without one, or draft with the head
 ([Qwen4-35B-A3B's two drafters](concepts/speculative-decoding.md#qwen4-35b-a3bs-two-drafters)).
 
 ### `… is already being downloaded into …, by … (process …)`

@@ -502,8 +502,11 @@ ignis-server --qwen435ba3b-spec-backend dflash2 --qwen435ba3b-spec-draft-tokens 
 ```
 
 DFlash2 here is the model publisher's drafter, converted to NVFP4 by ignis, in a
-file of its own beside the artifact, `qwen4_35b_a3b_dflash2_nvfp4-v2.ninfer`, or
-the `dflash2` part of a `.ignis` file that holds it. Nothing downloads it yet. A
+file of its own beside the artifact, `qwen4_35b_a3b_dflash2_nvfp4-v2.ninfer`,
+the `dflash2` part of a `.ignis` file that holds it, or, beside a `.ignis` file
+that does not, `qwen4_35b_a3b.dflash2.ignis`, which adds the part to it
+([a part that comes later](models-and-artifacts.md#a-ignis-model)). Nothing
+downloads it yet. A
 load that does not draft with it never opens the file and spends no memory on
 it; one that does refuses, by name, a drafter that is missing, incomplete or
 another model's, before the model's checksum is read and anything loads

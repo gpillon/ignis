@@ -621,7 +621,8 @@ Several artifacts share one **model family**.
 One section of a `.ignis` model, listed by its index with its version, its date
 and its hash: the text model, the n-gram table, the MTP head, the vision
 encoder. Either the model's own, always loaded with it, or loaded only when it
-is asked for (ADR 0109).
+is asked for (ADR 0109); one of these may come later, in a file of added parts
+beside the model's.
 _Avoid_: piece (one of the files a model is cut into, whatever it holds)
 
 **Body format**:

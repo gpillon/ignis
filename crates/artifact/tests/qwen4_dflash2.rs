@@ -5,13 +5,13 @@
 //! other values than the published drafter's wherever no shape tells them.
 //! It is packed beside the reduced model of `qwen4_converter_fixture.rs`,
 //! held to it, bound and placed on a CPU device; then repacked as a part of
-//! the model's `.ignis` file.
+//! the model's `.ignis` file, or added beside a `.ignis` file that has none.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use ignis_artifact::flash_next::{self, dflash2, FlashNextGeometry, QWEN4_35B_A3B_MODEL_ID};
-use ignis_artifact::ignis::pack::{repack, Layout, Repack};
+use ignis_artifact::ignis::pack::{add, repack, Add, Layout, Repack};
 use ignis_artifact::packer::{pack, sidecar_path, PackOptions, PackOutcome};
 use ignis_artifact::{materialize, CpuDevice, Reader};
 
@@ -140,6 +140,63 @@ fn the_drafter_is_a_part_of_its_own_that_a_load_without_it_never_needs() {
     let without = repacked("bare.ignis", Vec::new());
     let err = refusal(&without);
     assert!(err.contains("no dflash2 part"), "{err}");
+}
+
+/// GitHub #818 (ADR 0109): a model whose `.ignis` file has no drafter, as
+/// the one published, gets it in a file of its own beside it,
+/// `<model>.dflash2.ignis`, which a load that drafts with DFlash2 finds:
+/// whoever has the model downloads that file alone. The model's file and the
+/// hash its state is named by stay as they were; without the added file the
+/// model opens and binds, and the drafter is refused naming it. A drafter is
+/// added only to the model of the main container it is pinned to.
+#[test]
+fn a_drafter_added_beside_a_model_file_without_one_loads_from_its_own_file() {
+    let (scratch, main, drafter) = packed("added");
+    let options = Repack { main: main.clone(), companions: Vec::new(), smallest_card_gb: 32, version: 1, date: "2026-12-05".into() };
+    let model = repack(&options, &scratch.0.join("qwen4.ignis"), Layout::One, &mut |_| {}).unwrap();
+    let (before, hash) = (std::fs::read(&model).unwrap(), Reader::open(&model).unwrap().content_hash());
+    assert!(refusal(&model).contains("no dflash2 part"));
+
+    let adding = |model: &Path, main: &Path| {
+        let options = Add {
+            model: model.to_path_buf(),
+            main: main.to_path_buf(),
+            part: dflash2::PART.into(),
+            companion: drafter.clone(),
+            version: 1,
+            date: "2026-12-06".into(),
+        };
+        add(&options, &mut |_| {})
+    };
+    let added = adding(&model, &main).unwrap();
+    assert_eq!(added, scratch.0.join("qwen4.dflash2.ignis"));
+    assert!(std::fs::read(&model).unwrap() == before, "the model's file is as it was");
+    let target = {
+        let reader = Reader::open(&model).unwrap();
+        assert_eq!(reader.content_hash(), hash);
+        let target = FlashNextGeometry::of(&reader).unwrap();
+        let opened = dflash2::open(&model, &reader, &target).expect("the drafter loads from the file beside the model");
+        let own = dflash2::open(&main, &Reader::open(&main).unwrap(), &target).unwrap();
+        assert_eq!(opened.reader.identity(), own.reader.identity());
+        assert_eq!((&opened.geometry, opened.device_bytes()), (&own.geometry, own.device_bytes()));
+        target
+    };
+
+    std::fs::remove_file(&added).unwrap();
+    let reader = Reader::open(&model).expect("a model whose drafter's file is not there still opens");
+    flash_next::bind_as(&reader, QWEN4_35B_A3B_MODEL_ID, &target).expect("and binds, without the drafter");
+    let err = refusal(&model);
+    assert!(err.contains("qwen4.dflash2.ignis") && err.contains("no dflash2 part"), "{err}");
+
+    // The drafter is pinned to the reduced Qwen4: a model of another main container does not take it.
+    let flash_next = flash_next::fixture::build("dflash2-added").unwrap();
+    let other = flash_next.as_ignis("other", Layout::One).unwrap();
+    let err = adding(&other, &flash_next.path).unwrap_err().to_string();
+    assert!(err.contains("the dflash2 companion is pinned to another main container"), "{err}");
+    let err = adding(&other, &main).unwrap_err().to_string();
+    assert!(err.contains("reduced-v2.ninfer is not the model of other.ignis"), "{err}");
+    assert!(!other.with_file_name("other.dflash2.ignis").exists());
+    drop(scratch);
 }
 
 /// What is beside the model under its drafter's name and is not its drafter,

@@ -1,5 +1,6 @@
 //! Writing `.ignis` files: a `.ninfer` model repacked, a model's files joined
-//! into one or split into several, their bytes checked, their metadata edited.
+//! into one or split into several, a part added beside a model's file in a
+//! file of its own, their bytes checked, their metadata edited.
 //!
 //! An object's bytes are copied as they are and in the index's order, so a
 //! model says the same of itself whatever files it is in: only where its
@@ -14,8 +15,8 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::{
-    check_metadata, file_name, hex, payload_after, places, Card, Header, ModelName, Part, EXPERT_TRAFFIC, MAGIC,
-    PREFIX_BYTES, RECORD_PART, SMALLEST_CARD, VERSION,
+    check_metadata, file_name, hex, payload_after, places, read as read_files, Card, Header, ModelName, Part, ADDED_PARTS,
+    EXPERT_TRAFFIC, MAGIC, PREFIX_BYTES, RECORD_PART, SMALLEST_CARD, VERSION,
 };
 use crate::flash_next::check_companion_pair;
 use crate::packer::sidecar_path;
@@ -60,6 +61,23 @@ pub struct Repack {
     pub date: String,
 }
 
+/// A companion container to add to a `.ignis` model whose file has no such
+/// part, in a file of its own beside the model's.
+#[derive(Debug, Clone)]
+pub struct Add {
+    /// Any file of the model.
+    pub model: PathBuf,
+    /// The `.ninfer` main container the model was repacked from, which the
+    /// companion is pinned to.
+    pub main: PathBuf,
+    /// The part's name, and the companion that holds it.
+    pub part: String,
+    pub companion: PathBuf,
+    /// The part's version, and the day it is from (`YYYY-MM-DD`).
+    pub version: u64,
+    pub date: String,
+}
+
 /// The parts of a `.ninfer` main container, by what its objects' names say:
 /// the n-gram table, the 27B's drafters and vision tower, the image model's
 /// units; the rest, the frontend included, is the text model's.
@@ -77,6 +95,8 @@ struct Content<'a> {
     metadata: Map<String, Value>,
     parts: Vec<Part>,
     objects: Vec<(usize, Object, &'a [u8])>,
+    /// The model a file of added parts belongs to; `None` for a model.
+    added_to: Option<ModelName>,
 }
 
 impl<'a> Content<'a> {
@@ -126,6 +146,7 @@ pub fn repack(options: &Repack, out: &Path, layout: Layout, progress: &mut dyn F
         metadata: Map::from_iter([(SMALLEST_CARD.to_owned(), json!(options.smallest_card_gb))]),
         parts: Vec::new(),
         objects: Vec::new(),
+        added_to: None,
     };
     for object in main.objects() {
         let part = content.part(part_of(object.name()), of, None);
@@ -163,17 +184,118 @@ pub fn rewrite(path: &Path, out: &Path, layout: Layout, progress: &mut dyn FnMut
         .iter()
         .map(|(part, object)| Ok((*part, object.clone(), reader.payload_at(object)?.data)))
         .collect::<Result<_>>()?;
-    let content =
-        Content { identity: reader.identity().clone(), metadata: model.metadata().clone(), parts: model.parts().to_vec(), objects };
+    let content = Content {
+        identity: reader.identity().clone(),
+        metadata: model.metadata().clone(),
+        parts: model.parts().to_vec(),
+        objects,
+        added_to: None,
+    };
     write(content, out, layout, progress)
 }
 
-/// Check every byte of the model that the `.ignis` file at `path` is one of
-/// against its parts' hashes. Returns the parts whose bytes are not theirs; one
+/// Add the companion of `options` to the `.ignis` model whose file has no such
+/// part, in a file of its own beside the model's first file, under the name a
+/// load looks for it by (`<model>.<part>.ignis`), with what the companion's
+/// sidecar records: the model's files are left as they are. The companion is
+/// held to the `.ninfer` main container it is pinned to, and that container
+/// to the model, by the hash of the parts it was repacked into. Returns the
+/// file.
+pub fn add(options: &Add, progress: &mut dyn FnMut(&str)) -> Result<PathBuf> {
+    check_date(&options.date)?;
+    let name = options.part.as_str();
+    let plain = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if !plain || name == RECORD_PART {
+        return Err(fail(format!("{name:?} cannot name an added part")));
+    }
+    let (model, _) = read_files(&options.model)?;
+    let of = file_name(&options.model);
+    if model.is_added() {
+        return Err(fail(format!("{of} holds added parts: give a file of the model")));
+    }
+    if model.parts().iter().any(|part| part.name == name) {
+        return Err(fail(format!("{of} holds its {name} part already")));
+    }
+    let out = model.added_path(name);
+    if out.exists() {
+        return Err(fail(format!("{} is there already", out.display())));
+    }
+
+    let main = open_ninfer(&options.main)?;
+    let companion = open_ninfer(&options.companion)?;
+    let record = read(&sidecar_of(&options.companion)?)?;
+    let pin: Value = serde_json::from_slice(&record).map_err(|e| fail(format!("{}'s sidecar: {e}", file_name(&options.companion))))?;
+    check_companion_pair(&pin, &main, name)?;
+    let repacked = repacked_name(&main, progress)?;
+    if repacked != *model.name() {
+        return Err(fail(format!(
+            "{} is not the model of {of}: repacked, it would be {repacked}, and the model is {}",
+            file_name(&options.main),
+            model.name()
+        )));
+    }
+
+    let of_part = (options.version, options.date.as_str());
+    let mut content = Content {
+        identity: ArtifactIdentity { model_id: model.name().model_id.clone(), weights_id: model.name().weights_id.clone() },
+        metadata: Map::new(),
+        parts: Vec::new(),
+        objects: Vec::new(),
+        added_to: Some(model.name().clone()),
+    };
+    let part = content.part(name, of_part, Some(companion.identity().clone()));
+    for object in companion.objects() {
+        content.add(part, object.clone(), companion.payload_at(object)?.data);
+    }
+    let of_record = ArtifactIdentity { model_id: format!("{}-record", content.identity.model_id), weights_id: content.identity.weights_id.clone() };
+    let part = content.part(RECORD_PART, of_part, Some(of_record));
+    content.add(part, resource(&format!("record/{name}.json"), &record), &record);
+    write(content, &out, Layout::One, progress)
+}
+
+/// The name of the model `main` repacks into: the hash of its own parts,
+/// which reads every byte of it.
+fn repacked_name(main: &Reader, progress: &mut dyn FnMut(&str)) -> Result<ModelName> {
+    let mut parts: Vec<(String, Sha256)> = Vec::new();
+    let (mut read, total) = (0u64, main.objects().iter().map(Object::bytes).sum::<u64>());
+    for object in main.objects() {
+        let name = part_of(object.name());
+        let at = match parts.iter().position(|(part, _)| part == name) {
+            Some(at) => at,
+            None => {
+                parts.push((name.to_owned(), Sha256::new()));
+                parts.len() - 1
+            }
+        };
+        hash_object(&mut parts[at].1, object, main.payload_at(object)?.data, |_| Ok(()))?;
+        if (read + object.bytes()) >> 30 != read >> 30 {
+            progress(&format!("{} of {total} bytes of {} read", read + object.bytes(), main.identity().model_id));
+        }
+        read += object.bytes();
+    }
+    let unnamed = ModelName { model_id: String::new(), weights_id: String::new(), hash: String::new() };
+    let parts: Vec<Part> = parts
+        .into_iter()
+        .map(|(name, hash)| Part {
+            name,
+            version: 1,
+            date: String::new(),
+            model: unnamed.clone(),
+            identity: None,
+            bytes: 0,
+            sha256: hex(&hash.finalize()),
+        })
+        .collect();
+    Ok(ModelName::of(main.identity(), &parts))
+}
+
+/// Check every byte of the model that the `.ignis` file at `path` is one of,
+/// or of the added parts it holds, against its parts' hashes. Returns the parts whose bytes are not theirs; one
 /// with a missing file is told to `progress` and not checked.
 pub fn verify(path: &Path, progress: &mut dyn FnMut(&str)) -> Result<Vec<String>> {
-    let reader = Reader::open(path)?;
-    let model = reader.model().ok_or_else(|| fail(format!("{} is not a .ignis file", file_name(path))))?;
+    let (model, files) = read_files(path)?;
+    let identity = ArtifactIdentity { model_id: model.name().model_id.clone(), weights_id: model.name().weights_id.clone() };
+    let reader = model.reader(&files, |_| true, identity, &model.name().hash)?;
     let mut hashes = vec![Sha256::new(); model.parts().len()];
     for (part, object) in model.objects() {
         hash_object(&mut hashes[*part], object, reader.payload_at(object)?.data, |_| Ok(()))?;
@@ -289,7 +411,7 @@ fn write(mut content: Content, out: &Path, layout: Layout, progress: &mut dyn Fn
     }
 
     // Then what the files say of themselves.
-    let model = ModelName::of(&content.identity, &content.parts);
+    let model = content.added_to.clone().unwrap_or_else(|| ModelName::of(&content.identity, &content.parts));
     for part in &mut content.parts {
         part.model = model.clone();
     }
@@ -367,7 +489,8 @@ fn index(content: &Content, placed: &[(u64, usize)]) -> String {
         })
         .collect();
     let parts: Vec<Value> = content.parts.iter().map(Part::value).collect();
-    json!({"requires": [], "metadata": content.metadata, "parts": parts, "objects": objects}).to_string()
+    let requires: Vec<&str> = content.added_to.iter().map(|_| ADDED_PARTS).collect();
+    json!({"requires": requires, "metadata": content.metadata, "parts": parts, "objects": objects}).to_string()
 }
 
 /// Write a file's header, its first `payload` bytes, and flush the file.

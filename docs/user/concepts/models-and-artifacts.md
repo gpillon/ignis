@@ -66,6 +66,13 @@ ignis tells the two apart by what is in the file, not by its name.
   and encoder come as separate containers in `.ninfer`, the file that holds only
   such a part can stay undownloaded: the text model runs without it, and a start
   that turns the part on names the missing file.
+- **A part that comes later.** A part loaded on its own that the model's file
+  does not hold, such as Qwen4-35B-A3B's DFlash2 drafter, can come in a file of
+  its own beside it, named after the model's file: `qwen4_35b_a3b.dflash2.ignis`
+  beside `qwen4_35b_a3b.ignis`. Whoever has the model downloads that file alone,
+  and the model's file stays as it is. ignis looks for it when the part is
+  turned on, and refuses by its name one that is another model's; given to
+  `--model-artifact` in place of the model, it is refused too.
 - **What a start checks.** It reads the model's index and the size of each file,
   which takes no time, and refuses by its name a file that is incomplete, another
   model's, or needed and missing. It does not read every byte:
@@ -80,7 +87,8 @@ never converts the weights again:
 | `repack --main model.ninfer --part mtp=head.ninfer --smallest-card 32 --date 2026-12-04 --out model.ignis` | makes a `.ignis` of a `.ninfer` model and its companions |
 | `split model.ignis --out cut.ignis --piece-mib 4096` | writes it in pieces of at most 4 GiB; `--parts` writes a file for each part |
 | `join cut-00001-of-00003.ignis --out model.ignis` | writes one file again |
-| `check model.ignis` | reads every byte and names the damaged parts |
+| `add model.ignis --part dflash2=drafter.ninfer --main model.ninfer --date 2026-12-06` | writes a part the model's file lacks in a file of its own beside it, `model.dflash2.ignis`, from the companion and the `.ninfer` it is pinned to, which must be the model's |
+| `check model.ignis` | reads every byte and names the damaged parts, of a model or of a file of added parts |
 | `set model.ignis smallest_card_gb 16` | changes the metadata in place |
 
 A piece is never smaller than the model's largest tensor, such as Flash-Next's
@@ -211,7 +219,8 @@ A conversation's next turn reads only what is new
 ([prompt reuse](kv-cache-and-prompt-reuse.md)). Speculative decoding uses the model's
 [own MTP head](speculative-decoding.md#mtp-for-qwen4-35b-a3b), or, for its
 [DFlash2 drafter](speculative-decoding.md#qwen4-35b-a3bs-two-drafters), the
-drafter's own file beside the artifact or its `.ignis` file's `dflash2` part.
+drafter's own file beside the artifact, its `.ignis` file's `dflash2` part, or
+`qwen4_35b_a3b.dflash2.ignis` beside a `.ignis` file without one.
 
 Its settings are its own: a flag, an env var or a config section named
 `qwen435ba3b` sets a field for it alone

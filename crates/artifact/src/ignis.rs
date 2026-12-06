@@ -8,7 +8,10 @@
 //! model leads to the others, and [`open`] holds them all to each other from
 //! their headers and sizes alone, before a byte of a weight is read. A file
 //! that holds only parts loaded on their own may be absent until one is asked
-//! for.
+//! for. Such a part may also come later, in a file of **added parts** of its
+//! own beside the model's (GitHub #818): it names the model it belongs to, and
+//! is looked for under `<model>.<part>.ignis` when the model's index has no
+//! such part.
 //!
 //! [`Reader::open`] comes here for a file with this module's magic, and what
 //! it returns is the reader a `.ninfer` gives. [`pack`] writes, joins, splits
@@ -40,8 +43,12 @@ pub(crate) const VERSION: u32 = 1;
 /// and where the objects start.
 pub(crate) const PREFIX_BYTES: u64 = 32;
 
-/// The features an index may require of its reader: none exists yet.
-const FEATURES: [&str; 0] = [];
+/// The feature of a file of added parts: its parts belong to a model whose
+/// index is in another file, which its card names.
+pub(crate) const ADDED_PARTS: &str = "added-parts";
+
+/// The features an index may require of its reader.
+const FEATURES: [&str; 1] = [ADDED_PARTS];
 
 /// The metadata every load needs: the memory, in GB, of the smallest card the
 /// model is for.
@@ -284,6 +291,12 @@ pub struct Model {
     objects: Vec<(usize, Object)>,
     /// Where the first file's payload starts.
     payload: u64,
+    /// Whether the file holds added parts, not a model.
+    added: bool,
+    /// The first file, and its name in the card: an added part is looked for
+    /// beside it, under that name's.
+    first: PathBuf,
+    first_name: String,
 }
 
 impl Model {
@@ -292,13 +305,17 @@ impl Model {
     /// what says so.
     fn read(value: &Value, first: &Header, headers: &[std::result::Result<Header, String>], places: &[Place]) -> Result<Self> {
         let of = file_name(&places[0].path);
-        for feature in list(value, "requires", &of)? {
+        let requires = list(value, "requires", &of)?;
+        for feature in requires {
             if !FEATURES.iter().any(|known| feature == known) {
                 return Err(fail(format!("{of} needs {feature}, a feature this ignis does not have")));
             }
         }
+        let added = requires.iter().any(|feature| feature == ADDED_PARTS);
         let metadata = member(value, "metadata", &of)?.as_object().cloned().unwrap_or_default();
-        check_metadata(&metadata, &of)?;
+        if !added {
+            check_metadata(&metadata, &of)?;
+        }
 
         let name = first.card.model.clone();
         let parts: Vec<Part> =
@@ -310,9 +327,14 @@ impl Model {
             if part.model != name {
                 return Err(fail(format!("the {} part belongs to another model: {}, not {name}", part.name, part.model)));
             }
+            if added && part.identity.is_none() {
+                return Err(fail(format!("{of} adds the {} part, which is the model's own: an added part is one loaded on its own", part.name)));
+            }
         }
+        // The hash of an added file's model is over parts it does not hold:
+        // the model's file holds it to them.
         let identity = ArtifactIdentity { model_id: name.model_id.clone(), weights_id: name.weights_id.clone() };
-        if ModelName::of(&identity, &parts) != name {
+        if !added && ModelName::of(&identity, &parts) != name {
             return Err(fail(format!("{of}: the model's hash is not its parts'")));
         }
 
@@ -346,7 +368,8 @@ impl Model {
                 return Err(fail(format!("the {} part is incomplete: the index places {held} of its {} bytes", part.name, part.bytes)));
             }
         }
-        Ok(Self { name, metadata, parts, missing, objects, payload: first.payload })
+        let (first_path, first_name) = (places[0].path.clone(), first.card.files[0].0.clone());
+        Ok(Self { name, metadata, parts, missing, objects, payload: first.payload, added, first: first_path, first_name })
     }
 
     pub fn name(&self) -> &ModelName {
@@ -401,21 +424,73 @@ impl Model {
         })
     }
 
-    /// [`Reader::part`].
+    /// [`Reader::part`]: from the model's own files, or else from the file
+    /// of added parts beside them that is named for it.
     pub(crate) fn part(self: &Arc<Self>, name: &str, files: &Arc<MappedFiles>) -> Result<Reader> {
         let part = self.parts.iter().zip(&self.missing).find(|(part, _)| part.name == name);
         match part.and_then(|(part, missing)| Some((part, missing, part.identity.clone()?))) {
             Some((_, Some(file), _)) => Err(fail(format!("the {name} part is not all there: {file}"))),
             Some((part, None, identity)) => self.reader(files, |other| other.name == name, identity, &part.sha256),
-            None => Err(fail(format!("the model's file has no {name} part: {}", self.name))),
+            None if self.added || part.is_some() => {
+                Err(fail(format!("{} holds no {name} part loaded on its own: {}", self.first_name, self.name)))
+            }
+            None => self.added_part(name),
         }
+    }
+
+    /// Where the part `name` is looked for when the model's index has none:
+    /// beside its first file, under the model's own name for that file.
+    pub(crate) fn added_path(&self, name: &str) -> PathBuf {
+        let stem = self.first_name.strip_suffix(".ignis").unwrap_or(&self.first_name);
+        self.first.with_file_name(format!("{stem}.{name}.ignis"))
+    }
+
+    /// The part `name` from the file of added parts beside the model,
+    /// refused by that file's name when it is not there, when it is not a
+    /// file of added parts or is another model's, or holds no such part.
+    fn added_part(&self, name: &str) -> Result<Reader> {
+        let path = self.added_path(name);
+        let label = file_name(&path);
+        if !path.exists() {
+            return Err(fail(format!("the model's file has no {name} part, and {label} is not beside it: {}", self.name)));
+        }
+        let (added, files) = read(&path).map_err(|e| fail(format!("{label}: {e}")))?;
+        if !added.added {
+            return Err(fail(format!("{label} is not a file of parts added to a model")));
+        }
+        if added.name != self.name {
+            return Err(fail(format!("{label} belongs to another model: {}, not {}", added.name, self.name)));
+        }
+        added.part(name, &files)
+    }
+
+    /// Whether the file holds parts added to a model, not a model.
+    pub(crate) fn is_added(&self) -> bool {
+        self.added
     }
 }
 
 /// Open the model the `.ignis` file at `path` is one of, whichever it is: the
 /// files are held to each other from their headers and sizes, and the reader
-/// is of the model's own parts ([`Reader::part`] gives the others).
+/// is of the model's own parts ([`Reader::part`] gives the others). A file of
+/// added parts is refused by its name: it is no model.
 pub fn open(path: &Path) -> Result<Reader> {
+    let (model, files) = read(path)?;
+    if model.added {
+        return Err(fail(format!(
+            "{} holds parts added to the model {}, and is not the model: load the model's own file, beside which it is found",
+            file_name(path),
+            model.name
+        )));
+    }
+    let identity = ArtifactIdentity { model_id: model.name.model_id.clone(), weights_id: model.name.weights_id.clone() };
+    model.reader(&files, |part| part.identity.is_none(), identity, &model.name.hash)
+}
+
+/// The index of the files that the `.ignis` file at `path` is one of, a
+/// model's or added parts', and those files mapped: held to each other from
+/// their headers and sizes.
+pub(crate) fn read(path: &Path) -> Result<(Arc<Model>, Arc<MappedFiles>)> {
     let given = Header::read(path)?;
     let places = given.places(path)?;
     let mut headers = Vec::with_capacity(places.len());
@@ -455,9 +530,8 @@ pub fn open(path: &Path) -> Result<Reader> {
     let first = headers[0].as_ref().map_err(fail)?;
     let index = first.index(&places[0].path)?;
     let model = Arc::new(Model::read(&index, first, &headers, &places)?);
-    let identity = ArtifactIdentity { model_id: model.name.model_id.clone(), weights_id: model.name.weights_id.clone() };
     let files = Arc::new(MappedFiles::open(Place::present(places))?);
-    model.reader(&files, |part| part.identity.is_none(), identity, &model.name.hash)
+    Ok((model, files))
 }
 
 /// What the experts of `main`'s model were used for in its calibration, as

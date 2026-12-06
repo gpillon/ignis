@@ -7,7 +7,7 @@ use std::process::Command;
 
 use ignis_artifact::flash_next::fixture::{self, FixtureArtifact};
 use ignis_artifact::ignis::expert_traffic;
-use ignis_artifact::ignis::pack::{repack, rewrite, set_metadata, verify, Layout, Repack};
+use ignis_artifact::ignis::pack::{add, repack, rewrite, set_metadata, verify, Add, Layout, Repack};
 use ignis_artifact::{Object, Reader};
 use serde_json::{json, Value};
 
@@ -353,8 +353,117 @@ fn the_experts_calibration_traffic_is_in_the_file() {
     assert!(error.contains("expert_traffic"), "{error}");
 }
 
+impl Model {
+    /// The companion `part` added to the model whose file is `model`, in a
+    /// file of its own beside it (GitHub #818).
+    fn added(&self, model: &Path, part: &str) -> Result<PathBuf, ignis_artifact::ArtifactError> {
+        let companion = if part == "mtp" { &self.mtp } else { &self.vision };
+        let options = Add {
+            model: model.to_path_buf(),
+            main: self.main.path.clone(),
+            part: part.into(),
+            companion: companion.clone(),
+            version: 1,
+            date: "2026-12-06".into(),
+        };
+        add(&options, &mut |_| {})
+    }
+}
+
+/// GitHub #818 (ADR 0109): a part loaded on its own comes later in a file of
+/// its own, `<model>.<part>.ignis` beside the model's, so that whoever has the
+/// model downloads that file alone. The model's file stays as it was, byte for
+/// byte, and so does the hash its state is named by; the part reads as it
+/// would from the model's own file, under the model's first name too.
 #[test]
-fn the_command_repacks_splits_joins_and_checks_a_model() {
+fn a_part_loaded_on_its_own_comes_later_in_a_file_of_its_own_beside_the_model() {
+    let model = Model::new("ignis-added");
+    let first = model.repacked_with("model.ignis", Layout::One, &["mtp"]);
+    let (before, hash) = (std::fs::read(&first).unwrap(), open(&first).content_hash());
+    assert!(open(&first).part("vision").is_err(), "the model's file has no vision encoder");
+
+    let added = model.added(&first, "vision").unwrap();
+    assert_eq!(added, model.out.join("model.vision.ignis"));
+    assert!(std::fs::read(&first).unwrap() == before, "the model's file is as it was");
+    let reader = open(&first);
+    assert_eq!(reader.content_hash(), hash);
+    let part = reader.part("vision").unwrap();
+    assert_eq!(part.identity(), open(&model.vision).identity());
+    assert_eq!(contents(&part), contents(&open(&model.vision)));
+    drop((part, reader));
+
+    // The check reads its bytes; given alone, it is no model.
+    let mut said = Vec::new();
+    assert_eq!(verify(&added, &mut |line| said.push(line.to_owned())).unwrap(), Vec::<String>::new());
+    assert!(said.iter().any(|line| line.starts_with("vision: ") && line.ends_with("intact")), "{said:?}");
+    let message = refusal(&added);
+    assert!(message.contains("model.vision.ignis") && message.contains("not the model"), "{message}");
+
+    // The model's file renamed is still found by it: it is looked for under the model's own name.
+    let renamed = model.out.join("renamed.ignis");
+    std::fs::rename(&first, &renamed).unwrap();
+    assert_eq!(contents(&open(&renamed).part("vision").unwrap()), contents(&open(&model.vision)));
+    std::fs::rename(&renamed, &first).unwrap();
+
+    // What the model holds already, and what is there already, is not added.
+    let error = model.added(&first, "mtp").unwrap_err().to_string();
+    assert!(error.contains("holds its mtp part already"), "{error}");
+    let error = model.added(&first, "vision").unwrap_err().to_string();
+    assert!(error.contains("there already"), "{error}");
+}
+
+/// What is beside the model under an added part's name and is not that part
+/// of this model is refused by the file's name, and nothing of the model's
+/// changes: a file that is not there, another model's, a piece of a model in
+/// its place. A companion pinned to another main container, or a main
+/// container that is not the model's, is never added.
+#[test]
+fn an_added_part_that_is_missing_or_another_models_is_refused_by_name() {
+    let model = Model::new("ignis-added-refused");
+    let first = model.repacked_with("model.ignis", Layout::One, &["mtp"]);
+    let added = model.added(&first, "vision").unwrap();
+    let bytes = std::fs::read(&added).unwrap();
+    let asked = || open(&first).part("vision").err().expect("it is refused").to_string();
+
+    std::fs::remove_file(&added).unwrap();
+    let message = asked();
+    assert!(message.contains("no vision part") && message.contains("model.vision.ignis is not beside it"), "{message}");
+
+    std::fs::write(&added, &bytes).unwrap();
+    let another = json!("0".repeat(64));
+    edit(&added, "card", |card| card["model"]["hash"] = another.clone());
+    let message = asked();
+    assert!(message.contains("model.vision.ignis") && message.contains("belongs to another model"), "{message}");
+    edit(&added, "index", |index| index["parts"].as_array_mut().unwrap().iter_mut().for_each(|part| part["model"]["hash"] = another.clone()));
+    let message = asked();
+    assert!(message.contains("model.vision.ignis belongs to another model"), "{message}");
+    assert_eq!(contents(&open(&first)), contents(&open(&model.main.path)), "the model loads as it did");
+
+    // A model's own file under the name, as a split into parts writes it.
+    std::fs::copy(&first, &added).unwrap();
+    let message = asked();
+    assert!(message.contains("model.vision.ignis is not a file of parts added to a model"), "{message}");
+    std::fs::remove_file(&added).unwrap();
+
+    // An added file requires its feature, so that an ignis that does not
+    // know such files refuses it by the feature's name.
+    std::fs::write(&added, &bytes).unwrap();
+    edit(&added, "index", |index| assert_eq!(index["requires"], json!(["added-parts"])));
+    std::fs::remove_file(&added).unwrap();
+
+    let sidecar = ignis_artifact::packer::sidecar_path(&model.vision);
+    let pinned = std::fs::read(&sidecar).unwrap();
+    let mut record: Value = serde_json::from_slice(&pinned).unwrap();
+    record["pair"]["main"]["content_hash"] = json!("00");
+    std::fs::write(&sidecar, record.to_string()).unwrap();
+    let error = model.added(&first, "vision").unwrap_err().to_string();
+    assert!(error.contains("pair.main.content_hash"), "{error}");
+    std::fs::write(&sidecar, &pinned).unwrap();
+    assert!(!added.exists(), "nothing is written of a part refused");
+}
+
+#[test]
+fn the_command_repacks_splits_joins_adds_and_checks_a_model() {
     let model = Model::new("ignis-command");
     let run = |args: &[&str]| {
         let output = Command::new(env!("CARGO_BIN_EXE_ignis-artifact-file")).args(args).current_dir(&model.out).output().unwrap();
@@ -376,6 +485,15 @@ fn the_command_repacks_splits_joins_and_checks_a_model() {
     let inspect = Command::new(env!("CARGO_BIN_EXE_ignis-artifact-inspect")).arg(model.out.join("joined.ignis")).output().unwrap();
     let said = String::from_utf8(inspect.stdout).unwrap();
     assert!(said.contains("smallest card: 16 GB") && said.contains("part mtp: version 1 of 2026-12-04"), "{said}");
+
+    // A model's file without its vision encoder gets it beside it.
+    let head = ["repack", "--main", main, "--part", &mtp, "--smallest-card", "32", "--date", "2026-12-04", "--out", "head.ignis"];
+    assert_eq!(run(&head).0, 0);
+    let (code, said) = run(&["add", "head.ignis", "--part", &vision, "--main", main, "--date", "2026-12-06"]);
+    assert!(code == 0 && said.contains("finished") && said.contains("head.vision.ignis"), "{said}");
+    let (code, said) = run(&["check", "head.vision.ignis"]);
+    assert!(code == 0 && said.contains("vision: ") && said.contains("intact"), "{said}");
+    assert_eq!(run(&["add", "head.ignis", "--part", &vision, "--date", "2026-12-06"]).0, 2, "no --main");
 
     assert_eq!(run(&["split", "model.ignis", "--out", "cut2.ignis"]).0, 2, "no layout");
     let (code, said) = run(&[&repack[..], &["--out", "model.ignis"]].concat());

@@ -7,6 +7,8 @@
 //!                              --out <model.ignis> [--parts | --piece-mib N]
 //!   ignis-artifact-file join <file.ignis> --out <model.ignis>
 //!   ignis-artifact-file split <file.ignis> --out <model.ignis> --parts | --piece-mib N
+//!   ignis-artifact-file add <file.ignis> --part <name>=<companion.ninfer> --main <main.ninfer>
+//!                           --date <YYYY-MM-DD> [--version N]
 //!   ignis-artifact-file check <file.ignis>
 //!   ignis-artifact-file set <file.ignis> <key> <JSON value | --remove>
 //!
@@ -15,23 +17,32 @@
 //! byte as it is: no weight is converted again. `join` writes a model's files
 //! as one and `split` as several: `--parts` puts each part in a file of its
 //! own, `--piece-mib` cuts pieces of at most that size. ignis loads a model
-//! from any of these, so neither is ever needed to load one. `check` reads
-//! every byte against the hashes the index holds; a start reads the index and
-//! the files' sizes alone. `set` changes the metadata in place, as the memory
-//! of the smallest card the model is for: `set model.ignis smallest_card_gb 16`.
+//! from any of these, so neither is ever needed to load one. `add` writes a
+//! part loaded on its own that the model's file lacks, such as Qwen4-35B-A3B's
+//! DFlash2 drafter, in a file of its own beside it, `<model>.<part>.ignis`,
+//! which a load finds when the part is asked for: the model's file is left as
+//! it is, so whoever has it downloads the new file alone. The companion is
+//! held to the `.ninfer` main container it is pinned to, and that container to
+//! the model, which reads every byte of it. `check` reads every byte against
+//! the hashes the index holds, of a model or of an added file; a start reads
+//! the index and the files' sizes alone. `set` changes the metadata in place,
+//! as the memory of the smallest card the model is for:
+//! `set model.ignis smallest_card_gb 16`.
 //!
 //! `<file.ignis>` is any file of the model. Exit status: 0 when done, 1 on an
 //! error or damaged bytes, 2 on a wrong command line.
 
 use std::path::{Path, PathBuf};
 
-use ignis_artifact::ignis::pack::{repack, rewrite, set_metadata, verify, Layout, Repack};
+use ignis_artifact::ignis::pack::{add, repack, rewrite, set_metadata, verify, Add, Layout, Repack};
 use ignis_artifact::ArtifactError;
 
 const USAGE: &str = "usage: ignis-artifact-file repack --main <main.ninfer> [--part <name>=<companion.ninfer>]... \
                      --smallest-card <GB> --date <YYYY-MM-DD> [--version N] --out <model.ignis> [--parts | --piece-mib N]\n\
                      \x20      ignis-artifact-file join <file.ignis> --out <model.ignis>\n\
                      \x20      ignis-artifact-file split <file.ignis> --out <model.ignis> --parts | --piece-mib N\n\
+                     \x20      ignis-artifact-file add <file.ignis> --part <name>=<companion.ninfer> --main <main.ninfer> \
+                     --date <YYYY-MM-DD> [--version N]\n\
                      \x20      ignis-artifact-file check <file.ignis>\n\
                      \x20      ignis-artifact-file set <file.ignis> <key> <JSON value | --remove>";
 
@@ -40,6 +51,7 @@ fn main() {
     let command = args.next().unwrap_or_else(|| usage_error("a command is missing"));
     let done = match command.as_str() {
         "repack" => repack_files(args),
+        "add" => add_part(args),
         "join" | "split" => {
             let file = given(args.next(), "<file.ignis>");
             let options = Output::read(&mut args, &mut |flag, _| usage_error(&format!("unknown argument: {flag}")));
@@ -119,6 +131,33 @@ fn repack_files(mut args: impl Iterator<Item = String>) -> Result<(), ArtifactEr
         date: date.unwrap_or_else(|| usage_error("--date is required: the day these weights are from")),
     };
     written(repack(&options, &output.out, output.layout, &mut |line| eprintln!("{line}")))
+}
+
+fn add_part(mut args: impl Iterator<Item = String>) -> Result<(), ArtifactError> {
+    let model = PathBuf::from(given(args.next(), "<file.ignis>"));
+    let (mut part, mut main, mut date, mut version) = (None, None, None, 1);
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--part" => match args.next().as_deref().and_then(|part| part.split_once('=')) {
+                Some((name, path)) => part = Some((name.to_owned(), PathBuf::from(path))),
+                None => usage_error("--part takes <name>=<companion.ninfer>"),
+            },
+            "--main" => main = args.next().map(PathBuf::from),
+            "--date" => date = args.next(),
+            "--version" => version = positive(args.next(), "--version"),
+            other => usage_error(&format!("unknown argument: {other}")),
+        }
+    }
+    let (part, companion) = part.unwrap_or_else(|| usage_error("--part is required"));
+    let options = Add {
+        model,
+        main: main.unwrap_or_else(|| usage_error("--main is required: the .ninfer the companion is pinned to")),
+        part,
+        companion,
+        version,
+        date: date.unwrap_or_else(|| usage_error("--date is required: the day the part is from")),
+    };
+    written(add(&options, &mut |line| eprintln!("{line}")))
 }
 
 fn written(file: Result<PathBuf, ArtifactError>) -> Result<(), ArtifactError> {
