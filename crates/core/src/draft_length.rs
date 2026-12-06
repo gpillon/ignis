@@ -22,9 +22,9 @@
 //!
 //! A round of two lanes or more keeps the width's window, as before the rule:
 //! there the row budget already cuts each lane's drafts (3 at two lanes, 1 at
-//! three and four), and two lanes at a narrower window leave a state the same
-//! rounds with no drafts do not, the fault three lanes show at their window
-//! (finding 2026-12-05-qwen4-35b-a3bs-dflash2-draft-length).
+//! three and four), and two lanes at a narrower window leave a state, and at 6
+//! rows a text, the same rounds with no drafts do not, the fault three lanes
+//! show at their window (finding 2026-12-05-qwen4-35b-a3bs-dflash2-draft-length).
 //!
 //! Only what is verified changes: every draft is still the drafter's, and every
 //! committed token the target's. A round's width is ADR 0056's numerical class

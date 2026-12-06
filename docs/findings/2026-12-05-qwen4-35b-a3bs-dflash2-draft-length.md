@@ -73,9 +73,10 @@ By position, a tested draft is taken 0.68 to 0.82 of the time: the position alon
 0, every column the anchor) on loads at windows 7, 3 and 1: the run at 3 parted from the run at 7 at token 29, where
 the prefill route rates the two picks one BF16 ulp apart, and the run at 1 at token 3, an exact tie; the logits after
 each run differed from window 7's in 247,791 and 247,769 of their 248,320 entries. At one width a drafted run and a
-draft-free one are bit for bit the same at one lane (windows 1 and 7, the GPU tests of #829 and #815), and so at two
+draft-free one are bit for bit the same at one lane (windows 1 to 7, the GPU tests of #829 and #815), and so at two
 lanes at window 3 (#815's); at two lanes at window 1 (a row budget of 4) the text was the same but the state after
-it was not (245,214 logits apart), the fault three lanes show at window 1 (#829's first part).
+it was not (245,214 logits apart), and at two lanes at window 2 (6 rows, a row budget of 6) the text parted from the
+draft-free run's too: the fault three lanes show at window 1, also 6 rows (#829's first part).
 
 **What the narrower windows cost outside the plan.** The release servers before and after, the bench's DFlash2 flags,
 eight lanes, `--spec-draft-rows` 8 and 32, `memory.used` 3 s after the load served, one start each: 30,719 against

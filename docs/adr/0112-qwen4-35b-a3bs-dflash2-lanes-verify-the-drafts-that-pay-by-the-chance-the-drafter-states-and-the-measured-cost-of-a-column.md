@@ -26,8 +26,8 @@ the whole window). The rule and its acceptance by stated chance are `crates/core
   captured at load for every window (about 10 MiB outside the VRAM plan at the default row budget, 180 MiB at 32);
   the drafter proposes its whole block every round, whose cost is the same at any length. Two lanes or more keep the
   width's window, which the row budget already cuts (3 drafts at two lanes, 1 at three and four): two lanes at a
-  narrower window leave a state the same rounds with no drafts do not, the fault three lanes show at their window,
-  which waits on its own cause.
+  narrower window leave a state, and at 6 rows a text, the same rounds with no drafts do not, the fault three lanes
+  show at their window, which waits on its own cause.
 - **The MTP head keeps its window.** Its chain drafts as many as its round verified and states no chance.
 
 ## Considered Options
