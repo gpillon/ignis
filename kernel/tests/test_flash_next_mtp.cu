@@ -227,8 +227,8 @@ void media_case(bool mapped) {
 // GitHub #833: the chain's stop. chain_decide's answers are the rule's, worked by hand below: at a
 // column of 0.109 and a step of 0.066, one more after drafts of chance 0.9 (p q C = 0.898 against
 // (column + step) E = 0.3325) and not after 0.3 (0.0998 against 0.2275); after 0.9 and 0.5 not
-// (0.2889 against 0.411), after 0.95 and 0.9 yes (0.988 against 0.491); the arm's binned cut at
-// 0.35 goes on after 0.6 (0.50) and stops after 0.45 (0.32). A lane that stops hands -1 and 0 past
+// (0.2889 against 0.411), after 0.95 and 0.9 yes (0.988 against 0.491); the arm's threshold rule at
+// 0.35 goes on after 0.6 and stops after 0.3. A lane that stops hands -1 and 0 past
 // its drafts, keeps stopping, and appends nothing; a commit graph's conditional runs its body only
 // where a lane goes on, and the eager calls hand on what the graph does.
 std::vector<int32_t> decided(const fnx::mtp::MtpChain &rule, const std::vector<float> &chances, int32_t lanes,
@@ -276,11 +276,11 @@ void chain_case() {
   drafts = {11, 12, 13, 21, 22, 23};
   go = decided(costs, {0.99F, 0.99F, 0.0F, 0.95F, 0.9F, 0.0F}, 2, 3, 2, drafts, out, d_go);
   check(go == std::vector<int32_t>{0, 1}, "a lane stopped before stays stopped, however sure its drafts");
-  // The arm: the binned cut at 0.35.
+  // The arm: a threshold rule on the joint chance, at 0.35.
   const fnx::mtp::MtpChain cut{0.0F, 0.0F, 0.35F};
   drafts = {11, 12, 21, 22};
-  go = decided(cut, {0.6F, 0.0F, 0.45F, 0.0F}, 2, 2, 1, drafts, out, d_go);
-  check(go == std::vector<int32_t>{1, 0}, "the binned cut: 0.6 (0.50) goes on, 0.45 (0.32) stops");
+  go = decided(cut, {0.6F, 0.0F, 0.3F, 0.0F}, 2, 2, 1, drafts, out, d_go);
+  check(go == std::vector<int32_t>{1, 0}, "the threshold rule: 0.6 goes on, 0.3 stops");
   // append_drafts skips a stopped lane.
   {
     int32_t *d_tokens = nullptr, *d_drafts = nullptr;

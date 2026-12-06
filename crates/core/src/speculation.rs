@@ -301,8 +301,8 @@ pub const MTP_CHAIN_STEP_COST_MILLI: u32 = 66;
 /// the leaf takes it (`ignis_model_load_options::mtp_chain_*`): a lane alone
 /// drafts one more token while the drafts it made so far pay for another's
 /// column and chain step, at these shares of a round with one draft; a
-/// positive `threshold` is a measurement's arm, another open-source engine's
-/// cut on the drafts' binned acceptances. All 0 drafts the whole window.
+/// positive `threshold` is a measurement's arm, a threshold rule on the
+/// drafts' joint chance. All 0 drafts the whole window.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct MtpChain {
     pub column_cost: f32,
@@ -346,9 +346,9 @@ impl FlashNextSpeculation {
     }
 
     /// GitHub #833: a measurement's arm, which the server never names: the
-    /// head's chain cut where its drafts' binned acceptances multiply below
-    /// `milli` thousandths (another open-source engine's rule), in place of
-    /// the costs. 0 is the costs' rule.
+    /// head's chain cut where its drafts' chances multiply below `milli`
+    /// thousandths (a threshold rule), in place of the costs. 0 is the costs'
+    /// rule.
     pub fn with_chain_threshold(self, milli: u32) -> Self {
         Self { chain_threshold_milli: milli, ..self }
     }
@@ -1361,7 +1361,7 @@ mod tests {
     /// its drafts stop paying, at the draft length's column cost and the
     /// measured cost of a chain step; at a column cost of 0 (every draft
     /// verified, as before) and on the whole head it drafts the window every
-    /// round. The other engine's joint-chance cut is a measurement's arm
+    /// round. A threshold rule on the joint chance is a measurement's arm
     /// beside it, on the same list alone.
     #[test]
     fn an_mtp_head_on_a_draft_vocabulary_stops_its_chain_where_its_drafts_stop_paying() {

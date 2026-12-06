@@ -696,7 +696,7 @@ struct ignis_model_load_options {
    * * j + step * (j - 1) after j drafts): `mtp_chain_column_cost` is what a verified draft column
    * adds to a round and `mtp_chain_step_cost` what a chain step adds, as shares of a round with
    * one draft. A positive `mtp_chain_threshold` is a measurement's arm: one more while the product
-   * of the drafts' binned acceptances (another open-source engine's cut) stays at or above it. All
+   * of the drafts' chances (a threshold rule) stays at or above it. All
    * three 0 drafts the whole window every round, as before; anything nonzero without a draft
    * vocabulary under MTP is refused by name, as is a negative or non-finite value. Appended at the
    * end: the struct grew by three floats and its tail padding. */

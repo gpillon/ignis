@@ -109,13 +109,6 @@ __global__ void append_drafts_kernel(const int32_t *__restrict__ chain_tokens, i
   }
 }
 
-// GitHub #833: the acceptance another open-source engine's cut gives a draft by its probability bin
-// (the measurement's arm of ignis_model.h's mtp_chain_threshold).
-__device__ __forceinline__ float binned_acceptance(float p) {
-  return p < 0.30F ? 0.12F : p < 0.50F ? 0.32F : p < 0.70F ? 0.50F : p < 0.80F ? 0.64F
-       : p < 0.90F ? 0.75F : p < 0.95F ? 0.85F : p < 0.99F ? 0.93F : 0.99F;
-}
-
 // One thread a lane, in a fixed order: the same chances give the same answer on every run.
 __global__ void chain_decide_kernel(MtpChain rule, const float *__restrict__ chances, int32_t lanes, int32_t width,
                                     int32_t drafted, int32_t *__restrict__ go, int32_t *__restrict__ drafts,
@@ -128,7 +121,7 @@ __global__ void chain_decide_kernel(MtpChain rule, const float *__restrict__ cha
     if (drafted == 1 || go[lane] != 0) {
       if (rule.threshold > 0.0F) {
         float joint = 1.0F;
-        for (int32_t i = 0; i < drafted; ++i) joint = __fmul_rn(joint, binned_acceptance(c[i]));
+        for (int32_t i = 0; i < drafted; ++i) joint = __fmul_rn(joint, c[i]);
         on = joint >= rule.threshold;
       } else {
         // All `drafted` drafts taken with chance p; they commit e tokens a round of cost 1 + column *

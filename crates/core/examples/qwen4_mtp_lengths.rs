@@ -13,7 +13,7 @@
 //! draft the head made, as before the rule); `--step` the chain step's cost
 //! (`spec.draft_step_cost`, the measured one by default), at which a lane
 //! alone stops the head's chain; `--threshold` the measurement's arm in its
-//! place, another open-source engine's joint-chance cut. Each lane's round goes to
+//! place, a threshold rule on the drafts' joint chance. Each lane's round goes to
 //! `<out>/rounds.csv`: the drafts it verified, how many it committed, the
 //! drafts the head handed its next round and their stated chances (with
 //! every draft verified, the calibration of the rule's acceptance by stated

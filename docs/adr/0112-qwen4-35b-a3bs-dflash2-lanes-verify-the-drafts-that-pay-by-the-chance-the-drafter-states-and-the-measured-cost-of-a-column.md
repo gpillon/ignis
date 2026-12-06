@@ -49,9 +49,7 @@ are `crates/core/src/draft_length.rs`'s.
 - **Each lane its own length, the round at the longest**: it prices a column at one row, not each lane's.
 - **Lanes of different lengths in one round**, the rows to the lanes that use them: every layer's kernels would take
   a length a lane, and the graphs every mix.
-- **For the MTP head, another open-source engine's cut**: one more draft while the product of the drafts' acceptances,
-  read from a table by probability bin, stays above a constant (0.35 there, lowered per request as its drafts are
-  taken). Replayed on the head's own drafts at the measured costs it is 0.6% slower to 0.4% faster than drafting
-  2 every round, where the costs' rule is 1.7% faster at the shipped costs (#833's finding): it reads no cost, and
-  the head's first drafts, 80% taken, are cut by it where they pay. It stays a measurement's arm
-  (`ignis_model_load_options::mtp_chain_threshold`).
+- **For the MTP head, a threshold on the drafts' joint chance**: one more draft while the product of their chances
+  stays above a constant. Replayed on the head's own drafts at the measured costs it is 1.6% slower to 1.2% faster
+  than drafting 2 every round between 0.25 and 0.5, where the costs' rule is 1.7% faster at the shipped costs (#833's
+  finding): it reads no cost. It stays a measurement's arm (`ignis_model_load_options::mtp_chain_threshold`).

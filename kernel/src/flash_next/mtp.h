@@ -103,8 +103,9 @@ int32_t append_drafts(const int32_t *chain_tokens, int32_t lanes, int32_t width,
                       cudaStream_t stream, const float *chain_chances = nullptr, float *chances = nullptr,
                       const int32_t *go = nullptr);
 
-// GitHub #833: how a verify round's commit stops the head's chain (ignis_model.h's mtp_chain_*): all 0
-// drafts the whole window.
+// GitHub #833: how a verify round's commit stops the head's chain (ignis_model.h's mtp_chain_*): the
+// costs' rule, or a threshold rule on the drafts' joint chance (a measurement's arm); all 0 drafts the
+// whole window.
 struct MtpChain {
   float column_cost = 0.0F;
   float step_cost = 0.0F;
