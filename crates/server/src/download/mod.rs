@@ -771,6 +771,8 @@ mod tests {
     /// converter wrote, repacked as one file under the entry's name). A start
     /// naming no model still serves the 27B, the default: Qwen4-35B-A3B's file
     /// on disk changes nothing, and the 27B's is what it fetches.
+    // The reduced artifact is the load tests' helper, built without `cuda`.
+    #[cfg(not(feature = "cuda"))]
     #[test]
     fn a_start_naming_qwen4_35b_a3b_loads_its_ignis_file_from_the_download_path() {
         use ignis_artifact::ignis::pack::{repack, Layout, Repack};
