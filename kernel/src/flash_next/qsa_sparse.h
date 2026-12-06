@@ -15,10 +15,10 @@
 // of BF16 m16n8k16 tensor core tiles (padded to 16), the row's list is walked in 32-token tiles whose K and V rows are
 // gathered by position through the block table, softmax runs online in fp32 (exp2, the 1/16
 // scale folded in). Decode spreads a row's list over several splits and merges them in a second
-// kernel; prefill rows run one split each. On Qwen4-35B-A3B a call of up to kOneRowSplitRows rows
-// splits every row's list as a one-row call does, so a row's output has the bits of its own one-row
-// call whatever else its round carries (GitHub #831); Flash-Next's split follows the call's rows
-// until #826. Graph-safe: grids depend on the row count only, and each row's list length is read
+// kernel; prefill rows run one split each. On Qwen4-35B-A3B a call of up to kOneRowSplitRows rows,
+// and a verify call past them (heads.h's verify_launch_rows, GitHub #838), splits every row's list
+// as a one-row call does, so a row's output has the bits of its own one-row call whatever else its
+// round carries (GitHub #831); Flash-Next's split follows the call's rows until #826. Graph-safe: grids depend on the row count only, and each row's list length is read
 // on the device.
 //
 // KV sources: the paged BF16 planes (ninfer page-major [head_dim][64][kv_heads][pages]), or a
@@ -41,7 +41,8 @@ inline constexpr int32_t kHeadDim = 256;
 inline constexpr int32_t kTileTokens = 32;
 // GitHub #831: the widest call whose rows Qwen4-35B-A3B splits as one-row calls -- every decode round
 // (qsa::kMaxDecodeLanes lanes) and every verify round of the default budget (verify::kDefaultRows) --
-// the width up to which a round's linears take their decode-phase routes too (ADR 0056).
+// the width up to which a round's linears take their decode-phase routes too (ADR 0056); a verify
+// call past it splits so in launches of as many rows (heads.h's kVerifyLaunchRows, GitHub #838).
 inline constexpr int32_t kOneRowSplitRows = 8;
 
 using Status = const char *;
@@ -71,7 +72,11 @@ struct KvSource {
 // decoded -- the 27B's rules (vendored gqa_attention_*_hq), so the sparse route reads the same
 // values as S2's dense hq route:
 //   1. fresh: positions at or past the lane's first position in the call come from the call's own
-//      BF16 K/V [rows][kv_heads][head_dim] (plain frame), when given;
+//      BF16 K/V [rows][kv_heads][head_dim] (plain frame), when given. GitHub #838: on Qwen4-35B-A3B,
+//      with the residual window given, a listed row reads as the one-row call at its own position
+//      does: its call's earlier columns as the ring returns them (the append's rotation and BF16
+//      rounding, then the un-rotation), its own plain, and its window (2.) ending at its own
+//      position; Flash-Next's rows read every fresh row plain until #826;
 //   2. residual window: positions below kGqaHqSinkKeys, or in the recent window with their ring
 //      bit set, come from the side planes (rotated frame, [slot][sink + recent][kv_heads]
 //      [head_dim], ring words [slot][recent / 32]), when given. With fresh rows the window is the
@@ -119,18 +124,19 @@ std::size_t scratch_bytes(const Geometry &g, int32_t kv_format, int32_t rows, in
 Status check_geometry(const Geometry &g);
 
 // Splits of a row's list a call of `rows` rows uses (1 for wide prefill calls): on Qwen4-35B-A3B a
-// one-row call's up to kOneRowSplitRows rows.
-int32_t splits_for(const Geometry &g, int32_t rows);
+// one-row call's up to kOneRowSplitRows rows, and at any rows in launches of `launch_rows`
+// (GitHub #838: a verify call past them, heads.h's verify_launch_rows).
+int32_t splits_for(const Geometry &g, int32_t rows, int32_t launch_rows = 0);
 
 // q: BF16 [rows][q_heads][head_dim] (normed, roped); out: BF16 [rows][q_heads][head_dim].
 // selection must not be dense. `partials` holds splits_for > 1's partial results
-// (partial_bytes), else may be null. With `gate` (QSA's qg, [rows][q_heads][2][head_dim], the gate
+// (partial_bytes; a verify call's at its verify_launch_rows), else may be null. With `gate` (QSA's qg, [rows][q_heads][2][head_dim], the gate
 // its second half) a split call's combine also applies the attention's output gate, as qsa's gate
 // op does (out = bf16(out * bf16(sigmoid(gate)))) -- GitHub #306, step 6; a call of one split
 // refuses it.
 Status attend(const Geometry &g, const KvSource &kv, const Batch &batch, const __nv_bfloat16 *q,
               const Selection &selection, __nv_bfloat16 *out, void *partials, cudaStream_t stream,
               const __nv_bfloat16 *gate = nullptr);
-std::size_t partial_bytes(const Geometry &g, int32_t rows);
+std::size_t partial_bytes(const Geometry &g, int32_t rows, int32_t launch_rows = 0);
 
 }  // namespace ignis::flash_next::sparse

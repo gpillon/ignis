@@ -20,9 +20,10 @@ namespace ignis::flash_next {
 
 // x (BF16 [rows][hidden]) = the mix of `hidden` (BF16 [rows][streams * hidden]);
 // `inj` (fp32 [rows][streams], the BF16-rounded injection weights) unless
-// w.block_inject is null (the final mixer) or `inj` is null.
+// w.block_inject is null (the final mixer) or `inj` is null. With `launch_rows` (GitHub #838, heads.h's
+// verify_launch_rows) in waves of at most that many rows, each the decode route's where it takes them.
 int32_t fn_hc_mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t rows, void *x,
-                  float *inj, ninfer::DeviceArena &scratch, cudaStream_t stream);
+                  float *inj, ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t launch_rows = 0);
 std::size_t fn_hc_mix_scratch_bytes(const Geometry &g, int32_t rows);
 
 // The decode route's norm folded into its mix_down launch (GitHub #306, the fusion study): two
@@ -63,9 +64,11 @@ struct PendingInject {
 // launch the same way up to four rows on Qwen4-35B-A3B and two on Flash-Next, and a combine and its
 // inject run in one launch before the mix, up to the decode route's rows. All of it the same bits
 // as ignis_moe_combine, fn_hc_inject and fn_hc_mix one after another, which is what runs anywhere
-// else. `inj` (this mix's) must not be `pending.inj`, nor `pending.y` the mix's x.
+// else. `inj` (this mix's) must not be `pending.inj`, nor `pending.y` the mix's x. `launch_rows`:
+// fn_hc_mix's.
 int32_t fn_hc_mix_after(const Geometry &g, const HcWeights &w, const PendingInject &pending, void *hidden,
-                        int32_t rows, void *x, float *inj, ninfer::DeviceArena &scratch, cudaStream_t stream);
+                        int32_t rows, void *x, float *inj, ninfer::DeviceArena &scratch, cudaStream_t stream,
+                        int32_t launch_rows = 0);
 
 // `pending` applied on its own (its combine, then fn_hc_inject): before anything else reads the
 // residual. Nothing pending: nothing launched.

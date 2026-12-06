@@ -33,6 +33,7 @@
 // are read from device memory.
 
 #include "flash_next_internal.h"
+#include "heads.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -305,8 +306,10 @@ int32_t fn_ngram_add(const Context &ctx, const NgramWeights &w, const Batch &bat
       dequant_rows<<<window, kThreads, 0, stream>>>(rows, batch.tokens, t0, n, g.ngram_heads,
                                                      g.ngram_head_dim(), g.ngram_row_bytes(), e);
       if (!launched("dequant")) return -1;
-      if (fn_linear(w.key_proj, e, window, k, false, scratch, stream) != 0 ||
-          fn_linear(w.value_proj, e, window, v, false, scratch, stream) != 0) {
+      // GitHub #838: a Qwen4-35B-A3B verify call past 8 rows in launches of 8.
+      const int32_t launch = verify_launch_rows(g, batch);
+      if (fn_linear(w.key_proj, e, window, k, false, scratch, stream, launch) != 0 ||
+          fn_linear(w.value_proj, e, window, v, false, scratch, stream, launch) != 0) {
         return -1;  // fn_linear named the failure
       }
       gate_rows<<<dim3(window, g.streams), kThreads, 0, stream>>>(

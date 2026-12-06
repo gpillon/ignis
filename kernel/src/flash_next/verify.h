@@ -61,7 +61,8 @@ namespace ignis::flash_next::verify {
 inline constexpr uint32_t kDefaultRows = 8;
 // The widest row budget a load takes (GitHub #329 item 5). Past kDefaultRows a round's MoE runs the
 // decode route in launches of IGNIS_MOE_DECODE_MAX_TOKENS rows (fn_moe_experts_decode) and its
-// linears and mixes their tensor-core routes, each row-independent at the round's shape; the GDN
+// linears and mixes their tensor-core routes, each row-independent at the round's shape (on
+// Qwen4-35B-A3B in launches of heads.h's kVerifyLaunchRows rows, GitHub #838); the GDN
 // replay record bounds lanes (kMaxLanes) and columns (kMaxWindow + 1), not rows; the QSA listed hq
 // decode and the head's logits are sized by the load's widest round. Nothing is sized by this
 // maximum: a load reserves for the rows its own rounds take.

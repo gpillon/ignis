@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B's DFlash2 verify round by its rows at one to four lanes: a column costs each lane's row up to 8 rows, and a round past 8 rows takes about twice a round of 8
 
 - Kind: experiment
-- Status: current
+- Status: corrected
 - Observed: 2026-12-06
 - Last verified: 2026-12-06
 - Scope: Flash-Next's program's DFlash2 verify round on Qwen4-35B-A3B (`flash_next/speculative.cu`) at one to four
@@ -13,7 +13,8 @@
   [ADR 0110](../adr/0110-qwen4-35b-a3b-has-two-drafters-its-mtp-head-by-default-which-the-recorded-agent-requests-chose.md),
   [the draft length at one lane](2026-12-05-qwen4-35b-a3bs-dflash2-draft-length.md)
 - Superseded by: none
-- Summary: RTX 5090, Qwen4-35B-A3B, DFlash2: to 8 rows a draft column costs 0.071-0.076 of the base a lane; past 8 rows a round takes 18.4-22.5 ms against 8.5-9.9 at 8, so no wider window pays; 3-4 lanes: one draft costs 1.72 plain rounds
+- Corrected by: [GitHub #838](https://github.com/gpillon/ignis/issues/838)
+- Summary: RTX 5090, Qwen4-35B-A3B, DFlash2: to 8 rows a draft column costs 0.071-0.076 of the base a lane; past 8 rows a round took about twice a round of 8, about 1.8 times since #838; 3-4 lanes: one draft costs 1.72 plain rounds
 
 ## Question
 
@@ -50,6 +51,13 @@ Median ms a round, the none drafter (window in brackets):
   against 8.52 at window 3; at three lanes 19.1 ms at window 2 (9 rows) against 8.57 at window 1; at four lanes
   19.8 to 22.5 against 9.91. Past 8 rows the linears take their tensor-core routes and the MoE its decode route in
   launches of 8 rows (ADR 0056); the step is about 10 ms a round, the rows after it about 0.15 to 0.3 ms each.
+
+  > 2026-12-06, [GitHub #838](https://github.com/gpillon/ignis/issues/838): a round past 8 rows now runs in launches of
+  > 8 rows, every row with speculation off's bits. The none drafter's 16-row rounds (MTP load, prompt 42, BF16 and
+  > hq-e8-2b alike) at four, five and eight lanes took 15.2 to 16.7 ms against 20.7 to 22.1 before, and 8 rows at four
+  > lanes 8.5 ms: about 1.8 times a round of 8, where the build before took 2.4 (3 interleaved passes, each 24 to 28%
+  > faster). Whether a wider window pays at that cost is not measured again here.
+
 - **A one-draft round at three and four lanes costs 1.72 times a plain one** (8.57 against 4.99 ms, 9.91 against
   5.74): it commits at most two tokens a lane, so it is faster than no drafting only where a lane's first draft is
   taken more than 72% of the time (code 0.91 and JSON 0.80 at one lane, #829; conversation 0.58, prose 0.53).
@@ -96,6 +104,10 @@ against the head's 528, 620 and 710, and the agent requests at 362 against the h
   windows commit at most 1.9 times the tokens; only three or four lanes taking every draft, at a budget of 15 rows
   or more, would come out ahead (by 6 to 16%), and two lanes never (7 drafts commit at most twice the tokens of 3
   for 2.3 times the round).
+
+  > 2026-12-06, [GitHub #838](https://github.com/gpillon/ignis/issues/838): past 8 rows a round now costs about 1.8
+  > times a round of 8 (above), so this holds for the routes measured here, not for today's.
+
 - **At the default 8 rows only two lanes have a window to choose** (1 to 3), where verifying the drafts that pay
   over all the lanes' chances gains a few percent on these texts and more where drafts are seldom taken: three and
   four lanes run one draft a lane whatever the rule, the cost that keeps DFlash2 slower than no drafting at three

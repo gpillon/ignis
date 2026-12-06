@@ -133,13 +133,13 @@ std::size_t fn_head_scratch_bytes(const Geometry &g, int32_t rows) {
 
 int32_t fn_head(const Geometry &g, const HcWeights &final_mixer, const Linear &head,
                 const void *residual, int32_t rows, void *logits, ninfer::DeviceArena &scratch,
-                cudaStream_t stream) {
+                cudaStream_t stream, int32_t launch_rows) {
   auto scope = scratch.scope();
   void *x = scratch.alloc_bytes(static_cast<std::size_t>(rows) * g.hidden * 2).data;
-  if (fn_hc_mix(g, final_mixer, residual, rows, x, nullptr, scratch, stream) != 0) {
+  if (fn_hc_mix(g, final_mixer, residual, rows, x, nullptr, scratch, stream, launch_rows) != 0) {
     return -1;
   }
-  return fn_linear(head, x, rows, logits, /*y_f32=*/false, scratch, stream);
+  return fn_linear(head, x, rows, logits, /*y_f32=*/false, scratch, stream, launch_rows);
 }
 
 }  // namespace ignis::flash_next

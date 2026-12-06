@@ -22,6 +22,25 @@ struct ModelHeads {
 inline constexpr ModelHeads kFlashNextHeads{"Flash-Next", 2560, 24, 48};
 inline constexpr ModelHeads kQwen4Heads{"Qwen4-35B-A3B", 2048, 16, 32};
 
+// GitHub #838: the rows of a launch of a Qwen4-35B-A3B verify call past them. Such a call runs its
+// linears, hyper-connection mixes, shared expert and head in launches of this many rows and splits
+// its attention as one-row calls (qsa_sparse.h), so every row takes the routes of a round within
+// them -- the decode routes, whose rows do not depend on the others' -- and has the bits of its
+// one-row call (ADR 0056). 0, the call's rows at once, for any other call: a decode or prefill call,
+// a verify call within them, and Flash-Next's verify calls, whose routes follow their rows until
+// #826.
+inline constexpr int32_t kVerifyLaunchRows = 8;
+
+// The launch rows of a verify call of `rows` rows on `g` (0: all at once).
+inline int32_t verify_launch_rows(const Geometry &g, int32_t rows) {
+  return g.q_heads == kQwen4Heads.q_heads && rows > kVerifyLaunchRows ? kVerifyLaunchRows : 0;
+}
+
+// The launch rows of `batch` on `g`: a verify call's, else 0.
+inline int32_t verify_launch_rows(const Geometry &g, const Batch &batch) {
+  return batch.verify != nullptr ? verify_launch_rows(g, batch.rows()) : 0;
+}
+
 // Why a load of `g` has no kernels of its heads, or empty.
 inline std::string heads_refusal(const Geometry &g) {
   const auto named = [](int32_t hidden, int32_t q_heads, int32_t value_heads) {

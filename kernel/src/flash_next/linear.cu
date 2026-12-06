@@ -24,6 +24,7 @@
 #include <cuda_bf16.h>
 #include <mma.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 
@@ -174,11 +175,23 @@ bool aligned16(const void *p) {
 }  // namespace
 
 int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_f32,
-                  ninfer::DeviceArena &scratch, cudaStream_t stream) {
+                  ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t launch_rows) {
   (void)scratch;  // neither route needs a workspace
   if (w.data == nullptr || x == nullptr || y == nullptr || rows <= 0 || w.rows <= 0 || w.cols <= 0) {
     fn_set_error("fn_linear: null operand or empty shape");
     return -1;
+  }
+  if (launch_rows > 0 && rows > launch_rows) {
+    const auto x_row = static_cast<std::size_t>(w.cols) * sizeof(__nv_bfloat16);
+    const auto y_row = static_cast<std::size_t>(w.rows) * (y_f32 ? sizeof(float) : sizeof(__nv_bfloat16));
+    for (int32_t first = 0; first < rows; first += launch_rows) {
+      const auto at = static_cast<std::size_t>(first);
+      if (fn_linear(w, static_cast<const char *>(x) + at * x_row, std::min(launch_rows, rows - first),
+                    static_cast<char *>(y) + at * y_row, y_f32, scratch, stream) != 0) {
+        return -1;
+      }
+    }
+    return 0;
   }
   switch (w.format) {
     case WeightFormat::Fp8RowScale:
@@ -216,7 +229,28 @@ int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_
 }
 
 int32_t fn_linear_grouped(const ignis_fp8_segment *segments, uint32_t count, int32_t cols, const void *x, int32_t rows,
-                          cudaStream_t stream) {
+                          cudaStream_t stream, int32_t launch_rows) {
+  if (launch_rows > 0 && rows > launch_rows) {
+    constexpr uint32_t kMaxSegments = 8;
+    if (count > kMaxSegments) {
+      fn_set_error("fn_linear_grouped: " + std::to_string(count) + " segments in launches (at most " +
+                   std::to_string(kMaxSegments) + ")");
+      return -1;
+    }
+    ignis_fp8_segment at[kMaxSegments];
+    for (int32_t first = 0; first < rows; first += launch_rows) {
+      const auto row = static_cast<std::size_t>(first) * sizeof(__nv_bfloat16);
+      for (uint32_t i = 0; i < count; ++i) {
+        at[i] = segments[i];
+        at[i].y = static_cast<char *>(segments[i].y) + row * segments[i].rows;
+      }
+      if (fn_linear_grouped(at, count, cols, static_cast<const char *>(x) + row * static_cast<std::size_t>(cols),
+                            std::min(launch_rows, rows - first), stream) != 0) {
+        return -1;
+      }
+    }
+    return 0;
+  }
   const auto columns = static_cast<uint32_t>(cols), tokens = static_cast<uint32_t>(rows);
   if ((columns <= IGNIS_FP8_PAIRED_MAX_COLS
            ? ignis_fp8_linear_grouped_paired(segments, count, columns, x, tokens, 0, stream)

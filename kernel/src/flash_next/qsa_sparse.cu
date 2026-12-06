@@ -296,6 +296,9 @@ struct HqArgs {
   int32_t visible;  // visible: positions [0, visible)
   __nv_bfloat16 *k;
   __nv_bfloat16 *v;
+  // listed (GitHub #838): a row reads its call's earlier columns as the residual ring returns them
+  // to the one-row call at its own position, and ends its residual window there.
+  bool as_one_row;
 };
 
 template <bool kListed>
@@ -327,6 +330,7 @@ __global__ void __launch_bounds__(kHqThreads) hq_rows_kernel(HqArgs a) {
     pos = i;
   }
   bool rotated_row = false;  // a rotated row waits in staged[u] for the warp's un-rotation
+  bool ring_row = false;     // ... after the ring's rotation and rounding (GitHub #838)
   __nv_bfloat16 *dst = nullptr;
   if (pos >= 0) {
     dst = (role_v ? a.v : a.k) +
@@ -334,7 +338,14 @@ __global__ void __launch_bounds__(kHqThreads) hq_rows_kernel(HqArgs a) {
               kHqHeadDim;
     const int32_t end = first + a.tokens;
     const bool fresh = a.hq.fresh_k != nullptr && pos >= first && pos < end;
-    const int32_t window_end = a.hq.fresh_k != nullptr ? first : end;
+    // as_one_row: the row at column c (position own) reads what the one-row call at own reads --
+    // the call's earlier columns [first, own) as the append stores them in the ring, rotated and
+    // rounded, and a residual window ending at own; its own column plain. A one-row call (own ==
+    // first) reads as before.
+    const bool one_row = kListed && a.as_one_row;
+    const int32_t own = kListed ? first + row % a.tokens : end;
+    ring_row = one_row && fresh && pos < own;
+    const int32_t window_end = a.hq.fresh_k != nullptr ? (one_row ? own : first) : end;
     const bool side =
         !fresh && a.hq.residual_k != nullptr &&
         (pos < static_cast<int32_t>(kGqaHqSinkKeys) ||
@@ -347,10 +358,12 @@ __global__ void __launch_bounds__(kHqThreads) hq_rows_kernel(HqArgs a) {
       const __nv_bfloat16 *src = (role_v ? a.hq.fresh_v : a.hq.fresh_k) +
                                  ((static_cast<size_t>(seq) * a.tokens + (pos - first)) * a.hq.kv_heads + head) *
                                      kHqHeadDim;
+      __nv_bfloat16 *to = ring_row ? staged[u] : dst;
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        reinterpret_cast<uint4 *>(dst)[lane8 * 4 + j] = reinterpret_cast<const uint4 *>(src)[lane8 * 4 + j];
+        reinterpret_cast<uint4 *>(to)[lane8 * 4 + j] = reinterpret_cast<const uint4 *>(src)[lane8 * 4 + j];
       }
+      rotated_row = ring_row;
     } else if (side) {
       const int32_t side_row = pos < static_cast<int32_t>(kGqaHqSinkKeys)
                                    ? pos
@@ -377,14 +390,17 @@ __global__ void __launch_bounds__(kHqThreads) hq_rows_kernel(HqArgs a) {
     }
   }
   if (lane8 == 0) {
-    rotated[u] = rotated_row;
+    rotated[u] = rotated_row ? (ring_row ? 2 : 1) : 0;
     dsts[u] = dst;
   }
   __syncwarp();
-  // Each warp un-rotates its own four units' staged rows.
+  // Each warp un-rotates its own four units' staged rows; a plain row bound for the ring's round
+  // trip first takes the append's store (hq_store_rotated_row_warp), in place: each lane writes
+  // only the elements it read.
   for (int q = 0; q < 4; ++q) {
     const int w = warp * 4 + q;
     if (!rotated[w]) continue;
+    if (kListed && rotated[w] == 2) hq_store_rotated_row_warp(staged[w], signs, staged[w]);
     float reg[8];
 #pragma unroll
     for (int s = 0; s < 8; ++s) reg[s] = __bfloat162float(staged[w][s * 32 + lane]);
@@ -398,10 +414,10 @@ __global__ void __launch_bounds__(kHqThreads) hq_rows_kernel(HqArgs a) {
 Status launched(const char *what) { return cudaPeekAtLastError() == cudaSuccess ? nullptr : what; }
 
 // Splits so that a narrow call still has ~512 CTAs; a list of selection_width tokens has at most
-// ceil(width / 32) tiles. With `as_one_row`, a call of up to kOneRowSplitRows rows splits as a call
-// of one row, so each row's tiles, partials and combine are its one-row call's (GitHub #831).
+// ceil(width / 32) tiles. With `as_one_row` a call splits as a call of one row, so each row's
+// tiles, partials and combine are its one-row call's (GitHub #831, #838).
 int32_t splits_of(int32_t rows, int32_t kv_heads, int32_t width, bool as_one_row) {
-  const int32_t units = (as_one_row && rows <= kOneRowSplitRows ? 1 : rows) * kv_heads;
+  const int32_t units = (as_one_row ? 1 : rows) * kv_heads;
   const int32_t tiles = (width + kTileTokens - 1) / kTileTokens;
   if (units >= 256) return 1;
   const int32_t want = (512 + units - 1) / units;
@@ -419,14 +435,15 @@ Status check_geometry(const Geometry &g) {
   return nullptr;
 }
 
-// Qwen4-35B-A3B's rows split as one-row calls; Flash-Next's split follows the rows until #826 (its
-// bits move with the split).
-int32_t splits_for(const Geometry &g, int32_t rows) {
-  return splits_of(rows, g.kv_heads, g.selection_width(), g.q_heads == kQwen4Heads.q_heads);
+// Qwen4-35B-A3B's rows split as one-row calls up to kOneRowSplitRows rows and in launches past them;
+// Flash-Next's split follows the rows until #826 (its bits move with the split).
+int32_t splits_for(const Geometry &g, int32_t rows, int32_t launch_rows) {
+  return splits_of(rows, g.kv_heads, g.selection_width(),
+                   g.q_heads == kQwen4Heads.q_heads && (rows <= kOneRowSplitRows || launch_rows > 0));
 }
 
-std::size_t partial_bytes(const Geometry &g, int32_t rows) {
-  const int32_t splits = splits_for(g, rows);
+std::size_t partial_bytes(const Geometry &g, int32_t rows, int32_t launch_rows) {
+  const int32_t splits = splits_for(g, rows, launch_rows);
   if (splits <= 1) return 0;
   const size_t units = static_cast<size_t>(rows) * g.q_heads * splits;
   return (units * kHeadDim * sizeof(float) + 255) / 256 * 256 + units * sizeof(float2);
@@ -443,7 +460,7 @@ Status attend(const Geometry &g, const KvSource &kv, const Batch &batch, const _
   }
   const int32_t rows = batch.rows();
   if (rows <= 0) return nullptr;
-  const int32_t splits = splits_for(g, rows);
+  const int32_t splits = splits_for(g, rows, verify_launch_rows(g, batch));
   if (splits > 1 && partials == nullptr) return "sparse attention: split call without partials";
   if (splits <= 1 && gate != nullptr) return "sparse attention: the output gate rides a split call's combine";
   const int32_t width = g.selection_width();
@@ -544,6 +561,9 @@ Status decode_listed_hq(const Geometry &g, const HqSource &hq, const Batch &batc
   a.list = selection.tokens;
   a.counts = selection.counts;
   a.width = g.selection_width();
+  // GitHub #838: Qwen4-35B-A3B's rows read as their one-row calls do wherever the residual window
+  // is kept (every load's pool); Flash-Next's keep the call's plain rows until #826.
+  a.as_one_row = g.q_heads == kQwen4Heads.q_heads && hq.residual_k != nullptr;
   const int32_t units = a.width * g.kv_heads * 2;
   hq_rows_kernel<true><<<dim3((units + kHqUnits - 1) / kHqUnits, rows), kHqThreads, 0, stream>>>(a);
   if (const Status st = launched("sparse attention: hq listed rows launch failed")) return st;

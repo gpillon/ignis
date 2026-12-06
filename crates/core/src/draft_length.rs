@@ -26,13 +26,16 @@
 //! over all its lanes' chances ([`DraftLength::allot`]): `sum_i E_i(k)` over
 //! `1 + cost * lanes * k`, the row budget still the widest window a width
 //! runs. Rounds of different widths and windows carry different rows, which
-//! until GitHub #831 move a lane's attention in its last bits: the state a
-//! lane's rounds leave is the one draft-free rounds of the same shapes leave.
+//! until GitHub #831 (#838 under hq-e8-2b and past 8 rows) moved a lane's
+//! attention in its last bits: the state a lane's rounds leave is the one
+//! draft-free rounds of the same shapes leave, and since #838 of any shape.
 //!
 //! Only what is verified changes: every draft is still the drafter's, and every
-//! committed token the target's. A round's width is ADR 0056's numerical class
-//! (its logits move in their last bits with it), so the text is spec-off's
-//! under the near-tie rule at any length, as at the whole window. The length
+//! committed token the target's. A round's width was ADR 0056's numerical
+//! class until GitHub #838 (its logits moved in their last bits with it);
+//! since, every row has spec-off's bits at any width, so the text is
+//! spec-off's at any length, as at the whole window (the tests hold it to
+//! the near-tie rule still). The length
 //! is decided when the drafts are handed back, from them
 //! alone (those of all the round's lanes, GitHub #834), and the lane keeps
 //! that many: the drafts are what its next round
@@ -106,10 +109,13 @@ impl DraftLength {
     /// `E`) and a verified column costing each lane's row, a lane with no
     /// drafts too. The window keeps the round within the decode route's 8 rows
     /// (`lanes * (k + 1)`; a width whose one-draft round is past them takes
-    /// that one): past them a round takes the tensor-core routes (ADR 0056),
+    /// that one): past them a round took the tensor-core routes (ADR 0056),
     /// which cost the RTX 5090 about twice a round of 8, more than any draft
     /// past 8 rows commits (finding
-    /// 2026-12-06-qwen4-35b-a3bs-dflash2-round-cost-by-rows-across-lanes). Each
+    /// 2026-12-06-qwen4-35b-a3bs-dflash2-round-cost-by-rows-across-lanes);
+    /// since GitHub #838 it runs in launches of 8 rows, about 1.8 times a
+    /// round of 8, and the bound stays at the decode route's rows until a
+    /// wider window is measured to pay. Each
     /// lane verifies its drafts up to that window: within it a draft rides a
     /// column the round computes anyway. A lane alone is allotted what
     /// [`DraftLength::drafts`] gives it; with the rule off, or a lane whose
@@ -281,9 +287,11 @@ mod tests {
         assert_eq!(rule.allot(&[Proposed { drafts: 0, chances: &[] }, lane(&even)]), [0, 2]);
     }
 
-    /// A round past the decode route's 8 rows takes the tensor-core routes,
-    /// which cost the RTX 5090 about twice a round of 8 whatever the chances
-    /// pay: lanes sure of every draft under a wider budget stay at the widest
+    /// A round past the decode route's 8 rows cost the RTX 5090 about twice a
+    /// round of 8 on the tensor-core routes, more than its drafts were
+    /// measured to pay (about 1.8 times in launches of 8 since GitHub #838,
+    /// not yet weighed against them): lanes sure of
+    /// every draft under a wider budget stay at the widest
     /// window within 8 rows, and a width whose narrowest round is past them
     /// takes that one.
     #[test]

@@ -8,6 +8,8 @@
 
 #include "indexer.h"
 
+#include "heads.h"
+
 #include "ignis_seq_internal.h"
 
 namespace ignis::flash_next {
@@ -29,7 +31,9 @@ int32_t run(const Geometry &g, const Paged &paged, const Rope &rope, int32_t att
   auto scope = scratch.scope();
   const int32_t qk_cols = (g.indexer_heads + g.indexer_kv_heads) * g.indexer_head_dim;
   void *qk = scratch.alloc_bytes(static_cast<size_t>(batch.rows()) * qk_cols * sizeof(__nv_bfloat16)).data;
-  if (fn_linear(w.qk_proj, x, batch.rows(), qk, false, scratch, stream) != 0) return -1;
+  // GitHub #838: a Qwen4-35B-A3B verify call past 8 rows in launches of 8, so its keys and queries
+  // are its one-row calls'.
+  if (fn_linear(w.qk_proj, x, batch.rows(), qk, false, scratch, stream, verify_launch_rows(g, batch)) != 0) return -1;
   // A verify call's raw keys: its tail and pooled blocks advance in place, and the commit rebuilds
   // the tail of the frontier it keeps from these (verify.h).
   if (batch.verify != nullptr) {

@@ -23,6 +23,11 @@
 //               a YaRN table (ADR 0059) reaching qsa::run with its attention factor.
 //   fused       (GitHub #306) the grouped q/k/v projection and the gate in the split combine
 //               against the unfused launches, bit for bit: output and store, both formats.
+//   one-row     (GitHub #838) a verify call's rows against the one-row calls at their positions,
+//               on two hq-e8-2b stores filled by the same calls: the listed rows each row decodes
+//               and the layer's output, within 8 rows and past them. Qwen4-35B-A3B: bit for bit;
+//               Flash-Next keeps its rule until #826 (a later column reads its round's earlier
+//               columns as the call's plain rows).
 //
 // Bounds. Attention on the same q and K/V: the probabilities are rounded to BF16 for the value
 // product while the normalizer is their fp32 sum, and the output is rounded once, so
@@ -40,6 +45,7 @@
 
 #include "flash_next/fusion.h"
 #include "flash_next/gdn.h"
+#include "flash_next/heads.h"
 #include "flash_next/qsa.h"
 
 #include "flash_next_s2_test_common.h"
@@ -526,7 +532,9 @@ int main() {
   Store bf16_store(IGNIS_KV_FORMAT_BF16), hq_store(IGNIS_KV_FORMAT_HQ_E8_2B);
   const qsa::Kv kv_bf16 = bf16_store.kv(dt), kv_hq = hq_store.kv(dt);
   constexpr int kMaxRows = 1200;
-  ninfer::DeviceArena arena(fn::fn_qsa_attention_scratch_bytes(g, kMaxRows, qsa::kMaxDecodeLanes));
+  // The widest call's line, and the one-row arm's verify calls' (up to 15 rows, in launches past 8).
+  ninfer::DeviceArena arena(std::max(fn::fn_qsa_attention_scratch_bytes(g, kMaxRows, qsa::kMaxDecodeLanes),
+                                     fn::fn_qsa_attention_scratch_bytes(g, 15, 15, fn::verify_launch_rows(g, 15))));
   DeviceBytes d_x(static_cast<std::size_t>(kMaxRows) * H * 2);
   DeviceBytes d_y_bf16(static_cast<std::size_t>(kMaxRows) * H * 2), d_y_hq(static_cast<std::size_t>(kMaxRows) * H * 2);
   DeviceBytes d_sel_tokens(static_cast<std::size_t>(kSparseRows) * kWidth * 4), d_sel_counts(kSparseRows * 4);
@@ -1111,6 +1119,199 @@ int main() {
               fn::fn_qsa_attention_scratch_bytes(g, 16, 8) < 2 * sparse::listed_hq_bytes(g, 16),
           "a verify round of 16 rows plans the listed hq rows of all 16");
   }
+  // ---- one-row: a verify call's rows against the one-row calls at their positions (GitHub #838) --
+  // Two hq-e8-2b stores filled by the same calls; then, on one, a verify call of the lanes' next
+  // columns, and on the other the one-row decode calls at those positions in turn, each appending
+  // its row before the next reads it back from the residual ring. Lanes at 300 tokens (every key
+  // in the window), 1,100 (codec rows below the window) and 2,100 (past dense_threshold(), lists
+  // with holes); every row lists its round's earlier columns.
+  {
+#ifdef IGNIS_TEST_QWEN4_35B_A3B
+    constexpr bool kOneRowBits = true;
+#else
+    constexpr bool kOneRowBits = false;  // Flash-Next keeps its rule until #826
+#endif
+    Store va(IGNIS_KV_FORMAT_HQ_E8_2B), vb(IGNIS_KV_FORMAT_HQ_E8_2B);
+    const qsa::Kv ka = va.kv(dt), kb = vb.kv(dt);
+    const int lanes_all[kSlots] = {0, 1, 2};
+    const int32_t prompt[kSlots] = {300, 1100, 2100};
+    int32_t at[kSlots] = {0, 0, 0};
+    fn::VerifyRecords records;
+    records.rows = kSparseRows;
+    // One call of `tokens` columns a lane from each lane's frontier on `kv`; a lane's rows list
+    // selection_at(position) unless `dense`; `verify` sets the call's records.
+    auto run_on = [&](const qsa::Kv &kv, const std::vector<int> &lanes, const std::vector<int32_t> &firsts, int tokens,
+                      bool dense, bool verify, void *y) {
+      const int rows = static_cast<int>(lanes.size()) * tokens;
+      std::vector<uint16_t> x(static_cast<std::size_t>(rows) * H);
+      std::vector<int32_t> slots, tok, counts;
+      for (std::size_t l = 0; l < lanes.size(); ++l) {
+        slots.push_back(slot_of[lanes[l]]);
+        for (int t = 0; t < tokens; ++t) {
+          const std::vector<uint16_t> xt = token_input(lanes[l], firsts[l] + t);
+          std::copy(xt.begin(), xt.end(), x.begin() + (l * tokens + t) * static_cast<std::size_t>(H));
+          if (!dense) {
+            std::vector<int32_t> list = selection_at(firsts[l] + t);
+            counts.push_back(static_cast<int32_t>(list.size()));
+            list.resize(kWidth, -1);
+            tok.insert(tok.end(), list.begin(), list.end());
+          }
+        }
+      }
+      upload(d_x, x);
+      upload(d_slots, slots);
+      upload(d_positions, firsts);
+      fn::Selection selection;
+      selection.dense = dense;
+      if (!dense) {
+        upload(d_sel_tokens, tok);
+        upload(d_sel_counts, counts);
+        selection.tokens = d_sel_tokens.as<int32_t>();
+        selection.counts = d_sel_counts.as<int32_t>();
+      }
+      MOE_CUDA(cudaDeviceSynchronize());
+      fn::Batch batch;
+      batch.lanes = static_cast<int32_t>(lanes.size());
+      batch.tokens = tokens;
+      batch.slots = d_slots.as<int32_t>();
+      batch.positions = d_positions.as<int32_t>();
+      batch.max_visible = 0;
+      for (int32_t f : firsts) batch.max_visible = std::max(batch.max_visible, f + tokens);
+      batch.verify = verify ? &records : nullptr;
+      arena.reset_peak();
+      FN_RC(qsa::run(g, kv, ix_rope, wv, batch, d_x.p, selection, y, arena, stream));
+      MOE_CUDA(cudaStreamSynchronize(stream));
+      if (verify) {
+        check(arena.peak_used() <= fn::fn_qsa_attention_scratch_bytes(g, rows, rows, fn::verify_launch_rows(g, rows)),
+              "one-row: a verify call of " + std::to_string(rows) + " rows within its plan line");
+      }
+    };
+    // The prompts, the same calls on both stores: dense chunks up to 2,040 tokens, then sparse
+    // chunks of at most kSparseRows.
+    for (int lane : lanes_all) {
+      while (at[lane] < prompt[lane]) {
+        const bool dense = at[lane] + 1 <= 2040;
+        const int32_t end = dense ? std::min(prompt[lane], std::min(at[lane] + kMaxRows, 2040))
+                                  : std::min(prompt[lane], at[lane] + kSparseRows);
+        for (const qsa::Kv *kv : {&ka, &kb}) run_on(*kv, {lane}, {at[lane]}, end - at[lane], dense, false, d_y_hq.p);
+        at[lane] = end;
+      }
+    }
+
+    // The listed rows a verify call of 4 columns a lane decodes, against each one-row call's.
+    {
+      constexpr int T = 4;
+      const int rows = kSlots * T;
+      const std::vector<uint16_t> fk = bf16_vector(8381, static_cast<std::size_t>(rows) * qsa::kKvWidth, -2.0, 2.0);
+      const std::vector<uint16_t> fv = bf16_vector(8383, static_cast<std::size_t>(rows) * qsa::kKvWidth, -2.0, 2.0);
+      auto d_fk = device_copy(fk);
+      auto d_fv = device_copy(fv);
+      std::vector<int32_t> slots, firsts, tok, counts;
+      for (int lane : lanes_all) {
+        slots.push_back(slot_of[lane]);
+        firsts.push_back(at[lane]);
+        for (int t = 0; t < T; ++t) {
+          std::vector<int32_t> list = selection_at(at[lane] + t);
+          counts.push_back(static_cast<int32_t>(list.size()));
+          list.resize(kWidth, -1);
+          tok.insert(tok.end(), list.begin(), list.end());
+        }
+      }
+      upload(d_slots, slots);
+      upload(d_positions, firsts);
+      upload(d_sel_tokens, tok);
+      upload(d_sel_counts, counts);
+      MOE_CUDA(cudaDeviceSynchronize());
+      fn::Batch batch;
+      batch.lanes = kSlots;
+      batch.tokens = T;
+      batch.slots = d_slots.as<int32_t>();
+      batch.positions = d_positions.as<int32_t>();
+      batch.max_visible = at[2] + T;
+      batch.verify = &records;
+      fn::Selection selection;
+      selection.tokens = d_sel_tokens.as<int32_t>();
+      selection.counts = d_sel_counts.as<int32_t>();
+      sparse::HqSource src = va.hq(dt);
+      src.fresh_k = d_fk->as<__nv_bfloat16>();
+      src.fresh_v = d_fv->as<__nv_bfloat16>();
+      sparse::KvSource out;
+      check(sparse::decode_listed_hq(g, src, batch, selection, d_dec_k.as<__nv_bfloat16>(), d_dec_v.as<__nv_bfloat16>(),
+                                     &out, stream) == nullptr,
+            "one-row: the verify call's listed rows decode");
+      MOE_CUDA(cudaStreamSynchronize(stream));
+      const std::size_t per_row = static_cast<std::size_t>(kWidth) * qsa::kKvWidth;
+      const std::vector<uint16_t> vk = download<uint16_t>(d_dec_k.p, rows * per_row);
+      const std::vector<uint16_t> vv = download<uint16_t>(d_dec_v.p, rows * per_row);
+      check(qsa::append(g, ka, batch, d_fk->as<__nv_bfloat16>(), d_fv->as<__nv_bfloat16>(), stream) == nullptr,
+            "one-row: the verify call's rows append");
+      int moved_first = 0, moved_later = 0;
+      for (int l = 0; l < kSlots; ++l) {
+        for (int t = 0; t < T; ++t) {
+          const int row = l * T + t;
+          fn::Batch one;
+          one.lanes = 1;
+          one.tokens = 1;
+          one.slots = d_slots.as<int32_t>() + l;
+          one.positions = d_positions.as<int32_t>();
+          one.max_visible = firsts[l] + t + 1;
+          upload(d_positions, std::vector<int32_t>{firsts[l] + t});
+          fn::Selection own;
+          own.tokens = d_sel_tokens.as<int32_t>() + static_cast<std::size_t>(row) * kWidth;
+          own.counts = d_sel_counts.as<int32_t>() + row;
+          sparse::HqSource one_src = vb.hq(dt);
+          one_src.fresh_k = d_fk->as<__nv_bfloat16>() + static_cast<std::size_t>(row) * qsa::kKvWidth;
+          one_src.fresh_v = d_fv->as<__nv_bfloat16>() + static_cast<std::size_t>(row) * qsa::kKvWidth;
+          MOE_CUDA(cudaDeviceSynchronize());
+          check(sparse::decode_listed_hq(g, one_src, one, own, d_dec_k.as<__nv_bfloat16>(),
+                                         d_dec_v.as<__nv_bfloat16>(), &out, stream) == nullptr,
+                "one-row: a one-row call's listed rows decode");
+          check(qsa::append(g, kb, one, one_src.fresh_k, one_src.fresh_v, stream) == nullptr,
+                "one-row: a one-row call's row appends");
+          MOE_CUDA(cudaStreamSynchronize(stream));
+          const std::size_t n = static_cast<std::size_t>(counts[row]) * qsa::kKvWidth;
+          const std::vector<uint16_t> ok = download<uint16_t>(d_dec_k.p, n), ov = download<uint16_t>(d_dec_v.p, n);
+          const bool same = std::equal(ok.begin(), ok.end(), vk.begin() + row * per_row) &&
+                            std::equal(ov.begin(), ov.end(), vv.begin() + row * per_row);
+          (t == 0 ? moved_first : moved_later) += same ? 0 : 1;
+        }
+      }
+      std::printf("  one-row: listed rows of a verify call of 3 lanes x %d columns: %d first-column and %d later rows "
+                  "not the one-row call's\n",
+                  T, moved_first, moved_later);
+      check(moved_first == 0, "one-row: a round's first column decodes its one-row call's rows");
+      if (kOneRowBits) {
+        check(moved_later == 0, "one-row: every later column decodes its one-row call's rows, bit for bit");
+      } else {
+        check(moved_later > 0, "one-row: Flash-Next's later columns read the round's earlier columns plainly (#826)");
+      }
+      for (int lane : lanes_all) at[lane] += T;
+    }
+
+    // The layer: a verify call's output rows against the one-row calls', within 8 rows and past them.
+    for (const int T : {2, 5}) {
+      const std::vector<int> lanes(lanes_all, lanes_all + kSlots);
+      const std::vector<int32_t> firsts(at, at + kSlots);
+      const int rows = kSlots * T;
+      run_on(ka, lanes, firsts, T, false, true, d_y_bf16.p);
+      const std::vector<uint16_t> wide = download<uint16_t>(d_y_bf16.p, static_cast<std::size_t>(rows) * H);
+      int moved = 0;
+      for (int l = 0; l < kSlots; ++l) {
+        for (int t = 0; t < T; ++t) {
+          run_on(kb, {lanes_all[l]}, {at[l] + t}, 1, false, false, d_y_hq.p);
+          const std::vector<uint16_t> one = download<uint16_t>(d_y_hq.p, H);
+          moved += std::equal(one.begin(), one.end(), wide.begin() + static_cast<std::size_t>(l * T + t) * H) ? 0 : 1;
+        }
+      }
+      std::printf("  one-row: the layer's verify call of %d rows: %d rows not the one-row call's\n", rows, moved);
+      if (kOneRowBits) {
+        check(moved == 0, "one-row: a verify call of " + std::to_string(rows) +
+                              " rows gives every row its one-row call's output, bit for bit");
+      }
+      for (int lane : lanes_all) at[lane] += T;
+    }
+  }
+
   MOE_CUDA(cudaStreamDestroy(stream));
 
   if (g_failed != 0) {

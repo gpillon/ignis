@@ -337,20 +337,23 @@ int32_t run_heads(const Geometry &g, const State &state, const GdnWeights &w, co
     // FP8 and the call is a GEMV's width, and the gating inside the convolution's launch.
     const bool fusion = fused(Fusion::Gdn);
     const auto fp8 = [](const Linear &l) { return l.format == WeightFormat::Fp8RowScale; };
-    if (fusion && rows <= IGNIS_FP8_GEMV_MAX_TOKENS && fp8(w.in_proj_qkv) && fp8(w.in_proj_z) && fp8(w.in_proj_a) &&
-        fp8(w.in_proj_b)) {
+    // GitHub #838: a Qwen4-35B-A3B verify call past 8 rows in launches of 8, every row its one-row
+    // call's bits.
+    const int32_t launch = verify_launch_rows(g, batch);
+    if (fusion && (rows <= IGNIS_FP8_GEMV_MAX_TOKENS || (launch > 0 && launch <= IGNIS_FP8_GEMV_MAX_TOKENS)) &&
+        fp8(w.in_proj_qkv) && fp8(w.in_proj_z) && fp8(w.in_proj_a) && fp8(w.in_proj_b)) {
       const ignis_fp8_segment segments[4] = {{w.in_proj_qkv.data, static_cast<uint32_t>(kConvChannels), qkv},
                                              {w.in_proj_z.data, static_cast<uint32_t>(kValueWidth), z},
                                              {w.in_proj_a.data, static_cast<uint32_t>(kValueHeads), a},
                                              {w.in_proj_b.data, static_cast<uint32_t>(kValueHeads), b}};
-      if (fn_linear_grouped(segments, 4, g.hidden, x, rows, stream) != 0) {
+      if (fn_linear_grouped(segments, 4, g.hidden, x, rows, stream, launch) != 0) {
         fn_set_error(std::string("gdn: the grouped projections: ") + fn_last_error());
         return -1;
       }
-    } else if (fn_linear(w.in_proj_qkv, x, rows, qkv, false, scratch, stream) != 0 ||
-               fn_linear(w.in_proj_z, x, rows, z, false, scratch, stream) != 0 ||
-               fn_linear(w.in_proj_a, x, rows, a, false, scratch, stream) != 0 ||
-               fn_linear(w.in_proj_b, x, rows, b, false, scratch, stream) != 0) {
+    } else if (fn_linear(w.in_proj_qkv, x, rows, qkv, false, scratch, stream, launch) != 0 ||
+               fn_linear(w.in_proj_z, x, rows, z, false, scratch, stream, launch) != 0 ||
+               fn_linear(w.in_proj_a, x, rows, a, false, scratch, stream, launch) != 0 ||
+               fn_linear(w.in_proj_b, x, rows, b, false, scratch, stream, launch) != 0) {
       return -1;
     }
     ConvGating gating;
@@ -447,7 +450,7 @@ int32_t run_heads(const Geometry &g, const State &state, const GdnWeights &w, co
       fn_set_error(std::string("gdn: launch failed: ") + cudaGetErrorString(err));
       return -1;
     }
-    return fn_linear(w.out_proj, split, rows, y, false, scratch, stream);
+    return fn_linear(w.out_proj, split, rows, y, false, scratch, stream, launch);
   } catch (const std::exception &e) {
     fn_set_error(std::string("gdn: ") + e.what());
     return -1;

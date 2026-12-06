@@ -556,10 +556,15 @@ column of a round is a row for each of them, so from 0.11.3 their round
 verifies the number of drafts that pays over all their drafts together, within
 what the row budget leaves each: two requests writing prose verify one draft
 each where the budget would let them verify three, and a request writing code
-beside them lends the round its longer drafts. A round stays within 8 rows,
-whatever the budget: past them it takes about twice the time of a round of 8 on
-the RTX 5090, more than any draft it adds is worth
+beside them lends the round its longer drafts. Up to four requests at once a
+round stays within 8 rows, whatever the budget: past them a round takes about
+1.8 times the time of a round of 8 on the RTX 5090
 ([finding](../../findings/2026-12-06-qwen4-35b-a3bs-dflash2-round-cost-by-rows-across-lanes.md)).
+From five requests on, a row budget of twice the requests or more
+(`--spec-draft-rows`, 10 at five, 16 at eight) still lets each verify one draft,
+10 to 16 rows a round, and `--spec-draft-column-cost 0` verifies every draft the
+budget leaves each, whatever the rows. Such a round runs in launches of 8 rows,
+so every row of it is the one a round of 8 computes.
 Every draft verified and found wrong was
 time spent: on the RTX 5090 a round with one draft takes about 5.1 ms and each
 further draft about 0.36 ms more, so verifying all 7 every round wrote prose,
@@ -567,9 +572,9 @@ which takes 1.9 tokens a round of them, at 266 tokens a second, against 339 at
 2 drafts a round. `--spec-draft-column-cost` is that
 cost of a column, as a share of a round that verifies none (`0.075` measured
 there); `0` verifies the whole window every round, as before. The text is the
-model's at any length, every token the target's choice: a round's width can only
-move a near tie, as a round's rows always could, so greedy output is the same as
-with drafting off up to near ties, and the same on every run
+model's at any length, every token the target's choice: a row's result has the
+same bits whatever the width and the rows of its round, so greedy output is the
+same as with drafting off, and the same on every run
 ([ADR 0112](../../adr/0112-qwen4-35b-a3bs-dflash2-lanes-verify-the-drafts-that-pay-by-the-chance-the-drafter-states-and-the-measured-cost-of-a-column.md)).
 The length goes with the drafts a conversation carries, so one that comes back
 verifies what it would have.
@@ -662,11 +667,13 @@ so a budget of 8 with 3 draft tokens gives 3 drafts at one or two active lanes,
 that are few enough to afford it, and a busy server falls back to plain rounds.
 
 Eight is the default because up to 8 rows every linear layer takes its
-single-token decode route. Past 8 they switch to tensor-core routes whose sums
-run in a different order, so the output is held numerically equivalent to
-speculation off rather than token for token: it can differ where two tokens are
-nearly tied ([ADR 0056](../../adr/0056-speculation-past-eight-verify-rows-is-numerically-equivalent.md)).
-It also costs: on the RTX PRO 6000 a round past 8 rows took 64 to 80 ms against
+single-token decode route. On Flash-Next, past 8 they switch to tensor-core
+routes whose sums run in a different order, so the output is held numerically
+equivalent to speculation off rather than token for token: it can differ where
+two tokens are nearly tied ([ADR 0056](../../adr/0056-speculation-past-eight-verify-rows-is-numerically-equivalent.md)).
+On Qwen4-35B-A3B a round past 8 rows runs in launches of 8 rows instead, so each
+row has speculation off's bits at any budget, as within 8. On Flash-Next it also
+costs: on the RTX PRO 6000 a round past 8 rows took 64 to 80 ms against
 about 19.5 ms at 8, so every wider budget ran 0.42 to 0.84 times the default
 ([finding](../../findings/2026-10-18-verify-rows-on-the-rtx-pro-6000.md)). A budget
 past 8 also reserves the wider rounds' VRAM, taken from the expert cache.

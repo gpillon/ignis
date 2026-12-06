@@ -200,16 +200,18 @@ struct Linear {
 // accumulation, BF16 out (or fp32 with y_f32): kern's ignis_fp8_linear for
 // FP8, our BF16 route otherwise (the vendored BF16 linear only admits its
 // registered 27B problems). [S1: kernel/src/flash_next/linear.cu, its next
-// commit; until it lands a slice's test may shim it over ignis_fp8_linear.]
+// commit; until it lands a slice's test may shim it over ignis_fp8_linear.] With `launch_rows`
+// (GitHub #838, heads.h's verify_launch_rows) in launches of at most that many rows.
 int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_f32,
-                  ninfer::DeviceArena &scratch, cudaStream_t stream);
+                  ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t launch_rows = 0);
 
 // GitHub #819: FP8 row-scale linears of one x in one GEMV launch (ignis_fp8_linear_grouped's
 // segments, BF16 out, 1..IGNIS_FP8_GEMV_MAX_TOKENS rows): the paired form
 // (ignis_fp8_linear_grouped_paired) up to its IGNIS_FP8_PAIRED_MAX_COLS columns, the one-row form
-// past them, the same bits either way. 0, or -1 with fn_set_error. [linear.cu]
+// past them, the same bits either way; with `launch_rows`, any rows in launches of at most that
+// many (GitHub #838). 0, or -1 with fn_set_error. [linear.cu]
 int32_t fn_linear_grouped(const ignis_fp8_segment *segments, uint32_t count, int32_t cols, const void *x, int32_t rows,
-                          cudaStream_t stream);
+                          cudaStream_t stream, int32_t launch_rows = 0);
 
 // A GDN layer's own weights (between its HC mix and inject).
 struct GdnWeights {
@@ -465,8 +467,10 @@ int32_t fn_qsa_attention(const Context &ctx, int32_t attn_ordinal, const QsaWeig
                          const Batch &batch, const void *x, const Selection &selection, void *y,
                          ninfer::DeviceArena &scratch, cudaStream_t stream);
 // `listed_rows`: the rows a decode or verify call decodes its listed hq rows for (at most `rows`):
-// a decode round's lanes or a verify round's columns, the load's widest.
-std::size_t fn_qsa_attention_scratch_bytes(const Geometry &g, int32_t rows, int32_t listed_rows);
+// a decode round's lanes or a verify round's columns, the load's widest. `launch_rows`: a verify
+// round's of `rows` rows (heads.h's verify_launch_rows; GitHub #838), else 0.
+std::size_t fn_qsa_attention_scratch_bytes(const Geometry &g, int32_t rows, int32_t listed_rows,
+                                           int32_t launch_rows = 0);
 
 // [S4] Adds the n-gram embedding to every stream of `hidden` (BF16
 // [rows][streams * hidden], before layer ngram_layer's attention mix):

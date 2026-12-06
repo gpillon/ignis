@@ -105,6 +105,10 @@ ignis_moe_workspace moe_workspace(const FlashNextModel &fn) {
 static_assert(qsa::kMaxDecodeLanes <= sparse::kOneRowSplitRows &&
                   static_cast<int32_t>(verify::kDefaultRows) <= sparse::kOneRowSplitRows,
               "a decode round, and a verify round of the default budget, split as one-row calls");
+// GitHub #838: a Qwen4-35B-A3B verify call's launches are calls the decode routes take: the
+// attention's one-row split and the linears' GEMV.
+static_assert(kVerifyLaunchRows == sparse::kOneRowSplitRows && kVerifyLaunchRows <= IGNIS_FP8_GEMV_MAX_TOKENS,
+              "a verify call's launches split as one-row calls and take the GEMV");
 
 // The KV positions a decode round's indexer and attention are sized for: the context, past the
 // dense threshold so a round is never dense (flash_next_internal.h: a decode graph's selection is
@@ -126,7 +130,7 @@ std::size_t call_scratch_bytes(const Geometry &g, int32_t kv_format, int32_t row
   // A decode call's listed hq rows are all its rows (a verify round's columns among them); a
   // prefill call decodes its visible rows instead (below), its listed line kept at a round's lanes.
   const int32_t listed = tokens == 1 ? rows : std::min(rows, qsa::kMaxDecodeLanes);
-  std::size_t attention = fn_qsa_attention_scratch_bytes(g, rows, listed);
+  std::size_t attention = fn_qsa_attention_scratch_bytes(g, rows, listed, tokens == 1 ? verify_launch_rows(g, rows) : 0);
   if (kv_format == IGNIS_KV_FORMAT_HQ_E8_2B && tokens > 1) {
     // A sparse prefill call decodes every visible row of the lane (S3's plan line).
     attention += 2 * aligned(sparse::visible_hq_bytes(g, max_visible));
@@ -403,6 +407,9 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
   const ignis_moe_geometry moe = g.moe();
   const Weights &w = *fn.weights;
   const int32_t rows = batch.rows();
+  // GitHub #838: a Qwen4-35B-A3B verify call past 8 rows runs its mixes and shared expert (and its
+  // layers their linears) in launches of 8, every row its one-row call's bits.
+  const int32_t launch = verify_launch_rows(g, batch);
   auto *residual = fn.residual->p;
   auto *x = fn.x->p;
   auto *y = fn.y->p;
@@ -461,7 +468,7 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     // The attention sublayer.
     float *inj = injections[next_injections];
     next_injections ^= 1;
-    if (fn_hc_mix_after(g, layer.attn_hc, pending, residual, rows, x, inj, scratch, stream) != 0) {
+    if (fn_hc_mix_after(g, layer.attn_hc, pending, residual, rows, x, inj, scratch, stream, launch) != 0) {
       return fail_pending(where + " attention mix", fn_last_error());
     }
     pending = PendingInject{};
@@ -509,7 +516,7 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     // The MoE sublayer.
     float *mlp_inj = injections[next_injections];
     next_injections ^= 1;
-    if (fn_hc_mix_after(g, layer.mlp_hc, pending, residual, rows, x, mlp_inj, scratch, stream) != 0) {
+    if (fn_hc_mix_after(g, layer.mlp_hc, pending, residual, rows, x, mlp_inj, scratch, stream, launch) != 0) {
       return fail(where + " MoE mix", fn_last_error());
     }
     pending = PendingInject{};
@@ -522,8 +529,18 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     const int32_t shared_rc = run_beside(
         fn.shared_branch, stream,
         [&](cudaStream_t side) {
-          return ignis_moe_shared_expert(&moe, layer.moe.shared_gate, layer.moe.shared_up, layer.moe.shared_down, x,
-                                         static_cast<uint32_t>(rows), fn.shared_h->p, shared, side);
+          const int32_t step = launch > 0 ? launch : rows;
+          for (int32_t first = 0; first < rows; first += step) {
+            const auto at = static_cast<std::size_t>(first);
+            if (ignis_moe_shared_expert(&moe, layer.moe.shared_gate, layer.moe.shared_up, layer.moe.shared_down,
+                                        static_cast<const __nv_bfloat16 *>(x) + at * g.hidden,
+                                        static_cast<uint32_t>(std::min(step, rows - first)),
+                                        static_cast<__nv_bfloat16 *>(fn.shared_h->p) + at * g.shared_intermediate,
+                                        shared + at * g.hidden, side) != 0) {
+              return -1;
+            }
+          }
+          return 0;
         },
         &branch_error);
     const auto fail_joined = [&](const std::string &what, const char *detail) {

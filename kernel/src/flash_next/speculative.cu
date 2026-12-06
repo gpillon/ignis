@@ -24,6 +24,7 @@
 #include "dflash2.h"
 #include "embed_head.h"
 #include "hc.h"
+#include "heads.h"
 #include "verify.h"
 
 #include "ignis_reasoning_redirect.h"
@@ -98,7 +99,7 @@ int32_t run_pass(ignis_model *model, FlashNextModel &fn, const Context &ctx, con
   }
   if (forward(fn, ctx, batch, IGNIS_RESIDENCY_DECODE, scratch, stream, error) != 0) return -1;
   if (fn_head(fn.g, fn.weights->final_mixer, fn.weights->head, fn.residual->p, batch.rows(),
-              model->sampling_decode_logits->p, scratch, stream) != 0) {
+              model->sampling_decode_logits->p, scratch, stream, verify_launch_rows(fn.g, batch)) != 0) {
     *error = std::string("the head: ") + fn_last_error();
     return -1;
   }

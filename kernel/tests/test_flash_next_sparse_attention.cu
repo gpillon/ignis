@@ -27,6 +27,7 @@
 // ADR 0006 / docs/agents/testing.md: no SKIP_RETURN_CODE; a missing GPU fails.
 
 #include "flash_next_sparse_test_common.h"
+#include "../src/flash_next/heads.h"
 
 #include <set>
 
@@ -197,6 +198,11 @@ int main() {
         check(sp::splits_for(g, rows) == sp::splits_for(g, 1),
               "a call of " + std::to_string(rows) + " rows splits a row's list unlike a one-row call");
       }
+      // GitHub #838: a verify call past 8 rows, in launches of 8, splits every row as a one-row call.
+      for (int rows = 9; rows <= 32; ++rows) {
+        check(sp::splits_for(g, rows, fn::kVerifyLaunchRows) == sp::splits_for(g, 1),
+              "a verify call of " + std::to_string(rows) + " rows in launches splits a row unlike a one-row call");
+      }
     } else {
       check(rows_moved > 0, "Flash-Next's split follows the rows until #826, and the check sees no row move");
       // Today's split counts on Flash-Next (512 CTAs over rows x 2 KV heads, at most 65 tiles; one past 127 rows).
@@ -205,6 +211,10 @@ int main() {
         check(sp::splits_for(g, rows) == want[rows], "Flash-Next's split at " + std::to_string(rows) + " rows moved");
       }
       check(sp::splits_for(g, 128) == 1 && sp::splits_for(g, 127) == 3, "Flash-Next's prefill split moved");
+      for (int rows = 9; rows <= 32; ++rows) {
+        check(sp::splits_for(g, rows, fn::kVerifyLaunchRows) == sp::splits_for(g, rows),
+              "Flash-Next's verify split at " + std::to_string(rows) + " rows follows launches before #826");
+      }
     }
   }
 

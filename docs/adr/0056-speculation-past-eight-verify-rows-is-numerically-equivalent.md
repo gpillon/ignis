@@ -7,7 +7,9 @@ status: accepted
 A Flash-Next verify round carries lanes x (drafts + 1) rows, within a budget (`spec.draft_rows`) that is 8 unless a
 load names a wider one. Up to 8 rows every linear, mix and grouped GEMV takes its decode-phase GEMV route; past 8 they
 take their tensor-core routes, whose reduction order differs, and the MoE runs its decode route in launches of 8 rows.
-**A verify budget past 8 rows is held numerically equivalent to speculation off, not to its text.**
+**On Flash-Next a verify budget past 8 rows is held numerically equivalent to speculation off, not to its text. On
+Qwen4-35B-A3B a round past 8 rows runs in launches of 8 rows (`kVerifyLaunchRows`, GitHub #838) and every row is
+speculation off's, bit for bit, at any budget.**
 
 The seam MTP is held to at 8 rows, the near-tie rule (greedy spec-on's free-running text equals spec-off's, a
 divergence passing only within one BF16 ulp on the prefill route), refuses wide rounds where 8 rows show no divergence
@@ -28,9 +30,13 @@ measurement and its reason, are `crates/core/tests/support/logit_drift.rs`'s, wh
 
 ## Considered Options
 
-- **Launches of 8 rows wherever a route switches at 8**: each row then computes as in a round of 8, which is itself
-  not bit-exact against spec-off, so the seam would still be the near-tie rule, and the dense weights are read once
-  per 8 rows. Rejected: it pays bandwidth for a seam that is a tolerance anyway.
+- **Launches of 8 rows wherever a route switches at 8**: each row then computes as in a round of 8. On Flash-Next a
+  round of 8 is itself not bit-exact against spec-off, so the seam would still be the near-tie rule, and the dense
+  weights are read once per 8 rows: rejected there until #826, it pays bandwidth for a seam that is a tolerance
+  anyway. Taken on Qwen4-35B-A3B, where a round of 8 rows is spec-off's row for row (below), so the launches make a
+  wider round exact too, and where they cost less than the tensor-core routes they replace: the linears, the
+  hyper-connection mixes, the shared expert and the head run in launches of 8, the attention splits every row as a
+  one-row call. Any one of them left on its wide route moves every row.
 - **GEMV kernels wider than 8 tokens**, each token's sums in the 8-token kernel's order, the weights read once a
   round: bit-identical per row to a round of 8, at the cost of a kernel redesign. Rejected for the same reason; it
   stays the path if a budget past 8 ever has to be token for token.
@@ -57,10 +63,13 @@ measurement and its reason, are `crates/core/tests/support/logit_drift.rs`'s, wh
 - The near-tie rule at 8 rows is one BF16 ulp on Flash-Next and 16 on Qwen4-35B-A3B, where a free-running text parted
   at a gap of 3 (GitHub #806): its rounds' logits sit a median of 7-10 ulps from speculation off's, as Flash-Next's do,
   and the wider one is the near tie a moved pick is held to past 8 rows.
-- Up to 8 rows a Qwen4-35B-A3B lane's attention is also its own alone: the sparse attention splits a round's rows as
-  one-row calls (`sparse::kOneRowSplitRows`, GitHub #831), so a lane the drafts leave in a narrower round than a
-  draft-free run's still leaves that run's state. Flash-Next's split follows the round's rows until #826; the 27B does
-  not run that attention.
+- A Qwen4-35B-A3B row is its one-row call's whatever its round carries: the sparse attention splits a round's rows
+  as one-row calls (`sparse::kOneRowSplitRows`, GitHub #831), under hq-e8-2b a row reads its round's earlier columns
+  as the residual ring returns them to the one-row call at its position and ends its residual window there
+  (`sparse::HqSource`, GitHub #838), and past 8 rows the launches above. So a drafted round commits speculation
+  off's greedy text and leaves its state, at any width and window, in both KV formats; the near-tie rule and the
+  bounds below stay the tests' rules there and are met with no drift. Flash-Next's split and fresh rows follow the
+  round until #826; the 27B does not run that attention.
 - The rest of these bounds are Flash-Next's. The method, a round past 8 rows held teacher-forced, row by row, reaches
   the 27B's DFlash2 round past 8 columns a lane, whose reference is its base round rather than speculation off and whose bounds
   are its own (ADR 0104): on that model the base round itself already sits past these.

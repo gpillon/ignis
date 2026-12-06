@@ -310,6 +310,10 @@ int32_t run(const Geometry &g, const Kv &kv, const indexer::Rope &rope, const Qs
                 std::to_string(batch.verify->rows));
   }
   const bool hq = kv.kv_format == IGNIS_KV_FORMAT_HQ_E8_2B;
+  // GitHub #838: a Qwen4-35B-A3B verify call past 8 rows runs its projections in launches of 8 and
+  // splits its attention as one-row calls (sparse::attend reads the same), every row its one-row
+  // call's bits.
+  const int32_t launch = verify_launch_rows(g, batch);
 
   try {
     auto scope = scratch.scope();
@@ -320,19 +324,21 @@ int32_t run(const Geometry &g, const Kv &kv, const indexer::Rope &rope, const Qs
     auto *q = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(r * o_width).data);
     auto *out = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(r * o_width).data);
     // GitHub #306, step 6: the three projections of x in one grouped GEMV launch when all three are
-    // FP8 and the call is a GEMV's width; a split call's combine takes the output gate.
+    // FP8 and the call (or each of its launches) is a GEMV's width; a split call's combine takes the
+    // output gate.
     const bool fusion = fused(Fusion::Qsa);
     const auto fp8 = [](const Linear &l) { return l.format == WeightFormat::Fp8RowScale; };
-    if (fusion && rows <= IGNIS_FP8_GEMV_MAX_TOKENS && fp8(w.q_proj) && fp8(w.k_proj) && fp8(w.v_proj)) {
+    if (fusion && (rows <= IGNIS_FP8_GEMV_MAX_TOKENS || (launch > 0 && launch <= IGNIS_FP8_GEMV_MAX_TOKENS)) &&
+        fp8(w.q_proj) && fp8(w.k_proj) && fp8(w.v_proj)) {
       const ignis_fp8_segment segments[3] = {{w.q_proj.data, static_cast<uint32_t>(q_width), qg},
                                              {w.k_proj.data, static_cast<uint32_t>(kKvWidth), k},
                                              {w.v_proj.data, static_cast<uint32_t>(kKvWidth), v}};
-      if (fn_linear_grouped(segments, 3, g.hidden, x, rows, stream) != 0) {
+      if (fn_linear_grouped(segments, 3, g.hidden, x, rows, stream, launch) != 0) {
         return fail(std::string("the grouped projections: ") + fn_last_error());
       }
-    } else if (fn_linear(w.q_proj, x, rows, qg, false, scratch, stream) != 0 ||
-               fn_linear(w.k_proj, x, rows, k, false, scratch, stream) != 0 ||
-               fn_linear(w.v_proj, x, rows, v, false, scratch, stream) != 0) {
+    } else if (fn_linear(w.q_proj, x, rows, qg, false, scratch, stream, launch) != 0 ||
+               fn_linear(w.k_proj, x, rows, k, false, scratch, stream, launch) != 0 ||
+               fn_linear(w.v_proj, x, rows, v, false, scratch, stream, launch) != 0) {
       return -1;
     }
     if (const Status st = prepare(g, rope, w.q_norm, w.k_norm, batch, qg, q, k, stream)) return fail(st);
@@ -382,9 +388,9 @@ int32_t run(const Geometry &g, const Kv &kv, const indexer::Rope &rope, const Qs
     if (selection.dense) {
       if (const Status st = attend_dense(g, source, kv.slots, batch, q, out, stream)) return fail(st);
     } else {
-      const std::size_t partials = sparse::partial_bytes(g, rows);
+      const std::size_t partials = sparse::partial_bytes(g, rows, launch);
       void *partial = partials == 0 ? nullptr : scratch.alloc_bytes(partials).data;
-      gated = fusion && sparse::splits_for(g, rows) > 1;
+      gated = fusion && sparse::splits_for(g, rows, launch) > 1;
       if (const sparse::Status st =
               sparse::attend(g, source, batch, q, selection, out, partial, stream, gated ? qg : nullptr)) {
         return fail(st);
@@ -393,7 +399,7 @@ int32_t run(const Geometry &g, const Kv &kv, const indexer::Rope &rope, const Qs
     if (!gated) {
       if (const Status st = gate(g, batch, qg, out, stream)) return fail(st);
     }
-    return fn_linear(w.o_proj, out, rows, y, false, scratch, stream);
+    return fn_linear(w.o_proj, out, rows, y, false, scratch, stream, launch);
   } catch (const std::exception &e) {
     return fail(e.what());
   }
@@ -450,15 +456,17 @@ int32_t fn_qsa_attention(const Context &ctx, int32_t attn_ordinal, const QsaWeig
 // 2 * visible_hq_bytes(g, max_visible)): that scales with max_visible, so it is S3's plan line,
 // not this one (coordinator, 2026-10-05). GitHub #831: a call of sparse::kOneRowSplitRows rows may
 // split into more partials than a wider one (Qwen4-35B-A3B's rows split as one-row calls), so a
-// wider call's line is at least that call's.
-std::size_t fn_qsa_attention_scratch_bytes(const Geometry &g, int32_t rows, int32_t listed_rows) {
+// wider call's line is at least that call's; GitHub #838: a verify call in launches of
+// `launch_rows` (heads.h's verify_launch_rows) splits every row as a one-row call.
+std::size_t fn_qsa_attention_scratch_bytes(const Geometry &g, int32_t rows, int32_t listed_rows, int32_t launch_rows) {
   if (rows <= 0) return 0;
-  const auto line = [&](int32_t r) {
+  const auto line = [&](int32_t r, int32_t launch) {
     const std::size_t decoded = std::max(sparse::listed_hq_bytes(g, std::min(r, listed_rows)),
                                          sparse::visible_hq_bytes(g, g.dense_threshold()));
-    return qsa::activation_bytes(g.q_heads, r) + 2 * qsa::aligned(decoded) + qsa::aligned(sparse::partial_bytes(g, r));
+    return qsa::activation_bytes(g.q_heads, r) + 2 * qsa::aligned(decoded) +
+           qsa::aligned(sparse::partial_bytes(g, r, launch));
   };
-  return std::max(line(rows), line(std::min(rows, sparse::kOneRowSplitRows)));
+  return std::max({line(rows, 0), line(rows, launch_rows), line(std::min(rows, sparse::kOneRowSplitRows), 0)});
 }
 
 }  // namespace ignis::flash_next
