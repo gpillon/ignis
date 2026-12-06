@@ -331,9 +331,16 @@ pub fn flash_next_speculation(
     let Some(speculation) = shape.speculation.filter(|_| !shape.speculation_off) else {
         return Ok(None);
     };
+    // The review of #810: each backend by name, so none silently becomes the MTP head.
     let backend = match speculation.backend() {
         SpeculativeBackend::Dflash2 => SpeculativeBackend::Dflash2,
-        _ => SpeculativeBackend::Mtp,
+        SpeculativeBackend::Mtp => SpeculativeBackend::Mtp,
+        SpeculativeBackend::VerifyOnly => {
+            return Err(
+                "--spec-backend verify-only: the verify substrate drafts nothing a server load fills (a test's fake drafter does)"
+                    .to_string(),
+            )
+        }
     };
     if backend == SpeculativeBackend::Mtp && !companion.exists() {
         return Err(format!(
@@ -1879,7 +1886,7 @@ pub(crate) fn flash_next_load(
         Some(ignis_core::SpeculativeBackend::Mtp) => {
             Some(flash_next::mtp::open(artifact_path, &reader, &geometry).map_err(|e| e.to_string())?.1)
         }
-        _ => None,
+        Some(ignis_core::SpeculativeBackend::Dflash2 | ignis_core::SpeculativeBackend::VerifyOnly) | None => None,
     };
     // GitHub #815: a DFlash2 load's drafter, its part or its container held to
     // this one and bound for the plan before any of its weights is read --
@@ -1892,7 +1899,7 @@ pub(crate) fn flash_next_load(
             let load = ignis_core::flash_next_dflash2::Dflash2Load::planned(&opened)?;
             Some((opened, load))
         }
-        _ => None,
+        Some(ignis_core::SpeculativeBackend::Mtp | ignis_core::SpeculativeBackend::VerifyOnly) | None => None,
     };
     let dflash2_load = dflash2.as_ref().map(|(_, load)| load);
     let drafter_geometry = dflash2_load.map(|load| *load.geometry());
@@ -2641,6 +2648,20 @@ mod tests {
         assert_eq!(stepless.with_draft_vocab(list).mtp_chain().step_cost, 0.0);
         let listed_whole = flash_next_speculation(&EngineShape { draft_column_cost: 0, ..named }, present).unwrap().unwrap();
         assert!(!listed_whole.with_draft_vocab(list).draft_length().chooses(), "0 verifies every draft the head made");
+    }
+
+    /// The review of #810: a Flash-Next load drafts with the backend it was given or refuses it by
+    /// name; none becomes the MTP head. The verify substrate alone drafts nothing a server could fill
+    /// (a test's fake drafter fills it), so a load given it is refused, the head's companion beside it.
+    #[test]
+    fn a_flash_next_load_refuses_the_verify_substrate_by_name_and_never_takes_it_for_the_mtp_head() {
+        let present = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let substrate = EngineShape {
+            speculation: Some(ignis_core::Speculation::new(ignis_core::SpeculativeBackend::VerifyOnly, 3).unwrap()),
+            ..EngineShape::default()
+        };
+        let refused = flash_next_speculation(&substrate, present).expect_err("not a drafter of a server load");
+        assert!(refused.contains("verify-only"), "{refused}");
     }
 
     #[test]
