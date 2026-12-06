@@ -74,6 +74,19 @@ and the state by about 247,900 of 248,320 logits: the attention's split by a rou
 wide routes (ADR 0056). With different prompts at two to four lanes the text held the near-tie rule against the width's
 window and against speculation off, the same on a second run.
 
+**Served, before and after.** #811's command (`ignis-bench qwen4-compare`, the 829a bench binary), release servers of
+278b6112 (`834-0-278b6112`) and of the rule (`834-1-6dc3fbe4`), `--drafting dflash2,mtp --at-once 2,3,4 --starts 2
+--no-kernels --longest-tokens 0`, the recorded agent requests; not VOID (no build beside it); raw record
+`.scratch/834/pair/`. DFlash2, tok/s before and after, temperature 0: 2 requests at once 613.7 and 646.4 (+5.3%,
+outside both spreads), 3 at once 660.1 and 680.1 (+3.0%), 4 at once 741.6 and 768.5 (+3.6%, inside the before's 5.8%
+spread; +3.1% at temperature 1, outside it); one request code -0.2%, JSON -1.3%, conversation +2.5%, prose +1.2% (the
+one-lane rule is unchanged: the spread), the agent requests +6.7% inside the before's 14% spread. The MTP head, whose
+code did not change, moved by -3.3% to +2.3%, all inside their spreads. At three and four requests the gain comes from
+the rounds two lanes run once the others finish, and from draft-free rounds, after a prompt is read, at one column
+rather than the width's window. After the rule DFlash2 wrote 646, 680 and 769 tok/s at two, three and four requests
+against the head's 528, 620 and 710, and the agent requests at 362 against the head's 353 (temperature 1: 341 against
+324).
+
 ## Finding
 
 - **#829's column cost carries to several lanes as a cost a row**: `1 + cost * lanes * k` in rounds of the same
@@ -87,6 +100,8 @@ window and against speculation off, the same on a second run.
   over all the lanes' chances gains a few percent on these texts and more where drafts are seldom taken: three and
   four lanes run one draft a lane whatever the rule, the cost that keeps DFlash2 slower than no drafting at three
   and four requests on conversation, prose and agent work.
+- **Served, the rule is faster at two to four requests at once** (+5.3%, +3.0% and +3.6%) and level alone, the
+  most at two requests, the only width with a window to choose at 8 rows.
 - **The other engine's batch rule needs its rounds**: its windows give each request its own rows (dozens a round),
   so its drafts go to the requests that use them; made uniform at 8 rows, it replays within 1% of the width's window.
 
