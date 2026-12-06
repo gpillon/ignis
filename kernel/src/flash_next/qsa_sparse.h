@@ -128,6 +128,22 @@ Status check_geometry(const Geometry &g);
 // (GitHub #838: a verify call past them, heads.h's verify_launch_rows).
 int32_t splits_for(const Geometry &g, int32_t rows, int32_t launch_rows = 0);
 
+// How a call's CTAs walk their lists' 32-token tiles (GitHub #837). Both put the same K and V rows in
+// the same shared-memory tiles and run the same instructions on them in the same order, so they give
+// the same bits on any call:
+//   PerTile  a tile's positions read, then its K and V rows gathered, then its MMAs and softmax, each
+//            step waiting for the one before (a thread's gathers one at a time);
+//   Staged   a tile's K and V rows copied asynchronously while the tile before it computes (its K
+//            during that tile's softmax and P V, its V during its own S and softmax), every copy of a
+//            tile in flight at once; one warp computes a tile's row offsets a tile ahead, from list
+//            entries it read two tiles ahead.
+// A prefill call wider than kOneRowSplitRows rows walks Staged: its CTAs walk a row's whole list (65
+// tiles at full width), and PerTile's wait for each tile's gathers was most of their time. Every
+// other call -- a decode or verify round, whose rows' lists are split over many CTAs of a few tiles
+// each, or a prefill call of a one-row split -- walks PerTile.
+enum class Walk : int32_t { PerTile = 0, Staged = 1 };
+Walk walk_for(const Batch &batch);
+
 // q: BF16 [rows][q_heads][head_dim] (normed, roped); out: BF16 [rows][q_heads][head_dim].
 // selection must not be dense. `partials` holds splits_for > 1's partial results
 // (partial_bytes; a verify call's at its verify_launch_rows), else may be null. With `gate` (QSA's qg, [rows][q_heads][2][head_dim], the gate
@@ -137,6 +153,11 @@ int32_t splits_for(const Geometry &g, int32_t rows, int32_t launch_rows = 0);
 Status attend(const Geometry &g, const KvSource &kv, const Batch &batch, const __nv_bfloat16 *q,
               const Selection &selection, __nv_bfloat16 *out, void *partials, cudaStream_t stream,
               const __nv_bfloat16 *gate = nullptr);
+// attend() on a named walk instead of walk_for(batch)'s: the tests that hold the two walks to the
+// same bits call both on one call.
+Status attend_walk(Walk walk, const Geometry &g, const KvSource &kv, const Batch &batch, const __nv_bfloat16 *q,
+                   const Selection &selection, __nv_bfloat16 *out, void *partials, cudaStream_t stream,
+                   const __nv_bfloat16 *gate = nullptr);
 std::size_t partial_bytes(const Geometry &g, int32_t rows, int32_t launch_rows = 0);
 
 }  // namespace ignis::flash_next::sparse
