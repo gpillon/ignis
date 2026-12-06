@@ -266,7 +266,7 @@ pub fn flash_next_window_within(window: u32, mtp: bool, room: u64) -> u32 {
     }
 }
 
-pub use crate::draft_length::DraftLength;
+pub use crate::draft_length::{DraftLength, Proposed};
 
 /// A Flash-Next load's speculation (spec flash-next/07): its backend
 /// ([`SpeculativeBackend::Mtp`], [`SpeculativeBackend::VerifyOnly`] for a

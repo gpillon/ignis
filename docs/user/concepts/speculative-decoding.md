@@ -516,7 +516,7 @@ another model's, before the model's checksum is read and anything loads
 | State per lane and retained slot | one more attention section in the pool | a drafter window of 10 MiB |
 | Draft tokens | 1 to 7, 2 when you name none | 1 to 7, always named for it |
 | Draft rule | the fixed draft | the fixed draft |
-| Drafts a lane at 1, 2, 3, 4 and 5 or more lanes, 8 rows | 2, 2, 1, 1, 0 (at 2) | at one, those of 7 that pay, each round; 3, 1, 1, 0 (at 7) |
+| Drafts a lane at 1, 2, 3, 4 and 5 or more lanes, 8 rows | 2, 2, 1, 1, 0 (at 2) | those of 7 that pay, each round, up to 7, 3, 1, 1; 0 (at 7) |
 
 **Name its window.** A window a profile gives the head is the head's: under
 `rtx5090` and `rtx-16gb`, `--qwen435ba3b-spec-backend dflash2` alone refuses the start and asks
@@ -551,8 +551,16 @@ block every round and says how sure it is of each draft: the share its pick
 holds of the 16 candidates its selector scored. A request alone then verifies,
 each round, the drafts whose chance of being taken pays for the time their
 columns add to the round, at least one: most of the block on code and JSON,
-one or two on prose. With two requests or more at once a round verifies what
-the row budget leaves each, as before. Every draft verified and found wrong was
+one or two on prose. Requests running together share their rounds, and every
+column of a round is a row for each of them, so from 0.11.3 their round
+verifies the number of drafts that pays over all their drafts together, within
+what the row budget leaves each: two requests writing prose verify one draft
+each where the budget would let them verify three, and a request writing code
+beside them lends the round its longer drafts. A round stays within 8 rows,
+whatever the budget: past them it takes about twice the time of a round of 8 on
+the RTX 5090, more than any draft it adds is worth
+([finding](../../findings/2026-12-06-qwen4-35b-a3bs-dflash2-round-cost-by-rows-across-lanes.md)).
+Every draft verified and found wrong was
 time spent: on the RTX 5090 a round with one draft takes about 5.1 ms and each
 further draft about 0.36 ms more, so verifying all 7 every round wrote prose,
 which takes 1.9 tokens a round of them, at 266 tokens a second, against 339 at

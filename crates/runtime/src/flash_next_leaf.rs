@@ -47,7 +47,7 @@ use ignis_core::ngram_table::{GatherGate, NgramTable, PendingRows};
 use ignis_core::residency::device::{DeviceResidency, LendDesc};
 use ignis_core::residency::{LendSchedule, ResidencyMirror};
 use ignis_core::seq::{ArenaBuffer, HostArena, PinnedAllocError, Seq, SeqCheckpoint, SeqPool, SeqPrefix, Window};
-use ignis_core::speculation::{flash_next_window_within, DraftLength, SpeculativeBackend};
+use ignis_core::speculation::{flash_next_window_within, DraftLength, Proposed, SpeculativeBackend};
 use ignis_core::step;
 use ignis_core::types::{DecodeParams, SpecCounters, TokenId};
 use ignis_core::{ArtifactHash, BlobIdentity};
@@ -461,17 +461,17 @@ impl FlashNextLeaf {
         Self::ran_on_the_gpu(model);
         let context_tokens = self.table.new_context().recent().len();
         let draft_length = self.options.speculation.map(|s| s.draft_length()).unwrap_or(DraftLength::new(0));
-        let width = runs.len() as u32;
+        // GitHub #829, #834: the drafts that pay, of each lane's block, allotted across the
+        // round's lanes: the lane's next round verifies them, and a moved lane carries them.
+        let keeps = draft_length
+            .allot(&runs.iter().map(|run| Proposed { drafts: run.next_drafts.len(), chances: &run.next_chances }).collect::<Vec<_>>());
         let mut out = Vec::with_capacity(runs.len());
-        for (sequence, run) in sequences.iter_mut().zip(runs) {
+        for ((sequence, run), keep) in sequences.iter_mut().zip(runs).zip(keeps) {
             let committed: Vec<u32> = run.tokens.iter().map(|&t| t as u32).collect();
             let mut history = sequence.context.recent().to_vec();
             history.extend_from_slice(&committed);
             sequence.context = NgramContext::from_recent(self.table.hasher(), &history[history.len() - context_tokens..])
                 .map_err(|e| leaf_error("n-gram context", e))?;
-            // GitHub #829: the drafts that pay, of the drafter's block: the lane's next round
-            // verifies them, and a moved lane carries them.
-            let keep = draft_length.drafts(&run.next_chances, run.next_drafts.len(), width);
             sequence.drafts = run.next_drafts[..keep].iter().map(|&t| t as u32).collect();
             // Committed drafts: the run past its anchor, which a stop cut may
             // leave shorter than what the target accepted.
