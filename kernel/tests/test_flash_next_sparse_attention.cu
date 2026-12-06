@@ -10,6 +10,9 @@
 //            lists spread over 65 splits and merged; also captured in a CUDA graph and replayed;
 //   index    the same decode rows read from a [rows][width][kv_heads][256] scratch by list index
 //            (the hq-e8-2b decode route's source) must equal the paged run bit for bit;
+//   rows     GitHub #831: every row of a call of 1 to 8 rows over 1 to 4 lanes against its own
+//            one-row call, from the pages and by index: bit for bit on Qwen4-35B-A3B, while
+//            Flash-Next's split still follows the call's rows (until #826);
 //   coded    position-coded pages (flash_next_sparse_test_common.h): with every weight exactly 1
 //            the output is exactly the listed positions' code histogram, so one wrong, missing or
 //            repeated row of 2051 shows as ~16 BF16 ulps -- prefill and decode, and a MUTATION arm
@@ -44,7 +47,9 @@ int main() {
   upload(dk, pg.k);
   upload(dv, pg.v);
   upload(dtables, pg.tables);
-  Device d(std::max<size_t>(sp::partial_bytes(g, 3), 256));
+  size_t partial = 256;
+  for (int rows = 1; rows <= 8; ++rows) partial = std::max(partial, sp::partial_bytes(g, rows));
+  Device d(partial);
   upload(d.q, q);
   cudaStream_t stream = nullptr;
   MOE_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
@@ -104,6 +109,103 @@ int main() {
     by_index.kv_heads = kKvHeads;
     by_index.mode = sp::KvSource::Mode::ByIndex;
     check(run(d, dec, attend_on(by_index), stream) == eager, "by-index source differs from the paged run");
+  }
+
+  // GitHub #831: a row's output does not depend on how many rows its call carries. Calls of 1 to 4 lanes
+  // of 1 to 8 / lanes columns (a decode round's lanes, a verify round's columns), each lane's rows listing
+  // the full 2051 or ending around the first, second and third 32-token tile of a split, every row against
+  // its own one-row call, from the pages and by list index. On Qwen4-35B-A3B every call of up to 8 rows
+  // splits a row's list as a one-row call does, so every row is its one-row call's bit for bit. Flash-Next
+  // keeps the split that follows the call's rows until #826: its split counts are today's, and the same
+  // check sees its rows move, which shows the check catches a split that follows the rows.
+  {
+#ifdef IGNIS_TEST_QWEN4_35B_A3B
+    constexpr bool kRowsIndependent = true;
+#else
+    constexpr bool kRowsIndependent = false;
+#endif
+    const int32_t starts[4] = {5990, 28, 61, 93};  // lane l's first position: lists of 2051, 29.., 62.., 94..
+    const int32_t lane_slots[4] = {0, 1, 2, 0};
+    const size_t row_elems = static_cast<size_t>(kWidth) * kKvHeads * kHd;
+    DeviceBytes index_k(8 * row_elems * 2), index_v(8 * row_elems * 2);
+    // A call's listed K/V laid out by list index ([rows][width][kv_heads][256]), as the hq decode leaves them.
+    auto by_index_of = [&](const Call &c) {
+      std::vector<uint16_t> sk(c.lists.size() * row_elems, 0), sv(sk.size(), 0);
+      for (size_t r = 0; r < c.lists.size(); ++r) {
+        const int slot = c.slots[r / c.tokens];
+        for (size_t i = 0; i < c.lists[r].size(); ++i) {
+          for (int h = 0; h < kKvHeads; ++h) {
+            const size_t src = pg.row_at(slot, c.lists[r][i], h);
+            const size_t dst = r * row_elems + (i * kKvHeads + h) * kHd;
+            std::copy(&pg.k[src], &pg.k[src] + kHd, &sk[dst]);
+            std::copy(&pg.v[src], &pg.v[src] + kHd, &sv[dst]);
+          }
+        }
+      }
+      upload(index_k, sk);
+      upload(index_v, sv);
+      sp::KvSource kv;
+      kv.k = index_k.as<__nv_bfloat16>();
+      kv.v = index_v.as<__nv_bfloat16>();
+      kv.kv_heads = kKvHeads;
+      kv.mode = sp::KvSource::Mode::ByIndex;
+      return kv;
+    };
+    const size_t row_out = static_cast<size_t>(kQHeads) * kHd;
+    // A one-row call reads its row's q: the call's row r's.
+    auto attend_from = [&](const sp::KvSource &kv, int q_row) -> Enqueue {
+      return [&, kv, q_row](const fn::Batch &b, const fn::Selection &sel, cudaStream_t s) {
+        SP_OK(sp::attend(g, kv, b, d.q.as<__nv_bfloat16>() + static_cast<size_t>(q_row) * row_out, sel,
+                         d.out.as<__nv_bfloat16>(), d.partials.p, s));
+      };
+    };
+    int rows_checked = 0, rows_moved = 0;
+    for (int source = 0; source < 2; ++source) {
+      for (int lanes = 1; lanes <= 4; ++lanes) {
+        for (int tokens = 1; lanes * tokens <= 8; ++tokens) {
+          Call c;
+          c.tokens = tokens;
+          for (int l = 0; l < lanes; ++l) {
+            c.slots.push_back(lane_slots[l]);
+            c.positions.push_back(starts[l]);
+            for (int t = 0; t < tokens; ++t) c.lists.push_back(make_list(starts[l] + t, static_cast<uint32_t>(l + 1)));
+          }
+          const auto got = run(d, c, attend_from(source == 0 ? paged : by_index_of(c), 0), stream);
+          for (int r = 0; r < lanes * tokens; ++r) {
+            Call one;
+            one.slots = {c.slots[r / tokens]};
+            one.positions = {c.positions[r / tokens] + r % tokens};
+            one.tokens = 1;
+            one.lists = {c.lists[r]};
+            const auto alone = run(d, one, attend_from(source == 0 ? paged : by_index_of(one), r), stream);
+            const bool same = std::equal(alone.begin(), alone.end(), got.begin() + static_cast<size_t>(r) * row_out);
+            ++rows_checked;
+            rows_moved += same ? 0 : 1;
+            if (kRowsIndependent) {
+              check(same, std::string(source == 0 ? "paged" : "by-index") + " call of " + std::to_string(lanes) +
+                              " lane(s) x " + std::to_string(tokens) + ": row " + std::to_string(r) + " (" +
+                              std::to_string(c.lists[r].size()) + " listed) is not its one-row call's");
+            }
+          }
+        }
+      }
+    }
+    std::printf("  rows against their one-row calls: %d of %d rows moved (%s)\n", rows_moved, rows_checked,
+                kRowsIndependent ? "none may" : "the split follows the rows until #826");
+    if (kRowsIndependent) {
+      for (int rows = 1; rows <= 8; ++rows) {
+        check(sp::splits_for(g, rows) == sp::splits_for(g, 1),
+              "a call of " + std::to_string(rows) + " rows splits a row's list unlike a one-row call");
+      }
+    } else {
+      check(rows_moved > 0, "Flash-Next's split follows the rows until #826, and the check sees no row move");
+      // Today's split counts on Flash-Next (512 CTAs over rows x 2 KV heads, at most 65 tiles; one past 127 rows).
+      const int32_t want[9] = {0, 65, 65, 65, 64, 52, 43, 37, 32};
+      for (int rows = 1; rows <= 8; ++rows) {
+        check(sp::splits_for(g, rows) == want[rows], "Flash-Next's split at " + std::to_string(rows) + " rows moved");
+      }
+      check(sp::splits_for(g, 128) == 1 && sp::splits_for(g, 127) == 3, "Flash-Next's prefill split moved");
+    }
   }
 
   // Coded pages: every weight exactly 1 (q = 1, K = 0), or a needle.

@@ -15,8 +15,11 @@
 // of BF16 m16n8k16 tensor core tiles (padded to 16), the row's list is walked in 32-token tiles whose K and V rows are
 // gathered by position through the block table, softmax runs online in fp32 (exp2, the 1/16
 // scale folded in). Decode spreads a row's list over several splits and merges them in a second
-// kernel; prefill rows run one split each. Graph-safe: grids depend on the row count only, and
-// each row's list length is read on the device.
+// kernel; prefill rows run one split each. On Qwen4-35B-A3B a call of up to kOneRowSplitRows rows
+// splits every row's list as a one-row call does, so a row's output has the bits of its own one-row
+// call whatever else its round carries (GitHub #831); Flash-Next's split follows the call's rows
+// until #826. Graph-safe: grids depend on the row count only, and each row's list length is read
+// on the device.
 //
 // KV sources: the paged BF16 planes (ninfer page-major [head_dim][64][kv_heads][pages]), or a
 // BF16 scratch the hq-e8-2b route decodes rows into: a decode call's listed rows (read by list
@@ -36,6 +39,10 @@ namespace ignis::flash_next::sparse {
 
 inline constexpr int32_t kHeadDim = 256;
 inline constexpr int32_t kTileTokens = 32;
+// GitHub #831: the widest call whose rows Qwen4-35B-A3B splits as one-row calls -- every decode round
+// (qsa::kMaxDecodeLanes lanes) and every verify round of the default budget (verify::kDefaultRows) --
+// the width up to which a round's linears take their decode-phase routes too (ADR 0056).
+inline constexpr int32_t kOneRowSplitRows = 8;
 
 using Status = const char *;
 
@@ -111,7 +118,8 @@ std::size_t scratch_bytes(const Geometry &g, int32_t kv_format, int32_t rows, in
 // The geometry this kernel is written for (a model's of heads.h); anything else is refused by name.
 Status check_geometry(const Geometry &g);
 
-// Splits of a row's list a call of `rows` rows uses (1 for wide prefill calls).
+// Splits of a row's list a call of `rows` rows uses (1 for wide prefill calls): on Qwen4-35B-A3B a
+// one-row call's up to kOneRowSplitRows rows.
 int32_t splits_for(const Geometry &g, int32_t rows);
 
 // q: BF16 [rows][q_heads][head_dim] (normed, roped); out: BF16 [rows][q_heads][head_dim].

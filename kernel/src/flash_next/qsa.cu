@@ -448,12 +448,17 @@ int32_t fn_qsa_attention(const Context &ctx, int32_t attn_ordinal, const QsaWeig
 // visible rows, or the listed rows of `listed_rows` rows), and the sparse route's partials. A
 // sparse PREFILL call under hq-e8-2b also decodes every visible row (S3's decode_visible_hq,
 // 2 * visible_hq_bytes(g, max_visible)): that scales with max_visible, so it is S3's plan line,
-// not this one (coordinator, 2026-10-05).
+// not this one (coordinator, 2026-10-05). GitHub #831: a call of sparse::kOneRowSplitRows rows may
+// split into more partials than a wider one (Qwen4-35B-A3B's rows split as one-row calls), so a
+// wider call's line is at least that call's.
 std::size_t fn_qsa_attention_scratch_bytes(const Geometry &g, int32_t rows, int32_t listed_rows) {
   if (rows <= 0) return 0;
-  const std::size_t decoded = std::max(sparse::listed_hq_bytes(g, std::min(rows, listed_rows)),
-                                       sparse::visible_hq_bytes(g, g.dense_threshold()));
-  return qsa::activation_bytes(g.q_heads, rows) + 2 * qsa::aligned(decoded) + qsa::aligned(sparse::partial_bytes(g, rows));
+  const auto line = [&](int32_t r) {
+    const std::size_t decoded = std::max(sparse::listed_hq_bytes(g, std::min(r, listed_rows)),
+                                         sparse::visible_hq_bytes(g, g.dense_threshold()));
+    return qsa::activation_bytes(g.q_heads, r) + 2 * qsa::aligned(decoded) + qsa::aligned(sparse::partial_bytes(g, r));
+  };
+  return std::max(line(rows), line(std::min(rows, sparse::kOneRowSplitRows)));
 }
 
 }  // namespace ignis::flash_next

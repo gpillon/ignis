@@ -99,6 +99,12 @@ ignis_moe_workspace moe_workspace(const FlashNextModel &fn) {
 
 }  // namespace
 
+// GitHub #831: every decode round and every verify round of the default budget is a call whose rows
+// Qwen4-35B-A3B's sparse attention splits as one-row calls.
+static_assert(qsa::kMaxDecodeLanes <= sparse::kOneRowSplitRows &&
+                  static_cast<int32_t>(verify::kDefaultRows) <= sparse::kOneRowSplitRows,
+              "a decode round, and a verify round of the default budget, split as one-row calls");
+
 // The KV positions a decode round's indexer and attention are sized for: the context, past the
 // dense threshold so a round is never dense (flash_next_internal.h: a decode graph's selection is
 // always written).
