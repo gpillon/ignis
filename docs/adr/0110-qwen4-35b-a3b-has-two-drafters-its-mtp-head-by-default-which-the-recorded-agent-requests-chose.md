@@ -14,9 +14,9 @@ too. The head is the default where a profile drafts (#817).
   for, and the figures on code, JSON or prose go to the guide. The head won them on the RTX 5090 and under the 16 GB
   budget (finding 2026-12-05-qwen4-35b-a3bs-two-drafters-on-the-recorded-agent-requests). Both drafters now verify
   the drafts that pay (ADR 0112): DFlash2 gained most where its drafts are seldom taken, conversation, prose and the
-  agent requests (#829, #834), and #834's served pair, on a card not declared quiet, put it a few percent ahead of
-  the head there, while the head drafts as many as pay too (#833). The head stays the default until a quiet
-  measurement of both on the agent requests says otherwise (#826).
+  agent requests (#829, #834), while the head drafts as many as pay too (#833). A quiet measurement of both at the
+  end of #810 kept the head the faster on the agent requests (finding
+  2026-12-06-qwen4-35b-a3bs-speed-at-the-end-of-810, #826), so it stays the default.
 - **The drafter's dimensions are its file's.** The plan sizes its weights, its round buffers and its window from
   the `config.json` its container carries, and a load without it opens neither its file nor any memory for it
   (ADR 0109). A drafter missing, incomplete or another model's is refused by name before the checksum or any weight

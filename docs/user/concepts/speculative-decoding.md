@@ -604,25 +604,27 @@ draft the window and verify the drafts that pay over all of theirs, as
 DFlash2's do. A `--spec-draft-column-cost` of `0` drafts and verifies the whole
 window every round, as before 0.11.3.
 
-**How to choose.** On the RTX 5090 the head wrote recorded agent requests
-faster than DFlash2 verifying all 7 of its drafts, so it is the default: an
-agent's answers are mostly tool calls and their arguments, where DFlash2's long
-drafts are seldom taken (about 2.5 tokens a round at 7 drafts, against 5 to 6 on
-code) while each of its rounds costs more than the head's. Verifying only the
-drafts that pay, DFlash2 writes conversation, prose and agent requests faster
-than no drafting: prose at 339 tokens a second at 2 drafts a round, against 266
-verifying all 7 and 262 with none
-([finding](../../findings/2026-12-05-qwen4-35b-a3bs-dflash2-draft-length.md)).
-DFlash2 is the better choice for one or two requests at a time on text the model
-writes predictably, such as code and JSON, which it writes about one and a half
-times as fast as the head. With three or four requests at once, a round within
-the default 8 rows leaves DFlash2 one draft a lane, whatever drafts pay, and that
-is slower than no drafting on conversation, prose and agent requests
-([finding](../../findings/2026-12-06-qwen4-35b-a3bs-dflash2-round-cost-by-rows-across-lanes.md)):
-a row budget of 5 (`--qwen435ba3b-spec-draft-rows 5`) steps it aside from three
-requests, at the price of at most 4 drafts a round for one request and 1 each
-for two, where 8 rows leave one request 7 and two requests 1 to 3. The head at
-its 2 drafts is faster than no drafting at one to three requests, about even at
+**How to choose.** On the RTX 5090 the head writes recorded agent requests
+faster than DFlash2, 443 tokens a second against 387, so it is the default
+([finding](../../findings/2026-12-06-qwen4-35b-a3bs-speed-at-the-end-of-810.md)):
+an agent's answers are mostly tool calls and their arguments, where DFlash2's
+long drafts are seldom taken (about 2.5 tokens a round at 7 drafts, against 5 to
+6 on code) while each of its rounds costs more than the head's. Verifying only
+the drafts that pay, DFlash2 writes conversation, prose and agent requests faster
+than no drafting: prose at 357 tokens a second against 302 with none, where
+verifying all 7 every round wrote it no faster than none
+([finding](../../findings/2026-12-05-qwen4-35b-a3bs-dflash2-draft-length.md)). DFlash2 is the better choice
+for one or two requests at a time on text the model writes predictably, such as
+code and JSON, which it writes about one and a half times as fast as the head.
+With three or four requests at once, a round within the default 8 rows leaves
+DFlash2 one draft a lane, whatever drafts pay, which costs more than the tokens
+it adds on prose and conversation
+([finding](../../findings/2026-12-06-qwen4-35b-a3bs-dflash2-round-cost-by-rows-across-lanes.md));
+four requests at once still wrote 807 tokens a second against 770 with none and
+the head's 864. A row budget of 5 (`--qwen435ba3b-spec-draft-rows 5`) steps
+DFlash2 aside from three requests, at the price of at most 4 drafts a round for
+one request and 1 each for two, where 8 rows leave one request 7 and two
+requests 1 to 3. The head at its 2 drafts is faster than no drafting from one to
 four, and steps aside from five. On a 16 GB card, where a drafter's memory comes out
 of the expert cache, DFlash2 verifying all its drafts was slower than no drafting
 on agent requests, and the head, `rtx-16gb`'s, writes them about a fifth faster than none
