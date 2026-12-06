@@ -1,11 +1,12 @@
 // The QSA sparse attention of a decode or verify call (kernel/src/flash_next/qsa_sparse.cu) at one model's
 // geometry: a tool, NOT a CTest (GitHub #831). What sparse::attend costs, its combine included, at 1 to 8 rows
 // over 1 to 4 lanes, each row's list the checkpoint's selection shape at a context of 2K, 8K, 32K or 128K tokens,
-// read from BF16 pages (the BF16 KV route) or by list index from the hq-e8-2b route's decoded rows. Each sample
-// is one call after the L2 cache is flushed, as a round finds a layer's pages after the rest of the model has
-// streamed through it; the decoded rows of the by-index source are written again after the flush, as the hq
-// decode leaves them just before the attention reads them. Prints the call's splits and the median and the
-// 10th and 90th percentiles of its time.
+// read from BF16 pages (the BF16 KV route) or by list index from the hq-e8-2b route's decoded rows. A sample
+// from the pages is one call after the L2 cache is flushed, as a round finds a layer's pages after the rest of
+// the model has streamed through it; one by index is kByIndexCalls calls back to back after its rows are
+// written again, as the hq decode leaves them hot just before the attention reads them, timed together so that
+// the card's event clock (it steps about 2 us on the RTX 5090) is a small part of the time. Prints the call's
+// splits, the median and the mean of the middle 80% of a call's time, and the 10th and 90th percentiles.
 //   ignis_kernel_flash_next_sparse_bench [flash-next|qwen4-35b-a3b] [samples]
 
 #include "flash_next_sparse_test_common.h"
@@ -34,6 +35,7 @@ constexpr int kRows = 8;
 constexpr int kContexts[] = {2048, 8192, 32768, 131072};
 constexpr int kBenchLogicalPages = (131072 + 64) / 64 + 1;  // a lane's pages at the widest context, its rows past it
 constexpr std::size_t kFlushBytes = 256u << 20;             // past the RTX 5090's L2
+constexpr int kByIndexCalls = 10;
 
 struct Shape {
   int lanes, tokens;
@@ -62,6 +64,15 @@ void fill(DeviceBytes &d, uint32_t seed, float amplitude) {
 double percentile(std::vector<double> v, double q) {
   std::sort(v.begin(), v.end());
   return v[static_cast<std::size_t>(q * static_cast<double>(v.size() - 1))];
+}
+
+// The mean of the samples between the 10th and the 90th percentile.
+double middle_mean(std::vector<double> v) {
+  std::sort(v.begin(), v.end());
+  const std::size_t lo = v.size() / 10, hi = v.size() - v.size() / 10;
+  double sum = 0.0;
+  for (std::size_t i = lo; i < hi; ++i) sum += v[i];
+  return sum / static_cast<double>(hi - lo);
 }
 
 }  // namespace
@@ -151,17 +162,23 @@ int main(int argc, char **argv) {
             MOE_CUDA(cudaMemcpyAsync(bk.p, listed.p, rows_bytes, cudaMemcpyDeviceToDevice, stream));
             MOE_CUDA(cudaMemcpyAsync(bv.p, listed.p, rows_bytes, cudaMemcpyDeviceToDevice, stream));
           }
+          const int calls = source == 0 ? 1 : kByIndexCalls;
           MOE_CUDA(cudaEventRecord(start, stream));
-          SP_OK(sp::attend(g, kv, batch, q.as<__nv_bfloat16>(), selection, out.as<__nv_bfloat16>(), partials.p, stream));
+          for (int c = 0; c < calls; ++c) {
+            SP_OK(sp::attend(g, kv, batch, q.as<__nv_bfloat16>(), selection, out.as<__nv_bfloat16>(), partials.p,
+                             stream));
+          }
           MOE_CUDA(cudaEventRecord(stop, stream));
           MOE_CUDA(cudaEventSynchronize(stop));
           float ms = 0.0F;
           MOE_CUDA(cudaEventElapsedTime(&ms, start, stop));
-          if (i >= 3) us.push_back(1000.0 * ms);
+          if (i >= 3) us.push_back(1000.0 * ms / calls);
         }
-        std::printf("  %-14s %-12s ctx %6d  %d x %d = %d rows  splits %3d  median %7.2f us  p10 %7.2f  p90 %7.2f\n",
+        std::printf("  %-14s %-12s ctx %6d  %d x %d = %d rows  splits %3d  median %7.2f us  mean %7.2f  p10 %7.2f  "
+                    "p90 %7.2f\n",
                     model->name, source == 0 ? "bf16-pages" : "hq-by-index", context, shape.lanes, shape.tokens,
-                    rows, sp::splits_for(g, rows), percentile(us, 0.5), percentile(us, 0.1), percentile(us, 0.9));
+                    rows, sp::splits_for(g, rows), percentile(us, 0.5), middle_mean(us), percentile(us, 0.1),
+                    percentile(us, 0.9));
       }
     }
   }
