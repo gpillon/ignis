@@ -575,7 +575,7 @@ which it writes about one and a half times as fast as the head. On conversation
 the two are about even, and on prose DFlash2 is slower than no drafting. With
 three or more requests at once DFlash2 at 7 drafts verifies one token a lane,
 which is slower than no drafting: name a row budget of 5 with it
-(`--qwen435ba3b-spec-draft-rows 5`), which drafts 4 at one request and 1 at two
+(`--qwen435ba3b-spec-draft-rows 5`), which drafts at most 4 at one request and 1 at two
 and steps aside from three, where it is about as fast as none. The head at its 2
 drafts is faster than no drafting at one to three requests, about even at four,
 and steps aside from five. On a 16 GB card, where a drafter's memory comes out
@@ -692,18 +692,20 @@ logged for it.
 - **Speculation off.** Under `--spec-backend off`, for both models or for one
   (`--qwen38-spec-backend off`), and with no backend at all, every draft
   setting is ignored: the window, the head, the draft rule and the drafter's
-  two settings, the shape options and the row budget. A config file
+  two settings, the shape options, the row budget and Qwen4-35B-A3B's column
+  cost. A config file
   keeps them, and a `PATCH` that turns speculation off leaves them there, so
   turning it back on runs them again.
 - **An MTP head.** Beside `--spec-backend mtp`, on any model, the settings
   only DFlash2 reads are ignored: the shortlist head, the draft rule, the
-  drafter's two settings and the shape options. The head's own window counts,
+  drafter's two settings, the shape options and the column cost. The head's own window counts,
   and a window past its range is still refused, except on a switch where a
   profile chose the head: `--spec-draft-tokens 10` for the 27B's DFlash2 leaves
   Qwen4-35B-A3B's head the window of its profile, and the log names the flag.
 - **The other model's drafter.** A setting only the 27B's DFlash2 reads is
   ignored on a Flash-Next or Qwen4-35B-A3B load, Qwen4-35B-A3B's DFlash2 among
-  them, and on a switch to one, and the row budget is ignored on the 27B.
+  them, and on a switch to one, the row budget is ignored on the 27B, and
+  the column cost on Flash-Next, which has no DFlash2.
 
 So a profile's DFlash2 settings beside `off` change nothing, and the effective
 configuration (`config print`, `GET /v1/config`) writes them as they resolved
