@@ -28,8 +28,9 @@ tokens of context?
   of ten calls; each row's list the checkpoint's selection shape at its position; the mean of the middle 80% of 200
   samples. The card's event clock steps about 2 us, which the ten-call graph spreads over ten calls.
 - The candidates ran from scratch builds of `409f78fe` and `25e9c9a7` whose split took an override (never committed),
-  interleaved with today's rule, two passes each, under the GPU lock on 2026-12-06 with no compiler running on the host
-  (checked before and after each run). Passes agree to 0.1 us but for a few cells at 1.3 us.
+  interleaved with today's rule, two passes each, under the GPU lock on 2026-12-06, the card not declared quiet. The
+  table's runs and the first chunk runs had no compiler on the host (checked before and after each run); the
+  block-taking-several-splits runs had one or two. Passes agree to 0.1 us but for a few cells at 1.3 us.
 - Microseconds a call, today's rule, the one-row split (every call of up to 8 rows split as one row: 65 splits of one
   32-token tile, the 128-thread block of today) and a fixed split of one 64-token tile in a block of 8 warps (33 splits):
 
