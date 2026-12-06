@@ -29,18 +29,24 @@
 name: docs
 
 on:
+  # The paths name every file outside docs/site that the site's tests read,
+  # the root README among them (release-pins.test.mjs), so a change to one
+  # runs the test that reads it (GitHub #835;
+  # crates/server/tests/docs_workflow.rs holds them to it).
   push:
     branches: ["**"]
     paths:
       - "docs/user/**"
       - "docs/site/**"
       - "web/src/brand/**"
+      - "README.md"
       - ".github/workflows/docs.yml"
   pull_request:
     paths:
       - "docs/user/**"
       - "docs/site/**"
       - "web/src/brand/**"
+      - "README.md"
       - ".github/workflows/docs.yml"
   # The release workflow publishes the release with GITHUB_TOKEN, whose
   # `release: published` starts no workflow; its run ending does.
