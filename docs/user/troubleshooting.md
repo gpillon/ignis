@@ -280,7 +280,8 @@ whose drafter file is missing, incomplete or another model's is refused before
 anything loads, as `ignis.model.dflash2_drafter_refused`, naming the file: put
 `qwen4_35b_a3b_dflash2_nvfp4-v2.ninfer` beside the artifact, use a `.ignis`
 file that holds the `dflash2` part, put `qwen4_35b_a3b.dflash2.ignis` beside a
-`.ignis` file without one, or draft with the head
+`.ignis` file without one, or draft with the head, as the drafter's file is not
+published yet
 ([Qwen4-35B-A3B's two drafters](concepts/speculative-decoding.md#qwen4-35b-a3bs-two-drafters)).
 
 ### `… is already being downloaded into …, by … (process …)`

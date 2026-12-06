@@ -505,8 +505,10 @@ DFlash2 here is the model publisher's drafter, converted to NVFP4 by ignis, in a
 file of its own beside the artifact, `qwen4_35b_a3b_dflash2_nvfp4-v2.ninfer`,
 the `dflash2` part of a `.ignis` file that holds it, or, beside a `.ignis` file
 that does not, `qwen4_35b_a3b.dflash2.ignis`, which adds the part to it
-([a part that comes later](models-and-artifacts.md#a-ignis-model)). Nothing
-downloads it yet. A
+([a part that comes later](models-and-artifacts.md#a-ignis-model)). **The
+drafter's file is not published yet**: its repository stays private until the
+drafter's licence is known, so nothing downloads it, and DFlash2 drafts only
+where you already have the file. A
 load that does not draft with it never opens the file and spends no memory on
 it; one that does refuses, by name, a drafter that is missing, incomplete or
 another model's, before the model's checksum is read and anything loads
@@ -599,20 +601,26 @@ draft the window and verify the drafts that pay over all of theirs, as
 DFlash2's do. A `--spec-draft-column-cost` of `0` drafts and verifies the whole
 window every round, as before 0.11.3.
 
-**How to choose.** On the RTX 5090 the head writes recorded agent requests
-faster than DFlash2, so it stays the default: an agent's answers are mostly tool
-calls and their arguments, where DFlash2's long drafts are seldom taken (about
-2.5 tokens a round at 7 drafts, against 5 to 6 on code) while each of its
-rounds costs more than the head's. DFlash2 is the better choice for one or two
-requests at a time on text the model writes predictably, such as code and JSON,
-which it writes about one and a half times as fast as the head. On conversation
-the two are about even, and on prose DFlash2 is slower than no drafting. With
-three or more requests at once DFlash2 at 7 drafts verifies one token a lane,
-which is slower than no drafting: name a row budget of 5 with it
-(`--qwen435ba3b-spec-draft-rows 5`), which drafts at most 4 at one request and 1 at two
-and steps aside from three, where it is about as fast as none. The head at its 2
-drafts is faster than no drafting at one to three requests, about even at four,
-and steps aside from five. On a 16 GB card, where a drafter's memory comes out
+**How to choose.** On the RTX 5090 the head wrote recorded agent requests
+faster than DFlash2 verifying all 7 of its drafts, so it is the default: an
+agent's answers are mostly tool calls and their arguments, where DFlash2's long
+drafts are seldom taken (about 2.5 tokens a round at 7 drafts, against 5 to 6 on
+code) while each of its rounds costs more than the head's. Verifying only the
+drafts that pay, DFlash2 writes conversation, prose and agent requests faster
+than no drafting: prose at 339 tokens a second at 2 drafts a round, against 266
+verifying all 7 and 262 with none
+([finding](../../findings/2026-12-05-qwen4-35b-a3bs-dflash2-draft-length.md)).
+DFlash2 is the better choice for one or two requests at a time on text the model
+writes predictably, such as code and JSON, which it writes about one and a half
+times as fast as the head. With three or four requests at once, a round within
+the default 8 rows leaves DFlash2 one draft a lane, whatever drafts pay, and that
+is slower than no drafting on conversation, prose and agent requests
+([finding](../../findings/2026-12-06-qwen4-35b-a3bs-dflash2-round-cost-by-rows-across-lanes.md)):
+a row budget of 5 (`--qwen435ba3b-spec-draft-rows 5`) steps it aside from three
+requests, at the price of at most 4 drafts a round for one request and 1 each
+for two, where 8 rows leave one request 7 and two requests 1 to 3. The head at
+its 2 drafts is faster than no drafting at one to three requests, about even at
+four, and steps aside from five. On a 16 GB card, where a drafter's memory comes out
 of the expert cache, DFlash2 is slower than no drafting on agent requests, and
 the head, `rtx-16gb`'s, writes them about a fifth faster than none
 ([finding](../../findings/2026-12-05-qwen4-35b-a3bs-two-drafters-on-the-recorded-agent-requests.md)).

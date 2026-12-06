@@ -69,8 +69,10 @@ ignis tells the two apart by what is in the file, not by its name.
 - **A part that comes later.** A part loaded on its own that the model's file
   does not hold, such as Qwen4-35B-A3B's DFlash2 drafter, can come in a file of
   its own beside it, named after the model's file: `qwen4_35b_a3b.dflash2.ignis`
-  beside `qwen4_35b_a3b.ignis`. Whoever has the model downloads that file alone,
-  and the model's file stays as it is. ignis looks for it when the part is
+  beside `qwen4_35b_a3b.ignis`. Whoever has the model adds that file alone,
+  and the model's file stays as it is; Qwen4-35B-A3B's drafter file is not
+  published yet ([its drafter](speculative-decoding.md#qwen4-35b-a3bs-two-drafters)).
+  ignis looks for it when the part is
   turned on, and refuses by its name one that is another model's; given to
   `--model-artifact` in place of the model, it is refused too.
 - **What a start checks.** It reads the model's index and the size of each file,
