@@ -209,10 +209,13 @@ __device__ __forceinline__ Mass join(const Mass &a, const Mass &b) {
   return Mass{m, __fadd_rn(__fmul_rn(a.sum, expf(a.max - m)), __fmul_rn(b.sum, expf(b.max - m)))};
 }
 
-// Block (s, t): the mass of slice s of row t's scored entries into mass[t][s] (top's slices).
+// Block (s, t): the mass of slice s of row t's scored entries into mass[t][s] (top's slices): its
+// best, then the sum of exp(value - best) against it, each thread over its entries in order, the
+// block's reductions in a fixed order.
 __global__ void __launch_bounds__(kTopThreads)
     mass_partial_kernel(const __nv_bfloat16 *__restrict__ logits, const int32_t *__restrict__ ids, int32_t listed_rows,
                         int32_t vocab, const Control *__restrict__ control, Mass *__restrict__ mass) {
+  constexpr float kNone = -__int_as_float(0x7f800000);
   const bool whole = control->whole != 0;
   const int32_t n = whole ? vocab : listed_rows;
   const int32_t s = static_cast<int32_t>(blockIdx.x);
@@ -220,33 +223,46 @@ __global__ void __launch_bounds__(kTopThreads)
   const int32_t first = s * kSlice;
   const int32_t last = min(first + kSlice, n);
   const __nv_bfloat16 *row = logits + static_cast<std::size_t>(t) * vocab;
-  Mass own{-__int_as_float(0x7f800000), 0.0F};
+  __shared__ float warps[kTopThreads / 32];
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  float best = kNone;
   for (int32_t j = first + static_cast<int32_t>(threadIdx.x); j < last; j += kTopThreads) {
-    const int32_t id = whole ? j : ids[j];
-    if (id < 0) continue;  // an empty context row
-    own = join(own, Mass{__bfloat162float(row[j]), 1.0F});
+    if ((whole ? j : ids[j]) >= 0) best = fmaxf(best, __bfloat162float(row[j]));  // an empty context row: none
   }
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    own = join(own, Mass{__shfl_xor_sync(0xffffffffU, own.max, offset), __shfl_xor_sync(0xffffffffU, own.sum, offset)});
+  for (int offset = 16; offset > 0; offset >>= 1) best = fmaxf(best, __shfl_xor_sync(0xffffffffU, best, offset));
+  if (lane == 0) warps[warp] = best;
+  __syncthreads();
+  best = warps[0];
+  for (int w = 1; w < kTopThreads / 32; ++w) best = fmaxf(best, warps[w]);
+  __syncthreads();
+  float sum = 0.0F;
+  if (best != kNone) {
+    for (int32_t j = first + static_cast<int32_t>(threadIdx.x); j < last; j += kTopThreads) {
+      if ((whole ? j : ids[j]) >= 0) sum = __fadd_rn(sum, __expf(__bfloat162float(row[j]) - best));
+    }
   }
-  __shared__ Mass warps[kTopThreads / 32];
-  if ((threadIdx.x & 31) == 0) warps[threadIdx.x >> 5] = own;
+  for (int offset = 16; offset > 0; offset >>= 1) sum = __fadd_rn(sum, __shfl_down_sync(0xffffffffU, sum, offset));
+  if (lane == 0) warps[warp] = sum;
   __syncthreads();
   if (threadIdx.x == 0) {
-    Mass all = warps[0];
-    for (int w = 1; w < kTopThreads / 32; ++w) all = join(all, warps[w]);
-    mass[static_cast<std::size_t>(t) * gridDim.x + s] = all;
+    float all = warps[0];
+    for (int w = 1; w < kTopThreads / 32; ++w) all = __fadd_rn(all, warps[w]);
+    mass[static_cast<std::size_t>(t) * gridDim.x + s] = Mass{best, all};
   }
 }
 
-// One thread a row: its slices' masses in slice order, and the chance of its best, exp(best -
-// max) / sum = 1 / sum, into chances[t].
-__global__ void chance_kernel(const Mass *__restrict__ mass, int32_t parts, int32_t rows, float *__restrict__ chances) {
-  const int32_t t = static_cast<int32_t>(blockIdx.x) * blockDim.x + static_cast<int32_t>(threadIdx.x);
-  if (t >= rows) return;
+// One warp a row: its slices' masses joined, a lane over every 32nd slice and the lanes in a fixed
+// tree, and the chance of its best, exp(best - max) / sum = 1 / sum, into chances[t].
+__global__ void chance_kernel(const Mass *__restrict__ mass, int32_t parts, float *__restrict__ chances) {
+  const int32_t t = static_cast<int32_t>(blockIdx.x);
+  const int lane = static_cast<int>(threadIdx.x);
   Mass all{-__int_as_float(0x7f800000), 0.0F};
-  for (int32_t s = 0; s < parts; ++s) all = join(all, mass[static_cast<std::size_t>(t) * parts + s]);
-  chances[t] = all.sum > 0.0F ? 1.0F / all.sum : 0.0F;
+  for (int32_t s = lane; s < parts; s += 32) all = join(all, mass[static_cast<std::size_t>(t) * parts + s]);
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    all = join(all, Mass{__shfl_down_sync(0xffffffffU, all.max, offset), __shfl_down_sync(0xffffffffU, all.sum, offset)});
+  }
+  if (lane == 0) chances[t] = all.sum > 0.0F ? 1.0F / all.sum : 0.0F;
 }
 
 // One block a row: the slices' lists down to the row's k best, ids and values out.
@@ -471,7 +487,7 @@ int32_t top(const Vocab &v, const Linear &head, const void *x, int32_t rows, int
       auto *mass = reinterpret_cast<Mass *>(partial + static_cast<std::size_t>(rows) * slices(v.vocab));
       if (launched("top") != 0) return -1;
       mass_partial_kernel<<<grid, kTopThreads, 0, stream>>>(l, row_ids, v.rows(), v.vocab, control, mass);
-      chance_kernel<<<static_cast<unsigned>((rows + 31) / 32), 32, 0, stream>>>(mass, slices(v.vocab), rows, chances);
+      chance_kernel<<<static_cast<unsigned>(rows), 32, 0, stream>>>(mass, slices(v.vocab), chances);
     }
   } else {
     top_partial_kernel<kMaxTop><<<grid, kTopThreads, 0, stream>>>(l, row_ids, v.rows(), v.vocab, control, partial);
