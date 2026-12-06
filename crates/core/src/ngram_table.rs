@@ -144,7 +144,7 @@ impl HotBudget {
             Self::Auto if !room_measured => {
                 Some("the host's available memory is unreadable: --ngram-hot-bytes auto holds the 1 GiB default")
             }
-            Self::Bytes(bytes) if self != Self::default() && footprint.line_bytes(bytes) < bytes => Some(
+            Self::Bytes(bytes) if self != Self::default() && !footprint.is_whole(bytes) && footprint.line_bytes(bytes) < bytes => Some(
                 "--ngram-hot-bytes is past the hot list and short of the whole table: the cache holds the list, \
                  as no ranking says which other rows to add",
             ),

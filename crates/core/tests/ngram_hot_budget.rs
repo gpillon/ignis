@@ -107,6 +107,9 @@ fn a_named_size_past_the_hot_list_warns_that_the_cache_holds_the_list() {
         assert_eq!(quiet.warning(&FLASH_NEXT, true), None, "{quiet}");
     }
     assert_eq!(HotBudget::Bytes(FLASH_NEXT.whole_table_bytes()).warning(&FLASH_NEXT, true), None);
+    // The review of #810: past the whole table the cache holds the whole table, as named.
+    assert_eq!(HotBudget::Bytes(FLASH_NEXT.whole_table_bytes() + 1).warning(&FLASH_NEXT, true), None);
+    assert_eq!(HotBudget::Bytes(1 << 40).warning(&FLASH_NEXT, true), None);
     // The default never warns, even over a hot list smaller than 1 GiB.
     let short = TableFootprint { ranked_rows: 1_000, ..FLASH_NEXT };
     assert_eq!(HotBudget::default().warning(&short, true), None);
