@@ -32,9 +32,9 @@ warps an SM save, without moving a bit of the output?
     the fixed-point accumulators bit for bit.
   - The microbenchmark below compares the routes' accumulators bit for bit before it times them: 1 to 4,096 tokens,
     layer 20's, ideal and uniform routing.
-  - A digest at 9dea85c1 and at each build, on the real artifact, BF16 and hq-e8-2b KV: every row's prefill logits over
-    a 4,500-token span, every layer's attention input over 2,300 tokens, greedy texts and round logits with speculation
-    off, the MTP head and DFlash2, one lane and four.
+  - A digest at 9dea85c1, 8c67627f (it differed) and 82f4aef1, on the real artifact, BF16 and hq-e8-2b KV: every row's
+    prefill logits over a 4,500-token span, every layer's attention input over 2,300 tokens, greedy texts and round
+    logits with speculation off, the MTP head and DFlash2, one lane and four.
   - Every speculative GPU test of `flash_next_speculative_gpu.rs` on Qwen4-35B-A3B, its printed texts compared line by
     line with 9dea85c1's.
   - The column kernels' SASS at both models' geometries, 9dea85c1 against the branch.
@@ -86,9 +86,9 @@ Decode speed, the short prompt's first token and a re-sent prompt's are the same
   to the same SASS as at 9dea85c1 but for register names and the order of independent integer instructions in one
   weight-decode block of down.
 - Observed: preparing the operand once takes the kernel to 0.57-0.60 of the column route at 2,048 tokens, more than
-  phase 1's knock-out of the row scales and the rotation (-21.5%) predicted: the column CTAs also loaded the inputs
-  again, 4 and 16 times, and the GEMM now waits on `cp.async` copies of FP16 rows rather than on the preparation's
-  loads and barriers.
+  phase 1's knock-out of the row scales and the rotation (-21.5%) predicted. Inferred, with no profiler pass on the new
+  kernels: the column CTAs also loaded the inputs again, 4 and 16 times, and the GEMM now waits on `cp.async` copies of
+  FP16 rows rather than on the preparation's loads and barriers.
 - Observed: once the operand is prepared, the pipeline's depth and the stage's width do not matter (under 1-2%);
   two CTAs an SM do (5-10%), except at 16 tokens, where they cost 2-7% of the one-CTA build's time (still 0.90 of the
   column route's). Every warp on all 64 rows, which decodes each weight fragment once a CTA instead of twice,
