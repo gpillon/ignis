@@ -621,8 +621,8 @@ requests, at the price of at most 4 drafts a round for one request and 1 each
 for two, where 8 rows leave one request 7 and two requests 1 to 3. The head at
 its 2 drafts is faster than no drafting at one to three requests, about even at
 four, and steps aside from five. On a 16 GB card, where a drafter's memory comes out
-of the expert cache, DFlash2 is slower than no drafting on agent requests, and
-the head, `rtx-16gb`'s, writes them about a fifth faster than none
+of the expert cache, DFlash2 verifying all its drafts was slower than no drafting
+on agent requests, and the head, `rtx-16gb`'s, writes them about a fifth faster than none
 ([finding](../../findings/2026-12-05-qwen4-35b-a3bs-two-drafters-on-the-recorded-agent-requests.md)).
 Of the room for conversations DFlash2 takes less:
 about 0.43 GB at the `rtx5090` profile's eight lanes (its
