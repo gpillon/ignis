@@ -617,11 +617,12 @@ verifying all 7 every round wrote it no faster than none
 for one or two requests at a time on text the model writes predictably, such as
 code and JSON, which it writes about one and a half times as fast as the head.
 With three or four requests at once, a round within the default 8 rows leaves
-DFlash2 one draft a lane, whatever drafts pay, which costs more than the tokens
-it adds on prose and conversation
+DFlash2 one draft a lane, whatever drafts pay, a round a replay of #834's
+measured costs priced above the tokens it adds on prose and conversation
 ([finding](../../findings/2026-12-06-qwen4-35b-a3bs-dflash2-round-cost-by-rows-across-lanes.md));
-four requests at once still wrote 807 tokens a second against 770 with none and
-the head's 864. A row budget of 5 (`--qwen435ba3b-spec-draft-rows 5`) steps
+served four requests at once, it wrote 807 tokens a second against 770 with none
+and the head's 864
+([finding](../../findings/2026-12-06-qwen4-35b-a3bs-speed-at-the-end-of-810.md)). A row budget of 5 (`--qwen435ba3b-spec-draft-rows 5`) steps
 DFlash2 aside from three requests, at the price of at most 4 drafts a round for
 one request and 1 each for two, where 8 rows leave one request 7 and two
 requests 1 to 3. The head at its 2 drafts is faster than no drafting from one to
