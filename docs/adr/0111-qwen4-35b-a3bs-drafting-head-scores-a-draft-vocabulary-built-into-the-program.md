@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # Qwen4-35B-A3B's drafting head scores a draft vocabulary built into the program
