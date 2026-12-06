@@ -35,8 +35,8 @@
 //!
 //! Spec-on against spec-off (one-token rounds, the plain decode graphs) is
 //! held to the near-tie rule: the verify pass runs k + 1 columns per lane
-//! through other kernel shapes (attention splits, the indexer's prefill
-//! scoring), so its logits differ by summation order.
+//! through other kernel shapes (attention splits on Flash-Next, the indexer's
+//! prefill scoring), so its logits differ by summation order.
 //!
 //! Past the default's 8 verify rows (GitHub #329 item 5, ADR 0056) the
 //! linears and mixes take their tensor-core routes and the text is no longer
@@ -45,6 +45,12 @@
 //! BF16 ulps), to their own rows' picks (the commit, exact), to none's state
 //! (exact), to themselves run to run, and to spec-off's mean log-probability
 //! and a floor of the head's acceptance (`support/logit_drift.rs`).
+//!
+//! GitHub #831: on Qwen4-35B-A3B a lane's attention gives the same bits
+//! whatever its round carries, up to the default's 8 rows, so a lane the
+//! head's drafts leave alone in a narrower round than a draft-free run's
+//! still commits none's text and leaves none's state; Flash-Next's attention
+//! splits by the round's rows until #826.
 //!
 //! GitHub #815: the fake drafters run on a DFlash2 load too, Qwen4-35B-A3B's
 //! drafter proposing every round beside them, its proposals set aside for
@@ -79,7 +85,9 @@ use ignis_core::flash_next::{artifact_in, EngineOptions, FlashNextEngine, LaneRo
 use ignis_core::draft_vocab::DraftVocab;
 use ignis_core::gpu_profile;
 use ignis_core::kv_format::KvFormat;
-use ignis_core::speculation::{DraftLength, FlashNextSpeculation, SpeculativeBackend, FLASH_NEXT_DEFAULT_VERIFY_ROWS};
+use ignis_core::speculation::{
+    DraftLength, FlashNextSpeculation, SpeculativeBackend, FLASH_NEXT_DEFAULT_DRAFT_TOKENS, FLASH_NEXT_DEFAULT_VERIFY_ROWS,
+};
 use ignis_core::step::SamplingParams;
 
 #[path = "support/logit_drift.rs"]
@@ -308,8 +316,12 @@ fn bf16_ulp(x: f32) -> f32 {
 /// Flash-Next's do: its picks are held to [`PICK_GAP_ULPS`], the near tie
 /// ADR 0056 measured for a moved pick.
 fn near_tie_ulps() -> f32 {
-    let qwen4 = artifact_in(&model_dir()).file_name().is_some_and(|f| f == QWEN4_35B_A3B_ARTIFACT_FILE_NAME);
-    if qwen4 { PICK_GAP_ULPS } else { 1.0 }
+    if qwen4() { PICK_GAP_ULPS } else { 1.0 }
+}
+
+/// Whether [`model_dir`] holds Qwen4-35B-A3B rather than Flash-Next.
+fn qwen4() -> bool {
+    artifact_in(&model_dir()).file_name().is_some_and(|f| f == QWEN4_35B_A3B_ARTIFACT_FILE_NAME)
 }
 
 /// `on` against `off`, lane by lane: identical, or identical up to a first
@@ -824,6 +836,65 @@ fn the_mtp_head_drafts_and_the_text_is_kept() {
                 head.rounds.len()
             );
             assert!(alpha[0].0 > 0, "{what}: the head's first drafts were never accepted: {alpha:?}");
+            if kv_format == KvFormat::Bf16 {
+                assert_eq!(head.tokens, none.tokens, "{what}: the head's drafts changed the committed text");
+                for (lane, (p, q)) in head.probes.iter().zip(&none.probes).enumerate() {
+                    assert_eq!(same_bits(p, q), 0, "{what}: lane {lane}'s state after the head's rounds is not none's");
+                }
+            } else {
+                assert_near_tie(&mut engine, &prompts, &none.tokens, &head.tokens, &format!("{what} head vs none"));
+            }
+            let off = engine.generate(&prompts, TOKENS).unwrap_or_else(|e| panic!("{what}: spec-off generate: {e}"));
+            assert_near_tie(&mut engine, &prompts, &off, &head.tokens, &format!("{what} spec-on vs spec-off"));
+        }
+        drop(engine);
+    }
+}
+
+/// GitHub #831: the MTP head at the load's default window (2 drafts: 3 rows
+/// on one lane, 6 on two and on three) drafting for two and three lanes, one
+/// of them past the dense threshold in two of the four runs. The head's lanes
+/// finish apart, so a lane writes part of its text in rounds of another width
+/// than a draft-free run's, whose rounds all carry every lane; a lane's
+/// attention gives the same bits whatever its round carries, so the head
+/// commits none's text and leaves none's state, bit for bit in BF16 KV, up to
+/// the near-tie rule under hq-e8-2b and against spec-off: ADR 0056's promise
+/// at the windows a served load runs. Qwen4-35B-A3B only: Flash-Next's
+/// attention splits by the round's rows until #826, so on its directory the
+/// test skips.
+#[test]
+#[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its MTP head"]
+fn the_mtp_heads_default_window_keeps_the_text_and_the_state_as_lanes_finish_apart() {
+    if !qwen4() {
+        println!("skip: Flash-Next's attention splits by the round's rows until #826");
+        return;
+    }
+    let Some(g1) = g1_prompts() else { return };
+    let Some(path) = artifact(true) else { return };
+    let long = long_prompt(&g1);
+    for kv_format in [KvFormat::Bf16, KvFormat::HqE8_2b] {
+        let speculation =
+            FlashNextSpeculation::new(SpeculativeBackend::Mtp, FLASH_NEXT_DEFAULT_DRAFT_TOKENS, 0).expect("valid");
+        let options =
+            EngineOptions { max_context_tokens: 8192, kv_format, speculation: Some(speculation), ..EngineOptions::default() };
+        let mut engine = FlashNextEngine::load_artifact(&path, options).expect("load Qwen4-35B-A3B with its MTP head");
+        assert_eq!((1..=3).map(|w| speculation.window(w)).collect::<Vec<_>>(), [2, 2, 1], "the default windows");
+        for (prompts, what) in [
+            (g1[..2].to_vec(), format!("{kv_format:?} MTP two lanes")),
+            (g1[..3].to_vec(), format!("{kv_format:?} MTP three lanes")),
+            (vec![long.clone(), g1[1].clone()], format!("{kv_format:?} MTP two lanes, one sparse")),
+            (vec![g1[2].clone(), long.clone(), g1[0].clone()], format!("{kv_format:?} MTP three lanes, one sparse")),
+        ] {
+            let none = run(&engine, &prompts, Some(&mut |_, _, _| Vec::new()));
+            let head = run(&engine, &prompts, None);
+            assert!(none.rounds.iter().all(|r| r.len() == prompts.len()), "{what}: none's rounds carry every lane");
+            let narrower = head.rounds.iter().filter(|r| r.len() < prompts.len()).count();
+            let alpha = acceptance(&head.rounds);
+            println!(
+                "{what}: {} rounds, {narrower} of them without every lane; acceptance per position (accepted/reached) {alpha:?}",
+                head.rounds.len()
+            );
+            assert!(narrower > 0, "{what}: the head's lanes finished together, so no lane ran in a narrower round");
             if kv_format == KvFormat::Bf16 {
                 assert_eq!(head.tokens, none.tokens, "{what}: the head's drafts changed the committed text");
                 for (lane, (p, q)) in head.probes.iter().zip(&none.probes).enumerate() {
