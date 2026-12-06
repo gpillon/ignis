@@ -35,6 +35,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <string>
@@ -281,6 +282,94 @@ bool capture(cudaStream_t stream, FlashNextModel &fn, cudaGraphExec_t *exec, std
   return ok;
 }
 
+// GitHub #836: a verify round's inputs in the mapped block its graphs take them from
+// (round_inputs.h), at the load's lanes, the widest call's rows and the widest window: the pass's,
+// then the commit's (a DFlash2 load's next proposal's, the MTP head's chain positions), each
+// 64-byte aligned.
+struct VerifyInputs {
+  std::size_t configs = 0, ids = 0, slots = 0, positions = 0, rope_deltas = 0, ngram = 0, valid = 0, extents = 0,
+              anchors = 0, drafts = 0;
+  std::size_t commit = 0, append_positions = 0, next_anchors = 0, next_bases = 0, next_valid = 0, chain = 0;
+  std::size_t total = 0;
+};
+
+VerifyInputs verify_inputs_layout(const FlashNextModel &fn) {
+  const auto lanes = static_cast<std::size_t>(std::max<uint32_t>(fn.decode_lanes, 1));
+  const std::size_t lane_bytes = lanes * sizeof(int32_t);
+  const std::size_t row_bytes = static_cast<std::size_t>(fn.g.ngram_heads) * fn.g.ngram_row_bytes();
+  VerifyInputs at;
+  std::size_t end = 0;
+  const auto take = [&](std::size_t bytes) {
+    const std::size_t here = end;
+    end += (bytes + 63) / 64 * 64;
+    return here;
+  };
+  at.configs = take(lanes * sizeof(ninfer::ops::SamplingConfig));
+  at.ids = take(verify::kMaxRows * sizeof(int32_t));
+  at.slots = take(lane_bytes);
+  at.positions = take(lane_bytes);
+  at.rope_deltas = take(fn.vision() ? lane_bytes : 0);
+  at.ngram = take(verify::kMaxRows * row_bytes);
+  at.valid = take(lane_bytes);
+  at.extents = take(lane_bytes);
+  at.anchors = take(lane_bytes);
+  at.drafts = take(lanes * verify::kMaxWindow * sizeof(int32_t));
+  at.commit = take(lane_bytes);
+  at.append_positions = take(lanes * (verify::kMaxWindow + 1) * sizeof(int32_t));
+  at.next_anchors = take(lane_bytes);
+  at.next_bases = take(lane_bytes);
+  at.next_valid = take(lane_bytes);
+  at.chain = take((verify::kMaxWindow - 1) * lane_bytes);
+  at.total = end;
+  return at;
+}
+
+// What a pass of `width` lanes at window k takes: the copies program_verify stages for a pass that
+// does not take them (a gated pass's rows come from the gate). False when a size does not fit.
+bool pass_inputs(const ignis_model &model, const FlashNextModel &fn, uint32_t width, uint32_t k, bool gate,
+                 InputCopies *out) {
+  const VerifyInputs at = verify_inputs_layout(fn);
+  const verify::State &state = *fn.verify;
+  const std::size_t lane_bytes = width * sizeof(int32_t);
+  const std::size_t rows = static_cast<std::size_t>(width) * (k + 1);
+  const std::size_t row_bytes = static_cast<std::size_t>(fn.g.ngram_heads) * fn.g.ngram_row_bytes();
+  InputCopies c;
+  const bool ok = rows <= verify::kMaxRows && k <= verify::kMaxWindow &&
+                  c.add(model.sampling_decode_configs->p, at.configs, width * sizeof(ninfer::ops::SamplingConfig)) &&
+                  c.add(fn.token_ids->p, at.ids, rows * sizeof(int32_t)) && c.add(fn.slots->p, at.slots, lane_bytes) &&
+                  c.add(fn.positions->p, at.positions, lane_bytes) &&
+                  (!fn.vision() || c.add(fn.rope_deltas, at.rope_deltas, lane_bytes)) &&
+                  (gate || c.add(fn.ngram_rows->p, at.ngram, rows * row_bytes)) &&
+                  c.add(state.valid_columns->p, at.valid, lane_bytes) && c.add(state.extents->p, at.extents, lane_bytes) &&
+                  // The accept RNG's position base is the frontier, as program_verify stages it.
+                  c.add(state.lengths->p, at.positions, lane_bytes) && c.add(state.anchors->p, at.anchors, lane_bytes) &&
+                  c.add(state.drafts->p, at.drafts, static_cast<std::size_t>(width) * k * sizeof(int32_t));
+  *out = c;
+  return ok;
+}
+
+// And its commit: the committed counts, a DFlash2 load's append positions and next proposal's
+// anchors, bases, valid columns and slots, the MTP head's chain positions. A redirected lane's
+// successor is staged by its own copy, at a column the round decides.
+bool commit_inputs(const ignis_model &model, const FlashNextModel &fn, uint32_t width, uint32_t k, InputCopies *out) {
+  const VerifyInputs at = verify_inputs_layout(fn);
+  const verify::State &state = *fn.verify;
+  const std::size_t lane_bytes = width * sizeof(int32_t);
+  InputCopies c;
+  bool ok = c.add(state.commit->p, at.commit, lane_bytes);
+  if (ok && fn.dflash2 != nullptr) {
+    const IgnisVerifyRound &round = fn.dflash2->round;
+    ok = c.add(fn.dflash2->append_positions->p, at.append_positions, static_cast<std::size_t>(width) * (k + 1) * sizeof(int32_t)) &&
+         c.add(round.anchors->p, at.next_anchors, lane_bytes) && c.add(round.base_positions->p, at.next_bases, lane_bytes) &&
+         c.add(round.valid_columns->p, at.next_valid, lane_bytes) && c.add(model.decode_graph_slots->p, at.slots, lane_bytes);
+  }
+  if (ok && fn.mtp != nullptr && k > 1) {
+    ok = c.add(state.chain_positions->p, at.chain, static_cast<std::size_t>(k - 1) * lane_bytes);
+  }
+  *out = c;
+  return ok;
+}
+
 }  // namespace
 
 int32_t capture_verify_graphs(ignis_model *model, ignis_seq_pool *pool, std::string *error) {
@@ -303,6 +392,31 @@ int32_t capture_verify_graphs(ignis_model *model, ignis_seq_pool *pool, std::str
     return rc;
   };
   state.narrow_windows = narrow_rounds(fn);
+  // GitHub #836: both graphs take their inputs from the verify block (round_inputs.h); a block that
+  // cannot be made, or an input the take cannot hold, leaves them staged before each launch.
+  bool take = true;
+  {
+    std::string why;
+    if (fn.verify_mapped_inputs.prepare(verify_inputs_layout(fn).total, &why) != 0) {
+      take = false;
+      *error = why;
+    }
+    InputCopies unused;
+    for (uint32_t width = 1; take && width <= fn.decode_lanes; ++width) {
+      for (uint32_t window = 1; take && window <= state.window(width); ++window) {
+        take = pass_inputs(*model, fn, width, window, gate, &unused) && commit_inputs(*model, fn, width, window, &unused);
+      }
+    }
+  }
+  fn.verify_graphs_take_inputs = false;
+  // The graph's first kernel: its inputs, when it takes them.
+  const auto taken = [&](bool copies_fit, const InputCopies &copies, std::string *failure, auto body) {
+    if (take && (!copies_fit || fn.verify_mapped_inputs.take(copies, stream, failure) != 0)) {
+      if (failure->empty()) *failure = "the round inputs' take";
+      return -1;
+    }
+    return body();
+  };
   for (uint32_t width = 1; width <= fn.decode_lanes; ++width) {
     const std::size_t at = width - 1;
     for (uint32_t k = 1; k <= verify::kMaxWindow; ++k) {
@@ -317,16 +431,27 @@ int32_t capture_verify_graphs(ignis_model *model, ignis_seq_pool *pool, std::str
     for (uint32_t window = widest; window >= 1; --window) {
       if (window < widest && !narrow_rounds(fn)) break;
       std::string failure;
+      InputCopies pass_copies, commit_copies;
+      const bool pass_fits = pass_inputs(*model, fn, width, window, gate, &pass_copies);
+      const bool commit_fits = commit_inputs(*model, fn, width, window, &commit_copies);
       const bool ok =
           capture(stream, fn, &state.pass_exec[at][window - 1], &failure,
-                  [&] { return armed(gate, [&] { return run_pass(model, fn, views.ctx, sections, width, window, &failure); }); }) &&
-          capture(stream, fn, &state.commit_exec[at][window - 1], &failure,
-                  [&] { return armed(false, [&] { return run_commit(model, fn, views.ctx, sections, width, window, &failure); }); });
+                  [&] {
+                    return taken(pass_fits, pass_copies, &failure, [&] {
+                      return armed(gate, [&] { return run_pass(model, fn, views.ctx, sections, width, window, &failure); });
+                    });
+                  }) &&
+          capture(stream, fn, &state.commit_exec[at][window - 1], &failure, [&] {
+            return taken(commit_fits, commit_copies, &failure, [&] {
+              return armed(false, [&] { return run_commit(model, fn, views.ctx, sections, width, window, &failure); });
+            });
+          });
       state.ready[at][window - 1] = ok;
       if (!ok) *error = "width " + std::to_string(width) + " window " + std::to_string(window) + " verify: " + failure;
     }
   }
   fn.ngram_gate.set_verify_captured(gate, publish);
+  fn.verify_graphs_take_inputs = take;
   return 0;
 }
 
@@ -458,8 +583,28 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
     return check_cuda(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream), std::string("staging ") + what,
                       &error);
   };
+  // GitHub #836: pass and commit graphs that take their inputs (round_inputs.h) have them written
+  // into the verify block and queue no copy; the previous round's graphs took theirs long before
+  // its hand-backs.
+  const bool mapped = use_graph && fn.verify_graphs_take_inputs;
+  const VerifyInputs in = verify_inputs_layout(fn);
+  unsigned char *const block = fn.verify_mapped_inputs.host();
+  if (mapped) {
+    std::memcpy(block + in.configs, configs.data(), batch_size * sizeof(configs[0]));
+    std::memcpy(block + in.ids, ids.data(), rows * sizeof(int32_t));
+    std::memcpy(block + in.slots, slots.data(), lane_bytes);
+    std::memcpy(block + in.positions, positions.data(), lane_bytes);
+    if (fn.vision()) std::memcpy(block + in.rope_deltas, rope_deltas.data(), lane_bytes);
+    if (!gated) std::memcpy(block + in.ngram, host_rows, ngram_bytes);
+    std::memcpy(block + in.valid, valid.data(), lane_bytes);
+    std::memcpy(block + in.extents, extents.data(), lane_bytes);
+    std::memcpy(block + in.anchors, anchors.data(), lane_bytes);
+    std::memcpy(block + in.drafts, drafts.data(), drafts.size() * sizeof(int32_t));
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+  }
   fn.gpu_clock.begin(stream);
-  bool ok = stage(model->sampling_decode_configs->p, configs.data(), batch_size * sizeof(configs[0]), "the configs") &&
+  bool ok = mapped ||
+            (stage(model->sampling_decode_configs->p, configs.data(), batch_size * sizeof(configs[0]), "the configs") &&
             stage(fn.token_ids->p, ids.data(), rows * sizeof(int32_t), "the ids") &&
             stage(fn.slots->p, slots.data(), lane_bytes, "the slots") &&
             stage(fn.positions->p, positions.data(), lane_bytes, "the positions") &&
@@ -470,7 +615,7 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
             // The accept RNG's position base is the frontier, as a one-token round keys its draw.
             stage(state.lengths->p, positions.data(), lane_bytes, "the accept lengths") &&
             stage(state.anchors->p, anchors.data(), lane_bytes, "the anchors") &&
-            (k == 0 || stage(state.drafts->p, drafts.data(), drafts.size() * sizeof(int32_t), "the drafts"));
+            (k == 0 || stage(state.drafts->p, drafts.data(), drafts.size() * sizeof(int32_t), "the drafts")));
   if (!ok) return refuse(error);
 
   Views views = views_of(fn, pool);
@@ -563,8 +708,15 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
   // past each lane's new frontier. A redirected lane's successor of its last committed column is
   // `</think>`, not the stop id the pass licensed there: the head's entry and first draft at that
   // column read it from the licensed tokens, so it goes in first.
+  // GitHub #836: into the verify block for a commit graph that takes its inputs, else staged; a
+  // redirected successor, at a column the round decides, is staged either way.
+  const auto put = [&](std::size_t offset, void *dst, const void *src, std::size_t bytes, const char *what) {
+    if (!mapped) return stage(dst, src, bytes, what);
+    std::memcpy(block + offset, src, bytes);
+    return true;
+  };
   fn.gpu_clock.begin(stream);
-  ok = stage(state.commit->p, committed.data(), lane_bytes, "the committed counts");
+  ok = put(in.commit, state.commit->p, committed.data(), lane_bytes, "the committed counts");
   for (uint64_t i = 0; ok && mtp && i < batch_size; ++i) {
     if (redirected[i]) {
       ok = stage(static_cast<int32_t *>(state.licensed->p) + i * columns + (committed[i] - 1), &pending[i],
@@ -589,20 +741,22 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
           std::clamp<int64_t>(room - next_bases.back(), 1, static_cast<int64_t>(drafted) + 1)));
     }
     const IgnisVerifyRound &round = fn.dflash2->round;
-    ok = stage(fn.dflash2->append_positions->p, append_positions.data(), append_positions.size() * sizeof(int32_t),
-               "the DFlash2 append's positions") &&
-         stage(round.anchors->p, next_anchors.data(), lane_bytes, "the DFlash2 anchors") &&
-         stage(round.base_positions->p, next_bases.data(), lane_bytes, "the DFlash2 base positions") &&
-         stage(round.valid_columns->p, next_valid.data(), lane_bytes, "the DFlash2 valid columns") &&
-         stage(model->decode_graph_slots->p, slots.data(), lane_bytes, "the DFlash2 slots");
+    // A commit that takes its inputs reads the slots the pass's took (the block's own, unchanged).
+    ok = put(in.append_positions, fn.dflash2->append_positions->p, append_positions.data(),
+             append_positions.size() * sizeof(int32_t), "the DFlash2 append's positions") &&
+         put(in.next_anchors, round.anchors->p, next_anchors.data(), lane_bytes, "the DFlash2 anchors") &&
+         put(in.next_bases, round.base_positions->p, next_bases.data(), lane_bytes, "the DFlash2 base positions") &&
+         put(in.next_valid, round.valid_columns->p, next_valid.data(), lane_bytes, "the DFlash2 valid columns") &&
+         (mapped || stage(model->decode_graph_slots->p, slots.data(), lane_bytes, "the DFlash2 slots"));
   }
   if (ok && mtp && k > 1) {
     std::vector<int32_t> chain(static_cast<std::size_t>(k - 1) * width);
     for (uint32_t step = 1; step < k; ++step) {
       for (uint64_t i = 0; i < batch_size; ++i) chain[(step - 1) * width + i] = positions[i] + committed[i] - 1 + step;
     }
-    ok = stage(state.chain_positions->p, chain.data(), chain.size() * sizeof(int32_t), "the chain's positions");
+    ok = put(in.chain, state.chain_positions->p, chain.data(), chain.size() * sizeof(int32_t), "the chain's positions");
   }
+  if (mapped) std::atomic_thread_fence(std::memory_order_seq_cst);
   if (ok && use_graph) {
     fn.gpu_clock.staged(stream, kCommitLaunch);
     ok = check_cuda(cudaGraphLaunch(state.commit_exec[at][k - 1], stream), "cudaGraphLaunch(verify commit)", &error);

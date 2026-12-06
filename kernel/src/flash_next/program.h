@@ -128,6 +128,9 @@ struct FlashNextModel {
   // itself (round_inputs.h), at the same offsets; and whether the decode graphs hold that take.
   MappedInputs mapped_inputs;
   bool graphs_take_inputs = false;
+  // And a verify round's pass and commit theirs, from a block of their own (speculative.cu).
+  MappedInputs verify_mapped_inputs;
+  bool verify_graphs_take_inputs = false;
   // The MoE block (kern's ignis_moe.h): its workspace and routed
   // accumulator, this layer's router outputs and the next layer's (the
   // lookahead residency ranks), and the shared expert's buffers.
