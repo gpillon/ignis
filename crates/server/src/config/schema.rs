@@ -737,7 +737,7 @@ config_group! {
         /// one-token rounds.
         draft_rows: Opt<DraftRows> = None, between(0, ignis_core::speculation::FLASH_NEXT_MAX_VERIFY_ROWS as i64), EXPERT_MODELS,
             [Visible, Patchable, ReloadRequired, Scoped];
-        /// Qwen4-35B-A3B's DFlash2 draft length (GitHub #829): what one
+        /// Qwen4-35B-A3B's draft length (GitHub #829, #833): what one
         /// verified draft column adds to a round's time, as a share of the
         /// time of a round that verifies none, 0 to 1. Each round a lane
         /// verifies those of its drafter's drafts that pay for their columns
@@ -745,10 +745,25 @@ config_group! {
         /// round runs at its lanes' longest; `0` verifies the whole window
         /// every round. The default is the RTX 5090's measurement. A speed
         /// setting only: every length commits the target's text, which a
-        /// round's width moves only at a near tie. Read by
-        /// `dflash2` alone: beside the MTP head and on Flash-Next it is
+        /// round's width moves only at a near tie. Read by both of
+        /// Qwen4-35B-A3B's drafters, DFlash2 and the MTP head (which also
+        /// stops its chain at it, beside `draft_step_cost`); on Flash-Next,
+        /// whose head scores the whole head and states no chance, it is
         /// ignored.
         draft_column_cost: Decimal = ignis_core::speculation::DraftLength::DEFAULT_COLUMN_COST_MILLI, decimal(0.0, 1.0),
+            EXPERT_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
+        /// Qwen4-35B-A3B's MTP head (GitHub #833): what one more step of its
+        /// chain adds to a round's time, as a share of the time of a round
+        /// with one draft, 0 to 1. Each round a request alone drafts one more
+        /// token while the head's drafts so far are likely enough to be taken
+        /// to pay for its column (`draft_column_cost`) and its step, up to the
+        /// window; with two requests or more it drafts the window. The
+        /// default is the RTX 5090's measurement; `0` counts the column
+        /// alone, and a `draft_column_cost` of `0` drafts and verifies the
+        /// whole window every round. A speed setting only. Read by the MTP
+        /// head on Qwen4-35B-A3B alone: DFlash2 proposes its whole block, and
+        /// on Flash-Next it is ignored.
+        draft_step_cost: Decimal = ignis_core::speculation::MTP_CHAIN_STEP_COST_MILLI, decimal(0.0, 1.0),
             EXPERT_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
         /// The decode lanes: the sequences a model decodes at once. On the
         /// 27B each lane reserves its state (~233 MB with `dflash2` under

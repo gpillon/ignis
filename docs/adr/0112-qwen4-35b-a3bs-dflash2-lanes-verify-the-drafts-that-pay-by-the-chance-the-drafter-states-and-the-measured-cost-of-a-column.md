@@ -28,7 +28,14 @@ the whole window). The rule and its acceptance by stated chance are `crates/core
   width's window, which the row budget already cuts (3 drafts at two lanes, 1 at three and four): two lanes at a
   narrower window leave a state, and at 6 rows a text, the same rounds with no drafts do not, the fault three lanes
   show at their window, which waits on its own cause.
-- **The MTP head keeps its window.** Its chain drafts as many as its round verified and states no chance.
+- **The MTP head chooses too, on its draft vocabulary** (#833). Its chance for a draft is its pick's softmax share
+  of the rows the list scored (`draft_vocab::top`'s chances), and a lane alone verifies the drafts that pay at the
+  same column cost, its round at that length. Its drafts come one chain step each, so a lane alone also stops its
+  chain where one more draft would not pay for its column and its step (`spec.draft_step_cost`, measured): the
+  commit's chain steps are conditional nodes of its graph, the decision taken on the device from the chances. The
+  alignment runs over the round's own columns and the chain drafts the width's window past them. Two lanes or more
+  draft and verify the width's window, as DFlash2's do. On the whole head (Flash-Next) the head states no chance and
+  keeps its window.
 
 ## Considered Options
 
@@ -40,3 +47,9 @@ the whole window). The rule and its acceptance by stated chance are `crates/core
 - **Round times learned online**: the lengths, and so the rounds, would depend on timing.
 - **Two lanes at their longest length**: a round of 4 or 6 rows, whose state the drafts move (above).
 - **Lanes of different lengths in one round**: the program's batch is uniform.
+- **For the MTP head, another open-source engine's cut**: one more draft while the product of the drafts' acceptances,
+  read from a table by probability bin, stays above a constant (0.35 there, lowered per request as its drafts are
+  taken). Replayed on the head's own drafts at the measured costs it is 0.6% slower to 0.4% faster than drafting
+  2 every round, where the costs' rule is 1.8-1.9% faster (#833's finding): it reads no cost, and the head's
+  first drafts, 80% taken, are cut by it where they pay. It stays a measurement's arm
+  (`ignis_model_load_options::mtp_chain_threshold`).

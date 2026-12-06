@@ -102,6 +102,11 @@ required-features = ["cuda", "residual-tap"]
 [[example]]
 name = "qwen4_dflash2_lengths"
 required-features = ["cuda"]
+# GitHub #833: the same for the MTP head, its texts and drafts round by round
+# for a comparison of two builds bit for bit (untimed).
+[[example]]
+name = "qwen4_mtp_lengths"
+required-features = ["cuda"]
 # Spec flash-next/07 phase B: the tapped trunk states over the calibration
 # corpus that the MTP head's expert Hessians are computed from.
 [[example]]

@@ -1405,3 +1405,127 @@ fn on_the_draft_vocabulary_both_drafters_keep_the_text() {
         .collect();
     assert!(listed_only.is_empty(), "state faults the list shows and the whole head does not: {listed_only:#?}");
 }
+
+/// GitHub #833: an MTP load on Qwen4-35B-A3B's draft vocabulary at
+/// `draft_tokens` drafts and the default's lanes and 8 verify rows, its rounds'
+/// draft length at `column_cost_milli` (0 verifies every draft the head
+/// made); None with a skip where the model has no list.
+fn listed_mtp_engine(kv_format: KvFormat, draft_tokens: u32, column_cost_milli: u32) -> Option<FlashNextEngine> {
+    let mut engine = listed_engine(kv_format, SpeculativeBackend::Mtp, draft_tokens, Head::List)?;
+    engine.set_draft_length(DraftLength::new(column_cost_milli));
+    Some(engine)
+}
+
+/// GitHub #833: an MTP round at a window narrower than the width's aligns
+/// the head over its own columns and then drafts the width's window past
+/// them. A load of 3 drafts whose rule verifies one draft every round (a
+/// column cost of a whole round: a second draft never pays) runs every round
+/// of one lane at window 1, so it is held to a load of 1 draft, whose rounds
+/// are window 1 too: the same first draft every round, bit for bit, so the
+/// same text and the same state after it, in both KV formats -- the
+/// alignment over two columns and the save and restore of the positions the
+/// longer chain writes leave nothing a round of window 1 does not. Its drafts
+/// past the first are made every round (three a round, as handed back).
+#[test]
+#[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its MTP companion"]
+fn at_a_narrower_window_the_mtp_head_drafts_as_a_round_of_that_window() {
+    let (Some(g1), Some(eight)) = (g1_prompts(), eight_prompts()) else { return };
+    for kv_format in [KvFormat::Bf16, KvFormat::HqE8_2b] {
+        let Some(narrow) = listed_mtp_engine(kv_format, 3, 1000) else { return };
+        let Some(one) = listed_mtp_engine(kv_format, 1, 0) else { return };
+        for (prompt, what) in [(g1[0].clone(), format!("{kv_format:?} a G1 prompt")), (eight[4].clone(), format!("{kv_format:?} a reference window"))] {
+            let prompts = vec![prompt];
+            let mut handed = 0usize;
+            let mut verified = Vec::new();
+            {
+                let run = narrow.generate_speculative(&prompts, TOKENS, None).unwrap_or_else(|e| panic!("{what}: {e}"));
+                for round in run.rounds.iter().flatten() {
+                    verified.push(round.extent);
+                }
+                handed += run.head_drafts.iter().flatten().filter(|d| !d.is_empty()).count();
+            }
+            assert!(verified.iter().all(|&e| e <= 1), "{what}: the rule verified more than one draft a round: {verified:?}");
+            let a = run(&narrow, &prompts, None);
+            let b = run(&one, &prompts, None);
+            assert_eq!(a.tokens, b.tokens, "{what}: the text of rounds at window 1");
+            assert_eq!(same_bits(&a.probes[0], &b.probes[0]), 0, "{what}: the state after them");
+            assert_eq!(a.head_drafts.len(), b.head_drafts.len(), "{what}: as many rounds");
+            for (r, (x, y)) in a.head_drafts.iter().zip(&b.head_drafts).enumerate() {
+                assert_eq!(x.first().and_then(|d| d.first()), y.first().and_then(|d| d.first()), "{what}: round {r}'s first draft");
+            }
+            println!("{what}: {} rounds at window 1, {handed} rounds handed drafts on", a.rounds.len());
+        }
+        drop((narrow, one));
+    }
+}
+
+/// GitHub #833: an MTP head on the draft vocabulary states a chance for each
+/// draft, its pick's share of the rows it scored, and a lane alone stops its
+/// chain where its drafts stop paying (the commit graph's conditional steps)
+/// and verifies the drafts that pay by the draft length rule, the round at
+/// that length.
+/// The text is the model's: up to the near-tie rule the text every round
+/// verifying all of the head's drafts writes, and spec-off's, in BF16 KV and
+/// under hq-e8-2b; the same text and state on a second run (no clock is
+/// read). At one lane the rule verifies fewer drafts a round than the head
+/// made, and every draft handed on carries a chance in (0, 1]. Two and three
+/// lanes keep the width's window (3 and 1 drafts at 3 drafts and 8 rows).
+#[test]
+#[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its MTP companion"]
+fn the_mtp_heads_draft_length_verifies_the_drafts_that_pay_and_keeps_the_text() {
+    const WRITTEN: usize = 160;
+    let (Some(g1), Some(eight)) = (g1_prompts(), eight_prompts()) else { return };
+    for kv_format in [KvFormat::Bf16, KvFormat::HqE8_2b] {
+        let Some(mut engine) = listed_mtp_engine(kv_format, 3, 0) else { return };
+        assert_eq!(engine.verify_graphs_ready(), Ok(every_width_verifies()), "{kv_format:?}: {:?}", engine.graph_error());
+        for (prompts, what) in [
+            (g1[..1].to_vec(), format!("{kv_format:?} MTP one lane")),
+            (vec![eight[4].clone()], format!("{kv_format:?} MTP one lane, a reference window")),
+            (g1[..2].to_vec(), format!("{kv_format:?} MTP two lanes")),
+            (eight[2..5].to_vec(), format!("{kv_format:?} MTP three lanes")),
+        ] {
+            let mut written = |draft_length: DraftLength| {
+                engine.set_draft_length(draft_length);
+                let mut run = engine
+                    .generate_speculative(&prompts, WRITTEN, None)
+                    .unwrap_or_else(|e| panic!("{what}: generate_speculative: {e}"));
+                let mut probes = Vec::new();
+                for (seq, context) in run.sequences.iter_mut().zip(run.contexts.iter_mut()) {
+                    probes.push(engine.probe_logits(seq, context).unwrap_or_else(|e| panic!("{what}: probe: {e}")));
+                }
+                let drafted: Vec<&LaneRound> = run.rounds.iter().flatten().filter(|l| l.extent > 0).collect();
+                let verified = drafted.iter().map(|l| l.extent).sum::<u32>() as f64 / drafted.len().max(1) as f64;
+                for (drafts, chances) in run.head_drafts.iter().flatten().zip(run.head_chances.iter().flatten()) {
+                    assert_eq!(drafts.len(), chances.len(), "{what}: a chance for every draft handed on");
+                    assert!(chances.iter().all(|&c| c > 0.0 && c <= 1.0), "{what}: chances in (0, 1]: {chances:?}");
+                }
+                // A lane alone whose chain stopped hands on fewer drafts than the window.
+                let short = run.head_drafts.iter().filter(|r| r.len() == 1 && !r[0].is_empty() && r[0].len() < 3).count();
+                (run.tokens.clone(), probes, run.rounds.len(), verified, short)
+            };
+            let (whole, _, whole_rounds, whole_verified, whole_short) = written(DraftLength::new(0));
+            let (chosen, chosen_probes, chosen_rounds, chosen_verified, chosen_short) = written(DraftLength::default());
+            let (again, again_probes, _, _, _) = written(DraftLength::default());
+            let (whole_tokens, chosen_tokens): (usize, usize) =
+                (whole.iter().map(Vec::len).sum(), chosen.iter().map(Vec::len).sum());
+            println!(
+                "{what}: every draft {:.2} tokens a round, {whole_verified:.2} drafts verified a round; the rule {:.2} and {chosen_verified:.2}, {chosen_short} rounds handing on a stopped chain's drafts",
+                whole_tokens as f64 / whole_rounds as f64,
+                chosen_tokens as f64 / chosen_rounds as f64
+            );
+            assert_eq!(whole_short, 0, "{what}: with every draft verified the chain drafts the window");
+            if prompts.len() == 1 {
+                assert!(chosen_verified < whole_verified, "{what}: the rule verified no fewer drafts a round ({chosen_verified:.2})");
+                assert!(chosen_short > 0, "{what}: the chain never stopped");
+            }
+            assert_eq!(again, chosen, "{what}: the rule's text again");
+            for (lane, (p, q)) in again_probes.iter().zip(&chosen_probes).enumerate() {
+                assert_eq!(same_bits(p, q), 0, "{what}: lane {lane}'s state after the rule's rounds, again");
+            }
+            assert_near_tie(&mut engine, &prompts, &whole, &chosen, &format!("{what} the rule vs every draft"));
+            let off = engine.generate(&prompts, WRITTEN).unwrap_or_else(|e| panic!("{what}: spec-off generate: {e}"));
+            assert_near_tie(&mut engine, &prompts, &off, &chosen, &format!("{what} the rule vs spec-off"));
+        }
+        drop(engine);
+    }
+}

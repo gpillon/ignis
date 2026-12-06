@@ -252,13 +252,15 @@ pub fn flash_next_decode_rows(draft_tokens: u32, row_budget: u32, decode_lanes: 
 
 /// The window a round runs at when its tightest lane has `room` positions left
 /// before its sequence's capacity (or the load's context): `window` while the
-/// round's writes fit -- `2 * window` positions under MTP, `window + 1`
-/// otherwise (the kernel's `written_positions`) -- else 0, a plain step.
-/// Never a window in between: unlike the 27B, which clamps a lane's draft
-/// extent inside its round, the leaf runs a width at its one window (its
-/// captured graphs' shape) and refuses any other (GitHub #329).
-pub fn flash_next_window_within(window: u32, mtp: bool, room: u64) -> u32 {
-    let written = if mtp { 2 * u64::from(window) } else { u64::from(window) + 1 };
+/// round's writes fit -- `window + drafted` positions under MTP (its columns
+/// and the head's chain past them toward the `drafted` drafts its commit
+/// makes, the width's window: 2k at it, GitHub #833), `window + 1` otherwise
+/// (the kernel's `written_positions`) -- else 0, a plain step. Never a window
+/// in between: unlike the 27B, which clamps a lane's draft extent inside its
+/// round, the leaf runs a width at the windows it captured graphs for and
+/// refuses any other (GitHub #329).
+pub fn flash_next_window_within(window: u32, drafted: u32, mtp: bool, room: u64) -> u32 {
+    let written = if mtp { u64::from(window) + u64::from(drafted) } else { u64::from(window) + 1 };
     if written <= room {
         window
     } else {
@@ -286,6 +288,26 @@ pub struct FlashNextSpeculation {
     draft_vocab: Option<&'static crate::draft_vocab::DraftVocab>,
     draft_context: bool,
     draft_length: DraftLength,
+    chain_step_cost_milli: u32,
+    chain_threshold_milli: u32,
+}
+
+/// GitHub #833: what a chain step of Qwen4-35B-A3B's MTP head adds to a
+/// verify round, in thousandths of a round with one draft, measured on the
+/// RTX 5090 (a round of one draft about 4.2 ms traced, a step about 0.28 ms).
+pub const MTP_CHAIN_STEP_COST_MILLI: u32 = 66;
+
+/// GitHub #833: how a verify round's commit stops the MTP head's chain, as
+/// the leaf takes it (`ignis_model_load_options::mtp_chain_*`): a lane alone
+/// drafts one more token while the drafts it made so far pay for another's
+/// column and chain step, at these shares of a round with one draft; a
+/// positive `threshold` is a measurement's arm, another open-source engine's
+/// cut on the drafts' binned acceptances. All 0 drafts the whole window.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct MtpChain {
+    pub column_cost: f32,
+    pub step_cost: f32,
+    pub threshold: f32,
 }
 
 impl FlashNextSpeculation {
@@ -304,20 +326,75 @@ impl FlashNextSpeculation {
                 "a draft row budget of {row_budget}: 0 (= {FLASH_NEXT_DEFAULT_VERIFY_ROWS}) or 2..{FLASH_NEXT_MAX_VERIFY_ROWS}"
             ));
         }
-        Ok(Self { backend, draft_tokens, row_budget, draft_vocab: None, draft_context: false, draft_length: DraftLength::default() })
+        Ok(Self {
+            backend,
+            draft_tokens,
+            row_budget,
+            draft_vocab: None,
+            draft_context: false,
+            draft_length: DraftLength::default(),
+            chain_step_cost_milli: MTP_CHAIN_STEP_COST_MILLI,
+            chain_threshold_milli: 0,
+        })
+    }
+
+    /// This speculation with its MTP head's chain step at `milli` thousandths
+    /// of a round with one draft (GitHub #833); 0 stops the chain at the
+    /// column cost alone.
+    pub fn with_chain_step_cost(self, milli: u32) -> Self {
+        Self { chain_step_cost_milli: milli, ..self }
+    }
+
+    /// GitHub #833: a measurement's arm, which the server never names: the
+    /// head's chain cut where its drafts' binned acceptances multiply below
+    /// `milli` thousandths (another open-source engine's rule), in place of
+    /// the costs. 0 is the costs' rule.
+    pub fn with_chain_threshold(self, milli: u32) -> Self {
+        Self { chain_threshold_milli: milli, ..self }
+    }
+
+    /// GitHub #833: how this load's commit stops the MTP head's chain: on a
+    /// draft vocabulary, whose head states each draft's chance, at the draft
+    /// length's column cost and the chain step's (or the arm's cut); drafting
+    /// the whole window ([`MtpChain::default`]) on the whole head, under any
+    /// other backend and with the draft length off.
+    pub fn mtp_chain(&self) -> MtpChain {
+        if self.backend != SpeculativeBackend::Mtp || self.draft_vocab.is_none() {
+            return MtpChain::default();
+        }
+        if self.chain_threshold_milli > 0 {
+            return MtpChain { threshold: self.chain_threshold_milli as f32 / 1000.0, ..MtpChain::default() };
+        }
+        let length = self.draft_length();
+        if !length.chooses() {
+            return MtpChain::default();
+        }
+        MtpChain {
+            column_cost: length.column_cost_milli() as f32 / 1000.0,
+            step_cost: self.chain_step_cost_milli as f32 / 1000.0,
+            threshold: 0.0,
+        }
     }
 
     /// This speculation with its DFlash2 rounds' draft length chosen by
-    /// `draft_length` (GitHub #829); the MTP head and a test's fake drafter
-    /// verify their window every round, whatever it says.
+    /// `draft_length` (GitHub #829), and its MTP head's on a draft
+    /// vocabulary (GitHub #833); the head on the whole head and a test's fake
+    /// drafter verify their window every round, whatever it says.
     pub fn with_draft_length(self, draft_length: DraftLength) -> Self {
         Self { draft_length, ..self }
     }
 
     /// The draft length rule this load's rounds run: [`DraftLength`]'s off
-    /// (every round at the width's window) but on a DFlash2 load.
+    /// (every round at the width's window) but where the drafter states a
+    /// chance for each draft: a DFlash2 drafter's selector, and GitHub #833
+    /// an MTP head scoring a draft vocabulary, its pick's share of the rows.
     pub fn draft_length(&self) -> DraftLength {
-        if self.backend == SpeculativeBackend::Dflash2 { self.draft_length } else { DraftLength::new(0) }
+        let states_chances = match self.backend {
+            SpeculativeBackend::Dflash2 => true,
+            SpeculativeBackend::Mtp => self.draft_vocab.is_some(),
+            _ => false,
+        };
+        if states_chances { self.draft_length } else { DraftLength::new(0) }
     }
 
     /// This speculation with the drafter's head on `draft_vocab` (GitHub
@@ -1243,25 +1320,75 @@ mod tests {
     #[test]
     fn a_round_without_room_for_its_window_is_a_plain_step() {
         // MTP writes 2k positions, verify-only k + 1.
-        assert_eq!(flash_next_window_within(3, true, 100), 3);
-        assert_eq!(flash_next_window_within(3, true, 6), 3, "exactly 2k fits");
+        assert_eq!(flash_next_window_within(3, 3, true, 100), 3);
+        assert_eq!(flash_next_window_within(3, 3, true, 6), 3, "exactly 2k fits");
         for room in 0..=5 {
-            assert_eq!(flash_next_window_within(3, true, room), 0, "room {room}: a plain step, never a narrower window");
+            assert_eq!(flash_next_window_within(3, 3, true, room), 0, "room {room}: a plain step, never a narrower window");
         }
-        assert_eq!(flash_next_window_within(3, false, 4), 3, "exactly k + 1 fits");
+        assert_eq!(flash_next_window_within(3, 3, false, 4), 3, "exactly k + 1 fits");
         for room in 0..=3 {
-            assert_eq!(flash_next_window_within(3, false, room), 0, "room {room}");
+            assert_eq!(flash_next_window_within(3, 3, false, room), 0, "room {room}");
         }
         for mtp in [false, true] {
             for window in 0..=7 {
                 for room in 0..=20u64 {
-                    let k = flash_next_window_within(window, mtp, room);
+                    let k = flash_next_window_within(window, window, mtp, room);
                     let written = u64::from(if mtp { 2 * window } else { window + 1 });
                     let expected = if written <= room { window } else { 0 };
                     assert_eq!(k, expected, "window={window} mtp={mtp} room={room}");
                 }
             }
         }
+    }
+
+    /// GitHub #833: an MTP head on the model's draft vocabulary states a
+    /// chance for each draft, so its rounds choose their draft length as a
+    /// DFlash2 drafter's do; on the whole head (Flash-Next, which has no
+    /// list) it states none and keeps the width's window, as does a test's
+    /// fake drafter.
+    #[test]
+    fn an_mtp_head_on_a_draft_vocabulary_chooses_its_draft_length() {
+        let list = crate::draft_vocab::DraftVocab::of_model("qwen4-35b-a3b", 248_320).unwrap().expect("Qwen4-35B-A3B's list");
+        let mtp = FlashNextSpeculation::new(SpeculativeBackend::Mtp, 3, 0).unwrap();
+        assert_eq!(mtp.with_draft_vocab(Some(list)).draft_length(), DraftLength::default());
+        assert!(!mtp.draft_length().chooses(), "the whole head keeps its window");
+        assert!(!mtp.with_draft_vocab(Some(list)).with_draft_length(DraftLength::new(0)).draft_length().chooses());
+        let fake = FlashNextSpeculation::new(SpeculativeBackend::VerifyOnly, 3, 0).unwrap().with_draft_vocab(Some(list));
+        assert!(!fake.draft_length().chooses(), "a fake drafter verifies what it is handed");
+    }
+
+    /// GitHub #833: an MTP head on a draft vocabulary stops its chain where
+    /// its drafts stop paying, at the draft length's column cost and the
+    /// measured cost of a chain step; at a column cost of 0 (every draft
+    /// verified, as before) and on the whole head it drafts the window every
+    /// round. The other engine's joint-chance cut is a measurement's arm
+    /// beside it, on the same list alone.
+    #[test]
+    fn an_mtp_head_on_a_draft_vocabulary_stops_its_chain_where_its_drafts_stop_paying() {
+        let list = crate::draft_vocab::DraftVocab::of_model("qwen4-35b-a3b", 248_320).unwrap().expect("Qwen4-35B-A3B's list");
+        let mtp = FlashNextSpeculation::new(SpeculativeBackend::Mtp, 3, 0).unwrap();
+        let listed = mtp.with_draft_vocab(Some(list));
+        assert_eq!(listed.mtp_chain(), MtpChain { column_cost: 0.075, step_cost: 0.066, threshold: 0.0 });
+        assert_eq!(listed.with_chain_step_cost(0).mtp_chain(), MtpChain { column_cost: 0.075, step_cost: 0.0, threshold: 0.0 });
+        assert_eq!(listed.with_draft_length(DraftLength::new(0)).mtp_chain(), MtpChain::default(), "every draft verified");
+        assert_eq!(mtp.mtp_chain(), MtpChain::default(), "the whole head states no chance");
+        assert_eq!(listed.with_chain_threshold(350).mtp_chain(), MtpChain { column_cost: 0.0, step_cost: 0.0, threshold: 0.35 });
+        assert_eq!(mtp.with_chain_threshold(350).mtp_chain(), MtpChain::default(), "no list, no cut");
+        let dflash2 = FlashNextSpeculation::new(SpeculativeBackend::Dflash2, 7, 0).unwrap().with_draft_vocab(Some(list));
+        assert_eq!(dflash2.mtp_chain(), MtpChain::default(), "DFlash2 proposes its whole block");
+    }
+
+    /// GitHub #833: an MTP round at a window narrower than the width's
+    /// aligns the head over its own columns and then drafts the width's
+    /// window past them, k + drafted positions; a round of the drafter's
+    /// own window writes 2k as before, and a DFlash2 round k + 1 at any.
+    #[test]
+    fn a_narrower_mtp_round_needs_room_for_its_columns_and_the_drafts_past_them() {
+        assert_eq!(flash_next_window_within(1, 3, true, 4), 1, "1 + 3 positions fit in 4");
+        assert_eq!(flash_next_window_within(1, 3, true, 3), 0, "not in 3: a plain step");
+        assert_eq!(flash_next_window_within(2, 3, true, 5), 2);
+        assert_eq!(flash_next_window_within(2, 3, true, 4), 0);
+        assert_eq!(flash_next_window_within(1, 7, false, 2), 1, "a DFlash2 round writes its own columns alone");
     }
 
     /// Spec flash-next/07: k adapts to the row budget as lanes join -- the

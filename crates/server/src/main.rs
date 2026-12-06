@@ -266,6 +266,7 @@ async fn main() {
         speculation_off: _,
         draft_rows: _,
         draft_column_cost: _,
+        draft_step_cost: _,
         decode_lanes: _,
         // Read by the load, through `start_options`.
         vision: _,

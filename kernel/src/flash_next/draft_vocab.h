@@ -97,8 +97,13 @@ std::unique_ptr<Vocab> create(const int32_t *ids, uint32_t count, int32_t vocab,
 // ([vocab][cols]): token ids into `ids` (I32 [rows][k]), their logits into `values` (BF16
 // [rows][k], or null). `logits` is the caller's BF16 [rows][vocab] scratch. 1 <= k <= kMaxTop,
 // rows <= max_rows. Graph-safe. 0, or -1 with fn_set_error.
+//
+// GitHub #833: with k 1 and `chances` (FP32 [rows], or null), each row's best's chance too, its
+// softmax share of the rows the call scored: 1 / sum_j exp(logit_j - best), over the list (and the
+// filled context rows, or every row in the whole mode), in a fixed order, so the same logits state
+// the same chance on every run. The MTP head states it for each draft; the ids are top's either way.
 int32_t top(const Vocab &v, const Linear &head, const void *x, int32_t rows, int32_t k, void *logits, int32_t *ids,
-            void *values, cudaStream_t stream);
+            void *values, cudaStream_t stream, float *chances = nullptr);
 
 // A round's committed tokens into the context rows and the mode: lane l's `commit[l]` leading
 // tokens of `licensed` (I32 [lanes][columns], DEVICE, as the verify round leaves them). Graph-safe;

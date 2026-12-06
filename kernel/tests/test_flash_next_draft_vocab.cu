@@ -27,12 +27,14 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace dv = ignis::flash_next::draft_vocab;
@@ -552,6 +554,97 @@ void refusal_case() {
 
 }  // namespace
 
+// GitHub #833: with k 1 the chance of each row's best is its softmax share of the rows the call
+// scored -- the list's, and the context rows filled, never an empty one -- as a host computes it
+// from the whole head's logits, within float rounding; the same on every run, bit for bit; and the
+// ids are the call's without a chance. A chance beside k 16 is refused by name.
+void chance_case(int32_t cols) {
+  const std::string at = " (hidden " + std::to_string(cols) + ")";
+  const Head h = make_head(cols, 300U + static_cast<uint32_t>(cols));
+  for (int32_t rows : {1, 3, 8}) {
+    const auto x = random_x(rows, cols, 11U * static_cast<uint32_t>(rows));
+    auto *x_dev = upload(x);
+    const auto logits = whole_logits(h, x_dev, rows);
+    const std::vector<int32_t> ids = list_of(2500, {}, 9U + rows);
+    const auto v = make(ids);  // its context rows empty: they score -inf and take no share
+    void *scratch = nullptr;
+    int32_t *picks = nullptr;
+    float *chances = nullptr;
+    cuda_ok(cudaMalloc(&scratch, static_cast<std::size_t>(rows) * kVocab * 2), "cudaMalloc logits");
+    cuda_ok(cudaMalloc(&picks, static_cast<std::size_t>(rows) * 4), "cudaMalloc picks");
+    cuda_ok(cudaMalloc(&chances, static_cast<std::size_t>(rows) * 4), "cudaMalloc chances");
+    const auto stated = [&] {
+      check(dv::top(*v, h.linear(), x_dev, rows, 1, scratch, picks, nullptr, nullptr, chances) == 0,
+            std::string("top with chances runs: ") + ignis::flash_next::fn_last_error());
+      cuda_ok(cudaDeviceSynchronize(), "sync");
+      return std::make_pair(download(picks, static_cast<std::size_t>(rows)), download(chances, static_cast<std::size_t>(rows)));
+    };
+    const auto first = stated();
+    const auto again = stated();
+    const std::string r = " at " + std::to_string(rows) + " rows" + at;
+    check(std::memcmp(first.second.data(), again.second.data(), first.second.size() * 4) == 0,
+          "the same logits state the same chances, bit for bit" + r);
+    const Run plain = run_top(*v, h, x_dev, rows, 1);
+    check(first.first == plain.ids, "the picks are the call's without a chance" + r);
+    for (int32_t t = 0; t < rows; ++t) {
+      double top = -1e30;
+      for (int32_t id : ids) top = std::max(top, static_cast<double>(bf16_value(logits[static_cast<std::size_t>(t) * kVocab + id])));
+      double sum = 0.0;
+      for (int32_t id : ids) sum += std::exp(static_cast<double>(bf16_value(logits[static_cast<std::size_t>(t) * kVocab + id])) - top);
+      const double want = 1.0 / sum;
+      const double got = first.second[static_cast<std::size_t>(t)];
+      check(std::fabs(got - want) <= 1e-4 * want + 1e-7,
+            "row " + std::to_string(t) + "'s chance " + std::to_string(got) + " is the host's share " + std::to_string(want) + r);
+    }
+    cudaFree(scratch);
+    cudaFree(picks);
+    cudaFree(chances);
+    cudaFree(x_dev);
+  }
+  // A dominant row: one listed logit far above the rest states a chance near 1. Row `winner` is
+  // every code 1.0 at a large scale against an x of 0.5s, thousands above any other row.
+  {
+    const int32_t winner = 4242;
+    Head big = make_head(cols, 500U + static_cast<uint32_t>(cols));
+    const std::size_t scales_at = (static_cast<std::size_t>(kVocab) * cols + 255) / 256 * 256;
+    std::fill_n(&big.payload[static_cast<std::size_t>(winner) * cols], cols, uint8_t{0x38});  // e4m3 1.0
+    const uint16_t s8 = bf16_bits(8.0F);
+    std::memcpy(&big.payload[scales_at + static_cast<std::size_t>(winner) * 2], &s8, 2);
+    cudaFree(big.device);
+    big.device = upload(big.payload);
+    const std::vector<uint16_t> x(static_cast<std::size_t>(cols), bf16_bits(0.5F));
+    auto *x_dev = upload(x);
+    std::vector<int32_t> ids = list_of(dv::kMaxTop * 4, {winner}, 21U);
+    const auto v = make(ids, false);
+    const Head &h = big;
+    void *scratch = nullptr;
+    int32_t *pick = nullptr;
+    float *chance = nullptr;
+    cuda_ok(cudaMalloc(&scratch, static_cast<std::size_t>(kVocab) * 2), "cudaMalloc logits");
+    cuda_ok(cudaMalloc(&pick, 4), "cudaMalloc pick");
+    cuda_ok(cudaMalloc(&chance, 4), "cudaMalloc chance");
+    check(dv::top(*v, h.linear(), x_dev, 1, 1, scratch, pick, nullptr, nullptr, chance) == 0, "top with a chance runs");
+    cuda_ok(cudaDeviceSynchronize(), "sync");
+    const float c = download(chance, 1)[0];
+    check(download(pick, 1)[0] == winner && c > 0.99F && c <= 1.0F,
+          "a pick far above its rivals states a chance near 1, not past it: " + std::to_string(c) + at);
+    // k 16 states no chance: refused by name.
+    int32_t *sixteen = nullptr;
+    float *chances16 = nullptr;
+    cuda_ok(cudaMalloc(&sixteen, dv::kMaxTop * 4), "cudaMalloc");
+    cuda_ok(cudaMalloc(&chances16, dv::kMaxTop * 4), "cudaMalloc");
+    const bool refused = dv::top(*v, h.linear(), x_dev, 1, dv::kMaxTop, scratch, sixteen, nullptr, nullptr, chances16) != 0;
+    check(refused && std::string(ignis::flash_next::fn_last_error()).find("chance") != std::string::npos,
+          "a chance beside k 16 is refused by name" + at);
+    cudaFree(scratch);
+    cudaFree(pick);
+    cudaFree(chance);
+    cudaFree(sixteen);
+    cudaFree(chances16);
+    cudaFree(x_dev);
+  }
+}
+
 int main() {
   int device_count = 0;
   if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
@@ -571,6 +664,8 @@ int main() {
   notes_case();
   list_only_case();
   graph_case();
+  chance_case(2048);  // Qwen4-35B-A3B
+  chance_case(2560);  // Flash-Next's width (its head scores no list; the op is the same)
   if (g_failed != 0) {
     std::fprintf(stderr, "flash_next draft_vocab: %d check(s) failed\n", g_failed);
     return EXIT_FAILURE;

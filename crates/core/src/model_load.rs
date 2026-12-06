@@ -168,6 +168,12 @@ pub(crate) mod ffi {
         /// GitHub #829: nonzero adds the load's context rows and the
         /// whole-head mode beside the list, a measurement's arm.
         pub draft_vocab_context: u32,
+        /// GitHub #833: how a verify round's commit stops the MTP head's
+        /// chain on a draft vocabulary
+        /// ([`crate::speculation::MtpChain`]); all 0 drafts the window.
+        pub mtp_chain_column_cost: f32,
+        pub mtp_chain_step_cost: f32,
+        pub mtp_chain_threshold: f32,
     }
 
     /// 1:1 with `struct ignis_moe_slot` (`kernel/include/ignis_moe.h`): an
@@ -649,6 +655,10 @@ fn load_options(
             draft_vocab: std::ptr::null(),
             draft_vocab_count: 0,
             draft_vocab_context: 0,
+            // GitHub #833: its MTP head's chain is Flash-Next's program's alone.
+            mtp_chain_column_cost: 0.0,
+            mtp_chain_step_cost: 0.0,
+            mtp_chain_threshold: 0.0,
         }
     })
 }
@@ -1426,6 +1436,10 @@ fn flash_next_options(
         draft_vocab: speculation.and_then(|s| s.draft_vocab()).map_or(std::ptr::null(), |v| v.ids().as_ptr()),
         draft_vocab_count: speculation.and_then(|s| s.draft_vocab()).map_or(0, |v| v.len() as u32),
         draft_vocab_context: speculation.is_some_and(|s| s.draft_vocab().is_some() && s.draft_context()) as u32,
+        // GitHub #833: where the MTP head's chain stops, on its draft vocabulary.
+        mtp_chain_column_cost: speculation.map_or(0.0, |s| s.mtp_chain().column_cost),
+        mtp_chain_step_cost: speculation.map_or(0.0, |s| s.mtp_chain().step_cost),
+        mtp_chain_threshold: speculation.map_or(0.0, |s| s.mtp_chain().threshold),
     }
 }
 
@@ -2159,7 +2173,11 @@ mod tests {
         // GitHub #812: then the drafter's geometry, a pointer.
         // GitHub #814: then the program layers its taps read, a pointer.
         // GitHub #829: then the draft vocabulary, a pointer and two uint32.
-        assert_eq!(std::mem::size_of::<ffi::IgnisModelLoadOptions>(), 224);
+        // GitHub #833: then the MTP chain's three floats, and the padding.
+        assert_eq!(std::mem::size_of::<ffi::IgnisModelLoadOptions>(), 240);
+        assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, mtp_chain_column_cost), 224);
+        assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, mtp_chain_step_cost), 228);
+        assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, mtp_chain_threshold), 232);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, draft_vocab), 208);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, draft_vocab_count), 216);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, draft_vocab_context), 220);

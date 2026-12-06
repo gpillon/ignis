@@ -73,22 +73,87 @@ __global__ void sum_kernel(const __nv_bfloat16 *__restrict__ hidden, const __nv_
 __global__ void first_drafts_kernel(const int32_t *__restrict__ picks, const uint4 *__restrict__ residual,
                                     const int32_t *__restrict__ commit, int32_t columns, int32_t width,
                                     int32_t row_vectors, int32_t *__restrict__ drafts,
-                                    int32_t *__restrict__ chain_tokens, uint4 *__restrict__ stack) {
+                                    int32_t *__restrict__ chain_tokens, uint4 *__restrict__ stack,
+                                    const float *__restrict__ pick_chances, float *__restrict__ chances) {
   const int32_t lane = static_cast<int32_t>(blockIdx.x);
-  const int32_t row = lane * columns + commit[lane] - 1;
+  const int32_t row = commit == nullptr ? lane : lane * columns + commit[lane] - 1;
   if (threadIdx.x == 0) {
     drafts[lane * width] = picks[row];
     chain_tokens[lane] = picks[row];
+    if (chances != nullptr) chances[lane * width] = pick_chances[row];
   }
   for (int32_t i = static_cast<int32_t>(threadIdx.x); i < row_vectors; i += blockDim.x) {
     stack[static_cast<int64_t>(lane) * row_vectors + i] = residual[static_cast<int64_t>(row) * row_vectors + i];
   }
 }
 
+// GitHub #833: one CTA per lane, its last committed entry's row (lane * columns + last[lane] - 1)
+// of `residual` into row `lane` of `out`, 16 bytes per thread.
+__global__ void gather_last_kernel(const uint4 *__restrict__ residual, const int32_t *__restrict__ last,
+                                   int32_t columns, int32_t row_vectors, uint4 *__restrict__ out) {
+  const int32_t lane = static_cast<int32_t>(blockIdx.x);
+  const int32_t row = lane * columns + last[lane] - 1;
+  for (int32_t i = static_cast<int32_t>(threadIdx.x); i < row_vectors; i += blockDim.x) {
+    out[static_cast<int64_t>(lane) * row_vectors + i] = residual[static_cast<int64_t>(row) * row_vectors + i];
+  }
+}
+
 __global__ void append_drafts_kernel(const int32_t *__restrict__ chain_tokens, int32_t lanes, int32_t width,
-                                     int32_t step, int32_t *__restrict__ drafts) {
+                                     int32_t step, int32_t *__restrict__ drafts,
+                                     const float *__restrict__ chain_chances, float *__restrict__ chances,
+                                     const int32_t *__restrict__ go) {
   const int32_t lane = static_cast<int32_t>(threadIdx.x);
-  if (lane < lanes) drafts[lane * width + step] = chain_tokens[lane];
+  if (lane < lanes && (go == nullptr || go[lane] != 0)) {
+    drafts[lane * width + step] = chain_tokens[lane];
+    if (chances != nullptr) chances[lane * width + step] = chain_chances[lane];
+  }
+}
+
+// GitHub #833: the acceptance another open-source engine's cut gives a draft by its probability bin
+// (the measurement's arm of ignis_model.h's mtp_chain_threshold).
+__device__ __forceinline__ float binned_acceptance(float p) {
+  return p < 0.30F ? 0.12F : p < 0.50F ? 0.32F : p < 0.70F ? 0.50F : p < 0.80F ? 0.64F
+       : p < 0.90F ? 0.75F : p < 0.95F ? 0.85F : p < 0.99F ? 0.93F : 0.99F;
+}
+
+// One thread a lane, in a fixed order: the same chances give the same answer on every run.
+__global__ void chain_decide_kernel(MtpChain rule, const float *__restrict__ chances, int32_t lanes, int32_t width,
+                                    int32_t drafted, int32_t *__restrict__ go, int32_t *__restrict__ drafts,
+                                    float *__restrict__ chances_out, cudaGraphConditionalHandle handle,
+                                    int32_t conditional) {
+  const int32_t lane = static_cast<int32_t>(threadIdx.x);
+  bool on = false;
+  if (lane < lanes) {
+    const float *c = chances + lane * width;
+    if (drafted == 1 || go[lane] != 0) {
+      if (rule.threshold > 0.0F) {
+        float joint = 1.0F;
+        for (int32_t i = 0; i < drafted; ++i) joint = __fmul_rn(joint, binned_acceptance(c[i]));
+        on = joint >= rule.threshold;
+      } else {
+        // All `drafted` drafts taken with chance p; they commit e tokens a round of cost 1 + column *
+        // drafted + step * (drafted - 1) rounds of one draft; one more, taken with about the latest's
+        // chance, pays where p * q * cost > (column + step) * e.
+        float p = 1.0F, e = 1.0F;
+        for (int32_t i = 0; i < drafted; ++i) {
+          p = __fmul_rn(p, c[i]);
+          e = __fadd_rn(e, p);
+        }
+        const float cost = __fadd_rn(__fadd_rn(1.0F, __fmul_rn(rule.column_cost, static_cast<float>(drafted))),
+                                     __fmul_rn(rule.step_cost, static_cast<float>(drafted - 1)));
+        on = __fmul_rn(__fmul_rn(p, c[drafted - 1]), cost) > __fmul_rn(__fadd_rn(rule.column_cost, rule.step_cost), e);
+      }
+    }
+    go[lane] = on ? 1 : 0;
+    if (!on) {
+      for (int32_t j = drafted; j < width; ++j) {
+        drafts[lane * width + j] = -1;
+        chances_out[lane * width + j] = 0.0F;
+      }
+    }
+  }
+  const int any = __syncthreads_or(on ? 1 : 0);
+  if (conditional != 0 && threadIdx.x == 0) cudaGraphSetConditional(handle, any != 0 ? 1U : 0U);
 }
 
 int32_t launched(const char *what) {
@@ -152,10 +217,11 @@ int32_t combine(const Geometry &g, const MtpWeights &w, const Linear &embed, con
 }
 
 int32_t layer(const Context &ctx, int32_t attention_ordinal, const MtpWeights &w, const ignis_moe_slot *experts,
-              const Batch &batch, const Buffers &b, ninfer::DeviceArena &scratch, cudaStream_t stream) {
+              const Batch &batch, const Buffers &b, ninfer::DeviceArena &scratch, cudaStream_t stream,
+              const int32_t *last) {
   const Geometry &g = ctx.g;
   const LayerWeights &l = w.layer;
-  const int32_t rows = batch.rows();
+  int32_t rows = batch.rows();
   const auto fail = [](const std::string &what, const char *detail) {
     fn_set_error("mtp layer: " + what + ": " + detail);
     return -1;
@@ -182,6 +248,26 @@ int32_t layer(const Context &ctx, int32_t attention_ordinal, const MtpWeights &w
     }
   }
   if (fn_hc_inject(g, b.y, b.inj, rows, b.residual, stream) != 0) return fail("attention inject", fn_last_error());
+
+  // GitHub #833: past the attention only each lane's last committed entry, gathered into row `lane`.
+  if (last != nullptr) {
+    const int32_t lanes = batch.lanes;
+    const std::size_t bytes = static_cast<std::size_t>(lanes) * g.residual_width() * 2;
+    auto scope = scratch.scope();
+    void *gathered = nullptr;
+    try {
+      gathered = scratch.alloc_bytes(bytes).data;
+    } catch (const std::exception &e) {
+      return fail("the last entries' rows", e.what());
+    }
+    gather_last_kernel<<<lanes, kThreads, 0, stream>>>(static_cast<const uint4 *>(b.residual), last, batch.tokens,
+                                                        g.residual_width() * 2 / 16, static_cast<uint4 *>(gathered));
+    if (launched("the last entries' gather") != 0) return -1;
+    if (cudaMemcpyAsync(b.residual, gathered, bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+      return fail("the last entries' rows", cudaGetErrorString(cudaGetLastError()));
+    }
+    rows = lanes;
+  }
 
   // The MoE sublayer: the router, every selected expert resident, the shared expert in line.
   if (fn_hc_mix(g, l.mlp_hc, b.residual, rows, b.x, b.inj, scratch, stream) != 0) {
@@ -230,18 +316,40 @@ int32_t argmax(const Geometry &g, const void *logits, int32_t rows, int32_t *out
 
 int32_t first_drafts(const Geometry &g, const int32_t *picks, const void *residual, const int32_t *commit,
                      int32_t lanes, int32_t columns, int32_t width, int32_t *drafts, int32_t *chain_tokens,
-                     void *chain_stack, cudaStream_t stream) {
+                     void *chain_stack, cudaStream_t stream, const float *pick_chances, float *chances) {
+  if ((pick_chances == nullptr) != (chances == nullptr)) {
+    fn_set_error("mtp first drafts: the picks' chances and the drafts' chances go together");
+    return -1;
+  }
   const int32_t row_vectors = g.residual_width() * 2 / 16;
   first_drafts_kernel<<<lanes, kThreads, 0, stream>>>(picks, static_cast<const uint4 *>(residual), commit, columns,
                                                        width, row_vectors, drafts, chain_tokens,
-                                                       static_cast<uint4 *>(chain_stack));
+                                                       static_cast<uint4 *>(chain_stack), pick_chances, chances);
   return launched("first drafts");
 }
 
 int32_t append_drafts(const int32_t *chain_tokens, int32_t lanes, int32_t width, int32_t step, int32_t *drafts,
-                      cudaStream_t stream) {
-  append_drafts_kernel<<<1, 32, 0, stream>>>(chain_tokens, lanes, width, step, drafts);
+                      cudaStream_t stream, const float *chain_chances, float *chances, const int32_t *go) {
+  if ((chain_chances == nullptr) != (chances == nullptr)) {
+    fn_set_error("mtp append drafts: the chain's chances and the drafts' chances go together");
+    return -1;
+  }
+  append_drafts_kernel<<<1, 32, 0, stream>>>(chain_tokens, lanes, width, step, drafts, chain_chances, chances, go);
   return launched("append drafts");
+}
+
+int32_t chain_decide(const MtpChain &rule, const float *chances, int32_t lanes, int32_t width, int32_t drafted,
+                     int32_t *go, int32_t *drafts, float *chances_out, cudaGraphConditionalHandle handle,
+                     bool conditional, cudaStream_t stream) {
+  if (chances == nullptr || go == nullptr || drafts == nullptr || chances_out == nullptr || lanes < 1 || lanes > 32 ||
+      drafted < 1 || drafted >= width) {
+    fn_set_error("mtp chain decide: " + std::to_string(lanes) + " lanes after " + std::to_string(drafted) + " of " +
+                 std::to_string(width) + " drafts, or a null operand");
+    return -1;
+  }
+  chain_decide_kernel<<<1, 32, 0, stream>>>(rule, chances, lanes, width, drafted, go, drafts, chances_out, handle,
+                                            conditional ? 1 : 0);
+  return launched("chain decide");
 }
 
 }  // namespace ignis::flash_next::mtp

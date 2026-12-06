@@ -1251,29 +1251,35 @@ one-token rounds, and on Qwen4-35B-A3B's DFlash2 a lane alone verifies its
 2048-token sliding **drafter window**.
 
 **Draft length**:
-On Qwen4-35B-A3B's **DFlash2**, how many of its drafter's drafts a lane alone
-in its rounds verifies in a **verify round**, 1 to the **draft window**: those
-that pay for the columns they take at the measured cost of a column
-(`spec.draft_column_cost`; 0 verifies the whole window), by each draft's
-**stated chance**. It is chosen when the drafts are handed back, so a moved
-conversation carries it as the drafts it keeps; the round runs at that length,
-and the drafter still proposes its whole block every round. Two lanes or more
-keep the width's window (#829).
+On Qwen4-35B-A3B's **DFlash2**, and its **MTP head** on its draft vocabulary
+(#833), how many of the drafter's drafts a lane alone in its rounds verifies in
+a **verify round**, 1 to the **draft window**: those that pay for the columns
+they take at the measured cost of a column (`spec.draft_column_cost`; 0
+verifies the whole window), by each draft's **stated chance**. It is chosen
+when the drafts are handed back, so a moved conversation carries it as the
+drafts it keeps; the round runs at that length. DFlash2 still proposes its
+whole block every round; the MTP head drafts one more only while its drafts so
+far pay for another's column and chain step (`spec.draft_step_cost`), the
+commit's chain steps conditional on the device. Two lanes or more keep the
+width's window (#829).
 
 **Stated chance**:
-The chance a **DFlash2** drafter states for a draft: the share its candidate
-holds of the selector's scores of the column's 16 candidates, after the draft
-before it, in (0, 1]. On Qwen4-35B-A3B it decides the **draft length** (#829).
+The chance a drafter states for a draft, in (0, 1]: a **DFlash2** drafter's,
+the share its candidate holds of the selector's scores of the column's 16
+candidates, after the draft before it; an **MTP head**'s on its draft
+vocabulary (#833), its pick's softmax share of the rows it scored. On
+Qwen4-35B-A3B it decides the **draft length** (#829).
 
 **Draft setting**:
 A `spec` field only a drafter reads: the **draft window**, the proposal head,
 the **draft rule** and the drafter's temperature factor and top-p, the
 **shape rule**'s thresholds, the **shape policy** with its estimate rounds and
 cost table, Flash-Next's and Qwen4-35B-A3B's row budget (`spec.draft_rows`) and
-Qwen4-35B-A3B's DFlash2 **draft length**'s column cost (`spec.draft_column_cost`). It counts only
+Qwen4-35B-A3B's **draft length**'s column cost (`spec.draft_column_cost`) and its
+**MTP head**'s chain step cost (`spec.draft_step_cost`). It counts only
 where the speculation that reads it runs: under `off`, with no backend, beside
-an **MTP head** (DFlash2's own) and on the model whose drafter does not read
-it, it is ignored, neither refused nor dropped (#729).
+an **MTP head** (DFlash2's own; the costs but on Qwen4-35B-A3B) and on the model
+whose drafter does not read it, it is ignored, neither refused nor dropped (#729).
 
 **Drafter window**:
 A sequence's DFlash2 context: every drafter layer's BF16 K and V for the last

@@ -84,8 +84,10 @@ uint32_t window_for(uint32_t draft_tokens, uint32_t row_budget, uint32_t lanes);
 uint32_t decode_rows(uint32_t decode_lanes, uint32_t draft_tokens, uint32_t row_budget);
 
 // The positions past a lane's frontier a round of window k writes: its k + 1 columns, and on an MTP
-// load the head's chained steps up to 2k.
+// load the head's chained steps up to 2k. GitHub #833: an MTP round at a window narrower than the
+// width's (`drafted`, the drafts its commit makes for the next round) writes k + drafted.
 uint32_t written_positions(uint32_t window, bool mtp);
+uint32_t written_positions(uint32_t window, uint32_t drafted, bool mtp);
 
 // Every device byte a load with a draft window keeps for its rounds (ADR 0030), by line.
 struct Plan {
@@ -145,6 +147,15 @@ struct State {
   std::unique_ptr<ninfer::DeviceBuffer> chain_stack;
   std::unique_ptr<ninfer::DeviceBuffer> chain_positions;
   std::unique_ptr<ninfer::DeviceBuffer> drafts_out;
+  // GitHub #833: the chance the head states for each pick F32 [rows] and each lane's chain token F32
+  // [lanes], and each draft's out F32 [lanes][k] (what a draft vocabulary's head states, mtp.h).
+  std::unique_ptr<ninfer::DeviceBuffer> pick_chances;
+  std::unique_ptr<ninfer::DeviceBuffer> chain_chances;
+  std::unique_ptr<ninfer::DeviceBuffer> chances_out;
+  // GitHub #833: whether each lane's chain goes on I32 [lanes] (mtp::chain_decide), and the stream a
+  // commit graph's conditional chain steps are captured on (an MTP load's; null on any other).
+  std::unique_ptr<ninfer::DeviceBuffer> chain_go;
+  cudaStream_t chain_stream = nullptr;
 
   // The records the ops write (flash_next_internal.h VerifyRecords) and what the pass saves.
   std::unique_ptr<ninfer::DeviceBuffer> gdn_records;
@@ -153,7 +164,8 @@ struct State {
   VerifyRecords records;
 
   // One pass and one commit graph per width and window (index [width - 1][window - 1]): at the
-  // width's window, and on a DFlash2 load (GitHub #829) at each narrower one too, which a round
+  // width's window, and on a DFlash2 load (GitHub #829) or an MTP load whose head states its
+  // drafts' chances (on a draft vocabulary, GitHub #833) at each narrower one too, which a round
   // whose lanes verify fewer drafts runs.
   std::array<std::array<cudaGraphExec_t, kMaxWindow>, kMaxLanes> pass_exec{};
   std::array<std::array<cudaGraphExec_t, kMaxWindow>, kMaxLanes> commit_exec{};

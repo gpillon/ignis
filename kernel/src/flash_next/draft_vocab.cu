@@ -194,6 +194,61 @@ __global__ void __launch_bounds__(kTopThreads)
   }
 }
 
+// GitHub #833: the softmax mass of entries against their best, (max, sum of exp(value - max)); an
+// empty one is (-inf, 0). Two masses join as one whatever their order: max, a rounded multiply and
+// a rounded add (no contraction) are commutative, and the reductions below run in a fixed order,
+// so a row's chance has the same bits on every run.
+struct Mass {
+  float max;
+  float sum;
+};
+
+__device__ __forceinline__ Mass join(const Mass &a, const Mass &b) {
+  const float m = fmaxf(a.max, b.max);
+  if (m == -__int_as_float(0x7f800000)) return Mass{m, 0.0F};
+  return Mass{m, __fadd_rn(__fmul_rn(a.sum, expf(a.max - m)), __fmul_rn(b.sum, expf(b.max - m)))};
+}
+
+// Block (s, t): the mass of slice s of row t's scored entries into mass[t][s] (top's slices).
+__global__ void __launch_bounds__(kTopThreads)
+    mass_partial_kernel(const __nv_bfloat16 *__restrict__ logits, const int32_t *__restrict__ ids, int32_t listed_rows,
+                        int32_t vocab, const Control *__restrict__ control, Mass *__restrict__ mass) {
+  const bool whole = control->whole != 0;
+  const int32_t n = whole ? vocab : listed_rows;
+  const int32_t s = static_cast<int32_t>(blockIdx.x);
+  const int32_t t = static_cast<int32_t>(blockIdx.y);
+  const int32_t first = s * kSlice;
+  const int32_t last = min(first + kSlice, n);
+  const __nv_bfloat16 *row = logits + static_cast<std::size_t>(t) * vocab;
+  Mass own{-__int_as_float(0x7f800000), 0.0F};
+  for (int32_t j = first + static_cast<int32_t>(threadIdx.x); j < last; j += kTopThreads) {
+    const int32_t id = whole ? j : ids[j];
+    if (id < 0) continue;  // an empty context row
+    own = join(own, Mass{__bfloat162float(row[j]), 1.0F});
+  }
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    own = join(own, Mass{__shfl_xor_sync(0xffffffffU, own.max, offset), __shfl_xor_sync(0xffffffffU, own.sum, offset)});
+  }
+  __shared__ Mass warps[kTopThreads / 32];
+  if ((threadIdx.x & 31) == 0) warps[threadIdx.x >> 5] = own;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    Mass all = warps[0];
+    for (int w = 1; w < kTopThreads / 32; ++w) all = join(all, warps[w]);
+    mass[static_cast<std::size_t>(t) * gridDim.x + s] = all;
+  }
+}
+
+// One thread a row: its slices' masses in slice order, and the chance of its best, exp(best -
+// max) / sum = 1 / sum, into chances[t].
+__global__ void chance_kernel(const Mass *__restrict__ mass, int32_t parts, int32_t rows, float *__restrict__ chances) {
+  const int32_t t = static_cast<int32_t>(blockIdx.x) * blockDim.x + static_cast<int32_t>(threadIdx.x);
+  if (t >= rows) return;
+  Mass all{-__int_as_float(0x7f800000), 0.0F};
+  for (int32_t s = 0; s < parts; ++s) all = join(all, mass[static_cast<std::size_t>(t) * parts + s]);
+  chances[t] = all.sum > 0.0F ? 1.0F / all.sum : 0.0F;
+}
+
 // One block a row: the slices' lists down to the row's k best, ids and values out.
 template <int K>
 __global__ void __launch_bounds__(kTopThreads)
@@ -362,7 +417,7 @@ std::unique_ptr<Vocab> create(const int32_t *ids, uint32_t count, int32_t vocab,
 }
 
 int32_t top(const Vocab &v, const Linear &head, const void *x, int32_t rows, int32_t k, void *logits, int32_t *ids,
-            void *values, cudaStream_t stream) {
+            void *values, cudaStream_t stream, float *chances) {
   if (head.format != WeightFormat::Fp8RowScale || head.rows != v.vocab || head.data == nullptr) {
     fn_set_error("draft vocabulary: the head is not an FP8 row-scale head of " + std::to_string(v.vocab) + " rows");
     return -1;
@@ -375,6 +430,10 @@ int32_t top(const Vocab &v, const Linear &head, const void *x, int32_t rows, int
   if (rows <= 0 || rows > v.max_rows || k < 1 || k > kMaxTop || x == nullptr || logits == nullptr || ids == nullptr) {
     fn_set_error("draft vocabulary: " + std::to_string(rows) + " rows (1.." + std::to_string(v.max_rows) + "), k " +
                  std::to_string(k) + " (1.." + std::to_string(kMaxTop) + ") or a null operand");
+    return -1;
+  }
+  if (chances != nullptr && k != 1) {
+    fn_set_error("draft vocabulary: a chance is stated for a draft step's best alone (k 1), not k " + std::to_string(k));
     return -1;
   }
   const auto *codes = static_cast<const uint8_t *>(head.data);
@@ -407,6 +466,13 @@ int32_t top(const Vocab &v, const Linear &head, const void *x, int32_t rows, int
   if (k == 1) {
     top_partial_kernel<1><<<grid, kTopThreads, 0, stream>>>(l, row_ids, v.rows(), v.vocab, control, partial);
     top_merge_kernel<1><<<rows, kTopThreads, 0, stream>>>(partial, slices(v.vocab), 1, ids, vals);
+    if (chances != nullptr) {
+      // GitHub #833: the masses ride the partial buffer past the k = 1 lists, which take a sixteenth of it.
+      auto *mass = reinterpret_cast<Mass *>(partial + static_cast<std::size_t>(rows) * slices(v.vocab));
+      if (launched("top") != 0) return -1;
+      mass_partial_kernel<<<grid, kTopThreads, 0, stream>>>(l, row_ids, v.rows(), v.vocab, control, mass);
+      chance_kernel<<<static_cast<unsigned>((rows + 31) / 32), 32, 0, stream>>>(mass, slices(v.vocab), rows, chances);
+    }
   } else {
     top_partial_kernel<kMaxTop><<<grid, kTopThreads, 0, stream>>>(l, row_ids, v.rows(), v.vocab, control, partial);
     top_merge_kernel<kMaxTop><<<rows, kTopThreads, 0, stream>>>(partial, slices(v.vocab), k, ids, vals);
