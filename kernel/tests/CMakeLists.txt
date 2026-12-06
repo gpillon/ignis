@@ -1319,6 +1319,14 @@ target_include_directories(ignis_kernel_flash_next_ngram_gate_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(ignis_kernel_flash_next_ngram_gate_test PRIVATE ignis_kernel ignis_vendor)
 add_test(NAME ignis_kernel_flash_next_ngram_gate_test COMMAND ignis_kernel_flash_next_ngram_gate_test)
+# GitHub #836: OURS -- a round's inputs taken by its graph from mapped memory
+# (kernel/src/flash_next/round_inputs.h): the buffers hold the block's segments byte for byte, each
+# replay the block's bytes of the moment, and bad segments are refused. GPU.
+add_executable(ignis_kernel_flash_next_round_inputs_test test_flash_next_round_inputs.cu)
+target_include_directories(ignis_kernel_flash_next_round_inputs_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(ignis_kernel_flash_next_round_inputs_test PRIVATE ignis_kernel ignis_vendor)
+add_test(NAME ignis_kernel_flash_next_round_inputs_test COMMAND ignis_kernel_flash_next_round_inputs_test)
 # The resolve's cost per layer step at Flash-Next's geometry (48 x 512, real pool capacities,
 # 4 KiB records so PCIe is not what it times). A timing is a finding, not a pass/fail: a tool,
 # NOT registered with CTest.

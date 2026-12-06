@@ -53,6 +53,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -268,6 +269,25 @@ RoundInputs round_inputs_layout(const FlashNextModel &fn) {
   at.rope_deltas = take(fn.vision() ? lanes * sizeof(int32_t) : 0);
   at.total = end;
   return at;
+}
+
+// GitHub #836: what a decode graph of `width` lanes takes from the mapped block (round_inputs.h),
+// at round_inputs_layout's offsets: the copies program_decode stages for a round that does not take
+// them. A graph with the n-gram gate takes its rows from the gate instead (ngram_gate.h). False
+// when a size does not fit the take.
+bool decode_inputs(const ignis_model &model, const FlashNextModel &fn, uint32_t width, bool gate, InputCopies *out) {
+  const RoundInputs at = round_inputs_layout(fn);
+  const std::size_t lane_bytes = width * sizeof(int32_t);
+  const std::size_t row_bytes = static_cast<std::size_t>(fn.g.ngram_heads) * fn.g.ngram_row_bytes();
+  InputCopies copies;
+  const bool ok = copies.add(model.sampling_decode_configs->p, at.configs, width * sizeof(ninfer::ops::SamplingConfig)) &&
+                  copies.add(model.sampling_decode_positions->p, at.positions, lane_bytes) &&
+                  copies.add(fn.token_ids->p, at.ids, lane_bytes) && copies.add(fn.slots->p, at.slots, lane_bytes) &&
+                  copies.add(fn.positions->p, at.positions, lane_bytes) &&
+                  (gate || copies.add(fn.ngram_rows->p, at.ngram, width * row_bytes)) &&
+                  (!fn.vision() || copies.add(fn.rope_deltas, at.rope_deltas, lane_bytes));
+  *out = copies;
+  return ok;
 }
 
 // A refusal of a geometry this program does not run, or nullptr.
@@ -1634,8 +1654,21 @@ int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
   const void *src_rope_deltas = rope_deltas.data();
   // GitHub #306, step 7: the copies' sources gathered into page-locked memory first, so each
   // copy is queued without the driver's pageable staging pass (fusion.h's Staging). The buffer
-  // is rewritten only after the previous round's synchronize.
-  if (fn.round_inputs != nullptr && fused(Fusion::Staging)) {
+  // is rewritten only after the previous round's synchronize. GitHub #836: a graph that takes its
+  // inputs (round_inputs.h) has them written into the mapped block, at the same offsets, and the
+  // round queues no copy; the previous round's graph took its own long before its hand-back.
+  const bool mapped = use_graph && fn.graphs_take_inputs;
+  if (mapped) {
+    const RoundInputs at = round_inputs_layout(fn);
+    unsigned char *base = fn.mapped_inputs.host();
+    std::memcpy(base + at.configs, configs.data(), config_bytes);
+    std::memcpy(base + at.positions, positions.data(), lane_bytes);
+    std::memcpy(base + at.ids, ids.data(), lane_bytes);
+    std::memcpy(base + at.slots, slots.data(), lane_bytes);
+    if (!gated) std::memcpy(base + at.ngram, host_rows, ngram_bytes);
+    if (fn.vision()) std::memcpy(base + at.rope_deltas, rope_deltas.data(), lane_bytes);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+  } else if (fn.round_inputs != nullptr && fused(Fusion::Staging)) {
     const RoundInputs at = round_inputs_layout(fn);
     auto *base = static_cast<unsigned char *>(fn.round_inputs->data());
     const auto put = [&](std::size_t offset, const void *src, std::size_t bytes) -> const void * {
@@ -1656,9 +1689,10 @@ int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
   std::string error;
   fn.gpu_clock.begin(stream);
   const bool staged =
-      check_cuda(cudaMemcpyAsync(model->sampling_decode_configs->p, src_configs, config_bytes, cudaMemcpyHostToDevice,
-                                 stream),
-                 "staging the sampling configs", &error) &&
+      mapped ||
+      (check_cuda(cudaMemcpyAsync(model->sampling_decode_configs->p, src_configs, config_bytes, cudaMemcpyHostToDevice,
+                                  stream),
+                  "staging the sampling configs", &error) &&
       check_cuda(cudaMemcpyAsync(model->sampling_decode_positions->p, src_positions, lane_bytes,
                                  cudaMemcpyHostToDevice, stream),
                  "staging the sampling positions", &error) &&
@@ -1680,7 +1714,7 @@ int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
                    "staging the permitted sets", &error) &&
         check_cuda(cudaMemcpyAsync(model->sampling_decode_permitted_counts->p, src_counts, lane_bytes,
                                    cudaMemcpyHostToDevice, stream),
-                   "staging the permitted counts", &error)));
+                   "staging the permitted counts", &error))));
   if (!staged) {
     // Copies queued before the failure may still read round_inputs, which the next round rewrites.
     (void)cudaStreamSynchronize(stream);
@@ -1831,17 +1865,41 @@ int32_t capture_decode_graphs(ignis_model *model, ignis_seq_pool *pool, uint32_t
   // hand-back rides the block either way.
   const bool gate = block && !fn.ngram_gate.rows_in_ram();
   fn.ngram_gate.set_captured(gate, block);
+  // GitHub #836: the graphs take their inputs from the mapped block (round_inputs.h); a block that
+  // cannot be made, or an input the take cannot hold, leaves them staged before the launch as before.
+  bool take = true;
+  {
+    std::string why;
+    if (fn.mapped_inputs.prepare(round_inputs_layout(fn).total, &why) != 0) {
+      take = false;
+      *error = "ignis_decode_graph_capture: " + why;
+    }
+    InputCopies unused;
+    for (uint32_t width = 1; take && width <= fn.decode_lanes; ++width) {
+      take = decode_inputs(*model, fn, width, gate, &unused);
+    }
+  }
+  fn.graphs_take_inputs = false;
   for (uint32_t width = 1; width <= fn.decode_lanes; ++width) {
     std::string failure;
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t exec = nullptr;
     bool ok = check_cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture",
                          &failure);
-    // GitHub #836: under the switch the graph opens with the GPU clock's head stamp.
+    // GitHub #836: under the switch the graph opens with the GPU clock's head stamp; then it takes
+    // the round's inputs.
     if (ok && !fn.gpu_clock.head(stream)) {
       ok = false;
       failure = "the GPU clock's head stamp";
       (void)cudaStreamEndCapture(stream, &graph);
+    }
+    if (ok && take) {
+      InputCopies inputs;
+      if (!decode_inputs(*model, fn, width, gate, &inputs) || fn.mapped_inputs.take(inputs, stream, &failure) != 0) {
+        ok = false;
+        if (failure.empty()) failure = "the round inputs' take";
+        (void)cudaStreamEndCapture(stream, &graph);
+      }
     }
     if (ok) {
       fn.ngram_gate.arm(gate, block);
@@ -1881,6 +1939,7 @@ int32_t capture_decode_graphs(ignis_model *model, ignis_seq_pool *pool, uint32_t
       *error = "ignis_decode_graph_capture: width " + std::to_string(width) + ": " + failure;
     }
   }
+  fn.graphs_take_inputs = take;
   // Spec flash-next/07: the verify round's pass and commit graphs, after the rounds'.
   if (fn.verify != nullptr) {
     std::string failure;

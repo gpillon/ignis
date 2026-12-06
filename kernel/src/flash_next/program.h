@@ -23,6 +23,7 @@
 #include "gpu_clock.h"
 #include "mtp.h"
 #include "ngram_gate.h"
+#include "round_inputs.h"
 #include "side_branch.h"
 
 #include "ignis_model.h"
@@ -123,6 +124,10 @@ struct FlashNextModel {
   // A decode round's inputs on the host, page-locked (GitHub #306, step 7): its copies to the
   // buffers above are then queued without a staging pass through the driver's own.
   std::unique_ptr<ninfer::PinnedHostBuffer> round_inputs;
+  // GitHub #836: the same inputs in mapped memory, which a decode graph captured with them takes
+  // itself (round_inputs.h), at the same offsets; and whether the decode graphs hold that take.
+  MappedInputs mapped_inputs;
+  bool graphs_take_inputs = false;
   // The MoE block (kern's ignis_moe.h): its workspace and routed
   // accumulator, this layer's router outputs and the next layer's (the
   // lookahead residency ranks), and the shared expert's buffers.
