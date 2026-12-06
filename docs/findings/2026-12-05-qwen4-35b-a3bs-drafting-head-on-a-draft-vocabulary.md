@@ -17,8 +17,8 @@
 ## Question
 
 #829 part 1: a draft step of Qwen4-35B-A3B's MTP head or DFlash2 drafter read all 248,320 rows of the target's
-FP8 head (509 MB) to pick its drafts. How much of a token is that, how does another open-source engine make the same
-step cheap, and what list of rows keeps the drafts while it reads fewer bytes?
+FP8 head (509 MB) to pick its drafts. How much of a token is that, how can the same step be made
+cheap, and what list of rows keeps the drafts while it reads fewer bytes?
 
 ## Evidence
 
@@ -46,15 +46,11 @@ DFlash2 pass 74% more. The captures after ran with no build beside them; another
 both captures before, which agree within 1 us a stage, and the whole head's kernel in the verify pass reads the same
 299 and 325 us in the captures before and after.
 
-**Another open-source engine.** Read in its source (its Qwen4 path; hidden 2,048 and a Q8_0 head; its 2-bit
-screens of the head are gated on the hidden width and, inferred from the gates, built for 2,560, so they do not run for
-this model): both drafters score a draft vocabulary, a list of
-40,282 base ids (a frequency subset of another model's carried by token string) plus context rows; the MTP head's rows
-are gathered into a compact copy and scored exactly, DFlash2's read in place through an id map, each logit the whole
-head's. The MTP head reads a second tier of 65,774 ids for 32 rounds after a token only that tier holds. Its context
-rows are shared by every conversation (DFlash2: a 1,024-row ring, never reset; MTP: 512 rows its request start
-clears, any slot's request by its call sites, inferred). It also aligns the MTP head after a verify round with a key/value catch-up over the window and the layer and
-head on the last accepted row only, where ours runs the head's layer and head over every column.
+**Designs considered.** Both drafters score a draft vocabulary, a list of base ids plus the conversation's context rows:
+the MTP head's rows gathered into a compact copy and scored exactly, DFlash2's read in place through an id map, each
+logit the whole head's; a second, larger tier read for some rounds after a token only that tier holds; context rows in a
+ring shared by every conversation. And the MTP head aligned after a verify round with a key/value catch-up over the
+window and the layer and head on the last accepted row only, where ours runs the head's layer and head over every column.
 
 **Tokens a round with each list** (`crates/core/tests/flash_next_speculative_gpu.rs`
 `on_the_draft_vocabulary_both_drafters_keep_the_text`, hq-e8-2b, one lane, 256 tokens a request; "written": six
