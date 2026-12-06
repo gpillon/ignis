@@ -1040,7 +1040,7 @@ impl StepLeaf for FlashNextLeaf {
             // width's window, which drafts its next round.
             let drafted = speculation.window(sequences.len() as u32);
             let longest = sequences.iter().map(|s| s.drafts.len()).max().unwrap_or(0);
-            let window = speculation.draft_length().round_window(drafted, longest);
+            let window = speculation.draft_length().round_window(drafted, longest, sequences.len() as u32);
             let mtp = speculation.backend() == SpeculativeBackend::Mtp;
             // The kernel's room is the sequence's own token capacity as well as the
             // load's context: once the tightest lane is too near the end of either

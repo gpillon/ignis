@@ -523,41 +523,58 @@ fn the_dflash2_drafter_drafts_and_the_text_is_kept_as_lanes_share_the_verify_row
 }
 
 /// GitHub #829: a DFlash2 round at each narrower window a lane's draft
-/// length runs it at keeps the state ADR 0056 keeps at every width: one lane's
-/// rounds with the drafter's drafts commit, bit for bit in BF16 KV, the text
-/// and leave the state the same load's rounds with no drafts do, at windows 1
-/// and 3 as at the whole window (the test above). Across widths the bits move
-/// (a round's width is ADR 0056's numerical class: a draft-free run at window
-/// 1 or 3 parts from one at 7 at a near tie, and its logits differ in their
-/// last bits), so the rule's text is held below to the near-tie rule.
+/// length runs it at keeps the state ADR 0056 keeps at every width: one
+/// lane's rounds with the drafter's drafts commit, bit for bit in BF16 KV, the
+/// text and leave the state the same load's rounds with no drafts do, at
+/// windows 1 to 6, every shape the rule runs beside the whole window the test
+/// above holds. Across widths the bits move (a round's width is ADR 0056's
+/// numerical class: a draft-free run at window 1 or 3 parts from one at 7 at a
+/// near tie, and its logits differ in their last bits), so the rule's text is
+/// held below to the near-tie rule. Two lanes at windows 1 and 2, which only
+/// a row budget of 4 or 6 runs (the rule keeps two lanes at the width's
+/// window), keep the text; where their state parts from none's, the fault
+/// three lanes show at their window, it is printed as `FAULT`, not held.
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its DFlash2 drafter"]
 fn at_a_narrower_window_a_dflash2_round_keeps_the_text_and_the_state_of_one_with_no_drafts() {
     let Some(g1) = g1_prompts() else { return };
-    let prompts = vec![g1[0].clone()];
-    for window in [1, 3] {
-        let Some(mut engine) = dflash2_engine(KvFormat::Bf16, window, 1) else { return };
+    for window in 1..=6 {
+        let Some(mut engine) = dflash2_engine(KvFormat::Bf16, window, 2) else { return };
         engine.set_draft_length(DraftLength::new(0));
-        let none = run(&engine, &prompts, Some(&mut |_, _, _| Vec::new()));
-        let own = run(&engine, &prompts, None);
-        let drafted = own.rounds.iter().flatten().filter(|l| l.extent > 0).count();
-        assert!(drafted > 0, "window {window}: the drafter drafted");
-        assert_eq!(own.tokens, none.tokens, "window {window}: the drafter's drafts changed the committed text");
-        assert_eq!(same_bits(&own.probes[0], &none.probes[0]), 0, "window {window}: the state after the drafts is not none's");
+        let lanes: &[usize] = if window <= 2 { &[1, 2] } else { &[1] };
+        for &count in lanes {
+            let prompts = g1[..count].to_vec();
+            let what = format!("window {window}, {count} lane(s)");
+            let none = run(&engine, &prompts, Some(&mut |_, _, _| Vec::new()));
+            let own = run(&engine, &prompts, None);
+            let drafted = own.rounds.iter().flatten().filter(|l| l.extent > 0).count();
+            println!("{what}: {} rounds, {drafted} lane rounds with drafts", own.rounds.len());
+            assert!(drafted > 0, "{what}: the drafter drafted");
+            assert_eq!(own.tokens, none.tokens, "{what}: the drafter's drafts changed the committed text");
+            for (lane, (p, q)) in own.probes.iter().zip(&none.probes).enumerate() {
+                let moved = same_bits(p, q);
+                if count == 1 {
+                    assert_eq!(moved, 0, "{what}: lane {lane}'s state after the drafts is not none's");
+                } else if moved != 0 {
+                    println!("FAULT {what}: lane {lane}'s state after the drafts is not none's ({moved} logits)");
+                }
+            }
+        }
         drop(engine);
     }
 }
 
-/// GitHub #829: a DFlash2 lane verifies the drafts its draft length rule
-/// chooses of the drafter's block, and the round runs at its lanes' longest,
-/// on graphs captured at every window. The text is the model's: up to the
-/// near-tie rule the text every round verifying the whole window writes, and
-/// spec-off's, in BF16 KV and under hq-e8-2b, at one to four lanes (7, 3, 1
-/// and 1 drafts at most); the same text and state on a second run (no clock
-/// is read). At one lane the rule verifies fewer drafts a round than the
+/// GitHub #829: a DFlash2 lane alone verifies the drafts its draft length
+/// rule chooses of the drafter's block, the round at that length, on graphs
+/// captured at every window. The text is the model's: up to the near-tie rule
+/// the text every round verifying the whole window writes, and spec-off's, in
+/// BF16 KV and under hq-e8-2b; the same text and state on a second run (no
+/// clock is read). At one lane the rule verifies fewer drafts a round than the
 /// window, and the drafts each round handed on are the drafter's, each with
-/// the chance it stated, in (0, 1]. Prints the tokens a round and the drafts
-/// verified a round both ways.
+/// the chance it stated, in (0, 1]. Two to four lanes keep the width's window
+/// (3, 1 and 1 drafts) and write, bit for bit, the whole window's text with
+/// its state. Prints the tokens a round and the drafts verified a round both
+/// ways.
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its DFlash2 drafter"]
 fn the_draft_length_rule_verifies_the_drafts_that_pay_and_keeps_the_text() {
@@ -592,7 +609,7 @@ fn the_draft_length_rule_verifies_the_drafts_that_pay_and_keeps_the_text() {
                 }
                 (run.tokens.clone(), probes, rounds, verified)
             };
-            let (whole, _, whole_rounds, whole_verified) = written(DraftLength::new(0));
+            let (whole, whole_probes, whole_rounds, whole_verified) = written(DraftLength::new(0));
             let (chosen, chosen_probes, chosen_rounds, chosen_verified) = written(DraftLength::default());
             let (again, again_probes, _, _) = written(DraftLength::default());
             let (whole_tokens, chosen_tokens): (usize, usize) =
@@ -604,6 +621,11 @@ fn the_draft_length_rule_verifies_the_drafts_that_pay_and_keeps_the_text() {
             );
             if prompts.len() == 1 {
                 assert!(chosen_verified < whole_verified, "{what}: the rule verified no fewer drafts a round ({chosen_verified:.2})");
+            } else {
+                assert_eq!(chosen, whole, "{what}: lanes together run the whole window's rounds");
+                for (lane, (p, q)) in chosen_probes.iter().zip(&whole_probes).enumerate() {
+                    assert_eq!(same_bits(p, q), 0, "{what}: lane {lane}'s state is the whole window's");
+                }
             }
             assert_eq!(again, chosen, "{what}: the rule's text again");
             for (lane, (p, q)) in again_probes.iter().zip(&chosen_probes).enumerate() {

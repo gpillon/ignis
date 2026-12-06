@@ -1448,7 +1448,7 @@ impl FlashNextEngine {
             // load's own drafts runs at its lanes' longest draft length.
             let drafted = speculation.window(width);
             let longest = active.iter().map(|&i| head_drafts[i].len()).max().unwrap_or(0);
-            let window = if drafter.is_some() { drafted } else { draft_length.round_window(drafted, longest) };
+            let window = if drafter.is_some() { drafted } else { draft_length.round_window(drafted, longest, width) };
             let anchors: Vec<u32> = active
                 .iter()
                 .map(|&i| seqs[i].pending_token().map(|t| t as u32).ok_or("a lane has no pending token"))

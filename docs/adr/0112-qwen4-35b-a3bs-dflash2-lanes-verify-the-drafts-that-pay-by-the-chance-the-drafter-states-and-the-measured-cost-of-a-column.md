@@ -4,10 +4,10 @@ status: proposed
 
 # Qwen4-35B-A3B's DFlash2 lanes verify the drafts that pay, by the chance the drafter states and the measured cost of a column
 
-A Qwen4-35B-A3B DFlash2 lane verifies, each round, those of its drafter's drafts that pay for the columns they take
-(#829): the length `k` that gives the most tokens a unit of round time, from the chance the drafter states for each
-draft and the measured cost of a verified draft column (`spec.draft_column_cost`, 0 verifies the whole window). The
-rule and its acceptance by stated chance are `crates/core/src/draft_length.rs`'s.
+A Qwen4-35B-A3B DFlash2 lane alone in its rounds verifies, each round, those of its drafter's drafts that pay for
+the columns they take (#829): the length `k` that gives the most tokens a unit of round time, from the chance the
+drafter states for each draft and the measured cost of a verified draft column (`spec.draft_column_cost`, 0 verifies
+the whole window). The rule and its acceptance by stated chance are `crates/core/src/draft_length.rs`'s.
 
 - **The chance is the drafter's own.** Its selector already scores each column's 16 candidates after the draft
   before it; the share the walked draft holds of them is what the drafter knew before the verify, and a draft it
@@ -22,10 +22,12 @@ rule and its acceptance by stated chance are `crates/core/src/draft_length.rs`'s
 - **The cost is measured, not learned.** A fixed setting, measured on the RTX 5090, so the same text gives the same
   lengths, and so the same bits, on every run; a round's time read live would make them depend on the machine's
   load.
-- **The round runs at its lanes' longest.** Flash-Next's program runs every lane of a round at one window, so the
-  round takes the longest length, within the row budget's window (`spec.draft_rows`), and a lane past its own
-  length verifies only its own. Each window has its own graphs, captured at load; the drafter proposes its whole
-  block every round, whose cost is the same at any length.
+- **A lane alone chooses; lanes together keep the window.** A one-lane round runs at the lane's length, on graphs
+  captured at load for every window (about 10 MiB outside the VRAM plan at the default row budget, 180 MiB at 32);
+  the drafter proposes its whole block every round, whose cost is the same at any length. Two lanes or more keep the
+  width's window, which the row budget already cuts (3 drafts at two lanes, 1 at three and four): two lanes at a
+  narrower window leave a state the same rounds with no drafts do not, the fault three lanes show at their window,
+  which waits on its own cause.
 - **The MTP head keeps its window.** Its chain drafts as many as its round verified and states no chance.
 
 ## Considered Options
@@ -36,5 +38,5 @@ rule and its acceptance by stated chance are `crates/core/src/draft_length.rs`'s
 - **The lane's recent acceptance**: one figure for a whole stretch of text, where the chance moves draft by draft;
   and a state the blob would have to carry.
 - **Round times learned online**: the lengths, and so the rounds, would depend on timing.
-- **Lanes of different lengths in one round**: the program's batch is uniform; a round of two lanes at most
-  differs by two columns a lane.
+- **Two lanes at their longest length**: a round of 4 or 6 rows, whose state the drafts move (above).
+- **Lanes of different lengths in one round**: the program's batch is uniform.

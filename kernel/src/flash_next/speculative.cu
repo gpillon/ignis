@@ -3,7 +3,7 @@
 // Flash-Next load. verify.h describes the round; this file stages it, runs its two passes (from
 // the width's graphs when captured, eagerly otherwise), cuts each lane's run, and commits it.
 // GitHub #829: on a DFlash2 load a round may run at any window from 1 to the width's, each with
-// graphs of its own: the lanes verify the drafts their draft length chose (the caller's,
+// graphs of its own: its lanes verify the drafts their draft length chose (the caller's,
 // crates/core/src/draft_length.rs), and the commit drafts the next round at the width's window.
 //
 // Per lane i, with p its frontier, a its pending token (the anchor) and k the round's window:

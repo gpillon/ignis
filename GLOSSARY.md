@@ -1238,18 +1238,19 @@ nothing of the head bound (#623). Past 7 it is the 27B's load's widest window,
 its **extended shape**'s, and a round at its **base shape** drafts 7: the
 window a round drafts is its round shape's. On Flash-Next's program the row
 budget cuts it as lanes join, to 0 where a round of that many lanes runs
-one-token rounds, and on Qwen4-35B-A3B's DFlash2 a round verifies each lane's
+one-token rounds, and on Qwen4-35B-A3B's DFlash2 a lane alone verifies its
 **draft length** of it (#829). Not to be confused with the drafter's own
 2048-token sliding **drafter window**.
 
 **Draft length**:
-On Qwen4-35B-A3B's **DFlash2**, how many of its drafter's drafts a lane
-verifies in a **verify round**, 1 to the round's **draft window**: those that
-pay for the columns they take at the measured cost of a column
+On Qwen4-35B-A3B's **DFlash2**, how many of its drafter's drafts a lane alone
+in its rounds verifies in a **verify round**, 1 to the **draft window**: those
+that pay for the columns they take at the measured cost of a column
 (`spec.draft_column_cost`; 0 verifies the whole window), by each draft's
 **stated chance**. It is chosen when the drafts are handed back, so a moved
-conversation carries it as the drafts it keeps; the round runs at its lanes'
-longest, and the drafter still proposes its whole block every round (#829).
+conversation carries it as the drafts it keeps; the round runs at that length,
+and the drafter still proposes its whole block every round. Two lanes or more
+keep the width's window (#829).
 
 **Stated chance**:
 The chance a **DFlash2** drafter states for a draft: the share its candidate
@@ -1310,8 +1311,8 @@ tail padded with the anchor — and the 64 layers traverse the batch's columns
 once, the GQA layers appending every valid column and the GDN layers recording
 instead of advancing. Selected per call through the decode options at the
 load's draft window, never padded to it; window 0 is today's round. `k` is the
-window of the round's **round shape** (#687), and on Qwen4-35B-A3B's DFlash2 its
-lanes' longest **draft length** (#829).
+window of the round's **round shape** (#687), and on Qwen4-35B-A3B's DFlash2 a
+lane alone's **draft length** (#829).
 
 **Round shape**:
 How wide a round's batch is per lane: one column in a **decode round**,

@@ -73,7 +73,14 @@ By position, a tested draft is taken 0.68 to 0.82 of the time: the position alon
 0, every column the anchor) on loads at windows 7, 3 and 1: the run at 3 parted from the run at 7 at token 29, where
 the prefill route rates the two picks one BF16 ulp apart, and the run at 1 at token 3, an exact tie; the logits after
 each run differed from window 7's in 247,791 and 247,769 of their 248,320 entries. At one width a drafted run and a
-draft-free one are bit for bit the same (windows 1, 3 and 7, the GPU tests of #829 and #815).
+draft-free one are bit for bit the same at one lane (windows 1 and 7, the GPU tests of #829 and #815), and so at two
+lanes at window 3 (#815's); at two lanes at window 1 (a row budget of 4) the text was the same but the state after
+it was not (245,214 logits apart), the fault three lanes show at window 1 (#829's first part).
+
+**What the narrower windows cost outside the plan.** The release servers before and after, the bench's DFlash2 flags,
+eight lanes, `--spec-draft-rows` 8 and 32, `memory.used` 3 s after the load served, one start each: 30,719 against
+30,729 MiB at 8 rows (12 verify graph pairs against 4), 30,733 against 30,912 MiB at 32 (43 against 8); the load served
+after 14 s both at 8 rows, 13 and 15 s at 32.
 
 ## Finding
 
@@ -81,13 +88,14 @@ draft-free one are bit for bit the same (windows 1, 3 and 7, the GPU tests of #8
   and a column costs every lane of the round. The drafter's work rides every round, so a round of one draft is 1.34
   times a plain one.
 - **The best number of drafts depends on the text by a factor of three**: all 7 on code and JSON, 4 on conversation,
-  3 on the agent requests, 2 on prose, where 7 drafts were no faster than none (266 against 262 tok/s).
+  3 on the agent requests, 2 on prose, where 7 drafts were no faster than none (266 against 262 tok/s, the latter from starts a build ran
+  beside).
 - **The chance the drafter states is its draft's acceptance** within about 0.1 across the range (a little above it
   from 0.3 to 0.6, a little below from 0.8 to 0.95), so a joint chance prices a run of drafts before the verify.
 - **A round's width is ADR 0056's numerical class**: every logit moves in its last bits with the columns a round
   carries, so a text written at varying widths is the fixed width's only up to near ties, as any drafted text is
   spec-off's.
-- The rule built on them (ADR 0112): a lane verifies the `k` that gives the most `E(k) / (1 + 0.075 k)`, `E(k)` the
+- The rule built on them (ADR 0112): a lane alone verifies the `k` that gives the most `E(k) / (1 + 0.075 k)`, `E(k)` the
   tokens a round commits at the chances. Replayed over the 1,254 rounds at the measured cost it verifies 3.7 drafts a
   round in place of 7 and commits 3.05 tokens a round in place of 3.26: 12% more tokens a unit of time on those texts
   (code 14%, chat 13%, prose windows 5%); a rule parameter from 0.06 to 0.12 changes that by under 1%, and the bins
@@ -105,6 +113,10 @@ draft-free one are bit for bit the same (windows 1, 3 and 7, the GPU tests of #8
 - The served gain is the before/after pair's (`829a-0-a5a75644` against the rule's build), not this replay's: a
   narrower round still proposes the whole block, which these arms proposed at their own width, so its rounds cost a
   little more than the line above at few drafts.
+- The rule runs at one lane only: why two lanes at a narrower window (and three at theirs) leave a state the
+  draft-free rounds do not is not known; the text was the same in every run.
+- The chance's fit to acceptance is greedy's; a request that samples verifies the fixed draft, whose acceptance by
+  stated chance is not measured.
 - The chances were read on text continuations and chat prompts the model completes, not the bench's own requests.
 - Measured at one and two requests on the RTX 5090 only; a 16 GB card, whose drafter memory comes out of the expert
   cache, is not measured.
