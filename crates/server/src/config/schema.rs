@@ -743,8 +743,9 @@ config_group! {
         /// round (GitHub #834: a column is a row for each). Each round its
         /// lanes verify the number of their drafters' drafts that pays for
         /// its columns at this cost over all of them, by the chance the
-        /// drafter states for each, a lane alone its own; `0` verifies the
-        /// whole window every round. The default is the RTX 5090's measurement. A speed
+        /// drafter states for each, a lane alone its own, within 8 rows a
+        /// round (past them a round costs the RTX 5090 about twice a round of
+        /// 8); `0` verifies the whole window every round. The default is the RTX 5090's measurement. A speed
         /// setting only: every length commits the target's text, which a
         /// round's width moves only at a near tie. Read by
         /// `dflash2` alone: beside the MTP head and on Flash-Next it is
