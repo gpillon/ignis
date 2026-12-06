@@ -20,6 +20,10 @@
 //               the top (the ten lowest ids win, ascending).
 //   determinism two runs agree bit for bit, and a token's outputs are the same whether it is
 //               routed alone, in three, or in the 192-token call.
+//   chain       GitHub #837: every logit, at call widths from one token to a 2,048-token prompt
+//               chunk (ragged ones included), equals bit for bit the host's restatement of its
+//               chain -- each lane's fmaf over its own 16-byte chunks in order, then the xor
+//               butterfly over the 32 lanes -- and the logits-only launch writes the same.
 //
 // ADR 0006 / docs/agents/testing.md: no SKIP_RETURN_CODE; a missing GPU or fixture fails.
 
@@ -30,10 +34,12 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <iterator>
 #include <numeric>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace moe_test;
@@ -231,6 +237,76 @@ void ties_arm() {
   std::printf("  ties: all-equal -> %d..%d, twelve tied -> %d..%d\n", o.ids[0] - first, o.ids[K - 1] - first, o.ids[0], o.ids[K - 1]);
 }
 
+// A logit as the kernel's chain computes it: lane l accumulates, from 0 and in order, the products of
+// its 16-byte chunks l, l + 32, ... (8 BF16 elements each) with fmaf; then v[l] += v[l ^ m] for m = 16,
+// 8, 4, 2, 1. Exact on the host: fmaf and fp32 addition round as the device's do.
+float chain_logit(const uint16_t *x, const uint16_t *w) {
+  float v[32];
+  for (int lane = 0; lane < 32; ++lane) {
+    float acc = 0.0f;
+    for (int chunk = lane; chunk < H / 8; chunk += 32) {
+      for (int j = 0; j < 8; ++j) acc = std::fmaf(bf16_to_f32(x[chunk * 8 + j]), bf16_to_f32(w[chunk * 8 + j]), acc);
+    }
+    v[lane] = acc;
+  }
+  for (int m = 16; m > 0; m >>= 1) {
+    float next[32];
+    for (int lane = 0; lane < 32; ++lane) next[lane] = v[lane] + v[lane ^ m];
+    std::copy(next, next + 32, v);
+  }
+  return v[0];
+}
+
+// GitHub #837: calls of every width the program makes, narrow and wide, ragged and whole, each
+// logit against chain_logit; the logits-only launch against the router's; a token's selection the
+// same in a wide call as alone.
+void chain_arm(const DeviceBytes &dw, const std::vector<uint16_t> &w) {
+  const int T = 2048;
+  std::vector<uint16_t> x(static_cast<std::size_t>(T) * H);
+  for (std::size_t i = 0; i < x.size(); ++i) x[i] = f32_to_bf16(hash_uniform(29, i, 2.0f));
+  DeviceBytes dx(x.size() * 2);
+  upload(dx, x);
+  int compared = 0, differ = 0;
+  const auto against_chain = [&](const Out &o, int first, const std::vector<int> &tokens) {
+    for (int t : tokens) {
+      for (int e = 0; e < E; ++e) {
+        const float want = chain_logit(&x[static_cast<std::size_t>(first + t) * H], &w[static_cast<std::size_t>(e) * H]);
+        ++compared;
+        if (std::memcmp(&want, &o.logits[static_cast<std::size_t>(t) * E + e], 4) != 0) ++differ;
+      }
+    }
+  };
+  std::vector<int> sampled;
+  for (int t = 0; t < 48; ++t) sampled.push_back(t);
+  for (int t = 1000; t < 1032; ++t) sampled.push_back(t);
+  for (int t = T - 48; t < T; ++t) sampled.push_back(t);
+  const Out wide = run(dx.p, T, dw.p);
+  against_chain(wide, 0, sampled);
+  for (const auto &[first, count] : std::vector<std::pair<int, int>>{{0, 1}, {7, 3}, {100, 16}, {200, 17}, {300, 33}, {500, 200}}) {
+    const Out o = run(static_cast<const uint16_t *>(dx.p) + static_cast<std::size_t>(first) * H, count, dw.p);
+    std::vector<int> all(static_cast<std::size_t>(count));
+    std::iota(all.begin(), all.end(), 0);
+    against_chain(o, first, all);
+  }
+  std::printf("  chain: %d of %d logits differ from the host's restatement of the chain\n", differ, compared);
+  check(differ == 0, "every logit is its chain's, bit for bit, at every call width");
+
+  DeviceBytes lg(static_cast<std::size_t>(T) * E * 4);
+  MOE_RC(ignis_moe_router_logits(&kGeometry, dx.p, T, dw.p, lg.as<float>(), nullptr));
+  MOE_CUDA(cudaDeviceSynchronize());
+  check(download<float>(lg.p, static_cast<std::size_t>(T) * E) == wide.logits,
+        "the logits-only launch writes the router's logits bit for bit");
+  bool alone = true;
+  for (int t : {0, 15, 16, 1023, T - 1}) {
+    const Out o = run(static_cast<const uint16_t *>(dx.p) + static_cast<std::size_t>(t) * H, 1, dw.p);
+    for (int r = 0; r < K; ++r) {
+      alone = alone && o.ids[r] == wide.ids[static_cast<std::size_t>(t) * K + r] &&
+              o.weights[r] == wide.weights[static_cast<std::size_t>(t) * K + r];
+    }
+  }
+  check(alone, "a token's selection in the 2,048-token call is its selection alone, bit for bit");
+}
+
 }  // namespace
 
 int main() {
@@ -270,6 +346,7 @@ int main() {
     check(same, "tokens routed " + std::to_string(count) + " at a time match the 192-token call bit for bit");
   }
   ties_arm();
+  chain_arm(dw, w);
 
   // A token whose activations are NaN: ten distinct ids in range (0..9, since every logit ranks
   // as -inf), NaN weights for the expert ops to trap on, and its neighbours untouched.

@@ -22,7 +22,12 @@
 //
 // At decode the weight (2.6 MB) is the whole cost; groups of 4 experts give 128 CTAs so the read
 // spreads over the card, and each warp's weight loads are issued before the tokens are staged.
-// Wide calls use groups of 32 so each token tile is staged fewer times.
+// GitHub #837: a wide call (more tokens than a tile, a prompt chunk) is FMA-bound instead. Its
+// kernel stages a token tile for groups of 32 experts, and each warp runs its four experts' chains
+// for all sixteen tokens at once: 64 independent chains a lane, each weight chunk loaded and
+// converted once for sixteen tokens. Every chain is the narrow kernel's (the
+// accumulator from 0, the lane's chunks in order, each chunk's products in order, the same
+// butterfly), so a logit has the same bits on either kernel.
 
 #include "moe_router_select.cuh"
 #include "moe_set.cuh"
@@ -88,6 +93,79 @@ __global__ void router_logits_kernel(const __nv_bfloat16 *__restrict__ x, int to
   }
 }
 
+// GitHub #837: a wide call's logits. A CTA's 8 warps take 32 experts of its token tile, 4 each; a
+// lane holds the 16 x 4 accumulators of its fixed inputs (router_logits_kernel's), and for each of its
+// chunks in order adds every product of that chunk to each accumulator in fma_chunk's order.
+constexpr int kWideWarps = 8;
+constexpr int kWideExperts = 4;  // per warp
+
+__global__ void __launch_bounds__(kWideWarps * 32, 2) router_logits_wide_kernel(const __nv_bfloat16 *__restrict__ x,
+                                                                             int tokens,
+                                                                             const __nv_bfloat16 *__restrict__ w,
+                                                                             float *__restrict__ logits) {
+  extern __shared__ uint4 xs[];  // [kTokenTile][kHidden / 8], rows past the call's zero
+  // The select launch may be scheduled now; it waits for this grid on the device.
+  ignis::pdl::launch_dependents();
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  const int e0 = (blockIdx.y * kWideWarps + warp) * kWideExperts;
+  const uint4 *wg = reinterpret_cast<const uint4 *>(w + static_cast<size_t>(e0) * kHidden);
+  uint4 wr[kWideExperts];
+#pragma unroll
+  for (int e = 0; e < kWideExperts; ++e) wr[e] = __ldg(wg + e * (kHidden / 8) + lane);
+
+  const int t0 = blockIdx.x * kTokenTile;
+  const int rows = min(kTokenTile, tokens - t0);
+  const uint4 *xg = reinterpret_cast<const uint4 *>(x + static_cast<size_t>(t0) * kHidden);
+#pragma unroll 4
+  for (int i = threadIdx.x; i < kTokenTile * (kHidden / 8); i += blockDim.x) {
+    xs[i] = i < rows * (kHidden / 8) ? __ldg(xg + i) : make_uint4(0, 0, 0, 0);
+  }
+  __syncthreads();
+
+  float acc[kTokenTile][kWideExperts];
+#pragma unroll
+  for (int t = 0; t < kTokenTile; ++t) {
+#pragma unroll
+    for (int e = 0; e < kWideExperts; ++e) acc[t][e] = 0.0f;
+  }
+  for (int i = 0; i < kChunks; ++i) {
+    if (i > 0) {
+#pragma unroll
+      for (int e = 0; e < kWideExperts; ++e) wr[e] = __ldg(wg + e * (kHidden / 8) + i * 32 + lane);
+    }
+    float2 wf[kWideExperts][4];
+#pragma unroll
+    for (int e = 0; e < kWideExperts; ++e) {
+      const __nv_bfloat162 *wp = reinterpret_cast<const __nv_bfloat162 *>(&wr[e]);
+#pragma unroll
+      for (int p = 0; p < 4; ++p) wf[e][p] = __bfloat1622float2(wp[p]);
+    }
+#pragma unroll
+    for (int t = 0; t < kTokenTile; ++t) {
+      const uint4 xv = xs[t * (kHidden / 8) + i * 32 + lane];
+      const __nv_bfloat162 *xp = reinterpret_cast<const __nv_bfloat162 *>(&xv);
+#pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        const float2 xf = __bfloat1622float2(xp[p]);
+#pragma unroll
+        for (int e = 0; e < kWideExperts; ++e) {
+          acc[t][e] = fmaf(xf.x, wf[e][p].x, acc[t][e]);
+          acc[t][e] = fmaf(xf.y, wf[e][p].y, acc[t][e]);
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int t = 0; t < kTokenTile; ++t) {
+#pragma unroll
+    for (int e = 0; e < kWideExperts; ++e) {
+      const float v = warp_sum(acc[t][e]);
+      if (lane == 0 && t < rows) logits[static_cast<size_t>(t0 + t) * kExperts + e0 + e] = v;
+    }
+  }
+}
+
 // One warp per token: moe_router_select.cuh's select_token, which residency's routed demand step
 // (GitHub #306) runs too. `logits` is the logits kernel's output, read after the wait: not
 // __restrict__, for select_token's coherent loads.
@@ -104,8 +182,12 @@ __global__ void router_select_kernel(const float *logits, int tokens, int32_t *_
 }  // namespace
 
 int32_t prepare_router() {
-  const cudaError_t err = cudaFuncSetAttribute(router_logits_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                               kTokenTile * kHidden * 2);
+  cudaError_t err = cudaFuncSetAttribute(router_logits_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                         kTokenTile * kHidden * 2);
+  if (err == cudaSuccess) {
+    err = cudaFuncSetAttribute(router_logits_wide_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                               kTokenTile * kHidden * 2);
+  }
   if (err != cudaSuccess) return fail(std::string("ignis_moe_prepare (router): ") + cudaGetErrorString(err));
   return 0;
 }
@@ -120,16 +202,20 @@ int32_t router_logits(const char *op, const void *x, uint32_t tokens, const void
     return fail(std::string(op) + ": x and w_router must be 16-byte aligned");
   }
   const cudaStream_t s = static_cast<cudaStream_t>(stream);
-  const int experts_per_cta = tokens <= kTokenTile ? 4 : 32;
-  const int threads = experts_per_cta == 4 ? 128 : 256;
-  const dim3 grid((tokens + kTokenTile - 1) / kTokenTile, kExperts / experts_per_cta);
-  const int rows = tokens < static_cast<uint32_t>(kTokenTile) ? static_cast<int>(tokens) : kTokenTile;
-  const size_t smem = static_cast<size_t>(rows) * kHidden * 2;
   if (require_prepared(op, nullptr) != 0) return -1;
-  router_logits_kernel<<<grid, threads, smem, s>>>(static_cast<const __nv_bfloat16 *>(x),
-                                                   static_cast<int>(tokens),
-                                                   static_cast<const __nv_bfloat16 *>(w_router),
-                                                   experts_per_cta, logits);
+  if (tokens > static_cast<uint32_t>(kTokenTile)) {
+    static_assert(kExperts % (kWideWarps * kWideExperts) == 0, "the wide kernel's expert groups tile the experts");
+    const dim3 grid((tokens + kTokenTile - 1) / kTokenTile, kExperts / (kWideWarps * kWideExperts));
+    router_logits_wide_kernel<<<grid, kWideWarps * 32, static_cast<size_t>(kTokenTile) * kHidden * 2, s>>>(
+        static_cast<const __nv_bfloat16 *>(x), static_cast<int>(tokens), static_cast<const __nv_bfloat16 *>(w_router),
+        logits);
+    return check_launch((std::string(op) + " (logits)").c_str());
+  }
+  const int experts_per_cta = 4;
+  const dim3 grid(1, kExperts / experts_per_cta);
+  const size_t smem = static_cast<size_t>(tokens) * kHidden * 2;
+  router_logits_kernel<<<grid, 128, smem, s>>>(static_cast<const __nv_bfloat16 *>(x), static_cast<int>(tokens),
+                                               static_cast<const __nv_bfloat16 *>(w_router), experts_per_cta, logits);
   return check_launch((std::string(op) + " (logits)").c_str());
 }
 

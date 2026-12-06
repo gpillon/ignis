@@ -8,6 +8,7 @@
 //
 //   kernel/build/tests/ignis_kernel_moe_bench.exe [--check-floor] [--decode-only] [--trace]
 //       [--route registers|selected|tickets|clusters] [--pool <file>] [--tokens 1,2,3] [--shared <fraction>]
+//       [--router-prefill]
 //
 // ignis_kernel_moe_bench_qwen4 is the same tool at Qwen4-35B-A3B's sizes (moe_geometry.h).
 //
@@ -18,7 +19,8 @@
 // below keep their synthetic pools). --tokens names the decode widths timed (1..8; default 1,2,3);
 // --shared f lets the rows of a call share experts as a verify round's do: a call of t rows routes
 // to max(top_k, round((1 - f) * t * top_k)) distinct experts, each row top_k consecutive ones of
-// them (0, the default: every row its own).
+// them (0, the default: every row its own). --router-prefill (GitHub #837) times only the router at a
+// prompt chunk's widths, each call on another layer's weight as a prompt's layers run it, and exits.
 //
 // The roofline is the device's theoretical DRAM bandwidth (memory clock x bus width x 2, from
 // the device attributes); a sustained read measured by a plain streaming kernel is printed beside
@@ -433,7 +435,7 @@ void print_trace(const char *what, int tokens, std::vector<CallTrace> calls) {
 }  // namespace
 
 int main(int argc, char **argv) {
-  bool check_floor = false, decode_only = false, traced = false;
+  bool check_floor = false, decode_only = false, traced = false, router_prefill = false;
   std::string only_route;  // --route registers|selected|tickets|clusters: that decode route alone
   std::string pool_path;   // --pool <file>: real expert records (dump_expert_pool) for the routes
   std::vector<int> widths = {1, 2, 3};
@@ -443,6 +445,7 @@ int main(int argc, char **argv) {
     check_floor = check_floor || a == "--check-floor";
     decode_only = decode_only || a == "--decode-only";
     traced = traced || a == "--trace";
+    router_prefill = router_prefill || a == "--router-prefill";
     if (a == "--route" && i + 1 < argc) only_route = argv[++i];
     if (a == "--pool" && i + 1 < argc) pool_path = argv[++i];
     if (a == "--shared" && i + 1 < argc) shared = std::atof(argv[++i]);
@@ -524,6 +527,37 @@ int main(int argc, char **argv) {
     MOE_CUDA(cudaGraphDestroy(graph));
     return 1e3 * ms / (calls * replays);
   };
+
+  // GitHub #837: the router at a prompt chunk's widths, the selection with it and the logits alone,
+  // each call on the next of 40 router weights (a prompt's layers), against the FP32 FMA floor.
+  if (router_prefill) {
+    MOE_RC(ignis_moe_prepare(&kGeometry));
+    const int copies = 40, widest = 2048;
+    const std::size_t wbytes = static_cast<std::size_t>(kE) * kH * 2;
+    DeviceBytes rw(wbytes * copies), ids(static_cast<std::size_t>(widest) * kTop * 4),
+        w(static_cast<std::size_t>(widest) * kTop * 4), logits(static_cast<std::size_t>(widest) * kE * 4);
+    const std::vector<uint16_t> rx = make_tokens(widest, 33, 2.0f);
+    DeviceBytes drx(rx.size() * 2);
+    upload(drx, rx);
+    std::vector<uint16_t> weights(wbytes / 2 * copies);
+    for (std::size_t i = 0; i < weights.size(); ++i) weights[i] = f32_to_bf16(hash_uniform(34, i, 0.05f));
+    upload(rw, weights);
+    for (int tokens : {17, 512, 2048}) {
+      const double us = time_us(copies, [&](int c, cudaStream_t st) {
+        MOE_RC(ignis_moe_router(&kGeometry, drx.p, tokens, static_cast<char *>(rw.p) + (c % copies) * wbytes,
+                                ids.as<int32_t>(), w.as<float>(), logits.as<float>(), st));
+      });
+      const double only = time_us(copies, [&](int c, cudaStream_t st) {
+        MOE_RC(ignis_moe_router_logits(&kGeometry, drx.p, tokens, static_cast<char *>(rw.p) + (c % copies) * wbytes,
+                                       logits.as<float>(), st));
+      });
+      // An FMA is 2 FLOP; 104.8 TFLOPS of FP32 is the RTX 5090's nominal rate.
+      const double floor_us = 2.0 * tokens * kE * kH / 104.8e12 * 1e6;
+      std::printf("  router, %d tokens: %.1f us (logits alone %.1f us); FP32 floor %.1f us = %.1f%% of it\n", tokens, us,
+                  only, floor_us, 100.0 * floor_us / only);
+    }
+    return 0;
+  }
 
   // Every decode route (the workspace's decode_route), in one process so they compare; the floor
   // counts as met if one meets it.
