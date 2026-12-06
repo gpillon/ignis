@@ -87,10 +87,11 @@ takes, and the answer goes on once they come: the request pauses. A round
 that started on the card waits there in slices of 100 ms, well under the 2 s
 after which Windows resets a display card. From 0.11.3 the wait has a bound,
 `--ngram-read-timeout` (30 s): once the artifact's disk has answered none of
-the n-gram reads for that long, the round, or the prompt being read in, fails
-with an error naming the artifact's file and its disk (`no n-gram read from
-<artifact> came back for 30s: the disk holding it stopped answering`), the
-requests in that round end with it, and the model serves on. Before 0.11.3 a
+the n-gram reads for that long, the round, or the prompt being read in, fails,
+the server log's error naming the artifact's file and its disk (`no n-gram read
+from <artifact> came back for 30s: the disk holding it stopped answering`): the
+requests in that round end with the engine's error, which names no cause and
+points to the log, and the model serves on. Before 0.11.3 a
 read that never returned held its request, and every request behind it, for
 good. A disk that answers other reads within the bound is slow, not stalled,
 and the round keeps waiting. A read that fails outright ends the requests
