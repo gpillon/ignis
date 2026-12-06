@@ -160,8 +160,14 @@ template <int N> __device__ __forceinline__ void cp_async_wait() {
 
 // ---- the 128-wide Sylvester Hadamard on one warp ---------------------------------------------
 
-// warp_hadamard128 past its in-lane stage: the butterflies across the lanes and the 1 / sqrt(128).
-__device__ __forceinline__ void warp_hadamard128_lanes(float (&v)[4]) {
+// v holds elements 4 * lane .. 4 * lane + 3 of a 128-vector; on return, the vector times
+// H128 / sqrt(128) (natural order: entry (i, j) = (-1)^popcount(i & j)).
+__device__ __forceinline__ void warp_hadamard128(float (&v)[4]) {
+  float a = v[0] + v[1], b = v[0] - v[1], c = v[2] + v[3], d = v[2] - v[3];
+  v[0] = a + c;
+  v[1] = b + d;
+  v[2] = a - c;
+  v[3] = b - d;
   const int lane = threadIdx.x & 31;
 #pragma unroll
   for (int m = 1; m < 32; m <<= 1) {
@@ -174,17 +180,6 @@ __device__ __forceinline__ void warp_hadamard128_lanes(float (&v)[4]) {
   }
 #pragma unroll
   for (int i = 0; i < 4; ++i) v[i] *= 0.08838834764831845f;  // 1 / sqrt(128)
-}
-
-// v holds elements 4 * lane .. 4 * lane + 3 of a 128-vector; on return, the vector times
-// H128 / sqrt(128) (natural order: entry (i, j) = (-1)^popcount(i & j)).
-__device__ __forceinline__ void warp_hadamard128(float (&v)[4]) {
-  float a = v[0] + v[1], b = v[0] - v[1], c = v[2] + v[3], d = v[2] - v[3];
-  v[0] = a + c;
-  v[1] = b + d;
-  v[2] = a - c;
-  v[3] = b - d;
-  warp_hadamard128_lanes(v);
 }
 
 // The power of two that brings a value bounded by `bound` into [2^13, 2^14): the fp16 operand

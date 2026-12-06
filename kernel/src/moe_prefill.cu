@@ -202,20 +202,20 @@ __device__ void prepare_a(const Tile &t, int rows, int kb, const __half *suh, In
   }
 }
 
-// Stage the weight tiles of k-block `kb`: for each of its 8 k-tiles, `runs` runs of 8
+// Stage the weight tiles of k-block `kb` (kTiles k-tiles): for each of its k-tiles, `runs` runs of 8
 // consecutive tiles starting at tile column run_start[r], into stage tile slots kt * 8 * runs + 8 r.
-template <int K2>
+template <int K2, int kTiles = 8>
 __device__ __forceinline__ void stage_weights(uint32_t *stage, const uint32_t *trellis, int tiles_n, int kb, int runs,
                                               const int *run_start) {
   constexpr int words = ignis_trellis::tile_words(K2);
   constexpr int chunks_per_run = 8 * words / 4;  // 16-byte chunks
-  const int total = 8 * runs * chunks_per_run;
+  const int total = kTiles * runs * chunks_per_run;
   for (int c = threadIdx.x; c < total; c += kThreads) {
     const int run = c / chunks_per_run;
     const int within = c % chunks_per_run;
     const int kt = run / runs;
     const int r = run % runs;
-    const uint32_t *src = trellis + (static_cast<size_t>(kb * 8 + kt) * tiles_n + run_start[r]) * words + within * 4;
+    const uint32_t *src = trellis + (static_cast<size_t>(kb * kTiles + kt) * tiles_n + run_start[r]) * words + within * 4;
     uint32_t *dst = stage + (kt * 8 * runs + 8 * r) * words + within * 4;
     cp_async16(dst, src);
   }
@@ -294,17 +294,17 @@ __device__ __forceinline__ void store_tile(const Tile &t, int warp, const float 
 }
 
 // gate/up's epilogue, after store_tile: each row's 128 gate and 128 up columns of output block b
-// rotated back, times svh, SwiGLU, into h.
+// rotated back, times svh, SwiGLU, into h. Rows y0 .. rows - 1, held in t.y from its first row on.
 __device__ __forceinline__ void gate_up_epilogue(const Tile &t, const Params &p, int rows, uint32_t first_row, int b,
-                                                 const __half *svh) {
+                                                 const __half *svh, int y0 = 0) {
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
-  for (int r = warp; r < rows; r += kThreads / 32) {
+  for (int r = y0 + warp; r < rows; r += kThreads / 32) {
     float gv[4], uv[4];
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
-      gv[q] = t.y[r][4 * lane + q];
-      uv[q] = t.y[r][128 + 4 * lane + q];
+      gv[q] = t.y[r - y0][4 * lane + q];
+      uv[q] = t.y[r - y0][128 + 4 * lane + q];
     }
     warp_hadamard128(gv);
     warp_hadamard128(uv);
@@ -320,14 +320,16 @@ __device__ __forceinline__ void gate_up_epilogue(const Tile &t, const Params &p,
 }
 
 // down's epilogue, after store_tile: each row's 128 columns of output block cb rotated back, times
-// svh and the routing weight, added into the accumulator at the row's token.
-__device__ __forceinline__ void down_epilogue(const Tile &t, const Params &p, int rows, int cb, const __half *svh) {
+// svh and the routing weight, added into the accumulator at the row's token. Rows y0 .. rows - 1,
+// held in t.y from its first row on.
+__device__ __forceinline__ void down_epilogue(const Tile &t, const Params &p, int rows, int cb, const __half *svh,
+                                              int y0 = 0) {
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
-  for (int r = warp; r < rows; r += kThreads / 32) {
+  for (int r = y0 + warp; r < rows; r += kThreads / 32) {
     float v[4];
 #pragma unroll
-    for (int q = 0; q < 4; ++q) v[q] = t.y[r][4 * lane + q];
+    for (int q = 0; q < 4; ++q) v[q] = t.y[r - y0][4 * lane + q];
     warp_hadamard128(v);
     const float w = t.weight[r];
     long long *dst = p.acc + static_cast<size_t>(t.token[r]) * kHidden + 128 * cb + 4 * lane;
@@ -465,17 +467,23 @@ __global__ void __launch_bounds__(kThreads) prefill_down_kernel(Params p) {
 // inputs times suh, rotated, scaled and rounded to fp16) in every column CTA of the tile, once per
 // output block. Here one launch prepares each sorted row's operand once, a warp per row with the
 // same expressions on the same lanes, into the workspace with its scale; the GEMM CTAs then stream
-// operand and weight tiles together through a pipeline of kPrepStages k-blocks, and their CTAs
-// run item by item (an item's output blocks next to each other, its operand rows read while they
-// are in L2). Each output's chain of MMAs, the scale it is divided by and the epilogue are the
-// kernels' above, so its bits are (kernel/tests/test_moe_prefill_route.cu).
+// operand and weight tiles together through a pipeline of kPrepStages stages of kPrepKT k-tiles,
+// in under half an SM's shared memory, so that two CTAs share an SM and one's barriers and
+// epilogue hide behind the other's MMAs; the epilogue takes the accumulators kPYRows rows at a
+// time. The CTAs run item by item (an item's output blocks next to each other, its operand rows
+// read while they are in L2). Each output's chain of MMAs, the scale it is divided by and the
+// epilogue are the kernels' above, so its bits are (kernel/tests/test_moe_prefill_route.cu).
 
-constexpr int kPrepStages = 3;                                        // k-blocks in flight
-constexpr int kAChunks = 128 / 8;                                     // 16-byte chunks of a row's k-block
-constexpr size_t kPAStageBytes = 16u * kAChunks * kTileRows;          // 16,384
-constexpr size_t kPStageBytes = kPAStageBytes + sizeof(uint32_t) * kStageWordsMax;
-constexpr size_t kPMetaOffset = (kPrepStages * kPStageBytes > kYBytes ? kPrepStages * kPStageBytes : kYBytes);
-constexpr size_t kPSmemBytes = kPMetaOffset + 3 * sizeof(float) * kTileRows;
+constexpr int kPrepStages = 3;                                         // stages in flight
+constexpr int kPrepKT = 4;                                             // k-tiles (16 inputs each) a stage
+constexpr int kAChunks = 2 * kPrepKT;                                  // 16-byte chunks of a row's stage
+constexpr size_t kPAStageBytes = 16u * kAChunks * kTileRows;           // 8,192
+constexpr size_t kPStageBytes = kPAStageBytes + sizeof(uint32_t) * kStageWordsMax * kPrepKT / 8;  // 16,384
+constexpr int kPYRows = 32;                                            // rows the epilogue holds at once
+constexpr size_t kPYBytes = sizeof(float) * kPYRows * kYStride;        // 33,280
+constexpr size_t kPMetaOffset = (kPrepStages * kPStageBytes > kPYBytes ? kPrepStages * kPStageBytes : kPYBytes);
+constexpr size_t kPSmemBytes = kPMetaOffset + 3 * sizeof(float) * kTileRows;  // 49,920: two CTAs an SM
+static_assert(kAChunks >= 8, "the operand's swizzle permutes 8 chunks a row");
 
 __device__ __forceinline__ Tile carve_prepared(unsigned char *smem) {
   Tile t;
@@ -486,6 +494,23 @@ __device__ __forceinline__ Tile carve_prepared(unsigned char *smem) {
   t.token = reinterpret_cast<int *>(smem + kPMetaOffset + sizeof(float) * kTileRows);
   t.weight = reinterpret_cast<float *>(smem + kPMetaOffset + 2 * sizeof(float) * kTileRows);
   return t;
+}
+
+// warp_hadamard128 past its in-lane stage (moe_common.cuh): the butterflies across the lanes and
+// the 1 / sqrt(128), for prepare_row, which forms that stage itself.
+__device__ __forceinline__ void hadamard128_lanes(float (&v)[4]) {
+  const int lane = threadIdx.x & 31;
+#pragma unroll
+  for (int m = 1; m < 32; m <<= 1) {
+    const bool upper = (lane & m) != 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float o = __shfl_xor_sync(0xFFFFFFFFu, v[i], m);
+      v[i] = upper ? o - v[i] : v[i] + o;
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < 4; ++i) v[i] *= 0.08838834764831845f;  // 1 / sqrt(128)
 }
 
 // One sorted row's operand on one warp: row_scales' norm bound and prepare_a's rotation and
@@ -524,7 +549,7 @@ __device__ __forceinline__ void prepare_row(In in, const __half *suh, __half *ds
     const float a = fmaf(x[0], u[0], p1), b = fmaf(x[0], u[0], -p1);
     const float c = fmaf(x[2], u[2], p3), d = fmaf(x[2], u[2], -p3);
     float v[4] = {a + c, b + d, a - c, b - d};
-    warp_hadamard128_lanes(v);
+    hadamard128_lanes(v);
     *reinterpret_cast<uint2 *>(dst + blk * 128 + 4 * lane) =
         make_uint2(pack_half2(v[0] * s, v[1] * s), pack_half2(v[2] * s, v[3] * s));
   }
@@ -557,20 +582,20 @@ __global__ void __launch_bounds__(kThreads) prepare_down_kernel(Params p, uint32
 // permuted by its low three bits, so ldmatrix's eight rows of one chunk column hit eight banks.
 __device__ __forceinline__ int operand_offset(int r, int c) { return (r * kAChunks + (c ^ (r & 7))) * 16; }
 
-// k-block kb of the tile's first kRows operand rows into a stage (rows past `rows` zero).
+// Stage `step`'s k-tiles of the tile's first kRows operand rows (rows past `rows` zero).
 template <int kRows>
-__device__ __forceinline__ void stage_operand(unsigned char *stage, const __half *a, int width, int rows, int kb) {
+__device__ __forceinline__ void stage_operand(unsigned char *stage, const __half *a, int width, int rows, int step) {
   const uint32_t base = static_cast<uint32_t>(__cvta_generic_to_shared(stage));
   for (int i = threadIdx.x; i < kRows * kAChunks; i += kThreads) {
     const int r = i / kAChunks, c = i % kAChunks;
     const bool valid = r < rows;
-    const __half *src = a + static_cast<size_t>(valid ? r : 0) * width + kb * 128 + c * 8;
+    const __half *src = a + static_cast<size_t>(valid ? r : 0) * width + step * (16 * kPrepKT) + c * 8;
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(base + operand_offset(r, c)), "l"(src),
                  "r"(valid ? 16 : 0));
   }
 }
 
-// mma_block over a staged operand.
+// mma_block over a stage: its operand and kPrepKT k-tiles.
 template <int K2, int MT, int NT>
 __device__ __forceinline__ void mma_prepared(const unsigned char *operand, const uint32_t *stage, int runs, int slot0,
                                              int warp_m, int rows, const ignis_trellis::LanePlan &plan,
@@ -580,7 +605,7 @@ __device__ __forceinline__ void mma_prepared(const unsigned char *operand, const
   const int row0 = warp_m * 16 * MT;
   if (row0 >= rows) return;
 #pragma unroll
-  for (int kt = 0; kt < 8; ++kt) {
+  for (int kt = 0; kt < kPrepKT; ++kt) {
     uint32_t af[MT][4];
 #pragma unroll
     for (int mi = 0; mi < MT; ++mi) {
@@ -603,36 +628,78 @@ __device__ __forceinline__ void mma_prepared(const unsigned char *operand, const
 }
 
 // The tile's MMAs over `width` inputs: operand rows `a` (row stride `width`) and the weight runs
-// staged a k-block at a time, kPrepStages - 1 k-blocks ahead.
+// staged kPrepKT k-tiles at a time, kPrepStages - 1 stages ahead.
 template <int K2, class G>
 __device__ __forceinline__ void prepared_main_loop(unsigned char *smem, const __half *a, int width, int rows,
                                                    const uint32_t *trellis, int tiles_n, int runs, const int *run_start,
                                                    float (&acc)[G::kMT][G::kNT][2][4]) {
   const int warp = threadIdx.x >> 5;
-  const int blocks = width / 128;
+  const int steps = width / (16 * kPrepKT);
   const ignis_trellis::LanePlan plan = ignis_trellis::lane_plan(K2, threadIdx.x & 31);
-  auto stage_at = [&](int kb) { return smem + (kb % kPrepStages) * kPStageBytes; };
-  auto load = [&](int kb) {
-    stage_operand<G::kRows>(stage_at(kb), a, width, rows, kb);
-    stage_weights<K2>(reinterpret_cast<uint32_t *>(stage_at(kb) + kPAStageBytes), trellis, tiles_n, kb, runs, run_start);
+  auto stage_at = [&](int step) { return smem + (step % kPrepStages) * kPStageBytes; };
+  auto load = [&](int step) {
+    stage_operand<G::kRows>(stage_at(step), a, width, rows, step);
+    stage_weights<K2, kPrepKT>(reinterpret_cast<uint32_t *>(stage_at(step) + kPAStageBytes), trellis, tiles_n, step, runs,
+                               run_start);
   };
 #pragma unroll
-  for (int kb = 0; kb < kPrepStages - 1; ++kb) {
-    if (kb < blocks) load(kb);
+  for (int step = 0; step < kPrepStages - 1; ++step) {
+    if (step < steps) load(step);
     cp_async_commit();
   }
-  for (int kb = 0; kb < blocks; ++kb) {
-    // k-block kb has landed, and every warp is done with the stage refilled below (kb - 1's).
+  for (int step = 0; step < steps; ++step) {
+    // Stage `step` has landed, and every warp is done with the stage refilled below (step - 1's).
     cp_async_wait<kPrepStages - 2>();
     __syncthreads();
-    if (kb + kPrepStages - 1 < blocks) load(kb + kPrepStages - 1);
+    if (step + kPrepStages - 1 < steps) load(step + kPrepStages - 1);
     cp_async_commit();
-    const unsigned char *stage = stage_at(kb);
+    const unsigned char *stage = stage_at(step);
     mma_prepared<K2, G::kMT, G::kNT>(stage, reinterpret_cast<const uint32_t *>(stage + kPAStageBytes), runs, G::slot0(warp),
                                      G::warp_m(warp), rows, plan, acc);
   }
   cp_async_wait<0>();
   __syncthreads();
+}
+
+// store_tile for the tile's rows y0 .. y0 + kPYRows - 1, into t.y from its first row on (an m16
+// block is in the window whole or not at all).
+template <class G>
+__device__ __forceinline__ void store_rows(const Tile &t, int warp, const float (&acc)[G::kMT][G::kNT][2][4], int y0) {
+  const int lane = threadIdx.x & 31;
+  const int g = lane >> 2;
+  const int c = lane & 3;
+#pragma unroll
+  for (int mi = 0; mi < G::kMT; ++mi) {
+    const int m0 = G::warp_m(warp) * 16 * G::kMT + mi * 16;
+    if (m0 < y0 || m0 >= y0 + kPYRows) continue;
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh) {
+      const int r = m0 + g + hh * 8;
+      const float inv = 1.0f / t.scale[r];
+#pragma unroll
+      for (int n = 0; n < G::kNT; ++n) {
+#pragma unroll
+        for (int hf = 0; hf < 2; ++hf) {
+          const int col = (G::slot0(warp) + n) * 16 + hf * 8 + 2 * c;
+          t.y[r - y0][col] = acc[mi][n][hf][2 * hh] * inv;
+          t.y[r - y0][col + 1] = acc[mi][n][hf][2 * hh + 1] * inv;
+        }
+      }
+    }
+  }
+}
+
+// The accumulators through t.y, kPYRows rows at a time, and epilogue(y0, last row + 1) for each window.
+template <class G, class Epilogue>
+__device__ __forceinline__ void finish_rows(const Tile &t, const float (&acc)[G::kMT][G::kNT][2][4], int rows,
+                                            Epilogue epilogue) {
+  const int warp = threadIdx.x >> 5;
+  for (int y0 = 0; y0 < rows; y0 += kPYRows) {
+    if (y0 > 0) __syncthreads();  // the window before is read
+    store_rows<G>(t, warp, acc, y0);
+    __syncthreads();
+    epilogue(y0, min(rows, y0 + kPYRows));
+  }
 }
 
 template <int K2, bool kNarrow>
@@ -647,9 +714,7 @@ __device__ void prepared_gate_up_tile(unsigned char *smem, const Tile &t, const 
   float acc[G::kMT][G::kNT][2][4] = {};
   prepared_main_loop<K2, G>(smem, p.a + static_cast<size_t>(first_row) * kHidden, kHidden, rows, planes.trellis,
                             kGateUpOut / 16, 2, run_start, acc);
-  store_tile<G>(t, threadIdx.x >> 5, acc);
-  __syncthreads();
-  gate_up_epilogue(t, p, rows, first_row, b, planes.svh);
+  finish_rows<G>(t, acc, rows, [&](int y0, int y1) { gate_up_epilogue(t, p, y1, first_row, b, planes.svh, y0); });
 }
 
 template <int K2, bool kNarrow>
@@ -669,13 +734,11 @@ __device__ void prepared_down_tile(unsigned char *smem, const Tile &t, const Par
   float acc[G::kMT][G::kNT][2][4] = {};
   prepared_main_loop<K2, G>(smem, p.a + static_cast<size_t>(first_row) * kInter, kInter, rows, planes.trellis, kHidden / 16,
                             1, run_start, acc);
-  store_tile<G>(t, threadIdx.x >> 5, acc);
-  __syncthreads();
-  down_epilogue(t, p, rows, cb, planes.svh);
+  finish_rows<G>(t, acc, rows, [&](int y0, int y1) { down_epilogue(t, p, y1, cb, planes.svh, y0); });
 }
 
 // Grid (output block, item): an item's output blocks are neighbours.
-__global__ void __launch_bounds__(kThreads) prepared_gate_up_kernel(Params p) {
+__global__ void __launch_bounds__(kThreads, 2) prepared_gate_up_kernel(Params p) {
   if (blockIdx.y >= *p.item_count) return;
   extern __shared__ __align__(16) unsigned char smem[];
   const Tile t = carve_prepared(smem);
@@ -691,7 +754,7 @@ __global__ void __launch_bounds__(kThreads) prepared_gate_up_kernel(Params p) {
   });
 }
 
-__global__ void __launch_bounds__(kThreads) prepared_down_kernel(Params p) {
+__global__ void __launch_bounds__(kThreads, 2) prepared_down_kernel(Params p) {
   if (blockIdx.y >= *p.item_count) return;
   extern __shared__ __align__(16) unsigned char smem[];
   const Tile t = carve_prepared(smem);
