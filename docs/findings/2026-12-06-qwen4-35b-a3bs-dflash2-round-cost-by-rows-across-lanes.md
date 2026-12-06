@@ -24,7 +24,7 @@ lanes, and does #829's cost of a column, measured at one lane, carry to several?
 
 ## Evidence
 
-Release build of the `834` branch (278b6112 plus the rule, whose round shapes are those of 278b6112),
+Release build of the `834` branch (223a79d4 plus the rule, whose round shapes are those of 223a79d4),
 `qwen4_dflash2_round_costs` (`crates/core/examples/`), under the GPU lock: a DFlash2 load at 7 drafts, four lanes,
 hq-e8-2b, the served draft vocabulary, at row budgets 4, 6, 8, 9, 10, 12, 15, 16 and 20; each width from one to
 four lanes runs at the window its budget gives it, every lane writing 96 tokens after a 1,536-token reference
@@ -85,7 +85,7 @@ wide routes (ADR 0056). With different prompts at two to four lanes the text hel
 window and against speculation off, the same on a second run.
 
 **Served, before and after.** #811's command (`ignis-bench qwen4-compare`, the 829a bench binary), release servers of
-278b6112 (`834-0-278b6112`) and of the rule (`834-1-6dc3fbe4`), `--drafting dflash2,mtp --at-once 2,3,4 --starts 2
+223a79d4 (`834-0-223a79d4`) and of the rule (`834-1-d4992734`), `--drafting dflash2,mtp --at-once 2,3,4 --starts 2
 --no-kernels --longest-tokens 0`, the recorded agent requests; not VOID (no build beside it); raw record
 `.scratch/834/pair/`. DFlash2, tok/s before and after, temperature 0: 2 requests at once 613.7 and 646.4 (+5.3%,
 outside both spreads), 3 at once 660.1 and 680.1 (+3.0%), 4 at once 741.6 and 768.5 (+3.6%, inside the before's 5.8%

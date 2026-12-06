@@ -23,7 +23,7 @@ tell a draft that will pass from one that will not?
 
 ## Evidence
 
-**A round's cost by its columns.** Release server of 810-integration a5a75644 (`829a-0-a5a75644`), `make
+**A round's cost by its columns.** Release server of 810-integration de9fbc3c (`829a-0-de9fbc3c`), `make
 bench-qwen4-compare`'s command alone (`ignis-bench qwen4-compare`, `--profile rtx5090`, hq-e8-2b, a context of
 262,144, the whole n-gram table in RAM), arms `off` and `dflash2:rows=N` for N = 2, 3, 4, 5, 6 and 8 (one request:
 N - 1 drafts a round), two starts each, `--at-once 2,3,4`, `--no-kernels --longest-tokens 0`; the tokens a round from
@@ -111,7 +111,7 @@ after 14 s both at 8 rows, 13 and 15 s at 32.
 
 ## Limits and unknowns
 
-- The served gain is the before/after pair's (`829a-0-a5a75644` against the rule's build), not this replay's: a
+- The served gain is the before/after pair's (`829a-0-de9fbc3c` against the rule's build), not this replay's: a
   narrower round still proposes the whole block, which these arms proposed at their own width, so its rounds cost a
   little more than the line above at few drafts.
 - The rule runs at one lane only: why two lanes at a narrower window (and three at theirs) leave a state the

@@ -55,7 +55,7 @@ the output's bits?
   9.2-9.5 ms for a chunk's 16.8 M listed rows; decoding each visible row once a chunk, as the route does: 25 us at
   8,192 tokens, 154 us at 65,536.
 - Served, #811's command (`ignis-bench qwen4-compare --drafting mtp --starts 3 --at-once 4 --samples 3
-  --long-tokens 8192 --longest-tokens 65536`), the release builds of 9dea85c1 and of the change, Qwen4-35B-A3B trellis
+  --long-tokens 8192 --longest-tokens 65536`), the release builds of 7628e226 and of the change, Qwen4-35B-A3B trellis
   3.0 with the MTP head (the default drafting), hq-e8-2b, the `rtx5090` profile, chunks of 2,048, three starts each,
   under the GPU lock on 2026-12-06 with no compiler on the host; seconds, in brackets how far apart a build's starts
   were:

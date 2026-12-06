@@ -23,7 +23,7 @@ what makes each cheaper?
 
 ## Evidence
 
-**The stages.** The release server of 810-integration with #829's two parts (278b6112), under
+**The stages.** The release server of 810-integration with #829's two parts (223a79d4), under
 `nsys profile --trace=cuda --cuda-graph-trace=node`, `--profile rtx5090`, hq-e8-2b, the six greedy 256-token
 requests of #829's capture (code, conversation, Italian, JSON, German, Japanese), one at a time unless said. Graph
 spans (inflated by the node trace, about 1.33 times an untraced round) and kernel sums of the commit graph:
@@ -107,7 +107,7 @@ stop and the rule, against 360 and 710 before, 403 and 408 drafts taken; the who
 
 ## Not verified
 
-- Served speed: #811's command on the release pair (`.scratch/810/exes/833-0-278b6112.exe` and the after build).
+- Served speed: #811's command on the release pair (`.scratch/810/exes/833-0-223a79d4.exe` and the after build).
 - The head's chain stop timed untraced; the replay assumes a skipped step and column save what they cost traced.
 - Flash-Next's real artifact: the gathered alignment is on there (its device code changed; same bits by
   construction, held on Qwen4-35B-A3B only); the rule and the chain stop are not (its head states no chance).

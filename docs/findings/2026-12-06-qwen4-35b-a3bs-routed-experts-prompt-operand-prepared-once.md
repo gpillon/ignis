@@ -21,7 +21,7 @@ warps an SM save, without moving a bit of the output?
 
 ## Evidence
 
-- Builds: the column route as it was (9dea85c1), and the prepared route (8c67627f, 7d81b84a, 82f4aef1 on branch
+- Builds: the column route as it was (7628e226), and the prepared route (6e4e316c, 851604f9, 04c59f0b on branch
   `837-experts`): a launch where one warp prepares each sorted row's operand and scale into the MoE workspace (64 MiB
   more at the 2,048-token chunk), then GEMM CTAs that stream operand and weight tiles through a three-stage `cp.async`
   pipeline, an item's output blocks side by side. Flash-Next keeps the column route.
@@ -32,22 +32,22 @@ warps an SM save, without moving a bit of the output?
     the fixed-point accumulators bit for bit.
   - The microbenchmark below compares the routes' accumulators bit for bit before it times them: 1 to 4,096 tokens,
     layer 20's, ideal and uniform routing.
-  - A digest at 9dea85c1, 8c67627f (it differed) and 82f4aef1, on the real artifact, BF16 and hq-e8-2b KV: every row's
+  - A digest at 7628e226, 6e4e316c (it differed) and 04c59f0b, on the real artifact, BF16 and hq-e8-2b KV: every row's
     prefill logits over a 4,500-token span, every layer's attention input over 2,300 tokens, greedy texts and round
     logits with speculation off, the MTP head and DFlash2, one lane and four.
   - Every speculative GPU test of `flash_next_speculative_gpu.rs` on Qwen4-35B-A3B, its printed texts compared line by
-    line with 9dea85c1's.
-  - The column kernels' SASS at both models' geometries, 9dea85c1 against the branch.
+    line with 7628e226's.
+  - The column kernels' SASS at both models' geometries, 7628e226 against the branch.
 - Kernel time: a microbenchmark of the routes on the same expert pool (`.scratch/837e/mb/xb.cu` of the #837
   worktree), the routing of layer 20 recorded from a served 8,192-token prompt, ideal routing (each expert 64 rows of a
   2,048-token chunk) and uniform routing; 30 calls a cell, the median; three runs on a quiet host under the GPU lock (no
   compiler running), the medians within 1% of each other unless a range is given.
 - Served: #811's comparison bench (`ignis-bench qwen4-compare`, drafting off, three starts a build, mirrored) against a
-  release build of 9dea85c1, on a host with no compiler running. Logs: `.scratch/837e/pair-2-t1/`, `pair-3-t1/`.
+  release build of 7628e226, on a host with no compiler running. Logs: `.scratch/837e/pair-2-t1/`, `pair-3-t1/`.
 
 Microseconds a layer's 2,048-token chunk (gate/up and down, the grouping and the preparing launches included):
 
-| routing | column route | prepared, one CTA an SM | prepared, two CTAs an SM (82f4aef1) |
+| routing | column route | prepared, one CTA an SM | prepared, two CTAs an SM (04c59f0b) |
 |---|--:|--:|--:|
 | layer 20's | 1,752 | 1,058 (0.60) | 984 (0.56) |
 | ideal | 1,608 | 968 (0.60) | 873-880 (0.54) |
@@ -69,7 +69,7 @@ last three also compared bit for bit with the column route, 1 to 4,096 tokens, t
 
 Served, seconds (in brackets how far apart a build's starts were):
 
-| first token | 9dea85c1 | one CTA an SM (7d81b84a) | 9dea85c1 | two CTAs an SM (82f4aef1) |
+| first token | 7628e226 | one CTA an SM (851604f9) | 7628e226 | two CTAs an SM (04c59f0b) |
 |---|--:|--:|--:|--:|
 | 8,192 tokens, one request | 0.815 (1.1%) | 0.727 (1.7%), -10.9% | 0.831 (6.1%) | 0.721 (5.8%), -13.2% |
 | 8,192 tokens, 4 at once | 2.053 (0.8%) | 1.825 (0.6%), -11.1% | 2.128 (10.5%) | 1.811 (3.4%), -14.9% |
@@ -82,8 +82,8 @@ Decode speed, the short prompt's first token and a re-sent prompt's are the same
 
 - Observed: the prepared route computes the column route's accumulators bit for bit (the route test at both
   geometries, and the microbenchmark's comparison at each configuration timed), and the digests and the speculative
-  tests' texts at 82f4aef1 are 9dea85c1's. The column kernels compile
-  to the same SASS as at 9dea85c1 but for register names and the order of independent integer instructions in one
+  tests' texts at 04c59f0b are 7628e226's. The column kernels compile
+  to the same SASS as at 7628e226 but for register names and the order of independent integer instructions in one
   weight-decode block of down.
 - Observed: preparing the operand once takes the kernel to 0.57-0.60 of the column route at 2,048 tokens, more than
   phase 1's knock-out of the row scales and the rotation (-21.5%) predicted. Inferred, with no profiler pass on the new

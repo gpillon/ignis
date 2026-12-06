@@ -20,7 +20,7 @@ shipped, with each way of drafting, and does the quality of its output hold, all
 
 ## Evidence
 
-**The runs.** `ignis-bench qwen4-compare` (#811), the bench built at `dcb14a51` (its crate is the final build's), two passes
+**The runs.** `ignis-bench qwen4-compare` (#811), the bench built at `ad4cfde5` (its crate is the final build's), two passes
 under the GPU lock on a declared quiet card: no compiler at either pass's start, none between them, and neither pass is
 void. Both use the whole card, a 262,144-token context, hq-e8-2b KV, chunks of 2,048, the 3-bit artifact
 `qwen4_35b_a3b_trellis_3p0-v2.ninfer` with the whole n-gram table in RAM (11.52 GB) at every start, and
@@ -30,12 +30,12 @@ records are in `.scratch/810/compare-826a/` and `.scratch/810/compare-826b/` (`t
 
 | Pass | Drafting | Baseline | Candidate |
 |---|---|---|---|
-| `compare-826a`, 11.5 min | off, MTP head (2 drafts) | `aa8fc41a`, sha256 `67b08bd42479` | `2b54306e`, sha256 `61db8e1e9020` |
-| `compare-826b`, 5.3 min | DFlash2 (7 drafts) | `af9b7782`, sha256 `c3ae9c96db65` | `2b54306e`, sha256 `61db8e1e9020` |
+| `compare-826a`, 11.5 min | off, MTP head (2 drafts) | `aa8fc41a`, sha256 `67b08bd42479` | `14f52eca`, sha256 `61db8e1e9020` |
+| `compare-826b`, 5.3 min | DFlash2 (7 drafts) | `af9b7782`, sha256 `c3ae9c96db65` | `14f52eca`, sha256 `61db8e1e9020` |
 
 - `aa8fc41a` has the kernels the alpha ships, plus #811's clock ([the baseline](2026-12-05-qwen4-35b-a3b-baseline-and-what-the-round-kernels-of-819-give.md)).
 - The alpha's kernels do not draft with DFlash2. `af9b7782` is the first build that does: #815's, which already has #819's round kernels.
-- `2b54306e` is #810's final build. Its changes include #819's round kernels, the n-gram rows and launch inputs taken
+- `14f52eca` is #810's final build. Its changes include #819's round kernels, the n-gram rows and launch inputs taken
   off the round's path (#820, #836), the hyper-connections and experts in fewer and faster launches (#823, #824), the dense
   FP8 prompt matrices tiled (#822), the drafters' graphs and adaptive drafts (#829, #833, #834), the one-row attention split
   (#831), verify rows of the off rows' bits (#838), and the prompt's experts, attention and host work (#837).
@@ -76,7 +76,7 @@ seventh 0.61 of the time on code against 0.40).
 958 to 632 ms of GPU work, and the GPU idle 41 to 33 ms of it.
 
 **Quality, all of #810's kernels together.** #821's throwaway runner, `qwen4_821_emulation_gpu`, ran #804's quality set
-under hq-e8-2b once, with no weight rewritten, built at `2b54306e`. The set is the 2,048-token windows of 11 domains and
+under hq-e8-2b once, with no weight rewritten, built at `14f52eca`. The set is the 2,048-token windows of 11 domains and
 the 8,192-token windows of 2, 197,440 positions, each read against the BF16 reference's top 64 logits. The baseline is
 #821's run of the same runner at `a69c7cab`. Both logs are in `.scratch/810/quality-826/` (`cand-hq.log`,
 `none-hq.log`). Between `aa8fc41a` and `a69c7cab`

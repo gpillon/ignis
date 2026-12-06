@@ -30,7 +30,7 @@ the card wait for each round's launch without a profiler, which host calls hold 
   decode-only windows (a set's last first token to its first end). Drafting off, the MTP head at 2 drafts, DFlash2 at 7.
   A run with a compiler on the host at its start or end is VOID and left out. Scripts and logs:
   `.scratch/836/wait-arm.sh`, `wait3.py`, `wait-3/`, `wait-g2/` of the #836 worktree.
-- Before (030c3a6d with the instrument), microseconds a launch, one lane:
+- Before (afa9924b with the instrument), microseconds a launch, one lane:
 
 | arm | kind | card: first copy to first node | card: copies' end to first node | host: copy calls | host: launch call |
 |---|---|--:|--:|--:|--:|

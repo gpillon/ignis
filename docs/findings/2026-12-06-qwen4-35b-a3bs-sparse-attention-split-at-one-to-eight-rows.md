@@ -27,7 +27,7 @@ tokens of context?
   list index from rows written again just before (the hq-e8-2b route, whose decode leaves them hot) as a captured graph
   of ten calls; each row's list the checkpoint's selection shape at its position; the mean of the middle 80% of 200
   samples. The card's event clock steps about 2 us, which the ten-call graph spreads over ten calls.
-- The candidates ran from scratch builds of `409f78fe` and `25e9c9a7` whose split took an override (never committed),
+- The candidates ran from scratch builds of `fcc7d438` and `b7b88c08` whose split took an override (never committed),
   interleaved with today's rule, two passes each, under the GPU lock on 2026-12-06, the card not declared quiet. The
   table's runs and the first chunk runs had no compiler on the host (checked before and after each run); the
   block-taking-several-splits runs had one or two. Passes agree to 0.1 us but for a few cells at 1.3 us.
