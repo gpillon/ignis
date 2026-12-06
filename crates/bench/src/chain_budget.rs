@@ -179,7 +179,7 @@ pub const PARTS: [(&str, &str); 9] = [
 const WAY_IN: &str = "the request's way in: HTTP, chat template, tokenizer";
 const CPU: &str = "the CPU's work before and between rounds";
 const WAKE: &str = "starting the GPU and waking after it";
-const LAUNCH: &str = "the GPU waiting for each round's inputs and graph";
+const LAUNCH: &str = "from each round's first input copy to its graph's first node";
 const TOKENS: &str = "sending the tokens";
 /// The GPU's work where no trace splits it.
 const GPU: &str = "the GPU's work, not split by kernels";
