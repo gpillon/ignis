@@ -103,6 +103,9 @@ struct FlashNextModel {
   std::vector<int32_t> draft_vocab_ids;
   bool draft_vocab_context = false;
   std::unique_ptr<draft_vocab::Vocab> draft_vocab;
+  // GitHub #833: how an MTP load on a draft vocabulary stops its head's chain (ignis_model.h's
+  // mtp_chain_*), all 0 drafting the whole window every round.
+  mtp::MtpChain mtp_chain;
   Sizes sizes;
 
   // The rows every activation buffer holds: a chunk's, or a round's widest call.
@@ -237,10 +240,12 @@ void advance_frontiers(ignis_seq *seq, uint32_t tokens);
 // (or the head's previous step) left in the residual and tokens[r] (DEVICE), at the batch's
 // positions, in the head's own attention section; S' is left in the residual. GitHub #564:
 // `media` (or null) the runs of vision columns over the entries whose token is an image
-// placeholder, each embedding the column the trunk took for it (mtp::combine).
+// placeholder, each embedding the column the trunk took for it (mtp::combine). GitHub #833: with
+// `last` (DEVICE [lanes], a verify round's committed counts), only each lane's last committed entry
+// runs past the attention: S' is left in the residual's first `batch.lanes` rows (mtp::layer).
 int32_t mtp_entries(FlashNextModel &fn, const Context &ctx, const Batch &batch, const int32_t *tokens,
                     ninfer::DeviceArena &scratch, cudaStream_t stream, std::string *error,
-                    const std::vector<MediaRun> *media = nullptr);
+                    const std::vector<MediaRun> *media = nullptr, const int32_t *last = nullptr);
 
 // The verify round (spec flash-next/07, speculative.cu): ignis_program_decode with a speculative
 // window on a load with one, after program_decode's own checks. `source` as program_decode's: every

@@ -28,11 +28,18 @@ are `crates/core/src/draft_length.rs`'s.
   costs the RTX 5090 about twice a round of 8 ([finding](../findings/2026-12-06-qwen4-35b-a3bs-dflash2-round-cost-by-rows-across-lanes.md));
   each lane verifies its drafts up to it, riding columns the round computes anyway. Until #831 a round's rows move a
   lane's attention in its last bits, so a lane's state is that of draft-free rounds of the same shapes.
-- **The MTP head keeps its window.** Its chain drafts as many as its round verified and states no chance.
+- **The MTP head chooses too, on its draft vocabulary** (#833). Its chance for a draft is its pick's softmax share
+  of the rows the list scored (`draft_vocab::top`'s chances), and its rounds verify the drafts that pay at the same
+  column cost, alone or beside other lanes, the round at that length. Its drafts come one chain step each, so a lane
+  alone also stops its chain where one more draft would not pay for its column and its step
+  (`spec.draft_step_cost`, measured): the commit's chain steps are conditional nodes of its graph, the decision
+  taken on the device from the chances. The alignment runs over the round's own columns and the chain drafts the
+  width's window past them; two lanes or more draft the window. On the whole head (Flash-Next) the head states no
+  chance and keeps its window.
 
 ## Considered Options
 
-- **A threshold on the joint chance**, another open-source engine's rule: it reads no cost, so it cuts code and
+- **A threshold on the joint chance**: it reads no cost, so it cuts code and
   prose alike where a column costs one price.
 - **The lane's recent acceptance**: one figure for a stretch of text, where the chance moves draft by draft, and a
   state the blob would carry.
@@ -42,3 +49,7 @@ are `crates/core/src/draft_length.rs`'s.
 - **Each lane its own length, the round at the longest**: it prices a column at one row, not each lane's.
 - **Lanes of different lengths in one round**, the rows to the lanes that use them: every layer's kernels would take
   a length a lane, and the graphs every mix.
+- **For the MTP head, a threshold on the drafts' joint chance**: one more draft while the product of their chances
+  stays above a constant. Replayed on the head's own drafts at the measured costs it is 1.6% slower to 1.2% faster
+  than drafting 2 every round between 0.25 and 0.5, where the costs' rule is 1.7% faster at the shipped costs (#833's
+  finding): it reads no cost. It stays a measurement's arm (`ignis_model_load_options::mtp_chain_threshold`).

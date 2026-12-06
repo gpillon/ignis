@@ -1228,7 +1228,22 @@ Flash-Next's and Qwen4-35B-A3B's draft row budget: the rows a verify round takes
 | Per model | `--qwen38flashnext-spec-draft-column-cost`, `--qwen435ba3b-spec-draft-column-cost` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-Qwen4-35B-A3B's DFlash2 draft length (GitHub #829): what one verified draft column adds to a round's time, as a share of the time of a round that verifies none, 0 to 1, for each lane of the round (GitHub #834: a column is a row for each). Each round its lanes verify the number of their drafters' drafts that pays for its columns at this cost over all of them, by the chance the drafter states for each, a lane alone its own, within 8 rows a round (past them a round costs the RTX 5090 about twice a round of 8); `0` verifies the whole window every round. The default is the RTX 5090's measurement. A speed setting only: every length commits the target's text, which a round's width moves only at a near tie. Read by `dflash2` alone: beside the MTP head and on Flash-Next it is ignored.
+Qwen4-35B-A3B's draft length (GitHub #829, #833): what one verified draft column adds to a round's time, as a share of the time of a round that verifies none, 0 to 1, for each lane of the round (GitHub #834: a column is a row for each). Each round its lanes verify the number of their drafters' drafts that pays for its columns at this cost over all of them, by the chance the drafter states for each, a lane alone its own, within 8 rows a round (past them a round costs the RTX 5090 about twice a round of 8); `0` verifies the whole window every round. The default is the RTX 5090's measurement. A speed setting only: every length commits the target's text, which a round's width moves only at a near tie. Read by both of Qwen4-35B-A3B's drafters, DFlash2 and the MTP head (which also stops its chain at it, beside `draft_step_cost`); on Flash-Next, whose head scores the whole head and states no chance, it is ignored.
+
+### `spec.draft_step_cost`
+
+| | |
+|---|---|
+| Flag | `--spec-draft-step-cost` |
+| Env var | `IGNIS_SPEC_DRAFT_STEP_COST` |
+| Kind | `number` |
+| Default | `0.066` |
+| Rule | 0..=1 |
+| Models | Qwen3.8-Flash-Next, Qwen4-35B-A3B |
+| Per model | `--qwen38flashnext-spec-draft-step-cost`, `--qwen435ba3b-spec-draft-step-cost` |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+Qwen4-35B-A3B's MTP head (GitHub #833): what one more step of its chain adds to a round's time, as a share of the time of a round with one draft, 0 to 1. Each round a request alone drafts one more token while the head's drafts so far are likely enough to be taken to pay for its column (`draft_column_cost`) and its step, up to the window; with two requests or more it drafts the window. The default is the RTX 5090's measurement; `0` counts the column alone, and a `draft_column_cost` of `0` drafts and verifies the whole window every round. A speed setting only. Read by the MTP head on Qwen4-35B-A3B alone: DFlash2 proposes its whole block, and on Flash-Next it is ignored.
 
 ### `spec.decode_lanes`
 

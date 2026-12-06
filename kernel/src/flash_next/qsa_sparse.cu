@@ -398,9 +398,10 @@ __global__ void __launch_bounds__(kHqThreads) hq_rows_kernel(HqArgs a) {
 Status launched(const char *what) { return cudaPeekAtLastError() == cudaSuccess ? nullptr : what; }
 
 // Splits so that a narrow call still has ~512 CTAs; a list of selection_width tokens has at most
-// ceil(width / 32) tiles.
-int32_t splits_of(int32_t rows, int32_t kv_heads, int32_t width) {
-  const int32_t units = rows * kv_heads;
+// ceil(width / 32) tiles. With `as_one_row`, a call of up to kOneRowSplitRows rows splits as a call
+// of one row, so each row's tiles, partials and combine are its one-row call's (GitHub #831).
+int32_t splits_of(int32_t rows, int32_t kv_heads, int32_t width, bool as_one_row) {
+  const int32_t units = (as_one_row && rows <= kOneRowSplitRows ? 1 : rows) * kv_heads;
   const int32_t tiles = (width + kTileTokens - 1) / kTileTokens;
   if (units >= 256) return 1;
   const int32_t want = (512 + units - 1) / units;
@@ -418,7 +419,11 @@ Status check_geometry(const Geometry &g) {
   return nullptr;
 }
 
-int32_t splits_for(const Geometry &g, int32_t rows) { return splits_of(rows, g.kv_heads, g.selection_width()); }
+// Qwen4-35B-A3B's rows split as one-row calls; Flash-Next's split follows the rows until #826 (its
+// bits move with the split).
+int32_t splits_for(const Geometry &g, int32_t rows) {
+  return splits_of(rows, g.kv_heads, g.selection_width(), g.q_heads == kQwen4Heads.q_heads);
+}
 
 std::size_t partial_bytes(const Geometry &g, int32_t rows) {
   const int32_t splits = splits_for(g, rows);

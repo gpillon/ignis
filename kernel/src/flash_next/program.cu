@@ -55,6 +55,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -98,6 +99,12 @@ ignis_moe_workspace moe_workspace(const FlashNextModel &fn) {
 }
 
 }  // namespace
+
+// GitHub #831: every decode round and every verify round of the default budget is a call whose rows
+// Qwen4-35B-A3B's sparse attention splits as one-row calls.
+static_assert(qsa::kMaxDecodeLanes <= sparse::kOneRowSplitRows &&
+                  static_cast<int32_t>(verify::kDefaultRows) <= sparse::kOneRowSplitRows,
+              "a decode round, and a verify round of the default budget, split as one-row calls");
 
 // The KV positions a decode round's indexer and attention are sized for: the context, past the
 // dense threshold so a round is never dense (flash_next_internal.h: a decode graph's selection is
@@ -635,7 +642,7 @@ int32_t fn_moe_experts_decode(const void *x, uint32_t rows, const int32_t *ids, 
 
 int32_t mtp_entries(FlashNextModel &fn, const Context &ctx, const Batch &batch, const int32_t *tokens,
                     ninfer::DeviceArena &scratch, cudaStream_t stream, std::string *error,
-                    const std::vector<MediaRun> *media) {
+                    const std::vector<MediaRun> *media, const int32_t *last) {
   mtp::Buffers b;
   b.residual = fn.residual->p;
   b.x = fn.x->p;
@@ -651,7 +658,7 @@ int32_t mtp_entries(FlashNextModel &fn, const Context &ctx, const Batch &batch, 
   b.shared_out = static_cast<float *>(fn.shared_out->p);
   if (mtp::combine(fn.g, *fn.mtp, fn.weights->embed, tokens, batch, b, scratch, stream, media) != 0 ||
       mtp::layer(ctx, attention_layers(fn), *fn.mtp, static_cast<const ignis_moe_slot *>(fn.mtp_slots->p), batch, b,
-                 scratch, stream) != 0) {
+                 scratch, stream, last) != 0) {
     *error = std::string("the MTP head: ") + fn_last_error();
     return -1;
   }
@@ -880,6 +887,22 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
   } else if (options != nullptr && options->draft_vocab_context != 0) {
     *error = "draft_vocab_context without a draft vocabulary";
     return nullptr;
+  }
+  // GitHub #833: the head's chain stops where its drafts stop paying, read from the chances its
+  // draft vocabulary states: a rule without them is refused.
+  if (options != nullptr) {
+    const mtp::MtpChain chain{options->mtp_chain_column_cost, options->mtp_chain_step_cost, options->mtp_chain_threshold};
+    for (const float v : {chain.column_cost, chain.step_cost, chain.threshold}) {
+      if (!std::isfinite(v) || v < 0.0F) {
+        *error = "mtp_chain_column_cost, mtp_chain_step_cost and mtp_chain_threshold are finite and not negative";
+        return nullptr;
+      }
+    }
+    if (chain.stops() && (fn->speculative_backend != IGNIS_SPECULATIVE_MTP || fn->draft_vocab_ids.empty())) {
+      *error = "an MTP chain's stop reads the chances a draft vocabulary's head states: it needs the MTP head on one";
+      return nullptr;
+    }
+    fn->mtp_chain = chain;
   }
   try {
     if (rope_scaling.is_yarn() && topology.trained_positions == 0) {

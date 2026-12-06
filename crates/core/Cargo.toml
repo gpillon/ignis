@@ -102,6 +102,11 @@ required-features = ["cuda", "residual-tap"]
 [[example]]
 name = "qwen4_dflash2_lengths"
 required-features = ["cuda"]
+# GitHub #833: the same for the MTP head, its texts and drafts round by round
+# for a comparison of two builds bit for bit (untimed).
+[[example]]
+name = "qwen4_mtp_lengths"
+required-features = ["cuda"]
 # GitHub #834: what a DFlash2 verify round costs by its total rows at one to
 # four lanes, the draft length's cost across lanes (timed).
 [[example]]

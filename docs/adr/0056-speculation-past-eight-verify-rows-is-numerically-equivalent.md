@@ -57,6 +57,10 @@ measurement and its reason, are `crates/core/tests/support/logit_drift.rs`'s, wh
 - The near-tie rule at 8 rows is one BF16 ulp on Flash-Next and 16 on Qwen4-35B-A3B, where a free-running text parted
   at a gap of 3 (GitHub #806): its rounds' logits sit a median of 7-10 ulps from speculation off's, as Flash-Next's do,
   and the wider one is the near tie a moved pick is held to past 8 rows.
+- Up to 8 rows a Qwen4-35B-A3B lane's attention is also its own alone: the sparse attention splits a round's rows as
+  one-row calls (`sparse::kOneRowSplitRows`, GitHub #831), so a lane the drafts leave in a narrower round than a
+  draft-free run's still leaves that run's state. Flash-Next's split follows the round's rows until #826; the 27B does
+  not run that attention.
 - The rest of these bounds are Flash-Next's. The method, a round past 8 rows held teacher-forced, row by row, reaches
   the 27B's DFlash2 round past 8 columns a lane, whose reference is its base round rather than speculation off and whose bounds
   are its own (ADR 0104): on that model the base round itself already sits past these.

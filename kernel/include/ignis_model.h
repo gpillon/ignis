@@ -686,6 +686,23 @@ struct ignis_model_load_options {
   const int32_t *draft_vocab;
   uint32_t draft_vocab_count;
   uint32_t draft_vocab_context;
+  /* GitHub #833: under MTP on a draft vocabulary (whose head states each draft's chance, its pick's
+   * share of the rows it scored), how a verify round's commit stops the head's chain: each step
+   * drafts one more token for the lanes whose drafts so far pay for another, the step skipped
+   * where no lane's do, on the device (the commit graph's conditional nodes). With
+   * `mtp_chain_threshold` 0, a lane drafts one more while p * q * C > (column + step) * E, the
+   * drafts so far all taken with chance p (the product of their chances), q the latest draft's
+   * chance, E the tokens they commit and C their round's time in rounds of one draft (1 + column
+   * * j + step * (j - 1) after j drafts): `mtp_chain_column_cost` is what a verified draft column
+   * adds to a round and `mtp_chain_step_cost` what a chain step adds, as shares of a round with
+   * one draft. A positive `mtp_chain_threshold` is a measurement's arm: one more while the product
+   * of the drafts' chances (a threshold rule) stays at or above it. All
+   * three 0 drafts the whole window every round, as before; anything nonzero without a draft
+   * vocabulary under MTP is refused by name, as is a negative or non-finite value. Appended at the
+   * end: the struct grew by three floats and its tail padding. */
+  float mtp_chain_column_cost;
+  float mtp_chain_step_cost;
+  float mtp_chain_threshold;
 };
 
 #ifdef __cplusplus
@@ -693,7 +710,7 @@ struct ignis_model_load_options {
  * #414), so the size check cannot tell those layouts apart: both sides pin
  * every field (ADR 0016; here, and crates/core/src/model_load.rs's mirror
  * test, GitHub #762). */
-static_assert(sizeof(struct ignis_model_load_options) == 224,
+static_assert(sizeof(struct ignis_model_load_options) == 240,
               "ignis_model_load_options drifted from crates/core/src/model_load.rs IgnisModelLoadOptions");
 static_assert(offsetof(struct ignis_model_load_options, size) == 0 &&
                   offsetof(struct ignis_model_load_options, speculative_backend) == 4 &&
@@ -727,7 +744,10 @@ static_assert(offsetof(struct ignis_model_load_options, size) == 0 &&
                   offsetof(struct ignis_model_load_options, dflash2_attention_inputs) == 200 &&
                   offsetof(struct ignis_model_load_options, draft_vocab) == 208 &&
                   offsetof(struct ignis_model_load_options, draft_vocab_count) == 216 &&
-                  offsetof(struct ignis_model_load_options, draft_vocab_context) == 220,
+                  offsetof(struct ignis_model_load_options, draft_vocab_context) == 220 &&
+                  offsetof(struct ignis_model_load_options, mtp_chain_column_cost) == 224 &&
+                  offsetof(struct ignis_model_load_options, mtp_chain_step_cost) == 228 &&
+                  offsetof(struct ignis_model_load_options, mtp_chain_threshold) == 232,
               "ignis_model_load_options's field offsets drifted from crates/core/src/model_load.rs IgnisModelLoadOptions");
 #endif
 

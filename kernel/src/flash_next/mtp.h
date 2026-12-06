@@ -69,8 +69,16 @@ int32_t combine(const Geometry &g, const MtpWeights &w, const Linear &embed, con
 // The head's layer over X in `b.residual`, in place, on attention section `attention_ordinal`.
 // `experts`: DEVICE [experts * 2] slots, every projection resident. Decode route up to the
 // load's decode rows (b.decode_rows), the prefill route past them.
+//
+// GitHub #833: with `last` (DEVICE [batch.lanes], each lane's committed count after a verify round),
+// every entry runs the attention sublayer, which writes the head's section at its position, and
+// only each lane's last committed entry, row lane * batch.tokens + last[lane] - 1, runs the MoE
+// sublayer, gathered first into the residual's row `lane`: S' is left in rows 0 .. lanes - 1. The
+// other entries' S' is read by nothing, and every op past the attention is row for row the same at
+// any width up to the decode rows, so a lane's S' has the bits it had among all the entries.
 int32_t layer(const Context &ctx, int32_t attention_ordinal, const MtpWeights &w, const ignis_moe_slot *experts,
-              const Batch &batch, const Buffers &b, ninfer::DeviceArena &scratch, cudaStream_t stream);
+              const Batch &batch, const Buffers &b, ninfer::DeviceArena &scratch, cudaStream_t stream,
+              const int32_t *last = nullptr);
 
 // The argmax of each of `rows` BF16 logits rows into `out` DEVICE [rows] (the lowest id among
 // equal maxima: the draft a greedy proposal names).
@@ -79,12 +87,41 @@ int32_t argmax(const Geometry &g, const void *logits, int32_t rows, int32_t *out
 // After an alignment over `columns` columns per lane: each lane's first draft -- the pick at its
 // last committed column, commit[l] - 1 -- into drafts[l][0] and chain_tokens[l], and that column's
 // S' (`residual`'s row) into chain_stack[l]. `width` is the drafts' row stride (the window).
+// GitHub #833: with `commit` null, the picks and S' are already each lane's own, row l (layer's
+// `last`).
+// GitHub #833: with `pick_chances` (FP32 [rows], the head's chance for each pick) and `chances`
+// (FP32 [lanes][width]), the first draft's chance into chances[l][0]; both null states none.
 int32_t first_drafts(const Geometry &g, const int32_t *picks, const void *residual, const int32_t *commit,
                      int32_t lanes, int32_t columns, int32_t width, int32_t *drafts, int32_t *chain_tokens,
-                     void *chain_stack, cudaStream_t stream);
+                     void *chain_stack, cudaStream_t stream, const float *pick_chances = nullptr,
+                     float *chances = nullptr);
 
-// drafts[l][step] = chain_tokens[l] for every lane.
+// drafts[l][step] = chain_tokens[l] for every lane; GitHub #833: with `chain_chances` (FP32
+// [lanes]) and `chances`, chances[l][step] = chain_chances[l] too; with `go` (I32 [lanes],
+// chain_decide's), only for the lanes whose chain went on.
 int32_t append_drafts(const int32_t *chain_tokens, int32_t lanes, int32_t width, int32_t step, int32_t *drafts,
-                      cudaStream_t stream);
+                      cudaStream_t stream, const float *chain_chances = nullptr, float *chances = nullptr,
+                      const int32_t *go = nullptr);
+
+// GitHub #833: how a verify round's commit stops the head's chain (ignis_model.h's mtp_chain_*): the
+// costs' rule, or a threshold rule on the drafts' joint chance (a measurement's arm); all 0 drafts the
+// whole window.
+struct MtpChain {
+  float column_cost = 0.0F;
+  float step_cost = 0.0F;
+  float threshold = 0.0F;
+  bool stops() const { return column_cost > 0.0F || step_cost > 0.0F || threshold > 0.0F; }
+};
+
+// GitHub #833: after `drafted` drafts (1 <= drafted < width), whether each lane drafts one more, by
+// `rule` on its chances so far (`chances` FP32 [lanes][width]): go[l] (I32 [lanes]) is its previous
+// value (1 at drafted 1) and the rule's answer. A lane that stops has drafts[l][drafted..width) set
+// to -1 and their chances to 0, so it hands on the drafts it made. With `handle` set (`conditional`),
+// a commit graph's conditional is set to whether any lane goes on, which runs the next chain step
+// or skips it; eagerly the step runs and a stopped lane's draft is not appended (append_drafts'
+// `go`), so both hand on the same drafts. Graph-safe.
+int32_t chain_decide(const MtpChain &rule, const float *chances, int32_t lanes, int32_t width, int32_t drafted,
+                     int32_t *go, int32_t *drafts, float *chances_out, cudaGraphConditionalHandle handle,
+                     bool conditional, cudaStream_t stream);
 
 }  // namespace ignis::flash_next::mtp

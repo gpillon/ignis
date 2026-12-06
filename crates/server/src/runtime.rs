@@ -129,9 +129,12 @@ pub struct EngineShape {
     /// Flash-Next's draft row budget (`--spec-draft-rows`, GitHub #307); 0 = the
     /// default's 8 rows.
     pub draft_rows: u32,
-    /// Qwen4-35B-A3B's DFlash2 draft length (`--spec-draft-column-cost`,
-    /// GitHub #829), in thousandths: 0 verifies the whole window every round.
+    /// Qwen4-35B-A3B's draft length (`--spec-draft-column-cost`, GitHub
+    /// #829, #833), in thousandths: 0 verifies the whole window every round.
     pub draft_column_cost: u32,
+    /// Qwen4-35B-A3B's MTP head's chain step (`--spec-draft-step-cost`,
+    /// GitHub #833), in thousandths of a round with one draft.
+    pub draft_step_cost: u32,
     /// The decode lanes (`--spec-decode-lanes`, GitHub #306; the 27B's too
     /// since GitHub #336); 0 = the family's default
     /// ([`EngineShape::decode_lanes_for`]).
@@ -227,6 +230,7 @@ impl Default for EngineShape {
             speculation_off: false,
             draft_rows: 0,
             draft_column_cost: ignis_core::speculation::DraftLength::DEFAULT_COLUMN_COST_MILLI,
+            draft_step_cost: ignis_core::speculation::MTP_CHAIN_STEP_COST_MILLI,
             decode_lanes: 0,
             vision: None,
             rope_scaling: ignis_core::RopeScaling::NONE,
@@ -289,6 +293,7 @@ impl From<&crate::config::Config> for EngineShape {
             speculation_off: config.speculation_off,
             draft_rows: config.draft_rows.unwrap_or(0),
             draft_column_cost: config.draft_column_cost,
+            draft_step_cost: config.draft_step_cost,
             decode_lanes: config.decode_lanes.unwrap_or(0),
             vision: config.vision,
             rope_scaling: config.rope_scaling,
@@ -336,9 +341,11 @@ pub fn flash_next_speculation(
             companion.display()
         ));
     }
-    // GitHub #829: a DFlash2 lane verifies the drafts that pay at the load's column cost.
+    // GitHub #829: a DFlash2 lane verifies the drafts that pay at the load's column cost; GitHub #833: so does
+    // the MTP head on Qwen4-35B-A3B's draft vocabulary, whose chain stops at that cost and its step's.
     let draft_length = ignis_core::speculation::DraftLength::new(shape.draft_column_cost);
-    FlashNextSpeculation::new(backend, speculation.draft_tokens(), shape.draft_rows).map(|s| Some(s.with_draft_length(draft_length)))
+    FlashNextSpeculation::new(backend, speculation.draft_tokens(), shape.draft_rows)
+        .map(|s| Some(s.with_draft_length(draft_length).with_chain_step_cost(shape.draft_step_cost)))
 }
 
 impl EngineShape {
@@ -2623,7 +2630,17 @@ mod tests {
         let whole = flash_next_speculation(&EngineShape { draft_column_cost: 0, ..dflash2 }, absent).unwrap().unwrap();
         assert!(!whole.draft_length().chooses());
         let head = flash_next_speculation(&named, present).unwrap().unwrap();
-        assert!(!head.draft_length().chooses(), "the MTP head's rounds keep their window");
+        assert!(!head.draft_length().chooses(), "the MTP head on the whole head keeps its window");
+        // GitHub #833: on the model's draft vocabulary (the load attaches Qwen4-35B-A3B's) the head states a
+        // chance for each draft, and its rounds verify the drafts that pay at the same column cost.
+        let list = ignis_core::draft_vocab::DraftVocab::of_model("qwen4-35b-a3b", 248_320).unwrap();
+        assert_eq!(head.with_draft_vocab(list).draft_length(), DraftLength::default());
+        let chain = ignis_core::speculation::MtpChain { column_cost: 0.075, step_cost: 0.066, threshold: 0.0 };
+        assert_eq!(head.with_draft_vocab(list).mtp_chain(), chain, "its chain stops at the column's and the step's costs");
+        let stepless = flash_next_speculation(&EngineShape { draft_step_cost: 0, ..named }, present).unwrap().unwrap();
+        assert_eq!(stepless.with_draft_vocab(list).mtp_chain().step_cost, 0.0);
+        let listed_whole = flash_next_speculation(&EngineShape { draft_column_cost: 0, ..named }, present).unwrap().unwrap();
+        assert!(!listed_whole.with_draft_vocab(list).draft_length().chooses(), "0 verifies every draft the head made");
     }
 
     #[test]
@@ -2771,6 +2788,7 @@ mod tests {
             speculation_off: false,
             draft_rows: 0,
             draft_column_cost: ignis_core::speculation::DraftLength::DEFAULT_COLUMN_COST_MILLI,
+            draft_step_cost: ignis_core::speculation::MTP_CHAIN_STEP_COST_MILLI,
             decode_lanes: 0,
             vision: None,
             rope_scaling: ignis_core::RopeScaling::NONE,

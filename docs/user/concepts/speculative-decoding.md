@@ -516,7 +516,7 @@ another model's, before the model's checksum is read and anything loads
 | State per lane and retained slot | one more attention section in the pool | a drafter window of 10 MiB |
 | Draft tokens | 1 to 7, 2 when you name none | 1 to 7, always named for it |
 | Draft rule | the fixed draft | the fixed draft |
-| Drafts a lane at 1, 2, 3, 4 and 5 or more lanes, 8 rows | 2, 2, 1, 1, 0 (at 2) | those of 7 that pay, each round, up to 7, 3, 1, 1; 0 (at 7) |
+| Drafts a lane at 1, 2, 3, 4 and 5 or more lanes, 8 rows | those of 2 that pay, each round, up to 2, 2, 1, 1; 0 (at 2) | those of 7 that pay, each round, up to 7, 3, 1, 1; 0 (at 7) |
 
 **Name its window.** A window a profile gives the head is the head's: under
 `rtx5090` and `rtx-16gb`, `--qwen435ba3b-spec-backend dflash2` alone refuses the start and asks
@@ -573,6 +573,23 @@ with drafting off up to near ties, and the same on every run
 ([ADR 0112](../../adr/0112-qwen4-35b-a3bs-dflash2-lanes-verify-the-drafts-that-pay-by-the-chance-the-drafter-states-and-the-measured-cost-of-a-column.md)).
 The length goes with the drafts a conversation carries, so one that comes back
 verifies what it would have.
+
+**The head drafts as many as pay.** From 0.11.3 the MTP head, which makes its
+drafts one after another, says how sure it is of each too: the share its pick
+holds of the draft vocabulary's rows. A request alone then drafts one more token
+only while the head's drafts so far are likely enough to be taken to pay for the
+time another draft adds, its verified column and one more step of the head
+(`--spec-draft-step-cost`, `0.066` of a round with one draft measured on the
+RTX 5090), up to its window, and verifies the drafts that pay as DFlash2 does.
+The head's first draft is taken about 80% of the time and its second about half
+as often after it, so most rounds draft and verify two, and a round whose first
+draft is unsure stops at one. Replayed on the head's own drafts at the costs
+measured on the RTX 5090, that writes about 1.7% more tokens a second than two
+drafts every round, where a third draft every round is slower than two (a
+3-draft window drafts it only where it pays). Two requests or more at once
+draft the window and verify the drafts that pay over all of theirs, as
+DFlash2's do. A `--spec-draft-column-cost` of `0` drafts and verifies the whole
+window every round, as before 0.11.3.
 
 **How to choose.** On the RTX 5090 the head writes recorded agent requests
 faster than DFlash2, so it stays the default: an agent's answers are mostly tool
@@ -702,19 +719,21 @@ logged for it.
   (`--qwen38-spec-backend off`), and with no backend at all, every draft
   setting is ignored: the window, the head, the draft rule and the drafter's
   two settings, the shape options, the row budget and Qwen4-35B-A3B's column
-  cost. A config file
+  and step costs. A config file
   keeps them, and a `PATCH` that turns speculation off leaves them there, so
   turning it back on runs them again.
 - **An MTP head.** Beside `--spec-backend mtp`, on any model, the settings
   only DFlash2 reads are ignored: the shortlist head, the draft rule, the
-  drafter's two settings, the shape options and the column cost. The head's own window counts,
+  drafter's two settings and the shape options, and the column cost and the step
+  cost but on Qwen4-35B-A3B, whose head reads both. The head's own window counts,
   and a window past its range is still refused, except on a switch where a
   profile chose the head: `--spec-draft-tokens 10` for the 27B's DFlash2 leaves
   Qwen4-35B-A3B's head the window of its profile, and the log names the flag.
 - **The other model's drafter.** A setting only the 27B's DFlash2 reads is
   ignored on a Flash-Next or Qwen4-35B-A3B load, Qwen4-35B-A3B's DFlash2 among
   them, and on a switch to one, the row budget is ignored on the 27B, and
-  the column cost on Flash-Next, which has no DFlash2.
+  the column cost and the step cost on Flash-Next, whose head states no
+  chance.
 
 So a profile's DFlash2 settings beside `off` change nothing, and the effective
 configuration (`config print`, `GET /v1/config`) writes them as they resolved

@@ -503,7 +503,11 @@ bool records_fit(const State &state, const Sections &sections, const char *what,
 
 }  // namespace
 
-uint32_t written_positions(uint32_t window, bool mtp) { return mtp ? 2 * window : window + 1; }
+uint32_t written_positions(uint32_t window, bool mtp) { return written_positions(window, window, mtp); }
+
+uint32_t written_positions(uint32_t window, uint32_t drafted, bool mtp) {
+  return mtp ? window + drafted : window + 1;
+}
 
 uint32_t window_for(uint32_t draft_tokens, uint32_t row_budget, uint32_t lanes) {
   if (draft_tokens == 0 || lanes == 0) return 0;
@@ -526,11 +530,12 @@ Plan plan(const Geometry &g, int32_t kv_format, uint32_t lanes, uint32_t draft_t
   const std::size_t drafts = aligned(static_cast<std::size_t>(lanes) * draft_tokens * sizeof(int32_t));
   p.staging = 7 * lane_i32 + drafts + 2 * aligned(static_cast<std::size_t>(rows) * sizeof(int32_t));
   if (mtp) {
-    // picks, chain tokens, chain stacks, chain positions, drafts out.
+    // picks, chain tokens, chain stacks, chain positions, drafts out; GitHub #833: their chances.
     p.staging += aligned(static_cast<std::size_t>(rows) * sizeof(int32_t)) + lane_i32 +
                  aligned(static_cast<std::size_t>(lanes) * g.residual_width() * 2) +
                  aligned(static_cast<std::size_t>(lanes) * std::max<uint32_t>(draft_tokens - 1, 1) * sizeof(int32_t)) +
                  drafts;
+    p.staging += aligned(static_cast<std::size_t>(rows) * sizeof(float)) + 2 * lane_i32 + drafts;
   }
   p.accept = aligned(ninfer::ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
                  g.vocab, 1, static_cast<int32_t>(draft_tokens), 1, static_cast<int32_t>(lanes))) +
@@ -549,7 +554,8 @@ std::size_t State::device_bytes() const {
   std::size_t bytes = accept_workspace != nullptr ? accept_workspace->capacity() : 0;
   for (const auto *buffer : {&valid_columns, &extents, &lengths, &anchors, &drafts, &commit, &target_tokens, &licensed,
                              &licensed_counts, &accepted, &gdn_records, &indexer_records, &saved, &picks,
-                             &chain_tokens, &chain_stack, &chain_positions, &drafts_out}) {
+                             &chain_tokens, &chain_stack, &chain_positions, &drafts_out, &pick_chances,
+                             &chain_chances, &chances_out, &chain_go}) {
     bytes += *buffer != nullptr ? (*buffer)->bytes : 0;
   }
   return bytes;
@@ -581,6 +587,7 @@ State::~State() {
       }
     }
   }
+  if (chain_stream != nullptr) cudaStreamDestroy(chain_stream);
 }
 
 std::string refusal(const Geometry &g, uint32_t lanes, uint32_t draft_tokens, uint32_t row_budget,
@@ -671,9 +678,19 @@ std::unique_ptr<State> create(const Geometry &g, int32_t kv_format, uint32_t lan
       st->chain_positions = buffer(static_cast<std::size_t>(lanes) * std::max<uint32_t>(draft_tokens - 1, 1) *
                                    sizeof(int32_t));
       st->drafts_out = buffer(static_cast<std::size_t>(lanes) * draft_tokens * sizeof(int32_t));
+      st->pick_chances = buffer(static_cast<std::size_t>(rows) * sizeof(float));
+      st->chain_chances = buffer(static_cast<std::size_t>(lanes) * sizeof(float));
+      st->chances_out = buffer(static_cast<std::size_t>(lanes) * draft_tokens * sizeof(float));
+      st->chain_go = buffer(lane_i32);
     }
   } catch (const std::exception &e) {
     *error = std::string("the verify round's reservations: ") + e.what();
+    return nullptr;
+  }
+  // GitHub #833: the stream a commit graph captures its conditional chain steps on.
+  if (mtp && cudaStreamCreateWithFlags(&st->chain_stream, cudaStreamNonBlocking) != cudaSuccess) {
+    st->chain_stream = nullptr;
+    *error = std::string("the MTP chain's capture stream: ") + cudaGetErrorString(cudaGetLastError());
     return nullptr;
   }
   const GdnRecordLayout layout = gdn_layout(g.gdn_value_heads, rows);
@@ -744,7 +761,8 @@ int32_t save(const State &state, const Sections &sections, const Geometry &g, ui
   const uint32_t row_columns = max_ring_columns_of(state.lanes, state.draft_tokens, state.row_budget, state.mtp);
   const SavedLayout layout = saved_layout(g, sections.ring != nullptr ? IGNIS_KV_FORMAT_HQ_E8_2B : IGNIS_KV_FORMAT_BF16,
                                           state.lanes, row_columns, sections.attention_layers);
-  const auto ring_columns = static_cast<int32_t>(written_positions(window, state.mtp));
+  // GitHub #833: an MTP round at a narrower window drafts the width's window past it.
+  const auto ring_columns = static_cast<int32_t>(written_positions(window, state.window(lanes), state.mtp));
   auto *saved = static_cast<unsigned char *>(state.saved->p);
   SaveArgs a{sections,
              slots,
@@ -839,7 +857,7 @@ int32_t restore(const State &state, const Sections &sections, const Geometry &g,
     return -1;
   }
   const auto n = static_cast<unsigned>(lanes);
-  const auto ring_columns = static_cast<int32_t>(written_positions(window, state.mtp));
+  const auto ring_columns = static_cast<int32_t>(written_positions(window, state.window(lanes), state.mtp));
   const RestoreArgs r =
       restore_args(state, sections, g, lanes, window, slots, positions, ring_columns, 0, rope_deltas);
   restore_tails_kernel<<<dim3(static_cast<unsigned>(sections.attention_layers), n), static_cast<unsigned>(g.indexer_head_dim), 0,

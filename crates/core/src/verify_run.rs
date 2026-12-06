@@ -66,7 +66,8 @@ pub(crate) struct RoundOutputs<'a> {
     pub tokens: &'a [i32],
     pub committed: &'a [i32],
     pub extents: &'a [u32],
-    /// `[lanes][drafted]`: a lane's next drafts where every one is a token.
+    /// `[lanes][drafted]`: a lane's next drafts, its leading tokens (GitHub
+    /// #833: -1 past those an MTP head's stopped chain made).
     pub next_drafts: &'a [i32],
     /// `[lanes][drafted]`: their stated chances, every one 0 on a load whose
     /// drafter states none.
@@ -92,14 +93,16 @@ impl RoundOutputs<'_> {
             .map(|(index, (&count, &extent))| {
                 let start = index * (width + 1);
                 let drafted = index * self.drafted..(index + 1) * self.drafted;
+                // GitHub #833: the drafts a lane made, its leading tokens: an MTP head whose chain
+                // stopped hands -1 past them.
                 let drafts = &self.next_drafts[drafted.clone()];
-                let chances = &self.next_chances[drafted];
-                let next = drafts.iter().all(|&d| d >= 0);
+                let made = drafts.iter().take_while(|&&d| d >= 0).count();
+                let (drafts, chances) = (&drafts[..made], &self.next_chances[drafted][..made]);
                 LaneVerifyRun {
                     tokens: self.tokens[start..start + count as usize].to_vec(),
                     extent,
-                    next_drafts: if next { drafts.to_vec() } else { Vec::new() },
-                    next_chances: if next && chances.iter().any(|&c| c > 0.0) { chances.to_vec() } else { Vec::new() },
+                    next_drafts: drafts.to_vec(),
+                    next_chances: if chances.iter().any(|&c| c > 0.0) { chances.to_vec() } else { Vec::new() },
                     redirected: self.redirected[index] == 1,
                     extended: self.lane_shapes[index] == 1,
                     split,
@@ -215,5 +218,30 @@ mod tests {
         assert_eq!(runs.iter().map(|run| run.next_chances.clone()).collect::<Vec<_>>(), [vec![0.9, 0.5, 0.25], vec![1.0, 0.75, 0.125]]);
         let unstated = outputs(&[0.0; 6]);
         assert!(unstated.iter().all(|run| run.next_chances.is_empty() && run.next_drafts.len() == 3), "no chance stated, none handed");
+    }
+
+    /// GitHub #833: an MTP head whose chain stopped hands on the drafts it
+    /// made, a lane's later ones -1 and their chances 0, and the next round
+    /// verifies those; a lane that made none hands none.
+    #[test]
+    fn a_lane_whose_chain_stopped_hands_on_the_drafts_it_made() {
+        let tokens = [5, 6, 7, -1, 8, -1];
+        let next_drafts = [10, -1, -1, 20, 21, -1, -1, -1, -1];
+        let next_chances = [0.2, 0.0, 0.0, 0.9, 0.6, 0.0, 0.0, 0.0, 0.0];
+        let runs = RoundOutputs {
+            window: 1,
+            drafted: 3,
+            tokens: &tokens,
+            committed: &[2, 1, 1],
+            extents: &[1, 1, 1],
+            next_drafts: &next_drafts,
+            next_chances: &next_chances,
+            redirected: &[0, 0, 0],
+            lane_shapes: &[0, 0, 0],
+            shape_asks: 0,
+        }
+        .runs();
+        assert_eq!(runs.iter().map(|run| run.next_drafts.clone()).collect::<Vec<_>>(), [vec![10], vec![20, 21], vec![]]);
+        assert_eq!(runs.iter().map(|run| run.next_chances.clone()).collect::<Vec<_>>(), [vec![0.2], vec![0.9, 0.6], vec![]]);
     }
 }

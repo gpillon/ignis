@@ -57,8 +57,12 @@ bool check_cuda(cudaError_t err, const std::string &what, std::string *error) {
 
 // GitHub #829: whether a round of this load may verify fewer drafts than its width's window: a
 // DFlash2 load's, whose commit drafts the next round at the width's window whatever this round's.
-// An MTP load's head drafts as many as its round verified, so its rounds stay at the width's window.
-bool narrow_rounds(const FlashNextModel &fn) { return fn.dflash2 != nullptr; }
+// GitHub #833: and an MTP load whose head states its drafts' chances (on a draft vocabulary), whose
+// commit aligns the head over the round's columns and then drafts the width's window too; the
+// whole head states none, so its rounds stay at the width's window.
+bool narrow_rounds(const FlashNextModel &fn) {
+  return fn.dflash2 != nullptr || (fn.mtp != nullptr && fn.draft_vocab != nullptr);
+}
 
 int32_t gdn_layers_of(const FlashNextModel &fn) {
   int32_t gdn = 0;
@@ -116,14 +120,17 @@ int32_t run_pass(ignis_model *model, FlashNextModel &fn, const Context &ctx, con
 // alignment over the pass's stacks and licensed tokens -- entry p + j from the stack at p + j and
 // t[p + j + 1] = licensed[j], the committed ones kept -- then each lane's first draft from its last
 // committed column's S', the head's section back at the new frontier, then k - 1 chained steps,
-// each from the previous step's S' and draft at the next position past the frontier.
+// each from the previous step's S' and draft at the next position past the frontier. GitHub #833:
+// the alignment's entries past the attention, and the head, run on each lane's last committed
+// column alone, the one its first draft reads.
 int32_t run_drafts(ignis_model *model, FlashNextModel &fn, const Context &ctx, const verify::Sections &sections,
-                   uint32_t width, std::string *error) {
+                   uint32_t width, uint32_t window, std::string *error) {
   verify::State &state = *fn.verify;
-  const uint32_t window = state.window(width);
+  // GitHub #833: the alignment runs over the round's window's columns, and the chain drafts the
+  // width's window whatever it was.
   const auto lanes = static_cast<int32_t>(width);
   const auto columns = static_cast<int32_t>(window + 1);
-  const auto k = static_cast<int32_t>(window);
+  const auto k = static_cast<int32_t>(state.window(width));
   cudaStream_t stream = model->stream;
   ninfer::DeviceArena &scratch = *model->decode_graph_scratch;
   auto scope = scratch.scope();
@@ -140,45 +147,67 @@ int32_t run_drafts(ignis_model *model, FlashNextModel &fn, const Context &ctx, c
   auto *chain_tokens = static_cast<int32_t *>(state.chain_tokens->p);
   auto *drafts = static_cast<int32_t *>(state.drafts_out->p);
   void *logits = model->sampling_decode_logits->p;
-  const auto head = [&](int32_t rows, int32_t *out) {
+  // GitHub #833: a draft vocabulary's head states a chance for each pick, and each draft carries its
+  // own; the whole head states none.
+  const bool stated = fn.draft_vocab != nullptr;
+  auto *pick_chances = stated ? static_cast<float *>(state.pick_chances->p) : nullptr;
+  auto *chain_chances = stated ? static_cast<float *>(state.chain_chances->p) : nullptr;
+  auto *chances = stated ? static_cast<float *>(state.chances_out->p) : nullptr;
+  const auto head_on = [&](int32_t rows, int32_t *out, float *out_chances, cudaStream_t on) {
     // GitHub #829: on a draft vocabulary, the head's best of its rows (the mixer's rows, then the
     // list's and the context rows' logits); the whole head's argmax otherwise.
     if (fn.draft_vocab != nullptr) {
       auto mixed = scratch.scope();
       void *x = scratch.alloc_bytes(static_cast<std::size_t>(rows) * fn.g.hidden * 2).data;
-      if (fn_hc_mix(fn.g, fn.mtp->mixer, fn.residual->p, rows, x, nullptr, scratch, stream) != 0 ||
-          draft_vocab::top(*fn.draft_vocab, fn.weights->head, x, rows, 1, logits, out, nullptr, stream) != 0) {
+      if (fn_hc_mix(fn.g, fn.mtp->mixer, fn.residual->p, rows, x, nullptr, scratch, on) != 0 ||
+          draft_vocab::top(*fn.draft_vocab, fn.weights->head, x, rows, 1, logits, out, nullptr, on, out_chances) != 0) {
         *error = std::string("the MTP head's draft vocabulary: ") + fn_last_error();
         return -1;
       }
       return 0;
     }
-    if (fn_head(fn.g, fn.mtp->mixer, fn.weights->head, fn.residual->p, rows, logits, scratch, stream) != 0) {
+    if (fn_head(fn.g, fn.mtp->mixer, fn.weights->head, fn.residual->p, rows, logits, scratch, on) != 0) {
       *error = std::string("the MTP head's logits: ") + fn_last_error();
       return -1;
     }
-    if (mtp::argmax(fn.g, logits, rows, out, stream) != 0) {
+    if (mtp::argmax(fn.g, logits, rows, out, on) != 0) {
       *error = fn_last_error();
       return -1;
     }
     return 0;
   };
-  if (mtp_entries(fn, ctx, batch, static_cast<const int32_t *>(state.licensed->p), scratch, stream, error) != 0 ||
-      head(lanes * columns, picks) != 0) {
+  const auto head = [&](int32_t rows, int32_t *out, float *out_chances) { return head_on(rows, out, out_chances, stream); };
+  // GitHub #833: every column's entry writes the head's section, and only each lane's last committed
+  // one runs on past the attention, into the head and its first draft (mtp::layer's `last`), where
+  // the alignment's rows are the decode routes' (verify::kDefaultRows): every op past the attention
+  // takes the same route at the lanes' rows then, so a lane's S' and pick keep their bits. A wider
+  // alignment (a row budget past 8) runs every entry through, as before.
+  const auto *commit = static_cast<const int32_t *>(state.commit->p);
+  const bool gathered = static_cast<uint32_t>(lanes * columns) <= verify::kDefaultRows;
+  if (mtp_entries(fn, ctx, batch, static_cast<const int32_t *>(state.licensed->p), scratch, stream, error, nullptr,
+                  gathered ? commit : nullptr) != 0 ||
+      head(gathered ? lanes : lanes * columns, picks, pick_chances) != 0) {
     return -1;
   }
-  if (mtp::first_drafts(fn.g, picks, fn.residual->p, static_cast<const int32_t *>(state.commit->p), lanes, columns, k,
-                        drafts, chain_tokens, state.chain_stack->p, stream) != 0) {
+  if (mtp::first_drafts(fn.g, picks, fn.residual->p, gathered ? nullptr : commit, lanes, columns, k, drafts,
+                        chain_tokens, state.chain_stack->p, stream, pick_chances, chances) != 0) {
     *error = fn_last_error();
     return -1;
   }
   // GitHub #558: the head's section's axis record too, at the round's rotation (its rope deltas).
+  // GitHub #833: over the round's columns, which the alignment wrote.
   if (k > 1 && verify::restore_head(state, sections, fn.g, width, window, batch.slots, batch.positions, stream, error,
                                     batch.rope_deltas) != 0) {
     return -1;
   }
   const std::size_t stack_bytes = static_cast<std::size_t>(lanes) * fn.g.residual_width() * 2;
-  for (int32_t step = 1; step < k; ++step) {
+  // GitHub #833: a lane alone stops its chain where its drafts stop paying (fn.mtp_chain): before
+  // each step the decision, on the device, and the step a conditional node of the commit graph,
+  // captured on the chain's own stream; eagerly the step runs and a stopped lane appends nothing.
+  // Two lanes or more draft the width's window every round, as before.
+  const bool stops = stated && fn.mtp_chain.stops() && lanes == 1;
+  auto *go = stops ? static_cast<int32_t *>(state.chain_go->p) : nullptr;
+  const auto chain_step = [&](int32_t step, cudaStream_t on) {
     Batch chain;
     chain.lanes = lanes;
     chain.tokens = 1;
@@ -186,21 +215,74 @@ int32_t run_drafts(ignis_model *model, FlashNextModel &fn, const Context &ctx, c
     chain.positions = static_cast<const int32_t *>(state.chain_positions->p) + (step - 1) * lanes;
     chain.max_visible = batch.max_visible;
     chain.rope_deltas = batch.rope_deltas;
-    if (cudaMemcpyAsync(fn.residual->p, state.chain_stack->p, stack_bytes, cudaMemcpyDeviceToDevice, stream) !=
+    if (cudaMemcpyAsync(fn.residual->p, state.chain_stack->p, stack_bytes, cudaMemcpyDeviceToDevice, on) !=
         cudaSuccess) {
       *error = std::string("the MTP chain's stacks: ") + cudaGetErrorString(cudaGetLastError());
       return -1;
     }
-    if (mtp_entries(fn, ctx, chain, chain_tokens, scratch, stream, error) != 0 || head(lanes, chain_tokens) != 0) {
+    if (mtp_entries(fn, ctx, chain, chain_tokens, scratch, on, error) != 0 ||
+        head_on(lanes, chain_tokens, chain_chances, on) != 0) {
       return -1;
     }
     if (step + 1 < k && cudaMemcpyAsync(state.chain_stack->p, fn.residual->p, stack_bytes, cudaMemcpyDeviceToDevice,
-                                        stream) != cudaSuccess) {
+                                        on) != cudaSuccess) {
       *error = std::string("the MTP chain's stacks: ") + cudaGetErrorString(cudaGetLastError());
       return -1;
     }
-    if (mtp::append_drafts(chain_tokens, lanes, k, step, drafts, stream) != 0) {
+    if (mtp::append_drafts(chain_tokens, lanes, k, step, drafts, on, chain_chances, chances, go) != 0) {
       *error = fn_last_error();
+      return -1;
+    }
+    return 0;
+  };
+  for (int32_t step = 1; step < k; ++step) {
+    if (!stops) {
+      if (chain_step(step, stream) != 0) return -1;
+      continue;
+    }
+    cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
+    cudaGraph_t graph = nullptr;
+    if (cudaStreamGetCaptureInfo(stream, &capturing, nullptr, &graph) != cudaSuccess) {
+      *error = std::string("the MTP chain's capture: ") + cudaGetErrorString(cudaGetLastError());
+      return -1;
+    }
+    const bool conditional = capturing == cudaStreamCaptureStatusActive;
+    cudaGraphConditionalHandle handle = 0;
+    if (conditional && cudaGraphConditionalHandleCreate(&handle, graph, 0, cudaGraphCondAssignDefault) != cudaSuccess) {
+      *error = std::string("the MTP chain's conditional: ") + cudaGetErrorString(cudaGetLastError());
+      return -1;
+    }
+    if (mtp::chain_decide(fn.mtp_chain, chances, lanes, k, step, go, drafts, chances, handle, conditional, stream) != 0) {
+      *error = fn_last_error();
+      return -1;
+    }
+    if (!conditional) {
+      if (chain_step(step, stream) != 0) return -1;
+      continue;
+    }
+    const cudaGraphNode_t *deps = nullptr;
+    const cudaGraphEdgeData *edges = nullptr;
+    std::size_t count = 0;
+    cudaGraphNodeParams params{};
+    params.type = cudaGraphNodeTypeConditional;
+    params.conditional.handle = handle;
+    params.conditional.type = cudaGraphCondTypeIf;
+    params.conditional.size = 1;
+    cudaGraphNode_t node = nullptr;
+    cudaGraph_t body = nullptr;
+    if (cudaStreamGetCaptureInfo(stream, &capturing, nullptr, &graph, &deps, &edges, &count) != cudaSuccess ||
+        cudaGraphAddNode(&node, graph, deps, edges, count, &params) != cudaSuccess ||
+        cudaStreamUpdateCaptureDependencies(stream, &node, nullptr, 1, cudaStreamSetCaptureDependencies) != cudaSuccess ||
+        cudaStreamBeginCaptureToGraph(state.chain_stream, params.conditional.phGraph_out[0], nullptr, nullptr, 0,
+                                      cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+      *error = std::string("the MTP chain's conditional step: ") + cudaGetErrorString(cudaGetLastError());
+      return -1;
+    }
+    const int32_t rc = chain_step(step, state.chain_stream);
+    const cudaError_t ended = cudaStreamEndCapture(state.chain_stream, &body);
+    if (rc != 0) return -1;
+    if (ended != cudaSuccess) {
+      *error = std::string("the MTP chain's conditional step: ") + cudaGetErrorString(ended);
       return -1;
     }
   }
@@ -225,7 +307,7 @@ int32_t run_commit(ignis_model *model, FlashNextModel &fn, const Context &ctx, c
     *error = std::string("the draft vocabulary's context rows: ") + fn_last_error();
     return -1;
   }
-  if (fn.mtp != nullptr && run_drafts(model, fn, ctx, sections, width, error) != 0) return -1;
+  if (fn.mtp != nullptr && run_drafts(model, fn, ctx, sections, width, window, error) != 0) return -1;
   if (verify::restore(state, sections, fn.g, width, window, slots, static_cast<const int32_t *>(fn.positions->p),
                       model->stream, error,
                       fn.rope_deltas) != 0) {
@@ -243,7 +325,10 @@ int32_t run_commit(ignis_model *model, FlashNextModel &fn, const Context &ctx, c
   const int32_t *drafts = fn.mtp != nullptr        ? static_cast<const int32_t *>(state.drafts_out->p)
                           : fn.dflash2 != nullptr ? static_cast<const int32_t *>(fn.dflash2->round.drafts->p)
                                                   : nullptr;
-  const float *chances = fn.dflash2 != nullptr ? static_cast<const float *>(fn.dflash2->chances->p) : nullptr;
+  // GitHub #833: an MTP head on a draft vocabulary states its drafts' chances too.
+  const float *chances = fn.dflash2 != nullptr                               ? static_cast<const float *>(fn.dflash2->chances->p)
+                         : fn.mtp != nullptr && fn.draft_vocab != nullptr ? static_cast<const float *>(state.chances_out->p)
+                                                                          : nullptr;
   if (fn.ngram_gate.publish_drafts(drafts, drafts == nullptr ? 0 : width * drafted, chances, model->stream) != 0) {
     *error = std::string("the mapped drafts: ") + ngram_gate_error();
     return -1;
@@ -503,7 +588,7 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
     // Every column writes its position, drafted or not, and the head's chain past them: the whole
     // window must fit.
     const uint64_t room = std::min<uint64_t>(ignis_seq_token_capacity(*seq), fn.max_context_tokens);
-    const uint32_t written = verify::written_positions(k, mtp);
+    const uint32_t written = verify::written_positions(k, drafted, mtp);
     if (seq->position + written > room) {
       return refuse("the lane has no room for the " + std::to_string(written) + " positions a verify round writes" + at +
                     "; run it in a one-token round");
@@ -724,8 +809,10 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
     }
   }
   std::vector<int32_t> next_drafts(drafts_next ? static_cast<std::size_t>(width) * drafted : 0, -1);
-  // GitHub #829: the chance the DFlash2 drafter states for each of them.
-  std::vector<float> next_chances(fn.dflash2 != nullptr ? next_drafts.size() : 0, 0.0F);
+  // GitHub #829: the chance the DFlash2 drafter states for each of them; GitHub #833: an MTP head on
+  // a draft vocabulary states them too.
+  const bool mtp_chances = mtp && fn.draft_vocab != nullptr;
+  std::vector<float> next_chances(fn.dflash2 != nullptr || mtp_chances ? next_drafts.size() : 0, 0.0F);
   // GitHub #814: what a DFlash2 load's commit reads (dflash2.h): each column's position for the append,
   // and for the next round's proposal each lane's new pending token, its new frontier, the columns
   // its room holds there (of the width's window's block, GitHub #829), and its slot.
@@ -749,9 +836,10 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
          put(in.next_valid, round.valid_columns->p, next_valid.data(), lane_bytes, "the DFlash2 valid columns") &&
          (mapped || stage(model->decode_graph_slots->p, slots.data(), lane_bytes, "the DFlash2 slots"));
   }
-  if (ok && mtp && k > 1) {
-    std::vector<int32_t> chain(static_cast<std::size_t>(k - 1) * width);
-    for (uint32_t step = 1; step < k; ++step) {
+  // GitHub #833: the chain drafts the width's window past the round's.
+  if (ok && mtp && drafted > 1) {
+    std::vector<int32_t> chain(static_cast<std::size_t>(drafted - 1) * width);
+    for (uint32_t step = 1; step < drafted; ++step) {
       for (uint64_t i = 0; i < batch_size; ++i) chain[(step - 1) * width + i] = positions[i] + committed[i] - 1 + step;
     }
     ok = put(in.chain, state.chain_positions->p, chain.data(), chain.size() * sizeof(int32_t), "the chain's positions");
@@ -777,6 +865,10 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
     ok = ok && (!mtp || check_cuda(cudaMemcpyAsync(next_drafts.data(), state.drafts_out->p,
                                                    next_drafts.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream),
                                    "reading the drafts", &error));
+    ok = ok && (!mtp_chances || check_cuda(cudaMemcpyAsync(next_chances.data(), state.chances_out->p,
+                                                           next_chances.size() * sizeof(float), cudaMemcpyDeviceToHost,
+                                                           stream),
+                                           "reading the drafts' chances", &error));
     ok = ok && (fn.dflash2 == nullptr ||
                 check_cuda(cudaMemcpyAsync(next_drafts.data(), fn.dflash2->round.drafts->p,
                                            next_drafts.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream),
@@ -820,7 +912,7 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
     }
     if (options->out_draft_chances != nullptr) {
       for (uint32_t j = 0; j < drafted; ++j) {
-        options->out_draft_chances[i * drafted + j] = fn.dflash2 != nullptr ? next_chances[i * drafted + j] : 0.0F;
+        options->out_draft_chances[i * drafted + j] = next_chances.empty() ? 0.0F : next_chances[i * drafted + j];
       }
     }
     options->out_committed_counts[i] = committed[i];

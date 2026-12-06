@@ -2104,6 +2104,21 @@ fn the_draft_column_cost_parses_from_zero_to_one() {
     }
 }
 
+/// GitHub #833: Qwen4-35B-A3B's MTP head reads a chain step's cost, the
+/// measured one unless named, 0 to 1 in thousandths, a draft setting the
+/// other models' drafters ignore.
+#[test]
+fn the_draft_step_cost_parses_from_zero_to_one() {
+    use ignis_core::speculation::MTP_CHAIN_STEP_COST_MILLI;
+    assert_eq!(config(&[]).draft_step_cost, MTP_CHAIN_STEP_COST_MILLI);
+    assert_eq!(config(&["--spec-draft-step-cost", "0.1"]).draft_step_cost, 100);
+    assert_eq!(config(&["--spec-draft-step-cost", "0"]).draft_step_cost, 0);
+    for raw in ["1.5", "-0.1", "cheap"] {
+        let err = refused(&["--spec-backend", "mtp", "--spec-draft-tokens", "3", "--spec-draft-step-cost", raw]);
+        assert!(err.contains("--spec-draft-step-cost") && err.contains(raw), "{err}");
+    }
+}
+
 /// With no window anywhere, not named and not a profile's (GitHub #733: a
 /// profile's window for the 27B is the unscoped backend's too).
 #[test]

@@ -78,6 +78,17 @@ cuda     top_merge_kernel                 kernel/src/flash_next/draft_vocab.cu #
 cuda     note_committed_kernel            kernel/src/flash_next/draft_vocab.cu # #829: a round's committed tokens into the context rows
 cuda     note_prompt_kernel               kernel/src/flash_next/draft_vocab.cu # #829: a prompt's latest tokens into the context rows
 cuda     draft_chances_kernel             kernel/src/flash_next/draft_chance.cu # #829: a DFlash2 draft's stated chance from the selector's scores
+cuda     mass_partial_kernel              kernel/src/flash_next/draft_vocab.cu # #833: a slice's softmax mass against its best
+cuda     chance_kernel                    kernel/src/flash_next/draft_vocab.cu # #833: a row's masses joined, its best's chance
+# The MTP head's step and its chain (#833 lists the file, its kernels on CUDA cores): the norms and the
+# projections' sum of its entries, the drafts handed over, the last committed entries gathered and the
+# chain's stop decided on the device.
+cuda     rms_kernel                       kernel/src/flash_next/mtp.cu  # #307: the head's RMSNorm, grouped or not
+cuda     sum_kernel                       kernel/src/flash_next/mtp.cu  # #307: the head's two projections summed in fp32
+cuda     first_drafts_kernel              kernel/src/flash_next/mtp.cu  # #307, #833: each lane's first draft, its stack and chance
+cuda     gather_last_kernel               kernel/src/flash_next/mtp.cu  # #833: each lane's last committed entry's row
+cuda     append_drafts_kernel             kernel/src/flash_next/mtp.cu  # #307, #833: a chain step's drafts and chances
+cuda     chain_decide_kernel              kernel/src/flash_next/mtp.cu  # #833: whether each lane's chain goes on
 
 # The kernels of the prompt prefill that predate the rule and stay as they are
 # (#488, parked): each leaves the list when #488 converts it.

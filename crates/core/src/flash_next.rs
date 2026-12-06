@@ -1504,7 +1504,8 @@ impl FlashNextEngine {
                 .iter()
                 .map(|&i| seqs[i].pending_token().map(|t| t as u32).ok_or("a lane has no pending token"))
                 .collect::<Result<_, _>>()?;
-            let written = if mtp { 2 * window } else { window + 1 };
+            // GitHub #833: an MTP round writes its columns and the head's chain toward the width's window.
+            let written = if mtp { window + drafted } else { window + 1 };
             let fits = active
                 .iter()
                 .all(|&i| seqs[i].stats().position + u64::from(written) <= u64::from(self.options.max_context_tokens));
