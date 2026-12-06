@@ -9,7 +9,7 @@
 - Related: https://github.com/gpillon/ignis/issues/836, https://github.com/gpillon/ignis/issues/811,
   https://github.com/gpillon/ignis/issues/810
 - Superseded by: none
-- Summary: RTX 5090, Qwen4-35B-A3B: the copy calls that staged a round's inputs, not the graph launch, held the card idle (54-82 us a launch); graphs that take their inputs from mapped memory write the same text 0.5-3.1% faster
+- Summary: RTX 5090, Qwen4-35B-A3B: the copy calls that staged a round's inputs, not the graph launch, held the card idle (54-82 us a launch); graphs that take their inputs from mapped memory decode 0.5-3.1% faster with the same bits
 
 ## Question
 
@@ -65,7 +65,8 @@ the card wait for each round's launch without a profiler, which host calls hold 
   first node, the ticket's first definition of the wait, is 3-16 us
   (0.08-0.7% of the wall) but on DFlash2's commit, 108-116 us, which went with its copies.
 - Taking the inputs from mapped memory removes 40-70 us of host calls a launch and 70-170 us of card idle; decode is
-  0.5-3.1% faster with the same text.
+  0.5-3.1% faster with the same bits: a digest of plain, MTP and DFlash2 runs at one, two and four lanes, rows staged
+  and deferred, with and without the switch, equals the build before.
 - What is left between rounds is the launch call (20-37 us a launch) and the host's own work (the scheduler, the tokens,
   the n-gram rows): the card's idle time is 1.7-2.3% of the wall after the change, against 2.8-7.5% before (under the
   switch). A round launched before its predecessor ends could take back the launch call, about 0.5-1% a round.
