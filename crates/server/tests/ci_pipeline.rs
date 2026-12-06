@@ -3,13 +3,16 @@
 //! before the tests pass; the CPU-only suite runs as shards whose count the
 //! matrix and the shard script agree on; the Linux build compiles the kernel
 //! leaf in a layer of its own; a tag with a prerelease part is published as a
-//! GitHub prerelease, never `latest` (GitHub #808).
+//! GitHub prerelease, never `latest` (GitHub #808); a tag's release notes name
+//! every format the catalog's models ship in (GitHub #841).
 //!
 //! What publishes is read off the workflow, as in fork_publishing.rs, so a
 //! publishing job added later is held to `needs: test` as it lands.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+use ignis_server::download::Catalog;
 use serde_yaml::{Mapping, Value};
 
 fn repo() -> PathBuf {
@@ -467,4 +470,39 @@ fn a_tag_with_a_prerelease_part_is_a_github_prerelease_never_latest() {
     let (is_release, is_prerelease) = (evaluate(output("is_release"), &main).to_string(), evaluate(output("prerelease"), &main).to_string());
     let needs = [("needs.version.outputs.is_release", is_release.as_str()), ("needs.version.outputs.prerelease", is_prerelease.as_str())];
     assert!(!evaluate(&latest, &needs), "main tags no image `latest`");
+}
+
+/// The notes a `v*` tag's release is published with, and the `develop`
+/// build's, name every format the built-in catalog's models ship in, the
+/// models a server is started on or switched to (a speech model and the
+/// diarizer are GGUFs, never loaded as the model): the alpha of 0.11.3
+/// printed only `.ninfer` when Qwen4-35B-A3B came as one `.ignis` file
+/// (GitHub #841).
+#[test]
+fn the_release_notes_name_every_format_the_catalogs_models_ship_in() {
+    let workflow = workflow();
+    let jobs = jobs(&workflow);
+    let tag = steps(job(jobs, "release"))
+        .into_iter()
+        .find(|step| text(step, "uses").unwrap_or("").starts_with("softprops/action-gh-release@"))
+        .and_then(|step| get(step, "with").and_then(Value::as_mapping))
+        .and_then(|with| text(with, "body"))
+        .expect("the release job publishes a body");
+    let develop = steps(job(jobs, "prerelease"))
+        .into_iter()
+        .filter_map(|step| text(step, "run"))
+        .find(|run| run.contains("## ignis development build"))
+        .expect("the prerelease job writes the develop build's notes");
+    let formats: BTreeSet<&str> = Catalog::built_in()
+        .entries()
+        .iter()
+        .filter(|entry| entry.kind.is_none())
+        .map(|entry| entry.artifact.rsplit_once('.').expect("an artifact's name has an extension").1)
+        .collect();
+    assert!(formats.contains("ninfer") && formats.contains("ignis"), "the catalog's formats: {formats:?}");
+    for (which, notes) in [("the tag's release notes", tag), ("the develop build's notes", develop)] {
+        for format in &formats {
+            assert!(notes.contains(&format!("`.{format}`")), "{which} do not name `.{format}`:\n{notes}");
+        }
+    }
 }

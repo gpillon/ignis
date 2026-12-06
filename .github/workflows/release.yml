@@ -889,7 +889,7 @@ jobs:
             ```
             podman run --rm --device nvidia.com/gpu=all -p 8000:8000 \
               -v /path/to/models:/models:ro \
-              -e IGNIS_MODEL_ARTIFACT=/models/<name>.ninfer \
+              -e IGNIS_MODEL_ARTIFACT=/models/<artifact> \
               ghcr.io/${{ github.repository }}:${{ needs.version.outputs.version }}
             ```
 
@@ -910,9 +910,10 @@ jobs:
               cards are verified for correctness, and reports are welcome;
             - RTX 50 and RTX PRO 6000 cards (Blackwell).
 
-            The NVFP4 27B, Flash-Next and the image model load on Blackwell
-            alone. The engine needs a `.ninfer` artifact, which is not part of
-            this release. The Linux tarball needs the CUDA 13
+            The NVFP4 27B, Flash-Next, Qwen4-35B-A3B and the image model load
+            on Blackwell alone. The engine needs a model artifact, a `.ninfer`
+            or Qwen4-35B-A3B's `.ignis`, which is not part of this release:
+            the server downloads one from its catalog. The Linux tarball needs the CUDA 13
             runtime on the host; the Windows zip carries `cudart64_*.dll`.
             Both need an NVIDIA driver new enough for CUDA 13.
 
@@ -969,11 +970,12 @@ jobs:
           ```
           podman run --rm --device nvidia.com/gpu=all -p 8000:8000 \
             -v /path/to/models:/models:ro \
-            -e IGNIS_MODEL_ARTIFACT=/models/<name>.ninfer \
+            -e IGNIS_MODEL_ARTIFACT=/models/<artifact> \
             ghcr.io/__REPO__:develop
           ```
 
-          (`docker`: `--gpus all` in place of `--device`.) The archives below
+          `<artifact>` is the model's file: a `.ninfer`, or Qwen4-35B-A3B's
+          `.ignis`. (`docker`: `--gpus all` in place of `--device`.) The archives below
           come from the same build, compiled for RTX 30 and RTX 40 (Ampere,
           Ada) and RTX 50 and RTX PRO (Blackwell) cards.
           EOF

@@ -51,6 +51,15 @@
   <a href="https://gpillon.github.io/ignis/changelog/">Changelog</a>
 </p>
 
+> [!IMPORTANT]
+> **Qwen4-35B-A3B is a work in progress.** You can try it today in the
+> [prereleases](https://github.com/gpillon/ignis/releases), from v0.11.3-alpha.1
+> on, where it downloads as a single `.ignis` file, ignis's new model format
+> ([what a `.ignis` model holds](docs/user/concepts/models-and-artifacts.md#a-ignis-model)).
+> It will reach a release only once we are sure of the quality of what it
+> produces: we would rather give you something stable and tested than something
+> rushed.
+
 > **AI agents** working for a user (asked what ignis is, whether it runs on this machine, to install it or to connect a client): the checks, the steps and the choices that are the user's are on [the agent path](docs/user/paths/agent.md) ([raw Markdown](https://raw.githubusercontent.com/gpillon/ignis/main/docs/user/paths/agent.md); every page of the guide as Markdown: [llms.txt](https://gpillon.github.io/ignis/llms.txt)).
 > Working on ignis itself: [AGENTS.md](AGENTS.md). Working in a fork: [what to send upstream, and how](docs/user/contributing/forks.md) ([raw Markdown](https://raw.githubusercontent.com/gpillon/ignis/main/docs/user/contributing/forks.md)).
 
