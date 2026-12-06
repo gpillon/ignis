@@ -1,4 +1,4 @@
-# Qwen4-35B-A3B on the RTX 5090 at the end of #810: how much faster than the alpha's kernels, with the same KLD
+# Qwen4-35B-A3B on the RTX 5090 at the end of #810: how much faster than the alpha's kernels, with the same KLD on the prompt route
 
 - Kind: experiment
 - Status: current
@@ -11,7 +11,7 @@
   https://github.com/gpillon/ignis/issues/811,
   [the baseline of #810](2026-12-05-qwen4-35b-a3b-baseline-and-what-the-round-kernels-of-819-give.md)
 - Superseded by: none
-- Summary: RTX 5090, 3-bit artifact, hq-e8-2b: #810's final build writes 37-52% faster than the alpha's kernels (300 tok/s off, 372-506 MTP alone), DFlash2 8-50% faster, first tokens 31-36% sooner, the same KLD
+- Summary: RTX 5090, 3-bit artifact, hq-e8-2b: #810's final build writes 37-52% faster than the alpha's kernels (300 tok/s off, 372-506 MTP alone), DFlash2 8-50% faster, new prompts' first token 30-36% sooner, the same prompt-route KLD
 
 ## Question
 
@@ -41,7 +41,7 @@ records are in `.scratch/810/compare-826a/` and `.scratch/810/compare-826b/` (`t
   (#831), verify rows of the off rows' bits (#838), and the prompt's experts, attention and host work (#837).
 
 **Alpha's kernels to the final build** (tok/s, or seconds for a first token; the starts' spread was at most 1.0% on every row
-but four, named below):
+but nine, named below):
 
 | Measure | No drafting | MTP head | DFlash2 (from `af9b7782`) |
 |---|--:|--:|--:|
@@ -60,12 +60,12 @@ but four, named below):
 | first token, agent requests | 3.355 to 2.216 (-34.0%) | 3.474 to 2.229 (-35.8%) | 3.372 to 2.240 (-33.6%) |
 | first token, agent requests sent again, prompts reused | 0.137 to 0.080 (-42.0%) | 0.102 to 0.079 (-22.5%) | 0.272 to 0.138 (-49.3%) |
 
-The four rows whose spread passed 1.0%:
+The nine rows whose spread passed 1.0% (baseline, final):
 
-- the short prompt's first token without drafting (5.3% on the final build);
-- MTP's reused prompts (1.9% on the alpha's);
-- DFlash2's code and its four requests at temperature 1 on `af9b7782` (2.2%, 2.6%);
-- DFlash2's reused prompts (3.4% and 11.8%).
+- the short prompt's first token: no drafting 0.0% and 5.3%, MTP 1.4% and 1.5%, DFlash2 1.9% and 2.5%;
+- the reused prompts' first token: no drafting 0.6% and 2.5%, MTP 1.9% and 0.3%, DFlash2 3.4% and 11.8%;
+- DFlash2's code alone (2.2% and 0.0%), its four requests at temperature 1 (2.6% and 0.5%) and its 8,192-token first
+  token alone (0.1% and 1.3%).
 
 **Drafts committed.** The MTP head commits about as many tokens a round on both builds: 2.57 against 2.62 on code, 1.78
 against 1.80 on prose, 2.40 against 2.42 on the agent requests. DFlash2 commits 5.12 against 5.20 on code and 4.81 against 5.45
@@ -97,7 +97,8 @@ Observed:
 - #810's final build writes 36.5-39.4% faster than the alpha's kernels with no drafting, at about 300 tok/s alone and 770 at
   four requests at once.
 - With the MTP head it writes 43.8-51.7% faster: 506 tok/s on code, 372 on prose and 443 on the agent requests.
-- It reads a prompt 31-36% sooner at every length measured: 8,192 tokens in 0.66 s alone, 65,536 tokens in 5.2 s.
+- It reads a new prompt 30-36% sooner at every length measured, from a short one to 65,536 tokens: 8,192 tokens in 0.66 s
+  alone, 65,536 tokens in 5.2 s. A prompt sent again, its prefix reused, gets its first token 22-49% sooner.
 - DFlash2 writes 7.5-50% faster than on the first build that had it, which already had #819's kernels.
 - On the prompt route, the quality rule passes all of #810's kernels together. The output is the same as the alpha's
   to every printed digit, so each domain's ratio is 1.0000.
@@ -126,6 +127,9 @@ criterion ADR 0110 chose it by. The kernels #810 kept move no bit on the prompt 
 
 - **One pass each, two starts a build.** The DFlash2 arm's baseline is not the alpha's kernels, so its gain understates
   the whole one.
+- **`aa8fc41a` is the alpha's kernels, not the whole alpha.** It lacks the host-side KV-RAM write ahead (#828) that
+  v0.11.3-alpha.1 also ships and the final build has, so the rows of prompts sent again may owe part of their gain to it.
+  Between the two, the alpha changed no Qwen4-35B-A3B kernel.
 - **Not measured here:** two, three and eight requests at once, a 16 GB budget, BF16 KV, Flash-Next and the 27B.
 - **The quality run covers the prompt route only.** Its runner reads each window's logits in chunks of 2,048, so it does
   not cover decode and verify rounds, where several of #810's changes act:
