@@ -3,9 +3,10 @@
 // over 1 to 4 lanes, each row's list the checkpoint's selection shape at a context of 2K, 8K, 32K or 128K tokens,
 // read from BF16 pages (the BF16 KV route) or by list index from the hq-e8-2b route's decoded rows. A sample
 // from the pages is one call after the L2 cache is flushed, as a round finds a layer's pages after the rest of
-// the model has streamed through it; one by index is kByIndexCalls calls back to back after its rows are
-// written again, as the hq decode leaves them hot just before the attention reads them, timed together so that
-// the card's event clock (it steps about 2 us on the RTX 5090) is a small part of the time. Prints the call's
+// the model has streamed through it; one by index is a CUDA graph of kByIndexCalls calls, as a round runs
+// them, replayed after its rows are written again, as the hq decode leaves them hot just before the attention
+// reads them, timed together so that the card's event clock (it steps about 2 us on the RTX 5090) is a small
+// part of the time and the host's launches none of it. Prints the call's
 // splits, the median and the mean of the middle 80% of a call's time, and the 10th and 90th percentiles.
 //   ignis_kernel_flash_next_sparse_bench [flash-next|qwen4-35b-a3b] [samples]
 
@@ -156,6 +157,18 @@ int main(int argc, char **argv) {
         const sp::KvSource &kv = source == 0 ? paged : by_index;
         const std::size_t rows_bytes = static_cast<std::size_t>(rows) * width * kKvHeads * kHd * 2;
         std::vector<double> us;
+        cudaGraphExec_t calls_graph = nullptr;
+        if (source == 1) {
+          cudaGraph_t graph = nullptr;
+          MOE_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+          for (int c = 0; c < kByIndexCalls; ++c) {
+            SP_OK(sp::attend(g, kv, batch, q.as<__nv_bfloat16>(), selection, out.as<__nv_bfloat16>(), partials.p,
+                             stream));
+          }
+          MOE_CUDA(cudaStreamEndCapture(stream, &graph));
+          MOE_CUDA(cudaGraphInstantiate(&calls_graph, graph, 0));
+          MOE_CUDA(cudaGraphDestroy(graph));
+        }
         for (int i = 0; i < samples + 3; ++i) {
           MOE_CUDA(cudaMemsetAsync(flush.p, i & 0xFF, flush.bytes, stream));
           if (source == 1) {
@@ -164,9 +177,11 @@ int main(int argc, char **argv) {
           }
           const int calls = source == 0 ? 1 : kByIndexCalls;
           MOE_CUDA(cudaEventRecord(start, stream));
-          for (int c = 0; c < calls; ++c) {
+          if (source == 0) {
             SP_OK(sp::attend(g, kv, batch, q.as<__nv_bfloat16>(), selection, out.as<__nv_bfloat16>(), partials.p,
                              stream));
+          } else {
+            MOE_CUDA(cudaGraphLaunch(calls_graph, stream));
           }
           MOE_CUDA(cudaEventRecord(stop, stream));
           MOE_CUDA(cudaEventSynchronize(stop));
@@ -174,6 +189,7 @@ int main(int argc, char **argv) {
           MOE_CUDA(cudaEventElapsedTime(&ms, start, stop));
           if (i >= 3) us.push_back(1000.0 * ms / calls);
         }
+        if (calls_graph != nullptr) MOE_CUDA(cudaGraphExecDestroy(calls_graph));
         std::printf("  %-14s %-12s ctx %6d  %d x %d = %d rows  splits %3d  median %7.2f us  mean %7.2f  p10 %7.2f  "
                     "p90 %7.2f\n",
                     model->name, source == 0 ? "bf16-pages" : "hq-by-index", context, shape.lanes, shape.tokens,
