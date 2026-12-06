@@ -33,6 +33,8 @@ enum class Fusion : int32_t {
   Route,    // step 5: the router's select inside residency's demand resolve   IGNIS_FN_ROUTE_FUSED
   Qsa,      // step 6: one grouped GEMV for q, k, v; the gate in the combine   IGNIS_FN_QSA_FUSED
   Staging,  // step 7: a round's input copies from page-locked memory          IGNIS_FN_STAGING_FUSED
+            //   (an eager round's: since GitHub #836 a decode graph takes its inputs itself and
+            //   queues no copy, round_inputs.h)
   kCount
 };
 

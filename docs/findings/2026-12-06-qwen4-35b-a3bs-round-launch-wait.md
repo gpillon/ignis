@@ -45,8 +45,10 @@ the card wait for each round's launch without a profiler, which host calls hold 
   page-locked mapped block the host writes in place (`kernel/src/flash_next/round_inputs.h`), the same bytes into the
   same buffers. One lane: card first copy to first node 15 / 18 / 17 / 17 / 16 us (off; MTP pass, commit; DFlash2 pass,
   commit), host copies 11-14 us, the launch call 20-30 us.
-- Speed, switch off, before (A) against after (C), mirrored A C C A, the same prompts, seconds a phase (greedy texts the
-  same):
+- Speed, switch off, before (A) against after (C), mirrored A C C A, the same prompts, seconds a phase. The greedy
+  answers are the same in all four starts at one lane; at two and four lanes one start of either build differs from the
+  other three on a few answers, whichever build it is: the rounds the lanes share depend on when each request comes,
+  and before #831 the attention's split followed a round's width.
 
 | arm | one lane | two at once | four at once |
 |---|--:|--:|--:|
@@ -59,8 +61,8 @@ the card wait for each round's launch without a profiler, which host calls hold 
 ## Conclusion
 
 - Without a profiler the graph launch call is 17-31 us, not 106-164: the profiler's trace inflates it. What held the card
-  was the copy calls that staged a round's inputs, 6 to 11 a launch at about 9 us each, which the driver hands the card
-  with the graph. The copies' end to the graph's first node, the ticket's first definition of the wait, is 3-16 us
+  was the copy calls that staged a round's inputs, 6 to 11 a launch at about 9 us each. The copies' end to the graph's
+  first node, the ticket's first definition of the wait, is 3-16 us
   (0.08-0.7% of the wall) but on DFlash2's commit, 108-116 us, which went with its copies.
 - Taking the inputs from mapped memory removes 40-70 us of host calls a launch and 70-170 us of card idle; decode is
   0.5-3.1% faster with the same text.
