@@ -712,7 +712,8 @@ int main() {
 
   // ---- keys -----------------------------------------------------------------------------------
   // GitHub #837: the indexer's state writes alone. {first lane, lanes, tokens a lane, layer, axis
-  // records}; each case from the saved store, run's store against run_keys'.
+  // records}; each case from the saved store, run's store against run_keys'. Every copy and fill on
+  // g_stream, which does not wait for the legacy stream's work, as the calls run there.
   {
     struct KeysCase {
       int lane, lanes, tokens, layer;
@@ -721,6 +722,7 @@ int main() {
     const KeysCase cases[] = {{2, 1, 300, 0, false}, {1, 1, 37, 1, false}, {5, 1, 10, 0, true},
                               {3, 1, 6, 1, true},    {0, 3, 1, 0, false}};
     std::vector<uint8_t> before(store.bytes);
+    CUDA_OK(cudaStreamSynchronize(g_stream));
     CUDA_OK(cudaMemcpy(before.data(), store.saved, store.bytes, cudaMemcpyDeviceToHost));
     for (const KeysCase &c : cases) {
       const int rows = c.lanes * c.tokens;
@@ -728,7 +730,7 @@ int main() {
       int32_t max_visible = 0;
       for (int i = 0; i < kMaxLanes; ++i) positions[static_cast<std::size_t>(i)] = kFirst[i];
       for (int i = c.lane; i < c.lane + c.lanes; ++i) max_visible = std::max(max_visible, kFirst[i] + c.tokens);
-      CUDA_OK(cudaMemcpy(d_positions, positions.data(), kMaxLanes * 4, cudaMemcpyHostToDevice));
+      CUDA_OK(cudaMemcpyAsync(d_positions, positions.data(), kMaxLanes * 4, cudaMemcpyHostToDevice, g_stream));
       fn::Batch batch;
       batch.lanes = c.lanes;
       batch.tokens = c.tokens;
@@ -749,8 +751,8 @@ int main() {
                                 std::to_string(kFirst[c.lane]) + (c.axis_records ? ", axis records" : "");
       std::vector<uint8_t> after[2];
       for (int only_keys = 0; only_keys < 2; ++only_keys) {
-        CUDA_OK(cudaMemcpy(store.base, store.saved, store.bytes, cudaMemcpyDeviceToDevice));
-        CUDA_OK(cudaMemset(scratch.base(), 0xFF, scratch.capacity()));
+        CUDA_OK(cudaMemcpyAsync(store.base, store.saved, store.bytes, cudaMemcpyDeviceToDevice, g_stream));
+        CUDA_OK(cudaMemsetAsync(scratch.base(), 0xFF, scratch.capacity(), g_stream));
         const fn::IndexerWeights &iw = w[static_cast<std::size_t>(c.layer)].indexer;
         const int32_t rc = only_keys ? ix::run_keys(g, paged, rope, c.layer, iw, batch, x, scratch, g_stream)
                                      : ix::run(g, paged, rope, c.layer, iw, batch, x, selection, scratch, g_stream);
@@ -764,7 +766,8 @@ int main() {
       CUDA_OK(cudaFree(x));
       CUDA_OK(cudaFree(tokens));
     }
-    CUDA_OK(cudaMemcpy(store.base, store.saved, store.bytes, cudaMemcpyDeviceToDevice));
+    CUDA_OK(cudaMemcpyAsync(store.base, store.saved, store.bytes, cudaMemcpyDeviceToDevice, g_stream));
+    CUDA_OK(cudaStreamSynchronize(g_stream));
     std::printf("test_flash_next_qsa_half (%s): keys compared\n", test_geometry::kModel);
   }
 
