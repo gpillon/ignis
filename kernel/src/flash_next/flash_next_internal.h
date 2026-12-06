@@ -453,6 +453,11 @@ int32_t fn_indexer_select(const Context &ctx, int32_t attn_ordinal, const Indexe
                           ninfer::DeviceArena &scratch, cudaStream_t stream);
 // The scores need the visibility bound: fp32 per row per complete block.
 std::size_t fn_indexer_select_scratch_bytes(const Geometry &g, int32_t rows, int32_t max_visible);
+// GitHub #837: fn_indexer_select's state update alone, the section left exactly as it leaves it,
+// for a call whose selection nobody reads (the MTP head's prompt entries). Its scratch is within
+// fn_indexer_select_scratch_bytes.
+int32_t fn_indexer_keys(const Context &ctx, int32_t attn_ordinal, const IndexerWeights &w, const Batch &batch,
+                        const void *x, ninfer::DeviceArena &scratch, cudaStream_t stream);
 
 // [S2] One QSA layer's attention sublayer: q/gate, k, v projections, q/k
 // norms, rope on the first rotary_dim of each head, the new K/V appended to
@@ -467,6 +472,11 @@ int32_t fn_qsa_attention(const Context &ctx, int32_t attn_ordinal, const QsaWeig
 // `listed_rows`: the rows a decode or verify call decodes its listed hq rows for (at most `rows`):
 // a decode round's lanes or a verify round's columns, the load's widest.
 std::size_t fn_qsa_attention_scratch_bytes(const Geometry &g, int32_t rows, int32_t listed_rows);
+// GitHub #837: fn_qsa_attention's state update alone -- the k and v projections, the k norm and
+// rope, the append -- the section left exactly as it leaves it, for a call whose output nobody
+// reads (the MTP head's prompt entries). Its scratch is within fn_qsa_attention_scratch_bytes.
+int32_t fn_qsa_keys(const Context &ctx, int32_t attn_ordinal, const QsaWeights &w, const Batch &batch,
+                    const void *x, ninfer::DeviceArena &scratch, cudaStream_t stream);
 
 // [S4] Adds the n-gram embedding to every stream of `hidden` (BF16
 // [rows][streams * hidden], before layer ngram_layer's attention mix):

@@ -14,8 +14,12 @@ namespace ignis::flash_next {
 
 namespace indexer {
 
-int32_t run(const Geometry &g, const Paged &paged, const Rope &rope, int32_t attn_ordinal, const IndexerWeights &w,
-            const Batch &batch, const void *x, Selection &out, ninfer::DeviceArena &scratch, cudaStream_t stream) {
+namespace {
+
+// run's body: with `out`, select after the keys; without, the keys alone (run_keys).
+int32_t keys_then_select(const Geometry &g, const Paged &paged, const Rope &rope, int32_t attn_ordinal,
+                         const IndexerWeights &w, const Batch &batch, const void *x, Selection *out,
+                         ninfer::DeviceArena &scratch, cudaStream_t stream) {
   namespace ix = indexer;
   if (const ix::Status st = ix::check_geometry(g)) {
     fn_set_error(st);
@@ -48,7 +52,7 @@ int32_t run(const Geometry &g, const Paged &paged, const Rope &rope, int32_t att
   }
 
   ix::Status st = ix::append_keys(g, paged, rope, w.k_norm, batch, qk, stream);
-  if (st == nullptr) st = ix::select(g, paged, rope, w.q_norm, batch, qk, out, scratch, stream);
+  if (st == nullptr && out != nullptr) st = ix::select(g, paged, rope, w.q_norm, batch, qk, *out, scratch, stream);
   if (st != nullptr) {
     fn_set_error(st);
     return -1;
@@ -56,28 +60,59 @@ int32_t run(const Geometry &g, const Paged &paged, const Rope &rope, int32_t att
   return 0;
 }
 
+}  // namespace
+
+int32_t run(const Geometry &g, const Paged &paged, const Rope &rope, int32_t attn_ordinal, const IndexerWeights &w,
+            const Batch &batch, const void *x, Selection &out, ninfer::DeviceArena &scratch, cudaStream_t stream) {
+  return keys_then_select(g, paged, rope, attn_ordinal, w, batch, x, &out, scratch, stream);
+}
+
+int32_t run_keys(const Geometry &g, const Paged &paged, const Rope &rope, int32_t attn_ordinal, const IndexerWeights &w,
+                 const Batch &batch, const void *x, ninfer::DeviceArena &scratch, cudaStream_t stream) {
+  return keys_then_select(g, paged, rope, attn_ordinal, w, batch, x, nullptr, scratch, stream);
+}
+
 }  // namespace indexer
+
+namespace {
+
+// The load's checks before fn_indexer_select or fn_indexer_keys reads its section: true, or false
+// with fn_set_error.
+bool section_ready(const Context &ctx, int32_t attn_ordinal) {
+  namespace ix = indexer;
+  if (const ix::Status st = ix::check_geometry(ctx.g)) {
+    fn_set_error(st);
+    return false;
+  }
+  if (ctx.pool == nullptr || ctx.indexer == nullptr) {
+    fn_set_error("fn_indexer_select: no seq pool or indexer sections");
+    return false;
+  }
+  const IndexerLayerState &state = ctx.indexer[attn_ordinal];
+  if (state.blocks_per_page != ix::kBlocksPerPage) {
+    fn_set_error("fn_indexer_select: indexer pages hold 16 blocks of 4 tokens");
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
 
 int32_t fn_indexer_select(const Context &ctx, int32_t attn_ordinal, const IndexerWeights &w,
                           const Batch &batch, const void *x, Selection &out,
                           ninfer::DeviceArena &scratch, cudaStream_t stream) {
   namespace ix = indexer;
-  const Geometry &g = ctx.g;
-  if (const ix::Status st = ix::check_geometry(g)) {
-    fn_set_error(st);
-    return -1;
-  }
-  if (ctx.pool == nullptr || ctx.indexer == nullptr) {
-    fn_set_error("fn_indexer_select: no seq pool or indexer sections");
-    return -1;
-  }
-  const IndexerLayerState &state = ctx.indexer[attn_ordinal];
-  if (state.blocks_per_page != ix::kBlocksPerPage) {
-    fn_set_error("fn_indexer_select: indexer pages hold 16 blocks of 4 tokens");
-    return -1;
-  }
-  return ix::run(g, ix::paged_of(ctx, attn_ordinal), ix::rope_from(ctx.rope), attn_ordinal, w, batch, x, out, scratch,
-                 stream);
+  if (!section_ready(ctx, attn_ordinal)) return -1;
+  return ix::run(ctx.g, ix::paged_of(ctx, attn_ordinal), ix::rope_from(ctx.rope), attn_ordinal, w, batch, x, out,
+                 scratch, stream);
+}
+
+int32_t fn_indexer_keys(const Context &ctx, int32_t attn_ordinal, const IndexerWeights &w, const Batch &batch,
+                        const void *x, ninfer::DeviceArena &scratch, cudaStream_t stream) {
+  namespace ix = indexer;
+  if (!section_ready(ctx, attn_ordinal)) return -1;
+  return ix::run_keys(ctx.g, ix::paged_of(ctx, attn_ordinal), ix::rope_from(ctx.rope), attn_ordinal, w, batch, x,
+                      scratch, stream);
 }
 
 namespace indexer {

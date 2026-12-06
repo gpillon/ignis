@@ -147,6 +147,11 @@ std::size_t select_scratch_bytes(const Geometry &g, int32_t rows, int32_t max_vi
 // -1 with fn_set_error. Its scratch is fn_indexer_select_scratch_bytes.
 int32_t run(const Geometry &g, const Paged &paged, const Rope &rope, int32_t attn_ordinal, const IndexerWeights &w,
             const Batch &batch, const void *x, Selection &out, ninfer::DeviceArena &scratch, cudaStream_t stream);
+// [indexer_entry.cu] GitHub #837: run's state writes alone -- the projection, a verify call's records
+// and append_keys, the section left exactly as run leaves it -- for a call whose selection nobody
+// reads (fn_indexer_keys). 0, or -1 with fn_set_error; scratch: the projection's rows.
+int32_t run_keys(const Geometry &g, const Paged &paged, const Rope &rope, int32_t attn_ordinal, const IndexerWeights &w,
+                 const Batch &batch, const void *x, ninfer::DeviceArena &scratch, cudaStream_t stream);
 // [indexer_entry.cu] Attention layer `attn_ordinal`'s indexer section of a load's seq pool.
 Paged paged_of(const Context &ctx, int32_t attn_ordinal);
 

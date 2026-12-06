@@ -295,6 +295,25 @@ int32_t layer(const Context &ctx, int32_t attention_ordinal, const MtpWeights &w
   return 0;
 }
 
+int32_t keys(const Context &ctx, int32_t attention_ordinal, const MtpWeights &w, const Batch &batch, const Buffers &b,
+             ninfer::DeviceArena &scratch, cudaStream_t stream) {
+  const LayerWeights &l = w.layer;
+  const auto fail = [](const std::string &what, const char *detail) {
+    fn_set_error("mtp keys: " + what + ": " + detail);
+    return -1;
+  };
+  if (fn_hc_mix(ctx.g, l.attn_hc, b.residual, batch.rows(), b.x, b.inj, scratch, stream) != 0) {
+    return fail("attention mix", fn_last_error());
+  }
+  if (fn_indexer_keys(ctx, attention_ordinal, l.qsa.indexer, batch, b.x, scratch, stream) != 0) {
+    return fail("indexer", fn_last_error());
+  }
+  if (fn_qsa_keys(ctx, attention_ordinal, l.qsa, batch, b.x, scratch, stream) != 0) {
+    return fail("attention", fn_last_error());
+  }
+  return 0;
+}
+
 int32_t argmax(const Geometry &g, const void *logits, int32_t rows, int32_t *out, cudaStream_t stream) {
   try {
     const ninfer::Tensor all(const_cast<void *>(logits), ninfer::DType::BF16, {g.vocab, rows, 1, 1});

@@ -640,9 +640,9 @@ int32_t fn_moe_experts_decode(const void *x, uint32_t rows, const int32_t *ids, 
   return 0;
 }
 
-int32_t mtp_entries(FlashNextModel &fn, const Context &ctx, const Batch &batch, const int32_t *tokens,
-                    ninfer::DeviceArena &scratch, cudaStream_t stream, std::string *error,
-                    const std::vector<MediaRun> *media, const int32_t *last) {
+namespace {
+
+mtp::Buffers mtp_buffers(FlashNextModel &fn) {
   mtp::Buffers b;
   b.residual = fn.residual->p;
   b.x = fn.x->p;
@@ -656,9 +656,30 @@ int32_t mtp_entries(FlashNextModel &fn, const Context &ctx, const Batch &batch, 
   b.router_logits = static_cast<float *>(fn.router_logits->p);
   b.shared_h = fn.shared_h->p;
   b.shared_out = static_cast<float *>(fn.shared_out->p);
+  return b;
+}
+
+}  // namespace
+
+int32_t mtp_entries(FlashNextModel &fn, const Context &ctx, const Batch &batch, const int32_t *tokens,
+                    ninfer::DeviceArena &scratch, cudaStream_t stream, std::string *error,
+                    const std::vector<MediaRun> *media, const int32_t *last) {
+  const mtp::Buffers b = mtp_buffers(fn);
   if (mtp::combine(fn.g, *fn.mtp, fn.weights->embed, tokens, batch, b, scratch, stream, media) != 0 ||
       mtp::layer(ctx, attention_layers(fn), *fn.mtp, static_cast<const ignis_moe_slot *>(fn.mtp_slots->p), batch, b,
                  scratch, stream, last) != 0) {
+    *error = std::string("the MTP head: ") + fn_last_error();
+    return -1;
+  }
+  return 0;
+}
+
+int32_t mtp_prompt_entries(FlashNextModel &fn, const Context &ctx, const Batch &batch, const int32_t *tokens,
+                           ninfer::DeviceArena &scratch, cudaStream_t stream, std::string *error,
+                           const std::vector<MediaRun> *media) {
+  const mtp::Buffers b = mtp_buffers(fn);
+  if (mtp::combine(fn.g, *fn.mtp, fn.weights->embed, tokens, batch, b, scratch, stream, media) != 0 ||
+      mtp::keys(ctx, attention_layers(fn), *fn.mtp, batch, b, scratch, stream) != 0) {
     *error = std::string("the MTP head: ") + fn_last_error();
     return -1;
   }
@@ -1426,8 +1447,8 @@ int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq
         // an image placeholder embeds the vision row the trunk took for it (ADR 0087).
         batch.rope_positions = trunk.rope_positions;
         batch.rope_deltas = trunk.rope_deltas;
-        if (mtp_entries(fn, views.ctx, batch, next, *model->scratch, stream, &error,
-                        head_media.empty() ? nullptr : &head_media) != 0) {
+        if (mtp_prompt_entries(fn, views.ctx, batch, next, *model->scratch, stream, &error,
+                               head_media.empty() ? nullptr : &head_media) != 0) {
           return false;
         }
       }

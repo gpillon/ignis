@@ -248,6 +248,24 @@ Status prepare(const Geometry &g, const indexer::Rope &rope, const void *q_norm,
   return launched("qsa prepare: launch failed");
 }
 
+namespace {
+
+// GitHub #837: prepare's key heads alone -- the same kernel instantiated with no query heads, so
+// each key head's warp runs prepare's code on the same inputs.
+Status prepare_keys(const indexer::Rope &rope, const void *k_norm, const Batch &batch, float eps, __nv_bfloat16 *k,
+                    cudaStream_t stream) {
+  if (batch.rows() <= 0 || batch.positions == nullptr) return "qsa prepare: an empty batch or no positions";
+  if (batch.rope_positions != nullptr && batch.rope_deltas != nullptr) {
+    return "qsa prepare: a batch rotates at a span's three axes or at a rope delta, not both";
+  }
+  PrepareArgs a{rope, nullptr, static_cast<const __nv_bfloat16 *>(k_norm), batch.positions, batch.rope_positions,
+                batch.rope_deltas, batch.rows(), batch.tokens, eps, nullptr, nullptr, k};
+  prepare_kernel<0><<<batch.rows(), kKvHeads * 32, 0, stream>>>(a);
+  return launched("qsa prepare (keys): launch failed");
+}
+
+}  // namespace
+
 Status append(const Geometry &g, const Kv &kv, const Batch &batch, const __nv_bfloat16 *k,
               const __nv_bfloat16 *v, cudaStream_t stream) {
   (void)g;
@@ -399,6 +417,44 @@ int32_t run(const Geometry &g, const Kv &kv, const indexer::Rope &rope, const Qs
   }
 }
 
+int32_t run_keys(const Geometry &g, const Kv &kv, const indexer::Rope &rope, const QsaWeights &w, const Batch &batch,
+                 const void *x, ninfer::DeviceArena &scratch, cudaStream_t stream) {
+  auto fail = [](const std::string &what) {
+    fn_set_error("fn_qsa_keys: " + what);
+    return -1;
+  };
+  if (const Status st = check_geometry(g)) return fail(st);
+  const int32_t rows = batch.rows();
+  if (rows <= 0 || x == nullptr) return fail("an empty batch or null activations");
+  if (!shaped(w.k_proj, kKvWidth, g.hidden) || !shaped(w.v_proj, kKvWidth, g.hidden) || w.k_norm == nullptr) {
+    return fail("a weight is missing or has the wrong shape");
+  }
+  try {
+    auto scope = scratch.scope();
+    const auto r = static_cast<std::size_t>(rows) * sizeof(__nv_bfloat16);
+    auto *k = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(r * kKvWidth).data);
+    auto *v = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(r * kKvWidth).data);
+    // run's choice of launch, so each projection takes the route run's takes (a grouped segment is
+    // written as its own launch would write it: ignis_fp8_linear.h).
+    const auto fp8 = [](const Linear &l) { return l.format == WeightFormat::Fp8RowScale; };
+    if (fused(Fusion::Qsa) && rows <= IGNIS_FP8_GEMV_MAX_TOKENS && fp8(w.q_proj) && fp8(w.k_proj) && fp8(w.v_proj)) {
+      const ignis_fp8_segment segments[2] = {{w.k_proj.data, static_cast<uint32_t>(kKvWidth), k},
+                                             {w.v_proj.data, static_cast<uint32_t>(kKvWidth), v}};
+      if (fn_linear_grouped(segments, 2, g.hidden, x, rows, stream) != 0) {
+        return fail(std::string("the grouped projections: ") + fn_last_error());
+      }
+    } else if (fn_linear(w.k_proj, x, rows, k, false, scratch, stream) != 0 ||
+               fn_linear(w.v_proj, x, rows, v, false, scratch, stream) != 0) {
+      return -1;
+    }
+    if (const Status st = prepare_keys(rope, w.k_norm, batch, g.rms_norm_eps, k, stream)) return fail(st);
+    if (const Status st = append(g, kv, batch, k, v, stream)) return fail(st);
+    return 0;
+  } catch (const std::exception &e) {
+    return fail(e.what());
+  }
+}
+
 std::string pool_kv(const Context &ctx, int32_t attn_ordinal, Kv *kv) {
   ignis_seq_pool *pool = ctx.pool;
   if (pool == nullptr) return "no seq pool";
@@ -442,6 +498,16 @@ int32_t fn_qsa_attention(const Context &ctx, int32_t attn_ordinal, const QsaWeig
     return -1;
   }
   return qsa::run(ctx.g, kv, indexer::rope_from(ctx.rope), w, batch, x, selection, y, scratch, stream);
+}
+
+int32_t fn_qsa_keys(const Context &ctx, int32_t attn_ordinal, const QsaWeights &w, const Batch &batch, const void *x,
+                    ninfer::DeviceArena &scratch, cudaStream_t stream) {
+  qsa::Kv kv;
+  if (const std::string why = qsa::pool_kv(ctx, attn_ordinal, &kv); !why.empty()) {
+    fn_set_error("fn_qsa_keys: " + why);
+    return -1;
+  }
+  return qsa::run_keys(ctx.g, kv, indexer::rope_from(ctx.rope), w, batch, x, scratch, stream);
 }
 
 // The activations, the widest hq decode a dense, decode or verify call makes (dense_threshold()

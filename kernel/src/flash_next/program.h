@@ -246,6 +246,13 @@ void advance_frontiers(ignis_seq *seq, uint32_t tokens);
 int32_t mtp_entries(FlashNextModel &fn, const Context &ctx, const Batch &batch, const int32_t *tokens,
                     ninfer::DeviceArena &scratch, cudaStream_t stream, std::string *error,
                     const std::vector<MediaRun> *media = nullptr, const int32_t *last = nullptr);
+// GitHub #837: a prompt chunk's head entries, whose S' nothing reads (a verify round runs the head
+// again on its own columns; a decode round's forward overwrites the residual): mtp_entries' combine,
+// then only the writes to the head's section (mtp::keys), which it leaves as mtp_entries does. The
+// residual is left as the combine leaves it.
+int32_t mtp_prompt_entries(FlashNextModel &fn, const Context &ctx, const Batch &batch, const int32_t *tokens,
+                           ninfer::DeviceArena &scratch, cudaStream_t stream, std::string *error,
+                           const std::vector<MediaRun> *media = nullptr);
 
 // The verify round (spec flash-next/07, speculative.cu): ignis_program_decode with a speculative
 // window on a load with one, after program_decode's own checks. `source` as program_decode's: every
