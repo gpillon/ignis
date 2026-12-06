@@ -50,6 +50,6 @@ the whole window). The rule and its acceptance by stated chance are `crates/core
 - **For the MTP head, another open-source engine's cut**: one more draft while the product of the drafts' acceptances,
   read from a table by probability bin, stays above a constant (0.35 there, lowered per request as its drafts are
   taken). Replayed on the head's own drafts at the measured costs it is 0.6% slower to 0.4% faster than drafting
-  2 every round, where the costs' rule is 1.8-1.9% faster (#833's finding): it reads no cost, and the head's
-  first drafts, 80% taken, are cut by it where they pay. It stays a measurement's arm
+  2 every round, where the costs' rule is 1.7% faster at the shipped costs (#833's finding): it reads no cost, and
+  the head's first drafts, 80% taken, are cut by it where they pay. It stays a measurement's arm
   (`ignis_model_load_options::mtp_chain_threshold`).

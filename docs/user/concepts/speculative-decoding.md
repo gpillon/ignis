@@ -576,7 +576,7 @@ RTX 5090), up to its window, and verifies the drafts that pay as DFlash2 does.
 The head's first draft is taken about 80% of the time and its second about half
 as often after it, so most rounds draft and verify two, and a round whose first
 draft is unsure stops at one. Replayed on the head's own drafts at the costs
-measured on the RTX 5090, that writes about 2% more tokens a second than two
+measured on the RTX 5090, that writes about 1.7% more tokens a second than two
 drafts every round, where a third draft every round is slower than two (a
 3-draft window drafts it only where it pays). Two requests or more at once
 draft the window, as before. A `--spec-draft-column-cost` of `0` drafts and
