@@ -38,13 +38,15 @@ the card wait for each round's launch without a profiler, which host calls hold 
 | MTP | pass / commit | 179 / 29 | 13 / 7 | 71 / 28 | 25 / 17 |
 | DFlash2 | pass / commit | 188 / 169 | 16 / 116 | 82 / 62 | 31 / 21 |
 
-- The switch itself costs 1.5-3% of decode (two starts with and two without, mirrored): its event records change when
-  the driver submits. The host's copy calls are not the instrument's: a capture of the host's calls with the switch off
-  (Nsight Systems' API trace) gives 6 copy calls and 53-61 us a launch, as above.
+- The switch itself costs the build before 1.5-3% of decode (mirrored starts with and without it: MTP two of each,
+  drafting off and DFlash2 one timed start each, the other void); the build after pays less, 0.8-1.1% at
+  one lane. The host's copy calls are not the instrument's: a capture of the host's calls with the switch off (Nsight
+  Systems' API trace) gives 6 copy calls and 53-61 us a launch, as above.
 - After: the round's, the pass's and the commit's graphs take their inputs with one kernel at their head from a
   page-locked mapped block the host writes in place (`kernel/src/flash_next/round_inputs.h`), the same bytes into the
   same buffers. One lane: card first copy to first node 15 / 18 / 17 / 17 / 16 us (off; MTP pass, commit; DFlash2 pass,
-  commit), host copies 11-14 us, the launch call 20-30 us.
+  commit), the host's time before the launch call 11-14 us (no copy left: the clock's own opening event), the launch
+  call 20-30 us.
 - Speed, switch off, before (A) against after (C), mirrored A C C A, the same prompts, seconds a phase. The greedy
   answers are the same in all four starts at one lane; at two and four lanes one start of either build differs from the
   other three on a few answers, whichever build it is: the rounds the lanes share depend on when each request comes,

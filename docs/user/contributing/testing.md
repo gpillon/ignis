@@ -201,7 +201,8 @@ the other. They are no configuration fields: `GET /v1/config` and
   that records an event), by kind, how many there were, the GPU's time from
   the round's first input copy to the graph's first node and of it from the
   copies' end, and the host's time in the copies', the launch's and the
-  queue's flush's calls. There,
+  queue's flush's calls (a graph that takes its inputs from mapped memory
+  queues no copy: what is left there is the clock's own opening event). There,
   with part of the table in RAM, a decode round's n-gram rows are gathered
   inside the call, after its graph's launch (GitHub #820): their parts overlap
   the GPU's first layers, the GPU's wait for them at the n-gram gate counts as
