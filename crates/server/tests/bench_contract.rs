@@ -223,7 +223,9 @@ mod qwen4_compare {
         assert_eq!(marks.len(), 1);
         assert_eq!((marks[0].mark.as_str(), marks[0].unix_us), ("first_token", 1_700_000_000_000_000));
         let names: Vec<&str> = marks[0].parts.keys().map(String::as_str).collect();
-        let mut known: Vec<&str> = PARTS.iter().map(|p| p.0).collect();
+        // GitHub #836: `launch` is not a part the clock counts; the line gives
+        // it beside the parts, from the GPU's own clock.
+        let mut known: Vec<&str> = PARTS.iter().map(|p| p.0).filter(|p| *p != "launch").collect();
         known.sort_unstable();
         assert_eq!(names, known, "every part the server counts is an item of the bench's budget");
         assert!(marks[0].parts["ngram_disk"] >= 2_000, "{:?}", marks[0]);
