@@ -211,7 +211,7 @@ int32_t ignis_moe_plan_bytes(const struct ignis_moe_geometry *geometry, uint32_t
  * tokens `x` must be 16-byte aligned (the staged kernel copies it 16 bytes at a time; an
  * unaligned `x` is refused). Prefill route: 1..prefill_tokens tokens;
  * they are grouped by expert on the device and each projection family runs as one launch over
- * all experts. */
+ * all experts (on Qwen4-35B-A3B after one that prepares every row's operand once, GitHub #837). */
 int32_t ignis_moe_experts_decode(const void *x, uint32_t tokens, const int32_t *ids,
                                  const float *weights, const struct ignis_moe_slot *slots,
                                  const struct ignis_moe_workspace *workspace, int64_t *acc,

@@ -21,6 +21,11 @@
 // columns), so a one-token expert costs its weight read and little else; a wide item's m16
 // blocks beyond its rows skip their MMAs. Everything is deterministic: a row's result does not depend on the
 // other rows of its tile, and the cross-expert sum is integer.
+//
+// Qwen4-35B-A3B's set runs the prepared route at the end of this file instead (GitHub #837): each
+// sorted row's operand prepared once, then the same GEMMs fed from it, with the same bits.
+// Flash-Next's set runs the kernels above, which are also the prepared route's reference
+// (ignis_moe_experts_prefill_columns, moe_prefill_columns.h).
 
 #include "moe_workspace.cuh"
 #include "trellis_decode.cuh"
@@ -116,6 +121,9 @@ struct Params {
   const int32_t *sorted;
   float *h;
   long long *acc;
+  const int32_t *ids;  // the prepared route's (below): the router's ids, [tokens][kTopK]
+  __half *a;           // the prepared route's operands, fp16 [sorted rows][kHidden], then [..][kInter]
+  float *scale;        // the prepared route's row scales, [sorted rows]
 };
 
 // Dynamic shared memory, carved by hand: the A tile and two weight stages, then the epilogue's
@@ -285,6 +293,49 @@ __device__ __forceinline__ void store_tile(const Tile &t, int warp, const float 
   }
 }
 
+// gate/up's epilogue, after store_tile: each row's 128 gate and 128 up columns of output block b
+// rotated back, times svh, SwiGLU, into h.
+__device__ __forceinline__ void gate_up_epilogue(const Tile &t, const Params &p, int rows, uint32_t first_row, int b,
+                                                 const __half *svh) {
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  for (int r = warp; r < rows; r += kThreads / 32) {
+    float gv[4], uv[4];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      gv[q] = t.y[r][4 * lane + q];
+      uv[q] = t.y[r][128 + 4 * lane + q];
+    }
+    warp_hadamard128(gv);
+    warp_hadamard128(uv);
+    float out[4];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const int j = 128 * b + 4 * lane + q;
+      out[q] = silu(gv[q] * __half2float(svh[j])) * (uv[q] * __half2float(svh[kInter + j]));
+    }
+    *reinterpret_cast<float4 *>(p.h + static_cast<size_t>(first_row + r) * kInter + 128 * b + 4 * lane) =
+        make_float4(out[0], out[1], out[2], out[3]);
+  }
+}
+
+// down's epilogue, after store_tile: each row's 128 columns of output block cb rotated back, times
+// svh and the routing weight, added into the accumulator at the row's token.
+__device__ __forceinline__ void down_epilogue(const Tile &t, const Params &p, int rows, int cb, const __half *svh) {
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  for (int r = warp; r < rows; r += kThreads / 32) {
+    float v[4];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) v[q] = t.y[r][4 * lane + q];
+    warp_hadamard128(v);
+    const float w = t.weight[r];
+    long long *dst = p.acc + static_cast<size_t>(t.token[r]) * kHidden + 128 * cb + 4 * lane;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) add_fixed(dst + q, w * (v[q] * __half2float(svh[128 * cb + 4 * lane + q])));
+  }
+}
+
 template <int K2, bool kNarrow>
 __device__ void gate_up_tile(const Tile &t, const Params &p, int e, int r0, int b, const ignis_moe_slot &slot) {
   using G = WarpGrid<kNarrow, 16>;
@@ -327,24 +378,7 @@ __device__ void gate_up_tile(const Tile &t, const Params &p, int e, int r0, int 
   // Epilogue: rows x 256 to shared memory (undoing the row scale), rotate back, svh, SwiGLU.
   store_tile<G>(t, warp, acc);
   __syncthreads();
-  for (int r = warp; r < rows; r += kThreads / 32) {
-    float gv[4], uv[4];
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {
-      gv[q] = t.y[r][4 * lane + q];
-      uv[q] = t.y[r][128 + 4 * lane + q];
-    }
-    warp_hadamard128(gv);
-    warp_hadamard128(uv);
-    float out[4];
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {
-      const int j = 128 * b + 4 * lane + q;
-      out[q] = silu(gv[q] * __half2float(svh[j])) * (uv[q] * __half2float(svh[kInter + j]));
-    }
-    *reinterpret_cast<float4 *>(p.h + static_cast<size_t>(first_row + r) * kInter + 128 * b + 4 * lane) =
-        make_float4(out[0], out[1], out[2], out[3]);
-  }
+  gate_up_epilogue(t, p, rows, first_row, b, svh);
 }
 
 template <int K2, bool kNarrow>
@@ -389,16 +423,7 @@ __device__ void down_tile(const Tile &t, const Params &p, int e, int r0, int cb,
 
   store_tile<G>(t, warp, acc);
   __syncthreads();
-  for (int r = warp; r < rows; r += kThreads / 32) {
-    float v[4];
-#pragma unroll
-    for (int q = 0; q < 4; ++q) v[q] = t.y[r][4 * lane + q];
-    warp_hadamard128(v);
-    const float w = t.weight[r];
-    long long *dst = p.acc + static_cast<size_t>(t.token[r]) * kHidden + 128 * cb + 4 * lane;
-#pragma unroll
-    for (int q = 0; q < 4; ++q) add_fixed(dst + q, w * (v[q] * __half2float(svh[128 * cb + 4 * lane + q])));
-  }
+  down_epilogue(t, p, rows, cb, svh);
 }
 
 __global__ void __launch_bounds__(kThreads) prefill_gate_up_kernel(Params p) {
@@ -433,6 +458,243 @@ __global__ void __launch_bounds__(kThreads) prefill_down_kernel(Params p) {
   });
 }
 
+#if IGNIS_MOE_SET_PREPARED_PREFILL
+// ---- the prepared route (GitHub #837) ---------------------------------------------------------
+//
+// The kernels above prepare a row tile's operand (its row scales, then k-block by k-block the
+// inputs times suh, rotated, scaled and rounded to fp16) in every column CTA of the tile, once per
+// output block. Here one launch prepares each sorted row's operand once, a warp per row with the
+// same expressions on the same lanes, into the workspace with its scale; the GEMM CTAs then stream
+// operand and weight tiles together through a pipeline of kPrepStages k-blocks, and their CTAs
+// run item by item (an item's output blocks next to each other, its operand rows read while they
+// are in L2). Each output's chain of MMAs, the scale it is divided by and the epilogue are the
+// kernels' above, so its bits are (kernel/tests/test_moe_prefill_route.cu).
+
+constexpr int kPrepStages = 3;                                        // k-blocks in flight
+constexpr int kAChunks = 128 / 8;                                     // 16-byte chunks of a row's k-block
+constexpr size_t kPAStageBytes = 16u * kAChunks * kTileRows;          // 16,384
+constexpr size_t kPStageBytes = kPAStageBytes + sizeof(uint32_t) * kStageWordsMax;
+constexpr size_t kPMetaOffset = (kPrepStages * kPStageBytes > kYBytes ? kPrepStages * kPStageBytes : kYBytes);
+constexpr size_t kPSmemBytes = kPMetaOffset + 3 * sizeof(float) * kTileRows;
+
+__device__ __forceinline__ Tile carve_prepared(unsigned char *smem) {
+  Tile t;
+  t.a = nullptr;
+  t.b = nullptr;
+  t.y = reinterpret_cast<float(*)[kYStride]>(smem);
+  t.scale = reinterpret_cast<float *>(smem + kPMetaOffset);
+  t.token = reinterpret_cast<int *>(smem + kPMetaOffset + sizeof(float) * kTileRows);
+  t.weight = reinterpret_cast<float *>(smem + kPMetaOffset + 2 * sizeof(float) * kTileRows);
+  return t;
+}
+
+// One sorted row's operand on one warp: row_scales' norm bound and prepare_a's rotation and
+// rounding, every k-block of the row, into dst; its scale into *scale.
+template <int kWidth, typename In>
+__device__ __forceinline__ void prepare_row(In in, const __half *suh, __half *dst, float *scale) {
+  constexpr int kBlocks = kWidth / 128;
+  const int lane = threadIdx.x & 31;
+  float v[kBlocks][4];
+  float bound = 0.0f;
+#pragma unroll
+  for (int blk = 0; blk < kBlocks; ++blk) {
+    float ss = 0.0f;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const int k = blk * 128 + 4 * lane + q;
+      v[blk][q] = in(k) * __half2float(suh[k]);
+      ss = fmaf(v[blk][q], v[blk][q], ss);
+    }
+    bound = fmaxf(bound, warp_sum(ss));
+  }
+  bound = sqrtf(bound) * 1.0001f;  // margin for the rounding of the norm itself
+  const float s = fp16_operand_scale(bound);
+#pragma unroll
+  for (int blk = 0; blk < kBlocks; ++blk) {
+    warp_hadamard128(v[blk]);
+    *reinterpret_cast<uint2 *>(dst + blk * 128 + 4 * lane) =
+        make_uint2(pack_half2(v[blk][0] * s, v[blk][1] * s), pack_half2(v[blk][2] * s, v[blk][3] * s));
+  }
+  if (lane == 0) *scale = s;
+}
+
+// A warp per sorted row (every assignment is one): x of its token times its expert's gate/up suh.
+__global__ void __launch_bounds__(kThreads) prepare_gate_up_kernel(Params p, uint32_t rows) {
+  const uint32_t row = blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5);
+  if (row >= rows) return;
+  const int a = p.sorted[row];
+  const ignis_moe_slot slot = load_slot(p.slots, p.ids[a], IGNIS_MOE_PROJ_GATE_UP);
+  const RecordPlanes planes = record_planes(slot, kHidden, kGateUpOut, slot.k2);
+  const __nv_bfloat16 *xr = p.x + static_cast<size_t>(a / kTopK) * kHidden;
+  prepare_row<kHidden>([&](int k) { return __bfloat162float(xr[k]); }, planes.suh, p.a + static_cast<size_t>(row) * kHidden,
+                       p.scale + row);
+}
+
+// The same over h, times its expert's down suh.
+__global__ void __launch_bounds__(kThreads) prepare_down_kernel(Params p, uint32_t rows) {
+  const uint32_t row = blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5);
+  if (row >= rows) return;
+  const ignis_moe_slot slot = load_slot(p.slots, p.ids[p.sorted[row]], IGNIS_MOE_PROJ_DOWN);
+  const RecordPlanes planes = record_planes(slot, kInter, kHidden, slot.k2);
+  const float *hr = p.h + static_cast<size_t>(row) * kInter;
+  prepare_row<kInter>([&](int k) { return hr[k]; }, planes.suh, p.a + static_cast<size_t>(row) * kInter, p.scale + row);
+}
+
+// Byte offset of 16-byte chunk c of tile row r in a stage's operand: the chunks of a row are
+// permuted by its low three bits, so ldmatrix's eight rows of one chunk column hit eight banks.
+__device__ __forceinline__ int operand_offset(int r, int c) { return (r * kAChunks + (c ^ (r & 7))) * 16; }
+
+// k-block kb of the tile's first kRows operand rows into a stage (rows past `rows` zero).
+template <int kRows>
+__device__ __forceinline__ void stage_operand(unsigned char *stage, const __half *a, int width, int rows, int kb) {
+  const uint32_t base = static_cast<uint32_t>(__cvta_generic_to_shared(stage));
+  for (int i = threadIdx.x; i < kRows * kAChunks; i += kThreads) {
+    const int r = i / kAChunks, c = i % kAChunks;
+    const bool valid = r < rows;
+    const __half *src = a + static_cast<size_t>(valid ? r : 0) * width + kb * 128 + c * 8;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(base + operand_offset(r, c)), "l"(src),
+                 "r"(valid ? 16 : 0));
+  }
+}
+
+// mma_block over a staged operand.
+template <int K2, int MT, int NT>
+__device__ __forceinline__ void mma_prepared(const unsigned char *operand, const uint32_t *stage, int runs, int slot0,
+                                             int warp_m, int rows, const ignis_trellis::LanePlan &plan,
+                                             float (&acc)[MT][NT][2][4]) {
+  constexpr int words = ignis_trellis::tile_words(K2);
+  const int lane = threadIdx.x & 31;
+  const int row0 = warp_m * 16 * MT;
+  if (row0 >= rows) return;
+#pragma unroll
+  for (int kt = 0; kt < 8; ++kt) {
+    uint32_t af[MT][4];
+#pragma unroll
+    for (int mi = 0; mi < MT; ++mi) {
+      ldmatrix_x4(af[mi], operand + operand_offset(row0 + mi * 16 + (lane & 15), 2 * kt + (lane >> 4)));
+    }
+#pragma unroll
+    for (int n = 0; n < NT; ++n) {
+      const uint32_t *tile = stage + (kt * 8 * runs + slot0 + n) * words;
+      uint32_t frag[4];
+      ignis_trellis::decode_fragment<K2>(tile[plan.w0], tile[plan.w1], plan, frag);
+#pragma unroll
+      for (int mi = 0; mi < MT; ++mi) {
+        if (row0 + mi * 16 < rows) {
+          mma_f16(acc[mi][n][0], af[mi], frag[0], frag[1]);
+          mma_f16(acc[mi][n][1], af[mi], frag[2], frag[3]);
+        }
+      }
+    }
+  }
+}
+
+// The tile's MMAs over `width` inputs: operand rows `a` (row stride `width`) and the weight runs
+// staged a k-block at a time, kPrepStages - 1 k-blocks ahead.
+template <int K2, class G>
+__device__ __forceinline__ void prepared_main_loop(unsigned char *smem, const __half *a, int width, int rows,
+                                                   const uint32_t *trellis, int tiles_n, int runs, const int *run_start,
+                                                   float (&acc)[G::kMT][G::kNT][2][4]) {
+  const int warp = threadIdx.x >> 5;
+  const int blocks = width / 128;
+  const ignis_trellis::LanePlan plan = ignis_trellis::lane_plan(K2, threadIdx.x & 31);
+  auto stage_at = [&](int kb) { return smem + (kb % kPrepStages) * kPStageBytes; };
+  auto load = [&](int kb) {
+    stage_operand<G::kRows>(stage_at(kb), a, width, rows, kb);
+    stage_weights<K2>(reinterpret_cast<uint32_t *>(stage_at(kb) + kPAStageBytes), trellis, tiles_n, kb, runs, run_start);
+  };
+#pragma unroll
+  for (int kb = 0; kb < kPrepStages - 1; ++kb) {
+    if (kb < blocks) load(kb);
+    cp_async_commit();
+  }
+  for (int kb = 0; kb < blocks; ++kb) {
+    // k-block kb has landed, and every warp is done with the stage refilled below (kb - 1's).
+    cp_async_wait<kPrepStages - 2>();
+    __syncthreads();
+    if (kb + kPrepStages - 1 < blocks) load(kb + kPrepStages - 1);
+    cp_async_commit();
+    const unsigned char *stage = stage_at(kb);
+    mma_prepared<K2, G::kMT, G::kNT>(stage, reinterpret_cast<const uint32_t *>(stage + kPAStageBytes), runs, G::slot0(warp),
+                                     G::warp_m(warp), rows, plan, acc);
+  }
+  cp_async_wait<0>();
+  __syncthreads();
+}
+
+template <int K2, bool kNarrow>
+__device__ void prepared_gate_up_tile(unsigned char *smem, const Tile &t, const Params &p, int e, int r0, int b,
+                                      const ignis_moe_slot &slot) {
+  using G = WarpGrid<kNarrow, 16>;
+  const int rows = item_rows(p, e, r0);
+  const uint32_t first_row = p.offset[e] + r0;
+  const RecordPlanes planes = record_planes(slot, kHidden, kGateUpOut, K2);
+  if (threadIdx.x < kTileRows) t.scale[threadIdx.x] = threadIdx.x < rows ? p.scale[first_row + threadIdx.x] : 1.0f;
+  const int run_start[2] = {8 * b, kInter / 16 + 8 * b};
+  float acc[G::kMT][G::kNT][2][4] = {};
+  prepared_main_loop<K2, G>(smem, p.a + static_cast<size_t>(first_row) * kHidden, kHidden, rows, planes.trellis,
+                            kGateUpOut / 16, 2, run_start, acc);
+  store_tile<G>(t, threadIdx.x >> 5, acc);
+  __syncthreads();
+  gate_up_epilogue(t, p, rows, first_row, b, planes.svh);
+}
+
+template <int K2, bool kNarrow>
+__device__ void prepared_down_tile(unsigned char *smem, const Tile &t, const Params &p, int e, int r0, int cb,
+                                   const ignis_moe_slot &slot) {
+  using G = WarpGrid<kNarrow, 8>;
+  const int rows = item_rows(p, e, r0);
+  const uint32_t first_row = p.offset[e] + r0;
+  const RecordPlanes planes = record_planes(slot, kInter, kHidden, K2);
+  if (threadIdx.x < kTileRows) {
+    const int a = threadIdx.x < rows ? p.sorted[first_row + threadIdx.x] : 0;
+    t.token[threadIdx.x] = a / kTopK;
+    t.weight[threadIdx.x] = threadIdx.x < rows ? p.weights[a] : 0.0f;
+    t.scale[threadIdx.x] = threadIdx.x < rows ? p.scale[first_row + threadIdx.x] : 1.0f;
+  }
+  const int run_start[1] = {8 * cb};
+  float acc[G::kMT][G::kNT][2][4] = {};
+  prepared_main_loop<K2, G>(smem, p.a + static_cast<size_t>(first_row) * kInter, kInter, rows, planes.trellis, kHidden / 16,
+                            1, run_start, acc);
+  store_tile<G>(t, threadIdx.x >> 5, acc);
+  __syncthreads();
+  down_epilogue(t, p, rows, cb, planes.svh);
+}
+
+// Grid (output block, item): an item's output blocks are neighbours.
+__global__ void __launch_bounds__(kThreads) prepared_gate_up_kernel(Params p) {
+  if (blockIdx.y >= *p.item_count) return;
+  extern __shared__ __align__(16) unsigned char smem[];
+  const Tile t = carve_prepared(smem);
+  const int2 item = p.items[blockIdx.y];
+  const ignis_moe_slot slot = load_slot(p.slots, item.x, IGNIS_MOE_PROJ_GATE_UP);
+  const bool narrow = item_rows(p, item.x, item.y) <= 16;
+  dispatch_k2(slot.k2, [&](auto k2) {
+    if (narrow) {
+      prepared_gate_up_tile<decltype(k2)::value, true>(smem, t, p, item.x, item.y, blockIdx.x, slot);
+    } else {
+      prepared_gate_up_tile<decltype(k2)::value, false>(smem, t, p, item.x, item.y, blockIdx.x, slot);
+    }
+  });
+}
+
+__global__ void __launch_bounds__(kThreads) prepared_down_kernel(Params p) {
+  if (blockIdx.y >= *p.item_count) return;
+  extern __shared__ __align__(16) unsigned char smem[];
+  const Tile t = carve_prepared(smem);
+  const int2 item = p.items[blockIdx.y];
+  const ignis_moe_slot slot = load_slot(p.slots, item.x, IGNIS_MOE_PROJ_DOWN);
+  const bool narrow = item_rows(p, item.x, item.y) <= 16;
+  dispatch_k2(slot.k2, [&](auto k2) {
+    if (narrow) {
+      prepared_down_tile<decltype(k2)::value, true>(smem, t, p, item.x, item.y, blockIdx.x, slot);
+    } else {
+      prepared_down_tile<decltype(k2)::value, false>(smem, t, p, item.x, item.y, blockIdx.x, slot);
+    }
+  });
+}
+#endif  // IGNIS_MOE_SET_PREPARED_PREFILL
+
 }  // namespace
 
 int32_t prepare_prefill() {
@@ -443,19 +705,29 @@ int32_t prepare_prefill() {
   if (a1 != cudaSuccess || a2 != cudaSuccess) {
     return fail(std::string("ignis_moe_prepare (prefill): ") + cudaGetErrorString(a1 != cudaSuccess ? a1 : a2));
   }
+#if IGNIS_MOE_SET_PREPARED_PREFILL
+  const cudaError_t a3 =
+      cudaFuncSetAttribute(prepared_gate_up_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kPSmemBytes));
+  const cudaError_t a4 =
+      cudaFuncSetAttribute(prepared_down_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kPSmemBytes));
+  if (a3 != cudaSuccess || a4 != cudaSuccess) {
+    return fail(std::string("ignis_moe_prepare (prefill): ") + cudaGetErrorString(a3 != cudaSuccess ? a3 : a4));
+  }
+#endif
   return 0;
 }
 
-int32_t experts_prefill(const void *x, uint32_t tokens, const int32_t *ids, const float *weights,
-                        const ignis_moe_slot *slots, const ignis_moe_workspace *workspace, int64_t *acc, void *stream) {
+int32_t experts_prefill(const char *op, const void *x, uint32_t tokens, const int32_t *ids, const float *weights,
+                        const ignis_moe_slot *slots, const ignis_moe_workspace *workspace, int64_t *acc, bool columns,
+                        void *stream) {
   if (x == nullptr || ids == nullptr || weights == nullptr || slots == nullptr || acc == nullptr) {
-    return fail("ignis_moe_experts_prefill: NULL pointer");
+    return fail(std::string(op) + ": NULL pointer");
   }
   if (tokens == 0 || tokens > workspace->prefill_tokens) {
-    return fail("ignis_moe_experts_prefill: tokens must be 1.." + std::to_string(workspace->prefill_tokens) +
+    return fail(std::string(op) + ": tokens must be 1.." + std::to_string(workspace->prefill_tokens) +
                 " (the workspace's prefill_tokens)");
   }
-  if (require_prepared("ignis_moe_experts_prefill", nullptr) != 0) return -1;
+  if (require_prepared(op, nullptr) != 0) return -1;
   const cudaStream_t s = static_cast<cudaStream_t>(stream);
   const WorkspaceLayout l = workspace_layout(workspace->decode_tokens, workspace->prefill_tokens);
   char *ws = static_cast<char *>(workspace->base);
@@ -470,18 +742,35 @@ int32_t experts_prefill(const void *x, uint32_t tokens, const int32_t *ids, cons
   p.sorted = reinterpret_cast<const int32_t *>(ws + l.sorted);
   p.h = reinterpret_cast<float *>(ws + l.prefill_h);
   p.acc = reinterpret_cast<long long *>(acc);
+  p.ids = ids;
+  p.a = reinterpret_cast<__half *>(ws + l.prefill_a);
+  p.scale = reinterpret_cast<float *>(ws + l.prefill_scale);
 
   const int chunks = static_cast<int>(group_chunks(tokens));
   group_count_kernel<<<chunks, 256, 0, s>>>(ids, static_cast<int>(tokens), hist);
   group_scan_kernel<<<1, kExperts, 0, s>>>(chunks, hist, const_cast<uint32_t *>(p.offset), const_cast<uint32_t *>(p.item_count),
                                            const_cast<int2 *>(p.items));
   group_scatter_kernel<<<chunks, kGroupChunk * kTopK, 0, s>>>(ids, static_cast<int>(tokens), hist, const_cast<int32_t *>(p.sorted));
-  if (check_launch("ignis_moe_experts_prefill (grouping)") != 0) return -1;
+  if (check_launch((std::string(op) + " (grouping)").c_str()) != 0) return -1;
   const uint32_t items = max_items(tokens);
+#if IGNIS_MOE_SET_PREPARED_PREFILL
+  if (!columns) {
+    const uint32_t rows = tokens * kTopK;
+    const uint32_t prep_blocks = (rows + kThreads / 32 - 1) / (kThreads / 32);
+    prepare_gate_up_kernel<<<prep_blocks, kThreads, 0, s>>>(p, rows);
+    prepared_gate_up_kernel<<<dim3(kGateUpBlocks, items), kThreads, kPSmemBytes, s>>>(p);
+    if (check_launch((std::string(op) + " (gate/up)").c_str()) != 0) return -1;
+    prepare_down_kernel<<<prep_blocks, kThreads, 0, s>>>(p, rows);
+    prepared_down_kernel<<<dim3(kDownBlocks, items), kThreads, kPSmemBytes, s>>>(p);
+    return check_launch((std::string(op) + " (down)").c_str());
+  }
+#else
+  (void)columns;
+#endif
   prefill_gate_up_kernel<<<dim3(items, kGateUpBlocks), kThreads, kSmemBytes, s>>>(p);
-  if (check_launch("ignis_moe_experts_prefill (gate/up)") != 0) return -1;
+  if (check_launch((std::string(op) + " (gate/up)").c_str()) != 0) return -1;
   prefill_down_kernel<<<dim3(items, kDownBlocks), kThreads, kSmemBytes, s>>>(p);
-  return check_launch("ignis_moe_experts_prefill (down)");
+  return check_launch((std::string(op) + " (down)").c_str());
 }
 
 }  // namespace ignis_moe::IGNIS_MOE_SET

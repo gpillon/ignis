@@ -15,10 +15,12 @@
 #define IGNIS_MOE_SET qwen4_35b_a3b
 #define IGNIS_MOE_SET_NAME "Qwen4-35B-A3B"
 #define IGNIS_MOE_SET_GEOMETRY IGNIS_MOE_QWEN4_35B_A3B
+#define IGNIS_MOE_SET_PREPARED_PREFILL 1
 #else
 #define IGNIS_MOE_SET flash_next
 #define IGNIS_MOE_SET_NAME "Flash-Next"
 #define IGNIS_MOE_SET_GEOMETRY IGNIS_MOE_FLASH_NEXT
+#define IGNIS_MOE_SET_PREPARED_PREFILL 0
 #endif
 
 namespace ignis_moe::IGNIS_MOE_SET {
@@ -30,6 +32,10 @@ constexpr int kTopK = static_cast<int>(kGeometry.top_k);
 constexpr int kInter = static_cast<int>(kGeometry.intermediate);
 constexpr int kGateUpOut = 2 * kInter;
 static_assert(kExperts <= IGNIS_MOE_MAX_EXPERTS && kTopK <= IGNIS_MOE_MAX_TOP_K, "the geometries' maxima");
+// Whether the prefill route prepares each sorted row's operand once, into the workspace, rather
+// than in every column CTA of its tile (moe_prefill.cu, GitHub #837): Qwen4-35B-A3B's set does,
+// Flash-Next's, whose larger chunk and width would make the region several hundred MB, does not.
+constexpr bool kPreparedPrefill = IGNIS_MOE_SET_PREPARED_PREFILL != 0;
 
 // ---- per-device preparation (host) -----------------------------------------------------------
 
