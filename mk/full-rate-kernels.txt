@@ -70,8 +70,9 @@ cuda     tiled_atomic_kernel              kernel/src/tiled_argmax.cu    # #718: 
 cuda     zero_kernel                      kernel/src/tiled_argmax.cu    # #718: each slice's winners zeroed before its tiles
 cuda     zero_bytes_kernel                kernel/src/device_zero.cu     # #718: a BF16 KV cache's attention workspace zeroed
 
-# Qwen4-35B-A3B's drafting head on its draft vocabulary (#829), on every card: the listed rows' FP8
-# sums, their top-k and the context rows' notes, CUDA cores.
+# Qwen4-35B-A3B's drafting head on its draft vocabulary (#829): the listed rows' FP8 sums, their
+# top-k and the context rows' notes, CUDA cores. Compiled into every card's code, where the rule holds
+# them, though the model loads on Blackwell alone.
 cuda     score_kernel                     kernel/src/flash_next/draft_vocab.cu # #829: the listed head rows against a draft step's rows
 cuda     top_partial_kernel               kernel/src/flash_next/draft_vocab.cu # #829: a slice's k best of a row
 cuda     top_merge_kernel                 kernel/src/flash_next/draft_vocab.cu # #829: the slices' lists down to a row's k best
@@ -89,6 +90,19 @@ cuda     first_drafts_kernel              kernel/src/flash_next/mtp.cu  # #307, 
 cuda     gather_last_kernel               kernel/src/flash_next/mtp.cu  # #833: each lane's last committed entry's row
 cuda     append_drafts_kernel             kernel/src/flash_next/mtp.cu  # #307, #833: a chain step's drafts and chances
 cuda     chain_decide_kernel              kernel/src/flash_next/mtp.cu  # #833: whether each lane's chain goes on
+# Flash-Next's and Qwen4-35B-A3B's decode round (the review of #810 lists the files): compiled into
+# every card's code, where the rule holds them, though both models load on Blackwell alone; CUDA
+# cores. The round's QSA half, qsa_decode.cu, declares no kernel of its own.
+cuda     proj_paired_kernel               kernel/src/flash_next/gdn_decode.cu   # #580, #819: the GDN projections, paired
+cuda     conv_decode_kernel               kernel/src/flash_next/gdn_decode.cu   # #580, #819: the GDN conv's step
+cuda     gated_norm_decode_kernel         kernel/src/flash_next/gdn_decode.cu   # #580, #819: the gated RMSNorm
+cuda     recurrence_kernel                kernel/src/flash_next/gdn_decode.cu   # #580, #819: the delta rule's step, adapted
+cuda     record_kernel                    kernel/src/flash_next/gdn_decode.cu   # #580, #819: a verify round's states recorded, adapted
+cuda     out_paired_kernel                kernel/src/flash_next/gdn_decode.cu   # #580, #819: the GDN output projection, paired
+cuda     gate_slice                       kernel/src/flash_next/ngram_gate.cu   # #820: a slice of the n-gram rows behind its gate
+cuda     publish_kernel                   kernel/src/flash_next/ngram_gate.cu   # #820: the gate's rows handed to the round
+cuda     take_kernel                      kernel/src/flash_next/round_inputs.cu # #836: a round's inputs from mapped memory
+cuda     window_append_kernel             kernel/src/dflash2_window.cu          # #812: the DFlash2 drafter's window appended
 
 # The kernels of the prompt prefill that predate the rule and stay as they are
 # (#488, parked): each leaves the list when #488 converts it.
