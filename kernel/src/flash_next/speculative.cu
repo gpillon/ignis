@@ -434,8 +434,9 @@ bool pass_inputs(const ignis_model &model, const FlashNextModel &fn, uint32_t wi
 }
 
 // And its commit: the committed counts, a DFlash2 load's append positions and next proposal's
-// anchors, bases, valid columns and slots, the MTP head's chain positions. A redirected lane's
-// successor is staged by its own copy, at a column the round decides.
+// anchors, bases, valid columns and slots, the MTP head's chain positions (the width's window's, past
+// the round's, GitHub #833). A redirected lane's successor is staged by its own copy, at a column
+// the round decides.
 bool commit_inputs(const ignis_model &model, const FlashNextModel &fn, uint32_t width, uint32_t k, InputCopies *out) {
   const VerifyInputs at = verify_inputs_layout(fn);
   const verify::State &state = *fn.verify;
@@ -448,8 +449,9 @@ bool commit_inputs(const ignis_model &model, const FlashNextModel &fn, uint32_t 
          c.add(round.anchors->p, at.next_anchors, lane_bytes) && c.add(round.base_positions->p, at.next_bases, lane_bytes) &&
          c.add(round.valid_columns->p, at.next_valid, lane_bytes) && c.add(model.decode_graph_slots->p, at.slots, lane_bytes);
   }
-  if (ok && fn.mtp != nullptr && k > 1) {
-    ok = c.add(state.chain_positions->p, at.chain, static_cast<std::size_t>(k - 1) * lane_bytes);
+  const uint32_t drafted = state.window(width);
+  if (ok && fn.mtp != nullptr && drafted > 1) {
+    ok = c.add(state.chain_positions->p, at.chain, static_cast<std::size_t>(drafted - 1) * lane_bytes);
   }
   *out = c;
   return ok;
