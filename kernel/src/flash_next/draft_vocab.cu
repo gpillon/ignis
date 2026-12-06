@@ -215,7 +215,7 @@ __device__ __forceinline__ Mass join(const Mass &a, const Mass &b) {
 __global__ void __launch_bounds__(kTopThreads)
     mass_partial_kernel(const __nv_bfloat16 *__restrict__ logits, const int32_t *__restrict__ ids, int32_t listed_rows,
                         int32_t vocab, const Control *__restrict__ control, Mass *__restrict__ mass) {
-  constexpr float kNone = -__int_as_float(0x7f800000);
+  const float kNone = -__int_as_float(0x7f800000);
   const bool whole = control->whole != 0;
   const int32_t n = whole ? vocab : listed_rows;
   const int32_t s = static_cast<int32_t>(blockIdx.x);
