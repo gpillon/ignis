@@ -250,3 +250,32 @@ fn a_load_with_the_whole_table_in_ram_rounds_without_the_gate() {
     assert!(graphs.gate && graphs.verify_gate, "1 GiB of rows in RAM: the gate: {graphs:?}");
     assert_eq!(decoded(&mut engine, &prompts), whole, "graphs with no gate decode what graphs with the gate decode");
 }
+
+/// GitHub #837: a prefill span whose rows come at the n-gram layer, after its
+/// first chunk's launches before it (the leaf's route), prefills as the
+/// staged span: every position's logits, over three chunks the first of
+/// which took its rows late, and the sequence's whole state, bit for bit; a
+/// fill that fails fails its span by name and its error first, and the load
+/// prefills on.
+#[test]
+#[ignore = "GPU profile only: the real artifact"]
+fn a_span_whose_rows_come_at_the_ngram_layer_prefills_as_staged_rows() {
+    let Some(engine) = engine(None) else { return };
+    let tokens = prompt(700, 5);
+    let snapshot = |seq: &ignis_core::seq::Seq<'_>| seq.snapshot().unwrap_or_else(|e| panic!("snapshot: {e:?}"));
+    let (seq, context, staged) = engine.span(&tokens, None, None).unwrap_or_else(|e| panic!("staged: {e}"));
+    let (staged_state, staged_recent) = (snapshot(&seq), context.recent().to_vec());
+    drop(seq);
+    let (seq, context, deferred) = engine.span_deferred(&tokens, late()).unwrap_or_else(|e| panic!("deferred: {e}"));
+    assert!(deferred == staged, "every position's logits: rows at the n-gram layer against rows staged");
+    assert!(snapshot(&seq) == staged_state, "the sequence's state: rows at the n-gram layer against rows staged");
+    assert_eq!(context.recent(), &staged_recent[..], "the n-gram context moves as with staged rows");
+    drop(seq);
+
+    let failing = DeferredRows { fail_round: Some(0), ..late() };
+    let err = engine.span_deferred(&tokens, failing).map(|_| ()).expect_err("a span with no rows fails");
+    assert!(err.starts_with("the n-gram rows: round 0 has no rows"), "the fill's error first: {err}");
+    assert!(err.contains("n-gram rows: the source's fill failed"), "the chunk names its rows: {err}");
+    let (_, _, again) = engine.span_deferred(&tokens, late()).unwrap_or_else(|e| panic!("after the failure: {e}"));
+    assert!(again == staged, "after a failed span, a fresh one prefills as staged rows do");
+}

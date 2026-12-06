@@ -172,6 +172,21 @@ pub(crate) mod ffi {
             rows: *const IgnisNgramRowsSource,
         ) -> i32;
 
+        /// GitHub #837: a Flash-Next span whose n-gram rows the host gives
+        /// when its first chunk asks for them (`ignis_step.h`).
+        pub fn ignis_program_prefill_deferred(
+            model: *mut IgnisModel,
+            pool: *mut IgnisSeqPool,
+            seq: *mut IgnisSeq,
+            token_ids: *const i32,
+            num_tokens: u64,
+            start_position: u64,
+            sampling: *const IgnisSamplingParams,
+            options: *const IgnisPrefillOptions,
+            out_logits: *mut f32,
+            rows: *const IgnisNgramRowsSource,
+        ) -> i32;
+
         /// GitHub #820: where a Flash-Next load's n-gram rows come from, and
         /// what its round graphs hold (`ignis_step.h`).
         pub fn ignis_flash_next_ngram_rows_in_ram(model: *mut IgnisModel, in_ram: i32) -> i32;
@@ -1321,16 +1336,109 @@ pub fn prefill_flash_next(
     out_span_logits: Option<&mut [u16]>,
     out_logits: Option<&mut [f32]>,
 ) -> Result<SpanDraw, String> {
-    // Exact lengths: the leaf reads and writes these buffers by the span's
-    // own count, never by the slices' (no over-read or over-write in C).
-    let vocab = model.vocab();
-    if token_ids.is_empty() || ngram_rows.len() != token_ids.len() * model.ngram_token_bytes() {
+    if ngram_rows.len() != token_ids.len() * model.ngram_token_bytes() {
         return Err(format!(
             "prefill_flash_next: {} n-gram row bytes for {} tokens of {} bytes",
             ngram_rows.len(),
             token_ids.len(),
             model.ngram_token_bytes()
         ));
+    }
+    let rows = SpanRows::Staged(ngram_rows);
+    prefill_span_call(
+        model,
+        pool,
+        sequence,
+        token_ids,
+        start_position,
+        next_prompt_token,
+        keeps_draw,
+        sampling,
+        permitted,
+        redirect,
+        rows,
+        span,
+        out_span_logits,
+        out_logits,
+    )
+}
+
+/// GitHub #837: [`prefill_flash_next`], the span's n-gram rows written by
+/// `fill` (`[token_ids.len()][heads][row bytes]`, all of them, once) when its
+/// first chunk asks for them (`ignis_program_prefill_deferred`): at the
+/// n-gram layer, after the launches before it, so the host gathers them while
+/// the card runs the embedding and the layers before that layer. A fill that
+/// fails fails the span, its error first; the layers before the n-gram layer
+/// have run, so the sequence is not usable past it, as after any failed
+/// chunk.
+#[allow(clippy::too_many_arguments)]
+pub fn prefill_flash_next_deferred(
+    model: &Model,
+    pool: &SeqPool,
+    sequence: &mut Seq<'_>,
+    token_ids: &[i32],
+    start_position: u64,
+    next_prompt_token: Option<TokenId>,
+    keeps_draw: bool,
+    sampling: SamplingParams,
+    permitted: &[i32],
+    redirect: Redirect<'_>,
+    fill: &mut dyn FnMut(&mut [u8]) -> Result<(), String>,
+    span: Option<MultimodalPrefill<'_>>,
+    out_span_logits: Option<&mut [u16]>,
+    out_logits: Option<&mut [f32]>,
+) -> Result<SpanDraw, String> {
+    let mut state = crate::step_abi::RowsFill::new(fill);
+    let source = state.source();
+    let drawn = prefill_span_call(
+        model,
+        pool,
+        sequence,
+        token_ids,
+        start_position,
+        next_prompt_token,
+        keeps_draw,
+        sampling,
+        permitted,
+        redirect,
+        SpanRows::Deferred(&source),
+        span,
+        out_span_logits,
+        out_logits,
+    );
+    rows_first(&mut state, drawn)
+}
+
+/// Where a Flash-Next span's n-gram rows come from: the caller's staged
+/// block, or (GitHub #837) a source its first chunk asks.
+enum SpanRows<'a> {
+    Staged(&'a [u8]),
+    Deferred(&'a ffi::IgnisNgramRowsSource),
+}
+
+/// [`prefill_flash_next`]'s call, its rows staged or deferred.
+#[allow(clippy::too_many_arguments)]
+fn prefill_span_call(
+    model: &Model,
+    pool: &SeqPool,
+    sequence: &mut Seq<'_>,
+    token_ids: &[i32],
+    start_position: u64,
+    next_prompt_token: Option<TokenId>,
+    keeps_draw: bool,
+    sampling: SamplingParams,
+    permitted: &[i32],
+    redirect: Redirect<'_>,
+    rows: SpanRows<'_>,
+    span: Option<MultimodalPrefill<'_>>,
+    out_span_logits: Option<&mut [u16]>,
+    out_logits: Option<&mut [f32]>,
+) -> Result<SpanDraw, String> {
+    // Exact lengths: the leaf reads and writes these buffers by the span's
+    // own count, never by the slices' (no over-read or over-write in C).
+    let vocab = model.vocab();
+    if token_ids.is_empty() {
+        return Err("prefill_flash_next: an empty span".to_string());
     }
     if let Some(rows) = &out_span_logits {
         if rows.len() != token_ids.len() * vocab {
@@ -1352,10 +1460,14 @@ pub fn prefill_flash_next(
         Some(rows) => rows.as_mut_ptr(),
         None => std::ptr::null_mut(),
     };
+    let (ngram_rows, source) = match rows {
+        SpanRows::Staged(rows) => (rows.as_ptr(), None),
+        SpanRows::Deferred(source) => (std::ptr::null(), Some(source)),
+    };
     let mut options = ffi::IgnisPrefillOptions {
         out_span_logits: span_logits,
         out_permitted_prob: &mut probability,
-        ngram_rows: ngram_rows.as_ptr(),
+        ngram_rows,
         out_reasoning_redirected: &mut redirected,
         next_prompt_token: next_prompt_token_field("prefill_flash_next", next_prompt_token)?,
         keeps_draw: i32::from(keeps_draw),
@@ -1370,17 +1482,31 @@ pub fn prefill_flash_next(
         None => std::ptr::null_mut(),
     };
     let rc = unsafe {
-        ffi::ignis_program_prefill(
-            model.handle(),
-            pool.handle(),
-            sequence.handle(),
-            token_ids.as_ptr(),
-            token_ids.len() as u64,
-            start_position,
-            &params,
-            &options,
-            logits,
-        )
+        match source {
+            None => ffi::ignis_program_prefill(
+                model.handle(),
+                pool.handle(),
+                sequence.handle(),
+                token_ids.as_ptr(),
+                token_ids.len() as u64,
+                start_position,
+                &params,
+                &options,
+                logits,
+            ),
+            Some(source) => ffi::ignis_program_prefill_deferred(
+                model.handle(),
+                pool.handle(),
+                sequence.handle(),
+                token_ids.as_ptr(),
+                token_ids.len() as u64,
+                start_position,
+                &params,
+                &options,
+                logits,
+                source,
+            ),
+        }
     };
     if rc != 0 {
         return Err(last_error());

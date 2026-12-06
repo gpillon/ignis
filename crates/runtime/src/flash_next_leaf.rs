@@ -528,16 +528,11 @@ impl FlashNextLeaf {
         }
     }
 
-    fn rows_for(&self, context: &mut NgramContext, tokens: &[u32]) -> Result<Vec<u8>, String> {
-        let mut rows = vec![0u8; tokens.len() * self.table.token_bytes()];
-        self.table.stage(context, tokens, &mut rows)?;
-        Ok(rows)
-    }
-
     /// One prefill span, a text one or (GitHub #557, `span`) one of a
     /// multimodal prompt, the staging ring handed back first: its n-gram
-    /// rows staged on the sequence's context, which moves only with a span
-    /// that ran -- a failed one leaves the sequence as it was.
+    /// rows gathered on the sequence's context when its first chunk asks for
+    /// them (GitHub #837), the context moving only with a span that ran -- a
+    /// failed one leaves it as it was.
     #[allow(clippy::too_many_arguments)]
     fn prefill_span(
         &self,
@@ -588,14 +583,21 @@ impl FlashNextLeaf {
         out_logits: Option<&mut [f32]>,
     ) -> Result<f32, (&'static str, String)> {
         let mut context = sequence.context.clone();
-        chain_timing::lap(Part::Scheduler);
-        let rows = self.rows_for(&mut context, tokens).map_err(|e| ("n-gram rows", e))?;
-        chain_timing::lap(Part::NgramMemory);
         let ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
         let permitted: Vec<i32> = permitted.iter().map(|&t| t as i32).collect();
         let stop_ids = redirect_stop_ids(redirect.as_deref());
         chain_timing::lap(Part::Scheduler);
-        let drawn = step::prefill_flash_next(
+        // GitHub #837: the span's n-gram rows gathered when its first chunk
+        // asks for them, at the n-gram layer: the host gathers while the card
+        // runs the embedding and the layers before it.
+        let mut fill = |out: &mut [u8]| {
+            // The time since the call was the span's: its staging and launches.
+            chain_timing::lap(Part::Round);
+            self.table.stage(&mut context, tokens, out)?;
+            chain_timing::lap(Part::NgramMemory);
+            Ok(())
+        };
+        let drawn = step::prefill_flash_next_deferred(
             &model.model,
             &model.pool,
             &mut sequence.seq,
@@ -609,7 +611,7 @@ impl FlashNextLeaf {
             sampling_params(params),
             &permitted,
             step_redirect(redirect.as_deref(), &stop_ids),
-            &rows,
+            &mut fill,
             span,
             None,
             out_logits,

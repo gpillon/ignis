@@ -171,6 +171,19 @@ struct FlashNextModel {
   // GitHub #820: the round graphs' n-gram gate (ngram_gate.h): its mapped block, made by the first
   // capture, and whether the graphs hold it.
   NgramGate ngram_gate;
+  // GitHub #837: a deferred prefill's rows (ignis_program_prefill_deferred), which its first chunk's
+  // forward asks for at the n-gram layer, after the launches before it: the span's source and the
+  // host block its fill writes, set by program_prefill for that chunk alone and taken (cleared) by
+  // the forward; and the page-locked block the chunk's rows go to the card from, made by the first
+  // deferred span.
+  struct LateRows {
+    const ignis_ngram_rows_source *source = nullptr;
+    uint8_t *host = nullptr;
+    std::size_t span_bytes = 0;
+    std::size_t chunk_bytes = 0;
+  };
+  LateRows late_rows;
+  std::unique_ptr<ninfer::PinnedHostBuffer> late_rows_pinned;
 
   // The lane-state views of the pool the decode graphs were captured
   // against (a replay reads these addresses): one indexer section per
@@ -205,9 +218,12 @@ int32_t finish_load(ignis_model &model, std::string *error);
 
 // The step ABI, for a model with `flash_next` set. Errors go to the step
 // ABI's channel (ignis_step_last_error).
+// GitHub #837: `source` (ignis_program_prefill_deferred, or null) gives the span's n-gram rows in
+// place of `options->ngram_rows`, asked for once by the first chunk's forward at the n-gram layer.
 int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq, const int32_t *token_ids,
                         uint64_t num_tokens, uint64_t start_position, const ignis_sampling_params *sampling,
-                        const ignis_prefill_options *options, float *out_logits);
+                        const ignis_prefill_options *options, float *out_logits,
+                        const ignis_ngram_rows_source *source = nullptr);
 // GitHub #820: `source` (ignis_program_decode_deferred, or null) gives the round's n-gram rows in
 // place of `options->ngram_rows`: after the graph's launch when the graphs hold the n-gram gate,
 // before the staging copies otherwise.

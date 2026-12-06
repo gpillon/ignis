@@ -38,8 +38,8 @@ use crate::seq::{SeqPool, SeqPoolBudget};
 use crate::speculation::{FlashNextSpeculation, Proposed, SpeculativeBackend};
 use crate::step::{
     capture_decode_graphs, decode_flash_next, decode_flash_next_verify, decode_flash_next_verify_deferred,
-    decode_program_round_deferred, prefill_flash_next, LaneDraw, MediaEmbedding, MultimodalPrefill, Redirect,
-    SamplingParams, VerifyLane,
+    decode_program_round_deferred, prefill_flash_next, prefill_flash_next_deferred, LaneDraw, MediaEmbedding,
+    MultimodalPrefill, Redirect, SamplingParams, VerifyLane,
 };
 
 /// The prefetch lookahead residency ranks per lane: the next layer's top 16.
@@ -974,6 +974,46 @@ impl FlashNextEngine {
             Redirect::NONE,
             &rows,
             multimodal,
+            Some(&mut logits),
+            None,
+        )?;
+        Ok((seq, context, logits))
+    }
+
+    /// GitHub #837: [`Self::span`] of a text prompt, its n-gram rows gathered
+    /// when its first chunk asks for them, at the n-gram layer
+    /// (`step::prefill_flash_next_deferred`, the leaf's route), the fill
+    /// acting as `deferred`'s round 0 first. Test-only, as
+    /// [`Self::span`] is: `tests/ngram_gate_gpu.rs` holds it to the staged
+    /// span. No serving path calls it.
+    #[doc(hidden)]
+    pub fn span_deferred(
+        &self,
+        tokens: &[u32],
+        deferred: DeferredRows,
+    ) -> Result<(crate::seq::Seq<'_>, NgramContext, Vec<u16>), String> {
+        let mut seq = self.pool.alloc(self.options.max_context_tokens)?;
+        let mut context = self.table.new_context();
+        let ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+        let mut logits = vec![0u16; tokens.len() * self.vocab()];
+        let table = &self.table;
+        let mut fill = |out: &mut [u8]| {
+            deferred.before(0)?;
+            table.stage(&mut context, tokens, out)
+        };
+        prefill_flash_next_deferred(
+            &self.model,
+            &self.pool,
+            &mut seq,
+            &ids,
+            0,
+            None,
+            false,
+            SamplingParams::greedy(),
+            &[],
+            Redirect::NONE,
+            &mut fill,
+            None,
             Some(&mut logits),
             None,
         )?;
