@@ -6,7 +6,9 @@
 # Every value is the Hugging Face API's at the pinned revision: a large
 # file's sha256 is its LFS oid, a sidecar's was computed from the file served
 # at that revision. Files are listed small first. Adding one of the owner's
-# models is an entry here and a new binary.
+# models is an entry here and a new binary. An entry whose artifact is a
+# `.ignis` file (ADR 0109) lists no sidecar: its index records what one
+# would.
 #
 # `card_class` is the smallest card class an entry loads on, in GB (12, 16,
 # 24, 32 or 96; ADR 0064, ADR 0098): a switch, a request, a start or a
@@ -14,9 +16,9 @@
 # is torn down or fetched. `generation` (optional; ADR 0079) is the oldest GPU
 # generation an entry loads on, `ampere`, `ada` or `blackwell`, refused the
 # same way on an older card; an entry stating none loads on every generation
-# the build runs on. An NVFP4 artifact, Flash-Next and the image model state
-# `blackwell`, and so does a trellis build of another layout than the 16 GB
-# 27B's until it is verified below it. `aliases`
+# the build runs on. An NVFP4 artifact, Flash-Next, Qwen4-35B-A3B and the
+# image model state `blackwell`, and so does a trellis build of another layout
+# than the 16 GB 27B's until it is verified below it. `aliases`
 # (optional) lists the ids an entry also answers to: its family's default id,
 # or another entry's served id of its family, served by it on a card that
 # cannot load that id's own entry — how the 16 GB 27B answers to
@@ -208,6 +210,22 @@ models:
     files:
       - { name: qwen3_8_27b_trellis_ig28-v2-huihui-abliterated.ninfer.conversion.json, bytes: 340043, sha256: "8538a616e669fd99f341e46f56ca33677984bd2b31f414e16f9c3dc0e326078d" }
       - { name: qwen3_8_27b_trellis_ig28-v2-huihui-abliterated.ninfer, bytes: 12754663684, sha256: "8075d0b73c367625b30b90a4d147182fd767ba76784f0080a784b3a0875fb329" }
+
+  # Qwen4-35B-A3B (spec #796, GitHub #808): one `.ignis` file (ADR 0109),
+  # its MTP head, vision tower, n-gram table and conversion record parts of
+  # it, so it lists no sidecar. Its experts are trellis-coded at 3 bits per
+  # weight on average, every one in VRAM on a 32 GB card; it states
+  # `blackwell`, as Flash-Next does, whose expert kernels it runs. Apache 2.0,
+  # the original's. Pinned to the upload's hub commit.
+  - id: qwen4-35b-a3b
+    repo: gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis
+    revision: "d3144f025312f89092fb8e43b1a87eb8016a0223"
+    artifact: qwen4_35b_a3b.ignis
+    card_class: 32
+    generation: blackwell
+    license: { id: apache-2.0, url: "https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis/blob/d3144f025312f89092fb8e43b1a87eb8016a0223/LICENSE" }
+    files:
+      - { name: qwen4_35b_a3b.ignis, bytes: 27423106707, sha256: "4122a420f7eef61df9daee120b0be4f0a567f88e1547af2ca880bf57b748b741" }
 
   # The speech models (ADR 0067, spec speech/01 §6, GitHub #351): the
   # Qwen3-ASR decoder and its audio encoder as GGUFs, converted by the owner

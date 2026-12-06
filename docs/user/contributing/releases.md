@@ -72,6 +72,24 @@ nvcc, must be on the build host. The Containerfile's build stage installs the
 CUDA toolkit's `cuobjdump` package if its devel image lacks it, and points the
 check at it (`IGNIS_CUOBJDUMP`).
 
+## An alpha, a beta or a release candidate
+
+A version with a prerelease part, after a hyphen (`0.11.3-alpha.1`,
+`0.11.3-beta.1`, `1.0.0-rc.1`), is cut as any release: `make version-bump
+V=0.11.3-alpha.1`, the machine-local tests, then the tag `v0.11.3-alpha.1`.
+From 0.11.3 the workflow publishes it as a GitHub **prerelease**, never the
+repository's latest release: `releases/latest`, where
+[Install](../start/install.md) and the agent path send new users, stays the
+newest `x.y.z`. Its image is tagged with its version alone
+(`ghcr.io/gpillon/ignis:0.11.3-alpha.1`), never `latest` nor
+`<major>.<minor>`. The guide is not deployed for it, and its Changelog section
+does not list it: both read the `x.y.z` releases alone.
+
+The guide's "from 0.11.3" markings stay through the alphas and betas: a reader
+of the latest release still runs 0.11.2. The final release's version-bump
+commit removes them (below). `make version-bump T=patch` on a prerelease gives
+its own release, `0.11.3-beta.1` to `0.11.3`.
+
 ## The sm_86 gate
 
 A release built for `86;120a` promises RTX 30 cards a kernel that was only ever
@@ -215,8 +233,9 @@ whenever the release is edited. The guide's Changelog section is read from the
 release notes, so the notes written with `gh release edit` after publishing are
 what its page for the release shows (ADR 0066). The guide and the README mark
 what was merged ahead of the release with "from" and its version ("from
-X.Y.Z"): the version-bump commit removes the markings of the version it
-releases (`docs/agents/user-docs.md`).
+X.Y.Z"): the version-bump commit of the final `X.Y.Z` removes the markings
+of the version it releases, never an alpha's or a beta's
+(`docs/agents/user-docs.md`).
 
 CI cannot run the GPU profile: no runner has an NVIDIA card. Correctness on
 the card stays on the development machine (`docs/agents/testing.md`).

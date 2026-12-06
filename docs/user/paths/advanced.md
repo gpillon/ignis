@@ -27,7 +27,8 @@ explains its mechanism.
 4. **[Speculative decoding](../concepts/speculative-decoding.md)** — DFlash2 for
    the 27B, MTP for Flash-Next, and when each pays.
 5. **[Models and artifacts](../concepts/models-and-artifacts.md)** — the 27B,
-   Flash-Next and the image model, and what each needs in VRAM and host RAM.
+   Flash-Next, Qwen4-35B-A3B (from 0.11.3) and the image model, and what each
+   needs in VRAM and host RAM.
 
 ## Configure it
 

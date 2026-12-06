@@ -2,7 +2,8 @@
 //! run beside the tests, and nothing is published
 //! before the tests pass; the CPU-only suite runs as shards whose count the
 //! matrix and the shard script agree on; the Linux build compiles the kernel
-//! leaf in a layer of its own.
+//! leaf in a layer of its own; a tag with a prerelease part is published as a
+//! GitHub prerelease, never `latest` (GitHub #808).
 //!
 //! What publishes is read off the workflow, as in fork_publishing.rs, so a
 //! publishing job added later is held to `needs: test` as it lands.
@@ -388,4 +389,82 @@ fn the_container_build_compiles_the_leaf_in_a_layer_only_kernel_invalidates() {
         let copies = containerfile.matches(&format!("COPY --from=build /out/{binary} ")).count();
         assert_eq!(copies, 2, "the artifacts and runtime stages copy {binary} from /out");
     }
+}
+
+/// `expression`, a `${{ }}` condition of this workflow, evaluated with the
+/// values `context` gives its names: a conjunction (`&&`) of `startsWith(name,
+/// 'text')`, `contains(name, 'text')`, `name == 'text'` and `name != 'text'`,
+/// each one negated by a leading `!`. Any other form fails the test, so a
+/// condition rewritten into one is read again rather than misread.
+fn evaluate(expression: &Value, context: &[(&str, &str)]) -> bool {
+    let value = |name: &str| context.iter().find(|(known, _)| *known == name).map(|(_, value)| *value).unwrap_or_else(|| panic!("no value for `{name}`"));
+    let literal = |text: &str| text.trim().strip_prefix('\'').and_then(|text| text.strip_suffix('\'')).unwrap_or_else(|| panic!("`{text}` is no quoted text")).to_owned();
+    let call = |atom: &str, function: &str| {
+        let arguments = atom.strip_prefix(function)?.strip_prefix('(')?.strip_suffix(')')?;
+        let (name, text) = arguments.split_once(',')?;
+        Some((value(name.trim()), literal(text)))
+    };
+    condition(expression).split(" && ").all(|atom| {
+        let (negated, atom) = atom.strip_prefix('!').map_or((false, atom), |atom| (true, atom));
+        let holds = if let Some((value, text)) = call(atom, "startsWith") {
+            value.starts_with(&text)
+        } else if let Some((value, text)) = call(atom, "contains") {
+            value.contains(&text)
+        } else if let Some((name, text)) = atom.split_once(" == ") {
+            value(name) == literal(text)
+        } else if let Some((name, text)) = atom.split_once(" != ") {
+            value(name) != literal(text)
+        } else {
+            panic!("`{atom}` is no form this test evaluates")
+        };
+        holds != negated
+    })
+}
+
+/// GitHub #808: a version with a prerelease part (`0.11.3-alpha.1`, as
+/// mk/version.sh accepts it) is published as a GitHub prerelease, never the
+/// repository's latest release, and its image gets no `latest` tag; a plain
+/// `x.y.z` tag is published as before: the release is the latest, and so is
+/// the image. A push to main tags the image `develop` alone. Each condition is
+/// the workflow's own, evaluated for the ref.
+#[test]
+fn a_tag_with_a_prerelease_part_is_a_github_prerelease_never_latest() {
+    let workflow = workflow();
+    let jobs = jobs(&workflow);
+    let outputs = get(job(jobs, "version"), "outputs").and_then(Value::as_mapping).expect("the version job has outputs");
+    let output = |name: &str| get(outputs, name).unwrap_or_else(|| panic!("the version job outputs `{name}`"));
+    let meta = steps(job(jobs, "linux"))
+        .into_iter()
+        .find(|step| text(step, "uses").unwrap_or("").starts_with("docker/metadata-action@"))
+        .and_then(|step| get(step, "with").and_then(Value::as_mapping))
+        .expect("the linux job reads the image's tags off docker/metadata-action");
+    // metadata-action's own `latest` (flavor `latest=auto`) is off, so the
+    // workflow's one line is the only one that tags it.
+    let flavor = text(meta, "flavor").expect("the image's flavor is stated");
+    assert!(flavor.lines().any(|line| line.trim() == "latest=false"), "{flavor}");
+    let tags = text(meta, "tags").expect("the image's tags");
+    let latest = tags.lines().map(str::trim).filter(|line| line.starts_with("type=raw,value=latest,")).collect::<Vec<_>>();
+    let [latest] = latest.as_slice() else { panic!("one line tags the image `latest`: {tags}") };
+    let latest = Value::String(latest.strip_prefix("type=raw,value=latest,enable=").expect("an `enable` condition").to_owned());
+    let release = steps(job(jobs, "release"))
+        .into_iter()
+        .find(|step| text(step, "uses").unwrap_or("").starts_with("softprops/action-gh-release@"))
+        .and_then(|step| get(step, "with").and_then(Value::as_mapping))
+        .expect("the release job publishes with softprops/action-gh-release");
+    let with = |name: &str| get(release, name).unwrap_or_else(|| panic!("the release states `{name}`"));
+
+    for (reference, name, prerelease) in [("refs/tags/v0.11.3", "v0.11.3", false), ("refs/tags/v0.11.3-alpha.1", "v0.11.3-alpha.1", true), ("refs/tags/v1.0.0-rc.2", "v1.0.0-rc.2", true)] {
+        let github = [("github.ref", reference), ("github.ref_name", name)];
+        let is_release = evaluate(output("is_release"), &github).to_string();
+        let is_prerelease = evaluate(output("prerelease"), &github).to_string();
+        assert_eq!((is_release.as_str(), is_prerelease.as_str()), ("true", if prerelease { "true" } else { "false" }), "{name}");
+        let needs = [("needs.version.outputs.is_release", is_release.as_str()), ("needs.version.outputs.prerelease", is_prerelease.as_str())];
+        assert_eq!(evaluate(with("prerelease"), &needs), prerelease, "{name}: a GitHub prerelease");
+        assert_eq!(evaluate(with("make_latest"), &needs), !prerelease, "{name}: the repository's latest release");
+        assert_eq!(evaluate(&latest, &needs), !prerelease, "{name}: the image's `latest` tag");
+    }
+    let main = [("github.ref", "refs/heads/main"), ("github.ref_name", "main")];
+    let (is_release, is_prerelease) = (evaluate(output("is_release"), &main).to_string(), evaluate(output("prerelease"), &main).to_string());
+    let needs = [("needs.version.outputs.is_release", is_release.as_str()), ("needs.version.outputs.prerelease", is_prerelease.as_str())];
+    assert!(!evaluate(&latest, &needs), "main tags no image `latest`");
 }

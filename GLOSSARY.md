@@ -955,6 +955,14 @@ and written only at a **chunk boundary**.
 Tier 2: the disk tier below KV-RAM (ADR 0045). It takes what KV-RAM gives up,
 instead of discarding it, and a device victim KV-RAM cannot take.
 
+**Room standing**:
+The room **KV-RAM** keeps for the **prompt checkpoint** the device would move
+down to it next, while every device **retained slot** is taken: the write to
+**KV-disk** that move would start, started ahead, so the checkpoint takes its
+room at once instead of being given up while a file commits (ADR 0045).
+_Avoid_: write-ahead, reservation (no copy of state still resident is made, and
+nothing is set aside).
+
 **Live move**:
 A sequence still being served, moved down a **residency tier** for the room an
 admission ranked above it needs, and brought back later to resume bit-exact

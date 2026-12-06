@@ -125,7 +125,12 @@ the device, prompt checkpoints go before retained prefixes, the
 least recently used first within each: a checkpoint serves one conversation's
 next turn, a retained prefix every later request that opens with the same
 system block. State reaches KV-RAM lazily, only when the device is about to discard
-it, never as a copy of what is still resident. A request still waiting for room
+it, never as a copy of what is still resident. With KV-disk on, from 0.11.3,
+KV-RAM keeps room for the next checkpoint the device moves down, writing ahead
+to the disk the state that move would send there, so in most cases the
+checkpoint is not dropped while a file is written (the cases where it still
+is are on the [KV-disk](../configuration/kv-disk.md) page). A request still
+waiting for room
 holds the state it chose to resume from; when a request ranked above it needs
 those pages, it lets them go and looks again once it is its turn, resuming from
 KV-RAM if the state went there or prefilling the part it matched. From 0.11.3

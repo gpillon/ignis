@@ -67,9 +67,9 @@
 //! asks it through
 //! [`Compute::host_blob_fits`](crate::scheduler::Compute::host_blob_fits)
 //! and not here. This ledger stays the tier's *policy* — what may be held,
-//! and what goes first when something must. It hands out the next victim
-//! ([`HostTier::next_retained_victim_below`]) and the scheduler asks the
-//! backend whether giving it up made a span; where any blob sits is never
+//! and what goes first when something must. It hands out the victims in
+//! order ([`HostTier::retained_room_order`]) and the scheduler asks the
+//! backend whether giving each up made a span; where any blob sits is never
 //! this module's to know.
 
 use std::collections::{HashMap, HashSet};
@@ -686,22 +686,27 @@ impl HostTier {
         (free >= bytes).then_some(victims)
     }
 
-    /// The next retained entry a newcomer of `owner`/`used_at` may take,
-    /// lowest rank first, or `None` when nothing left ranks below it
-    /// (GitHub #213).
+    /// The retained entries a newcomer of `bytes`, captured by `owner` and
+    /// last used at `used_at`, takes its room from, in the order it takes
+    /// them (GitHub #213, #828): every entry ranking strictly below it, lowest
+    /// first, or `None` when even all of them would not free the bytes.
     ///
     /// [`Self::plan_retained_room`] answers "which entries make `bytes`
-    /// free"; this answers "which entry goes next", one at a time, under the
-    /// same strictly-below rule. KV-RAM is one arena, so free bytes are not
-    /// the whole question — a caller that has the bytes and still no span to
-    /// place the blob in keeps asking this until the backend says it fits.
-    /// The bytes cannot answer that, which is why this counts none.
-    pub fn next_retained_victim_below(
+    /// free", the first of these. The rest are for a caller that has the
+    /// bytes and still no span to place the blob in: KV-RAM is one arena, so
+    /// free bytes are not the whole question, and such a caller keeps taking
+    /// the next until the backend says the blob fits. The bytes cannot answer
+    /// that. Plans only; nothing changes.
+    pub fn retained_room_order(
         &self,
+        bytes: u64,
         owner: RequestClass,
         used_at: Instant,
         now: Instant,
-    ) -> Option<RetainedBlob> {
+    ) -> Option<Vec<RetainedBlob>> {
+        if bytes > self.capacity_bytes {
+            return None;
+        }
         let (class, tier) = self.rank_of(owner, Tier::Probation, used_at, now);
         let newcomer = RetainedRank {
             class,
@@ -709,8 +714,21 @@ impl HostTier {
             used_at,
             blob: RetainedBlob::Prefix(u64::MAX),
         };
-        let (rank, pos) = self.discardable(now).into_iter().next()?;
-        (rank < newcomer).then(|| self.retained[pos].blob)
+        let mut free = self.capacity_bytes - self.used_bytes.min(self.capacity_bytes);
+        let mut order = Vec::new();
+        for (rank, pos) in self.discardable(now) {
+            if rank >= newcomer {
+                break;
+            }
+            free = free.saturating_add(self.retained[pos].bytes);
+            order.push(self.retained[pos].blob);
+        }
+        (free >= bytes).then_some(order)
+    }
+
+    /// The bytes of KV-RAM's budget no entry holds.
+    pub fn free_bytes(&self) -> u64 {
+        self.capacity_bytes.saturating_sub(self.used_bytes)
     }
 
     /// Admit a materialized retained checkpoint. The caller made room first

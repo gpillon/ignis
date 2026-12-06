@@ -150,7 +150,7 @@ pub use checkpoint::{
 pub use compute::{LayerKind, ModelConfig};
 pub use decision::{AnswerAlphabet, AnswerToken, LabelTokenizer, Readout};
 pub use concrete::{
-    Clock, ConcreteScheduler, DEFAULT_SERVING_CHUNK_TOKENS, MAX_PREFILL_ATTEMPTS, SchedulerConfig,
+    Clock, ConcreteScheduler, DEFAULT_SERVING_CHUNK_TOKENS, MAX_PREFILL_ATTEMPTS, RoomStanding, SchedulerConfig,
     resolve_serving_chunk_tokens,
 };
 pub use host::{HostEntry, HostError, HostTier, KvRamVictim, RetainedKvRamEntry, Tier};
@@ -174,7 +174,7 @@ pub use retained_slot::{
 pub use scheduler::{
     Compute, DecodeJob, DecodeOutcome, DiskBlob, DiskBlobMeta, DiskEvent, DiskOp, DiskOutcome, DiskSource,
     DiskTarget, KvRamEvent, KvRamMove, KvRamOutcome, Occupancy, PrefillJob, PrefillOutcome, RepairJob, RetainedAt,
-    Scheduler, PendingToken,
+    Scheduler, PendingToken, TransferWaker,
 };
 pub use rope_scaling::{
     DEFAULT_YARN_BETA_FAST, DEFAULT_YARN_BETA_SLOW, DEFAULT_YARN_TEMPERATURE,

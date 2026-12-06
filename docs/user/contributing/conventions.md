@@ -111,5 +111,6 @@ pages under `docs/user/reference/` are generated: change the code, then run
   git's default `Merge branch 'x' into y`, and no commit carries a
   `Co-Authored-By` trailer. `make setup` turns on `.githooks/commit-msg`,
   which refuses a message that breaks these rules; the release commit,
-  `ignis X.Y.Z`, is the one exception.
+  `ignis X.Y.Z` or `ignis X.Y.Z-alpha.1` for a prerelease, is the one
+  exception.
 - Diffs stay semantic: no reformatting of lines a change does not touch.

@@ -4,6 +4,10 @@
 #
 #   v*.*.* tag   the release: image tagged <version> + <major>.<minor> +
 #                latest, and a GitHub release with the archives.
+#   v*.*.*-<pre> a release with a prerelease part (v0.11.3-alpha.1,
+#                v1.0.0-rc.1; mk/version.sh accepts it): the same, published
+#                as a GitHub prerelease and never the repository's latest
+#                release, the image tagged <version> alone (GitHub #808).
 #   main         a development build, NOT a release (ADR 0032): the image
 #                tagged `develop` only, and a rolling
 #                GitHub prerelease whose tag `develop` is moved to the run's
@@ -115,6 +119,10 @@ jobs:
     outputs:
       version: ${{ steps.resolve.outputs.version }}
       is_release: ${{ startsWith(github.ref, 'refs/tags/v') }}
+      # A release whose version has a prerelease part, after a hyphen
+      # (0.11.3-alpha.1): a GitHub prerelease, never `latest`, and an image
+      # with no `latest` tag. The check below holds the tag to Cargo.toml.
+      prerelease: ${{ startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-') }}
       # What the archives are named after: v<version> for a release, and for
       # anything else a name that cannot be mistaken for one.
       label: ${{ steps.resolve.outputs.label }}
@@ -449,14 +457,23 @@ jobs:
       # The labels it generates take the image's description from the
       # repository's, in place of the Containerfile's; the one below names the
       # cards this image's `86;120a` build runs on (#482).
+      #
+      # A prerelease (GitHub #808) is tagged <version> alone: for a version
+      # with a prerelease part, metadata-action's `{{major}}.{{minor}}`
+      # pattern gives the full version, not <major>.<minor> ("pre-release
+      # (rc, beta, alpha) will only extend {{version}}", its README), and the
+      # `latest` line is off. Its own `latest` (flavor `latest=auto`) is off
+      # too, so that line is the one place `latest` is decided.
       - id: meta
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository }}
+          flavor: |
+            latest=false
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+            type=raw,value=latest,enable=${{ needs.version.outputs.is_release == 'true' && needs.version.outputs.prerelease != 'true' }}
             type=raw,value=develop,enable=${{ github.ref == 'refs/heads/main' }}
           labels: |
             org.opencontainers.image.description=ignis: OpenAI-compatible inference server for Qwen3.8 on NVIDIA RTX 30 and RTX 40 (Ampere, Ada) and RTX 50 and RTX PRO (Blackwell) cards, with the Playground UI
@@ -778,7 +795,8 @@ jobs:
   # 0032, #552): the OCI archive that job wrote, copied to
   # each tag docker/metadata-action gave it there, index and provenance
   # attestation included (`--all`), with its digests unchanged. A `v*` tag
-  # pushes <version>, <major>.<minor> and latest, main pushes `develop`.
+  # pushes <version>, <major>.<minor> and latest, one with a prerelease part
+  # <version> alone, main pushes `develop`.
   image:
     needs: [version, test, network, linux]
     if: github.repository == 'gpillon/ignis' && (startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main')
@@ -848,10 +866,16 @@ jobs:
       - name: What will be released
         run: ls -l dist
 
+      # A version with a prerelease part is a GitHub prerelease and never the
+      # repository's latest release (GitHub #808), so `releases/latest`, which
+      # the install pages send new users to, stays the newest x.y.z; a plain
+      # x.y.z is the latest, the API's default.
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*
+          prerelease: ${{ needs.version.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.version.outputs.prerelease != 'true' }}
           # This only ever adds the compare link: it lists merged PRs and this
           # repo merges locally. What a release changed is written by hand
           # into the body below, from the draft `make changelog` prints (it is

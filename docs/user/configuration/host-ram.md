@@ -121,6 +121,23 @@ eight lanes and 2.3x its prefill (a 32K-token TTFT of 7.4 s instead of 16.9 s,
 [finding](../../findings/2026-10-18-rtxpro6000-profile-measured.md)). A local
 NVMe was not measured.
 
+## Host RAM for Qwen4-35B-A3B
+
+From 0.11.3. On a 32 GB card every expert of Qwen4-35B-A3B is in VRAM, so none
+is in host RAM. What it keeps there is its n-gram table, **11.5 GB**, held whole
+where the host has room for it: every built-in profile sets its
+`ngram.hot_bytes` to `auto` (the flag `--qwen435ba3b-ngram-hot-bytes`), which
+gives the table what the plan leaves after its other lines and the margin, so a
+host with less free RAM holds part
+of it and the rest is read from the model's file on disk when a step needs it
+([n-gram cache](ngram-cache.md)). Held whole, it took 40-45% off the first
+token of a prompt alone and decoded 4-10% faster on the RTX 5090
+([finding](../../findings/2026-12-05-qwen4-35b-a3b-measured-on-the-rtx-5090.md)).
+With images on, the `rtx5090` profile's default, the vision tower and its
+embedding pool take **0.6 GB** more
+([Qwen4-35B-A3B's vision](vision.md#qwen4-35b-a3b)). Its file takes 27 GB of
+disk ([Qwen4-35B-A3B](../concepts/models-and-artifacts.md#qwen4-35b-a3b)).
+
 ## Host RAM for the 27B
 
 The 27B keeps its token embedding (1.35 GB, a 5,440-byte row per token) in

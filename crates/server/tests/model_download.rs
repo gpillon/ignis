@@ -33,6 +33,8 @@ use ignis_server::download::{CatalogEntry, CatalogFile, CatalogLayer, Download, 
 const ARTIFACT: &str = "test-model.ninfer";
 const SIDECAR: &str = "test-model.ninfer.graft.json";
 const COMPANION: &str = "test-model-mtp.ninfer";
+/// A model kept as one `.ignis` file, with no sidecar (ADR 0109).
+const IGNIS: &str = "test-model.ignis";
 const REPO: &str = "ignis-test/model";
 const REVISION: &str = "0123456789abcdef0123456789abcdef01234567";
 const SIDECAR_BODY: &[u8] = br#"{"recipe_id":"test"}"#;
@@ -46,6 +48,11 @@ fn artifact_bytes() -> Vec<u8> {
 /// A companion container between the sidecar and the artifact in size.
 fn companion_bytes() -> Vec<u8> {
     (0..8 * 1024u32).map(|i| (i % 13) as u8).collect()
+}
+
+/// The `.ignis` file the repo serves: its magic, then bytes.
+fn ignis_bytes() -> Vec<u8> {
+    b"IGNISMDL".iter().copied().chain((0..16 * 1024u32).map(|i| (i % 7) as u8)).collect()
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -142,6 +149,7 @@ fn body_of(file: &str) -> Option<Vec<u8>> {
         ARTIFACT => Some(artifact_bytes()),
         SIDECAR => Some(SIDECAR_BODY.to_vec()),
         COMPANION => Some(companion_bytes()),
+        IGNIS => Some(ignis_bytes()),
         _ => None,
     }
 }
@@ -768,6 +776,57 @@ async fn model_download_fetches_an_entry_into_the_download_path_and_prints_its_a
     assert!(progress.iter().any(|line| line.starts_with("test-model:") && line.contains(&endpoint)), "{progress:?}");
     assert!(progress.iter().any(|line| line.contains(SIDECAR) && line.contains("verified")), "{progress:?}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An operator catalog listing the served repo's `.ignis` file alone as
+/// `test-ignis`, pinned to `sha256`: an entry of one file and no sidecar, as
+/// the built-in Qwen4-35B-A3B's is.
+fn ignis_catalog(sha256: &str) -> OneFile {
+    let bytes = ignis_bytes().len();
+    let text = format!(
+        "models:
+  - id: test-ignis
+    repo: {REPO}
+    revision: \"{REVISION}\"
+    artifact: {IGNIS}
+    card_class: 32
+    generation: blackwell
+    files:
+      - {{ name: {IGNIS}, bytes: {bytes}, sha256: \"{sha256}\" }}
+"
+    );
+    OneFile(PathBuf::from("ops.catalog.yaml"), text)
+}
+
+#[tokio::test]
+async fn model_download_fetches_an_entry_of_one_ignis_file_and_checks_it() {
+    // GitHub #808: the one file is the whole entry. It alone is asked for, no
+    // sidecar, checked against its pins and printed; pinned to other bytes,
+    // the same body is refused, nonzero, and nothing lands at its name.
+    let (addr, state) = repo_server().await;
+    let endpoint = format!("http://{addr}");
+    let pinned_ignis = pinned(IGNIS, &ignis_bytes());
+    for (sha256, verifies) in [(pinned_ignis.sha256.clone(), true), (sha256_hex(b"another model"), false)] {
+        let dir = temp_dir("cli-ignis");
+        let dir_text = dir.display().to_string();
+        let argv = ["model", "download", "test-ignis", "--download-catalog", "ops.catalog.yaml", "--download-endpoint", &endpoint, "--download-path", &dir_text];
+
+        let (stdout, progress, code) = ran(command(&argv, &ignis_catalog(&sha256))).await;
+
+        if verifies {
+            assert_eq!(code, 0, "{progress:?}");
+            assert_eq!(stdout.trim(), dir.join(IGNIS).display().to_string());
+            assert_eq!(state.requested(), [IGNIS], "{progress:?}");
+            assert_eq!(std::fs::read(dir.join(IGNIS)).unwrap(), ignis_bytes());
+            assert!(progress.iter().any(|line| line.contains(IGNIS) && line.contains("verified")), "{progress:?}");
+        } else {
+            assert_ne!(code, 0, "{progress:?}");
+            assert!(stdout.is_empty(), "{stdout}");
+            assert!(progress.iter().any(|line| line.starts_with("test-ignis: failed")), "{progress:?}");
+            assert!(!dir.join(IGNIS).exists(), "nothing unverified at its name");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[tokio::test]

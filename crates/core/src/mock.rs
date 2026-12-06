@@ -20,6 +20,7 @@ use crate::decision::{Readout, argmax, log_sum_exp};
 use crate::scheduler::{
     Compute, DecodeJob, DecodeOutcome, DiskBlob, DiskBlobMeta, DiskEvent, DiskOp, DiskOutcome, DiskSource, DiskTarget,
     KvRamEvent, KvRamMove, KvRamOutcome, PrefillJob, PrefillOutcome, RepairJob, PendingToken, HostCut, NO_HOST_ROOM,
+    TransferWaker,
 };
 use crate::types::{ComputeError, FinishReason, RequestId, SpecCounters, TokenId};
 
@@ -132,6 +133,9 @@ struct Inner {
     /// disk, which takes nothing -- every scenario that is not about the
     /// tier.
     disk: Option<FakeDiskState>,
+    /// What the scheduler handed for a write that lands between advances
+    /// (GitHub #828).
+    waker: Option<TransferWaker>,
     /// Live moves through KV-RAM a window at a time (GitHub #309), or `None`:
     /// moves in one call, the default.
     ram: Option<FakeRamState>,
@@ -300,11 +304,22 @@ struct FakeTransfer {
     windows_left: u64,
     /// Advances before the next window moves.
     wait: u32,
+    /// On a disk with a speed, a write from KV-RAM: when its windows land, on
+    /// the virtual clock, whether the waker was told, and whether its header
+    /// page was queued, which an advance does and the next one commits
+    /// (GitHub #828).
+    lands_at: Option<Duration>,
+    woken: bool,
+    header_queued: bool,
 }
 
 #[derive(Debug)]
 struct FakeDiskState {
     shape: FakeDisk,
+    /// The volume's speed for writes from KV-RAM, in bytes a second, or
+    /// `None`: a window an advance, as every other transfer
+    /// ([`MockCompute::with_disk_speed`]).
+    kv_ram_bytes_per_second: Option<u64>,
     /// Committed files: their bytes on the volume, and the blob's own.
     files: HashMap<DiskBlob, (u64, u64)>,
     transfers: Vec<FakeTransfer>,
@@ -315,6 +330,13 @@ struct FakeDiskState {
     spills: Vec<(DiskBlob, DiskSource)>,
     restores: Vec<DiskBlob>,
     discards: Vec<DiskBlob>,
+    /// Spills withdrawn, in order (GitHub #828); each reported as failed at
+    /// the next advance, its source kept.
+    withdrawals: Vec<DiskBlob>,
+    withdrawn: Vec<DiskBlob>,
+    /// How many times the volume was asked whether a file fits
+    /// ([`Compute::disk_fits`]): a free-space query on a real one.
+    fits_asked: usize,
     /// For each `disk_advance` call, the blobs that moved a window.
     windows: Vec<Vec<DiskBlob>>,
 }
@@ -539,6 +561,35 @@ impl MockCompute {
         Arc::new(move || time.start + Duration::from_micros(time.elapsed_micros.load(Ordering::SeqCst)))
     }
 
+    /// On a mock with virtual time, let `gap` pass with no call (GitHub
+    /// #828): the time between one request's end and the next one's arrival.
+    ///
+    /// Panics on a mock without virtual time.
+    ///
+    /// A write from KV-RAM on a disk with a speed that has landed by then
+    /// calls the scheduler's waker, once: the IO thread finishing it.
+    pub fn pass_time(&self, gap: Duration) {
+        self.time.as_ref().expect("time passes on a mock with MockCompute::with_virtual_time").spend(gap);
+        let now = self.elapsed();
+        let (landed, waker) = {
+            let mut g = self.inner.lock().unwrap();
+            let landed = g.disk.as_mut().map_or(0, |disk| {
+                let mut landed = 0;
+                for t in disk.transfers.iter_mut().filter(|t| t.lands_at.is_some_and(|at| at <= now) && !t.woken) {
+                    t.woken = true;
+                    landed += 1;
+                }
+                landed
+            });
+            (landed, g.waker.clone())
+        };
+        if let Some(waker) = waker {
+            for _ in 0..landed {
+                waker();
+            }
+        }
+    }
+
     /// When each of [`Self::prefill_calls`] started, on a mock with virtual
     /// time, since its clock's start.
     pub fn prefill_call_times(&self) -> Vec<Duration> {
@@ -591,10 +642,18 @@ impl MockCompute {
         mock
     }
 
+    /// [`Self::with_host_arena`] on a mock already built, its blobs sized as
+    /// it sizes them (GitHub #828: a model's sections in an arena).
+    pub fn with_arena(self, capacity_bytes: u64) -> Self {
+        self.inner.lock().unwrap().arena = Some(MockHostArena::new(capacity_bytes));
+        self
+    }
+
     /// A mock with a fake KV-disk of `disk`'s shape (spec vram-budget/03).
     pub fn with_disk(self, disk: FakeDisk) -> Self {
         self.inner.lock().unwrap().disk = Some(FakeDiskState {
             shape: disk,
+            kv_ram_bytes_per_second: None,
             files: HashMap::new(),
             transfers: Vec::new(),
             failing_writes: false,
@@ -602,6 +661,9 @@ impl MockCompute {
             spills: Vec::new(),
             restores: Vec::new(),
             discards: Vec::new(),
+            withdrawals: Vec::new(),
+            withdrawn: Vec::new(),
+            fits_asked: 0,
             windows: Vec::new(),
         });
         self
@@ -645,6 +707,29 @@ impl MockCompute {
             .expect("windowed KV-RAM moves need MockCompute::with_windowed_kv_ram"))
     }
 
+    /// A mock with virtual time and a fake disk whose writes from KV-RAM run
+    /// at `bytes_per_second` on the clock, every window queued at once
+    /// (GitHub #828), as the real tier's do: their windows land that long
+    /// after the write started, whatever the advances, and call the
+    /// scheduler's waker once time has passed them ([`Self::pass_time`]); the
+    /// next advance queues the header page, which lands at once and calls it
+    /// again; the advance after commits the file. Writes from the device and
+    /// restores still move a window per `advances_per_window` advances.
+    ///
+    /// Panics on a mock without virtual time or a fake disk.
+    pub fn with_disk_speed(self, bytes_per_second: u64) -> Self {
+        assert!(self.time.is_some(), "a disk's speed needs MockCompute::with_virtual_time");
+        self.with_fake_disk(|disk| disk.kv_ram_bytes_per_second = Some(bytes_per_second.max(1)));
+        self
+    }
+
+    /// The virtual clock's reading, since its start; zero without one.
+    fn elapsed(&self) -> Duration {
+        self.time.as_ref().map_or(Duration::ZERO, |time| {
+            Duration::from_micros(time.elapsed_micros.load(Ordering::SeqCst))
+        })
+    }
+
     /// Make every disk write from now on fail once its first window moved
     /// (or succeed again, with `false`): a volume that errors mid-file.
     pub fn fail_disk_writes(&self, failing: bool) {
@@ -677,6 +762,17 @@ impl MockCompute {
     /// The files the fake disk was told to delete, in order.
     pub fn disk_discards(&self) -> Vec<DiskBlob> {
         self.with_fake_disk(|disk| disk.discards.clone())
+    }
+
+    /// The spills the scheduler withdrew, in order (GitHub #828).
+    pub fn disk_withdrawals(&self) -> Vec<DiskBlob> {
+        self.with_fake_disk(|disk| disk.withdrawals.clone())
+    }
+
+    /// How many times the scheduler asked the volume whether a file fits
+    /// (GitHub #828): a free-space query on a real one.
+    pub fn disk_fits_asked(&self) -> usize {
+        self.with_fake_disk(|disk| disk.fits_asked)
     }
 
     /// For each `disk_advance` call so far, the blobs that moved a window.
@@ -1575,10 +1671,11 @@ impl Compute for MockCompute {
     // a scenario check that a moved request's output continues unbroken.
 
     fn disk_fits(&self, bytes: u64) -> bool {
-        let g = self.inner.lock().unwrap();
-        let Some(disk) = g.disk.as_ref() else {
+        let mut g = self.inner.lock().unwrap();
+        let Some(disk) = g.disk.as_mut() else {
             return false;
         };
+        disk.fits_asked += 1;
         let held: u64 = disk.files.values().map(|&(file, _)| file).sum::<u64>()
             + disk.transfers.iter().filter(|t| t.from.is_some()).map(|t| t.file_bytes).sum::<u64>();
         held.saturating_add(crate::disk::disk_file_bytes(bytes)) <= disk.shape.room_bytes
@@ -1586,11 +1683,16 @@ impl Compute for MockCompute {
 
     fn disk_spill(&self, blob: DiskBlob, from: DiskSource, _meta: DiskBlobMeta) -> Result<u64, ComputeError> {
         let bytes = self.disk_blob_bytes(blob);
+        let now = self.elapsed();
         let mut g = self.inner.lock().unwrap();
         let Some(disk) = g.disk.as_mut() else {
             return Err(ComputeError::Kernel(-1));
         };
         let windows = bytes.div_ceil(disk.shape.window_bytes).max(1);
+        let lands_at = disk
+            .kv_ram_bytes_per_second
+            .filter(|_| from == DiskSource::KvRam)
+            .map(|speed| now + Duration::from_micros(bytes.saturating_mul(1_000_000) / speed));
         disk.transfers.push(FakeTransfer {
             blob,
             from: Some(from),
@@ -1599,6 +1701,9 @@ impl Compute for MockCompute {
             blob_bytes: bytes,
             windows_left: windows,
             wait: disk.shape.advances_per_window.saturating_sub(1),
+            lands_at,
+            woken: false,
+            header_queued: false,
         });
         disk.spills.push((blob, from));
         Ok(bytes)
@@ -1621,22 +1726,44 @@ impl Compute for MockCompute {
             blob_bytes,
             windows_left: windows,
             wait: disk.shape.advances_per_window.saturating_sub(1),
+            lands_at: None,
+            woken: false,
+            header_queued: false,
         });
         disk.restores.push(blob);
         Ok(())
     }
 
     fn disk_advance(&self) -> Vec<DiskEvent> {
+        let now = self.elapsed();
         let mut g = self.inner.lock().unwrap();
+        let waker = g.waker.clone();
         let Some(disk) = g.disk.as_mut() else {
             return Vec::new();
         };
+        let mut headers = 0;
         let mut moved = Vec::new();
         let mut ended = Vec::new();
         let mut kv_ram_freed = Vec::new();
         let per_window = disk.shape.advances_per_window.saturating_sub(1);
         let mut keep = Vec::with_capacity(disk.transfers.len());
         for mut t in std::mem::take(&mut disk.transfers) {
+            // A write at the disk's speed fails at the first advance on a
+            // failing volume. Otherwise, once the clock has passed its
+            // windows, an advance queues its header page, which lands at once
+            // and wakes the engine, and the next advance commits it.
+            if let Some(at) = t.lands_at {
+                if !disk.failing_writes && (at > now || !t.header_queued) {
+                    if at <= now {
+                        t.header_queued = true;
+                        headers += 1;
+                    }
+                    keep.push(t);
+                    continue;
+                }
+                t.wait = 0;
+                t.windows_left = 1;
+            }
             if t.wait > 0 {
                 t.wait -= 1;
                 keep.push(t);
@@ -1682,6 +1809,13 @@ impl Compute for MockCompute {
         }
         disk.transfers = keep;
         disk.windows.push(moved);
+        // A withdrawn spill's source has its bytes back, as a failed one's.
+        for blob in std::mem::take(&mut disk.withdrawn) {
+            ended.push(DiskEvent {
+                blob,
+                outcome: DiskOutcome::Failed { op: DiskOp::Write },
+            });
+        }
         // The KV-RAM spans of the blobs written from them come back with the
         // commit, as the real tier's do.
         if let Some(arena) = g.arena.as_mut() {
@@ -1691,6 +1825,12 @@ impl Compute for MockCompute {
                     DiskBlob::Checkpoint(publisher) => MockBlob::Checkpoint(publisher),
                     DiskBlob::Prefix(publisher, tokens) => MockBlob::Prefix(publisher, tokens),
                 });
+            }
+        }
+        drop(g);
+        if let Some(waker) = waker {
+            for _ in 0..headers {
+                waker();
             }
         }
         ended
@@ -1705,6 +1845,15 @@ impl Compute for MockCompute {
         }
     }
 
+    fn disk_withdraw(&self, blob: DiskBlob) {
+        let mut g = self.inner.lock().unwrap();
+        if let Some(disk) = g.disk.as_mut() {
+            disk.transfers.retain(|t| t.blob != blob);
+            disk.withdrawals.push(blob);
+            disk.withdrawn.push(blob);
+        }
+    }
+
     fn disk_abandon_restore(&self, request: RequestId) {
         let mut g = self.inner.lock().unwrap();
         if let Some(disk) = g.disk.as_mut() {
@@ -1712,6 +1861,10 @@ impl Compute for MockCompute {
                 !matches!(t.into, Some(DiskTarget::Sequence { request: r, .. }) if r == request)
             });
         }
+    }
+
+    fn set_transfer_waker(&self, waker: TransferWaker) {
+        self.inner.lock().unwrap().waker = Some(waker);
     }
 }
 

@@ -2781,6 +2781,16 @@ impl<L: StepLeaf> Compute for RuntimeCompute<L> {
     fn disk_abandon_restore(&self, request: RequestId) {
         self.tier_abandon_restore(request)
     }
+
+    fn disk_withdraw(&self, blob: ignis_core::DiskBlob) {
+        self.tier_withdraw(blob)
+    }
+
+    fn set_transfer_waker(&self, waker: ignis_core::TransferWaker) {
+        if let Some(tier) = self.disk.lock().unwrap().as_ref() {
+            tier.store.io.set_waker(waker);
+        }
+    }
 }
 
 impl<L: StepLeaf> Drop for RuntimeCompute<L> {

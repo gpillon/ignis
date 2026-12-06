@@ -25,7 +25,9 @@
 //! - **Two IO threads**, a writer and a reader, each running one positional
 //!   unbuffered request at a time ([`IoThreads`]). Neither starts a request
 //!   while a prefill's n-gram gather is pending ([`GatherGate`]); a request
-//!   already started finishes its window.
+//!   already started finishes its window. A request cancelled before it
+//!   starts is dropped, and one that asks it wakes the engine when it ends
+//!   ([`JobControl`], GitHub #828).
 //! - **The budget is a ceiling, not a reservation**: `min(--kv-disk-bytes,
 //!   volume free - 10 GiB)` at start ([`effective_budget`]), and a write that
 //!   would cross the margin is refused ([`DiskStore::fits`]).
@@ -33,7 +35,7 @@
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -42,7 +44,7 @@ use ignis_artifact::{DirectReader, DirectWriter};
 use ignis_core::BlobIdentity;
 use ignis_core::compute::ModelFamily;
 use ignis_core::ngram_table::GatherGate;
-use ignis_core::scheduler::DiskBlob;
+use ignis_core::scheduler::{DiskBlob, TransferWaker};
 
 /// A window: what one copy crosses PCIe with, and one IO request moves
 /// (spec vram-budget/03).
@@ -551,6 +553,26 @@ pub enum Job {
     Delete { path: PathBuf },
 }
 
+/// What a job carries beside its IO (GitHub #828).
+#[derive(Clone, Default)]
+pub struct JobControl {
+    /// Once set, the job is dropped unrun if it has not started: its ticket
+    /// reports [`CANCELLED`]. A transfer's every job shares its flag.
+    pub cancel: Option<Arc<AtomicBool>>,
+    /// Whether the thread calls the store's waker once the job has ended,
+    /// run or dropped ([`IoThreads::set_waker`]).
+    pub wake: bool,
+}
+
+impl JobControl {
+    fn cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+}
+
+/// What the ticket of a job dropped unrun reports.
+pub const CANCELLED: &str = "cancelled before it started";
+
 /// How a job ended: the CRC32 it took, or why it failed. Polled by the model
 /// thread, which never waits on it except to let memory go on a cancel.
 #[derive(Debug, Clone, Default)]
@@ -585,10 +607,12 @@ impl Ticket {
 pub struct IoThreads {
     writer: Worker,
     reader: Worker,
+    /// What a job that asks it calls when it ends (GitHub #828).
+    waker: Arc<Mutex<Option<TransferWaker>>>,
 }
 
 struct Worker {
-    jobs: Option<mpsc::Sender<(Job, Ticket)>>,
+    jobs: Option<mpsc::Sender<(Job, Ticket, JobControl)>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -596,14 +620,26 @@ impl IoThreads {
     /// Start both threads; neither starts a request while `gate` says a
     /// prefill gather is pending.
     pub fn start(gate: GatherGate) -> io::Result<Self> {
+        let waker = Arc::new(Mutex::new(None));
         Ok(Self {
-            writer: Worker::start("ignis-kv-disk-writer", gate.clone())?,
-            reader: Worker::start("ignis-kv-disk-reader", gate)?,
+            writer: Worker::start("ignis-kv-disk-writer", gate.clone(), Arc::clone(&waker))?,
+            reader: Worker::start("ignis-kv-disk-reader", gate, Arc::clone(&waker))?,
+            waker,
         })
+    }
+
+    /// What a job submitted with [`JobControl::wake`] calls when it ends.
+    pub fn set_waker(&self, waker: TransferWaker) {
+        *self.waker.lock().unwrap() = Some(waker);
     }
 
     /// Queue a write or a delete on the writer, a read on the reader.
     pub fn submit(&self, job: Job) -> Ticket {
+        self.submit_with(job, JobControl::default())
+    }
+
+    /// [`Self::submit`], under `control`.
+    pub fn submit_with(&self, job: Job, control: JobControl) -> Ticket {
         let worker = match job {
             Job::Read { .. } => &self.reader,
             Job::Write { .. } | Job::Delete { .. } => &self.writer,
@@ -612,7 +648,7 @@ impl IoThreads {
         let sent = worker
             .jobs
             .as_ref()
-            .is_some_and(|jobs| jobs.send((job, ticket.clone())).is_ok());
+            .is_some_and(|jobs| jobs.send((job, ticket.clone(), control)).is_ok());
         if !sent {
             ticket.set(Err("the KV-disk IO thread has stopped".to_string()));
         }
@@ -621,15 +657,25 @@ impl IoThreads {
 }
 
 impl Worker {
-    fn start(name: &str, gate: GatherGate) -> io::Result<Self> {
-        let (jobs, queue) = mpsc::channel::<(Job, Ticket)>();
+    fn start(name: &str, gate: GatherGate, waker: Arc<Mutex<Option<TransferWaker>>>) -> io::Result<Self> {
+        let (jobs, queue) = mpsc::channel::<(Job, Ticket, JobControl)>();
         let handle = std::thread::Builder::new().name(name.to_string()).spawn(move || {
-            for (job, ticket) in queue {
+            for (job, ticket, control) in queue {
                 // AC 22: the n-gram table's prefill gathers go first.
-                while gate.pending() {
+                while gate.pending() && !control.cancelled() {
                     std::thread::sleep(Duration::from_micros(100));
                 }
-                ticket.set(run(job));
+                if control.cancelled() {
+                    ticket.set(Err(CANCELLED.to_string()));
+                } else {
+                    ticket.set(run(job));
+                }
+                if control.wake {
+                    let waker = waker.lock().unwrap().clone();
+                    if let Some(waker) = waker {
+                        waker();
+                    }
+                }
             }
         })?;
         Ok(Self {
@@ -1084,6 +1130,52 @@ mod tests {
         assert!(!path.exists());
         drop(io);
         drop(dir);
+        let _ = std::fs::remove_dir_all(&location);
+    }
+
+    #[test]
+    fn a_cancelled_request_not_yet_started_is_dropped_and_one_that_asks_wakes_the_engine() {
+        // GitHub #828: three windows queued behind a pending gather, the last
+        // two cancelled before the gate lifts. The first is written; the
+        // others never run, and each of the three calls the waker as it ends.
+        let location = temp_location("cancel");
+        std::fs::create_dir_all(&location).unwrap();
+        let gate = GatherGate::default();
+        let io = IoThreads::start(gate.clone()).unwrap();
+        let woken = Arc::new(AtomicU64::new(0));
+        let wake = Arc::clone(&woken);
+        io.set_waker(Arc::new(move || {
+            wake.fetch_add(1, Ordering::SeqCst);
+        }));
+        let held = gate.enter();
+        let path = location.join("cancelled.kv");
+        let writer = Arc::new(DirectWriter::create(&path).unwrap());
+        let mut window = AlignedBuffer::new(3 * 4096).unwrap();
+        let ptr = window.as_mut_slice().as_mut_ptr();
+        let control = |cancel: &Arc<AtomicBool>| JobControl { cancel: Some(Arc::clone(cancel)), wake: true };
+        let (kept, dropped) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let tickets: Vec<Ticket> = (0..3)
+            .map(|i| {
+                // SAFETY: inside `window`, which outlives every ticket below.
+                let bytes = Bytes { ptr: unsafe { ptr.add(i * 4096) }, len: 4096 };
+                let job = Job::Write { file: Arc::clone(&writer), offset: i as u64 * 4096, bytes, crc_len: 4096, copy_from: None };
+                io.submit_with(job, control(if i == 0 { &kept } else { &dropped }))
+            })
+            .collect();
+        dropped.store(true, Ordering::Release);
+        drop(held);
+        assert!(tickets[0].wait().is_ok(), "the window not cancelled is written");
+        for ticket in &tickets[1..] {
+            assert_eq!(ticket.wait(), Err(CANCELLED.to_string()), "a cancelled one never runs");
+        }
+        drop(writer);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while woken.load(Ordering::SeqCst) < 3 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(woken.load(Ordering::SeqCst), 3, "each woke the engine as it ended");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 4096, "and the file holds the first window alone");
+        drop(io);
         let _ = std::fs::remove_dir_all(&location);
     }
 

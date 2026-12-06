@@ -648,6 +648,14 @@ pub enum DiskOutcome {
     Failed { op: DiskOp },
 }
 
+/// What a backend calls when a KV-disk transfer has moved on between
+/// advances and wants the next one (GitHub #828): one of its IO requests
+/// ended, a window of a write from KV-RAM or its header page among them, or a
+/// request whose end frees a staging slot another waits for. The engine
+/// advances once on it, so a write that outlives its request lands with no
+/// request running and no poll. Called on the backend's own IO thread.
+pub type TransferWaker = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 /// One KV-disk transfer that ended, as [`Compute::disk_advance`] reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiskEvent {
@@ -996,10 +1004,11 @@ pub trait Compute: Send + Sync {
     // The tier's policy — what it holds, what goes first, when a request
     // waits — is the scheduler's, over `crate::disk::DiskTier`, testable on a
     // CPU like KV-RAM's. These calls are where it meets the files. A transfer
-    // is never one call: it is started, then advanced a window at a time by
-    // `disk_advance` between steps, so the model thread waits on neither the
-    // disk nor a copy. The defaults are a backend with no disk, which takes
-    // nothing.
+    // is never one call: it is started, then advanced by `disk_advance`
+    // between steps (a window at a time, but for a write from KV-RAM, whose
+    // windows go to the writer together, GitHub #828), so the model thread
+    // waits on neither the disk nor a copy. The defaults are a backend with
+    // no disk, which takes nothing.
 
     /// Whether the volume can take a file holding a blob of `bytes` now:
     /// room above its margin, and a store not refusing writes. The tier's own
@@ -1011,7 +1020,9 @@ pub trait Compute: Send + Sync {
     /// Start writing `blob` to a file of its own from `from`, the header
     /// naming `meta`. Returns the blob's length, which the file's header
     /// records. Nothing is given up yet: the source keeps its bytes until
-    /// [`Compute::disk_advance`] reports the spill.
+    /// [`Compute::disk_advance`] reports the spill. A spill from KV-RAM hands
+    /// the writer its windows here (GitHub #828), so it moves with no advance
+    /// and calls the waker ([`Compute::set_transfer_waker`]) as it lands.
     fn disk_spill(&self, _blob: DiskBlob, _from: DiskSource, _meta: DiskBlobMeta) -> Result<u64, ComputeError> {
         Err(ComputeError::Kernel(-1))
     }
@@ -1024,8 +1035,9 @@ pub trait Compute: Send + Sync {
         Err(ComputeError::Kernel(-1))
     }
 
-    /// Advance every transfer under way by at most one window, and report
-    /// the ones that ended.
+    /// Advance every transfer under way, by at most one new window but a
+    /// write from KV-RAM, which issues every window it can (GitHub #828), and
+    /// report the ones that ended.
     fn disk_advance(&self) -> Vec<DiskEvent> {
         Vec::new()
     }
@@ -1037,6 +1049,19 @@ pub trait Compute: Send + Sync {
     /// Abandon the restore into `request` under way, leaving the file it
     /// reads: a checkpoint claimant cancelled before its state landed.
     fn disk_abandon_restore(&self, _request: RequestId) {}
+
+    /// Withdraw the spill of `blob` from KV-RAM under way, its file deleted,
+    /// its windows not yet written dropped (GitHub #828): a write for retained
+    /// state giving way to a live move. Unlike [`Compute::disk_discard`] the
+    /// source keeps its bytes. They are back where they came from once the
+    /// windows already being written have drained, and
+    /// [`Compute::disk_advance`] then reports the spill as one that failed.
+    fn disk_withdraw(&self, _blob: DiskBlob) {}
+
+    /// Call `waker` whenever a transfer moves on between advances
+    /// ([`TransferWaker`], GitHub #828). A backend whose transfers move only
+    /// at advances, the default, has nothing to call it for.
+    fn set_transfer_waker(&self, _waker: TransferWaker) {}
 }
 
 /// The engine's scheduling interface — what the server drives.
@@ -1127,6 +1152,14 @@ pub trait Scheduler: Send {
 
     /// True when no request is in flight (nothing to schedule).
     fn is_idle(&self) -> bool;
+
+    /// Hand the backend `waker`, which it calls when a transfer to or from
+    /// the disk moves on with no advance to move it (GitHub #828): the engine
+    /// advances once on each call, idle or not. The default has no such
+    /// transfer.
+    fn set_transfer_waker(&mut self, waker: TransferWaker) {
+        let _ = waker;
+    }
 
     /// The loaded model id (for `GET /v1/models`).
     fn model_id(&self) -> &str;

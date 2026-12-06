@@ -22,6 +22,7 @@
   <a href="https://huggingface.co/gpillon/Qwen3.8-27B-nvfp4full-dflash2-abliterated-NInfer"><img alt="uncensored weights on Hugging Face" src="https://img.shields.io/badge/%F0%9F%A4%97%20weights-uncensored%20(abliterated)-ffb000?style=flat-square"></a>
   <a href="https://huggingface.co/gpillon/Qwen3.8-27B-trellis-3bpw-ignis"><img alt="16 GB card weights on Hugging Face" src="https://img.shields.io/badge/%F0%9F%A4%97%20weights-Qwen3.8--27B%2016%20GB%20trellis%203%20bpw-ffb000?style=flat-square"></a>
   <a href="https://huggingface.co/gpillon/Qwen3.8-Flash-Next-trellis-a25-ignis"><img alt="Flash-Next weights on Hugging Face" src="https://img.shields.io/badge/%F0%9F%A4%97%20weights-Qwen3.8--Flash--Next%20trellis%202.5%20bpw-ffb000?style=flat-square"></a>
+  <a href="https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis"><img alt="Qwen4-35B-A3B weights on Hugging Face" src="https://img.shields.io/badge/%F0%9F%A4%97%20weights-Qwen4--35B--A3B%20trellis%203%20bpw-ffb000?style=flat-square"></a>
   <a href="https://huggingface.co/gpillon/ignis-image-2.1-turbo"><img alt="image model weights on Hugging Face" src="https://img.shields.io/badge/%F0%9F%A4%97%20weights-Qwen--Image--2.1--Turbo%20(non--commercial)-ffb000?style=flat-square"></a>
 </p>
 
@@ -99,7 +100,7 @@ Lovelace card (sm_89)
 **12 GB card** (the RTX 5070, the 12 GB RTX 4070 family, the RTX 3060
 12 GB, the RTX 3080 Ti) runs the 27B from its 12 GB entry, on one lane. The releases
 are built for compute capabilities 8.6 and 12.0, so RTX 30 and RTX 40 cards run
-them. The NVFP4 builds, Flash-Next
+them. The NVFP4 builds, Flash-Next, Qwen4-35B-A3B (from 0.11.3)
 and the image model load on Blackwell alone, on a card of 32 GB or more
 ([every model on every card](docs/user/reference/models.md#where-each-model-loads)). The
 figures here are measured on an RTX 5090
@@ -607,9 +608,9 @@ box says what sending will do first:
 
 ### The weights
 
-Ten artifacts on Hugging Face: eight of the 27B, all carrying the DFlash2
+Eleven artifacts on Hugging Face: eight of the 27B, all carrying the DFlash2
 drafter (the three NVFP4 ones 18.07-18.08 GiB, the three for 16 GB cards 12.46 GiB,
-the two for 12 GB cards 11.88 GiB), Flash-Next, and the image model:
+the two for 12 GB cards 11.88 GiB), Flash-Next, Qwen4-35B-A3B (from 0.11.3), and the image model:
 
 | | Hugging Face | file |
 |---|---|---|
@@ -622,6 +623,7 @@ the two for 12 GB cards 11.88 GiB), Flash-Next, and the image model:
 | **Swift 1.5** (a fine-tune of the 27B; **commercial use above the license's US$1M revenue threshold is not licensed**) | [`gpillon/Swift-1.5-Qwen3.8-27B-nvfp4-ignis`](https://huggingface.co/gpillon/Swift-1.5-Qwen3.8-27B-nvfp4-ignis) | `qwen3_8_27b_nvfp4full-v2-ukisai-swift-1.5.ninfer` |
 | **Swift 1.5, 16 GB card** | [`gpillon/Swift-1.5-Qwen3.8-27B-trellis-3bpw-ignis`](https://huggingface.co/gpillon/Swift-1.5-Qwen3.8-27B-trellis-3bpw-ignis) | `qwen3_8_27b_trellis_sc30-v2-ukisai-swift-1.5.ninfer` |
 | **Flash-Next** (125B MoE, 68.2 GiB with its MTP and vision companions) | [`gpillon/Qwen3.8-Flash-Next-trellis-a25-ignis`](https://huggingface.co/gpillon/Qwen3.8-Flash-Next-trellis-a25-ignis) | `qwen3_8_flash_next_trellis_a25-v2.ninfer` |
+| **Qwen4-35B-A3B** (from 0.11.3; 35B MoE with 3B active, 25.5 GiB, one `.ignis` file with its MTP head and vision tower) | [`gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis) | `qwen4_35b_a3b.ignis` |
 | **Image** (Qwen-Image-2.1-Turbo, 15.57 GiB, **non-commercial use only**) | [`gpillon/ignis-image-2.1-turbo`](https://huggingface.co/gpillon/ignis-image-2.1-turbo) | `ignis_image_2_1_turbo-v2.ninfer` |
 
 The server fetches the standard one by itself the first time it starts without
@@ -639,6 +641,7 @@ ignis-server model download qwen3.8-27b-abliterated-12g
 ignis-server model download swift-1.5-27b
 ignis-server model download swift-1.5-27b-16g
 ignis-server model download qwen3.8-flash-next
+ignis-server model download qwen4-35b-a3b
 ignis-server model download ignis-image-2.1-turbo
 ```
 

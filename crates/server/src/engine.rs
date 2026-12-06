@@ -15,7 +15,9 @@
 //!   crosses the thread boundary: it sends a command and awaits a one-shot
 //!   reply. The model thread drains every queued command *before* each
 //!   `advance()`, so command latency is bounded by "at most one decode
-//!   step," not by however long the current generation runs.
+//!   step," not by however long the current generation runs. The backend
+//!   sends one more, a wake, when a KV-disk transfer moves on between
+//!   advances (GitHub #828): the thread advances once on it, idle or not.
 //! - **`model_id`** — immutable for the engine's life, captured once at
 //!   construction and read lock-free off the `Engine` handle; it never
 //!   touches the model thread. A model switch replaces the whole engine,
@@ -37,7 +39,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use ignis_core::{
     FinishReason, Occupancy, RequestClass, RequestId, RequestInput, SchedEvent, Scheduler,
-    SubmitError, TokenId,
+    SubmitError, TokenId, TransferWaker,
 };
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{oneshot, watch};
@@ -105,6 +107,23 @@ enum Command {
     /// (spec model-switch/01): every request still routed ends with an
     /// error, and the thread returns, dropping the scheduler.
     Shutdown,
+    /// The backend's IO thread: a KV-disk transfer moved on with no advance
+    /// to move it (GitHub #828, [`transfer_waker`]). The thread advances
+    /// once, idle or not.
+    Wake,
+}
+
+/// What the scheduler hands its backend to wake the model thread (GitHub
+/// #828): a [`Command::Wake`], sent through a weak handle on the command
+/// channel, so the backend's IO thread never keeps the channel open once
+/// every [`Engine`] is gone.
+fn transfer_waker(commands: &Arc<std_mpsc::Sender<Command>>) -> TransferWaker {
+    let commands = Arc::downgrade(commands);
+    Arc::new(move || {
+        if let Some(commands) = commands.upgrade() {
+            let _ = commands.send(Command::Wake);
+        }
+    })
 }
 
 /// A message on the telemetry consumer's inbox. The model thread only ever
@@ -179,7 +198,10 @@ pub struct Engine {
     /// The content hash of the artifact the backend runs on (GitHub #260),
     /// captured the same way: what the pointing head is keyed on.
     artifact: ignis_core::ArtifactHash,
-    commands: std_mpsc::Sender<Command>,
+    /// Shared by every clone, and held weakly by the backend's waker
+    /// ([`transfer_waker`]): the channel disconnects once the last clone
+    /// is gone.
+    commands: Arc<std_mpsc::Sender<Command>>,
     facts: UnboundedSender<TelemetryFact>,
     /// The latest interval counters, published wait-free by the telemetry
     /// consumer after each tick (design §"telemetry: computed off the model
@@ -257,7 +279,7 @@ impl Clone for Engine {
             max_in_flight: self.max_in_flight,
             prefill_chunk_solo: self.prefill_chunk_solo,
             artifact: self.artifact,
-            commands: self.commands.clone(),
+            commands: Arc::clone(&self.commands),
             facts: self.facts.clone(),
             counters: Arc::clone(&self.counters),
             freed: self.freed.clone(),
@@ -297,7 +319,7 @@ impl Engine {
     /// owned, so the next caller never races the GPU teardown of the
     /// previous one.
     pub fn with_clock_and_driver(
-        scheduler: Box<dyn Scheduler>,
+        mut scheduler: Box<dyn Scheduler>,
         clock: Arc<dyn TelemetryClock>,
     ) -> (Self, std::thread::JoinHandle<()>) {
         let model_id = scheduler.model_id().to_string();
@@ -306,6 +328,8 @@ impl Engine {
         let prefill_chunk_solo = scheduler.prefill_chunk_solo();
         let artifact = scheduler.artifact();
         let (command_tx, command_rx) = std_mpsc::channel();
+        let commands = Arc::new(command_tx);
+        scheduler.set_transfer_waker(transfer_waker(&commands));
         let (facts_tx, facts_rx) = unbounded_channel();
         let counters = Arc::new(ArcSwap::from_pointee(IntervalCounters::default()));
         let (freed_tx, freed) = watch::channel(0);
@@ -331,7 +355,7 @@ impl Engine {
                 max_in_flight,
                 prefill_chunk_solo,
                 artifact,
-                commands: command_tx,
+                commands,
                 facts: facts_tx,
                 counters,
                 freed,
@@ -583,8 +607,9 @@ impl Drop for Unread<'_> {
 
 /// The model thread's loop (GitHub #69): drains every queued command
 /// (non-blocking), performs exactly one `Scheduler::advance()` when
-/// anything is in flight, and blocks on the command channel (no busy-spin)
-/// when idle. Returns — a clean shutdown — once every [`Engine`] handle has
+/// anything is in flight or the backend woke it ([`Command::Wake`], GitHub
+/// #828), and blocks on the command channel (no busy-spin) when idle.
+/// Returns — a clean shutdown — once every [`Engine`] handle has
 /// been dropped (the command channel disconnects), or at once on
 /// [`Command::Shutdown`] (spec model-switch/01), after ending what is still
 /// in flight ([`end_in_flight`]).
@@ -600,6 +625,9 @@ fn model_thread_loop(
     // no later than its next step, and only then does `freed` move: a
     // submission handled before that step still finds the engine full.
     let mut cancelled = false;
+    // The backend woke the thread since the last step: a write to KV-disk
+    // that moves on only at an advance, which an idle scheduler has none of.
+    let mut woken = false;
     loop {
         // GitHub #811: the model thread's clock (`ignis_core::chain_timing`):
         // what the last step left to do, then the commands.
@@ -607,6 +635,7 @@ fn model_thread_loop(
         loop {
             match commands.try_recv() {
                 Ok(Command::Shutdown) => return end_in_flight(&mut *scheduler, &mut streams, &facts),
+                Ok(Command::Wake) => woken = true,
                 Ok(command) => {
                     cancelled |= handle_command(command, &mut *scheduler, &mut streams, &mut first_stops, &facts, &freed)
                 }
@@ -618,7 +647,8 @@ fn model_thread_loop(
             }
         }
         chain_timing::lap(Part::Requests);
-        if !scheduler.is_idle() {
+        if !scheduler.is_idle() || woken {
+            woken = false;
             // #518: what the step's prefill phase emitted -- a prompt's first
             // token among it -- is routed before its decode round runs, and a
             // first token that completes a stop sequence ends its request
@@ -664,6 +694,7 @@ fn model_thread_loop(
         chain_timing::lap(Part::Waiting);
         match command {
             Ok(Command::Shutdown) => return end_in_flight(&mut *scheduler, &mut streams, &facts),
+            Ok(Command::Wake) => woken = true,
             Ok(command) => {
                 cancelled |= handle_command(command, &mut *scheduler, &mut streams, &mut first_stops, &facts, &freed)
             }
@@ -777,9 +808,9 @@ fn handle_command(
             let events = scheduler.end_fan_out(owner);
             route_events(&events, streams, facts, freed);
         }
-        // The loop intercepts it before it gets here: it ends the loop, not
-        // one command.
-        Command::Shutdown => {}
+        // The loop intercepts them before they get here: one ends the loop,
+        // the other steps it.
+        Command::Shutdown | Command::Wake => {}
     }
     false
 }
@@ -1619,6 +1650,88 @@ mod tests {
         assert!(matches!(rx.recv().await, Some(SchedEvent::Done { .. })));
     }
 
+    /// A scheduler with nothing in flight, ever, that hands the test the
+    /// waker the engine gives it and tells it of every step (GitHub #828).
+    struct Wakes {
+        waker: Arc<std::sync::Mutex<Option<TransferWaker>>>,
+        stepped: std_mpsc::Sender<()>,
+    }
+
+    impl Wakes {
+        fn new() -> (Self, Arc<std::sync::Mutex<Option<TransferWaker>>>, std_mpsc::Receiver<()>) {
+            let waker = Arc::new(std::sync::Mutex::new(None));
+            let (stepped, steps) = std_mpsc::channel();
+            (Self { waker: Arc::clone(&waker), stepped }, waker, steps)
+        }
+    }
+
+    impl Scheduler for Wakes {
+        fn share_request_ids(&mut self, _: ignis_core::RequestIds) {}
+        fn submit(&mut self, _input: RequestInput, _class: RequestClass) -> Result<RequestId, SubmitError> {
+            Err(SubmitError::Full)
+        }
+        fn cancel(&mut self, _request: RequestId) -> bool {
+            false
+        }
+        fn advance(&mut self) -> Vec<SchedEvent> {
+            let _ = self.stepped.send(());
+            Vec::new()
+        }
+        fn is_idle(&self) -> bool {
+            true
+        }
+        fn set_transfer_waker(&mut self, waker: TransferWaker) {
+            *self.waker.lock().unwrap() = Some(waker);
+        }
+        fn model_id(&self) -> &str {
+            "fake-model"
+        }
+        fn max_sequence_tokens(&self) -> u32 {
+            8192
+        }
+        fn mode(&self) -> EngineMode {
+            EngineMode::Idle
+        }
+        fn occupancy(&self) -> ignis_core::Occupancy {
+            ignis_core::Occupancy::default()
+        }
+    }
+
+    /// GitHub #828: the backend's wake steps an idle model thread once, as a
+    /// write to KV-disk that outlived its request needs to land, and nothing
+    /// else steps it: no request, no timer.
+    #[tokio::test]
+    async fn a_wake_steps_the_idle_model_thread_once_and_nothing_else_does() {
+        let (scheduler, waker, steps) = Wakes::new();
+        let engine = Engine::new(Box::new(scheduler));
+        let waker = waker.lock().unwrap().clone().expect("the engine hands its scheduler a waker");
+        // Each round trip through the command channel ends with the thread
+        // back on it, having stepped if it was going to.
+        assert_eq!(engine.refusal(input("fake-model", vec![1], Some(1))).await, None);
+        assert!(steps.try_recv().is_err(), "an idle thread does not step on its own");
+        waker();
+        steps.recv_timeout(Duration::from_secs(10)).expect("the wake stepped it");
+        assert_eq!(engine.refusal(input("fake-model", vec![1], Some(1))).await, None);
+        assert!(steps.try_recv().is_err(), "once");
+    }
+
+    /// GitHub #828: the waker holds the command channel weakly, so a backend
+    /// that keeps it keeps no model thread alive once every engine is gone.
+    #[tokio::test]
+    async fn the_waker_keeps_no_model_thread_alive_once_every_engine_is_gone() {
+        let (scheduler, waker, _steps) = Wakes::new();
+        let (engine, driver) = Engine::with_clock_and_driver(Box::new(scheduler), Arc::new(SystemClock));
+        let waker = waker.lock().unwrap().clone().expect("the engine hands its scheduler a waker");
+        drop(engine);
+        let (joined_tx, joined) = std_mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = driver.join();
+            let _ = joined_tx.send(());
+        });
+        joined.recv_timeout(Duration::from_secs(10)).expect("the model thread ended with its last engine");
+        waker();
+    }
+
     #[test]
     fn draining_takes_the_waiting_tokens_and_stops_at_the_first_other_event() {
         let (route, mut rx) = unbounded_channel();
@@ -1949,7 +2062,7 @@ mod tests {
             max_model_len: 8192,
             max_in_flight: ignis_core::N_DECODE_LANES,
             prefill_chunk_solo: None,
-            commands: command_tx,
+            commands: Arc::new(command_tx),
             facts: consumer_tx.clone(),
             counters,
             artifact: ignis_core::ArtifactHash::UNKNOWN,
@@ -2030,7 +2143,7 @@ mod tests {
             max_model_len: 8192,
             max_in_flight: ignis_core::N_DECODE_LANES,
             prefill_chunk_solo: None,
-            commands: command_tx,
+            commands: Arc::new(command_tx),
             facts: consumer_tx.clone(),
             counters,
             artifact: ignis_core::ArtifactHash::UNKNOWN,
