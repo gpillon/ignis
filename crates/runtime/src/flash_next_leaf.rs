@@ -47,7 +47,7 @@ use ignis_core::ngram_table::{GatherGate, NgramTable, PendingRows};
 use ignis_core::residency::device::{DeviceResidency, LendDesc};
 use ignis_core::residency::{LendSchedule, ResidencyMirror};
 use ignis_core::seq::{ArenaBuffer, HostArena, PinnedAllocError, Seq, SeqCheckpoint, SeqPool, SeqPrefix, Window};
-use ignis_core::speculation::{flash_next_window_within, SpeculativeBackend};
+use ignis_core::speculation::{flash_next_window_within, DraftLength, SpeculativeBackend};
 use ignis_core::step;
 use ignis_core::types::{DecodeParams, SpecCounters, TokenId};
 use ignis_core::{ArtifactHash, BlobIdentity};
@@ -398,13 +398,16 @@ impl FlashNextLeaf {
     /// the head made at the end of its last round (none after anything else
     /// moved it: extent 0), every column's n-gram rows hashed on the lane's
     /// context as if its anchor and drafts were committed in order, and each
-    /// lane's context moved past its committed run.
+    /// lane's context moved past its committed run. GitHub #829: `drafted` is
+    /// the width's window, the drafts its next round is handed, of which a
+    /// DFlash2 lane keeps those its draft length chooses.
     fn verify(
         &self,
         model: &FlashNextModel,
         sequences: &mut [&mut FlashNextSequence],
         lanes: &[DecodeLane<'_>],
         window: u32,
+        drafted: u32,
     ) -> Result<Vec<LaneRun>, i32> {
         let columns = window as usize + 1;
         let mut drafts: Vec<Vec<i32>> = Vec::with_capacity(sequences.len());
@@ -449,14 +452,16 @@ impl FlashNextLeaf {
         chain_timing::lap(Part::Scheduler);
         let runs = if self.table.is_whole() {
             let rows = Self::rows_now(pending, seqs.len() * columns * self.table.token_bytes())?;
-            step::decode_flash_next_verify(&model.model, &model.pool, &mut seqs, &verify, window, &rows, None)
+            step::decode_flash_next_verify(&model.model, &model.pool, &mut seqs, &verify, window, drafted, &rows, None)
         } else {
             let mut fill = Self::rows_when_asked(pending);
-            step::decode_flash_next_verify_deferred(&model.model, &model.pool, &mut seqs, &verify, window, &mut fill)
+            step::decode_flash_next_verify_deferred(&model.model, &model.pool, &mut seqs, &verify, window, drafted, &mut fill)
         }
         .map_err(|e| leaf_error("decode", e))?;
         Self::ran_on_the_gpu(model);
         let context_tokens = self.table.new_context().recent().len();
+        let draft_length = self.options.speculation.map(|s| s.draft_length()).unwrap_or(DraftLength::new(0));
+        let width = runs.len() as u32;
         let mut out = Vec::with_capacity(runs.len());
         for (sequence, run) in sequences.iter_mut().zip(runs) {
             let committed: Vec<u32> = run.tokens.iter().map(|&t| t as u32).collect();
@@ -464,7 +469,10 @@ impl FlashNextLeaf {
             history.extend_from_slice(&committed);
             sequence.context = NgramContext::from_recent(self.table.hasher(), &history[history.len() - context_tokens..])
                 .map_err(|e| leaf_error("n-gram context", e))?;
-            sequence.drafts = run.next_drafts.iter().map(|&t| t as u32).collect();
+            // GitHub #829: the drafts that pay, of the drafter's block: the lane's next round
+            // verifies them, and a moved lane carries them.
+            let keep = draft_length.drafts(&run.next_chances, run.next_drafts.len(), width);
+            sequence.drafts = run.next_drafts[..keep].iter().map(|&t| t as u32).collect();
             // Committed drafts: the run past its anchor, which a stop cut may
             // leave shorter than what the target accepted.
             let accepted = (committed.len() as u32).saturating_sub(1).min(run.extent);
@@ -1028,7 +1036,11 @@ impl StepLeaf for FlashNextLeaf {
         // window, unless a lane is constrained (a draft knows nothing of a
         // set) or has no room for the positions the round writes.
         if let Some(speculation) = self.options.speculation {
-            let window = speculation.window(sequences.len() as u32);
+            // GitHub #829: a DFlash2 round runs at its lanes' longest draft length, within the
+            // width's window, which drafts its next round.
+            let drafted = speculation.window(sequences.len() as u32);
+            let longest = sequences.iter().map(|s| s.drafts.len()).max().unwrap_or(0);
+            let window = speculation.draft_length().round_window(drafted, longest, sequences.len() as u32);
             let mtp = speculation.backend() == SpeculativeBackend::Mtp;
             // The kernel's room is the sequence's own token capacity as well as the
             // load's context: once the tightest lane is too near the end of either
@@ -1044,7 +1056,7 @@ impl StepLeaf for FlashNextLeaf {
                 .unwrap_or(0);
             let window = flash_next_window_within(window, mtp, room);
             if window > 0 && lanes.iter().all(|lane| lane.permitted.is_empty() && !lane.checked) {
-                return self.verify(model, sequences, lanes, window);
+                return self.verify(model, sequences, lanes, window, drafted);
             }
         }
         // Each lane's pending token, hashed on its own context: the rows the

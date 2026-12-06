@@ -3,6 +3,7 @@
 
 #include "dflash2.h"
 
+#include "draft_chance.h"
 #include "embed_head.h"
 #include "program.h"
 #include "verify.h"
@@ -78,6 +79,18 @@ Dflash2Target target_of(FlashNextModel &fn, ninfer::DeviceArena &arena, bool lis
   return target;
 }
 
+// GitHub #829: the round's proposal, each draft's stated chance beside it (draft_chance.h)
+// in `chances`, F32 laid out as the round's drafts.
+void with_chances(Dflash2Target &target, float *chances) {
+  target.chances = [chances](const ninfer::Tensor &scores, std::size_t first_draft, cudaStream_t stream) {
+    const int32_t top_k = scores.ne[0];
+    if (draft_chance::chances(static_cast<const float *>(scores.data), top_k, scores.ne[2], scores.ne[3],
+                              chances + first_draft, stream) != 0) {
+      throw std::runtime_error(std::string("the drafts' stated chances: ") + fn_last_error());
+    }
+  };
+}
+
 }  // namespace
 
 int32_t Drafter::tap_at(int32_t layer) const {
@@ -133,9 +146,11 @@ Plan plan(const ignis_dflash2_geometry &geometry, uint32_t decode_lanes, uint32_
   const auto lanes = static_cast<std::size_t>(std::max<uint32_t>(decode_lanes, 1));
   Plan p;
   p.features = aligned(w.columns * static_cast<std::size_t>(geometry.taps) * geometry.hidden * sizeof(uint16_t));
-  // The append's positions; the proposal's anchors, base positions, valid columns and drafts; the
-  // one-token round's counts; the handle's slots.
-  p.staging = i32s(w.columns) + 3 * i32s(lanes) + i32s(std::max<std::size_t>(w.drafts, 1)) + i32s(lanes) + i32s(lanes);
+  // The append's positions; the proposal's anchors, base positions, valid columns and drafts, and
+  // (GitHub #829) the drafts' stated chances, F32 as the drafts; the one-token round's counts; the
+  // handle's slots.
+  p.staging = i32s(w.columns) + 3 * i32s(lanes) + 2 * i32s(std::max<std::size_t>(w.drafts, 1)) + i32s(lanes) +
+              i32s(lanes);
   p.scratch = w.scratch;
   return p;
 }
@@ -166,6 +181,7 @@ int32_t allocate(ignis_model &model, Drafter &drafter, uint32_t decode_lanes, ui
     drafter.features = buffer(p.features);
     drafter.append_positions = buffer(w.columns * sizeof(int32_t));
     drafter.ones = buffer(lanes * sizeof(int32_t));
+    drafter.chances = buffer(std::max<std::size_t>(w.drafts, 1) * sizeof(float));
     IgnisVerifyRound &round = drafter.round;
     round.window = draft_tokens;
     round.lanes = decode_lanes;
@@ -194,6 +210,7 @@ std::size_t device_bytes(const ignis_model &model, const Drafter &drafter) {
   };
   const IgnisVerifyRound &round = drafter.round;
   return bytes(drafter.features.get()) + bytes(drafter.append_positions.get()) + bytes(drafter.ones.get()) +
+         bytes(drafter.chances.get()) +
          bytes(round.anchors.get()) + bytes(round.base_positions.get()) + bytes(round.valid_columns.get()) +
          bytes(round.drafts.get()) + (round.drafter_scratch != nullptr ? round.drafter_scratch->capacity() : 0) +
          bytes(model.decode_graph_slots.get());
@@ -256,7 +273,7 @@ int32_t append_lanes(ignis_model &model, Drafter &drafter, ignis_seq_pool *pool,
 }
 
 int32_t append_and_propose(ignis_model &model, FlashNextModel &fn, ignis_seq_pool *pool, uint32_t lanes,
-                           uint32_t window, const int32_t *commit, std::string *error) {
+                           uint32_t window, uint32_t drafted, const int32_t *commit, std::string *error) {
   Drafter &drafter = *fn.dflash2;
   IgnisVerifyRound &round = drafter.round;
   ninfer::DeviceArena &arena = *round.drafter_scratch;
@@ -272,8 +289,9 @@ int32_t append_and_propose(ignis_model &model, FlashNextModel &fn, ignis_seq_poo
       ignis_dflash2_append_context(&model, pool, arena, taps, at, counts, slots,
                                    {0, static_cast<uint32_t>(columns)}, IgnisA16Call::General);
     }
-    const Dflash2Target target = target_of(fn, arena, /*listed=*/true);
-    ignis_dflash2_propose(&model, pool, round, ignis::round_layout::uniform(lanes, window, false), nullptr, &target);
+    Dflash2Target target = target_of(fn, arena, /*listed=*/true);
+    with_chances(target, static_cast<float *>(drafter.chances->p));
+    ignis_dflash2_propose(&model, pool, round, ignis::round_layout::uniform(lanes, drafted, false), nullptr, &target);
   } catch (const std::exception &e) {
     *error = std::string("the DFlash2 drafter: ") + e.what();
     return -1;

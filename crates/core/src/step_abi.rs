@@ -35,7 +35,9 @@ pub struct IgnisDecodeOptions {
     /// [16][90]`); null on the 27B.
     pub ngram_rows: *const u8,
     /// GitHub #307: a Flash-Next MTP load's drafts for each lane's next
-    /// round, `[batch][window]`; null asks for nothing.
+    /// round, `[batch][window]`; null asks for nothing. GitHub #814: a
+    /// DFlash2 load's too, and GitHub #829: there at the width's window
+    /// whatever the round's.
     pub out_drafts: *mut i32,
     /// GitHub #315 (ADR 0048): per lane, 1 when the round redirected the
     /// lane's successor to its `reasoning_close_id`, else 0; null asks
@@ -78,6 +80,10 @@ pub struct IgnisDecodeOptions {
     /// round; null for the shape any round's choice gives -- see
     /// `step::decode_program_verify_mixed`.
     pub forced_lane_shapes: *const u8,
+    /// GitHub #829: on a Flash-Next DFlash2 load, the chance its drafter
+    /// states for each of `out_drafts`' drafts, laid out as they are; null
+    /// asks for nothing.
+    pub out_draft_chances: *mut f32,
 }
 
 /// 1:1 with `struct ignis_ngram_rows_source` (GitHub #820): a Flash-Next
@@ -343,12 +349,12 @@ mod tests {
     /// GitHub #267: `ignis_decode_options` with the teacher forcing appended
     /// last, so every field the serving path sets keeps its offset. uint32
     /// size and window, then thirteen pointers, then GitHub #692's uint32
-    /// and its padding, then GitHub #689's, #690's and #713's pointers; the leaf
-    /// pins the same numbers
+    /// and its padding, then GitHub #689's, #690's, #713's and #829's pointers;
+    /// the leaf pins the same numbers
     /// (kernel/include/ignis_step.h) and refuses any other `size`.
     #[test]
     fn the_decode_options_mirror_is_the_leaf_structs_layout() {
-        assert_eq!(std::mem::size_of::<IgnisDecodeOptions>(), 152);
+        assert_eq!(std::mem::size_of::<IgnisDecodeOptions>(), 160);
         assert_eq!(std::mem::offset_of!(IgnisDecodeOptions, out_logits), 72);
         assert_eq!(std::mem::offset_of!(IgnisDecodeOptions, forced_tokens), 80);
         assert_eq!(std::mem::offset_of!(IgnisDecodeOptions, host_cut_lanes), 88);
@@ -360,8 +366,10 @@ mod tests {
         assert_eq!(std::mem::offset_of!(IgnisDecodeOptions, out_lane_shapes), 128);
         // GitHub #690: how many lanes asked it.
         assert_eq!(std::mem::offset_of!(IgnisDecodeOptions, out_shape_asks), 136);
-        // GitHub #713: the forced lane shapes, last.
+        // GitHub #713: the forced lane shapes.
         assert_eq!(std::mem::offset_of!(IgnisDecodeOptions, forced_lane_shapes), 144);
+        // GitHub #829: the DFlash2 drafts' stated chances, last.
+        assert_eq!(std::mem::offset_of!(IgnisDecodeOptions, out_draft_chances), 152);
     }
 
     /// GitHub #711: `ignis_program_stats` has no `size` field, so both sides

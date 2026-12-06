@@ -516,7 +516,7 @@ another model's, before the model's checksum is read and anything loads
 | State per lane and retained slot | one more attention section in the pool | a drafter window of 10 MiB |
 | Draft tokens | 1 to 7, 2 when you name none | 1 to 7, always named for it |
 | Draft rule | the fixed draft | the fixed draft |
-| Drafts a lane at 1, 2, 3, 4 and 5 or more lanes, 8 rows | 2, 2, 1, 1, 0 (at 2) | 7, 3, 1, 1, 0 (at 7) |
+| Drafts a lane at 1, 2, 3, 4 and 5 or more lanes, 8 rows | 2, 2, 1, 1, 0 (at 2) | at one, those of 7 that pay, each round; 3, 1, 1, 0 (at 7) |
 
 **Name its window.** A window a profile gives the head is the head's: under
 `rtx5090` and `rtx-16gb`, `--qwen435ba3b-spec-backend dflash2` alone refuses the start and asks
@@ -546,6 +546,26 @@ reads its prompt again
 join, and from five at once a round is a plain one. That round still feeds
 DFlash2's window, so it drafts again as soon as fewer requests are running.
 
+**It verifies the drafts that pay.** From 0.11.3 DFlash2 proposes its whole
+block every round and says how sure it is of each draft: the share its pick
+holds of the 16 candidates its selector scored. A request alone then verifies,
+each round, the drafts whose chance of being taken pays for the time their
+columns add to the round, at least one: most of the block on code and JSON,
+one or two on prose. With two requests or more at once a round verifies what
+the row budget leaves each, as before. Every draft verified and found wrong was
+time spent: on the RTX 5090 a round with one draft takes about 5.1 ms and each
+further draft about 0.36 ms more, so verifying all 7 every round wrote prose,
+which takes 1.9 tokens a round of them, at 266 tokens a second, against 339 at
+2 drafts a round. `--spec-draft-column-cost` is that
+cost of a column, as a share of a round that verifies none (`0.075` measured
+there); `0` verifies the whole window every round, as before. The text is the
+model's at any length, every token the target's choice: a round's width can only
+move a near tie, as a round's rows always could, so greedy output is the same as
+with drafting off up to near ties, and the same on every run
+([ADR 0112](../../adr/0112-qwen4-35b-a3bs-dflash2-lanes-verify-the-drafts-that-pay-by-the-chance-the-drafter-states-and-the-measured-cost-of-a-column.md)).
+The length goes with the drafts a conversation carries, so one that comes back
+verifies what it would have.
+
 **How to choose.** On the RTX 5090 the head writes recorded agent requests
 faster than DFlash2, so it stays the default: an agent's answers are mostly tool
 calls and their arguments, where DFlash2's long drafts are seldom taken (about
@@ -556,7 +576,7 @@ which it writes about one and a half times as fast as the head. On conversation
 the two are about even, and on prose DFlash2 is slower than no drafting. With
 three or more requests at once DFlash2 at 7 drafts verifies one token a lane,
 which is slower than no drafting: name a row budget of 5 with it
-(`--qwen435ba3b-spec-draft-rows 5`), which drafts 4 at one request and 1 at two
+(`--qwen435ba3b-spec-draft-rows 5`), which drafts at most 4 at one request and 1 at two
 and steps aside from three, where it is about as fast as none. The head at its 2
 drafts is faster than no drafting at one to three requests, about even at four,
 and steps aside from five. On a 16 GB card, where a drafter's memory comes out
@@ -673,18 +693,20 @@ logged for it.
 - **Speculation off.** Under `--spec-backend off`, for both models or for one
   (`--qwen38-spec-backend off`), and with no backend at all, every draft
   setting is ignored: the window, the head, the draft rule and the drafter's
-  two settings, the shape options and the row budget. A config file
+  two settings, the shape options, the row budget and Qwen4-35B-A3B's column
+  cost. A config file
   keeps them, and a `PATCH` that turns speculation off leaves them there, so
   turning it back on runs them again.
 - **An MTP head.** Beside `--spec-backend mtp`, on any model, the settings
   only DFlash2 reads are ignored: the shortlist head, the draft rule, the
-  drafter's two settings and the shape options. The head's own window counts,
+  drafter's two settings, the shape options and the column cost. The head's own window counts,
   and a window past its range is still refused, except on a switch where a
   profile chose the head: `--spec-draft-tokens 10` for the 27B's DFlash2 leaves
   Qwen4-35B-A3B's head the window of its profile, and the log names the flag.
 - **The other model's drafter.** A setting only the 27B's DFlash2 reads is
   ignored on a Flash-Next or Qwen4-35B-A3B load, Qwen4-35B-A3B's DFlash2 among
-  them, and on a switch to one, and the row budget is ignored on the 27B.
+  them, and on a switch to one, the row budget is ignored on the 27B, and
+  the column cost on Flash-Next, which has no DFlash2.
 
 So a profile's DFlash2 settings beside `off` change nothing, and the effective
 configuration (`config print`, `GET /v1/config`) writes them as they resolved

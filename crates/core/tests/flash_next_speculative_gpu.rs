@@ -79,7 +79,7 @@ use ignis_core::flash_next::{artifact_in, EngineOptions, FlashNextEngine, LaneRo
 use ignis_core::draft_vocab::DraftVocab;
 use ignis_core::gpu_profile;
 use ignis_core::kv_format::KvFormat;
-use ignis_core::speculation::{FlashNextSpeculation, SpeculativeBackend, FLASH_NEXT_DEFAULT_VERIFY_ROWS};
+use ignis_core::speculation::{DraftLength, FlashNextSpeculation, SpeculativeBackend, FLASH_NEXT_DEFAULT_VERIFY_ROWS};
 use ignis_core::step::SamplingParams;
 
 #[path = "support/logit_drift.rs"]
@@ -471,6 +471,8 @@ fn the_dflash2_drafter_drafts_and_the_text_is_kept_as_lanes_share_the_verify_row
     let long = long_prompt(&g1);
     for kv_format in [KvFormat::Bf16, KvFormat::HqE8_2b] {
         let Some(mut engine) = dflash2_engine(kv_format, DRAFTS, 8) else { return };
+        // GitHub #829: every round at the width's window here; the draft length's own test is below.
+        engine.set_draft_length(DraftLength::new(0));
         let speculation = engine.options().speculation.expect("speculation");
         assert_eq!((1..=8).map(|w| speculation.window(w)).collect::<Vec<_>>(), [7, 3, 1, 1, 0, 0, 0, 0]);
         assert_eq!(engine.verify_graphs_ready(), Ok(0b1111), "{kv_format:?}: {:?}", engine.graph_error());
@@ -520,10 +522,125 @@ fn the_dflash2_drafter_drafts_and_the_text_is_kept_as_lanes_share_the_verify_row
     }
 }
 
+/// GitHub #829: a DFlash2 round at each narrower window a lane's draft
+/// length runs it at keeps the state ADR 0056 keeps at every width: one
+/// lane's rounds with the drafter's drafts commit, bit for bit in BF16 KV, the
+/// text and leave the state the same load's rounds with no drafts do, at
+/// windows 1 to 6, every shape the rule runs beside the whole window the test
+/// above holds. Across widths the bits move (a round's width is ADR 0056's
+/// numerical class: a draft-free run at window 1 or 3 parts from one at 7 at a
+/// near tie, and its logits differ in their last bits), so the rule's text is
+/// held below to the near-tie rule. Two lanes at windows 1 and 2, which only
+/// a row budget of 4 or 6 runs (the rule keeps two lanes at the width's
+/// window), are printed, not held: where their text or state parts from
+/// none's, the fault three lanes show at their window, as `FAULT`.
+#[test]
+#[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its DFlash2 drafter"]
+fn at_a_narrower_window_a_dflash2_round_keeps_the_text_and_the_state_of_one_with_no_drafts() {
+    let Some(g1) = g1_prompts() else { return };
+    for window in 1..=6 {
+        let Some(mut engine) = dflash2_engine(KvFormat::Bf16, window, 2) else { return };
+        engine.set_draft_length(DraftLength::new(0));
+        let lanes: &[usize] = if window <= 2 { &[1, 2] } else { &[1] };
+        for &count in lanes {
+            let prompts = g1[..count].to_vec();
+            let what = format!("window {window}, {count} lane(s)");
+            let none = run(&engine, &prompts, Some(&mut |_, _, _| Vec::new()));
+            let own = run(&engine, &prompts, None);
+            let drafted = own.rounds.iter().flatten().filter(|l| l.extent > 0).count();
+            println!("{what}: {} rounds, {drafted} lane rounds with drafts", own.rounds.len());
+            assert!(drafted > 0, "{what}: the drafter drafted");
+            if count > 1 {
+                for (lane, ((a, b), (p, q))) in own.tokens.iter().zip(&none.tokens).zip(own.probes.iter().zip(&none.probes)).enumerate() {
+                    let (at, moved) = (a.iter().zip(b).position(|(x, y)| x != y), same_bits(p, q));
+                    if at.is_some() || moved != 0 {
+                        println!("FAULT {what}: lane {lane} parts from none's text at {at:?}, its state by {moved} logits");
+                    }
+                }
+                continue;
+            }
+            assert_eq!(own.tokens, none.tokens, "{what}: the drafter's drafts changed the committed text");
+            assert_eq!(same_bits(&own.probes[0], &none.probes[0]), 0, "{what}: the state after the drafts is not none's");
+        }
+        drop(engine);
+    }
+}
+
+/// GitHub #829: a DFlash2 lane alone verifies the drafts its draft length
+/// rule chooses of the drafter's block, the round at that length, on graphs
+/// captured at every window. The text is the model's: up to the near-tie rule
+/// the text every round verifying the whole window writes, and spec-off's, in
+/// BF16 KV and under hq-e8-2b; the same text and state on a second run (no
+/// clock is read). At one lane the rule verifies fewer drafts a round than the
+/// window, and the drafts each round handed on are the drafter's, each with
+/// the chance it stated, in (0, 1]. Two to four lanes keep the width's window
+/// (3, 1 and 1 drafts); a lane that goes on alone once the others finish
+/// chooses again, so their text too is held to the near-tie rule. Prints the
+/// tokens a round and the drafts verified a round both ways.
+#[test]
+#[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its DFlash2 drafter"]
+fn the_draft_length_rule_verifies_the_drafts_that_pay_and_keeps_the_text() {
+    const WRITTEN: usize = 160;
+    let (Some(g1), Some(eight)) = (g1_prompts(), eight_prompts()) else { return };
+    for kv_format in [KvFormat::Bf16, KvFormat::HqE8_2b] {
+        let Some(mut engine) = dflash2_engine(kv_format, 7, 4) else { return };
+        assert_eq!(engine.verify_graphs_ready(), Ok(0b1111), "{kv_format:?}: every window of every width: {:?}", engine.graph_error());
+        for (prompts, what) in [
+            (g1[..1].to_vec(), format!("{kv_format:?} one lane")),
+            (vec![eight[4].clone()], format!("{kv_format:?} one lane, a reference window")),
+            (g1[..2].to_vec(), format!("{kv_format:?} two lanes")),
+            (eight[2..5].to_vec(), format!("{kv_format:?} three lanes")),
+            (g1[..4].to_vec(), format!("{kv_format:?} four lanes")),
+        ] {
+            let mut written = |draft_length: DraftLength| {
+                engine.set_draft_length(draft_length);
+                let mut run = engine
+                    .generate_speculative(&prompts, WRITTEN, None)
+                    .unwrap_or_else(|e| panic!("{what}: generate_speculative: {e}"));
+                let mut probes = Vec::new();
+                for (seq, context) in run.sequences.iter_mut().zip(run.contexts.iter_mut()) {
+                    probes.push(engine.probe_logits(seq, context).unwrap_or_else(|e| panic!("{what}: probe: {e}")));
+                }
+                let drafted: Vec<&LaneRound> = run.rounds.iter().flatten().filter(|l| l.extent > 0).collect();
+                let verified = drafted.iter().map(|l| l.extent).sum::<u32>() as f64 / drafted.len().max(1) as f64;
+                let rounds = run.rounds.len();
+                let handed = run.head_drafts.iter().flatten().zip(run.head_chances.iter().flatten());
+                for (drafts, chances) in handed {
+                    assert_eq!(drafts.len(), chances.len(), "{what}: a chance for every draft handed on");
+                    assert!(chances.iter().all(|&c| c > 0.0 && c <= 1.0), "{what}: chances in (0, 1]: {chances:?}");
+                }
+                (run.tokens.clone(), probes, rounds, verified)
+            };
+            let (whole, _, whole_rounds, whole_verified) = written(DraftLength::new(0));
+            let (chosen, chosen_probes, chosen_rounds, chosen_verified) = written(DraftLength::default());
+            let (again, again_probes, _, _) = written(DraftLength::default());
+            let (whole_tokens, chosen_tokens): (usize, usize) =
+                (whole.iter().map(Vec::len).sum(), chosen.iter().map(Vec::len).sum());
+            println!(
+                "{what}: whole window {:.2} tokens a round, {whole_verified:.2} drafts verified a round; the rule {:.2} and {chosen_verified:.2}",
+                whole_tokens as f64 / whole_rounds as f64,
+                chosen_tokens as f64 / chosen_rounds as f64
+            );
+            if prompts.len() == 1 {
+                assert!(chosen_verified < whole_verified, "{what}: the rule verified no fewer drafts a round ({chosen_verified:.2})");
+            }
+            assert_eq!(again, chosen, "{what}: the rule's text again");
+            for (lane, (p, q)) in again_probes.iter().zip(&chosen_probes).enumerate() {
+                assert_eq!(same_bits(p, q), 0, "{what}: lane {lane}'s state after the rule's rounds, again");
+            }
+            assert_near_tie(&mut engine, &prompts, &whole, &chosen, &format!("{what} the rule vs the whole window"));
+            let off = engine.generate(&prompts, WRITTEN).unwrap_or_else(|e| panic!("{what}: spec-off generate: {e}"));
+            assert_near_tie(&mut engine, &prompts, &off, &chosen, &format!("{what} the rule vs spec-off"));
+        }
+        drop(engine);
+    }
+}
+
 /// GitHub #816 (#815's "a request that samples uses the fixed draft"): a lane
 /// that samples, at temperature 1 as the model's authors advise, verifies the
 /// DFlash2 drafter's fixed draft. The drafts a round hands it are the
-/// selector's walk, which the readout proposes at the state the lane stands
+/// selector's walk (GitHub #829: those of it its draft length keeps), which
+/// the readout proposes at the state the lane stands
 /// at (the sampled draft would draw them from the drafter's distribution at
 /// the lane's temperature), and the accept takes each with the target's
 /// probability of it, so its drafts land, its text is not the greedy one,
@@ -547,7 +664,8 @@ fn on_a_dflash2_load_a_sampling_lane_verifies_the_fixed_draft() {
                 run.head_drafts.last().and_then(|lanes| lanes.first()).expect("the last round's drafts").iter().map(|&t| t as i32).collect();
             let walk = engine.dflash2_proposal_of(&run.sequences[0]).unwrap_or_else(|e| panic!("prompt {i}: the readout: {e}")).drafts;
             assert!(!handed.is_empty(), "prompt {i}: the sampling lane is handed drafts");
-            assert_eq!(handed, walk, "prompt {i}: the sampling lane is handed the selector's walk, the fixed draft");
+            // GitHub #829: as many of them as its draft length keeps.
+            assert_eq!(handed[..], walk[..handed.len()], "prompt {i}: the sampling lane is handed the selector's walk, the fixed draft");
             let (drafted, accepted) = run
                 .rounds
                 .iter()
@@ -1142,7 +1260,10 @@ fn listed_engine(kv_format: KvFormat, backend: SpeculativeBackend, draft_tokens:
     let speculation = FlashNextSpeculation::new(backend, draft_tokens, 0)
         .expect("valid")
         .with_draft_vocab((head != Head::Whole).then_some(list))
-        .with_draft_context(head == Head::ListAndContext);
+        .with_draft_context(head == Head::ListAndContext)
+        // GitHub #829: every round at the width's window, the list's measurement and seam as #829's
+        // first part took them; the draft length has tests of its own.
+        .with_draft_length(DraftLength::new(0));
     let options =
         EngineOptions { max_context_tokens: 8192, kv_format, speculation: Some(speculation), ..EngineOptions::default() };
     match FlashNextEngine::load_artifact(&path, options) {

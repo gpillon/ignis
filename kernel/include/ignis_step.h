@@ -566,7 +566,8 @@ struct ignis_program_stats {
   uint32_t decode_graph_ready_mask;
   /* P5-04 (GitHub #153): bit (w-1) set when a *verify* graph for exact batch
    * width w is captured at the load's draft window. Always 0 on a load with
-   * no window. */
+   * no window. GitHub #829: on a Flash-Next load with the DFlash2 drafter,
+   * at every window from 1 to the width's. */
   uint32_t verify_graph_ready_mask;
   /* GitHub #572: entry w-1 is the node count of the 27B's decode graph and of
    * its verify graph for exact width w, as captured; 0 for a width with no
@@ -816,6 +817,11 @@ int32_t ignis_program_prefill(struct ignis_model *model, struct ignis_seq_pool *
  * the verify round: it must equal the window the model was loaded with
  * (`ignis_model_load_options::draft_tokens`, the one the verify graphs were
  * captured at) -- any other value is rejected naming both, never padded.
+ * GitHub #829: on Flash-Next's program the window is the one a round of
+ * `batch_size` lanes runs at under the load's row budget, and on a load with
+ * the DFlash2 drafter any narrower window from 1 up, whose own graphs the load
+ * captured beside it: a round whose lanes verify fewer drafts carries fewer
+ * columns.
  *
  * The drafts come through `drafts`, an internal seam this ticket fills from
  * a test's fake drafter and P5-05 fills from the DFlash2 drafter: host
@@ -865,7 +871,10 @@ struct ignis_decode_options {
    * head at the lane's new frontier: `[batch_size][speculative_window]`,
    * lane i's from i * speculative_window. The caller hands them back as that
    * round's `drafts` (they hold only while the lane stands where this round
-   * left it). -1 on any other load. NULL asks for nothing. */
+   * left it). -1 on any other load. NULL asks for nothing. GitHub #814: a
+   * DFlash2 load's drafter's too; GitHub #829: there `[batch_size][w]`, w the
+   * window a round of `batch_size` lanes runs at on the load, whatever this
+   * round's narrower window: the next round chooses how many it verifies. */
   int32_t *out_drafts;
   /* GitHub #315 (ADR 0048): per lane, 1 when this round redirected the lane's
    * successor -- its next pending token is `reasoning_close_id` in place of a
@@ -997,6 +1006,14 @@ struct ignis_decode_options {
    * name. NULL: the round's shape is
    * chosen as any round's. */
   const uint8_t *forced_lane_shapes;
+  /* GitHub #829: on a Flash-Next load with the DFlash2 drafter, the chance
+   * the drafter states for each of `out_drafts`' drafts, laid out as they
+   * are: the share its candidate holds of the selector's scores of the
+   * column's 16 candidates, after the draft before it
+   * (kernel/src/flash_next/draft_chance.h), in (0, 1], or 0 where it scored
+   * none. 0 on a Flash-Next load with another drafter; the 27B writes
+   * nothing. NULL asks for nothing. */
+  float *out_draft_chances;
 };
 
 #ifdef __cplusplus
@@ -1005,8 +1022,9 @@ struct ignis_decode_options {
  * `forced_tokens` after every field the serving path sets, GitHub #590 the
  * host cut after it, GitHub #692 the forced drafts and shape after that,
  * GitHub #689 the round's shape after them (GitHub #712: each lane's),
- * GitHub #690 its asks and GitHub #713 the forced lane shapes last. */
-static_assert(sizeof(struct ignis_decode_options) == 152 &&
+ * GitHub #690 its asks, GitHub #713 the forced lane shapes and GitHub #829
+ * the DFlash2 drafts' stated chances last. */
+static_assert(sizeof(struct ignis_decode_options) == 160 &&
                   offsetof(struct ignis_decode_options, out_logits) == 72 &&
                   offsetof(struct ignis_decode_options, forced_tokens) == 80 &&
                   offsetof(struct ignis_decode_options, host_cut_lanes) == 88 &&
@@ -1016,7 +1034,8 @@ static_assert(sizeof(struct ignis_decode_options) == 152 &&
                   offsetof(struct ignis_decode_options, forced_shape_window) == 120 &&
                   offsetof(struct ignis_decode_options, out_lane_shapes) == 128 &&
                   offsetof(struct ignis_decode_options, out_shape_asks) == 136 &&
-                  offsetof(struct ignis_decode_options, forced_lane_shapes) == 144,
+                  offsetof(struct ignis_decode_options, forced_lane_shapes) == 144 &&
+                  offsetof(struct ignis_decode_options, out_draft_chances) == 152,
               "ignis_decode_options drifted from crates/core/src/step_abi.rs IgnisDecodeOptions");
 #endif
 
