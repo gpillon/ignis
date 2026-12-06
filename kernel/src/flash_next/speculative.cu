@@ -2,8 +2,11 @@
 // phase C, GitHub #307; OURS, ADR 0043): ignis_program_decode with a speculative window on a
 // Flash-Next load. verify.h describes the round; this file stages it, runs its two passes (from
 // the width's graphs when captured, eagerly otherwise), cuts each lane's run, and commits it.
+// GitHub #829: on a DFlash2 load a round may run at any window from 1 to the width's, each with
+// graphs of its own: its lanes verify the drafts their draft length chose (the caller's,
+// crates/core/src/draft_length.rs), and the commit drafts the next round at the width's window.
 //
-// Per lane i, with p its frontier, a its pending token (the anchor) and k the width's window:
+// Per lane i, with p its frontier, a its pending token (the anchor) and k the round's window:
 //   extent  e = min(k, draft_counts[i], remaining_tokens - 1); no drafts proposes nothing (e = 0)
 //   columns [a, d_1 .. d_e, a ..] at positions p .. p + k (columns past e are no transition: the
 //           GDN records stop at e + 1, and nothing they write is read before it is rewritten)
@@ -51,18 +54,22 @@ bool check_cuda(cudaError_t err, const std::string &what, std::string *error) {
   return false;
 }
 
+// GitHub #829: whether a round of this load may verify fewer drafts than its width's window: a
+// DFlash2 load's, whose commit drafts the next round at the width's window whatever this round's.
+// An MTP load's head drafts as many as its round verified, so its rounds stay at the width's window.
+bool narrow_rounds(const FlashNextModel &fn) { return fn.dflash2 != nullptr; }
+
 int32_t gdn_layers_of(const FlashNextModel &fn) {
   int32_t gdn = 0;
   for (const LayerWeights &layer : fn.weights->layers) gdn += layer.attention ? 0 : 1;
   return gdn;
 }
 
-// The pass of `width` lanes at its window: save, the forward over k + 1 columns per lane, the head
-// on every column, the accept. What a pass graph holds.
+// The pass of `width` lanes at window k (`window`): save, the forward over k + 1 columns per lane,
+// the head on every column, the accept. What a pass graph holds.
 int32_t run_pass(ignis_model *model, FlashNextModel &fn, const Context &ctx, const verify::Sections &sections,
-                 uint32_t width, std::string *error) {
+                 uint32_t width, uint32_t window, std::string *error) {
   verify::State &state = *fn.verify;
-  const uint32_t window = state.window(width);
   cudaStream_t stream = model->stream;
   ninfer::DeviceArena &scratch = *model->decode_graph_scratch;
   auto scope = scratch.scope();
@@ -199,10 +206,13 @@ int32_t run_drafts(ignis_model *model, FlashNextModel &fn, const Context &ctx, c
   return 0;
 }
 
+// The commit of a pass of `width` lanes at window k (`window`). GitHub #829: a DFlash2 load's next
+// round is drafted at the width's window whatever this round's: the next round chooses how many of
+// them it verifies.
 int32_t run_commit(ignis_model *model, FlashNextModel &fn, const Context &ctx, const verify::Sections &sections,
-                   uint32_t width, std::string *error) {
+                   uint32_t width, uint32_t window, std::string *error) {
   const verify::State &state = *fn.verify;
-  const uint32_t window = state.window(width);
+  const uint32_t drafted = state.window(width);
   const auto *slots = static_cast<const int32_t *>(fn.slots->p);
   if (verify::fold(state, sections, width, window, slots, model->stream, error) != 0) return -1;
   // GitHub #829: the round's committed tokens join the draft vocabulary's context rows before the
@@ -222,16 +232,18 @@ int32_t run_commit(ignis_model *model, FlashNextModel &fn, const Context &ctx, c
   }
   // GitHub #814: a DFlash2 load's committed columns join their windows, and the next round is drafted
   // from each lane's new pending token at its new frontier (dflash2.h).
-  if (fn.dflash2 != nullptr && dflash2::append_and_propose(*model, fn, ctx.pool, width, window,
+  if (fn.dflash2 != nullptr && dflash2::append_and_propose(*model, fn, ctx.pool, width, window, drafted,
                                                            static_cast<const int32_t *>(state.commit->p), error) != 0) {
     return -1;
   }
   // GitHub #820: a commit graph captured with the mapped hand-back hands the next round's drafts back
-  // last (ngram_gate.h): the MTP head's, the DFlash2 drafter's, none on a load without a drafter.
+  // last (ngram_gate.h): the MTP head's, the DFlash2 drafter's with their stated chances (GitHub
+  // #829), none on a load without a drafter.
   const int32_t *drafts = fn.mtp != nullptr        ? static_cast<const int32_t *>(state.drafts_out->p)
                           : fn.dflash2 != nullptr ? static_cast<const int32_t *>(fn.dflash2->round.drafts->p)
                                                   : nullptr;
-  if (fn.ngram_gate.publish_drafts(drafts, drafts == nullptr ? 0 : width * window, model->stream) != 0) {
+  const float *chances = fn.dflash2 != nullptr ? static_cast<const float *>(fn.dflash2->chances->p) : nullptr;
+  if (fn.ngram_gate.publish_drafts(drafts, drafts == nullptr ? 0 : width * drafted, chances, model->stream) != 0) {
     *error = std::string("the mapped drafts: ") + ngram_gate_error();
     return -1;
   }
@@ -284,22 +296,29 @@ int32_t capture_verify_graphs(ignis_model *model, ignis_seq_pool *pool, std::str
     fn.ngram_gate.disarm();
     return rc;
   };
+  state.narrow_windows = narrow_rounds(fn);
   for (uint32_t width = 1; width <= fn.decode_lanes; ++width) {
     const std::size_t at = width - 1;
-    for (cudaGraphExec_t *exec : {&state.pass_exec[at], &state.commit_exec[at]}) {
-      if (*exec != nullptr) cudaGraphExecDestroy(*exec);
-      *exec = nullptr;
+    for (uint32_t k = 1; k <= verify::kMaxWindow; ++k) {
+      for (cudaGraphExec_t *exec : {&state.pass_exec[at][k - 1], &state.commit_exec[at][k - 1]}) {
+        if (*exec != nullptr) cudaGraphExecDestroy(*exec);
+        *exec = nullptr;
+      }
+      state.ready[at][k - 1] = false;
     }
-    state.ready[at] = false;
-    if (state.window(width) == 0) continue;
-    std::string failure;
-    const bool ok =
-        capture(stream, fn, &state.pass_exec[at], &failure,
-                [&] { return armed(gate, [&] { return run_pass(model, fn, views.ctx, sections, width, &failure); }); }) &&
-        capture(stream, fn, &state.commit_exec[at], &failure,
-                [&] { return armed(false, [&] { return run_commit(model, fn, views.ctx, sections, width, &failure); }); });
-    state.ready[at] = ok;
-    if (!ok) *error = "width " + std::to_string(width) + " verify: " + failure;
+    // GitHub #829: a DFlash2 load's narrower windows too, the width's own first.
+    const uint32_t widest = state.window(width);
+    for (uint32_t window = widest; window >= 1; --window) {
+      if (window < widest && !narrow_rounds(fn)) break;
+      std::string failure;
+      const bool ok =
+          capture(stream, fn, &state.pass_exec[at][window - 1], &failure,
+                  [&] { return armed(gate, [&] { return run_pass(model, fn, views.ctx, sections, width, window, &failure); }); }) &&
+          capture(stream, fn, &state.commit_exec[at][window - 1], &failure,
+                  [&] { return armed(false, [&] { return run_commit(model, fn, views.ctx, sections, width, window, &failure); }); });
+      state.ready[at][window - 1] = ok;
+      if (!ok) *error = "width " + std::to_string(width) + " window " + std::to_string(window) + " verify: " + failure;
+    }
   }
   fn.ngram_gate.set_verify_captured(gate, publish);
   return 0;
@@ -322,10 +341,14 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
     return refuse("the prefill scratch, where a vision load's round keeps its axis records, is in use");
   }
   const auto width = static_cast<uint32_t>(batch_size);
-  const uint32_t k = state.window(width);
-  if (options->speculative_window != k) {
-    return refuse("speculative_window " + std::to_string(options->speculative_window) + " is not the window a round of " +
-                  std::to_string(width) + " lanes runs on this load (" + std::to_string(k) + ")");
+  // GitHub #829: the round's window k, the width's own or on a DFlash2 load any narrower one; the
+  // next round's drafts are the width's window's, `drafted` a lane, whatever this round's.
+  const uint32_t drafted = state.window(width);
+  const uint32_t k = options->speculative_window;
+  if (drafted == 0 || (k != drafted && !(narrow_rounds(fn) && k >= 1 && k < drafted))) {
+    return refuse("speculative_window " + std::to_string(k) + " is not a window a round of " + std::to_string(width) +
+                  " lanes runs on this load (" + std::to_string(drafted) +
+                  (narrow_rounds(fn) && drafted > 1 ? ", or 1 to " + std::to_string(drafted - 1) : std::string()) + ")");
   }
   if (options->out_committed_counts == nullptr) return refuse("out_committed_counts is null for a verify round");
   // On an MTP load the head drafts each lane's next round at the end of this one (out_drafts);
@@ -396,7 +419,7 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
   verify::Sections sections;
   if (!verify::sections_of(*pool, g, gdn_layers_of(fn), &sections, &error)) return refuse(error);
   const std::size_t at = width - 1;
-  const bool use_graph = state.ready[at] && fn.captured_pool == pool;
+  const bool use_graph = state.ready[at][k - 1] && fn.captured_pool == pool;
   // GitHub #820: pass graphs captured with the n-gram gate take every column's rows in the gate's
   // mapped block, a source's after the pass's launch (ngram_gate.h); an eager pass stages them
   // before it, a source's asked for first.
@@ -454,10 +477,10 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
   // The pass.
   if (use_graph) {
     ok = ignis_residency_join(fn.residency, stream) == 0 &&
-         check_cuda(cudaGraphLaunch(state.pass_exec[at], stream), "cudaGraphLaunch(verify pass)", &error);
+         check_cuda(cudaGraphLaunch(state.pass_exec[at][k - 1], stream), "cudaGraphLaunch(verify pass)", &error);
     if (!ok && error.empty()) error = std::string("ignis_residency_join: ") + ignis_residency_last_error();
   } else {
-    ok = run_pass(model, fn, views.ctx, sections, width, &error) == 0;
+    ok = run_pass(model, fn, views.ctx, sections, width, k, &error) == 0;
   }
   // GitHub #820: a host that will not block in a synchronize flushes the driver's queue once, so the
   // pass starts now; then every column's rows from the source while the pass's first layers run,
@@ -538,10 +561,12 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
                  sizeof(int32_t), "a redirected successor");
     }
   }
-  std::vector<int32_t> next_drafts(drafts_next ? static_cast<std::size_t>(width) * k : 0, -1);
+  std::vector<int32_t> next_drafts(drafts_next ? static_cast<std::size_t>(width) * drafted : 0, -1);
+  // GitHub #829: the chance the DFlash2 drafter states for each of them.
+  std::vector<float> next_chances(fn.dflash2 != nullptr ? next_drafts.size() : 0, 0.0F);
   // GitHub #814: what a DFlash2 load's commit reads (dflash2.h): each column's position for the append,
   // and for the next round's proposal each lane's new pending token, its new frontier, the columns
-  // its room holds there, and its slot.
+  // its room holds there (of the width's window's block, GitHub #829), and its slot.
   std::vector<int32_t> append_positions, next_anchors, next_bases, next_valid;
   if (ok && fn.dflash2 != nullptr) {
     for (uint64_t i = 0; i < batch_size; ++i) {
@@ -551,7 +576,7 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
       next_anchors.push_back(pending[i]);
       next_bases.push_back(positions[i] + committed[i]);
       next_valid.push_back(static_cast<int32_t>(
-          std::clamp<int64_t>(room - next_bases.back(), 1, static_cast<int64_t>(columns))));
+          std::clamp<int64_t>(room - next_bases.back(), 1, static_cast<int64_t>(drafted) + 1)));
     }
     const IgnisVerifyRound &round = fn.dflash2->round;
     ok = stage(fn.dflash2->append_positions->p, append_positions.data(), append_positions.size() * sizeof(int32_t),
@@ -569,17 +594,18 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
     ok = stage(state.chain_positions->p, chain.data(), chain.size() * sizeof(int32_t), "the chain's positions");
   }
   if (ok && use_graph) {
-    ok = check_cuda(cudaGraphLaunch(state.commit_exec[at], stream), "cudaGraphLaunch(verify commit)", &error);
+    ok = check_cuda(cudaGraphLaunch(state.commit_exec[at][k - 1], stream), "cudaGraphLaunch(verify commit)", &error);
     // A host that will not block in a synchronize flushes the driver's queue once (GitHub #820).
     if (ok && published && cudaStreamQuery(stream) == cudaErrorNotReady) (void)cudaGetLastError();
   } else if (ok) {
-    ok = run_commit(model, fn, views.ctx, sections, width, &error) == 0;
+    ok = run_commit(model, fn, views.ctx, sections, width, k, &error) == 0;
   }
   if (published && ok) {
     fn.gpu_clock.end(stream);
     // The commit's last kernel wrote the next drafts, then the ticket: every node before it is done.
     ok = fn.ngram_gate.await_drawn(ticket, stream, &error) == 0;
     if (ok) std::copy(fn.ngram_gate.drafts(), fn.ngram_gate.drafts() + next_drafts.size(), next_drafts.begin());
+    if (ok) std::copy(fn.ngram_gate.chances(), fn.ngram_gate.chances() + next_chances.size(), next_chances.begin());
   } else {
     ok = ok && (!mtp || check_cuda(cudaMemcpyAsync(next_drafts.data(), state.drafts_out->p,
                                                    next_drafts.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream),
@@ -587,7 +613,10 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
     ok = ok && (fn.dflash2 == nullptr ||
                 check_cuda(cudaMemcpyAsync(next_drafts.data(), fn.dflash2->round.drafts->p,
                                            next_drafts.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, stream),
-                           "reading the DFlash2 drafts", &error));
+                           "reading the DFlash2 drafts", &error) &&
+                check_cuda(cudaMemcpyAsync(next_chances.data(), fn.dflash2->chances->p,
+                                           next_chances.size() * sizeof(float), cudaMemcpyDeviceToHost, stream),
+                           "reading the DFlash2 drafts' chances", &error));
     fn.gpu_clock.end(stream);
     ok = ok && check_cuda(cudaStreamSynchronize(stream), "the commit's synchronize", &error);
   }
@@ -616,8 +645,16 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
     sequences[i]->pending_token = pending[i];
     advance_frontiers(sequences[i], static_cast<uint32_t>(committed[i]));
     if (fn.dflash2 != nullptr) sequences[i]->dflash2_position = sequences[i]->position;
+    // GitHub #829: the next round's drafts are the width's window's, whatever this round's.
     if (options->out_drafts != nullptr) {
-      for (uint32_t j = 0; j < k; ++j) options->out_drafts[i * k + j] = drafts_next ? next_drafts[i * k + j] : -1;
+      for (uint32_t j = 0; j < drafted; ++j) {
+        options->out_drafts[i * drafted + j] = drafts_next ? next_drafts[i * drafted + j] : -1;
+      }
+    }
+    if (options->out_draft_chances != nullptr) {
+      for (uint32_t j = 0; j < drafted; ++j) {
+        options->out_draft_chances[i * drafted + j] = fn.dflash2 != nullptr ? next_chances[i * drafted + j] : 0.0F;
+      }
     }
     options->out_committed_counts[i] = committed[i];
     if (options->out_reasoning_redirected != nullptr) options->out_reasoning_redirected[i] = redirected[i] ? 1 : 0;

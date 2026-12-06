@@ -129,6 +129,9 @@ pub struct EngineShape {
     /// Flash-Next's draft row budget (`--spec-draft-rows`, GitHub #307); 0 = the
     /// default's 8 rows.
     pub draft_rows: u32,
+    /// Qwen4-35B-A3B's DFlash2 draft length (`--spec-draft-column-cost`,
+    /// GitHub #829), in thousandths: 0 verifies the whole window every round.
+    pub draft_column_cost: u32,
     /// The decode lanes (`--spec-decode-lanes`, GitHub #306; the 27B's too
     /// since GitHub #336); 0 = the family's default
     /// ([`EngineShape::decode_lanes_for`]).
@@ -223,6 +226,7 @@ impl Default for EngineShape {
             speculation: None,
             speculation_off: false,
             draft_rows: 0,
+            draft_column_cost: ignis_core::speculation::DraftLength::DEFAULT_COLUMN_COST_MILLI,
             decode_lanes: 0,
             vision: None,
             rope_scaling: ignis_core::RopeScaling::NONE,
@@ -284,6 +288,7 @@ impl From<&crate::config::Config> for EngineShape {
             speculation: config.speculation,
             speculation_off: config.speculation_off,
             draft_rows: config.draft_rows.unwrap_or(0),
+            draft_column_cost: config.draft_column_cost,
             decode_lanes: config.decode_lanes.unwrap_or(0),
             vision: config.vision,
             rope_scaling: config.rope_scaling,
@@ -331,7 +336,9 @@ pub fn flash_next_speculation(
             companion.display()
         ));
     }
-    FlashNextSpeculation::new(backend, speculation.draft_tokens(), shape.draft_rows).map(Some)
+    // GitHub #829: a DFlash2 lane verifies the drafts that pay at the load's column cost.
+    let draft_length = ignis_core::speculation::DraftLength::new(shape.draft_column_cost);
+    FlashNextSpeculation::new(backend, speculation.draft_tokens(), shape.draft_rows).map(|s| Some(s.with_draft_length(draft_length)))
 }
 
 impl EngineShape {
@@ -2609,6 +2616,14 @@ mod tests {
         };
         let on = flash_next_speculation(&dflash2, absent).unwrap().expect("--spec-backend dflash2 turns it on");
         assert_eq!((on.backend(), on.draft_tokens(), on.row_budget()), (ignis_core::SpeculativeBackend::Dflash2, 7, 6));
+        // GitHub #829: its rounds' draft length at the load's column cost, the measured one unless named;
+        // 0 verifies the whole window. The head verifies its window whatever the cost.
+        use ignis_core::speculation::DraftLength;
+        assert_eq!(on.draft_length(), DraftLength::default());
+        let whole = flash_next_speculation(&EngineShape { draft_column_cost: 0, ..dflash2 }, absent).unwrap().unwrap();
+        assert!(!whole.draft_length().chooses());
+        let head = flash_next_speculation(&named, present).unwrap().unwrap();
+        assert!(!head.draft_length().chooses(), "the MTP head's rounds keep their window");
     }
 
     #[test]
@@ -2755,6 +2770,7 @@ mod tests {
             speculation: None,
             speculation_off: false,
             draft_rows: 0,
+            draft_column_cost: ignis_core::speculation::DraftLength::DEFAULT_COLUMN_COST_MILLI,
             decode_lanes: 0,
             vision: None,
             rope_scaling: ignis_core::RopeScaling::NONE,

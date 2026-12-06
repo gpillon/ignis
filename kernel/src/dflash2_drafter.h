@@ -101,11 +101,15 @@ struct Dflash2ProposalReadout {
 // `[top_k, drafts]` and their logits, best first, from the draft columns' hidden -- in place of
 // `head` and the top-k over the whole head (Flash-Next's program's draft vocabulary,
 // kernel/src/flash_next/draft_vocab.h); the readout's head logits are then not there to copy.
+// GitHub #829: with `chances`, after each group's walk the target reads what the walk read -- the
+// group's transition scores, FP32 `[top_k, top_k, k, lanes]` -- for its drafts from the round's
+// `first_draft` on: the chance its drafter states for each.
 struct Dflash2Target {
   std::function<void(const ninfer::Tensor &ids, ninfer::Tensor &embedded, cudaStream_t)> embed;
   std::function<void(const ninfer::Tensor &hidden, ninfer::Tensor &logits, cudaStream_t)> head;
   std::function<void(const ninfer::Tensor &hidden, ninfer::Tensor &ids, ninfer::Tensor &values, cudaStream_t)>
       candidates;
+  std::function<void(const ninfer::Tensor &scores, std::size_t first_draft, cudaStream_t)> chances;
 };
 void ignis_dflash2_propose(ignis_model *model, ignis_seq_pool *pool, IgnisVerifyRound &verify,
                            const ignis::round_layout::Layout &layout,

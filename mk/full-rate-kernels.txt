@@ -77,6 +77,7 @@ cuda     top_partial_kernel               kernel/src/flash_next/draft_vocab.cu #
 cuda     top_merge_kernel                 kernel/src/flash_next/draft_vocab.cu # #829: the slices' lists down to a row's k best
 cuda     note_committed_kernel            kernel/src/flash_next/draft_vocab.cu # #829: a round's committed tokens into the context rows
 cuda     note_prompt_kernel               kernel/src/flash_next/draft_vocab.cu # #829: a prompt's latest tokens into the context rows
+cuda     draft_chances_kernel             kernel/src/flash_next/draft_chance.cu # #829: a DFlash2 draft's stated chance from the selector's scores
 
 # The kernels of the prompt prefill that predate the rule and stay as they are
 # (#488, parked): each leaves the list when #488 converts it.

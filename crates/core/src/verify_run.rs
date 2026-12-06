@@ -11,14 +11,20 @@ use crate::types::{splits_shape_asks, SpecCounters};
 /// One lane's run through a verify round (P5-05, GitHub #155): the committed run, and how
 /// many drafts the round verified for the lane -- its extent, whether the
 /// caller proposed them or the DFlash2 drafter did.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LaneVerifyRun {
     pub tokens: Vec<i32>,
     pub extent: u32,
     /// GitHub #307: on a Flash-Next load with the MTP head, the drafts the
     /// head made for the lane's next round, at the frontier this run left it
-    /// at (`window` of them); empty on any other load.
+    /// at (`window` of them); empty on any other load. GitHub #814: a
+    /// DFlash2 load's drafter's too, and GitHub #829: there the width's
+    /// window of them, whatever this round verified.
     pub next_drafts: Vec<i32>,
+    /// GitHub #829: on a Flash-Next DFlash2 load, the chance the drafter
+    /// states for each of `next_drafts`; empty on any other load, or with
+    /// no next drafts.
+    pub next_chances: Vec<f32>,
     /// GitHub #315 (ADR 0048): the lane's next pending token is its
     /// `reasoning_close` in place of a stop id -- the next round emits it
     /// first.
@@ -54,12 +60,17 @@ impl LaneVerifyRun {
 /// every array lane-major over the round's lanes at the load's window.
 pub(crate) struct RoundOutputs<'a> {
     pub window: usize,
+    /// GitHub #829: the window the next drafts are at, the width's.
+    pub drafted: usize,
     /// `[lanes][window + 1]`: each lane's committed run, `committed` of them.
     pub tokens: &'a [i32],
     pub committed: &'a [i32],
     pub extents: &'a [u32],
-    /// `[lanes][window]`: a lane's next drafts where every one is a token.
+    /// `[lanes][drafted]`: a lane's next drafts where every one is a token.
     pub next_drafts: &'a [i32],
+    /// `[lanes][drafted]`: their stated chances, every one 0 on a load whose
+    /// drafter states none.
+    pub next_chances: &'a [f32],
     pub redirected: &'a [i32],
     /// GitHub #712: each lane's round shape, 0 the base shape and 1 the
     /// extended one (`out_lane_shapes`).
@@ -80,11 +91,15 @@ impl RoundOutputs<'_> {
             .enumerate()
             .map(|(index, (&count, &extent))| {
                 let start = index * (width + 1);
-                let drafts = &self.next_drafts[index * width..(index + 1) * width];
+                let drafted = index * self.drafted..(index + 1) * self.drafted;
+                let drafts = &self.next_drafts[drafted.clone()];
+                let chances = &self.next_chances[drafted];
+                let next = drafts.iter().all(|&d| d >= 0);
                 LaneVerifyRun {
                     tokens: self.tokens[start..start + count as usize].to_vec(),
                     extent,
-                    next_drafts: if drafts.iter().all(|&d| d >= 0) { drafts.to_vec() } else { Vec::new() },
+                    next_drafts: if next { drafts.to_vec() } else { Vec::new() },
+                    next_chances: if next && chances.iter().any(|&c| c > 0.0) { chances.to_vec() } else { Vec::new() },
                     redirected: self.redirected[index] == 1,
                     extended: self.lane_shapes[index] == 1,
                     split,
@@ -112,10 +127,12 @@ mod tests {
     fn round(lane_shapes: &[u32], shape_asks: u32) -> Vec<LaneVerifyRun> {
         RoundOutputs {
             window: 3,
+            drafted: 3,
             tokens: &TOKENS,
             committed: &COMMITTED,
             extents: &EXTENTS,
             next_drafts: &NEXT_DRAFTS,
+            next_chances: &[0.0; 9],
             redirected: &REDIRECTED,
             lane_shapes,
             shape_asks,
@@ -165,5 +182,38 @@ mod tests {
         assert_eq!(mixed.mixed_rounds, 3);
         assert_eq!((mixed.drafted_at, mixed.accepted_at), (extended.drafted_at, extended.accepted_at));
         assert_eq!((extended.mixed_rounds, base.mixed_rounds), (0, 0), "a uniform round is never mixed");
+    }
+
+    /// GitHub #829: a DFlash2 round narrower than its width's window reads
+    /// each lane's run at its own window and the next drafts, with the chance
+    /// the drafter states for each, at the width's: the next round chooses how
+    /// many it verifies. A load whose drafter states no chance hands none.
+    #[test]
+    fn a_narrower_round_hands_the_next_round_the_widths_drafts_and_their_chances() {
+        // Two lanes at a window of 1 (2 columns a lane), drafts at 3.
+        let tokens = [5, 6, 7, -1];
+        let next_drafts = [10, 11, 12, 20, 21, 22];
+        let next_chances = [0.9, 0.5, 0.25, 1.0, 0.75, 0.125];
+        let outputs = |chances: &[f32]| {
+            RoundOutputs {
+                window: 1,
+                drafted: 3,
+                tokens: &tokens,
+                committed: &[2, 1],
+                extents: &[1, 1],
+                next_drafts: &next_drafts,
+                next_chances: chances,
+                redirected: &[0, 0],
+                lane_shapes: &[0, 0],
+                shape_asks: 0,
+            }
+            .runs()
+        };
+        let runs = outputs(&next_chances);
+        assert_eq!(runs.iter().map(|run| run.tokens.clone()).collect::<Vec<_>>(), [vec![5, 6], vec![7]]);
+        assert_eq!(runs.iter().map(|run| run.next_drafts.clone()).collect::<Vec<_>>(), [vec![10, 11, 12], vec![20, 21, 22]]);
+        assert_eq!(runs.iter().map(|run| run.next_chances.clone()).collect::<Vec<_>>(), [vec![0.9, 0.5, 0.25], vec![1.0, 0.75, 0.125]]);
+        let unstated = outputs(&[0.0; 6]);
+        assert!(unstated.iter().all(|run| run.next_chances.is_empty() && run.next_drafts.len() == 3), "no chance stated, none handed");
     }
 }

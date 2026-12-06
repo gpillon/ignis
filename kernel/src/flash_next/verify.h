@@ -4,7 +4,8 @@
 //
 // A round of `lanes` lanes at window k (window_for) is two device passes with the host between them:
 //
-//   pass  (one graph per width)  save what the forward advances in place and the commit must undo
+//   pass  (one graph per width   save what the forward advances in place and the commit must undo
+//          and window, #829)
 //                                -- each lane's indexer tails, n-gram conv columns, hq ring words
 //                                and the ring rows its k+1 positions overwrite; the forward over
 //                                Batch{lanes, k+1, verify = &records} (flash_next_internal.h: GDN
@@ -151,16 +152,24 @@ struct State {
   std::unique_ptr<ninfer::DeviceBuffer> saved;
   VerifyRecords records;
 
-  // One pass and one commit graph per width (index width - 1), captured at the width's window.
-  std::array<cudaGraphExec_t, kMaxLanes> pass_exec{};
-  std::array<cudaGraphExec_t, kMaxLanes> commit_exec{};
-  std::array<bool, kMaxLanes> ready{};
+  // One pass and one commit graph per width and window (index [width - 1][window - 1]): at the
+  // width's window, and on a DFlash2 load (GitHub #829) at each narrower one too, which a round
+  // whose lanes verify fewer drafts runs.
+  std::array<std::array<cudaGraphExec_t, kMaxWindow>, kMaxLanes> pass_exec{};
+  std::array<std::array<cudaGraphExec_t, kMaxWindow>, kMaxLanes> commit_exec{};
+  std::array<std::array<bool, kMaxWindow>, kMaxLanes> ready{};
+  // GitHub #829: whether a width's rounds run at its narrower windows too (a DFlash2 load's), set by
+  // the capture.
+  bool narrow_windows = false;
 
   uint32_t window(uint32_t width) const { return window_for(draft_tokens, row_budget, width); }
   // What the buffers hold, read off them (ignis_model_stats).
   std::size_t device_bytes() const;
-  // Bit (w - 1) set when width w's pass and commit graphs are both captured.
+  // Bit (w - 1) set when width w's pass and commit graphs are both captured at every window its
+  // rounds run at: its own, and with `narrow_windows` each narrower one (GitHub #829).
   uint32_t ready_mask() const;
+  // GitHub #829: bit (k - 1) set when width `width`'s graphs at window k are both captured.
+  uint32_t windows_ready(uint32_t width) const;
 
   State() = default;
   State(const State &) = delete;

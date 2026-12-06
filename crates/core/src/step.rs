@@ -1533,6 +1533,7 @@ fn program_round(
         out_lane_shapes: std::ptr::null_mut(),
         out_shape_asks: std::ptr::null_mut(),
         forced_lane_shapes: std::ptr::null(),
+        out_draft_chances: std::ptr::null_mut(),
     };
     let mut tokens = vec![-1; handles.len()];
     let rc = unsafe { decode_call(model, pool, &mut handles, &params, &mut tokens, &options, source) };
@@ -1853,7 +1854,7 @@ pub fn decode_program_verify_runs(
     lanes: &[VerifyLane<'_>],
     window: u32,
 ) -> Result<Vec<LaneVerifyRun>, String> {
-    verify_round(model, pool, sequences, lanes, window, std::ptr::null(), std::ptr::null_mut(), ForcedOptions::NONE, None, None)
+    verify_round(model, pool, sequences, lanes, window, window, std::ptr::null(), std::ptr::null_mut(), ForcedOptions::NONE, None, None)
 }
 
 /// GitHub #713 (spec #711, test-only): [`decode_program_verify_runs`] with
@@ -1876,7 +1877,7 @@ pub fn decode_program_verify_mixed(
 ) -> Result<Vec<LaneVerifyRun>, String> {
     let shapes = lane_shape_flags(extended, sequences.len(), "decode_program_verify_mixed")?;
     let forced = ForcedOptions { lane_shapes: shapes.as_ptr(), ..ForcedOptions::NONE };
-    verify_round(model, pool, sequences, lanes, window, std::ptr::null(), std::ptr::null_mut(), forced, None, None)
+    verify_round(model, pool, sequences, lanes, window, window, std::ptr::null(), std::ptr::null_mut(), forced, None, None)
 }
 
 /// GitHub #713: a forced mix's flags as the decode options carry them, one a
@@ -1970,6 +1971,7 @@ fn verify_cut_round(
         pool,
         sequences,
         lanes,
+        window,
         window,
         std::ptr::null(),
         std::ptr::null_mut(),
@@ -2139,7 +2141,7 @@ pub fn decode_program_verify_forced_with(
         shape_window: forcing.shape_window.unwrap_or(0),
         lane_shapes: if forcing.lane_shapes.is_some() { shapes.as_ptr() } else { std::ptr::null() },
     };
-    verify_round(model, pool, sequences, lanes, window, std::ptr::null(), std::ptr::null_mut(), options, None, None)
+    verify_round(model, pool, sequences, lanes, window, window, std::ptr::null(), std::ptr::null_mut(), options, None, None)
 }
 
 /// A teacher-forced round's inputs as the decode options carry them
@@ -2165,7 +2167,10 @@ impl ForcedOptions {
 /// lane's n-gram table rows for its `window + 1` columns -- the anchor, its
 /// drafts, then anything (the anchor again) up to the window --
 /// `[lanes][window + 1][heads][row bytes]`, hashed on the lane's context as if the
-/// columns were committed in order.
+/// columns were committed in order. `drafted` is the width's window: the
+/// drafts each lane's next round is handed (its run's `next_drafts`), the
+/// round's `window` itself but on a DFlash2 load (GitHub #829), whose round
+/// may verify fewer.
 ///
 /// `out_logits` (GitHub #329 item 5), if `Some`, receives every column's BF16
 /// logits row, `[lanes][window + 1][vocab]` exactly, as the accept read
@@ -2176,6 +2181,7 @@ pub fn decode_flash_next_verify(
     sequences: &mut [&mut Seq<'_>],
     lanes: &[VerifyLane<'_>],
     window: u32,
+    drafted: u32,
     ngram_rows: &[u8],
     out_logits: Option<&mut [u16]>,
 ) -> Result<Vec<LaneVerifyRun>, String> {
@@ -2190,7 +2196,7 @@ pub fn decode_flash_next_verify(
     }
     let out_logits =
         out_logits_ptr(out_logits, sequences.len() * columns, model.vocab(), "decode_flash_next_verify")?;
-    verify_round(model, pool, sequences, lanes, window, ngram_rows.as_ptr(), out_logits, ForcedOptions::NONE, None, None)
+    verify_round(model, pool, sequences, lanes, window, drafted, ngram_rows.as_ptr(), out_logits, ForcedOptions::NONE, None, None)
 }
 
 /// GitHub #820: [`decode_flash_next_verify`] with every column's n-gram rows
@@ -2205,6 +2211,7 @@ pub fn decode_flash_next_verify_deferred(
     sequences: &mut [&mut Seq<'_>],
     lanes: &[VerifyLane<'_>],
     window: u32,
+    drafted: u32,
     fill: &mut dyn FnMut(&mut [u8]) -> Result<(), String>,
 ) -> Result<Vec<LaneVerifyRun>, String> {
     let mut state = crate::step_abi::RowsFill::new(fill);
@@ -2215,6 +2222,7 @@ pub fn decode_flash_next_verify_deferred(
         sequences,
         lanes,
         window,
+        drafted,
         std::ptr::null(),
         std::ptr::null_mut(),
         ForcedOptions::NONE,
@@ -2230,6 +2238,7 @@ fn verify_round(
     sequences: &mut [&mut Seq<'_>],
     lanes: &[VerifyLane<'_>],
     window: u32,
+    drafted: u32,
     ngram_rows: *const u8,
     out_logits: *mut u16,
     forced: ForcedOptions,
@@ -2283,7 +2292,13 @@ fn verify_round(
     let mut tokens = vec![-1i32; handles.len() * (width + 1)];
     let mut committed = vec![0i32; handles.len()];
     let mut extents = vec![0u32; handles.len()];
-    let mut next_drafts = vec![-1i32; handles.len() * width];
+    // GitHub #829: the next round's drafts, and their stated chances, at the
+    // width's window `drafted`.
+    if drafted < window {
+        return Err(format!("decode_program_verify: the next drafts' window {drafted} is narrower than the round's {window}"));
+    }
+    let mut next_drafts = vec![-1i32; handles.len() * drafted as usize];
+    let mut next_chances = vec![0.0f32; handles.len() * drafted as usize];
     let mut redirected = vec![0i32; handles.len()];
     // GitHub #712: each lane's shape; a round that writes none (Flash-Next's)
     // leaves every lane at the base shape.
@@ -2318,6 +2333,7 @@ fn verify_round(
         out_lane_shapes: lane_shapes.as_mut_ptr(),
         out_shape_asks: &mut shape_asks,
         forced_lane_shapes: forced.lane_shapes,
+        out_draft_chances: next_chances.as_mut_ptr(),
     };
     let rc = unsafe { decode_call(model, pool, &mut handles, &params, &mut tokens, &options, source) };
     if rc != 0 {
@@ -2325,10 +2341,12 @@ fn verify_round(
     }
     Ok(crate::verify_run::RoundOutputs {
         window: width,
+        drafted: drafted as usize,
         tokens: &tokens,
         committed: &committed,
         extents: &extents,
         next_drafts: &next_drafts,
+        next_chances: &next_chances,
         redirected: &redirected,
         lane_shapes: &lane_shapes,
         shape_asks,

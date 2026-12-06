@@ -1215,6 +1215,21 @@ The draft window, the most drafts a lane verifies: 1..=15 with `dflash2` on the 
 
 Flash-Next's and Qwen4-35B-A3B's draft row budget: the rows a verify round takes across lanes, 0 (= 8) or 2..=32, either drafter; past 8, five to eight lanes draft too, where at 8 they run one-token rounds.
 
+### `spec.draft_column_cost`
+
+| | |
+|---|---|
+| Flag | `--spec-draft-column-cost` |
+| Env var | `IGNIS_SPEC_DRAFT_COLUMN_COST` |
+| Kind | `number` |
+| Default | `0.075` |
+| Rule | 0..=1 |
+| Models | Qwen3.8-Flash-Next, Qwen4-35B-A3B |
+| Per model | `--qwen38flashnext-spec-draft-column-cost`, `--qwen435ba3b-spec-draft-column-cost` |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+Qwen4-35B-A3B's DFlash2 draft length (GitHub #829): what one verified draft column adds to a round's time, as a share of the time of a round that verifies none, 0 to 1, for each lane of the round (GitHub #834: a column is a row for each). Each round its lanes verify the number of their drafters' drafts that pays for its columns at this cost over all of them, by the chance the drafter states for each, a lane alone its own, within 8 rows a round (past them a round costs the RTX 5090 about twice a round of 8); `0` verifies the whole window every round. The default is the RTX 5090's measurement. A speed setting only: every length commits the target's text, which a round's width moves only at a near tie. Read by `dflash2` alone: beside the MTP head and on Flash-Next it is ignored.
+
 ### `spec.decode_lanes`
 
 | | |

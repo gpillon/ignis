@@ -73,6 +73,10 @@ struct Drafter {
   std::unique_ptr<ninfer::DeviceBuffer> append_positions;
   // A one-token round's append counts: 1 a lane, I32 [lanes], written at load.
   std::unique_ptr<ninfer::DeviceBuffer> ones;
+  // GitHub #829: the chance the drafter states for each of the proposal's drafts, F32 [lanes][k]
+  // as `round.drafts` (draft_chance.h): the share its candidate holds of the selector's
+  // scores of the 16 at its column, after the draft the walk took before it.
+  std::unique_ptr<ninfer::DeviceBuffer> chances;
   // The proposal's round: its anchors, base positions and valid columns (I32 [lanes] each,
   // host-staged with the positions above), its drafts out (I32 [lanes][k]) and its scratch. Its
   // lanes' window slots are the handle's `decode_graph_slots`, which the drafter reads as the
@@ -132,11 +136,12 @@ int32_t append_lanes(ignis_model &model, Drafter &drafter, ignis_seq_pool *pool,
                      const int32_t *positions, const int32_t *slots, std::string *error);
 
 // The commit's half: each lane's committed columns of the pass's taps (`commit`, DEVICE [lanes], the
-// round's counts) into its window at the staged positions, then the next round's drafts from the
-// staged anchors, base positions and valid columns into `round.drafts`, I32 [lanes][window].
-// Graph-safe.
+// round's counts, of `window` + 1 columns a lane) into its window at the staged positions, then the
+// next round's drafts from the staged anchors, base positions and valid columns into `round.drafts`,
+// I32 [lanes][drafted], and their stated chances into `chances`. GitHub #829: `drafted` is the
+// width's window, which a round at a narrower `window` drafts the next one at. Graph-safe.
 int32_t append_and_propose(ignis_model &model, FlashNextModel &fn, ignis_seq_pool *pool, uint32_t lanes,
-                           uint32_t window, const int32_t *commit, std::string *error);
+                           uint32_t window, uint32_t drafted, const int32_t *commit, std::string *error);
 
 // A test's readout (kernel/include/ignis_dflash2_readout.h), eagerly: one lane at `slot` from
 // `anchor` at `base`, `valid` live columns, at the load's window; `readout` receives what the

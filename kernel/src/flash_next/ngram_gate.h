@@ -75,6 +75,7 @@ struct NgramGateControl {
   int32_t accepted[IGNIS_DECODE_MAX_BATCH];
   int32_t licensed[kGateMaxRows];
   int32_t drafts[kGateMaxRows];
+  float chances[kGateMaxRows];  // device: GitHub #829, each of `drafts`' stated chance, beside them
 };
 
 // A load's gate: its mapped block, what the next capture arms, what the captured graphs hold.
@@ -119,8 +120,9 @@ class NgramGate {
   int32_t publish_accept(const int32_t *licensed, uint32_t rows, const int32_t *accepted, uint32_t lanes,
                          cudaStream_t stream);
   // Inside a verify commit's capture, at its end: the next drafts (device, `count`; none without a
-  // drafter) into the block, then the ticket as `drawn`.
-  int32_t publish_drafts(const int32_t *drafts, uint32_t count, cudaStream_t stream);
+  // drafter) into the block, and with `chances` (device, `count`; GitHub #829) their stated chances,
+  // then the ticket as `drawn`.
+  int32_t publish_drafts(const int32_t *drafts, uint32_t count, const float *chances, cudaStream_t stream);
 
   // A round that replays a graph holding the gate or a hand-back: its ticket, written before the
   // launch (the previous round's graph is done with the block by then).
@@ -143,6 +145,7 @@ class NgramGate {
   const int32_t *accepted() const { return host_->accepted; }
   const int32_t *licensed() const { return host_->licensed; }
   const int32_t *drafts() const { return host_->drafts; }
+  const float *chances() const { return host_->chances; }
 
   // Test-only: the slice the next begin() writes (kGateSliceNanos unless set).
   void set_slice_nanos(uint64_t nanos) { slice_nanos_ = nanos; }

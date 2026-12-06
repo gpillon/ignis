@@ -267,7 +267,7 @@ int main() {
   CUDA_OK(cudaGraphExecDestroy(exec));
 
   // widest: a verify round's pass over the block of the widest call, its accept and its commit's
-  // drafts handed back.
+  // drafts handed back, and (GitHub #829) the drafts' stated chances beside them.
   {
     constexpr uint32_t kRows = ignis::flash_next::kGateMaxRows;
     constexpr uint32_t kVerifyLanes = 8;
@@ -280,13 +280,15 @@ int main() {
     int32_t *licensed = nullptr;
     int32_t *accepted = nullptr;
     int32_t *drafts = nullptr;
+    float *chances = nullptr;
     CUDA_OK(cudaMalloc(&vrows, bytes));
     CUDA_OK(cudaMalloc(&vseen, bytes));
     CUDA_OK(cudaMalloc(&licensed, kRows * sizeof(int32_t)));
     CUDA_OK(cudaMalloc(&accepted, kVerifyLanes * sizeof(int32_t)));
     CUDA_OK(cudaMalloc(&drafts, kDrafts * sizeof(int32_t)));
+    CUDA_OK(cudaMalloc(&chances, kDrafts * sizeof(float)));
     check(wide.publish_accept(licensed, kRows, accepted, kVerifyLanes, stream) == 0 &&
-              wide.publish_drafts(drafts, kDrafts, stream) == 0,
+              wide.publish_drafts(drafts, kDrafts, chances, stream) == 0,
           "widest: unarmed hand-backs are no-ops");
     const cudaGraphExec_t pass = capture(wide, true, true, stream, [&] {
       gate_then_consume(wide, vrows, vseen, kRows, stream);
@@ -296,8 +298,8 @@ int main() {
             std::string("widest: the pass's accept: ") + ignis::flash_next::ngram_gate_error());
     });
     const cudaGraphExec_t commit = capture(wide, false, true, stream, [&] {
-      check(wide.publish_drafts(drafts, kRows + 1, stream) != 0, "widest: drafts past the block's are refused");
-      check(wide.publish_drafts(drafts, kDrafts, stream) == 0,
+      check(wide.publish_drafts(drafts, kRows + 1, chances, stream) != 0, "widest: drafts past the block's are refused");
+      check(wide.publish_drafts(drafts, kDrafts, chances, stream) == 0,
             std::string("widest: the commit's drafts: ") + ignis::flash_next::ngram_gate_error());
     });
     wide.set_verify_captured(true, true);
@@ -306,6 +308,8 @@ int main() {
     for (uint32_t round = 1; round <= 3; ++round) {
       const std::string at = "widest round " + std::to_string(round);
       std::vector<int32_t> host_licensed(kRows), host_accepted(kVerifyLanes), host_drafts(kDrafts);
+      std::vector<float> host_chances(kDrafts);
+      for (uint32_t i = 0; i < kDrafts; ++i) host_chances[i] = 1.0F / static_cast<float>(round + i + 1);
       for (uint32_t i = 0; i < kRows; ++i) host_licensed[i] = static_cast<int32_t>(100'000 * round + i);
       for (uint32_t i = 0; i < kVerifyLanes; ++i) host_accepted[i] = static_cast<int32_t>((round + i) % 3);
       for (uint32_t i = 0; i < kDrafts; ++i) host_drafts[i] = static_cast<int32_t>(200'000 * round + i);
@@ -313,6 +317,7 @@ int main() {
       CUDA_OK(cudaMemcpyAsync(accepted, host_accepted.data(), kVerifyLanes * sizeof(int32_t), cudaMemcpyHostToDevice,
                               stream));
       CUDA_OK(cudaMemcpyAsync(drafts, host_drafts.data(), kDrafts * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+      CUDA_OK(cudaMemcpyAsync(chances, host_chances.data(), kDrafts * sizeof(float), cudaMemcpyHostToDevice, stream));
       CUDA_OK(cudaStreamSynchronize(stream));
       const auto host_rows = pattern(bytes, 100 + round);
       const uint64_t ticket = wide.begin();
@@ -333,6 +338,8 @@ int main() {
       check(wide.await_drawn(ticket, stream, &why) == 0, at + ": the commit's drafts came back: " + why);
       check(std::vector<int32_t>(wide.drafts(), wide.drafts() + kDrafts) == host_drafts,
             at + ": the drafts are the round's");
+      check(std::vector<float>(wide.chances(), wide.chances() + kDrafts) == host_chances,
+            at + ": the drafts' stated chances are the round's, bit for bit");
       CUDA_OK(cudaStreamSynchronize(stream));
       std::vector<unsigned char> got(bytes);
       CUDA_OK(cudaMemcpy(got.data(), vseen, bytes, cudaMemcpyDeviceToHost));
@@ -350,6 +357,7 @@ int main() {
     }
     CUDA_OK(cudaGraphExecDestroy(pass));
     CUDA_OK(cudaGraphExecDestroy(commit));
+    CUDA_OK(cudaFree(chances));
     CUDA_OK(cudaFree(drafts));
     CUDA_OK(cudaFree(accepted));
     CUDA_OK(cudaFree(licensed));
