@@ -54,6 +54,26 @@ Median ms a round, the none drafter (window in brackets):
   5.74): it commits at most two tokens a lane, so it is faster than no drafting only where a lane's first draft is
   taken more than 72% of the time (code 0.91 and JSON 0.80 at one lane, #829; conversation 0.58, prose 0.53).
 
+**The rule across lanes, replayed.** #829's 1,254 recorded one-lane rounds (each round's 7 drafts, their stated
+chances and how many were taken; text continuations and chat answers, `.scratch/834/replay/` of the 810-834
+worktree), drawn at random into rounds of two to four lanes, 20,000 each, a lane committing `1 + min(taken, k)` at
+window k, the round timed at the costs above: the width's window (today), the draft length across lanes (ADR 0112),
+another open-source engine's batch rule made uniform (each lane's leading drafts while their joint chance stays
+above a threshold, 2 to 4, the round at the longest within the width's window) and plain rounds. At two lanes, with
+#829's served costs (6.44, 7.42, 8.18 ms at windows 1 to 3), the rule commits 1.7% more tokens a ms than the width's
+window (code 2.5%, chat 1.7%, the prose continuations 0.9% fewer), the other rule 0.7% more; with this run's costs,
+whose window 2 sits close to window 3 (8.30 against 8.52 ms), 0.6% fewer and the same. At three and four lanes every
+rule runs window 1, and plain rounds commit 2.2% and 2.7% more tokens a ms than drafting on these texts (whose first
+draft is taken 0.68 of the time); on #829's served prose and conversation (0.53 and 0.58) about 12% and 9% more.
+
+**The rule's rounds on the card** (`flash_next_speculative_gpu`, BF16, one prompt on every lane): at 8 rows two lanes
+ran windows 1 to 3 as their chances chose; at 16 rows two, three and four lanes ran up to 3, 1 and 1. Each run's text
+and the state after it were bit for bit those of draft-free rounds of the same shapes; against draft-free rounds at
+the width's window the text parted at token 29 (8 rows) and 11 (16 rows, where the width's rounds are past 8 rows)
+and the state by about 247,900 of 248,320 logits: the attention's split by a round's rows (#831), and past 8 rows the
+wide routes (ADR 0056). With different prompts at two to four lanes the text held the near-tie rule against the width's
+window and against speculation off, the same on a second run.
+
 ## Finding
 
 - **#829's column cost carries to several lanes as a cost a row**: `1 + cost * lanes * k` in rounds of the same
@@ -63,16 +83,21 @@ Median ms a round, the none drafter (window in brackets):
   windows commit at most 1.9 times the tokens; only three or four lanes taking every draft, at a budget of 15 rows
   or more, would come out ahead (by 6 to 16%), and two lanes never (7 drafts commit at most twice the tokens of 3
   for 2.3 times the round).
-- **At the default 8 rows only two lanes have a window to choose** (1 to 3): three and four lanes run one draft a
-  lane whatever the rule, the cost that keeps DFlash2 slower than no drafting at three and four requests on
-  conversation, prose and agent work.
+- **At the default 8 rows only two lanes have a window to choose** (1 to 3), where verifying the drafts that pay
+  over all the lanes' chances gains a few percent on these texts and more where drafts are seldom taken: three and
+  four lanes run one draft a lane whatever the rule, the cost that keeps DFlash2 slower than no drafting at three
+  and four requests on conversation, prose and agent work.
+- **The other engine's batch rule needs its rounds**: its windows give each request its own rows (dozens a round),
+  so its drafts go to the requests that use them; made uniform at 8 rows, it replays within 1% of the width's window.
 
 ## Implications
 
 - The draft length across lanes (ADR 0112): a round takes the window that pays over all its lanes' chances at
   `1 + cost * lanes * k`, within the decode route's 8 rows; a row budget past 8 adds rounds no chance pays for.
 - DFlash2 at three and four requests is decided by the row budget, as ADR 0110 says (a budget of 5 steps it aside
-  from three): no draft length makes a one-draft round of three or four lanes cheaper.
+  from three): no draft length makes a one-draft round of three or four lanes cheaper. What would: rounds that give
+  each lane its own rows, or a route past 8 rows that costs a row what it costs within them (each expert read once a
+  round), both kernel work beyond the draft length.
 
 ## Limits and unknowns
 
