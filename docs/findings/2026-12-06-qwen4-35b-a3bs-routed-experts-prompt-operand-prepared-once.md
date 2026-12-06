@@ -41,9 +41,7 @@ warps an SM save, without moving a bit of the output?
 - Kernel time: a microbenchmark of the routes on the same expert pool (`.scratch/837e/mb/xb.cu` of the #837
   worktree), the routing of layer 20 recorded from a served 8,192-token prompt, ideal routing (each expert 64 rows of a
   2,048-token chunk) and uniform routing; 30 calls a cell, the median; three runs on a quiet host under the GPU lock (no
-  compiler running), the medians within 1% of each other unless a range is given. The two-CTA column is the bench's
-  copy at 82f4aef1's configuration, timed before the preparation's rounding fix, which touches only the preparing
-  kernel, not the GEMMs.
+  compiler running), the medians within 1% of each other unless a range is given.
 - Served: #811's comparison bench (`ignis-bench qwen4-compare`, drafting off, three starts a build, mirrored) against a
   release build of 9dea85c1, on a host with no compiler running. Logs: `.scratch/837e/pair-2-t1/`, `pair-3-t1/`.
 
@@ -51,12 +49,12 @@ Microseconds a layer's 2,048-token chunk (gate/up and down, the grouping and the
 
 | routing | column route | prepared, one CTA an SM | prepared, two CTAs an SM (82f4aef1) |
 |---|--:|--:|--:|
-| layer 20's | 1,752 | 1,058 (0.60) | 976 (0.56) |
-| ideal | 1,608 | 968 (0.60) | 863 (0.54) |
-| uniform | 1,713 | 984 (0.57) | 897-967 (0.52-0.56) |
-| layer 20's, 16 tokens | 156 | 136 (0.87) | 132 (0.85) |
-| layer 20's, 64 tokens | 281 | 225 (0.80) | 197 (0.70) |
-| layer 20's, 257 tokens | 510 | 314 (0.62) | 271 (0.53) |
+| layer 20's | 1,752 | 1,058 (0.60) | 984 (0.56) |
+| ideal | 1,608 | 968 (0.60) | 873-880 (0.54) |
+| uniform | 1,713 | 984 (0.57) | 902-919 (0.53) |
+| layer 20's, 16 tokens | 156 | 136 (0.87) | 139-142 (0.90) |
+| layer 20's, 64 tokens | 281 | 225 (0.80) | 203-210 (0.73) |
+| layer 20's, 257 tokens | 510 | 314 (0.62) | 274-300 (0.54-0.58) |
 
 Variants of the prepared GEMM, the ratio of their time to the one-CTA build's at 2,048 tokens, layer 20's / ideal (the
 last three also compared bit for bit with the column route, 1 to 4,096 tokens, three routings: the same):
@@ -82,9 +80,9 @@ Decode speed, the short prompt's first token and a re-sent prompt's are the same
 
 ## Finding
 
-- Observed: the prepared route computes the column route's accumulators bit for bit (the microbenchmark's comparison,
-  at the one-CTA and the two-CTA configurations), and the digests and the speculative tests' texts at 82f4aef1 are
-  9dea85c1's. The column kernels compile
+- Observed: the prepared route computes the column route's accumulators bit for bit (the route test at both
+  geometries, and the microbenchmark's comparison at each configuration timed), and the digests and the speculative
+  tests' texts at 82f4aef1 are 9dea85c1's. The column kernels compile
   to the same SASS as at 9dea85c1 but for register names and the order of independent integer instructions in one
   weight-decode block of down.
 - Observed: preparing the operand once takes the kernel to 0.57-0.60 of the column route at 2,048 tokens, more than
@@ -92,7 +90,8 @@ Decode speed, the short prompt's first token and a re-sent prompt's are the same
   again, 4 and 16 times, and the GEMM now waits on `cp.async` copies of FP16 rows rather than on the preparation's
   loads and barriers.
 - Observed: once the operand is prepared, the pipeline's depth and the stage's width do not matter (under 1-2%);
-  two CTAs an SM do (5-9%). Every warp on all 64 rows, which decodes each weight fragment once a CTA instead of twice,
+  two CTAs an SM do (5-10%), except at 16 tokens, where they cost 2-7% of the one-CTA build's time (still 0.90 of the
+  column route's). Every warp on all 64 rows, which decodes each weight fragment once a CTA instead of twice,
   gains 1-4% alone and 1-4% on top of two CTAs an SM.
 - Observed, the trap: the first prepared build's accumulators differed from the column route's in 48-70% of their
   values at 2,048 tokens. The column route's compiled code fuses the even element's product into the rotation's first
@@ -109,8 +108,8 @@ Decode speed, the short prompt's first token and a re-sent prompt's are the same
 
 - A long prompt's first token on Qwen4-35B-A3B is 10-15% shorter with the same bits, at 64 MiB more workspace at the
   2,048-token chunk (the KV pool's share of the plan shrinks by that much).
-- The bar #837 set for this step, our dense kernel at ideal routing (632 us), is not reached: 863 us at ideal routing,
-  57% of the FP16 MMA rate there (50% at layer 20's routing) against the 60-70% aimed at. Much of what is left is per
+- The bar #837 set for this step, our dense kernel at ideal routing (632 us), is not reached: 876 us at ideal routing,
+  56% of the FP16 MMA rate there (50% at layer 20's routing) against the 60-70% aimed at. Much of what is left is per
   item: larger tiles for the experts with many rows, or a cheaper weight decode per fragment, would cut it; the
   pipeline's depth would not.
 - Any kernel that must reproduce another's rounding has to reproduce its fused multiply-adds, which the compiler
@@ -122,7 +121,7 @@ Decode speed, the short prompt's first token and a re-sent prompt's are the same
   the route test would then fail rather than let the bits move.
 - #811's bench has no cell for 65,536 tokens at 4 requests at once; the second served pair's spreads were wider
   (up to 10.5%) than the first's, and the two builds' served first tokens are within each other's spreads: the
-  two-CTA step's 5-9% of the kernel is about 1-2% of the first token.
+  two-CTA step's 5-10% of the kernel is about 1-2% of the first token.
 - No profiler pass on the prepared kernels: the per-item split above is a two-point fit, not a measurement.
 
 ## Follow-ups
