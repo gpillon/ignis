@@ -18,8 +18,10 @@ they are: check `make gpu-status` first, as for any GPU run.
   95% CI beside it. The tools, set A's windows and the commands are in
   [`tools/kld-gate/README.md`](../../../tools/kld-gate/README.md) (`ref_kld.py`,
   `gate1.py`).
-- The dump is the logits of a prompt read in: the leg holds the prefill route
-  alone, so a kernel that moves only the decode route's bits cannot fail it.
+- The dump is the logits of a prompt read in, and its harness never runs a
+  decode or verify round: the leg holds the prefill route alone, so a kernel
+  that moves only those rounds' bits cannot fail it, and #831's and #838's were
+  held by ADR 0056's tests instead.
 - A fine-tune is scored against its own BF16, with `gate1.py`'s two cross
   terms.
 - Where the card cannot run the checkpoint, the reference is the BF16 model's
