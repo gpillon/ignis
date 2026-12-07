@@ -200,9 +200,11 @@ the other. They are no configuration fields: `GET /v1/config` and
   each round's graph launches (GitHub #836: each graph then opens with a node
   that records an event), by kind, how many there were, the GPU's time from
   the round's first input copy to the graph's first node and of it from the
-  copies' end, and the host's time in the copies', the launch's and the
+  copies' end, the host's time in the copies', the launch's and the
   queue's flush's calls (a graph that takes its inputs from mapped memory
-  queues no copy: what is left there is the clock's own opening event). There,
+  queues no copy: what is left there is the clock's own opening event), and
+  the GPU's time from that first copy to the round's end (GitHub #867: the
+  clock's own two events, no other). There,
   with part of the table in RAM, a decode round's n-gram rows are gathered
   inside the call, after its graph's launch (GitHub #820): their parts overlap
   the GPU's first layers, the GPU's wait for them at the n-gram gate counts as
@@ -212,7 +214,7 @@ the other. They are no configuration fields: `GET /v1/config` and
   request's submission, first token and end the server's standard error gets one
   line, `ignis chain timing {"mark":"first_token","unix_us":…,"gpu_us":…,
   "launch":{"round":{"n":…,"card_us":…,"staged_us":…,"copies_us":…,
-  "call_us":…,"flush_us":…},"pass":{…},"commit":{…}},"parts":{…}}`, the totals
+  "call_us":…,"flush_us":…,"worked_us":…},"pass":{…},"commit":{…}},"parts":{…}}`, the totals
   since the load in microseconds (`round` a plain round's graph, `pass` and
   `commit` a verify round's), which
   `make bench-qwen4-compare` reads.

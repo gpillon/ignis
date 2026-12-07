@@ -719,6 +719,36 @@ records a baseline.
   faster; read the speed. A
   build whose server writes no clock is still compared, is not started under the
   profiler, and the table says it does not say where its time goes.
+- **A drafted round's extra cost** (GitHub #867), under a drafter's first table:
+  a verify round against a plain one, each request written alone, in ms a round
+  of the GPU's clock. The server's clock gives by kind of graph (a plain round,
+  a verify round's pass and its commit) how many it launched and its time from
+  the first input copy to the round's end (`worked_us`), and of it to the
+  graph's first node; each way of drafting a build was measured with is started
+  once more under the profiler (the MTP head there drafting its whole window,
+  `--spec-draft-column-cost 0`: a node trace stalls on the conditional nodes of
+  the chain that decides how far it drafts), whose kernels split each kind's
+  GPU time. The rows: the verify columns by stage (a pass's time in each group
+  less a plain round's), the drafter (the commit graph's next drafts) and the
+  commit (its verify kernels, folding and restoring the state), and the
+  graphs' wait for their first nodes, two graphs against one; they add up to
+  the extra over a plain round. Where a trace is missing its part is one row,
+  not split by kernels, and the reason is printed under the table. A record
+  saved before #867 has no time by kind of graph and shows no such table.
+- **The answers** (GitHub #867). Each request sent alone at temperature 0 (each
+  kind of text, the short prompt, the long prompts alone, the agent requests)
+  keeps the sha256 of its answer (its text, its reasoning, its tool calls'
+  names and arguments) and its tokens, never its text. Under each first
+  table, "Answers identical to the baseline's": for each build, of its starts'
+  answers, how many are the baseline's first start's, and on a drafter, of
+  no drafting's, the build's own first start's; the others are named by
+  kind and number, never by text, and a request one of the two did not answer
+  is "answered by one alone". Any difference is listed under `ANSWERS DIFFER`
+  above the first table, before any timing: on Qwen4-35B-A3B a drafted round
+  commits the text of a load that does not draft bit for bit (ADR 0056), and
+  a served text carries no logits to show a near tie, so every difference is
+  past it. It does not change the exit code. A record saved before #867 holds
+  no answers and prints no such line.
 - **What voids it.** A load that reads another config file than the run's own
   (empty), and a compiler at work beside a start: the tables are printed under
   `VOID`. `--smoke` runs the smallest run that uses every part, one start, never a

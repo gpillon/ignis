@@ -10,7 +10,8 @@
 //!   switch, whose clock counts nothing.
 //! - **Every launch is counted once, by kind**: a plain round's graph, a verify
 //!   round's pass and its commit, and the card's time is part of the work its
-//!   clock counts.
+//!   clock counts; so is each kind's own work, the whole of each piece its
+//!   launches were in (GitHub #867), which holds the card's time.
 //!
 //! The switch is read from the process's environment at each capture, so this
 //! file is a binary of its own and its one test sets the switch after the loads
@@ -109,13 +110,17 @@ fn under_the_switch_every_graph_launch_is_counted_and_no_token_moves() {
     for kind in [LaunchKind::Pass, LaunchKind::Commit] {
         timed(worked, &wait[kind as usize]);
     }
+    let kinds: Duration = wait.iter().map(|l| l.worked).sum();
+    assert!(kinds <= worked, "the kinds' work is the GPU's, no piece counted twice: {kinds:?} of {worked:?}");
     println!("MTP, 1 lane: pass {:?}, commit {:?} of {worked:?}", wait[LaunchKind::Pass as usize], wait[LaunchKind::Commit as usize]);
 }
 
 /// Launches that were timed: on the card from the first copy to the graph's
 /// first node, the copies' end inside it, all of it inside the work the
-/// GPU's clock counted; and calls on the host.
+/// GPU's clock counted for the kind, itself inside the whole; and calls on
+/// the host.
 fn timed(worked: Duration, launches: &ignis_core::chain_timing::Launches) {
-    assert!(launches.card > Duration::ZERO && launches.staged <= launches.card && launches.card < worked, "{launches:?}");
+    assert!(launches.card > Duration::ZERO && launches.staged <= launches.card && launches.card < launches.worked, "{launches:?}");
+    assert!(launches.worked <= worked, "{launches:?} of {worked:?}");
     assert!(launches.copies > Duration::ZERO && launches.call > Duration::ZERO, "{launches:?}");
 }

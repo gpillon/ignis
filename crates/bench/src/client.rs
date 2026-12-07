@@ -918,7 +918,7 @@ impl Endpoint for HttpEndpoint {
     }
 
     fn complete_queued(&self, req: &Request) -> (Result<Outcome, String>, Queueing) {
-        self.complete_counting(req, &mut |_| true, &[])
+        self.complete_counting(req, &mut |_| true, &[], &mut |_, _| {})
     }
 
     fn complete_observed_while(
@@ -927,7 +927,7 @@ impl Endpoint for HttpEndpoint {
         observer: &mut dyn FnMut(f64) -> bool,
         suppress_eos: &[u32],
     ) -> Result<Outcome, String> {
-        self.complete_counting(req, observer, suppress_eos).0
+        self.complete_counting(req, observer, suppress_eos, &mut |_, _| {}).0
     }
 
     /// The loaded model's `decode_lanes` on `GET /v1/models` (`data[0]`,
@@ -967,6 +967,14 @@ impl HttpEndpoint {
         Ok(self.eos_control()?.apply(base, suppress_eos))
     }
 
+    /// [`Endpoint::complete`], handing `chunk_seen` every chunk of a
+    /// streamed reply and its arrival in ms, as [`read_sse_stream_with`]
+    /// does: what a caller reads beyond the [`Outcome`], such as the tool
+    /// calls of an answer (GitHub #867).
+    pub fn complete_seen(&self, req: &Request, chunk_seen: &mut dyn FnMut(&serde_json::Value, f64)) -> Result<Outcome, String> {
+        self.complete_counting(req, &mut |_| true, &[], chunk_seen).0
+    }
+
     /// One request through to its outcome, resending an `engine_full`
     /// refusal when [`HttpEndpoint::with_retry`] asked for it. The
     /// [`Outcome`]'s timings start at the attempt that was admitted.
@@ -975,6 +983,7 @@ impl HttpEndpoint {
         req: &Request,
         observer: &mut dyn FnMut(f64) -> bool,
         suppress_eos: &[u32],
+        chunk_seen: &mut dyn FnMut(&serde_json::Value, f64),
     ) -> (Result<Outcome, String>, Queueing) {
         let url = format!("{}/v1/chat/completions", self.base_url);
         let mut queueing = Queueing::default();
@@ -998,7 +1007,7 @@ impl HttpEndpoint {
             let status = resp.status();
             if status.is_success() {
                 let outcome = if req.stream {
-                    self.read_sse(resp, start, observer)
+                    self.read_sse(resp, start, observer, chunk_seen)
                 } else {
                     self.read_json(resp, start)
                 };
@@ -1067,16 +1076,17 @@ impl HttpEndpoint {
     /// chunk per generated token (a token's delta), a finish chunk (an empty
     /// delta + `finish_reason`), a terminal `[DONE]` marker.
     ///
-    /// Delegates to [`read_sse_stream`], which is the same reader over any
+    /// Delegates to [`read_sse_stream_with`], which is the same reader over any
     /// `BufRead` — a recorded stream in a test, the live response here.
     fn read_sse(
         &self,
         resp: Response,
         start: Instant,
         observer: &mut dyn FnMut(f64) -> bool,
+        chunk_seen: &mut dyn FnMut(&serde_json::Value, f64),
     ) -> Result<Outcome, String> {
         let url = format!("{}/v1/chat/completions", self.base_url);
-        read_sse_stream(std::io::BufReader::new(resp), &url, start, observer)
+        read_sse_stream_with(std::io::BufReader::new(resp), &url, start, observer, chunk_seen)
     }
 }
 

@@ -9,7 +9,8 @@
 // graph's first node, and of it from the copies' end; under the switch each graph opens with a node
 // that stamps one event (`head`, at its capture) and the caller stamps another after the round's
 // copies (`staged`). On the host's clock: the input copies' calls, the launch's call (the residency
-// join before it too), and the queue's flush after it.
+// join before it too), and the queue's flush after it. GitHub #867: and by kind, the piece's own
+// begin-to-end time (`worked`), which `add` already measures: no event and no wait of its own.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -90,6 +91,8 @@ class GpuClock {
           return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count());
         };
         launches_.launches[kind_] += 1;
+        // GitHub #867: the piece's own begin-to-end time, already measured above, by its kind.
+        launches_.worked_nanos[kind_] += ns(ms);
         launches_.card_nanos[kind_] += ns(card);
         launches_.staged_nanos[kind_] += ns(tail);
         launches_.copies_nanos[kind_] += between(began_at_, staged_at_);
