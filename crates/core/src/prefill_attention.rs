@@ -117,6 +117,57 @@ impl fmt::Display for PrefillLinear {
     }
 }
 
+/// `model.prefill_dense_activations` (GitHub #880, spec #866): the
+/// activations Qwen4-35B-A3B's prompt chunks feed their dense FP8 matrices.
+/// The decode and verify rounds, the MTP head and the shared expert keep BF16
+/// either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PrefillDenseActivations {
+    /// BF16 activations on the FP8 weights' tensor-core route: every load's
+    /// before the field.
+    #[default]
+    Bf16,
+    /// Each call's activations quantized per token to E4M3, then the W8A8
+    /// GEMM, on the matrices where that runs faster. Moves bits.
+    Fp8,
+}
+
+impl PrefillDenseActivations {
+    /// The spellings `parse` accepts, canonical first.
+    pub const NAMES: [&'static str; 2] = ["bf16", "fp8"];
+
+    /// `struct ignis_model_load_options::prefill_dense_activations`: 0 =
+    /// BF16, 1 = FP8.
+    pub const fn abi_code(self) -> u32 {
+        match self {
+            Self::Bf16 => 0,
+            Self::Fp8 => 1,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::Fp8 => "fp8",
+        }
+    }
+
+    /// Case-insensitive.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "bf16" => Ok(Self::Bf16),
+            "fp8" => Ok(Self::Fp8),
+            other => Err(format!("unknown prefill dense activations `{other}` (expected `bf16` or `fp8`)")),
+        }
+    }
+}
+
+impl fmt::Display for PrefillDenseActivations {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// The 27B's gated delta net prefill route (GitHub #514), which no load option
 /// names: the leaf decides it once per load from the card's generation, or from
 /// the measurement switch `IGNIS_GDN_PREFILL`, and reports it
@@ -251,6 +302,16 @@ mod tests {
         assert_eq!(PrefillAttention::Int8.abi_code(), 2);
         assert_eq!(PrefillLinear::default(), PrefillLinear::Fp16);
         assert_eq!((PrefillLinear::Fp16.abi_code(), PrefillLinear::Int8.abi_code()), (0, 1));
+    }
+
+    /// GitHub #880: BF16 is the default; the codes are `enum ignis_prefill_dense_activations`'s.
+    #[test]
+    fn bf16_dense_activations_are_the_default_and_fp8_parses() {
+        assert_eq!(PrefillDenseActivations::default(), PrefillDenseActivations::Bf16);
+        assert_eq!((PrefillDenseActivations::Bf16.abi_code(), PrefillDenseActivations::Fp8.abi_code()), (0, 1));
+        assert_eq!(PrefillDenseActivations::parse(" FP8 "), Ok(PrefillDenseActivations::Fp8));
+        assert_eq!(PrefillDenseActivations::parse("bf16"), Ok(PrefillDenseActivations::Bf16));
+        assert!(PrefillDenseActivations::parse("int8").unwrap_err().contains("`bf16` or `fp8`"));
     }
 
     /// The leaf's codes, and the switch's spellings.

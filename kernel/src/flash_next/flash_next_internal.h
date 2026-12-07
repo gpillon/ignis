@@ -201,9 +201,40 @@ struct Linear {
 // FP8, our BF16 route otherwise (the vendored BF16 linear only admits its
 // registered 27B problems). [S1: kernel/src/flash_next/linear.cu, its next
 // commit; until it lands a slice's test may shim it over ignis_fp8_linear.] With `launch_rows`
-// (GitHub #838, heads.h's verify_launch_rows) in launches of at most that many rows.
+// (GitHub #838, heads.h's verify_launch_rows) in launches of at most that many rows. With
+// `fp8_activations` (GitHub #880, a prompt chunk's Batch::fp8_activations), a weight
+// takes_fp8_activations takes runs on FP8 activations instead: x quantized per token to E4M3 in
+// `scratch` (fp8_activation_bytes), then the W8A8 GEMM (ignis_image_gemm.h); every other call, and
+// every call without it, runs the route above.
 int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_f32,
-                  ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t launch_rows = 0);
+                  ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t launch_rows = 0,
+                  bool fp8_activations = false);
+
+// GitHub #880: where a prompt chunk's FP8 row-scale matrix runs faster on FP8 activations (the W8A8
+// GEMM's tile: 256 outputs by 128 rows), from #880's bench of a chunk's matrices served against the
+// W8A8 route: a matrix of at least kFp8ActivationsMinOutputs outputs on a call of at least
+// kFp8ActivationsMinRows rows. A narrower matrix fills too few of the card's SMs (at a 2,048-row
+// chunk: the GDN's a and b, 32 outputs, 2.5x slower; the hyper-connection mix's down product, 256,
+// 2.4x slower; the attention's k and v, 512, and the indexer's qk, 640, even), and so does a
+// shorter call (at 128 rows the GDN's z and out projections run 1.6x and 2.3x slower; at 512 every
+// matrix of 1,024 outputs or more runs even or faster).
+inline constexpr int32_t kFp8ActivationsMinOutputs = 1024;
+inline constexpr int32_t kFp8ActivationsMinRows = 512;
+
+// GitHub #880: whether a call of `rows` rows of `w` takes FP8 activations where its call asks for
+// them (above).
+inline bool takes_fp8_activations(const Linear &w, int32_t rows) {
+  return w.format == WeightFormat::Fp8RowScale && w.rows >= kFp8ActivationsMinOutputs &&
+         rows >= kFp8ActivationsMinRows;
+}
+
+// GitHub #880: the scratch a call of `rows` rows of `cols` inputs takes on FP8 activations: the E4M3
+// codes [rows][cols] and the fp32 scales [rows], each in a 256-byte allocation of the arena.
+inline std::size_t fp8_activation_bytes(int32_t rows, int32_t cols) {
+  const auto up = [](std::size_t bytes) { return (bytes + 255) / 256 * 256; };
+  return up(static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols)) +
+         up(static_cast<std::size_t>(rows) * sizeof(float));
+}
 
 // GitHub #819: FP8 row-scale linears of one x in one GEMV launch (ignis_fp8_linear_grouped's
 // segments, BF16 out, 1..IGNIS_FP8_GEMV_MAX_TOKENS rows): the paired form
@@ -347,6 +378,10 @@ struct Batch {
   const VerifyRecords *verify = nullptr;
   // HOST: GitHub #814, the call's DFlash2 feature taps, or null.
   const FeatureTaps *taps = nullptr;
+  // HOST: GitHub #880, whether the call's dense FP8 matrices take FP8 activations where they pay
+  // (fn_linear's `fp8_activations`): a Qwen4-35B-A3B prompt chunk's of the trunk under the load's
+  // prefill_dense_activations; false on every other call (a round, a verify pass, the MTP head's).
+  bool fp8_activations = false;
   int32_t rows() const { return lanes * tokens; }
 };
 

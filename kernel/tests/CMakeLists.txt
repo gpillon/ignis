@@ -1123,6 +1123,16 @@ target_include_directories(ignis_kernel_flash_next_linear_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(ignis_kernel_flash_next_linear_test PRIVATE ignis_kernel ignis_vendor)
 add_test(NAME ignis_kernel_flash_next_linear_test COMMAND ignis_kernel_flash_next_linear_test)
+# GitHub #880: a Qwen4-35B-A3B prompt chunk's dense FP8 matrices on FP8 activations (fn_linear's
+# fp8_activations) against an fp64 FP8 x FP8 product, the route without it bit for bit, and a
+# captured call. GPU; the W8A8 GEMM's image is sm_120a's.
+add_executable(ignis_kernel_flash_next_prompt_fp8_test test_flash_next_prompt_fp8.cu)
+target_include_directories(ignis_kernel_flash_next_prompt_fp8_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(ignis_kernel_flash_next_prompt_fp8_test PRIVATE ignis_kernel ignis_vendor)
+add_test(NAME ignis_kernel_flash_next_prompt_fp8_test COMMAND ignis_kernel_flash_next_prompt_fp8_test)
+set_target_properties(ignis_kernel_flash_next_prompt_fp8_test PROPERTIES CUDA_ARCHITECTURES
+                      "${IGNIS_SM120A_ARCHITECTURES}")
 # The hyper-connection mix and inject (kernel/src/flash_next/hc.cu) against a
 # BF16-rounding fp64 reference of the checkpoint's module. GPU.
 add_executable(ignis_kernel_flash_next_hc_test test_flash_next_hc.cu)
@@ -1624,6 +1634,7 @@ set(ignis_sm120a_only_tests
   ignis_kernel_moe_block_qwen4_clusters_test
   ignis_kernel_fp8_exception_arms_test
   ignis_kernel_image_gemm_test
+  ignis_kernel_flash_next_prompt_fp8_test
   ignis_kernel_image_attn_test
   ignis_kernel_image_encoder_test
   ignis_kernel_image_transformer_test

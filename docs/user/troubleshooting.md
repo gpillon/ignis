@@ -63,6 +63,16 @@ ignis's own kernels there, as on every card, with no option. An
 RTX 50 or RTX PRO card keeps the FP8 band and the fused prefill unless `int8`
 is named.
 
+### `FP8 prefill dense activations run on the W8A8 GEMM, which this card has no image of (compute capability 12.0 alone); prefill_dense_activations 0 keeps BF16`
+
+Qwen4-35B-A3B was started with `--model-prefill-dense-activations fp8` on a
+card other than an RTX 50 or RTX PRO card (compute capability 12.0), whose FP8
+tensor cores the option's GEMM runs on. The load is refused before it serves.
+Unset the option, or name `bf16`: the prompt then runs as it does by default.
+On the 27B and Flash-Next a named value is refused before the load instead,
+naming the option and the model, whatever the card: the option is
+Qwen4-35B-A3B's alone.
+
 ### `` `--model-prefill-linear int8` names the dense prefill, which decodes the trellis body's matrices, and this artifact's body is NVFP4 ``
 
 The dense prefill was named for the 27B's NVFP4 artifact, whose body has no

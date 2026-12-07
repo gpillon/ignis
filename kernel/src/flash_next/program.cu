@@ -43,6 +43,7 @@
 
 #include "ignis_fn_residual_tap.h"
 #include "ignis_fp8_linear.h"
+#include "ignis_image_gemm.h"
 #include "ignis_reasoning_redirect.h"
 #include "ignis_seq_internal.h"
 #include "../moe_common.cuh"
@@ -228,6 +229,13 @@ Sizes plan_sizes(const FlashNextModel &fn) {
                      aligned(static_cast<std::size_t>(g.experts) * 2 * sizeof(ignis_moe_slot));
     s.prefill_scratch = std::max(s.prefill_scratch, mtp::combine_scratch_bytes(g, chunk) + 4096);
     s.decode_scratch = std::max(s.decode_scratch, mtp::combine_scratch_bytes(g, decode_rows) + 4096);
+  }
+  // GitHub #880: a chunk's FP8 activations (fn_linear) beside the peak of the op that calls it, at
+  // the widest input a matrix that takes them reads (the GDN's and the attention's output
+  // projections').
+  if (fn.prompt_fp8) {
+    const int32_t widest = std::max({g.hidden, g.gdn_value_heads * g.gdn_head_dim, g.q_heads * g.head_dim});
+    s.prefill_scratch += fp8_activation_bytes(chunk, widest);
   }
   // GitHub #558 (ADR 0087): a vision load's prefill chunk inputs ride in the decode graph scratch,
   // which already holds them at any chunk a card serves (a round's scratch is megabytes, the
@@ -976,6 +984,21 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
     }
     fn->mtp_chain = chain;
   }
+  // GitHub #880: FP8 activations for a prompt chunk's dense matrices, Qwen4-35B-A3B's alone: they move
+  // bits, and Flash-Next keeps its bits until its quality checks run on them.
+  if (options != nullptr && options->prefill_dense_activations != IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16) {
+    if (options->prefill_dense_activations != IGNIS_PREFILL_DENSE_ACTIVATIONS_FP8) {
+      *error = "prefill_dense_activations " + std::to_string(options->prefill_dense_activations) +
+               " is neither BF16 (0) nor FP8 (1)";
+      return nullptr;
+    }
+    if (fn->g.hidden != kQwen4Heads.hidden || fn->g.q_heads != kQwen4Heads.q_heads) {
+      *error = "FP8 prefill dense activations are Qwen4-35B-A3B's; this load is another model's (Flash-Next keeps "
+               "BF16 activations)";
+      return nullptr;
+    }
+    fn->prompt_fp8 = true;
+  }
   try {
     if (rope_scaling.is_yarn() && topology.trained_positions == 0) {
       *error = "Qwen3.8-Flash-Next's plan: trained_positions is 0, and a YaRN table is built from the model's";
@@ -1067,6 +1090,16 @@ int32_t finish_load(ignis_model &model, std::string *error) {
     return -1;
   }
   fn_hc_prepare();
+  // GitHub #880: so does the W8A8 GEMM a chunk's FP8 activations run on, whose image only a card of
+  // compute capability 12.0 holds.
+  if (fn.prompt_fp8 && ignis_image_gemm_prepare() != 0) {
+    const cudaError_t err = cudaGetLastError();
+    *error = err == cudaErrorNoKernelImageForDevice || err == cudaErrorInvalidDeviceFunction
+                 ? std::string("FP8 prefill dense activations run on the W8A8 GEMM, which this card has no image of "
+                               "(compute capability 12.0 alone); prefill_dense_activations 0 keeps BF16")
+                 : std::string("ignis_image_gemm_prepare: ") + ignis_image_gemm_last_error();
+    return -1;
+  }
   if (!check_cuda(cudaStreamCreate(&model.stream), "cudaStreamCreate", error)) {
     model.stream = nullptr;
     return -1;
@@ -1329,6 +1362,9 @@ int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq
       batch.slots = static_cast<const int32_t *>(fn.slots->p);
       batch.positions = static_cast<const int32_t *>(fn.positions->p);
       batch.max_visible = position + chunk;
+      // GitHub #880: the trunk's dense matrices on FP8 activations under the load's option; the MTP
+      // head's entries (below) keep BF16.
+      batch.fp8_activations = fn.prompt_fp8;
       // GitHub #557: the chunk's slice of the span's three axes (axis-major [3][chunk]), or the
       // sequence's rope delta; and its media columns, a run per pool page they sit in (the 27B's
       // run_program_chunk, step.cu). GitHub #558 (ADR 0087): the axes and the media rows are

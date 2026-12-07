@@ -294,6 +294,20 @@ The 27B's trellis prefill route (spec #503, GitHub #505): `fp16` (the fused pref
 
 How the 27B holds its nine BF16 exception tensors on the device (GitHub #341, #682): `fp8`, converted at load to FP8 row-scale for the FP8 tensor cores, or `bf16`, as the artifact stores them. `auto`, the default, is `fp8` on a card of compute capability 12.0 (the RTX 50 and RTX PRO cards), which runs the block-scaled FP8 MMA, and `bf16` on any other card and when no card is read. A named `bf16` is kept on every card; a named `fp8` is refused below 12.0. FP8 holds 534.6 MB less, which the KV pool takes, and changes greedy text against a BF16 load (ADR 0065). The load's `ignis.runtime.exception_weights` line names the value it runs and where it came from. A trellis artifact holds no BF16 exception tensor, so the field changes nothing there; Flash-Next has none.
 
+### `model.prefill_dense_activations`
+
+| | |
+|---|---|
+| Flag | `--model-prefill-dense-activations` |
+| Env var | `IGNIS_MODEL_PREFILL_DENSE_ACTIVATIONS` |
+| Kind | `prefill dense activations` |
+| Default | `bf16` |
+| Rule | one of bf16, fp8 |
+| Models | Qwen4-35B-A3B |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+The activations Qwen4-35B-A3B's prompt chunks feed their dense FP8 matrices (GitHub #880): `bf16`, the default, or `fp8`, each call's activations quantized per token to FP8 and multiplied on the FP8 tensor cores, on the matrices where that runs faster (the GDN's qkv, z and out projections and the attention's q and o, on a chunk of 512 tokens or more). `fp8` moves the prompt's bits, and with them the answer's; the decode and verify rounds, the MTP head and the shared expert keep BF16 either way. It runs on a card of compute capability 12.0 (the RTX 50 and RTX PRO cards), and the load refuses it on any other by name. The 27B and Flash-Next refuse a named value.
+
 ### `model.prefill_chunk`
 
 | | |

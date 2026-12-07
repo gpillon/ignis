@@ -2024,6 +2024,12 @@ std::unique_ptr<ignis_model> validate_and_bind(const struct ignis_bound_tensor *
     set_error("ignis_model_load: draft_vocab is Flash-Next's program's; the 27B's drafter scores its own heads");
     return nullptr;
   }
+  // GitHub #880: FP8 prompt activations are Qwen4-35B-A3B's; the 27B's prefill keeps its own routes.
+  if (options != nullptr && options->prefill_dense_activations != IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16) {
+    set_error("ignis_model_load: prefill_dense_activations " + std::to_string(options->prefill_dense_activations) +
+              " is Qwen4-35B-A3B's program's; the 27B's prefill takes BF16 activations (0) alone");
+    return nullptr;
+  }
   // GitHub #336: the 27B's decode lanes are a load option too -- the widest
   // round, which every round reservation below is sized for and every round
   // graph is captured up to. 0 is the most a round serves.
