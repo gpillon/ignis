@@ -23,7 +23,7 @@ are `crates/core/src/draft_length.rs`'s.
   for every narrower window of every width, a line of the VRAM plan (`draft_length_graphs`). The batch is uniform,
   so a round of several lanes takes the window that commits the most tokens a unit of time over all their chances,
   a column costing each lane's row, within the width's window and a row cap (`spec.draft_length_rows`, #869),
-  by default the decode route's 8 rows: past them a round costs more than its drafts commit (#838,
+  past which a round costs more than its drafts commit (#838,
   [finding](../findings/2026-12-06-qwen4-35b-a3bs-dflash2-round-cost-by-rows-across-lanes.md)). Each lane verifies
   its drafts up to that window, riding columns the round computes anyway.
 - **The MTP head chooses too, on its draft vocabulary** (#833). Its chance for a draft is its pick's share of the
