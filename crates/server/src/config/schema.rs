@@ -580,6 +580,17 @@ config_group! {
         /// (64 tokens).
         adapt_context_step: Tokens = super::DEFAULT_ADAPT_CONTEXT_STEP, Validator::MultipleOf(ignis_core::KV_PAGE_TOKENS as u64),
             QWEN38_ONLY, [Visible, Patchable, ReloadRequired];
+        /// Qwen4-35B-A3B's dense matrices in six bits (GitHub #881): on, the
+        /// load rewrites the attention, GDN, indexer, shared-expert, n-gram
+        /// and output-head matrices from 8 bits to 6 where they lie, each 16
+        /// values sharing one shift, the small values of a group rounded to
+        /// its step. Decode reads a quarter fewer bytes of them; a prompt
+        /// reads the same rounded values. The VRAM a load holds is what it
+        /// was. It moves the model's outputs a little (its quality is
+        /// measured against the 8-bit load), so it is off by default; one of
+        /// the speed options, `speed.options` turns it on where this field
+        /// is not set. On other models it is ignored.
+        dense_six_bit: Bool = false, NO_RULE, QWEN4_ONLY, [Visible, Patchable, ReloadRequired];
     }
 }
 

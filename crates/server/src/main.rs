@@ -270,6 +270,8 @@ async fn main() {
         draft_length_rows: _,
         draft_round_costs: _,
         draft_vocab: _,
+        // GitHub #881: read through `EngineShape`.
+        dense_six_bit: _,
         decode_lanes: _,
         // Read by the load, through `start_options`.
         vision: _,
