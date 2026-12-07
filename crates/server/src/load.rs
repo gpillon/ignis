@@ -284,6 +284,10 @@ struct PreparedText {
     thinking_close: Option<Arc<ignis_core::thinking_budget::ThinkingClose>>,
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     eos: Option<TokenId>,
+    /// GitHub #886: the speed options this model runs, said at the load and
+    /// carried to the metrics.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    speed_options: crate::config::speed_options::SpeedOptions,
 }
 
 impl PreparedModel {
@@ -377,7 +381,8 @@ pub fn prepare_model(config: &crate::config::Config, artifact: &std::path::Path)
     let model = config.model.clone();
     // GitHub #886: the speed options this model runs, said at every load of
     // a text model, a start's and a switch's.
-    crate::config::speed_options::SpeedOptions::of(config.basis.resolution(), family).log();
+    let speed_options = crate::config::speed_options::SpeedOptions::of(config.basis.resolution(), family);
+    speed_options.log();
 
     // The thinking budget's forced close (2026-09-24), in this model's own
     // tokens. A tokenizer that splits `</think>` leaves every budget inert:
@@ -433,7 +438,7 @@ pub fn prepare_model(config: &crate::config::Config, artifact: &std::path::Path)
         model,
         family,
         config,
-        text: Some(PreparedText { provider, processor, item_bound, thinking_close, eos }),
+        text: Some(PreparedText { provider, processor, item_bound, thinking_close, eos, speed_options }),
     })
 }
 
@@ -528,7 +533,7 @@ fn prepare_image_model(
 /// engine's telemetry consumer is spawned onto it.
 pub fn load_model(prepared: PreparedModel) -> Result<LoadedModel, LoadError> {
     let PreparedModel { artifact, model, family, config, text } = prepared;
-    let Some(PreparedText { provider, processor, item_bound, thinking_close, eos }) = text else {
+    let Some(PreparedText { provider, processor, item_bound, thinking_close, eos, speed_options }) = text else {
         return load_image_model(artifact, model, &config);
     };
     #[cfg(feature = "cuda")]
@@ -536,13 +541,12 @@ pub fn load_model(prepared: PreparedModel) -> Result<LoadedModel, LoadError> {
         let eos = eos.ok_or(LoadError::EosMissing)?;
         let (scheduler, reserved, shape, adapted) =
             cuda_scheduler_for(&artifact, &model, family, eos, &config, item_bound, thinking_close)?;
-        // GitHub #886: and the speed options it runs, for the metrics.
-        let speed_options = crate::config::speed_options::SpeedOptions::of(config.basis.resolution(), family);
+        // GitHub #886: and the speed options the load said, for the metrics.
         (scheduler, Some(crate::metrics::LoadReservations { speed_options, ..reserved }), shape.max_context, adapted, shape.vision)
     };
     #[cfg(not(feature = "cuda"))]
     let (scheduler, reservations, max_context, adapted, vision) = {
-        let _ = (item_bound, thinking_close, eos);
+        let _ = (item_bound, thinking_close, eos, speed_options);
         tracing::warn!(
             name: "ignis.model.mock_compute",
             "built without --features cuda — MockCompute despite --model-artifact/IGNIS_MODEL_ARTIFACT (the templated text is real, the completions are not)"
@@ -1061,7 +1065,7 @@ pub(crate) mod tests {
         let crate::config::ConfigOutcome::Config(config) = crate::config::resolve(&[], |_| None).expect("the options resolve") else {
             panic!("a config")
         };
-        let text = PreparedText { provider, processor: None, item_bound: None, thinking_close: None, eos: None };
+        let text = PreparedText { provider, processor: None, item_bound: None, thinking_close: None, eos: None, speed_options: Default::default() };
         let prepared = PreparedModel { artifact: artifact.path.clone(), model: model.into(), family: ModelFamily::Qwen38_27b, config, text: Some(text) };
         (artifact, prepared)
     }
