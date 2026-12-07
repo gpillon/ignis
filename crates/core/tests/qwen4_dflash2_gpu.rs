@@ -26,11 +26,10 @@ use ignis_core::flash_next::{EngineOptions, FlashNextEngine};
 use ignis_core::flash_next_dflash2::Dflash2Drafter;
 use ignis_core::gpu_profile;
 
-const QWEN4_DIR: &str = "F:/ai/models/Qwen4-35B-A3B-ignis";
 const CHUNK: usize = 256;
 
 fn model_dir() -> PathBuf {
-    std::env::var_os("IGNIS_QWEN4_DIR").map_or_else(|| PathBuf::from(QWEN4_DIR), PathBuf::from)
+    ignis_core::flash_next::qwen4_dir()
 }
 
 /// A deterministic prompt of ordinary token ids (the low vocab is text).

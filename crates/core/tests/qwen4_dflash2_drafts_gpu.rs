@@ -38,7 +38,6 @@ use ignis_core::gpu_profile;
 use ignis_core::speculation::{FlashNextSpeculation, SpeculativeBackend};
 use ignis_core::step::SamplingParams;
 
-const QWEN4_DIR: &str = "F:/ai/models/Qwen4-35B-A3B-ignis";
 const TAPS_DIR: &str = "H:/qwen4-dflash2/taps";
 const REFERENCE: &str = "H:/qwen4-dflash2/reference/fp64-oracle.json";
 const DRAFTS: u32 = 7;
@@ -69,7 +68,7 @@ fn engine(decode_lanes: u32, max_context_tokens: u32) -> Option<FlashNextEngine>
 
 /// [`engine`], its rounds replayed from captured graphs or run eagerly, at a prefill chunk.
 fn engine_with(decode_lanes: u32, max_context_tokens: u32, capture_graphs: bool, prefill_chunk_tokens: u32) -> Option<FlashNextEngine> {
-    let dir = path_of("IGNIS_QWEN4_DIR", QWEN4_DIR);
+    let dir = ignis_core::flash_next::qwen4_dir();
     let speculation = FlashNextSpeculation::new(SpeculativeBackend::Dflash2, DRAFTS, 0).expect("valid");
     let options = EngineOptions {
         max_context_tokens,
@@ -127,7 +126,7 @@ fn plan(
     decode_lanes: u32,
     dflash2: impl FnOnce(Dflash2Load) -> Dflash2Load,
 ) -> Option<Result<IgnisModelReservations, String>> {
-    let path = artifact_in(&path_of("IGNIS_QWEN4_DIR", QWEN4_DIR));
+    let path = artifact_in(&ignis_core::flash_next::qwen4_dir());
     let Ok(main) = Reader::open(&path) else {
         gpu_profile::skip_or_fail(&format!("no Qwen4-35B-A3B artifact at {}", path.display()));
         return None;

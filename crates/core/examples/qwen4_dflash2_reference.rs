@@ -55,7 +55,6 @@ use ignis_artifact::{block_scale_geometry, NumericFormat, Object, Reader, Storag
 use ignis_core::dflash2_reference::{accepted_by_picks, greedy_anchors, Provenance, Record, Reference, CANDIDATES};
 use serde_json::{json, Value};
 
-const QWEN4_DIR: &str = "F:/ai/models/Qwen4-35B-A3B-ignis";
 const SCALE: f64 = 0.08838834764831845; // 1 / sqrt(head_dim)
 
 fn bf16_to_f64(bits: u16) -> f64 {
@@ -626,7 +625,7 @@ struct Options {
 }
 
 fn run(taps_dir: &Path, out: &Path, o: &Options) -> Result<(), String> {
-    let dir = std::env::var_os("IGNIS_QWEN4_DIR").map_or_else(|| PathBuf::from(QWEN4_DIR), PathBuf::from);
+    let dir = ignis_core::flash_next::qwen4_dir();
     let main_path = dir.join(QWEN4_35B_A3B_ARTIFACT_FILE_NAME);
     let main = Reader::open(&main_path).map_err(|e| format!("open {}: {e}", main_path.display()))?;
     let target = FlashNextGeometry::of(&main).map_err(|e| e.to_string())?;
