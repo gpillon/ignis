@@ -40,20 +40,18 @@ is a digit chain only when asked for with `"method": "chain"` or on a load with
 no calibrated pointing head, and a `box` may be asked for with
 `"method": "head"` instead. `scalar` adds the closing brace to the alphabet, so
 a number that is complete closes its own object instead of filling a field, and
-its `digits` is a maximum. From 0.11.3 its sign is the minus a model writes
+its `digits` is a maximum. Its sign is the minus a model writes
 after the answer's forced opening `{"value":`, a space and a `-`, wherever the
-tokenizer spells that as one token: 0.11.2 offered the bare `-` there, and read
-about half of the literal negatives as positive.
+tokenizer spells that as one token.
 The first token of a run is drawn by its prefill,
 not by its first decode round, because a round returns the token the previous
 call made ready.
 
 A `scalar`'s `uncertainty` is in units of the value: each digit's doubt,
-`1 - p`, weighted by its place. From 0.11.3 a negative `scalar`
+`1 - p`, weighted by its place. A negative `scalar`
 also answers with `sign`, `{"probability": p}`, the minus as the run drew it,
 and its `uncertainty` counts it as `(1 - p) * 2 * |value|`, the distance to the
-same number on the other side of zero; on 0.11.2 the sign counted nothing, so
-a near-even sign could read 0.0001. A positive answer has no `sign`: its first
+same number on the other side of zero. A positive answer has no `sign`: its first
 digit was drawn against the minus, so that doubt is in the digit's.
 
 A `point` or `box` read off the heads says `"method": "head"` in its answer. Its

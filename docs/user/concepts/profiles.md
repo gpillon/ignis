@@ -44,8 +44,7 @@ build without CUDA has no card, so `auto` there is `none`.
 :::
 
 Profile values can be scoped to a model family in the same shape as the file:
-`qwen38` for the 27B, `qwen38flashnext` for Flash-Next, from 0.11.3
-`qwen435ba3b` for Qwen4-35B-A3B. A field only one family
+`qwen38` for the 27B, `qwen38flashnext` for Flash-Next, `qwen435ba3b` for Qwen4-35B-A3B. A field only one family
 has, such as the number of decode lanes or the pinned expert bytes, is passed over
 by the other family, not refused. `GET /v1/config/origins` says where each value
 in force came from, `profile` included.
@@ -98,7 +97,7 @@ The default: a 32 GB RTX 5090.
 | VRAM headroom | 1,200 MiB | 1,536 MiB (the default) |
 | Pinned hot experts | not applicable | 2 GiB |
 
-Qwen4-35B-A3B (from 0.11.3) runs here at a context of 1,048,576 tokens, with 8
+Qwen4-35B-A3B runs here at a context of 1,048,576 tokens, with 8
 lanes, 2,048 tokens a prefill chunk and MTP at 2 draft tokens, as measured on the
 card ([speculative decoding](speculative-decoding.md#mtp-for-qwen4-35b-a3b)), its
 DFlash2, where you name it, pricing its rounds at the times measured on the card
@@ -222,7 +221,7 @@ Why each:
 - **Speculation off for Flash-Next.** Decode on this card is bound by the experts
   copied over PCIe, which MTP does not reduce
   ([speculative decoding](speculative-decoding.md)).
-- **MTP for Qwen4-35B-A3B** (from 0.11.3). Every expert is on the card, so nothing
+- **MTP for Qwen4-35B-A3B**. Every expert is on the card, so nothing
   crosses PCIe, and its head gains 22 to 65 percent of decode at one to four lanes
   ([speculative decoding](speculative-decoding.md#mtp-for-qwen4-35b-a3b)). It
   writes recorded agent requests faster than the model's DFlash2 drafter, which
@@ -287,7 +286,7 @@ from the catalog's 16 GB entry, `qwen3.8-27b-16g`; the profile names no
 model, and a start with no artifact resolves the default id `qwen3.8-27b` to
 that entry ([Get a model](../guides/models.md)).
 
-| Field | 27B | Qwen4-35B-A3B (from 0.11.3) |
+| Field | 27B | Qwen4-35B-A3B |
 |---|---|---|
 | Context | 262,144, the positions it was trained on | the default, 40,960 |
 | Vision | on, 4,096 tokens an image, tower and pool in host RAM | off |

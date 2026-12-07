@@ -868,8 +868,14 @@ pub struct Metrics {
     /// identity's own spelling), 0 where it has no file of its own.
     spec_drafter_file: AtomicU64,
     /// GitHub #886: the speed options on the loaded model, as its load said
-    /// them; written once a load, read at each scrape.
-    speed_options: std::sync::RwLock<crate::config::speed_options::SpeedOptions>,
+    /// them, written once a load and read at each scrape: the switch (0
+    /// before a load said it, 1 off, 2 on), and per
+    /// [`crate::config::speed_options::MEMBERS`] slot the option's state
+    /// ([`speed_option_state`], 0 where the model does not take it) and the
+    /// bytes of the value it runs ([`speed_option_value`]).
+    speed_switch: AtomicU64,
+    speed_option_states: [AtomicU64; crate::config::speed_options::MEMBERS.len()],
+    speed_option_values: [AtomicU64; crate::config::speed_options::MEMBERS.len()],
     /// Per [`TokenizeRoute::ALL`] (GitHub #285). Absent from the exposition
     /// until one of them moves. Counts calls, not requests of the lifecycle
     /// above: a counting route never enters the scheduler.
@@ -1091,7 +1097,9 @@ impl Metrics {
             spec_positions: AtomicU64::new(u64::from(ignis_core::speculation::MIN_DRAFT_POSITIONS)),
             spec_drafter: AtomicU64::new(0),
             spec_drafter_file: AtomicU64::new(0),
-            speed_options: Default::default(),
+            speed_switch: AtomicU64::new(0),
+            speed_option_states: Default::default(),
+            speed_option_values: Default::default(),
             tokenize_calls: Default::default(),
             locates: Default::default(),
             image_jobs: Default::default(),
@@ -1505,7 +1513,13 @@ impl Metrics {
             reserved.drafter_file.map_or(0, |h| u64::from_be_bytes(h.as_bytes()[..8].try_into().expect("eight bytes"))),
             Ordering::Relaxed,
         );
-        *self.speed_options.write().unwrap_or_else(std::sync::PoisonError::into_inner) = reserved.speed_options;
+        let speed = &reserved.speed_options;
+        self.speed_switch.store(speed.family.map_or(0, |_| 1 + u64::from(speed.switch)), Ordering::Relaxed);
+        for (slot, member) in crate::config::speed_options::MEMBERS.iter().enumerate() {
+            let option = speed.options.iter().find(|option| option.key == format!("{}.{}", member.group, member.name));
+            self.speed_option_states[slot].store(option.map_or(0, speed_option_state), Ordering::Relaxed);
+            self.speed_option_values[slot].store(option.map_or(0, |option| speed_option_value(&option.value)), Ordering::Relaxed);
+        }
     }
 
     /// Nothing is loaded (spec model-switch/02: the idle clock unloaded the
@@ -2062,23 +2076,30 @@ impl Metrics {
         // GitHub #886: the speed options on the loaded model, from its load:
         // the switch, and each option the model takes with the value it runs,
         // whether that is the option's faster one, and where it came from.
-        let speed = self.speed_options.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-        if speed.family.is_some() {
+        let switch = read(&self.speed_switch);
+        if switch > 0 {
             let name = "ignis_speed_options_switch";
             declare(&mut out, name, "gauge", "The speed options' switch the loaded model was configured with (`speed.options`): 1 on, 0 off.");
-            let _ = writeln!(out, "{name} {}", u8::from(speed.switch));
+            let _ = writeln!(out, "{name} {}", switch - 1);
         }
-        if !speed.options.is_empty() {
+        let options: Vec<(usize, u64)> =
+            self.speed_option_states.iter().map(read).enumerate().filter(|&(_, state)| state > 0).collect();
+        if !options.is_empty() {
             let name = "ignis_speed_option_info";
             declare(&mut out, name, "gauge", "Each speed option the loaded model takes, with value 1: `option` its field, `value` the value it runs, `state` on where that is the option's faster value, and `source` where it came from (`speed_options` for the switch, `default`, `profile`, `file`, `env`, `flag`, `patch`).");
-            for option in &speed.options {
+            for (slot, state) in options {
+                let member = &crate::config::speed_options::MEMBERS[slot];
+                let value = read(&self.speed_option_values[slot]).to_le_bytes();
+                let value = String::from_utf8_lossy(&value[..value.iter().position(|&b| b == 0).unwrap_or(8)]).into_owned();
+                let source = crate::config::source::Source::ALL.get((state >> 8) as usize).map_or("default", |source| source.as_str());
                 let _ = writeln!(
                     out,
-                    "{name}{{option=\"{}\",value=\"{}\",state=\"{}\",source=\"{}\"}} 1",
-                    escape_label_value(&option.key),
-                    escape_label_value(&option.value),
-                    if option.on { "on" } else { "off" },
-                    option.source
+                    "{name}{{option=\"{}.{}\",value=\"{}\",state=\"{}\",source=\"{}\"}} 1",
+                    member.group,
+                    member.name,
+                    escape_label_value(&value),
+                    if state & 2 != 0 { "on" } else { "off" },
+                    source
                 );
             }
         }
@@ -2405,6 +2426,24 @@ fn declare(out: &mut String, name: &str, kind: &str, help: &str) {
 
 /// A label value escaped for the text format: backslash, double quote and
 /// line feed.
+/// A speed option's state as one atomic holds it (GitHub #886): bit 0 the
+/// model takes it, bit 1 its value is the option's faster one, and from bit 8
+/// its source's place in [`crate::config::source::Source::ALL`].
+fn speed_option_state(option: &crate::config::speed_options::OptionState) -> u64 {
+    let source = crate::config::source::Source::ALL.iter().position(|source| source.as_str() == option.source).unwrap_or(0);
+    1 | u64::from(option.on) << 1 | (source as u64) << 8
+}
+
+/// A speed option's value as one atomic holds it: its bytes, at most eight
+/// (an option's values are short names: `fp8`, `bf16`, `true`, `false`).
+fn speed_option_value(value: &str) -> u64 {
+    debug_assert!(value.len() <= 8, "a speed option's value fits eight bytes: {value}");
+    let mut bytes = [0u8; 8];
+    let len = value.len().min(8);
+    bytes[..len].copy_from_slice(&value.as_bytes()[..len]);
+    u64::from_le_bytes(bytes)
+}
+
 fn escape_label_value(value: &str) -> String {
     value.replace('\\', r"\\").replace('"', "\\\"").replace('\n', r"\n")
 }

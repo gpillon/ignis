@@ -20,7 +20,7 @@ defaults for the `enable_thinking` and `reasoning_effort` a request can override
 An effort the template does not take is rounded up to one it does; for Qwen3.8,
 `high` and `max` are `xhigh`.
 
-Qwen4-35B-A3B (from 0.11.3) has efforts of its own, and keeps its reasoning:
+Qwen4-35B-A3B has efforts of its own, and keeps its reasoning:
 
 - Its efforts are `xhigh`, `high` (its default), `low` and `off`. `max` is
   `xhigh`, `medium` is `high` and `minimal` is `low`.

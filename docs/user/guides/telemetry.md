@@ -29,7 +29,7 @@ Everything goes through one structured log on stdout, in the format
   `done` line names no `lane` and carries the prefill fields instead, `prompt_tokens`,
   `prefill_chunks_consumed`, `prefill_chunks_solo` and `prefilled_tokens`,
   as does a decision's.
-- From 0.11.3 the prefill fields of that line, `admitted` or `done`, also say how
+- The prefill fields of that line, `admitted` or `done`, also say how
   the request queued for the prefill lane: `prefill_wait_ms`, the time from its
   submission to the start of its first prefill call, whether that call landed
   or failed (every request that reached one has it, with the overtake share at
@@ -45,12 +45,12 @@ Everything goes through one structured log on stdout, in the format
   `done` line: `reuse_source` (`device`, `kv_ram` or `disk`),
   `reused_prompt_tokens`, `reuse_kind` (`checkpoint` or `prefix`) and, for a
   checkpoint, `restore_ms`, what bringing it back cost; a request that reused
-  nothing carries none of them. From 0.11.3 a checkpoint read back from
+  nothing carries none of them. A checkpoint read back from
   KV-disk is counted, there and as a `tier="disk"` hit and restore in the
   [metrics](../reference/metrics.md), once the request's first chunk runs on
   it: a read given up for a request ranked above it, or one whose request ends
-  before that chunk, counts nothing (0.11.2 counted it when the read landed).
-- From 0.11.3 each overtake is one INFO event, `ignis.scheduler.overtake`:
+  before that chunk, counts nothing.
+- Each overtake is one INFO event, `ignis.scheduler.overtake`:
   `holder_request_id` (the prompt it passed), `members` (the request ids that
   prefilled in it, comma-separated), `member_count`, `call_ms` (the wall time
   of its prefill calls, which the share counted), `share_balance_ms`, what the

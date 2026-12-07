@@ -51,7 +51,7 @@ or not the part is used.
 
 ### A `.ignis` model
 
-From 0.11.3 ignis also loads a model kept as `.ignis`, a format that holds the
+ignis also loads a model kept as `.ignis`, a format that holds the
 whole model: the text weights, the MTP head, the vision encoder and what ignis
 otherwise reads from the files beside them. It needs no sidecar and no companion
 container. Every `.ninfer` artifact loads as before. In the catalog,
@@ -102,7 +102,7 @@ n-gram table ([the format](../../formats/ignis-file.md)).
 |---|---|---|---|
 | Qwen3.8-27B | Dense, 64 layers: 16 full-attention layers and 48 linear-attention (GDN) layers | 18.1 GiB | Entirely in VRAM |
 | Qwen3.8-Flash-Next | 125B mixture of experts, 6B active per token, 48 layers, 512 routed experts per layer, 10 chosen per token | 68.2 GiB with its two companions | Trunk in VRAM; experts in a VRAM cache backed by host RAM |
-| Qwen4-35B-A3B (from 0.11.3) | Mixture of experts, 3B active per token, 40 layers, 256 routed experts per layer, 8 chosen per token | 25.5 GiB, one `.ignis` file with its MTP head and vision tower | Trunk and every expert in VRAM on a 32 GB card |
+| Qwen4-35B-A3B | Mixture of experts, 3B active per token, 40 layers, 256 routed experts per layer, 8 chosen per token | 25.5 GiB, one `.ignis` file with its MTP head and vision tower | Trunk and every expert in VRAM on a 32 GB card |
 | Qwen-Image-2.1-Turbo | Image model: a Qwen3-VL text encoder, a 7B diffusion transformer and a VAE | 15.6 GiB | Reached by a switch; never loaded beside a text model |
 
 The family is not the same thing as the model name. Several artifacts can
@@ -163,7 +163,7 @@ the machine it needs.
   the artifact straight into their VRAM slots and never again copied; no
   host expert pool exists and the load needs about 9 GB of available RAM
   ([ADR 0054](../../adr/0054-a-resident-load-keeps-its-experts-only-in-vram.md)).
-  From 0.11.3 where each expert sits is fixed at load, so no layer of a
+  Where each expert sits is fixed at load, so no layer of a
   round or a prompt chunk looks its experts up, and the cache counts no hits
   ([the Monitor](../playground/monitor.md)).
 - **The n-gram table**: Flash-Next also has a hashed n-gram embedding table of
@@ -189,7 +189,7 @@ and it may change in a later release, in its flags, its defaults and its
 numbers. The stable models are the 27B and Flash-Next, which an experiment's
 changes do not touch.
 
-From 0.11.3 ignis serves Qwen4-35B-A3B, as `qwen4-35b-a3b`, from its built-in
+ignis serves Qwen4-35B-A3B, as `qwen4-35b-a3b`, from its built-in
 catalog: `ignis-server model download qwen4-35b-a3b` fetches it, and
 `ignis-server --model-id qwen4-35b-a3b` loads it, fetching it first when it is
 not under `--download-path` ([Get a model](../guides/models.md)). The entry is
@@ -272,7 +272,7 @@ Hugging Face repository: eleven text and image models, `qwen3.8-27b`,
 `qwen3.8-27b-16g`, `qwen3.8-27b-12g`, `qwen3.8-27b-abliterated`,
 `qwen3.8-27b-abliterated-16g`, `qwen3.8-27b-abliterated-12g`,
 `swift-1.5-27b`, `swift-1.5-27b-16g`, `qwen3.8-flash-next`,
-`ignis-image-2.1-turbo` and, from 0.11.3, `qwen4-35b-a3b`, plus three speech
+`ignis-image-2.1-turbo` and `qwen4-35b-a3b`, plus three speech
 models and a diarizer. Each of the
 eleven states the smallest **card class** it loads on: 32 GB for all but the
 three `-16g` entries, which load on 16 GB and answer to `qwen3.8-27b`, to
