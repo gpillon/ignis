@@ -3,6 +3,9 @@
 
 #include "bind.h"
 
+#include "ignis_f6_linear.h"
+
+#include <algorithm>
 #include <cstdint>
 #include <initializer_list>
 #include <string>
@@ -40,7 +43,8 @@ class Schema {
     return true;
   }
 
-  // A linear weight [rows, cols], FP8 row-scale or BF16.
+  // A linear weight [rows, cols], FP8 row-scale or BF16, or (GitHub #881) FP8 row-scale in the
+  // six-bit form at a shape the form takes.
   bool linear(const std::string &name, int64_t rows, int64_t cols, Linear &out) {
     const ignis_bound_tensor *t = take(name, {rows, cols});
     if (t == nullptr) {
@@ -48,6 +52,13 @@ class Schema {
     }
     if (t->qtype == IGNIS_QTYPE_FP8_E4M3FN_ROW_BF16S && t->layout == IGNIS_LAYOUT_ROW_SCALE) {
       out = {t->qdata, static_cast<int32_t>(rows), static_cast<int32_t>(cols), WeightFormat::Fp8RowScale};
+      return true;
+    }
+    if (t->qtype == IGNIS_QTYPE_F6B16_ROW_BF16S && t->layout == IGNIS_LAYOUT_ROW_SCALE) {
+      if (ignis_f6_admits(static_cast<uint32_t>(rows), static_cast<uint32_t>(cols)) == 0) {
+        return fail(name + " [" + std::to_string(rows) + "," + std::to_string(cols) + "] has no six-bit form");
+      }
+      out = {t->qdata, static_cast<int32_t>(rows), static_cast<int32_t>(cols), WeightFormat::F6RowScale};
       return true;
     }
     if (t->qtype == IGNIS_QTYPE_BF16_CTRL && t->layout == IGNIS_LAYOUT_CONTIGUOUS) {
@@ -162,12 +173,12 @@ bool bind_moe(Schema &s, const std::string &p, const Geometry &g, MoeWeights &w)
       !s.bf16(p + "mlp.shared_expert_gate.weight", {1, g.hidden}, w.shared_expert_gate)) {
     return false;
   }
-  // kern's shared expert runs FP8 row-scale weights only.
-  for (const Linear *l : {&gate, &up, &down}) {
-    if (l->format != WeightFormat::Fp8RowScale) {
-      return s.fail(p + "mlp.shared_expert: the shared expert runs FP8 row-scale weights only");
-    }
+  // kern's shared expert runs FP8 row-scale weights only; GitHub #881: or the three in the six-bit
+  // form, which the program runs (program.cu).
+  if (!groupable({&gate, &up, &down})) {
+    return s.fail(p + "mlp.shared_expert: the shared expert runs FP8 row-scale weights only, or all three six-bit");
   }
+  w.shared_f6 = gate.format == WeightFormat::F6RowScale;
   w.shared_gate = gate.data;
   w.shared_up = up.data;
   w.shared_down = down.data;
@@ -195,6 +206,79 @@ std::string geometry_fault(const Geometry &g) {
   }
   if (g.gdn_head_dim <= 0 || g.gdn_qk_heads <= 0) return "no GDN head geometry";
   return "";
+}
+
+// GitHub #881: where a six-bit linear's call past the GEMV's rows stages its E4M3 codes. The head's
+// form leaves 7 of every 32 code bytes it held free (ignis_f6_linear.h): the linears' stage there
+// (one call at a time on the layer's stream), then the shared expert's three (its branch runs beside
+// that stream: gate, up, down). The head stages nothing: a call past its GEMV's rows runs that GEMV
+// in launches. A six-bit load holds the head six-bit; the token embedding (read by rows) and the
+// hyper-connection mixes (their own kernels) are never six-bit.
+std::size_t stage_bytes(int64_t rows, int64_t cols) {
+  return (ignis_fp8_payload_bytes(static_cast<uint32_t>(rows), static_cast<uint32_t>(cols)) + 255) / 256 * 256;
+}
+
+bool place_f6_stages(Schema &s, const Geometry &g, Weights &w) {
+  std::vector<Linear *> linears;
+  for (LayerWeights &layer : w.layers) {
+    for (Linear *l : {&layer.gdn.in_proj_qkv, &layer.gdn.in_proj_z, &layer.gdn.in_proj_a, &layer.gdn.in_proj_b,
+                      &layer.gdn.out_proj, &layer.qsa.q_proj, &layer.qsa.k_proj, &layer.qsa.v_proj, &layer.qsa.o_proj,
+                      &layer.qsa.indexer.qk_proj}) {
+      linears.push_back(l);
+    }
+  }
+  linears.push_back(&w.ngram.key_proj);
+  linears.push_back(&w.ngram.value_proj);
+  bool any = w.head.format == WeightFormat::F6RowScale;
+  std::size_t linear_stage = 0;
+  for (const Linear *l : linears) {
+    if (l->format != WeightFormat::F6RowScale) continue;
+    any = true;
+    linear_stage = std::max(linear_stage, stage_bytes(l->rows, l->cols));
+  }
+  bool shared = false;
+  for (const LayerWeights &layer : w.layers) shared = shared || layer.moe.shared_f6;
+  if (!any && !shared) {
+    for (const LayerWeights &layer : w.layers) {
+      for (const Linear *l : {&layer.attn_hc.mix_down, &layer.attn_hc.mix_up, &layer.mlp_hc.mix_down,
+                              &layer.mlp_hc.mix_up}) {
+        if (l->format == WeightFormat::F6RowScale) return s.fail("a hyper-connection mix has no six-bit form");
+      }
+    }
+    return true;
+  }
+  if (w.head.format != WeightFormat::F6RowScale) {
+    return s.fail("a six-bit load holds lm_head.weight six-bit too: its spare bytes are the stages");
+  }
+  if (w.embed.format == WeightFormat::F6RowScale) return s.fail("embed_tokens.weight has no six-bit form");
+  for (const Linear *l : {&w.final_mixer.mix_down, &w.final_mixer.mix_up}) {
+    if (l->format == WeightFormat::F6RowScale) return s.fail("a hyper-connection mix has no six-bit form");
+  }
+  for (const LayerWeights &layer : w.layers) {
+    for (const Linear *l :
+         {&layer.attn_hc.mix_down, &layer.attn_hc.mix_up, &layer.mlp_hc.mix_down, &layer.mlp_hc.mix_up}) {
+      if (l->format == WeightFormat::F6RowScale) return s.fail("a hyper-connection mix has no six-bit form");
+    }
+  }
+  const std::size_t gate_bytes = stage_bytes(g.shared_intermediate, g.hidden);
+  const std::size_t down_bytes = stage_bytes(g.hidden, g.shared_intermediate);
+  const std::size_t shared_stage = shared ? 2 * gate_bytes + down_bytes : 0;
+  const auto rows = static_cast<std::size_t>(w.head.rows), cols = static_cast<std::size_t>(w.head.cols);
+  const std::size_t form_end = (rows * (cols / 32 * 25) + 255) / 256 * 256;
+  const std::size_t spare_end = rows * cols / 256 * 256;
+  if (form_end + linear_stage + shared_stage > spare_end) {
+    return s.fail("lm_head.weight's six-bit form leaves " + std::to_string(spare_end - form_end) +
+                  " bytes, short of the stages' " + std::to_string(linear_stage + shared_stage));
+  }
+  if (w.head.data == nullptr) return true;  // a plan's descriptors: nothing to place
+  auto *base = static_cast<uint8_t *>(const_cast<void *>(w.head.data));
+  for (Linear *l : linears) {
+    if (l->format == WeightFormat::F6RowScale) l->stage = base + form_end;
+  }
+  for (LayerWeights &layer : w.layers) {
+    if (layer.moe.shared_f6) layer.moe.shared_stage = base + form_end + linear_stage;
+  }
+  return true;
 }
 
 }  // namespace
@@ -237,7 +321,7 @@ std::unique_ptr<Weights> bind_flash_next(const ignis_bound_tensor *tensors, uint
       return nullptr;
     }
   }
-  if (!s.no_extras()) {
+  if (!s.no_extras() || !place_f6_stages(s, g, *w)) {
     return nullptr;
   }
   return w;
@@ -269,6 +353,11 @@ std::unique_ptr<MtpWeights> bind_mtp(const ignis_bound_tensor *tensors, uint64_t
       !bind_hc(s, p + "attn_hyper_connection", g, true, w->layer.attn_hc) ||
       !bind_hc(s, p + "mlp_hyper_connection", g, true, w->layer.mlp_hc) || !bind_qsa(s, p, g, w->layer.qsa) ||
       !bind_moe(s, p, g, w->layer.moe) || !s.no_extras()) {
+    return nullptr;
+  }
+  // GitHub #881: the six-bit form is the trunk's (mtp.cu runs the FP8 shared expert).
+  if (w->layer.moe.shared_f6) {
+    s.fail("the MTP head's shared expert has no six-bit form");
     return nullptr;
   }
   return w;

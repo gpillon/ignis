@@ -655,7 +655,8 @@ records a baseline.
   `--drafting` lists the ways (`off,mtp,dflash2`), and a drafter may name the
   row budget its lanes share (`dflash2:rows=7`, `--spec-draft-rows`): an arm of
   its own, with its own table, so that one build tries how many lanes draft
-  (GitHub #817). `--16gb` simulates a 16 GB card: a budget of 15,753,940,042
+  (GitHub #817); or its window (`mtp:drafts=3`, `--spec-draft-tokens`, GitHub
+  #882), or both (`mtp:drafts=3:rows=8`). `--16gb` simulates a 16 GB card: a budget of 15,753,940,042
   bytes with the expert cache's floor lifted, a context of 131,072, as many lanes
   as the most requests at once (4 by default) and 1 GiB of n-gram table.
   `--baseline-arg <word>` and `--candidate-arg <word>` (GitHub #880), each

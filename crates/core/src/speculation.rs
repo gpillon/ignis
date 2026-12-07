@@ -318,8 +318,11 @@ pub const MTP_DRAFT_LENGTH_GRAPH_WINDOW_BYTES: u64 = 3 << 20;
 
 /// GitHub #833: what a chain step of Qwen4-35B-A3B's MTP head adds to a
 /// verify round, in thousandths of a round with one draft, measured on the
-/// RTX 5090 (a round of one draft about 4.2 ms traced, a step about 0.28 ms).
-pub const MTP_CHAIN_STEP_COST_MILLI: u32 = 66;
+/// RTX 5090. GitHub #882 measured it again on 0.11.3's writing route
+/// (`qwen4_dflash2_round_costs --mtp`, one lane, the rounds of loads at 1 to
+/// 3 drafts timed by window): a round of one draft about 4.8 ms, a step
+/// about 0.24 ms (#833's profiler spans had 4.2 and 0.28).
+pub const MTP_CHAIN_STEP_COST_MILLI: u32 = 50;
 
 /// GitHub #833: how a verify round's commit stops the MTP head's chain, as
 /// the leaf takes it (`ignis_model_load_options::mtp_chain_*`): a lane alone
@@ -1463,7 +1466,7 @@ mod tests {
         let list = crate::draft_vocab::DraftVocab::of_model("qwen4-35b-a3b", 248_320).unwrap().expect("Qwen4-35B-A3B's list");
         let mtp = FlashNextSpeculation::new(SpeculativeBackend::Mtp, 3, 0).unwrap();
         let listed = mtp.with_draft_vocab(Some(list));
-        assert_eq!(listed.mtp_chain(), MtpChain { column_cost: 0.075, step_cost: 0.066, threshold: 0.0 });
+        assert_eq!(listed.mtp_chain(), MtpChain { column_cost: 0.075, step_cost: 0.05, threshold: 0.0 });
         assert_eq!(listed.with_chain_step_cost(0).mtp_chain(), MtpChain { column_cost: 0.075, step_cost: 0.0, threshold: 0.0 });
         assert_eq!(listed.with_draft_length(DraftLength::new(0)).mtp_chain(), MtpChain::default(), "every draft verified");
         // GitHub #869: the rows a round is allotted within are the host's; the chain's stop reads the costs alone.

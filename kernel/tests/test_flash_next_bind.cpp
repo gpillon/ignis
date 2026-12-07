@@ -8,7 +8,8 @@
 // program reads it; a linear re-converted to BF16 binds as BF16; a missing,
 // extra, mis-shaped or mis-formatted tensor is refused by name. Through the
 // load ABI, GitHub #557: a vision plan binds the vision companion's tower
-// beside the trunk and holds its encode in the prefill scratch.
+// beside the trunk and holds its encode in the prefill scratch. GitHub #881:
+// Qwen4-35B-A3B's dense matrices in their six-bit form bind, stage and plan.
 //
 // Host-only. ADR 0006: no SKIP_RETURN_CODE.
 
@@ -16,6 +17,7 @@
 #include "flash_next/verify.h"
 
 #include "ignis_dflash2.h"
+#include "ignis_fp8_linear.h"
 #include "ignis_model.h"
 #include "ignis_seq.h"
 #include "model_internal.h"
@@ -23,6 +25,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <string>
 #include <utility>
@@ -1082,6 +1085,110 @@ int main() {
     const std::string missing = plan(nullptr);
     check(missing.find("bind_flash_next: missing bound tensor") != std::string::npos,
           "a binder fault comes back through the load ABI: got \"" + missing + "\"");
+  }
+
+  // GitHub #881: Qwen4-35B-A3B's dense matrices in their six-bit form (the head, every layer's GDN,
+  // attention, indexer and shared expert projections, the n-gram embedding's two) bind as that
+  // form; the head's spare bytes are the stages a call past the GEMV's rows reads, the linears'
+  // first and the shared expert's after them; the plan reserves what the FP8 load's does; a
+  // six-bit set without its head, a six-bit embedding and a half six-bit shared expert are refused.
+  {
+    using ignis::flash_next::WeightFormat;
+    std::vector<int32_t> kinds;
+    const ignis_topology qwen4 = flash_next_topology(kinds, kQwen4);
+    const std::vector<Named> trunk = flash_next_tensors(kQwen4);
+    const auto six_bit = [](const std::string &name) {
+      if (name == "lm_head.weight") return true;
+      if (name.rfind("layers.", 0) != 0) return false;
+      for (const char *tail :
+           {".linear_attn.in_proj_qkv.weight", ".linear_attn.in_proj_z.weight", ".linear_attn.in_proj_a.weight",
+            ".linear_attn.in_proj_b.weight", ".linear_attn.out_proj.weight", ".self_attn.q_proj.weight",
+            ".self_attn.k_proj.weight", ".self_attn.v_proj.weight", ".self_attn.o_proj.weight",
+            ".self_attn.indexer.index_qk_proj.weight", ".mlp.shared_expert.gate_proj.weight",
+            ".mlp.shared_expert.up_proj.weight", ".mlp.shared_expert.down_proj.weight", ".ple.key_proj.weight",
+            ".ple.value_proj.weight"}) {
+        const std::string t(tail);
+        if (name.size() > t.size() && name.compare(name.size() - t.size(), t.size(), t) == 0) return true;
+      }
+      return false;
+    };
+    const auto set_of = [&](const std::function<bool(const std::string &)> &rewritten) {
+      std::vector<ignis_bound_tensor> set = descriptors(trunk);
+      for (std::size_t i = 0; i < trunk.size(); ++i) {
+        if (trunk[i].linear && rewritten(trunk[i].name)) set[i].qtype = IGNIS_QTYPE_F6B16_ROW_BF16S;
+      }
+      return set;
+    };
+    const auto bound = [&](const std::vector<ignis_bound_tensor> &set, std::string *error) {
+      return ignis::flash_next::bind_flash_next(set.data(), set.size(), qwen4, error);
+    };
+    std::string error;
+    const std::vector<ignis_bound_tensor> set = set_of(six_bit);
+    const auto w = bound(set, &error);
+    check(w != nullptr, "Qwen4-35B-A3B's six-bit set binds: " + error);
+    if (w != nullptr) {
+      std::size_t stage = 0, rewritten = 0;
+      for (std::size_t i = 0; i < trunk.size(); ++i) {
+        if (!trunk[i].linear || !six_bit(trunk[i].name) || trunk[i].name == "lm_head.weight" ||
+            trunk[i].name.find("shared_expert.") != std::string::npos) {
+          continue;
+        }
+        ++rewritten;
+        const auto rows = static_cast<uint32_t>(trunk[i].shape[0]), cols = static_cast<uint32_t>(trunk[i].shape[1]);
+        stage = std::max<std::size_t>(stage, (ignis_fp8_payload_bytes(rows, cols) + 255) / 256 * 256);
+      }
+      const auto *head = static_cast<const uint8_t *>(w->head.data);
+      const std::size_t form = (static_cast<std::size_t>(V) * 2048 / 32 * 25 + 255) / 256 * 256;
+      const auto &gdn = w->layers[0].attention ? w->layers[1] : w->layers[0];
+      const auto &qsa = w->layers[3].attention ? w->layers[3] : w->layers[7];
+      check(w->head.format == WeightFormat::F6RowScale && w->head.stage == nullptr, "the head six-bit, staging nothing");
+      check(gdn.gdn.in_proj_qkv.format == WeightFormat::F6RowScale && gdn.gdn.in_proj_b.format == WeightFormat::F6RowScale &&
+                gdn.gdn.out_proj.format == WeightFormat::F6RowScale && qsa.qsa.q_proj.format == WeightFormat::F6RowScale &&
+                qsa.qsa.o_proj.format == WeightFormat::F6RowScale &&
+                qsa.qsa.indexer.qk_proj.format == WeightFormat::F6RowScale &&
+                w->ngram.key_proj.format == WeightFormat::F6RowScale && w->ngram.value_proj.format == WeightFormat::F6RowScale,
+            "the GDN, attention, indexer and n-gram projections six-bit");
+      check(w->embed.format == WeightFormat::Fp8RowScale && gdn.attn_hc.mix_down.format == WeightFormat::Fp8RowScale &&
+                w->final_mixer.mix_up.format == WeightFormat::Fp8RowScale,
+            "the embedding and the hyper-connection mixes FP8");
+      check(gdn.gdn.in_proj_qkv.stage == head + form && qsa.qsa.q_proj.stage == head + form &&
+                w->ngram.value_proj.stage == head + form,
+            "every six-bit linear stages past the head's form");
+      check(gdn.moe.shared_f6 && qsa.moe.shared_f6 && gdn.moe.shared_stage == head + form + stage,
+            "the shared expert six-bit, staging past the linears' " + std::to_string(stage) + " bytes");
+      std::printf("flash-next bind: Qwen4-35B-A3B six-bit, %zu linears and the shared expert stage in the head's "
+                  "%zu spare bytes from %zu\n",
+                  rewritten, static_cast<std::size_t>(V) * 2048 / 256 * 256 - form, form);
+    }
+    // The plan: the six-bit load's lines are the FP8 load's.
+    const auto plan = [&](const std::vector<ignis_bound_tensor> &tensors, ignis_model_reservations *r) {
+      ignis_model_load_options o{};
+      o.size = sizeof(o);
+      o.decode_lanes = 3;
+      *r = ignis_model_reservations{};
+      return ignis_model_plan_reservations(tensors.data(), tensors.size(), &qwen4, 8192, 1048576,
+                                           IGNIS_KV_FORMAT_HQ_E8_2B, &o, r) == 0
+                 ? std::string("(planned)")
+                 : std::string(ignis_model_last_error());
+    };
+    ignis_model_reservations fp8{}, f6{};
+    const std::string fp8_plan = plan(descriptors(trunk), &fp8), f6_plan = plan(set, &f6);
+    check(fp8_plan == "(planned)" && f6_plan == "(planned)", "both plan: \"" + fp8_plan + "\", \"" + f6_plan + "\"");
+    check(std::memcmp(&fp8, &f6, sizeof(fp8)) == 0, "the six-bit load reserves what the FP8 load does");
+    // Refusals.
+    error.clear();
+    check(bound(set_of([&](const std::string &n) { return six_bit(n) && n != "lm_head.weight"; }), &error) == nullptr &&
+              error.find("lm_head.weight six-bit too") != std::string::npos,
+          "a six-bit set without its head is refused: got \"" + error + "\"");
+    error.clear();
+    check(bound(set_of([&](const std::string &n) { return six_bit(n) || n == "embed_tokens.weight"; }), &error) == nullptr &&
+              error.find("embed_tokens.weight has no six-bit form") != std::string::npos,
+          "a six-bit embedding is refused: got \"" + error + "\"");
+    error.clear();
+    check(bound(set_of([&](const std::string &n) { return six_bit(n) && n != "layers.5.mlp.shared_expert.up_proj.weight"; }),
+                &error) == nullptr &&
+              error.find("shared expert runs FP8") != std::string::npos,
+          "a half six-bit shared expert is refused: got \"" + error + "\"");
   }
 
   if (g_failed != 0) {
