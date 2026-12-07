@@ -4429,7 +4429,7 @@ impl ConcreteScheduler {
         else {
             return false;
         };
-        if !self.compute.disk_fits(bytes) {
+        if !self.compute.disk_fits(bytes, self.disk_freed_by(&victims)) {
             self.refuse_disk_write(bytes, events);
             return false;
         }
@@ -4437,6 +4437,22 @@ impl ConcreteScheduler {
             self.forget_disk_blob(blob, events);
         }
         true
+    }
+
+    /// The file bytes the volume gets back when `victims` are deleted for a
+    /// write (ADR 0045, ADR 0029): what the ledger holds of them now. A file a
+    /// request still holds a claim on is not deleted by [`Self::forget_disk_blob`],
+    /// and one not in the ledger is no file to delete: neither counts.
+    fn disk_freed_by(&self, victims: &[RetainedBlob]) -> u64 {
+        let Some(disk) = self.disk.as_ref() else {
+            return 0;
+        };
+        victims
+            .iter()
+            .filter_map(|&blob| disk.held().retained(blob))
+            .filter(|entry| entry.claimants() == 0)
+            .map(|entry| entry.bytes)
+            .sum()
     }
 
     /// Start a spill and record it: the ledger charges its file from now.
@@ -4484,7 +4500,13 @@ impl ConcreteScheduler {
             if !self.disk_takes_live(bytes) {
                 return Moved::Nothing;
             }
-            if !self.compute.disk_fits(bytes) {
+            let freed = match (self.disk.as_ref(), self.write_for_retained_state()) {
+                (Some(disk), Some(leaving)) => disk
+                    .plan_live_room_without(disk_file_bytes(bytes), leaving, self.now())
+                    .map_or(0, |victims| self.disk_freed_by(&victims)),
+                _ => 0,
+            };
+            if !self.compute.disk_fits(bytes, freed) {
                 self.refuse_disk_write(bytes, events);
                 return Moved::Nothing;
             }
@@ -4590,7 +4612,7 @@ impl ConcreteScheduler {
         if !(deletes || victims.is_empty()) {
             return Demotion::Refused;
         }
-        if !self.compute.disk_fits(entry.bytes) {
+        if !self.compute.disk_fits(entry.bytes, self.disk_freed_by(&victims)) {
             self.refuse_disk_write(entry.bytes, events);
             return Demotion::Refused;
         }
