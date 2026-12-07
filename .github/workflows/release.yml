@@ -293,7 +293,8 @@ jobs:
       # environment and the command line, and the machine paths' exports and
       # refusals (GitHub #893), in a throwaway repository. Linux only, as the
       # other selftests that run make: its Windows legs (the kernel build's
-      # ninja, the compiler environment) run with `make local-env-selftest`.
+      # ninja, the environment it leaves its caller) run with `make
+      # local-env-selftest`.
       - name: Local environment selftest
         if: matrix.host == 'linux' && matrix.shard == 1
         shell: bash

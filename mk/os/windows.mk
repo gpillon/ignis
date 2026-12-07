@@ -49,33 +49,6 @@ TARGET_TRIPLE ?= x86_64-pc-windows-msvc
 # `exec` replaces the shell, a $(PS) hook must be the last command on its line.
 PS := exec powershell -NoProfile -ExecutionPolicy Bypass
 
-# One compiler environment for every recipe (GitHub #893). vcvars64.bat's
-# VCINSTALLDIR and VSCMD_ARG_TGT_ARCH are in the build fingerprints of the C
-# dependencies (onig_sys, esaxx-rs, ring): a cargo run with them and one
-# without rebuild each other's. So make imports the MSVC developer environment
-# once per tree into MSVC_ENV (mk/windows/msvc-env.ps1; VCVARS names another
-# vcvars64.bat) and exports it to every recipe: make build, make test, the GPU
-# profile and gpu-run share it, and kernel/build.ps1, finding cl.exe on PATH,
-# imports none of its own. A make run by a make inherits it (IGNIS_MSVC_ENV).
-# A toolset update removes the directory the import names, and the next make
-# imports again; so does deleting MSVC_ENV.
-VCVARS ?=
-MSVC_ENV := .scratch/msvc-env.mk
-MSVC_ENV_END :=
-MSVC_ENV_SPACE := $(MSVC_ENV_END) $(MSVC_ENV_END)
-ifneq ($(origin IGNIS_MSVC_ENV),environment)
-  -include $(MSVC_ENV)
-  ifneq ($(MSVC_ENV_TOOLS),)
-    ifeq ($(wildcard $(subst $(MSVC_ENV_SPACE),?,$(MSVC_ENV_TOOLS))),)
-      $(MSVC_ENV): msvc-env-stale
-    endif
-  endif
-endif
-$(MSVC_ENV):
-	@$(PS) -File mk/windows/msvc-env.ps1 -Out '$@' $(if $(VCVARS),-Vcvars '$(VCVARS)')
-.PHONY: msvc-env-stale
-msvc-env-stale: ;
-
 KERNEL_BUILD = $(PS) -File kernel/build.ps1
 KERNEL_TEST = $(PS) -File kernel/build.ps1 build -Test
 KERNEL_BUILD_INPUTS := $(wildcard kernel/build.ps1)

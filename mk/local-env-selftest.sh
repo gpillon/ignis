@@ -3,9 +3,9 @@
 # local-env-selftest`, GitHub #893): the clone's shared local.mk, read from any
 # of its worktrees, below a worktree's own local.mk, the environment and the
 # command line; the machine paths a recipe is given; a start, or the kernel
-# build, refused at once when the path it needs is not set; and on Windows the
-# compiler environment make imports once and gives every recipe. It copies
-# the make files into a throwaway repository with a real `git worktree add`,
+# build, refused at once when the path it needs is not set; and on Windows a
+# session that runs the kernel build gets its environment back. It copies the
+# make files into a throwaway repository with a real `git worktree add`,
 # and writes only under a temporary directory it removes. No cargo, no GPU.
 
 set -uo pipefail
@@ -25,12 +25,7 @@ mkdir -p "$main/mk"
 cp "$repo/Makefile" "$repo/local.mk.example" "$main/"
 cp "$repo/mk/config.mk" "$main/mk/"
 cp -R "$repo/mk/os" "$main/mk/"
-mkdir -p "$main/mk/windows"
-cp "$repo/mk/windows/msvc-env.ps1" "$main/mk/windows/"
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) windows=1 ;; *) windows= ;; esac
-# Until the compiler environment's own tests at the end, these makes take it
-# as a make run by a make does, from the environment, and import nothing.
-[ -z "$windows" ] || export IGNIS_MSVC_ENV=1
 # A recipe that prints the machine paths it was given, from a makefile read
 # after the Makefile.
 printf 'probe:\n\t@env | grep "^IGNIS_" | sort\n' > "$tmp/probe.mk"
@@ -127,42 +122,42 @@ if [ -n "$windows" ]; then
     case "$out" in *IGNIS_NINJA_DIR*local.mk.example*) ;; *) fail "kernel build with no ninja names neither IGNIS_NINJA_DIR nor local.mk.example: $out" ;; esac
 fi
 
-# --- Windows: one compiler environment, imported once ----------------------
-# A stand-in vcvars64.bat (VCVARS) whose values make must hand every recipe
-# byte for byte: a trailing backslash, a $ and a #, a PATH it prepends to.
+# --- Windows: the kernel build leaves its caller's environment as it was ----
+# The GPU profile runs kernel/build.ps1 in its own session, then cargo: the
+# MSVC environment the build imports (no cl.exe on this PATH, so it does, when
+# Visual Studio is installed) and the ninja directory it puts on PATH must not
+# reach that cargo (VCINSTALLDIR and VSCMD_ARG_TGT_ARCH are in the C
+# dependencies' fingerprints). Stand-ins for cmake, ninja and nvcc let the copy
+# run to its end; a CUDA_PATH with no nvcc makes it fail half way.
 if [ -n "$windows" ]; then
-    unset IGNIS_MSVC_ENV
-    mkdir -p "$tmp/tools"
-    vcvars() { # <target arch>
-        printf '@set "VCINSTALLDIR=C:\\Stand In (x86)\\VC\\"\r\n@set "VSCMD_ARG_TGT_ARCH=%s"\r\n@set "IGNIS_SELFTEST_ODD=a$b#c"\r\n@set "VCToolsInstallDir=%s\\"\r\n@set "PATH=C:\\Stand In\\bin;%%PATH%%"\r\n' \
-            "$1" "$(cygpath -w "$tmp/tools")" > "$tmp/vcvars64.bat"
-    }
-    cat > "$tmp/msvc-probe.mk" <<'EOF'
-msvc-probe:
-	@printf '%s\n' "VCINSTALLDIR=$$VCINSTALLDIR" "VSCMD_ARG_TGT_ARCH=$$VSCMD_ARG_TGT_ARCH" "IGNIS_SELFTEST_ODD=$$IGNIS_SELFTEST_ODD" "PATH0=$${PATH%%:*}"
-	@echo "stand-ins on PATH: $$(printf '%s\n' "$$PATH" | tr ':' '\n' | grep -c '^/c/Stand In/bin$$')"
-msvc-child:
-	@$(MAKE) -s --no-print-directory -f Makefile -f $(PROBE) msvc-probe
+    mkdir -p "$tmp/stub" "$tmp/ninja" "$tmp/cuda/bin" "$tmp/nocuda"
+    echo '@exit /b 0' > "$tmp/stub/cmake.cmd"
+    : > "$tmp/ninja/ninja.exe"
+    : > "$tmp/cuda/bin/nvcc.exe"
+    cat > "$tmp/caller.ps1" <<'EOF'
+function Get-EnvLines { [Environment]::GetEnvironmentVariables().GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" } }
+$before = Get-EnvLines
+try { & $args[0] $args[1]; $code = $LASTEXITCODE } catch { $code = 'error' }
+Compare-Object $before (Get-EnvLines) | ForEach-Object { "changed: $($_.InputObject)" }
+"code=$code"
 EOF
-    msvc() { make -s -C "$main" --no-print-directory -f Makefile -f "$tmp/msvc-probe.mk" PROBE="$tmp/msvc-probe.mk" VCVARS="$(cygpath -w "$tmp/vcvars64.bat")" "$@" 2>&1; }
-    has() { case "$2" in *"$3"*) ;; *) fail "$1: no '$3' in: $2" ;; esac; }
-    vcvars x64
-    out="$(msvc msvc-probe)"
-    has "imported" "$out" 'VCINSTALLDIR=C:\Stand In (x86)\VC\'
-    has "imported" "$out" "VSCMD_ARG_TGT_ARCH=x64"
-    has "imported" "$out" 'IGNIS_SELFTEST_ODD=a$b#c'
-    has "imported" "$out" "PATH0=/c/Stand In/bin"
-    has "imported" "$out" "stand-ins on PATH: 1"
-    # Cached: a second make reads what the first imported, and a make run by a
-    # make takes it from the environment, adding nothing to PATH.
-    vcvars x86
-    has "cached" "$(msvc msvc-probe)" "VSCMD_ARG_TGT_ARCH=x64"
-    out="$(msvc msvc-child)"
-    has "a make run by a make" "$out" "VSCMD_ARG_TGT_ARCH=x64"
-    has "a make run by a make" "$out" "stand-ins on PATH: 1"
-    # A toolset update removes the directory the import named: imported again.
-    rm -rf "$tmp/tools"
-    has "the toolset gone" "$(msvc msvc-probe)" "VSCMD_ARG_TGT_ARCH=x86"
+    # in_session <name> <CUDA_PATH> <expected code>
+    in_session() {
+        out="$(env -u VCINSTALLDIR -u VSCMD_ARG_TGT_ARCH \
+            PATH="/c/Windows/System32:/c/Windows/System32/WindowsPowerShell/v1.0:$tmp/stub" \
+            IGNIS_NINJA_DIR="$(cygpath -w "$tmp/ninja")" CUDA_PATH="$(cygpath -w "$2")" \
+            powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$tmp/caller.ps1")" \
+            "$(cygpath -w "$tmp/kernel/build.ps1")" "$(cygpath -w "$tmp/kernel-build")" 2>&1)"
+        case "$out" in *"code=$3"*) ;; *) fail "kernel build in a session, $1: no 'code=$3' in: $out" ;; esac
+        changed="$(grep '^changed: ' <<< "$out" | head -n 5 | cut -c1-160)"
+        [ -z "$changed" ] || fail "kernel build in a session, $1: the caller's environment changed: $changed"
+        vswhere="$(cygpath -u "$(printenv 'ProgramFiles(x86)')")/Microsoft Visual Studio/Installer/vswhere.exe"
+        if [ -e "$vswhere" ]; then
+            case "$out" in *"imported MSVC env"*) ;; *) fail "kernel build in a session, $1: no MSVC import to undo: $out" ;; esac
+        fi
+    }
+    in_session "to its end" "$tmp/cuda" 0
+    in_session "failing half way" "$tmp/nocuda" error
 fi
 
 if [ "$failed" -ne 0 ]; then

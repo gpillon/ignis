@@ -56,20 +56,6 @@ whose artifact is a path nobody set (`make start MODEL=flash-next` with no
 `local.mk.example`, before any build. `make local-env-selftest` tests the
 lookup, the exports and the refusals in a throwaway repository.
 
-On Windows, from 0.11.3, `make` gives every recipe one compiler environment:
-the MSVC developer environment `vcvars64.bat` sets, imported once per tree into
-`.scratch/msvc-env.mk` (`VCVARS=<path>` names another `vcvars64.bat`) and
-exported from it. Two of its variables, `VCINSTALLDIR` and
-`VSCMD_ARG_TGT_ARCH`, are in the build fingerprints of the C dependencies
-(`onig_sys`, `esaxx-rs`, `ring`), so a cargo run with them and one without
-rebuild each other's builds, and everything above them. Under `make`, `build`,
-`test`, `check`, the GPU profile and `gpu-run` all have them, and
-`kernel/build.ps1` uses them instead of importing its own. A cargo command you
-run by hand has your shell's environment: from a plain shell it rebuilds those
-dependencies after a `make` run in the same target directory, and `make`
-rebuilds them after it. A Visual Studio update that removes the toolset the
-import names makes the next `make` import again; deleting the file does too.
-
 `make MODEL=flash-next` serves Qwen3.8-Flash-Next from its container in the
 directory `IGNIS_FLASH_NEXT_DIR` names (`ARTIFACT` names another).
 `make MODEL=image` serves the [image model](../api/images.md) from the
