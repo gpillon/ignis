@@ -375,6 +375,9 @@ pub fn prepare_model(config: &crate::config::Config, artifact: &std::path::Path)
         .unwrap_or(ModelFamily::Qwen38_27b);
     let config = fitted(config, family)?;
     let model = config.model.clone();
+    // GitHub #886: the speed options this model runs, said at every load of
+    // a text model, a start's and a switch's.
+    crate::config::speed_options::SpeedOptions::of(config.basis.resolution(), family).log();
 
     // The thinking budget's forced close (2026-09-24), in this model's own
     // tokens. A tokenizer that splits `</think>` leaves every budget inert:
@@ -533,7 +536,9 @@ pub fn load_model(prepared: PreparedModel) -> Result<LoadedModel, LoadError> {
         let eos = eos.ok_or(LoadError::EosMissing)?;
         let (scheduler, reserved, shape, adapted) =
             cuda_scheduler_for(&artifact, &model, family, eos, &config, item_bound, thinking_close)?;
-        (scheduler, Some(reserved), shape.max_context, adapted, shape.vision)
+        // GitHub #886: and the speed options it runs, for the metrics.
+        let speed_options = crate::config::speed_options::SpeedOptions::of(config.basis.resolution(), family);
+        (scheduler, Some(crate::metrics::LoadReservations { speed_options, ..reserved }), shape.max_context, adapted, shape.vision)
     };
     #[cfg(not(feature = "cuda"))]
     let (scheduler, reservations, max_context, adapted, vision) = {

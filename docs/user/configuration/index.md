@@ -5,7 +5,8 @@ sidebar:
   order: 1
 ---
 
-Every setting is one **field** in a **group** — `server`, `model`, `vram`,
+Every setting is one **field** in a **group** — `server`, `model`, `speed`
+([speed options](speed-options.md)), `vram`,
 `reuse`, `switch`, `spec`, `vision`, `media`, `image`, `speech`, `download`, `ngram`, `kv_disk`,
 `connector` ([the connector](../guides/connector.md#the-settings)) — and has the same name on every surface
 ([ADR 0046](../../adr/0046-one-declaration-per-config-field.md)):
@@ -23,7 +24,9 @@ json` gives the same list to a tool.) A bool's flag may stand bare
 (`--server-ui` is `--server-ui true`) or take its value (`--server-ui false`).
 
 **Precedence**, highest first: flag, env var, config file, profile, built-in
-default. An empty value is an unset one.
+default. An empty value is an unset one. From 0.11.3 `--speed-options on` sits
+between the config file and the profile for the options it turns on
+([speed options](speed-options.md)).
 
 **Per model.** A field several models take but want sized differently has a
 family-scoped variant beside it — `qwen38` for Qwen3.8-27B, `qwen38flashnext`
@@ -182,10 +185,12 @@ something to `--profile`, so such a profile could never be reached.
 `config generate` writes every resolved value as a value of the FILE, the
 profile's among them: a file generated under `auto` carries the numbers of the
 card class it was generated on, and a value in a file never adapts to the card
-that reads it. The one exception is the 27B's shape policy where a
+that reads it. Two exceptions: the 27B's shape policy where a
 profile gave it (`rtx5090`'s `mixed`), which the file leaves to the profile:
 a start from it takes the profile's again, the NVFP4 artifact's
-([speculative decoding](../concepts/speculative-decoding.md#where-a-draft-setting-counts)). Generate with `--profile none` for a file that does not depend on
+([speculative decoding](../concepts/speculative-decoding.md#where-a-draft-setting-counts));
+and from 0.11.3 each speed option you did not name, which the file leaves to
+the switch it writes ([speed options](speed-options.md)). Generate with `--profile none` for a file that does not depend on
 the card.
 
 **At runtime.** `GET /v1/config` shows the running configuration (fields
@@ -222,9 +227,11 @@ declarations as `ignis-server help --fields --format json`, minus the fields
 `GET /v1/config` hides; `?group=` and `?names=` (a comma list of
 `<group>.<field>` keys) ask for some of them. `GET /v1/config/origins` says where each value in force
 comes from, for the shared value and for each model family: the default, the
-profile, the card, the file, an env var, a flag or a live change, whether it
+profile, the card, the speed options' switch, the file, an env var, a flag or a live change, whether it
 was set for that family itself, and the flag, env var, file key or profile
-that set it, or the card that decided it (the prompt attention's integer band
-and the dense prefill on a card below compute capability 12.0).
+that set it, the card that decided it (the prompt attention's integer band
+and the dense prefill on a card below compute capability 12.0), or the
+switch's own spelling for an option `--speed-options on` turned on
+([speed options](speed-options.md)).
 A family's own value in the file or from a live change is the one a group
 change does not reach and a `null` removes.

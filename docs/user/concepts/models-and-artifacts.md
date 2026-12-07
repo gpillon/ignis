@@ -184,6 +184,11 @@ dropped with a log line when a switch moves to the other family
 
 ### Qwen4-35B-A3B
 
+Qwen4-35B-A3B is 0.11.3's first experiment: it loads, answers and is measured,
+and it may change in a later release, in its flags, its defaults and its
+numbers. The stable models are the 27B and Flash-Next, which an experiment's
+changes do not touch.
+
 From 0.11.3 ignis serves Qwen4-35B-A3B, as `qwen4-35b-a3b`, from its built-in
 catalog: `ignis-server model download qwen4-35b-a3b` fetches it, and
 `ignis-server --model-id qwen4-35b-a3b` loads it, fetching it first when it is

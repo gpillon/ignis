@@ -92,6 +92,8 @@ The metrics listener (on by default, keyless, on loopback) serves these in the P
 | `ignis_speech_queue_length` | gauge | Batch transcriptions waiting behind the one running. | on a server that has been asked for a transcription |
 | `ignis_speech_sessions_open` | gauge | Realtime transcription sessions open. | on a server that has been asked for a transcription |
 | `ignis_speech_transcriptions_total` | counter | Transcriptions ended, by executor and outcome. | on a server that has been asked for a transcription |
+| `ignis_speed_option_info` | gauge | Each speed option the loaded model takes, with value 1: `option` its field, `value` the value it runs, `state` on where that is the option's faster value, and `source` where it came from (`speed_options` for the switch, `default`, `profile`, `file`, `env`, `flag`, `patch`). | on a load of a model that takes a speed option, from its start |
+| `ignis_speed_options_switch` | gauge | The speed options' switch the loaded model was configured with (`speed.options`): 1 on, 0 off. | on a text model's load, from its start |
 | `ignis_structured_misses_total` | counter | Sampled tokens of a structured answer or a held tool call the grammar rejected, by type. | once a request held to a grammar (`response_format`, or a held tool's calls) has ended |
 | `ignis_structured_repair_seconds` | histogram | Time to repair one rejected token of a structured answer or a held tool call. | once a request held to a grammar (`response_format`, or a held tool's calls) has ended |
 | `ignis_structured_repairs_total` | counter | Rejected tokens sampled again under the grammar, by type. | once a request held to a grammar (`response_format`, or a held tool's calls) has ended |

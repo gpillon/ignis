@@ -2650,6 +2650,7 @@ mod tests {
             draft_positions: 0,
             drafter: None,
             drafter_file: None,
+            speed_options: Default::default(),
         });
         let mut telemetry = telemetry();
         telemetry.with_metrics(Arc::clone(&metrics));

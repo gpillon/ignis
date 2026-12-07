@@ -9,8 +9,13 @@
 //!
 //! ```text
 //! patch > <family>-flag > flag > <family>-env > env > <family>-config > config
-//!       > <family>-profile > profile > hardcoded default
+//!       > speed options' switch > <family>-profile > profile > hardcoded default
 //! ```
+//!
+//! The speed options' switch (GitHub #886) is no layer of raw values: on, it
+//! gives each option of [`super::speed_options::MEMBERS`] its "on" value on
+//! the models the option names, where no source the operator writes named the
+//! option's own field.
 //!
 //! The family scope is a tiebreaker *within* a source, never a source of
 //! its own: the command line wins whatever its scope, and inside any one
@@ -60,6 +65,10 @@ pub enum Source {
     Env,
     /// The config file (`<group>.<field>`, `<group>.<family>.<field>`).
     File,
+    /// The speed options' switch (`--speed-options on`, GitHub #886), which
+    /// turned on an option no operator source named, on a model the option
+    /// names. Not explicit: the operator named the switch, not the field.
+    SpeedOptions,
     /// The card, which decided a value no operator named: the band it runs
     /// where the field's default or a profile's value is one it cannot (GitHub
     /// #477). Not explicit, so a load's adaptation may still lower it.
@@ -81,13 +90,14 @@ impl Source {
     }
 
     /// As a load's log line names it: `patch`, `flag`, `env`, `file`,
-    /// `card`, `profile`, `default`.
+    /// `speed_options`, `card`, `profile`, `default`.
     pub fn as_str(self) -> &'static str {
         match self {
             Source::Patch => "patch",
             Source::Flag => "flag",
             Source::Env => "env",
             Source::File => "file",
+            Source::SpeedOptions => "speed_options",
             Source::Card => "card",
             Source::Profile => "profile",
             Source::Default => "default",
@@ -464,7 +474,8 @@ fn window_of_another_drafter(resolution: &Resolution) -> bool {
 }
 
 fn resolve_once(sources: &Sources, family: Option<ModelFamily>, fit: Fit) -> Result<Resolution, ConfigError> {
-    let resolver = Resolver { sources, family, fit, origins: RefCell::default(), dropped: RefCell::default() };
+    let mut resolver = Resolver { sources, family, fit, origins: RefCell::default(), dropped: RefCell::default(), speed_options: None };
+    resolver.speed_options = resolver.speed_options_switch()?;
     let mut settings = Settings::resolve(&resolver)?;
     let mut origins = resolver.origins.into_inner();
     decide_by_card(sources, &mut settings, &mut origins);
@@ -520,9 +531,22 @@ pub struct Resolver<'a> {
     fit: Fit,
     origins: RefCell<BTreeMap<(&'static str, &'static str), Origin>>,
     dropped: RefCell<Vec<String>>,
+    /// The spelling the speed options' switch came under, while it is on
+    /// (GitHub #886): read before any field, so a member resolves by it
+    /// whatever group it is declared in.
+    speed_options: Option<String>,
 }
 
 impl Resolver<'_> {
+    /// The speed options' switch (GitHub #886): its spelling when it is on,
+    /// `None` when it is off.
+    fn speed_options_switch(&self) -> Result<Option<String>, ConfigError> {
+        let meta = super::speed_options::switch();
+        let on = self.field::<super::kind::Bool>(meta, super::schema::SpeedGroup::default().options)?;
+        let spelling = || self.origins.borrow().get(&(meta.group, meta.name)).map_or_else(|| meta.flag(), |origin| origin.spelling.clone());
+        Ok(on.then(spelling))
+    }
+
     /// `meta`'s value: the first candidate in precedence order, parsed and
     /// validated by kind `K`, or `default`. The error names the spelling the
     /// winning candidate arrived under.
@@ -566,6 +590,19 @@ impl Resolver<'_> {
                 return Ok(default);
             }
             self.record(meta, source, candidate, scoped, at_default);
+            return Ok(value);
+        }
+        // GitHub #886: the switch turns on an option no operator source
+        // named, on the models the option names and the cards that run it:
+        // above a profile's value and the default, which never name an
+        // option the operator chose.
+        let member = self.speed_options.as_ref().and(self.family).and_then(|family| super::speed_options::member_for(meta, family));
+        if let Some(member) = member.filter(|member| (member.runs_on)(sources.card.as_ref())) {
+            let switch = self.speed_options.clone().expect("on");
+            let candidate = Candidate { raw: member.on.to_owned(), spelling: switch };
+            let value = parse_candidate::<K>(meta, &candidate)?;
+            let at_default = value == default;
+            self.record(meta, Source::SpeedOptions, &candidate, false, at_default);
             return Ok(value);
         }
         // A profile is a default, never an override: a value of it the

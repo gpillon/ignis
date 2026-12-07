@@ -431,6 +431,10 @@ pub(crate) enum OriginSource {
     Env,
     /// The card, which decided a value no one named: the band it runs.
     Card,
+    /// The speed options' switch (`--speed-options on`, GitHub #886), which
+    /// turned on an option no one named.
+    #[serde(rename = "speed_options")]
+    SpeedOptions,
     /// A command-line flag.
     Flag,
     /// A `PATCH /v1/config` since the server started.
@@ -445,6 +449,7 @@ impl From<Source> for OriginSource {
             Source::Env => Self::Env,
             Source::File => Self::File,
             Source::Card => Self::Card,
+            Source::SpeedOptions => Self::SpeedOptions,
             Source::Profile => Self::Profile,
             Source::Default => Self::Default,
         }
@@ -499,7 +504,7 @@ fn visible_origins(config: &Config) -> Vec<OriginRow> {
         // definition; the operator chose the profile, by name.
         let spelling = match (source, origin) {
             (Source::Profile, _) => Some(profile.clone()),
-            (Source::Flag | Source::Env | Source::File | Source::Card, Some(origin)) => Some(origin.spelling.clone()),
+            (Source::Flag | Source::Env | Source::File | Source::Card | Source::SpeedOptions, Some(origin)) => Some(origin.spelling.clone()),
             _ => None,
         };
         let scoped = origin.is_some_and(|origin| origin.scoped);
@@ -522,7 +527,7 @@ fn visible_origins(config: &Config) -> Vec<OriginRow> {
     tag = "config",
     operation_id = "get_config_origins",
     summary = "Where each configuration value comes from",
-    description = "One row per field `GET /v1/config` shows and per scope: `scope: null` for the shared value (the group key), then one row per model family that takes the field (`qwen38`, `qwen38flashnext`, `qwen435ba3b`). `source` is where the value in force in that scope comes from: `default` (the hardcoded default), `profile` (the hardware profile in use, a default and never an override), `card` (the card the start read, which decided a value no one named: the prompt attention's FP16 band on a card below compute capability 12.0), `file` (the config file), `env`, `flag`, or `live` (a `PATCH /v1/config` since the server started). `scoped` is true when the value was set for that family itself — a family section of the file or of the profile, a `--<family>-…` flag, an `IGNIS_<FAMILY>_…` env var, a live family value. `spelling` names where, as the startup log does: the flag, the env var, the file key and the file's path, the profile's name, or the card's name and compute capability; it is absent for a default and a live change.\n\nThe value each row describes is the one `GET /v1/config` shows in that scope: one resolution decides both. A family's own value from the file or a live change (`scoped`, `source` `file` or `live`) is the operator's: a patched group value does not reach that family, and a `null` in the family's section removes it. A family's value from a profile, a flag or an env var is not removed by a `null`: a patched group value replaces it while the server runs, and a flag or an env var takes it back at the next start (`shadowed_at_restart` says so).\n\nAnswers during a model switch, showing the configuration still running.",
+    description = "One row per field `GET /v1/config` shows and per scope: `scope: null` for the shared value (the group key), then one row per model family that takes the field (`qwen38`, `qwen38flashnext`, `qwen435ba3b`). `source` is where the value in force in that scope comes from: `default` (the hardcoded default), `profile` (the hardware profile in use, a default and never an override), `card` (the card the start read, which decided a value no one named: the prompt attention's FP16 band on a card below compute capability 12.0), `speed_options` (the speed options' switch, `speed.options` on, which turned on an option of the group that no source named: from 0.11.3), `file` (the config file), `env`, `flag`, or `live` (a `PATCH /v1/config` since the server started). `scoped` is true when the value was set for that family itself — a family section of the file or of the profile, a `--<family>-…` flag, an `IGNIS_<FAMILY>_…` env var, a live family value. `spelling` names where, as the startup log does: the flag, the env var, the file key and the file's path, the profile's name, the card's name and compute capability, or the spelling the switch was set by; it is absent for a default and a live change.\n\nThe value each row describes is the one `GET /v1/config` shows in that scope: one resolution decides both. A family's own value from the file or a live change (`scoped`, `source` `file` or `live`) is the operator's: a patched group value does not reach that family, and a `null` in the family's section removes it. A family's value from a profile, a flag or an env var is not removed by a `null`: a patched group value replaces it while the server runs, and a flag or an env var takes it back at the next start (`shadowed_at_restart` says so).\n\nAnswers during a model switch, showing the configuration still running.",
     responses(
         (status = 200, description = "Each visible field's origin, shared value first, then each family's.", body = OriginList),
         (status = 401, description = "The server was started with an API key and the request carried no matching bearer token.", body = ApiError),
@@ -1028,6 +1033,63 @@ mod tests {
         assert!(reloads(&running, json!({ "server": { "request_timeout": 60 }, "reuse": { "qwen38flashnext": { "prompt": false }, "prompt": false } })));
         let own = running.with_patch(&read_patch(&json!({ "reuse": { "qwen38": { "kv_host_pool_bytes": "4G" } } })).unwrap()).unwrap();
         assert!(!reloads(&own, json!({ "reuse": { "kv_host_pool_bytes": "1G" } })), "a group value the running family overrides");
+    }
+
+    /// GitHub #880: Qwen4-35B-A3B's prompt activations are shown in its
+    /// section of `GET /v1/config` at BF16, and FP8 is a reload: the load
+    /// plans the prefill scratch that holds a chunk's FP8 activations.
+    #[test]
+    fn the_prefill_dense_activations_are_shown_and_reload() {
+        let running = config(&["--profile", "none"]).for_family(ModelFamily::Qwen4_35bA3b).unwrap();
+        let document = visible_document(&running);
+        assert_eq!(document["model"]["qwen435ba3b"]["prefill_dense_activations"], "bf16", "{document}");
+        let reloads = |body: Value| needs_reload(&running, &running.with_patch(&read_patch(&body).unwrap()).unwrap());
+        assert!(reloads(json!({ "model": { "qwen435ba3b": { "prefill_dense_activations": "fp8" } } })));
+        assert!(!reloads(json!({ "model": { "qwen435ba3b": { "prefill_dense_activations": "bf16" } } })), "the value already running");
+        let refused = running.with_patch(&read_patch(&json!({ "model": { "qwen435ba3b": { "prefill_dense_activations": "int8" } } })).unwrap());
+        assert!(refused.is_err_and(|e| e.0.contains("prefill_dense_activations") && e.0.contains("int8")));
+    }
+
+    /// GitHub #886: `GET /v1/config` shows the speed options' switch and
+    /// each option's value in force in its model's section, and
+    /// `GET /v1/config/origins` names the switch as the source of a value it
+    /// gave, by the spelling it was set by; the 27B's and Flash-Next's rows
+    /// of nothing are touched.
+    #[test]
+    fn the_speed_options_switch_and_each_options_state_are_shown_with_their_source() {
+        let running = config(&["--profile", "none", "--speed-options", "on"]).for_family(ModelFamily::Qwen4_35bA3b).unwrap();
+        let document = visible_document(&running);
+        assert_eq!(document["speed"]["options"], true, "{document}");
+        assert_eq!(document["model"]["qwen435ba3b"]["prefill_dense_activations"], "fp8", "{document}");
+        assert_eq!(visible_document(&config(&["--profile", "none"]))["speed"]["options"], false);
+        let origins = serde_json::to_value(visible_origins(&running)).unwrap();
+        let row = |key: &str, scope: Option<&str>| {
+            origins.as_array().unwrap().iter().find(|row| row["key"] == key && row["scope"].as_str() == scope).cloned().unwrap()
+        };
+        let option = row("model.prefill_dense_activations", Some("qwen435ba3b"));
+        assert_eq!((option["source"].as_str(), option["spelling"].as_str()), (Some("speed_options"), Some("--speed-options")), "{option}");
+        assert_eq!(row("speed.options", None)["source"], "flag");
+        let named = config(&["--profile", "none", "--speed-options", "on", "--model-prefill-dense-activations", "bf16"]);
+        let named = serde_json::to_value(visible_origins(&named.for_family(ModelFamily::Qwen4_35bA3b).unwrap())).unwrap();
+        let held = named.as_array().unwrap().iter().find(|row| row["key"] == "model.prefill_dense_activations").cloned().unwrap();
+        assert_eq!(held["source"], "flag", "its own field wins: {held}");
+    }
+
+    /// GitHub #886: the switch changed live reloads the loaded model where it
+    /// changes what that model runs, and is a live change where the model
+    /// takes none of the options.
+    #[test]
+    fn the_speed_options_switch_reloads_only_a_model_that_takes_an_option() {
+        let reloads = |family: ModelFamily, body: Value| {
+            let running = config(&["--profile", "none"]).for_family(family).unwrap();
+            needs_reload(&running, &running.with_patch(&read_patch(&body).unwrap()).unwrap())
+        };
+        assert!(reloads(ModelFamily::Qwen4_35bA3b, json!({ "speed": { "options": true } })));
+        assert!(!reloads(ModelFamily::Qwen4_35bA3b, json!({ "speed": { "options": false } })), "the value already running");
+        assert!(!reloads(ModelFamily::Qwen38_27b, json!({ "speed": { "options": true } })), "the 27B takes none");
+        assert!(!reloads(ModelFamily::FlashNext, json!({ "speed": { "options": true } })), "Flash-Next takes none");
+        let held = config(&["--profile", "none", "--model-prefill-dense-activations", "bf16"]).for_family(ModelFamily::Qwen4_35bA3b).unwrap();
+        assert!(!needs_reload(&held, &held.with_patch(&read_patch(&json!({ "speed": { "options": true } })).unwrap()).unwrap()), "held off by its own flag");
     }
 
     /// GitHub #869: Qwen4-35B-A3B's draft length's rows and its draft

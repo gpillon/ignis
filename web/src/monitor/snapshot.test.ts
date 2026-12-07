@@ -312,6 +312,29 @@ ignis_tool_calls_total{outcome="cut"} 1
     ]);
   });
 
+  // GitHub #886: the speed options, from the load on: the switch on a text model's load, one series per option the model takes.
+  it("reads the speed options' switch and each option the model takes, and none from a server that does not say them", () => {
+    const text = `${IGNIS_EXPOSITION}ignis_speed_options_switch 1
+ignis_speed_option_info{option="model.prefill_dense_activations",value="fp8",state="on",source="speed_options"} 1
+ignis_speed_option_info{option="model.dense_decode_bits",value="8",state="off",source="flag"} 1
+`;
+    const s = readSnapshot(parseExposition(text));
+    expect(s.unknown).toEqual([]);
+    expect(s.speedOptions).toEqual({
+      switch: true,
+      options: [
+        { option: "model.prefill_dense_activations", value: "fp8", on: true, source: "speed_options" },
+        { option: "model.dense_decode_bits", value: "8", on: false, source: "flag" },
+      ],
+    });
+    const none = readSnapshot(parseExposition(`${IGNIS_EXPOSITION}ignis_speed_options_switch 0\n`));
+    expect(none.speedOptions).toEqual({ switch: false, options: [] });
+    expect(readSnapshot(parseExposition(IGNIS_EXPOSITION)).speedOptions).toBeNull();
+    const stray = readSnapshot(parseExposition(`${text}ignis_speed_option_info{option="model.x",value="1",state="half",source="flag"} 1\n`));
+    expect(stray.unknown).toEqual([{ name: "ignis_speed_option_info", labels: { option: "model.x", value: "1", state: "half", source: "flag" }, value: 1 }]);
+    expect(stray.speedOptions?.options).toHaveLength(2);
+  });
+
   // Spec speech/02: the speech families, once the speech model was asked for a transcription.
   it("reads the speech model's transcriptions, all in the contract, and none from a server that never transcribed", () => {
     const s = readSnapshot(parseExposition(SPEECH_EXPOSITION));

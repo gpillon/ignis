@@ -3,6 +3,7 @@ import { type CounterPick, increaseOver, type Point, rollingRate, windowHistogra
 import { histogramMean, histogramQuantile } from "./quantile.ts";
 import {
   type Drafter,
+  type SpeedOptions,
   EXPERT_CLASSES,
   EXPERT_PHASES,
   type ExpertClass,
@@ -353,6 +354,8 @@ export type Dashboard = {
   ngram: Ngram | null;
   /** Null until a verify round ran: a load without speculation. */
   speculation: Speculation | null;
+  /** The speed options on the loaded model, as the last scrape says them (GitHub #886); null where it says none. */
+  speedOptions: SpeedOptions | null;
   /** Null until the image model admitted a job: a text-only server. */
   images: Images | null;
   /** Null until the speech model was asked for a transcription. */
@@ -558,6 +561,7 @@ export function deriveDashboard(points: Point[], windowMs: number): Dashboard | 
     experts: last.experts ? deriveExperts(points, from) : null,
     ngram: last.ngram ? deriveNgram(points, from) : null,
     speculation: last.speculation ? deriveSpeculation(points, from) : null,
+    speedOptions: last.speedOptions,
     images: last.images
       ? {
           jobs: {

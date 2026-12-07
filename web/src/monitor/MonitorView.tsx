@@ -44,6 +44,7 @@ import {
   type RetainedTier,
   SLOT_SKIP_REASONS,
   type SlotSkipReason,
+  type SpeedOptions,
   TOOL_CALL_VIOLATIONS,
   type ToolCallViolation,
   type VramLine,
@@ -274,6 +275,9 @@ function Board({ dash, state }: { dash: Dashboard; state: MonitorState }) {
 
       {/* GitHub #307: only once a verify round ran -- a load without speculation shows nothing of it. */}
       {dash.speculation && <SpeculationCard speculation={dash.speculation} win={win} />}
+
+      {/* GitHub #886: from a text model's load on -- a server that does not say them shows nothing of them. */}
+      {dash.speedOptions && <SpeedOptionsCard speed={dash.speedOptions} />}
 
       {/* GitHub #330: only once the loop guard watched a request or the thinking budget closed a reasoning. */}
       {dash.reasoning && <ReasoningCard reasoning={dash.reasoning} win={win} />}
@@ -1168,6 +1172,39 @@ function SpeculationCard({ speculation, win }: { speculation: Speculation; win: 
         ]}
       />
       {positions.length > 0 && <Figures items={positions} />}
+    </Card>
+  );
+}
+
+/** Where a speed option's value came from, as the card says it (GitHub #886); a source not listed is shown as the server names it. */
+const SPEED_SOURCE_LABEL: Record<string, string> = {
+  speed_options: "by the switch",
+  default: "by default",
+  card: "by the card",
+  profile: "by the profile",
+  file: "by the config file",
+  env: "by an env var",
+  flag: "by a flag",
+  patch: "by a live change",
+};
+
+/** The speed options on the loaded model (GitHub #886): the switch, and each option the model takes, on or off and set by what. */
+function SpeedOptionsCard({ speed }: { speed: SpeedOptions }) {
+  const on = speed.options.filter((option) => option.on).length;
+  return (
+    <Card title="Speed options" subtitle="Options that make the model faster and move the bits of its answers · from its load">
+      <dl className="grid grid-cols-2 gap-x-4 gap-y-2.5 text-sm">
+        <Row label="Switch" value={speed.switch ? "On" : "Off"} />
+        <Row label="Options" value={speed.options.length === 0 ? "None for this model" : `${on} of ${speed.options.length} on`} />
+        {speed.options.map((option) => (
+          <Row
+            key={option.option}
+            label={option.option}
+            value={`${option.on ? "On" : "Off"}, ${option.value}, ${SPEED_SOURCE_LABEL[option.source] ?? option.source}`}
+          />
+        ))}
+      </dl>
+      {!speed.switch && on < speed.options.length && <p className="text-[11px] text-ash">--speed-options on turns them on</p>}
     </Card>
   );
 }

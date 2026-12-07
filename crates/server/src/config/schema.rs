@@ -31,7 +31,7 @@ use std::path::PathBuf;
 
 use ignis_core::compute::ModelFamily;
 use ignis_core::ngram_cache::CacheLocation;
-use ignis_core::{DraftRule, ExceptionWeightsSetting, KvFormat, PrefillAttention, PrefillLinear, RopeSetting};
+use ignis_core::{DraftRule, ExceptionWeightsSetting, KvFormat, PrefillAttention, PrefillDenseActivations, PrefillLinear, RopeSetting};
 use serde_json::{Map, Value};
 
 use super::field::{Applicability, Attr, FieldMeta, Validator};
@@ -223,6 +223,7 @@ pub fn field(group: &str, name: &str) -> Option<&'static FieldMeta> {
 
 const ALL: Applicability = Applicability::AllFamilies;
 const QWEN38_ONLY: Applicability = Applicability::Only(&[ModelFamily::Qwen38_27b]);
+const QWEN4_ONLY: Applicability = Applicability::Only(&[ModelFamily::Qwen4_35bA3b]);
 /// The models with routed experts and an n-gram table ([`ModelFamily::WITH_EXPERTS`]).
 const EXPERT_MODELS: Applicability = Applicability::Only(ModelFamily::WITH_EXPERTS);
 /// The models with a vision tower ([`ModelFamily::WITH_VISION`]).
@@ -375,6 +376,19 @@ config_group! {
         /// tensor, so the field changes nothing there; Flash-Next has none.
         exception_weights: ExceptionWeightsKind = ExceptionWeightsSetting::default(), Validator::OneOf(&ExceptionWeightsSetting::NAMES), QWEN38_ONLY,
             [Visible, Patchable, ReloadRequired];
+        /// The activations Qwen4-35B-A3B's prompt chunks feed their dense
+        /// FP8 matrices (GitHub #880): `bf16`, the default, or `fp8`, each
+        /// call's activations quantized per token to FP8 and multiplied on
+        /// the FP8 tensor cores, on the matrices where that runs faster (the
+        /// GDN's qkv, z and out projections and the attention's q and o, on
+        /// a chunk of 512 tokens or more). `fp8` moves the prompt's bits,
+        /// and with them the answer's; the decode and verify rounds, the MTP
+        /// head and the shared expert keep BF16 either way. It runs on a
+        /// card of compute capability 12.0 (the RTX 50 and RTX PRO cards),
+        /// and the load refuses it on any other by name. The 27B and
+        /// Flash-Next refuse a named value.
+        prefill_dense_activations: PrefillDenseActivationsKind = PrefillDenseActivations::default(),
+            Validator::OneOf(&PrefillDenseActivations::NAMES), QWEN4_ONLY, [Visible, Patchable, ReloadRequired];
         /// The prefill chunk width, in tokens, while a lane is decoding.
         prefill_chunk: Tokens = super::DEFAULT_PREFILL_CHUNK, Validator::MultipleOf(super::PREFILL_CHUNK_ALIGNMENT as u64), ALL,
             [Visible, Patchable, ReloadRequired, Scoped];
@@ -566,6 +580,28 @@ config_group! {
         /// (64 tokens).
         adapt_context_step: Tokens = super::DEFAULT_ADAPT_CONTEXT_STEP, Validator::MultipleOf(ignis_core::KV_PAGE_TOKENS as u64),
             QWEN38_ONLY, [Visible, Patchable, ReloadRequired];
+    }
+}
+
+config_group! {
+    /// The speed options (GitHub #886): one switch for the options that make
+    /// a model faster and move the bits of its answers.
+    SpeedGroup = "speed" {
+        /// Turns on every speed option: an option that makes a model faster
+        /// and moves the bits of its answers, each measured against the
+        /// original model and off by default (the guide's speed options page
+        /// lists them, with their gain and their price). Off, the default,
+        /// runs every model as it runs without the switch. On, every option
+        /// its own field leaves unset runs at its faster value on the models
+        /// it names, on a card that runs it (elsewhere it keeps its own
+        /// value); an option's own field, from a flag, the environment, the
+        /// config file or a live change, wins over the switch, its default
+        /// value included. A model that takes no option runs as it does with
+        /// the switch off. The load's `ignis.config.speed_options` line names
+        /// each option's state, and `GET /v1/config/origins` names
+        /// `speed_options` as the source of a value the switch gave. A change
+        /// reloads the model only where it changes what the loaded model runs.
+        options: Bool = false, NO_RULE, ALL, [Visible, Patchable];
     }
 }
 
@@ -1363,6 +1399,8 @@ settings! {
     server: ServerGroup,
     /// The model and its load shape.
     model: ModelGroup,
+    /// The speed options' switch.
+    speed: SpeedGroup,
     /// Device memory.
     vram: VramGroup,
     /// Prompt reuse and KV-RAM.
@@ -1420,6 +1458,7 @@ mod tests {
         let groups: Vec<(&str, Vec<String>)> = vec![
             (ServerGroup::NAME, debug_field_names(&ServerGroup::default())),
             (ModelGroup::NAME, debug_field_names(&ModelGroup::default())),
+            (SpeedGroup::NAME, debug_field_names(&SpeedGroup::default())),
             (VramGroup::NAME, debug_field_names(&VramGroup::default())),
             (ReuseGroup::NAME, debug_field_names(&ReuseGroup::default())),
             (SwitchGroup::NAME, debug_field_names(&SwitchGroup::default())),
@@ -1450,14 +1489,14 @@ mod tests {
 
     /// The eleven groups spec config-v2/01 §Groups names, the image
     /// model's (spec image-model/05), the speech model's (spec speech/02),
-    /// the diarizer's (spec speech/08) and the connector's (spec #656), no
-    /// more.
+    /// the diarizer's (spec speech/08), the connector's (spec #656) and the
+    /// speed options' (GitHub #886), no more.
     #[test]
     fn the_groups_are_the_specs() {
         let names: Vec<&str> = GROUPS.iter().map(|(name, _)| *name).collect();
         assert_eq!(
             names,
-            ["server", "model", "vram", "reuse", "switch", "spec", "vision", "media", "image", "speech", "diarizer", "download", "ngram", "kv_disk", "connector"]
+            ["server", "model", "speed", "vram", "reuse", "switch", "spec", "vision", "media", "image", "speech", "diarizer", "download", "ngram", "kv_disk", "connector"]
         );
     }
 
@@ -1623,6 +1662,7 @@ mod tests {
         }
         assert_eq!(names("model", "prefill_attention"), PrefillAttention::NAMES.to_vec());
         assert_eq!(names("model", "exception_weights"), ExceptionWeightsSetting::NAMES.to_vec());
+        assert_eq!(names("model", "prefill_dense_activations"), vec!["bf16", "fp8"]);
         for name in names("spec", "backend") {
             assert!(SpecBackend::parse(name).is_ok(), "{name}");
         }

@@ -312,7 +312,15 @@ pub struct Build {
     /// them, or why it has none: how its rounds' graphs share the GPU's time.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub traces: BTreeMap<String, Result<KernelShares, String>>,
+    /// GitHub #886: the place in [`Record::builds`] of the build this one is,
+    /// started with the speed options on ([`SPEED_OPTIONS_WORDS`]): what its
+    /// figures are held against. `None` for a build run exact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_options_of: Option<usize>,
 }
+
+/// GitHub #886: the words that start a build with every speed option on.
+pub const SPEED_OPTIONS_WORDS: [&str; 2] = ["--speed-options", "on"];
 
 pub const SCHEMA: &str = "ignis-qwen4-compare/1";
 
@@ -368,6 +376,9 @@ pub struct Options {
     /// Say which kernels share the GPU's time, from a launch a build under the
     /// profiler.
     pub kernels: bool,
+    /// GitHub #886: the last build is the one before it started with the
+    /// speed options on ([`SPEED_OPTIONS_WORDS`]), the comparison's second way.
+    pub speed_options: bool,
 }
 
 impl Options {
@@ -388,6 +399,7 @@ impl Options {
             agent_trace,
             agent_requests: 6,
             kernels: true,
+            speed_options: false,
         }
     }
 
@@ -494,7 +506,15 @@ pub fn run(opts: &Options, servers: &mut dyn Servers) -> Record {
         smoke: opts.smoke,
         long_tokens: opts.long_tokens,
         agent_requests: agent.as_ref().map(Vec::len).map_err(String::clone),
-        builds: opts.builds.iter().map(|(name, server)| Build { name: name.clone(), server: server.clone(), kernels: None, no_kernels: None, traces: BTreeMap::new() }).collect(),
+        builds: opts
+            .builds
+            .iter()
+            .enumerate()
+            .map(|(i, (name, server))| {
+                let speed_options_of = (opts.speed_options && i + 1 == opts.builds.len()).then(|| i.checked_sub(1)).flatten();
+                Build { name: name.clone(), server: server.clone(), kernels: None, no_kernels: None, traces: BTreeMap::new(), speed_options_of }
+            })
+            .collect(),
         starts: Vec::new(),
     };
     let save = |record: &mut Record| {
@@ -510,6 +530,10 @@ pub fn run(opts: &Options, servers: &mut dyn Servers) -> Record {
             if record.starts.iter().any(|s| s.build == build && s.drafting == arm.drafting && s.skipped.is_some()) {
                 continue;
             }
+            // GitHub #886: a build older than the speed options refuses their switch, whatever it drafts with.
+            if record.starts.iter().any(|s| s.build == build && s.skipped.as_deref().is_some_and(names_the_switch)) {
+                continue;
+            }
             let dir = opts.out.join(format!("{}-{}-{}", arm.dir(), turn + 1, opts.builds[build].0));
             say(&format!("{}, {}, start {}", opts.builds[build].0, arm.name(), turn + 1));
             let start = measure(opts, servers, build, arm, &dir, &agent);
@@ -519,6 +543,12 @@ pub fn run(opts: &Options, servers: &mut dyn Servers) -> Record {
     }
     for build in 0..opts.builds.len() {
         let Some(budget) = budget_drafting(&record, build).filter(|_| opts.kernels) else { continue };
+        // GitHub #886: the smallest run starts its second way once, and not under the profiler.
+        if opts.smoke && record.builds[build].speed_options_of.is_some() {
+            record.builds[build].no_kernels = Some("the smallest run does not start the speed options' way under the profiler".to_string());
+            save(&mut record);
+            continue;
+        }
         // A build without the clock has no budget to split.
         let of_build = || record.starts.iter().filter(|s| s.build == build);
         if of_build().all(|s| s.writing.is_empty() && s.reading.is_empty() && s.short.is_empty()) {
@@ -609,7 +639,7 @@ fn measure(opts: &Options, servers: &mut dyn Servers, build: usize, arm: Arm, di
             }
             Client::new(&launched, dir).measure(opts, agent, &mut start);
         }
-        Err(e) => match refused_drafter(dir).filter(|_| drafting == Drafting::Dflash2) {
+        Err(e) => match refused_drafter(dir).filter(|_| drafting == Drafting::Dflash2).or_else(|| refused_switch(dir)) {
             Some(refusal) => start.skipped = Some(refusal),
             None => start.errors.push(e),
         },
@@ -625,6 +655,17 @@ fn refused_drafter(dir: &Path) -> Option<String> {
     let names = |text: &str| text.to_ascii_lowercase().contains("dflash2");
     let logged = crate::qwen4::events(&read("server.log")).into_iter().find_map(|(_, attributes)| attributes["error"].as_str().filter(|e| names(e)).map(str::to_string));
     logged.or_else(|| read("server.log.err").lines().find(|l| names(l)).map(|l| l.trim().to_string()))
+}
+
+/// GitHub #886: a server's refusal of the speed options' switch, a build older
+/// than it: the line of its standard error that names it.
+fn refused_switch(dir: &Path) -> Option<String> {
+    let err = std::fs::read_to_string(dir.join("server.log.err")).unwrap_or_default();
+    err.lines().find(|line| names_the_switch(line)).map(|line| line.trim().to_string())
+}
+
+fn names_the_switch(text: &str) -> bool {
+    text.contains(SPEED_OPTIONS_WORDS[0])
 }
 
 /// The n-gram rows the load held in RAM, from its `ignis.ngram.hot_rows` event.
@@ -882,9 +923,53 @@ mod tests {
             smoke: false,
             long_tokens: 8192,
             agent_requests: Ok(6),
-            builds: ["A", "B"].map(|name| Build { name: name.to_string(), server: format!("{name}.exe"), kernels: None, no_kernels: None, traces: BTreeMap::new() }).to_vec(),
+            builds: ["A", "B"]
+                .map(|name| Build { name: name.to_string(), server: format!("{name}.exe"), kernels: None, no_kernels: None, traces: BTreeMap::new(), speed_options_of: None })
+                .to_vec(),
             starts,
         }
+    }
+
+    /// GitHub #886: the last build again with the speed options on has a
+    /// column of its own, held against the build it is of; its answers, whose
+    /// bits the options move, are held to its own no drafting's alone.
+    #[test]
+    fn the_speed_options_way_has_its_own_column_held_against_the_build_it_is_of() {
+        let mut starts = Vec::new();
+        for (build, writing, sha) in [(0, 100.0, "aa"), (1, 110.0, "aa"), (2, 130.0, "ff"), (2, 132.0, "ff"), (1, 112.0, "aa"), (0, 104.0, "aa")] {
+            starts.push(answered(start(build, writing, 1.0), Drafting::Mtp, &[("code 1", sha)]));
+            starts.push(answered(start(build, writing, 1.0), Drafting::Off, &[("code 1", sha)]));
+        }
+        let mut record = record(starts);
+        let twin = Build { name: "B-speed-options".to_string(), server: "B.exe with --speed-options on".to_string(), speed_options_of: Some(1), ..record.builds[1].clone() };
+        record.builds.push(twin);
+        let table = figures(&record, Drafting::Mtp.into());
+        let rows: Vec<&str> = table.lines().collect();
+        assert_eq!(rows[2], "| measure | A | B | B-speed-options | B against A | B-speed-options against B |");
+        assert_eq!(rows[3], "|---|--:|--:|--:|--:|--:|");
+        assert!(rows[4].starts_with("| writing code, tok/s | 102.0 (3.9%) | 111.0 (1.8%) | 131.0 (1.5%) | **faster**, +8.8% | **faster**, +18.0% |"), "{table}");
+        let text = render(&record);
+        assert!(!text.contains("ANSWERS DIFFER"), "the speed options move bits by design: {text}");
+        assert!(text.contains("Answers identical to the baseline's (its first start), each request sent alone at temperature 0: A 1 of 1; B 2 of 2.\n"), "{text}");
+        assert!(text.contains("no drafting's (the build's own first start without drafting), each request sent alone at temperature 0: A 2 of 2; B 2 of 2; B-speed-options 2 of 2.\n"), "{text}");
+        // A record saved before #886 has no such build.
+        let older: Build = serde_json::from_str(r#"{"name":"A","server":"A.exe","kernels":null,"no_kernels":null}"#).unwrap();
+        assert_eq!(older.speed_options_of, None);
+    }
+
+    /// GitHub #886: a build older than the switch refuses it at its start, by
+    /// the flag, which skips its starts with the refusal rather than failing
+    /// the run; a start that failed otherwise is not that refusal.
+    #[test]
+    fn a_build_older_than_the_switch_is_skipped_with_its_refusal() {
+        let dir = std::env::temp_dir().join(format!("ignis-bench-qwen4-switch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let refusal = "error: unrecognized flag `--speed-options` (`ignis-server help --fields` lists every one)";
+        std::fs::write(dir.join("server.log.err"), format!("\n{refusal}\n")).unwrap();
+        assert_eq!(refused_switch(&dir).as_deref(), Some(refusal));
+        std::fs::write(dir.join("server.log.err"), "error: the artifact is not there\n").unwrap();
+        assert_eq!(refused_switch(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -46,6 +46,7 @@ arrow keys once focused.
 | **In use now** | KV pool pages, the KV-RAM arena, KV-disk and retained slots, each against its bound | pool, arena and slot gauges |
 | **Retained state** | Tokens reused, hits, misses, spills, discards and restores, per tier and kind | `ignis_retained_*` |
 | **Speculation** | From 0.11.3 the drafter the loaded model runs (DFlash2 or its MTP head), then acceptance, tokens per verify round, the share of verify rounds run at the extended shape and the share run in mixed rounds, each counted on each request's rounds (one mixed round of four requests counts four), when the server prints them, how often each draft position is kept, for as many positions as the load drafts (7, or up to 15 on a DFlash2 load of the 27B) | `ignis_speculative_*` |
+| **Speed options** | From 0.11.3, on a text model's load: the speed options' switch, how many of the options the model takes are on, and each by its field, on or off, the value it runs and what set it (the switch, its default, the card, the profile, the config file, an env var, a flag or a live change) ([speed options](../configuration/speed-options.md)) | `ignis_speed_options_switch`, `ignis_speed_option_info` |
 | **Reasoning** | Turns the loop guard saw loop, tokens taken back, closes the thinking budget forced | `ignis_loop_guard_*`, `ignis_thinking_forced_closes_total` |
 | **Structured output** | Requests held to a grammar (an answer under `response_format`, or a held tool's calls), the sampled tokens it rejected, the repairs, and the median and p95 time of a repair | `ignis_structured_*` |
 | **Tool calls** | The tool calls the model wrote, checked against their tools' parameters: valid, invalid, dropped (a block that did not parse), the share that failed, the invalid ones by kind, strict tools outside OpenAI's strict subset, string values the parser split at a tag inside them, dropping text after it, and the calls with a key the switch at `held` would close: a parameter an open object does not declare | `ignis_tool_*` |
@@ -57,7 +58,7 @@ arrow keys once focused.
 | **Scraper** | This browser's own polling: interval, round trip, history, restarts seen | |
 | **All series** | Every sample of the last scrape as a table, and the raw exposition | |
 
-Panels appear when their series do: Speculation after the first verify round,
+Panels appear when their series do: Speculation after the first verify round, Speed options once a text model has loaded,
 Reasoning once the loop guard has watched a request, Structured output once a request held to a grammar ended, Tool calls once the
 model wrote a call (or a strict tool came outside the strict subset), Image jobs after the
 image model ran one, Transcriptions after the speech model was first asked, Expert residency on a Flash-Next load. Every metric, with

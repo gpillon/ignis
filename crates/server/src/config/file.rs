@@ -484,16 +484,41 @@ pub fn effective_document(config: &Config) -> Value {
 /// [`effective_document`] without the shape policy a profile gives the 27B.
 /// That policy is the profile's own (`rtx5090`'s `mixed` is the NVFP4
 /// body's, ADR 0106), and a file value would read back as the operator's;
-/// the start reading the file takes it from the profile again. The document
-/// `GET /v1/config` and `config print` show keeps it, the value in force.
+/// the start reading the file takes it from the profile again. GitHub #886:
+/// nor the speed options no one named, which the file's switch decides. The
+/// document `GET /v1/config` and `config print` show keeps both, the values
+/// in force.
 pub fn generated_document(config: &Config) -> Value {
     let mut document = effective_document(config);
     let the_27b = ModelFamily::Qwen38_27b;
-    let (_, families) = resolutions(config);
+    let (shared, families) = resolutions(config);
     let policy_origin = families.iter().find(|(family, _)| *family == the_27b).and_then(|(_, resolution)| resolution.origin("spec", "shape_policy"));
     if policy_origin.is_some_and(|origin| origin.source == super::source::Source::Profile) {
         if let Some(section) = document.get_mut("spec").and_then(|group| group.get_mut(scope(the_27b))).and_then(Value::as_object_mut) {
             section.remove("shape_policy");
+        }
+    }
+    // A speed option's value no one named would read back as the operator's
+    // and hold the option against the switch; one the operator named is written.
+    let named = |resolution: &Resolution, member: &super::speed_options::Member| {
+        resolution.origin(member.group, member.name).is_some_and(|origin| origin.source.explicit())
+    };
+    for member in super::speed_options::MEMBERS {
+        let Some(group) = document.get_mut(member.group).and_then(Value::as_object_mut) else { continue };
+        if !named(&shared, member) {
+            group.remove(member.name);
+        }
+        for (family, resolution) in families.iter().filter(|(family, _)| member.families.contains(family)) {
+            let key = scope(*family);
+            if named(resolution, member) {
+                continue;
+            }
+            if let Some(section) = group.get_mut(key).and_then(Value::as_object_mut) {
+                section.remove(member.name);
+                if section.is_empty() {
+                    group.remove(key);
+                }
+            }
         }
     }
     document
