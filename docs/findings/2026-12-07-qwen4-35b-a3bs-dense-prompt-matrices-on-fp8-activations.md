@@ -100,7 +100,8 @@ figures are the same on both KV formats.
 On hq-e8-2b, the serving format, the option is within the rule (1.05x, -0.5 points); on BF16 KV the KLD is just past it, the
 top-1 within. The option adds about the same KLD on both (0.0027 and 0.0029): the ratio is larger on BF16 KV, whose own is
 lower. Two domains are past 1.10x: the 2,048-token prose (1.105x, both formats) and, on BF16 KV, the 8,192-token code
-(1.117x).
+(1.117x). Both runs gave every line again to the digit on the branch merged with #866's integration branch, its kernel rebuilt
+from clean.
 
 **Served.** Measured by the coordinator's pair (#811's `qwen4-compare`, the first token at 8K and 65K, option on against
 off on one build).
