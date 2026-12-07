@@ -28,8 +28,8 @@
 //! Writes `<out>/<name>.csv` (one row an anchor) and `<out>/summary.json`, and
 //! prints each text's and the pooled tokens a round, with the sampled draft's
 //! gain and its 95% interval over the texts (a bootstrap of whole texts,
-//! seeded). Machine-local: `F:/ai/models/Qwen4-35B-A3B-ignis/` or
-//! `IGNIS_QWEN4_DIR`, the drafter's container beside the main one. Needs the
+//! seeded). Machine-local: the directory `IGNIS_QWEN4_DIR`
+//! names (`make`: `F:/ai/models/Qwen4-35B-A3B-ignis/`), the drafter's container beside the main one. Needs the
 //! GPU lock; nothing is timed.
 
 use std::fs;

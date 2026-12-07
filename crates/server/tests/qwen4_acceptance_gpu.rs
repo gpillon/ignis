@@ -10,8 +10,8 @@
 //!   0.01 nats and 10%.
 //!
 //! Machine-local: the artifact, its `references/` and its record in the
-//! directory the conversion wrote them to ([`MODEL_DIR`], or
-//! `IGNIS_QWEN4_DIR`). Explicit GPU profile (ADR 0006): a missing input is a
+//! directory the conversion wrote them to, the one `IGNIS_QWEN4_DIR` names
+//! (`make`: `F:/ai/models/Qwen4-35B-A3B-ignis/`). Explicit GPU profile (ADR 0006): a missing input is a
 //! skip outside it, a failure under it.
 
 #![cfg(feature = "cuda")]

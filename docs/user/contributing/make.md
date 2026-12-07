@@ -138,6 +138,10 @@ everything it will run before it takes the lock, `-Test` builds only the test
 files that define the named tests, and the run ends with each test binary's
 time and model loads beside the stages'. The Linux script has had no run on a real
 card yet, only its selftest on stand-ins (`mk/linux/gpu-profile-selftest.sh`).
+The Qwen4-35B-A3B tests and examples find the model in the directory
+`IGNIS_QWEN4_DIR` names, which `make` exports to every recipe (its default in
+`mk/config.mk`); a test run outside `make` sets it, or its Qwen4-35B-A3B
+tests skip, and fail under the profile, naming it.
 
 A change to the `Makefile` starts from
 [ADR 0027](../../adr/0027-make-as-the-dev-entrypoint.md), the decision that

@@ -26,7 +26,7 @@
 //! another drafter, or none, is never read as this one's.
 //!
 //! Machine-local: the trellis artifact and its DFlash2 drafter in
-//! `F:/ai/models/Qwen4-35B-A3B-ignis/` (or `IGNIS_QWEN4_DIR`), 26.6 GB and
+//! the directory `IGNIS_QWEN4_DIR` names (`make`: `F:/ai/models/Qwen4-35B-A3B-ignis/`), 26.6 GB and
 //! 0.22 GB, and a conversation recorded beside them, which CI cannot have. Explicit GPU profile (ADR 0006): outside
 //! `IGNIS_GPU_PROFILE=1` a missing artifact or GPU is a skip, under it a
 //! failure.

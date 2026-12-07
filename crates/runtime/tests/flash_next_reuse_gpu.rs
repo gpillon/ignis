@@ -31,8 +31,8 @@
 //! hashed its first tokens from the wrong context would read other rows.
 //!
 //! Machine-local: `F:/ai/models/Qwen3.8-Flash-Next-ignis/` (or
-//! `IGNIS_FLASH_NEXT_DIR`) and `F:/ai/models/Qwen4-35B-A3B-ignis/` (or
-//! `IGNIS_QWEN4_DIR`). Explicit GPU profile (ADR 0006): outside
+//! `IGNIS_FLASH_NEXT_DIR`) and the directory `IGNIS_QWEN4_DIR` names
+//! (`make`: `F:/ai/models/Qwen4-35B-A3B-ignis/`). Explicit GPU profile (ADR 0006): outside
 //! `IGNIS_GPU_PROFILE=1` a missing artifact or GPU is a skip, under it a
 //! failure. Flash-Next needs ~41 GB of free RAM: the pinned expert pool, the
 //! two host retained slots and the 2 GiB arena.

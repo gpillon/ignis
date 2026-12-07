@@ -291,6 +291,11 @@ GPU_THRESHOLD_MIB ?= 8192
 GPU_LOCK_WAIT ?= 900
 # Forwarded to the GPU profile script: -SkipKernelBuild, -SkipCargoTests, ...
 GPU_PROFILE_ARGS ?=
+# Qwen4-35B-A3B's model directory for its machine-local tests and examples,
+# exported to every recipe (the GPU profile, gpu-run): the library reads the
+# variable alone and names no machine's directory.
+IGNIS_QWEN4_DIR ?= F:/ai/models/Qwen4-35B-A3B-ignis
+export IGNIS_QWEN4_DIR
 
 # Seconds `make start` waits for /v1/models to answer (a cold artifact load
 # takes a while).

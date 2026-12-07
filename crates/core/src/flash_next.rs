@@ -628,18 +628,22 @@ pub struct FlashNextEngine {
     planned: IgnisModelReservations,
 }
 
-/// Where Qwen4-35B-A3B's model directory is on this machine.
-const QWEN4_DIR: &str = "F:/ai/models/Qwen4-35B-A3B-ignis";
+/// [`qwen4_dir`] with `IGNIS_QWEN4_DIR` unset: a name no directory can have
+/// on Windows, which says what is missing where a test or an example prints
+/// the path it found no artifact at.
+const QWEN4_DIR_UNSET: &str = "<IGNIS_QWEN4_DIR unset>";
 
-/// Qwen4-35B-A3B's model directory: `IGNIS_QWEN4_DIR`, else [`QWEN4_DIR`].
-/// The one place the examples and the real-artifact tests look it up; each
-/// keeps its own answer to a directory with no artifact in it.
+/// Qwen4-35B-A3B's model directory, as `IGNIS_QWEN4_DIR` names it: the one
+/// place the examples and the real-artifact tests look it up; each keeps its
+/// own answer to a directory with no artifact in it. The library names no
+/// machine's directory: unset, the variable gives [`QWEN4_DIR_UNSET`], and
+/// `make` exports the owner's (`mk/config.mk`).
 pub fn qwen4_dir() -> PathBuf {
     qwen4_dir_from(std::env::var_os("IGNIS_QWEN4_DIR"))
 }
 
 fn qwen4_dir_from(set: Option<std::ffi::OsString>) -> PathBuf {
-    set.map_or_else(|| PathBuf::from(QWEN4_DIR), PathBuf::from)
+    set.map_or_else(|| PathBuf::from(QWEN4_DIR_UNSET), PathBuf::from)
 }
 
 /// The main container of a model directory as the conversion writes it:
@@ -1906,10 +1910,14 @@ fn top_with_margin(row: &[u16]) -> (u32, f32) {
 mod tests {
     use super::*;
 
+    /// The library names no machine's directory: the variable's, else one
+    /// that holds no artifact and says the variable is unset.
     #[test]
-    fn qwen4_dir_is_the_variables_else_the_machines_default() {
+    fn qwen4_dir_is_the_variables_alone() {
         assert_eq!(qwen4_dir_from(Some("D:/m".into())), PathBuf::from("D:/m"));
-        assert_eq!(qwen4_dir_from(None), PathBuf::from("F:/ai/models/Qwen4-35B-A3B-ignis"));
+        let unset = qwen4_dir_from(None);
+        assert_eq!(unset, PathBuf::from("<IGNIS_QWEN4_DIR unset>"));
+        assert!(!artifact_in(&unset).exists(), "{}", artifact_in(&unset).display());
     }
 
     fn bf16(v: f32) -> u16 {

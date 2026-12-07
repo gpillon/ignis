@@ -21,7 +21,7 @@
 //! loop pays it; the first `WARMUP` rounds of each run are dropped.
 //! `<out>/rounds.csv` has one line per (budget, drafter, lanes): the window,
 //! the rows, the rounds counted, their mean and median in ms. Machine-local:
-//! `F:/ai/models/Qwen4-35B-A3B-ignis/` or `IGNIS_QWEN4_DIR`, the drafter's
+//! the directory `IGNIS_QWEN4_DIR` names (`make`: `F:/ai/models/Qwen4-35B-A3B-ignis/`), the drafter's
 //! container beside the main one; needs the GPU lock, and a card no other
 //! work shares for the times to mean anything.
 
