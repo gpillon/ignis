@@ -291,8 +291,9 @@ jobs:
 
       # The clone's shared local.mk, read from a worktree below its own, the
       # environment and the command line, and the machine paths' exports and
-      # refusals (GitHub #893), in a throwaway repository. Linux only: the
-      # Windows runner has no GNU make (the script's Windows legs run locally).
+      # refusals (GitHub #893), in a throwaway repository. Linux only, as the
+      # other selftests that run make: its Windows legs (the kernel build's
+      # ninja, the compiler environment) run with `make local-env-selftest`.
       - name: Local environment selftest
         if: matrix.host == 'linux' && matrix.shard == 1
         shell: bash
