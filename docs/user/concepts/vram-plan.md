@@ -87,12 +87,12 @@ include:
   [verifies the drafts that pay](speculative-decoding.md#qwen4-35b-a3bs-two-drafters)
   (DFlash2, or the MTP head on its draft vocabulary), the **draft length's
   graphs** (`draft_length_graphs`): a verify graph pair for each window
-  narrower than a round's own, at each lane count, planned at 2.8 MiB a window and 0.2 MiB a verified
-  row in 2 MiB pages, what the RTX 5090 measured them to take or a little more:
-  30 MiB for DFlash2 at 7 drafts and 8 lanes at the default 8 rows, 192 MiB at
-  `--spec-draft-rows 32` (184 measured), and 8 MiB for the head at 2 drafts (6
-  measured). 0 on every other
-  load;
+  narrower than a round's own, at each lane count, in 2 MiB pages, what the
+  RTX 5090 measured them to take or a little more: under DFlash2 2.8 MiB a
+  window and 0.2 MiB a verified row, 30 MiB at 7 drafts and 8 lanes at the
+  default 8 rows and 192 MiB at `--spec-draft-rows 32` (184 measured); under
+  the head 3 MiB a window, 6 MiB at 2 drafts, what it measured. 0 on every
+  other load;
 - from 0.11.3, on Flash-Next and Qwen4-35B-A3B, the **prompt chunk graphs**
   (`prefill_graphs`): a prompt chunk of the full prefill width with no image
   runs its layers as one captured graph, the same kernels on the same

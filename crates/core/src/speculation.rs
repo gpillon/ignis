@@ -300,15 +300,21 @@ pub struct FlashNextSpeculation {
 /// load at 7 drafts and 8 lanes grew 30 MiB for its 8 narrower windows of
 /// 37 rows at the default 8 rows, and 184 MiB for its 35 of 469 rows at 32;
 /// the MTP head on a draft vocabulary, 6 MiB for its 2 of 6 rows. One price
-/// a row fits no two of them (0.81 and 0.39 MiB), so the line is 2.8 MiB a
-/// window and 0.2 a row: 30 and 192 MiB for the two DFlash2 loads, never
-/// below the reading, and 8 MiB for the head (2 MiB over, the plan's safe
-/// side); between them it follows the same shape, rounded up to the page.
+/// a row fits no two of them (0.81 and 0.39 MiB), so DFlash2's line is 2.8
+/// MiB a window and 0.2 a row: 30 and 192 MiB for its two loads, never below
+/// the reading; between them it follows the same shape, rounded up to the
+/// page. The head, whose windows that shape plans a third over its reading
+/// (8 MiB), has its own term ([`MTP_DRAFT_LENGTH_GRAPH_WINDOW_BYTES`]).
 pub const DRAFT_LENGTH_GRAPH_WINDOW_BYTES: u64 = (14 << 20) / 5;
 /// See [`DRAFT_LENGTH_GRAPH_WINDOW_BYTES`]: the part a row of a window's pass takes.
 pub const DRAFT_LENGTH_GRAPH_ROW_BYTES: u64 = (1 << 20) / 5;
 /// The driver's pages the draft length's graphs are counted in.
 pub const DRAFT_LENGTH_GRAPHS_PAGE_BYTES: u64 = 2 << 20;
+/// GitHub #871: what a narrower window of the MTP head on a draft vocabulary
+/// takes, its rows no part of it: its 2 windows (passes of 2 and 4 rows)
+/// measured 6 MiB on the RTX 5090, as [`DRAFT_LENGTH_GRAPH_WINDOW_BYTES`]
+/// says, so its line is that reading, in whole pages.
+pub const MTP_DRAFT_LENGTH_GRAPH_WINDOW_BYTES: u64 = 3 << 20;
 
 /// GitHub #833: what a chain step of Qwen4-35B-A3B's MTP head adds to a
 /// verify round, in thousandths of a round with one draft, measured on the
@@ -438,13 +444,20 @@ impl FlashNextSpeculation {
     /// The plan's `draft_length_graphs` line at `lanes` lanes (the review of
     /// #810): the narrower windows' graph pairs, each its pass's rows
     /// (`width * (window + 1)`) at [`DRAFT_LENGTH_GRAPH_ROW_BYTES`] and a base of
-    /// [`DRAFT_LENGTH_GRAPH_WINDOW_BYTES`] a window, in whole
+    /// [`DRAFT_LENGTH_GRAPH_WINDOW_BYTES`] a window (the MTP head's,
+    /// [`MTP_DRAFT_LENGTH_GRAPH_WINDOW_BYTES`] a window, GitHub #871), in whole
     /// pages of [`DRAFT_LENGTH_GRAPHS_PAGE_BYTES`]; 0 where there are none.
     pub fn draft_length_graph_bytes(&self, lanes: u32) -> u64 {
         let (windows, rows) = self
             .narrow_windows(lanes)
             .fold((0u64, 0u64), |(n, rows), (width, window)| (n + 1, rows + u64::from(width) * u64::from(window + 1)));
-        (windows * DRAFT_LENGTH_GRAPH_WINDOW_BYTES + rows * DRAFT_LENGTH_GRAPH_ROW_BYTES).div_ceil(DRAFT_LENGTH_GRAPHS_PAGE_BYTES) * DRAFT_LENGTH_GRAPHS_PAGE_BYTES
+        let bytes = match self.backend {
+            SpeculativeBackend::Mtp => windows * MTP_DRAFT_LENGTH_GRAPH_WINDOW_BYTES,
+            SpeculativeBackend::Dflash2 | SpeculativeBackend::VerifyOnly => {
+                windows * DRAFT_LENGTH_GRAPH_WINDOW_BYTES + rows * DRAFT_LENGTH_GRAPH_ROW_BYTES
+            }
+        };
+        bytes.div_ceil(DRAFT_LENGTH_GRAPHS_PAGE_BYTES) * DRAFT_LENGTH_GRAPHS_PAGE_BYTES
     }
 
     /// This speculation with the drafter's head on `draft_vocab` (GitHub
@@ -1431,7 +1444,10 @@ mod tests {
         let list = crate::draft_vocab::DraftVocab::of_model("qwen4-35b-a3b", 248_320).unwrap().expect("Qwen4-35B-A3B's list");
         let head = FlashNextSpeculation::new(SpeculativeBackend::Mtp, 2, 0).unwrap();
         assert_eq!(head.with_draft_vocab(Some(list)).narrow_windows(8).collect::<Vec<_>>(), [(1, 1), (2, 1)]);
-        assert!((6 * mib..=8 * mib).contains(&bytes(head.with_draft_vocab(Some(list)))), "the head measured 6 MiB");
+        // #871's rule: a line off its reading by more than a quarter is corrected. The head's own term
+        // plans its 2 windows at what the card measured, 6 MiB, and its one window at one lane in a page.
+        assert_eq!(bytes(head.with_draft_vocab(Some(list))), 6 * mib, "the head measured 6 MiB");
+        assert_eq!(head.with_draft_vocab(Some(list)).draft_length_graph_bytes(1), 4 * mib, "one window, in whole pages");
         assert_eq!(bytes(head), 0, "the whole head keeps its window");
         assert_eq!(bytes(FlashNextSpeculation::new(SpeculativeBackend::VerifyOnly, 3, 0).unwrap()), 0);
     }
