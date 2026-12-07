@@ -579,6 +579,8 @@ pub fn vram_lines(weights_bytes: u64, cuda_context_bytes: u64, reserved: Reserve
         mixed_graphs: reserved.mixed_graphs,
         // The draft length's graphs are the Flash-Next program's alone.
         draft_length_graphs: 0,
+        // So are the prompt chunk graphs (GitHub #878): the 27B's chunks run eagerly.
+        prefill_graphs: 0,
         lane_state: reserved.lane_state,
         retained_slots: reserved.retained_slots,
         hq_residual_window: reserved.hq_residual_window,
