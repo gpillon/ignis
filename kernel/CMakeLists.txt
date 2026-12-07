@@ -368,11 +368,14 @@ file(GLOB_RECURSE IGNIS_KERNEL_SRCS CONFIGURE_DEPENDS
 # round's two chunks (98,720 bytes of static shared memory, `mbarrier.try_wait`
 # and `setmaxnreg`, GitHub #778), and the FP8 row-scale linear's tiled tensor-core
 # route (GitHub #822: new BF16 tensor-core code, which the full-rate rule keeps off
-# sm_8x, where its portable route runs). On another card
+# sm_8x, where its portable route runs), and the hyper-connection mix's two
+# products on its prefill route (GitHub #879: the same BF16 tensor-core code,
+# with the activation and the stream reduce in their epilogues). On another card
 # the prepare step finds no staged or cluster kernel and Flash-Next keeps its
 # register kernel, a 27B load finds no image of the route and keeps the
-# vendored one, and the FP8 linear's prepare finds no tiled route and keeps the
-# portable one; a launch fails with "no kernel image is available".
+# vendored one, the FP8 linear's prepare finds no tiled route and keeps the
+# portable one, and the mix's prepare finds no prefill products and keeps the
+# FP8 linear's; a launch fails with "no kernel image is available".
 set(IGNIS_KERNEL_SM120A_SRCS
   ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_decode_cluster.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_decode_staged.cu
@@ -382,13 +385,14 @@ set(IGNIS_KERNEL_SM120A_SRCS
   ${CMAKE_CURRENT_SOURCE_DIR}/src/hq_decode_onepass_ws.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill_swiglu.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/src/fp8_linear_tiled.cu
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/flash_next/hc_prefill.cu
 )
 list(LENGTH IGNIS_KERNEL_SRCS kernel_sources)
 list(REMOVE_ITEM IGNIS_KERNEL_SRCS ${IGNIS_KERNEL_SM120A_SRCS})
 list(LENGTH IGNIS_KERNEL_SRCS kernel_sources_left)
 math(EXPR kernel_sources_moved "${kernel_sources} - ${kernel_sources_left}")
-if(NOT kernel_sources_moved EQUAL 8)
-  message(FATAL_ERROR "the sm_120a set's eight sources are not all under kernel/src (${kernel_sources_moved} found)")
+if(NOT kernel_sources_moved EQUAL 9)
+  message(FATAL_ERROR "the sm_120a set's nine sources are not all under kernel/src (${kernel_sources_moved} found)")
 endif()
 add_library(ignis_kernel_sm120a OBJECT ${IGNIS_KERNEL_SM120A_SRCS})
 set_target_properties(ignis_kernel_sm120a PROPERTIES CUDA_ARCHITECTURES "${IGNIS_SM120A_ARCHITECTURES}")

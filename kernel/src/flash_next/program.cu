@@ -1060,11 +1060,13 @@ int32_t finish_load(ignis_model &model, std::string *error) {
   model.max_context_tokens = fn.max_context_tokens;
   model.kv_format = fn.kv_format;
 
-  // The MoE ops and the FP8 linear configure the device once, here, outside any capture.
+  // The MoE ops, the FP8 linear and the mix's prefill products configure the device once, here,
+  // outside any capture.
   if (ignis_moe_prepare(&moe) != 0) {
     *error = std::string("ignis_moe_prepare: ") + ignis_moe_last_error();
     return -1;
   }
+  fn_hc_prepare();
   if (!check_cuda(cudaStreamCreate(&model.stream), "cudaStreamCreate", error)) {
     model.stream = nullptr;
     return -1;

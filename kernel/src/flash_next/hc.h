@@ -39,6 +39,21 @@ void fn_hc_set_decode_fused(bool on);
 // Flash-Next and three on Qwen4-35B-A3B (GitHub #823).
 void fn_hc_set_overlap_dependent(bool on);
 
+// Configures the device for the prefill route's products (GitHub #879, hc_prefill.h), once per device,
+// at load and outside any capture (finish_load; a test or bench that calls the mix directly calls it
+// first): where the device holds their image, a wave of 65 rows or more at Flash-Next's or
+// Qwen4-35B-A3B's geometry with FP8 projections runs mix_down and mix_up with the activation and the
+// reduce in their epilogues, two launches where there were four; elsewhere, or unprepared, through
+// fn_linear as before. The same bits either way.
+void fn_hc_prepare();
+
+// For the tests and benches (GitHub #879): off, a mix of 65 rows or more runs the prefill
+// route of before -- a pending inject (fn_hc_mix_after) applied on its own first, then each wave's
+// norm, its products through fn_linear, the activation and the reduce; on (the default), the pending
+// inject inside each wide wave's norm and, where fn_hc_prepare found them, hc_prefill.h's products.
+// The same bits either way.
+void fn_hc_set_prefill_fused(bool on);
+
 // hidden_s += y * inj_s for every stream, in place, in BF16 (each product and
 // each sum rounded, as the reference's bf16 ops do).
 int32_t fn_hc_inject(const Geometry &g, const void *y, const float *inj, int32_t rows, void *hidden,
@@ -62,7 +77,9 @@ struct PendingInject {
 // combine) would leave it and the up launch stores it, the combine's accumulator zeroed. Past one
 // row, while Inject is on (GitHub #823): an inject with no combine rides the overlap route's down
 // launch the same way up to four rows on Qwen4-35B-A3B and two on Flash-Next, and a combine and its
-// inject run in one launch before the mix, up to the decode route's rows. All of it the same bits
+// inject run in one launch before the mix, up to the decode route's rows. From 65 rows, past every
+// verify round's (a prompt chunk's waves, GitHub #879), the combine runs on its own and the inject
+// inside each wave's norm. All of it the same bits
 // as ignis_moe_combine, fn_hc_inject and fn_hc_mix one after another, which is what runs anywhere
 // else. `inj` (this mix's) must not be `pending.inj`, nor `pending.y` the mix's x. `launch_rows`:
 // fn_hc_mix's.
