@@ -334,19 +334,19 @@ int32_t run_heads(const Geometry &g, const State &state, const GdnWeights &w, co
     __nv_bfloat16 *v = k + r * kKeyWidth;
 
     // GitHub #306, step 4: the four projections of x in one grouped GEMV launch when all four are
-    // FP8 and the call is a GEMV's width, and the gating inside the convolution's launch.
+    // FP8 (GitHub #881: or all four six-bit) and the call is a GEMV's width, and the gating inside
+    // the convolution's launch.
     const bool fusion = fused(Fusion::Gdn);
-    const auto fp8 = [](const Linear &l) { return l.format == WeightFormat::Fp8RowScale; };
     // GitHub #838: a Qwen4-35B-A3B verify call past 8 rows in launches of 8, every row its one-row
     // call's bits.
     const int32_t launch = verify_launch_rows(g, batch);
     if (fusion && (rows <= IGNIS_FP8_GEMV_MAX_TOKENS || (launch > 0 && launch <= IGNIS_FP8_GEMV_MAX_TOKENS)) &&
-        fp8(w.in_proj_qkv) && fp8(w.in_proj_z) && fp8(w.in_proj_a) && fp8(w.in_proj_b)) {
+        groupable({&w.in_proj_qkv, &w.in_proj_z, &w.in_proj_a, &w.in_proj_b})) {
       const ignis_fp8_segment segments[4] = {{w.in_proj_qkv.data, static_cast<uint32_t>(kConvChannels), qkv},
                                              {w.in_proj_z.data, static_cast<uint32_t>(kValueWidth), z},
                                              {w.in_proj_a.data, static_cast<uint32_t>(kValueHeads), a},
                                              {w.in_proj_b.data, static_cast<uint32_t>(kValueHeads), b}};
-      if (fn_linear_grouped(segments, 4, g.hidden, x, rows, stream, launch) != 0) {
+      if (fn_linear_grouped(segments, 4, g.hidden, x, rows, stream, launch, w.in_proj_qkv.format) != 0) {
         fn_set_error(std::string("gdn: the grouped projections: ") + fn_last_error());
         return -1;
       }

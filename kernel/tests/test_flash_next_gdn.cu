@@ -19,7 +19,9 @@
 // its old switches set to `0` from the start, which no longer turn it off. The decode rounds above
 // run the chain. Then the chain between a producer that releases its dependent at entry and writes
 // the lanes' state late, and a reader launched as the chain's programmatic dependent; and its
-// refusal of an `x` off 16 bytes.
+// refusal of an `x` off 16 bytes. At Qwen4-35B-A3B's dimensions (GitHub #881), the five projections in
+// the six-bit form against FP8 projections holding its rounded codes, bit for bit, through the
+// chain's six-bit twins, the form's GEMV and its codes staged for the FP8 route.
 //
 // Tolerance: the layer's output inherits the vendored recurrence's own criterion (relative L2
 // 4.1e-3, gross 5.5e-3 of the largest reference; vendor/tests/ops/test_gated_delta_net.cpp),
@@ -35,6 +37,7 @@
 
 #include "flash_next_s2_test_common.h"
 #include "flash_next_test_geometry.h"
+#include "ignis_f6_linear.h"
 #include "ignis_fp8_linear.h"
 #include "ignis_seq.h"
 #include "ignis_seq_internal.h"
@@ -719,6 +722,99 @@ int main() {
               std::strstr(fn::fn_last_error(), "hidden and value heads") != nullptr,
           "the chain refuses another model's hidden by name");
   }
+
+#ifdef IGNIS_TEST_QWEN4_35B_A3B
+  // GitHub #881: the five projections in the six-bit form (ignis_f6_linear.h) -- decode calls of 1
+  // to 8 lanes through the chain's six-bit twins, a one-lane prefill of 6 tokens through the form's
+  // GEMV and one of 70 through its codes staged as E4M3 for the FP8 route -- against the same calls
+  // on FP8 projections holding the form's rounded codes, bit for bit: the output and every slot's
+  // conv taps and recurrent state, each from the same state over a poisoned arena.
+  {
+    const std::size_t conv_bytes = dev.conv.bytes, rec_bytes = dev.recurrent.bytes;
+    const std::vector<uint8_t> conv0 = download<uint8_t>(dev.conv.p, conv_bytes);
+    const std::vector<uint8_t> rec0 = download<uint8_t>(dev.recurrent.p, rec_bytes);
+    const Proj *projs[5] = {&w.qkv, &w.z, &w.a, &w.b, &w.out};
+    std::vector<std::unique_ptr<DeviceBytes>> forms, rounded;
+    std::size_t stage_bytes = 0;
+    bool moved = false;
+    for (const Proj *p : projs) {
+      const std::size_t n = p->payload.size();
+      forms.push_back(std::make_unique<DeviceBytes>(n));
+      rounded.push_back(std::make_unique<DeviceBytes>(n));
+      MOE_CUDA(cudaMemcpy(forms.back()->p, p->dev->p, n, cudaMemcpyDeviceToDevice));
+      uint64_t unheld = 0;
+      check(ignis_f6_rewrite(forms.back()->p, static_cast<uint32_t>(p->rows), static_cast<uint32_t>(p->cols), &unheld) ==
+                    0 &&
+                unheld == 0,
+            std::string("six-bit: a projection takes the form: ") + ignis_f6_linear_last_error());
+      check(ignis_f6_to_fp8(forms.back()->p, static_cast<uint32_t>(p->rows), static_cast<uint32_t>(p->cols),
+                            rounded.back()->p, nullptr) == 0,
+            std::string("six-bit: the form's codes: ") + ignis_f6_linear_last_error());
+      MOE_CUDA(cudaDeviceSynchronize());
+      moved = moved || download<uint8_t>(rounded.back()->p, n) != p->payload;
+      stage_bytes = std::max(stage_bytes, n);
+    }
+    check(moved, "six-bit: the rounding moved some code (the comparison has power)");
+    DeviceBytes stage(stage_bytes);
+    fn::GdnWeights six = wv, fp8 = wv;
+    fn::Linear *six_of[5] = {&six.in_proj_qkv, &six.in_proj_z, &six.in_proj_a, &six.in_proj_b, &six.out_proj};
+    fn::Linear *fp8_of[5] = {&fp8.in_proj_qkv, &fp8.in_proj_z, &fp8.in_proj_a, &fp8.in_proj_b, &fp8.out_proj};
+    for (int i = 0; i < 5; ++i) {
+      six_of[i]->data = forms[static_cast<std::size_t>(i)]->p;
+      six_of[i]->format = fn::WeightFormat::F6RowScale;
+      six_of[i]->stage = stage.p;
+      fp8_of[i]->data = rounded[static_cast<std::size_t>(i)]->p;
+    }
+    struct Shape {
+      std::vector<int32_t> slots;
+      int tokens;
+    };
+    const Shape shapes[] = {{{3}, 1},          {{1, 4}, 1}, {{3, 0, 4}, 1}, {{2, 0, 3, 1}, 1}, {{4, 3, 2, 1, 0}, 1},
+                            {{7, 6, 5, 4, 3, 2, 1, 0}, 1}, {{0}, 6},    {{4}, 70}};
+    for (const Shape &shape : shapes) {
+      const int lanes_n = static_cast<int>(shape.slots.size());
+      const int rows = lanes_n * shape.tokens;
+      const std::string name = "six-bit GDN, " + std::to_string(lanes_n) + " lane(s) of " + std::to_string(shape.tokens);
+      std::vector<uint16_t> x;
+      for (int r = 0; r < rows; ++r) {
+        const std::vector<uint16_t> xt = token_input(13, 3000 + r);
+        x.insert(x.end(), xt.begin(), xt.end());
+      }
+      upload(d_x, x);
+      upload(d_slots, shape.slots);
+      MOE_CUDA(cudaDeviceSynchronize());
+      fn::Batch batch;
+      batch.lanes = lanes_n;
+      batch.tokens = shape.tokens;
+      batch.slots = d_slots.as<int32_t>();
+      if (shape.tokens == 1) {
+        check(fn::gdn::decode_chain_admits(g, six, batch), name + ": the chain admits the six-bit form");
+      }
+      std::vector<uint16_t> y[2];
+      std::vector<uint8_t> conv_after[2], rec_after[2];
+      for (int form = 0; form < 2; ++form) {
+        upload(dev.conv, conv0);
+        upload(dev.recurrent, rec0);
+        MOE_CUDA(cudaMemset(arena.base(), 0xFF, arena.capacity()));
+        MOE_CUDA(cudaMemset(d_y.p, 0xFF, d_y.bytes));
+        MOE_CUDA(cudaDeviceSynchronize());
+        FN_RC(fn::gdn::run(g, dev.state(), form == 1 ? six : fp8, batch, d_x.p, d_y.p, arena, stream));
+        MOE_CUDA(cudaStreamSynchronize(stream));
+        y[form] = download<uint16_t>(d_y.p, static_cast<std::size_t>(rows) * H);
+        conv_after[form] = download<uint8_t>(dev.conv.p, conv_bytes);
+        rec_after[form] = download<uint8_t>(dev.recurrent.p, rec_bytes);
+      }
+      const bool finite = std::all_of(y[0].begin(), y[0].end(), [](uint16_t v) { return (v & 0x7F80U) != 0x7F80U; });
+      check(finite && conv_after[0] != conv0 && rec_after[0] != rec0,
+            name + ": the rounded FP8 output is finite and the state moved (the comparison has power)");
+      check(y[1] == y[0], name + ": the output is the rounded FP8 projections', bit for bit");
+      check(conv_after[1] == conv_after[0], name + ": the conv taps are the rounded FP8 projections', bit for bit");
+      check(rec_after[1] == rec_after[0], name + ": the recurrent state is the rounded FP8 projections', bit for bit");
+    }
+    upload(dev.conv, conv0);
+    upload(dev.recurrent, rec0);
+  }
+#endif
 
   // The chain's two ends (gdn_decode.h): it starts only once the launch before it completes, and
   // releases the launch after it only once it completes. Right before a three-lane decode call, a

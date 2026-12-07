@@ -41,6 +41,9 @@ pub mod compute;
 pub mod concrete;
 pub mod decision;
 pub mod decode_attention;
+// GitHub #881: Qwen4-35B-A3B's dense matrices in six bits, the load's option (its rewrite is
+// cuda-only; which matrices it takes is not).
+pub mod dense_six_bit;
 // GitHub #267: the drafter's proposals at a sequence's frontier, for the
 // replay of recorded turns (its leaf call is cuda-only; the lattice walk is
 // not).

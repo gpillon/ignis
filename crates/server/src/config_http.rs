@@ -1049,6 +1049,20 @@ mod tests {
         assert!(refused.is_err_and(|e| e.0.contains("draft_length_rows") && e.0.contains("40")));
     }
 
+    /// GitHub #881: Qwen4-35B-A3B's dense six-bit form is shown in its
+    /// section of the model group of `GET /v1/config`, off, and turning it
+    /// on is a reload: the load rewrites the matrices.
+    #[test]
+    fn the_dense_six_bit_form_is_shown_off_and_reloads() {
+        let running = config(&["--profile", "none"]).for_family(ModelFamily::Qwen4_35bA3b).unwrap();
+        let document = visible_document(&running);
+        assert_eq!(document["model"]["qwen435ba3b"]["dense_six_bit"], false, "{document}");
+        let patched =
+            running.with_patch(&read_patch(&json!({ "model": { "qwen435ba3b": { "dense_six_bit": true } } })).unwrap()).unwrap();
+        assert!(patched.dense_six_bit);
+        assert!(needs_reload(&running, &patched));
+    }
+
     /// ADR 0057: the reload check keys on the table the load runs, not on
     /// the setting's spelling: `auto` and the factor it resolves to at the
     /// load's context are the same load, for either model. A change of the

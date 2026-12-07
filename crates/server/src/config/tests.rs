@@ -2151,6 +2151,21 @@ fn the_draft_vocabulary_is_on_unless_turned_off() {
     assert!(err.contains("--spec-draft-vocab") && err.contains("sometimes"), "{err}");
 }
 
+/// GitHub #881: Qwen4-35B-A3B's dense matrices in six bits are off unless
+/// turned on, by flag, by its own section's flag or by env var; a value that
+/// is no switch is refused by the flag's name.
+#[test]
+fn the_dense_six_bit_form_is_off_unless_turned_on() {
+    assert!(!config(&[]).dense_six_bit);
+    assert!(config(&["--model-dense-six-bit", "on"]).dense_six_bit);
+    let scoped = config(&["--qwen435ba3b-model-dense-six-bit", "true"]);
+    assert!(scoped.for_family(ModelFamily::Qwen4_35bA3b).unwrap().dense_six_bit);
+    let env = expect_config(resolve(&args(&[]), env_map(&[("IGNIS_MODEL_DENSE_SIX_BIT", "1")])).expect("resolve"));
+    assert!(env.dense_six_bit);
+    let err = refused(&["--model-dense-six-bit", "sometimes"]);
+    assert!(err.contains("--model-dense-six-bit") && err.contains("sometimes"), "{err}");
+}
+
 /// With no window anywhere, not named and not a profile's (GitHub #733: a
 /// profile's window for the 27B is the unscoped backend's too).
 #[test]

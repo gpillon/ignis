@@ -108,6 +108,9 @@ cuda     window_append_kernel             kernel/src/dflash2_window.cu          
 cuda     rewrite_kernel                   kernel/src/f6_linear.cu               # #881: the six-bit form from the FP8 codes
 cuda     to_fp8_kernel                    kernel/src/f6_linear.cu               # #881: the form's rounded E4M3 codes
 cuda     f6_gemv_kernel                   kernel/src/f6_linear.cu               # #881: the form's GEMV, paired and sized
+cuda     proj_paired_f6_kernel            kernel/src/flash_next/gdn_decode.cu   # #881: the GDN projections on the form
+cuda     out_paired_f6_kernel             kernel/src/flash_next/gdn_decode.cu   # #881: the GDN output projection on the form
+cuda     score_f6_kernel                  kernel/src/flash_next/draft_vocab.cu  # #881: the draft vocabulary's head rows on the form
 
 # The kernels of the prompt prefill that predate the rule and stay as they are
 # (#488, parked): each leaves the list when #488 converts it.

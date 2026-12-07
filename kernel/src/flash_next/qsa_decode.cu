@@ -36,8 +36,10 @@ std::size_t score_bytes(int32_t rows, int32_t max_visible) {
   return aligned(static_cast<std::size_t>(rows) * static_cast<std::size_t>(max_visible / ix::kCompress) * sizeof(float));
 }
 
+// FP8 row-scale, or (GitHub #881) the six-bit form; q, k and v in one of them (groupable).
 bool fp8_shaped(const Linear &l, int32_t rows, int32_t cols) {
-  return l.data != nullptr && l.format == WeightFormat::Fp8RowScale && l.rows == rows && l.cols == cols;
+  return l.data != nullptr && (l.format == WeightFormat::Fp8RowScale || l.format == WeightFormat::F6RowScale) &&
+         l.rows == rows && l.cols == cols;
 }
 
 const char *last_cuda_error() { return cudaGetErrorString(cudaGetLastError()); }
@@ -52,7 +54,8 @@ bool half_fits(const Geometry &g, const Kv &kv, const QsaWeights &w, const Batch
          batch.slots != nullptr && batch.positions != nullptr && batch.rope_positions == nullptr &&
          batch.max_visible > g.dense_threshold() && batch.rows() <= IGNIS_FP8_GEMV_MAX_TOKENS &&
          fp8_shaped(w.q_proj, q_proj_width(g.q_heads), g.hidden) && fp8_shaped(w.k_proj, kKvWidth, g.hidden) &&
-         fp8_shaped(w.v_proj, kKvWidth, g.hidden) && w.o_proj.data != nullptr && w.o_proj.rows == g.hidden &&
+         fp8_shaped(w.v_proj, kKvWidth, g.hidden) && groupable({&w.q_proj, &w.k_proj, &w.v_proj}) &&
+         w.o_proj.data != nullptr && w.o_proj.rows == g.hidden &&
          w.o_proj.cols == out_width(g.q_heads) && w.q_norm != nullptr &&
          w.k_norm != nullptr && w.indexer.qk_proj.data != nullptr && w.indexer.q_norm != nullptr &&
          w.indexer.k_norm != nullptr &&
@@ -175,7 +178,7 @@ int32_t run_decode(const Geometry &g, const Kv &kv, const indexer::Paged &paged,
     const ignis_fp8_segment segments[3] = {{w.q_proj.data, static_cast<uint32_t>(q_width), qg},
                                            {w.k_proj.data, static_cast<uint32_t>(kKvWidth), k},
                                            {w.v_proj.data, static_cast<uint32_t>(kKvWidth), v}};
-    if (fn_linear_grouped(segments, 3, g.hidden, x, rows, stream) != 0) {
+    if (fn_linear_grouped(segments, 3, g.hidden, x, rows, stream, 0, w.q_proj.format) != 0) {
       return fail(std::string("the grouped projections: ") + fn_last_error());
     }
     if (const Status st = prepare(g, rope, w.q_norm, w.k_norm, batch, qg, q, k, stream)) return fail(st);

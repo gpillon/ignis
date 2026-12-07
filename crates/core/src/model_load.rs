@@ -1251,16 +1251,29 @@ pub fn plan_qwen38_27b_reservations_with_pool_slots(
 /// role is the device), at the addresses `placement` gives, with the names
 /// the leaf's binder (`kernel/src/flash_next/bind.cu`) reads. The experts are
 /// residency's and the n-gram objects the host's: none of them crosses.
+/// GitHub #881: with `six_bit`, the FP8 matrices the six-bit form takes
+/// ([`crate::dense_six_bit::holds`]) cross as its qtype, the load having
+/// rewritten them ([`crate::flash_next::DeviceWeights::rewrite_six_bit`]).
 fn build_flash_next_bound_tensors(
     fn_plan: &FlashNextPlan,
     geometry: &FlashNextGeometry,
+    six_bit: bool,
     placement: impl Fn(ObjectHandle) -> Result<(u64, *const c_void), String>,
 ) -> Result<(Vec<CString>, Vec<ffi::IgnisBoundTensor>), String> {
     let mut entries = flash_next::global_entries(geometry);
     for layer in 0..geometry.layers {
         entries.extend(flash_next::layer_entries(geometry, layer));
     }
-    bound_tensors(&entries, &fn_plan.handles, placement)
+    let (names, mut tensors) = bound_tensors(&entries, &fn_plan.handles, placement)?;
+    if six_bit {
+        for (name, tensor) in names.iter().zip(tensors.iter_mut()) {
+            let fp8 = tensor.qtype == qtype_code(NumericFormat::Fp8E4M3FnRowBf16S);
+            if fp8 && name.to_str().is_ok_and(crate::dense_six_bit::holds) {
+                tensor.qtype = crate::dense_six_bit::QTYPE_F6B16_ROW_BF16S;
+            }
+        }
+    }
+    Ok((names, tensors))
 }
 
 /// The descriptors of `entries`' device tensors, each placed through `placement`.
@@ -1380,6 +1393,11 @@ pub struct FlashNextLoadShape {
     /// reads image rows from, sized and placed as the 27B's; `None`: a text
     /// load, exactly as before.
     pub vision: Option<Vision>,
+    /// GitHub #881: Qwen4-35B-A3B's dense matrices in their six-bit form,
+    /// which the load rewrote in place
+    /// ([`crate::flash_next::DeviceWeights::rewrite_six_bit`]); ignored on
+    /// another model.
+    pub dense_six_bit: bool,
 }
 
 /// A Flash-Next load's options: its decode lanes, its borrowed residency
@@ -1470,14 +1488,17 @@ pub fn load_flash_next(
         speculation,
         rope_scaling,
         vision,
+        dense_six_bit,
     } = shape;
     validate_prefill_config(prefill_chunk_tokens, max_context_tokens)?;
     let placement = |handle: ObjectHandle| {
         let view = artifact.device_view(handle).map_err(|e| e.to_string())?;
         Ok((view.bytes, view.base as *const c_void))
     };
-    let (_names, tensors) = build_flash_next_bound_tensors(fn_plan, geometry, placement)?;
-    let config = ModelConfig::flash_next_to_load(ModelFamily::of_flash_next_program(&fn_plan.model_id)?, geometry)?;
+    let family = ModelFamily::of_flash_next_program(&fn_plan.model_id)?;
+    let six_bit = dense_six_bit && crate::dense_six_bit::applies(family);
+    let (_names, tensors) = build_flash_next_bound_tensors(fn_plan, geometry, six_bit, placement)?;
+    let config = ModelConfig::flash_next_to_load(family, geometry)?;
     let topology = config.topology_abi();
     let mut options = flash_next_options(decode_lanes, residency.as_raw(), speculation, rope_scaling, vision, dflash2);
     // Spec flash-next/07: the MTP head's tensors beside the trunk's, and its expert slots.
@@ -1600,6 +1621,7 @@ impl FlashNextPlanCall {
             speculation,
             rope_scaling,
             vision,
+            dense_six_bit,
         } = shape;
         validate_prefill_config(prefill_chunk_tokens, max_context_tokens)?;
         let placement = |handle: ObjectHandle| {
@@ -1611,7 +1633,8 @@ impl FlashNextPlanCall {
                 .map(|placed| (placed.bytes, std::ptr::null()))
                 .ok_or_else(|| "a Flash-Next tensor is not a device object of the plan".to_string())
         };
-        let (names, mut tensors) = build_flash_next_bound_tensors(fn_plan, geometry, placement)?;
+        let six_bit = dense_six_bit && crate::dense_six_bit::applies(ModelFamily::of_flash_next_program(&fn_plan.model_id)?);
+        let (names, mut tensors) = build_flash_next_bound_tensors(fn_plan, geometry, six_bit, placement)?;
         // Spec flash-next/07: the MTP head's descriptors, placed nowhere yet (a plan reads no data).
         let (head_names, head) = match mtp {
             Some(plan) => mtp_bound_tensors(plan, geometry, |handle| {
@@ -1729,6 +1752,7 @@ mod tests {
                 speculation: None,
                 rope_scaling: scaling,
                 vision: None,
+                dense_six_bit: false,
             };
             let err = plan_flash_next_reservations(&fn_plan, &tree.geometry, shape, None, None, None)
                 .expect_err("the fixture's geometry is not one the program runs");

@@ -223,6 +223,7 @@ pub fn field(group: &str, name: &str) -> Option<&'static FieldMeta> {
 
 const ALL: Applicability = Applicability::AllFamilies;
 const QWEN38_ONLY: Applicability = Applicability::Only(&[ModelFamily::Qwen38_27b]);
+const QWEN4_ONLY: Applicability = Applicability::Only(&[ModelFamily::Qwen4_35bA3b]);
 /// The models with routed experts and an n-gram table ([`ModelFamily::WITH_EXPERTS`]).
 const EXPERT_MODELS: Applicability = Applicability::Only(ModelFamily::WITH_EXPERTS);
 /// The models with a vision tower ([`ModelFamily::WITH_VISION`]).
@@ -566,6 +567,16 @@ config_group! {
         /// (64 tokens).
         adapt_context_step: Tokens = super::DEFAULT_ADAPT_CONTEXT_STEP, Validator::MultipleOf(ignis_core::KV_PAGE_TOKENS as u64),
             QWEN38_ONLY, [Visible, Patchable, ReloadRequired];
+        /// Qwen4-35B-A3B's dense matrices in six bits (GitHub #881): on, the
+        /// load rewrites the attention, GDN, indexer, shared-expert, n-gram
+        /// and output-head matrices from 8 bits to 6 where they lie, each 16
+        /// values sharing one shift, the small values of a group rounded to
+        /// its step. Decode reads a quarter fewer bytes of them; a prompt
+        /// reads the same rounded values. The VRAM a load holds is what it
+        /// was. It moves the model's outputs a little (its quality is
+        /// measured against the 8-bit load), so it is off by default. On
+        /// other models it is ignored.
+        dense_six_bit: Bool = false, NO_RULE, QWEN4_ONLY, [Visible, Patchable, ReloadRequired];
     }
 }
 

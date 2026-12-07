@@ -8,6 +8,9 @@
 //   registered 27B problems, and any Flash-Next linear may be re-converted to
 //   BF16 (the coordinator's decision of 2026-10-05: a part whose FP8 cost the
 //   conversion flags), so every Flash-Next shape needs one.
+// - GitHub #881, the six-bit form of an FP8 payload (ignis_f6_linear.h): its GEMV up to 8 tokens;
+//   past them its E4M3 codes staged where the load set aside (Linear::stage) and the FP8 route on
+//   them, the values the GEMV reads; a matrix with no stage (the head) its GEMV in launches of 8.
 //
 // The BF16 route, y[t][o] = sum_c W[o][c] * x[t][c], fp32 accumulation:
 // - up to kGemvTokens tokens: one warp per output row over every token, the
@@ -19,6 +22,7 @@
 
 #include "flash_next_internal.h"
 
+#include "ignis_f6_linear.h"
 #include "ignis_fp8_linear.h"
 
 #include <cuda_bf16.h>
@@ -172,6 +176,34 @@ bool aligned16(const void *p) {
   return (reinterpret_cast<std::uintptr_t>(p) & 15U) == 0;
 }
 
+// GitHub #881: a linear in the six-bit form.
+int32_t f6_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_f32, cudaStream_t stream) {
+  const auto out_rows = static_cast<uint32_t>(w.rows), cols = static_cast<uint32_t>(w.cols);
+  const auto fail = [&](const char *detail) {
+    fn_set_error("fn_linear (six-bit [" + std::to_string(w.rows) + "," + std::to_string(w.cols) + "]): " + detail);
+    return -1;
+  };
+  if (rows > IGNIS_F6_MAX_TOKENS && w.stage != nullptr) {
+    if (ignis_f6_to_fp8(w.data, out_rows, cols, w.stage, stream) != 0) return fail(ignis_f6_linear_last_error());
+    if (ignis_fp8_linear(w.stage, out_rows, cols, x, static_cast<uint32_t>(rows), y, y_f32 ? 1U : 0U, stream) != 0) {
+      return fail(ignis_fp8_linear_last_error());
+    }
+    return 0;
+  }
+  const auto x_row = static_cast<std::size_t>(w.cols) * sizeof(__nv_bfloat16);
+  const auto y_row = static_cast<std::size_t>(w.rows) * (y_f32 ? sizeof(float) : sizeof(__nv_bfloat16));
+  for (int32_t first = 0; first < rows; first += IGNIS_F6_MAX_TOKENS) {
+    const auto at = static_cast<std::size_t>(first);
+    const ignis_fp8_segment s{w.data, out_rows, static_cast<char *>(y) + at * y_row};
+    if (ignis_f6_linear_grouped(&s, 1, cols, static_cast<const char *>(x) + at * x_row,
+                                static_cast<uint32_t>(std::min(IGNIS_F6_MAX_TOKENS, rows - first)), y_f32 ? 1U : 0U,
+                                stream) != 0) {
+      return fail(ignis_f6_linear_last_error());
+    }
+  }
+  return 0;
+}
+
 }  // namespace
 
 int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_f32,
@@ -194,6 +226,8 @@ int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_
     return 0;
   }
   switch (w.format) {
+    case WeightFormat::F6RowScale:
+      return f6_linear(w, x, rows, y, y_f32, stream);
     case WeightFormat::Fp8RowScale:
       if (ignis_fp8_linear(w.data, static_cast<uint32_t>(w.rows), static_cast<uint32_t>(w.cols), x,
                            static_cast<uint32_t>(rows), y, y_f32 ? 1U : 0U, stream) != 0) {
@@ -229,7 +263,7 @@ int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_
 }
 
 int32_t fn_linear_grouped(const ignis_fp8_segment *segments, uint32_t count, int32_t cols, const void *x, int32_t rows,
-                          cudaStream_t stream, int32_t launch_rows) {
+                          cudaStream_t stream, int32_t launch_rows, WeightFormat format) {
   if (launch_rows > 0 && rows > launch_rows) {
     constexpr uint32_t kMaxSegments = 8;
     if (count > kMaxSegments) {
@@ -245,13 +279,20 @@ int32_t fn_linear_grouped(const ignis_fp8_segment *segments, uint32_t count, int
         at[i].y = static_cast<char *>(segments[i].y) + row * segments[i].rows;
       }
       if (fn_linear_grouped(at, count, cols, static_cast<const char *>(x) + row * static_cast<std::size_t>(cols),
-                            std::min(launch_rows, rows - first), stream) != 0) {
+                            std::min(launch_rows, rows - first), stream, 0, format) != 0) {
         return -1;
       }
     }
     return 0;
   }
   const auto columns = static_cast<uint32_t>(cols), tokens = static_cast<uint32_t>(rows);
+  if (format == WeightFormat::F6RowScale) {
+    if (ignis_f6_linear_grouped(segments, count, columns, x, tokens, 0, stream) != 0) {
+      fn_set_error(ignis_f6_linear_last_error());
+      return -1;
+    }
+    return 0;
+  }
   if ((columns <= IGNIS_FP8_PAIRED_MAX_COLS
            ? ignis_fp8_linear_grouped_paired(segments, count, columns, x, tokens, 0, stream)
            : ignis_fp8_linear_grouped(segments, count, columns, x, tokens, 0, stream)) != 0) {

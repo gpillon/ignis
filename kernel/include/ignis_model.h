@@ -35,7 +35,12 @@ extern "C" {
  * vendored enum and are the leaf's own: a trellis tensor binds into an
  * `ignis_trellis_weight`, never into a `ninfer::Weight`, so no code here ever
  * casts one to ninfer::QType. Its `qhigh` and `scales` are the record's `suh`
- * and `svh`. */
+ * and `svh`.
+ *
+ * GitHub #881: `F6B16_ROW_BF16S` is an FP8_E4M3FN_ROW_BF16S payload whose codes the load rewrote in
+ * place to their six-bit form (ignis_f6_linear.h, ignis_f6_rewrite), its layout ROW_SCALE and its
+ * scales where they were; Flash-Next's program binds it as a linear (Qwen4-35B-A3B's dense
+ * matrices under the load's six-bit option). The leaf's own, past the vendored enum. */
 enum ignis_qtype {
   IGNIS_QTYPE_Q4G64_F16S = 0,
   IGNIS_QTYPE_Q5G64_F16S = 1,
@@ -52,6 +57,7 @@ enum ignis_qtype {
   IGNIS_QTYPE_TRELLIS_MUL1_K4 = 67,
   IGNIS_QTYPE_TRELLIS_MUL1_K5 = 68,
   IGNIS_QTYPE_TRELLIS_MUL1_K6 = 69,
+  IGNIS_QTYPE_F6B16_ROW_BF16S = 80,
 };
 
 /* Mirrors ninfer::QuantLayout (kernel/vendor/src/core/tensor.h), and (GitHub

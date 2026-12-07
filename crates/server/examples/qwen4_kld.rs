@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! qwen4_kld --route prompt|decode|verify [--kv hq-e8-2b|bf16] [--lanes 1] [--drafts 7] [--rows 0]
-//!           [--sets test2048,long8192] [--expert-cache-gib 14] [--artifact PATH]
+//!           [--sets test2048,long8192] [--expert-cache-gib 14] [--artifact PATH] [--dense-six-bit]
 //! ```
 //!
 //! - `prompt`: every window prefilled, every row a prefill's
@@ -17,6 +17,7 @@
 //!   round of `w` lanes verifies the text's next `min(window(w), left)`
 //!   tokens as its drafts, so every column up to them is a position of the
 //!   text.
+//! - `--dense-six-bit` (GitHub #881): the load's dense matrices in six bits.
 //!
 //! Each walk's first row is its opening prefill's; every other row of the
 //! writing routes is a round's, on the round graphs the load captured: the
@@ -67,6 +68,8 @@ struct Args {
     sets: Vec<String>,
     expert_cache_gib: u64,
     artifact: Option<PathBuf>,
+    /// GitHub #881: the dense matrices in six bits.
+    dense_six_bit: bool,
 }
 
 fn parse() -> Result<Args, String> {
@@ -79,6 +82,7 @@ fn parse() -> Result<Args, String> {
         sets: vec!["test2048".into(), "long8192".into()],
         expert_cache_gib: 14,
         artifact: None,
+        dense_six_bit: false,
     };
     let mut route = None;
     let mut it = std::env::args().skip(1);
@@ -99,6 +103,7 @@ fn parse() -> Result<Args, String> {
             "--rows" => args.rows = value()?.parse().map_err(|e| format!("--rows: {e}"))?,
             "--sets" => args.sets = value()?.split(',').map(str::to_string).collect(),
             "--artifact" => args.artifact = Some(PathBuf::from(value()?)),
+            "--dense-six-bit" => args.dense_six_bit = true,
             "--expert-cache-gib" => {
                 args.expert_cache_gib = value()?.parse().map_err(|e| format!("--expert-cache-gib: {e}"))?
             }
@@ -215,17 +220,19 @@ fn main() {
         // The prompt route runs no round; the writing routes run the served ones.
         capture_graphs: args.route != Route::Prompt,
         speculation,
+        dense_six_bit: args.dense_six_bit,
         ..EngineOptions::default()
     };
     let began = Instant::now();
     let mut engine = FlashNextEngine::load_artifact(&artifact, options).unwrap_or_else(|e| panic!("load {}: {e}", artifact.display()));
     println!(
-        "=== route {:?} kv {} lanes {} drafts {} rows {} artifact {} loaded in {:.1} s",
+        "=== route {:?} kv {} lanes {} drafts {} rows {} six-bit {} artifact {} loaded in {:.1} s",
         args.route,
         args.kv.as_str(),
         args.lanes,
         if args.route == Route::Verify { args.drafts } else { 0 },
         args.rows,
+        args.dense_six_bit,
         artifact.display(),
         began.elapsed().as_secs_f64()
     );
