@@ -20,6 +20,13 @@
 //!   whose plan has none, graphs no chunk.
 //! - **A fill that fails fails its span with its error** before any capture,
 //!   and the graphs serve on.
+//! - **A chunk whose capture fails runs eagerly, its host side once**: a
+//!   forward that fails under capture at its last layer (a test tap that
+//!   copies to pageable memory) leaves nothing a second run sees twice -- the
+//!   residency's steps are device work and the joins its capture rules name,
+//!   the n-gram rows were taken before the capture -- so the chunk and the
+//!   eager chunks after it prefill as the eager twin does, the tap writing its
+//!   rows once, and the load's graphs are off, naming why.
 //!
 //! It prints what the graphs cost and saved (capture, update, instantiation,
 //! a chunk's time graphed and eager) for #878's finding; the served speed is
@@ -115,7 +122,7 @@ fn graphs(engine: &FlashNextEngine) -> ignis_core::step::PrefillGraphs {
     engine.prefill_graphs(None).expect("the graphs' counters")
 }
 
-fn check(path: &Path, cache: Option<u64>) {
+fn check(path: &Path, cache: Option<u64>, last: LastLayer) {
     let what = match cache {
         Some(bytes) => format!("{} (expert cache {} GiB)", path.display(), bytes >> 30),
         None => path.display().to_string(),
@@ -258,6 +265,68 @@ fn check(path: &Path, cache: Option<u64>) {
         sparse(&eager_a, &eager_b),
         sparse(&graphed_a, &graphed_b),
     );
+
+    // A chunk whose capture fails runs eagerly, its host side once (the review of #866): the
+    // attention-input tap armed on the last layer for a's second chunk copies to pageable memory,
+    // which no capture takes, so the forward under capture fails there, after every earlier layer's
+    // residency step and its experts' staging on an expert cache that moves them; the chunk then
+    // runs eagerly, the tap writing its rows once, and the load's later chunks run eagerly too.
+    let before = engine.prefill_graphs(Some(true)).expect("the switch");
+    let (mut seq, mut context) = engine.sequence().unwrap();
+    let mut failing = Spans::new();
+    let mut written = 0i64;
+    let mut tapped = vec![0u16; CHUNK * last.hidden];
+    for (i, span) in spans_a.iter().enumerate() {
+        let what = format!("{what}: a's span {i}, its capture failing at span 1");
+        if i != 1 {
+            failing.span(&engine, &mut seq, &mut context, span, &what);
+            continue;
+        }
+        let layer = [last.layer];
+        let armed = unsafe {
+            ignis_fn_attention_input_tap_arm(tapped.as_mut_ptr(), CHUNK as i64, CHUNK as i64, last.hidden as i32, layer.as_ptr(), 1)
+        };
+        assert_eq!(armed, 0, "{what}: the tap arms");
+        failing.span(&engine, &mut seq, &mut context, span, &what);
+        assert_eq!(unsafe { ignis_fn_attention_input_tap_disarm(&mut written) }, 0, "{what}: the tap disarms");
+    }
+    drop(seq);
+    for (i, (f, e)) in failing.logits.iter().zip(&eager_a.logits).enumerate() {
+        assert!(f == e, "{what}: a's span {i} after a failed capture: the last position's logits against eager");
+    }
+    let (f, e) = (failing.states.last().unwrap(), eager_a.states.last().unwrap());
+    assert!(f == e, "{what}: a's state after a failed capture, against eager: {:?}", first_difference(f, e));
+    assert_eq!(written, CHUNK as i64, "{what}: the failed chunk's host side ran once: the tap wrote its rows once");
+    assert!(tapped.iter().any(|&b| b & 0x7fff != 0), "{what}: the tap's rows are the eager run's");
+    let after = graphs(&engine);
+    assert_eq!(after.failed - before.failed, 1, "{what}: the one capture failed: {after:?}");
+    assert!(!after.on && after.off_reason.contains("tap"), "{what}: the load's graphs are off, naming why: {after:?}");
+    assert_eq!(after.graphed - before.graphed, 1, "{what}: the first chunk ran as a graph, the rest eagerly: {after:?}");
+    let again = engine.prefill_graphs(Some(true)).expect("the switch");
+    assert!(again.on && again.off_reason.is_empty(), "{what}: turned on again, the failure forgotten");
+}
+
+/// The last layer and the hidden width of a load, where the forced capture
+/// failure arms the attention-input tap.
+#[derive(Clone, Copy)]
+struct LastLayer {
+    layer: i32,
+    hidden: usize,
+}
+
+// The attention-input tap's ABI (`kernel/include/ignis_fn_residual_tap.h`), test-only and in every
+// build of the leaf; ignis_core binds it behind its `residual-tap` feature, which this test does
+// not take, so it is declared here.
+unsafe extern "C" {
+    fn ignis_fn_attention_input_tap_arm(
+        out_rows: *mut u16,
+        first_position: i64,
+        max_rows: i64,
+        hidden: i32,
+        layers: *const i32,
+        layer_count: i32,
+    ) -> i32;
+    fn ignis_fn_attention_input_tap_disarm(rows_written: *mut i64) -> i32;
 }
 
 /// The review of #866: a load with a DFlash2 drafter graphs no chunk, a span
@@ -303,8 +372,9 @@ fn a_graphed_chunk_prefills_as_an_eager_one() {
     }
     // Every Qwen4-35B-A3B expert on the card, as the model is served; and a cache of under half of
     // them, which stages experts through the prompt.
-    check(&qwen4, Some(14 << 30));
-    check(&qwen4, Some(6 << 30));
-    check(&flash_next, None);
+    let (qwen4_last, flash_next_last) = (LastLayer { layer: 39, hidden: 2048 }, LastLayer { layer: 47, hidden: 2560 });
+    check(&qwen4, Some(14 << 30), qwen4_last);
+    check(&qwen4, Some(6 << 30), qwen4_last);
+    check(&flash_next, None, flash_next_last);
     a_dflash2_load_graphs_no_chunk(&qwen4);
 }
