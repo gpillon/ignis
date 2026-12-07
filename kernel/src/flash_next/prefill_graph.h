@@ -21,7 +21,7 @@
 // memsets, event records and waits on streams forked from the chunk's, copies from page-locked
 // host memory written before the launch. Not a host synchronize, a copy to or from pageable host
 // memory, or an allocation: a forward that makes one fails its capture (a test's armed tap, which
-// copies to the host, is one). Such a chunk launched nothing; the caller runs it eagerly and turns
+// copies to the host, refuses one by name, residual_tap.cu). Such a chunk launched nothing; the caller runs it eagerly and turns
 // the load's graphs off (fail), so the load runs every later chunk eagerly too, as before graphs.
 // The forward's host side under the failed capture leaves nothing that run sees twice (the review
 // of #866; crates/core/tests/flash_next_prefill_graphs_gpu.rs fails one at its last layer):
