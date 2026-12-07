@@ -82,6 +82,12 @@ long prompts' and the agent requests' differing. Its quality price is #880's fin
   plan's `prefill_graphs` line.
 - #880: [its finding](2026-12-07-qwen4-35b-a3bs-dense-prompt-matrices-on-fp8-activations.md): the five wide dense
   projections of a 2,048-token chunk 33.3 -> 12.4 ms, 20.8 ms less a chunk.
+- #881 (`model.dense_six_bit`, an option, off): its bench's dense decode GEMVs 10% shorter at 1-3 rows, 12% at 4, the
+  same at 8. Its KLD against the original model, relative to the 8-bit load's, passes the whole-set rule on all four
+  legs: the prompt route 1.020x (top-1 -0.13 points) on `hq-e8-2b` KV and 1.024x (-0.18) on BF16 KV, decode on 4
+  lanes 1.020x (-0.11) and 1.022x (-0.12); per domain, top-1 loses more than 0.5 points on 2,048-token English
+  (-0.71) and Chinese (-0.62) prompts (the prompt route, both KV formats) and on prose written on BF16 KV (-0.66).
+  Served: not measured.
 
 ## Finding
 
@@ -124,9 +130,10 @@ Inferred:
   fallback (a capture that fails, the chunk run eagerly).
 - At 65 rows the two #879 figures are given in the order of the 2,048-row ones; which model each is, is not recorded
   with them.
+- #881's option was in neither pair: its gain is its bench's alone.
 - Only the RTX 5090; the `.ninfer` artifact, not the `.ignis` one.
 
 ## Follow-ups
 
 - #883: the wave's final served pair and the full GPU profile.
-- #881: the 6-bit dense decode option's own row on the speed options' page.
+- #881: the 6-bit dense decode option's served writing speed, beside its quality price on the speed options' page.
