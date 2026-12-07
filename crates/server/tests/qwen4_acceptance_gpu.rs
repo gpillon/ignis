@@ -16,7 +16,6 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::PathBuf;
 
 use ignis_artifact::packer::{sidecar_path, QWEN4_35B_A3B_ARTIFACT_FILE_NAME};
 use ignis_bench::flash_next::kld::{self, DomainVerdict};
@@ -26,7 +25,6 @@ use ignis_bench::oracle::Fixture;
 use ignis_core::flash_next::{EngineOptions, FlashNextEngine};
 use ignis_core::{gpu_profile, KvFormat};
 
-const MODEL_DIR: &str = "F:/ai/models/Qwen4-35B-A3B-ignis";
 
 /// The scorers' view of the engine.
 struct Engine(FlashNextEngine);
@@ -44,7 +42,7 @@ impl SpanLogits for Engine {
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its references"]
 fn the_engine_holds_to_the_references_the_conversion_recorded() {
-    let dir = std::env::var_os("IGNIS_QWEN4_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from);
+    let dir = ignis_core::flash_next::qwen4_dir();
     let artifact = dir.join(QWEN4_35B_A3B_ARTIFACT_FILE_NAME);
     let references = dir.join("references");
     let fixture = references.join("g1_qwen4_35b_a3b.json");

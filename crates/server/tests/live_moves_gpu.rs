@@ -52,7 +52,6 @@ const FLASH_NEXT_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 const MODEL_FLASH_NEXT: &str = "qwen3.8-flash-next";
 /// Flash-Next's EOS (generation_config.json).
 const EOS_FLASH_NEXT: u32 = 248_044;
-const QWEN4_DIR: &str = "F:/ai/models/Qwen4-35B-A3B-ignis";
 const MODEL_QWEN4: &str = "qwen4-35b-a3b";
 const PAGE_TOKENS: u32 = 64;
 const CONTEXT: u32 = 8192;
@@ -190,7 +189,7 @@ fn load(family: Family, tier: Tier, blobs: &BlobDir) -> Option<(ConcreteSchedule
             .map(|(s, r)| (s, r, MODEL_FLASH_NEXT.to_owned()))
         }
         Family::Qwen4Dflash2 => {
-            let dir = std::env::var_os("IGNIS_QWEN4_DIR").map_or_else(|| PathBuf::from(QWEN4_DIR), PathBuf::from);
+            let dir = ignis_core::flash_next::qwen4_dir();
             let path = dir.join(QWEN4_35B_A3B_ARTIFACT_FILE_NAME);
             if !path.exists() && gpu_profile::skip_or_fail(&format!("no Qwen4-35B-A3B artifact at {}", path.display())) {
                 return None;

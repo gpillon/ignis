@@ -31,12 +31,11 @@ use ignis_core::flash_next::{artifact_in, EngineOptions, FlashNextEngine};
 use ignis_core::gpu_profile;
 use ignis_core::speculation::{FlashNextSpeculation, SpeculativeBackend};
 
-const QWEN4_DIR: &str = "F:/ai/models/Qwen4-35B-A3B-ignis";
 const TOKENS: usize = 24;
 
 /// The main container with its MTP head beside it, or None with a skip.
 fn artifact() -> Option<PathBuf> {
-    let dir = std::env::var_os("IGNIS_QWEN4_DIR").map_or_else(|| PathBuf::from(QWEN4_DIR), PathBuf::from);
+    let dir = ignis_core::flash_next::qwen4_dir();
     let path = artifact_in(&dir);
     if !path.exists() {
         gpu_profile::skip_or_fail(&format!("no artifact at {}", path.display()));

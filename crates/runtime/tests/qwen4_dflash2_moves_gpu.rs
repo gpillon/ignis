@@ -44,7 +44,6 @@ use ignis_core::speculation::{FlashNextSpeculation, SpeculativeBackend};
 use ignis_core::{BlobIdentity, DecodeParams, IdentityField, KvFormat, SpecCounters, Speculation};
 use ignis_runtime::{DecodeLane, FlashNextLeaf, FlashNextModel, FlashNextSequence, StepLeaf, TransferWindow, KV_PAGE_TOKENS};
 
-const QWEN4_DIR: &str = "F:/ai/models/Qwen4-35B-A3B-ignis";
 const MAX_CONTEXT: u32 = 8192;
 const DRAFTS: u32 = 7;
 /// The history before the opener, not a whole number of pages.
@@ -91,7 +90,7 @@ fn leaf(kv_format: KvFormat) -> Option<FlashNextLeaf> {
 }
 
 fn model_dir() -> PathBuf {
-    std::env::var_os("IGNIS_QWEN4_DIR").map_or_else(|| PathBuf::from(QWEN4_DIR), PathBuf::from)
+    ignis_core::flash_next::qwen4_dir()
 }
 
 /// A recorded conversation (`phase-a/chat4.tokens.u32` beside the artifact:
