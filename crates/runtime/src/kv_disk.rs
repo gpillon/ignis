@@ -847,10 +847,15 @@ impl DiskStore {
     }
 
     /// Whether the volume can take a file of `file_bytes` more and keep its
-    /// margin, with `in_flight` bytes of files already being written.
-    pub fn fits(&self, file_bytes: u64, in_flight: u64) -> bool {
+    /// margin, with `in_flight` bytes of files already being written. The
+    /// write deletes files of `freed_bytes` first (ADR 0045, ADR 0029), still
+    /// on the volume now: it is asked only for its net growth.
+    pub fn fits(&self, file_bytes: u64, freed_bytes: u64, in_flight: u64) -> bool {
         match (self.free)() {
-            Ok(free) => free.saturating_sub(in_flight) >= file_bytes.saturating_add(self.margin_bytes),
+            Ok(free) => {
+                free.saturating_add(freed_bytes).saturating_sub(in_flight)
+                    >= file_bytes.saturating_add(self.margin_bytes)
+            }
             Err(_) => false,
         }
     }
@@ -942,11 +947,18 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(store.budget_bytes(), 16 << 30);
-        assert!(store.fits(1 << 30, 0));
+        assert!(store.fits(1 << 30, 0, 0));
         free.store(11 << 30, Ordering::Relaxed);
-        assert!(store.fits(1 << 30, 0), "exactly at the margin still fits");
-        assert!(!store.fits(1 << 30, 1), "a byte past it, landing files counted, does not");
-        assert!(!store.fits(2 << 30, 0));
+        assert!(store.fits(1 << 30, 0, 0), "exactly at the margin still fits");
+        assert!(!store.fits(1 << 30, 0, 1), "a byte past it, landing files counted, does not");
+        assert!(!store.fits(2 << 30, 0, 0));
+        // GitHub #840: files the write deletes first count for what they
+        // free, never past the margin.
+        free.store(10 << 30, Ordering::Relaxed);
+        assert!(!store.fits(1 << 30, 0, 0), "a volume at its margin takes no growth");
+        assert!(store.fits(1 << 30, 1 << 30, 0), "a file in place of one as large does");
+        assert!(!store.fits(2 << 30, 1 << 30, 0), "a file larger than what it displaces does not");
+        assert!(!store.fits(1 << 30, 1 << 30, 1), "landing files still count");
         drop(store);
         let _ = std::fs::remove_dir_all(&location);
     }

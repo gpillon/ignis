@@ -36,7 +36,6 @@ use ignis_core::flash_next::{artifact_in, EngineOptions, FlashNextEngine, LaneRo
 use ignis_core::kv_format::KvFormat;
 use ignis_core::speculation::{DraftLength, FlashNextSpeculation, SpeculativeBackend};
 
-const QWEN4_DIR: &str = "F:/ai/models/Qwen4-35B-A3B-ignis";
 const PROMPT_TOKENS: usize = 1536;
 const WARMUP: usize = 4;
 const LANES: u32 = 4;
@@ -94,7 +93,7 @@ fn main() -> Result<(), String> {
         .collect::<Result<_, _>>()?;
     let tokens: usize = flag("--tokens").map_or(Ok(96), |v| v.parse().map_err(|e| format!("--tokens: {e}")))?;
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    let dir = std::env::var_os("IGNIS_QWEN4_DIR").map_or_else(|| PathBuf::from(QWEN4_DIR), PathBuf::from);
+    let dir = ignis_core::flash_next::qwen4_dir();
     let path = artifact_in(&dir);
     let main = Reader::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let vocab = FlashNextGeometry::of(&main).map_err(|e| e.to_string())?.vocab as u32;

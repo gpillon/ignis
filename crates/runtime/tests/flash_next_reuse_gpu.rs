@@ -49,7 +49,6 @@ use ignis_core::{ArtifactHash, BlobIdentity, DecodeParams, KvFormat};
 use ignis_runtime::{DecodeLane, FlashNextLeaf, FlashNextModel, FlashNextSequence, StepLeaf, KV_PAGE_TOKENS};
 
 const FLASH_NEXT_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
-const QWEN4_DIR: &str = "F:/ai/models/Qwen4-35B-A3B-ignis";
 const MAX_CONTEXT: u32 = 16 * 1024;
 /// Turn N+1's new tokens, and the tokens decoded after them.
 const NEW_TOKENS: usize = 300;
@@ -75,7 +74,7 @@ fn flash_next() -> PathBuf {
 }
 
 fn qwen4() -> PathBuf {
-    let dir = std::env::var_os("IGNIS_QWEN4_DIR").map_or_else(|| PathBuf::from(QWEN4_DIR), PathBuf::from);
+    let dir = ignis_core::flash_next::qwen4_dir();
     dir.join(QWEN4_35B_A3B_ARTIFACT_FILE_NAME)
 }
 
