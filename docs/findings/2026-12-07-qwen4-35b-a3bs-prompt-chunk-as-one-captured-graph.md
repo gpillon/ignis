@@ -10,7 +10,7 @@
 - Related: https://github.com/gpillon/ignis/issues/878, https://github.com/gpillon/ignis/issues/866,
   https://github.com/gpillon/ignis/issues/811
 - Superseded by: none
-- Summary: On the RTX 5090 a later 2,048-token prompt chunk run as one captured graph took 459 ms against 468 eager on Qwen4-35B-A3B, 595 against 630 with a 6 GiB expert cache, 1.42 against 1.54 s on Flash-Next, bit for bit
+- Summary: On the RTX 5090 a 2,048-token prompt chunk run as one captured graph is the eager chunk bit for bit on Qwen4-35B-A3B and Flash-Next, two execs per load, at most 16 MiB; speed in a test process only, the served pair pending
 
 ## Question
 
@@ -53,8 +53,10 @@ Observed:
   its later ones (sparse) differ in node count, every later chunk of a shape
   updates its exec in place (1.1 to 2.3 ms) rather than instantiating one
   (6.8 to 10.9 ms).
-- The capture and the update cost 4 to 7 ms a chunk, and the chunk still ran
-  9, 35 and 118 ms sooner.
+- The capture and the update cost 4 to 7 ms a chunk, and the chunk's span
+  read 9, 35 and 118 ms shorter graphed. That is a median of three spans in a
+  test process, outside a quiet window, with other builds on the host: it
+  does not establish a speed-up, which the served pair measures.
 - The execs took at most 16 MiB (8 MiB each); the same graphs read 0 MiB on
   another load, so the reading depends on what the driver already holds.
 
@@ -63,12 +65,15 @@ which is larger where the residency stages experts and on Flash-Next's deeper
 stack; a served chunk, whose span also carries the server's own work, saves
 the same milliseconds out of a larger whole.
 
-The test first failed on its own comparison, not on a graph: a snapshot
+The test's first run failed on one comparison: the state of the prompt whose
+eager twin ran on pages another sequence had just released, all its logits
+equal. Inferred from that run and from the code, not printed by it: a snapshot
 carries its last KV page whole, and the indexer's block keys of a page past
 the sequence's frontier are whatever the page's previous occupant wrote there
 (`ignis_seq_alloc` zeroes the KV planes and the indexer's per-slot tail, not
-the indexer's per-page keys), so a twin on other pages differed there and
-nowhere else. Its prompts are now whole pages long.
+the indexer's per-page keys in `indexer_state`), so a twin on other pages
+differs there. The prompts are now whole pages long, and with them every
+state compared equal.
 
 ## Implications
 
@@ -77,8 +82,11 @@ nowhere else. Its prompts are now whole pages long.
 - A chunk with media, a rope delta, or rows a DFlash2 drafter's window keeps
   runs eagerly. The Flash-Next leaf passes no drafter floor, so on a DFlash2
   load every chunk of a prompt sent a chunk at a time is tapped and runs
-  eagerly; the default drafter, the MTP head, runs after the forward and
-  leaves every full chunk graphed.
+  eagerly, while its plan still holds the line; the default drafter, the MTP
+  head, runs after the forward and leaves every full chunk graphed.
+- A graph that fails runs its chunk eagerly and turns the load's graphs off
+  (`ignis.runtime.prefill_graphs_off`); no test makes one fail, and the
+  forward's host side then runs twice for that chunk.
 
 ## Limits and unknowns
 
