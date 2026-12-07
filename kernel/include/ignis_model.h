@@ -333,6 +333,20 @@ enum ignis_prefill_linear {
   IGNIS_PREFILL_LINEAR_DENSE = 1,
 };
 
+/* GitHub #880 (spec #866): the activations a Qwen4-35B-A3B prompt chunk's dense FP8 row-scale
+ * matrices take. A decode round, a verify round, the MTP head and the shared expert keep BF16
+ * activations either way. */
+enum ignis_prefill_dense_activations {
+  /* BF16: the FP8 linear's tensor-core route (W8A16), every load's before the option. A zeroed
+   * option's. */
+  IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16 = 0,
+  /* FP8: each call's activations quantized per token to E4M3, then the W8A8 GEMM on the
+   * block-scaled FP8 tensor cores (ignis_image_gemm.h), on the matrices where that runs faster
+   * (kernel/src/flash_next/flash_next_internal.h `takes_fp8_activations`); moves bits. Qwen4-35B-A3B's
+   * program alone, on a card of compute capability 12.0, which holds the GEMM. */
+  IGNIS_PREFILL_DENSE_ACTIVATIONS_FP8 = 1,
+};
+
 /* GitHub #514: the 27B's gated delta net prefill route, which no load option
  * names: decided once per load from the card's generation, unless the
  * measurement switch IGNIS_GDN_PREFILL (`ours` or `vendored`) does
@@ -703,6 +717,12 @@ struct ignis_model_load_options {
   float mtp_chain_column_cost;
   float mtp_chain_step_cost;
   float mtp_chain_threshold;
+  /* GitHub #880: enum ignis_prefill_dense_activations; anything else is refused, and FP8 on the
+   * 27B, on Flash-Next's geometry and on a card with no image of the W8A8 GEMM, each by name.
+   * Fixed for the life of the load; under FP8 the prefill scratch holds a call's activation codes
+   * and scales beside its own peak. In the tail padding after `mtp_chain_threshold`: the struct's
+   * size did not move. */
+  uint32_t prefill_dense_activations;
 };
 
 #ifdef __cplusplus
@@ -747,7 +767,8 @@ static_assert(offsetof(struct ignis_model_load_options, size) == 0 &&
                   offsetof(struct ignis_model_load_options, draft_vocab_context) == 220 &&
                   offsetof(struct ignis_model_load_options, mtp_chain_column_cost) == 224 &&
                   offsetof(struct ignis_model_load_options, mtp_chain_step_cost) == 228 &&
-                  offsetof(struct ignis_model_load_options, mtp_chain_threshold) == 232,
+                  offsetof(struct ignis_model_load_options, mtp_chain_threshold) == 232 &&
+                  offsetof(struct ignis_model_load_options, prefill_dense_activations) == 236,
               "ignis_model_load_options's field offsets drifted from crates/core/src/model_load.rs IgnisModelLoadOptions");
 #endif
 

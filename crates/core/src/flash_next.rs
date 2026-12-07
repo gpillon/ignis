@@ -107,6 +107,10 @@ pub struct EngineOptions {
     /// Vision (GitHub #557, ADR 0087): the media embedding pool the forward
     /// reads image rows from; `None`, a text load as before.
     pub vision: Option<crate::vision::Vision>,
+    /// GitHub #880: the activations a prompt chunk's dense FP8 matrices take
+    /// (`model.prefill_dense_activations`); FP8 is Qwen4-35B-A3B's alone,
+    /// the leaf refusing it on Flash-Next by name.
+    pub prefill_dense_activations: crate::prefill_attention::PrefillDenseActivations,
 }
 
 impl EngineOptions {
@@ -140,6 +144,7 @@ impl EngineOptions {
             speculation: self.speculation,
             rope_scaling: self.rope_scaling,
             vision: self.vision,
+            prefill_dense_activations: self.prefill_dense_activations,
         }
     }
 
@@ -249,6 +254,7 @@ impl Default for EngineOptions {
             speculation: None,
             rope_scaling: RopeScaling::NONE,
             vision: None,
+            prefill_dense_activations: crate::prefill_attention::PrefillDenseActivations::Bf16,
         }
     }
 }

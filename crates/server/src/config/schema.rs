@@ -31,7 +31,7 @@ use std::path::PathBuf;
 
 use ignis_core::compute::ModelFamily;
 use ignis_core::ngram_cache::CacheLocation;
-use ignis_core::{DraftRule, ExceptionWeightsSetting, KvFormat, PrefillAttention, PrefillLinear, RopeSetting};
+use ignis_core::{DraftRule, ExceptionWeightsSetting, KvFormat, PrefillAttention, PrefillDenseActivations, PrefillLinear, RopeSetting};
 use serde_json::{Map, Value};
 
 use super::field::{Applicability, Attr, FieldMeta, Validator};
@@ -223,6 +223,7 @@ pub fn field(group: &str, name: &str) -> Option<&'static FieldMeta> {
 
 const ALL: Applicability = Applicability::AllFamilies;
 const QWEN38_ONLY: Applicability = Applicability::Only(&[ModelFamily::Qwen38_27b]);
+const QWEN4_ONLY: Applicability = Applicability::Only(&[ModelFamily::Qwen4_35bA3b]);
 /// The models with routed experts and an n-gram table ([`ModelFamily::WITH_EXPERTS`]).
 const EXPERT_MODELS: Applicability = Applicability::Only(ModelFamily::WITH_EXPERTS);
 /// The models with a vision tower ([`ModelFamily::WITH_VISION`]).
@@ -375,6 +376,19 @@ config_group! {
         /// tensor, so the field changes nothing there; Flash-Next has none.
         exception_weights: ExceptionWeightsKind = ExceptionWeightsSetting::default(), Validator::OneOf(&ExceptionWeightsSetting::NAMES), QWEN38_ONLY,
             [Visible, Patchable, ReloadRequired];
+        /// The activations Qwen4-35B-A3B's prompt chunks feed their dense
+        /// FP8 matrices (GitHub #880): `bf16`, the default, or `fp8`, each
+        /// call's activations quantized per token to FP8 and multiplied on
+        /// the FP8 tensor cores, on the matrices where that runs faster (the
+        /// GDN's qkv, z and out projections and the attention's q and o, on
+        /// a chunk of 512 tokens or more). `fp8` moves the prompt's bits,
+        /// and with them the answer's; the decode and verify rounds, the MTP
+        /// head and the shared expert keep BF16 either way. It runs on a
+        /// card of compute capability 12.0 (the RTX 50 and RTX PRO cards),
+        /// and the load refuses it on any other by name. The 27B and
+        /// Flash-Next refuse a named value.
+        prefill_dense_activations: PrefillDenseActivationsKind = PrefillDenseActivations::default(),
+            Validator::OneOf(&PrefillDenseActivations::NAMES), QWEN4_ONLY, [Visible, Patchable, ReloadRequired];
         /// The prefill chunk width, in tokens, while a lane is decoding.
         prefill_chunk: Tokens = super::DEFAULT_PREFILL_CHUNK, Validator::MultipleOf(super::PREFILL_CHUNK_ALIGNMENT as u64), ALL,
             [Visible, Patchable, ReloadRequired, Scoped];
@@ -1623,6 +1637,7 @@ mod tests {
         }
         assert_eq!(names("model", "prefill_attention"), PrefillAttention::NAMES.to_vec());
         assert_eq!(names("model", "exception_weights"), ExceptionWeightsSetting::NAMES.to_vec());
+        assert_eq!(names("model", "prefill_dense_activations"), vec!["bf16", "fp8"]);
         for name in names("spec", "backend") {
             assert!(SpecBackend::parse(name).is_ok(), "{name}");
         }

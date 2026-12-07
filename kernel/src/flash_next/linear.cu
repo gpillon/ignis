@@ -16,16 +16,24 @@
 //   over 32-wide K steps, operands staged in shared memory.
 // Both need `cols` to be a multiple of 8 (16-byte rows); every Flash-Next
 // linear's is a multiple of 64.
+//
+// GitHub #880: a prompt chunk's FP8 row-scale matrix that takes_fp8_activations takes, when its
+// call asks for FP8 activations, runs the 27B's exception route instead (fp8_exception.h): x
+// quantized per token to E4M3 (ignis_image_quantize_tokens: scale amax / 448, codes rounded to
+// nearest even), then the W8A8 GEMM on the block-scaled FP8 tensor cores (ignis_image_gemm_w8a8),
+// its codes and scales in the call's scratch.
 
 #include "flash_next_internal.h"
 
 #include "ignis_fp8_linear.h"
+#include "ignis_image_gemm.h"
 
 #include <cuda_bf16.h>
 #include <mma.h>
 
 #include <algorithm>
 #include <cstdint>
+#include <exception>
 #include <string>
 
 namespace ignis::flash_next {
@@ -172,11 +180,34 @@ bool aligned16(const void *p) {
   return (reinterpret_cast<std::uintptr_t>(p) & 15U) == 0;
 }
 
+// GitHub #880: y = W x on FP8 activations, for a weight takes_fp8_activations takes.
+int32_t fp8_activation_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_f32,
+                              ninfer::DeviceArena &scratch, cudaStream_t stream) {
+  const auto tokens = static_cast<uint32_t>(rows), cols = static_cast<uint32_t>(w.cols);
+  try {
+    auto scope = scratch.scope();
+    void *codes = scratch.alloc_bytes(static_cast<std::size_t>(rows) * cols).data;
+    auto *scales = static_cast<float *>(scratch.alloc_bytes(static_cast<std::size_t>(rows) * sizeof(float)).data);
+    if (ignis_image_quantize_tokens(x, tokens, cols, codes, scales, stream) != 0 ||
+        ignis_image_gemm_w8a8(w.data, static_cast<uint32_t>(w.rows), cols, codes, scales, tokens, y, y_f32 ? 1U : 0U,
+                              stream) != 0) {
+      fn_set_error("fn_linear (FP8 [" + std::to_string(w.rows) + "," + std::to_string(w.cols) +
+                   "], FP8 activations): " + ignis_image_gemm_last_error());
+      return -1;
+    }
+    return 0;
+  } catch (const std::exception &e) {
+    fn_set_error("fn_linear (FP8 [" + std::to_string(w.rows) + "," + std::to_string(w.cols) +
+                 "], FP8 activations): " + e.what());
+    return -1;
+  }
+}
+
 }  // namespace
 
 int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_f32,
-                  ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t launch_rows) {
-  (void)scratch;  // neither route needs a workspace
+                  ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t launch_rows, bool fp8_activations) {
+  // The GEMV and the tensor cores need no workspace; FP8 activations (GitHub #880) take theirs from `scratch`.
   if (w.data == nullptr || x == nullptr || y == nullptr || rows <= 0 || w.rows <= 0 || w.cols <= 0) {
     fn_set_error("fn_linear: null operand or empty shape");
     return -1;
@@ -192,6 +223,9 @@ int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_
       }
     }
     return 0;
+  }
+  if (fp8_activations && takes_fp8_activations(w, rows)) {
+    return fp8_activation_linear(w, x, rows, y, y_f32, scratch, stream);
   }
   switch (w.format) {
     case WeightFormat::Fp8RowScale:

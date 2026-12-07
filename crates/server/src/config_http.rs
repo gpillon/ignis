@@ -1030,6 +1030,21 @@ mod tests {
         assert!(!reloads(&own, json!({ "reuse": { "kv_host_pool_bytes": "1G" } })), "a group value the running family overrides");
     }
 
+    /// GitHub #880: Qwen4-35B-A3B's prompt activations are shown in its
+    /// section of `GET /v1/config` at BF16, and FP8 is a reload: the load
+    /// plans the prefill scratch that holds a chunk's FP8 activations.
+    #[test]
+    fn the_prefill_dense_activations_are_shown_and_reload() {
+        let running = config(&["--profile", "none"]).for_family(ModelFamily::Qwen4_35bA3b).unwrap();
+        let document = visible_document(&running);
+        assert_eq!(document["model"]["qwen435ba3b"]["prefill_dense_activations"], "bf16", "{document}");
+        let reloads = |body: Value| needs_reload(&running, &running.with_patch(&read_patch(&body).unwrap()).unwrap());
+        assert!(reloads(json!({ "model": { "qwen435ba3b": { "prefill_dense_activations": "fp8" } } })));
+        assert!(!reloads(json!({ "model": { "qwen435ba3b": { "prefill_dense_activations": "bf16" } } })), "the value already running");
+        let refused = running.with_patch(&read_patch(&json!({ "model": { "qwen435ba3b": { "prefill_dense_activations": "int8" } } })).unwrap());
+        assert!(refused.is_err_and(|e| e.0.contains("prefill_dense_activations") && e.0.contains("int8")));
+    }
+
     /// GitHub #869: Qwen4-35B-A3B's draft length's rows and its draft
     /// vocabulary's switch are shown in its section of `GET /v1/config` at
     /// their defaults, and either changed is a reload: the load captures its

@@ -658,6 +658,11 @@ records a baseline.
   (GitHub #817). `--16gb` simulates a 16 GB card: a budget of 15,753,940,042
   bytes with the expert cache's floor lifted, a context of 131,072, as many lanes
   as the most requests at once (4 by default) and 1 GiB of n-gram table.
+  `--baseline-arg <word>` and `--candidate-arg <word>` (GitHub #880), each
+  repeated once per word, add words to that build's command line after these
+  flags, and the tables name the build with them: one server against itself
+  with a setting on and off, e.g. `--baseline <exe> --candidate <exe>
+  --candidate-arg --model-prefill-dense-activations --candidate-arg fp8`.
 - **The requests.** Answers of code, JSON, conversation and prose, one request at a
   time, and at each count of `--at-once` (4 by default; `2,3,4,8` lists several)
   at temperature 0 and again at 1, in as many rounds of that count as make each
