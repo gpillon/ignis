@@ -127,14 +127,15 @@ fi
 # MSVC environment the build imports (no cl.exe on this PATH, so it does, when
 # Visual Studio is installed) and the ninja directory it puts on PATH must not
 # reach that cargo (VCINSTALLDIR and VSCMD_ARG_TGT_ARCH are in the C
-# dependencies' fingerprints). Stand-ins for cmake, ninja and nvcc let the copy
-# run to its end; a CUDA_PATH with no nvcc makes it fail half way.
+# dependencies' fingerprints). Stand-ins for cmake (a function, which comes
+# before any cmake the import puts on PATH), ninja and nvcc let the copy run
+# to its end; a CUDA_PATH with no nvcc makes it fail half way.
 if [ -n "$windows" ]; then
-    mkdir -p "$tmp/stub" "$tmp/ninja" "$tmp/cuda/bin" "$tmp/nocuda"
-    echo '@exit /b 0' > "$tmp/stub/cmake.cmd"
+    mkdir -p "$tmp/ninja" "$tmp/cuda/bin" "$tmp/nocuda"
     : > "$tmp/ninja/ninja.exe"
     : > "$tmp/cuda/bin/nvcc.exe"
     cat > "$tmp/caller.ps1" <<'EOF'
+function cmake { $global:LASTEXITCODE = 0 }
 function Get-EnvLines { [Environment]::GetEnvironmentVariables().GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" } }
 $before = Get-EnvLines
 try { & $args[0] $args[1]; $code = $LASTEXITCODE } catch { $code = 'error' }
@@ -144,7 +145,7 @@ EOF
     # in_session <name> <CUDA_PATH> <expected code>
     in_session() {
         out="$(env -u VCINSTALLDIR -u VSCMD_ARG_TGT_ARCH \
-            PATH="/c/Windows/System32:/c/Windows/System32/WindowsPowerShell/v1.0:$tmp/stub" \
+            PATH="/c/Windows/System32:/c/Windows/System32/WindowsPowerShell/v1.0" \
             IGNIS_NINJA_DIR="$(cygpath -w "$tmp/ninja")" CUDA_PATH="$(cygpath -w "$2")" \
             powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$tmp/caller.ps1")" \
             "$(cygpath -w "$tmp/kernel/build.ps1")" "$(cygpath -w "$tmp/kernel-build")" 2>&1)"
