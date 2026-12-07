@@ -92,6 +92,12 @@ impl MappedFiles {
         &self.0[0].map
     }
 
+    /// The first file's name.
+    pub fn first_name(&self) -> String {
+        let path = &self.0[0].place.path;
+        path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
+    }
+
     /// The size of every file that is there, together.
     pub fn bytes(&self) -> u64 {
         self.0.iter().map(|file| file.place.bytes).sum()
