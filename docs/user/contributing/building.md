@@ -41,9 +41,10 @@ Release build, into `kernel/build/` —
 which `crates/*/build.rs` link. The PowerShell script imports the MSVC
 environment itself, so no developer prompt is needed. In a shell that already
 has one (`cl.exe` on `PATH`) it uses that environment as it is, so a toolchain
-the Visual Studio installer does not list builds too. It finds `ninja.exe` on
-`PATH`, or, from 0.11.3, in the directory `IGNIS_NINJA_DIR` names (`make`
-exports it from `local.mk`).
+the Visual Studio installer does not list builds too; from 0.11.3, under
+`make`, that is make's own import ([Working with make](make.md)). It finds
+`ninja.exe` on `PATH`, or, from 0.11.3, in the directory `IGNIS_NINJA_DIR`
+names (`make` exports it from `local.mk`).
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File kernel\build.ps1
