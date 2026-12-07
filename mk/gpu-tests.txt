@@ -27,7 +27,7 @@
 # rather than checks (a timing, a sweep, a study).
 
 watch kernel/** crates/*/src/** crates/*/build.rs crates/*/Cargo.toml Cargo.toml Cargo.lock
-cpu crates/speech/** crates/gpu-plan/** crates/artifact/src/bin/** crates/core/src/mock.rs
+cpu crates/speech/** crates/gpu-plan/** crates/vendor/** crates/artifact/src/bin/** crates/core/src/mock.rs
 cpu crates/server/src/user_docs.rs crates/server/src/playground.rs crates/server/src/openapi.rs crates/server/src/speech/**
 cpu crates/server/src/connector/** crates/server/src/download/** crates/server/src/download_http.rs
 cpu crates/server/src/removal_http.rs crates/server/src/expose.rs crates/server/src/config/tests.rs
