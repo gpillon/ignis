@@ -1153,6 +1153,40 @@ int32_t ignis_flash_next_ngram_rows_in_ram(struct ignis_model *model, int32_t in
 #define IGNIS_ROUND_GRAPHS_VERIFY_HAND_BACK 8u /* and its pass and commit hand back */
 int32_t ignis_flash_next_round_graphs(const struct ignis_model *model, uint32_t *out_flags);
 
+/* GitHub #878: a Flash-Next program load's prompt chunk graphs
+ * (kernel/src/flash_next/prefill_graph.h). A chunk of the load's full prefill
+ * width with no media, no rope delta and no drafter taps runs its forward as
+ * one graph captured for it -- the same kernels on the same arguments, so the
+ * same bits -- the exec of its shape updated in place; every other chunk runs
+ * eagerly, as before. On from the load. A chunk whose graph fails runs
+ * eagerly, and so does every later chunk of the load (`off_reason`). `on` 1
+ * turns them on (forgetting a failure), 0 off, -1 leaves them; `out`, when not
+ * NULL, receives what they did since the load, before the change. The 27B is
+ * refused. */
+struct ignis_prefill_graph_stats {
+  uint64_t graphed;           /* chunks whose forward ran as a graph */
+  uint64_t instantiated;      /* execs instantiated */
+  uint64_t updated;           /* execs updated in place from a chunk's capture */
+  uint64_t failed;            /* chunks whose graph failed and that ran eagerly */
+  uint64_t exec_bytes;        /* device memory the kept execs took at their instantiation */
+  uint64_t peak_exec_bytes;   /* the most exec_bytes held at once */
+  uint64_t capture_nanos;     /* host time: the captures */
+  uint64_t update_nanos;      /* the updates in place */
+  uint64_t instantiate_nanos; /* the instantiations */
+  uint32_t on;                /* 1 while the load's chunks run as graphs */
+  uint32_t slots;             /* the shapes kept, one exec each */
+  char off_reason[256];       /* why a failed graph turned them off, NUL-terminated; empty while on */
+};
+#ifdef __cplusplus
+/* Both sides pin the layout (here, and crates/core/src/step_abi.rs's mirror
+ * test, on CPU). */
+static_assert(sizeof(struct ignis_prefill_graph_stats) == 336 &&
+                  offsetof(struct ignis_prefill_graph_stats, on) == 72 &&
+                  offsetof(struct ignis_prefill_graph_stats, off_reason) == 80,
+              "ignis_prefill_graph_stats drifted from crates/core/src/step_abi.rs IgnisPrefillGraphStats");
+#endif
+int32_t ignis_flash_next_prefill_graphs(struct ignis_model *model, int32_t on, struct ignis_prefill_graph_stats *out);
+
 /* GitHub #586 (spec #287): a **repair** of `seq`'s pending token, which the
  * next round consumes and the scheduler has not let it consume yet. The
  * position is drawn again from the scores the call that drew it kept,
