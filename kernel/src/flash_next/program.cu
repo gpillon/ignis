@@ -1722,6 +1722,26 @@ int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
   if (constrained && options->out_logits != nullptr) {
     return refuse("out_logits cannot ride a round with a permitted set: its mask writes into the rows");
   }
+  // GitHub #872 (test-only): a teacher-forced round, `forced_tokens` `[batch_size][1]`: each lane's
+  // successor is its recorded token in place of its draw, so a walk of a held-out text reads every
+  // position through the round. Greedy lanes only, which count nothing a forced token would undo,
+  // and a load without a drafter, whose round makes no head entry or window from the draw.
+  const int32_t *forced = options->forced_tokens;
+  if (forced != nullptr) {
+    if (fn.mtp != nullptr || fn.dflash2 != nullptr || fn.draft_vocab != nullptr) {
+      return refuse("a teacher-forced round runs on a load without a drafter or a draft vocabulary");
+    }
+    if (constrained) return refuse("a teacher-forced round takes no permitted set");
+    for (uint64_t i = 0; i < batch_size; ++i) {
+      const std::string at = " at index " + std::to_string(i);
+      if (sampling[i].greedy == 0 && sampling[i].temperature > 0.0F) {
+        return refuse("a teacher-forced round is greedy; the lane samples" + at);
+      }
+      if (forced[i] < 0 || forced[i] >= vocab) {
+        return refuse("forced token " + std::to_string(forced[i]) + at + " is outside the vocabulary");
+      }
+    }
+  }
 
   const auto began = std::chrono::steady_clock::now();
   cudaStream_t stream = model->stream;
@@ -1908,6 +1928,8 @@ int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
   if (!constrained && options->out_permitted_probs != nullptr) {
     std::fill(options->out_permitted_probs, options->out_permitted_probs + batch_size, 0.0F);
   }
+  // GitHub #872: a forced lane's successor is its recorded token, cut as a draw is.
+  if (forced != nullptr) std::copy(forced, forced + batch_size, successors.begin());
   // GitHub #315 (ADR 0048): each lane's draw, after the anchor this round fed -- a stop id drawn with
   // the lane's reasoning block open becomes `</think>`, and its counted occurrence moves with it. On
   // an MTP load the round's head entry was made from the drawn token, as the prefill's is.

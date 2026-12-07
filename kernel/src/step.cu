@@ -3349,14 +3349,10 @@ namespace {
 // refuse. Empty when none.
 std::string flash_next_options_refusal(const struct ignis_decode_options *options) {
   if (options == nullptr || options->size != sizeof(struct ignis_decode_options)) return {};
-  // GitHub #267: teacher forcing is the 27B verify round's; Flash-Next's
-  // program has none, and a forced round run there would commit what its
-  // target samples.
-  if (options->forced_tokens != nullptr) {
-    return "forced_tokens is the 27B verify round's; a Flash-Next load has none";
-  }
-  // GitHub #692: and so are the forced drafts and the forced shape (GitHub
-  // #713: and each lane's).
+  // GitHub #872: teacher forcing itself (`forced_tokens`, #267) is Flash-Next's
+  // too, its plain round's and its verify round's (flash_next/program.cu,
+  // speculative.cu). GitHub #692: the forced drafts and the forced shape are
+  // the 27B's verify round's alone (GitHub #713: and each lane's).
   if (options->forced_drafts != nullptr || options->forced_shape_window != 0 ||
       options->forced_lane_shapes != nullptr) {
     return "forced_drafts, forced_shape_window and forced_lane_shapes are the 27B "

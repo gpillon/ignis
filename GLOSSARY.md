@@ -1573,6 +1573,10 @@ forced round may name its shape, which it then runs at whatever would choose
 one, and the drafts it verifies in place of its drafter's: offered the recording
 itself, every column holds the recorded text and the round commits its whole
 shape, the rows the extended round's numerical class is held by (ADR 0104).
+On a Flash-Next load without a drafter (GitHub #872) a greedy lane is forced
+through its verify round as above and through its plain round too, the
+recorded token its successor in place of its draw: the KLD gate's **writing
+route** walks held-out text through both.
 
 **Proposal readout**:
 The drafter's proposals at a sequence's frontier, read without running a round
@@ -2211,6 +2215,13 @@ feature floor, G5 speculative decoding (`records-2026-11-27:docs/archive/ROADMAP
 phases ended with G5 (2026-09-14); an artifact or a route is now admitted by
 ADR 0082's gate: the KLD against BF16, DFlash2 on against off and the loop
 rate.
+
+**Writing route**:
+The way of the gate's KLD against BF16 that walks held-out text through decode
+and verify rounds as **teacher-forced rounds**, at one lane and at several, so
+a change to those rounds is held by the KLD too (GitHub #872,
+`docs/agents/testing/gate.md`). Beside it the prompt route reads every position
+by prefill: there, not the hq-e8-2b prompt route of prefill attention.
 
 **GPU profile**:
 The explicit test profile for GPU work: it requires the 5090 free and

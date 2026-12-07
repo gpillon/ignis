@@ -26,6 +26,10 @@
 //! are examples (`crates/runtime/examples/`), outside every directory scanned.
 //! GitHub #814: the Flash-Next engine's DFlash2 readouts
 //! (`flash_next/readout.rs`) define test-only entry points on the seam too.
+//! GitHub #872: so do Flash-Next's forced rounds, plain and verify
+//! (`step::decode_flash_next_forced`, `decode_flash_next_verify_forced`, the
+//! decode options' `forced_tokens` on a Flash-Next load), and the walk the KLD
+//! gate's writing route takes through them (`flash_next/writing.rs`).
 
 use std::path::{Path, PathBuf};
 
@@ -51,8 +55,12 @@ fn rust_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// The seams' names, as code would call them.
-const SEAMS: [&str; 15] = [
+const SEAMS: [&str; 19] = [
     "decode_program_verify_forced",
+    "decode_flash_next_forced",
+    "decode_flash_next_verify_forced",
+    "forced_walk",
+    "ForcedWalk",
     "dflash2_readout",
     "forced_tokens",
     "propose_sampled",
@@ -74,8 +82,9 @@ const SEAMS: [&str; 15] = [
 const DEFINING: [&str; 5] = ["dflash2_readout.rs", "mtp_readout.rs", "step.rs", "step_abi.rs", "lib.rs"];
 
 /// GitHub #814: the module, under the core crate's sources, of the Flash-Next
-/// engine's test-only DFlash2 readouts, kept apart from its serving code.
-const DEFINING_NESTED: [&str; 1] = ["flash_next/readout.rs"];
+/// engine's test-only DFlash2 readouts, kept apart from its serving code;
+/// GitHub #872: and of its writing route's forced walk.
+const DEFINING_NESTED: [&str; 2] = ["flash_next/readout.rs", "flash_next/writing.rs"];
 
 #[test]
 fn no_serving_path_names_the_forced_round_or_the_readout() {

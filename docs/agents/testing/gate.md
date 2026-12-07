@@ -18,15 +18,55 @@ they are: check `make gpu-status` first, as for any GPU run.
   95% CI beside it. The tools, set A's windows and the commands are in
   [`tools/kld-gate/README.md`](../../../tools/kld-gate/README.md) (`ref_kld.py`,
   `gate1.py`).
-- The dump is the logits of a prompt read in, and its harness never runs a
-  decode or verify round: the leg holds the prefill route alone, so a kernel
-  that moves only those rounds' bits cannot fail it, and #831's and #838's were
-  held by ADR 0056's tests instead.
 - A fine-tune is scored against its own BF16, with `gate1.py`'s two cross
   terms.
 - Where the card cannot run the checkpoint, the reference is the BF16 model's
   64 most probable tokens per position, built once on the RTX 5090
   (`ref_top64.py`, `score_top64.py`).
+
+### Two routes
+
+The leg reads a model's logits two ways, scored alike: KL against the BF16
+reference per position, and top-1, over the whole set and per domain.
+
+- **The prompt route**: each window read in by prefill, every row a
+  prefill's. The `span_logits` dump above is this route. It never runs a
+  decode or verify round, so a kernel that moves only those rounds' bits
+  cannot fail it: #831's and #838's were held by ADR 0056's tests alone.
+- **The writing route** (#872): the same windows walked through the rounds
+  that write a reply, teacher-forced: each lane's round is fed the text's next
+  token whatever the model would have picked. Through plain decode rounds on a
+  load without speculation, and through verify rounds on a verify-only load,
+  whose drafts are the text's next tokens, so every column a round verifies is
+  a position of the text. At one lane, and at several in one round: a round of
+  `w` lanes verifies at the load's window at that width. A window's first row
+  is its opening prefill's; every other row is a round's, on the round graphs
+  the load captured.
+
+**When each is required.** A change to a prefill route's numerics runs the
+prompt route. A change to a decode or verify round's numerics (a kernel those
+rounds launch, the KV they read, the head they draw from) runs the writing
+route, through the rounds it changes, at one lane and at several. The release
+gate runs both routes, each on BF16 KV and on hq-e8-2b. A route's figures are
+held to the same route's before the change (ADR 0082: the KLD over the whole
+set at most 1.05 times, top-1 within 0.5 points, each domain reported).
+
+The writing route walks Flash-Next's rounds, so it runs on Qwen4-35B-A3B; the
+27B's harness has the prompt route alone. On Qwen4-35B-A3B both routes run
+from one runner, on the sets its conversion recorded beside the artifact
+(`references/test2048`, `references/long8192`), with the card to itself:
+
+```bash
+# --route prompt | decode | verify; --kv hq-e8-2b | bf16; --lanes N;
+# verify: --drafts 7 --rows 0, the load's window at each width
+cargo run -p ignis-server --features cuda --example qwen4_kld -- --route verify --kv bf16 --lanes 4
+```
+
+It prints `RESULT` lines per set and domain (positions, KLD, top-1, the
+conversion's own figure), a pooled line per set and one over every position.
+The writing route's CI case is the small model of
+`crates/bench/tests/flash_next_scorers.rs`, walked through mock rounds at one
+lane and at three, as the prompt route's is through a mock prefill.
 
 ## DFlash2 on against off
 

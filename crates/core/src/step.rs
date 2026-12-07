@@ -1543,10 +1543,33 @@ pub fn decode_flash_next(
             ..LaneDraw::free(sampling)
         })
         .collect();
-    Ok(program_round(model, pool, sequences, &lanes, Some(ngram_rows), out_logits, None)?
+    Ok(program_round(model, pool, sequences, &lanes, Some(ngram_rows), out_logits, &[], None)?
         .into_iter()
         .map(|drawn| (drawn.token, drawn.probability))
         .collect())
+}
+
+/// GitHub #872: [`decode_flash_next`], **teacher-forced**, every lane
+/// greedy: each lane emits its pending token and takes `forced[i]` as its
+/// successor in place of its draw, so the round after it consumes the text's
+/// next token whatever the target picked. The measurement seam of the KLD
+/// gate's writing route; no serving path calls it. The leaf refuses it on a
+/// load with a drafter or a draft vocabulary, whose round makes its head
+/// entry or window from the draw.
+pub fn decode_flash_next_forced(
+    model: &Model,
+    pool: &SeqPool,
+    sequences: &mut [&mut Seq<'_>],
+    ngram_rows: &[u8],
+    forced: &[i32],
+    out_logits: Option<&mut [u16]>,
+) -> Result<(), String> {
+    if forced.len() != sequences.len() {
+        return Err(format!("decode_flash_next_forced: {} forced successors for {} sequences", forced.len(), sequences.len()));
+    }
+    let out_logits = out_logits_ptr(out_logits, sequences.len(), model.vocab(), "decode_flash_next_forced")?;
+    let lanes = vec![LaneDraw::free(SamplingParams::greedy()); sequences.len()];
+    program_round(model, pool, sequences, &lanes, Some(ngram_rows), out_logits, forced, None).map(|_| ())
 }
 
 /// The pointer the leaf writes `rows` rows of `vocab` columns through, from
@@ -1575,7 +1598,7 @@ pub fn decode_program_round(
     lanes: &[LaneDraw<'_>],
     ngram_rows: Option<&[u8]>,
 ) -> Result<Vec<RoundDraw>, String> {
-    program_round(model, pool, sequences, lanes, ngram_rows, std::ptr::null_mut(), None)
+    program_round(model, pool, sequences, lanes, ngram_rows, std::ptr::null_mut(), &[], None)
 }
 
 /// GitHub #820: [`decode_program_round`] on a Flash-Next load, its lanes'
@@ -1593,7 +1616,7 @@ pub fn decode_program_round_deferred(
 ) -> Result<Vec<RoundDraw>, String> {
     let mut state = crate::step_abi::RowsFill::new(fill);
     let source = state.source();
-    let drawn = program_round(model, pool, sequences, lanes, None, std::ptr::null_mut(), Some(&source));
+    let drawn = program_round(model, pool, sequences, lanes, None, std::ptr::null_mut(), &[], Some(&source));
     rows_first(&mut state, drawn)
 }
 
@@ -1607,8 +1630,10 @@ fn rows_first<T>(state: &mut crate::step_abi::RowsFill<'_>, result: Result<T, St
 }
 
 /// [`decode_program_round`], its logits copied through `out_logits` (null:
-/// none; else [`out_logits_ptr`]'s, sized for these lanes), its n-gram rows
-/// from `source` when given ([`decode_program_round_deferred`]).
+/// none; else [`out_logits_ptr`]'s, sized for these lanes), each lane's
+/// successor `forced`'s when it is not empty ([`decode_flash_next_forced`]),
+/// its n-gram rows from `source` when given ([`decode_program_round_deferred`]).
+#[allow(clippy::too_many_arguments)]
 fn program_round(
     model: &Model,
     pool: &SeqPool,
@@ -1616,10 +1641,14 @@ fn program_round(
     lanes: &[LaneDraw<'_>],
     ngram_rows: Option<&[u8]>,
     out_logits: *mut u16,
+    forced: &[i32],
     source: Option<&ffi::IgnisNgramRowsSource>,
 ) -> Result<Vec<RoundDraw>, String> {
     if lanes.len() != sequences.len() {
         return Err(format!("decode_program_round: {} lanes for {} sequences", lanes.len(), sequences.len()));
+    }
+    if !forced.is_empty() && forced.len() != sequences.len() {
+        return Err(format!("decode_program_round: {} forced successors for {} sequences", forced.len(), sequences.len()));
     }
     if let Some(rows) = ngram_rows {
         if rows.len() != sequences.len() * model.ngram_token_bytes() {
@@ -1653,7 +1682,7 @@ fn program_round(
         out_drafts: std::ptr::null_mut(),
         out_reasoning_redirected: redirected.as_mut_ptr(),
         out_logits,
-        forced_tokens: std::ptr::null(),
+        forced_tokens: if forced.is_empty() { std::ptr::null() } else { forced.as_ptr() },
         host_cut_lanes: std::ptr::null(),
         host_cut: None,
         host_cut_context: std::ptr::null_mut(),
@@ -2164,7 +2193,7 @@ unsafe extern "C" fn host_cut_trampoline(
 /// with no pending token until a prefill gives it one -- a recording that
 /// ends without a stop must carry the token after it. Under the fixed draft
 /// every lane must be greedy: the round draws nothing. A Flash-Next load
-/// refuses the forcing.
+/// forces through [`decode_flash_next_verify_forced`] instead (GitHub #872).
 ///
 /// GitHub #577: under the sampled draft (ADR 0090) a lane that samples may be
 /// forced too, as the lane that sampled: its drafter drafts each recorded
@@ -2326,6 +2355,51 @@ pub fn decode_flash_next_verify(
     let out_logits =
         out_logits_ptr(out_logits, sequences.len() * columns, model.vocab(), "decode_flash_next_verify")?;
     verify_round(model, pool, sequences, lanes, window, drafted, ngram_rows.as_ptr(), out_logits, ForcedOptions::NONE, None, None)
+}
+
+/// GitHub #872: [`decode_flash_next_verify`], **teacher-forced** as
+/// [`decode_program_verify_forced`] is on the 27B, every lane greedy:
+/// `forced[i]` is lane `i`'s text after its anchor, `window + 1` tokens. The
+/// pass runs unchanged, then each lane accepts the leading drafts its text
+/// agrees with and takes the text's token after them as the correction, so
+/// the run committed is the text's and its next token is the lane's pending
+/// one. The measurement seam of the KLD gate's writing route; no serving path
+/// calls it. The leaf refuses it on a load with a drafter or a draft
+/// vocabulary (a verify-only load's round is the one it forces).
+#[allow(clippy::too_many_arguments)]
+pub fn decode_flash_next_verify_forced(
+    model: &Model,
+    pool: &SeqPool,
+    sequences: &mut [&mut Seq<'_>],
+    lanes: &[VerifyLane<'_>],
+    window: u32,
+    ngram_rows: &[u8],
+    forced: &[&[i32]],
+    out_logits: Option<&mut [u16]>,
+) -> Result<Vec<LaneVerifyRun>, String> {
+    let columns = window as usize + 1;
+    if forced.len() != sequences.len() {
+        return Err(format!("decode_flash_next_verify_forced: {} forced runs for {} sequences", forced.len(), sequences.len()));
+    }
+    if let Some(index) = forced.iter().position(|run| run.len() != columns) {
+        return Err(format!(
+            "decode_flash_next_verify_forced: lane {index} forces {} tokens, not window + 1 = {columns}",
+            forced[index].len()
+        ));
+    }
+    if ngram_rows.len() != sequences.len() * columns * model.ngram_token_bytes() {
+        return Err(format!(
+            "decode_flash_next_verify_forced: {} n-gram row bytes for {} lanes of {columns} columns of {} bytes",
+            ngram_rows.len(),
+            sequences.len(),
+            model.ngram_token_bytes()
+        ));
+    }
+    let out_logits =
+        out_logits_ptr(out_logits, sequences.len() * columns, model.vocab(), "decode_flash_next_verify_forced")?;
+    let flat: Vec<i32> = forced.iter().flat_map(|run| run.iter().copied()).collect();
+    let options = ForcedOptions { tokens: flat.as_ptr(), ..ForcedOptions::NONE };
+    verify_round(model, pool, sequences, lanes, window, window, ngram_rows.as_ptr(), out_logits, options, None, None)
 }
 
 /// GitHub #820: [`decode_flash_next_verify`] with every column's n-gram rows

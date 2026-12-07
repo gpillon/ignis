@@ -912,9 +912,14 @@ struct ignis_decode_options {
    * min(p, q) / p -- a live round's, and the live round's own verdict on a
    * recording of the lane's own rounds -- emitting the recorded token where
    * its run stops; that round runs eagerly, and every lane's successors up
-   * to its extent are checked before the pass. Only a verify round, and only
-   * on the 27B: a Flash-Next load refuses it. NULL: the accept kernel decides,
-   * as always. */
+   * to its extent are checked before the pass. On the 27B only a verify
+   * round. GitHub #872: on a Flash-Next load without a drafter or a draft
+   * vocabulary (a verify-only load, or one with no speculation), greedy lanes
+   * only, its verify round takes the same verdict on the host after the pass
+   * (`[batch_size][speculative_window + 1]`), and its plain round too
+   * (`[batch_size][1]`: lane i's successor in place of its draw): the KLD
+   * gate's writing route walks a held-out text through both. NULL: the
+   * accept kernel decides, or the draw stands, as always. */
   const int32_t *forced_tokens; /* [batch_size][speculative_window + 1], or NULL */
   /* GitHub #590 (spec #287, ADR 0089): a **verify commit whose cut the host
    * decides**, for the lanes `host_cut_lanes` names (1; 0 for every other).
