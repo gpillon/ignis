@@ -587,8 +587,9 @@ config_group! {
         /// its step. Decode reads a quarter fewer bytes of them; a prompt
         /// reads the same rounded values. The VRAM a load holds is what it
         /// was. It moves the model's outputs a little (its quality is
-        /// measured against the 8-bit load), so it is off by default. On
-        /// other models it is ignored.
+        /// measured against the 8-bit load), so it is off by default; one of
+        /// the speed options, `speed.options` turns it on where this field
+        /// is not set. On other models it is ignored.
         dense_six_bit: Bool = false, NO_RULE, QWEN4_ONLY, [Visible, Patchable, ReloadRequired];
     }
 }

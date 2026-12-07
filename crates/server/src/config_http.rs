@@ -1088,8 +1088,10 @@ mod tests {
         assert!(!reloads(ModelFamily::Qwen4_35bA3b, json!({ "speed": { "options": false } })), "the value already running");
         assert!(!reloads(ModelFamily::Qwen38_27b, json!({ "speed": { "options": true } })), "the 27B takes none");
         assert!(!reloads(ModelFamily::FlashNext, json!({ "speed": { "options": true } })), "Flash-Next takes none");
-        let held = config(&["--profile", "none", "--model-prefill-dense-activations", "bf16"]).for_family(ModelFamily::Qwen4_35bA3b).unwrap();
-        assert!(!needs_reload(&held, &held.with_patch(&read_patch(&json!({ "speed": { "options": true } })).unwrap()).unwrap()), "held off by its own flag");
+        let held = config(&["--profile", "none", "--model-prefill-dense-activations", "bf16", "--model-dense-six-bit", "false"]).for_family(ModelFamily::Qwen4_35bA3b).unwrap();
+        assert!(!needs_reload(&held, &held.with_patch(&read_patch(&json!({ "speed": { "options": true } })).unwrap()).unwrap()), "held off by their own flags");
+        let one_held = config(&["--profile", "none", "--model-prefill-dense-activations", "bf16"]).for_family(ModelFamily::Qwen4_35bA3b).unwrap();
+        assert!(needs_reload(&one_held, &one_held.with_patch(&read_patch(&json!({ "speed": { "options": true } })).unwrap()).unwrap()), "GitHub #881's six-bit form left to the switch");
     }
 
     /// GitHub #869: Qwen4-35B-A3B's draft length's rows and its draft

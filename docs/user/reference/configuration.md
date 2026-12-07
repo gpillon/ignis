@@ -877,7 +877,7 @@ The 27B's adaptation (ADR 0063): when its VRAM plan refuses a `max_context` the 
 | Models | Qwen4-35B-A3B |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-Qwen4-35B-A3B's dense matrices in six bits (GitHub #881): on, the load rewrites the attention, GDN, indexer, shared-expert, n-gram and output-head matrices from 8 bits to 6 where they lie, each 16 values sharing one shift, the small values of a group rounded to its step. Decode reads a quarter fewer bytes of them; a prompt reads the same rounded values. The VRAM a load holds is what it was. It moves the model's outputs a little (its quality is measured against the 8-bit load), so it is off by default. On other models it is ignored.
+Qwen4-35B-A3B's dense matrices in six bits (GitHub #881): on, the load rewrites the attention, GDN, indexer, shared-expert, n-gram and output-head matrices from 8 bits to 6 where they lie, each 16 values sharing one shift, the small values of a group rounded to its step. Decode reads a quarter fewer bytes of them; a prompt reads the same rounded values. The VRAM a load holds is what it was. It moves the model's outputs a little (its quality is measured against the 8-bit load), so it is off by default; one of the speed options, `speed.options` turns it on where this field is not set. On other models it is ignored.
 
 ## speed
 

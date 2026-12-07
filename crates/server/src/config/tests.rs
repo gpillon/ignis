@@ -977,6 +977,7 @@ fn the_other_models_take_none_of_qwen4s_speed_options() {
         let fitted = on.for_family(family).unwrap_or_else(|e| panic!("{family:?}: {e}"));
         assert_eq!(fitted.prefill_dense_activations, PrefillDenseActivations::Bf16, "{family:?}");
         assert_eq!(fitted.basis.resolution().origin("model", "prefill_dense_activations"), None, "{family:?}");
+        assert!(!fitted.dense_six_bit, "{family:?}: GitHub #881's six-bit form");
         let (switched, dropped) = fit_to_family(&on, family).unwrap();
         assert_eq!(switched.prefill_dense_activations, PrefillDenseActivations::Bf16, "{family:?}: a switch to it");
         assert!(dropped.is_empty(), "{family:?}: {dropped:?}");
@@ -999,19 +1000,19 @@ fn the_load_line_names_the_switch_and_each_options_state() {
     let qwen4 = ModelFamily::Qwen4_35bA3b;
     assert_eq!(
         speed_line(&config(&[]), qwen4),
-        "speed options off: 0 of 1 on for Qwen4-35B-A3B; off: model.prefill_dense_activations bf16 (default); --speed-options on turns them on"
+        "speed options off: 0 of 2 on for Qwen4-35B-A3B; off: model.prefill_dense_activations bf16 (default), model.dense_six_bit false (default); --speed-options on turns them on"
     );
     assert_eq!(
         speed_line(&config(&["--speed-options", "on"]), qwen4),
-        "speed options on: 1 of 1 on for Qwen4-35B-A3B; on: model.prefill_dense_activations fp8 (--speed-options)"
+        "speed options on: 2 of 2 on for Qwen4-35B-A3B; on: model.prefill_dense_activations fp8 (--speed-options), model.dense_six_bit true (--speed-options)"
     );
     assert_eq!(
         speed_line(&config(&["--speed-options", "on", "--model-prefill-dense-activations", "bf16"]), qwen4),
-        "speed options on: 0 of 1 on for Qwen4-35B-A3B; off: model.prefill_dense_activations bf16 (--model-prefill-dense-activations)"
+        "speed options on: 1 of 2 on for Qwen4-35B-A3B; on: model.dense_six_bit true (--speed-options); off: model.prefill_dense_activations bf16 (--model-prefill-dense-activations)"
     );
     assert_eq!(
         speed_line(&config(&["--model-prefill-dense-activations", "fp8"]), qwen4),
-        "speed options off: 1 of 1 on for Qwen4-35B-A3B; on: model.prefill_dense_activations fp8 (--model-prefill-dense-activations)"
+        "speed options off: 1 of 2 on for Qwen4-35B-A3B; on: model.prefill_dense_activations fp8 (--model-prefill-dense-activations); off: model.dense_six_bit false (default); --speed-options on turns them on"
     );
     assert_eq!(speed_line(&config(&["--speed-options", "on"]), ModelFamily::Qwen38_27b), "speed options on: none for Qwen3.8-27B");
     assert_eq!(speed_line(&config(&[]), ModelFamily::FlashNext), "speed options off: none for Qwen3.8-Flash-Next");
