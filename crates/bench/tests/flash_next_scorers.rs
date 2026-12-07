@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use ignis_bench::flash_next::kld::{self, DenseRow, bf16_to_f32};
 use ignis_bench::flash_next::mmlu::{self, MmluSet};
 use ignis_bench::flash_next::references::{ConverterRecord, ReferenceSet, TOP, TopRow};
-use ignis_bench::flash_next::{RowSink, SpanLogits, g1, run_acceptance, run_set};
+use ignis_bench::flash_next::{RowSink, SpanLogits, WritingRounds, WritingStep, g1, run_acceptance, run_set, run_set_writing};
 use ignis_bench::oracle::{Fixture, FixturePrompt};
 use serde::Deserialize;
 
@@ -639,4 +639,201 @@ fn an_accepted_floor_miss_holds_the_engine_to_the_quantized_reference() {
     let at_floor = report(205, 10, 0);
     assert!(!at_floor.floor_miss_accepted(accepted));
     assert_eq!(at_floor.verdict(accepted), at_floor.pass);
+}
+
+// ── the writing route (GitHub #872): a small decoder walked along the text ──
+
+/// The small world's model as a decoder that keeps state between rounds, as
+/// the engine's lanes do: each lane holds the text it committed and its
+/// pending token. Round column `j` reads the committed text, the anchor and
+/// the drafts before `j` (the reference model plus the engine's noise, as
+/// [`MockEngine`]'s rows are); the round then commits the anchor and the
+/// drafts and takes the run's last token as pending. A padding column's row
+/// is NaN, which scoring refuses. `window(width)` is the load's window at a
+/// width: 0 runs plain rounds.
+struct MockWriter {
+    lanes: usize,
+    window: fn(usize) -> usize,
+    committed: Vec<Vec<u32>>,
+    pending: Vec<u32>,
+    /// Each closed walk's texts, committed and pending: what the lanes walked.
+    walked: Vec<Vec<u32>>,
+    /// Each round's width and columns.
+    rounds: Vec<(usize, usize)>,
+}
+
+impl MockWriter {
+    fn new(lanes: usize, window: fn(usize) -> usize) -> Self {
+        MockWriter { lanes, window, committed: vec![], pending: vec![], walked: vec![], rounds: vec![] }
+    }
+
+    fn close(&mut self) {
+        for (text, &pending) in self.committed.drain(..).zip(&self.pending) {
+            let mut text = text;
+            text.push(pending);
+            self.walked.push(text);
+        }
+        self.pending.clear();
+    }
+}
+
+impl WritingRounds for MockWriter {
+    fn vocab(&self) -> usize {
+        VOCAB
+    }
+
+    fn lanes(&self) -> usize {
+        self.lanes
+    }
+
+    fn window(&self, width: usize) -> usize {
+        (self.window)(width)
+    }
+
+    fn open(&mut self, openings: &[(u32, u32)], rows: &mut [u16]) -> Result<(), String> {
+        self.close();
+        assert!(!openings.is_empty() && openings.len() <= self.lanes, "{} lanes", openings.len());
+        for (&(first, next), row) in openings.iter().zip(rows.chunks_exact_mut(VOCAB)) {
+            row.copy_from_slice(&model(&[first], 0.8, ENGINE_SALT));
+            self.committed.push(vec![first]);
+            self.pending.push(next);
+        }
+        Ok(())
+    }
+
+    fn round(&mut self, steps: &[WritingStep<'_>], rows: &mut [u16]) -> Result<(), String> {
+        let columns = (self.window)(steps.len()) + 1;
+        assert_eq!(rows.len(), steps.len() * columns * VOCAB, "the round's rows");
+        self.rounds.push((steps.len(), columns));
+        for (step, lane_rows) in steps.iter().zip(rows.chunks_exact_mut(columns * VOCAB)) {
+            if self.pending[step.lane] != step.anchor {
+                return Err(format!("lane {}: pending {}, anchor {}", step.lane, self.pending[step.lane], step.anchor));
+            }
+            assert!(!step.run.is_empty() && step.run.len() <= columns, "a run of {} in {columns} columns", step.run.len());
+            let mut inputs = vec![step.anchor];
+            inputs.extend_from_slice(&step.run[..step.run.len() - 1]);
+            for (j, row) in lane_rows.chunks_exact_mut(VOCAB).enumerate() {
+                if j < inputs.len() {
+                    let mut prefix = self.committed[step.lane].clone();
+                    prefix.extend_from_slice(&inputs[..=j]);
+                    row.copy_from_slice(&model(&prefix, 0.8, ENGINE_SALT));
+                } else {
+                    row.fill(0x7fc0);
+                }
+            }
+            self.committed[step.lane].extend_from_slice(&inputs);
+            self.pending[step.lane] = step.run[step.run.len() - 1];
+        }
+        Ok(())
+    }
+}
+
+/// The exact KL over the whole vocabulary of the engine's noise from the
+/// reference model, at every position with a next token, per kind.
+fn exact_figures(windows: &[(String, String, Vec<u32>, usize)]) -> BTreeMap<String, (u64, f64, u64)> {
+    let mut want: BTreeMap<String, (u64, f64, u64)> = BTreeMap::new();
+    for (kind, _, ids, valid) in windows {
+        for p in 0..valid - 1 {
+            let lr = log_softmax(&model(&ids[..=p], 0.0, REF_SALT));
+            let le = log_softmax(&model(&ids[..=p], 0.8, ENGINE_SALT));
+            let entry = want.entry(kind.clone()).or_default();
+            entry.0 += 1;
+            entry.1 += lr.iter().zip(&le).map(|(r, e)| r.exp() * (r - e)).sum::<f64>();
+            entry.2 += (argmax(&lr) == argmax(&le)) as u64;
+        }
+    }
+    want
+}
+
+fn assert_exact(report: &kld::KldReport, windows: &[(String, String, Vec<u32>, usize)]) {
+    let want = exact_figures(windows);
+    assert_eq!(report.domains.keys().collect::<Vec<_>>(), want.keys().collect::<Vec<_>>());
+    for (kind, &(n, kl, top1)) in &want {
+        let got = report.domains[kind];
+        assert_eq!(got.positions, n, "{kind}: every position with a next token, once");
+        assert!((got.kld_top64 - kl / n as f64).abs() <= 5e-6, "{kind}: {} against {}", got.kld_top64, kl / n as f64);
+        assert_eq!(got.top1, top1 as f64 / n as f64, "{kind}: top-1");
+    }
+}
+
+#[test]
+fn the_writing_route_through_plain_rounds_scores_every_position_as_the_prompt_route_does() {
+    let world = world("writing-plain");
+    let set = ReferenceSet::read(&world.dir).unwrap();
+    let mut writer = MockWriter::new(1, |_| 0);
+    let report = run_set_writing(&mut writer, &set).unwrap();
+    assert_exact(&report, &world.windows);
+    // A decoder whose rows do not depend on the route reads the prompt route's figures.
+    let prompt = run_set(&mut MockEngine { noise: 0.8, salt: ENGINE_SALT, rows_per_chunk: 5, calls: 0 }, &set, None).unwrap();
+    for (kind, got) in &report.domains {
+        let want = prompt.kld.domains[kind];
+        assert_eq!((got.positions, got.top1), (want.positions, want.top1), "{kind}");
+        assert!((got.kld_top64 - want.kld_top64).abs() <= 1e-12, "{kind}: {} against {}", got.kld_top64, want.kld_top64);
+    }
+    // Every round a plain one of one lane, one per position past each window's first.
+    let positions: usize = world.windows.iter().map(|w| w.3 - 1).sum();
+    assert_eq!(writer.rounds.len(), positions - world.windows.len());
+    assert!(writer.rounds.iter().all(|&r| r == (1, 1)));
+}
+
+#[test]
+fn the_writing_route_walks_several_lanes_of_unequal_texts_through_verify_rounds() {
+    let world = world("writing-verify");
+    let set = ReferenceSet::read(&world.dir).unwrap();
+    // Three lanes at most; the window narrows as lanes join, as a load's row budget does.
+    let mut writer = MockWriter::new(3, |width| [4, 2, 1][width - 1]);
+    let report = run_set_writing(&mut writer, &set).unwrap();
+    assert_exact(&report, &world.windows);
+    writer.close();
+    // Each lane walked its window's text, up to the token after its last scored position.
+    let texts: Vec<Vec<u32>> = world.windows.iter().map(|(_, _, ids, valid)| ids[..*valid].to_vec()).collect();
+    assert_eq!(writer.walked, texts);
+    // Rounds of three lanes, then of two once the shortest text ended, then the last window alone.
+    let widths: Vec<usize> = writer.rounds.iter().map(|r| r.0).collect();
+    assert_eq!(widths.first(), Some(&3));
+    assert!(widths.contains(&2) && widths.last() == Some(&1), "{widths:?}");
+    assert!(writer.rounds.iter().all(|&(width, columns)| columns == [4, 2, 1][width - 1] + 1));
+}
+
+#[test]
+fn a_writing_engine_whose_lane_left_the_text_fails_the_pass_naming_its_windows() {
+    let world = world("writing-left");
+    let set = ReferenceSet::read(&world.dir).unwrap();
+    /// A decoder that takes the first window's opening draw as its own pick, not the text's.
+    struct Strays(MockWriter);
+    impl WritingRounds for Strays {
+        fn vocab(&self) -> usize {
+            VOCAB
+        }
+        fn lanes(&self) -> usize {
+            self.0.lanes()
+        }
+        fn window(&self, width: usize) -> usize {
+            self.0.window(width)
+        }
+        fn open(&mut self, openings: &[(u32, u32)], rows: &mut [u16]) -> Result<(), String> {
+            self.0.open(openings, rows)?;
+            self.0.pending[0] = 0;
+            Ok(())
+        }
+        fn round(&mut self, steps: &[WritingStep<'_>], rows: &mut [u16]) -> Result<(), String> {
+            self.0.round(steps, rows)
+        }
+    }
+    let err = run_set_writing(&mut Strays(MockWriter::new(2, |_| 1)), &set).unwrap_err();
+    assert!(err.contains("windows 0, 1") && err.contains("pending 0"), "{err}");
+}
+
+#[test]
+fn a_report_pools_its_domains_by_position() {
+    let report = kld::KldReport {
+        domains: [("code", 30, 0.02, 0.9), ("prose", 10, 0.06, 0.7)]
+            .into_iter()
+            .map(|(d, n, k, t)| (d.to_string(), kld::DomainKld { positions: n, kld_top64: k, top1: t }))
+            .collect(),
+    };
+    let all = report.pooled();
+    assert_eq!(all.positions, 40);
+    assert!((all.kld_top64 - 0.03).abs() < 1e-12 && (all.top1 - 0.85).abs() < 1e-12, "{all:?}");
+    assert_eq!(kld::KldReport::default().pooled().positions, 0);
 }

@@ -1,0 +1,268 @@
+//! GitHub #872: Qwen4-35B-A3B's KLD against its BF16 reference windows
+//! (ADR 0082's quality rule, the sets #804's conversion recorded), on one
+//! route of one load:
+//!
+//! ```text
+//! qwen4_kld --route prompt|decode|verify [--kv hq-e8-2b|bf16] [--lanes 1] [--drafts 7] [--rows 0]
+//!           [--sets test2048,long8192] [--expert-cache-gib 14]
+//! ```
+//!
+//! - `prompt`: every window prefilled, every row a prefill's
+//!   (`FlashNextEngine::span_logits`, the route the quality rule read until
+//!   #872), with the G1 agreement before it.
+//! - `decode`: every window walked teacher-forced through plain rounds, on a
+//!   load without speculation, `--lanes` windows at once.
+//! - `verify`: the same through verify rounds, on a verify-only load at
+//!   `--drafts` drafts and a row budget of `--rows` (0: the default's 8): a
+//!   round of `w` lanes verifies the text's next `min(window(w), left)`
+//!   tokens as its drafts, so every column up to them is a position of the
+//!   text.
+//!
+//! Each walk's first row is its opening prefill's; every other row of the
+//! writing routes is a round's, on the round graphs the load captured: the
+//! run stops if a width it runs has none, since an eager round is not the
+//! served one. Prints, per set and domain, #821's `RESULT` lines (positions,
+//! the top-64 KLD and top-1 against BF16, the conversion's own figure and
+//! #796's limit, which `judge.py`-style comparisons of two builds read), a
+//! pooled line per set and one over every position. Judges nothing: the
+//! quality rule compares two builds' lines (1.05x KLD over the whole set,
+//! top-1 within 0.5 points, each domain reported).
+//!
+//! Machine-local: the artifact, its `references/` and its record in
+//! `F:/ai/models/Qwen4-35B-A3B-ignis` or `IGNIS_QWEN4_DIR`, every expert on
+//! the card (14 GiB of expert cache, `--expert-cache-gib`) as the prompt
+//! route's runs held them on the RTX 5090.
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use ignis_artifact::packer::{sidecar_path, QWEN4_35B_A3B_ARTIFACT_FILE_NAME};
+use ignis_bench::flash_next::kld::{self, KldReport};
+use ignis_bench::flash_next::references::{ConverterRecord, ReferenceSet};
+use ignis_bench::flash_next::{g1, run_set, run_set_writing, RowSink, SpanLogits, WritingRounds, WritingStep};
+use ignis_bench::oracle::Fixture;
+use ignis_core::flash_next::writing::{ForcedStep, ForcedWalk};
+use ignis_core::flash_next::{EngineOptions, FlashNextEngine};
+use ignis_core::kv_format::KvFormat;
+use ignis_core::speculation::{FlashNextSpeculation, SpeculativeBackend};
+
+const MODEL_DIR: &str = "F:/ai/models/Qwen4-35B-A3B-ignis";
+
+/// The longest window a set holds (`long8192`), and the room past it a verify
+/// round's columns write.
+const CONTEXT_TOKENS: u32 = 8192 + 64;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Route {
+    Prompt,
+    Decode,
+    Verify,
+}
+
+struct Args {
+    route: Route,
+    kv: KvFormat,
+    lanes: u32,
+    drafts: u32,
+    rows: u32,
+    sets: Vec<String>,
+    expert_cache_gib: u64,
+}
+
+fn parse() -> Result<Args, String> {
+    let mut args = Args {
+        route: Route::Prompt,
+        kv: KvFormat::HqE8_2b,
+        lanes: 1,
+        drafts: 7,
+        rows: 0,
+        sets: vec!["test2048".into(), "long8192".into()],
+        expert_cache_gib: 14,
+    };
+    let mut route = None;
+    let mut it = std::env::args().skip(1);
+    while let Some(flag) = it.next() {
+        let mut value = || it.next().ok_or_else(|| format!("{flag} needs a value"));
+        match flag.as_str() {
+            "--route" => {
+                route = Some(match value()?.as_str() {
+                    "prompt" => Route::Prompt,
+                    "decode" => Route::Decode,
+                    "verify" => Route::Verify,
+                    other => return Err(format!("--route {other}: prompt, decode or verify")),
+                })
+            }
+            "--kv" => args.kv = KvFormat::parse(&value()?)?,
+            "--lanes" => args.lanes = value()?.parse().map_err(|e| format!("--lanes: {e}"))?,
+            "--drafts" => args.drafts = value()?.parse().map_err(|e| format!("--drafts: {e}"))?,
+            "--rows" => args.rows = value()?.parse().map_err(|e| format!("--rows: {e}"))?,
+            "--sets" => args.sets = value()?.split(',').map(str::to_string).collect(),
+            "--expert-cache-gib" => {
+                args.expert_cache_gib = value()?.parse().map_err(|e| format!("--expert-cache-gib: {e}"))?
+            }
+            other => return Err(format!("unknown argument {other}")),
+        }
+    }
+    args.route = route.ok_or("--route is required: prompt, decode or verify")?;
+    if args.lanes == 0 {
+        return Err("--lanes 0".into());
+    }
+    Ok(args)
+}
+
+/// The prompt route's view of the engine.
+struct Prompt<'e>(&'e mut FlashNextEngine);
+
+impl SpanLogits for Prompt<'_> {
+    fn vocab(&self) -> usize {
+        self.0.vocab()
+    }
+
+    fn span_logits(&mut self, tokens: &[u32], sink: &mut RowSink<'_>) -> Result<(), String> {
+        self.0.span_logits(tokens, sink)
+    }
+}
+
+/// The writing route's view of the engine: its forced walk.
+struct Writing<'e> {
+    engine: &'e FlashNextEngine,
+    walk: Option<ForcedWalk<'e>>,
+}
+
+impl WritingRounds for Writing<'_> {
+    fn vocab(&self) -> usize {
+        self.engine.vocab()
+    }
+
+    fn lanes(&self) -> usize {
+        self.engine.options().decode_lanes as usize
+    }
+
+    fn window(&self, width: usize) -> usize {
+        self.engine.forced_window(width)
+    }
+
+    fn open(&mut self, openings: &[(u32, u32)], rows: &mut [u16]) -> Result<(), String> {
+        // The walk before frees its lanes first.
+        self.walk = None;
+        let openings: Vec<(&[u32], u32)> = openings.iter().map(|(first, next)| (std::slice::from_ref(first), *next)).collect();
+        self.walk = Some(self.engine.forced_walk(&openings, rows)?);
+        Ok(())
+    }
+
+    fn round(&mut self, steps: &[WritingStep<'_>], rows: &mut [u16]) -> Result<(), String> {
+        let walk = self.walk.as_mut().ok_or("a round before any walk opened")?;
+        let steps: Vec<ForcedStep<'_>> =
+            steps.iter().map(|s| ForcedStep { lane: s.lane, anchor: s.anchor, run: s.run }).collect();
+        walk.round(&steps, rows)
+    }
+}
+
+/// The widths a writing route runs that replay no graph, with the load's
+/// capture error.
+fn eager_widths(engine: &FlashNextEngine, route: Route) -> Result<Vec<u32>, String> {
+    let lanes = engine.options().decode_lanes;
+    let plain = engine.graphs_ready();
+    let verify = engine.verify_graphs_ready()?;
+    Ok((1..=lanes)
+        .filter(|&w| {
+            let bit = 1u32 << (w - 1);
+            match route {
+                Route::Verify if engine.forced_window(w as usize) > 0 => verify & bit == 0,
+                _ => plain & bit == 0,
+            }
+        })
+        .collect())
+}
+
+fn print_report(set: &str, report: &KldReport, figures: &std::collections::BTreeMap<String, ignis_bench::flash_next::references::DomainFigures>) {
+    let verdicts = kld::judge(report, figures).unwrap_or_else(|e| panic!("{set}: {e}"));
+    for (domain, d) in &report.domains {
+        let v = verdicts.iter().find(|v| &v.domain == domain).expect("a verdict per domain");
+        println!(
+            "RESULT {set} {domain:6} positions {:6} kld {:.6} top1 {:.5} | converter {:.6} limit {:.6} pass {}",
+            d.positions, d.kld_top64, d.top1, v.quantized, v.limit, v.pass
+        );
+    }
+    let all = report.pooled();
+    println!("RESULT {set} pooled positions {} kld {:.6} top1 {:.5}", all.positions, all.kld_top64, all.top1);
+}
+
+fn main() {
+    let args = parse().unwrap_or_else(|e| {
+        eprintln!("qwen4_kld: {e}");
+        std::process::exit(2);
+    });
+    let dir = std::env::var_os("IGNIS_QWEN4_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from);
+    let artifact = dir.join(QWEN4_35B_A3B_ARTIFACT_FILE_NAME);
+    let references = dir.join("references");
+    let work = dir.join("work").join("converter.json");
+    let record =
+        ConverterRecord::read(&if work.exists() { work } else { sidecar_path(&artifact) }).unwrap_or_else(|e| panic!("{e}"));
+    let speculation = match args.route {
+        Route::Verify => Some(
+            FlashNextSpeculation::new(SpeculativeBackend::VerifyOnly, args.drafts, args.rows).unwrap_or_else(|e| panic!("{e}")),
+        ),
+        _ => None,
+    };
+    let options = EngineOptions {
+        max_context_tokens: if args.route == Route::Prompt { 8192 } else { CONTEXT_TOKENS },
+        kv_format: args.kv,
+        decode_lanes: args.lanes,
+        expert_cache_bytes: args.expert_cache_gib << 30,
+        // The prompt route runs no round; the writing routes run the served ones.
+        capture_graphs: args.route != Route::Prompt,
+        speculation,
+        ..EngineOptions::default()
+    };
+    let began = Instant::now();
+    let mut engine = FlashNextEngine::load_artifact(&artifact, options).unwrap_or_else(|e| panic!("load {}: {e}", artifact.display()));
+    println!(
+        "=== route {:?} kv {} lanes {} drafts {} rows {} artifact {} loaded in {:.1} s",
+        args.route,
+        args.kv.as_str(),
+        args.lanes,
+        if args.route == Route::Verify { args.drafts } else { 0 },
+        args.rows,
+        artifact.display(),
+        began.elapsed().as_secs_f64()
+    );
+    if args.route != Route::Prompt {
+        let windows: Vec<String> = (1..=args.lanes as usize).map(|w| format!("{w}:{}", engine.forced_window(w))).collect();
+        println!("=== window by width {}", windows.join(" "));
+        let eager = eager_widths(&engine, args.route).unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            eager.is_empty(),
+            "widths {eager:?} have no round graph ({:?}): an eager round is not the served one",
+            engine.graph_error()
+        );
+    }
+    if args.route == Route::Prompt {
+        let fixture = Fixture::read(&references.join("g1_qwen4_35b_a3b.json")).unwrap_or_else(|e| panic!("{e}"));
+        let agreement = g1::run(&mut Prompt(&mut engine), &fixture).unwrap_or_else(|e| panic!("{e}"));
+        println!("RESULT agreement {:.4}", agreement.overall);
+    }
+    let mut all = KldReport::default();
+    for set in &args.sets {
+        let figures = match set.as_str() {
+            "test2048" => &record.kld.quantized,
+            "long8192" => &record.kld_long8192.q,
+            other => panic!("--sets {other}: test2048 or long8192"),
+        };
+        let reference = ReferenceSet::read(&references.join(set)).unwrap_or_else(|e| panic!("{e}"));
+        let started = Instant::now();
+        let report = match args.route {
+            Route::Prompt => run_set(&mut Prompt(&mut engine), &reference, None).map(|run| run.kld),
+            _ => run_set_writing(&mut Writing { engine: &engine, walk: None }, &reference),
+        }
+        .unwrap_or_else(|e| panic!("{e}"));
+        print_report(set, &report, figures);
+        println!("=== {set} in {:.1} s", started.elapsed().as_secs_f64());
+        for (domain, d) in report.domains {
+            all.domains.insert(format!("{set}/{domain}"), d);
+        }
+    }
+    let pooled = all.pooled();
+    println!("RESULT all positions {} kld {:.6} top1 {:.5}", pooled.positions, pooled.kld_top64, pooled.top1);
+    println!("done in {:.1} s", began.elapsed().as_secs_f64());
+}

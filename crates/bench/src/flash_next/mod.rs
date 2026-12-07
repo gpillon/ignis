@@ -20,6 +20,12 @@
 //! the Flash-Next program implements it the same way and the scorers here
 //! run on a mock until it does. [`run_acceptance`] runs all four on one
 //! engine and [`Acceptance::render`] prints the verdicts.
+//!
+//! That seam is the **prompt route**: every row comes from a prefill. GitHub
+//! #872 adds the **writing route**, [`run_set_writing`] through the seam
+//! [`WritingRounds`]: the same windows walked teacher-forced through the
+//! engine's decode or verify rounds, several lanes at once, scored the same
+//! way, so a change to those rounds is held by the KLD too.
 
 pub mod g1;
 pub mod kld;
@@ -34,7 +40,7 @@ use crate::oracle::Fixture;
 use g1::G1Run;
 use kld::{DenseRow, DomainVerdict, KldReport, KldTally};
 use mmlu::{AcceptedFloorMiss, MmluReport, MmluSet};
-use references::{ConverterRecord, ReferenceSet};
+use references::{ConverterRecord, ReferenceSet, Window};
 
 /// Where an engine hands its rows: `(first_row, rows)`.
 pub type RowSink<'a> = dyn FnMut(usize, &[u16]) -> Result<(), String> + 'a;
@@ -140,6 +146,147 @@ pub fn run_set(
         .map(|(i, a)| a.ok_or_else(|| format!("MMLU question {i}: its row was never scored")))
         .collect::<Result<Vec<u8>, String>>()?;
     Ok(SetRun { kld: tally.report(), answers })
+}
+
+/// The engine as the writing route sees it (GitHub #872): lanes walked along
+/// texts through its own rounds, each lane's next round fed the text's next
+/// token whatever the engine would have picked -- teacher-forced -- so every
+/// row is a round's at a position of the text.
+pub trait WritingRounds {
+    /// Columns of one logits row.
+    fn vocab(&self) -> usize;
+
+    /// The most lanes one walk runs.
+    fn lanes(&self) -> usize;
+
+    /// The drafts a round of `width` lanes verifies each lane at most, the
+    /// load's window at that width: 0 runs plain (decode) rounds, one
+    /// position a lane.
+    fn window(&self, width: usize) -> usize;
+
+    /// Opens a walk of `openings.len()` lanes, ending any before it: lane
+    /// `i`'s first token `openings[i].0` read on a fresh sequence, the text's
+    /// next token `openings[i].1` its pending one, and the first token's
+    /// logits row into `rows` (`[lanes][vocab]`): the one row of a walk no
+    /// round produces.
+    fn open(&mut self, openings: &[(u32, u32)], rows: &mut [u16]) -> Result<(), String>;
+
+    /// One round over the walk's lanes `steps` names, ascending: a lane
+    /// consumes its pending token, which must be its step's `anchor`, and the
+    /// drafts of its `run` (all but its last token, at most the window), and
+    /// takes the run's last token as its next pending one. Every column's
+    /// BF16 logits go to `rows`, `[steps.len()][window + 1][vocab]` with the
+    /// window at this width: column `j` is the distribution after the anchor
+    /// and `j` drafts; a column past a lane's drafts is padding, no position.
+    fn round(&mut self, steps: &[WritingStep<'_>], rows: &mut [u16]) -> Result<(), String>;
+}
+
+/// One lane's share of a writing round ([`WritingRounds::round`]).
+#[derive(Debug, Clone, Copy)]
+pub struct WritingStep<'a> {
+    /// The walk's lane, as [`WritingRounds::open`] numbered them.
+    pub lane: usize,
+    /// The text's token at the position the round reads first.
+    pub anchor: u32,
+    /// The text after the anchor: the round's drafts, then its next token.
+    pub run: &'a [u32],
+}
+
+/// Rows a lane of the writing route holds before they are scored together.
+const WRITING_SCORE_ROWS: usize = 32;
+
+/// GitHub #872: [`run_set`] through the writing route. The windows with a
+/// next token are walked [`WritingRounds::lanes`] at a time, each on a lane
+/// of its own, from its first token to its last scored position; a round of
+/// `w` lanes verifies each lane's next `min(window(w), left)` tokens as
+/// drafts (none on plain rounds), and its columns up to them are scored, each
+/// position once, against the BF16 reference as the prompt route's rows are.
+/// A window's first row is its opening's, the one read before any round. A
+/// lane whose text ends leaves the walk; the rest go on at their own width.
+pub fn run_set_writing(engine: &mut dyn WritingRounds, set: &ReferenceSet) -> Result<KldReport, String> {
+    let (vocab, lanes) = (engine.vocab(), engine.lanes());
+    if vocab == 0 || lanes == 0 {
+        return Err(format!("the engine reports {vocab} vocabulary columns and {lanes} lanes"));
+    }
+    let mut tally = KldTally::default();
+    let windows: Vec<&Window> = set.windows.iter().filter(|w| w.valid >= 2).collect();
+    for group in windows.chunks(lanes) {
+        walk(engine, set, group, &mut tally).map_err(|e| {
+            let indices: Vec<String> = group.iter().map(|w| w.index.to_string()).collect();
+            format!("{}: windows {}: {e}", set.dir.display(), indices.join(", "))
+        })?;
+    }
+    Ok(tally.report())
+}
+
+/// One lane's rows waiting to be scored: the position of the first.
+struct LaneRows {
+    first: usize,
+    rows: Vec<u16>,
+}
+
+/// Walks `group`, one window a lane, scoring its rows into `tally`.
+fn walk(engine: &mut dyn WritingRounds, set: &ReferenceSet, group: &[&Window], tally: &mut KldTally) -> Result<(), String> {
+    let vocab = engine.vocab();
+    // Each lane's text: its window's tokens up to the next token of its last
+    // scored position, `valid - 2`.
+    let texts: Vec<&[u32]> = group.iter().map(|w| &set.tokens(w)[..w.valid]).collect();
+    let none = BTreeMap::new();
+    let mut held: Vec<LaneRows> = texts.iter().map(|_| LaneRows { first: 0, rows: Vec::new() }).collect();
+    let flush = |lane: usize, held: &mut LaneRows, tally: &mut KldTally| -> Result<(), String> {
+        let window = group[lane];
+        let outcomes = score_chunk(set, window.first_position + held.first, held.first, &held.rows, vocab, &none, None)?;
+        held.first += outcomes.len();
+        held.rows.clear();
+        for outcome in outcomes {
+            tally.add(&window.kind, outcome.kl, outcome.top1);
+        }
+        Ok(())
+    };
+    let mut opening = vec![0u16; texts.len() * vocab];
+    let openings: Vec<(u32, u32)> = texts.iter().map(|t| (t[0], t[1])).collect();
+    engine.open(&openings, &mut opening)?;
+    for (lane, row) in opening.chunks_exact(vocab).enumerate() {
+        held[lane].rows.extend_from_slice(row);
+    }
+    // The position each lane's next round reads first: its anchor's.
+    let mut next = vec![1usize; texts.len()];
+    // One buffer for every round's rows (up to tens of MB a round, every
+    // column written by the round).
+    let mut rows: Vec<u16> = Vec::new();
+    loop {
+        let active: Vec<usize> = (0..texts.len()).filter(|&lane| next[lane] + 1 < texts[lane].len()).collect();
+        if active.is_empty() {
+            break;
+        }
+        let window = engine.window(active.len());
+        let columns = window + 1;
+        let steps: Vec<WritingStep<'_>> = active
+            .iter()
+            .map(|&lane| {
+                let (text, p) = (texts[lane], next[lane]);
+                let drafts = window.min(text.len() - 2 - p);
+                WritingStep { lane, anchor: text[p], run: &text[p + 1..=p + drafts + 1] }
+            })
+            .collect();
+        rows.resize(steps.len() * columns * vocab, 0);
+        engine.round(&steps, &mut rows)?;
+        for (step, lane_rows) in steps.iter().zip(rows.chunks_exact(columns * vocab)) {
+            let read = step.run.len();
+            held[step.lane].rows.extend_from_slice(&lane_rows[..read * vocab]);
+            next[step.lane] += read;
+            if held[step.lane].rows.len() >= WRITING_SCORE_ROWS * vocab {
+                flush(step.lane, &mut held[step.lane], tally)?;
+            }
+        }
+    }
+    for (lane, held) in held.iter_mut().enumerate() {
+        flush(lane, held, tally)?;
+        if held.first != texts[lane].len() - 1 {
+            return Err(format!("lane {lane} scored {} positions of {}", held.first, texts[lane].len() - 1));
+        }
+    }
+    Ok(())
 }
 
 /// Scores a chunk of rows in parallel (the log-sum-exp over the whole

@@ -145,6 +145,18 @@ pub struct KldReport {
     pub domains: BTreeMap<String, DomainKld>,
 }
 
+impl KldReport {
+    /// GitHub #872: the figures over every position of the pass, each
+    /// weighing the same: the whole set's KLD and top-1 the quality rule
+    /// holds a build to, beside its domains'.
+    pub fn pooled(&self) -> DomainKld {
+        let positions: u64 = self.domains.values().map(|d| d.positions).sum();
+        let n = positions.max(1) as f64;
+        let mean = |f: fn(&DomainKld) -> f64| self.domains.values().map(|d| f(d) * d.positions as f64).sum::<f64>() / n;
+        DomainKld { positions, kld_top64: mean(|d| d.kld_top64), top1: mean(|d| d.top1) }
+    }
+}
+
 /// Running sums per domain: every position weighs the same (the
 /// converter's pooled mean, not a mean of window means).
 #[derive(Debug, Default)]

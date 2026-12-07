@@ -30,6 +30,7 @@
 #include "ignis_reasoning_redirect.h"
 #include "ignis_seq_internal.h"
 #include "../step_internal.h"
+#include "../teacher_forcing.h"
 
 #include "ninfer/ops/sampling.h"
 
@@ -577,6 +578,16 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
   const bool drafts_next = mtp || fn.dflash2 != nullptr;
   const uint32_t columns = k + 1;
   const auto rows = static_cast<std::size_t>(width) * columns;
+  // GitHub #872 (test-only): a teacher-forced round, `forced_tokens` `[batch_size][k + 1]`: the pass
+  // runs unchanged, then each lane takes its recording's verdict (teacher_forcing.h, the 27B's #267)
+  // in place of the accept's -- the leading drafts the recording agrees with and the recorded token
+  // after them -- so a walk of a held-out text commits the text. Greedy lanes only, and a load
+  // without a drafter, whose commit reads none of the accept's tokens on the card.
+  const int32_t *forced = options->forced_tokens;
+  if (forced != nullptr && (drafts_next || fn.draft_vocab != nullptr)) {
+    return refuse("a teacher-forced round runs on a load without a drafter or a draft vocabulary");
+  }
+  std::vector<int32_t> forced_licensed(forced != nullptr ? rows : 0, 0), forced_accepted(batch_size, 0);
 
   std::vector<ninfer::ops::SamplingConfig> configs(batch_size);
   std::vector<int32_t> ids(rows, 0), slots(batch_size), positions(batch_size), extents(batch_size),
@@ -626,6 +637,18 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
         drafts[i * k + (j - 1)] = id;
       }
       ids[i * columns + j] = id;
+    }
+    if (forced != nullptr) {
+      if (lane.greedy == 0 && lane.temperature > 0.0F) return refuse("a teacher-forced round is greedy; the lane samples" + at);
+      const IgnisForcedVerdict verdict =
+          ignis_teacher_forced_verdict(anchors[i], drafts.data() + i * k, forced + i * columns, extents[i],
+                                       static_cast<int32_t>(g.vocab), lane.stop_ids, lane.stop_id_count,
+                                       forced_licensed.data() + i * columns);
+      if (verdict.refused) {
+        return refuse("forced token " + std::to_string(forced[i * columns + verdict.accepted]) + " after " +
+                      std::to_string(verdict.accepted) + " drafts" + at + " cannot be the run's successor");
+      }
+      forced_accepted[i] = verdict.accepted;
     }
   }
 
@@ -772,6 +795,11 @@ int32_t program_verify(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
     ok = error.empty();
   }
   if (!ok) return fail(error);
+  // GitHub #872: a forced round's verdict is its recording's, decided before the pass.
+  if (forced != nullptr) {
+    licensed = forced_licensed;
+    accepted = forced_accepted;
+  }
 
   // The host half: each lane's run, [a, d_1 .. d_n] with licensed[n] after it, and its cut.
   std::vector<int32_t> committed(batch_size, 0), pending(batch_size, -1), run(columns, 0);

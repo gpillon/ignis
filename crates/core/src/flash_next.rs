@@ -595,6 +595,11 @@ impl Drop for DeviceWeights {
 #[cfg(feature = "cuda")]
 mod readout;
 
+/// GitHub #872: the KLD gate's writing route, test-only, in a module of its
+/// own for the same reason: lanes walked teacher-forced along held-out texts.
+#[doc(hidden)]
+pub mod writing;
+
 /// A loaded Flash-Next model and everything it runs on. Field order is drop
 /// order: the model goes before the pool it captured graphs against, the
 /// residency and device weights it borrows, and the device they live on.

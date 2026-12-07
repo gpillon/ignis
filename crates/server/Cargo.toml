@@ -132,3 +132,10 @@ attn-tap = ["ignis-core/attn-tap"]
 # the route, the worker and the Realtime tests run against. The integration
 # tests turn it on through the dev-dependency above; never in a shipped build.
 fake-speech = []
+
+# GitHub #872: the KLD gate's runner on Qwen4-35B-A3B, both routes (prompt,
+# and writing through decode or verify rounds), machine-local: it needs the
+# card and the model's reference sets.
+[[example]]
+name = "qwen4_kld"
+required-features = ["cuda"]
