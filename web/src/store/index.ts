@@ -8,13 +8,15 @@ import { createMemoryStore } from "./memory.ts";
 // module that imports this one loads where there is no IndexedDB (the tests,
 // in Node). Where IndexedDB is there but the browser refuses to open it (site
 // data blocked), the first call that finds out moves the page to memory and
-// says so once: nothing is kept after a reload. A database held by another tab
-// is not a refusal and keeps its own message: the stored sessions are there.
+// says so once: nothing is kept after a reload. A database held by another tab,
+// or one that fails to open for any other reason (a newer page's version, a
+// full disk), is not a refusal and keeps its own error: the stored sessions
+// may be there.
 
 let store: ImageStore | null = null;
 
-type StoreNotice = { shown: boolean; why: string };
-let notice: StoreNotice = { shown: false, why: "" };
+type StoreNotice = { shown: boolean };
+let notice: StoreNotice = { shown: false };
 const listeners = new Set<() => void>();
 
 function setNotice(next: StoreNotice) {
@@ -36,48 +38,54 @@ export function useStoreNotice(): StoreNotice {
 }
 
 export function dismissStoreNotice() {
-  setNotice({ ...notice, shown: false });
+  setNotice({ shown: false });
 }
 
-const METHODS = [
-  "putImage", "getImage", "getThumb", "imageInfo", "listImages", "deleteImage",
-  "putBlob", "getBlob", "deleteBlob", "putDoc", "getDoc", "listDocs", "deleteDoc", "usage",
-] as const;
-
-/** `primary` until it refuses to open; from then on a memory store, with the notice raised the first time. */
-export function withMemoryFallback(primary: ImageStore, onRefused: (err: Error) => void = () => {}): ImageStore {
+/**
+ * `primary` until it refuses to open; from then on a memory store, with `onRefused` called the first time. Each of
+ * `ImageStore`'s methods is spelled out, so the compiler refuses a wrapper that misses one added to it.
+ */
+export function withMemoryFallback(primary: ImageStore, onRefused: () => void = () => {}): ImageStore {
   let current: ImageStore = primary;
-  let memory: ImageStore | null = null;
-  const wrapped = {
+  async function via<T>(call: (s: ImageStore) => Promise<T>): Promise<T> {
+    const target = current;
+    try {
+      return await call(target);
+    } catch (err) {
+      if (!(err instanceof StoreRefusedError) || target !== primary) throw err;
+      if (current === primary) {
+        current = createMemoryStore();
+        onRefused();
+      }
+      return call(current);
+    }
+  }
+  return {
     get kind() {
       return current.kind;
     },
-  } as Record<string, unknown>;
-  for (const method of METHODS) {
-    wrapped[method] = async (...args: unknown[]) => {
-      const call = (s: ImageStore) => (s[method] as (...a: unknown[]) => Promise<unknown>)(...args);
-      const target = current;
-      try {
-        return await call(target);
-      } catch (err) {
-        if (!(err instanceof StoreRefusedError) || target !== primary) throw err;
-        if (current === primary) {
-          memory ??= createMemoryStore();
-          current = memory;
-          onRefused(err);
-        }
-        return call(current);
-      }
-    };
-  }
-  return wrapped as unknown as ImageStore;
+    putImage: (blob, info) => via((s) => s.putImage(blob, info)),
+    getImage: (id) => via((s) => s.getImage(id)),
+    getThumb: (id) => via((s) => s.getThumb(id)),
+    imageInfo: (id) => via((s) => s.imageInfo(id)),
+    listImages: () => via((s) => s.listImages()),
+    deleteImage: (id) => via((s) => s.deleteImage(id)),
+    putBlob: (blob) => via((s) => s.putBlob(blob)),
+    getBlob: (id) => via((s) => s.getBlob(id)),
+    deleteBlob: (id) => via((s) => s.deleteBlob(id)),
+    putDoc: <T,>(collection: string, id: string, value: T) => via((s) => s.putDoc(collection, id, value)),
+    getDoc: <T,>(collection: string, id: string) => via((s) => s.getDoc<T>(collection, id)),
+    listDocs: <T,>(collection: string) => via((s) => s.listDocs<T>(collection)),
+    deleteDoc: (collection, id) => via((s) => s.deleteDoc(collection, id)),
+    usage: () => via((s) => s.usage()),
+  };
 }
 
 export function pageStore(): ImageStore {
   store ??=
     typeof indexedDB === "undefined"
       ? createMemoryStore()
-      : withMemoryFallback(openIndexedDbStore(indexedDB), (err) => setNotice({ shown: true, why: err.message }));
+      : withMemoryFallback(openIndexedDbStore(indexedDB), () => setNotice({ shown: true }));
   return store;
 }
 
