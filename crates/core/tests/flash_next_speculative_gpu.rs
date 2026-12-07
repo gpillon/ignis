@@ -560,7 +560,8 @@ fn the_dflash2_drafter_drafts_and_the_text_is_kept_as_lanes_share_the_verify_row
 /// since which a row has its one-row call's bits at any width). Two lanes at windows 1 and 2, which only
 /// a row budget of 4 or 6 runs (the rule keeps two lanes at the width's
 /// window), are printed, not held: where their text or state parts from
-/// none's, the fault three lanes show at their window, as `FAULT`.
+/// none's, the fault #829 found three lanes to show at their window (held
+/// since #871 by the draft length's test across lanes), as `FAULT`.
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its DFlash2 drafter"]
 fn at_a_narrower_window_a_dflash2_round_keeps_the_text_and_the_state_of_one_with_no_drafts() {
@@ -673,24 +674,35 @@ fn the_draft_length_rule_verifies_the_drafts_that_pay_and_keeps_the_text() {
 /// together, so each token is written by a round of one width and one
 /// window, and a run with no drafts whose rounds take those windows
 /// (`generate_speculative_shaped`) commits the rule's text and leaves its
-/// state. At the default 8 rows (two lanes: windows 1 to 3) and at 16, where
+/// state. At the default 8 rows (two lanes: windows 1 to 3; three: 1) and at 16, where
 /// the width's windows are 7, 4 and 3 at two to four lanes and the rule's stay
-/// within the decode route's 8 rows (up to 3, 1 and 1); the rule must verify
-/// drafts at a narrower window than the width's at least once. Against
-/// draft-free rounds at the width's window the shapes differ: what parts there
-/// is printed as `DRIFT`, not held (none expected since #831 and #838).
+/// within the decode route's 8 rows (up to 3, 1 and 1); where the width's
+/// window is wider than 1, the rule must verify drafts at a narrower window
+/// than the width's at least once. Against draft-free rounds at the width's
+/// window the shapes differ, and since #831 and #838 they move no row: what
+/// parts there, `DRIFT`, fails the test too (GitHub #871). GitHub #829's case
+/// (#871): three lanes at the default 8 rows, whose width's window, 1, is the
+/// rule's too: of one prompt, held as above; of three prompts, whose lanes
+/// finish apart and leave the rest in rounds of fewer lanes, held to the
+/// draft-free rounds at the width's window, bit for bit.
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its DFlash2 drafter"]
 fn across_lanes_the_draft_length_leaves_the_state_draft_free_rounds_of_its_shapes_leave() {
     const WRITTEN: usize = 160;
     let Some(g1) = g1_prompts() else { return };
+    let mut drift = Vec::new();
     for rows in [0u32, 16] {
-        let Some(engine) = dflash2_engine_rows(KvFormat::Bf16, 7, 4, rows) else { return };
+        let Some(engine) = dflash2_engine_rows(KvFormat::Bf16, 7, 4, rows) else { break };
         let speculation = engine.options().speculation.expect("speculation");
-        let lanes: &[usize] = if rows == 0 { &[2] } else { &[2, 3, 4] };
-        for &count in lanes {
-            let prompts = vec![g1[0].clone(); count];
-            let what = format!("{} rows, {count} lanes", if rows == 0 { 8 } else { rows });
+        let lanes: &[usize] = if rows == 0 { &[2, 3] } else { &[2, 3, 4] };
+        let mut cases: Vec<Vec<Vec<u32>>> = lanes.iter().map(|&count| vec![g1[0].clone(); count]).collect();
+        if rows == 0 {
+            cases.push(g1[..3].to_vec());
+        }
+        for prompts in cases {
+            let count = prompts.len();
+            let together = prompts.iter().all(|p| p == &prompts[0]);
+            let what = format!("{} rows, {count} lanes{}", if rows == 0 { 8 } else { rows }, if together { "" } else { " of as many prompts" });
             let finished = |mut run: SpeculativeRun<'_>| {
                 let mut probes = Vec::new();
                 for (seq, context) in run.sequences.iter_mut().zip(run.contexts.iter_mut()) {
@@ -700,30 +712,39 @@ fn across_lanes_the_draft_length_leaves_the_state_draft_free_rounds_of_its_shape
             };
             let (tokens, rounds, windows, probes) =
                 finished(engine.generate_speculative(&prompts, WRITTEN, None).unwrap_or_else(|e| panic!("{what}: the rule: {e}")));
-            assert!(tokens.iter().all(|t| t == &tokens[0]), "{what}: the lanes of one prompt kept together");
             let widest = speculation.window(count as u32);
-            let narrower = rounds.iter().zip(&windows).filter(|(round, w)| **w < widest && round.iter().any(|l| l.extent > 0)).count();
-            println!("{what}: the rule's {} rounds ran at windows {windows:?} (the width's {widest})", windows.len());
-            assert!(narrower > 0, "{what}: the rule never verified drafts at a window narrower than the width's");
-            // Each token's round's window, by the token's index in its lane.
-            let mut written_at = Vec::new();
-            for (round, &window) in rounds.iter().zip(&windows) {
-                written_at.extend(std::iter::repeat(window).take(round[0].committed as usize));
-            }
-            let mut shape = |emitted: &[usize]| {
-                assert!(emitted.iter().all(|&e| e == emitted[0]), "{what}: the draft-free lanes kept together");
-                written_at[emitted[0]]
-            };
-            let (free_tokens, free_rounds, free_windows, free_probes) = finished(
-                engine
-                    .generate_speculative_shaped(&prompts, WRITTEN, Some(&mut |_, _, _| Vec::new()), &mut shape)
-                    .unwrap_or_else(|e| panic!("{what}: draft-free rounds of the rule's shapes: {e}")),
-            );
-            assert!(free_rounds.iter().flatten().all(|l| l.extent == 0 && l.committed == 1), "{what}: draft-free");
-            assert_eq!(free_windows, written_at[..free_windows.len()], "{what}: the draft-free rounds took the rule's shapes");
-            assert_eq!(free_tokens, tokens, "{what}: the rule's text is not draft-free rounds' of its shapes");
-            for (lane, (p, q)) in probes.iter().zip(&free_probes).enumerate() {
-                assert_eq!(same_bits(p, q), 0, "{what}: lane {lane}'s state is not draft-free rounds' of the rule's shapes");
+            let drafted = rounds.iter().flatten().filter(|l| l.extent > 0).count();
+            println!("{what}: the rule's {} rounds ran at windows {windows:?} (the width's {widest}), {drafted} lane rounds with drafts", windows.len());
+            assert!(drafted > 0, "{what}: the drafter's drafts were never verified");
+            if together {
+                assert!(tokens.iter().all(|t| t == &tokens[0]), "{what}: the lanes of one prompt kept together");
+                let narrower = rounds.iter().zip(&windows).filter(|(round, w)| **w < widest && round.iter().any(|l| l.extent > 0)).count();
+                assert!(widest == 1 || narrower > 0, "{what}: the rule never verified drafts at a window narrower than the width's");
+                // Each token's round's window, by the token's index in its lane.
+                let mut written_at = Vec::new();
+                for (round, &window) in rounds.iter().zip(&windows) {
+                    written_at.extend(std::iter::repeat(window).take(round[0].committed as usize));
+                }
+                let mut shape = |emitted: &[usize]| {
+                    assert!(emitted.iter().all(|&e| e == emitted[0]), "{what}: the draft-free lanes kept together");
+                    written_at[emitted[0]]
+                };
+                let (free_tokens, free_rounds, free_windows, free_probes) = finished(
+                    engine
+                        .generate_speculative_shaped(&prompts, WRITTEN, Some(&mut |_, _, _| Vec::new()), &mut shape)
+                        .unwrap_or_else(|e| panic!("{what}: draft-free rounds of the rule's shapes: {e}")),
+                );
+                assert!(free_rounds.iter().flatten().all(|l| l.extent == 0 && l.committed == 1), "{what}: draft-free");
+                assert_eq!(free_windows, written_at[..free_windows.len()], "{what}: the draft-free rounds took the rule's shapes");
+                assert_eq!(free_tokens, tokens, "{what}: the rule's text is not draft-free rounds' of its shapes");
+                for (lane, (p, q)) in probes.iter().zip(&free_probes).enumerate() {
+                    assert_eq!(same_bits(p, q), 0, "{what}: lane {lane}'s state is not draft-free rounds' of the rule's shapes");
+                }
+            } else {
+                // GitHub #829: a lane that finishes first leaves the others rounds of fewer lanes.
+                let apart = rounds.iter().filter(|round| round.len() < count).count();
+                println!("{what}: {apart} rounds without every lane");
+                assert!(apart > 0, "{what}: the lanes finished together, so no lane ran in a round of fewer lanes");
             }
             // The width's window throughout: other shapes, which since #831 (and #838 past 8 rows)
             // move no row.
@@ -734,12 +755,15 @@ fn across_lanes_the_draft_length_leaves_the_state_draft_free_rounds_of_its_shape
             for (lane, ((a, b), (p, q))) in tokens.iter().zip(&wide_tokens).zip(probes.iter().zip(&wide_probes)).enumerate() {
                 let (at, moved) = (a.iter().zip(b).position(|(x, y)| x != y), same_bits(p, q));
                 if at.is_some() || moved != 0 {
-                    println!("DRIFT ({why}) {what}: lane {lane} parts from draft-free rounds at the width's window at {at:?}, its state by {moved} logits");
+                    let line = format!("DRIFT ({why}) {what}: lane {lane} parts from draft-free rounds at the width's window at {at:?}, its state by {moved} logits");
+                    println!("{line}");
+                    drift.push(line);
                 }
             }
         }
         drop(engine);
     }
+    assert!(drift.is_empty(), "{} lane(s) parted from draft-free rounds at the width's window:\n{}", drift.len(), drift.join("\n"));
 }
 
 /// GitHub #816 (#815's "a request that samples uses the fixed draft"): a lane
