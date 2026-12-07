@@ -192,6 +192,41 @@ fn a_write_ahead_deletes_only_the_files_the_push_would_delete() {
 }
 
 #[test]
+fn a_write_that_displaces_a_file_asks_the_volume_only_for_its_net_growth() {
+    // GitHub #840 (ADR 0045, ADR 0029): the volume is at its margin, its room
+    // exactly the files the ledger holds, as when the budget was cut at start
+    // to the volume's free space and filled. With a ledger of one file, turn
+    // 1's blob goes in place of turn 0's file, as large: nothing grows.
+    let one_file = disk_file_bytes(1);
+    let volume = FakeDisk { room_bytes: one_file, ..slow_disk() };
+    let compute = Arc::new(MockCompute::new().with_disk(volume));
+    let mut sched = ConcreteScheduler::with_config(config(1), compute.clone());
+    for k in 0..3 {
+        send(&mut sched, turn(k));
+    }
+    assert!(compute.disk_files().contains_key(&DiskBlob::Checkpoint(0)), "turn 0's blob was written ahead");
+    send(&mut sched, turn(3));
+    assert_eq!(compute.disk_discards(), vec![DiskBlob::Checkpoint(0)], "turn 0's file went for turn 1's");
+    assert!(compute.disk_files().contains_key(&DiskBlob::Checkpoint(1)), "turn 1's blob took its place");
+    assert_eq!(compute.disk_files().len(), 1, "and the volume holds no more than it did");
+}
+
+#[test]
+fn a_write_that_grows_the_volume_past_its_margin_is_still_refused() {
+    // The case above with a ledger of two files on a volume with room for
+    // one: turn 1's blob displaces nothing and would grow the volume, so it
+    // is turned away and stays in KV-RAM.
+    let volume = FakeDisk { room_bytes: disk_file_bytes(1), ..slow_disk() };
+    let compute = Arc::new(MockCompute::new().with_disk(volume));
+    let mut sched = ConcreteScheduler::with_config(config(2), compute.clone());
+    for k in 0..4 {
+        send(&mut sched, turn(k));
+    }
+    assert_eq!(compute.disk_files().len(), 1, "the volume's one file is all there is");
+    assert!(compute.disk_discards().is_empty(), "and nothing was deleted for a write that displaced nothing");
+}
+
+#[test]
 fn without_deleting_ahead_a_full_ledger_keeps_no_room_standing() {
     // The case above under `RoomStanding::WithoutDeleting`, the replay's
     // comparison: the write ahead of turn 1's blob would delete turn 0's

@@ -1670,7 +1670,7 @@ impl Compute for MockCompute {
     // streams are pure functions of the request, which is exactly what lets
     // a scenario check that a moved request's output continues unbroken.
 
-    fn disk_fits(&self, bytes: u64) -> bool {
+    fn disk_fits(&self, bytes: u64, freed_file_bytes: u64) -> bool {
         let mut g = self.inner.lock().unwrap();
         let Some(disk) = g.disk.as_mut() else {
             return false;
@@ -1678,7 +1678,7 @@ impl Compute for MockCompute {
         disk.fits_asked += 1;
         let held: u64 = disk.files.values().map(|&(file, _)| file).sum::<u64>()
             + disk.transfers.iter().filter(|t| t.from.is_some()).map(|t| t.file_bytes).sum::<u64>();
-        held.saturating_add(crate::disk::disk_file_bytes(bytes)) <= disk.shape.room_bytes
+        held.saturating_sub(freed_file_bytes).saturating_add(crate::disk::disk_file_bytes(bytes)) <= disk.shape.room_bytes
     }
 
     fn disk_spill(&self, blob: DiskBlob, from: DiskSource, _meta: DiskBlobMeta) -> Result<u64, ComputeError> {

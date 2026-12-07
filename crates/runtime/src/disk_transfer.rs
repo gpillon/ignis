@@ -230,12 +230,16 @@ impl<L: StepLeaf> RuntimeCompute<L> {
             .map_or(0, |tier| tier.slots.iter().filter(|slot| slot.busy).count())
     }
 
-    pub(crate) fn tier_fits(&self, bytes: u64) -> bool {
+    pub(crate) fn tier_fits(&self, bytes: u64, freed_file_bytes: u64) -> bool {
         let tier = self.disk.lock().unwrap();
         let Some(tier) = tier.as_ref() else {
             return false;
         };
-        tier.store.fits(ignis_core::disk::disk_file_bytes(bytes), tier.landing_bytes())
+        tier.store.fits(
+            ignis_core::disk::disk_file_bytes(bytes),
+            freed_file_bytes,
+            tier.landing_bytes(),
+        )
     }
 
     pub(crate) fn tier_spill(&self, blob: DiskBlob, from: DiskSource, meta: DiskBlobMeta) -> Result<u64, ComputeError> {
