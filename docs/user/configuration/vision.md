@@ -7,7 +7,7 @@ sidebar:
 
 | Flag | Env | Default | Meaning |
 |---|---|---|---|
-| `--vision-enabled` | `IGNIS_VISION_ENABLED` | off; on for the 27B under the `rtx5090`, `rtxpro6000`, `rtx-16gb` and `rtx-24gb` profiles and for Qwen4-35B-A3B under `rtx5090` (from 0.11.3), off for Flash-Next under every one (`--vision-enabled` turns it on for every model, `--qwen38flashnext-vision-enabled` for Flash-Next alone and `--qwen435ba3b-vision-enabled` for Qwen4-35B-A3B alone; `--vision-enabled false` turns it off for every model; a switch carries the vision of the model it replaces, [Flash-Next](#flash-next)) | Load the vision tower and reserve its workspace. Flash-Next's and Qwen4-35B-A3B's towers are their vision companions', beside the artifact or a part of its `.ignis` file ([Flash-Next](#flash-next), [Qwen4-35B-A3B](#qwen4-35b-a3b)). Without it every `image_url` part is refused with `vision_disabled`, whatever the artifact holds. |
+| `--vision-enabled` | `IGNIS_VISION_ENABLED` | off; on for the 27B under the `rtx5090`, `rtxpro6000`, `rtx-16gb` and `rtx-24gb` profiles and for Qwen4-35B-A3B under `rtx5090`, off for Flash-Next under every one (`--vision-enabled` turns it on for every model, `--qwen38flashnext-vision-enabled` for Flash-Next alone and `--qwen435ba3b-vision-enabled` for Qwen4-35B-A3B alone; `--vision-enabled false` turns it off for every model; a switch carries the vision of the model it replaces, [Flash-Next](#flash-next)) | Load the vision tower and reserve its workspace. Flash-Next's and Qwen4-35B-A3B's towers are their vision companions', beside the artifact or a part of its `.ignis` file ([Flash-Next](#flash-next), [Qwen4-35B-A3B](#qwen4-35b-a3b)). Without it every `image_url` part is refused with `vision_disabled`, whatever the artifact holds. |
 | `--vision-max-tokens <n>` | `IGNIS_VISION_MAX_TOKENS` | `32768` with `--vision-enabled` (`4096` under the `rtx-16gb` profile) | Merged vision tokens per request, 1..1,048,576. An image whose natural size is past the cap is downscaled to fit (aspect ratio kept, one token = 32 x 32 pixels), not refused, unless its aspect ratio is too extreme for the cap (a side cannot go below 32 pixels); the request log reports both sizes, `media.vision_tokens` (admitted) and `media.natural_vision_tokens` ([telemetry](../guides/telemetry.md)). Several images whose total is past the cap, or past the 256 MiB media byte budget, are not refused: the oldest are dropped, a block of images holding half the cap at a time, and the model reads `[image omitted: past this request's vision budget]` where each was, so a harness that resends an agent's whole image history every turn keeps its session and its prefix reuse ([ADR 0102](../../adr/0102-a-request-whose-images-pass-the-vision-budget-together-drops-its-oldest-a-block-at-a-time-as-text.md)); the request log counts them, `media.dropped_items` ([telemetry](../guides/telemetry.md)). |
 | `--vision-embedding-pool-mib <n>` | `IGNIS_VISION_EMBEDDING_POOL_MIB` | one envelope-wide embedding | Encoded images kept for reuse across requests, 1..65536, counted where `--vision-residency` puts the pool ([below](#where-the-vision-tower-and-the-embedding-pool-live)). |
 | `--vision-residency <host\|device>` | `IGNIS_VISION_RESIDENCY` | `host`; `device` under `rtxpro6000` | Needs `--vision-enabled`. Where the vision tower's weights and the embedding pool live: `device` in VRAM, `host` in pinned host RAM, the weights copied to the GPU for each image ([below](#where-the-vision-tower-and-the-embedding-pool-live)). Read at load: a change takes effect at the next one. |
@@ -30,7 +30,7 @@ image encoder sets that arena's size, and 256 bytes of a round's scratch at
 eight lanes. Flash-Next's MTP head drafts after images too
 ([Flash-Next](#flash-next)).
 
-These settings are every text model's: the 27B's, Flash-Next's and, from 0.11.3,
+These settings are every text model's: the 27B's, Flash-Next's and
 Qwen4-35B-A3B's ([Qwen4-35B-A3B](#qwen4-35b-a3b)).
 
 ## Flash-Next
@@ -79,7 +79,7 @@ What it costs:
   prefill scratch it reserves for its text and, on a card that cannot hold
   every expert, the staging ring that prefill's expert misses pass through
   (1.57 GB on an RTX 5090), which holds nothing between two prefill chunks.
-  From 0.11.3 the ring is lent to the expert cache during decode and handed
+  The ring is lent to the expert cache during decode and handed
   back before every encode, as before every prefill
   ([the staging ring lent](vram-and-kv-pool.md#the-staging-ring-lent-to-the-expert-cache)).
   The tower is copied through three 23 MB slots of them. The positions an
@@ -119,7 +119,7 @@ The reasons are in
 
 ## Qwen4-35B-A3B
 
-From 0.11.3 Qwen4-35B-A3B takes images as Flash-Next does, through the same
+Qwen4-35B-A3B takes images as Flash-Next does, through the same
 requests, limits and media cache. A picture reaches the model as its own
 encoder writes it, `<|vision_start|><|image_pad|><|vision_end|>` where the
 picture stands in the message, a tool result's included; the text around it

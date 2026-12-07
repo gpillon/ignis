@@ -42,7 +42,7 @@ include:
   [the solo width](../configuration/context-and-speculation.md#the-solo-width) and
   for the prefill routes the load runs (the dense prefill and ignis's gated
   delta net prefill hold less of it than the fused prefill and the vendored
-  kernels; on Qwen4-35B-A3B, from 0.11.3, it also holds the routed experts' prepared prompt
+  kernels; on Qwen4-35B-A3B, it also holds the routed experts' prepared prompt
   inputs, an FP16 row for each of a chunk's tokens' 8 experts: 64 MiB at its
   2,048-token chunk, and under
   [`--model-prefill-dense-activations fp8`](../configuration/context-and-speculation.md)
@@ -83,7 +83,7 @@ include:
   fewer, in 2 MiB pages. 0 on every other load. The driver keeps their pages once the load
   is gone, so a reload adds them back as it adds back the CUDA context
   ([ADR 0106](../../adr/0106-the-27bs-dflash2-verify-round-may-carry-lanes-of-both-shapes-and-a-mixed-round-is-held-to-its-base-rounds-numerical-class.md));
-- from 0.11.3, on a Qwen4-35B-A3B load whose drafter
+- on a Qwen4-35B-A3B load whose drafter
   [verifies the drafts that pay](speculative-decoding.md#qwen4-35b-a3bs-two-drafters)
   (DFlash2, or the MTP head on its draft vocabulary), the **draft length's
   graphs** (`draft_length_graphs`): a verify graph pair for each window
@@ -93,7 +93,7 @@ include:
   default 8 rows and 192 MiB at `--spec-draft-rows 32` (184 measured); under
   the head 3 MiB a window, 6 MiB at 2 drafts, what it measured. 0 on every
   other load;
-- from 0.11.3, on Flash-Next and Qwen4-35B-A3B, the **prompt chunk graphs**
+- on Flash-Next and Qwen4-35B-A3B, the **prompt chunk graphs**
   (`prefill_graphs`): a prompt chunk of the full prefill width with no image
   runs its layers as one captured graph, the same kernels on the same
   arguments without a launch between each, so the same tokens sooner. The load
@@ -122,14 +122,14 @@ include:
   on a Flash-Next that streams its experts.
 
 On Flash-Next a few more lines appear: the **expert cache** (what the KV pool
-leaves, refused below 12 GiB; from 0.11.3 its split among the K classes
+leaves, refused below 12 GiB; its split among the K classes
 follows the decode traffic inside the line,
 [the expert cache's split](../configuration/vram-and-kv-pool.md#the-expert-caches-split)),
-the **prefill staging** ring and the residency tables. From 0.11.3 the ring's
+the **prefill staging** ring and the residency tables. The ring's
 bytes serve the expert cache too while no prefill runs, and go back before the
 next prefill or image encode: one line, used twice
 ([the staging ring lent](../configuration/vram-and-kv-pool.md#the-staging-ring-lent-to-the-expert-cache)).
-Qwen4-35B-A3B has the same lines (from 0.11.3). A set of experts that fits whole
+Qwen4-35B-A3B has the same lines. A set of experts that fits whole
 is kept whole in VRAM however small it is: the 12 GiB floor holds only for a
 cache that leaves some of them in host RAM. Its
 [DFlash2 drafter](speculative-decoding.md#qwen4-35b-a3bs-two-drafters), when you

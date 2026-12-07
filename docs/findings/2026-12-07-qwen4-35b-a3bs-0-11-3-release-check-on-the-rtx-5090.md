@@ -70,14 +70,15 @@ request, -3 to -8% at two to four. DFlash2's row budget at 16 against 8: -3.3/-4
 **KLD against BF16** (`qwen4_kld`, 197,440 positions, the beta's baseline in
 [its finding](2026-12-07-qwen4-35b-a3bs-quality-baseline-of-the-writing-route-on-the-0-11-3-beta.md)):
 
-| cell | beta | the tree, default |
-|---|--:|--:|
-| prompt route, `hq-e8-2b` KV | 0.058110 / top-1 0.91064 | 0.058110 / 0.91064 |
-| writing route at four lanes, `hq-e8-2b` KV | 0.063671 / top-1 0.90625 | 0.063671 / 0.90625 |
+| cell | beta | the tree, default | the tree, speed options |
+|---|--:|--:|--:|
+| prompt route, `hq-e8-2b` KV | 0.058110 / top-1 0.91064 | 0.058110 / 0.91064 | 0.061807 / 0.90689 (1.064x, -0.38) |
+| writing route at four lanes, `hq-e8-2b` KV | 0.063671 / top-1 0.90625 | 0.063671 / 0.90625 | 0.064929 / 0.90519 (1.020x, -0.11) |
 
-The two speed options together were queued after these cells and are not part of this check; each one's own price
-is in its finding ([#880](2026-12-07-qwen4-35b-a3bs-dense-prompt-matrices-on-fp8-activations.md), #881 on
-[the speed options page](../user/configuration/speed-options.md)).
+With both speed options on, the prompt route passes the 1.05x limit: 2,048-token prose (1.139x) and 8,192-token code
+(1.107x) go past 1.10x, and 2,048-token Chinese and English lose 1.00 and 0.81 top-1 points. #880's option alone was
+1.046x there ([its finding](2026-12-07-qwen4-35b-a3bs-dense-prompt-matrices-on-fp8-activations.md)), so the six-bit
+form adds to it on a prompt; the writing route is #881's price alone.
 
 **GPU profile** on the tree: CTest 248 of 248; the full Rust sweep through `ignis-artifact`, `ignis-bench` and
 `ignis-core` up to `host_arena_gpu`, green; then, the rest cut to the binaries whose areas #866 touched (128: the
@@ -103,7 +104,8 @@ the vision tests beyond one canary a path. Five binaries failed, none in what #8
   DFlash2; the MTP head's writing gain (+6 to +9%) is inside the beta's spread here, the wave's quiet pair measured
   +1.4 to +2.6%.
 - Against the alpha it writes 38-49% faster and brings the first token 40-43% sooner.
-- The speed options together add up to 16% on a long prompt's first token and 3-4.5% on writing with the MTP head;
+- The speed options together add up to 16% on a long prompt's first token and 3-4.5% on writing with the MTP head,
+  at 1.064x the prompt's KLD, past the 1.05x limit, and 1.020x the writing's;
   they cost a short prompt 20-36% of its first token (44 -> 57 ms), which no single option's bench showed (#898).
 - Neither row the gate measured is worth taking: the MTP window stays at 2 drafts and DFlash2's budget at 8 rows.
 
@@ -117,7 +119,8 @@ the vision tests beyond one canary a path. Five binaries failed, none in what #8
 ## Limits and unknowns
 
 - Two starts a build, one run; the beta's MTP arm and the no-drafting arm's writing rows were too spread to read.
-- The speed options' KLD together is not measured here; each option's own finding has it, on both KV formats.
+- The speed options' KLD together is measured on the default `hq-e8-2b` KV only; each option's own finding has both KV
+  formats.
 - The GPU profile left out the areas listed above; they did not run for 0.11.3.
 - Only the RTX 5090; the `.ninfer` artifact, not the `.ignis` one.
 

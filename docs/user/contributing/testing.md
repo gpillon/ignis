@@ -351,8 +351,7 @@ the other. They are no configuration fields: `GET /v1/config` and
   the launch its capture read; any other value refuses the load, naming the
   variable.
 - `IGNIS_FN_FIXED_SLOTS=0` gives a Qwen4-35B-A3B or Flash-Next load
-  whose expert cache holds every expert the residency step back (from
-  0.11.3), the comparison a speed measurement of the step needs: each MoE
+  whose expert cache holds every expert the residency step back, the comparison a speed measurement of the step needs: each MoE
   layer of a round or a prompt chunk then looks its experts up as an
   offloaded load does, and the cache counts its hits. Unset, or `1`, such a
   load reads the slot table its load fixed with the router's own selection,

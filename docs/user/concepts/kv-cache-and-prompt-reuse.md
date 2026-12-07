@@ -19,14 +19,14 @@ A sequence (a request in flight) holds three kinds of state:
   pages of 64 tokens ([ADR 0045](../../adr/0045-the-kv-pool-follows-residency-and-state-goes-down-to-disk.md)).
   They grow with the context.
 - **Recurrent state.** The text models are hybrids: the 27B has 48
-  linear-attention layers, Flash-Next 36 and Qwen4-35B-A3B (from 0.11.3) 30.
+  linear-attention layers, Flash-Next 36 and Qwen4-35B-A3B 30.
   Each keeps a fixed-size recurrent state that summarizes everything read so
   far. On the 27B it is about 144 MiB per sequence, whatever the context, and on
   Qwen4-35B-A3B 60 MiB.
 - **Small extras**: the convolution history of those layers, the position, and
   the window of exact recent keys that the compressed KV format keeps.
 - **The drafter's state**, on a load that drafts: the DFlash2 drafter's window
-  of the last 2,048 positions (40 MiB on the 27B; on Qwen4-35B-A3B, from 0.11.3,
+  of the last 2,048 positions (40 MiB on the 27B; on Qwen4-35B-A3B,
   10 MiB) or an MTP head's attention state. It moves with the rest, so a
   conversation that comes back from KV-RAM or from disk drafts as it would have
   ([speculative decoding](speculative-decoding.md#qwen4-35b-a3bs-two-drafters)).
@@ -74,7 +74,7 @@ Two kinds of **retained state** outlive their request:
   takes its checkpoint where its conversation ends, before the description:
   the next turn writes this turn's answer there, so the description is
   prefilled again with each turn and the conversation before it is not.
-  Qwen4-35B-A3B (from 0.11.3) keeps the reasoning of earlier turns, and its
+  Qwen4-35B-A3B keeps the reasoning of earlier turns, and its
   next turn resumes at the opener too: the model reads its last answer again,
   with the reasoning the client sent back, and nothing before it.
 - **A retained prefix** is a shared prefix kept alive with no request holding
@@ -92,7 +92,7 @@ all hit.
 
 Each image of mutable state occupies a **retained slot**, reserved at load. By
 default there are none on the device and two per decode lane in one pinned host
-block (8 in all on Flash-Next and, from 0.11.3, on Qwen4-35B-A3B, where one is
+block (8 in all on Flash-Next and on Qwen4-35B-A3B, where one is
 73 MiB); the `rtx-24gb` profile also keeps two on the device for the 27B
 ([Profiles and defaults](profiles.md#rtx-24gb)). A host slot costs a PCIe copy where a device slot costs a device copy
 (a claim of 182 MiB measured 15.6 ms from the host against 0.29 ms on the
@@ -112,7 +112,7 @@ State lives in three tiers and moves down one when the tier above needs room
 |---|---|---|
 | Device | VRAM | The KV pool and the device retained slots |
 | KV-RAM | Pinned host memory | One arena (`--reuse-kv-host-pool-bytes`, `2G` by default) page-locked whole at start and held for the life of the load, even idle |
-| KV-disk | A file per state | A byte ceiling (`--kv-disk-bytes`: `4G` on Flash-Next and, from 0.11.3, on Qwen4-35B-A3B, off on the 27B) |
+| KV-disk | A file per state | A byte ceiling (`--kv-disk-bytes`: `4G` on Flash-Next and on Qwen4-35B-A3B, off on the 27B) |
 
 Retained state is always the first to go: on the device it never delays or
 refuses an admission, and in KV-RAM it is discarded before any evicted live
@@ -125,7 +125,7 @@ the device, prompt checkpoints go before retained prefixes, the
 least recently used first within each: a checkpoint serves one conversation's
 next turn, a retained prefix every later request that opens with the same
 system block. State reaches KV-RAM lazily, only when the device is about to discard
-it, never as a copy of what is still resident. With KV-disk on, from 0.11.3,
+it, never as a copy of what is still resident. With KV-disk on,
 KV-RAM keeps room for the next checkpoint the device moves down, writing ahead
 to the disk the state that move would send there, so in most cases the
 checkpoint is not dropped while a file is written (the cases where it still
@@ -133,12 +133,11 @@ is are on the [KV-disk](../configuration/kv-disk.md) page). A request still
 waiting for room
 holds the state it chose to resume from; when a request ranked above it needs
 those pages, it lets them go and looks again once it is its turn, resuming from
-KV-RAM if the state went there or prefilling the part it matched. From 0.11.3
-that includes a prompt checkpoint being read back from KV-disk, or read and not
+KV-RAM if the state went there or prefilling the part it matched. That includes a prompt checkpoint being read back from KV-disk, or read and not
 yet run on: the read is dropped, the file stays, and the request reads it again
-on its turn (0.11.2 kept the room until the request ran). While a long prompt
-prefills, though, the request above waits for that prefill either way, and from
-0.11.3 the request whose read lands meanwhile may
+on its turn. While a long prompt
+prefills, though, the request above waits for that prefill either way, and
+the request whose read lands meanwhile may
 [overtake](../configuration/context-and-speculation.md#overtakes) the long
 prompt first.
 
@@ -248,7 +247,7 @@ retained tokens:
 - **Reuse is off.** `--reuse-prompt off` captures and reuses nothing.
 - **A different artifact, KV format or drafter.** Retained state is stamped
   with the artifact's structural hash, the KV format and the drafter, and a
-  mismatch is refused before any byte moves. On Qwen4-35B-A3B (from 0.11.3) a
+  mismatch is refused before any byte moves. On Qwen4-35B-A3B a
   load that drafts with DFlash2 reads no state of a load that drafts with the
   head or not at all, nor they its state. Nor does it read the state of a load
   of another DFlash2 file: the identity includes the drafter file's content

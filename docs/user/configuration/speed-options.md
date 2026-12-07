@@ -5,7 +5,7 @@ sidebar:
   order: 13
 ---
 
-From 0.11.3. Some options make a model faster by computing in a lower
+Some options make a model faster by computing in a lower
 precision, and so move the bits of its answers: greedy text with one on is not
 the text the model writes with it off. Each such option is off by default and
 has its own field. `--speed-options on` (`IGNIS_SPEED_OPTIONS=on`, in the file
@@ -49,8 +49,13 @@ A short prompt's first token is later because the six-bit form widens each
 dense matrix back to 8 bits for every prompt chunk, a fixed cost that a long
 prompt's FP8 activations more than pay back.
 
-The two options' quality price together, on top of each one's in the table
-above, is measured after the release.
+Their quality price together, measured the same way on `hq-e8-2b` KV: the
+prompt's KLD against the original model is 1.064x the default build's (top-1
+-0.38 points), past the 1.05x limit, with 2,048-token prose (1.139x) and
+8,192-token code (1.107x) past 1.10x and 2,048-token Chinese and English
+losing 1.00 and 0.81 top-1 points; writing on 4 lanes is 1.020x (top-1 -0.11
+points). Together they cost a prompt more than each one alone does, so neither
+is on by default.
 
 ## How the switch decides
 

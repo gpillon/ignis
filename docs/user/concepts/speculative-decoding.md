@@ -471,7 +471,7 @@ with MTP on is the same as with it off, up to near-ties, as for text.
 
 ## MTP, for Qwen4-35B-A3B
 
-From 0.11.3, [Qwen4-35B-A3B](models-and-artifacts.md#qwen4-35b-a3b) drafts with
+[Qwen4-35B-A3B](models-and-artifacts.md#qwen4-35b-a3b) drafts with
 its own MTP head too: one layer, like Flash-Next's, the `mtp` part of the
 model's `.ignis` file, so the catalog's download brings it with the model; a
 `.ninfer` artifact of the model takes it from a companion container beside it,
@@ -496,7 +496,7 @@ off, up to near-ties.
 
 ## Qwen4-35B-A3B's two drafters
 
-From 0.11.3, Qwen4-35B-A3B drafts with its MTP head or with **DFlash2**, one per
+Qwen4-35B-A3B drafts with its MTP head or with **DFlash2**, one per
 load, chosen at start with the 27B's settings. The head stays the default,
 where a profile turns drafting on; DFlash2 is opt-in:
 
@@ -559,13 +559,13 @@ without drafting.
 join, and from five at once a round is a plain one. That round still feeds
 DFlash2's window, so it drafts again as soon as fewer requests are running.
 
-**It verifies the drafts that pay.** From 0.11.3 DFlash2 proposes its whole
+**It verifies the drafts that pay.** DFlash2 proposes its whole
 block every round and says how sure it is of each draft: the share its pick
 holds of the 16 candidates its selector scored. A request alone then verifies,
 each round, the drafts whose chance of being taken pays for the time their
 columns add to the round, at least one: most of the block on code and JSON,
 one or two on prose. Requests running together share their rounds, and every
-column of a round is a row for each of them, so from 0.11.3 their round
+column of a round is a row for each of them, so their round
 verifies the number of drafts that pays over all their drafts together, within
 what the row budget leaves each: two requests writing prose verify one draft
 each where the budget would let them verify three, and a request writing code
@@ -588,7 +588,7 @@ alone is priced so too: its first drafts cost the card a little more than the
 cost of a column says and its last ones less, so it may verify a draft fewer or
 one more than that cost would give it. Priced at the cost of a column (`--spec-draft-round-costs linear`, every
 other profile's), and from five requests on, a round stays within 8 rows,
-whatever the budget: from 0.11.3 those 8 rows are a setting,
+whatever the budget: those 8 rows are a setting,
 `--spec-draft-length-rows` (2 to 32), for a card or a build where a wider round
 pays, and a round stays within the row budget too, so a wider value counts
 beside a wider budget.
@@ -612,7 +612,7 @@ same as with drafting off, and the same on every run
 The length goes with the drafts a conversation carries, so one that comes back
 verifies what it would have.
 
-**The head drafts as many as pay.** From 0.11.3 the MTP head, which makes its
+**The head drafts as many as pay.** The MTP head, which makes its
 drafts one after another, says how sure it is of each too: the share its pick
 holds of the draft vocabulary's rows. A request alone then drafts one more token
 only while the head's drafts so far are likely enough to be taken to pay for the
@@ -627,7 +627,7 @@ drafts every round, where a third draft every round is slower than two (a
 3-draft window drafts it only where it pays). Two requests or more at once
 draft the window and verify the drafts that pay over all of theirs, as
 DFlash2's do. A `--spec-draft-column-cost` of `0` drafts and verifies the whole
-window every round, as before 0.11.3.
+window every round.
 
 **How to choose.** On the RTX 5090 the head writes recorded agent requests
 faster than DFlash2, 443 tokens a second against 387, so it is the default
@@ -673,7 +673,7 @@ the [Monitor](../playground/monitor.md) names it beside its acceptance.
 
 ### The draft vocabulary
 
-From 0.11.3 both of Qwen4-35B-A3B's drafters score a **draft vocabulary**: a
+Both of Qwen4-35B-A3B's drafters score a **draft vocabulary**: a
 draft step reads the model's output head only for a list of 81,878 tokens, a
 third of its 248,320, where reading the whole head was most of what a draft step
 cost. The list is built into ignis for this model, so it needs no download and
@@ -696,10 +696,10 @@ DFlash2's, with the drafts within a few percent of the whole head's
 in its `speculation` attribute), and its ids, under a megabyte, are part of the
 drafter's line of the VRAM plan.
 
-From 0.11.3 it can be turned off, to measure what it costs on text it holds
+It can be turned off, to measure what it costs on text it holds
 least: `--qwen435ba3b-spec-draft-vocab false` (or `--spec-draft-vocab false`,
-which Flash-Next ignores) makes both drafters score the whole head, as before
-0.11.3, at the price of the time the list saves. The MTP head then no longer
+which Flash-Next ignores) makes both drafters score the whole head,
+at the price of the time the list saves. The MTP head then no longer
 says how sure it is of each draft, so it drafts and verifies its whole window
 every round, and the draft length's settings are ignored for it; DFlash2 still
 verifies the drafts that pay. Greedy output is the spec-off text up to
