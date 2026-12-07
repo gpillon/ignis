@@ -44,7 +44,6 @@ use ignis_core::sampled_draft::Distribution;
 use ignis_core::speculation::{FlashNextSpeculation, SpeculativeBackend};
 use ignis_core::step::SamplingParams;
 
-const QWEN4_DIR: &str = "F:/ai/models/Qwen4-35B-A3B-ignis";
 /// The drafts a round verifies: the drafter's block less its anchor.
 const WINDOW: usize = 7;
 /// The drafter's window, the positions before the anchor it reads.
@@ -173,7 +172,7 @@ fn interval(priced: &[Priced], t: usize) -> (f64, f64) {
 }
 
 fn run(texts: &Path, out: &Path, tokens: usize, stride: usize) -> Result<(), String> {
-    let dir = std::env::var_os("IGNIS_QWEN4_DIR").map_or_else(|| PathBuf::from(QWEN4_DIR), PathBuf::from);
+    let dir = ignis_core::flash_next::qwen4_dir();
     let main_path = artifact_in(&dir);
     let main = Reader::open(&main_path).map_err(|e| e.to_string())?;
     let target = FlashNextGeometry::of(&main).map_err(|e| e.to_string())?;

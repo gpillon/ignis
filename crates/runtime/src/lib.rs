@@ -2757,8 +2757,8 @@ impl<L: StepLeaf> Compute for RuntimeCompute<L> {
         self.ram_abandon(request);
     }
 
-    fn disk_fits(&self, bytes: u64) -> bool {
-        self.tier_fits(bytes)
+    fn disk_fits(&self, bytes: u64, freed_file_bytes: u64) -> bool {
+        self.tier_fits(bytes, freed_file_bytes)
     }
 
     fn disk_spill(

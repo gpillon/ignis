@@ -24,7 +24,6 @@ use ignis_artifact::flash_next::{dflash2, FlashNextGeometry};
 use ignis_artifact::Reader;
 use ignis_core::flash_next::{artifact_in, EngineOptions, FlashNextEngine};
 
-const QWEN4_DIR: &str = "F:/ai/models/Qwen4-35B-A3B-ignis";
 
 fn read_u32s(path: &Path) -> Result<Vec<u32>, String> {
     let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
@@ -40,7 +39,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn run(texts: &Path, out: &Path) -> Result<(), String> {
-    let dir = std::env::var_os("IGNIS_QWEN4_DIR").map_or_else(|| PathBuf::from(QWEN4_DIR), PathBuf::from);
+    let dir = ignis_core::flash_next::qwen4_dir();
     let main_path = artifact_in(&dir);
     let main = Reader::open(&main_path).map_err(|e| e.to_string())?;
     let target = FlashNextGeometry::of(&main).map_err(|e| e.to_string())?;

@@ -1012,8 +1012,11 @@ pub trait Compute: Send + Sync {
 
     /// Whether the volume can take a file holding a blob of `bytes` now:
     /// room above its margin, and a store not refusing writes. The tier's own
-    /// byte budget is the scheduler's ledger, not this.
-    fn disk_fits(&self, _bytes: u64) -> bool {
+    /// byte budget is the scheduler's ledger, not this. `freed_file_bytes` are
+    /// the bytes of the files the write deletes first to make its room, which
+    /// the volume gets back before the write lands (ADR 0045): it is asked
+    /// only for the write's net growth.
+    fn disk_fits(&self, _bytes: u64, _freed_file_bytes: u64) -> bool {
         false
     }
 

@@ -617,6 +617,20 @@ pub struct FlashNextEngine {
     planned: IgnisModelReservations,
 }
 
+/// Where Qwen4-35B-A3B's model directory is on this machine.
+const QWEN4_DIR: &str = "F:/ai/models/Qwen4-35B-A3B-ignis";
+
+/// Qwen4-35B-A3B's model directory: `IGNIS_QWEN4_DIR`, else [`QWEN4_DIR`].
+/// The one place the examples and the real-artifact tests look it up; each
+/// keeps its own answer to a directory with no artifact in it.
+pub fn qwen4_dir() -> PathBuf {
+    qwen4_dir_from(std::env::var_os("IGNIS_QWEN4_DIR"))
+}
+
+fn qwen4_dir_from(set: Option<std::ffi::OsString>) -> PathBuf {
+    set.map_or_else(|| PathBuf::from(QWEN4_DIR), PathBuf::from)
+}
+
 /// The main container of a model directory as the conversion writes it:
 /// Qwen4-35B-A3B's where `dir` holds that one, else Flash-Next's, there or
 /// not.
@@ -1822,6 +1836,12 @@ fn top_with_margin(row: &[u16]) -> (u32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qwen4_dir_is_the_variables_else_the_machines_default() {
+        assert_eq!(qwen4_dir_from(Some("D:/m".into())), PathBuf::from("D:/m"));
+        assert_eq!(qwen4_dir_from(None), PathBuf::from("F:/ai/models/Qwen4-35B-A3B-ignis"));
+    }
 
     fn bf16(v: f32) -> u16 {
         (v.to_bits() >> 16) as u16
