@@ -35,9 +35,10 @@ option's own default, and the switch then has nothing left to turn on for it.
 - **Off** (the default): every option runs at its own field's value, and with
   none named the model runs exactly as a build without the switch.
 - **On**: every option whose own field is not set takes its faster value, on
-  a card that runs it. On a card that does not, or one the server could not
-  read at start, the option keeps its own value and the start line says it is
-  off: the switch never makes a load fail.
+  a card that runs it. On a card that does not, the option keeps its own
+  value and the start line says it is off: the switch never makes a load
+  fail. An option that runs on some cards alone takes a card the server could
+  not read at start for one that does not.
 - **An option's own field always wins**, on or off, set anywhere the operator
   sets values: a flag, an env var, the config file or a live change, even at
   the value of its default. `--speed-options on
