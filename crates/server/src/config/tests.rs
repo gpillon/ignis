@@ -1060,7 +1060,8 @@ fn the_switch_turns_on_no_option_the_card_cannot_run() {
         let switched = on(&["--speed-options", "on"]);
         assert_eq!(qwen4_activations(&switched), runs, "{label}");
         let line = speed_line(&switched, ModelFamily::Qwen4_35bA3b);
-        assert_eq!(line.starts_with("speed options on: 1 of 1 on"), runs == Fp8, "{label}: {line}");
+        let said = if runs == Fp8 { "model.prefill_dense_activations fp8 (--speed-options)" } else { "model.prefill_dense_activations bf16 (default)" };
+        assert!(line.starts_with("speed options on: ") && line.contains(said), "{label}: {line}");
         assert_eq!(qwen4_activations(&on(&["--speed-options", "on", "--model-prefill-dense-activations", "fp8"])), Fp8, "{label}: the operator's");
     }
 }

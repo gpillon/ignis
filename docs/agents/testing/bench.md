@@ -671,8 +671,9 @@ records a baseline.
   held against the baseline. Its answers move bits by design, so "Answers
   identical to the baseline's" does not hold them to the baseline's; on a
   drafter they are held to its own first start without drafting. A build older than the switch refuses
-  it: its starts are skipped and say so with the refusal. `--exact-only` runs
-  each build exact alone, for a run that must stay short; `--smoke` starts
+  it: its starts are skipped and say so with the refusal. `--exact-only`
+  (`QWEN4_COMPARE_ARGS=--exact-only` through make) runs each build exact
+  alone, for a run that must stay short; `--smoke` starts
   the second way once and not under the profiler.
 - **The requests.** Answers of code, JSON, conversation and prose, one request at a
   time, and at each count of `--at-once` (4 by default; `2,3,4,8` lists several)

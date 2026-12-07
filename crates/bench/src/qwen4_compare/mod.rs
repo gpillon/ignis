@@ -927,6 +927,21 @@ mod tests {
         assert_eq!(older.speed_options_of, None);
     }
 
+    /// GitHub #886: a build older than the switch refuses it at its start, by
+    /// the flag, which skips its starts with the refusal rather than failing
+    /// the run; a start that failed otherwise is not that refusal.
+    #[test]
+    fn a_build_older_than_the_switch_is_skipped_with_its_refusal() {
+        let dir = std::env::temp_dir().join(format!("ignis-bench-qwen4-switch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let refusal = "error: unrecognized flag `--speed-options` (`ignis-server help --fields` lists every one)";
+        std::fs::write(dir.join("server.log.err"), format!("\n{refusal}\n")).unwrap();
+        assert_eq!(refused_switch(&dir).as_deref(), Some(refusal));
+        std::fs::write(dir.join("server.log.err"), "error: the artifact is not there\n").unwrap();
+        assert_eq!(refused_switch(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_figure_is_the_mean_of_a_builds_starts_and_says_how_far_apart_they_were() {
         // A B B A: A writes 100 and 104 tok/s, B 110 and 112; B's first token
