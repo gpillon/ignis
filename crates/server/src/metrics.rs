@@ -152,6 +152,11 @@ pub struct LoadReservations {
     /// is a file of its own (DFlash2 on Flash-Next's program), `None` where
     /// it is not: `ignis_speculative_drafter_info` names it in `file`.
     pub drafter_file: Option<ignis_core::ArtifactHash>,
+    /// GitHub #886: the speed options on this load, the switch and each
+    /// option its model takes: `ignis_speed_options_switch` and
+    /// `ignis_speed_option_info` say them. Of no model on a load that does
+    /// not say them, which then exports neither.
+    pub speed_options: crate::config::speed_options::SpeedOptions,
 }
 
 impl LoadReservations {
@@ -176,6 +181,7 @@ impl LoadReservations {
             draft_positions: 0,
             drafter: None,
             drafter_file: None,
+            speed_options: crate::config::speed_options::SpeedOptions::default(),
         }
     }
 
@@ -861,6 +867,9 @@ pub struct Metrics {
     /// GitHub #870: the first eight bytes of that drafter's file hash (the
     /// identity's own spelling), 0 where it has no file of its own.
     spec_drafter_file: AtomicU64,
+    /// GitHub #886: the speed options on the loaded model, as its load said
+    /// them; written once a load, read at each scrape.
+    speed_options: std::sync::RwLock<crate::config::speed_options::SpeedOptions>,
     /// Per [`TokenizeRoute::ALL`] (GitHub #285). Absent from the exposition
     /// until one of them moves. Counts calls, not requests of the lifecycle
     /// above: a counting route never enters the scheduler.
@@ -1082,6 +1091,7 @@ impl Metrics {
             spec_positions: AtomicU64::new(u64::from(ignis_core::speculation::MIN_DRAFT_POSITIONS)),
             spec_drafter: AtomicU64::new(0),
             spec_drafter_file: AtomicU64::new(0),
+            speed_options: Default::default(),
             tokenize_calls: Default::default(),
             locates: Default::default(),
             image_jobs: Default::default(),
@@ -1495,6 +1505,7 @@ impl Metrics {
             reserved.drafter_file.map_or(0, |h| u64::from_be_bytes(h.as_bytes()[..8].try_into().expect("eight bytes"))),
             Ordering::Relaxed,
         );
+        *self.speed_options.write().unwrap_or_else(std::sync::PoisonError::into_inner) = reserved.speed_options;
     }
 
     /// Nothing is loaded (spec model-switch/02: the idle clock unloaded the
@@ -2048,6 +2059,29 @@ impl Metrics {
                 }
             }
         }
+        // GitHub #886: the speed options on the loaded model, from its load:
+        // the switch, and each option the model takes with the value it runs,
+        // whether that is the option's faster one, and where it came from.
+        let speed = self.speed_options.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if speed.family.is_some() {
+            let name = "ignis_speed_options_switch";
+            declare(&mut out, name, "gauge", "The speed options' switch the loaded model was configured with (`speed.options`): 1 on, 0 off.");
+            let _ = writeln!(out, "{name} {}", u8::from(speed.switch));
+        }
+        if !speed.options.is_empty() {
+            let name = "ignis_speed_option_info";
+            declare(&mut out, name, "gauge", "Each speed option the loaded model takes, with value 1: `option` its field, `value` the value it runs, `state` on where that is the option's faster value, and `source` where it came from (`speed_options` for the switch, `default`, `profile`, `file`, `env`, `flag`, `patch`).");
+            for option in &speed.options {
+                let _ = writeln!(
+                    out,
+                    "{name}{{option=\"{}\",value=\"{}\",state=\"{}\",source=\"{}\"}} 1",
+                    escape_label_value(&option.key),
+                    escape_label_value(&option.value),
+                    if option.on { "on" } else { "off" },
+                    option.source
+                );
+            }
+        }
         let rounds = read(&self.spec_rounds);
         if rounds > 0 {
             let positions = read(&self.spec_positions) as usize;
@@ -2589,6 +2623,39 @@ mod tests {
         assert!(!metrics.render().contains("ignis_speculative_drafter_info"), "nothing loaded");
     }
 
+    /// GitHub #886: the speed options on the loaded model, from its load:
+    /// the switch on every text model's load, and each option the model
+    /// takes with its value, its state and its source; neither before a load
+    /// said them nor once the model is unloaded.
+    #[test]
+    fn the_speed_options_are_said_from_the_load_on() {
+        use crate::config::speed_options::{OptionState, SpeedOptions};
+        use ignis_core::compute::ModelFamily;
+        let metrics = Metrics::new();
+        let said = |text: &str| text.contains("ignis_speed_options_switch") || text.contains("ignis_speed_option_info");
+        assert!(!said(&metrics.render()));
+        let option = OptionState {
+            key: "model.prefill_dense_activations".to_owned(),
+            value: "fp8".to_owned(),
+            on: true,
+            source: "speed_options",
+            spelling: Some("--speed-options".to_owned()),
+        };
+        let qwen4 = SpeedOptions { family: Some(ModelFamily::Qwen4_35bA3b), switch: true, options: vec![option] };
+        metrics.set_load_reservations(LoadReservations { speed_options: qwen4, ..LoadReservations::none() });
+        let text = metrics.render();
+        declared_once(&text, &[("ignis_speed_options_switch", "gauge"), ("ignis_speed_option_info", "gauge")]);
+        assert!(text.contains("\nignis_speed_options_switch 1\n"), "{text}");
+        let series = "option=\"model.prefill_dense_activations\",value=\"fp8\",state=\"on\",source=\"speed_options\"";
+        assert_eq!(value(&text, "ignis_speed_option_info", series), "1");
+        let the_27b = SpeedOptions { family: Some(ModelFamily::Qwen38_27b), switch: false, options: Vec::new() };
+        metrics.set_load_reservations(LoadReservations { speed_options: the_27b, ..LoadReservations::none() });
+        let text = metrics.render();
+        assert!(text.contains("\nignis_speed_options_switch 0\n") && !text.contains("ignis_speed_option_info"), "a model that takes none: {text}");
+        metrics.set_unloaded();
+        assert!(!said(&metrics.render()), "nothing loaded");
+    }
+
     /// GitHub #689: a load of two round shapes counts its rounds per shape,
     /// and drafted and accepted tokens per position up to its window: two
     /// requests, one of an extended round that took 12 of 15 drafts and a
@@ -2729,6 +2796,7 @@ mod tests {
             draft_positions: 0,
             drafter: None,
             drafter_file: None,
+            speed_options: Default::default(),
         }
     }
 
@@ -3194,6 +3262,7 @@ mod tests {
             draft_positions: 0,
             drafter: None,
             drafter_file: None,
+            speed_options: Default::default(),
         });
 
         let text = metrics.render();

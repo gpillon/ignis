@@ -15,6 +15,7 @@ export const familyName = (scope: string) => FAMILY_NAMES[scope] ?? scope;
 const GROUP_TITLES: Record<string, string> = {
   server: "Server",
   model: "Model",
+  speed: "Speed options",
   vram: "VRAM",
   reuse: "Prompt reuse",
   switch: "Model switch",
@@ -109,7 +110,13 @@ export function resolved(doc: ConfigDocument, decl: FieldDecl, family: string): 
  * reach and a removal takes away; a profile's, or a flag's or env var's,
  * which a shared edit does reach and nothing here removes; or the shared one.
  */
-export type Origin = { kind: "own" } | { kind: "profile"; name?: string } | { kind: "card"; name?: string } | { kind: "set"; spelling?: string } | { kind: "shared" };
+export type Origin =
+  | { kind: "own" }
+  | { kind: "profile"; name?: string }
+  | { kind: "card"; name?: string }
+  | { kind: "speed"; spelling?: string }
+  | { kind: "set"; spelling?: string }
+  | { kind: "shared" };
 
 /**
  * A family's value of `decl` by its origin. Without the origins read, a
@@ -124,6 +131,8 @@ export function originOf(decl: FieldDecl, doc: ConfigDocument | null, origins: O
   }
   // The card decided it (GitHub #477): the band it runs, whatever the field was left to.
   if (row.source === "card") return { kind: "card", name: row.spelling };
+  // The speed options' switch turned it on (GitHub #886): its faster value, in place of the one no one named.
+  if (row.source === "speed_options") return { kind: "speed", spelling: row.spelling };
   if (!row.scoped) return { kind: "shared" };
   switch (row.source) {
     case "file":
@@ -168,7 +177,8 @@ export function rowView(decl: FieldDecl, doc: ConfigDocument | null, origins: Or
     // Only ever in its family's section, whichever scope shows it.
     const own = doc ? section(doc, decl.group, only) : undefined;
     const origin = originOf(decl, doc, origins, only);
-    const note = origin.kind === "card" ? { kind: "scoped" as const, origin } : scope === null ? { kind: "only" as const, family: only } : null;
+    const decided = origin.kind === "card" || origin.kind === "speed";
+    const note = decided ? { kind: "scoped" as const, origin } : scope === null ? { kind: "only" as const, family: only } : null;
     return { mode, shared, inForce: { value: own?.[decl.name], scope: only }, note };
   }
   if (!decl.scoped) {
@@ -218,6 +228,8 @@ function originLine(origin: Origin): string {
       return origin.name ? `From profile ${origin.name}` : "From profile";
     case "card":
       return origin.name ? `Decided by the card, ${origin.name}` : "Decided by the card";
+    case "speed":
+      return `Turned on by ${origin.spelling ?? "the speed options"}`;
     case "set":
       return `Set by ${setBy(origin.spelling)}`;
     case "shared":
@@ -230,6 +242,7 @@ function overrideLine({ family, value, origin }: Scoped): string {
   const name = familyName(family);
   if (origin.kind === "profile") return `Replaces the profile's ${labelOf(value)} for ${name}`;
   if (origin.kind === "set") return `${name} is set by ${setBy(origin.spelling)}`;
+  if (origin.kind === "speed") return `${name} runs ${labelOf(value)}, turned on by ${origin.spelling ?? "the speed options"}`;
   return `${name} has its own value: ${labelOf(value)}`;
 }
 

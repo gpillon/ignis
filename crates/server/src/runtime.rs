@@ -1779,6 +1779,8 @@ pub fn qwen27b_load(
         // GitHub #815: and the drafter it runs, for `/metrics` to name.
         drafter,
         drafter_file: None,
+        // GitHub #886: said by the load, which has the configuration (`load::load_model`).
+        speed_options: Default::default(),
     };
     Ok((sched, reserved, shape, adapted.steps))
 }
@@ -2283,6 +2285,8 @@ pub(crate) fn flash_next_load(
         drafter: backend,
         // GitHub #870: and the file of the drafter it bound, from the identity its pool holds.
         drafter_file: sched.checkpoint_pool().identity().drafter_file,
+        // GitHub #886: said by the load, which has the configuration (`load::load_model`).
+        speed_options: Default::default(),
     };
     Ok((sched, reserved, shape))
 }

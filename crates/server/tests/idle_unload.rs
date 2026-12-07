@@ -355,6 +355,7 @@ async fn while_unloaded_the_metrics_show_nothing_reserved() {
         draft_positions: 0,
         drafter: None,
         drafter_file: None,
+        speed_options: Default::default(),
     };
     let server = idle_server(&loader, loader.model("mock-a"), IDLE, &[]).with_metrics().with_load_reservations(reserved);
     let metrics = server.metrics_app().expect("metrics are on");

@@ -1,0 +1,195 @@
+//! The speed options (GitHub #886): the options that make a model faster
+//! and move the bits of its answers, one group behind one switch,
+//! `--speed-options on` (`speed.options`).
+//!
+//! Each option keeps its own field, off by default and judged by the quality
+//! rule before the owner turns it on. The switch turns on every option its
+//! own field leaves unset, on the models the option names; an option's own
+//! field, set by any source the operator writes, wins over it. Promoting one
+//! option to the default changes that option's own default, nothing here.
+//!
+//! [`MEMBERS`] is the one place an option joins the group: the resolver
+//! ([`super::source::Resolver::field`]), the load's line
+//! ([`SpeedOptions::line`]), `ignis_speed_option_info` and the guide's page
+//! all read it.
+
+use ignis_core::compute::ModelFamily;
+use serde_json::Value;
+
+use super::field::FieldMeta;
+use super::profile::CardReading;
+use super::source::{Resolution, Source};
+
+/// One option of the group.
+#[derive(Debug)]
+pub struct Member {
+    /// Its own field, `<group>.<name>` as a config file keys it.
+    pub group: &'static str,
+    pub name: &'static str,
+    /// The models the switch turns it on for: never one its field does not
+    /// take.
+    pub families: &'static [ModelFamily],
+    /// The value the switch gives it, as an operator types it. The option is
+    /// on wherever its value is this one, whichever source gave it.
+    pub on: &'static str,
+    /// Whether `card` runs it (no card read: every card does). The switch
+    /// turns it on only where it runs: elsewhere it keeps its own value, as
+    /// a setting is ignored where its feature does not run; named, it is the
+    /// operator's, refused by the load where the card cannot run it.
+    pub runs_on: fn(Option<&CardReading>) -> bool,
+    /// What it changes, as the guide's page names it.
+    pub changes: &'static str,
+}
+
+/// Every option of the group, in the order the load's line and the metrics
+/// name them.
+pub const MEMBERS: &[Member] = &[
+    // GitHub #880: FP8 activations for a prompt chunk's dense FP8 matrices.
+    Member {
+        group: "model",
+        name: "prefill_dense_activations",
+        families: &[ModelFamily::Qwen4_35bA3b],
+        on: "fp8",
+        runs_on: super::arch::runs_sm120a,
+        changes: "a prompt chunk's dense FP8 matrices take FP8 activations",
+    },
+];
+
+/// The switch's own field, `speed.options`.
+pub fn switch() -> &'static FieldMeta {
+    super::schema::field("speed", "options").expect("a declared field")
+}
+
+/// The member `meta` is, where the switch turns it on for `family`.
+pub fn member_for(meta: &FieldMeta, family: ModelFamily) -> Option<&'static Member> {
+    MEMBERS.iter().find(|member| member.group == meta.group && member.name == meta.name && member.families.contains(&family))
+}
+
+/// One option's state on a load.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OptionState {
+    /// Its field, `<group>.<name>`.
+    pub key: String,
+    /// The value the load runs, as a config file writes it.
+    pub value: String,
+    /// The value is the option's "on" one.
+    pub on: bool,
+    /// Where the value came from ([`Source::as_str`]: `speed_options` for
+    /// the switch, `default` for the hardcoded default).
+    pub source: &'static str,
+    /// The spelling it came under (the flag, the env var, the file key and
+    /// its file), absent for the hardcoded default.
+    pub spelling: Option<String>,
+}
+
+/// The group's state on a load of one model: the switch, and each option the
+/// model takes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SpeedOptions {
+    /// The model the state is of; `None` before a load said it (nothing is
+    /// shown then).
+    pub family: Option<ModelFamily>,
+    /// The switch is on.
+    pub switch: bool,
+    /// Each option `family` takes through the switch, in [`MEMBERS`] order.
+    pub options: Vec<OptionState>,
+}
+
+impl SpeedOptions {
+    /// The state `resolution`, resolved for `family`, gives the group.
+    pub fn of(resolution: &Resolution, family: ModelFamily) -> Self {
+        let rendered = resolution.settings.render();
+        let options = MEMBERS
+            .iter()
+            .filter(|member| member.families.contains(&family))
+            .map(|member| {
+                let value = match rendered.get(member.group).and_then(|group| group.get(member.name)) {
+                    Some(Value::String(text)) => text.clone(),
+                    Some(other) => other.to_string(),
+                    None => String::new(),
+                };
+                let origin = resolution.origin(member.group, member.name);
+                OptionState {
+                    key: format!("{}.{}", member.group, member.name),
+                    on: value == member.on,
+                    value,
+                    source: origin.map_or(Source::Default, |origin| origin.source).as_str(),
+                    spelling: origin.map(|origin| origin.spelling.clone()),
+                }
+            })
+            .collect();
+        Self { family: Some(family), switch: resolution.settings.speed.options, options }
+    }
+
+    /// The load's `ignis.config.speed_options` line: the switch, how many of
+    /// the options the model takes are on, each by name with its value and
+    /// where it came from, and, while some are off, the switch that turns
+    /// them on.
+    pub fn line(&self) -> String {
+        let switch = if self.switch { "on" } else { "off" };
+        let model = self.family.map_or("this model", ModelFamily::name);
+        if self.options.is_empty() {
+            return format!("speed options {switch}: none for {model}");
+        }
+        let on = self.options.iter().filter(|option| option.on).count();
+        let mut line = format!("speed options {switch}: {on} of {} on for {model}", self.options.len());
+        for (state, named) in [(true, "on"), (false, "off")] {
+            let of: Vec<String> = self
+                .options
+                .iter()
+                .filter(|option| option.on == state)
+                .map(|option| format!("{} {} ({})", option.key, option.value, option.spelling.as_deref().unwrap_or(option.source)))
+                .collect();
+            if !of.is_empty() {
+                line.push_str(&format!("; {named}: {}", of.join(", ")));
+            }
+        }
+        if !self.switch && on < self.options.len() {
+            line.push_str(&format!("; {} on turns them on", switch_flag()));
+        }
+        line
+    }
+
+    /// Say [`SpeedOptions::line`] as `ignis.config.speed_options`: once per
+    /// load of a text model, a switch's included.
+    pub fn log(&self) {
+        let named = |state: bool| self.options.iter().filter(|option| option.on == state).map(|option| option.key.as_str()).collect::<Vec<_>>().join(",");
+        tracing::info!(
+            name: "ignis.config.speed_options",
+            switch = self.switch,
+            on = self.options.iter().filter(|option| option.on).count(),
+            off = self.options.iter().filter(|option| !option.on).count(),
+            options_on = %named(true),
+            options_off = %named(false),
+            "{}",
+            self.line()
+        );
+    }
+}
+
+/// `--speed-options`.
+fn switch_flag() -> String {
+    switch().flag()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::schema::{all_fields, field};
+
+    /// Every member is a declared field that takes each family the switch
+    /// turns it on for, and its "on" value is one that field reads.
+    #[test]
+    fn every_member_is_a_field_its_models_take_at_a_value_it_reads() {
+        assert!(!MEMBERS.is_empty());
+        for member in MEMBERS {
+            let meta = field(member.group, member.name).unwrap_or_else(|| panic!("{}.{}: no such field", member.group, member.name));
+            assert!(!member.families.is_empty(), "{}: no model", meta.file_key());
+            for family in member.families {
+                assert!(meta.applies.to(*family), "{}: {family:?} does not take the field", meta.file_key());
+            }
+            assert!((meta.canonical)(member.on).is_ok(), "{}: `{}` does not parse", meta.file_key(), member.on);
+        }
+        assert_eq!(all_fields().filter(|meta| meta.group == "speed").count(), 1, "the switch is the group's one field");
+    }
+}

@@ -165,16 +165,17 @@ pub(super) fn figures(record: &Record, arm: Arm) -> String {
         return out;
     }
     let names: Vec<&str> = record.builds.iter().map(|b| b.name.as_str()).collect();
-    let pair = names.len() == 2;
+    // Each build after the first held against the baseline, and one with the
+    // speed options on against the build it is of (GitHub #886).
+    let against: Vec<(usize, usize)> = (1..names.len()).map(|b| (b, record.builds[b].speed_options_of.unwrap_or(0))).collect();
     out.push_str("In brackets, how far apart a build's starts were.
 
 | measure |");
     names.iter().for_each(|name| out.push_str(&format!(" {name} |")));
-    out.push_str(&if pair { format!(" {} against {} |
-", names[1], names[0]) } else { "
-".to_string() });
+    against.iter().for_each(|&(b, of)| out.push_str(&format!(" {} against {} |", names[b], names[of])));
+    out.push('\n');
     out.push_str(&format!("|---|{}
-", "--:|".repeat(names.len() + usize::from(pair))));
+", "--:|".repeat(names.len() + against.len())));
     for (measure, unit) in measures {
         let stats: Vec<Option<ArmStat>> = (0..names.len())
             .map(|build| {
@@ -188,9 +189,9 @@ pub(super) fn figures(record: &Record, arm: Arm) -> String {
         for stat in &stats {
             out.push_str(&stat.as_ref().map_or(" - |".to_string(), |stat| format!(" {} |", shown(stat, unit))));
         }
-        if pair {
-            out.push_str(&match &stats[..] {
-                [Some(base), Some(new)] => format!(" {} |", verdict(new, base, unit)),
+        for &(b, of) in &against {
+            out.push_str(&match (&stats[of], &stats[b]) {
+                (Some(base), Some(new)) => format!(" {} |", verdict(new, base, unit)),
                 _ => " - |".to_string(),
             });
         }
@@ -266,7 +267,8 @@ pub(super) fn answers(record: &Record, arm: Arm) -> Vec<Compared> {
     };
     let mut out = Vec::new();
     if let Some(&baseline) = answered(0, arm).first() {
-        for (b, build) in record.builds.iter().enumerate() {
+        // GitHub #886: a build with the speed options on moves the bits by design.
+        for (b, build) in record.builds.iter().enumerate().filter(|(_, build)| build.speed_options_of.is_none()) {
             let starts: Vec<&Start> = answered(b, arm).into_iter().filter(|s| !std::ptr::eq(*s, baseline)).collect();
             if !starts.is_empty() {
                 out.push(compared(build, arm, "the baseline's", &starts, baseline));

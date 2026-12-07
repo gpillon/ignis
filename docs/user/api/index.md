@@ -26,7 +26,7 @@ not.
 | `/v1/realtime?intent=transcription` | GET | A live transcription session over a WebSocket, OpenAI's Realtime transcription subset ([Live transcription](realtime-transcription.md)). Served on the CPU through a model switch. |
 | `/v1/config` | GET, PATCH | The running configuration, and a change to it ([configuration](../configuration/index.md)). |
 | `/v1/config/fields` | GET | What each visible configuration field is: kind, default, rule, families, whether a change reloads. `?group=<name>` keeps one group's fields, `?names=<group.field>,...` (one comma list) the named ones; an unknown group or name is `400 config_invalid`. |
-| `/v1/config/origins` | GET | Where each visible value in force comes from, shared and per model family: default, profile, card, file, env, flag or live. |
+| `/v1/config/origins` | GET | Where each visible value in force comes from, shared and per model family: default, profile, card, speed_options, file, env, flag or live. |
 | `/v1/chat/completions` | POST | Chat completions — streaming (`stream: true`, SSE) and non-streaming; an answer held to a JSON object or to your JSON schema with `response_format` ([Structured output](structured-output.md)). |
 | `/v1/responses` | POST | The OpenAI Responses API, streaming (`stream: true`, SSE) and non-streaming ([The Responses API](responses.md)). |
 | `/v1/responses` | GET | Its WebSocket mode: the upgrade, then `response.create` events ([The Responses API](responses.md)). |
