@@ -227,7 +227,8 @@
 //!             [--drafting off,mtp,dflash2[:rows=<n>]] [--starts 2] [--at-once 4[,8...]] [--16gb] [--smoke]
 //!             [--agent-trace <trace.jsonl>] [--agent-requests 6] [--reply-tokens 512] [--long-tokens 8192]
 //!             [--longest-tokens 65536] [--samples 3] [--no-kernels] [--nsys <nsys>] [--port 18811]
-//!             [--metrics-port 19811] [--ready-timeout 900] [--baseline-arg <word>]... [--candidate-arg <word>]...`
+//!             [--metrics-port 19811] [--ready-timeout 900] [--baseline-arg <word>]... [--candidate-arg <word>]...
+//!             [--exact-only]`
 //!       Two builds of the server compared on Qwen4-35B-A3B (GitHub #811,
 //!       `make bench-qwen4-compare`): each build started `--starts` times for
 //!       each way of drafting, in mirrored order, one table of which writes
@@ -238,7 +239,10 @@
 //!       that build's command line after the run's own flags, and its tables
 //!       name the build with them: one build against itself with a setting
 //!       on and off (`--candidate-arg --model-prefill-dense-activations
-//!       --candidate-arg fp8`).
+//!       --candidate-arg fp8`). The last build runs a second way too (GitHub
+//!       #886), with `--speed-options on` after its own words, as
+//!       `<name>-speed-options`: its own column, held against the build it is
+//!       of; `--exact-only` runs each build exact alone.
 //!   `qwen4-compare --from <qwen4-compare.json>`
 //!       The same tables from a saved record, without the card.
 //!
@@ -351,6 +355,7 @@ fn usage() -> String {
                             [--agent-trace <trace.jsonl>] [--agent-requests 6] [--reply-tokens 512] [--long-tokens 8192]
                             [--longest-tokens 65536] [--samples 3] [--no-kernels] [--nsys <nsys>] [--port 18811]
                             [--metrics-port 19811] [--ready-timeout 900] [--baseline-arg <word>]... [--candidate-arg <word>]...
+                            [--exact-only]
   ignis-bench qwen4-compare --from <qwen4-compare.json>
   ignis-bench overtake --endpoint <url> [--share <1..99>] [--long-tokens 120000] [--entry-gap 3] [--margin 10]
                        [--improve 5] [--reload-timeout 900] [--image <picture.png>] [--out <overtake.json>]
@@ -1449,6 +1454,21 @@ fn compare_build_words(args: &[String], name: &str) -> Vec<String> {
     repeated_opt(args, &format!("{name}-arg"))
 }
 
+/// GitHub #886: the ways `qwen4-compare` starts its builds (`names`, in
+/// `--baseline`, `--candidate` order): each build exact, with its own words,
+/// then, unless `--exact-only`, the last of them again with the speed
+/// options on, as `<name>-speed-options`. Each way: its name, the build whose
+/// server it starts, and the words its command line adds.
+fn compare_ways(names: &[&str], args: &[String]) -> Vec<(String, usize, Vec<String>)> {
+    let mut ways: Vec<(String, usize, Vec<String>)> =
+        names.iter().enumerate().map(|(i, name)| (name.to_string(), i, compare_build_words(args, name))).collect();
+    if let Some((name, build, words)) = ways.last().cloned().filter(|_| !args.iter().any(|a| a == "--exact-only")) {
+        let words = words.into_iter().chain(ignis_bench::qwen4_compare::SPEED_OPTIONS_WORDS.map(String::from)).collect();
+        ways.push((format!("{name}-speed-options"), build, words));
+    }
+    ways
+}
+
 /// GitHub #880: a build's identity as the tables name it: its server's, and
 /// the words its command line adds, so two starts of one server stay apart.
 fn compare_build_identity(identity: &str, words: &[String]) -> String {
@@ -1499,15 +1519,16 @@ fn qwen4_compare(args: &[String]) -> Result<u8, String> {
         return Err(format!("--artifact {}: no such file", artifact.display()));
     }
     let out = absolute(&opt(args, "out").map_or(PathBuf::from(".scratch/qwen4-compare"), PathBuf::from))?;
-    let builds = exes
+    let identities = exes
         .iter()
-        .map(|(name, exe)| {
-            let identity = expert_cache::server_identity(exe).map_err(|e| format!("--{name}: {e}"))?;
-            Ok((name.to_string(), compare_build_identity(&identity, &compare_build_words(args, name))))
-        })
+        .map(|(name, exe)| expert_cache::server_identity(exe).map_err(|e| format!("--{name}: {e}")))
         .collect::<Result<Vec<_>, String>>()?;
+    // GitHub #886: every build exact, then the last one with the speed options on.
+    let ways = compare_ways(&exes.iter().map(|(name, _)| *name).collect::<Vec<_>>(), args);
+    let builds = ways.iter().map(|(name, build, words)| (name.clone(), compare_build_identity(&identities[*build], words))).collect();
     let trace = opt(args, "agent-trace").map_or(PathBuf::from("bench/traces/reuse-191-trace.jsonl"), PathBuf::from);
     let mut opts = Options::new(out.clone(), artifact.display().to_string(), builds, absolute(&trace)?);
+    opts.speed_options = ways.len() > exes.len();
     if args.iter().any(|a| a == "--smoke") {
         opts = opts.smallest();
     }
@@ -1537,17 +1558,17 @@ fn qwen4_compare(args: &[String]) -> Result<u8, String> {
     }
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     let (port, metrics_port) = (port("port", 18811)?, port("metrics-port", 19811)?);
-    let launchers = exes
+    let launchers = ways
         .into_iter()
-        .map(|(name, exe)| {
+        .map(|(_, build, words)| {
             expert_cache::ServerLauncher::of_model(
                 qwen4::MODEL_ID,
-                exe,
+                exes[build].1.clone(),
                 artifact.clone(),
                 out.join("config.yaml"),
                 port,
                 metrics_port,
-                compare_build_words(args, name),
+                words,
                 std::time::Duration::from_secs(ready),
             )
         })
@@ -2649,6 +2670,27 @@ mod tests {
             compare_build_identity("ignis-server 0.11.3 (abc)", &compare_build_words(&args, "candidate")),
             "ignis-server 0.11.3 (abc) with --model-prefill-dense-activations fp8"
         );
+    }
+
+    /// GitHub #886: `qwen4-compare` runs its last build a second way, with
+    /// `--speed-options on` after its own words, unless `--exact-only`; a run
+    /// of one build runs it both ways.
+    #[test]
+    fn qwen4_compare_runs_its_last_build_again_with_the_speed_options_on() {
+        let args = argv(&["--baseline", "a.exe", "--candidate", "b.exe", "--candidate-arg", "--model-max-context", "--candidate-arg", "4096"]);
+        let ways = compare_ways(&["baseline", "candidate"], &args);
+        let words = |w: &[&str]| w.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            ways,
+            vec![
+                ("baseline".to_string(), 0, Vec::new()),
+                ("candidate".to_string(), 1, words(&["--model-max-context", "4096"])),
+                ("candidate-speed-options".to_string(), 1, words(&["--model-max-context", "4096", "--speed-options", "on"])),
+            ]
+        );
+        assert_eq!(compare_ways(&["baseline"], &argv(&["--baseline", "a.exe"]))[1], ("baseline-speed-options".to_string(), 0, words(&["--speed-options", "on"])));
+        let exact = compare_ways(&["baseline", "candidate"], &argv(&["--baseline", "a.exe", "--candidate", "b.exe", "--exact-only"]));
+        assert_eq!(exact.iter().map(|w| w.0.as_str()).collect::<Vec<_>>(), ["baseline", "candidate"]);
     }
 
     #[test]

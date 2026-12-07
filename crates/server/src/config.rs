@@ -49,6 +49,7 @@ pub mod kind;
 pub mod profile;
 pub mod schema;
 pub mod source;
+pub mod speed_options;
 
 #[cfg(test)]
 mod tests;

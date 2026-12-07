@@ -168,6 +168,12 @@ export type Speculation = {
   drafter: Drafter | null;
 };
 
+/** One speed option the loaded model takes (GitHub #886): its field, the value it runs, whether that is its faster one, and where it came from. */
+export type SpeedOption = { option: string; value: string; on: boolean; source: string };
+
+/** The speed options on the loaded model (GitHub #886): the switch, and each option the model takes, from its load on. */
+export type SpeedOptions = { switch: boolean; options: SpeedOption[] };
+
 /** One expert-cache family: a count per K class and phase. */
 export type ClassPhaseMatrix = Record<ExpertClass, Record<ExpertPhase, number | null>>;
 
@@ -346,6 +352,8 @@ export type Snapshot = {
   ngram: Ngram | null;
   /** Null until a request that ran verify rounds ended, or on a load without speculation. */
   speculation: Speculation | null;
+  /** Null from a server that does not say them, or before a text model's load did (GitHub #886). */
+  speedOptions: SpeedOptions | null;
   /** Null until the image model admitted a job: a text-only server. */
   images: ImageJobs | null;
   /** Null until the speech model was asked for a transcription. */
@@ -472,6 +480,12 @@ const TOOL_CALL_FAMILIES = {
 /** The thinking budget's forced closes (GitHub #330): absent until the first. */
 const THINKING_FORCED_CLOSES = "ignis_thinking_forced_closes_total";
 
+/** The speed options (GitHub #886): the switch, and one series per option the loaded model takes. */
+const SPEED_FAMILIES = {
+  switch: "ignis_speed_options_switch",
+  option: "ignis_speed_option_info",
+} as const;
+
 /** The typed primitives a decision's question asks for (GitHub #241, ADR 0034). */
 export const DECISION_TYPES = ["noul", "choice", "score"] as const;
 export type DecisionType = (typeof DECISION_TYPES)[number];
@@ -503,6 +517,7 @@ const KNOWN = new Set<string>([
   ...Object.values(LOOP_FAMILIES),
   ...Object.values(STRUCTURED_FAMILIES),
   ...Object.values(TOOL_CALL_FAMILIES),
+  ...Object.values(SPEED_FAMILIES),
   THINKING_FORCED_CLOSES,
 ]);
 
@@ -540,6 +555,7 @@ export function emptySnapshot(): Snapshot {
     experts: null,
     ngram: null,
     speculation: null,
+    speedOptions: null,
     images: null,
     speech: null,
     loopGuard: null,
@@ -650,6 +666,16 @@ export function readSnapshot({ families }: Exposition): Snapshot {
         : null,
       splitRounds: valueOf(SPEC_FAMILIES.splitRounds),
       drafter: DRAFTERS.find((drafter) => valueOf(SPEC_FAMILIES.drafterInfo, ["drafter", drafter]) === 1) ?? null,
+    };
+  }
+
+  // GitHub #886: the speed options, from a text model's load on: the switch, and an option per one the model takes; one the contract does not read is unknown.
+  if (families.has(SPEED_FAMILIES.switch)) {
+    snap.speedOptions = {
+      switch: valueOf(SPEED_FAMILIES.switch) === 1,
+      options: samples(SPEED_FAMILIES.option)
+        .filter((s) => inContract(SPEED_FAMILIES.option, s))
+        .map((s) => ({ option: s.labels.option, value: s.labels.value, on: s.labels.state === "on", source: s.labels.source })),
     };
   }
 
@@ -795,6 +821,11 @@ function inContract(family: string, s: Sample): boolean {
     case SPEC_FAMILIES.drafterInfo:
       // GitHub #870: a drafter that is a file of its own names it, in `file`.
       return oneOf(DRAFTERS, s.labels.drafter) && Object.keys(s.labels).every((key) => key === "drafter" || key === "file");
+    case SPEED_FAMILIES.option: {
+      // GitHub #886: an option's field, the value it runs, its state and its source; the fields are the server's to name.
+      const keys = Object.keys(s.labels).sort().join(",");
+      return keys === "option,source,state,value" && (s.labels.state === "on" || s.labels.state === "off");
+    }
     case SPEC_FAMILIES.positionDrafted:
     case SPEC_FAMILIES.positionAccepted: {
       const position = Number(s.labels.position);

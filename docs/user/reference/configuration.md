@@ -879,6 +879,21 @@ The 27B's adaptation (ADR 0063): when its VRAM plan refuses a `max_context` the 
 
 Qwen4-35B-A3B's dense matrices in six bits (GitHub #881): on, the load rewrites the attention, GDN, indexer, shared-expert, n-gram and output-head matrices from 8 bits to 6 where they lie, each 16 values sharing one shift, the small values of a group rounded to its step. Decode reads a quarter fewer bytes of them; a prompt reads the same rounded values. The VRAM a load holds is what it was. It moves the model's outputs a little (its quality is measured against the 8-bit load), so it is off by default. On other models it is ignored.
 
+## speed
+
+### `speed.options`
+
+| | |
+|---|---|
+| Flag | `--speed-options` (may stand bare: `true`) |
+| Env var | `IGNIS_SPEED_OPTIONS` |
+| Kind | `bool` |
+| Default | `false` |
+| Models | all |
+| `/v1/config` | shown by `GET`, patchable live |
+
+Turns on every speed option: an option that makes a model faster and moves the bits of its answers, each measured against the original model and off by default (the guide's speed options page lists them, with their gain and their price). Off, the default, runs every model as it runs without the switch. On, every option its own field leaves unset runs at its faster value on the models it names, on a card that runs it (elsewhere it keeps its own value); an option's own field, from a flag, the environment, the config file or a live change, wins over the switch, its default value included. A model that takes no option runs as it does with the switch off. The load's `ignis.config.speed_options` line names each option's state, and `GET /v1/config/origins` names `speed_options` as the source of a value the switch gave. A change reloads the model only where it changes what the loaded model runs.
+
 ## vram
 
 ### `vram.kv_pool_bytes`

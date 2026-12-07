@@ -43,7 +43,8 @@ explains its mechanism.
    [KV-disk](../configuration/kv-disk.md),
    [the n-gram cache](../configuration/ngram-cache.md),
    [host RAM](../configuration/host-ram.md), [vision](../configuration/vision.md),
-   [prompting](../configuration/prompting.md).
+   [prompting](../configuration/prompting.md),
+   [speed options](../configuration/speed-options.md).
 9. **[Every config field](../reference/configuration.md)** — the generated list,
    with each field's default, rule and whether it changes live.
 

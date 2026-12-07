@@ -144,6 +144,8 @@ pub(super) fn config(args: &[String], env: &dyn Fn(&str) -> Option<String>, file
 /// file values are explicit, nothing in them adapts at load (spec
 /// 27b-16gb/04). `--profile none` generates a card-independent file. It reads
 /// the card as a start does, so on a card of no class `auto` refuses here too.
+/// The values left out are [`file::generated_document`]'s: a profile's shape
+/// policy and the speed options no one named (GitHub #886).
 fn generate(args: &mut Vec<String>, env: &dyn Fn(&str) -> Option<String>, files: &dyn Files, card: &dyn Fn() -> Card) -> Result<ConfigOutcome, ConfigError> {
     let format = take_value(args, "--format")?;
     let out = take_value(args, "--out")?.map(PathBuf::from);
@@ -434,7 +436,9 @@ mod tests {
                 read.for_family(family).unwrap_or_else(|e| panic!("{name}: {e}"));
             }
             let document = Format::of_path(&path).unwrap().read(&contents).unwrap();
-            for meta in all_fields().filter(|meta| meta.file_key() != "spec.shape_policy") {
+            // The shape policy a profile gives is the profile's (GitHub #729), a speed option no one named the switch's (#886).
+            let speed_option = |meta: &FieldMeta| super::super::speed_options::MEMBERS.iter().any(|member| (member.group, member.name) == (meta.group, meta.name));
+            for meta in all_fields().filter(|meta| meta.file_key() != "spec.shape_policy" && !speed_option(meta)) {
                 // A field only some families take is never written at the
                 // general scope (GitHub #311's family-section fix, now also
                 // `effective_document`'s): it lives in their own sections

@@ -594,6 +594,28 @@ config_group! {
 }
 
 config_group! {
+    /// The speed options (GitHub #886): one switch for the options that make
+    /// a model faster and move the bits of its answers.
+    SpeedGroup = "speed" {
+        /// Turns on every speed option: an option that makes a model faster
+        /// and moves the bits of its answers, each measured against the
+        /// original model and off by default (the guide's speed options page
+        /// lists them, with their gain and their price). Off, the default,
+        /// runs every model as it runs without the switch. On, every option
+        /// its own field leaves unset runs at its faster value on the models
+        /// it names, on a card that runs it (elsewhere it keeps its own
+        /// value); an option's own field, from a flag, the environment, the
+        /// config file or a live change, wins over the switch, its default
+        /// value included. A model that takes no option runs as it does with
+        /// the switch off. The load's `ignis.config.speed_options` line names
+        /// each option's state, and `GET /v1/config/origins` names
+        /// `speed_options` as the source of a value the switch gave. A change
+        /// reloads the model only where it changes what the loaded model runs.
+        options: Bool = false, NO_RULE, ALL, [Visible, Patchable];
+    }
+}
+
+config_group! {
     /// The device memory a load may hold, and how the KV pool takes its
     /// share of it.
     VramGroup = "vram" {
@@ -1387,6 +1409,8 @@ settings! {
     server: ServerGroup,
     /// The model and its load shape.
     model: ModelGroup,
+    /// The speed options' switch.
+    speed: SpeedGroup,
     /// Device memory.
     vram: VramGroup,
     /// Prompt reuse and KV-RAM.
@@ -1444,6 +1468,7 @@ mod tests {
         let groups: Vec<(&str, Vec<String>)> = vec![
             (ServerGroup::NAME, debug_field_names(&ServerGroup::default())),
             (ModelGroup::NAME, debug_field_names(&ModelGroup::default())),
+            (SpeedGroup::NAME, debug_field_names(&SpeedGroup::default())),
             (VramGroup::NAME, debug_field_names(&VramGroup::default())),
             (ReuseGroup::NAME, debug_field_names(&ReuseGroup::default())),
             (SwitchGroup::NAME, debug_field_names(&SwitchGroup::default())),
@@ -1474,14 +1499,14 @@ mod tests {
 
     /// The eleven groups spec config-v2/01 §Groups names, the image
     /// model's (spec image-model/05), the speech model's (spec speech/02),
-    /// the diarizer's (spec speech/08) and the connector's (spec #656), no
-    /// more.
+    /// the diarizer's (spec speech/08), the connector's (spec #656) and the
+    /// speed options' (GitHub #886), no more.
     #[test]
     fn the_groups_are_the_specs() {
         let names: Vec<&str> = GROUPS.iter().map(|(name, _)| *name).collect();
         assert_eq!(
             names,
-            ["server", "model", "vram", "reuse", "switch", "spec", "vision", "media", "image", "speech", "diarizer", "download", "ngram", "kv_disk", "connector"]
+            ["server", "model", "speed", "vram", "reuse", "switch", "spec", "vision", "media", "image", "speech", "diarizer", "download", "ngram", "kv_disk", "connector"]
         );
     }
 
