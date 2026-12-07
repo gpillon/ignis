@@ -39,6 +39,12 @@
 // plain launch, as a card below compute capability 9.0 runs it (overlap_case);
 // its old switch IGNIS_FN_HC_OVERLAP_FUSED=0, set at the start, turns it off
 // nowhere.
+// GitHub #879: from 65 rows, a pending inject inside each wave's norm and, with
+// FP8 projections, the two products with the activation and the reduce in
+// their epilogues, against the route of before (fn_hc_set_prefill_fused off)
+// at 9 to 2,048 rows, every kind of call, bit for bit, eager and from its
+// captured graph, with its launch counts (prefill_case); mix_case's 1027 and
+// 1100 rows hold the route against the reference.
 //
 // GPU test (ADR 0006): no SKIP_RETURN_CODE, a missing device fails.
 
@@ -167,6 +173,9 @@ constexpr int kRank = kHidden / 8;  // both models' mix rank
 // The rows up to which the overlap route folds a pending inject with no combine into its down launch
 // past one row (hc.cu's kInjectFoldRows, GitHub #823): Qwen4-35B-A3B's 4, Flash-Next's 2.
 constexpr int kInjectFoldRows = kHidden == 2048 ? 4 : 2;
+// The rows from which a call takes the prefill route's fusions (hc.cu's kPrefillFusedRows, GitHub
+// #879): past every verify round's.
+constexpr int kPrefillFusedRows = 65;
 constexpr double kEps = 1e-6;
 
 // The reference's weights: hc_norm and block_inject BF16, mix_down / mix_up as
@@ -784,6 +793,197 @@ void overlap_case(const ignis::flash_next::HcWeights &dw, int rows, int kind, ni
   cudaFree(d_inj);
 }
 
+// GitHub #879: a mix past the decode route's rows with the prefill route's fusions on (the default,
+// from kPrefillFusedRows rows: a pending inject inside each wave's norm, the combine on its own
+// before it; with FP8 projections at the model's geometry the two products with the activation and
+// the reduce in their epilogues) against the route of before (fn_hc_set_prefill_fused off: the
+// combine, the inject, then per wave the norm, fn_linear's two products, the activation and the
+// reduce), bit for bit, at `rows` rows: `kind` 0 the mix, 1 the final mixer (no inject weights), 2
+// the mix after an inject, 3 after a combine and inject. Every output (x, the injection weights, the
+// residual, the combined y, the accumulator) over a poisoned arena and poisoned outputs; a replay of
+// the captured graph against the eager run; and the launches: per wave of kPrefillFusedRows rows or
+// more three with FP8 projections (the norm, the two products), the inject gone from before the
+// mix, a last wave the decode route takes taking it on its own; below them the route of before.
+void prefill_case(const ignis::flash_next::HcWeights &dw, const char *format, int rows, int kind,
+                  ninfer::DeviceArena &scratch) {
+  namespace fn = ignis::flash_next;
+  static const char *const kKind[] = {"mix", "final mixer", "mix after an inject", "mix after a combine and inject"};
+  const std::string label =
+      std::string("prefill route (") + format + "), " + kKind[kind] + ", " + std::to_string(rows) + " rows";
+  const bool after = kind >= 2;
+  const bool combine = kind == 3;
+  const bool fp8 = dw.mix_down.format == fn::WeightFormat::Fp8RowScale &&
+                   dw.mix_up.format == fn::WeightFormat::Fp8RowScale;
+  const std::size_t residual_n = static_cast<std::size_t>(rows) * kWidth;
+  const std::size_t row_n = static_cast<std::size_t>(rows) * kHidden;
+  const auto hidden = random_bf16(residual_n, 2.0, 0x879U + 16 * rows + kind);
+  const auto y_in = random_bf16(row_n, 1.0, 0x87AU + 16 * rows + kind);
+  std::vector<float> inj_prev(static_cast<std::size_t>(rows) * kStreams);
+  uint32_t seed = 0x87BU + 16 * rows + kind;
+  for (auto &v : inj_prev) {
+    v = static_cast<float>(bf(2.0 * static_cast<double>(lcg(seed) >> 8) / 16777216.0));
+  }
+  std::vector<long long> acc(row_n);
+  std::vector<float> shared(row_n);
+  for (std::size_t i = 0; i < row_n; ++i) {
+    const double routed = static_cast<double>(lcg(seed) >> 8) / 16777216.0 * 4.0 - 2.0;
+    acc[i] = static_cast<long long>(std::llround(routed * 4294967296.0));
+    shared[i] = static_cast<float>(static_cast<double>(lcg(seed) >> 8) / 16777216.0 * 2.0 - 1.0);
+  }
+  const auto combine_x = random_bf16(row_n, 1.0, 0x87CU + rows);
+  const auto w_gate = random_bf16(kHidden, 0.05, 0x87DU);
+  auto *d_hidden = upload(hidden);
+  auto *d_y = upload(y_in);
+  auto *d_inj_prev = upload(inj_prev);
+  auto *d_acc = upload(acc);
+  auto *d_shared = upload(shared);
+  auto *d_cx = upload(combine_x);
+  auto *d_gate = upload(w_gate);
+  void *d_x = nullptr;
+  float *d_inj = nullptr;
+  cuda_ok(cudaMalloc(&d_x, row_n * 2), "cudaMalloc x");
+  cuda_ok(cudaMalloc(&d_inj, static_cast<std::size_t>(rows) * kStreams * 4), "cudaMalloc inj");
+  fn::Geometry g;
+  g.streams = kStreams;
+  g.hidden = kHidden;
+  g.hc_rank = kRank;
+  g.rms_norm_eps = static_cast<float>(kEps);
+  fn::HcWeights weights = dw;
+  if (kind == 1) {
+    weights.block_inject = nullptr;
+  }
+  float *inj = kind == 1 ? nullptr : d_inj;
+  fn::PendingInject pending;
+  if (after) {
+    pending.y = d_y;
+    pending.inj = d_inj_prev;
+    if (combine) {
+      pending.acc = reinterpret_cast<int64_t *>(d_acc);
+      pending.shared = d_shared;
+      pending.x = d_cx;
+      pending.w_gate = d_gate;
+    }
+  }
+  const auto reset = [&] {
+    cuda_ok(cudaMemcpy(d_hidden, hidden.data(), residual_n * 2, cudaMemcpyHostToDevice), "reset hidden");
+    cuda_ok(cudaMemcpy(d_acc, acc.data(), row_n * 8, cudaMemcpyHostToDevice), "reset acc");
+    if (combine) {
+      cuda_ok(cudaMemset(d_y, 0xFF, row_n * 2), "poison y");
+    } else {
+      cuda_ok(cudaMemcpy(d_y, y_in.data(), row_n * 2, cudaMemcpyHostToDevice), "reset y");
+    }
+    cuda_ok(cudaMemset(static_cast<char *>(scratch.base()) + scratch.used(), 0xFF, scratch.capacity() - scratch.used()),
+            "poison the scratch");
+    cuda_ok(cudaMemset(d_x, 0xFF, row_n * 2), "poison x");
+    cuda_ok(cudaMemset(d_inj, 0xFF, static_cast<std::size_t>(rows) * kStreams * 4), "poison inj");
+    cuda_ok(cudaDeviceSynchronize(), "sync");
+  };
+  const auto call = [&](cudaStream_t stream) {
+    return after ? fn::fn_hc_mix_after(g, weights, pending, d_hidden, rows, d_x, inj, scratch, stream)
+                 : fn::fn_hc_mix(g, weights, d_hidden, rows, d_x, inj, scratch, stream);
+  };
+  struct Out {
+    std::vector<uint16_t> x, residual, y;
+    std::vector<float> inj;
+    std::vector<long long> acc;
+  };
+  const auto collect = [&] {
+    Out o;
+    o.x.resize(row_n);
+    o.residual.resize(residual_n);
+    o.y.resize(row_n);
+    o.inj.resize(static_cast<std::size_t>(rows) * kStreams);
+    o.acc.resize(row_n);
+    cuda_ok(cudaMemcpy(o.x.data(), d_x, row_n * 2, cudaMemcpyDeviceToHost), "download x");
+    cuda_ok(cudaMemcpy(o.residual.data(), d_hidden, residual_n * 2, cudaMemcpyDeviceToHost), "download hidden");
+    cuda_ok(cudaMemcpy(o.y.data(), d_y, row_n * 2, cudaMemcpyDeviceToHost), "download y");
+    cuda_ok(cudaMemcpy(o.inj.data(), d_inj, o.inj.size() * 4, cudaMemcpyDeviceToHost), "download inj");
+    cuda_ok(cudaMemcpy(o.acc.data(), d_acc, row_n * 8, cudaMemcpyDeviceToHost), "download acc");
+    return o;
+  };
+  const auto same = [&](const Out &a, const Out &b) {
+    return a.x == b.x && a.residual == b.residual && a.y == b.y && a.acc == b.acc &&
+           (kind == 1 || std::memcmp(a.inj.data(), b.inj.data(), b.inj.size() * 4) == 0);
+  };
+  Out out[2];
+  int nodes[2] = {};
+  for (int on = 0; on < 2; ++on) {
+    fn::fn_hc_set_prefill_fused(on == 1);
+    reset();
+    check(call(nullptr) == 0, label + ": runs: " + fn::fn_last_error());
+    cuda_ok(cudaDeviceSynchronize(), "sync");
+    out[on] = collect();
+    reset();
+    nodes[on] = captured_kernels(call);
+  }
+  // A replay of the fused route's captured graph.
+  Out replayed;
+  {
+    cudaStream_t stream = nullptr;
+    cuda_ok(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "cudaStreamCreate");
+    reset();
+    cudaGraph_t graph = nullptr;
+    cuda_ok(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin capture");
+    const int32_t rc = call(stream);
+    cuda_ok(cudaStreamEndCapture(stream, &graph), "end capture");
+    check(rc == 0, label + ": captures");
+    cudaGraphExec_t exec = nullptr;
+    cuda_ok(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+    cuda_ok(cudaGraphLaunch(exec, stream), "graph launch");
+    cuda_ok(cudaStreamSynchronize(stream), "graph sync");
+    replayed = collect();
+    cuda_ok(cudaGraphExecDestroy(exec), "destroy exec");
+    cuda_ok(cudaGraphDestroy(graph), "destroy graph");
+    cuda_ok(cudaStreamDestroy(stream), "cudaStreamDestroy");
+  }
+  const bool moved = out[0].x != std::vector<uint16_t>(row_n, 0xFFFF) && (!after || out[0].residual != hidden);
+  check(moved, label + ": the route of before wrote its outputs (the comparison has power)");
+  check(out[1].x == out[0].x, label + ": x is the route of before's, bit for bit");
+  check(kind == 1 || std::memcmp(out[1].inj.data(), out[0].inj.data(), out[0].inj.size() * 4) == 0,
+        label + ": the injection weights are the route of before's, bit for bit");
+  check(out[1].residual == out[0].residual, label + ": the residual is the route of before's, bit for bit");
+  check(out[1].y == out[0].y, label + ": the combined y is the route of before's, bit for bit");
+  check(out[1].acc == out[0].acc, label + ": the accumulator is the route of before's, bit for bit");
+  check(same(replayed, out[1]), label + ": a replay of its graph gives its eager bits");
+  // The waves: 1,024 rows each. A call whose first wave holds kPrefillFusedRows rows or more takes
+  // the fusions: the inject leaves the front of the call (a last wave the decode route takes, 8 rows
+  // or fewer, takes it on its own) and, with FP8 projections, each wave of kPrefillFusedRows rows or
+  // more runs the norm and the two products where it ran five launches. Below them (a verify
+  // round's widths) the call is the route of before.
+  constexpr int kWave = 1024;
+  const bool fold = after && std::min(rows, kWave) >= kPrefillFusedRows;
+  int expected_on = nodes[0] - (fold ? 1 : 0);
+  int absolute = fold ? (combine ? 1 : 0) : (after ? (combine ? 2 : 1) : 0);
+  for (int first = 0; first < rows; first += kWave) {
+    const int n = std::min(kWave, rows - first);
+    if (n <= 8) {
+      expected_on += fold ? 1 : 0;
+      absolute += (fold ? 1 : 0) + 2;  // the inject, then the overlap route's two launches
+    } else if (n >= kPrefillFusedRows && fp8) {
+      expected_on -= 2;
+      absolute += 3;
+    } else {
+      absolute += 5;  // the norm, the two products, the activation, the reduce
+    }
+  }
+  check(nodes[1] == expected_on, label + ": " + std::to_string(expected_on) + " launches fused (got " +
+                                     std::to_string(nodes[1]) + ", " + std::to_string(nodes[0]) + " before)");
+  if (fp8) {
+    check(nodes[1] == absolute,
+          label + ": " + std::to_string(absolute) + " launches with FP8 projections (got " + std::to_string(nodes[1]) + ")");
+  }
+  fn::fn_hc_set_prefill_fused(true);
+  cudaFree(d_hidden);
+  cudaFree(d_y);
+  cudaFree(d_inj_prev);
+  cudaFree(d_acc);
+  cudaFree(d_shared);
+  cudaFree(d_cx);
+  cudaFree(d_gate);
+  cudaFree(d_x);
+  cudaFree(d_inj);
+}
+
 }  // namespace
 
 int main() {
@@ -802,6 +1002,8 @@ int main() {
     std::fprintf(stderr, "FATAL: ignis_moe_prepare: %s\n", ignis_moe_last_error());
     return 1;
   }
+  // The prefill route's products (GitHub #879), as finish_load prepares them.
+  ignis::flash_next::fn_hc_prepare();
   Weights w;
   w.norm = random_bf16(kWidth, 0.2, 1);
   const auto down = random_bf16(static_cast<std::size_t>(kRank) * kWidth, 0.02, 2);
@@ -922,6 +1124,16 @@ int main() {
   for (int rows = 1; rows <= 8; ++rows) {
     for (int kind = 0; kind < 4; ++kind) {
       overlap_case(dw8, rows, kind, scratch);
+    }
+  }
+  // GitHub #879: the prefill route's fusions, every kind of call: past the decode route's rows and
+  // up to the widest verify round's (the route of before), the first row count that takes them, one
+  // wave, a wave and a last wave the decode route takes, one below the fusions' rows, one of them,
+  // two waves.
+  for (int rows : {9, 64, 65, 1024, 1027, 1088, 1100, 2048}) {
+    for (int kind = 0; kind < 4; ++kind) {
+      prefill_case(dw8, "FP8", rows, kind, scratch);
+      prefill_case(dw, "BF16", rows, kind, scratch);
     }
   }
 

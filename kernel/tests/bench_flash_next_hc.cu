@@ -12,9 +12,9 @@
 // DRAM as the round's 97 distinct mixes do. Timing wants the card to itself.
 //
 //   ignis_kernel_flash_next_hc_bench [--calls 48] [--replays 20] [--sets 24] [--rows N] [--fused 0|1]
-//                                    [--fold 0|1] [--before KB] [--release 0|1]
+//                                    [--fold 0|1] [--before KB] [--release 0|1] [--prefill 0|1]
 //
-// --rows times one row count only (for a per-kernel profile of one shape). --fused 0 times the
+// --rows times one row count only, any (for a per-kernel profile of one shape). --fused 0 times the
 // decode route with its norm in a launch of its own (fn_hc_set_decode_fused; GitHub #306).
 // The "+inject" and "+combine" columns time fn_hc_mix_after with the previous sublayer's inject
 // pending, without and with the MoE combine (GitHub #306, step 2); --fold 0 runs them unfolded
@@ -24,6 +24,10 @@
 // dependents at its start, as the MoE router does (the out projection and the routed experts
 // before a decode mix release nothing). Its own time, without the calls, is printed first; it
 // varies between runs, so compare columns of one configuration, not a column less it.
+// --prefill 0 times the prefill route of before from 65 rows (fn_hc_set_prefill_fused,
+// GitHub #879): the pending inject on its own, the products through the FP8 linear, the activation
+// and the reduce in launches of their own; the "+inject" and "+combine" columns are timed at every
+// row count.
 
 #include "flash_next/fusion.h"
 #include "flash_next/hc.h"
@@ -198,6 +202,8 @@ int main(int argc, char **argv) {
       before_kb = std::max(0, std::atoi(argv[i + 1]));
     } else if (std::strcmp(argv[i], "--release") == 0) {
       release = std::atoi(argv[i + 1]) != 0;
+    } else if (std::strcmp(argv[i], "--prefill") == 0) {
+      ignis::flash_next::fn_hc_set_prefill_fused(std::atoi(argv[i + 1]) != 0);
     }
   }
   // ignis_moe_prepare prepares the FP8 linear too; the unfolded combine needs the MoE ops'.
@@ -205,6 +211,7 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "ignis_moe_prepare: %s\n", ignis_moe_last_error());
     return 1;
   }
+  ignis::flash_next::fn_hc_prepare();
   ignis::flash_next::Geometry g;
   g.streams = kStreams;
   g.hidden = kHidden;
@@ -253,10 +260,11 @@ int main(int argc, char **argv) {
   };
   std::printf("%6s %12s %12s %12s %14s %12s %12s\n", "rows", "mix us", "final us", "inject us", "mix us / row",
               "+inject us", "+combine us");
-  for (int rows : {1, 2, 3, 4, 5, 6, 7, 8, 256, 2048}) {
-    if (only_rows > 0 && rows != only_rows) {
-      continue;
-    }
+  std::vector<int> widths = {1, 2, 3, 4, 5, 6, 7, 8, 256, 2048};
+  if (only_rows > 0) {
+    widths = {only_rows};
+  }
+  for (int rows : widths) {
     ninfer::DeviceArena scratch(ignis::flash_next::fn_hc_mix_scratch_bytes(g, rows) + (1u << 20));
     void *hidden = random_bf16(static_cast<std::size_t>(rows) * kWidth, 2.0F, 0x4C0U + rows);
     void *x = nullptr;
@@ -282,7 +290,7 @@ int main(int argc, char **argv) {
     // operands at decode shapes (the accumulator is zeroed by the first call; the timing does not
     // depend on its values), the pending injection weights apart from the mix's own.
     double after[2] = {0.0, 0.0};
-    if (rows <= 8) {
+    {
       std::vector<float> ones(static_cast<std::size_t>(rows) * kStreams, 1.0F);
       auto *inj_prev = static_cast<float *>(upload_bytes(ones.data(), ones.size() * 4));
       void *acc = nullptr;
