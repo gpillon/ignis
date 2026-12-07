@@ -1030,6 +1030,25 @@ mod tests {
         assert!(!reloads(&own, json!({ "reuse": { "kv_host_pool_bytes": "1G" } })), "a group value the running family overrides");
     }
 
+    /// GitHub #869: Qwen4-35B-A3B's draft length's rows and its draft
+    /// vocabulary's switch are shown in its section of `GET /v1/config` at
+    /// their defaults, and either changed is a reload: the load captures its
+    /// rounds' graphs and copies the list. A row count outside 2..=32 is
+    /// refused by name.
+    #[test]
+    fn the_draft_length_rows_and_the_draft_vocabulary_are_shown_and_reload() {
+        let running = config(&["--profile", "none"]).for_family(ModelFamily::Qwen4_35bA3b).unwrap();
+        let document = visible_document(&running);
+        assert_eq!(document["spec"]["qwen435ba3b"]["draft_length_rows"], 8, "{document}");
+        assert_eq!(document["spec"]["qwen435ba3b"]["draft_vocab"], true, "{document}");
+        let reloads = |body: Value| needs_reload(&running, &running.with_patch(&read_patch(&body).unwrap()).unwrap());
+        assert!(reloads(json!({ "spec": { "qwen435ba3b": { "draft_vocab": false } } })));
+        assert!(reloads(json!({ "spec": { "qwen435ba3b": { "draft_length_rows": 16 } } })));
+        assert!(!reloads(json!({ "spec": { "qwen435ba3b": { "draft_length_rows": 8 } } })), "the value already running");
+        let refused = running.with_patch(&read_patch(&json!({ "spec": { "qwen435ba3b": { "draft_length_rows": 40 } } })).unwrap());
+        assert!(refused.is_err_and(|e| e.0.contains("draft_length_rows") && e.0.contains("40")));
+    }
+
     /// ADR 0057: the reload check keys on the table the load runs, not on
     /// the setting's spelling: `auto` and the factor it resolves to at the
     /// load's context are the same load, for either model. A change of the

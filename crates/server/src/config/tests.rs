@@ -2119,6 +2119,38 @@ fn the_draft_step_cost_parses_from_zero_to_one() {
     }
 }
 
+/// GitHub #869: the rows Qwen4-35B-A3B's draft length allots a round within
+/// read 2 to the widest row budget, 8 unless named, a value outside refused
+/// naming the flag; the help names the default.
+#[test]
+fn the_draft_length_rows_read_two_to_the_widest_budget() {
+    use ignis_core::speculation::DraftLength;
+    assert_eq!(config(&[]).draft_length_rows, DraftLength::DEFAULT_ROWS);
+    assert_eq!(config(&["--spec-draft-length-rows", "16"]).draft_length_rows, 16);
+    assert_eq!(config(&["--spec-draft-length-rows", "2"]).draft_length_rows, 2);
+    assert_eq!(config(&["--spec-draft-length-rows", "32"]).draft_length_rows, 32);
+    for raw in ["0", "1", "33", "rows"] {
+        let err = refused(&["--spec-backend", "dflash2", "--spec-draft-tokens", "7", "--spec-draft-length-rows", raw]);
+        assert!(err.contains("--spec-draft-length-rows") && err.contains(raw), "{err}");
+    }
+    let rows = help_block("--spec-draft-length-rows");
+    assert!(rows.contains("IGNIS_SPEC_DRAFT_LENGTH_ROWS") && rows.contains("default: 8"), "{rows}");
+}
+
+/// GitHub #869: Qwen4-35B-A3B's draft vocabulary is on unless turned off,
+/// by flag, by its own section's flag or by env var, as any switch reads.
+#[test]
+fn the_draft_vocabulary_is_on_unless_turned_off() {
+    assert!(config(&[]).draft_vocab);
+    assert!(!config(&["--spec-draft-vocab", "off"]).draft_vocab);
+    let scoped = config(&["--qwen435ba3b-spec-draft-vocab", "false"]);
+    assert!(!scoped.for_family(ModelFamily::Qwen4_35bA3b).unwrap().draft_vocab);
+    let env = expect_config(resolve(&args(&[]), env_map(&[("IGNIS_SPEC_DRAFT_VOCAB", "0")])).expect("resolve"));
+    assert!(!env.draft_vocab);
+    let err = refused(&["--spec-draft-vocab", "sometimes"]);
+    assert!(err.contains("--spec-draft-vocab") && err.contains("sometimes"), "{err}");
+}
+
 /// With no window anywhere, not named and not a profile's (GitHub #733: a
 /// profile's window for the 27B is the unscoped backend's too).
 #[test]

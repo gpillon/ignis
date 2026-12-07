@@ -135,6 +135,12 @@ pub struct EngineShape {
     /// Qwen4-35B-A3B's MTP head's chain step (`--spec-draft-step-cost`,
     /// GitHub #833), in thousandths of a round with one draft.
     pub draft_step_cost: u32,
+    /// The rows Qwen4-35B-A3B's draft length allots a round within
+    /// (`--spec-draft-length-rows`, GitHub #869).
+    pub draft_length_rows: u32,
+    /// Qwen4-35B-A3B's draft vocabulary (`--spec-draft-vocab`, GitHub #869):
+    /// off, both drafters score the whole head ([`flash_next_draft_vocab`]).
+    pub draft_vocab: bool,
     /// The decode lanes (`--spec-decode-lanes`, GitHub #306; the 27B's too
     /// since GitHub #336); 0 = the family's default
     /// ([`EngineShape::decode_lanes_for`]).
@@ -231,6 +237,8 @@ impl Default for EngineShape {
             draft_rows: 0,
             draft_column_cost: ignis_core::speculation::DraftLength::DEFAULT_COLUMN_COST_MILLI,
             draft_step_cost: ignis_core::speculation::MTP_CHAIN_STEP_COST_MILLI,
+            draft_length_rows: ignis_core::speculation::DraftLength::DEFAULT_ROWS,
+            draft_vocab: true,
             decode_lanes: 0,
             vision: None,
             rope_scaling: ignis_core::RopeScaling::NONE,
@@ -294,6 +302,8 @@ impl From<&crate::config::Config> for EngineShape {
             draft_rows: config.draft_rows.unwrap_or(0),
             draft_column_cost: config.draft_column_cost,
             draft_step_cost: config.draft_step_cost,
+            draft_length_rows: config.draft_length_rows,
+            draft_vocab: config.draft_vocab,
             decode_lanes: config.decode_lanes.unwrap_or(0),
             vision: config.vision,
             rope_scaling: config.rope_scaling,
@@ -349,10 +359,29 @@ pub fn flash_next_speculation(
         ));
     }
     // GitHub #829: a DFlash2 lane verifies the drafts that pay at the load's column cost; GitHub #833: so does
-    // the MTP head on Qwen4-35B-A3B's draft vocabulary, whose chain stops at that cost and its step's.
-    let draft_length = ignis_core::speculation::DraftLength::new(shape.draft_column_cost);
+    // the MTP head on Qwen4-35B-A3B's draft vocabulary, whose chain stops at that cost and its step's. GitHub
+    // #869: within the load's rows.
+    let draft_length =
+        ignis_core::speculation::DraftLength::new(shape.draft_column_cost).with_rows(shape.draft_length_rows);
     FlashNextSpeculation::new(backend, speculation.draft_tokens(), shape.draft_rows)
         .map(|s| Some(s.with_draft_length(draft_length).with_chain_step_cost(shape.draft_step_cost)))
+}
+
+/// GitHub #829: a load's speculation with its drafter's head on the draft
+/// vocabulary of `model_id`, whose head has `vocab` rows, where the model has
+/// one; a list that cannot be read is refused by name. GitHub #869: unless
+/// `spec.draft_vocab` turns it off, when both drafters score the whole head,
+/// the list never read, as on a model without one.
+pub fn flash_next_draft_vocab(
+    speculation: ignis_core::speculation::FlashNextSpeculation,
+    shape: &EngineShape,
+    model_id: &str,
+    vocab: u32,
+) -> Result<ignis_core::speculation::FlashNextSpeculation, String> {
+    if !shape.draft_vocab {
+        return Ok(speculation.with_draft_vocab(None));
+    }
+    Ok(speculation.with_draft_vocab(ignis_core::draft_vocab::DraftVocab::of_model(model_id, vocab)?))
 }
 
 impl EngineShape {
@@ -1874,12 +1903,12 @@ pub(crate) fn flash_next_load(
     // plan (its weights are a line of their own, taken from the expert cache).
     let companion = flash_next::mtp::companion_path(artifact_path, &reader).map_err(|e| e.to_string())?;
     let speculation = flash_next_speculation(&shape, &companion)?;
-    // GitHub #829: the drafter's head on the model's draft vocabulary, where it has one; a list that
-    // cannot be read is refused here, by name, before anything is placed.
+    // GitHub #829: the drafter's head on the model's draft vocabulary, where it has one and (GitHub #869)
+    // the load leaves it on; a list that cannot be read is refused here, by name, before anything is placed.
     let speculation = match speculation {
         Some(s) => {
             let vocab = u32::try_from(geometry.vocab).map_err(|_| format!("a vocabulary of {} rows", geometry.vocab))?;
-            Some(s.with_draft_vocab(ignis_core::draft_vocab::DraftVocab::of_model(family.model_id(), vocab)?))
+            Some(flash_next_draft_vocab(s, &shape, family.model_id(), vocab)?)
         }
         None => None,
     };
@@ -2655,6 +2684,35 @@ mod tests {
         assert!(!listed_whole.with_draft_vocab(list).draft_length().chooses(), "0 verifies every draft the head made");
     }
 
+    /// GitHub #869: a Qwen4-35B-A3B load drafts on its draft vocabulary unless `spec.draft_vocab` turns it
+    /// off. Off, both drafters score the whole head: the speculation ADR 0056's drafting suite loads its
+    /// whole-head engines with (`crates/core/tests/flash_next_speculative_gpu.rs`, `FlashNextSpeculation::new`
+    /// alone), field for field, where the MTP head states no chance and verifies its window every round and
+    /// DFlash2 still verifies the drafts that pay. Flash-Next has no list either way. The rows the draft
+    /// length allots within reach both drafters' rule, 8 unless named.
+    #[test]
+    fn the_draft_vocabulary_is_attached_unless_turned_off() {
+        use ignis_core::speculation::{DraftLength, FlashNextSpeculation};
+        use ignis_core::SpeculativeBackend::{Dflash2, Mtp};
+        let present = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let served = |shape: &EngineShape, model: &str| {
+            let speculation = flash_next_speculation(shape, present).unwrap().expect("a backend named");
+            flash_next_draft_vocab(speculation, shape, model, 248_320).unwrap()
+        };
+        for (backend, drafts) in [(Mtp, 2), (Dflash2, 7)] {
+            let on = EngineShape { speculation: Some(ignis_core::Speculation::new(backend, drafts).unwrap()), ..EngineShape::default() };
+            let off = EngineShape { draft_vocab: false, ..on };
+            assert_eq!(served(&on, "qwen4-35b-a3b").draft_vocab().map(|list| list.len()), Some(81_878), "{backend:?}: on by default");
+            let whole = served(&off, "qwen4-35b-a3b");
+            assert_eq!(whole, FlashNextSpeculation::new(backend, drafts, 0).unwrap(), "{backend:?}: the suite's whole-head engine");
+            assert_eq!(whole.draft_length().chooses(), backend == Dflash2, "{backend:?}: only DFlash2 states a chance on the whole head");
+            assert_eq!(served(&on, "qwen3.8-flash-next").draft_vocab(), None, "{backend:?}: Flash-Next has no list");
+            let wider = served(&EngineShape { draft_length_rows: 16, ..on }, "qwen4-35b-a3b");
+            assert_eq!(wider.draft_length(), DraftLength::default().with_rows(16), "{backend:?}");
+            assert_eq!(served(&on, "qwen4-35b-a3b").draft_length(), DraftLength::default(), "{backend:?}: 8 rows by default");
+        }
+    }
+
     /// The review of #810: a Flash-Next load drafts with the backend it was given or refuses it by
     /// name; none becomes the MTP head. The verify substrate alone drafts nothing a server could fill
     /// (a test's fake drafter fills it), so a load given it is refused, the head's companion beside it.
@@ -2815,6 +2873,8 @@ mod tests {
             draft_rows: 0,
             draft_column_cost: ignis_core::speculation::DraftLength::DEFAULT_COLUMN_COST_MILLI,
             draft_step_cost: ignis_core::speculation::MTP_CHAIN_STEP_COST_MILLI,
+            draft_length_rows: ignis_core::speculation::DraftLength::DEFAULT_ROWS,
+            draft_vocab: true,
             decode_lanes: 0,
             vision: None,
             rope_scaling: ignis_core::RopeScaling::NONE,
