@@ -16,7 +16,8 @@
 //!   later ones (sparse) take two, every later chunk updating its shape's in
 //!   place; the ragged last chunk runs eagerly; no graph fails.
 //! - **The execs' memory is within the plan's line**
-//!   (`ignis_core::vram::prefill_graph_bytes`).
+//!   (`ignis_core::vram::prefill_graph_bytes`); a load with a DFlash2 drafter,
+//!   whose plan has none, graphs no chunk.
 //! - **A fill that fails fails its span with its error** before any capture,
 //!   and the graphs serve on.
 //!
@@ -39,6 +40,7 @@ use ignis_core::flash_next::{artifact_in, qwen4_dir, DeferredRows, EngineOptions
 use ignis_core::gpu_profile;
 use ignis_core::ngram::NgramContext;
 use ignis_core::seq::Seq;
+use ignis_core::speculation::{FlashNextSpeculation, SpeculativeBackend};
 
 const FLASH_NEXT_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 /// The served chunk (the `rtx5090` profile's Qwen4-35B-A3B `prefill_chunk`).
@@ -258,6 +260,36 @@ fn check(path: &Path, cache: Option<u64>) {
     );
 }
 
+/// The review of #866: a load with a DFlash2 drafter graphs no chunk, a span
+/// of several full chunks (whose earlier chunks its window does not keep)
+/// among them, so the plan's line for the graphs is none there
+/// (`ignis_core::vram::prefill_graphs_line`).
+fn a_dflash2_load_graphs_no_chunk(path: &Path) {
+    let what = format!("{} with DFlash2", path.display());
+    let speculation = FlashNextSpeculation::new(SpeculativeBackend::Dflash2, 7, 0).expect("a DFlash2 speculation");
+    let options = EngineOptions {
+        prefill_chunk_tokens: CHUNK as u32,
+        max_context_tokens: 16 * 1024,
+        decode_lanes: 2,
+        speculation: Some(speculation),
+        ..EngineOptions::default()
+    };
+    let engine = match FlashNextEngine::load_artifact(path, options) {
+        Ok(engine) => engine,
+        Err(e) => {
+            gpu_profile::skip_or_fail(&format!("load {what}: {e}"));
+            return;
+        }
+    };
+    let tokens = prompt(3 * CHUNK + 11 * 64, 3);
+    let (mut seq, mut context) = engine.sequence().unwrap();
+    engine.span_at(&mut seq, &mut context, &tokens, DeferredRows::default()).unwrap_or_else(|e| panic!("{what}: {e}"));
+    drop(seq);
+    let _ = chunked(&engine, &tokens, &what);
+    let end = graphs(&engine);
+    assert_eq!((end.graphed, end.instantiated, end.failed), (0, 0, 0), "{what}: no chunk ran as a graph: {end:?}");
+}
+
 #[test]
 #[ignore = "GPU profile only: the real artifacts"]
 fn a_graphed_chunk_prefills_as_an_eager_one() {
@@ -274,4 +306,5 @@ fn a_graphed_chunk_prefills_as_an_eager_one() {
     check(&qwen4, Some(14 << 30));
     check(&qwen4, Some(6 << 30));
     check(&flash_next, None);
+    a_dflash2_load_graphs_no_chunk(&qwen4);
 }

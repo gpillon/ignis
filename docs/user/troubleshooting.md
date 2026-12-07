@@ -439,8 +439,8 @@ server with the card quiet, or with more `--vram-headroom-bytes`.
 
 "a prompt chunk's graph failed and the chunk ran eagerly; the load's later
 chunks run eagerly too", with the `reason`. From 0.11.3 a Flash-Next or
-Qwen4-35B-A3B load runs each prompt chunk of the full prefill width as one
-captured graph, inside its
+Qwen4-35B-A3B load without a DFlash2 drafter runs each prompt chunk of the
+full prefill width as one captured graph, inside its
 [VRAM plan](concepts/vram-plan.md#what-the-plan-counts) (`prefill_graphs`). A
 chunk whose graph could not be captured, instantiated or launched still
 prefills: it runs eagerly, the same tokens without the graph's speed, and so

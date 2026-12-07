@@ -2018,8 +2018,9 @@ pub(crate) fn flash_next_load(
             // The review of #810: the graph pairs the leaf captures at each width's narrower windows,
             // which its own reservations do not hold.
             draft_length_graphs: speculation.map_or(0, |s| s.draft_length_graph_bytes(lanes)),
-            // GitHub #878: the execs the leaf keeps of a prompt chunk's graph, one a shape.
-            prefill_graphs: ignis_core::vram::prefill_graph_bytes(),
+            // GitHub #878: the execs the leaf keeps of a prompt chunk's graph, one a shape; none
+            // under DFlash2, whose loads graph no chunk (the review of #866).
+            prefill_graphs: ignis_core::vram::prefill_graphs_line(backend),
             lane_state: pool_plan.lane_state_bytes + pool_plan.ngram_conv_bytes,
             retained_slots: pool_plan.retained_state_bytes,
             hq_residual_window: pool_plan.hq_residual_bytes,

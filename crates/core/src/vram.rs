@@ -149,11 +149,26 @@ pub const PREFILL_GRAPH_EXEC_BYTES: u64 = 12 << 20;
 /// The driver's pages the line is counted in.
 pub const PREFILL_GRAPHS_PAGE_BYTES: u64 = 2 << 20;
 
-/// The plan's `prefill_graphs` line on a Flash-Next program's load: every
-/// shape's exec, in whole pages.
+/// What a Flash-Next program's load whose chunks run as graphs keeps of
+/// them: every shape's exec, in whole pages.
 pub fn prefill_graph_bytes() -> u64 {
     (u64::from(PREFILL_GRAPH_SLOTS) * PREFILL_GRAPH_EXEC_BYTES).div_ceil(PREFILL_GRAPHS_PAGE_BYTES)
         * PREFILL_GRAPHS_PAGE_BYTES
+}
+
+/// The plan's `prefill_graphs` line on a Flash-Next program's load of
+/// `backend`: [`prefill_graph_bytes`], or none on a load with a DFlash2
+/// drafter (the review of #866). Its drafter's window keeps the rows of a
+/// span's last chunk, the one each span the server sends is, and the leaf
+/// runs a chunk with taps eagerly; it graphs no chunk on such a load at all
+/// (`kernel/src/flash_next/program.cu`), so the plan and the leaf agree.
+pub fn prefill_graphs_line(backend: Option<crate::speculation::SpeculativeBackend>) -> u64 {
+    match backend {
+        Some(crate::speculation::SpeculativeBackend::Dflash2) => 0,
+        Some(crate::speculation::SpeculativeBackend::Mtp | crate::speculation::SpeculativeBackend::VerifyOnly) | None => {
+            prefill_graph_bytes()
+        }
+    }
 }
 
 /// Every reservation the plan places before the KV pool, in bytes, in plan
@@ -1122,6 +1137,20 @@ mod tests {
         assert_eq!(with.kv_pool_policy, KvPoolPolicy::Offloaded);
         assert_eq!(with.kv_page_count, offloaded.kv_page_count, "the pool keeps its tokens");
         assert_eq!(offloaded.expert_cache_bytes - with.expert_cache_bytes, prefill_graph_bytes());
+    }
+
+    /// The review of #866: a load with a DFlash2 drafter runs no prompt
+    /// chunk as a graph (its taps keep every chunk eager, and the leaf graphs
+    /// none on such a load), so its plan has no `prefill_graphs` line; every
+    /// other Flash-Next program's load, the MTP head's and one with no
+    /// drafter, has the whole line.
+    #[test]
+    fn a_dflash2_load_plans_no_prefill_graphs_line() {
+        use crate::speculation::SpeculativeBackend;
+        assert_eq!(prefill_graphs_line(Some(SpeculativeBackend::Dflash2)), 0);
+        for backend in [None, Some(SpeculativeBackend::Mtp), Some(SpeculativeBackend::VerifyOnly)] {
+            assert_eq!(prefill_graphs_line(backend), 24 * MIB, "{backend:?}");
+        }
     }
 
     /// GitHub #878: the line holds the execs a load keeps, one a shape the

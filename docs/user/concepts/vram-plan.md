@@ -96,12 +96,12 @@ include:
 - from 0.11.3, on Flash-Next and Qwen4-35B-A3B, the **prompt chunk graphs**
   (`prefill_graphs`): a prompt chunk of the full prefill width with no image
   runs its layers as one captured graph, the same kernels on the same
-  arguments without a launch between each, so the same tokens sooner. A chunk
-  whose rows a DFlash2 drafter's window keeps runs as before, which under that
-  drafter is every chunk of a prompt the server sends a chunk at a time. The load
+  arguments without a launch between each, so the same tokens sooner. The load
   keeps one graph for a prompt's first chunk and one for its later chunks,
   planned at 12 MiB each, 24 MiB, where the RTX 5090 measured at most 8 MiB
-  each at the 2,048-token chunk. 0 on the 27B, whose chunks run as before;
+  each at the 2,048-token chunk. 0 on the 27B, and on a load with a DFlash2
+  drafter, whose window keeps the rows of every chunk the server sends: their
+  chunks run as before;
 - the **drafter**, when one is loaded: DFlash2's weights, its window in every
   lane and retained slot (40 MiB each) and its round, or the 27B's MTP head's
   weights (0.45 GB), one call over the widest round in the decode graph's line,

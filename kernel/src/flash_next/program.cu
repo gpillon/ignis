@@ -1461,12 +1461,15 @@ int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq
           batch.taps = &taps;
         }
       }
-      // GitHub #878: a chunk of the full prefill width with no media, no rope delta and no drafter
-      // taps runs its forward as one graph captured for it (prefill_graph.h). Its late rows are
-      // taken before the capture, as the forward would take them: the card runs nothing while a
-      // capture is taken, so the host's gather overlaps nothing there, and the fill runs outside it.
+      // GitHub #878: a chunk of the full prefill width with no media and no rope delta, on a load
+      // with no DFlash2 drafter, runs its forward as one graph captured for it (prefill_graph.h).
+      // A DFlash2 load taps the last chunk of each span, and each span the server sends is one
+      // chunk, so it graphs none and its plan has no line for them (crates/core/src/vram.rs
+      // prefill_graphs_line; the review of #866). Its late rows are taken before the capture, as
+      // the forward would take them: the card runs nothing while a capture is taken, so the host's
+      // gather overlaps nothing there, and the fill runs outside it.
       const bool graphed = fn.prefill_graphs.on() && chunk == static_cast<int32_t>(fn.prefill_chunk_tokens) &&
-                           options->media == nullptr && !multimodal && !shifted && batch.taps == nullptr;
+                           options->media == nullptr && !multimodal && !shifted && fn.dflash2 == nullptr;
       if (late) {
         fn.late_rows = FlashNextModel::LateRows{source, late_host.data(), num_tokens * row_bytes, chunk * row_bytes};
         if (graphed) {
