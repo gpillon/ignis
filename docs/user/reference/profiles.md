@@ -93,6 +93,7 @@ A profile follows the card's memory, not its generation, and what a card loads f
 | [`spec.backend`](configuration.md#specbackend) | Qwen4-35B-A3B | `mtp` |
 | [`spec.decode_lanes`](configuration.md#specdecode_lanes) | Qwen3.8-Flash-Next | `3` |
 | [`spec.decode_lanes`](configuration.md#specdecode_lanes) | Qwen4-35B-A3B | `8` |
+| [`spec.draft_round_costs`](configuration.md#specdraft_round_costs) | Qwen4-35B-A3B | `rtx5090` |
 | [`spec.draft_tokens`](configuration.md#specdraft_tokens) | Qwen3.8-27B | `15` |
 | [`spec.draft_tokens`](configuration.md#specdraft_tokens) | Qwen4-35B-A3B | `2` |
 | [`spec.shape_policy`](configuration.md#specshape_policy) | Qwen3.8-27B | `mixed` |

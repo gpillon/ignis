@@ -2629,19 +2629,12 @@ mod tests {
     /// said them nor once the model is unloaded.
     #[test]
     fn the_speed_options_are_said_from_the_load_on() {
-        use crate::config::speed_options::{OptionState, SpeedOptions};
+        use crate::config::speed_options::SpeedOptions;
         use ignis_core::compute::ModelFamily;
         let metrics = Metrics::new();
         let said = |text: &str| text.contains("ignis_speed_options_switch") || text.contains("ignis_speed_option_info");
         assert!(!said(&metrics.render()));
-        let option = OptionState {
-            key: "model.prefill_dense_activations".to_owned(),
-            value: "fp8".to_owned(),
-            on: true,
-            source: "speed_options",
-            spelling: Some("--speed-options".to_owned()),
-        };
-        let qwen4 = SpeedOptions { family: Some(ModelFamily::Qwen4_35bA3b), switch: true, options: vec![option] };
+        let qwen4 = SpeedOptions::switched_on(ModelFamily::Qwen4_35bA3b);
         metrics.set_load_reservations(LoadReservations { speed_options: qwen4, ..LoadReservations::none() });
         let text = metrics.render();
         declared_once(&text, &[("ignis_speed_options_switch", "gauge"), ("ignis_speed_option_info", "gauge")]);

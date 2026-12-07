@@ -1454,17 +1454,28 @@ fn compare_build_words(args: &[String], name: &str) -> Vec<String> {
     repeated_opt(args, &format!("{name}-arg"))
 }
 
+/// GitHub #886: one way `qwen4-compare` starts a build.
+#[derive(Debug, Clone, PartialEq)]
+struct Way {
+    /// As the tables name it.
+    name: String,
+    /// The build whose server it starts, by its place in `--baseline`,
+    /// `--candidate` order.
+    build: usize,
+    /// The words its command line adds.
+    words: Vec<String>,
+}
+
 /// GitHub #886: the ways `qwen4-compare` starts its builds (`names`, in
 /// `--baseline`, `--candidate` order): each build exact, with its own words,
 /// then, unless `--exact-only`, the last of them again with the speed
-/// options on, as `<name>-speed-options`. Each way: its name, the build whose
-/// server it starts, and the words its command line adds.
-fn compare_ways(names: &[&str], args: &[String]) -> Vec<(String, usize, Vec<String>)> {
-    let mut ways: Vec<(String, usize, Vec<String>)> =
-        names.iter().enumerate().map(|(i, name)| (name.to_string(), i, compare_build_words(args, name))).collect();
-    if let Some((name, build, words)) = ways.last().cloned().filter(|_| !args.iter().any(|a| a == "--exact-only")) {
-        let words = words.into_iter().chain(ignis_bench::qwen4_compare::SPEED_OPTIONS_WORDS.map(String::from)).collect();
-        ways.push((format!("{name}-speed-options"), build, words));
+/// options on, as `<name>-speed-options`.
+fn compare_ways(names: &[&str], args: &[String]) -> Vec<Way> {
+    let mut ways: Vec<Way> =
+        names.iter().enumerate().map(|(build, name)| Way { name: name.to_string(), build, words: compare_build_words(args, name) }).collect();
+    if let Some(last) = ways.last().cloned().filter(|_| !args.iter().any(|a| a == "--exact-only")) {
+        let words = last.words.into_iter().chain(ignis_bench::qwen4_compare::SPEED_OPTIONS_WORDS.map(String::from)).collect();
+        ways.push(Way { name: format!("{}-speed-options", last.name), build: last.build, words });
     }
     ways
 }
@@ -1525,7 +1536,7 @@ fn qwen4_compare(args: &[String]) -> Result<u8, String> {
         .collect::<Result<Vec<_>, String>>()?;
     // GitHub #886: every build exact, then the last one with the speed options on.
     let ways = compare_ways(&exes.iter().map(|(name, _)| *name).collect::<Vec<_>>(), args);
-    let builds = ways.iter().map(|(name, build, words)| (name.clone(), compare_build_identity(&identities[*build], words))).collect();
+    let builds = ways.iter().map(|way| (way.name.clone(), compare_build_identity(&identities[way.build], &way.words))).collect();
     let trace = opt(args, "agent-trace").map_or(PathBuf::from("bench/traces/reuse-191-trace.jsonl"), PathBuf::from);
     let mut opts = Options::new(out.clone(), artifact.display().to_string(), builds, absolute(&trace)?);
     opts.speed_options = ways.len() > exes.len();
@@ -1560,15 +1571,15 @@ fn qwen4_compare(args: &[String]) -> Result<u8, String> {
     let (port, metrics_port) = (port("port", 18811)?, port("metrics-port", 19811)?);
     let launchers = ways
         .into_iter()
-        .map(|(_, build, words)| {
+        .map(|way| {
             expert_cache::ServerLauncher::of_model(
                 qwen4::MODEL_ID,
-                exes[build].1.clone(),
+                exes[way.build].1.clone(),
                 artifact.clone(),
                 out.join("config.yaml"),
                 port,
                 metrics_port,
-                words,
+                way.words,
                 std::time::Duration::from_secs(ready),
             )
         })
@@ -2679,18 +2690,18 @@ mod tests {
     fn qwen4_compare_runs_its_last_build_again_with_the_speed_options_on() {
         let args = argv(&["--baseline", "a.exe", "--candidate", "b.exe", "--candidate-arg", "--model-max-context", "--candidate-arg", "4096"]);
         let ways = compare_ways(&["baseline", "candidate"], &args);
-        let words = |w: &[&str]| w.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let way = |name: &str, build: usize, w: &[&str]| Way { name: name.to_string(), build, words: w.iter().map(|w| w.to_string()).collect() };
         assert_eq!(
             ways,
             vec![
-                ("baseline".to_string(), 0, Vec::new()),
-                ("candidate".to_string(), 1, words(&["--model-max-context", "4096"])),
-                ("candidate-speed-options".to_string(), 1, words(&["--model-max-context", "4096", "--speed-options", "on"])),
+                way("baseline", 0, &[]),
+                way("candidate", 1, &["--model-max-context", "4096"]),
+                way("candidate-speed-options", 1, &["--model-max-context", "4096", "--speed-options", "on"]),
             ]
         );
-        assert_eq!(compare_ways(&["baseline"], &argv(&["--baseline", "a.exe"]))[1], ("baseline-speed-options".to_string(), 0, words(&["--speed-options", "on"])));
+        assert_eq!(compare_ways(&["baseline"], &argv(&["--baseline", "a.exe"]))[1], way("baseline-speed-options", 0, &["--speed-options", "on"]));
         let exact = compare_ways(&["baseline", "candidate"], &argv(&["--baseline", "a.exe", "--candidate", "b.exe", "--exact-only"]));
-        assert_eq!(exact.iter().map(|w| w.0.as_str()).collect::<Vec<_>>(), ["baseline", "candidate"]);
+        assert_eq!(exact.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(), ["baseline", "candidate"]);
     }
 
     #[test]

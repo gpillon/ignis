@@ -21,7 +21,8 @@
 //! CI cannot have the artifacts (26.6 GB and 0.22 GB) or the dump (1.9 GB).
 //! Machine-local, explicit GPU profile (ADR 0006):
 //! `cargo test -p ignis-core --features cuda --test qwen4_dflash2_drafts_gpu -- --ignored`.
-//! The model directory is `F:/ai/models/Qwen4-35B-A3B-ignis` or `IGNIS_QWEN4_DIR`.
+//! The model directory is the one `IGNIS_QWEN4_DIR` names (`make`:
+//! `F:/ai/models/Qwen4-35B-A3B-ignis/`).
 
 #![cfg(feature = "cuda")]
 

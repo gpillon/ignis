@@ -389,21 +389,8 @@ const ACTIVATIONS: &[Activation] = &[
     Activation {
         when: "on a load of a model that takes a speed option, from its start",
         activate: |m| {
-            let option = crate::config::speed_options::OptionState {
-                key: "model.prefill_dense_activations".to_owned(),
-                value: "fp8".to_owned(),
-                on: true,
-                source: "speed_options",
-                spelling: Some("--speed-options".to_owned()),
-            };
-            m.set_load_reservations(LoadReservations {
-                speed_options: crate::config::speed_options::SpeedOptions {
-                    family: Some(ignis_core::compute::ModelFamily::Qwen4_35bA3b),
-                    switch: true,
-                    options: vec![option],
-                },
-                ..LoadReservations::none()
-            })
+            let speed_options = crate::config::speed_options::SpeedOptions::switched_on(ignis_core::compute::ModelFamily::Qwen4_35bA3b);
+            m.set_load_reservations(LoadReservations { speed_options, ..LoadReservations::none() })
         },
     },
     Activation { when: "after the first call to a counting route", activate: |m| m.record_tokenize(TokenizeRoute::Tokenize) },

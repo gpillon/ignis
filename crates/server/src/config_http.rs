@@ -1113,6 +1113,24 @@ mod tests {
         assert!(refused.is_err_and(|e| e.0.contains("draft_length_rows") && e.0.contains("40")));
     }
 
+    /// GitHub #890: the rounds Qwen4-35B-A3B's draft length prices a round at
+    /// are shown in its section of `GET /v1/config`, the `rtx5090` profile's
+    /// own and `linear` with no profile, and a change is a reload: the load's
+    /// rule is fixed at load. Another name is refused by name.
+    #[test]
+    fn the_draft_round_costs_are_shown_and_reload() {
+        let at = |profile: &str| config(&["--profile", profile]).for_family(ModelFamily::Qwen4_35bA3b).unwrap();
+        assert_eq!(visible_document(&at("none"))["spec"]["qwen435ba3b"]["draft_round_costs"], "linear");
+        let running = at("rtx5090");
+        let document = visible_document(&running);
+        assert_eq!(document["spec"]["qwen435ba3b"]["draft_round_costs"], "rtx5090", "{document}");
+        let reloads = |body: Value| needs_reload(&running, &running.with_patch(&read_patch(&body).unwrap()).unwrap());
+        assert!(reloads(json!({ "spec": { "qwen435ba3b": { "draft_round_costs": "linear" } } })));
+        assert!(!reloads(json!({ "spec": { "qwen435ba3b": { "draft_round_costs": "rtx5090" } } })), "the value already running");
+        let refused = running.with_patch(&read_patch(&json!({ "spec": { "qwen435ba3b": { "draft_round_costs": "rtx3090" } } })).unwrap());
+        assert!(refused.is_err_and(|e| e.0.contains("draft_round_costs") && e.0.contains("rtx3090")));
+    }
+
     /// GitHub #881: Qwen4-35B-A3B's dense six-bit form is shown in its
     /// section of the model group of `GET /v1/config`, off, and turning it
     /// on is a reload: the load rewrites the matrices.

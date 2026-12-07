@@ -113,6 +113,11 @@ required-features = ["cuda"]
 [[example]]
 name = "qwen4_dflash2_round_costs"
 required-features = ["cuda"]
+# GitHub #890: the draft length rule's own code replayed on recorded DFlash2
+# rounds at those measured times, at one to four lanes. Host work only, so no
+# feature.
+[[example]]
+name = "qwen4_draft_length_replay"
 # Spec flash-next/07 phase B: the tapped trunk states over the calibration
 # corpus that the MTP head's expert Hessians are computed from.
 [[example]]

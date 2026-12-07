@@ -138,6 +138,9 @@ pub struct EngineShape {
     /// The rows Qwen4-35B-A3B's draft length allots a round within
     /// (`--spec-draft-length-rows`, GitHub #869).
     pub draft_length_rows: u32,
+    /// The rounds Qwen4-35B-A3B's DFlash2 draft length prices a round at
+    /// (`--spec-draft-round-costs`, GitHub #890).
+    pub draft_round_costs: ignis_core::speculation::DraftRoundCosts,
     /// Qwen4-35B-A3B's draft vocabulary (`--spec-draft-vocab`, GitHub #869):
     /// off, both drafters score the whole head ([`flash_next_draft_vocab`]).
     pub draft_vocab: bool,
@@ -246,6 +249,7 @@ impl Default for EngineShape {
             draft_column_cost: ignis_core::speculation::DraftLength::DEFAULT_COLUMN_COST_MILLI,
             draft_step_cost: ignis_core::speculation::MTP_CHAIN_STEP_COST_MILLI,
             draft_length_rows: ignis_core::speculation::DraftLength::DEFAULT_ROWS,
+            draft_round_costs: ignis_core::speculation::DraftRoundCosts::Linear,
             draft_vocab: true,
             dense_six_bit: false,
             decode_lanes: 0,
@@ -313,6 +317,7 @@ impl From<&crate::config::Config> for EngineShape {
             draft_column_cost: config.draft_column_cost,
             draft_step_cost: config.draft_step_cost,
             draft_length_rows: config.draft_length_rows,
+            draft_round_costs: config.draft_round_costs,
             draft_vocab: config.draft_vocab,
             dense_six_bit: config.dense_six_bit,
             decode_lanes: config.decode_lanes.unwrap_or(0),
@@ -372,9 +377,12 @@ pub fn flash_next_speculation(
     }
     // GitHub #829: a DFlash2 lane verifies the drafts that pay at the load's column cost; GitHub #833: so does
     // the MTP head on Qwen4-35B-A3B's draft vocabulary, whose chain stops at that cost and its step's. GitHub
-    // #869: within the load's rows.
-    let draft_length =
-        ignis_core::speculation::DraftLength::new(shape.draft_column_cost).with_rows(shape.draft_length_rows);
+    // #869: within the load's rows. GitHub #890: DFlash2's at the measured rounds the load names, where it
+    // names some; the head's rounds were not measured so, and keep the column cost.
+    let round_costs = if backend == SpeculativeBackend::Dflash2 { shape.draft_round_costs.table() } else { None };
+    let draft_length = ignis_core::speculation::DraftLength::new(shape.draft_column_cost)
+        .with_rows(shape.draft_length_rows)
+        .with_round_costs(round_costs);
     FlashNextSpeculation::new(backend, speculation.draft_tokens(), shape.draft_rows)
         .map(|s| Some(s.with_draft_length(draft_length).with_chain_step_cost(shape.draft_step_cost)))
 }
@@ -2740,6 +2748,56 @@ mod tests {
         }
     }
 
+    /// GitHub #890: a Qwen4-35B-A3B DFlash2 load prices its rounds at the measured rounds its config names,
+    /// the `rtx5090` profile's: under a row budget of 16, two and four requests sure of every draft verify the
+    /// widest window measured (7 and 3 drafts, past 8 rows), where the column cost keeps them within 8 rows
+    /// (3 and 1), as it does under `--profile none`; under the default budget the window the budget hands back
+    /// (3 and 1). The MTP head keeps the column cost whatever the config names.
+    #[test]
+    fn a_dflash2_load_prices_its_rounds_at_the_measured_rounds_its_config_names() {
+        use ignis_core::compute::ModelFamily::Qwen4_35bA3b;
+        use ignis_core::speculation::{DraftLength, DraftRoundCosts, Proposed, RoundCosts};
+        let present = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let served = |flags: &[&str]| {
+            let args: Vec<String> = flags.iter().map(|flag| flag.to_string()).collect();
+            let crate::config::ConfigOutcome::Config(config) = crate::config::resolve(&args, |_| None).expect("resolve") else {
+                panic!("expected a runnable config");
+            };
+            let shape = EngineShape::from(&config.for_family(Qwen4_35bA3b).expect("Qwen4-35B-A3B"));
+            let speculation = flash_next_speculation(&shape, present).unwrap().expect("a backend named");
+            flash_next_draft_vocab(speculation, &shape, "qwen4-35b-a3b", 248_320).unwrap()
+        };
+        // The drafts a round of `lanes` hands back, the width's window, each sure: the window allotted.
+        let sure = |speculation: ignis_core::speculation::FlashNextSpeculation, lanes: u32| {
+            let chances = vec![1.0f32; speculation.window(lanes) as usize];
+            let proposed = vec![Proposed { drafts: chances.len(), chances: &chances }; lanes as usize];
+            speculation.draft_length().allot(&proposed)[0]
+        };
+        let dflash2 = ["--qwen435ba3b-spec-backend", "dflash2", "--qwen435ba3b-spec-draft-tokens", "7"];
+        let with = |profile: &str, rows: Option<&str>| {
+            let mut flags = vec!["--profile", profile];
+            flags.extend_from_slice(&dflash2);
+            flags.extend(rows.map(|rows| ["--qwen435ba3b-spec-draft-rows", rows]).into_iter().flatten());
+            served(&flags)
+        };
+        let measured = with("rtx5090", Some("16"));
+        assert_eq!(measured.draft_length(), DraftLength::default().with_round_costs(Some(&RoundCosts::QWEN4_DFLASH2_RTX5090)));
+        assert_eq!((sure(measured, 2), sure(measured, 4)), (7, 3), "the widest windows measured");
+        let linear = with("none", Some("16"));
+        assert_eq!(linear.draft_length(), DraftLength::default());
+        assert_eq!((sure(linear, 2), sure(linear, 4)), (3, 1), "the column cost within 8 rows");
+        let budget8 = with("rtx5090", None);
+        assert_eq!((sure(budget8, 2), sure(budget8, 4)), (3, 1), "the window the default budget hands back");
+        let head = served(&["--profile", "rtx5090", "--qwen435ba3b-spec-backend", "mtp", "--qwen435ba3b-spec-draft-rows", "16"]);
+        assert_eq!(head.draft_length(), DraftLength::default(), "the MTP head at the column cost");
+        let named = EngineShape {
+            speculation: Some(ignis_core::Speculation::new(ignis_core::SpeculativeBackend::Mtp, 2).unwrap()),
+            draft_round_costs: DraftRoundCosts::Rtx5090,
+            ..EngineShape::default()
+        };
+        assert_eq!(flash_next_speculation(&named, present).unwrap().unwrap().draft_length().round_costs(), None);
+    }
+
     /// The review of #810: a Flash-Next load drafts with the backend it was given or refuses it by
     /// name; none becomes the MTP head. The verify substrate alone drafts nothing a server could fill
     /// (a test's fake drafter fills it), so a load given it is refused, the head's companion beside it.
@@ -2901,6 +2959,7 @@ mod tests {
             draft_column_cost: ignis_core::speculation::DraftLength::DEFAULT_COLUMN_COST_MILLI,
             draft_step_cost: ignis_core::speculation::MTP_CHAIN_STEP_COST_MILLI,
             draft_length_rows: ignis_core::speculation::DraftLength::DEFAULT_ROWS,
+            draft_round_costs: ignis_core::speculation::DraftRoundCosts::Linear,
             draft_vocab: true,
             dense_six_bit: false,
             decode_lanes: 0,

@@ -39,6 +39,9 @@ export class StoreRefusedError extends Error {
   }
 }
 
+/** An open request's error that is the browser denying the page any storage: `SecurityError`, and nothing else. */
+const refuses = (err: unknown) => typeof err === "object" && err !== null && (err as { name?: unknown }).name === "SecurityError";
+
 /** A tab at an older version holds the database: the stored sessions are there, so the page does not go to memory. */
 export class StoreBlockedError extends Error {
   constructor() {
@@ -70,7 +73,10 @@ function open(factory: IDBFactory, name: string): Promise<IDBDatabase> {
       db.onversionchange = () => db.close();
       resolve(db);
     };
-    request.onerror = () => reject(new StoreRefusedError(request.error));
+    // Only the browser denying the page storage is a refusal. Any other failed open (a newer page's version, a full
+    // disk, the browser's own UnknownError) is the store's error: the stored sessions may be there, so the page says
+    // so rather than go to memory.
+    request.onerror = () => reject(refuses(request.error) ? new StoreRefusedError(request.error) : request.error);
   });
 }
 

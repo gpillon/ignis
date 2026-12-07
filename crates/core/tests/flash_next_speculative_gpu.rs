@@ -83,6 +83,17 @@
 //! suite's rules held on a load with the option on. Unset, or `bf16`, the
 //! served default.
 //!
+//! GitHub #886: `IGNIS_TEST_SPEED_OPTIONS=on` loads every engine of the suite
+//! as `--speed-options on` loads the model the directory holds: on
+//! Qwen4-35B-A3B, each member of the speed options on (the prompt chunks on
+//! FP8 activations, #880, and the dense matrices in six bits, #881), so one
+//! run of the suite holds its rules on the whole group; on Flash-Next, which
+//! takes none, nothing. `IGNIS_TEST_PREFILL_DENSE_ACTIVATIONS`, named, wins
+//! over it for its option, as a named field wins over the switch. Unset, or
+//! `off`, each option its own default. The members are the server's
+//! (`crates/server/src/config/speed_options.rs`): one added there is added
+//! here.
+//!
 //! Machine-local: `F:/ai/models/Qwen3.8-Flash-Next-ignis/` (or
 //! `IGNIS_FLASH_NEXT_DIR`, which may also name Qwen4-35B-A3B's directory: the
 //! same program, held to the same rules, GitHub #806). Explicit GPU profile
@@ -102,8 +113,8 @@ use ignis_core::gpu_profile;
 use ignis_core::kv_format::KvFormat;
 use ignis_core::prefill_attention::PrefillDenseActivations;
 use ignis_core::speculation::{
-    DraftLength, FlashNextSpeculation, SpeculativeBackend, FLASH_NEXT_DEFAULT_DRAFT_TOKENS, FLASH_NEXT_DEFAULT_VERIFY_ROWS,
-    MTP_CHAIN_STEP_COST_MILLI,
+    DraftLength, FlashNextSpeculation, RoundCosts, SpeculativeBackend, FLASH_NEXT_DEFAULT_DRAFT_TOKENS,
+    FLASH_NEXT_DEFAULT_VERIFY_ROWS, MTP_CHAIN_STEP_COST_MILLI,
 };
 use ignis_core::step::SamplingParams;
 
@@ -122,14 +133,29 @@ const TOKENS: usize = 40;
 const REJECTED: u32 = 248_319;
 
 /// The options every engine of the suite loads with beside its own: the
-/// defaults, with the prompt activations `IGNIS_TEST_PREFILL_DENSE_ACTIVATIONS`
-/// names (GitHub #880).
+/// defaults, with the speed options on where `IGNIS_TEST_SPEED_OPTIONS` is
+/// `on` and the model takes them (GitHub #886), and the prompt activations
+/// `IGNIS_TEST_PREFILL_DENSE_ACTIVATIONS` names over them (GitHub #880).
 fn base_options() -> EngineOptions {
+    let switched = speed_options_on() && qwen4();
     let prefill_dense_activations = std::env::var("IGNIS_TEST_PREFILL_DENSE_ACTIVATIONS").map_or_else(
-        |_| PrefillDenseActivations::default(),
+        |_| if switched { PrefillDenseActivations::Fp8 } else { PrefillDenseActivations::default() },
         |raw| PrefillDenseActivations::parse(&raw).unwrap_or_else(|e| panic!("IGNIS_TEST_PREFILL_DENSE_ACTIVATIONS: {e}")),
     );
-    EngineOptions { prefill_dense_activations, ..EngineOptions::default() }
+    EngineOptions { prefill_dense_activations, dense_six_bit: switched, ..EngineOptions::default() }
+}
+
+/// GitHub #886: whether `IGNIS_TEST_SPEED_OPTIONS` turns the speed options
+/// on: `on`, or `off` and unset, as `--speed-options` spells them.
+fn speed_options_on() -> bool {
+    match std::env::var("IGNIS_TEST_SPEED_OPTIONS") {
+        Err(_) => false,
+        Ok(raw) => match raw.as_str() {
+            "on" => true,
+            "off" => false,
+            other => panic!("IGNIS_TEST_SPEED_OPTIONS: `{other}` is neither on nor off"),
+        },
+    }
 }
 
 fn model_dir() -> PathBuf {
@@ -702,15 +728,21 @@ fn the_draft_length_rule_verifies_the_drafts_that_pay_and_keeps_the_text() {
 /// (#871): three lanes at the default 8 rows, whose width's window, 1, is the
 /// rule's too: of one prompt, held as above; of three prompts, whose lanes
 /// finish apart and leave the rest in rounds of fewer lanes, held to the
-/// draft-free rounds at the width's window, bit for bit.
+/// draft-free rounds at the width's window, bit for bit. GitHub #890: at 16
+/// rows again with the rule priced at the RTX 5090's measured rounds
+/// (`RoundCosts`), whose rounds go past 8 rows at windows narrower than the
+/// width's where their drafts pay for it, held the same ways.
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its DFlash2 drafter"]
 fn across_lanes_the_draft_length_leaves_the_state_draft_free_rounds_of_its_shapes_leave() {
     const WRITTEN: usize = 160;
     let Some(g1) = g1_prompts() else { return };
     let mut drift = Vec::new();
-    for rows in [0u32, 16] {
-        let Some(engine) = dflash2_engine_rows(KvFormat::Bf16, 7, 4, rows) else { break };
+    for (rows, measured) in [(0u32, false), (16, false), (16, true)] {
+        let Some(mut engine) = dflash2_engine_rows(KvFormat::Bf16, 7, 4, rows) else { break };
+        if measured {
+            engine.set_draft_length(DraftLength::default().with_round_costs(Some(&RoundCosts::QWEN4_DFLASH2_RTX5090)));
+        }
         let speculation = engine.options().speculation.expect("speculation");
         let lanes: &[usize] = if rows == 0 { &[2, 3] } else { &[2, 3, 4] };
         let mut cases: Vec<Vec<Vec<u32>>> = lanes.iter().map(|&count| vec![g1[0].clone(); count]).collect();
@@ -720,7 +752,12 @@ fn across_lanes_the_draft_length_leaves_the_state_draft_free_rounds_of_its_shape
         for prompts in cases {
             let count = prompts.len();
             let together = prompts.iter().all(|p| p == &prompts[0]);
-            let what = format!("{} rows, {count} lanes{}", if rows == 0 { 8 } else { rows }, if together { "" } else { " of as many prompts" });
+            let what = format!(
+                "{} rows{}, {count} lanes{}",
+                if rows == 0 { 8 } else { rows },
+                if measured { " at the measured rounds" } else { "" },
+                if together { "" } else { " of as many prompts" }
+            );
             let finished = |mut run: SpeculativeRun<'_>| {
                 let mut probes = Vec::new();
                 for (seq, context) in run.sequences.iter_mut().zip(run.contexts.iter_mut()) {
@@ -782,6 +819,58 @@ fn across_lanes_the_draft_length_leaves_the_state_draft_free_rounds_of_its_shape
         drop(engine);
     }
     assert!(drift.is_empty(), "{} lane(s) parted from draft-free rounds at the width's window:\n{}", drift.len(), drift.join("\n"));
+}
+
+/// GitHub #869 (`spec.draft_length_rows`): two DFlash2 lanes at a 16-row
+/// budget (`spec.draft_rows`), the draft length allotting a round's window
+/// within the same 16 rows, keep the text as ADR 0056 holds every drafted
+/// round to: the drafter's rounds commit, bit for bit in BF16 KV, the text
+/// and leave the state of the same load's rounds with no drafts, and the same
+/// text up to the near-tie rule under hq-e8-2b; spec-off's up to the near-tie
+/// rule on both. The width's window there is 7 drafts a lane (two lanes of 8
+/// rows), the rule's up to it: rounds past the decode route's 8 rows, which
+/// run in launches of 8 (#838). Prints the rounds, the drafts verified and
+/// the rounds past 8 rows, which the rule's chances decide (not held).
+#[test]
+#[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its DFlash2 drafter"]
+fn two_dflash2_lanes_keep_the_text_with_the_draft_length_allotted_within_a_sixteen_row_budget() {
+    const DRAFTS: u32 = 7;
+    const ROWS: u32 = 16;
+    let Some(g1) = g1_prompts() else { return };
+    let prompts = g1[..2].to_vec();
+    for kv_format in [KvFormat::Bf16, KvFormat::HqE8_2b] {
+        let Some(mut engine) = dflash2_engine_rows(kv_format, DRAFTS, 2, ROWS) else { return };
+        engine.set_draft_length(DraftLength::default().with_rows(ROWS));
+        let speculation = engine.options().speculation.expect("speculation");
+        assert_eq!(speculation.window(2), DRAFTS, "{kv_format:?}: two lanes' window at {ROWS} rows");
+        assert_eq!(speculation.draft_length().rows(), ROWS, "{kv_format:?}: the draft length's rows");
+        let what = format!("{kv_format:?} DFlash2 two lanes, {ROWS} rows, the draft length within {ROWS}");
+        let none = run(&engine, &prompts, Some(&mut |_, _, _| Vec::new()));
+        let own = run(&engine, &prompts, None);
+        let drafted: Vec<&LaneRound> = own.rounds.iter().flatten().filter(|l| l.extent > 0).collect();
+        let verified = drafted.iter().map(|l| l.extent).sum::<u32>() as f64 / drafted.len().max(1) as f64;
+        let tokens: u32 = own.rounds.iter().flatten().map(|l| l.committed).sum();
+        // Two lanes pass the decode route's 8 rows from 4 drafts a lane up.
+        let rows = |round: &Vec<LaneRound>| round.len() as u32 * (round.iter().map(|l| l.extent).max().unwrap_or(0) + 1);
+        let past_eight = own.rounds.iter().filter(|round| rows(round) > 8).count();
+        println!(
+            "{what}: {} rounds for {tokens} tokens, {} lane rounds with drafts, {verified:.2} drafts verified a lane round, {past_eight} rounds past 8 rows",
+            own.rounds.len(),
+            drafted.len()
+        );
+        assert!(!drafted.is_empty(), "{what}: the drafter's drafts were never verified");
+        if kv_format == KvFormat::Bf16 {
+            assert_eq!(own.tokens, none.tokens, "{what}: the drafter's drafts changed the committed text");
+            for (lane, (p, q)) in own.probes.iter().zip(&none.probes).enumerate() {
+                assert_eq!(same_bits(p, q), 0, "{what}: lane {lane}'s state after the drafter's rounds is not none's");
+            }
+        } else {
+            assert_near_tie(&mut engine, &prompts, &none.tokens, &own.tokens, &format!("{what} drafter vs none"));
+        }
+        let off = engine.generate(&prompts, TOKENS).unwrap_or_else(|e| panic!("{what}: spec-off generate: {e}"));
+        assert_near_tie(&mut engine, &prompts, &off, &own.tokens, &format!("{what} spec-on vs spec-off"));
+        drop(engine);
+    }
 }
 
 /// GitHub #816 (#815's "a request that samples uses the fixed draft"): a lane

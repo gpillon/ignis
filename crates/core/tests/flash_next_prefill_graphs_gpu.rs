@@ -32,11 +32,12 @@
 //! a chunk's time graphed and eager) for #878's finding; the served speed is
 //! #811's command's.
 //!
-//! Machine-local: `F:/ai/models/Qwen4-35B-A3B-ignis/` (or `IGNIS_QWEN4_DIR`)
-//! and `F:/ai/models/Qwen3.8-Flash-Next-ignis/` (or `IGNIS_FLASH_NEXT_DIR`);
-//! the real artifacts are on the owner's machine only, so CI cannot have
-//! these. Explicit GPU profile (ADR 0006): outside `IGNIS_GPU_PROFILE=1` a
-//! missing artifact or GPU is a skip, under it a failure.
+//! Machine-local: the directory `IGNIS_QWEN4_DIR` names (`make`:
+//! `F:/ai/models/Qwen4-35B-A3B-ignis/`) and
+//! `F:/ai/models/Qwen3.8-Flash-Next-ignis/` (or `IGNIS_FLASH_NEXT_DIR`); the
+//! real artifacts are on the owner's machine only, so CI cannot have these.
+//! Explicit GPU profile (ADR 0006): outside `IGNIS_GPU_PROFILE=1` a missing
+//! artifact or GPU is a skip, under it a failure.
 
 #![cfg(feature = "cuda")]
 

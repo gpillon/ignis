@@ -1067,6 +1067,32 @@ fn the_switch_turns_on_no_option_the_card_cannot_run() {
     }
 }
 
+/// A card the start did not read (the mock build, or NVML unread under a
+/// named profile) is a card that cannot run an option some cards cannot run:
+/// the switch turns on none of those there, so it never gives one to a card
+/// it did not read, and turns on those every card runs (GitHub #881's). Named,
+/// the option is the operator's and goes to the load as before.
+#[test]
+fn the_switch_turns_on_no_option_some_cards_cannot_run_on_a_card_it_did_not_read() {
+    use PrefillDenseActivations::{Bf16, Fp8};
+    for (label, card) in [("absent", profile::Card::Absent), ("unreadable", profile::Card::Unreadable("NVML is not installed".to_owned()))] {
+        let on = |flags: &[&str]| resolve_on(&args(flags), no_env, &file::NoFiles, &|| card.clone()).map(expect_config).unwrap();
+        let switched = on(&["--profile", "none", "--speed-options", "on"]);
+        assert_eq!(qwen4_activations(&switched), Bf16, "{label}");
+        let line = speed_line(&switched, ModelFamily::Qwen4_35bA3b);
+        let fitted = switched.for_family(ModelFamily::Qwen4_35bA3b).expect("starts Qwen4-35B-A3B");
+        assert!(fitted.dense_six_bit, "{label}: GitHub #881's form runs on every card");
+        assert!(
+            line.starts_with("speed options on: 1 of 2")
+                && line.contains("model.prefill_dense_activations bf16 (default)")
+                && line.contains("model.dense_six_bit true (--speed-options)"),
+            "{label}: {line}"
+        );
+        let named = on(&["--profile", "none", "--speed-options", "on", "--model-prefill-dense-activations", "fp8"]);
+        assert_eq!(qwen4_activations(&named), Fp8, "{label}: the operator's");
+    }
+}
+
 /// With the switch off and no option named, every model's load is the one
 /// before the switch existed: the same shape, field for field.
 #[test]
@@ -2357,6 +2383,30 @@ fn the_draft_vocabulary_is_on_unless_turned_off() {
     assert!(!env.draft_vocab);
     let err = refused(&["--spec-draft-vocab", "sometimes"]);
     assert!(err.contains("--spec-draft-vocab") && err.contains("sometimes"), "{err}");
+}
+
+/// GitHub #890: the rounds Qwen4-35B-A3B's draft length prices a round at are
+/// the column cost's (`linear`) unless named; the `rtx5090` profile names the
+/// rounds measured on its card (`rtx5090`) for Qwen4-35B-A3B, and no other
+/// profile names any. A value outside is refused naming the flag.
+#[test]
+fn the_draft_round_costs_are_the_column_costs_unless_the_rtx5090_profile_or_the_operator_names_measured_ones() {
+    use ignis_core::speculation::DraftRoundCosts::{Linear, Rtx5090};
+    let qwen4 = ModelFamily::Qwen4_35bA3b;
+    let costs = |flags: &[&str]| config(flags).for_family(qwen4).unwrap().draft_round_costs;
+    assert_eq!(costs(&["--profile", "rtx5090"]), Rtx5090);
+    assert_eq!(config(&["--profile", "rtx5090"]).draft_round_costs, Linear, "the profile names them for Qwen4-35B-A3B");
+    for profile in ["none", "rtx-16gb", "rtx-24gb", "rtxpro6000"] {
+        assert_eq!(costs(&["--profile", profile]), Linear, "{profile}");
+    }
+    assert_eq!(costs(&["--profile", "rtx5090", "--qwen435ba3b-spec-draft-round-costs", "linear"]), Linear);
+    assert_eq!(costs(&["--profile", "none", "--spec-draft-round-costs", "rtx5090"]), Rtx5090);
+    for raw in ["rtx4090", "measured"] {
+        let err = refused(&["--spec-backend", "dflash2", "--spec-draft-tokens", "7", "--spec-draft-round-costs", raw]);
+        assert!(err.contains("--spec-draft-round-costs") && err.contains(raw), "{err}");
+    }
+    let help = help_block("--spec-draft-round-costs");
+    assert!(help.contains("IGNIS_SPEC_DRAFT_ROUND_COSTS") && help.contains("default: linear"), "{help}");
 }
 
 /// GitHub #881: Qwen4-35B-A3B's dense matrices in six bits are off unless
