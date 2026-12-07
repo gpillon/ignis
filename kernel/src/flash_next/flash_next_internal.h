@@ -517,7 +517,8 @@ int32_t fn_moe_experts_decode(const void *x, uint32_t rows, const int32_t *ids, 
 //   the fp32 [rows][experts] logits of the NEXT layer's router run on this
 //   layer's MoE input (ignis_moe_router's `logits` output), or null at the last
 //   layer; residency ranks its own top-W from them. It forks and joins its
-//   prefetch stream inside (capture-safe).
+//   prefetch stream inside (capture-safe). None on a load whose tables are
+//   fixed (`ignis_residency_slots_fixed`, GitHub #856: every expert admitted).
 // - `ignis_residency_slot_table(r, layer)`: the layer's ignis_moe_slot table,
 //   what ignis_moe_experts_* read.
 // - `ignis_residency_plan_bytes`: its plan lines (ADR 0030).

@@ -13,7 +13,9 @@
 // then the head (the final mixer and lm_head) on the rows that are drawn from. Since GitHub #306's
 // decode fusion (fusion.h) each inject -- the MoE's with its combine -- is handed to the next mix,
 // which on a one-lane decode round applies it inside its own first launch, and a round's selection
-// is made inside residency's demand launch.
+// is made inside residency's demand launch. Since GitHub #856 a load that holds every expert on the
+// card runs neither the residency step nor its branch: its slot tables are fixed at the admission,
+// and the router's own launch selects (FlashNextModel::fixed_slots).
 //
 // A chunk is one lane of up to prefill_chunk_tokens tokens, run eagerly out of the handle's
 // scratch arena (at the full width, its forward as one captured graph: prefill_graph.h), its
@@ -45,6 +47,7 @@
 #include "ignis_seq_internal.h"
 #include "../moe_common.cuh"
 #include "../permitted_tokens.h"
+#include "../process_environment.h"
 #include "../step_internal.h"
 
 #include "ninfer/ops/rope.h"
@@ -579,9 +582,11 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     auto *logits = static_cast<float *>(fn.router_logits->p);
     // GitHub #306, step 5: a decode round's selection is made inside residency's demand launch
     // (the same ids and weights), and the lookahead runs the router's logits only (its selection
-    // was never read: the prefetch ranks the logits).
+    // was never read: the prefetch ranks the logits). GitHub #856: on a load whose slot tables are
+    // fixed (fn.fixed_slots) no step runs, in any call: the router selects, as a prompt chunk's
+    // always did (the same ids and weights a routed step writes), and the experts read the table.
     const bool routed = fused(Fusion::Route);
-    const bool select_in_step = routed && phase == IGNIS_RESIDENCY_DECODE;
+    const bool select_in_step = routed && phase == IGNIS_RESIDENCY_DECODE && !fn.fixed_slots;
     if (select_in_step ? ignis_moe_router_logits(&moe, x, static_cast<uint32_t>(rows), layer.moe.router, logits, stream) != 0
                        : ignis_moe_router(&moe, x, static_cast<uint32_t>(rows), layer.moe.router, ids, weights, logits,
                                           stream) != 0) {
@@ -592,7 +597,8 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     void *branch = nullptr;
     void **lookahead = l + 1 < g.layers ? &branch : nullptr;
     const auto layer_index = static_cast<uint32_t>(l);
-    if ((select_in_step ? ignis_residency_step_demand_routed(fn.residency, layer_index, phase, logits, ids, weights,
+    if (!fn.fixed_slots &&
+        (select_in_step ? ignis_residency_step_demand_routed(fn.residency, layer_index, phase, logits, ids, weights,
                                                              static_cast<uint32_t>(rows), stream, lookahead)
                         : ignis_residency_step_demand(fn.residency, layer_index, phase, ids,
                                                       static_cast<uint32_t>(rows), stream, lookahead)) != 0) {
@@ -836,6 +842,8 @@ uint32_t max_decode_lanes() {
                                          qsa::kMaxDecodeLanes}));
 }
 
+bool fixed_slots_switch() { return ignis::named_switch("IGNIS_FN_FIXED_SLOTS", true, {{"0", false}, {"1", true}}); }
+
 int32_t FlashNextModel::rows() const {
   return static_cast<int32_t>(std::max(prefill_chunk_tokens, decode_rows));
 }
@@ -1036,6 +1044,13 @@ int32_t finish_load(ignis_model &model, std::string *error) {
   }
   if (ignis_residency_check_router(fn.residency, moe.experts, moe.top_k) != 0) {
     *error = std::string("the expert residency does not fit the model: ") + ignis_residency_last_error();
+    return -1;
+  }
+  // GitHub #856: the residency is admitted before the model loads (flash_next.rs build_residency).
+  try {
+    fn.fixed_slots = fixed_slots_switch() && ignis_residency_slots_fixed(fn.residency) == 1;
+  } catch (const std::invalid_argument &e) {
+    *error = e.what();
     return -1;
   }
   model.hidden = static_cast<uint64_t>(g.hidden);
