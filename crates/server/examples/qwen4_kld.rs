@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! qwen4_kld --route prompt|decode|verify [--kv hq-e8-2b|bf16] [--lanes 1] [--drafts 7] [--rows 0]
-//!           [--sets test2048,long8192] [--expert-cache-gib 14]
+//!           [--sets test2048,long8192] [--expert-cache-gib 14] [--artifact PATH]
 //! ```
 //!
 //! - `prompt`: every window prefilled, every row a prefill's
@@ -28,20 +28,22 @@
 //! quality rule compares two builds' lines (1.05x KLD over the whole set,
 //! top-1 within 0.5 points, each domain reported).
 //!
-//! Machine-local: the artifact, its `references/` and its record in
+//! Machine-local: the artifact (`--artifact`, else the main container
+//! `artifact_in` finds), its `references/` and its record in
 //! `F:/ai/models/Qwen4-35B-A3B-ignis` or `IGNIS_QWEN4_DIR`, every expert on
 //! the card (14 GiB of expert cache, `--expert-cache-gib`) as the prompt
 //! route's runs held them on the RTX 5090.
 
+use std::path::PathBuf;
 use std::time::Instant;
 
-use ignis_artifact::packer::{sidecar_path, QWEN4_35B_A3B_ARTIFACT_FILE_NAME};
+use ignis_artifact::packer::sidecar_path;
 use ignis_bench::flash_next::kld::{self, KldReport};
 use ignis_bench::flash_next::references::{ConverterRecord, ReferenceSet};
 use ignis_bench::flash_next::{g1, run_set, run_set_writing, RowSink, SpanLogits, WritingRounds, WritingStep};
 use ignis_bench::oracle::Fixture;
 use ignis_core::flash_next::writing::{ForcedStep, ForcedWalk};
-use ignis_core::flash_next::{qwen4_dir, EngineOptions, FlashNextEngine};
+use ignis_core::flash_next::{artifact_in, qwen4_dir, EngineOptions, FlashNextEngine};
 use ignis_core::kv_format::KvFormat;
 use ignis_core::speculation::{FlashNextSpeculation, SpeculativeBackend};
 
@@ -64,6 +66,7 @@ struct Args {
     rows: u32,
     sets: Vec<String>,
     expert_cache_gib: u64,
+    artifact: Option<PathBuf>,
 }
 
 fn parse() -> Result<Args, String> {
@@ -75,6 +78,7 @@ fn parse() -> Result<Args, String> {
         rows: 0,
         sets: vec!["test2048".into(), "long8192".into()],
         expert_cache_gib: 14,
+        artifact: None,
     };
     let mut route = None;
     let mut it = std::env::args().skip(1);
@@ -94,6 +98,7 @@ fn parse() -> Result<Args, String> {
             "--drafts" => args.drafts = value()?.parse().map_err(|e| format!("--drafts: {e}"))?,
             "--rows" => args.rows = value()?.parse().map_err(|e| format!("--rows: {e}"))?,
             "--sets" => args.sets = value()?.split(',').map(str::to_string).collect(),
+            "--artifact" => args.artifact = Some(PathBuf::from(value()?)),
             "--expert-cache-gib" => {
                 args.expert_cache_gib = value()?.parse().map_err(|e| format!("--expert-cache-gib: {e}"))?
             }
@@ -191,7 +196,7 @@ fn main() {
         std::process::exit(2);
     });
     let dir = qwen4_dir();
-    let artifact = dir.join(QWEN4_35B_A3B_ARTIFACT_FILE_NAME);
+    let artifact = args.artifact.clone().unwrap_or_else(|| artifact_in(&dir));
     let references = dir.join("references");
     let work = dir.join("work").join("converter.json");
     let record =
@@ -227,6 +232,13 @@ fn main() {
     if args.route != Route::Prompt {
         let windows: Vec<String> = (1..=args.lanes as usize).map(|w| format!("{w}:{}", engine.forced_window(w))).collect();
         println!("=== window by width {}", windows.join(" "));
+        // A verify load's round of all its lanes at window 0 would be a plain round.
+        assert!(
+            args.route != Route::Verify || engine.forced_window(args.lanes as usize) > 0,
+            "--lanes {} at --rows {} verifies no draft (window 0): raise --rows",
+            args.lanes,
+            args.rows
+        );
         let eager = eager_widths(&engine, args.route).unwrap_or_else(|e| panic!("{e}"));
         assert!(
             eager.is_empty(),

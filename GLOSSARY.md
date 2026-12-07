@@ -2214,13 +2214,12 @@ phases ended with G5 (2026-09-14); an artifact or a route is now admitted by
 ADR 0082's gate: the KLD against BF16, DFlash2 on against off and the loop
 rate.
 
-**Prompt route** / **writing route** (of the KLD against BF16):
-The two ways the gate's KLD reads a model's logits on held-out text (GitHub
-#872, `docs/agents/testing/gate.md`). The prompt route reads every position by
-prefill; the writing route walks the text through decode and verify rounds as
-**teacher-forced rounds**, at one lane and at several, so a change to those
-rounds is held by the KLD too. Not the hq-e8-2b prompt route of prefill
-attention.
+**Writing route**:
+The way of the gate's KLD against BF16 that walks held-out text through decode
+and verify rounds as **teacher-forced rounds**, at one lane and at several, so
+a change to those rounds is held by the KLD too (GitHub #872,
+`docs/agents/testing/gate.md`). Beside it the prompt route reads every position
+by prefill: there, not the hq-e8-2b prompt route of prefill attention.
 
 **GPU profile**:
 The explicit test profile for GPU work: it requires the 5090 free and

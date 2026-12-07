@@ -41,7 +41,8 @@ impl FlashNextEngine {
     }
 
     /// Opens a walk of `openings.len()` lanes: lane `i`'s text so far,
-    /// `openings[i].0`, prefilled from position 0 on a fresh sequence, its
+    /// `openings[i].0`, prefilled from position 0 on a fresh sequence in one
+    /// chunk, as [`FlashNextEngine::span_logits`] reads a span of one, its
     /// draw pinned to the text's next token `openings[i].1` by a permitted
     /// set of that one id, and the logits row of its last position -- the
     /// prefill's, which no round reads -- into `rows`, `[lanes][vocab]`.
@@ -57,8 +58,8 @@ impl FlashNextEngine {
         let mut sequences = Vec::with_capacity(openings.len());
         let mut contexts = Vec::with_capacity(openings.len());
         for (lane, (&(text, next), row)) in openings.iter().zip(rows.chunks_exact_mut(vocab)).enumerate() {
-            if text.is_empty() {
-                return Err(format!("lane {lane}: an opening of no tokens"));
+            if text.is_empty() || text.len() > self.options.prefill_chunk_tokens as usize {
+                return Err(format!("lane {lane}: an opening of {} tokens, one prefill chunk at most", text.len()));
             }
             let mut seq = self.pool.alloc(self.options.max_context_tokens)?;
             let mut context = self.table.new_context();

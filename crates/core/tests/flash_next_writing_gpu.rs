@@ -6,7 +6,8 @@
 //!
 //! - lanes forced along their own greedy text, through plain rounds of two
 //!   lanes, read the logits their unforced rounds read, bit for bit, in BF16
-//!   KV and in hq-e8-2b;
+//!   KV and in hq-e8-2b, and the walk's opening prefill, its draw pinned,
+//!   reads the prompt's last row as the prompt route reads it;
 //! - lanes forced through verify rounds on a verify-only load, the text's
 //!   next tokens as their drafts, commit the text every round (the walk
 //!   fails where a round committed anything else) and read a finite row at
@@ -47,7 +48,9 @@ fn prompts() -> Vec<Vec<u32>> {
 }
 
 /// Each lane's greedy text from its prompt, and the logits row each round
-/// drew its next token from: `rows[lane][r]` drew `text[lane][r + 1]`.
+/// drew its next token from: round `r` emits `text[lane][r]` (the prefill
+/// drew the first), so `rows[lane][r]` drew `text[lane][r + 1]`, the last
+/// round's a token past the text.
 fn unforced(engine: &mut FlashNextEngine, prompts: &[Vec<u32>]) -> (Vec<Vec<u32>>, Vec<Vec<Vec<u16>>>) {
     let vocab = engine.vocab();
     let mut rows: Vec<Vec<Vec<u16>>> = vec![Vec::new(); prompts.len()];
@@ -61,7 +64,7 @@ fn unforced(engine: &mut FlashNextEngine, prompts: &[Vec<u32>]) -> (Vec<Vec<u32>
         .expect("the unforced run");
     for (lane, text) in texts.iter().enumerate() {
         assert_eq!(text.len(), TOKENS, "lane {lane} stopped early: {text:?}");
-        assert_eq!(rows[lane].len(), TOKENS - 1, "lane {lane}: a row per round");
+        assert_eq!(rows[lane].len(), TOKENS, "lane {lane}: a row per round");
     }
     (texts, rows)
 }
@@ -75,10 +78,27 @@ fn a_lane_forced_along_its_own_text_reads_its_unforced_rounds_logits_bit_for_bit
         assert_ne!(engine.graphs_ready() & 0b11, 0, "{kv_format:?}: no round graph: {:?}", engine.graph_error());
         let (texts, want) = unforced(&mut engine, &prompts);
         let vocab = engine.vocab();
+        let mut spans: Vec<Vec<u16>> = Vec::new();
+        for prompt in &prompts {
+            let mut last = vec![0u16; vocab];
+            engine
+                .span_logits(prompt, &mut |first, rows| {
+                    let end = first + rows.len() / vocab;
+                    if end == prompt.len() {
+                        last.copy_from_slice(&rows[rows.len() - vocab..]);
+                    }
+                    Ok(())
+                })
+                .expect("the prompt route");
+            spans.push(last);
+        }
         assert_eq!(engine.forced_window(2), 0, "a load without speculation runs plain rounds");
         let openings: Vec<(&[u32], u32)> = prompts.iter().zip(&texts).map(|(p, t)| (&p[..], t[0])).collect();
         let mut opening = vec![0u16; openings.len() * vocab];
         let mut walk = engine.forced_walk(&openings, &mut opening).expect("open the walk");
+        for (lane, got) in opening.chunks_exact(vocab).enumerate() {
+            assert!(got == &spans[lane][..], "{kv_format:?} lane {lane}: the opening's row is not the prompt route's");
+        }
         for r in 0..TOKENS - 1 {
             let steps: Vec<ForcedStep<'_>> = texts
                 .iter()
