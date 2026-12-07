@@ -245,7 +245,9 @@ pub const NONE_PROFILE: &str = "none";
 /// drafts 2 tokens, 1.65x speculation off at one lane, 1.44x at two and 1.22x at
 /// four; at eight lanes, which draft nothing, it costs 4-5%. It writes the
 /// recorded agent requests faster than the model's DFlash2 drafter (GitHub #817),
-/// so it stays the drafter, at the default row budget of 8.
+/// so it stays the drafter, at the default row budget of 8. DFlash2, where named,
+/// prices its rounds at those this build measured on the card (GitHub #890,
+/// `draft_round_costs: rtx5090`); the head keeps its column cost.
 ///
 /// `rtxpro6000` is the RTX PRO 6000 Blackwell series (Workstation, Max-Q,
 /// Server Edition: 96 GB each, sm_120, the 5090's architecture). Derived
@@ -416,7 +418,7 @@ const BUILT_IN: &str = r#"{
         "spec": {
             "qwen38": { "backend": "dflash2", "draft_tokens": 15, "shape_policy": "mixed" },
             "qwen38flashnext": { "decode_lanes": 3 },
-            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 2, "decode_lanes": 8 }
+            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 2, "decode_lanes": 8, "draft_round_costs": "rtx5090" }
         }
     },
     "rtxpro6000": {

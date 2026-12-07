@@ -30,6 +30,13 @@
 //! attention in its last bits: the state a lane's rounds leave is the one
 //! draft-free rounds of the same shapes leave, and since #838 of any shape.
 //!
+//! GitHub #890: a round of several lanes does not cost `1 + cost * lanes * k`
+//! on the RTX 5090: past the decode route's 8 rows it runs in launches of 8,
+//! a step in its time. A load that names the rounds measured there
+//! ([`RoundCosts`], `spec.draft_round_costs`) prices each window of each
+//! width at its measured time in place of the column cost: `sum_i E_i(k)`
+//! over `T(lanes, k)`, among the windows measured.
+//!
 //! Only what is verified changes: every draft is still the drafter's, and every
 //! committed token the target's. A round's width was ADR 0056's numerical
 //! class until GitHub #838 (its logits moved in their last bits with it);
@@ -48,11 +55,93 @@ use crate::speculation::FLASH_NEXT_DEFAULT_VERIFY_ROWS;
 /// How a DFlash2 load's rounds choose their draft length. The rule reads two
 /// settings, the cost of a verified draft column, at 0 every round verifying
 /// the width's whole window, as before #829, and (GitHub #869) the rows a
-/// round of several lanes is allotted within.
+/// round of several lanes is allotted within; and (GitHub #890) the rounds
+/// measured on the load's card, where it names them, which price the widths
+/// they hold in place of both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DraftLength {
     column_cost_milli: u32,
     rows: u32,
+    round_costs: Option<&'static RoundCosts>,
+}
+
+/// GitHub #890: what a DFlash2 verify round of Qwen4-35B-A3B costs, measured
+/// on a card at each width (lanes) and each window within 16 rows, in
+/// microseconds: the time the draft length divides a round's tokens by, in
+/// place of `1 + cost * lanes * k`. Only the ratios between a width's
+/// windows count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoundCosts {
+    /// `micros[lanes - 1][window - 1]`, each width's windows up to the widest
+    /// measured.
+    micros: &'static [&'static [u32]],
+}
+
+impl RoundCosts {
+    /// The RTX 5090's, on 0.11.3's writing route (GitHub #882):
+    /// `qwen4_dflash2_round_costs --shaped`, a DFlash2 load at 7 drafts under
+    /// row budgets of 8 and 16, hq-e8-2b, the drafter's whole block every
+    /// round and the verify at each window, each lane writing 128 tokens
+    /// after one of the converter's reference windows (1,536 tokens, code and
+    /// prose), the median round of each window after 4 warm-up rounds, the
+    /// mean of two passes' medians with no build on the host (within about
+    /// 1% of each other). Past 8 rows a round runs in launches of 8: two
+    /// lanes at 3 drafts (8 rows) 8.21 ms, at 4 (10 rows) 11.54.
+    pub const QWEN4_DFLASH2_RTX5090: RoundCosts = RoundCosts {
+        micros: &[
+            &[5141, 5658, 6071, 6578, 6899, 7252, 7548],
+            &[6582, 7477, 8212, 11536, 12122, 12791, 13455],
+            &[7865, 11796, 12787, 13916],
+            &[9398, 13544, 14831],
+        ],
+    };
+
+    /// The windows measured for a round of `lanes` lanes, from 1: each one's
+    /// time in microseconds; none at a width not measured.
+    pub fn windows(&self, lanes: usize) -> &'static [u32] {
+        lanes.checked_sub(1).and_then(|width| self.micros.get(width)).copied().unwrap_or(&[])
+    }
+}
+
+/// GitHub #890: the rounds a Qwen4-35B-A3B DFlash2 load's draft length
+/// prices a round at (`spec.draft_round_costs`): the column cost's, or the
+/// rounds measured on a card, which the card's profile names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DraftRoundCosts {
+    /// Every width at the column cost, `1 + cost * lanes * k`.
+    #[default]
+    Linear,
+    /// The RTX 5090's ([`RoundCosts::QWEN4_DFLASH2_RTX5090`]).
+    Rtx5090,
+}
+
+impl DraftRoundCosts {
+    /// The operator's spellings (`--spec-draft-round-costs`).
+    pub const NAMES: [&'static str; 2] = ["linear", "rtx5090"];
+
+    /// Parse the operator's spelling, naming every one on a refusal.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim() {
+            "linear" => Ok(Self::Linear),
+            "rtx5090" => Ok(Self::Rtx5090),
+            other => Err(format!("unknown draft round costs `{other}` (expected linear or rtx5090)")),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Linear => "linear",
+            Self::Rtx5090 => "rtx5090",
+        }
+    }
+
+    /// The measured rounds these name, none at the column cost.
+    pub fn table(&self) -> Option<&'static RoundCosts> {
+        match self {
+            Self::Linear => None,
+            Self::Rtx5090 => Some(&RoundCosts::QWEN4_DFLASH2_RTX5090),
+        }
+    }
 }
 
 impl DraftLength {
@@ -73,7 +162,7 @@ impl DraftLength {
     /// round that verifies none; 0 verifies every draft. Allotted within
     /// [`Self::DEFAULT_ROWS`].
     pub const fn new(column_cost_milli: u32) -> Self {
-        Self { column_cost_milli, rows: Self::DEFAULT_ROWS }
+        Self { column_cost_milli, rows: Self::DEFAULT_ROWS, round_costs: None }
     }
 
     /// This rule with a round's window allotted within `rows` rows
@@ -82,8 +171,20 @@ impl DraftLength {
         Self { rows, ..self }
     }
 
+    /// GitHub #890: this rule with the widths `round_costs` holds priced at
+    /// its measured rounds ([`DraftLength::allot`]), or every width at the
+    /// column cost with `None`.
+    pub const fn with_round_costs(self, round_costs: Option<&'static RoundCosts>) -> Self {
+        Self { round_costs, ..self }
+    }
+
     pub fn column_cost_milli(&self) -> u32 {
         self.column_cost_milli
+    }
+
+    /// The measured rounds this rule prices the widths they hold at, if any.
+    pub fn round_costs(&self) -> Option<&'static RoundCosts> {
+        self.round_costs
     }
 
     /// The rows a round is allotted within.
@@ -99,8 +200,9 @@ impl DraftLength {
     /// The drafts a lane verifies of those its drafter proposed, given the
     /// chances it stated for them, after a round of `lanes` lanes: at least one
     /// where there is one, and every one with the rule off, past one lane, or
-    /// with no chance stated. A round of several lanes allots its drafts
-    /// across them all ([`DraftLength::allot`]).
+    /// with no chance stated. At the column cost, whatever rounds the rule
+    /// names: a round allots its drafts across its lanes, a lane alone too,
+    /// at the measured rounds where it names them ([`DraftLength::allot`]).
     pub fn drafts(&self, chances: &[f32], proposed: usize, lanes: u32) -> usize {
         if !self.chooses() || lanes != 1 || proposed == 0 || chances.len() < proposed {
             return proposed;
@@ -148,6 +250,13 @@ impl DraftLength {
     /// column the round computes anyway. A lane alone is allotted what
     /// [`DraftLength::drafts`] gives it, within the rows; with the rule off, or a lane whose
     /// drafter stated no chance for its drafts, every lane keeps every draft.
+    ///
+    /// GitHub #890: at a width the rule's [`RoundCosts`] hold, a lane alone
+    /// among them, the window is the one that commits the most tokens a unit
+    /// of its measured round time, `sum_i E_i(k) / T(lanes, k)`, among the
+    /// windows measured: past 8 rows where the drafts pay for the step in a
+    /// round's time there, whatever [`DraftLength::rows`] says (the cap
+    /// stood for that step, which the column cost cannot see).
     pub fn allot(&self, lanes: &[Proposed<'_>]) -> Vec<usize> {
         let every: Vec<usize> = lanes.iter().map(|lane| lane.drafts).collect();
         let longest = every.iter().copied().max().unwrap_or(0);
@@ -172,11 +281,17 @@ impl DraftLength {
                 at
             })
             .collect();
-        let route = self.rows as usize;
-        let widest = (route / lanes.len()).saturating_sub(1).clamp(1, longest);
+        // GitHub #890: the rounds measured at this width, if the rule names them.
+        let measured = self.round_costs.map_or(&[][..], |costs| costs.windows(lanes.len()));
+        let widest = if measured.is_empty() {
+            (self.rows as usize / lanes.len()).saturating_sub(1).clamp(1, longest)
+        } else {
+            measured.len().min(longest)
+        };
+        let time = |k: usize| if measured.is_empty() { 1.0 + per_row * k as f64 } else { f64::from(measured[k - 1]) };
         let (mut best, mut best_rate) = (1, 0.0);
         for k in 1..=widest {
-            let rate = tokens.iter().map(|at| at[k]).sum::<f64>() / (1.0 + per_row * k as f64);
+            let rate = tokens.iter().map(|at| at[k]).sum::<f64>() / time(k);
             if rate > best_rate {
                 (best, best_rate) = (k, rate);
             }
@@ -348,6 +463,99 @@ mod tests {
         assert_eq!(narrower.allot(&[lane(&[1.0; 7]), lane(&[1.0; 7])]), [1, 1]);
         assert_eq!(narrower.allot(&[lane(&[1.0; 2]); 3]), [1; 3], "one draft a lane past the cap");
         assert_eq!(DraftLength::default().with_rows(8), DraftLength::default(), "8 is the default");
+    }
+
+    /// `lanes` lanes, each with these chances for its 7 drafts.
+    fn every(lanes: usize, chances: &'static [f32]) -> Vec<Proposed<'static>> {
+        vec![Proposed { drafts: chances.len(), chances }; lanes]
+    }
+
+    const SURE: [f32; 7] = [1.0; 7];
+    const UNSURE: [f32; 7] = [0.02; 7];
+
+    /// GitHub #890: priced at the rounds measured on the RTX 5090, a lane
+    /// alone chooses what the column cost chooses where the two agree (sure,
+    /// unsure and falling chances), and where the measured first columns
+    /// cost more than the column cost says, it stops one draft sooner on
+    /// even chances of 0.65 and goes one further on 0.75 (the worked choices of
+    /// #882's replay model, priced at the measured cells and at 0.075).
+    #[test]
+    fn a_lane_alone_chooses_by_the_measured_rounds() {
+        let measured = DraftLength::default().with_round_costs(Some(&RoundCosts::QWEN4_DFLASH2_RTX5090));
+        let linear = DraftLength::default();
+        for (chances, both) in [(&SURE, 7), (&UNSURE, 1), (&[0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3], 4)] {
+            assert_eq!(measured.allot(&every(1, chances)), [both], "{chances:?}");
+            assert_eq!(linear.allot(&every(1, chances)), [both], "{chances:?}");
+        }
+        assert_eq!(measured.allot(&every(1, &[0.65; 7])), [3]);
+        assert_eq!(linear.allot(&every(1, &[0.65; 7])), [4]);
+        assert_eq!(measured.allot(&every(1, &[0.75; 7])), [6]);
+        assert_eq!(linear.allot(&every(1, &[0.75; 7])), [5]);
+    }
+
+    /// GitHub #890: two to four lanes priced at the measured rounds go past
+    /// the decode route's 8 rows where the drafts pay for it, sure lanes to
+    /// the widest window measured (7, 4 and 3 drafts, 16, 15 and 16 rows), and
+    /// stay within them where the step past 8 rows costs more than the drafts
+    /// commit, where the column cost priced past them would go on (2 lanes at
+    /// 0.85: 3, not 6; 3 lanes at 0.75 and 4 at 0.7: 1, not 3 and 2). Lanes
+    /// sure of two drafts go to 3 at three and four lanes, past 8 rows.
+    #[test]
+    fn two_to_four_lanes_choose_by_the_measured_rounds_past_8_rows_where_they_pay() {
+        let measured = DraftLength::default().with_round_costs(Some(&RoundCosts::QWEN4_DFLASH2_RTX5090));
+        let past8 = DraftLength::default().with_rows(16);
+        assert_eq!(measured.allot(&every(2, &SURE)), [7; 2]);
+        assert_eq!(measured.allot(&every(3, &SURE)), [4; 3]);
+        assert_eq!(measured.allot(&every(4, &SURE)), [3; 4]);
+        assert_eq!(measured.allot(&every(2, &UNSURE)), [1; 2]);
+        assert_eq!(measured.allot(&every(4, &UNSURE)), [1; 4]);
+        assert_eq!(measured.allot(&every(2, &[0.85; 7])), [3; 2]);
+        assert_eq!(past8.allot(&every(2, &[0.85; 7])), [6; 2]);
+        assert_eq!(measured.allot(&every(3, &[0.75; 7])), [1; 3]);
+        assert_eq!(past8.allot(&every(3, &[0.75; 7])), [3; 3]);
+        assert_eq!(measured.allot(&every(4, &[0.7; 7])), [1; 4]);
+        assert_eq!(past8.allot(&every(4, &[0.7; 7])), [2; 4]);
+        let two_sure = &[0.97, 0.97, 0.4, 0.4, 0.4, 0.4, 0.4];
+        assert_eq!(measured.allot(&every(3, two_sure)), [3; 3]);
+        assert_eq!(measured.allot(&every(4, two_sure)), [3; 4]);
+        assert_eq!(DraftLength::default().allot(&every(4, two_sure)), [1; 4], "the column cost within 8 rows");
+    }
+
+    /// GitHub #890: the measured rounds choose within the drafts handed back,
+    /// the width's window under the row budget (3, 1 and 1 at two to four
+    /// lanes under 8 rows), and within the widest window measured (4 at three
+    /// lanes, whatever a wider budget hands back); five lanes and more, which
+    /// were not measured, and a lane count of none, keep the column cost
+    /// within its rows, and a column cost of 0 still verifies every draft.
+    #[test]
+    fn the_measured_rounds_choose_only_among_the_rounds_measured_and_handed_back() {
+        let measured = DraftLength::default().with_round_costs(Some(&RoundCosts::QWEN4_DFLASH2_RTX5090));
+        assert_eq!(measured.allot(&[lane(&[1.0; 3]); 2]), [3; 2]);
+        assert_eq!(measured.allot(&[lane(&[1.0; 1]); 3]), [1; 3]);
+        assert_eq!(measured.allot(&[lane(&[1.0; 1]); 4]), [1; 4]);
+        assert_eq!(measured.allot(&every(3, &SURE)), [4; 3], "no window past those measured");
+        assert_eq!(measured.allot(&[lane(&[1.0; 2]); 5]), [1; 5], "five lanes: the column cost within 8 rows");
+        assert_eq!(measured.with_rows(16).allot(&[lane(&[1.0; 2]); 5]), [2; 5]);
+        assert_eq!(measured.allot(&[]), Vec::<usize>::new());
+        let off = DraftLength::new(0).with_round_costs(Some(&RoundCosts::QWEN4_DFLASH2_RTX5090));
+        assert!(!off.chooses());
+        assert_eq!(off.allot(&every(2, &UNSURE)), [7; 2]);
+    }
+
+    /// GitHub #890: the table holds a round's time at every window measured
+    /// within 16 rows at one to four lanes, each window dearer than the one
+    /// before, and no other.
+    #[test]
+    fn the_measured_rounds_are_each_widths_windows_within_16_rows() {
+        let costs = RoundCosts::QWEN4_DFLASH2_RTX5090;
+        assert_eq!((1..=5).map(|lanes| costs.windows(lanes).len()).collect::<Vec<_>>(), [7, 7, 4, 3, 0]);
+        assert!(costs.windows(0).is_empty());
+        for lanes in 1..=4 {
+            let row = costs.windows(lanes);
+            assert!(row.windows(2).all(|pair| pair[0] < pair[1]), "{lanes} lanes: {row:?}");
+            assert!(lanes as usize * (row.len() + 1) <= 16);
+        }
+        assert_eq!(DraftLength::default().round_costs(), None, "the column cost unless a load names a table");
     }
 
     /// With the rule off, or a lane whose drafter stated no chance for its

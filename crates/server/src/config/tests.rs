@@ -2358,6 +2358,30 @@ fn the_draft_vocabulary_is_on_unless_turned_off() {
     assert!(err.contains("--spec-draft-vocab") && err.contains("sometimes"), "{err}");
 }
 
+/// GitHub #890: the rounds Qwen4-35B-A3B's draft length prices a round at are
+/// the column cost's (`linear`) unless named; the `rtx5090` profile names the
+/// rounds measured on its card (`rtx5090`) for Qwen4-35B-A3B, and no other
+/// profile names any. A value outside is refused naming the flag.
+#[test]
+fn the_draft_round_costs_are_the_column_costs_unless_the_rtx5090_profile_or_the_operator_names_measured_ones() {
+    use ignis_core::speculation::DraftRoundCosts::{Linear, Rtx5090};
+    let qwen4 = ModelFamily::Qwen4_35bA3b;
+    let costs = |flags: &[&str]| config(flags).for_family(qwen4).unwrap().draft_round_costs;
+    assert_eq!(costs(&["--profile", "rtx5090"]), Rtx5090);
+    assert_eq!(config(&["--profile", "rtx5090"]).draft_round_costs, Linear, "the profile names them for Qwen4-35B-A3B");
+    for profile in ["none", "rtx-16gb", "rtx-24gb", "rtxpro6000"] {
+        assert_eq!(costs(&["--profile", profile]), Linear, "{profile}");
+    }
+    assert_eq!(costs(&["--profile", "rtx5090", "--qwen435ba3b-spec-draft-round-costs", "linear"]), Linear);
+    assert_eq!(costs(&["--profile", "none", "--spec-draft-round-costs", "rtx5090"]), Rtx5090);
+    for raw in ["rtx4090", "measured"] {
+        let err = refused(&["--spec-backend", "dflash2", "--spec-draft-tokens", "7", "--spec-draft-round-costs", raw]);
+        assert!(err.contains("--spec-draft-round-costs") && err.contains(raw), "{err}");
+    }
+    let help = help_block("--spec-draft-round-costs");
+    assert!(help.contains("IGNIS_SPEC_DRAFT_ROUND_COSTS") && help.contains("default: linear"), "{help}");
+}
+
 /// With no window anywhere, not named and not a profile's (GitHub #733: a
 /// profile's window for the 27B is the unscoped backend's too).
 #[test]

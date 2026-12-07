@@ -569,14 +569,28 @@ column of a round is a row for each of them, so from 0.11.3 their round
 verifies the number of drafts that pays over all their drafts together, within
 what the row budget leaves each: two requests writing prose verify one draft
 each where the budget would let them verify three, and a request writing code
-beside them lends the round its longer drafts. Up to four requests at once a
-round stays within 8 rows, whatever the budget: past them a round takes about
-1.6 times the time of a round of 8 on the RTX 5090, and a wider window every
-round writes fewer tokens a second at two to four requests, even on code
+beside them lends the round its longer drafts. Past 8 rows a round takes about
+1.6 times the time of a round of 8 on the RTX 5090, a step in its time that the
+cost of a column does not see, and a wider window every round writes fewer
+tokens a second at two to four requests, even on code
 ([finding](../../findings/2026-12-06-qwen4-35b-a3bs-dflash2-round-cost-by-rows-across-lanes.md)).
-From 0.11.3 those 8 rows are a setting, `--spec-draft-length-rows` (2 to 32),
-for a card or a build where a wider round pays: a round stays within the row
-budget too, so a wider value counts beside a wider budget.
+So on the `rtx5090` profile a round of one to four requests is priced at the
+time measured on that card for as many requests and drafts
+(`--spec-draft-round-costs rtx5090`, the profile's): each round its requests
+verify the number of drafts that commits the most tokens for that time, past 8
+rows only where the drafts pay for the step. Past 8 rows needs a row budget
+past 8: `--qwen435ba3b-spec-draft-rows 16` lets two requests sure of their
+drafts verify up to 7 each, three up to 4 and four up to 3, where 8 rows leave
+them 3, 1 and 1; replayed on recorded rounds at those times, that writes more
+tokens a second than 8 rows at two to four requests, most on code. A request
+alone is priced so too: its first drafts cost the card a little more than the
+cost of a column says and its last ones less, so it may verify a draft fewer or
+one more than that cost would give it. Priced at the cost of a column (`--spec-draft-round-costs linear`, every
+other profile's), and from five requests on, a round stays within 8 rows,
+whatever the budget: from 0.11.3 those 8 rows are a setting,
+`--spec-draft-length-rows` (2 to 32), for a card or a build where a wider round
+pays, and a round stays within the row budget too, so a wider value counts
+beside a wider budget.
 From five requests on, a row budget of twice the requests or more
 (`--spec-draft-rows`, 10 at five, 16 at eight) still lets each verify one draft,
 10 to 16 rows a round, and `--spec-draft-column-cost 0` verifies every draft the
@@ -632,7 +646,9 @@ measured costs priced above the tokens it adds on prose and conversation
 ([finding](../../findings/2026-12-06-qwen4-35b-a3bs-dflash2-round-cost-by-rows-across-lanes.md));
 served four requests at once, it wrote 807 tokens a second against 770 with none
 and the head's 864
-([finding](../../findings/2026-12-06-qwen4-35b-a3bs-speed-at-the-end-of-810.md)). A row budget of 5 (`--qwen435ba3b-spec-draft-rows 5`) steps
+([finding](../../findings/2026-12-06-qwen4-35b-a3bs-speed-at-the-end-of-810.md)).
+A row budget of 16 lets the `rtx5090` profile's measured rounds give three and
+four requests up to 4 and 3 drafts each, where those pay. A row budget of 5 (`--qwen435ba3b-spec-draft-rows 5`) steps
 DFlash2 aside from three requests, at the price of at most 4 drafts a round for
 one request and 1 each for two, where 8 rows leave one request 7 and two
 requests 1 to 3. The head at its 2 drafts is faster than no drafting from one to
@@ -763,23 +779,26 @@ logged for it.
   (`--qwen38-spec-backend off`), and with no backend at all, every draft
   setting is ignored: the window, the head, the draft rule and the drafter's
   two settings, the shape options, the row budget and Qwen4-35B-A3B's column
-  and step costs, the draft length's rows and the draft vocabulary. A config file
+  and step costs, the draft length's rows and round costs and the draft
+  vocabulary. A config file
   keeps them, and a `PATCH` that turns speculation off leaves them there, so
   turning it back on runs them again.
 - **An MTP head.** Beside `--spec-backend mtp`, on any model, the settings
   only DFlash2 reads are ignored: the shortlist head, the draft rule, the
-  drafter's two settings and the shape options, and the column cost, the step
-  cost, the draft length's rows and the draft vocabulary but on Qwen4-35B-A3B,
-  whose head reads them all (the costs and the rows on its draft vocabulary
-  alone: with it off, the head ignores them). The head's own window counts,
+  drafter's two settings, the shape options and the draft length's round
+  costs, and the column cost, the step cost, the draft length's rows and the
+  draft vocabulary but on Qwen4-35B-A3B, whose head reads them all (the costs
+  and the rows on its draft vocabulary alone: with it off, the head ignores
+  them); its rounds keep the cost of a column on every profile. The head's own window counts,
   and a window past its range is still refused, except on a switch where a
   profile chose the head: `--spec-draft-tokens 10` for the 27B's DFlash2 leaves
   Qwen4-35B-A3B's head the window of its profile, and the log names the flag.
 - **The other model's drafter.** A setting only the 27B's DFlash2 reads is
   ignored on a Flash-Next or Qwen4-35B-A3B load, Qwen4-35B-A3B's DFlash2 among
   them, and on a switch to one, the row budget is ignored on the 27B, and
-  the column cost, the step cost, the draft length's rows and the draft
-  vocabulary on Flash-Next, whose head states no chance and has no list.
+  the column cost, the step cost, the draft length's rows and round costs and
+  the draft vocabulary on Flash-Next, whose head states no chance and has no
+  list.
 
 So a profile's DFlash2 settings beside `off` change nothing, and the effective
 configuration (`config print`, `GET /v1/config`) writes them as they resolved

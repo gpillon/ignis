@@ -608,6 +608,10 @@ pub struct Config {
     /// Qwen4-35B-A3B's draft length (`--spec-draft-length-rows`, GitHub
     /// #869): the rows a round is allotted within, 2..=32.
     pub draft_length_rows: u32,
+    /// Qwen4-35B-A3B's DFlash2 draft length (`--spec-draft-round-costs`,
+    /// GitHub #890): the rounds it prices a round at, the column cost's or
+    /// those measured on a card.
+    pub draft_round_costs: ignis_core::speculation::DraftRoundCosts,
     /// Qwen4-35B-A3B's draft vocabulary (`--spec-draft-vocab`, GitHub
     /// #869): off, both drafters score the whole head.
     pub draft_vocab: bool,
@@ -1695,6 +1699,7 @@ fn derive(
         draft_column_cost: s.spec.draft_column_cost,
         draft_step_cost: s.spec.draft_step_cost,
         draft_length_rows: s.spec.draft_length_rows,
+        draft_round_costs: s.spec.draft_round_costs,
         draft_vocab: s.spec.draft_vocab,
         decode_lanes: s.spec.decode_lanes,
         vision,

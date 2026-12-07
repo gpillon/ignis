@@ -268,6 +268,7 @@ async fn main() {
         draft_column_cost: _,
         draft_step_cost: _,
         draft_length_rows: _,
+        draft_round_costs: _,
         draft_vocab: _,
         decode_lanes: _,
         // Read by the load, through `start_options`.
