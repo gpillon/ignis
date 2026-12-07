@@ -287,6 +287,111 @@ pub fn includes_of(path: &str, source: &str) -> Vec<String> {
     includes
 }
 
+/// One CMake command: its name and its arguments, split on white space.
+type Command = (String, Vec<String>);
+
+/// The commands of a CMake file, comments dropped. An argument holds no
+/// space (none of the test list's does), and a parenthesis inside one (a
+/// generator expression's) is counted so the command ends at its own.
+fn commands(cmake: &str) -> Vec<Command> {
+    let text: String = cmake.lines().map(|line| line.split('#').next().unwrap_or("")).collect::<Vec<_>>().join("
+");
+    let mut commands = Vec::new();
+    let mut rest = text.as_str();
+    while let Some(open) = rest.find('(') {
+        let name = rest[..open].split_whitespace().last().unwrap_or("").to_ascii_lowercase();
+        let mut depth = 0;
+        let mut close = rest.len();
+        for (i, c) in rest[open..].char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = open + i;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let arguments = rest[open + 1..close].split_whitespace().map(str::to_owned).collect();
+        commands.push((name, arguments));
+        rest = rest.get(close + 1..).unwrap_or("");
+    }
+    commands
+}
+
+/// `${name}` replaced by each variable's value, its items joined with `;`.
+fn substitute(argument: &str, variables: &BTreeMap<String, Vec<String>>) -> String {
+    let mut out = argument.to_owned();
+    for (name, value) in variables {
+        out = out.replace(&format!("${{{name}}}"), &value.join(";"));
+    }
+    out
+}
+
+fn declare(commands: &[Command], variables: &mut BTreeMap<String, Vec<String>>, names: &mut BTreeSet<String>) {
+    let mut i = 0;
+    while i < commands.len() {
+        let (name, arguments) = &commands[i];
+        match name.as_str() {
+            "set" if !arguments.is_empty() => {
+                let value = arguments[1..].iter().map(|a| substitute(a, variables)).collect();
+                variables.insert(arguments[0].clone(), value);
+            }
+            "add_test" if arguments.len() >= 2 && arguments[0] == "NAME" => {
+                let test = substitute(&arguments[1], variables);
+                if !test.contains("${") {
+                    names.insert(test);
+                }
+            }
+            "foreach" if !arguments.is_empty() => {
+                let mut depth = 1;
+                let mut end = i + 1;
+                while end < commands.len() {
+                    match commands[end].0.as_str() {
+                        "foreach" => depth += 1,
+                        "endforeach" => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    end += 1;
+                }
+                let items: Vec<String> = match arguments.get(1).map(String::as_str) {
+                    Some("IN") if arguments.get(2).map(String::as_str) == Some("LISTS") => {
+                        arguments[3..].iter().flat_map(|list| variables.get(list).cloned().unwrap_or_default()).collect()
+                    }
+                    Some("IN") => arguments.get(3..).unwrap_or_default().to_vec(),
+                    _ => arguments[1..].to_vec(),
+                };
+                for item in items {
+                    variables.insert(arguments[0].clone(), vec![item]);
+                    declare(&commands[i + 1..end.min(commands.len())], variables, names);
+                }
+                i = end;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// The op tests (CTest's names) a `CMakeLists.txt` declares: each
+/// `add_test(NAME <name>`, once per item inside a `foreach(<var> IN ITEMS
+/// <item>...)` or `foreach(<var> IN LISTS <list>)`, with the `${<var>}` of
+/// the loop and of a `set(<var> <value>)` before it replaced. Every branch
+/// of an `if` counts, so a name a condition leaves out is still one.
+pub fn ctest_names(cmake: &str) -> Vec<String> {
+    let mut names = BTreeSet::new();
+    declare(&commands(cmake), &mut BTreeMap::new(), &mut names);
+    names.into_iter().collect()
+}
+
 /// What the manifest is checked against: the repository's files.
 #[derive(Clone, Debug, Default)]
 pub struct Tree {
@@ -356,10 +461,11 @@ pub fn check(manifest: &Manifest, tree: &Tree) -> Vec<String> {
             }
         }
     }
+    let op_tests = ctest_names(&tree.ctest_cmake);
     for (prefix, _) in &manifest.ctest {
         if prefix.is_empty() || !prefix.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
             problems.push(format!("ctest {prefix} is not a plain name prefix"));
-        } else if !tree.ctest_cmake.contains(prefix.as_str()) {
+        } else if !op_tests.iter().any(|name| name.starts_with(prefix.as_str())) {
             problems.push(format!("ctest {prefix} names no test of kernel/tests/CMakeLists.txt"));
         }
     }
@@ -469,6 +575,45 @@ ctest ^({})
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_op_tests_are_the_add_test_names_of_the_cmake_lists_its_foreach_loops_expanded() {
+        let cmake = "add_test(NAME ignis_kernel_op_tests COMMAND ignis_kernel_op_tests)
+set(ignis_vendored_op_tests
+  rmsnorm
+  # GitHub #177: a comment between the items.
+  dflash2_topk_walk
+)
+foreach(op IN LISTS ignis_vendored_op_tests)
+  set(target ignis_${op}_test)
+  add_executable(${target} test_${op}.cpp)
+  add_test(NAME ${target} COMMAND ${target})
+endforeach()
+foreach(q IN ITEMS q4 q5)
+  set(target ignis_kernel_${q}_linear_tests)
+  add_test(NAME ${target} COMMAND ${target})
+endforeach()
+if(IGNIS_SOMETHING)
+  foreach(name IN ITEMS trellis_decode
+      moe_block)
+    target_compile_definitions(ignis_kernel_${name}_test PRIVATE A=$<IF:$<CONFIG:Debug>,1,0>)
+    add_test(NAME ignis_kernel_${name}_test COMMAND ignis_kernel_${name}_test)
+  endforeach()
+endif()
+";
+        assert_eq!(
+            ctest_names(cmake),
+            [
+                "ignis_dflash2_topk_walk_test",
+                "ignis_kernel_moe_block_test",
+                "ignis_kernel_op_tests",
+                "ignis_kernel_q4_linear_tests",
+                "ignis_kernel_q5_linear_tests",
+                "ignis_kernel_trellis_decode_test",
+                "ignis_rmsnorm_test",
+            ]
+        );
+    }
 
     fn manifest(text: &str) -> Manifest {
         parse(text).unwrap_or_else(|e| panic!("{e}"))

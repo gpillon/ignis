@@ -65,6 +65,10 @@ area serving crates/server/src/api.rs crates/server/src/responses/** crates/serv
 area bench crates/bench/src/**
 
 # --- the op tests (CTest) each area's kernel paths run ------------------------
+# A prefix begins the names kernel/tests/CMakeLists.txt declares, its foreach
+# loops expanded. The vendored op tests (ignis_<op>_test) link the vendored
+# substrate alone, which no area claims: a change under kernel/vendor/ runs
+# every op test, and so does one to a source no line below covers.
 ctest ignis_kernel_flash_next_ fn
 ctest ignis_kernel_moe_ moe
 ctest ignis_kernel_residency_ residency
@@ -92,6 +96,10 @@ ctest ignis_kernel_gdn_ layers
 ctest ignis_kernel_w8_ layers
 ctest ignis_kernel_w4a4_ layers
 ctest ignis_kernel_nvfp4_ layers
+ctest ignis_kernel_bf16_linear layers
+ctest ignis_kernel_q4_linear layers
+ctest ignis_kernel_q5_linear layers
+ctest ignis_kernel_q6_linear layers
 ctest ignis_kernel_attn_input_proj layers
 ctest ignis_kernel_decode_graph_copies rounds
 ctest ignis_kernel_round_shape rounds
