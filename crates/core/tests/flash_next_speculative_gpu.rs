@@ -810,6 +810,50 @@ fn across_lanes_the_draft_length_leaves_the_state_draft_free_rounds_of_its_shape
     assert!(drift.is_empty(), "{} lane(s) parted from draft-free rounds at the width's window:\n{}", drift.len(), drift.join("\n"));
 }
 
+/// GitHub #869 (`spec.draft_length_rows`): two DFlash2 lanes at a 16-row
+/// budget (`spec.draft_rows`), the draft length allotting a round's window
+/// within the same 16 rows, keep the text as ADR 0056 holds every drafted
+/// round to: the drafter's rounds commit, bit for bit in BF16 KV, the text
+/// and leave the state of the same load's rounds with no drafts, and the same
+/// text up to the near-tie rule under hq-e8-2b; spec-off's up to the near-tie
+/// rule on both. The width's window there is 7 drafts a lane (two lanes of 8
+/// rows), the rule's up to it: rounds past the decode route's 8 rows, which
+/// run in launches of 8 (#838). Prints the rounds and the drafts verified.
+#[test]
+#[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its DFlash2 drafter"]
+fn two_dflash2_lanes_keep_the_text_with_the_draft_length_allotted_within_a_sixteen_row_budget() {
+    const DRAFTS: u32 = 7;
+    const ROWS: u32 = 16;
+    let Some(g1) = g1_prompts() else { return };
+    let prompts = g1[..2].to_vec();
+    for kv_format in [KvFormat::Bf16, KvFormat::HqE8_2b] {
+        let Some(mut engine) = dflash2_engine_rows(kv_format, DRAFTS, 2, ROWS) else { return };
+        engine.set_draft_length(DraftLength::default().with_rows(ROWS));
+        let speculation = engine.options().speculation.expect("speculation");
+        assert_eq!(speculation.window(2), DRAFTS, "{kv_format:?}: two lanes' window at {ROWS} rows");
+        assert_eq!(speculation.draft_length().rows(), ROWS, "{kv_format:?}: the draft length's rows");
+        let what = format!("{kv_format:?} DFlash2 two lanes, {ROWS} rows, the draft length within {ROWS}");
+        let none = run(&engine, &prompts, Some(&mut |_, _, _| Vec::new()));
+        let own = run(&engine, &prompts, None);
+        let drafted: Vec<&LaneRound> = own.rounds.iter().flatten().filter(|l| l.extent > 0).collect();
+        let verified = drafted.iter().map(|l| l.extent).sum::<u32>() as f64 / drafted.len().max(1) as f64;
+        let tokens: u32 = own.rounds.iter().flatten().map(|l| l.committed).sum();
+        println!("{what}: {} rounds for {tokens} tokens, {} lane rounds with drafts, {verified:.2} drafts verified a lane round", own.rounds.len(), drafted.len());
+        assert!(!drafted.is_empty(), "{what}: the drafter's drafts were never verified");
+        if kv_format == KvFormat::Bf16 {
+            assert_eq!(own.tokens, none.tokens, "{what}: the drafter's drafts changed the committed text");
+            for (lane, (p, q)) in own.probes.iter().zip(&none.probes).enumerate() {
+                assert_eq!(same_bits(p, q), 0, "{what}: lane {lane}'s state after the drafter's rounds is not none's");
+            }
+        } else {
+            assert_near_tie(&mut engine, &prompts, &none.tokens, &own.tokens, &format!("{what} drafter vs none"));
+        }
+        let off = engine.generate(&prompts, TOKENS).unwrap_or_else(|e| panic!("{what}: spec-off generate: {e}"));
+        assert_near_tie(&mut engine, &prompts, &off, &own.tokens, &format!("{what} spec-on vs spec-off"));
+        drop(engine);
+    }
+}
+
 /// GitHub #816 (#815's "a request that samples uses the fixed draft"): a lane
 /// that samples, at temperature 1 as the model's authors advise, verifies the
 /// DFlash2 drafter's fixed draft. The drafts a round hands it are the
