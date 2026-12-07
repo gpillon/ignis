@@ -548,6 +548,11 @@ images is 10 MiB larger for it. State a load with another drafter left, the MTP
 head's or none, is never read as DFlash2's, nor the reverse: that conversation
 reads its prompt again
 ([the KV cache and prompt reuse](kv-cache-and-prompt-reuse.md#when-reuse-misses)).
+So is state saved with another DFlash2 file: the drafter's identity includes its
+file's content hash (the load log's `ignis.runtime.dflash2` line and the `file`
+label of `ignis_speculative_drafter_info` show it), so a conversation saved
+before the file was rebuilt reads its prompt again, and its text is the text
+without drafting.
 
 **Several requests share the rounds.** Lanes share the round's verify rows
 ([the row budget](#the-row-budget)), so each drafts fewer tokens as requests

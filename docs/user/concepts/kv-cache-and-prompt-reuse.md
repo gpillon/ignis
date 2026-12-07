@@ -250,7 +250,14 @@ retained tokens:
   with the artifact's structural hash, the KV format and the drafter, and a
   mismatch is refused before any byte moves. On Qwen4-35B-A3B (from 0.11.3) a
   load that drafts with DFlash2 reads no state of a load that drafts with the
-  head or not at all, nor they its state.
+  head or not at all, nor they its state. Nor does it read the state of a load
+  of another DFlash2 file: the identity includes the drafter file's content
+  hash, so a conversation saved (in KV-RAM or on disk) with one file's drafter
+  window and resumed after the file was rebuilt, or replaced by another, is
+  prefilled again from its start. Its text is the text it would have been
+  without drafting, since the model verifies every draft; only the drafter's
+  window and the reuse of the saved prompt are lost. The same file reuses
+  everything as before.
 - **An image inside the matched part.** A prefix never ends inside an image; it
   walks back to before it, and an image's identity is part of the match. The
   prompt checkpoint at the opener still forms after a picture, even when a

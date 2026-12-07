@@ -170,6 +170,9 @@ pub struct FlashNextLeaf {
     /// to this artifact at open; the model points into it, and the pool keeps
     /// its window.
     dflash2: Option<ignis_core::flash_next_dflash2::Dflash2Drafter>,
+    /// GitHub #870: that drafter's file's content hash, part of the blob
+    /// identity: a rebuilt file is a new drafter. `None` with no DFlash2 drafter.
+    dflash2_hash: Option<ArtifactHash>,
     /// When the staging ring is lent to the expert cache and handed back
     /// (`vram.expert_lend`): `None` on a load that lends nothing. Under the
     /// engine's one lock, as every step.
@@ -254,6 +257,7 @@ impl FlashNextLeaf {
             Some(SpeculativeBackend::Mtp | SpeculativeBackend::VerifyOnly) | None => None,
         };
         log_load_phase("dflash2", start.elapsed());
+        let dflash2_hash = dflash2.as_ref().map(|drafter| ArtifactHash::from_bytes(drafter.content_hash()));
 
         let start = Instant::now();
         let table = NgramTable::from_cached_artifact(
@@ -286,6 +290,7 @@ impl FlashNextLeaf {
             mtp,
             tower,
             dflash2,
+            dflash2_hash,
             lending,
             weights,
         })
@@ -931,6 +936,7 @@ impl StepLeaf for FlashNextLeaf {
             self.artifact_hash,
             self.options.kv_format,
             self.options.speculation,
+            self.dflash2_hash,
             self.layout_version.get().copied().unwrap_or(0),
         )
     }

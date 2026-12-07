@@ -246,6 +246,10 @@ ignis_retained_state_hits_total{tier="tape",kind="prefix"} 1
       expect(named.unknown).toEqual([]);
       expect(named.speculation?.drafter).toBe(drafter);
     }
+    // GitHub #870: and its file's hash, in `file`, as the same sample.
+    const filed = shapes('ignis_speculative_drafter_info{drafter="dflash2",file="0123456789abcdef"} 1');
+    expect(filed.unknown).toEqual([]);
+    expect(filed.speculation?.drafter).toBe("dflash2");
     expect(shapes('ignis_speculative_drafter_info{drafter="medusa"} 1').unknown).toHaveLength(1);
     expect(shapes('ignis_speculative_drafter_info{drafter="medusa"} 1').speculation?.drafter).toBeNull();
   });

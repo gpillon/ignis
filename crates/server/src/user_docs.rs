@@ -368,6 +368,7 @@ const ACTIVATIONS: &[Activation] = &[
         activate: |m| {
             m.set_load_reservations(LoadReservations {
                 drafter: Some(ignis_core::SpeculativeBackend::Mtp),
+                drafter_file: None,
                 ..LoadReservations::none()
             })
         },

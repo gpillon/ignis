@@ -58,7 +58,7 @@ a feature most servers never use. Such a family is absent until its first event:
 is the normal one, and its permanent zeros on every scrape would be clutter that says nothing. The families of one
 model or of an optional tier (Flash-Next's, KV-disk's) render only on a load that has them, and so does the label
 value that is the tier's on families every load has, `tier="disk"` on the retained-state families. A load that
-drafts names its drafter from its start (`ignis_speculative_drafter_info`, `dflash2` or `mtp`): the speculative
+drafts names its drafter from its start (`ignis_speculative_drafter_info`, `dflash2` or `mtp`, with a `file` label, the drafter file's hash, where the drafter is a file of its own): the speculative
 counters sum every load of the process, and the name says which drafter the loaded model's rounds are. The plan's lines
 (`ignis_vram_reserved_bytes`) and the image model's condition-budget gauge are exported on every load, 0 for a line or
 a budget the load does not have: a memory gauge's zero is a reading. Once a family is there, every series of it

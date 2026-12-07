@@ -792,7 +792,8 @@ function inContract(family: string, s: Sample): boolean {
     case SPEC_FAMILIES.shapeRounds:
       return (s.labels.shape === "base" || s.labels.shape === "extended" || s.labels.shape === "mixed") && Object.keys(s.labels).length === 1;
     case SPEC_FAMILIES.drafterInfo:
-      return oneOf(DRAFTERS, s.labels.drafter) && Object.keys(s.labels).length === 1;
+      // GitHub #870: a drafter that is a file of its own names it, in `file`.
+      return oneOf(DRAFTERS, s.labels.drafter) && Object.keys(s.labels).every((key) => key === "drafter" || key === "file");
     case SPEC_FAMILIES.positionDrafted:
     case SPEC_FAMILIES.positionAccepted: {
       const position = Number(s.labels.position);

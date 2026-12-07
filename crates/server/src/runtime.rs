@@ -1741,6 +1741,7 @@ pub fn qwen27b_load(
         draft_positions: shape.speculation.map_or(0, |s| s.draft_positions()),
         // GitHub #815: and the drafter it runs, for `/metrics` to name.
         drafter,
+        drafter_file: None,
     };
     Ok((sched, reserved, shape, adapted.steps))
 }
@@ -2239,6 +2240,8 @@ pub(crate) fn flash_next_load(
         flash_next: Some(counters),
         draft_positions: speculation.map_or(0, |s| s.draft_positions()),
         drafter: backend,
+        // GitHub #870: and the file of the drafter it bound, from the identity its pool holds.
+        drafter_file: sched.checkpoint_pool().identity().drafter_file,
     };
     Ok((sched, reserved, shape))
 }

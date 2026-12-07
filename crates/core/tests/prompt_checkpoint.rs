@@ -1198,6 +1198,51 @@ fn a_checkpoint_of_one_drafter_is_refused_by_the_others_and_the_turn_is_prefille
     }
 }
 
+/// GitHub #870: a checkpoint belongs to one drafter file. Taken by a load
+/// whose DFlash2 drafter is one file, it is refused, by the drafter, by a load
+/// of a rebuilt file, and the turn after it is prefilled again from its first
+/// token, standing on nothing: its text is the text without drafting. A load
+/// of the same file stands on it, as before.
+#[test]
+fn a_checkpoint_taken_with_one_drafter_file_is_not_restored_by_a_rebuilt_one() {
+    use ignis_core::speculation::FlashNextSpeculation;
+    let of = |file: u8| {
+        BlobIdentity::of_flash_next_load(
+            ArtifactHash::from_bytes([7; 32]),
+            KvFormat::Bf16,
+            Some(FlashNextSpeculation::new(SpeculativeBackend::Dflash2, 7, 0).unwrap()),
+            Some(ArtifactHash::from_bytes([file; 32])),
+            0x103,
+        )
+    };
+    let compute = Arc::new(MockCompute::with_blob_identity(of(1)));
+    let mut sched = scheduler(compute.clone(), config());
+    sched.submit(turn_n(), RequestClass::Interactive).unwrap();
+    run_to_idle(&mut sched);
+    let header = sched.checkpoint_pool().entries().first().expect("turn N left a checkpoint").header();
+
+    // The same file: the turn after it resumes from the checkpoint.
+    let same = sched.submit(turn_n_plus_1(), RequestClass::Interactive).unwrap();
+    let events = run_to_idle(&mut sched);
+    assert_eq!(reuses(&events, same), vec![(ReuseSource::Device, 37, 1)], "the same drafter file reuses");
+    assert_eq!(chunk_widths(&compute, same).iter().sum::<usize>(), 23, "only the new tokens");
+
+    // A rebuilt file: refused by the drafter, and every token prefilled again.
+    let rebuilt_compute = Arc::new(MockCompute::with_blob_identity(of(2)));
+    let mut rebuilt = scheduler(rebuilt_compute.clone(), config());
+    let refused = rebuilt.checkpoint_pool().accepts(&header).expect_err("a rebuilt drafter file");
+    assert_eq!(refused.field, IdentityField::Drafter, "{refused}");
+    let later = rebuilt.submit(turn_n_plus_1(), RequestClass::Interactive).unwrap();
+    let events = run_to_idle(&mut rebuilt);
+    assert!(reuses(&events, later).is_empty(), "nothing to stand on");
+    assert_eq!(chunk_widths(&rebuilt_compute, later).iter().sum::<usize>(), 60, "every token prefilled again");
+    assert_eq!(
+        scheduler(Arc::new(MockCompute::with_blob_identity(of(1))), config()).checkpoint_pool().accepts(&header),
+        Ok(()),
+        "a load of the same file accepts it"
+    );
+}
+
 #[test]
 fn a_spilled_checkpoint_returns_its_pages_to_the_pool() {
     let compute = Arc::new(MockCompute::with_sections(crate::sections()));

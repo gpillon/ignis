@@ -148,6 +148,10 @@ pub struct LoadReservations {
     /// The drafter this load runs (GitHub #815), `None` on a load with no
     /// speculation: `ignis_speculative_drafter_info` names it.
     pub drafter: Option<ignis_core::SpeculativeBackend>,
+    /// GitHub #870: the content hash of the drafter's file where the drafter
+    /// is a file of its own (DFlash2 on Flash-Next's program), `None` where
+    /// it is not: `ignis_speculative_drafter_info` names it in `file`.
+    pub drafter_file: Option<ignis_core::ArtifactHash>,
 }
 
 impl LoadReservations {
@@ -171,6 +175,7 @@ impl LoadReservations {
             flash_next: None,
             draft_positions: 0,
             drafter: None,
+            drafter_file: None,
         }
     }
 
@@ -853,6 +858,9 @@ pub struct Metrics {
     /// The loaded model's drafter (GitHub #815), its
     /// [`ignis_core::SpeculativeBackend::abi_code`]; 0 with none.
     spec_drafter: AtomicU64,
+    /// GitHub #870: the first eight bytes of that drafter's file hash (the
+    /// identity's own spelling), 0 where it has no file of its own.
+    spec_drafter_file: AtomicU64,
     /// Per [`TokenizeRoute::ALL`] (GitHub #285). Absent from the exposition
     /// until one of them moves. Counts calls, not requests of the lifecycle
     /// above: a counting route never enters the scheduler.
@@ -1073,6 +1081,7 @@ impl Metrics {
             spec_accepted_at: std::array::from_fn(|_| AtomicU64::new(0)),
             spec_positions: AtomicU64::new(u64::from(ignis_core::speculation::MIN_DRAFT_POSITIONS)),
             spec_drafter: AtomicU64::new(0),
+            spec_drafter_file: AtomicU64::new(0),
             tokenize_calls: Default::default(),
             locates: Default::default(),
             image_jobs: Default::default(),
@@ -1482,6 +1491,10 @@ impl Metrics {
         self.kv_disk_capacity_bytes.store(reserved.kv_disk_bytes.unwrap_or(0), Ordering::Relaxed);
         self.spec_positions.fetch_max(u64::from(reserved.draft_positions), Ordering::Relaxed);
         self.spec_drafter.store(reserved.drafter.map_or(0, |d| d.abi_code() as u64), Ordering::Relaxed);
+        self.spec_drafter_file.store(
+            reserved.drafter_file.map_or(0, |h| u64::from_be_bytes(h.as_bytes()[..8].try_into().expect("eight bytes"))),
+            Ordering::Relaxed,
+        );
     }
 
     /// Nothing is loaded (spec model-switch/02: the idle clock unloaded the
@@ -2025,7 +2038,15 @@ impl Metrics {
         {
             let name = "ignis_speculative_drafter_info";
             declare(&mut out, name, "gauge", "The drafter the loaded model runs, by name (dflash2 or mtp), with value 1.");
-            let _ = writeln!(out, "{name}{{drafter=\"{}\"}} 1", backend.as_str());
+            // GitHub #870: a drafter that is a file of its own names the file, as the load log does.
+            match read(&self.spec_drafter_file) {
+                0 => {
+                    let _ = writeln!(out, "{name}{{drafter=\"{}\"}} 1", backend.as_str());
+                }
+                file => {
+                    let _ = writeln!(out, "{name}{{drafter=\"{}\",file=\"{file:016x}\"}} 1", backend.as_str());
+                }
+            }
         }
         let rounds = read(&self.spec_rounds);
         if rounds > 0 {
@@ -2552,6 +2573,15 @@ mod tests {
             assert_eq!(value(&text, "ignis_speculative_drafter_info", &format!("drafter=\"{name}\"")), "1");
             assert_eq!(text.lines().filter(|line| line.starts_with("ignis_speculative_drafter_info{")).count(), 1, "{text}");
         }
+        // GitHub #870: a drafter that is a file of its own names the file by the hash its identity holds.
+        let file = ignis_core::ArtifactHash::from_bytes([0xAB; 32]);
+        metrics.set_load_reservations(LoadReservations {
+            drafter: Some(SpeculativeBackend::Dflash2),
+            drafter_file: Some(file),
+            ..LoadReservations::none()
+        });
+        let text = metrics.render();
+        assert_eq!(value(&text, "ignis_speculative_drafter_info", &format!("drafter=\"dflash2\",file=\"{file}\"")), "1");
         metrics.set_load_reservations(LoadReservations::none());
         assert!(!metrics.render().contains("ignis_speculative_drafter_info"), "a load that drafts with none");
         metrics.set_load_reservations(LoadReservations { drafter: Some(SpeculativeBackend::Dflash2), ..LoadReservations::none() });
@@ -2698,6 +2728,7 @@ mod tests {
             flash_next: None,
             draft_positions: 0,
             drafter: None,
+            drafter_file: None,
         }
     }
 
@@ -3162,6 +3193,7 @@ mod tests {
             flash_next: None,
             draft_positions: 0,
             drafter: None,
+            drafter_file: None,
         });
 
         let text = metrics.render();

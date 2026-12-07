@@ -118,13 +118,27 @@ impl Dflash2Drafter {
             Ok((view.bytes, view.base as *const c_void, scales))
         })?;
         // hotpath-lint-allow: one line per model load.
-        tracing::info!(name: "ignis.runtime.dflash2", device_bytes = opened.device_bytes(), "{}", opened.describe());
+        tracing::info!(
+            name: "ignis.runtime.dflash2",
+            device_bytes = opened.device_bytes(),
+            file_hash = %crate::identity::ArtifactHash::from_bytes(opened.reader.content_hash()),
+            "{}",
+            opened.describe()
+        );
         Ok(Self { load, opened, artifact, device })
     }
 
     /// What was opened: its geometry, its plan, what it reads.
     pub fn opened(&self) -> &Opened {
         &self.opened
+    }
+
+    /// GitHub #870: the content hash of the drafter's file, which the file's
+    /// index records: reading it costs nothing at load (hashing the file's
+    /// ~224 MB would take its read). It is the drafter's identity beside the
+    /// window it is bound with.
+    pub fn content_hash(&self) -> [u8; 32] {
+        self.opened.reader.content_hash()
     }
 
     /// What a load hands the leaf of it, placed on the device.

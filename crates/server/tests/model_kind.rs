@@ -259,6 +259,7 @@ async fn metrics_the_tokenize_routes_and_the_models_list_answer_with_the_image_m
         flash_next: None,
         draft_positions: 0,
         drafter: None,
+        drafter_file: None,
     };
     let server = implicit_on(&loader, "mock-a", &["mock-a", IMAGE]).with_metrics().with_load_reservations(reserved);
     let (app, metrics) = (server.app(), server.metrics_app().expect("metrics are on"));
@@ -318,6 +319,7 @@ fn text_reservations() -> ignis_server::metrics::LoadReservations {
         flash_next: None,
         draft_positions: 0,
         drafter: None,
+        drafter_file: None,
     }
 }
 

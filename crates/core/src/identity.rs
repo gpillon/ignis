@@ -142,6 +142,13 @@ pub struct BlobIdentity {
     /// is not part of it (GitHub #576): it decides how a round drafts and
     /// accepts, and leaves the state a round writes as it was.
     pub drafter: Option<Speculation>,
+    /// GitHub #870: the content hash of the drafter's file, for a drafter
+    /// that keeps state of its own in every slot and is a file of its own
+    /// (DFlash2's), else `None`. A rebuilt file is a new drafter whose window
+    /// the old file's blob does not fit, though it names the same drafter and
+    /// window: the state is refused by the drafter, and the turn after it is
+    /// prefilled again, its text the text without drafting.
+    pub drafter_file: Option<ArtifactHash>,
 }
 
 impl BlobIdentity {
@@ -159,6 +166,7 @@ impl BlobIdentity {
         kv_format: KvFormat::HqE8_2b,
         layout_version: 0,
         drafter: None,
+        drafter_file: None,
     };
 
     /// The identity of state produced by a load of `artifact` under
@@ -179,6 +187,7 @@ impl BlobIdentity {
             kv_format,
             layout_version,
             drafter: drafter.map(|spec| spec.with_draft_rule(DraftRule::Fixed, DrafterSampling::default())),
+            drafter_file: None,
         }
     }
 
@@ -190,17 +199,22 @@ impl BlobIdentity {
     /// layer of every KV page, which the leaf's own geometry check refuses
     /// across loads, and a verify-only load keeps none. So a DFlash2 load
     /// reads no state of another drafter's load, nor another its state.
+    /// GitHub #870: and none of a drafter file other than its own, named by
+    /// `drafter_file`, the content hash of the file the load bound.
     pub fn of_flash_next_load(
         artifact: ArtifactHash,
         kv_format: KvFormat,
         speculation: Option<FlashNextSpeculation>,
+        drafter_file: Option<ArtifactHash>,
         layout_version: u32,
     ) -> Self {
         let drafter = speculation.filter(|s| s.backend() == SpeculativeBackend::Dflash2).map(|s| {
             Speculation::new(s.backend(), s.draft_tokens())
                 .expect("a Flash-Next speculation's window passed the same backend's range")
         });
-        Self::of_load(artifact, kv_format, drafter, layout_version)
+        let mut identity = Self::of_load(artifact, kv_format, drafter, layout_version);
+        identity.drafter_file = drafter.and(drafter_file);
+        identity
     }
 
     /// Whether state carrying `blob`'s identity may be written into a sequence
@@ -217,7 +231,7 @@ impl BlobIdentity {
             IdentityField::KvFormat
         } else if self.layout_version != blob.layout_version {
             IdentityField::LayoutVersion
-        } else if self.drafter != blob.drafter {
+        } else if self.drafter != blob.drafter || self.drafter_file != blob.drafter_file {
             IdentityField::Drafter
         } else {
             return Ok(());
@@ -237,7 +251,13 @@ impl BlobIdentity {
             IdentityField::LayoutVersion => self.layout_version.to_string(),
             IdentityField::Drafter => match self.drafter {
                 None => "none".to_string(),
-                Some(spec) => format!("{} window {}", spec.backend().as_str(), spec.draft_tokens()),
+                Some(spec) => {
+                    let window = format!("{} window {}", spec.backend().as_str(), spec.draft_tokens());
+                    match self.drafter_file {
+                        Some(file) => format!("{window} file {file}"),
+                        None => window,
+                    }
+                }
             },
         }
     }
@@ -252,7 +272,7 @@ pub enum IdentityField {
     KvFormat,
     /// The leaf's blob layout version.
     LayoutVersion,
-    /// The drafter's presence or its draft window.
+    /// The drafter's presence, its draft window or (GitHub #870) its file.
     Drafter,
 }
 
@@ -1080,6 +1100,7 @@ mod tests {
                 artifact(4),
                 KvFormat::HqE8_2b,
                 backend.map(|b| FlashNextSpeculation::new(b, 7, 0).unwrap()),
+                Some(artifact(9)),
                 0x103,
             )
         };
@@ -1091,12 +1112,43 @@ mod tests {
             assert_eq!(blob, plain, "{other:?} names no drafter");
             let refused = drafting.accepts(&blob).expect_err("a blob of another drafter");
             assert_eq!(refused.field, IdentityField::Drafter, "{refused}");
-            assert_eq!((refused.expected.as_str(), refused.found.as_str()), ("dflash2 window 7", "none"));
+            assert_eq!((refused.expected.as_str(), refused.found.as_str()), (format!("dflash2 window 7 file {}", artifact(9)).as_str(), "none"));
             assert_eq!(blob.accepts(&drafting).expect_err("the drafter's blob").field, IdentityField::Drafter);
         }
         let the_27b = BlobIdentity::of_load(artifact(27), KvFormat::HqE8_2b, Some(dflash2(7)), 6);
         assert_eq!(drafting.accepts(&the_27b).expect_err("the 27B's drafter").field, IdentityField::Artifact);
         assert_eq!(drafting.accepts(&drafting), Ok(()));
+    }
+
+    /// GitHub #870: a DFlash2 load's drafter is its file's content too. State
+    /// taken with one file is refused by the load of a rebuilt one, by the
+    /// drafter, both sides spelled with the file; the same file restores it;
+    /// and a load that names no drafter names no file whatever it is given.
+    #[test]
+    fn a_rebuilt_drafter_file_is_a_new_drafter_identity() {
+        use crate::speculation::FlashNextSpeculation;
+        let load = |backend: SpeculativeBackend, file: Option<ArtifactHash>| {
+            BlobIdentity::of_flash_next_load(
+                artifact(4),
+                KvFormat::HqE8_2b,
+                Some(FlashNextSpeculation::new(backend, 7, 0).unwrap()),
+                file,
+                0x103,
+            )
+        };
+        let old = load(SpeculativeBackend::Dflash2, Some(artifact(1)));
+        let rebuilt = load(SpeculativeBackend::Dflash2, Some(artifact(2)));
+        assert_eq!(old.accepts(&load(SpeculativeBackend::Dflash2, Some(artifact(1)))), Ok(()), "the same file");
+        let refused = old.accepts(&rebuilt).expect_err("a blob of a rebuilt drafter file");
+        assert_eq!(refused.field, IdentityField::Drafter, "{refused}");
+        assert_eq!(
+            (refused.expected.as_str(), refused.found.as_str()),
+            (format!("dflash2 window 7 file {}", artifact(1)).as_str(), format!("dflash2 window 7 file {}", artifact(2)).as_str())
+        );
+        assert_eq!(rebuilt.accepts(&old).expect_err("and the other way").field, IdentityField::Drafter);
+        let mtp = load(SpeculativeBackend::Mtp, Some(artifact(1)));
+        assert_eq!(mtp.drafter_file, None, "an MTP load names no drafter file");
+        assert_eq!(mtp, load(SpeculativeBackend::Mtp, Some(artifact(2))));
     }
 
     #[test]
