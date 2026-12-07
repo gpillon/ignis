@@ -818,7 +818,8 @@ fn across_lanes_the_draft_length_leaves_the_state_draft_free_rounds_of_its_shape
 /// text up to the near-tie rule under hq-e8-2b; spec-off's up to the near-tie
 /// rule on both. The width's window there is 7 drafts a lane (two lanes of 8
 /// rows), the rule's up to it: rounds past the decode route's 8 rows, which
-/// run in launches of 8 (#838). Prints the rounds and the drafts verified.
+/// run in launches of 8 (#838). Prints the rounds, the drafts verified and
+/// the rounds past 8 rows, which the rule's chances decide (not held).
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its DFlash2 drafter"]
 fn two_dflash2_lanes_keep_the_text_with_the_draft_length_allotted_within_a_sixteen_row_budget() {
@@ -838,7 +839,14 @@ fn two_dflash2_lanes_keep_the_text_with_the_draft_length_allotted_within_a_sixte
         let drafted: Vec<&LaneRound> = own.rounds.iter().flatten().filter(|l| l.extent > 0).collect();
         let verified = drafted.iter().map(|l| l.extent).sum::<u32>() as f64 / drafted.len().max(1) as f64;
         let tokens: u32 = own.rounds.iter().flatten().map(|l| l.committed).sum();
-        println!("{what}: {} rounds for {tokens} tokens, {} lane rounds with drafts, {verified:.2} drafts verified a lane round", own.rounds.len(), drafted.len());
+        // Two lanes pass the decode route's 8 rows from 4 drafts a lane up.
+        let rows = |round: &Vec<LaneRound>| round.len() as u32 * (round.iter().map(|l| l.extent).max().unwrap_or(0) + 1);
+        let past_eight = own.rounds.iter().filter(|round| rows(round) > 8).count();
+        println!(
+            "{what}: {} rounds for {tokens} tokens, {} lane rounds with drafts, {verified:.2} drafts verified a lane round, {past_eight} rounds past 8 rows",
+            own.rounds.len(),
+            drafted.len()
+        );
         assert!(!drafted.is_empty(), "{what}: the drafter's drafts were never verified");
         if kv_format == KvFormat::Bf16 {
             assert_eq!(own.tokens, none.tokens, "{what}: the drafter's drafts changed the committed text");
