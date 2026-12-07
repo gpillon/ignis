@@ -3972,6 +3972,19 @@ extern "C" int32_t ignis_flash_next_round_graphs(const struct ignis_model *model
   return 0;
 }
 
+// GitHub #878: a Flash-Next program load's prompt chunk graphs: what they did, then the switch.
+extern "C" int32_t ignis_flash_next_prefill_graphs(struct ignis_model *model, int32_t on,
+                                                   struct ignis_prefill_graph_stats *out) {
+  if (model == nullptr || !model->flash_next) {
+    set_error("ignis_flash_next_prefill_graphs: the 27B's chunks are not the program's");
+    return -1;
+  }
+  ignis::flash_next::PrefillGraphs &graphs = model->flash_next->prefill_graphs;
+  if (out != nullptr) graphs.stats(out);
+  if (on >= 0) graphs.set_on(on != 0);
+  return 0;
+}
+
 // GitHub #586 (spec #287): a **repair** of a sequence's pending token -- the
 // contract is in ignis_step.h. Fail-closed everywhere: a repair it cannot make
 // exactly is refused with the sequence as it was, never approximated.

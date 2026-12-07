@@ -362,6 +362,45 @@ pub struct IgnisLaunchWait {
     pub worked_nanos: [u64; IGNIS_LAUNCH_KINDS],
 }
 
+/// 1:1 with `struct ignis_prefill_graph_stats` (GitHub #878): what a
+/// Flash-Next program load's prompt chunk graphs did since the load, read
+/// back by `step::flash_next_prefill_graphs`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct IgnisPrefillGraphStats {
+    pub graphed: u64,
+    pub instantiated: u64,
+    pub updated: u64,
+    pub failed: u64,
+    pub exec_bytes: u64,
+    pub peak_exec_bytes: u64,
+    pub capture_nanos: u64,
+    pub update_nanos: u64,
+    pub instantiate_nanos: u64,
+    pub on: u32,
+    pub slots: u32,
+    pub off_reason: [u8; 256],
+}
+
+impl Default for IgnisPrefillGraphStats {
+    fn default() -> Self {
+        Self {
+            graphed: 0,
+            instantiated: 0,
+            updated: 0,
+            failed: 0,
+            exec_bytes: 0,
+            peak_exec_bytes: 0,
+            capture_nanos: 0,
+            update_nanos: 0,
+            instantiate_nanos: 0,
+            on: 0,
+            slots: 0,
+            off_reason: [0; 256],
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,6 +468,15 @@ mod tests {
         assert_eq!(std::mem::offset_of!(IgnisPrefillOptions, keeps_draw), 220);
         assert_eq!(std::mem::offset_of!(IgnisPrefillOptions, keeps_scores), 224);
         assert_eq!(std::mem::offset_of!(IgnisPrefillOptions, out_span_hidden), 232);
+    }
+
+    /// GitHub #878: `ignis_prefill_graph_stats`, nine u64, two u32 and the
+    /// 256-byte reason; the leaf pins the same numbers.
+    #[test]
+    fn the_prefill_graph_stats_mirror_is_the_leaf_structs_layout() {
+        assert_eq!(std::mem::size_of::<IgnisPrefillGraphStats>(), 336);
+        assert_eq!(std::mem::offset_of!(IgnisPrefillGraphStats, on), 72);
+        assert_eq!(std::mem::offset_of!(IgnisPrefillGraphStats, off_reason), 80);
     }
 
     /// GitHub #836: `ignis_launch_wait`, seven arrays of three u64 (the last

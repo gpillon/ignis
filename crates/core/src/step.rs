@@ -112,6 +112,7 @@ pub(crate) mod ffi {
     // GitHub #711: the program's stats, laid out where the CPU suite pins them.
     pub use crate::step_abi::{IgnisProgramStats, IGNIS_MIXED_FALLBACK_REASONS, IGNIS_ROUND_MIXES, IGNIS_ROUND_SHAPES_MAX};
     pub use crate::step_abi::IgnisLaunchWait;
+    pub use crate::step_abi::IgnisPrefillGraphStats;
 
     unsafe extern "C" {
         pub fn ignis_prefill(
@@ -191,6 +192,9 @@ pub(crate) mod ffi {
         /// what its round graphs hold (`ignis_step.h`).
         pub fn ignis_flash_next_ngram_rows_in_ram(model: *mut IgnisModel, in_ram: i32) -> i32;
         pub fn ignis_flash_next_round_graphs(model: *const IgnisModel, out_flags: *mut u32) -> i32;
+        /// GitHub #878: a Flash-Next program load's prompt chunk graphs
+        /// (`ignis_step.h`).
+        pub fn ignis_flash_next_prefill_graphs(model: *mut IgnisModel, on: i32, out: *mut IgnisPrefillGraphStats) -> i32;
 
         /// GitHub #586: a repair of `seq`'s pending token (`ignis_step.h`).
         pub fn ignis_program_repair(
@@ -762,6 +766,63 @@ pub fn flash_next_round_graphs(model: &Model) -> Result<RoundGraphs, String> {
         hand_back: flags & 2 != 0,
         verify_gate: flags & 4 != 0,
         verify_hand_back: flags & 8 != 0,
+    })
+}
+
+/// What a Flash-Next program load's prompt chunk graphs did since the load
+/// (GitHub #878, `kernel/src/flash_next/prefill_graph.h`): a chunk of the
+/// load's full prefill width with no media, no rope delta and no drafter taps
+/// runs its forward as one captured graph, the exec of its shape kept.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrefillGraphs {
+    /// Whether the load's chunks of those shapes run as graphs.
+    pub on: bool,
+    /// The shapes kept, one exec each.
+    pub slots: u32,
+    /// Chunks whose forward ran as a graph.
+    pub graphed: u64,
+    /// Execs instantiated, and updated in place from a chunk's capture.
+    pub instantiated: u64,
+    pub updated: u64,
+    /// Chunks whose graph failed and that ran eagerly, after which the
+    /// load's chunks run eagerly; and why the first one failed.
+    pub failed: u64,
+    pub off_reason: String,
+    /// The device memory the kept execs took at their instantiation, now
+    /// and at most.
+    pub exec_bytes: u64,
+    pub peak_exec_bytes: u64,
+    /// The host's time capturing, updating and instantiating.
+    pub capture: std::time::Duration,
+    pub update: std::time::Duration,
+    pub instantiate: std::time::Duration,
+}
+
+/// [`PrefillGraphs`] of `model`, then the switch: `Some(true)` turns the
+/// graphs on (forgetting a failure), `Some(false)` off, `None` leaves them.
+/// The 27B is refused.
+pub fn flash_next_prefill_graphs(model: &Model, on: Option<bool>) -> Result<PrefillGraphs, String> {
+    let mut out = ffi::IgnisPrefillGraphStats::default();
+    let switch = on.map_or(-1, i32::from);
+    let rc = unsafe { ffi::ignis_flash_next_prefill_graphs(model.handle(), switch, &mut out) };
+    if rc != 0 {
+        return Err(last_error());
+    }
+    let reason = out.off_reason.iter().position(|&b| b == 0).map_or(&out.off_reason[..], |end| &out.off_reason[..end]);
+    let ns = std::time::Duration::from_nanos;
+    Ok(PrefillGraphs {
+        on: out.on != 0,
+        slots: out.slots,
+        graphed: out.graphed,
+        instantiated: out.instantiated,
+        updated: out.updated,
+        failed: out.failed,
+        off_reason: String::from_utf8_lossy(reason).into_owned(),
+        exec_bytes: out.exec_bytes,
+        peak_exec_bytes: out.peak_exec_bytes,
+        capture: ns(out.capture_nanos),
+        update: ns(out.update_nanos),
+        instantiate: ns(out.instantiate_nanos),
     })
 }
 

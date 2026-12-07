@@ -91,6 +91,15 @@ include:
   `--spec-draft-rows 32` (184 measured), and 8 MiB for the head at 2 drafts (6
   measured). 0 on every other
   load;
+- from 0.11.3, on Flash-Next and Qwen4-35B-A3B, the **prompt chunk graphs**
+  (`prefill_graphs`): a prompt chunk of the full prefill width with no image
+  runs its layers as one captured graph, the same kernels on the same
+  arguments without a launch between each, so the same tokens sooner. A chunk
+  whose rows a DFlash2 drafter's window keeps runs as before, which under that
+  drafter is every chunk of a prompt the server sends a chunk at a time. The load
+  keeps one graph for a prompt's first chunk and one for its later chunks,
+  planned at 12 MiB each, 24 MiB, where the RTX 5090 measured at most 8 MiB
+  each at the 2,048-token chunk. 0 on the 27B, whose chunks run as before;
 - the **drafter**, when one is loaded: DFlash2's weights, its window in every
   lane and retained slot (40 MiB each) and its round, or the 27B's MTP head's
   weights (0.45 GB), one call over the widest round in the decode graph's line,
@@ -128,7 +137,8 @@ its window (10 MiB a lane and device retained slot) to the lanes' state, each
 sized from the drafter's own file, and the graphs of its narrower rounds to
 `draft_length_graphs`; the start's `ignis.runtime.flash_next_plan`
 line names it (`speculation`) with `drafter_weights_bytes`,
-`drafter_window_bytes`, `drafter_round_bytes` and `draft_length_graphs_bytes`.
+`drafter_window_bytes`, `drafter_round_bytes` and `draft_length_graphs_bytes`
+(and every load's `prefill_graphs_bytes`).
 The KV pool, the remainder there, shrinks by those bytes and no more: about
 0.45 GB at the `rtx5090` profile's eight lanes, 3.8% of the pool on a 28 GiB
 budget.
