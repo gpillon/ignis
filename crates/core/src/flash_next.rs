@@ -112,6 +112,10 @@ pub struct EngineOptions {
     /// ([`DeviceWeights::rewrite_six_bit`]); a load of another model drops
     /// it ([`EngineOptions::for_model`]).
     pub dense_six_bit: bool,
+    /// GitHub #880: the activations a prompt chunk's dense FP8 matrices take
+    /// (`model.prefill_dense_activations`); FP8 is Qwen4-35B-A3B's alone,
+    /// the leaf refusing it on Flash-Next by name.
+    pub prefill_dense_activations: crate::prefill_attention::PrefillDenseActivations,
 }
 
 impl EngineOptions {
@@ -147,6 +151,7 @@ impl EngineOptions {
             rope_scaling: self.rope_scaling,
             vision: self.vision,
             dense_six_bit: self.dense_six_bit,
+            prefill_dense_activations: self.prefill_dense_activations,
         }
     }
 
@@ -257,6 +262,7 @@ impl Default for EngineOptions {
             rope_scaling: RopeScaling::NONE,
             vision: None,
             dense_six_bit: false,
+            prefill_dense_activations: crate::prefill_attention::PrefillDenseActivations::Bf16,
         }
     }
 }

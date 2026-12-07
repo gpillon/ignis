@@ -2206,7 +2206,7 @@ pub fn render_expert_residency(
     for (name, help, series) in [
         (
             "ignis_expert_cache_hits_total",
-            "Selected expert projections already resident in the VRAM expert cache, or staged for their layer, by K class and phase.",
+            "Selected expert projections already resident in the VRAM expert cache, or staged for their layer, by K class and phase. A load whose cache holds every expert counts none: its slot tables are fixed and no residency step runs.",
             &counters.hits,
         ),
         (

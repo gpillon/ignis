@@ -30,7 +30,7 @@ use ignis_artifact::{
 use crate::compute::{ModelConfig, ModelFamily};
 use crate::exception_weights::ExceptionWeights;
 use crate::kv_format::KvFormat;
-use crate::prefill_attention::{PrefillAttention, PrefillLinear};
+use crate::prefill_attention::{PrefillAttention, PrefillDenseActivations, PrefillLinear};
 use crate::rope_scaling::RopeScaling;
 use crate::speculation::{FlashNextSpeculation, ProposalHead, SpeculativeBackend, Speculation};
 use crate::vision::Vision;
@@ -174,6 +174,11 @@ pub(crate) mod ffi {
         pub mtp_chain_column_cost: f32,
         pub mtp_chain_step_cost: f32,
         pub mtp_chain_threshold: f32,
+        /// GitHub #880: the activations Qwen4-35B-A3B's prompt chunks feed
+        /// their dense FP8 matrices
+        /// ([`crate::prefill_attention::PrefillDenseActivations::abi_code`]);
+        /// 0 on every other load, the leaf refusing FP8 there by name.
+        pub prefill_dense_activations: u32,
     }
 
     /// 1:1 with `struct ignis_moe_slot` (`kernel/include/ignis_moe.h`): an
@@ -659,6 +664,8 @@ fn load_options(
             mtp_chain_column_cost: 0.0,
             mtp_chain_step_cost: 0.0,
             mtp_chain_threshold: 0.0,
+            // GitHub #880: FP8 prompt activations are Qwen4-35B-A3B's.
+            prefill_dense_activations: 0,
         }
     })
 }
@@ -1398,6 +1405,9 @@ pub struct FlashNextLoadShape {
     /// ([`crate::flash_next::DeviceWeights::rewrite_six_bit`]); ignored on
     /// another model.
     pub dense_six_bit: bool,
+    /// GitHub #880: the activations a prompt chunk's dense FP8 matrices take
+    /// (Qwen4-35B-A3B's program alone; FP8 widens the prefill scratch).
+    pub prefill_dense_activations: PrefillDenseActivations,
 }
 
 /// A Flash-Next load's options: its decode lanes, its borrowed residency
@@ -1458,7 +1468,18 @@ fn flash_next_options(
         mtp_chain_column_cost: speculation.map_or(0.0, |s| s.mtp_chain().column_cost),
         mtp_chain_step_cost: speculation.map_or(0.0, |s| s.mtp_chain().step_cost),
         mtp_chain_threshold: speculation.map_or(0.0, |s| s.mtp_chain().threshold),
+        // GitHub #880: BF16 unless the shape names FP8 (`with_prefill_dense_activations`).
+        prefill_dense_activations: 0,
     }
+}
+
+/// GitHub #880: [`flash_next_options`] under the shape's prompt activations,
+/// the one value the plan and the load both cross.
+fn with_prefill_dense_activations(
+    options: ffi::IgnisModelLoadOptions,
+    activations: PrefillDenseActivations,
+) -> ffi::IgnisModelLoadOptions {
+    ffi::IgnisModelLoadOptions { prefill_dense_activations: activations.abi_code(), ..options }
 }
 
 /// Load a Flash-Next artifact whose non-expert tensors `artifact` holds on
@@ -1489,6 +1510,7 @@ pub fn load_flash_next(
         rope_scaling,
         vision,
         dense_six_bit,
+        prefill_dense_activations,
     } = shape;
     validate_prefill_config(prefill_chunk_tokens, max_context_tokens)?;
     let placement = |handle: ObjectHandle| {
@@ -1500,7 +1522,10 @@ pub fn load_flash_next(
     let (_names, tensors) = build_flash_next_bound_tensors(fn_plan, geometry, six_bit, placement)?;
     let config = ModelConfig::flash_next_to_load(family, geometry)?;
     let topology = config.topology_abi();
-    let mut options = flash_next_options(decode_lanes, residency.as_raw(), speculation, rope_scaling, vision, dflash2);
+    let mut options = with_prefill_dense_activations(
+        flash_next_options(decode_lanes, residency.as_raw(), speculation, rope_scaling, vision, dflash2),
+        prefill_dense_activations,
+    );
     // Spec flash-next/07: the MTP head's tensors beside the trunk's, and its expert slots.
     let mut tensors = tensors;
     if let Some(head) = mtp {
@@ -1622,6 +1647,7 @@ impl FlashNextPlanCall {
             rope_scaling,
             vision,
             dense_six_bit,
+            prefill_dense_activations,
         } = shape;
         validate_prefill_config(prefill_chunk_tokens, max_context_tokens)?;
         let placement = |handle: ObjectHandle| {
@@ -1663,7 +1689,10 @@ impl FlashNextPlanCall {
             tensors,
             topology: ModelConfig::flash_next_from(ModelFamily::of_flash_next_program(&fn_plan.model_id)?, geometry)
                 .topology_abi(),
-            options: flash_next_options(decode_lanes, std::ptr::null_mut(), speculation, rope_scaling, vision, dflash2),
+            options: with_prefill_dense_activations(
+                flash_next_options(decode_lanes, std::ptr::null_mut(), speculation, rope_scaling, vision, dflash2),
+                prefill_dense_activations,
+            ),
             prefill_chunk_tokens,
             max_context_tokens,
             kv_format,
@@ -1753,6 +1782,7 @@ mod tests {
                 rope_scaling: scaling,
                 vision: None,
                 dense_six_bit: false,
+                prefill_dense_activations: PrefillDenseActivations::Bf16,
             };
             let err = plan_flash_next_reservations(&fn_plan, &tree.geometry, shape, None, None, None)
                 .expect_err("the fixture's geometry is not one the program runs");
@@ -2202,6 +2232,8 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, mtp_chain_column_cost), 224);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, mtp_chain_step_cost), 228);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, mtp_chain_threshold), 232);
+        // GitHub #880: then the prompt activations' uint32, in the padding.
+        assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, prefill_dense_activations), 236);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, draft_vocab), 208);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, draft_vocab_count), 216);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, draft_vocab_context), 220);

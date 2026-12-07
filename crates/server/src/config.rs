@@ -226,7 +226,7 @@ pub const DEFAULT_IMAGE_SIZES: [ImageSize; 8] = [
 // to be kept in sync by hand across the crate boundary.
 pub use ignis_runtime::{DEFAULT_MAX_CONTEXT, DEFAULT_PREFILL_CHUNK, PREFILL_CHUNK_ALIGNMENT};
 
-pub use ignis_core::{ExceptionWeights, KvFormat, KvPoolSize, PrefillAttention, PrefillLinear, VramMode};
+pub use ignis_core::{ExceptionWeights, KvFormat, KvPoolSize, PrefillAttention, PrefillDenseActivations, PrefillLinear, VramMode};
 use ignis_core::compute::ModelFamily;
 
 /// `--vram-headroom-bytes`' default: what a derived VRAM budget leaves to the
@@ -643,6 +643,11 @@ pub struct Config {
     /// GitHub #341): as stored by default, or converted to FP8 at load. Fixed
     /// for the life of the load; the 27B's alone.
     pub exception_weights: ExceptionWeights,
+    /// The activations Qwen4-35B-A3B's prompt chunks feed their dense FP8
+    /// matrices (`--model-prefill-dense-activations`, GitHub #880): BF16 by
+    /// default, or FP8. Fixed for the life of the load; Qwen4-35B-A3B's
+    /// alone, so another model's start refuses an explicit value.
+    pub prefill_dense_activations: PrefillDenseActivations,
     /// Media acquisition (`--media-allow-private-network`,
     /// `--media-cache-mib`, GitHub #179). Only nameable with vision on.
     pub media: MediaOptions,
@@ -1700,6 +1705,7 @@ fn derive(
         prefill_attention,
         prefill_linear,
         exception_weights,
+        prefill_dense_activations: s.model.prefill_dense_activations,
         media,
         request_timeout_secs: s.server.request_timeout,
         stream_timeout_secs: s.server.stream_timeout,

@@ -1123,6 +1123,16 @@ target_include_directories(ignis_kernel_flash_next_linear_test
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 target_link_libraries(ignis_kernel_flash_next_linear_test PRIVATE ignis_kernel ignis_vendor)
 add_test(NAME ignis_kernel_flash_next_linear_test COMMAND ignis_kernel_flash_next_linear_test)
+# GitHub #880: a Qwen4-35B-A3B prompt chunk's dense FP8 matrices on FP8 activations (fn_linear's
+# fp8_activations) against an fp64 FP8 x FP8 product, the route without it bit for bit, and a
+# captured call. GPU; the W8A8 GEMM's image is sm_120a's.
+add_executable(ignis_kernel_flash_next_prompt_fp8_test test_flash_next_prompt_fp8.cu)
+target_include_directories(ignis_kernel_flash_next_prompt_fp8_test
+                           PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+target_link_libraries(ignis_kernel_flash_next_prompt_fp8_test PRIVATE ignis_kernel ignis_vendor)
+add_test(NAME ignis_kernel_flash_next_prompt_fp8_test COMMAND ignis_kernel_flash_next_prompt_fp8_test)
+set_target_properties(ignis_kernel_flash_next_prompt_fp8_test PROPERTIES CUDA_ARCHITECTURES
+                      "${IGNIS_SM120A_ARCHITECTURES}")
 # The hyper-connection mix and inject (kernel/src/flash_next/hc.cu) against a
 # BF16-rounding fp64 reference of the checkpoint's module. GPU.
 add_executable(ignis_kernel_flash_next_hc_test test_flash_next_hc.cu)
@@ -1306,6 +1316,18 @@ foreach(name IN ITEMS device_only pinned routed)
   target_link_libraries(ignis_kernel_residency_${name}_qwen4_test PRIVATE ignis_kernel ignis_vendor)
   add_test(NAME ignis_kernel_residency_${name}_qwen4_test COMMAND ignis_kernel_residency_${name}_qwen4_test)
 endforeach()
+# GitHub #856: OURS -- a device-only residency's fixed slot table (ignis_residency_slots_fixed), read
+# with no step: the router's own selection and the expert op on the admission's table against the
+# step they replace, on the same routing, bit for bit (ids, weights, the slots read, the
+# accumulator), eager and from a captured round, at Flash-Next's and Qwen4-35B-A3B's geometries.
+# GPU (ADR 0006: no SKIP_RETURN_CODE).
+add_executable(ignis_kernel_residency_fixed_slots_test test_residency_fixed_slots.cu)
+target_link_libraries(ignis_kernel_residency_fixed_slots_test PRIVATE ignis_kernel ignis_vendor)
+add_test(NAME ignis_kernel_residency_fixed_slots_test COMMAND ignis_kernel_residency_fixed_slots_test)
+add_executable(ignis_kernel_residency_fixed_slots_qwen4_test test_residency_fixed_slots.cu)
+target_compile_definitions(ignis_kernel_residency_fixed_slots_qwen4_test PRIVATE IGNIS_TEST_QWEN4_35B_A3B)
+target_link_libraries(ignis_kernel_residency_fixed_slots_qwen4_test PRIVATE ignis_kernel ignis_vendor)
+add_test(NAME ignis_kernel_residency_fixed_slots_qwen4_test COMMAND ignis_kernel_residency_fixed_slots_qwen4_test)
 
 # GitHub #302 (spec flash-next/04, slice S4): OURS -- the n-gram embedding's device side
 # (kernel/src/flash_next/ngram.cu) at the real geometry, against transformers'
@@ -1617,6 +1639,7 @@ set(ignis_sm120a_only_tests
   ignis_kernel_moe_block_qwen4_clusters_test
   ignis_kernel_fp8_exception_arms_test
   ignis_kernel_image_gemm_test
+  ignis_kernel_flash_next_prompt_fp8_test
   ignis_kernel_image_attn_test
   ignis_kernel_image_encoder_test
   ignis_kernel_image_transformer_test

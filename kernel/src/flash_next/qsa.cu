@@ -353,9 +353,9 @@ int32_t run(const Geometry &g, const Kv &kv, const indexer::Rope &rope, const Qs
       if (fn_linear_grouped(segments, 3, g.hidden, x, rows, stream, launch, w.q_proj.format) != 0) {
         return fail(std::string("the grouped projections: ") + fn_last_error());
       }
-    } else if (fn_linear(w.q_proj, x, rows, qg, false, scratch, stream, launch) != 0 ||
-               fn_linear(w.k_proj, x, rows, k, false, scratch, stream, launch) != 0 ||
-               fn_linear(w.v_proj, x, rows, v, false, scratch, stream, launch) != 0) {
+    } else if (fn_linear(w.q_proj, x, rows, qg, false, scratch, stream, launch, batch.fp8_activations) != 0 ||
+               fn_linear(w.k_proj, x, rows, k, false, scratch, stream, launch, batch.fp8_activations) != 0 ||
+               fn_linear(w.v_proj, x, rows, v, false, scratch, stream, launch, batch.fp8_activations) != 0) {
       return -1;
     }
     if (const Status st = prepare(g, rope, w.q_norm, w.k_norm, batch, qg, q, k, stream)) return fail(st);
@@ -416,7 +416,7 @@ int32_t run(const Geometry &g, const Kv &kv, const indexer::Rope &rope, const Qs
     if (!gated) {
       if (const Status st = gate(g, batch, qg, out, stream)) return fail(st);
     }
-    return fn_linear(w.o_proj, out, rows, y, false, scratch, stream, launch);
+    return fn_linear(w.o_proj, out, rows, y, false, scratch, stream, launch, batch.fp8_activations);
   } catch (const std::exception &e) {
     return fail(e.what());
   }

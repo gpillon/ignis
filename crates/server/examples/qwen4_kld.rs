@@ -4,7 +4,8 @@
 //!
 //! ```text
 //! qwen4_kld --route prompt|decode|verify [--kv hq-e8-2b|bf16] [--lanes 1] [--drafts 7] [--rows 0]
-//!           [--sets test2048,long8192] [--expert-cache-gib 14] [--artifact PATH] [--dense-six-bit]
+//!           [--sets test2048,long8192] [--expert-cache-gib 14] [--artifact PATH]
+//!           [--prefill-dense-activations bf16|fp8] [--dense-six-bit]
 //! ```
 //!
 //! - `prompt`: every window prefilled, every row a prefill's
@@ -29,6 +30,10 @@
 //! quality rule compares two builds' lines (1.05x KLD over the whole set,
 //! top-1 within 0.5 points, each domain reported).
 //!
+//! `--prefill-dense-activations fp8` (GitHub #880) loads the engine with
+//! the prompt chunks' dense FP8 matrices on FP8 activations
+//! (`model.prefill_dense_activations`); BF16 unless named.
+//!
 //! Machine-local: the artifact (`--artifact`, else the main container
 //! `artifact_in` finds), its `references/` and its record in
 //! `F:/ai/models/Qwen4-35B-A3B-ignis` or `IGNIS_QWEN4_DIR`, every expert on
@@ -46,6 +51,7 @@ use ignis_bench::oracle::Fixture;
 use ignis_core::flash_next::writing::{ForcedStep, ForcedWalk};
 use ignis_core::flash_next::{artifact_in, qwen4_dir, EngineOptions, FlashNextEngine};
 use ignis_core::kv_format::KvFormat;
+use ignis_core::prefill_attention::PrefillDenseActivations;
 use ignis_core::speculation::{FlashNextSpeculation, SpeculativeBackend};
 
 /// The longest window a set holds (`long8192`), and the room past it a verify
@@ -70,6 +76,7 @@ struct Args {
     artifact: Option<PathBuf>,
     /// GitHub #881: the dense matrices in six bits.
     dense_six_bit: bool,
+    prefill_dense_activations: PrefillDenseActivations,
 }
 
 fn parse() -> Result<Args, String> {
@@ -83,6 +90,7 @@ fn parse() -> Result<Args, String> {
         expert_cache_gib: 14,
         artifact: None,
         dense_six_bit: false,
+        prefill_dense_activations: PrefillDenseActivations::Bf16,
     };
     let mut route = None;
     let mut it = std::env::args().skip(1);
@@ -104,6 +112,9 @@ fn parse() -> Result<Args, String> {
             "--sets" => args.sets = value()?.split(',').map(str::to_string).collect(),
             "--artifact" => args.artifact = Some(PathBuf::from(value()?)),
             "--dense-six-bit" => args.dense_six_bit = true,
+            "--prefill-dense-activations" => {
+                args.prefill_dense_activations = PrefillDenseActivations::parse(&value()?)?
+            }
             "--expert-cache-gib" => {
                 args.expert_cache_gib = value()?.parse().map_err(|e| format!("--expert-cache-gib: {e}"))?
             }
@@ -221,14 +232,16 @@ fn main() {
         capture_graphs: args.route != Route::Prompt,
         speculation,
         dense_six_bit: args.dense_six_bit,
+        prefill_dense_activations: args.prefill_dense_activations,
         ..EngineOptions::default()
     };
     let began = Instant::now();
     let mut engine = FlashNextEngine::load_artifact(&artifact, options).unwrap_or_else(|e| panic!("load {}: {e}", artifact.display()));
     println!(
-        "=== route {:?} kv {} lanes {} drafts {} rows {} six-bit {} artifact {} loaded in {:.1} s",
+        "=== route {:?} kv {} prefill dense activations {} lanes {} drafts {} rows {} six-bit {} artifact {} loaded in {:.1} s",
         args.route,
         args.kv.as_str(),
+        args.prefill_dense_activations,
         args.lanes,
         if args.route == Route::Verify { args.drafts } else { 0 },
         args.rows,

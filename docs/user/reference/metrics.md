@@ -26,7 +26,7 @@ The metrics listener (on by default, keyless, on loopback) serves these in the P
 | `ignis_expert_cache_hand_back_evictions_total` | counter | Expert projections the hand-backs evicted: each K class's coldest beyond its own slots. | on a Flash-Next load |
 | `ignis_expert_cache_hand_back_relocated_bytes_total` | counter | Bytes of expert projections the hand-backs copied out of the staging ring into their classes' own slots, VRAM to VRAM. | on a Flash-Next load |
 | `ignis_expert_cache_hand_backs_total` | counter | Times the VRAM expert cache handed the lent staging ring back, before a prefill or an image encode. | on a Flash-Next load |
-| `ignis_expert_cache_hits_total` | counter | Selected expert projections already resident in the VRAM expert cache, or staged for their layer, by K class and phase. | on a Flash-Next load |
+| `ignis_expert_cache_hits_total` | counter | Selected expert projections already resident in the VRAM expert cache, or staged for their layer, by K class and phase. A load whose cache holds every expert counts none: its slot tables are fixed and no residency step runs. | on a Flash-Next load |
 | `ignis_expert_cache_lends_total` | counter | Times the prefill staging ring was lent to the VRAM expert cache. | on a Flash-Next load |
 | `ignis_expert_cache_lent_bytes` | gauge | Bytes of the VRAM expert cache's LRU slots lent from the prefill staging ring now, inside ignis_expert_cache_slots{state="capacity"}: 0 while a prefill or an image encode holds the ring. | on a Flash-Next load |
 | `ignis_expert_cache_misses_total` | counter | Selected expert projections copied in from the pinned host pool by their own step, by K class and phase. | on a Flash-Next load |

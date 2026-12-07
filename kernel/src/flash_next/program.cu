@@ -13,7 +13,9 @@
 // then the head (the final mixer and lm_head) on the rows that are drawn from. Since GitHub #306's
 // decode fusion (fusion.h) each inject -- the MoE's with its combine -- is handed to the next mix,
 // which on a one-lane decode round applies it inside its own first launch, and a round's selection
-// is made inside residency's demand launch.
+// is made inside residency's demand launch. Since GitHub #856 a load that holds every expert on the
+// card runs neither the residency step nor its branch: its slot tables are fixed at the admission,
+// and the router's own launch selects (FlashNextModel::fixed_slots).
 //
 // A chunk is one lane of up to prefill_chunk_tokens tokens, run eagerly out of the handle's
 // scratch arena (at the full width, its forward as one captured graph: prefill_graph.h), its
@@ -42,10 +44,12 @@
 #include "ignis_f6_linear.h"
 #include "ignis_fn_residual_tap.h"
 #include "ignis_fp8_linear.h"
+#include "ignis_image_gemm.h"
 #include "ignis_reasoning_redirect.h"
 #include "ignis_seq_internal.h"
 #include "../moe_common.cuh"
 #include "../permitted_tokens.h"
+#include "../process_environment.h"
 #include "../step_internal.h"
 
 #include "ninfer/ops/rope.h"
@@ -226,6 +230,13 @@ Sizes plan_sizes(const FlashNextModel &fn) {
                      aligned(static_cast<std::size_t>(g.experts) * 2 * sizeof(ignis_moe_slot));
     s.prefill_scratch = std::max(s.prefill_scratch, mtp::combine_scratch_bytes(g, chunk) + 4096);
     s.decode_scratch = std::max(s.decode_scratch, mtp::combine_scratch_bytes(g, decode_rows) + 4096);
+  }
+  // GitHub #880: a chunk's FP8 activations (fn_linear) beside the peak of the op that calls it, at
+  // the widest input a matrix that takes them reads (the GDN's and the attention's output
+  // projections').
+  if (fn.prompt_fp8) {
+    const int32_t widest = std::max({g.hidden, g.gdn_value_heads * g.gdn_head_dim, g.q_heads * g.head_dim});
+    s.prefill_scratch += fp8_activation_bytes(chunk, widest);
   }
   // GitHub #558 (ADR 0087): a vision load's prefill chunk inputs ride in the decode graph scratch,
   // which already holds them at any chunk a card serves (a round's scratch is megabytes, the
@@ -613,9 +624,11 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     auto *logits = static_cast<float *>(fn.router_logits->p);
     // GitHub #306, step 5: a decode round's selection is made inside residency's demand launch
     // (the same ids and weights), and the lookahead runs the router's logits only (its selection
-    // was never read: the prefetch ranks the logits).
+    // was never read: the prefetch ranks the logits). GitHub #856: on a load whose slot tables are
+    // fixed (fn.fixed_slots) no step runs, in any call: the router selects, as a prompt chunk's
+    // always did (the same ids and weights a routed step writes), and the experts read the table.
     const bool routed = fused(Fusion::Route);
-    const bool select_in_step = routed && phase == IGNIS_RESIDENCY_DECODE;
+    const bool select_in_step = routed && phase == IGNIS_RESIDENCY_DECODE && !fn.fixed_slots;
     if (select_in_step ? ignis_moe_router_logits(&moe, x, static_cast<uint32_t>(rows), layer.moe.router, logits, stream) != 0
                        : ignis_moe_router(&moe, x, static_cast<uint32_t>(rows), layer.moe.router, ids, weights, logits,
                                           stream) != 0) {
@@ -626,7 +639,8 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     void *branch = nullptr;
     void **lookahead = l + 1 < g.layers ? &branch : nullptr;
     const auto layer_index = static_cast<uint32_t>(l);
-    if ((select_in_step ? ignis_residency_step_demand_routed(fn.residency, layer_index, phase, logits, ids, weights,
+    if (!fn.fixed_slots &&
+        (select_in_step ? ignis_residency_step_demand_routed(fn.residency, layer_index, phase, logits, ids, weights,
                                                              static_cast<uint32_t>(rows), stream, lookahead)
                         : ignis_residency_step_demand(fn.residency, layer_index, phase, ids,
                                                       static_cast<uint32_t>(rows), stream, lookahead)) != 0) {
@@ -870,6 +884,8 @@ uint32_t max_decode_lanes() {
                                          qsa::kMaxDecodeLanes}));
 }
 
+bool fixed_slots_switch() { return ignis::named_switch("IGNIS_FN_FIXED_SLOTS", true, {{"0", false}, {"1", true}}); }
+
 int32_t FlashNextModel::rows() const {
   return static_cast<int32_t>(std::max(prefill_chunk_tokens, decode_rows));
 }
@@ -1003,6 +1019,21 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
     }
     fn->mtp_chain = chain;
   }
+  // GitHub #880: FP8 activations for a prompt chunk's dense matrices, Qwen4-35B-A3B's alone: they move
+  // bits, and Flash-Next keeps its bits until its quality checks run on them.
+  if (options != nullptr && options->prefill_dense_activations != IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16) {
+    if (options->prefill_dense_activations != IGNIS_PREFILL_DENSE_ACTIVATIONS_FP8) {
+      *error = "prefill_dense_activations " + std::to_string(options->prefill_dense_activations) +
+               " is neither BF16 (0) nor FP8 (1)";
+      return nullptr;
+    }
+    if (fn->g.hidden != kQwen4Heads.hidden || fn->g.q_heads != kQwen4Heads.q_heads) {
+      *error = "FP8 prefill dense activations are Qwen4-35B-A3B's; this load is another model's (Flash-Next keeps "
+               "BF16 activations)";
+      return nullptr;
+    }
+    fn->prompt_fp8 = true;
+  }
   try {
     if (rope_scaling.is_yarn() && topology.trained_positions == 0) {
       *error = "Qwen3.8-Flash-Next's plan: trained_positions is 0, and a YaRN table is built from the model's";
@@ -1073,6 +1104,13 @@ int32_t finish_load(ignis_model &model, std::string *error) {
     *error = std::string("the expert residency does not fit the model: ") + ignis_residency_last_error();
     return -1;
   }
+  // GitHub #856: the residency is admitted before the model loads (flash_next.rs build_residency).
+  try {
+    fn.fixed_slots = fixed_slots_switch() && ignis_residency_slots_fixed(fn.residency) == 1;
+  } catch (const std::invalid_argument &e) {
+    *error = e.what();
+    return -1;
+  }
   model.hidden = static_cast<uint64_t>(g.hidden);
   model.vocab = static_cast<uint64_t>(g.vocab);
   model.rms_norm_eps = g.rms_norm_eps;
@@ -1080,9 +1118,21 @@ int32_t finish_load(ignis_model &model, std::string *error) {
   model.max_context_tokens = fn.max_context_tokens;
   model.kv_format = fn.kv_format;
 
-  // The MoE ops and the FP8 linear configure the device once, here, outside any capture.
+  // The MoE ops, the FP8 linear and the mix's prefill products configure the device once, here,
+  // outside any capture.
   if (ignis_moe_prepare(&moe) != 0) {
     *error = std::string("ignis_moe_prepare: ") + ignis_moe_last_error();
+    return -1;
+  }
+  fn_hc_prepare();
+  // GitHub #880: so does the W8A8 GEMM a chunk's FP8 activations run on, whose image only a card of
+  // compute capability 12.0 holds.
+  if (fn.prompt_fp8 && ignis_image_gemm_prepare() != 0) {
+    const cudaError_t err = cudaGetLastError();
+    *error = err == cudaErrorNoKernelImageForDevice || err == cudaErrorInvalidDeviceFunction
+                 ? std::string("FP8 prefill dense activations run on the W8A8 GEMM, which this card has no image of "
+                               "(compute capability 12.0 alone); prefill_dense_activations 0 keeps BF16")
+                 : std::string("ignis_image_gemm_prepare: ") + ignis_image_gemm_last_error();
     return -1;
   }
   if (!check_cuda(cudaStreamCreate(&model.stream), "cudaStreamCreate", error)) {
@@ -1347,6 +1397,9 @@ int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq
       batch.slots = static_cast<const int32_t *>(fn.slots->p);
       batch.positions = static_cast<const int32_t *>(fn.positions->p);
       batch.max_visible = position + chunk;
+      // GitHub #880: the trunk's dense matrices on FP8 activations under the load's option; the MTP
+      // head's entries (below) keep BF16.
+      batch.fp8_activations = fn.prompt_fp8;
       // GitHub #557: the chunk's slice of the span's three axes (axis-major [3][chunk]), or the
       // sequence's rope delta; and its media columns, a run per pool page they sit in (the 27B's
       // run_program_chunk, step.cu). GitHub #558 (ADR 0087): the axes and the media rows are

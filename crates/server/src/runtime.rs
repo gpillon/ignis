@@ -179,6 +179,10 @@ pub struct EngineShape {
     /// How the 27B holds its BF16 exception tensors (`--model-exception-weights`,
     /// GitHub #341): the binder places them converted to FP8 or as stored.
     pub exception_weights: ignis_core::ExceptionWeights,
+    /// The activations Qwen4-35B-A3B's prompt chunks feed their dense FP8
+    /// matrices (`--model-prefill-dense-activations`, GitHub #880); every
+    /// other model keeps BF16, its configuration refusing a named value.
+    pub prefill_dense_activations: ignis_core::PrefillDenseActivations,
     /// Flash-Next's n-gram hot-row budget (`--ngram-hot-bytes`, GitHub
     /// #306): 1 GiB unless named; `auto` is resolved against the host plan
     /// at load.
@@ -255,6 +259,7 @@ impl Default for EngineShape {
             prefill_attention: ignis_core::PrefillAttention::default(),
             prefill_linear: ignis_core::PrefillLinear::default(),
             exception_weights: ignis_core::ExceptionWeights::default(),
+            prefill_dense_activations: ignis_core::PrefillDenseActivations::default(),
             ngram_hot_bytes: ignis_core::ngram_table::HotBudget::default(),
             ngram_read_timeout: std::time::Duration::from_secs(u64::from(
                 ignis_core::ngram_table::DEFAULT_READ_TIMEOUT_SECS,
@@ -319,6 +324,7 @@ impl From<&crate::config::Config> for EngineShape {
             prefill_attention: config.prefill_attention,
             prefill_linear: config.prefill_linear,
             exception_weights: config.exception_weights,
+            prefill_dense_activations: config.prefill_dense_activations,
             ngram_hot_bytes: config.ngram_hot_bytes.unwrap_or_default(),
             ngram_read_timeout: std::time::Duration::from_secs(u64::from(config.ngram_read_timeout_secs)),
             kv_disk_bytes: config.kv_disk_bytes,
@@ -1859,6 +1865,8 @@ fn flash_next_engine_options(
         // GitHub #557: its embedding pool, and the companion's tower.
         vision: shape.vision,
         dense_six_bit: shape.dense_six_bit,
+        // GitHub #880: Qwen4-35B-A3B's prompt activations (BF16 on every other model).
+        prefill_dense_activations: shape.prefill_dense_activations,
         ..ignis_core::flash_next::EngineOptions::default()
     }
 }
@@ -2899,6 +2907,7 @@ mod tests {
             prefill_attention: ignis_core::PrefillAttention::default(),
             prefill_linear: ignis_core::PrefillLinear::default(),
             exception_weights: ignis_core::ExceptionWeights::default(),
+            prefill_dense_activations: ignis_core::PrefillDenseActivations::default(),
             ngram_hot_bytes: ignis_core::ngram_table::HotBudget::Auto,
             ngram_read_timeout: std::time::Duration::from_secs(1),
             kv_disk_bytes: None,

@@ -616,6 +616,37 @@ int main() {
       check(on.verify_round_bytes > off.verify_round_bytes, "Qwen4-35B-A3B: the MTP load plans its verify round");
       const std::string other = planned(mtp_head_tensors(), &on);
       check(other.find("mtp.") != std::string::npos, "Flash-Next's head is refused by name: got \"" + other + "\"");
+      // GitHub #880: FP8 prompt activations plan a chunk's codes and scales at the widest input a
+      // matrix that takes them reads (4,096: the GDN's and the attention's output projections)
+      // beside the prefill scratch's peak, and nothing else; anything but BF16 (0) and FP8 (1) is
+      // refused by name.
+      const auto activations = [&](uint32_t value, ignis_model_reservations *r) {
+        const std::vector<ignis_bound_tensor> set = descriptors(trunk);
+        ignis_model_load_options o{};
+        o.size = sizeof(o);
+        o.decode_lanes = 3;
+        o.prefill_dense_activations = value;
+        *r = ignis_model_reservations{};
+        const int32_t rc = ignis_model_plan_reservations(set.data(), set.size(), &qwen4, 8192, 1048576,
+                                                         IGNIS_KV_FORMAT_HQ_E8_2B, &o, r);
+        return rc == 0 ? std::string("(planned)") : std::string(ignis_model_last_error());
+      };
+      ignis_model_reservations bf16{}, fp8{}, odd{};
+      const std::string bf16_plan = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, &bf16);
+      const std::string fp8_plan = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_FP8, &fp8);
+      check(bf16_plan == "(planned)" && fp8_plan == "(planned)",
+            "Qwen4-35B-A3B plans BF16 and FP8 prompt activations: \"" + bf16_plan + "\", \"" + fp8_plan + "\"");
+      check(bf16.workspace_bytes == off.workspace_bytes && bf16.activation_bytes == off.activation_bytes,
+            "BF16 prompt activations plan what a load without the option does");
+      check(fp8.workspace_bytes - bf16.workspace_bytes == 8192ULL * 4096 + 8192 * 4,
+            "FP8 prompt activations widen the prefill scratch by an 8,192-row chunk's codes and scales: " +
+                std::to_string(fp8.workspace_bytes - bf16.workspace_bytes) + " bytes");
+      check(fp8.activation_bytes == bf16.activation_bytes && fp8.decode_graph_bytes == bf16.decode_graph_bytes &&
+                fp8.sampling_bytes == bf16.sampling_bytes,
+            "FP8 prompt activations move no other line");
+      const std::string two = activations(2, &odd);
+      check(two.find("prefill_dense_activations 2") != std::string::npos,
+            "a prompt activation value past FP8 is refused by name: got \"" + two + "\"");
       // GitHub #814: its DFlash2 drafter -- the geometry its file states, its tensors, the layers its
       // taps read -- plans a line of its own and widens the prefill scratch by its taps and their
       // append; a load the program cannot run is refused by name; one without it plans nothing for it.
@@ -810,6 +841,13 @@ int main() {
     const std::string qsa = plan(&fp16);
     check(qsa.find("prefill_attention is the 27B's") != std::string::npos,
           "an FP16 prefill attention on a Flash-Next load is refused by name: got \"" + qsa + "\"");
+    // GitHub #880: FP8 prompt activations are Qwen4-35B-A3B's; Flash-Next keeps BF16.
+    ignis_model_load_options fp8_activations{};
+    fp8_activations.size = sizeof(fp8_activations);
+    fp8_activations.prefill_dense_activations = IGNIS_PREFILL_DENSE_ACTIVATIONS_FP8;
+    const std::string flash_next_fp8 = plan(&fp8_activations);
+    check(flash_next_fp8.find("FP8 prefill dense activations are Qwen4-35B-A3B's") != std::string::npos,
+          "FP8 prompt activations on a Flash-Next load are refused by name: got \"" + flash_next_fp8 + "\"");
     // GitHub #576 (ADR 0090): the sampled draft is the 27B's; Flash-Next's MTP keeps its own rule.
     ignis_model_load_options sampled{};
     sampled.size = sizeof(sampled);

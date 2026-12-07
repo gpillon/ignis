@@ -44,7 +44,9 @@ include:
   delta net prefill hold less of it than the fused prefill and the vendored
   kernels; on Qwen4-35B-A3B, from 0.11.3, it also holds the routed experts' prepared prompt
   inputs, an FP16 row for each of a chunk's tokens' 8 experts: 64 MiB at its
-  2,048-token chunk); with vision on, the image encoder's workspace shares it and the line is the larger
+  2,048-token chunk, and under
+  [`--model-prefill-dense-activations fp8`](../configuration/context-and-speculation.md)
+  a chunk's activations in FP8 at its widest input: 8.4 MB at 2,048 tokens); with vision on, the image encoder's workspace shares it and the line is the larger
   of the two (under `--vision-residency host` the encoder's share includes the
   slots its weights are copied through,
   [Vision](../configuration/vision.md#where-the-vision-tower-and-the-embedding-pool-live));
