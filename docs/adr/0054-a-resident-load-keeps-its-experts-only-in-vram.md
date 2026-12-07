@@ -20,6 +20,10 @@ The offloaded load, whose cache is below the catalog, is untouched.
 - **The admission is complete before the first step**: a missing projection fails the load by name. A step that
   would still miss is refused and nothing is prefetched: a miss there is an invariant broken, never a copy from a
   pool that is not there.
+- **No step once admitted** (GitHub #856). The slot table is then fixed for the load's life, so a decode round, a
+  verify round and a prompt chunk run the router's own selection and the expert op on that table, with no residency
+  step and no lookahead: the same bits, less work a layer. The cache counts no hits there; an offloaded load steps
+  as before.
 - **No prefill staging ring either**: nothing stages, so the VRAM plan places the ring on the offloaded branch only,
   the resident branch's KV pool takes its bytes, and the resident threshold drops by as much. A residency with no
   staging ring is refused beside a host pool.
