@@ -60,7 +60,10 @@ fills too few of the card's SMs, so the rule takes a matrix of 1,024 outputs or 
 
 At 128 tokens the GDN's z and out run 1.6x and 2.3x slower, at 512 every one of the five even or faster: the rule takes a
 call of 512 rows or more (`kFp8ActivationsMinOutputs`, `kFp8ActivationsMinRows` in `flash_next_internal.h`). A prompt's
-last chunk shorter than 512 tokens, a verify round and a decode round keep BF16. By the bench alone, a prompt in 2,048-token
+last chunk shorter than 512 tokens, a verify round and a decode round keep BF16: where a prompt's chunks are cut decides
+which of its tokens take FP8 (a prefix reused from the cache and the rest after it, or a chunk cut narrower while a lane
+decodes, are cut otherwise than the cold prompt). Not measured: whether a token's FP8 product has the same bits in every
+call of 512 rows or more; the GEMM splits no sum along the inputs and each token is quantized alone. By the bench alone, a prompt in 2,048-token
 chunks saves about 83 ms at 8K (4 chunks) and 0.67 s at 65K (32): what the served first token gains is the pair's below.
 
 **The kernel's numerics.** `ignis_kernel_flash_next_prompt_fp8_test` holds `fn_linear` with FP8 activations, at the five
