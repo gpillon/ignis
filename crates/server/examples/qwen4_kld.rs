@@ -35,10 +35,10 @@
 //! (`model.prefill_dense_activations`); BF16 unless named.
 //!
 //! Machine-local: the artifact (`--artifact`, else the main container
-//! `artifact_in` finds), its `references/` and its record in
-//! the directory `IGNIS_QWEN4_DIR` names (`make`: `F:/ai/models/Qwen4-35B-A3B-ignis/`), every expert on
-//! the card (14 GiB of expert cache, `--expert-cache-gib`) as the prompt
-//! route's runs held them on the RTX 5090.
+//! `artifact_in` finds), its `references/` and its record in the directory
+//! `IGNIS_QWEN4_DIR` names (`make`: `F:/ai/models/Qwen4-35B-A3B-ignis/`),
+//! every expert on the card (14 GiB of expert cache, `--expert-cache-gib`) as
+//! the prompt route's runs held them on the RTX 5090.
 
 use std::path::PathBuf;
 use std::time::Instant;

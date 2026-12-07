@@ -14,8 +14,9 @@
 //! and `<name>.argmax.u32` (the engine's own greedy pick after every
 //! position), and `manifest.json` (the layers, the containers, the texts).
 //!
-//! Machine-local: the directory `IGNIS_QWEN4_DIR` names
-//! (`make`: `F:/ai/models/Qwen4-35B-A3B-ignis/`), the drafter's container beside the main one. Needs the GPU lock.
+//! Machine-local: the directory `IGNIS_QWEN4_DIR` names (`make`:
+//! `F:/ai/models/Qwen4-35B-A3B-ignis/`), the drafter's container beside the
+//! main one. Needs the GPU lock.
 
 use std::fs;
 use std::path::{Path, PathBuf};

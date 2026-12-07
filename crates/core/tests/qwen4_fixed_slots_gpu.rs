@@ -17,11 +17,11 @@
 //!
 //! The switch is read from the process's environment at each load, so this
 //! file is a binary of its own and its one test sets it for one load at a
-//! time. Machine-local: the directory `IGNIS_QWEN4_DIR` names
-//! (`make`: `F:/ai/models/Qwen4-35B-A3B-ignis/`), the artifact and its MTP head on the owner's machine
-//! only, so CI cannot have it. Explicit GPU profile (ADR 0006): outside
-//! `IGNIS_GPU_PROFILE=1` a missing artifact or GPU is a skip, under it a
-//! failure.
+//! time. Machine-local: the directory `IGNIS_QWEN4_DIR` names (`make`:
+//! `F:/ai/models/Qwen4-35B-A3B-ignis/`), the artifact and its MTP head on the
+//! owner's machine only, so CI cannot have it. Explicit GPU profile (ADR
+//! 0006): outside `IGNIS_GPU_PROFILE=1` a missing artifact or GPU is a skip,
+//! under it a failure.
 
 #![cfg(feature = "cuda")]
 
