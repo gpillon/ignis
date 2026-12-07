@@ -2057,6 +2057,13 @@ One configurable setting, declared once (`config::schema`): its flag
 declaration. Fields are grouped by concern (`server`, `model`, `vram`, `reuse`,
 `switch`, `spec`, `vision`, `media`, `download`, `ngram`, `kv_disk`).
 
+**Speed option**:
+An option that makes a model faster by moving the bits of its answers (a lower
+precision, for one): off by default, with a field of its own, and grouped
+behind one switch, `speed.options` (`--speed-options on`), which turns on every
+speed option whose own field is not set. An option's own field always wins over
+the switch. See [Speed options](docs/user/configuration/speed-options.md).
+
 **Family scope**:
 A field both model families take but want sized differently has a variant per
 family (`qwen38`, `qwen38flashnext`, from `ModelFamily`, never a served id):
