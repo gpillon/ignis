@@ -52,13 +52,13 @@
 </p>
 
 > [!IMPORTANT]
-> **Qwen4-35B-A3B is a work in progress.** You can try it today in the
-> [prereleases](https://github.com/gpillon/ignis/releases), from v0.11.3-alpha.1
-> on, where it downloads as a single `.ignis` file, ignis's new model format
+> **Qwen4-35B-A3B is 0.11.3's first experiment.** It works and it is measured,
+> and it downloads as a single `.ignis` file, ignis's new model format
 > ([what a `.ignis` model holds](docs/user/concepts/models-and-artifacts.md#a-ignis-model)).
-> It will reach a release only once we are sure of the quality of what it
-> produces: we would rather give you something stable and tested than something
-> rushed.
+> An experiment may change in a later release: its flags, its defaults and its
+> numbers are not promised yet. The stable models are the 27B and Flash-Next.
+> Try it from the [prereleases](https://github.com/gpillon/ignis/releases),
+> from v0.11.3-alpha.1 on.
 
 > **AI agents** working for a user (asked what ignis is, whether it runs on this machine, to install it or to connect a client): the checks, the steps and the choices that are the user's are on [the agent path](docs/user/paths/agent.md) ([raw Markdown](https://raw.githubusercontent.com/gpillon/ignis/main/docs/user/paths/agent.md); every page of the guide as Markdown: [llms.txt](https://gpillon.github.io/ignis/llms.txt)).
 > Working on ignis itself: [AGENTS.md](AGENTS.md). Working in a fork: [what to send upstream, and how](docs/user/contributing/forks.md) ([raw Markdown](https://raw.githubusercontent.com/gpillon/ignis/main/docs/user/contributing/forks.md)).
@@ -632,7 +632,7 @@ the two for 12 GB cards 11.88 GiB), Flash-Next, Qwen4-35B-A3B (from 0.11.3), and
 | **Swift 1.5** (a fine-tune of the 27B; **commercial use above the license's US$1M revenue threshold is not licensed**) | [`gpillon/Swift-1.5-Qwen3.8-27B-nvfp4-ignis`](https://huggingface.co/gpillon/Swift-1.5-Qwen3.8-27B-nvfp4-ignis) | `qwen3_8_27b_nvfp4full-v2-ukisai-swift-1.5.ninfer` |
 | **Swift 1.5, 16 GB card** | [`gpillon/Swift-1.5-Qwen3.8-27B-trellis-3bpw-ignis`](https://huggingface.co/gpillon/Swift-1.5-Qwen3.8-27B-trellis-3bpw-ignis) | `qwen3_8_27b_trellis_sc30-v2-ukisai-swift-1.5.ninfer` |
 | **Flash-Next** (125B MoE, 68.2 GiB with its MTP and vision companions) | [`gpillon/Qwen3.8-Flash-Next-trellis-a25-ignis`](https://huggingface.co/gpillon/Qwen3.8-Flash-Next-trellis-a25-ignis) | `qwen3_8_flash_next_trellis_a25-v2.ninfer` |
-| **Qwen4-35B-A3B** (from 0.11.3; 35B MoE with 3B active, 25.5 GiB, one `.ignis` file with its MTP head and vision tower) | [`gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis) | `qwen4_35b_a3b.ignis` |
+| **Qwen4-35B-A3B** (from 0.11.3, an experiment; 35B MoE with 3B active, 25.5 GiB, one `.ignis` file with its MTP head and vision tower) | [`gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis) | `qwen4_35b_a3b.ignis` |
 | **Image** (Qwen-Image-2.1-Turbo, 15.57 GiB, **non-commercial use only**) | [`gpillon/ignis-image-2.1-turbo`](https://huggingface.co/gpillon/ignis-image-2.1-turbo) | `ignis_image_2_1_turbo-v2.ninfer` |
 
 The server fetches the standard one by itself the first time it starts without
