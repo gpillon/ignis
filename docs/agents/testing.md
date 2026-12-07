@@ -206,7 +206,9 @@ it (`fn <name>` in a crate's `tests/<file>.rs`, or `--lib` for its `src/`), one
 cargo run per package with `-p <package> --features cuda`, so one test builds
 its own binary, not the workspace's (#710); a name found nowhere, or in a
 binary's source or a crate without the `cuda` feature, builds the workspace as
-before, and the listing decides either way, before the lock.
+before, and the listing decides either way. The builds run before the lock, the
+listing under it, as the runs: it starts the test binaries, whose `*_gpu-*`
+names the GPU guard refuses on.
 
 **The builds come first, before the lock** (Windows, #710): the kernel leaf
 with its op tests' executables (`kernel leaf build`), then every test binary
@@ -254,7 +256,7 @@ line of its own), greppable in any GPU test's output, the profile's or a
 single binary's run by hand:
 
 ```text
-ignis.gpu_profile.load: artifact=qwen3_8_27b_nvfp4full-v2.ninfer device_bytes=15856133632 host_mapped_bytes=0 fp8_bytes=0 tensors=<count> seconds=7.692
+ignis.gpu_profile.load: artifact=<file> device_bytes=<bytes> host_mapped_bytes=<bytes> fp8_bytes=<bytes> tensors=<count> seconds=<s>
 ```
 
 A 27B load is about 10 s (#767's run: 7.7 s to place the weights, 9.6 to 9.8 s

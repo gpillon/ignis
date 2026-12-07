@@ -86,7 +86,7 @@ echo %* | findstr /c:" --no-run" >nul
 if not errorlevel 1 exit /b %STUB_BUILD_RC%
 if defined STUB_TRANSCRIPT (
   echo %* | findstr /c:" --workspace" | findstr /c:" --ignored" >nul
-  if not errorlevel 1 for /f "usebackq tokens=1* delims=|" %%a in ("%STUB_TRANSCRIPT%") do if "%%a"=="E" (>&2 echo(%%b) else (echo(%%b)
+  if not errorlevel 1 for /f "usebackq tokens=1* delims=|" %%a in ("%STUB_TRANSCRIPT%") do if "%%a"=="E" (>&2 echo(%%b) else if "%%a"=="W" (ping -n %%b 127.0.0.1 >nul) else (echo(%%b)
 )
 echo %* | findstr /c:" --list" >nul
 if not errorlevel 1 (
@@ -460,15 +460,17 @@ try {
         "cargo test -p ignis-artifact --features cuda --test layer_reference_real -- --list $off")
     # The calls of the stages that need the card: none may run without the lock.
     function Get-LockedCalls { @($calls | Where-Object { $_ -like 'kernel -Test*' -or ($_ -like '* --ignored*' -and $_ -notlike '* --list *') }) }
-    # A run's output as cargo prints it, E| lines on its stderr: three binaries, one with two
-    # tests whose first loads twice, once in the middle of its line, one whose test runs itself
+    # A run's output as cargo prints it, E| lines on its stderr, W|<n> a pause of about n-1
+    # seconds: three binaries, one with two tests whose first loads twice, once in the middle
+    # of its line, and whose second runs about 2 s before its whole line comes, as libtest
+    # prints a test that prints nothing, one whose test runs itself
     # again in a child process (its own `test` line and `test result:` inside the parent's
     # test, as attention_set_cost_gpu's do) and loads once in the child and once after it.
     $transcript = "$tmp\transcript.txt"
     $load = 'ignis.gpu_profile.load: artifact=m.ninfer device_bytes=1 host_mapped_bytes=0 fp8_bytes=0 tensors=1'
     Set-Content -Path $transcript -Encoding ascii -Value @(
         'E|     Running tests\a_gpu.rs (target\x86_64-pc-windows-msvc\debug\deps\a_gpu-0123456789abcdef.exe)',
-        'O|running 2 tests', "O|test a_first ... $load seconds=1.500", "E|$load seconds=2.250", 'O|ok', 'O|test a_second ... ok',
+        'O|running 2 tests', "O|test a_first ... $load seconds=1.500", "E|$load seconds=2.250", 'O|ok', 'W|3', 'O|test a_second ... ok',
         'O|test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.75s',
         'E|     Running tests\b_gpu.rs (target\x86_64-pc-windows-msvc\debug\deps\b_gpu-00112233445566aa.exe)',
         'O|running 1 test', 'O|test b_child ... ', 'O|running 1 test', "O|test b_child ... $load seconds=4.000", 'O|ok',
@@ -491,6 +493,10 @@ try {
         Assert-Says "profile, a pass" "GPU profile: wall time per test binary"
         Assert-That ($out -match '(?m)\s2\s+2\s+3[.,]8\s+a_gpu\r?$') "profile, a pass: no row of a_gpu with 2 tests, 2 loads and 3.8 s of loads in:`n$out"
         Assert-That ($out -match '(?m)\s2\s+a_gpu: a_first\r?$' -and $out -match '(?m)\s0\s+a_gpu: a_second\r?$') "profile, a pass: the loads are not each test's own in:`n$out"
+        # The pause is a_second's, which ran before its line came, not a_first's.
+        $aFirst = [double](([regex]::Match($out, '(?m)^\s+([0-9]+[.,][0-9])\s+2\s+a_gpu: a_first\r?$').Groups[1].Value) -replace ',', '.')
+        $aSecond = [double](([regex]::Match($out, '(?m)^\s+([0-9]+[.,][0-9])\s+0\s+a_gpu: a_second\r?$').Groups[1].Value) -replace ',', '.')
+        Assert-That ($aSecond -ge 1.5 -and $aFirst -lt 1.5) "profile, a pass: a_second's time is not the pause before its line (a_first $aFirst s, a_second $aSecond s) in:`n$out"
         # The test that runs itself in a child: one test, its two loads (4 + 1 s), the one after
         # the child's `test result:` included.
         Assert-That ($out -match '(?m)\s1\s+2\s+5[.,]0\s+b_gpu\r?$') "profile, a pass: no row of b_gpu with 1 test, 2 loads and 5.0 s of loads in:`n$out"
@@ -507,7 +513,7 @@ try {
         $named = "cargo test --workspace --exclude ignis-speech --features cuda --no-fail-fast -- --ignored --exact --test-threads=1 --nocapture"
         Assert-That ($calls.Count -eq 4 -and
             $calls[0] -eq "cargo test --workspace --exclude ignis-speech --features cuda --no-run $off" -and
-            $calls[1] -eq "cargo test --workspace --exclude ignis-speech --features cuda -- --list --ignored --exact a_gpu_test b_gpu_test $off" -and
+            $calls[1] -eq "cargo test --workspace --exclude ignis-speech --features cuda -- --list --ignored --exact a_gpu_test b_gpu_test $on" -and
             $calls[2] -eq "$named a_gpu_test $on" -and $calls[3] -eq "$named b_gpu_test $on") "profile, two tests: the calls are not as expected:`n$($calls -join "`n")"
         Assert-Says "profile, two tests" "gpu test a_gpu_test"
         Assert-Says "profile, two tests" "gpu test b_gpu_test"
@@ -529,15 +535,16 @@ try {
         $server = 'cargo test -p ignis-server --features cuda --lib'
         $exact = '--no-fail-fast -- --ignored --exact --test-threads=1 --nocapture'
         Assert-That ($calls.Count -eq 6 -and $calls[0] -eq "$core --no-run $off" -and $calls[1] -eq "$server --no-run $off" -and
-            $calls[2] -eq "$core -- --list --ignored --exact a_gpu_test b_gpu_test $off" -and
-            $calls[3] -eq "$server -- --list --ignored --exact a_gpu_test b_gpu_test $off" -and
+            $calls[2] -eq "$core -- --list --ignored --exact a_gpu_test b_gpu_test $on" -and
+            $calls[3] -eq "$server -- --list --ignored --exact a_gpu_test b_gpu_test $on" -and
             $calls[4] -eq "$core $exact a_gpu_test $on" -and $calls[5] -eq "$server $exact b_gpu_test $on") "profile, two tests in their own targets: the calls are not as expected:`n$($calls -join "`n")"
         Remove-Item -Recurse -Force "$tree\crates"
 
         Invoke-Profile @('-Test', 'a_gpu_test,b_gpu_test') @{ STUB_LISTED = 'a_gpu_test' }
         Assert-Code "profile, a name that is no #[ignore]d test" 1
         Assert-That ($calls.Count -eq 2 -and (Get-LockedCalls).Count -eq 0) "profile, a name that is no #[ignore]d test: tests ran:`n$($calls -join "`n")"
-        Assert-That (-not (Test-Path "$state\lock-seen.json") -and -not (Test-Path $Lock)) "profile, a name that is no #[ignore]d test: the run took the lock"
+        # The listing runs under the lock (it starts the `*_gpu-*` binaries the guards look for).
+        Assert-That ($calls[1] -like "* --list * $on" -and -not (Test-Path $Lock) -and -not (Test-Path $Marker)) "profile, a name that is no #[ignore]d test: the listing ran without the lock, or the lock or the marker outlived the run:`n$($calls -join "`n")"
         Assert-Says "profile, a name that is no #[ignore]d test" "no #[ignore]d test is named 'b_gpu_test'"
 
         Invoke-Profile @('-Test', 'a_gpu_test,b_gpu_test') @{ STUB_LISTED = 'a_gpu_test,b_gpu_test'; STUB_FAIL_TEST = 'a_gpu_test' }

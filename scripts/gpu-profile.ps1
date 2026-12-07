@@ -47,7 +47,7 @@
 # builds its own binary, not every test binary of the workspace (#710); a
 # name no source defines where it can be told builds the whole workspace's,
 # as before. One listing checks that every name resolves (a name that matches
-# nothing would otherwise pass with no test run), before the lock; then each
+# nothing would otherwise pass with no test run), under the lock; then each
 # runs alone, as stage 3 runs, its wall time reported like a stage's.
 #
 # Three stages, each timed and reported at the end (GitHub #135):
@@ -158,12 +158,16 @@ function Write-StageSummary {
 # prints in the middle of its own), each test in it (libtest's
 # `test <name> ... ` line, which it prints as the test starts under
 # --test-threads=1; the child's line of the same test counted once) and the
-# loads each made. Times are this script's clock at each line's arrival.
+# loads each made. Times are this script's clock at each line's arrival, but
+# a test's start: libtest ends its `test <name> ... ` with no newline, so the
+# line arrives with the test's first output, or its `ok` at its end, and the
+# test starts at the arrival of the line before it, the previous test's end.
 $Clock = [Diagnostics.Stopwatch]::StartNew()
 $Binaries = New-Object System.Collections.Generic.List[object]
 $TestRows = New-Object System.Collections.Generic.List[object]
 $OpenBinary = $null
 $OpenTest = $null
+$LastLineAt = 0.0
 
 function Close-OpenTest([double]$Now) {
     if ($script:OpenTest) { $script:OpenTest.Seconds = $Now - $script:OpenTest.Start }
@@ -178,6 +182,8 @@ function Close-OpenBinary([double]$Now) {
 
 function Measure-Line([string]$Line) {
     $now = $script:Clock.Elapsed.TotalSeconds
+    $before = $script:LastLineAt
+    $script:LastLineAt = $now
     # Read without colours, should cargo or a test print them into the pipe.
     $Line = $Line -replace '\x1b\[[0-9;]*m', ''
     if ($Line -match '^\s+Running (\S.*) \((.+)\)\s*$') {
@@ -191,9 +197,9 @@ function Measure-Line([string]$Line) {
     } elseif ($Line -match '^\s+Doc-tests ') {
         Close-OpenBinary $now
     } elseif ($script:OpenBinary -and $Line -match '^test (\S+) \.\.\. ' -and -not ($script:OpenTest -and $script:OpenTest.Name -eq $Matches[1])) {
-        Close-OpenTest $now
+        Close-OpenTest $before
         $script:OpenBinary.Tests++
-        $script:OpenTest = [pscustomobject]@{ Name = $Matches[1]; Binary = $script:OpenBinary.Name; Start = $now; Seconds = 0.0; Loads = 0 }
+        $script:OpenTest = [pscustomobject]@{ Name = $Matches[1]; Binary = $script:OpenBinary.Name; Start = $before; Seconds = 0.0; Loads = 0 }
         $script:TestRows.Add($script:OpenTest)
     }
     # Anywhere in a line: a test's output that ends without a newline puts
@@ -319,17 +325,6 @@ try {
                 if ($LASTEXITCODE -ne 0) { return }
             }
         }
-        # One listing that each name resolves.
-        $listed = foreach ($build in $Builds) {
-            & cargo test @build -- --list --ignored --exact @Test
-            if ($LASTEXITCODE -ne 0) { FailWithCode "listing the named tests" $LASTEXITCODE }
-        }
-        foreach ($GpuTest in $Test) {
-            if (@($listed) -notcontains "${GpuTest}: test") {
-                Write-Host "GPU profile: no #[ignore]d test is named '$GpuTest' (cargo test -- --list --ignored --exact): not running the named tests."
-                exit 1
-            }
-        }
     } else {
         if (-not $SkipKernelBuild) {
             # The leaf and its op tests' executables; stage 1 runs them.
@@ -380,6 +375,19 @@ try {
     Write-Host "GPU profile: preflight passed -- running the profile."
 
     if ($Test.Count -gt 0) {
+        # One listing that each name resolves, under the lock as the runs are:
+        # it starts the test binaries, whose `*_gpu-*` names the GPU guard of
+        # anyone else's `make start` or `make gpu-run` refuses on.
+        $listed = foreach ($build in $Builds) {
+            & cargo test @build -- --list --ignored --exact @Test
+            if ($LASTEXITCODE -ne 0) { FailWithCode "listing the named tests" $LASTEXITCODE }
+        }
+        foreach ($GpuTest in $Test) {
+            if (@($listed) -notcontains "${GpuTest}: test") {
+                Write-Host "GPU profile: no #[ignore]d test is named '$GpuTest' (cargo test -- --list --ignored --exact): not running the named tests."
+                exit 1
+            }
+        }
         # $GpuTest, not $Name: the block runs inside Invoke-Stage, whose $Name
         # is the stage's. Each name runs in the targets that define it.
         foreach ($GpuTest in $Test) {
