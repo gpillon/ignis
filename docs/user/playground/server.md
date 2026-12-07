@@ -223,7 +223,7 @@ what that family can set for itself: the fields that take a value per family
 takes; a field with one value for every model, such as
 `server.request_timeout`, is changed in All models. The running family's
 segment is filled orange. The groups
-(Server, Model, Speed options from 0.11.3, VRAM, Prompt reuse, Model switch, Speculative decoding,
+(Server, Model, Speed options, VRAM, Prompt reuse, Model switch, Speculative decoding,
 Vision, Media, image, Download, N-gram table, KV-disk) are listed on the left;
 an orange count marks the groups holding a change.
 

@@ -112,7 +112,7 @@ Prefill runs the prompt through the model once to fill its KV pages and
 recurrent state and to draw the first token. Two rules shape it:
 
 - **One prompt prefills at a time.** There is a single prefill lane; other
-  prompts wait their turn behind it. From 0.11.3 a short prompt may
+  prompts wait their turn behind it. A short prompt may
   **overtake** the one
   prefilling at a chunk boundary, which then resumes where it stopped
   ([overtakes](../configuration/context-and-speculation.md#overtakes)).

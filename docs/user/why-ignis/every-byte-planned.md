@@ -42,9 +42,8 @@ The 27B's share is what it leaves on an RTX 50 or RTX PRO card, whose decode
 graphs hold no copies, by the decode lanes the load ran: 56 MiB at eight
 lanes, about 8 MiB at one, 14 MiB at two (the `rtx-16gb` profile's) and 26 MiB
 at four to seven, and about 8 MiB at any lanes with the MTP head (the
-`rtx-12gb` profile's drafter). From 0.11.3 a load below eight lanes adds back its own
-lanes' share; 0.11.2 added back eight lanes' share at any lanes, up to 50 MB
-more than the process held. Where the graphs
+`rtx-12gb` profile's drafter). A load below eight lanes adds back its own
+lanes' share. Where the graphs
 still copy (an RTX 30 or RTX 40 card, or `IGNIS_DECODE_GRAPH_COPIES=1`) the
 process holds 24 MiB more than that, so a reload there plans about 0.3% fewer
 KV pages than its cold start did. A load past 7 drafts leaves more beside it,

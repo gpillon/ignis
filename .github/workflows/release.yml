@@ -897,8 +897,8 @@ jobs:
 
             ### Models
 
-            The stable models are the 27B and Flash-Next. Qwen4-35B-A3B is
-            0.11.3's first experiment: it works and it is measured, and it may
+            The stable models are the 27B and Flash-Next. Qwen4-35B-A3B is an
+            experiment since 0.11.3: it works and it is measured, and it may
             change in a later release.
 
             ### Container image (linux/amd64)

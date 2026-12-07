@@ -102,10 +102,9 @@ records the pin keeps reach VRAM
 through a few buffers held while the experts load (the plan's `load_staging`
 line, ~0.3-0.9 GB). The load logs `ignis.runtime.flash_next_pinned_experts`
 with what it pinned; the Monitor's expert slots and `ignis_expert_cache_slots`
-count the LRU's slots only, which rebalancing moves between the classes from
-0.11.3 ([the expert cache's split](vram-and-kv-pool.md#the-expert-caches-split)),
-and which also grow by the staging ring's slots while it is lent, from 0.11.3
-([the staging ring lent to the expert cache](vram-and-kv-pool.md#the-staging-ring-lent-to-the-expert-cache)). A pin the cache cannot hold while every K class
+count the LRU's slots only, which rebalancing moves between the classes
+([the expert cache's split](vram-and-kv-pool.md#the-expert-caches-split)),
+and which also grow by the staging ring's slots while it is lent ([the staging ring lent to the expert cache](vram-and-kv-pool.md#the-staging-ring-lent-to-the-expert-cache)). A pin the cache cannot hold while every K class
 keeps the slots of the widest decode step (a verify round's rows under MTP)
 is refused at start, naming the most it can pin and where the value was set:
 the flag, the environment, a config file or the profile. A card that holds every expert keeps none in RAM already
@@ -123,7 +122,7 @@ NVMe was not measured.
 
 ## Host RAM for Qwen4-35B-A3B
 
-From 0.11.3. On a 32 GB card every expert of Qwen4-35B-A3B is in VRAM, so none
+On a 32 GB card every expert of Qwen4-35B-A3B is in VRAM, so none
 is in host RAM. What it keeps there is its n-gram table, **11.5 GB**, held whole
 where the host has room for it: every built-in profile sets its
 `ngram.hot_bytes` to `auto` (the flag `--qwen435ba3b-ngram-hot-bytes`), which

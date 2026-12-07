@@ -105,7 +105,7 @@ prefills (`--model-decode-share`, 25 percent by default). See
 
 **DFlash2.** A speculative-decoding drafter: a five-layer, sliding-window model
 beside the target. The 27B's is its default, grafted into its artifact, and
-proposes 1 to 15 tokens per round; from 0.11.3 Qwen4-35B-A3B's, in a file of its
+proposes 1 to 15 tokens per round; Qwen4-35B-A3B's, in a file of its
 own beside the model, proposes 1 to 7 when you choose it. See
 [speculative decoding](../concepts/speculative-decoding.md).
 
@@ -128,8 +128,8 @@ and [Qwen4-35B-A3B's](../concepts/speculative-decoding.md#qwen4-35b-a3bs-two-dra
 
 **Expert cache.** On Flash-Next, the pools of VRAM, one per K class, that hold
 the experts in use, replaced least-recently-used. It takes what the KV pool
-leaves and is refused below 12 GiB. Its bytes are fixed for the load; from
-0.11.3 their split among the pools follows the decode traffic (rebalancing). See
+leaves and is refused below 12 GiB. Its bytes are fixed for the load;
+their split among the pools follows the decode traffic (rebalancing). See
 [models and artifacts](../concepts/models-and-artifacts.md) and
 [the VRAM plan](../concepts/vram-plan.md).
 
@@ -175,7 +175,7 @@ newer than the card is refused `409 model_above_gpu_generation`. See
 `switch`, `spec`, `vision`, `media`, `download`, `ngram`, `kv_disk`). See
 [configuration](../configuration/index.md).
 
-**Hand-back.** From 0.11.3, Flash-Next's expert cache returning the staging
+**Hand-back.** Flash-Next's expert cache returning the staging
 ring it was lent during decode, before every prefill (an overtaking prompt's
 too) and every image encode: each pool evicts its least recently used experts
 and copies the rest out of the ring. See [the staging ring lent](../configuration/vram-and-kv-pool.md#the-staging-ring-lent-to-the-expert-cache).
@@ -229,7 +229,7 @@ protection and eviction order. See
 `GET /v1/models`. See
 [model switching and idle unload](../concepts/switching-and-idle-unload.md).
 
-**Lending.** From 0.11.3, Flash-Next's staging ring held by the expert cache as
+**Lending.** Flash-Next's staging ring held by the expert cache as
 more slots of its pools while no prefill runs (`--vram-expert-lend`), and
 handed back before the next prefill or image encode. See
 [the staging ring lent](../configuration/vram-and-kv-pool.md#the-staging-ring-lent-to-the-expert-cache).
@@ -259,7 +259,7 @@ under the `rtxpro6000` profile. See
 reasoning before it goes on. See
 [reasoning and the loop guard](../concepts/reasoning.md).
 
-**Overtake.** From 0.11.3: short prompts running their whole prompt in the
+**Overtake.** Short prompts running their whole prompt in the
 next prefill call at a chunk boundary of the prompt prefilling, which then
 resumes where it stopped. See
 [overtakes](../configuration/context-and-speculation.md#overtakes).
@@ -283,7 +283,7 @@ draw the first token. See
 [how ignis serves a request](../concepts/how-ignis-serves.md).
 
 **Prefill lane.** The single slot where one prompt prefills at a time; others queue
-behind it, and from 0.11.3 a short one may overtake it at a chunk boundary
+behind it, and a short one may overtake it at a chunk boundary
 (*Overtake*). See [how ignis serves a request](../concepts/how-ignis-serves.md).
 
 **Prefix reuse.** Skipping the prefill of a prompt head an earlier request already
@@ -305,7 +305,7 @@ after it ends so the next turn resumes there. See
 returned as `reasoning_content`. See
 [reasoning and the loop guard](../concepts/reasoning.md).
 
-**Rebalancing.** From 0.11.3, the expert cache's pools, one per K class, sharing
+**Rebalancing.** The expert cache's pools, one per K class, sharing
 its bytes as the decode traffic does: every few rounds an extent of one pool's
 slots moves from its donor class to the recipient, the class whose missed
 experts it would save the most bytes of. See
@@ -394,7 +394,7 @@ can yield several tokens. See
 
 **Staging ring.** The VRAM plan's `prefill_staging` line on Flash-Next when the
 experts stream from RAM: two layers' worth of experts a prefill's misses pass
-through, which an image encode also uses. From 0.11.3 it is lent to the expert
+through, which an image encode also uses. It is lent to the expert
 cache between prefills (lending). See
 [the staging ring lent](../configuration/vram-and-kv-pool.md#the-staging-ring-lent-to-the-expert-cache).
 

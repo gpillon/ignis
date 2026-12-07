@@ -18,7 +18,7 @@ tabs, **General** and **Tools**.
 |---|---|---|
 | **System prompt** (`User` tab) | empty | your text, after the ignis prompt |
 | **System prompt** (`ignis` tab) | read-only | what the tools that are on write: the date, how to call agents, the web, and so on |
-| **Thinking**: Default, then the efforts the loaded model has: Off, Low, Medium, Xhigh and Max on Qwen3.8; from 0.11.3 Off, Low, High, Xhigh and Max on Qwen4-35B-A3B | Default (before 0.11.3, Xhigh) | `reasoning_effort`: nothing for Default, else `none`, `low`, `medium`, `high`, `xhigh` or `max` |
+| **Thinking**: Default, then the efforts the loaded model has: Off, Low, Medium, Xhigh and Max on Qwen3.8; Off, Low, High, Xhigh and Max on Qwen4-35B-A3B | Default | `reasoning_effort`: nothing for Default, else `none`, `low`, `medium`, `high`, `xhigh` or `max` |
 | **Thinking budget**: Default, Off, 2K, 4K, 8K, 16K, or a number | Default | `thinking_budget`: nothing for Default, `0` for Off, else the count |
 | **Temperature** | 1.00 | `temperature` |
 | **top_p** | 0.95 | `top_p` |
@@ -38,7 +38,7 @@ the same from turn to turn, so the server can reuse the whole prompt prefix
 ### Thinking and its budget
 
 **Thinking** is how hard the model reasons before it answers; **Off** answers
-straight away, **Max** reasons without a budget. From 0.11.3 **Default** leaves
+straight away, **Max** reasons without a budget. **Default** leaves
 it to the server (`model.reasoning_effort`), and where that is unset to the
 model: `xhigh` on Qwen3.8, `high` on Qwen4-35B-A3B. An effort picked for one
 model counts again when you switch back to it; a model without it runs at

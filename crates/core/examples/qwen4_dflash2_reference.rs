@@ -625,7 +625,7 @@ struct Options {
 }
 
 fn run(taps_dir: &Path, out: &Path, o: &Options) -> Result<(), String> {
-    let dir = ignis_core::flash_next::qwen4_dir();
+    let dir = std::env::var_os("IGNIS_QWEN4_DIR").map(std::path::PathBuf::from).ok_or("IGNIS_QWEN4_DIR names no directory")?;
     let main_path = dir.join(QWEN4_35B_A3B_ARTIFACT_FILE_NAME);
     let main = Reader::open(&main_path).map_err(|e| format!("open {}: {e}", main_path.display()))?;
     let target = FlashNextGeometry::of(&main).map_err(|e| e.to_string())?;

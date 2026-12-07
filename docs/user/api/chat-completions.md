@@ -16,12 +16,12 @@ Accepts `messages` (role + content), `model`, `stream`, `max_tokens`,
   (default) or `agent`. The same class can be stated as an `@agent` suffix on
   the model name.
 - `reasoning_effort` is `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or
-  `max`, and from 0.11.3 also `off`, which is `none`. A level the model does not
+  `max`, and also `off`, which is `none`. A level the model does not
   have is the next one up that it has, else its highest
   ([each model's levels](../concepts/reasoning.md#thinking-and-its-budget)).
 - `enable_thinking` and `preserve_thinking` are **Ignis extensions**: whether
   the model thinks, and whether the prompt keeps the reasoning of earlier turns.
-  Both are also read from `chat_template_kwargs`, and from 0.11.3 so is
+  Both are also read from `chat_template_kwargs`, and so is
   `reasoning_effort`. A field sent in both places must have one value.
 - `thinking_budget` is an **Ignis extension**: the reasoning tokens this
   request may spend before its close is forced. Absent takes
@@ -186,7 +186,7 @@ Accepts `messages` (role + content), `model`, `stream`, `max_tokens`,
   on Flash-Next `strict` is accepted and inert (GitHub #581), and
   Qwen4-35B-A3B refuses `strict: true`
   ([Held tools](structured-output.md#held-tools-strict-true)).
-- Qwen4-35B-A3B (from 0.11.3) takes tools in its own format, on this route and
+- Qwen4-35B-A3B takes tools in its own format, on this route and
   on the Responses API:
   - The model reads each tool with its fields in the order you sent them.
   - Results sent together are put in the order of their calls by
