@@ -663,6 +663,18 @@ records a baseline.
   flags, and the tables name the build with them: one server against itself
   with a setting on and off, e.g. `--baseline <exe> --candidate <exe>
   --candidate-arg --model-prefill-dense-activations --candidate-arg fp8`.
+- **The two ways** (GitHub #886). The last build (the candidate, or the one
+  build measured alone) is also started with the speed options on, its own
+  words then `--speed-options on`, as a build of its own,
+  `<name>-speed-options`: a column of every table, held against the build it
+  is of (`candidate-speed-options against candidate`) where the others are
+  held against the baseline. Its answers move bits by design, so "Answers
+  identical to the baseline's" does not hold them to the baseline's; on a
+  drafter they are held to its own first start without drafting. A build older than the switch refuses
+  it: its starts are skipped and say so with the refusal. `--exact-only`
+  (`QWEN4_COMPARE_ARGS=--exact-only` through make) runs each build exact
+  alone, for a run that must stay short; `--smoke` starts
+  the second way once and not under the profiler.
 - **The requests.** Answers of code, JSON, conversation and prose, one request at a
   time, and at each count of `--at-once` (4 by default; `2,3,4,8` lists several)
   at temperature 0 and again at 1, in as many rounds of that count as make each

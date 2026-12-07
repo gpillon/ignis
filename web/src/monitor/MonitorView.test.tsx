@@ -378,6 +378,28 @@ describe("MonitorView", () => {
     expect(unnamed).not.toContain(">Drafter<");
   });
 
+  // GitHub #886: the speed options, from the load's own series; each option by its field, as the server names it.
+  it("shows the speed options' switch and each option's state, and no card from a server that does not say them", () => {
+    const now = Date.now();
+    const render = (text: string) => renderToStaticMarkup(<MonitorView state={applyScrape(initialMonitor(), { kind: "ok", text }, now, 3)} />).replace(/<!-- -->/g, "");
+    const on = render(`${IGNIS_EXPOSITION}ignis_speed_options_switch 1
+ignis_speed_option_info{option="model.prefill_dense_activations",value="fp8",state="on",source="speed_options"} 1
+`);
+    expect(on).toContain('aria-label="Speed options"');
+    expect(on).toContain("1 of 1 on");
+    expect(on).toContain("model.prefill_dense_activations");
+    expect(on).toContain("On, fp8, by the switch");
+    expect(on).not.toContain("--speed-options on turns them on");
+    const off = render(`${IGNIS_EXPOSITION}ignis_speed_options_switch 0
+ignis_speed_option_info{option="model.prefill_dense_activations",value="bf16",state="off",source="default"} 1
+`);
+    expect(off).toContain("0 of 1 on");
+    expect(off).toContain("Off, bf16, by default");
+    expect(off).toContain("--speed-options on turns them on");
+    expect(render(`${IGNIS_EXPOSITION}ignis_speed_options_switch 1\n`)).toContain("None for this model");
+    expect(render(IGNIS_EXPOSITION)).not.toContain('aria-label="Speed options"');
+  });
+
   it("says when the key is wanted instead of drawing charts", () => {
     const html = renderToStaticMarkup(<MonitorView state={applyScrape(initialMonitor(), { kind: "unauthorized" }, 0, 1)} />);
     expect(html).toContain("ignis wants the API key for its metrics");

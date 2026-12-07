@@ -145,6 +145,18 @@ describe("rowView", () => {
     expect(view("model.adapt_context_step", null).note).toEqual({ kind: "only", family: "qwen38" });
   });
 
+  it("says the speed options' switch turned on a value no one named (GitHub #886), also for a field only one model takes", () => {
+    const turned = withRow("model.adapt_context_step", "qwen38", { source: "speed_options", spelling: "--speed-options" });
+    for (const scope of ["qwen38", null]) {
+      const on = view("model.adapt_context_step", scope, turned);
+      expect(on.note).toEqual({ kind: "scoped", origin: { kind: "speed", spelling: "--speed-options" } });
+      expect(noteLines(on, undefined)).toEqual(["Turned on by --speed-options"]);
+      expect(canUseShared(on, undefined)).toBe(false);
+    }
+    const unspelled = view("model.adapt_context_step", "qwen38", withRow("model.adapt_context_step", "qwen38", { source: "speed_options", spelling: undefined }));
+    expect(noteLines(unspelled, undefined)).toEqual(["Turned on by the speed options"]);
+  });
+
   it("reads a family's value by its origin: the profile's and a flag's are neither own nor removable", () => {
     const profile = view("vram.headroom_bytes", "qwen38");
     expect(profile).toMatchObject({ inForce: { value: "1200M", scope: "qwen38" }, shared: "1536M", note: { kind: "scoped", origin: { kind: "profile", name: "rtx5090" } } });
@@ -481,6 +493,7 @@ describe("groupTitle", () => {
   it("titles the connector's group, and shows a group it does not know by its key", () => {
     expect(groupTitle("connector")).toBe("Connector");
     expect(groupTitle("kv_disk")).toBe("KV-disk");
+    expect(groupTitle("speed")).toBe("Speed options");
     expect(groupTitle("a_new_group")).toBe("a_new_group");
   });
 });

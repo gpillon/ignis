@@ -910,6 +910,184 @@ fn the_prefill_dense_activations_are_qwen4s_and_refuse_the_other_models() {
     }
 }
 
+// ── the speed options: one switch for the options that move bits (GitHub #886) ──
+
+/// The prompt activations a Qwen4-35B-A3B load of `config` runs.
+fn qwen4_activations(config: &Config) -> PrefillDenseActivations {
+    config.for_family(ModelFamily::Qwen4_35bA3b).expect("starts Qwen4-35B-A3B").prefill_dense_activations
+}
+
+/// Off by default. On, every member its own field leaves unset takes its
+/// "on" value; a member's own field wins over the switch either way, a
+/// value equal to its default included, from every source the operator
+/// writes.
+#[test]
+fn the_speed_options_turn_on_every_member_its_own_field_leaves_unset() {
+    use PrefillDenseActivations::{Bf16, Fp8};
+    for (flags, runs) in [
+        (&[][..], Bf16),
+        (&["--speed-options", "off"][..], Bf16),
+        (&["--speed-options", "on"][..], Fp8),
+        (&["--speed-options"][..], Fp8),
+        (&["--speed-options", "on", "--model-prefill-dense-activations", "bf16"][..], Bf16),
+        (&["--speed-options", "off", "--model-prefill-dense-activations", "fp8"][..], Fp8),
+        (&["--model-prefill-dense-activations", "fp8"][..], Fp8),
+    ] {
+        assert_eq!(qwen4_activations(&config(flags)), runs, "{flags:?}");
+    }
+    let env = env_map(&[("IGNIS_SPEED_OPTIONS", "on")]);
+    assert_eq!(qwen4_activations(&expect_config(resolve(&[], env).expect("resolve"))), Fp8, "the env var");
+    let env = env_map(&[("IGNIS_SPEED_OPTIONS", "on"), ("IGNIS_MODEL_PREFILL_DENSE_ACTIVATIONS", "bf16")]);
+    assert_eq!(qwen4_activations(&expect_config(resolve(&[], env).expect("resolve"))), Bf16, "the member's env var");
+    let files = MemFiles::with(&[
+        ("on.yaml", "speed:\n  options: on\n"),
+        ("held.yaml", "speed:\n  options: on\nmodel:\n  qwen435ba3b:\n    prefill_dense_activations: bf16\n"),
+    ]);
+    assert_eq!(qwen4_activations(&with_files(&["--config", "on.yaml"], no_env, &files).unwrap()), Fp8, "the file");
+    assert_eq!(qwen4_activations(&with_files(&["--config", "held.yaml"], no_env, &files).unwrap()), Bf16, "the member's file key");
+    let flag_over_file = with_files(&["--config", "on.yaml", "--speed-options", "off"], no_env, &files).unwrap();
+    assert_eq!(qwen4_activations(&flag_over_file), Bf16, "a flag over the file");
+}
+
+/// A member the switch turned on says so where its value came from, by the
+/// switch's own spelling; one the operator named keeps its own origin.
+#[test]
+fn a_member_the_switch_turned_on_comes_from_the_switch() {
+    let origin = |config: &Config| {
+        let fitted = config.for_family(ModelFamily::Qwen4_35bA3b).unwrap();
+        fitted.basis.resolution().origin("model", "prefill_dense_activations").cloned()
+    };
+    let on = origin(&config(&["--speed-options", "on"])).expect("the switch's");
+    assert_eq!((on.source, on.spelling.as_str()), (source::Source::SpeedOptions, "--speed-options"));
+    assert!(!on.source.explicit(), "the operator named the switch, not the field");
+    let by_env = expect_config(resolve(&[], env_map(&[("IGNIS_SPEED_OPTIONS", "1")])).unwrap());
+    let by_env = origin(&by_env).expect("the switch's");
+    assert_eq!((by_env.source, by_env.spelling.as_str()), (source::Source::SpeedOptions, "IGNIS_SPEED_OPTIONS"));
+    let named = origin(&config(&["--speed-options", "on", "--model-prefill-dense-activations", "bf16"])).expect("the flag's");
+    assert_eq!(named.source, source::Source::Flag);
+    assert_eq!(origin(&config(&["--speed-options", "off"])), None, "off: the hardcoded default");
+}
+
+/// The 27B and Flash-Next take none of Qwen4-35B-A3B's options through the
+/// switch, at a start or a switch to them, and neither refuses it.
+#[test]
+fn the_other_models_take_none_of_qwen4s_speed_options() {
+    let on = config(&["--speed-options", "on"]);
+    for family in [ModelFamily::Qwen38_27b, ModelFamily::FlashNext] {
+        let fitted = on.for_family(family).unwrap_or_else(|e| panic!("{family:?}: {e}"));
+        assert_eq!(fitted.prefill_dense_activations, PrefillDenseActivations::Bf16, "{family:?}");
+        assert_eq!(fitted.basis.resolution().origin("model", "prefill_dense_activations"), None, "{family:?}");
+        let (switched, dropped) = fit_to_family(&on, family).unwrap();
+        assert_eq!(switched.prefill_dense_activations, PrefillDenseActivations::Bf16, "{family:?}: a switch to it");
+        assert!(dropped.is_empty(), "{family:?}: {dropped:?}");
+    }
+    assert_eq!(on.prefill_dense_activations, PrefillDenseActivations::Bf16, "before an artifact names a family");
+}
+
+/// The load's `ignis.config.speed_options` line, of `config` fitted to
+/// `family`.
+fn speed_line(config: &Config, family: ModelFamily) -> String {
+    let fitted = config.for_family(family).unwrap();
+    speed_options::SpeedOptions::of(fitted.basis.resolution(), family).line()
+}
+
+/// The load's line names the switch, how many of the options the model takes
+/// are on, each with its value and where it came from, and while some are
+/// off with the switch off, the switch that turns them on.
+#[test]
+fn the_load_line_names_the_switch_and_each_options_state() {
+    let qwen4 = ModelFamily::Qwen4_35bA3b;
+    assert_eq!(
+        speed_line(&config(&[]), qwen4),
+        "speed options off: 0 of 1 on for Qwen4-35B-A3B; off: model.prefill_dense_activations bf16 (default); --speed-options on turns them on"
+    );
+    assert_eq!(
+        speed_line(&config(&["--speed-options", "on"]), qwen4),
+        "speed options on: 1 of 1 on for Qwen4-35B-A3B; on: model.prefill_dense_activations fp8 (--speed-options)"
+    );
+    assert_eq!(
+        speed_line(&config(&["--speed-options", "on", "--model-prefill-dense-activations", "bf16"]), qwen4),
+        "speed options on: 0 of 1 on for Qwen4-35B-A3B; off: model.prefill_dense_activations bf16 (--model-prefill-dense-activations)"
+    );
+    assert_eq!(
+        speed_line(&config(&["--model-prefill-dense-activations", "fp8"]), qwen4),
+        "speed options off: 1 of 1 on for Qwen4-35B-A3B; on: model.prefill_dense_activations fp8 (--model-prefill-dense-activations)"
+    );
+    assert_eq!(speed_line(&config(&["--speed-options", "on"]), ModelFamily::Qwen38_27b), "speed options on: none for Qwen3.8-27B");
+    assert_eq!(speed_line(&config(&[]), ModelFamily::FlashNext), "speed options off: none for Qwen3.8-Flash-Next");
+}
+
+/// The file `config generate` writes names the switch and leaves each option
+/// the operator did not name to it: a start reading the file back turns the
+/// options on or off with the switch, the file's or a flag's, as the start
+/// that wrote it did. An option the operator named is written, and holds
+/// against the switch read back as it did. What `GET /v1/config` shows
+/// keeps every option's value, the one in force.
+#[test]
+fn a_generated_file_leaves_each_option_no_one_named_to_the_switch() {
+    use PrefillDenseActivations::{Bf16, Fp8};
+    let shown = Format::Yaml.write(&file::effective_document(&config(&[])));
+    assert!(shown.contains("prefill_dense_activations: bf16"), "{shown}");
+    let generated = |flags: &[&str]| Format::Yaml.write(&file::generated_document(&config(flags)));
+    let (off, on, named) = (generated(&[]), generated(&["--speed-options", "on"]), generated(&["--speed-options", "on", "--model-prefill-dense-activations", "bf16"]));
+    assert!(!off.contains("prefill_dense_activations") && !on.contains("prefill_dense_activations"), "{off}\n{on}");
+    assert!(named.contains("prefill_dense_activations: bf16"), "{named}");
+    let files = MemFiles::with(&[("off.yaml", &off), ("on.yaml", &on), ("named.yaml", &named)]);
+    let read = |flags: &[&str]| qwen4_activations(&with_files(flags, no_env, &files).unwrap());
+    for (flags, runs) in [
+        (&["--config", "off.yaml"][..], Bf16),
+        (&["--config", "off.yaml", "--speed-options", "on"][..], Fp8),
+        (&["--config", "on.yaml"][..], Fp8),
+        (&["--config", "on.yaml", "--speed-options", "off"][..], Bf16),
+        (&["--config", "named.yaml"][..], Bf16),
+    ] {
+        assert_eq!(read(flags), runs, "{flags:?}");
+    }
+}
+
+/// The switch turns on no option where the card cannot run it: left to the
+/// switch, the option keeps its own value there, as a setting is ignored
+/// where its feature does not run, and the load's line says it is off. Named,
+/// it is the operator's, whatever the card: the load refuses it by name.
+#[test]
+fn the_switch_turns_on_no_option_the_card_cannot_run() {
+    use PrefillDenseActivations::{Bf16, Fp8};
+    for (label, card, runs) in [
+        ("8.6", card_of(24.0, "NVIDIA GeForce RTX 3090", (8, 6), "86;120a"), Bf16),
+        ("12.0", card_of(31.8, "NVIDIA GeForce RTX 5090", (12, 0), "86;120a"), Fp8),
+    ] {
+        let on = |flags: &[&str]| resolve_on(&args(flags), no_env, &file::NoFiles, &|| card.clone()).map(expect_config).unwrap();
+        let switched = on(&["--speed-options", "on"]);
+        assert_eq!(qwen4_activations(&switched), runs, "{label}");
+        let line = speed_line(&switched, ModelFamily::Qwen4_35bA3b);
+        let said = if runs == Fp8 { "model.prefill_dense_activations fp8 (--speed-options)" } else { "model.prefill_dense_activations bf16 (default)" };
+        assert!(line.starts_with("speed options on: ") && line.contains(said), "{label}: {line}");
+        assert_eq!(qwen4_activations(&on(&["--speed-options", "on", "--model-prefill-dense-activations", "fp8"])), Fp8, "{label}: the operator's");
+    }
+}
+
+/// With the switch off and no option named, every model's load is the one
+/// before the switch existed: the same shape, field for field.
+#[test]
+fn the_switch_off_loads_every_model_as_before() {
+    for family in [ModelFamily::Qwen4_35bA3b, ModelFamily::Qwen38_27b, ModelFamily::FlashNext] {
+        let before = crate::runtime::EngineShape::from(&config(&[]).for_family(family).unwrap());
+        let off = crate::runtime::EngineShape::from(&config(&["--speed-options", "off"]).for_family(family).unwrap());
+        assert_eq!(off, before, "{family:?}");
+        assert_eq!(before.prefill_dense_activations, PrefillDenseActivations::Bf16, "{family:?}");
+    }
+}
+
+/// A value that is neither on nor off is refused by the spelling it came
+/// under.
+#[test]
+fn an_unknown_speed_options_value_is_refused_by_name() {
+    let err = refused(&["--speed-options", "fast"]);
+    assert!(err.contains("--speed-options") && err.contains("fast"), "{err}");
+    let err = resolve(&[], env_map(&[("IGNIS_SPEED_OPTIONS", "most")])).expect_err("refused").0;
+    assert!(err.contains("IGNIS_SPEED_OPTIONS") && err.contains("most"), "{err}");
+}
+
 #[test]
 fn the_same_named_budget_buys_more_tokens_under_hq() {
     // The format is a real option: one budget, two capacities. This is the

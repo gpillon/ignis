@@ -729,6 +729,7 @@ async fn a_load_with_kv_disk_exports_the_tier_from_the_first_scrape_within_bound
             draft_positions: 0,
             drafter: None,
             drafter_file: None,
+            speed_options: Default::default(),
         },
     );
     let (api, metrics) = apps(server);

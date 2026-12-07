@@ -373,6 +373,39 @@ const ACTIVATIONS: &[Activation] = &[
             })
         },
     },
+    // GitHub #886: the switch on every text model's load; the options on a model that takes one.
+    Activation {
+        when: "on a text model's load, from its start",
+        activate: |m| {
+            m.set_load_reservations(LoadReservations {
+                speed_options: crate::config::speed_options::SpeedOptions {
+                    family: Some(ignis_core::compute::ModelFamily::Qwen38_27b),
+                    ..Default::default()
+                },
+                ..LoadReservations::none()
+            })
+        },
+    },
+    Activation {
+        when: "on a load of a model that takes a speed option, from its start",
+        activate: |m| {
+            let option = crate::config::speed_options::OptionState {
+                key: "model.prefill_dense_activations".to_owned(),
+                value: "fp8".to_owned(),
+                on: true,
+                source: "speed_options",
+                spelling: Some("--speed-options".to_owned()),
+            };
+            m.set_load_reservations(LoadReservations {
+                speed_options: crate::config::speed_options::SpeedOptions {
+                    family: Some(ignis_core::compute::ModelFamily::Qwen4_35bA3b),
+                    switch: true,
+                    options: vec![option],
+                },
+                ..LoadReservations::none()
+            })
+        },
+    },
     Activation { when: "after the first call to a counting route", activate: |m| m.record_tokenize(TokenizeRoute::Tokenize) },
     Activation { when: "on a server that has seen an image job", activate: |m| m.set_image_queue(0, 0) },
     Activation { when: "on a server that has been asked for a transcription", activate: |m| m.set_speech_gauges(0, 0) },
@@ -760,6 +793,25 @@ mod tests {
         for page in pages() {
             assert!(page.text.starts_with("---\ntitle: \""), "{}", page.file);
             assert!(page.text.ends_with('\n') && !page.text.ends_with("\n\n"), "{}", page.file);
+        }
+    }
+
+    /// GitHub #886: the speed options' page has a row of each option of the
+    /// group: its flag at its "on" value, each model it names, and what it
+    /// changes, as the group's table says it.
+    #[test]
+    fn the_speed_options_page_has_a_row_of_each_option() {
+        use crate::config::speed_options::MEMBERS;
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/user/configuration/speed-options.md");
+        let page = std::fs::read_to_string(&path).expect("the guide's page");
+        for member in MEMBERS {
+            let meta = crate::config::schema::field(member.group, member.name).expect("a declared field");
+            let flag = format!("| `{} {}`", meta.flag(), member.on);
+            let row = page.lines().find(|line| line.starts_with(&flag)).unwrap_or_else(|| panic!("no row of {flag} in {}", path.display()));
+            for family in member.families {
+                assert!(row.contains(family.name()), "{flag}: {} is not named", family.name());
+            }
+            assert!(row.to_lowercase().contains(&member.changes.to_lowercase()), "{flag}: not `{}`", member.changes);
         }
     }
 }

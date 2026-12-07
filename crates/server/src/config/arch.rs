@@ -307,7 +307,7 @@ impl Sm120aRoute {
 
 /// Whether `card` runs the sm_120a set's kernels: with no card read (the
 /// mock build, a caller that injects none) nothing is refused or rerouted.
-fn runs_sm120a(card: Option<&CardReading>) -> bool {
+pub(super) fn runs_sm120a(card: Option<&CardReading>) -> bool {
     card.is_none_or(|card| card.built_for.sm120a_kernels_run_on(card.capability))
 }
 
@@ -415,7 +415,9 @@ impl GivenBy {
     pub fn of(origin: Option<&Origin>) -> Self {
         match origin.map(|origin| origin.source) {
             None | Some(Source::Default) => Self::Default,
-            Some(Source::Profile | Source::Card) => Self::Profile,
+            // GitHub #886: the speed options' switch names no field: its value is kept
+            // where the card and the build run it, as a profile's is.
+            Some(Source::Profile | Source::Card | Source::SpeedOptions) => Self::Profile,
             Some(Source::Patch | Source::Flag | Source::Env | Source::File) => Self::Operator,
         }
     }

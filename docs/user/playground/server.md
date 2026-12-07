@@ -223,7 +223,7 @@ what that family can set for itself: the fields that take a value per family
 takes; a field with one value for every model, such as
 `server.request_timeout`, is changed in All models. The running family's
 segment is filled orange. The groups
-(Server, Model, VRAM, Prompt reuse, Model switch, Speculative decoding,
+(Server, Model, Speed options from 0.11.3, VRAM, Prompt reuse, Model switch, Speculative decoding,
 Vision, Media, image, Download, N-gram table, KV-disk) are listed on the left;
 an orange count marks the groups holding a change.
 
@@ -243,7 +243,7 @@ name, the first sentence of its description (**More** for the rest), and
 where its value comes from: `From profile rtx5090`, `Set by
 IGNIS_MODEL_THINKING_BUDGET` (a flag or an environment variable), `Decided by
 the card, NVIDIA GeForce RTX 3090 (8.6)` (the prompt attention's
-integer band and the dense prefill on a card below compute capability 12.0), `Shared`, or `Own value`. A **reload** mark says a change to it reloads the model. A
+integer band and the dense prefill on a card below compute capability 12.0), `Turned on by --speed-options` (an option the [speed options' switch](../configuration/speed-options.md) turned on), `Shared`, or `Own value`. A **reload** mark says a change to it reloads the model. A
 field set only at start (the bind address, the API key, the artifact) is shown
 read-only, `Set at start`.
 
