@@ -17,7 +17,12 @@
 //   load its launches do not produce first, the up launch a programmatic
 //   dependent of the down launch up to the geometry's kDependentRows;
 // - the prefill route: mix_down and mix_up through fn_linear (tensor cores),
-//   the activation and the reduce on their own.
+//   the activation and the reduce on their own; since GitHub #879, from 65
+//   rows (past every verify round's), at a model's geometry with FP8
+//   projections on a device that holds them (hc_prefill.h), the two products
+//   in launches of their own with the activation and the reduce in their
+//   epilogues, the same bits, and, after a sublayer, its pending inject inside
+//   each wave's norm (hc_norm_inject).
 // Both routes round to BF16 at the module's points (hc.h); they differ only in
 // fp32 summation order. Partials are combined in a fixed order: no atomics,
 // every replay agrees.
@@ -34,6 +39,7 @@
 #include "hc.h"
 
 #include "fusion.h"
+#include "hc_prefill.h"
 
 #include "../moe_combine.cuh"
 #include "../pdl_launch.cuh"
@@ -229,6 +235,36 @@ __global__ void hc_norm(const __nv_bfloat16 *__restrict__ hidden, const __nv_bfl
   const std::int64_t row = blockIdx.y;
   const std::int64_t base = (row * streams + s) * width;
   norm_stream(hidden + base, w + s * width, row_normed, normed + base, width, eps, partial);
+  if (inject != nullptr) {
+    inject_partials(row_normed, inject, s, streams, width, part + (row * streams + s) * streams, partials);
+  }
+}
+
+// hc_norm of the residual as the previous sublayer's inject leaves it (GitHub #879, a prefill wave):
+// each element hc_inject_kernel's bf16(hidden + bf16(y[r][h] * inj[r][s])), stored back in place, then
+// normalized and its inject partials taken as hc_norm does. The inject and the norm one after the
+// other, in one pass over the residual where they took two.
+__global__ void hc_norm_inject(__nv_bfloat16 *__restrict__ hidden, const __nv_bfloat16 *__restrict__ w,
+                               const __nv_bfloat16 *__restrict__ inject, __nv_bfloat16 *__restrict__ normed,
+                               float *__restrict__ part, const __nv_bfloat16 *__restrict__ y,
+                               const float *__restrict__ inj, int32_t streams, int32_t width, float eps) {
+  __shared__ float partial[kWarps];
+  __shared__ float partials[kMaxStreams][kWarps];
+  __shared__ __align__(16) __nv_bfloat16 row_normed[kNormSpan * kThreads];
+  const int32_t s = static_cast<int32_t>(blockIdx.x);
+  const std::int64_t row = blockIdx.y;
+  const std::int64_t base = (row * streams + s) * width;
+  __nv_bfloat16 *residual = hidden + base;
+  const __nv_bfloat16 *y_row = y + row * width;
+  const float weight = inj[row * streams + s];
+  norm_stream_of(
+      [&](int32_t i) {
+        const float injection = bf(__bfloat162float(y_row[i]) * weight);
+        const __nv_bfloat16 r = __float2bfloat16(__bfloat162float(residual[i]) + injection);
+        residual[i] = r;
+        return __bfloat162float(r);
+      },
+      w + s * width, row_normed, normed + base, width, eps, partial);
   if (inject != nullptr) {
     inject_partials(row_normed, inject, s, streams, width, part + (row * streams + s) * streams, partials);
   }
@@ -1226,6 +1262,37 @@ static_assert(kDecodeRows * FlashNextOverlap::kHidden * sizeof(__nv_bfloat16) +
 // capability 9.0 (fn_hc_set_overlap_dependent).
 std::atomic<bool> g_overlap_dependent{true};
 
+// GitHub #879: whether a mix of kPrefillFusedRows rows or more folds a pending inject into its waves' norms
+// and runs its products on hc_prefill.h's kernels where it may (fn_hc_set_prefill_fused).
+std::atomic<bool> g_prefill_fused{true};
+
+// The rows from which a call takes the prefill route's fusions (folds_inject_in_prefill) and a wave
+// its products on hc_prefill.h's kernels (prefill_products): past every verify round's (8 lanes of 8
+// rows, 4 of 16), whose graphs keep the route of before, launch for launch.
+constexpr int32_t kPrefillFusedRows = 65;
+
+// A wave of `rows` rows (kPrefillFusedRows or more) runs its products on hc_prefill.h's kernels: at a
+// geometry they are written for (four streams; Flash-Next's or Qwen4-35B-A3B's hidden and rank: their
+// tiles divide both), FP8 row-scale projections, on a device whose image fn_hc_prepare found. Any other
+// wave keeps fn_linear's products, the activation and the reduce.
+bool prefill_products(const Geometry &g, const HcWeights &w, int32_t rows) {
+  const bool geometry = (g.hidden == FlashNextOverlap::kHidden && g.hc_rank == FlashNextOverlap::kRank) ||
+                        (g.hidden == Qwen4Overlap::kHidden && g.hc_rank == Qwen4Overlap::kRank);
+  return rows >= kPrefillFusedRows && g.streams == kDecodeStreams && geometry &&
+         w.mix_down.format == WeightFormat::Fp8RowScale && w.mix_up.format == WeightFormat::Fp8RowScale &&
+         aligned16(w.mix_down.data) && aligned16(w.mix_up.data) && g_prefill_fused.load(std::memory_order_relaxed) &&
+         hc_prefill::here();
+}
+
+// A pending inject with no combine (the combine, if any, already run) folded into the norm of each wave
+// past the decode route's rows (hc_norm_inject, GitHub #879); a narrower wave's rows take it on their
+// own first (fn_hc_inject), as fn_hc_flush would have. `residual` is the mix's own input.
+struct WaveInject {
+  const __nv_bfloat16 *y = nullptr;
+  const float *inj = nullptr;
+  __nv_bfloat16 *residual = nullptr;
+};
+
 // The overlap route's two launches for `kRows` rows at the geometry D; `kind` kInject at any of its
 // widths (folds_inject_in_overlap(), GitHub #823), kCombine only at one row (folds()).
 template <class D, int32_t kRows>
@@ -1312,6 +1379,10 @@ void fn_hc_set_decode_fused(bool on) { set_fused(Fusion::HcNorm, on); }
 
 void fn_hc_set_overlap_dependent(bool on) { g_overlap_dependent.store(on, std::memory_order_relaxed); }
 
+void fn_hc_prepare() { (void)hc_prefill::prepare(); }
+
+void fn_hc_set_prefill_fused(bool on) { g_prefill_fused.store(on, std::memory_order_relaxed); }
+
 std::size_t fn_hc_mix_scratch_bytes(const Geometry &g, int32_t rows) {
   const auto wave = static_cast<std::size_t>(std::min(rows, kWaveRows));
   const auto width = static_cast<std::size_t>(g.residual_width());
@@ -1344,10 +1415,12 @@ bool folds(const Geometry &g, const HcWeights &w, int32_t rows) {
 // fn_hc_mix, and, with `pending` (only where folds() holds), the inject folded in: the fused down
 // launch rebuilds the residual, hc_up_reduce stores it to `residual` (the mix's own input) and
 // zeroes `acc_zero`. `overlap` false: the decode route where the overlap route would run (the
-// tests' reference, fn_hc_mix_without_overlap).
+// tests' reference, fn_hc_mix_without_overlap). With `wave_inject` (GitHub #879, only from
+// kPrefillFusedRows rows, `pending` then empty), its inject applied to each wave's rows first.
 int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t rows, void *x, float *inj,
             ninfer::DeviceArena &scratch, cudaStream_t stream, const PendingArgs &pending,
-            __nv_bfloat16 *residual, long long *acc_zero, bool overlap, int32_t launch_rows = 0);
+            __nv_bfloat16 *residual, long long *acc_zero, bool overlap, int32_t launch_rows = 0,
+            const WaveInject *wave_inject = nullptr);
 
 }  // namespace
 
@@ -1361,15 +1434,27 @@ int32_t fn_hc_mix_without_overlap(const Geometry &g, const HcWeights &w, const v
   return mix(g, w, hidden, rows, x, inj, scratch, stream, PendingArgs{}, nullptr, nullptr, false);
 }
 
+namespace {
+
+// A pending combine on its own, writing y (none pending: nothing launched).
+int32_t combine(const Geometry &g, const PendingInject &pending, int32_t rows, cudaStream_t stream) {
+  if (pending.acc != nullptr &&
+      ignis_moe_combine(static_cast<uint32_t>(g.hidden), pending.acc, pending.shared, pending.x, pending.w_gate,
+                        static_cast<uint32_t>(rows), pending.y, stream) != 0) {
+    fn_set_error(std::string("the MoE combine: ") + ignis_moe_last_error());
+    return -1;
+  }
+  return 0;
+}
+
+}  // namespace
+
 int32_t fn_hc_flush(const Geometry &g, const PendingInject &pending, void *hidden, int32_t rows,
                     cudaStream_t stream) {
   if (!pending.pending()) {
     return 0;
   }
-  if (pending.acc != nullptr &&
-      ignis_moe_combine(static_cast<uint32_t>(g.hidden), pending.acc, pending.shared, pending.x, pending.w_gate,
-                        static_cast<uint32_t>(rows), pending.y, stream) != 0) {
-    fn_set_error(std::string("the MoE combine: ") + ignis_moe_last_error());
+  if (combine(g, pending, rows, stream) != 0) {
     return -1;
   }
   return fn_hc_inject(g, pending.y, pending.inj, rows, hidden, stream);
@@ -1426,10 +1511,37 @@ bool folds_inject_in_overlap(const Geometry &g, const HcWeights &w, const Pendin
          overlap_route(g, w, rows) && fused(Fusion::Inject);
 }
 
+// GitHub #879: a call whose first wave holds kPrefillFusedRows rows or more (a prompt chunk's) takes
+// its pending inject inside each wave's norm past the decode route's rows (WaveInject), after the
+// combine on its own where there is one, while fn_hc_set_prefill_fused is on: the inject's own pass
+// over the residual (77 us at Qwen4-35B-A3B's 2,048 rows, the norm's two waves 49 us) gone, the norm
+// with it 68 us (#879's microbenchmark, the residual past the L2 as the sublayer leaves it).
+bool folds_inject_in_prefill(const PendingInject &pending, int32_t rows, int32_t launch_rows) {
+  const int32_t wave = std::min(rows, launch_rows > 0 ? std::min(launch_rows, kWaveRows) : kWaveRows);
+  return pending.pending() && wave >= kPrefillFusedRows && g_prefill_fused.load(std::memory_order_relaxed);
+}
+
 // fn_hc_mix_after; `overlap` and `launch_rows` as mix() takes them.
 int32_t mix_after(const Geometry &g, const HcWeights &w, const PendingInject &pending, void *hidden, int32_t rows,
                   void *x, float *inj, ninfer::DeviceArena &scratch, cudaStream_t stream, bool overlap,
                   int32_t launch_rows = 0) {
+  if (folds_inject_in_prefill(pending, rows, launch_rows)) {
+    if (pending.y == nullptr || pending.inj == inj || pending.y == x || pending.y == hidden ||
+        (pending.acc != nullptr && (pending.shared == nullptr || pending.x == nullptr || pending.w_gate == nullptr))) {
+      fn_set_error("fn_hc_mix_after: a pending inject needs y and the combine's operands, and its injection weights "
+                   "and y apart from the mix's outputs");
+      return -1;
+    }
+    if (combine(g, pending, rows, stream) != 0) {
+      return -1;
+    }
+    WaveInject wave_inject;
+    wave_inject.y = static_cast<const __nv_bfloat16 *>(pending.y);
+    wave_inject.inj = pending.inj;
+    wave_inject.residual = static_cast<__nv_bfloat16 *>(hidden);
+    return mix(g, w, hidden, rows, x, inj, scratch, stream, PendingArgs{}, nullptr, nullptr, overlap, launch_rows,
+               &wave_inject);
+  }
   if (combines_in_one(g, pending, rows, overlap)) {
     if (combine_inject(g, pending, hidden, rows, stream) != 0) {
       return -1;
@@ -1478,7 +1590,8 @@ namespace {
 
 int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t rows, void *x, float *inj,
             ninfer::DeviceArena &scratch, cudaStream_t stream, const PendingArgs &pending,
-            __nv_bfloat16 *residual, long long *acc_zero, bool overlap, int32_t launch_rows) {
+            __nv_bfloat16 *residual, long long *acc_zero, bool overlap, int32_t launch_rows,
+            const WaveInject *wave_inject) {
   if (hidden == nullptr || x == nullptr || w.hc_norm == nullptr || rows <= 0) {
     fn_set_error("fn_hc_mix: null operand or no rows");
     return -1;
@@ -1530,6 +1643,14 @@ int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t r
       fn_set_error("fn_hc_mix: a folded inject outside the fused decode route");
       return -1;
     }
+    // GitHub #879: a wave the decode route takes (a call's last rows) takes the pending inject on
+    // its own first; any other wave's norm applies it (hc_norm_inject).
+    if (wave_inject != nullptr && decode &&
+        fn_hc_inject(g, wave_inject->y + static_cast<std::int64_t>(first) * g.hidden,
+                     wave_inject->inj + static_cast<std::int64_t>(first) * g.streams, n,
+                     wave_inject->residual + static_cast<std::int64_t>(first) * width, stream) != 0) {
+      return -1;
+    }
     if (overlap && overlap_route(g, w, n)) {
       const PendingKind kind = pending.inj == nullptr ? kNothing : pending.acc == nullptr ? kInject : kCombine;
       const auto run = g.hidden == FlashNextOverlap::kHidden ? overlap_mix<FlashNextOverlap> : overlap_mix<Qwen4Overlap>;
@@ -1539,7 +1660,15 @@ int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t r
       }
       continue;
     }
-    if (!fused) {
+    if (!fused && wave_inject != nullptr && !decode) {
+      hc_norm_inject<<<dim3(static_cast<uint32_t>(g.streams), static_cast<uint32_t>(n)), kThreads, 0, stream>>>(
+          wave_inject->residual + static_cast<std::int64_t>(first) * width, static_cast<const __nv_bfloat16 *>(w.hc_norm),
+          block_inject, normed, inject_part, wave_inject->y + static_cast<std::int64_t>(first) * g.hidden,
+          wave_inject->inj + static_cast<std::int64_t>(first) * g.streams, g.streams, g.hidden, g.rms_norm_eps);
+      if (!launched("fn_hc_mix: norm and the pending inject")) {
+        return -1;
+      }
+    } else if (!fused) {
       hc_norm<<<dim3(static_cast<uint32_t>(g.streams), static_cast<uint32_t>(n)), kThreads, 0, stream>>>(
           in, static_cast<const __nv_bfloat16 *>(w.hc_norm), block_inject, normed, inject_part, g.streams, g.hidden,
           g.rms_norm_eps);
@@ -1585,6 +1714,20 @@ int32_t mix(const Geometry &g, const HcWeights &w, const void *hidden, int32_t r
                                                             residual, acc_zero);
       }
       if (!launched("fn_hc_mix: up and reduce")) {
+        return -1;
+      }
+      continue;
+    }
+    if (prefill_products(g, w, n)) {
+      // GitHub #879: the two products with the activation and the reduce in their epilogues.
+      hc_prefill::launch_down(normed, n, g.hc_rank, width, static_cast<const uint8_t *>(w.mix_down.data),
+                              fp8_scales(w.mix_down), g.streams, act, stream);
+      if (!launched("fn_hc_mix: down and activation (prefill)")) {
+        return -1;
+      }
+      hc_prefill::launch_up(act, n, g.hidden, g.hc_rank, static_cast<const uint8_t *>(w.mix_up.data),
+                            fp8_scales(w.mix_up), normed, with_inject ? inject_part : nullptr, out, out_inj, stream);
+      if (!launched("fn_hc_mix: up and reduce (prefill)")) {
         return -1;
       }
       continue;
