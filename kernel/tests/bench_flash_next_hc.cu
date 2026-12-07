@@ -12,13 +12,18 @@
 // DRAM as the round's 97 distinct mixes do. Timing wants the card to itself.
 //
 //   ignis_kernel_flash_next_hc_bench [--calls 48] [--replays 20] [--sets 24] [--rows N] [--fused 0|1]
-//                                    [--fold 0|1]
+//                                    [--fold 0|1] [--before KB] [--release 0|1]
 //
 // --rows times one row count only (for a per-kernel profile of one shape). --fused 0 times the
 // decode route with its norm in a launch of its own (fn_hc_set_decode_fused; GitHub #306).
 // The "+inject" and "+combine" columns time fn_hc_mix_after with the previous sublayer's inject
 // pending, without and with the MoE combine (GitHub #306, step 2); --fold 0 runs them unfolded
-// (the combine, the inject and the mix one after another: fusion.h's Inject off).
+// (the combine, the inject and the mix one after another: fusion.h's Inject off). --before KB puts
+// a kernel before each call, as the decode round puts one before each mix (GitHub #873): it
+// streams KB of its own (a projection's weights) over every SM and, with --release 1, releases its
+// dependents at its start, as the MoE router does (the out projection and the routed experts
+// before a decode mix release nothing). Its own time, without the calls, is printed first; it
+// varies between runs, so compare columns of one configuration, not a column less it.
 
 #include "flash_next/fusion.h"
 #include "flash_next/hc.h"
@@ -26,6 +31,7 @@
 #include "ignis_fp8_linear.h"
 #include "ignis_moe.h"
 #include "moe_geometry.h"
+#include "pdl_launch.cuh"
 
 #include <cuda_runtime.h>
 
@@ -96,6 +102,41 @@ void *random_fp8(int32_t rows, int32_t cols, uint32_t seed) {
   return upload_bytes(payload.data(), payload.size());
 }
 
+// The kernel before each call (--before): every thread's strided 16-byte loads of `words`, one
+// store a thread so they are not dropped; kRelease: its dependents released at its start.
+template <bool kRelease>
+__global__ void before_kernel(const uint4 *__restrict__ in, std::size_t words, uint32_t *__restrict__ out) {
+  if constexpr (kRelease) {
+    ignis::pdl::launch_dependents();
+  }
+  uint32_t sum = 0;
+  for (std::size_t i = blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x; i < words;
+       i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
+    const uint4 v = __ldcs(in + i);
+    sum ^= v.x ^ v.y ^ v.z ^ v.w;
+  }
+  out[blockIdx.x * blockDim.x + threadIdx.x] = sum;
+}
+
+struct Before {
+  const uint4 *in = nullptr;
+  std::size_t words = 0;
+  uint32_t *out = nullptr;
+  int blocks = 0;
+  bool release = false;
+  bool launch(cudaStream_t stream) const {
+    if (words == 0) {
+      return true;
+    }
+    if (release) {
+      before_kernel<true><<<blocks, 256, 0, stream>>>(in, words, out);
+    } else {
+      before_kernel<false><<<blocks, 256, 0, stream>>>(in, words, out);
+    }
+    return cudaGetLastError() == cudaSuccess;
+  }
+};
+
 template <typename F>
 double graph_us_per_call(int calls, int replays, cudaStream_t stream, F &&call) {
   cudaGraph_t graph = nullptr;
@@ -138,6 +179,8 @@ int main(int argc, char **argv) {
   int replays = 20;
   int only_rows = 0;
   int sets = 24;
+  int before_kb = 0;
+  bool release = false;
   for (int i = 1; i + 1 < argc; i += 2) {
     if (std::strcmp(argv[i], "--calls") == 0) {
       calls = std::max(1, std::atoi(argv[i + 1]));
@@ -151,6 +194,10 @@ int main(int argc, char **argv) {
       ignis::flash_next::fn_hc_set_decode_fused(std::atoi(argv[i + 1]) != 0);
     } else if (std::strcmp(argv[i], "--fold") == 0) {
       ignis::flash_next::set_fused(ignis::flash_next::Fusion::Inject, std::atoi(argv[i + 1]) != 0);
+    } else if (std::strcmp(argv[i], "--before") == 0) {
+      before_kb = std::max(0, std::atoi(argv[i + 1]));
+    } else if (std::strcmp(argv[i], "--release") == 0) {
+      release = std::atoi(argv[i + 1]) != 0;
     }
   }
   // ignis_moe_prepare prepares the FP8 linear too; the unfolded combine needs the MoE ops'.
@@ -177,6 +224,33 @@ int main(int argc, char **argv) {
   CUDA_OK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
   std::printf("HC mix, 4 x %d streams, rank %d, FP8 mix_down/mix_up; %d calls per graph over %d weight sets\n", kHidden,
               kRank, calls, sets);
+  // The kernel before each call: its bytes cycle through a buffer of `sets` of them, past the L2
+  // as the calls' weights are.
+  Before before;
+  void *before_in = nullptr;
+  if (before_kb > 0) {
+    int sms = 0;
+    CUDA_OK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
+    before.words = static_cast<std::size_t>(before_kb) * 1024 / 16;
+    before.blocks = 2 * sms;
+    before.release = release;
+    CUDA_OK(cudaMalloc(&before_in, before.words * 16 * sets));
+    CUDA_OK(cudaMemset(before_in, 0x5A, before.words * 16 * sets));
+    CUDA_OK(cudaMalloc(&before.out, static_cast<std::size_t>(before.blocks) * 256 * 4));
+    int call = 0;
+    const double alone = graph_us_per_call(calls, replays, stream, [&] {
+      Before one = before;
+      one.in = static_cast<const uint4 *>(before_in) + static_cast<std::size_t>(call++ % sets) * before.words;
+      return one.launch(stream);
+    });
+    std::printf("a %d KB kernel before each call (%s its dependents at its start): %.2f us alone\n", before_kb,
+                release ? "releasing" : "not releasing", alone);
+  }
+  const auto ahead = [&](int at) {
+    Before one = before;
+    one.in = static_cast<const uint4 *>(before_in) + static_cast<std::size_t>(at % sets) * before.words;
+    return one.launch(stream);
+  };
   std::printf("%6s %12s %12s %12s %14s %12s %12s\n", "rows", "mix us", "final us", "inject us", "mix us / row",
               "+inject us", "+combine us");
   for (int rows : {1, 2, 3, 4, 5, 6, 7, 8, 256, 2048}) {
@@ -193,13 +267,13 @@ int main(int argc, char **argv) {
     const int n = rows > 8 ? std::max(1, calls / 8) : calls;
     int call = 0;
     const double mix = graph_us_per_call(n, replays, stream, [&] {
-      const auto &set = w[static_cast<std::size_t>(call++ % sets)];
-      return ignis::flash_next::fn_hc_mix(g, set, hidden, rows, x, inj, scratch, stream) == 0;
+      const auto &set = w[static_cast<std::size_t>(call % sets)];
+      return ahead(call++) && ignis::flash_next::fn_hc_mix(g, set, hidden, rows, x, inj, scratch, stream) == 0;
     });
     const double fin = graph_us_per_call(n, replays, stream, [&] {
-      auto set = w[static_cast<std::size_t>(call++ % sets)];
+      auto set = w[static_cast<std::size_t>(call % sets)];
       set.block_inject = nullptr;
-      return ignis::flash_next::fn_hc_mix(g, set, hidden, rows, x, nullptr, scratch, stream) == 0;
+      return ahead(call++) && ignis::flash_next::fn_hc_mix(g, set, hidden, rows, x, nullptr, scratch, stream) == 0;
     });
     const double inject = graph_us_per_call(n, replays, stream, [&] {
       return ignis::flash_next::fn_hc_inject(g, y, inj, rows, hidden, stream) == 0;
@@ -229,8 +303,9 @@ int main(int argc, char **argv) {
           pending.w_gate = gate;
         }
         after[combine] = graph_us_per_call(n, replays, stream, [&] {
-          const auto &set = w[static_cast<std::size_t>(call++ % sets)];
-          return ignis::flash_next::fn_hc_mix_after(g, set, pending, hidden, rows, x, inj, scratch, stream) == 0;
+          const auto &set = w[static_cast<std::size_t>(call % sets)];
+          return ahead(call++) &&
+                 ignis::flash_next::fn_hc_mix_after(g, set, pending, hidden, rows, x, inj, scratch, stream) == 0;
         });
       }
       CUDA_OK(cudaFree(inj_prev));
@@ -245,6 +320,10 @@ int main(int argc, char **argv) {
     CUDA_OK(cudaFree(x));
     CUDA_OK(cudaFree(y));
     CUDA_OK(cudaFree(inj));
+  }
+  if (before_in != nullptr) {
+    CUDA_OK(cudaFree(before_in));
+    CUDA_OK(cudaFree(before.out));
   }
   CUDA_OK(cudaStreamDestroy(stream));
   return 0;
