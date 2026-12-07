@@ -46,6 +46,7 @@ export const VRAM_LINES = [
   "drafter_round",
   "mixed_graphs",
   "draft_length_graphs",
+  "prefill_graphs",
   "lane_state",
   "retained_slots",
   "hq_residual_window",

@@ -91,6 +91,7 @@ ignis_vram_reserved_bytes{line="verify_round"} 268435456
 ignis_vram_reserved_bytes{line="drafter_round"} 134217728
 ignis_vram_reserved_bytes{line="mixed_graphs"} 0
 ignis_vram_reserved_bytes{line="draft_length_graphs"} 0
+ignis_vram_reserved_bytes{line="prefill_graphs"} 0
 ignis_vram_reserved_bytes{line="lane_state"} 1073741824
 ignis_vram_reserved_bytes{line="retained_slots"} 1845491712
 ignis_vram_reserved_bytes{line="hq_residual_window"} 570427392

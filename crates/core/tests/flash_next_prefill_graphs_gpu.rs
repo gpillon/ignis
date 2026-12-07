@@ -1,0 +1,277 @@
+//! GitHub #878: a prompt chunk's forward as one captured graph
+//! (`kernel/src/flash_next/prefill_graph.h`), held to the eager chunk on the
+//! real artifacts, Qwen4-35B-A3B's and Flash-Next's, at the served chunk of
+//! 2,048 tokens, each span on the leaf's route (its n-gram rows gathered when
+//! its first chunk asks for them):
+//!
+//! - **A graphed chunk prefills as an eager one**, bit for bit: each span's
+//!   last position's logits and the sequences' state, spans of one chunk as
+//!   the server sends them and a span of several, on a load whose experts all
+//!   fit and (Qwen4-35B-A3B) on one whose expert cache moves experts during
+//!   the prompt.
+//! - **Overtakes and prompt reuse behave as before**: two sequences' spans
+//!   alternating chunk by chunk, and spans after a restored snapshot, prefill
+//!   as their eager twins do.
+//! - **One exec a shape**: a prompt's first chunk (dense attention) and its
+//!   later ones (sparse) take two, every later chunk updating its shape's in
+//!   place; the ragged last chunk runs eagerly; no graph fails.
+//! - **The execs' memory is within the plan's line**
+//!   (`ignis_core::vram::prefill_graph_bytes`).
+//! - **A fill that fails fails its span with its error** before any capture,
+//!   and the graphs serve on.
+//!
+//! It prints what the graphs cost and saved (capture, update, instantiation,
+//! a chunk's time graphed and eager) for #878's finding; the served speed is
+//! #811's command's.
+//!
+//! Machine-local: `F:/ai/models/Qwen4-35B-A3B-ignis/` (or `IGNIS_QWEN4_DIR`)
+//! and `F:/ai/models/Qwen3.8-Flash-Next-ignis/` (or `IGNIS_FLASH_NEXT_DIR`);
+//! the real artifacts are on the owner's machine only, so CI cannot have
+//! these. Explicit GPU profile (ADR 0006): outside `IGNIS_GPU_PROFILE=1` a
+//! missing artifact or GPU is a skip, under it a failure.
+
+#![cfg(feature = "cuda")]
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use ignis_core::flash_next::{artifact_in, qwen4_dir, DeferredRows, EngineOptions, FlashNextEngine};
+use ignis_core::gpu_profile;
+use ignis_core::ngram::NgramContext;
+use ignis_core::seq::Seq;
+
+const FLASH_NEXT_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
+/// The served chunk (the `rtx5090` profile's Qwen4-35B-A3B `prefill_chunk`).
+const CHUNK: usize = 2048;
+
+fn flash_next_dir() -> PathBuf {
+    std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(FLASH_NEXT_DIR), PathBuf::from)
+}
+
+fn prompt(len: usize, salt: u32) -> Vec<u32> {
+    (0..len as u32).map(|i| 1000 + (i * 7919 + salt * 104_729) % 60_000).collect()
+}
+
+fn median(mut times: Vec<Duration>) -> Duration {
+    times.sort();
+    times.get(times.len() / 2).copied().unwrap_or_default()
+}
+
+/// What a sequence's spans gave: each span's last logits and time, and the
+/// state after each span.
+struct Spans {
+    logits: Vec<Vec<f32>>,
+    times: Vec<Duration>,
+    states: Vec<Vec<u8>>,
+    contexts: Vec<NgramContext>,
+}
+
+impl Spans {
+    fn new() -> Self {
+        Self { logits: Vec::new(), times: Vec::new(), states: Vec::new(), contexts: Vec::new() }
+    }
+
+    /// One span of `tokens` on `seq`, kept.
+    fn span(&mut self, engine: &FlashNextEngine, seq: &mut Seq<'_>, context: &mut NgramContext, tokens: &[u32], what: &str) {
+        let began = Instant::now();
+        let logits = engine.span_at(seq, context, tokens, DeferredRows::default()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        self.times.push(began.elapsed());
+        self.logits.push(logits);
+        self.states.push(seq.snapshot().unwrap_or_else(|e| panic!("{what}: snapshot: {e:?}")));
+        self.contexts.push(context.clone());
+    }
+}
+
+/// `tokens` in spans of one chunk on a fresh sequence, as the server sends a
+/// prompt.
+fn chunked(engine: &FlashNextEngine, tokens: &[u32], what: &str) -> Spans {
+    let (mut seq, mut context) = engine.sequence().unwrap_or_else(|e| panic!("{what}: {e}"));
+    let mut spans = Spans::new();
+    for (i, span) in tokens.chunks(CHUNK).enumerate() {
+        spans.span(engine, &mut seq, &mut context, span, &format!("{what}: span {i}"));
+    }
+    spans
+}
+
+/// Where two snapshots of one geometry first differ: the section's kind
+/// (`kernel/include/ignis_seq_sections.h`) and the byte within it, read from
+/// the blob's own header and section records; `None` when they are equal.
+fn first_difference(x: &[u8], y: &[u8]) -> Option<String> {
+    let at = x.iter().zip(y).position(|(a, b)| a != b).or((x.len() != y.len()).then_some(x.len().min(y.len())))?;
+    let word = |offset: usize| u32::from_le_bytes(x[offset..offset + 4].try_into().unwrap()) as usize;
+    let long = |offset: usize| u64::from_le_bytes(x[offset..offset + 8].try_into().unwrap()) as usize;
+    let (header, record, count) = (word(12), word(16), word(20));
+    let section = (0..count).map(|i| header + i * record).find(|&r| (long(r + 8)..long(r + 8) + long(r + 16)).contains(&at));
+    Some(match section {
+        Some(r) => format!("section kind {} at byte {} of {}", word(r), at - long(r + 8), long(r + 16)),
+        None => format!("byte {at}, in no section (the header)"),
+    })
+}
+
+/// The graphs' counters, read without moving the switch.
+fn graphs(engine: &FlashNextEngine) -> ignis_core::step::PrefillGraphs {
+    engine.prefill_graphs(None).expect("the graphs' counters")
+}
+
+fn check(path: &Path, cache: Option<u64>) {
+    let what = match cache {
+        Some(bytes) => format!("{} (expert cache {} GiB)", path.display(), bytes >> 30),
+        None => path.display().to_string(),
+    };
+    let defaults = EngineOptions::default();
+    let options = EngineOptions {
+        prefill_chunk_tokens: CHUNK as u32,
+        max_context_tokens: 16 * 1024,
+        decode_lanes: 2,
+        expert_cache_bytes: cache.unwrap_or(defaults.expert_cache_bytes),
+        ..defaults
+    };
+    let engine = match FlashNextEngine::load_artifact(path, options) {
+        Ok(engine) => engine,
+        Err(e) => {
+            gpu_profile::skip_or_fail(&format!("load {what}: {e}"));
+            return;
+        }
+    };
+    let loaded = engine.prefill_graphs(Some(false)).expect("the switch");
+    assert!(loaded.on, "{what}: on from the load");
+    assert_eq!((loaded.graphed, loaded.instantiated, loaded.failed), (0, 0, 0), "{what}: nothing ran yet");
+
+    // Two prompts of 3 and 2 full chunks and a ragged one. Their lengths are
+    // whole KV pages (64 tokens): a snapshot carries its last page whole, and
+    // the indexer's block keys past the frontier are whatever the page's last
+    // occupant left there (alloc zeroes the KV planes, not the indexer's
+    // pages), so a twin on other pages would differ there and nowhere else.
+    let a = prompt(3 * CHUNK + 11 * 64, 1);
+    let b = prompt(2 * CHUNK + 5 * 64, 2);
+    let full = |tokens: &[u32]| (tokens.len() / CHUNK) as u64;
+
+    // The eager twins: graphs off.
+    let eager_a = chunked(&engine, &a, &format!("{what}: eager a"));
+    let eager_b = chunked(&engine, &b, &format!("{what}: eager b"));
+    let (mut seq, mut context) = engine.sequence().unwrap();
+    let eager_whole = engine.span_at(&mut seq, &mut context, &a, DeferredRows::default()).expect("eager whole span");
+    let eager_whole_state = seq.snapshot().unwrap();
+    drop(seq);
+    assert_eq!(graphs(&engine).graphed, 0, "{what}: the eager spans ran no graph");
+
+    // Graphed: the two sequences' spans alternating chunk by chunk, as an overtake interleaves them.
+    let on = engine.prefill_graphs(Some(true)).expect("the switch");
+    let (mut seq_a, mut context_a) = engine.sequence().unwrap();
+    let (mut seq_b, mut context_b) = engine.sequence().unwrap();
+    let mut graphed_a = Spans::new();
+    let mut graphed_b = Spans::new();
+    let spans_a: Vec<&[u32]> = a.chunks(CHUNK).collect();
+    let spans_b: Vec<&[u32]> = b.chunks(CHUNK).collect();
+    for i in 0..spans_a.len().max(spans_b.len()) {
+        if let Some(span) = spans_a.get(i) {
+            graphed_a.span(&engine, &mut seq_a, &mut context_a, span, &format!("{what}: graphed a, span {i}"));
+        }
+        if let Some(span) = spans_b.get(i) {
+            graphed_b.span(&engine, &mut seq_b, &mut context_b, span, &format!("{what}: graphed b, span {i}"));
+        }
+    }
+    drop((seq_a, seq_b));
+    for (name, graphed, eager) in [("a", &graphed_a, &eager_a), ("b", &graphed_b, &eager_b)] {
+        for (i, (g, e)) in graphed.logits.iter().zip(&eager.logits).enumerate() {
+            assert!(g == e, "{what}: {name}'s span {i}: the last position's logits, graphed against eager");
+        }
+        let (g, e) = (graphed.states.last().unwrap(), eager.states.last().unwrap());
+        assert!(g == e, "{what}: {name}'s state, graphed against eager: {:?}; {:?}", first_difference(g, e), graphs(&engine));
+    }
+    let alternated = graphs(&engine);
+    assert_eq!(alternated.graphed - on.graphed, full(&a) + full(&b), "{what}: every full chunk ran as a graph, the ragged ones eagerly");
+    assert!(alternated.instantiated - on.instantiated <= 2, "{what}: one exec a shape, the first chunk's and the later ones': {alternated:?}");
+    assert_eq!(
+        alternated.updated - on.updated,
+        alternated.graphed - on.graphed - (alternated.instantiated - on.instantiated),
+        "{what}: every other chunk updated its shape's exec in place"
+    );
+
+    // Prompt reuse: a's state after its second span restored into a fresh sequence, its later spans graphed.
+    let (mut seq, _) = engine.sequence().unwrap();
+    seq.restore(&eager_a.states[1]).unwrap_or_else(|e| panic!("{what}: restore: {e:?}"));
+    let mut context = eager_a.contexts[1].clone();
+    let mut reused = Spans::new();
+    for (i, span) in spans_a.iter().enumerate().skip(2) {
+        reused.span(&engine, &mut seq, &mut context, span, &format!("{what}: reused a, span {i}"));
+    }
+    drop(seq);
+    for (i, (g, e)) in reused.logits.iter().zip(&eager_a.logits[2..]).enumerate() {
+        assert!(g == e, "{what}: reused a's span {}: the last position's logits, graphed against eager", i + 2);
+    }
+    let (g, e) = (reused.states.last().unwrap(), eager_a.states.last().unwrap());
+    assert!(g == e, "{what}: reused a's state, graphed against eager: {:?}", first_difference(g, e));
+
+    // A span of several chunks: its first chunk's rows taken before the capture, the later ones staged.
+    let before_whole = graphs(&engine);
+    let (mut seq, mut context) = engine.sequence().unwrap();
+    let whole = engine.span_at(&mut seq, &mut context, &a, DeferredRows::default()).expect("graphed whole span");
+    assert!(whole == eager_whole, "{what}: a span of several chunks: its last logits, graphed against eager");
+    let whole_state = seq.snapshot().unwrap();
+    assert!(
+        whole_state == eager_whole_state,
+        "{what}: a span of several chunks: the state, graphed against eager: {:?}",
+        first_difference(&whole_state, &eager_whole_state)
+    );
+    drop(seq);
+    assert_eq!(graphs(&engine).graphed - before_whole.graphed, full(&a), "{what}: the span's full chunks ran as graphs");
+
+    // A fill that fails: the span fails with its error, before any capture; the graphs serve on.
+    let (mut seq, mut context) = engine.sequence().unwrap();
+    let failing = DeferredRows { fail_round: Some(0), ..DeferredRows::default() };
+    let err = engine.span_at(&mut seq, &mut context, &a[..CHUNK], failing).map(|_| ()).expect_err("a span with no rows fails");
+    assert!(err.starts_with("the n-gram rows: round 0 has no rows"), "{what}: the fill's error first: {err}");
+    drop(seq);
+    let after_failure = graphs(&engine);
+    assert!(after_failure.on && after_failure.failed == 0, "{what}: a failed fill is no graph's failure: {after_failure:?}");
+    let again = chunked(&engine, &a[..CHUNK], &format!("{what}: after the failure"));
+    assert!(again.logits[0] == eager_a.logits[0], "{what}: after a failed fill, a graphed span prefills as an eager one");
+
+    let end = graphs(&engine);
+    assert!(end.on && end.failed == 0 && end.off_reason.is_empty(), "{what}: no graph failed: {end:?}");
+    assert!(
+        end.peak_exec_bytes <= ignis_core::vram::prefill_graph_bytes(),
+        "{what}: the execs took {} bytes, past the plan's line of {}",
+        end.peak_exec_bytes,
+        ignis_core::vram::prefill_graph_bytes()
+    );
+    let mean = |total: Duration, n: u64| total / u32::try_from(n.max(1)).unwrap();
+    // The later full chunks' spans (sparse attention), of both prompts.
+    let sparse = |x: &Spans, y: &Spans| {
+        median([&x.times[1..full(&a) as usize], &y.times[1..full(&b) as usize]].concat())
+    };
+    println!(
+        "{what}: {} graphed chunks, {} execs instantiated (mean {:?}), {} updated (mean {:?}), capture mean {:?}; \
+         execs' bytes {} now, {} at most (the line {}); a later full chunk's span: eager {:?}, graphed {:?}",
+        end.graphed,
+        end.instantiated,
+        mean(end.instantiate, end.instantiated),
+        end.updated,
+        mean(end.update, end.updated),
+        mean(end.capture, end.graphed),
+        end.exec_bytes,
+        end.peak_exec_bytes,
+        ignis_core::vram::prefill_graph_bytes(),
+        sparse(&eager_a, &eager_b),
+        sparse(&graphed_a, &graphed_b),
+    );
+}
+
+#[test]
+#[ignore = "GPU profile only: the real artifacts"]
+fn a_graphed_chunk_prefills_as_an_eager_one() {
+    let qwen4 = artifact_in(&qwen4_dir());
+    let flash_next = artifact_in(&flash_next_dir());
+    for path in [&qwen4, &flash_next] {
+        if !path.exists() {
+            gpu_profile::skip_or_fail(&format!("no artifact at {}", path.display()));
+            return;
+        }
+    }
+    // Every Qwen4-35B-A3B expert on the card, as the model is served; and a cache of under half of
+    // them, which stages experts through the prompt.
+    check(&qwen4, Some(14 << 30));
+    check(&qwen4, Some(6 << 30));
+    check(&flash_next, None);
+}

@@ -23,6 +23,7 @@
 #include "gpu_clock.h"
 #include "mtp.h"
 #include "ngram_gate.h"
+#include "prefill_graph.h"
 #include "round_inputs.h"
 #include "side_branch.h"
 
@@ -184,6 +185,9 @@ struct FlashNextModel {
   };
   LateRows late_rows;
   std::unique_ptr<ninfer::PinnedHostBuffer> late_rows_pinned;
+  // GitHub #878: a chunk of the full prefill width with no media, no rope delta and no drafter
+  // taps runs its forward as one graph captured for it (prefill_graph.h), on from the load.
+  PrefillGraphs prefill_graphs;
 
   // The lane-state views of the pool the decode graphs were captured
   // against (a replay reads these addresses): one indexer section per
