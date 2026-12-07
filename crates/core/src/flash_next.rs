@@ -1045,6 +1045,64 @@ impl FlashNextEngine {
         Ok((seq, context, logits))
     }
 
+    /// GitHub #878: a fresh sequence of this load and its n-gram context, for
+    /// a test that prefills it span by span ([`Self::span_at`]). Test-only:
+    /// `tests/flash_next_prefill_graphs_gpu.rs`. No serving path calls it.
+    #[doc(hidden)]
+    pub fn sequence(&self) -> Result<(crate::seq::Seq<'_>, NgramContext), String> {
+        Ok((self.pool.alloc(self.options.max_context_tokens)?, self.table.new_context()))
+    }
+
+    /// GitHub #878: `tokens` prefilled as one span at `seq`'s frontier on the
+    /// leaf's route (`step::prefill_flash_next_deferred`, its n-gram rows
+    /// gathered on `context` when its first chunk asks for them, the fill
+    /// acting as `deferred`'s round 0 first), drawing greedily at its last
+    /// position: that position's logits. Test-only, as [`Self::span`] is:
+    /// `tests/flash_next_prefill_graphs_gpu.rs`. No serving path calls it.
+    #[doc(hidden)]
+    pub fn span_at(
+        &self,
+        seq: &mut crate::seq::Seq<'_>,
+        context: &mut NgramContext,
+        tokens: &[u32],
+        deferred: DeferredRows,
+    ) -> Result<Vec<f32>, String> {
+        let start = seq.stats().position;
+        let ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+        let mut logits = vec![0f32; self.vocab()];
+        let table = &self.table;
+        let mut fill = |out: &mut [u8]| {
+            deferred.before(0)?;
+            table.stage(context, tokens, out)
+        };
+        prefill_flash_next_deferred(
+            &self.model,
+            &self.pool,
+            seq,
+            &ids,
+            start,
+            None,
+            false,
+            SamplingParams::greedy(),
+            &[],
+            Redirect::NONE,
+            &mut fill,
+            None,
+            None,
+            Some(&mut logits),
+        )?;
+        Ok(logits)
+    }
+
+    /// GitHub #878: what this load's prompt chunk graphs did
+    /// (`step::flash_next_prefill_graphs`), then `on` turns them on or off.
+    /// Test-only: `tests/flash_next_prefill_graphs_gpu.rs` holds the graphed
+    /// chunks to the eager ones. No serving path calls it.
+    #[doc(hidden)]
+    pub fn prefill_graphs(&self, on: Option<bool>) -> Result<crate::step::PrefillGraphs, String> {
+        crate::step::flash_next_prefill_graphs(&self.model, on)
+    }
+
     /// `tokens` prefilled from position 0 on a fresh sequence, returned so a
     /// test can read its K/V rows back (`Seq::capture_kv_rows_for_test`):
     /// the real-row fixture of spec flash-next/04 acceptance 7. One prefill

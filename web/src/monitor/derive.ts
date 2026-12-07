@@ -48,7 +48,7 @@ import {
  * of #810), Flash-Next's two (GitHub #306) and the image model's condition
  * budget (GitHub #324).
  */
-const LATER_LINES: readonly VramLine[] = ["trellis_workspace", "trellis_dense", "tma_descriptors", "mixed_graphs", "draft_length_graphs", "residency", "expert_cache", "condition_budget"];
+const LATER_LINES: readonly VramLine[] = ["trellis_workspace", "trellis_dense", "tma_descriptors", "mixed_graphs", "draft_length_graphs", "prefill_graphs", "residency", "expert_cache", "condition_budget"];
 
 // Everything the Monitor shows, derived from the scrape history for one
 // window: counter gains and rates, scheduler load, latency quantiles and
