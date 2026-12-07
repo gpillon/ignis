@@ -884,6 +884,12 @@ jobs:
           body: |
             ## ignis v${{ needs.version.outputs.version }}
 
+            ### Models
+
+            The stable models are the 27B and Flash-Next. Qwen4-35B-A3B is
+            0.11.3's first experiment: it works and it is measured, and it may
+            change in a later release.
+
             ### Container image (linux/amd64)
 
             ```
