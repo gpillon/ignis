@@ -14,7 +14,9 @@
 //            (2,051 tokens) and every block phase, three consecutive rounds (each round reads the
 //            rows the one before appended): indexer::run then qsa::run (the route it replaces)
 //            against run_decode's routes -- fork, post, and both (the program's) -- from the same
-//            store, eagerly and replaying captured graphs; every layer's output and selection of every
+//            store, eagerly and replaying captured graphs, the reference's sized FP8 GEMVs launched
+//            plainly and the routes' as programmatic dependents (GitHub #874,
+//            ignis_fp8_linear_set_dependent); every layer's output and selection of every
 //            round, and the whole store after the last (K/V codes and metadata, block and tail
 //            keys, residual window, ring), word for word. At 1, 2, 3, 4 and 8 lanes, and at 3 lanes
 //            with rope deltas (a decode after an image).
@@ -630,8 +632,11 @@ int main() {
     };
     const auto same = [](const Diff &d) { return d.out == 0 && d.sel == 0 && d.store == 0 && d.keys == 0; };
 
+    // The reference's GEMVs launched plainly (GitHub #874), every other run's as dependents.
     Run today = make_run(rows);
+    ignis_fp8_linear_set_dependent(0);
     rounds(Path::Today, false, today, xs);
+    ignis_fp8_linear_set_dependent(1);
     // The reference's own power: finite outputs, a store that moved, lists that choose (a token
     // older than the newest 2,051) on the lanes past the threshold.
     {
