@@ -83,6 +83,17 @@
 //! suite's rules held on a load with the option on. Unset, or `bf16`, the
 //! served default.
 //!
+//! GitHub #886: `IGNIS_TEST_SPEED_OPTIONS=on` loads every engine of the suite
+//! as `--speed-options on` loads the model the directory holds: on
+//! Qwen4-35B-A3B, each member of the speed options on (the prompt chunks on
+//! FP8 activations, #880, and the dense matrices in six bits, #881), so one
+//! run of the suite holds its rules on the whole group; on Flash-Next, which
+//! takes none, nothing. `IGNIS_TEST_PREFILL_DENSE_ACTIVATIONS`, named, wins
+//! over it for its option, as a named field wins over the switch. Unset, or
+//! `off`, each option its own default. The members are the server's
+//! (`crates/server/src/config/speed_options.rs`): one added there is added
+//! here.
+//!
 //! Machine-local: `F:/ai/models/Qwen3.8-Flash-Next-ignis/` (or
 //! `IGNIS_FLASH_NEXT_DIR`, which may also name Qwen4-35B-A3B's directory: the
 //! same program, held to the same rules, GitHub #806). Explicit GPU profile
@@ -122,14 +133,29 @@ const TOKENS: usize = 40;
 const REJECTED: u32 = 248_319;
 
 /// The options every engine of the suite loads with beside its own: the
-/// defaults, with the prompt activations `IGNIS_TEST_PREFILL_DENSE_ACTIVATIONS`
-/// names (GitHub #880).
+/// defaults, with the speed options on where `IGNIS_TEST_SPEED_OPTIONS` is
+/// `on` and the model takes them (GitHub #886), and the prompt activations
+/// `IGNIS_TEST_PREFILL_DENSE_ACTIVATIONS` names over them (GitHub #880).
 fn base_options() -> EngineOptions {
+    let switched = speed_options_on() && qwen4();
     let prefill_dense_activations = std::env::var("IGNIS_TEST_PREFILL_DENSE_ACTIVATIONS").map_or_else(
-        |_| PrefillDenseActivations::default(),
+        |_| if switched { PrefillDenseActivations::Fp8 } else { PrefillDenseActivations::default() },
         |raw| PrefillDenseActivations::parse(&raw).unwrap_or_else(|e| panic!("IGNIS_TEST_PREFILL_DENSE_ACTIVATIONS: {e}")),
     );
-    EngineOptions { prefill_dense_activations, ..EngineOptions::default() }
+    EngineOptions { prefill_dense_activations, dense_six_bit: switched, ..EngineOptions::default() }
+}
+
+/// GitHub #886: whether `IGNIS_TEST_SPEED_OPTIONS` turns the speed options
+/// on: `on`, or `off` and unset, as `--speed-options` spells them.
+fn speed_options_on() -> bool {
+    match std::env::var("IGNIS_TEST_SPEED_OPTIONS") {
+        Err(_) => false,
+        Ok(raw) => match raw.as_str() {
+            "on" => true,
+            "off" => false,
+            other => panic!("IGNIS_TEST_SPEED_OPTIONS: `{other}` is neither on nor off"),
+        },
+    }
 }
 
 fn model_dir() -> PathBuf {
