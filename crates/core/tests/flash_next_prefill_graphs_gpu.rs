@@ -302,8 +302,9 @@ fn check(path: &Path, cache: Option<u64>, last: LastLayer) {
     assert_eq!(after.failed - before.failed, 1, "{what}: the one capture failed: {after:?}");
     assert!(!after.on && after.off_reason.contains("tap"), "{what}: the load's graphs are off, naming why: {after:?}");
     assert_eq!(after.graphed - before.graphed, 1, "{what}: the first chunk ran as a graph, the rest eagerly: {after:?}");
-    let again = engine.prefill_graphs(Some(true)).expect("the switch");
-    assert!(again.on && again.off_reason.is_empty(), "{what}: turned on again, the failure forgotten");
+    engine.prefill_graphs(Some(true)).expect("the switch");
+    let again = graphs(&engine);
+    assert!(again.on && again.off_reason.is_empty(), "{what}: turned on again, the failure forgotten: {again:?}");
 }
 
 /// The last layer and the hidden width of a load, where the forced capture
