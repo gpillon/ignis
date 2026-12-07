@@ -359,8 +359,9 @@ the other. They are no configuration fields: `GET /v1/config` and
   and its logits are the step's bit for bit
   (`ignis_kernel_residency_fixed_slots_test`,
   `crates/core/tests/qwen4_fixed_slots_gpu.rs`). An offloaded load steps
-  either way. It is read at each load; any other value refuses the load,
-  naming the variable, a 27B load too.
+  either way. A Qwen4-35B-A3B or Flash-Next load reads it at each load; any
+  other value refuses that load, naming the variable. A 27B load never reads
+  it.
 - `IGNIS_GDN_GATING=chain|branch` picks, at each capture of
   the decode graphs, where each GDN layer of the 27B computes its gating (the
   a and b products of the layer's normed input and the decay and update gates

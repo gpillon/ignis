@@ -87,21 +87,21 @@ include:
   [verifies the drafts that pay](speculative-decoding.md#qwen4-35b-a3bs-two-drafters)
   (DFlash2, or the MTP head on its draft vocabulary), the **draft length's
   graphs** (`draft_length_graphs`): a verify graph pair for each window
-  narrower than a round's own, at each lane count, planned at 2.8 MiB a window and 0.2 MiB a verified
-  row in 2 MiB pages, what the RTX 5090 measured them to take or a little more:
-  30 MiB for DFlash2 at 7 drafts and 8 lanes at the default 8 rows, 192 MiB at
-  `--spec-draft-rows 32` (184 measured), and 8 MiB for the head at 2 drafts (6
-  measured). 0 on every other
-  load;
+  narrower than a round's own, at each lane count, in 2 MiB pages, what the
+  RTX 5090 measured them to take or a little more: under DFlash2 2.8 MiB a
+  window and 0.2 MiB a verified row, 30 MiB at 7 drafts and 8 lanes at the
+  default 8 rows and 192 MiB at `--spec-draft-rows 32` (184 measured); under
+  the head 3 MiB a window, 6 MiB at 2 drafts, what it measured. 0 on every
+  other load;
 - from 0.11.3, on Flash-Next and Qwen4-35B-A3B, the **prompt chunk graphs**
   (`prefill_graphs`): a prompt chunk of the full prefill width with no image
   runs its layers as one captured graph, the same kernels on the same
-  arguments without a launch between each, so the same tokens sooner. A chunk
-  whose rows a DFlash2 drafter's window keeps runs as before, which under that
-  drafter is every chunk of a prompt the server sends a chunk at a time. The load
+  arguments without a launch between each, so the same tokens sooner. The load
   keeps one graph for a prompt's first chunk and one for its later chunks,
   planned at 12 MiB each, 24 MiB, where the RTX 5090 measured at most 8 MiB
-  each at the 2,048-token chunk. 0 on the 27B, whose chunks run as before;
+  each at the 2,048-token chunk. 0 on the 27B, and on a load with a DFlash2
+  drafter, whose window keeps the rows of every chunk the server sends: their
+  chunks run as before;
 - the **drafter**, when one is loaded: DFlash2's weights, its window in every
   lane and retained slot (40 MiB each) and its round, or the 27B's MTP head's
   weights (0.45 GB), one call over the widest round in the decode graph's line,

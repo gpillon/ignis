@@ -28,11 +28,68 @@
 #include <cstring>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <cstdlib>
+#endif
 
 namespace {
 
 int g_failed = 0;
+
+// Sets (or, with null, removes) a variable in the operating system's environment, as a host
+// process's own runtime does (Rust's std::env::set_var).
+void set_environment(const char *name, const char *value) {
+#ifdef _WIN32
+  SetEnvironmentVariableA(name, value);
+#else
+  if (value != nullptr) {
+    setenv(name, value, 1);
+  } else {
+    unsetenv(name);
+  }
+#endif
+}
+
+// GitHub #856: the 27B's three text tensors on a topology with no decoder layer (descriptors only,
+// as kernel/tests/test_model_load_decode_lanes.cpp plans them): "(planned)", or the leaf's message.
+std::string plan_27b() {
+  constexpr int32_t hidden = 5120, vocab = 248320;
+  ignis_topology topology{};
+  topology.hidden = hidden;
+  topology.vocab = vocab;
+  topology.ffn_intermediate = 512;
+  topology.rms_norm_eps = 1e-6F;
+  const std::vector<std::pair<const char *, std::vector<int32_t>>> named{
+      {"text/token_embedding", {vocab, hidden}}, {"text/final_norm", {hidden}}, {"text/output_head", {vocab, hidden}}};
+  std::vector<ignis_bound_tensor> tensors;
+  for (const auto &[name, shape] : named) {
+    ignis_bound_tensor t{};
+    t.name = name;
+    t.ndim = static_cast<uint32_t>(shape.size());
+    for (std::size_t d = 0; d < 4; ++d) {
+      t.shape[d] = d < shape.size() ? shape[d] : 1;
+      t.padded_shape[d] = t.shape[d];
+    }
+    tensors.push_back(t);
+  }
+  ignis_model_load_options options{};
+  options.size = sizeof(options);
+  ignis_model_reservations planned{};
+  const int32_t rc = ignis_model_plan_reservations(tensors.data(), tensors.size(), &topology, 128, 4096,
+                                                   IGNIS_KV_FORMAT_BF16, &options, &planned);
+  return rc == 0 ? std::string("(planned)") : std::string(ignis_model_last_error());
+}
 
 void check(bool ok, const std::string &label) {
   if (!ok) {
@@ -647,6 +704,19 @@ int main() {
       const std::string two = activations(2, &odd);
       check(two.find("prefill_dense_activations 2") != std::string::npos,
             "a prompt activation value past FP8 is refused by name: got \"" + two + "\"");
+      // GitHub #856: the measurement switch IGNIS_FN_FIXED_SLOTS is a Flash-Next program's: a value
+      // it does not know refuses Qwen4-35B-A3B's plan by name, and the 27B, which never reads it,
+      // plans as if it were unset.
+      set_environment("IGNIS_FN_FIXED_SLOTS", "2");
+      const std::string unknown_switch = activations(IGNIS_PREFILL_DENSE_ACTIVATIONS_BF16, &odd);
+      const std::string the_27b_plan = plan_27b();
+      set_environment("IGNIS_FN_FIXED_SLOTS", nullptr);
+      check(unknown_switch.find("IGNIS_FN_FIXED_SLOTS") != std::string::npos,
+            "an IGNIS_FN_FIXED_SLOTS the switch does not know refuses Qwen4-35B-A3B's plan by name: got \"" + unknown_switch +
+                "\"");
+      check(the_27b_plan == "(planned)",
+            "the 27B plans whatever IGNIS_FN_FIXED_SLOTS says: got \"" + the_27b_plan + "\"");
+      check(plan_27b() == "(planned)", "the 27B plans with IGNIS_FN_FIXED_SLOTS unset");
       // GitHub #814: its DFlash2 drafter -- the geometry its file states, its tensors, the layers its
       // taps read -- plans a line of its own and widens the prefill scratch by its taps and their
       // append; a load the program cannot run is refused by name; one without it plans nothing for it.

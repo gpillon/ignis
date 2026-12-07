@@ -316,6 +316,7 @@ extern "C" int32_t ignis_seq_prefix_publish(struct ignis_seq_pool *pool, struct 
     seq->kv = pool->kv_pool.reserve(tail);
     seq->kv.materialize_pages(tail);
     pool->kv_pool.zero_pages(seq->kv.page_ids());
+    ignis_seq_zero_indexer_pages(*pool, seq->kv.page_ids());
     seq->kv.bind_row(seq->slot);
     seq->prefix       = entry.get();
     seq->shared_pages = shares;
@@ -423,6 +424,7 @@ int32_t ignis_seq_alloc_against_prefix(struct ignis_seq_pool *pool, uint32_t con
     // claims -- zeroing them would erase the very thing this call exists to
     // hand over, and they belong to other holders besides.
     pool->kv_pool.zero_pages(seq->kv.page_ids());
+    ignis_seq_zero_indexer_pages(*pool, seq->kv.page_ids());
     // GitHub #257: the slot's hq residual window too, before any clone. Both
     // callers clone an image over it a moment later, so this is not what
     // makes a claimant's rows right -- it is what makes "never the previous

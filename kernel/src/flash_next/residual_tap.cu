@@ -83,6 +83,20 @@ extern "C" int32_t ignis_fn_residual_tap_disarm(int64_t *rows_written) {
 
 extern "C" const char *ignis_fn_residual_tap_last_error(void) { return g_last_error.c_str(); }
 
+namespace {
+
+// The review of #866: a tap's copy lands in the caller's pageable rows when it is made, so a tap
+// refuses a capture (a prompt chunk's graph, GitHub #878) by name, whatever a driver would take
+// into a graph: the chunk then runs eagerly and its rows are copied once (prefill_graph.h).
+bool refuses_capture(cudaStream_t stream, const char *tap) {
+  cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(stream, &status) != cudaSuccess || status == cudaStreamCaptureStatusNone) return false;
+  set_error(std::string("the ") + tap + " copies to the host, which no captured chunk does");
+  return true;
+}
+
+}  // namespace
+
 int32_t ignis_fn_residual_tap_record(int64_t position, int32_t rows, int32_t row_elems, const void *device_rows,
                                      cudaStream_t stream) {
   if (!g_tap.armed.load()) return 0;
@@ -94,6 +108,7 @@ int32_t ignis_fn_residual_tap_record(int64_t position, int32_t rows, int32_t row
   const std::int64_t begin = std::max<std::int64_t>(position, g_tap.first);
   const std::int64_t end = std::min<std::int64_t>(position + rows, g_tap.first + g_tap.max_rows);
   if (begin >= end) return 0;
+  if (refuses_capture(stream, "residual tap")) return -1;
   const auto row_bytes = static_cast<std::size_t>(row_elems) * sizeof(std::uint16_t);
   const cudaError_t err = cudaMemcpyAsync(
       g_tap.out + (begin - g_tap.first) * row_elems,
@@ -164,6 +179,7 @@ int32_t ignis_fn_attention_input_tap_record(int32_t layer, int64_t position, int
   const std::int64_t begin = std::max<std::int64_t>(position, g_input_tap.first);
   const std::int64_t end = std::min<std::int64_t>(position + rows, g_input_tap.first + g_input_tap.max_rows);
   if (begin >= end) return 0;
+  if (refuses_capture(stream, "attention-input tap")) return -1;
   const auto row_bytes = static_cast<std::size_t>(hidden) * sizeof(std::uint16_t);
   const auto count = static_cast<std::size_t>(layers.size());
   // Each position's row of this layer at its slot of the position's concatenation: a pitched copy.

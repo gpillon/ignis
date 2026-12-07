@@ -43,6 +43,14 @@ __host__ inline Fp8Weight fp8_weight(const void *payload, uint32_t rows, uint32_
 
 }  // namespace
 
+// The devices the route's per-device tables cover, both sources' (a device id past them is refused
+// by ignis_fp8_linear_prepare).
+inline constexpr int kMaxDevices = 64;
+
+// The SM count ignis_fp8_linear_prepare read for `device`, 0 before it or out of range: the sized
+// GEMV's grid (GitHub #874) and the tiled route's tile (GitHub #822) are held to it. [fp8_linear.cu]
+int fp8_device_sms(int device);
+
 // ---- the tiled tensor-core route (GitHub #822, fp8_linear_tiled.cu) ---------------------------
 //
 // Past the GEMV route's widths a call of the single linear or of its residual add runs this route
@@ -59,7 +67,8 @@ enum Fp8YMode : int { kYBf16 = 0, kYF32 = 1, kYAdd = 2 };
 
 // Configures the current device for the route: 0 and `here` true when the device holds its image
 // (kernel attributes set), 0 and `here` false when it holds none (the route is not taken), -1 with
-// the error recorded on any other failure. Once per device at load, outside any capture.
+// the error recorded on any other failure. Once per device at load, outside any capture, after its
+// SM count is read (fp8_device_sms).
 int32_t fp8_tiled_prepare(int device, bool &here);
 
 // Whether the device's prepare found the image.

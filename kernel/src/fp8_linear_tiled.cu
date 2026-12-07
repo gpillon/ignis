@@ -166,11 +166,8 @@ __global__ void __launch_bounds__(T::THREADS, T::MIN_CTAS)
   }
 }
 
-constexpr int kMaxDevices = 64;
 // Per device: 0 not prepared, 1 the image is here, 2 it is not.
 std::atomic<int> g_state[kMaxDevices];
-// Per device: its SMs.
-std::atomic<int> g_sms[kMaxDevices];
 std::atomic<uint64_t> g_launches{0};
 
 // fp8_tiled_pick's rule: a tile no taller than kTallest times the call's tokens, whose grid gives at
@@ -224,13 +221,10 @@ int32_t fp8_tiled_prepare(int device, bool &here) {
     g_state[device].store(2);
     return 0;
   }
-  int sms = 0;
-  cudaError_t err = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
-  if (err == cudaSuccess) err = set_attributes<Tile128>();
+  cudaError_t err = set_attributes<Tile128>();
   if (err == cudaSuccess) err = set_attributes<Tile64>();
   if (err == cudaSuccess) err = set_attributes<Tile32>();
   if (err != cudaSuccess) return fail(std::string("fp8_tiled_prepare: ") + cudaGetErrorString(err));
-  g_sms[device].store(sms);
   g_state[device].store(1);
   here = true;
   return 0;
@@ -241,7 +235,7 @@ bool fp8_tiled_here(int device) { return device >= 0 && device < kMaxDevices && 
 Fp8Tile fp8_tiled_pick(int device, uint32_t rows, uint32_t tokens) {
   const uint32_t bm[kTileCount] = {Tile128::BM, Tile64::BM, Tile32::BM};
   const uint32_t bn[kTileCount] = {Tile128::BN, Tile64::BN, Tile32::BN};
-  const uint64_t sms = static_cast<uint64_t>(g_sms[device].load());
+  const uint64_t sms = static_cast<uint64_t>(fp8_device_sms(device));
   for (int t = 0; t < kTileCount - 1; ++t) {
     const uint64_t tiles = static_cast<uint64_t>((rows + bn[t] - 1) / bn[t]) * ((tokens + bm[t] - 1) / bm[t]);
     if (bm[t] <= kTallest * tokens && tiles * 10 >= sms * kFillTenths) return static_cast<Fp8Tile>(t);

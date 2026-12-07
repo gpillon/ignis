@@ -21,8 +21,14 @@
 // memsets, event records and waits on streams forked from the chunk's, copies from page-locked
 // host memory written before the launch. Not a host synchronize, a copy to or from pageable host
 // memory, or an allocation: a forward that makes one fails its capture (a test's armed tap, which
-// copies to the host, is one). Such a chunk launched nothing; the caller runs it eagerly and turns
+// copies to the host, refuses one by name, residual_tap.cu). Such a chunk launched nothing; the caller runs it eagerly and turns
 // the load's graphs off (fail), so the load runs every later chunk eagerly too, as before graphs.
+// The forward's host side under the failed capture leaves nothing that run sees twice (the review
+// of #866; crates/core/tests/flash_next_prefill_graphs_gpu.rs fails one at its last layer):
+// residency's steps decide and stage on the device, so a step that never ran changed nothing, and
+// its host flags (an open fork) are cleared by the join run() makes; the deferred n-gram rows were
+// taken before the capture; the scratch's scopes are released. Only the launch counters
+// (ignis_fp8_linear's and the image GEMM's, diagnostics) count the chunk's launches twice.
 //
 // Residency's capture rules (ignis_residency.h): its fork is joined before the capture begins and,
 // after a forward that stopped inside it, before it ends; a forward that runs to its end joins it
@@ -44,7 +50,7 @@ namespace ignis::flash_next {
 
 class PrefillGraphs {
  public:
-  // The shapes kept, each one exec (crates/core/src/flash_next.rs PREFILL_GRAPH_SLOTS, which plans
+  // The shapes kept, each one exec (crates/core/src/vram.rs PREFILL_GRAPH_SLOTS, which plans
   // their memory as a line of the VRAM plan).
   static constexpr int32_t kSlots = 2;
 

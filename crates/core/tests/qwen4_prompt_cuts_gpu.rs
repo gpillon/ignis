@@ -1,0 +1,147 @@
+//! The review of #866 (#880): with Qwen4-35B-A3B's prompt chunks on FP8
+//! activations (`--model-prefill-dense-activations fp8`), a prompt's bits do
+//! not depend on where its chunks are cut, as they do not without it: one
+//! prompt prefilled under other cuts -- a prefix reused from the cache, a chunk
+//! cut narrower while a lane decodes -- ends on the same last logits and the
+//! same sequence state, bit for bit.
+//!
+//! The control is the same load with BF16 activations: each cut is held to the
+//! served 2,048-token one under both loads, and wherever the BF16 load holds
+//! the bits the FP8 one must too, on BF16 KV. On the served `hq-e8-2b` KV the
+//! comparison is printed only: a chunk's attention reads its own rows' keys as
+//! it computed them (qsa.cu's `fresh_k`) and an earlier chunk's as the cache
+//! holds them, quantized, so a prompt's cuts move its bits there whatever its
+//! activations (2026-12-07: every cut moved the last logits and the state on
+//! both loads). The cuts are whole 64-token GDN chunks of more than the GEMV's
+//! 8 rows, every row on the same side of the attention's dense threshold as in
+//! the served cut; at least one must hold the BF16 load's bits, or the
+//! comparison has no power. On 2026-12-07 a reused prefix of 1,408 tokens did,
+//! on both loads (with spans of 384 and 128 rows, which took BF16 activations
+//! before the review, FP8 within the served cut); 256-token spans did not, on
+//! either load (another cause than the activations, not looked for). A cut off the GDN's 64-token grid is printed
+//! only: the recurrence's chunks move there with BF16 activations too, and a
+//! chunk of 8 tokens or fewer, which keeps BF16 activations (the GEMV's rows,
+//! another route under BF16 activations as well), puts a cut off that grid.
+//!
+//! Machine-local: `F:/ai/models/Qwen4-35B-A3B-ignis/` (or `IGNIS_QWEN4_DIR`).
+//! The real artifact is on the owner's machine only, so CI cannot have it,
+//! and the option runs on a card of compute capability 12.0. Explicit GPU
+//! profile (ADR 0006): outside `IGNIS_GPU_PROFILE=1` a missing artifact or GPU
+//! is a skip, under it a failure.
+
+#![cfg(feature = "cuda")]
+
+use ignis_core::flash_next::{artifact_in, qwen4_dir, DeferredRows, EngineOptions, FlashNextEngine};
+use ignis_core::gpu_profile;
+use ignis_core::kv_format::KvFormat;
+use ignis_core::prefill_attention::PrefillDenseActivations;
+
+/// The served chunk (the `rtx5090` profile's Qwen4-35B-A3B `prefill_chunk`).
+const CHUNK: usize = 2048;
+/// Three chunks and a last one of 320 tokens.
+const PROMPT: usize = 3 * CHUNK + 320;
+
+fn prompt() -> Vec<u32> {
+    (0..PROMPT as u32).map(|i| 1000 + (i * 7919 + 3 * 104_729) % 60_000).collect()
+}
+
+/// The cuts: span widths summing to the prompt.
+fn cuts() -> Vec<(&'static str, Vec<usize>, bool)> {
+    let mut narrow = vec![256; PROMPT / 256];
+    narrow.push(PROMPT % 256);
+    vec![
+        // The served cut, which every other is held to.
+        ("served", vec![CHUNK, CHUNK, CHUNK, 320], true),
+        // Every chunk under 512 rows: a chunk cut narrow while lanes decode.
+        ("256-token spans", narrow, true),
+        // A reused prefix of 1,408 tokens, then the served chunks from there, narrow ones among them.
+        ("a reused prefix", vec![1024, 384, 640, 128, 1920, CHUNK, 320], true),
+        // Off the GDN's 64-token grid: printed only.
+        ("off the GDN grid", vec![1000, 1048, CHUNK, CHUNK, 320], false),
+        // A last chunk of 5 tokens, under the GEMV's 8 rows, which keeps BF16 activations: a chunk that
+        // narrow puts a cut off the GDN's grid. Printed only.
+        ("a 5-token last chunk", vec![CHUNK, CHUNK, CHUNK, 315, 5], false),
+    ]
+}
+
+/// The last logits and the sequence's state after `tokens` prefilled in spans of `widths`.
+fn prefill(engine: &FlashNextEngine, tokens: &[u32], widths: &[usize], what: &str) -> (Vec<f32>, Vec<u8>) {
+    assert_eq!(widths.iter().sum::<usize>(), tokens.len(), "{what}: the cut covers the prompt");
+    let (mut seq, mut context) = engine.sequence().unwrap_or_else(|e| panic!("{what}: {e}"));
+    let mut first = 0;
+    let mut logits = Vec::new();
+    for &width in widths {
+        logits = engine
+            .span_at(&mut seq, &mut context, &tokens[first..first + width], DeferredRows::default())
+            .unwrap_or_else(|e| panic!("{what}: the span at {first}: {e}"));
+        first += width;
+    }
+    let state = seq.snapshot().unwrap_or_else(|e| panic!("{what}: snapshot: {e:?}"));
+    (logits, state)
+}
+
+/// For each cut, whether it ends on the served cut's last logits and state, under `activations`.
+fn held(activations: PrefillDenseActivations, kv_format: KvFormat, tokens: &[u32]) -> Option<Vec<(bool, bool)>> {
+    let what = format!("Qwen4-35B-A3B, {activations:?} activations, {kv_format:?} KV");
+    let options = EngineOptions {
+        prefill_chunk_tokens: CHUNK as u32,
+        max_context_tokens: 8 * 1024,
+        kv_format,
+        decode_lanes: 1,
+        capture_graphs: false,
+        prefill_dense_activations: activations,
+        ..EngineOptions::default()
+    };
+    let engine = match FlashNextEngine::load_artifact(&artifact_in(&qwen4_dir()), options) {
+        Ok(engine) => engine,
+        Err(e) => {
+            gpu_profile::skip_or_fail(&format!("load {what}: {e}"));
+            return None;
+        }
+    };
+    // Eager chunks: a graphed chunk is the eager one's bits (#878's test), one route fewer here.
+    engine.prefill_graphs(Some(false)).expect("the switch");
+    let cuts = cuts();
+    let (logits, state) = prefill(&engine, tokens, &cuts[0].1, &format!("{what}, {}", cuts[0].0));
+    let again = prefill(&engine, tokens, &cuts[0].1, &format!("{what}, {} again", cuts[0].0));
+    assert!(again == (logits.clone(), state.clone()), "{what}: the served cut twice gives other bits");
+    let mut out = Vec::new();
+    for (name, widths, _) in &cuts[1..] {
+        let (l, s) = prefill(&engine, tokens, widths, &format!("{what}, {name}"));
+        let differing = l.iter().zip(&logits).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        let bytes = s.iter().zip(&state).filter(|(a, b)| a != b).count() + s.len().abs_diff(state.len());
+        println!("{what}, {name} against the served cut: {differing} of {} last logits differ, {bytes} state bytes", l.len());
+        out.push((differing == 0, bytes == 0));
+    }
+    Some(out)
+}
+
+#[test]
+#[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact"]
+fn a_prompts_bits_on_fp8_activations_do_not_depend_on_its_cuts() {
+    if !artifact_in(&qwen4_dir()).exists() {
+        gpu_profile::skip_or_fail(&format!("no Qwen4-35B-A3B artifact in {}", qwen4_dir().display()));
+        return;
+    }
+    let tokens = prompt();
+    // The served KV format: printed only (the header says why).
+    let Some(_) = held(PrefillDenseActivations::Bf16, KvFormat::HqE8_2b, &tokens) else { return };
+    let Some(_) = held(PrefillDenseActivations::Fp8, KvFormat::HqE8_2b, &tokens) else { return };
+    let Some(bf16) = held(PrefillDenseActivations::Bf16, KvFormat::Bf16, &tokens) else { return };
+    let Some(fp8) = held(PrefillDenseActivations::Fp8, KvFormat::Bf16, &tokens) else { return };
+    let mut failures = Vec::new();
+    let mut controlled = 0;
+    for ((name, _, on_grid), (control, measured)) in cuts().iter().skip(1).zip(bf16.iter().zip(&fp8)) {
+        if !on_grid {
+            continue;
+        }
+        if *control == (true, true) {
+            controlled += 1;
+            if *measured != (true, true) {
+                failures.push(format!("{name}: the BF16 load holds the bits, the FP8 one moves them ({measured:?})"));
+            }
+        }
+    }
+    assert!(controlled > 0, "no cut on the GDN grid holds the BF16 load's bits on BF16 KV: the comparison has no power: {bf16:?}");
+    assert!(failures.is_empty(), "{failures:#?}");
+}
