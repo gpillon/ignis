@@ -781,7 +781,7 @@ config_group! {
         /// its columns at this cost over all of them, by the chance the
         /// drafter states for each, a lane alone its own, up to four lanes
         /// within `draft_length_rows` (8) rows a round (past 8 a round costs the RTX 5090 about
-        /// 1.8 times a round of 8; from five lanes, one draft each where the
+        /// 1.6 times a round of 8; from five lanes, one draft each where the
         /// row budget leaves it); `0` verifies the whole window every round. The default is the RTX 5090's measurement. A speed
         /// setting only: every length commits the target's text, a round's
         /// width moving no bit of a row. Read by both of
@@ -809,7 +809,7 @@ config_group! {
         /// windows whose rows (lanes x (drafts + 1)) stay within this many,
         /// the one that pays at `draft_column_cost`, at least one draft each
         /// however many lanes share the round. The default is the decode
-        /// route's 8 rows: past them a round costs the RTX 5090 about 1.8
+        /// route's 8 rows: past them a round costs the RTX 5090 about 1.6
         /// times a round of 8, so up to four lanes stay within them whatever
         /// the row budget. A round stays within the row budget
         /// (`draft_rows`) too. A speed setting only: a round's width moves no

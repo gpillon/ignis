@@ -1412,7 +1412,9 @@ impl FlashNextEngine {
     /// run's rounds had, whose state a drafted run's is held to.
     ///
     /// Test-only: `tests/flash_next_speculative_gpu.rs` holds the draft
-    /// length's rounds across lanes to them. No serving path calls it.
+    /// length's rounds across lanes to them, and GitHub #882's
+    /// `examples/qwen4_dflash2_round_costs.rs` times a round by its window
+    /// with it. No serving path calls it.
     #[doc(hidden)]
     pub fn generate_speculative_shaped(
         &self,

@@ -341,6 +341,20 @@ fn a_drafter_at_a_row_budget_of_its_own_is_started_with_it_and_reported_apart() 
     assert_eq!(ran.record.starts.iter().filter(|s| s.rows == Some(4)).count(), 4);
 }
 
+/// GitHub #882: the MTP head at a window of its own (`mtp:drafts=3`) is
+/// started with it, where the plain arm keeps the profile's 2, and reported
+/// apart, so that one run sets a window of 3 against 2.
+#[test]
+fn an_mtp_head_at_a_window_of_its_own_is_started_with_it_and_reported_apart() {
+    let three = Arm::parse("mtp:drafts=3").unwrap();
+    let ran = run(&Options { drafting: vec![Drafting::Mtp.into(), three], kernels: false, ..options("drafts") }, |_| {});
+    let windows: Vec<Option<&str>> = ran.started.iter().map(|(_, args)| flag(args, "--spec-draft-tokens")).collect();
+    assert_eq!(windows, [Some("2"), Some("2"), Some("2"), Some("2"), Some("3"), Some("3"), Some("3"), Some("3")]);
+    assert!(ran.text.contains("## Drafting: the MTP head\n"), "{}", ran.text);
+    assert!(ran.text.contains("## Drafting: the MTP head, 3 drafts\n"), "{}", ran.text);
+    assert_eq!(ran.record.starts.iter().filter(|s| s.drafts == Some(3)).count(), 4);
+}
+
 /// An agent's answer is mostly a tool call, which the server sends whole at
 /// its end and the client times as no token: the recorded requests are written
 /// at the server's clock, from its first token to its end (GitHub #817), and a
