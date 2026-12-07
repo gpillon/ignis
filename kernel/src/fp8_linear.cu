@@ -14,7 +14,9 @@
 //            in the same order and so the same bits (fp8_gemv_rows.cuh). Since GitHub #819 the
 //            single calls' GEMV route takes it too up to 6144 columns and the SwiGLU calls' at
 //            1025..2560, a call of up to 4096 columns on a kernel sized to them; wider calls and
-//            the residual add keep the one-row form.
+//            the residual add keep the one-row form. Since GitHub #874 that sized kernel launches
+//            as a programmatic dependent of the launch before it, its weights loaded before its
+//            wait, on a grid of at least the device's SM count where the call's rows allow it.
 //   MMA route, more tokens: 128 x 128 tiles on BF16 tensor cores (m16n8k16, fp32 accumulate),
 //            the codes widened to BF16 exactly in registers; a three-stage cp.async pipeline. Since
 //            GitHub #822 the single calls and the residual add take its tiled form
@@ -32,6 +34,7 @@
 #include "fp8_gemv_rows.cuh"
 #include "fp8_linear_internal.cuh"
 #include "moe_common.cuh"
+#include "pdl_launch.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -250,13 +253,18 @@ void launch_paired(int tokens, cudaStream_t st, const __nv_bfloat16 *x, int cols
 // linear is one); MODE 1 SwiGLU's gate (the one segment) and up (`up`) weights as four rows of one
 // warp, h = bf16(silu(gate) * up) as fp8_gemv_kernel<1> stores it. A MODE 0 call past 8 chunks
 // takes fp8_gemv_paired_kernel above, built for 12, the 27B's projection's own kernel.
+// GitHub #874: one or two warps a CTA (the launch's block), so that a call of few rows still spans
+// the card's SMs; and a programmatic dependent of the launch before it (pdl_launch.cuh): the
+// weights' first batch and scales are loaded before ignis::pdl::wait, the activations, which the
+// launch before may write, only after it and with plain loads. Launched plainly, the wait returns
+// at once. Either way each output's instructions are the ones above, in the same order.
 template <int MODE, int TOK, int CHUNKS>
 __global__ void __launch_bounds__(kPairWarps * 32)
     fp8_gemv_paired_sized_kernel(const __nv_bfloat16 *__restrict__ x, int cols, const __grid_constant__ Segments s,
                                  Fp8Weight up, int y_f32) {
   namespace fr = ignis::fp8_rows;
   const int lane = threadIdx.x & 31;
-  const int row = (blockIdx.x * kPairWarps + (threadIdx.x >> 5)) * kPairRows;
+  const int row = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * kPairRows;
   if (row >= s.first[s.count]) return;
   // The rows' segment, by constant indices only (kPairRows divides every segment's rows).
   Fp8Weight w = s.w[0];
@@ -279,24 +287,32 @@ __global__ void __launch_bounds__(kPairWarps * 32)
   for (int i = 0; i < kRows; ++i) {
     rows_at[i] = (MODE == 1 && i >= kPairRows ? up.codes : w.codes) + static_cast<size_t>(r0 + i % kPairRows) * cols;
   }
+  // The first batch of codes and the row's scales, before the wait: neither is the producer's.
+  uint4 codes[kRows][kBatch];
+  fr::load_batch(rows_at, cols, lane, 0, codes);
+  const bool holds = lane < kPairRows * TOK;
+  const int rr = holds ? lane / TOK : 0;
+  const int t = lane - rr * TOK;
+  const int r = r0 + rr;
+  const float scale = __bfloat162float(w.scales[r]);
+  const float up_scale = MODE == 1 ? __bfloat162float(up.scales[r]) : 0.0f;
+  fr::hold();
+  ignis::pdl::wait();
   float acc[kRows][TOK];
   fr::start(acc);
+  fr::accumulate<false>(codes, x, cols, lane, 0, acc);
 #pragma unroll
-  for (int j0 = 0; j0 < CHUNKS; j0 += kBatch) {
-    uint4 codes[kRows][kBatch];
+  for (int j0 = kBatch; j0 < CHUNKS; j0 += kBatch) {
     fr::load_batch(rows_at, cols, lane, j0, codes);
     fr::hold();
-    fr::accumulate<true>(codes, x, cols, lane, j0, acc);
+    fr::accumulate<false>(codes, x, cols, lane, j0, acc);
   }
   fr::finish(acc);
   // Lane l stores row l / TOK's sum against token l % TOK, scaled and rounded as the one-row form does.
-  if (lane >= kPairRows * TOK) return;
-  const int rr = lane / TOK;
-  const int t = lane - rr * TOK;
-  const int r = r0 + rr;
+  if (!holds) return;
   const size_t at = static_cast<size_t>(t) * rows + r;
   if constexpr (MODE == 0) {
-    const float v = fr::pick(acc, lane) * __bfloat162float(w.scales[r]);
+    const float v = fr::pick(acc, lane) * scale;
     if (y_f32) {
       static_cast<float *>(y)[at] = v;
     } else {
@@ -312,8 +328,8 @@ __global__ void __launch_bounds__(kPairWarps * 32)
         g = i == rr && k == t ? acc[i][k] : g;
         u = i == rr && k == t ? acc[kPairRows + i][k] : u;
       }
-    g *= __bfloat162float(w.scales[r]);
-    u *= __bfloat162float(up.scales[r]);
+    g *= scale;
+    u *= up_scale;
     static_cast<__nv_bfloat16 *>(y)[at] = __float2bfloat16_rn(silu(g) * u);
   }
 }
@@ -326,50 +342,69 @@ int sized_chunks(uint32_t cols, int mode) {
   return mode == 1 && chunks != 5 ? 0 : chunks;
 }
 
+// GitHub #874: whether the sized form launches as a programmatic dependent of the launch before it
+// (ignis_fp8_linear_set_dependent: the tests' and the bench's other form), and each prepared
+// device's SM count, which the form's grid is held to.
+std::atomic<bool> g_sized_dependent{true};
+constexpr int kSmDevices = 64;
+std::atomic<int> g_sms[kSmDevices];
+
 template <int MODE, int TOK>
-void launch_sized_tok(int chunks, unsigned ctas, cudaStream_t st, const __nv_bfloat16 *x, int cols, const Segments &s,
-                      Fp8Weight up, int y_f32) {
-  const unsigned threads = kPairWarps * 32;
+cudaError_t launch_sized_tok(int chunks, dim3 grid, dim3 block, bool dependent, cudaStream_t st,
+                             const __nv_bfloat16 *x, int cols, const Segments &s, Fp8Weight up, int y_f32) {
   if constexpr (MODE == 1) {
-    fp8_gemv_paired_sized_kernel<1, TOK, 5><<<ctas, threads, 0, st>>>(x, cols, s, up, y_f32);
+    return ignis::pdl::launch(fp8_gemv_paired_sized_kernel<1, TOK, 5>, grid, block, 0, st, dependent, x, cols, s, up,
+                              y_f32);
   } else if (chunks == 2) {
-    fp8_gemv_paired_sized_kernel<0, TOK, 2><<<ctas, threads, 0, st>>>(x, cols, s, up, y_f32);
+    return ignis::pdl::launch(fp8_gemv_paired_sized_kernel<0, TOK, 2>, grid, block, 0, st, dependent, x, cols, s, up,
+                              y_f32);
   } else if (chunks == 5) {
-    fp8_gemv_paired_sized_kernel<0, TOK, 5><<<ctas, threads, 0, st>>>(x, cols, s, up, y_f32);
+    return ignis::pdl::launch(fp8_gemv_paired_sized_kernel<0, TOK, 5>, grid, block, 0, st, dependent, x, cols, s, up,
+                              y_f32);
   } else {
-    fp8_gemv_paired_sized_kernel<0, TOK, 8><<<ctas, threads, 0, st>>>(x, cols, s, up, y_f32);
+    return ignis::pdl::launch(fp8_gemv_paired_sized_kernel<0, TOK, 8>, grid, block, 0, st, dependent, x, cols, s, up,
+                              y_f32);
   }
 }
 
 // The sized form for a call sized_chunks takes: `s` the segments (one for a single linear or
-// SwiGLU's gate), `up` SwiGLU's up weight.
+// SwiGLU's gate), `up` SwiGLU's up weight. Two warps a CTA where that leaves no SM of the device
+// idle, else one (GitHub #874: a call of 512 or 640 rows, the shared expert's gate and up or the
+// indexer's projection, on 256 or 320 CTAs rather than 128 or 160).
 template <int MODE>
-void launch_sized(int tokens, int chunks, cudaStream_t st, const __nv_bfloat16 *x, int cols, const Segments &s,
-                  Fp8Weight up, int y_f32) {
+cudaError_t launch_sized(int tokens, int chunks, cudaStream_t st, const __nv_bfloat16 *x, int cols, const Segments &s,
+                         Fp8Weight up, int y_f32) {
   const int warps = s.first[s.count] / kPairRows;
-  const unsigned ctas = static_cast<unsigned>((warps + kPairWarps - 1) / kPairWarps);
+  int device = 0;
+  const int sms = cudaGetDevice(&device) == cudaSuccess && device >= 0 && device < kSmDevices
+                      ? g_sms[device].load(std::memory_order_relaxed)
+                      : 0;
+  const int per_cta = (warps + kPairWarps - 1) / kPairWarps >= sms ? kPairWarps : 1;
+  const dim3 grid(static_cast<unsigned>((warps + per_cta - 1) / per_cta)), block(static_cast<unsigned>(per_cta * 32));
+  const bool dependent = g_sized_dependent.load(std::memory_order_relaxed);
+  cudaError_t err = cudaSuccess;
   switch (tokens) {
-  case 1: launch_sized_tok<MODE, 1>(chunks, ctas, st, x, cols, s, up, y_f32); break;
-  case 2: launch_sized_tok<MODE, 2>(chunks, ctas, st, x, cols, s, up, y_f32); break;
-  case 3: launch_sized_tok<MODE, 3>(chunks, ctas, st, x, cols, s, up, y_f32); break;
-  case 4: launch_sized_tok<MODE, 4>(chunks, ctas, st, x, cols, s, up, y_f32); break;
-  case 5: launch_sized_tok<MODE, 5>(chunks, ctas, st, x, cols, s, up, y_f32); break;
-  case 6: launch_sized_tok<MODE, 6>(chunks, ctas, st, x, cols, s, up, y_f32); break;
-  case 7: launch_sized_tok<MODE, 7>(chunks, ctas, st, x, cols, s, up, y_f32); break;
-  default: launch_sized_tok<MODE, 8>(chunks, ctas, st, x, cols, s, up, y_f32); break;
+  case 1: err = launch_sized_tok<MODE, 1>(chunks, grid, block, dependent, st, x, cols, s, up, y_f32); break;
+  case 2: err = launch_sized_tok<MODE, 2>(chunks, grid, block, dependent, st, x, cols, s, up, y_f32); break;
+  case 3: err = launch_sized_tok<MODE, 3>(chunks, grid, block, dependent, st, x, cols, s, up, y_f32); break;
+  case 4: err = launch_sized_tok<MODE, 4>(chunks, grid, block, dependent, st, x, cols, s, up, y_f32); break;
+  case 5: err = launch_sized_tok<MODE, 5>(chunks, grid, block, dependent, st, x, cols, s, up, y_f32); break;
+  case 6: err = launch_sized_tok<MODE, 6>(chunks, grid, block, dependent, st, x, cols, s, up, y_f32); break;
+  case 7: err = launch_sized_tok<MODE, 7>(chunks, grid, block, dependent, st, x, cols, s, up, y_f32); break;
+  default: err = launch_sized_tok<MODE, 8>(chunks, grid, block, dependent, st, x, cols, s, up, y_f32); break;
   }
   g_paired_launches.fetch_add(1, std::memory_order_relaxed);
+  return err;
 }
 
 // The paired form of a grouped MODE 0 call of at most kPairMaxCols columns: the sized kernel up to
 // 8 chunks a lane, fp8_gemv_paired_kernel past them.
-void launch_paired_any(int tokens, cudaStream_t st, const __nv_bfloat16 *x, int cols, const Segments &s, int y_f32) {
+cudaError_t launch_paired_any(int tokens, cudaStream_t st, const __nv_bfloat16 *x, int cols, const Segments &s,
+                              int y_f32) {
   const int chunks = sized_chunks(static_cast<uint32_t>(cols), 0);
-  if (chunks != 0) {
-    launch_sized<0>(tokens, chunks, st, x, cols, s, s.w[0], y_f32);
-  } else {
-    launch_paired(tokens, st, x, cols, s, y_f32);
-  }
+  if (chunks != 0) return launch_sized<0>(tokens, chunks, st, x, cols, s, s.w[0], y_f32);
+  launch_paired(tokens, st, x, cols, s, y_f32);
+  return cudaSuccess;
 }
 
 // A single linear's segment table.
@@ -635,8 +670,9 @@ int32_t launch(const char *op, Fp8Weight w0, Fp8Weight w1, uint32_t rows, uint32
     // one-row form, which measured faster there (GitHub #678).
     const int chunks = sized_chunks(cols, MODE);
     if (chunks != 0) {
-      launch_sized<MODE>(static_cast<int>(tokens), chunks, s, xb, static_cast<int>(cols), one_segment(w0, rows, y), w1,
-                         static_cast<int>(y_f32));
+      const cudaError_t err = launch_sized<MODE>(static_cast<int>(tokens), chunks, s, xb, static_cast<int>(cols),
+                                                 one_segment(w0, rows, y), w1, static_cast<int>(y_f32));
+      if (err != cudaSuccess) return fail(std::string(op) + ": " + cudaGetErrorString(err));
       return check_launch(op);
     }
     if (MODE == 0 && cols <= kPairMaxCols) {
@@ -718,6 +754,11 @@ extern "C" int32_t ignis_fp8_linear_prepare(void) {
   }
   if (err != cudaSuccess) return fail(std::string("ignis_fp8_linear_prepare: ") + cudaGetErrorString(err));
   if (device < 0 || device >= kMaxDevices) return fail("ignis_fp8_linear_prepare: device id out of range");
+  // GitHub #874: the SM count the sized GEMV's grid is held to.
+  int sms = 0;
+  err = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
+  if (err != cudaSuccess) return fail(std::string("ignis_fp8_linear_prepare: ") + cudaGetErrorString(err));
+  g_sms[device].store(sms, std::memory_order_relaxed);
   // GitHub #822: the tiled route, where the device holds its image.
   bool tiled = false;
   if (fp8_tiled_prepare(device, tiled) != 0) return -1;
@@ -758,12 +799,18 @@ extern "C" int32_t ignis_fp8_linear_grouped_paired(const ignis_fp8_segment *segm
   if (cols > kPairMaxCols) return fail(std::string(op) + ": at most " + std::to_string(kPairMaxCols) + " columns");
   Segments s{};
   if (grouped_segments(op, segments, count, cols, x, tokens, s) != 0) return -1;
-  launch_paired_any(static_cast<int>(tokens), static_cast<cudaStream_t>(stream), static_cast<const __nv_bfloat16 *>(x),
-                    static_cast<int>(cols), s, y_f32 != 0 ? 1 : 0);
+  const cudaError_t err = launch_paired_any(static_cast<int>(tokens), static_cast<cudaStream_t>(stream),
+                                            static_cast<const __nv_bfloat16 *>(x), static_cast<int>(cols), s,
+                                            y_f32 != 0 ? 1 : 0);
+  if (err != cudaSuccess) return fail(std::string(op) + ": " + cudaGetErrorString(err));
   return check_launch(op);
 }
 
 extern "C" uint64_t ignis_fp8_linear_paired_launches(void) { return g_paired_launches.load(std::memory_order_relaxed); }
+
+extern "C" void ignis_fp8_linear_set_dependent(int32_t on) {
+  g_sized_dependent.store(on != 0, std::memory_order_relaxed);
+}
 
 extern "C" int32_t ignis_fp8_linear_add(const void *weight, uint32_t rows, uint32_t cols, const void *x,
                                         uint32_t tokens, void *residual, void *stream) {

@@ -68,6 +68,16 @@ int32_t ignis_fp8_linear_grouped_paired(const ignis_fp8_segment *segments, uint3
                                         const void *x, uint32_t tokens, uint32_t y_f32, void *stream);
 uint64_t ignis_fp8_linear_paired_launches(void);
 
+/* GitHub #874: the paired form's kernel sized to the call (up to 4096 columns) launches as a
+ * programmatic dependent of the launch before it on the stream, from compute capability 9.0: it
+ * loads its weights' first codes and scales before it waits for that launch, and reads x only
+ * after; it releases nothing early, so the launch after it starts once it is done. Its grid spans
+ * the device's SMs wherever the call's rows allow (one warp a CTA where two would leave SMs idle).
+ * The bytes are the one-row form's either way. ignis_fp8_linear_set_dependent(0) launches that
+ * kernel plainly from then on, process-wide, and (1) as a dependent again, the default: the other
+ * form for the tests and the bench; nothing in the program calls it. */
+void ignis_fp8_linear_set_dependent(int32_t on);
+
 /* GitHub #819: ignis_fp8_linear_swiglu on the GEMV route's one-row form at 1..8 tokens, whatever
  * the columns: the form the paired form replaced where it takes the columns, and the reference
  * test_fp8_linear holds the paired form to byte for byte. Its arguments and limits; nothing else
