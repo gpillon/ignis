@@ -32,7 +32,8 @@ pub struct Member {
     /// The value the switch gives it, as an operator types it. The option is
     /// on wherever its value is this one, whichever source gave it.
     pub on: &'static str,
-    /// Whether `card` runs it (no card read: every card does). The switch
+    /// Whether `card` runs it (no card read: it does not, so the switch never
+    /// gives it to a card it did not read). The switch
     /// turns it on only where it runs: elsewhere it keeps its own value, as
     /// a setting is ignored where its feature does not run; named, it is the
     /// operator's, refused by the load where the card cannot run it.

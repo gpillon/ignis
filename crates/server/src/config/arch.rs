@@ -305,10 +305,12 @@ impl Sm120aRoute {
     }
 }
 
-/// Whether `card` runs the sm_120a set's kernels: with no card read (the
-/// mock build, a caller that injects none) nothing is refused or rerouted.
+/// Whether `card` runs the sm_120a set's kernels. A card not read (the mock
+/// build, NVML unread, a caller that injects none) runs none: what turns a
+/// route on by itself never gives one to a card it did not read, while the
+/// refusals ([`refuse`], [`load_refusal`]) refuse nothing there.
 pub(super) fn runs_sm120a(card: Option<&CardReading>) -> bool {
-    card.is_none_or(|card| card.built_for.sm120a_kernels_run_on(card.capability))
+    card.is_some_and(|card| card.built_for.sm120a_kernels_run_on(card.capability))
 }
 
 /// The refusal of `route` on `card`, naming both; `None` on a card that runs it.
@@ -336,14 +338,14 @@ pub fn refuse(card: Option<&CardReading>, route: Sm120aRoute) -> Option<String> 
 /// an NVFP4 body (`nvfp4_body`, asked only on such a card); Flash-Next with
 /// its staged decode asked for (`staged`). Its decode clusters are no load
 /// option: only a test's workspace picks them, and the leaf refuses them on
-/// a card that runs no cluster.
+/// a card that runs no cluster. With no card read nothing is refused.
 pub fn load_refusal(
     card: Option<&CardReading>,
     family: ModelFamily,
     nvfp4_body: impl FnOnce() -> bool,
     staged: bool,
 ) -> Option<String> {
-    if runs_sm120a(card) {
+    if card.is_none() || runs_sm120a(card) {
         return None;
     }
     let route = match family {
@@ -642,7 +644,7 @@ pub fn exception_weights(
     spelled: &str,
 ) -> Result<ExceptionWeights, String> {
     let resolved = match setting {
-        ExceptionWeightsSetting::Auto if card.is_some_and(|card| runs_sm120a(Some(card))) => return Ok(ExceptionWeights::Fp8),
+        ExceptionWeightsSetting::Auto if runs_sm120a(card) => return Ok(ExceptionWeights::Fp8),
         ExceptionWeightsSetting::Auto => return Ok(ExceptionWeights::Bf16),
         ExceptionWeightsSetting::Fixed(weights) => weights,
     };
