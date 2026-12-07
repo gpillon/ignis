@@ -106,6 +106,9 @@ struct FlashNextModel {
   // GitHub #833: how an MTP load on a draft vocabulary stops its head's chain (ignis_model.h's
   // mtp_chain_*), all 0 drafting the whole window every round.
   mtp::MtpChain mtp_chain;
+  // GitHub #880: a Qwen4-35B-A3B load's prompt chunks take FP8 activations in their dense FP8
+  // matrices (ignis_model.h's prefill_dense_activations; Batch::fp8_activations).
+  bool prompt_fp8 = false;
   Sizes sizes;
 
   // The rows every activation buffer holds: a chunk's, or a round's widest call.

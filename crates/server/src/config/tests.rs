@@ -881,6 +881,35 @@ fn an_unknown_prefill_attention_is_a_usage_error() {
     assert!(err.contains("--model-prefill-attention") && err.contains("fp4") && err.contains("fp16"), "{err}");
 }
 
+// ── a Qwen4-35B-A3B prompt chunk's dense activations (GitHub #880) ────────
+
+/// BF16 unless named; `fp8` by flag or env var reaches Qwen4-35B-A3B's
+/// load; any other spelling is a usage error naming the flag.
+#[test]
+fn the_prefill_dense_activations_are_bf16_unless_named() {
+    assert_eq!(config(&[]).prefill_dense_activations, PrefillDenseActivations::Bf16);
+    let fp8 = config(&["--model-prefill-dense-activations", "FP8"]);
+    assert_eq!(fp8.for_family(ModelFamily::Qwen4_35bA3b).unwrap().prefill_dense_activations, PrefillDenseActivations::Fp8);
+    let env = env_map(&[("IGNIS_MODEL_PREFILL_DENSE_ACTIVATIONS", "fp8")]);
+    let from_env = expect_config(resolve(&[], env).expect("resolve"));
+    assert_eq!(from_env.for_family(ModelFamily::Qwen4_35bA3b).unwrap().prefill_dense_activations, PrefillDenseActivations::Fp8);
+    let err = refused(&["--model-prefill-dense-activations", "int8"]);
+    assert!(err.contains("--model-prefill-dense-activations") && err.contains("int8") && err.contains("bf16"), "{err}");
+}
+
+/// The field is Qwen4-35B-A3B's alone: a named value refuses a 27B and a
+/// Flash-Next start by name, and an unnamed one is no one's business.
+#[test]
+fn the_prefill_dense_activations_are_qwen4s_and_refuse_the_other_models() {
+    let fp8 = config(&["--model-prefill-dense-activations", "fp8"]);
+    assert!(served_model_for(&fp8, ModelFamily::Qwen4_35bA3b).is_ok());
+    for (family, name) in [(ModelFamily::Qwen38_27b, "Qwen3.8-27B"), (ModelFamily::FlashNext, "Qwen3.8-Flash-Next")] {
+        let err = served_model_for(&fp8, family).expect_err("Qwen4-35B-A3B's").0;
+        assert!(err.contains("--model-prefill-dense-activations") && err.contains(name), "{family:?}: {err}");
+        assert!(served_model_for(&config(&[]), family).is_ok(), "{family:?}: unnamed");
+    }
+}
+
 #[test]
 fn the_same_named_budget_buys_more_tokens_under_hq() {
     // The format is a real option: one budget, two capacities. This is the

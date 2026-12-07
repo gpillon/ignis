@@ -227,13 +227,18 @@
 //!             [--drafting off,mtp,dflash2[:rows=<n>]] [--starts 2] [--at-once 4[,8...]] [--16gb] [--smoke]
 //!             [--agent-trace <trace.jsonl>] [--agent-requests 6] [--reply-tokens 512] [--long-tokens 8192]
 //!             [--longest-tokens 65536] [--samples 3] [--no-kernels] [--nsys <nsys>] [--port 18811]
-//!             [--metrics-port 19811] [--ready-timeout 900]`
+//!             [--metrics-port 19811] [--ready-timeout 900] [--baseline-arg <word>]... [--candidate-arg <word>]...`
 //!       Two builds of the server compared on Qwen4-35B-A3B (GitHub #811,
 //!       `make bench-qwen4-compare`): each build started `--starts` times for
 //!       each way of drafting, in mirrored order, one table of which writes
 //!       faster and answers sooner, and the time budget of the whole chain;
 //!       exit 1 when the run is void or something was not measured. Run it
-//!       under the GPU lock. See `ignis_bench::qwen4_compare`.
+//!       under the GPU lock. See `ignis_bench::qwen4_compare`. A
+//!       `--baseline-arg` or `--candidate-arg` word (GitHub #880) is added to
+//!       that build's command line after the run's own flags, and its tables
+//!       name the build with them: one build against itself with a setting
+//!       on and off (`--candidate-arg --model-prefill-dense-activations
+//!       --candidate-arg fp8`).
 //!   `qwen4-compare --from <qwen4-compare.json>`
 //!       The same tables from a saved record, without the card.
 //!
@@ -345,7 +350,7 @@ fn usage() -> String {
                             [--out <dir>] [--drafting off,mtp,dflash2[:rows=<n>]] [--starts 2] [--at-once 4[,8...]] [--16gb] [--smoke]
                             [--agent-trace <trace.jsonl>] [--agent-requests 6] [--reply-tokens 512] [--long-tokens 8192]
                             [--longest-tokens 65536] [--samples 3] [--no-kernels] [--nsys <nsys>] [--port 18811]
-                            [--metrics-port 19811] [--ready-timeout 900]
+                            [--metrics-port 19811] [--ready-timeout 900] [--baseline-arg <word>]... [--candidate-arg <word>]...
   ignis-bench qwen4-compare --from <qwen4-compare.json>
   ignis-bench overtake --endpoint <url> [--share <1..99>] [--long-tokens 120000] [--entry-gap 3] [--margin 10]
                        [--improve 5] [--reload-timeout 900] [--image <picture.png>] [--out <overtake.json>]
@@ -1438,6 +1443,22 @@ fn qwen4(args: &[String]) -> Result<u8, String> {
     Ok(qwen4::exit_code(&record, &opts.thresholds))
 }
 
+/// GitHub #880: the words `qwen4-compare` adds to build `name`'s command line
+/// (`--baseline-arg` / `--candidate-arg`, each one word, in argv order).
+fn compare_build_words(args: &[String], name: &str) -> Vec<String> {
+    repeated_opt(args, &format!("{name}-arg"))
+}
+
+/// GitHub #880: a build's identity as the tables name it: its server's, and
+/// the words its command line adds, so two starts of one server stay apart.
+fn compare_build_identity(identity: &str, words: &[String]) -> String {
+    if words.is_empty() {
+        identity.to_string()
+    } else {
+        format!("{identity} with {}", words.join(" "))
+    }
+}
+
 /// `qwen4-compare` (GitHub #811): two builds compared on Qwen4-35B-A3B, the
 /// tables on stdout and in `<out>`.
 fn cmd_qwen4_compare(args: &[String]) -> ExitCode {
@@ -1480,7 +1501,10 @@ fn qwen4_compare(args: &[String]) -> Result<u8, String> {
     let out = absolute(&opt(args, "out").map_or(PathBuf::from(".scratch/qwen4-compare"), PathBuf::from))?;
     let builds = exes
         .iter()
-        .map(|(name, exe)| Ok((name.to_string(), expert_cache::server_identity(exe).map_err(|e| format!("--{name}: {e}"))?)))
+        .map(|(name, exe)| {
+            let identity = expert_cache::server_identity(exe).map_err(|e| format!("--{name}: {e}"))?;
+            Ok((name.to_string(), compare_build_identity(&identity, &compare_build_words(args, name))))
+        })
         .collect::<Result<Vec<_>, String>>()?;
     let trace = opt(args, "agent-trace").map_or(PathBuf::from("bench/traces/reuse-191-trace.jsonl"), PathBuf::from);
     let mut opts = Options::new(out.clone(), artifact.display().to_string(), builds, absolute(&trace)?);
@@ -1515,7 +1539,7 @@ fn qwen4_compare(args: &[String]) -> Result<u8, String> {
     let (port, metrics_port) = (port("port", 18811)?, port("metrics-port", 19811)?);
     let launchers = exes
         .into_iter()
-        .map(|(_, exe)| {
+        .map(|(name, exe)| {
             expert_cache::ServerLauncher::of_model(
                 qwen4::MODEL_ID,
                 exe,
@@ -1523,7 +1547,7 @@ fn qwen4_compare(args: &[String]) -> Result<u8, String> {
                 out.join("config.yaml"),
                 port,
                 metrics_port,
-                Vec::new(),
+                compare_build_words(args, name),
                 std::time::Duration::from_secs(ready),
             )
         })
@@ -2607,6 +2631,24 @@ mod tests {
 
     fn argv(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// GitHub #880: `qwen4-compare` hands each build the words named for it,
+    /// flags among them, and names a build by them beside its server's.
+    #[test]
+    fn qwen4_compare_hands_each_build_its_own_words() {
+        let args = argv(&[
+            "--baseline", "a.exe", "--candidate", "a.exe", "--candidate-arg", "--model-prefill-dense-activations",
+            "--artifact", "q.ninfer", "--candidate-arg", "fp8",
+        ]);
+        assert_eq!(compare_build_words(&args, "candidate"), vec!["--model-prefill-dense-activations", "fp8"]);
+        assert!(compare_build_words(&args, "baseline").is_empty());
+        assert_eq!(opt(&args, "candidate").as_deref(), Some("a.exe"), "the build's own flag reads past its words");
+        assert_eq!(compare_build_identity("ignis-server 0.11.3 (abc)", &[]), "ignis-server 0.11.3 (abc)");
+        assert_eq!(
+            compare_build_identity("ignis-server 0.11.3 (abc)", &compare_build_words(&args, "candidate")),
+            "ignis-server 0.11.3 (abc) with --model-prefill-dense-activations fp8"
+        );
     }
 
     #[test]

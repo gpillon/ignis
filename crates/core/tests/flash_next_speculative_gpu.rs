@@ -77,6 +77,12 @@
 //! list's and the context rows of the head alone and keep the text by the same
 //! rules; their tokens a round with the list and without are printed.
 //!
+//! GitHub #880: `IGNIS_TEST_PREFILL_DENSE_ACTIVATIONS=fp8` loads every
+//! engine of the suite with Qwen4-35B-A3B's prompt chunks on FP8 activations
+//! (`model.prefill_dense_activations`), spec-off's and spec-on's alike: the
+//! suite's rules held on a load with the option on. Unset, or `bf16`, the
+//! served default.
+//!
 //! Machine-local: `F:/ai/models/Qwen3.8-Flash-Next-ignis/` (or
 //! `IGNIS_FLASH_NEXT_DIR`, which may also name Qwen4-35B-A3B's directory: the
 //! same program, held to the same rules, GitHub #806). Explicit GPU profile
@@ -94,6 +100,7 @@ use ignis_core::flash_next::{artifact_in, EngineOptions, FlashNextEngine, LaneRo
 use ignis_core::draft_vocab::DraftVocab;
 use ignis_core::gpu_profile;
 use ignis_core::kv_format::KvFormat;
+use ignis_core::prefill_attention::PrefillDenseActivations;
 use ignis_core::speculation::{
     DraftLength, FlashNextSpeculation, SpeculativeBackend, FLASH_NEXT_DEFAULT_DRAFT_TOKENS, FLASH_NEXT_DEFAULT_VERIFY_ROWS,
     MTP_CHAIN_STEP_COST_MILLI,
@@ -113,6 +120,17 @@ const DRAFT_TOKENS: u32 = 3;
 const TOKENS: usize = 40;
 /// A draft no greedy step picks: the vocabulary's last id, a reserved token.
 const REJECTED: u32 = 248_319;
+
+/// The options every engine of the suite loads with beside its own: the
+/// defaults, with the prompt activations `IGNIS_TEST_PREFILL_DENSE_ACTIVATIONS`
+/// names (GitHub #880).
+fn base_options() -> EngineOptions {
+    let prefill_dense_activations = std::env::var("IGNIS_TEST_PREFILL_DENSE_ACTIVATIONS").map_or_else(
+        |_| PrefillDenseActivations::default(),
+        |raw| PrefillDenseActivations::parse(&raw).unwrap_or_else(|e| panic!("IGNIS_TEST_PREFILL_DENSE_ACTIVATIONS: {e}")),
+    );
+    EngineOptions { prefill_dense_activations, ..EngineOptions::default() }
+}
 
 fn model_dir() -> PathBuf {
     std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from)
@@ -170,7 +188,7 @@ fn dflash2_engine_rows(kv_format: KvFormat, draft_tokens: u32, decode_lanes: u32
         kv_format,
         decode_lanes,
         speculation: Some(speculation),
-        ..EngineOptions::default()
+        ..base_options()
     };
     match FlashNextEngine::load_artifact(&path, options) {
         Ok(engine) => Some(engine),
@@ -193,7 +211,7 @@ fn engine_with_context(kv_format: KvFormat, backend: SpeculativeBackend, max_con
     let path = artifact(backend == SpeculativeBackend::Mtp)?;
     let speculation = FlashNextSpeculation::new(backend, DRAFT_TOKENS, 0).expect("valid");
     let options =
-        EngineOptions { max_context_tokens, kv_format, speculation: Some(speculation), ..EngineOptions::default() };
+        EngineOptions { max_context_tokens, kv_format, speculation: Some(speculation), ..base_options() };
     match FlashNextEngine::load_artifact(&path, options) {
         Ok(engine) => Some(engine),
         Err(e) => {
@@ -910,7 +928,7 @@ fn the_mtp_heads_default_window_keeps_the_text_and_the_state_as_lanes_finish_apa
         let speculation =
             FlashNextSpeculation::new(SpeculativeBackend::Mtp, FLASH_NEXT_DEFAULT_DRAFT_TOKENS, 0).expect("valid");
         let options =
-            EngineOptions { max_context_tokens: 8192, kv_format, speculation: Some(speculation), ..EngineOptions::default() };
+            EngineOptions { max_context_tokens: 8192, kv_format, speculation: Some(speculation), ..base_options() };
         let mut engine = FlashNextEngine::load_artifact(&path, options).expect("load Qwen4-35B-A3B with its MTP head");
         assert_eq!((1..=3).map(|w| speculation.window(w)).collect::<Vec<_>>(), [2, 2, 1], "the default windows");
         for (prompts, what) in [
@@ -1042,7 +1060,7 @@ fn budget_engine(kv_format: KvFormat, rows: u32) -> Option<FlashNextEngine> {
         kv_format,
         decode_lanes: 8,
         speculation: Some(speculation),
-        ..EngineOptions::default()
+        ..base_options()
     };
     match FlashNextEngine::load_artifact(&path, options) {
         Ok(engine) => Some(engine),
@@ -1455,7 +1473,7 @@ fn listed_engine(kv_format: KvFormat, backend: SpeculativeBackend, draft_tokens:
         // first part took them; the draft length has tests of its own.
         .with_draft_length(DraftLength::new(0));
     let options =
-        EngineOptions { max_context_tokens: 8192, kv_format, speculation: Some(speculation), ..EngineOptions::default() };
+        EngineOptions { max_context_tokens: 8192, kv_format, speculation: Some(speculation), ..base_options() };
     match FlashNextEngine::load_artifact(&path, options) {
         Ok(engine) => {
             // The list's rows, ring and selection are on the plan's drafter line, byte for byte.
@@ -1616,7 +1634,7 @@ fn listed_mtp_engine(kv_format: KvFormat, draft_tokens: u32, column_cost_milli: 
         .with_draft_length(DraftLength::new(column_cost_milli))
         .with_chain_step_cost(step_cost_milli);
     let options =
-        EngineOptions { max_context_tokens: 8192, kv_format, speculation: Some(speculation), ..EngineOptions::default() };
+        EngineOptions { max_context_tokens: 8192, kv_format, speculation: Some(speculation), ..base_options() };
     match FlashNextEngine::load_artifact(&path, options) {
         Ok(engine) => {
             assert_eq!(engine.reserved(), engine.planned(), "the load holds what its plan laid out");
