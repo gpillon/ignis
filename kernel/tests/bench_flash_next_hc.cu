@@ -13,6 +13,7 @@
 //
 //   ignis_kernel_flash_next_hc_bench [--calls 48] [--replays 20] [--sets 24] [--rows N] [--fused 0|1]
 //                                    [--fold 0|1] [--before KB] [--release 0|1] [--prefill 0|1]
+//                                    [--gemv 1 [--join 1] [--passes 2]]
 //
 // --rows times one row count only, any (for a per-kernel profile of one shape). --fused 0 times the
 // decode route with its norm in a launch of its own (fn_hc_set_decode_fused; GitHub #306).
@@ -28,6 +29,13 @@
 // GitHub #879): the pending inject on its own, the products through the FP8 linear, the activation
 // and the reduce in launches of their own; the "+inject" and "+combine" columns are timed at every
 // row count.
+//
+// --gemv 1 (GitHub #887) times instead the chain from the QSA half's o_proj to the MoE mix: o_proj (the
+// model's FP8 [hidden][heads * 256] GEMV, ignis_fp8_linear, over the sets) writing y, then the mix
+// with that y's inject pending, at 1-8 rows: the GEMV alone and the chain, `--passes` times
+// alternated, the lower of each. --join 1 forks a branch before the GEMV and joins it before the
+// mix, as the half's append is. A change to the mix's launches after the GEMV is timed against
+// the chain of the build before it.
 
 #include "flash_next/fusion.h"
 #include "flash_next/hc.h"
@@ -122,6 +130,11 @@ __global__ void before_kernel(const uint4 *__restrict__ in, std::size_t words, u
   out[blockIdx.x * blockDim.x + threadIdx.x] = sum;
 }
 
+// --join's branch: one small CTA, as the half's append stands beside o_proj.
+__global__ void side_kernel(uint32_t *out) {
+  out[threadIdx.x] = threadIdx.x;
+}
+
 struct Before {
   const uint4 *in = nullptr;
   std::size_t words = 0;
@@ -185,6 +198,9 @@ int main(int argc, char **argv) {
   int sets = 24;
   int before_kb = 0;
   bool release = false;
+  bool gemv = false;
+  bool join = false;
+  int passes = 2;
   for (int i = 1; i + 1 < argc; i += 2) {
     if (std::strcmp(argv[i], "--calls") == 0) {
       calls = std::max(1, std::atoi(argv[i + 1]));
@@ -204,6 +220,12 @@ int main(int argc, char **argv) {
       release = std::atoi(argv[i + 1]) != 0;
     } else if (std::strcmp(argv[i], "--prefill") == 0) {
       ignis::flash_next::fn_hc_set_prefill_fused(std::atoi(argv[i + 1]) != 0);
+    } else if (std::strcmp(argv[i], "--gemv") == 0) {
+      gemv = std::atoi(argv[i + 1]) != 0;
+    } else if (std::strcmp(argv[i], "--join") == 0) {
+      join = std::atoi(argv[i + 1]) != 0;
+    } else if (std::strcmp(argv[i], "--passes") == 0) {
+      passes = std::max(1, std::atoi(argv[i + 1]));
     }
   }
   // ignis_moe_prepare prepares the FP8 linear too; the unfolded combine needs the MoE ops'.
@@ -231,6 +253,84 @@ int main(int argc, char **argv) {
   CUDA_OK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
   std::printf("HC mix, 4 x %d streams, rank %d, FP8 mix_down/mix_up; %d calls per graph over %d weight sets\n", kHidden,
               kRank, calls, sets);
+  if (gemv) {
+    // o_proj: [hidden][heads * 256], 16 heads on Qwen4-35B-A3B, 24 on Flash-Next.
+    const int o_cols = (kHidden == 2048 ? 16 : 24) * 256;
+    std::vector<void *> o_proj(static_cast<std::size_t>(sets));
+    for (int i = 0; i < sets; ++i) {
+      o_proj[static_cast<std::size_t>(i)] = random_fp8(kHidden, o_cols, static_cast<uint32_t>(16 * i + 5));
+    }
+    cudaStream_t side = nullptr;
+    cudaEvent_t fork = nullptr, joined = nullptr;
+    uint32_t *side_out = nullptr;
+    CUDA_OK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
+    CUDA_OK(cudaEventCreateWithFlags(&fork, cudaEventDisableTiming));
+    CUDA_OK(cudaEventCreateWithFlags(&joined, cudaEventDisableTiming));
+    CUDA_OK(cudaMalloc(&side_out, 32 * 4));
+    std::printf("o_proj [%d][%d] before each mix with its inject pending%s; us a call, the lower of %d passes\n",
+                kHidden, o_cols, join ? ", a branch forked before it and joined after it" : "", passes);
+    std::printf("%6s %12s %12s\n", "rows", "o_proj us", "chain us");
+    for (int rows = 1; rows <= 8; ++rows) {
+      if (only_rows > 0 && rows != only_rows) {
+        continue;
+      }
+      ninfer::DeviceArena scratch(ignis::flash_next::fn_hc_mix_scratch_bytes(g, rows) + (1u << 20));
+      void *hidden = random_bf16(static_cast<std::size_t>(rows) * kWidth, 2.0F, 0x4C0U + rows);
+      void *attn = random_bf16(static_cast<std::size_t>(rows) * o_cols, 1.0F, 0x5C0U + rows);
+      void *x = nullptr;
+      void *y = nullptr;
+      float *inj = nullptr;
+      CUDA_OK(cudaMalloc(&x, static_cast<std::size_t>(rows) * kHidden * 2));
+      CUDA_OK(cudaMalloc(&y, static_cast<std::size_t>(rows) * kHidden * 2));
+      CUDA_OK(cudaMalloc(&inj, static_cast<std::size_t>(rows) * kStreams * 4));
+      std::vector<float> ones(static_cast<std::size_t>(rows) * kStreams, 1.0F);
+      auto *inj_prev = static_cast<float *>(upload_bytes(ones.data(), ones.size() * 4));
+      int call = 0;
+      const auto o_proj_call = [&](int at) {
+        if (join && (cudaEventRecord(fork, stream) != cudaSuccess || cudaStreamWaitEvent(side, fork, 0) != cudaSuccess)) {
+          return false;
+        }
+        if (join) {
+          side_kernel<<<1, 32, 0, side>>>(side_out);
+          if (cudaEventRecord(joined, side) != cudaSuccess) {
+            return false;
+          }
+        }
+        const bool ok = ignis_fp8_linear(o_proj[static_cast<std::size_t>(at % sets)], static_cast<uint32_t>(kHidden),
+                                         static_cast<uint32_t>(o_cols), attn, static_cast<uint32_t>(rows), y, 0,
+                                         stream) == 0;
+        return ok && (!join || cudaStreamWaitEvent(stream, joined, 0) == cudaSuccess);
+      };
+      ignis::flash_next::PendingInject pending;
+      pending.y = y;
+      pending.inj = inj_prev;
+      double alone = 1e30, chain = 1e30;
+      for (int pass = 0; pass < passes; ++pass) {
+        alone = std::min(alone, graph_us_per_call(calls, replays, stream, [&] { return o_proj_call(call++); }));
+        chain = std::min(chain, graph_us_per_call(calls, replays, stream, [&] {
+          const auto &set = w[static_cast<std::size_t>(call % sets)];
+          return o_proj_call(call++) &&
+                 ignis::flash_next::fn_hc_mix_after(g, set, pending, hidden, rows, x, inj, scratch, stream) == 0;
+        }));
+      }
+      std::printf("%6d %12.2f %12.2f\n", rows, alone, chain);
+      CUDA_OK(cudaFree(hidden));
+      CUDA_OK(cudaFree(attn));
+      CUDA_OK(cudaFree(x));
+      CUDA_OK(cudaFree(y));
+      CUDA_OK(cudaFree(inj));
+      CUDA_OK(cudaFree(inj_prev));
+    }
+    for (void *p : o_proj) {
+      CUDA_OK(cudaFree(p));
+    }
+    CUDA_OK(cudaFree(side_out));
+    CUDA_OK(cudaEventDestroy(fork));
+    CUDA_OK(cudaEventDestroy(joined));
+    CUDA_OK(cudaStreamDestroy(side));
+    CUDA_OK(cudaStreamDestroy(stream));
+    return 0;
+  }
   // The kernel before each call: its bytes cycle through a buffer of `sets` of them, past the L2
   // as the calls' weights are.
   Before before;
