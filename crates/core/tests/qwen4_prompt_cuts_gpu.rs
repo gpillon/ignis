@@ -7,7 +7,12 @@
 //!
 //! The control is the same load with BF16 activations: each cut is held to the
 //! served 2,048-token one under both loads, and wherever the BF16 load holds
-//! the bits the FP8 one must too. The cuts are whole 64-token GDN chunks of
+//! the bits the FP8 one must too, on BF16 KV. On the served `hq-e8-2b` KV the
+//! comparison is printed only: a chunk attends to its own rows' keys as it
+//! computed them and to an earlier chunk's as the cache holds them, quantized,
+//! so a prompt's cuts move its bits there whatever its activations (#880's
+//! first run: every cut moved the last logits and the state on both loads).
+//! The cuts are whole 64-token GDN chunks of
 //! more than the GEMV's 8 rows, every row on the same side of the attention's
 //! dense threshold as in the served cut, so the BF16 load's bits are expected
 //! to hold on each (printed, and at least one must, or the comparison has no
@@ -27,6 +32,7 @@
 
 use ignis_core::flash_next::{artifact_in, qwen4_dir, DeferredRows, EngineOptions, FlashNextEngine};
 use ignis_core::gpu_profile;
+use ignis_core::kv_format::KvFormat;
 use ignis_core::prefill_attention::PrefillDenseActivations;
 
 /// The served chunk (the `rtx5090` profile's Qwen4-35B-A3B `prefill_chunk`).
@@ -74,11 +80,12 @@ fn prefill(engine: &FlashNextEngine, tokens: &[u32], widths: &[usize], what: &st
 }
 
 /// For each cut, whether it ends on the served cut's last logits and state, under `activations`.
-fn held(activations: PrefillDenseActivations, tokens: &[u32]) -> Option<Vec<(bool, bool)>> {
-    let what = format!("Qwen4-35B-A3B, {activations:?} activations");
+fn held(activations: PrefillDenseActivations, kv_format: KvFormat, tokens: &[u32]) -> Option<Vec<(bool, bool)>> {
+    let what = format!("Qwen4-35B-A3B, {activations:?} activations, {kv_format:?} KV");
     let options = EngineOptions {
         prefill_chunk_tokens: CHUNK as u32,
         max_context_tokens: 8 * 1024,
+        kv_format,
         decode_lanes: 1,
         capture_graphs: false,
         prefill_dense_activations: activations,
@@ -116,8 +123,11 @@ fn a_prompts_bits_on_fp8_activations_do_not_depend_on_its_cuts() {
         return;
     }
     let tokens = prompt();
-    let Some(bf16) = held(PrefillDenseActivations::Bf16, &tokens) else { return };
-    let Some(fp8) = held(PrefillDenseActivations::Fp8, &tokens) else { return };
+    // The served KV format: printed only (the header says why).
+    let Some(_) = held(PrefillDenseActivations::Bf16, KvFormat::HqE8_2b, &tokens) else { return };
+    let Some(_) = held(PrefillDenseActivations::Fp8, KvFormat::HqE8_2b, &tokens) else { return };
+    let Some(bf16) = held(PrefillDenseActivations::Bf16, KvFormat::Bf16, &tokens) else { return };
+    let Some(fp8) = held(PrefillDenseActivations::Fp8, KvFormat::Bf16, &tokens) else { return };
     let mut failures = Vec::new();
     let mut controlled = 0;
     for ((name, _, on_grid), (control, measured)) in cuts().iter().skip(1).zip(bf16.iter().zip(&fp8)) {
@@ -131,6 +141,6 @@ fn a_prompts_bits_on_fp8_activations_do_not_depend_on_its_cuts() {
             }
         }
     }
-    assert!(controlled > 0, "no cut on the GDN grid holds the BF16 load's bits: the comparison has no power: {bf16:?}");
+    assert!(controlled > 0, "no cut on the GDN grid holds the BF16 load's bits on BF16 KV: the comparison has no power: {bf16:?}");
     assert!(failures.is_empty(), "{failures:#?}");
 }
