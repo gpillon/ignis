@@ -866,6 +866,19 @@ The longest run of whitespace structured output lets the model write between two
 
 The 27B's adaptation (ADR 0063): when its VRAM plan refuses a `max_context` the profile or the default gave, the load lowers it this many tokens at a time, never below this many -- a start whose plan does not hold one step is refused. A whole number of KV pages (64 tokens).
 
+### `model.dense_six_bit`
+
+| | |
+|---|---|
+| Flag | `--model-dense-six-bit` (may stand bare: `true`) |
+| Env var | `IGNIS_MODEL_DENSE_SIX_BIT` |
+| Kind | `bool` |
+| Default | `false` |
+| Models | Qwen4-35B-A3B |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+Qwen4-35B-A3B's dense matrices in six bits (GitHub #881): on, the load rewrites the attention, GDN, indexer, shared-expert, n-gram and output-head matrices from 8 bits to 6 where they lie, each 16 values sharing one shift, the small values of a group rounded to its step. Decode reads a quarter fewer bytes of them; a prompt reads the same rounded values. The VRAM a load holds is what it was. It moves the model's outputs a little (its quality is measured against the 8-bit load), so it is off by default. On other models it is ignored.
+
 ## vram
 
 ### `vram.kv_pool_bytes`

@@ -230,10 +230,10 @@ inline constexpr int32_t kFp8ActivationsMinOutputs = 1024;
 inline constexpr int32_t kFp8ActivationsMinRows = 512;
 
 // GitHub #880: whether a call of `rows` rows of `w` takes FP8 activations where its call asks for
-// them (above).
+// them (above); GitHub #881: a six-bit matrix with a stage too, its codes staged first.
 inline bool takes_fp8_activations(const Linear &w, int32_t rows) {
-  return w.format == WeightFormat::Fp8RowScale && w.rows >= kFp8ActivationsMinOutputs &&
-         rows >= kFp8ActivationsMinRows;
+  return (w.format == WeightFormat::Fp8RowScale || (w.format == WeightFormat::F6RowScale && w.stage != nullptr)) &&
+         w.rows >= kFp8ActivationsMinOutputs && rows >= kFp8ActivationsMinRows;
 }
 
 // GitHub #880: the scratch a call of `rows` rows of `cols` inputs takes on FP8 activations: the E4M3
