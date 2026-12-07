@@ -162,6 +162,7 @@
 //! runs once, as `bf16`. The test binds and loads the model itself and reads
 //! no config file, the user's included. One materialize per load and weights,
 //! released before the next; one model load and one pool serve every arm.
+//! Each load then prints its seconds and its checks' (#710).
 //!
 //! # The decode graph's nodes
 //!
@@ -2066,6 +2067,8 @@ fn with_load<T>(
     body: impl FnOnce(&Model, &SeqPool, &str) -> T,
 ) -> Option<T> {
     let label = format!("{} {exceptions}", load.name);
+    // #710: the load's seconds and its checks', on one line after the release.
+    let started = std::time::Instant::now();
     let spec = load.speculation();
     let (plan, handles) = bind_model_scope_27b_with(reader, model_scope(Some(spec), load.vision(), exceptions))
         .unwrap_or_else(|e| panic!("{label}: bind: {e}"));
@@ -2115,9 +2118,18 @@ fn with_load<T>(
             Some(load.backend),
         )
         .unwrap_or_else(|e| panic!("{label}: pool: {e}"));
-        body(&model, &pool, &label)
+        let loaded = started.elapsed().as_secs_f64();
+        let returned = body(&model, &pool, &label);
+        (loaded, returned)
     };
+    let (loaded, returned) = returned;
     artifact.release_arena(device).unwrap_or_else(|e| panic!("{label}: release: {e}"));
+    println!(
+        "round_identity_gpu {label}: load {loaded:.1} s, checks and release {:.1} s ({} lanes, {} drafts, context {model_context})",
+        started.elapsed().as_secs_f64() - loaded,
+        load.lanes,
+        load.window
+    );
     Some(returned)
 }
 

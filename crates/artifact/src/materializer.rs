@@ -515,6 +515,11 @@ pub fn materialize<D: Device>(
         device.deallocate(staging)?;
     }
     stats.upload_seconds = start.elapsed().as_secs_f64();
+    // #710: under the GPU profile each load says what it read and how long it
+    // took, so the profile's summary counts the loads of each test.
+    if load_line_wanted(std::env::var(LOAD_LINE_SWITCH).ok().as_deref()) {
+        eprintln!("{}", load_line(&reader.file_name(), &stats));
+    }
 
     Ok(MaterializedArtifact {
         arena,
@@ -522,6 +527,35 @@ pub fn materialize<D: Device>(
         objects,
         stats,
     })
+}
+
+/// #710: the variable whose value `1` asks [`materialize`] for its load line:
+/// the GPU profile's own (ADR 0006), which `scripts/gpu-profile.ps1` sets for
+/// its whole run.
+const LOAD_LINE_SWITCH: &str = "IGNIS_GPU_PROFILE";
+
+/// Whether the switch's value asks for the load line: `1`, as the profile
+/// sets it.
+fn load_line_wanted(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// The one line a load prints under the GPU profile, tagged
+/// `ignis.gpu_profile.load:` for the profile's summary: the artifact's file,
+/// what the load placed (the device arena, the host-mapped bytes, the
+/// exception bytes converted to FP8, the device tensors) and the
+/// materialize's wall time, the weights' read and upload. A model whose
+/// parts are files of their own (a drafter, a companion) prints a line for
+/// each part it materializes.
+fn load_line(artifact: &str, stats: &MaterializationStats) -> String {
+    format!(
+        "ignis.gpu_profile.load: artifact={artifact} device_bytes={} host_mapped_bytes={} fp8_bytes={} tensors={} seconds={:.3}",
+        stats.device_capacity_bytes,
+        stats.host_mapped_bytes,
+        stats.fp8_device_bytes,
+        stats.tensor_count,
+        stats.upload_seconds
+    )
 }
 
 /// Number of reusable staging slots (the reference `Materializer` streams
@@ -958,5 +992,43 @@ mod tests {
             .to_string();
         assert!(err.contains("misaligned"), "{err}");
         drop(reader);
+    }
+
+    /// #710: the load line names the artifact, what the load placed and its
+    /// seconds, in the one form the GPU profile's summary reads.
+    #[test]
+    fn the_load_line_names_the_artifact_what_it_placed_and_its_seconds() {
+        let stats = MaterializationStats {
+            device_capacity_bytes: 15_856_133_632,
+            host_mapped_bytes: 4096,
+            fp8_device_bytes: 1_048_576,
+            tensor_count: 1234,
+            upload_seconds: 7.6924,
+            ..Default::default()
+        };
+        assert_eq!(
+            load_line("qwen3_8_27b_nvfp4full-v2.ninfer", &stats),
+            "ignis.gpu_profile.load: artifact=qwen3_8_27b_nvfp4full-v2.ninfer device_bytes=15856133632 \
+             host_mapped_bytes=4096 fp8_bytes=1048576 tensors=1234 seconds=7.692"
+        );
+    }
+
+    /// #710: only the GPU profile's `IGNIS_GPU_PROFILE=1` asks for the line.
+    #[test]
+    fn the_load_line_is_printed_under_the_gpu_profile_alone() {
+        assert!(load_line_wanted(Some("1")));
+        for value in [None, Some(""), Some("0"), Some("true")] {
+            assert!(!load_line_wanted(value), "{value:?}");
+        }
+    }
+
+    /// #710: the line names the file the reader opened.
+    #[test]
+    fn the_load_line_names_the_file_the_reader_opened() {
+        let fixture =
+            fixture::write_fixture(&fixture::all_layout_objects(), &fixture::all_layout_payload(), "line").expect("fixture");
+        let reader = Reader::open(&fixture.path).expect("open fixture");
+        let name = fixture.path.file_name().expect("a file name").to_string_lossy().into_owned();
+        assert_eq!(reader.file_name(), name);
     }
 }

@@ -21,23 +21,34 @@
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/gpu-profile.ps1
 #   ... -ThresholdMiB 4096       # forwarded to gpu-preflight.ps1
-#   ... -SkipKernelBuild         # skip kernel/build.ps1 -Test (Rust tests only)
-#   ... -SkipCargoTests          # skip both cargo stages (kernel leaf only)
+#   ... -SkipKernelBuild         # skip the kernel leaf's build and op tests (Rust tests only)
+#   ... -SkipCargoTests          # skip the cargo builds and stages (kernel leaf only)
 #   ... -Test a_test,b_test      # only these #[ignore]d tests, in place of the stages
 #   ... -WaitSeconds 900         # how long to wait for the GPU lock (default 900)
 #
-# The GPU lock (mk/windows/gpulock.ps1, GitHub #707) is taken first and held
-# for the whole run: while another process holds it the script waits up to
-# -WaitSeconds, then fails naming the holder, before the preflight, so a
+# The builds come first, before the lock (#710): the kernel leaf with its op
+# tests' executables and every test binary the run will start, each a stage
+# of its own, timed. They need no card, so the card is not held while they
+# compile (the Rust test binaries took 14 min of a run's locked time), and a
+# build that fails ends the run before it takes the card. The stages after
+# the lock build nothing.
+#
+# The GPU lock (mk/windows/gpulock.ps1, GitHub #707) is then taken and held
+# for the rest of the run: while another process holds it the script waits up
+# to -WaitSeconds, then fails naming the holder, before the preflight, so a
 # marker another run owns is never touched. The preflight and the marker are
 # then as without the lock.
 #
 # -Test: the single-test mode, for a ticket's own GPU tests. Each name is an
 # #[ignore]d test's full name as `cargo test -- --list --ignored` prints it,
 # the names separated by commas (one string through -File, as make passes
-# it); one listing checks that every name resolves (a name that matches
-# nothing would otherwise pass with no test run), then each runs alone, as
-# stage 3 runs, its wall time reported like a stage's.
+# it). The test targets that define each name, found in the sources
+# (Get-NamedTestBuilds), are the ones built, listed and run, so one test
+# builds its own binary, not every test binary of the workspace (#710); a
+# name no source defines where it can be told builds the whole workspace's,
+# as before. One listing checks that every name resolves (a name that matches
+# nothing would otherwise pass with no test run), before the lock; then each
+# runs alone, as stage 3 runs, its wall time reported like a stage's.
 #
 # Three stages, each timed and reported at the end (GitHub #135):
 #   1. kernel/build.ps1 -Test          the leaf's own op tests (CTest)
@@ -46,11 +57,17 @@
 # Stage 2 touches no GPU, so it does not belong inside stage 3's serialization;
 # stage 3 skips it by name.
 #
+# Every cargo run of a test is read line by line on its way out (#710), so the
+# end of the run reports each test binary's wall time, its tests and its
+# loads, and the slowest tests with theirs: a load is one
+# `ignis.gpu_profile.load:` line, which ignis_artifact::materialize prints
+# under the profile for each artifact file it places, with its seconds.
+#
 # Exit codes: 1 if the lock stays held past the wait, the preflight refuses
 # (its own message says why) or a -Test name does not resolve; otherwise
-# the exit code of the first stage that fails, or 0 if all pass.
-# IGNIS_GPU_PROFILE is always cleared before this script exits, pass or fail,
-# and the lock freed.
+# the exit code of the first stage that fails, the builds included, or 0 if
+# all pass. IGNIS_GPU_PROFILE is always cleared before this script exits,
+# pass or fail, and the lock freed.
 
 param(
     [int]$ThresholdMiB = 8192,
@@ -73,6 +90,7 @@ $MarkerPath = Join-Path $env:TEMP "ignis-gpu-preflight.ok"
 # adding its wall time to the serialized GPU sweep below, which it never
 # needed (GitHub #135). The sweep skips it by name.
 $CpuOracleTest = "gqa_and_gdn_references_cover_two_tokens"
+$CpuOracleBuild = @("-p", "ignis-artifact", "--features", "cuda", "--test", "layer_reference_real")
 
 # The `--ignored` tests of ignis-server that touch no GPU, which the sweep
 # skips by name too: the eleven dictations through the route on the CPU (they
@@ -133,49 +151,245 @@ function Write-StageSummary {
     Write-Host ("  {0,10:N1}s  total" -f $total)
 }
 
-# The lock, before anything else: a wait that runs out leaves before the
-# preflight. Held from here to the finally block below.
-. (Join-Path $Repository "mk\windows\gpulock.ps1")
-$Test = @($Test | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
-$What = if ($Test.Count -gt 0) { "gpu-profile -Test $($Test -join ',')" } else { "gpu-profile" }
-try {
-    $Hold = Lock-Gpu -Command $What -WaitSeconds $WaitSeconds
-} catch {
-    Write-Host $_.Exception.Message
-    Write-Error "GPU profile: the GPU lock is held (see above) -- not running the GPU profile."
-    exit 1
+# What the cargo runs of tests said, line by line (#710): each test binary
+# (cargo's `Running` line opens it, the next binary, cargo's `Doc-tests` or
+# the run's end closes it, not its `test result:` line, which a test that
+# runs itself again in a child process, as attention_set_cost_gpu does,
+# prints in the middle of its own), each test in it (libtest's
+# `test <name> ... ` line, which it prints as the test starts under
+# --test-threads=1; the child's line of the same test counted once) and the
+# loads each made. Times are this script's clock at each line's arrival.
+$Clock = [Diagnostics.Stopwatch]::StartNew()
+$Binaries = New-Object System.Collections.Generic.List[object]
+$TestRows = New-Object System.Collections.Generic.List[object]
+$OpenBinary = $null
+$OpenTest = $null
+
+function Close-OpenTest([double]$Now) {
+    if ($script:OpenTest) { $script:OpenTest.Seconds = $Now - $script:OpenTest.Start }
+    $script:OpenTest = $null
 }
 
-# A refusal is a terminating error of the preflight's own: the lock is freed
-# before it ends this script.
-try { & (Join-Path $ScriptDir "gpu-preflight.ps1") -ThresholdMiB $ThresholdMiB } catch { Unlock-Gpu $Hold; throw }
-if ($LASTEXITCODE -ne 0) {
-    Unlock-Gpu $Hold
-    Write-Error "GPU profile: preflight refused (see above) -- not running the GPU profile."
-    exit 1
+function Close-OpenBinary([double]$Now) {
+    Close-OpenTest $Now
+    if ($script:OpenBinary) { $script:OpenBinary.Seconds = $Now - $script:OpenBinary.Start }
+    $script:OpenBinary = $null
 }
+
+function Measure-Line([string]$Line) {
+    $now = $script:Clock.Elapsed.TotalSeconds
+    # Read without colours, should cargo or a test print them into the pipe.
+    $Line = $Line -replace '\x1b\[[0-9;]*m', ''
+    if ($Line -match '^\s+Running (\S.*) \((.+)\)\s*$') {
+        Close-OpenBinary $now
+        # The binary's target, its hash dropped: `round_identity_gpu`, or
+        # `ignis_core (unit tests)` for a library's own tests.
+        $name = [IO.Path]::GetFileNameWithoutExtension($Matches[2]) -replace '-[0-9a-f]+$', ''
+        if ($Matches[1] -like 'unittests *') { $name += ' (unit tests)' }
+        $script:OpenBinary = [pscustomobject]@{ Name = $name; Start = $now; Seconds = 0.0; Tests = 0; Loads = 0; LoadSeconds = 0.0 }
+        $script:Binaries.Add($script:OpenBinary)
+    } elseif ($Line -match '^\s+Doc-tests ') {
+        Close-OpenBinary $now
+    } elseif ($script:OpenBinary -and $Line -match '^test (\S+) \.\.\. ' -and -not ($script:OpenTest -and $script:OpenTest.Name -eq $Matches[1])) {
+        Close-OpenTest $now
+        $script:OpenBinary.Tests++
+        $script:OpenTest = [pscustomobject]@{ Name = $Matches[1]; Binary = $script:OpenBinary.Name; Start = $now; Seconds = 0.0; Loads = 0 }
+        $script:TestRows.Add($script:OpenTest)
+    }
+    # Anywhere in a line: a test's output that ends without a newline puts
+    # what follows on its line.
+    if ($script:OpenBinary -and $Line -match 'ignis\.gpu_profile\.load: .*\bseconds=([0-9.]+)') {
+        $script:OpenBinary.Loads++
+        $script:OpenBinary.LoadSeconds += [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture)
+        if ($script:OpenTest) { $script:OpenTest.Loads++ }
+    }
+}
+
+# One cargo run of tests, its output read through Measure-Line on its way out.
+# cmd merges cargo's stderr (its `Running` lines, the tests' stderr, the load
+# lines) into its stdout in the order they were written; PowerShell 5.1 would
+# make each stderr line an error record, a terminating one under "Stop", and
+# read the two streams apart. $LASTEXITCODE is then cargo's. The arguments go
+# through cmd's command line, so only plain ones are taken.
+function Invoke-MeasuredCargo([string[]]$CargoArguments) {
+    foreach ($argument in $CargoArguments) {
+        if ($argument -notmatch '^[A-Za-z0-9_:=.,/\\-]+$') { throw "GPU profile: '$argument' cannot be passed to cargo through cmd" }
+    }
+    $saved = [Console]::OutputEncoding
+    try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch { }
+    try {
+        & $env:ComSpec /d /c ("cargo " + ($CargoArguments -join ' ') + " 2>&1") | ForEach-Object {
+            $line = [string]$_
+            Measure-Line $line
+            Write-Host $line
+        }
+    } finally {
+        Close-OpenBinary $script:Clock.Elapsed.TotalSeconds
+        try { [Console]::OutputEncoding = $saved } catch { }
+    }
+}
+
+function Write-TestSummary {
+    $ran = @($script:Binaries | Where-Object { $_.Tests -gt 0 -or $_.Loads -gt 0 })
+    if ($ran.Count -eq 0) { return }
+    Write-Host ""
+    Write-Host "GPU profile: wall time per test binary, slowest first (a load: one ignis.gpu_profile.load line, one artifact file placed)"
+    Write-Host ("  {0,10}  {1,5}  {2,5}  {3,8}  {4}" -f 'seconds', 'tests', 'loads', 'load s', 'binary')
+    foreach ($binary in ($ran | Sort-Object Seconds -Descending)) {
+        Write-Host ("  {0,10:N1}  {1,5}  {2,5}  {3,8:N1}  {4}" -f $binary.Seconds, $binary.Tests, $binary.Loads, $binary.LoadSeconds, $binary.Name)
+    }
+    $seconds = ($ran | Measure-Object -Property Seconds -Sum).Sum
+    $loads = ($ran | Measure-Object -Property Loads -Sum).Sum
+    $loadSeconds = ($ran | Measure-Object -Property LoadSeconds -Sum).Sum
+    Write-Host ("  {0,10:N1}  {1,5}  {2,5}  {3,8:N1}  {4} binaries" -f $seconds, $script:TestRows.Count, $loads, $loadSeconds, $ran.Count)
+    Write-Host ""
+    Write-Host "GPU profile: the slowest tests"
+    Write-Host ("  {0,10}  {1,5}  {2}" -f 'seconds', 'loads', 'binary: test')
+    foreach ($row in ($script:TestRows | Sort-Object Seconds -Descending | Select-Object -First 25)) {
+        Write-Host ("  {0,10:N1}  {1,5}  {2}: {3}" -f $row.Seconds, $row.Loads, $row.Binary, $row.Name)
+    }
+}
+
+# -Test's builds (#710): for each named test, the test targets whose sources
+# define it (`fn <its last path segment>`), grouped by package, each group the
+# flags of one cargo run (`-p <package> --features cuda --test <file>...`, or
+# `--lib` for a test in a library's sources). $null where a name is found in
+# no such target, or in a binary's source or a package without the `cuda`
+# feature, whose build the workspace's feature set decides: then the whole
+# workspace's build, as before. Either way the listing decides whether each
+# name is an #[ignore]d test. ignis-speech is left out, as stage 3 leaves it.
+function Get-NamedTestBuilds([string[]]$Names) {
+    $crates = Join-Path $Repository 'crates'
+    if (-not (Test-Path $crates)) { return $null }
+    $targets = [ordered]@{}
+    $perName = [ordered]@{}
+    foreach ($name in $Names) {
+        $pattern = '\bfn\s+' + [regex]::Escape(($name -split '::')[-1]) + '\s*[<(]'
+        $packages = New-Object System.Collections.Generic.List[string]
+        foreach ($crate in Get-ChildItem -Directory $crates) {
+            $manifest = Join-Path $crate.FullName 'Cargo.toml'
+            if (-not (Test-Path $manifest)) { continue }
+            $package = (Select-String -Path $manifest -Pattern '^name\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+            if ($package -eq 'ignis-speech') { continue }
+            $tests = @(Get-ChildItem (Join-Path $crate.FullName 'tests') -Filter *.rs -File -ErrorAction SilentlyContinue |
+                Where-Object { Select-String -LiteralPath $_.FullName -Pattern $pattern -Quiet })
+            $sources = @(Get-ChildItem (Join-Path $crate.FullName 'src') -Filter *.rs -File -Recurse -ErrorAction SilentlyContinue |
+                Where-Object { Select-String -LiteralPath $_.FullName -Pattern $pattern -Quiet })
+            if ($tests.Count -eq 0 -and $sources.Count -eq 0) { continue }
+            $binary = @($sources | Where-Object { $_.Name -eq 'main.rs' -or $_.FullName -match '[\\/]src[\\/]bin[\\/]' }).Count -gt 0
+            if ($binary -or -not (Select-String -Path $manifest -Pattern '^cuda\s*=' -Quiet)) { return $null }
+            if (-not $targets.Contains($package)) { $targets[$package] = New-Object System.Collections.Generic.List[string] }
+            foreach ($file in $tests) {
+                $flag = "--test $($file.BaseName)"
+                if (-not $targets[$package].Contains($flag)) { $targets[$package].Add($flag) }
+            }
+            if ($sources.Count -gt 0 -and -not $targets[$package].Contains('--lib')) { $targets[$package].Add('--lib') }
+            $packages.Add($package)
+        }
+        if ($packages.Count -eq 0) { return $null }
+        $perName[$name] = $packages
+    }
+    $groups = [ordered]@{}
+    foreach ($package in $targets.Keys) {
+        $flags = @('-p', $package, '--features', 'cuda')
+        foreach ($target in $targets[$package]) { $flags += @($target -split ' ') }
+        $groups[$package] = $flags
+    }
+    @{ Groups = $groups; PerName = $perName }
+}
+
+$Test = @($Test | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+$What = if ($Test.Count -gt 0) { "gpu-profile -Test $($Test -join ',')" } else { "gpu-profile" }
+$Hold = $null
 
 Push-Location $Repository
 try {
-    $env:IGNIS_GPU_PROFILE = "1"
-    Write-Host "GPU profile: preflight passed -- running the profile."
-
+    # The builds, before the lock (#710): none of them needs the card.
     if ($Test.Count -gt 0) {
-        # The sweep's build and flags, narrowed to the named tests: one
-        # listing that each name resolves, then each test alone.
-        $listed = & cargo test @SweepBuild -- --list --ignored --exact @Test
-        if ($LASTEXITCODE -ne 0) { FailWithCode "listing the named tests" $LASTEXITCODE }
+        # The sweep's build and flags, narrowed to the named tests' targets.
+        $Named = Get-NamedTestBuilds $Test
+        if ($Named) {
+            $Builds = @($Named.Groups.Values)
+        } else {
+            $Builds = @(, $SweepBuild)
+        }
+        Invoke-Stage "build the named tests" {
+            foreach ($build in $Builds) {
+                & cargo test @build --no-run
+                if ($LASTEXITCODE -ne 0) { return }
+            }
+        }
+        # One listing that each name resolves.
+        $listed = foreach ($build in $Builds) {
+            & cargo test @build -- --list --ignored --exact @Test
+            if ($LASTEXITCODE -ne 0) { FailWithCode "listing the named tests" $LASTEXITCODE }
+        }
         foreach ($GpuTest in $Test) {
             if (@($listed) -notcontains "${GpuTest}: test") {
                 Write-Host "GPU profile: no #[ignore]d test is named '$GpuTest' (cargo test -- --list --ignored --exact): not running the named tests."
                 exit 1
             }
         }
+    } else {
+        if (-not $SkipKernelBuild) {
+            # The leaf and its op tests' executables; stage 1 runs them.
+            Invoke-Stage "kernel leaf build" {
+                & (Join-Path $Repository "kernel/build.ps1")
+            }
+        }
+        if (-not $SkipCargoTests) {
+            Invoke-Stage "cargo test build" {
+                & cargo test @CpuOracleBuild --no-run
+                if ($LASTEXITCODE -ne 0) { return }
+                & cargo test @SweepBuild --no-run
+            }
+            # Stage 3 excludes the CPU oracle by test-name string, which
+            # couples this script to a Rust fn name. A rename would silently
+            # put the oracle back inside the serialization -- the exact cost
+            # #135 removed, with nothing to signal it -- so check the name
+            # still resolves before relying on it.
+            $listed = & cargo test @CpuOracleBuild -- --list
+            if ($LASTEXITCODE -ne 0) { FailWithCode "listing the CPU oracle's tests" $LASTEXITCODE }
+            if (($listed -join "`n") -notmatch [regex]::Escape($CpuOracleTest)) {
+                Write-Error ("GPU profile: '{0}' is no longer a test in layer_reference_real, so stage 3's --skip would stop matching and re-run the CPU oracle inside the serialized sweep. Update the CpuOracleTest variable in this script." -f $CpuOracleTest)
+                exit 1
+            }
+        }
+    }
+
+    # The lock: a wait that runs out leaves before the preflight. Held from
+    # here to the finally block below.
+    . (Join-Path $Repository "mk\windows\gpulock.ps1")
+    try {
+        $Hold = Lock-Gpu -Command $What -WaitSeconds $WaitSeconds
+    } catch {
+        Write-Host $_.Exception.Message
+        Write-Error "GPU profile: the GPU lock is held (see above) -- not running the GPU profile."
+        exit 1
+    }
+
+    # A refusal is a terminating error of the preflight's own: the finally
+    # block frees the lock before it ends this script.
+    & (Join-Path $ScriptDir "gpu-preflight.ps1") -ThresholdMiB $ThresholdMiB
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "GPU profile: preflight refused (see above) -- not running the GPU profile."
+        exit 1
+    }
+
+    $env:IGNIS_GPU_PROFILE = "1"
+    Write-Host "GPU profile: preflight passed -- running the profile."
+
+    if ($Test.Count -gt 0) {
         # $GpuTest, not $Name: the block runs inside Invoke-Stage, whose $Name
-        # is the stage's.
+        # is the stage's. Each name runs in the targets that define it.
         foreach ($GpuTest in $Test) {
+            # Assigned in each branch: an if's output would unroll the array of runs.
+            if ($Named) { $runs = @($Named.PerName[$GpuTest] | ForEach-Object { , $Named.Groups[$_] }) } else { $runs = @(, $SweepBuild) }
             Invoke-Stage "gpu test $GpuTest" {
-                & cargo test @SweepBuild --no-fail-fast -- --ignored --exact @SweepRun $GpuTest
+                foreach ($run in $runs) {
+                    Invoke-MeasuredCargo (@('test') + $run + @('--no-fail-fast', '--', '--ignored', '--exact') + $SweepRun + @($GpuTest))
+                    if ($LASTEXITCODE -ne 0) { return }
+                }
             }
         }
         Write-Host "GPU profile: done. If you stopped the engine that serves your agent, restart it now (runbook step 3, docs/agents/testing.md)."
@@ -183,24 +397,13 @@ try {
     }
 
     if (-not $SkipKernelBuild) {
+        # Built above: cmake and ninja find nothing to do, and CTest runs.
         Invoke-Stage "kernel/build.ps1 -Test" {
             & (Join-Path $Repository "kernel/build.ps1") -Test
         }
     }
 
     if (-not $SkipCargoTests) {
-        # Stage 3 excludes the CPU oracle by test-name string, which couples
-        # this script to a Rust fn name. A rename would silently put the
-        # oracle back inside the serialization -- the exact cost #135
-        # removed, with nothing to signal it -- so check the name still
-        # resolves before relying on it.
-        $listed = & cargo test -p ignis-artifact --features cuda --test layer_reference_real -- --list
-        if ($LASTEXITCODE -ne 0) { FailWithCode "listing the CPU oracle's tests" $LASTEXITCODE }
-        if (($listed -join "`n") -notmatch [regex]::Escape($CpuOracleTest)) {
-            Write-Error ("GPU profile: '{0}' is no longer a test in layer_reference_real, so stage 3's --skip would stop matching and re-run the CPU oracle inside the serialized sweep. Update the CpuOracleTest variable in this script." -f $CpuOracleTest)
-            exit 1
-        }
-
         # The CPU-only oracle, at full parallelism and off the GPU's critical
         # path. IGNIS_GPU_PROFILE is already set, so a missing artifact is a
         # hard failure here too (ADR 0006, docs/agents/testing.md).
@@ -210,7 +413,7 @@ try {
         # set, which cost more than this stage's own test does. `--nocapture`
         # for the same reason stage 3 has it.
         Invoke-Stage "cpu f64 layer oracle" {
-            & cargo test -p ignis-artifact --features cuda --test layer_reference_real -- --ignored --nocapture
+            Invoke-MeasuredCargo (@('test') + $CpuOracleBuild + @('--', '--ignored', '--nocapture'))
         }
 
         # `--test-threads=1`: a GPU-gated binary with more than one test (e.g.
@@ -238,7 +441,7 @@ try {
         $Skips = @("--skip", $CpuOracleTest)
         foreach ($Leg in $NotGpuLegs) { $Skips += @("--skip", $Leg) }
         Invoke-Stage "gpu tests (serialized)" {
-            & cargo test @SweepBuild --no-fail-fast -- --ignored @SweepRun @Skips
+            Invoke-MeasuredCargo (@('test') + $SweepBuild + @('--no-fail-fast', '--', '--ignored') + $SweepRun + $Skips)
         }
     }
 
@@ -248,8 +451,13 @@ try {
     # In `finally`, so a run that failed a stage still reports where its time
     # went -- that is usually exactly what the reader wants to know.
     Write-StageSummary
+    Write-TestSummary
     Remove-Item Env:\IGNIS_GPU_PROFILE -ErrorAction SilentlyContinue
-    Remove-Item $MarkerPath -ErrorAction SilentlyContinue
-    Unlock-Gpu $Hold
+    # The marker and the lock are this run's only once it holds the lock: a
+    # run that never took it touches neither.
+    if ($Hold) {
+        Remove-Item $MarkerPath -ErrorAction SilentlyContinue
+        Unlock-Gpu $Hold
+    }
     Pop-Location
 }

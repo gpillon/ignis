@@ -1223,6 +1223,12 @@ impl Reader {
         &self.identity
     }
 
+    /// The name of the file this reader opened (of a `.ignis` model, its
+    /// first file): what the GPU profile's load line names (#710).
+    pub(crate) fn file_name(&self) -> String {
+        self.files.first_name()
+    }
+
     /// A content hash of this artifact: the digest retained state names the
     /// model it was produced by (GitHub #189, ADR 0029).
     ///

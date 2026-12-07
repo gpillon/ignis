@@ -178,7 +178,8 @@ before it could clean up leaves no lock behind. Every way onto the card takes
 it: the profile script for its whole run, `make start`, `run` and `run-ui` for
 the server they start (handed to the server's pid; `make stop` or a failed
 start frees it), `make watch CUDA=1` for its cargo-watch, `make kernel-test`
-and `make gpu-run`. `make start`, `make watch` and `make gpu-guard` refuse at
+and `make gpu-run`; the Windows profile script takes it once its builds are
+done (below). `make start`, `make watch` and `make gpu-guard` refuse at
 once while someone else holds it, naming the holder; the profile,
 `make kernel-test` and `make gpu-run` wait for it up to `GPU_LOCK_WAIT` seconds
 (900; the script's `-WaitSeconds` / `--wait-seconds`), then fail naming it.
@@ -199,7 +200,23 @@ reported like a stage's. A name is the test's full name as
 `cargo test -- --list --ignored` prints it; one that names no ignored test
 fails the run before any test runs, since cargo would pass it with no test run.
 It is how an implementer runs its own ticket's GPU tests red before green
-(`make gpu-profile GPU_PROFILE_ARGS='-Test a_test,b_test'`).
+(`make gpu-profile GPU_PROFILE_ARGS='-Test a_test,b_test'`). On Windows it
+builds, lists and runs each name only in the test targets whose sources define
+it (`fn <name>` in a crate's `tests/<file>.rs`, or `--lib` for its `src/`), one
+cargo run per package with `-p <package> --features cuda`, so one test builds
+its own binary, not the workspace's (#710); a name found nowhere, or in a
+binary's source or a crate without the `cuda` feature, builds the workspace as
+before, and the listing decides either way, before the lock.
+
+**The builds come first, before the lock** (Windows, #710): the kernel leaf
+with its op tests' executables (`kernel leaf build`), then every test binary
+the stages start (`cargo test build`: the CPU oracle's and the sweep's,
+`--no-run`), each timed as a stage, then the CPU oracle's name check; only then
+the lock, the preflight and the three stages below, which build nothing. On
+#767's run of 2026-12-03 the sweep's build was 14 min of the run's time under
+the lock. A build that fails ends the run before it takes the card. The
+builds run beside whatever holds the card, as any cargo build does: a timed run
+of someone else's sees their CPU load.
 
 It runs three stages and reports each one's wall time at the end, so a slow
 run says where the time went without anyone adding up per-test output
@@ -211,6 +228,11 @@ run says where the time went without anyone adding up per-test output
 | `cpu f64 layer oracle` | `layer_reference_real`, `--ignored` | libtest default |
 | `gpu tests (serialized)` | everything else `--ignored`, but `ignis-speech` and the server's speech legs that touch no GPU (`$NotGpuLegs`) | `--test-threads=1` |
 
+The first stage's time is CTest's run, not the leaf's build: on #767's run of
+2026-12-03, 753 of its 859 s were the op tests, one at a time
+(`ignis_kernel_image_gemm_test` 111 s, `ignis_kernel_hq_verify_chunked_exact_test`
+107 s and `ignis_kernel_image_attn_test` 84 s the longest).
+
 The middle stage exists because the f64 layer oracle touches no GPU: it
 reads the stored weights through a memory map and evaluates them on the CPU.
 It was paying for ADR 0006's exclusivity that it never needed, so it now
@@ -220,6 +242,25 @@ there too. The server's speech legs that touch no GPU are skipped by name as
 well (`$NotGpuLegs`: the dictations through the route on the CPU and the
 diarizer's legs, which need the study disk, and the speech catalog's
 download); each binary tests that its legs are listed.
+
+**Each test binary's time and loads** (Windows, #710). The script reads every
+cargo run of tests line by line on its way out and ends with two tables beside
+the stage wall time: each test binary that ran a test or loaded a model, slowest
+first, with its seconds, its tests, its loads and their seconds; then the 25
+slowest tests with their loads. A load is one line that
+`ignis_artifact::materialize` prints under `IGNIS_GPU_PROFILE=1` for each
+artifact file it places (a drafter or a companion in a file of its own is a
+line of its own), greppable in any GPU test's output, the profile's or a
+single binary's run by hand:
+
+```text
+ignis.gpu_profile.load: artifact=qwen3_8_27b_nvfp4full-v2.ninfer device_bytes=15856133632 host_mapped_bytes=0 fp8_bytes=0 tensors=<count> seconds=7.692
+```
+
+A 27B load is about 10 s (#767's run: 7.7 s to place the weights, 9.6 to 9.8 s
+for a server's whole load). The round identity test also prints each of its
+loads' seconds and its checks' under the load's name
+(`round_identity_gpu <load> <weights>: load ... s, checks and release ... s`).
 
 **The test profile is optimized** (`[profile.dev]` and `[profile.test]`,
 `opt-level = 2`). The f64 oracles are CPU-bound on scalar `f64` with
@@ -287,15 +328,16 @@ Runbook:
 # 1. A local agent: the user stops the engine that serves the agent and runs
 #    steps 2-3. A hosted agent: nothing is stopped; the card is free, or you
 #    wait or ask.
-# 2. Lock + preflight + profile in one step: waits for the GPU lock (up to
-#    -WaitSeconds, naming its holder), refuses to proceed while the GPU is
-#    held (and names the offending process); on a free GPU, runs the leaf's
-#    op tests and the #[ignore]d Rust GPU tests under IGNIS_GPU_PROFILE=1,
-#    then clears it and frees the lock.
+# 2. Builds + lock + preflight + profile in one step: builds what it will run
+#    (no card needed), waits for the GPU lock (up to -WaitSeconds, naming its
+#    holder), refuses to proceed while the GPU is held (and names the
+#    offending process); on a free GPU, runs the leaf's op tests and the
+#    #[ignore]d Rust GPU tests under IGNIS_GPU_PROFILE=1, then clears it and
+#    frees the lock.
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/gpu-profile.ps1
 # -ThresholdMiB <n>    forwarded to gpu-preflight.ps1
-# -SkipKernelBuild     Rust tests only, skip kernel/build.ps1 -Test
-# -SkipCargoTests      kernel leaf only, skip both cargo stages
+# -SkipKernelBuild     Rust tests only, skip the kernel leaf's build and op tests
+# -SkipCargoTests      kernel leaf only, skip the cargo builds and stages
 # -Test a,b            only these #[ignore]d tests, each alone (a ticket's own)
 # -WaitSeconds <n>     how long to wait for the GPU lock (900)
 #    Any other GPU command (an example run in process, a server started by
@@ -310,7 +352,9 @@ runs `scripts/gpu-profile.sh` (#226): the same three stages and exit codes,
 `--skip-kernel-build`, `--skip-cargo-tests`, `--threshold-mib <n>`,
 `--test <name>` (once per test) and `--wait-seconds <n>`, the
 guard being `mk/linux/gpu.sh`, the lock `mk/linux/gpulock.py` and the marker
-`${TMPDIR:-/tmp}/ignis-gpu-preflight.ok`.
+`${TMPDIR:-/tmp}/ignis-gpu-preflight.ok`. It does not yet do what #710 gave
+the Windows script: it builds under the lock, its `--test` builds the whole
+workspace, and it prints no per-binary table (the load lines are there).
 Its selftest is `mk/linux/gpu-profile-selftest.sh`, the lock's
 `mk/linux/gpu-lock-selftest.sh` (`mk/windows/gpu-lock-selftest.ps1` on
 Windows); no run on a real Linux card has happened yet.
