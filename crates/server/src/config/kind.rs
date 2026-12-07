@@ -976,6 +976,23 @@ impl FieldKind for DraftRuleKind {
     }
 }
 
+/// The rounds Qwen4-35B-A3B's DFlash2 draft length prices a round at
+/// (GitHub #890): `linear` or `rtx5090`.
+pub struct DraftRoundCostsKind;
+
+impl FieldKind for DraftRoundCostsKind {
+    type Value = ignis_core::speculation::DraftRoundCosts;
+    const TAG: &'static str = "draft round costs";
+
+    fn parse(raw: &str) -> Result<Self::Value, String> {
+        ignis_core::speculation::DraftRoundCosts::parse(&raw.to_ascii_lowercase())
+    }
+
+    fn render(value: &Self::Value) -> Value {
+        Value::String(value.as_str().to_owned())
+    }
+}
+
 /// The shape policy (GitHub #690): `aggregate` or `all`.
 pub struct ShapePolicyKind;
 
