@@ -692,7 +692,7 @@ fn across_lanes_the_draft_length_leaves_the_state_draft_free_rounds_of_its_shape
     let Some(g1) = g1_prompts() else { return };
     let mut drift = Vec::new();
     for rows in [0u32, 16] {
-        let Some(engine) = dflash2_engine_rows(KvFormat::Bf16, 7, 4, rows) else { return };
+        let Some(engine) = dflash2_engine_rows(KvFormat::Bf16, 7, 4, rows) else { break };
         let speculation = engine.options().speculation.expect("speculation");
         let lanes: &[usize] = if rows == 0 { &[2, 3] } else { &[2, 3, 4] };
         let mut cases: Vec<Vec<Vec<u32>>> = lanes.iter().map(|&count| vec![g1[0].clone(); count]).collect();
