@@ -16,7 +16,8 @@
 //            1025..2560, a call of up to 4096 columns on a kernel sized to them; wider calls and
 //            the residual add keep the one-row form. Since GitHub #874 that sized kernel launches
 //            as a programmatic dependent of the launch before it, its weights loaded before its
-//            wait, on a grid of at least the device's SM count where the call's rows allow it.
+//            wait, on a grid of at least the device's SM count where the call's rows allow it, and
+//            releases its own dependents once its last weights are loading.
 //   MMA route, more tokens: 128 x 128 tiles on BF16 tensor cores (m16n8k16, fp32 accumulate),
 //            the codes widened to BF16 exactly in registers; a three-stage cp.async pipeline. Since
 //            GitHub #822 the single calls and the residual add take its tiled form
@@ -257,7 +258,11 @@ void launch_paired(int tokens, cudaStream_t st, const __nv_bfloat16 *x, int cols
 // the card's SMs; and a programmatic dependent of the launch before it (pdl_launch.cuh): the
 // weights' first batch and scales are loaded before ignis::pdl::wait, the activations, which the
 // launch before may write, only after it and with plain loads. Launched plainly, the wait returns
-// at once. Either way each output's instructions are the ones above, in the same order.
+// at once. Past its wait and its last weight batch's loads it releases the launch after it
+// (ignis::pdl::launch_dependents), which may then start and load what is not this launch's output;
+// that one reads this launch's output only after its own wait, which returns once this launch is
+// done. After the wait, so that nothing the launch before writes is read early by the launch after.
+// Either way each output's instructions are the ones above, in the same order.
 template <int MODE, int TOK, int CHUNKS>
 __global__ void __launch_bounds__(kPairWarps * 32)
     fp8_gemv_paired_sized_kernel(const __nv_bfloat16 *__restrict__ x, int cols, const __grid_constant__ Segments s,
@@ -298,12 +303,14 @@ __global__ void __launch_bounds__(kPairWarps * 32)
   const float up_scale = MODE == 1 ? __bfloat162float(up.scales[r]) : 0.0f;
   fr::hold();
   ignis::pdl::wait();
+  if constexpr (kBatch >= CHUNKS) ignis::pdl::launch_dependents();
   float acc[kRows][TOK];
   fr::start(acc);
   fr::accumulate<false>(codes, x, cols, lane, 0, acc);
 #pragma unroll
   for (int j0 = kBatch; j0 < CHUNKS; j0 += kBatch) {
     fr::load_batch(rows_at, cols, lane, j0, codes);
+    if (j0 + kBatch >= CHUNKS) ignis::pdl::launch_dependents();
     fr::hold();
     fr::accumulate<false>(codes, x, cols, lane, j0, acc);
   }

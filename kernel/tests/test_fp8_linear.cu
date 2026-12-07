@@ -20,7 +20,9 @@
 //            projection, q|k|v, GDN's four, o_proj, the shared expert's gate|up then down, which
 //            reads gate|up's output) read x as the one-row form does, byte for byte, 1..8 tokens,
 //            launched as dependents and plainly (ignis_fp8_linear_set_dependent), eagerly and
-//            replaying a captured graph; and a test kernel launched as the producer's dependent
+//            replaying a captured graph, each output read back by a copy launched as the GEMV's
+//            own programmatic dependent, which the GEMV releases before it is done (the copy reads
+//            after its wait); and a test kernel launched as the producer's dependent
 //            that reads x before any wait sees the poison in the graph (the window the arm checks
 //            is open; eagerly the card may not open it, which the arm prints).
 //   add      (GitHub #341) the residual add on both routes against BF16(residual + the fp32
@@ -553,6 +555,32 @@ __global__ void early_reader(const uint16_t *x, uint16_t *seen) {
 
 constexpr unsigned long long kLateNs = 100000;  // the producer's 100 us
 
+// The GEMV's output read back by its programmatic dependent: `n` bytes of `src` into `dst`, after
+// the wait, which returns once the GEMV is done (the sized GEMV releases its dependents earlier).
+__global__ void dependent_copy(const uint8_t *src, uint8_t *dst, size_t n) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+  for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < n; i += gridDim.x * static_cast<size_t>(blockDim.x)) {
+    dst[i] = src[i];
+  }
+}
+
+// dependent_copy on `st`, as the launch before it's programmatic dependent from compute capability
+// 9.0 (`programmatic`), else plainly.
+void launch_dependent_copy(const void *src, void *dst, size_t n, cudaStream_t st, bool programmatic) {
+  cudaLaunchAttribute attr{};
+  attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr.val.programmaticStreamSerializationAllowed = 1;
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = dim3(8);
+  cfg.blockDim = dim3(256);
+  cfg.stream = st;
+  cfg.attrs = &attr;
+  cfg.numAttrs = programmatic ? 1 : 0;
+  MOE_CUDA(cudaLaunchKernelEx(&cfg, dependent_copy, static_cast<const uint8_t *>(src), static_cast<uint8_t *>(dst), n));
+}
+
 // One decode GEMV call of the arm: `run` enqueues it on a stream, reading x (and gate|up's h) and
 // writing its outputs; `outs` the buffers it writes, compared with `want`.
 struct DependentCase {
@@ -565,6 +593,9 @@ struct DependentCase {
 
 void dependent_case(DependentCase &c) {
   constexpr int kIterations = 3;
+  int device = 0, major = 0;
+  MOE_CUDA(cudaGetDevice(&device));
+  MOE_CUDA(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
   cudaStream_t st = nullptr;
   MOE_CUDA(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
   for (int tokens = 1; tokens <= IGNIS_FP8_GEMV_MAX_TOKENS; ++tokens) {
@@ -605,7 +636,7 @@ void dependent_case(DependentCase &c) {
           c.run(tokens, dx.p, st);
           for (std::size_t k = 0; k < c.outs.size(); ++k) {
             DeviceBytes &g = *got[static_cast<std::size_t>(i) * c.outs.size() + k];
-            MOE_CUDA(cudaMemcpyAsync(g.p, c.outs[k].first, g.bytes, cudaMemcpyDeviceToDevice, st));
+            launch_dependent_copy(c.outs[k].first, g.p, g.bytes, st, major >= 9);
           }
         }
         if (graph) {
@@ -635,7 +666,7 @@ void dependent_case(DependentCase &c) {
   }
   MOE_CUDA(cudaStreamDestroy(st));
   std::printf("  dependent %s x 1..8 tokens: behind a late producer, as a dependent and plainly, eager and graph, "
-              "against the one-row form byte for byte\n", c.what.c_str());
+              "read back by its dependent, against the one-row form byte for byte\n", c.what.c_str());
 }
 
 // The window: a dependent of late_producer that reads x before any wait sees the stream's poison,

@@ -71,7 +71,8 @@ uint64_t ignis_fp8_linear_paired_launches(void);
 /* GitHub #874: the paired form's kernel sized to the call (up to 4096 columns) launches as a
  * programmatic dependent of the launch before it on the stream, from compute capability 9.0: it
  * loads its weights' first codes and scales before it waits for that launch, and reads x only
- * after; it releases nothing early, so the launch after it starts once it is done. Its grid spans
+ * after; past that wait, once its last weights are loading, it releases the launch after it, which
+ * must read its output only after its own wait (the next sized GEMV does). Its grid spans
  * the device's SMs wherever the call's rows allow (one warp a CTA where two would leave SMs idle).
  * The bytes are the one-row form's either way. ignis_fp8_linear_set_dependent(0) launches that
  * kernel plainly from then on, process-wide, and (1) as a dependent again, the default: the other
