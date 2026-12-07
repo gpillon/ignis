@@ -44,7 +44,7 @@ namespace ignis::flash_next {
 
 class PrefillGraphs {
  public:
-  // The shapes kept, each one exec (crates/core/src/flash_next.rs PREFILL_GRAPH_SLOTS, which plans
+  // The shapes kept, each one exec (crates/core/src/vram.rs PREFILL_GRAPH_SLOTS, which plans
   // their memory as a line of the VRAM plan).
   static constexpr int32_t kSlots = 2;
 

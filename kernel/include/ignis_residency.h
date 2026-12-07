@@ -268,7 +268,8 @@ int32_t ignis_residency_admit_finish(struct ignis_residency *r);
  * IGNIS_RESIDENCY_DECODE or _PREFILL. A prefill step while the ring is lent (after ignis_residency_lend,
  * before its ignis_residency_hand_back) would stage over lent slots: it is refused and changes nothing,
  * as the policy model refuses it. The check runs when the step is called, so it does not hold for a
- * prefill step replayed from a captured graph (Flash-Next captures none). */
+ * prefill step replayed from a captured graph (Flash-Next's prompt chunk graphs, GitHub #878, are
+ * captured anew for every chunk, so it runs for each of their steps). */
 int32_t ignis_residency_step(struct ignis_residency *r, uint32_t layer, uint32_t phase,
                              const int32_t *ids, uint32_t tokens,
                              const float *lookahead_logits, void *stream);
