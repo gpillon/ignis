@@ -2037,7 +2037,7 @@ impl Metrics {
             .find(|backend| backend.abi_code() as u64 == drafter)
         {
             let name = "ignis_speculative_drafter_info";
-            declare(&mut out, name, "gauge", "The drafter the loaded model runs, by name (dflash2 or mtp), with value 1.");
+            declare(&mut out, name, "gauge", "The drafter the loaded model runs, by name (dflash2 or mtp), with value 1; on Qwen4-35B-A3B's DFlash2 a `file` label also names the first 8 bytes of the drafter file's content hash, the hash its saved conversations are stamped with.");
             // GitHub #870: a drafter that is a file of its own names the file, as the load log does.
             match read(&self.spec_drafter_file) {
                 0 => {
