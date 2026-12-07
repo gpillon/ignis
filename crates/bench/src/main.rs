@@ -224,7 +224,7 @@
 //!   `qwen4 --from <qwen4.json> [the thresholds]`
 //!       The same table and defaults from a saved record, without the card.
 //!   `qwen4-compare --baseline <ignis-server> [--candidate <ignis-server>] --artifact <artifact.ninfer> [--out <dir>]
-//!             [--drafting off,mtp,dflash2[:rows=<n>]] [--starts 2] [--at-once 4[,8...]] [--16gb] [--smoke]
+//!             [--drafting off,mtp,dflash2[:rows=<n>][:drafts=<n>]] [--starts 2] [--at-once 4[,8...]] [--16gb] [--smoke]
 //!             [--agent-trace <trace.jsonl>] [--agent-requests 6] [--reply-tokens 512] [--long-tokens 8192]
 //!             [--longest-tokens 65536] [--samples 3] [--no-kernels] [--nsys <nsys>] [--port 18811]
 //!             [--metrics-port 19811] [--ready-timeout 900]`
@@ -342,7 +342,7 @@ fn usage() -> String {
                     [--chunk-slower-max 1.10] [--decode-16gb-min 20] [--context-16gb-min 65536] [--host-ram-gib-max 24]
   ignis-bench qwen4 --from <qwen4.json> [the thresholds]
   ignis-bench qwen4-compare --baseline <ignis-server> [--candidate <ignis-server>] --artifact <artifact.ninfer>
-                            [--out <dir>] [--drafting off,mtp,dflash2[:rows=<n>]] [--starts 2] [--at-once 4[,8...]] [--16gb] [--smoke]
+                            [--out <dir>] [--drafting off,mtp,dflash2[:rows=<n>][:drafts=<n>]] [--starts 2] [--at-once 4[,8...]] [--16gb] [--smoke]
                             [--agent-trace <trace.jsonl>] [--agent-requests 6] [--reply-tokens 512] [--long-tokens 8192]
                             [--longest-tokens 65536] [--samples 3] [--no-kernels] [--nsys <nsys>] [--port 18811]
                             [--metrics-port 19811] [--ready-timeout 900]

@@ -56,7 +56,13 @@ pub struct DraftLength {
 }
 
 impl DraftLength {
-    /// The cost measured on the RTX 5090 (#829).
+    /// The cost measured on the RTX 5090 (#829), and again on 0.11.3's
+    /// writing route (GitHub #882, `qwen4_dflash2_round_costs --shaped`, the
+    /// drafter's whole block every round): one lane, about 5.0 ms plus 0.37
+    /// ms a verified column over windows 3 to 7 (0.074), the first columns
+    /// dearer (about 0.5 ms each, 0.083 over windows 1 to 7); two lanes, 0.070
+    /// of the base a row. The MTP head's own column measures about 0.10 of
+    /// its one-draft round; it is priced at this one.
     pub const DEFAULT_COLUMN_COST_MILLI: u32 = 75;
 
     /// The rows a round is allotted within unless a load names others
@@ -131,10 +137,11 @@ impl DraftLength {
     /// which cost the RTX 5090 about twice a round of 8, more than any draft
     /// past 8 rows commits (finding
     /// 2026-12-06-qwen4-35b-a3bs-dflash2-round-cost-by-rows-across-lanes);
-    /// since GitHub #838 it runs in launches of 8 rows, about 1.8 times a
-    /// round of 8, and the default stays at the decode route's rows until a
-    /// wider window is measured to pay (GitHub #869: a setting, so that it
-    /// can be). Each
+    /// since GitHub #838 it runs in launches of 8 rows, about 1.6 times a
+    /// round of 8 since #866's writing changes (GitHub #882), still more than
+    /// the wider window's drafts commit at one to four lanes, even on code, so
+    /// the default stays at the decode route's rows (GitHub #869: a setting,
+    /// for a card or a build where a wider window pays). Each
     /// lane verifies its drafts up to that window: within it a draft rides a
     /// column the round computes anyway. A lane alone is allotted what
     /// [`DraftLength::drafts`] gives it, within the rows; with the rule off, or a lane whose
@@ -308,8 +315,8 @@ mod tests {
 
     /// A round past the decode route's 8 rows cost the RTX 5090 about twice a
     /// round of 8 on the tensor-core routes, more than its drafts were
-    /// measured to pay (about 1.8 times in launches of 8 since GitHub #838,
-    /// not yet weighed against them): lanes sure of
+    /// measured to pay (about 1.6 times in launches of 8 since GitHub #838
+    /// and #866's writing changes, still more, GitHub #882): lanes sure of
     /// every draft under a wider budget stay at the widest
     /// window within 8 rows, and a width whose narrowest round is past them
     /// takes that one.
