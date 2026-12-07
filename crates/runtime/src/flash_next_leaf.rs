@@ -334,9 +334,6 @@ impl FlashNextLeaf {
         Ok(())
     }
 
-    /// GitHub #811: the model thread's clock after a call that ran on the GPU
-    /// ([`chain_timing`]), how long the GPU has worked, and of it how long it
-    /// waited for the rounds' launches (GitHub #836).
     /// GitHub #878: a prompt chunk whose graph failed ran eagerly, and so do
     /// the load's later chunks (`kernel/src/flash_next/prefill_graph.h`): said
     /// once, after the span it happened in, with why.
@@ -358,6 +355,9 @@ impl FlashNextLeaf {
         );
     }
 
+    /// GitHub #811: the model thread's clock after a call that ran on the GPU
+    /// ([`chain_timing`]), how long the GPU has worked, and of it how long it
+    /// waited for the rounds' launches (GitHub #836).
     fn ran_on_the_gpu(model: &FlashNextModel) {
         if chain_timing::on() {
             chain_timing::lap(Part::Round);
