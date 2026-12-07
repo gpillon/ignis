@@ -218,22 +218,30 @@ int32_t fn_linear(const Linear &w, const void *x, int32_t rows, void *y, bool y_
                   ninfer::DeviceArena &scratch, cudaStream_t stream, int32_t launch_rows = 0,
                   bool fp8_activations = false);
 
-// GitHub #880: where a prompt chunk's FP8 row-scale matrix runs faster on FP8 activations (the W8A8
+// GitHub #880: the prompt chunk's FP8 row-scale matrices that run faster on FP8 activations (the W8A8
 // GEMM's tile: 256 outputs by 128 rows), from #880's bench of a chunk's matrices served against the
-// W8A8 route: a matrix of at least kFp8ActivationsMinOutputs outputs on a call of at least
-// kFp8ActivationsMinRows rows. A narrower matrix fills too few of the card's SMs (at a 2,048-row
-// chunk: the GDN's a and b, 32 outputs, 2.5x slower; the hyper-connection mix's down product, 256,
-// 2.4x slower; the attention's k and v, 512, and the indexer's qk, 640, even), and so does a
-// shorter call (at 128 rows the GDN's z and out projections run 1.6x and 2.3x slower; at 512 every
-// matrix of 1,024 outputs or more runs even or faster).
+// W8A8 route: a matrix of at least kFp8ActivationsMinOutputs outputs. A narrower matrix fills too few
+// of the card's SMs (at a 2,048-row chunk: the GDN's a and b, 32 outputs, 2.5x slower; the
+// hyper-connection mix's down product, 256, 2.4x slower; the attention's k and v, 512, and the
+// indexer's qk, 640, even).
+//
+// Such a matrix takes them on every call past the GEMV's IGNIS_FP8_GEMV_MAX_TOKENS rows, whatever
+// its rows (the review of #866): the W8A8 GEMM computes each row alone (its codes quantized per
+// token, no sum split along the inputs), so a row's product is the same bits in any call past the
+// GEMV's width, and a prompt's bits do not depend on where its chunks are cut -- a prefix reused
+// from the cache, a chunk cut narrower while a lane decodes -- past what they depend on with the
+// option off: a call of 8 rows or fewer runs every matrix's GEMV, as it does here, and a chunk that
+// narrow puts a cut off the GDN's 64-token steps, which moves the bits with the option off too. A short
+// call pays for it (#880's bench: at 128 rows the GDN's z and out projections run 1.6x and 2.3x
+// slower; at 512 and more every matrix of 1,024 outputs or more even or faster); a prompt's chunks
+// are that short only at its end or after a reused prefix.
 inline constexpr int32_t kFp8ActivationsMinOutputs = 1024;
-inline constexpr int32_t kFp8ActivationsMinRows = 512;
 
 // GitHub #880: whether a call of `rows` rows of `w` takes FP8 activations where its call asks for
 // them (above); GitHub #881: a six-bit matrix with a stage too, its codes staged first.
 inline bool takes_fp8_activations(const Linear &w, int32_t rows) {
   return (w.format == WeightFormat::Fp8RowScale || (w.format == WeightFormat::F6RowScale && w.stage != nullptr)) &&
-         w.rows >= kFp8ActivationsMinOutputs && rows >= kFp8ActivationsMinRows;
+         w.rows >= kFp8ActivationsMinOutputs && rows > IGNIS_FP8_GEMV_MAX_TOKENS;
 }
 
 // GitHub #880: the scratch a call of `rows` rows of `cols` inputs takes on FP8 activations: the E4M3

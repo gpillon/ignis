@@ -66,6 +66,11 @@ decodes, are cut otherwise than the cold prompt). Not measured: whether a token'
 call of 512 rows or more; the GEMM splits no sum along the inputs and each token is quantized alone. By the bench alone, a prompt in 2,048-token
 chunks saves about 83 ms at 8K (4 chunks) and 0.67 s at 65K (32): what the served first token gains is the pair's below.
 
+Since the review of #866 the rule takes every call past the GEMV's 8 rows (`kFp8ActivationsMinOutputs` alone), so a prompt's
+cuts move its bits no more than under BF16 activations: the test holds a row's bytes equal in calls of 9 to 2,048 rows,
+and `crates/core/tests/qwen4_prompt_cuts_gpu.rs` one prompt under other cuts. A call of 16 to 128 rows pays the table's
+difference, 1.9-2.6 ms a chunk; the KLD below is unchanged, its windows being whole 2,048-token chunks.
+
 **The kernel's numerics.** `ignis_kernel_flash_next_prompt_fp8_test` holds `fn_linear` with FP8 activations, at the five
 matrices' shapes and 512, 700 and 2,048 rows, to an fp64 product of the activations quantized on the host by the
 quantizer's definition and the payload's codes and BF16 row scales, within the W8A8 GEMM's mechanics bound

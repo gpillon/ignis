@@ -381,7 +381,7 @@ config_group! {
         /// call's activations quantized per token to FP8 and multiplied on
         /// the FP8 tensor cores, on the matrices where that runs faster (the
         /// GDN's qkv, z and out projections and the attention's q and o, on
-        /// a chunk of 512 tokens or more). `fp8` moves the prompt's bits,
+        /// any chunk of more than 8 tokens). `fp8` moves the prompt's bits,
         /// and with them the answer's; the decode and verify rounds, the MTP
         /// head and the shared expert keep BF16 either way. It runs on a
         /// card of compute capability 12.0 (the RTX 50 and RTX PRO cards),

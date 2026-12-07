@@ -2,19 +2,23 @@
 // activations -- fn_linear's `fp8_activations` (kernel/src/flash_next/linear.cu). OURS.
 //
 //   selection   takes_fp8_activations at the chunk's matrices: the GDN's qkv, z and out
-//               projections and the attention's q and o take FP8 activations on a call of 512 rows
-//               or more; the GDN's a and b, the attention's k and v, the indexer's qk and the
-//               hyper-connection mix's down product keep BF16, as does a shorter call (#880's
-//               bench: the W8A8 GEMM runs them slower, or even).
-//   product     each taking shape at 512, 700 and 2,048 rows (a chunk) against an fp64 product of
+//               projections and the attention's q and o take FP8 activations on every call past
+//               the GEMV's 8 rows, whatever its rows (the review of #866: a prompt's bits do not
+//               depend on where its chunks are cut); the GDN's a and b, the attention's k and v,
+//               the indexer's qk and the hyper-connection mix's down product keep BF16 (#880's
+//               bench: the W8A8 GEMM runs them slower, or even), as does a call of 8 rows or fewer.
+//   cuts        a row's product is the same bytes in every call that holds it: each taking shape's
+//               2,048 rows cut into calls of 9, 127, 129, 511 and 1,272 rows write the 2,048-row
+//               call's bytes, BF16 and fp32 out.
+//   product     each taking shape at 9, 128, 512, 700 and 2,048 rows (a chunk) against an fp64 product of
 //               the FP8 activations restated on the host (per row: scale amax / 448, codes
 //               E4M3(x * (448 / amax)) rounded to nearest even, each step one fp32 operation;
 //               ignis_image_gemm.h) and the payload's codes and BF16 row scales, within the W8A8
 //               GEMM's mechanics bound (kernel/tests/test_image_gemm.cu); the outputs poisoned
 //               first. Beside it, reported only: the error against the BF16 activations' product
 //               (the W8A16 route's reference), the activations' price.
-//   unchanged   without the flag, and with it on a call of fewer than 512 rows or on a matrix it
-//               does not take, the output is ignis_fp8_linear's (the route before #880) bit for bit.
+//   unchanged   without the flag, and with it on a call of 8 rows or fewer or on a matrix it does
+//               not take, the output is ignis_fp8_linear's (the route before #880) bit for bit.
 //   capture     a flagged call captured into a graph and replayed writes its eager bytes: the
 //               route syncs and allocates nothing inside a chunk (#878 captures one). Its stream is
 //               a non-blocking one, so every copy and poison is ordered on it or synchronized.
@@ -284,6 +288,47 @@ void unchanged_case(const char *name, int32_t rows, int32_t cols, int32_t tokens
   check(bytes_of(dy, bytes) == bytes_of(dref, bytes), label + ": ignis_fp8_linear's bytes");
 }
 
+// The review of #866: a taking shape's `tokens` rows in one flagged call, then cut into calls of
+// `cuts` rows (in order, summing to `tokens`): each call writes the one call's bytes for its rows.
+void cut_case(const char *name, int32_t rows, int32_t cols, int32_t tokens, const std::vector<int32_t> &cuts,
+              bool y_f32, ninfer::DeviceArena &scratch) {
+  const std::string label = std::string(name) + " [" + std::to_string(rows) + "," + std::to_string(cols) + "], " +
+                            std::to_string(tokens) + " rows cut " + std::to_string(cuts.size()) + " ways, " +
+                            (y_f32 ? "fp32" : "BF16") + " out";
+  std::vector<uint8_t> codes;
+  std::vector<double> wscale;
+  const auto payload = fp8_payload(rows, cols, 0xC07U + static_cast<uint32_t>(rows), codes, wscale);
+  const auto x = activations(tokens, cols, 0x99U + static_cast<uint32_t>(cols));
+  const std::size_t width = y_f32 ? 4 : 2;
+  const std::size_t bytes = static_cast<std::size_t>(tokens) * rows * width;
+  Device dw(payload.size()), dx(x.size() * 2), dy(bytes), dcut(bytes);
+  upload(dw, payload);
+  upload(dx, x);
+  cuda_ok(cudaMemset(dy.p, 0xFF, bytes), "poison");
+  cuda_ok(cudaMemset(dcut.p, 0xEE, bytes), "poison");
+  const fn::Linear linear{dw.p, rows, cols, fn::WeightFormat::Fp8RowScale};
+  check(fn::fn_linear(linear, dx.p, tokens, dy.p, y_f32, scratch, nullptr, 0, true) == 0,
+        label + ": the one call runs: " + fn::fn_last_error());
+  int32_t first = 0;
+  for (int32_t n : cuts) {
+    check(fn::takes_fp8_activations(linear, n), label + ": a call of " + std::to_string(n) + " rows takes FP8 activations");
+    const auto *xs = static_cast<const char *>(dx.p) + static_cast<std::size_t>(first) * cols * 2;
+    auto *ys = static_cast<char *>(dcut.p) + static_cast<std::size_t>(first) * rows * width;
+    check(fn::fn_linear(linear, xs, n, ys, y_f32, scratch, nullptr, 0, true) == 0,
+          label + ": the call of " + std::to_string(n) + " rows runs: " + fn::fn_last_error());
+    first += n;
+  }
+  check(first == tokens, label + ": the cuts cover the rows");
+  cuda_ok(cudaDeviceSynchronize(), "sync");
+  const auto one = bytes_of(dy, bytes), cut = bytes_of(dcut, bytes);
+  int32_t differing = 0;
+  for (int32_t t = 0; t < tokens; ++t) {
+    const std::size_t at = static_cast<std::size_t>(t) * rows * width;
+    if (std::memcmp(&one[at], &cut[at], static_cast<std::size_t>(rows) * width) != 0) ++differing;
+  }
+  check(differing == 0, label + ": " + std::to_string(differing) + " rows differ from the one call's bytes");
+}
+
 // A flagged call captured on a stream, replayed, against its eager bytes.
 void capture_case(ninfer::DeviceArena &scratch) {
   const int32_t rows = 2048, cols = 4096, tokens = 700;
@@ -321,7 +366,16 @@ void capture_case(ninfer::DeviceArena &scratch) {
     cuda_ok(cudaGraphInstantiate(&exec, graph, 0), "cudaGraphInstantiate");
     cuda_ok(cudaGraphLaunch(exec, stream), "cudaGraphLaunch");
     cuda_ok(cudaStreamSynchronize(stream), "sync");
-    check(bytes_of(dy, bytes) == eager, "capture: the replayed graph writes the eager call's bytes");
+    const auto replayed = bytes_of(dy, bytes);
+    std::size_t differing = 0, poison = 0;
+    for (std::size_t i = 0; i < bytes; ++i) {
+      if (replayed[i] != eager[i]) {
+        ++differing;
+        if (replayed[i] == 0xFF) ++poison;
+      }
+    }
+    check(differing == 0, "capture: the replayed graph writes the eager call's bytes: " + std::to_string(differing) +
+                              " differ, " + std::to_string(poison) + " of them the poison");
     cudaGraphExecDestroy(exec);
   }
   if (graph != nullptr) cudaGraphDestroy(graph);
@@ -398,7 +452,8 @@ int main() {
     const fn::Linear w{reinterpret_cast<void *>(0x1000), m.rows, m.cols, fn::WeightFormat::Fp8RowScale};
     check(fn::takes_fp8_activations(w, 2048) == m.takes,
           std::string(m.name) + (m.takes ? " takes" : " does not take") + " FP8 activations in a chunk");
-    check(!fn::takes_fp8_activations(w, 128), std::string(m.name) + " keeps BF16 activations on 128 rows");
+    check(fn::takes_fp8_activations(w, 128) == m.takes && fn::takes_fp8_activations(w, 9) == m.takes,
+          std::string(m.name) + (m.takes ? " takes" : " does not take") + " them on 128 rows and on 9 alike");
     check(!fn::takes_fp8_activations(w, IGNIS_FP8_GEMV_MAX_TOKENS),
           std::string(m.name) + " keeps BF16 activations on the GEMV's 8 rows");
   }
@@ -409,16 +464,25 @@ int main() {
   ninfer::DeviceArena scratch(fn::fp8_activation_bytes(2048, 4096) + 4096);
 
   std::printf("FP8 activations against the FP8 x FP8 fp64 product, at Qwen4-35B-A3B's matrices\n");
-  for (int32_t tokens : {512, 700, 2048}) {
+  for (int32_t tokens : {9, 128, 512, 700, 2048}) {
     product_case("GDN qkv / QSA q", 8192, 2048, tokens, false, scratch);
     product_case("GDN z", 4096, 2048, tokens, false, scratch);
     product_case("GDN out / QSA o", 2048, 4096, tokens, tokens == 700, scratch);
   }
 
+  std::printf("A row's product on FP8 activations whatever call holds it\n");
+  const std::vector<int32_t> cuts = {9, 127, 129, 511, 1272};
+  for (const bool y_f32 : {false, true}) {
+    cut_case("GDN qkv / QSA q", 8192, 2048, 2048, cuts, y_f32, scratch);
+    cut_case("GDN z", 4096, 2048, 2048, cuts, y_f32, scratch);
+    cut_case("GDN out / QSA o", 2048, 4096, 2048, cuts, y_f32, scratch);
+  }
+
   unchanged_case("GDN out", 2048, 4096, 700, false, scratch);
   unchanged_case("GDN qkv", 8192, 2048, 2048, false, scratch);
-  unchanged_case("GDN qkv", 8192, 2048, 511, true, scratch);
+  unchanged_case("GDN qkv", 8192, 2048, 9, false, scratch);
   unchanged_case("GDN qkv", 8192, 2048, IGNIS_FP8_GEMV_MAX_TOKENS, true, scratch);
+  unchanged_case("GDN out", 2048, 4096, 1, true, scratch);
   unchanged_case("QSA k", 512, 2048, 2048, true, scratch);
   unchanged_case("GDN a", 32, 2048, 2048, true, scratch);
   unchanged_case("HC mix down", 256, 8192, 1024, true, scratch);
