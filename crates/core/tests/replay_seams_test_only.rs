@@ -29,7 +29,9 @@
 //! GitHub #872: so do Flash-Next's forced rounds, plain and verify
 //! (`step::decode_flash_next_forced`, `decode_flash_next_verify_forced`, the
 //! decode options' `forced_tokens` on a Flash-Next load), and the walk the KLD
-//! gate's writing route takes through them (`flash_next/writing.rs`).
+//! gate's writing route takes through them (`flash_next/writing.rs`). GitHub
+//! #878: so does the prompt chunk graphs' test, its spans prefilled at a
+//! sequence's frontier (`span_at`, `flash_next/prefill_graphs.rs`).
 
 use std::path::{Path, PathBuf};
 
@@ -55,7 +57,7 @@ fn rust_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// The seams' names, as code would call them.
-const SEAMS: [&str; 19] = [
+const SEAMS: [&str; 20] = [
     "decode_program_verify_forced",
     "decode_flash_next_forced",
     "decode_flash_next_verify_forced",
@@ -75,6 +77,7 @@ const SEAMS: [&str; 19] = [
     "fail_mixed_capture",
     "decode_program_verify_mixed",
     "forced_lane_shapes",
+    "span_at",
 ];
 
 /// The core crate's files that define the seams, and its root, which
@@ -83,8 +86,9 @@ const DEFINING: [&str; 5] = ["dflash2_readout.rs", "mtp_readout.rs", "step.rs", 
 
 /// GitHub #814: the module, under the core crate's sources, of the Flash-Next
 /// engine's test-only DFlash2 readouts, kept apart from its serving code;
-/// GitHub #872: and of its writing route's forced walk.
-const DEFINING_NESTED: [&str; 2] = ["flash_next/readout.rs", "flash_next/writing.rs"];
+/// GitHub #872: and of its writing route's forced walk; GitHub #878: and of
+/// what its prompt chunk graphs' test drives.
+const DEFINING_NESTED: [&str; 3] = ["flash_next/readout.rs", "flash_next/writing.rs", "flash_next/prefill_graphs.rs"];
 
 #[test]
 fn no_serving_path_names_the_forced_round_or_the_readout() {
