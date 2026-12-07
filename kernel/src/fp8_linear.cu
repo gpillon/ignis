@@ -351,10 +351,9 @@ int sized_chunks(uint32_t cols, int mode) {
 
 // GitHub #874: whether the sized form launches as a programmatic dependent of the launch before it
 // (ignis_fp8_linear_set_dependent: the tests' and the bench's other form), and each prepared
-// device's SM count, which the form's grid is held to.
+// device's SM count (fp8_device_sms), which the form's grid is held to.
 std::atomic<bool> g_sized_dependent{true};
-constexpr int kSmDevices = 64;
-std::atomic<int> g_sms[kSmDevices];
+std::atomic<int> g_sms[kMaxDevices];
 
 template <int MODE, int TOK>
 cudaError_t launch_sized_tok(int chunks, dim3 grid, dim3 block, bool dependent, cudaStream_t st,
@@ -383,9 +382,7 @@ cudaError_t launch_sized(int tokens, int chunks, cudaStream_t st, const __nv_bfl
                          Fp8Weight up, int y_f32) {
   const int warps = s.first[s.count] / kPairRows;
   int device = 0;
-  const int sms = cudaGetDevice(&device) == cudaSuccess && device >= 0 && device < kSmDevices
-                      ? g_sms[device].load(std::memory_order_relaxed)
-                      : 0;
+  const int sms = cudaGetDevice(&device) == cudaSuccess ? fp8_device_sms(device) : 0;
   const int per_cta = (warps + kPairWarps - 1) / kPairWarps >= sms ? kPairWarps : 1;
   const dim3 grid(static_cast<unsigned>((warps + per_cta - 1) / per_cta)), block(static_cast<unsigned>(per_cta * 32));
   const bool dependent = g_sized_dependent.load(std::memory_order_relaxed);
@@ -650,7 +647,6 @@ __global__ void __launch_bounds__(256) fp8_quantize_rows_kernel(const __nv_bfloa
   }
 }
 
-constexpr int kMaxDevices = 64;
 std::atomic<bool> g_prepared[kMaxDevices];
 
 int32_t require_fp8_prepared(const char *op) {
@@ -746,6 +742,11 @@ int32_t grouped_segments(const char *op, const ignis_fp8_segment *segments, uint
 }
 
 }  // namespace
+
+int fp8_device_sms(int device) {
+  return device >= 0 && device < kMaxDevices ? g_sms[device].load(std::memory_order_relaxed) : 0;
+}
+
 }  // namespace ignis_moe
 
 using namespace ignis_moe;
@@ -761,7 +762,7 @@ extern "C" int32_t ignis_fp8_linear_prepare(void) {
   }
   if (err != cudaSuccess) return fail(std::string("ignis_fp8_linear_prepare: ") + cudaGetErrorString(err));
   if (device < 0 || device >= kMaxDevices) return fail("ignis_fp8_linear_prepare: device id out of range");
-  // GitHub #874: the SM count the sized GEMV's grid is held to.
+  // GitHub #874: the SM count the sized GEMV's grid and the tiled route's tile are held to.
   int sms = 0;
   err = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
   if (err != cudaSuccess) return fail(std::string("ignis_fp8_linear_prepare: ") + cudaGetErrorString(err));
