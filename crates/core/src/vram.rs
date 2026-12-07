@@ -184,7 +184,7 @@ pub struct VramLines {
     pub mixed_graphs: u64,
     /// The draft length's graphs (the review of #810): the verify graph
     /// pairs a Flash-Next program's load captures at each width's narrower
-    /// windows, at the bytes measured a verified row
+    /// windows, at the bytes measured a window and a verified row (#871)
     /// ([`crate::speculation::FlashNextSpeculation::draft_length_graph_bytes`]).
     /// 0 but on a load whose drafter states its drafts' chances: DFlash2,
     /// or the MTP head on a draft vocabulary.
