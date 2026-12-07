@@ -657,6 +657,11 @@ mod readout;
 #[doc(hidden)]
 pub mod writing;
 
+/// GitHub #878: what the prompt chunk graphs' test drives, test-only, in a
+/// module of its own as well: a sequence prefilled span by span, and the
+/// graphs turned on or off.
+mod prefill_graphs;
+
 /// A loaded Flash-Next model and everything it runs on. Field order is drop
 /// order: the model goes before the pool it captured graphs against, the
 /// residency and device weights it borrows, and the device they live on.
@@ -679,18 +684,22 @@ pub struct FlashNextEngine {
     planned: IgnisModelReservations,
 }
 
-/// Where Qwen4-35B-A3B's model directory is on this machine.
-const QWEN4_DIR: &str = "F:/ai/models/Qwen4-35B-A3B-ignis";
+/// [`qwen4_dir`] with `IGNIS_QWEN4_DIR` unset: a name no directory can have
+/// on Windows, which says what is missing where a test or an example prints
+/// the path it found no artifact at.
+const QWEN4_DIR_UNSET: &str = "<IGNIS_QWEN4_DIR unset>";
 
-/// Qwen4-35B-A3B's model directory: `IGNIS_QWEN4_DIR`, else [`QWEN4_DIR`].
-/// The one place the examples and the real-artifact tests look it up; each
-/// keeps its own answer to a directory with no artifact in it.
+/// Qwen4-35B-A3B's model directory, as `IGNIS_QWEN4_DIR` names it: the one
+/// place the examples and the real-artifact tests look it up; each keeps its
+/// own answer to a directory with no artifact in it. The library names no
+/// machine's directory: unset, the variable gives [`QWEN4_DIR_UNSET`], and
+/// `make` exports the owner's (`mk/config.mk`).
 pub fn qwen4_dir() -> PathBuf {
     qwen4_dir_from(std::env::var_os("IGNIS_QWEN4_DIR"))
 }
 
 fn qwen4_dir_from(set: Option<std::ffi::OsString>) -> PathBuf {
-    set.map_or_else(|| PathBuf::from(QWEN4_DIR), PathBuf::from)
+    set.map_or_else(|| PathBuf::from(QWEN4_DIR_UNSET), PathBuf::from)
 }
 
 /// The main container of a model directory as the conversion writes it:
@@ -1103,64 +1112,6 @@ impl FlashNextEngine {
             None,
         )?;
         Ok((seq, context, logits))
-    }
-
-    /// GitHub #878: a fresh sequence of this load and its n-gram context, for
-    /// a test that prefills it span by span ([`Self::span_at`]). Test-only:
-    /// `tests/flash_next_prefill_graphs_gpu.rs`. No serving path calls it.
-    #[doc(hidden)]
-    pub fn sequence(&self) -> Result<(crate::seq::Seq<'_>, NgramContext), String> {
-        Ok((self.pool.alloc(self.options.max_context_tokens)?, self.table.new_context()))
-    }
-
-    /// GitHub #878: `tokens` prefilled as one span at `seq`'s frontier on the
-    /// leaf's route (`step::prefill_flash_next_deferred`, its n-gram rows
-    /// gathered on `context` when its first chunk asks for them, the fill
-    /// acting as `deferred`'s round 0 first), drawing greedily at its last
-    /// position: that position's logits. Test-only, as [`Self::span`] is:
-    /// `tests/flash_next_prefill_graphs_gpu.rs`. No serving path calls it.
-    #[doc(hidden)]
-    pub fn span_at(
-        &self,
-        seq: &mut crate::seq::Seq<'_>,
-        context: &mut NgramContext,
-        tokens: &[u32],
-        deferred: DeferredRows,
-    ) -> Result<Vec<f32>, String> {
-        let start = seq.stats().position;
-        let ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
-        let mut logits = vec![0f32; self.vocab()];
-        let table = &self.table;
-        let mut fill = |out: &mut [u8]| {
-            deferred.before(0)?;
-            table.stage(context, tokens, out)
-        };
-        prefill_flash_next_deferred(
-            &self.model,
-            &self.pool,
-            seq,
-            &ids,
-            start,
-            None,
-            false,
-            SamplingParams::greedy(),
-            &[],
-            Redirect::NONE,
-            &mut fill,
-            None,
-            None,
-            Some(&mut logits),
-        )?;
-        Ok(logits)
-    }
-
-    /// GitHub #878: what this load's prompt chunk graphs did
-    /// (`step::flash_next_prefill_graphs`), then `on` turns them on or off.
-    /// Test-only: `tests/flash_next_prefill_graphs_gpu.rs` holds the graphed
-    /// chunks to the eager ones. No serving path calls it.
-    #[doc(hidden)]
-    pub fn prefill_graphs(&self, on: Option<bool>) -> Result<crate::step::PrefillGraphs, String> {
-        crate::step::flash_next_prefill_graphs(&self.model, on)
     }
 
     /// `tokens` prefilled from position 0 on a fresh sequence, returned so a
@@ -1962,10 +1913,14 @@ fn top_with_margin(row: &[u16]) -> (u32, f32) {
 mod tests {
     use super::*;
 
+    /// The library names no machine's directory: the variable's, else one
+    /// that holds no artifact and says the variable is unset.
     #[test]
-    fn qwen4_dir_is_the_variables_else_the_machines_default() {
+    fn qwen4_dir_is_the_variables_alone() {
         assert_eq!(qwen4_dir_from(Some("D:/m".into())), PathBuf::from("D:/m"));
-        assert_eq!(qwen4_dir_from(None), PathBuf::from("F:/ai/models/Qwen4-35B-A3B-ignis"));
+        let unset = qwen4_dir_from(None);
+        assert_eq!(unset, PathBuf::from("<IGNIS_QWEN4_DIR unset>"));
+        assert!(!artifact_in(&unset).exists(), "{}", artifact_in(&unset).display());
     }
 
     fn bf16(v: f32) -> u16 {

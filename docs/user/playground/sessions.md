@@ -59,6 +59,18 @@ same origin still runs the older page: the list says another tab holds the
 store at an older version, and once that tab is closed a reload of this one
 reads the sessions back.
 
+Some browsers refuse the Playground any storage at all, most often when cookies
+and site data are blocked for the page, as Firefox does on a page opened from
+a public `https` address. From 0.11.3 the page then moves to memory on its own:
+sessions, workspace files and pictures, including the Image view's, work until
+the page closes or reloads, and the page says once, in a notice you can
+dismiss, that nothing is kept after a reload and why. Allowing site data for
+the page and reloading brings the stored sessions back. Only that refusal moves
+the page to memory: a store held by another tab, a store a newer version of the
+page has upgraded, or a full disk is said in red in the session list as above,
+and the page does not move to memory, since the stored sessions may still be
+there.
+
 ## Asking the browser to keep it
 
 A browser treats this storage as best-effort: when the disk runs short it may
@@ -90,12 +102,3 @@ section, shows how much the origin uses against its quota; in Firefox's, the
 
 - [Chat](chat.md): the session log at the foot of each session.
 - [KV cache and prompt reuse](../concepts/kv-cache-and-prompt-reuse.md): what the server keeps of a conversation, and for how long.
-
-Some browsers refuse the Playground any storage at all, most often when cookies
-and site data are blocked for the page, as Firefox does on a page opened from
-a public `https` address. Then the page moves to memory on its own: sessions,
-workspace files and pictures, including the Image view's, work until the page
-closes or reloads, and the page says once, in a notice you can dismiss, that
-nothing is kept after a reload and why. Allowing site data for the page and
-reloading brings the stored sessions back. A store held by another tab is not
-this case: the page keeps its own message and does not move to memory.

@@ -15,13 +15,13 @@
 //! by text, the rounds, the tokens a round and the drafts verified a round:
 //! with a cost, what the rule makes of them. Nothing is timed.
 //!
-//! The texts: the G1 references' four chat prompts, the converter's
-//! reference windows (two code, two prose, 1,536 tokens each), and the
-//! #813 dump's texts (code, chat and English prose, `IGNIS_QWEN4_TEXTS`,
-//! `H:/qwen4-dflash2/taps` by default, their first 1,536 tokens) where it is
-//! there. Machine-local: `F:/ai/models/Qwen4-35B-A3B-ignis/` or
-//! `IGNIS_QWEN4_DIR`, the drafter's container beside the main one; needs the
-//! GPU lock.
+//! The texts: the G1 references' four chat prompts, the converter's reference
+//! windows (two code, two prose, 1,536 tokens each), and the #813 dump's texts
+//! (code, chat and English prose, `IGNIS_QWEN4_TEXTS`, `H:/qwen4-dflash2/taps`
+//! by default, their first 1,536 tokens) where it is there. Machine-local: the
+//! directory `IGNIS_QWEN4_DIR` names (`make`:
+//! `F:/ai/models/Qwen4-35B-A3B-ignis/`), the drafter's container beside the
+//! main one; needs the GPU lock.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};

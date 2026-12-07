@@ -12,6 +12,12 @@
 //!   next tokens as their drafts, commit the text every round (the walk
 //!   fails where a round committed anything else) and read a finite row at
 //!   every column.
+//!
+//! Machine-local: Qwen4-35B-A3B's artifact, 25.5 GiB, in the directory
+//! `IGNIS_QWEN4_DIR` names (`ignis_core::flash_next::qwen4_dir`), is on the
+//! owner's machine only, and the rounds run on the card, so CI cannot have
+//! this test. Explicit GPU profile (ADR 0006): outside `IGNIS_GPU_PROFILE=1`
+//! a missing artifact or GPU is a skip, under it a failure.
 
 #![cfg(feature = "cuda")]
 

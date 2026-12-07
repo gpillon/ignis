@@ -33,9 +33,10 @@
 //! `<out>/rounds.csv` has one line per (backend, drafts, budget, drafter,
 //! lanes, window): the rows, the rounds counted (those all the lanes ran at
 //! that window), their mean and median in ms, and the tokens a lane a round.
-//! Machine-local: `F:/ai/models/Qwen4-35B-A3B-ignis/` or `IGNIS_QWEN4_DIR`,
-//! the drafter's container beside the main one; needs the GPU lock, and a
-//! card no other work shares for the times to mean anything.
+//! Machine-local: the directory `IGNIS_QWEN4_DIR` names
+//! (`make`: `F:/ai/models/Qwen4-35B-A3B-ignis/`), the drafter's container
+//! beside the main one; needs the GPU lock, and a card no other work shares
+//! for the times to mean anything.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};

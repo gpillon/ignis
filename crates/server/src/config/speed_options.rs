@@ -32,7 +32,9 @@ pub struct Member {
     /// The value the switch gives it, as an operator types it. The option is
     /// on wherever its value is this one, whichever source gave it.
     pub on: &'static str,
-    /// Whether `card` runs it (no card read: every card does). The switch
+    /// Whether `card` runs it; with no card read, whether every card does, so
+    /// the switch never gives an option some cards cannot run to a card it
+    /// did not read. The switch
     /// turns it on only where it runs: elsewhere it keeps its own value, as
     /// a setting is ignored where its feature does not run; named, it is the
     /// operator's, refused by the load where the card cannot run it.
@@ -130,6 +132,24 @@ impl SpeedOptions {
         Self { family: Some(family), switch: resolution.settings.speed.options, options }
     }
 
+    /// A load of `family` with the switch on and every option it takes
+    /// turned on by it, spelled by the switch's flag: the state the metrics'
+    /// reference page and their test bring in.
+    pub(crate) fn switched_on(family: ModelFamily) -> Self {
+        let options = MEMBERS
+            .iter()
+            .filter(|member| member.families.contains(&family))
+            .map(|member| OptionState {
+                key: format!("{}.{}", member.group, member.name),
+                value: member.on.to_owned(),
+                on: true,
+                source: Source::SpeedOptions.as_str(),
+                spelling: Some(switch().flag()),
+            })
+            .collect();
+        Self { family: Some(family), switch: true, options }
+    }
+
     /// The load's `ignis.config.speed_options` line: the switch, how many of
     /// the options the model takes are on, each by name with its value and
     /// where it came from, and, while some are off, the switch that turns
@@ -154,7 +174,7 @@ impl SpeedOptions {
             }
         }
         if !self.switch && on < self.options.len() {
-            line.push_str(&format!("; {} on turns them on", switch_flag()));
+            line.push_str(&format!("; {} on turns them on", self::switch().flag()));
         }
         line
     }
@@ -174,11 +194,6 @@ impl SpeedOptions {
             self.line()
         );
     }
-}
-
-/// `--speed-options`.
-fn switch_flag() -> String {
-    switch().flag()
 }
 
 #[cfg(test)]

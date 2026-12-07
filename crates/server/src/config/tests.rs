@@ -1067,6 +1067,32 @@ fn the_switch_turns_on_no_option_the_card_cannot_run() {
     }
 }
 
+/// A card the start did not read (the mock build, or NVML unread under a
+/// named profile) is a card that cannot run an option some cards cannot run:
+/// the switch turns on none of those there, so it never gives one to a card
+/// it did not read, and turns on those every card runs (GitHub #881's). Named,
+/// the option is the operator's and goes to the load as before.
+#[test]
+fn the_switch_turns_on_no_option_some_cards_cannot_run_on_a_card_it_did_not_read() {
+    use PrefillDenseActivations::{Bf16, Fp8};
+    for (label, card) in [("absent", profile::Card::Absent), ("unreadable", profile::Card::Unreadable("NVML is not installed".to_owned()))] {
+        let on = |flags: &[&str]| resolve_on(&args(flags), no_env, &file::NoFiles, &|| card.clone()).map(expect_config).unwrap();
+        let switched = on(&["--profile", "none", "--speed-options", "on"]);
+        assert_eq!(qwen4_activations(&switched), Bf16, "{label}");
+        let line = speed_line(&switched, ModelFamily::Qwen4_35bA3b);
+        let fitted = switched.for_family(ModelFamily::Qwen4_35bA3b).expect("starts Qwen4-35B-A3B");
+        assert!(fitted.dense_six_bit, "{label}: GitHub #881's form runs on every card");
+        assert!(
+            line.starts_with("speed options on: 1 of 2")
+                && line.contains("model.prefill_dense_activations bf16 (default)")
+                && line.contains("model.dense_six_bit true (--speed-options)"),
+            "{label}: {line}"
+        );
+        let named = on(&["--profile", "none", "--speed-options", "on", "--model-prefill-dense-activations", "fp8"]);
+        assert_eq!(qwen4_activations(&named), Fp8, "{label}: the operator's");
+    }
+}
+
 /// With the switch off and no option named, every model's load is the one
 /// before the switch existed: the same shape, field for field.
 #[test]
