@@ -231,6 +231,14 @@ void *ignis_residency_host_pool(struct ignis_residency *r);
 const struct ignis_moe_slot *ignis_residency_slot_table(struct ignis_residency *r,
                                                         uint32_t layer);
 
+/* GitHub #856: 1 when every layer's slot table is fixed for the rest of the residency's life: a
+ * device-only residency once its admission is finished (ignis_residency_admit_finish), every
+ * projection on its slot and none ever moved again. A caller may then run the expert ops on
+ * ignis_residency_slot_table with no step at all; a step would only hit, stamp and count, and
+ * change no entry. 0 otherwise: beside a host pool, before the admission is finished, and for
+ * NULL. */
+int32_t ignis_residency_slots_fixed(const struct ignis_residency *r);
+
 /* The optional warm start (spec 03): fills each pool's LRU from `keys`, hottest first, up to its
  * capacity, the hottest admitted the most recent; a resident key (a pinned one too) is skipped.
  * Synchronous; only before the first step, and after the pinned keys' admission. Writes how many

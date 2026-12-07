@@ -2037,7 +2037,7 @@ impl Metrics {
             .find(|backend| backend.abi_code() as u64 == drafter)
         {
             let name = "ignis_speculative_drafter_info";
-            declare(&mut out, name, "gauge", "The drafter the loaded model runs, by name (dflash2 or mtp), with value 1.");
+            declare(&mut out, name, "gauge", "The drafter the loaded model runs, by name (dflash2 or mtp), with value 1; on Qwen4-35B-A3B's DFlash2 a `file` label also names the first 8 bytes of the drafter file's content hash, the hash its saved conversations are stamped with.");
             // GitHub #870: a drafter that is a file of its own names the file, as the load log does.
             match read(&self.spec_drafter_file) {
                 0 => {
@@ -2206,7 +2206,7 @@ pub fn render_expert_residency(
     for (name, help, series) in [
         (
             "ignis_expert_cache_hits_total",
-            "Selected expert projections already resident in the VRAM expert cache, or staged for their layer, by K class and phase.",
+            "Selected expert projections already resident in the VRAM expert cache, or staged for their layer, by K class and phase. A load whose cache holds every expert counts none: its slot tables are fixed and no residency step runs.",
             &counters.hits,
         ),
         (
