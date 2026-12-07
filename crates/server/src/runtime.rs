@@ -2702,7 +2702,7 @@ mod tests {
         // chance for each draft, and its rounds verify the drafts that pay at the same column cost.
         let list = ignis_core::draft_vocab::DraftVocab::of_model("qwen4-35b-a3b", 248_320).unwrap();
         assert_eq!(head.with_draft_vocab(list).draft_length(), DraftLength::default());
-        let chain = ignis_core::speculation::MtpChain { column_cost: 0.075, step_cost: 0.066, threshold: 0.0 };
+        let chain = ignis_core::speculation::MtpChain { column_cost: 0.075, step_cost: 0.05, threshold: 0.0 };
         assert_eq!(head.with_draft_vocab(list).mtp_chain(), chain, "its chain stops at the column's and the step's costs");
         let stepless = flash_next_speculation(&EngineShape { draft_step_cost: 0, ..named }, present).unwrap().unwrap();
         assert_eq!(stepless.with_draft_vocab(list).mtp_chain().step_cost, 0.0);

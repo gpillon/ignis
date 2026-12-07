@@ -1,8 +1,9 @@
 //! GitHub #834: what a Qwen4-35B-A3B DFlash2 verify round costs by its total
-//! rows, at one to four lanes, on the build at hand.
+//! rows, at one to four lanes, on the build at hand; GitHub #882: and an MTP
+//! head's round by its verified columns and its chain steps.
 //!
 //! ```text
-//! qwen4_dflash2_round_costs <out-dir> [--budgets 4,6,8,9,10,12,15,16,20] [--tokens 96]
+//! qwen4_dflash2_round_costs <out-dir> [--budgets 4,6,8,9,10,12,15,16,20] [--tokens 96] [--shaped] [--mtp 1,2,3]
 //! ```
 //!
 //! For each row budget, a DFlash2 load at 7 drafts, four lanes, hq-e8-2b, its
@@ -17,13 +18,24 @@
 //! whatever they carry, the drafter's append and proposal riding it either
 //! way. And speculation off at one to four lanes, on a load with no drafter.
 //!
+//! GitHub #882: `--shaped` runs each width of a budget's load at every window
+//! from 1 to its own, on the narrower windows' graphs the load captured, as
+//! the draft length's rounds run; `--mtp` adds MTP head loads at each of the
+//! windows it lists, the head on the draft vocabulary at the default 8 rows
+//! with the draft length off (so its chain drafts the width's window), each
+//! width shaped the same way: a round verifies `window` columns past its
+//! anchor and the head's chain takes `drafts - 1` steps, so the rounds of
+//! the loads split a round's time into its columns and its steps. An empty
+//! `--budgets ""` runs no DFlash2 load.
+//!
 //! Each round's wall time includes the host's n-gram staging, as a serving
 //! loop pays it; the first `WARMUP` rounds of each run are dropped.
-//! `<out>/rounds.csv` has one line per (budget, drafter, lanes): the window,
-//! the rows, the rounds counted, their mean and median in ms. Machine-local:
-//! `F:/ai/models/Qwen4-35B-A3B-ignis/` or `IGNIS_QWEN4_DIR`, the drafter's
-//! container beside the main one; needs the GPU lock, and a card no other
-//! work shares for the times to mean anything.
+//! `<out>/rounds.csv` has one line per (backend, drafts, budget, drafter,
+//! lanes, window): the rows, the rounds counted (those all the lanes ran at
+//! that window), their mean and median in ms, and the tokens a lane a round.
+//! Machine-local: `F:/ai/models/Qwen4-35B-A3B-ignis/` or `IGNIS_QWEN4_DIR`,
+//! the drafter's container beside the main one; needs the GPU lock, and a
+//! card no other work shares for the times to mean anything.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -32,7 +44,7 @@ use std::time::Duration;
 use ignis_artifact::flash_next::FlashNextGeometry;
 use ignis_artifact::Reader;
 use ignis_core::draft_vocab::DraftVocab;
-use ignis_core::flash_next::{artifact_in, EngineOptions, FlashNextEngine, LaneRound};
+use ignis_core::flash_next::{artifact_in, EngineOptions, FlashNextEngine};
 use ignis_core::kv_format::KvFormat;
 use ignis_core::speculation::{DraftLength, FlashNextSpeculation, SpeculativeBackend};
 
@@ -54,15 +66,11 @@ fn prompts(dir: &Path) -> Result<Vec<Vec<u32>>, String> {
         .collect()
 }
 
-/// The mean and median of the rounds `keep` admits, past the warm-up, in ms.
-fn summary(times: &[Duration], rounds: &[Vec<LaneRound>], keep: impl Fn(&[LaneRound]) -> bool) -> (usize, f64, f64) {
-    let mut ms: Vec<f64> = times
-        .iter()
-        .zip(rounds)
-        .skip(WARMUP)
-        .filter(|(_, round)| keep(round))
-        .map(|(t, _)| t.as_secs_f64() * 1e3)
-        .collect();
+/// The mean and median of the rounds `keep` admits (by index), past the
+/// warm-up, in ms.
+fn summary(times: &[Duration], keep: impl Fn(usize) -> bool) -> (usize, f64, f64) {
+    let mut ms: Vec<f64> =
+        times.iter().enumerate().skip(WARMUP).filter(|&(r, _)| keep(r)).map(|(_, t)| t.as_secs_f64() * 1e3).collect();
     if ms.is_empty() {
         return (0, f64::NAN, f64::NAN);
     }
@@ -81,16 +89,32 @@ fn options(speculation: Option<FlashNextSpeculation>) -> EngineOptions {
     }
 }
 
+/// A comma-separated list of numbers; an empty one is no number.
+fn numbers(raw: &str, name: &str) -> Result<Vec<u32>, String> {
+    raw.split(',').filter(|n| !n.trim().is_empty()).map(|n| n.trim().parse().map_err(|e| format!("{name} {n}: {e}"))).collect()
+}
+
+/// The widths and windows a load runs that no load before it ran: each
+/// width's own window, or with `shaped` every one from 1 to it.
+fn windows(speculation: &FlashNextSpeculation, shaped: bool, seen: &mut std::collections::BTreeSet<(u32, u32)>) -> Vec<(u32, u32)> {
+    (1..=LANES)
+        .flat_map(|lanes| {
+            let own = speculation.window(lanes);
+            let from = if shaped { 1 } else { own.max(1) };
+            (from..=own).map(move |window| (lanes, window))
+        })
+        .filter(|&run| seen.insert(run))
+        .collect()
+}
+
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let usage = "usage: qwen4_dflash2_round_costs <out-dir> [--budgets 4,6,8,...] [--tokens n]";
+    let usage = "usage: qwen4_dflash2_round_costs <out-dir> [--budgets 4,6,8,...] [--tokens n] [--shaped] [--mtp 1,2,3]";
     let out = PathBuf::from(args.first().ok_or(usage)?);
     let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
-    let budgets: Vec<u32> = flag("--budgets")
-        .unwrap_or_else(|| "4,6,8,9,10,12,15,16,20".to_string())
-        .split(',')
-        .map(|b| b.trim().parse().map_err(|e| format!("--budgets {b}: {e}")))
-        .collect::<Result<_, _>>()?;
+    let budgets = numbers(&flag("--budgets").unwrap_or_else(|| "4,6,8,9,10,12,15,16,20".to_string()), "--budgets")?;
+    let mtp = numbers(&flag("--mtp").unwrap_or_default(), "--mtp")?;
+    let shaped = args.iter().any(|a| a == "--shaped");
     let tokens: usize = flag("--tokens").map_or(Ok(96), |v| v.parse().map_err(|e| format!("--tokens: {e}")))?;
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     let dir = ignis_core::flash_next::qwen4_dir();
@@ -100,7 +124,8 @@ fn main() -> Result<(), String> {
     let list = DraftVocab::of_model(&main.identity().model_id, vocab)?;
     drop(main);
     let prompts = prompts(&dir)?;
-    let mut csv = String::from("budget,drafter,lanes,window,rows,rounds,mean_ms,median_ms\n");
+    let mut csv = String::from("backend,drafts,budget,drafter,lanes,window,rows,rounds,mean_ms,median_ms,tokens_a_lane\n");
+    let save = |csv: &str| std::fs::write(out.join("rounds.csv"), csv).map_err(|e| e.to_string());
 
     // Speculation off: the plain rounds, and the oracle's text.
     let mut oracle_text: Vec<Vec<u32>> = Vec::new();
@@ -108,31 +133,39 @@ fn main() -> Result<(), String> {
         let mut engine = FlashNextEngine::load_artifact(&path, options(None))?;
         for lanes in 1..=LANES as usize {
             let (text, times) = engine.generate_timed(&prompts[..lanes], tokens + 8)?;
-            let rounds: Vec<Vec<LaneRound>> = times.iter().map(|_| vec![LaneRound { extent: 0, committed: 1 }; lanes]).collect();
-            let (n, mean, median) = summary(&times, &rounds, |_| true);
-            let _ = writeln!(csv, "0,off,{lanes},0,{lanes},{n},{mean:.3},{median:.3}");
+            let (n, mean, median) = summary(&times, |_| true);
+            let _ = writeln!(csv, "off,0,0,off,{lanes},0,{lanes},{n},{mean:.3},{median:.3},1");
             println!("off, {lanes} lane(s): {n} rounds, mean {mean:.3} ms, median {median:.3} ms");
             if lanes == LANES as usize {
                 oracle_text = text;
             }
         }
     }
+    save(&csv)?;
 
-    let mut seen = std::collections::BTreeSet::new();
+    // DFlash2 at each budget, then (GitHub #882) the MTP head at each window.
+    let mut loads: Vec<(&str, FlashNextSpeculation, u32, bool)> = Vec::new();
     for &budget in &budgets {
         let speculation = FlashNextSpeculation::new(SpeculativeBackend::Dflash2, 7, budget)?
             .with_draft_vocab(list)
             .with_draft_length(DraftLength::new(0));
-        let windows: Vec<u32> = (1..=LANES).map(|lanes| speculation.window(lanes)).collect();
-        if (1..=LANES).all(|lanes| windows[lanes as usize - 1] == 0 || seen.contains(&(lanes, windows[lanes as usize - 1]))) {
+        loads.push(("dflash2", speculation, budget, shaped));
+    }
+    for &drafts in &mtp {
+        let speculation = FlashNextSpeculation::new(SpeculativeBackend::Mtp, drafts, 0)?
+            .with_draft_vocab(list)
+            .with_draft_length(DraftLength::new(0));
+        loads.push(("mtp", speculation, 0, true));
+    }
+    let mut seen = std::collections::BTreeMap::new();
+    for (backend, speculation, budget, shaped) in loads {
+        let drafts = speculation.draft_tokens();
+        let runs = windows(&speculation, shaped, seen.entry((backend, drafts)).or_default());
+        if runs.is_empty() {
             continue;
         }
         let engine = FlashNextEngine::load_artifact(&path, options(Some(speculation)))?;
-        for lanes in 1..=LANES {
-            let window = windows[lanes as usize - 1];
-            if window == 0 || !seen.insert((lanes, window)) {
-                continue;
-            }
+        for (lanes, window) in runs {
             let set = &prompts[..lanes as usize];
             let rows = lanes * (window + 1);
             let mut none = |_: usize, _: &[u32], _: u32| Vec::new();
@@ -145,18 +178,20 @@ fn main() -> Result<(), String> {
                 ("none", &mut none as &mut dyn FnMut(usize, &[u32], u32) -> Vec<u32>),
                 ("oracle", &mut oracle as &mut dyn FnMut(usize, &[u32], u32) -> Vec<u32>),
             ] {
-                let run = engine.generate_speculative(set, tokens, Some(drafter))?;
-                let (n, mean, median) = summary(&run.times, &run.rounds, |round| round.len() == lanes as usize);
-                let committed: u32 = run.rounds.iter().skip(WARMUP).filter(|r| r.len() == lanes as usize).flatten().map(|l| l.committed).sum();
-                let _ = writeln!(csv, "{budget},{name},{lanes},{window},{rows},{n},{mean:.3},{median:.3}");
+                let run = engine.generate_speculative_shaped(set, tokens, Some(drafter), &mut |_| window)?;
+                let full = |r: usize| run.rounds[r].len() == lanes as usize && run.windows[r] == window;
+                let (n, mean, median) = summary(&run.times, full);
+                let committed: u32 =
+                    (WARMUP..run.rounds.len()).filter(|&r| full(r)).flat_map(|r| &run.rounds[r]).map(|l| l.committed).sum();
+                let per_lane = f64::from(committed) / (n.max(1) as f64 * f64::from(lanes));
+                let _ = writeln!(csv, "{backend},{drafts},{budget},{name},{lanes},{window},{rows},{n},{mean:.3},{median:.3},{per_lane:.3}");
                 println!(
-                    "budget {budget}, {name}, {lanes} lane(s) at window {window} ({rows} rows): {n} rounds, mean {mean:.3} ms, median {median:.3} ms, {:.2} tokens a lane a round",
-                    f64::from(committed) / (n.max(1) as f64 * f64::from(lanes))
+                    "{backend} at {drafts} drafts, budget {budget}, {name}, {lanes} lane(s) at window {window} ({rows} rows): {n} rounds, mean {mean:.3} ms, median {median:.3} ms, {per_lane:.2} tokens a lane a round"
                 );
             }
+            save(&csv)?;
         }
         drop(engine);
     }
-    std::fs::write(out.join("rounds.csv"), csv).map_err(|e| e.to_string())?;
     Ok(())
 }

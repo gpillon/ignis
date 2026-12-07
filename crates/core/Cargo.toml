@@ -108,7 +108,8 @@ required-features = ["cuda"]
 name = "qwen4_mtp_lengths"
 required-features = ["cuda"]
 # GitHub #834: what a DFlash2 verify round costs by its total rows at one to
-# four lanes, the draft length's cost across lanes (timed).
+# four lanes, the draft length's cost across lanes (timed); GitHub #882: and
+# the MTP head's round by its verified columns and chain steps.
 [[example]]
 name = "qwen4_dflash2_round_costs"
 required-features = ["cuda"]

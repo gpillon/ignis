@@ -571,7 +571,8 @@ what the row budget leaves each: two requests writing prose verify one draft
 each where the budget would let them verify three, and a request writing code
 beside them lends the round its longer drafts. Up to four requests at once a
 round stays within 8 rows, whatever the budget: past them a round takes about
-1.8 times the time of a round of 8 on the RTX 5090
+1.6 times the time of a round of 8 on the RTX 5090, and a wider window every
+round writes fewer tokens a second at two to four requests, even on code
 ([finding](../../findings/2026-12-06-qwen4-35b-a3bs-dflash2-round-cost-by-rows-across-lanes.md)).
 From 0.11.3 those 8 rows are a setting, `--spec-draft-length-rows` (2 to 32),
 for a card or a build where a wider round pays: a round stays within the row
@@ -583,11 +584,12 @@ budget leaves each, whatever the rows. Such a round runs in launches of 8 rows,
 so every row of it is the one a round of 8 computes.
 Every draft verified and found wrong was
 time spent: on the RTX 5090 a round with one draft takes about 5.1 ms and each
-further draft about 0.36 ms more, so verifying all 7 every round wrote prose,
+further draft about 0.4 ms more, so verifying all 7 every round wrote prose,
 which takes 1.9 tokens a round of them, at 266 tokens a second, against 339 at
 2 drafts a round. `--spec-draft-column-cost` is that
 cost of a column, as a share of a round that verifies none (`0.075` measured
-there); `0` verifies the whole window every round, as before. The text is the
+there, and again on 0.11.3's faster rounds); `0` verifies the whole window
+every round, as before. The text is the
 model's at any length, every token the target's choice: a row's result has the
 same bits whatever the width and the rows of its round, so greedy output is the
 same as with drafting off, and the same on every run
@@ -600,12 +602,12 @@ drafts one after another, says how sure it is of each too: the share its pick
 holds of the draft vocabulary's rows. A request alone then drafts one more token
 only while the head's drafts so far are likely enough to be taken to pay for the
 time another draft adds, its verified column and one more step of the head
-(`--spec-draft-step-cost`, `0.066` of a round with one draft measured on the
+(`--spec-draft-step-cost`, `0.05` of a round with one draft measured on the
 RTX 5090), up to its window, and verifies the drafts that pay as DFlash2 does.
 The head's first draft is taken about 80% of the time and its second about half
 as often after it, so most rounds draft and verify two, and a round whose first
 draft is unsure stops at one. Replayed on the head's own drafts at the costs
-measured on the RTX 5090, that writes about 1.7% more tokens a second than two
+measured on the RTX 5090, that writes about 1.4% more tokens a second than two
 drafts every round, where a third draft every round is slower than two (a
 3-draft window drafts it only where it pays). Two requests or more at once
 draft the window and verify the drafts that pay over all of theirs, as
