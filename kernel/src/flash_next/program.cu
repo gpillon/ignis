@@ -41,6 +41,7 @@
 #include "qsa_sparse.h"
 #include "verify.h"
 
+#include "ignis_f6_linear.h"
 #include "ignis_fn_residual_tap.h"
 #include "ignis_fp8_linear.h"
 #include "ignis_image_gemm.h"
@@ -425,6 +426,33 @@ std::string take_late_rows(FlashNextModel &fn, cudaStream_t stream) {
   return err == cudaSuccess ? std::string{} : std::string("staging them: ") + cudaGetErrorString(err);
 }
 
+// GitHub #881: ignis_moe_shared_expert on the six-bit form: up to its GEMV's rows that GEMV's SwiGLU
+// and down projection, past them the three's E4M3 codes staged (MoeWeights::shared_stage) and the
+// FP8 shared expert on them. An empty string, or what failed.
+std::string shared_expert_f6(const ignis_moe_geometry &moe, const MoeWeights &w, const void *x, uint32_t tokens,
+                             void *h, float *shared, cudaStream_t side) {
+  const uint32_t inter = moe.intermediate, hidden = moe.hidden;
+  if (tokens <= IGNIS_F6_MAX_TOKENS) {
+    const ignis_fp8_segment down{w.shared_down, hidden, shared};
+    if (ignis_f6_linear_swiglu(w.shared_gate, w.shared_up, inter, hidden, x, tokens, h, side) != 0 ||
+        ignis_f6_linear_grouped(&down, 1, inter, h, tokens, 1, side) != 0) {
+      return ignis_f6_linear_last_error();
+    }
+    return {};
+  }
+  auto *gate = static_cast<uint8_t *>(w.shared_stage);
+  const std::size_t gate_bytes = (ignis_fp8_payload_bytes(inter, hidden) + 255) / 256 * 256;
+  uint8_t *up = gate + gate_bytes;
+  uint8_t *down = up + gate_bytes;
+  if (ignis_f6_to_fp8(w.shared_gate, inter, hidden, gate, side) != 0 ||
+      ignis_f6_to_fp8(w.shared_up, inter, hidden, up, side) != 0 ||
+      ignis_f6_to_fp8(w.shared_down, hidden, inter, down, side) != 0) {
+    return ignis_f6_linear_last_error();
+  }
+  if (ignis_moe_shared_expert(&moe, gate, up, down, x, tokens, h, shared, side) != 0) return ignis_moe_last_error();
+  return {};
+}
+
 }  // namespace
 
 // The call's whole forward to the final residual: embed (and the media runs over their rows),
@@ -566,7 +594,13 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
           const int32_t step = launch > 0 ? launch : rows;
           for (int32_t first = 0; first < rows; first += step) {
             const auto at = static_cast<std::size_t>(first);
-            if (ignis_moe_shared_expert(&moe, layer.moe.shared_gate, layer.moe.shared_up, layer.moe.shared_down,
+            if (layer.moe.shared_f6) {
+              branch_error = shared_expert_f6(moe, layer.moe, static_cast<const __nv_bfloat16 *>(x) + at * g.hidden,
+                                              static_cast<uint32_t>(std::min(step, rows - first)),
+                                              static_cast<__nv_bfloat16 *>(fn.shared_h->p) + at * g.shared_intermediate,
+                                              shared + at * g.hidden, side);
+              if (!branch_error.empty()) return -1;
+            } else if (ignis_moe_shared_expert(&moe, layer.moe.shared_gate, layer.moe.shared_up, layer.moe.shared_down,
                                         static_cast<const __nv_bfloat16 *>(x) + at * g.hidden,
                                         static_cast<uint32_t>(std::min(step, rows - first)),
                                         static_cast<__nv_bfloat16 *>(fn.shared_h->p) + at * g.shared_intermediate,
@@ -952,7 +986,8 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
       return nullptr;
     }
     const Linear &head = fn->weights->head;
-    if (head.format != WeightFormat::Fp8RowScale || head.cols % 64 != 0 || head.cols > 4096) {
+    if ((head.format != WeightFormat::Fp8RowScale && head.format != WeightFormat::F6RowScale) || head.cols % 64 != 0 ||
+        head.cols > 4096) {
       *error = "a draft vocabulary scores an FP8 row-scale head of at most 4096 columns, a multiple of 64; this "
                "model's is not one";
       return nullptr;

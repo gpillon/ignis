@@ -4,7 +4,8 @@
 // Three kernels:
 //   score    a warp holds kRows rows of the head, read through the ids (or 0..vocab - 1 in the
 //            whole mode), against the call's tokens, the sums of fp8_gemv_rows.cuh in its order;
-//            the grid strides over the rows, so its size is fixed whatever the mode.
+//            the grid strides over the rows, so its size is fixed whatever the mode. GitHub #881:
+//            score_f6 the same on a head in the six-bit form (f6_rows.cuh, the same sums).
 //   top      grid (slices, rows): each block keeps its slice's k best, by k rounds of a block
 //            argmax over its threads' sorted lists; then one block a row merges the slices' lists
 //            the same way. An entry is (value, token id), better = larger value, then smaller id.
@@ -12,6 +13,7 @@
 
 #include "draft_vocab.h"
 
+#include "../f6_rows.cuh"
 #include "../fp8_gemv_rows.cuh"
 
 #include <cuda_bf16.h>
@@ -86,6 +88,56 @@ __global__ void __launch_bounds__(kWarps * 32)
     fr::finish(acc);
     // Lane l stores row l / TOK's sum against token l % TOK, scaled and rounded as the head's
     // GEMV route stores it; an empty row stores -inf.
+    if (lane < kRows * TOK) {
+      const int r = lane / TOK;
+      const int t = lane - r * TOK;
+      const int32_t j = j0 + r;
+      if (j < n) {
+        int32_t at_id = -1;
+#pragma unroll
+        for (int i = 0; i < kRows; ++i) at_id = i == r ? id[i] : at_id;
+        const float v = at_id < 0 ? -__int_as_float(0x7f800000) : fr::pick(acc, lane) * __bfloat162float(scales[at_id]);
+        logits[static_cast<std::size_t>(t) * vocab + j] = __float2bfloat16_rn(v);
+      }
+    }
+  }
+}
+
+// GitHub #881: score_kernel on a head in the six-bit form (ignis_f6_linear.h), CHUNKS 1, 2, 4 or 8.
+template <int TOK, int CHUNKS>
+__global__ void __launch_bounds__(kWarps * 32)
+    score_f6_kernel(const uint8_t *__restrict__ form, const __nv_bfloat16 *__restrict__ scales, int32_t cols,
+                    const int32_t *__restrict__ ids, int32_t listed_rows, int32_t vocab,
+                    const Control *__restrict__ control, const __nv_bfloat16 *__restrict__ x,
+                    __nv_bfloat16 *__restrict__ logits) {
+  namespace fr = ignis::fp8_rows;
+  namespace f6 = ignis::f6_rows;
+  const bool whole = control->whole != 0;
+  const int32_t n = whole ? vocab : listed_rows;
+  const int lane = threadIdx.x & 31;
+  const int32_t warp = static_cast<int32_t>(blockIdx.x) * kWarps + static_cast<int32_t>(threadIdx.x >> 5);
+  const int32_t stride = static_cast<int32_t>(gridDim.x) * kWarps * kRows;
+  const std::size_t rb = f6::row_bytes(cols);
+  constexpr int kBatch = fr::batch_chunks(kRows, CHUNKS);
+  for (int32_t j0 = warp * kRows; j0 < n; j0 += stride) {
+    int32_t id[kRows];
+    const uint8_t *rows_at[kRows];
+#pragma unroll
+    for (int i = 0; i < kRows; ++i) {
+      const int32_t j = j0 + i;
+      id[i] = j >= n ? -1 : whole ? j : ids[j];
+      rows_at[i] = form + static_cast<std::size_t>(id[i] < 0 ? 0 : id[i]) * rb;
+    }
+    float acc[kRows][TOK];
+    fr::start(acc);
+#pragma unroll
+    for (int b = 0; b < CHUNKS; b += kBatch) {
+      f6::Chunk c[kRows][kBatch];
+      f6::load_batch(rows_at, cols, lane, b, c);
+      fr::hold();
+      f6::accumulate<true>(c, x, cols, lane, b, acc);
+    }
+    fr::finish(acc);
     if (lane < kRows * TOK) {
       const int r = lane / TOK;
       const int t = lane - r * TOK;
@@ -334,6 +386,25 @@ void launch_score(int32_t chunks, unsigned blocks, cudaStream_t stream, const ui
   }
 }
 
+// GitHub #881: launch_score on the six-bit form, `chunks` 1, 2, 4 or 8.
+template <int TOK>
+void launch_score_f6(int32_t chunks, unsigned blocks, cudaStream_t stream, const uint8_t *form,
+                     const __nv_bfloat16 *scales, int32_t cols, const Vocab &v, const __nv_bfloat16 *x,
+                     __nv_bfloat16 *logits) {
+  const auto *ids = static_cast<const int32_t *>(v.ids->p);
+  const auto *control = static_cast<const Control *>(v.control->p);
+  const unsigned threads = kWarps * 32;
+  if (chunks == 1) {
+    score_f6_kernel<TOK, 1><<<blocks, threads, 0, stream>>>(form, scales, cols, ids, v.rows(), v.vocab, control, x, logits);
+  } else if (chunks == 2) {
+    score_f6_kernel<TOK, 2><<<blocks, threads, 0, stream>>>(form, scales, cols, ids, v.rows(), v.vocab, control, x, logits);
+  } else if (chunks == 4) {
+    score_f6_kernel<TOK, 4><<<blocks, threads, 0, stream>>>(form, scales, cols, ids, v.rows(), v.vocab, control, x, logits);
+  } else {
+    score_f6_kernel<TOK, 8><<<blocks, threads, 0, stream>>>(form, scales, cols, ids, v.rows(), v.vocab, control, x, logits);
+  }
+}
+
 unsigned score_blocks(int32_t vocab) {
   static int sms = 0;
   if (sms == 0) {
@@ -434,12 +505,14 @@ std::unique_ptr<Vocab> create(const int32_t *ids, uint32_t count, int32_t vocab,
 
 int32_t top(const Vocab &v, const Linear &head, const void *x, int32_t rows, int32_t k, void *logits, int32_t *ids,
             void *values, cudaStream_t stream, float *chances) {
-  if (head.format != WeightFormat::Fp8RowScale || head.rows != v.vocab || head.data == nullptr) {
+  const bool f6 = head.format == WeightFormat::F6RowScale;  // GitHub #881
+  if ((head.format != WeightFormat::Fp8RowScale && !f6) || head.rows != v.vocab || head.data == nullptr) {
     fn_set_error("draft vocabulary: the head is not an FP8 row-scale head of " + std::to_string(v.vocab) + " rows");
     return -1;
   }
-  const int32_t chunks = chunks_for(head.cols);
-  if (chunks == 0 || head.cols % 64 != 0) {
+  const int32_t need = head.cols / 512;
+  const int32_t chunks = f6 ? (need <= 1 ? 1 : need <= 2 ? 2 : need <= 4 ? 4 : 8) : chunks_for(head.cols);
+  if (chunks == 0 || head.cols % 64 != 0 || (f6 && (head.cols % 512 != 0 || head.cols > 4096))) {
     fn_set_error("draft vocabulary: a head of " + std::to_string(head.cols) + " columns (at most 4096, a multiple of 64)");
     return -1;
   }
@@ -461,6 +534,20 @@ int32_t top(const Vocab &v, const Linear &head, const void *x, int32_t rows, int
     const int32_t tokens = std::min(kMaxTokens, rows - t0);
     const auto *xt = static_cast<const __nv_bfloat16 *>(x) + static_cast<std::size_t>(t0) * head.cols;
     auto *lt = static_cast<__nv_bfloat16 *>(logits) + static_cast<std::size_t>(t0) * v.vocab;
+    if (f6) {
+      switch (tokens) {
+        case 1: launch_score_f6<1>(chunks, blocks, stream, codes, scales, head.cols, v, xt, lt); break;
+        case 2: launch_score_f6<2>(chunks, blocks, stream, codes, scales, head.cols, v, xt, lt); break;
+        case 3: launch_score_f6<3>(chunks, blocks, stream, codes, scales, head.cols, v, xt, lt); break;
+        case 4: launch_score_f6<4>(chunks, blocks, stream, codes, scales, head.cols, v, xt, lt); break;
+        case 5: launch_score_f6<5>(chunks, blocks, stream, codes, scales, head.cols, v, xt, lt); break;
+        case 6: launch_score_f6<6>(chunks, blocks, stream, codes, scales, head.cols, v, xt, lt); break;
+        case 7: launch_score_f6<7>(chunks, blocks, stream, codes, scales, head.cols, v, xt, lt); break;
+        default: launch_score_f6<8>(chunks, blocks, stream, codes, scales, head.cols, v, xt, lt); break;
+      }
+      if (launched("score") != 0) return -1;
+      continue;
+    }
     switch (tokens) {
       case 1: launch_score<1>(chunks, blocks, stream, codes, scales, head.cols, v, xt, lt); break;
       case 2: launch_score<2>(chunks, blocks, stream, codes, scales, head.cols, v, xt, lt); break;

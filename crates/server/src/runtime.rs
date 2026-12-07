@@ -141,6 +141,10 @@ pub struct EngineShape {
     /// Qwen4-35B-A3B's draft vocabulary (`--spec-draft-vocab`, GitHub #869):
     /// off, both drafters score the whole head ([`flash_next_draft_vocab`]).
     pub draft_vocab: bool,
+    /// Qwen4-35B-A3B's dense matrices in six bits (`model.dense_six_bit`,
+    /// GitHub #881): the engine option of the same name, which a load of
+    /// another model drops.
+    pub dense_six_bit: bool,
     /// The decode lanes (`--spec-decode-lanes`, GitHub #306; the 27B's too
     /// since GitHub #336); 0 = the family's default
     /// ([`EngineShape::decode_lanes_for`]).
@@ -243,6 +247,7 @@ impl Default for EngineShape {
             draft_step_cost: ignis_core::speculation::MTP_CHAIN_STEP_COST_MILLI,
             draft_length_rows: ignis_core::speculation::DraftLength::DEFAULT_ROWS,
             draft_vocab: true,
+            dense_six_bit: false,
             decode_lanes: 0,
             vision: None,
             rope_scaling: ignis_core::RopeScaling::NONE,
@@ -309,6 +314,7 @@ impl From<&crate::config::Config> for EngineShape {
             draft_step_cost: config.draft_step_cost,
             draft_length_rows: config.draft_length_rows,
             draft_vocab: config.draft_vocab,
+            dense_six_bit: config.dense_six_bit,
             decode_lanes: config.decode_lanes.unwrap_or(0),
             vision: config.vision,
             rope_scaling: config.rope_scaling,
@@ -1860,6 +1866,7 @@ fn flash_next_engine_options(
         rope_scaling: shape.rope_scaling,
         // GitHub #557: its embedding pool, and the companion's tower.
         vision: shape.vision,
+        dense_six_bit: shape.dense_six_bit,
         // GitHub #880: Qwen4-35B-A3B's prompt activations (BF16 on every other model).
         prefill_dense_activations: shape.prefill_dense_activations,
         ..ignis_core::flash_next::EngineOptions::default()
@@ -2894,6 +2901,7 @@ mod tests {
             draft_step_cost: ignis_core::speculation::MTP_CHAIN_STEP_COST_MILLI,
             draft_length_rows: ignis_core::speculation::DraftLength::DEFAULT_ROWS,
             draft_vocab: true,
+            dense_six_bit: false,
             decode_lanes: 0,
             vision: None,
             rope_scaling: ignis_core::RopeScaling::NONE,

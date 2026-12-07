@@ -47,6 +47,7 @@
 #include "gdn_decode.h"
 
 #include "heads.h"
+#include "../f6_rows.cuh"
 #include "../fp8_gemv_rows.cuh"
 #include "../pdl_launch.cuh"
 
@@ -109,12 +110,31 @@ struct Fp8Rows {
   const __nv_bfloat16 *scales = nullptr;
 };
 
-// A row-scale payload's codes [rows][cols] and its BF16 scales at the next multiple of 256 bytes.
+// A row-scale payload's codes [rows][cols] and its BF16 scales at the next multiple of 256 bytes
+// (GitHub #881: or its six-bit form's rows, the scales where they were).
 Fp8Rows fp8_rows(const Linear &l) {
   const auto *p = static_cast<const uint8_t *>(l.data);
   const std::size_t scales_at = (static_cast<std::size_t>(l.rows) * l.cols + 255) / 256 * 256;
   return Fp8Rows{p, reinterpret_cast<const __nv_bfloat16 *>(p + scales_at)};
 }
+
+// GitHub #881: how the six-bit twins below (proj_paired_f6_kernel, out_paired_f6_kernel) read
+// their rows -- the six-bit form (../f6_rows.cuh), whose sums are the FP8 ones' on the rounded
+// codes. The FP8 kernels keep their names and code.
+struct F6Reader {
+  using Chunk = ignis::f6_rows::Chunk;
+  __host__ __device__ static constexpr std::size_t row_bytes(int cols) { return ignis::f6_rows::row_bytes(cols); }
+  template <int R, int U>
+  __device__ static __forceinline__ void load(const uint8_t *const (&rows)[R], int cols, int lane, int j0,
+                                              Chunk (&v)[R][U]) {
+    ignis::f6_rows::load_batch(rows, cols, lane, j0, v);
+  }
+  template <int R, int U, int TOK>
+  __device__ static __forceinline__ void accumulate(const Chunk (&v)[R][U], const __nv_bfloat16 *x, int cols, int lane,
+                                                    int j0, float (&acc)[R][TOK]) {
+    ignis::f6_rows::accumulate<false>(v, x, cols, lane, j0, acc);
+  }
+};
 
 // ---- the convolution, the gating and the gated norm (gdn.cu's) --------------------------------
 
@@ -327,6 +347,89 @@ __global__ void __launch_bounds__(kPairThreads) proj_paired_kernel(const __grid_
   } else {
     p.beta[t * M::kValueHeads + r] = gate_beta(xt);
   }
+}
+
+// GitHub #881: proj_paired_kernel's code on the six-bit form, through its Reader.
+template <class Reader, class M, bool kFused, int TOK, bool kVerify>
+__device__ __forceinline__ void proj_paired_body(const ProjArgs &p) {
+  namespace fr = ignis::fp8_rows;
+  static_assert(kFused || !kVerify, "a verify call's projections are the fused route's");
+  static_assert(M::kConvChannels % kPairRows == 0 && M::kValueWidth % kPairRows == 0 && M::kValueHeads % kPairRows == 0,
+                "a warp's rows are one segment's");
+  static_assert(M::kProjRows % (kPairRows * kPairWarps) == 0, "the paired CTAs are whole");
+  static_assert(fr::batch_chunks(kPairRows, M::kInChunks) == M::kInChunks, "a row's codes in one batch");
+  if (p.release) ignis::pdl::launch_dependents();
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  const int row = (static_cast<int>(blockIdx.x) * kPairWarps + static_cast<int>(threadIdx.x >> 5)) * kPairRows;
+  const int seg = segment_of<M>(row);
+  const int first = row - segment_first<M>(seg);
+  const uint8_t *rows_at[kPairRows];
+#pragma unroll
+  for (int i = 0; i < kPairRows; ++i) rows_at[i] = p.w[seg].codes + static_cast<size_t>(first + i) * Reader::row_bytes(M::kHidden);
+  typename Reader::Chunk codes[kPairRows][M::kInChunks];
+  Reader::load(rows_at, M::kHidden, lane, 0, codes);
+  const bool holds = lane < kPairRows * TOK;
+  const int rr = holds ? lane / TOK : 0;
+  const int t = lane - rr * TOK;
+  const int r = first + rr;
+  const float scale = __bfloat162float(p.w[seg].scales[r]);
+  // The epilogue's own operands, none of them the producer's.
+  float cw[kConvKernel] = {};
+  float old[kConvStateTaps] = {};
+  __nv_bfloat16 *tap = nullptr;
+  float a_log = 0.0F, dt_bias = 0.0F;
+  if constexpr (kFused) {
+    if (seg == 0 && holds) {
+      const int32_t slot = p.slots[kVerify ? t / p.columns : t];
+      if (slot < 0 || slot >= p.slot_count) __trap();
+      tap = p.taps + static_cast<int64_t>(slot) * kConvStateTaps * M::kConvChannels + r;
+      for (int32_t j = 0; j < kConvStateTaps; ++j) old[j] = __bfloat162float(tap[static_cast<int64_t>(j) * M::kConvChannels]);
+      const uint2 wv = *reinterpret_cast<const uint2 *>(p.conv + static_cast<int64_t>(r) * kConvKernel);
+      const auto *wh = reinterpret_cast<const __nv_bfloat16 *>(&wv);
+      for (int32_t j = 0; j < kConvKernel; ++j) cw[j] = __bfloat162float(wh[j]);
+    } else if (seg == 2) {
+      a_log = __bfloat162float(p.a_log[r]);
+      dt_bias = __bfloat162float(p.dt_bias[r]);
+    }
+  }
+  fr::hold();
+  ignis::pdl::wait();
+  float acc[kPairRows][TOK];
+  fr::start(acc);
+  Reader::accumulate(codes, p.x, M::kHidden, lane, 0, acc);
+  fr::finish(acc);
+  if (!holds) return;
+  const __nv_bfloat16 out = __float2bfloat16_rn(fr::pick(acc, lane) * scale);
+  if (!kFused || seg == 1) {
+    p.y[seg][static_cast<size_t>(t) * segment_rows<M>(seg) + r] = out;
+    return;
+  }
+  const float xt = __bfloat162float(out);
+  if (seg == 0) {
+    if constexpr (kVerify) {
+      // Every lane holds every (row, token) sum (finish's butterfly): row rr's earlier columns here.
+      const int j = t % p.columns;
+      float u[kConvStateTaps];
+      verify_conv_inputs(
+          old, j, [&](int column) { return __float2bfloat16_rn(fr::pick(acc, rr * TOK + t - j + column) * scale); }, u);
+      *conv_out<M>(p.q, p.k, p.v, t, r) = conv_token(cw, u, xt);
+      p.conv_record[static_cast<size_t>(t) * M::kConvChannels + r] = out;
+      (void)tap;  // the commit's fold writes the taps
+    } else {
+      *conv_out<M>(p.q, p.k, p.v, t, r) = conv_token(cw, old, xt);
+      shift_taps<M>(tap, old, out);
+    }
+  } else if (seg == 2) {
+    p.g[t * M::kValueHeads + r] = gate_g(xt, dt_bias, a_log);
+  } else {
+    p.beta[t * M::kValueHeads + r] = gate_beta(xt);
+  }
+}
+
+// GitHub #881: the projections on the six-bit form.
+template <class M, bool kFused, int TOK, bool kVerify = false>
+__global__ void __launch_bounds__(kPairThreads) proj_paired_f6_kernel(const __grid_constant__ ProjArgs p) {
+  proj_paired_body<F6Reader, M, kFused, TOK, kVerify>(p);
 }
 
 // ---- the unfused convolution and gated norm ---------------------------------------------------
@@ -586,32 +689,96 @@ __global__ void __launch_bounds__(kPairThreads) out_paired_kernel(const __grid_c
   p.y[static_cast<size_t>(t) * M::kHidden + r] = __float2bfloat16_rn(fr::pick(acc, lane) * scale);
 }
 
+// GitHub #881: out_paired_kernel's code on the six-bit form, through its Reader.
+template <class Reader, class M, int TOK>
+__device__ __forceinline__ void out_paired_body(const OutArgs &p) {
+  namespace fr = ignis::fp8_rows;
+  static_assert(M::kHidden % (kPairRows * kPairWarps) == 0, "the paired CTAs are whole");
+  if (p.release) ignis::pdl::launch_dependents();
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  const int first = (static_cast<int>(blockIdx.x) * kPairWarps + static_cast<int>(threadIdx.x >> 5)) * kPairRows;
+  constexpr int kBatch = fr::batch_chunks(kPairRows, M::kOutChunks);
+  const uint8_t *rows_at[kPairRows];
+#pragma unroll
+  for (int i = 0; i < kPairRows; ++i) rows_at[i] = p.w.codes + static_cast<size_t>(first + i) * Reader::row_bytes(M::kValueWidth);
+  // The first batch before the producer wait, the rest after it (the codes are not the producer's).
+  typename Reader::Chunk codes[kPairRows][kBatch];
+  Reader::load(rows_at, M::kValueWidth, lane, 0, codes);
+  const bool holds = lane < kPairRows * TOK;
+  const int rr = holds ? lane / TOK : 0;
+  const int t = lane - rr * TOK;
+  const int r = first + rr;
+  const float scale = __bfloat162float(p.w.scales[r]);
+  fr::hold();
+  ignis::pdl::wait();
+  float acc[kPairRows][TOK];
+  fr::start(acc);
+  Reader::accumulate(codes, p.x, M::kValueWidth, lane, 0, acc);
+#pragma unroll
+  for (int j0 = kBatch; j0 < M::kOutChunks; j0 += kBatch) {
+    Reader::load(rows_at, M::kValueWidth, lane, j0, codes);
+    fr::hold();
+    Reader::accumulate(codes, p.x, M::kValueWidth, lane, j0, acc);
+  }
+  fr::finish(acc);
+  if (!holds) return;
+  p.y[static_cast<size_t>(t) * M::kHidden + r] = __float2bfloat16_rn(fr::pick(acc, lane) * scale);
+}
+
+// GitHub #881: the out projection on the six-bit form.
+template <class M, int TOK>
+__global__ void __launch_bounds__(kPairThreads) out_paired_f6_kernel(const __grid_constant__ OutArgs p) {
+  out_paired_body<F6Reader, M, TOK>(p);
+}
+
 // The paired kernels of a call of `rows` lanes (1..kMaxLanes).
 using ProjKernel = void (*)(ProjArgs);
 using OutKernel = void (*)(OutArgs);
 
+// GitHub #881: whether the model M's projections take the six-bit form (its widths at most 4096
+// columns, ignis_f6_linear.h): Qwen4-35B-A3B's; the six-bit twins exist at its dimensions only.
+template <class M>
+constexpr bool kSixBit = M::kHidden <= 4096 && M::kValueWidth <= 4096;
+
 template <class M, int TOK>
-ProjKernel proj_paired_of(bool fused) {
+ProjKernel proj_paired_of(bool fused, bool f6) {
+  if constexpr (kSixBit<M>) {
+    if (f6) return fused ? proj_paired_f6_kernel<M, true, TOK> : proj_paired_f6_kernel<M, false, TOK>;
+  }
   return fused ? proj_paired_kernel<M, true, TOK> : proj_paired_kernel<M, false, TOK>;
 }
 
+// `f6` (GitHub #881): the six-bit form's kernels.
 template <class M>
-ProjKernel proj_paired(bool fused, int32_t rows) {
+ProjKernel proj_paired(bool fused, int32_t rows, bool f6) {
   switch (rows) {
-  case 1: return proj_paired_of<M, 1>(fused);
-  case 2: return proj_paired_of<M, 2>(fused);
-  case 3: return proj_paired_of<M, 3>(fused);
-  case 4: return proj_paired_of<M, 4>(fused);
-  case 5: return proj_paired_of<M, 5>(fused);
-  case 6: return proj_paired_of<M, 6>(fused);
-  case 7: return proj_paired_of<M, 7>(fused);
-  default: return proj_paired_of<M, 8>(fused);
+  case 1: return proj_paired_of<M, 1>(fused, f6);
+  case 2: return proj_paired_of<M, 2>(fused, f6);
+  case 3: return proj_paired_of<M, 3>(fused, f6);
+  case 4: return proj_paired_of<M, 4>(fused, f6);
+  case 5: return proj_paired_of<M, 5>(fused, f6);
+  case 6: return proj_paired_of<M, 6>(fused, f6);
+  case 7: return proj_paired_of<M, 7>(fused, f6);
+  default: return proj_paired_of<M, 8>(fused, f6);
   }
 }
 
 // A verify call's paired projections (fused) of `rows` tokens, 2..kMaxTokens (verify_chain_admits).
 template <class M>
-ProjKernel proj_paired_verify(int32_t rows) {
+ProjKernel proj_paired_verify(int32_t rows, bool f6) {
+  if constexpr (kSixBit<M>) {
+    if (f6) {
+    switch (rows) {
+    case 2: return proj_paired_f6_kernel<M, true, 2, true>;
+    case 3: return proj_paired_f6_kernel<M, true, 3, true>;
+    case 4: return proj_paired_f6_kernel<M, true, 4, true>;
+    case 5: return proj_paired_f6_kernel<M, true, 5, true>;
+    case 6: return proj_paired_f6_kernel<M, true, 6, true>;
+    case 7: return proj_paired_f6_kernel<M, true, 7, true>;
+    default: return proj_paired_f6_kernel<M, true, 8, true>;
+    }
+    }
+  }
   switch (rows) {
   case 2: return proj_paired_kernel<M, true, 2, true>;
   case 3: return proj_paired_kernel<M, true, 3, true>;
@@ -624,7 +791,21 @@ ProjKernel proj_paired_verify(int32_t rows) {
 }
 
 template <class M>
-OutKernel out_paired(int32_t rows) {
+OutKernel out_paired(int32_t rows, bool f6) {
+  if constexpr (kSixBit<M>) {
+    if (f6) {
+    switch (rows) {
+    case 1: return out_paired_f6_kernel<M, 1>;
+    case 2: return out_paired_f6_kernel<M, 2>;
+    case 3: return out_paired_f6_kernel<M, 3>;
+    case 4: return out_paired_f6_kernel<M, 4>;
+    case 5: return out_paired_f6_kernel<M, 5>;
+    case 6: return out_paired_f6_kernel<M, 6>;
+    case 7: return out_paired_f6_kernel<M, 7>;
+    default: return out_paired_f6_kernel<M, 8>;
+    }
+    }
+  }
   switch (rows) {
   case 1: return out_paired_kernel<M, 1>;
   case 2: return out_paired_kernel<M, 2>;
@@ -637,8 +818,8 @@ OutKernel out_paired(int32_t rows) {
   }
 }
 
-bool fp8_shaped(const Linear &l, int32_t rows, int32_t cols) {
-  return l.data != nullptr && l.format == WeightFormat::Fp8RowScale && l.rows == rows && l.cols == cols &&
+bool fp8_shaped(const Linear &l, int32_t rows, int32_t cols, WeightFormat format) {
+  return l.data != nullptr && l.format == format && l.rows == rows && l.cols == cols &&
          (reinterpret_cast<std::uintptr_t>(l.data) & 15U) == 0;
 }
 
@@ -649,13 +830,16 @@ bool launched(cudaError_t err, const char *what) {
   return false;
 }
 
-// Whether `g` is the model M's and `w` its five FP8 projections.
+// Whether `g` is the model M's and `w` its five FP8 projections (GitHub #881: or all five in the
+// six-bit form).
 template <class M>
 bool model_shaped(const Geometry &g, const GdnWeights &w) {
+  const WeightFormat f = w.in_proj_qkv.format;
   return g.hidden == M::kHidden && g.gdn_value_heads == M::kValueHeads &&
-         fp8_shaped(w.in_proj_qkv, M::kConvChannels, M::kHidden) && fp8_shaped(w.in_proj_z, M::kValueWidth, M::kHidden) &&
-         fp8_shaped(w.in_proj_a, M::kValueHeads, M::kHidden) && fp8_shaped(w.in_proj_b, M::kValueHeads, M::kHidden) &&
-         fp8_shaped(w.out_proj, M::kHidden, M::kValueWidth);
+         (f == WeightFormat::Fp8RowScale || (f == WeightFormat::F6RowScale && kSixBit<M>)) &&
+         fp8_shaped(w.in_proj_qkv, M::kConvChannels, M::kHidden, f) &&
+         fp8_shaped(w.in_proj_z, M::kValueWidth, M::kHidden, f) && fp8_shaped(w.in_proj_a, M::kValueHeads, M::kHidden, f) &&
+         fp8_shaped(w.in_proj_b, M::kValueHeads, M::kHidden, f) && fp8_shaped(w.out_proj, M::kHidden, M::kValueWidth, f);
 }
 
 // run_decode at the model M's dimensions.
@@ -711,7 +895,8 @@ int32_t run_decode_dims(const Geometry &g, const State &state, const GdnWeights 
     pa.beta = beta;
     pa.release = route.pdl;
     // The projections launch plainly (gdn_decode.h): they start once everything before them is done.
-    const cudaError_t proj_err = ignis::pdl::launch(proj_paired<M>(route.fused, rows),
+    const bool f6 = w.in_proj_qkv.format == WeightFormat::F6RowScale;  // GitHub #881
+    const cudaError_t proj_err = ignis::pdl::launch(proj_paired<M>(route.fused, rows, f6),
                                                     dim3(M::kProjRows / (kPairRows * kPairWarps)), dim3(kPairThreads),
                                                     0, stream, false, pa);
     if (!launched(proj_err, "the projections")) return -1;
@@ -761,7 +946,7 @@ int32_t run_decode_dims(const Geometry &g, const State &state, const GdnWeights 
     }
     // The out projection releases nothing (gdn_decode.h): what follows starts once it is done.
     OutArgs oa{fp8_rows(w.out_proj), normed, rows, static_cast<__nv_bfloat16 *>(y), false};
-    const cudaError_t out_err = ignis::pdl::launch(out_paired<M>(rows), dim3(M::kHidden / (kPairRows * kPairWarps)),
+    const cudaError_t out_err = ignis::pdl::launch(out_paired<M>(rows, f6), dim3(M::kHidden / (kPairRows * kPairWarps)),
                                                    dim3(kPairThreads), 0, stream, route.pdl, oa);
     if (!launched(out_err, "the out projection")) return -1;
     return 0;
@@ -823,7 +1008,8 @@ int32_t run_verify_dims(const Geometry &g, const State &state, const GdnWeights 
     pa.columns = batch.tokens;
     pa.conv_record = reinterpret_cast<__nv_bfloat16 *>(layer_at(record.gdn_conv));
     // Plainly, as run_decode's (gdn_decode.h).
-    const cudaError_t proj_err = ignis::pdl::launch(proj_paired_verify<M>(rows),
+    const bool f6 = w.in_proj_qkv.format == WeightFormat::F6RowScale;  // GitHub #881
+    const cudaError_t proj_err = ignis::pdl::launch(proj_paired_verify<M>(rows, f6),
                                                     dim3(M::kProjRows / (kPairRows * kPairWarps)), dim3(kPairThreads),
                                                     0, stream, false, pa);
     if (!launched(proj_err, "the verify projections")) return -1;
@@ -848,7 +1034,7 @@ int32_t run_verify_dims(const Geometry &g, const State &state, const GdnWeights 
     if (!launched(err, "the verify recurrence")) return -1;
 
     OutArgs oa{fp8_rows(w.out_proj), qkv, rows, static_cast<__nv_bfloat16 *>(y), false};  // releases nothing
-    const cudaError_t out_err = ignis::pdl::launch(out_paired<M>(rows), dim3(M::kHidden / (kPairRows * kPairWarps)),
+    const cudaError_t out_err = ignis::pdl::launch(out_paired<M>(rows, f6), dim3(M::kHidden / (kPairRows * kPairWarps)),
                                                    dim3(kPairThreads), 0, stream, route.pdl, oa);
     if (!launched(out_err, "the verify out projection")) return -1;
     return 0;
@@ -872,7 +1058,7 @@ int32_t run_decode(const Geometry &g, const State &state, const GdnWeights &w, c
   if (!decode_chain_admits(g, w, batch)) {
     fn_set_error("gdn decode chain: a call of 1.." + std::to_string(kMaxLanes) +
                  " lanes of one token, no verify records, " + kFlashNextHeads.model + "'s or " + kQwen4Heads.model +
-                 "'s hidden and value heads and FP8 projections only");
+                 "'s hidden and value heads and FP8 (or six-bit) projections only");
     return -1;
   }
   if (x == nullptr || y == nullptr || state.conv == nullptr || state.recurrent == nullptr || state.slots <= 0) {
@@ -911,7 +1097,7 @@ int32_t run_verify(const Geometry &g, const State &state, const GdnWeights &w, c
     fn_set_error("gdn verify chain: a verify call of 1.." + std::to_string(kMaxLanes) + " lanes of " +
                  std::to_string(kMinRecordColumns) + " or more columns in at most " + std::to_string(kMaxTokens) +
                  " rows with its records, " + kFlashNextHeads.model + "'s or " + kQwen4Heads.model +
-                 "'s hidden and value heads and FP8 projections only");
+                 "'s hidden and value heads and FP8 (or six-bit) projections only");
     return -1;
   }
   if (x == nullptr || y == nullptr || state.conv == nullptr || state.recurrent == nullptr || state.slots <= 0 ||
