@@ -8,16 +8,17 @@
 //! The control is the same load with BF16 activations: each cut is held to the
 //! served 2,048-token one under both loads, and wherever the BF16 load holds
 //! the bits the FP8 one must too, on BF16 KV. On the served `hq-e8-2b` KV the
-//! comparison is printed only: a chunk attends to its own rows' keys as it
-//! computed them and to an earlier chunk's as the cache holds them, quantized,
-//! so a prompt's cuts move its bits there whatever its activations (#880's
-//! first run: every cut moved the last logits and the state on both loads).
-//! The cuts are whole 64-token GDN chunks of
-//! more than the GEMV's 8 rows, every row on the same side of the attention's
-//! dense threshold as in the served cut, so the BF16 load's bits are expected
-//! to hold on each (printed, and at least one must, or the comparison has no
-//! power); a cut of under 512 rows took BF16 activations before the review,
-//! FP8 within the served cut. A cut off the GDN's 64-token grid is printed
+//! comparison is printed only: a chunk's attention reads its own rows' keys as
+//! it computed them (qsa.cu's `fresh_k`) and an earlier chunk's as the cache
+//! holds them, quantized, so a prompt's cuts move its bits there whatever its
+//! activations (2026-12-07: every cut moved the last logits and the state on
+//! both loads). The cuts are whole 64-token GDN chunks of more than the GEMV's
+//! 8 rows, every row on the same side of the attention's dense threshold as in
+//! the served cut; at least one must hold the BF16 load's bits, or the
+//! comparison has no power. On 2026-12-07 a reused prefix of 1,408 tokens did,
+//! on both loads (with spans of 384 and 128 rows, which took BF16 activations
+//! before the review, FP8 within the served cut); 256-token spans did not, on
+//! either load (another cause than the activations, not looked for). A cut off the GDN's 64-token grid is printed
 //! only: the recurrence's chunks move there with BF16 activations too, and a
 //! chunk of 8 tokens or fewer, which keeps BF16 activations (the GEMV's rows,
 //! another route under BF16 activations as well), puts a cut off that grid.

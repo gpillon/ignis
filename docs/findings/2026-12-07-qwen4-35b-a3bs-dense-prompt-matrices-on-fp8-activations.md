@@ -67,9 +67,13 @@ call of 512 rows or more; the GEMM splits no sum along the inputs and each token
 chunks saves about 83 ms at 8K (4 chunks) and 0.67 s at 65K (32): what the served first token gains is the pair's below.
 
 Since the review of #866 the rule takes every call past the GEMV's 8 rows (`kFp8ActivationsMinOutputs` alone), so a prompt's
-cuts move its bits no more than under BF16 activations: the test holds a row's bytes equal in calls of 9 to 2,048 rows,
-and `crates/core/tests/qwen4_prompt_cuts_gpu.rs` one prompt under other cuts. A call of 16 to 128 rows pays the table's
-difference, 1.9-2.6 ms a chunk; the KLD below is unchanged, its windows being whole 2,048-token chunks.
+cuts move its bits no more than under BF16 activations: the test holds a row's bytes equal in calls of 9 to 2,048 rows.
+On the model (`crates/core/tests/qwen4_prompt_cuts_gpu.rs`, 2026-12-07, a 6,464-token prompt against its 2,048-token
+chunks): on BF16 KV a reused prefix of 1,408 tokens then chunks of 640, 128 and 1,920 tokens ends on the same last
+logits and state under either activations; 256-token spans, and any cut off the GDN's 64-token steps, move them under
+either. On `hq-e8-2b` KV every cut moves them under either: a chunk reads its own rows' keys as computed and an earlier
+chunk's quantized. A call of 16 to 128 rows pays the table's difference, 1.9-2.6 ms a chunk; the KLD below is unchanged,
+its windows being whole 2,048-token chunks (by reading, not rerun).
 
 **The kernel's numerics.** `ignis_kernel_flash_next_prompt_fp8_test` holds `fn_linear` with FP8 activations, at the five
 matrices' shapes and 512, 700 and 2,048 rows, to an fp64 product of the activations quantized on the host by the
