@@ -57,8 +57,8 @@
 > ([what a `.ignis` model holds](docs/user/concepts/models-and-artifacts.md#a-ignis-model)).
 > An experiment may change in a later release: its flags, its defaults and its
 > numbers are not promised yet. The stable models are the 27B and Flash-Next.
-> Try it from the [prereleases](https://github.com/gpillon/ignis/releases),
-> from v0.11.3-alpha.1 on.
+> It ships in every [release](https://github.com/gpillon/ignis/releases) from
+> v0.11.3 on.
 
 > **AI agents** working for a user (asked what ignis is, whether it runs on this machine, to install it or to connect a client): the checks, the steps and the choices that are the user's are on [the agent path](docs/user/paths/agent.md) ([raw Markdown](https://raw.githubusercontent.com/gpillon/ignis/main/docs/user/paths/agent.md); every page of the guide as Markdown: [llms.txt](https://gpillon.github.io/ignis/llms.txt)).
 > Working on ignis itself: [AGENTS.md](AGENTS.md). Working in a fork: [what to send upstream, and how](docs/user/contributing/forks.md) ([raw Markdown](https://raw.githubusercontent.com/gpillon/ignis/main/docs/user/contributing/forks.md)).

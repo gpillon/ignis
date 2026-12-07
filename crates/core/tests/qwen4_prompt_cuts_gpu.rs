@@ -23,7 +23,7 @@
 //! chunk of 8 tokens or fewer, which keeps BF16 activations (the GEMV's rows,
 //! another route under BF16 activations as well), puts a cut off that grid.
 //!
-//! Machine-local: `F:/ai/models/Qwen4-35B-A3B-ignis/` (or `IGNIS_QWEN4_DIR`).
+//! Machine-local: the directory `IGNIS_QWEN4_DIR` names (`make`: the owner's).
 //! The real artifact is on the owner's machine only, so CI cannot have it,
 //! and the option runs on a card of compute capability 12.0. Explicit GPU
 //! profile (ADR 0006): outside `IGNIS_GPU_PROFILE=1` a missing artifact or GPU
