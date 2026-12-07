@@ -14,22 +14,18 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::PathBuf;
-
 use ignis_core::flash_next::writing::ForcedStep;
-use ignis_core::flash_next::{artifact_in, EngineOptions, FlashNextEngine, RoundLogits};
+use ignis_core::flash_next::{artifact_in, qwen4_dir, EngineOptions, FlashNextEngine, RoundLogits};
 use ignis_core::gpu_profile;
 use ignis_core::kv_format::KvFormat;
 use ignis_core::speculation::{FlashNextSpeculation, SpeculativeBackend};
 
-const MODEL_DIR: &str = "F:/ai/models/Qwen4-35B-A3B-ignis";
 const TOKENS: usize = 24;
 const DRAFT_TOKENS: u32 = 3;
 
 /// A load of two lanes, with `speculation` or without; None with a skip.
 fn engine(kv_format: KvFormat, speculation: Option<FlashNextSpeculation>) -> Option<FlashNextEngine> {
-    let dir = std::env::var_os("IGNIS_QWEN4_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from);
-    let path = artifact_in(&dir);
+    let path = artifact_in(&qwen4_dir());
     if !path.exists() {
         gpu_profile::skip_or_fail(&format!("no artifact at {}", path.display()));
         return None;

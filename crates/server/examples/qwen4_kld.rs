@@ -33,7 +33,6 @@
 //! the card (14 GiB of expert cache, `--expert-cache-gib`) as the prompt
 //! route's runs held them on the RTX 5090.
 
-use std::path::PathBuf;
 use std::time::Instant;
 
 use ignis_artifact::packer::{sidecar_path, QWEN4_35B_A3B_ARTIFACT_FILE_NAME};
@@ -42,11 +41,9 @@ use ignis_bench::flash_next::references::{ConverterRecord, ReferenceSet};
 use ignis_bench::flash_next::{g1, run_set, run_set_writing, RowSink, SpanLogits, WritingRounds, WritingStep};
 use ignis_bench::oracle::Fixture;
 use ignis_core::flash_next::writing::{ForcedStep, ForcedWalk};
-use ignis_core::flash_next::{EngineOptions, FlashNextEngine};
+use ignis_core::flash_next::{qwen4_dir, EngineOptions, FlashNextEngine};
 use ignis_core::kv_format::KvFormat;
 use ignis_core::speculation::{FlashNextSpeculation, SpeculativeBackend};
-
-const MODEL_DIR: &str = "F:/ai/models/Qwen4-35B-A3B-ignis";
 
 /// The longest window a set holds (`long8192`), and the room past it a verify
 /// round's columns write.
@@ -193,7 +190,7 @@ fn main() {
         eprintln!("qwen4_kld: {e}");
         std::process::exit(2);
     });
-    let dir = std::env::var_os("IGNIS_QWEN4_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from);
+    let dir = qwen4_dir();
     let artifact = dir.join(QWEN4_35B_A3B_ARTIFACT_FILE_NAME);
     let references = dir.join("references");
     let work = dir.join("work").join("converter.json");
