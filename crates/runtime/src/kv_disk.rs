@@ -136,7 +136,8 @@ pub struct DiskIdentity {
     /// The KV format's ABI code.
     pub kv_format: i32,
     pub layout_version: u32,
-    /// The drafter bound at load, as `backend:draft_tokens:head`, or empty.
+    /// The drafter bound at load, as `backend:draft_tokens:head`, with `:<file hash>`
+    /// where the drafter is a file of its own (GitHub #870), or empty.
     pub drafter: String,
     pub sidecar_sha256: Option<[u8; 32]>,
     /// The RoPE scaling's four parameters, as bits.
@@ -158,7 +159,9 @@ impl DiskIdentity {
             kv_format: blob.kv_format.abi_code(),
             layout_version: blob.layout_version,
             drafter: blob.drafter.map_or_else(String::new, |d| {
-                format!("{}:{}:{}", d.backend().as_str(), d.draft_tokens(), d.proposal_head().as_str())
+                let spelled = format!("{}:{}:{}", d.backend().as_str(), d.draft_tokens(), d.proposal_head().as_str());
+                // GitHub #870: a drafter that is a file of its own names the file.
+                blob.drafter_file.map_or(spelled.clone(), |file| format!("{spelled}:{file}"))
             }),
             sidecar_sha256,
             rope_scaling: [
@@ -1016,6 +1019,33 @@ mod tests {
         other.key[0] ^= 1;
         let read = FileHeader::decode(&other.encode().unwrap()).unwrap();
         assert_eq!(read.check(&load, &expected), Err(Refusal::NotTheBlob("match key")));
+    }
+
+    /// GitHub #870: a file belongs to one drafter file. Written under one
+    /// file of DFlash2's drafter, a load of a rebuilt one refuses it by the
+    /// drafter; the same file restores it.
+    #[test]
+    fn a_file_of_a_rebuilt_drafter_file_is_refused_by_the_drafter() {
+        use ignis_core::speculation::FlashNextSpeculation;
+        use ignis_core::{ArtifactHash, KvFormat, RopeScaling, SpeculativeBackend};
+        let of = |file: u8| {
+            let blob = BlobIdentity::of_flash_next_load(
+                ArtifactHash::from_bytes([3; 32]),
+                KvFormat::HqE8_2b,
+                Some(FlashNextSpeculation::new(SpeculativeBackend::Dflash2, 7, 0).unwrap()),
+                Some(ArtifactHash::from_bytes([file; 32])),
+                0x103,
+            );
+            DiskIdentity::of_load("qwen4-35b-a3b", &blob, RopeScaling::default(), None)
+        };
+        let (old, rebuilt) = (of(1), of(2));
+        assert_eq!(old.drafter, "dflash2:7:full:0101010101010101");
+        let mut written = header(8192, 4096);
+        written.identity = old.clone();
+        let read = FileHeader::decode(&written.encode().unwrap()).unwrap();
+        let expected = FileHeader { identity: rebuilt.clone(), ..written.clone() };
+        assert_eq!(read.check(&rebuilt, &expected), Err(Refusal::Foreign("drafter")));
+        assert_eq!(read.check(&old, &written), Ok(()));
     }
 
     /// GitHub #622: a file belongs to one drafter. Written by a DFlash2 load
