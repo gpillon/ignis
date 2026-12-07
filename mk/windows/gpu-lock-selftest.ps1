@@ -460,14 +460,21 @@ try {
         "cargo test -p ignis-artifact --features cuda --test layer_reference_real -- --list $off")
     # The calls of the stages that need the card: none may run without the lock.
     function Get-LockedCalls { @($calls | Where-Object { $_ -like 'kernel -Test*' -or ($_ -like '* --ignored*' -and $_ -notlike '* --list *') }) }
-    # A run's output as cargo prints it, E| lines on its stderr: two binaries, one with two
-    # tests whose first loads twice, once in the middle of its line.
+    # A run's output as cargo prints it, E| lines on its stderr: three binaries, one with two
+    # tests whose first loads twice, once in the middle of its line, one whose test runs itself
+    # again in a child process (its own `test` line and `test result:` inside the parent's
+    # test, as attention_set_cost_gpu's do) and loads once in the child and once after it.
     $transcript = "$tmp\transcript.txt"
     $load = 'ignis.gpu_profile.load: artifact=m.ninfer device_bytes=1 host_mapped_bytes=0 fp8_bytes=0 tensors=1'
     Set-Content -Path $transcript -Encoding ascii -Value @(
         'E|     Running tests\a_gpu.rs (target\x86_64-pc-windows-msvc\debug\deps\a_gpu-0123456789abcdef.exe)',
         'O|running 2 tests', "O|test a_first ... $load seconds=1.500", "E|$load seconds=2.250", 'O|ok', 'O|test a_second ... ok',
         'O|test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.75s',
+        'E|     Running tests\b_gpu.rs (target\x86_64-pc-windows-msvc\debug\deps\b_gpu-00112233445566aa.exe)',
+        'O|running 1 test', 'O|test b_child ... ', 'O|running 1 test', "O|test b_child ... $load seconds=4.000", 'O|ok',
+        'O|test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 4.00s',
+        "E|$load seconds=1.000", 'O|ok',
+        'O|test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.00s',
         'E|     Running unittests src\lib.rs (target\x86_64-pc-windows-msvc\debug\deps\ignis_core-fedcba9876543210.exe)',
         'O|running 0 tests', 'O|test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s',
         'E|   Doc-tests ignis_core', 'O|test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s')
@@ -484,6 +491,10 @@ try {
         Assert-Says "profile, a pass" "GPU profile: wall time per test binary"
         Assert-That ($out -match '(?m)\s2\s+2\s+3[.,]8\s+a_gpu\r?$') "profile, a pass: no row of a_gpu with 2 tests, 2 loads and 3.8 s of loads in:`n$out"
         Assert-That ($out -match '(?m)\s2\s+a_gpu: a_first\r?$' -and $out -match '(?m)\s0\s+a_gpu: a_second\r?$') "profile, a pass: the loads are not each test's own in:`n$out"
+        # The test that runs itself in a child: one test, its two loads (4 + 1 s), the one after
+        # the child's `test result:` included.
+        Assert-That ($out -match '(?m)\s1\s+2\s+5[.,]0\s+b_gpu\r?$') "profile, a pass: no row of b_gpu with 1 test, 2 loads and 5.0 s of loads in:`n$out"
+        Assert-That ($out -match '(?m)\s2\s+b_gpu: b_child\r?$') "profile, a pass: b_child's loads are not its own in:`n$out"
         Assert-That ($out -notmatch 'ignis_core \(unit tests\)') "profile, a pass: a binary that ran no test is in the summary:`n$out"
 
         Invoke-Profile @() @{ STUB_SWEEP_RC = '101' }

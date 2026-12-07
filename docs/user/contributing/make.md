@@ -133,7 +133,7 @@ and `--threshold-mib 4096` on Linux. `-Test a_test,b_test` on
 Windows and `--test a_test --test b_test` on Linux run only those `#[ignore]`d
 tests, each alone, under the lock, the preflight and the marker
 (`make gpu-profile GPU_PROFILE_ARGS='-Test a_test,b_test'`); a name that is no
-ignored test fails the run before any test runs. On Windows the profile builds
+ignored test fails the run before any test runs. From 0.11.3, on Windows the profile builds
 everything it will run before it takes the lock, `-Test` builds only the test
 files that define the named tests, and the run ends with each test binary's
 time and model loads beside the stages'. The Linux script has had no run on a real
