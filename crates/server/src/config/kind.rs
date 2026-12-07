@@ -272,6 +272,10 @@ count_kind!(
     Rounds: u32, "rounds", "round count"
 );
 count_kind!(
+    /// A count of a verify round's rows.
+    Rows: u32, "rows", "row count"
+);
+count_kind!(
     /// A count of times a waiting request was passed.
     Passes: u32, "passes", "pass count"
 );

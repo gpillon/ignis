@@ -45,26 +45,44 @@
 
 use crate::speculation::FLASH_NEXT_DEFAULT_VERIFY_ROWS;
 
-/// How a DFlash2 load's rounds choose their draft length. The rule reads one
-/// setting, the cost of a verified draft column; at 0 every round verifies
-/// the width's whole window, as before #829.
+/// How a DFlash2 load's rounds choose their draft length. The rule reads two
+/// settings, the cost of a verified draft column, at 0 every round verifying
+/// the width's whole window, as before #829, and (GitHub #869) the rows a
+/// round of several lanes is allotted within.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DraftLength {
     column_cost_milli: u32,
+    rows: u32,
 }
 
 impl DraftLength {
     /// The cost measured on the RTX 5090 (#829).
     pub const DEFAULT_COLUMN_COST_MILLI: u32 = 75;
 
+    /// The rows a round is allotted within unless a load names others
+    /// (GitHub #869): the decode route's one-launch width.
+    pub const DEFAULT_ROWS: u32 = FLASH_NEXT_DEFAULT_VERIFY_ROWS;
+
     /// The time a round's verified draft column adds, in thousandths of a
-    /// round that verifies none; 0 verifies every draft.
+    /// round that verifies none; 0 verifies every draft. Allotted within
+    /// [`Self::DEFAULT_ROWS`].
     pub const fn new(column_cost_milli: u32) -> Self {
-        Self { column_cost_milli }
+        Self { column_cost_milli, rows: Self::DEFAULT_ROWS }
+    }
+
+    /// This rule with a round's window allotted within `rows` rows
+    /// ([`DraftLength::allot`]; GitHub #869, `spec.draft_length_rows`).
+    pub const fn with_rows(self, rows: u32) -> Self {
+        Self { rows, ..self }
     }
 
     pub fn column_cost_milli(&self) -> u32 {
         self.column_cost_milli
+    }
+
+    /// The rows a round is allotted within.
+    pub fn rows(&self) -> u32 {
+        self.rows
     }
 
     /// Whether rounds verify fewer drafts than the window: off at a cost of 0.
@@ -107,18 +125,19 @@ impl DraftLength {
     ///
     /// `E_i` the tokens lane i's round commits at its chances (the module's
     /// `E`) and a verified column costing each lane's row, a lane with no
-    /// drafts too. The window keeps the round within the decode route's 8 rows
+    /// drafts too. The window keeps the round within [`DraftLength::rows`]
     /// (`lanes * (k + 1)`; a width whose one-draft round is past them takes
-    /// that one): past them a round took the tensor-core routes (ADR 0056),
+    /// that one), by default the decode route's 8 rows: past them a round took the tensor-core routes (ADR 0056),
     /// which cost the RTX 5090 about twice a round of 8, more than any draft
     /// past 8 rows commits (finding
     /// 2026-12-06-qwen4-35b-a3bs-dflash2-round-cost-by-rows-across-lanes);
     /// since GitHub #838 it runs in launches of 8 rows, about 1.8 times a
-    /// round of 8, and the bound stays at the decode route's rows until a
-    /// wider window is measured to pay. Each
+    /// round of 8, and the default stays at the decode route's rows until a
+    /// wider window is measured to pay (GitHub #869: a setting, so that it
+    /// can be). Each
     /// lane verifies its drafts up to that window: within it a draft rides a
     /// column the round computes anyway. A lane alone is allotted what
-    /// [`DraftLength::drafts`] gives it; with the rule off, or a lane whose
+    /// [`DraftLength::drafts`] gives it, within the rows; with the rule off, or a lane whose
     /// drafter stated no chance for its drafts, every lane keeps every draft.
     pub fn allot(&self, lanes: &[Proposed<'_>]) -> Vec<usize> {
         let every: Vec<usize> = lanes.iter().map(|lane| lane.drafts).collect();
@@ -144,7 +163,7 @@ impl DraftLength {
                 at
             })
             .collect();
-        let route = FLASH_NEXT_DEFAULT_VERIFY_ROWS as usize;
+        let route = self.rows as usize;
         let widest = (route / lanes.len()).saturating_sub(1).clamp(1, longest);
         let (mut best, mut best_rate) = (1, 0.0);
         for k in 1..=widest {
@@ -301,6 +320,24 @@ mod tests {
         assert_eq!(rule.allot(&[lane(&[1.0; 3]); 4]), [1; 4]);
         assert_eq!(rule.allot(&[lane(&[1.0; 2]); 5]), [1; 5]);
         assert_eq!(rule.allot(&[lane(&[1.0; 7])]), [7], "a lane alone: 8 rows at its widest");
+    }
+
+    /// GitHub #869: the rows a round is allotted within are a setting, 8 by
+    /// default (the decode route's): a wider cap lets two lanes sure of every
+    /// draft verify their whole window, a narrower one cuts a lane alone, and
+    /// at any cap a lane keeps one draft.
+    #[test]
+    fn the_rows_a_round_is_allotted_within_are_a_setting() {
+        assert_eq!(DraftLength::default().rows(), 8);
+        let wider = DraftLength::default().with_rows(16);
+        assert_eq!(wider.rows(), 16);
+        assert_eq!(wider.allot(&[lane(&[1.0; 7]), lane(&[1.0; 7])]), [7, 7]);
+        assert_eq!(wider.allot(&[lane(&[1.0; 3]); 4]), [3; 4]);
+        let narrower = DraftLength::default().with_rows(4);
+        assert_eq!(narrower.allot(&[lane(&[1.0; 7])]), [3]);
+        assert_eq!(narrower.allot(&[lane(&[1.0; 7]), lane(&[1.0; 7])]), [1, 1]);
+        assert_eq!(narrower.allot(&[lane(&[1.0; 2]); 3]), [1; 3], "one draft a lane past the cap");
+        assert_eq!(DraftLength::default().with_rows(8), DraftLength::default(), "8 is the default");
     }
 
     /// With the rule off, or a lane whose drafter stated no chance for its

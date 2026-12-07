@@ -13,7 +13,9 @@ ADR 0056 on both drafters.
   of the model's tokenizer (`tools/flash-next-mtp/draft_vocab.py`), kept as
   text in `crates/core/data/` and found by the model's id (`crates/core/src/draft_vocab.rs`). No file is
   downloaded or added beside the artifact, and the same build serves every copy of the model. A list that cannot
-  be read is refused by name at the start; a model without one (Flash-Next, the 27B) drafts over the whole head.
+  be read is refused by name at the start; a model without one (Flash-Next, the 27B) drafts over the whole head,
+  and so does a load that turns the list off (`spec.draft_vocab`, on by default, #869), so that its cost on text
+  it holds least, such as Japanese, is measured served.
 - **A draft reads the list and its own lane alone.** Nothing a draft step scores is shared state another
   conversation writes, so a conversation drafts the same whatever runs beside it and wherever it was moved
   (ADR 0110).

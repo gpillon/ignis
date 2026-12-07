@@ -744,7 +744,7 @@ config_group! {
         /// lanes verify the number of their drafters' drafts that pays for
         /// its columns at this cost over all of them, by the chance the
         /// drafter states for each, a lane alone its own, up to four lanes
-        /// within 8 rows a round (past them a round costs the RTX 5090 about
+        /// within `draft_length_rows` (8) rows a round (past 8 a round costs the RTX 5090 about
         /// 1.8 times a round of 8; from five lanes, one draft each where the
         /// row budget leaves it); `0` verifies the whole window every round. The default is the RTX 5090's measurement. A speed
         /// setting only: every length commits the target's text, a round's
@@ -768,6 +768,34 @@ config_group! {
         /// on Flash-Next it is ignored.
         draft_step_cost: Decimal = ignis_core::speculation::MTP_CHAIN_STEP_COST_MILLI, decimal(0.0, 1.0),
             EXPERT_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
+        /// Qwen4-35B-A3B's draft length (GitHub #869): the rows a round is
+        /// allotted within, 2 to 32. Each round its lanes verify, of the
+        /// windows whose rows (lanes x (drafts + 1)) stay within this many,
+        /// the one that pays at `draft_column_cost`, at least one draft each
+        /// however many lanes share the round. The default is the decode
+        /// route's 8 rows: past them a round costs the RTX 5090 about 1.8
+        /// times a round of 8, so up to four lanes stay within them whatever
+        /// the row budget. A round stays within the row budget
+        /// (`draft_rows`) too. A speed setting only: a round's width moves no
+        /// bit of a row. Read by both of Qwen4-35B-A3B's drafters where they
+        /// state a chance for their drafts (DFlash2, and the MTP head on its
+        /// draft vocabulary); with a `draft_column_cost` of `0`, and on
+        /// Flash-Next, it is ignored.
+        draft_length_rows: Rows = ignis_core::speculation::DraftLength::DEFAULT_ROWS,
+            between(2, ignis_core::speculation::FLASH_NEXT_MAX_VERIFY_ROWS as i64), EXPERT_MODELS,
+            [Visible, Patchable, ReloadRequired, Scoped];
+        /// Qwen4-35B-A3B's draft vocabulary (GitHub #829, #869): on, a draft
+        /// step of either drafter scores the head's rows of the list built
+        /// into ignis for the model, 81,878 of its 248,320 tokens; off, the
+        /// whole head, as Flash-Next drafts. The verify round reads the whole
+        /// head either way, so every committed token is the model's own
+        /// choice. Off, the MTP head states
+        /// no chance for its drafts: it drafts and verifies its whole window
+        /// every round, and the draft length's settings are ignored for it;
+        /// DFlash2 still verifies the drafts that pay. A speed setting only,
+        /// to measure the list on text it holds least, such as Japanese. On
+        /// Flash-Next, which has no list, it is ignored.
+        draft_vocab: Bool = true, NO_RULE, EXPERT_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
         /// The decode lanes: the sequences a model decodes at once. On the
         /// 27B each lane reserves its state (~233 MB with `dflash2` under
         /// hq-e8-2b) and its share of the round buffers, and takes two of the

@@ -604,6 +604,12 @@ pub struct Config {
     /// a chain step adds to a round's time, in thousandths of a round with
     /// one draft.
     pub draft_step_cost: u32,
+    /// Qwen4-35B-A3B's draft length (`--spec-draft-length-rows`, GitHub
+    /// #869): the rows a round is allotted within, 2..=32.
+    pub draft_length_rows: u32,
+    /// Qwen4-35B-A3B's draft vocabulary (`--spec-draft-vocab`, GitHub
+    /// #869): off, both drafters score the whole head.
+    pub draft_vocab: bool,
     /// The decode lanes (`--spec-decode-lanes`, GitHub #306; the 27B's too
     /// since GitHub #336), 1..=[`ignis_core::N_DECODE_LANES`], family-scoped.
     /// `None`: the model's own default
@@ -1682,6 +1688,8 @@ fn derive(
         draft_rows: s.spec.draft_rows,
         draft_column_cost: s.spec.draft_column_cost,
         draft_step_cost: s.spec.draft_step_cost,
+        draft_length_rows: s.spec.draft_length_rows,
+        draft_vocab: s.spec.draft_vocab,
         decode_lanes: s.spec.decode_lanes,
         vision,
         rope_scaling,

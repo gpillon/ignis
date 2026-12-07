@@ -573,6 +573,9 @@ beside them lends the round its longer drafts. Up to four requests at once a
 round stays within 8 rows, whatever the budget: past them a round takes about
 1.8 times the time of a round of 8 on the RTX 5090
 ([finding](../../findings/2026-12-06-qwen4-35b-a3bs-dflash2-round-cost-by-rows-across-lanes.md)).
+From 0.11.3 those 8 rows are a setting, `--spec-draft-length-rows` (2 to 32),
+for a card or a build where a wider round pays: a round stays within the row
+budget too, so a wider value counts beside a wider budget.
 From five requests on, a row budget of twice the requests or more
 (`--spec-draft-rows`, 10 at five, 16 at eight) still lets each verify one draft,
 10 to 16 rows a round, and `--spec-draft-column-cost 0` verifies every draft the
@@ -653,9 +656,8 @@ the [Monitor](../playground/monitor.md) names it beside its acceptance.
 From 0.11.3 both of Qwen4-35B-A3B's drafters score a **draft vocabulary**: a
 draft step reads the model's output head only for a list of 81,878 tokens, a
 third of its 248,320, where reading the whole head was most of what a draft step
-cost. Nothing turns it on or off: the list is built into ignis for this model, so
-it needs no download and no new file. Flash-Next and the 27B draft over the whole
-head, as before
+cost. The list is built into ignis for this model, so it needs no download and
+no new file. Flash-Next and the 27B draft over the whole head, as before
 ([ADR 0111](../../adr/0111-qwen4-35b-a3bs-drafting-head-scores-a-draft-vocabulary-built-into-the-program.md)).
 
 The list is every token of the corpus the MTP head was converted on (code and
@@ -673,6 +675,16 @@ DFlash2's, with the drafts within a few percent of the whole head's
 `ignis.runtime.flash_next_plan` line names the list (`draft vocabulary 81878 ids`
 in its `speculation` attribute), and its ids, under a megabyte, are part of the
 drafter's line of the VRAM plan.
+
+From 0.11.3 it can be turned off, to measure what it costs on text it holds
+least: `--qwen435ba3b-spec-draft-vocab false` (or `--spec-draft-vocab false`,
+which Flash-Next ignores) makes both drafters score the whole head, as before
+0.11.3, at the price of the time the list saves. The MTP head then no longer
+says how sure it is of each draft, so it drafts and verifies its whole window
+every round, and the draft length's settings are ignored for it; DFlash2 still
+verifies the drafts that pay. Greedy output is the spec-off text up to
+near-ties either way, and the start's line names no list. It is fixed for the life of the load: a change reloads the
+model.
 
 ## The row budget
 
@@ -749,21 +761,23 @@ logged for it.
   (`--qwen38-spec-backend off`), and with no backend at all, every draft
   setting is ignored: the window, the head, the draft rule and the drafter's
   two settings, the shape options, the row budget and Qwen4-35B-A3B's column
-  and step costs. A config file
+  and step costs, the draft length's rows and the draft vocabulary. A config file
   keeps them, and a `PATCH` that turns speculation off leaves them there, so
   turning it back on runs them again.
 - **An MTP head.** Beside `--spec-backend mtp`, on any model, the settings
   only DFlash2 reads are ignored: the shortlist head, the draft rule, the
-  drafter's two settings and the shape options, and the column cost and the step
-  cost but on Qwen4-35B-A3B, whose head reads both. The head's own window counts,
+  drafter's two settings and the shape options, and the column cost, the step
+  cost, the draft length's rows and the draft vocabulary but on Qwen4-35B-A3B,
+  whose head reads them all (the costs and the rows on its draft vocabulary
+  alone: with it off, the head ignores them). The head's own window counts,
   and a window past its range is still refused, except on a switch where a
   profile chose the head: `--spec-draft-tokens 10` for the 27B's DFlash2 leaves
   Qwen4-35B-A3B's head the window of its profile, and the log names the flag.
 - **The other model's drafter.** A setting only the 27B's DFlash2 reads is
   ignored on a Flash-Next or Qwen4-35B-A3B load, Qwen4-35B-A3B's DFlash2 among
   them, and on a switch to one, the row budget is ignored on the 27B, and
-  the column cost and the step cost on Flash-Next, whose head states no
-  chance.
+  the column cost, the step cost, the draft length's rows and the draft
+  vocabulary on Flash-Next, whose head states no chance and has no list.
 
 So a profile's DFlash2 settings beside `off` change nothing, and the effective
 configuration (`config print`, `GET /v1/config`) writes them as they resolved

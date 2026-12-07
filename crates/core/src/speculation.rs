@@ -1417,6 +1417,8 @@ mod tests {
         assert!((10 * mib..=16 * mib).contains(&bytes(dflash2(0))), "{}", bytes(dflash2(0)));
         assert!((179 * mib..=192 * mib).contains(&bytes(dflash2(32))), "{}", bytes(dflash2(32)));
         assert_eq!(bytes(dflash2(0).with_draft_length(DraftLength::new(0))), bytes(dflash2(0)), "captured at any cost");
+        // GitHub #869: and at any rows the draft length allots within, which picks among the windows captured.
+        assert_eq!(bytes(dflash2(0).with_draft_length(DraftLength::default().with_rows(32))), bytes(dflash2(0)), "at any rows");
         let list = crate::draft_vocab::DraftVocab::of_model("qwen4-35b-a3b", 248_320).unwrap().expect("Qwen4-35B-A3B's list");
         let head = FlashNextSpeculation::new(SpeculativeBackend::Mtp, 2, 0).unwrap();
         assert_eq!(head.with_draft_vocab(Some(list)).narrow_windows(8).collect::<Vec<_>>(), [(1, 1), (2, 1)]);
@@ -1439,6 +1441,8 @@ mod tests {
         assert_eq!(listed.mtp_chain(), MtpChain { column_cost: 0.075, step_cost: 0.066, threshold: 0.0 });
         assert_eq!(listed.with_chain_step_cost(0).mtp_chain(), MtpChain { column_cost: 0.075, step_cost: 0.0, threshold: 0.0 });
         assert_eq!(listed.with_draft_length(DraftLength::new(0)).mtp_chain(), MtpChain::default(), "every draft verified");
+        // GitHub #869: the rows a round is allotted within are the host's; the chain's stop reads the costs alone.
+        assert_eq!(listed.with_draft_length(DraftLength::default().with_rows(16)).mtp_chain(), listed.mtp_chain());
         assert_eq!(mtp.mtp_chain(), MtpChain::default(), "the whole head states no chance");
         assert_eq!(listed.with_chain_threshold(350).mtp_chain(), MtpChain { column_cost: 0.0, step_cost: 0.0, threshold: 0.35 });
         assert_eq!(mtp.with_chain_threshold(350).mtp_chain(), MtpChain::default(), "no list, no cut");
