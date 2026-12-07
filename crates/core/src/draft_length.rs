@@ -138,10 +138,12 @@ impl DraftLength {
     /// past 8 rows commits (finding
     /// 2026-12-06-qwen4-35b-a3bs-dflash2-round-cost-by-rows-across-lanes);
     /// since GitHub #838 it runs in launches of 8 rows, about 1.6 times a
-    /// round of 8 since #866's writing changes (GitHub #882), still more than
-    /// the wider window's drafts commit at one to four lanes, even on code, so
-    /// the default stays at the decode route's rows (GitHub #869: a setting,
-    /// for a card or a build where a wider window pays). Each
+    /// round of 8 since #866's writing changes (GitHub #882): every fixed
+    /// window past them commits less a unit of time at two to four lanes, even
+    /// on code, and this rule, which prices every column alike, verifies past
+    /// them more often than pays (2 to 3% slower overall replayed on #829's
+    /// rounds), so the default stays at the decode route's rows (GitHub #869:
+    /// a setting, for a card or a build where a wider window pays). Each
     /// lane verifies its drafts up to that window: within it a draft rides a
     /// column the round computes anyway. A lane alone is allotted what
     /// [`DraftLength::drafts`] gives it, within the rows; with the rule off, or a lane whose
@@ -316,7 +318,8 @@ mod tests {
     /// A round past the decode route's 8 rows cost the RTX 5090 about twice a
     /// round of 8 on the tensor-core routes, more than its drafts were
     /// measured to pay (about 1.6 times in launches of 8 since GitHub #838
-    /// and #866's writing changes, still more, GitHub #882): lanes sure of
+    /// and #866's writing changes, where this rule still loses, GitHub #882):
+    /// lanes sure of
     /// every draft under a wider budget stay at the widest
     /// window within 8 rows, and a width whose narrowest round is past them
     /// takes that one.

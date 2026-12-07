@@ -571,8 +571,8 @@ what the row budget leaves each: two requests writing prose verify one draft
 each where the budget would let them verify three, and a request writing code
 beside them lends the round its longer drafts. Up to four requests at once a
 round stays within 8 rows, whatever the budget: past them a round takes about
-1.6 times the time of a round of 8 on the RTX 5090, more than the drafts it
-adds commit at one to four requests, even on code
+1.6 times the time of a round of 8 on the RTX 5090, and a wider window every
+round writes fewer tokens a second at two to four requests, even on code
 ([finding](../../findings/2026-12-06-qwen4-35b-a3bs-dflash2-round-cost-by-rows-across-lanes.md)).
 From 0.11.3 those 8 rows are a setting, `--spec-draft-length-rows` (2 to 32),
 for a card or a build where a wider round pays: a round stays within the row
