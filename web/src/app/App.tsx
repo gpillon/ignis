@@ -46,6 +46,7 @@ import { pageWorkspaces } from "../workspace/workspaces.ts";
 import { useHasVision } from "../workspace/vision.ts";
 import { Header, type View } from "./Header.tsx";
 import { KeyPage } from "./KeyPage.tsx";
+import { StoreNotice } from "./StoreNotice.tsx";
 import { TransportNotice } from "./TransportNotice.tsx";
 import { STORED_FLAGS, useStoredFlag } from "./storedFlag.ts";
 import { useConversation } from "./useConversation.ts";
@@ -324,6 +325,7 @@ export function App() {
       />
 
       <TransportNotice />
+      <StoreNotice />
 
       {monitoring && <Monitor />}
 
