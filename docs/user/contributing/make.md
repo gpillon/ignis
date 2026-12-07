@@ -39,9 +39,28 @@ Knobs go on the command line (`make dev CUDA=0 PROFILE=dev`,
 `make dev-ui SPEC=off MAX_CONTEXT=40960`) or in an untracked `local.mk`
 (`local.mk.example`). `make config` prints what is in force.
 
-`make MODEL=image` serves the [image model](../api/images.md) from
-`F:/ai/models/ignis-image-2.1-turbo/ignis_image_2_1_turbo-v2.ninfer` (`ARTIFACT`
-names another) as `ignis-image-2.1-turbo`. It has no context, lanes, prefill
+From 0.11.3 one `local.mk` serves the whole clone: the main checkout's, which
+`make` in any worktree of it reads too (found through git's common
+directory). A worktree's own `local.mk` is read first, and the environment and
+the command line win over both, as long as each knob is set with `?=`, as
+`local.mk.example` writes them (`IGNIS_QWEN4_DIR ?= D:/models/Qwen4-35B-A3B-ignis`;
+a `:=` line would also override the environment). The paths only your machine
+knows have no default in the make files: the model directories and fixtures
+`local.mk.example` lists (`IGNIS_FLASH_NEXT_DIR`, `IGNIS_IMAGE_ARTIFACT`,
+`IGNIS_QWEN4_DIR`, ...) and `IGNIS_NINJA_DIR`, where `kernel/build.ps1` finds
+`ninja.exe` when it is not on `PATH`. Each one set is exported to every recipe,
+where the machine-local tests and the examples read it; one left unset is not,
+and a test that reads it falls back on its own. A target that starts a model
+whose artifact is a path nobody set (`make start MODEL=flash-next` with no
+`IGNIS_FLASH_NEXT_DIR`) fails at once, naming the variable and
+`local.mk.example`, before any build. `make local-env-selftest` tests the
+lookup, the exports and the refusals in a throwaway repository.
+
+`make MODEL=flash-next` serves Qwen3.8-Flash-Next from its container in the
+directory `IGNIS_FLASH_NEXT_DIR` names (`ARTIFACT` names another).
+`make MODEL=image` serves the [image model](../api/images.md) from the
+artifact `IGNIS_IMAGE_ARTIFACT` names (`ARTIFACT` names another) as
+`ignis-image-2.1-turbo`. It has no context, lanes, prefill
 chunk, speculation, KV format or vision, so `make` passes none of those flags;
 the settings every model shares (`BIND`, `API_KEY`, `IDLE_UNLOAD`, ...) apply as
 before. `make config MODEL=image` prints the server command.
@@ -139,8 +158,8 @@ files that define the named tests, and the run ends with each test binary's
 time and model loads beside the stages'. The Linux script has had no run on a real
 card yet, only its selftest on stand-ins (`mk/linux/gpu-profile-selftest.sh`).
 The Qwen4-35B-A3B tests and examples find the model in the directory
-`IGNIS_QWEN4_DIR` names, which `make` exports to every recipe (its default in
-`mk/config.mk`); a test run outside `make` sets it, or its Qwen4-35B-A3B
+`IGNIS_QWEN4_DIR` names, which `make` exports to every recipe (set in
+`local.mk`); a test run outside `make` sets it, or its Qwen4-35B-A3B
 tests skip, and fail under the profile, naming it.
 
 A change to the `Makefile` starts from

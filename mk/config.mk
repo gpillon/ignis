@@ -37,7 +37,8 @@ MODEL ?=
 # a served id that names the other model.
 MODEL_FAMILY := $(if $(filter flash-next,$(MODEL)),flash-next,$(if $(filter image,$(MODEL)),image,$(if $(filter qwen4-35b-a3b,$(MODEL)),qwen4,27b)))
 ifeq ($(MODEL_FAMILY),flash-next)
-  ARTIFACT ?= F:/ai/models/Qwen3.8-Flash-Next-ignis/qwen3_8_flash_next_trellis_a25-v2.ninfer
+  # Its container in the model directory IGNIS_FLASH_NEXT_DIR names (local.mk).
+  ARTIFACT ?= $(if $(IGNIS_FLASH_NEXT_DIR),$(IGNIS_FLASH_NEXT_DIR)/qwen3_8_flash_next_trellis_a25-v2.ninfer)
   # 262,144 tokens per lane under hq-e8-2b, the checkpoint's whole trained
   # envelope (so no YaRN): the user always keeps that context, and speed
   # never takes VRAM from the KV pool (LANES=1, below, is the one that trades); 8192-token prefill chunks amortize a
@@ -94,8 +95,9 @@ ifeq ($(MODEL_FAMILY),image)
   # chunk, speculation, KV format or vision, so none of those knobs defaults
   # to a value: they are empty, and a flag the server does not take for this
   # family is never passed. The settings every model shares (BIND, API_KEY,
-  # REQUEST_TIMEOUT, IDLE_UNLOAD, ...) are unchanged.
-  ARTIFACT ?= F:/ai/models/ignis-image-2.1-turbo/ignis_image_2_1_turbo-v2.ninfer
+  # REQUEST_TIMEOUT, IDLE_UNLOAD, ...) are unchanged. The artifact is the one
+  # IGNIS_IMAGE_ARTIFACT names (local.mk).
+  ARTIFACT ?= $(IGNIS_IMAGE_ARTIFACT)
   MAX_CONTEXT ?=
   KV_FORMAT ?=
   PREFILL_CHUNK ?=
@@ -291,11 +293,19 @@ GPU_THRESHOLD_MIB ?= 8192
 GPU_LOCK_WAIT ?= 900
 # Forwarded to the GPU profile script: -SkipKernelBuild, -SkipCargoTests, ...
 GPU_PROFILE_ARGS ?=
-# Qwen4-35B-A3B's model directory for its machine-local tests and examples,
-# exported to every recipe (the GPU profile, gpu-run): the library reads the
-# variable alone and names no machine's directory.
-IGNIS_QWEN4_DIR ?= F:/ai/models/Qwen4-35B-A3B-ignis
-export IGNIS_QWEN4_DIR
+# The paths only this machine knows: the models and fixtures the
+# machine-local tests, the examples, MODEL=flash-next and MODEL=image read, and
+# the kernel build's ninja directory. None has a default here: each is set in
+# local.mk (local.mk.example lists them), and each one set is exported to
+# every recipe (the GPU profile, gpu-run, test-machine-local). One left empty
+# is not exported, so a test that reads it falls back on its own.
+MACHINE_PATHS := IGNIS_ARTIFACT_27B IGNIS_FLASH_NEXT_DIR IGNIS_FLASH_NEXT_CHUNKS \
+  IGNIS_FLASH_NEXT_TRACES IGNIS_IMAGE_ARTIFACT IGNIS_IMAGE_ORACLE IGNIS_IMAGE_FREERUN \
+  IGNIS_QWEN4_DIR IGNIS_QWEN4_TEXTS IGNIS_SPEECH_STUDY IGNIS_NINJA_DIR
+MACHINE_PATHS_SET := $(foreach v,$(MACHINE_PATHS),$(if $(strip $($v)),$v))
+ifneq ($(MACHINE_PATHS_SET),)
+  export $(MACHINE_PATHS_SET)
+endif
 
 # Seconds `make start` waits for /v1/models to answer (a cold artifact load
 # takes a while).

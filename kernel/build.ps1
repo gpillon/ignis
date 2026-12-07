@@ -42,14 +42,15 @@ function Import-Vcvars {
 # it need not have a Visual Studio instance registered with vswhere.
 if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) { Import-Vcvars }
 
-# Ninja (standalone install, NINFER_WINDOWS_BUILD_NOTES section 10).
+# Ninja (a standalone install): on PATH, else in the directory IGNIS_NINJA_DIR
+# names, which make exports from local.mk.
 if (-not (Get-Command ninja.exe -ErrorAction SilentlyContinue)) {
-    $fallbackDir = "F:\ai\q38\tools\ninja"
-    if (Test-Path (Join-Path $fallbackDir "ninja.exe")) {
+    $fallbackDir = $env:IGNIS_NINJA_DIR
+    if ($fallbackDir -and (Test-Path (Join-Path $fallbackDir "ninja.exe"))) {
         $env:PATH = "$fallbackDir;$($env:PATH)"
         Write-Host "[ignis-kernel] ninja: fallback ($fallbackDir)"
     } else {
-        Write-Error "ninja not found in PATH or $fallbackDir"; exit 2
+        Write-Error "ninja not found on PATH$(if ($fallbackDir) { " or in $fallbackDir" }): put it on PATH, or name its directory in IGNIS_NINJA_DIR (local.mk; local.mk.example lists it)"; exit 2
     }
 }
 

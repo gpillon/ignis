@@ -693,7 +693,7 @@ const QWEN4_DIR_UNSET: &str = "<IGNIS_QWEN4_DIR unset>";
 /// place the examples and the real-artifact tests look it up; each keeps its
 /// own answer to a directory with no artifact in it. The library names no
 /// machine's directory: unset, the variable gives [`QWEN4_DIR_UNSET`], and
-/// `make` exports the owner's (`mk/config.mk`).
+/// `make` exports the machine's (`local.mk`).
 pub fn qwen4_dir() -> PathBuf {
     qwen4_dir_from(std::env::var_os("IGNIS_QWEN4_DIR"))
 }

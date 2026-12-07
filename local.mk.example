@@ -1,31 +1,63 @@
-# Per-machine Makefile overrides. Copy to local.mk (gitignored) and edit.
-# The command line and the environment still win over anything set here.
+# Per-machine Makefile settings. Copy to local.mk (gitignored) and edit: in the
+# main checkout, where every worktree of the clone reads it, or in one
+# worktree, where it wins over the main checkout's for that worktree alone.
+# Set each knob with ?=, so the command line and the environment still win
+# over anything set here (a := line would also override the environment).
 
 # Default to the CPU mock on a machine without the 5090:
-# CUDA := 0
+# CUDA ?= 0
 
 # A faster edit-compile loop:
-# PROFILE := dev
+# PROFILE ?= dev
 
-# The artifact somewhere else:
-# ARTIFACT := F:/ai/q38/ninfer-models/qwen3_8_27b_nvfp4full-v2.ninfer
+# The artifact somewhere else (whatever MODEL is: it wins over each model's own):
+# ARTIFACT ?= /path/to/models/qwen3_8_27b_nvfp4full-v2.ninfer
 
 # The uncensored (huihui-abliterated) image from the same models directory:
-# UNCENSORED := 1
+# UNCENSORED ?= 1
 
-# Another port (ninfer on 8000, say):
-# BIND := 127.0.0.1:8001
+# Another port (another engine on 8000, say):
+# BIND ?= 127.0.0.1:8001
 
 # The GPU engine (defaults: 262144 context, hq-e8-2b, dflash2 with 7 drafts):
-# SPEC :=                  # speculation off
-# DRAFT_TOKENS := 4
-# MAX_CONTEXT := 40960
+# SPEC ?= off
+# DRAFT_TOKENS ?= 4
+# MAX_CONTEXT ?= 40960
 
 # Prometheus metrics on every start: GET /metrics on their own listener
 # (no key; make metrics scrapes it) and /ui/metrics for the Playground:
-# METRICS := 1
-# METRICS_BIND := 127.0.0.1:9100   # empty = the server's 127.0.0.1:9464
+# METRICS ?= 1
+# METRICS_BIND ?= 127.0.0.1:9100   # empty = the server's 127.0.0.1:9464
 
 # Always-on server flags and logging:
-# ARGS := --reuse-kv-host-pool-bytes 0
-# LOG_LEVEL := debug
+# ARGS ?= --reuse-kv-host-pool-bytes 0
+# LOG_LEVEL ?= debug
+
+# The paths only this machine knows (MACHINE_PATHS in mk/config.mk). None has
+# a default: a target that needs one nobody set fails, naming it. Each one set
+# is exported to every recipe, where the machine-local tests and the examples
+# read it; one left unset leaves each test its own fallback. Forward slashes
+# on Windows too (D:/models/...).
+#
+# Flash-Next's model directory: MODEL=flash-next's artifact, and its tests'.
+# IGNIS_FLASH_NEXT_DIR ?= /path/to/models/Qwen3.8-Flash-Next-ignis
+# The image model's artifact (MODEL=image's and its tests'), and its tests'
+# oracle and free-run references.
+# IGNIS_IMAGE_ARTIFACT ?= /path/to/models/ignis-image-2.1-turbo/ignis_image_2_1_turbo-v2.ninfer
+# IGNIS_IMAGE_ORACLE ?= /path/to/models/ignis-image-2.1-turbo/oracle
+# IGNIS_IMAGE_FREERUN ?= /path/to/models/ignis-image-2.1-turbo/freerun
+# Qwen4-35B-A3B's model directory, for its tests and examples
+# (MODEL=qwen4-35b-a3b takes ARTIFACT=<path> on the command line).
+# IGNIS_QWEN4_DIR ?= /path/to/models/Qwen4-35B-A3B-ignis
+# The 27B artifact the 27B's GPU tests load.
+# IGNIS_ARTIFACT_27B ?= /path/to/models/qwen3_8_27b_nvfp4full-v2.ninfer
+# Test fixtures: the out-of-domain chunks Flash-Next's reference tests take
+# their questions from, its expert-residency traces, Qwen4-35B-A3B's prompt
+# token dumps (the examples), the speech study's disk (models, clips,
+# dictations).
+# IGNIS_FLASH_NEXT_CHUNKS ?= /path/to/fixtures/flash-next/chunks.json
+# IGNIS_FLASH_NEXT_TRACES ?= /path/to/fixtures/flash-next-residency-study-proxy
+# IGNIS_QWEN4_TEXTS ?= /path/to/fixtures/qwen4-taps
+# IGNIS_SPEECH_STUDY ?= /path/to/fixtures/speech-study
+# Where kernel/build.ps1 finds ninja.exe when it is not on PATH (Windows).
+# IGNIS_NINJA_DIR ?= /path/to/tools/ninja
