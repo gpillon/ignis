@@ -1888,6 +1888,12 @@ const ignis_moe_slot *ignis_residency_slot_table(ignis_residency *r, uint32_t la
   return r->dev.table + static_cast<uint64_t>(layer) * r->desc.experts * 2;
 }
 
+// No step of a device-only residency misses once every key is admitted, and only a miss writes an
+// entry (no rebalance or lend runs without a host pool: check_desc).
+int32_t ignis_residency_slots_fixed(const ignis_residency *r) {
+  return r != nullptr && r->device_only && r->admitted ? 1 : 0;
+}
+
 int32_t ignis_residency_warm_start(ignis_residency *r, const uint32_t *keys, uint32_t n,
                                    uint32_t *admitted) {
   if (r == nullptr || admitted == nullptr || (n > 0 && keys == nullptr)) return fail("residency: warm start arguments");

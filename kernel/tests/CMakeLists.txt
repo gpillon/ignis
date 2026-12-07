@@ -1311,6 +1311,18 @@ foreach(name IN ITEMS device_only pinned routed)
   target_link_libraries(ignis_kernel_residency_${name}_qwen4_test PRIVATE ignis_kernel ignis_vendor)
   add_test(NAME ignis_kernel_residency_${name}_qwen4_test COMMAND ignis_kernel_residency_${name}_qwen4_test)
 endforeach()
+# GitHub #856: OURS -- a device-only residency's fixed slot table (ignis_residency_slots_fixed), read
+# with no step: the router's own selection and the expert op on the admission's table against the
+# step they replace, on the same routing, bit for bit (ids, weights, the slots read, the
+# accumulator), eager and from a captured round, at Flash-Next's and Qwen4-35B-A3B's geometries.
+# GPU (ADR 0006: no SKIP_RETURN_CODE).
+add_executable(ignis_kernel_residency_fixed_slots_test test_residency_fixed_slots.cu)
+target_link_libraries(ignis_kernel_residency_fixed_slots_test PRIVATE ignis_kernel ignis_vendor)
+add_test(NAME ignis_kernel_residency_fixed_slots_test COMMAND ignis_kernel_residency_fixed_slots_test)
+add_executable(ignis_kernel_residency_fixed_slots_qwen4_test test_residency_fixed_slots.cu)
+target_compile_definitions(ignis_kernel_residency_fixed_slots_qwen4_test PRIVATE IGNIS_TEST_QWEN4_35B_A3B)
+target_link_libraries(ignis_kernel_residency_fixed_slots_qwen4_test PRIVATE ignis_kernel ignis_vendor)
+add_test(NAME ignis_kernel_residency_fixed_slots_qwen4_test COMMAND ignis_kernel_residency_fixed_slots_qwen4_test)
 
 # GitHub #302 (spec flash-next/04, slice S4): OURS -- the n-gram embedding's device side
 # (kernel/src/flash_next/ngram.cu) at the real geometry, against transformers'

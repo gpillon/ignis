@@ -739,6 +739,7 @@ pub fn log_vram_plan(
                 drafter_round_bytes = lines.drafter_round,
                 mixed_graphs_bytes = lines.mixed_graphs,
                 draft_length_graphs_bytes = lines.draft_length_graphs,
+                prefill_graphs_bytes = lines.prefill_graphs,
                 lane_state_bytes = lines.lane_state,
                 retained_slots_bytes = lines.retained_slots,
                 hq_residual_window_bytes = lines.hq_residual_window,
@@ -1229,6 +1230,7 @@ pub fn log_flash_next_plan(
         lanes,
         verify_round_bytes = lines.verify_round,
         draft_length_graphs_bytes = lines.draft_length_graphs,
+        prefill_graphs_bytes = lines.prefill_graphs,
         speculation,
         drafter_weights_bytes = drafter.weights,
         drafter_window_bytes = drafter.window,
@@ -2014,6 +2016,8 @@ pub(crate) fn flash_next_load(
             // The review of #810: the graph pairs the leaf captures at each width's narrower windows,
             // which its own reservations do not hold.
             draft_length_graphs: speculation.map_or(0, |s| s.draft_length_graph_bytes(lanes)),
+            // GitHub #878: the execs the leaf keeps of a prompt chunk's graph, one a shape.
+            prefill_graphs: ignis_core::vram::prefill_graph_bytes(),
             lane_state: pool_plan.lane_state_bytes + pool_plan.ngram_conv_bytes,
             retained_slots: pool_plan.retained_state_bytes,
             hq_residual_window: pool_plan.hq_residual_bytes,
@@ -3144,7 +3148,9 @@ mod tests {
                 6,
                 7,
                 14,
-                // The draft length's graphs: the Flash-Next program's alone.
+                // The draft length's graphs and the prompt chunk graphs: the
+                // Flash-Next program's alone.
+                0,
                 0,
                 8,
                 10,

@@ -135,6 +135,27 @@ impl VramMode {
     }
 }
 
+/// GitHub #878: the shapes of a prompt chunk a Flash-Next program's load
+/// keeps an exec of its graph for (`kSlots`,
+/// `kernel/src/flash_next/prefill_graph.h`): a prompt's first chunk, whose
+/// attention is dense, and every later one.
+pub const PREFILL_GRAPH_SLOTS: u32 = 2;
+/// The device memory one exec of a chunk's graph takes: the RTX 5090
+/// measured an instantiation at 2,048 tokens to take at most 8 MiB (16 MiB for
+/// the two of Qwen4-35B-A3B, 4 MiB for Flash-Next's, in the driver's 2 MiB
+/// pages), planned at half as much again since the reading moves with what
+/// the driver already holds.
+pub const PREFILL_GRAPH_EXEC_BYTES: u64 = 12 << 20;
+/// The driver's pages the line is counted in.
+pub const PREFILL_GRAPHS_PAGE_BYTES: u64 = 2 << 20;
+
+/// The plan's `prefill_graphs` line on a Flash-Next program's load: every
+/// shape's exec, in whole pages.
+pub fn prefill_graph_bytes() -> u64 {
+    (u64::from(PREFILL_GRAPH_SLOTS) * PREFILL_GRAPH_EXEC_BYTES).div_ceil(PREFILL_GRAPHS_PAGE_BYTES)
+        * PREFILL_GRAPHS_PAGE_BYTES
+}
+
 /// Every reservation the plan places before the KV pool, in bytes, in plan
 /// order (weights, workspaces, lanes, retained state). The KV pool takes
 /// what they leave.
@@ -184,11 +205,15 @@ pub struct VramLines {
     pub mixed_graphs: u64,
     /// The draft length's graphs (the review of #810): the verify graph
     /// pairs a Flash-Next program's load captures at each width's narrower
-    /// windows, at the bytes measured a verified row
+    /// windows, at the bytes measured a window and a verified row (#871)
     /// ([`crate::speculation::FlashNextSpeculation::draft_length_graph_bytes`]).
     /// 0 but on a load whose drafter states its drafts' chances: DFlash2,
     /// or the MTP head on a draft vocabulary.
     pub draft_length_graphs: u64,
+    /// The prompt chunk graphs (GitHub #878): the execs a Flash-Next
+    /// program's load keeps of a chunk's forward, one a shape
+    /// ([`prefill_graph_bytes`]). 0 on the 27B, whose chunks run eagerly.
+    pub prefill_graphs: u64,
     /// Every lane's mutable state in the sequence pool: GDN recurrent and
     /// conv state, penalty counts, the drafter's window.
     pub lane_state: u64,
@@ -212,7 +237,7 @@ pub struct VramLines {
 impl VramLines {
     /// How many lines a plan has. The arity of [`VramLines::entries`], named
     /// so a reader of the plan does not have to write the number out again.
-    pub const LINES: usize = 17;
+    pub const LINES: usize = 18;
 
     /// `(name, bytes)` in plan order; the names are the `*_bytes` fields of
     /// `ignis.runtime.vram_plan` without the suffix.
@@ -231,6 +256,7 @@ impl VramLines {
             ("drafter_round", self.drafter_round),
             ("mixed_graphs", self.mixed_graphs),
             ("draft_length_graphs", self.draft_length_graphs),
+            ("prefill_graphs", self.prefill_graphs),
             ("lane_state", self.lane_state),
             ("retained_slots", self.retained_slots),
             ("hq_residual_window", self.hq_residual_window),
@@ -692,6 +718,7 @@ mod tests {
             drafter_round: 150 * MIB,
             mixed_graphs: 0,
             draft_length_graphs: 0,
+            prefill_graphs: 0,
             lane_state: 1800 * MIB,
             retained_slots: 1800 * MIB,
             hq_residual_window: 272 * MIB,
@@ -1067,6 +1094,53 @@ mod tests {
         assert!(held + fn_arena(plan.kv_page_count + 1) > card);
     }
 
+    /// GitHub #878: the prompt chunk graphs' line is a line like any other.
+    /// On a resident load (Qwen4-35B-A3B on the RTX 5090) the KV pool, the
+    /// room for conversations, gives up its bytes, in pages rounded one way
+    /// or the other, and no more; on an offloaded one (Flash-Next) the pool
+    /// keeps its 524,288 tokens and the expert cache gives them up.
+    #[test]
+    fn the_prefill_graphs_line_is_taken_from_the_pool_and_no_more() {
+        let card = 96_000_000_000;
+        let without = plan_vram(&flash_next_at(card, 3)).expect("fits");
+        let mut request = flash_next_at(card, 3);
+        request.lines.prefill_graphs = prefill_graph_bytes();
+        let with = plan_vram(&request).expect("fits");
+        assert_eq!(with.kv_pool_policy, KvPoolPolicy::Resident);
+        assert_eq!(with.total_bytes - with.kv_pool_bytes, without.total_bytes - without.kv_pool_bytes + prefill_graph_bytes());
+        let lost = u64::from(without.kv_page_count - with.kv_page_count);
+        assert!(
+            lost == prefill_graph_bytes() / FN_PAGE_BYTES || lost == prefill_graph_bytes().div_ceil(FN_PAGE_BYTES),
+            "the pool gives up the pages the line's bytes are worth: {lost}"
+        );
+        assert_eq!(with.expert_cache_bytes, without.expert_cache_bytes, "every expert stays");
+
+        let offloaded = plan_vram(&flash_next(3)).expect("fits");
+        let mut request = flash_next(3);
+        request.lines.prefill_graphs = prefill_graph_bytes();
+        let with = plan_vram(&request).expect("fits");
+        assert_eq!(with.kv_pool_policy, KvPoolPolicy::Offloaded);
+        assert_eq!(with.kv_page_count, offloaded.kv_page_count, "the pool keeps its tokens");
+        assert_eq!(offloaded.expert_cache_bytes - with.expert_cache_bytes, prefill_graph_bytes());
+    }
+
+    /// GitHub #878: the line holds the execs a load keeps, one a shape the
+    /// leaf keeps (`kSlots`, `kernel/src/flash_next/prefill_graph.h`, read
+    /// here as text: a count changed on one side alone goes red), at an
+    /// exec's measured bytes, in whole 2 MiB pages.
+    #[test]
+    fn the_prefill_graphs_line_holds_every_shape_the_leaf_keeps() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kernel/src/flash_next/prefill_graph.h");
+        let header = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let line = header
+            .lines()
+            .find(|line| line.contains("static constexpr int32_t kSlots = "))
+            .expect("prefill_graph.h declares kSlots");
+        let slots: u32 = line.split_once(" = ").unwrap().1.trim_end_matches(';').trim().parse().unwrap();
+        assert_eq!(slots, PREFILL_GRAPH_SLOTS, "the leaf's kSlots");
+        assert_eq!(prefill_graph_bytes(), 24 * MIB);
+    }
+
     /// GitHub #329 item 2: a resident load's residency is device-only, which
     /// never stages, so the plan places no prefill staging ring and the pool
     /// takes its bytes. On a 96 GB card that is 5,826 pages more than a plan
@@ -1338,6 +1412,7 @@ mod tests {
                 "drafter_round",
                 "mixed_graphs",
                 "draft_length_graphs",
+                "prefill_graphs",
                 "lane_state",
                 "retained_slots",
                 "hq_residual_window",

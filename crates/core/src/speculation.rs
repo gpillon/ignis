@@ -293,14 +293,20 @@ pub struct FlashNextSpeculation {
     chain_threshold_milli: u32,
 }
 
-/// The device memory the draft length's graphs take (the review of #810) a
-/// row of a narrower window's pass, its pass and commit graphs together:
-/// the RTX 5090's `memory.used` after a DFlash2 load at 7 drafts and 8 lanes
-/// gained about 10 MiB for its 8 narrower windows of 37 rows at the default 8
-/// rows, and 179 MiB for its 35 of 469 rows at 32 (finding
-/// 2026-12-05-qwen4-35b-a3bs-dflash2-draft-length): 0.27 and 0.38 MiB a row,
-/// held at 0.4 MiB, so that the line covers the larger reading.
-pub const DRAFT_LENGTH_GRAPH_ROW_BYTES: u64 = (2 << 20) / 5;
+/// The device memory the draft length's graphs take (the review of #810,
+/// corrected by #871): a verify graph pair costs a base for each narrower
+/// window and a part for each row of its pass. The RTX 5090's dedicated
+/// VRAM (the WDDM counter, four starts a load, spread 0) after a DFlash2
+/// load at 7 drafts and 8 lanes grew 30 MiB for its 8 narrower windows of
+/// 37 rows at the default 8 rows, and 184 MiB for its 35 of 469 rows at 32;
+/// the MTP head on a draft vocabulary, 6 MiB for its 2 of 6 rows. One price
+/// a row fits no two of them (0.81 and 0.39 MiB), so the line is 2.8 MiB a
+/// window and 0.2 a row: 30 and 192 MiB for the two DFlash2 loads, never
+/// below the reading, and 8 MiB for the head (2 MiB over, the plan's safe
+/// side); between them it follows the same shape, rounded up to the page.
+pub const DRAFT_LENGTH_GRAPH_WINDOW_BYTES: u64 = (14 << 20) / 5;
+/// See [`DRAFT_LENGTH_GRAPH_WINDOW_BYTES`]: the part a row of a window's pass takes.
+pub const DRAFT_LENGTH_GRAPH_ROW_BYTES: u64 = (1 << 20) / 5;
 /// The driver's pages the draft length's graphs are counted in.
 pub const DRAFT_LENGTH_GRAPHS_PAGE_BYTES: u64 = 2 << 20;
 
@@ -431,11 +437,14 @@ impl FlashNextSpeculation {
 
     /// The plan's `draft_length_graphs` line at `lanes` lanes (the review of
     /// #810): the narrower windows' graph pairs, each its pass's rows
-    /// (`width * (window + 1)`) at [`DRAFT_LENGTH_GRAPH_ROW_BYTES`], in whole
+    /// (`width * (window + 1)`) at [`DRAFT_LENGTH_GRAPH_ROW_BYTES`] and a base of
+    /// [`DRAFT_LENGTH_GRAPH_WINDOW_BYTES`] a window, in whole
     /// pages of [`DRAFT_LENGTH_GRAPHS_PAGE_BYTES`]; 0 where there are none.
     pub fn draft_length_graph_bytes(&self, lanes: u32) -> u64 {
-        let rows: u64 = self.narrow_windows(lanes).map(|(width, window)| u64::from(width) * u64::from(window + 1)).sum();
-        (rows * DRAFT_LENGTH_GRAPH_ROW_BYTES).div_ceil(DRAFT_LENGTH_GRAPHS_PAGE_BYTES) * DRAFT_LENGTH_GRAPHS_PAGE_BYTES
+        let (windows, rows) = self
+            .narrow_windows(lanes)
+            .fold((0u64, 0u64), |(n, rows), (width, window)| (n + 1, rows + u64::from(width) * u64::from(window + 1)));
+        (windows * DRAFT_LENGTH_GRAPH_WINDOW_BYTES + rows * DRAFT_LENGTH_GRAPH_ROW_BYTES).div_ceil(DRAFT_LENGTH_GRAPHS_PAGE_BYTES) * DRAFT_LENGTH_GRAPHS_PAGE_BYTES
     }
 
     /// This speculation with the drafter's head on `draft_vocab` (GitHub
@@ -1401,10 +1410,9 @@ mod tests {
     /// The review of #810: the verify graph pairs a load captures at each
     /// width's narrower windows are planned, a line of the VRAM plan. The RTX
     /// 5090 measured a DFlash2 load at 7 drafts and 8 lanes to hold 12 pairs
-    /// against 4 at the default 8 rows, about 10 MiB more, and 43 against 8
-    /// at 32 rows, 179 MiB more (finding
-    /// 2026-12-05-qwen4-35b-a3bs-dflash2-draft-length): the line holds at
-    /// least that, and not far more. The MTP head on a draft vocabulary has
+    /// against 4 at the default 8 rows, and 43 against 8 at 32 rows (finding
+    /// 2026-12-05-qwen4-35b-a3bs-dflash2-draft-length); #871 measured them
+    /// to take 30 and 184 MiB: the line holds at least that, and not far more. The MTP head on a draft vocabulary has
     /// them too, at a column cost of 0 as well, which the leaf captures
     /// alike; the whole head and a test's fake drafter none.
     #[test]
@@ -1414,15 +1422,16 @@ mod tests {
         assert_eq!(dflash2(32).narrow_windows(8).count(), 43 - 8);
         let bytes = |s: FlashNextSpeculation| s.draft_length_graph_bytes(8);
         let mib = 1u64 << 20;
-        assert!((10 * mib..=16 * mib).contains(&bytes(dflash2(0))), "{}", bytes(dflash2(0)));
-        assert!((179 * mib..=192 * mib).contains(&bytes(dflash2(32))), "{}", bytes(dflash2(32)));
+        // #871: the plan is never below what the card measured (30 and 184 MiB), nor over it by a quarter.
+        assert!((30 * mib..=37 * mib).contains(&bytes(dflash2(0))), "{}", bytes(dflash2(0)));
+        assert!((184 * mib..=192 * mib).contains(&bytes(dflash2(32))), "{}", bytes(dflash2(32)));
         assert_eq!(bytes(dflash2(0).with_draft_length(DraftLength::new(0))), bytes(dflash2(0)), "captured at any cost");
         // GitHub #869: and at any rows the draft length allots within, which picks among the windows captured.
         assert_eq!(bytes(dflash2(0).with_draft_length(DraftLength::default().with_rows(32))), bytes(dflash2(0)), "at any rows");
         let list = crate::draft_vocab::DraftVocab::of_model("qwen4-35b-a3b", 248_320).unwrap().expect("Qwen4-35B-A3B's list");
         let head = FlashNextSpeculation::new(SpeculativeBackend::Mtp, 2, 0).unwrap();
         assert_eq!(head.with_draft_vocab(Some(list)).narrow_windows(8).collect::<Vec<_>>(), [(1, 1), (2, 1)]);
-        assert!(bytes(head.with_draft_vocab(Some(list))) > 0);
+        assert!((6 * mib..=8 * mib).contains(&bytes(head.with_draft_vocab(Some(list)))), "the head measured 6 MiB");
         assert_eq!(bytes(head), 0, "the whole head keeps its window");
         assert_eq!(bytes(FlashNextSpeculation::new(SpeculativeBackend::VerifyOnly, 3, 0).unwrap()), 0);
     }

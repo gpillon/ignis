@@ -102,6 +102,8 @@ fn sampling_params(params: DecodeParams) -> step::SamplingParams {
 pub struct FlashNextModel {
     model: CoreModel,
     pool: SeqPool,
+    /// GitHub #878: whether the load said its prompt chunk graphs went off.
+    prefill_graphs_off_said: std::sync::atomic::AtomicBool,
 }
 
 /// One sequence: its pool state and its n-gram hashing context, which
@@ -335,6 +337,27 @@ impl FlashNextLeaf {
     /// GitHub #811: the model thread's clock after a call that ran on the GPU
     /// ([`chain_timing`]), how long the GPU has worked, and of it how long it
     /// waited for the rounds' launches (GitHub #836).
+    /// GitHub #878: a prompt chunk whose graph failed ran eagerly, and so do
+    /// the load's later chunks (`kernel/src/flash_next/prefill_graph.h`): said
+    /// once, after the span it happened in, with why.
+    fn say_if_prefill_graphs_went_off(model: &FlashNextModel) {
+        use std::sync::atomic::Ordering;
+        if model.prefill_graphs_off_said.load(Ordering::Relaxed) {
+            return;
+        }
+        let Ok(graphs) = step::flash_next_prefill_graphs(&model.model, None) else { return };
+        if graphs.failed == 0 {
+            return;
+        }
+        model.prefill_graphs_off_said.store(true, Ordering::Relaxed);
+        // hotpath-lint-allow: once per load, after the span whose chunk's graph failed.
+        tracing::warn!(
+            name: "ignis.runtime.prefill_graphs_off",
+            reason = %graphs.off_reason,
+            "a prompt chunk's graph failed and the chunk ran eagerly; the load's later chunks run eagerly too"
+        );
+    }
+
     fn ran_on_the_gpu(model: &FlashNextModel) {
         if chain_timing::on() {
             chain_timing::lap(Part::Round);
@@ -623,6 +646,7 @@ impl FlashNextLeaf {
         )
         .map_err(|e| ("prefill", e))?;
         Self::ran_on_the_gpu(model);
+        Self::say_if_prefill_graphs_went_off(model);
         sequence.context = context;
         sequence.drafts.clear();
         if let Some(redirect) = redirect.as_deref_mut() {
@@ -762,7 +786,7 @@ impl StepLeaf for FlashNextLeaf {
                 "flash-next round graphs"
             );
         }
-        Ok(FlashNextModel { model, pool })
+        Ok(FlashNextModel { model, pool, prefill_graphs_off_said: std::sync::atomic::AtomicBool::new(false) })
     }
 
     fn release_model(&self, _model: Self::Model) {}

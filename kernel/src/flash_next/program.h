@@ -23,6 +23,7 @@
 #include "gpu_clock.h"
 #include "mtp.h"
 #include "ngram_gate.h"
+#include "prefill_graph.h"
 #include "round_inputs.h"
 #include "side_branch.h"
 
@@ -58,6 +59,13 @@ struct Drafter;
 inline constexpr uint32_t kDefaultDecodeLanes = 3;
 uint32_t max_decode_lanes();
 
+// GitHub #856: the measurement switch IGNIS_FN_FIXED_SLOTS, read at each load
+// (process_environment.h): unset or `1`, a load whose expert residency holds
+// every expert reads its fixed slot tables with no residency step; `0` runs the
+// step there as an offloaded load does, the comparison a measurement needs.
+// Throws std::invalid_argument, naming the variable, on any other value.
+bool fixed_slots_switch();
+
 // Every device reservation a Flash-Next load makes beside its weights (ADR
 // 0030), computed once from the load's arguments and allocated exactly.
 struct Sizes {
@@ -81,6 +89,10 @@ struct FlashNextModel {
   ninfer::ops::RopeFrequencies rope{};
   // Borrowed: the caller's residency outlives the model (ignis_model.h).
   ignis_residency *residency = nullptr;
+  // GitHub #856: set by finish_load when the residency's slot tables are fixed
+  // (ignis_residency_slots_fixed) and IGNIS_FN_FIXED_SLOTS does not turn it off: every call's
+  // MoE then reads them with the router's own selection and runs no residency step.
+  bool fixed_slots = false;
   // Speculation (spec flash-next/07): the load's backend (enum ignis_speculative_backend), its
   // draft tokens and row budget, and the verify round's buffers (verify.h; null without).
   int32_t speculative_backend = 0;
@@ -187,6 +199,9 @@ struct FlashNextModel {
   };
   LateRows late_rows;
   std::unique_ptr<ninfer::PinnedHostBuffer> late_rows_pinned;
+  // GitHub #878: a chunk of the full prefill width with no media, no rope delta and no drafter
+  // taps runs its forward as one graph captured for it (prefill_graph.h), on from the load.
+  PrefillGraphs prefill_graphs;
 
   // The lane-state views of the pool the decode graphs were captured
   // against (a replay reads these addresses): one indexer section per

@@ -163,6 +163,9 @@ the machine it needs.
   the artifact straight into their VRAM slots and never again copied; no
   host expert pool exists and the load needs about 9 GB of available RAM
   ([ADR 0054](../../adr/0054-a-resident-load-keeps-its-experts-only-in-vram.md)).
+  From 0.11.3 where each expert sits is fixed at load, so no layer of a
+  round or a prompt chunk looks its experts up, and the cache counts no hits
+  ([the Monitor](../playground/monitor.md)).
 - **The n-gram table**: Flash-Next also has a hashed n-gram embedding table of
   28.8 GB. It is never put on the device: rows are read from NVMe through a
   RAM cache of hot rows (1 GiB by default), or the whole table is held in RAM
@@ -235,6 +238,8 @@ so its companion is needed there as under `rtx5090`
 ([profiles](profiles.md#rtx-16gb)).
 On a card that cannot hold every expert, the rest sit in host RAM and stream,
 as Flash-Next's do, and a cache below 12 GiB is refused as Flash-Next's is.
+On a 32 GB card, which holds them all, no layer looks its experts up while it
+serves, as on Flash-Next's 96 GB card.
 
 ### The image model
 

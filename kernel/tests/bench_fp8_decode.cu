@@ -6,8 +6,10 @@
 // calls, the rate and the time the card's 1792 GB/s would take. Every call goes through the leaf's
 // entry points as a decode call of 1..8 rows reaches them (the GDN in-projection through the grouped
 // paired GEMV, not the GDN chain's fused kernel); the PLE's two projections are left out. Replays 0
-// runs each kind's call once, for a profiler.
-//   ignis_kernel_fp8_decode_bench [qwen4-35b-a3b|flash-next] [rows a call, 1..8] [replays]
+// runs each kind's call once, for a profiler. GitHub #874: `plain` launches the sized GEMV plainly
+// (ignis_fp8_linear_set_dependent(0)); without it each call is the programmatic dependent of the
+// call before it, the default.
+//   ignis_kernel_fp8_decode_bench [qwen4-35b-a3b|flash-next] [rows a call, 1..8] [replays] [plain]
 
 #include "fp8_test_common.h"
 #include "ignis_fp8_linear.h"
@@ -144,14 +146,17 @@ int main(int argc, char **argv) {
   const std::string want = argc > 1 ? argv[1] : "qwen4-35b-a3b";
   const int rows = argc > 2 ? std::atoi(argv[2]) : 1;
   const int replays = argc > 3 ? std::atoi(argv[3]) : 20;
+  const bool plain = argc > 4 && std::string(argv[4]) == "plain";
   const Model *m = nullptr;
   for (const Model &c : kModels) {
     if (want == c.name) m = &c;
   }
-  if (m == nullptr || rows < 1 || rows > IGNIS_FP8_GEMV_MAX_TOKENS || replays < 0) {
-    std::fprintf(stderr, "usage: %s [qwen4-35b-a3b|flash-next] [rows 1..%d] [replays]\n", argv[0], IGNIS_FP8_GEMV_MAX_TOKENS);
+  if (m == nullptr || rows < 1 || rows > IGNIS_FP8_GEMV_MAX_TOKENS || replays < 0 || (argc > 4 && !plain)) {
+    std::fprintf(stderr, "usage: %s [qwen4-35b-a3b|flash-next] [rows 1..%d] [replays] [plain]\n", argv[0],
+                 IGNIS_FP8_GEMV_MAX_TOKENS);
     return 2;
   }
+  ignis_fp8_linear_set_dependent(plain ? 0 : 1);
   g_timed = replays > 0;
   MOE_CUDA(cudaSetDevice(0));
   check(ignis_fp8_linear_prepare(), "prepare");
@@ -172,7 +177,8 @@ int main(int argc, char **argv) {
   DeviceBytes y0(static_cast<size_t>(rows) * widest * 4), y1(y0.bytes), y2(y0.bytes), y3(y0.bytes);
   MOE_CUDA(cudaMemset(x.p, 0x3C, x.bytes));
 
-  std::printf("%s, %d row(s) a call, %d replays\n", m->name, rows, replays);
+  std::printf("%s, %d row(s) a call, %d replays, the sized GEMV %s\n", m->name, rows, replays,
+              plain ? "launched plainly" : "a dependent");
   auto seg = [&](const Weights &w, int l, DeviceBytes &y) {
     return ignis_fp8_segment{w.layer[l].p, static_cast<uint32_t>(w.rows), y.p};
   };

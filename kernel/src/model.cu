@@ -1882,11 +1882,13 @@ std::unique_ptr<ignis_model> validate_and_bind(const struct ignis_bound_tensor *
   // IGNIS_DFLASH2_APPEND_KV_ONLY and IGNIS_DFLASH2_SMALL_T_FILL (GitHub #694: unset or `1`, `0`; each
   // call of the drafter's append and of its forward's small products reads them again,
   // kernel/src/dflash2_small_t.h); unset, those last three run their lever on a card of compute
-  // capability 12 alone (kernel/src/card_lever.h).
+  // capability 12 alone (kernel/src/card_lever.h); IGNIS_FN_FIXED_SLOTS (GitHub #856: unset or `1`,
+  // `0`; a Flash-Next program's load reads it again when it finishes, flash_next/program.h).
   bool fp8_gemv_paired = true;
   bool fp8_w8a8_tile16 = true;
   bool dflash2_append_kv_only = true;
   bool dflash2_small_t_fill = true;
+  bool fn_fixed_slots = true;
   if (!gdn_prefill_route(out.gdn_prefill_ours) ||
       !load_switch(ignis::hq_decode_attention::switch_for_load, out.hq_decode_attention) ||
       !mtp_head_linear_route(out.mtp_head_linear_ours) ||
@@ -1897,6 +1899,7 @@ std::unique_ptr<ignis_model> validate_and_bind(const struct ignis_bound_tensor *
       !load_switch(ignis::fp8_exception::w8a8_tile16, fp8_w8a8_tile16) ||
       !load_switch(ignis::dflash2_small_t::append_kv_only, dflash2_append_kv_only) ||
       !load_switch(ignis::dflash2_small_t::small_t_fill, dflash2_small_t_fill) ||
+      !load_switch(ignis::flash_next::fixed_slots_switch, fn_fixed_slots) ||
       // GitHub #715: unset, the shape policy asks, where it is `mixed`.
       !load_switch(
           [&out] { return ignis::mixed_graphs::asked(out.shape_policy.policy == ignis::round_shape::Policy::kMixed); },

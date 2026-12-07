@@ -14,6 +14,17 @@
 //            chunks a lane); and ignis_fp8_linear's and ignis_fp8_linear_swiglu's GEMV route, whose
 //            paired form, where it takes the columns, is held to the one-row form byte for byte, the
 //            paired launches counted, whatever IGNIS_FP8_GEMV_PAIRED (the 27B's switch) says.
+//   dependent (GitHub #874) the sized kernels as programmatic dependents: a producer on a created
+//            stream lets its dependent launch at entry and writes x some microseconds later, over
+//            the poison the stream wrote first; this model's decode GEMVs (the indexer's
+//            projection, q|k|v, GDN's four, o_proj, the shared expert's gate|up then down, which
+//            reads gate|up's output) read x as the one-row form does, byte for byte, 1..8 tokens,
+//            launched as dependents and plainly (ignis_fp8_linear_set_dependent), eagerly and
+//            replaying a captured graph, each output read back by a copy launched as the GEMV's
+//            own programmatic dependent, which the GEMV releases before it is done (the copy reads
+//            after its wait); and a test kernel launched as the producer's dependent
+//            that reads x before any wait sees the poison in the graph (the window the arm checks
+//            is open; eagerly the card may not open it, which the arm prints).
 //   add      (GitHub #341) the residual add on both routes against BF16(residual + the fp32
 //            linear), bit for bit.
 //   quantize (GitHub #341) a BF16 weight to the row-scale-v1 payload, every code and scale
@@ -47,6 +58,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -519,6 +531,287 @@ void quantize_arm(int rows, int cols) {
   }
 }
 
+// GitHub #874: a producer that lets its dependent launch at entry, waits `wait_ns` on the global
+// timer, then copies `n` BF16 words of `src` into `x`: a dependent that read x before its wait would
+// read the poison the stream wrote before the producer.
+__global__ void late_producer(const uint16_t *src, uint16_t *x, size_t n, unsigned long long wait_ns) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+  unsigned long long start = 0, now = 0;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(start));
+  do {
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+  } while (now - start < wait_ns);
+  for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < n; i += gridDim.x * static_cast<size_t>(blockDim.x)) {
+    x[i] = src[i];
+  }
+}
+
+// The arm's power: x's first word as a dependent sees it before any wait.
+__global__ void early_reader(const uint16_t *x, uint16_t *seen) {
+  if (threadIdx.x == 0) seen[0] = *reinterpret_cast<const volatile uint16_t *>(x);
+}
+
+constexpr unsigned long long kLateNs = 100000;  // the producer's 100 us
+
+// The GEMV's output read back by its programmatic dependent: `n` bytes of `src` into `dst`, after
+// the wait, which returns once the GEMV is done (the sized GEMV releases its dependents earlier).
+__global__ void dependent_copy(const uint8_t *src, uint8_t *dst, size_t n) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+  for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < n; i += gridDim.x * static_cast<size_t>(blockDim.x)) {
+    dst[i] = src[i];
+  }
+}
+
+// dependent_copy on `st`, as the launch before it's programmatic dependent from compute capability
+// 9.0 (`programmatic`), else plainly.
+void launch_dependent_copy(const void *src, void *dst, size_t n, cudaStream_t st, bool programmatic) {
+  cudaLaunchAttribute attr{};
+  attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr.val.programmaticStreamSerializationAllowed = 1;
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = dim3(8);
+  cfg.blockDim = dim3(256);
+  cfg.stream = st;
+  cfg.attrs = &attr;
+  cfg.numAttrs = programmatic ? 1 : 0;
+  MOE_CUDA(cudaLaunchKernelEx(&cfg, dependent_copy, static_cast<const uint8_t *>(src), static_cast<uint8_t *>(dst), n));
+}
+
+// One decode GEMV call of the arm: `run` enqueues it on a stream, reading x (and gate|up's h) and
+// writing its outputs; `outs` the buffers it writes, compared with `want`.
+struct DependentCase {
+  std::string what;
+  int cols;
+  std::function<void(int tokens, const void *x, cudaStream_t st)> run;
+  std::function<void(int tokens, const void *x)> reference;  // the one-row form, on the legacy stream
+  std::vector<std::pair<void *, std::size_t>> outs;           // bytes per token
+};
+
+void dependent_case(DependentCase &c) {
+  constexpr int kIterations = 3;
+  int device = 0, major = 0;
+  MOE_CUDA(cudaGetDevice(&device));
+  MOE_CUDA(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+  cudaStream_t st = nullptr;
+  MOE_CUDA(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  for (int tokens = 1; tokens <= IGNIS_FP8_GEMV_MAX_TOKENS; ++tokens) {
+    const std::size_t xn = static_cast<std::size_t>(tokens) * c.cols;
+    std::vector<std::unique_ptr<DeviceBytes>> src;
+    for (int i = 0; i < kIterations; ++i) {
+      std::vector<uint16_t> x(xn);
+      for (std::size_t k = 0; k < xn; ++k) x[k] = f32_to_bf16(hash_uniform(static_cast<uint32_t>(87 + 7 * i + tokens), k, 2.0f));
+      src.push_back(std::make_unique<DeviceBytes>(xn * 2));
+      upload(*src.back(), x);
+    }
+    DeviceBytes dx(xn * 2);
+    // The one-row form's bytes for each input.
+    std::vector<std::vector<std::vector<uint8_t>>> want(kIterations);
+    for (int i = 0; i < kIterations; ++i) {
+      for (auto &o : c.outs) MOE_CUDA(cudaMemset(o.first, 0xFF, o.second * tokens));
+      c.reference(tokens, src[static_cast<std::size_t>(i)]->p);
+      MOE_CUDA(cudaDeviceSynchronize());
+      for (auto &o : c.outs) want[static_cast<std::size_t>(i)].push_back(download<uint8_t>(o.first, o.second * tokens));
+    }
+    for (const int dependent : {1, 0}) {
+      ignis_fp8_linear_set_dependent(dependent);
+      for (const bool graph : {false, true}) {
+        std::vector<std::unique_ptr<DeviceBytes>> got;
+        for (int i = 0; i < kIterations; ++i) {
+          for (auto &o : c.outs) {
+            got.push_back(std::make_unique<DeviceBytes>(o.second * tokens));
+            MOE_CUDA(cudaMemset(got.back()->p, 0xFF, got.back()->bytes));
+          }
+        }
+        MOE_CUDA(cudaDeviceSynchronize());
+        if (graph) MOE_CUDA(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+        for (int i = 0; i < kIterations; ++i) {
+          MOE_CUDA(cudaMemsetAsync(dx.p, 0xFF, dx.bytes, st));
+          for (auto &o : c.outs) MOE_CUDA(cudaMemsetAsync(o.first, 0xFF, o.second * tokens, st));
+          late_producer<<<4, 256, 0, st>>>(src[static_cast<std::size_t>(i)]->as<uint16_t>(), dx.as<uint16_t>(), xn, kLateNs);
+          MOE_CUDA(cudaGetLastError());
+          c.run(tokens, dx.p, st);
+          for (std::size_t k = 0; k < c.outs.size(); ++k) {
+            DeviceBytes &g = *got[static_cast<std::size_t>(i) * c.outs.size() + k];
+            launch_dependent_copy(c.outs[k].first, g.p, g.bytes, st, major >= 9);
+          }
+        }
+        if (graph) {
+          cudaGraph_t captured = nullptr;
+          MOE_CUDA(cudaStreamEndCapture(st, &captured));
+          cudaGraphExec_t exec = nullptr;
+          MOE_CUDA(cudaGraphInstantiate(&exec, captured, 0));
+          MOE_CUDA(cudaGraphLaunch(exec, st));
+          MOE_CUDA(cudaStreamSynchronize(st));
+          MOE_CUDA(cudaGraphExecDestroy(exec));
+          MOE_CUDA(cudaGraphDestroy(captured));
+        }
+        MOE_CUDA(cudaStreamSynchronize(st));
+        bool same = true;
+        for (int i = 0; i < kIterations; ++i) {
+          for (std::size_t k = 0; k < c.outs.size(); ++k) {
+            same = same && download<uint8_t>(got[static_cast<std::size_t>(i) * c.outs.size() + k]->p,
+                                             c.outs[k].second * tokens) == want[static_cast<std::size_t>(i)][k];
+          }
+        }
+        check(same, "fp8 dependent " + c.what + " x " + std::to_string(tokens) +
+                        (dependent != 0 ? ", as a dependent" : ", launched plainly") + (graph ? " (graph)" : " (eager)") +
+                        ": the one-row form's bytes");
+      }
+    }
+    ignis_fp8_linear_set_dependent(1);
+  }
+  MOE_CUDA(cudaStreamDestroy(st));
+  std::printf("  dependent %s x 1..8 tokens: behind a late producer, as a dependent and plainly, eager and graph, "
+              "read back by its dependent, against the one-row form byte for byte\n", c.what.c_str());
+}
+
+// The window: a dependent of late_producer that reads x before any wait sees the stream's poison,
+// replaying a captured graph (the decode rounds' form). Eagerly the card may start the dependent
+// only once the producer is done (it did on the RTX 5090 under Windows, as test_flash_next_gdn's
+// probe saw): printed, not checked, so the arm's eager rows hold the bytes but not the overlap.
+void dependent_window() {
+  int device = 0, major = 0;
+  MOE_CUDA(cudaGetDevice(&device));
+  MOE_CUDA(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+  if (major < 9) {
+    std::printf("  dependent window: compute capability %d, no programmatic launch\n", major);
+    return;
+  }
+  cudaStream_t st = nullptr;
+  MOE_CUDA(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  DeviceBytes src(4096 * 2), dx(4096 * 2), seen(2);
+  MOE_CUDA(cudaMemset(src.p, 0, src.bytes));
+  for (const bool graph : {false, true}) {
+    MOE_CUDA(cudaMemset(seen.p, 0, seen.bytes));
+    MOE_CUDA(cudaDeviceSynchronize());
+    if (graph) MOE_CUDA(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    MOE_CUDA(cudaMemsetAsync(dx.p, 0xFF, dx.bytes, st));
+    late_producer<<<4, 256, 0, st>>>(src.as<uint16_t>(), dx.as<uint16_t>(), 4096, kLateNs);
+    MOE_CUDA(cudaGetLastError());
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr.val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(1);
+    cfg.blockDim = dim3(32);
+    cfg.stream = st;
+    cfg.attrs = &attr;
+    cfg.numAttrs = 1;
+    MOE_CUDA(cudaLaunchKernelEx(&cfg, early_reader, static_cast<const uint16_t *>(dx.as<uint16_t>()), seen.as<uint16_t>()));
+    cudaGraph_t captured = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    if (graph) {
+      MOE_CUDA(cudaStreamEndCapture(st, &captured));
+      MOE_CUDA(cudaGraphInstantiate(&exec, captured, 0));
+      MOE_CUDA(cudaGraphLaunch(exec, st));
+    }
+    MOE_CUDA(cudaStreamSynchronize(st));
+    if (graph) {
+      MOE_CUDA(cudaGraphExecDestroy(exec));
+      MOE_CUDA(cudaGraphDestroy(captured));
+    }
+    const uint16_t got = download<uint16_t>(seen.p, 1)[0];
+    if (graph) {
+      check(got == 0xFFFF, "fp8 dependent window (graph): a dependent that does not wait reads the poison (read " +
+                               std::to_string(got) + ")");
+    } else {
+      std::printf("  dependent window (eager): a dependent that does not wait read %s\n",
+                  got == 0xFFFF ? "the poison: the card starts it early" : "the producer's words: no early start seen");
+    }
+  }
+  MOE_CUDA(cudaStreamDestroy(st));
+}
+
+// This model's decode GEMVs, each behind a late producer.
+void dependent_shapes() {
+  const int h = kGeometry.hidden, inter = kGeometry.intermediate;
+  const bool qwen4 = h == 2048;
+  const int q = qwen4 ? 8192 : 12288, o_cols = qwen4 ? 4096 : 6144;
+  const int conv = qwen4 ? 8192 : 10240, value = qwen4 ? 4096 : 6144, heads = qwen4 ? 32 : 48;
+  dependent_window();
+  // One linear of [rows][cols] into BF16 (or fp32) y.
+  const auto linear_case = [&](const std::string &what, int rows, int cols, uint32_t f32) {
+    const Fp8Matrix m = make_fp8(static_cast<uint32_t>(7100 + rows + cols), rows, cols, 0.004f);
+    auto w = std::make_shared<DeviceBytes>(m.payload.size());
+    upload(*w, m.payload);
+    const std::size_t per = static_cast<std::size_t>(rows) * (f32 != 0 ? 4 : 2);
+    auto y = std::make_shared<DeviceBytes>(per * IGNIS_FP8_GEMV_MAX_TOKENS);
+    DependentCase c;
+    c.what = what;
+    c.cols = cols;
+    c.run = [=](int tokens, const void *x, cudaStream_t st) {
+      MOE_RC(ignis_fp8_linear(w->p, rows, cols, x, tokens, y->p, f32, st));
+    };
+    c.reference = [=](int tokens, const void *x) {
+      const ignis_fp8_segment one{w->p, static_cast<uint32_t>(rows), y->p};
+      MOE_RC(ignis_fp8_linear_grouped(&one, 1, cols, x, tokens, f32, nullptr));
+    };
+    c.outs = {{y->p, per}};
+    dependent_case(c);
+  };
+  // Segments of `rows` over `cols` in one grouped paired call.
+  const auto grouped_case = [&](const std::string &what, const std::vector<int> &rows, int cols) {
+    std::vector<std::shared_ptr<DeviceBytes>> w, y;
+    DependentCase c;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+      const Fp8Matrix m = make_fp8(static_cast<uint32_t>(7300 + 16 * i + cols), rows[i], cols, 0.004f);
+      w.push_back(std::make_shared<DeviceBytes>(m.payload.size()));
+      upload(*w.back(), m.payload);
+      y.push_back(std::make_shared<DeviceBytes>(static_cast<std::size_t>(rows[i]) * 2 * IGNIS_FP8_GEMV_MAX_TOKENS));
+      c.outs.push_back({y.back()->p, static_cast<std::size_t>(rows[i]) * 2});
+    }
+    const auto segments = [=]() {
+      std::vector<ignis_fp8_segment> s;
+      for (std::size_t i = 0; i < rows.size(); ++i) s.push_back({w[i]->p, static_cast<uint32_t>(rows[i]), y[i]->p});
+      return s;
+    };
+    const auto count = static_cast<uint32_t>(rows.size());
+    c.what = what;
+    c.cols = cols;
+    c.run = [=](int tokens, const void *x, cudaStream_t st) {
+      MOE_RC(ignis_fp8_linear_grouped_paired(segments().data(), count, cols, x, tokens, 0, st));
+    };
+    c.reference = [=](int tokens, const void *x) {
+      MOE_RC(ignis_fp8_linear_grouped(segments().data(), count, cols, x, tokens, 0, nullptr));
+    };
+    dependent_case(c);
+  };
+  linear_case("indexer [640][" + std::to_string(h) + "]", 640, h, 0);
+  grouped_case("q|k|v", {q, 512, 512}, h);
+  grouped_case("GDN", {conv, value, heads, heads}, h);
+  linear_case("o_proj [" + std::to_string(h) + "][" + std::to_string(o_cols) + "]", h, o_cols, 0);
+  // The shared expert: gate|up into h, then down from h into fp32, each a dependent of the one before.
+  {
+    const Fp8Matrix g = make_fp8(7500, inter, h, 0.004f), u = make_fp8(7501, inter, h, 0.004f);
+    const Fp8Matrix d = make_fp8(7502, h, inter, 0.004f);
+    auto dg = std::make_shared<DeviceBytes>(g.payload.size()), du = std::make_shared<DeviceBytes>(u.payload.size());
+    auto dd = std::make_shared<DeviceBytes>(d.payload.size());
+    upload(*dg, g.payload);
+    upload(*du, u.payload);
+    upload(*dd, d.payload);
+    auto hb = std::make_shared<DeviceBytes>(static_cast<std::size_t>(inter) * 2 * IGNIS_FP8_GEMV_MAX_TOKENS);
+    auto y = std::make_shared<DeviceBytes>(static_cast<std::size_t>(h) * 4 * IGNIS_FP8_GEMV_MAX_TOKENS);
+    DependentCase c;
+    c.what = "shared gate|up then down";
+    c.cols = h;
+    c.run = [=](int tokens, const void *x, cudaStream_t st) {
+      MOE_RC(ignis_fp8_linear_swiglu(dg->p, du->p, inter, h, x, tokens, hb->p, st));
+      MOE_RC(ignis_fp8_linear(dd->p, h, inter, hb->p, tokens, y->p, 1, st));
+    };
+    c.reference = [=](int tokens, const void *x) {
+      MOE_RC(ignis_fp8_linear_swiglu_one_row(dg->p, du->p, inter, h, x, tokens, hb->p, nullptr));
+      const ignis_fp8_segment one{dd->p, static_cast<uint32_t>(h), y->p};
+      MOE_RC(ignis_fp8_linear_grouped(&one, 1, inter, hb->p, tokens, 1, nullptr));
+    };
+    c.outs = {{hb->p, static_cast<std::size_t>(inter) * 2}, {y->p, static_cast<std::size_t>(h) * 4}};
+    dependent_case(c);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -572,6 +865,7 @@ int main() {
   paired_route_arm(kGeometry.intermediate, kGeometry.hidden, true, true, "shared gate|up");
   paired_route_arm(256, 640, true, false, "[256][640]");
   paired_route_arm(256, 3072, true, false, "[256][3072]");
+  dependent_shapes();
   quantize_arm(64, 5120);
   quantize_arm(16, 6144);
   quantize_arm(3, 2560);
