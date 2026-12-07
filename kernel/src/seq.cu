@@ -248,6 +248,31 @@ void ignis_seq_copy_hq_residual(const ignis_seq_pool &pool, std::int32_t slot, v
   }
 }
 
+void ignis_seq_zero_indexer_pages(ignis_seq_pool &pool, std::span<const std::int32_t> page_ids) {
+  if (!pool.has_indexer() || page_ids.empty()) {
+    return;
+  }
+  std::vector<std::int32_t> sorted(page_ids.begin(), page_ids.end());
+  std::sort(sorted.begin(), sorted.end());
+  const std::uint64_t bytes = pool.indexer_page_bytes();
+  // A run of consecutive pages is one stretch of each layer's block keys.
+  for (std::size_t begin = 0; begin < sorted.size();) {
+    std::size_t end = begin + 1;
+    while (end < sorted.size() && sorted[end] == sorted[end - 1] + 1) {
+      ++end;
+    }
+    for (std::int32_t layer = 0; layer < pool.kv_num_layers; ++layer) {
+      const cudaError_t err = cudaMemsetAsync(pool.indexer_page_keys(layer, sorted[begin]), 0,
+                                              static_cast<std::size_t>((end - begin) * bytes), nullptr);
+      if (err != cudaSuccess) {
+        throw std::runtime_error(std::string("cudaMemsetAsync(indexer block keys) failed: ") +
+                                 cudaGetErrorString(err));
+      }
+    }
+    begin = end;
+  }
+}
+
 void ignis_seq_zero_hq_residual(ignis_seq_pool &pool, std::int32_t slot) {
   if (!pool.has_hq_residual()) {
     return;
@@ -1315,6 +1340,7 @@ extern "C" int32_t ignis_seq_alloc(struct ignis_seq_pool *pool, uint32_t context
     seq->kv.materialize_pages(pages_needed);
     seq->kv.bind_row(slot);
     pool->kv_pool.zero_pages(seq->kv.page_ids());
+    ignis_seq_zero_indexer_pages(*pool, seq->kv.page_ids());
     pool->gdn_pool.zero_slot(slot);
     // P3-03 (GitHub #99): zero this slot's penalty-count row so a
     // re-allocated slot never inherits another request's counts.

@@ -701,6 +701,15 @@ void ignis_seq_copy_hq_residual(const ignis_seq_pool &pool, std::int32_t slot, v
  * BF16 pool. Throws on a failed memset. */
 void ignis_seq_zero_hq_residual(ignis_seq_pool &pool, std::int32_t slot);
 
+/* The review of #866: zero every attention layer's QSA indexer block keys of
+ * the physical pages `page_ids`, as `PagedKVPool::zero_pages` zeroes their KV
+ * planes and on the same (legacy default) stream, so a page handed to a new
+ * sequence carries nothing of its previous occupant. No read reaches a block's
+ * key before its block completes (flash_next/indexer.h), but a snapshot or a
+ * spill carries its last page whole, past the frontier. A no-op on a pool
+ * without an indexer. Throws on a failed memset. */
+void ignis_seq_zero_indexer_pages(ignis_seq_pool &pool, std::span<const std::int32_t> page_ids);
+
 /* GitHub #676: `stream` waits, on the device, for the commit a verify round
  * of this pool left in flight (`transfer_lane::verify_fold`); nothing when
  * none was. Throws on a failed wait. Defined in kernel/src/seq.cu. */

@@ -139,13 +139,13 @@ fn check(path: &Path, cache: Option<u64>) {
     assert!(loaded.on, "{what}: on from the load");
     assert_eq!((loaded.graphed, loaded.instantiated, loaded.failed), (0, 0, 0), "{what}: nothing ran yet");
 
-    // Two prompts of 3 and 2 full chunks and a ragged one. Their lengths are
-    // whole KV pages (64 tokens): a snapshot carries its last page whole, and
-    // the indexer's block keys past the frontier are whatever the page's last
-    // occupant left there (alloc zeroes the KV planes, not the indexer's
-    // pages), so a twin on other pages would differ there and nowhere else.
-    let a = prompt(3 * CHUNK + 11 * 64, 1);
-    let b = prompt(2 * CHUNK + 5 * 64, 2);
+    // Two prompts of 3 and 2 full chunks and a ragged one, which ends inside
+    // a KV page (64 tokens) and inside an indexer block (4): a snapshot
+    // carries its last page whole, past the frontier, which alloc zeroes, the
+    // indexer's block keys with the KV planes (the review of #866), so twins
+    // on other pages hold the same bytes there.
+    let a = prompt(3 * CHUNK + 11 * 64 + 37, 1);
+    let b = prompt(2 * CHUNK + 5 * 64 + 13, 2);
     let full = |tokens: &[u32]| (tokens.len() / CHUNK) as u64;
 
     // The eager twins: graphs off.
