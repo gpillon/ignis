@@ -16,7 +16,8 @@
 //   unchanged   without the flag, and with it on a call of fewer than 512 rows or on a matrix it
 //               does not take, the output is ignis_fp8_linear's (the route before #880) bit for bit.
 //   capture     a flagged call captured into a graph and replayed writes its eager bytes: the
-//               route syncs and allocates nothing inside a chunk (#878 captures one).
+//               route syncs and allocates nothing inside a chunk (#878 captures one). Its stream is
+//               a non-blocking one, so every copy and poison is ordered on it or synchronized.
 //   six-bit     GitHub #881: a matrix in the six-bit form (ignis_f6_linear.h) with a stage takes
 //               FP8 activations as the FP8 matrix of its rounded codes does, bit for bit, its codes
 //               staged first; flagged or not, its call is that matrix's; one with no stage (the
@@ -294,6 +295,9 @@ void capture_case(ninfer::DeviceArena &scratch) {
   Device dw(payload.size()), dx(x.size() * 2), dy(bytes);
   upload(dw, payload);
   upload(dx, x);
+  // A cudaMemcpy from pageable memory may return before its copy lands, and the calls below run
+  // on a non-blocking stream, which does not wait for the legacy one: the operands land first.
+  cuda_ok(cudaDeviceSynchronize(), "sync");
   const fn::Linear linear{dw.p, rows, cols, fn::WeightFormat::Fp8RowScale};
   cudaStream_t stream = nullptr;
   cuda_ok(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "cudaStreamCreate");
@@ -301,7 +305,11 @@ void capture_case(ninfer::DeviceArena &scratch) {
         std::string("capture: the eager call runs: ") + fn::fn_last_error());
   cuda_ok(cudaStreamSynchronize(stream), "sync");
   const auto eager = bytes_of(dy, bytes);
-  cuda_ok(cudaMemset(dy.p, 0xFF, bytes), "poison");
+  // The poison on the call's stream, before the replay: a cudaMemset runs on the legacy stream, which
+  // a non-blocking stream does not wait for, so it could land after the replay's writes (the review
+  // of #866: 1 run in 3 failed here).
+  cuda_ok(cudaMemsetAsync(dy.p, 0xFF, bytes, stream), "poison");
+  cuda_ok(cudaStreamSynchronize(stream), "sync");
   cudaGraph_t graph = nullptr;
   cuda_ok(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
   const int32_t rc = fn::fn_linear(linear, dx.p, tokens, dy.p, false, scratch, stream, 0, true);
