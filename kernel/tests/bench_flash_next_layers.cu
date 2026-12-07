@@ -2,11 +2,15 @@
 // at one model's geometry: a tool, NOT a CTest. What a layer costs -- decode rounds of 1 and 3
 // lanes as a captured graph of `kCalls` layer calls, one-lane prefill chunks eagerly -- and, on the
 // attention, on both KV formats; with a digest of every output and state byte of a fixed sequence
-// of calls, so that two builds' runs show whether a layer's bits moved.
+// of calls, so that two builds' runs show whether a layer's bits moved. GitHub #874: also the
+// decode round's QSA half (qsa_decode.h) at 4,096 and 65,536 tokens a lane, its sized FP8 GEMVs
+// launched plainly and as programmatic dependents.
 //   ignis_kernel_flash_next_layers_bench [flash-next|qwen4-35b-a3b] [replays]
 
 #include "flash_next/gdn.h"
 #include "flash_next/qsa.h"
+#include "flash_next/qsa_decode.h"
+#include "flash_next/side_branch.h"
 
 #include "flash_next_s2_test_common.h"
 #include "ignis_fp8_linear.h"
@@ -296,6 +300,119 @@ void qsa_layer(const Model &m, int32_t format, int replays, cudaStream_t stream)
   std::printf("  %-16s decode  %4d lane(s)          %9.2f us\n", name, 3, graph_us(replays * 4, stream, call));
 }
 
+
+// GitHub #874: the decode round's QSA half (qsa_decode.h: the indexer then the attention, a side
+// branch beside the layer's stream) at `context` tokens a lane on hq-e8-2b K/V, its pages and
+// indexer keys zero (what it reads is not the point here, its time is); its indexer 4 heads of 128
+// and the key, as the models' are. At 1 and 3 lanes, the sized FP8 GEMVs launched plainly and as
+// programmatic dependents, the two forms alternated `kHalfPasses` times; the median of each form's
+// passes.
+constexpr int kHalfPasses = 5;
+
+void qsa_half(const Model &m, int replays, cudaStream_t stream, int32_t context) {
+  fn::Geometry g = geometry(m);
+  g.indexer_heads = 4;
+  g.indexer_head_dim = fn::indexer::kHeadDim;
+  g.indexer_kv_heads = 1;
+  const int H = m.hidden, OW = m.q_heads * HD;
+  const double x_rms = 1.0 / std::sqrt(3.0);
+  Proj q, k, v, o, ix;
+  make_proj(q, 201, 2 * OW, H, x_rms, 1.0);
+  make_proj(k, 203, KVH * HD, H, x_rms, 1.0);
+  make_proj(v, 205, KVH * HD, H, x_rms, 1.0);
+  make_proj(o, 207, H, OW, 0.3, 1.0);
+  make_proj(ix, 213, 5 * fn::indexer::kHeadDim, H, x_rms, 1.0);
+  const auto q_norm = device_copy(bf16_vector(209, HD, -0.25, 0.25));
+  const auto k_norm = device_copy(bf16_vector(211, HD, -0.25, 0.25));
+  const auto ix_q_norm = device_copy(bf16_vector(215, fn::indexer::kHeadDim, -0.25, 0.25));
+  const auto ix_k_norm = device_copy(bf16_vector(217, fn::indexer::kHeadDim, -0.25, 0.25));
+  fn::QsaWeights w;
+  w.q_proj = linear(q);
+  w.k_proj = linear(k);
+  w.v_proj = linear(v);
+  w.o_proj = linear(o);
+  w.q_norm = q_norm->p;
+  w.k_norm = k_norm->p;
+  w.indexer.qk_proj = linear(ix);
+  w.indexer.q_norm = ix_q_norm->p;
+  w.indexer.k_norm = ix_k_norm->p;
+
+  const int logical_pages = (context + 63) / 64 + 1;
+  const int pages = kSlots * logical_pages;
+  std::vector<int32_t> tables(static_cast<std::size_t>(pages));
+  for (int i = 0; i < pages; ++i) tables[static_cast<std::size_t>(i)] = (i * 37 + 5) % pages;
+  DeviceBytes d_tables(tables.size() * 4);
+  upload(d_tables, tables);
+  const std::size_t kv_rows = static_cast<std::size_t>(pages) * KVH * 64;
+  DeviceBytes pk(kv_rows * 64), pv(pk.bytes), pkm(kv_rows * 8), pvm(kv_rows * 8);
+  DeviceBytes rk(static_cast<std::size_t>(kSlots) * 544 * KVH * HD * 2), rv(rk.bytes), ring(kSlots * 16 * 4);
+  DeviceBytes block_keys(static_cast<std::size_t>(pages) * fn::indexer::kBlocksPerPage * fn::indexer::kHeadDim * 2);
+  DeviceBytes tail_keys(static_cast<std::size_t>(kSlots) * (fn::indexer::kCompress - 1) * fn::indexer::kHeadDim * 2);
+  for (DeviceBytes *p : {&pk, &pv, &pkm, &pvm, &rk, &rv, &ring, &block_keys, &tail_keys}) {
+    MOE_CUDA(cudaMemset(p->p, 0, p->bytes));
+  }
+  qsa::Kv kv;
+  kv.kv_format = IGNIS_KV_FORMAT_HQ_E8_2B;
+  kv.block_tables = d_tables.as<int32_t>();
+  kv.logical_pages = logical_pages;
+  kv.slots = kSlots;
+  kv.k = pk.p;
+  kv.v = pv.p;
+  kv.k_meta = pkm.p;
+  kv.v_meta = pvm.p;
+  kv.residual_k = rk.as<__nv_bfloat16>();
+  kv.residual_v = rv.as<__nv_bfloat16>();
+  kv.ring = ring.as<uint32_t>();
+  fn::indexer::Paged paged;
+  paged.block_tables = kv.block_tables;
+  paged.logical_pages = logical_pages;
+  paged.block_keys = block_keys.as<__nv_bfloat16>();
+  paged.tail_keys = tail_keys.as<__nv_bfloat16>();
+  const fn::indexer::Rope rope = fn::indexer::rope_from(ninfer::ops::rope_linear_frequencies(1e7F, 64));
+  ninfer::DeviceArena arena(fn::fn_qsa_attention_scratch_bytes(g, qsa::kMaxDecodeLanes, qsa::kMaxDecodeLanes) +
+                            (1u << 20));
+  DeviceBytes x(static_cast<std::size_t>(qsa::kMaxDecodeLanes) * H * 2), y(x.bytes), slots(8 * 4), positions(8 * 4);
+  DeviceBytes sel_tokens(static_cast<std::size_t>(qsa::kMaxDecodeLanes) * kWidth * 4), sel_counts(8 * 4);
+  upload(x, inputs(3001, qsa::kMaxDecodeLanes, H));
+  fn::Batch batch;
+  batch.slots = slots.as<int32_t>();
+  batch.positions = positions.as<int32_t>();
+  batch.tokens = 1;
+  fn::Selection selection;
+  selection.tokens = sel_tokens.as<int32_t>();
+  selection.counts = sel_counts.as<int32_t>();
+  fn::SideBranch side;
+  std::string error;
+  if (!side.create(&error)) {
+    std::fprintf(stderr, "FATAL: %s\n", error.c_str());
+    std::exit(EXIT_FAILURE);
+  }
+  for (int lanes : {1, 3}) {
+    const std::vector<int32_t> lane_slots = lanes == 1 ? std::vector<int32_t>{1} : std::vector<int32_t>{1, 0, 2};
+    const std::vector<int32_t> at = lanes == 1 ? std::vector<int32_t>{context - 1}
+                                               : std::vector<int32_t>{context - 1, context - 38, context - 102};
+    upload(slots, lane_slots);
+    upload(positions, at);
+    MOE_CUDA(cudaDeviceSynchronize());
+    batch.lanes = lanes;
+    batch.max_visible = context;
+    std::vector<double> us[2];
+    for (int pass = 0; pass < kHalfPasses; ++pass) {
+      for (const int dependent : {0, 1}) {
+        ignis_fp8_linear_set_dependent(dependent);
+        us[dependent].push_back(graph_us(replays, stream, [&] {
+          FN_RC(qsa::run_decode(g, kv, paged, rope, w, batch, x.p, selection, y.p, arena, stream, side));
+        }));
+      }
+    }
+    for (const int dependent : {0, 1}) {
+      std::printf("  qsa half %7d tokens, %d lane(s), GEMVs %s  %9.2f us\n", context, lanes,
+                  dependent != 0 ? "dependent" : "plain    ", median(us[dependent]));
+    }
+  }
+  ignis_fp8_linear_set_dependent(1);
+  side.destroy();
+}
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -319,6 +436,7 @@ int main(int argc, char **argv) {
   gdn_layer(*model, replays, stream);
   qsa_layer(*model, IGNIS_KV_FORMAT_BF16, replays, stream);
   qsa_layer(*model, IGNIS_KV_FORMAT_HQ_E8_2B, replays, stream);
+  for (const int32_t context : {4096, 65536}) qsa_half(*model, replays * 4, stream, context);
   MOE_CUDA(cudaStreamDestroy(stream));
   return 0;
 }
