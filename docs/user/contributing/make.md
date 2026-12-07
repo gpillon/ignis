@@ -26,6 +26,7 @@ Git for Windows' `usr\bin` on `PATH`). `make` alone lists every target.
 | `make test-machine-local` | The test targets `mk/machine-local-tests.txt` lists, which read a fixture only the owner's machine holds and skip on CI, run for real; once per release, before the tag ([Cutting a release](releases.md)). CPU only, no GPU lock; it ends with the skip lines the tests printed. |
 | `make grammar-venv` | The Python venv at `.scratch/grammar-venv` with the independent JSON Schema validator the structured-output tests check every served answer with. Without it those checks are skipped, saying so; CI installs it, and there a missing one fails them. |
 | `make gpu-status` / `gpu-guard` / `gpu-profile` | Who holds the card, the GPU lock's holder among it / refuse when it is held / the explicit GPU test profile, whole or only the tests it is given. |
+| `make gpu-profile-quick` | The GPU test profile's quick tier (from 0.11.3): the GPU tests a change's areas need, against `GPU_QUICK_BASE` (`main`), and one served canary per model family; `DRY_RUN=1` prints what it would run. |
 | `make gpu-run CMD="…"` | One sh line under the GPU lock, for GPU work no other target runs (an example run in process, a server started by hand for a bench): waits for the lock up to `GPU_LOCK_WAIT` seconds, runs the guard, then the command as written (`$HOME` reaches sh, not make). |
 | `make bench-round-arms ROUND_ARMS_BASELINE=…` | The 27B's decode rounds served, a baseline release `ignis-server` against this tree's, under the GPU lock: the bench starts each leg's server itself, legs mirrored, and prints a table that flags a slower round or a text that differs (`ROUND_ARMS_BATCH`: `drafts15`, `drafts7` or `plain`; [`docs/agents/testing/bench.md`](../../agents/testing/bench.md#the-rounds-served-executable-against-executable-github-778)). |
 | `make bench-overtake` | The overtake share's scenario (needs the share, from 0.11.3) against the server `make start` runs: a ~120K-token prompt with an image, a short conversation with one tool call the bench plays itself, two neighbours (one too big to overtake, one short), at share 0 and at the configured one (`OVERTAKE_SHARE=…` names another; changed through `/v1/config` with a reload, then put back as the config file held it, a key it did not hold removed). It prints the times and flags a long prompt slowed beyond the share or a short conversation that did not improve. A request refused `503 engine_full` is resent after its `Retry-After`, as a client resends it, and its time holds the wait (`*` in the table). The server holds the GPU lock, so the bench takes none; for a 16 GB run start the server under the profile (`make start ARGS='--profile rtx-16gb'`) and run the same target ([`docs/agents/testing/bench.md`](../../agents/testing/bench.md#the-overtake-share-scripted-github-776)). |
@@ -138,6 +139,27 @@ everything it will run before it takes the lock, `-Test` builds only the test
 files that define the named tests, and the run ends with each test binary's
 time and model loads beside the stages'. The Linux script has had no run on a real
 card yet, only its selftest on stand-ins (`mk/linux/gpu-profile-selftest.sh`).
+
+From 0.11.3, `make gpu-profile-quick` runs the profile's quick tier: the GPU
+test files `mk/gpu-tests.txt` lists as `quick` whose areas the diff touches,
+the diff taken against the merge base of `GPU_QUICK_BASE` (`main`) and `HEAD`
+with the working tree's changes and untracked files, one served canary per
+model family whatever the diff, and the leaf's op tests (CTest) of the kernel
+areas it touches, none when `kernel/` is untouched. The exhaustive files run
+only in `make gpu-profile`. `GPU_QUICK_SKIP=a_gpu,b_gpu` leaves out test files
+a gate already ran on the same tree, by binary name or path. `DRY_RUN=1` prints
+the plan, each file with the reason it runs, and the commands, then leaves
+before any build, the lock and the card:
+
+```sh
+make gpu-profile-quick DRY_RUN=1
+make gpu-profile-quick GPU_QUICK_BASE=866-integration GPU_QUICK_SKIP=hq_canary_gpu
+```
+
+It runs as the profile does, builds before the lock on Windows, then the lock,
+the preflight and the marker, the switches of `GPU_PROFILE_ARGS` included. On
+Linux the script's `--quick` runs the same plan, building under the lock as the
+whole profile does there.
 The Qwen4-35B-A3B tests and examples find the model in the directory
 `IGNIS_QWEN4_DIR` names, which `make` exports to every recipe (its default in
 `mk/config.mk`); a test run outside `make` sets it, or its Qwen4-35B-A3B

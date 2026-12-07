@@ -29,6 +29,8 @@
 #   ... --test <name> [--test <name> ...]
 #                                # only these #[ignore]d tests, in place of the stages
 #   ... --wait-seconds 900       # how long to wait for the GPU lock (default 900)
+#   ... --quick [--base main] [--skip a,b] [--dry-run]
+#                                # the quick tier, chosen by the diff's areas (#892)
 #
 # The GPU lock (GitHub #707) is taken first and held for the whole run: while
 # another process holds it the script waits up to --wait-seconds, then fails
@@ -40,6 +42,13 @@
 # one listing checks that every name resolves (a name that matches nothing
 # would otherwise pass with no test run), then each runs alone, as stage 3
 # runs, its wall time reported like a stage's.
+#
+# --quick: the quick tier (#892), as scripts/gpu-profile.ps1 -Quick runs it,
+# from the same plan (crates/gpu-plan's `gpu-plan`, read before the lock):
+# under the lock, the kernel leaf's build and CTest when the plan names op
+# tests, the CPU oracle when it names its binary, and each package's binaries
+# serialized, every one run however an earlier one ended. --dry-run prints the
+# plan and the commands and leaves before the lock: it touches no GPU.
 #
 # Stages, each timed and reported at the end (GitHub #135):
 #   1. kernel/build.sh build --test    the leaf's own op tests (CTest)
@@ -61,8 +70,12 @@ skip_kernel=0
 skip_cargo=0
 wait_seconds=900
 tests=()
+quick=0
+base=main
+quick_skips=()
+dry_run=0
 usage() {
-    echo "usage: gpu-profile.sh [--threshold-mib N] [--skip-kernel-build] [--skip-cargo-tests] [--test NAME ...] [--wait-seconds N]" >&2
+    echo "usage: gpu-profile.sh [--threshold-mib N] [--skip-kernel-build] [--skip-cargo-tests] [--test NAME ...] [--wait-seconds N] [--quick [--base REF] [--skip A,B] [--dry-run]]" >&2
     exit 2
 }
 while [ $# -gt 0 ]; do
@@ -72,10 +85,17 @@ while [ $# -gt 0 ]; do
         --skip-cargo-tests) skip_cargo=1 ;;
         --test) [ $# -ge 2 ] || usage; tests+=("$2"); shift ;;
         --wait-seconds) [ $# -ge 2 ] || usage; wait_seconds="$2"; shift ;;
+        --quick) quick=1 ;;
+        --base) [ $# -ge 2 ] || usage; base="$2"; shift ;;
+        --skip) [ $# -ge 2 ] || usage; quick_skips+=("$2"); shift ;;
+        --dry-run) dry_run=1 ;;
         *) usage ;;
     esac
     shift
 done
+# --quick and --test are two modes; --skip and --dry-run belong to --quick.
+if [ "$quick" = 1 ] && [ "${#tests[@]}" -gt 0 ]; then usage; fi
+if [ "$quick" = 0 ] && { [ "$dry_run" = 1 ] || [ "${#quick_skips[@]}" -gt 0 ]; }; then usage; fi
 
 cargo="${CARGO:-cargo}"
 target="${TARGET_TRIPLE:-x86_64-unknown-linux-gnu}"
@@ -156,9 +176,72 @@ invoke_stage() { # <name> <command ...>
     if [ "$code" -ne 0 ]; then fail_with_code "$name" "$code"; fi
 }
 
+skips=(--skip "$cpu_oracle_test")
+for leg in "${not_gpu_legs[@]}"; do skips+=(--skip "$leg"); done
+
+# --quick's plan, before the lock: it needs no card. Read into CTest's
+# arguments (none when the plan runs no op test), whether the CPU oracle runs,
+# and one run's flags per package, plain names split on spaces.
+quick_ctest=()
+quick_oracle=0
+quick_runs=()
+if [ "$quick" = 1 ]; then
+    plan_args=(--base "$base")
+    for name in ${quick_skips[@]+"${quick_skips[@]}"}; do plan_args+=(--skip "$name"); done
+    plan="$(cd "$repo" && "$cargo" run --quiet -p ignis-gpu-plan --target "$target" --bin gpu-plan -- "${plan_args[@]}")"
+    code=$?
+    if [ "$code" -ne 0 ]; then fail_with_code "the quick tier's plan (gpu-plan)" "$code"; fi
+    printf '%s\n' "$plan"
+    while read -r word rest; do
+        case "$word" in
+            ctest)
+                if [ "$rest" != none ] && [ "$skip_kernel" = 0 ]; then
+                    quick_ctest=(--test-dir "$repo/kernel/build" --output-on-failure)
+                    if [ "$rest" != all ]; then quick_ctest+=(-R "$rest"); fi
+                fi ;;
+            run)
+                [ "$skip_cargo" = 0 ] || continue
+                read -r -a words <<< "$rest"
+                flags="-p ${words[0]} --features cuda --target $target"
+                binaries=0
+                for binary in "${words[@]:1}"; do
+                    # The CPU oracle runs as its own stage, at full parallelism.
+                    if [ "$binary" = layer_reference_real ]; then quick_oracle=1; else flags+=" --test $binary"; binaries=1; fi
+                done
+                if [ "$binaries" = 1 ]; then quick_runs+=("$flags"); fi ;;
+        esac
+    done <<< "$plan"
+    if [ "$dry_run" = 1 ]; then
+        echo "GPU profile: dry run -- under the lock, after the preflight:"
+        if [ "${#quick_ctest[@]}" -gt 0 ]; then
+            echo "  bash kernel/build.sh build"
+            echo "  ctest ${quick_ctest[*]}"
+        fi
+        if [ "$quick_oracle" = 1 ]; then echo "  $cargo test -p ignis-artifact --features cuda --target $target --test layer_reference_real -- --ignored --nocapture"; fi
+        for run in ${quick_runs[@]+"${quick_runs[@]}"}; do echo "  $cargo test $run --no-fail-fast -- --ignored ${sweep_run[*]} ${skips[*]}"; done
+        echo "GPU profile: dry run -- nothing built, the GPU lock and the card untouched."
+        exit 0
+    fi
+fi
+
+# Each package's binaries of --quick's plan, serialized as stage 3 runs them:
+# every one runs however an earlier one ended, and the first failure's code
+# is the stage's.
+quick_sweep() {
+    local first=0 run code
+    for run in "${quick_runs[@]}"; do
+        # shellcheck disable=SC2086 # plain names, split on purpose
+        "$cargo" test $run --no-fail-fast -- --ignored "${sweep_run[@]}" "${skips[@]}"
+        code=$?
+        if [ "$code" -ne 0 ] && [ "$first" -eq 0 ]; then first=$code; fi
+    done
+    return "$first"
+}
+
 # The lock, before anything else: a wait that runs out leaves before the
 # preflight. Held from here to the EXIT trap.
 what="gpu-profile${tests[*]:+ --test ${tests[*]}}"
+if [ "$quick" = 1 ]; then what="gpu-profile --quick --base $base"; fi
 if ! lockctl acquire --pid $$ --wait "$wait_seconds" --command "$what"; then
     echo "GPU profile: the GPU lock is held (see above) -- not running the GPU profile." >&2
     exit 1
@@ -199,6 +282,22 @@ if [ "${#tests[@]}" -gt 0 ]; then
     exit 0
 fi
 
+if [ "$quick" = 1 ]; then
+    if [ "${#quick_ctest[@]}" -gt 0 ]; then
+        invoke_stage "kernel/build.sh build" bash kernel/build.sh build
+        invoke_stage "ctest (the quick tier's op tests)" ctest "${quick_ctest[@]}"
+    fi
+    if [ "$quick_oracle" = 1 ]; then
+        invoke_stage "cpu f64 layer oracle" \
+            "$cargo" test -p ignis-artifact --features cuda --target "$target" --test layer_reference_real -- --ignored --nocapture
+    fi
+    if [ "${#quick_runs[@]}" -gt 0 ]; then
+        invoke_stage "gpu tests (serialized)" quick_sweep
+    fi
+    echo "GPU profile: done. If you stopped the engine that serves your agent, restart it now (runbook step 3, docs/agents/testing.md)."
+    exit 0
+fi
+
 if [ "$skip_kernel" = 0 ]; then
     invoke_stage "kernel/build.sh build --test" bash kernel/build.sh build --test
 fi
@@ -228,8 +327,6 @@ if [ "$skip_cargo" = 0 ]; then
     # speech/01). --no-fail-fast: one failing binary must not hide every GPU
     # test after it (#424, #425); the stage still fails, with every failure
     # listed.
-    skips=(--skip "$cpu_oracle_test")
-    for leg in "${not_gpu_legs[@]}"; do skips+=(--skip "$leg"); done
     invoke_stage "gpu tests (serialized)" \
         "$cargo" test "${sweep_build[@]}" --no-fail-fast -- --ignored "${sweep_run[@]}" "${skips[@]}"
 fi

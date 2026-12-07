@@ -20,8 +20,8 @@ it.
   once, at the end, on CI: push the branch as `ci/<n>`, which needs no OK
   (`docs/agents/orchestrated-builds.md` for a spec's build).
 - `cargo test` from the workspace root — every crate under `crates/`
-  (`artifact`, `bench`, `core`, `grammar`, `logging`, `runtime`, `server`,
-  `speech`, `vendor`). CI runs exactly this on
+  (`artifact`, `bench`, `core`, `gpu-plan`, `grammar`, `logging`, `runtime`,
+  `server`, `speech`, `vendor`). CI runs exactly this on
   Linux and on Windows, in four shards per host that together run every test
   target once (`mk/test-shard.sh`, `make test-shard-selftest`). Beside them
   the `network` job runs, on Linux, the one `#[ignore]`d test that needs only
@@ -364,6 +364,57 @@ Windows); no run on a real Linux card has happened yet.
 `scripts/gpu-preflight.ps1` still exists as the standalone check
 (`scripts/gpu-profile.ps1` calls it) for a quick "is the GPU free" query
 that doesn't run anything.
+
+### The quick tier: `make gpu-profile-quick` (#892)
+
+The whole profile is hours long; most of it covers areas a change does not
+touch. The quick tier runs what the diff's areas need:
+
+- **The manifest**, `mk/gpu-tests.txt`, lists every GPU test file once, with
+  its tier and the areas it covers: `quick`, run when the diff touches one of
+  its areas, the file itself or a support file it includes (`#[path]`, `mod`);
+  `full`, run only by `make gpu-profile`, for a file that is exhaustive (every
+  load, width or arm), runs more than about four minutes, or measures rather
+  than checks; `canary`, run whatever the diff, one served test per model
+  family (the 27B, Flash-Next, Qwen4-35B-A3B). An `area` line names the paths
+  an area claims; a `ctest` line, the op tests (a CTest name prefix) a kernel
+  change in its areas runs. The file's header gives the format.
+- **What is claimed by no area runs everything.** A changed path under
+  `watch` (the kernel, every crate's `src/`, the build files) that no area
+  claims and no `cpu` glob exempts runs every quick file, and one under
+  `kernel/` every op test: the engine's shared core (the step, the scheduler,
+  the model and sequence ABI) is left unclaimed on purpose. A change outside
+  `watch`, or only under `cpu` (docs, the Playground, speech, this tool),
+  runs the canaries alone.
+- **The plan** is `crates/gpu-plan` (no dependencies, no GPU), which both
+  profile scripts call: `cargo run -q -p ignis-gpu-plan --bin gpu-plan --
+  --base <ref>` prints each file with why it runs, the full files the diff
+  touches that it leaves out, `ctest none|all|<regex>` and one
+  `run <package> <binary>...` per package. `--head <ref>` plans a commit
+  range without checking it out.
+- **The run** is the profile's, from the same script (`-Quick`, `-Base`,
+  `-Skip`, `-DryRun` on Windows; `--quick`, `--base`, `--skip`, `--dry-run` on
+  Linux): the builds before the lock (Windows), then the lock, the preflight,
+  CTest with the plan's filter, the CPU oracle when the plan names
+  `layer_reference_real`, and each package's binaries serialized as stage 3,
+  every one run however an earlier one ended. `GPU_QUICK_SKIP` names files a
+  gate already ran green on the same tree.
+- **The guard**: `cargo test -p ignis-gpu-plan` fails when a file holding an
+  `#[ignore]`d test (under a crate's `tests/` or `src/`, speech aside) is not
+  in the manifest, when the manifest names a file, an area or a CTest prefix
+  that does not exist, or a glob that matches nothing. A new GPU test file
+  takes its line in the same commit; a file whose tests the profile never
+  runs (a feature it does not turn on, a not-GPU leg) is `exempt` with its
+  reason.
+
+**When a spec runs which.** The gates before a spec's last one (a ticket
+merged into its integration branch, a fix re-checked after a gate found it)
+run the quick tier against the integration branch's base; a gate run again on
+a tree that has not changed since (one stopped half way) skips the files it
+already ran green (`GPU_QUICK_SKIP`). The commit `main` moves to runs the
+whole profile ("Done means", item 4), as does a release: the full files and
+what a manifest line may have missed run there. A dry run first
+(`make gpu-profile-quick DRY_RUN=1`) says what the gate will run.
 
 ## Testing one area
 
@@ -812,7 +863,8 @@ mk/cuda-build-check.sh --require '86;120a' <binary>...`.
    (`flash_next_rope_logits_gpu.rs`, bit-exact on the card that recorded
    its capture, ADR 0059), which nothing else would compile.
 4. a change that touches the GPU: the full GPU profile green on the commit
-   `main` moves to, beside the green `ci/<n>` run (`make gpu-profile`, which
+   `main` moves to (the gates before it run the quick tier: "The quick
+   tier" above), beside the green `ci/<n>` run (`make gpu-profile`, which
    takes the GPU lock and waits for it — preflight passed,
    `IGNIS_GPU_PROFILE=1` for the run — never a skip); a kernel change also
    needs `kernel/build.ps1` clean and the leaf's op tests green. A change
