@@ -1,0 +1,301 @@
+# The GPU test files and the quick tier of the GPU profile (#892):
+# `make gpu-profile-quick` runs the `quick` files whose areas a diff touches,
+# and the canaries whatever it touches; `make gpu-profile` runs every one, as
+# before. crates/gpu-plan reads this file (its `gpu-plan` binary prints the
+# plan the profile scripts run) and crates/gpu-plan/tests/manifest.rs holds it
+# to the tree: every file under crates/*/tests/ or crates/*/src/ of a crate the
+# profile sweeps that holds an #[ignore]d test is listed here, as a test file
+# with its tier and areas or exempt with its reason, and every line names a
+# file, an area and a CTest prefix that exist (docs/agents/testing.md, "The
+# quick tier").
+#
+#   area <name> <glob>...          the paths an area claims (** any segments, * within one)
+#   quick <test file> <area>...    runs when the diff touches one of its areas, the file or a support file it includes
+#   full <test file> <area>...     runs in the full profile alone; the plan names it when the diff touches it
+#   canary <test file> <area>...   runs in the quick tier whatever the diff: one served test per model family
+#   exempt <test file>: <reason>   holds no GPU test either profile runs
+#   watch <glob>...                paths a GPU test can depend on: one no area claims runs every quick file,
+#                                  and one under kernel/ every op test (CTest)
+#   cpu <glob>...                  watched paths no GPU test depends on
+#   ctest <name prefix> <area>...  the op tests a kernel change in one of these areas runs
+#
+# An area is what a test covers, not everything it links: the engine's shared
+# core (the step, the scheduler, the model and sequence ABI, the device) is
+# claimed by no area on purpose, so a change to it runs the whole quick tier
+# and every op test. A file is `full` when it is exhaustive (every load, width
+# and arm), runs more than about four minutes on the RTX 5090, or measures
+# rather than checks (a timing, a sweep, a study).
+
+watch kernel/** crates/*/src/** crates/*/build.rs crates/*/Cargo.toml Cargo.toml Cargo.lock
+cpu crates/speech/** crates/gpu-plan/** crates/artifact/src/bin/** crates/core/src/mock.rs
+cpu crates/server/src/user_docs.rs crates/server/src/playground.rs crates/server/src/openapi.rs crates/server/src/speech/**
+cpu crates/server/src/connector/** crates/server/src/download/** crates/server/src/download_http.rs
+cpu crates/server/src/removal_http.rs crates/server/src/expose.rs crates/server/src/config/tests.rs
+# The leaf's benchmark tools and its test list: a new op test brings its own
+# source, which the areas below claim.
+cpu kernel/tests/bench_* kernel/tests/CMakeLists.txt kernel/vendor/VENDOR.md kernel/vendor/LICENSE kernel/NOTICE
+
+# --- areas: the model families ----------------------------------------------
+area fn kernel/src/flash_next/** kernel/tests/test_flash_next_* kernel/tests/flash_next_* kernel/include/ignis_fn_residual_tap.h crates/core/src/flash_next/** crates/core/src/flash_next*.rs crates/core/src/ngram*.rs crates/core/src/draft_vocab.rs crates/core/src/residual_tap.rs crates/runtime/src/flash_next_leaf.rs crates/artifact/src/flash_next/** crates/artifact/src/flash_next.rs
+area qwen4 crates/artifact/src/qwen4_chat.rs crates/server/src/toolcall/qwen4.rs
+area image kernel/src/image/** kernel/include/ignis_image_*.h kernel/tests/test_image_* kernel/tests/image_gemm_sweep.* crates/core/src/image*.rs crates/artifact/src/qwen_image.rs crates/server/src/images/** crates/server/src/image_*.rs
+area trellis kernel/src/trellis_* kernel/include/ignis_trellis_linear.h kernel/tests/test_trellis_* kernel/tests/trellis_test_common.h crates/core/src/trellis.rs
+
+# --- areas: the engine's subsystems -----------------------------------------
+area moe kernel/src/moe_* kernel/include/ignis_moe.h kernel/tests/test_moe_* kernel/tests/moe_* crates/core/src/moe.rs
+area residency kernel/src/residency.cu kernel/include/ignis_residency.h kernel/tests/test_residency_* crates/core/src/residency/**
+area vision kernel/src/vision_encode.cu kernel/tests/test_media_encode.cu kernel/tests/test_vision_workspace.cpp crates/core/src/vision.rs crates/artifact/src/vision/** crates/server/src/media.rs
+area dflash2 kernel/src/dflash2_* kernel/src/draft_window.h kernel/src/drafter.h kernel/src/sampled_draft* kernel/include/ignis_dflash2*.h kernel/include/ignis_sampled_draft.h kernel/tests/test_dflash2_* kernel/tests/dflash2_test_geometry.h kernel/tests/test_sampled_draft.cu crates/core/src/dflash2_*.rs crates/core/src/sampled_draft.rs crates/core/src/sampled_draft/** crates/core/src/speculation.rs crates/core/src/draft_length.rs
+area mtp kernel/src/mtp_* kernel/include/ignis_mtp_readout.h kernel/tests/test_mtp_* kernel/tests/test_seq_mtp_sections.cpp crates/core/src/mtp_*.rs
+area hq kernel/src/hq_* kernel/include/ignis_hq_*.h kernel/tests/test_hq_* kernel/tests/hq_* kernel/tests/fixtures/hq_* kernel/tests/test_kv_append_format.cu crates/core/src/hq_ring.rs crates/core/src/kv_format.rs crates/core/src/decode_attention.rs
+area fp8 kernel/src/fp8_* kernel/src/f6_* kernel/include/ignis_fp8_linear.h kernel/include/ignis_f6_linear.h kernel/tests/test_fp8_* kernel/tests/test_f6_* kernel/tests/fp8_test_common.h crates/core/src/exception_weights.rs crates/core/src/dense_six_bit.rs crates/artifact/src/fp8.rs
+area seq kernel/src/seq*.cu kernel/include/ignis_seq*.h kernel/tests/test_seq_* kernel/tests/seq_window_test_common.h crates/core/src/seq.rs
+area reuse crates/core/src/checkpoint.rs crates/core/src/prefix.rs crates/core/src/retained_slot.rs crates/server/src/reuse.rs
+area kv-host crates/runtime/src/kv_disk.rs crates/runtime/src/kv_ram_transfer.rs crates/runtime/src/disk_transfer.rs crates/core/src/disk.rs crates/core/src/host.rs crates/core/src/arena.rs crates/core/src/kv.rs kernel/tests/test_host_mapped_embedding.cu
+area leaf-27b crates/runtime/src/cuda_leaf.rs crates/runtime/src/lib.rs
+area prefill kernel/src/dense_prefill* kernel/src/prefill_swiglu* kernel/src/gdn_prefill* kernel/include/ignis_dense_prefill.h kernel/tests/test_dense_prefill.cu kernel/tests/test_prefill_swiglu.cu kernel/tests/test_gdn_prefill* kernel/tests/test_one_lane_chunks.cpp crates/core/src/prefill_attention.rs crates/core/src/concrete/prefill_entry.rs
+area layers kernel/src/gqa_layer.cu kernel/src/gdn_layer.cu kernel/src/gdn_input_proj.cu kernel/src/gdn_gating_home.* kernel/src/gdn_conv_split.* kernel/src/attn_input_proj.cu kernel/src/linear*.cu kernel/src/w8_imma.* kernel/src/nvfp4_a16_mma.cu kernel/src/w4a4_* kernel/include/ignis_gqa_*.h kernel/include/ignis_gdn_layer.h kernel/include/ignis_nvfp4_a16_mma.h kernel/tests/test_gqa_* kernel/tests/test_gdn_gating_home.cu kernel/tests/test_gdn_conv_split.cu kernel/tests/test_w8_imma.cu kernel/tests/test_w4a4_* kernel/tests/test_nvfp4_* crates/core/src/gqa_layer.rs crates/core/src/gdn_layer.rs crates/core/src/gdn.rs crates/artifact/src/f64_reference.rs crates/artifact/src/nvfp4_27b.rs
+area rounds kernel/src/decode_graph* kernel/src/deferred_verify.* kernel/src/extended_attention.* kernel/src/round_*.h kernel/src/verify_return.h kernel/src/mixed_graphs.h kernel/src/graph_nodes.h kernel/src/teacher_forcing.h kernel/tests/test_decode_graph_copies.cpp kernel/tests/test_round_shape.cpp kernel/tests/test_verify_return.cpp kernel/tests/test_teacher_forcing.cpp crates/core/src/verify_run.rs crates/core/src/shape_grant.rs crates/core/src/lane_lines.rs crates/core/src/chain_timing.rs
+area sampling kernel/src/permitted_tokens.* kernel/src/tiled_argmax.* kernel/tests/test_tiled_argmax.cu kernel/tests/test_permit_mask_bits.cu crates/core/src/constrained.rs crates/core/src/structured.rs crates/core/src/forced_literal.rs crates/core/src/thinking_budget.rs crates/grammar/src/**
+area decide kernel/src/attention_readout.* kernel/src/attn_tap.cu kernel/include/ignis_attn_tap.h kernel/tests/test_attention_readout.cu crates/core/src/attn_tap.rs crates/core/src/locate.rs crates/core/src/locate/** crates/core/src/pointing.rs crates/core/src/decision.rs crates/server/src/decide.rs crates/server/src/decide/** crates/server/src/locate.rs crates/server/src/scalar.rs crates/server/src/numbers.rs
+area load crates/core/src/vram.rs crates/core/src/model_load.rs crates/artifact/src/kv_budget.rs crates/server/src/load.rs crates/server/src/loader.rs crates/server/src/active.rs crates/server/src/model_switch.rs crates/server/src/adaptation.rs crates/server/src/idle.rs crates/server/src/starting.rs crates/server/src/shutdown.rs crates/server/src/config.rs crates/server/src/config/** crates/server/src/config_http.rs kernel/tests/test_model_load_* kernel/tests/test_card_lever.cpp
+area artifact crates/artifact/src/*.rs crates/artifact/src/ignis/** crates/artifact/build.rs
+area serving crates/server/src/api.rs crates/server/src/responses/** crates/server/src/openai_fields.rs crates/server/src/template.rs crates/server/src/artifact_template.rs crates/server/src/tokenize.rs crates/server/src/decoder.rs crates/server/src/stop.rs crates/server/src/thinking.rs crates/server/src/loop_guard.rs crates/server/src/deadline.rs crates/server/src/engine.rs crates/server/src/runtime.rs crates/server/src/toolcall.rs crates/server/src/toolcall/** crates/server/src/instruction.rs crates/server/src/catalog_http.rs crates/server/src/metrics.rs crates/server/src/telemetry.rs crates/server/src/lib.rs crates/server/src/main.rs crates/server/build.rs crates/core/src/concrete/overtake.rs
+# The canary scoring and the oracles the server's GPU tests read.
+area bench crates/bench/src/**
+
+# --- the op tests (CTest) each area's kernel paths run ------------------------
+ctest ignis_kernel_flash_next_ fn
+ctest ignis_kernel_moe_ moe
+ctest ignis_kernel_residency_ residency
+ctest ignis_kernel_image_ image
+ctest ignis_kernel_trellis_ trellis
+ctest ignis_kernel_media_encode vision
+ctest ignis_kernel_vision_workspace vision
+ctest ignis_kernel_dflash2_ dflash2
+ctest ignis_kernel_sampled_draft dflash2
+ctest ignis_kernel_mtp_ mtp
+ctest ignis_kernel_seq_mtp mtp
+ctest ignis_kernel_hq_ hq
+ctest ignis_hq_codec hq
+ctest ignis_kernel_kv_append_format hq
+ctest ignis_kernel_fp8_ fp8
+ctest ignis_kernel_f6_ fp8
+ctest ignis_kernel_seq_ seq
+ctest ignis_kernel_host_mapped_embedding kv-host
+ctest ignis_kernel_dense_prefill prefill
+ctest ignis_kernel_prefill_swiglu prefill
+ctest ignis_kernel_gdn_prefill prefill
+ctest ignis_kernel_one_lane_chunks prefill
+ctest ignis_kernel_gqa_ layers
+ctest ignis_kernel_gdn_ layers
+ctest ignis_kernel_w8_ layers
+ctest ignis_kernel_w4a4_ layers
+ctest ignis_kernel_nvfp4_ layers
+ctest ignis_kernel_attn_input_proj layers
+ctest ignis_kernel_decode_graph_copies rounds
+ctest ignis_kernel_round_shape rounds
+ctest ignis_kernel_verify_return rounds
+ctest ignis_kernel_teacher_forcing rounds
+ctest ignis_kernel_tiled_argmax sampling
+ctest ignis_kernel_permit_mask sampling
+ctest ignis_kernel_attention_readout decide
+ctest ignis_kernel_model_load load
+ctest ignis_kernel_card_lever load
+
+# --- the canaries: one served test per model family ---------------------------
+canary crates/server/tests/hq_canary_gpu.rs serving hq bench
+canary crates/server/tests/flash_next_parallel_tool_calls_gpu.rs fn serving
+canary crates/runtime/tests/qwen4_dflash2_moves_gpu.rs fn qwen4 dflash2 kv-host
+
+# --- crates/artifact ------------------------------------------------------------
+full crates/artifact/tests/flash_next_artifact.rs fn artifact
+quick crates/artifact/tests/layer_reference_real.rs layers artifact
+quick crates/artifact/tests/nvml_memory_gpu.rs load artifact
+
+# --- crates/core ----------------------------------------------------------------
+full crates/core/tests/chunk_decomposition_gpu.rs prefill
+full crates/core/tests/chunk_timing_diagnostic_gpu.rs prefill
+quick crates/core/tests/chunked_prefill_gpu.rs prefill layers
+quick crates/core/tests/decode_graph_gpu.rs rounds
+quick crates/core/tests/decode_lanes_gpu.rs rounds layers
+full crates/core/tests/decode_round_scaling_gpu.rs rounds
+quick crates/core/tests/dflash2_replay_seams_gpu.rs dflash2 rounds
+quick crates/core/tests/dflash2_replay_seams_sampled_gpu.rs dflash2 rounds
+quick crates/core/tests/dflash2_round_gpu.rs dflash2 rounds
+quick crates/core/tests/dflash2_round_shape_gpu.rs dflash2 rounds
+quick crates/core/tests/dflash2_window_gpu.rs dflash2
+quick crates/core/tests/drafter_floor_gpu.rs dflash2 load
+quick crates/core/tests/expert_residency_device_only_gpu.rs residency moe
+quick crates/core/tests/expert_residency_gpu.rs residency moe
+quick crates/core/tests/expert_residency_lend.rs residency
+quick crates/core/tests/expert_residency_partial_exclusive.rs residency
+quick crates/core/tests/expert_residency_rebalance.rs residency
+full crates/core/tests/extended_round_class_gpu.rs rounds dflash2 hq
+quick crates/core/tests/flash_next_forward_gpu.rs fn moe bench
+exempt crates/core/tests/flash_next_kv_fixture_capture_gpu.rs: built under the kv-capture feature, which the profile does not turn on
+quick crates/core/tests/flash_next_ngram_table_real.rs fn
+quick crates/core/tests/flash_next_pinned_gpu.rs fn residency
+quick crates/core/tests/flash_next_prefill_graphs_gpu.rs fn prefill
+quick crates/core/tests/flash_next_rebalance_gpu.rs fn residency
+quick crates/core/tests/flash_next_reload_gpu.rs fn load
+exempt crates/core/tests/flash_next_residual_tap_gpu.rs: built under the residual-tap feature, which the profile does not turn on
+exempt crates/core/tests/flash_next_rope_logits_gpu.rs: built under the logits-capture feature, which the profile does not turn on (make check CUDA=1 compiles it)
+full crates/core/tests/flash_next_speculative_gpu.rs fn dflash2 mtp
+quick crates/core/tests/flash_next_vision_forward_gpu.rs fn vision
+full crates/core/tests/flash_next_vision_speculative_gpu.rs fn vision mtp
+quick crates/core/tests/flash_next_writing_gpu.rs fn rounds
+quick crates/core/tests/fp8_exceptions_gpu.rs fp8 artifact
+quick crates/core/tests/gdn_layer_gpu.rs layers
+quick crates/core/tests/gdn_prefill_gpu.rs prefill layers
+quick crates/core/tests/gqa_layer_gpu.rs layers
+quick crates/core/tests/host_arena_gpu.rs kv-host
+quick crates/core/tests/host_embedding_gpu.rs kv-host artifact
+quick crates/core/tests/hq_decode_attention_gpu.rs hq
+exempt crates/core/tests/hq_kv_fixture_capture_gpu.rs: built under the kv-capture feature, which the profile does not turn on
+quick crates/core/tests/image_attn_gpu.rs image
+quick crates/core/tests/image_elementwise_gpu.rs image
+quick crates/core/tests/image_encoder_attn_gpu.rs image
+quick crates/core/tests/image_encoder_gpu.rs image
+quick crates/core/tests/image_gemm_gpu.rs image
+quick crates/core/tests/image_leaf_gpu.rs image
+quick crates/core/tests/image_vae_gpu.rs image
+quick crates/core/tests/kv_format_leaf_agreement.rs hq seq
+quick crates/core/tests/kv_format_pool_gpu.rs hq seq load
+quick crates/core/tests/model_load_gpu.rs load artifact
+quick crates/core/tests/moe_artifact_gpu.rs moe fn artifact
+quick crates/core/tests/moe_ops_gpu.rs moe
+quick crates/core/tests/mtp_head_gpu.rs mtp
+quick crates/core/tests/mtp_replay_seams_gpu.rs mtp rounds
+quick crates/core/tests/mtp_round_gpu.rs mtp rounds
+quick crates/core/tests/mtp_state_gpu.rs mtp seq
+quick crates/core/tests/mtp_vision_gpu.rs mtp vision
+quick crates/core/tests/ngram_gate_gpu.rs fn
+quick crates/core/tests/permitted_decode_gpu.rs sampling
+quick crates/core/tests/pointing_head_artifact_gpu.rs decide artifact
+quick crates/core/tests/prefill_attention_gpu.rs prefill hq
+quick crates/core/tests/prefill_linear_gpu.rs prefill layers
+quick crates/core/tests/prefill_shape_sweep_gpu.rs prefill
+quick crates/core/tests/prefix_reuse_gpu.rs reuse seq
+quick crates/core/tests/program_full_gpu.rs layers rounds
+quick crates/core/tests/prompt_checkpoint_gpu.rs reuse seq
+quick crates/core/tests/prompt_checkpoint_one_cut_gpu.rs reuse seq
+exempt crates/core/tests/qwen4_dflash2_gpu.rs: built under the residual-tap feature, which the profile does not turn on
+quick crates/core/tests/qwen4_dflash2_drafts_gpu.rs fn qwen4 dflash2
+quick crates/core/tests/qwen4_fixed_slots_gpu.rs fn qwen4 residency
+quick crates/core/tests/qwen4_launch_wait_gpu.rs fn qwen4 rounds
+quick crates/core/tests/qwen4_prompt_cuts_gpu.rs fn qwen4 prefill reuse
+quick crates/core/tests/repair_gpu.rs seq rounds
+quick crates/core/tests/retained_prefix_gpu.rs reuse seq
+quick crates/core/tests/retained_slots_gpu.rs reuse seq
+full crates/core/tests/round_identity_gpu.rs rounds dflash2 mtp vision fp8 trellis
+quick crates/core/tests/sampled_draft_gpu.rs dflash2 sampling
+quick crates/core/tests/sampling_gpu.rs sampling
+quick crates/core/tests/seq_alloc_gpu.rs seq
+quick crates/core/tests/seq_snapshot_gpu.rs seq
+quick crates/core/tests/solo_width_logits_gpu.rs prefill rounds
+quick crates/core/tests/span_logits_gpu.rs prefill layers
+quick crates/core/tests/speculative_load_gpu.rs dflash2 load
+quick crates/core/tests/speculative_round_gpu.rs dflash2 rounds
+quick crates/core/tests/state_image_leaf_agreement.rs seq kv-host
+quick crates/core/tests/step_degenerate_gpu.rs rounds
+quick crates/core/tests/trellis_gpu.rs trellis
+quick crates/core/tests/trellis_lanes_gpu.rs trellis rounds
+quick crates/core/tests/trellis_layers_gpu.rs trellis layers
+quick crates/core/tests/trellis_logits_gpu.rs trellis
+quick crates/core/tests/trellis_projections_gpu.rs trellis
+quick crates/core/tests/verify_cut_gpu.rs dflash2 rounds sampling
+quick crates/core/tests/vision_load_gpu.rs vision load
+quick crates/core/tests/vision_residency_gpu.rs vision load
+
+# --- crates/runtime -------------------------------------------------------------
+quick crates/runtime/tests/alloc_counter_baseline_gpu.rs leaf-27b
+quick crates/runtime/tests/cuda_leaf_attention_set_gpu.rs leaf-27b decide
+quick crates/runtime/tests/cuda_leaf_blob_identity_gpu.rs leaf-27b seq kv-host
+quick crates/runtime/tests/cuda_leaf_dflash2_gpu.rs leaf-27b dflash2
+quick crates/runtime/tests/cuda_leaf_gpu.rs leaf-27b
+quick crates/runtime/tests/cuda_leaf_kv_disk_mtp_gpu.rs leaf-27b kv-host mtp
+quick crates/runtime/tests/cuda_leaf_kv_ram_dflash2_gpu.rs leaf-27b kv-host dflash2
+quick crates/runtime/tests/cuda_leaf_kv_ram_gpu.rs leaf-27b kv-host
+quick crates/runtime/tests/cuda_leaf_kv_ram_mtp_gpu.rs leaf-27b kv-host mtp
+quick crates/runtime/tests/cuda_leaf_mtp_gpu.rs leaf-27b mtp
+quick crates/runtime/tests/cuda_leaf_readout_gpu.rs leaf-27b decide
+quick crates/runtime/tests/cuda_leaf_vision_gpu.rs leaf-27b vision
+quick crates/runtime/tests/decode_lanes_gpu.rs leaf-27b rounds
+quick crates/runtime/tests/flash_next_counters_gpu.rs fn residency
+quick crates/runtime/tests/flash_next_first_token_gpu.rs fn reuse
+quick crates/runtime/tests/flash_next_lend_bits_gpu.rs fn residency
+quick crates/runtime/tests/flash_next_lend_gpu.rs fn residency
+full crates/runtime/tests/flash_next_reuse_gpu.rs fn reuse kv-host
+quick crates/runtime/tests/flash_next_vision_reuse_gpu.rs fn vision reuse
+full crates/runtime/tests/kv_disk_volume_contention.rs kv-host
+quick crates/runtime/tests/kv_ram_arena_gpu.rs kv-host
+quick crates/runtime/tests/next_prompt_token_gpu.rs leaf-27b fn reuse
+quick crates/runtime/tests/reasoning_redirect_gpu.rs leaf-27b sampling
+quick crates/runtime/tests/vision_shared_workspace_gpu.rs leaf-27b vision dflash2
+quick crates/runtime/tests/vram_plan_gpu.rs leaf-27b load
+
+# --- crates/server --------------------------------------------------------------
+quick crates/server/tests/adaptation_gpu.rs load serving
+full crates/server/tests/attention_head_locate_gpu.rs decide
+full crates/server/tests/attention_head_point_gpu.rs decide
+exempt crates/server/tests/attention_readout_gpu.rs: built under the attn-tap feature, which the profile does not turn on
+exempt crates/server/tests/attention_readout_text_gpu.rs: built under the attn-tap feature, which the profile does not turn on
+full crates/server/tests/attention_set_cost_gpu.rs decide
+full crates/server/tests/attention_span_locate_gpu.rs decide
+exempt crates/server/tests/attn_tap_hq_consumed_gpu.rs: built under the attn-tap feature, which the profile does not turn on
+full crates/server/tests/chunked_prefill_self_oracle_gpu.rs prefill bench
+full crates/server/tests/classify_option_ceiling_gpu.rs decide
+full crates/server/tests/classify_pointing_gpu.rs decide
+quick crates/server/tests/classify_readout_gpu.rs decide
+full crates/server/tests/classify_vision_readout_gpu.rs decide vision
+quick crates/server/tests/decide_entailment_gpu.rs decide
+quick crates/server/tests/decide_number_width_gpu.rs decide
+full crates/server/tests/decide_point_acceptance_gpu.rs decide
+quick crates/server/tests/decide_point_gpu.rs decide
+quick crates/server/tests/decide_scalar_gpu.rs decide
+full crates/server/tests/flash_next_acceptance_gpu.rs fn dflash2 mtp bench
+quick crates/server/tests/flash_next_serving_gpu.rs fn serving load
+quick crates/server/tests/flash_next_vision_canary_gpu.rs fn vision qwen4
+quick crates/server/tests/flash_next_vision_large_image_gpu.rs fn vision
+quick crates/server/tests/flash_next_vision_long_prompt_gpu.rs fn vision
+quick crates/server/tests/flash_next_vision_mtp_gpu.rs fn vision mtp
+quick crates/server/tests/flash_next_vision_reuse_http_gpu.rs fn vision reuse
+quick crates/server/tests/held_tools_gpu.rs serving sampling
+quick crates/server/tests/image_encoder_edit_gpu.rs image
+quick crates/server/tests/image_leaf_ten_images_gpu.rs image
+full crates/server/tests/image_leaf_timing_gpu.rs image
+quick crates/server/tests/image_runner_gpu.rs image load
+full crates/server/tests/kv_disk_contention_gpu.rs kv-host
+quick crates/server/tests/kv_disk_gpu.rs kv-host reuse qwen4
+full crates/server/tests/live_move_contention_gpu.rs kv-host
+quick crates/server/tests/live_moves_gpu.rs kv-host qwen4
+quick crates/server/tests/locate_shortlist_gpu.rs decide
+full crates/server/tests/logit_divergence_gpu.rs layers bench
+quick crates/server/tests/model_switch_gpu.rs load
+quick crates/server/tests/model_switch_vision_gpu.rs load vision
+quick crates/server/tests/mtp_serving_gpu.rs mtp serving
+full crates/server/tests/needle_128k_gpu.rs serving bench
+quick crates/server/tests/openai_http_gpu.rs serving
+quick crates/server/tests/oracle_teacher_forced_gpu.rs layers bench
+full crates/server/tests/qwen4_acceptance_gpu.rs fn qwen4 bench
+full crates/server/tests/route_policy_comparison_gpu.rs prefill layers bench
+quick crates/server/tests/solo_width_gpu.rs load prefill
+exempt crates/server/tests/speech_catalog_hf.rs: its leg downloads the speech catalog's smallest entry, a not-GPU leg the profile skips by name ($NotGpuLegs)
+exempt crates/server/tests/speech_diarizer_refreshes.rs: its leg runs the diarizer on the CPU, a not-GPU leg the profile skips by name ($NotGpuLegs)
+exempt crates/server/tests/speech_diarizer_study.rs: its legs run the diarizer on the CPU, not-GPU legs the profile skips by name ($NotGpuLegs)
+exempt crates/server/tests/speech_realtime_study.rs: its leg dictates through the route on the CPU, a not-GPU leg the profile skips by name ($NotGpuLegs)
+exempt crates/server/src/speech/cpu.rs: its leg steps the diarizer on the CPU, a not-GPU leg the profile skips by name ($NotGpuLegs)
+quick crates/server/tests/structured_output_gpu.rs sampling serving
+quick crates/server/tests/trellis_12g_gpu.rs trellis load
+quick crates/server/tests/trellis_16g_gpu.rs trellis load
+full crates/server/tests/ttft_cell_gpu.rs serving prefill bench
+quick crates/server/tests/vision_canary_gpu.rs vision bench
+quick crates/server/tests/vision_checkpoint_link_gpu.rs vision reuse
+quick crates/server/tests/vision_dflash2_gpu.rs vision dflash2 bench
+quick crates/server/tests/vision_mixed_load_gpu.rs vision serving
+quick crates/server/tests/vision_prefix_reuse_gpu.rs vision reuse
+quick crates/server/tests/vision_residency_gpu.rs vision load
+full crates/server/tests/vision_tower_dump_gpu.rs vision fn
+quick crates/server/tests/vram_reload_gpu.rs load
+quick crates/server/tests/vram_reload_lanes_gpu.rs load
