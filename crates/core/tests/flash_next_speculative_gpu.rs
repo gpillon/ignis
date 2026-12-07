@@ -102,8 +102,8 @@ use ignis_core::gpu_profile;
 use ignis_core::kv_format::KvFormat;
 use ignis_core::prefill_attention::PrefillDenseActivations;
 use ignis_core::speculation::{
-    DraftLength, FlashNextSpeculation, SpeculativeBackend, FLASH_NEXT_DEFAULT_DRAFT_TOKENS, FLASH_NEXT_DEFAULT_VERIFY_ROWS,
-    MTP_CHAIN_STEP_COST_MILLI,
+    DraftLength, FlashNextSpeculation, RoundCosts, SpeculativeBackend, FLASH_NEXT_DEFAULT_DRAFT_TOKENS,
+    FLASH_NEXT_DEFAULT_VERIFY_ROWS, MTP_CHAIN_STEP_COST_MILLI,
 };
 use ignis_core::step::SamplingParams;
 
@@ -702,15 +702,21 @@ fn the_draft_length_rule_verifies_the_drafts_that_pay_and_keeps_the_text() {
 /// (#871): three lanes at the default 8 rows, whose width's window, 1, is the
 /// rule's too: of one prompt, held as above; of three prompts, whose lanes
 /// finish apart and leave the rest in rounds of fewer lanes, held to the
-/// draft-free rounds at the width's window, bit for bit.
+/// draft-free rounds at the width's window, bit for bit. GitHub #890: at 16
+/// rows again with the rule priced at the RTX 5090's measured rounds
+/// (`RoundCosts`), whose rounds go past 8 rows at windows narrower than the
+/// width's where their drafts pay for it, held the same ways.
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its DFlash2 drafter"]
 fn across_lanes_the_draft_length_leaves_the_state_draft_free_rounds_of_its_shapes_leave() {
     const WRITTEN: usize = 160;
     let Some(g1) = g1_prompts() else { return };
     let mut drift = Vec::new();
-    for rows in [0u32, 16] {
-        let Some(engine) = dflash2_engine_rows(KvFormat::Bf16, 7, 4, rows) else { break };
+    for (rows, measured) in [(0u32, false), (16, false), (16, true)] {
+        let Some(mut engine) = dflash2_engine_rows(KvFormat::Bf16, 7, 4, rows) else { break };
+        if measured {
+            engine.set_draft_length(DraftLength::default().with_round_costs(Some(&RoundCosts::QWEN4_DFLASH2_RTX5090)));
+        }
         let speculation = engine.options().speculation.expect("speculation");
         let lanes: &[usize] = if rows == 0 { &[2, 3] } else { &[2, 3, 4] };
         let mut cases: Vec<Vec<Vec<u32>>> = lanes.iter().map(|&count| vec![g1[0].clone(); count]).collect();
@@ -720,7 +726,12 @@ fn across_lanes_the_draft_length_leaves_the_state_draft_free_rounds_of_its_shape
         for prompts in cases {
             let count = prompts.len();
             let together = prompts.iter().all(|p| p == &prompts[0]);
-            let what = format!("{} rows, {count} lanes{}", if rows == 0 { 8 } else { rows }, if together { "" } else { " of as many prompts" });
+            let what = format!(
+                "{} rows{}, {count} lanes{}",
+                if rows == 0 { 8 } else { rows },
+                if measured { " at the measured rounds" } else { "" },
+                if together { "" } else { " of as many prompts" }
+            );
             let finished = |mut run: SpeculativeRun<'_>| {
                 let mut probes = Vec::new();
                 for (seq, context) in run.sequences.iter_mut().zip(run.contexts.iter_mut()) {
