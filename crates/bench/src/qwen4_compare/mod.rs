@@ -1,0 +1,741 @@
+//! Two builds of the server compared on Qwen4-35B-A3B (GitHub #811,
+//! `make bench-qwen4-compare`): which writes faster and answers sooner, and
+//! where the time of each goes ([`crate::chain_budget`]).
+//!
+//! The tables are functions of the [`Record`], so their tests need no card and
+//! a saved record is rendered again. The recorded agent requests never leave
+//! the machine: the record holds no text of theirs, and no error's.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::chain_budget::{self, Budget, KernelShares, Shares, Spent, Timed};
+use crate::client::{Endpoint, HttpEndpoint, Outcome, Request};
+use crate::expert_cache::{Launched, BUDGET_16GB_BYTES};
+use crate::round_arms::{compare, short_messages, ArmStat, Text};
+use crate::sampling::Sampling;
+use crate::small_card::{Metrics, ServerTemplate, LONG_REPLIES};
+use crate::trace::{RequestClass, Trace};
+use crate::ttft::{generate_run_prompt_sets, median, PromptSetSpec};
+
+mod client;
+mod servers;
+mod tables;
+
+pub use servers::{find_nsys, listener_of, IgnisServers};
+pub use tables::{exit_code, render};
+use tables::budget_drafting;
+use client::{warm_and_ask_once, Client};
+#[cfg(test)]
+use tables::{drafts_table, figures};
+
+/// What a load drafts with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Drafting {
+    Off,
+    Mtp,
+    Dflash2,
+}
+
+impl Drafting {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "off" => Ok(Self::Off),
+            "mtp" => Ok(Self::Mtp),
+            "dflash2" => Ok(Self::Dflash2),
+            other => Err(format!("--drafting {other}: one of off, mtp, dflash2")),
+        }
+    }
+
+    /// The `--spec-backend` value.
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Mtp => "mtp",
+            Self::Dflash2 => "dflash2",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Off => "no drafting",
+            Self::Mtp => "the MTP head",
+            Self::Dflash2 => "DFlash2",
+        }
+    }
+}
+
+/// One way of drafting a run measures (GitHub #817): the drafter, and the
+/// row budget a round's lanes share when it names one of its own
+/// (`--spec-draft-rows`), so that one build tries how many lanes draft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Arm {
+    pub drafting: Drafting,
+    pub rows: Option<u32>,
+}
+
+impl From<Drafting> for Arm {
+    fn from(drafting: Drafting) -> Self {
+        Self { drafting, rows: None }
+    }
+}
+
+impl Arm {
+    /// `off`, `mtp`, `dflash2`, or a drafter at a row budget: `dflash2:rows=7`.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let (drafter, budget) = raw.split_once(':').map_or((raw, None), |(d, b)| (d, Some(b)));
+        let drafting = Drafting::parse(drafter)?;
+        let Some(budget) = budget else { return Ok(drafting.into()) };
+        let rows = budget.strip_prefix("rows=").and_then(|n| n.parse::<u32>().ok());
+        match rows {
+            Some(_) if drafting == Drafting::Off => Err(format!("--drafting {raw}: no drafter, no row budget")),
+            Some(rows) => Ok(Self { drafting, rows: Some(rows) }),
+            None => Err(format!("--drafting {raw}: a drafter takes `:rows=<n>` and nothing else")),
+        }
+    }
+
+    fn name(self) -> String {
+        match self.rows {
+            Some(rows) => format!("{}, a row budget of {rows}", self.drafting.name()),
+            None => self.drafting.name().to_string(),
+        }
+    }
+
+    /// The start's directory name.
+    fn dir(self) -> String {
+        match self.rows {
+            Some(rows) => format!("{}-rows{rows}", self.drafting.flag()),
+            None => self.drafting.flag().to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Unit {
+    /// Higher is better.
+    TokensPerSecond,
+    /// Lower is better.
+    Seconds,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Figure {
+    pub measure: String,
+    pub unit: Unit,
+    pub value: f64,
+}
+
+/// One start of one build.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Start {
+    /// Its place in [`Record::builds`].
+    pub build: usize,
+    pub drafting: Drafting,
+    pub figures: Vec<Figure>,
+    /// Where the time went, request by request, each sent alone: writing the
+    /// short requests' answers, the first token of a long prompt, and of a
+    /// short one.
+    pub writing: Vec<Spent>,
+    pub reading: Vec<Spent>,
+    pub short: Vec<Spent>,
+    /// Why it does not say where its time went.
+    pub no_budget: Option<String>,
+    /// Why this build cannot draft so.
+    pub skipped: Option<String>,
+    pub errors: Vec<String>,
+    /// What makes its figures no measurement.
+    pub void: Vec<String>,
+    /// The n-gram rows it held in RAM, from its `ignis.ngram.hot_rows` event.
+    #[serde(default)]
+    pub ngram_rows: Option<NgramRows>,
+    /// The row budget it was started with, when its arm names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u32>,
+    /// GitHub #829: what each phase's verify rounds drafted, position by
+    /// position.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drafted: Vec<Drafted>,
+}
+
+impl Start {
+    pub fn arm(&self) -> Arm {
+        Arm { drafting: self.drafting, rows: self.rows }
+    }
+}
+
+/// GitHub #829: the drafts a phase's verify rounds verified and committed at
+/// each position, from the server's counters before and after it
+/// (`ignis_speculative_position_*_total`): how many of a round's drafts pass,
+/// by position, on what was written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Drafted {
+    /// The phase: a kind of text written alone, requests at once, the agent
+    /// requests.
+    pub what: String,
+    pub rounds: u64,
+    /// Rounds that verified a draft at position `j + 1`, and those that
+    /// committed it.
+    pub verified_at: Vec<u64>,
+    pub committed_at: Vec<u64>,
+}
+
+impl Drafted {
+    /// The change across a phase; `None` when the read after it has no
+    /// counters (no verify round has run). A counter the read before lacks
+    /// counts from zero.
+    pub fn between(what: &str, before: &Metrics, after: &Metrics) -> Option<Self> {
+        let rounds = after.speculative_rounds()?;
+        let change = |name: &str| -> Vec<u64> {
+            let (b, a) = (before.by_position(name), after.by_position(name));
+            a.iter().enumerate().map(|(j, &n)| (n - b.get(j).copied().unwrap_or(0.0)).max(0.0) as u64).collect()
+        };
+        Some(Self {
+            what: what.to_string(),
+            rounds: (rounds - before.speculative_rounds().unwrap_or(0.0)).max(0.0) as u64,
+            verified_at: change("ignis_speculative_position_drafted_total"),
+            committed_at: change("ignis_speculative_position_accepted_total"),
+        })
+    }
+}
+
+/// What a start's load put of the n-gram table in RAM: `--ngram-hot-bytes auto`
+/// sizes it from the free RAM at that moment, so two starts of one run can differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NgramRows {
+    pub hot_bytes: u64,
+    pub whole_table: bool,
+}
+
+impl NgramRows {
+    fn say(self) -> String {
+        let gb = self.hot_bytes as f64 / 1e9;
+        if self.whole_table { format!("the whole table, {gb:.2} GB") } else { format!("{gb:.2} GB of the table") }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Build {
+    pub name: String,
+    /// The server's file name and the start of its sha256.
+    pub server: String,
+    /// How its kernels share the GPU's time, from a launch of its own under
+    /// the profiler.
+    pub kernels: Option<KernelShares>,
+    /// Why it has none.
+    pub no_kernels: Option<String>,
+}
+
+pub const SCHEMA: &str = "ignis-qwen4-compare/1";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Record {
+    pub schema: String,
+    pub started_at: String,
+    pub finished_at: String,
+    pub artifact: String,
+    /// A 16 GB card simulated by a VRAM budget.
+    pub simulated_16gb: bool,
+    /// A run to see that the command works: never a measurement.
+    pub smoke: bool,
+    pub long_tokens: u32,
+    /// The recorded agent requests, or why none was sent.
+    pub agent_requests: Result<usize, String>,
+    pub builds: Vec<Build>,
+    pub starts: Vec<Start>,
+}
+
+// ── the run's order ───────────────────────────────────────────────────────
+
+/// The builds' starts in order, every other turn reversed, so that a drift of
+/// the card falls on both alike.
+pub fn mirrored(builds: usize, starts: usize) -> Vec<usize> {
+    (0..starts).flat_map(|turn| (0..builds).map(move |b| if turn % 2 == 0 { b } else { builds - 1 - b })).collect()
+}
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub out: PathBuf,
+    pub artifact: String,
+    /// The builds' names and servers, the one compared against first.
+    pub builds: Vec<(String, String)>,
+    pub drafting: Vec<Arm>,
+    /// How often each build is started for each way of drafting.
+    pub starts: usize,
+    /// How many requests "at once" is, each count written at temperature 0
+    /// and 1; the most of them sets the lanes and reads long prompts at once.
+    pub at_once: Vec<usize>,
+    pub simulated_16gb: bool,
+    pub smoke: bool,
+    /// What an answer may be long.
+    pub reply_tokens: u32,
+    pub long_tokens: u32,
+    /// The longest prompt whose first token is timed; 0 for none.
+    pub longest_tokens: u32,
+    /// How many requests a figure of one request at a time is made of.
+    pub samples: usize,
+    /// The recorded agent session, and how many of its requests are sent.
+    pub agent_trace: PathBuf,
+    pub agent_requests: usize,
+    /// Say which kernels share the GPU's time, from a launch a build under the
+    /// profiler.
+    pub kernels: bool,
+}
+
+impl Options {
+    pub fn new(out: PathBuf, artifact: String, builds: Vec<(String, String)>, agent_trace: PathBuf) -> Self {
+        Self {
+            out,
+            artifact,
+            builds,
+            drafting: vec![Drafting::Off.into(), Drafting::Mtp.into(), Drafting::Dflash2.into()],
+            starts: 2,
+            at_once: vec![4],
+            simulated_16gb: false,
+            smoke: false,
+            reply_tokens: 512,
+            long_tokens: 8192,
+            longest_tokens: 65_536,
+            samples: 3,
+            agent_trace,
+            agent_requests: 6,
+            kernels: true,
+        }
+    }
+
+    /// The smallest run that uses every part of the command.
+    pub fn smallest(mut self) -> Self {
+        self.smoke = true;
+        self.drafting = vec![Drafting::Mtp.into()];
+        self.starts = 1;
+        self.at_once = vec![2];
+        self.reply_tokens = 128;
+        self.long_tokens = 2048;
+        self.longest_tokens = 0;
+        self.samples = 1;
+        self.agent_requests = 1;
+        self
+    }
+}
+
+/// Starts the builds' servers and stops them: `ignis-server`, or a test's
+/// fake.
+pub trait Servers {
+    /// The load of `build` with `args`, once it serves, with the server's clock
+    /// on; its output is `server.log` and `server.log.err` in `dir`.
+    fn start(&mut self, build: usize, args: &[String], dir: &Path) -> Result<Launched, String>;
+    /// The compilers seen at work while it ran.
+    fn stop(&mut self) -> Vec<String>;
+    /// How the kernels share the GPU's time while `drive` asks, from a start
+    /// under the profiler.
+    fn kernels(&mut self, build: usize, args: &[String], dir: &Path, drive: &mut dyn FnMut(&Launched)) -> Result<KernelShares, String>;
+}
+
+/// The context of every load: a recorded agent request is long.
+const CONTEXT: u32 = 262_144;
+/// And of the simulated 16 GB card, as #807 measured it.
+const CONTEXT_16GB: u32 = 131_072;
+
+impl Options {
+    /// The most requests the run sends at once.
+    fn most_at_once(&self) -> usize {
+        self.at_once.iter().copied().max().unwrap_or(2)
+    }
+}
+
+/// The flags of a load. Both builds run on the same ones, whatever their
+/// profiles say.
+pub fn launch_args(opts: &Options, arm: Arm) -> Vec<String> {
+    let (sim, drafting) = (opts.simulated_16gb, arm.drafting);
+    let mut args: Vec<String> = [
+        ("--profile", if sim { "none" } else { "rtx5090" }.to_string()),
+        ("--model-max-context", if sim { CONTEXT_16GB } else { CONTEXT }.to_string()),
+        ("--model-kv-format", "hq-e8-2b".to_string()),
+        ("--model-prefill-chunk", "2048".to_string()),
+        ("--model-prefill-chunk-solo", "2048".to_string()),
+        ("--spec-decode-lanes", if sim { opts.most_at_once() } else { opts.most_at_once().max(8) }.to_string()),
+        ("--spec-backend", drafting.flag().to_string()),
+        // The rtx5090 profile turns Qwen4-35B-A3B's vision on when its companion is beside the artifact; the
+        // baseline has no vision there. The flag for every model is one both builds know, where the model's
+        // own (`--qwen435ba3b-vision-enabled`) is unrecognized by a build older than the vision companion.
+        ("--vision-enabled", "false".to_string()),
+        // A 16 GB card's host is not asked to hold the whole table.
+        ("--ngram-hot-bytes", if sim { "1G" } else { "auto" }.to_string()),
+        ("--server-request-timeout", "0".to_string()),
+        ("--server-stream-timeout", "0".to_string()),
+    ]
+    .into_iter()
+    .flat_map(|(flag, value)| [flag.to_string(), value])
+    .collect();
+    match drafting {
+        Drafting::Off => {}
+        Drafting::Mtp => args.extend(["--spec-draft-tokens".to_string(), "2".to_string()]),
+        Drafting::Dflash2 => args.extend(["--spec-draft-tokens".to_string(), "7".to_string()]),
+    }
+    if let Some(rows) = arm.rows {
+        args.extend(["--spec-draft-rows".to_string(), rows.to_string()]);
+    }
+    if sim {
+        args.extend(["--vram-budget-bytes".to_string(), BUDGET_16GB_BYTES.to_string()]);
+        args.extend(["--vram-allow-expert-cache-below-floor".to_string(), "true".to_string()]);
+    }
+    args
+}
+
+fn say(msg: &str) {
+    eprintln!("{} qwen4-compare: {msg}", crate::time::utc_timestamp(crate::time::unix_now()));
+}
+
+/// Every start in turn, then each build's kernels; the record is on disk after
+/// each.
+pub fn run(opts: &Options, servers: &mut dyn Servers) -> Record {
+    let now = || crate::time::utc_timestamp(crate::time::unix_now());
+    let agent = agent_requests(opts);
+    if let Err(e) = &agent {
+        say(&format!("{e}: the rest is measured"));
+    }
+    let mut record = Record {
+        schema: SCHEMA.to_string(),
+        started_at: now(),
+        finished_at: now(),
+        artifact: opts.artifact.clone(),
+        simulated_16gb: opts.simulated_16gb,
+        smoke: opts.smoke,
+        long_tokens: opts.long_tokens,
+        agent_requests: agent.as_ref().map(Vec::len).map_err(String::clone),
+        builds: opts.builds.iter().map(|(name, server)| Build { name: name.clone(), server: server.clone(), kernels: None, no_kernels: None }).collect(),
+        starts: Vec::new(),
+    };
+    let save = |record: &mut Record| {
+        record.finished_at = now();
+        let json = serde_json::to_string_pretty(record).expect("a record is JSON");
+        if let Err(e) = std::fs::write(opts.out.join("qwen4-compare.json"), json + "\n") {
+            say(&format!("the record was not written: {e}"));
+        }
+    };
+    let agent = agent.unwrap_or_default();
+    for &arm in &opts.drafting {
+        for (turn, build) in mirrored(opts.builds.len(), opts.starts).into_iter().enumerate() {
+            if record.starts.iter().any(|s| s.build == build && s.drafting == arm.drafting && s.skipped.is_some()) {
+                continue;
+            }
+            let dir = opts.out.join(format!("{}-{}-{}", arm.dir(), turn + 1, opts.builds[build].0));
+            say(&format!("{}, {}, start {}", opts.builds[build].0, arm.name(), turn + 1));
+            let start = measure(opts, servers, build, arm, &dir, &agent);
+            record.starts.push(start);
+            save(&mut record);
+        }
+    }
+    for build in 0..opts.builds.len() {
+        let Some(arm) = budget_drafting(&record, build).filter(|_| opts.kernels) else { continue };
+        // A build without the clock has no budget to split.
+        let of_build = || record.starts.iter().filter(|s| s.build == build);
+        if of_build().all(|s| s.writing.is_empty() && s.reading.is_empty() && s.short.is_empty()) {
+            record.builds[build].no_kernels = Some("it has no budget to split, so it was not started under the profiler".to_string());
+            save(&mut record);
+            continue;
+        }
+        say(&format!("{}, under the profiler", opts.builds[build].0));
+        let dir = opts.out.join(format!("kernels-{}", opts.builds[build].0));
+        let shares = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|()| {
+            servers.kernels(build, &launch_args(opts, arm), &dir, &mut |launched| warm_and_ask_once(opts, launched))
+        });
+        match shares {
+            Ok(shares) => record.builds[build].kernels = Some(shares),
+            Err(e) => record.builds[build].no_kernels = Some(e),
+        }
+        save(&mut record);
+    }
+    record
+}
+
+/// The requests of the recorded session a run sends, spread over the whole of
+/// it.
+fn agent_requests(opts: &Options) -> Result<Vec<Request>, String> {
+    if !opts.agent_trace.is_file() {
+        return Err(format!("no recorded agent requests at {}", opts.agent_trace.display()));
+    }
+    // A parse error quotes the line it fails on.
+    let trace = Trace::from_path(&opts.agent_trace).map_err(|_| format!("{} is no trace", opts.agent_trace.display()))?;
+    let (lines, wanted) = (trace.lines(), opts.agent_requests.min(trace.len()));
+    Ok((0..wanted).map(|i| Request { max_tokens: opts.reply_tokens, stream: true, ..lines[i * lines.len() / wanted].request() }).collect())
+}
+
+fn measure(opts: &Options, servers: &mut dyn Servers, build: usize, arm: Arm, dir: &Path, agent: &[Request]) -> Start {
+    let drafting = arm.drafting;
+    let mut start = Start {
+        build,
+        drafting,
+        rows: arm.rows,
+        figures: Vec::new(),
+        writing: Vec::new(),
+        reading: Vec::new(),
+        short: Vec::new(),
+        no_budget: None,
+        skipped: None,
+        errors: Vec::new(),
+        void: Vec::new(),
+        ngram_rows: None,
+        drafted: Vec::new(),
+    };
+    // A start that never ran writes no log: an earlier run's is not its.
+    let _ = std::fs::remove_dir_all(dir);
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        start.errors.push(format!("{}: {e}", dir.display()));
+        return start;
+    }
+    match servers.start(build, &launch_args(opts, arm), dir) {
+        Ok(launched) => {
+            if let Err(e) = own_config(dir) {
+                start.void.push(e);
+            }
+            match ngram_rows(dir) {
+                Some(rows) => start.ngram_rows = Some(rows),
+                None => start.void.push("the load does not say how many n-gram rows it held in RAM".to_string()),
+            }
+            Client::new(&launched, dir).measure(opts, agent, &mut start);
+        }
+        Err(e) => match refused_drafter(dir).filter(|_| drafting == Drafting::Dflash2) {
+            Some(refusal) => start.skipped = Some(refusal),
+            None => start.errors.push(e),
+        },
+    }
+    start.void.extend(servers.stop().into_iter().map(|build| format!("a build ran beside it: {build}")));
+    start
+}
+
+/// The server's refusal to draft with DFlash2, when its output holds one: an
+/// event's error, or a line of its standard error, that names it.
+fn refused_drafter(dir: &Path) -> Option<String> {
+    let read = |log: &str| std::fs::read_to_string(dir.join(log)).unwrap_or_default();
+    let names = |text: &str| text.to_ascii_lowercase().contains("dflash2");
+    let logged = crate::qwen4::events(&read("server.log")).into_iter().find_map(|(_, attributes)| attributes["error"].as_str().filter(|e| names(e)).map(str::to_string));
+    logged.or_else(|| read("server.log.err").lines().find(|l| names(l)).map(|l| l.trim().to_string()))
+}
+
+/// The n-gram rows the load held in RAM, from its `ignis.ngram.hot_rows` event.
+fn ngram_rows(dir: &Path) -> Option<NgramRows> {
+    let log = std::fs::read_to_string(dir.join("server.log")).unwrap_or_default();
+    let event = crate::qwen4::events(&log).into_iter().find(|e| e.0 == "ignis.ngram.hot_rows")?.1;
+    Some(NgramRows { hot_bytes: event["hot_bytes"].as_u64()?, whole_table: event["whole_table"].as_bool()? })
+}
+
+/// The load read the run's own config file, and no other.
+fn own_config(dir: &Path) -> Result<(), String> {
+    let log = std::fs::read_to_string(dir.join("server.log")).unwrap_or_default();
+    let source = crate::qwen4::events(&log).into_iter().find(|e| e.0 == "ignis.config.source").map(|e| e.1);
+    match source {
+        Some(source) if source["source"] == "explicit" => Ok(()),
+        Some(source) => Err(format!("the load read a config file that is not the run's: {}", source["path"])),
+        None => Err("the load does not say which config file it read".to_string()),
+    }
+}
+
+fn unix_us() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64)
+}
+
+fn chat(id: String, messages: Value, max_tokens: u32) -> Request {
+    Request {
+        id,
+        class: RequestClass::Main,
+        prompt: serde_json::json!({ "messages": messages }).to_string(),
+        max_tokens,
+        stream: true,
+        include_usage: true,
+        enable_thinking: Some(false),
+        images: Vec::new(),
+    }
+}
+
+fn one_message(text: &str) -> Value {
+    serde_json::json!([{ "role": "user", "content": text }])
+}
+
+/// The short requests a run writes answers to; each `variant` is a text of its
+/// own.
+const WRITTEN: [&str; 4] = ["code", "JSON", "conversation", "prose"];
+
+fn written(kind: &str, variant: usize) -> Value {
+    match kind {
+        "code" => {
+            let ask = LONG_REPLIES[variant % LONG_REPLIES.len()].1.trim();
+            one_message(&format!("{ask}\n\nEnd with usage example {}.", variant + 1))
+        }
+        "JSON" => short_messages(Text::Json, variant + 1),
+        "conversation" => short_messages(Text::Conv, variant + 1),
+        _ => short_messages(Text::Prose, variant + 1),
+    }
+}
+
+/// Every token after the first over the time they took, of requests each sent
+/// alone.
+fn speed(outcomes: &[Outcome]) -> Option<f64> {
+    let last = |o: &Outcome| o.token_times_ms.last().copied().unwrap_or(o.ttft_ms);
+    let tokens: f64 = outcomes.iter().map(|o| f64::from(o.n_tokens.saturating_sub(1))).sum();
+    let ms: f64 = outcomes.iter().map(|o| last(o) - o.ttft_ms).sum();
+    (ms > 0.0 && tokens > 0.0).then(|| tokens * 1000.0 / ms)
+}
+
+/// The tokens after each reply's first, and the seconds from the first reply's
+/// first chunk to the last one's last, of requests written together.
+fn written_together(outcomes: &[Outcome]) -> (f64, f64) {
+    let last = |o: &Outcome| o.token_times_ms.last().copied().unwrap_or(o.ttft_ms);
+    let tokens: f64 = outcomes.iter().map(|o| f64::from(o.n_tokens.saturating_sub(1))).sum();
+    let ms = outcomes.iter().map(last).fold(0.0, f64::max) - outcomes.iter().map(|o| o.ttft_ms).fold(f64::INFINITY, f64::min);
+    (tokens, ms.max(0.0) / 1000.0)
+}
+
+fn gcd(a: usize, b: usize) -> usize {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+/// What a request's failure may say: a server's error can quote the prompt.
+fn status_of(error: &str) -> String {
+    let code = error.split_once("-> ").and_then(|(_, rest)| rest.get(..3)).filter(|code| code.bytes().all(|b| b.is_ascii_digit()));
+    code.map_or("it did not answer".to_string(), |code| format!("the server answered {code}"))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_starts_go_in_mirrored_order() {
+        assert_eq!(mirrored(2, 2), [0, 1, 1, 0]);
+        assert_eq!(mirrored(2, 3), [0, 1, 1, 0, 0, 1]);
+        assert_eq!(mirrored(1, 2), [0, 0]);
+    }
+
+    fn start(build: usize, writing: f64, first_token: f64) -> Start {
+        Start {
+            build,
+            drafting: Drafting::Mtp,
+            figures: vec![
+                Figure { measure: "writing code".to_string(), unit: Unit::TokensPerSecond, value: writing },
+                Figure { measure: "first token of a short prompt".to_string(), unit: Unit::Seconds, value: first_token },
+            ],
+            writing: Vec::new(),
+            reading: Vec::new(),
+            short: Vec::new(),
+            no_budget: None,
+            skipped: None,
+            errors: Vec::new(),
+            void: Vec::new(),
+            ngram_rows: None,
+            rows: None,
+            drafted: Vec::new(),
+        }
+    }
+
+    fn record(starts: Vec<Start>) -> Record {
+        Record {
+            schema: SCHEMA.to_string(),
+            started_at: "2026-12-05T08:00:00Z".to_string(),
+            finished_at: "2026-12-05T09:00:00Z".to_string(),
+            artifact: "qwen4.ninfer".to_string(),
+            simulated_16gb: false,
+            smoke: false,
+            long_tokens: 8192,
+            agent_requests: Ok(6),
+            builds: ["A", "B"].map(|name| Build { name: name.to_string(), server: format!("{name}.exe"), kernels: None, no_kernels: None }).to_vec(),
+            starts,
+        }
+    }
+
+    #[test]
+    fn a_figure_is_the_mean_of_a_builds_starts_and_says_how_far_apart_they_were() {
+        // A B B A: A writes 100 and 104 tok/s, B 110 and 112; B's first token
+        // takes 1.2 s against A's 1.0.
+        let table = figures(&record(vec![start(0, 100.0, 1.0), start(1, 110.0, 1.2), start(1, 112.0, 1.2), start(0, 104.0, 1.0)]), Drafting::Mtp.into());
+        let rows: Vec<&str> = table.lines().collect();
+        assert_eq!(rows[2], "| measure | A | B | B against A |");
+        // The spread is the larger of the 95% interval (4.3%) and the starts'
+        // ranges (3.9%).
+        assert_eq!(rows[4], "| writing code, tok/s | 102.0 (3.9%) | 111.0 (1.8%) | **faster**, +8.8% |");
+        assert_eq!(rows[5], "| first token of a short prompt, s | 1.000 (0.0%) | 1.200 (0.0%) | **slower**, +20.0% |");
+    }
+
+    /// GitHub #829: what a phase drafted, position by position, is the change
+    /// of the server's per-position counters across it; a server that has run
+    /// no verify round yet exports none, and its phase starts from zero.
+    #[test]
+    fn a_phase_counts_the_drafts_each_position_verified_and_committed() {
+        let read = |rounds: u64, verified: [u64; 3], committed: [u64; 3]| {
+            let mut text = format!("ignis_speculative_rounds_total {rounds}\n");
+            for (j, (v, c)) in verified.iter().zip(&committed).enumerate() {
+                text.push_str(&format!("ignis_speculative_position_drafted_total{{position=\"{}\"}} {v}\n", j + 1));
+                text.push_str(&format!("ignis_speculative_position_accepted_total{{position=\"{}\"}} {c}\n", j + 1));
+            }
+            Metrics::parse(&text)
+        };
+        let before = read(10, [10, 10, 10], [8, 5, 2]);
+        let after = read(30, [30, 30, 20], [24, 15, 6]);
+        let code = Drafted { what: "code".to_string(), rounds: 20, verified_at: vec![20, 20, 10], committed_at: vec![16, 10, 4] };
+        assert_eq!(Drafted::between("code", &before, &after), Some(code));
+        let fresh = Drafted::between("JSON", &Metrics::parse(""), &after).expect("counted from zero");
+        assert_eq!((fresh.rounds, fresh.committed_at), (30, vec![24, 15, 6]));
+        assert_eq!(Drafted::between("prose", &before, &Metrics::parse("")), None, "no counters after the phase: nothing to say");
+    }
+
+    /// The drafts table: by phase and build, the rounds, the tokens a round
+    /// commits (its own and the drafts), and the share of the rounds that
+    /// verified a draft at each position which committed it, a build's starts
+    /// summed.
+    #[test]
+    fn the_drafts_table_gives_tokens_a_round_and_each_positions_share() {
+        let drafted = |what: &str| Drafted { what: what.to_string(), rounds: 20, verified_at: vec![20, 20, 10], committed_at: vec![16, 10, 4] };
+        let mut starts = vec![start(0, 100.0, 1.0), start(0, 100.0, 1.0), start(1, 100.0, 1.0)];
+        starts[0].drafted = vec![drafted("code"), drafted("prose")];
+        starts[1].drafted = vec![drafted("code")];
+        let table = drafts_table(&record(starts), Drafting::Mtp.into());
+        let rows: Vec<&str> = table.lines().collect();
+        assert_eq!(rows[2], "| written | build | rounds | tokens a round | 1 | 2 | 3 |", "{table}");
+        assert_eq!(rows[4], "| code | A | 40 | 2.50 | 0.80 | 0.50 | 0.40 |", "{table}");
+        assert_eq!(rows[5], "| prose | A | 20 | 2.50 | 0.80 | 0.50 | 0.40 |", "{table}");
+        assert_eq!(rows.len(), 6, "B drafted nothing it counted: no row of its own\n{table}");
+        assert_eq!(drafts_table(&record(vec![start(0, 100.0, 1.0)]), Drafting::Mtp.into()), "", "no counts, no table");
+    }
+
+    #[test]
+    fn a_difference_the_starts_spread_covers_is_none() {
+        let table = figures(&record(vec![start(0, 100.0, 1.0), start(1, 104.0, 1.0), start(1, 106.0, 1.0), start(0, 110.0, 1.0)]), Drafting::Mtp.into());
+        assert!(table.contains("| writing code, tok/s | 105.0 (9.5%) | 105.0 (1.9%) | +0.0%, the same within 9.5% |"), "{table}");
+        let one = figures(&record(vec![start(0, 100.0, 1.0), start(1, 120.0, 1.0)]), Drafting::Mtp.into());
+        assert!(one.contains("| 100.0 (one start) | 120.0 (one start) | +20.0%, too few starts to say |"), "{one}");
+    }
+
+    #[test]
+    fn an_arm_names_its_drafter_and_may_name_a_row_budget() {
+        assert_eq!(Arm::parse("dflash2"), Ok(Arm { drafting: Drafting::Dflash2, rows: None }));
+        assert_eq!(Arm::parse("dflash2:rows=7"), Ok(Arm { drafting: Drafting::Dflash2, rows: Some(7) }));
+        assert_eq!(Arm::parse("off"), Ok(Drafting::Off.into()));
+        for refused in ["dflash2:rows=x", "off:rows=4", "mtp:window=3", "eagle"] {
+            assert!(Arm::parse(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn the_profiled_server_is_found_by_its_port() {
+        let netstat = "
+  Proto  Local Address          Foreign Address        State           PID
+  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       1208
+  TCP    127.0.0.1:18811        127.0.0.1:50001        ESTABLISHED     77
+  TCP    127.0.0.1:18811        0.0.0.0:0              LISTENING       4242
+  TCP    127.0.0.1:188111       0.0.0.0:0              LISTENING       9
+";
+        assert_eq!(listener_of(netstat, 18811), Some(4242));
+        assert_eq!(listener_of(netstat, 19811), None);
+    }
+
+    #[test]
+    fn a_failed_request_says_its_status_and_never_what_the_server_quoted() {
+        assert_eq!(status_of("POST http://127.0.0.1:1/v1/chat/completions -> 400 Bad Request: the prompt was 'secret'"), "the server answered 400");
+        assert_eq!(status_of("POST http://127.0.0.1:1/v1/chat/completions failed: connection refused"), "it did not answer");
+    }
+}

@@ -31,9 +31,31 @@ const finished = (tx: IDBTransaction) =>
     tx.onabort = () => reject(tx.error ?? new Error("the transaction was aborted"));
   });
 
+/** The browser refused to open the database (Firefox's `SecurityError` where site data is blocked): nothing can be kept here. */
+export class StoreRefusedError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+    this.name = "StoreRefusedError";
+  }
+}
+
+/** A tab at an older version holds the database: the stored sessions are there, so the page does not go to memory. */
+export class StoreBlockedError extends Error {
+  constructor() {
+    super("another tab of the Playground holds this browser's store at an older version: close it, then reload this page");
+    this.name = "StoreBlockedError";
+  }
+}
+
 function open(factory: IDBFactory, name: string): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const request = factory.open(name, VERSION);
+    let request: IDBOpenDBRequest;
+    try {
+      request = factory.open(name, VERSION);
+    } catch (err) {
+      reject(new StoreRefusedError(err));
+      return;
+    }
     request.onupgradeneeded = () => {
       const db = request.result;
       const has = (store: string) => db.objectStoreNames.contains(store);
@@ -42,14 +64,13 @@ function open(factory: IDBFactory, name: string): Promise<IDBDatabase> {
     };
     // A page of an older version that holds the database open stops the upgrade until it closes, and it never
     // closes by itself: the page says so rather than wait for good. A page of this version steps aside for a newer one.
-    request.onblocked = () =>
-      reject(new Error("another tab of the Playground holds this browser's store at an older version: close it, then reload this page"));
+    request.onblocked = () => reject(new StoreBlockedError());
     request.onsuccess = () => {
       const db = request.result;
       db.onversionchange = () => db.close();
       resolve(db);
     };
-    request.onerror = () => reject(request.error);
+    request.onerror = () => reject(new StoreRefusedError(request.error));
   });
 }
 
@@ -58,7 +79,12 @@ const asBlob = (bytes: Bytes | undefined) => (bytes ? new Blob([bytes.data], { t
 /** The store on `factory` (the browser's `indexedDB`), in the database `name`; opened at the first call, not before. */
 export function openIndexedDbStore(factory: IDBFactory, name = "ignis-playground"): ImageStore {
   let db: Promise<IDBDatabase> | null = null;
-  const connect = () => (db ??= open(factory, name));
+  // A failed open is not kept: the next call tries again, rather than fail the same way until a reload.
+  const connect = () =>
+    (db ??= open(factory, name).catch((err) => {
+      db = null;
+      throw err;
+    }));
   async function read<T>(store: string, key: IDBValidKey): Promise<T | undefined> {
     const tx = (await connect()).transaction(store, "readonly");
     return (await done(tx.objectStore(store).get(key))) as T | undefined;
