@@ -1178,6 +1178,11 @@ target_link_libraries(ignis_kernel_flash_next_sparse_bench PRIVATE ignis_kernel 
 # a tool, NOT a CTest.
 add_executable(ignis_kernel_fp8_decode_bench bench_fp8_decode.cu)
 target_link_libraries(ignis_kernel_fp8_decode_bench PRIVATE ignis_kernel ignis_vendor)
+# The six-bit form of the dense matrices and its decode-width linear against the FP8 GEMV on the
+# rounded codes and a host oracle, at Qwen4-35B-A3B's shapes (GitHub #881). GPU.
+add_executable(ignis_kernel_f6_linear_test test_f6_linear.cu)
+target_link_libraries(ignis_kernel_f6_linear_test PRIVATE ignis_kernel ignis_vendor)
+add_test(NAME ignis_kernel_f6_linear_test COMMAND ignis_kernel_f6_linear_test)
 # The dense FP8 matrices of one prefill chunk at one model's shapes, timed kind by kind (GitHub #822):
 # a tool, NOT a CTest.
 add_executable(ignis_kernel_fp8_prefill_bench bench_fp8_prefill.cu)

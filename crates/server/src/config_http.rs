@@ -1088,8 +1088,10 @@ mod tests {
         assert!(!reloads(ModelFamily::Qwen4_35bA3b, json!({ "speed": { "options": false } })), "the value already running");
         assert!(!reloads(ModelFamily::Qwen38_27b, json!({ "speed": { "options": true } })), "the 27B takes none");
         assert!(!reloads(ModelFamily::FlashNext, json!({ "speed": { "options": true } })), "Flash-Next takes none");
-        let held = config(&["--profile", "none", "--model-prefill-dense-activations", "bf16"]).for_family(ModelFamily::Qwen4_35bA3b).unwrap();
-        assert!(!needs_reload(&held, &held.with_patch(&read_patch(&json!({ "speed": { "options": true } })).unwrap()).unwrap()), "held off by its own flag");
+        let held = config(&["--profile", "none", "--model-prefill-dense-activations", "bf16", "--model-dense-six-bit", "false"]).for_family(ModelFamily::Qwen4_35bA3b).unwrap();
+        assert!(!needs_reload(&held, &held.with_patch(&read_patch(&json!({ "speed": { "options": true } })).unwrap()).unwrap()), "held off by their own flags");
+        let one_held = config(&["--profile", "none", "--model-prefill-dense-activations", "bf16"]).for_family(ModelFamily::Qwen4_35bA3b).unwrap();
+        assert!(needs_reload(&one_held, &one_held.with_patch(&read_patch(&json!({ "speed": { "options": true } })).unwrap()).unwrap()), "GitHub #881's six-bit form left to the switch");
     }
 
     /// GitHub #869: Qwen4-35B-A3B's draft length's rows and its draft
@@ -1109,6 +1111,20 @@ mod tests {
         assert!(!reloads(json!({ "spec": { "qwen435ba3b": { "draft_length_rows": 8 } } })), "the value already running");
         let refused = running.with_patch(&read_patch(&json!({ "spec": { "qwen435ba3b": { "draft_length_rows": 40 } } })).unwrap());
         assert!(refused.is_err_and(|e| e.0.contains("draft_length_rows") && e.0.contains("40")));
+    }
+
+    /// GitHub #881: Qwen4-35B-A3B's dense six-bit form is shown in its
+    /// section of the model group of `GET /v1/config`, off, and turning it
+    /// on is a reload: the load rewrites the matrices.
+    #[test]
+    fn the_dense_six_bit_form_is_shown_off_and_reloads() {
+        let running = config(&["--profile", "none"]).for_family(ModelFamily::Qwen4_35bA3b).unwrap();
+        let document = visible_document(&running);
+        assert_eq!(document["model"]["qwen435ba3b"]["dense_six_bit"], false, "{document}");
+        let patched =
+            running.with_patch(&read_patch(&json!({ "model": { "qwen435ba3b": { "dense_six_bit": true } } })).unwrap()).unwrap();
+        assert!(patched.dense_six_bit);
+        assert!(needs_reload(&running, &patched));
     }
 
     /// ADR 0057: the reload check keys on the table the load runs, not on

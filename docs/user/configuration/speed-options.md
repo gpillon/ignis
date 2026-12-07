@@ -16,6 +16,7 @@ apply to.
 ignis-server --speed-options on                     # every speed option on
 ignis-server --speed-options on --model-prefill-dense-activations bf16   # all but one
 ignis-server --model-prefill-dense-activations fp8  # one, without the switch
+ignis-server --model-dense-six-bit true             # another, without the switch
 ```
 
 ## The options
@@ -23,6 +24,7 @@ ignis-server --model-prefill-dense-activations fp8  # one, without the switch
 | Option | Models | What it changes | Gain | Quality price | Owner's decision | Release |
 |---|---|---|---|---|---|---|
 | `--model-prefill-dense-activations fp8` ([details](context-and-speculation.md)) | Qwen4-35B-A3B | A prompt chunk's dense FP8 matrices take FP8 activations instead of BF16, on a chunk of 512 tokens or more: the gated delta net's qkv, z and output projections and the attention's query and output projections. Writing is unchanged. | Kernels: 20.8 ms less on a 2,048-token chunk on the RTX 5090. Served on the RTX 5090, against the same build with it off and no drafting: the first token of an 8,192-token prompt 11.3% sooner (12.7% with four requests at once), of a 65,536-token prompt 12.3% sooner (4.60 s to 4.04 s), of the agent requests 12.2% sooner; writing unchanged. | The prompt's KLD against the original model: 1.046x on `hq-e8-2b` KV (top-1 -0.28 points), within the 1.05x limit; 1.053x on `bf16` KV, past it. Two domains go past 1.10x: 2,048-token prose (1.105x, both KV formats) and 8,192-token code (1.117x, `bf16` KV). | Off by default, the owner's call with both measured; on through the switch or its own field. Runs on a card of compute capability 12.0 (RTX 50, RTX PRO). | 0.11.3 |
+| `--model-dense-six-bit true` ([details](context-and-speculation.md)) | Qwen4-35B-A3B | The dense FP8 matrices are held in six bits: the load rewrites the gated delta net's, the attention's and the indexer's projections, the shared expert's, the n-gram embedding's and the output head from 8 bits to 6 in place, each 16 values sharing one shift, the small values of a group rounded to its step. Decode and verify rounds and the drafters' head scoring read a quarter fewer bytes of them; a prompt chunk reads the same rounded values. The VRAM the load holds is unchanged. | Kernels: the dense matrices' decode chains take 7.2-13.5% less at 1 to 7 rows on the RTX 5090, about the same at 8; the output head 10-21% less. Served writing speed: not measured yet. | The KLD against the original model, relative to the 8-bit load's: 1.020x on `hq-e8-2b` KV both for a prompt and for writing on 4 lanes (top-1 -0.13 and -0.11 points), 1.024x and 1.022x on `bf16` KV (-0.18 and -0.12 points), within the 1.05x limit. No domain goes past 1.10x (the most, 1.056x: 2,048-token math writing on `bf16` KV); three lose more than 0.5 top-1 points: 2,048-token English (-0.71) and Chinese (-0.62) prompts, and 2,048-token prose writing on `bf16` KV (-0.66). | Off by default until its served gain is measured; on through the switch or its own field. Runs on every card. | 0.11.3 |
 
 Each option stays off by default until the owner has seen its served gain
 next to its quality price; bringing one to the default is a change of that
@@ -62,14 +64,15 @@ the switch: delete its line to let the switch decide.
 - **The start line.** Every text model's load says the switch and each option
   the model takes, with its value and what set it, as the
   `ignis.config.speed_options` event:
-  `speed options on: 1 of 1 on for Qwen4-35B-A3B; on: model.prefill_dense_activations fp8 (--speed-options)`.
-  With the switch off: `speed options off: 0 of 1 on for Qwen4-35B-A3B; off:
-  model.prefill_dense_activations bf16 (default); --speed-options on turns
-  them on`. A model that takes none: `speed options on: none for
+  `speed options on: 2 of 2 on for Qwen4-35B-A3B; on: model.prefill_dense_activations fp8 (--speed-options), model.dense_six_bit true (--speed-options)`.
+  With the switch off: `speed options off: 0 of 2 on for Qwen4-35B-A3B; off:
+  model.prefill_dense_activations bf16 (default), model.dense_six_bit false
+  (default); --speed-options on turns them on`. A model that takes none: `speed options on: none for
   Qwen3.8-27B`.
 - **`GET /v1/config`** shows the switch under `speed.options` and each
   option's value in force in its model's section
-  (`model.qwen435ba3b.prefill_dense_activations`).
+  (`model.qwen435ba3b.prefill_dense_activations`,
+  `model.qwen435ba3b.dense_six_bit`).
   `GET /v1/config/origins` says where it came from: `speed_options` for an
   option the switch turned on, spelled by the switch's own flag, env var or
   file key, else the option's own source.

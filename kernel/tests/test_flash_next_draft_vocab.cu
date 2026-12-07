@@ -13,12 +13,15 @@
 //   below it the list's rows again.
 // - In a captured graph the calls give what they give eagerly.
 // - A list is refused by name: no id, too few, one outside the vocabulary, one twice.
+// - GitHub #881: on a head in the six-bit form (ignis_f6_linear.h) a list's k best are, ids and
+//   values bit for bit, those of the FP8 head holding the form's rounded codes, from one row to eight.
 //
 // GPU test (ADR 0006): no SKIP_RETURN_CODE, a missing device fails.
 
 #include "flash_next/draft_vocab.h"
 
 #include "ignis_dflash2_topk.h"
+#include "ignis_f6_linear.h"
 #include "ignis_fp8_linear.h"
 
 #include "ninfer/ops/argmax.h"
@@ -98,8 +101,9 @@ struct Head {
   int32_t cols = 0;
   std::vector<uint8_t> payload;
   void *device = nullptr;
+  ignis::flash_next::WeightFormat format = ignis::flash_next::WeightFormat::Fp8RowScale;  // GitHub #881
   ignis::flash_next::Linear linear() const {
-    return {device, kVocab, cols, ignis::flash_next::WeightFormat::Fp8RowScale};
+    return {device, kVocab, cols, format};
   }
 };
 
@@ -283,6 +287,47 @@ void subset_case(int32_t cols) {
     }
     cudaFree(x_dev);
   }
+  cudaFree(h.device);
+}
+
+// GitHub #881: a head in the six-bit form scores a list as the FP8 head of its rounded codes does,
+// bit for bit, from one row to eight; the rounding moved the head (the comparison has power).
+void six_bit_case(int32_t cols) {
+  const std::string at = " (six-bit, hidden " + std::to_string(cols) + ")";
+  const Head h = make_head(cols, 300U + static_cast<uint32_t>(cols));
+  Head form = h, rounded = h;
+  form.format = ignis::flash_next::WeightFormat::F6RowScale;
+  form.device = upload(h.payload);
+  uint64_t unheld = 0;
+  check(ignis_f6_rewrite(form.device, kVocab, static_cast<uint32_t>(cols), &unheld) == 0 && unheld == 0,
+        std::string("the head takes the form: ") + ignis_f6_linear_last_error() + at);
+  cuda_ok(cudaMalloc(&rounded.device, h.payload.size()), "cudaMalloc rounded");
+  check(ignis_f6_to_fp8(form.device, kVocab, static_cast<uint32_t>(cols), rounded.device, nullptr) == 0,
+        std::string("the form's codes: ") + ignis_f6_linear_last_error() + at);
+  cuda_ok(cudaDeviceSynchronize(), "sync");
+  rounded.payload = download(static_cast<const uint8_t *>(rounded.device), h.payload.size());
+  check(rounded.payload != h.payload, "the rounding moved some code" + at);
+  for (int32_t rows : {1, 2, 3, 5, 7, 8}) {
+    const auto x = random_x(rows, cols, 13U * static_cast<uint32_t>(rows));
+    auto *x_dev = upload(x);
+    const auto logits = whole_logits(rounded, x_dev, rows);
+    const std::string r = " at " + std::to_string(rows) + " rows" + at;
+    for (uint32_t trial = 0; trial < 2; ++trial) {
+      const auto ids = list_of(700 + 1800 * static_cast<int32_t>(trial), {}, 17U * trial + rows);
+      const auto v = make(ids);
+      std::vector<std::vector<Pick>> want16, want1;
+      for (int32_t t = 0; t < rows; ++t) {
+        want16.push_back(best(logits, t, ids, dv::kMaxTop));
+        want1.push_back(best(logits, t, ids, 1));
+      }
+      check(same(run_top(*v, form, x_dev, rows, dv::kMaxTop), want16, dv::kMaxTop),
+            "a list of " + std::to_string(ids.size()) + " gives the rounded head's top 16" + r);
+      check(same(run_top(*v, form, x_dev, rows, 1), want1, 1), "and its argmax" + r);
+    }
+    cudaFree(x_dev);
+  }
+  cudaFree(form.device);
+  cudaFree(rounded.device);
   cudaFree(h.device);
 }
 
@@ -659,6 +704,7 @@ int main() {
   refusal_case();
   subset_case(2048);  // Qwen4-35B-A3B
   subset_case(2560);  // Flash-Next
+  six_bit_case(2048);  // Qwen4-35B-A3B, GitHub #881
   tie_case();
   empty_rows_case();
   notes_case();

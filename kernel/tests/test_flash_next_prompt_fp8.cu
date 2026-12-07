@@ -17,12 +17,17 @@
 //               does not take, the output is ignis_fp8_linear's (the route before #880) bit for bit.
 //   capture     a flagged call captured into a graph and replayed writes its eager bytes: the
 //               route syncs and allocates nothing inside a chunk (#878 captures one).
+//   six-bit     GitHub #881: a matrix in the six-bit form (ignis_f6_linear.h) with a stage takes
+//               FP8 activations as the FP8 matrix of its rounded codes does, bit for bit, its codes
+//               staged first; flagged or not, its call is that matrix's; one with no stage (the
+//               head's) does not take them.
 //
 // sm_120a only (the W8A8 GEMM's image). GPU test (ADR 0006): no SKIP_RETURN_CODE, a missing
 // device fails.
 
 #include "flash_next/flash_next_internal.h"
 
+#include "ignis_f6_linear.h"
 #include "ignis_fp8_linear.h"
 #include "ignis_image_gemm.h"
 
@@ -315,6 +320,43 @@ void capture_case(ninfer::DeviceArena &scratch) {
   cudaStreamDestroy(stream);
 }
 
+// GitHub #881: a six-bit matrix with a stage against the FP8 matrix of its rounded codes, flagged
+// (FP8 activations) and not, at a chunk's 700 rows; the head's form, with no stage, takes none.
+void six_bit_case(ninfer::DeviceArena &scratch) {
+  const int32_t rows = 2048, cols = 4096, tokens = 700;
+  std::vector<uint8_t> codes;
+  std::vector<double> wscale;
+  const auto payload = fp8_payload(rows, cols, 0xF6U, codes, wscale);
+  const auto x = activations(tokens, cols, 0x881U);
+  const std::size_t bytes = static_cast<std::size_t>(tokens) * rows * 2;
+  Device form(payload.size()), rounded(payload.size()), stage(payload.size()), dx(x.size() * 2), dy(bytes), dref(bytes);
+  upload(form, payload);
+  upload(dx, x);
+  uint64_t unheld = 0;
+  check(ignis_f6_rewrite(form.p, rows, cols, &unheld) == 0 && unheld == 0,
+        std::string("six-bit: the matrix takes the form: ") + ignis_f6_linear_last_error());
+  check(ignis_f6_to_fp8(form.p, rows, cols, rounded.p, nullptr) == 0,
+        std::string("six-bit: the form's codes: ") + ignis_f6_linear_last_error());
+  cuda_ok(cudaDeviceSynchronize(), "sync");
+  check(bytes_of(rounded, payload.size()) != payload, "six-bit: the rounding moved some code (the comparison has power)");
+  fn::Linear six{form.p, rows, cols, fn::WeightFormat::F6RowScale};
+  check(!fn::takes_fp8_activations(six, tokens), "six-bit: a matrix with no stage (the head's) keeps BF16 activations");
+  six.stage = stage.p;
+  check(fn::takes_fp8_activations(six, tokens), "six-bit: a matrix with a stage takes FP8 activations");
+  const fn::Linear fp8{rounded.p, rows, cols, fn::WeightFormat::Fp8RowScale};
+  for (const bool flag : {true, false}) {
+    const std::string label = std::string("six-bit [2048,4096] x 700 rows, flag ") + (flag ? "on" : "off");
+    cuda_ok(cudaMemset(dy.p, 0xFF, bytes), "poison");
+    cuda_ok(cudaMemset(dref.p, 0xEE, bytes), "poison");
+    check(fn::fn_linear(six, dx.p, tokens, dy.p, false, scratch, nullptr, 0, flag) == 0,
+          label + ": runs: " + fn::fn_last_error());
+    check(fn::fn_linear(fp8, dx.p, tokens, dref.p, false, scratch, nullptr, 0, flag) == 0,
+          label + ": the rounded FP8 matrix runs: " + fn::fn_last_error());
+    cuda_ok(cudaDeviceSynchronize(), "sync");
+    check(bytes_of(dy, bytes) == bytes_of(dref, bytes), label + ": the rounded FP8 matrix's bytes");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -374,6 +416,7 @@ int main() {
   unchanged_case("HC mix down", 256, 8192, 1024, true, scratch);
 
   capture_case(scratch);
+  six_bit_case(scratch);
 
   if (g_failed != 0) {
     std::fprintf(stderr, "flash-next prompt FP8 test: %d check(s) failed\n", g_failed);

@@ -74,6 +74,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <string>
 
 struct ignis_seq_pool;
@@ -186,6 +187,9 @@ enum class WeightFormat : int32_t {
   Fp8RowScale = 0,
   // BF16 / contiguous-le-v1: [rows][cols].
   Bf16 = 1,
+  // GitHub #881: an FP8 row-scale payload whose codes the load rewrote in place to their six-bit
+  // form (ignis_f6_linear.h), its scales where they were.
+  F6RowScale = 2,
 };
 
 // One linear weight, y = W x: `rows` outputs of `cols` inputs.
@@ -194,6 +198,10 @@ struct Linear {
   int32_t rows = 0;
   int32_t cols = 0;
   WeightFormat format = WeightFormat::Fp8RowScale;
+  // GitHub #881, F6RowScale only: where a call past the GEMV's rows stages the form's E4M3 codes for
+  // the FP8 route (the head's spare bytes, program.cu); null for the head itself, whose calls past
+  // them run the form's GEMV in launches of its rows.
+  void *stage = nullptr;
 };
 
 // y[r][o] = sum_c W[o][c] * x[r][c] for `rows` rows of BF16 x, fp32
@@ -222,10 +230,10 @@ inline constexpr int32_t kFp8ActivationsMinOutputs = 1024;
 inline constexpr int32_t kFp8ActivationsMinRows = 512;
 
 // GitHub #880: whether a call of `rows` rows of `w` takes FP8 activations where its call asks for
-// them (above).
+// them (above); GitHub #881: a six-bit matrix with a stage too, its codes staged first.
 inline bool takes_fp8_activations(const Linear &w, int32_t rows) {
-  return w.format == WeightFormat::Fp8RowScale && w.rows >= kFp8ActivationsMinOutputs &&
-         rows >= kFp8ActivationsMinRows;
+  return (w.format == WeightFormat::Fp8RowScale || (w.format == WeightFormat::F6RowScale && w.stage != nullptr)) &&
+         w.rows >= kFp8ActivationsMinOutputs && rows >= kFp8ActivationsMinRows;
 }
 
 // GitHub #880: the scratch a call of `rows` rows of `cols` inputs takes on FP8 activations: the E4M3
@@ -240,9 +248,22 @@ inline std::size_t fp8_activation_bytes(int32_t rows, int32_t cols) {
 // segments, BF16 out, 1..IGNIS_FP8_GEMV_MAX_TOKENS rows): the paired form
 // (ignis_fp8_linear_grouped_paired) up to its IGNIS_FP8_PAIRED_MAX_COLS columns, the one-row form
 // past them, the same bits either way; with `launch_rows`, any rows in launches of at most that
-// many (GitHub #838). 0, or -1 with fn_set_error. [linear.cu]
+// many (GitHub #838). GitHub #881: `format` F6RowScale, segments in the six-bit form
+// (ignis_f6_linear_grouped). 0, or -1 with fn_set_error. [linear.cu]
 int32_t fn_linear_grouped(const ignis_fp8_segment *segments, uint32_t count, int32_t cols, const void *x, int32_t rows,
-                          cudaStream_t stream, int32_t launch_rows = 0);
+                          cudaStream_t stream, int32_t launch_rows = 0,
+                          WeightFormat format = WeightFormat::Fp8RowScale);
+
+// GitHub #881: whether `ls` share one format a grouped launch takes (FP8 row-scale, or the six-bit
+// form), the format then the first's.
+inline bool groupable(std::initializer_list<const Linear *> ls) {
+  const WeightFormat f = (*ls.begin())->format;
+  if (f != WeightFormat::Fp8RowScale && f != WeightFormat::F6RowScale) return false;
+  for (const Linear *l : ls) {
+    if (l->format != f) return false;
+  }
+  return true;
+}
 
 // A GDN layer's own weights (between its HC mix and inject).
 struct GdnWeights {
@@ -294,6 +315,10 @@ struct MoeWeights {
   const void *shared_up = nullptr;           // FP8 row-scale [shared_intermediate, hidden]
   const void *shared_down = nullptr;         // FP8 row-scale [hidden, shared_intermediate]
   const void *shared_expert_gate = nullptr;  // BF16 [hidden]
+  // GitHub #881: the three in the six-bit form, and where a call past the GEMV's rows stages their
+  // E4M3 codes (the head's spare bytes past the linears' stage, program.cu): gate, up, then down.
+  bool shared_f6 = false;
+  void *shared_stage = nullptr;
 };
 
 // The n-gram embedding's device weights (decoder layer `ngram_layer` only).

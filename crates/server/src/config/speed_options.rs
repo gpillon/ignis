@@ -54,6 +54,15 @@ pub const MEMBERS: &[Member] = &[
         runs_on: super::arch::runs_sm120a,
         changes: "a prompt chunk's dense FP8 matrices take FP8 activations",
     },
+    // GitHub #881: the dense FP8 matrices in six bits.
+    Member {
+        group: "model",
+        name: "dense_six_bit",
+        families: &[ModelFamily::Qwen4_35bA3b],
+        on: "true",
+        runs_on: |_| true,
+        changes: "the dense FP8 matrices are held in six bits",
+    },
 ];
 
 /// The switch's own field, `speed.options`.

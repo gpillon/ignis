@@ -342,16 +342,15 @@ int32_t run(const Geometry &g, const Kv &kv, const indexer::Rope &rope, const Qs
     auto *q = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(r * o_width).data);
     auto *out = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(r * o_width).data);
     // GitHub #306, step 6: the three projections of x in one grouped GEMV launch when all three are
-    // FP8 and the call (or each of its launches) is a GEMV's width; a split call's combine takes the
-    // output gate.
+    // FP8 (GitHub #881: or all three six-bit) and the call (or each of its launches) is a GEMV's
+    // width; a split call's combine takes the output gate.
     const bool fusion = fused(Fusion::Qsa);
-    const auto fp8 = [](const Linear &l) { return l.format == WeightFormat::Fp8RowScale; };
     if (fusion && (rows <= IGNIS_FP8_GEMV_MAX_TOKENS || (launch > 0 && launch <= IGNIS_FP8_GEMV_MAX_TOKENS)) &&
-        fp8(w.q_proj) && fp8(w.k_proj) && fp8(w.v_proj)) {
+        groupable({&w.q_proj, &w.k_proj, &w.v_proj})) {
       const ignis_fp8_segment segments[3] = {{w.q_proj.data, static_cast<uint32_t>(q_width), qg},
                                              {w.k_proj.data, static_cast<uint32_t>(kKvWidth), k},
                                              {w.v_proj.data, static_cast<uint32_t>(kKvWidth), v}};
-      if (fn_linear_grouped(segments, 3, g.hidden, x, rows, stream, launch) != 0) {
+      if (fn_linear_grouped(segments, 3, g.hidden, x, rows, stream, launch, w.q_proj.format) != 0) {
         return fail(std::string("the grouped projections: ") + fn_last_error());
       }
     } else if (fn_linear(w.q_proj, x, rows, qg, false, scratch, stream, launch, batch.fp8_activations) != 0 ||
@@ -442,11 +441,10 @@ int32_t run_keys(const Geometry &g, const Kv &kv, const indexer::Rope &rope, con
     auto *v = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(r * kKvWidth).data);
     // run's choice of launch, so each projection takes the route run's takes (a grouped segment is
     // written as its own launch would write it: ignis_fp8_linear.h).
-    const auto fp8 = [](const Linear &l) { return l.format == WeightFormat::Fp8RowScale; };
-    if (fused(Fusion::Qsa) && rows <= IGNIS_FP8_GEMV_MAX_TOKENS && fp8(w.q_proj) && fp8(w.k_proj) && fp8(w.v_proj)) {
+    if (fused(Fusion::Qsa) && rows <= IGNIS_FP8_GEMV_MAX_TOKENS && groupable({&w.q_proj, &w.k_proj, &w.v_proj})) {
       const ignis_fp8_segment segments[2] = {{w.k_proj.data, static_cast<uint32_t>(kKvWidth), k},
                                              {w.v_proj.data, static_cast<uint32_t>(kKvWidth), v}};
-      if (fn_linear_grouped(segments, 2, g.hidden, x, rows, stream) != 0) {
+      if (fn_linear_grouped(segments, 2, g.hidden, x, rows, stream, 0, w.k_proj.format) != 0) {
         return fail(std::string("the grouped projections: ") + fn_last_error());
       }
     } else if (fn_linear(w.k_proj, x, rows, k, false, scratch, stream) != 0 ||

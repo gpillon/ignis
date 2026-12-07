@@ -217,7 +217,11 @@ impl FlashNextLeaf {
         log_load_phase("bind", start.elapsed());
 
         let start = Instant::now();
-        let weights = DeviceWeights::place(&reader, &plan)?;
+        let mut weights = DeviceWeights::place(&reader, &plan)?;
+        // GitHub #881: Qwen4-35B-A3B's dense matrices in six bits, rewritten once here.
+        if options.dense_six_bit {
+            weights.rewrite_six_bit(&plan, &geometry)?;
+        }
         log_load_phase("device_weights", start.elapsed());
 
         // GitHub #557: a vision load's tower, its companion held to this

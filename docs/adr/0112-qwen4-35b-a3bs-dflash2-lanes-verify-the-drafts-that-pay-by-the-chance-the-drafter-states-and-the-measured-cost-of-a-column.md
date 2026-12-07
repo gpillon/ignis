@@ -17,8 +17,9 @@ are `crates/core/src/draft_length.rs`'s.
   and a row has speculation off's bits at any width and window (ADR 0056), so the length never changes the text.
 - **The length rides the drafts.** Chosen when the drafts are handed back, it is the drafts the lane keeps, which
   its next round verifies and a moved conversation carries (ADR 0110): no state of its own.
-- **The cost is measured, not learned.** A fixed setting, measured on the RTX 5090, as is the row cap: the same
-  text gives the same lengths on every run.
+- **The cost is measured, not learned.** A fixed setting measured on the RTX 5090, as is the row cap, and timed
+  again when a round's work changes (`qwen4_dflash2_round_costs`, #882): the same text gives the same lengths on
+  every run.
 - **Lanes together choose one window** (#834). A round runs at its lanes' longest length, on graphs captured at load
   for every narrower window of every width, a line of the VRAM plan (`draft_length_graphs`). The batch is uniform,
   so a round of several lanes takes the window that commits the most tokens a unit of time over all their chances,

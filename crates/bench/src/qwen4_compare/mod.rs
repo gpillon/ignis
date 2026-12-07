@@ -73,46 +73,68 @@ impl Drafting {
 
 /// One way of drafting a run measures (GitHub #817): the drafter, and the
 /// row budget a round's lanes share when it names one of its own
-/// (`--spec-draft-rows`), so that one build tries how many lanes draft.
+/// (`--spec-draft-rows`), so that one build tries how many lanes draft; and
+/// (GitHub #882) the drafts a round may verify when it names a window of its
+/// own (`--spec-draft-tokens`), so that one build tries the MTP head's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Arm {
     pub drafting: Drafting,
     pub rows: Option<u32>,
+    pub drafts: Option<u32>,
 }
 
 impl From<Drafting> for Arm {
     fn from(drafting: Drafting) -> Self {
-        Self { drafting, rows: None }
+        Self { drafting, rows: None, drafts: None }
     }
 }
 
 impl Arm {
-    /// `off`, `mtp`, `dflash2`, or a drafter at a row budget: `dflash2:rows=7`.
+    /// `off`, `mtp`, `dflash2`, or a drafter at a row budget, a window or
+    /// both: `dflash2:rows=7`, `mtp:drafts=3`, `mtp:drafts=3:rows=8` (a run's
+    /// arms are a list with commas).
     pub fn parse(raw: &str) -> Result<Self, String> {
-        let (drafter, budget) = raw.split_once(':').map_or((raw, None), |(d, b)| (d, Some(b)));
-        let drafting = Drafting::parse(drafter)?;
-        let Some(budget) = budget else { return Ok(drafting.into()) };
-        let rows = budget.strip_prefix("rows=").and_then(|n| n.parse::<u32>().ok());
-        match rows {
-            Some(_) if drafting == Drafting::Off => Err(format!("--drafting {raw}: no drafter, no row budget")),
-            Some(rows) => Ok(Self { drafting, rows: Some(rows) }),
-            None => Err(format!("--drafting {raw}: a drafter takes `:rows=<n>` and nothing else")),
+        let (drafter, settings) = raw.split_once(':').map_or((raw, None), |(d, b)| (d, Some(b)));
+        let mut arm: Self = Drafting::parse(drafter)?.into();
+        let Some(settings) = settings else { return Ok(arm) };
+        if arm.drafting == Drafting::Off {
+            return Err(format!("--drafting {raw}: no drafter, no row budget and no window"));
         }
+        for setting in settings.split(':') {
+            let (slot, value) = match setting.split_once('=') {
+                Some(("rows", n)) => (&mut arm.rows, n),
+                Some(("drafts", n)) => (&mut arm.drafts, n),
+                _ => return Err(format!("--drafting {raw}: a drafter takes `:rows=<n>`, `:drafts=<n>` or both, and nothing else")),
+            };
+            match value.parse::<u32>() {
+                Ok(n) if n > 0 && slot.is_none() => *slot = Some(n),
+                _ => return Err(format!("--drafting {raw}: `{setting}` is not a count of 1 or more named once")),
+            }
+        }
+        Ok(arm)
     }
 
     fn name(self) -> String {
-        match self.rows {
-            Some(rows) => format!("{}, a row budget of {rows}", self.drafting.name()),
-            None => self.drafting.name().to_string(),
+        let mut name = self.drafting.name().to_string();
+        if let Some(drafts) = self.drafts {
+            name.push_str(&format!(", {drafts} drafts"));
         }
+        if let Some(rows) = self.rows {
+            name.push_str(&format!(", a row budget of {rows}"));
+        }
+        name
     }
 
     /// The start's directory name.
     fn dir(self) -> String {
-        match self.rows {
-            Some(rows) => format!("{}-rows{rows}", self.drafting.flag()),
-            None => self.drafting.flag().to_string(),
+        let mut dir = self.drafting.flag().to_string();
+        if let Some(drafts) = self.drafts {
+            dir.push_str(&format!("-drafts{drafts}"));
         }
+        if let Some(rows) = self.rows {
+            dir.push_str(&format!("-rows{rows}"));
+        }
+        dir
     }
 }
 
@@ -157,6 +179,9 @@ pub struct Start {
     /// The row budget it was started with, when its arm names one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows: Option<u32>,
+    /// GitHub #882: the window it was started with, when its arm names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drafts: Option<u32>,
     /// GitHub #829: what each phase's verify rounds drafted, position by
     /// position.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -169,7 +194,7 @@ pub struct Start {
 
 impl Start {
     pub fn arm(&self) -> Arm {
-        Arm { drafting: self.drafting, rows: self.rows }
+        Arm { drafting: self.drafting, rows: self.rows, drafts: self.drafts }
     }
 }
 
@@ -442,10 +467,13 @@ pub fn launch_args(opts: &Options, arm: Arm) -> Vec<String> {
     .into_iter()
     .flat_map(|(flag, value)| [flag.to_string(), value])
     .collect();
-    match drafting {
-        Drafting::Off => {}
-        Drafting::Mtp => args.extend(["--spec-draft-tokens".to_string(), "2".to_string()]),
-        Drafting::Dflash2 => args.extend(["--spec-draft-tokens".to_string(), "7".to_string()]),
+    let window = match drafting {
+        Drafting::Off => None,
+        Drafting::Mtp => Some(arm.drafts.unwrap_or(2)),
+        Drafting::Dflash2 => Some(arm.drafts.unwrap_or(7)),
+    };
+    if let Some(window) = window {
+        args.extend(["--spec-draft-tokens".to_string(), window.to_string()]);
     }
     if let Some(rows) = arm.rows {
         args.extend(["--spec-draft-rows".to_string(), rows.to_string()]);
@@ -581,6 +609,7 @@ fn measure(opts: &Options, servers: &mut dyn Servers, build: usize, arm: Arm, di
         build,
         drafting,
         rows: arm.rows,
+        drafts: arm.drafts,
         figures: Vec::new(),
         writing: Vec::new(),
         reading: Vec::new(),
@@ -878,6 +907,7 @@ mod tests {
             void: Vec::new(),
             ngram_rows: None,
             rows: None,
+            drafts: None,
             drafted: Vec::new(),
             answers: Vec::new(),
         }
@@ -1006,10 +1036,13 @@ mod tests {
 
     #[test]
     fn an_arm_names_its_drafter_and_may_name_a_row_budget() {
-        assert_eq!(Arm::parse("dflash2"), Ok(Arm { drafting: Drafting::Dflash2, rows: None }));
-        assert_eq!(Arm::parse("dflash2:rows=7"), Ok(Arm { drafting: Drafting::Dflash2, rows: Some(7) }));
+        assert_eq!(Arm::parse("dflash2"), Ok(Arm { drafting: Drafting::Dflash2, rows: None, drafts: None }));
+        assert_eq!(Arm::parse("dflash2:rows=7"), Ok(Arm { drafting: Drafting::Dflash2, rows: Some(7), drafts: None }));
         assert_eq!(Arm::parse("off"), Ok(Drafting::Off.into()));
-        for refused in ["dflash2:rows=x", "off:rows=4", "mtp:window=3", "eagle"] {
+        // GitHub #882: a window of its own, alone or beside a row budget.
+        assert_eq!(Arm::parse("mtp:drafts=3"), Ok(Arm { drafting: Drafting::Mtp, rows: None, drafts: Some(3) }));
+        assert_eq!(Arm::parse("mtp:drafts=3:rows=8"), Ok(Arm { drafting: Drafting::Mtp, rows: Some(8), drafts: Some(3) }));
+        for refused in ["dflash2:rows=x", "off:rows=4", "mtp:window=3", "eagle", "off:drafts=2", "mtp:drafts=0", "mtp:drafts=3:drafts=4", "mtp:drafts=3:", "mtp:drafts=3,rows=8"] {
             assert!(Arm::parse(refused).is_err(), "{refused}");
         }
     }

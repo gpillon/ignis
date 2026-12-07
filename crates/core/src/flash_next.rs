@@ -107,6 +107,11 @@ pub struct EngineOptions {
     /// Vision (GitHub #557, ADR 0087): the media embedding pool the forward
     /// reads image rows from; `None`, a text load as before.
     pub vision: Option<crate::vision::Vision>,
+    /// GitHub #881: Qwen4-35B-A3B's dense matrices in six bits
+    /// ([`crate::dense_six_bit`]), rewritten in place once placed
+    /// ([`DeviceWeights::rewrite_six_bit`]); a load of another model drops
+    /// it ([`EngineOptions::for_model`]).
+    pub dense_six_bit: bool,
     /// GitHub #880: the activations a prompt chunk's dense FP8 matrices take
     /// (`model.prefill_dense_activations`); FP8 is Qwen4-35B-A3B's alone,
     /// the leaf refusing it on Flash-Next by name.
@@ -130,6 +135,7 @@ impl EngineOptions {
         if let Some(moe) = config.moe {
             self.experts_per_token = moe.experts_per_token as u32;
         }
+        self.dense_six_bit &= crate::dense_six_bit::applies(config.family);
         self
     }
 
@@ -144,6 +150,7 @@ impl EngineOptions {
             speculation: self.speculation,
             rope_scaling: self.rope_scaling,
             vision: self.vision,
+            dense_six_bit: self.dense_six_bit,
             prefill_dense_activations: self.prefill_dense_activations,
         }
     }
@@ -254,6 +261,7 @@ impl Default for EngineOptions {
             speculation: None,
             rope_scaling: RopeScaling::NONE,
             vision: None,
+            dense_six_bit: false,
             prefill_dense_activations: crate::prefill_attention::PrefillDenseActivations::Bf16,
         }
     }
@@ -570,6 +578,7 @@ pub fn pinned_experts(
 pub struct DeviceWeights {
     artifact: MaterializedArtifact,
     device: CudaDevice,
+    six_bit: bool,
 }
 
 impl DeviceWeights {
@@ -577,7 +586,49 @@ impl DeviceWeights {
     pub fn place(reader: &Reader, plan: &FlashNextPlan) -> Result<Self, String> {
         let mut device = CudaDevice::create(0).map_err(|e| format!("CUDA device: {e}"))?;
         let artifact = materialize(reader, &plan.plan, &mut device, None).map_err(|e| format!("materialize: {e}"))?;
-        Ok(Self { artifact, device })
+        Ok(Self { artifact, device, six_bit: false })
+    }
+
+    /// GitHub #881: rewrites the placed FP8 matrices the six-bit form takes
+    /// ([`crate::dense_six_bit::holds`]) in place, once: a second call
+    /// rewrites nothing. What a load under
+    /// [`EngineOptions::dense_six_bit`] binds.
+    pub fn rewrite_six_bit(&mut self, plan: &FlashNextPlan, geometry: &FlashNextGeometry) -> Result<(), String> {
+        if self.six_bit {
+            return Ok(());
+        }
+        let mut entries = flash_next::global_entries(geometry);
+        for layer in 0..geometry.layers {
+            entries.extend(flash_next::layer_entries(geometry, layer));
+        }
+        for entry in &entries {
+            if entry.role != flash_next::Role::Device
+                || entry.format != ignis_artifact::NumericFormat::Fp8E4M3FnRowBf16S
+                || !crate::dense_six_bit::holds(&entry.name)
+            {
+                continue;
+            }
+            let flash_next::ShapeRule::Exact(dims) = &entry.shape else {
+                return Err(format!("{}: a device tensor has an exact shape", entry.name));
+            };
+            let [rows, cols] = dims.as_slice() else {
+                return Err(format!("{}: a matrix of rank {}", entry.name, dims.len()));
+            };
+            let handle = *plan.handles.get(&entry.name).ok_or_else(|| format!("{}: not bound by the plan", entry.name))?;
+            let view = self.artifact.device_view(handle).map_err(|e| e.to_string())?;
+            let (rows, cols) = (u32::try_from(*rows).map_err(|e| e.to_string())?, u32::try_from(*cols).map_err(|e| e.to_string())?);
+            // SAFETY: the view is this load's own placed payload, which nothing reads before the
+            // model is loaded, and `six_bit` keeps it from a second rewrite.
+            unsafe { crate::dense_six_bit::rewrite(view.base as *mut std::ffi::c_void, rows, cols) }
+                .map_err(|e| format!("{}: {e}", entry.name))?;
+        }
+        self.six_bit = true;
+        Ok(())
+    }
+
+    /// Whether [`DeviceWeights::rewrite_six_bit`] rewrote the weights.
+    pub fn six_bit(&self) -> bool {
+        self.six_bit
     }
 
     pub fn artifact(&self) -> &MaterializedArtifact {
@@ -736,7 +787,10 @@ impl FlashNextEngine {
             dflash2.as_ref().map(|drafter| drafter.leaf()),
         )?;
 
-        let weights = DeviceWeights::place(&reader, &plan)?;
+        let mut weights = DeviceWeights::place(&reader, &plan)?;
+        if options.dense_six_bit {
+            weights.rewrite_six_bit(&plan, &geometry)?;
+        }
         let residency = build_residency(path, &plan, &options)?;
         let ngram = config.ngram.ok_or("the Flash-Next topology has no n-gram embedding")?;
         let table = NgramTable::from_cached_artifact(
@@ -1363,7 +1417,9 @@ impl FlashNextEngine {
     /// run's rounds had, whose state a drafted run's is held to.
     ///
     /// Test-only: `tests/flash_next_speculative_gpu.rs` holds the draft
-    /// length's rounds across lanes to them. No serving path calls it.
+    /// length's rounds across lanes to them, and GitHub #882's
+    /// `examples/qwen4_dflash2_round_costs.rs` times a round by its window
+    /// with it. No serving path calls it.
     #[doc(hidden)]
     pub fn generate_speculative_shaped(
         &self,
