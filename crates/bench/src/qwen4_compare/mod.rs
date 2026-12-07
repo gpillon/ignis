@@ -6,12 +6,13 @@
 //! a saved record is rendered again. The recorded agent requests never leave
 //! the machine: the record holds no text of theirs, and no error's.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::chain_budget::{self, Budget, KernelShares, Shares, Spent, Timed};
 use crate::client::{Endpoint, HttpEndpoint, Outcome, Request};
@@ -160,11 +161,64 @@ pub struct Start {
     /// position.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub drafted: Vec<Drafted>,
+    /// GitHub #867: what each request sent alone at temperature 0 was
+    /// answered, in the order they were sent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<Answer>,
 }
 
 impl Start {
     pub fn arm(&self) -> Arm {
         Arm { drafting: self.drafting, rows: self.rows }
+    }
+}
+
+/// GitHub #867: what one request sent alone at temperature 0 was answered,
+/// with no text of it: the sha256 of its answer, its reasoning and its tool
+/// calls' names and arguments ([`answer_sha256`]), and the tokens it wrote. A
+/// change that keeps the bits answers as its baseline does, and on
+/// Qwen4-35B-A3B a load that drafts answers as one that does not (ADR 0056).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Answer {
+    /// The request, by its kind and its place among them: `code 2`, `agent
+    /// request 3`; never its text.
+    pub request: String,
+    pub sha256: String,
+    pub tokens: u32,
+}
+
+/// The sha256 of an answer: its text, its reasoning, and each tool call's name
+/// and arguments, each field's length before it, so that no text moved from
+/// one field to the next hashes alike.
+pub fn answer_sha256(outcome: &Outcome, calls: &[ToolCall]) -> String {
+    let mut hasher = Sha256::new();
+    let fields = [outcome.output.as_str(), &outcome.reasoning_output].into_iter().chain(calls.iter().flat_map(|c| [c.name.as_str(), &c.arguments]));
+    for field in fields {
+        hasher.update((field.len() as u64).to_le_bytes());
+        hasher.update(field.as_bytes());
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+/// One tool call of a streamed answer, as its chunks give it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolCall {
+    pub name: String,
+    pub arguments: String,
+}
+
+/// The tool calls of a streamed answer: each chunk's `delta.tool_calls`, their
+/// names and arguments joined by their index.
+pub fn tool_calls_in(chunk: &Value, calls: &mut Vec<ToolCall>) {
+    for call in chunk.pointer("/choices/0/delta/tool_calls").and_then(Value::as_array).into_iter().flatten() {
+        // A call's index is its place among the answer's few.
+        let Some(index) = call.get("index").and_then(Value::as_u64).map(|i| i as usize).filter(|&i| i < 64) else { continue };
+        if calls.len() <= index {
+            calls.resize(index + 1, ToolCall::default());
+        }
+        let text = |pointer: &str| call.pointer(pointer).and_then(Value::as_str).unwrap_or("");
+        calls[index].name.push_str(text("/function/name"));
+        calls[index].arguments.push_str(text("/function/arguments"));
     }
 }
 
@@ -224,10 +278,15 @@ pub struct Build {
     /// The server's file name and the start of its sha256.
     pub server: String,
     /// How its kernels share the GPU's time, from a launch of its own under
-    /// the profiler.
+    /// the profiler, drafting as its budget's requests do.
     pub kernels: Option<KernelShares>,
     /// Why it has none.
     pub no_kernels: Option<String>,
+    /// GitHub #867: each way of drafting's own launch under the profiler, by
+    /// its arm's name (`off`, `mtp`, `dflash2-rows7`), the budget's among
+    /// them, or why it has none: how its rounds' graphs share the GPU's time.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub traces: BTreeMap<String, Result<KernelShares, String>>,
 }
 
 pub const SCHEMA: &str = "ignis-qwen4-compare/1";
@@ -407,7 +466,7 @@ pub fn run(opts: &Options, servers: &mut dyn Servers) -> Record {
         smoke: opts.smoke,
         long_tokens: opts.long_tokens,
         agent_requests: agent.as_ref().map(Vec::len).map_err(String::clone),
-        builds: opts.builds.iter().map(|(name, server)| Build { name: name.clone(), server: server.clone(), kernels: None, no_kernels: None }).collect(),
+        builds: opts.builds.iter().map(|(name, server)| Build { name: name.clone(), server: server.clone(), kernels: None, no_kernels: None, traces: BTreeMap::new() }).collect(),
         starts: Vec::new(),
     };
     let save = |record: &mut Record| {
@@ -431,7 +490,7 @@ pub fn run(opts: &Options, servers: &mut dyn Servers) -> Record {
         }
     }
     for build in 0..opts.builds.len() {
-        let Some(arm) = budget_drafting(&record, build).filter(|_| opts.kernels) else { continue };
+        let Some(budget) = budget_drafting(&record, build).filter(|_| opts.kernels) else { continue };
         // A build without the clock has no budget to split.
         let of_build = || record.starts.iter().filter(|s| s.build == build);
         if of_build().all(|s| s.writing.is_empty() && s.reading.is_empty() && s.short.is_empty()) {
@@ -439,18 +498,39 @@ pub fn run(opts: &Options, servers: &mut dyn Servers) -> Record {
             save(&mut record);
             continue;
         }
-        say(&format!("{}, under the profiler", opts.builds[build].0));
-        let dir = opts.out.join(format!("kernels-{}", opts.builds[build].0));
-        let shares = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|()| {
-            servers.kernels(build, &launch_args(opts, arm), &dir, &mut |launched| warm_and_ask_once(opts, launched))
-        });
-        match shares {
-            Ok(shares) => record.builds[build].kernels = Some(shares),
-            Err(e) => record.builds[build].no_kernels = Some(e),
+        // GitHub #867: each other way of drafting it was measured with, so
+        // that a drafted round's extra cost is split by kernels.
+        let measured = |arm: Arm| of_build().any(|s| s.arm() == arm && !s.figures.is_empty());
+        let arms: Vec<Arm> = std::iter::once(budget).chain(opts.drafting.iter().copied().filter(|&arm| arm != budget && measured(arm))).collect();
+        for arm in arms {
+            say(&format!("{}, {}, under the profiler", opts.builds[build].0, arm.name()));
+            let dir = opts.out.join(format!("kernels-{}-{}", arm.dir(), opts.builds[build].0));
+            let shares = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|()| {
+                servers.kernels(build, &traced_args(opts, arm), &dir, &mut |launched| warm_and_ask_once(opts, launched))
+            });
+            if arm == budget {
+                match &shares {
+                    Ok(shares) => record.builds[build].kernels = Some(shares.clone()),
+                    Err(e) => record.builds[build].no_kernels = Some(e.clone()),
+                }
+            }
+            record.builds[build].traces.insert(arm.dir(), shares);
+            save(&mut record);
         }
-        save(&mut record);
     }
     record
+}
+
+/// The flags of a load under the profiler: the MTP head's drafts its whole
+/// window every round (`--spec-draft-column-cost 0`), because a node trace
+/// stalls on the conditional nodes of the chain that decides how far it
+/// drafts.
+pub fn traced_args(opts: &Options, arm: Arm) -> Vec<String> {
+    let mut args = launch_args(opts, arm);
+    if arm.drafting == Drafting::Mtp {
+        args.extend(["--spec-draft-column-cost".to_string(), "0".to_string()]);
+    }
+    args
 }
 
 /// The requests of the recorded session a run sends, spread over the whole of
@@ -481,6 +561,7 @@ fn measure(opts: &Options, servers: &mut dyn Servers, build: usize, arm: Arm, di
         void: Vec::new(),
         ngram_rows: None,
         drafted: Vec::new(),
+        answers: Vec::new(),
     };
     // A start that never ran writes no log: an earlier run's is not its.
     let _ = std::fs::remove_dir_all(dir);
@@ -605,6 +686,133 @@ fn status_of(error: &str) -> String {
 mod tests {
     use super::*;
 
+    /// A reply streamed as the server sends it, read by the client's reader,
+    /// and its tool calls.
+    fn streamed(chunks: &[Value]) -> (Outcome, Vec<ToolCall>) {
+        let sse: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect::<String>() + "data: [DONE]\n\n";
+        let mut calls = Vec::new();
+        let outcome = crate::client::read_sse_stream_with(sse.as_bytes(), "test", std::time::Instant::now(), &mut |_| true, &mut |chunk, _| {
+            tool_calls_in(chunk, &mut calls)
+        })
+        .unwrap();
+        (outcome, calls)
+    }
+
+    fn delta(delta: Value) -> Value {
+        serde_json::json!({ "choices": [{ "index": 0, "delta": delta }] })
+    }
+
+    fn call(index: u64, name: Option<&str>, arguments: &str) -> Value {
+        let mut function = serde_json::json!({ "arguments": arguments });
+        if let Some(name) = name {
+            function["name"] = name.into();
+        }
+        delta(serde_json::json!({ "tool_calls": [{ "index": index, "function": function }] }))
+    }
+
+    #[test]
+    fn an_answers_sha256_holds_its_text_its_reasoning_and_its_tool_calls_each_apart() {
+        let sha = |chunks: &[Value]| {
+            let (outcome, calls) = streamed(chunks);
+            answer_sha256(&outcome, &calls)
+        };
+        let text = |reasoning: &str, content: &str| [delta(serde_json::json!({ "reasoning_content": reasoning })), delta(serde_json::json!({ "content": content }))];
+        let [thought, said] = text("b", "a");
+        // A call's arguments in two chunks are the call's arguments.
+        let answer = sha(&[thought.clone(), said.clone(), call(0, Some("read"), "{\"path\":"), call(0, None, "\"a\"}")]);
+        assert_eq!(answer, sha(&[thought.clone(), said.clone(), call(0, Some("read"), "{\"path\":\"a\"}")]));
+        assert_eq!(streamed(&[call(0, Some("read"), "{\"path\":"), call(0, None, "\"a\"}")]).1, [ToolCall { name: "read".to_string(), arguments: "{\"path\":\"a\"}".to_string() }]);
+        // Text moved from the reasoning to the answer, another argument,
+        // another tool, a second call: each another answer.
+        let [none, both] = text("", "ab");
+        let others = [
+            sha(&[none, both, call(0, Some("read"), "{\"path\":\"a\"}")]),
+            sha(&[thought.clone(), said.clone(), call(0, Some("read"), "{\"path\":\"b\"}")]),
+            sha(&[thought.clone(), said.clone(), call(0, Some("write"), "{\"path\":\"a\"}")]),
+            sha(&[thought, said, call(0, Some("read"), "{\"path\":\"a\"}"), call(1, Some("read"), "{}")]),
+        ];
+        let distinct: BTreeSet<&String> = others.iter().chain([&answer]).collect();
+        assert_eq!(distinct.len(), 5, "{others:?}");
+    }
+
+    /// `start` drafting so, with its answers: (request, sha256).
+    fn answered(mut start: Start, drafting: Drafting, answers: &[(&str, &str)]) -> Start {
+        start.drafting = drafting;
+        start.answers = answers.iter().map(|&(request, sha256)| Answer { request: request.to_string(), sha256: sha256.to_string(), tokens: 512 }).collect();
+        start
+    }
+
+    #[test]
+    fn answers_are_held_to_the_baselines_and_a_drafters_to_no_draftings_and_a_difference_is_flagged_before_any_timing() {
+        let same = [("code 1", "aa"), ("agent request 1", "bb")];
+        let starts = vec![
+            answered(start(0, 100.0, 1.0), Drafting::Off, &same),
+            answered(start(1, 100.0, 1.0), Drafting::Off, &same),
+            // This one's agent request failed.
+            answered(start(1, 100.0, 1.0), Drafting::Off, &same[..1]),
+            answered(start(0, 100.0, 1.0), Drafting::Off, &same),
+            answered(start(0, 100.0, 1.0), Drafting::Mtp, &same),
+            answered(start(1, 100.0, 1.0), Drafting::Mtp, &[("code 1", "aa"), ("agent request 1", "cc")]),
+        ];
+        let text = render(&record(starts));
+        let line = |against: &str, of: &str| format!("\nAnswers identical to {against}, each request sent alone at temperature 0: {of}.\n");
+        let (plain, drafted) = text.split_once("## Drafting: the MTP head").expect("two ways of drafting");
+        assert!(plain.contains(&line("the baseline's (its first start)", "A 2 of 2; B 3 of 4, not agent request 1, answered by one alone")), "{text}");
+        assert!(!plain.contains("Answers identical to no drafting's"), "no drafting is not held to itself: {text}");
+        // A's only start with the MTP head is the baseline's own.
+        assert!(drafted.contains(&line("the baseline's (its first start)", "B 1 of 2, not agent request 1")), "{text}");
+        assert!(drafted.contains(&line("no drafting's (the build's own first start without drafting)", "A 2 of 2; B 1 of 2, not agent request 1")), "{text}");
+        let flag = text.find("ANSWERS DIFFER, read before any timing").expect("flagged");
+        assert!(flag < text.find("## Drafting").unwrap(), "{text}");
+        let flagged = [
+            "- B, no drafting, against the baseline's: agent request 1, answered by one alone\n",
+            "- B, the MTP head, against the baseline's: agent request 1\n",
+            "- B, the MTP head, against no drafting's: agent request 1\n",
+        ];
+        let named = text.find(&flagged.concat()).expect("each request that differs, by name");
+        assert!(flag < named && named < text.find("## Drafting").unwrap(), "{text}");
+
+        // A record saved before #867 keeps none, and its tables are as they were.
+        let older = render(&record(vec![start(0, 100.0, 1.0), start(1, 110.0, 1.0)]));
+        for added in ["Answers identical", "ANSWERS DIFFER", "A verify round against"] {
+            assert!(!older.contains(added), "{added}: {older}");
+        }
+    }
+
+    /// A request's rounds' graphs: (kind, launches, ms of their pieces' work,
+    /// ms of it to their first nodes).
+    fn rounds(graphs: &[(&str, u64, f64, f64)]) -> Spent {
+        let graphs = graphs.iter().map(|&(kind, n, worked_ms, card_ms)| (kind.to_string(), chain_budget::Graphs { n, worked_ms, card_ms })).collect();
+        Spent { wall_ms: 1.0, units: 1.0, gpu_ms: 1.0, parts: BTreeMap::new(), graphs }
+    }
+
+    #[test]
+    fn a_drafters_section_sets_its_verify_round_against_a_plain_round_split_by_each_ways_trace() {
+        use chain_budget::{COMMIT, PASS, ROUND};
+        let mut off = start(0, 100.0, 1.0);
+        off.drafting = Drafting::Off;
+        off.writing = vec![rounds(&[(ROUND, 60, 198.0, 6.0)]), rounds(&[(ROUND, 40, 132.0, 4.0)])];
+        let mut mtp = start(0, 100.0, 1.0);
+        mtp.writing = vec![rounds(&[(PASS, 50, 230.0, 5.0), (COMMIT, 50, 35.0, 5.0)])];
+        let mut record = record(vec![off, mtp]);
+        let plain = KernelShares { graphs: BTreeMap::from([(ROUND.to_string(), vec![("experts".to_string(), 1.0)])]), ..KernelShares::default() };
+        record.builds[0].traces =
+            BTreeMap::from([("off".to_string(), Ok(plain)), ("mtp".to_string(), Err("the profiler wrote no capture within 300 s".to_string()))]);
+        let text = render(&record);
+        let (plain, drafted) = text.split_once("## Drafting: the MTP head").expect("two ways of drafting");
+        assert!(!plain.contains("A verify round against"), "no drafted round without drafting: {text}");
+        // The pass's trace is not there, so its columns are not split by stage.
+        for row in [
+            "| verify columns, not split by kernels | +1.300 | - |",
+            "| the drafter and the commit, not split by kernels | +0.600 | - |",
+            "| extra over a plain round | +2.000 | - |",
+            "| verify rounds | 50 | - |",
+        ] {
+            assert!(drafted.contains(row), "{row}: {text}");
+        }
+        assert!(drafted.contains("A, the MTP head: not split by kernels: the profiler wrote no capture within 300 s\n"), "{text}");
+    }
+
     #[test]
     fn the_starts_go_in_mirrored_order() {
         assert_eq!(mirrored(2, 2), [0, 1, 1, 0]);
@@ -630,6 +838,7 @@ mod tests {
             ngram_rows: None,
             rows: None,
             drafted: Vec::new(),
+            answers: Vec::new(),
         }
     }
 
@@ -643,7 +852,7 @@ mod tests {
             smoke: false,
             long_tokens: 8192,
             agent_requests: Ok(6),
-            builds: ["A", "B"].map(|name| Build { name: name.to_string(), server: format!("{name}.exe"), kernels: None, no_kernels: None }).to_vec(),
+            builds: ["A", "B"].map(|name| Build { name: name.to_string(), server: format!("{name}.exe"), kernels: None, no_kernels: None, traces: BTreeMap::new() }).to_vec(),
             starts,
         }
     }

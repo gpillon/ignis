@@ -29,12 +29,23 @@ pub fn render(record: &Record) -> String {
     let mut arms: Vec<Arm> = record.starts.iter().map(Start::arm).collect();
     arms.sort_unstable();
     arms.dedup();
+    let differ: String = arms
+        .iter()
+        .flat_map(|&arm| answers(record, arm))
+        .filter(|c| !c.differ.is_empty())
+        .map(|c| format!("- {}, {}, against {}: {}\n", c.build, c.arm.name(), c.against, c.differ.join(", ")))
+        .collect();
+    if !differ.is_empty() {
+        out.push_str(&format!("\n{ANSWERS_DIFFER}\n{differ}"));
+    }
     for arm in arms {
         out.push_str(&format!("\n## Drafting: {}\n\n{}", arm.name(), figures(record, arm)));
         let drafts = drafts_table(record, arm);
         if !drafts.is_empty() {
             out.push_str(&format!("\n{drafts}"));
         }
+        out.push_str(&answer_lines(record, arm));
+        out.push_str(&extra_section(record, arm));
     }
     if !rows.is_empty() {
         out.push_str(&format!("\nn-gram rows in RAM, by start:\n{rows}"));
@@ -223,6 +234,136 @@ pub(super) fn drafts_table(record: &Record, arm: Arm) -> String {
                 out.push_str(&if verified == 0 { " - |".to_string() } else { format!(" {:.2} |", sum(|d| &d.committed_at, j) as f64 / verified as f64) });
             }
             out.push('\n');
+        }
+    }
+    out
+}
+
+/// GitHub #867: what the run flags before any timing.
+const ANSWERS_DIFFER: &str = "ANSWERS DIFFER, read before any timing: a change that keeps the bits answers as its baseline does, and on \
+Qwen4-35B-A3B a load that drafts commits the text of one that does not, bit for bit (ADR 0056, whose near tie its rounds meet with no \
+drift, and which a served text, without its logits, cannot show), so each request below is answered past it:";
+
+/// GitHub #867: one build's answers on one way of drafting, against a
+/// reference's: the requests answered alike, of those either answered, and
+/// the others by name.
+pub(super) struct Compared {
+    pub build: String,
+    pub arm: Arm,
+    /// Whose answers they are held to.
+    pub against: &'static str,
+    pub same: usize,
+    pub of: usize,
+    pub differ: Vec<String>,
+}
+
+/// GitHub #867: `arm`'s answers, each build's starts against the baseline's
+/// first start on it, and on a drafter against the build's own first start
+/// without drafting. Empty where no start kept its answers.
+pub(super) fn answers(record: &Record, arm: Arm) -> Vec<Compared> {
+    let answered = |build: usize, arm: Arm| -> Vec<&Start> {
+        record.starts.iter().filter(|s| s.build == build && s.arm() == arm && !s.answers.is_empty()).collect()
+    };
+    let mut out = Vec::new();
+    if let Some(&baseline) = answered(0, arm).first() {
+        for (b, build) in record.builds.iter().enumerate() {
+            let starts: Vec<&Start> = answered(b, arm).into_iter().filter(|s| !std::ptr::eq(*s, baseline)).collect();
+            if !starts.is_empty() {
+                out.push(compared(build, arm, "the baseline's", &starts, baseline));
+            }
+        }
+    }
+    if arm.drafting != Drafting::Off {
+        for (b, build) in record.builds.iter().enumerate() {
+            let starts = answered(b, arm);
+            if let (Some(&plain), false) = (answered(b, Drafting::Off.into()).first(), starts.is_empty()) {
+                out.push(compared(build, arm, "no drafting's", &starts, plain));
+            }
+        }
+    }
+    out
+}
+
+/// Each of `starts`' answers against `reference`'s to the same request; a
+/// request one of them did not answer is no answer alike.
+fn compared(build: &Build, arm: Arm, against: &'static str, starts: &[&Start], reference: &Start) -> Compared {
+    let mut c = Compared { build: build.name.clone(), arm, against, same: 0, of: 0, differ: Vec::new() };
+    for start in starts {
+        let mut requests: Vec<&str> = reference.answers.iter().map(|a| a.request.as_str()).collect();
+        for answer in &start.answers {
+            if !requests.contains(&answer.request.as_str()) {
+                requests.push(&answer.request);
+            }
+        }
+        for request in requests {
+            let of = |s: &Start| s.answers.iter().find(|a| a.request == request).cloned();
+            c.of += 1;
+            let differs = match (of(reference), of(start)) {
+                (Some(theirs), Some(ours)) if theirs == ours => {
+                    c.same += 1;
+                    continue;
+                }
+                (Some(_), Some(_)) => request.to_string(),
+                _ => format!("{request}, answered by one alone"),
+            };
+            if !c.differ.contains(&differs) {
+                c.differ.push(differs);
+            }
+        }
+    }
+    c
+}
+
+/// The lines under a way of drafting's tables: how many answers are
+/// identical to the baseline's, and on a drafter to no drafting's.
+fn answer_lines(record: &Record, arm: Arm) -> String {
+    let mut out = String::new();
+    for (against, whose) in [("the baseline's", "its first start"), ("no drafting's", "the build's own first start without drafting")] {
+        let of: Vec<String> = answers(record, arm)
+            .into_iter()
+            .filter(|c| c.against == against)
+            .map(|c| {
+                let differ = if c.differ.is_empty() { String::new() } else { format!(", not {}", c.differ.join(", ")) };
+                format!("{} {} of {}{differ}", c.build, c.same, c.of)
+            })
+            .collect();
+        if !of.is_empty() {
+            out.push_str(&format!("\nAnswers identical to {against} ({whose}), each request sent alone at temperature 0: {}.\n", of.join("; ")));
+        }
+    }
+    out
+}
+
+/// GitHub #867: a drafter's verify round over a plain round, each build's
+/// requests written alone, its graphs split by its traces where it has them;
+/// empty where no build has both.
+fn extra_section(record: &Record, arm: Arm) -> String {
+    if arm.drafting == Drafting::Off {
+        return String::new();
+    }
+    let plain = Arm::from(Drafting::Off);
+    let extras: Vec<(String, Option<chain_budget::RoundExtra>)> = record
+        .builds
+        .iter()
+        .enumerate()
+        .map(|(b, build)| {
+            let writing = |arm: Arm| -> Vec<&Spent> { record.starts.iter().filter(|s| s.build == b && s.arm() == arm).flat_map(|s| &s.writing).collect() };
+            let graphs = |arm: Arm| build.traces.get(&arm.dir()).and_then(|t| t.as_ref().ok()).map(|k| k.graphs.clone()).unwrap_or_default();
+            (build.name.clone(), chain_budget::round_extra(&writing(plain), &graphs(plain), &writing(arm), &graphs(arm)))
+        })
+        .collect();
+    if extras.iter().all(|e| e.1.is_none()) {
+        return String::new();
+    }
+    let mut out = format!(
+        "\nA verify round against a plain one, each request written alone, ms a round of the GPU's clock (the server's clock by kind, split by kernels from each way of drafting's start under the profiler):\n\n{}",
+        chain_budget::extra_table(&extras)
+    );
+    for (b, build) in record.builds.iter().enumerate() {
+        for of in [plain, arm] {
+            if let Some(Err(e)) = build.traces.get(&of.dir()).filter(|_| extras[b].1.is_some()) {
+                out.push_str(&format!("{}, {}: not split by kernels: {e}\n", build.name, of.name()));
+            }
         }
     }
     out

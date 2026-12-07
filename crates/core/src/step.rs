@@ -2973,6 +2973,7 @@ pub fn launch_waited(model: &Model) -> crate::chain_timing::LaunchWait {
         copies: ns(out.copies_nanos[k]),
         call: ns(out.call_nanos[k]),
         flush: ns(out.flush_nanos[k]),
+        worked: ns(out.worked_nanos[k]),
     })
 }
 

@@ -19,12 +19,14 @@ use serde::{Deserialize, Serialize};
 /// theirs whole, the commit's own work in it too.
 const DRAFTING: &str = "drafting, and the commit it rides with";
 const OTHER: &str = "other kernels";
+/// The kernels that keep and undo a verify round's state.
+const VERIFY_KERNELS: &str = "flash_next::verify::";
 
 /// The groups and what their kernels' names hold, in order: the first that
 /// matches takes the kernel.
 const GROUPS: [(&str, &[&str]); 11] = [
     (DRAFTING, &["flash_next::mtp::", "first_drafts", "append_drafts", "dflash2"]),
-    ("verification: keeping and undoing a draft's state", &["flash_next::verify::"]),
+    ("verification: keeping and undoing a draft's state", &[VERIFY_KERNELS]),
     ("sampling", &["sampling", "argmax"]),
     ("KV cache: encoding", &["append_hq", "append_blocks", "append_tail", "slot_copy"]),
     ("KV cache: reading", &["hq_rows"]),
@@ -51,6 +53,45 @@ pub type Shares = Vec<(String, f64)>;
 pub struct KernelShares {
     pub reading: Shares,
     pub writing: Shares,
+    /// GitHub #867: the writing's graphs by the kind the server's clock counts
+    /// them as ([`ROUND`], [`PASS`], [`COMMIT`]): a plain round's and a verify
+    /// round's pass by the groups, its commit split into [`DRAFTER`] and
+    /// [`COMMITTED`]. A record saved before has none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub graphs: BTreeMap<String, Shares>,
+}
+
+/// The kinds of the rounds' graphs, as the server's clock names them
+/// ([`Mark::launch`]): a plain round's, a verify round's pass, its commit.
+pub const ROUND: &str = "round";
+pub const PASS: &str = "pass";
+pub const COMMIT: &str = "commit";
+
+/// A commit graph's two parts (GitHub #867): the drafter's kernels, which
+/// make the next round's drafts, and the commit's own, which fold the state a
+/// round keeps and restore what it undoes.
+pub const DRAFTER: &str = "the drafter";
+pub const COMMITTED: &str = "the commit";
+
+/// What a kernel of `flash_next::verify` tells of its graph: a pass saves the
+/// state a rejected draft undoes, a commit folds it and restores it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Other,
+    Saves,
+    Commits,
+}
+
+fn role_of(kernel: &str) -> Role {
+    if !kernel.contains(VERIFY_KERNELS) {
+        Role::Other
+    } else if kernel.contains("::save_") {
+        Role::Saves
+    } else if kernel.contains("::fold_") || kernel.contains("::restore_") {
+        Role::Commits
+    } else {
+        Role::Other
+    }
 }
 
 struct Kernel {
@@ -58,6 +99,17 @@ struct Kernel {
     end: u64,
     launch: u64,
     group: usize,
+    role: Role,
+}
+
+/// One graph launch: how many kernels it ran, and whether one drafts, saves or
+/// commits.
+#[derive(Default)]
+struct Launch {
+    kernels: usize,
+    drafts: bool,
+    saves: bool,
+    commits: bool,
 }
 
 /// The fields of a CSV line; a quoted one may hold commas.
@@ -80,7 +132,9 @@ fn fields(line: &str) -> Vec<&str> {
 /// The kernels' shares off a trace (`nsys stats -r cuda_gpu_trace -f csv`): a
 /// prompt is read by kernels launched one by one, a round replays a graph,
 /// whose kernels share a launch. What runs before the first round is the
-/// load's own.
+/// load's own. Each graph is also of the kind the server's clock counts it as
+/// (GitHub #867): a verify round's commit folds and restores its state, its
+/// pass saves it, and a graph that does neither is a plain round's.
 pub fn shares(trace: impl BufRead) -> Result<KernelShares, String> {
     let mut lines = trace.lines();
     let header = lines.next().ok_or("the trace is empty")?.map_err(|e| e.to_string())?;
@@ -91,7 +145,8 @@ pub fn shares(trace: impl BufRead) -> Result<KernelShares, String> {
     // The groups by number, drafting first.
     let mut groups: Vec<&str> = GROUPS.iter().map(|g| g.0).collect();
     groups.push(OTHER);
-    let mut known: HashMap<String, usize> = HashMap::new();
+    let verification = groups.iter().position(|g| g.starts_with("verification")).expect("a group of the verify kernels");
+    let mut known: HashMap<String, (usize, Role)> = HashMap::new();
     let mut kernels: Vec<Kernel> = Vec::new();
     for line in lines {
         let line = line.map_err(|e| e.to_string())?;
@@ -105,34 +160,59 @@ pub fn shares(trace: impl BufRead) -> Result<KernelShares, String> {
         if took == 0 || kernel.trim_matches('"').starts_with('[') {
             continue;
         }
-        let group = match known.get(*kernel) {
-            Some(&group) => group,
+        let (group, role) = match known.get(*kernel) {
+            Some(&known) => known,
             None => {
                 let group = groups.iter().position(|g| *g == group_of(kernel)).expect("every group is numbered");
-                known.insert(kernel.to_string(), group);
-                group
+                known.insert(kernel.to_string(), (group, role_of(kernel)));
+                (group, role_of(kernel))
             }
         };
-        kernels.push(Kernel { start: at, end: at + took, launch, group });
+        kernels.push(Kernel { start: at, end: at + took, launch, group, role });
     }
 
-    let mut launches: HashMap<u64, (usize, bool)> = HashMap::new();
+    let mut launches: HashMap<u64, Launch> = HashMap::new();
     for k in &kernels {
         let launch = launches.entry(k.launch).or_default();
-        launch.0 += 1;
-        launch.1 |= k.group == 0;
+        launch.kernels += 1;
+        launch.drafts |= k.group == 0;
+        launch.saves |= k.role == Role::Saves;
+        launch.commits |= k.role == Role::Commits;
     }
-    let graph = |k: &Kernel| launches[&k.launch].0 > 1;
+    let graph = |k: &Kernel| launches[&k.launch].kernels > 1;
     let first_round = kernels.iter().filter(|k| graph(k)).map(|k| k.start).min().ok_or("the trace has no round")?;
     let (mut reading, mut writing) = (Vec::new(), Vec::new());
+    let mut by_kind: BTreeMap<&str, Vec<(u64, u64, usize)>> = BTreeMap::new();
     for k in &kernels {
         if graph(k) {
-            writing.push((k.start, k.end, if launches[&k.launch].1 { 0 } else { k.group }));
+            let launch = &launches[&k.launch];
+            writing.push((k.start, k.end, if launch.drafts { 0 } else { k.group }));
+            let kind = match (launch.commits, launch.saves) {
+                (true, _) => COMMIT,
+                (false, true) => PASS,
+                (false, false) => ROUND,
+            };
+            by_kind.entry(kind).or_default().push((k.start, k.end, k.group));
         } else if k.start > first_round {
             reading.push((k.start, k.end, k.group));
         }
     }
-    Ok(KernelShares { reading: shares_of(&reading, &groups), writing: shares_of(&writing, &groups) })
+    let graphs = by_kind
+        .into_iter()
+        .map(|(kind, kernels)| {
+            let shares = shares_of(&kernels, &groups);
+            if kind != COMMIT {
+                return (kind.to_string(), shares);
+            }
+            // A commit graph's instants are split between the groups at work,
+            // as every graph's are; then its verify kernels are the commit's
+            // own, and every other the drafter's.
+            let (own, drafter): (Shares, Shares) = shares.into_iter().partition(|s| s.0 == groups[verification]);
+            let sum = |of: Shares| of.iter().map(|s| s.1).sum::<f64>();
+            (kind.to_string(), vec![(DRAFTER.to_string(), sum(drafter)), (COMMITTED.to_string(), sum(own))])
+        })
+        .collect();
+    Ok(KernelShares { reading: shares_of(&reading, &groups), writing: shares_of(&writing, &groups), graphs })
 }
 
 /// The time covered by `kernels` (start, end, group), each instant split
@@ -226,6 +306,27 @@ pub struct Spent {
     pub gpu_ms: f64,
     /// By [`PARTS`]' names, and `way_in`; the GPU's work is out of `round`.
     pub parts: BTreeMap<String, f64>,
+    /// GitHub #867: the rounds' graphs by kind ([`ROUND`], [`PASS`],
+    /// [`COMMIT`]); none where the build's lines do not give their work.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub graphs: BTreeMap<String, Graphs>,
+}
+
+/// One kind of the rounds' graph launches between two marks (GitHub #867):
+/// how many, and in ms of the GPU's clock the work of the pieces they were in,
+/// each from its round's first input copy to its end, and of it the time to the
+/// graph's first node.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Graphs {
+    pub n: u64,
+    pub worked_ms: f64,
+    pub card_ms: f64,
+}
+
+impl Graphs {
+    fn add(self, other: Self) -> Self {
+        Self { n: self.n + other.n, worked_ms: self.worked_ms + other.worked_ms, card_ms: self.card_ms + other.card_ms }
+    }
 }
 
 fn ms(from_us: u64, to_us: u64) -> f64 {
@@ -235,7 +336,9 @@ fn ms(from_us: u64, to_us: u64) -> f64 {
 /// One kind of the rounds' graph launches at a mark
 /// (`ignis_core::chain_timing::Launches`), in µs: on the GPU's clock from the
 /// first input copy to the graph's first node, and of it from the copies' end;
-/// on the host's the copies', the launch's and the flush's calls.
+/// on the host's the copies', the launch's and the flush's calls; on the GPU's
+/// clock the whole of the pieces the launches were in (GitHub #867), which a
+/// build before gives none of.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
 pub struct Launches {
     pub n: u64,
@@ -244,6 +347,8 @@ pub struct Launches {
     pub copies_us: u64,
     pub call_us: u64,
     pub flush_us: u64,
+    #[serde(default)]
+    pub worked_us: u64,
 }
 
 /// The marks of the one request `marks` are of, `names` in order: of its
@@ -268,7 +373,18 @@ fn between(from: &Mark, to: &Mark, wall_ms: f64, units: f64) -> Spent {
     let launch_ms = ms(card(from), card(to));
     *parts.entry("round".to_string()).or_default() -= worked_ms;
     parts.insert("launch".to_string(), launch_ms);
-    Spent { wall_ms, units, gpu_ms: worked_ms - launch_ms, parts }
+    let graphs = to
+        .launch
+        .iter()
+        .filter_map(|(kind, at)| {
+            let since = from.launch.get(kind).copied().unwrap_or_default();
+            // A build whose lines do not give a kind's work measured none of it.
+            let n = at.n.saturating_sub(since.n);
+            (n > 0 && at.worked_us > since.worked_us)
+                .then(|| (kind.clone(), Graphs { n, worked_ms: ms(since.worked_us, at.worked_us), card_ms: ms(since.card_us, at.card_us) }))
+        })
+        .collect();
+    Spent { wall_ms, units, gpu_ms: worked_ms - launch_ms, parts, graphs }
 }
 
 /// The server's own time from a request's first token to its end, in µs:
@@ -365,6 +481,132 @@ pub fn table(builds: &[(String, Option<Budget>)]) -> String {
     out.push_str(&row("what these do not explain", &|b| share(b.unexplained_ms(), b)));
     out.push_str(&row("measured from outside", &|b| format!("{:.2}", b.wall_ms)));
     out.push_str(&row("of it, the GPU stands idle", &|b| share(b.idle_ms, b)));
+    out
+}
+
+// ── a drafted round's extra cost ──────────────────────────────────────────
+
+const VERIFY_COLUMNS: &str = "verify columns";
+const LAUNCHES: &str = "from the first input copies to the graphs' first nodes";
+
+/// What a drafted round costs over a plain one (GitHub #867), in ms a round of
+/// the GPU's clock.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoundExtra {
+    /// The verify rounds it is of.
+    pub rounds: u64,
+    /// A verify round, its pass and its commit, and a plain round.
+    pub round_ms: f64,
+    pub plain_ms: f64,
+    /// The extra cost: its verify columns, by stage where both loads' traces
+    /// split their graphs; the commit graph, as [`DRAFTER`] and [`COMMITTED`]
+    /// where the drafting load's trace splits it; and the wait for the
+    /// graphs' first nodes, a verify round's two against a plain round's one.
+    /// They add up to [`RoundExtra::extra_ms`].
+    pub verify: Vec<(String, f64)>,
+    pub commit: Vec<(String, f64)>,
+    pub launches_ms: f64,
+}
+
+impl RoundExtra {
+    pub fn extra_ms(&self) -> f64 {
+        self.round_ms - self.plain_ms
+    }
+}
+
+/// The graphs of `kind` in `spent`, together.
+fn graphs_of(spent: &[&Spent], kind: &str) -> Graphs {
+    spent.iter().filter_map(|s| s.graphs.get(kind)).fold(Graphs::default(), |all, g| all.add(*g))
+}
+
+/// A drafted round's extra cost over a plain round (GitHub #867): `plain` a
+/// load's requests that do not draft, `drafted` a drafting load's, each with
+/// the shares of its own trace's graphs ([`KernelShares::graphs`], empty
+/// where it has none). A verify round is its pass and its commit; a plain
+/// round, its graph. `None` where either has no such graphs whose work its
+/// clock gave.
+pub fn round_extra(
+    plain: &[&Spent],
+    plain_shares: &BTreeMap<String, Shares>,
+    drafted: &[&Spent],
+    drafted_shares: &BTreeMap<String, Shares>,
+) -> Option<RoundExtra> {
+    let (round, pass, commit) = (graphs_of(plain, ROUND), graphs_of(drafted, PASS), graphs_of(drafted, COMMIT));
+    if round.n == 0 || pass.n == 0 {
+        return None;
+    }
+    let (plains, rounds) = (round.n as f64, pass.n as f64);
+    // Each graph's own work, from its first node to its piece's end, a round.
+    let own = |g: Graphs, n: f64| (g.worked_ms - g.card_ms) / n;
+    let (plain_graph, pass_graph, commit_graph) = (own(round, plains), own(pass, rounds), own(commit, rounds));
+    let split = |of: &BTreeMap<String, Shares>, kind: &str| of.get(kind).filter(|s| !s.is_empty()).cloned();
+    let verify = match (split(plain_shares, ROUND), split(drafted_shares, PASS)) {
+        (Some(plain), Some(pass)) => {
+            let share = |shares: &Shares, stage: &str| shares.iter().find(|s| s.0 == stage).map_or(0.0, |s| s.1);
+            let mut stages: Vec<&str> = pass.iter().chain(&plain).map(|s| s.0.as_str()).collect();
+            stages.sort_unstable();
+            stages.dedup();
+            let mut verify: Vec<(String, f64)> = stages
+                .into_iter()
+                .map(|stage| (format!("{VERIFY_COLUMNS}: {stage}"), pass_graph * share(&pass, stage) - plain_graph * share(&plain, stage)))
+                .collect();
+            verify.sort_by(|a, b| b.1.total_cmp(&a.1));
+            verify
+        }
+        _ => vec![(format!("{VERIFY_COLUMNS}, not split by kernels"), pass_graph - plain_graph)],
+    };
+    let commit_split = match split(drafted_shares, COMMIT) {
+        Some(shares) => [DRAFTER, COMMITTED]
+            .iter()
+            .map(|part| (part.to_string(), commit_graph * shares.iter().find(|s| s.0 == *part).map_or(0.0, |s| s.1)))
+            .collect(),
+        None => vec![(format!("{DRAFTER} and {COMMITTED}, not split by kernels"), commit_graph)],
+    };
+    Some(RoundExtra {
+        rounds: pass.n,
+        round_ms: (pass.worked_ms + commit.worked_ms) / rounds,
+        plain_ms: round.worked_ms / plains,
+        verify,
+        commit: commit_split,
+        launches_ms: (pass.card_ms + commit.card_ms) / rounds - round.card_ms / plains,
+    })
+}
+
+/// The builds' drafted rounds beside each other (GitHub #867), the verify
+/// columns ranked by the last build's; a build without one has `-`.
+pub fn extra_table(builds: &[(String, Option<RoundExtra>)]) -> String {
+    let extras: Vec<Option<&RoundExtra>> = builds.iter().map(|b| b.1.as_ref()).collect();
+    let mut stages: Vec<&str> = Vec::new();
+    for extra in extras.iter().rev().flatten() {
+        for (name, _) in extra.verify.iter().chain(&extra.commit) {
+            if !stages.contains(&name.as_str()) {
+                stages.push(name);
+            }
+        }
+    }
+    // The verify columns first, then the commit graph's parts.
+    stages.sort_by_key(|name| !name.starts_with(VERIFY_COLUMNS));
+    let row = |label: &str, of: &dyn Fn(&RoundExtra) -> String| {
+        let cells: String = extras.iter().map(|e| format!(" {} |", e.map_or("-".to_string(), of))).collect();
+        format!("| {label} |{cells}\n")
+    };
+    let item = |of: f64| format!("{:+.3}", if of.abs() < 0.0005 { 0.0 } else { of });
+    let find = |e: &RoundExtra, name: &str| e.verify.iter().chain(&e.commit).find(|i| i.0 == name).map_or(0.0, |i| i.1);
+    let mut out = format!("| a drafted round over a plain one |{}\n", builds.iter().map(|b| format!(" {}, ms a round |", b.0)).collect::<String>());
+    out.push_str(&format!("|---|{}\n", "--:|".repeat(builds.len())));
+    let verified = stages.iter().take_while(|name| name.starts_with(VERIFY_COLUMNS)).count();
+    for name in &stages[..verified] {
+        out.push_str(&row(name, &|e| item(find(e, name))));
+    }
+    out.push_str(&row(&format!("{VERIFY_COLUMNS}, all"), &|e| item(e.verify.iter().map(|i| i.1).sum())));
+    for name in &stages[verified..] {
+        out.push_str(&row(name, &|e| item(find(e, name))));
+    }
+    out.push_str(&row(LAUNCHES, &|e| item(e.launches_ms)));
+    out.push_str(&row("extra over a plain round", &|e| item(e.extra_ms())));
+    out.push_str(&row("a drafted round, its pass and its commit", &|e| format!("{:.3}", e.round_ms)));
+    out.push_str(&row("a plain round, with no drafting", &|e| format!("{:.3}", e.plain_ms)));
+    out.push_str(&row("verify rounds", &|e| e.rounds.to_string()));
     out
 }
 
@@ -547,7 +789,7 @@ mod tests {
 
     #[test]
     fn several_requests_are_weighed_by_what_they_wrote() {
-        let spent = |wall_ms: f64, tokens: f64| Spent { wall_ms, units: tokens, gpu_ms: wall_ms, parts: BTreeMap::new() };
+        let spent = |wall_ms: f64, tokens: f64| Spent { wall_ms, units: tokens, gpu_ms: wall_ms, parts: BTreeMap::new(), graphs: BTreeMap::new() };
         assert_eq!(Budget::new(&[&spent(100.0, 100.0), &spent(900.0, 300.0)], &Vec::new()).wall_ms, 2.5);
     }
 
@@ -569,5 +811,161 @@ mod tests {
         assert_eq!(rows[at("| what these do not explain")], "| what these do not explain | 0.00 (0%) | 1.00 (2%) | - |");
         assert_eq!(rows[at("| measured from outside")], "| measured from outside | 67.00 | 48.00 | - |");
         assert_eq!(rows[at("| of it, the GPU stands idle")], "| of it, the GPU stands idle | 42.00 (63%) | 23.00 (48%) | - |");
+    }
+
+    /// A mark's line that gives each kind of the rounds' graphs: (kind,
+    /// launches, µs to the graphs' first nodes, µs of their pieces' work,
+    /// which a line before #867 does not give).
+    fn graphed(line: &str, kinds: &[(&str, u64, u64, Option<u64>)]) -> String {
+        let mut mark: serde_json::Value = serde_json::from_str(line.split_once("ignis chain timing ").unwrap().1).unwrap();
+        for &(kind, n, card_us, worked_us) in kinds {
+            let mut launches = serde_json::json!({ "n": n, "card_us": card_us, "staged_us": 0, "copies_us": 0, "call_us": 0, "flush_us": 0 });
+            if let Some(worked_us) = worked_us {
+                launches["worked_us"] = worked_us.into();
+            }
+            mark["launch"][kind] = launches;
+        }
+        format!("ignis chain timing {mark}")
+    }
+
+    #[test]
+    fn a_requests_graphs_are_counted_by_kind_and_a_build_that_does_not_give_their_work_counted_none() {
+        // From its first token to its end, 40 verify rounds: their passes'
+        // pieces 200 ms of the GPU's work, 4 of it to the graphs' first nodes;
+        // their commits' 30 and 2.
+        let log = log();
+        let lines = [
+            log[1].clone(),
+            graphed(&log[2], &[(PASS, 10, 1_000, Some(50_000)), (COMMIT, 10, 500, Some(7_000))]),
+            graphed(&log[3], &[(PASS, 50, 5_000, Some(250_000)), (COMMIT, 50, 2_500, Some(37_000))]),
+        ];
+        let spent = writing(&marks_in(&lines.join("\n")), &TIMED).unwrap();
+        assert_eq!(spent.graphs[PASS], Graphs { n: 40, worked_ms: 200.0, card_ms: 4.0 });
+        assert_eq!(spent.graphs[COMMIT], Graphs { n: 40, worked_ms: 30.0, card_ms: 2.0 });
+        assert!(!spent.graphs.contains_key(ROUND), "no plain round ran: {spent:?}");
+        // #836's lines count the launches but give no work by kind: their
+        // marks still read, and say nothing of the graphs.
+        let older = [log[1].clone(), graphed(&log[2], &[(PASS, 10, 1_000, None)]), graphed(&log[3], &[(PASS, 50, 5_000, None)])];
+        let marks = marks_in(&older.join("\n"));
+        assert_eq!(marks.len(), 3, "a line without the work is still a mark");
+        assert!(writing(&marks, &TIMED).unwrap().graphs.is_empty());
+        // A record saved before #867 has none either.
+        let saved: Spent = serde_json::from_str(r#"{"wall_ms":5.0,"units":100.0,"gpu_ms":4.0,"parts":{}}"#).unwrap();
+        assert!(saved.graphs.is_empty());
+    }
+
+    #[test]
+    fn a_traces_graphs_are_split_by_kind_a_pass_by_stage_and_a_commit_into_its_drafter_and_its_own() {
+        let verify = |name: &str| format!("ignis::flash_next::verify::<unnamed>::{name}");
+        let (dense, experts) = ("ignis_moe::<unnamed>::fp8_gemv_kernel<(int)0>", "ignis_moe::qwen4_35b_a3b::<unnamed>::experts_decode_kernel<(bool)0>");
+        let rows = [
+            // A plain round's graph.
+            row(0, 100, 1, 1, dense),
+            row(100, 100, 1, 1, experts),
+            // A verify round's pass: it saves the state a rejected draft undoes.
+            row(300, 10, 2, 1, &verify("save_tails_kernel")),
+            row(310, 100, 2, 1, dense),
+            row(410, 200, 2, 1, experts),
+            // Its commit: the state folded beside the MTP head's next drafts,
+            // whose own matrices are FP8 too, then restored.
+            row(700, 30, 3, 2, &verify("fold_kernel<(int)32>")),
+            row(700, 90, 3, 1, "ignis::flash_next::mtp::<unnamed>::chain_kernel"),
+            row(700, 30, 3, 3, dense),
+            row(790, 10, 3, 1, &verify("restore_ring_kernel")),
+        ];
+        let shares = shares((HEADER.to_string() + &rows.concat()).as_bytes()).unwrap();
+        assert_eq!(shares.graphs[ROUND], [("dense matrices in FP8".to_string(), 0.5), ("experts".to_string(), 0.5)]);
+        let pass = &shares.graphs[PASS];
+        assert!((share(pass, "experts") - 200.0 / 310.0).abs() < 1e-9 && (share(pass, "dense matrices in FP8") - 100.0 / 310.0).abs() < 1e-9, "{pass:?}");
+        assert!((share(pass, "verification: keeping and undoing a draft's state") - 10.0 / 310.0).abs() < 1e-9, "{pass:?}");
+        let commit = &shares.graphs[COMMIT];
+        assert_eq!(commit.iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), [DRAFTER, COMMITTED]);
+        // Its first 30 ns split three ways, as every graph's instants are.
+        assert!((share(commit, DRAFTER) - 0.8).abs() < 1e-9 && (share(commit, COMMITTED) - 0.2).abs() < 1e-9, "{commit:?}");
+        // The writing's own shares are as before: the commit's graph is
+        // drafting, whole.
+        assert!((share(&shares.writing, DRAFTING) - 100.0 / 610.0).abs() < 1e-9, "{:?}", shares.writing);
+    }
+
+    /// A request's rounds' graphs as [`writing`] gives them: (kind, launches,
+    /// ms of their pieces' work, ms of it to their first nodes).
+    fn rounds(graphs: &[(&str, u64, f64, f64)]) -> Spent {
+        let graphs = graphs.iter().map(|&(kind, n, worked_ms, card_ms)| (kind.to_string(), Graphs { n, worked_ms, card_ms })).collect();
+        Spent { wall_ms: 0.0, units: 0.0, gpu_ms: 0.0, parts: BTreeMap::new(), graphs }
+    }
+
+    /// Without drafting, 100 rounds of 3.3 ms, 0.1 of it to the graph's first
+    /// node, the graph half experts and half hyper-connections. Drafting, 50
+    /// verify rounds: a pass of 4.6 ms and a commit of 0.7, 0.1 of each to its
+    /// first node, the pass 60% experts, a quarter of the commit's graph its
+    /// own.
+    fn worked_example() -> Option<RoundExtra> {
+        let plain = [&rounds(&[(ROUND, 60, 198.0, 6.0)]), &rounds(&[(ROUND, 40, 132.0, 4.0)])];
+        let plain_shares = BTreeMap::from([(ROUND.to_string(), vec![("experts".to_string(), 0.5), ("hyper-connections".to_string(), 0.5)])]);
+        let drafted = [&rounds(&[(PASS, 50, 230.0, 5.0), (COMMIT, 50, 35.0, 5.0)])];
+        let drafted_shares = BTreeMap::from([
+            (PASS.to_string(), vec![("experts".to_string(), 0.6), ("hyper-connections".to_string(), 0.4)]),
+            (COMMIT.to_string(), vec![(DRAFTER.to_string(), 0.75), (COMMITTED.to_string(), 0.25)]),
+        ]);
+        round_extra(&plain, &plain_shares, &drafted, &drafted_shares)
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn a_drafted_rounds_extra_cost_is_its_verify_columns_by_stage_its_drafter_its_commit_and_its_launches() {
+        let extra = worked_example().unwrap();
+        assert!(close(extra.round_ms, 5.3) && close(extra.plain_ms, 3.3) && close(extra.extra_ms(), 2.0) && extra.rounds == 50, "{extra:?}");
+        // A plain graph of 3.2 ms against a pass of 4.5: experts 2.7 against
+        // 1.6, hyper-connections 1.8 against 1.6.
+        let names: Vec<&str> = extra.verify.iter().map(|v| v.0.as_str()).collect();
+        assert_eq!(names, ["verify columns: experts", "verify columns: hyper-connections"]);
+        assert!(close(extra.verify[0].1, 1.1) && close(extra.verify[1].1, 0.2), "{extra:?}");
+        // The commit's graph, 0.6 ms.
+        assert_eq!(extra.commit.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), [DRAFTER, COMMITTED]);
+        assert!(close(extra.commit[0].1, 0.45) && close(extra.commit[1].1, 0.15), "{extra:?}");
+        assert!(close(extra.launches_ms, 0.1), "two graphs' first nodes against one: {extra:?}");
+        let parts: f64 = extra.verify.iter().chain(&extra.commit).map(|i| i.1).sum::<f64>() + extra.launches_ms;
+        assert!(close(parts, extra.extra_ms()), "the parts add up to the extra cost: {extra:?}");
+    }
+
+    #[test]
+    fn without_a_trace_the_extra_cost_is_still_its_verify_columns_and_its_commit_graph() {
+        let plain = [&rounds(&[(ROUND, 100, 330.0, 10.0)])];
+        let drafted = [&rounds(&[(PASS, 50, 230.0, 5.0), (COMMIT, 50, 35.0, 5.0)])];
+        let none = BTreeMap::new();
+        let extra = round_extra(&plain, &none, &drafted, &none).unwrap();
+        assert_eq!(extra.verify.len(), 1, "{extra:?}");
+        assert!(extra.verify[0].0 == "verify columns, not split by kernels" && close(extra.verify[0].1, 1.3), "{extra:?}");
+        assert_eq!(extra.commit.len(), 1, "{extra:?}");
+        assert!(extra.commit[0].0 == "the drafter and the commit, not split by kernels" && close(extra.commit[0].1, 0.6), "{extra:?}");
+        // No plain round, or no verify round: nothing to set it against.
+        assert_eq!(round_extra(&[], &none, &drafted, &none), None);
+        assert_eq!(round_extra(&plain, &none, &plain, &none), None);
+    }
+
+    #[test]
+    fn the_drafted_rounds_table_ranks_its_verify_columns_and_closes_on_the_extra_cost() {
+        let table = extra_table(&[("A".to_string(), worked_example()), ("B".to_string(), None)]);
+        let rows: Vec<&str> = table.lines().collect();
+        assert_eq!(rows[0], "| a drafted round over a plain one | A, ms a round | B, ms a round |");
+        assert_eq!(
+            rows[2..],
+            [
+                "| verify columns: experts | +1.100 | - |",
+                "| verify columns: hyper-connections | +0.200 | - |",
+                "| verify columns, all | +1.300 | - |",
+                "| the drafter | +0.450 | - |",
+                "| the commit | +0.150 | - |",
+                "| from the first input copies to the graphs' first nodes | +0.100 | - |",
+                "| extra over a plain round | +2.000 | - |",
+                "| a drafted round, its pass and its commit | 5.300 | - |",
+                "| a plain round, with no drafting | 3.300 | - |",
+                "| verify rounds | 50 | - |",
+            ],
+            "{table}"
+        );
     }
 }

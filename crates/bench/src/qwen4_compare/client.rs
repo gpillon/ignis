@@ -43,12 +43,14 @@ impl Client {
         text
     }
 
-    /// One request with nothing beside it, as its client timed it, and what the
-    /// server wrote of it.
-    fn alone(&mut self, request: &Request, sampling: Option<Sampling>) -> Result<(Outcome, Timed, String), String> {
+    /// One request with nothing beside it, as its client timed it, what the
+    /// server wrote of it, and the sha256 of its answer ([`answer_sha256`]).
+    fn alone(&mut self, request: &Request, sampling: Option<Sampling>) -> Result<(Outcome, Timed, String, String), String> {
         self.written_since();
         let sent_us = unix_us();
-        let outcome = self.api.clone().with_sampling(sampling).complete(request)?;
+        let mut calls = Vec::new();
+        let outcome = self.api.clone().with_sampling(sampling).complete_seen(request, &mut |chunk, _| tool_calls_in(chunk, &mut calls))?;
+        let sha256 = answer_sha256(&outcome, &calls);
         let at = |ms: f64| sent_us + (ms * 1000.0) as u64;
         let last = outcome.token_times_ms.last().copied().unwrap_or(outcome.ttft_ms);
         let timed = Timed { sent_us, first_us: at(outcome.ttft_ms), last_us: at(last), tokens: outcome.n_tokens };
@@ -58,7 +60,7 @@ impl Client {
             std::thread::sleep(Duration::from_millis(5));
             log.push_str(&self.written_since());
         }
-        Ok((outcome, timed, log))
+        Ok((outcome, timed, log, sha256))
     }
 
     pub(super) fn measure(&mut self, opts: &Options, agent: &[Request], start: &mut Start) {
@@ -83,8 +85,9 @@ impl Client {
             let before = self.counters();
             for variant in 0..opts.samples {
                 match self.alone(&chat(format!("{kind}-{variant}"), written(kind, variant), opts.reply_tokens), None) {
-                    Ok((outcome, timed, log)) => {
+                    Ok((outcome, timed, log, sha256)) => {
                         note(&mut start.writing, chain_budget::writing(&chain_budget::marks_in(&log), &timed), &mut start.no_budget);
+                        start.answers.push(Answer { request: format!("{kind} {}", variant + 1), sha256, tokens: outcome.n_tokens });
                         outcomes.push(outcome);
                     }
                     Err(e) => start.errors.push(format!("writing {kind}: {}", status_of(&e))),
@@ -140,8 +143,9 @@ impl Client {
         let mut short = Vec::new();
         for i in 0..opts.samples {
             match self.alone(&chat(format!("short-{i}"), one_message(&format!("Say hello to guest {i}.")), 8), None) {
-                Ok((outcome, timed, log)) => {
+                Ok((outcome, timed, log, sha256)) => {
                     note(&mut start.short, chain_budget::reading(&chain_budget::marks_in(&log), &timed), &mut start.no_budget);
+                    start.answers.push(Answer { request: format!("short prompt {}", i + 1), sha256, tokens: outcome.n_tokens });
                     short.push(outcome.ttft_ms);
                 }
                 Err(e) => start.errors.push(format!("a short prompt: {}", status_of(&e))),
@@ -172,11 +176,12 @@ impl Client {
             let outcomes: Result<Vec<Outcome>, String> = if at_once > 1 {
                 self.together(&requests, None)
             } else {
-                requests.iter().map(|request| {
-                    let (outcome, timed, log) = self.alone(request, None)?;
+                requests.iter().enumerate().map(|(i, request)| {
+                    let (outcome, timed, log, sha256) = self.alone(request, None)?;
                     if tokens == opts.long_tokens {
                         note(&mut start.reading, chain_budget::reading(&chain_budget::marks_in(&log), &timed), &mut start.no_budget);
                     }
+                    start.answers.push(Answer { request: format!("{tokens}-token prompt {}", i + 1), sha256, tokens: outcome.n_tokens });
                     Ok(outcome)
                 }).collect()
             };
@@ -204,12 +209,15 @@ impl Client {
             let mut outcomes = Vec::new();
             let (mut tokens, mut us, mut clocked) = (0.0, 0u64, true);
             let before = self.counters();
-            for request in requests {
+            for (i, request) in requests.iter().enumerate() {
                 match self.alone(request, sampling) {
-                    Ok((outcome, _, log)) => {
+                    Ok((outcome, _, log, sha256)) => {
                         match chain_budget::writing_us(&chain_budget::marks_in(&log)) {
                             Ok(span) => (tokens, us) = (tokens + f64::from(outcome.n_tokens.saturating_sub(1)), us + span),
                             Err(_) => clocked = false,
+                        }
+                        if temperature == 0 {
+                            start.answers.push(Answer { request: format!("agent request {}", i + 1), sha256, tokens: outcome.n_tokens });
                         }
                         outcomes.push(outcome);
                     }

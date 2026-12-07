@@ -358,6 +358,8 @@ pub struct IgnisLaunchWait {
     pub copies_nanos: [u64; IGNIS_LAUNCH_KINDS],
     pub call_nanos: [u64; IGNIS_LAUNCH_KINDS],
     pub flush_nanos: [u64; IGNIS_LAUNCH_KINDS],
+    /// GitHub #867: the whole piece of work each launch was in.
+    pub worked_nanos: [u64; IGNIS_LAUNCH_KINDS],
 }
 
 #[cfg(test)]
@@ -429,13 +431,14 @@ mod tests {
         assert_eq!(std::mem::offset_of!(IgnisPrefillOptions, out_span_hidden), 232);
     }
 
-    /// GitHub #836: `ignis_launch_wait`, six arrays of three u64; the leaf
-    /// pins the same numbers.
+    /// GitHub #836: `ignis_launch_wait`, seven arrays of three u64 (the last
+    /// #867's); the leaf pins the same numbers.
     #[test]
     fn the_launch_wait_mirror_is_the_leaf_structs_layout() {
-        assert_eq!(std::mem::size_of::<IgnisLaunchWait>(), 144);
+        assert_eq!(std::mem::size_of::<IgnisLaunchWait>(), 168);
         assert_eq!(std::mem::offset_of!(IgnisLaunchWait, card_nanos), 24);
         assert_eq!(std::mem::offset_of!(IgnisLaunchWait, flush_nanos), 120);
+        assert_eq!(std::mem::offset_of!(IgnisLaunchWait, worked_nanos), 144);
     }
 
     /// GitHub #820: `ignis_ngram_rows_source`, two u32, the fill and its

@@ -1216,8 +1216,9 @@ uint64_t ignis_program_gpu_worked(const struct ignis_model *model);
  * round's first input copy to the graph's first node (`card`) and of it from
  * the copies' end (`staged`); on the host's, the input copies' calls
  * (`copies`), the launch's call (`call`) and the queue's flush after it
- * (`flush`). Counted from the same capture, under the same switch; zero
- * otherwise. */
+ * (`flush`); GitHub #867: on the GPU's clock, the whole piece of work the
+ * launch was in, from the round's first input copy to its end (`worked`).
+ * Counted from the same capture, under the same switch; zero otherwise. */
 #define IGNIS_LAUNCH_KINDS 3
 struct ignis_launch_wait {
   uint64_t launches[IGNIS_LAUNCH_KINDS];
@@ -1226,12 +1227,14 @@ struct ignis_launch_wait {
   uint64_t copies_nanos[IGNIS_LAUNCH_KINDS];
   uint64_t call_nanos[IGNIS_LAUNCH_KINDS];
   uint64_t flush_nanos[IGNIS_LAUNCH_KINDS];
+  uint64_t worked_nanos[IGNIS_LAUNCH_KINDS];
 };
 #ifdef __cplusplus
 /* Both sides pin the layout (here, and crates/core/src/step_abi.rs's mirror
  * test, on CPU). */
-static_assert(sizeof(struct ignis_launch_wait) == 144 && offsetof(struct ignis_launch_wait, card_nanos) == 24 &&
-                  offsetof(struct ignis_launch_wait, flush_nanos) == 120,
+static_assert(sizeof(struct ignis_launch_wait) == 168 && offsetof(struct ignis_launch_wait, card_nanos) == 24 &&
+                  offsetof(struct ignis_launch_wait, flush_nanos) == 120 &&
+                  offsetof(struct ignis_launch_wait, worked_nanos) == 144,
               "ignis_launch_wait drifted from crates/core/src/step_abi.rs IgnisLaunchWait");
 #endif
 void ignis_program_launch_wait(const struct ignis_model *model, struct ignis_launch_wait *out);

@@ -74,6 +74,8 @@ struct Fake {
     /// The n-gram rows each start's load reports, (hot_bytes, whole_table), by start number; the last repeats.
     rows: Vec<(u64, bool)>,
     started: Vec<(usize, Vec<String>)>,
+    /// The starts under the profiler.
+    traced: Vec<(usize, Vec<String>)>,
     stop: Arc<AtomicBool>,
 }
 
@@ -110,9 +112,10 @@ impl Servers for Fake {
         std::mem::take(&mut self.beside)
     }
 
-    fn kernels(&mut self, _: usize, _: &[String], _: &Path, drive: &mut dyn FnMut(&Launched)) -> Result<KernelShares, String> {
+    fn kernels(&mut self, build: usize, args: &[String], _: &Path, drive: &mut dyn FnMut(&Launched)) -> Result<KernelShares, String> {
+        self.traced.push((build, args.to_vec()));
         drive(&Launched { base: self.url.clone(), metrics: self.url.clone() });
-        Ok(KernelShares { reading: vec![("attention".to_string(), 1.0)], writing: vec![("experts".to_string(), 1.0)] })
+        Ok(KernelShares { reading: vec![("attention".to_string(), 1.0)], writing: vec![("experts".to_string(), 1.0)], ..KernelShares::default() })
     }
 }
 
@@ -152,6 +155,7 @@ fn options(name: &str) -> Options {
 struct Ran {
     record: Record,
     started: Vec<(usize, Vec<String>)>,
+    traced: Vec<(usize, Vec<String>)>,
     /// The bodies the engine was sent.
     bodies: Vec<Value>,
     text: String,
@@ -171,6 +175,7 @@ fn run_drafting(opts: &Options, drafts: bool, change: impl FnOnce(&mut Fake)) ->
         clock: true,
         rows: vec![(11_500_000_000, true)],
         started: Vec::new(),
+        traced: Vec::new(),
         stop: Arc::default(),
     };
     change(&mut fake);
@@ -178,7 +183,7 @@ fn run_drafting(opts: &Options, drafts: bool, change: impl FnOnce(&mut Fake)) ->
     let saved = std::fs::read_to_string(opts.out.join("qwen4-compare.json")).unwrap();
     assert_eq!(serde_json::from_str::<Record>(&saved).unwrap(), record, "the record is on disk");
     assert!(!saved.contains("the secret"), "the recorded requests stay where they are");
-    Ran { text: render(&record), record, started: std::mem::take(&mut fake.started), bodies: engine.state.bodies() }
+    Ran { text: render(&record), record, started: std::mem::take(&mut fake.started), traced: std::mem::take(&mut fake.traced), bodies: engine.state.bodies() }
 }
 
 #[test]
@@ -356,4 +361,48 @@ fn the_recorded_agent_requests_are_written_at_the_servers_clock_or_not_at_all() 
     assert!(!unclocked.text.contains("| writing, agent requests"), "{}", unclocked.text);
     assert!(unclocked.text.contains("| writing code, tok/s |"), "the rest is measured");
     assert_eq!(exit_code(&unclocked.record), 0, "an older build is no failure");
+}
+
+/// GitHub #867: each way of drafting a build was measured with is started
+/// under the profiler, the budget's first, so that a drafted round's extra
+/// cost is split by kernels; the MTP head there drafts its whole window, as a
+/// node trace stalls on the conditional nodes of the chain that decides how
+/// far it drafts.
+#[test]
+fn each_way_of_drafting_is_traced_and_the_mtp_head_drafts_its_whole_window_there() {
+    let ran = run(&Options { drafting: vec![Drafting::Off.into(), Drafting::Mtp.into()], ..options("traces") }, |_| {});
+    let traced: Vec<(usize, &str, Option<&str>)> =
+        ran.traced.iter().map(|(build, args)| (*build, flag(args, "--spec-backend").unwrap(), flag(args, "--spec-draft-column-cost"))).collect();
+    assert_eq!(traced, [(0, "mtp", Some("0")), (0, "off", None), (1, "mtp", Some("0")), (1, "off", None)]);
+    for build in &ran.record.builds {
+        assert_eq!(build.traces.keys().collect::<Vec<_>>(), ["mtp", "off"], "{build:?}");
+        assert_eq!(build.kernels.as_ref(), build.traces["mtp"].as_ref().ok(), "the budget's trace is the MTP head's");
+    }
+    assert_eq!(exit_code(&ran.record), 0, "{}", ran.text);
+}
+
+/// GitHub #867: each request sent alone at temperature 0 keeps the sha256 of
+/// its answer and its tokens, never its text, and the tables say how many are
+/// the baseline's, and on a drafter no drafting's.
+#[test]
+fn each_request_sent_alone_at_temperature_0_keeps_its_answers_sha256_and_the_tables_compare_them() {
+    let ran = run(&Options { drafting: vec![Drafting::Off.into(), Drafting::Mtp.into()], kernels: false, ..options("answers") }, |_| {});
+    for start in &ran.record.starts {
+        let requests: Vec<&str> = start.answers.iter().map(|a| a.request.as_str()).collect();
+        assert_eq!(
+            requests,
+            ["code 1", "JSON 1", "conversation 1", "prose 1", "short prompt 1", "200-token prompt 1", "agent request 1", "agent request 2"],
+            "{start:?}"
+        );
+        assert!(start.answers.iter().all(|a| a.sha256.len() == 64 && a.tokens > 0), "{:?}", start.answers);
+    }
+    // The mock answers every request alike, whichever build asks.
+    let alike = "each request sent alone at temperature 0: before 8 of 8; after 16 of 16.";
+    assert!(ran.text.contains(&format!("Answers identical to the baseline's (its first start), {alike}")), "{}", ran.text);
+    assert!(
+        ran.text.contains("Answers identical to no drafting's (the build's own first start without drafting), each request sent alone at temperature 0: before 16 of 16; after 16 of 16."),
+        "{}",
+        ran.text
+    );
+    assert!(!ran.text.contains("ANSWERS DIFFER"), "{}", ran.text);
 }
