@@ -50,7 +50,7 @@
 # and arm), runs more than about four minutes on the RTX 5090, or measures
 # rather than checks (a timing, a sweep, a study); an exhaustive one whose
 # env knobs keep one run of each code path is `narrow` instead. The other
-# exhaustive files have no such knob: flash_next_speculative_gpu's two switch
+# exhaustive files have no such knob: flash_next_speculative_gpu's three switch
 # the load's configuration, extended_round_class_gpu sets its own and reads
 # its cells only without the other, flash_next_acceptance_gpu's names a corpus
 # file, and flash_next_vision_speculative_gpu, chunked_prefill_self_oracle_gpu
@@ -490,6 +490,7 @@ full crates/server/tests/needle_128k_gpu.rs serving bench
 quick crates/server/tests/openai_http_gpu.rs serving
 quick crates/server/tests/oracle_teacher_forced_gpu.rs layers bench
 full crates/server/tests/qwen4_acceptance_gpu.rs fn qwen4 bench
+quick crates/server/tests/qwen4_nvfp4_gpu.rs load qwen4 moe
 full crates/server/tests/route_policy_comparison_gpu.rs prefill layers bench
 quick crates/server/tests/solo_width_gpu.rs load prefill
 exempt crates/server/tests/speech_catalog_hf.rs: its leg downloads the speech catalog's smallest entry, a not-GPU leg the profile skips by name ($NotGpuLegs)

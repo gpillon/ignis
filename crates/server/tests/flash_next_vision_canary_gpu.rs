@@ -21,7 +21,8 @@
 //! needs the real artifact, its vision companion and its MTP head, each a
 //! skip outside the profile and a failure under it
 //! (the directory `IGNIS_FLASH_NEXT_DIR` names, which
-//! may name Qwen4-35B-A3B's directory), the card exclusively, and about 40 GiB
+//! may name Qwen4-35B-A3B's directory, or under `IGNIS_TEST_QWEN4_EXPERTS=nvfp4`
+//! Qwen4-35B-A3B's NVFP4 file, GitHub #847), the card exclusively, and about 40 GiB
 //! of host RAM for Flash-Next's expert pool.
 
 #![cfg(feature = "cuda")]
@@ -137,14 +138,18 @@ fn post(runtime: &tokio::runtime::Runtime, url: &str, body: Value) -> Value {
 #[ignore = "GPU profile only: the real Flash-Next artifact, its vision companion, and the card exclusively"]
 fn flash_next_answers_the_four_canary_images_on_both_apis() {
     let _ = tracing_subscriber::fmt().with_max_level(tracing::Level::INFO).try_init();
-    let (dir, artifact, family) = support::flash_next_program_model();
-    let companion = ignis_core::flash_next_vision::companion_in(&dir);
-    for path in [&artifact, &companion] {
-        if !path.exists() && gpu_profile::skip_or_fail(&format!("absent: {}", path.display())) {
-            return;
-        }
+    let (_, artifact, family) = support::flash_next_program_model();
+    if !artifact.exists() && gpu_profile::skip_or_fail(&format!("absent: {}", artifact.display())) {
+        return;
     }
-    let head = flash_next::mtp::companion_path(&artifact, &Reader::open(&artifact).expect("the artifact")).expect("a head's file");
+    // A `.ignis` model's tower and head are parts of its own file (GitHub #847's NVFP4 one).
+    let main = Reader::open(&artifact).expect("the artifact");
+    let companion = flash_next::vision::companion_path(&artifact, &main).expect("a tower's file");
+    if !companion.exists() && gpu_profile::skip_or_fail(&format!("absent: {}", companion.display())) {
+        return;
+    }
+    let head = flash_next::mtp::companion_path(&artifact, &main).expect("a head's file");
+    drop(main);
     if !head.exists() && gpu_profile::skip_or_fail(&format!("absent: {}, the canary with MTP on", head.display())) {
         return;
     }
