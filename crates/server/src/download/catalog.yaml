@@ -245,13 +245,13 @@ models:
   # Pinned to the upload's hub commit.
   - id: qwen4-35b-a3b-nvfp4
     repo: gpillon/Qwen4-35B-A3B-NVFP4-ignis
-    revision: "95bbd93d2c813b046d212c140ae5e76be1c0003d"
+    revision: "ec6749e56b78af1eaa837d87a7e05d4fb2566c8f"
     artifact: qwen4_35b_a3b_nvfp4.ignis
     card_class: 32
     generation: blackwell
     aliases: [qwen4-35b-a3b]
     default: true
-    license: { id: apache-2.0, url: "https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-ignis/blob/95bbd93d2c813b046d212c140ae5e76be1c0003d/LICENSE" }
+    license: { id: apache-2.0, url: "https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-ignis/blob/ec6749e56b78af1eaa837d87a7e05d4fb2566c8f/LICENSE" }
     files:
       - { name: qwen4_35b_a3b_nvfp4.ignis, bytes: 33640189339, sha256: "881541f0d5adc76e68960352f8dca161134829512fc14e3be223e0a21ca9863d" }
 
