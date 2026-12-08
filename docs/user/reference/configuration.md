@@ -861,10 +861,10 @@ The longest run of whitespace structured output lets the model write between two
 | Kind | `tokens` |
 | Default | `65536` |
 | Rule | nonzero multiple of 64 |
-| Models | Qwen3.8-27B |
+| Models | Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The 27B's adaptation (ADR 0063): when its VRAM plan refuses a `max_context` the profile or the default gave, the load lowers it this many tokens at a time, never below this many -- a start whose plan does not hold one step is refused. A whole number of KV pages (64 tokens).
+The adaptation's context step (ADR 0063): when the 27B's VRAM plan refuses a `max_context` the profile or the default gave, the load lowers it this many tokens at a time, never below this many -- a start whose plan does not hold one step is refused; when an expert model's every expert and one full sequence do not fit together, its load lowers such a context the same way to the largest step that holds every expert, and where none does, plans the context it was given. A whole number of KV pages (64 tokens).
 
 ### `model.dense_six_bit`
 

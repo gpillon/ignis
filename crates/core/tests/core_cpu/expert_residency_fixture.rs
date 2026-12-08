@@ -330,7 +330,7 @@ fn fixture_text_of(seed: u64, top_k: usize, rebalance: Option<Rebalance>, lend: 
         for expert in 0..EXPERTS {
             for projection in Projection::ALL {
                 let class = catalog.class_of(ProjectionId::new(layer, expert, projection));
-                k2.push(class.k.half_bits().to_string());
+                k2.push(class.k().expect("the fixture is trellis").half_bits().to_string());
             }
         }
     }

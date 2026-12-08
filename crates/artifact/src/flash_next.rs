@@ -24,7 +24,7 @@
 //! tensors and the frontend stay in host memory. An object the inventory
 //! does not name fails the bind (ADR 0002).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::binder::{Binder, MaterializationPlan, ObjectHandle};
@@ -34,6 +34,7 @@ mod config;
 pub mod dflash2;
 pub mod fixture;
 pub mod mtp;
+pub mod nvfp4;
 pub mod vision;
 
 /// The container identity's `model_id` for every Flash-Next artifact.
@@ -137,6 +138,24 @@ impl TrellisK {
     pub fn from_format(format: NumericFormat) -> Option<Self> {
         let k2 = format.trellis_k2()?;
         TrellisK::from_k2(u8::try_from(k2).ok()?).ok()
+    }
+}
+
+/// The encoding a file's routed experts are stored in: trellis at one of its
+/// K, or NVFP4. Read from the file, never configured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExpertFormat {
+    Trellis(TrellisK),
+    Nvfp4,
+}
+
+impl ExpertFormat {
+    /// The trellis K, `None` for a format that is not trellis.
+    pub fn trellis_k(self) -> Option<TrellisK> {
+        match self {
+            ExpertFormat::Trellis(k) => Some(k),
+            ExpertFormat::Nvfp4 => None,
+        }
     }
 }
 
@@ -649,11 +668,12 @@ pub fn layer_entries(g: &FlashNextGeometry, layer: usize) -> Vec<Entry> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExpertRecord {
     pub handle: ObjectHandle,
-    /// Absolute file offset (4096-aligned: one direct read moves it).
+    /// Absolute file offset: 4096-aligned for a trellis record (one direct
+    /// read moves it), 256-aligned for an NVFP4 one.
     pub file_offset: u64,
-    /// Stored bytes: its K class's size.
+    /// Stored bytes: its class's size.
     pub bytes: u64,
-    pub k: TrellisK,
+    pub format: ExpertFormat,
     /// Offset in the expert pool (pinned host RAM) the plan lays out.
     pub pool_offset: u64,
 }
@@ -700,14 +720,35 @@ impl ExpertIndex {
         Some((start, end - start))
     }
 
-    /// How many projections each K class holds.
-    pub fn class_counts(&self) -> BTreeMap<(Projection, TrellisK), usize> {
-        let mut counts = BTreeMap::new();
+    /// How many projections each class (projection and format) holds.
+    pub fn class_counts(&self) -> HashMap<(Projection, ExpertFormat), usize> {
+        let mut counts = HashMap::new();
         for (at, record) in self.records.iter().enumerate() {
             let projection = Projection::ALL[at % 2];
-            *counts.entry((projection, record.k)).or_insert(0) += 1;
+            *counts.entry((projection, record.format)).or_insert(0) += 1;
         }
         counts
+    }
+}
+
+/// The expert format of the routed expert `name`, read from its descriptor:
+/// a trellis format in the trellis layout, or NVFP4 in its expert record's
+/// layout. Anything else is refused by the expert's name and what it is.
+pub fn expert_format(reader: &Reader, name: &str) -> Result<ExpertFormat> {
+    let known = || format!("{} in {}, or {} in {}", TrellisK::ALL.map(|k| k.format().name()).join(", "), StorageLayout::TrellisTile16V1.name(), nvfp4::FORMAT.name(), nvfp4::LAYOUT.name());
+    match reader.find(name) {
+        Some(Object::Tensor(t)) => match (TrellisK::from_format(t.format), t.layout) {
+            (Some(k), StorageLayout::TrellisTile16V1) => Ok(ExpertFormat::Trellis(k)),
+            _ if t.format == nvfp4::FORMAT && t.layout == nvfp4::LAYOUT => Ok(ExpertFormat::Nvfp4),
+            _ => Err(fail(format!(
+                "routed expert {name} is {} in {}, which is no expert format: {}",
+                t.format.name(),
+                t.layout.name(),
+                known()
+            ))),
+        },
+        Some(Object::Resource(_)) => Err(fail(format!("routed expert {name} is a resource, not a tensor in an expert format"))),
+        None => Err(fail(format!("required artifact object is missing: {name}"))),
     }
 }
 
@@ -778,26 +819,44 @@ pub fn bind_as(reader: &Reader, model_id: &str, geometry: &FlashNextGeometry) ->
         handles.insert(entry.name.clone(), handle);
     }
 
+    // The file's expert format is its first record's (GitHub #845): every
+    // other is in the same one, trellis at any of its K or NVFP4.
+    let first = expert_name(0, 0, Projection::GateUp);
+    let file_is_nvfp4 = expert_format(reader, &first)? == ExpertFormat::Nvfp4;
     let mut records = Vec::with_capacity(geometry.layers * geometry.experts as usize * 2);
     for layer in 0..geometry.layers {
         for expert in 0..geometry.experts {
             for projection in Projection::ALL {
                 let name = expert_name(layer, expert, projection);
-                let (handle, format) = binder.require_tensor_of(
-                    &name,
-                    &TrellisK::ALL.map(TrellisK::format),
-                    StorageLayout::TrellisTile16V1,
-                    &geometry.projection_shape(projection),
-                )?;
+                let format = expert_format(reader, &name)?;
+                if (format == ExpertFormat::Nvfp4) != file_is_nvfp4 {
+                    return Err(fail(format!("{name} is {format:?} and {first} is not: a file's routed experts are in one expert format")));
+                }
+                let (format_code, layout) = match format {
+                    ExpertFormat::Trellis(k) => (k.format(), StorageLayout::TrellisTile16V1),
+                    ExpertFormat::Nvfp4 => (nvfp4::FORMAT, nvfp4::LAYOUT),
+                };
+                let handle = binder.require_tensor(&name, format_code, layout, &geometry.projection_shape(projection))?;
                 let pool_offset = binder.place_in_expert_pool(handle)?;
                 let span = binder.payload(handle)?;
                 records.push(ExpertRecord {
                     handle,
                     file_offset: span.absolute_offset,
                     bytes: span.data.len() as u64,
-                    k: TrellisK::from_format(format).expect("a trellis format"),
+                    format,
                     pool_offset,
                 });
+            }
+        }
+    }
+    // An NVFP4 file's activation divisors, and the scales they were made
+    // from, one of each per layer and projection, on the host.
+    for layer in (0..geometry.layers).filter(|_| file_is_nvfp4) {
+        for projection in Projection::ALL {
+            for name in [nvfp4::divisor_name(layer, projection), nvfp4::scale_name(layer, projection)] {
+                let handle = binder.require_tensor(&name, NumericFormat::Fp32, StorageLayout::ContiguousLeV1, &[])?;
+                binder.retain_tensor_on_host(handle)?;
+                handles.insert(name, handle);
             }
         }
     }
@@ -909,7 +968,7 @@ mod tests {
                 for projection in Projection::ALL {
                     let record = index.get(layer, expert as usize, projection).unwrap();
                     let k = fixture_k(layer, expert, projection);
-                    assert_eq!(record.k, k);
+                    assert_eq!(record.format, ExpertFormat::Trellis(k));
                     assert_eq!(record.bytes, class_bytes(projection, k));
                     assert_eq!(record.file_offset % 4096, 0, "one direct read moves it");
                     let start = record.file_offset as usize;

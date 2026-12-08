@@ -1202,9 +1202,10 @@ impl Config {
         self.card_total_bytes().and_then(profile::CardClass::of_total)
     }
 
-    /// The 27B's adaptation ladder (ADR 0063): its context step
-    /// (`--model-adapt-context-step`) and its spare reservation
-    /// (`--vram-adapt-spare-tokens`). The load's shape carries it
+    /// The adaptation's ladder (ADR 0063): its context step
+    /// (`--model-adapt-context-step`, every adapting model's, #843) and the
+    /// 27B's spare reservation (`--vram-adapt-spare-tokens`). The load's
+    /// shape carries it
     /// ([`crate::runtime::EngineShape::adapt_ladder`]).
     pub fn adapt_ladder(&self) -> crate::adaptation::Ladder {
         let settings = self.settings();
@@ -1216,8 +1217,9 @@ impl Config {
 
     /// Which of the 27B's load values its **adaptation** may lower (ADR
     /// 0063): the context, the decode lanes and the drafter's head, each when
-    /// the profile or the hardcoded default gave it. The load's shape carries
-    /// it ([`crate::runtime::EngineShape::adaptable`]).
+    /// the profile or the hardcoded default gave it; of them, an expert
+    /// model's load reads the context's (#843). The load's shape carries it
+    /// ([`crate::runtime::EngineShape::adaptable`]).
     pub fn adaptable(&self) -> crate::adaptation::Adaptable {
         let resolution = self.basis.resolution();
         crate::adaptation::Adaptable {

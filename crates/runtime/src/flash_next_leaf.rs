@@ -274,7 +274,7 @@ impl FlashNextLeaf {
         )?;
         log_load_phase("ngram", start.elapsed());
 
-        let counters = Arc::new(FlashNextCounterSource::new(mirror, residency.desc().capacity, table.counts()));
+        let counters = Arc::new(FlashNextCounterSource::new(mirror, residency.classes(), residency.desc().capacity, table.counts()));
         let arena = match options.kv_ram_arena_bytes {
             0 => None,
             bytes => Some(HostArena::create(bytes)?),

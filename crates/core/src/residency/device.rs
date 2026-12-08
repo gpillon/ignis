@@ -18,7 +18,8 @@ use std::os::raw::c_void;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
-use super::class::{ExpertCatalog, KBits, KClass, Projection, ProjectionId};
+use super::class::{ClassSet, ExpertCatalog, KClass, Projection, ProjectionId};
+use crate::expert_format::{format_of_tag, slot_tag};
 use super::counters::{ResidencyCounters, ResidencyMirror, COUNTERS_BYTES};
 pub use super::load::NO_HOST_COPY;
 use super::policy::{max_lru_slots, Admission, Lend, Phase, PrefetchBudget, Rebalance};
@@ -290,8 +291,9 @@ pub fn projection_of(experts: u16, key: u32) -> ProjectionId {
     ProjectionId::new((e / u32::from(experts)) as u16, (e % u32::from(experts)) as u16, projection)
 }
 
-/// The K map and the records' host-pool offsets in key order, from a
-/// catalog whose records are packed back to back (the binder's expert pool).
+/// The slot tags ([`slot_tag`]) and the records' host-pool offsets in key
+/// order, from a catalog whose records are packed back to back (the binder's
+/// expert pool).
 pub fn packed_layout(catalog: &ExpertCatalog) -> (Vec<u8>, Vec<u64>, u64) {
     packed_layout_without(catalog, |_| false)
 }
@@ -306,7 +308,7 @@ pub fn packed_layout_without(catalog: &ExpertCatalog, pinned: impl Fn(Projection
         for expert in 0..catalog.experts() {
             for projection in Projection::ALL {
                 let id = ProjectionId::new(layer, expert, projection);
-                k2.push(catalog.class_of(id).k.half_bits() as u8);
+                k2.push(slot_tag(catalog.class_of(id).format));
                 if pinned(id) {
                     offsets.push(NO_HOST_COPY);
                 } else {
@@ -409,6 +411,12 @@ impl DeviceResidency {
         &self.desc
     }
 
+    /// The classes of its records' expert format (GitHub #846), read off
+    /// their slot tags: the leaf holds one format for every key.
+    pub fn classes(&self) -> ClassSet {
+        self.k2.first().and_then(|&tag| format_of_tag(tag)).map_or(ClassSet::Trellis, ClassSet::of)
+    }
+
     /// The leaf object, for a Flash-Next load to borrow
     /// (`ignis_model_load_options::residency`): the load must be freed
     /// before this residency is (GitHub #302).
@@ -454,15 +462,16 @@ impl DeviceResidency {
         check(unsafe { ffi::ignis_residency_admit_finish(self.raw.as_ptr()) })
     }
 
-    /// The class index of `key`, from the K map the residency was made with.
+    /// The class slot of `key`, from the slot tags the residency was made
+    /// with.
     fn class_of_key(&self, key: u32) -> Result<usize, String> {
         let keys = self.desc.layers * self.desc.experts * 2;
         if key >= keys {
             return Err(format!("residency: key {key} is outside the {keys}-key catalog"));
         }
-        let k2 = self.k2[key as usize];
-        let k = KBits::from_half_bits(u32::from(k2)).ok_or_else(|| format!("residency: key {key} has k2 {k2}"))?;
-        Ok(KClass::new(Projection::ALL[(key & 1) as usize], k).index())
+        let tag = self.k2[key as usize];
+        let format = format_of_tag(tag).ok_or_else(|| format!("residency: key {key} has the slot tag {tag}"))?;
+        Ok(KClass::of(Projection::ALL[(key & 1) as usize], format).index())
     }
 
     /// Layer `layer`'s device slot table, what the expert ops take.

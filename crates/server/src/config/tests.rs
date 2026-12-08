@@ -5768,16 +5768,22 @@ fn an_adaptation_step_that_is_not_whole_kv_pages_is_refused() {
     assert!(refused(&["--vram-adapt-spare-tokens", "-1"]).contains("--vram-adapt-spare-tokens"));
 }
 
-/// Both fields are the 27B's alone (Flash-Next does not adapt, ADR 0063):
-/// a Flash-Next start refuses an explicit value by name, and the defaults are
+/// The context step is every adapting model's: the expert models lower a
+/// context to hold every expert by it too (#843, ADR 0063). The spare
+/// reservation is the 27B's alone, which the experts' ladder never reads: an
+/// expert model's start refuses an explicit value by name, and the default is
 /// no one's business.
 #[test]
-fn the_adaptation_fields_are_the_27bs_and_refuse_flash_next() {
-    for flags in [["--model-adapt-context-step", "131072"], ["--vram-adapt-spare-tokens", "0"]] {
-        let named = config(&flags);
-        assert!(served_model_for(&named, ModelFamily::Qwen38_27b).is_ok(), "{flags:?}");
-        let err = served_model_for(&named, ModelFamily::FlashNext).expect_err("the 27B's").0;
-        assert!(err.contains(flags[0]) && err.contains("Qwen3.8-Flash-Next"), "{err}");
+fn the_context_step_is_every_adapting_models_and_the_spare_reservation_the_27bs() {
+    let step = config(&["--model-adapt-context-step", "131072"]);
+    for family in [ModelFamily::Qwen38_27b, ModelFamily::FlashNext, ModelFamily::Qwen4_35bA3b] {
+        assert!(served_model_for(&step, family).is_ok(), "{family:?}");
+    }
+    let spare = config(&["--vram-adapt-spare-tokens", "0"]);
+    assert!(served_model_for(&spare, ModelFamily::Qwen38_27b).is_ok());
+    for (family, name) in [(ModelFamily::FlashNext, "Qwen3.8-Flash-Next"), (ModelFamily::Qwen4_35bA3b, "Qwen4-35B-A3B")] {
+        let err = served_model_for(&spare, family).expect_err("the 27B's").0;
+        assert!(err.contains("--vram-adapt-spare-tokens") && err.contains(name), "{err}");
     }
 }
 
@@ -5968,7 +5974,7 @@ fn qwen4_35b_a3b_has_settings_of_its_own() {
 /// GitHub #806: Qwen4-35B-A3B drafts with its own MTP head when one is named,
 /// for it or for every model, at the window and the row budget given for it.
 /// The `rtx5090` profile turns it on at 2 drafts and 8 lanes, as measured
-/// (GitHub #807), and `rtx-16gb` at 2 drafts and a row budget of 5, which steps
+/// (GitHub #807), `rtxpro6000` as it does (spec #842), and `rtx-16gb` at 2 drafts and a row budget of 5, which steps
 /// it aside from three lanes (GitHub #817); no other built-in profile does.
 #[test]
 fn qwen4_35b_a3b_drafts_with_its_own_head_when_named_or_under_the_rtx5090_profile() {
@@ -5980,7 +5986,7 @@ fn qwen4_35b_a3b_drafts_with_its_own_head_when_named_or_under_the_rtx5090_profil
             all.extend_from_slice(flags);
             config(&all).for_family(qwen4).unwrap_or_else(|e| panic!("{all:?}: {e}"))
         };
-        let measured = name == "rtx5090" || name == "rtx-16gb";
+        let measured = name == "rtx5090" || name == "rtxpro6000" || name == "rtx-16gb";
         assert_eq!(started(&[]).speculation, if measured { head(2) } else { None }, "{name}");
         assert_eq!(started(&[]).draft_rows, (name == "rtx-16gb").then_some(5), "{name}");
         assert_eq!(started(&["--spec-backend", "mtp"]).speculation, head(FLASH_NEXT_DEFAULT_DRAFT_TOKENS), "{name}");

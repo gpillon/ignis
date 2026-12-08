@@ -10,6 +10,8 @@
 // load ABI, GitHub #557: a vision plan binds the vision companion's tower
 // beside the trunk and holds its encode in the prefill scratch. GitHub #881:
 // Qwen4-35B-A3B's dense matrices in their six-bit form bind, stage and plan.
+// GitHub #846: a slot table in an expert format this build has no kernel
+// entries for is refused by name.
 //
 // Host-only. ADR 0006: no SKIP_RETURN_CODE.
 
@@ -19,6 +21,7 @@
 #include "ignis_dflash2.h"
 #include "ignis_fp8_linear.h"
 #include "ignis_model.h"
+#include "ignis_moe.h"
 #include "ignis_seq.h"
 #include "model_internal.h"
 
@@ -509,6 +512,21 @@ int main() {
     const std::string wide = plan(&lanes);
     check(wide.find("decode_lanes 9") != std::string::npos,
           "nine decode lanes are refused by name: got \"" + wide + "\"");
+    // GitHub #846: a slot table in an expert format whose kernel entries this build does not have
+    // is refused at load by name, before any launch: the routed experts' and the MTP head's.
+    ignis_model_load_options formats{};
+    formats.size = sizeof(formats);
+    formats.expert_format = IGNIS_MOE_FORMAT_NVFP4;
+    const std::string routed_nvfp4 = plan(&formats);
+    check(routed_nvfp4.find("the routed experts are in the expert format nvfp4") != std::string::npos,
+          "NVFP4 routed experts are refused by name: got \"" + routed_nvfp4 + "\"");
+    formats.expert_format = IGNIS_MOE_FORMAT_TRELLIS;
+    formats.mtp_expert_format = IGNIS_MOE_FORMAT_NVFP4;
+    const std::string head_nvfp4 = plan(&formats);
+    check(head_nvfp4.find("the MTP head's experts are in the expert format nvfp4") != std::string::npos,
+          "an NVFP4 MTP head is refused by name: got \"" + head_nvfp4 + "\"");
+    formats.mtp_expert_format = IGNIS_MOE_FORMAT_TRELLIS;
+    check(plan(&formats) == "(planned)", "trellis tables plan as with no options");
     // GitHub #797: a size the MoE ops are not built for is refused naming it and the model's value,
     // and a YaRN table is built from the model's trained positions, never from none.
     const auto plan_of = [&](const std::function<void(ignis_topology &)> &change, const RopeArg &rope) {

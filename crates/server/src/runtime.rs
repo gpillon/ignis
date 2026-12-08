@@ -167,11 +167,13 @@ pub struct EngineShape {
     /// may lower when the VRAM plan refuses them (ADR 0063): those the
     /// profile or the hardcoded default gave, as the resolution says
     /// ([`crate::config::Config::adaptable`]). The default shape, which no
-    /// resolution made, adapts nothing; Flash-Next's load adapts nothing.
+    /// resolution made, adapts nothing. An expert model's load reads the
+    /// context's alone, lowered until every expert fits (#843,
+    /// [`Self::experts_adapt_context`]).
     pub adaptable: crate::adaptation::Adaptable,
-    /// The 27B's adaptation ladder: its context step and its spare
-    /// reservation (`--model-adapt-context-step`, `--vram-adapt-spare-tokens`,
-    /// ADR 0063).
+    /// The adaptation's ladder: its context step, every adapting model's,
+    /// and the 27B's spare reservation (`--model-adapt-context-step`,
+    /// `--vram-adapt-spare-tokens`, ADR 0063).
     pub adapt_ladder: crate::adaptation::Ladder,
     /// The 27B's prompt attention precision (`--model-prefill-attention`,
     /// GitHub #335); Flash-Next ignores it.
@@ -519,20 +521,7 @@ impl EngineShape {
     /// width planned (GitHub #489). At its own values, the shape itself.
     pub fn at(self, attempt: crate::adaptation::Attempt) -> Self {
         let family = ignis_core::compute::ModelFamily::Qwen38_27b;
-        let mut shape = self;
-        if attempt.max_context != self.max_context {
-            shape.max_context = attempt.max_context;
-            if self.rope_setting.is_auto() {
-                shape.rope_scaling =
-                    self.rope_setting.resolve(attempt.max_context, family.trained_positions()).expect("adaptation only lowers a context `auto` resolved");
-            }
-            // The processor the load serves bounds an item at the envelope
-            // of the context it runs (`load::serve_vision`).
-            shape.vision = self.vision.map(|vision| {
-                let envelope = vision.envelope_tokens(attempt.max_context);
-                if vision.item_max_tokens() > envelope { vision.with_item_max_tokens(envelope) } else { vision }
-            });
-        }
+        let mut shape = self.at_context(family, attempt.max_context);
         if attempt.decode_lanes != self.decode_lanes_for(family) {
             shape.decode_lanes = attempt.decode_lanes;
             if self.prompt_reuse && !self.retained_host_named {
@@ -546,6 +535,39 @@ impl EngineShape {
             shape.prefill_chunk_solo = crate::config::SoloWidth::Tokens(attempt.prefill_chunk_solo);
         }
         shape
+    }
+
+    /// This shape of a `family` load at a context adaptation lowered it to
+    /// (ADR 0063; the expert models' since #843), with what follows the
+    /// context: an `auto` rope table resolved again for it over the family's
+    /// trained positions (ADR 0057), and the vision encoder's item bound
+    /// kept within the envelope at it. At its own context, the shape itself.
+    pub fn at_context(self, family: ignis_core::compute::ModelFamily, max_context: u32) -> Self {
+        if max_context == self.max_context {
+            return self;
+        }
+        let mut shape = self;
+        shape.max_context = max_context;
+        if self.rope_setting.is_auto() {
+            shape.rope_scaling =
+                self.rope_setting.resolve(max_context, family.trained_positions()).expect("adaptation only lowers a context `auto` resolved");
+        }
+        // The processor the load serves bounds an item at the envelope of
+        // the context it runs (`load::serve_vision`).
+        shape.vision = self.vision.map(|vision| {
+            let envelope = vision.envelope_tokens(max_context);
+            if vision.item_max_tokens() > envelope { vision.with_item_max_tokens(envelope) } else { vision }
+        });
+        shape
+    }
+
+    /// Whether an expert model's load may lower this shape's context until
+    /// every expert fits (#843): only a context the profile or the
+    /// hardcoded default gave, beside a KV pool nobody named (no profile
+    /// names one), so a context the operator set, or a pool they sized, is
+    /// planned as it always was.
+    pub fn experts_adapt_context(&self) -> bool {
+        self.adaptable.max_context && self.kv_pool.is_none()
     }
 
     /// KV-disk's budget on a load of `family` (spec vram-budget/03): the
@@ -1214,13 +1236,17 @@ pub fn flash_next_speculation_text(speculation: Option<ignis_core::speculation::
 /// the item bound the prefill scratch and the staging ring hold (GitHub
 /// #558), which the processor serves. GitHub #815: the drafter that runs,
 /// in `speculation` ([`flash_next_speculation_text`]), and what it takes
-/// ([`DrafterBytes`], and the plan's `drafter_round` line).
+/// ([`DrafterBytes`], and the plan's `drafter_round` line). #843 (ADR
+/// 0063): the context the load lowered to hold every expert, in `adapted`
+/// as `ignis.runtime.vram_plan` spells it; empty when it adapted nothing.
 #[allow(clippy::too_many_arguments)]
 pub fn log_flash_next_plan(
     family: ignis_core::compute::ModelFamily, plan: &ignis_core::VramPlan, expected_hit_rate: f64, lanes: u32, speculation: &str,
     drafter: DrafterBytes, start: ignis_runtime::PlanStart, vision: Option<ignis_core::Vision>,
+    adapted: &[crate::adaptation::AdaptStep],
 ) {
     let lines = plan.lines;
+    let adapted = crate::adaptation::steps_text(adapted);
     // hotpath-lint-allow: one line per model load.
     tracing::info!(
         name: "ignis.runtime.flash_next_plan",
@@ -1254,6 +1280,7 @@ pub fn log_flash_next_plan(
         vision_residency = vision.map(|vision| vision.residency().as_str()),
         vision_item_max_tokens = vision.map_or(0, |vision| vision.item_max_tokens()),
         media_embedding_bytes = lines.media_embedding,
+        adapted = %adapted,
         "{} vram plan",
         program_model(family)
     );
@@ -1271,7 +1298,7 @@ pub fn log_flash_next_pinned_experts(
     use ignis_core::residency::KClass;
     let lru = pinned.lru_capacity(cache.capacity());
     let per_class = |slots: &[u32; KClass::COUNT]| {
-        KClass::ALL.iter().map(|c| format!("{} {}", c.as_str(), slots[c.index()])).collect::<Vec<_>>().join(", ")
+        cache.classes.classes().iter().map(|c| format!("{} {}", c.as_str(), slots[c.index()])).collect::<Vec<_>>().join(", ")
     };
     // hotpath-lint-allow: one line per model load.
     tracing::info!(
@@ -1330,7 +1357,7 @@ pub fn log_flash_next_expert_lend(
     let on = settings.is_some() && lend.is_some();
     let (after_rounds, extent_bytes) = settings.filter(|_| on).map_or((0, 0), |s| (s.after_rounds, s.extent_bytes));
     let per_class = |slots: &[u32; KClass::COUNT]| {
-        KClass::ALL.iter().map(|c| format!("{} {}", c.as_str(), slots[c.index()])).collect::<Vec<_>>().join(", ")
+        catalog.classes().iter().map(|c| format!("{} {}", c.as_str(), slots[c.index()])).collect::<Vec<_>>().join(", ")
     };
     // hotpath-lint-allow: one line per model load.
     tracing::info!(
@@ -1838,7 +1865,7 @@ pub fn flash_next_scheduler_with_ngram_cache(
     kv_disk_location: &ignis_core::ngram_cache::CacheLocation,
 ) -> Result<(ConcreteScheduler, crate::metrics::LoadReservations), String> {
     flash_next_load(artifact_path, model_id, eos, shape, thinking_close, ngram_cache, kv_disk_location)
-        .map(|(scheduler, reserved, _)| (scheduler, reserved))
+        .map(|(scheduler, reserved, _, _)| (scheduler, reserved))
         .map_err(|e| e.to_string())
 }
 
@@ -1881,17 +1908,39 @@ fn flash_next_engine_options(
     }
 }
 
+/// A Flash-Next program's load planned at one context (#843): the shape at
+/// it, the options the leaf would load with, the sequence pool's plan and
+/// the VRAM plan made from them.
+#[cfg(feature = "cuda")]
+struct FlashNextAtContext {
+    shape: EngineShape,
+    options: ignis_core::flash_next::EngineOptions,
+    pool_plan: ignis_core::seq::IgnisSeqPoolPlan,
+    vram: ignis_core::VramPlan,
+}
+
+#[cfg(feature = "cuda")]
+impl std::borrow::Borrow<ignis_core::VramPlan> for FlashNextAtContext {
+    fn borrow(&self) -> &ignis_core::VramPlan {
+        &self.vram
+    }
+}
+
 /// [`flash_next_scheduler_with_ngram_cache`], with a host plan's refusal
 /// kept whole ([`FlashNextLoadError::HostPlan`]): the server's load reads it.
 /// Beside the scheduler and what the load reserved, the shape it runs: with
-/// vision (GitHub #557), at the item bound its encoder holds.
+/// vision (GitHub #557), at the item bound its encoder holds, and at the
+/// context it kept, which every adaptation it took names (#843, ADR 0063:
+/// a context the profile or the default gave, lowered until every expert
+/// fits).
 #[cfg(feature = "cuda")]
 pub(crate) fn flash_next_load(
     artifact_path: &std::path::Path, model_id: String, eos: TokenId, shape: EngineShape,
     thinking_close: Option<Arc<ignis_core::thinking_budget::ThinkingClose>>,
     ngram_cache: ignis_core::ngram_cache::PersistenceOptions,
     kv_disk_location: &ignis_core::ngram_cache::CacheLocation,
-) -> Result<(ConcreteScheduler, crate::metrics::LoadReservations, EngineShape), FlashNextLoadError> {
+) -> Result<(ConcreteScheduler, crate::metrics::LoadReservations, EngineShape, Vec<crate::adaptation::AdaptStep>), FlashNextLoadError> {
+    use crate::adaptation::{adapt_experts, ExpertPlanned};
     use ignis_artifact::flash_next::{self, FlashNextGeometry};
     use ignis_artifact::Reader;
     use ignis_core::compute::ModelConfig;
@@ -1974,28 +2023,101 @@ pub(crate) fn flash_next_load(
         }
         None => None,
     };
-    // The options the leaf loads with, but for the KV pool's pages and the
-    // expert cache, which the plan below decides: one budget for the pool the
-    // plan charges and the pool the leaf builds.
-    let mut options = flash_next_engine_options(&shape, lanes, speculation, ngram_cache).for_model(&config);
-    let reserved = ignis_core::model_load::plan_flash_next_reservations(
-        &plan,
-        &geometry,
-        options.load_shape(),
-        mtp_plan.as_ref(),
-        tower.as_ref().map(|(tower, _)| tower),
-        dflash2_load,
-    )?;
     // The sequence pool at any page count (ADR 0045): the lanes' state, the
     // retained slots, the residual window and the n-gram state do not move
     // with it; the arena its pages take -- KV and the indexer's keys, both
     // paged -- is the plan's KV pool. GitHub #815: a DFlash2 load's lanes
     // keep its drafter's window at the sizes its file states.
-    let pool_plan_at = |pages: u32| {
+    let pool_plan_at = |options: &ignis_core::flash_next::EngineOptions, pages: u32| {
         SeqPool::plan_with_drafter(&config, &options.pool_budget_of(pages), options.pool_backend(), drafter_geometry.as_ref())
     };
-    let pool_plan = pool_plan_at(1)?;
-    let kv_arena_bytes = |pages: u32| pool_plan_at(pages).map_or(u64::MAX, |plan| plan.kv_bytes + plan.indexer_bytes);
+    let cat = catalog(&plan.experts)?;
+    let max_tokens = shape.solo_width().max(lanes);
+    let staging_ring = prefill_staging_ring_bytes(&cat);
+    let tables = residency_table_bytes(
+        u64::from(cat.layers()),
+        u64::from(cat.experts()),
+        u64::from(max_tokens),
+        u64::from(LOOKAHEAD_WIDTH),
+    );
+    // The plan at a context (#843): what the leaf loads with but for the KV
+    // pool's pages and the expert cache, which the plan decides -- one budget
+    // for the pool the plan charges and the pool the leaf builds -- and every
+    // line that follows the context, all made again at it.
+    let plan_at = |max_context: u32| -> Result<ExpertPlanned<FlashNextAtContext>, FlashNextLoadError> {
+        let shape = shape.at_context(family, max_context);
+        let options = flash_next_engine_options(&shape, lanes, speculation, ngram_cache.clone()).for_model(&config);
+        let reserved = ignis_core::model_load::plan_flash_next_reservations(
+            &plan,
+            &geometry,
+            options.load_shape(),
+            mtp_plan.as_ref(),
+            tower.as_ref().map(|(tower, _)| tower),
+            dflash2_load,
+        )?;
+        let pool_plan = pool_plan_at(&options, 1)?;
+        let kv_arena_bytes = |pages: u32| pool_plan_at(&options, pages).map_or(u64::MAX, |plan| plan.kv_bytes + plan.indexer_bytes);
+        let lines = with_flash_next_vision(
+            ignis_core::VramLines {
+                weights: plan.plan.device_capacity_bytes
+                    + mtp_plan.as_ref().map_or(0, |p| p.plan.device_capacity_bytes)
+                    + dflash2.as_ref().map_or(0, |(opened, _)| opened.device_bytes()),
+                cuda_context: start.context.bytes,
+                workspace: reserved.workspace_bytes + reserved.activation_bytes,
+                sampling: reserved.sampling_bytes,
+                decode_graph: reserved.decode_graph_bytes,
+                verify_round: reserved.verify_round_bytes,
+                drafter_round: reserved.drafter_round_bytes,
+                // The review of #810: the graph pairs the leaf captures at each width's narrower windows,
+                // which its own reservations do not hold.
+                draft_length_graphs: speculation.map_or(0, |s| s.draft_length_graph_bytes(lanes)),
+                // GitHub #878: the execs the leaf keeps of a prompt chunk's graph, one a shape; none
+                // under DFlash2, whose loads graph no chunk (the review of #866).
+                prefill_graphs: ignis_core::vram::prefill_graphs_line(backend),
+                lane_state: pool_plan.lane_state_bytes + pool_plan.ngram_conv_bytes,
+                retained_slots: pool_plan.retained_state_bytes,
+                hq_residual_window: pool_plan.hq_residual_bytes,
+                ..ignis_core::VramLines::default()
+            },
+            tower.as_ref().map_or(0, |(tower, _)| tower.device_bytes()),
+            reserved.media_embedding_bytes,
+        );
+        // ADR 0045: the KV pool follows residency -- offloaded on a card that
+        // cannot hold every expert, 524,288 tokens reserved first and the rest to
+        // the expert cache; resident on one that can, the pool taking the rest,
+        // the staging ring's bytes included (a device-only residency never
+        // stages, ADR 0054: the plan places the ring on the offloaded branch only).
+        // The arena reads a pool the leaf refuses to plan as one that never fits;
+        // `pool_plan` above already surfaced that refusal by name.
+        let vram = ignis_core::plan_vram(&ignis_core::VramRequest {
+            mode: shape.vram,
+            free_at_start_bytes,
+            lines,
+            kv_page_bytes: config.paged_sections(shape.kv_format).bytes_per_token() * u64::from(KV_PAGE_TOKENS),
+            max_context_tokens: shape.max_context,
+            retained_slots: options.retained_slots(),
+            holder_pages: 0,
+            kv_pool: shape.kv_pool,
+            residency: ignis_core::Residency::Experts(ignis_core::ExpertResidency {
+                expert_pool_bytes: cat.total_bytes(),
+                staging_ring_bytes: staging_ring,
+                table_bytes: tables,
+                decode_lanes: lanes,
+            }),
+            embedding_pool_named: false,
+            kv_arena_bytes: &kv_arena_bytes,
+            can_page: cfg!(windows),
+        });
+        Ok(ExpertPlanned::of(vram.map(|vram| FlashNextAtContext { shape, options, pool_plan, vram })))
+    };
+    // #843 (ADR 0063): a context the profile or the default gave, at which
+    // every expert and one full sequence do not fit, is lowered a step at a
+    // time to the largest that holds every expert; where none does, the
+    // configured context's plan is the load's, offloaded, or its refusal.
+    let (kept, adapted) = adapt_experts(shape.max_context, shape.experts_adapt_context(), shape.adapt_ladder.context_step, plan_at)?
+        .into_plan();
+    let FlashNextAtContext { shape, mut options, pool_plan, vram } = kept.map_err(|e| e.to_string())?;
+    let lines = vram.lines;
     // GitHub #815: what the drafter takes, for the start to say: its weights,
     // and its window, the slots' state beyond a pool without it.
     let drafter_bytes = match backend {
@@ -2010,68 +2132,7 @@ pub(crate) fn flash_next_load(
         }
         None => DrafterBytes::default(),
     };
-    let cat = catalog(&plan.experts)?;
-    let max_tokens = shape.solo_width().max(lanes);
-    let staging_ring = prefill_staging_ring_bytes(&cat);
-    let tables = residency_table_bytes(
-        u64::from(cat.layers()),
-        u64::from(cat.experts()),
-        u64::from(max_tokens),
-        u64::from(LOOKAHEAD_WIDTH),
-    );
-    let lines = with_flash_next_vision(
-        ignis_core::VramLines {
-            weights: plan.plan.device_capacity_bytes
-                + mtp_plan.as_ref().map_or(0, |p| p.plan.device_capacity_bytes)
-                + dflash2.as_ref().map_or(0, |(opened, _)| opened.device_bytes()),
-            cuda_context: start.context.bytes,
-            workspace: reserved.workspace_bytes + reserved.activation_bytes,
-            sampling: reserved.sampling_bytes,
-            decode_graph: reserved.decode_graph_bytes,
-            verify_round: reserved.verify_round_bytes,
-            drafter_round: reserved.drafter_round_bytes,
-            // The review of #810: the graph pairs the leaf captures at each width's narrower windows,
-            // which its own reservations do not hold.
-            draft_length_graphs: speculation.map_or(0, |s| s.draft_length_graph_bytes(lanes)),
-            // GitHub #878: the execs the leaf keeps of a prompt chunk's graph, one a shape; none
-            // under DFlash2, whose loads graph no chunk (the review of #866).
-            prefill_graphs: ignis_core::vram::prefill_graphs_line(backend),
-            lane_state: pool_plan.lane_state_bytes + pool_plan.ngram_conv_bytes,
-            retained_slots: pool_plan.retained_state_bytes,
-            hq_residual_window: pool_plan.hq_residual_bytes,
-            ..ignis_core::VramLines::default()
-        },
-        tower.as_ref().map_or(0, |(tower, _)| tower.device_bytes()),
-        reserved.media_embedding_bytes,
-    );
-    // ADR 0045: the KV pool follows residency -- offloaded on a card that
-    // cannot hold every expert, 524,288 tokens reserved first and the rest to
-    // the expert cache; resident on one that can, the pool taking the rest,
-    // the staging ring's bytes included (a device-only residency never
-    // stages, ADR 0054: the plan places the ring on the offloaded branch only).
-    // The arena reads a pool the leaf refuses to plan as one that never fits;
-    // `pool_plan` above already surfaced that refusal by name.
-    let vram = ignis_core::plan_vram(&ignis_core::VramRequest {
-        mode: shape.vram,
-        free_at_start_bytes,
-        lines,
-        kv_page_bytes: config.paged_sections(shape.kv_format).bytes_per_token() * u64::from(KV_PAGE_TOKENS),
-        max_context_tokens: shape.max_context,
-        retained_slots: options.retained_slots(),
-        holder_pages: 0,
-        kv_pool: shape.kv_pool,
-        residency: ignis_core::Residency::Experts(ignis_core::ExpertResidency {
-            expert_pool_bytes: cat.total_bytes(),
-            staging_ring_bytes: staging_ring,
-            table_bytes: tables,
-            decode_lanes: lanes,
-        }),
-        embedding_pool_named: false,
-        kv_arena_bytes: &kv_arena_bytes,
-        can_page: cfg!(windows),
-    })
-    .map_err(|e| e.to_string())?;
-    let indexer_bytes = pool_plan_at(vram.kv_page_count)?.indexer_bytes;
+    let indexer_bytes = pool_plan_at(&options, vram.kv_page_count)?.indexer_bytes;
     // GitHub #557, #558 (ADR 0087): the encode runs in the prefill scratch
     // the text sizes, idle while an item encodes, and the expert staging
     // ring this plan placed (none on the resident branch), free at an encode
@@ -2110,7 +2171,7 @@ pub(crate) fn flash_next_load(
     log_vram_warnings(&vram);
     warn_expert_cache_below_floor(&plan_split, EXPERT_CACHE_FLOOR_BYTES);
     let speculation_text = flash_next_speculation_text(speculation, lanes);
-    log_flash_next_plan(family, &vram, plan_split.expected_hit_rate, lanes, &speculation_text, drafter_bytes, start, shape.vision);
+    log_flash_next_plan(family, &vram, plan_split.expected_hit_rate, lanes, &speculation_text, drafter_bytes, start, shape.vision, &adapted);
     options.kv_pool_pages = Some(vram.kv_page_count);
     options.expert_cache_bytes = vram.expert_cache_bytes;
     // GitHub #329 item 12: the load's pools and pinned hot set, from the call
@@ -2304,7 +2365,7 @@ pub(crate) fn flash_next_load(
         // GitHub #886: said by the load, which has the configuration (`load::load_model`).
         speed_options: Default::default(),
     };
-    Ok((sched, reserved, shape))
+    Ok((sched, reserved, shape, adapted))
 }
 
 #[cfg(test)]
@@ -3027,11 +3088,116 @@ mod tests {
 
     /// The 27B's shape under `rtx5090` with `flags`, as its load is handed it.
     fn rtx5090_27b(flags: &[&str]) -> EngineShape {
+        rtx5090_for(ignis_core::compute::ModelFamily::Qwen38_27b, flags)
+    }
+
+    /// A start's shape for `family` on the 5090 `resolve` reads, its profile
+    /// `auto`'s, under `flags`.
+    fn rtx5090_for(family: ignis_core::compute::ModelFamily, flags: &[&str]) -> EngineShape {
         let args: Vec<String> = flags.iter().map(|flag| flag.to_string()).collect();
         let crate::config::ConfigOutcome::Config(config) = crate::config::resolve(&args, |_| None).expect("resolve") else {
             panic!("expected a runnable config");
         };
-        EngineShape::from(&config.for_family(ignis_core::compute::ModelFamily::Qwen38_27b).expect("the 27B"))
+        EngineShape::from(&config.for_family(family).unwrap_or_else(|e| panic!("{family:?}: {e}")))
+    }
+
+    /// #843: an expert model's context adapts where the profile or the
+    /// default gave it beside a KV pool nobody named; a context or a pool
+    /// the operator named, never. Its ladder steps by the field the 27B's
+    /// does, and its shape at a lowered context resolves an `auto` rope
+    /// table again over the family's own trained positions: Flash-Next's
+    /// (262,144) moves with the context, Qwen4-35B-A3B's (1,048,576) stays
+    /// the linear table at any context the ladder plans.
+    #[test]
+    fn an_expert_models_shape_says_whether_its_context_adapts_and_follows_it() {
+        use ignis_core::compute::ModelFamily::{FlashNext, Qwen4_35bA3b};
+        use ignis_core::RopeScaling;
+        for family in [FlashNext, Qwen4_35bA3b] {
+            assert!(rtx5090_for(family, &[]).experts_adapt_context(), "{family:?}: the profile's context");
+            assert!(!rtx5090_for(family, &["--model-max-context", "524288"]).experts_adapt_context(), "{family:?}: named");
+            assert!(!rtx5090_for(family, &["--vram-kv-pool-bytes", "8000000000"]).experts_adapt_context(), "{family:?}: a sized pool");
+            let step = rtx5090_for(family, &["--model-adapt-context-step", "131072"]).adapt_ladder.context_step;
+            assert_eq!(step, 131_072, "{family:?}: the field reaches the shape");
+        }
+        assert!(!EngineShape::default().experts_adapt_context(), "a shape built by hand adapts nothing");
+
+        let qwen4 = rtx5090_for(Qwen4_35bA3b, &[]);
+        assert_eq!((qwen4.max_context, qwen4.rope_scaling), (1_048_576, RopeScaling::NONE));
+        assert_eq!(qwen4.at_context(Qwen4_35bA3b, 1_048_576), qwen4, "at its own context, itself");
+        let lowered = qwen4.at_context(Qwen4_35bA3b, 917_504);
+        assert_eq!((lowered.max_context, lowered.rope_scaling), (917_504, RopeScaling::NONE));
+        assert_eq!(EngineShape { max_context: qwen4.max_context, ..lowered }, qwen4, "nothing else moves");
+
+        let flash_next = rtx5090_for(FlashNext, &[]);
+        assert_eq!((flash_next.max_context, flash_next.rope_scaling.factor()), (589_824, 2.25));
+        let lowered = flash_next.at_context(FlashNext, 524_288);
+        assert_eq!((lowered.max_context, lowered.rope_scaling.factor()), (524_288, 2.0), "auto re-resolved");
+    }
+
+    /// #843: state saved under the context a profile gave, resumed under the
+    /// one an expert model's load lowered it to. No retained slot, KV-RAM
+    /// entry or KV-disk file outlives the load that wrote it, so the file a
+    /// later load meets is the one place the two contexts can meet: its
+    /// identity names no context, and the rotary table only where the
+    /// context moves it. Qwen4-35B-A3B's table stays at any context the
+    /// ladder plans, so the file is read; Flash-Next's moves, so the file is
+    /// refused by name. Either way a conversation longer than the lowered
+    /// context is refused at submission by the limit the scheduler is given,
+    /// the lowered one (`SubmitError::ContextExceeded`).
+    #[test]
+    fn state_saved_at_the_profiles_context_is_read_or_refused_by_name_at_an_adapted_one() {
+        use ignis_core::compute::ModelFamily::{FlashNext, Qwen4_35bA3b};
+        use ignis_core::{ArtifactHash, BlobIdentity, KvFormat};
+        use ignis_runtime::kv_disk::{window_count, BlobKind, DiskIdentity, FileHeader, Refusal};
+        let blob = BlobIdentity::of_flash_next_load(ArtifactHash::from_bytes([3; 32]), KvFormat::HqE8_2b, None, None, 0x103);
+        let header = |identity: DiskIdentity| FileHeader {
+            identity,
+            kind: BlobKind::Checkpoint,
+            key: [9; 16],
+            tokens: 200_000,
+            blob_bytes: 8192,
+            window_bytes: 4096,
+            crcs: (0..window_count(8192, 4096) as u32).collect(),
+        };
+        for (family, lowered_to, read) in [
+            (Qwen4_35bA3b, 917_504, Ok(())),
+            (FlashNext, 524_288, Err(Refusal::Foreign("rope scaling"))),
+        ] {
+            let configured = rtx5090_for(family, &[]);
+            let lowered = configured.at_context(family, lowered_to);
+            let identity = |shape: &EngineShape| DiskIdentity::of_load(family.model_id(), &blob, shape.rope_scaling, None);
+            let written = header(identity(&configured));
+            let page = written.encode().expect("a header");
+            let restored = FileHeader::decode(&page).expect("it decodes");
+            let expected = FileHeader { identity: identity(&lowered), ..written.clone() };
+            assert_eq!(restored.check(&identity(&lowered), &expected), read, "{family:?}");
+            if let Err(refused) = read {
+                assert_eq!(refused.to_string(), "the file was taken under another load: its rope scaling differs");
+            }
+            // The conversation resumed at the lowered context: one that
+            // fills it is refused by the limit, the lowered one.
+            let config = scheduler_config_for_shape("m".into(), lowered, 64, 1024, 3);
+            let mut scheduler = ConcreteScheduler::with_config(config, Arc::new(ignis_core::MockCompute::new()));
+            let resumed = RequestInput {
+                decision: None,
+                constrained: None,
+                forced_literal: None,
+                grammar: None,
+                warm_up: false,
+                multimodal: None,
+                opener_tokens: None,
+                user_turn_tokens: None,
+                system_block_tokens: None,
+                reuse_boundaries: Vec::new(),
+                model: "m".into(),
+                tokens: vec![1; lowered_to as usize],
+                params: DecodeParams { max_tokens: Some(1), ..DecodeParams::default() },
+            };
+            match scheduler.submit(resumed, RequestClass::Interactive) {
+                Err(ignis_core::types::SubmitError::ContextExceeded { limit, .. }) => assert_eq!(limit, lowered_to, "{family:?}"),
+                other => panic!("{family:?}: a conversation of {lowered_to} tokens at a context of {lowered_to}: {other:?}"),
+            }
+        }
     }
 
     /// GitHub #619: the head the ladder may adapt is the load's drafter's to
@@ -3796,11 +3962,13 @@ mod tests {
             context: ignis_runtime::ContextCharge { bytes: CONTEXT, source: ignis_runtime::ContextSource::Measured },
         };
         use ignis_core::compute::ModelFamily;
-        let event_of = |family: ModelFamily, plan: &ignis_core::VramPlan| {
+        let event_of_adapted = |family: ModelFamily, plan: &ignis_core::VramPlan, adapted: &[crate::adaptation::AdaptStep]| {
             use tracing_subscriber::layer::SubscriberExt;
             let sink = std::sync::Arc::new(ignis_logging::MemorySink::new());
             let subscriber = tracing_subscriber::registry().with(ignis_logging::JsonLayer::new(sink.clone()));
-            tracing::subscriber::with_default(subscriber, || log_flash_next_plan(family, plan, 0.5, 3, "off", DrafterBytes::default(), start, None));
+            tracing::subscriber::with_default(subscriber, || {
+                log_flash_next_plan(family, plan, 0.5, 3, "off", DrafterBytes::default(), start, None, adapted)
+            });
             let records: Vec<serde_json::Value> =
                 sink.lines().iter().map(|line| serde_json::from_str(line).expect("json")).collect();
             assert_eq!(records.len(), 1, "{records:?}");
@@ -3810,8 +3978,10 @@ mod tests {
                 event.get(name).or_else(|| event["attributes"].get(name)).cloned().unwrap_or_else(|| panic!("no `{name}` in {event}"))
             }
         };
+        let event_of = |family: ModelFamily, plan: &ignis_core::VramPlan| event_of_adapted(family, plan, &[]);
         let plan = plan_at(31 << 30);
         let field = event_of(ModelFamily::FlashNext, &plan);
+        assert_eq!(field("adapted"), "", "a load that adapted nothing says so");
         assert_eq!((field("model"), field("body")), ("qwen3.8-flash-next".into(), "flash-next vram plan".into()));
         assert_eq!(field("kv_pool_policy"), "offloaded");
         assert_eq!(field("kv_pool_pages"), 8_192);
@@ -3846,6 +4016,17 @@ mod tests {
         assert_eq!((field("model"), field("body")), ("qwen4-35b-a3b".into(), "qwen4-35b-a3b vram plan".into()));
         assert_eq!((field("kv_pool_policy"), field("expert_cache_bytes")), ("resident".into(), (11u64 << 30).into()));
         assert_eq!(field("prefill_staging_bytes"), 0);
+
+        // #843 (ADR 0063): a context lowered to hold every expert is named
+        // beside the plan it kept, as the 27B's plan event names its own.
+        let lowered = crate::adaptation::AdaptStep::MaxContext {
+            from: 1_048_576,
+            to: 917_504,
+            context_step: 65_536,
+            room: crate::adaptation::Room::EveryExpert,
+        };
+        let field = event_of_adapted(ModelFamily::Qwen4_35bA3b, &plan_of(11 << 30, 31 << 30), &[lowered]);
+        assert_eq!(field("adapted"), "max_context 1048576 -> 917504 (adapt_context_step 65536, every expert in VRAM)");
     }
 
     /// GitHub #815: the start says which drafter runs and what it takes: its
@@ -3900,7 +4081,7 @@ mod tests {
         let text = flash_next_speculation_text(dflash2, 3);
         let drafter = DrafterBytes { weights: 223_000_000, window: 10 << 20 };
         tracing::subscriber::with_default(subscriber, || {
-            log_flash_next_plan(ignis_core::compute::ModelFamily::Qwen4_35bA3b, &plan, 1.0, 3, &text, drafter, start, None)
+            log_flash_next_plan(ignis_core::compute::ModelFamily::Qwen4_35bA3b, &plan, 1.0, 3, &text, drafter, start, None, &[])
         });
         let event: serde_json::Value = serde_json::from_str(&sink.lines()[0]).expect("json");
         let field = |name: &str| event["attributes"][name].clone();
@@ -4095,6 +4276,7 @@ mod tests {
             table_bytes: 0,
             expected_hit_rate: 0.6,
             below_floor: false,
+            classes: Default::default(),
         };
         let pinned = PinnedExperts {
             projections: Projection::ALL.map(|p| ProjectionId::new(7, 3, p)).to_vec(),

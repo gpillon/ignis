@@ -276,10 +276,8 @@ int32_t layer(const Context &ctx, int32_t attention_ordinal, const MtpWeights &w
     return fail("router", ignis_moe_last_error());
   }
   const bool decode = static_cast<uint32_t>(rows) <= b.decode_rows;
-  const int32_t rc = decode ? fn_moe_experts_decode(b.x, static_cast<uint32_t>(rows), b.router_ids, b.router_weights,
-                                                    experts, b.workspace, b.acc, stream)
-                            : ignis_moe_experts_prefill(b.x, static_cast<uint32_t>(rows), b.router_ids,
-                                                        b.router_weights, experts, &b.workspace, b.acc, stream);
+  const int32_t rc = fn_moe_experts(b.expert_format, decode, b.x, static_cast<uint32_t>(rows), b.router_ids,
+                                    b.router_weights, experts, b.workspace, b.acc, stream);
   // The routed accumulator must be zero on every op's entry (ignis_moe.h).
   const auto fail_moe = [&](const char *what) {
     const std::string detail = ignis_moe_last_error();

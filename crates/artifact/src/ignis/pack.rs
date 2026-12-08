@@ -90,13 +90,14 @@ fn part_of(object: &str) -> &str {
 }
 
 /// A model to write: its parts, and every object with its part and its bytes.
-struct Content<'a> {
-    identity: ArtifactIdentity,
-    metadata: Map<String, Value>,
-    parts: Vec<Part>,
-    objects: Vec<(usize, Object, &'a [u8])>,
+/// A part whose SHA-256 is set is held to it.
+pub(crate) struct Content<'a> {
+    pub identity: ArtifactIdentity,
+    pub metadata: Map<String, Value>,
+    pub parts: Vec<Part>,
+    pub objects: Vec<(usize, Object, &'a [u8])>,
     /// The model a file of added parts belongs to; `None` for a model.
-    added_to: Option<ModelName>,
+    pub added_to: Option<ModelName>,
 }
 
 impl<'a> Content<'a> {
@@ -109,7 +110,7 @@ impl<'a> Content<'a> {
         self.parts.len() - 1
     }
 
-    fn add(&mut self, part: usize, object: Object, data: &'a [u8]) {
+    pub fn add(&mut self, part: usize, object: Object, data: &'a [u8]) {
         self.parts[part].bytes += object.bytes();
         self.objects.push((part, object, data));
     }
@@ -359,7 +360,7 @@ impl Drop for Partial {
     }
 }
 
-fn write(mut content: Content, out: &Path, layout: Layout, progress: &mut dyn FnMut(&str)) -> Result<PathBuf> {
+pub(crate) fn write(mut content: Content, out: &Path, layout: Layout, progress: &mut dyn FnMut(&str)) -> Result<PathBuf> {
     let longest = index(&content, &vec![(u64::MAX, usize::MAX); content.objects.len()]).len() as u64;
     let headers = [payload_after(PREFIX_BYTES + CARD_BYTES + longest + METADATA_ROOM_BYTES)?, payload_after(PREFIX_BYTES + CARD_BYTES)?];
     let header = |file: usize| headers[file.min(1)];
@@ -519,7 +520,7 @@ fn tensor(name: &str, format: NumericFormat, shape: &[u64]) -> Object {
     Object::Tensor(TensorDescriptor { name: name.into(), shape: shape.to_vec(), format, layout: StorageLayout::ContiguousLeV1, offset: 0, bytes })
 }
 
-fn resource(name: &str, data: &[u8]) -> Object {
+pub(crate) fn resource(name: &str, data: &[u8]) -> Object {
     Object::Resource(ResourceDescriptor { name: name.into(), encoding: ResourceEncoding::RawBytesV1, offset: 0, bytes: data.len() as u64 })
 }
 
@@ -557,7 +558,7 @@ fn expert_counts(record: &[u8], sidecar: &Path) -> Result<Option<([u64; 2], Vec<
     Ok(Some(([rows.len() as u64, rows[0].len() as u64], rows.concat())))
 }
 
-fn check_date(date: &str) -> Result<()> {
+pub(crate) fn check_date(date: &str) -> Result<()> {
     let digits = |part: &str, len: usize| part.len() == len && part.bytes().all(|b| b.is_ascii_digit());
     match date.split('-').collect::<Vec<_>>()[..] {
         [year, month, day] if digits(year, 4) && digits(month, 2) && digits(day, 2) => Ok(()),

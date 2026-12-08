@@ -716,9 +716,10 @@ fn cuda_image_runner(
 /// The GPU-backed scheduler for `artifact` (GitHub #61 / P1-25), logged as
 /// `ignis.model.loaded` with the shape it runs: the 27B's at the values its
 /// adaptation kept (ADR 0063), Flash-Next's at the item bound its encoder
-/// holds (GitHub #557). Beside it, what the load reserved, that shape and
-/// the adaptations it took, as `ignis.runtime.vram_plan` spells them (empty
-/// on Flash-Next, which adapts nothing). GitHub #649: the measurement switch
+/// holds (GitHub #557) and the context it kept to hold every expert (#843).
+/// Beside it, what the load reserved, that shape and the adaptations it
+/// took, as `ignis.runtime.vram_plan` spells them (empty where it adapted
+/// nothing). GitHub #649: the measurement switch
 /// `IGNIS_SECOND_TAIL_CUT` is read here, once per load, a value it does not
 /// know refusing the load by name, and the shape decides with it where the
 /// opener's page is published.
@@ -750,7 +751,6 @@ fn cuda_scheduler_for(
             config.ngram_cache.clone(),
             &config.kv_disk_location,
         )
-        .map(|(scheduler, reserved, shape)| (scheduler, reserved, shape, Vec::new()))
         .map_err(|error| LoadError::from_flash_next(error, config)),
         ModelFamily::Qwen38_27b => {
             // An artifact whose body cannot be read fails its load below.
@@ -774,8 +774,9 @@ fn cuda_scheduler_for(
         // it, never this; nor has the diarizer, which no artifact carries.
         ModelFamily::QwenImage21 | ModelFamily::Nemotron3Diarization => Err(LoadError::LoadFailed(format!("{} has no token scheduler", family.name()))),
     };
-    // The 27B's context, lanes and head are the ones its plan kept, and so
-    // its rope table: what the scheduler admits and `GET /v1/models` says.
+    // The 27B's context, lanes and head are the ones its plan kept, and an
+    // expert model's context (#843), and so their rope table: what the
+    // scheduler admits and `GET /v1/models` says.
     let (scheduler, reserved, shape, adapted) = loaded?;
     // GitHub #711: a load the operator gave `mixed` whose pool holds no mix runs `aggregate`, which it says, and why.
     if let Some((lanes, gdn_slots)) =

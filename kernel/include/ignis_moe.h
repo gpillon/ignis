@@ -73,22 +73,35 @@ int32_t ignis_moe_check_geometry(const struct ignis_moe_geometry *geometry);
 #define IGNIS_MOE_PROJ_GATE_UP 0
 #define IGNIS_MOE_PROJ_DOWN 1
 
-/* One slot-table entry: where an expert projection's record lives on the device and its bit
- * width as k2 = 2 K (4, 5, 6 or 8). A record is flash-next-layout.md §3's: the trellis tensor at offset 0,
- * then suh (fp16, `in`), then svh (fp16, `out`), each 16-byte aligned; the record itself must
- * be 16-byte aligned.
+/* One slot-table entry: where an expert projection's record lives on the device and its expert
+ * format's tag in `k2` (GitHub #846): a trellis record's bit width as k2 = 2 K (4, 5, 6 or 8), an
+ * NVFP4 record's IGNIS_MOE_SLOT_NVFP4, which no trellis K has. A trellis record is
+ * flash-next-layout.md §3's: the trellis tensor at offset 0, then suh (fp16, `in`), then svh (fp16,
+ * `out`), each 16-byte aligned; the record itself must be 16-byte aligned.
  *
  * The table of a layer is `experts * 2` entries indexed `expert * 2 + projection`.
  * Residency (spec 03) fills it and guarantees that every projection the router selected is
  * resident before an expert op runs; the kernels never wait, copy or read host memory. An
  * entry that is selected but not resident is a programming error: a NULL `record` or a `k2`
- * outside {4, 5, 6, 8} traps the kernel (the launch fails, the context is lost), it is never
- * read as weights. */
+ * outside {4, 5, 6, 8} traps the trellis kernels (the launch fails, the context is lost), it is
+ * never read as weights. A table whose format the kernels do not serve never reaches them: the
+ * program that owns it refuses it at load, by name (below). */
 struct ignis_moe_slot {
   const void *record;
   uint32_t k2;
   uint32_t reserved;
 };
+
+/* The tag of an NVFP4 record's slot (crates/core/src/expert_format.rs, NVFP4_SLOT_TAG). */
+#define IGNIS_MOE_SLOT_NVFP4 0x80u
+
+/* The expert kernel entries a slot table runs on, chosen on the host by its records' expert format
+ * (a file declares one for its routed experts, the MTP head's table its own; ignis_model.h's
+ * `expert_format` and `mtp_expert_format`): IGNIS_MOE_FORMAT_TRELLIS runs ignis_moe_experts_decode
+ * and _prefill below, at each slot's K. A program refuses at load a table of any format whose
+ * entries this build does not have, by name, before any launch: today NVFP4's. */
+#define IGNIS_MOE_FORMAT_TRELLIS 0u
+#define IGNIS_MOE_FORMAT_NVFP4 1u
 
 /* The bytes of one expert-projection record of `projection` at `k2` in `geometry`, padding included
  * (flash-next-layout.md's class table), into `*bytes`. */

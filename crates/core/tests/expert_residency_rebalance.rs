@@ -621,7 +621,7 @@ fn toward_k2(study: &Study, chunks: &[usize], share: f64) -> Vec<Vec<u16>> {
         hot.sort_by_key(|&e| (std::cmp::Reverse(counts[e]), e));
         let is_k2 = |e: usize| {
             let id = |p| ProjectionId::new(layer as u16, e as u16, p);
-            catalog.class_of(id(Projection::GateUp)).k == KBits::K2 && catalog.class_of(id(Projection::Down)).k == KBits::K2
+            catalog.class_of(id(Projection::GateUp)).k() == Some(KBits::K2) && catalog.class_of(id(Projection::Down)).k() == Some(KBits::K2)
         };
         // Calibration-cold K = 2 experts, coldest first.
         let mut cold: Vec<usize> = (0..experts).filter(|&e| is_k2(e)).collect();

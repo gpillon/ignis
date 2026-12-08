@@ -236,7 +236,10 @@ on every advance it waits, and a return that cannot fit gives nothing up.
   prefix is gone. The write deletes the files ranking below its blob, as the
   push's own write would (`RoomStanding::Displacing`, the default): a long
   session fills the ledger with such files, and a write that deleted none
-  would keep no room standing from then on. The push then finds the room and
+  would keep no room standing from then on: on such a ledger the bench's
+  replay resumed 2 of 5 re-sent prompts, against 5 of 5
+  ([the finding](../findings/2026-12-05-room-standing-in-kv-ram-keeps-the-checkpoints-a-re-sent-agent-prompt-resumes-from.md)).
+  The push then finds the room and
   spills at once. KV-RAM gives nothing up ahead of the push: a write refused,
   busy, given way or failed leaves its blob there, and what the push gives up
   it gives up under the rules above. A plan that started no write, or whose
@@ -250,7 +253,9 @@ on every advance it waits, and a return that cannot fit gives nothing up.
   nothing plans for; and a first checkpoint the disk will not take, a ledger
   whose files rank at or above it among the reasons, which holds the room
   back until it goes. While the device's slots are full, KV-RAM so holds up
-  to one blob less, and the disk that blob more.
+  to one blob less, and the disk that blob more; a blob written ahead that
+  saves fewer tokens than the disk's restore floor is never read back from
+  the disk, so its reuse ends one push early.
 - **The ledger** (`crates/core/src/disk.rs`) is a byte ledger walked in the
   eviction priority's order. On a load with the tier, a checkpoint leaving
   KV-RAM moves to the disk and a retained prefix leaving it is discarded;
@@ -330,6 +335,10 @@ on every advance it waits, and a return that cannot fit gives nothing up.
   a host that cannot spare it.
 - **Restoring disk to KV-RAM to device.** It needs arena room the host does
   not have, and it is still one PCIe crossing.
+- **Copying KV-RAM's lowest blobs to the disk while they stay in KV-RAM**,
+  so a push drops a copy at once. A state in two tiers breaks the one tier
+  each entry is ledgered in, and on the card a hit from the disk past its
+  restore floor costs the first token what a hit from KV-RAM does.
 - **SHA-256 per blob**: see [the file's layout](../formats/kv-disk-file.md).
 
 The sizes and rates are in

@@ -34,6 +34,10 @@ A few facts about an artifact are read from the file, never configured:
   built-in catalog is NVFP4 (4-bit floating point with a scale per 16 values)
   with a few BF16 exception tensors; Flash-Next's experts are stored in a
   trellis code at 2 to 4 bits per expert projection, 2.5 on average.
+- **The expert format.** From 0.12.0 a mixture-of-experts file stores all its
+  routed experts in one expert format, trellis or NVFP4. A file with an expert in
+  any other format, or with experts in both, is refused at the start, naming
+  the expert.
 - **The identity of a retained state.** Retained prompt state carries the
   artifact's structural hash, so state captured under one artifact is never
   written into another
@@ -95,6 +99,18 @@ never converts the weights again:
 
 A piece is never smaller than the model's largest tensor, such as Flash-Next's
 n-gram table ([the format](../../formats/ignis-file.md)).
+
+From 0.12.0 `ignis-artifact-experts`, another command of the source tree, builds a
+Qwen4-35B-A3B file whose routed experts are NVFP4, from the published NVFP4
+checkpoint and the trellis file, which gives it everything else as it is. It
+needs no GPU, and that file is not in the catalog yet:
+
+| Command | What it does |
+|---|---|
+| `python -I tools/qwen4-nvfp4-experts/fetch.py --dest src` | lists the checkpoint's files at its pinned revision, stops at any it does not expect, then downloads its shards and JSON files and checks each shard's SHA-256 |
+| `convert --checkpoint src --base qwen4_35b_a3b.ignis --work work` | writes the experts as NVFP4 records, each layer checked against the checkpoint before it is done; a layer done already is kept |
+| `pack --base qwen4_35b_a3b.ignis --work work --weights-id <id> --date 2026-12-08 --smallest-card 32 --out qwen4_35b_a3b_nvfp4.ignis` | writes the file, then checks it as `check` does |
+| `check --base qwen4_35b_a3b.ignis --work work --file qwen4_35b_a3b_nvfp4.ignis` | reads both files whole: everything but the routed experts is the trellis file's, byte for byte, and every expert is the converted one |
 
 ## The families
 
@@ -192,7 +208,13 @@ changes do not touch.
 ignis serves Qwen4-35B-A3B, as `qwen4-35b-a3b`, from its built-in
 catalog: `ignis-server model download qwen4-35b-a3b` fetches it, and
 `ignis-server --model-id qwen4-35b-a3b` loads it, fetching it first when it is
-not under `--download-path` ([Get a model](../guides/models.md)). The entry is
+not under `--download-path` ([Get a model](../guides/models.md)).
+`qwen4-35b-a3b` is the family's name: the catalog lists a model's files by
+their expert format, and the name answers with the file that is the default
+of the card's class. Today there is one, the trellis file, whose entry is
+`qwen4-35b-a3b-trellis-3bpw`; the server then runs under that id, and naming
+it loads the same file. A file already under `--download-path` is found under
+either name and is never fetched again. The entry is
 one `.ignis` file, its MTP head, vision tower and n-gram table inside it, for a
 card of the 32 GB class or larger and of the Blackwell generation, such as the
 RTX 5090. On any other card it is listed as unavailable, with the reason, and
@@ -272,7 +294,8 @@ Hugging Face repository: eleven text and image models, `qwen3.8-27b`,
 `qwen3.8-27b-16g`, `qwen3.8-27b-12g`, `qwen3.8-27b-abliterated`,
 `qwen3.8-27b-abliterated-16g`, `qwen3.8-27b-abliterated-12g`,
 `swift-1.5-27b`, `swift-1.5-27b-16g`, `qwen3.8-flash-next`,
-`ignis-image-2.1-turbo` and `qwen4-35b-a3b`, plus three speech
+`ignis-image-2.1-turbo` and `qwen4-35b-a3b-trellis-3bpw` (answering
+to the family's name `qwen4-35b-a3b`), plus three speech
 models and a diarizer. Each of the
 eleven states the smallest **card class** it loads on: 32 GB for all but the
 three `-16g` entries, which load on 16 GB and answer to `qwen3.8-27b`, to
