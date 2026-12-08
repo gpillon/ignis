@@ -14,7 +14,8 @@
 //! ([`commit_follows_argmax`]).
 //!
 //! Up to 8 rows the near-tie rule judges a free-running text's divergence on
-//! the logits of the route [`near_tie_route`] names (GitHub #847).
+//! the logits of the route [`near_tie_route`] names (GitHub #847),
+//! [`near_tie_row`]'s, by [`Divergence::judge`].
 
 // Each including test reads the rules it needs.
 #![allow(dead_code)]
@@ -97,6 +98,74 @@ pub fn near_tie_route(experts: ClassSet, at: usize) -> NearTieRoute {
         ClassSet::Nvfp4 if at == 0 => NearTieRoute::Prompt,
         ClassSet::Nvfp4 => NearTieRoute::Writing,
     }
+}
+
+/// A free-running text's first divergence from speculation off's, as the
+/// near-tie route's row after the agreed text rates it: speculation off drew
+/// `off` there, the other text `on`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Divergence {
+    /// The row's pick (the lowest id among equal maxima) and one BF16 ulp at
+    /// its value.
+    pub top: u32,
+    pub ulp: f32,
+    /// The row's rating of `off` over `on`, in logits.
+    pub gap: f32,
+}
+
+impl Divergence {
+    pub fn of(row: &[f32], off: u32, on: u32) -> Self {
+        let (mut top, mut first) = (0u32, f32::NEG_INFINITY);
+        for (id, &v) in row.iter().enumerate() {
+            if v > first {
+                (top, first) = (id as u32, v);
+            }
+        }
+        Divergence { top, ulp: bf16_ulp(first), gap: row[off as usize] - row[on as usize] }
+    }
+
+    /// ADR 0056's near-tie rule on `route`'s row: the two picks within
+    /// `tie_ulps` ulps, or the row siding with `on`, where the prompt route
+    /// says the reference's own decode drifted. Not so on the writing route,
+    /// which is speculation off's own row, so `off` is its pick: siding with
+    /// `on` there, it is another row, a round's row that depends on its width
+    /// (GitHub #849), and passing would leave that unseen. A line naming the
+    /// failure otherwise.
+    pub fn judge(&self, route: NearTieRoute, tie_ulps: f32) -> Result<(), String> {
+        if route == NearTieRoute::Writing && self.gap < 0.0 {
+            return Err(format!(
+                "the {} rates the other text {} above speculation off's pick, its own pick {}: not speculation off's own row",
+                route.name(),
+                -self.gap,
+                self.top
+            ));
+        }
+        if self.gap > tie_ulps * self.ulp {
+            return Err(format!("the {} sides with speculation off past a near tie of {tie_ulps} ulps", route.name()));
+        }
+        Ok(())
+    }
+}
+
+/// The row `route` reads after `prompt` and the agreed text `agreed`: the
+/// prompt route's last row, the text prefilled afresh, or the writing route's
+/// (`FlashNextEngine::writing_logits`).
+#[cfg(feature = "cuda")]
+pub fn near_tie_row(
+    engine: &mut ignis_core::flash_next::FlashNextEngine,
+    route: NearTieRoute,
+    prompt: &[u32],
+    agreed: &[u32],
+) -> Vec<f32> {
+    match route {
+        NearTieRoute::Prompt => {
+            let mut text = prompt.to_vec();
+            text.extend_from_slice(agreed);
+            engine.last_logits(&text)
+        }
+        NearTieRoute::Writing => engine.writing_logits(prompt, agreed),
+    }
+    .unwrap_or_else(|e| panic!("near-tie probe on the {}: {e}", route.name()))
 }
 
 pub fn bf16(bits: u16) -> f32 {

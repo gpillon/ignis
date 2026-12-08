@@ -147,8 +147,8 @@ use ignis_core::step::SamplingParams;
 mod logit_drift;
 
 use logit_drift::{
-    acceptance_within_band, commit_follows_argmax, log_prob, near_tie_route, row_drift, LaneCommit, NearTieRoute, RowDrift,
-    ACCEPTANCE_BAND, HEAD_ACCEPTANCE_FLOOR, MEAN_LOG_PROB_NATS, PICK_GAP_ULPS, TOLERANCE_ULPS,
+    acceptance_within_band, commit_follows_argmax, log_prob, near_tie_route, near_tie_row, row_drift, Divergence, LaneCommit,
+    RowDrift, ACCEPTANCE_BAND, HEAD_ACCEPTANCE_FLOOR, MEAN_LOG_PROB_NATS, PICK_GAP_ULPS, TOLERANCE_ULPS,
 };
 
 const DRAFT_TOKENS: u32 = 3;
@@ -407,26 +407,6 @@ fn same_bits(a: &[f32], b: &[f32]) -> usize {
     a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count()
 }
 
-fn top_two(row: &[f32]) -> (u32, f32, f32) {
-    let (mut best, mut first, mut second) = (0u32, f32::NEG_INFINITY, f32::NEG_INFINITY);
-    for (id, &v) in row.iter().enumerate() {
-        if v > first {
-            second = first;
-            first = v;
-            best = id as u32;
-        } else if v > second {
-            second = v;
-        }
-    }
-    (best, first, second)
-}
-
-/// One BF16 ulp at `x`'s magnitude (`flash_next_forward_gpu.rs`'s rule).
-fn bf16_ulp(x: f32) -> f32 {
-    let exponent = ((x.abs().to_bits() >> 23) & 0xff) as i32 - 127;
-    2f32.powi(exponent - 7)
-}
-
 /// How far apart, in BF16 ulps, the arbiter's route ([`assert_near_tie`]) may
 /// rate the two picks at which a free-running text parts from its reference.
 /// One on Flash-Next. On
@@ -453,9 +433,10 @@ fn qwen4() -> bool {
 /// the prompt route's, the text prefilled afresh, on trellis experts; on
 /// NVFP4 experts past the first token, the writing route's
 /// (`FlashNextEngine::writing_logits`), the prompt route reading them with
-/// 4-bit activations where a round reads them with 16-bit ones. Returns a
-/// line per divergence; panics on a divergence that route lays at `on`'s
-/// door.
+/// 4-bit activations where a round reads them with 16-bit ones. The writing
+/// route is spec-off's own row, so it never sides with `on`
+/// (`Divergence::judge`). Returns a line per divergence; panics on a
+/// divergence that route lays at `on`'s door.
 fn assert_near_tie(engine: &mut FlashNextEngine, prompts: &[Vec<u32>], off: &[Vec<u32>], on: &[Vec<u32>], what: &str) -> Vec<String> {
     let mut report = Vec::new();
     for (lane, ((prompt, a), b)) in prompts.iter().zip(off).zip(on).enumerate() {
@@ -464,26 +445,20 @@ fn assert_near_tie(engine: &mut FlashNextEngine, prompts: &[Vec<u32>], off: &[Ve
             continue;
         };
         let route = near_tie_route(engine.residency().classes(), at);
-        let logits = match route {
-            NearTieRoute::Prompt => {
-                let mut text = prompt.clone();
-                text.extend_from_slice(&a[..at]);
-                engine.last_logits(&text)
-            }
-            NearTieRoute::Writing => engine.writing_logits(prompt, &a[..at]),
-        }
-        .unwrap_or_else(|e| panic!("near-tie probe on the {}: {e}", route.name()));
-        let (top, first, _) = top_two(&logits);
-        let gap = logits[a[at] as usize] - logits[b[at] as usize];
+        let d = Divergence::of(&near_tie_row(engine, route, prompt, &a[..at]), a[at], b[at]);
         let line = format!(
-            "{what} lane {lane}: diverges at {at}: off {} on {} ({} pick {top}), gap off - on = {gap} (ulp {})",
+            "{what} lane {lane}: diverges at {at}: off {} on {} ({} pick {}), gap off - on = {} (ulp {})",
             a[at],
             b[at],
             route.name(),
-            bf16_ulp(first)
+            d.top,
+            d.gap,
+            d.ulp
         );
         println!("{line}");
-        assert!(gap <= near_tie_ulps() * bf16_ulp(first), "{line}: the {} sides with spec-off past a near-tie", route.name());
+        if let Err(why) = d.judge(route, near_tie_ulps()) {
+            panic!("{line}: {why}");
+        }
         report.push(line);
     }
     report
