@@ -1047,6 +1047,34 @@ mod tests {
         }
     }
 
+    /// GitHub #854: a build's own `IGNIS_` variables reach its timed starts,
+    /// beside the server's clock, and its start under the profiler, alone;
+    /// another build's do not.
+    #[test]
+    fn a_builds_own_variables_reach_both_its_starts() {
+        let launcher = || {
+            crate::expert_cache::ServerLauncher::of_model(
+                "qwen4-35b-a3b",
+                PathBuf::from("ignis-server.exe"),
+                PathBuf::from("q.ninfer"),
+                PathBuf::from("config.yaml"),
+                18811,
+                19811,
+                Vec::new(),
+                std::time::Duration::from_secs(1),
+            )
+        };
+        let fixed = vec![("IGNIS_FN_FIXED_SLOTS".to_string(), "0".to_string())];
+        let servers = IgnisServers::new(vec![launcher(), launcher()], None).with_env(vec![fixed.clone(), Vec::new()]);
+        let clock = ("IGNIS_ROUND_TIMING".to_string(), "1".to_string());
+        assert_eq!(servers.timed_env(0), vec![clock.clone(), fixed[0].clone()]);
+        assert_eq!(servers.profiled_env(0), fixed);
+        assert_eq!(servers.timed_env(1), vec![clock]);
+        assert!(servers.profiled_env(1).is_empty());
+        // A run that names no variable gives every build none of its own.
+        assert!(IgnisServers::new(vec![launcher()], None).profiled_env(0).is_empty());
+    }
+
     #[test]
     fn the_profiled_server_is_found_by_its_port() {
         let netstat = "

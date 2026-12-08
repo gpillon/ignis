@@ -664,6 +664,14 @@ records a baseline.
   flags, and the tables name the build with them: one server against itself
   with a setting on and off, e.g. `--baseline <exe> --candidate <exe>
   --candidate-arg --model-prefill-dense-activations --candidate-arg fp8`.
+  `--baseline-env IGNIS_<KEY>=<value>` and `--candidate-env` (GitHub #854),
+  each repeated once per variable, give that build's server an `IGNIS_`
+  measurement switch, on its start under the profiler too, where every other
+  start runs with none but the clock's; the tables name the build with it,
+  before its words. A variable that is not `IGNIS_`, or a word without `=`,
+  is refused: a capture holds the profiled process's environment. One server
+  against itself with a switch off and on: `--baseline <exe> --candidate
+  <exe> --baseline-env IGNIS_FN_FIXED_SLOTS=0`.
 - **The two ways** (GitHub #886). The last build (the candidate, or the one
   build measured alone) is also started with the speed options on, its own
   words then `--speed-options on`, as a build of its own,
@@ -777,6 +785,52 @@ records a baseline.
   printed again without the card: `ignis-bench qwen4-compare --from
   .scratch/qwen4-compare/qwen4-compare.json`. Exit 0 is a run whose figures count
   and are all there, 1 otherwise.
+
+## The expert residency's step in its parts (GitHub #854)
+
+`ignis-bench step-parts` splits the step that finds which experts are on the
+card, the expert residency's at each MoE layer of a decode round, into its
+parts, off a profiler's trace of a server writing. It reads a trace, not the
+card: the run that makes the trace is the operator's, under the GPU lock, its
+server on an empty config.
+
+```sh
+nsys profile --trace=cuda --cuda-graph-trace=node --sample=none --cpuctxsw=none   --cuda-flush-interval=500 -o capture ignis-server --config empty.yaml <the load's flags>
+# a warm-up request, then the requests measured; stop the server
+nsys stats -q -r cuda_gpu_trace -f csv -o capture capture.nsys-rep
+ignis-bench step-parts --trace capture_cuda_gpu_trace.csv --tokens <written> --skip <the warm-up's tokens>
+```
+
+The capture holds the profiled process's environment: start it with none but
+what it needs, keep it out of the repository and delete it once read.
+
+- **The rounds.** A decode round is a graph launch that samples, so the
+  capture needs `--cuda-graph-trace=node`; a graph the capture's end cut
+  samples nothing and is left out, and so are a prompt's kernels, launched one
+  by one. `--skip` leaves out the first rounds, a warm-up's (one a token
+  written at one request). The table says how many rounds it read: against
+  `--tokens`, it shows a wrong `--skip`. A drafted load's rounds are not
+  split: measure without drafting.
+- **The parts**, a token, in ms: on the round's path, before the layer's
+  experts, the resolve (the router's selection with it, on a routed decode
+  round), the rebalance's check (what layer 0's resolve takes past the median
+  of the round's others, on a load that rebalances), the relocation copy (the
+  first timed copy of a round that has one more than its resolves) and the
+  demand copy; beside the experts, on the branch the resolve forks, the
+  lookahead's router (a router launched after a resolve and before the
+  ranking that follows it), its ranking, the prefetch's placement and its
+  copy. Each with its device time, and its time with every instant split
+  between the groups at work in it, as the kernels' shares of #811 split a
+  round. Then the round waiting on the previous layer's prefetch copy (a
+  resolve joins the lookahead's branch first: what of the copy outlasts the
+  layer's own router), the routed experts' kernels and the rounds' span.
+- **What it does not say.** Under the tracer a round takes about twice as
+  long as served; a kernel's device time stays close (the demand copy's sum
+  against `ignis_expert_residency_stall_seconds_total{phase="decode"}`, which
+  the copy times on the card with no tracer, shows how close), the gaps and
+  the waits do not. A part on the round's path can give back at most its
+  device time; a part beside the experts at most the round's wait on it, and
+  whatever its copies take from the experts beside them.
 
 ## The harness's own request deadline (GitHub #138)
 

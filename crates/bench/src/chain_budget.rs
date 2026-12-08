@@ -113,7 +113,7 @@ struct Launch {
 }
 
 /// The fields of a CSV line; a quoted one may hold commas.
-fn fields(line: &str) -> Vec<&str> {
+pub(crate) fn fields(line: &str) -> Vec<&str> {
     let (mut out, mut from, mut quoted) = (Vec::new(), 0, false);
     for (i, c) in line.char_indices() {
         match c {
