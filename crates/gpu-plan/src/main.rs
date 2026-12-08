@@ -198,23 +198,30 @@ fn sweep(args: &[String]) -> Result<(), String> {
     };
     let chosen = sweep::plan(&deps, std::env::consts::EXE_SUFFIX, keep).map_err(|e| format!("{}: {e}", deps.display()))?;
     if dry_run {
-        for files in &chosen.copies {
-            let file = files[0].display().to_string();
-            println!("  {}", file.strip_prefix(r"\\?\").unwrap_or(&file));
+        for path in chosen.copies.iter().map(|files| &files[0]).chain(&chosen.incremental) {
+            let path = path.display().to_string();
+            println!("  {}", path.strip_prefix(r"\\?\").unwrap_or(&path));
         }
         println!(
-            "target sweep (dry run): would remove {} files of {} stale copies, {} ({})",
+            "target sweep (dry run): would remove {} files of {} stale copies and {} incremental directories, {} ({})",
             chosen.files(),
             chosen.copies.len(),
+            chosen.incremental.len(),
             sweep::gigabytes(chosen.bytes),
             shown
         );
         return Ok(());
     }
     let removed = sweep::remove(&chosen);
-    println!("target sweep: removed {} files, {} freed ({})", removed.files, sweep::gigabytes(removed.bytes), shown);
+    println!(
+        "target sweep: removed {} files and {} incremental directories, {} freed ({})",
+        removed.files,
+        removed.dirs,
+        sweep::gigabytes(removed.bytes),
+        shown
+    );
     if let Some((path, e)) = removed.failed.first() {
-        println!("target sweep: {} stale copies could not be deleted and stay whole, {} the first: {e}", removed.failed.len(), path.display());
+        println!("target sweep: {} stale copies or directories could not be deleted and stay, {} the first: {e}", removed.failed.len(), path.display());
     }
     Ok(())
 }

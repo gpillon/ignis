@@ -754,11 +754,12 @@ gpu-profile-minimal: ## The GPU profile's minimal tier: one representative per t
 # old artifact, so each test or bin executable relinked under a new hash
 # leaves its old copy, with its .pdb, in deps/. Of each unit (an executable
 # and its features, as cargo's fingerprint names them) every copy but the
-# newest goes, with its own files; crates/gpu-plan chooses them, and the GPU
-# profile does the same after its builds. DRY_RUN=1 names them and deletes
-# nothing.
+# newest goes, with its own files, and so does the incremental directory of
+# each unit a later compile of its key replaced; crates/gpu-plan chooses them,
+# and the GPU profile does the same after its builds. DRY_RUN=1 names them and
+# deletes nothing.
 .PHONY: target-sweep
-target-sweep: ## Delete the stale copies of the test and bin executables in the target's deps/, the newest of each kept (DRY_RUN=1 names them)
+target-sweep: ## Delete the stale copies of the test and bin executables in the target's deps/ and the stale units' incremental dirs, the newest of each kept (DRY_RUN=1 names them)
 	$(CARGO) run --quiet -p ignis-gpu-plan $(CARGO_TARGET) --bin gpu-plan -- --sweep --deps '$(CARGO_TARGET_DIR)/$(TARGET_TRIPLE)/debug/deps' $(if $(filter 1,$(DRY_RUN)),--dry-run)
 
 # CMD is one sh line, passed as written ($HOME reaches sh, not make): an

@@ -19,12 +19,29 @@
 //! be read, and a group with no copy to keep, are left alone. Nothing else in
 //! the directory is ever chosen: an rlib, an rmeta, a proc-macro's library or
 //! an object file has no executable's name.
+//!
+//! The stale units' incremental directories go too. Rustc names each
+//! `incremental/<crate>-<id>`, the id its crate's `StableCrateId` in base 36
+//! (a hash of the crate name, cargo's `-C metadata` and the compiler's
+//! version), which no file of cargo's names: it is not the unit's hash. What
+//! ties the directory to its unit is time: the directory keeps the session of
+//! its unit's last compile alone, named `s-<start>-<random>-...` with the
+//! session's start in microseconds, and cargo stamps the unit's
+//! `.fingerprint/<package>-<hash>/invoked.timestamp` as it starts that
+//! compile, a fraction of a second before. So a directory's candidates are the
+//! units of its crate's name whose last compile started up to
+//! [`SESSION_AFTER`] before its session, and it goes only when it has
+//! candidates and none is live; one with none (its unit's last compile failed
+//! before its session began, or a fingerprint is gone) stays. A unit is live
+//! when it is a build's (any artifact a build reported names its hash) or, in
+//! a key no build reported, the last compiled of its key. A directory whose
+//! unit a build just compiled has that unit for a candidate and stays.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The files of a copy beside its executable, by extension, deleted with it:
 /// the debug info (`.pdb`), the dep-info (`.d`) and the MSVC linker's export
@@ -32,6 +49,13 @@ use std::time::SystemTime;
 /// `<stem>-<hash>`, which no other unit carries (an rlib is
 /// `lib<stem>-<hash>.rlib`).
 const SIDECARS: [&str; 4] = ["pdb", "d", "exp", "lib"];
+
+/// How long after cargo starts a unit's compile rustc may open its incremental
+/// session: measured at 0.05 to 0.4 s; more, and the directory has no
+/// candidate and stays.
+const SESSION_AFTER: Duration = Duration::from_secs(30);
+/// The other way, for two clocks' rounding.
+const SESSION_BEFORE: Duration = Duration::from_secs(2);
 
 /// Which copy of a unit stays.
 pub enum Keep<'a> {
@@ -51,6 +75,8 @@ pub enum Keep<'a> {
 pub struct Sweep {
     /// One entry per stale copy: its executable first, then its sidecars.
     pub copies: Vec<Vec<PathBuf>>,
+    /// The stale units' incremental directories.
+    pub incremental: Vec<PathBuf>,
     pub bytes: u64,
 }
 
@@ -98,10 +124,11 @@ fn json_string(text: &str, key: &str) -> Option<String> {
     None
 }
 
-/// Each fingerprint directory's hash and the unit its one `<kind>-<name>.json`
-/// names; a hash two directories share, or a directory that is not as
-/// expected, has none.
-fn units(fingerprint: &Path) -> BTreeMap<String, Option<Unit>> {
+/// Each fingerprint directory's hash, the unit its one `<kind>-<name>.json`
+/// names and when cargo last started its compile (`invoked.timestamp`); a
+/// hash two directories share, or a directory that is not as expected, has
+/// none.
+fn units(fingerprint: &Path) -> BTreeMap<String, Option<(Unit, Option<SystemTime>)>> {
     let mut units = BTreeMap::new();
     let Ok(entries) = fs::read_dir(fingerprint) else { return units };
     for entry in entries.flatten() {
@@ -115,7 +142,8 @@ fn units(fingerprint: &Path) -> BTreeMap<String, Option<Unit>> {
         let unit = match jsons.as_slice() {
             [json] => fs::read_to_string(json).ok().and_then(|text| {
                 let kind = json.file_stem()?.to_string_lossy().into_owned();
-                Some(Unit { package: package.to_owned(), kind, features: json_string(&text, "features")? })
+                let unit = Unit { package: package.to_owned(), kind, features: json_string(&text, "features")? };
+                Some((unit, fs::metadata(entry.path().join("invoked.timestamp")).and_then(|meta| meta.modified()).ok()))
             }),
             _ => None,
         };
@@ -146,13 +174,22 @@ pub fn plan(deps: &Path, exe_suffix: &str, keep: Keep) -> io::Result<Sweep> {
             path: entry.path(),
             len: meta.len(),
             modified: meta.modified()?,
-            unit: units.get(hash).cloned().flatten(),
+            unit: units.get(hash).cloned().flatten().map(|(unit, _)| unit),
         });
     }
 
     let mut kept = vec![false; copies.len()];
+    // The hashes a build reported, any artifact's: the live units' (below).
+    let mut built: BTreeSet<String> = BTreeSet::new();
     match keep {
         Keep::Built(paths) => {
+            for path in paths {
+                let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                let base = name.split_once('.').map_or(name.as_str(), |(base, _)| base);
+                if let Some((_, hash)) = copy_name(base, "") {
+                    built.insert(hash.to_owned());
+                }
+            }
             let deps = fs::canonicalize(deps)?;
             let parent = deps.parent().map(Path::to_path_buf);
             for path in paths {
@@ -214,13 +251,85 @@ pub fn plan(deps: &Path, exe_suffix: &str, keep: Keep) -> io::Result<Sweep> {
         sweep.copies.push(files);
     }
     sweep.copies.sort();
+    for (at, copy) in copies.iter().enumerate() {
+        if kept[at] && !built.is_empty() {
+            built.insert(copy.hash.clone());
+        }
+    }
+    let (incremental, bytes) = stale_incremental(&parent.join("incremental"), &units, &built);
+    sweep.incremental = incremental;
+    sweep.bytes += bytes;
     Ok(sweep)
+}
+
+/// A session's start, from its name `s-<start in base 36 microseconds>-...`.
+fn session_start(name: &str) -> Option<SystemTime> {
+    let start = name.strip_prefix("s-")?.split(['-', '.']).next()?;
+    Some(UNIX_EPOCH + Duration::from_micros(u64::from_str_radix(start, 36).ok()?))
+}
+
+/// Whether a unit's target (`test-integration-test-<name>`, `lib-<name>`,
+/// `bin-<name>`, ...) is a crate of this name. It may also take a target whose
+/// name only ends so: a wider set of candidates keeps more, never less.
+fn of_crate(kind: &str, krate: &str) -> bool {
+    kind.replace('-', "_").ends_with(&format!("_{krate}"))
+}
+
+fn size(path: &Path) -> u64 {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => fs::read_dir(path).map(|entries| entries.flatten().map(|entry| size(&entry.path())).sum()).unwrap_or(0),
+        Ok(meta) => meta.len(),
+        Err(_) => 0,
+    }
+}
+
+/// The incremental directories of stale units, and their bytes: see the
+/// module's comment. `built`, the hashes a build reported (empty with no
+/// build), are live, and so is the last compiled unit of each key none of
+/// whose units a build reported.
+fn stale_incremental(incremental: &Path, units: &BTreeMap<String, Option<(Unit, Option<SystemTime>)>>, built: &BTreeSet<String>) -> (Vec<PathBuf>, u64) {
+    let known: Vec<(&String, &Unit, SystemTime)> =
+        units.iter().filter_map(|(hash, unit)| match unit { Some((unit, Some(invoked))) => Some((hash, unit, *invoked)), _ => None }).collect();
+    let mut reported: BTreeSet<&Unit> = BTreeSet::new();
+    let mut newest: BTreeMap<&Unit, SystemTime> = BTreeMap::new();
+    for (hash, unit, invoked) in &known {
+        if built.contains(*hash) {
+            reported.insert(unit);
+        }
+        let time = newest.entry(unit).or_insert(*invoked);
+        *time = (*time).max(*invoked);
+    }
+    let live = |hash: &String, unit: &Unit, invoked: SystemTime| {
+        if reported.contains(unit) { built.contains(hash) } else { newest[unit] == invoked }
+    };
+    let mut stale = Vec::new();
+    let mut bytes = 0;
+    let Ok(entries) = fs::read_dir(incremental) else { return (stale, bytes) };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some((krate, _)) = name.rsplit_once('-') else { continue };
+        let Ok(sessions) = fs::read_dir(entry.path()) else { continue };
+        let Some(session) = sessions.flatten().filter_map(|session| session_start(&session.file_name().to_string_lossy())).max() else { continue };
+        let candidates: Vec<bool> = known
+            .iter()
+            .filter(|(_, unit, invoked)| of_crate(&unit.kind, krate) && session + SESSION_BEFORE >= *invoked && session <= *invoked + SESSION_AFTER)
+            .map(|(hash, unit, invoked)| live(hash, unit, *invoked))
+            .collect();
+        if !candidates.is_empty() && !candidates.contains(&true) {
+            bytes += size(&entry.path());
+            stale.push(entry.path());
+        }
+    }
+    stale.sort();
+    (stale, bytes)
 }
 
 /// What [`remove`] did.
 #[derive(Debug, Default)]
 pub struct Removed {
     pub files: usize,
+    /// The incremental directories deleted.
+    pub dirs: usize,
     pub bytes: u64,
     /// The copies whose executable could not be deleted (a running one on
     /// Windows), each left whole, its sidecars too.
@@ -245,6 +354,17 @@ pub fn remove(sweep: &Sweep) -> Removed {
                 }
                 Err(_) => {}
             }
+        }
+    }
+    for dir in &sweep.incremental {
+        let bytes = size(dir);
+        match fs::remove_dir_all(dir) {
+            Ok(()) => {
+                removed.dirs += 1;
+                removed.bytes += bytes;
+            }
+            // What it removed before the failure is not counted.
+            Err(e) => removed.failed.push((dir.clone(), e)),
         }
     }
     removed
@@ -424,6 +544,106 @@ mod tests {
         assert_eq!(sweep.bytes, 107);
     }
 
+    fn base36(mut n: u64) -> String {
+        let digits = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        let mut out = Vec::new();
+        loop {
+            out.push(digits[(n % 36) as usize]);
+            n /= 36;
+            if n == 0 {
+                break;
+            }
+        }
+        out.reverse();
+        String::from_utf8(out).unwrap()
+    }
+
+    impl Target {
+        /// A unit cargo last started compiling at `at`.
+        fn compiled(&self, package: &str, hash: &str, kind: &str, at: SystemTime) {
+            self.unit(package, hash, kind, "[\"cuda\"]");
+            let stamp = self.root.join("debug/.fingerprint").join(format!("{package}-{hash}")).join("invoked.timestamp");
+            fs::write(&stamp, b"").unwrap();
+            fs::File::options().write(true).open(&stamp).unwrap().set_modified(at).unwrap();
+        }
+        /// An incremental directory whose one session started at `at`, 1000 bytes.
+        fn session(&self, dir: &str, at: SystemTime) -> PathBuf {
+            let micros = at.duration_since(UNIX_EPOCH).unwrap().as_micros() as u64;
+            let crate_dir = self.root.join("debug/incremental").join(dir);
+            let session = crate_dir.join(format!("s-{}-0b1xd9u-432xbaixkmqf9plvr83r3wpuk", base36(micros)));
+            fs::create_dir_all(&session).unwrap();
+            fs::write(session.join("dep-graph.bin"), vec![0u8; 1000]).unwrap();
+            fs::write(crate_dir.join(format!("s-{}-0b1xd9u.lock", base36(micros))), b"").unwrap();
+            crate_dir
+        }
+    }
+
+    fn ago(seconds: f64) -> SystemTime {
+        SystemTime::now() - Duration::from_secs_f64(seconds)
+    }
+
+    fn dir_names(sweep: &Sweep) -> Vec<String> {
+        sweep.incremental.iter().map(|path| path.file_name().unwrap().to_string_lossy().into_owned()).collect()
+    }
+
+    /// The incremental directory of a unit whose key has a later compile goes;
+    /// the directories of a crate's lib and its test harness, compiled
+    /// together in an old build, both go; the new build's stay, and so does a
+    /// directory no compile's time names.
+    #[test]
+    fn a_stale_units_incremental_directory_goes() {
+        let target = Target::new("incremental");
+        let (old, new) = (ago(9000.0), ago(600.0));
+        target.compiled("ignis-core", OLD, "test-integration-test-round_identity_gpu", old);
+        target.compiled("ignis-core", NEW, "test-integration-test-round_identity_gpu", new);
+        target.compiled("ignis-core", "00000000000000c1", "lib-ignis_core", old);
+        target.compiled("ignis-core", "00000000000000c2", "test-lib-ignis_core", old);
+        target.compiled("ignis-core", "00000000000000c3", "lib-ignis_core", new);
+        target.compiled("ignis-core", "00000000000000c4", "test-lib-ignis_core", new);
+        target.session("round_identity_gpu-1753nl8hfono7", old + Duration::from_millis(300));
+        target.session("round_identity_gpu-1myrm9r302fui", new + Duration::from_millis(300));
+        target.session("ignis_core-0589y98wwd2or", old + Duration::from_millis(200));
+        target.session("ignis_core-0tnumo8z37rkc", old + Duration::from_millis(250));
+        target.session("ignis_core-2185eoo8n80iw", new + Duration::from_millis(200));
+        target.session("ignis_core-2ymzvbnoe06hh", new + Duration::from_millis(250));
+        target.session("ignis_core-3v2q42no9ytpa", ago(50000.0));
+        target.file("deps/libignis_core-00000000000000c1.rlib", 50, 9000);
+
+        let sweep = plan(&target.deps(), ".exe", Keep::Newest).unwrap();
+        assert_eq!(dir_names(&sweep), ["ignis_core-0589y98wwd2or", "ignis_core-0tnumo8z37rkc", "round_identity_gpu-1753nl8hfono7"]);
+        assert_eq!(sweep.bytes, 3000);
+        let removed = remove(&sweep);
+        assert_eq!((removed.dirs, removed.bytes, removed.failed.len()), (3, 3000, 0));
+        let mut left: Vec<String> =
+            fs::read_dir(target.root.join("debug/incremental")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["ignis_core-2185eoo8n80iw", "ignis_core-2ymzvbnoe06hh", "ignis_core-3v2q42no9ytpa", "round_identity_gpu-1myrm9r302fui"]);
+        assert!(target.root.join("debug/deps/libignis_core-00000000000000c1.rlib").exists());
+    }
+
+    /// A build's units are live whatever compiled later, a library's too (its
+    /// rlib in the report): the other copy's directory goes, theirs stay.
+    #[test]
+    fn a_builds_units_keep_their_incremental_directories() {
+        let target = Target::new("incremental-built");
+        let (earlier, later) = (ago(9000.0), ago(600.0));
+        target.compiled("ignis-core", OLD, "test-integration-test-decode_lanes_gpu", earlier);
+        target.compiled("ignis-core", NEW, "test-integration-test-decode_lanes_gpu", later);
+        target.compiled("ignis-core", "00000000000000c1", "lib-ignis_core", earlier);
+        target.compiled("ignis-core", "00000000000000c2", "lib-ignis_core", later);
+        let built = [target.file(&format!("deps/decode_lanes_gpu-{OLD}.exe"), 100, 9000), target.file("deps/libignis_core-00000000000000c1.rlib", 50, 9000)];
+        target.session("decode_lanes_gpu-1753nl8hfono7", earlier + Duration::from_millis(300));
+        target.session("decode_lanes_gpu-1myrm9r302fui", later + Duration::from_millis(300));
+        target.session("ignis_core-0589y98wwd2or", earlier + Duration::from_millis(300));
+        target.session("ignis_core-0tnumo8z37rkc", later + Duration::from_millis(300));
+
+        let sweep = plan(&target.deps(), ".exe", Keep::Built(&built)).unwrap();
+        assert_eq!(dir_names(&sweep), ["decode_lanes_gpu-1myrm9r302fui", "ignis_core-0tnumo8z37rkc"]);
+        // With no build to ask, the later compiles are the live ones.
+        let sweep = plan(&target.deps(), ".exe", Keep::Newest).unwrap();
+        assert_eq!(dir_names(&sweep), ["decode_lanes_gpu-1753nl8hfono7", "ignis_core-0589y98wwd2or"]);
+    }
+
     /// Two packages' test files of one name are two units, both kept.
     #[test]
     fn two_packages_tests_of_one_name_are_two_units() {
@@ -438,6 +658,10 @@ mod tests {
 
     #[test]
     fn names_and_fields() {
+        assert_eq!(session_start("s-hovmevry2z-0b1xd9u-432xbaixkmqf9plvr83r3wpuk"), Some(UNIX_EPOCH + Duration::from_micros(u64::from_str_radix("hovmevry2z", 36).unwrap())));
+        assert_eq!(session_start("s-hovmevry2z-0b1xd9u.lock"), session_start("s-hovmevry2z-0b1xd9u-working"));
+        assert_eq!(session_start("dep-graph.bin"), None);
+        assert!(of_crate("test-integration-test-it_test", "it_test") && of_crate("bin-ignis-server", "ignis_server") && !of_crate("lib-ignis_core", "core_x"));
         assert_eq!(copy_name("a_b-0123456789abcdef.exe", ".exe"), Some(("a_b", "0123456789abcdef")));
         assert_eq!(copy_name("a_b-0123456789ABCDEF.exe", ".exe"), None);
         assert_eq!(copy_name("liba-0123456789abcdef.rlib", ".exe"), None);

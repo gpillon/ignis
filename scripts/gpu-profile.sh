@@ -80,7 +80,7 @@
 # deps/. This script builds under the lock and keeps no build report, so
 # `gpu-plan --sweep --deps` keeps the newest copy of each unit, as
 # `make target-sweep` does (the Windows script keeps the copies its builds
-# reported). --keep-stale (KEEP_STALE=1 through make) keeps them; a run whose
+# reported), and the stale units' incremental directories. --keep-stale (KEEP_STALE=1 through make) keeps them; a run whose
 # cargo stages never started, or a target with no deps/ (the selftest's
 # stand-in), sweeps nothing.
 #

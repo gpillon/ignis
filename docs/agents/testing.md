@@ -244,8 +244,28 @@ two builds of one test resolve its dependencies apart (another package
 selection, say), each run's sweep deletes the other's copy, which relinks at
 its next run, before its lock. On Linux, whose script builds under the lock and keeps no report, the
 sweep runs when the run ends, after the lock, and keeps the newest copy of each
-unit. `-KeepStale` / `--keep-stale` (`KEEP_STALE=1` through make) keeps them;
-`make target-sweep` does the same by hand (the make page).
+unit.
+
+The stale units' incremental directories go with them: cargo keeps one under
+`incremental/` for every unit hash it ever compiled (on 2026-12-08 the warm
+target's held 61.5 GB beside 6.5 GB of live `deps/`). Rustc names each
+`<crate>-<id>`, the id its `StableCrateId` in base 36, a hash of the crate
+name, cargo's `-C metadata` and the compiler's version that no file of
+cargo's names, so the directory is tied to its unit by time: it keeps only
+the session of its unit's last compile, whose name starts with the session's
+start in base-36 microseconds, and cargo stamps the unit's
+`.fingerprint/<package>-<hash>/invoked.timestamp` as it starts that compile
+(0.05 to 0.4 s before, measured). A directory's candidates are the units of
+its crate's name whose last compile started up to 30 s before its session; it
+goes only when it has candidates and none is live, so a lib and its test
+harness compiled together in an old build both go, and a directory no
+compile's time names stays. Live: every unit a build reported (an executable,
+an rlib or an rmeta naming its hash; the Windows profile reads them from its
+builds), and in a key no build reported, the last compiled. A unit the build
+just compiled is its own directory's candidate, so that directory stays. A
+directory taken wrongly costs its crate one compile without the cache, never a
+wrong build. `-KeepStale` / `--keep-stale` (`KEEP_STALE=1` through make) keeps
+them all; `make target-sweep` does the same by hand (the make page).
 
 **The machine paths come before everything** (#894): each variable
 `mk/gpu-profile-paths.txt` lists that the run's tests read (a `-Test` run's

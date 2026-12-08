@@ -121,7 +121,8 @@
 # Each build reports what it built or found fresh (--message-format=
 # json-render-diagnostics, the messages on the console as before), and
 # `gpu-plan --sweep` deletes the other copies of those executables, each
-# unit's (crates/gpu-plan/src/sweep.rs), printing the files and GB freed.
+# unit's (crates/gpu-plan/src/sweep.rs), and the stale units' incremental
+# directories, printing what it freed.
 # -KeepStale (KEEP_STALE=1 through make) keeps them; a sweep that fails ends
 # nothing.
 #
@@ -423,13 +424,16 @@ if (-not $Quick -and ($DryRun -or $Skip.Count -gt 0)) {
     exit 2
 }
 # The executables the builds before the lock reported (#906), for the sweep
-# of their stale copies: one build, its report read on the way out. Its
-# messages and a failed build's errors reach the console as without the
-# report; stdout carries the JSON alone.
+# of their stale copies, and their libraries (each rlib and rmeta), whose
+# units' incremental directories stay too: one build, its report read on the
+# way out. Its messages and a failed build's errors reach the console as
+# without the report; stdout carries the JSON alone.
 $Built = New-Object System.Collections.Generic.List[string]
 function Invoke-ReportedBuild([string[]]$Flags) {
     & cargo test @Flags --no-run --message-format=json-render-diagnostics | ForEach-Object {
-        if ([string]$_ -match '"executable":"((?:[^"\\]|\\.)+)"') { $script:Built.Add(($Matches[1] -replace '\\\\', '\')) }
+        $line = [string]$_
+        if ($line -match '"executable":"((?:[^"\\]|\\.)+)"') { $script:Built.Add(($Matches[1] -replace '\\\\', '\')) }
+        foreach ($library in [regex]::Matches($line, '"((?:[^"\\]|\\.)+-[0-9a-f]{16}\.r(?:lib|meta))"')) { $script:Built.Add(($library.Groups[1].Value -replace '\\\\', '\')) }
     }
 }
 
