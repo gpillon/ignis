@@ -41,6 +41,9 @@ crates/artifact/tests/fixtures/qwen_image_work/** -text
 # int16 routing and the JSON beside it, which expert_residency_lru_split.rs compares byte for byte
 # with what the converter's traces give.
 crates/core/tests/fixtures/residency_replay/** -text
+# The routing recorder's file (#855), little-endian rows that the kernel's writer and crates/core's
+# reader are both held to byte for byte.
+kernel/tests/fixtures/routing_trace/** -text
 
 # The 27B NVFP4 converter's draft-head ranking: little-endian int64 counts, pinned by sha256 in
 # tools/27b-nvfp4-converter/checkpoint.py.

@@ -390,6 +390,26 @@ the other. They are no configuration fields: `GET /v1/config` and
   of the set keep switches of their own (`IGNIS_HQ_DECODE_ATTENTION`,
   `IGNIS_PREFILL_SWIGLU`). Read at each load (`ignis_kernel_fp8_linear_test`);
   any other value refuses the load, naming the variable.
+- `IGNIS_ROUTING_TRACE=<dir>` records the routing of every plain decode round
+  of a Qwen4-35B-A3B or Flash-Next load, the input the expert cache's replay
+  studies are made of: each lane's selected experts at every MoE layer and
+  the lookahead's 16 best experts of the next layer, as the residency step
+  ranks them, one row per lane per round, in a file of its own in that
+  directory (`routing-<time>-<n>.rtr`, its format in
+  `kernel/src/flash_next/routing_trace.h`), flushed at each round. The
+  directory must exist. The recording records the step's lookahead, so it
+  needs `IGNIS_FN_FIXED_SLOTS=0` beside it on a load that holds every
+  expert; it records plain rounds only, so a load with speculation is
+  refused. Such a load runs its rounds eagerly, never from the captured
+  graphs, which makes it slower: its speed means nothing, but its logits and
+  tokens are the graphs' bit for bit
+  (`crates/core/tests/qwen4_routing_trace_gpu.rs`). A load reads it at each
+  load; one it refuses names the variable. A 27B load never reads it. Under
+  `ignis-bench qwen4-compare` it reaches the server through
+  `--baseline-env` (or `--candidate-env`) alone, as every `IGNIS_` variable
+  does, since the bench starts each server without the shell's.
+  `crates/core/tests/qwen4_routing_replay.rs` cuts the files into the
+  replay's traces and replays them.
 - `IGNIS_GDN_GATING=chain|branch` picks, at each capture of
   the decode graphs, where each GDN layer of the 27B computes its gating (the
   a and b products of the layer's normed input and the decay and update gates

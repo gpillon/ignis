@@ -2769,6 +2769,24 @@ mod tests {
         assert!(ways.iter().all(|w| w.env == env), "{ways:?}");
     }
 
+    /// GitHub #855: a recording of the routing reaches the server through
+    /// `--baseline-env` alone (the launcher drops the shell's `IGNIS_`
+    /// variables): the trace's directory whole, its spaces and a `=` of its
+    /// own kept, beside the fixed slots' switch, on the one way
+    /// `--exact-only` leaves.
+    #[test]
+    fn qwen4_compare_hands_the_routing_trace_its_directory_whole() {
+        let args = argv(&[
+            "--baseline", "a.exe", "--exact-only", "--baseline-env", "IGNIS_FN_FIXED_SLOTS=0", "--baseline-env",
+            "IGNIS_ROUTING_TRACE=.scratch/855 trace/records=1",
+        ]);
+        let env = compare_build_env(&args, "baseline").unwrap();
+        let named = |k: &str, v: &str| (k.to_string(), v.to_string());
+        assert_eq!(env, vec![named("IGNIS_FN_FIXED_SLOTS", "0"), named("IGNIS_ROUTING_TRACE", ".scratch/855 trace/records=1")]);
+        let ways = compare_ways(&["baseline"], &args).unwrap();
+        assert_eq!(ways.iter().map(|w| &w.env).collect::<Vec<_>>(), vec![&env]);
+    }
+
     /// GitHub #886: `qwen4-compare` runs its last build a second way, with
     /// `--speed-options on` after its own words, unless `--exact-only`; a run
     /// of one build runs it both ways.

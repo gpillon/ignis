@@ -9,8 +9,8 @@ alone: the profile used to be chosen by name only, the RTX 5090's by default, an
 card would have started under the 5090's profile without a word. And since the memory a card has free at start
 varies with what else holds it, a 27B load whose VRAM plan (ADR 0030) refuses what its profile or the hardcoded
 defaults gave lowers those values in a fixed order until the plan fits, the **adaptation**, where it used to be
-refused with the byte deficit; and an expert model's load lowers such a context until every expert fits on the
-device, where it used to stream them.
+refused with the byte deficit; and where an expert model's experts and such a context do not fit together, its
+load splits the bytes missing between the two, where it used to stream the experts.
 
 **The class and its profile**
 
@@ -45,10 +45,12 @@ rules both ladders walk by are the opening comment of `crates/server/src/adaptat
 - The context step, which is also the floor, and the spare reservation are config fields, which a profile may set
   (ADR 0098): a threshold that decides whether or how a load starts is a field, its value the default.
 - An expert model's load moves only the context, by the same step, and by another criterion: not whether its plan
-  fits, which sizes an expert cache from what is left, but whether every routed expert fits on the device beside one
-  full sequence. A context that holds every expert is kept as given; otherwise the largest step below it that does
-  is kept; where none does, the context given is planned as before, its experts streamed from host memory, or its
-  start refused. A context the operator named, or one beside a KV pool they sized, is planned as given.
+  fits, which sizes an expert cache from what is left, but who pays the **shortfall**, the bytes by which every
+  routed expert and one full sequence pass the budget at the context given. The **context priority**,
+  `vram.context_priority` from 0 to 100, splits it: the context pays 100 less it percent, by the fewest steps that
+  save that share and never below one step, and the experts the rest, streamed from host memory. At 0 the context
+  goes down until every expert fits, or to its last step; at 100 it is never lowered. A context the operator named,
+  or one beside a KV pool they sized, is planned as given, its priority ignored, which the load says.
 - A load names each step it took in the VRAM plan's log event, and a refusal must say which adaptations it tried.
   The values the load kept are the load's everywhere after the plan, an `auto` rope table resolved again for the
   context kept (ADR 0057); `GET /v1/config` keeps the values configured, `GET /v1/models` names the ones kept.
@@ -65,8 +67,9 @@ rules both ladders walk by are the opening comment of `crates/server/src/adaptat
 ## Consequences
 
 - A load may run a smaller context than its profile names, and says so in the log. An expert model trades the
-  context its profile names for every expert on the device: a card that holds them only below that context serves
-  the smaller one, at the speed of experts that never leave the device.
+  context its profile names for experts on the device as far as its context priority says: at 0, a card that holds
+  every expert only below that context serves the smaller one, at the speed of experts that never leave the device,
+  and one that holds them at no step serves the last step, its experts streamed beyond it.
 - The drafter's head `auto` is the full head on every card class, so the head's step never fires on a built-in
   profile: the shortlist head is bound beside the full one and frees no bytes, and the one card that measured it
   found it slower too. The rule is revisited when a real 16 GB card measures the trade.
