@@ -1,6 +1,8 @@
 //! Qwen4-35B-A3B's DFlash2 drafter fed by the program it drafts for (GitHub
 //! #814), on the real artifacts: the trellis main container and the
-//! drafter's container beside it.
+//! drafter's container beside it, or, under `IGNIS_TEST_QWEN4_EXPERTS=nvfp4`
+//! (GitHub #847), the program's feeding on the file whose routed experts are
+//! NVFP4, its drafter a part of the file (GitHub #851).
 //!
 //! - **The program feeds it.** A DFlash2 load taps the attention input of the
 //!   layers the drafter reads while it reads a prompt and in every verify
@@ -8,7 +10,12 @@
 //!   without drafting under the near-tie rule (ADR 0056), drafting does not
 //!   collapse to the anchor alone, and the window a run of verify rounds left
 //!   proposes what a window fed by reading the same text proposes, up to a
-//!   near tie.
+//!   near tie. The text is read, and the window fed, on the route that
+//!   computed the run's (`support/logit_drift.rs`'s `near_tie_route`): the
+//!   prompt route on the trellis file; on the NVFP4 file, whose prompt route
+//!   reads the experts with 4-bit activations where a round reads them with
+//!   16-bit ones, the prompt prefilled and the rest walked through one-token
+//!   rounds, each draw pinned to the text.
 //! - **It proposes the reference's drafts.** On the recorded texts
 //!   (#813's dump, in the directory `IGNIS_QWEN4_TEXTS` names),
 //!   at the positions a reference file names (`IGNIS_QWEN4_DFLASH2_REFERENCE`,
@@ -21,7 +28,8 @@
 //! CI cannot have the artifacts (26.6 GB and 0.22 GB) or the dump (1.9 GB).
 //! Machine-local, explicit GPU profile (ADR 0006):
 //! `cargo test -p ignis-core --features cuda --test qwen4_dflash2_drafts_gpu -- --ignored`.
-//! The model directory is the one `IGNIS_QWEN4_DIR` names.
+//! The model directory is the one `IGNIS_QWEN4_DIR` names, and the NVFP4
+//! file's the one `IGNIS_QWEN4_NVFP4_DIR` names.
 
 #![cfg(feature = "cuda")]
 
@@ -31,12 +39,17 @@ use ignis_artifact::flash_next::{self, dflash2, FlashNextGeometry, QWEN4_35B_A3B
 use ignis_artifact::{machine_path, Reader};
 use ignis_core::dflash2_readout::{Dflash2Proposal, TOP_K};
 use ignis_core::dflash2_reference::{Record, Reference, Verdict};
-use ignis_core::flash_next::{artifact_in, EngineOptions, FlashNextEngine};
+use ignis_core::flash_next::{artifact_in, qwen4_test_artifact, qwen4_test_options, EngineOptions, FlashNextEngine};
 use ignis_core::flash_next_dflash2::Dflash2Load;
 use ignis_core::model_load::{plan_flash_next_reservations, IgnisModelReservations};
 use ignis_core::gpu_profile;
 use ignis_core::speculation::{FlashNextSpeculation, SpeculativeBackend};
 use ignis_core::step::SamplingParams;
+
+#[path = "support/logit_drift.rs"]
+mod logit_drift;
+
+use logit_drift::{near_tie_route, NearTieRoute};
 
 const DRAFTS: u32 = 7;
 
@@ -56,23 +69,35 @@ fn text(name: &str) -> Option<Vec<u32>> {
     tokens
 }
 
+/// A DFlash2 load of [`qwen4_test_artifact`]: the trellis file, or under
+/// `IGNIS_TEST_QWEN4_EXPERTS=nvfp4` the NVFP4 one with a cache of every
+/// expert (GitHub #847).
 fn engine(decode_lanes: u32, max_context_tokens: u32) -> Option<FlashNextEngine> {
     engine_with(decode_lanes, max_context_tokens, true, EngineOptions::default().prefill_chunk_tokens)
 }
 
 /// [`engine`], its rounds replayed from captured graphs or run eagerly, at a prefill chunk.
 fn engine_with(decode_lanes: u32, max_context_tokens: u32, capture_graphs: bool, prefill_chunk_tokens: u32) -> Option<FlashNextEngine> {
-    let dir = ignis_core::flash_next::qwen4_dir();
+    let options = qwen4_test_options(options(decode_lanes, max_context_tokens, capture_graphs, prefill_chunk_tokens));
+    load(&qwen4_test_artifact(), options)
+}
+
+/// The options of a DFlash2 load at the drafter's block.
+fn options(decode_lanes: u32, max_context_tokens: u32, capture_graphs: bool, prefill_chunk_tokens: u32) -> EngineOptions {
     let speculation = FlashNextSpeculation::new(SpeculativeBackend::Dflash2, DRAFTS, 0).expect("valid");
-    let options = EngineOptions {
+    EngineOptions {
         max_context_tokens,
         decode_lanes,
         speculation: Some(speculation),
         capture_graphs,
         prefill_chunk_tokens,
         ..EngineOptions::default()
-    };
-    match FlashNextEngine::load(&dir, options) {
+    }
+}
+
+/// The load of the main container at `path`, or None with a skip.
+fn load(path: &Path, options: EngineOptions) -> Option<FlashNextEngine> {
+    match FlashNextEngine::load_artifact(path, options) {
         Ok(engine) => Some(engine),
         Err(e) => {
             gpu_profile::skip_or_fail(&format!("load Qwen4-35B-A3B with its DFlash2 drafter: {e}"));
@@ -114,7 +139,8 @@ fn confirmed(drafts: &[u32], next: &[u32]) -> usize {
 }
 
 /// The leaf's plan of a Qwen4-35B-A3B load (`ignis_model_plan_reservations`: no weight placed) at
-/// `speculation` over `decode_lanes`, with `dflash2` its drafter.
+/// `speculation` over `decode_lanes`, with `dflash2` its drafter: of the trellis file whatever
+/// `IGNIS_TEST_QWEN4_EXPERTS` names, the refusals it holds being the drafter's.
 fn plan(
     speculation: Option<FlashNextSpeculation>,
     decode_lanes: u32,
@@ -168,22 +194,53 @@ fn a_dflash2_load_the_program_cannot_run_is_refused_by_name_and_one_without_plan
 
 /// The window a run left standing at `seq` against the one reading `prompt`, its committed
 /// `emitted` and its pending token feeds: the same drafts, or apart at a near tie of the latter's.
+/// The reading is the route's that fed the run's window past the prompt (`near_tie_route`, GitHub
+/// #847): the whole text prefilled on trellis experts; on NVFP4 ones [`walked_window`].
 fn same_window(engine: &mut FlashNextEngine, standing: (Dflash2Proposal, u32), prompt: &[u32], emitted: &[u32], what: &str) {
     let (proposal, pending) = standing;
-    let mut text = prompt.to_vec();
-    text.extend_from_slice(emitted);
-    let frontier = text.len();
-    text.push(pending);
-    let fresh = engine.dflash2_proposals(&text, &[frontier]).expect("the fresh readout");
-    let (anchor, fresh) = &fresh[0];
-    if *anchor != pending {
-        println!("{what}: reading the text draws {anchor}, the run left {pending} pending: no comparison");
-        return;
-    }
+    let route = near_tie_route(engine.residency().classes(), emitted.len());
+    let frontier = prompt.len() + emitted.len();
+    let reference = match route {
+        NearTieRoute::Prompt => {
+            let mut text = prompt.to_vec();
+            text.extend_from_slice(emitted);
+            text.push(pending);
+            let fresh = engine.dflash2_proposals(&text, &[frontier]).expect("the fresh readout");
+            let (anchor, fresh) = fresh.into_iter().next().expect("the readout at the frontier");
+            if anchor != pending {
+                println!("{what}: reading the text draws {anchor}, the run left {pending} pending: no comparison");
+                return;
+            }
+            fresh
+        }
+        NearTieRoute::Writing => walked_window(engine, prompt, emitted, pending, what),
+    };
     let ours: Vec<u32> = proposal.drafts.iter().map(|&d| d as u32).collect();
-    let verdict = record_of(fresh, frontier as u64, pending).verdict(&ours);
-    println!("{what}: the run's window proposes {ours:?}, the text's {:?}: {verdict:?}", fresh.drafts);
+    let verdict = record_of(&reference, frontier as u64, pending).verdict(&ours);
+    println!("{what}: the run's window proposes {ours:?}, the {}'s {:?}: {verdict:?}", route.name(), reference.drafts);
     assert!(verdict.holds(), "{what}: {verdict:?}");
+}
+
+/// The window the writing route leaves after `prompt` and `emitted` with `pending` pending:
+/// `prompt` prefilled, its draw `emitted`'s first token, then one-token rounds of one lane along
+/// `emitted`, each draw pinned to the text's next token (`pending` the last) by a permitted set of
+/// that one id. The rounds tap the drafter's layers before the set masks the draw, so the window
+/// holds what rounds that drew the text freely leave; run eagerly, as a round with a permitted set
+/// runs, where the run's rounds replayed their graphs.
+fn walked_window(engine: &FlashNextEngine, prompt: &[u32], emitted: &[u32], pending: u32, what: &str) -> Dflash2Proposal {
+    let (seq, context, _) = engine.span(prompt, None, None).expect("the prompt");
+    assert_eq!(seq.pending_token(), Some(emitted[0] as i32), "{what}: the prompt draws the run's first token");
+    let (mut seqs, mut contexts) = (vec![seq], vec![context]);
+    for (at, &token) in emitted.iter().enumerate() {
+        let next = emitted.get(at + 1).copied().unwrap_or(pending);
+        let pinned = [next as i32];
+        let drawn = engine
+            .decode_standing(&mut seqs, &mut contexts, &[(SamplingParams::greedy(), &pinned[..])], None)
+            .unwrap_or_else(|e| panic!("{what}: the walk's round {at}: {e}"));
+        assert_eq!(drawn[0].0, token as i32, "{what}: the walk's round {at} consumed another token");
+        assert_eq!(seqs[0].pending_token(), Some(next as i32), "{what}: the walk's round {at} drew past its pin");
+    }
+    engine.dflash2_proposal_of(&seqs[0]).expect("the walked readout")
 }
 
 #[test]
@@ -250,19 +307,33 @@ fn the_program_feeds_the_drafter_while_it_reads_a_prompt_and_in_a_verify_round()
         };
         same_window(&mut engine, standing, &prompts[0], &emitted, "one-token rounds");
 
-        // The text: drafting off's, or apart at a near tie the prefill route rates.
+        // The text: drafting off's, or apart at a near tie the route that computed the picks rates
+        // (`near_tie_route`, GitHub #847): the prompt route on trellis experts, the writing route
+        // on NVFP4 ones.
         for (lane, ((prompt, a), b)) in prompts.iter().zip(&off).zip(&on).enumerate() {
             let Some(at) = a.iter().zip(b).position(|(x, y)| x != y) else {
                 assert_eq!(a.len(), b.len(), "lane {lane}: lengths");
                 continue;
             };
-            let mut text = prompt.clone();
-            text.extend_from_slice(&a[..at]);
-            let logits = engine.last_logits(&text).expect("near-tie probe");
+            let route = near_tie_route(engine.residency().classes(), at);
+            let logits = match route {
+                NearTieRoute::Prompt => {
+                    let mut text = prompt.clone();
+                    text.extend_from_slice(&a[..at]);
+                    engine.last_logits(&text)
+                }
+                NearTieRoute::Writing => engine.writing_logits(prompt, &a[..at]),
+            }
+            .unwrap_or_else(|e| panic!("near-tie probe on the {}: {e}", route.name()));
             let first = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let gap = logits[a[at] as usize] - logits[b[at] as usize];
-            let line =
-                format!("lane {lane}: diverges at {at}: off {} on {}, prefill gap {gap} (ulp {})", a[at], b[at], bf16_ulp(first));
+            let line = format!(
+                "lane {lane}: diverges at {at}: off {} on {}, {} gap {gap} (ulp {})",
+                a[at],
+                b[at],
+                route.name(),
+                bf16_ulp(first)
+            );
             println!("{line}");
             assert!(gap <= ignis_core::dflash2_reference::NEAR_TIE_ULPS * bf16_ulp(first), "{line}: past a near tie");
         }
@@ -308,8 +379,10 @@ fn ignis_proposes_the_reference_drafts_on_the_recorded_texts() {
     assert_eq!(reference.window, DRAFTS, "the reference proposes the drafter's block");
     // The drafter alone on the reference's inputs: its window holds the recorded taps of the 2,048
     // positions before each record's (the program's own are the other test's), in a load whose
-    // prefill chunk holds a whole window.
-    let Some(engine) = engine_with(1, 32_768, true, 2048) else { return };
+    // prefill chunk holds a whole window. On the trellis file whatever `IGNIS_TEST_QWEN4_EXPERTS`
+    // names: the drafter alone on recorded taps reads no routed expert.
+    let trellis = artifact_in(&ignis_core::flash_next::qwen4_dir());
+    let Some(engine) = load(&trellis, options(1, 32_768, true, 2048)) else { return };
     const WINDOW: usize = 2048;
     let width = 5 * 2048;
 
