@@ -40,16 +40,18 @@ def test_the_output_drive_is_checked_against_the_rest_of_the_run(tmp_path):
     assert convert.output_space(a, free=lambda p: rest + 5e9 - 10 ** 6 + 1) is None
 
 
-def test_a_run_takes_its_defaults_from_the_model_it_converts():
+def test_a_run_takes_its_defaults_from_the_model_it_converts(monkeypatch):
     import argparse
+    monkeypatch.setenv("IGNIS_QWEN4_DIR", "models/q4")
+    monkeypatch.delenv("IGNIS_FLASH_NEXT_DIR", raising=False)
     a = argparse.Namespace(model="qwen4-35b-a3b", out=None, layers=None, table_shards=None, budget=None,
                            table_cache=None)
     convert.resolve_model(a)
-    assert (a.out, a.layers, a.table_shards, a.budget) == ("F:/ai/models/Qwen4-35B-A3B-ignis", 40, 128, 3.0)
+    assert (a.out, a.layers, a.table_shards, a.budget) == ("models/q4", 40, 128, 3.0)
     assert 24e9 < convert.expected_output_bytes(a.layers, a.table_shards, a.ckpt) < 32e9
     b = argparse.Namespace(model="qwen3.8-flash-next", out=None, layers=2, table_shards=4, budget=3.0, table_cache="t")
     convert.resolve_model(b)
-    assert (b.out, b.layers, b.table_shards, b.budget) == ("F:/ai/models/Qwen3.8-Flash-Next-ignis", 2, 4, 3.0)
+    assert (b.out, b.layers, b.table_shards, b.budget) == ("<IGNIS_FLASH_NEXT_DIR unset>", 2, 4, 3.0)
 
 
 def test_the_table_cache_is_flash_nexts_alone():

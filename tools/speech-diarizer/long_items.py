@@ -93,7 +93,7 @@ def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("concat")
-    c.add_argument("--pool", required=True, help="H:/speech-study/nemotron-spike/data/voxpopuli_it")
+    c.add_argument("--pool", required=True, help="<study>/nemotron-spike/data/voxpopuli_it (IGNIS_SPEECH_STUDY)")
     c.add_argument("--speakers", required=True)
     c.add_argument("--out", required=True)
     s = sub.add_parser("squeeze")

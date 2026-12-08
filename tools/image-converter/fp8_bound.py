@@ -8,7 +8,7 @@ the source scale is fp32), (c) W re-encoded by the flash-next-converter `fp8.enc
 (codes * bf16 scale in fp32, no bf16 rounding of the product).
 Only the measured tensors' byte ranges are fetched (HTTP range requests, into RAM).
 
-    F:/ai/venvs/ignis-image/Scripts/python.exe tools/image-converter/fp8_bound.py [--lm-head]
+    "$IGNIS_IMAGE_PYTHON" tools/image-converter/fp8_bound.py [--lm-head]
 
 CPU and network only. --lm-head adds lm_head (~3.7 GB of traffic); the default stays ~1.5 GB.
 

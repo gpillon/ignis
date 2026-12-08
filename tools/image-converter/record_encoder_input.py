@@ -10,7 +10,7 @@ runs the processor and the text encoder; hooks on the encoder record its inputs 
 its rotary embedding reads (as record.py's `_Capture` does). So the template with N condition
 images, `drop_idx` and the mrope rule are diffusers' and transformers' own, not a copy of them.
 
-    F:/ai/venvs/ignis-image/Scripts/python.exe tools/image-converter/record_encoder_input.py \
+    "$IGNIS_IMAGE_PYTHON" tools/image-converter/record_encoder_input.py \
         [--snapshot SNAPSHOT_DIR] [--out crates/server/tests/fixtures/image_encoder_input.json]
 
 The fixture holds the processor's config (`image_processor`, as `processor_config.json` has it)
@@ -39,9 +39,7 @@ from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
-SNAPSHOT = os.environ.get(
-    "IGNIS_IMAGE_SNAPSHOT",
-    "F:/ai/models/hf/models--Qwen--Qwen-Image-2.1-Turbo/snapshots/fc13ba1986fcb905854dc8de2f52eee395f49b5b")
+SNAPSHOT = os.environ.get("IGNIS_IMAGE_SNAPSHOT") or "<IGNIS_IMAGE_SNAPSHOT unset>"  # local.mk.example
 OUT = os.path.join(REPO, "crates", "server", "tests", "fixtures", "image_encoder_input.json")
 
 # the real checkpoint's token ids, tiny everything else (test_record.py's, one layer and block)

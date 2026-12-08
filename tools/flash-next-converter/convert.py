@@ -137,7 +137,7 @@ def resolve_model(a):
     if (a.table_cache is None) == (a.ckpt is checkpoint.FLASH_NEXT):
         raise SystemExit("--table-cache is Flash-Next's n-gram table: its run needs it, and another model's "
                          "reads its own from the checkpoint")
-    a.out = a.out or f"F:/ai/models/{a.ckpt.repo.split('/')[1]}-ignis"
+    a.out = a.out or a.ckpt.out_dir()
     a.layers = a.layers or a.ckpt.geometry.layers
     a.table_shards = a.table_shards or a.ckpt.geometry.table_shards
     a.budget = a.budget or a.ckpt.budget
@@ -251,7 +251,8 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="convert (resumes by itself)")
     r.add_argument("--model", default="qwen3.8-flash-next", choices=("qwen3.8-flash-next", "qwen4-35b-a3b"))
-    r.add_argument("--out", default=None, help="default: F:/ai/models/<the checkpoint's name>-ignis")
+    r.add_argument("--out", default=None,
+                   help="default: the directory IGNIS_FLASH_NEXT_DIR or IGNIS_QWEN4_DIR names, the model's")
     r.add_argument("--ood-dir", required=True, help="the study's real/ood (corpus files, pinned by sha256)")
     r.add_argument("--windows-dir", required=True, help="the 27B KLD study's windows directory")
     r.add_argument("--table-cache", default=None,
@@ -265,7 +266,7 @@ def main(argv=None):
     r.add_argument("--budget", type=float, default=None,
                    help="mean bits per weight incl. scales (default: the checkpoint's, 2.5 on Flash-Next)")
     r.add_argument("--stop-file", default=None, help="checked before each layer: checkpoint and exit 75")
-    r.add_argument("--ckpt-dir", default="E:/flash-next-ckpt", help="the BF16 stream's checkpoint (~13.6 GB)")
+    r.add_argument("--ckpt-dir", required=True, help="the BF16 stream's checkpoint (~13.6 GB)")
     r.add_argument("--ckpt-small-dir", default=None, help="the other streams' checkpoint (~6.9 GB)")
     r.add_argument("--ckpt-every", type=int, default=3,
                    help="checkpoint every N layers (always after the last layer and on a stop)")

@@ -7,7 +7,7 @@ import pytest
 import container
 import inventory
 
-SERVED = "F:/ai/q38/ninfer-models/qwen3_8_27b_nvfp4full-v2.ninfer"
+SERVED = os.environ.get("IGNIS_ARTIFACT_27B") or "<IGNIS_ARTIFACT_27B unset>"  # local.mk.example
 
 
 def test_the_fixture_has_the_served_counts_at_reduced_widths():

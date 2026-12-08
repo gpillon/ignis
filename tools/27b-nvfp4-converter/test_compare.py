@@ -16,7 +16,7 @@ import inventory
 import recipe
 from conftest import ALL_FILES, G, bf16_parent, checkpoint_tensors, corrupt, decode_nvfp4, make_checkpoint
 
-NINFER = "F:/ai/q38/ninfer"
+NINFER = os.environ.get("IGNIS_NINFER_REFERENCE") or "<IGNIS_NINFER_REFERENCE unset>"  # ninfer's checkout, local.mk.example
 
 
 def test_the_tiers_partition_the_inventory_by_the_recipes_routes():

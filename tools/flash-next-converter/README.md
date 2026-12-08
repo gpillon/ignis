@@ -46,12 +46,12 @@ first. Then, from the repository root:
 
 ```
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/flash-next-converter/launch.ps1 `
-    -Out F:/ai/models/Qwen3.8-Flash-Next-ignis -LockOwner flash-next-convert `
-    -StopFile F:/ai/models/Qwen3.8-Flash-Next-ignis/STOP
+    -CkptDir <BF16 stream's checkpoint dir> -CkptSmallDir <other streams' checkpoint dir> `
+    -LockOwner flash-next-convert -StopFile <out>/STOP
 ```
 
-Defaults: `--prefetch 0` (RAM), the BF16 stream's checkpoint on `E:/flash-next-ckpt`, the
-other streams' on `C:/flash-next-ckpt-small`, the packer at `target/x86_64-pc-windows-msvc/release/ignis-artifact-pack.exe` (build it with `cargo build --release -p ignis-artifact --bin ignis-artifact-pack`).
+Defaults: `-Out` the directory `IGNIS_FLASH_NEXT_DIR` names and `-Python` the interpreter
+`IGNIS_FLASH_NEXT_PYTHON` names (`local.mk.example`), `--prefetch 0` (RAM), the packer at `target/x86_64-pc-windows-msvc/release/ignis-artifact-pack.exe` (build it with `cargo build --release -p ignis-artifact --bin ignis-artifact-pack`).
 
 - **Watch:** `convert.log` in `-Out` (one line per layer: time, RSS, VRAM peak, MoE dB beside
   run 6 / run 8, rates, K histogram); `convert.exit` appears when the pass ends.

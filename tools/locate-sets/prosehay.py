@@ -23,8 +23,8 @@ import random
 
 from common import nfc
 from prose import INSTRUCTION, classify, load
+from common import LOC, from_env
 
-LOC = "F:/ai/opencode/inference/.scratch/locate"
 
 
 def paragraph_lines(title, sentences):
@@ -40,7 +40,7 @@ def main():
     ap.add_argument("--per-window", type=int, default=6)
     ap.add_argument("--exclude", nargs="*", default=[], help="more manifests whose questions are not drawn")
     ap.add_argument("--tier-windows", nargs="*", default=[], help="tier:count overrides, e.g. 1000000:2")
-    ap.add_argument("--tokenizer", default="F:/ai/models/Qwen3.8-27B-nf4/tokenizer.json")
+    ap.add_argument("--tokenizer", **from_env("IGNIS_27B_TOKENIZER"))
     args = ap.parse_args()
     from tokenizers import Tokenizer
     tok = Tokenizer.from_file(args.tokenizer)

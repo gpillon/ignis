@@ -33,6 +33,7 @@ import long_rows as LR
 from zd_cache import key_features
 from zd_offline import zsum
 from zd_qtok import post
+from common import LOC
 
 K2 = 16
 
@@ -170,8 +171,8 @@ def main():
     ap.add_argument("--heads")
     ap.add_argument("--out")
     ap.add_argument("--report")
-    ap.add_argument("--raw", default="F:/ai/opencode/inference/.scratch/locate/zd/raw")
-    ap.add_argument("--control", default="F:/ai/opencode/inference/.scratch/locate/zd/control.json")
+    ap.add_argument("--raw", default=f"{LOC}/zd/raw")
+    ap.add_argument("--control", default=f"{LOC}/zd/control.json")
     ap.add_argument("--url", default="http://127.0.0.1:8000")
     args = ap.parse_args()
     if args.report:

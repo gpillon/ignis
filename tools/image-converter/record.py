@@ -29,7 +29,8 @@ checkpoint's values) and are upcast where they are used, which gives the arithme
 manifest.json; it prints RECORD DONE or RECORD FAILED at the end. `yardstick` (`run_yardstick`)
 runs both yardsticks against that recording, without recording it again, and writes the bound
 ignis is held to as thresholds.json (`write_bounds`), with a report; YARDSTICK DONE or FAILED.
-The default paths are the owner's layout (`ORACLE`, `ARTIFACT`).
+The default paths are the machine's (`ORACLE`, `ARTIFACT`: IGNIS_IMAGE_ORACLE, IGNIS_IMAGE_ARTIFACT,
+local.mk.example).
 
 The pipeline's decode tail (`decode_image`) and the hooks on its call (`_Capture`) are adapted
 from diffusers 0.41.0 pipeline_qwenimage21.py (Apache-2.0, (c) The HuggingFace Team).
@@ -52,9 +53,9 @@ import recipe
 import rowsplit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-# The owner's layout: the recordings beside the artifact
-ORACLE = "F:/ai/models/ignis-image-2.1-turbo/oracle"
-ARTIFACT = "F:/ai/models/ignis-image-2.1-turbo/ignis_image_2_1_turbo-v2.ninfer"
+# The machine's paths (local.mk.example): the recordings, and the artifact
+ORACLE = os.environ.get("IGNIS_IMAGE_ORACLE") or "<IGNIS_IMAGE_ORACLE unset>"
+ARTIFACT = os.environ.get("IGNIS_IMAGE_ARTIFACT") or "<IGNIS_IMAGE_ARTIFACT unset>"
 # The defaults `run`, `run_yardstick` and their flags share
 BLOCKS, BLOCK_STEPS = (0, 15, 31), (0, 1)
 FACTOR = 5.0                      # run's bf16-only thresholds: factor x the bf16 error

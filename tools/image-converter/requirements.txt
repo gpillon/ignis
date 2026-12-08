@@ -1,9 +1,10 @@
-# The image converter's and the recorder's venv (spec image-model/01; F:/ai/venvs/ignis-image).
+# The image converter's and the recorder's venv (spec image-model/01; its python is the one
+# IGNIS_IMAGE_PYTHON names, local.mk.example).
 #
-#   python -m venv F:/ai/venvs/ignis-image
-#   F:/ai/venvs/ignis-image/Scripts/python.exe -m pip install --no-cache-dir torch==2.13.0 --index-url https://download.pytorch.org/whl/cu130
-#   F:/ai/venvs/ignis-image/Scripts/python.exe -m pip install --no-cache-dir --no-deps torchvision==0.28.0 --index-url https://download.pytorch.org/whl/cu130
-#   F:/ai/venvs/ignis-image/Scripts/python.exe -m pip install --no-cache-dir -r tools/image-converter/requirements.txt
+#   python -m venv <venv>
+#   <venv>/Scripts/python.exe -m pip install --no-cache-dir torch==2.13.0 --index-url https://download.pytorch.org/whl/cu130
+#   <venv>/Scripts/python.exe -m pip install --no-cache-dir --no-deps torchvision==0.28.0 --index-url https://download.pytorch.org/whl/cu130
+#   <venv>/Scripts/python.exe -m pip install --no-cache-dir -r tools/image-converter/requirements.txt
 #
 # Never set TORCH_CUDA_ARCH_LIST in this venv. torch and torchvision come from the cu130 index (the
 # lines above); they are pinned here too so a plain `pip install -r` cannot move them.

@@ -13,7 +13,7 @@ speakers   the speakers' runs at one ghost-rule length, one segment per run of 8
 score      DER of every `<name>.rttm` in --hyp against `<name>.rttm` in --ref, pooled, at collar 0 and at 0.25 s
            each side of a reference boundary (pyannote.metrics' collar is the total width, so 0.5), overlap
            scored: the AMI check (acceptance 4). The twenty conversations take the finding's scorer instead,
-           H:/speech-study/nemotron-spike/scripts/score_der.py --hyp-dir DIR, which adds their label checks.
+           <study>/nemotron-spike/scripts/score_der.py --hyp-dir DIR (the study disk, IGNIS_SPEECH_STUDY), which adds their label checks.
 
 usage: python -I der.py nsc|speakers --probs DIR --geometry live|file [--ghost S] --out DIR
        python -I der.py score --ref DIR --hyp DIR

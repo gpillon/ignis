@@ -31,7 +31,7 @@ CATS = ["think", "prose", "tool-syntax", "tool-args", "edit/write"]
 def stop_ids():
     try:
         from tokenizers import Tokenizer
-        tok = Tokenizer.from_file("F:/ai/models/Qwen3.8-27B-nf4/tokenizer.json")
+        tok = Tokenizer.from_file(os.environ.get("IGNIS_27B_TOKENIZER") or "<IGNIS_27B_TOKENIZER unset>")
         return [tok.token_to_id("<|im_end|>"), tok.token_to_id("<|endoftext|>")]
     except Exception:
         return [IM_END, EOT]

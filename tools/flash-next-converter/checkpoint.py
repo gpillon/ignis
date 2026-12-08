@@ -65,7 +65,13 @@ class Checkpoint:
     geometry: Geometry        # the published config's, for what is planned before it is read
     shard_rows: int           # the rows of one part of the n-gram table
     budget: float             # the mean bits per weight its experts are allocated
+    directory: str            # the environment variable that names its converted model's directory
     compat: str = ""          # the folder the tokenizer and the chat template are published in
+
+    def out_dir(self):
+        """The converted model's directory: the one `directory` names (local.mk.example, GitHub #894),
+        or a path that names the variable and holds nothing."""
+        return os.environ.get(self.directory) or f"<{self.directory} unset>"
 
     def source(self, name):
         """The published path of the frontend file `name`."""
@@ -76,7 +82,7 @@ FLASH_NEXT = Checkpoint(
     slug="flash_next", name="qwen3.8-flash-next", repo="Qwen/Qwen3.8-Flash-Next", revision="de4b8e4d43b917e7706784d8bb445c9af86a3540",
     geometry=Geometry(layers=48, hidden=2560, streams=4, experts=512, experts_per_token=10, expert_width=640,
                       ngram_layer=1, row_dim=160, table_shards=128),
-    shard_rows=2_500_012, budget=2.5)
+    shard_rows=2_500_012, budget=2.5, directory="IGNIS_FLASH_NEXT_DIR")
 
 # At its root this model publishes its own tokenizer code and no tokenizer.json: `tokenizer-compat/` holds
 # the one the `tokenizers` crate reads, its config and the chat template.
@@ -84,7 +90,7 @@ QWEN4_35B_A3B = Checkpoint(
     slug="qwen4_35b_a3b", name="qwen4-35b-a3b", repo="Qwen/Qwen4-35B-A3B", revision="849378c8db0d4537b7c6731738147378729d8920",
     geometry=Geometry(layers=40, hidden=2048, streams=4, experts=256, experts_per_token=8, expert_width=512,
                       ngram_layer=1, row_dim=128, table_shards=128),
-    shard_rows=1_250_028, budget=3.0, compat="tokenizer-compat/")
+    shard_rows=1_250_028, budget=3.0, directory="IGNIS_QWEN4_DIR", compat="tokenizer-compat/")
 
 CHECKPOINTS = {c.name: c for c in (FLASH_NEXT, QWEN4_35B_A3B)}
 

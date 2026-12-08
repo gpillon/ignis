@@ -6,12 +6,13 @@
 #
 # Produces `$OutDir\record.exe` next to the FFmpeg DLLs it loads.
 param(
-    [string]$Ninfer = 'F:\ai\q38\ninfer',
+    [string]$Ninfer = $env:IGNIS_NINFER_REFERENCE,
     [string]$OutDir = (Join-Path $env:TEMP 'ignis-vision-recorder'),
     [string]$VcVars = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat',
     [string]$Cuda = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.1'
 )
 $ErrorActionPreference = 'Stop'
+if (-not $Ninfer) { throw "pass -Ninfer <the reference's checkout>, or set IGNIS_NINFER_REFERENCE (local.mk.example)" }
 
 $Build = Join-Path $Ninfer 'build-ninja'
 $Vcpkg = Join-Path $Build 'vcpkg_installed\x64-windows'

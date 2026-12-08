@@ -8,8 +8,8 @@ test holds ignis to. The publisher's code is not installed: its checkout is an a
 checked. Nothing here is the publisher's code; what it runs of it is named in the file's `producer`.
 
     python -I -B publisher_reference.py --specforge <checkout> --weights converted|original --out <file.json>
-        [--taps H:/qwen4-dflash2/taps] [--anchors-from H:/qwen4-dflash2/reference/fp64-oracle.json]
-        [--source H:/qwen4-dflash2/source] [--qwen4-dir F:/ai/models/Qwen4-35B-A3B-ignis] [--threads 4]
+        --taps <dump> --anchors-from <fp64-oracle.json> --source <publisher's files> --qwen4-dir <model dir>
+        [--threads 4]
 
 - **Config.** The published `config.json` is SpecForge's serving export, which its loader refuses; SpecForge's
   own decoder of such configs (`scripts/legacy_checkpoint`) reads it once the fields only the export writes are
@@ -42,7 +42,6 @@ SPECFORGE_COMMIT = "9d585d675ad21c83adb2a33b15d74dc0aba17d85"
 SOURCE_SHA256 = "50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d"
 FORMAT = "ignis-dflash2-reference-v1"
 CANDIDATES = 16
-QWEN4_DIR = "F:/ai/models/Qwen4-35B-A3B-ignis"
 MAIN_FILE = "qwen4_35b_a3b_trellis_3p0-v2.ninfer"
 DRAFTER_FILE = "qwen4_35b_a3b_dflash2_nvfp4-v2.ninfer"
 TOOLS = Path(__file__).resolve().parent.parent
@@ -371,10 +370,10 @@ def main(argv=None):
     parser.add_argument("--specforge", required=True, help="the SpecForge checkout at the pinned commit")
     parser.add_argument("--weights", required=True, choices=("converted", "original"))
     parser.add_argument("--out", required=True)
-    parser.add_argument("--taps", default="H:/qwen4-dflash2/taps")
-    parser.add_argument("--anchors-from", default="H:/qwen4-dflash2/reference/fp64-oracle.json")
-    parser.add_argument("--source", default="H:/qwen4-dflash2/source", help="the publisher's config.json and model.safetensors")
-    parser.add_argument("--qwen4-dir", default=QWEN4_DIR)
+    parser.add_argument("--taps", required=True, help="#813's dump (IGNIS_QWEN4_TEXTS)")
+    parser.add_argument("--anchors-from", required=True, help="a reference file (IGNIS_QWEN4_DFLASH2_REFERENCE)")
+    parser.add_argument("--source", required=True, help="the publisher's config.json and model.safetensors")
+    parser.add_argument("--qwen4-dir", required=True, help="Qwen4-35B-A3B's model directory (IGNIS_QWEN4_DIR)")
     parser.add_argument("--threads", type=int, default=4)
     args = parser.parse_args(argv)
 

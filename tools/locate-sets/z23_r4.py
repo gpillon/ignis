@@ -15,6 +15,7 @@ import random
 
 from common import content_stems, paraphrase_clean
 from r2set import BINS, STRIP, WORD, cost_of, cut
+from common import machine_path
 
 SEED = 20261100
 TIERS = ((100_000, 2), (200_000, 2), (1_000_000, 2))
@@ -27,7 +28,7 @@ def stream_of(path):
 
 def windows(args):
     from tokenizers import Tokenizer
-    tok = Tokenizer.from_file("F:/ai/models/Qwen3.8-27B-nf4/tokenizer.json")
+    tok = Tokenizer.from_file(machine_path("IGNIS_27B_TOKENIZER"))
     r = random.Random(SEED)
     stream = stream_of(args.timeline)
     cost = cost_of(tok, stream)

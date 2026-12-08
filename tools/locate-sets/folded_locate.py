@@ -21,6 +21,7 @@ import urllib.error
 import urllib.request
 
 import compress as C
+from common import LOC
 
 
 def post(url, body, timeout=1800):
@@ -83,7 +84,7 @@ def generate(url, lines, instruction):
             "content": content[:400]}
 
 
-ALPHABET = json.load(open("F:/ai/opencode/inference/.scratch/locate/dumps/C-hq.json", encoding="utf-8"))["alphabet"]
+ALPHABET = json.load(open(f"{LOC}/dumps/C-hq.json", encoding="utf-8"))["alphabet"]
 MAX_OPTIONS = 256
 
 

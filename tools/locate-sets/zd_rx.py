@@ -16,6 +16,7 @@ import os
 
 from common import content_stems
 from r2set import STRIP, cost_of
+from common import from_env
 
 
 def main():
@@ -24,7 +25,7 @@ def main():
     ap.add_argument("--windows", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--tokens", type=int, default=1_000_000)
-    ap.add_argument("--tokenizer", default="F:/ai/models/Qwen3.8-27B-nf4/tokenizer.json")
+    ap.add_argument("--tokenizer", **from_env("IGNIS_27B_TOKENIZER"))
     args = ap.parse_args()
     from tokenizers import Tokenizer
     tok = Tokenizer.from_file(args.tokenizer)

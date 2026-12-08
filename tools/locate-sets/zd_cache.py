@@ -27,9 +27,8 @@ import numpy as np
 
 import long_rows as LR
 from r2set import siblings
+from common import LOC
 
-LOC = "F:/ai/opencode/inference/.scratch/locate"
-WT = "F:/ai/opencode/.inference-qwen-worktrees/locate-long-context/.scratch"
 SERVED = json.load(open(f"{LOC}/phase0/vote-choice.json", encoding="utf-8"))["choice"]["method"]["heads"]
 
 
@@ -132,7 +131,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=f"{LOC}/zd/cache")
     ap.add_argument("--sets", nargs="+", default=["A", "B", "C", "D", "L2", "R", "R2"])
+    ap.add_argument("--long-context-scratch", help="the locate-long-context worktree's .scratch (sets R and R2)")
     args = ap.parse_args()
+    long_scratch = args.long_context_scratch
+    if long_scratch is None and {"R", "R2"} & set(args.sets):
+        ap.error("sets R and R2 need --long-context-scratch")
     os.makedirs(args.out, exist_ok=True)
     for s in args.sets:
         if s in "ABCD":
@@ -140,9 +143,9 @@ def main():
         elif s == "L2":
             rows = cache_long(s, f"{LOC}/long/L2/manifest.json", f"{LOC}/research/L2", [f"{LOC}/long/dumps2"])
         elif s == "R":
-            rows = cache_long(s, f"{WT}/prod/R/manifest.json", f"{LOC}/research/R", [f"{LOC}/long/dumps2"])
+            rows = cache_long(s, f"{long_scratch}/prod/R/manifest.json", f"{LOC}/research/R", [f"{LOC}/long/dumps2"])
         elif s == "R2":
-            rows = cache_long(s, f"{WT}/prod/R2/manifest.json", f"{LOC}/research/R2", [f"{LOC}/research/raw2"])
+            rows = cache_long(s, f"{long_scratch}/prod/R2/manifest.json", f"{LOC}/research/R2", [f"{LOC}/research/raw2"])
         with open(os.path.join(args.out, s + ".pkl"), "wb") as f:
             pickle.dump(rows, f, protocol=4)
         print(s, len(rows), "questions;", sum("Q" in r for r in rows), "with 384 heads;",

@@ -3,7 +3,7 @@
 # Weights: the checkpoint's bf16, upcast to fp32 per layer (as spec 01's recorder computes).
 # Writes layer_in.npy and layer00.npy .. layer35.npy, fp32 [tokens][4096]: the inputs of the GPU test's
 # per-layer diagnosis (IGNIS_IMAGE_ENCODER_LAYERS), which runs each layer from the previous one's file.
-#   F:/ai/venvs/ignis-image/Scripts/python.exe tools/image-converter/ref_layers.py #       <checkpoint snapshot> <oracle>/t2i <out dir>
+#   "$IGNIS_IMAGE_PYTHON" tools/image-converter/ref_layers.py #       <checkpoint snapshot> <oracle>/t2i <out dir>
 import json, sys, os, time
 import numpy as np, torch
 from safetensors import safe_open

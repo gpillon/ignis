@@ -3,7 +3,7 @@ pinned checkpoint's tokenizer, chat template and image config) with tiny diffuse
 transformers modules, CPU only. The tiny pipeline runs the same code as the real one, so the
 precision scheme, every recorded field and every trap are checked here; only the size, the device
 and the attention backend wait for the GPU run. The tests that need the pinned checkpoint skip
-without it (IGNIS_IMAGE_SNAPSHOT, default the owner's layout)."""
+without it (the snapshot directory IGNIS_IMAGE_SNAPSHOT names, local.mk.example)."""
 import inspect
 import json
 import os
@@ -16,9 +16,7 @@ from PIL import Image
 
 import record
 
-SNAPSHOT = os.environ.get(
-    "IGNIS_IMAGE_SNAPSHOT",
-    "F:/ai/models/hf/models--Qwen--Qwen-Image-2.1-Turbo/snapshots/fc13ba1986fcb905854dc8de2f52eee395f49b5b")
+SNAPSHOT = os.environ.get("IGNIS_IMAGE_SNAPSHOT") or "<IGNIS_IMAGE_SNAPSHOT unset>"  # local.mk.example
 
 # the real checkpoint's token ids, tiny everything else
 TEXT = dict(hidden_size=64, intermediate_size=128, num_hidden_layers=2, num_attention_heads=4,

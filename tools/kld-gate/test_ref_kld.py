@@ -53,10 +53,10 @@ def test_a_saved_reference_scores_a_dump_as_the_forward_it_was_saved_from(tmp_pa
         write_dump(dump / f"w{w:03d}.bin", torch.randn(len(ids), 8).to(torch.bfloat16).float().numpy())
     saved = str(tmp_path / "reference.pt")
 
-    ref_kld.save_hidden(saved, hidden, windows, {"ckpt": "H:/models/a-checkpoint", "overlay": None})
+    ref_kld.save_hidden(saved, hidden, windows, {"ckpt": "models/a-checkpoint", "overlay": None})
     loaded, reference = ref_kld.load_hidden(saved, windows)
 
-    assert reference == {"ckpt": "H:/models/a-checkpoint", "overlay": None}
+    assert reference == {"ckpt": "models/a-checkpoint", "overlay": None}
     assert ref_kld.score_windows(windows, meta, loaded, head, {"e": str(dump)}) == \
         ref_kld.score_windows(windows, meta, hidden, head, {"e": str(dump)})
 

@@ -68,11 +68,11 @@ gate/up/down of layer 60) and measured 2.659-2.663% (max 2.6626e-02); this encod
 F:/ai/venvs/ignis-image/Scripts/python.exe -m pytest tools/image-converter -q
 ```
 
-CPU only. A test that needs a file from the owner's layout skips without it; each path has an
-environment variable:
+CPU only. A test that needs a file only one machine holds skips without it; each path comes from
+its environment variable alone (`local.mk.example`):
 - the pinned checkpoint's processor, `IGNIS_IMAGE_SNAPSHOT` (`test_record.py` runs the recorder on
   a tiny checkpoint built around it);
-- the reference converter, `IGNIS_NINFER_SOURCE` (`F:/ai/q38/ninfer`);
+- the reference converter's checkout, `IGNIS_NINFER_REFERENCE`;
 - the 27B artifact, `IGNIS_ARTIFACT_27B`.
 
 The simulated-W8A8 tests pack a tiny artifact with the release packer and skip until it is built

@@ -51,6 +51,7 @@ import zipfile
 
 from common import content_stems, paraphrase_clean, rare_shared
 from r2set import BINS, STRIP, WORD, cost_of, cut
+from common import from_env
 
 SEED = 20261050
 ZENODO = "https://zenodo.org/records/8196385/files/{}?download=1"
@@ -298,7 +299,7 @@ def main():
     w = sub.add_parser("windows")
     w.add_argument("--timeline", required=True)
     w.add_argument("--loghub", required=True)
-    w.add_argument("--tokenizer", default="F:/ai/models/Qwen3.8-27B-nf4/tokenizer.json")
+    w.add_argument("--tokenizer", **from_env("IGNIS_27B_TOKENIZER"))
     w.add_argument("--out", required=True)
     s = sub.add_parser("show")
     s.add_argument("--windows", required=True)

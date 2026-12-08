@@ -27,6 +27,7 @@ from collections import Counter
 
 import numpy as np
 from scipy.optimize import minimize
+from common import LOC
 
 WORD = re.compile(r"[A-Za-z0-9_]+")
 KS = (1, 2, 4, 8, 16, 32, 64, 128)
@@ -210,7 +211,7 @@ def readings(r, served, logit=None, logit_kf=None):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--cache", default="F:/ai/opencode/inference/.scratch/locate/zd/cache")
+    ap.add_argument("--cache", default=f"{LOC}/zd/cache")
     ap.add_argument("--train", nargs="*", default=["A", "B", "L2", "R"])
     ap.add_argument("--test", nargs="+", default=["R2", "C", "D"])
     ap.add_argument("--lam", type=float, default=1.0)

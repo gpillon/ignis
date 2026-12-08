@@ -42,6 +42,7 @@ from zd_notfound import ask as ask_lines
 from zd_notfound import one as log_one
 from zd_offline import zsum
 from zd_qtok import post
+from common import LOC, from_env
 
 KINDS = ("employees", "tickets", "products")
 
@@ -363,14 +364,14 @@ def main():
     b.add_argument("--lengths", type=int, nargs="+", default=[1000, 2500])
     b.add_argument("--targets", type=int, default=5)
     b.add_argument("--absent", type=int, default=1)
-    b.add_argument("--tokenizer", default="F:/ai/models/Qwen3.8-27B-nf4/tokenizer.json")
+    b.add_argument("--tokenizer", **from_env("IGNIS_27B_TOKENIZER"))
     h = sub.add_parser("heads")
     h.add_argument("--set", required=True)
     h.add_argument("--heads", nargs="+", required=True)
     h.add_argument("--out", required=True)
     for p in (h,):
-        p.add_argument("--raw", default="F:/ai/opencode/inference/.scratch/locate/zd/raw")
-        p.add_argument("--control", default="F:/ai/opencode/inference/.scratch/locate/zd/control.json")
+        p.add_argument("--raw", default=f"{LOC}/zd/raw")
+        p.add_argument("--control", default=f"{LOC}/zd/control.json")
         p.add_argument("--url", default="http://127.0.0.1:8000")
     k = sub.add_parser("rank")
     k.add_argument("--set", required=True)
@@ -387,8 +388,8 @@ def main():
     l.add_argument("--set", required=True)
     l.add_argument("--heads", required=True)
     l.add_argument("--out", required=True)
-    l.add_argument("--raw", default="F:/ai/opencode/inference/.scratch/locate/zd/raw")
-    l.add_argument("--control", default="F:/ai/opencode/inference/.scratch/locate/zd/control.json")
+    l.add_argument("--raw", default=f"{LOC}/zd/raw")
+    l.add_argument("--control", default=f"{LOC}/zd/control.json")
     l.add_argument("--url", default="http://127.0.0.1:8000")
     p = sub.add_parser("report")
     p.add_argument("files", nargs="+")
@@ -397,9 +398,9 @@ def main():
     hw.add_argument("--heads", nargs="+", required=True)
     hw.add_argument("--out", required=True)
     hw.add_argument("--window", type=int, default=200_000)
-    hw.add_argument("--tokenizer", default="F:/ai/models/Qwen3.8-27B-nf4/tokenizer.json")
-    hw.add_argument("--raw", default="F:/ai/opencode/inference/.scratch/locate/zd/raw")
-    hw.add_argument("--control", default="F:/ai/opencode/inference/.scratch/locate/zd/control.json")
+    hw.add_argument("--tokenizer", **from_env("IGNIS_27B_TOKENIZER"))
+    hw.add_argument("--raw", default=f"{LOC}/zd/raw")
+    hw.add_argument("--control", default=f"{LOC}/zd/control.json")
     hw.add_argument("--url", default="http://127.0.0.1:8000")
     rw = sub.add_parser("rank-windows")
     rw.add_argument("--set", required=True)

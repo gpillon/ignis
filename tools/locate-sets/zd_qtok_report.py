@@ -13,6 +13,7 @@ import pickle
 import numpy as np
 
 from zd_offline import rank_of, vote_scores, zsum
+from common import LOC
 
 STOPWORD = set("which what line the a an of to in on for that this is was says say about there any".split())
 
@@ -21,7 +22,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--set", required=True)
     ap.add_argument("--dir", required=True)
-    ap.add_argument("--cache", default="F:/ai/opencode/inference/.scratch/locate/zd/cache")
+    ap.add_argument("--cache", default=f"{LOC}/zd/cache")
     ap.add_argument("--cache-set", default="R2")
     args = ap.parse_args()
     man = {q["id"]: q for q in json.load(open(os.path.join(args.set, "manifest.json"), encoding="utf-8"))["questions"]}

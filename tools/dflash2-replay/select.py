@@ -1,6 +1,6 @@
 """Pick the ~200 agent turns the DFlash2 acceptance replay walks (GitHub #267).
 
-Source: the copy-drafting dataset (F:/ai/opencode/inference/.scratch/copy-drafting-2026-09-24),
+Source: the copy-drafting dataset (the repository's .scratch/copy-drafting-2026-09-24),
 13,102 turns rendered with the artifact's chat template and tokenized with its tokenizer.
 
 Strata: source (A opencode #191 trace, complete bodies; B qwen-code main; C qwen-code
@@ -25,7 +25,7 @@ from collections import defaultdict
 
 import numpy as np
 
-DATA = "F:/ai/opencode/inference/.scratch/copy-drafting-2026-09-24/data"
+DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".scratch", "copy-drafting-2026-09-24", "data")
 SEED = 267
 PER_CELL = {("A", "think"): 25, ("A", "content"): 25,
             ("B", "think"): 38, ("B", "content"): 37,
