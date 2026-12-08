@@ -20,7 +20,7 @@
 //! as `zd_logpipe.py` reads it), `zd_offline.py` (`zsum`), `zd_windows.py`
 //! (`sub_windows`), `zd_records.py` (`cut`, `rank-windows`) and
 //! `zd_prose.py` (`rank`), and held to golden cases
-//! (`tools/locate-sets/golden22.py` → `crates/core/tests/locate_readings.rs`).
+//! (`tools/locate-sets/golden22.py` → `crates/core/tests/core_cpu/locate_readings.rs`).
 
 use std::ops::Range;
 

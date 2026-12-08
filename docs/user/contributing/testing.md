@@ -40,6 +40,16 @@ path written in the source: `make` exports the ones your `local.mk` sets
 ([Working with make](make.md)), and `cargo test` fails on a source that names one
 machine's path.
 
+From 0.12.0 a crate's CPU-only integration tests are one test executable,
+`crates/<crate>/tests/<crate>_cpu/`, each file a module its `main.rs` names
+(`mod <file>;`), so the crate links once instead of once a file; a new CPU
+test file goes there, and `cargo test -p <package> --test <crate>_cpu
+<file>::` runs one. A GPU test stays a file of its own in
+`crates/<crate>/tests/`, and so does a CPU test that cannot share a process
+with the others (one that installs or captures a `tracing` subscriber, or
+raises a signal): "Where tests live" in
+[`docs/agents/testing.md`](../../agents/testing.md) lists the reasons.
+
 `cargo test` also holds two things that are not Rust behaviour:
 
 - the vendored kernel subtree's integrity: a vendored file edited without a

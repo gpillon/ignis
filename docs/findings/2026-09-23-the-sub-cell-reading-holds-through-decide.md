@@ -14,7 +14,7 @@
   `crates/server/tests/decide_point_acceptance_gpu.rs` (the run),
   `crates/server/tests/attention_readout_gpu.rs` (leaf against tap),
   `crates/server/tests/attention_set_cost_gpu.rs` (cost),
-  `crates/core/tests/anchored_reading.rs` (the host rule against the
+  `crates/core/tests/core_cpu/anchored_reading.rs` (the host rule against the
   reference), `.scratch/subcell-264/acceptance/` (raw, on disk)
 - Superseded by: none
 - Summary: Spec 15's acceptance holds: reading inside the image cell takes the head box from 102 to 183 of 240 on 1024 px buttons and the point beats the chain on every set (236/240 against 211); `box` keeps the chain by default.

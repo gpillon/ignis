@@ -66,7 +66,7 @@ diverge, because the criterion is what differs between them. The evidence —
 the long part, the part worth reusing, the part that is 16K tokens when it is
 an image — sits *after* the thing that makes each question unique.
 
-Reproduced in `crates/server/tests/decide_wire.rs`
+Reproduced in `crates/server/tests/server_cpu/decide_wire.rs`
 (`text_evidence_leads_the_payload`): the assertion
 `text.find("evidence") < text.find("criterion")` fails against a `json!`-built
 payload and passes against an explicitly ordered one.

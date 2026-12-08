@@ -2,7 +2,7 @@
 # read: scripts/gpu-profile.ps1 and scripts/gpu-profile.sh refuse to start,
 # naming each one unset, before they build or take the card (GitHub #894).
 # A -Test / --test run checks only the ones its tests' sources name.
-# crates/server/tests/machine_paths.rs keeps this list to what those tests read.
+# crates/server/tests/server_cpu/machine_paths.rs keeps this list to what those tests read.
 IGNIS_ARTIFACT_27B
 IGNIS_ARTIFACT_27B_16G
 IGNIS_ARTIFACT_27B_12G

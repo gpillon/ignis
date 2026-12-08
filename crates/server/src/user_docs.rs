@@ -7,7 +7,7 @@
 //! Each page is read from the table the server itself runs on (the field
 //! table, `profile::built_in`, `Catalog::built_in`, `Metrics::render`,
 //! `api::openapi`, `config::help_text`), so it cannot describe a field,
-//! route or metric the binary does not have. `tests/user_docs_reference.rs`
+//! route or metric the binary does not have. `tests/server_cpu/user_docs_reference.rs`
 //! holds the committed pages equal to these renderings and rewrites them
 //! under `IGNIS_BLESS_USER_DOCS=1` (`make docs-reference`).
 

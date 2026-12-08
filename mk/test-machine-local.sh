@@ -3,14 +3,18 @@
 # GitHub #709).
 #
 #   bash mk/test-machine-local.sh [cargo flags]          build and run them
-#   bash mk/test-machine-local.sh --plan [cargo flags]   print the command, run nothing
+#   bash mk/test-machine-local.sh --plan [cargo flags]   print the commands, run nothing
 #
-# mk/machine-local-tests.txt lists the test targets that read a fixture only
+# mk/machine-local-tests.txt lists the test files that read a fixture only
 # the owner's machine holds; where it is absent they print a skip and pass, so
-# on CI they always skip. This runs every target listed there, and nothing
-# else, the way `cargo test` runs it: one `cargo test --workspace` with a
-# `--test` per target, as mk/test-shard.sh selects them, no `--ignored`, every
-# binary run even after one fails (`--no-fail-fast`). It runs once per
+# on CI they always skip. This runs every file listed there, and nothing
+# else, the way `cargo test` runs it: no `--ignored`, every binary run even
+# after one fails (`--no-fail-fast`). A file that is a target of its own runs
+# through one `cargo test --workspace` with a `--test` per target, as
+# mk/test-shard.sh selects them; a module of a crate's CPU suite
+# (`crates/<crate>/tests/<crate>_cpu/<file>.rs`, #895) through a second one,
+# with a `--test` per suite and each module's name (`<file>::`) as a filter,
+# so a suite runs the listed modules' tests and no other. It runs once per
 # release, on the owner's machine, on the commit the tag will name, before the
 # tag is pushed (docs/user/contributing/releases.md).
 #
@@ -34,33 +38,53 @@ cd "$(dirname "$0")/.."
 list=${IGNIS_MACHINE_LOCAL_LIST:-mk/machine-local-tests.txt}
 cargo=${CARGO:-cargo}
 
-tests=()
+tests=() suites=() filters=()
 while IFS= read -r line || [ -n "$line" ]; do
     line=${line%$'\r'}
     line=$(printf '%s' "$line" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
     case "$line" in
         "" | "#"* | "exempt "*) continue ;;
+        crates/*/tests/*/*.rs)
+            module=${line##*/} suite=${line%/*}
+            suite=${suite##*/}
+            case " ${suites[*]} " in *" $suite "*) ;; *) suites+=(--test "$suite") ;; esac
+            filters+=("${module%.rs}::") ;;
         *.rs) name=${line##*/}; tests+=(--test "${name%.rs}") ;;
-        *) echo "test-machine-local: $list: not a test target's path: $line" >&2; exit 2 ;;
+        *) echo "test-machine-local: $list: not a test file's path: $line" >&2; exit 2 ;;
     esac
 done <"$list"
-if [ ${#tests[@]} -eq 0 ]; then
-    echo "test-machine-local: $list lists no target" >&2
+if [ ${#tests[@]} -eq 0 ] && [ ${#filters[@]} -eq 0 ]; then
+    echo "test-machine-local: $list lists no test file" >&2
     exit 2
 fi
 
-command=("$cargo" test --workspace --no-fail-fast "$@" "${tests[@]}" -- --show-output)
+one=() two=()
+if [ ${#tests[@]} -gt 0 ]; then
+    one=("$cargo" test --workspace --no-fail-fast "$@" "${tests[@]}" -- --show-output)
+fi
+if [ ${#filters[@]} -gt 0 ]; then
+    two=("$cargo" test --workspace --no-fail-fast "$@" "${suites[@]}" -- --show-output "${filters[@]}")
+fi
 if [ "$plan" = 1 ]; then
-    echo "${command[*]}"
+    [ ${#one[@]} -eq 0 ] || echo "${one[*]}"
+    [ ${#two[@]} -eq 0 ] || echo "${two[*]}"
     exit 0
 fi
 
 unset IGNIS_TEST_CUDA
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
-echo "+ ${command[*]}"
-"${command[@]}" 2>&1 | tee "$log"
-status=${PIPESTATUS[0]}
+status=0
+run() {
+    echo "+ $*"
+    "$@" 2>&1 | tee -a "$log"
+    local code=${PIPESTATUS[0]}
+    if [ "$code" != 0 ] && [ "$status" = 0 ]; then
+        status=$code
+    fi
+}
+[ ${#one[@]} -eq 0 ] || run "${one[@]}"
+[ ${#two[@]} -eq 0 ] || run "${two[@]}"
 
 skips=$(grep -iE '^[[:space:]]*skip' "$log")
 if [ -n "$skips" ]; then

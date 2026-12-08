@@ -1,6 +1,6 @@
 //! The 27B shape the DFlash2 replay examples load at (GitHub #340), and the
 //! command-line flags that move it. Kernel-free, so its tests run on CPU
-//! (`tests/replay_shape.rs` includes this file); `replay_load.rs` plans and
+//! (`tests/runtime_cpu/replay_shape.rs` includes this file); `replay_load.rs` plans and
 //! loads it.
 //!
 //! The shape follows the artifact's body. The trellis one runs `rtx50-16gb`'s

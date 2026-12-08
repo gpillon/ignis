@@ -2,7 +2,7 @@
 
 One-off tooling that records the prompt text the reference chat template
 (ninfer `src/targets/qwen3_6/impl/frontend/chat_template.cpp`) renders for a
-small set of conversations, so `crates/artifact/tests/chat_render.rs` can hold
+small set of conversations, so `crates/artifact/tests/artifact_cpu/chat_render.rs` can hold
 ignis's minijinja render of the same messages to it byte for byte.
 
 The cases exist for the rendering prerequisite of cross-request state reuse
@@ -29,7 +29,7 @@ cargo run -p ignis-artifact --example dump_frontend -- $Artifact $Frontend
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/chat-render-fixtures/build.ps1
 & "$env:TEMP\ignis-chat-render-recorder\record.exe" $Frontend\chat_template.jinja `
   tools/chat-render-fixtures/cases.json crates/artifact/tests/fixtures/chat_render
-cargo test -p ignis-artifact --test chat_render
+cargo test -p ignis-artifact --test artifact_cpu chat_render::
 ```
 
 The recorder is fed the artifact's own `chat_template.jinja`, not a copy:

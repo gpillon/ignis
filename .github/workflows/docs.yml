@@ -18,12 +18,12 @@
 # older one builds and stops. A tag push alone builds nothing here: the
 # release run it starts is what deploys. docs/user/reference/ is generated
 # from the code and held equal to it by `cargo test`
-# (crates/server/tests/user_docs_reference.rs), which the release workflow
+# (crates/server/tests/server_cpu/user_docs_reference.rs), which the release workflow
 # runs on every code push; this workflow builds what is committed.
 #
 # A fork builds and never deploys (GitHub #495): the upload and the
 # deployment start their conditions with github.repository ==
-# 'gpillon/ignis', which crates/server/tests/fork_publishing.rs holds them
+# 'gpillon/ignis', which crates/server/tests/server_cpu/fork_publishing.rs holds them
 # to.
 
 name: docs
@@ -32,7 +32,7 @@ on:
   # The paths name every file outside docs/site that the site's tests read,
   # the root README among them (release-pins.test.mjs), so a change to one
   # runs the test that reads it (GitHub #835;
-  # crates/server/tests/docs_workflow.rs holds them to it).
+  # crates/server/tests/server_cpu/docs_workflow.rs holds them to it).
   push:
     branches: ["**"]
     paths:

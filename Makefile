@@ -533,7 +533,7 @@ docs-screenshots: $(DOCS_DEPS) $(WEB_DEPS) ## Retake the Playground's screenshot
 
 .PHONY: docs-reference
 docs-reference: ## Regenerate docs/user/reference/ from the code: fields, profiles, catalog, metrics, routes, CLI
-	IGNIS_BLESS_USER_DOCS=1 $(CARGO) test -p ignis-server --test user_docs_reference $(CARGO_TARGET)
+	IGNIS_BLESS_USER_DOCS=1 $(CARGO) test -p ignis-server --test server_cpu $(CARGO_TARGET) user_docs_reference::
 
 # The ADR and findings indexes, docs/adr/README.md and docs/findings/README.md,
 # are generated from each file's frontmatter and never edited by hand. The

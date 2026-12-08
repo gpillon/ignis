@@ -12,7 +12,7 @@ is `crates/artifact/src/qwen_image.rs`.
 
 | File | What it is |
 |---|---|
-| `convert.py` | The command: `run` (check, convert, pack) and `fixture` (a synthetic checkpoint and its work tree, for `crates/artifact/tests/qwen_image.rs`). |
+| `convert.py` | The command: `run` (check, convert, pack) and `fixture` (a synthetic checkpoint and its work tree, for `crates/artifact/tests/artifact_cpu/qwen_image.rs`). |
 | `pin.py`, `pin.json` | The accepted checkpoint: the revision, every file the converter reads with its size and sha256 (a safetensors file's is its LFS oid), every tensor with its dtype and shape. `check` refuses any difference, naming it. |
 | `recipe.py` | The tensor map: spec 01's encoding table, each checkpoint tensor's object name, encoding and stored shape. A tensor it does not name is refused. |
 | `fp8.py` | FP8 E4M3FN with a bf16 scale per row (`row-scale-v1`): a copy of `tools/flash-next-converter/fp8.py`, plus the round-trip error. |
@@ -77,7 +77,7 @@ its environment variable alone (`local.mk.example`):
 
 The simulated-W8A8 tests pack a tiny artifact with the release packer and skip until it is built
 (`cargo build --release -p ignis-artifact --bin ignis-artifact-pack`). The Rust side:
-`cargo test -p ignis-artifact --test qwen_image`.
+`cargo test -p ignis-artifact --test artifact_cpu qwen_image::`.
 
 The commands' default paths (`--out`, `--oracle`, `--artifact`) are the owner's layout, under
 `F:/ai/models/ignis-image-2.1-turbo/`.

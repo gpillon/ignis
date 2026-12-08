@@ -17,7 +17,7 @@
 //! `crates/server/tests/support/locate.rs`; phase B moved them here, and the
 //! calibration harness now reads them from the server. The prompt-pinning
 //! test holds the endpoint's bytes to the renders set D was dumped with
-//! (`crates/server/tests/decide_locate_prompt.rs`).
+//! (`crates/server/tests/server_cpu/decide_locate_prompt.rs`).
 
 use std::fmt;
 use std::ops::Range;

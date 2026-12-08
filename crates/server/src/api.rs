@@ -224,7 +224,7 @@ pub fn router(state: Arc<Server>) -> Router {
 /// This is the seam that keeps the reference honest: `routes!` registers a
 /// handler *and* its `#[utoipa::path]` entry in the same call, so a route
 /// cannot exist without its documentation entry, nor an entry without its
-/// route. `crates/server/tests/openapi_http.rs` asserts the resulting path
+/// route. `crates/server/tests/server_cpu/openapi_http.rs` asserts the resulting path
 /// set, which is what fails when a new route is added by `.route()` alone.
 ///
 /// `OPTIONS` is attached per path rather than through `routes!`: a CORS

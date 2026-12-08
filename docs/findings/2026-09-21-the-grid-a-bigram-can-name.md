@@ -6,7 +6,7 @@
 - Last verified: 2026-09-21
 - Scope: serving / decision readout primitives, answer alphabet, one-pass pointing
 - Topic: decide-pointing
-- Related: `crates/core/tests/grid_label_rectangle.rs`, `crates/core/src/decision.rs`,
+- Related: `crates/core/tests/core_cpu/grid_label_rectangle.rs`, `crates/core/src/decision.rs`,
   `docs/specs/decide/11-point-in-one-pass.md`, ADR 0034,
   `2026-09-19-constrained-digit-readout-points.md`,
   `2026-09-21-scalar-readout-legend-width.md`
@@ -15,7 +15,7 @@
 
 > **Archived.** Spec 11's E0 fired negative: no one-label grid is fine enough
 > to point, which closed the one-pass point through the vocabulary.
-> `crates/core/tests/grid_label_rectangle.rs` still measures the grid for any
+> `crates/core/tests/core_cpu/grid_label_rectangle.rs` still measures the grid for any
 > artifact.
 
 ## Question
@@ -41,7 +41,7 @@ How big is that grid?
 
 ## Evidence
 
-`crates/core/tests/grid_label_rectangle.rs`, against the real
+`crates/core/tests/core_cpu/grid_label_rectangle.rs`, against the real
 `qwen3_8_27b_nvfp4full-v2` artifact. No GPU, no materialization: a directory
 walk and the tokenizer's own round-trip, ~0.6 s.
 

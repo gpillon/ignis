@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B chat fixtures (GitHub #802, #803, #827)
 
-What `crates/server/tests/qwen4_chat_http.rs` holds ignis's chat encoder to, in
+What `crates/server/tests/server_cpu/qwen4_chat_http.rs` holds ignis's chat encoder to, in
 `crates/server/tests/fixtures/qwen4_chat/`:
 
 | File | What |

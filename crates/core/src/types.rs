@@ -396,7 +396,7 @@ impl RequestInput {
     /// a closed, empty think block after the generation opener with thinking
     /// off, so its decision prompts run four tokens past the opener and
     /// nothing reaches their end anyway
-    /// (`crates/server/tests/decide_prompt_tail.rs`). A template that *did*
+    /// (`crates/server/tests/server_cpu/decide_prompt_tail.rs`). A template that *did*
     /// stop at the opener would walk straight into the trap, and the trim is
     /// what means nobody has to check which kind they have.
     ///

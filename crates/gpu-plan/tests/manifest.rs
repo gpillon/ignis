@@ -61,6 +61,31 @@ fn tree() -> Tree {
     Tree { files, ignored, ctest_cmake: read(&root.join("kernel/tests/CMakeLists.txt")), sources }
 }
 
+/// A GPU test stays a file of its own under a crate's `tests/` (#895): the
+/// manifest lists it, and the profile runs it, as a test executable of its
+/// own. One `#[ignore]`d inside a crate's CPU suite (`tests/<crate>_cpu/`,
+/// the modules of one executable) would be neither listed nor run.
+#[test]
+fn no_cpu_suite_holds_an_ignored_test() {
+    let root = repo();
+    let mut files = BTreeSet::new();
+    walk(&root.join("crates"), "crates", &mut files);
+    let inside: Vec<&String> = files
+        .iter()
+        .filter(|path| {
+            let parts: Vec<&str> = path.split('/').collect();
+            parts.len() == 5 && parts[2] == "tests" && parts[3] == format!("{}_cpu", parts[1]) && path.ends_with(".rs")
+        })
+        .filter(|path| holds_an_ignored_test(&read(&root.join(path))))
+        .collect();
+    assert!(
+        inside.is_empty(),
+        "these modules of a CPU suite hold an #[ignore]d test: a GPU test (or another #[ignore]d one) is a file of its own \
+         under the crate's tests/, listed in mk/gpu-tests.txt (docs/agents/testing.md, \"Where tests live\"):\n  {}",
+        inside.iter().map(|path| path.as_str()).collect::<Vec<_>>().join("\n  ")
+    );
+}
+
 #[test]
 fn every_gpu_test_file_is_in_the_manifest_and_every_line_names_what_exists() {
     let manifest = parse(&read(&repo().join("mk/gpu-tests.txt"))).unwrap_or_else(|e| panic!("mk/gpu-tests.txt: {e}"));

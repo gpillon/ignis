@@ -15,7 +15,9 @@ owner's machine first asks whether a small committed fixture would let CI run
 it.
 
 - While working, run only the change's own tests: Rust ones through
-  `cargo test`'s filter (`cargo test -p <crate> --test <file> <name>`), GPU
+  `cargo test`'s filter (`cargo test -p <crate> --test <crate>_cpu
+  <file>::<name>` for a file of a crate's CPU suite, `--test <file> <name>`
+  for a file of its own, "Where tests live" below), GPU
   ones through the profile's single-test mode (below). The whole suite runs
   once, at the end, on CI: push the branch as `ci/<n>`, which needs no OK
   (`docs/agents/orchestrated-builds.md` for a spec's build).
@@ -37,10 +39,10 @@ it.
   on CI they are green and never run: they run for real once per release,
   on the owner's machine before the tag, through `make test-machine-local`
   (`docs/user/contributing/releases.md`), not at the end of a change. Their
-  targets are listed in `mk/machine-local-tests.txt`, and
-  `crates/server/tests/machine_local_tests.rs` fails on a target that is not
-  `cuda`-gated, prints a skip, and is neither listed nor exempt with its
-  reason (#709).
+  files are listed in `mk/machine-local-tests.txt`, and
+  `crates/server/tests/server_cpu/machine_local_tests.rs` fails on a test file
+  that is not `cuda`-gated, prints a skip, and is neither listed nor exempt
+  with its reason (#709).
 - **Exception — compute work: a skip is never green.** For anything on the
   forward pass (the kernel leaf, the step ABI, the program), a test that
   self-skips on a busy GPU or on a kernel error proves nothing; that pattern
@@ -486,8 +488,33 @@ skips the files it already ran green (`GPU_QUICK_SKIP`); a dry run first
 ## Where tests live
 
 - Unit tests: `#[cfg(test)]` modules, in the file they test.
-- Integration tests: `crates/<crate>/tests/`, one file per behavior,
-  named for what it verifies (cf. `real_artifact.rs`).
+- Integration tests: one file per behavior, named for what it verifies
+  (cf. `real_artifact.rs`), under `crates/<crate>/tests/`:
+  - **CPU-only, the default:** a module of the crate's CPU suite,
+    `crates/<crate>/tests/<crate>_cpu/<file>.rs`, with its `mod <file>;` line
+    in the suite's `main.rs` (GitHub #895). The suite is one test executable,
+    so the crate and its dependencies link once, not once a file; run one
+    file with `cargo test -p <package> --test <crate>_cpu <file>::`. The
+    shared support (`tests/support/`, `tests/common/`) is declared once in
+    `main.rs`, and a module reads it as `crate::<name>`
+    (`use crate::switch_support;`).
+  - **A file of its own** in `crates/<crate>/tests/`: a GPU test
+    (`#[ignore]`d, listed in `mk/gpu-tests.txt`; `cargo test -p
+    ignis-gpu-plan` fails on one inside a suite), and a CPU test that cannot
+    share a process with the suite's other tests, which run on parallel
+    threads beside it:
+    - it installs the process's `tracing` subscriber, or captures through a
+      scoped one (`set_default`, `with_default`): tracing caches a callsite's
+      interest process-wide, and a test of another file reaching the same
+      callsite with no subscriber can leave the capture empty;
+    - it acts on the process: a signal it raises (`stop_signal_unix.rs`), a
+      child that holds every descriptor the process has open
+      (`entry_lock_spawn.rs`), a kernel no other test may run beside
+      (`crates/speech/tests/avx2_gate.rs`);
+    - its file holds code gated on the `cuda` feature (`real_artifact.rs`,
+      `model_kind.rs`, `logging_startup_events.rs`, `image_weights_cpu.rs`):
+      moved into a suite, it would make the move a change that touches the
+      GPU ("Done means"), so it moves with the GPU tests' own grouping.
 
 ## Writing the tests
 
@@ -498,7 +525,7 @@ skips the files it already ran green (`GPU_QUICK_SKIP`); a dry run first
   file, so the test's own `skip_or_fail` branch decides). A new variable goes
   in `local.mk.example` and in `MACHINE_PATHS` (`mk/config.mk`), and in
   `mk/gpu-profile-paths.txt` when a GPU test reads it;
-  `crates/server/tests/machine_paths.rs` fails otherwise (GitHub #894).
+  `crates/server/tests/server_cpu/machine_paths.rs` fails otherwise (GitHub #894).
 - Logging on the prefill/decode path: the hotpath lint
   (`crates/logging/src/hotpath_lint.rs`) fails `cargo test` on an
   INFO-or-above `tracing` call or a raw `println!`/`eprintln!`/`print!` in
@@ -883,7 +910,7 @@ A kernel added to the sm_8x path joins the list in the same commit, with one lin
 in `mk/full-rate-kernels.txt`: its role (`mma` for a GEMM or band kernel, which
 must hold integer MMA, or `cuda` for a kernel that runs on the CUDA cores), its
 name without template arguments (every instantiation is held to the rule) and its
-source file. A test in `crates/server/tests/cuda_build_recipes.rs` fails when a
+source file. A test in `crates/server/tests/server_cpu/cuda_build_recipes.rs` fails when a
 file the list names declares a kernel it does not list, and when a listed kernel
 is not in its file. A kernel that predates the rule and stays as it is takes an
 `exempt` line whose comment names the issue that decided it, never a reason of

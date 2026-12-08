@@ -44,7 +44,7 @@ it. Python never writes the container.
 F:/ai/ngram-venv/Scripts/python.exe -m pytest tools/27b-16gb-converter -q
 ```
 
-The packer's side is `crates/artifact/tests/trellis_27b.rs`; it also binds the real artifact when it is
+The packer's side is `crates/artifact/tests/artifact_cpu/trellis_27b.rs`; it also binds the real artifact when it is
 on this machine.
 
 `test_reconstruction.py` runs the reconstruction-error step on the CPU, with stub torch, exllamav3

@@ -95,7 +95,7 @@ The committed image is `crates/bench/tests/fixtures/vision_ttft/screenshot.png`,
 a 1280x800 editor screenshot drawn by `tools/vision-ttft/screenshot.py`
 (deterministic; re-running it is a no-op). It sits on the 32-pixel grid, so it
 expands to 1,000 vision tokens and the cell is 1,027 tokens with the default
-question — `crates/bench/tests/ttft_image_real_frontend.rs` pins that against
+question — `crates/bench/tests/bench_cpu/ttft_image_real_frontend.rs` pins that against
 the real frontend.
 
 Cold in everything, like a text cell: each prompt (the warmup's too) starts

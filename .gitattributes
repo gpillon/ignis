@@ -33,7 +33,7 @@ crates/core/tests/fixtures/span_logits/*.txt text eol=lf
 # edit nothing to remove, so a test would check a catalog it never built.
 crates/server/tests/fixtures/catalog/*.yaml text eol=lf
 
-# The image converter's committed work tree (crates/artifact/tests/qwen_image.rs): each
+# The image converter's committed work tree (crates/artifact/tests/artifact_cpu/qwen_image.rs): each
 # unit's DONE pins the sha256 of its JSON files, so a CRLF checkout would break the pack.
 crates/artifact/tests/fixtures/qwen_image_work/** -text
 

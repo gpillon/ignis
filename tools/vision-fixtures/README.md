@@ -2,7 +2,7 @@
 
 One-off tooling that records what the reference processor (ninfer
 `targets/qwen3_6/impl/frontend/processor.cpp`) prepares for a small image set,
-so `crates/artifact/tests/vision_processor.rs` can hold ignis to it exactly:
+so `crates/artifact/tests/artifact_cpu/vision_processor.rs` can hold ignis to it exactly:
 token ids, token types, positions, `rope_delta`, grids, token spans, content
 digest, the SHA-256 of the packed BF16 patch rows, and the rewrite-checkpoint
 frontier. Each fixture also records the reference's decoded RGB8 digest, so a
@@ -28,7 +28,7 @@ python tools/vision-fixtures/make_images.py crates/artifact/tests/fixtures/visio
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/vision-fixtures/build.ps1
 & "$env:TEMP\ignis-vision-recorder\record.exe" $Frontend tools/vision-fixtures/cases.json `
   crates/artifact/tests/fixtures/vision/images crates/artifact/tests/fixtures/vision/expected
-cargo test -p ignis-artifact --test vision_processor
+cargo test -p ignis-artifact --test artifact_cpu vision_processor::
 ```
 
 `make_images.py` output depends on the Pillow version (recorded with 11.1.0);

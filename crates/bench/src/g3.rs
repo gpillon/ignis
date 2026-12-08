@@ -1198,7 +1198,7 @@ mod tests {
     /// A mock template: one token per whitespace-separated word, no
     /// header/footer overhead — so it matches [`MockEndpoint`]'s own
     /// prompt-token count exactly (a whitespace word count), the way
-    /// `tests/ttft_cell.rs`'s `WordTemplate` matches the in-process mock
+    /// `tests/bench_cpu/ttft_cell.rs`'s `WordTemplate` matches the in-process mock
     /// engine. Enough to exercise exact-length generation and the void
     /// rule without an artifact (ADR 0006).
     struct MockTemplate {

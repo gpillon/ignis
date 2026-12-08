@@ -5,7 +5,7 @@
 //! its own prime-sized range of the table. [`NgramHasher`] computes those row
 //! ids bit for bit as the checkpoint's modeling code does
 //! (`Qwen4ExpTextNGramEmbedding`, transformers), from the hash buffers the
-//! checkpoint stores; `crates/core/tests/ngram_hashing.rs` holds it to ids
+//! checkpoint stores; `crates/core/tests/core_cpu/ngram_hashing.rs` holds it to ids
 //! recorded from that code.
 //!
 //! The table itself (320M rows, INT4) never reaches the device or RAM whole:

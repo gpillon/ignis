@@ -6,7 +6,7 @@
 //!
 //! The output is exactly the reference processor's (ninfer
 //! `targets/qwen3_6/impl/frontend/processor.cpp`) on the same input, checked
-//! against fixtures recorded from it (`tests/vision_processor.rs`,
+//! against fixtures recorded from it (`tests/artifact_cpu/vision_processor.rs`,
 //! `tools/vision-fixtures`). The algorithm is the reference's step for step:
 //! decode to RGB8 ([`decode`]), smart resize and antialiased bicubic
 //! ([`resize`]), BF16 patch packing ([`patches`]), placeholder expansion and

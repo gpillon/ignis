@@ -8,7 +8,7 @@
 //! automaton but the JSON parser and the ECMA-262 pattern translation: its
 //! numbers are exact decimals of its own, and its formats are written from
 //! their RFCs, not from the grammar's regular expressions. Its verdicts are
-//! held to `jsonschema`'s on a corpus (`tests/tool_arguments.rs`).
+//! held to `jsonschema`'s on a corpus (`tests/grammar_cpu/tool_arguments.rs`).
 //!
 //! What it reads:
 //! - `type`, `enum`, `const`; an `integer` is a number written with neither a

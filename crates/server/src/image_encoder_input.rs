@@ -4,7 +4,7 @@
 //!
 //! [`EncoderFrontend`] is loaded once from the artifact and builds an
 //! [`EncoderInput`] per image job. Every step is the pipeline's, checked bit
-//! for bit (`tests/image_encoder_input.rs`) against the fixture
+//! for bit (`tests/server_cpu/image_encoder_input.rs`) against the fixture
 //! `tools/image-converter/record_encoder_input.py` records and spec 01's
 //! oracle:
 //! - **Tokens:** [`ImagePrompt`], the raw template.

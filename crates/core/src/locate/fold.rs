@@ -5,7 +5,7 @@
 //! Ported from `tools/locate-sets/compress.py` (`fold` with `values=True`,
 //! `summarize`, `level2`, `_common_affixes`) at the settings set R2 was
 //! judged with, and held to golden cases it writes
-//! (`tools/locate-sets/golden22.py` → `crates/core/tests/locate_fold.rs`).
+//! (`tools/locate-sets/golden22.py` → `crates/core/tests/core_cpu/locate_fold.rs`).
 //! Python's arithmetic is kept: lengths and cuts in code points, its
 //! whitespace (which counts `\x1c`-`\x1f` as whitespace where Rust's does
 //! not), its Unicode classes, and first-seen cluster order.

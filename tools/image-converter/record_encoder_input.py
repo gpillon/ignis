@@ -1,6 +1,6 @@
 """The CPU fixture of spec 03's front end (ACs 1, 2 and 6): what the pipeline hands its text
 encoder, recorded from the pipeline's own code on the pinned processor, without weights that
-matter. `crates/server/tests/image_encoder_input.rs` checks the server's tokenizer, template,
+matter. `crates/server/tests/server_cpu/image_encoder_input.rs` checks the server's tokenizer, template,
 image preprocessing and mrope positions against it.
 
 A `QwenImage21Pipeline` is built around the pinned checkpoint's processor and a tiny, seeded

@@ -558,7 +558,7 @@ def synthetic_cases(seed):
 
 
 def golden(args):
-    """Golden cases for the served vote (`crates/core/tests/locate_reading.rs`):
+    """Golden cases for the served vote (`crates/core/tests/core_cpu/locate_reading.rs`):
     real questions of a dump, read with the registered heads, and the
     synthetic edges."""
     choice = read_json(args.choice)["choice"]

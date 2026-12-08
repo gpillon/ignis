@@ -403,7 +403,7 @@ async fn reading_the_log_while_the_telemetry_consumer_is_still_draining_does_not
 /// channel, and `telemetry_task`'s `on_prefill_chunk`/`on_admitted` — not
 /// just `Telemetry`'s own methods called directly (see `telemetry.rs`'s
 /// unit tests for that). A 10-token prompt at a 4-token chunk width needs 3
-/// chunks (matches `crates/core/tests/interleaving.rs`'s
+/// chunks (matches `crates/core/tests/core_cpu/interleaving.rs`'s
 /// `a_long_prompt_is_split_into_chunk_wide_jobs`), so the `admitted` line
 /// this produces must show exactly that.
 #[tokio::test]

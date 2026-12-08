@@ -65,7 +65,7 @@ cargo run -p ignis-server --features cuda --example qwen4_kld -- --route verify 
 It prints `RESULT` lines per set and domain (positions, KLD, top-1, the
 conversion's own figure), a pooled line per set and one over every position.
 The writing route's CI case is the small model of
-`crates/bench/tests/flash_next_scorers.rs`, walked through mock rounds at one
+`crates/bench/tests/bench_cpu/flash_next_scorers.rs`, walked through mock rounds at one
 lane and at three, as the prompt route's is through a mock prefill.
 
 ## DFlash2 on against off

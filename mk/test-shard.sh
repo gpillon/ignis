@@ -8,8 +8,10 @@
 # each host, side by side. Almost all of a test leg's time is compiling, not
 # running: every workspace crate and every test binary is built again on every
 # push (rust-cache keeps only the dependencies), and the integration tests are
-# hundreds of binaries, each linked on its own. A shard builds and runs only
-# its part, so the shards split the compile as well as the run.
+# a binary per crate for its CPU suite (#895) beside one per GPU test file and
+# per CPU file that needs a process of its own, each linked on its own. A
+# shard builds and runs only its part, so the shards split the compile as
+# well as the run.
 #
 # A shard is `cargo test --workspace` with target flags, so cargo resolves
 # features for the whole workspace exactly as the unsharded command does
