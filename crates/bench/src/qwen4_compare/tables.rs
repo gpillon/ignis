@@ -12,9 +12,13 @@ pub(super) fn budget_drafting(record: &Record, build: usize) -> Option<Arm> {
 /// Everything the run says: what spoils it, which build is faster at what, and
 /// where the time goes.
 pub fn render(record: &Record) -> String {
-    let mut out = format!("Qwen4-35B-A3B, {} to {}\n{}\n", record.started_at, record.finished_at, record.artifact);
+    // GitHub #850: a build on an artifact of its own is named with it.
+    let own = record.builds.iter().any(|b| b.artifact(record) != record.artifact);
+    let artifact = if own { "Each build on its own artifact." } else { record.artifact.as_str() };
+    let mut out = format!("Qwen4-35B-A3B, {} to {}\n{artifact}\n", record.started_at, record.finished_at);
     for build in &record.builds {
-        out.push_str(&format!("{}: {}\n", build.name, build.server));
+        let on = if own { format!(", on {}", build.artifact(record)) } else { String::new() };
+        out.push_str(&format!("{}: {}{on}\n", build.name, build.server));
     }
     out.push_str(if record.simulated_16gb { "A 16 GB card, simulated by a VRAM budget.\n" } else { "The whole card.\n" });
     match &record.agent_requests {
@@ -47,6 +51,7 @@ pub fn render(record: &Record) -> String {
         out.push_str(&answer_lines(record, arm));
         out.push_str(&extra_section(record, arm));
     }
+    out.push_str(&room_section(record));
     if !rows.is_empty() {
         out.push_str(&format!("\nn-gram rows in RAM, by start:\n{rows}"));
     }
@@ -91,6 +96,87 @@ fn ngram_lines(record: &Record) -> String {
             (all > 0).then(|| format!("- {}: {}\n", build.name, if rows.len() == 1 { format!("{all} starts, {}", rows[0]) } else { rows.join(", then ") }))
         })
         .collect()
+}
+
+/// GitHub #850: the room each build's loads planned for conversations, by way
+/// of drafting (a drafter's weights take their share): the KV pool's tokens,
+/// a build's starts in order where they differ, held against the baseline as
+/// the figures are (and a build with the speed options on against the build it
+/// is of); the expert cache, and any context a load lowered. Empty where no
+/// start's load said.
+fn room_section(record: &Record) -> String {
+    let mut arms: Vec<Arm> = record.starts.iter().filter(|s| s.room.is_some()).map(Start::arm).collect();
+    if arms.is_empty() {
+        return String::new();
+    }
+    arms.sort_unstable();
+    arms.dedup();
+    let names: Vec<&str> = record.builds.iter().map(|b| b.name.as_str()).collect();
+    let against: Vec<(usize, usize)> = (1..names.len()).map(|b| (b, record.builds[b].speed_options_of.unwrap_or(0))).collect();
+    let mut out = "\n## Room for conversations\n\nThe KV pool each load planned, in tokens: a build's starts in order where they differ.\n\n| drafting |".to_string();
+    names.iter().for_each(|name| out.push_str(&format!(" {name} |")));
+    against.iter().for_each(|&(b, of)| out.push_str(&format!(" {} against {} |", names[b], names[of])));
+    out.push_str(&format!("\n|---|{}\n", "--:|".repeat(names.len() + against.len())));
+    for arm in arms {
+        let tokens: Vec<Vec<u64>> = (0..names.len())
+            .map(|b| record.starts.iter().filter(|s| s.build == b && s.arm() == arm).filter_map(|s| s.room.as_ref()).map(|r| r.kv_pool_tokens).collect())
+            .collect();
+        out.push_str(&format!("| {} |", arm.name()));
+        for of_build in &tokens {
+            out.push_str(&format!(" {} |", if of_build.is_empty() { "-".to_string() } else { each_or_one(of_build, |&t| grouped(t)) }));
+        }
+        let mean = |values: &[u64]| (!values.is_empty()).then(|| values.iter().sum::<u64>() as f64 / values.len() as f64);
+        for &(b, of) in &against {
+            out.push_str(&match (mean(&tokens[b]), mean(&tokens[of])) {
+                (Some(new), Some(base)) if base > 0.0 => format!(" {:+.1}% |", 100.0 * (new / base - 1.0)),
+                _ => " - |".to_string(),
+            });
+        }
+        out.push('\n');
+    }
+    let caches: Vec<String> = record
+        .builds
+        .iter()
+        .enumerate()
+        .filter_map(|(b, build)| {
+            let bytes: Vec<u64> = record.starts.iter().filter(|s| s.build == b).filter_map(|s| s.room.as_ref()).map(|r| r.expert_cache_bytes).collect();
+            (!bytes.is_empty()).then(|| format!("{} {}", build.name, each_or_one(&bytes, |&b| format!("{:.2} GB", b as f64 / 1e9))))
+        })
+        .collect();
+    out.push_str(&format!("\nThe expert cache in VRAM: {}.\n", caches.join("; ")));
+    for (b, build) in record.builds.iter().enumerate() {
+        let mut turns: BTreeMap<Arm, usize> = BTreeMap::new();
+        for start in record.starts.iter().filter(|s| s.build == b) {
+            let turn = turns.entry(start.arm()).or_default();
+            *turn += 1;
+            if let Some(room) = start.room.as_ref().filter(|r| !r.adapted.is_empty()) {
+                out.push_str(&format!("{}, {}, its start {turn}: the load adapted {}.\n", build.name, start.arm().name(), room.adapted));
+            }
+        }
+    }
+    out
+}
+
+/// `values` shown one by one, `/` between, or once where they are all one.
+fn each_or_one<T: PartialEq>(values: &[T], show: impl Fn(&T) -> String) -> String {
+    if values.windows(2).all(|w| w[0] == w[1]) {
+        values.first().map_or_else(String::new, &show)
+    } else {
+        values.iter().map(show).collect::<Vec<_>>().join(" / ")
+    }
+}
+
+/// `n` with its thousands apart: 1,003,520.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 fn voids(record: &Record) -> BTreeSet<String> {

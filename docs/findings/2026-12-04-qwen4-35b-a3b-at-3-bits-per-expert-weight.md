@@ -9,7 +9,7 @@
 - Topic: flash-next
 - Related: [GitHub #796](https://github.com/gpillon/ignis/issues/796), [GitHub #801](https://github.com/gpillon/ignis/issues/801),
   [GitHub #804](https://github.com/gpillon/ignis/issues/804),
-  [ADR 0108](../adr/0108-qwen4-35b-a3bs-experts-are-trellis-coded-at-3-bits-one-artifact-for-every-card.md)
+  [ADR 0108](../adr/0108-qwen4-35b-a3bs-experts-are-trellis-at-3-bits-on-every-card-and-nvfp4-in-a-second-file-on-blackwell-cards-of-32-gb-and-more.md)
 - Superseded by: none
 - Summary: Qwen4-35B-A3B trellis-coded at 3.0 bits: MMLU-Pro proxy 58.7% against the original's 58.0%, KLD 0.02 (chat) to 0.23 nats (Japanese), and ignis on an RTX 5090 adds nothing to it on BF16 KV; 14.3 GiB of weights in VRAM
 
