@@ -161,9 +161,12 @@ check_environment() {
 # (GitHub #135).
 cpu_oracle_test="gqa_and_gdn_references_cover_two_tokens"
 
-# The `--ignored` tests of ignis-server that touch no GPU, which the sweep
-# skips by name too. The same list is in scripts/gpu-profile.ps1: each binary
-# has a test that its leg's name is listed there, so keep the two equal.
+# The `--ignored` tests that touch no GPU, which the sweep skips by name too:
+# ignis-server's speech legs on the CPU and ignis-artifact's hash of the
+# Flash-Next artifact's expert bytes, which runs after each conversion or pack
+# of it instead (GitHub #901). The same list is in scripts/gpu-profile.ps1:
+# each binary has a test that its leg's name is listed there, so keep the two
+# equal.
 not_gpu_legs=(
     the_eleven_dictations_through_the_real_route_at_real_time_pace
     the_smallest_speech_entry_downloads_and_verifies_against_its_pins
@@ -171,6 +174,7 @@ not_gpu_legs=(
     the_diarizer_keeps_up_with_a_conversation_at_real_time_pace
     every_item_of_the_conversations_sends_its_text_whole_at_its_end
     a_long_monologue_keeps_its_live_text_with_speakers_on
+    real_flash_next_expert_bytes_are_the_converters
 )
 
 # Stage 3's cargo flags, which --test shares (each is explained at stage 3
@@ -472,7 +476,7 @@ if [ "$skip_cargo" = 0 ]; then
 
     # --test-threads=1: one GPU-gated binary's tests must not load the artifact
     # concurrently onto the one card (ADR 0006, GitHub #75). --skip: the CPU
-    # oracle ran above, and the server's non-GPU legs are not GPU tests.
+    # oracle ran above, and the not-GPU legs (not_gpu_legs) are not GPU tests.
     # --nocapture: the sweep's diagnostics are its point. --exclude
     # ignis-speech: its ignored tests are CPU legs on the study disk (spec
     # speech/01). --no-fail-fast: one failing binary must not hide every GPU

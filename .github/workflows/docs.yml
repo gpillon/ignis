@@ -10,9 +10,20 @@
 #                         at the tag, and its Changelog section (read from the
 #                         GitHub releases at build time) carries the release.
 #   a release edited      the notes written by hand after publishing: the
-#                         newest release's tag is built and deployed again.
+#                         newest release's tag is built and deployed again,
+#                         through a dispatch on the default branch (below).
 #   workflow_dispatch     built and deployed from the chosen ref: a fix
-#                         between releases.
+#                         between releases. With the `tag` input, that tag
+#                         is built and deployed, its links out at the tag.
+#
+# A run on a tag never deploys (GitHub #902). deploy-pages names a deployment
+# by the run's commit (GITHUB_SHA, its pages_build_version, which it takes
+# from nowhere else). A release edit's run is on the tag, whose commit the
+# release run's end had deployed, and Pages went on serving that first
+# artifact; a run on main deploying the same commit replaced it. So a run on
+# a tag, a release event's or a dispatch from a tag, builds and then
+# dispatches this workflow on the default branch with the tag, and that run
+# deploys it.
 #
 # Only the newest v*.*.* release is ever deployed: a re-run or an edit of an
 # older one builds and stops. A tag push alone builds nothing here: the
@@ -21,10 +32,10 @@
 # (crates/server/tests/server_cpu/user_docs_reference.rs), which the release workflow
 # runs on every code push; this workflow builds what is committed.
 #
-# A fork builds and never deploys (GitHub #495): the upload and the
-# deployment start their conditions with github.repository ==
-# 'gpillon/ignis', which crates/server/tests/server_cpu/fork_publishing.rs holds them
-# to.
+# A fork builds and never deploys (GitHub #495): the upload, the deployment
+# and the dispatch start their conditions with github.repository ==
+# 'gpillon/ignis', which crates/server/tests/server_cpu/fork_publishing.rs holds
+# the first two to and docs_workflow.rs the dispatch.
 
 name: docs
 
@@ -56,6 +67,11 @@ on:
   release:
     types: [published, edited]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: A release tag (vX.Y.Z) to build and deploy instead of the chosen ref
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -78,11 +94,13 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       deploy: ${{ steps.target.outputs.deploy }}
+      ref: ${{ steps.target.outputs.ref }}
     steps:
       - uses: actions/checkout@v4
         with:
-          # A release run's tag commit; every other event checks out its own ref.
-          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || '' }}
+          # A release run's tag commit, a dispatch's `tag`; every other event
+          # checks out its own ref.
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || inputs.tag || '' }}
           # Each page's "last updated" date is its file's last commit, and the
           # newest release is read from the tags.
           fetch-depth: 0
@@ -94,13 +112,14 @@ jobs:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
           PRERELEASE: ${{ github.event.release.prerelease }}
           REF_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           # A release tag is vX.Y.Z; a -rc tag would sort above its release.
           newest=$(git tag -l 'v*.*.*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1)
           case "$EVENT" in
             workflow_run) tag=$RUN_TAG; deploy=$([ "$tag" = "$newest" ] && echo true || echo false) ;;
             release) tag=$RELEASE_TAG; deploy=$([ "$PRERELEASE" != true ] && [ "$tag" = "$newest" ] && echo true || echo false) ;;
-            workflow_dispatch) tag=$REF_TAG; deploy=true ;;
+            workflow_dispatch) tag=${INPUT_TAG:-$REF_TAG}; deploy=true ;;
             *) tag=$REF_TAG; deploy=false ;;
           esac
           echo "ref=${tag:-main}" >> "$GITHUB_OUTPUT"
@@ -125,14 +144,14 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: npm run build
       - name: Upload the site
-        if: github.repository == 'gpillon/ignis' && steps.target.outputs.deploy == 'true'
+        if: github.repository == 'gpillon/ignis' && steps.target.outputs.deploy == 'true' && github.ref_type != 'tag'
         uses: actions/upload-pages-artifact@v3
         with:
           path: docs/site/dist
 
   deploy:
     needs: build
-    if: github.repository == 'gpillon/ignis' && needs.build.outputs.deploy == 'true'
+    if: github.repository == 'gpillon/ignis' && needs.build.outputs.deploy == 'true' && github.ref_type != 'tag'
     runs-on: ubuntu-latest
     permissions:
       pages: write
@@ -143,3 +162,22 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@v4
+
+  # A run on a tag deploys through a run on the default branch (GitHub #902,
+  # above): a workflow_dispatch from GITHUB_TOKEN starts a run, where its
+  # other events start none. The dispatched run waits for this one in the
+  # `deploy` concurrency group and reads the release notes when it builds.
+  redispatch:
+    needs: build
+    if: github.repository == 'gpillon/ignis' && needs.build.outputs.deploy == 'true' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Deploy the tag from the default branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+          TAG: ${{ needs.build.outputs.ref }}
+        run: gh workflow run docs.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH" -f tag="$TAG"

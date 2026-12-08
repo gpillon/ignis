@@ -13,6 +13,8 @@
 
 #![cfg(feature = "cuda")]
 
+#[path = "support/plan_budget.rs"]
+mod plan_budget;
 
 use ignis_artifact::packer::ARTIFACT_FILE_NAME;
 use ignis_artifact::machine_path;
@@ -227,7 +229,10 @@ fn vram_plan_only(path: &std::path::Path, shape: EngineShape) -> Option<serde_js
 /// (GitHub #604): a cold plan's budget starts from the free memory before the
 /// context, a reload's, with no per-process figure to add back (WDDM), from a
 /// later free reading and the context as measured, and the two differ by the
-/// measurement's jitter.
+/// measurement's jitter. Each plan's budget reads the card's free memory too,
+/// and on a shared card that reading moves between the two plans, so the two
+/// budgets are one within [`plan_budget::BUDGET_JITTER_BYTES`], not to the
+/// byte (#896).
 #[test]
 #[ignore = "GPU profile only: the real Flash-Next artifact"]
 fn under_rtx5090_flash_next_prefills_8192_a_chunk_and_keeps_15_gib_of_expert_cache() {
@@ -258,7 +263,11 @@ fn under_rtx5090_flash_next_prefills_8192_a_chunk_and_keeps_15_gib_of_expert_cac
     let cache = |plan: &serde_json::Value| plan["expert_cache_bytes"].as_u64().unwrap();
     let cost = cache(&narrow) - cache(&wide);
     println!("the 8,192-token chunk costs the expert cache {cost} bytes ({:.2} GiB) against 1,024", cost as f64 / (1u64 << 30) as f64);
-    assert_eq!(wide["budget_bytes"], narrow["budget_bytes"], "one card, one budget");
+    let budget = |plan: &serde_json::Value| plan["budget_bytes"].as_u64().unwrap();
+    println!("budgets: {} bytes at 8192, {} at 1024", budget(&wide), budget(&narrow));
+    if let Some(reason) = plan_budget::apart(budget(&wide), budget(&narrow)) {
+        panic!("{reason}");
+    }
     assert!(cost <= CACHE_ROOM_ABOVE_THE_FLOOR, "the profile's 16.6 GiB less {cost} bytes is below 15 GiB");
 }
 
