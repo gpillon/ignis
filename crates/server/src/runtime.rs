@@ -1386,6 +1386,18 @@ impl ExpertSplitLine {
     }
 }
 
+/// Whether a load logs `ignis.runtime.flash_next_pinned_experts` (GitHub
+/// #857): where a pinned hot set's bytes were asked, whatever it pinned (none
+/// on a device-only load, which it says), and where the LRU's split fixed
+/// some; an LRU that took the whole cache, or a device-only load, is as quiet
+/// as a load that fixes none.
+pub fn logs_pinned_experts(split: ignis_core::residency::ExpertSplit, pinned: &ignis_core::residency::PinnedExperts) -> bool {
+    match split {
+        ignis_core::residency::ExpertSplit::Fixed(bytes) => bytes > 0,
+        ignis_core::residency::ExpertSplit::Lru(_) => !pinned.is_empty(),
+    }
+}
+
 /// `ignis.runtime.flash_next_pinned_experts` (GitHub #329 item 12, #857): a load
 /// whose split fixes a part (`--vram-pinned-expert-bytes` or
 /// `--vram-expert-lru-bytes`) says what it pinned -- the bytes the host pool
@@ -2332,9 +2344,8 @@ pub(crate) fn flash_next_load(
     // pool the load fills; refused here, before anything loads, when a
     // pinned hot set cannot leave every class its widest decode step (the
     // load names where its bytes were set). The pins are logged when a
-    // pinned hot set's bytes were asked, or when the LRU's split an offloaded
-    // load, so a load that fixes none logs what it did before, and a
-    // device-only one ignores a profile's LRU bytes quietly.
+    // pinned hot set's bytes were asked, or where the LRU's split fixed some
+    // ([`logs_pinned_experts`]).
     let load_pools = residency_pools(&options, &cat, &traffic).map_err(|refused| match refused {
         PoolsRefused::Pin(refusal) => FlashNextLoadError::PinnedExperts(refusal),
         split => FlashNextLoadError::Other(split.to_string()),
@@ -2362,8 +2373,7 @@ pub(crate) fn flash_next_load(
         shape.vision,
         &expert_context,
     );
-    let lru_split = matches!(shape.expert_split, ignis_core::residency::ExpertSplit::Lru(_));
-    if shape.expert_split.fixes_any() && !(lru_split && every_expert_resident) {
+    if logs_pinned_experts(shape.expert_split, &load_pools.pinned) {
         log_flash_next_pinned_experts(shape.expert_split, &load_pools.pinned, &load_pools.cache, every_expert_resident);
     }
     log_flash_next_expert_rebalance(ignis_core::flash_next::rebalance_settings(&options, &cat));
@@ -4287,6 +4297,22 @@ mod tests {
         assert_eq!(field("expert_pool_bytes"), 11_130_058_240u64);
         let field = event_of(ModelFamily::FlashNext, &plan_at(31 << 30));
         assert_eq!((field("expert_split"), field("expert_fixed_bytes")), ("pinned_expert_bytes 0".into(), 0.into()));
+    }
+
+    /// GitHub #857: a pinned hot set's bytes asked log what the load pinned,
+    /// none on a device-only load; the LRU's split logs only a fixed part it
+    /// made, so an LRU that took the whole cache (`rtx-16gb`'s, `rtx-12gb`'s)
+    /// or a device-only load stays as quiet as a load that fixes none.
+    #[test]
+    fn a_load_logs_its_pins_where_it_asked_for_some_or_the_lru_left_some() {
+        use ignis_core::residency::{ExpertSplit, PinnedExperts, Projection, ProjectionId};
+        let none = PinnedExperts::default();
+        let some = PinnedExperts { projections: Projection::ALL.map(|p| ProjectionId::new(0, 6, p)).to_vec(), per_class: [1, 0, 0, 0, 1, 0, 0, 0], bytes: 300 };
+        assert!(!logs_pinned_experts(ExpertSplit::Fixed(0), &none));
+        assert!(logs_pinned_experts(ExpertSplit::Fixed(2 << 30), &none), "asked: it says it pinned nothing");
+        assert!(logs_pinned_experts(ExpertSplit::Fixed(2 << 30), &some));
+        assert!(!logs_pinned_experts(ExpertSplit::Lru(12 << 30), &none), "the whole cache the LRU's");
+        assert!(logs_pinned_experts(ExpertSplit::Lru(4 << 30), &some));
     }
 
     /// GitHub #857: an offloaded load's split is its pools' fixed part and

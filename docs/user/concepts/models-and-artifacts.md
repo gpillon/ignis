@@ -289,9 +289,10 @@ On any other card a start takes the built-in defaults: a context of 40,960 token
 so its companion is needed there as under `rtx5090`
 ([profiles](profiles.md#rtx-16gb)).
 On a card that cannot hold every expert, the rest sit in host RAM and stream,
-as Flash-Next's do: its expert cache is a fixed part with no copy in RAM and
-an LRU, split by the profile's LRU bytes, and a cache below its own floor,
-4 GiB (provisional), is refused
+as Flash-Next's do: the profile's LRU bytes split its expert cache into an
+LRU and a fixed part with no copy in RAM, none on a 12 or 16 GB card, whose
+whole cache is the LRU, and a cache below its own floor, 4 GiB (provisional),
+is refused
 ([host RAM](../configuration/host-ram.md#host-ram-for-qwen4-35b-a3b)).
 On a 24 or 32 GB card, which holds them all, no layer looks its experts up
 while it serves, as on Flash-Next's 96 GB card.

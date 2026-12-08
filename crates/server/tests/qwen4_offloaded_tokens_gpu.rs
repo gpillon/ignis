@@ -7,7 +7,7 @@
 //! - **Device-only** on the card's own budget: every expert in VRAM, no
 //!   expert pool, the split ignored.
 //! - **Offloaded** under a VRAM budget of 15 GiB, a 16 GB card's: the expert
-//!   cache split by the profile's LRU bytes into a fixed part (the pinned hot
+//!   cache split by the profile's LRU bytes (rtx5090's 4 GiB) into a fixed part (the pinned hot
 //!   set, no copy in host RAM) and an LRU, the expert pool in host RAM holding
 //!   every projection outside the fixed part. The plan line names the three.
 //!
