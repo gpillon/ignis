@@ -1745,7 +1745,7 @@ endif()
 
     fn machine(ram_gib: Option<f64>, disk_gib: Option<f64>) -> Machine {
         let bytes = |gib: f64| (gib * GIB as f64) as u64;
-        Machine { available_ram: ram_gib.map(bytes), kv_disk_free: disk_gib.map(bytes), kv_disk_dir: "H:/kv".to_owned() }
+        Machine { available_ram: ram_gib.map(bytes), kv_disk_free: disk_gib.map(bytes), kv_disk_dir: "the test dir".to_owned() }
     }
 
     #[test]
@@ -1776,7 +1776,7 @@ endif()
         assert!(verdict.short());
         let disk = verdict.checked.iter().find(|checked| checked.need == Need::KvDisk).expect("the disk is checked");
         assert_eq!(disk.short, [("crates/server/tests/kv_disk_gpu.rs".to_owned(), 18 * GIB)]);
-        assert!(render_environment(&verdict, &machine(Some(64.0), Some(10.9))).contains("# free space on the KV-disk test volume (H:/kv): the run asks up to 18.0 GiB"));
+        assert!(render_environment(&verdict, &machine(Some(64.0), Some(10.9))).contains("# free space on the KV-disk test volume (the test dir): the run asks up to 18.0 GiB"));
         assert!(!environment(&m, &["crates/server/tests/kv_disk_gpu.rs"], &machine(Some(64.0), Some(70.0))).short());
         let unmeasured = environment(&m, &["crates/server/tests/kv_disk_gpu.rs"], &machine(None, None));
         assert!(!unmeasured.short());
