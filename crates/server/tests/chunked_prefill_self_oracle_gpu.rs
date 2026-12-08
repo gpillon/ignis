@@ -17,6 +17,7 @@
 #![cfg(feature = "cuda")]
 
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use ignis_artifact::{CudaDevice, FrontendSet, VisionResidency, Reader, bind_model_scope_27b_with, materialize};
 use ignis_artifact::machine_path;
@@ -123,13 +124,21 @@ fn chunked_and_per_token_prefill_agree_on_a_long_prompt() {
 }
 
 /// GitHub #177: with the vision tower loaded and its workspace reserved, a
-/// text-only chunked prefill still matches the per-token self-oracle.
+/// text-only chunked prefill still matches the per-token self-oracle (the
+/// text-only load's, where the test above ran first in the binary).
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn chunked_and_per_token_prefill_agree_with_vision_loaded() {
     // Today's load, the tower on the device (ADR 0075's `device`).
     self_oracle(Some(Vision::default().with_residency(VisionResidency::Device)));
 }
+
+/// GitHub #901: the per-token route's predictions, computed once per binary,
+/// by the first test that needs them (8,192 one-token passes, about 160 s),
+/// on its own load: the same span and the same text weights give the same
+/// oracle, and a later test holds its chunked run to it. A test run alone
+/// computes its own.
+static PER_TOKEN: OnceLock<Vec<u32>> = OnceLock::new();
 
 fn self_oracle(vision: Option<Vision>) {
     let path = &artifact();
@@ -206,21 +215,31 @@ fn self_oracle(vision: Option<Vision>) {
             unreachable!("skip_or_fail panics under the profile");
         }
     };
-    let per_token = match run_route(
-        &model,
-        &pool,
-        prefill_span,
-        forced_tail,
-        PrefillRoute::PerToken,
-        vocab,
-    ) {
-        Ok(p) => p,
-        Err(e) => {
-            if gpu_profile::skip_or_fail(&format!("per-token route: {e}")) {
-                return;
-            }
-            unreachable!("skip_or_fail panics under the profile");
+    let per_token = match PER_TOKEN.get() {
+        Some(per_token) => {
+            eprintln!("self-oracle (vision {vision:?}): the per-token oracle of an earlier test's load");
+            per_token.clone()
         }
+        None => match run_route(
+            &model,
+            &pool,
+            prefill_span,
+            forced_tail,
+            PrefillRoute::PerToken,
+            vocab,
+        ) {
+            Ok(p) => {
+                eprintln!("self-oracle (vision {vision:?}): the per-token oracle of this load");
+                let _ = PER_TOKEN.set(p.clone());
+                p
+            }
+            Err(e) => {
+                if gpu_profile::skip_or_fail(&format!("per-token route: {e}")) {
+                    return;
+                }
+                unreachable!("skip_or_fail panics under the profile");
+            }
+        },
     };
 
     let result = score_teacher_forced("chunked-vs-per-token", &per_token, &chunked, FIRST_N);
