@@ -101,12 +101,16 @@
 //! with a cache of every expert: whatever `IGNIS_FLASH_NEXT_DIR` names, as
 //! [`Qwen4Only`] does. A round's rows and spec-off's one row read the experts
 //! through the same row route, with 16-bit activations, so the bit-for-bit
-//! rules hold there as on the trellis file. The near-tie rule's arbiter is
-//! the prompt route's logits after the agreed text ([`assert_near_tie`]),
-//! which there read the experts with 4-bit activations: a divergence it lays
-//! at a round's door may be that route's arithmetic, not the round's. That
-//! file holds no DFlash2 drafter (GitHub #852): the tests that need it fail
-//! there by name, so a run on it names the rest.
+//! rules hold there as on the trellis file. The near-tie rule's arbiter reads
+//! the route that computed the two picks ([`assert_near_tie`],
+//! `support/logit_drift.rs`'s `near_tie_route`): on the trellis file the
+//! prompt route's logits after the agreed text, as before; on the NVFP4 file,
+//! whose prompt route reads the experts with 4-bit activations, the writing
+//! route's, one lane's one-token rounds with speculation off walked along the
+//! agreed text, which
+//! [`the_near_tie_rules_writing_route_reads_speculation_offs_own_rows`] holds
+//! to spec-off's rows. That file holds no DFlash2 drafter (GitHub #852): the
+//! tests that need it fail there by name, so a run on it names the rest.
 //!
 //! Machine-local: the directory
 //! `IGNIS_FLASH_NEXT_DIR` names (which may also name Qwen4-35B-A3B's directory: the
@@ -142,8 +146,8 @@ use ignis_core::step::SamplingParams;
 mod logit_drift;
 
 use logit_drift::{
-    acceptance_within_band, commit_follows_argmax, log_prob, row_drift, LaneCommit, RowDrift, ACCEPTANCE_BAND,
-    HEAD_ACCEPTANCE_FLOOR, MEAN_LOG_PROB_NATS, PICK_GAP_ULPS, TOLERANCE_ULPS,
+    acceptance_within_band, commit_follows_argmax, log_prob, near_tie_route, row_drift, LaneCommit, NearTieRoute, RowDrift,
+    ACCEPTANCE_BAND, HEAD_ACCEPTANCE_FLOOR, MEAN_LOG_PROB_NATS, PICK_GAP_ULPS, TOLERANCE_ULPS,
 };
 
 const DRAFT_TOKENS: u32 = 3;
@@ -422,8 +426,9 @@ fn bf16_ulp(x: f32) -> f32 {
     2f32.powi(exponent - 7)
 }
 
-/// How far apart, in BF16 ulps, the prefill route may rate the two picks at
-/// which a free-running text parts from its reference. One on Flash-Next. On
+/// How far apart, in BF16 ulps, the arbiter's route ([`assert_near_tie`]) may
+/// rate the two picks at which a free-running text parts from its reference.
+/// One on Flash-Next. On
 /// Qwen4-35B-A3B a text parted at three (GitHub #806, 2026-12-05), where its
 /// rounds' logits sat a median of 7-10 ulps from speculation off's, as
 /// Flash-Next's do (since GitHub #838 none, every row speculation off's): its
@@ -441,10 +446,15 @@ fn qwen4() -> bool {
 }
 
 /// `on` against `off`, lane by lane: identical, or identical up to a first
-/// divergence where the prefill route's logits after the agreed text put the
-/// two picks within [`near_tie_ulps`], or side with `on` (the reference's own
-/// decode drifted). Returns a line per divergence; panics on a divergence
-/// the prefill route lays at `on`'s door.
+/// divergence where the logits after the agreed text put the two picks within
+/// [`near_tie_ulps`], or side with `on` (the reference's own decode drifted).
+/// The logits are the route's that computed the picks (`near_tie_route`):
+/// the prompt route's, the text prefilled afresh, on trellis experts; on
+/// NVFP4 experts past the first token, the writing route's
+/// (`FlashNextEngine::writing_logits`), the prompt route reading them with
+/// 4-bit activations where a round reads them with 16-bit ones. Returns a
+/// line per divergence; panics on a divergence that route lays at `on`'s
+/// door.
 fn assert_near_tie(engine: &mut FlashNextEngine, prompts: &[Vec<u32>], off: &[Vec<u32>], on: &[Vec<u32>], what: &str) -> Vec<String> {
     let mut report = Vec::new();
     for (lane, ((prompt, a), b)) in prompts.iter().zip(off).zip(on).enumerate() {
@@ -452,22 +462,69 @@ fn assert_near_tie(engine: &mut FlashNextEngine, prompts: &[Vec<u32>], off: &[Ve
             assert_eq!(a.len(), b.len(), "{what} lane {lane}: lengths");
             continue;
         };
-        let mut text = prompt.clone();
-        text.extend_from_slice(&a[..at]);
-        let logits = engine.last_logits(&text).unwrap_or_else(|e| panic!("near-tie probe: {e}"));
+        let route = near_tie_route(engine.residency().classes(), at);
+        let logits = match route {
+            NearTieRoute::Prompt => {
+                let mut text = prompt.clone();
+                text.extend_from_slice(&a[..at]);
+                engine.last_logits(&text)
+            }
+            NearTieRoute::Writing => engine.writing_logits(prompt, &a[..at]),
+        }
+        .unwrap_or_else(|e| panic!("near-tie probe on the {}: {e}", route.name()));
         let (top, first, _) = top_two(&logits);
         let gap = logits[a[at] as usize] - logits[b[at] as usize];
         let line = format!(
-            "{what} lane {lane}: diverges at {at}: off {} on {} (prefill pick {top}), prefill gap off - on = {gap} (ulp {})",
+            "{what} lane {lane}: diverges at {at}: off {} on {} ({} pick {top}), gap off - on = {gap} (ulp {})",
             a[at],
             b[at],
+            route.name(),
             bf16_ulp(first)
         );
         println!("{line}");
-        assert!(gap <= near_tie_ulps() * bf16_ulp(first), "{line}: the prefill route sides with spec-off past a near-tie");
+        assert!(gap <= near_tie_ulps() * bf16_ulp(first), "{line}: the {} sides with spec-off past a near-tie", route.name());
         report.push(line);
     }
     report
+}
+
+/// GitHub #847: the near-tie rule's writing route
+/// (`FlashNextEngine::writing_logits`, [`assert_near_tie`] on the NVFP4
+/// file) reads, after spec-off's own text, spec-off's own rows bit for bit:
+/// one lane's one-token rounds, its draws pinned along the text, are the
+/// rounds spec-off ran, on a load with a drafter, in both KV formats, dense
+/// and past the dense threshold. Pinned off that text it walks the text it
+/// is given: a reserved token at one position, and the row after it is
+/// another. Qwen4-35B-A3B, the trellis file or the NVFP4 one
+/// (`IGNIS_TEST_QWEN4_EXPERTS`): a card and the real model, which CI has not.
+#[test]
+#[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its MTP head"]
+fn the_near_tie_rules_writing_route_reads_speculation_offs_own_rows() {
+    let _qwen4 = Qwen4Only::enter();
+    let Some(g1) = g1_prompts() else { return };
+    let long = long_prompt(&g1);
+    for kv_format in [KvFormat::Bf16, KvFormat::HqE8_2b] {
+        let Some(mut engine) = engine_with(kv_format, SpeculativeBackend::Mtp) else { return };
+        for (prompt, what) in [(&g1[0], format!("{kv_format:?} dense")), (&long, format!("{kv_format:?} sparse"))] {
+            let mut rows: Vec<Vec<u16>> = Vec::with_capacity(TOKENS);
+            let off = engine
+                .generate_with_logits(std::slice::from_ref(prompt), TOKENS, &mut |round| rows.push(round.rows.to_vec()))
+                .unwrap_or_else(|e| panic!("{what}: spec-off generate: {e}"));
+            let off = &off[0];
+            for at in [1, TOKENS / 2, TOKENS - 1] {
+                let walked = engine.writing_logits(prompt, &off[..at]).unwrap_or_else(|e| panic!("{what}: walk {at}: {e}"));
+                let row: Vec<f32> = rows[at - 1].iter().map(|&bits| logit_drift::bf16(bits)).collect();
+                assert_eq!(same_bits(&walked, &row), 0, "{what}: the writing route's row after {at} tokens is not spec-off's");
+            }
+            let mut other = off[..TOKENS / 2].to_vec();
+            other[2] = REJECTED;
+            let walked = engine.writing_logits(prompt, &other).unwrap_or_else(|e| panic!("{what}: walk off the text: {e}"));
+            let row: Vec<f32> = rows[TOKENS / 2 - 1].iter().map(|&bits| logit_drift::bf16(bits)).collect();
+            assert_ne!(same_bits(&walked, &row), 0, "{what}: a walk through a reserved token read spec-off's row");
+            println!("{what}: the writing route read spec-off's rows after 1, {} and {} tokens", TOKENS / 2, TOKENS - 1);
+        }
+        drop(engine);
+    }
 }
 
 /// Every drafter on one set of prompts, in one KV format.
