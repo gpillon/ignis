@@ -89,19 +89,32 @@ void check_scenario() {
     recorder->prefill(9);
     const int32_t slots0[] = {5, 9}, positions0[] = {10, 3};
     fill(*recorder, 0);
-    check(recorder->round(2, slots0, positions0, &error), "round 0: " + error);
+    {
+      const bool done = recorder->round(2, slots0, positions0, &error);
+      check(done, "round 0: " + error);
+    }
     const int32_t positions1[] = {11, 4};
     fill(*recorder, 1);
-    check(recorder->round(2, slots0, positions1, &error), "round 1: " + error);
+    {
+      const bool done = recorder->round(2, slots0, positions1, &error);
+      check(done, "round 1: " + error);
+    }
     recorder->prefill(9);
     const int32_t slots2[] = {9, 5}, positions2[] = {20, 12};
     fill(*recorder, 2);
-    check(recorder->round(2, slots2, positions2, &error), "round 2: " + error);
+    {
+      const bool done = recorder->round(2, slots2, positions2, &error);
+      check(done, "round 2: " + error);
+    }
     const int32_t slots3[] = {5}, positions3[] = {14};
     fill(*recorder, 3);
-    check(recorder->round(1, slots3, positions3, &error), "round 3: " + error);
+    {
+      const bool done = recorder->round(1, slots3, positions3, &error);
+      check(done, "round 3: " + error);
+    }
     const int32_t slots4[] = {5, 9, 1}, positions4[] = {15, 21, 0};
-    check(!recorder->round(3, slots4, positions4, &error), "a round wider than the shape is refused: " + error);
+    const bool wider = recorder->round(3, slots4, positions4, &error);
+    check(!wider, "a round wider than the shape is refused: " + error);
   }
   const auto written = read_all(path);
   const auto expected = read_all(IGNIS_ROUTING_TRACE_FIXTURE);
@@ -117,8 +130,8 @@ void check_files_and_refusals() {
   std::string error;
   const auto missing = std::filesystem::temp_directory_path() / "ignis_routing_trace_missing" / "below";
   std::filesystem::remove_all(missing.parent_path());
-  check(rt::Recorder::open(missing.string(), shape, block.data(), &error) == nullptr &&
-            error.find("ignis_routing_trace_missing") != std::string::npos,
+  const bool opened = rt::Recorder::open(missing.string(), shape, block.data(), &error) != nullptr;
+  check(!opened && error.find("ignis_routing_trace_missing") != std::string::npos,
         "a missing directory is refused by name: " + error);
   const auto dir = fresh_dir("ignis_routing_trace_two");
   {
@@ -133,8 +146,8 @@ void check_files_and_refusals() {
   check(files == 2, "each file holds its header alone");
   std::filesystem::remove_all(dir);
   const rt::Shape none{kLayers, kExperts, kTopK, kWidth, 0};
-  check(rt::Recorder::open(std::filesystem::temp_directory_path().string(), none, block.data(), &error) == nullptr,
-        "a shape of no rows is refused: " + error);
+  const bool none_opened = rt::Recorder::open(std::filesystem::temp_directory_path().string(), none, block.data(), &error) != nullptr;
+  check(!none_opened && error.find("0 rows") != std::string::npos, "a shape of no rows is refused: " + error);
   const float logits[3] = {0.5f, 2.0f, 0.5f};
   int16_t ranked[5] = {};
   rt::rank(logits, 3, 5, ranked);

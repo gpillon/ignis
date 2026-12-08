@@ -180,7 +180,7 @@ fn the_routing_trace_records_the_rounds_routing_and_changes_no_bit() {
                     let row = &recording.rows[r];
                     let ranked: BTreeSet<i16> = row.ranking[l * 16..(l + 1) * 16].iter().copied().collect();
                     ahead += k;
-                    held += row.ids[(l + 1) * k..(l + 2) * k].iter().filter(|id| ranked.contains(id)).count();
+                    held += row.ids[(l + 1) * k..(l + 2) * k].iter().filter(|&&id| ranked.contains(&id)).count();
                 }
             }
         }
