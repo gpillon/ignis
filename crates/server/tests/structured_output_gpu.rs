@@ -19,7 +19,8 @@
 //! 2. **Served, DFlash2 on** (#590): the same, every round a verify round in
 //!    which the host cuts the constrained lane's run at its first miss and
 //!    repairs it from the verify pass's scores.
-//! 3. **References**, the model loaded with DFlash2:
+//! 3. **References**, the model loaded with DFlash2, on one sequence pool
+//!    whose graphs are captured once (#901):
 //!    - **the prefill route's**, the spike's method (`crates/core/examples/
 //!      structured_harness.rs` on `spike/287-structured-output`): the served
 //!      tokens teacher-forced one at a time through the prefill route, whose
@@ -275,20 +276,21 @@ fn token_at(answer: &Served, index: usize, eos: TokenId) -> TokenId {
 
 /// Holds `answer` to the reference: the per-token masked argmax of the
 /// prefill route's readouts, up to a near-tie. Returns the positions where
-/// the free argmax missed.
+/// the free argmax missed. On `pool`, the references' one pool; a near-tie's
+/// probes on pools of their own (`new_pool`).
 fn hold_to_reference(
     model: &Model,
+    pool: &SeqPool,
     new_pool: &dyn Fn() -> SeqPool,
     case: &Case,
     answer: &Served,
     eos: TokenId,
     what: &str,
 ) -> usize {
-    let pool = new_pool();
     let mut sequence = pool.alloc(CONTEXT).unwrap_or_else(|e| panic!("alloc: {e}"));
     let mut logits = vec![0f32; vocab()];
     let prompt = as_i32(&case.prompt);
-    prefill_program(model, &pool, &mut sequence, &prompt, 0, Some(&mut logits))
+    prefill_program(model, pool, &mut sequence, &prompt, 0, Some(&mut logits))
         .unwrap_or_else(|e| panic!("{what}: prompt prefill: {e}"));
     let mut matcher = Matcher::new(case.grammar.clone());
     let mut set = TokenSet::new(vocab());
@@ -320,7 +322,7 @@ fn hold_to_reference(
         if Some(token) == stop {
             break;
         }
-        prefill_program(model, &pool, &mut sequence, &[token as i32], position, Some(&mut logits))
+        prefill_program(model, pool, &mut sequence, &[token as i32], position, Some(&mut logits))
             .unwrap_or_else(|e| panic!("{what}: token {index}: {e}"));
         position += 1;
     }
@@ -344,22 +346,21 @@ fn widened(row: &[u16]) -> Vec<f32> {
 /// drawn from, whichever round it fell in. The first token is the prefill's
 /// draw, held to the prefill readout the same way. Returns the positions
 /// past the first where the column's own argmax missed: the misses a verify
-/// pass's scores repaired.
+/// pass's scores repaired. On `pool`, the references' one pool, its graphs
+/// captured once for every case.
 fn hold_to_verify_route(
     model: &Model,
-    new_pool: &dyn Fn() -> SeqPool,
+    pool: &SeqPool,
     case: &Case,
     answer: &Served,
     eos: TokenId,
     what: &str,
 ) -> usize {
-    let pool = new_pool();
-    let _graphs = capture_decode_graphs(model, &pool).unwrap_or_else(|e| panic!("{what}: capture: {e}"));
     let mut sequence = pool.alloc(CONTEXT).unwrap_or_else(|e| panic!("alloc: {e}"));
     let mut readout = vec![0f32; vocab()];
     // A held request's prefill (#287): its draw keeps the scores a repair reads.
     let draw = LaneDraw::free(SamplingParams::greedy());
-    prefill_program_draw(model, &pool, &mut sequence, &as_i32(&case.prompt), 0, 0, None, false, true, draw, Some(&mut readout))
+    prefill_program_draw(model, pool, &mut sequence, &as_i32(&case.prompt), 0, 0, None, false, true, draw, Some(&mut readout))
         .unwrap_or_else(|e| panic!("{what}: prompt prefill: {e}"));
     // The recording: the served tokens, then the stop a finished answer
     // ended on, or -- after an answer cut at its cap -- a last token only
@@ -388,7 +389,7 @@ fn hold_to_verify_route(
     // the repair of it, when it missed.
     if sequence.pending_token() != Some(recording[0]) {
         let only = PermittedMask::from_ids(vocab() as u32, &[recording[0] as u32]).unwrap_or_else(|e| panic!("mask: {e}"));
-        repair_program(model, &pool, &mut sequence, SamplingParams::greedy(), &only)
+        repair_program(model, pool, &mut sequence, SamplingParams::greedy(), &only)
             .unwrap_or_else(|e| panic!("{what}: the first token: {e}"));
     }
     let columns = WINDOW as usize + 1;
@@ -399,7 +400,7 @@ fn hold_to_verify_route(
         // Never a draft past the recording's last token, which is then the
         // round's successor at most.
         let lane = VerifyLane { remaining_tokens: (recording.len() - 1 - anchor) as u32, ..VerifyLane::greedy(&[]) };
-        let runs = decode_program_verify_forced(model, &pool, &mut [&mut sequence], &[lane], WINDOW, &[&forced])
+        let runs = decode_program_verify_forced(model, pool, &mut [&mut sequence], &[lane], WINDOW, &[&forced])
             .unwrap_or_else(|e| panic!("{what}: the round at token {anchor}: {e}"));
         let logits = verify_logits(model, 1, WINDOW).unwrap_or_else(|e| panic!("{what}: verify logits: {e}"));
         let committed = runs[0].tokens.len();
@@ -460,13 +461,18 @@ async fn constrained_answers_equal_the_per_token_masked_argmax_with_dflash2_off_
         )
         .unwrap_or_else(|e| panic!("seq pool: {e}"))
     };
+    // #901: one pool and one capture serve every case's references, a case's
+    // sequence freed before the next one's; a near-tie's probes take pools of
+    // their own.
+    let pool = new_pool();
+    let _graphs = capture_decode_graphs(&model, &pool).unwrap_or_else(|e| panic!("capture: {e}"));
     let (mut missed, mut parted, mut repaired) = (0, 0, 0);
     for ((case, off), on) in cases.iter().zip(&off).zip(&on) {
         let what = &case.name;
         assert_eq!(off.drafted, 0, "{what}: speculation off drafted nothing");
-        missed += hold_to_reference(&model, &new_pool, case, off, eos, &format!("{what} (dflash2 off)"));
+        missed += hold_to_reference(&model, &pool, &new_pool, case, off, eos, &format!("{what} (dflash2 off)"));
         // DFlash2 on: the verify route's own masked argmax, exactly ...
-        repaired += hold_to_verify_route(&model, &new_pool, case, on, eos, &format!("{what} (dflash2 on)"));
+        repaired += hold_to_verify_route(&model, &pool, case, on, eos, &format!("{what} (dflash2 on)"));
         // ... and the answer with it off, or the same up to a near-tie.
         if off.tokens != on.tokens || off.reason != on.reason {
             let at = near_tie::first_divergence(&as_i32(&off.tokens), &as_i32(&on.tokens))
