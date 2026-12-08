@@ -20,8 +20,10 @@
 //! width 2 after everything else has ended**, a window of as many steady
 //! steps as the move's from the middle of their run -- the card's state after
 //! C's 236K-token prefill, which a baseline taken before it does not show
-//! (the 2026-10-08 finding). The width-2 pair taken before C arrives is
-//! printed beside it.
+//! (the 2026-10-08 finding). They decode 800 tokens, or twice the longest
+//! move's steps when that is more (#911), so the window fits whatever the
+//! move's pace: on a busy volume a move out took 1,249 steps (2026-12-07). The
+//! width-2 pair taken before C arrives is printed beside it.
 //!
 //! Starting thresholds, for the owner to confirm (printed, not asserted): move
 //! out ITL p50 within +10 %; move in within +25 %, read since GitHub #310 on a
@@ -56,6 +58,8 @@
 
 #![cfg(feature = "cuda")]
 
+#[path = "support/contention_sizing.rs"]
+mod contention_sizing;
 #[path = "support/kv_disk_volume.rs"]
 mod kv_disk_volume;
 
@@ -84,11 +88,9 @@ const B_PROMPT: u32 = 2_000;
 /// Long enough that both still decode through C's move back in.
 const B1_TOKENS: u32 = 2_000;
 const B2_TOKENS: u32 = 2_400;
-/// The width-2 baselines' lanes.
+/// The first width-2 baseline's lanes. The one taken last runs longer, the
+/// moves' windows drawn from its middle (`contention_sizing::baseline_tokens`).
 const B0_TOKENS: u32 = 300;
-/// The baseline taken last runs longer: the moves' windows are drawn from its
-/// middle.
-const B9_TOKENS: u32 = 800;
 /// E0 fits beside C, B1 and B2 (8,256 of the 15,744 tokens they leave).
 const E0_PROMPT: u32 = CHUNK;
 /// E does not fit (18,064): C has to go.
@@ -810,9 +812,11 @@ fn leg(tier: Tier, pace: ignis_runtime::TransferPace, forced: Texts) -> Option<L
     let after_restore = rig.rounds(&three, b[0], restored + 1, rig.mark());
 
     // ── the baseline: two fresh lanes alone at width 2, last ───────────────
+    // Long enough for the longer move's window, whatever its pace (#911).
+    let b9_tokens = contention_sizing::baseline_tokens(out_steps.len().max(in_steps.len()));
     let b9 = [
-        rig.submit(22, B_PROMPT, B9_TOKENS, interactive),
-        rig.submit(23, B_PROMPT, B9_TOKENS, interactive),
+        rig.submit(22, B_PROMPT, b9_tokens, interactive),
+        rig.submit(23, B_PROMPT, b9_tokens, interactive),
     ];
     let from = rig.mark();
     rig.to_idle();
@@ -872,7 +876,7 @@ fn leg(tier: Tier, pace: ignis_runtime::TransferPace, forced: Texts) -> Option<L
     ];
 
     // ── no work lost ───────────────────────────────────────────────────────
-    for (r, n) in [(c, C_TOKENS), (b[0], B1_TOKENS), (b[1], B2_TOKENS), (e0, E_TOKENS), (e, E_TOKENS), (b9[0], B9_TOKENS)] {
+    for (r, n) in [(c, C_TOKENS), (b[0], B1_TOKENS), (b[1], B2_TOKENS), (e0, E_TOKENS), (e, E_TOKENS), (b9[0], b9_tokens)] {
         assert!(rig.finished_at_length(r), "{r} generated its full max_tokens");
         assert_eq!(rig.tokens_of(r), n as usize);
     }

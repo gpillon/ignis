@@ -11,6 +11,8 @@
 // reads it as `crate::<name>`.
 #[path = "../support/card.rs"]
 mod card;
+#[path = "../support/contention_sizing.rs"]
+mod contention_sizing_support;
 #[path = "../support/decide_arms.rs"]
 mod decide_arms;
 #[path = "../support/entailment.rs"]
@@ -54,6 +56,7 @@ mod connector_decide_http;
 mod connector_http;
 mod connector_image_http;
 mod connector_skill;
+mod contention_sizing;
 mod cuda_build_recipes;
 mod deadlines;
 mod decide_entailment_fixture;

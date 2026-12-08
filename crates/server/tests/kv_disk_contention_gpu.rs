@@ -10,19 +10,24 @@
 //!   are recorded, and whether the spill was in flight on both sides of it:
 //!   G waits for the prefill F holds, so none is (2026-10-08). The volume's
 //!   share of a chunk is measured by `ignis-runtime`'s
-//!   `kv_disk_volume_contention`.
+//!   `kv_disk_volume_contention`. F then decodes until G has run, and is
+//!   cancelled with A2: while F decodes, G fits only in the pages A2's file
+//!   frees when it commits, so G needs A2's room whatever the volume's pace
+//!   (#911). F's old 64 tokens ended before a busy volume's spill did, and G
+//!   entered beside A2 with it still in flight.
 //! - **Decode.** B and C (`interactive`) decode at width 2 alone; then again
 //!   while A is written to the disk to make room for E. Their inter-token
 //!   latencies over the spill window give p50 and p99.
 //!
 //! Starting bounds, for the owner to confirm: chunk wall time and ITL p50
 //! each within +10% of the run without the spill. The test records and
-//! prints; it asserts only that each spill happened and that the run lost
-//! no work. The figures go in a finding. `IGNIS_KV_P2_RAW` names a file the
-//! raw samples are written to as JSON.
+//! prints; it asserts only that each spill happened, that F still decoded
+//! when G ran, and that the run lost no work. The figures go in a finding.
+//! `IGNIS_KV_P2_RAW` names a file the raw samples are written to as JSON.
 //!
 //! The pool is cut to one context (`--vram-kv-pool-bytes`'s token form, #309 P1)
-//! so that E cannot fit beside A. Machine-local: the Flash-Next artifact
+//! so that E cannot fit beside A, and G cannot fit beside A2 and F, which fit
+//! together. Machine-local: the Flash-Next artifact
 //! (`IGNIS_FLASH_NEXT_DIR`), its files on F:. The tier's files go to
 //! `IGNIS_KV_DISK_TEST_DIR` (this checkout's `.scratch/kv-disk-gpu/` when
 //! unset), whose volume must have the tier and the margin the tier leaves on
@@ -30,6 +35,8 @@
 
 #![cfg(feature = "cuda")]
 
+#[path = "support/contention_sizing.rs"]
+mod contention_sizing;
 #[path = "support/kv_disk_volume.rs"]
 mod kv_disk_volume;
 
@@ -52,6 +59,17 @@ const CONTEXT: u32 = 262_144;
 const CHUNK: u32 = 8192;
 /// ~1 GB of Flash-Next state: a 130 MB image and 4,224 bytes a token.
 const A_PROMPT: u32 = 210_000;
+/// A2's budget outlasts F's prefill, so A2 is still on the device when G
+/// needs the room; it is cancelled once G has run.
+const A2_TOKENS: u32 = 8000;
+/// Two chunks.
+const F_PROMPT: u32 = 16_384;
+/// F's budget beside G (#911): F decodes until G has run, cancelled with A2
+/// then, so G fits only once A2's file commits. A2's spill took 93 advances
+/// on a quiet volume and 391 on 12-07's busy one, F decoding a token an
+/// advance; F's old 64 tokens ended first on the busy one.
+const F_TOKENS: u32 = 8000;
+const G_PROMPT: u32 = 40_000;
 
 fn prompt(seed: u32, n: u32) -> Vec<u32> {
     (0..n).map(|i| 1000 + (i * 7919 + seed * 104_729) % 60_000).collect()
@@ -237,6 +255,17 @@ fn a_one_gigabyte_spill_beside_a_prefill_and_beside_two_decoding_lanes() {
         ));
         return;
     }
+    // A2's spill is G's to force (#911): F's arrival moves nothing, and G
+    // fits only once A2 is gone, beside F.
+    let (a2_pages, f_pages, g_pages) = (
+        contention_sizing::reserved_pages(A_PROMPT, A2_TOKENS),
+        contention_sizing::reserved_pages(F_PROMPT, F_TOKENS),
+        contention_sizing::reserved_pages(G_PROMPT, 1),
+    );
+    let pool_pages = reserved.kv_pool_pages;
+    assert!(a2_pages + f_pages <= pool_pages, "F ({f_pages} pages) fits beside A2 ({a2_pages}) in {pool_pages}");
+    assert!(a2_pages + f_pages + g_pages > pool_pages, "G ({g_pages} pages) does not fit beside A2 and F");
+    assert!(f_pages + g_pages <= pool_pages, "G fits beside F once A2 is gone");
     let counters = reserved.flash_next.clone().expect("a Flash-Next load's counters");
     let mut rig = Rig { sched, gather_nanos: Box::new(move || counters.ngram_prefill_gather_nanos()), steps: Vec::new() };
 
@@ -282,24 +311,27 @@ fn a_one_gigabyte_spill_beside_a_prefill_and_beside_two_decoding_lanes() {
     // volume's share of a chunk -- its n-gram gather beside the tier's
     // writes -- is `ignis-runtime`'s `kv_disk_volume_contention`.
     let from = rig.mark();
-    let f0 = rig.sched.submit(input(prompt(5, 16_384), 1), RequestClass::Interactive).unwrap();
+    let f0 = rig.sched.submit(input(prompt(5, F_PROMPT), 1), RequestClass::Interactive).unwrap();
     rig.to_idle();
     let baseline_chunks = rig.chunks(from, f0);
 
-    // A2's budget outlasts F's prefill, so it is still on the device when G
-    // needs the room; it is cancelled once G is done.
-    let a2 = rig.sched.submit(input(prompt(6, A_PROMPT), 8000), RequestClass::Agent).unwrap();
+    let a2 = rig.sched.submit(input(prompt(6, A_PROMPT), A2_TOKENS), RequestClass::Agent).unwrap();
     rig.until_tokens(a2, 4);
     let from = rig.mark();
-    // F decodes on past its prefill, so G -- the prefill head once F's is
-    // done -- still finds A2, F and itself too many for the pool.
-    let f = rig.sched.submit(input(prompt(5, 16_384), 64), RequestClass::Interactive).unwrap();
-    let g = rig.sched.submit(input(prompt(7, 40_000), 1), RequestClass::Interactive).unwrap();
+    // F decodes on past its prefill until G has run, so G -- the prefill
+    // head once F's is done -- finds A2, F and itself too many for the pool
+    // until A2's file commits and its pages go (#911).
+    let f = rig.sched.submit(input(prompt(5, F_PROMPT), F_TOKENS), RequestClass::Interactive).unwrap();
+    let g = rig.sched.submit(input(prompt(7, G_PROMPT), 1), RequestClass::Interactive).unwrap();
     while rig.tokens_of(g) == 0 {
         assert!(!rig.sched.is_idle(), "G never ran");
         rig.step();
     }
+    // F had not ended: G's room was A2's.
+    let f_done = |e: &SchedEvent| matches!(e, SchedEvent::Done { request, .. } if *request == f);
+    let f_held = !rig.steps.iter().flat_map(|s| &s.events).any(f_done);
     rig.sched.cancel(a2);
+    rig.sched.cancel(f);
     rig.to_idle();
     let spill_chunks = rig.chunks(from, f);
     let a2_spilled = rig.spilled_at(from, a2).is_some();
@@ -350,6 +382,7 @@ fn a_one_gigabyte_spill_beside_a_prefill_and_beside_two_decoding_lanes() {
     drop(rig);
     let _ = std::fs::remove_dir_all(&blobs);
     assert!(lost.is_empty(), "a spill lost work: {lost:?}");
+    assert!(f_held, "F still decoded when G ran: its {F_TOKENS} tokens outlast A2's spill");
     assert!(a2_spilled, "A2 went to the disk to make room for G");
     println!("F's chunks with A2's spill in flight: {}", under.len());
     assert!(!spill_itl.is_empty(), "B and C decoded during A's spill");
