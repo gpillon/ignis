@@ -755,8 +755,10 @@ int32_t fn_moe_experts(uint32_t format, bool decode, const void *x, uint32_t row
       return decode ? fn_moe_experts_decode(x, rows, ids, weights, slots, workspace, acc, stream)
                     : ignis_moe_experts_prefill(x, rows, ids, weights, slots, &workspace, acc, stream);
     case IGNIS_MOE_FORMAT_NVFP4:
-      return decode ? decode_in_launches(ignis_moe_nvfp4_experts_decode, x, rows, ids, weights, slots, workspace, acc,
-                                         stream)
+      // Decode and verify rows on the tensor-core kernel (GitHub #849), held to #847's reference
+      // ignis_moe_nvfp4_experts_decode by test_moe_nvfp4_decode.
+      return decode ? decode_in_launches(ignis_moe_nvfp4_experts_decode_mma, x, rows, ids, weights, slots, workspace,
+                                         acc, stream)
                     : ignis_moe_nvfp4_experts_prefill(x, rows, ids, weights, slots, scales, &workspace, acc, stream);
     default:
       return -1;  // refused at load (fn_expert_format_refusal)

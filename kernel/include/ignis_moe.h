@@ -98,9 +98,10 @@ struct ignis_moe_slot {
 /* The expert kernel entries a slot table runs on, chosen on the host by its records' expert format
  * (a file declares one for its routed experts, the MTP head's table its own; ignis_model.h's
  * `expert_format` and `mtp_expert_format`): IGNIS_MOE_FORMAT_TRELLIS runs ignis_moe_experts_decode
- * and _prefill below, at each slot's K; IGNIS_MOE_FORMAT_NVFP4 runs ignis_moe_nvfp4_experts_decode
- * and _prefill (GitHub #847, at the end of this header). A program refuses at load a table of any
- * format whose entries this build does not have, by name, before any launch. */
+ * and _prefill below, at each slot's K; IGNIS_MOE_FORMAT_NVFP4 runs ignis_moe_nvfp4_experts_decode_mma
+ * (GitHub #849) and ignis_moe_nvfp4_experts_prefill (GitHub #847, at the end of this header). A
+ * program refuses at load a table of any format whose entries this build does not have, by name,
+ * before any launch. */
 #define IGNIS_MOE_FORMAT_TRELLIS 0u
 #define IGNIS_MOE_FORMAT_NVFP4 1u
 
@@ -241,6 +242,8 @@ int32_t ignis_moe_experts_prefill(const void *x, uint32_t tokens, const int32_t 
 int32_t ignis_moe_decode_cluster_size(const struct ignis_moe_geometry *geometry);
 
 /* ---- routed experts in NVFP4: decode and verify rows (GitHub #849, spec #842) ------------------
+ * The served decode and verify kernel of the reference ignis_moe_nvfp4_experts_decode (GitHub #847,
+ * at the end of this header, which defines its arithmetic) and held to it by test_moe_nvfp4_decode.
  * Qwen4-35B-A3B's routed experts as NVFP4 records (docs/formats/flash-next-layout.md §15.1: a
  * projection's matrix [out rows][in columns], gate/up's [2 x intermediate][hidden] gate's rows
  * first and down's [hidden][intermediate]; the E2M1 codes row-major, the swizzled E4M3FN block

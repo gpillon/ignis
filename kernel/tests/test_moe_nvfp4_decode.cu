@@ -12,6 +12,9 @@
 //               its scale's reciprocal (each is 7 / s_w), so a kernel that scaled by the divisor would
 //               be off by 49 times. Block scales include zeros, E4M3 subnormals and the largest
 //               finite; the codes take every value, -0 included.
+//   oracle      the same eight rows through #847's reference kernel (ignis_moe_nvfp4_experts_decode,
+//               the arithmetic's definition on the CUDA cores, its sums in another order): each row
+//               within the reference tolerance below of it.
 //   widths      eight rows, the first sharing all of its experts with one row, some with two, none
 //               with the others: each row's accumulator at every width 1..8 and every position in
 //               its call, with the workspace sized for eight rows and for the call's own width, is
@@ -354,6 +357,26 @@ void reference_arm(const Fixture &f, const Rows &rows, const std::vector<int64_t
               worst_l2, worst_max);
 }
 
+// The reference kernel on the same call: each row within the tolerance of it.
+void oracle_arm(const Fixture &f, Buffers &b, const std::vector<int64_t> &all) {
+  MOE_CUDA(cudaMemset(b.acc.p, 0, static_cast<std::size_t>(kRows) * kH * 8));
+  MOE_RC(ignis_moe_nvfp4_experts_decode(b.dx.p, kRows, b.dids.as<int32_t>(), b.dw.as<float>(), f.d_slots.as<ignis_moe_slot>(),
+                                        &b.ws, b.acc.as<int64_t>(), nullptr));
+  MOE_CUDA(cudaDeviceSynchronize());
+  const std::vector<int64_t> reference = download<int64_t>(b.acc.p, static_cast<std::size_t>(kRows) * kH);
+  double worst_l2 = 0.0, worst_max = 0.0;
+  for (int t = 0; t < kRows; ++t) {
+    double l2 = 0.0, mx = 0.0;
+    rel_errors(fixed_to_f64(all, t), fixed_to_f64(reference, t), &l2, &mx);
+    worst_l2 = std::max(worst_l2, l2);
+    worst_max = std::max(worst_max, mx);
+    check(l2 <= kRelL2, "oracle: row " + std::to_string(t) + " relative L2 error to the reference kernel " + std::to_string(l2));
+    check(mx <= kRelMax, "oracle: row " + std::to_string(t) + " relative max error to the reference kernel " + std::to_string(mx));
+  }
+  std::printf("  oracle: %d rows against the reference kernel: worst relative L2 %.2e, worst relative max %.2e\n", kRows,
+              worst_l2, worst_max);
+}
+
 // Every width 1..8 at every start 0..7 (the rows taken cyclically, so each row sits at every
 // position), with the workspace for eight rows and for the call's width: each row's accumulator
 // is the eight-row call's, bit for bit.
@@ -495,6 +518,7 @@ int main(int argc, char **argv) {
   std::iota(order.begin(), order.end(), 0);
   const std::vector<int64_t> all = run(eight, f, rows, order);
   reference_arm(f, rows, all, "eight rows");
+  oracle_arm(f, eight, all);
   widths_arm(f, rows, eight, all);
   determinism_arm(f, rows, eight, all);
   refusals_arm(f, eight);
