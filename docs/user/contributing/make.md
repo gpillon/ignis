@@ -89,8 +89,8 @@ builds, before the lock, and the copies its builds reported stay; on Linux when
 the run ends, the newest copy of each kept. One line says how many files went
 and how many GB were freed. `KEEP_STALE=1` keeps them. `make target-sweep`
 does it by hand (`DRY_RUN=1` first, to see what would go). A copy of the same
-test built under another package selection, a tier's beside the whole
-profile's, counts as stale: it relinks at the next run that needs it.
+test under another hash counts as stale whatever built it: it relinks at the
+next run that needs it.
 
 `make MODEL=flash-next` serves Qwen3.8-Flash-Next from its container in the
 directory `IGNIS_FLASH_NEXT_DIR` names (`ARTIFACT` names another).

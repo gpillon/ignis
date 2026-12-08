@@ -231,17 +231,18 @@ lock reports what it built or found fresh (`--message-format=json-render-diagnos
 the build's messages on the console as before), and `gpu-plan --sweep` then
 deletes, of each executable unit the builds reported, the copies they did not
 report, and prints one line: the files removed and the GB freed. A unit is
-what cargo's fingerprint says a copy was built as, its target's kind and name
-and its features: a bin and its own test harness share a stem, and a test
-built with other features is a unit of its own, so neither is taken for the
-other's stale copy. A copy goes with the files of its own `<stem>-<hash>`
+what cargo's fingerprint says a copy was built as, its package, its target's
+kind and name and its features: a bin and its own test harness share a stem,
+two packages can each have a test file of one name, and a test built with
+other features is a unit of its own, so none is taken for another's stale
+copy. A copy goes with the files of its own `<stem>-<hash>`
 (`.pdb`, `.d`, `.exp`, `.lib` on Windows, the binary and its `.d` on Linux),
 never an rlib, an rmeta or another directory's file; a copy it cannot delete
-(a running one) stays whole and is named, and a failed sweep ends nothing. A
-build of the same tests under another package selection (a tier's `-p` build
-beside the whole profile's `--workspace`) is the same unit under another hash,
-so a tier deletes the other's copy, which relinks at its next run, before its
-lock. On Linux, whose script builds under the lock and keeps no report, the
+(a running one) stays whole and is named, and a failed sweep ends nothing. A copy
+of the same unit under another hash counts as stale whatever built it: should
+two builds of one test resolve its dependencies apart (another package
+selection, say), each run's sweep deletes the other's copy, which relinks at
+its next run, before its lock. On Linux, whose script builds under the lock and keeps no report, the
 sweep runs when the run ends, after the lock, and keeps the newest copy of each
 unit. `-KeepStale` / `--keep-stale` (`KEEP_STALE=1` through make) keeps them;
 `make target-sweep` does the same by hand (the make page).

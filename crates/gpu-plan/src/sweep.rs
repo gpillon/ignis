@@ -8,11 +8,13 @@
 //! [`plan`] chooses what to delete, a pure reading of the directory; [`remove`]
 //! deletes it. A copy is an executable named `<stem>-<16 hex><EXE_SUFFIX>`, a
 //! unit what cargo's fingerprint (`../.fingerprint/<package>-<hash>/`) says it
-//! was built as: its target's kind and name (`test-integration-test-<name>`,
-//! `test-lib-<name>`, `bin-<name>`, `test-bin-<name>`) and its features. Two
-//! units can share a stem: a bin and its own test harness are both
-//! `<bin>-<hash>.exe`, and the same test built with other features is a unit
-//! of its own. So the copies are grouped by stem and unit, and in each group
+//! was built as: its package, its target's kind and name
+//! (`test-integration-test-<name>`, `test-lib-<name>`, `bin-<name>`,
+//! `test-bin-<name>`) and its features. Two units can share a stem: a bin and
+//! its own test harness are both `<bin>-<hash>.exe`, two packages can each
+//! have a test file of one name (`vision_residency_gpu` in ignis-core and
+//! ignis-server), and the same test built with other features is a unit of
+//! its own. So the copies are grouped by stem and unit, and in each group
 //! one copy stays ([`Keep`]) and the others go. A copy whose fingerprint cannot
 //! be read, and a group with no copy to keep, are left alone. Nothing else in
 //! the directory is ever chosen: an rlib, an rmeta, a proc-macro's library or
@@ -60,6 +62,7 @@ impl Sweep {
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Unit {
+    package: String,
     kind: String,
     features: String,
 }
@@ -103,7 +106,7 @@ fn units(fingerprint: &Path) -> BTreeMap<String, Option<Unit>> {
     let Ok(entries) = fs::read_dir(fingerprint) else { return units };
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Some((_, hash)) = name.rsplit_once('-') else { continue };
+        let Some((package, hash)) = name.rsplit_once('-') else { continue };
         let jsons: Vec<PathBuf> = fs::read_dir(entry.path())
             .map(|files| {
                 files.flatten().map(|file| file.path()).filter(|path| path.extension().is_some_and(|e| e == "json")).collect()
@@ -112,7 +115,7 @@ fn units(fingerprint: &Path) -> BTreeMap<String, Option<Unit>> {
         let unit = match jsons.as_slice() {
             [json] => fs::read_to_string(json).ok().and_then(|text| {
                 let kind = json.file_stem()?.to_string_lossy().into_owned();
-                Some(Unit { kind, features: json_string(&text, "features")? })
+                Some(Unit { package: package.to_owned(), kind, features: json_string(&text, "features")? })
             }),
             _ => None,
         };
@@ -419,6 +422,18 @@ mod tests {
         let sweep = plan(&target.deps(), "", Keep::Built(&[built])).unwrap();
         assert_eq!(target.names(&sweep), [format!("t_gpu-{OLD}"), format!("t_gpu-{OLD}.d")]);
         assert_eq!(sweep.bytes, 107);
+    }
+
+    /// Two packages' test files of one name are two units, both kept.
+    #[test]
+    fn two_packages_tests_of_one_name_are_two_units() {
+        let target = Target::new("packages");
+        for (package, hash, age) in [("ignis-core", OLD, 60), ("ignis-server", NEW, 30)] {
+            target.unit(package, hash, "test-integration-test-vision_residency_gpu", "[\"cuda\"]");
+            target.file(&format!("deps/vision_residency_gpu-{hash}.exe"), 100, age);
+        }
+        let sweep = plan(&target.deps(), ".exe", Keep::Newest).unwrap();
+        assert!(sweep.copies.is_empty(), "{:?}", target.names(&sweep));
     }
 
     #[test]
