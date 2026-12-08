@@ -257,19 +257,38 @@ download); each binary tests that its legs are listed.
 **Each test binary's time and loads** (Windows, #710). The script reads every
 cargo run of tests line by line on its way out and ends with two tables beside
 the stage wall time: each test binary that ran a test or loaded a model, slowest
-first, with its seconds, its tests, its loads and their seconds; then the 25
-slowest tests with their loads. A load is one line that
-`ignis_artifact::materialize` prints under `IGNIS_GPU_PROFILE=1` for each
-artifact file it places (a drafter or a companion in a file of its own is a
-line of its own), greppable in any GPU test's output, the profile's or a
-single binary's run by hand:
+first, with its seconds, its tests, its loads, its repeats, its `earlier`
+configurations and its load seconds; then the 25 slowest tests with their
+loads. Under `IGNIS_GPU_PROFILE=1` each step of a model load prints one
+`ignis.gpu_profile.load:` line with the seconds no other line gave, greppable
+in any GPU test's output, the profile's or a single binary's run by hand:
+`ignis_artifact::materialize` one for each artifact file it places (a drafter
+or a companion in a file of its own is a line of its own), and a model's
+construction (`ignis_artifact::load_span`) the rest. So a binary's load
+seconds, the lines' sum, are its loads' whole price.
 
 ```text
 ignis.gpu_profile.load: artifact=<file> device_bytes=<bytes> host_mapped_bytes=<bytes> fp8_bytes=<bytes> tensors=<count> seconds=<s>
+ignis.gpu_profile.load: model=<id> ... lanes=<n> ... spec=<backend> draft_tokens=<n> ... seconds=<s>
+ignis.gpu_profile.load: step=<open|pool_graphs> artifact=<file> seconds=<s>
 ```
 
-A 27B load is about 10 s (#767's run: 7.7 s to place the weights, 9.6 to 9.8 s
-for a server's whole load). The round identity test also prints each of its
+A load is the line that names `model=`: the 27B's leaf
+(`model_load::load_qwen38_27b_with_pool_slots`), a Flash-Next or Qwen4
+program's construction (`FlashNextEngine::load_artifact`, the runtime's
+`FlashNextLeaf::load_model`: the leaf, the pool, the graphs) and the image
+model's (`ImageLeaf::load`). Its fields are the load's configuration: the
+artifact, the KV format, the chunk, the context, the lanes, the vision
+reservation, the rope factor, the placed and the FP8 bytes (the exceptions'
+mark), the speculation and its window, the prefill routes. A load whose line
+an earlier load of the binary printed, its seconds aside, is a `repeat`; a
+configuration an earlier binary loaded counts once in the binary's `earlier`.
+The `step=` lines are the runtime's other steps: a Flash-Next leaf's opening
+(the expert residency, the n-gram table) and a 27B leaf's pool and graphs. A
+test that places an artifact with no model prints the `artifact=` line alone,
+which counts in its load seconds and not in its loads. A 27B load is about
+10 s (#767's run: 7.7 s to place the weights, 9.6 to 9.8 s for a server's
+whole load). The round identity test also prints each of its
 loads' seconds and its checks' under the load's name
 (`round_identity_gpu <load> <weights>: load ... s, checks and release ... s`).
 

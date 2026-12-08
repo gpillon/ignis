@@ -206,6 +206,9 @@ impl FlashNextLeaf {
     /// against the weights' device copies, or the two sharing the same
     /// drive's expert-pool and non-expert-weight reads.
     pub fn open(path: &Path, options: EngineOptions) -> Result<Self, String> {
+        // #710: the opening's own line under the GPU profile, the experts and
+        // the n-gram table above all; [`Self::load_model`]'s names the load.
+        let span = ignis_artifact::load_span();
         let reader = Reader::open(path).map_err(|e| format!("open {}: {e:?}", path.display()))?;
         let geometry = FlashNextGeometry::of(&reader).map_err(|e| e.to_string())?;
         let family = ModelFamily::of_flash_next_program(&reader.identity().model_id)?;
@@ -282,6 +285,10 @@ impl FlashNextLeaf {
             .lend
             .filter(|_| residency.desc().lend != LendDesc::OFF)
             .map(|l| Mutex::new(LendSchedule::new(l.after_rounds)));
+        if let Some(span) = span {
+            let artifact = path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+            span.finish(&[("step", "open".to_owned()), ("artifact", artifact)]);
+        }
         Ok(Self {
             counters,
             arena,
@@ -759,6 +766,9 @@ impl StepLeaf for FlashNextLeaf {
     type Media = step::MediaEmbedding<'static>;
 
     fn load_model(&self) -> Result<Self::Model, i32> {
+        // #710: the load's line under the GPU profile: the leaf, the pool and
+        // the graphs, with the load's configuration.
+        let span = ignis_artifact::load_span();
         let o = &self.options;
         let model = model_load::load_flash_next(
             &self.plan,
@@ -789,6 +799,15 @@ impl StepLeaf for FlashNextLeaf {
                 lanes = o.decode_lanes,
                 "flash-next round graphs"
             );
+        }
+        if let Some(span) = span {
+            span.finish(&model_load::flash_next_load_fields(
+                &self.plan.model_id,
+                &o.load_shape(),
+                self.weights.artifact().stats(),
+                self.mtp.is_some(),
+                self.dflash2.is_some(),
+            ));
         }
         Ok(FlashNextModel { model, pool, prefill_graphs_off_said: std::sync::atomic::AtomicBool::new(false) })
     }
