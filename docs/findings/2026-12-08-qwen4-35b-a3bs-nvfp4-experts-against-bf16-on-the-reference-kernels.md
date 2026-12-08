@@ -65,7 +65,8 @@ against the trellis file's 0.9804 on the beta.
 
 Raw output: `.scratch/kld.log` in the branch's worktree (not kept in the repository).
 
-**Reproduce.** The file's directory is `IGNIS_QWEN4_NVFP4_DIR` in `local.mk`, the references are in
+**Reproduce.** On the build above, `842-847b`: from #849 on the format runs on its MMA kernels, which these commands
+then measure instead (#850). The file's directory is `IGNIS_QWEN4_NVFP4_DIR` in `local.mk`, the references are in
 `IGNIS_QWEN4_DIR`'s; `make gpu-run` hands `CMD` to sh as written, so the variable `make` exports names the file:
 
 ```text
