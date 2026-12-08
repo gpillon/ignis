@@ -303,6 +303,11 @@ DRY_RUN ?=
 # when the machine cannot host them now (host RAM, the KV-disk volume's free space: mk/gpu-tests.txt's
 # needs lines), which otherwise ends the run before the GPU lock; the files it names then fail.
 RUN_SHORT ?=
+# make gpu-profile, gpu-profile-quick and gpu-profile-minimal (#906): KEEP_STALE=1 keeps the stale
+# copies of the test executables the run's builds relinked and the stale units' incremental
+# directories, which the profile otherwise deletes after its builds, before the GPU lock (make
+# target-sweep does it by hand).
+KEEP_STALE ?=
 # The paths only this machine knows: the models and fixtures the
 # machine-local tests, the GPU tests, the examples, the tools, MODEL=flash-next
 # and MODEL=image read, and the kernel build's ninja directory. None has a

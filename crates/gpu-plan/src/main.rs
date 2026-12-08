@@ -23,16 +23,29 @@
 //! file asks more than it has, 2 as above.
 //!
 //!   cargo run -q -p ignis-gpu-plan --bin gpu-plan -- --environment [--all | --files a,b | <the tier's flags>]
+//!
+//! With `--sweep` (#906) it deletes the stale copies of the test and bin
+//! executables in a target's `deps/` ([`ignis_gpu_plan::sweep`]), and prints
+//! one line with the files removed and the bytes freed: with `--built`, the
+//! copies a build did not report of the units it did (the file lists the
+//! `executable` paths cargo reported, one a line; the `deps/` is theirs), or
+//! with `--deps`, all but the newest copy of each unit. `--dry-run` names
+//! each copy instead and deletes nothing. Exit codes: 0, 2 a usage error or a
+//! directory that cannot be read; a copy that cannot be deleted is named.
+//!
+//!   cargo run -q -p ignis-gpu-plan --bin gpu-plan -- --sweep (--built <list> | --deps <dir>) [--dry-run]
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+use ignis_gpu_plan::sweep::{self, Keep};
 use ignis_gpu_plan::{Includes, Manifest, Plan, environment, includes_of, minimal, parse, render, render_environment, select};
 
 mod machine;
 
 const USAGE: &str = "usage: gpu-plan [--environment [--all | --files <test file>[,...]]] [--minimal] [--base <ref>] [--head <ref>] [--skip <binary or test file>[,...]]...";
+const SWEEP_USAGE: &str = "usage: gpu-plan --sweep (--built <list of executables> | --deps <dir>) [--dry-run]";
 
 fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new("git")
@@ -134,7 +147,96 @@ fn check_environment(files: Files, base: &str, head: Option<&str>, skips: &[Stri
     Ok((render_environment(&verdict, &machine), verdict.short()))
 }
 
+/// `--sweep` (#906): the stale copies of the target's test and bin
+/// executables, deleted or, with `--dry-run`, named.
+fn sweep(args: &[String]) -> Result<(), String> {
+    let mut built = None;
+    let mut deps = None;
+    let mut dry_run = false;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--dry-run" {
+            dry_run = true;
+            continue;
+        }
+        match (arg.as_str(), args.next()) {
+            ("--built", Some(value)) => built = Some(PathBuf::from(value)),
+            ("--deps", Some(value)) => deps = Some(PathBuf::from(value)),
+            _ => return Err(SWEEP_USAGE.to_owned()),
+        }
+    }
+    let (deps, executables) = match (built, deps) {
+        (Some(list), None) => {
+            let executables: Vec<PathBuf> =
+                read(&list)?.lines().map(|line| line.trim_start_matches('\u{feff}').trim()).filter(|line| !line.is_empty()).map(PathBuf::from).collect();
+            // The build's own deps/: the directory its test executables are in.
+            let mut dirs: Vec<PathBuf> = executables
+                .iter()
+                .filter_map(|path| path.parent())
+                .filter(|dir| dir.file_name().is_some_and(|name| name == "deps"))
+                .filter_map(|dir| std::fs::canonicalize(dir).ok())
+                .collect();
+            dirs.sort();
+            dirs.dedup();
+            match dirs.as_slice() {
+                [] => {
+                    println!("target sweep: the build reported no test executable in a deps directory: nothing to sweep");
+                    return Ok(());
+                }
+                [dir] => (dir.clone(), Some(executables)),
+                _ => return Err(format!("the build's executables are in {} deps directories, not one: not sweeping", dirs.len())),
+            }
+        }
+        (None, Some(dir)) => (dir, None),
+        _ => return Err(SWEEP_USAGE.to_owned()),
+    };
+    let shown = deps.display().to_string();
+    let shown = shown.strip_prefix(r"\\?\").unwrap_or(&shown);
+    let keep = match &executables {
+        Some(executables) => Keep::Built(executables),
+        None => Keep::Newest,
+    };
+    let chosen = sweep::plan(&deps, std::env::consts::EXE_SUFFIX, keep).map_err(|e| format!("{}: {e}", deps.display()))?;
+    if dry_run {
+        for path in chosen.copies.iter().map(|files| &files[0]).chain(&chosen.incremental) {
+            let path = path.display().to_string();
+            println!("  {}", path.strip_prefix(r"\\?\").unwrap_or(&path));
+        }
+        println!(
+            "target sweep (dry run): would remove {} files of {} stale copies and {} incremental directories, {} ({})",
+            chosen.files(),
+            chosen.copies.len(),
+            chosen.incremental.len(),
+            sweep::gigabytes(chosen.bytes),
+            shown
+        );
+        return Ok(());
+    }
+    let removed = sweep::remove(&chosen);
+    println!(
+        "target sweep: removed {} files and {} incremental directories, {} freed ({})",
+        removed.files,
+        removed.dirs,
+        sweep::gigabytes(removed.bytes),
+        shown
+    );
+    if let Some((path, e)) = removed.failed.first() {
+        println!("target sweep: {} stale copies or directories could not be deleted and stay, {} the first: {e}", removed.failed.len(), path.display());
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
+    let all: Vec<String> = std::env::args().skip(1).collect();
+    if all.first().is_some_and(|arg| arg == "--sweep") {
+        return match sweep(&all[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("gpu-plan: {e}");
+                ExitCode::from(2)
+            }
+        };
+    }
     let mut base = "main".to_owned();
     let mut head = None;
     let mut skips = Vec::new();

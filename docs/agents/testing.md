@@ -220,6 +220,53 @@ the lock. A build that fails ends the run before it takes the card. The
 builds run beside whatever holds the card, as any cargo build does: a timed run
 of someone else's sees their CPU load.
 
+**The stale copies go after the builds** (#906, from 0.12.0). Cargo never
+deletes an old artifact: once the dependency graph under a warm worktree
+changes (a `Cargo.lock` bump, a feature), every test executable relinks under
+a new hash and its old `deps/<stem>-<hash>.exe` stays beside the new one with
+its `.pdb`. On 2026-12-08 a profile after `main` moved grew a warm target from
+about 150 to about 310 GB and filled the disk mid-build; deleting the 876
+stale `.exe`/`.pdb` files freed 111 GB. So on Windows each build before the
+lock reports what it built or found fresh (`--message-format=json-render-diagnostics`,
+the build's messages on the console as before), and `gpu-plan --sweep` then
+deletes, of each executable unit the builds reported, the copies they did not
+report, and prints one line: the files removed and the GB freed. A unit is
+what cargo's fingerprint says a copy was built as, its package, its target's
+kind and name and its features: a bin and its own test harness share a stem,
+two packages can each have a test file of one name, and a test built with
+other features is a unit of its own, so none is taken for another's stale
+copy. A copy goes with the files of its own `<stem>-<hash>`
+(`.pdb`, `.d`, `.exp`, `.lib` on Windows, the binary and its `.d` on Linux),
+never an rlib, an rmeta or another directory's file; a copy it cannot delete
+(a running one) stays whole and is named, and a failed sweep ends nothing. A copy
+of the same unit under another hash counts as stale whatever built it: should
+two builds of one test resolve its dependencies apart (another package
+selection, say), each run's sweep deletes the other's copy, which relinks at
+its next run, before its lock. On Linux, whose script builds under the lock and keeps no report, the
+sweep runs when the run ends, after the lock, and keeps the newest copy of each
+unit.
+
+The stale units' incremental directories go with them: cargo keeps one under
+`incremental/` for every unit hash it ever compiled (on 2026-12-08 the warm
+target's held 61.5 GB beside 6.5 GB of live `deps/`). Rustc names each
+`<crate>-<id>`, the id its `StableCrateId` in base 36, a hash of the crate
+name, cargo's `-C metadata` and the compiler's version that no file of
+cargo's names, so the directory is tied to its unit by time: it keeps only
+the session of its unit's last compile, whose name starts with the session's
+start in base-36 microseconds, and cargo stamps the unit's
+`.fingerprint/<package>-<hash>/invoked.timestamp` as it starts that compile
+(0.05 to 0.4 s before, measured). A directory's candidates are the units of
+its crate's name whose last compile started up to 30 s before its session; it
+goes only when it has candidates and none is live, so a lib and its test
+harness compiled together in an old build both go, and a directory no
+compile's time names stays. Live: every unit a build reported (an executable,
+an rlib or an rmeta naming its hash; the Windows profile reads them from its
+builds), and in a key no build reported, the last compiled. A unit the build
+just compiled is its own directory's candidate, so that directory stays. A
+directory taken wrongly costs its crate one compile without the cache, never a
+wrong build. `-KeepStale` / `--keep-stale` (`KEEP_STALE=1` through make) keeps
+them all; `make target-sweep` does the same by hand (the make page).
+
 **The machine paths come before everything** (#894): each variable
 `mk/gpu-profile-paths.txt` lists that the run's tests read (a `-Test` run's
 targets, the other stage's tree when one is skipped, else the whole list) and

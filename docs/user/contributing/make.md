@@ -28,6 +28,7 @@ Git for Windows' `usr\bin` on `PATH`). `make` alone lists every target.
 | `make gpu-status` / `gpu-guard` / `gpu-profile` | Who holds the card, the GPU lock's holder among it / refuse when it is held / the explicit GPU test profile, whole or only the tests it is given. |
 | `make gpu-profile-quick` | The GPU test profile's quick tier (from 0.12.0): the GPU tests a change's areas need, against `GPU_QUICK_BASE` (`main`), and one served canary per model family; `DRY_RUN=1` prints what it would run. |
 | `make gpu-profile-minimal` | The GPU test profile's minimal tier (from 0.12.0): the canaries, one representative test file per area the change touches and, within a 15-minute budget, the test files it changes: measured, about 30 minutes at most (40 for a change to every area's kernel files), unmeasured files and start-up on top; the same variables. |
+| `make target-sweep` | From 0.12.0: the stale copies of the test and bin executables in the worktree's target (`deps/` under `CARGO_TARGET_DIR` and the triple), deleted: of each unit, every copy but the newest, with its `.pdb` and its other files, and the incremental directories of the units a later compile replaced; one line says the files and directories removed and the GB freed. `DRY_RUN=1` names them and deletes nothing. CPU only, no lock. |
 | `make gpu-run CMD="…"` | One sh line under the GPU lock, for GPU work no other target runs (an example run in process, a server started by hand for a bench): waits for the lock up to `GPU_LOCK_WAIT` seconds, runs the guard, then the command as written (`$HOME` reaches sh, not make). |
 | `make bench-round-arms ROUND_ARMS_BASELINE=…` | The 27B's decode rounds served, a baseline release `ignis-server` against this tree's, under the GPU lock: the bench starts each leg's server itself, legs mirrored, and prints a table that flags a slower round or a text that differs (`ROUND_ARMS_BATCH`: `drafts15`, `drafts7` or `plain`; [`docs/agents/testing/bench.md`](../../agents/testing/bench.md#the-rounds-served-executable-against-executable-github-778)). |
 | `make bench-overtake` | The overtake share's scenario against the server `make start` runs: a ~120K-token prompt with an image, a short conversation with one tool call the bench plays itself, two neighbours (one too big to overtake, one short), at share 0 and at the configured one (`OVERTAKE_SHARE=…` names another; changed through `/v1/config` with a reload, then put back as the config file held it, a key it did not hold removed). It prints the times and flags a long prompt slowed beyond the share or a short conversation that did not improve. A request refused `503 engine_full` is resent after its `Retry-After`, as a client resends it, and its time holds the wait (`*` in the table). The server holds the GPU lock, so the bench takes none; for a 16 GB run start the server under the profile (`make start ARGS='--profile rtx-16gb'`) and run the same target ([`docs/agents/testing/bench.md`](../../agents/testing/bench.md#the-overtake-share-scripted-github-776)). |
@@ -78,6 +79,22 @@ now, the run ends there, naming each test file that would fail and by how
 much: close what holds the memory or free the disk, and run again.
 `RUN_SHORT=1` runs it anyway, and those files fail. `DRY_RUN=1` prints the
 same verdict.
+
+From 0.12.0 the GPU profile also deletes the stale copies of the test
+executables its builds relinked: cargo never deletes an old artifact, so after
+`main` moves under a warm worktree each test executable's old copy stays in
+the target's `deps/` beside the new one, with its `.pdb`, and the target
+doubles (about 150 to 310 GB, measured). On Windows it happens after the
+builds, before the lock, and the copies its builds reported stay; on Linux when
+the run ends, the newest copy of each kept. The stale units' incremental
+directories go too: cargo keeps one per unit hash forever (61.5
+GB of a warm target's, measured, beside 6.5 GB of live executables), and a
+directory taken wrongly only costs its crate one compile without the cache.
+One line says how many files and directories went and how many GB were
+freed. `KEEP_STALE=1` keeps them. `make target-sweep`
+does it by hand (`DRY_RUN=1` first, to see what would go). A copy of the same
+test under another hash counts as stale whatever built it: it relinks at the
+next run that needs it.
 
 `make MODEL=flash-next` serves Qwen3.8-Flash-Next from its container in the
 directory `IGNIS_FLASH_NEXT_DIR` names (`ARTIFACT` names another).

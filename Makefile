@@ -750,6 +750,18 @@ gpu-profile-quick: ## The GPU profile's quick tier, chosen by the diff's areas (
 gpu-profile-minimal: ## The GPU profile's minimal tier: one representative per touched area (GPU_QUICK_BASE=main, GPU_QUICK_SKIP=a,b, DRY_RUN=1)
 	$(GPU_PROFILE_MINIMAL)
 
+# The stale copies in this worktree's target (#906): cargo never deletes an
+# old artifact, so each test or bin executable relinked under a new hash
+# leaves its old copy, with its .pdb, in deps/. Of each unit (an executable
+# and its features, as cargo's fingerprint names them) every copy but the
+# newest goes, with its own files, and so does the incremental directory of
+# each unit a later compile of its key replaced; crates/gpu-plan chooses them,
+# and the GPU profile does the same after its builds. DRY_RUN=1 names them and
+# deletes nothing.
+.PHONY: target-sweep
+target-sweep: ## Delete the stale copies of the test and bin executables in the target's deps/ and the stale units' incremental dirs, the newest of each kept (DRY_RUN=1 names them)
+	$(CARGO) run --quiet -p ignis-gpu-plan $(CARGO_TARGET) --bin gpu-plan -- --sweep --deps '$(CARGO_TARGET_DIR)/$(TARGET_TRIPLE)/debug/deps' $(if $(filter 1,$(DRY_RUN)),--dry-run)
+
 # CMD is one sh line, passed as written ($HOME reaches sh, not make): an
 # in-process example (span_logits) or a server started by hand for a bench.
 # ignis-bench against a server make start started needs none: the server

@@ -30,6 +30,7 @@
 #   ... -Minimal [-Base main] [-Skip a,b] [-DryRun]
 #                                # the minimal tier: one representative per touched area
 #   ... -RunShort                # run even when the machine cannot host the run's tests now (#904)
+#   ... -KeepStale               # keep the stale copies of the relinked test executables (#906)
 #
 # The builds come first, before the lock (#710): the kernel leaf with its op
 # tests' executables and every test binary the run will start, each a stage
@@ -114,6 +115,18 @@
 # the same and runs anyway. -DryRun prints the verdict too. A tree without
 # mk/gpu-tests.txt (the selftest's stand-in) declares no need.
 #
+# The stale copies go after the builds (#906): cargo never deletes an old
+# artifact, so once the dependency graph under a warm worktree changes every
+# test executable relinks under a new hash and its old copy stays in deps/
+# with its .pdb (a target of 150 GB grew to 310 GB and filled the disk).
+# Each build reports what it built or found fresh (--message-format=
+# json-render-diagnostics, the messages on the console as before), and
+# `gpu-plan --sweep` deletes the other copies of those executables, each
+# unit's (crates/gpu-plan/src/sweep.rs), and the stale units' incremental
+# directories, printing what it freed.
+# -KeepStale (KEEP_STALE=1 through make) keeps them; a sweep that fails ends
+# nothing.
+#
 # Exit codes: 1 if a machine path the run's tests read is unset, the machine
 # cannot host the run's tests (without -RunShort), the lock
 # stays held past the wait, the preflight refuses (its own message says why)
@@ -133,7 +146,8 @@ param(
     [string]$Base = "main",
     [string[]]$Skip = @(),
     [switch]$DryRun,
-    [switch]$RunShort
+    [switch]$RunShort,
+    [switch]$KeepStale
 )
 
 $ErrorActionPreference = "Stop"
@@ -410,6 +424,20 @@ if (-not $Quick -and ($DryRun -or $Skip.Count -gt 0)) {
     Write-Error "GPU profile: -DryRun and -Skip belong to -Quick or -Minimal." -ErrorAction Continue
     exit 2
 }
+# The executables the builds before the lock reported (#906), for the sweep
+# of their stale copies, and their libraries (each rlib and rmeta), whose
+# units' incremental directories stay too: one build, its report read on the
+# way out. Its messages and a failed build's errors reach the console as
+# without the report; stdout carries the JSON alone.
+$Built = New-Object System.Collections.Generic.List[string]
+function Invoke-ReportedBuild([string[]]$Flags) {
+    & cargo test @Flags --no-run --message-format=json-render-diagnostics | ForEach-Object {
+        $line = [string]$_
+        if ($line -match '"executable":"((?:[^"\\]|\\.)+)"') { $script:Built.Add(($Matches[1] -replace '\\\\', '\')) }
+        foreach ($library in [regex]::Matches($line, '"((?:[^"\\]|\\.)+-[0-9a-f]{16}\.r(?:lib|meta))"')) { $script:Built.Add(($library.Groups[1].Value -replace '\\\\', '\')) }
+    }
+}
+
 $What = if ($Test.Count -gt 0) { "gpu-profile -Test $($Test -join ',')" } elseif ($Minimal) { "gpu-profile -Minimal -Base $Base" } elseif ($Quick) { "gpu-profile -Quick -Base $Base" } else { "gpu-profile" }
 $Hold = $null
 
@@ -536,7 +564,7 @@ try {
         if ($QuickPlan.Builds.Count -gt 0) {
             Invoke-Stage "cargo test build" {
                 foreach ($build in $QuickPlan.Builds) {
-                    & cargo test @build --no-run
+                    Invoke-ReportedBuild $build
                     if ($LASTEXITCODE -ne 0) { return }
                 }
             }
@@ -550,7 +578,7 @@ try {
         }
         Invoke-Stage "build the named tests" {
             foreach ($build in $Builds) {
-                & cargo test @build --no-run
+                Invoke-ReportedBuild $build
                 if ($LASTEXITCODE -ne 0) { return }
             }
         }
@@ -563,9 +591,9 @@ try {
         }
         if (-not $SkipCargoTests) {
             Invoke-Stage "cargo test build" {
-                & cargo test @CpuOracleBuild --no-run
+                Invoke-ReportedBuild $CpuOracleBuild
                 if ($LASTEXITCODE -ne 0) { return }
-                & cargo test @SweepBuild --no-run
+                Invoke-ReportedBuild $SweepBuild
             }
             # Stage 3 excludes the CPU oracle by test-name string, which
             # couples this script to a Rust fn name. A rename would silently
@@ -578,6 +606,20 @@ try {
                 Write-Error ("GPU profile: '{0}' is no longer a test in layer_reference_real, so stage 3's --skip would stop matching and re-run the CPU oracle inside the serialized sweep. Update the CpuOracleTest variable in this script." -f $CpuOracleTest)
                 exit 1
             }
+        }
+    }
+
+    # The stale copies of what the builds relinked (#906), before the lock:
+    # gpu-plan deletes the copies of each reported unit the builds did not
+    # report and prints the files and GB it freed.
+    if ($Built.Count -gt 0 -and -not $KeepStale) {
+        $BuiltList = Join-Path $env:TEMP "ignis-gpu-profile-built-$PID.txt"
+        [IO.File]::WriteAllLines($BuiltList, [string[]]$Built)
+        try {
+            & cargo run --quiet -p ignis-gpu-plan --bin gpu-plan -- --sweep --built $BuiltList
+            if ($LASTEXITCODE -ne 0) { Write-Host "GPU profile: the sweep of the stale copies failed (exit $LASTEXITCODE): the run goes on, the target keeps them." }
+        } finally {
+            Remove-Item $BuiltList -ErrorAction SilentlyContinue
         }
     }
 

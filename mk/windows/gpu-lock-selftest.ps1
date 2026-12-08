@@ -467,8 +467,8 @@ try {
     $on = '| profile=1 marker=yes lock=yes'
     $off = '| profile= marker=no lock=no'
     # #710: the builds and the CPU oracle's listing, before the lock and the preflight.
-    $builds = @("kernel  $off", "cargo test -p ignis-artifact --features cuda --test layer_reference_real --no-run $off",
-        "cargo test --workspace --exclude ignis-speech --features cuda --no-run $off",
+    $builds = @("kernel  $off", "cargo test -p ignis-artifact --features cuda --test layer_reference_real --no-run --message-format=json-render-diagnostics $off",
+        "cargo test --workspace --exclude ignis-speech --features cuda --no-run --message-format=json-render-diagnostics $off",
         "cargo test -p ignis-artifact --features cuda --test layer_reference_real -- --list $off")
     # The calls of the stages that need the card: none may run without the lock.
     function Get-LockedCalls { @($calls | Where-Object { $_ -like 'kernel -Test*' -or ($_ -like '* --ignored*' -and $_ -notlike '* --list *') }) }
@@ -528,7 +528,7 @@ try {
         Assert-Code "profile, two tests" 0
         $named = "cargo test --workspace --exclude ignis-speech --features cuda --no-fail-fast -- --ignored --exact --test-threads=1 --nocapture"
         Assert-That ($calls.Count -eq 4 -and
-            $calls[0] -eq "cargo test --workspace --exclude ignis-speech --features cuda --no-run $off" -and
+            $calls[0] -eq "cargo test --workspace --exclude ignis-speech --features cuda --no-run --message-format=json-render-diagnostics $off" -and
             $calls[1] -eq "cargo test --workspace --exclude ignis-speech --features cuda -- --list --ignored --exact a_gpu_test b_gpu_test $on" -and
             $calls[2] -eq "$named a_gpu_test $on" -and $calls[3] -eq "$named b_gpu_test $on") "profile, two tests: the calls are not as expected:`n$($calls -join "`n")"
         Assert-Says "profile, two tests" "gpu test a_gpu_test"
@@ -550,7 +550,7 @@ try {
         $core = 'cargo test -p ignis-core --features cuda --test named_gpu'
         $server = 'cargo test -p ignis-server --features cuda --lib'
         $exact = '--no-fail-fast -- --ignored --exact --test-threads=1 --nocapture'
-        Assert-That ($calls.Count -eq 6 -and $calls[0] -eq "$core --no-run $off" -and $calls[1] -eq "$server --no-run $off" -and
+        Assert-That ($calls.Count -eq 6 -and $calls[0] -eq "$core --no-run --message-format=json-render-diagnostics $off" -and $calls[1] -eq "$server --no-run --message-format=json-render-diagnostics $off" -and
             $calls[2] -eq "$core -- --list --ignored --exact a_gpu_test b_gpu_test $on" -and
             $calls[3] -eq "$server -- --list --ignored --exact a_gpu_test b_gpu_test $on" -and
             $calls[4] -eq "$core $exact a_gpu_test $on" -and $calls[5] -eq "$server $exact b_gpu_test $on") "profile, two tests in their own targets: the calls are not as expected:`n$($calls -join "`n")"

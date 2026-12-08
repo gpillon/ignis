@@ -34,6 +34,7 @@
 #   ... --minimal [--base main] [--skip a,b] [--dry-run]
 #                                # the minimal tier: one representative per touched area
 #   ... --run-short              # run even when the machine cannot host the run's tests now (#904)
+#   ... --keep-stale             # keep the stale copies of the relinked test executables (#906)
 #
 # The GPU lock (GitHub #707) is taken next and held for the whole run: while
 # another process holds it the script waits up to --wait-seconds, then fails
@@ -74,6 +75,15 @@
 # prints the same and runs anyway, --dry-run prints the verdict too. A tree
 # without mk/gpu-tests.txt (the selftest's stand-in) declares no need.
 #
+# The stale copies go when the run ends (#906), after the lock: cargo never
+# deletes an old artifact, so a relinked test executable's old copy stays in
+# deps/. This script builds under the lock and keeps no build report, so
+# `gpu-plan --sweep --deps` keeps the newest copy of each unit, as
+# `make target-sweep` does (the Windows script keeps the copies its builds
+# reported), and the stale units' incremental directories. --keep-stale (KEEP_STALE=1 through make) keeps them; a run whose
+# cargo stages never started, or a target with no deps/ (the selftest's
+# stand-in), sweeps nothing.
+#
 # Exit codes: 1 if a machine path the run's tests read is unset, the machine
 # cannot host the run's tests (without --run-short), the lock
 # stays held past the wait, the preflight refuses
@@ -97,8 +107,9 @@ base=main
 quick_skips=()
 dry_run=0
 run_short=0
+keep_stale=0
 usage() {
-    echo "usage: gpu-profile.sh [--threshold-mib N] [--skip-kernel-build] [--skip-cargo-tests] [--test NAME ...] [--wait-seconds N] [--quick|--minimal [--base REF] [--skip A,B] [--dry-run]] [--run-short]" >&2
+    echo "usage: gpu-profile.sh [--threshold-mib N] [--skip-kernel-build] [--skip-cargo-tests] [--test NAME ...] [--wait-seconds N] [--quick|--minimal [--base REF] [--skip A,B] [--dry-run]] [--run-short] [--keep-stale]" >&2
     exit 2
 }
 while [ $# -gt 0 ]; do
@@ -114,6 +125,7 @@ while [ $# -gt 0 ]; do
         --skip) [ $# -ge 2 ] || usage; quick_skips+=("$2"); shift ;;
         --dry-run) dry_run=1 ;;
         --run-short) run_short=1 ;;
+        --keep-stale) keep_stale=1 ;;
         *) usage ;;
     esac
     shift
@@ -179,6 +191,18 @@ write_summary() {
     printf '  %9.1fs  total\n' "$total"
 }
 
+# The stale copies of the run's test executables (#906), once the lock is
+# freed: of each unit, all but the newest copy, with their own files.
+stages_ran=0
+sweep_stale() {
+    [ "$stages_ran" = 1 ] && [ "$skip_cargo" = 0 ] && [ "$keep_stale" = 0 ] || return 0
+    local dir="${CARGO_TARGET_DIR:-target}"
+    case "$dir" in /*) ;; *) dir="$repo/$dir" ;; esac
+    [ -d "$dir/$target/debug/deps" ] || return 0
+    (cd "$repo" && "$cargo" run --quiet -p ignis-gpu-plan --target "$target" --bin gpu-plan -- --sweep --deps "$dir/$target/debug/deps") ||
+        echo "GPU profile: the sweep of the stale copies failed: the target keeps them."
+}
+
 # In an EXIT trap, so a run that failed a stage still reports where its time
 # went, and neither the marker nor the lock outlives the run.
 finish() {
@@ -188,6 +212,7 @@ finish() {
     unset IGNIS_GPU_PROFILE
     rm -f "$marker"
     lockctl release --pid $$
+    sweep_stale
     exit "$code"
 }
 
@@ -380,6 +405,7 @@ date -u +%Y-%m-%dT%H:%M:%SZ > "$marker"
 
 cd "$repo" || exit 1
 export IGNIS_GPU_PROFILE=1
+stages_ran=1
 echo "GPU profile: preflight passed -- running the profile."
 
 if [ "${#tests[@]}" -gt 0 ]; then
