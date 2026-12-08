@@ -59,6 +59,10 @@
 # Qwen4-35B-A3B's model directory, for its tests and examples
 # (MODEL=qwen4-35b-a3b takes ARTIFACT=<path> on the command line).
 # IGNIS_QWEN4_DIR ?= /path/to/models/Qwen4-35B-A3B-ignis
+# Qwen4-35B-A3B's file whose routed experts are NVFP4 (qwen4_35b_a3b_nvfp4.ignis),
+# its directory, for its tests (IGNIS_TEST_QWEN4_EXPERTS=nvfp4) and examples;
+# they read its references in IGNIS_QWEN4_DIR's.
+# IGNIS_QWEN4_NVFP4_DIR ?= /path/to/models/Qwen4-35B-A3B-NVFP4-ignis
 # The 27B's artifacts its GPU tests load: the NVFP4 one, the 16 GB trellis
 # (sc30) and the 12 GB trellis (ig28).
 # IGNIS_ARTIFACT_27B ?= /path/to/models/qwen3_8_27b_nvfp4full-v2.ninfer

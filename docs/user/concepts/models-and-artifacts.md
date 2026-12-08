@@ -109,8 +109,8 @@ needs no GPU, and that file is not in the catalog yet:
 |---|---|
 | `python -I tools/qwen4-nvfp4-experts/fetch.py --dest src` | lists the checkpoint's files at its pinned revision, stops at any it does not expect, then downloads its shards and JSON files and checks each shard's SHA-256 |
 | `convert --checkpoint src --base qwen4_35b_a3b.ignis --work work` | writes the experts as NVFP4 records, each layer checked against the checkpoint before it is done; a layer done already is kept |
-| `pack --base qwen4_35b_a3b.ignis --work work --weights-id <id> --date 2026-12-08 --smallest-card 32 --out qwen4_35b_a3b_nvfp4.ignis` | writes the file, then checks it as `check` does |
-| `check --base qwen4_35b_a3b.ignis --work work --file qwen4_35b_a3b_nvfp4.ignis` | reads both files whole: everything but the routed experts is the trellis file's, byte for byte, and every expert is the converted one |
+| `pack --base qwen4_35b_a3b.ignis --work work --weights-id <id> --date 2026-12-08 --smallest-card 32 --added-part dflash2 --out qwen4_35b_a3b_nvfp4.ignis` | writes the file, then checks it as `check` does; `--added-part dflash2` puts in it the DFlash2 drafter added beside the trellis file, `qwen4_35b_a3b.dflash2.ignis`, as it is, and refuses one that is not there or is another model's |
+| `check --base qwen4_35b_a3b.ignis --work work --file qwen4_35b_a3b_nvfp4.ignis` | reads both files whole: everything but the routed experts is the trellis file's, byte for byte, every expert is the converted one, and a drafter in it is the one beside the trellis file |
 
 ## The families
 

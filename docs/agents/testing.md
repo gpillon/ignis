@@ -351,12 +351,16 @@ runs under `IGNIS_GPU_PROFILE=1`, so a missing artifact is a hard failure
 there too. The `--ignored` legs that touch no GPU are skipped by name as
 well (`$NotGpuLegs`): the server's speech legs (the dictations through the
 route on the CPU and the diarizer's legs, which need the study disk, and the
-speech catalog's download), and the Flash-Next artifact's expert hash
+speech catalog's download), the Flash-Next artifact's expert hash
 (`flash_next_artifact`'s `real_flash_next_expert_bytes_are_the_converters`,
 about 160 s over the 71.8 GB container), which guards the artifact's bytes,
 not the code: the conversion's chain runs it once the container is packed,
 and a pack by hand is followed by it by hand
-(`tools/flash-next-converter/README.md`, #901). Each binary tests that its
+(`tools/flash-next-converter/README.md`, #901), and the DFlash2 drafter of
+Qwen4-35B-A3B's NVFP4 file opened from that file (`qwen4_nvfp4_artifact`'s
+`the_nvfp4_files_dflash2_drafter_opens_from_the_file`, seconds), which guards
+the file and runs by hand after each `ignis-artifact-experts pack` of it
+(#851). Each binary tests that its
 legs are listed.
 
 **Each test binary's time and loads** (Windows, #710). The script reads every
