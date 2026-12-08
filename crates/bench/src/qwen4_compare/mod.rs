@@ -413,6 +413,9 @@ pub struct Options {
     /// GitHub #886: the last build is the one before it started with the
     /// speed options on ([`SPEED_OPTIONS_WORDS`]), the comparison's second way.
     pub speed_options: bool,
+    /// GitHub #832: how long after a lane began reading a prompt of
+    /// [`Options::longest_tokens`] a short request is sent beside it.
+    pub reading_head_start: Duration,
 }
 
 impl Options {
@@ -435,6 +438,7 @@ impl Options {
             agent_requests: 6,
             kernels: true,
             speed_options: false,
+            reading_head_start: Duration::from_secs(1),
         }
     }
 
