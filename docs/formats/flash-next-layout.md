@@ -902,9 +902,9 @@ The 10,240 experts' records take 18,124,636,160 bytes.
 
 **The divisors.** Every divisor follows ignis's convention, `d = binary32(2688 / amax)`, the one the 27B's
 encoder writes (`NVFP4_MAXABS_DIVISOR_RNE_V1`). The checkpoint stores `scale = amax / 2688`, so `d` is the scale's
-reciprocal, rounded to nearest. A binary32 whose mantissa is above about √2 is not the binary32 reciprocal of any
-binary32: for such a scale no divisor's reciprocal is the scale, and the nearest one's is one unit in the last place
-from it. Of the checkpoint's 20,480 weight scales 2,942 are such, and 9 of its 80 activation scales; for every other
+reciprocal, rounded to nearest. Above a mantissa of √2 the reciprocals of binary32s lie further apart than binary32s
+do, so a growing share of the binary32s there (none at √2, about half near 2) is the rounded reciprocal of no binary32:
+for such a scale no divisor's reciprocal is the scale, and the nearest one's is one unit in the last place from it. Of the checkpoint's 20,480 weight scales 2,942 are such, and 9 of its 80 activation scales; for every other
 scale the divisor's reciprocal is the scale. The record and the file keep each scale beside its divisor, so a
 record, decoded with its scale, is the checkpoint's dequantized values exactly.
 
