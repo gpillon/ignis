@@ -303,6 +303,15 @@ lacks, the lock not taken. What a file asks is its `needs` line in
 - `kv-disk`: free space on the KV-disk test volume, `IGNIS_KV_DISK_TEST_DIR`'s
   (the worktree's `.scratch/kv-disk-gpu` when unset), against the file's tier
   and the tier's margin on its volume (`VOLUME_MARGIN_BYTES`, 10 GiB, #897).
+  `kv_disk_contention_gpu` and `live_move_contention_gpu`'s KV-disk leg also
+  check it themselves before they load, through `skip_or_fail`, naming the
+  directory, the free space and the need
+  (`crates/server/tests/support/kv_disk_volume.rs`, whose tier both open). A
+  short volume, run by hand or with `RUN_SHORT=1`, then ends the test there (a
+  skip off the profile, a failure under it). Before this check the tests ran
+  on, and reported the spill the volume turned away as "a spill lost work" or
+  "the run went idle first". `server_cpu`'s `kv_disk_volume` holds those files'
+  `needs kv-disk` line to that tier.
 
 `RUN_SHORT=1` (`-RunShort`, `--run-short`) prints the same and runs anyway:
 the files it named then fail. `DRY_RUN=1` prints the verdict at its end. A

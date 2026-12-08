@@ -21,6 +21,8 @@ mod failing_prefill;
 mod harness;
 #[path = "../support/held_tools_corpus.rs"]
 mod held_tools_corpus;
+#[path = "../support/kv_disk_volume.rs"]
+mod kv_disk_volume_support;
 #[path = "../support/kv_pool_pins.rs"]
 mod kv_pool_pins_support;
 #[path = "../support/lanes.rs"]
@@ -72,6 +74,7 @@ mod image_encoder_input;
 mod image_enhancement;
 mod images_http;
 mod instruction_policies;
+mod kv_disk_volume;
 mod kv_pool_pins;
 mod locate_auto;
 mod locate_segments;

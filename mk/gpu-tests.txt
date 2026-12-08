@@ -309,6 +309,8 @@ needs host-ram 33.2G crates/server/tests/model_switch_gpu.rs crates/server/tests
 # that would cross it (ignis_runtime::kv_disk::VOLUME_MARGIN_BYTES): a file
 # that writes there (it reads IGNIS_KV_DISK_TEST_DIR, which the guard holds
 # to this list) asks its tier, or the blob it writes, and the margin (#897).
+# The two contention files check the same themselves before they load, and
+# server_cpu's kv_disk_volume holds their lines to the tier they open.
 margin kv-disk 10G
 needs kv-disk 8G crates/server/tests/kv_disk_gpu.rs crates/server/tests/kv_disk_contention_gpu.rs
 needs kv-disk 8G crates/server/tests/live_moves_gpu.rs crates/server/tests/live_move_contention_gpu.rs

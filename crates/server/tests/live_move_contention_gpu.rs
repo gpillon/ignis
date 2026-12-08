@@ -37,7 +37,9 @@
 //! The pool is cut to one context (`--vram-kv-pool-bytes`'s token form, #309 P1)
 //! so that E cannot fit beside C. Machine-local: the Flash-Next artifact
 //! (`IGNIS_FLASH_NEXT_DIR`), the tier's files under this checkout's
-//! `.scratch/kv-disk-gpu/` (or `IGNIS_KV_DISK_TEST_DIR`).
+//! `.scratch/kv-disk-gpu/` (or `IGNIS_KV_DISK_TEST_DIR`), whose volume must
+//! have the tier and the margin the tier leaves on it free: the KV-disk leg
+//! refuses a shorter one by name before it loads (#897).
 //!
 //! The text decides the expert misses (GitHub #310): a round's misses are
 //! those of what its lanes generate, and greedy decode is not
@@ -53,6 +55,9 @@
 //! control without E0 and E.
 
 #![cfg(feature = "cuda")]
+
+#[path = "support/kv_disk_volume.rs"]
+mod kv_disk_volume;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -648,9 +653,13 @@ fn leg(tier: Tier, pace: ignis_runtime::TransferPace, forced: Texts) -> Option<L
     );
     let _ = std::fs::remove_dir_all(&blobs.0);
     std::fs::create_dir_all(&blobs.0).unwrap();
+    // The KV-RAM leg opens no tier.
+    if tier == Tier::KvDisk && kv_disk_volume::refuses(&blobs.0, kv_disk_volume::TIER_BYTES) {
+        return None;
+    }
     let (host_pool_bytes, kv_disk_bytes) = match tier {
         Tier::KvRam => (ARENA_BYTES, 0),
-        Tier::KvDisk => (0, 8 << 30),
+        Tier::KvDisk => (0, kv_disk_volume::TIER_BYTES),
     };
     let shape = EngineShape {
         max_context: CONTEXT,
