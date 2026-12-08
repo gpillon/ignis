@@ -518,15 +518,23 @@ pub struct Config {
     /// [`DEFAULT_VRAM_HEADROOM_BYTES`]) or named by `--vram-budget-bytes`,
     /// with `--vram-allow-oversubscription` only beside the latter.
     pub vram: VramMode,
-    /// Start Flash-Next with an expert cache below its 12 GiB floor, with a
-    /// warning (`--vram-allow-expert-cache-below-floor`, ADR 0045). The 27B,
-    /// which has no expert cache, refuses it.
+    /// Start an offloaded expert model with an expert cache below its floor,
+    /// with a warning (`--vram-allow-expert-cache-below-floor`, ADR 0045).
+    /// The 27B, which has no expert cache, refuses it.
     pub allow_expert_cache_below_floor: bool,
-    /// Flash-Next's pinned hot set, in bytes (`--vram-pinned-expert-bytes`,
-    /// GitHub #329 item 12): the calibration-hottest experts held in the
-    /// expert cache outside its LRU, with no copy in the host pool. 0 pins
-    /// none. The 27B, which has no expert cache, refuses it.
+    /// The expert cache floor the operator or the profile named
+    /// (`--vram-expert-cache-floor-bytes`, GitHub #857). `None`: the model
+    /// family's (12 GiB on Flash-Next, 4 GiB on Qwen4-35B-A3B).
+    pub expert_cache_floor_bytes: Option<u64>,
+    /// The pinned hot set's bytes as resolved (`--vram-pinned-expert-bytes`,
+    /// GitHub #329 item 12); what a load splits by is [`Config::expert_split`].
+    /// The 27B, which has no expert cache, refuses it.
     pub pinned_expert_bytes: u64,
+    /// How an offloaded expert model's expert cache splits into its fixed
+    /// part and its LRU (GitHub #857, ADR 0055): `--vram-expert-lru-bytes`
+    /// when it is set and the pinned hot set's bytes were not written
+    /// beside it, else `--vram-pinned-expert-bytes`. Both written is refused.
+    pub expert_split: ignis_core::residency::ExpertSplit,
     /// Flash-Next's expert cache rebalancing (`--vram-expert-rebalance` and
     /// its `-rounds`, `-ratio`, `-min-gain`; its extents
     /// `--vram-expert-extent-bytes`): its class pools follow the decode
@@ -1504,6 +1512,7 @@ fn derive(
     let explicit = |group: &str, name: &str| resolution.explicit(group, name);
 
     let vram = derive_vram(&resolution, &spelled)?;
+    let expert_split = derive_expert_split(&resolution, &spelled)?;
 
     let prompt_reuse = s.reuse.prompt;
     if explicit("reuse", "retained_interactive_ttl") && !prompt_reuse {
@@ -1654,7 +1663,9 @@ fn derive(
         kv_pool: s.vram.kv_pool_bytes,
         vram,
         allow_expert_cache_below_floor: s.vram.allow_expert_cache_below_floor,
+        expert_cache_floor_bytes: s.vram.expert_cache_floor_bytes,
         pinned_expert_bytes: s.vram.pinned_expert_bytes,
+        expert_split,
         expert_rebalance: s.vram.expert_rebalance.then_some(ignis_core::residency::ExpertRebalance {
             period_rounds: s.vram.expert_rebalance_rounds,
             extent_bytes: s.vram.expert_extent_bytes,
@@ -1829,6 +1840,36 @@ fn derive_vram(resolution: &Resolution, spelled: &impl Fn(&str, &str) -> String)
         }
         Some(budget_bytes) => Ok(VramMode::Explicit { budget_bytes, allow_oversubscription: s.allow_oversubscription }),
     }
+}
+
+/// The expert cache's split (GitHub #857, ADR 0055): one field decides it.
+/// The pinned hot set's bytes and the LRU's both written by the operator are
+/// refused; the one the operator wrote beats the profile's other; between a
+/// profile's two, the LRU's, which a profile names only for the model it
+/// splits that way. Neither: the pinned hot set's bytes, 0 by default, the
+/// whole cache the LRU. A pinned hot set's 0 written is its default, as a
+/// written headroom at its default is beside a budget: it names nothing, so
+/// a file `config generate` wrote, which writes it beside the LRU's bytes,
+/// reads back the split that ran.
+fn derive_expert_split(
+    resolution: &Resolution,
+    spelled: &impl Fn(&str, &str) -> String,
+) -> Result<ignis_core::residency::ExpertSplit, ConfigError> {
+    use ignis_core::residency::ExpertSplit;
+    let s = &resolution.settings.vram;
+    let pin_named = resolution.explicit("vram", "pinned_expert_bytes");
+    let lru_named = !resolution.adapts("vram", "expert_lru_bytes") && s.expert_lru_bytes.is_some();
+    if pin_named && lru_named {
+        return Err(ConfigError(format!(
+            "`{}` and `{}` are mutually exclusive: one decides the expert cache's split, the fixed part's bytes or the LRU's",
+            spelled("vram", "pinned_expert_bytes"),
+            spelled("vram", "expert_lru_bytes")
+        )));
+    }
+    Ok(match s.expert_lru_bytes.filter(|_| !pin_named) {
+        Some(lru_bytes) => ExpertSplit::Lru(lru_bytes),
+        None => ExpertSplit::Fixed(s.pinned_expert_bytes),
+    })
 }
 
 /// `--download-endpoint` and `--download-catalog` (spec model-download/02):

@@ -965,7 +965,21 @@ Start above free memory, with a warning. Needs `budget_bytes`.
 | Per model | `--qwen38flashnext-vram-allow-expert-cache-below-floor`, `--qwen435ba3b-vram-allow-expert-cache-below-floor` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-Start with an expert cache below its 12 GiB floor, with a warning — decode slows sharply below it. One that holds every expert has no floor.
+Start with an expert cache below its floor (`expert_cache_floor_bytes`: 12 GiB on Flash-Next, 4 GiB on Qwen4-35B-A3B), with a warning — decode slows sharply below it. One that holds every expert has no floor.
+
+### `vram.expert_cache_floor_bytes`
+
+| | |
+|---|---|
+| Flag | `--vram-expert-cache-floor-bytes` |
+| Env var | `IGNIS_VRAM_EXPERT_CACHE_FLOOR_BYTES` |
+| Kind | `bytes` |
+| Default | `unset` |
+| Models | Qwen3.8-Flash-Next, Qwen4-35B-A3B |
+| Per model | `--qwen38flashnext-vram-expert-cache-floor-bytes`, `--qwen435ba3b-vram-expert-cache-floor-bytes` |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+The smallest expert cache an offloaded load starts with: below it the start is refused, naming the bytes missing. Unset, the model's own: 12 GiB on Flash-Next, 4 GiB on Qwen4-35B-A3B (provisional, until its offloaded loads are measured).
 
 ### `vram.pinned_expert_bytes`
 
@@ -979,7 +993,21 @@ Start with an expert cache below its 12 GiB floor, with a warning — decode slo
 | Per model | `--qwen38flashnext-vram-pinned-expert-bytes`, `--qwen435ba3b-vram-pinned-expert-bytes` |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The calibration-hottest experts held in the expert cache for the whole load, outside its LRU, with no copy in the pinned host pool: whole experts, hottest first, until they reach this many bytes. The pool takes that much less RAM; the LRU has those slots fewer (Flash-Next on the 5090: nothing measurable at 1 GiB, ~1% of three-lane decode at 2 GiB). 0 pins none; the `rtx5090` profile pins 2 GiB of Flash-Next's. A card that holds every expert keeps none in RAM anyway and ignores it.
+The expert cache's fixed part, the pinned hot set: the calibration-hottest experts held in the cache for the whole load, outside its LRU, with no copy in the expert pool in host RAM: whole experts, hottest first, until they reach this many bytes. The pool takes that much less RAM; the LRU has those slots fewer (Flash-Next on the 5090: nothing measurable at 1 GiB, ~1% of three-lane decode at 2 GiB). 0, the default, names nothing: `expert_lru_bytes` splits the cache if set, else the whole cache is the LRU. Not with `expert_lru_bytes`; the `rtx5090` profile fixes 2 GiB of Flash-Next's. A card that holds every expert keeps none in RAM anyway and ignores it.
+
+### `vram.expert_lru_bytes`
+
+| | |
+|---|---|
+| Flag | `--vram-expert-lru-bytes` |
+| Env var | `IGNIS_VRAM_EXPERT_LRU_BYTES` |
+| Kind | `bytes` |
+| Default | `unset` |
+| Models | Qwen3.8-Flash-Next, Qwen4-35B-A3B |
+| Per model | `--qwen38flashnext-vram-expert-lru-bytes`, `--qwen435ba3b-vram-expert-lru-bytes` |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+The expert cache's LRU: the bytes of the cache whose experts move, each with its copy in the expert pool in host RAM. The LRU keeps at least this much, and the fixed part takes the rest, hottest whole experts first; never less than the widest decode step's slots. Not with `pinned_expert_bytes`. Unset, the profile's for the model and the card, else the whole cache is the LRU. A card that holds every expert ignores it.
 
 ### `vram.expert_rebalance`
 

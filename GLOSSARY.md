@@ -306,8 +306,9 @@ Expert projections of one shape and one K, hence one byte size: eight classes,
 each with its own slot pool in the expert cache.
 
 **Expert pool**:
-Every expert projection, in pinned host RAM for the life of the load. Only an
-offloaded load has one; a **device-only** load has none.
+Every expert projection outside the **fixed part**, in pinned host RAM for the
+life of the load: the copies the **LRU** reads its misses from (ADR 0055). Only
+an offloaded load has one; a **device-only** load has none.
 
 **Device-only residency**:
 A resident load's expert residency (ADR 0054): the expert cache holds every
@@ -315,10 +316,30 @@ projection, so there is no expert pool. At load each record is **admitted**
 from the artifact straight to its slot, a layer at a time, and no step misses.
 
 **Expert cache**:
-The VRAM slot pools, one per **K class**, that hold the projections in use,
-replaced least-recently-used; a plan line at load, which sizes the cache and
-splits it among the pools. Its bytes are fixed for the load; **rebalancing**
-moves the split. It takes what the **KV pool policy** leaves.
+The VRAM slot pools, one per **K class**, that hold the projections in use; a
+plan line at load, which sizes the cache and splits it among the pools. On an
+offloaded load it is a **fixed part** and an **LRU** (ADR 0055). Its bytes are
+fixed for the load; **rebalancing** moves the split. It takes what the **KV
+pool policy** leaves, and an offloaded load refuses to start below its model's
+**expert cache floor**.
+
+**LRU (expert cache)**:
+The part of an offloaded load's **expert cache** whose projections move,
+replaced least-recently-used, each with its copy in the **expert pool**
+(`--vram-expert-lru-bytes`, ADR 0055): the cache less its **fixed part**, and
+never fewer slots per K class than the widest decode step's. **Rebalancing**
+and **lending** act on it alone. _Avoid_: "dynamic part".
+
+**Fixed part (expert cache)**:
+The **pinned hot set**, as the **expert cache**'s split names it beside the
+**LRU** (ADR 0055).
+
+**Expert cache floor**:
+The smallest **expert cache** an offloaded load starts with (ADR 0045), each
+model's own unless `--vram-expert-cache-floor-bytes` names one: 12 GiB on
+Flash-Next, 4 GiB on Qwen4-35B-A3B (provisional). Below it the start is
+refused, naming the bytes missing, unless
+`--vram-allow-expert-cache-below-floor`.
 
 **Rebalancing**:
 The expert cache's split among its **K class** pools following the decode
@@ -392,12 +413,16 @@ hold; with nothing lent it does nothing. A failed hand-back leaves the ring
 lent, and the next prefill hands back again. _Avoid_: "reclaim".
 
 **Pinned hot set**:
-The calibration-hottest experts an offloaded load keeps in its **expert cache**
-for its whole life (`--vram-pinned-expert-bytes`: 0 by default, 2 GiB under
-the `rtx5090` profile; ADR 0055). Each projection is a **pinned expert**: a
-slot past its K class's LRU slots, a hit whenever selected, never evicted or
-copied, and no copy in the **expert pool**, which is smaller by their bytes.
-_Avoid_: "pinned" alone for it: the expert pool is pinned (page-locked) host
+The **fixed part** of an offloaded load's **expert cache**: the
+calibration-hottest whole experts held in their slots for the load's whole
+life, with no copy in host RAM (ADR 0055). One field sizes it: its own bytes
+(`--vram-pinned-expert-bytes`; 2 GiB of Flash-Next's under the `rtx5090`
+profile), or the **LRU**'s, the fixed part taking the rest
+(`--vram-expert-lru-bytes`, Qwen4-35B-A3B's profiles). Each projection is a
+**pinned expert**: a slot past its K class's LRU slots, a hit whenever
+selected, never evicted or copied, and no copy in the **expert pool**, which
+is smaller by their bytes. _Avoid_: "static part".
+Also _avoid_ "pinned" alone for it: the expert pool is pinned (page-locked) host
 memory. Nor "pinned" for the slots a step selects: a step **holds** them only
 until it ends (the kernel's `s_held`, the policy model's `held`), held in the
 sense a request holds a **media embedding** — in use until released — where a

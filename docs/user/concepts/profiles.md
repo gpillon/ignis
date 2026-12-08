@@ -227,12 +227,16 @@ Why each:
   writes recorded agent requests faster than the model's DFlash2 drafter, which
   is the faster one for code and JSON alone
   ([how to choose](speculative-decoding.md#qwen4-35b-a3bs-two-drafters)).
-- **Pinned hot experts.** Keeping the calibration-hottest 2 GiB of experts in the
-  cache gives back 2.149 GB of host RAM for 0.1 to 0.2 percent of one-lane and
-  0.2 to 1.1 percent of three-lane decode, with greedy text unchanged. At 4 GiB
-  the cost reached 4.3 and 5.9 percent
+- **Pinned hot experts.** Keeping Flash-Next's calibration-hottest 2 GiB of
+  experts in the cache, its fixed part, gives back 2.149 GB of host RAM for 0.1
+  to 0.2 percent of one-lane and 0.2 to 1.1 percent of three-lane decode, with
+  greedy text unchanged. At 4 GiB the cost reached 4.3 and 5.9 percent
   ([finding](../../findings/2026-10-18-pinned-hot-set-measured-on-the-5090.md),
-  [ADR 0055](../../adr/0055-a-pinned-hot-set-is-opt-in.md)).
+  [ADR 0055](../../adr/0055-an-offloaded-expert-cache-keeps-a-fixed-part-and-an-lru.md)).
+  Qwen4-35B-A3B, whose experts all fit this card, splits its cache by the LRU's
+  bytes where a smaller budget streams them: 8 GiB, a provisional value
+  (`vram.expert_lru_bytes`, the same on `rtx-24gb` and `rtx-16gb`, 5 GiB on
+  `rtx-12gb`; [host RAM](../configuration/host-ram.md#host-ram-for-qwen4-35b-a3b)).
 
 ### `rtxpro6000`
 

@@ -74,9 +74,14 @@ pub struct EngineShape {
     /// `--vram-allow-expert-cache-below-floor` (ADR 0045): a Flash-Next load whose
     /// expert cache falls below its floor starts with a warning.
     pub allow_expert_cache_below_floor: bool,
-    /// `--vram-pinned-expert-bytes` (GitHub #329 item 12): a Flash-Next load's
-    /// pinned hot set, held in its expert cache with no copy in the host pool.
-    pub pinned_expert_bytes: u64,
+    /// `--vram-expert-cache-floor-bytes` (GitHub #857): the floor the operator
+    /// named; `None` takes the family's ([`EngineShape::expert_cache_floor_for`]).
+    pub expert_cache_floor_bytes: Option<u64>,
+    /// How an offloaded expert model's expert cache splits into its fixed
+    /// part, the pinned hot set held with no copy in the expert pool (GitHub
+    /// #329 item 12), and its LRU (GitHub #857): `--vram-pinned-expert-bytes`
+    /// or `--vram-expert-lru-bytes`.
+    pub expert_split: ignis_core::residency::ExpertSplit,
     /// `--vram-expert-rebalance` and its settings: a Flash-Next load's class
     /// pools follow the decode traffic; `None` keeps the split made at load.
     pub expert_rebalance: Option<ignis_core::residency::ExpertRebalance>,
@@ -232,7 +237,8 @@ impl Default for EngineShape {
                 headroom_bytes: crate::config::DEFAULT_VRAM_HEADROOM_BYTES,
             },
             allow_expert_cache_below_floor: false,
-            pinned_expert_bytes: 0,
+            expert_cache_floor_bytes: None,
+            expert_split: ignis_core::residency::ExpertSplit::Fixed(0),
             expert_rebalance: crate::config::default_expert_rebalance(),
             expert_lend: crate::config::default_expert_lend(),
             host_pool_bytes: crate::config::DEFAULT_HOST_POOL_BYTES,
@@ -292,7 +298,8 @@ impl From<&crate::config::Config> for EngineShape {
             kv_pool: config.kv_pool,
             vram: config.vram,
             allow_expert_cache_below_floor: config.allow_expert_cache_below_floor,
-            pinned_expert_bytes: config.pinned_expert_bytes,
+            expert_cache_floor_bytes: config.expert_cache_floor_bytes,
+            expert_split: config.expert_split,
             expert_rebalance: config.expert_rebalance,
             expert_lend: config.expert_lend,
             host_pool_bytes: config.host_pool_bytes,
@@ -575,6 +582,13 @@ impl EngineShape {
     /// 0 (off) on the 27B.
     pub fn kv_disk_bytes_for(&self, family: ignis_core::compute::ModelFamily) -> u64 {
         self.kv_disk_bytes.unwrap_or_else(|| ignis_runtime::kv_disk::default_bytes(family))
+    }
+
+    /// The expert cache floor of an offloaded load of `family` (ADR 0045,
+    /// GitHub #857): the operator's, or the family's -- 12 GiB on Flash-Next,
+    /// 4 GiB on Qwen4-35B-A3B.
+    pub fn expert_cache_floor_for(&self, family: ignis_core::compute::ModelFamily) -> u64 {
+        self.expert_cache_floor_bytes.unwrap_or_else(|| ignis_core::residency::expert_cache_floor_bytes(family))
     }
 
     /// The fewest tokens a restore from KV-disk must save on a load of
@@ -928,6 +942,8 @@ pub fn with_flash_next_vision(
 /// line carries: how the n-gram hot rows were sized, the host retained
 /// slots, and where a vision load keeps its tower.
 pub struct FlashNextHostDetails {
+    /// GitHub #857: the expert cache's split beside the expert pool line.
+    pub expert_split: ExpertSplitLine,
     pub ngram_hot_budget: ignis_core::ngram_table::HotBudget,
     pub ngram_hot_budget_bytes: u64,
     pub ngram_whole_table: bool,
@@ -963,6 +979,9 @@ pub fn log_flash_next_host_plan(
         vision_pool_bytes = request.vision_pool_bytes,
         vision_residency = details.vision.map(ignis_core::VisionResidency::as_str),
         expert_pool_bytes = request.expert_pool_bytes,
+        expert_split = %details.expert_split.split,
+        expert_fixed_bytes = details.expert_split.fixed_bytes,
+        expert_lru_bytes = details.expert_split.lru_bytes,
         load_staging_bytes = request.load_staging_bytes,
         staging_bytes = request.staging_bytes,
         kv_disk_staging_bytes = request.staging_bytes,
@@ -1239,11 +1258,13 @@ pub fn flash_next_speculation_text(speculation: Option<ignis_core::speculation::
 /// ([`DrafterBytes`], and the plan's `drafter_round` line). #843 (ADR
 /// 0063): the context the load lowered to hold every expert, in `adapted`
 /// as `ignis.runtime.vram_plan` spells it; empty when it adapted nothing.
+/// GitHub #857: the expert cache's fixed part and LRU and the expert pool
+/// beside them ([`ExpertSplitLine`]).
 #[allow(clippy::too_many_arguments)]
 pub fn log_flash_next_plan(
     family: ignis_core::compute::ModelFamily, plan: &ignis_core::VramPlan, expected_hit_rate: f64, lanes: u32, speculation: &str,
     drafter: DrafterBytes, start: ignis_runtime::PlanStart, vision: Option<ignis_core::Vision>,
-    adapted: &[crate::adaptation::AdaptStep],
+    adapted: &[crate::adaptation::AdaptStep], expert_split: ExpertSplitLine,
 ) {
     let lines = plan.lines;
     let adapted = crate::adaptation::steps_text(adapted);
@@ -1265,6 +1286,10 @@ pub fn log_flash_next_plan(
         residency_fixed_bytes = plan.residency_bytes,
         prefill_staging_bytes = plan.staging_ring_bytes,
         expert_cache_bytes = plan.expert_cache_bytes,
+        expert_split = %expert_split.split,
+        expert_fixed_bytes = expert_split.fixed_bytes,
+        expert_lru_bytes = expert_split.lru_bytes,
+        expert_pool_bytes = expert_split.expert_pool_bytes,
         expected_hit_rate,
         oversubscribed = plan.oversubscribed,
         lanes,
@@ -1286,15 +1311,52 @@ pub fn log_flash_next_plan(
     );
 }
 
-/// `ignis.runtime.flash_next_pinned_experts` (GitHub #329 item 12): a load that
-/// asked for a pinned hot set (`--vram-pinned-expert-bytes`) says what it
-/// pinned -- the bytes the host pool no longer holds, the experts and
-/// projections, per class, and the LRU's slots left around them -- or, on a
-/// device-only load, that it pinned nothing, its pool being 0 already.
+/// The expert cache's split as a load's plan and host plan name it (GitHub
+/// #857): the field that decided it, the fixed part's bytes (the pinned hot
+/// set, no copy in the expert pool), the LRU's, and the expert pool's.
+/// A device-only load holds every expert in its slot for its life with no
+/// pool (ADR 0054): its whole cache is fixed, it has no LRU, and the field
+/// moves nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExpertSplitLine {
+    pub split: ignis_core::residency::ExpertSplit,
+    pub fixed_bytes: u64,
+    pub lru_bytes: u64,
+    pub expert_pool_bytes: u64,
+}
+
+impl ExpertSplitLine {
+    /// The line of a load whose class pools `cache` hold `fixed` beside their
+    /// LRU, as `split` asked, and an expert pool of `expert_pool_bytes`.
+    pub fn of(
+        split: ignis_core::residency::ExpertSplit,
+        cache: &ignis_core::residency::ExpertCachePlan,
+        fixed: &ignis_core::residency::PinnedExperts,
+        expert_pool_bytes: u64,
+        device_only: bool,
+    ) -> Self {
+        if device_only {
+            return Self { split, fixed_bytes: cache.pooled_bytes(), lru_bytes: 0, expert_pool_bytes: 0 };
+        }
+        Self { split, fixed_bytes: fixed.bytes, lru_bytes: cache.lru_bytes(fixed), expert_pool_bytes }
+    }
+}
+
+/// `ignis.runtime.flash_next_pinned_experts` (GitHub #329 item 12, #857): a load
+/// whose split fixes a part (`--vram-pinned-expert-bytes` or
+/// `--vram-expert-lru-bytes`) says what it pinned -- the bytes the host pool
+/// no longer holds, the experts and projections, per class, and the LRU's
+/// slots left around them -- or, on a device-only load, that it pinned
+/// nothing, its pool being 0 already. `pinned_expert_budget_bytes` is the
+/// pinned hot set's bytes asked, 0 when the LRU's decided the split.
 pub fn log_flash_next_pinned_experts(
-    budget_bytes: u64, pinned: &ignis_core::residency::PinnedExperts, cache: &ignis_core::residency::ExpertCachePlan,
-    device_only: bool,
+    split: ignis_core::residency::ExpertSplit, pinned: &ignis_core::residency::PinnedExperts,
+    cache: &ignis_core::residency::ExpertCachePlan, device_only: bool,
 ) {
+    let budget_bytes = match split {
+        ignis_core::residency::ExpertSplit::Fixed(bytes) => bytes,
+        ignis_core::residency::ExpertSplit::Lru(_) => 0,
+    };
     use ignis_core::residency::KClass;
     let lru = pinned.lru_capacity(cache.capacity());
     let per_class = |slots: &[u32; KClass::COUNT]| {
@@ -1303,6 +1365,7 @@ pub fn log_flash_next_pinned_experts(
     // hotpath-lint-allow: one line per model load.
     tracing::info!(
         name: "ignis.runtime.flash_next_pinned_experts",
+        expert_split = %split,
         pinned_expert_budget_bytes = budget_bytes,
         pinned_bytes = pinned.bytes,
         pinned_experts = pinned.experts(),
@@ -1372,10 +1435,11 @@ pub fn log_flash_next_expert_lend(
     );
 }
 
-/// `ignis.runtime.expert_cache_below_floor` (ADR 0045): the WARN a Flash-Next
-/// load emits when `--vram-allow-expert-cache-below-floor` started it with an
-/// expert cache below `floor_bytes` -- the cache, the floor, and the knobs
-/// that would lift it. Nothing for a cache at or above the floor.
+/// `ignis.runtime.expert_cache_below_floor` (ADR 0045): the WARN an offloaded
+/// expert model's load emits when `--vram-allow-expert-cache-below-floor`
+/// started it with an expert cache below `floor_bytes`, its family's (GitHub
+/// #857) -- the cache, the floor, and the knobs that would lift it. Nothing
+/// for a cache at or above the floor.
 pub fn warn_expert_cache_below_floor(cache: &ignis_core::residency::ExpertCachePlan, floor_bytes: u64) {
     if !cache.below_floor {
         return;
@@ -1387,7 +1451,7 @@ pub fn warn_expert_cache_below_floor(cache: &ignis_core::residency::ExpertCacheP
         floor_bytes,
         expected_hit_rate = cache.expected_hit_rate,
         knobs = "a smaller --vram-kv-pool-bytes, --model-prefill-chunk or --vram-headroom-bytes, fewer --reuse-retained-device, \
-                 or --spec-backend off",
+                 or --spec-backend off; --vram-expert-cache-floor-bytes names the floor",
         "the expert cache is below its floor (--vram-allow-expert-cache-below-floor): decode slows sharply below it"
     );
 }
@@ -1890,7 +1954,7 @@ fn flash_next_engine_options(
         max_context_tokens: shape.max_context,
         kv_format: shape.kv_format,
         decode_lanes: lanes,
-        pinned_expert_bytes: shape.pinned_expert_bytes,
+        expert_split: shape.expert_split,
         rebalance: shape.expert_rebalance,
         lend: shape.expert_lend,
         capture_graphs: true,
@@ -1948,11 +2012,11 @@ pub(crate) fn flash_next_load(
         device_only, expert_traffic, plan_cache_request, residency_pools, PoolsRefused,
         LOOKAHEAD_WIDTH,
     };
-    use ignis_core::residency::load::{catalog, pinned_staging_bytes, pool_layout, pool_layout_without, stream_staging_bytes};
+    use ignis_core::residency::load::{catalog, host_expert_lines};
     use ignis_core::ngram_table::NgramTable;
     use ignis_core::residency::{
         available_physical_bytes, ngram_hot_rows_room, plan_expert_cache, plan_host, prefill_staging_ring_bytes,
-        residency_table_bytes, HostPlanRequest, EXPERT_CACHE_FLOOR_BYTES,
+        residency_table_bytes, HostPlanRequest,
     };
     use ignis_core::seq::SeqPool;
     use ignis_runtime::{FlashNextLeaf, KV_PAGE_TOKENS};
@@ -2159,9 +2223,12 @@ pub(crate) fn flash_next_load(
     // total is the budget the cache's share is read against, and the ring is
     // the one the plan placed (none on the resident branch).
     let traffic = expert_traffic(artifact_path, &cat)?;
+    // GitHub #857: the family's floor, unless the operator named one.
+    let floor_bytes = shape.expert_cache_floor_for(family);
     let plan_split = plan_expert_cache(&plan_cache_request(
         &vram,
         tables,
+        floor_bytes,
         shape.allow_expert_cache_below_floor,
         &options,
         &cat,
@@ -2169,24 +2236,49 @@ pub(crate) fn flash_next_load(
     ))
     .map_err(|e| e.to_string())?;
     log_vram_warnings(&vram);
-    warn_expert_cache_below_floor(&plan_split, EXPERT_CACHE_FLOOR_BYTES);
+    warn_expert_cache_below_floor(&plan_split, floor_bytes);
     let speculation_text = flash_next_speculation_text(speculation, lanes);
-    log_flash_next_plan(family, &vram, plan_split.expected_hit_rate, lanes, &speculation_text, drafter_bytes, start, shape.vision, &adapted);
     options.kv_pool_pages = Some(vram.kv_page_count);
     options.expert_cache_bytes = vram.expert_cache_bytes;
-    // GitHub #329 item 12: the load's pools and pinned hot set, from the call
-    // `build_residency` makes with these same options, so the host plan
-    // charges the pool the load fills; refused here, before anything loads,
-    // when the pin cannot leave every class its widest decode step (the
-    // load names where its budget was set). Logged only when asked for, so
-    // a load at 0 logs what it did before.
+    // GitHub #329 item 12, #857: the load's pools and its fixed part, the
+    // pinned hot set, from the call `build_residency` makes with these same
+    // options, so the plan names the split and the host plan charges the
+    // pool the load fills; refused here, before anything loads, when a
+    // pinned hot set cannot leave every class its widest decode step (the
+    // load names where its bytes were set). The pins are logged when a
+    // pinned hot set's bytes were asked, or when the LRU's split an offloaded
+    // load, so a load that fixes none logs what it did before, and a
+    // device-only one ignores a profile's LRU bytes quietly.
     let load_pools = residency_pools(&options, &cat, &traffic).map_err(|refused| match refused {
         PoolsRefused::Pin(refusal) => FlashNextLoadError::PinnedExperts(refusal),
         split => FlashNextLoadError::Other(split.to_string()),
     })?;
-    if shape.pinned_expert_bytes > 0 {
-        let device_only = device_only(&options, &cat);
-        log_flash_next_pinned_experts(shape.pinned_expert_bytes, &load_pools.pinned, &load_pools.cache, device_only);
+    let every_expert_resident = device_only(&options, &cat);
+    // A load whose cache holds every expert pins no expert pool: its records
+    // go from the file to their slots through a few layer buffers, the
+    // load staging line's (`build_residency`), all freed before the leaf
+    // reads the n-gram hot rows (`FlashNextLeaf::open`). An offloaded one's
+    // pool holds every projection outside the fixed part, whose records go
+    // to their slots through the same buffers.
+    let (expert_pool_bytes, load_staging_bytes) =
+        host_expert_lines(&plan.experts, &cat, &load_pools.pinned, every_expert_resident).map_err(|e| e.to_string())?;
+    let expert_split =
+        ExpertSplitLine::of(shape.expert_split, &load_pools.cache, &load_pools.pinned, expert_pool_bytes, every_expert_resident);
+    log_flash_next_plan(
+        family,
+        &vram,
+        plan_split.expected_hit_rate,
+        lanes,
+        &speculation_text,
+        drafter_bytes,
+        start,
+        shape.vision,
+        &adapted,
+        expert_split,
+    );
+    let lru_split = matches!(shape.expert_split, ignis_core::residency::ExpertSplit::Lru(_));
+    if shape.expert_split.fixes_any() && !(lru_split && every_expert_resident) {
+        log_flash_next_pinned_experts(shape.expert_split, &load_pools.pinned, &load_pools.cache, every_expert_resident);
     }
     log_flash_next_expert_rebalance(ignis_core::flash_next::rebalance_settings(&options, &cat));
     log_flash_next_expert_lend(
@@ -2195,7 +2287,6 @@ pub(crate) fn flash_next_load(
         &cat,
         load_pools.cache.staging_ring_bytes,
     );
-    let pinned = load_pools.pinned;
     // Spec flash-next/05: what one sequence's reusable state costs, derived
     // from the topology -- the image a retained slot or a blob holds, and
     // what each token adds to the pages.
@@ -2218,23 +2309,6 @@ pub(crate) fn flash_next_load(
     // staging line when the tier is named.
     let kv_disk_bytes = shape.kv_disk_bytes_for(family);
     let kv_disk_staging_bytes = if kv_disk_bytes > 0 { ignis_runtime::kv_disk::STAGING_BYTES } else { 0 };
-    // A load whose cache holds every expert pins no expert pool: its records
-    // go from the file to their slots through a few layer buffers, the
-    // load staging line's (`build_residency`), all freed before the leaf
-    // reads the n-gram hot rows (`FlashNextLeaf::open`).
-    let (expert_pool_bytes, load_staging_bytes) = if device_only(&options, &cat) {
-        (0, stream_staging_bytes(&plan.experts).map_err(|e| e.to_string())?)
-    } else if pinned.is_empty() {
-        (pool_layout(&plan.experts).bytes, 0)
-    } else {
-        // The pool without the pinned records, which go to their slots
-        // through a few buffers held while the experts load.
-        let by_key = pinned.by_key(&cat);
-        (
-            pool_layout_without(&plan.experts, &by_key).bytes,
-            pinned_staging_bytes(&plan.experts, &by_key).map_err(|e| e.to_string())?,
-        )
-    };
     // GitHub #557: under the host residency, the tower's spans and the
     // embedding pool, each a line of its own.
     let (vision_tower_bytes, vision_pool_bytes) = tower.as_ref().map_or((0, 0), |(tower, width)| {
@@ -2285,6 +2359,7 @@ pub(crate) fn flash_next_load(
             request,
             &host,
             FlashNextHostDetails {
+                expert_split,
                 ngram_hot_budget: shape.ngram_hot_bytes,
                 ngram_hot_budget_bytes: options.ngram.hot_bytes,
                 ngram_whole_table: footprint.is_whole(options.ngram.hot_bytes),
@@ -3001,7 +3076,8 @@ mod tests {
             kv_pool: Some(ignis_core::KvPoolSize::Tokens(512 * 1024)),
             vram: EngineShape::default().vram,
             allow_expert_cache_below_floor: true,
-            pinned_expert_bytes: 0,
+            expert_cache_floor_bytes: None,
+            expert_split: ignis_core::residency::ExpertSplit::Fixed(0),
             expert_rebalance: None,
             expert_lend: None,
             host_pool_bytes: crate::config::DEFAULT_HOST_POOL_BYTES,
@@ -3962,12 +4038,12 @@ mod tests {
             context: ignis_runtime::ContextCharge { bytes: CONTEXT, source: ignis_runtime::ContextSource::Measured },
         };
         use ignis_core::compute::ModelFamily;
-        let event_of_adapted = |family: ModelFamily, plan: &ignis_core::VramPlan, adapted: &[crate::adaptation::AdaptStep]| {
+        let event_of_split = |family: ModelFamily, plan: &ignis_core::VramPlan, adapted: &[crate::adaptation::AdaptStep], split: ExpertSplitLine| {
             use tracing_subscriber::layer::SubscriberExt;
             let sink = std::sync::Arc::new(ignis_logging::MemorySink::new());
             let subscriber = tracing_subscriber::registry().with(ignis_logging::JsonLayer::new(sink.clone()));
             tracing::subscriber::with_default(subscriber, || {
-                log_flash_next_plan(family, plan, 0.5, 3, "off", DrafterBytes::default(), start, None, adapted)
+                log_flash_next_plan(family, plan, 0.5, 3, "off", DrafterBytes::default(), start, None, adapted, split)
             });
             let records: Vec<serde_json::Value> =
                 sink.lines().iter().map(|line| serde_json::from_str(line).expect("json")).collect();
@@ -3977,6 +4053,9 @@ mod tests {
             move |name: &str| {
                 event.get(name).or_else(|| event["attributes"].get(name)).cloned().unwrap_or_else(|| panic!("no `{name}` in {event}"))
             }
+        };
+        let event_of_adapted = |family: ModelFamily, plan: &ignis_core::VramPlan, adapted: &[crate::adaptation::AdaptStep]| {
+            event_of_split(family, plan, adapted, ExpertSplitLine::default())
         };
         let event_of = |family: ModelFamily, plan: &ignis_core::VramPlan| event_of_adapted(family, plan, &[]);
         let plan = plan_at(31 << 30);
@@ -4027,6 +4106,51 @@ mod tests {
         };
         let field = event_of_adapted(ModelFamily::Qwen4_35bA3b, &plan_of(11 << 30, 31 << 30), &[lowered]);
         assert_eq!(field("adapted"), "max_context 1048576 -> 917504 (adapt_context_step 65536, every expert in VRAM)");
+
+        // GitHub #857: the plan names the expert cache's fixed part, its LRU
+        // and the expert pool beside them, and the field that split it.
+        let split = ExpertSplitLine {
+            split: ignis_core::residency::ExpertSplit::Lru(8 << 30),
+            fixed_bytes: 1_000_000_000,
+            lru_bytes: 8_600_000_000,
+            expert_pool_bytes: 11_130_058_240,
+        };
+        let field = event_of_split(ModelFamily::Qwen4_35bA3b, &plan_of(11 << 30, 31 << 30), &[], split);
+        assert_eq!(field("expert_split"), "expert_lru_bytes 8589934592");
+        assert_eq!(field("expert_fixed_bytes"), 1_000_000_000u64);
+        assert_eq!(field("expert_lru_bytes"), 8_600_000_000u64);
+        assert_eq!(field("expert_pool_bytes"), 11_130_058_240u64);
+        let field = event_of(ModelFamily::FlashNext, &plan_at(31 << 30));
+        assert_eq!((field("expert_split"), field("expert_fixed_bytes")), ("pinned_expert_bytes 0".into(), 0.into()));
+    }
+
+    /// GitHub #857: an offloaded load's split is its pools' fixed part and
+    /// the LRU beside it, and its expert pool; a device-only one's whole
+    /// cache is fixed, with no LRU and no pool, whatever the field asked.
+    #[test]
+    fn the_split_line_names_the_fixed_part_the_lru_and_the_pool() {
+        use ignis_core::residency::{ClassPool, ExpertCachePlan, ExpertSplit, KClass, PinnedExperts, Projection, ProjectionId};
+        let mut pools = [ClassPool::default(); KClass::COUNT];
+        (pools[0], pools[4]) = (ClassPool { slots: 40, bytes: 8_000 }, ClassPool { slots: 40, bytes: 4_000 });
+        let cache = ExpertCachePlan {
+            cache_bytes: 12_000,
+            pools,
+            staging_ring_bytes: 0,
+            table_bytes: 0,
+            expected_hit_rate: 0.5,
+            below_floor: false,
+            classes: Default::default(),
+        };
+        let fixed = PinnedExperts {
+            projections: Projection::ALL.map(|p| ProjectionId::new(0, 6, p)).to_vec(),
+            per_class: [1, 0, 0, 0, 1, 0, 0, 0],
+            bytes: 300,
+        };
+        let split = ExpertSplit::Lru(10_000);
+        let line = ExpertSplitLine::of(split, &cache, &fixed, 50_000, false);
+        assert_eq!(line, ExpertSplitLine { split, fixed_bytes: 300, lru_bytes: 11_700, expert_pool_bytes: 50_000 });
+        let resident = ExpertSplitLine::of(split, &cache, &PinnedExperts::default(), 0, true);
+        assert_eq!(resident, ExpertSplitLine { split, fixed_bytes: 12_000, lru_bytes: 0, expert_pool_bytes: 0 });
     }
 
     /// GitHub #815: the start says which drafter runs and what it takes: its
@@ -4081,7 +4205,18 @@ mod tests {
         let text = flash_next_speculation_text(dflash2, 3);
         let drafter = DrafterBytes { weights: 223_000_000, window: 10 << 20 };
         tracing::subscriber::with_default(subscriber, || {
-            log_flash_next_plan(ignis_core::compute::ModelFamily::Qwen4_35bA3b, &plan, 1.0, 3, &text, drafter, start, None, &[])
+            log_flash_next_plan(
+                ignis_core::compute::ModelFamily::Qwen4_35bA3b,
+                &plan,
+                1.0,
+                3,
+                &text,
+                drafter,
+                start,
+                None,
+                &[],
+                ExpertSplitLine::default(),
+            )
         });
         let event: serde_json::Value = serde_json::from_str(&sink.lines()[0]).expect("json");
         let field = |name: &str| event["attributes"][name].clone();
@@ -4227,6 +4362,12 @@ mod tests {
         let fits = request(64 << 30);
         let host = ignis_core::residency::plan_host(&fits).expect("64 GiB holds it");
         let details = || FlashNextHostDetails {
+            expert_split: ExpertSplitLine {
+                split: ignis_core::residency::ExpertSplit::Fixed(2 << 30),
+                fixed_bytes: 2_200_000_000,
+                lru_bytes: 14_000_000_000,
+                expert_pool_bytes: 38 << 30,
+            },
             ngram_hot_budget: ignis_core::ngram_table::HotBudget::default(),
             ngram_hot_budget_bytes: 1 << 30,
             ngram_whole_table: false,
@@ -4239,6 +4380,9 @@ mod tests {
         assert_eq!((attributes["vision_tower_bytes"].as_u64(), attributes["vision_pool_bytes"].as_u64()), (Some(TOWER), Some(POOL)));
         assert_eq!(attributes["vision_residency"], "host");
         assert_eq!(attributes["planned_bytes"].as_u64(), Some(host.total_bytes));
+        // GitHub #857: the expert pool's line beside the split it follows.
+        assert_eq!(attributes["expert_split"], "pinned_expert_bytes 2147483648");
+        assert_eq!((attributes["expert_fixed_bytes"].as_u64(), attributes["expert_lru_bytes"].as_u64()), (Some(2_200_000_000), Some(14_000_000_000)));
         assert_eq!(host.total_bytes, TOWER + POOL + (38 << 30) + (1 << 30) + (1 << 30) + (2 << 30));
 
         // The tower alone does not fit beside the margin.
@@ -4287,7 +4431,9 @@ mod tests {
             use tracing_subscriber::layer::SubscriberExt;
             let sink = std::sync::Arc::new(ignis_logging::MemorySink::new());
             let subscriber = tracing_subscriber::registry().with(ignis_logging::JsonLayer::new(sink.clone()));
-            tracing::subscriber::with_default(subscriber, || log_flash_next_pinned_experts(1 << 30, pinned, &cache, device_only));
+            tracing::subscriber::with_default(subscriber, || {
+                log_flash_next_pinned_experts(ignis_core::residency::ExpertSplit::Fixed(1 << 30), pinned, &cache, device_only)
+            });
             let records: Vec<serde_json::Value> =
                 sink.lines().iter().map(|line| serde_json::from_str(line).expect("json")).collect();
             assert_eq!(records.len(), 1, "{records:?}");
@@ -4299,6 +4445,7 @@ mod tests {
         };
         let field = event(&pinned, false);
         assert_eq!(field("pinned_expert_budget_bytes"), 1u64 << 30);
+        assert_eq!(field("expert_split"), "pinned_expert_bytes 1073741824");
         assert_eq!(field("pinned_bytes"), 1_646_592 + 827_392);
         assert_eq!(field("pinned_experts"), 1);
         assert_eq!(field("pinned_projections"), 2);
@@ -4517,6 +4664,19 @@ mod tests {
         }
         assert!(capture(&plan(true, 2_000)).is_empty(), "a cache above its floor warns nothing");
         assert_eq!(EXPERT_CACHE_FLOOR_BYTES, 12 << 30);
+        assert!(knobs.contains("--vram-expert-cache-floor-bytes"), "{knobs}");
+    }
+
+    /// GitHub #857: each family's floor unless the operator names one.
+    #[test]
+    fn an_offloaded_load_s_floor_is_its_family_s_or_the_operator_s() {
+        use ignis_core::compute::ModelFamily;
+        let shape = EngineShape::default();
+        assert_eq!(shape.expert_cache_floor_for(ModelFamily::FlashNext), 12 << 30);
+        assert_eq!(shape.expert_cache_floor_for(ModelFamily::Qwen4_35bA3b), 4 << 30);
+        let named = EngineShape { expert_cache_floor_bytes: Some(6 << 30), ..shape };
+        assert_eq!(named.expert_cache_floor_for(ModelFamily::Qwen4_35bA3b), 6 << 30);
+        assert_eq!(named.expert_cache_floor_for(ModelFamily::FlashNext), 6 << 30);
     }
 
     #[test]

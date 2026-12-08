@@ -1241,6 +1241,74 @@ fn the_pinned_expert_budget_is_0_by_default_2_gib_under_the_rtx5090_profile_and_
     assert_eq!((fitted.pinned_expert_bytes, dropped), (0, vec!["--vram-pinned-expert-bytes".to_owned()]));
 }
 
+/// GitHub #857 (ADR 0055): one field splits an offloaded expert cache into
+/// its fixed part and its LRU. Flash-Next under `rtx5090` keeps its 2 GiB
+/// pinned hot set, byte for byte; Qwen4-35B-A3B takes the profile's LRU
+/// bytes for its card class (provisional values); the field the operator
+/// writes beats the profile's other; both written are refused, by name.
+#[test]
+fn one_field_splits_the_expert_cache_and_both_named_are_refused() {
+    use ignis_core::residency::ExpertSplit;
+    let qwen4 = ModelFamily::Qwen4_35bA3b;
+    let split = |config: &Config, family: ModelFamily| config.for_family(family).unwrap().expert_split;
+    let rtx5090 = config(&["--profile", "rtx5090"]);
+    assert_eq!(split(&rtx5090, ModelFamily::FlashNext), ExpertSplit::Fixed(2 * GIB), "Flash-Next's plans unchanged");
+    assert_eq!(split(&rtx5090, qwen4), ExpertSplit::Lru(8 * GIB));
+    for (profile, lru) in [("rtx-24gb", 8 * GIB), ("rtx-16gb", 8 * GIB), ("rtx-12gb", 5 * GIB)] {
+        let config = config(&["--profile", profile]);
+        assert_eq!((split(&config, qwen4), split(&config, ModelFamily::FlashNext)), (ExpertSplit::Lru(lru), ExpertSplit::Fixed(0)), "{profile}");
+    }
+    let none = config(&["--profile", "none"]);
+    assert_eq!((split(&none, qwen4), split(&none, ModelFamily::FlashNext)), (ExpertSplit::Fixed(0), ExpertSplit::Fixed(0)));
+    // The operator's field beats the profile's other.
+    let lru = config(&["--profile", "rtx5090", "--vram-expert-lru-bytes", "12G"]);
+    assert_eq!(split(&lru, ModelFamily::FlashNext), ExpertSplit::Lru(12 * GIB), "over the profile's pinned hot set");
+    let pinned = config(&["--profile", "rtx5090", "--qwen435ba3b-vram-pinned-expert-bytes", "1G"]);
+    assert_eq!(split(&pinned, qwen4), ExpertSplit::Fixed(GIB), "over the profile's LRU");
+    let zero = config(&["--profile", "rtx5090", "--qwen435ba3b-vram-pinned-expert-bytes", "0"]);
+    assert_eq!(split(&zero, qwen4), ExpertSplit::Lru(8 * GIB), "a 0 written is the field's default: it names nothing");
+    let whole = config(&["--profile", "rtx5090", "--qwen435ba3b-vram-expert-lru-bytes", "1024G"]);
+    assert_eq!(split(&whole, qwen4), ExpertSplit::Lru(1 << 40), "an LRU past the cache fixes nothing");
+    // A generated file and the effective document read back the split that ran.
+    for flags in [&["--profile", "rtx5090", "--vram-expert-lru-bytes", "12G"][..], &["--profile", "rtx5090"][..]] {
+        for family in [ModelFamily::FlashNext, qwen4] {
+            let started = config(flags).for_family(family).unwrap();
+            for (file, document) in [("g.yaml", file::generated_document(&started)), ("c.yaml", file::effective_document(&started))] {
+                let files = MemFiles::with(&[(file, &Format::Yaml.write(&document))]);
+                let read = with_files(&["--config", file, "--profile", "rtx5090"], no_env, &files).and_then(|read| read.for_family(family));
+                let read = read.unwrap_or_else(|e| panic!("{flags:?} on {family:?}, {file}: {e}
+{document}"));
+                assert_eq!(read.expert_split, started.expert_split, "{flags:?} on {family:?}, {file}");
+            }
+        }
+    }
+    // Both written: refused, naming both.
+    let err = refused(&["--vram-pinned-expert-bytes", "1G", "--vram-expert-lru-bytes", "8G"]);
+    assert!(err.contains("--vram-pinned-expert-bytes") && err.contains("--vram-expert-lru-bytes"), "{err}");
+    assert!(err.contains("mutually exclusive"), "{err}");
+    let meta = schema::field("vram", "expert_lru_bytes").expect("declared");
+    assert!(meta.visible && meta.patchable && meta.reload_required && meta.scoped);
+    // The 27B has no expert cache: the field named is refused there.
+    let err = served_model_for(&lru, ModelFamily::Qwen38_27b).expect_err("no expert cache");
+    assert!(err.0.contains("--vram-expert-lru-bytes") && err.0.contains("27B"), "{}", err.0);
+}
+
+/// GitHub #857: an offloaded load's floor is its family's unless named; the
+/// operator's floor reaches the load, and the 27B refuses it.
+#[test]
+fn the_expert_cache_floor_is_the_family_s_unless_named() {
+    let default = config(&[]);
+    assert_eq!(default.expert_cache_floor_bytes, None, "the family's");
+    let named = config(&["--vram-expert-cache-floor-bytes", "6G"]);
+    assert_eq!(named.expert_cache_floor_bytes, Some(6 * GIB));
+    let shape = crate::runtime::EngineShape::from(&named);
+    assert_eq!(shape.expert_cache_floor_for(ModelFamily::Qwen4_35bA3b), 6 * GIB);
+    let meta = schema::field("vram", "expert_cache_floor_bytes").expect("declared");
+    assert!(meta.visible && meta.patchable && meta.reload_required && meta.scoped);
+    let err = served_model_for(&named, ModelFamily::Qwen38_27b).expect_err("no expert cache");
+    assert!(err.0.contains("--vram-expert-cache-floor-bytes") && err.0.contains("27B"), "{}", err.0);
+}
+
 /// Flash-Next's expert cache rebalancing (its class pools following the
 /// decode traffic): on by default, every 16 decode rounds, 64 MiB extents, a
 /// ratio of 3, a floor of 10% of an extent's bytes; each setting from a flag,

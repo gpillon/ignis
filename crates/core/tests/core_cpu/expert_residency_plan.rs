@@ -3,8 +3,9 @@
 //! into eight K-class pools, the prefill staging ring. Pure arithmetic over
 //! numbers the loader has measured or read from the artifact.
 
+use ignis_core::compute::ModelFamily;
 use ignis_core::residency::{
-    ExpertCachePlanError, ExpertCacheRequest, ExpertCatalog, ExpertTraffic, DEFAULT_HOST_MARGIN_BYTES,
+    expert_cache_floor_bytes, ExpertCachePlanError, ExpertCacheRequest, ExpertCatalog, ExpertTraffic, DEFAULT_HOST_MARGIN_BYTES,
     HostPlanError, HostPlanRequest, KBits, MEASURED_ONE_ROW_PREFETCH_BUDGET_BYTES,
     MEASURED_THREE_ROW_PREFETCH_BUDGET_BYTES, Projection, ProjectionId, default_prefetch_budget, human_bytes,
     holds_every_expert, min_slots_per_class, pin_hot_experts, plan_expert_cache, plan_host, prefill_staging_ring_bytes,
@@ -418,7 +419,9 @@ fn a_set_of_experts_that_fits_whole_is_resident_however_small() {
 /// The two plans a load makes, on a 32 GB card with Qwen4-35B-A3B's experts:
 /// 40 layers of 256, each 2048 x 512 in gate, up and down at 3 bits, 11.25 GiB
 /// in all. Every expert is in VRAM with no ring to stage through, the KV pool
-/// takes the rest, and the 12 GiB floor has nothing to say.
+/// takes the rest, and the floor has nothing to say. On a 16 GB card's budget
+/// the experts offload, and the model's own floor (GitHub #857), not
+/// Flash-Next's 12 GiB, decides whether the cache is enough.
 #[test]
 fn qwen4_35b_a3bs_experts_are_resident_on_a_32_gb_card() {
     use ignis_core::{ExpertResidency, KvPoolPolicy, Residency, VramLines, VramMode, VramRequest, plan_vram};
@@ -430,7 +433,7 @@ fn qwen4_35b_a3bs_experts_are_resident_on_a_32_gb_card() {
     let traffic = ExpertTraffic::new(&catalog, vec![1; 40 * 256]).expect("traffic");
     let tables = residency_table_bytes(40, 256, 8192, 16);
     let page_bytes = 200_000;
-    let plan = |budget_bytes| {
+    let plan = |budget_bytes, floor_bytes| {
         let vram = plan_vram(&VramRequest {
             mode: VramMode::Explicit { budget_bytes, allow_oversubscription: false },
             free_at_start_bytes: budget_bytes,
@@ -456,7 +459,7 @@ fn qwen4_35b_a3bs_experts_are_resident_on_a_32_gb_card() {
             planned_bytes: vram.total_bytes - vram.residency_bytes - vram.expert_cache_bytes,
             staging_ring_bytes: vram.staging_ring_bytes,
             table_bytes: tables,
-            floor_bytes: ignis_core::residency::EXPERT_CACHE_FLOOR_BYTES,
+            floor_bytes,
             allow_below_floor: false,
             catalog: &catalog,
             traffic: &traffic,
@@ -464,15 +467,26 @@ fn qwen4_35b_a3bs_experts_are_resident_on_a_32_gb_card() {
         });
         (vram, cache)
     };
-    let (vram, cache) = plan(30 * GIB);
+    let qwen4_floor = expert_cache_floor_bytes(ModelFamily::Qwen4_35bA3b);
+    let (vram, cache) = plan(30 * GIB, qwen4_floor);
     assert_eq!((vram.kv_pool_policy, vram.staging_ring_bytes, vram.expert_cache_bytes), (KvPoolPolicy::Resident, 0, total));
     let cache = cache.expect("resident, whatever the floor");
     assert_eq!((cache.pooled_bytes(), cache.below_floor), (total, false));
     assert!(holds_every_expert(&catalog, cache.cache_bytes), "no expert has a copy in host RAM (ADR 0054)");
-    // A 16 GB card's budget holds no whole set, and the floor is asked again.
-    let (vram, cache) = plan(15 * GIB);
+    // A 16 GB card's budget holds no whole set, and the floor is asked again:
+    // the model's own lets the offloaded cache through, Flash-Next's would not.
+    let (vram, cache) = plan(15 * GIB, qwen4_floor);
     assert_eq!(vram.kv_pool_policy, KvPoolPolicy::Offloaded);
-    assert!(matches!(cache, Err(ExpertCachePlanError::BelowFloor { .. })), "{cache:?}");
+    let cache = cache.expect("above Qwen4-35B-A3B's floor");
+    assert!(cache.cache_bytes > qwen4_floor && cache.cache_bytes < 12 * GIB, "{}", cache.cache_bytes);
+    let (_, flash_next_floor) = plan(15 * GIB, expert_cache_floor_bytes(ModelFamily::FlashNext));
+    assert!(matches!(flash_next_floor, Err(ExpertCachePlanError::BelowFloor { .. })), "{flash_next_floor:?}");
+    // Below its own floor it is refused, naming the bytes missing.
+    let (vram, cache) = plan(11 * GIB, qwen4_floor);
+    let Err(ExpertCachePlanError::BelowFloor { cache_bytes, floor_bytes, .. }) = cache else { panic!("{cache:?}") };
+    assert_eq!((cache_bytes, floor_bytes), (vram.expert_cache_bytes, qwen4_floor));
+    let missing = format!("{} bytes below its {qwen4_floor}-byte floor", qwen4_floor - cache_bytes);
+    assert!(cache.unwrap_err().to_string().contains(&missing), "{missing}");
 }
 
 #[test]

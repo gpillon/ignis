@@ -41,6 +41,7 @@ mod decision_request;
 mod decode_runs;
 mod default_max_tokens;
 mod drafter_floor;
+mod expert_cache_split;
 mod expert_format;
 mod expert_residency;
 mod expert_residency_fixture;

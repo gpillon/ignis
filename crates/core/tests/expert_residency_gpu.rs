@@ -19,7 +19,9 @@
 //!   keys against `ResidencyModel::pin`.
 //! - The committed recorded trace (`kernel/tests/fixtures/residency/trace_v1.txt`)
 //!   replayed with its favourite experts pinned, step for step against
-//!   `ResidencyModel::pin` (acceptance 4 on a recorded trace, with pins).
+//!   `ResidencyModel::pin` (acceptance 4 on a recorded trace, with pins);
+//!   and again with the cache split into a fixed part and an LRU by the
+//!   LRU's bytes, as a load splits it (GitHub #857).
 //! - Rebalancing at production sizes: Flash-Next's geometry at its record
 //!   sizes over 256, classes of thousands of slots and more than 1024
 //!   extents, at the shipped period, ratio and floor, step for step against
@@ -42,9 +44,10 @@ use ignis_artifact::{CudaDevice, Device, DeviceBuffer};
 use ignis_core::gpu_profile;
 use ignis_core::residency::device::{self, DeviceReport, DeviceResidency, LendDesc, NO_BUDGET, RebalanceDesc, ResidencyDesc};
 use ignis_core::residency::{
-    ExpertCatalog, KBits, KClass, LayerStep, Lend, LendCounts, LendSchedule, LendingCounters, Phase, PolicyConfig,
-    PrefetchBudget, ProjectionId, Projection, Rebalance, ResidencyMirror, ResidencyModel, StepError, StepOutcome,
-    default_prefetch_budget, min_slots_per_class, residency_table_bytes,
+    ExpertCatalog, ExpertSplit, ExpertTraffic, KBits, KClass, LayerStep, Lend, LendCounts, LendSchedule,
+    LendingCounters, Phase, PolicyConfig, PrefetchBudget, ProjectionId, Projection, Rebalance, ResidencyMirror,
+    ResidencyModel, StepError, StepOutcome, default_prefetch_budget, fixed_part, min_slots_per_class,
+    residency_table_bytes,
 };
 
 const TOP_K: usize = 10;
@@ -478,9 +481,66 @@ fn assert_counters_equal(gpu: &DeviceResidency, model: &ResidencyModel, at: &str
 #[test]
 #[ignore = "GPU: run under scripts/gpu-profile.ps1"]
 fn the_recorded_trace_replays_pinned_as_in_the_policy_model() {
-    if let Some((steps, pinned_hits)) = replay_recorded_trace_pinned() {
+    if let Some((steps, pinned_hits)) = replay_recorded_trace_pinned(hand_pinned) {
         println!("{steps} recorded steps with pinned keys equal on the device and in the policy model ({pinned_hits} pinned hits)");
     }
+}
+
+/// GitHub #857 (spec #853): the same recorded trace with the expert cache
+/// split into a fixed part and an LRU as a load splits it by the LRU's bytes
+/// ([`fixed_part`]): half the pools for the LRU, the trace's own selections
+/// its calibration order, each class keeping half its slots. The device and
+/// the policy model count the same hits, misses and evictions.
+#[test]
+#[ignore = "GPU: run under scripts/gpu-profile.ps1"]
+fn the_recorded_trace_replays_its_fixed_part_and_lru_as_in_the_policy_model() {
+    if let Some((steps, pinned_hits)) = replay_recorded_trace_pinned(lru_split) {
+        println!("{steps} recorded steps with a fixed part and an LRU equal on the device and in the policy model ({pinned_hits} fixed hits)");
+    }
+}
+
+/// The trace's favourite experts pinned by hand: experts 0-2 of every layer
+/// whole (the trace routes the low experts most, a quarter of the ids two
+/// times in three), as long as each class keeps at least half its slots for
+/// the LRU.
+fn hand_pinned(trace: &RecordedTrace) -> Vec<ProjectionId> {
+    let catalog = &trace.catalog;
+    let mut pinned: Vec<ProjectionId> = Vec::new();
+    let mut taken = [0u32; 8];
+    for expert in 0..3u16 {
+        for layer in 0..catalog.layers() {
+            let both = Projection::ALL.map(|p| ProjectionId::new(layer, expert, p));
+            let mut after = taken;
+            for id in both {
+                after[catalog.class_of(id).index()] += 1;
+            }
+            if (0..8).all(|c| after[c] <= trace.capacity[c] / 2) {
+                taken = after;
+                pinned.extend(both);
+            }
+        }
+    }
+    pinned
+}
+
+/// The fixed part a load keeps with half the pools' bytes asked for its LRU
+/// ([`fixed_part`], `ExpertSplit::Lru`), the trace's selections as the
+/// calibration traffic, each class keeping half its smallest class's slots.
+fn lru_split(trace: &RecordedTrace) -> Vec<ProjectionId> {
+    let catalog = &trace.catalog;
+    let mut counts = vec![0u64; usize::from(catalog.layers()) * usize::from(catalog.experts())];
+    for s in &trace.steps {
+        for &e in s.ids.iter().filter(|&&e| e >= 0) {
+            counts[usize::from(s.layer) * usize::from(catalog.experts()) + e as usize] += 1;
+        }
+    }
+    let traffic = ExpertTraffic::new(catalog, counts).expect("the trace's traffic");
+    let pooled: u64 = (0..KClass::COUNT).map(|c| u64::from(trace.capacity[c]) * catalog.slot_bytes_at(c)).sum();
+    let keep = trace.capacity.iter().copied().filter(|&n| n > 0).min().expect("a class with slots") / 2;
+    let fixed = fixed_part(catalog, &traffic, trace.capacity, keep, ExpertSplit::Lru(pooled / 2)).expect("never refused");
+    let lru: u64 = (0..KClass::COUNT).map(|c| u64::from(fixed.lru_capacity(trace.capacity)[c]) * catalog.slot_bytes_at(c)).sum();
+    assert!(lru >= pooled / 2, "the LRU keeps at least its bytes: {lru} of {pooled}");
+    fixed.projections
 }
 
 /// One `step` record of the fixture: its selection and its lookahead rows
@@ -556,7 +616,7 @@ fn read_recorded_trace() -> RecordedTrace {
 
 /// The recorded trace through the device and the policy model with a pinned
 /// hot set: the steps run and the pinned keys they hit, or `None` on a skip.
-fn replay_recorded_trace_pinned() -> Option<(usize, usize)> {
+fn replay_recorded_trace_pinned(fix: fn(&RecordedTrace) -> Vec<ProjectionId>) -> Option<(usize, usize)> {
     let mut dev = match CudaDevice::create(0) {
         Ok(d) => d,
         Err(e) => {
@@ -567,25 +627,12 @@ fn replay_recorded_trace_pinned() -> Option<(usize, usize)> {
     let trace = read_recorded_trace();
     let catalog = &trace.catalog;
     let experts = catalog.experts();
-    // The trace routes the low experts most (a quarter of the ids two times
-    // in three): pin experts 0-2 of every layer whole, as long as each class
-    // keeps at least half its slots for the LRU.
-    let mut pinned: Vec<ProjectionId> = Vec::new();
-    let mut taken = [0u32; 8];
-    for expert in 0..3u16 {
-        for layer in 0..catalog.layers() {
-            let both = Projection::ALL.map(|p| ProjectionId::new(layer, expert, p));
-            let mut after = taken;
-            for id in both {
-                after[catalog.class_of(id).index()] += 1;
-            }
-            if (0..8).all(|c| after[c] <= trace.capacity[c] / 2) {
-                taken = after;
-                pinned.extend(both);
-            }
-        }
-    }
+    let pinned = fix(&trace);
     assert!(pinned.len() >= 8, "a pinned set to test: {pinned:?}");
+    let mut taken = [0u32; 8];
+    for &id in &pinned {
+        taken[catalog.class_of(id).index()] += 1;
+    }
     // A load pins out of the pools' slots: the LRU keeps the rest.
     let lru: [u32; 8] = std::array::from_fn(|c| trace.capacity[c] - taken[c]);
     let mut model = ResidencyModel::new(

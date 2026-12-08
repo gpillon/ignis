@@ -7,7 +7,7 @@
 - Scope: core / Flash-Next expert residency with a pinned hot set (`vram.pinned_expert_bytes`, 1, 2 and 4 GiB): the host plan's expert pool, the process's RAM, the expert cache's decode hit rate, decode tok/s and load time on the rtx5090 profile, and one load with MTP on
 - Topic: flash-next
 - Related: [GitHub #329](https://github.com/gpillon/ignis/issues/329) (item 12),
-  [ADR 0055](../adr/0055-a-pinned-hot-set-is-opt-in.md),
+  [ADR 0055](../adr/0055-an-offloaded-expert-cache-keeps-a-fixed-part-and-an-lru.md),
   [A partially exclusive expert pool on the 5090](2026-10-18-partial-exclusive-expert-pool.md),
   [spec flash-next/03](../specs/flash-next/03-expert-residency.md)
 - Superseded by: none

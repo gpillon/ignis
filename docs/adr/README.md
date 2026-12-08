@@ -60,8 +60,8 @@ edit it by hand.
 | [0050](0050-ignis-serves-an-image-model.md) | ignis serves an image model, one model at a time | accepted |
 | [0051](0051-kernel-code-is-ours-adapted-or-vendored.md) | Kernel code is ours, adapted from a named source, or vendored | accepted |
 | [0052](0052-a-reasoning-loop-is-taken-back-and-nudged.md) | A reasoning loop is taken back, the model is nudged, and the client is told | accepted |
-| [0054](0054-a-resident-load-keeps-its-experts-only-in-vram.md) | A resident Flash-Next load keeps its experts only in VRAM | accepted |
-| [0055](0055-a-pinned-hot-set-is-opt-in.md) | A pinned hot set of experts: a field off by default, which the rtx5090 profile sets | accepted |
+| [0054](0054-a-device-only-load-keeps-its-experts-only-in-vram.md) | A device-only load keeps its experts only in VRAM | accepted |
+| [0055](0055-an-offloaded-expert-cache-keeps-a-fixed-part-and-an-lru.md) | An offloaded expert cache keeps a fixed part without a host copy and an LRU | accepted |
 | [0056](0056-speculation-past-eight-verify-rows-is-numerically-equivalent.md) | Speculation past 8 verify rows is numerically equivalent, not bit-exact | accepted |
 | [0057](0057-rope-scaling-is-auto-by-default.md) | Rope scaling is `auto` by default: the YaRN factor follows the context | accepted |
 | [0058](0058-every-route-has-a-deadline-and-a-passed-one-answers-what-was-generated.md) | Every route has a deadline, and a passed one answers what was generated | accepted |

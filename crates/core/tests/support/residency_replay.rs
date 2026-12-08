@@ -23,10 +23,10 @@
 use std::collections::BTreeSet;
 
 use ignis_core::residency::{
-    DEFAULT_LEND_AFTER_ROUNDS, DEFAULT_PREFETCH_WIDTH, ExpertCachePlan, ExpertCacheRequest, ExpertCatalog, ExpertTraffic,
-    KClass, LayerStep, Lend, LendSchedule, PinnedExperts, PolicyConfig, Projection, ProjectionId, Rebalance,
-    ResidencyModel, StepOutcome, default_prefetch_budget, lend_slots, min_slots_per_class, pin_hot_experts,
-    plan_expert_cache, prefill_staging_ring_bytes, residency_table_bytes, staging_ring_bytes_for, warm_start_order,
+    DEFAULT_LEND_AFTER_ROUNDS, DEFAULT_PREFETCH_WIDTH, ExpertCachePlan, ExpertCacheRequest, ExpertCatalog, ExpertSplit,
+    ExpertTraffic, KClass, LayerStep, Lend, LendSchedule, PinnedExperts, PolicyConfig, Projection, ProjectionId, Rebalance,
+    ResidencyModel, StepOutcome, default_prefetch_budget, fixed_part, lend_slots, min_slots_per_class,
+    pin_hot_experts, plan_expert_cache, prefill_staging_ring_bytes, residency_table_bytes, staging_ring_bytes_for, warm_start_order,
 };
 use ignis_core::{ExpertResidency, KvPoolSize, Residency, VramLines, VramMode, VramPlanError, VramRequest, plan_vram};
 
@@ -194,6 +194,14 @@ impl Split {
     /// `cache_bytes` of expert cache over `catalog`, a fixed part of
     /// `fixed_bytes` asked, for a load of `shape`.
     pub fn new(catalog: &ExpertCatalog, traffic: &ExpertTraffic, shape: StepShape, cache_bytes: u64, fixed_bytes: u64) -> Self {
+        Self::split(catalog, traffic, shape, cache_bytes, ExpertSplit::Fixed(fixed_bytes))
+    }
+
+    /// `cache_bytes` of expert cache over `catalog` split as a load splits it
+    /// by `split` (GitHub #857, [`fixed_part`]): its pinned hot set's bytes,
+    /// or its LRU's. A pinned hot set the pools cannot reach fixes what they
+    /// can, as the study swept it, where a load refuses it.
+    pub fn split(catalog: &ExpertCatalog, traffic: &ExpertTraffic, shape: StepShape, cache_bytes: u64, split: ExpertSplit) -> Self {
         let ring = staging_ring_bytes_for(catalog, cache_bytes);
         let tables = residency_table_bytes(
             u64::from(catalog.layers()),
@@ -213,9 +221,14 @@ impl Split {
             min_slots: shape.min_slots(),
         };
         let cache = plan_expert_cache(&request).expect("the cache's split");
-        let fixed = pin_hot_experts(catalog, traffic, cache.capacity(), request.min_slots, fixed_bytes);
+        let fixed = fixed_part(catalog, traffic, cache.capacity(), request.min_slots, split)
+            .unwrap_or_else(|_| pin_hot_experts(catalog, traffic, cache.capacity(), request.min_slots, u64::MAX));
+        let fixed_asked = match split {
+            ExpertSplit::Fixed(bytes) => bytes,
+            ExpertSplit::Lru(_) => fixed.bytes,
+        };
         let lend = lend_slots(&request, ring).expect("the lent slots");
-        Self { cache, fixed, lend: Some(lend).filter(|l| !l.is_empty()), min_slots: request.min_slots, fixed_asked: fixed_bytes }
+        Self { cache, fixed, lend: Some(lend).filter(|l| !l.is_empty()), min_slots: request.min_slots, fixed_asked }
     }
 
     /// The bytes the class pools hold: the fixed part and the LRU.

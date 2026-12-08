@@ -128,12 +128,18 @@ Qwen4-35B-A3B (the head by default, DFlash2 opt-in), the MTP head for
 Flash-Next. See [the 27B's two drafters](../concepts/speculative-decoding.md#the-27bs-two-drafters)
 and [Qwen4-35B-A3B's](../concepts/speculative-decoding.md#qwen4-35b-a3bs-two-drafters).
 
-**Expert cache.** On Flash-Next, the pools of VRAM, one per K class, that hold
-the experts in use, replaced least-recently-used. It takes what the KV pool
-leaves and is refused below 12 GiB. Its bytes are fixed for the load;
-their split among the pools follows the decode traffic (rebalancing). See
-[models and artifacts](../concepts/models-and-artifacts.md) and
-[the VRAM plan](../concepts/vram-plan.md).
+**Expert cache.** On an expert model (Flash-Next, Qwen4-35B-A3B), the pools of
+VRAM, one per K class, that hold the experts in use. When the card cannot hold
+every expert it is a fixed part, the pinned hot set, and an LRU. It takes what
+the KV pool leaves and is refused below its model's floor (12 GiB on Flash-Next,
+4 GiB on Qwen4-35B-A3B, `--vram-expert-cache-floor-bytes`). Its bytes are fixed
+for the load; their split among the pools follows the decode traffic
+(rebalancing). See [models and artifacts](../concepts/models-and-artifacts.md),
+[the VRAM plan](../concepts/vram-plan.md) and [host RAM](../configuration/host-ram.md).
+
+**Expert pool.** The host RAM an expert model holds its experts in when the card
+cannot hold them all: every expert outside the expert cache's fixed part, the
+copies the LRU reads its misses from. See [host RAM](../configuration/host-ram.md).
 
 **Extended shape.** The 27B's verify round at the window + 1 columns
 a lane (9 to 16), at up to 4 lanes in a round of one shape, and at 15 drafts up
@@ -240,6 +246,11 @@ handed back before the next prefill or image encode. See
 streams, and takes a persistent loop back. See
 [reasoning and the loop guard](../concepts/reasoning.md).
 
+**LRU (expert cache).** The part of the expert cache whose experts move, replaced
+least-recently-used, each with its copy in the expert pool
+(`--vram-expert-lru-bytes`): the cache less its pinned hot set. Rebalancing and
+lending act on it. See [host RAM](../configuration/host-ram.md).
+
 **Mixed round.** A verify round of the 27B at 15 drafts whose
 requests run at both round shapes: one to three at the *extended shape*, 16
 columns each, beside one to six at the *base shape*, 8 columns each, 64 columns
@@ -275,9 +286,10 @@ round's anchor. A prompt's first token is one, and it is sent as soon as the
 prompt's prefill ends, before any decode round. See
 [how ignis serves a request](../concepts/how-ignis-serves.md).
 
-**Pinned hot set.** Flash-Next's calibration-hottest experts, kept in the expert
-cache for the life of the load with no copy in RAM
-(`--vram-pinned-expert-bytes`). See
+**Pinned hot set.** The expert cache's fixed part: the calibration-hottest
+experts, kept in the expert cache for the life of the load with no copy in RAM.
+One setting sizes it: its own bytes (`--vram-pinned-expert-bytes`), or the LRU's,
+the fixed part taking the rest (`--vram-expert-lru-bytes`). See
 [host RAM](../configuration/host-ram.md) and [profiles](../concepts/profiles.md).
 
 **Prefill.** Reading the prompt through the model once to fill its KV and state and

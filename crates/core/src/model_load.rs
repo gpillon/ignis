@@ -1567,7 +1567,12 @@ pub fn flash_next_load_fields(
         ("prefill_dense", shape.prefill_dense_activations.as_str().to_owned()),
         ("experts_per_token", options.experts_per_token.to_string()),
         ("expert_cache_bytes", options.expert_cache_bytes.to_string()),
-        ("pinned_expert_bytes", options.pinned_expert_bytes.to_string()),
+        // GitHub #857: the field that split the expert cache, so a load
+        // splitting it by its pinned hot set names it as it did.
+        match options.expert_split {
+            crate::residency::ExpertSplit::Fixed(bytes) => ("pinned_expert_bytes", bytes.to_string()),
+            crate::residency::ExpertSplit::Lru(bytes) => ("expert_lru_bytes", bytes.to_string()),
+        },
         ("rebalance", format!("{:?}", options.rebalance).replace(' ', "")),
         ("lend", format!("{:?}", options.lend).replace(' ', "")),
         ("kv_pool_pages", options.kv_pool_pages.unwrap_or(0).to_string()),
@@ -1913,6 +1918,11 @@ mod tests {
         assert_ne!(line, fields(&wider, false));
         assert_ne!(line, fields(&smaller_cache, false));
         assert_eq!(value(&fields(&speculated, true), "draft_tokens").as_deref(), Some("3"));
+        // GitHub #857: the field that split the expert cache, by its name.
+        use crate::residency::ExpertSplit;
+        assert_eq!(value(&line, "pinned_expert_bytes").as_deref(), Some("0"));
+        let lru = fields(&EngineOptions { expert_split: ExpertSplit::Lru(8 << 30), ..base.clone() }, false);
+        assert_eq!((value(&lru, "expert_lru_bytes").as_deref(), value(&lru, "pinned_expert_bytes")), (Some("8589934592"), None));
     }
 
     /// GitHub #302: the descriptors this loader builds for the artifact

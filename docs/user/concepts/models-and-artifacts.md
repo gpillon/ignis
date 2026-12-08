@@ -164,21 +164,25 @@ why a 125B model decodes at about 100 tokens per second at one lane on a
 the experts are far too large for VRAM at that size, so where they live decides
 the machine it needs.
 
-- **On a 32 GB card** (an RTX 5090) the experts sit in pinned host RAM, about
-  38 GB of them, and a VRAM **expert cache** holds the ones in use, replaced
-  least-recently-used. A token whose experts are not in the cache waits for
-  them to be copied over PCIe, so decode on this card is bound by the link.
-  The cache is what the KV pool leaves; below 12 GiB the start is refused,
-  because decode slows sharply there. The KV pool is reserved first
+- **On a 32 GB card** (an RTX 5090) a VRAM **expert cache** holds the experts
+  in use, in two parts: a **fixed part**, the calibration-hottest experts kept
+  for the load's life with no copy in RAM, and an **LRU**, whose experts are
+  replaced least-recently-used. Every expert outside the fixed part sits in
+  the **expert pool** in pinned host RAM, about 38 GB of them. A token whose
+  experts are not in the cache waits for them to be copied over PCIe, so
+  decode on this card is bound by the link. The cache is what the KV pool
+  leaves; below its 12 GiB floor the start is refused, because decode slows
+  sharply there. The KV pool is reserved first
   (524,288 tokens shared by the lanes by default) and the cache takes the rest
   ([the VRAM plan](vram-plan.md)). Serving needs about 46-47 GB of available
-  RAM, and `--vram-pinned-expert-bytes` can keep the calibration-hottest experts
-  in VRAM for the load's life to give back some of it
+  RAM; the `rtx5090` profile's 2 GiB fixed part (`--vram-pinned-expert-bytes`)
+  gives back 2.1 GB of it, and `--vram-expert-lru-bytes` sizes the split by
+  the LRU instead
   ([host RAM](../configuration/host-ram.md#host-ram-for-flash-next)).
 - **On a card that holds every expert** (around 96 GB) the experts are read from
   the artifact straight into their VRAM slots and never again copied; no
   host expert pool exists and the load needs about 9 GB of available RAM
-  ([ADR 0054](../../adr/0054-a-resident-load-keeps-its-experts-only-in-vram.md)).
+  ([ADR 0054](../../adr/0054-a-device-only-load-keeps-its-experts-only-in-vram.md)).
   Where each expert sits is fixed at load, so no layer of a
   round or a prompt chunk looks its experts up, and the cache counts no hits
   ([the Monitor](../playground/monitor.md)).
@@ -264,7 +268,10 @@ On any other card a start takes the built-in defaults: a context of 40,960 token
 so its companion is needed there as under `rtx5090`
 ([profiles](profiles.md#rtx-16gb)).
 On a card that cannot hold every expert, the rest sit in host RAM and stream,
-as Flash-Next's do, and a cache below 12 GiB is refused as Flash-Next's is.
+as Flash-Next's do: its expert cache is a fixed part with no copy in RAM and
+an LRU, split by the profile's LRU bytes, and a cache below its own floor,
+4 GiB (provisional), is refused
+([host RAM](../configuration/host-ram.md#host-ram-for-qwen4-35b-a3b)).
 On a 32 GB card, which holds them all, no layer looks its experts up while it
 serves, as on Flash-Next's 96 GB card.
 
@@ -346,7 +353,7 @@ included ([the uncensored variant](../guides/uncensored.md)).
 | | Qwen3.8-27B | Flash-Next on a 32 GB card | Flash-Next on 96 GB |
 |---|---|---|---|
 | Weights in VRAM | All but the token embedding; the vision tower only under `device` | Trunk, plus an expert cache; the vision tower only under `device` | Trunk and every expert; the vision tower only under `device` |
-| Weights in host RAM | Token embedding (1.35 GB); the vision tower (297 MB) under `host` | Experts (~38 GB), n-gram rows; the vision tower (483 MB) under `host` | No expert pool; the vision tower under `host` |
+| Weights in host RAM | Token embedding (1.35 GB); the vision tower (297 MB) under `host` | Experts outside the cache's fixed part (~38 GB, 2.1 GB less under `rtx5090`), n-gram rows; the vision tower (483 MB) under `host` | No expert pool; the vision tower under `host` |
 | The KV pool is | What VRAM leaves | Reserved first, 524,288 tokens | What VRAM leaves |
 | Decode is bound by | Streaming the weights | Copying experts over PCIe | Few PCIe copies |
 | Available RAM to start | ~18.6 GB under `make` defaults on a 32 GB card | ~46-47 GB | ~9 GB |

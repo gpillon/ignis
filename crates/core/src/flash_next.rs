@@ -28,10 +28,10 @@ use crate::residency::load::{
     stream_pinned_records,
 };
 use crate::residency::{
-    default_prefetch_budget, holds_every_expert, lend_slots, min_slots_per_class, pin_hot_experts, plan_expert_cache,
+    default_prefetch_budget, fixed_part, holds_every_expert, lend_slots, min_slots_per_class, plan_expert_cache,
     residency_table_bytes, staging_ring_bytes_for, warm_start_order, ExpertCachePlan, ExpertCachePlanError,
-    ExpertCacheRequest, ExpertCatalog, ExpertLend, ExpertRebalance, ExpertTraffic, KClass, Lend, PinRefused,
-    PinnedExperts, Rebalance, EXPERT_CACHE_FLOOR_BYTES,
+    ExpertCacheRequest, ExpertCatalog, ExpertLend, ExpertRebalance, ExpertSplit, ExpertTraffic, KClass, Lend,
+    PinRefused, PinnedExperts, Rebalance,
 };
 use crate::rope_scaling::RopeScaling;
 use crate::seq::{SeqPool, SeqPoolBudget};
@@ -62,11 +62,12 @@ pub struct EngineOptions {
     pub experts_per_token: u32,
     /// The VRAM expert cache, split into the eight K-class pools.
     pub expert_cache_bytes: u64,
-    /// The pinned hot set's budget (`--vram-pinned-expert-bytes`, GitHub
-    /// #329 item 12): the calibration-hottest experts held in the cache's
-    /// pools outside the LRU, with no copy in the host pool. 0 pins none; a
-    /// device-only load ignores it ([`pinned_experts`]).
-    pub pinned_expert_bytes: u64,
+    /// How the expert cache splits into its fixed part, the pinned hot set
+    /// (GitHub #329 item 12): the calibration-hottest experts held in the
+    /// cache's pools outside the LRU, with no copy in the host pool; and its
+    /// LRU (GitHub #857): `vram.pinned_expert_bytes` or `vram.expert_lru_bytes`.
+    /// `Fixed(0)` fixes none; a device-only load ignores it ([`pinned_experts`]).
+    pub expert_split: ExpertSplit,
     /// The expert cache's pools follow the decode traffic across classes
     /// (`vram.expert_rebalance`, [`rebalance_settings`]); `None` keeps the
     /// split made at load for the life of the load.
@@ -248,7 +249,7 @@ impl Default for EngineOptions {
             decode_lanes: DEFAULT_DECODE_LANES,
             experts_per_token: crate::moe::MoeGeometry::FLASH_NEXT.top_k,
             expert_cache_bytes: 12 << 30,
-            pinned_expert_bytes: 0,
+            expert_split: ExpertSplit::default(),
             rebalance: None,
             lend: None,
             kv_pool_pages: None,
@@ -516,13 +517,15 @@ pub fn residency_pools(
 
 /// The expert cache's split the server's plan checks at start (ADR 0045):
 /// the cache the VRAM plan `vram` left beside its other lines, against the
-/// floor (`--vram-allow-expert-cache-below-floor` lets it below) and the
+/// family's `floor_bytes` (GitHub #857, [`crate::residency::expert_cache_floor_bytes`];
+/// `--vram-allow-expert-cache-below-floor` lets it below) and the
 /// class minimum of a load of `options` ([`EngineOptions::class_minimum_slots`]).
 /// The same bytes and minimum as the load's split ([`residency_pools`]),
 /// since the plan's residency line is the ring and `table_bytes`.
 pub fn plan_cache_request<'a>(
     vram: &crate::VramPlan,
     table_bytes: u64,
+    floor_bytes: u64,
     allow_below_floor: bool,
     options: &EngineOptions,
     catalog: &'a ExpertCatalog,
@@ -533,7 +536,7 @@ pub fn plan_cache_request<'a>(
         planned_bytes: vram.total_bytes - vram.residency_bytes - vram.expert_cache_bytes,
         staging_ring_bytes: vram.staging_ring_bytes,
         table_bytes,
-        floor_bytes: EXPERT_CACHE_FLOOR_BYTES,
+        floor_bytes,
         allow_below_floor,
         catalog,
         traffic,
@@ -541,33 +544,34 @@ pub fn plan_cache_request<'a>(
     }
 }
 
-/// The pinned hot set a load of `options` keeps beside the expert cache
-/// `cache` split for it (GitHub #329 item 12): the calibration-hottest whole
-/// experts until they reach `pinned_expert_bytes` ([`pin_hot_experts`]).
-/// Each class keeps for its LRU the slots of the widest decode step the load
-/// runs ([`EngineOptions::class_minimum_slots`]: a verify round's
+/// The fixed part, the pinned hot set, a load of `options` keeps beside the
+/// expert cache `cache` split for it (GitHub #329 item 12, #857): the
+/// calibration-hottest whole experts, as `expert_split` asks ([`fixed_part`]):
+/// until they reach the pinned hot set's bytes, or while the LRU keeps its
+/// bytes. Each class keeps for its LRU the slots of the widest decode step the
+/// load runs ([`EngineOptions::class_minimum_slots`]: a verify round's
 /// `lanes * (k + 1)` rows under speculation, not the lanes), the minimum the
-/// split gave it first, so no step finds its class without room. A budget
-/// the walk cannot reach while keeping them is refused ([`PinRefused`]),
-/// naming the most it can. None at 0, and none on a device-only load, which
-/// keeps no expert in RAM to begin with.
+/// split gave it first, so no step finds its class without room. A pinned hot
+/// set the walk cannot reach while keeping them is refused ([`PinRefused`]),
+/// naming the most it can. None at `Fixed(0)`, and none on a device-only load,
+/// which keeps no expert in RAM to begin with.
 pub fn pinned_experts(
     options: &EngineOptions,
     catalog: &ExpertCatalog,
     traffic: &ExpertTraffic,
     cache: &ExpertCachePlan,
 ) -> Result<PinnedExperts, PinRefused> {
-    let asked = options.pinned_expert_bytes;
-    if asked == 0 || device_only(options, catalog) {
+    if !options.expert_split.fixes_any() || device_only(options, catalog) {
         return Ok(PinnedExperts::default());
     }
     let keep = options.class_minimum_slots();
-    let pinned = pin_hot_experts(catalog, traffic, cache.capacity(), keep, asked);
-    if pinned.bytes >= asked {
-        return Ok(pinned);
-    }
-    let most = pin_hot_experts(catalog, traffic, cache.capacity(), keep, u64::MAX).bytes;
-    Err(PinRefused { asked, most, keep, rows: options.decode_rows(), lanes: options.decode_lanes })
+    fixed_part(catalog, traffic, cache.capacity(), keep, options.expert_split).map_err(|short| PinRefused {
+        asked: short.asked,
+        most: short.most,
+        keep,
+        rows: options.decode_rows(),
+        lanes: options.decode_lanes,
+    })
 }
 
 /// The artifact's non-expert tensors placed on the device, and the device
@@ -2026,12 +2030,12 @@ mod tests {
         let options = EngineOptions { decode_lanes: 1, expert_cache_bytes: cache.cache_bytes, ..EngineOptions::default() };
         let pin = |options: &EngineOptions| pinned_experts(options, &catalog, &traffic, &cache);
         assert!(pin(&options).expect("0").is_empty(), "0 pins none");
-        let asked = EngineOptions { pinned_expert_bytes: 1_000, ..options.clone() };
+        let asked = EngineOptions { expert_split: ExpertSplit::Fixed(1_000), ..options.clone() };
         let pinned = pin(&asked).expect("1,000 bytes fit");
-        assert_eq!(pinned, pin_hot_experts(&catalog, &traffic, cache.capacity(), class_minimum_slots(1, crate::moe::MoeGeometry::FLASH_NEXT.top_k), 1_000));
+        assert_eq!(pinned, crate::residency::pin_hot_experts(&catalog, &traffic, cache.capacity(), class_minimum_slots(1, crate::moe::MoeGeometry::FLASH_NEXT.top_k), 1_000));
         assert_eq!((pinned.experts(), pinned.bytes), (4, 1_200), "whole experts until the budget is reached");
         // Each class keeps 26 LRU slots of 40: at most 14 experts pinned, 4,200 bytes.
-        let most = EngineOptions { pinned_expert_bytes: 4_200, ..options.clone() };
+        let most = EngineOptions { expert_split: ExpertSplit::Fixed(4_200), ..options.clone() };
         assert_eq!(pin(&most).expect("the most it can pin").per_class, [14, 0, 0, 0, 14, 0, 0, 0]);
         let device_only = EngineOptions { expert_cache_bytes: catalog.total_bytes(), ..asked };
         assert!(pin(&device_only).expect("ignored").is_empty(), "nothing in RAM to save");
@@ -2049,7 +2053,7 @@ mod tests {
         let speculative = EngineOptions { speculation: Some(mtp), ..plain.clone() };
         assert_eq!((plain.decode_rows(), speculative.decode_rows()), (1, 3), "one lane verifies 2 drafts: 3 rows");
         let pin = |options: &EngineOptions, bytes| {
-            pinned_experts(&EngineOptions { pinned_expert_bytes: bytes, ..options.clone() }, &catalog, &traffic, &cache)
+            pinned_experts(&EngineOptions { expert_split: ExpertSplit::Fixed(bytes), ..options.clone() }, &catalog, &traffic, &cache)
         };
         // 24 experts (7,200 bytes) leave each class 76 LRU slots: one lane's
         // step needs 26, a 3-row verify round 78.
@@ -2065,7 +2069,7 @@ mod tests {
         assert!(kept.lru_capacity(cache.capacity()).iter().zip(cache.capacity()).all(|(&lru, pool)| pool == 0 || lru >= 78));
         // A class too small for one verify round's step pins nothing.
         let (catalog, traffic, cache) = two_class_catalog(2, 40);
-        let options = EngineOptions { pinned_expert_bytes: 1, ..speculative };
+        let options = EngineOptions { expert_split: ExpertSplit::Fixed(1), ..speculative };
         let err = pinned_experts(&options, &catalog, &traffic, &cache).expect_err("40 slots, 78 kept");
         assert_eq!(err.most, 0, "{err}");
     }
@@ -2115,7 +2119,7 @@ mod tests {
         let tables = residency_table_bytes(8, 32, 64, u64::from(LOOKAHEAD_WIDTH));
         let vram = offloaded_vram(&catalog, tables, 60_000);
         for (options, split) in [(&plain, lanes), (&speculative, rows)] {
-            let request = plan_cache_request(&vram, tables, true, options, &catalog, &traffic);
+            let request = plan_cache_request(&vram, tables, 0, true, options, &catalog, &traffic);
             assert_eq!(plan_expert_cache(&request).expect("plan's split").capacity(), split);
         }
     }
@@ -2168,8 +2172,8 @@ mod tests {
         for cache_bytes in [9_000u64, 12_000, 15_000] {
             let vram = offloaded_vram(&catalog, tables, cache_bytes);
             let planned =
-                plan_expert_cache(&plan_cache_request(&vram, tables, true, &options, &catalog, &traffic)).expect("plan's split");
-            let options = EngineOptions { expert_cache_bytes: vram.expert_cache_bytes, pinned_expert_bytes: 600, ..options.clone() };
+                plan_expert_cache(&plan_cache_request(&vram, tables, 0, true, &options, &catalog, &traffic)).expect("plan's split");
+            let options = EngineOptions { expert_cache_bytes: vram.expert_cache_bytes, expert_split: ExpertSplit::Fixed(600), ..options.clone() };
             let pools = residency_pools(&options, &catalog, &traffic).expect("load's split");
             assert_eq!(pools.cache.capacity(), planned.capacity(), "{cache_bytes}: one split");
             assert_eq!(pools.pinned, pinned_experts(&options, &catalog, &traffic, &planned).expect("pin"), "{cache_bytes}");
@@ -2223,7 +2227,8 @@ mod tests {
     /// through, at the shipped profiles' Flash-Next shapes (`rtx5090`: three
     /// lanes, an 8,192-token chunk, 2 GiB pinned; `rtx-24gb` and `rtx-16gb`:
     /// three lanes at 4,096 and 2,048; `rtxpro6000`: eight lanes verifying MTP
-    /// drafts), with or without a pinned hot set, at caches from a 16 GB
+    /// drafts), with or without a fixed part (its pinned hot set's bytes or
+    /// its LRU's, GitHub #857), at caches from a 16 GB
     /// card's (or any card's with vision on) to every expert, and at the
     /// smallest, the default and the largest extent the config takes: its
     /// descriptor passes the leaf's own checks
@@ -2247,7 +2252,8 @@ mod tests {
             .map(|extent_bytes| ExpertRebalance { period_rounds: 16, extent_bytes, ratio_permille: 3000, min_gain_permille: 100 });
         let (mut rebalancing, mut pinned_loads, mut device_only_loads, mut full_classes, mut lending) = (0, 0, 0, 0, 0);
         for (name, decode_lanes, speculation, chunks) in shapes {
-            for pinned_expert_bytes in [0, 2 << 30] {
+            let splits = [ExpertSplit::Fixed(0), ExpertSplit::Fixed(2 << 30), ExpertSplit::Lru(1 << 30), ExpertSplit::Lru(8 << 30)];
+            for expert_split in splits {
                 for expert_cache_bytes in caches {
                     let options = EngineOptions {
                         decode_lanes,
@@ -2255,7 +2261,7 @@ mod tests {
                         prefill_chunk_tokens: chunks[0],
                         max_context_tokens: 589_824,
                         expert_cache_bytes,
-                        pinned_expert_bytes,
+                        expert_split,
                         lend: Some(ExpertLend { after_rounds: 0, extent_bytes: 64 << 20 }),
                         ..EngineOptions::default()
                     };
@@ -2271,7 +2277,7 @@ mod tests {
                                 ..options.clone()
                             };
                             let at = format!(
-                                "{name} at {prefill_chunk_tokens}, {pinned_expert_bytes} pinned, a {expert_cache_bytes}-byte cache, {r:?}, lend {lend:?}"
+                                "{name} at {prefill_chunk_tokens}, {expert_split}, a {expert_cache_bytes}-byte cache, {r:?}, lend {lend:?}"
                             );
                             let desc = residency_desc(&options, &catalog, &pools.cache, &pools.pinned, host_pool, lend);
                             let plan =

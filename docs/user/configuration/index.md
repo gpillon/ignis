@@ -75,10 +75,12 @@ chosen and the total it was chosen by; `GET /v1/config` and the Playground show
 the profile it resolved to. A build without CUDA has no card, so `auto` there is
 `none`.
 - `rtx5090` holds numbers measured on that card. Under it
-  Flash-Next pins its calibration-hottest 2 GiB of experts in VRAM
+  Flash-Next keeps its calibration-hottest 2 GiB of experts in VRAM, its
+  expert cache's fixed part
   (`--vram-pinned-expert-bytes 2G`, [the pinned hot set](host-ram.md#host-ram-for-flash-next)):
   2.1 GB less RAM for at most ~1% of three-lane decode. `--vram-pinned-expert-bytes 0`
-  turns it off. The 27B prefills 2,048 tokens a chunk (`--model-prefill-chunk`):
+  turns it off. Where Qwen4-35B-A3B's experts stream, the profiles split its
+  cache by the LRU's bytes instead (`--vram-expert-lru-bytes`). The 27B prefills 2,048 tokens a chunk (`--model-prefill-chunk`):
   with vision on that costs no VRAM, and long prompts prefill ~2% faster
   ([finding](../../findings/2026-10-21-the-27b-prefill-chunk-at-2048.md)).
   It drafts up to 15 tokens a round with DFlash2:

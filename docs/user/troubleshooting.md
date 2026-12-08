@@ -176,13 +176,15 @@ refused. Name one at most `--model-max-context`, or leave it `auto`, which
 never tries a width past the context
 ([the solo width](configuration/context-and-speculation.md#the-solo-width)).
 
-### Flash-Next refuses the start because the expert cache is below 12 GiB
+### An expert model refuses the start because the expert cache is below its floor
 
-Below 12 GiB the expert cache refuses the start, because decode slows sharply
-there. The message names the knobs that lift it: a smaller `--vram-kv-pool-bytes`,
-`--model-prefill-chunk` or `--vram-headroom-bytes`, or fewer
-`--reuse-retained-device`. `--vram-allow-expert-cache-below-floor` starts anyway
-with an `ignis.runtime.expert_cache_below_floor` warning. A cache too small for
+Below its model's floor the expert cache refuses the start, because decode
+slows sharply there: 12 GiB on Flash-Next, 4 GiB on Qwen4-35B-A3B (provisional).
+The message names the bytes missing and the knobs that free them: a smaller
+`--vram-kv-pool-bytes`, `--model-prefill-chunk` or `--vram-headroom-bytes`, or
+fewer `--reuse-retained-device`. `--vram-allow-expert-cache-below-floor`, or a
+lower `--vram-expert-cache-floor-bytes`, starts anyway; the first with an
+`ignis.runtime.expert_cache_below_floor` warning. A cache too small for
 one decode step's experts is refused whatever the flag says
 ([VRAM budget](configuration/vram-and-kv-pool.md#the-kv-pool)).
 

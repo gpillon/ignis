@@ -28,10 +28,29 @@ const GIB: u64 = 1024 * 1024 * 1024;
 /// 6 GiB left Flash-Next no room for its KV-RAM arena.
 pub const DEFAULT_HOST_MARGIN_BYTES: u64 = 4 * GIB;
 
-/// The smallest VRAM expert cache a load whose experts stream accepts (spec
-/// flash-next/03: "12 GB", taken as GiB). Below it the hit rate, and with it
-/// decode speed, collapses.
+/// The smallest VRAM expert cache a Flash-Next load whose experts stream
+/// accepts (spec flash-next/03: "12 GB", taken as GiB). Below it the hit
+/// rate, and with it decode speed, collapses.
 pub const EXPERT_CACHE_FLOOR_BYTES: u64 = 12 * GIB;
+
+/// Qwen4-35B-A3B's floor (GitHub #857), provisional until its offloaded
+/// loads are measured: Flash-Next's floor scaled by the two models' trellis
+/// experts (12 GiB x 12,130,058,240 / 37,795,446,784 bytes, 3.85 GiB),
+/// rounded up to a whole GiB. A third of its experts, below the expert cache
+/// its 12 and 16 GB plans leave (about 6 and 9 GB), so neither is refused.
+pub const QWEN4_EXPERT_CACHE_FLOOR_BYTES: u64 = 4 * GIB;
+
+/// The expert cache floor of a load of `family` unless the operator names
+/// one (`vram.expert_cache_floor_bytes`): each family's own, 0 for one with
+/// no experts.
+pub const fn expert_cache_floor_bytes(family: crate::compute::ModelFamily) -> u64 {
+    use crate::compute::ModelFamily;
+    match family {
+        ModelFamily::FlashNext => EXPERT_CACHE_FLOOR_BYTES,
+        ModelFamily::Qwen4_35bA3b => QWEN4_EXPERT_CACHE_FLOOR_BYTES,
+        ModelFamily::Qwen38_27b | ModelFamily::QwenImage21 | ModelFamily::Nemotron3Diarization => 0,
+    }
+}
 
 /// What the host plan is made from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -505,7 +524,7 @@ pub struct ExpertCacheRequest<'a> {
     pub staging_ring_bytes: u64,
     /// [`residency_table_bytes`].
     pub table_bytes: u64,
-    /// [`EXPERT_CACHE_FLOOR_BYTES`] for a real load.
+    /// The family's floor for a real load ([`expert_cache_floor_bytes`]).
     pub floor_bytes: u64,
     /// `--vram-allow-expert-cache-below-floor` (ADR 0045): a cache below the floor
     /// is planned anyway, flagged [`ExpertCachePlan::below_floor`] for the
@@ -585,6 +604,12 @@ impl ExpertCachePlan {
         self.pools.iter().map(|p| p.bytes).sum()
     }
 
+    /// The LRU's bytes beside the fixed part `fixed`, which these pools gave
+    /// its slots (GitHub #857).
+    pub fn lru_bytes(&self, fixed: &PinnedExperts) -> u64 {
+        self.pooled_bytes().saturating_sub(fixed.bytes)
+    }
+
     /// `(name, bytes)` of residency's VRAM lines, in plan order, beside the
     /// ones [`crate::vram::VramLines::entries`] prints.
     pub fn entries(&self) -> [(&'static str, u64); 3] {
@@ -642,15 +667,19 @@ impl std::fmt::Display for ExpertCachePlanError {
                     );
                 }
             };
+        // GitHub #857: the floor is the family's, and the bytes missing are
+        // what the settings below must free.
+        let missing = floor_bytes - cache_bytes;
         write!(
             f,
-            "the VRAM expert cache would get {cache_bytes} bytes, below its {floor_bytes}-byte \
-             floor: the {budget_bytes}-byte VRAM budget holds {planned_bytes} for the weights, \
+            "the VRAM expert cache would get {cache_bytes} bytes, {missing} bytes below its \
+             {floor_bytes}-byte floor: the {budget_bytes}-byte VRAM budget holds {planned_bytes} for the weights, \
              workspaces, graphs and KV pool, {staging_ring_bytes} for the prefill staging ring \
              and {table_bytes} for residency's tables; shrink the KV pool (a smaller \
              --vram-kv-pool-bytes, or a shorter --model-max-context at one lane), the prefill chunk, \
              --vram-headroom-bytes or --reuse-retained-device, or close what holds VRAM on the desktop; \
-             --vram-allow-expert-cache-below-floor starts anyway, with decode slower than the floor's"
+             --vram-allow-expert-cache-below-floor (or a lower --vram-expert-cache-floor-bytes) starts anyway, \
+             with decode slower than the floor's"
         )
     }
 }
@@ -1033,6 +1062,92 @@ impl std::fmt::Display for PinRefused {
 
 impl std::error::Error for PinRefused {}
 
+/// How an offloaded expert model's expert cache is split between its **fixed
+/// part** and its **LRU** (GitHub #857, ADR 0055). The fixed part is the
+/// **pinned hot set**: calibration-hottest whole experts held in their slots
+/// for the load's whole life, with no copy in the expert pool. The LRU is the
+/// rest, whose projections keep their copy there. One field decides the split.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpertSplit {
+    /// The pinned hot set's bytes (`vram.pinned_expert_bytes`): whole experts
+    /// until their bytes reach these ([`pin_hot_experts`]), the LRU taking
+    /// the rest. `Fixed(0)` fixes nothing: the whole cache is the LRU.
+    Fixed(u64),
+    /// The LRU's bytes (`vram.expert_lru_bytes`): the LRU keeps at least
+    /// these, and the fixed part takes the rest ([`fixed_part`]).
+    Lru(u64),
+}
+
+impl Default for ExpertSplit {
+    /// Nothing fixed: the whole cache is the LRU.
+    fn default() -> Self {
+        Self::Fixed(0)
+    }
+}
+
+impl ExpertSplit {
+    /// Whether the split can fix anything: every split but `Fixed(0)`.
+    pub fn fixes_any(self) -> bool {
+        self != Self::Fixed(0)
+    }
+}
+
+/// The field that decided the split and its bytes, as the load's events name
+/// it: `pinned_expert_bytes 2147483648`, `expert_lru_bytes 8589934592`.
+impl std::fmt::Display for ExpertSplit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Fixed(bytes) => write!(f, "pinned_expert_bytes {bytes}"),
+            Self::Lru(bytes) => write!(f, "expert_lru_bytes {bytes}"),
+        }
+    }
+}
+
+/// A pinned hot set's bytes that pools cannot hold whole experts of while
+/// every class keeps its LRU minimum: what was asked and the most they can
+/// fix. A load names it with its widest decode step ([`PinRefused`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FixedPartShort {
+    pub asked: u64,
+    pub most: u64,
+}
+
+/// The fixed part of an offloaded expert cache whose class pools hold
+/// `capacity` slots per class (the split's [`ExpertCachePlan::capacity`]),
+/// as `split` asks, each class keeping `keep` slots for its LRU (the widest
+/// decode step's, [`min_slots_per_class`]):
+///
+/// - `Fixed(b)`: [`pin_hot_experts`] at `b`, refused when the walk cannot
+///   reach it, naming the most it can.
+/// - `Lru(b)`: whole experts in [`warm_start_order`] while the LRU keeps at
+///   least `b` bytes of the pools: the walk ends at the first expert that
+///   would take it below them. An expert that would take a class below `keep`
+///   is skipped, so an LRU asked for less than the class minimum gets the
+///   minimum, and one asked for the whole pools fixes nothing. Never refused.
+pub fn fixed_part(
+    catalog: &ExpertCatalog,
+    traffic: &ExpertTraffic,
+    capacity: [u32; KClass::COUNT],
+    keep: u32,
+    split: ExpertSplit,
+) -> Result<PinnedExperts, FixedPartShort> {
+    match split {
+        ExpertSplit::Fixed(asked) => {
+            let pinned = pin_hot_experts(catalog, traffic, capacity, keep, asked);
+            if pinned.bytes >= asked {
+                return Ok(pinned);
+            }
+            let most = pin_hot_experts(catalog, traffic, capacity, keep, u64::MAX).bytes;
+            Err(FixedPartShort { asked, most })
+        }
+        ExpertSplit::Lru(lru_bytes) => {
+            let pooled: u64 = (0..KClass::COUNT).map(|i| u64::from(capacity[i]) * catalog.slot_bytes_at(i)).sum();
+            let fixed_bytes = pooled.saturating_sub(lru_bytes);
+            Ok(walk_hot_experts(catalog, traffic, capacity, keep, |pinned, expert| pinned + expert <= fixed_bytes))
+        }
+    }
+}
+
 /// The pinned hot set of pools of `capacity` slots per class: whole experts
 /// in [`warm_start_order`] (the calibration-hottest first) until their bytes
 /// reach `budget_bytes`, so the last one may pass it by less than one expert.
@@ -1050,12 +1165,23 @@ pub fn pin_hot_experts(
     keep: u32,
     budget_bytes: u64,
 ) -> PinnedExperts {
+    walk_hot_experts(catalog, traffic, capacity, keep, |pinned, _| pinned < budget_bytes)
+}
+
+/// Whole experts of `traffic` in [`warm_start_order`], each class keeping
+/// `keep` of its `capacity` slots: an expert that would take a class below it
+/// is skipped. The walk ends at the first expert `takes(pinned bytes, its
+/// bytes)` refuses.
+fn walk_hot_experts(
+    catalog: &ExpertCatalog,
+    traffic: &ExpertTraffic,
+    capacity: [u32; KClass::COUNT],
+    keep: u32,
+    takes: impl Fn(u64, u64) -> bool,
+) -> PinnedExperts {
     let mut room: [u32; KClass::COUNT] = std::array::from_fn(|i| capacity[i].saturating_sub(keep));
     let mut pinned = PinnedExperts::default();
     for expert in warm_start_order(traffic).chunks_exact(2) {
-        if pinned.bytes >= budget_bytes {
-            break;
-        }
         let mut need = [0u32; KClass::COUNT];
         for &id in expert {
             need[catalog.class_of(id).index()] += 1;
@@ -1063,11 +1189,15 @@ pub fn pin_hot_experts(
         if (0..KClass::COUNT).any(|c| need[c] > room[c]) {
             continue;
         }
+        let bytes = expert.iter().map(|&id| catalog.bytes(id)).sum::<u64>();
+        if !takes(pinned.bytes, bytes) {
+            break;
+        }
         for c in 0..KClass::COUNT {
             room[c] -= need[c];
             pinned.per_class[c] += need[c];
         }
-        pinned.bytes += expert.iter().map(|&id| catalog.bytes(id)).sum::<u64>();
+        pinned.bytes += bytes;
         pinned.projections.extend_from_slice(expert);
     }
     pinned

@@ -643,18 +643,36 @@ config_group! {
         budget_bytes: Opt<Bytes> = None, at_least(1), ALL, [Visible, Patchable, ReloadRequired, Scoped];
         /// Start above free memory, with a warning. Needs `budget_bytes`.
         allow_oversubscription: Bool = false, NO_RULE, ALL, [Visible, Patchable, ReloadRequired, Scoped];
-        /// Start with an expert cache below its 12 GiB floor, with a warning —
+        /// Start with an expert cache below its floor (`expert_cache_floor_bytes`:
+        /// 12 GiB on Flash-Next, 4 GiB on Qwen4-35B-A3B), with a warning —
         /// decode slows sharply below it. One that holds every expert has no
         /// floor.
         allow_expert_cache_below_floor: Bool = false, NO_RULE, EXPERT_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
-        /// The calibration-hottest experts held in the expert cache
-        /// for the whole load, outside its LRU, with no copy in the pinned
-        /// host pool: whole experts, hottest first, until they reach this many
-        /// bytes. The pool takes that much less RAM; the LRU has those slots
-        /// fewer (Flash-Next on the 5090: nothing measurable at 1 GiB, ~1% of three-lane
-        /// decode at 2 GiB). 0 pins none; the `rtx5090` profile pins 2 GiB of
-        /// Flash-Next's. A card that holds every expert keeps none in RAM anyway and ignores it.
+        /// The smallest expert cache an offloaded load starts with: below
+        /// it the start is refused, naming the bytes missing. Unset, the
+        /// model's own: 12 GiB on Flash-Next, 4 GiB on Qwen4-35B-A3B
+        /// (provisional, until its offloaded loads are measured).
+        expert_cache_floor_bytes: Opt<Bytes> = None, NO_RULE, EXPERT_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
+        /// The expert cache's fixed part, the pinned hot set: the
+        /// calibration-hottest experts held in the cache for the whole load,
+        /// outside its LRU, with no copy in the expert pool in host RAM:
+        /// whole experts, hottest first, until they reach this many bytes.
+        /// The pool takes that much less RAM; the LRU has those slots fewer
+        /// (Flash-Next on the 5090: nothing measurable at 1 GiB, ~1% of
+        /// three-lane decode at 2 GiB). 0, the default, names nothing:
+        /// `expert_lru_bytes` splits the cache if set, else the whole cache is
+        /// the LRU. Not with `expert_lru_bytes`; the `rtx5090` profile fixes 2 GiB
+        /// of Flash-Next's. A card that holds every expert keeps none in RAM
+        /// anyway and ignores it.
         pinned_expert_bytes: Bytes = 0, NO_RULE, EXPERT_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
+        /// The expert cache's LRU: the bytes of the cache whose experts move,
+        /// each with its copy in the expert pool in host RAM. The LRU keeps at
+        /// least this much, and the fixed part takes the rest, hottest whole
+        /// experts first; never less than the widest decode step's slots.
+        /// Not with `pinned_expert_bytes`. Unset, the profile's for the model
+        /// and the card, else the whole cache is the LRU. A card that holds
+        /// every expert ignores it.
+        expert_lru_bytes: Opt<Bytes> = None, NO_RULE, EXPERT_MODELS, [Visible, Patchable, ReloadRequired, Scoped];
         /// The expert cache follows the decode traffic across its
         /// eight K-class pools: an extent of slots moves from the donor, the
         /// class whose demand misses it would save the fewest bytes of, to the
