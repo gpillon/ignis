@@ -444,7 +444,7 @@ quick crates/server/tests/flash_next_vision_reuse_http_gpu.rs fn vision reuse
 quick crates/server/tests/held_tools_gpu.rs serving sampling
 quick crates/server/tests/image_encoder_edit_gpu.rs image
 quick crates/server/tests/image_leaf_ten_images_gpu.rs image
-full crates/server/tests/image_leaf_timing_gpu.rs image
+exempt crates/server/tests/image_leaf_timing_gpu.rs: a timing run by hand, information and not a gate: its one test runs only with IGNIS_IMAGE_TIMING=1, which no profile sets, and returns at once otherwise
 quick crates/server/tests/image_runner_gpu.rs image load
 full crates/server/tests/kv_disk_contention_gpu.rs kv-host
 quick crates/server/tests/kv_disk_gpu.rs kv-host reuse qwen4
