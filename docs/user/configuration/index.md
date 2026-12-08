@@ -171,9 +171,23 @@ fits, the start is refused with that plan's deficit and every step it tried.
 DFlash2 is never switched off; a budget named with
 `--vram-allow-oversubscription` never adapts, nor does a named
 `--vram-kv-pool-bytes` below one sequence (refused by name, as before).
-Flash-Next does not adapt: its expert cache takes what the plan leaves. `make`
-leaves the 27B's context to the profile, so it adapts; `MAX_CONTEXT=n` names
-one, which does not.
+`make` leaves the 27B's context to the profile, so it adapts; `MAX_CONTEXT=n`
+names one, which does not.
+
+An expert model (Qwen4-35B-A3B, Flash-Next) adapts its context alone, and for
+another reason: not because its plan is refused, since its expert cache takes
+what the plan leaves, but because every routed expert on the card is faster
+than experts streamed from host memory. When the context the profile or the
+default gave leaves no room for every expert beside one whole sequence, the
+load lowers it down `--model-adapt-context-step` tokens at a time to the
+largest context at which every expert fits on the card, and the log event
+`ignis.runtime.flash_next_plan` names it in `adapted` -- for example
+`max_context 1048576 -> 917504 (adapt_context_step 65536, every expert in
+VRAM)` -- as `GET /v1/models` does. When no step holds every expert, the load
+plans the context it was given, as before: its experts streamed, or its start
+refused. A context you name, or a `--vram-kv-pool-bytes` you size, is never
+lowered. `make` leaves Qwen4-35B-A3B's context to the profile; Flash-Next's
+make default names 262,144 tokens, which does not adapt.
 
 A file's `profiles: { <name>: { <group>: { … } } }` defines one for any other
 card. `auto` picks the class's profile by name, the lookup a named profile

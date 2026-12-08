@@ -228,6 +228,10 @@ const QWEN4_ONLY: Applicability = Applicability::Only(&[ModelFamily::Qwen4_35bA3
 const EXPERT_MODELS: Applicability = Applicability::Only(ModelFamily::WITH_EXPERTS);
 /// The models with a vision tower ([`ModelFamily::WITH_VISION`]).
 const VISION_MODELS: Applicability = Applicability::Only(ModelFamily::WITH_VISION);
+/// The models whose load adapts its context to the VRAM budget (ADR 0063):
+/// the 27B, and the models with routed experts (#843).
+const ADAPTING_MODELS: Applicability =
+    Applicability::Only(&[ModelFamily::Qwen38_27b, ModelFamily::FlashNext, ModelFamily::Qwen4_35bA3b]);
 const NEMOTRON_DIARIZATION_ONLY: Applicability = Applicability::Only(&[ModelFamily::Nemotron3Diarization]);
 const NO_RULE: Validator = Validator::None;
 
@@ -573,13 +577,16 @@ config_group! {
         /// a held tool's call, so an answer never streams whitespace
         /// without end.
         grammar_max_whitespace: Chars = super::DEFAULT_GRAMMAR_MAX_WHITESPACE, between(1, 255), ALL, [Visible];
-        /// The 27B's adaptation (ADR 0063): when its VRAM plan refuses a
-        /// `max_context` the profile or the default gave, the load lowers it
-        /// this many tokens at a time, never below this many -- a start whose
-        /// plan does not hold one step is refused. A whole number of KV pages
-        /// (64 tokens).
+        /// The adaptation's context step (ADR 0063): when the 27B's VRAM plan
+        /// refuses a `max_context` the profile or the default gave, the load
+        /// lowers it this many tokens at a time, never below this many -- a
+        /// start whose plan does not hold one step is refused; when an expert
+        /// model's every expert and one full sequence do not fit together,
+        /// its load lowers such a context the same way to the largest step
+        /// that holds every expert, and where none does, plans the context it
+        /// was given. A whole number of KV pages (64 tokens).
         adapt_context_step: Tokens = super::DEFAULT_ADAPT_CONTEXT_STEP, Validator::MultipleOf(ignis_core::KV_PAGE_TOKENS as u64),
-            QWEN38_ONLY, [Visible, Patchable, ReloadRequired];
+            ADAPTING_MODELS, [Visible, Patchable, ReloadRequired];
         /// Qwen4-35B-A3B's dense matrices in six bits (GitHub #881): on, the
         /// load rewrites the attention, GDN, indexer, shared-expert, n-gram
         /// and output-head matrices from 8 bits to 6 where they lie, each 16
