@@ -148,6 +148,31 @@ fn the_converted_file_binds_with_nvfp4_experts_and_a_trellis_head() {
     assert_eq!(model.smallest_card_gb(), 32);
 }
 
+/// GitHub #847: the bound file carries each layer's two activation scales,
+/// gate/up's then down's, as the checkpoint stores them: the factors the
+/// expert kernels multiply by, never the divisors beside them. Layer 0's
+/// down scale is the reciprocal of no binary32, so its divisor's reciprocal
+/// is one unit in the last place from it. A trellis file carries none.
+#[test]
+fn the_bound_file_carries_each_layers_activation_scales_not_their_divisors() {
+    let trellis = Trellis::new("nvfp4-scales");
+    let file = trellis.converted();
+    let reader = Reader::open(&file).unwrap();
+    let geometry = FlashNextGeometry::of(&reader).unwrap();
+    let bound = flash_next::bind_as(&reader, QWEN4_35B_A3B_MODEL_ID, &geometry).expect("the NVFP4 file binds");
+    let scales: Vec<[u32; 2]> = bound.activation_scales.iter().map(|pair| pair.map(f32::to_bits)).collect();
+    let checkpoint: Vec<[u32; 2]> = (0..geometry.layers).map(|layer| checkpoint::input_scales(layer).map(f32::to_bits)).collect();
+    assert_eq!(scales, checkpoint);
+    assert_eq!(scales[0], [0x3AD6_DB6E, 0x3BF5_5556]);
+    let divisor = reader.payload(&nvfp4::divisor_name(0, Projection::Down)).unwrap().data;
+    let divisor = f32::from_le_bytes(divisor.try_into().unwrap());
+    assert_eq!((1.0f32 / divisor).to_bits(), 0x3BF5_5555, "layer 0's down divisor is not its scale's binary32 reciprocal");
+
+    let base = Reader::open(&trellis.base).unwrap();
+    let trellis_file = flash_next::bind_as(&base, QWEN4_35B_A3B_MODEL_ID, &geometry).expect("the trellis file binds");
+    assert!(trellis_file.activation_scales.is_empty(), "a trellis file has no activation scale");
+}
+
 /// What the file keeps of the trellis one is found by the check as it is;
 /// a byte of it changed is not.
 #[test]

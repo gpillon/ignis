@@ -100,6 +100,11 @@ pub const ARTIFACT_FILE_NAME: &str = "qwen3_8_flash_next_trellis_a25-v2.ninfer";
 /// Qwen4-35B-A3B's container file name, beside the converter's `work/`.
 pub const QWEN4_35B_A3B_ARTIFACT_FILE_NAME: &str = "qwen4_35b_a3b_trellis_3p0-v2.ninfer";
 
+/// GitHub #847: the name of Qwen4-35B-A3B's `.ignis` file whose routed
+/// experts are NVFP4, as `ignis-artifact-experts pack --out` writes it
+/// (GitHub #845): its MTP head and vision tower are parts inside it.
+pub const QWEN4_35B_A3B_NVFP4_ARTIFACT_FILE_NAME: &str = "qwen4_35b_a3b_nvfp4.ignis";
+
 /// Qwen4-35B-A3B's identity (GitHub #800): its experts are trellis-coded at a
 /// mean of 3 bits (ADR 0108), the rest as Flash-Next's, from revision
 /// `849378c8`.
