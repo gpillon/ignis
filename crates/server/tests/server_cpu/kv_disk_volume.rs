@@ -34,6 +34,15 @@ fn the_volume_of_12_07s_first_run_is_refused() {
     assert!(reason.contains("asks 18.00 GiB"), "{reason}");
 }
 
+/// The check as the tests call it, off the profile: a volume no disk holds
+/// enough of is measured and refused (a skip, `true`); a directory with no
+/// volume to measure is not refused, as the profile does not refuse one.
+#[test]
+fn a_measured_volume_short_of_the_tier_is_refused_and_an_unmeasured_one_is_not() {
+    assert!(kv_disk_volume::refuses(&std::env::temp_dir(), u64::MAX), "no volume holds u64::MAX bytes");
+    assert!(!kv_disk_volume::refuses(Path::new("no-such-dir-897/kv-disk-gpu"), u64::MAX), "nothing to measure");
+}
+
 /// The profile's preflight (`gpu-plan --environment`, #904) asks each file's
 /// `needs kv-disk` size of the volume before its lock: the tier the two tests
 /// open, or a test the preflight let through refuses itself.
