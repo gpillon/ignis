@@ -281,7 +281,7 @@
 //! runs under, never the loads (#901): the trellis body, whose `fp8` load is
 //! its `bf16` one, runs once as `bf16` whichever setting it names
 //! (`support/round_identity_narrowing.rs`, held on the CPU by
-//! `round_identity_narrowing.rs`). A name the test does not know fails it, naming
+//! `core_cpu/round_identity_narrowing.rs`). A name the test does not know fails it, naming
 //! the ones it knows, and so does a run that compares nothing. The second
 //! test runs the loads of [`TWO_SHAPE_LOADS`] the loads filter selects, and
 //! nothing where it selects none of them.

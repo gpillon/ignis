@@ -85,6 +85,7 @@ mod request_ids_across_loads;
 mod retained_prefix;
 mod retained_slots;
 mod reuse_boundaries;
+mod round_identity_narrowing;
 mod sampled_draft_forced_oracle;
 mod sampled_draft_oracle;
 mod sampled_draft_price;

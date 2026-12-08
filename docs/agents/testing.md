@@ -303,7 +303,7 @@ lacks, the lock not taken. What a file asks is its `needs` line in
 `RUN_SHORT=1` (`-RunShort`, `--run-short`) prints the same and runs anyway:
 the files it named then fail. `DRY_RUN=1` prints the verdict at its end. A
 machine that cannot be measured is not checked, as the load is not planned
-there. `crates/runtime/tests/gpu_profile_margins.rs` holds each `margin` line
+there. `crates/runtime/tests/runtime_cpu/gpu_profile_margins.rs` holds each `margin` line
 to the library's constant.
 
 It runs three stages and reports each one's wall time at the end, so a slow

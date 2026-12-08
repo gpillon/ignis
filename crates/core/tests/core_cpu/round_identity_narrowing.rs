@@ -1,7 +1,7 @@
 //! The round identity test's narrowings (`support/round_identity_narrowing.rs`,
 //! #901), which `round_identity_gpu.rs` runs its loads and arms by: no GPU.
 
-#[path = "support/round_identity_narrowing.rs"]
+#[path = "../support/round_identity_narrowing.rs"]
 mod narrowing;
 
 use ignis_core::ExceptionWeights::{self, Bf16, Fp8};

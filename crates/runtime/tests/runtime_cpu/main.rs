@@ -12,6 +12,7 @@
 #[path = "../byte_leaf/mod.rs"]
 mod byte_leaf;
 
+mod gpu_profile_margins;
 mod kv_disk_transfers;
 mod kv_ram_moves;
 mod replay_shape;
