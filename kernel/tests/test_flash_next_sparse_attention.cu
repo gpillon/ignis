@@ -24,6 +24,9 @@
 //            repeated row of 2051 shows as ~16 BF16 ulps -- prefill and decode, and a MUTATION arm
 //            (one listed token swapped for an unlisted one) that the check must catch; needle
 //            keys, one per decode lane, that the output must return as their V rows;
+//   prompt   GitHub #891's follow-up, Qwen4-35B-A3B: a dense prompt call's Dense form against its
+//            PerRow form (qsa_sparse.h, PromptForm) on the same PromptRows, bit for bit, at 1 to 2,048
+//            rows, first and later chunks; the Dense form refuses a listed selection;
 //   refusals a dense selection, a GQA group other than 12 or 8.
 //
 // K, V and q are counter-hash BF16 values in [-1, 1) (q in [-3, 3) for peaked softmaxes) outside
@@ -35,7 +38,10 @@
 #include "flash_next_sparse_test_common.h"
 #include "../src/flash_next/heads.h"
 
+#include "ninfer/ops/gqa_attention.h"
+
 #include <set>
+#include <utility>
 
 using namespace sparse_test;
 
@@ -403,6 +409,92 @@ int main() {
     check(found, "needle keys: an output is not its needle's V row");
     upload(d.q, q);
   }
+
+#ifdef IGNIS_TEST_QWEN4_35B_A3B
+  // GitHub #891's follow-up: a dense prompt call on PromptRows (qsa_sparse.h), attend_prompt's Dense form
+  // against its PerRow form (#891's route), bit for bit: calls of 1, 7, 64, 257 and 2,048 rows, a first
+  // chunk (position 0) and later ones whose rows read an earlier chunk's keys from the window and the far
+  // rows (first 1,021, odd, so the call's first row pairs with the position before it; first 3 with
+  // 2,048 rows, 2,051 visible). Every copy of a key -- its own row, its window row, its far row -- holds
+  // its own values, so a row of the Dense form that reads another copy than the PerRow form moves.
+  {
+    constexpr int kPromptRows = 2048;
+    const std::vector<std::pair<int, int>> calls = {{0, 1},    {0, 7},    {0, 64},    {0, 257},    {0, 2048},
+                                                    {1021, 1}, {1021, 7}, {1021, 64}, {1021, 257}, {3, 2048}};
+    const size_t row_elems = static_cast<size_t>(kKvHeads) * kHd;
+    // The far and window rows of the widest call (2,051 visible, 2,048 rows): every call's fit.
+    const size_t decoded = sp::prompt_hq_bytes(g, kPromptRows, kWidth) / 2;
+    std::vector<uint16_t> rk(decoded), rv(decoded), ok(static_cast<size_t>(kPromptRows) * row_elems), ov(ok.size());
+    std::vector<uint16_t> pq(static_cast<size_t>(kPromptRows) * kQHeads * kHd);
+    for (size_t i = 0; i < rk.size(); ++i) {
+      rk[i] = f32_to_bf16(hash_uniform(kK + 0x10, i, 1.0F));
+      rv[i] = f32_to_bf16(hash_uniform(kV + 0x10, i, 1.0F));
+    }
+    for (size_t i = 0; i < ok.size(); ++i) {
+      ok[i] = f32_to_bf16(hash_uniform(kK + 0x11, i, 1.0F));
+      ov[i] = f32_to_bf16(hash_uniform(kV + 0x11, i, 1.0F));
+    }
+    for (size_t i = 0; i < pq.size(); ++i) pq[i] = f32_to_bf16(hash_uniform(kQ + 0x10, i, 3.0F));
+    DeviceBytes d_rk(rk.size() * 2), d_rv(rv.size() * 2), d_ok(ok.size() * 2), d_ov(ov.size() * 2), d_pq(pq.size() * 2);
+    DeviceBytes per_row_out(pq.size() * 2), dense_out(pq.size() * 2), d_slot(4), d_first(4);
+    upload(d_rk, rk);
+    upload(d_rv, rv);
+    upload(d_ok, ok);
+    upload(d_ov, ov);
+    upload(d_pq, pq);
+    upload(d_slot, std::vector<int32_t>{0});
+    fn::Selection dense_selection;
+    dense_selection.dense = true;
+    int moved_calls = 0;
+    for (const auto &[first, rows] : calls) {
+      upload(d_first, std::vector<int32_t>{first});
+      fn::Batch b;
+      b.lanes = 1;
+      b.tokens = rows;
+      b.slots = d_slot.as<int32_t>();
+      b.positions = d_first.as<int32_t>();
+      b.max_visible = first + rows;
+      sp::PromptRows pr;
+      pr.k = d_rk.as<__nv_bfloat16>();
+      pr.v = d_rv.as<__nv_bfloat16>();
+      pr.own_k = d_ok.as<__nv_bfloat16>();
+      pr.own_v = d_ov.as<__nv_bfloat16>();
+      pr.positions = d_first.as<int32_t>();
+      pr.window_row = std::max(b.max_visible - static_cast<int32_t>(ninfer::ops::kGqaHqRecentKeys), 0);
+      const size_t out_bytes = static_cast<size_t>(rows) * kQHeads * kHd * 2;
+      MOE_CUDA(cudaMemsetAsync(per_row_out.p, 0xFF, out_bytes, stream));
+      MOE_CUDA(cudaMemsetAsync(dense_out.p, 0xFF, out_bytes, stream));
+      SP_OK(sp::attend_prompt_form(sp::PromptForm::PerRow, g, pr, b, d_pq.as<__nv_bfloat16>(), dense_selection,
+                                   per_row_out.as<__nv_bfloat16>(), stream));
+      SP_OK(sp::attend_prompt_form(sp::PromptForm::Dense, g, pr, b, d_pq.as<__nv_bfloat16>(), dense_selection,
+                                   dense_out.as<__nv_bfloat16>(), stream));
+      MOE_CUDA(cudaStreamSynchronize(stream));
+      const std::vector<uint16_t> want = download<uint16_t>(per_row_out.p, out_bytes / 2);
+      const std::vector<uint16_t> got = download<uint16_t>(dense_out.p, out_bytes / 2);
+      int moved = 0;
+      for (int r = 0; r < rows; ++r) {
+        const size_t at = static_cast<size_t>(r) * kQHeads * kHd;
+        moved += !std::equal(want.begin() + at, want.begin() + at + kQHeads * kHd, got.begin() + at);
+      }
+      std::printf("  prompt, Dense form against PerRow: first %4d, %4d rows: %d rows moved\n", first, rows, moved);
+      check(moved == 0, "prompt: the Dense form at first " + std::to_string(first) + ", " + std::to_string(rows) +
+                            " rows, is not the PerRow form's bits");
+      moved_calls += moved != 0;
+    }
+    std::printf("  prompt: %zu dense calls, %d of them off the PerRow form's bits\n", calls.size(), moved_calls);
+    fn::Batch one;
+    one.lanes = 1;
+    one.tokens = 1;
+    one.slots = d_slot.as<int32_t>();
+    one.positions = d_first.as<int32_t>();
+    one.max_visible = 1;
+    fn::Selection listed{d.tokens.as<int32_t>(), d.counts.as<int32_t>()};
+    sp::PromptRows pr;
+    check(sp::attend_prompt_form(sp::PromptForm::Dense, g, pr, one, d_pq.as<__nv_bfloat16>(), listed,
+                                 dense_out.as<__nv_bfloat16>(), stream) != nullptr,
+          "the Dense prompt form must refuse a listed selection");
+  }
+#endif
 
   // Refusals.
   {
