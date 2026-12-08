@@ -119,12 +119,14 @@ async fn get_shows_the_visible_fields_and_never_the_key() {
 
 /// #861: an expert model's load names, beside the groups, what it made of
 /// its context: configured and kept, the priority and what it was ignored
-/// beside, the step it took, the experts left off the card. No other load
+/// beside, the step it took, the experts left off the card; #857: and the
+/// expert cache's split, its fixed part, its LRU and the expert pool. No other load
 /// carries the key, the YAML answer (a config file) never does, and a
 /// `PATCH` naming it is refused as no group.
 #[tokio::test]
 async fn get_names_what_an_expert_models_load_made_of_its_context() {
     use ignis_server::adaptation::{AdaptStep, ExpertContext, Room};
+    use ignis_server::runtime::ExpertSplitLine;
     let loader = MockLoader::new();
     let server = server_on(&loader, started(&[]));
     let app = server.app();
@@ -139,6 +141,12 @@ async fn get_names_what_an_expert_models_load_made_of_its_context() {
         priority_ignored: None,
         experts_offloaded_bytes: 2_147_483_648,
         adapted: vec![lowered],
+        expert_split: ExpertSplitLine {
+            split: ignis_core::residency::ExpertSplit::Lru(8 << 30),
+            fixed_bytes: 1_000_000_000,
+            lru_bytes: 8_600_000_000,
+            expert_pool_bytes: 11_130_058_240,
+        },
     };
     server.update_active(|model| model.expert_context = Some(context));
     let (status, document) = send(&app, Method::GET, "/v1/config", None).await;
@@ -152,6 +160,10 @@ async fn get_names_what_an_expert_models_load_made_of_its_context() {
             "context_priority_ignored": null,
             "adapted": "max_context 1048576 -> 917504 (adapt_context_step 65536, context_priority 50, experts offloaded)",
             "experts_offloaded_bytes": 2_147_483_648u64,
+            "expert_split": "expert_lru_bytes 8589934592",
+            "expert_fixed_bytes": 1_000_000_000u64,
+            "expert_lru_bytes": 8_600_000_000u64,
+            "expert_pool_bytes": 11_130_058_240u64,
         }),
         "{document}"
     );
@@ -173,6 +185,7 @@ async fn get_names_what_an_expert_models_load_made_of_its_context() {
         priority_ignored: Some("model.max_context"),
         experts_offloaded_bytes: 0,
         adapted: Vec::new(),
+        ..Default::default()
     };
     server.update_active(|model| model.expert_context = Some(named));
     let (_, document) = send(&app, Method::GET, "/v1/config", None).await;

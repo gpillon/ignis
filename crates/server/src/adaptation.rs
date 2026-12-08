@@ -561,6 +561,9 @@ pub struct ExpertContext {
     pub experts_offloaded_bytes: u64,
     /// The steps the ladder took.
     pub adapted: Vec<AdaptStep>,
+    /// The expert cache's split (GitHub #857): the field that decided it,
+    /// the fixed part's bytes, the LRU's and the expert pool's.
+    pub expert_split: crate::runtime::ExpertSplitLine,
 }
 
 impl ExpertContext {
@@ -589,6 +592,10 @@ impl ExpertContext {
             "context_priority_ignored": self.priority_ignored,
             "adapted": steps_text(&self.adapted),
             "experts_offloaded_bytes": self.experts_offloaded_bytes,
+            "expert_split": self.expert_split.split.to_string(),
+            "expert_fixed_bytes": self.expert_split.fixed_bytes,
+            "expert_lru_bytes": self.expert_split.lru_bytes,
+            "expert_pool_bytes": self.expert_split.expert_pool_bytes,
         })
     }
 }

@@ -525,7 +525,9 @@ fn hand_pinned(trace: &RecordedTrace) -> Vec<ProjectionId> {
 
 /// The fixed part a load keeps with half the pools' bytes asked for its LRU
 /// ([`fixed_part`], `ExpertSplit::Lru`), the trace's selections as the
-/// calibration traffic, each class keeping half its smallest class's slots.
+/// calibration traffic, each class keeping the smallest class's slots: the
+/// policy model refuses the same 3 steps of 163 as with nothing pinned (half
+/// those slots left the smallest class 4 and 35 steps refused).
 fn lru_split(trace: &RecordedTrace) -> Vec<ProjectionId> {
     let catalog = &trace.catalog;
     let mut counts = vec![0u64; usize::from(catalog.layers()) * usize::from(catalog.experts())];
@@ -536,7 +538,7 @@ fn lru_split(trace: &RecordedTrace) -> Vec<ProjectionId> {
     }
     let traffic = ExpertTraffic::new(catalog, counts).expect("the trace's traffic");
     let pooled: u64 = (0..KClass::COUNT).map(|c| u64::from(trace.capacity[c]) * catalog.slot_bytes_at(c)).sum();
-    let keep = trace.capacity.iter().copied().filter(|&n| n > 0).min().expect("a class with slots") / 2;
+    let keep = trace.capacity.iter().copied().filter(|&n| n > 0).min().expect("a class with slots");
     let fixed = fixed_part(catalog, &traffic, trace.capacity, keep, ExpertSplit::Lru(pooled / 2)).expect("never refused");
     let lru: u64 = (0..KClass::COUNT).map(|c| u64::from(fixed.lru_capacity(trace.capacity)[c]) * catalog.slot_bytes_at(c)).sum();
     assert!(lru >= pooled / 2, "the LRU keeps at least its bytes: {lru} of {pooled}");

@@ -1276,15 +1276,16 @@ pub fn flash_next_speculation_text(speculation: Option<ignis_core::speculation::
 /// it took in `adapted` as `ignis.runtime.vram_plan` spells it (empty when it
 /// adapted nothing), and the experts' bytes the plan leaves off the card.
 /// GitHub #857: the expert cache's fixed part and LRU and the expert pool
-/// beside them ([`ExpertSplitLine`]).
+/// beside them, the context's `expert_split` ([`ExpertSplitLine`]).
 #[allow(clippy::too_many_arguments)]
 pub fn log_flash_next_plan(
     family: ignis_core::compute::ModelFamily, plan: &ignis_core::VramPlan, expected_hit_rate: f64, lanes: u32, speculation: &str,
     drafter: DrafterBytes, start: ignis_runtime::PlanStart, vision: Option<ignis_core::Vision>,
-    context: &crate::adaptation::ExpertContext, expert_split: ExpertSplitLine,
+    context: &crate::adaptation::ExpertContext,
 ) {
     let lines = plan.lines;
     let adapted = crate::adaptation::steps_text(&context.adapted);
+    let expert_split = context.expert_split;
     // hotpath-lint-allow: one line per model load.
     tracing::info!(
         name: "ignis.runtime.flash_next_plan",
@@ -2216,13 +2217,14 @@ pub(crate) fn flash_next_load(
     )?
     .into_plan();
     let FlashNextAtContext { shape, mut options, pool_plan, vram } = kept.map_err(|e| e.to_string())?;
-    let expert_context = crate::adaptation::ExpertContext {
+    let mut expert_context = crate::adaptation::ExpertContext {
         configured: configured_context,
         kept: shape.max_context,
         priority: shape.context_priority,
         priority_ignored,
         experts_offloaded_bytes: cat.total_bytes().saturating_sub(vram.expert_cache_bytes),
         adapted,
+        expert_split: ExpertSplitLine::default(),
     };
     let lines = vram.lines;
     // GitHub #815: what the drafter takes, for the start to say: its weights,
@@ -2305,7 +2307,7 @@ pub(crate) fn flash_next_load(
     // to their slots through the same buffers.
     let (expert_pool_bytes, load_staging_bytes) =
         host_expert_lines(&plan.experts, &cat, &load_pools.pinned, every_expert_resident).map_err(|e| e.to_string())?;
-    let expert_split =
+    expert_context.expert_split =
         ExpertSplitLine::of(shape.expert_split, &load_pools.cache, &load_pools.pinned, expert_pool_bytes, every_expert_resident);
     log_flash_next_plan(
         family,
@@ -2317,7 +2319,6 @@ pub(crate) fn flash_next_load(
         start,
         shape.vision,
         &expert_context,
-        expert_split,
     );
     let lru_split = matches!(shape.expert_split, ignis_core::residency::ExpertSplit::Lru(_));
     if shape.expert_split.fixes_any() && !(lru_split && every_expert_resident) {
@@ -4112,12 +4113,12 @@ mod tests {
             context: ignis_runtime::ContextCharge { bytes: CONTEXT, source: ignis_runtime::ContextSource::Measured },
         };
         use ignis_core::compute::ModelFamily;
-        let event_of_split = |family: ModelFamily, plan: &ignis_core::VramPlan, context: &crate::adaptation::ExpertContext, split: ExpertSplitLine| {
+        let event_of_context = |family: ModelFamily, plan: &ignis_core::VramPlan, context: &crate::adaptation::ExpertContext| {
             use tracing_subscriber::layer::SubscriberExt;
             let sink = std::sync::Arc::new(ignis_logging::MemorySink::new());
             let subscriber = tracing_subscriber::registry().with(ignis_logging::JsonLayer::new(sink.clone()));
             tracing::subscriber::with_default(subscriber, || {
-                log_flash_next_plan(family, plan, 0.5, 3, "off", DrafterBytes::default(), start, None, context, split)
+                log_flash_next_plan(family, plan, 0.5, 3, "off", DrafterBytes::default(), start, None, context)
             });
             let records: Vec<serde_json::Value> =
                 sink.lines().iter().map(|line| serde_json::from_str(line).expect("json")).collect();
@@ -4127,9 +4128,6 @@ mod tests {
             move |name: &str| {
                 event.get(name).or_else(|| event["attributes"].get(name)).cloned().unwrap_or_else(|| panic!("no `{name}` in {event}"))
             }
-        };
-        let event_of_context = |family: ModelFamily, plan: &ignis_core::VramPlan, context: &crate::adaptation::ExpertContext| {
-            event_of_split(family, plan, context, ExpertSplitLine::default())
         };
         let event_of = |family: ModelFamily, plan: &ignis_core::VramPlan| event_of_context(family, plan, &Default::default());
         let plan = plan_at(31 << 30);
@@ -4202,6 +4200,7 @@ mod tests {
             priority_ignored: Some("model.max_context"),
             experts_offloaded_bytes: 3 << 30,
             adapted: Vec::new(),
+            expert_split: ExpertSplitLine::default(),
         };
         let field = event_of_context(ModelFamily::Qwen4_35bA3b, &plan, &context);
         assert_eq!((field("context_priority_ignored"), field("adapted")), ("model.max_context".into(), "".into()));
@@ -4209,13 +4208,16 @@ mod tests {
 
         // GitHub #857: the plan names the expert cache's fixed part, its LRU
         // and the expert pool beside them, and the field that split it.
-        let split = ExpertSplitLine {
-            split: ignis_core::residency::ExpertSplit::Lru(8 << 30),
-            fixed_bytes: 1_000_000_000,
-            lru_bytes: 8_600_000_000,
-            expert_pool_bytes: 11_130_058_240,
+        let context = crate::adaptation::ExpertContext {
+            expert_split: ExpertSplitLine {
+                split: ignis_core::residency::ExpertSplit::Lru(8 << 30),
+                fixed_bytes: 1_000_000_000,
+                lru_bytes: 8_600_000_000,
+                expert_pool_bytes: 11_130_058_240,
+            },
+            ..Default::default()
         };
-        let field = event_of_split(ModelFamily::Qwen4_35bA3b, &plan_of(11 << 30, 31 << 30), &Default::default(), split);
+        let field = event_of_context(ModelFamily::Qwen4_35bA3b, &plan_of(11 << 30, 31 << 30), &context);
         assert_eq!(field("expert_split"), "expert_lru_bytes 8589934592");
         assert_eq!(field("expert_fixed_bytes"), 1_000_000_000u64);
         assert_eq!(field("expert_lru_bytes"), 8_600_000_000u64);
@@ -4315,7 +4317,6 @@ mod tests {
                 start,
                 None,
                 &Default::default(),
-                ExpertSplitLine::default(),
             )
         });
         let event: serde_json::Value = serde_json::from_str(&sink.lines()[0]).expect("json");

@@ -118,6 +118,7 @@ mod qwen4 {
             ngram_whole_table: false,
             retained_host_slots: 0,
             vision: None,
+            expert_split: Default::default(),
         };
         let start = ignis_runtime::PlanStart {
             free_at_start_bytes: 14 << 30,
