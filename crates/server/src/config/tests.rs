@@ -5768,16 +5768,22 @@ fn an_adaptation_step_that_is_not_whole_kv_pages_is_refused() {
     assert!(refused(&["--vram-adapt-spare-tokens", "-1"]).contains("--vram-adapt-spare-tokens"));
 }
 
-/// Both fields are the 27B's alone (Flash-Next does not adapt, ADR 0063):
-/// a Flash-Next start refuses an explicit value by name, and the defaults are
+/// The context step is every adapting model's: the expert models lower a
+/// context to hold every expert by it too (#843, ADR 0063). The spare
+/// reservation is the 27B's alone, which the experts' ladder never reads: an
+/// expert model's start refuses an explicit value by name, and the default is
 /// no one's business.
 #[test]
-fn the_adaptation_fields_are_the_27bs_and_refuse_flash_next() {
-    for flags in [["--model-adapt-context-step", "131072"], ["--vram-adapt-spare-tokens", "0"]] {
-        let named = config(&flags);
-        assert!(served_model_for(&named, ModelFamily::Qwen38_27b).is_ok(), "{flags:?}");
-        let err = served_model_for(&named, ModelFamily::FlashNext).expect_err("the 27B's").0;
-        assert!(err.contains(flags[0]) && err.contains("Qwen3.8-Flash-Next"), "{err}");
+fn the_context_step_is_every_adapting_models_and_the_spare_reservation_the_27bs() {
+    let step = config(&["--model-adapt-context-step", "131072"]);
+    for family in [ModelFamily::Qwen38_27b, ModelFamily::FlashNext, ModelFamily::Qwen4_35bA3b] {
+        assert!(served_model_for(&step, family).is_ok(), "{family:?}");
+    }
+    let spare = config(&["--vram-adapt-spare-tokens", "0"]);
+    assert!(served_model_for(&spare, ModelFamily::Qwen38_27b).is_ok());
+    for (family, name) in [(ModelFamily::FlashNext, "Qwen3.8-Flash-Next"), (ModelFamily::Qwen4_35bA3b, "Qwen4-35B-A3B")] {
+        let err = served_model_for(&spare, family).expect_err("the 27B's").0;
+        assert!(err.contains("--vram-adapt-spare-tokens") && err.contains(name), "{err}");
     }
 }
 

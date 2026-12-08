@@ -464,6 +464,7 @@ quick crates/server/tests/decide_number_width_gpu.rs decide
 full crates/server/tests/decide_point_acceptance_gpu.rs decide
 quick crates/server/tests/decide_point_gpu.rs decide
 quick crates/server/tests/decide_scalar_gpu.rs decide
+quick crates/server/tests/expert_context_adaptation_gpu.rs load qwen4
 full crates/server/tests/flash_next_acceptance_gpu.rs fn dflash2 mtp bench
 quick crates/server/tests/flash_next_serving_gpu.rs fn serving load
 quick crates/server/tests/flash_next_vision_canary_gpu.rs fn vision qwen4

@@ -556,7 +556,10 @@ has to give, and one you named drops to the prefill chunk first. A value you
 name yourself never adapts, and the `ignis.runtime.vram_plan` log event lists
 every step taken ([Configuration](../configuration/index.md)); so does
 `GET /v1/models`, in `adapted`, beside the context and the decode lanes the
-load runs ([the API](../api/index.md)).
+load runs ([the API](../api/index.md)). An expert model (Qwen4-35B-A3B,
+Flash-Next) lowers a context the profile gave too, by the same steps, to the
+largest at which every expert fits on the card, and its
+`ignis.runtime.flash_next_plan` event says so in `adapted`.
 
 ## Defining your own
 

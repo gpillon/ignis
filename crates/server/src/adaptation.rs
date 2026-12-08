@@ -54,10 +54,21 @@
 //! What no step moves: a value the operator named, whatever its source
 //! ([`Adaptable`], which the resolution fills by source alone), but for a
 //! named solo width, which only ever narrows a chunk, never a context or a
-//! lane; DFlash2, which adaptation never switches off; and Flash-Next's load,
-//! which adapts nothing, its solo width included. At the two fields'
+//! lane; DFlash2, which adaptation never switches off. At the two fields'
 //! defaults no start is refused that was accepted before adaptation existed:
 //! each such start was refused already.
+//!
+//! An expert model's load (Flash-Next's program: Flash-Next and
+//! Qwen4-35B-A3B, #843) has a ladder of its own, [`adapt_experts`], with
+//! another criterion: not whether the plan fits, but whether it holds every
+//! routed expert on the device beside one full sequence (the plan's
+//! resident branch, ADR 0045). Where the configured context does not, a
+//! context the profile or the default gave is lowered down the same
+//! multiples of `model.adapt_context_step` to the largest that does; where
+//! none does, the load plans the configured context as it did before the
+//! ladder existed, its experts offloaded or its start refused. It moves
+//! nothing else: not the lanes, the head or the solo width, and never a
+//! context the operator named or one beside a KV pool they sized.
 
 use ignis_core::{ProposalHead, VramPlanError};
 
@@ -135,6 +146,9 @@ pub enum Room {
     /// Not the spare reservation of this many tokens: the lanes could not
     /// drop, so the largest context the plan itself holds.
     Short(u32),
+    /// An expert model's (#843): the largest context at which every expert
+    /// is on the device beside one full sequence.
+    EveryExpert,
 }
 
 /// One adaptation a load took, in the words of `ignis.runtime.vram_plan`'s
@@ -163,6 +177,7 @@ impl std::fmt::Display for AdaptStep {
                         f,
                         "one sequence only: no room for adapt_spare_tokens {tokens}, and decode_lanes is explicit)"
                     ),
+                    Room::EveryExpert => write!(f, "every expert in VRAM)"),
                 }
             }
             Self::DecodeLanes { from, to } => write!(f, "decode_lanes {from} -> {to}"),
@@ -403,6 +418,93 @@ pub fn adapt<T, E>(
         tried.push(Tried::Step(step));
         skip = 0;
     }
+}
+
+/// What a plan of an expert model at one context came to (#843).
+#[derive(Debug)]
+pub enum ExpertPlanned<T> {
+    /// The plan's resident branch (ADR 0045): every expert on the device,
+    /// beside one full sequence.
+    EveryExpert(T),
+    /// Any other: the offloaded branch, or the plan's refusal.
+    Otherwise(Result<T, VramPlanError>),
+}
+
+impl<T: std::borrow::Borrow<ignis_core::VramPlan>> ExpertPlanned<T> {
+    /// `planned` by the branch its plan took.
+    pub fn of(planned: Result<T, VramPlanError>) -> Self {
+        match planned {
+            Ok(plan) if plan.borrow().kv_pool_policy == ignis_core::KvPoolPolicy::Resident => Self::EveryExpert(plan),
+            otherwise => Self::Otherwise(otherwise),
+        }
+    }
+}
+
+/// What the experts' ladder ([`adapt_experts`]) came to.
+#[derive(Debug)]
+pub enum ExpertLadder<T> {
+    /// Every expert fits at the configured context: nothing adapted.
+    AsConfigured(T),
+    /// Every expert fits at a context the ladder lowered the configured one
+    /// to: the plan there, and the step it names.
+    Lowered { max_context: u32, plan: T, step: AdaptStep },
+    /// No context the ladder may plan holds every expert: the plan at the
+    /// configured context, as before the ladder existed -- the offloaded
+    /// branch, or its refusal -- and the contexts planned below it, none
+    /// where the context may not adapt or is one step or less.
+    NoneHoldsEveryExpert { plan: Result<T, VramPlanError>, tried: Vec<u32> },
+}
+
+impl<T> ExpertLadder<T> {
+    /// The plan the load runs and the steps that got there.
+    pub fn into_plan(self) -> (Result<T, VramPlanError>, Vec<AdaptStep>) {
+        match self {
+            Self::AsConfigured(plan) => (Ok(plan), Vec::new()),
+            Self::Lowered { plan, step, .. } => (Ok(plan), vec![step]),
+            Self::NoneHoldsEveryExpert { plan, .. } => (plan, Vec::new()),
+        }
+    }
+}
+
+/// The experts' ladder (#843, ADR 0063): `plan` at `max_context` first;
+/// kept where it holds every expert. Otherwise, when the context `adapts`
+/// (the profile or the default gave it, beside a KV pool nobody sized),
+/// every multiple of `context_step` below it ([`contexts`]), largest first,
+/// until a plan holds every expert, which is kept with the step that names
+/// the lowered context. The criterion is monotone in the context -- a
+/// smaller one charges no more -- so the first is the largest. Where none
+/// holds every expert, or the context may not adapt, the plan at
+/// `max_context` is the load's, as before the ladder: offloaded, or its
+/// refusal -- the outcome a format whose experts cannot leave the device
+/// refuses by name. An error of `plan` at `max_context` is the load's: no
+/// adaptation lowers what it names. One at a lowered context ends the walk
+/// there, with the configured plan, so the ladder never refuses a start
+/// that loaded before it.
+pub fn adapt_experts<T, E>(
+    max_context: u32,
+    adapts: bool,
+    context_step: u32,
+    mut plan: impl FnMut(u32) -> Result<ExpertPlanned<T>, E>,
+) -> Result<ExpertLadder<T>, E> {
+    let configured = match plan(max_context)? {
+        ExpertPlanned::EveryExpert(plan) => return Ok(ExpertLadder::AsConfigured(plan)),
+        ExpertPlanned::Otherwise(plan) => plan,
+    };
+    let mut tried = Vec::new();
+    if adapts {
+        for context in contexts(max_context, context_step).into_iter().skip(1) {
+            tried.push(context);
+            match plan(context) {
+                Ok(ExpertPlanned::EveryExpert(kept)) => {
+                    let step = AdaptStep::MaxContext { from: max_context, to: context, context_step, room: Room::EveryExpert };
+                    return Ok(ExpertLadder::Lowered { max_context: context, plan: kept, step });
+                }
+                Ok(ExpertPlanned::Otherwise(_)) => {}
+                Err(_) => break,
+            }
+        }
+    }
+    Ok(ExpertLadder::NoneHoldsEveryExpert { plan: configured, tried })
 }
 
 #[cfg(test)]
@@ -1301,6 +1403,222 @@ mod tests {
         let Err(AdaptError::Refused(refused)) = result else { panic!("refused") };
         assert_eq!((attempts, refused.tried.len()), (1, 0));
         assert!(matches!(refused.error, VramPlanError::BudgetAboveFree { .. }));
+    }
+
+    /// One page of Qwen4-35B-A3B's pool under hq-e8-2b: 64 tokens of its
+    /// paged sections, KV and the indexer's keys, 3,520 bytes a token.
+    const QWEN4_PAGE: u64 = 3_520 * 64;
+
+    /// An expert model's load (the Flash-Next program's) on a card the tests
+    /// plan on (#843): the real planner, its expert branch, over lines of
+    /// which a part follows the context, `per_token` bytes a token, so that a
+    /// ladder that planned every context at the configured one's lines would
+    /// keep the wrong one; every expert, residency's ring and tables; two
+    /// retained slots a lane; inside an injected budget.
+    #[derive(Clone, Copy)]
+    struct ExpertCard {
+        budget: u64,
+        /// The lines that do not follow the context.
+        lines: u64,
+        per_token: u64,
+        experts: u64,
+        lanes: u32,
+        page: u64,
+    }
+
+    /// The prefill staging ring and residency's tables a stand-in load
+    /// places: the ring on the offloaded branch alone (ADR 0054).
+    const RING: u64 = 906_000_000;
+    const TABLES: u64 = 3 << 20;
+
+    /// A stand-in for Qwen4-35B-A3B under `rtx5090` with NVFP4 experts,
+    /// about 18.1 GB of them (spec #842's estimate), on eight lanes.
+    const QWEN4_NVFP4: ExpertCard =
+        ExpertCard { budget: 0, lines: 4_600_000_000, per_token: 1_024, experts: 18_100_000_000, lanes: 8, page: QWEN4_PAGE };
+
+    /// Flash-Next under `rtx5090` (589,824 tokens, three lanes): about 38
+    /// GiB of experts, more than the whole card, beside its dense weights,
+    /// in the budget the 5090 leaves it under Windows.
+    const FLASH_NEXT_5090: ExpertCard = ExpertCard {
+        budget: 30 << 30,
+        lines: 6 << 30,
+        per_token: 1_024,
+        experts: 38 << 30,
+        lanes: 3,
+        page: 4_224 * 64,
+    };
+
+    impl ExpertCard {
+        fn with_budget(self, budget: u64) -> Self {
+            Self { budget, ..self }
+        }
+
+        /// The pages of the plan's floor at `context`: one sequence and a
+        /// page for each retained slot.
+        fn floor_pages(&self, context: u32) -> u64 {
+            u64::from(context.div_ceil(64)) + 2 * u64::from(self.lanes)
+        }
+
+        /// The budget that holds every expert at `context` beside the plan's
+        /// floor, and not a byte more.
+        fn holding_every_expert_at(&self, context: u32) -> u64 {
+            self.lines + self.per_token * u64::from(context) + TABLES + self.experts + self.floor_pages(context) * self.page
+        }
+
+        fn plan(&self, context: u32, kv_pool: Option<ignis_core::KvPoolSize>) -> Result<VramPlan, VramPlanError> {
+            let page = self.page;
+            let arena = move |pages: u32| u64::from(pages) * page;
+            ignis_core::plan_vram(&ignis_core::VramRequest {
+                mode: VramMode::Explicit { budget_bytes: self.budget, allow_oversubscription: false },
+                free_at_start_bytes: u64::MAX,
+                lines: VramLines { weights: self.lines + self.per_token * u64::from(context), ..VramLines::default() },
+                kv_page_bytes: page,
+                max_context_tokens: context,
+                retained_slots: 2 * self.lanes,
+                holder_pages: 0,
+                kv_pool,
+                residency: Residency::Experts(ignis_core::ExpertResidency {
+                    expert_pool_bytes: self.experts,
+                    staging_ring_bytes: RING,
+                    table_bytes: TABLES,
+                    decode_lanes: self.lanes,
+                }),
+                embedding_pool_named: false,
+                kv_arena_bytes: &arena,
+                can_page: true,
+            })
+        }
+
+        /// The experts' ladder from `context` on this card, the context left
+        /// to the profile (`adapts`) or not, with every context it planned.
+        fn ladder(&self, context: u32, adapts: bool) -> (ExpertLadder<VramPlan>, Vec<u32>) {
+            let mut planned = Vec::new();
+            let ladder = adapt_experts(context, adapts, 65_536, |context| {
+                planned.push(context);
+                Ok::<_, Infallible>(ExpertPlanned::of(self.plan(context, None)))
+            });
+            match ladder {
+                Ok(ladder) => (ladder, planned),
+                Err(never) => match never {},
+            }
+        }
+    }
+
+    /// #843: a profile's context at which every expert and one full sequence
+    /// do not fit falls one step at a time to the largest that holds every
+    /// expert, on the device: the plan's resident branch, its expert cache
+    /// every expert and no staging ring. A byte less, one step lower.
+    #[test]
+    fn an_expert_models_context_falls_to_the_largest_step_that_holds_every_expert() {
+        let card = QWEN4_NVFP4.with_budget(QWEN4_NVFP4.holding_every_expert_at(917_504));
+        assert_eq!(card.plan(1_048_576, None).unwrap().kv_pool_policy, ignis_core::KvPoolPolicy::Offloaded, "not at the profile's");
+        let (ladder, planned) = card.ladder(1_048_576, true);
+        assert_eq!(planned, [1_048_576, 983_040, 917_504]);
+        let ExpertLadder::Lowered { max_context, plan, step } = ladder else { panic!("not lowered") };
+        assert_eq!(max_context, 917_504);
+        assert_eq!(
+            step,
+            AdaptStep::MaxContext { from: 1_048_576, to: 917_504, context_step: 65_536, room: Room::EveryExpert }
+        );
+        assert_eq!(step.to_string(), "max_context 1048576 -> 917504 (adapt_context_step 65536, every expert in VRAM)");
+        assert_eq!(plan.kv_pool_policy, ignis_core::KvPoolPolicy::Resident);
+        assert_eq!((plan.expert_cache_bytes, plan.staging_ring_bytes), (card.experts, 0), "every expert, nothing staged");
+        assert_eq!(plan.kv_page_count, 917_504 / 64 + 16, "one sequence and the retained slots' pages: the budget's every byte");
+
+        let card = card.with_budget(card.budget - 1);
+        let (ladder, planned) = card.ladder(1_048_576, true);
+        assert!(matches!(ladder, ExpertLadder::Lowered { max_context: 851_968, .. }), "{planned:?}");
+    }
+
+    /// A context at which every expert fits plans once and adapts nothing:
+    /// Qwen4-35B-A3B's trellis experts, about 12.1 GB, in the same budget.
+    #[test]
+    fn a_context_that_holds_every_expert_adapts_nothing() {
+        let nvfp4 = QWEN4_NVFP4.holding_every_expert_at(917_504);
+        let card = ExpertCard { experts: 12_130_058_240, ..QWEN4_NVFP4 }.with_budget(nvfp4);
+        let (ladder, planned) = card.ladder(1_048_576, true);
+        assert_eq!(planned, [1_048_576]);
+        let ExpertLadder::AsConfigured(plan) = ladder else { panic!("adapted") };
+        assert_eq!(plan, card.plan(1_048_576, None).unwrap());
+        assert_eq!(plan.kv_pool_policy, ignis_core::KvPoolPolicy::Resident);
+    }
+
+    /// When no step holds every expert the plan is the configured context's,
+    /// today's, the offloaded one or its refusal, every lower context tried
+    /// and said so; a context of one step or less has nothing below it.
+    #[test]
+    fn when_no_step_holds_every_expert_the_plan_is_the_configured_ones() {
+        let card = QWEN4_NVFP4.with_budget(QWEN4_NVFP4.holding_every_expert_at(65_536) - 1);
+        let (ladder, planned) = card.ladder(1_048_576, true);
+        assert_eq!(planned.len(), 16, "the profile's context and every step below it");
+        let ExpertLadder::NoneHoldsEveryExpert { plan, tried } = ladder else { panic!("held") };
+        assert_eq!(tried, planned[1..]);
+        assert_eq!(plan, card.plan(1_048_576, None), "today's plan, unchanged");
+        assert_eq!(plan.unwrap().kv_pool_policy, ignis_core::KvPoolPolicy::Offloaded);
+
+        let short = QWEN4_NVFP4.with_budget(QWEN4_NVFP4.holding_every_expert_at(40_960) - 1);
+        let (ladder, planned) = short.ladder(40_960, true);
+        assert_eq!(planned, [40_960]);
+        assert!(matches!(ladder, ExpertLadder::NoneHoldsEveryExpert { ref tried, .. } if tried.is_empty()));
+
+        // Refused at the configured context: the refusal, as it was.
+        let tight = card.with_budget(card.lines + 1);
+        let (ladder, _) = tight.ladder(1_048_576, true);
+        let ExpertLadder::NoneHoldsEveryExpert { plan, .. } = ladder else { panic!("held") };
+        assert_eq!(plan, tight.plan(1_048_576, None));
+        assert!(matches!(plan, Err(VramPlanError::BelowMinimum { .. })));
+    }
+
+    /// A context the operator named, or one beside a KV pool they sized
+    /// (`EngineShape::experts_adapt_context` says which), is never lowered:
+    /// one plan, today's.
+    #[test]
+    fn a_context_that_may_not_adapt_is_planned_once_as_configured() {
+        let card = QWEN4_NVFP4.with_budget(QWEN4_NVFP4.holding_every_expert_at(917_504));
+        let (ladder, planned) = card.ladder(1_048_576, false);
+        assert_eq!(planned, [1_048_576]);
+        let ExpertLadder::NoneHoldsEveryExpert { plan, tried } = ladder else { panic!("lowered") };
+        assert!(tried.is_empty());
+        assert_eq!(plan, card.plan(1_048_576, None));
+    }
+
+    /// Flash-Next under `rtx5090`: its experts fit at no context, so its
+    /// plan is the one it was, offloaded at the profile's 589,824 tokens,
+    /// and the load names no step.
+    #[test]
+    fn flash_next_on_the_rtx5090_plans_as_before() {
+        let (ladder, planned) = FLASH_NEXT_5090.ladder(589_824, true);
+        assert_eq!(planned.len(), 9, "589,824 and its eight steps");
+        let ExpertLadder::NoneHoldsEveryExpert { plan, .. } = ladder else { panic!("held") };
+        let today = FLASH_NEXT_5090.plan(589_824, None);
+        assert_eq!(plan, today);
+        assert_eq!(today.unwrap().kv_pool_policy, ignis_core::KvPoolPolicy::Offloaded);
+        let (plan, steps) = FLASH_NEXT_5090.ladder(589_824, true).0.into_plan();
+        assert_eq!((plan, steps_text(&steps)), (FLASH_NEXT_5090.plan(589_824, None), String::new()));
+    }
+
+    /// A load that cannot be planned as configured is refused as it was,
+    /// by its own words; one that cannot be planned at a lowered context
+    /// keeps the configured plan, so the ladder refuses no start that
+    /// loaded before it.
+    #[test]
+    fn only_the_configured_contexts_planning_failure_refuses_the_start() {
+        let refused = adapt_experts(1_048_576, true, 65_536, |_| Err::<ExpertPlanned<VramPlan>, _>("the leaf cannot plan that"));
+        assert_eq!(refused.err(), Some("the leaf cannot plan that"));
+
+        let card = QWEN4_NVFP4.with_budget(QWEN4_NVFP4.holding_every_expert_at(917_504));
+        let mut planned = Vec::new();
+        let ladder = adapt_experts(1_048_576, true, 65_536, |context| {
+            planned.push(context);
+            if context < 1_048_576 {
+                return Err("the leaf cannot plan that");
+            }
+            Ok(ExpertPlanned::of(card.plan(context, None)))
+        })
+        .expect("the configured plan");
+        assert_eq!(planned, [1_048_576, 983_040], "the walk ends at the failure");
+        let ExpertLadder::NoneHoldsEveryExpert { plan, tried } = ladder else { panic!("lowered") };
+        assert_eq!((plan, tried), (card.plan(1_048_576, None), vec![983_040]));
     }
 
     /// The closure's own failure ends the ladder where it happened.

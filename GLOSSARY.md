@@ -2131,6 +2131,11 @@ fixed order, until its VRAM plan fits (ADR 0063): the drafter's `shortlist`
 head to `full`, then the context down its **ladder**, then one decode lane (a
 load at one lane already, as under `rtx-12gb`, has no lane step). Only a plan
 refused below its minimum adapts; one that fits as configured changes nothing.
+An expert model's load (Flash-Next's program) adapts that context alone, by
+another criterion: down the same ladder to the largest context at which every
+routed expert fits on the device beside one full sequence, where the
+configured one does not; where none does, the configured context is planned
+as before (#843).
 
 **Ladder**:
 The contexts an adaptation plans, from the configured one down every multiple
