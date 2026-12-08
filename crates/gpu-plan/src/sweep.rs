@@ -262,6 +262,31 @@ pub fn plan(deps: &Path, exe_suffix: &str, keep: Keep) -> io::Result<Sweep> {
     Ok(sweep)
 }
 
+/// The stale copies of what a build reported (`paths`: the executables,
+/// rlibs and rmetas cargo named), one [`Sweep`] per `deps/` they are in, by
+/// its canonical path. Under `--target` cargo builds the host's units (build
+/// scripts, proc-macros and their libraries) in `<target>/debug/deps` and the
+/// rest in `<target>/<triple>/debug/deps`: each is planned on its own, with
+/// the paths reported in it or, a bin's, beside it, so a unit reported in one
+/// decides nothing in another. Every directory is planned before any is swept.
+pub fn plan_built(paths: &[PathBuf], exe_suffix: &str) -> io::Result<Vec<(PathBuf, Sweep)>> {
+    let mut groups: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+    for path in paths {
+        let Some(dir) = path.parent() else { continue };
+        let deps = if dir.file_name().is_some_and(|name| name == "deps") { dir.to_path_buf() } else { dir.join("deps") };
+        if let Ok(deps) = fs::canonicalize(deps) {
+            groups.entry(deps).or_default().push(path.clone());
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(deps, paths)| {
+            let sweep = plan(&deps, exe_suffix, Keep::Built(&paths)).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", deps.display())))?;
+            Ok((deps, sweep))
+        })
+        .collect()
+}
+
 /// A session's start, from its name `s-<start in base 36 microseconds>-...`.
 fn session_start(name: &str) -> Option<SystemTime> {
     let start = name.strip_prefix("s-")?.split(['-', '.']).next()?;
@@ -642,6 +667,69 @@ mod tests {
         // With no build to ask, the later compiles are the live ones.
         let sweep = plan(&target.deps(), ".exe", Keep::Newest).unwrap();
         assert_eq!(dir_names(&sweep), ["decode_lanes_gpu-1753nl8hfono7", "ignis_core-0589y98wwd2or"]);
+    }
+
+    /// A build's report spans two `deps/`: `.cargo/config.toml` pins the
+    /// triple, so cargo builds the host's units (build scripts, proc-macros
+    /// and their libraries, an rlib here) in `debug/deps` and the rest in
+    /// `<triple>/debug/deps`. Each is swept on its own with what was reported
+    /// in it: the triple's old test and bin copies go; in the host's, a pair
+    /// it did not report stays whole, and the triple's report, which names
+    /// one of its hashes, decides nothing there (cargo's hashes never meet
+    /// across the two; the test makes them, to see that): its key's last
+    /// compile stays live and the other's incremental directory goes.
+    #[test]
+    fn a_report_across_two_deps_directories_sweeps_each_on_its_own() {
+        let host = Target::new("two-host");
+        let triple = Target::new("two-triple");
+        let kind = "test-integration-test-round_identity_gpu";
+        let test = triple.copy("round_identity_gpu", NEW, kind, "[\"cuda\"]", 60);
+        triple.copy("round_identity_gpu", OLD, kind, "[\"cuda\"]", 9000);
+        let bin = triple.copy("ignis_server", "00000000000000e2", "bin-ignis-server", "[\"cuda\"]", 300);
+        triple.copy("ignis_server", "00000000000000e1", "bin-ignis-server", "[\"cuda\"]", 9000);
+        let placed = triple.root.join("debug/ignis-server.exe");
+        fs::copy(&bin, &placed).unwrap();
+        fs::File::options().write(true).open(&placed).unwrap().set_modified(fs::metadata(&bin).unwrap().modified().unwrap()).unwrap();
+
+        host.unit("helper", "00000000000000c3", "lib-helper", "[]");
+        let rlib = host.file("deps/libhelper-00000000000000c3.rlib", 50, 60);
+        let (earlier, later) = (ago(9000.0), ago(600.0));
+        host.copy("round_identity_gpu", NEW, kind, "[\"cuda\"]", 9000);
+        host.copy("round_identity_gpu", OLD, kind, "[\"cuda\"]", 600);
+        host.compiled("round_identity_gpu", NEW, kind, earlier);
+        host.compiled("round_identity_gpu", OLD, kind, later);
+        host.session("round_identity_gpu-1753nl8hfono7", earlier + Duration::from_millis(300));
+        host.session("round_identity_gpu-1myrm9r302fui", later + Duration::from_millis(300));
+
+        let sweeps = plan_built(&[test, placed, rlib], ".exe").unwrap();
+        let dirs: Vec<PathBuf> = sweeps.iter().map(|(deps, _)| deps.clone()).collect();
+        assert_eq!(dirs, [fs::canonicalize(host.deps()).unwrap(), fs::canonicalize(triple.deps()).unwrap()]);
+        assert!(sweeps[0].1.copies.is_empty(), "{:?}", host.names(&sweeps[0].1));
+        assert_eq!(dir_names(&sweeps[0].1), ["round_identity_gpu-1753nl8hfono7"]);
+        assert_eq!(
+            triple.names(&sweeps[1].1),
+            [
+                "ignis_server-00000000000000e1.exe",
+                "ignis_server-00000000000000e1.pdb",
+                "ignis_server-00000000000000e1.d",
+                "round_identity_gpu-00000000000000a1.exe",
+                "round_identity_gpu-00000000000000a1.pdb",
+                "round_identity_gpu-00000000000000a1.d",
+            ]
+        );
+        assert!(sweeps[1].1.incremental.is_empty());
+
+        for (_, sweep) in &sweeps {
+            assert!(remove(sweep).failed.is_empty());
+        }
+        let left = |target: &Target| {
+            let mut left: Vec<String> =
+                fs::read_dir(target.deps()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|name| name.ends_with(".exe") || name.ends_with(".rlib")).collect();
+            left.sort();
+            left
+        };
+        assert_eq!(left(&host), ["libhelper-00000000000000c3.rlib", "round_identity_gpu-00000000000000a1.exe", "round_identity_gpu-00000000000000b2.exe"]);
+        assert_eq!(left(&triple), ["ignis_server-00000000000000e2.exe", "round_identity_gpu-00000000000000b2.exe"]);
     }
 
     /// Two packages' test files of one name are two units, both kept.

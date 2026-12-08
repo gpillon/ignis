@@ -232,7 +232,11 @@ stale `.exe`/`.pdb` files freed 111 GB. So on Windows each build before the
 lock reports what it built or found fresh (`--message-format=json-render-diagnostics`,
 the build's messages on the console as before), and `gpu-plan --sweep` then
 deletes, of each executable unit the builds reported, the copies they did not
-report, and prints one line: the files removed and the GB freed. A unit is
+report, and prints one line: the files removed and the GB freed. The report
+spans two `deps/`: `.cargo/config.toml` pins the triple, so cargo builds the
+host's units (build scripts, proc-macros and their libraries) under `debug/`
+and the rest under `<triple>/debug/`, and each is swept on its own, with what
+was reported in it. A unit is
 what cargo's fingerprint says a copy was built as, its package, its target's
 kind and name and its features: a bin and its own test harness share a stem,
 two packages can each have a test file of one name, and a test built with
