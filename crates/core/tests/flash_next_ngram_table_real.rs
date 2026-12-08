@@ -2,7 +2,8 @@
 //! flash-next/04 stories 21-22, slice S4 of GitHub #302). Machine-local: it
 //! skips with a note while the directory `IGNIS_FLASH_NEXT_DIR` names holds no
 //! packed artifact (the conversion runs ~11 h), as the artifact crate's
-//! real-artifact tests do. CPU only: it reads the file, never the GPU.
+//! real-artifact tests do; under the GPU profile that is a failure (ADR 0006,
+//! GitHub #901). CPU only: it reads the file, never the GPU.
 //!
 //! It opens the table the way a load does -- the host-streamed range the
 //! binder hands over, the stored hash buffers, the hot list within the 1 GiB
@@ -30,7 +31,7 @@ use ignis_core::ngram_table::{NgramTable, NgramTableOptions};
 fn the_real_table_stages_a_prompts_rows_from_cache_and_nvme() {
     let path = machine_path("IGNIS_FLASH_NEXT_DIR").join(ARTIFACT_FILE_NAME);
     if !path.exists() {
-        eprintln!("skip: {} does not exist (packed after the conversion)", path.display());
+        ignis_core::gpu_profile::skip_or_fail(&format!("{} does not exist (packed after the conversion)", path.display()));
         return;
     }
     let reader = Reader::open(&path).unwrap();

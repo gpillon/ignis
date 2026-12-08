@@ -6,7 +6,9 @@
 //! names, written by the converter and the packer). Its test skips when the model
 //! directory is absent, as `real_artifact.rs` does for the 27B, or while the
 //! conversion is still running; once the converter has recorded a complete
-//! run, a missing container is a failure, not a skip.
+//! run, a missing container is a failure, not a skip. Under the GPU profile
+//! (`IGNIS_GPU_PROFILE=1`, whose `--ignored` leg runs the expert hash below)
+//! each skip is a failure (ADR 0006, GitHub #901).
 
 use std::path::Path;
 use std::process::Command;
@@ -100,7 +102,7 @@ fn the_pack_binary_packs_an_mtp_companion_beside_its_work_tree() {
 fn real_artifact_path() -> Option<std::path::PathBuf> {
     let model_dir = machine_path("IGNIS_FLASH_NEXT_DIR");
     if !model_dir.exists() {
-        eprintln!("skip: {} does not exist", model_dir.display());
+        skip(&format!("{} does not exist", model_dir.display()));
         return None;
     }
     let path = model_dir.join(ARTIFACT_FILE_NAME);
@@ -117,10 +119,24 @@ fn real_artifact_path() -> Option<std::path::PathBuf> {
             path.display(),
             model_dir.join("work").display()
         );
-        eprintln!("skip: the conversion in {} has not completed", model_dir.display());
+        skip(&format!("the conversion in {} has not completed", model_dir.display()));
         return None;
     }
     Some(path)
+}
+
+/// A skip, printed, or under the GPU profile a failure (ADR 0006). GitHub
+/// #901: an early return here counted the profile's run of the expert hash
+/// as a pass. `ignis_core::gpu_profile::skip_or_fail` decides this in the
+/// crates above this one; this crate is beneath ignis-core, so it reads the
+/// variable the profile sets itself (its preflight is the GPU's, and nothing
+/// here touches the GPU).
+fn skip(reason: &str) {
+    assert!(
+        std::env::var("IGNIS_GPU_PROFILE").as_deref() != Ok("1"),
+        "{reason} -- GPU profile active (IGNIS_GPU_PROFILE=1): a missing fixture is a hard failure, never a skip (ADR 0006)"
+    );
+    eprintln!("skip: {reason}");
 }
 
 /// The real artifact, when present: the reader parses it, the binder
