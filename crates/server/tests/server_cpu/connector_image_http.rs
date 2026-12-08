@@ -33,8 +33,6 @@ use crate::support::media;
 use crate::harness;
 use harness::{config_file, exchange, mcp, rpc, started};
 
-use crate::repo;
-
 use crate::routes;
 use routes::{send, until_status, PATIENT};
 

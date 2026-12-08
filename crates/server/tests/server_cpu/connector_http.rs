@@ -26,8 +26,6 @@ use switch_support::MockLoader;
 use crate::harness;
 use harness::{config_file, exchange, initialize, mcp, rpc, rpc_bytes, started, PROTOCOL};
 
-use crate::repo;
-
 use crate::routes;
 use routes::{send, until_serving, until_status, PATIENT};
 
