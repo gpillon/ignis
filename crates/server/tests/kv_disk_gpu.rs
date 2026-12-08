@@ -29,7 +29,8 @@
 //! the overflow, and the test says so rather than passing.
 //!
 //! Machine-local artifacts (`IGNIS_ARTIFACT_27B`, `IGNIS_FLASH_NEXT_DIR`,
-//! `IGNIS_QWEN4_DIR`).
+//! `IGNIS_QWEN4_DIR`; under `IGNIS_TEST_QWEN4_EXPERTS=nvfp4` Qwen4-35B-A3B's
+//! NVFP4 file, in `ignis_core::flash_next::qwen4_nvfp4_dir`, GitHub #847).
 //! Explicit GPU profile (ADR 0006): a missing artifact or GPU is a skip
 //! outside it, a failure under it. The files go under this checkout's
 //! `.scratch/kv-disk-gpu/` (or `IGNIS_KV_DISK_TEST_DIR`), which the test
@@ -40,7 +41,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use ignis_artifact::packer::{ARTIFACT_FILE_NAME, QWEN4_35B_A3B_ARTIFACT_FILE_NAME};
+use ignis_artifact::packer::ARTIFACT_FILE_NAME;
 use ignis_artifact::machine_path;
 use ignis_artifact::{FrontendSet, Reader};
 use ignis_core::ngram_cache::CacheLocation;
@@ -174,8 +175,7 @@ fn load(family: Family, shape: EngineShape, blobs: &BlobDir) -> Option<(Concrete
             .map(|(s, r)| (s, r, MODEL_FLASH_NEXT.to_owned()))
         }
         Family::Qwen4 => {
-            let dir = ignis_core::flash_next::qwen4_dir();
-            let path = dir.join(QWEN4_35B_A3B_ARTIFACT_FILE_NAME);
+            let path = ignis_core::flash_next::qwen4_test_artifact();
             if !path.exists() && gpu_profile::skip_or_fail(&format!("no Qwen4-35B-A3B artifact at {}", path.display())) {
                 return None;
             }

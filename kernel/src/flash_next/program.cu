@@ -980,10 +980,30 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
     fn->draft_row_budget = options->draft_row_budget;
     fn->expert_format = options->expert_format;
     fn->mtp_expert_format = options->mtp_expert_format;
+    // GitHub #847: the layers' NVFP4 activation scales, copied: every layer's, or none.
+    const uint32_t layers = options->nvfp4_activation_scale_layers;
+    if (layers != 0 || options->nvfp4_activation_scales != nullptr) {
+      if (options->nvfp4_activation_scales == nullptr || layers != static_cast<uint32_t>(fn->g.layers)) {
+        *error = "the load names NVFP4 activation scales for " + std::to_string(layers) +
+                 " layers, and the model has " + std::to_string(fn->g.layers);
+        return nullptr;
+      }
+      fn->nvfp4_scales.resize(layers);
+      for (uint32_t l = 0; l < layers; ++l) {
+        const float gate_up = options->nvfp4_activation_scales[2 * l];
+        const float down = options->nvfp4_activation_scales[2 * l + 1];
+        if (!(std::isfinite(gate_up) && gate_up > 0.0f && std::isfinite(down) && down > 0.0f)) {
+          *error = "layer " + std::to_string(l) + "'s NVFP4 activation scales (" + std::to_string(gate_up) + ", " +
+                   std::to_string(down) + ") are not finite and positive";
+          return nullptr;
+        }
+        fn->nvfp4_scales[l] = ignis_moe_nvfp4_scales{gate_up, down};
+      }
+    }
   }
   // GitHub #846: each slot table runs on its records' format's entries (fn_moe_experts); a format
   // this build has none for is refused here, by name, before any launch. NVFP4's (GitHub #847)
-  // take the layers' activation scales, which nothing names yet: such a load is refused too.
+  // take every layer's activation scales, which the load names (above): one without is refused too.
   const bool activation_scales = fn->nvfp4_scales.size() == static_cast<std::size_t>(fn->g.layers);
   for (const auto &[table, format, routed] : {std::tuple{"the routed experts", fn->expert_format, true},
                                               std::tuple{"the MTP head's experts", fn->mtp_expert_format, false}}) {

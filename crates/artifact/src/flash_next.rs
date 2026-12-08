@@ -766,6 +766,12 @@ pub struct FlashNextPlan {
     pub experts: ExpertIndex,
     /// Every non-expert tensor and frontend resource, by name.
     pub handles: BTreeMap<String, ObjectHandle>,
+    /// GitHub #847: an NVFP4 file's static activation scales, per layer its
+    /// gate/up's and its down's ([`Projection::code`]'s order), as the
+    /// checkpoint stores them ([`nvfp4::scale_name`]): what the expert
+    /// kernels multiply a quantized activation by, never the divisor beside
+    /// it, whose reciprocal is not always the scale. Empty for a trellis file.
+    pub activation_scales: Vec<[f32; 2]>,
 }
 
 /// Bind a Flash-Next artifact: every object of the inventory is required
@@ -850,15 +856,26 @@ pub fn bind_as(reader: &Reader, model_id: &str, geometry: &FlashNextGeometry) ->
         }
     }
     // An NVFP4 file's activation divisors, and the scales they were made
-    // from, one of each per layer and projection, on the host.
+    // from, one of each per layer and projection, on the host; the plan
+    // carries the scales (GitHub #847), which the kernels multiply by.
+    let mut activation_scales = Vec::new();
     for layer in (0..geometry.layers).filter(|_| file_is_nvfp4) {
+        let mut scales = [0f32; 2];
         for projection in Projection::ALL {
             for name in [nvfp4::divisor_name(layer, projection), nvfp4::scale_name(layer, projection)] {
                 let handle = binder.require_tensor(&name, NumericFormat::Fp32, StorageLayout::ContiguousLeV1, &[])?;
                 binder.retain_tensor_on_host(handle)?;
                 handles.insert(name, handle);
             }
+            let name = nvfp4::scale_name(layer, projection);
+            let bytes = binder.payload(handles[&name])?.data;
+            let scale = f32::from_le_bytes(bytes.try_into().map_err(|_| fail(format!("{name} is not one FP32")))?);
+            if !(scale.is_finite() && scale > 0.0) {
+                return Err(fail(format!("{name} is {scale:e}, not a finite positive activation scale")));
+            }
+            scales[usize::from(projection.code())] = scale;
         }
+        activation_scales.push(scales);
     }
 
     let plan = binder.finish()?;
@@ -870,6 +887,7 @@ pub fn bind_as(reader: &Reader, model_id: &str, geometry: &FlashNextGeometry) ->
             records,
         },
         handles,
+        activation_scales,
     })
 }
 
