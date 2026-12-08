@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B's dense prompt matrices on FP8 activations: the five wide projections of a 2,048-token chunk take 12.4 ms instead of 33.3 ms on the RTX 5090, at 1.046x the prompt's KLD on hq-e8-2b, within the quality rule, and 1.053x on BF16 KV, just past it
 
 - Kind: experiment
-- Status: current
+- Status: corrected
 - Observed: 2026-12-07
 - Last verified: 2026-12-07
 - Scope: kernel / Qwen4-35B-A3B's dense FP8 row-scale matrices in a prompt chunk (`kernel/src/flash_next/linear.cu`,
@@ -12,7 +12,8 @@
   [the prompt by stage on the 0.11.3 beta](2026-12-07-qwen4-35b-a3bs-written-token-and-prompt-by-stage-on-the-0-11-3-beta.md),
   [the routed experts in prefill](2026-12-05-qwen4-35b-a3bs-routed-experts-in-prefill.md)
 - Superseded by: none
-- Summary: RTX 5090, Qwen4-35B-A3B, off by default: FP8 activations on 5 dense matrices, a 2,048-token chunk 33.3 -> 12.4 ms; prompt KLD 1.046x on hq-e8-2b (passes), 1.053x on BF16 KV (past 1.05x)
+- Corrected by: [#891's finding](2026-12-08-qwen4-35b-a3bs-prompt-rows-read-as-decode-rows-on-hq-e8-2b.md)
+- Summary: RTX 5090, Qwen4-35B-A3B, off by default: FP8 activations on 5 dense matrices, a 2,048-token chunk 33.3 -> 12.4 ms; prompt KLD 1.047x on hq-e8-2b from #891 (passes), 1.053x on BF16 KV (past 1.05x)
 
 ## Question
 
@@ -114,6 +115,10 @@ top-1 within. The option adds about the same KLD on both (0.0027 and 0.0029): th
 lower. Two domains are past 1.10x: the 2,048-token prose (1.105x, both formats) and, on BF16 KV, the 8,192-token code
 (1.117x). Both runs gave every line again to the digit on the branch merged with #866's integration branch, its kernel rebuilt
 from clean.
+
+(Corrected 2026-12-08, [#891's finding](2026-12-08-qwen4-35b-a3bs-prompt-rows-read-as-decode-rows-on-hq-e8-2b.md): from #891 a prompt's rows on hq-e8-2b read the cache as a written token's do, and
+the option measured again against that prompt route reads 1.047x on hq-e8-2b (0.063446 to 0.066413), top-1 -0.22
+points, no domain past 1.10x (the 2,048-token code highest, 1.094x; prose 1.007x). BF16 KV's figures hold.)
 
 **Served.** Measured by the coordinator's pair (#811's `qwen4-compare`, the first token at 8K and 65K, option on against
 off on one build).

@@ -152,6 +152,13 @@ or the default gave, the load lowers that context, a step at a time, to the
 largest at which every expert stays on the card, and the plan event's
 `adapted` names it ([Adaptation](../configuration/index.md)); a context you
 name is planned as given.
+From 0.12.0 a file whose routed experts are NVFP4 runs with every expert on the
+card: no route reads them from host memory. Where no context the load tries
+holds them all, the start is refused, naming the bytes the budget lacks at the
+smallest context it tried and the trellis file,
+`qwen4-35b-a3b-trellis-3bpw`, whose experts the plan can keep in host memory.
+NVFP4 experts also need a Blackwell card: on any other the start is refused,
+naming the card and its generation.
 
 Because the KV pool is the remainder, it is the line that moves when something
 else changes. Raising `--model-max-context`, turning vision on, adding lanes or

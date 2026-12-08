@@ -394,9 +394,6 @@ math(EXPR kernel_sources_moved "${kernel_sources} - ${kernel_sources_left}")
 if(NOT kernel_sources_moved EQUAL 9)
   message(FATAL_ERROR "the sm_120a set's nine sources are not all under kernel/src (${kernel_sources_moved} found)")
 endif()
-# GitHub #849: Qwen4-35B-A3B's NVFP4 decode kernel is written for that model's sizes alone: it
-# compiles in its set's sm_120a library below, never as Flash-Next's.
-list(REMOVE_ITEM IGNIS_KERNEL_SRCS ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_nvfp4_decode.cu)
 add_library(ignis_kernel_sm120a OBJECT ${IGNIS_KERNEL_SM120A_SRCS})
 set_target_properties(ignis_kernel_sm120a PROPERTIES CUDA_ARCHITECTURES "${IGNIS_SM120A_ARCHITECTURES}")
 target_include_directories(ignis_kernel_sm120a PRIVATE
@@ -411,11 +408,15 @@ add_library(ignis_kernel_moe_qwen4 OBJECT
   ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_decode.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_prefill.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_router.cu)
-# The two of them only the sm_120a set holds (GitHub #456), and the NVFP4 decode kernel (GitHub
-# #849), which NVFP4's Blackwell-only expert format makes the same.
+# The two of them only the sm_120a set holds (GitHub #456), and the routed experts in NVFP4 (GitHub
+# #847's reference kernels, #849's decode kernel): Qwen4-35B-A3B's alone, on Blackwell alone, so
+# never in Flash-Next's set above.
+list(REMOVE_ITEM IGNIS_KERNEL_SRCS ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_nvfp4.cu
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_nvfp4_decode.cu)
 add_library(ignis_kernel_moe_qwen4_sm120a OBJECT
   ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_decode_cluster.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_decode_staged.cu
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_nvfp4.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_nvfp4_decode.cu)
 set_target_properties(ignis_kernel_moe_qwen4_sm120a PROPERTIES CUDA_ARCHITECTURES "${IGNIS_SM120A_ARCHITECTURES}")
 foreach(lib IN ITEMS ignis_kernel_moe_qwen4 ignis_kernel_moe_qwen4_sm120a)

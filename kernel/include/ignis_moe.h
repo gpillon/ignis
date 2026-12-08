@@ -98,8 +98,9 @@ struct ignis_moe_slot {
 /* The expert kernel entries a slot table runs on, chosen on the host by its records' expert format
  * (a file declares one for its routed experts, the MTP head's table its own; ignis_model.h's
  * `expert_format` and `mtp_expert_format`): IGNIS_MOE_FORMAT_TRELLIS runs ignis_moe_experts_decode
- * and _prefill below, at each slot's K. A program refuses at load a table of any format whose
- * entries this build does not have, by name, before any launch: today NVFP4's. */
+ * and _prefill below, at each slot's K; IGNIS_MOE_FORMAT_NVFP4 runs ignis_moe_nvfp4_experts_decode
+ * and _prefill (GitHub #847, at the end of this header). A program refuses at load a table of any
+ * format whose entries this build does not have, by name, before any launch. */
 #define IGNIS_MOE_FORMAT_TRELLIS 0u
 #define IGNIS_MOE_FORMAT_NVFP4 1u
 
@@ -274,6 +275,70 @@ int32_t ignis_moe_shared_expert(const struct ignis_moe_geometry *geometry, const
  * [tokens][2560] behind it. */
 int32_t ignis_moe_combine(uint32_t hidden, int64_t *acc, const float *shared, const void *x,
                           const void *w_gate, uint32_t tokens, void *out, void *stream);
+
+/* ---- routed experts in NVFP4 (GitHub #847, spec #842): the reference kernels ------------------
+ * Qwen4-35B-A3B's routed experts as NVFP4 records (docs/formats/flash-next-layout.md §15.1, layout
+ * blockscale-k16-m128x4-expert-v1). A projection is a matrix [out rows][in columns]: gate/up's
+ * [2 x intermediate][hidden], gate's rows first, and down's [hidden][intermediate]. Its record
+ * holds the E2M1 codes row-major at offset 0, two a byte, the even column in the low nibble; at
+ * the next multiple of 256 the E4M3FN block scales, one per 16 columns of a row, swizzled in
+ * 512-byte tiles of 128 rows by 4 groups; then the FP32 weight divisor and, 4 bytes after it, the
+ * FP32 weight scale it was made from; zeros to a multiple of 256. Its slot's tag is
+ * IGNIS_MOE_SLOT_NVFP4: a selected slot with another tag, or a NULL record, traps.
+ *
+ * The arithmetic, one definition for these kernels and for the faster ones held to them. A
+ * weight's element is e2m1 x e4m3 x s_w, s_w the record's weight scale (the divisor is not read:
+ * about one scale in seven is the reciprocal of no binary32). An activation that is quantized goes
+ * to FP4 in blocks of 16 by its layer's static activation scale s (struct ignis_moe_nvfp4_scales),
+ * as the checkpoint's tool quantizes it, in FP32, each operation rounded to nearest:
+ *   b    = e4m3((max |v| / 6) / s), saturated to 448; a block whose b is 0 has every code 0;
+ *   code = e2m1(v / (b x s)), saturated to +-6;
+ * its element is then e2m1 x b. A row's product sums its columns in a fixed order, in FP32, and is
+ * scaled once, by s_w x s (FP32), or by s_w where the activation is not quantized; each expert's
+ * output, times its routing weight, goes into `acc` as the trellis routes' does (fixed point,
+ * order-free).
+ *   prompt rows (ignis_moe_nvfp4_experts_prefill), W4A4: x quantized by the layer's gate/up scale,
+ *       and h = bf16(silu(gate) x up) by its down scale;
+ *   decode and verify rows (ignis_moe_nvfp4_experts_decode), A16: x as given (BF16), and
+ *       h = bf16(silu(gate) x up). A row's result is the same bits whatever the call's other rows,
+ *       from 1 to decode_tokens of them, and at any position among them.
+ * These are the reference kernels: simple, slow, the oracle of the fast ones. They run on the CUDA
+ * cores, are compiled for the Qwen4-35B-A3B geometry and the sm_120a set only (a call with another
+ * geometry is refused by name), and take the MoE workspace the trellis routes take, inside the
+ * regions it already has for that geometry and holding no state between calls, so the MTP head's
+ * trellis experts share it. */
+
+/* A layer's static activation scales (the checkpoint's `input_scale`, FP32), its experts' all:
+ * gate/up's (gate's and up's are one value) and down's. */
+struct ignis_moe_nvfp4_scales {
+  float gate_up;
+  float down;
+};
+
+/* The bytes of one NVFP4 record of `projection` in `geometry`, padding included, into `*bytes`. */
+int32_t ignis_moe_nvfp4_record_bytes(const struct ignis_moe_geometry *geometry, uint32_t projection,
+                                     uint64_t *bytes);
+
+/* The activation quantizer above, alone: `rows` BF16 rows of `width` (a multiple of 16) by `scale`
+ * into their E2M1 codes [rows][width / 2] and their E4M3 block scales [rows][width / 16], each
+ * row-major. Not on the serving path: the quantizer the prompt kernel runs, exposed so that its
+ * test can hold it to the definition bit for bit. */
+int32_t ignis_moe_nvfp4_quantize(const void *x, uint32_t rows, uint32_t width, float scale, uint8_t *codes,
+                                 uint8_t *block_scales, void *stream);
+
+/* The routed experts of 1..workspace->decode_tokens rows, A16, into `acc`; the arguments are
+ * ignis_moe_experts_decode's. */
+int32_t ignis_moe_nvfp4_experts_decode(const void *x, uint32_t tokens, const int32_t *ids, const float *weights,
+                                       const struct ignis_moe_slot *slots,
+                                       const struct ignis_moe_workspace *workspace, int64_t *acc, void *stream);
+
+/* The routed experts of 1..workspace->prefill_tokens prompt rows, W4A4, into `acc`, with the
+ * layer's activation `scales` (host memory, read at the call: a captured graph keeps them); the
+ * other arguments are ignis_moe_experts_prefill's. */
+int32_t ignis_moe_nvfp4_experts_prefill(const void *x, uint32_t tokens, const int32_t *ids, const float *weights,
+                                        const struct ignis_moe_slot *slots,
+                                        const struct ignis_moe_nvfp4_scales *scales,
+                                        const struct ignis_moe_workspace *workspace, int64_t *acc, void *stream);
 
 /* Blocks the host until `stream` (NULL: the legacy default stream) has finished its work; for
  * tests and tools that drive the ops directly. */

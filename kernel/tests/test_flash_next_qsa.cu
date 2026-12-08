@@ -17,7 +17,9 @@
 //               rows it reads (decoded beforehand from the same store state and the call's own
 //               rows), and against the BF16 route within the difference the measured codec error
 //               makes between the two fp64 references; the residual window's rows exact after a
-//               chunk wider than the ring.
+//               chunk wider than the ring. GitHub #891: on Qwen4-35B-A3B an hq-e8-2b prompt call's
+//               rows read as decode rows (qsa_sparse.h's PromptRows), never bit-identical to BF16:
+//               held to fp64 over the rows each row reads.
 //   entry       fn_qsa_attention itself on seq pools of both formats: bit-identical to qsa::run,
 //               its K/V in its own attention layer's planes and window only, its refusals, and
 //               a YaRN table (ADR 0059) reaching qsa::run with its attention factor.
@@ -32,6 +34,10 @@
 //               and the layer's output, within 8 rows and past them. Qwen4-35B-A3B: bit for bit;
 //               Flash-Next keeps its rule until #826 (a later column reads its round's earlier
 //               columns as the call's plain rows).
+//   cuts        (GitHub #891) one lane's prompt in chunks cut three ways, on stores of both formats:
+//               every output row and every plane of the store, and on hq-e8-2b the rows a prompt
+//               call's rows read against the one-row decode calls' at their positions.
+//               Qwen4-35B-A3B: bit for bit; Flash-Next's prompt keeps its rules (printed only).
 //
 // Bounds. Attention on the same q and K/V: the probabilities are rounded to BF16 for the value
 // product while the normalizer is their fp32 sum, and the output is rounded once, so
@@ -92,6 +98,12 @@ constexpr int kWidth = 2051;       // dense_threshold() = selection_width()
 constexpr int kSparseRows = 40;    // the sparse prefill chunk
 constexpr double kScale = 1.0 / 16.0;
 constexpr float kEps = 1e-6F;
+constexpr int32_t kRecent = 512;  // kGqaHqRecentKeys
+#ifdef IGNIS_TEST_QWEN4_35B_A3B
+constexpr bool kPromptAsDecode = true;  // GitHub #891: a prompt call's hq rows read as decode rows
+#else
+constexpr bool kPromptAsDecode = false;  // Flash-Next keeps its rule
+#endif
 
 fn::Geometry geometry() {
   fn::Geometry g;
@@ -542,7 +554,8 @@ int main() {
   DeviceBytes d_x(static_cast<std::size_t>(kMaxRows) * H * 2);
   DeviceBytes d_y_bf16(static_cast<std::size_t>(kMaxRows) * H * 2), d_y_hq(static_cast<std::size_t>(kMaxRows) * H * 2);
   DeviceBytes d_sel_tokens(static_cast<std::size_t>(kSparseRows) * kWidth * 4), d_sel_counts(kSparseRows * 4);
-  const std::size_t decoded_bytes = std::max(sparse::listed_hq_bytes(g, kSparseRows), sparse::visible_hq_bytes(g, kWidth));
+  const std::size_t decoded_bytes = std::max({sparse::listed_hq_bytes(g, kSparseRows), sparse::visible_hq_bytes(g, kWidth),
+                                              sparse::prompt_hq_bytes(g, kMaxRows, 4096)});
   DeviceBytes d_dec_k(decoded_bytes), d_dec_v(decoded_bytes);
   DeviceBytes d_fresh_k(static_cast<std::size_t>(kMaxRows) * qsa::kKvWidth * 2);
   DeviceBytes d_fresh_v(static_cast<std::size_t>(kMaxRows) * qsa::kKvWidth * 2);
@@ -556,6 +569,11 @@ int main() {
                   const std::vector<std::vector<int32_t>> *lists, const std::vector<int> &check_at, bool same,
                   cudaGraphExec_t *graphs) {
     const int rows = static_cast<int>(lanes.size()) * tokens;
+    // GitHub #891: a Qwen4-35B-A3B prompt call's hq rows read each key as the decode row at their
+    // position does, an earlier key of the call through the ring's round trip: never BF16's bits.
+    const bool prompt_rows = kPromptAsDecode && tokens > 1;
+    same = same && !prompt_rows;
+    sparse::PromptRows read_rows;
     std::vector<uint16_t> x(static_cast<std::size_t>(rows) * H);
     std::vector<int32_t> slots, firsts;
     for (std::size_t l = 0; l < lanes.size(); ++l) {
@@ -615,12 +633,15 @@ int main() {
       sparse::KvSource out;
       const bool listed = lists != nullptr && tokens == 1;
       const sparse::Status st =
-          listed ? sparse::decode_listed_hq(g, src, batch, selection, d_dec_k.as<__nv_bfloat16>(), d_dec_v.as<__nv_bfloat16>(),
-                                            &out, stream)
-                 : sparse::decode_visible_hq(g, src, batch, d_dec_k.as<__nv_bfloat16>(), d_dec_v.as<__nv_bfloat16>(), &out,
-                                             stream);
+          prompt_rows ? sparse::decode_prompt_window_hq(g, src, batch, d_dec_k.as<__nv_bfloat16>(),
+                                                        d_dec_v.as<__nv_bfloat16>(), &read_rows, stream)
+          : listed    ? sparse::decode_listed_hq(g, src, batch, selection, d_dec_k.as<__nv_bfloat16>(),
+                                                 d_dec_v.as<__nv_bfloat16>(), &out, stream)
+                      : sparse::decode_visible_hq(g, src, batch, d_dec_k.as<__nv_bfloat16>(), d_dec_v.as<__nv_bfloat16>(),
+                                                  &out, stream);
       check(st == nullptr, name + ": decoding the hq call's rows launches");
       MOE_CUDA(cudaStreamSynchronize(stream));
+      if (prompt_rows) return;  // the far rows follow the call's append (below)
       const std::size_t n = listed ? static_cast<std::size_t>(rows) * kWidth : static_cast<std::size_t>(batch.max_visible);
       kd = as_double(download<uint16_t>(d_dec_k.p, n * KVH * D).data(), n * KVH * D);
       vd = as_double(download<uint16_t>(d_dec_v.p, n * KVH * D).data(), n * KVH * D);
@@ -637,9 +658,18 @@ int main() {
         MOE_CUDA(cudaStreamSynchronize(stream));
         // A sparse prefill call under hq-e8-2b also decodes every visible row: S3's plan line.
         const bool s3_line = f == 1 && lists != nullptr && tokens > 1;
-        const std::size_t allowed = fn::fn_qsa_attention_scratch_bytes(g, rows, std::min(rows, qsa::kMaxDecodeLanes)) +
-                                    (s3_line ? 2 * ((sparse::visible_hq_bytes(g, batch.max_visible) + 255) / 256 * 256) : 0);
+        const std::size_t allowed =
+            fn::fn_qsa_attention_scratch_bytes(g, rows, std::min(rows, qsa::kMaxDecodeLanes)) +
+            (s3_line ? 2 * ((sparse::prompt_hq_bytes(g, rows, batch.max_visible) + 255) / 256 * 256) : 0);
         check(arena.peak_used() <= allowed, name + ": scratch peak within its plan lines");
+      }
+      if (f == 1 && prompt_rows) {
+        check(sparse::decode_prompt_far_hq(g, hq_store.hq(dt), batch, read_rows, stream) == nullptr,
+              name + ": decoding the hq call's far rows launches");
+        MOE_CUDA(cudaStreamSynchronize(stream));
+        const std::size_t n = static_cast<std::size_t>(read_rows.window_row + kRecent + tokens) * KVH * D;
+        kd = as_double(download<uint16_t>(d_dec_k.p, n).data(), n);
+        vd = as_double(download<uint16_t>(d_dec_v.p, n).data(), n);
       }
     }
     const std::vector<uint16_t> y_bf16 = download<uint16_t>(d_y_bf16.p, static_cast<std::size_t>(rows) * H);
@@ -671,7 +701,25 @@ int main() {
         bound.push_back(fp64.bound);
         if (!same) {
           std::vector<double> kdr = kd, vdr = vd;
-          if (lists != nullptr && tokens == 1) {
+          if (prompt_rows) {
+            // Row r's keys from the rows it reads: its own plain, the window's within kRecent before
+            // it, the far rows' past them.
+            kdr.assign(k.size(), 0.0);
+            vdr.assign(v.size(), 0.0);
+            const int32_t window_first = std::max(0, firsts[l] - kRecent);
+            for (int32_t p : keys) {
+              const std::size_t to = static_cast<std::size_t>(p) * KVH * D;
+              if (p == position) {
+                std::copy_n(&k[to], KVH * D, &kdr[to]);
+                std::copy_n(&v[to], KVH * D, &vdr[to]);
+                continue;
+              }
+              const std::size_t from =
+                  static_cast<std::size_t>(p >= position - kRecent ? read_rows.window_row + (p - window_first) : p) * KVH * D;
+              std::copy_n(&kd[from], KVH * D, &kdr[to]);
+              std::copy_n(&vd[from], KVH * D, &vdr[to]);
+            }
+          } else if (lists != nullptr && tokens == 1) {
             // The listed scratch holds row r's i-th listed key at r * width + i: re-index by position.
             kdr.assign(k.size(), 0.0);
             vdr.assign(v.size(), 0.0);
@@ -1401,6 +1449,213 @@ int main() {
                               " rows gives every row its one-row call's output, bit for bit");
       }
       for (int lane : lanes_all) at[lane] += T;
+    }
+  }
+
+  // ---- cuts (GitHub #891): one lane's prompt in chunks cut three ways ---------------------------
+  // 2,700 tokens of one lane's inputs at slot 0 of three stores of each format, on a block table of
+  // their own: dense calls up to dense_threshold() (their chunks on the 64-row grid of the dense
+  // kernel's CTAs), listed ones (selection_at) past it, each store's chunks ending elsewhere -- wider
+  // and narrower than the ring, ending inside an earlier chunk's window, of 9 to 127 rows (which split
+  // their rows' lists until #891). Every chunk is wider than the GEMV's 8 rows (a narrower one takes
+  // other projections). Every output row and every plane of the stores against the first store's.
+  // Then the reads: on two hq-e8-2b stores at the prompt's end, one prompt call of 560 rows (its last
+  // rows reading its first as far keys) against 560 one-row calls in turn, each sampled row's listed
+  // rows bit for bit.
+  {
+    constexpr int kLane = 6;
+    constexpr int32_t kPrompt = 2700;
+    constexpr int kCallRows = 700;  // the widest listed call
+    constexpr int kReadRows = 560;
+    constexpr int kCutPages = (kPrompt + kReadRows + 63) / 64;
+    const std::vector<std::vector<int32_t>> cuts = {
+        {1152, 2051, 2700},
+        {320, 704, 1088, 1664, 2051, 2060, 2072, 2095, 2400, 2700},
+        {64, 576, 1152, 1728, 1984, 2051, 2090, 2131, 2700},
+    };
+    std::vector<int32_t> cut_table(kCutPages);
+    for (int i = 0; i < kCutPages; ++i) cut_table[i] = (i * 37 + 11) % kPages;
+    DeviceBytes d_cut_table(cut_table.size() * 4);
+    upload(d_cut_table, cut_table);
+    const auto kv_of = [&](const Store &st) {
+      qsa::Kv kv = st.kv(d_cut_table.as<int32_t>());
+      kv.logical_pages = kCutPages;
+      return kv;
+    };
+    const auto hq_of = [&](const Store &st) {
+      sparse::HqSource src = st.hq(d_cut_table.as<int32_t>());
+      src.logical_pages = kCutPages;
+      return src;
+    };
+    DeviceBytes cut_tokens(static_cast<std::size_t>(kCallRows) * kWidth * 4), cut_counts(kCallRows * 4);
+    const auto aligned = [](std::size_t b) { return (b + 255) / 256 * 256; };
+    ninfer::DeviceArena cut_arena(fn::fn_qsa_attention_scratch_bytes(g, kMaxRows, qsa::kMaxDecodeLanes) +
+                                  2 * aligned(sparse::prompt_hq_bytes(g, kMaxRows, kPrompt + kReadRows)) + (1 << 20));
+    const auto lists_at = [&](int32_t first, int rows) {
+      std::vector<int32_t> tok, counts;
+      for (int t = 0; t < rows; ++t) {
+        std::vector<int32_t> list = selection_at(first + t);
+        counts.push_back(static_cast<int32_t>(list.size()));
+        list.resize(kWidth, -1);
+        tok.insert(tok.end(), list.begin(), list.end());
+      }
+      upload(cut_tokens, tok);
+      upload(cut_counts, counts);
+    };
+    const auto planes_of = [](const Store &st) {
+      std::vector<std::vector<uint8_t>> out;
+      for (const auto *pl : {&st.k, &st.v, &st.k_meta, &st.v_meta, &st.res_k, &st.res_v, &st.ring}) {
+        out.push_back(*pl ? download<uint8_t>((*pl)->p, (*pl)->bytes) : std::vector<uint8_t>{});
+      }
+      return out;
+    };
+    // The prompt on `store` in chunks ending at `ends`: every row's output, [kPrompt][H].
+    const auto prompt_on = [&](const Store &store, const std::vector<int32_t> &ends) {
+      const qsa::Kv kv = kv_of(store);
+      std::vector<uint16_t> y_all;
+      int32_t first = 0;
+      for (int32_t end : ends) {
+        const int tokens = end - first;
+        const bool dense = end <= kWidth;
+        std::vector<uint16_t> x;
+        for (int t = 0; t < tokens; ++t) {
+          const std::vector<uint16_t> xt = token_input(kLane, first + t);
+          x.insert(x.end(), xt.begin(), xt.end());
+        }
+        upload(d_x, x);
+        upload(d_slots, std::vector<int32_t>{0});
+        upload(d_positions, std::vector<int32_t>{first});
+        if (!dense) lists_at(first, tokens);
+        fn::Batch batch;
+        batch.lanes = 1;
+        batch.tokens = tokens;
+        batch.slots = d_slots.as<int32_t>();
+        batch.positions = d_positions.as<int32_t>();
+        batch.max_visible = end;
+        fn::Selection selection;
+        selection.dense = dense;
+        if (!dense) {
+          selection.tokens = cut_tokens.as<int32_t>();
+          selection.counts = cut_counts.as<int32_t>();
+        }
+        FN_RC(qsa::run(g, kv, ix_rope, wv, batch, d_x.p, selection, d_y_hq.p, cut_arena, stream));
+        MOE_CUDA(cudaStreamSynchronize(stream));
+        const std::vector<uint16_t> y = download<uint16_t>(d_y_hq.p, static_cast<std::size_t>(tokens) * H);
+        y_all.insert(y_all.end(), y.begin(), y.end());
+        first = end;
+      }
+      return y_all;
+    };
+    Store first_store(IGNIS_KV_FORMAT_HQ_E8_2B);
+    std::unique_ptr<Store> second;
+    for (int32_t format : {IGNIS_KV_FORMAT_HQ_E8_2B, IGNIS_KV_FORMAT_BF16}) {
+      const bool hq = format == IGNIS_KV_FORMAT_HQ_E8_2B;
+      const char *fname = hq ? "hq-e8-2b" : "bf16";
+      Store bf16_first(IGNIS_KV_FORMAT_BF16);
+      Store &store_first = hq ? first_store : bf16_first;
+      const std::vector<uint16_t> y_first = prompt_on(store_first, cuts[0]);
+      const auto planes_first = planes_of(store_first);
+      for (std::size_t c = 1; c < cuts.size(); ++c) {
+        auto store = std::make_unique<Store>(format);
+        const std::vector<uint16_t> y = prompt_on(*store, cuts[c]);
+        int moved = 0;
+        for (int32_t r = 0; r < kPrompt; ++r) {
+          moved += std::equal(y.begin() + static_cast<std::size_t>(r) * H,
+                              y.begin() + static_cast<std::size_t>(r + 1) * H, y_first.begin() + static_cast<std::size_t>(r) * H)
+                       ? 0
+                       : 1;
+        }
+        const bool planes = planes_of(*store) == planes_first;
+        std::printf("  cuts (%s): cut %zu against cut 0: %d of %d output rows moved, the store's planes %s\n", fname, c,
+                    moved, kPrompt, planes ? "the same" : "moved");
+        const std::string name = std::string("cuts (") + fname + "): cut " + std::to_string(c);
+        if (kPromptAsDecode) {
+          check(moved == 0, name + " gives every row cut 0's output, bit for bit");
+          check(planes, name + " leaves cut 0's store, bit for bit");
+        }
+        if (hq && c == 1) second = std::move(store);
+      }
+    }
+
+    if (kPromptAsDecode) {
+      const std::vector<uint16_t> fk = bf16_vector(8391, static_cast<std::size_t>(kReadRows) * qsa::kKvWidth, -2.0, 2.0);
+      const std::vector<uint16_t> fv = bf16_vector(8393, static_cast<std::size_t>(kReadRows) * qsa::kKvWidth, -2.0, 2.0);
+      auto d_fk = device_copy(fk);
+      auto d_fv = device_copy(fv);
+      lists_at(kPrompt, kReadRows);
+      const std::vector<int32_t> tok = download<int32_t>(cut_tokens.p, static_cast<std::size_t>(kReadRows) * kWidth);
+      const std::vector<int32_t> counts = download<int32_t>(cut_counts.p, kReadRows);
+      upload(d_slots, std::vector<int32_t>{0});
+      upload(d_positions, std::vector<int32_t>{kPrompt});
+      fn::Batch batch;
+      batch.lanes = 1;
+      batch.tokens = kReadRows;
+      batch.slots = d_slots.as<int32_t>();
+      batch.positions = d_positions.as<int32_t>();
+      batch.max_visible = kPrompt + kReadRows;
+      const std::size_t region = sparse::prompt_hq_bytes(g, kReadRows, batch.max_visible);
+      DeviceBytes rk(region), rv(region);
+      sparse::HqSource src = hq_of(first_store);
+      src.fresh_k = d_fk->as<__nv_bfloat16>();
+      src.fresh_v = d_fv->as<__nv_bfloat16>();
+      sparse::PromptRows rows;
+      check(sparse::decode_prompt_window_hq(g, src, batch, rk.as<__nv_bfloat16>(), rv.as<__nv_bfloat16>(), &rows,
+                                            stream) == nullptr &&
+                qsa::append(g, kv_of(first_store), batch, src.fresh_k, src.fresh_v, stream) == nullptr &&
+                sparse::decode_prompt_far_hq(g, hq_of(first_store), batch, rows, stream) == nullptr,
+            "cuts: a prompt call's rows decode around its append");
+      MOE_CUDA(cudaStreamSynchronize(stream));
+      const std::vector<uint16_t> pk = download<uint16_t>(rk.p, region / 2), pv = download<uint16_t>(rv.p, region / 2);
+      const int32_t window_first = std::max(0, kPrompt - kRecent);
+      const qsa::Kv second_kv = kv_of(*second);
+      int compared = 0, moved = 0;
+      for (int t = 0; t < kReadRows; ++t) {
+        const int32_t q = kPrompt + t;
+        fn::Batch one;
+        one.lanes = 1;
+        one.tokens = 1;
+        one.slots = d_slots.as<int32_t>();
+        one.positions = d_positions.as<int32_t>();
+        one.max_visible = q + 1;
+        upload(d_positions, std::vector<int32_t>{q});
+        fn::Selection own;
+        own.tokens = cut_tokens.as<int32_t>() + static_cast<std::size_t>(t) * kWidth;
+        own.counts = cut_counts.as<int32_t>() + t;
+        sparse::HqSource one_src = hq_of(*second);
+        one_src.fresh_k = d_fk->as<__nv_bfloat16>() + static_cast<std::size_t>(t) * qsa::kKvWidth;
+        one_src.fresh_v = d_fv->as<__nv_bfloat16>() + static_cast<std::size_t>(t) * qsa::kKvWidth;
+        sparse::KvSource out;
+        check(sparse::decode_listed_hq(g, one_src, one, own, d_dec_k.as<__nv_bfloat16>(), d_dec_v.as<__nv_bfloat16>(),
+                                       &out, stream) == nullptr &&
+                  qsa::append(g, second_kv, one, one_src.fresh_k, one_src.fresh_v, stream) == nullptr,
+              "cuts: a one-row call's listed rows decode and its row appends");
+        MOE_CUDA(cudaStreamSynchronize(stream));
+        if (t % 5 != 0 && t < kReadRows - 60) continue;
+        const std::size_t n = static_cast<std::size_t>(counts[t]) * qsa::kKvWidth;
+        const std::vector<uint16_t> ok = download<uint16_t>(d_dec_k.p, n), ov = download<uint16_t>(d_dec_v.p, n);
+        bool same = true;
+        for (int i = 0; i < counts[t]; ++i) {
+          const int32_t p = tok[static_cast<std::size_t>(t) * kWidth + i];
+          const uint16_t *want_k, *want_v;
+          if (p == q) {
+            want_k = &fk[static_cast<std::size_t>(t) * qsa::kKvWidth];
+            want_v = &fv[static_cast<std::size_t>(t) * qsa::kKvWidth];
+          } else {
+            const std::size_t at =
+                static_cast<std::size_t>(p >= q - kRecent ? rows.window_row + (p - window_first) : p) * qsa::kKvWidth;
+            want_k = &pk[at];
+            want_v = &pv[at];
+          }
+          same = same && std::equal(want_k, want_k + qsa::kKvWidth, &ok[static_cast<std::size_t>(i) * qsa::kKvWidth]) &&
+                 std::equal(want_v, want_v + qsa::kKvWidth, &ov[static_cast<std::size_t>(i) * qsa::kKvWidth]);
+        }
+        ++compared;
+        moved += same ? 0 : 1;
+      }
+      std::printf("  cuts: a prompt call of %d rows against its one-row calls: %d of %d sampled rows read other rows\n",
+                  kReadRows, moved, compared);
+      check(moved == 0, "cuts: every sampled row of a prompt call reads its one-row call's rows, bit for bit");
+      check(planes_of(first_store) == planes_of(*second), "cuts: the prompt call leaves its one-row calls' store");
     }
   }
 
