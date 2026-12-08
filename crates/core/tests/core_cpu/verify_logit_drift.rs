@@ -1,13 +1,33 @@
 //! The rules the Flash-Next GPU test holds a verify budget past 8 rows to
 //! (`support/logit_drift.rs`, GitHub #329 item 5, ADR 0056), on synthetic
-//! BF16 rows: no GPU.
+//! BF16 rows, and the route its near-tie rule judges on (GitHub #847): no GPU.
 
 use crate::logit_drift;
 
+use ignis_core::residency::ClassSet;
 use logit_drift::{
-    acceptance_within_band, argmax, bf16, bf16_ulp, commit_follows_argmax, log_prob, row_drift, within, LaneCommit,
-    ACCEPTANCE_BAND, HEAD_ACCEPTANCE_FLOOR, MEAN_LOG_PROB_NATS, PICK_GAP_ULPS, TOLERANCE_ULPS,
+    acceptance_within_band, argmax, bf16, bf16_ulp, commit_follows_argmax, log_prob, near_tie_route, row_drift, within,
+    LaneCommit, NearTieRoute, ACCEPTANCE_BAND, HEAD_ACCEPTANCE_FLOOR, MEAN_LOG_PROB_NATS, PICK_GAP_ULPS, TOLERANCE_ULPS,
 };
+
+/// GitHub #847: the near-tie rule judges a divergence on the route that
+/// computed the two picks. On trellis experts that is the prompt route, as
+/// before: it computes them as a round does, up to summation order. On NVFP4
+/// experts the prompt route reads them with 4-bit activations where a round
+/// reads them with 16-bit ones, so a divergence is judged on the writing
+/// route, one lane's one-token rounds with speculation off; the first token
+/// alone is still the prompt route's, the prefill having drawn it for both
+/// texts.
+#[test]
+fn the_near_tie_rule_judges_on_the_route_that_computed_the_picks() {
+    for at in [0, 1, 39, 159] {
+        assert_eq!(near_tie_route(ClassSet::Trellis, at), NearTieRoute::Prompt, "trellis experts at {at}");
+    }
+    assert_eq!(near_tie_route(ClassSet::Nvfp4, 0), NearTieRoute::Prompt, "NVFP4 experts at the first token");
+    for at in [1, 39, 159] {
+        assert_eq!(near_tie_route(ClassSet::Nvfp4, at), NearTieRoute::Writing, "NVFP4 experts at {at}");
+    }
+}
 
 fn row(values: &[f32]) -> Vec<u16> {
     values
