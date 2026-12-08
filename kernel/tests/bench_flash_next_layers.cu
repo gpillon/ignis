@@ -4,12 +4,14 @@
 // attention, on both KV formats; with a digest of every output and state byte of a fixed sequence
 // of calls, so that two builds' runs show whether a layer's bits moved. GitHub #874: also the
 // decode round's QSA half (qsa_decode.h) at 4,096 and 65,536 tokens a lane, its sized FP8 GEMVs
-// launched plainly and as programmatic dependents.
+// launched plainly and as programmatic dependents. GitHub #891: on Qwen4-35B-A3B, a 65,536-token
+// prompt's attention layer on hq-e8-2b, its prompt rows read as decode rows and by the rule of before.
 //   ignis_kernel_flash_next_layers_bench [flash-next|qwen4-35b-a3b] [replays]
 
 #include "flash_next/gdn.h"
 #include "flash_next/qsa.h"
 #include "flash_next/qsa_decode.h"
+#include "flash_next/qsa_sparse.h"
 #include "flash_next/side_branch.h"
 
 #include "flash_next_s2_test_common.h"
@@ -413,6 +415,182 @@ void qsa_half(const Model &m, int replays, cudaStream_t stream, int32_t context)
   ignis_fp8_linear_set_dependent(1);
   side.destroy();
 }
+// GitHub #891: a 65,536-token prompt's attention layer on hq-e8-2b, in 32 chunks of 2,048 rows (the
+// first dense, the rest listed: the first 64 positions, the last 48 and the rest spread over the
+// selection's width), each chunk timed with its rows read as decode rows
+// (sparse::set_prompt_reads_as_decode on) and by the rule of before (off), alternated: the layer's
+// qsa::run, and its attention alone (the hq rows' decode, the append, attend), the two forms alternated
+// kPromptPasses times: the sums over the chunks of each form's median.
+constexpr int32_t kPromptChunk = 2048;
+constexpr int32_t kPromptTokens = 65536;
+constexpr int kPromptPasses = 5;  // each chunk's two forms alternated; the median of each form's passes
+
+std::vector<int32_t> spread_list(int32_t at) {
+  std::vector<int32_t> list;
+  if (at < kWidth) {
+    for (int32_t j = 0; j <= at; ++j) list.push_back(j);
+    return list;
+  }
+  constexpr int32_t kMiddle = kWidth - 64 - 48;
+  for (int32_t j = 0; j < 64; ++j) list.push_back(j);
+  const int32_t lo = 64, hi = at - 47;
+  for (int32_t i = 0; i < kMiddle; ++i) list.push_back(lo + static_cast<int32_t>(static_cast<int64_t>(i) * (hi - lo) / kMiddle));
+  for (int32_t j = at - 47; j <= at; ++j) list.push_back(j);
+  return list;
+}
+
+void qsa_prompt(const Model &m, int replays, cudaStream_t stream) {
+  const fn::Geometry g = geometry(m);
+  const int H = m.hidden, OW = m.q_heads * HD;
+  const double x_rms = 1.0 / std::sqrt(3.0);
+  Proj q, k, v, o;
+  make_proj(q, 201, 2 * OW, H, x_rms, 1.0);
+  make_proj(k, 203, KVH * HD, H, x_rms, 1.0);
+  make_proj(v, 205, KVH * HD, H, x_rms, 1.0);
+  make_proj(o, 207, H, OW, 0.3, 1.0);
+  const auto q_norm = device_copy(bf16_vector(209, HD, -0.25, 0.25));
+  const auto k_norm = device_copy(bf16_vector(211, HD, -0.25, 0.25));
+  fn::QsaWeights w;
+  w.q_proj = linear(q);
+  w.k_proj = linear(k);
+  w.v_proj = linear(v);
+  w.o_proj = linear(o);
+  w.q_norm = q_norm->p;
+  w.k_norm = k_norm->p;
+
+  const int pages = kPromptTokens / 64;
+  std::vector<int32_t> tables(static_cast<std::size_t>(pages));
+  for (int i = 0; i < pages; ++i) tables[static_cast<std::size_t>(i)] = (i * 37 + 5) % pages;
+  DeviceBytes d_tables(tables.size() * 4);
+  upload(d_tables, tables);
+  const std::size_t kv_rows = static_cast<std::size_t>(pages) * KVH * 64;
+  DeviceBytes pk(kv_rows * 64), pv(pk.bytes), pkm(kv_rows * 8), pvm(kv_rows * 8);
+  DeviceBytes rk(static_cast<std::size_t>(544) * KVH * HD * 2), rv(rk.bytes), ring(16 * 4);
+  for (DeviceBytes *p : {&pk, &pv, &pkm, &pvm, &rk, &rv, &ring}) MOE_CUDA(cudaMemset(p->p, 0, p->bytes));
+  qsa::Kv kv;
+  kv.kv_format = IGNIS_KV_FORMAT_HQ_E8_2B;
+  kv.block_tables = d_tables.as<int32_t>();
+  kv.logical_pages = pages;
+  kv.slots = 1;
+  kv.k = pk.p;
+  kv.v = pv.p;
+  kv.k_meta = pkm.p;
+  kv.v_meta = pvm.p;
+  kv.residual_k = rk.as<__nv_bfloat16>();
+  kv.residual_v = rv.as<__nv_bfloat16>();
+  kv.ring = ring.as<uint32_t>();
+  sparse::HqSource src;
+  src.k_codes = pk.as<uint8_t>();
+  src.k_meta = pkm.as<uint8_t>();
+  src.v_codes = pv.as<uint8_t>();
+  src.v_meta = pvm.as<uint8_t>();
+  src.block_tables = kv.block_tables;
+  src.logical_pages = pages;
+  src.kv_heads = KVH;
+  src.residual_k = kv.residual_k;
+  src.residual_v = kv.residual_v;
+  src.ring_valid = kv.ring;
+  const auto aligned = [](std::size_t b) { return (b + 255) / 256 * 256; };
+  const std::size_t decoded = std::max(sparse::visible_hq_bytes(g, kPromptTokens),
+                                       sparse::prompt_hq_bytes(g, kPromptChunk, kPromptTokens));
+  const fn::indexer::Rope rope = fn::indexer::rope_from(ninfer::ops::rope_linear_frequencies(1e7F, 64));
+  ninfer::DeviceArena arena(fn::fn_qsa_attention_scratch_bytes(g, kPromptChunk, qsa::kMaxDecodeLanes) +
+                            2 * aligned(decoded) + (1u << 20));
+  DeviceBytes x(static_cast<std::size_t>(kPromptChunk) * H * 2), y(x.bytes), slots(4), positions(4);
+  DeviceBytes sel_tokens(static_cast<std::size_t>(kPromptChunk) * kWidth * 4), sel_counts(kPromptChunk * 4);
+  upload(x, inputs(3001, kPromptChunk, H));
+  upload(slots, std::vector<int32_t>{0});
+  // The attention alone: its own q, K and V, and the decoded rows.
+  const auto dq = device_copy(bf16_vector(4001, static_cast<std::size_t>(kPromptChunk) * OW, -3.0, 3.0));
+  const auto dk = device_copy(bf16_vector(4003, static_cast<std::size_t>(kPromptChunk) * KVH * HD, -2.0, 2.0));
+  const auto dv = device_copy(bf16_vector(4005, static_cast<std::size_t>(kPromptChunk) * KVH * HD, -2.0, 2.0));
+  DeviceBytes rows_k(decoded), rows_v(decoded), out(static_cast<std::size_t>(kPromptChunk) * OW * 2);
+  src.fresh_k = dk->as<__nv_bfloat16>();
+  src.fresh_v = dv->as<__nv_bfloat16>();
+
+  fn::Batch batch;
+  batch.lanes = 1;
+  batch.tokens = kPromptChunk;
+  batch.slots = slots.as<int32_t>();
+  batch.positions = positions.as<int32_t>();
+  fn::Selection selection;
+  selection.tokens = sel_tokens.as<int32_t>();
+  selection.counts = sel_counts.as<int32_t>();
+  const auto layer = [&] { FN_RC(qsa::run(g, kv, rope, w, batch, x.p, selection, y.p, arena, stream)); };
+  const auto attention = [&](bool as_decode) {
+    const auto ok = [](const char *st) {
+      if (st != nullptr) {
+        std::fprintf(stderr, "FATAL: %s\n", st);
+        std::exit(EXIT_FAILURE);
+      }
+    };
+    const auto *qp = dq->as<__nv_bfloat16>();
+    auto *o = out.as<__nv_bfloat16>();
+    if (as_decode) {
+      sparse::PromptRows rows;
+      ok(sparse::decode_prompt_window_hq(g, src, batch, rows_k.as<__nv_bfloat16>(), rows_v.as<__nv_bfloat16>(), &rows,
+                                         stream));
+      ok(qsa::append(g, kv, batch, src.fresh_k, src.fresh_v, stream));
+      ok(sparse::decode_prompt_far_hq(g, src, batch, rows, stream));
+      ok(sparse::attend_prompt(g, rows, batch, qp, selection, o, stream));
+    } else {
+      sparse::KvSource source;
+      ok(sparse::decode_visible_hq(g, src, batch, rows_k.as<__nv_bfloat16>(), rows_v.as<__nv_bfloat16>(), &source,
+                                   stream));
+      ok(qsa::append(g, kv, batch, src.fresh_k, src.fresh_v, stream));
+      ok(selection.dense ? qsa::attend_dense(g, source, kv.slots, batch, qp, o, stream)
+                         : sparse::attend(g, source, batch, qp, selection, o, nullptr, stream));
+    }
+  };
+  double layer_us[2] = {0.0, 0.0}, attention_us[2] = {0.0, 0.0}, dense_layer_us[2] = {0.0, 0.0},
+         dense_attention_us[2] = {0.0, 0.0};
+  for (int32_t first = 0; first < kPromptTokens; first += kPromptChunk) {
+    const int32_t end = first + kPromptChunk;
+    upload(positions, std::vector<int32_t>{first});
+    batch.max_visible = end;
+    selection.dense = end <= kWidth;
+    if (!selection.dense) {
+      std::vector<int32_t> tok(static_cast<std::size_t>(kPromptChunk) * kWidth, -1), counts(kPromptChunk);
+      for (int r = 0; r < kPromptChunk; ++r) {
+        const std::vector<int32_t> list = spread_list(first + r);
+        counts[r] = static_cast<int32_t>(list.size());
+        std::copy(list.begin(), list.end(), tok.begin() + static_cast<std::size_t>(r) * kWidth);
+      }
+      upload(sel_tokens, tok);
+      upload(sel_counts, counts);
+    }
+    MOE_CUDA(cudaDeviceSynchronize());
+    std::vector<double> l[2], a[2];
+    for (int pass = 0; pass < kPromptPasses; ++pass) {
+      for (const int as_decode : {1, 0}) {
+        sparse::set_prompt_reads_as_decode(as_decode != 0);
+        l[as_decode].push_back(time_us(replays, stream, layer));
+        a[as_decode].push_back(time_us(replays, stream, [&] { attention(as_decode != 0); }));
+      }
+    }
+    for (const int as_decode : {0, 1}) {
+      layer_us[as_decode] += median(l[as_decode]);
+      attention_us[as_decode] += median(a[as_decode]);
+      if (selection.dense) {
+        dense_layer_us[as_decode] += median(l[as_decode]);
+        dense_attention_us[as_decode] += median(a[as_decode]);
+      }
+    }
+  }
+  sparse::set_prompt_reads_as_decode(true);
+  const auto delta = [](const double *us) { return 100.0 * (us[1] - us[0]) / us[0]; };
+  std::printf("  qsa prompt %d tokens in chunks of %d, hq-e8-2b: layer %9.2f ms before, %9.2f ms read as decode "
+              "(%+.2f%%)\n",
+              kPromptTokens, kPromptChunk, layer_us[0] / 1000, layer_us[1] / 1000, delta(layer_us));
+  std::printf("  qsa prompt %d tokens in chunks of %d, hq-e8-2b: attention %9.2f ms before, %9.2f ms read as decode "
+              "(%+.2f%%)\n",
+              kPromptTokens, kPromptChunk, attention_us[0] / 1000, attention_us[1] / 1000, delta(attention_us));
+  std::printf("  qsa prompt, its first chunk (dense): layer %9.2f us before, %9.2f us read as decode (%+.2f%%); "
+              "attention %9.2f us before, %9.2f us (%+.2f%%)\n",
+              dense_layer_us[0], dense_layer_us[1], delta(dense_layer_us), dense_attention_us[0], dense_attention_us[1],
+              delta(dense_attention_us));
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -437,6 +615,7 @@ int main(int argc, char **argv) {
   qsa_layer(*model, IGNIS_KV_FORMAT_BF16, replays, stream);
   qsa_layer(*model, IGNIS_KV_FORMAT_HQ_E8_2B, replays, stream);
   for (const int32_t context : {4096, 65536}) qsa_half(*model, replays * 4, stream, context);
+  if (model->q_heads == 16) qsa_prompt(*model, std::max(replays / 5, 9), stream);
   MOE_CUDA(cudaStreamDestroy(stream));
   return 0;
 }
