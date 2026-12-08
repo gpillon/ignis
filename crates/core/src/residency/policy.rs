@@ -144,6 +144,15 @@
 //! When to lend and when to hand back is the caller's
 //! ([`LendSchedule`](super::lend::LendSchedule)). Off, nothing is lent and
 //! every step is what it was before lending existed.
+//!
+//! **A swap** ([`ResidencyModel::swap`], GitHub #855, spec #853) exchanges an
+//! LRU projection with a pinned one of the same class, between steps: the LRU
+//! one is pinned in the slot it holds, and the pinned one stays resident in
+//! the slot it held, now an entry of the LRU and its oldest, the class's next
+//! victim. No class's LRU slots or pinned count change, nothing is copied
+//! host-to-device and no counter moves; the demoted projection's bytes are
+//! what the caller writes back to host RAM, whose copy the promoted one no
+//! longer needs. When to swap, and what, is the caller's.
 
 use std::collections::BTreeSet;
 
@@ -484,6 +493,33 @@ impl std::fmt::Display for StepError {
 
 impl std::error::Error for StepError {}
 
+/// A swap the model refuses ([`ResidencyModel::swap`]), before changing
+/// anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SwapError {
+    /// The projection to promote is not an entry of its class's LRU: not
+    /// resident, pinned already, or outside the catalog.
+    NotInLru(ProjectionId),
+    /// The projection to demote is not pinned.
+    NotPinned(ProjectionId),
+    /// The two are of different classes: a swap keeps every class's slots.
+    ClassesDiffer { promote: KClass, demote: KClass },
+}
+
+impl std::fmt::Display for SwapError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::NotInLru(id) => write!(f, "{id:?} is not in its class's LRU"),
+            Self::NotPinned(id) => write!(f, "{id:?} is not pinned"),
+            Self::ClassesDiffer { promote, demote } => {
+                write!(f, "a swap of a {} projection for a {} one", promote.as_str(), demote.as_str())
+            }
+        }
+    }
+}
+
+impl std::error::Error for SwapError {}
+
 #[derive(Debug, Clone, Copy)]
 struct Entry {
     stamp: u64,
@@ -789,6 +825,36 @@ impl ResidencyModel {
 
     fn pinned_at(&self, id: &ProjectionId) -> bool {
         self.pinned[self.resident.at(id)]
+    }
+
+    /// A swap (see the module documentation): `promote`, an entry of its
+    /// class's LRU, is pinned in its slot, and `demote`, pinned, of the same
+    /// class, becomes the LRU's oldest entry in the slot it held. Returns the
+    /// bytes the demoted projection writes back to host RAM. Between steps
+    /// only; refused, changing nothing, unless the two are of one class and
+    /// `promote` is in the LRU and `demote` pinned.
+    pub fn swap(&mut self, promote: ProjectionId, demote: ProjectionId) -> Result<u64, SwapError> {
+        if !self.catalog.contains(promote) || !self.resident.contains_key(&promote) {
+            return Err(SwapError::NotInLru(promote));
+        }
+        if !self.catalog.contains(demote) || !self.pinned_at(&demote) {
+            return Err(SwapError::NotPinned(demote));
+        }
+        let (class, other) = (self.catalog.class_of(promote), self.catalog.class_of(demote));
+        if class != other {
+            return Err(SwapError::ClassesDiffer { promote: class, demote: other });
+        }
+        let stamp = self.resident.get(&promote).expect("an LRU entry").stamp;
+        self.lru[class.index()].remove(&(stamp, promote));
+        self.resident.remove(&promote);
+        self.clear_ghost(promote);
+        let at = self.resident.at(&promote);
+        self.pinned[at] = true;
+        let at = self.resident.at(&demote);
+        self.pinned[at] = false;
+        // Stamp 0: older than any step's, so the class's next victim.
+        self.insert(demote, 0, false);
+        Ok(self.catalog.bytes(demote))
     }
 
     /// Fill each pool from `hottest_first`, up to its capacity, skipping a
