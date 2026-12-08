@@ -14,6 +14,10 @@
 //! tokens and for none at 983,040, whose plan charges a step of pages more
 //! and lines no smaller.
 //!
+//! GitHub #862: under `--profile rtx-24gb` and the 24 GB class's budget of 24
+//! GiB the same file loads at the profile's 1,048,576 tokens, nothing
+//! adapted, every expert resident.
+//!
 //! Machine-local: the directory `IGNIS_QWEN4_DIR` names, with the trellis
 //! artifact and the companions the profile's load opens. Explicit GPU
 //! profile (ADR 0006): a missing artifact or GPU is a skip outside it, a
@@ -47,6 +51,10 @@ fn rtx5090() -> EngineShape {
     };
     EngineShape::from(&config.for_family(ModelFamily::Qwen4_35bA3b).expect("Qwen4-35B-A3B"))
 }
+
+/// GitHub #862: the simulated 24 GB class's budget, an RTX 3090's or RTX
+/// 4090's whole memory (`ignis_server::config::profile::RTX_24GB_SIMULATED_BUDGET_BYTES`).
+const BUDGET_24GB: u64 = 25_769_803_776;
 
 /// The plan event a load wrote on this thread, and what it returned.
 fn planned<T>(run: impl FnOnce() -> T) -> (T, serde_json::Value) {
@@ -138,4 +146,43 @@ fn qwen4_trellis_lowers_its_profile_context_until_every_expert_is_resident() {
         Err(SubmitError::ContextExceeded { limit, .. }) => assert_eq!(limit, KEPT),
         other => panic!("a prompt of {KEPT} tokens at a context of {KEPT}: {other:?}"),
     }
+}
+
+/// GitHub #862: under `--profile rtx-24gb` and the 24 GB class's budget of 24
+/// GiB (`--vram-budget-bytes 25769803776`) Qwen4-35B-A3B's trellis file loads
+/// at the profile's 1,048,576 tokens with nothing adapted, device-only: every
+/// expert in VRAM (the cache the 5090's own load holds, 12,130,058,240
+/// bytes), nothing staged, a KV pool past one full sequence. The server's
+/// plan test of the profile (`runtime`'s) puts the pool at about 27,354
+/// pages; this load's own figures are printed for the record.
+#[test]
+#[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
+fn qwen4_trellis_loads_device_only_at_1048576_tokens_under_the_rtx_24gb_profile_and_24_gib() {
+    let path = ignis_core::flash_next::qwen4_dir().join(QWEN4_35B_A3B_ARTIFACT_FILE_NAME);
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("no Qwen4-35B-A3B artifact at {}", path.display())) {
+        return;
+    }
+    let reader = Reader::open(&path).expect("open the Qwen4-35B-A3B artifact");
+    let eos = FrontendSet::from_reader(&reader).expect("frontend").eos_token_id().expect("an eos token");
+    drop(reader);
+
+    let args: Vec<String> = ["--profile", "rtx-24gb", "--vram-budget-bytes", "25769803776"].iter().map(|flag| flag.to_string()).collect();
+    let ignis_server::config::ConfigOutcome::Config(config) = ignis_server::config::resolve(&args, |_| None).expect("resolve") else {
+        panic!("expected a runnable config");
+    };
+    let shape = EngineShape::from(&config.for_family(ModelFamily::Qwen4_35bA3b).expect("Qwen4-35B-A3B"));
+    assert_eq!((shape.max_context, shape.vram), (1_048_576, VramMode::Explicit { budget_bytes: BUDGET_24GB, allow_oversubscription: false }));
+    let (loaded, plan) = planned(|| flash_next_scheduler(&path, MODEL.into(), eos, shape, None));
+    if let Err(e) = &loaded {
+        gpu_profile::skip_or_fail(&format!("load Qwen4-35B-A3B under rtx-24gb and {BUDGET_24GB} bytes: {e}"));
+        return;
+    }
+    drop(loaded);
+    eprintln!("rtx-24gb at 24 GiB: {plan}");
+    assert_eq!(bytes(&plan, "budget_bytes"), BUDGET_24GB, "{plan}");
+    assert_eq!(field(&plan, "adapted"), "", "nothing adapted: {plan}");
+    assert_eq!(field(&plan, "kv_pool_policy"), "resident", "device-only: {plan}");
+    assert_eq!(bytes(&plan, "expert_cache_bytes"), 12_130_058_240, "every expert on the device: {plan}");
+    assert_eq!(bytes(&plan, "prefill_staging_bytes"), 0, "nothing streams: {plan}");
+    assert!(bytes(&plan, "kv_pool_tokens") >= 1_048_576, "one full sequence: {plan}");
 }

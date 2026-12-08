@@ -376,6 +376,20 @@ the other. They are no configuration fields: `GET /v1/config` and
   either way. A Qwen4-35B-A3B or Flash-Next load reads it at each load; any
   other value refuses that load, naming the variable. A 27B load never reads
   it.
+- `IGNIS_SM120A_ROUTES=0` gives a load on an RTX 50 card the routes of a
+  card that holds no image of the sm_120a set (an RTX 30 or RTX 40): the FP8
+  linear's portable form where it took the tiled one, the hyper-connection
+  mix's prompt products through it, and the MoE decode without its staged
+  kernel or its clusters. It is how Qwen4-35B-A3B's identity and near-tie
+  tests run on those cards' routes on the RTX 5090 (GitHub #862): each route
+  computes the bits of the one it replaces, so the tokens are the same. It
+  runs the routes' sm_120a machine code, not the `86` code an older card
+  runs, and the launches keep the dependent-launch attribute, which a card
+  below compute capability 9.0 does not take. Unset, or `1`, the card takes
+  its own routes. A 27B load's FP8 products follow it too; its other routes
+  of the set keep switches of their own (`IGNIS_HQ_DECODE_ATTENTION`,
+  `IGNIS_PREFILL_SWIGLU`). Read at each load (`ignis_kernel_fp8_linear_test`);
+  any other value refuses the load, naming the variable.
 - `IGNIS_ROUTING_TRACE=<dir>` records the routing of every plain decode round
   of a Qwen4-35B-A3B or Flash-Next load, the input the expert cache's replay
   studies are made of: each lane's selected experts at every MoE layer and
