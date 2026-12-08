@@ -40,14 +40,15 @@ constexpr bool kPreparedPrefill = IGNIS_MOE_SET_PREPARED_PREFILL != 0;
 // ---- per-device preparation (host) -----------------------------------------------------------
 
 // What ignis_moe_prepare records for a device: the register ticket kernel's grid (0: not
-// prepared), the staged kernel's grid, and the cluster decode route's CTAs per cluster (0: the
-// device runs none). require_prepared fails the op, naming it, on a device nobody prepared;
-// nothing configures itself lazily, so an op's first call inside a stream capture is like any
-// other.
+// prepared), the staged kernel's grid, the cluster decode route's CTAs per cluster (0: the
+// device runs none) and, in Qwen4-35B-A3B's set, the NVFP4 decode kernel's grid (0: the device
+// runs none). require_prepared fails the op, naming it, on a device nobody prepared; nothing
+// configures itself lazily, so an op's first call inside a stream capture is like any other.
 struct DecodeLaunch {
   int grid = 0;
   int staged_grid = 0;
   int cluster_size = 0;
+  int nvfp4_grid = 0;
 };
 int32_t require_prepared(const char *op, DecodeLaunch *decode);
 // Each translation unit's share of ignis_moe_prepare: its kernels' attributes.
@@ -61,6 +62,12 @@ void prepare_decode_clusters(int *cluster_size);
 int32_t decode_clusters(int cluster_size, const __nv_bfloat16 *x, int tokens, const int32_t *ids,
                         const float *weights, const ignis_moe_slot *slots, long long *acc,
                         cudaStream_t stream);
+#if defined(IGNIS_MOE_SET_QWEN4_35B_A3B)
+// Qwen4-35B-A3B's routed experts in NVFP4 on the decode route (moe_nvfp4_decode.cu, GitHub #849),
+// built for this set alone and in the sm_120a set: the persistent grid, failing on a device with
+// no image of it.
+int32_t prepare_nvfp4_decode(int *grid);
+#endif
 // The staged kernel (moe_decode_staged.cu): the tickets route's 1..kStagedMaxTokens tokens.
 struct DecodeCounters;
 int32_t decode_staged(int grid, const __nv_bfloat16 *x, int tokens, const int32_t *ids, const float *weights,
