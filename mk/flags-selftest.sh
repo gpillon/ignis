@@ -189,8 +189,10 @@ has "UNCENSORED=1 MODEL=mine" "$(flags UNCENSORED=1 MODEL=mine)" "--model-id min
 # artifact and served id, and none of the text engine's knobs reach the server
 # (it has no context, lanes, chunk, speculation, KV format or vision); the
 # settings every model shares still do.
-out="$(flags MODEL=image)"
-has "MODEL=image" "$out" "--model-artifact F:/ai/models/ignis-image-2.1-turbo/ignis_image_2_1_turbo-v2.ninfer"
+# Its artifact is the one IGNIS_IMAGE_ARTIFACT names (local.mk), none without.
+out="$(flags MODEL=image IGNIS_IMAGE_ARTIFACT=D:/x/image.ninfer)"
+has "MODEL=image" "$out" "--model-artifact D:/x/image.ninfer"
+lacks "MODEL=image, no IGNIS_IMAGE_ARTIFACT" "$(flags MODEL=image IGNIS_IMAGE_ARTIFACT=)" "--model-artifact"
 has "MODEL=image" "$out" "--model-id ignis-image-2.1-turbo"
 lacks "MODEL=image" "$out" "--server-request-timeout"
 lacks "MODEL=image" "$out" "--server-stream-timeout"

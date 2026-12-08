@@ -16,7 +16,9 @@
 #                        checks, background server control. Windows and
 #                        Linux implement every hook.
 #   mk/windows/*.ps1     the PowerShell helpers behind the Windows hooks
-#   local.mk             untracked per-machine overrides (see local.mk.example)
+#   local.mk             untracked per-machine settings (see local.mk.example):
+#                        this tree's own, then the main checkout's, which
+#                        every worktree of the clone reads
 #
 # Precedence: command line > environment > local.mk > mk/config.mk.
 #
@@ -34,7 +36,12 @@ MAKEFLAGS += --no-builtin-rules --no-builtin-variables
 # `run` never races its own freshness check or the GPU guard.
 .NOTPARALLEL:
 
--include local.mk
+# This tree's own local.mk, then the clone's shared one: the main checkout's,
+# found through git's common directory. Their knobs are set with ?=, so the
+# first file to set one wins and the environment wins over both.
+LOCAL_MK_COMMON := $(shell git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
+LOCAL_MK_SHARED := $(if $(filter %/.git,$(LOCAL_MK_COMMON)),$(LOCAL_MK_COMMON:%/.git=%)/local.mk)
+-include local.mk $(filter-out $(abspath local.mk),$(LOCAL_MK_SHARED))
 include mk/config.mk
 
 ifeq ($(OS),Windows_NT)
@@ -63,6 +70,15 @@ ifeq ($(CUDA),1)
   BACKEND := cuda
 else
   BACKEND := cpu
+endif
+
+# A target that starts a model whose artifact is a path nobody set (local.mk,
+# mk/config.mk's MACHINE_PATHS) fails at once, naming the variable, rather
+# than after its build.
+ARTIFACT_FROM := $(if $(filter flash-next,$(MODEL_FAMILY)),IGNIS_FLASH_NEXT_DIR,$(if $(filter image,$(MODEL_FAMILY)),IGNIS_IMAGE_ARTIFACT,ARTIFACT))
+STARTS_A_MODEL := run dev start restart redeploy run-ui dev-ui watch bench-expert-cache
+ifneq ($(and $(filter 1,$(CUDA)),$(filter $(STARTS_A_MODEL),$(MAKECMDGOALS)),$(if $(strip $(ARTIFACT)),,none)),)
+  $(error $(ARTIFACT_FROM) is not set: MODEL=$(or $(MODEL),27b) takes its artifact from it, a path on this machine. Set it in local.mk (local.mk.example lists it), or ARTIFACT=<path.ninfer> on the command line)
 endif
 
 # `--target` is always explicit: .cargo/config.toml pins the MSVC triple for
@@ -874,3 +890,7 @@ distclean: clean-web clean-kernel clean-runtime ## Everything: cargo clean + web
 .PHONY: flags-selftest
 flags-selftest: ## Test the engine-flag plumbing -- the speculation knobs arrive as real arguments
 	@bash mk/flags-selftest.sh
+
+.PHONY: local-env-selftest
+local-env-selftest: ## Test local.mk's lookup from any worktree, the machine paths' exports and refusals, and the kernel build leaving its caller's environment as it was
+	@bash mk/local-env-selftest.sh

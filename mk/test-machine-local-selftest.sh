@@ -55,7 +55,7 @@ cat >"$dir/cargo" <<'EOF'
 printf '%s\n' "$*" >"$STUB_DIR/args"
 printf '%s\n' "${IGNIS_TEST_CUDA-unset}" >"$STUB_DIR/cuda"
 echo "running 1 test"
-echo "skip: F:/ai/q38/model.ninfer does not exist"
+echo "skip: D:/models/model.ninfer does not exist"
 exit "$STUB_EXIT"
 EOF
 chmod +x "$dir/cargo"
@@ -66,7 +66,7 @@ run() {
 run 0 || fail "a green cargo test fails the run: $(cat "$dir/out")"
 [ "$(cat "$dir/args")" = "${want#cargo }" ] || fail "cargo ran as $(cat "$dir/args"), the plan says ${want#cargo }"
 [ "$(cat "$dir/cuda")" = unset ] || fail "IGNIS_TEST_CUDA reached the tests: $(cat "$dir/cuda")"
-grep -q '^  skip: F:/ai/q38/model.ninfer does not exist$' "$dir/out" || fail "the skip is not gathered at the end: $(cat "$dir/out")"
+grep -q '^  skip: D:/models/model.ninfer does not exist$' "$dir/out" || fail "the skip is not gathered at the end: $(cat "$dir/out")"
 run 101
 [ $? = 101 ] || fail "a red cargo test does not fail the run with its status"
 

@@ -38,53 +38,68 @@ function Import-Vcvars {
     Write-Host "[ignis-kernel] imported MSVC env from $vcvars"
 }
 
-# An existing developer environment already supplies cl, LIB and INCLUDE;
-# it need not have a Visual Studio instance registered with vswhere.
-if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) { Import-Vcvars }
+# The MSVC environment imported below, and the ninja directory put on PATH,
+# stay this script's own: a caller that runs it in its session, as
+# scripts/gpu-profile.ps1 does, gets its environment back as it was, whatever
+# the exit. VCINSTALLDIR and VSCMD_ARG_TGT_ARCH are in the build fingerprints
+# of the C dependencies (onig_sys, esaxx-rs, ring), so a cargo run after this
+# one would otherwise rebuild them and everything above them (GitHub #893).
+$CallerEnv = [Environment]::GetEnvironmentVariables()
+try {
+    # An existing developer environment already supplies cl, LIB and INCLUDE;
+    # it need not have a Visual Studio instance registered with vswhere.
+    if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) { Import-Vcvars }
 
-# Ninja (standalone install, NINFER_WINDOWS_BUILD_NOTES section 10).
-if (-not (Get-Command ninja.exe -ErrorAction SilentlyContinue)) {
-    $fallbackDir = "F:\ai\q38\tools\ninja"
-    if (Test-Path (Join-Path $fallbackDir "ninja.exe")) {
-        $env:PATH = "$fallbackDir;$($env:PATH)"
-        Write-Host "[ignis-kernel] ninja: fallback ($fallbackDir)"
-    } else {
-        Write-Error "ninja not found in PATH or $fallbackDir"; exit 2
+    # Ninja (a standalone install): on PATH, else in the directory IGNIS_NINJA_DIR
+    # names, which make exports from local.mk.
+    if (-not (Get-Command ninja.exe -ErrorAction SilentlyContinue)) {
+        $fallbackDir = $env:IGNIS_NINJA_DIR
+        if ($fallbackDir -and (Test-Path (Join-Path $fallbackDir "ninja.exe"))) {
+            $env:PATH = "$fallbackDir;$($env:PATH)"
+            Write-Host "[ignis-kernel] ninja: fallback ($fallbackDir)"
+        } else {
+            Write-Error "ninja not found on PATH$(if ($fallbackDir) { " or in $fallbackDir" }): put it on PATH, or name its directory in IGNIS_NINJA_DIR (local.mk; local.mk.example lists it)"; exit 2
+        }
     }
+
+    $CudaPath = if ($env:CUDA_PATH) { $env:CUDA_PATH } else { "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.1" }
+    # Forward slashes in the nvcc path: CMake (3.28) mis-quotes the generated
+    # CMakeCUDACompiler.cmake when the value contains backslashes + spaces.
+    # (The ninfer configure scripts use the same forward-slash form.)
+    $Nvcc = ("{0}/bin/nvcc.exe" -f ($CudaPath -replace '\\', '/'))
+    if (-not (Test-Path $Nvcc)) { Write-Error "nvcc not found at $Nvcc (set CUDA_PATH)"; exit 2 }
+
+    # NOTE: arguments are passed as an array — PowerShell backtick line
+    # continuations swallow leading whitespace and merge arguments into one
+    # string (the ninja scripts use the same array pattern).
+    $cmakeArgs = @(
+        '-S', $Kernel,
+        '-B', $BuildPath,
+        '-G', 'Ninja',
+        '-DCMAKE_BUILD_TYPE=Release',
+        "-DCMAKE_CUDA_COMPILER=$Nvcc",
+        '-DCMAKE_C_COMPILER_LAUNCHER=',
+        '-DCMAKE_CXX_COMPILER_LAUNCHER=',
+        '-DCMAKE_CUDA_COMPILER_LAUNCHER=',
+        '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded'
+    )
+    & cmake @cmakeArgs
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    $buildArgs = @('--build', $BuildPath, '--parallel')
+    if ($ArchivesOnly) { $buildArgs += @('--target', 'ignis_kernel', 'ignis_vendor') }
+    & cmake @buildArgs
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    if ($RunTests) {
+        Write-Host "[ignis-kernel] ctest (GPU: a skip is never green, ADR 0006)"
+        & ctest --test-dir $BuildPath --output-on-failure
+        exit $LASTEXITCODE
+    }
+    exit 0
+} finally {
+    foreach ($name in @([Environment]::GetEnvironmentVariables().Keys)) {
+        if (-not $CallerEnv.Contains($name)) { [Environment]::SetEnvironmentVariable($name, $null) }
+    }
+    foreach ($name in $CallerEnv.Keys) { [Environment]::SetEnvironmentVariable($name, $CallerEnv[$name]) }
 }
-
-$CudaPath = if ($env:CUDA_PATH) { $env:CUDA_PATH } else { "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.1" }
-# Forward slashes in the nvcc path: CMake (3.28) mis-quotes the generated
-# CMakeCUDACompiler.cmake when the value contains backslashes + spaces.
-# (The ninfer configure scripts use the same forward-slash form.)
-$Nvcc = ("{0}/bin/nvcc.exe" -f ($CudaPath -replace '\\', '/'))
-if (-not (Test-Path $Nvcc)) { Write-Error "nvcc not found at $Nvcc (set CUDA_PATH)"; exit 2 }
-
-# NOTE: arguments are passed as an array — PowerShell backtick line
-# continuations swallow leading whitespace and merge arguments into one
-# string (the ninja scripts use the same array pattern).
-$cmakeArgs = @(
-    '-S', $Kernel,
-    '-B', $BuildPath,
-    '-G', 'Ninja',
-    '-DCMAKE_BUILD_TYPE=Release',
-    "-DCMAKE_CUDA_COMPILER=$Nvcc",
-    '-DCMAKE_C_COMPILER_LAUNCHER=',
-    '-DCMAKE_CXX_COMPILER_LAUNCHER=',
-    '-DCMAKE_CUDA_COMPILER_LAUNCHER=',
-    '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded'
-)
-& cmake @cmakeArgs
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-$buildArgs = @('--build', $BuildPath, '--parallel')
-if ($ArchivesOnly) { $buildArgs += @('--target', 'ignis_kernel', 'ignis_vendor') }
-& cmake @buildArgs
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-if ($RunTests) {
-    Write-Host "[ignis-kernel] ctest (GPU: a skip is never green, ADR 0006)"
-    & ctest --test-dir $BuildPath --output-on-failure
-    exit $LASTEXITCODE
-}
-exit 0
