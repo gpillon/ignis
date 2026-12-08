@@ -108,9 +108,10 @@
 //! whose prompt route reads the experts with 4-bit activations, the writing
 //! route's, one lane's one-token rounds with speculation off walked along the
 //! agreed text, which
-//! [`the_near_tie_rules_writing_route_reads_speculation_offs_own_rows`] holds
-//! to spec-off's rows. That file holds no DFlash2 drafter (GitHub #852): the
-//! tests that need it fail there by name, so a run on it names the rest.
+//! [`the_near_tie_rules_writing_route_reads_speculation_offs_own_rows`] and
+//! [`on_a_dflash2_load_the_near_tie_rules_writing_route_reads_speculation_offs_own_rows`]
+//! hold to spec-off's rows. Its DFlash2 drafter is a part of the file
+//! (GitHub #851), so the DFlash2 tests run there too.
 //!
 //! Machine-local: the directory
 //! `IGNIS_FLASH_NEXT_DIR` names (which may also name Qwen4-35B-A3B's directory: the
@@ -505,25 +506,51 @@ fn the_near_tie_rules_writing_route_reads_speculation_offs_own_rows() {
     let long = long_prompt(&g1);
     for kv_format in [KvFormat::Bf16, KvFormat::HqE8_2b] {
         let Some(mut engine) = engine_with(kv_format, SpeculativeBackend::Mtp) else { return };
-        for (prompt, what) in [(&g1[0], format!("{kv_format:?} dense")), (&long, format!("{kv_format:?} sparse"))] {
-            let mut rows: Vec<Vec<u16>> = Vec::with_capacity(TOKENS);
-            let off = engine
-                .generate_with_logits(std::slice::from_ref(prompt), TOKENS, &mut |round| rows.push(round.rows.to_vec()))
-                .unwrap_or_else(|e| panic!("{what}: spec-off generate: {e}"));
-            let off = &off[0];
-            for at in [1, TOKENS / 2, TOKENS - 1] {
-                let walked = engine.writing_logits(prompt, &off[..at]).unwrap_or_else(|e| panic!("{what}: walk {at}: {e}"));
-                let row: Vec<f32> = rows[at - 1].iter().map(|&bits| logit_drift::bf16(bits)).collect();
-                assert_eq!(same_bits(&walked, &row), 0, "{what}: the writing route's row after {at} tokens is not spec-off's");
-            }
-            let mut other = off[..TOKENS / 2].to_vec();
-            other[2] = REJECTED;
-            let walked = engine.writing_logits(prompt, &other).unwrap_or_else(|e| panic!("{what}: walk off the text: {e}"));
-            let row: Vec<f32> = rows[TOKENS / 2 - 1].iter().map(|&bits| logit_drift::bf16(bits)).collect();
-            assert_ne!(same_bits(&walked, &row), 0, "{what}: a walk through a reserved token read spec-off's row");
-            println!("{what}: the writing route read spec-off's rows after 1, {} and {} tokens", TOKENS / 2, TOKENS - 1);
-        }
+        let prompts = [(&g1[0], format!("{kv_format:?} dense")), (&long, format!("{kv_format:?} sparse"))];
+        writing_route_reads_spec_off(&mut engine, &prompts);
         drop(engine);
+    }
+}
+
+/// GitHub #847: [`the_near_tie_rules_writing_route_reads_speculation_offs_own_rows`]
+/// on a DFlash2 load, whose one-token rounds also feed the drafter's window,
+/// under hq-e8-2b: the near-tie rule's writing route on the DFlash2 tests'
+/// loads. Qwen4-35B-A3B with its DFlash2 drafter, the trellis file or the
+/// NVFP4 one (`IGNIS_TEST_QWEN4_EXPERTS`): a card and the real model, which
+/// CI has not.
+#[test]
+#[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its DFlash2 drafter"]
+fn on_a_dflash2_load_the_near_tie_rules_writing_route_reads_speculation_offs_own_rows() {
+    let _qwen4 = Qwen4Only::enter();
+    let Some(g1) = g1_prompts() else { return };
+    let long = long_prompt(&g1);
+    let lanes = ignis_core::flash_next::DEFAULT_DECODE_LANES;
+    let Some(mut engine) = dflash2_engine(KvFormat::HqE8_2b, DRAFT_TOKENS, lanes) else { return };
+    let prompts = [(&g1[0], "HqE8_2b DFlash2 dense".to_owned()), (&long, "HqE8_2b DFlash2 sparse".to_owned())];
+    writing_route_reads_spec_off(&mut engine, &prompts);
+}
+
+/// The writing route's row against spec-off's own, one prompt at a time on
+/// one lane: after 1, half and all but one of [`TOKENS`] of spec-off's text
+/// bit for bit, and after a text pinned through a reserved token another.
+fn writing_route_reads_spec_off(engine: &mut FlashNextEngine, prompts: &[(&Vec<u32>, String)]) {
+    for (prompt, what) in prompts {
+        let mut rows: Vec<Vec<u16>> = Vec::with_capacity(TOKENS);
+        let off = engine
+            .generate_with_logits(std::slice::from_ref(*prompt), TOKENS, &mut |round| rows.push(round.rows.to_vec()))
+            .unwrap_or_else(|e| panic!("{what}: spec-off generate: {e}"));
+        let off = &off[0];
+        for at in [1, TOKENS / 2, TOKENS - 1] {
+            let walked = engine.writing_logits(prompt, &off[..at]).unwrap_or_else(|e| panic!("{what}: walk {at}: {e}"));
+            let row: Vec<f32> = rows[at - 1].iter().map(|&bits| logit_drift::bf16(bits)).collect();
+            assert_eq!(same_bits(&walked, &row), 0, "{what}: the writing route's row after {at} tokens is not spec-off's");
+        }
+        let mut other = off[..TOKENS / 2].to_vec();
+        other[2] = REJECTED;
+        let walked = engine.writing_logits(prompt, &other).unwrap_or_else(|e| panic!("{what}: walk off the text: {e}"));
+        let row: Vec<f32> = rows[TOKENS / 2 - 1].iter().map(|&bits| logit_drift::bf16(bits)).collect();
+        assert_ne!(same_bits(&walked, &row), 0, "{what}: a walk through a reserved token read spec-off's row");
+        println!("{what}: the writing route read spec-off's rows after 1, {} and {} tokens", TOKENS / 2, TOKENS - 1);
     }
 }
 
