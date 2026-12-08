@@ -2,7 +2,7 @@
 # (ADR 0010). See kernel/vendor/VENDOR.md.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/vendor-ninfer.ps1 verify
-#   ... vendor-ninfer.ps1 sync --reference F:/ai/q38/ninfer
+#   ... vendor-ninfer.ps1 sync --reference <ninfer checkout>
 #   ... vendor-ninfer.ps1 record-patch src/core/arena.cu --reason "why"
 #
 # A thin wrapper over the `vendor-ninfer` binary of crates/vendor, so the logic

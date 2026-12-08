@@ -16,12 +16,13 @@
 //! here is green).
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{FrontendSet, Reader, Tokenizer};
+use ignis_artifact::machine_path;
 use ignis_core::decision::AnswerAlphabet;
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 
 /// Whether `label` is one token that decodes back to itself.
 fn is_clean_slot(tokenizer: &Tokenizer, label: &str) -> Option<u32> {
@@ -61,12 +62,12 @@ fn clean_slots<'a>(
 /// its own format rather than through an invented grid.
 #[test]
 fn report_the_grounding_vocabulary() {
-    let path = Path::new(ARTIFACT);
+    let path = &artifact();
     if !path.exists() {
-        eprintln!("skip: {ARTIFACT} does not exist");
+        eprintln!("skip: {} does not exist", artifact().display());
         return;
     }
-    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {ARTIFACT}: {e}"));
+    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", artifact().display()));
     let set = FrontendSet::from_reader(&reader).unwrap_or_else(|e| panic!("frontend: {e}"));
     let tokenizer = set.tokenizer();
     for marker in [
@@ -84,12 +85,12 @@ fn report_the_grounding_vocabulary() {
 
 #[test]
 fn count_the_single_token_answer_slots() {
-    let path = Path::new(ARTIFACT);
+    let path = &artifact();
     if !path.exists() {
-        eprintln!("skip: {ARTIFACT} does not exist");
+        eprintln!("skip: {} does not exist", artifact().display());
         return;
     }
-    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {ARTIFACT}: {e}"));
+    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", artifact().display()));
     let set = FrontendSet::from_reader(&reader).unwrap_or_else(|e| panic!("frontend: {e}"));
     let tokenizer = set.tokenizer();
 
@@ -167,12 +168,12 @@ fn count_the_single_token_answer_slots() {
 /// thing a zero-decode decision must not need.
 #[test]
 fn the_answer_alphabet_rejects_the_labels_this_tokenizer_splits() {
-    let path = Path::new(ARTIFACT);
+    let path = &artifact();
     if !path.exists() {
-        eprintln!("skip: {ARTIFACT} does not exist");
+        eprintln!("skip: {} does not exist", artifact().display());
         return;
     }
-    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {ARTIFACT}: {e}"));
+    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", artifact().display()));
     let set = FrontendSet::from_reader(&reader).unwrap_or_else(|e| panic!("frontend: {e}"));
     let tokenizer = set.tokenizer();
     let alphabet = AnswerAlphabet::from_tokenizer(tokenizer);

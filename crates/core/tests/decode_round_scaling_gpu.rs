@@ -23,10 +23,11 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use ignis_artifact::{CudaDevice, Reader, bind_text_scope_27b, materialize};
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
 use ignis_core::model_load::{Model, load_qwen38_27b};
@@ -35,7 +36,7 @@ use ignis_core::step::{
     SamplingParams, capture_decode_graphs, decode_program_batch_sampled, prefill_program_sampled,
 };
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MAX_CONTEXT: u32 = 256;
 const PROMPT_TOKENS: usize = 64;
 /// Rounds timed per width after the warm-up. The median is reported, so a
@@ -111,8 +112,8 @@ fn median_round(model: &Model, pool: &SeqPool, width: usize) -> Duration {
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn a_wide_decode_round_costs_about_what_its_single_lane_round_costs() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

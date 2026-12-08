@@ -8,9 +8,10 @@
 //! artifact is not at its machine-local path (the `real_frontend.rs`
 //! convention).
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{FrontendSet, Reader};
+use ignis_artifact::machine_path;
 use ignis_server::artifact_template::ArtifactTemplateProvider;
 use ignis_server::template::{ChatMessage, TemplateProvider};
 use ignis_server::thinking::ThinkingOptions;
@@ -19,14 +20,14 @@ use ignis_server::thinking::ThinkingOptions;
 #[allow(dead_code)]
 mod media;
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 
 fn frontend_or_skip() -> Option<FrontendSet> {
-    if !Path::new(ARTIFACT).exists() {
-        eprintln!("skip: {ARTIFACT} does not exist");
+    if !artifact().exists() {
+        eprintln!("skip: {} does not exist", artifact().display());
         return None;
     }
-    let reader = Reader::open(Path::new(ARTIFACT)).expect("open artifact");
+    let reader = Reader::open(&artifact()).expect("open artifact");
     Some(FrontendSet::from_reader(&reader).expect("frontend set"))
 }
 
@@ -47,7 +48,7 @@ fn a_multimodal_prompt_reports_its_boundaries_over_the_expanded_tokens() {
         return;
     };
     let processor = frontend.vision_processor().expect("vision processor");
-    let text = ArtifactTemplateProvider::new(FrontendSet::from_reader(&Reader::open(Path::new(ARTIFACT)).unwrap()).unwrap());
+    let text = ArtifactTemplateProvider::new(FrontendSet::from_reader(&Reader::open(&artifact()).unwrap()).unwrap());
     let provider = ArtifactTemplateProvider::new(frontend).with_vision(processor.clone());
     let messages = conversation();
     let options = ThinkingOptions::default();

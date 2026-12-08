@@ -27,12 +27,12 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ignis_artifact::flash_next::FlashNextGeometry;
+use ignis_artifact::machine_path;
 use ignis_artifact::packer::ARTIFACT_FILE_NAME;
 use ignis_core::flash_next::{EngineOptions, FlashNextEngine};
 use ignis_core::{gpu_profile, KvFormat};
 use sha2::{Digest, Sha256};
 
-const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 const MODEL_ID: &str = "qwen3.8-flash-next";
 /// The `test2048` window the prompt is cut from (manifest kind "prose") and
 /// the tokens taken from its start.
@@ -70,7 +70,7 @@ fn fixtures_dir() -> PathBuf {
 #[test]
 #[ignore = "GPU, kv-capture feature: one-shot fixture capture, spec flash-next/04 acceptance 7"]
 fn capture_flash_next_kv_fixture_from_a_real_prefill() {
-    let dir = std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from);
+    let dir = machine_path("IGNIS_FLASH_NEXT_DIR");
     let tokens_path = dir.join("references").join("test2048").join("tokens.u32");
     if !tokens_path.exists() && gpu_profile::skip_or_fail(&format!("{} does not exist", tokens_path.display())) {
         return;

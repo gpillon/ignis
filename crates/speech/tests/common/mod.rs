@@ -12,11 +12,15 @@ pub fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("oracle")
 }
 
-/// The study disk (`IGNIS_SPEECH_STUDY`, default `H:/speech-study`): the GGUF files, the FLEURS
+/// The study disk (the directory `IGNIS_SPEECH_STUDY` names, local.mk.example): the GGUF files, the FLEURS
 /// clips and the dictations. The legs that need it are `--ignored`, and they fail without it:
 /// a compute check that skips proves nothing (docs/agents/testing.md).
 pub fn study() -> PathBuf {
-    let p = PathBuf::from(std::env::var("IGNIS_SPEECH_STUDY").unwrap_or_else(|_| "H:/speech-study".into()));
+    // ignis_artifact::machine_path's rule, which this crate cannot reach: unset, a path that names
+    // the variable and holds nothing.
+    let p = std::env::var_os("IGNIS_SPEECH_STUDY")
+        .filter(|p| !p.is_empty())
+        .map_or_else(|| PathBuf::from("<IGNIS_SPEECH_STUDY unset>"), PathBuf::from);
     assert!(p.join("models").is_dir(), "the study disk is not at {} (set IGNIS_SPEECH_STUDY)", p.display());
     p
 }

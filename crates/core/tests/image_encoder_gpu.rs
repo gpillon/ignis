@@ -13,9 +13,8 @@
 //!   refusal that comes back with the leaf's message. The kernel leaf's CTest
 //!   (`ignis_kernel_image_encoder_test`) checks the ops in depth and the vision hooks.
 //!
-//! The artifact is `$IGNIS_IMAGE_ARTIFACT`, else
-//! `F:/ai/models/ignis-image-2.1-turbo/ignis_image_2_1_turbo-v2.ninfer`; the oracle
-//! `$IGNIS_IMAGE_ORACLE`, else `F:/ai/models/ignis-image-2.1-turbo/oracle`. Without either the
+//! The artifact is `$IGNIS_IMAGE_ARTIFACT`; the oracle
+//! `$IGNIS_IMAGE_ORACLE`. Without either the
 //! AC 3 test prints SKIP, a failure under the profile. With `$IGNIS_IMAGE_ENCODER_LAYERS` naming a
 //! directory of per-layer references (`layer00.npy` .. `layer35.npy`, fp32 [tokens][4096], from
 //! transformers' text model on the t2i case, `tools/image-converter/ref_layers.py`), it also runs the
@@ -33,7 +32,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use ignis_artifact::qwen_image::{self, QwenImageGeometry};
-use ignis_artifact::{materialize, CudaDevice, Device, DeviceBuffer, Reader};
+use ignis_artifact::{machine_path, materialize, CudaDevice, Device, DeviceBuffer, Reader};
 use ignis_core::gpu_profile;
 use ignis_core::image_encoder::{self, embed_rows, TextEncoderConfig, TextEncoderWeights};
 use ignis_core::{image_gemm, moe};
@@ -130,15 +129,11 @@ fn rms_rel(got: &[f32], want: &[f32], rows: &[usize]) -> f64 {
     mean.sqrt()
 }
 
-fn env_or(name: &str, default: &str) -> String {
-    std::env::var(name).ok().filter(|s| !s.is_empty()).unwrap_or_else(|| default.to_string())
-}
-
 #[test]
 #[ignore = "GPU: run under scripts/gpu-profile.ps1"]
 fn the_t2i_encoder_output_is_within_the_oracle_bound() {
-    let artifact = env_or("IGNIS_IMAGE_ARTIFACT", "F:/ai/models/ignis-image-2.1-turbo/ignis_image_2_1_turbo-v2.ninfer");
-    let oracle = env_or("IGNIS_IMAGE_ORACLE", "F:/ai/models/ignis-image-2.1-turbo/oracle");
+    let artifact = machine_path("IGNIS_IMAGE_ARTIFACT").display().to_string();
+    let oracle = machine_path("IGNIS_IMAGE_ORACLE").display().to_string();
     if !Path::new(&artifact).is_file() {
         gpu_profile::skip_or_fail(&format!("the encoder against the oracle: no artifact at {artifact} (IGNIS_IMAGE_ARTIFACT)"));
         return;

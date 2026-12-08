@@ -8,7 +8,7 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,13 +18,14 @@ use http_body_util::BodyExt;
 use tower::ServiceExt;
 
 use ignis_artifact::{FrontendSet, Reader};
+use ignis_artifact::machine_path;
 use ignis_core::gpu_profile;
 use ignis_server::engine::Engine;
 use ignis_server::runtime::{cuda_scheduler, EngineShape};
 use ignis_server::telemetry::SystemClock;
 use ignis_server::Server;
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MODEL: &str = "qwen3.8-27b";
 
 /// A live harness over the real GPU-backed scheduler (mirrors
@@ -77,8 +78,8 @@ fn harness() -> Option<Harness> {
 
 /// [`harness`] over an explicit engine shape.
 fn harness_with(shape: EngineShape) -> Option<Harness> {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return None;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

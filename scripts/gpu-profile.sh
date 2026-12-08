@@ -30,7 +30,7 @@
 #                                # only these #[ignore]d tests, in place of the stages
 #   ... --wait-seconds 900       # how long to wait for the GPU lock (default 900)
 #
-# The GPU lock (GitHub #707) is taken first and held for the whole run: while
+# The GPU lock (GitHub #707) is taken next and held for the whole run: while
 # another process holds it the script waits up to --wait-seconds, then fails
 # naming the holder, before the preflight, so a marker another run owns is
 # never touched. The preflight and the marker are then as without the lock.
@@ -46,7 +46,14 @@
 #   2. cpu f64 layer oracle            CPU-only, full libtest parallelism
 #   3. gpu tests (serialized)          --ignored, --test-threads=1 (ADR 0006)
 #
-# Exit codes: 1 if the lock stays held past the wait, the preflight refuses
+# The machine paths come first of all (GitHub #894), as in the Windows
+# script: each variable mk/gpu-profile-paths.txt lists that the run's tests
+# read and the environment lacks is named, and the run ends before it takes
+# the lock. `make gpu-profile` exports the ones local.mk sets; a run of this
+# script by hand needs them in its environment.
+#
+# Exit codes: 1 if a machine path the run's tests read is unset, the lock
+# stays held past the wait, the preflight refuses
 # (its own message says why), or the CPU oracle's name or a --test name no
 # longer resolves; 2 for a bad flag; otherwise the exit code
 # of the first stage that fails, or 0 if all pass. IGNIS_GPU_PROFILE is only
@@ -156,7 +163,48 @@ invoke_stage() { # <name> <command ...>
     if [ "$code" -ne 0 ]; then fail_with_code "$name" "$code"; fi
 }
 
-# The lock, before anything else: a wait that runs out leaves before the
+# The machine paths the run's tests read, before the lock (GitHub #894): of
+# the ones mk/gpu-profile-paths.txt lists, those the run's files name -- a
+# --test run's, the sources that define each name (every one listed where a
+# name is found in none), the stages' trees where one is skipped, else every
+# one listed -- each unset here is named and the run ends: a test that finds
+# no file at its path fails under the profile.
+run_files=()
+whole_list=1
+if [ "${#tests[@]}" -gt 0 ]; then
+    whole_list=0
+    for name in "${tests[@]}"; do
+        pattern="\\bfn +${name##*::} *[<(]"
+        found="$( { grep -lE -- "$pattern" "$repo"/crates/*/tests/*.rs; grep -rlE --include='*.rs' -- "$pattern" "$repo"/crates/*/src; } 2>/dev/null | grep -v '/crates/speech/')"
+        if [ -z "$found" ]; then whole_list=1; break; fi
+        while IFS= read -r file; do run_files+=("$file"); done <<< "$found"
+    done
+elif [ "$skip_kernel" = 1 ] || [ "$skip_cargo" = 1 ]; then
+    whole_list=0
+    if [ "$skip_kernel" = 0 ]; then
+        while IFS= read -r file; do run_files+=("$file"); done < <(find "$repo/kernel/tests" -type f -not -path '*/fixtures/*' 2>/dev/null)
+    fi
+    if [ "$skip_cargo" = 0 ]; then
+        while IFS= read -r file; do run_files+=("$file"); done < <(find "$repo/crates" -name '*.rs' -not -path '*/crates/speech/*' 2>/dev/null)
+    fi
+fi
+missing=()
+while IFS= read -r line; do
+    name="${line%%#*}"
+    name="${name//[[:space:]]/}"
+    [ -n "$name" ] || continue
+    if [ "$whole_list" = 0 ]; then
+        [ "${#run_files[@]}" -gt 0 ] && grep -qw -- "$name" "${run_files[@]}" || continue
+    fi
+    [ -n "${!name:-}" ] || missing+=("$name")
+done < "$repo/mk/gpu-profile-paths.txt"
+if [ "${#missing[@]}" -gt 0 ]; then
+    printf -v unset_names '%s, ' "${missing[@]}"
+    echo "GPU profile: the run's tests read ${unset_names%, }, unset here. Set each in local.mk (local.mk.example says what it names) and run the profile through make (make gpu-profile), which exports them -- the GPU lock not taken." >&2
+    exit 1
+fi
+
+# The lock, before the preflight: a wait that runs out leaves before the
 # preflight. Held from here to the EXIT trap.
 what="gpu-profile${tests[*]:+ --test ${tests[*]}}"
 if ! lockctl acquire --pid $$ --wait "$wait_seconds" --command "$what"; then

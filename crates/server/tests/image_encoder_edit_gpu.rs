@@ -25,9 +25,8 @@
 //! `tools/image-converter/vision_probe.py`'s `outputs`), each tower output's error against both is
 //! printed: the stage diagnosis spec 03 asks for when AC 4 is over its bound.
 //!
-//! The artifact is `$IGNIS_IMAGE_ARTIFACT`, else
-//! `F:/ai/models/ignis-image-2.1-turbo/ignis_image_2_1_turbo-v2.ninfer`; the oracle
-//! `$IGNIS_IMAGE_ORACLE`, else `F:/ai/models/ignis-image-2.1-turbo/oracle`. Explicit GPU profile
+//! The artifact is `$IGNIS_IMAGE_ARTIFACT`; the oracle
+//! `$IGNIS_IMAGE_ORACLE`. Explicit GPU profile
 //! (ADR 0006): outside `IGNIS_GPU_PROFILE=1` a missing GPU, fixture or a kernel error is a skip,
 //! under it a hard failure (`ignis_core::gpu_profile`). Run via `scripts/gpu-profile.ps1`.
 
@@ -37,6 +36,7 @@ use std::os::raw::c_void;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use ignis_artifact::machine_path;
 use ignis_artifact::qwen_image::{self, QwenImageGeometry};
 use ignis_artifact::{materialize, CudaDevice, Device, DeviceBuffer, MaterializedArtifact, Reader};
 use ignis_core::gpu_profile;
@@ -47,10 +47,6 @@ use ignis_core::{image_gemm, moe};
 use ignis_server::image_encoder_input::{ConditionImage, EncoderFrontend};
 
 const HIDDEN: usize = 4096;
-
-fn machine_local(var: &str, default: &str) -> PathBuf {
-    PathBuf::from(std::env::var(var).ok().filter(|s| !s.is_empty()).unwrap_or_else(|| default.to_string()))
-}
 
 /// A little-endian C-order .npy's shape and payload.
 fn load_npy(path: &Path) -> (Vec<usize>, Vec<u8>) {
@@ -282,8 +278,8 @@ impl Encoder {
 
 /// The artifact and the oracle's edit case, or None after skip_or_fail.
 fn fixtures() -> Option<(Reader, PathBuf, serde_json::Value)> {
-    let artifact = machine_local("IGNIS_IMAGE_ARTIFACT", "F:/ai/models/ignis-image-2.1-turbo/ignis_image_2_1_turbo-v2.ninfer");
-    let oracle = machine_local("IGNIS_IMAGE_ORACLE", "F:/ai/models/ignis-image-2.1-turbo/oracle");
+    let artifact = machine_path("IGNIS_IMAGE_ARTIFACT");
+    let oracle = machine_path("IGNIS_IMAGE_ORACLE");
     if !artifact.is_file() {
         gpu_profile::skip_or_fail(&format!("the edit encoder: no artifact at {} (IGNIS_IMAGE_ARTIFACT)", artifact.display()));
         return None;

@@ -6,16 +6,15 @@
 //! are the tokens times the table's heads; no class holds more slots than it
 //! has.
 //!
-//! Machine-local: `F:/ai/models/Qwen3.8-Flash-Next-ignis/` (or
-//! `IGNIS_FLASH_NEXT_DIR`). Explicit GPU profile (ADR 0006): outside
+//! Machine-local: the directory
+//! `IGNIS_FLASH_NEXT_DIR` names. Explicit GPU profile (ADR 0006): outside
 //! `IGNIS_GPU_PROFILE=1` a missing artifact or GPU is a skip, under it a
 //! failure. Needs ~38 GB of free RAM for the pinned expert pool.
 
 #![cfg(feature = "cuda")]
 
-use std::path::PathBuf;
-
 use ignis_artifact::packer::ARTIFACT_FILE_NAME;
+use ignis_artifact::machine_path;
 use ignis_core::flash_next::EngineOptions;
 use ignis_core::flash_next_counters::FlashNextCounters;
 use ignis_core::gpu_profile;
@@ -23,7 +22,6 @@ use ignis_core::residency::{KClass, Phase};
 use ignis_core::DecodeParams;
 use ignis_runtime::{DecodeLane, FlashNextLeaf, StepLeaf};
 
-const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 const PROMPT: usize = 300;
 const DECODED: usize = 4;
 
@@ -36,7 +34,7 @@ fn selected(reading: &FlashNextCounters, phase: Phase) -> u64 {
 #[test]
 #[ignore = "GPU profile only: the real Flash-Next artifact"]
 fn the_leaf_publishes_its_counts_after_every_step() {
-    let dir = std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from);
+    let dir = machine_path("IGNIS_FLASH_NEXT_DIR");
     let path = dir.join(ARTIFACT_FILE_NAME);
     if !path.exists() {
         gpu_profile::skip_or_fail(&format!("no Flash-Next artifact at {}", path.display()));

@@ -25,8 +25,10 @@
 
 mod support;
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
+
+use ignis_artifact::machine_path;
 
 use ignis_bench::client::HttpEndpoint;
 use ignis_bench::g4::{self, NEEDLE_CONTEXT_128K, NEEDLE_CONTEXT_64K};
@@ -35,13 +37,16 @@ use ignis_core::gpu_profile;
 use ignis_server::runtime::EngineShape;
 use support::live_server::LiveServer;
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MODEL: &str = "qwen3.8-27b";
 
 /// The pre-tokenized bank the gate run cuts its haystacks from — the same
 /// `--corpus` the failing `ignis-bench g4` invocation used, so the prompt
 /// this test sends is the prompt that failed.
-const CORPUS: &str = r"F:\ai\q38\ninfer\bench\fixtures\bench_corpus.ids";
+/// It sits in the reference checkout, `IGNIS_NINFER_REFERENCE`.
+fn corpus() -> PathBuf {
+    machine_path("IGNIS_NINFER_REFERENCE").join("bench").join("fixtures").join("bench_corpus.ids")
+}
 
 /// The context the cells need to fit in (the gate profile's own).
 const MAX_CONTEXT: u32 = 262_144;
@@ -67,12 +72,12 @@ fn gate_shape() -> EngineShape {
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1 -- ~130K-token prefills, GitHub #138"]
 fn the_needle_floor_is_measurable_at_both_gate_lengths() {
-    let corpus_path = Path::new(CORPUS);
-    if !corpus_path.exists() && gpu_profile::skip_or_fail(&format!("corpus absent: {CORPUS}")) {
+    let corpus_path = corpus();
+    if !corpus_path.exists() && gpu_profile::skip_or_fail(&format!("corpus absent: {}", corpus_path.display())) {
         return;
     }
-    let corpus = load_corpus(corpus_path).unwrap_or_else(|e| panic!("load the corpus: {e}"));
-    let Some(server) = LiveServer::start(ARTIFACT, MODEL, gate_shape(), SERVER_TIMEOUT) else {
+    let corpus = load_corpus(&corpus_path).unwrap_or_else(|e| panic!("load the corpus: {e}"));
+    let Some(server) = LiveServer::start(&artifact().to_string_lossy(), MODEL, gate_shape(), SERVER_TIMEOUT) else {
         return;
     };
     let ep = HttpEndpoint::new(&server.url);

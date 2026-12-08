@@ -38,10 +38,11 @@
 #![cfg(feature = "cuda")]
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ignis_artifact::{bind_model_scope_27b_with, materialize, CudaDevice, FrontendSet, VisionResidency, Reader};
+use ignis_artifact::machine_path;
 use ignis_core::gpu_profile;
 use ignis_core::compute::ModelConfig;
 use ignis_core::{
@@ -53,7 +54,7 @@ use ignis_server::artifact_template::ArtifactTemplateProvider;
 use ignis_server::template::{ChatMessage, TemplateProvider};
 use ignis_server::thinking::ThinkingOptions;
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MODEL: &str = "qwen3.8-27b";
 const MAX_CONTEXT: u32 = 2048;
 const MAX_TOKENS: u32 = 16;
@@ -201,8 +202,8 @@ fn on_an_mtp_load_siblings_sending_same_size_images_share_what_they_share_on_a_d
 /// and the second red reused, and the sibling counter, with prompt reuse off
 /// and then on (empty where the profile allows a skip).
 fn siblings_share_what_their_images_agree_on(speculation: Option<Speculation>) -> Vec<(u32, u32, u64)> {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return Vec::new();
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

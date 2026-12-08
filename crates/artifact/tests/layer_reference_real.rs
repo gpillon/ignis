@@ -16,15 +16,16 @@
 //! fixture passed silently even under `IGNIS_GPU_PROFILE=1`
 //! (docs/agents/testing.md).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ignis_artifact::{
     f64_reference::{evaluate_layer, LayerFixture, LayerInput, HIDDEN},
     Reader,
 };
+use ignis_artifact::machine_path;
 use ignis_core::gpu_profile;
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 
 fn input(tokens: usize) -> LayerInput {
     let residual = (0..tokens * HIDDEN)
@@ -36,8 +37,8 @@ fn input(tokens: usize) -> LayerInput {
 #[test]
 #[ignore = "real-artifact f64 layer oracle; its own stage in scripts/gpu-profile.ps1"]
 fn gqa_and_gdn_references_cover_two_tokens() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).expect("open real artifact");

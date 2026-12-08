@@ -2,7 +2,7 @@
 
 Run from the repository root, CPU only (no GPU, no download):
 
-    F:/ai/ngram-venv/Scripts/python.exe kernel/tests/fixtures/flash_next_indexer/record_indexer.py [qwen4-35b-a3b]
+    "$IGNIS_FLASH_NEXT_PYTHON" kernel/tests/fixtures/flash_next_indexer/record_indexer.py [qwen4-35b-a3b]
 
 With the argument it records Qwen4-35B-A3B's indexer (GitHub #799: hidden 2048, the rest the same)
 into indexer_ref_qwen4.bin and indexer_provenance_qwen4.json.

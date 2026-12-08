@@ -16,17 +16,18 @@
 //! real. Skips when the artifact is not at its machine-local path, the
 //! convention `checkpoint_lineage.rs` follows.
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ignis_artifact::ChatTemplate;
+use ignis_artifact::machine_path;
 use ignis_core::types::{DecodeParams, RequestClass, RequestId, RequestInput, SchedEvent};
 use ignis_core::{ConcreteScheduler, MockCompute, Scheduler, SchedulerConfig};
 use ignis_server::artifact_template::ArtifactTemplateProvider;
 use ignis_server::template::{ChatMessage, RenderedPrompt, TemplateProvider};
 use ignis_server::thinking::ThinkingOptions;
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MODEL: &str = "qwen3.8-27b";
 
 /// What the server describes a small strict schema as (`SchemaFormat::describe`).
@@ -34,11 +35,11 @@ const DESCRIPTION: &str = "Respond with a JSON object that matches this JSON sch
 {\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"age\":{\"type\":\"integer\"}},\"required\":[\"name\",\"age\"],\"additionalProperties\":false}";
 
 fn provider_or_skip() -> Option<ArtifactTemplateProvider> {
-    if !Path::new(ARTIFACT).exists() {
-        eprintln!("skip: {ARTIFACT} does not exist");
+    if !artifact().exists() {
+        eprintln!("skip: {} does not exist", artifact().display());
         return None;
     }
-    let reader = ignis_artifact::Reader::open(Path::new(ARTIFACT)).expect("open artifact");
+    let reader = ignis_artifact::Reader::open(&artifact()).expect("open artifact");
     let frontend = ignis_artifact::FrontendSet::from_reader(&reader).expect("frontend set");
     Some(ArtifactTemplateProvider::new(frontend))
 }

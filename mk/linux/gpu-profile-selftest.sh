@@ -11,7 +11,9 @@
 # and a refusal, the exit codes, that the not-GPU legs are the ones
 # scripts/gpu-profile.ps1 lists, that the lock is held for the whole run and
 # waited for up to --wait-seconds without touching the marker (GitHub #707),
-# and the single-test mode, --test: each named test listed, then run alone.
+# the single-test mode, --test: each named test listed, then run alone, and
+# that a machine path the run's tests read, unset, ends it before the lock
+# (GitHub #894).
 # It needs no GPU, no build and no CUDA; Linux only (the lock reads /proc).
 # It writes only under a temporary
 # directory it removes, and TMPDIR and IGNIS_GPU_LOCK_DIR point there, so a
@@ -33,6 +35,10 @@ bin="$tmp/bin"
 mkdir -p "$tree/scripts" "$tree/mk/linux" "$tree/kernel" "$bin" "$tmp/tmp"
 cp scripts/gpu-profile.sh "$tree/scripts/"
 cp mk/linux/gpu.sh mk/linux/gpulock.py "$tree/mk/linux/"
+# A stand-in list of the machine paths the profile's tests read (#894): one
+# name, set for every run but the ones that empty it.
+printf '# the stand-in\nIGNIS_SELFTEST_MODEL\n' > "$tree/mk/gpu-profile-paths.txt"
+export IGNIS_SELFTEST_MODEL="$tmp/model"
 log="$tmp/calls.log"
 marker="$tmp/tmp/ignis-gpu-preflight.ok"
 export IGNIS_GPU_LOCK_DIR="$tmp/lock"
@@ -251,6 +257,27 @@ no_marker "the first named test fails"
 no_lock "the first named test fails"
 run "" --test
 expect_code "--test without a name" 2
+
+# A machine path the run's tests read, unset, ends the run before the lock,
+# naming it (#894): the whole run's list, a named test's only where its
+# source names it.
+run "IGNIS_SELFTEST_MODEL="
+expect_code "a machine path unset" 1
+[ "$(lines)" = 0 ] || fail "a machine path unset: a stage ran:
+$(calls)"
+grep -q "IGNIS_SELFTEST_MODEL, unset here" <<< "$out" || fail "a machine path unset: not named in:
+$out"
+no_lock "a machine path unset"
+mkdir -p "$tree/crates/core/tests"
+printf '#[test]\n#[ignore]\nfn a_gpu_test() {\n}\n' > "$tree/crates/core/tests/named_gpu.rs"
+run "STUB_LISTED=a_gpu_test IGNIS_SELFTEST_MODEL=" --test a_gpu_test
+expect_code "a named test whose source names no machine path, none set" 0
+echo '// reads IGNIS_SELFTEST_MODEL' >> "$tree/crates/core/tests/named_gpu.rs"
+run "STUB_LISTED=a_gpu_test IGNIS_SELFTEST_MODEL=" --test a_gpu_test
+expect_code "a named test's source names a machine path unset" 1
+[ "$(lines)" = 0 ] || fail "a named test's source names a machine path unset: a stage ran:
+$(calls)"
+rm -rf "$tree/crates"
 
 # The skip flags.
 run "" --skip-kernel-build

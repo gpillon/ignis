@@ -18,9 +18,8 @@
 //!   largest of them: the leaf's own band plan, host-side.
 //!
 //! The PNGs are written beside the free runs' (`<oracle>/../freerun/http/`) for the eye. The
-//! artifact is `$IGNIS_IMAGE_ARTIFACT`, else
-//! `F:/ai/models/ignis-image-2.1-turbo/ignis_image_2_1_turbo-v2.ninfer`; the oracle
-//! `$IGNIS_IMAGE_ORACLE`, else `F:/ai/models/ignis-image-2.1-turbo/oracle`. Explicit GPU profile
+//! artifact is `$IGNIS_IMAGE_ARTIFACT`; the oracle
+//! `$IGNIS_IMAGE_ORACLE`. Explicit GPU profile
 //! (ADR 0006): outside `IGNIS_GPU_PROFILE=1` a missing GPU or fixture is a skip, under it a hard
 //! failure (`ignis_core::gpu_profile`). Run via `scripts/gpu-profile.ps1`.
 
@@ -30,6 +29,7 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use ignis_artifact::machine_path;
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use http_body_util::BodyExt;
@@ -43,14 +43,10 @@ use tower::ServiceExt;
 
 const IMAGE: &str = "ignis-image-2.1-turbo";
 
-fn machine_local(var: &str, default: &str) -> PathBuf {
-    PathBuf::from(std::env::var(var).ok().filter(|s| !s.is_empty()).unwrap_or_else(|| default.to_string()))
-}
-
 /// The artifact and the oracle, or None after skip_or_fail.
 fn fixtures() -> Option<(PathBuf, PathBuf)> {
-    let artifact = machine_local("IGNIS_IMAGE_ARTIFACT", "F:/ai/models/ignis-image-2.1-turbo/ignis_image_2_1_turbo-v2.ninfer");
-    let oracle = machine_local("IGNIS_IMAGE_ORACLE", "F:/ai/models/ignis-image-2.1-turbo/oracle");
+    let artifact = machine_path("IGNIS_IMAGE_ARTIFACT");
+    let oracle = machine_path("IGNIS_IMAGE_ORACLE");
     if !artifact.is_file() {
         gpu_profile::skip_or_fail(&format!("the image runner: no artifact at {} (IGNIS_IMAGE_ARTIFACT)", artifact.display()));
         return None;

@@ -1484,7 +1484,7 @@ mod tests {
     fn a_launch_names_its_config_file_listeners_and_model_then_the_load_then_the_extra_flags() {
         let launcher = ServerLauncher::new(
             "ignis-server.exe".into(),
-            "F:/m/fn.ninfer".into(),
+            "models/fn.ninfer".into(),
             Load::Gb16,
             "out/config.yaml".into(),
             18787,
@@ -1497,7 +1497,7 @@ mod tests {
         assert_eq!(flag(&args, "--server-bind"), Some("127.0.0.1:18787"));
         assert_eq!(flag(&args, "--server-metrics-bind"), Some("127.0.0.1:19787"));
         assert_eq!(flag(&args, "--model-id"), Some("qwen3.8-flash-next"));
-        assert_eq!(flag(&args, "--model-artifact"), Some("F:/m/fn.ninfer"));
+        assert_eq!(flag(&args, "--model-artifact"), Some("models/fn.ninfer"));
         assert_eq!(flag(&args, "--model-idle-unload"), Some("0"));
         let load = Load::Gb16.launch_args();
         let at = args.iter().position(|a| a == "--profile").unwrap();

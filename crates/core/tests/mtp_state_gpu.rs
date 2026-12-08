@@ -32,9 +32,10 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{bind_model_scope_27b, materialize, CudaDevice, DraftModule, FrontendSet, MaterializedArtifact, ObjectHandle, Reader};
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
 use ignis_core::model_load::{load_qwen38_27b_with_speculation, Model};
@@ -42,7 +43,7 @@ use ignis_core::seq::{Seq, SeqPool, SeqPoolBudget};
 use ignis_core::step::{decode_program_verify_runs, prefill_program_sampled, SamplingParams, VerifyLane};
 use ignis_core::{mtp_readout, KvFormat, Speculation, SpeculativeBackend};
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 /// The 27B MTP load's chunk: a multiple of 128 (`mtp_head::PREFILL_ROWS`).
 const CHUNK: u32 = 128;
 const CONTEXT: u32 = 640;
@@ -75,8 +76,8 @@ impl Drop for OnDevice {
 /// The artifact, its text + MTP scope's handles and the scope on the card, or
 /// `None` when the test skips.
 fn materialized() -> Option<(Reader, Vec<ObjectHandle>, OnDevice)> {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return None;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

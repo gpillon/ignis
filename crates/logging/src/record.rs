@@ -417,7 +417,7 @@ mod tests {
 
     #[test]
     fn shortens_a_windows_registry_path_to_crate_and_version_onward() {
-        let name = r"event C:\Users\Mille\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\tower-http-0.6.11\src\trace\on_request.rs:80";
+        let name = r"event C:\Users\someone\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\tower-http-0.6.11\src\trace\on_request.rs:80";
         assert_eq!(
             shorten_event_name(name),
             r"event tower-http-0.6.11\src\trace\on_request.rs:80"

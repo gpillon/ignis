@@ -50,12 +50,13 @@
 #[path = "support/snapshot_blob.rs"]
 mod snapshot_blob;
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{
     CudaDevice, FrontendSet, MaterializedArtifact, ObjectHandle, Reader, bind_text_scope_27b,
     materialize,
 };
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
 use ignis_core::model_load::load_qwen38_27b;
@@ -65,7 +66,7 @@ use ignis_core::KvFormat;
 
 use snapshot_blob::hq_window;
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MAX_CONTEXT: u32 = 1024;
 /// The leaf's KV page, in tokens.
 const PAGE: u32 = 64;
@@ -106,8 +107,8 @@ fn turn_n_plus_1_reusing_a_checkpoint_generates_what_a_split_cold_prefill_genera
 }
 
 fn checkpoint_claims_match_the_split_control(formats: &[KvFormat]) {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

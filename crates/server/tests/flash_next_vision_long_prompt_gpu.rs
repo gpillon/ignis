@@ -15,8 +15,8 @@
 //! answers there are the 27B's reference, so this reads the fact, not the
 //! tokens.
 //!
-//! Machine-local: `F:/ai/models/Qwen3.8-Flash-Next-ignis/` (or
-//! `IGNIS_FLASH_NEXT_DIR`) with its vision companion. Explicit GPU profile
+//! Machine-local: the directory
+//! `IGNIS_FLASH_NEXT_DIR` names with its vision companion. Explicit GPU profile
 //! (ADR 0006): a missing artifact or GPU is a skip outside it, a failure
 //! under it.
 

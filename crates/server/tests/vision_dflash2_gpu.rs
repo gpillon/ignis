@@ -77,9 +77,10 @@ mod support;
 #[path = "support/round_shapes.rs"]
 mod round_shapes;
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::vision::VisionProcessor;
+use ignis_artifact::machine_path;
 use ignis_artifact::{
     bind_model_scope_27b_with, materialize, ChatMessage, ChatRenderOptions, ContentPart, CudaDevice,
     FrontendSet, MessageContent, VisionResidency, Reader, Role,
@@ -102,7 +103,7 @@ use ignis_core::{ExceptionWeights, KvFormat, RopeScaling, Speculation, Speculati
 use round_shapes::{judge, span_tokens, Picks, Shape, Verdict, VerifyRound};
 use support::vision_canary::{argmax_lowest_id, load_canaries, prefill_prompt, Canary};
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MAX_CONTEXT: u32 = 2048;
 const PREFILL_CHUNK: u32 = 1024;
 /// DFlash2-7, the reference lane G5 measures.
@@ -470,11 +471,11 @@ fn the_mtp_head_follows_an_image_prompt_and_its_text_stays_the_decode_rounds_tex
 
 fn follows_an_image_prompt(backend: SpeculativeBackend) {
     let tag = format!("vision+{}", backend.as_str());
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("the real artifact is absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("the real artifact is absent: {}", path.display())) {
         return;
     }
-    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {ARTIFACT}: {e}"));
+    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", artifact().display()));
     let frontend = FrontendSet::from_reader(&reader).unwrap_or_else(|e| panic!("frontend: {e}"));
     let processor = frontend.vision_processor().unwrap_or_else(|e| panic!("vision processor: {e}"));
     let eos = frontend.eos_token_id().expect("eos");

@@ -139,6 +139,7 @@ use ignis_artifact::{
     ChatMessage, ChatRenderOptions, ContentPart, CudaDevice, FrontendSet, MessageContent,
     VisionResidency, Reader, Role, bind_model_scope_27b_with, materialize,
 };
+use ignis_artifact::machine_path;
 use ignis_core::attn_tap::{GQA_LAYERS, Q_HEADS, with_attn_tap, with_attn_tap_hq};
 use ignis_core::hq_ring::{PromptSource, prompt_source, ring_before_chunk};
 use ignis_core::compute::ModelConfig;
@@ -154,7 +155,7 @@ use serde::Deserialize;
 
 use support::vision_canary::prefill_prompt;
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 /// Sized for the fixture's 4096x4096 images (~16.5K prompt tokens); the
 /// 1024 px sets need ~1.2K.
 const MAX_CONTEXT: u32 = 20_480;
@@ -639,11 +640,11 @@ fn one_attention_head_points_in_the_engine() {
     };
     let varied = scenes.iter().any(|s| s.kind.is_some());
 
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("the real artifact is absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("the real artifact is absent: {}", path.display())) {
         return;
     }
-    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {ARTIFACT}: {e}"));
+    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", artifact().display()));
     let frontend = FrontendSet::from_reader(&reader).unwrap_or_else(|e| panic!("frontend: {e}"));
     let processor = frontend
         .vision_processor()

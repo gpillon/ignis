@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ignis_artifact::packer::ARTIFACT_FILE_NAME;
+use ignis_artifact::machine_path;
 use ignis_core::ngram_cache::CacheLocation;
 use ignis_core::ngram_table::HotBudget;
 use ignis_core::scheduler::DiskSource;
@@ -39,7 +40,6 @@ use ignis_core::types::{DecodeParams, RequestClass, RequestId, RequestInput, Sch
 use ignis_core::{gpu_profile, ConcreteScheduler, Scheduler};
 use ignis_server::runtime::{flash_next_scheduler_with_ngram_cache, EngineShape};
 
-const FLASH_NEXT_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 const MODEL: &str = "qwen3.8-flash-next";
 const EOS: u32 = 248_044;
 const CONTEXT: u32 = 262_144;
@@ -177,7 +177,7 @@ fn ms(d: Duration) -> f64 {
 #[test]
 #[ignore = "GPU profile only: the real Flash-Next artifact, ~5 min"]
 fn a_one_gigabyte_spill_beside_a_prefill_and_beside_two_decoding_lanes() {
-    let dir = std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(FLASH_NEXT_DIR), PathBuf::from);
+    let dir = machine_path("IGNIS_FLASH_NEXT_DIR");
     let path = dir.join(ARTIFACT_FILE_NAME);
     if !path.exists() && gpu_profile::skip_or_fail(&format!("no Flash-Next artifact at {}", path.display())) {
         return;

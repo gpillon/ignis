@@ -48,8 +48,8 @@
 //                                       [--cases rope,modnorm,rmsnorm,act,residual,qk,vae,refusals]
 //   ignis_kernel_image_elementwise_test --cases rope-oracle [--oracle DIR]
 //
-// rope-oracle reads DIR, else $IGNIS_IMAGE_ORACLE, else F:/ai/models/ignis-image-2.1-turbo/oracle
-// (spec 01's recordings live outside the repo): with no oracle there it prints SKIP and passes, as
+// rope-oracle reads DIR, else $IGNIS_IMAGE_ORACLE (local.mk.example; spec 01's recordings live
+// outside the repo): with neither set, or no oracle there, it prints SKIP and passes, as
 // the 8-bit attention's qkv-probe case does (the coordinator's call for #319).
 //
 // ADR 0006 / docs/agents/testing.md: no SKIP_RETURN_CODE; a missing GPU fails.
@@ -1077,7 +1077,7 @@ int main(int argc, char **argv) {
   }
   if (oracle.empty()) {
     const char *env = std::getenv("IGNIS_IMAGE_ORACLE");
-    oracle = env != nullptr && *env != '\0' ? env : "F:/ai/models/ignis-image-2.1-turbo/oracle";
+    oracle = env != nullptr && *env != '\0' ? env : "<IGNIS_IMAGE_ORACLE unset>";
   }
   auto want = [&](const char *name) { return ("," + cases + ",").find("," + std::string(name) + ",") != std::string::npos; };
   std::printf("image elementwise ops (bound factor %.3f; cases %s)\n", o.bound_factor, cases.c_str());

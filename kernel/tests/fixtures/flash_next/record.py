@@ -3,7 +3,7 @@
 Run from the repository root, on a free GPU (it imports exllamav3's CUDA extension and runs the
 transformers router on the card), with the exllamav3 1.5.3 venv and TORCH_CUDA_ARCH_LIST unset:
 
-    F:/ai/ngram-venv/Scripts/python.exe kernel/tests/fixtures/flash_next/record.py
+    "$IGNIS_FLASH_NEXT_PYTHON" kernel/tests/fixtures/flash_next/record.py
 
 It writes, next to itself:
 

@@ -32,10 +32,11 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ignis_artifact::{ChatMessage, ChatRenderOptions, ContentPart, FrontendSet, MessageContent, Reader, Role};
+use ignis_artifact::machine_path;
 use ignis_core::pointing::{AttentionQuery, SetQuery, calibrated_artifacts, calibration};
 use ignis_core::types::{DecodeParams, RequestClass, RequestInput, SchedEvent};
 use ignis_core::vision::Multimodal;
@@ -44,7 +45,7 @@ use ignis_server::decide::OrderedValue;
 use ignis_server::numbers::{DEFAULT_DIGITS, point_system};
 use ignis_server::runtime::{EngineShape, cuda_scheduler};
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MODEL: &str = "qwen3.8-27b";
 /// Runs per shape discarded while clocks and caches settle, then measured.
 const WARMUP: usize = 3;
@@ -131,8 +132,8 @@ fn the_set_costs_under(test: &str, image: &str, instruction: &str, bound_ms: f64
     if in_a_profiled_child(test).is_some() {
         return;
     }
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let profile = PathBuf::from(std::env::var("IGNIS_CHUNK_PROFILE").expect("the child's profile"));

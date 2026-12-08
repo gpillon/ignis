@@ -25,7 +25,7 @@
 //! The load matches the served one where it matters for a round's cost: the
 //! hq-e8-2b KV, captured graphs and a 17.0 GB expert cache (the served plan
 //! at the 4G headroom, the default until 2026-10-09, gives 16.2-17.2 GB). Machine-local:
-//! `F:/ai/models/Qwen3.8-Flash-Next-ignis/` or `IGNIS_FLASH_NEXT_DIR`, which
+//! the directory `IGNIS_FLASH_NEXT_DIR` names, which
 //! may name Qwen4-35B-A3B's directory (GitHub #806). Needs the GPU lock, and
 //! for Flash-Next ~38 GB of free RAM for the pinned expert pool.
 
@@ -33,10 +33,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use ignis_artifact::machine_path;
 use ignis_core::flash_next::{EngineOptions, FlashNextEngine};
 use ignis_core::kv_format::KvFormat;
 
-const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 const EXPERT_CACHE_BYTES: u64 = 17_000_000_000;
 const GENERATED: usize = 512;
 const SHORT_PROMPT: usize = 1536;
@@ -66,7 +66,7 @@ const PROMPTS: &[(&str, &str, &str, usize, usize)] = &[
 ];
 
 fn model_dir() -> PathBuf {
-    std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from)
+    machine_path("IGNIS_FLASH_NEXT_DIR")
 }
 
 fn read_u32s(path: &Path) -> Result<Vec<u32>, String> {

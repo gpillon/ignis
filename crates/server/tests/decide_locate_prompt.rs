@@ -15,12 +15,13 @@
 //! Machine-local: skips when the artifact is absent (`docs/agents/testing.md`
 //! — CPU-only, nowhere near the forward pass, so a skip is green).
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::{Body, to_bytes};
 use axum::http::Request;
 use ignis_artifact::{FrontendSet, Reader};
+use ignis_artifact::machine_path;
 use ignis_core::mock::MockCompute;
 use ignis_core::{ConcreteScheduler, SchedulerConfig};
 use ignis_server::Server;
@@ -29,7 +30,7 @@ use ignis_server::engine::Engine;
 use serde_json::{Value as JsonValue, json};
 use tower::ServiceExt;
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 
 /// Every prompt token the engine was handed for `request`, laid out at its
 /// positions — a claimed prefix left as `None`.
@@ -49,12 +50,12 @@ fn prompt_of(compute: &MockCompute, request: u64) -> Vec<Option<u32>> {
 
 #[tokio::test]
 async fn the_served_locate_prompt_is_the_one_the_vote_was_calibrated_on() {
-    let path = Path::new(ARTIFACT);
+    let path = &artifact();
     if !path.exists() {
-        eprintln!("skip: {ARTIFACT} does not exist");
+        eprintln!("skip: {} does not exist", artifact().display());
         return;
     }
-    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {ARTIFACT}: {e}"));
+    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", artifact().display()));
     let tokenizer_set = FrontendSet::from_reader(&reader).expect("frontend");
     let tokenizer = tokenizer_set.tokenizer();
     let fixture: JsonValue =

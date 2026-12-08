@@ -1917,7 +1917,7 @@ mod tests {
     /// that holds no artifact and says the variable is unset.
     #[test]
     fn qwen4_dir_is_the_variables_alone() {
-        assert_eq!(qwen4_dir_from(Some("D:/m".into())), PathBuf::from("D:/m"));
+        assert_eq!(qwen4_dir_from(Some("models/m".into())), PathBuf::from("models/m"));
         let unset = qwen4_dir_from(None);
         assert_eq!(unset, PathBuf::from("<IGNIS_QWEN4_DIR unset>"));
         assert!(!artifact_in(&unset).exists(), "{}", artifact_in(&unset).display());

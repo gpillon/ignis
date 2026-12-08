@@ -18,9 +18,10 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{bind_text_scope_27b, materialize, CudaDevice, FrontendSet, Reader};
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
 use ignis_core::model_load::load_qwen38_27b_with_prefill_attention;
@@ -28,7 +29,7 @@ use ignis_core::seq::{SeqPool, SeqPoolBudget};
 use ignis_core::step::prefill_program_span_logits;
 use ignis_core::{KvFormat, PrefillAttention, RopeScaling};
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const CHUNK: u32 = 128;
 const MAX_CONTEXT: u32 = 2048;
 /// The first chunk whose history reaches past the sinks and the ring: its
@@ -70,8 +71,8 @@ fn argmax(row: &[u16]) -> usize {
 /// 128-token chunks; `None` when the profile lets a missing artifact or GPU
 /// skip.
 fn prefill_under(precisions: &[PrefillAttention]) -> Option<(Vec<i32>, Vec<Vec<u16>>)> {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return None;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

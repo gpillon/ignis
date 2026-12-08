@@ -21,9 +21,10 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{bind_text_scope_27b, materialize, CudaDevice, FrontendSet, Reader};
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
 use ignis_core::model_load::load_qwen38_27b_with_decode_lanes;
@@ -32,7 +33,7 @@ use ignis_core::step::prefill_program_span_logits;
 use ignis_core::trellis;
 use ignis_core::{KvFormat, PrefillAttention, PrefillLinear, RopeScaling};
 
-const TRELLIS: &str = "F:/ai/models/Qwen3.8-27B-trellis-3bpw-ignis/qwen3_8_27b_trellis_sc30-v2.ninfer";
+fn trellis() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B_16G") }
 const CHUNK: u32 = 512;
 const MAX_CONTEXT: u32 = 2048;
 /// The 27B's largest trellis matrix, 5120 x 17408, in INT8.
@@ -57,8 +58,8 @@ fn argmax(row: &[u16]) -> usize {
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn the_dense_prefill_runs_the_trellis_body_and_agrees_with_the_fused_one() {
-    let path = Path::new(TRELLIS);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {TRELLIS}")) {
+    let path = &trellis();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

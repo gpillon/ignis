@@ -33,7 +33,7 @@ it.
   the GPU profile stays on the machine with the 5090.
 - Machine-local smoke tests skip gracefully when their fixture is
   absent (e.g. `crates/artifact/tests/real_artifact.rs` needs the
-  artifact in `F:\ai\q38`). A skip counts as green; a failure does not. So
+  artifact `IGNIS_ARTIFACT_27B` names). A skip counts as green; a failure does not. So
   on CI they are green and never run: they run for real once per release,
   on the owner's machine before the tag, through `make test-machine-local`
   (`docs/user/contributing/releases.md`), not at the end of a change. Their
@@ -220,6 +220,15 @@ the lock. A build that fails ends the run before it takes the card. The
 builds run beside whatever holds the card, as any cargo build does: a timed run
 of someone else's sees their CPU load.
 
+**The machine paths come before everything** (#894): each variable
+`mk/gpu-profile-paths.txt` lists that the run's tests read (a `-Test` run's
+targets, the other stage's tree when one is skipped, else the whole list) and
+the environment lacks is named, and the run ends with nothing built and the
+lock not taken: a test that finds no file at its path fails under the profile.
+`make gpu-profile` exports the ones the clone's `local.mk` sets
+(`MACHINE_PATHS`); the script run by hand needs them in its own environment.
+The Linux script checks the same list before its lock.
+
 It runs three stages and reports each one's wall time at the end, so a slow
 run says where the time went without anyone adding up per-test output
 (GitHub #135):
@@ -335,7 +344,8 @@ Runbook:
 #    holder), refuses to proceed while the GPU is held (and names the
 #    offending process); on a free GPU, runs the leaf's op tests and the
 #    #[ignore]d Rust GPU tests under IGNIS_GPU_PROFILE=1, then clears it and
-#    frees the lock.
+#    frees the lock. First of all it names any machine path its tests read
+#    that is unset (local.mk's, which make gpu-profile exports) and ends.
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/gpu-profile.ps1
 # -ThresholdMiB <n>    forwarded to gpu-preflight.ps1
 # -SkipKernelBuild     Rust tests only, skip the kernel leaf's build and op tests
@@ -398,6 +408,13 @@ that doesn't run anything.
 ## Writing the tests
 
 - The standard loop is red-green, driven by the `/tdd` skill.
+- A model, artifact or fixture path comes only from its environment
+  variable, listed in `local.mk.example`, never as a default in the source:
+  `ignis_artifact::machine_path("IGNIS_...")` in Rust (unset, it names no
+  file, so the test's own `skip_or_fail` branch decides). A new variable goes
+  in `local.mk.example` and in `MACHINE_PATHS` (`mk/config.mk`), and in
+  `mk/gpu-profile-paths.txt` when a GPU test reads it;
+  `crates/server/tests/machine_paths.rs` fails otherwise (GitHub #894).
 - Logging on the prefill/decode path: the hotpath lint
   (`crates/logging/src/hotpath_lint.rs`) fails `cargo test` on an
   INFO-or-above `tracing` call or a raw `println!`/`eprintln!`/`print!` in

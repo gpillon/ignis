@@ -34,12 +34,13 @@
 #[path = "support/near_tie.rs"]
 mod near_tie;
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{
     bind_model_scope_27b, body_27b, materialize, model_scope_27b_of, Body27b, CudaDevice, DraftModule, FrontendSet,
     MaterializedArtifact, ModelScope, ObjectHandle, Reader,
 };
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
 use ignis_core::model_load::{load_qwen38_27b_with_decode_lanes, Model};
@@ -52,7 +53,7 @@ use ignis_core::{KvFormat, PrefillAttention, PrefillLinear, RopeScaling, Specula
 
 use near_tie::{assert_equivalent, first_divergence};
 
-const TRELLIS: &str = "F:/ai/models/Qwen3.8-27B-trellis-3bpw-ignis/qwen3_8_27b_trellis_sc30-v2.ninfer";
+fn trellis() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B_16G") }
 const MAX_CONTEXT: u32 = 128;
 /// The window `rtx50-16gb` drafts at.
 const WINDOW: u32 = 7;
@@ -246,11 +247,11 @@ fn print_agreement(label: &str, reference: &[Vec<i32>], other: &[Vec<i32>]) {
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn two_trellis_lanes_in_one_round_give_each_lanes_own_text() {
-    let path = Path::new(TRELLIS);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {TRELLIS}")) {
+    let path = &trellis();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
-    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {TRELLIS}: {e}"));
+    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", trellis().display()));
     assert_eq!(body_27b(&reader), Body27b::Trellis);
     let (prompts, stop_ids) = chat_prompts(&reader);
     assert!(prompts.iter().all(|p| p.len() + TOTAL <= MAX_CONTEXT as usize), "a prompt outgrows the context");

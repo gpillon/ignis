@@ -94,8 +94,8 @@
 //! (`crates/server/src/config/speed_options.rs`): one added there is added
 //! here.
 //!
-//! Machine-local: `F:/ai/models/Qwen3.8-Flash-Next-ignis/` (or
-//! `IGNIS_FLASH_NEXT_DIR`, which may also name Qwen4-35B-A3B's directory: the
+//! Machine-local: the directory
+//! `IGNIS_FLASH_NEXT_DIR` names (which may also name Qwen4-35B-A3B's directory: the
 //! same program, held to the same rules, GitHub #806). Explicit GPU profile
 //! (ADR 0006): outside `IGNIS_GPU_PROFILE=1` a missing artifact or GPU is a
 //! skip, under it a failure. Flash-Next needs ~38 GB of free RAM for the
@@ -106,6 +106,7 @@
 use std::path::PathBuf;
 
 use ignis_artifact::packer::QWEN4_35B_A3B_ARTIFACT_FILE_NAME;
+use ignis_artifact::machine_path;
 use ignis_artifact::{flash_next, Reader};
 use ignis_core::flash_next::{artifact_in, EngineOptions, FlashNextEngine, LaneRound, RoundLogits, SpeculativeRun};
 use ignis_core::draft_vocab::DraftVocab;
@@ -126,7 +127,6 @@ use logit_drift::{
     HEAD_ACCEPTANCE_FLOOR, MEAN_LOG_PROB_NATS, PICK_GAP_ULPS, TOLERANCE_ULPS,
 };
 
-const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 const DRAFT_TOKENS: u32 = 3;
 const TOKENS: usize = 40;
 /// A draft no greedy step picks: the vocabulary's last id, a reserved token.
@@ -159,7 +159,7 @@ fn speed_options_on() -> bool {
 }
 
 fn model_dir() -> PathBuf {
-    std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from)
+    machine_path("IGNIS_FLASH_NEXT_DIR")
 }
 
 /// The main container in [`model_dir`], of either model Flash-Next's program

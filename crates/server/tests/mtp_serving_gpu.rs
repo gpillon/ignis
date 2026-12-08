@@ -62,7 +62,7 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -75,6 +75,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 use ignis_artifact::{ChatMessage, ChatRenderOptions, FrontendSet, MessageContent, Reader, Role};
+use ignis_artifact::machine_path;
 use ignis_core::compute::{ModelConfig, ModelFamily};
 use ignis_core::types::{DecisionRead, DecodeParams, RequestClass, RequestInput, SchedEvent, SpecCounters};
 use ignis_core::thinking_budget::ANSWER_RESERVE;
@@ -90,7 +91,7 @@ mod logit_drift;
 
 use logit_drift::{bf16_ulp, PICK_GAP_ULPS};
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MODEL: &str = "qwen3.8-27b";
 /// The MTP head's 12 objects (ADR 0095): what an MTP load's weights line
 /// holds beyond a load without the head.
@@ -161,7 +162,7 @@ impl Load {
 /// through `skip_or_fail`.
 fn load(args: &[String]) -> Option<Load> {
     let options = options(args);
-    let loaded = match ignis_server::load::prepare_model(&options, Path::new(ARTIFACT)).and_then(ignis_server::load::load_model) {
+    let loaded = match ignis_server::load::prepare_model(&options, &artifact()).and_then(ignis_server::load::load_model) {
         Ok(loaded) => loaded,
         Err(e) => {
             gpu_profile::skip_or_fail(&format!("load the 27B from {args:?}: {e}"));
@@ -509,7 +510,7 @@ async fn reasoning_controls(load: &Load, log: &Log, name: &str) -> Controls {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 async fn an_mtp_load_serves_text_structured_output_shared_prefixes_and_kv_ram() {
-    if !Path::new(ARTIFACT).exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    if !artifact().exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", artifact().display())) {
         return;
     }
     let sink = Arc::new(ignis_logging::MemorySink::new());
@@ -518,7 +519,7 @@ async fn an_mtp_load_serves_text_structured_output_shared_prefixes_and_kv_ram() 
         .try_init()
         .expect("this test binary installs the only subscriber");
     let log = Log(sink);
-    let frontend = FrontendSet::from_reader(&Reader::open(Path::new(ARTIFACT)).expect("open")).expect("frontend");
+    let frontend = FrontendSet::from_reader(&Reader::open(&artifact()).expect("open")).expect("frontend");
     let eos = frontend.eos_token_id().expect("eos");
     let prompts: Vec<(&str, Vec<u32>)> = PROMPTS.iter().map(|(name, q)| (*name, prompt_tokens(&frontend, q))).collect();
 
@@ -719,7 +720,7 @@ async fn an_mtp_load_serves_text_structured_output_shared_prefixes_and_kv_ram() 
     let floor_flags = flags(&small, &["--vram-kv-pool-bytes", &pool]);
     // A page under it is refused before anything loads, naming the copies.
     let under = (u64::from(floor_pages - 1) * page_bytes).to_string();
-    let refused = ignis_server::load::prepare_model(&options(&flags(&small, &["--vram-kv-pool-bytes", &under])), Path::new(ARTIFACT))
+    let refused = ignis_server::load::prepare_model(&options(&flags(&small, &["--vram-kv-pool-bytes", &under])), &artifact())
         .and_then(ignis_server::load::load_model)
         .err()
         .expect("a pool a page under the floor is refused")

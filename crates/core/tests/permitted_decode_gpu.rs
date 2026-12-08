@@ -39,9 +39,10 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{CudaDevice, Reader, bind_text_scope_27b, materialize};
+use ignis_artifact::machine_path;
 use ignis_core::KvFormat;
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
@@ -52,7 +53,7 @@ use ignis_core::step::{
     prefill_program_permitted, prefill_program_sampled,
 };
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MAX_CONTEXT: u32 = 128;
 /// The leaf's own cap (`IGNIS_MAX_PERMITTED_TOKENS`), restated here so the
 /// refusal test asks for one past it rather than for a number.
@@ -105,8 +106,8 @@ fn restricted(logits: &[f32], ids: &[i32], chosen: i32) -> f64 {
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn a_permitted_set_is_the_only_thing_a_lane_can_commit() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

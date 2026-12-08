@@ -172,8 +172,8 @@
 //! IGNIS_VISION_ARMS=g cargo test -p ignis-core --features cuda --test flash_next_vision_speculative_gpu -- --ignored --nocapture --test-threads=1
 //! ```
 //!
-//! Machine-local: `F:/ai/models/Qwen3.8-Flash-Next-ignis/` (or
-//! `IGNIS_FLASH_NEXT_DIR`) with its MTP and vision companions; the canary
+//! Machine-local: the directory
+//! `IGNIS_FLASH_NEXT_DIR` names with its MTP and vision companions; the canary
 //! images are the server's fixture (`crates/server/tests/fixtures/vision_canary/`).
 //! Explicit GPU profile (ADR 0006): outside `IGNIS_GPU_PROFILE=1` a missing
 //! artifact, companion or GPU is a skip, under it a failure. Two loads one
@@ -187,6 +187,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use ignis_artifact::packer::{ARTIFACT_FILE_NAME, MTP_ARTIFACT_FILE_NAME};
+use ignis_artifact::machine_path;
 use ignis_artifact::vision::VisionProcessor;
 use ignis_artifact::{ChatMessage, ChatRenderOptions, ContentPart, FrontendSet, MessageContent, Reader, Role};
 use ignis_core::compute::ModelConfig;
@@ -209,7 +210,6 @@ mod embedding_rows;
 
 use embedding_rows::embedding_rows;
 
-const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 const MAX_CONTEXT: u32 = 8192;
 /// Narrower than a canary image's placeholder run, as the failing test's.
 const PREFILL_CHUNK: u32 = 128;
@@ -230,7 +230,7 @@ const DESCRIPTIONS: [(&str, &str); 4] = [
 ];
 
 fn model_dir() -> PathBuf {
-    std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from)
+    machine_path("IGNIS_FLASH_NEXT_DIR")
 }
 
 /// The vision both loads take: the context's envelope, the tower in host

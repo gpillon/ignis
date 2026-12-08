@@ -10,9 +10,11 @@
 #[path = "support/responses.rs"]
 mod responses;
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+
+use ignis_artifact::machine_path;
 
 use ignis_core::{ConcreteScheduler, MockCompute, SchedulerConfig};
 use ignis_server::artifact_template::ArtifactTemplateProvider;
@@ -22,7 +24,7 @@ use serde_json::json;
 
 use responses::{live, next_event, send, socket, terminal, Socket};
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MODEL: &str = "qwen3.8-27b";
 
 /// The terminal event of the response on the default stream.
@@ -37,11 +39,11 @@ async fn ends(socket: &mut Socket) -> serde_json::Value {
 
 #[tokio::test]
 async fn codexs_prewarm_keeps_the_system_block_on_the_real_template() {
-    if !Path::new(ARTIFACT).exists() {
-        eprintln!("skip: {ARTIFACT} does not exist");
+    if !artifact().exists() {
+        eprintln!("skip: {} does not exist", artifact().display());
         return;
     }
-    let reader = ignis_artifact::Reader::open(Path::new(ARTIFACT)).expect("open artifact");
+    let reader = ignis_artifact::Reader::open(&artifact()).expect("open artifact");
     let frontend = ignis_artifact::FrontendSet::from_reader(&reader).expect("frontend set");
     let scheduler = ConcreteScheduler::with_config(
         SchedulerConfig { model: MODEL.into(), ..SchedulerConfig::default() },

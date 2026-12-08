@@ -8,8 +8,8 @@
 //!   and the drops agree with each other within [`TOLERANCE`]. Each load runs
 //!   a short prompt, so its kernels and their lazily loaded modules are in.
 //!
-//! Machine-local: `F:/ai/models/Qwen3.8-Flash-Next-ignis/` (or
-//! `IGNIS_FLASH_NEXT_DIR`). Explicit GPU profile (ADR 0006): outside
+//! Machine-local: the directory
+//! `IGNIS_FLASH_NEXT_DIR` names. Explicit GPU profile (ADR 0006): outside
 //! `IGNIS_GPU_PROFILE=1` a missing artifact or GPU is a skip, under it a
 //! failure. Needs ~38 GB of free RAM for the pinned expert pool.
 
@@ -18,18 +18,18 @@
 use std::path::PathBuf;
 
 use ignis_artifact::packer::ARTIFACT_FILE_NAME;
+use ignis_artifact::machine_path;
 use ignis_artifact::{CudaDevice, Device};
 use ignis_core::flash_next::{EngineOptions, FlashNextEngine};
 use ignis_core::gpu_profile;
 
-const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 /// What a drop may leave behind, or another process may take meanwhile:
 /// a load holds tens of GB, a leak of any of its buffers is far above it.
 const TOLERANCE: u64 = 256 << 20;
 const LOADS: usize = 3;
 
 fn model_dir() -> PathBuf {
-    std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from)
+    machine_path("IGNIS_FLASH_NEXT_DIR")
 }
 
 fn mib(bytes: i64) -> f64 {

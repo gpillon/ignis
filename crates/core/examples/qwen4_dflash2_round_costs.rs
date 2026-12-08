@@ -34,7 +34,7 @@
 //! lanes, window): the rows, the rounds counted (those all the lanes ran at
 //! that window), their mean and median in ms, and the tokens a lane a round.
 //! Machine-local: the directory `IGNIS_QWEN4_DIR` names
-//! (`make`: `F:/ai/models/Qwen4-35B-A3B-ignis/`), the drafter's container
+//!, the drafter's container
 //! beside the main one; needs the GPU lock, and a card no other work shares
 //! for the times to mean anything.
 

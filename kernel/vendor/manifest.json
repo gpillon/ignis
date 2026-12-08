@@ -2,8 +2,7 @@
   "reference": {
     "repo": "gpillon/ninfer",
     "branch": "gpillon/coding",
-    "commit": "a00648cb828457986cf5b4b4f712b4cbcd7af0d1",
-    "default_path": "F:/ai/q38/ninfer"
+    "commit": "a00648cb828457986cf5b4b4f712b4cbcd7af0d1"
   },
   "vendor_root": "kernel/vendor",
   "files": [

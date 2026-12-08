@@ -33,9 +33,10 @@
 #![cfg(feature = "cuda")]
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use ignis_artifact::{CudaDevice, FrontendSet, Reader, bind_text_scope_27b, materialize};
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
 use ignis_core::model_load::load_qwen38_27b;
@@ -50,7 +51,7 @@ use ignis_server::decide::{DecideRequest, Evidence, messages_for, prepare};
 use ignis_server::template::{ChatMessage, TemplateProvider};
 use ignis_server::thinking::ThinkingOptions;
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 
 /// Long enough for every authored row's rendered prompt with room to spare;
 /// the longest in the fixture is a few hundred tokens.
@@ -314,11 +315,11 @@ fn typed_option_logits_are_readable_from_one_prefill() {
         .collect();
     assert!(!rows.is_empty(), "the fixture must carry rows");
 
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("the real artifact is absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("the real artifact is absent: {}", path.display())) {
         return;
     }
-    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {ARTIFACT}: {e}"));
+    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", artifact().display()));
     // Two sets: `ArtifactTemplateProvider` takes ownership of one, and the
     // slot verification needs the tokenizer beside it.
     let frontend = FrontendSet::from_reader(&reader).unwrap_or_else(|e| panic!("frontend: {e}"));

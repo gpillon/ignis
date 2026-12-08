@@ -34,6 +34,11 @@ for real once per release, on the owner's machine before the tag
 (`make test-machine-local`, [Cutting a release](releases.md)); their targets
 are listed in `mk/machine-local-tests.txt`, and `cargo test` fails on a test
 that skips and is neither listed there nor exempt with its reason.
+Such a test finds its fixture through the variable `local.mk.example` lists
+for it (`IGNIS_ARTIFACT_27B`, `IGNIS_FLASH_NEXT_DIR`, ...), never through a
+path written in the source: `make` exports the ones your `local.mk` sets
+([Working with make](make.md)), and `cargo test` fails on a source that names one
+machine's path.
 
 `cargo test` also holds two things that are not Rust behaviour:
 

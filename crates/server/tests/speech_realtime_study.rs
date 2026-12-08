@@ -1,6 +1,6 @@
 //! The Realtime route on the real CPU executor, over the owner's 11 dictations (spec speech/03,
 //! GitHub #353, acceptance 5 and 13). `--ignored`: it reads the study disk
-//! (`IGNIS_SPEECH_STUDY`, default `H:/speech-study`) and fails without it, as the executor's
+//! (the directory `IGNIS_SPEECH_STUDY` names) and fails without it, as the executor's
 //! `oracle.rs` does; a leg that skips proves nothing (docs/agents/testing.md).
 //!
 //! Each dictation is fed through `GET /v1/realtime?intent=transcription` at real-time pace (100 ms

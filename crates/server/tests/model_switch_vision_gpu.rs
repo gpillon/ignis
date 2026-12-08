@@ -15,16 +15,16 @@
 //! `flash_next_vision_canary_gpu.rs` holds Flash-Next alone. Run under
 //! `scripts/gpu-profile.ps1` only (`IGNIS_GPU_PROFILE=1`): both artifacts,
 //! Flash-Next's companion, the card exclusively. Machine-local paths: the
-//! 27B at [`ARTIFACT_27B`] (or `IGNIS_ARTIFACT_27B`), Flash-Next under
-//! [`FLASH_NEXT_DIR`] (or `IGNIS_FLASH_NEXT_DIR`, which may name
-//! Qwen4-35B-A3B's directory, GitHub #827: the switch then goes between the
-//! 27B and it, and the copy without a tower lacks its own).
+//! 27B at `IGNIS_ARTIFACT_27B`, Flash-Next under `IGNIS_FLASH_NEXT_DIR`
+//! (which may name Qwen4-35B-A3B's directory, GitHub #827: the switch then
+//! goes between the 27B and it, and the copy without a tower lacks its own).
 
 #![cfg(feature = "cuda")]
 
 use std::path::PathBuf;
 
 use ignis_artifact::packer::sidecar_path;
+use ignis_artifact::machine_path;
 use ignis_core::gpu_profile;
 use serde_json::{json, Value};
 
@@ -34,7 +34,6 @@ mod support;
 use support::live_server::SwitchingLiveServer;
 use support::media::data_uri;
 
-const ARTIFACT_27B: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
 const MODEL_27B: &str = "qwen3.8-27b";
 
 /// `(image, question, the spellings of each needle)`.
@@ -121,7 +120,7 @@ fn answers_all(live: &SwitchingLiveServer, model: &str, wrong: &mut Vec<String>)
 #[ignore = "GPU profile only: the real 27B and Flash-Next artifacts, Flash-Next's companion, and the card exclusively"]
 fn vision_crosses_a_switch_between_the_27b_and_flash_next_and_a_missing_companion_is_a_409() {
     let _ = tracing_subscriber::fmt().with_max_level(tracing::Level::INFO).try_init();
-    let artifact_27b = std::env::var("IGNIS_ARTIFACT_27B").unwrap_or_else(|_| ARTIFACT_27B.to_owned());
+    let artifact_27b = machine_path("IGNIS_ARTIFACT_27B").display().to_string();
     let (dir, flash_next, family) = support::flash_next_program_model();
     let model_flash_next = family.model_id();
     let companion = ignis_core::flash_next_vision::companion_in(&dir);

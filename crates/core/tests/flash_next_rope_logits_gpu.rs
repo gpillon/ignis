@@ -42,8 +42,8 @@
 //! `IGNIS_FLASH_NEXT_LOGITS_CAPTURE` names another capture than the
 //! committed one (its provenance beside it, `<name>.provenance.json`).
 //!
-//! Machine-local: `F:/ai/models/Qwen3.8-Flash-Next-ignis/` (or
-//! `IGNIS_FLASH_NEXT_DIR`). Needs ~38 GB of free RAM for the pinned expert
+//! Machine-local: the directory
+//! `IGNIS_FLASH_NEXT_DIR` names. Needs ~38 GB of free RAM for the pinned expert
 //! pool.
 
 #![cfg(all(feature = "cuda", feature = "logits-capture"))]
@@ -53,19 +53,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use ignis_artifact::machine_path;
 use ignis_core::flash_next::{EngineOptions, FlashNextEngine};
 use ignis_core::residency::ExpertRebalance;
 use ignis_core::{gpu_profile, KvFormat, RopeScaling, Vision, VisionResidency};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 /// Past the indexer's dense threshold (2,051 visible tokens), so the last
 /// chunk's rows select blocks.
 const PROMPT_TOKENS: usize = 2560;
 
 fn model_dir() -> PathBuf {
-    std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from)
+    machine_path("IGNIS_FLASH_NEXT_DIR")
 }
 
 /// The committed capture.

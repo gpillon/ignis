@@ -10,7 +10,9 @@
 //! CPU-only. Skips when the artifact is not at its machine-local path, the
 //! convention `checkpoint_lineage.rs` follows.
 
-use std::path::Path;
+use std::path::PathBuf;
+
+use ignis_artifact::machine_path;
 
 use serde_json::json;
 
@@ -19,14 +21,14 @@ use ignis_server::media::{AcquiredMedia, MediaStats, OMITTED_IMAGE};
 use ignis_server::template::ChatMessage;
 use ignis_server::thinking::ThinkingOptions;
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 
 fn provider_or_skip() -> Option<ArtifactTemplateProvider> {
-    if !Path::new(ARTIFACT).exists() {
-        eprintln!("skip: {ARTIFACT} does not exist");
+    if !artifact().exists() {
+        eprintln!("skip: {} does not exist", artifact().display());
         return None;
     }
-    let reader = ignis_artifact::Reader::open(Path::new(ARTIFACT)).expect("open artifact");
+    let reader = ignis_artifact::Reader::open(&artifact()).expect("open artifact");
     let frontend = ignis_artifact::FrontendSet::from_reader(&reader).expect("frontend set");
     Some(ArtifactTemplateProvider::new(frontend))
 }

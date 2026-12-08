@@ -7,13 +7,14 @@
 //! ADR 0006). Skips when the artifact is not at its machine-local path, the
 //! convention `crates/artifact/tests/real_frontend.rs` sets.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use ignis_artifact::vision::IMAGE_PAD_ID;
+use ignis_artifact::machine_path;
 use ignis_artifact::{FrontendSet, Reader};
 use ignis_bench::ttft::{self, PromptTemplate};
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 
 /// The screenshot `tools/vision-ttft/screenshot.py` draws: 1280x800, on the
 /// processor's 32-pixel grid, so 40x25 merged blocks.
@@ -26,12 +27,12 @@ fn screenshot() -> Vec<u8> {
 
 #[test]
 fn the_screenshot_cell_claims_its_text_plus_a_thousand_vision_tokens() {
-    let path = Path::new(ARTIFACT);
+    let path = &artifact();
     if !path.exists() {
-        eprintln!("skip: {ARTIFACT} does not exist");
+        eprintln!("skip: {} does not exist", artifact().display());
         return;
     }
-    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {ARTIFACT}: {e}"));
+    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", artifact().display()));
     let frontend = FrontendSet::from_reader(&reader).unwrap_or_else(|e| panic!("frontend: {e}"));
     let png = screenshot();
     let question = ttft::DEFAULT_IMAGE_QUESTION;

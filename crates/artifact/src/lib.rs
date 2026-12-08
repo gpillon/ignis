@@ -31,6 +31,7 @@ pub mod flash_next;
 pub mod fp8;
 pub mod frontend;
 pub mod inventory;
+pub mod machine_path;
 pub mod materializer;
 pub mod normalize;
 pub mod nvfp4_27b;
@@ -74,6 +75,7 @@ pub use frontend::{
     MessageContent, ReasoningEffort, Role, ThinkingCapabilities, ToolCall, TokenBytes, Tokenizer,
 };
 pub use writer::{directory_json, ContainerWriter, WriterState};
+pub use machine_path::machine_path;
 pub use materializer::{materialize, MaterializationStats, MaterializedArtifact, TensorView};
 pub use normalize::{normalize_tensor, NormalizedTensor};
 pub use inventory::{

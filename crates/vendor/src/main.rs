@@ -30,8 +30,9 @@ COMMANDS:
 
 OPTIONS:
     --manifest PATH     The manifest (default: kernel/vendor/manifest.json).
-    --reference PATH    The reference checkout (default: the manifest's
-                        default_path, or $IGNIS_NINFER_REFERENCE).
+    --reference PATH    The reference checkout (default:
+                        $IGNIS_NINFER_REFERENCE; verify skips the source
+                        check without one).
     --force-patched     sync: overwrite files that carry a recorded patch,
                         discarding the patch.
     --reason TEXT       record-patch: why the patch exists (required).
@@ -99,11 +100,13 @@ fn vendor_root(manifest_path: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn reference_root(options: &Options, manifest: &Manifest) -> PathBuf {
+/// The reference checkout: `--reference`, else `$IGNIS_NINFER_REFERENCE`, else
+/// a path that names the variable and holds nothing (GitHub #894).
+fn reference_root(options: &Options, _manifest: &Manifest) -> PathBuf {
     options
         .reference
         .clone()
-        .unwrap_or_else(|| PathBuf::from(&manifest.reference.default_path))
+        .unwrap_or_else(|| PathBuf::from("<IGNIS_NINFER_REFERENCE unset>"))
 }
 
 fn print_report(label: &str, report: &vendor::Report) {

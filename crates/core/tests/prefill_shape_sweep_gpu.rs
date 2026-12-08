@@ -24,17 +24,18 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use ignis_artifact::{CudaDevice, FrontendSet, Reader, bind_text_scope_27b, materialize};
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
 use ignis_core::model_load::load_qwen38_27b;
 use ignis_core::seq::{SeqPool, SeqPoolBudget};
 use ignis_core::step::prefill_program;
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const PREFILL_CHUNK: u32 = 1024;
 
 /// (label, max_context_tokens, kv_pool_tokens, slot_count)
@@ -74,8 +75,8 @@ fn token_span(frontend: &FrontendSet, len: usize) -> Vec<i32> {
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn prefill_wall_time_across_the_load_shapes() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

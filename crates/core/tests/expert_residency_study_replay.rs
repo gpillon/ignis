@@ -4,9 +4,9 @@
 //! **Machine-local.** It reads a trace directory in the artifact's layout
 //! (`docs/formats/flash-next-layout.md` §9 and §12: `work/converter.json` with
 //! the K map, the class record bytes and the calibration traffic, and
-//! `traces/<domain>/` as the converter writes them), from
-//! `IGNIS_FLASH_NEXT_TRACES` or, by default, the study proxy
-//! `expert_residency_study_proxy.py` writes in the same layout. Absent, it
+//! `traces/<domain>/` as the converter writes them), from the directory
+//! `IGNIS_FLASH_NEXT_TRACES` names (the converter's, or the study proxy
+//! `expert_residency_study_proxy.py` writes in the same layout). Absent, it
 //! skips: the default suite stays CPU-only and data-free.
 //!
 //! What it measures, at the study's 21.5 GB expert cache split into the
@@ -43,9 +43,7 @@ const CACHE_BYTES: u64 = 21_500_000_000;
 const DECODE_STEPS: usize = 256;
 
 fn root() -> Option<PathBuf> {
-    let path = std::env::var_os("IGNIS_FLASH_NEXT_TRACES")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("F:/ai/models/flash-next-residency-study-proxy"));
+    let path = ignis_artifact::machine_path("IGNIS_FLASH_NEXT_TRACES");
     if path.join("work/converter.json").is_file() && path.join("traces").is_dir() {
         Some(path)
     } else {

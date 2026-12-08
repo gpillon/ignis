@@ -58,6 +58,7 @@ use ignis_artifact::{
     ChatMessage, ChatRenderOptions, ContentPart, CudaDevice, FrontendSet, MessageContent,
     VisionResidency, Reader, Role, bind_model_scope_27b_with, materialize,
 };
+use ignis_artifact::machine_path;
 use ignis_core::attn_tap::{AttnTapCapture, KV_HEADS, with_attn_tap_hq};
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
@@ -72,7 +73,7 @@ use ignis_server::numbers::point_system;
 
 use support::vision_canary::prefill_prompt;
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MAX_CONTEXT: u32 = 20_480;
 const PREFILL_CHUNK: u32 = 1024;
 /// GQA ordinal 0 (backbone layer 3): only GDN layers before it, so its keys
@@ -178,11 +179,11 @@ fn the_consumed_capture_reads_what_hq_attention_read() {
         }
         unreachable!("skip_or_fail panics under the profile");
     };
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("the real artifact is absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("the real artifact is absent: {}", path.display())) {
         return;
     }
-    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {ARTIFACT}: {e}"));
+    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", artifact().display()));
     let frontend = FrontendSet::from_reader(&reader).unwrap_or_else(|e| panic!("frontend: {e}"));
     let processor = frontend.vision_processor().unwrap_or_else(|e| panic!("vision processor: {e}"));
     let tokenizer = frontend.tokenizer();

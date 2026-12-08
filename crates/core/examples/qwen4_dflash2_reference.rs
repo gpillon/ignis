@@ -39,8 +39,7 @@
 //! of the head's BF16 logits with ties toward the smaller id, and the
 //! selector's walk. Bounded host work: `T` threads (default 4).
 //!
-//! Machine-local: the directory `IGNIS_QWEN4_DIR` names (`make`:
-//! `F:/ai/models/Qwen4-35B-A3B-ignis/`), the drafter's container beside the
+//! Machine-local: the directory `IGNIS_QWEN4_DIR` names, the drafter's container beside the
 //! main one. No GPU, and no `cuda` feature: the oracle is host work only.
 
 use std::collections::{BTreeMap, BTreeSet};

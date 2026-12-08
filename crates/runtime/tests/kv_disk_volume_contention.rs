@@ -29,13 +29,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ignis_artifact::flash_next::{self, FlashNextGeometry};
+use ignis_artifact::machine_path;
 use ignis_artifact::packer::ARTIFACT_FILE_NAME;
 use ignis_artifact::{AlignedBuffer, DirectWriter, Reader};
 use ignis_core::compute::{ModelConfig, ModelFamily};
 use ignis_core::ngram_table::{GatherGate, NgramTable, NgramTableOptions};
 use ignis_runtime::kv_disk::{Bytes, IoThreads, Job, Ticket, WINDOW_BYTES};
 
-const FLASH_NEXT_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 const CHUNK_TOKENS: u32 = 8192;
 const CHUNKS: u32 = 6;
 const BLOB_WINDOWS: usize = 32;
@@ -139,7 +139,7 @@ fn median(v: &[f64]) -> f64 {
 #[test]
 #[ignore = "machine-local: the Flash-Next artifact and its volume, ~2 min"]
 fn kv_disk_writes_beside_uncovered_ngram_gathers_on_one_volume() {
-    let artifact_dir = std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(FLASH_NEXT_DIR), PathBuf::from);
+    let artifact_dir = machine_path("IGNIS_FLASH_NEXT_DIR");
     let path = artifact_dir.join(ARTIFACT_FILE_NAME);
     if !path.exists() {
         eprintln!("skipped: no Flash-Next artifact at {}", path.display());

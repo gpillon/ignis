@@ -26,20 +26,21 @@ use std::path::{Path, PathBuf};
 use ignis_artifact::{
     ChatMessage, ChatRenderOptions, ChatTemplate, FrontendSet, Reader, Role,
 };
+use ignis_artifact::machine_path;
 use serde_json::Value;
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/chat_render")
 }
 
 fn frontend_or_skip() -> Option<FrontendSet> {
-    if !Path::new(ARTIFACT).exists() {
-        eprintln!("skip: {ARTIFACT} does not exist");
+    if !artifact().exists() {
+        eprintln!("skip: {} does not exist", artifact().display());
         return None;
     }
-    let reader = Reader::open(Path::new(ARTIFACT)).expect("open artifact");
+    let reader = Reader::open(&artifact()).expect("open artifact");
     Some(FrontendSet::from_reader(&reader).expect("frontend set"))
 }
 

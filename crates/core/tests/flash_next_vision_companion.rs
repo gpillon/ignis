@@ -4,24 +4,23 @@
 //! plan and the VRAM plan charge for it.
 //!
 //! Machine-local, as `crates/artifact/tests/flash_next_artifact.rs` is: it
-//! skips when `F:/ai/models/Qwen3.8-Flash-Next-ignis/` (or
-//! `IGNIS_FLASH_NEXT_DIR`) holds no companion. Seconds: nothing here reads
+//! skips when the directory
+//! `IGNIS_FLASH_NEXT_DIR` names holds no companion. Seconds: nothing here reads
 //! the tower's payload or the main container's.
 
 use std::path::PathBuf;
 
 use ignis_artifact::flash_next::FlashNextGeometry;
+use ignis_artifact::machine_path;
 use ignis_artifact::packer::ARTIFACT_FILE_NAME;
 use ignis_artifact::{Reader, VisionResidency};
 use ignis_core::compute::{ModelConfig, ModelFamily};
 use ignis_core::flash_next_vision::{companion_in, Companion};
 
-const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
-
 /// The model directory, when it holds the main container and its vision
 /// companion; `None`, with the reason printed, otherwise.
 fn model_dir() -> Option<PathBuf> {
-    let dir = std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from);
+    let dir = machine_path("IGNIS_FLASH_NEXT_DIR");
     for path in [dir.join(ARTIFACT_FILE_NAME), companion_in(&dir)] {
         if !path.exists() {
             eprintln!("skip: {} does not exist", path.display());

@@ -21,11 +21,12 @@
 //! ignis call-site flag. They are asserted here too, so a future change that
 //! swaps one convention for the other is caught.
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::Reader;
+use ignis_artifact::machine_path;
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 
 fn weights(reader: &Reader, name: &str) -> Vec<f64> {
     reader
@@ -43,9 +44,9 @@ fn mean(values: &[f64]) -> f64 {
 
 #[test]
 fn hidden_width_norms_are_stored_in_unit_offset_form() {
-    let path = Path::new(ARTIFACT);
+    let path = &artifact();
     if !path.exists() {
-        eprintln!("skip: {ARTIFACT} does not exist");
+        eprintln!("skip: {} does not exist", artifact().display());
         return;
     }
     let reader = Reader::open(path).expect("open real artifact");
@@ -94,9 +95,9 @@ fn hidden_width_norms_are_stored_in_unit_offset_form() {
 
 #[test]
 fn fused_op_norms_keep_their_vendored_conventions() {
-    let path = Path::new(ARTIFACT);
+    let path = &artifact();
     if !path.exists() {
-        eprintln!("skip: {ARTIFACT} does not exist");
+        eprintln!("skip: {} does not exist", artifact().display());
         return;
     }
     let reader = Reader::open(path).expect("open real artifact");

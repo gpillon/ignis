@@ -14,10 +14,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use ignis_artifact::flash_next::{self, expert_name, FlashNextGeometry, Projection, TrellisK};
+use ignis_artifact::machine_path;
 use ignis_artifact::packer::{pack, PackOptions, PackOutcome};
 use ignis_artifact::{Object, Reader, StorageLayout};
 
-const PYTHON: &str = "F:/ai/ngram-venv/Scripts/python.exe";
+fn python() -> PathBuf { machine_path("IGNIS_FLASH_NEXT_PYTHON") }
 
 /// A scratch directory removed on drop.
 struct Scratch(PathBuf);
@@ -85,14 +86,14 @@ fn the_converters_reduced_tree_packs_and_binds() {
 
 #[test]
 fn the_converters_python_fixture_tree_packs_and_reads() {
-    if !Path::new(PYTHON).exists() {
-        eprintln!("skip: {PYTHON} does not exist");
+    if !python().exists() {
+        eprintln!("skip: {} does not exist", python().display());
         return;
     }
     let tool = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/flash-next-converter");
     let scratch = Scratch(std::env::temp_dir().join(format!("ignis-converter-fixture-{}", std::process::id())));
     let _ = std::fs::remove_dir_all(&scratch.0);
-    let output = Command::new(PYTHON)
+    let output = Command::new(python())
         .current_dir(&tool)
         .env("CUDA_VISIBLE_DEVICES", "")
         .arg("convert.py")

@@ -1,5 +1,5 @@
 //! Flash-Next's MoE ops on the real artifact (spec flash-next/02, Acceptance 2 and 4,
-//! GitHub #300), machine-local: `F:/ai/models/Qwen3.8-Flash-Next-ignis/`, written by the
+//! GitHub #300), machine-local: the directory `IGNIS_FLASH_NEXT_DIR` names, written by the
 //! converter and the packer (spec 01).
 //!
 //! - **Full-shape decode.** Expert projections of every K class at three depths, read from the
@@ -40,15 +40,14 @@
 
 use std::collections::BTreeSet;
 use std::os::raw::c_void;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use ignis_artifact::flash_next::{self, FlashNextGeometry, FlashNextPlan, Projection};
+use ignis_artifact::machine_path;
 use ignis_artifact::packer::ARTIFACT_FILE_NAME;
 use ignis_artifact::{CudaDevice, Device, DeviceBuffer, Reader};
 use ignis_core::gpu_profile;
 use ignis_core::moe::{self, MoeGeometry, MoeSlot, MoeWorkspace};
-
-const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 const BLOCK_REL_L2: f64 = 1.5e-2;
 const ROUTES_REL_L2: f64 = 2e-4;
 const ROUTES_REL_MAX: f64 = 1e-3;
@@ -66,7 +65,7 @@ struct Artifact {
 /// The artifact, with every reference file a test needs present, or `None` after the profile's
 /// verdict.
 fn artifact(needs: &[String]) -> Option<Artifact> {
-    let dir = Path::new(MODEL_DIR);
+    let dir = &machine_path("IGNIS_FLASH_NEXT_DIR");
     let path = dir.join(ARTIFACT_FILE_NAME);
     for need in std::iter::once(path.clone()).chain(needs.iter().map(|n| dir.join(n))) {
         if !need.exists() {
@@ -181,7 +180,7 @@ fn record<'a>(a: &'a Artifact, layer: usize, expert: usize, projection: Projecti
 fn full_shape_decode_matches_the_converters_reconstruct_checksums() {
     let Some(a) = artifact(&["references/trellis_checksums.json".to_string()]) else { return };
     let Some(mut dev) = device() else { return };
-    let text = std::fs::read_to_string(Path::new(MODEL_DIR).join("references/trellis_checksums.json")).unwrap();
+    let text = std::fs::read_to_string(machine_path("IGNIS_FLASH_NEXT_DIR").join("references/trellis_checksums.json")).unwrap();
     let entries: Vec<serde_json::Value> = match serde_json::from_str::<serde_json::Value>(&text).unwrap() {
         serde_json::Value::Array(v) => v,
         other => other["entries"].as_array().expect("a list of checksum entries").clone(),
@@ -352,7 +351,7 @@ fn whole_block_matches_recorded_activations_at_three_depths() {
     let Some(a) = artifact(&needs) else { return };
     let Some(mut dev) = device() else { return };
     for layer in LAYERS {
-        let dir: PathBuf = Path::new(MODEL_DIR).join(format!("references/moe_block/L{layer:02}"));
+        let dir: PathBuf = machine_path("IGNIS_FLASH_NEXT_DIR").join(format!("references/moe_block/L{layer:02}"));
         let read = |f: &str| std::fs::read(dir.join(f)).unwrap_or_else(|e| panic!("{}: {e}", dir.join(f).display()));
         let x_bytes = read("x.bf16");
         let tokens = x_bytes.len() / (2 * H);
@@ -466,7 +465,7 @@ fn decode_kernels_agree_on_real_weights() {
         }
     };
     for layer in LAYERS {
-        let dir: PathBuf = Path::new(MODEL_DIR).join(format!("references/moe_block/L{layer:02}"));
+        let dir: PathBuf = machine_path("IGNIS_FLASH_NEXT_DIR").join(format!("references/moe_block/L{layer:02}"));
         let read = |f: &str| std::fs::read(dir.join(f)).unwrap_or_else(|e| panic!("{}: {e}", dir.join(f).display()));
         let x_bytes = read("x.bf16");
         let rec_ids = i32s(&read("ids.i32"));

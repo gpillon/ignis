@@ -34,30 +34,58 @@
 # LOG_LEVEL ?= debug
 
 # The paths only this machine knows (MACHINE_PATHS in mk/config.mk). None has
-# a default: a target that needs one nobody set fails, naming it. Each one set
-# is exported to every recipe, where the machine-local tests and the examples
-# read it; one left unset leaves each test its own fallback. Forward slashes
-# on Windows too (D:/models/...).
+# a default, here or in any test, example or tool (GitHub #894): a target that
+# needs one nobody set fails, naming it, and a test that reads one unset skips,
+# or fails under the GPU profile, whose preflight names the ones it needs
+# before it takes the card. Each one set is exported to every recipe, where the
+# tests, the examples and the tools read it. Forward slashes on Windows too
+# (D:/models/...). A run's own options (an output directory, an extra
+# reference: IGNIS_TOWER_OUT, IGNIS_KV_DISK_TEST_DIR, ...) are not listed:
+# they are set for that run.
 #
-# Flash-Next's model directory: MODEL=flash-next's artifact, and its tests'.
+# Flash-Next's model directory: MODEL=flash-next's artifact, its tests' and
+# the converter's output (tools/flash-next-converter).
 # IGNIS_FLASH_NEXT_DIR ?= /path/to/models/Qwen3.8-Flash-Next-ignis
 # The image model's artifact (MODEL=image's and its tests'), and its tests'
-# oracle and free-run references.
+# oracle, free-run references, the kernel's Q/K/V dump, the pinned
+# checkpoint's Hugging Face snapshot (the recorder's tests) and the Python the
+# image converter's tests run.
 # IGNIS_IMAGE_ARTIFACT ?= /path/to/models/ignis-image-2.1-turbo/ignis_image_2_1_turbo-v2.ninfer
 # IGNIS_IMAGE_ORACLE ?= /path/to/models/ignis-image-2.1-turbo/oracle
 # IGNIS_IMAGE_FREERUN ?= /path/to/models/ignis-image-2.1-turbo/freerun
+# IGNIS_IMAGE_QKV_PROBE ?= /path/to/models/ignis-image-2.1-turbo/qkv-probe
+# IGNIS_IMAGE_SNAPSHOT ?= /path/to/hf/models--Qwen--Qwen-Image-2.1-Turbo/snapshots/<revision>
+# IGNIS_IMAGE_PYTHON ?= /path/to/venvs/ignis-image/Scripts/python.exe
 # Qwen4-35B-A3B's model directory, for its tests and examples
 # (MODEL=qwen4-35b-a3b takes ARTIFACT=<path> on the command line).
 # IGNIS_QWEN4_DIR ?= /path/to/models/Qwen4-35B-A3B-ignis
-# The 27B artifact the 27B's GPU tests load.
+# The 27B's artifacts its GPU tests load: the NVFP4 one, the 16 GB trellis
+# (sc30) and the 12 GB trellis (ig28).
 # IGNIS_ARTIFACT_27B ?= /path/to/models/qwen3_8_27b_nvfp4full-v2.ninfer
+# IGNIS_ARTIFACT_27B_16G ?= /path/to/models/qwen3_8_27b_trellis_sc30-v2.ninfer
+# IGNIS_ARTIFACT_27B_12G ?= /path/to/models/qwen3_8_27b_trellis_ig28-v2.ninfer
 # Test fixtures: the out-of-domain chunks Flash-Next's reference tests take
-# their questions from, its expert-residency traces, Qwen4-35B-A3B's prompt
-# token dumps (the examples), the speech study's disk (models, clips,
+# their questions from, its expert-residency traces, a converter dry run's
+# record, Qwen4-35B-A3B's prompt token dumps (#813's taps) and the DFlash2
+# reference drafts read on them, the speech study's disk (models, clips,
 # dictations).
 # IGNIS_FLASH_NEXT_CHUNKS ?= /path/to/fixtures/flash-next/chunks.json
 # IGNIS_FLASH_NEXT_TRACES ?= /path/to/fixtures/flash-next-residency-study-proxy
+# IGNIS_FLASH_NEXT_DRY_RUN ?= /path/to/fixtures/fn-dryrun-report
 # IGNIS_QWEN4_TEXTS ?= /path/to/fixtures/qwen4-taps
+# IGNIS_QWEN4_DFLASH2_REFERENCE ?= /path/to/fixtures/qwen4-dflash2/fp64-oracle.json
 # IGNIS_SPEECH_STUDY ?= /path/to/fixtures/speech-study
+# The reference engine's checkout (ninfer, at the commit kernel/vendor pins):
+# the vendoring tool's source check, the converters' comparisons and the
+# bench corpus a needle test reads.
+# IGNIS_NINFER_REFERENCE ?= /path/to/src/ninfer
+# The Python the Flash-Next converter's own tests run (CPU only).
+# IGNIS_FLASH_NEXT_PYTHON ?= /path/to/venvs/ngram/Scripts/python.exe
+# The tools' inputs: the directory the Hugging Face BF16 checkpoints sit in,
+# one directory each (Qwen3.8-27B, ...), the one the KLD gate scores against,
+# and the 27B's tokenizer.json.
+# IGNIS_CHECKPOINTS ?= /path/to/checkpoints
+# IGNIS_KLD_CKPT ?= /path/to/checkpoints/Qwen3.8-27B
+# IGNIS_27B_TOKENIZER ?= /path/to/models/Qwen3.8-27B/tokenizer.json
 # Where kernel/build.ps1 finds ninja.exe when it is not on PATH (Windows).
 # IGNIS_NINJA_DIR ?= /path/to/tools/ninja

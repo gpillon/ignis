@@ -9,10 +9,11 @@
 //!   else and run everywhere.
 //! - The token checks need the artifact's tokenizer, and the oracle checks
 //!   spec 01's recordings: machine-local, they skip when absent
-//!   (`$IGNIS_IMAGE_ARTIFACT`, `$IGNIS_IMAGE_ORACLE`, else the owner's layout).
+//!   (`$IGNIS_IMAGE_ARTIFACT`, `$IGNIS_IMAGE_ORACLE`).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+use ignis_artifact::machine_path;
 use serde_json::Value as JsonValue;
 use sha2::{Digest, Sha256};
 
@@ -23,10 +24,6 @@ use ignis_server::image_encoder_input::{mrope_positions, on_white, ConditionImag
 fn fixture() -> JsonValue {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/image_encoder_input.json");
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
-}
-
-fn machine_local(var: &str, default: &str) -> PathBuf {
-    PathBuf::from(std::env::var(var).ok().filter(|s| !s.is_empty()).unwrap_or_else(|| default.to_string()))
 }
 
 /// The recipe's `pattern`: r = 3x + 5y, g = 7x + 2y + 85, b = xy + 170,
@@ -129,7 +126,7 @@ fn mrope_positions_are_transformers() {
 }
 
 fn frontend() -> Option<EncoderFrontend> {
-    let path = machine_local("IGNIS_IMAGE_ARTIFACT", "F:/ai/models/ignis-image-2.1-turbo/ignis_image_2_1_turbo-v2.ninfer");
+    let path = machine_path("IGNIS_IMAGE_ARTIFACT");
     if !path.exists() {
         eprintln!("SKIP: {} (the image artifact) is not here", path.display());
         return None;
@@ -195,7 +192,7 @@ fn f32s(bytes: &[u8]) -> Vec<f32> {
 /// is exact: `2 · (u / 255) − 1` of the recovered bytes is the recording.
 #[test]
 fn the_oracle_cases_are_reproduced_exactly() {
-    let oracle = machine_local("IGNIS_IMAGE_ORACLE", "F:/ai/models/ignis-image-2.1-turbo/oracle");
+    let oracle = machine_path("IGNIS_IMAGE_ORACLE");
     if !oracle.join("edit/case.json").exists() {
         eprintln!("SKIP: {} (spec 01's recordings) is not here", oracle.display());
         return;

@@ -21,7 +21,7 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -31,13 +31,14 @@ use serde_json::{Value as JsonValue, json};
 use tower::ServiceExt;
 
 use ignis_artifact::{FrontendSet, Reader};
+use ignis_artifact::machine_path;
 use ignis_core::gpu_profile;
 use ignis_server::Server;
 use ignis_server::engine::Engine;
 use ignis_server::runtime::{EngineShape, cuda_scheduler};
 use ignis_server::telemetry::SystemClock;
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MODEL: &str = "qwen3.8-27b";
 
 /// A live server over the real GPU-backed scheduler, text only, at the
@@ -64,8 +65,8 @@ impl Drop for Harness {
 }
 
 fn harness() -> Option<Harness> {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return None;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

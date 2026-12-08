@@ -16,9 +16,10 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{CudaDevice, FrontendSet, Reader, bind_text_scope_27b, materialize};
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
 use ignis_core::model_load::{load_qwen38_27b, Model};
@@ -27,7 +28,7 @@ use ignis_core::step::{ComputePolicy, PrefillRoute, prefill_program_with_policy}
 
 use ignis_bench::oracle::{G1_AGREEMENT_FLOOR, meets_g1_floor, score_teacher_forced};
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 /// Same 8K span the self-oracle test warms over (the spec of
 /// GitHub #63): eight [1,024-token] traversals of the chunked
 /// route, which is where the A4 multi-token kernels actually engage.
@@ -118,8 +119,8 @@ fn run_policy(
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn a4_route_agrees_with_a16_route_on_the_same_prompt() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

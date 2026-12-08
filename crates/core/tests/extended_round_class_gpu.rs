@@ -159,9 +159,7 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
-
-use ignis_artifact::{bind_model_scope_27b_with, materialize, CudaDevice, FrontendSet, Reader};
+use ignis_artifact::{bind_model_scope_27b_with, machine_path, materialize, CudaDevice, FrontendSet, Reader};
 use ignis_core::compute::ModelConfig;
 use ignis_core::dflash2_readout;
 use ignis_core::gpu_profile;
@@ -325,8 +323,8 @@ const EXTENDED_VS_BASE_LOG_PROB_NATS: f64 = logit_drift::MEAN_LOG_PROB_NATS;
 /// outside a right pair's margins above.
 const CONTROL_MARGIN: f32 = 2.0;
 
-/// One body the class is held on: its artifact and the exception weights it
-/// loads under.
+/// One body the class is held on: the variable that names its artifact
+/// ([`machine_path`]) and the exception weights it loads under.
 struct Cell {
     name: &'static str,
     artifact: &'static str,
@@ -349,10 +347,10 @@ enum MixedRows {
 }
 
 /// The NVFP4 body the RTX 5090 profile serves, under FP8 exception weights.
-const NVFP4: Cell = Cell { name: "nvfp4", artifact: "F:/ai/q38/ninfer-models/qwen3_8_27b_nvfp4full-v2.ninfer", exceptions: ExceptionWeights::Fp8, mixed: MixedRows::Class };
+const NVFP4: Cell = Cell { name: "nvfp4", artifact: "IGNIS_ARTIFACT_27B", exceptions: ExceptionWeights::Fp8, mixed: MixedRows::Class };
 /// #695: the trellis body the 16 GB and 24 GB profiles load (the `sc30`
 /// artifact), which holds no BF16 exception tensor: `bf16` is its own.
-const TRELLIS: Cell = Cell { name: "trellis", artifact: "F:/ai/q38/ninfer-models/qwen3_8_27b_trellis_sc30-v2.ninfer", exceptions: ExceptionWeights::Bf16, mixed: MixedRows::Uniform };
+const TRELLIS: Cell = Cell { name: "trellis", artifact: "IGNIS_ARTIFACT_27B_16G", exceptions: ExceptionWeights::Bf16, mixed: MixedRows::Uniform };
 
 /// The load: the widest DFlash2 window, at the served lanes, prefill chunk and
 /// context. The context is the envelope the rounds' attention splits by, so it
@@ -922,8 +920,8 @@ fn on_the_trellis_body_an_extended_rounds_rows_are_the_base_rounds_class() {
 }
 
 fn hold_the_class(cell: &Cell) {
-    let file = cell.artifact;
-    let path = Path::new(file);
+    let path = &machine_path(cell.artifact);
+    let file = path.display();
     if !path.exists() && gpu_profile::skip_or_fail(&format!("{}: artifact absent: {file}", cell.name)) {
         return;
     }

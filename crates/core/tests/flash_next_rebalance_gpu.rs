@@ -7,8 +7,8 @@
 //! moved extents and the fixed one none, so the comparison crossed transfers
 //! and their relocation copies.
 //!
-//! Machine-local: `F:/ai/models/Qwen3.8-Flash-Next-ignis/` (or
-//! `IGNIS_FLASH_NEXT_DIR`). Explicit GPU profile (ADR 0006): outside
+//! Machine-local: the directory
+//! `IGNIS_FLASH_NEXT_DIR` names. Explicit GPU profile (ADR 0006): outside
 //! `IGNIS_GPU_PROFILE=1` a missing artifact or GPU is a skip, under it a
 //! failure. Two loads one after the other, each needing ~38 GB of free RAM
 //! for its pinned expert pool.
@@ -19,12 +19,12 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use ignis_artifact::packer::ARTIFACT_FILE_NAME;
+use ignis_artifact::machine_path;
 use ignis_core::flash_next::{EngineOptions, FlashNextEngine};
 use ignis_core::gpu_profile;
 use ignis_core::residency::ExpertRebalance;
 use sha2::{Digest, Sha256};
 
-const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 const GENERATED: usize = 128;
 
 /// A check every decode round, the config's default extent, the smallest
@@ -34,7 +34,7 @@ const EVERY_ROUND: ExpertRebalance =
     ExpertRebalance { period_rounds: 1, extent_bytes: 64 << 20, ratio_permille: 1000, min_gain_permille: 0 };
 
 fn model_dir() -> PathBuf {
-    std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from)
+    machine_path("IGNIS_FLASH_NEXT_DIR")
 }
 
 /// Arbitrary ids, as `flash_next_pinned_gpu.rs` prompts the engine.

@@ -21,7 +21,7 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,6 +30,7 @@ use axum::http::Request;
 use tower::ServiceExt;
 
 use ignis_artifact::{CudaDevice, FrontendSet, Reader};
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelFamily;
 use ignis_core::gpu_profile;
 use ignis_core::{KvFormat, KvGeometry, VramMode, VramPlanError};
@@ -40,7 +41,7 @@ use ignis_server::runtime::{EngineShape, Qwen27bLoadError, qwen27b_load};
 use ignis_server::telemetry::SystemClock;
 use tracing_subscriber::layer::SubscriberExt;
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact_path() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MODEL: &str = "qwen3.8-27b";
 
 /// The options of a start with `flags`, fitted to the 27B.
@@ -71,8 +72,8 @@ fn page_bytes() -> u64 {
 /// The artifact's EOS and frontend, or `None` where the profile allows a
 /// skip.
 fn artifact() -> Option<(u32, FrontendSet)> {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact_path();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return None;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));
@@ -86,7 +87,7 @@ fn artifact() -> Option<(u32, FrontendSet)> {
 /// profile allows a skip (no GPU, or a card too busy for even that plan).
 fn needed_bytes(shape: EngineShape, eos: u32) -> Option<u64> {
     let refused = EngineShape { vram: explicit(1 << 30), adaptable: Adaptable::NONE, ..shape };
-    match qwen27b_load(Path::new(ARTIFACT), MODEL.into(), eos, refused, None, &Default::default()) {
+    match qwen27b_load(&artifact_path(), MODEL.into(), eos, refused, None, &Default::default()) {
         Ok(_) => panic!("a 1 GiB budget holds no 27B"),
         Err(Qwen27bLoadError::VramPlan(StartRefusal {
             error: VramPlanError::BelowMinimum { needed_bytes, .. },
@@ -163,7 +164,7 @@ impl Drop for Harness {
 /// Load `shape`, capturing the plan event its load logs. `None` where the
 /// profile allows a skip.
 fn harness(shape: EngineShape, eos: u32, frontend: FrontendSet) -> Option<Harness> {
-    let (loaded, events) = captured(|| qwen27b_load(Path::new(ARTIFACT), MODEL.into(), eos, shape, None, &Default::default()));
+    let (loaded, events) = captured(|| qwen27b_load(&artifact_path(), MODEL.into(), eos, shape, None, &Default::default()));
     let (scheduler, _reservations, kept, steps) = match loaded {
         Ok(loaded) => loaded,
         Err(e) => {
@@ -326,7 +327,7 @@ async fn the_16gb_profile_runs_two_lanes_and_says_its_draft_head_auto_is_full() 
     let mut flags = profile.to_vec();
     flags.extend(["--vram-budget-bytes", budget.as_str()]);
     let options = ignis_server::config::Config { model: MODEL.to_owned(), model_named: true, ..the_27b(&flags) };
-    let (loaded, events) = captured(|| ignis_server::load::prepare_model(&options, Path::new(ARTIFACT)).and_then(ignis_server::load::load_model));
+    let (loaded, events) = captured(|| ignis_server::load::prepare_model(&options, &artifact_path()).and_then(ignis_server::load::load_model));
     let loaded = match loaded {
         Ok(loaded) => loaded,
         Err(e) => {

@@ -15,9 +15,10 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{CudaDevice, FrontendSet, Reader, bind_text_scope_27b, materialize};
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
 use ignis_core::model_load::{Model, load_qwen38_27b_with_decode_lanes};
@@ -25,7 +26,7 @@ use ignis_core::seq::{SeqPool, SeqPoolBudget};
 use ignis_core::step::{decode_program_batch, prefill_program};
 use ignis_core::{KvFormat, PrefillAttention, PrefillLinear, RopeScaling};
 
-const TRELLIS: &str = "F:/ai/models/Qwen3.8-27B-trellis-3bpw-ignis/qwen3_8_27b_trellis_sc30-v2.ninfer";
+fn trellis() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B_16G") }
 /// The profiles' prefill chunk, and the solo width `auto` tries first.
 const CHUNK: u32 = 2048;
 const SOLO: u32 = 8192;
@@ -83,8 +84,8 @@ fn prefill_at_the_chunk(model: &Model, pool: &SeqPool, span: &[i32], vocab: usiz
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn the_prefill_chunk_runs_bit_identically_under_a_solo_width_reservation() {
-    let path = Path::new(TRELLIS);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {TRELLIS}")) {
+    let path = &trellis();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

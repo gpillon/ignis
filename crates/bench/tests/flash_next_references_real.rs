@@ -1,9 +1,10 @@
 //! The converter's real reference recordings read by Flash-Next's
 //! acceptance scorers (spec flash-next/04 acceptance 4-6 and 8), CPU only.
-//! Machine-local: each test skips with a note while
-//! `F:/ai/models/Qwen3.8-Flash-Next-ignis/references` does not exist (the
-//! conversion writes it at its end); `IGNIS_FLASH_NEXT_DIR` and
-//! `IGNIS_FLASH_NEXT_CHUNKS` point elsewhere.
+//! Machine-local: each test skips with a note while the `references`
+//! directory of the model directory `IGNIS_FLASH_NEXT_DIR` names does not
+//! exist (the conversion writes it at its end); the MMLU questions come from
+//! the chunks `IGNIS_FLASH_NEXT_CHUNKS` names, and the dry run's record from
+//! the directory `IGNIS_FLASH_NEXT_DRY_RUN` names.
 //!
 //! The quantized stream stands in for the engine. What the set stores
 //! settles exactly: each domain's top-1, the 281 MMLU answers of both
@@ -18,17 +19,15 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use ignis_artifact::packer::{ARTIFACT_FILE_NAME, sidecar_path};
+use ignis_artifact::machine_path;
 use ignis_bench::flash_next::kld;
 use ignis_bench::flash_next::mmlu::{self, MmluSet};
 use ignis_bench::flash_next::references::{ConverterRecord, DomainFigures, ReferenceSet};
 use ignis_bench::flash_next::{RowSink, SpanLogits, g1};
 use ignis_bench::oracle::Fixture;
 
-const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
-const CHUNKS: &str = "F:/ai/opencode/inference/.scratch/flash-next-compression-2026-10-03/real/ood/chunks.json";
-
 fn model_dir() -> PathBuf {
-    std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from)
+    machine_path("IGNIS_FLASH_NEXT_DIR")
 }
 
 /// The references directory, or `None` (with a note) while it is missing.
@@ -110,7 +109,7 @@ fn the_stored_mmlu_answers_reproduce_the_converters_accuracies_and_mcnemar() {
     let Some(refs) = references() else { return };
     let record = record();
     let set = ReferenceSet::read(&refs.join("test2048")).unwrap();
-    let chunks = std::env::var_os("IGNIS_FLASH_NEXT_CHUNKS").map_or_else(|| PathBuf::from(CHUNKS), PathBuf::from);
+    let chunks = machine_path("IGNIS_FLASH_NEXT_CHUNKS");
     let questions = MmluSet::from_chunks(&chunks, &set).unwrap();
     assert_eq!(questions.questions.len(), record.mmlu.n, "questions");
     let bf16 = questions.stored_answers(&set, false).unwrap();
@@ -190,7 +189,7 @@ fn the_g1_column_is_the_canary_sets_quantized_argmax_at_the_rows_the_run_reads()
 fn the_converters_dry_run_record_and_g1_fixture_parse() {
     // The converter's real JSON shapes (a 2-layer dry run kept its record and
     // fixture): extra keys, nulls and the fixture's canary_source_model.
-    let dir = std::path::Path::new("F:/ai/models/fn-dryrun-report");
+    let dir = machine_path("IGNIS_FLASH_NEXT_DRY_RUN");
     if !dir.join("run2").join("converter.json").exists() {
         eprintln!("skip: {} holds no dry-run record", dir.display());
         return;

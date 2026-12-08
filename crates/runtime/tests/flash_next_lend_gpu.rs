@@ -17,17 +17,16 @@
 //! cargo test -p ignis-runtime --features cuda --test flash_next_lend_gpu -- --ignored --nocapture
 //! ```
 //!
-//! Machine-local: `F:/ai/models/Qwen3.8-Flash-Next-ignis/` with its vision
-//! companion (or `IGNIS_FLASH_NEXT_DIR`). Explicit GPU profile (ADR 0006):
+//! Machine-local: the directory `IGNIS_FLASH_NEXT_DIR` names with its vision
+//! companion. Explicit GPU profile (ADR 0006):
 //! outside `IGNIS_GPU_PROFILE=1` a missing artifact or GPU is a skip, under it
 //! a failure. Needs ~40 GB of free RAM: the pinned expert pool, the tower and
 //! the embedding pool.
 
 #![cfg(feature = "cuda")]
 
-use std::path::PathBuf;
-
 use ignis_artifact::packer::ARTIFACT_FILE_NAME;
+use ignis_artifact::machine_path;
 use ignis_artifact::vision::PATCH_FEATURES;
 use ignis_core::flash_next::EngineOptions;
 use ignis_core::gpu_profile;
@@ -36,7 +35,6 @@ use ignis_core::vision::{Grid, MediaItem, TokenSpan};
 use ignis_core::{DecodeParams, Vision, VisionResidency};
 use ignis_runtime::{DecodeLane, FlashNextLeaf, FlashNextModel, FlashNextSequence, StepLeaf};
 
-const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 const MAX_CONTEXT: u32 = 4096;
 const PROMPT: usize = 300;
 /// The image's merged grid side: 256 tokens.
@@ -80,7 +78,7 @@ fn round(leaf: &FlashNextLeaf, model: &FlashNextModel, seq: &mut FlashNextSequen
 #[test]
 #[ignore = "GPU profile only: the real Flash-Next artifact"]
 fn the_leaf_lends_at_a_round_and_hands_back_before_a_prefill_and_an_encode() {
-    let dir = std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from);
+    let dir = machine_path("IGNIS_FLASH_NEXT_DIR");
     let path = dir.join(ARTIFACT_FILE_NAME);
     if !path.exists() {
         gpu_profile::skip_or_fail(&format!("no Flash-Next artifact at {}", path.display()));

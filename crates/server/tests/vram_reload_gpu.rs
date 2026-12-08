@@ -25,7 +25,7 @@
 //! charges again (GitHub #700). The test prints the measured context, the add-back and where
 //! it came from, and both loads' pages, on every OS. Run under
 //! `scripts/gpu-profile.ps1` only (`IGNIS_GPU_PROFILE=1`). Machine-local path:
-//! the 27B at [`ARTIFACT_27B`] (or `IGNIS_ARTIFACT_27B`).
+//! the 27B at `IGNIS_ARTIFACT_27B`.
 //!
 //! GitHub #687: then, in the same process, a two-shape load (DFlash2 at 15
 //! drafts) and its reload. Its extended round shape leaves state of its own
@@ -49,9 +49,9 @@
 use std::path::Path;
 
 use ignis_artifact::CudaDevice;
+use ignis_artifact::machine_path;
 use ignis_core::gpu_profile;
 
-const ARTIFACT_27B: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
 const MODEL_27B: &str = "qwen3.8-27b";
 
 /// The two-shape load's draft window (GitHub #687).
@@ -201,8 +201,7 @@ fn added_back_and_held(context: ignis_runtime::ContextCharge, reading: &str, tor
 #[test]
 #[ignore = "GPU profile only: the real 27B artifact, and the card exclusively"]
 fn a_reload_plans_the_kv_pool_its_cold_start_planned() {
-    let artifact = std::env::var("IGNIS_ARTIFACT_27B").unwrap_or_else(|_| ARTIFACT_27B.to_owned());
-    let artifact = Path::new(&artifact);
+    let artifact = &machine_path("IGNIS_ARTIFACT_27B");
     if !artifact.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", artifact.display())) {
         return;
     }

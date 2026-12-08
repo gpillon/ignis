@@ -15,16 +15,16 @@
 //! ```
 //!
 //! Run under `scripts/gpu-profile.ps1` only (`IGNIS_GPU_PROFILE=1`): it needs
-//! the real artifact (`F:/ai/models/Qwen3.8-Flash-Next-ignis/`, or
-//! `IGNIS_FLASH_NEXT_DIR`), the card exclusively, and about 40 GiB of host
+//! the real artifact (the directory
+//! `IGNIS_FLASH_NEXT_DIR` names), the card exclusively, and about 40 GiB of host
 //! RAM for the expert pool.
 
 #![cfg(feature = "cuda")]
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use ignis_artifact::packer::ARTIFACT_FILE_NAME;
+use ignis_artifact::machine_path;
 use ignis_core::gpu_profile;
 
 #[path = "support/mod.rs"]
@@ -36,7 +36,6 @@ mod corpus;
 use corpus::Api;
 use support::live_server::SwitchingLiveServer;
 
-const FLASH_NEXT_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 const MODEL: &str = "qwen3.8-flash-next";
 
 /// `main`'s options: the RTX 5090 profile's (the built-in default on that
@@ -84,7 +83,7 @@ async fn send(url: String, path: &'static str, body: String) -> (u16, String) {
 #[test]
 #[ignore = "GPU profile only: the real Flash-Next artifact and the card exclusively"]
 fn with_parallel_tool_calls_false_flash_next_makes_one_call_per_turn() {
-    let dir = std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(FLASH_NEXT_DIR), PathBuf::from);
+    let dir = machine_path("IGNIS_FLASH_NEXT_DIR");
     let artifact = dir.join(ARTIFACT_FILE_NAME);
     if !artifact.exists() && gpu_profile::skip_or_fail(&format!("absent: {}", artifact.display())) {
         return;

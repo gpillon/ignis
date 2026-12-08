@@ -55,12 +55,13 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ignis_artifact::{
     bind_model_scope_27b, bind_model_scope_27b_with, materialize, CudaDevice, DraftModule, FrontendSet, Reader, TokenBytes,
 };
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::constrained::PermittedMask;
 use ignis_core::dflash2_readout::verify_logits;
@@ -74,7 +75,7 @@ use ignis_core::step::{
 use ignis_core::{ExceptionWeights, KvFormat, PrefillAttention, PrefillLinear, RopeScaling, Speculation, SpeculativeBackend};
 use ignis_grammar::{Grammar, Matcher, TokenSet, Vocab, VocabEntry};
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MAX_CONTEXT: u32 = 512;
 /// DFlash2-7, every built-in profile's window.
 const WINDOW: u32 = 7;
@@ -424,8 +425,8 @@ fn refused_after_the_other_shape(model: &Model, prompts: &[Vec<i32>], cut_at: &s
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn a_held_lane_keeps_speculation_and_its_neighbours_keep_their_drafts_and_the_graph() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));
@@ -457,8 +458,8 @@ fn a_held_lane_keeps_speculation_and_its_neighbours_keep_their_drafts_and_the_gr
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn at_the_extended_shape_a_held_lane_is_cut_and_repaired_from_its_rounds_scores_and_a_repair_after_a_round_of_the_other_shape_is_refused() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let mut device = match CudaDevice::create(0) {

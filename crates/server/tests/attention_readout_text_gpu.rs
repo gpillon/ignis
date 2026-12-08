@@ -31,9 +31,10 @@
 
 #![cfg(all(feature = "cuda", feature = "attn-tap"))]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ignis_artifact::{FrontendSet, Reader};
+use ignis_artifact::machine_path;
 use ignis_core::attn_tap::{AttnTapCapture, HEAD_DIM, KV_HEADS, Q_HEADS, bf16_to_f32, with_attn_tap, with_attn_tap_hq};
 use ignis_core::locate::{LocateCalibration, calibrated_artifacts, calibration};
 use ignis_core::pointing::{AttentionQuery, AttentionScores, PointingHead, SetQuery};
@@ -46,7 +47,7 @@ use ignis_server::runtime::{EngineShape, cuda_scheduler};
 use ignis_server::template::{ChatMessage, TemplateProvider};
 use ignis_server::thinking::ThinkingOptions;
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MODEL: &str = "qwen3.8-27b";
 /// "Within float accumulation", as `attention_readout_gpu.rs` has it: the
 /// leaf and the tap multiply the same BF16 values in f32 and differ only in
@@ -187,8 +188,8 @@ fn check_rows(
 }
 
 fn the_leaf_reads_a_text_span_as_the_tap_sees_it(kv_format: KvFormat) {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

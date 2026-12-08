@@ -45,12 +45,13 @@ mod bf16;
 #[path = "support/mtp_bounds.rs"]
 mod mtp_bounds;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use ignis_artifact::{
     bind_model_scope_27b_with, f64_reference, materialize, ChatMessage, ChatRenderOptions, ContentPart, CudaDevice,
     FrontendSet, MaterializedArtifact, MessageContent, Reader, Role, VisionResidency,
 };
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
 use ignis_core::model_load::{load_qwen38_27b_with_options, model_scope, Model};
@@ -65,7 +66,7 @@ use ignis_core::{mtp_readout, ExceptionWeights, KvFormat, RopeScaling, Speculati
 use bf16::{bf16_to_f64, f32_to_bf16};
 use mtp_bounds::{tolerance, HIDDEN_ROUNDINGS, KEY_ROUNDINGS, SCORE_ROUNDINGS, VALUE_ROUNDINGS};
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MAX_CONTEXT: u32 = 1024;
 /// The load's chunk: number.png's 196 placeholders start a few tokens into
 /// the prompt, so the chunk boundary at 128 falls inside the image, and a
@@ -120,11 +121,11 @@ fn spec() -> Speculation {
 /// The 27B with its MTP head and vision under `residency`, or `None` where
 /// the profile allows a skip.
 fn load(residency: VisionResidency) -> Option<Loaded> {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("the artifact is absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("the artifact is absent: {}", path.display())) {
         return None;
     }
-    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {ARTIFACT}: {e}"));
+    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", artifact().display()));
     let vision = Vision::default().with_residency(residency);
     let (plan, handles) =
         bind_model_scope_27b_with(&reader, model_scope(Some(spec()), Some(vision), ExceptionWeights::Bf16))

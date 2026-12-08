@@ -294,9 +294,8 @@
 #[path = "support/shape_policy.rs"]
 mod shape_policy;
 
-use std::path::Path;
-
 use ignis_artifact::{bind_model_scope_27b_with, materialize, CudaDevice, FrontendSet, Reader, VisionResidency};
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::constrained::PermittedMask;
 use ignis_core::gpu_profile;
@@ -570,7 +569,7 @@ fn round_drafts(load: &Load, width: usize, named: Option<&str>, policy_extends: 
 struct Load {
     /// Its name in `IGNIS_ROUND_IDENTITY_LOADS`.
     name: &'static str,
-    /// The artifact, in the models folder.
+    /// The variable that names its artifact ([`machine_path`]).
     artifact: &'static str,
     /// The drafter, the draft window every verify round drafts, and the draft
     /// rule the server's default gives that drafter.
@@ -592,10 +591,11 @@ struct Load {
     round_shape: Option<&'static str>,
 }
 
-const NVFP4: &str = "F:/ai/q38/ninfer-models/qwen3_8_27b_nvfp4full-v2.ninfer";
-/// The 16 GB class's trellis artifact, and the 12 GB class's.
-const TRELLIS_16GB: &str = "F:/ai/q38/ninfer-models/qwen3_8_27b_trellis_sc30-v2.ninfer";
-const TRELLIS_12GB: &str = "F:/ai/q38/ninfer-models/qwen3_8_27b_trellis_ig28-v2.ninfer";
+/// The variables that name the NVFP4 artifact, the 16 GB class's trellis
+/// artifact and the 12 GB class's.
+const NVFP4: &str = "IGNIS_ARTIFACT_27B";
+const TRELLIS_16GB: &str = "IGNIS_ARTIFACT_27B_16G";
+const TRELLIS_12GB: &str = "IGNIS_ARTIFACT_27B_12G";
 
 const LOADS: &[Load] = &[
     Load {
@@ -2206,12 +2206,12 @@ fn every_arm_commits_the_reference_rounds_tokens_at_every_width_and_the_draft_wi
     };
     let (mut compared, mut skipped) = (0, false);
     for load in LOADS.iter().filter(|load| loads.contains(&load.name)) {
-        let path = Path::new(load.artifact);
-        if !path.exists() && gpu_profile::skip_or_fail(&format!("{}: artifact absent: {}", load.name, load.artifact)) {
+        let path = &machine_path(load.artifact);
+        if !path.exists() && gpu_profile::skip_or_fail(&format!("{}: artifact absent: {}", load.name, path.display())) {
             skipped = true;
             continue;
         }
-        let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", load.artifact));
+        let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
         let script = script(&reader);
         for exceptions in [ExceptionWeights::Bf16, ExceptionWeights::Fp8] {
             if !weights.contains(&exceptions.as_str()) {
@@ -2273,12 +2273,12 @@ fn a_fifteen_draft_loads_base_rounds_commit_a_seven_draft_loads_tokens() {
         let name: &'static str = Box::leak(format!("{}-w7-at-the-w15-context", wide.name).into_boxed_str());
         let seven = Load { name, window: BASE_WINDOW, sized_for: Some(wide.window), round_shape: None, ..*wide };
         assert_eq!(seven.context(), base.context(), "{}: both loads reserve one context", wide.name);
-        let path = Path::new(base.artifact);
-        if !path.exists() && gpu_profile::skip_or_fail(&format!("{}: artifact absent: {}", base.name, base.artifact)) {
+        let path = &machine_path(base.artifact);
+        if !path.exists() && gpu_profile::skip_or_fail(&format!("{}: artifact absent: {}", base.name, path.display())) {
             skipped = true;
             continue;
         }
-        let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", base.artifact));
+        let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
         let script = script(&reader);
         for exceptions in [ExceptionWeights::Bf16, ExceptionWeights::Fp8] {
             if !weights.contains(&exceptions.as_str()) {
@@ -2373,11 +2373,11 @@ fn a_prefill_whose_last_chunk_is_9_to_16_tokens_writes_the_same_bytes_on_both_fp
             unreachable!("skip_or_fail panics under the profile");
         }
     };
-    let path = Path::new(load.artifact);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("{}: artifact absent: {}", load.name, load.artifact)) {
+    let path = &machine_path(load.artifact);
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("{}: artifact absent: {}", load.name, path.display())) {
         return;
     }
-    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", load.artifact));
+    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
     let script = script(&reader);
     let lengths: Vec<usize> = script.prompts.iter().map(Vec::len).collect();
     println!("round_identity_gpu {}: the session's prompts are {lengths:?} tokens", load.name);

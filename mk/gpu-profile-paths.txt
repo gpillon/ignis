@@ -1,0 +1,19 @@
+# The machine paths (MACHINE_PATHS in mk/config.mk) the GPU profile's tests
+# read: scripts/gpu-profile.ps1 and scripts/gpu-profile.sh refuse to start,
+# naming each one unset, before they build or take the card (GitHub #894).
+# A -Test / --test run checks only the ones its tests' sources name.
+# crates/server/tests/machine_paths.rs keeps this list to what those tests read.
+IGNIS_ARTIFACT_27B
+IGNIS_ARTIFACT_27B_16G
+IGNIS_ARTIFACT_27B_12G
+IGNIS_FLASH_NEXT_DIR
+IGNIS_FLASH_NEXT_CHUNKS
+IGNIS_FLASH_NEXT_TRACES
+IGNIS_IMAGE_ARTIFACT
+IGNIS_IMAGE_ORACLE
+IGNIS_IMAGE_FREERUN
+IGNIS_IMAGE_QKV_PROBE
+IGNIS_QWEN4_DIR
+IGNIS_QWEN4_TEXTS
+IGNIS_QWEN4_DFLASH2_REFERENCE
+IGNIS_NINFER_REFERENCE

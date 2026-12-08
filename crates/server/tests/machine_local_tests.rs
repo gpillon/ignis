@@ -1,7 +1,7 @@
 //! The machine-local test targets (GitHub #709): the CPU-only, not
 //! `#[ignore]`d tests that read a fixture only the owner's machine holds (an
-//! artifact, a tokenizer or chat template under `F:/ai/...`, routing traces, a
-//! Python venv). Where the fixture is absent they print a skip and return, and
+//! artifact, a tokenizer or chat template, routing traces, a Python venv: the
+//! paths `local.mk` sets, `local.mk.example`). Where the fixture is absent they print a skip and return, and
 //! a skip counts as green (`docs/agents/testing.md`, "The gate"), so on CI
 //! they always skip. `make test-machine-local` runs them for real once per
 //! release, from the one list `mk/machine-local-tests.txt` holds.

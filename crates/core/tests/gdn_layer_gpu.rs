@@ -24,11 +24,12 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{
     bind_text_scope_27b, f64_reference, materialize, CudaDevice, Device, Reader,
 };
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::gdn_layer::run_gdn_layer;
 use ignis_core::gpu_profile;
@@ -37,7 +38,7 @@ use ignis_core::seq::{SeqPool, SeqPoolBudget};
 
 /// The fork-local model cache (the artifact the reference `ninfer-serve`
 /// was served from) -- mirrors `crates/core/tests/step_degenerate_gpu.rs`.
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const HIDDEN: usize = 5120;
 /// The GDN layer the f64 reference records (GDN's BF16 output-projection
 /// exception -- the layer-4 BF16 output arm the acceptance criteria requires).
@@ -220,13 +221,13 @@ fn run_layer_and_check(
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn gdn_layer_matches_f64_reference() {
-    let path = Path::new(ARTIFACT);
+    let path = &artifact();
     if !path.exists()
-        && gpu_profile::skip_or_fail(&format!("the real artifact is absent: {ARTIFACT}"))
+        && gpu_profile::skip_or_fail(&format!("the real artifact is absent: {}", artifact().display()))
     {
         return;
     }
-    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {ARTIFACT}: {e}"));
+    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", artifact().display()));
 
     let (plan, handles) =
         bind_text_scope_27b(&reader).unwrap_or_else(|e| panic!("bind text scope: {e}"));

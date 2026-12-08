@@ -16,9 +16,10 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{CudaDevice, FrontendSet, VisionResidency, Reader, bind_model_scope_27b_with, materialize};
+use ignis_artifact::machine_path;
 use ignis_core::{ExceptionWeights, Vision};
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
@@ -29,7 +30,7 @@ use ignis_core::step::{prefill_program_with_route, PrefillRoute};
 
 use ignis_bench::oracle::{G1_AGREEMENT_FLOOR, meets_g1_floor, score_teacher_forced};
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 /// The spec's own example (GitHub #63):
 /// "An 8K prompt warms its sequence in eight [1,024-token] traversals."
 const SPAN_TOKENS: usize = 8192;
@@ -131,8 +132,8 @@ fn chunked_and_per_token_prefill_agree_with_vision_loaded() {
 }
 
 fn self_oracle(vision: Option<Vision>) {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

@@ -34,9 +34,10 @@
 //! Machine-local: skips when the artifact is absent (`docs/agents/testing.md`
 //! — this is CPU-only and nowhere near the forward pass, so a skip is green).
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{FrontendSet, Reader};
+use ignis_artifact::machine_path;
 use ignis_core::decision::AnswerAlphabet;
 use ignis_server::artifact_template::ArtifactTemplateProvider;
 use ignis_server::decide::{Evidence, OrderedValue, messages_for, prepare};
@@ -44,7 +45,7 @@ use serde_json::json;
 use ignis_server::template::TemplateProvider;
 use ignis_server::thinking::ThinkingOptions;
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 
 const BODY: &str = r#"{
   "state": "Help! My payouts have been failing for 3 days.",
@@ -63,12 +64,12 @@ const BODY: &str = r#"{
 
 #[test]
 fn a_decisions_prompt_ends_where_its_answer_is_read() {
-    let path = Path::new(ARTIFACT);
+    let path = &artifact();
     if !path.exists() {
-        eprintln!("skip: {ARTIFACT} does not exist");
+        eprintln!("skip: {} does not exist", artifact().display());
         return;
     }
-    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {ARTIFACT}: {e}"));
+    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", artifact().display()));
     // Two sets: the provider takes one, and the boundary check needs the
     // tokenizer beside it.
     let frontend = FrontendSet::from_reader(&reader).unwrap_or_else(|e| panic!("frontend: {e}"));

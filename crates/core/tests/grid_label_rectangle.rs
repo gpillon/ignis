@@ -20,13 +20,14 @@
 //! Skips when the artifact is not at its machine-local path.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{FrontendSet, Reader};
+use ignis_artifact::machine_path;
 use ignis_core::decision::AnswerAlphabet;
 
 /// The fork-local model cache, as every other real-artifact test names it.
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 
 const LETTERS: usize = 26;
 
@@ -36,12 +37,12 @@ fn letter(i: usize) -> char {
 
 #[test]
 fn the_largest_grid_a_bigram_can_name() {
-    let path = Path::new(ARTIFACT);
+    let path = &artifact();
     if !path.exists() {
-        eprintln!("skip: {ARTIFACT} does not exist");
+        eprintln!("skip: {} does not exist", artifact().display());
         return;
     }
-    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {ARTIFACT}: {e}"));
+    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", artifact().display()));
     let set = FrontendSet::from_reader(&reader).expect("frontend set");
     let alphabet = AnswerAlphabet::from_tokenizer(set.tokenizer());
 

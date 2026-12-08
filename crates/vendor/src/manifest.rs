@@ -18,11 +18,10 @@ pub struct Reference {
     pub repo: String,
     /// The branch the pinned commit lives on.
     pub branch: String,
-    /// The pinned commit — the only revision these hashes describe.
+    /// The pinned commit — the only revision these hashes describe. Where its
+    /// checkout sits is the machine's (`--reference`, or
+    /// `$IGNIS_NINFER_REFERENCE`), never the manifest's.
     pub commit: String,
-    /// Where that checkout usually sits on this machine. Every command takes
-    /// `--reference` to override it; nothing fails if the path is absent.
-    pub default_path: String,
 }
 
 /// A local change to a vendored file, recorded as a committed diff.
@@ -151,8 +150,7 @@ mod tests {
   "reference": {
     "repo": "gpillon/ninfer",
     "branch": "feat/dflash2-local",
-    "commit": "a00648cb828457986cf5b4b4f712b4cbcd7af0d1",
-    "default_path": "F:/ai/q38/ninfer"
+    "commit": "a00648cb828457986cf5b4b4f712b4cbcd7af0d1"
   },
   "vendor_root": "kernel/vendor",
   "files": [
@@ -196,7 +194,7 @@ mod tests {
     #[test]
     fn a_duplicated_path_is_rejected() {
         let text = r#"{
-          "reference": { "repo": "r", "branch": "b", "commit": "c", "default_path": "p" },
+          "reference": { "repo": "r", "branch": "b", "commit": "c" },
           "vendor_root": "kernel/vendor",
           "files": [
             { "path": "src/core/dtype.h", "sha256": "aa" },

@@ -10,7 +10,7 @@
 //!   proposes what a window fed by reading the same text proposes, up to a
 //!   near tie.
 //! - **It proposes the reference's drafts.** On the recorded texts
-//!   (`H:/qwen4-dflash2/taps`, #813's dump, or `IGNIS_QWEN4_DFLASH2_TAPS`),
+//!   (#813's dump, in the directory `IGNIS_QWEN4_TEXTS` names),
 //!   at the positions a reference file names (`IGNIS_QWEN4_DFLASH2_REFERENCE`,
 //!   [`ignis_core::dflash2_reference`]), ignis's drafts are the reference's
 //!   up to a near tie. The reference today is ignis's FP64 oracle of the
@@ -21,15 +21,14 @@
 //! CI cannot have the artifacts (26.6 GB and 0.22 GB) or the dump (1.9 GB).
 //! Machine-local, explicit GPU profile (ADR 0006):
 //! `cargo test -p ignis-core --features cuda --test qwen4_dflash2_drafts_gpu -- --ignored`.
-//! The model directory is the one `IGNIS_QWEN4_DIR` names (`make`:
-//! `F:/ai/models/Qwen4-35B-A3B-ignis/`).
+//! The model directory is the one `IGNIS_QWEN4_DIR` names.
 
 #![cfg(feature = "cuda")]
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use ignis_artifact::flash_next::{self, dflash2, FlashNextGeometry, QWEN4_35B_A3B_MODEL_ID};
-use ignis_artifact::Reader;
+use ignis_artifact::{machine_path, Reader};
 use ignis_core::dflash2_readout::{Dflash2Proposal, TOP_K};
 use ignis_core::dflash2_reference::{Record, Reference, Verdict};
 use ignis_core::flash_next::{artifact_in, EngineOptions, FlashNextEngine};
@@ -39,13 +38,7 @@ use ignis_core::gpu_profile;
 use ignis_core::speculation::{FlashNextSpeculation, SpeculativeBackend};
 use ignis_core::step::SamplingParams;
 
-const TAPS_DIR: &str = "H:/qwen4-dflash2/taps";
-const REFERENCE: &str = "H:/qwen4-dflash2/reference/fp64-oracle.json";
 const DRAFTS: u32 = 7;
-
-fn path_of(var: &str, default: &str) -> PathBuf {
-    std::env::var_os(var).map_or_else(|| PathBuf::from(default), PathBuf::from)
-}
 
 fn read_u32s(path: &Path) -> Option<Vec<u32>> {
     let bytes = std::fs::read(path).ok()?;
@@ -55,7 +48,7 @@ fn read_u32s(path: &Path) -> Option<Vec<u32>> {
 /// A recorded text of the dump: its tokens (a prompt and the engine's greedy
 /// continuation), or None with a skip.
 fn text(name: &str) -> Option<Vec<u32>> {
-    let path = path_of("IGNIS_QWEN4_DFLASH2_TAPS", TAPS_DIR).join(format!("{name}.tokens.u32"));
+    let path = machine_path("IGNIS_QWEN4_TEXTS").join(format!("{name}.tokens.u32"));
     let tokens = read_u32s(&path);
     if tokens.is_none() {
         gpu_profile::skip_or_fail(&format!("no recorded text at {}", path.display()));
@@ -287,7 +280,7 @@ fn the_program_feeds_the_drafter_while_it_reads_a_prompt_and_in_a_verify_round()
 /// `count` positions of a recorded text's taps from `first`, BF16 `[count][width]`.
 fn recorded_taps(name: &str, first: usize, count: usize, width: usize) -> Option<Vec<u16>> {
     use std::io::{Read, Seek, SeekFrom};
-    let path = path_of("IGNIS_QWEN4_DFLASH2_TAPS", TAPS_DIR).join(format!("{name}.taps.bf16"));
+    let path = machine_path("IGNIS_QWEN4_TEXTS").join(format!("{name}.taps.bf16"));
     let mut file = std::fs::File::open(&path).ok()?;
     file.seek(SeekFrom::Start((first * width * 2) as u64)).ok()?;
     let mut bytes = vec![0u8; count * width * 2];
@@ -298,7 +291,7 @@ fn recorded_taps(name: &str, first: usize, count: usize, width: usize) -> Option
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifacts and a reference file"]
 fn ignis_proposes_the_reference_drafts_on_the_recorded_texts() {
-    let path = path_of("IGNIS_QWEN4_DFLASH2_REFERENCE", REFERENCE);
+    let path = machine_path("IGNIS_QWEN4_DFLASH2_REFERENCE");
     let reference = match Reference::read(&path) {
         Ok(reference) => reference,
         Err(e) => {

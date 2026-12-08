@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ignis_artifact::{bind_model_scope_27b, materialize, CudaDevice, FrontendSet, Reader};
+use ignis_artifact::machine_path;
 use ignis_core::compute::{ModelConfig, ModelFamily};
 use ignis_core::scheduler::DiskSource;
 use ignis_core::types::{DecodeParams, FinishReason, RequestClass, RequestId, RequestInput, SchedEvent};
@@ -38,7 +39,7 @@ use ignis_core::{
 use ignis_runtime::kv_disk::{self, DiskIdentity, DiskStore};
 use ignis_runtime::{CudaLeaf, CudaLeafConfig, Model, RuntimeCompute, StagingWindow, TransferPace, KV_PAGE_TOKENS};
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MODEL: &str = "qwen3.8-27b";
 const CONTEXT: u32 = 4096;
 const CHUNK: u32 = 1024;
@@ -140,8 +141,8 @@ impl Drop for BlobDir {
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn a_live_sequence_moved_to_the_disk_and_back_generates_and_drafts_as_it_does_alone_on_an_mtp_load() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

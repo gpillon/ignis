@@ -42,12 +42,13 @@ mod near_tie;
 #[path = "support/snapshot_blob.rs"]
 mod snapshot_blob;
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{
     bind_model_scope_27b, bind_model_scope_27b_with, materialize, text_scope_27b, CudaDevice, DraftModule, FrontendSet,
     MaterializationPlan, MaterializedArtifact, ModelScope, VisionResidency, ObjectHandle, Reader,
 };
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
 use ignis_core::hq_ring::{ring_after_prefill, HqRing};
@@ -62,7 +63,7 @@ use ignis_core::{DraftRule, DrafterSampling, KvFormat, ProposalHead, Speculation
 use near_tie::assert_equivalent;
 use snapshot_blob::{hq_ring_words, section, read_u64, PROGRESS_DRAFTER_FRONTIER, SECTION_DFLASH_WINDOW, SECTION_PROGRESS};
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MAX_CONTEXT: u32 = 128;
 /// DFlash2-7, the reference lane G5 measures.
 const WINDOW: u32 = 7;
@@ -382,8 +383,8 @@ fn chat_canaries(reader: &Reader) -> (Vec<Vec<i32>>, Vec<i32>) {
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn the_drafter_proposes_from_its_window_and_the_text_stays_the_spec_off_text() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));
@@ -660,8 +661,8 @@ fn the_drafter_proposes_from_its_window_and_the_text_stays_the_spec_off_text() {
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn the_shortlist_head_drafts_and_the_text_stays_the_spec_off_text() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));
@@ -725,8 +726,8 @@ fn the_shortlist_head_drafts_and_the_text_stays_the_spec_off_text() {
 fn hq_verify_rounds_clear_the_ring_bits_of_every_rejected_draft() {
     const CONTEXT: u32 = 1024;
     const CHUNK: u32 = 128;
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));
@@ -865,8 +866,8 @@ fn hq_verify_rounds_clear_the_ring_bits_of_every_rejected_draft() {
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn with_fp8_exception_tensors_the_verify_graphs_replay_the_eager_rounds() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));
@@ -962,8 +963,8 @@ fn agent(seed: u64) -> SamplingParams {
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn under_the_sampled_draft_the_drafter_draws_and_each_lane_keeps_its_text() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));
@@ -1162,8 +1163,8 @@ fn under_the_sampled_draft_the_drafter_draws_and_each_lane_keeps_its_text() {
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn under_the_sampled_draft_the_shortlist_head_drafts_too() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

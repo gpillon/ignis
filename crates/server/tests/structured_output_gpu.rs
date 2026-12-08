@@ -68,10 +68,11 @@
 #[path = "../../core/tests/support/near_tie.rs"]
 mod near_tie;
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ignis_artifact::{bind_model_scope_27b, materialize, CudaDevice, DraftModule, FrontendSet, Reader};
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::constrained::PermittedMask;
 use ignis_core::dflash2_readout::verify_logits;
@@ -96,7 +97,7 @@ use ignis_server::telemetry::SystemClock;
 use ignis_server::template::{ChatMessage, TemplateProvider};
 use ignis_server::thinking::ThinkingOptions;
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MODEL: &str = "qwen3.8-27b";
 /// The schemas of the grammar's corpus, and its two `json_object` cases.
 const CORPUS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../grammar/tests/corpus/cases.json");
@@ -189,7 +190,7 @@ async fn serve(frontend: &FrontendSet, cases: &[Case], eos: TokenId, dflash2: bo
         },
         false => EngineShape { kv_format: KvFormat::Bf16, speculation: None, speculation_off: true, ..EngineShape::default() },
     };
-    let scheduler = match cuda_scheduler(Path::new(ARTIFACT), MODEL.into(), eos, shape) {
+    let scheduler = match cuda_scheduler(&artifact(), MODEL.into(), eos, shape) {
         Ok((scheduler, _reservations)) => scheduler,
         Err(e) => {
             if gpu_profile::skip_or_fail(&format!("cuda_scheduler: {e}")) {
@@ -417,8 +418,8 @@ fn hold_to_verify_route(
 #[tokio::test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 async fn constrained_answers_equal_the_per_token_masked_argmax_with_dflash2_off_and_on() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

@@ -46,9 +46,10 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ignis_artifact::{bind_model_scope_27b, body_27b, materialize, Body27b, CudaDevice, DraftModule, FrontendSet, Reader};
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::dflash2_readout::{self, Dflash2Proposal, TOP_K};
 use ignis_core::gpu_profile;
@@ -63,8 +64,8 @@ use ignis_core::{
     DraftRule, DrafterSampling, KvFormat, PrefillAttention, PrefillLinear, RopeScaling, Speculation, SpeculativeBackend,
 };
 
-const NVFP4: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
-const TRELLIS: &str = "F:/ai/models/Qwen3.8-27B-trellis-3bpw-ignis/qwen3_8_27b_trellis_sc30-v2.ninfer";
+fn nvfp4() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
+fn trellis() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B_16G") }
 const MAX_CONTEXT: u32 = 256;
 const PREFILL_CHUNK: u32 = 128;
 const WINDOW: u32 = 7;
@@ -153,24 +154,24 @@ fn check_lattice(proposal: &Dflash2Proposal, label: &str) {
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn the_replay_seams_read_the_rounds_drafts_and_force_the_recorded_text_on_the_nvfp4_body() {
-    the_replay_seams_hold(NVFP4, Body27b::Nvfp4, 8);
+    the_replay_seams_hold(&nvfp4(), Body27b::Nvfp4, 8);
 }
 
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn the_replay_seams_read_the_rounds_drafts_and_force_the_recorded_text_on_the_trellis_body() {
-    the_replay_seams_hold(TRELLIS, Body27b::Trellis, 2);
+    the_replay_seams_hold(&trellis(), Body27b::Trellis, 2);
 }
 
 /// Every seam's claim on `artifact_path`, whose body must be `body`, loaded
 /// at `decode_lanes` lanes.
-fn the_replay_seams_hold(artifact_path: &str, body: Body27b, decode_lanes: u32) {
-    let path = Path::new(artifact_path);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {artifact_path}")) {
+fn the_replay_seams_hold(artifact_path: &Path, body: Body27b, decode_lanes: u32) {
+    let path = artifact_path;
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {artifact_path}", artifact_path = artifact_path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));
-    assert_eq!(body_27b(&reader), body, "{artifact_path}: the body under test");
+    assert_eq!(body_27b(&reader), body, "{artifact_path}: the body under test", artifact_path = artifact_path.display());
     let frontend = FrontendSet::from_reader(&reader).unwrap_or_else(|e| panic!("frontend: {e}"));
     let encode = |text: &str| -> Vec<i32> {
         frontend
@@ -518,8 +519,8 @@ fn set_round_shape(value: &str) {
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn on_a_load_of_two_round_shapes_the_seams_read_the_shape_they_are_asked_for() {
-    let path = Path::new(NVFP4);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {NVFP4}")) {
+    let path = &nvfp4();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

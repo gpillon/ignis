@@ -24,10 +24,9 @@
 //!
 //! The texts: the G1 references' four chat prompts and the converter's
 //! reference windows (two code, two prose, 1,536 tokens each), and the #813
-//! dump's texts (code, chat and English prose, `IGNIS_QWEN4_TEXTS`,
-//! `H:/qwen4-dflash2/taps` by default, their first 1,536 tokens) where it is
-//! there. Machine-local: the directory `IGNIS_QWEN4_DIR` names (`make`:
-//! `F:/ai/models/Qwen4-35B-A3B-ignis/`), the MTP head's container beside the
+//! dump's texts (code, chat and English prose, in the directory
+//! `IGNIS_QWEN4_TEXTS` names, their first 1,536 tokens) where it is
+//! there. Machine-local: the directory `IGNIS_QWEN4_DIR` names, the MTP head's container beside the
 //! main one; needs the GPU lock.
 
 use std::fmt::Write as _;
@@ -40,7 +39,6 @@ use ignis_core::flash_next::{artifact_in, EngineOptions, FlashNextEngine};
 use ignis_core::kv_format::KvFormat;
 use ignis_core::speculation::{DraftLength, FlashNextSpeculation, SpeculativeBackend};
 
-const TEXTS: &str = "H:/qwen4-dflash2/taps";
 const PROMPT_TOKENS: usize = 1536;
 
 fn read_u32s(path: &Path) -> Result<Vec<u32>, String> {
@@ -64,7 +62,7 @@ fn texts(dir: &Path) -> Result<Vec<(String, Vec<u32>)>, String> {
         let start = window * 2048;
         out.push((name.to_string(), windows.get(start..start + PROMPT_TOKENS).ok_or(format!("{name}: short"))?.to_vec()));
     }
-    let taps = std::env::var_os("IGNIS_QWEN4_TEXTS").map_or_else(|| PathBuf::from(TEXTS), PathBuf::from);
+    let taps = ignis_artifact::machine_path("IGNIS_QWEN4_TEXTS");
     for name in ["code0", "code1", "code6", "code7", "chat4", "chat5", "en8", "en9"] {
         if let Ok(tokens) = read_u32s(&taps.join(format!("{name}.tokens.u32"))) {
             out.push((format!("dump-{name}"), tokens[..tokens.len().min(PROMPT_TOKENS)].to_vec()));

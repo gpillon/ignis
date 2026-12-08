@@ -459,7 +459,7 @@ mod tests {
     #[test]
     #[ignore = "reads the diarizer's weights from the study disk (CPU only)"]
     fn the_diarizer_adapter_steps_the_crates_stream_on_its_own_pool() {
-        let study = PathBuf::from(std::env::var("IGNIS_SPEECH_STUDY").unwrap_or_else(|_| "H:/speech-study".into()));
+        let study = ignis_artifact::machine_path("IGNIS_SPEECH_STUDY");
         let weights = study.join("models").join("diarizer").join("Nemotron-3-Diarization-F32.gguf");
         assert!(weights.is_file(), "the diarizer's weights are not at {} (set IGNIS_SPEECH_STUDY)", weights.display());
         let speech = Arc::new(loaded_synthetic("diarizer-adapter"));

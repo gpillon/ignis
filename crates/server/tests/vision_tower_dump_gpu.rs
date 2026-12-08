@@ -23,13 +23,13 @@
 //! little-endian.
 //!
 //! ```text
-//! IGNIS_TOWER_IMAGES=H:/fn-vision-560/tower-images IGNIS_TOWER_OUT=H:/fn-vision-560/tower-dump ^
+//! IGNIS_TOWER_IMAGES=<images> IGNIS_TOWER_OUT=<dump> ^
 //!   cargo test -p ignis-server --features cuda --test vision_tower_dump_gpu -- --ignored --nocapture --test-threads=1
 //! ```
 //!
-//! Machine-local: Flash-Next in `F:/ai/models/Qwen3.8-Flash-Next-ignis/` with
-//! its vision companion (or `IGNIS_FLASH_NEXT_DIR`), ~40 GB of free host RAM
-//! for its expert pool; the 27B at `F:\ai\q38\ninfer-models`. One load at a
+//! Machine-local: Flash-Next in the directory `IGNIS_FLASH_NEXT_DIR` names with
+//! its vision companion, ~40 GB of free host RAM
+//! for its expert pool; the 27B at `IGNIS_ARTIFACT_27B`. One load at a
 //! time. Explicit GPU profile (ADR 0006): outside `IGNIS_GPU_PROFILE=1` a
 //! missing artifact or GPU is a skip, under it a failure.
 
@@ -41,6 +41,7 @@ mod support;
 use std::path::{Path, PathBuf};
 
 use ignis_artifact::flash_next::FlashNextGeometry;
+use ignis_artifact::machine_path;
 use ignis_artifact::vision::{PreparedMedia, PATCH_FEATURES};
 use ignis_artifact::{bind_model_scope_27b_with, materialize, CudaDevice, FrontendSet, Reader};
 use ignis_core::compute::ModelConfig;
@@ -53,7 +54,7 @@ use ignis_core::{ExceptionWeights, KvFormat, RopeScaling, Vision, VisionResidenc
 use ignis_runtime::{FlashNextLeaf, StepLeaf};
 use serde_json::json;
 
-const ARTIFACT_27B: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact_27b() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 /// The loads' context and vision envelope: room for every item, whole.
 const MAX_CONTEXT: u32 = 8192;
 /// The largest item the set holds: what the CPU reference runs in minutes.
@@ -326,11 +327,11 @@ fn flash_nexts_companion_encodes_the_set_as_served() {
 #[test]
 #[ignore = "GPU profile only: the 27B artifact and the card exclusively"]
 fn the_27bs_tower_encodes_the_set_as_served() {
-    let artifact = Path::new(ARTIFACT_27B);
-    if !artifact.exists() && gpu_profile::skip_or_fail(&format!("absent: {ARTIFACT_27B}")) {
+    let artifact = &artifact_27b();
+    if !artifact.exists() && gpu_profile::skip_or_fail(&format!("absent: {}", artifact_27b().display())) {
         return;
     }
-    let reader = Reader::open(artifact).unwrap_or_else(|e| panic!("open {ARTIFACT_27B}: {e}"));
+    let reader = Reader::open(artifact).unwrap_or_else(|e| panic!("open {}: {e}", artifact_27b().display()));
     let frontend = FrontendSet::from_reader(&reader).expect("frontend");
     let config = ModelConfig::qwen38_27b();
     let hidden = config.hidden as usize;

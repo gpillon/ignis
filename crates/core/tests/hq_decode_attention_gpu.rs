@@ -30,12 +30,13 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{
     bind_model_scope_27b, built_cuda_architectures, materialize, text_scope_27b, CudaDevice, DraftModule, FrontendSet,
     MaterializedArtifact, ObjectHandle, Reader,
 };
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
 use ignis_core::model_load::{load_qwen38_27b, load_qwen38_27b_with_speculation, Model};
@@ -46,7 +47,7 @@ use ignis_core::step::{
 };
 use ignis_core::{DraftRule, DrafterSampling, HqDecodeAttention, KvFormat, Speculation, SpeculativeBackend};
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 /// The measurement switch the leaf reads at each load (`kernel/src/model.cu`).
 const SWITCH: &str = "IGNIS_HQ_DECODE_ATTENTION";
 /// The load's context: past 16,390 keys the split policy reaches its cap.
@@ -248,8 +249,8 @@ fn run_route(
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn a_blackwell_load_reads_hq_on_its_own_route_and_every_lane_keeps_todays_text() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

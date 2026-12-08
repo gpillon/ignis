@@ -8,10 +8,9 @@ it on the fixture's own score rows (exact-zero ties by the hundred) and on synth
 at the sizes the indexer meets (up to 65536 blocks). Writes nothing.
 
 It runs on the GPU, one run at a time (AGENTS.md, Testing: `make gpu-status` first), so it
-refuses to start unless the caller holds the swarm's GPU lock under the name it passes; the lock
-lives outside the repo, in ../.inference-qwen-worktrees/.swarm/gpu-lock.sh. Take it first, then
+refuses to start unless `make gpu-run` started it, under the GPU lock:
 
-    F:/ai/ngram-venv/Scripts/python.exe kernel/tests/fixtures/flash_next_indexer/check_topk_ties_cuda.py --lock-owner <name>
+    make gpu-run CMD='"$IGNIS_FLASH_NEXT_PYTHON" kernel/tests/fixtures/flash_next_indexer/check_topk_ties_cuda.py'
 """
 
 from __future__ import annotations
@@ -25,20 +24,13 @@ import torch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 K = 512
-GPU_LOCK_OWNER = "F:/ai/opencode/.inference-qwen-worktrees/.swarm/gpu.lock/owner"
 
 
 def require_gpu_lock(argv):
-    """Exit (status 1) unless the swarm's GPU lock is held by the name given with --lock-owner."""
-    name = argv[argv.index("--lock-owner") + 1] if "--lock-owner" in argv[:-1] else None
-    try:
-        with open(GPU_LOCK_OWNER, encoding="utf-8") as f:
-            owner = dict(line.split("=", 1) for line in f.read().splitlines() if "=" in line).get("owner")
-    except OSError:
-        owner = None
-    if name is None or owner != name:
-        sys.exit(f"refused: the GPU lock is held by {owner!r}, not by --lock-owner {name!r}; "
-                 "take it first (.swarm/gpu-lock.sh try <name> ...)")
+    """Exit (status 1) unless `make gpu-run` started this run, under the GPU lock (it sets
+    IGNIS_MK_GPU_CMD for its command)."""
+    if not os.environ.get("IGNIS_MK_GPU_CMD"):
+        sys.exit("refused: run it under the GPU lock, as `make gpu-run CMD='...'`")
 
 
 def read_fixture(path):
