@@ -1,0 +1,46 @@
+{
+  "all_lru": {
+    "decoded": 288,
+    "demand_bytes": 728719360,
+    "fixed_hits": 0,
+    "hits": 10590,
+    "prefetch_bytes": 172109824,
+    "prefill_bytes": 0,
+    "swaps": 0,
+    "uses": 11520,
+    "write_back_bytes": 0
+  },
+  "fixed": {
+    "decoded": 288,
+    "demand_bytes": 728719360,
+    "fixed_hits": 1472,
+    "hits": 10590,
+    "prefetch_bytes": 172109824,
+    "prefill_bytes": 0,
+    "swaps": 0,
+    "uses": 11520,
+    "write_back_bytes": 0
+  },
+  "fixed_swaps": {
+    "decoded": 288,
+    "demand_bytes": 728719360,
+    "fixed_hits": 1472,
+    "hits": 10590,
+    "prefetch_bytes": 172109824,
+    "prefill_bytes": 0,
+    "swaps": 0,
+    "uses": 11520,
+    "write_back_bytes": 0
+  },
+  "turns_swaps": {
+    "decoded": 160,
+    "demand_bytes": 1449676800,
+    "fixed_hits": 734,
+    "hits": 4607,
+    "prefetch_bytes": 140828672,
+    "prefill_bytes": 1198817280,
+    "swaps": 12,
+    "uses": 6400,
+    "write_back_bytes": 14843904
+  }
+}

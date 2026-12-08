@@ -558,6 +558,60 @@ fn a_projection_outside_the_catalog_or_pinned_twice_is_pinned_once() {
     assert_eq!(m.pinned_counts(), [0, 0, 0, 0, 1, 0, 0, 0]);
 }
 
+// ---- swaps (GitHub #855, spec #853) -------------------------------------------
+
+use ignis_core::residency::SwapError;
+
+#[test]
+fn a_swap_pins_an_lru_projection_in_its_slot_and_leaves_the_demoted_one_resident_as_the_next_victim() {
+    let mut m = model(tight_downs(2), 0);
+    m.pin(&[down(0, 0)]);
+    decode(&mut m, 0, &[1]);
+    decode(&mut m, 0, &[2]);
+    let counters = m.counters().clone();
+    // Both downs: one class, 100 bytes each; the demoted one is written back.
+    assert_eq!(m.swap(down(0, 1), down(0, 0)), Ok(100));
+    assert!(m.is_pinned(down(0, 1)) && !m.is_pinned(down(0, 0)));
+    assert!(m.is_resident(down(0, 0)), "the demoted projection stays on the card");
+    assert_eq!(m.occupancy()[4], 2, "the demoted projection takes the promoted one's LRU place");
+    assert_eq!(m.pinned_counts()[4], 1);
+    assert_eq!(m.capacity()[4], 2);
+    assert_eq!(m.counters(), &counters, "a swap moves nothing host-to-device and counts no step");
+    // The next miss of the class evicts the demoted projection first, not down(0, 2).
+    let step = decode(&mut m, 0, &[3]);
+    assert_eq!(step.evictions, vec![down(0, 0)]);
+    // The promoted projection hits for free and is never evicted again.
+    let step = decode(&mut m, 0, &[1]);
+    assert!(step.hits.contains(&down(0, 1)) && step.bytes_moved == 0, "{step:?}");
+    for experts in [[0u16], [2], [3], [0]] {
+        let step = decode(&mut m, 0, &experts);
+        assert!(!step.evictions.contains(&down(0, 1)));
+    }
+}
+
+#[test]
+fn a_swap_is_refused_unless_it_exchanges_an_lru_projection_with_a_pinned_one_of_the_same_class() {
+    let mut m = model(ROOMY, 0);
+    m.pin(&[down(0, 0), gate_up(0, 0)]);
+    decode(&mut m, 0, &[1]);
+    let before = (m.occupancy(), m.pinned_counts());
+    // Not in the LRU: never selected, or pinned already.
+    assert_eq!(m.swap(down(0, 2), down(0, 0)), Err(SwapError::NotInLru(down(0, 2))));
+    assert_eq!(m.swap(gate_up(0, 0), down(0, 0)), Err(SwapError::NotInLru(gate_up(0, 0))));
+    // Not pinned.
+    assert_eq!(m.swap(down(0, 1), down(1, 3)), Err(SwapError::NotPinned(down(1, 3))));
+    // Another class: gate/up K2.5 against gate/up K2.
+    assert_eq!(
+        m.swap(gate_up(0, 1), gate_up(0, 0)),
+        Err(SwapError::ClassesDiffer {
+            promote: KClass::new(Projection::GateUp, KBits::K2_5),
+            demote: KClass::new(Projection::GateUp, KBits::K2),
+        })
+    );
+    assert_eq!((m.occupancy(), m.pinned_counts()), before, "a refused swap changes nothing");
+    assert!(m.is_pinned(down(0, 0)) && !m.is_pinned(down(0, 1)));
+}
+
 // ---- properties over random traces -----------------------------------------
 
 /// splitmix64: a fixed, dependency-free stream, so every trace below is the

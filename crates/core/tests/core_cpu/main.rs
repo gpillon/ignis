@@ -11,8 +11,10 @@
 // reads it as `crate::<name>`.
 #[path = "../support/draft_oracle.rs"]
 mod draft_oracle;
-#[path = "../support/flash_next_traces.rs"]
-mod flash_next_traces;
+#[path = "../support/routing_traces.rs"]
+mod routing_traces;
+#[path = "../support/residency_replay.rs"]
+mod residency_replay;
 #[path = "../support/logit_drift.rs"]
 mod logit_drift;
 
@@ -43,6 +45,7 @@ mod expert_residency;
 mod expert_residency_fixture;
 mod expert_residency_load;
 mod expert_residency_plan;
+mod expert_residency_split_replay;
 mod expert_residency_study_replay;
 mod first_token;
 mod flash_next_reuse;
