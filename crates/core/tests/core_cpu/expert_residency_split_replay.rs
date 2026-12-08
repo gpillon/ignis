@@ -1,23 +1,26 @@
 //! The replay of the expert cache's fixed part and LRU (GitHub #855, spec
 //! #853; `support/residency_replay.rs`) on the committed reduced trace, no
 //! GPU and no machine-local data: `fixtures/residency_replay/`, two layers
-//! (22 and 23) of the Flash-Next converter's routing over the first 96
-//! tokens of three test chunks (code 0, it 12, math 28), the lookahead
-//! stored 16 wide, in the converter's layout, 41,082 bytes;
-//! `expert_residency_lru_split.rs`'s `lru_split_fixture` holds it to the
-//! traces and writes it again, and `IGNIS_RECORD_REPLAY_FIXTURE=1` has this
-//! test write the tallies it expects (`expected.json`) again. And the
-//! budgets the study replays: the expert cache each served load's plan lines
-//! leave, byte for byte.
+//! (20 and 21) of Qwen4-35B-A3B's decode routing recorded on the RTX 5090
+//! over the first 96 tokens of three recorded sequences (0, 24 and 48), the
+//! lookahead stored 16 wide, in the converter's layout, 33,070 bytes;
+//! `qwen4_routing_replay.rs`'s `qwen4_fixture` holds it to the traces and
+//! writes it again, and `IGNIS_RECORD_REPLAY_FIXTURE=1` has this test write
+//! the tallies it expects (`expected.json`) again. And the budgets
+//! Flash-Next's study replays: the expert cache each served load's plan
+//! lines leave, byte for byte.
 
 use std::path::{Path, PathBuf};
 
 use ignis_core::ExpertResidency;
 use ignis_core::residency::residency_table_bytes;
 
+use ignis_core::residency::{Admission, Projection, ProjectionId, StepOutcome};
+
 use crate::residency_replay::{
-    CARD_16GB_BUDGET_BYTES, CARD_16GB_PLAN, Levers, Protocol, RTX5090_BUDGET_BYTES, RTX5090_PLAN, Split, StepShape,
-    SwapRule, Swapper, Tally, card_budget_bytes, fixture_runs, fixture_split_bytes, model, replay, replay_with,
+    CARD_16GB_BUDGET_BYTES, CARD_16GB_PLAN, Levers, Protocol, RTX5090_BUDGET_BYTES, RTX5090_PLAN, Reloads, Split,
+    StepShape, SwapRule, Swapper, Tally, card_budget_bytes, fixture_runs, fixture_split_bytes, model, replay,
+    replay_with, reversed_within,
 };
 use crate::routing_traces::{Study, load};
 
@@ -64,12 +67,12 @@ fn the_plan_lines_give_each_logged_load_s_expert_cache_to_the_byte() {
 }
 
 #[test]
-fn the_reduced_trace_is_two_layers_of_three_chunks_at_top_10_and_a_lookahead_of_16() {
+fn the_reduced_trace_is_two_layers_of_three_chunks_at_top_8_and_a_lookahead_of_16() {
     let study = fixture();
-    assert_eq!((study.catalog.layers(), study.catalog.experts()), (2, 512));
-    assert_eq!((study.top_k, study.lookahead), (10, 16));
+    assert_eq!((study.catalog.layers(), study.catalog.experts()), (2, 256));
+    assert_eq!((study.top_k, study.lookahead), (8, 16));
     let chunks: Vec<_> = study.chunks.iter().map(|c| (c.domain.as_str(), c.id, c.tokens)).collect();
-    assert_eq!(chunks, [("code", 0, 96), ("it", 12, 96), ("math", 28, 96)]);
+    assert_eq!(chunks, [("rtx5090", 0, 96), ("rtx5090", 24, 96), ("rtx5090", 48, 96)]);
     // The last layer of the slice has no lookahead, as the model's last.
     assert!(study.chunks.iter().all(|c| (0..c.tokens).all(|t| c.lookahead(t, 1, 16).is_empty())));
     assert!(study.chunks.iter().all(|c| (0..c.tokens).all(|t| c.lookahead(t, 0, 16).len() == 16)));
@@ -101,7 +104,7 @@ fn the_replay_on_the_reduced_trace_counts_what_it_counted_when_it_was_recorded()
 #[test]
 fn every_decoded_token_uses_both_projections_of_each_expert_it_selects() {
     let study = fixture();
-    let per_token = 2 * 10 * 2;
+    let per_token = 2 * 8 * 2;
     for (name, t) in fixture_runs(&study) {
         assert_eq!(t.uses, t.decoded * per_token, "{name}: one use per lane, projection and selected expert");
         assert!(t.hits <= t.uses && t.fixed_hits <= t.hits, "{name}");
@@ -118,7 +121,7 @@ fn every_decoded_token_uses_both_projections_of_each_expert_it_selects() {
 #[test]
 fn a_cache_that_holds_every_expert_decodes_without_a_copy() {
     let study = fixture();
-    let shape = StepShape { rows: 1, step_tokens: 2048, top_k: 10 };
+    let shape = StepShape { rows: 1, step_tokens: 2048, top_k: 8 };
     let total = study.catalog.total_bytes();
     for fixed in [0, total / 4] {
         let split = Split::new(&study.catalog, &study.traffic, shape, total, fixed);
@@ -134,9 +137,10 @@ fn a_cache_that_holds_every_expert_decodes_without_a_copy() {
 fn a_fixed_part_is_whole_calibration_hottest_experts_and_leaves_the_lru_the_rest() {
     let study = fixture();
     let (cache, fixed) = fixture_split_bytes(&study);
-    let shape = StepShape { rows: 1, step_tokens: 2048, top_k: 10 };
+    let shape = StepShape { rows: 1, step_tokens: 2048, top_k: 8 };
     let split = Split::new(&study.catalog, &study.traffic, shape, cache, fixed);
-    let heaviest_expert = 1_646_592 + 827_392;
+    // Qwen4-35B-A3B's K-4 gate-up and down records.
+    let heaviest_expert = 1_056_768 + 532_480;
     assert!(split.fixed_bytes() >= fixed && split.fixed_bytes() < fixed + heaviest_expert, "{}", split.fixed_bytes());
     assert_eq!(split.fixed_bytes() + split.lru_bytes(), split.pooled_bytes());
     assert_eq!(split.host_pool_bytes(&study.catalog), study.catalog.total_bytes() - split.fixed_bytes());
@@ -151,7 +155,7 @@ fn a_fixed_part_is_whole_calibration_hottest_experts_and_leaves_the_lru_the_rest
 fn a_swap_keeps_each_class_s_fixed_slots_and_writes_back_what_it_demotes() {
     let study = fixture();
     let (cache, fixed) = fixture_split_bytes(&study);
-    let shape = StepShape { rows: 1, step_tokens: 2048, top_k: 10 };
+    let shape = StepShape { rows: 1, step_tokens: 2048, top_k: 8 };
     let split = Split::new(&study.catalog, &study.traffic, shape, cache, fixed);
     // In turns: on one serving life of the slice's 288 tokens no LRU
     // projection comes back more often than the coldest fixed one is used.
@@ -173,4 +177,83 @@ fn a_swap_keeps_each_class_s_fixed_slots_and_writes_back_what_it_demotes() {
         let last = swapper.swaps.last().unwrap();
         assert!(m.is_pinned(last.0) && !m.is_pinned(last.1));
     }
+}
+
+/// The swap rule's variants the study replays (#855): which copies count as
+/// reloads, a margin, a longer period, one swap a check.
+fn variant_rules() -> [SwapRule; 6] {
+    [
+        SwapRule::STUDY,
+        SwapRule { reloads: Reloads::UsedCopies, ..SwapRule::STUDY },
+        SwapRule { reloads: Reloads::Misses, ..SwapRule::STUDY },
+        SwapRule { margin: 2.0, ..SwapRule::STUDY },
+        SwapRule { period_rounds: 32, half_life_checks: 32.0, ..SwapRule::STUDY },
+        SwapRule { per_check: 1, ..SwapRule::STUDY },
+    ]
+}
+
+#[test]
+fn every_swap_falls_on_a_check_and_no_check_passes_its_rule_s_cap() {
+    let study = fixture();
+    let (cache, fixed) = fixture_split_bytes(&study);
+    let shape = StepShape { rows: 1, step_tokens: 2048, top_k: 8 };
+    let split = Split::new(&study.catalog, &study.traffic, shape, cache, fixed);
+    let protocol = Protocol::Turns { prompt: 16, decodes: 32 };
+    for rule in variant_rules() {
+        let mut m = model(&study, &split, Levers::SERVED);
+        let mut swapper = Swapper::new(rule, &m);
+        let t = replay_with(&study, &mut m, 2, protocol, Some(&mut swapper));
+        assert_eq!(swapper.checks, t.rounds / u64::from(rule.period_rounds), "{rule:?}: a check every period");
+        assert_eq!(swapper.swap_rounds.len(), swapper.swaps.len(), "{rule:?}");
+        assert!(swapper.swap_rounds.iter().all(|r| r % u64::from(rule.period_rounds) == 0), "{rule:?}");
+        assert!(swapper.swap_rounds.windows(2).all(|w| w[0] <= w[1]), "{rule:?}: in order");
+        for round in &swapper.swap_rounds {
+            let at = swapper.swap_rounds.iter().filter(|r| *r == round).count();
+            assert!(at as u32 <= rule.per_check, "{rule:?}: {at} swaps at round {round}");
+        }
+        assert!(t.swaps <= rule.cap(t.rounds), "{rule:?}");
+    }
+}
+
+#[test]
+fn a_rule_swaps_once_the_lru_projection_s_reloads_pass_its_margin_times_the_fixed_one_s_uses() {
+    let today = SwapRule::STUDY;
+    assert!(today.passes(3.0, 2.0) && !today.passes(2.0, 2.0), "today's: as soon as they pass");
+    let margin = SwapRule { margin: 2.0, ..SwapRule::STUDY };
+    assert!(!margin.passes(3.0, 2.0) && !margin.passes(4.0, 2.0) && margin.passes(4.5, 2.0));
+    // A fixed projection the decode has not used gives way to any reload, whatever the margin.
+    assert!(SwapRule { margin: 1e9, ..SwapRule::STUDY }.passes(0.5, 0.0));
+}
+
+#[test]
+fn each_reload_source_counts_the_misses_and_its_own_share_of_the_prefetches() {
+    let id = |expert| ProjectionId::new(0, expert, Projection::Down);
+    // One miss, two prefetches for the next layer, and the first use of an
+    // earlier prefetch among the hits.
+    let out = StepOutcome {
+        hits: vec![id(1), id(2)],
+        prefetch_hits: vec![id(2)],
+        misses: vec![(id(3), Admission::Slot)],
+        prefetches: vec![(id(4), Admission::Slot), (id(5), Admission::Slot)],
+        ..StepOutcome::default()
+    };
+    assert_eq!(Reloads::Copies.of(&out), [id(3), id(4), id(5)]);
+    assert_eq!(Reloads::UsedCopies.of(&out), [id(3), id(2)]);
+    assert_eq!(Reloads::Misses.of(&out), [id(3)]);
+}
+
+#[test]
+fn a_swap_is_reversed_when_a_later_one_within_the_window_takes_either_of_its_two_back() {
+    let id = |expert| ProjectionId::new(0, expert, Projection::GateUp);
+    let (a, b, c, d) = (id(1), id(2), id(3), id(4));
+    // A for B at 16; C for A at 32 (A demoted again); B for D at 2,000 (B
+    // promoted again, 1,984 rounds after); D for C at 2,016 (D promoted
+    // again; C demoted again, 1,984 rounds after).
+    let swaps = [(a, b), (c, a), (b, d), (d, c)];
+    let rounds = [16, 32, 2_000, 2_016];
+    assert_eq!(reversed_within(&swaps, &rounds, 0), 0);
+    assert_eq!(reversed_within(&swaps, &rounds, 16), 2, "the first by the second, the third by the fourth");
+    assert_eq!(reversed_within(&swaps, &rounds, 1_024), 2);
+    // The first is reversed twice (by the second, and by the third), and counts once.
+    assert_eq!(reversed_within(&swaps, &rounds, 1_984), 3, "the second by the fourth too");
 }

@@ -156,7 +156,7 @@ no card read, every entry is available.
 ```
 ignis-server model download                          # the configured --model-id (qwen3.8-27b by default)
 ignis-server model download qwen3.8-flash-next       # one or more ids
-ignis-server model download qwen4-35b-a3b            # one .ignis file, no sidecar: from 0.12.0 the NVFP4 file, 34 GB, on a 32 GB Blackwell card or with no card read
+ignis-server model download qwen4-35b-a3b            # one .ignis file, no sidecar: the NVFP4 file, 34 GB, on a 32 GB Blackwell card or with no card read
 ignis-server model download --all                    # every entry (refused when the card cannot load one)
 ignis-server model download qwen3.8-27b --out /mnt/usb   # somewhere other than --download-path
 ```
@@ -403,8 +403,8 @@ whole entry when it is not there
 ```
 ignis-server                                      # asks first: the size, the source, the destination
 ignis-server --model-id qwen3.8-flash-next        # the same, for another catalog entry
-ignis-server --model-id qwen4-35b-a3b             # finds or fetches the card's default file: qwen4_35b_a3b_nvfp4.ignis from 0.12.0
-ignis-server --model-id qwen4-35b-a3b-trellis-3bpw   # from 0.12.0: finds or fetches qwen4_35b_a3b.ignis, the trellis file
+ignis-server --model-id qwen4-35b-a3b             # finds or fetches the card's default file: qwen4_35b_a3b_nvfp4.ignis
+ignis-server --model-id qwen4-35b-a3b-trellis-3bpw   # finds or fetches qwen4_35b_a3b.ignis, the trellis file
 ignis-server --download-enabled false             # never fetches: the placeholder template and the CPU mock
 ignis-server --download-path /weights
 ```

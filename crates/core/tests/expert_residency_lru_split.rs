@@ -6,7 +6,7 @@
 //!
 //! `#[ignore]` and machine-local: it reads the converter's traces from
 //! `IGNIS_FLASH_NEXT_TRACES` (the artifact directory; flash-next-layout.md
-//! §9, §12), as the other residency studies do. Four tests:
+//! §9, §12), as the other residency studies do. Three tests:
 //! - `lru_split_anchor`: the replay at the partial-exclusive study's cache
 //!   and protocol gives that finding's numbers back
 //!   (`docs/findings/2026-10-18-partial-exclusive-expert-pool.md`);
@@ -15,11 +15,11 @@
 //!   effect, and the swaps' cap;
 //! - `lru_split_study`: the matrix, printed (budgets: the rtx5090 profile's
 //!   and 12, 16 and 24 GB cards; `IGNIS_REPLAY_THREADS` threads, 2 by
-//!   default, 3 at most);
-//! - `lru_split_fixture`: the reduced trace the CI test replays
-//!   (`fixtures/residency_replay/`) is the one these traces give;
-//!   `IGNIS_RECORD_REPLAY_FIXTURE=1` writes it again (the CI test writes
-//!   its expected tallies, `expected.json`, under the same variable).
+//!   default, 3 at most).
+//!
+//! The reduced trace the CI test replays (`fixtures/residency_replay/`) is a
+//! slice of Qwen4-35B-A3B's recorded routing (`qwen4_routing_replay.rs`'s
+//! `qwen4_fixture`).
 
 #[path = "support/routing_traces.rs"]
 mod routing_traces;
@@ -27,13 +27,13 @@ mod routing_traces;
 #[path = "support/residency_replay.rs"]
 mod residency_replay;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use residency_replay::{
     CARD_16GB_PLAN, Levers, PlanLines, Protocol, RTX5090_BUDGET_BYTES, RTX5090_PLAN, RTX5090_ROWS, Split, StepShape,
     SwapRule, Tally, card_budget_bytes, model, replay,
 };
-use routing_traces::{Study, load, read_i16};
+use routing_traces::{Study, load};
 
 fn root() -> Option<PathBuf> {
     let path = PathBuf::from(std::env::var_os("IGNIS_FLASH_NEXT_TRACES")?);
@@ -315,97 +315,4 @@ fn row(r: &Run) -> String {
         r.on.swaps,
         mb(r.on.write_back_per_token()),
     )
-}
-
-// ---- the CI fixture -------------------------------------------------------
-
-/// The fixture's slice: two consecutive layers of the middle of the model,
-/// the first tokens of three test chunks of three domains, the lookahead
-/// stored 16 wide (the served width), its last layer's ranking -1.
-const FIXTURE_LAYERS: std::ops::Range<usize> = 22..24;
-const FIXTURE_CHUNKS: [(&str, u64); 3] = [("code", 0), ("it", 12), ("math", 28)];
-const FIXTURE_TOKENS: usize = 96;
-const FIXTURE_WIDTH: usize = 16;
-
-fn fixture_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/residency_replay")
-}
-
-/// The fixture's tree, file by file, as the slice of `root`'s traces gives
-/// it.
-fn fixture_files(root: &Path, study: &Study) -> Vec<(PathBuf, Vec<u8>)> {
-    let text = std::fs::read_to_string(root.join("work/converter.json")).expect("converter.json");
-    let json: serde_json::Value = serde_json::from_str(&text).expect("json");
-    let slice = |key: &str| -> Vec<serde_json::Value> {
-        json[key]["layers"].as_array().expect(key)[FIXTURE_LAYERS].to_vec()
-    };
-    let k_map: Vec<_> = slice("k_map").iter().map(|l| serde_json::json!({"gu": l["gu"], "dn": l["dn"]})).collect();
-    let traffic: Vec<_> = slice("expert_traffic").iter().map(|l| serde_json::json!({"counts": l["counts"]})).collect();
-    let classes: Vec<_> = json["k_classes"]
-        .as_array()
-        .expect("k_classes")
-        .iter()
-        .map(|c| serde_json::json!({"class": c["class"], "record_bytes": c["record_bytes"]}))
-        .collect();
-    let converter = serde_json::json!({
-        "k_map": {"layers": k_map},
-        "k_classes": classes,
-        "expert_traffic": {"layers": traffic},
-    });
-    let mut files = vec![(PathBuf::from("work/converter.json"), format!("{converter}\n").into_bytes())];
-    let layers = FIXTURE_LAYERS.len();
-    for (domain, id) in FIXTURE_CHUNKS {
-        let chunk = study.chunks.iter().find(|c| c.domain == domain && c.id == id).expect("a fixture chunk");
-        let mut experts = Vec::new();
-        let mut lookahead = Vec::new();
-        for t in 0..FIXTURE_TOKENS {
-            for (i, layer) in FIXTURE_LAYERS.enumerate() {
-                experts.extend(chunk.selected(t, layer).iter().map(|&e| e as i16));
-                let row = chunk.lookahead(t, layer, FIXTURE_WIDTH);
-                assert_eq!(row.len(), FIXTURE_WIDTH, "a ranking below the model's last layer is whole");
-                if i + 1 < layers {
-                    lookahead.extend(row.iter().map(|&e| e as i16));
-                } else {
-                    lookahead.extend(std::iter::repeat_n(-1i16, FIXTURE_WIDTH));
-                }
-            }
-        }
-        let bytes = |v: &[i16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
-        let dir = PathBuf::from("traces").join(domain);
-        let manifest = serde_json::json!({"tokens": FIXTURE_TOKENS, "layers": layers, "set": "test", "chunks": [id], "valid": [FIXTURE_TOKENS]});
-        files.push((dir.join("manifest.json"), format!("{manifest}\n").into_bytes()));
-        files.push((dir.join("experts.i16"), bytes(&experts)));
-        files.push((dir.join("lookahead.i16"), bytes(&lookahead)));
-    }
-    files
-}
-
-#[test]
-#[ignore = "machine-local: IGNIS_FLASH_NEXT_TRACES"]
-fn lru_split_fixture() {
-    let Some(root) = root() else {
-        ignis_core::gpu_profile::skip_or_fail("IGNIS_FLASH_NEXT_TRACES names no converter traces (work/converter.json and traces/)");
-        return;
-    };
-    let study = load(&root);
-    let files = fixture_files(&root, &study);
-    let dir = fixture_dir();
-    let record = std::env::var("IGNIS_RECORD_REPLAY_FIXTURE").is_ok_and(|v| v == "1");
-    for (path, bytes) in &files {
-        let at = dir.join(path);
-        if record {
-            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
-            std::fs::write(&at, bytes).unwrap();
-        } else {
-            assert_eq!(&std::fs::read(&at).unwrap_or_default(), bytes, "{}: IGNIS_RECORD_REPLAY_FIXTURE=1 writes it again", at.display());
-        }
-    }
-    let fixture = load(&dir);
-    let total: usize = files.iter().map(|(_, b)| b.len()).sum();
-    println!("fixture: {} trace files, {total} bytes", files.len());
-    // The slice is the traces': its first chunk's first token, layer 0 of
-    // the slice, is the full trace's at layer 22.
-    let code = study.chunks.iter().find(|c| c.domain == "code" && c.id == 0).unwrap();
-    assert_eq!(fixture.chunks[0].selected(0, 0), code.selected(0, FIXTURE_LAYERS.start));
-    assert_eq!(read_i16(&dir.join("traces/code/experts.i16")).len(), FIXTURE_TOKENS * FIXTURE_LAYERS.len() * study.top_k);
 }

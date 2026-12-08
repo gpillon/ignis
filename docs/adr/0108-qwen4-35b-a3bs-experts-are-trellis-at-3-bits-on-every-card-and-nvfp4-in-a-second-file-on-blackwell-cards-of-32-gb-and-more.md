@@ -25,11 +25,11 @@ one.
     VRAM it lacks and the trellis id. The kernels read their records through the residency's slot table, so a later
     residency can offload them unchanged.
   - The MTP head keeps its trellis experts in both files, so drafting answers alike whichever file runs.
-- **The default on Blackwell cards of 32 GB and more.** [#850 DECISION, to fill from the finding's numbers: the
-  family name `qwen4-35b-a3b` answers there with the NVFP4 file | the trellis file, because <first token at 8,192
-  and 65,536 tokens, writing at one and four requests with drafting off, the MTP head and DFlash2, the room for
-  conversations each leaves, the KLD on both routes>.] The other file stays loadable by its id. Below that class,
-  and on another generation, the trellis file is the only one.
+- **The default on Blackwell cards of 32 GB and more.** The family name `qwen4-35b-a3b` answers there with the NVFP4
+  file, measured on the RTX 5090: a prompt's first token 15-18% sooner from 8,192 tokens up in every drafting arm,
+  writing within -3 to +4%, the written tokens nearer BF16 and the prompt's further, and half the KV room or less,
+  about a million tokens at a context of 983,040. The other file stays loadable by its id. Below that class, and on
+  another generation, the trellis file is the only one.
 
 ## Considered Options
 
@@ -38,7 +38,8 @@ one.
 - **FP4 activations for written rows.** Writing is bound by the bytes it reads, so they would buy little. FP8 or
   8-bit integer activations come next only if 16-bit writing measures slower than trellis, the owner choosing with
   the numbers.
-- **An NVFP4 MTP head.** Made only if NVFP4 writing measures faster than trellis writing.
+- **An NVFP4 MTP head.** NVFP4 writing measured 1-4% faster than trellis writing, too little for a second head:
+  not made, on the owner's word.
 - **NVFP4 experts in host RAM, or NVFP4 on 16 and 24 GB cards.** No route reads them from the host: that is the
   expert residency spec's.
 - **NVFP4 for the dense matrices.** They stay the trellis file's FP8, byte for byte.

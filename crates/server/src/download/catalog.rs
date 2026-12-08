@@ -1097,7 +1097,7 @@ mod tests {
     /// link's.
     macro_rules! qwen4_nvfp4_revision {
         () => {
-            "95bbd93d2c813b046d212c140ae5e76be1c0003d"
+            "ec6749e56b78af1eaa837d87a7e05d4fb2566c8f"
         };
     }
 
