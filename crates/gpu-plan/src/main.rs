@@ -28,7 +28,8 @@
 //! executables in a target's `deps/` ([`ignis_gpu_plan::sweep`]), and prints
 //! one line with the files removed and the bytes freed: with `--built`, the
 //! copies a build did not report of the units it did (the file lists the
-//! `executable` paths cargo reported, one a line; the `deps/` is theirs), or
+//! executables, rlibs and rmetas cargo reported, one a line; each `deps/`
+//! they are in, the host's and the triple's, is swept on its own), or
 //! with `--deps`, all but the newest copy of each unit. `--dry-run` names
 //! each copy instead and deletes nothing. Exit codes: 0, 2 a usage error or a
 //! directory that cannot be read; a copy that cannot be deleted is named.
@@ -165,54 +166,61 @@ fn sweep(args: &[String]) -> Result<(), String> {
             _ => return Err(SWEEP_USAGE.to_owned()),
         }
     }
-    let (deps, executables) = match (built, deps) {
+    let sweeps = match (built, deps) {
         (Some(list), None) => {
-            let executables: Vec<PathBuf> =
+            let paths: Vec<PathBuf> =
                 read(&list)?.lines().map(|line| line.trim_start_matches('\u{feff}').trim()).filter(|line| !line.is_empty()).map(PathBuf::from).collect();
-            // The build's own deps/: the directory its test executables are in.
-            let mut dirs: Vec<PathBuf> = executables
-                .iter()
-                .filter_map(|path| path.parent())
-                .filter(|dir| dir.file_name().is_some_and(|name| name == "deps"))
-                .filter_map(|dir| std::fs::canonicalize(dir).ok())
-                .collect();
-            dirs.sort();
-            dirs.dedup();
-            match dirs.as_slice() {
-                [] => {
-                    println!("target sweep: the build reported no test executable in a deps directory: nothing to sweep");
-                    return Ok(());
-                }
-                [dir] => (dir.clone(), Some(executables)),
-                _ => return Err(format!("the build's executables are in {} deps directories, not one: not sweeping", dirs.len())),
+            // Each deps/ the build's paths are in, on its own.
+            let sweeps = sweep::plan_built(&paths, std::env::consts::EXE_SUFFIX).map_err(|e| e.to_string())?;
+            if sweeps.is_empty() {
+                println!("target sweep: the build reported nothing in a deps directory: nothing to sweep");
+                return Ok(());
             }
+            sweeps
         }
-        (None, Some(dir)) => (dir, None),
+        (None, Some(dir)) => {
+            let chosen = sweep::plan(&dir, std::env::consts::EXE_SUFFIX, Keep::Newest).map_err(|e| format!("{}: {e}", dir.display()))?;
+            vec![(dir, chosen)]
+        }
         _ => return Err(SWEEP_USAGE.to_owned()),
     };
-    let shown = deps.display().to_string();
-    let shown = shown.strip_prefix(r"\\?\").unwrap_or(&shown);
-    let keep = match &executables {
-        Some(executables) => Keep::Built(executables),
-        None => Keep::Newest,
-    };
-    let chosen = sweep::plan(&deps, std::env::consts::EXE_SUFFIX, keep).map_err(|e| format!("{}: {e}", deps.display()))?;
+    let shown: Vec<String> = sweeps
+        .iter()
+        .map(|(deps, _)| {
+            let shown = deps.display().to_string();
+            shown.strip_prefix(r"\\?\").unwrap_or(&shown).to_owned()
+        })
+        .collect();
+    let shown = shown.join(", ");
     if dry_run {
-        for path in chosen.copies.iter().map(|files| &files[0]).chain(&chosen.incremental) {
-            let path = path.display().to_string();
-            println!("  {}", path.strip_prefix(r"\\?\").unwrap_or(&path));
+        let mut total = sweep::Sweep::default();
+        for (_, chosen) in &sweeps {
+            for path in chosen.copies.iter().map(|files| &files[0]).chain(&chosen.incremental) {
+                let path = path.display().to_string();
+                println!("  {}", path.strip_prefix(r"\\?\").unwrap_or(&path));
+            }
+            total.copies.extend(chosen.copies.iter().cloned());
+            total.incremental.extend(chosen.incremental.iter().cloned());
+            total.bytes += chosen.bytes;
         }
         println!(
             "target sweep (dry run): would remove {} files of {} stale copies and {} incremental directories, {} ({})",
-            chosen.files(),
-            chosen.copies.len(),
-            chosen.incremental.len(),
-            sweep::gigabytes(chosen.bytes),
+            total.files(),
+            total.copies.len(),
+            total.incremental.len(),
+            sweep::gigabytes(total.bytes),
             shown
         );
         return Ok(());
     }
-    let removed = sweep::remove(&chosen);
+    let mut removed = sweep::Removed::default();
+    for (_, chosen) in &sweeps {
+        let one = sweep::remove(chosen);
+        removed.files += one.files;
+        removed.dirs += one.dirs;
+        removed.bytes += one.bytes;
+        removed.failed.extend(one.failed);
+    }
     println!(
         "target sweep: removed {} files and {} incremental directories, {} freed ({})",
         removed.files,
