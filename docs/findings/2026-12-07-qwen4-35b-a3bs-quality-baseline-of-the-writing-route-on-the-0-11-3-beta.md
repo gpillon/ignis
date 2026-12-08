@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B's quality against BF16 on the 0.11.3 beta: the prompt route and the writing route, on both KV formats
 
 - Kind: experiment
-- Status: current
+- Status: corrected
 - Observed: 2026-12-07
 - Last verified: 2026-12-07
 - Scope: Flash-Next program on Qwen4-35B-A3B, the trellis 3.0 artifact, KL divergence and top-1 agreement against the
@@ -12,7 +12,8 @@
   https://github.com/gpillon/ignis/issues/883,
   [routed experts in prefill](2026-12-05-qwen4-35b-a3bs-routed-experts-in-prefill.md)
 - Superseded by: none
-- Summary: 0.11.3 beta, 197,440 positions: prompt route on hq-e8-2b 0.058110 nats (#826's figure); writing route 0.063671 on hq-e8-2b and 0.053957 on BF16 KV, decode at 4 lanes and verify at 1 lane identical
+- Corrected by: [#891's finding](2026-12-08-qwen4-35b-a3bs-prompt-rows-read-as-decode-rows-on-hq-e8-2b.md)
+- Summary: 0.11.3 beta, 197,440 positions: writing route 0.063671 on hq-e8-2b, 0.053957 on BF16 KV; prompt route 0.053829 on BF16 KV, 0.058110 on hq-e8-2b (from #891 0.063446, reading keys as the writing route)
 
 ## Question
 
@@ -76,6 +77,9 @@ its gate. Prompt and writing columns are against BF16 reference logits.
 3. **On hq-e8-2b the writing route reads 0.063671 against the prompt route's 0.058110 (+9.6%).** The difference sits
    in long8192 (0.056312 against 0.046458, top-1 90.40% against 91.13%), and test2048 reads 0.067326 against 0.063899
    (+5.4%). The prompt route's test2048 cells read the same on both KV formats to the last digit.
+   (Corrected 2026-12-08, [#891's finding](2026-12-08-qwen4-35b-a3bs-prompt-rows-read-as-decode-rows-on-hq-e8-2b.md): the gap was the routes' reads, not the format's cost. From #891 a prompt
+   row reads each key as the decode row at its position does, and the prompt route on hq-e8-2b reads 0.063446,
+   0.4% from the writing route's 0.063671.)
 4. **The two long8192 domains pass the converter's limit on BF16 KV in every route and fail it on hq-e8-2b in both
    routes** (writing: 0.050352 and 0.062271 against 0.038133 and 0.048966; prompt: 0.040306 and 0.052610). The
    test2048 domains pass on all four cells, each of the eleven inside its limit, the writing
@@ -100,4 +104,5 @@ verify at 1 lane agreeing exactly is the only repeat.
 #881 and #883 rerun these four cells, on this artifact and these two sets, with the commands above, and hold the
 writing route's all-positions KL to 0.053957 (BF16 KV) and 0.063671 (hq-e8-2b) and the prompt route's to 0.053829 and
 0.058110. A cell that moves is a numerical change to explain; the writing route's verify at 1 lane and decode at 4
-lanes must keep agreeing exactly.
+lanes must keep agreeing exactly. (Corrected 2026-12-08, [#891's finding](2026-12-08-qwen4-35b-a3bs-prompt-rows-read-as-decode-rows-on-hq-e8-2b.md): from #891 the prompt route's figure on hq-e8-2b
+is 0.063446; the other three hold.)

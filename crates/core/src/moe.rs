@@ -93,9 +93,19 @@ pub struct MoePlan {
     pub total: u64,
 }
 
+/// A layer's static activation scales for its NVFP4 experts, 1:1 with `struct
+/// ignis_moe_nvfp4_scales`: the checkpoint's `input_scale` of gate/up (gate's and up's are one
+/// value) and of down, shared by the layer's experts (GitHub #847).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Nvfp4Scales {
+    pub gate_up: f32,
+    pub down: f32,
+}
+
 /// 1:1 with `kernel/include/ignis_moe.h`.
 pub mod ffi {
-    use super::{MoeGeometry, MoePlan, MoeSlot, MoeWorkspace};
+    use super::{MoeGeometry, MoePlan, MoeSlot, MoeWorkspace, Nvfp4Scales};
     use std::os::raw::{c_char, c_void};
 
     unsafe extern "C" {
@@ -197,6 +207,37 @@ pub mod ffi {
         ) -> i32;
         pub fn ignis_moe_stream_sync(stream: *mut c_void) -> i32;
         pub fn ignis_moe_last_error() -> *const c_char;
+        pub fn ignis_moe_nvfp4_record_bytes(geometry: *const MoeGeometry, projection: u32, bytes: *mut u64) -> i32;
+        pub fn ignis_moe_nvfp4_quantize(
+            x: *const c_void,
+            rows: u32,
+            width: u32,
+            scale: f32,
+            codes: *mut u8,
+            block_scales: *mut u8,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn ignis_moe_nvfp4_experts_decode(
+            x: *const c_void,
+            tokens: u32,
+            ids: *const i32,
+            weights: *const f32,
+            slots: *const MoeSlot,
+            workspace: *const MoeWorkspace,
+            acc: *mut i64,
+            stream: *mut c_void,
+        ) -> i32;
+        pub fn ignis_moe_nvfp4_experts_prefill(
+            x: *const c_void,
+            tokens: u32,
+            ids: *const i32,
+            weights: *const f32,
+            slots: *const MoeSlot,
+            scales: *const Nvfp4Scales,
+            workspace: *const MoeWorkspace,
+            acc: *mut i64,
+            stream: *mut c_void,
+        ) -> i32;
     }
 }
 
@@ -324,6 +365,69 @@ pub unsafe fn experts_prefill(
     stream: *mut c_void,
 ) -> Result<(), String> {
     check(unsafe { ffi::ignis_moe_experts_prefill(x, tokens, ids, weights, slots, workspace, acc, stream) })
+}
+
+/// Bytes of one NVFP4 expert-projection record, padding included (flash-next-layout.md §15.1).
+pub fn nvfp4_record_bytes(geometry: &MoeGeometry, projection: u32) -> Result<u64, String> {
+    let mut bytes = 0u64;
+    check(unsafe { ffi::ignis_moe_nvfp4_record_bytes(geometry, projection, &mut bytes) })?;
+    Ok(bytes)
+}
+
+/// The NVFP4 activation quantizer alone (ignis_moe.h): `rows` BF16 rows of `width` by `scale`
+/// into E2M1 codes `[rows][width / 2]` and E4M3 block scales `[rows][width / 16]`.
+///
+/// # Safety
+/// Every pointer is a device pointer of the size the shapes imply; `codes` 4-byte aligned.
+pub unsafe fn nvfp4_quantize(
+    x: *const c_void,
+    rows: u32,
+    width: u32,
+    scale: f32,
+    codes: *mut u8,
+    block_scales: *mut u8,
+    stream: *mut c_void,
+) -> Result<(), String> {
+    check(unsafe { ffi::ignis_moe_nvfp4_quantize(x, rows, width, scale, codes, block_scales, stream) })
+}
+
+/// Qwen4-35B-A3B's routed experts in NVFP4 on decode and verify rows (1..=decode_tokens, A16), into
+/// the fixed-point `acc`; the slot table's entries are NVFP4 records.
+///
+/// # Safety
+/// Every pointer is a device pointer of the size `tokens` and the workspace plan imply.
+pub unsafe fn nvfp4_experts_decode(
+    x: *const c_void,
+    tokens: u32,
+    ids: *const i32,
+    weights: *const f32,
+    slots: *const MoeSlot,
+    workspace: &MoeWorkspace,
+    acc: *mut i64,
+    stream: *mut c_void,
+) -> Result<(), String> {
+    check(unsafe { ffi::ignis_moe_nvfp4_experts_decode(x, tokens, ids, weights, slots, workspace, acc, stream) })
+}
+
+/// Qwen4-35B-A3B's routed experts in NVFP4 on prompt rows (W4A4, by the layer's activation
+/// `scales`), into the fixed-point `acc`.
+///
+/// # Safety
+/// Every pointer is a device pointer of the size `tokens` and the workspace plan imply.
+pub unsafe fn nvfp4_experts_prefill(
+    x: *const c_void,
+    tokens: u32,
+    ids: *const i32,
+    weights: *const f32,
+    slots: *const MoeSlot,
+    scales: &Nvfp4Scales,
+    workspace: &MoeWorkspace,
+    acc: *mut i64,
+    stream: *mut c_void,
+) -> Result<(), String> {
+    check(unsafe {
+        ffi::ignis_moe_nvfp4_experts_prefill(x, tokens, ids, weights, slots, scales, workspace, acc, stream)
+    })
 }
 
 /// The FP8 row-scale linear; `y_f32` selects fp32 output, else BF16.

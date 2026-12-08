@@ -108,6 +108,23 @@ impl GpuGeneration {
     }
 }
 
+/// GitHub #847: why `card`, of `capability`, cannot run routed experts in
+/// the expert format NVFP4; `None` where it can. Their kernels are
+/// Blackwell's alone (the FP4 conversions of the leaf's sm_120a set): a card
+/// of any other generation, or of none, is refused by name.
+pub fn nvfp4_experts_refusal(card: &str, capability: ComputeCapability) -> Option<String> {
+    let generation = match GpuGeneration::of(capability) {
+        Some(GpuGeneration::Blackwell) => return None,
+        Some(generation) => format!("of the {} generation", generation.as_str()),
+        None => "of no generation this build knows".to_owned(),
+    };
+    Some(format!(
+        "the routed experts are in the expert format nvfp4, whose kernels run on a card of the Blackwell \
+         generation ({}) only: {card} (compute capability {capability}) is {generation}",
+        GpuGeneration::Blackwell.cards()
+    ))
+}
+
 impl fmt::Display for GpuGeneration {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -663,6 +680,25 @@ mod tests {
 
     fn cc(major: u32, minor: u32) -> ComputeCapability {
         ComputeCapability::new(major, minor)
+    }
+
+    /// GitHub #847: NVFP4 experts load on a Blackwell card alone; a card of
+    /// another generation, or of none, is refused naming the format, the
+    /// card and what it is.
+    #[test]
+    fn nvfp4_experts_are_refused_below_blackwell_by_name() {
+        for capability in [cc(12, 0), cc(12, 1)] {
+            assert_eq!(nvfp4_experts_refusal("a test card", capability), None, "{capability}");
+        }
+        for (capability, is) in [(cc(8, 6), "of the ampere generation"), (cc(8, 9), "of the ada generation"), (cc(10, 0), "of no generation")] {
+            let refused = nvfp4_experts_refusal("a test card", capability).expect("refused");
+            assert!(
+                refused.contains("expert format nvfp4")
+                    && refused.contains("Blackwell")
+                    && refused.contains(&format!("a test card (compute capability {capability}) is {is}")),
+                "{refused}"
+            );
+        }
     }
 
     /// Spec #474: the GPU generation follows from the compute capability the

@@ -369,8 +369,12 @@ int32_t run(const Geometry &g, const Kv &kv, const indexer::Rope &rope, const Qs
     source.logical_pages = kv.logical_pages;
     source.kv_heads = kKvHeads;
     source.mode = sparse::KvSource::Mode::Paged;
+    // GitHub #891: a Qwen4-35B-A3B prompt call's rows read each key as the decode row at their
+    // position does, so its bits do not depend on where its chunks are cut.
+    const bool as_decode = hq && sparse::prompt_reads_as_decode(g, kv.residual_k != nullptr, batch);
+    sparse::HqSource src;
+    sparse::PromptRows prompt_rows;
     if (hq) {
-      sparse::HqSource src;
       src.k_codes = static_cast<const uint8_t *>(kv.k);
       src.k_meta = static_cast<const uint8_t *>(kv.k_meta);
       src.v_codes = static_cast<const uint8_t *>(kv.v);
@@ -385,8 +389,14 @@ int32_t run(const Geometry &g, const Kv &kv, const indexer::Rope &rope, const Qs
       src.ring_valid = kv.ring;
       sparse::Status st = nullptr;
       // A decode or verify call decodes its rows' listed tokens; a prefill chunk its lane's visible
-      // rows, once for all its rows.
-      if (!selection.dense && (batch.tokens == 1 || batch.verify != nullptr)) {
+      // rows, once for all its rows (a Qwen4-35B-A3B one its window rows, its far rows after the
+      // append).
+      if (as_decode) {
+        const std::size_t bytes = sparse::prompt_hq_bytes(g, rows, batch.max_visible);
+        auto *kd = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(bytes).data);
+        auto *vd = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(bytes).data);
+        st = sparse::decode_prompt_window_hq(g, src, batch, kd, vd, &prompt_rows, stream);
+      } else if (!selection.dense && (batch.tokens == 1 || batch.verify != nullptr)) {
         const std::size_t bytes = sparse::listed_hq_bytes(g, rows);
         auto *kd = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(bytes).data);
         auto *vd = static_cast<__nv_bfloat16 *>(scratch.alloc_bytes(bytes).data);
@@ -402,7 +412,12 @@ int32_t run(const Geometry &g, const Kv &kv, const indexer::Rope &rope, const Qs
     if (const Status st = append(g, kv, batch, k, v, stream)) return fail(st);
 
     bool gated = false;
-    if (selection.dense) {
+    if (as_decode) {
+      if (const sparse::Status st = sparse::decode_prompt_far_hq(g, src, batch, prompt_rows, stream)) return fail(st);
+      if (const sparse::Status st = sparse::attend_prompt(g, prompt_rows, batch, q, selection, out, stream)) {
+        return fail(st);
+      }
+    } else if (selection.dense) {
       if (const Status st = attend_dense(g, source, kv.slots, batch, q, out, stream)) return fail(st);
     } else {
       const std::size_t partials = sparse::partial_bytes(g, rows, launch);
@@ -521,12 +536,14 @@ int32_t fn_qsa_keys(const Context &ctx, int32_t attn_ordinal, const QsaWeights &
 // not this one (coordinator, 2026-10-05). GitHub #831: a call of sparse::kOneRowSplitRows rows may
 // split into more partials than a wider one (Qwen4-35B-A3B's rows split as one-row calls), so a
 // wider call's line is at least that call's; GitHub #838: a verify call in launches of
-// `launch_rows` (heads.h's verify_launch_rows) splits every row as a one-row call.
+// `launch_rows` (heads.h's verify_launch_rows) splits every row as a one-row call. GitHub #891: a
+// Qwen4-35B-A3B dense call decodes its prompt rows (sparse::prompt_hq_bytes), the S3 line too.
 std::size_t fn_qsa_attention_scratch_bytes(const Geometry &g, int32_t rows, int32_t listed_rows, int32_t launch_rows) {
   if (rows <= 0) return 0;
   const auto line = [&](int32_t r, int32_t launch) {
+    const int32_t dense = g.dense_threshold();
     const std::size_t decoded = std::max(sparse::listed_hq_bytes(g, std::min(r, listed_rows)),
-                                         sparse::visible_hq_bytes(g, g.dense_threshold()));
+                                         sparse::prompt_hq_bytes(g, std::min(r, dense), dense));
     return qsa::activation_bytes(g.q_heads, r) + 2 * qsa::aligned(decoded) +
            qsa::aligned(sparse::partial_bytes(g, r, launch));
   };

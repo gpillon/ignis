@@ -1584,8 +1584,9 @@ pub fn flash_next_load_fields(
 /// the one value the plan and the load both cross.
 /// GitHub #846: `options` with the kernel entries of each slot table, chosen
 /// by its records' expert format ([`ExpertKernels::of_table`]): the routed
-/// experts' `fn_plan` indexes, and the MTP head's `mtp` placed. A table whose
-/// format no entry serves is refused here, by name, before any launch.
+/// experts' `fn_plan` indexes, and the MTP head's `mtp` placed. A table of
+/// two formats is refused here, by name, before any launch; one whose format
+/// the leaf serves on no table of this model, by the leaf at bind.
 fn with_expert_formats(
     options: ffi::IgnisModelLoadOptions, fn_plan: &FlashNextPlan, mtp: Option<&ignis_artifact::flash_next::mtp::MtpPlan>,
 ) -> Result<ffi::IgnisModelLoadOptions, String> {
