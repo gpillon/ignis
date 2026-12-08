@@ -111,7 +111,8 @@
 # profile a test the machine cannot host fails, it never skips. The files are
 # the tier's plan's, a -Test run's targets, or the manifest's every one; a run
 # with -SkipCargoTests has none. -RunShort (RUN_SHORT=1 through make) prints
-# the same and runs anyway. -DryRun prints the verdict too.
+# the same and runs anyway. -DryRun prints the verdict too. A tree without
+# mk/gpu-tests.txt (the selftest's stand-in) declares no need.
 #
 # Exit codes: 1 if a machine path the run's tests read is unset, the machine
 # cannot host the run's tests (without -RunShort), the lock
@@ -460,6 +461,7 @@ function Get-QuickPlan {
 # What the run's test files ask of the machine against what it has now
 # (#904), printed: gpu-plan's exit code, 3 where a file asks more than it has.
 function Invoke-EnvironmentCheck([string[]]$Arguments) {
+    if (-not (Test-Path (Join-Path $Repository 'mk/gpu-tests.txt'))) { return 0 }
     $text = @(& cargo run --quiet -p ignis-gpu-plan --bin gpu-plan -- --environment @Arguments)
     $code = $LASTEXITCODE
     $text | ForEach-Object { Write-Host $_ }
@@ -587,7 +589,8 @@ try {
         if ($code -eq 3 -and $RunShort) {
             Write-Host "GPU profile: -RunShort: running although the machine cannot host the run's tests now (above): the files named there will fail."
         } elseif ($code -eq 3) {
-            Write-Error "GPU profile: the machine cannot host the run's tests now (above): free what they ask, or run anyway with RUN_SHORT=1 (-RunShort) -- the GPU lock not taken." -ErrorAction Continue
+            # On stdout, as a -Test name's refusal: an error record would wrap the line.
+            Write-Host "GPU profile: the machine cannot host the run's tests now (above): free what they ask, or run anyway with RUN_SHORT=1 (-RunShort) -- the GPU lock not taken."
             exit 1
         } elseif ($code -ne 0) {
             FailWithCode "the machine's check (gpu-plan --environment)" $code

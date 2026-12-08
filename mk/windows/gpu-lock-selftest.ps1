@@ -13,8 +13,9 @@
 # guard runs under its hold, that a run can refuse at once and skip the guard (make watch), and
 # the profile's stages and named tests under it, a failing one's exit code its own, the
 # profile's builds before it (#710), a machine path its tests read and the run lacks ending it
-# before both (#894), each named test in the targets that define it, and the
-# per-binary summary the profile makes of a run's output. TEMP, TMP
+# before both (#894), a machine its tests ask more of than it has ending it after the builds
+# and before the lock unless -RunShort (#904), each named test in the targets that define it,
+# and the per-binary summary the profile makes of a run's output. TEMP, TMP
 # and IGNIS_GPU_LOCK_DIR point under a temporary directory it removes, so the profile's marker
 # and the machine's lock are never read or written; no stand-in carries a name the guards look
 # for (ninfer*, ignis-server, ignis-bench, *_gpu-*). A hand-over that fails is the copy's
@@ -83,10 +84,16 @@ setlocal
 if not defined STUB_SWEEP_RC set STUB_SWEEP_RC=0
 if not defined STUB_ORACLE_RC set STUB_ORACLE_RC=0
 if not defined STUB_BUILD_RC set STUB_BUILD_RC=0
+if not defined STUB_ENV_RC set STUB_ENV_RC=0
 if exist "%TEMP%\ignis-gpu-preflight.ok" (set marker=yes) else (set marker=no)
 if exist "%IGNIS_GPU_LOCK_DIR%\gpu-0.lock" (set lock=yes) else (set lock=no)
 if "%lock%"=="yes" if not exist "%STUB_DIR%\lock-seen.json" copy /y "%IGNIS_GPU_LOCK_DIR%\gpu-0.lock" "%STUB_DIR%\lock-seen.json" >nul
 >>"%STUB_LOG%" echo cargo %* ^| profile=%IGNIS_GPU_PROFILE% marker=%marker% lock=%lock%
+echo %* | findstr /c:" --environment" >nul
+if not errorlevel 1 (
+  echo # the machine for the run's tests, a stand-in
+  exit /b %STUB_ENV_RC%
+)
 echo %* | findstr /c:" --no-run" >nul
 if not errorlevel 1 exit /b %STUB_BUILD_RC%
 if defined STUB_TRANSCRIPT (
@@ -585,6 +592,28 @@ try {
     Assert-Code "profile, the preflight refuses" 1
     Assert-That ((Compare-Object $builds $calls -SyncWindow 0).Count -eq 0) "profile, the preflight refuses: a stage ran, or the builds did not:`n$($calls -join "`n")"
     Assert-That (-not (Test-Path $Lock)) "profile, the preflight refuses: the lock was left behind"
+
+    # #904: with a manifest in the tree, the machine's check (gpu-plan --environment, for every
+    # test file of the whole profile) runs after the builds, last before the lock; a short
+    # verdict (exit 3) ends the run there, the lock not taken and no stage run, unless -RunShort.
+    # A tree without the manifest, as in every case above, declares no need and runs no check.
+    Set-Content -Path "$tree\mk\gpu-tests.txt" -Encoding ascii -Value '# the stand-in'
+    $check = "cargo run --quiet -p ignis-gpu-plan --bin gpu-plan -- --environment --all $off"
+    Invoke-Profile @() @{ STUB_ENV_RC = '3' }
+    Assert-Code "profile, a short machine" 1
+    Assert-Says "profile, a short machine" "the machine cannot host the run's tests now"
+    Assert-That ($calls.Count -eq 5 -and (Compare-Object $builds $calls[0..3] -SyncWindow 0).Count -eq 0 -and $calls[4] -eq $check -and
+        -not (Test-Path "$state\lock-seen.json") -and -not (Test-Path $Lock)) "profile, a short machine: it ran a stage or took the lock, or the check is not last before it:`n$($calls -join "`n")"
+    if (-not $ninferRuns) {
+        Invoke-Profile @('-RunShort') @{ STUB_ENV_RC = '3' }
+        Assert-Code "profile, a short machine, -RunShort" 0
+        Assert-Says "profile, a short machine, -RunShort" "-RunShort: running although the machine cannot host the run's tests now"
+        Assert-That ($calls.Count -eq 8 -and $calls[4] -eq $check -and $calls[5] -eq "kernel -Test $on") "profile, a short machine, -RunShort: the stages are not as expected:`n$($calls -join "`n")"
+        Invoke-Profile @() @{}
+        Assert-Code "profile, a machine that hosts the run" 0
+        Assert-That ($calls.Count -eq 8 -and $calls[4] -eq $check -and $calls[5] -eq "kernel -Test $on") "profile, a machine that hosts the run: the check is not last before the lock:`n$($calls -join "`n")"
+    }
+    Remove-Item "$tree\mk\gpu-tests.txt"
 
     $hold = Lock-Gpu -Command 'make start' -ProcessId $first.Id
     Set-Content -Path $Marker -Value 'another run'
