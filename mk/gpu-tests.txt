@@ -355,7 +355,7 @@ quick crates/core/tests/permitted_decode_gpu.rs sampling
 quick crates/core/tests/pointing_head_artifact_gpu.rs decide artifact
 quick crates/core/tests/prefill_attention_gpu.rs prefill hq
 quick crates/core/tests/prefill_linear_gpu.rs prefill layers
-quick crates/core/tests/prefill_shape_sweep_gpu.rs prefill
+full crates/core/tests/prefill_shape_sweep_gpu.rs prefill
 quick crates/core/tests/prefix_reuse_gpu.rs reuse seq
 quick crates/core/tests/program_full_gpu.rs layers rounds
 quick crates/core/tests/prompt_checkpoint_gpu.rs reuse seq
