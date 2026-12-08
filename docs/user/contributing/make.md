@@ -192,9 +192,10 @@ in shortest first while their measured times stay within a budget, 15 minutes;
 the rest are left to the quick tier, and the plan names them. Measured, the
 tier takes about 30 minutes at most, up to about 40 for a change to every
 area's kernel files, whose op tests have no budget; unmeasured files and
-start-up come on top. A ticket's GPU check and a small GPU change landing on
-`main` run the minimal tier, a spec's end gate the quick tier, a minor release
-(x.y.0) the whole profile.
+start-up come on top. A small GPU change landing on `main` runs the minimal
+tier, a spec's end gate the quick tier, a minor release (x.y.0) the whole
+profile. A ticket inside a spec runs no tier: only its own GPU tests, and only
+when it needs the card.
 
 The Qwen4-35B-A3B tests and examples find the model in the directory
 `IGNIS_QWEN4_DIR` names, which `make` exports to every recipe (set in

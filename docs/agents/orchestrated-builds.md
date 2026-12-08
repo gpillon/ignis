@@ -19,9 +19,9 @@ The notes the implementers share live in the coordinator's `.scratch/`.
 
 Implementers run their own ticket's tests only: the Rust ones through
 `cargo test`'s filter, the GPU ones through the profile script's single-test
-mode (`-Test` / `--test`), which takes the GPU lock; a ticket's GPU check runs
-the profile's minimal tier, `make gpu-profile-minimal` against the integration
-branch (`GPU_QUICK_BASE`). The workspace suite runs on `ci/<spec>` at the end
+mode (`-Test` / `--test`), which takes the GPU lock, and only when the ticket
+really needs the card: a GPU test it wrote or changed, a time or a kernel it
+must read. No profile tier runs per ticket. The workspace suite runs on `ci/<spec>` at the end
 of the build (below); the coordinator keeps the profile's quick tier, which
 runs before `main` moves on a spec that touches the GPU (below), the bench
 runs and the gate legs. The full profile runs at a minor release (x.y.0). Both run
