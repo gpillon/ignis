@@ -14,7 +14,7 @@
 use std::io::Write;
 use std::path::Path;
 
-use ignis_artifact::flash_next::{self, FlashNextGeometry, Projection};
+use ignis_artifact::flash_next::{self, ExpertFormat, FlashNextGeometry, Projection};
 use ignis_artifact::Reader;
 
 fn main() {
@@ -39,7 +39,10 @@ fn main() {
         file.write_all(&(expert as u32).to_le_bytes()).unwrap();
         for (p, projection) in Projection::ALL.into_iter().enumerate() {
             let format = plan.experts.get(layer, expert, projection).expect("expert index entry").format;
-            let k2 = format.trellis_k().map_or(flash_next::nvfp4::TAG, |k| k.k2());
+            let k2 = match format {
+                ExpertFormat::Trellis(k) => k.k2(),
+                ExpertFormat::Nvfp4 => flash_next::nvfp4::TAG,
+            };
             let class = match k2 {
                 4 => 0,
                 5 => 1,
