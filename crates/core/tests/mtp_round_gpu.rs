@@ -73,12 +73,13 @@ mod mtp_bounds;
 #[allow(dead_code)]
 mod near_tie;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ignis_artifact::{
     bind_model_scope_27b, f64_reference, materialize, model_scope_27b_of, CudaDevice, DraftModule, FrontendSet,
     MaterializationPlan, MaterializedArtifact, ModelScope, ObjectHandle, Reader,
 };
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
 use ignis_core::hq_ring::{ring_after_prefill, HqRing};
@@ -95,9 +96,9 @@ use bf16::{bf16_to_f64, f32_to_bf16};
 use mtp_bounds::{tolerance, KEY_ROUNDINGS, VALUE_ROUNDINGS};
 use near_tie::first_divergence;
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 /// The 16 GB artifact: a trellis body and output head, the same W8 head.
-const TRELLIS: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_trellis_sc30-v2.ninfer";
+fn trellis() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B_16G") }
 const MAX_CONTEXT: u32 = 128;
 /// The 27B MTP load's chunk: a multiple of 128 (`mtp_head::PREFILL_ROWS`).
 const CHUNK: u32 = 128;
@@ -218,11 +219,10 @@ fn on_device(reader: &Reader, plan: &MaterializationPlan) -> Option<OnDevice> {
     }
 }
 
-/// The artifact at `artifact`'s reader, its text + MTP scope and the scope on
+/// The artifact at `path`'s reader, its text + MTP scope and the scope on
 /// the card, or `None` when the test skips.
-fn materialized(artifact: &str) -> Option<(Reader, Vec<ObjectHandle>, OnDevice)> {
-    let path = Path::new(artifact);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {artifact}")) {
+fn materialized(path: &Path) -> Option<(Reader, Vec<ObjectHandle>, OnDevice)> {
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return None;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));
@@ -585,7 +585,7 @@ fn embedding(reader: &Reader, token: i32) -> Vec<f64> {
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn the_head_drafts_in_the_verify_round_and_the_text_stays_the_spec_off_text() {
-    let Some((reader, handles, on_device)) = materialized(ARTIFACT) else {
+    let Some((reader, handles, on_device)) = materialized(&artifact()) else {
         return;
     };
     let artifact = &on_device.artifact;
@@ -957,7 +957,7 @@ fn the_head_drafts_in_the_verify_round_and_the_text_stays_the_spec_off_text() {
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn every_window_and_lane_count_commits_the_anchor_and_the_drafts_the_target_accepts() {
     const WINDOW_TOTAL: usize = 24;
-    let Some((reader, handles, on_device)) = materialized(ARTIFACT) else {
+    let Some((reader, handles, on_device)) = materialized(&artifact()) else {
         return;
     };
     let artifact = &on_device.artifact;
@@ -1012,7 +1012,7 @@ fn every_window_and_lane_count_commits_the_anchor_and_the_drafts_the_target_acce
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn hq_rounds_clear_the_heads_ring_bits_of_every_chain_row_past_the_commit() {
     const CONTEXT: u32 = 1024;
-    let Some((reader, handles, on_device)) = materialized(ARTIFACT) else {
+    let Some((reader, handles, on_device)) = materialized(&artifact()) else {
         return;
     };
     let artifact = &on_device.artifact;
@@ -1117,7 +1117,7 @@ fn hq_rounds_clear_the_heads_ring_bits_of_every_chain_row_past_the_commit() {
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn on_the_16gb_artifact_the_head_drafts_and_the_substrate_commits_the_same_runs() {
     const RUN_TOTAL: usize = 24;
-    let Some((reader, handles, on_device)) = materialized(TRELLIS) else {
+    let Some((reader, handles, on_device)) = materialized(&trellis()) else {
         return;
     };
     let artifact = &on_device.artifact;
@@ -1313,7 +1313,7 @@ fn the_heads_acceptance_is_within_five_percent_of_the_reference_engines_on_the_s
         let pooled = reference_runs(kv).into_iter().fold(SpecCounters::default(), |sum, (_, _, run)| sum + run.counters);
         assert_eq!((pooled.rounds, pooled.accepted), (rounds, accepted), "{kv}: the fixture is not the reference's runs");
     }
-    let Some((reader, handles, on_device)) = materialized(ARTIFACT) else {
+    let Some((reader, handles, on_device)) = materialized(&artifact()) else {
         return;
     };
     let artifact = &on_device.artifact;

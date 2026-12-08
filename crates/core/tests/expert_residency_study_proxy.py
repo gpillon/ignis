@@ -20,11 +20,12 @@ run-3 calibration tokens' selections.
 
 CPU only, read-only on the study. Run with the study's venv:
 
-    CUDA_VISIBLE_DEVICES= F:/ai/ngram-venv/Scripts/python.exe \
-        crates/core/tests/expert_residency_study_proxy.py [--out DIR]
+    CUDA_VISIBLE_DEVICES= "$IGNIS_FLASH_NEXT_PYTHON" \
+        crates/core/tests/expert_residency_study_proxy.py --study STUDY --out DIR
 
-Default DIR: F:/ai/models/flash-next-residency-study-proxy (about 350 MB, never
-committed).
+STUDY is the compression study's directory (its real/e2e3/routing.pt and
+real/results/stats_run3.pt); DIR (about 350 MB, never committed) is the one
+IGNIS_FLASH_NEXT_TRACES then names for expert_residency_study_replay.rs.
 """
 import argparse
 import json
@@ -34,7 +35,6 @@ import sys
 import numpy as np
 import torch
 
-STUDY = "F:/ai/opencode/inference/.scratch/flash-next-compression-2026-10-03"
 LAYERS, EXPERTS, TOP_K, LOOKAHEAD = 48, 512, 10, 20
 HIDDEN, INTER = 2560, 640
 K = np.array([2.0, 2.5, 3.0, 4.0])
@@ -69,10 +69,11 @@ def allocate(r, d, en, budget):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out", default="F:/ai/models/flash-next-residency-study-proxy")
+    ap.add_argument("--study", required=True)
+    ap.add_argument("--out", required=True)
     a = ap.parse_args()
-    R = torch.load(f"{STUDY}/real/e2e3/routing.pt", weights_only=False, map_location="cpu")
-    st = torch.load(f"{STUDY}/real/results/stats_run3.pt", weights_only=False, map_location="cpu")
+    R = torch.load(f"{a.study}/real/e2e3/routing.pt", weights_only=False, map_location="cpu")
+    st = torch.load(f"{a.study}/real/results/stats_run3.pt", weights_only=False, map_location="cpu")
     test = R["test"].numpy()
     kinds = R["kind_names"]
     test_kind = R["test_kind"].numpy()

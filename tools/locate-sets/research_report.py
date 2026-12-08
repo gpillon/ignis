@@ -22,6 +22,7 @@ from collections import defaultdict
 
 import numpy as np
 from tokenizers import Tokenizer
+from common import from_env
 
 KIND = ("Find the one line of the evidence that the instruction asks for. Answer with only "
         "a JSON object {\"quote\": \"<that line, copied exactly>\"}.")
@@ -57,7 +58,7 @@ def main():
     ap.add_argument("--dir", required=True)
     ap.add_argument("--set", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--tokenizer", default="F:/ai/models/Qwen3.8-27B-nf4/tokenizer.json")
+    ap.add_argument("--tokenizer", **from_env("IGNIS_27B_TOKENIZER"))
     args = ap.parse_args()
     tok = Tokenizer.from_file(args.tokenizer)
     with open(os.path.join(args.set, "manifest.json"), encoding="utf-8") as f:

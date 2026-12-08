@@ -15,15 +15,14 @@
 //! A measurement, not a gate: it prints its numbers rather than asserting a
 //! threshold, like the G2/G4 instruments. Run under `scripts/gpu-profile.ps1`
 //! only (`IGNIS_GPU_PROFILE=1`): it needs both artifacts and the card
-//! exclusively. Machine-local paths: the 27B at [`ARTIFACT_27B`] (or
-//! `IGNIS_ARTIFACT_27B`), Flash-Next under [`FLASH_NEXT_DIR`] (or
-//! `IGNIS_FLASH_NEXT_DIR`).
+//! exclusively. Machine-local paths: the 27B at `IGNIS_ARTIFACT_27B`,
+//! Flash-Next under `IGNIS_FLASH_NEXT_DIR`.
 
 #![cfg(feature = "cuda")]
 
-use std::path::PathBuf;
 
 use ignis_artifact::packer::ARTIFACT_FILE_NAME;
+use ignis_artifact::machine_path;
 use ignis_core::gpu_profile;
 
 #[path = "support/mod.rs"]
@@ -31,8 +30,6 @@ mod support;
 
 use support::live_server::SwitchingLiveServer;
 
-const ARTIFACT_27B: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
-const FLASH_NEXT_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 const MODEL_27B: &str = "qwen3.8-27b";
 const MODEL_FLASH_NEXT: &str = "qwen3.8-flash-next";
 
@@ -66,8 +63,8 @@ fn options() -> ignis_server::config::Config {
 #[ignore = "GPU profile only: the real 27B and Flash-Next artifacts, and the card exclusively"]
 fn the_27b_and_flash_next_switch_back_and_forth_on_one_process() {
     let _ = tracing_subscriber::fmt().with_max_level(tracing::Level::INFO).try_init();
-    let artifact_27b = std::env::var("IGNIS_ARTIFACT_27B").unwrap_or_else(|_| ARTIFACT_27B.to_owned());
-    let flash_next_dir = std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(FLASH_NEXT_DIR), PathBuf::from);
+    let artifact_27b = machine_path("IGNIS_ARTIFACT_27B").display().to_string();
+    let flash_next_dir = machine_path("IGNIS_FLASH_NEXT_DIR");
     let flash_next = flash_next_dir.join(ARTIFACT_FILE_NAME);
     if !flash_next.exists() && gpu_profile::skip_or_fail(&format!("no Flash-Next artifact at {}", flash_next.display())) {
         return;

@@ -43,6 +43,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ignis_artifact::{ChatMessage, ChatRenderOptions, ContentPart, FrontendSet, MessageContent, Reader, Role};
+use ignis_artifact::machine_path;
 use ignis_core::attn_tap::{with_attn_tap, with_attn_tap_hq};
 use ignis_core::pointing::{AttentionQuery, PointingHead, SetQuery, calibrated_artifacts, calibration, read_head_map};
 use ignis_core::types::{DecodeParams, RequestClass, RequestInput, SchedEvent};
@@ -53,7 +54,7 @@ use ignis_server::numbers::{DEFAULT_DIGITS, point_system};
 use ignis_server::runtime::{EngineShape, cuda_scheduler};
 use serde::Deserialize;
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MODEL: &str = "qwen3.8-27b";
 const HEAD: PointingHead = PointingHead {
     gqa_ordinal: 9,
@@ -143,8 +144,8 @@ fn scenes() -> Option<Vec<(String, Vec<u8>, String)>> {
 }
 
 fn the_leaf_reads_what_the_tap_sees(kv_format: KvFormat) {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let Some(scenes) = scenes() else { return };

@@ -1,7 +1,7 @@
 # Audio fixtures
 
 One-second 440 Hz sine tones, generated once with ffmpeg (no recording of a
-person, nothing from `H:\speech-study`). They feed `speech::audio`'s decode
+person, nothing from the speech study disk). They feed `speech::audio`'s decode
 tests and the transcription route's format tests.
 
 ```

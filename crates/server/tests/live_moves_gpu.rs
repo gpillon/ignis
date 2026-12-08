@@ -39,6 +39,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use ignis_artifact::packer::{ARTIFACT_FILE_NAME, QWEN4_35B_A3B_ARTIFACT_FILE_NAME};
+use ignis_artifact::machine_path;
 use ignis_artifact::{FrontendSet, Reader};
 use ignis_core::ngram_cache::CacheLocation;
 use ignis_core::scheduler::DiskSource;
@@ -46,9 +47,7 @@ use ignis_core::types::{DecodeParams, FinishReason, RequestClass, RequestId, Req
 use ignis_core::{gpu_profile, ConcreteScheduler, Scheduler, Speculation, SpeculativeBackend};
 use ignis_server::runtime::{cuda_scheduler_with_thinking_close, flash_next_scheduler_with_ngram_cache, EngineShape};
 
-const ARTIFACT_27B: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
 const MODEL_27B: &str = "qwen3.8-27b";
-const FLASH_NEXT_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 const MODEL_FLASH_NEXT: &str = "qwen3.8-flash-next";
 /// Flash-Next's EOS (generation_config.json).
 const EOS_FLASH_NEXT: u32 = 248_044;
@@ -161,7 +160,7 @@ fn load(family: Family, tier: Tier, blobs: &BlobDir) -> Option<(ConcreteSchedule
     let location = CacheLocation::Directory(blobs.0.clone());
     let loaded = match family {
         Family::Qwen27b => {
-            let path = std::env::var_os("IGNIS_ARTIFACT_27B").map_or_else(|| PathBuf::from(ARTIFACT_27B), PathBuf::from);
+            let path = machine_path("IGNIS_ARTIFACT_27B");
             if !path.exists() && gpu_profile::skip_or_fail(&format!("no 27B artifact at {}", path.display())) {
                 return None;
             }
@@ -172,7 +171,7 @@ fn load(family: Family, tier: Tier, blobs: &BlobDir) -> Option<(ConcreteSchedule
                 .map(|(s, r)| (s, r, MODEL_27B.to_owned()))
         }
         Family::FlashNext => {
-            let dir = std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(FLASH_NEXT_DIR), PathBuf::from);
+            let dir = machine_path("IGNIS_FLASH_NEXT_DIR");
             let path = dir.join(ARTIFACT_FILE_NAME);
             if !path.exists() && gpu_profile::skip_or_fail(&format!("no Flash-Next artifact at {}", path.display())) {
                 return None;

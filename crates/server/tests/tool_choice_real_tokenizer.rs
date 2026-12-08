@@ -13,9 +13,11 @@
 //! real. Skips when the artifact is not at its machine-local path, the
 //! convention `checkpoint_lineage.rs` follows.
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+
+use ignis_artifact::machine_path;
 
 use axum::body::{to_bytes, Body};
 use axum::http::Request;
@@ -27,7 +29,7 @@ use ignis_server::artifact_template::ArtifactTemplateProvider;
 use ignis_server::engine::Engine;
 use ignis_server::Server;
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MODEL: &str = "qwen3.8-27b";
 const FIXTURES: [&str; 4] = [
     "tool_call_empty_arguments",
@@ -37,7 +39,7 @@ const FIXTURES: [&str; 4] = [
 ];
 
 fn frontend() -> ignis_artifact::FrontendSet {
-    let reader = ignis_artifact::Reader::open(Path::new(ARTIFACT)).expect("open artifact");
+    let reader = ignis_artifact::Reader::open(&artifact()).expect("open artifact");
     ignis_artifact::FrontendSet::from_reader(&reader).expect("frontend set")
 }
 
@@ -73,8 +75,8 @@ async fn forced(app: &axum::Router, mock: &MockCompute, name: &str, tool_choice:
 
 #[tokio::test]
 async fn the_forced_openings_are_prefixes_of_every_recorded_call() {
-    if !Path::new(ARTIFACT).exists() {
-        eprintln!("skip: {ARTIFACT} does not exist");
+    if !artifact().exists() {
+        eprintln!("skip: {} does not exist", artifact().display());
         return;
     }
     let tokenizer_set = frontend();
@@ -120,8 +122,8 @@ async fn the_forced_openings_are_prefixes_of_every_recorded_call() {
 /// joiner — so the server accepts the request rather than refusing it.
 #[tokio::test]
 async fn with_thinking_on_the_real_tokenizer_can_force_after_the_block() {
-    if !Path::new(ARTIFACT).exists() {
-        eprintln!("skip: {ARTIFACT} does not exist");
+    if !artifact().exists() {
+        eprintln!("skip: {} does not exist", artifact().display());
         return;
     }
     let mock = Arc::new(MockCompute::new());

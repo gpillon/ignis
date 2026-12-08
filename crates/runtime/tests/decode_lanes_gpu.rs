@@ -29,6 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ignis_artifact::{bind_model_scope_27b_with, materialize, CudaDevice, FrontendSet, Reader};
+use ignis_artifact::machine_path;
 use ignis_core::gpu_profile;
 use ignis_core::{
     model_load, Compute, DecodeJob, DecodeParams, ExceptionWeights, KvFormat, PrefillJob, RequestId, Speculation,
@@ -36,7 +37,7 @@ use ignis_core::{
 };
 use ignis_runtime::{auto_kv_pool_bytes, CudaLeaf, CudaLeafConfig, Model, ReservedBytes, RuntimeCompute};
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MAX_CONTEXT: u32 = 4096;
 const PREFILL_CHUNK: u32 = 2048;
 /// What each request may hold: its prompt and its generation, whole pages.
@@ -68,8 +69,8 @@ fn fixture_path() -> PathBuf {
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn a_load_decodes_at_its_lanes_and_a_width_says_the_same_at_every_load() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     // Token ids by width, one run per prompt in order, per load.

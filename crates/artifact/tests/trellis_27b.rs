@@ -14,6 +14,7 @@
 use std::path::{Path, PathBuf};
 
 use ignis_artifact::binder::{Binder, Residence};
+use ignis_artifact::machine_path;
 use ignis_artifact::packer::{pack, sidecar_path, PackOptions, PackOutcome, TRELLIS_27B_ARTIFACT_FILE_NAME};
 use ignis_artifact::{
     bind_model_scope_27b_with, body_27b, dflash2_scope_27b, draft_head_scope_27b, model_scope_27b_of,
@@ -23,13 +24,13 @@ use ignis_artifact::{
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-const REAL_ARTIFACT: &str = "F:/ai/models/Qwen3.8-27B-trellis-3bpw-ignis/qwen3_8_27b_trellis_sc30-v2.ninfer";
+fn real_artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B_16G") }
 /// The served 32 GB artifact the 16 GB one copies from.
-const SERVED_ARTIFACT: &str = "F:/ai/q38/ninfer-models/qwen3_8_27b_nvfp4full-v2.ninfer";
+fn served_artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 /// The 12 GB artifact (spec #630): the trellis body at about 2.8 bits under
 /// the class's 9.2 GB ceiling, the objects of #635's candidate `ig28a` under
 /// the admitted artifact's own identity, in the models folder.
-const ARTIFACT_12G: &str = "F:/ai/q38/ninfer-models/qwen3_8_27b_trellis_ig28-v2.ninfer";
+fn artifact_12g() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B_12G") }
 
 /// A scratch directory removed on drop.
 struct Scratch(PathBuf);
@@ -239,9 +240,9 @@ fn bind_entries(binder: &mut Binder, entries: &[InventoryEntry]) {
 /// the device bytes spec 01's As built states.
 #[test]
 fn real_trellis_artifact_binds_through_the_27bs_model_scope() {
-    let path = Path::new(REAL_ARTIFACT);
+    let path = &real_artifact();
     if !path.exists() {
-        eprintln!("skip: {REAL_ARTIFACT} does not exist");
+        eprintln!("skip: {} does not exist", real_artifact().display());
         return;
     }
     let reader = Reader::open(path).unwrap();
@@ -258,7 +259,7 @@ fn real_trellis_artifact_binds_through_the_27bs_model_scope() {
         assert_eq!(plan.device_capacity_bytes, device_bytes, "{scope:?}");
     }
     // The served artifact's head is W8: its body is the NVFP4 one.
-    let served_path = Path::new(SERVED_ARTIFACT);
+    let served_path = &served_artifact();
     if served_path.exists() {
         assert_eq!(body_27b(&Reader::open(served_path).unwrap()), Body27b::Nvfp4);
     }
@@ -272,9 +273,9 @@ fn real_trellis_artifact_binds_through_the_27bs_model_scope() {
 /// artifact carries), its text scope under the class's ceiling of 9.2 GB.
 #[test]
 fn the_12gb_artifact_binds_through_the_27bs_scope_at_its_loads_weights_line() {
-    let path = Path::new(ARTIFACT_12G);
+    let path = &artifact_12g();
     if !path.exists() {
-        eprintln!("skip: {ARTIFACT_12G} does not exist");
+        eprintln!("skip: {} does not exist", artifact_12g().display());
         return;
     }
     let reader = Reader::open(path).unwrap();
@@ -291,9 +292,9 @@ fn the_12gb_artifact_binds_through_the_27bs_scope_at_its_loads_weights_line() {
 
 #[test]
 fn real_trellis_artifact_is_consumed_whole_and_its_text_scope_fits() {
-    let path = Path::new(REAL_ARTIFACT);
+    let path = &real_artifact();
     if !path.exists() {
-        eprintln!("skip: {REAL_ARTIFACT} does not exist");
+        eprintln!("skip: {} does not exist", real_artifact().display());
         return;
     }
     let reader = Reader::open(path).unwrap();
@@ -343,9 +344,9 @@ fn real_trellis_artifact_is_consumed_whole_and_its_text_scope_fits() {
     // Copied objects of every kind are the served artifact's bytes, read
     // through this crate's reader on both sides (the converter's own check
     // reads both through its Python reader).
-    let served_path = Path::new(SERVED_ARTIFACT);
+    let served_path = &served_artifact();
     if !served_path.exists() {
-        eprintln!("skip the copy cross-check: {SERVED_ARTIFACT} does not exist");
+        eprintln!("skip the copy cross-check: {} does not exist", served_artifact().display());
         return;
     }
     let served = Reader::open(served_path).unwrap();

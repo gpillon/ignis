@@ -62,7 +62,7 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -73,6 +73,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 use ignis_artifact::{FrontendSet, Reader};
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelFamily;
 use ignis_core::gpu_profile;
 use ignis_core::{KvPoolSize, VramMode, VramPlanError};
@@ -88,7 +89,7 @@ use kv_pool_pins::{
     RTX50_16GB_RTX_5090_TRELLIS_WORKSPACE, TRELLIS_DENSE_BYTES, assert_pinned, page_bytes,
 };
 
-const TRELLIS: &str = "F:/ai/models/Qwen3.8-27B-trellis-3bpw-ignis/qwen3_8_27b_trellis_sc30-v2.ninfer";
+fn trellis() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B_16G") }
 const MODEL: &str = "qwen3.8-27b";
 /// A 16 GB card's whole memory: spec 05a Acceptance A1's budget.
 const BUDGET: &str = "17179869184";
@@ -158,14 +159,14 @@ fn load_16g(budget: u64) -> Option<(ignis_server::ActiveModel, Vec<serde_json::V
 
 /// [`load_16g`] with `extra` flags after the profile's.
 fn load_16g_with(budget: u64, extra: &[&str]) -> Option<(ignis_server::ActiveModel, Vec<serde_json::Value>)> {
-    if !Path::new(TRELLIS).exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {TRELLIS}")) {
+    if !trellis().exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", trellis().display())) {
         return None;
     }
     let budget = budget.to_string();
     let flags = [&flags_16g(&budget)[..], extra].concat();
     let options = ignis_server::config::Config { model: MODEL.to_owned(), model_named: true, ..the_27b(&flags) };
     let (loaded, events) = captured(|| {
-        ignis_server::load::prepare_model(&options, Path::new(TRELLIS)).and_then(ignis_server::load::load_model)
+        ignis_server::load::prepare_model(&options, &trellis()).and_then(ignis_server::load::load_model)
     });
     match loaded {
         Ok(loaded) => Some((loaded.model, events)),
@@ -187,7 +188,7 @@ fn needed_bytes(shape: EngineShape, eos: u32) -> Option<u64> {
         adaptable: Adaptable::NONE,
         ..shape
     };
-    match qwen27b_load(Path::new(TRELLIS), MODEL.into(), eos, refused, None, &Default::default()) {
+    match qwen27b_load(&trellis(), MODEL.into(), eos, refused, None, &Default::default()) {
         Ok(_) => panic!("a 1 GiB budget holds no 27B"),
         Err(Qwen27bLoadError::VramPlan(StartRefusal { error: VramPlanError::BelowMinimum { needed_bytes, .. }, tried })) => {
             assert!(tried.is_empty(), "nothing adapts: {tried:?}");
@@ -227,7 +228,7 @@ async fn complete(app: &axum::Router, prompt: &str, max_tokens: u32) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 async fn the_16gb_artifact_serves_greedy_code_on_two_dflash2_lanes_in_a_16_gib_budget() {
-    if !Path::new(TRELLIS).exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {TRELLIS}")) {
+    if !trellis().exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", trellis().display())) {
         return;
     }
     let sink = Arc::new(ignis_logging::MemorySink::new());
@@ -241,7 +242,7 @@ async fn the_16gb_artifact_serves_greedy_code_on_two_dflash2_lanes_in_a_16_gib_b
 
     let flags = flags_16g(BUDGET);
     let options = ignis_server::config::Config { model: MODEL.to_owned(), model_named: true, ..the_27b(&flags) };
-    let loaded = match ignis_server::load::prepare_model(&options, Path::new(TRELLIS)).and_then(ignis_server::load::load_model)
+    let loaded = match ignis_server::load::prepare_model(&options, &trellis()).and_then(ignis_server::load::load_model)
     {
         Ok(loaded) => loaded,
         Err(e) => {
@@ -408,10 +409,10 @@ async fn less_1_gib_of_desktop_keeps_262144_tokens_on_two_lanes_and_adapts_nothi
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 async fn less_3_gib_of_desktop_adapts_the_context_to_65536_on_two_lanes() {
-    if !Path::new(TRELLIS).exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {TRELLIS}")) {
+    if !trellis().exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", trellis().display())) {
         return;
     }
-    let reader = Reader::open(Path::new(TRELLIS)).unwrap_or_else(|e| panic!("open artifact: {e}"));
+    let reader = Reader::open(&trellis()).unwrap_or_else(|e| panic!("open artifact: {e}"));
     let frontend = FrontendSet::from_reader(&reader).unwrap_or_else(|e| panic!("frontend: {e}"));
     let eos = frontend.eos_token_id().expect("qwen3.8-27b generation config must carry eos_token_id");
     let budget = BUDGET_LESS_3_GIB.to_string();
@@ -604,7 +605,7 @@ async fn the_8x_routes_keep_262144_tokens_on_two_lanes_less_1_gib() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 async fn rtx_24gb_keeps_its_context_and_lanes_in_24_gib_with_its_device_retained_slots() {
-    if !Path::new(TRELLIS).exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {TRELLIS}")) {
+    if !trellis().exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", trellis().display())) {
         return;
     }
     let slots = ignis_server::config::profile::RTX_24GB_RETAINED_DEVICE_SLOTS;
@@ -616,7 +617,7 @@ async fn rtx_24gb_keeps_its_context_and_lanes_in_24_gib_with_its_device_retained
     let options = ignis_server::config::Config { model: MODEL.to_owned(), model_named: true, ..the_27b(&flags) };
     assert_eq!(options.retained_device_slots, slots, "the profile's device slots");
     let (loaded, events) = captured(|| {
-        ignis_server::load::prepare_model(&options, Path::new(TRELLIS)).and_then(ignis_server::load::load_model)
+        ignis_server::load::prepare_model(&options, &trellis()).and_then(ignis_server::load::load_model)
     });
     let model = match loaded {
         Ok(loaded) => loaded.model,

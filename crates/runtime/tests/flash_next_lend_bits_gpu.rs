@@ -15,8 +15,8 @@
 //! cargo test -p ignis-runtime --features cuda --test flash_next_lend_bits_gpu -- --ignored --nocapture
 //! ```
 //!
-//! Machine-local: `F:/ai/models/Qwen3.8-Flash-Next-ignis/` (or
-//! `IGNIS_FLASH_NEXT_DIR`). Explicit GPU profile (ADR 0006): outside
+//! Machine-local: the directory
+//! `IGNIS_FLASH_NEXT_DIR` names. Explicit GPU profile (ADR 0006): outside
 //! `IGNIS_GPU_PROFILE=1` a missing artifact or GPU is a skip, under it a
 //! failure. Two loads one after the other, each needing ~38 GB of free RAM
 //! for its pinned expert pool.
@@ -26,20 +26,20 @@
 use std::path::PathBuf;
 
 use ignis_artifact::packer::ARTIFACT_FILE_NAME;
+use ignis_artifact::machine_path;
 use ignis_core::flash_next::EngineOptions;
 use ignis_core::gpu_profile;
 use ignis_core::residency::{ExpertLend, LendingCounters};
 use ignis_core::DecodeParams;
 use ignis_runtime::{DecodeLane, FlashNextLeaf, FlashNextModel, FlashNextSequence, StepLeaf};
 
-const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 const MAX_CONTEXT: u32 = 4096;
 const PROMPT: usize = 300;
 /// The rounds after each lane's prefill, on every lane so far.
 const ROUNDS: usize = 32;
 
 fn model_dir() -> PathBuf {
-    std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from)
+    machine_path("IGNIS_FLASH_NEXT_DIR")
 }
 
 /// Deterministic ordinary token ids (the low vocabulary is text).

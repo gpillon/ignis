@@ -24,19 +24,20 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{
     bind_text_scope_27b, materialize, row_split_geometry, CudaDevice, NumericFormat, Reader,
     RowSplitGeometry,
 };
+use ignis_artifact::machine_path;
 use ignis_core::gpu_profile;
 use ignis_core::model_load::load_qwen38_27b;
 use ignis_core::step::{decode_degenerate_batch, prefill_degenerate};
 
 /// The fork-local model cache (the artifact the reference `ninfer-serve`
 /// was served from) -- mirrors `crates/core/tests/model_load_gpu.rs`.
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const HIDDEN: usize = 5120;
 const VOCAB: usize = 248320;
 /// The Qwen 3.8-27B text config's RMSNorm epsilon -- must match the
@@ -211,11 +212,11 @@ fn assert_matches_bf16_tolerance(actual: &[f32], reference: &[f64], token_id: u3
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn degenerate_program_matches_f64_reference_for_four_tokens() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("the real artifact is absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("the real artifact is absent: {}", path.display())) {
         return;
     }
-    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {ARTIFACT}: {e}"));
+    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", artifact().display()));
 
     let (plan, handles) =
         bind_text_scope_27b(&reader).unwrap_or_else(|e| panic!("bind text scope: {e}"));

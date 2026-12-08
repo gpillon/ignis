@@ -38,10 +38,11 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ignis_artifact::vision::VisionProcessor;
+use ignis_artifact::machine_path;
 use ignis_artifact::{bind_model_scope_27b_with, materialize, CudaDevice, FrontendSet, Reader, VisionResidency};
 use ignis_core::checkpoint::{RetainedKind, RetainedStateOperation, ReuseSource};
 use ignis_core::gpu_profile;
@@ -54,7 +55,7 @@ use ignis_server::artifact_template::ArtifactTemplateProvider;
 use ignis_server::template::{ChatMessage, TemplateProvider};
 use ignis_server::thinking::ThinkingOptions;
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MODEL: &str = "qwen3.8-27b";
 const MAX_CONTEXT: u32 = 2048;
 /// The load's prefill width: the serving chunk below must fit in it.
@@ -230,8 +231,8 @@ struct Artifact {
 }
 
 fn open() -> Option<Artifact> {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return None;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

@@ -44,9 +44,10 @@
 #![cfg(feature = "cuda")]
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{CudaDevice, Reader, bind_text_scope_27b, materialize};
+use ignis_artifact::machine_path;
 use ignis_core::KvFormat;
 use ignis_core::compute::ModelConfig;
 use ignis_core::constrained::PermittedMask;
@@ -59,7 +60,7 @@ use ignis_core::step::{
     prefill_program_with_route, repair_program,
 };
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MAX_CONTEXT: u32 = 128;
 /// Tokens compared after a replaced draw: enough that a state the replaced
 /// token left subtly different would have shown by the end.
@@ -179,8 +180,8 @@ fn decode_n(model: &Model, pool: &SeqPool, sequence: &mut Seq<'_>, count: usize,
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn a_repair_draws_the_waiting_position_again_from_the_scores_its_call_kept() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

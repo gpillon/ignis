@@ -27,22 +27,23 @@
 //! were read from. Each reload's pool is held to within 1% of its cold
 //! start's; under a named budget the pool is sized from the budget, not from
 //! the memory free, so there the held check is the one that bites. Run under `scripts/gpu-profile.ps1` only
-//! (`IGNIS_GPU_PROFILE=1`). Machine-local paths: the three artifacts in the
-//! models folder (the NVFP4 one at `IGNIS_ARTIFACT_27B` too), which CI does
-//! not have.
+//! (`IGNIS_GPU_PROFILE=1`). Machine-local paths: the three 27B artifacts,
+//! which CI does not have, at `IGNIS_ARTIFACT_27B`, `IGNIS_ARTIFACT_27B_16G`
+//! and `IGNIS_ARTIFACT_27B_12G`.
 
 #![cfg(feature = "cuda")]
 
 use std::path::Path;
 
 use ignis_artifact::CudaDevice;
+use ignis_artifact::machine_path;
 use ignis_core::gpu_profile;
 
-const NVFP4: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
-/// The 16 GB 27B, `qwen3.8-27b-16g`'s artifact.
-const TRELLIS_16GB: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_trellis_sc30-v2.ninfer";
-/// The 12 GB 27B, `qwen3.8-27b-12g`'s artifact.
-const TRELLIS_12GB: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_trellis_ig28-v2.ninfer";
+/// The variables that name the NVFP4 artifact, the 16 GB 27B's
+/// (`qwen3.8-27b-16g`'s) and the 12 GB 27B's (`qwen3.8-27b-12g`'s).
+const NVFP4: &str = "IGNIS_ARTIFACT_27B";
+const TRELLIS_16GB: &str = "IGNIS_ARTIFACT_27B_16G";
+const TRELLIS_12GB: &str = "IGNIS_ARTIFACT_27B_12G";
 const MODEL_27B: &str = "qwen3.8-27b";
 
 /// Set in the child process a test runs again in ([`in_a_fresh_process`]).
@@ -123,14 +124,14 @@ fn process_dedicated_bytes() -> u64 {
     text.trim().parse().unwrap_or_else(|_| panic!("the WDDM counter reads as bytes, not {text:?}"))
 }
 
-/// The case `name`: a cold load of `artifact` under `flags`, its teardown,
-/// what a reload adds back against what the process holds, and the reload.
+/// The case `name`: a cold load of the artifact the variable `artifact`
+/// names under `flags`, its teardown, what a reload adds back against what
+/// the process holds, and the reload.
 fn a_reload_adds_back_no_more_than_the_process_holds(test: &str, name: &str, artifact: &str, flags: &[&str]) {
     if in_a_fresh_process(test).is_some() {
         return;
     }
-    let artifact = if artifact == NVFP4 { std::env::var("IGNIS_ARTIFACT_27B").unwrap_or_else(|_| NVFP4.to_owned()) } else { artifact.to_owned() };
-    let artifact = Path::new(&artifact);
+    let artifact = &machine_path(artifact);
     if !artifact.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", artifact.display())) {
         return;
     }

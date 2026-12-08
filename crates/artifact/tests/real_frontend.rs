@@ -7,21 +7,22 @@
 //! materialization, no GPU) — safe to run while the reference runner
 //! holds the RTX 5090 (ADR 0006).
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{ChatMessage, FrontendSet, Object, Reader, Role, FRONTEND_RESOURCES};
+use ignis_artifact::machine_path;
 
 /// The fork-local model cache (the artifact the reference `ninfer-serve`
 /// loaded).
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 
 fn open_or_skip() -> Option<Reader> {
-    let path = Path::new(ARTIFACT);
+    let path = &artifact();
     if !path.exists() {
-        eprintln!("skip: {ARTIFACT} does not exist");
+        eprintln!("skip: {} does not exist", artifact().display());
         return None;
     }
-    Some(Reader::open(path).unwrap_or_else(|e| panic!("open {ARTIFACT}: {e}")))
+    Some(Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", artifact().display())))
 }
 
 #[test]

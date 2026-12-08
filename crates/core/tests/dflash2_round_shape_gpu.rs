@@ -79,9 +79,10 @@
 #[path = "support/snapshot_blob.rs"]
 mod snapshot_blob;
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{bind_model_scope_27b_with, materialize, CudaDevice, FrontendSet, Reader};
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
 use ignis_core::model_load::{load_qwen38_27b_with_decode_lanes, model_scope, Model};
@@ -95,7 +96,7 @@ use ignis_core::{
     ShapeRule, Speculation, SpeculativeBackend,
 };
 
-const NVFP4: &str = "F:/ai/q38/ninfer-models/qwen3_8_27b_nvfp4full-v2.ninfer";
+fn nvfp4() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 /// The load's window (the extended shape's drafts a lane), the base shape's,
 /// and the most lanes an extended round runs.
 const WINDOW: u32 = 15;
@@ -463,8 +464,8 @@ fn blob_asks(blob: &[u8]) -> u32 {
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn a_two_shape_loads_rounds_take_the_shapes_their_lanes_ask_or_are_granted_and_a_lanes_ask_is_its_sequences() {
-    let path = Path::new(NVFP4);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {NVFP4}")) {
+    let path = &nvfp4();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let mut device = match CudaDevice::create(0) {
@@ -481,7 +482,7 @@ fn a_two_shape_loads_rounds_take_the_shapes_their_lanes_ask_or_are_granted_and_a
         return;
     }
     assert_eq!(snapshot_format_version(), 6, "this test reads the version-6 blob layout");
-    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {NVFP4}: {e}"));
+    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", nvfp4().display()));
     let frontend = FrontendSet::from_reader(&reader).unwrap_or_else(|e| panic!("frontend: {e}"));
     let prompt: Vec<i32> = frontend
         .tokenizer()

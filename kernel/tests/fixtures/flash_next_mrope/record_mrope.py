@@ -3,7 +3,7 @@ spec #555, ADR 0087).
 
 Run from the repository root, CPU only (no GPU; only the checkpoint's config.json is fetched):
 
-    F:/ai/ngram-venv/Scripts/python.exe kernel/tests/fixtures/flash_next_mrope/record_mrope.py
+    "$IGNIS_FLASH_NEXT_PYTHON" kernel/tests/fixtures/flash_next_mrope/record_mrope.py
 
 The oracle is the checkpoint's own transformers code (ADR 0043), models/qwen4_exp (transformers
 5.17), whose multimodal rope index is Qwen3.5's:

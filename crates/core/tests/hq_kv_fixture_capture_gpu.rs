@@ -39,6 +39,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ignis_artifact::{CudaDevice, FrontendSet, Reader, bind_text_scope_27b, materialize};
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
 use ignis_core::model_load::load_qwen38_27b;
@@ -46,9 +47,12 @@ use ignis_core::seq::{SeqPool, SeqPoolBudget};
 use ignis_core::step::prefill_program;
 use sha2::{Digest, Sha256};
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
-const ARTIFACT_SHA256_SIDECAR: &str =
-    r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer.sha256";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
+fn artifact_sha256_sidecar() -> PathBuf {
+    let mut name = artifact().into_os_string();
+    name.push(".sha256");
+    PathBuf::from(name)
+}
 const MODEL_ID: &str = "qwen3.8-27b-nvfp4full-v2";
 const MAX_CONTEXT: u32 = 1024;
 
@@ -133,8 +137,8 @@ fn format_unix_utc(unix_secs: u64) -> String {
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1 -- one-shot fixture capture, GitHub #119"]
 fn capture_hq_kv_fixture_from_a_real_prefill() {
-    let artifact_path = Path::new(ARTIFACT);
-    if !artifact_path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}"))
+    let artifact_path = &artifact();
+    if !artifact_path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", artifact().display()))
     {
         return;
     }
@@ -286,11 +290,12 @@ fn capture_hq_kv_fixture_from_a_real_prefill() {
         hasher.update(&bin_bytes);
         format!("{:x}", hasher.finalize())
     };
-    let artifact_sha256 = fs::read_to_string(ARTIFACT_SHA256_SIDECAR)
-        .unwrap_or_else(|e| panic!("read {ARTIFACT_SHA256_SIDECAR}: {e}"))
+    let sidecar = artifact_sha256_sidecar();
+    let artifact_sha256 = fs::read_to_string(&sidecar)
+        .unwrap_or_else(|e| panic!("read {}: {e}", sidecar.display()))
         .split_whitespace()
         .next()
-        .unwrap_or_else(|| panic!("{ARTIFACT_SHA256_SIDECAR} has no digest"))
+        .unwrap_or_else(|| panic!("{} has no digest", sidecar.display()))
         .to_string();
     let capture_date_utc = format_unix_utc(
         SystemTime::now()
@@ -300,7 +305,7 @@ fn capture_hq_kv_fixture_from_a_real_prefill() {
     );
 
     let provenance = serde_json::json!({
-        "artifact_path": ARTIFACT,
+        "artifact_path": artifact().display().to_string(),
         "artifact_sha256": artifact_sha256,
         "model_id": MODEL_ID,
         "prompt": PROMPT,

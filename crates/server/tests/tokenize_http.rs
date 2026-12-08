@@ -9,10 +9,12 @@
 //! `/v1/chat/completions`. The real tokenizer's own round trip is the
 //! artifact-gated test at the bottom.
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use ignis_artifact::machine_path;
 
 use axum::body::{to_bytes, Body};
 use axum::http::Request;
@@ -542,18 +544,18 @@ async fn both_routes_sit_behind_the_key_and_answer_the_cors_preflight() {
 
 // ── the real tokenizer ──────────────────────────────────────────────────────
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 
 /// The same round trip on the artifact's own byte-level BPE, where a token
 /// can end inside a UTF-8 character. Skips when the artifact is not at its
 /// machine-local path (the convention `responses_real_template.rs` follows).
 #[tokio::test]
 async fn the_round_trip_holds_on_the_real_template_and_tokenizer() {
-    if !Path::new(ARTIFACT).exists() {
-        eprintln!("skip: {ARTIFACT} does not exist");
+    if !artifact().exists() {
+        eprintln!("skip: {} does not exist", artifact().display());
         return;
     }
-    let reader = ignis_artifact::Reader::open(Path::new(ARTIFACT)).expect("open artifact");
+    let reader = ignis_artifact::Reader::open(&artifact()).expect("open artifact");
     let frontend = ignis_artifact::FrontendSet::from_reader(&reader).expect("frontend set");
     let h = build(Box::new(ignis_server::artifact_template::ArtifactTemplateProvider::new(frontend)), |server| server);
     for text in ["plain ascii", "città — 日本語 — 🦀", "family 👨\u{200d}", "caf\u{e9}"] {

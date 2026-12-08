@@ -26,9 +26,10 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::vision::{Grid, PATCH_FEATURES};
+use ignis_artifact::machine_path;
 use ignis_artifact::{bind_model_scope_27b_with, materialize, CudaDevice, Reader};
 use ignis_core::gpu_profile;
 use ignis_core::model_load::{
@@ -41,8 +42,8 @@ use ignis_core::{
     VisionResidency, N_DECODE_LANES,
 };
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
-const TRELLIS: &str = "F:/ai/models/Qwen3.8-27B-trellis-3bpw-ignis/qwen3_8_27b_trellis_sc30-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
+fn trellis() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B_16G") }
 
 /// The tower's 333 payloads (`real_artifact.rs` pins the same figure on the
 /// binder's plan).
@@ -138,11 +139,11 @@ fn held_at(reader: &Reader, device: &mut CudaDevice, residency: VisionResidency)
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn under_host_the_leaf_holds_the_tower_in_host_mapped_bytes_and_not_in_vram_bytes() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("the real artifact is absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("the real artifact is absent: {}", path.display())) {
         return;
     }
-    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {ARTIFACT}: {e}"));
+    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", artifact().display()));
     let mut device = match CudaDevice::create(0) {
         Ok(d) => d,
         Err(e) => {
@@ -192,11 +193,11 @@ fn under_host_the_leaf_holds_the_tower_in_host_mapped_bytes_and_not_in_vram_byte
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn on_the_16_gb_profile_the_ring_fits_the_prefill_scratch_and_the_pool_leaves_vram_at_1024_and_4096() {
-    let path = Path::new(TRELLIS);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("the 16 GB artifact is absent: {TRELLIS}")) {
+    let path = &trellis();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("the 16 GB artifact is absent: {}", path.display())) {
         return;
     }
-    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {TRELLIS}: {e}"));
+    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", trellis().display()));
     // `rtx50-16gb`'s 27B: 262,144 tokens of hq-e8-2b at 1,024-token chunks,
     // DFlash2 at 7 with the full head, two decode lanes.
     let speculation = Speculation::new(SpeculativeBackend::Dflash2, 7).expect("dflash2-7");

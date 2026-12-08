@@ -15,19 +15,20 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{
     bind_model_scope_27b_with, fp8, materialize, CudaDevice, DeviceEncoding, FrontendSet, MaterializationPlan,
     ModelScope, NumericFormat, ObjectHandle, Reader, StorageLayout,
 };
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
 use ignis_core::seq::{SeqPool, SeqPoolBudget};
 use ignis_core::step::{capture_decode_graphs, decode_program_batch, prefill_program_span_logits, program_stats};
 use ignis_core::KvFormat;
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 /// The `*_input_scale_divisor` scalars: bound host-side, never a descriptor
 /// (`model_load_gpu.rs`).
 const DIVISOR_COUNT: u64 = 247;
@@ -183,8 +184,8 @@ fn run(
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn the_fp8_exception_tensors_are_the_host_contracts_bytes_and_read_the_text_as_bf16_does() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

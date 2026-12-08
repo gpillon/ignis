@@ -222,7 +222,7 @@ def main():
         p.add_argument("--wheel", required=True, help="silero_vad-6.2.3-py3-none-any.whl, from PyPI")
     c.add_argument("--out", required=True, help="crates/speech/vad/silero-vad-16k.safetensors")
     r.add_argument("--weights", required=True, help="the converted file")
-    r.add_argument("--study", required=True, help="H:/speech-study: the FLEURS clips and the dictations")
+    r.add_argument("--study", required=True, help="the study disk (IGNIS_SPEECH_STUDY): the FLEURS clips and the dictations")
     r.add_argument("--fixture-clip", required=True, help="crates/speech/tests/fixtures/oracle/it_it-1703.wav")
     r.add_argument("--out", required=True, help="crates/speech/tests/fixtures/vad")
     r.add_argument("--private-out", required=True, help="where the dictations' records go, outside the repo")

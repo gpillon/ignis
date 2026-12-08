@@ -17,9 +17,10 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{CudaDevice, Reader, bind_text_scope_27b, materialize};
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
 use ignis_core::model_load::{Model, load_qwen38_27b};
@@ -29,7 +30,7 @@ use ignis_core::step::{
     prefill_program_sampled,
 };
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MAX_CONTEXT: u32 = 128;
 const PROMPT: [i32; 4] = [5, 9, 20, 42];
 const ROUNDS: usize = 4;
@@ -72,8 +73,8 @@ fn run_alone(model: &Model, pool: &SeqPool, sampling: SamplingParams) -> Vec<i32
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn device_side_sampling_holds_its_determinism_and_greedy_parity_properties() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

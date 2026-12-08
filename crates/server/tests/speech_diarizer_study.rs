@@ -8,8 +8,8 @@
 //! `lag_max_ms`. (An item's speaker can come later than that by design: a cut at a change reaches
 //! back to where the new speaker's run began, up to `diarizer.min_speaker_seconds` before.) It
 //! prints each item's time from its `committed` to its `completed`, as the client heard them, with
-//! their median and max: what the diarizer costs the commits. `--ignored`: it reads the study disk (`IGNIS_SPEECH_STUDY`,
-//! default `H:/speech-study`): the converted Qwen3-ASR pair and the diarizer's GGUF
+//! their median and max: what the diarizer costs the commits. `--ignored`: it reads the study disk (the directory
+//! `IGNIS_SPEECH_STUDY` names): the converted Qwen3-ASR pair and the diarizer's GGUF
 //! (`IGNIS_DIARIZER_GGUF`, default the F16 one), and fails without them.
 //!
 //! It is a timing run: nothing else may be using the CPU. Its own binary, since it captures the

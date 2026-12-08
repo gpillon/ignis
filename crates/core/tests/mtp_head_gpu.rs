@@ -41,12 +41,13 @@ mod bf16;
 #[path = "support/mtp_bounds.rs"]
 mod mtp_bounds;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ignis_artifact::{
     bind_model_scope_27b, f64_reference, materialize, text_scope_27b, CudaDevice, DraftModule, FrontendSet,
     MaterializedArtifact, Reader,
 };
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
 use ignis_core::lane_lines::lane_lines;
@@ -58,8 +59,8 @@ use ignis_core::{mtp_head, mtp_readout, KvFormat, PrefillAttention, PrefillLinea
 use bf16::{bf16_to_f64, f32_to_bf16};
 use mtp_bounds::{tolerance, HIDDEN_ROUNDINGS, KEY_ROUNDINGS, SCORE_ROUNDINGS, VALUE_ROUNDINGS};
 
-const NVFP4: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
-const TRELLIS: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_trellis_sc30-v2.ninfer";
+fn nvfp4() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
+fn trellis() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B_16G") }
 const MAX_CONTEXT: u32 = 1024;
 /// The load's chunk (a multiple of 128): wider than the head's call
 /// (`mtp_head::PREFILL_ROWS`), so a chunk's rows run in two calls, and the
@@ -134,11 +135,11 @@ struct Loaded {
     plan: ignis_artifact::MaterializationPlan,
 }
 
-fn materialized(path: &str) -> Option<Loaded> {
-    if !Path::new(path).exists() && gpu_profile::skip_or_fail(&format!("the artifact is absent: {path}")) {
+fn materialized(path: &Path) -> Option<Loaded> {
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("the artifact is absent: {path}", path = path.display())) {
         return None;
     }
-    let reader = Reader::open(Path::new(path)).unwrap_or_else(|e| panic!("open {path}: {e}"));
+    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {path}: {e}", path = path.display()));
     let (plan, handles) =
         bind_model_scope_27b(&reader, Some(DraftModule::Mtp)).unwrap_or_else(|e| panic!("bind with the MTP head: {e}"));
     let mut device = match CudaDevice::create(0) {
@@ -196,7 +197,7 @@ fn prompt(reader: &Reader) -> Vec<i32> {
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn an_mtp_load_binds_the_head_and_plans_its_lines_as_the_cpu_does_to_the_byte() {
-    let Some(mut loaded) = materialized(NVFP4) else {
+    let Some(mut loaded) = materialized(&nvfp4()) else {
         return;
     };
     let text_len = text_scope_27b().len();
@@ -355,13 +356,13 @@ fn an_mtp_load_binds_the_head_and_plans_its_lines_as_the_cpu_does_to_the_byte() 
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn the_heads_state_and_first_draft_are_its_weights_in_double_precision_on_the_nvfp4_artifact() {
-    check_against_f64(NVFP4, true);
+    check_against_f64(&nvfp4(), true);
 }
 
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn the_heads_state_and_first_draft_are_its_weights_in_double_precision_on_the_16gb_artifact() {
-    check_against_f64(TRELLIS, false);
+    check_against_f64(&trellis(), false);
 }
 
 /// GitHub #627: the same check on the route the head's matrices take on an
@@ -386,7 +387,7 @@ fn on_the_rtx_30_and_40_route_the_heads_state_and_first_draft_are_its_weights_in
     // (kernel/src/process_environment.h); the profile runs one test at a time.
     let _unset = Unset;
     unsafe { std::env::set_var(SWITCH, "ours") };
-    check_against_f64(TRELLIS, false);
+    check_against_f64(&trellis(), false);
 }
 
 /// The head's rows at `positions` from `hiddens` and the embeddings of
@@ -410,7 +411,7 @@ fn kv_drift(keys: &[u16], values: &[u16], reference: &f64_reference::MtpHeadRefe
     (key.relative_l2(), value.relative_l2())
 }
 
-fn check_against_f64(path: &str, host_head: bool) {
+fn check_against_f64(path: &Path, host_head: bool) {
     let Some(mut loaded) = materialized(path) else {
         return;
     };
@@ -428,7 +429,7 @@ fn check_against_f64(path: &str, host_head: bool) {
     // GitHub #627: the route the head's matrices run on, which the switch
     // names when it is set.
     let route = model.mtp_head_linear().expect("an MTP load reports its head's route");
-    eprintln!("{path}: the head's matrices on the {} route", route.as_str());
+    eprintln!("{path}: the head's matrices on the {} route", route.as_str(), path = path.display());
     if std::env::var_os("IGNIS_MTP_HEAD_LINEAR").is_some_and(|named| named == "ours") {
         assert_eq!(route, mtp_head::HeadLinear::Ours, "the switch names ours");
     }
@@ -492,7 +493,7 @@ fn check_against_f64(path: &str, host_head: bool) {
         };
         let (k, v) = kv_drift(&keys[row * KV_WIDTH..], &values[row * KV_WIDTH..], &one, 1);
         if k > tolerance(KEY_ROUNDINGS) || v > tolerance(VALUE_ROUNDINGS) {
-            eprintln!("{path}: row {row}: keys {k:.6}, values {v:.6}");
+            eprintln!("{path}: row {row}: keys {k:.6}, values {v:.6}", path = path.display());
         }
     }
     let hidden_drift = relative_l2(proposal.head_hidden.iter().copied().map(bf16_to_f64), &reference_head.hidden);
@@ -511,7 +512,7 @@ fn check_against_f64(path: &str, host_head: bool) {
         tolerance(KEY_ROUNDINGS),
         tolerance(VALUE_ROUNDINGS),
         tolerance(HIDDEN_ROUNDINGS),
-        tolerance(SCORE_ROUNDINGS),
+        tolerance(SCORE_ROUNDINGS), path = path.display()
     );
     assert!(key_drift <= tolerance(KEY_ROUNDINGS), "keys {key_drift}");
     assert!(value_drift <= tolerance(VALUE_ROUNDINGS), "values {value_drift}");
@@ -527,7 +528,7 @@ fn check_against_f64(path: &str, host_head: bool) {
     };
     if host_head {
         let score_drift = relative_l2(proposal.scores.iter().map(|&s| f64::from(s)), &reference_scores);
-        eprintln!("{path}: scores against the f64 output head {score_drift:.6} (bound {:.6})", tolerance(SCORE_ROUNDINGS));
+        eprintln!("{path}: scores against the f64 output head {score_drift:.6} (bound {:.6})", tolerance(SCORE_ROUNDINGS), path = path.display());
         assert!(score_drift <= tolerance(SCORE_ROUNDINGS), "scores {score_drift}");
     }
     let (best, best_score) = argmax(reference_scores.iter().copied());
@@ -578,7 +579,7 @@ fn check_against_f64(path: &str, host_head: bool) {
             mtp_readout::head_state(&pool, &witness, *row, 1).unwrap_or_else(|e| panic!("round {i}: state: {e}"));
         let reference_row = reference(reader, &[hidden_of(continuation)], &[*consumed], &[*row as i32]);
         let (key_drift, value_drift) = kv_drift(&keys, &values, &reference_row, 1);
-        eprintln!("{path}: round {i} row {row}: keys {key_drift:.6}, values {value_drift:.6}");
+        eprintln!("{path}: round {i} row {row}: keys {key_drift:.6}, values {value_drift:.6}", path = path.display());
         assert!(key_drift <= tolerance(KEY_ROUNDINGS) && value_drift <= tolerance(VALUE_ROUNDINGS), "round {i}: row {row}");
     }
     let last = mtp_readout::propose(&model, &pool, &mut witness).unwrap_or_else(|e| panic!("the witness's readout: {e}"));

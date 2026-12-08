@@ -29,11 +29,11 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use ignis_artifact::machine_path;
 use ignis_core::flash_next::{EngineOptions, FlashNextEngine, LaneRound};
 use ignis_core::kv_format::KvFormat;
 use ignis_core::speculation::{FlashNextSpeculation, SpeculativeBackend};
 
-const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 const EXPERT_CACHE_BYTES: u64 = 16_000_000_000;
 const TOKENS: usize = 256;
 const WARMUP: usize = 4;
@@ -43,7 +43,7 @@ fn tokens() -> usize {
 }
 
 fn model_dir() -> PathBuf {
-    std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from)
+    machine_path("IGNIS_FLASH_NEXT_DIR")
 }
 
 fn read_u32s(path: &Path) -> Result<Vec<u32>, String> {

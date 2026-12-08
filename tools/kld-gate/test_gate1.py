@@ -130,7 +130,7 @@ def test_a_prior_run_of_the_baseline_pair_is_reproduced_per_position_or_reported
     assert (code, report["valid"], report["controls"]["reproduces"]) == (3, False, False)
 
 
-SCRATCH = "F:/ai/opencode/inference/.scratch"
+SCRATCH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".scratch")  # this clone's
 G422 = f"{SCRATCH}/386/422/results"
 G340 = f"{SCRATCH}/kld-2026-09-24/results/g340-gate1.json"
 

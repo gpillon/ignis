@@ -1,6 +1,6 @@
 //! The n-gram table of the real Flash-Next artifact, host side (spec
 //! flash-next/04 stories 21-22, slice S4 of GitHub #302). Machine-local: it
-//! skips with a note while `F:/ai/models/Qwen3.8-Flash-Next-ignis/` holds no
+//! skips with a note while the directory `IGNIS_FLASH_NEXT_DIR` names holds no
 //! packed artifact (the conversion runs ~11 h), as the artifact crate's
 //! real-artifact tests do. CPU only: it reads the file, never the GPU.
 //!
@@ -15,22 +15,20 @@
 //! `cargo test -p ignis-core --test flash_next_ngram_table_real -- --ignored`
 //! (the GPU profile's `--ignored` leg runs it too).
 
-use std::path::Path;
 use std::time::Instant;
 
 use ignis_artifact::flash_next::{self, FlashNextGeometry};
+use ignis_artifact::machine_path;
 use ignis_artifact::packer::ARTIFACT_FILE_NAME;
 use ignis_artifact::Reader;
 use ignis_core::compute::ModelConfig;
 use ignis_core::ngram::NgramHashBuffers;
 use ignis_core::ngram_table::{NgramTable, NgramTableOptions};
 
-const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
-
 #[test]
 #[ignore = "loads ~1 GiB of hot rows from the real 29 GB n-gram table: run after a conversion or a loader change"]
 fn the_real_table_stages_a_prompts_rows_from_cache_and_nvme() {
-    let path = Path::new(MODEL_DIR).join(ARTIFACT_FILE_NAME);
+    let path = machine_path("IGNIS_FLASH_NEXT_DIR").join(ARTIFACT_FILE_NAME);
     if !path.exists() {
         eprintln!("skip: {} does not exist (packed after the conversion)", path.display());
         return;

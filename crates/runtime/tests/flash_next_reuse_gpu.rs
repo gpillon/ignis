@@ -30,9 +30,8 @@
 //! The n-gram context is part of what is checked: a claim or a restore that
 //! hashed its first tokens from the wrong context would read other rows.
 //!
-//! Machine-local: `F:/ai/models/Qwen3.8-Flash-Next-ignis/` (or
-//! `IGNIS_FLASH_NEXT_DIR`) and the directory `IGNIS_QWEN4_DIR` names (`make`:
-//! `F:/ai/models/Qwen4-35B-A3B-ignis/`). Explicit GPU profile (ADR 0006):
+//! Machine-local: the directory
+//! `IGNIS_FLASH_NEXT_DIR` names and the directory `IGNIS_QWEN4_DIR` names. Explicit GPU profile (ADR 0006):
 //! outside `IGNIS_GPU_PROFILE=1` a missing artifact or GPU is a skip, under it
 //! a failure. Flash-Next needs ~41 GB of free RAM: the pinned expert pool, the
 //! two host retained slots and the 2 GiB arena.
@@ -42,13 +41,13 @@
 use std::path::{Path, PathBuf};
 
 use ignis_artifact::packer::{ARTIFACT_FILE_NAME, QWEN4_35B_A3B_ARTIFACT_FILE_NAME};
+use ignis_artifact::machine_path;
 use ignis_core::flash_next::EngineOptions;
 use ignis_core::gpu_profile;
 use ignis_artifact::Reader;
 use ignis_core::{ArtifactHash, BlobIdentity, DecodeParams, KvFormat};
 use ignis_runtime::{DecodeLane, FlashNextLeaf, FlashNextModel, FlashNextSequence, StepLeaf, KV_PAGE_TOKENS};
 
-const FLASH_NEXT_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 const MAX_CONTEXT: u32 = 16 * 1024;
 /// Turn N+1's new tokens, and the tokens decoded after them.
 const NEW_TOKENS: usize = 300;
@@ -69,7 +68,7 @@ fn refused_for_the_loan() -> bool {
 }
 
 fn flash_next() -> PathBuf {
-    let dir = std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(FLASH_NEXT_DIR), PathBuf::from);
+    let dir = machine_path("IGNIS_FLASH_NEXT_DIR");
     dir.join(ARTIFACT_FILE_NAME)
 }
 

@@ -56,8 +56,8 @@
 //! cargo test -p ignis-runtime --features cuda --test flash_next_vision_reuse_gpu -- --ignored --nocapture
 //! ```
 //!
-//! Machine-local: `F:/ai/models/Qwen3.8-Flash-Next-ignis/` with its vision
-//! companion (or `IGNIS_FLASH_NEXT_DIR`, which may name Qwen4-35B-A3B's
+//! Machine-local: the directory `IGNIS_FLASH_NEXT_DIR` names with its vision
+//! companion (the variable may name Qwen4-35B-A3B's
 //! directory, GitHub #827: its indexer blocks and dense range are Flash-Next's,
 //! so the frontiers are the same). Explicit GPU profile (ADR 0006):
 //! outside `IGNIS_GPU_PROFILE=1` a missing artifact or GPU is a skip, under it
@@ -71,6 +71,7 @@
 use std::path::{Path, PathBuf};
 
 use ignis_artifact::vision::layout::{assign_positions, token_types};
+use ignis_artifact::machine_path;
 use ignis_artifact::vision::{IMAGE_PAD_ID, PATCH_FEATURES};
 use ignis_core::compute::ModelConfig;
 use ignis_core::flash_next::{artifact_in, EngineOptions};
@@ -82,7 +83,6 @@ use ignis_runtime::{
     TransferPace, TransferWindow, KV_PAGE_TOKENS,
 };
 
-const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 const MAX_CONTEXT: u32 = 8192;
 /// Text before the image: past the dense range, and two tokens into a block,
 /// so the image's own blocks begin two placeholders in.
@@ -102,7 +102,7 @@ const HOST_SLOT: u32 = 1;
 type Media = <FlashNextLeaf as StepLeaf>::Media;
 
 fn model_dir() -> PathBuf {
-    std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from)
+    machine_path("IGNIS_FLASH_NEXT_DIR")
 }
 
 /// A vision load with prompt reuse's slots and arena, or `None` through

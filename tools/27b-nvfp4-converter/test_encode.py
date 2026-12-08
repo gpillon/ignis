@@ -10,7 +10,7 @@ import torch
 import encode
 import inventory
 
-NINFER = "F:/ai/q38/ninfer"
+NINFER = os.environ.get("IGNIS_NINFER_REFERENCE") or "<IGNIS_NINFER_REFERENCE unset>"  # ninfer's checkout, local.mk.example
 
 
 def test_e2m1_rounds_to_nearest_even_and_saturates():

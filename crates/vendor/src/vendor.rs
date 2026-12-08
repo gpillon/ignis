@@ -331,7 +331,6 @@ mod tests {
                 repo: "gpillon/ninfer".into(),
                 branch: "feat/dflash2-local".into(),
                 commit: "a00648cb828457986cf5b4b4f712b4cbcd7af0d1".into(),
-                default_path: "F:/ai/q38/ninfer".into(),
             },
             vendor_root: "kernel/vendor".into(),
             files,

@@ -23,12 +23,14 @@
 
 use std::path::PathBuf;
 
+use ignis_artifact::machine_path;
+
 use ignis_core::{ExceptionWeights, GdnPrefill, PrefillAttention, RopeScaling, RopeSetting};
 use ignis_server::runtime::EngineShape;
 use serde::de::{Deserializer, Error as _};
 use serde::Deserialize;
 
-pub const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+pub fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 pub const MODEL: &str = "qwen3.8-27b";
 
 /// The env var naming the arms a GPU test runs.
@@ -198,7 +200,7 @@ pub mod gpu {
     use ignis_server::runtime::{EngineShape, cuda_scheduler};
     use ignis_server::telemetry::SystemClock;
 
-    use super::{ARTIFACT, Arm, GDN_PREFILL_ENV, MODEL, Surface};
+    use super::{artifact, Arm, GDN_PREFILL_ENV, MODEL, Surface};
 
     /// The 27B loaded on an arm: the router over it, and what its VRAM plan
     /// reserved. Dropping it shuts the model thread down and joins it, which
@@ -233,8 +235,8 @@ pub mod gpu {
         /// load and `speculation` beside it when given; `None` where the
         /// profile allows a skip.
         pub fn load(&self, speculation: Option<ignis_core::Speculation>) -> Option<Loaded> {
-            let path = Path::new(ARTIFACT);
-            if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+            let path = &artifact();
+            if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
                 return None;
             }
             // SAFETY: the GPU tests run one at a time (`--test-threads=1`) and

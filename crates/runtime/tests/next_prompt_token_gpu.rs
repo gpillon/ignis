@@ -39,9 +39,10 @@
 #[path = "../../core/tests/support/snapshot_blob.rs"]
 mod snapshot_blob;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use ignis_artifact::{bind_model_scope_27b, materialize, CudaDevice, DraftModule, Reader};
+use ignis_artifact::machine_path;
 use ignis_core::flash_next::{artifact_in, EngineOptions};
 use ignis_core::gpu_profile;
 use ignis_core::seq::snapshot_format_version;
@@ -51,8 +52,7 @@ use ignis_runtime::{auto_kv_pool_bytes, CudaLeaf, CudaLeafConfig, DecodeLane, Fl
 
 use snapshot_blob::{read_i32, read_u32, read_u64, section, HEADER_BYTES, RECORD_BYTES, SECTION_PROGRESS};
 
-const ARTIFACT_27B: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
-const FLASH_NEXT_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
+fn artifact_27b() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MAX_CONTEXT: u32 = 2048;
 /// The 27B load's prefill chunk: most jobs below span several.
 const PREFILL_CHUNK: u32 = 256;
@@ -242,7 +242,7 @@ fn check_format() {
 }
 
 fn flash_next_leaf(speculation: Option<FlashNextSpeculation>, prefill_chunk_tokens: u32) -> Option<FlashNextLeaf> {
-    let dir = std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(FLASH_NEXT_DIR), PathBuf::from);
+    let dir = machine_path("IGNIS_FLASH_NEXT_DIR");
     let path = artifact_in(&dir);
     if !path.exists() {
         gpu_profile::skip_or_fail(&format!("no Flash-Next artifact at {}", path.display()));
@@ -262,8 +262,8 @@ fn flash_next_leaf(speculation: Option<FlashNextSpeculation>, prefill_chunk_toke
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn the_27b_runs_the_head_only_on_the_prompts_last_job() {
     check_format();
-    let path = Path::new(ARTIFACT_27B);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT_27B}")) {
+    let path = &artifact_27b();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

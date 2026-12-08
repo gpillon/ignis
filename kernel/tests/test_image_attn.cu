@@ -48,8 +48,8 @@
 //   ignis_kernel_image_attn_test --cases qkv-probe [--qkv-probe DIR]
 //
 // qkv-probe runs the same checks on real Q, K and V (case_qkv_probe below), read from DIR, else
-// $IGNIS_IMAGE_QKV_PROBE, else F:/ai/models/ignis-image-2.1-turbo/qkv-probe. The data lives
-// outside the repo: with no dump there it prints SKIP and passes (the coordinator's call for #319,
+// $IGNIS_IMAGE_QKV_PROBE (local.mk.example). The data lives outside the repo: with neither set,
+// or no dump there, it prints SKIP and passes (the coordinator's call for #319,
 // against the no-skip rule below: a machine without the dump cannot run it at all).
 //
 // ADR 0006 / docs/agents/testing.md: no SKIP_RETURN_CODE; a missing GPU fails.
@@ -1277,7 +1277,7 @@ int main(int argc, char **argv) {
   }
   if (probe.empty()) {
     const char *env = std::getenv("IGNIS_IMAGE_QKV_PROBE");
-    probe = env != nullptr && *env != '\0' ? env : "F:/ai/models/ignis-image-2.1-turbo/qkv-probe";
+    probe = env != nullptr && *env != '\0' ? env : "<IGNIS_IMAGE_QKV_PROBE unset>";
   }
   auto want = [&](const char *name) { return ("," + cases + ",").find("," + std::string(name) + ",") != std::string::npos; };
   std::printf("8-bit DiT attention (bound factor %.2f, min cosine %.4f; cases %s)\n", o.bound_factor, o.min_cosine,

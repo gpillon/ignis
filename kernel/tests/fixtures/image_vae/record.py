@@ -5,7 +5,7 @@ spatial sizes, CPU only.
 
 Run from the repository root with the image venv (no GPU is touched):
 
-    CUDA_VISIBLE_DEVICES= F:/ai/venvs/ignis-image/Scripts/python.exe kernel/tests/fixtures/image_vae/record.py
+    CUDA_VISIBLE_DEVICES= "$IGNIS_IMAGE_PYTHON" kernel/tests/fixtures/image_vae/record.py
 
 It writes, next to itself:
 

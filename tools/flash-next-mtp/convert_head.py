@@ -111,7 +111,7 @@ def paired(ok_bf16, ok_q):
 
 def hub_cache(ckpt):
     """Where the checkpoint's conversion keeps its header cache (convert.py's default --out)."""
-    return f"F:/ai/models/{ckpt.repo.split('/')[1]}-ignis/work/state/hub"
+    return f"{ckpt.out_dir()}/work/state/hub"
 
 
 def source(ckpt, hub=None, weights_dir=None):

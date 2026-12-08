@@ -27,12 +27,13 @@
 #[path = "support/mod.rs"]
 mod support;
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{
     bind_model_scope_27b_with, materialize, ChatMessage, ChatRenderOptions, ContentPart, CudaDevice, FrontendSet,
     MessageContent, Reader, Role,
 };
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
 use ignis_core::model_load::{load_qwen38_27b_with_options, model_scope};
@@ -43,7 +44,7 @@ use ignis_core::{ExceptionWeights, KvFormat, RopeScaling, Vision, VisionResidenc
 
 use support::vision_canary::{argmax_lowest_id, load_canaries, prefill_prompt};
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 /// Room for the 16,384-token item's prompt, prefilled whole.
 const MAX_CONTEXT: u32 = 20_480;
 const PREFILL_CHUNK: u32 = 1024;
@@ -221,11 +222,11 @@ fn capture(
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn a_host_load_encodes_byte_identical_embeddings_and_scores_identical_logits() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("the real artifact is absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("the real artifact is absent: {}", path.display())) {
         return;
     }
-    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {ARTIFACT}: {e}"));
+    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", artifact().display()));
     let frontend = FrontendSet::from_reader(&reader).unwrap_or_else(|e| panic!("frontend: {e}"));
     let mut cuda = match CudaDevice::create(0) {
         Ok(d) => d,

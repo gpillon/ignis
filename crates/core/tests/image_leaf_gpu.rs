@@ -44,13 +44,12 @@
 //!   the device's free memory where it was before the job, measured.
 //! - **Free run, for the eye (AC 9).** Each case end to end from its noise file: encode_condition,
 //!   the 8 steps on the leaf's own latents, vae_decode; the PNG goes to
-//!   `$IGNIS_IMAGE_FREERUN/<case>/ignis.png` (else `F:/ai/models/ignis-image-2.1-turbo/freerun`),
+//!   `$IGNIS_IMAGE_FREERUN/<case>/ignis.png`,
 //!   beside a copy of diffusers' fp32 `image.png`. Its PSNR and the final latents' distance from
 //!   the recorded ones are printed, no threshold.
 //!
-//! The artifact is `$IGNIS_IMAGE_ARTIFACT`, else
-//! `F:/ai/models/ignis-image-2.1-turbo/ignis_image_2_1_turbo-v2.ninfer`; the oracle
-//! `$IGNIS_IMAGE_ORACLE`, else `F:/ai/models/ignis-image-2.1-turbo/oracle`. Explicit GPU profile
+//! The artifact is `$IGNIS_IMAGE_ARTIFACT`; the oracle
+//! `$IGNIS_IMAGE_ORACLE`. Explicit GPU profile
 //! (ADR 0006): outside `IGNIS_GPU_PROFILE=1` a missing GPU, fixture or a kernel error is a skip,
 //! under it a hard failure (`ignis_core::gpu_profile`). Run via `scripts/gpu-profile.ps1`.
 
@@ -59,6 +58,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use ignis_artifact::machine_path;
 use ignis_artifact::{CudaDevice, Reader};
 use ignis_core::gpu_profile;
 use ignis_core::image::{ImageSize, TargetLatents};
@@ -72,10 +72,6 @@ const HIDDEN: usize = 4096;
 const GIB: u64 = 1 << 30;
 /// The server's default VRAM headroom (`vram.headroom_bytes`).
 const HEADROOM: u64 = 1536 << 20;
-
-fn machine_local(var: &str, default: &str) -> PathBuf {
-    PathBuf::from(std::env::var(var).ok().filter(|s| !s.is_empty()).unwrap_or_else(|| default.to_string()))
-}
 
 /// A little-endian C-order .npy's shape and payload.
 fn load_npy(path: &Path) -> (Vec<usize>, Vec<u8>) {
@@ -116,8 +112,8 @@ fn rel_l2(got: &[f32], want: &[f32]) -> f64 {
 
 /// The artifact, the oracle and its thresholds, or None after skip_or_fail.
 fn fixtures() -> Option<(Reader, PathBuf, serde_json::Value)> {
-    let artifact = machine_local("IGNIS_IMAGE_ARTIFACT", "F:/ai/models/ignis-image-2.1-turbo/ignis_image_2_1_turbo-v2.ninfer");
-    let oracle = machine_local("IGNIS_IMAGE_ORACLE", "F:/ai/models/ignis-image-2.1-turbo/oracle");
+    let artifact = machine_path("IGNIS_IMAGE_ARTIFACT");
+    let oracle = machine_path("IGNIS_IMAGE_ORACLE");
     if !artifact.is_file() {
         gpu_profile::skip_or_fail(&format!("the image leaf: no artifact at {} (IGNIS_IMAGE_ARTIFACT)", artifact.display()));
         return None;
@@ -691,7 +687,7 @@ fn a_job_of_three_images_and_a_cancelled_job_leave_the_device_memory_where_it_wa
 fn each_case_runs_free_from_its_noise_file() {
     let Some((reader, oracle, _)) = fixtures() else { return };
     let Some(mut leaf) = load(&reader) else { return };
-    let out = machine_local("IGNIS_IMAGE_FREERUN", "F:/ai/models/ignis-image-2.1-turbo/freerun");
+    let out = machine_path("IGNIS_IMAGE_FREERUN");
     let steps = leaf.sampler().steps();
     for name in ["t2i", "t2i-2k", "edit"] {
         let dir = oracle.join(name);
@@ -809,7 +805,7 @@ fn the_widest_preset_runs_free_and_decodes_within_the_arena() {
         (rgba.iter().skip(c).step_by(4).map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / pixels).sqrt()
     };
     assert!((0..3).all(|c| spread(c) > 10.0), "{size}: a flat image (RGB spread {:.1} {:.1} {:.1})", spread(0), spread(1), spread(2));
-    let out = machine_local("IGNIS_IMAGE_FREERUN", "F:/ai/models/ignis-image-2.1-turbo/freerun").join("t2i-2752x1536").join("ignis.png");
+    let out = machine_path("IGNIS_IMAGE_FREERUN").join("t2i-2752x1536").join("ignis.png");
     write_png(&out, size.width, size.height, &rgba);
     println!(
         "{size}: 8 steps {steps_ms:.0} ms, vae_decode {decode_ms:.0} ms in bands of {band_rows} rows; {} (the t2i prompt, seed 7)",

@@ -32,9 +32,8 @@
 //! a chunk's time graphed and eager) for #878's finding; the served speed is
 //! #811's command's.
 //!
-//! Machine-local: the directory `IGNIS_QWEN4_DIR` names (`make`:
-//! `F:/ai/models/Qwen4-35B-A3B-ignis/`) and
-//! `F:/ai/models/Qwen3.8-Flash-Next-ignis/` (or `IGNIS_FLASH_NEXT_DIR`); the
+//! Machine-local: the directory `IGNIS_QWEN4_DIR` names and
+//! the directory `IGNIS_FLASH_NEXT_DIR` names; the
 //! real artifacts are on the owner's machine only, so CI cannot have these.
 //! Explicit GPU profile (ADR 0006): outside `IGNIS_GPU_PROFILE=1` a missing
 //! artifact or GPU is a skip, under it a failure.
@@ -44,18 +43,18 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use ignis_artifact::machine_path;
 use ignis_core::flash_next::{artifact_in, qwen4_dir, DeferredRows, EngineOptions, FlashNextEngine};
 use ignis_core::gpu_profile;
 use ignis_core::ngram::NgramContext;
 use ignis_core::seq::Seq;
 use ignis_core::speculation::{FlashNextSpeculation, SpeculativeBackend};
 
-const FLASH_NEXT_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 /// The served chunk (the `rtx5090` profile's Qwen4-35B-A3B `prefill_chunk`).
 const CHUNK: usize = 2048;
 
 fn flash_next_dir() -> PathBuf {
-    std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(FLASH_NEXT_DIR), PathBuf::from)
+    machine_path("IGNIS_FLASH_NEXT_DIR")
 }
 
 fn prompt(len: usize, salt: u32) -> Vec<u32> {

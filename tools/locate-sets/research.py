@@ -37,6 +37,7 @@ import urllib.request
 import numpy as np
 
 import long_rows as LR
+from common import from_env
 
 ALL_HEADS = [f"L{4 * g + 3}.h{h}" for g in range(16) for h in range(24)]
 TRAJ_K = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64)
@@ -123,7 +124,7 @@ def main():
     ap.add_argument("--present-only", action="store_true")
     ap.add_argument("--url", default="http://127.0.0.1:8000")
     ap.add_argument("--timeout", type=float, default=1800)
-    ap.add_argument("--tokenizer", default="F:/ai/models/Qwen3.8-27B-nf4/tokenizer.json")
+    ap.add_argument("--tokenizer", **from_env("IGNIS_27B_TOKENIZER"))
     args = ap.parse_args()
     from tokenizers import Tokenizer
     tok = Tokenizer.from_file(args.tokenizer)

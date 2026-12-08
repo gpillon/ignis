@@ -13,8 +13,7 @@
 //! CI cannot have the artifacts (26.6 GB and 0.22 GB). Machine-local, explicit
 //! GPU profile (ADR 0006), the non-default `residual-tap` feature:
 //! `cargo test -p ignis-core --features cuda,residual-tap --test qwen4_dflash2_gpu -- --ignored`.
-//! The directory is the one `IGNIS_QWEN4_DIR` names (`make`:
-//! `F:/ai/models/Qwen4-35B-A3B-ignis/`).
+//! The directory is the one `IGNIS_QWEN4_DIR` names.
 
 #![cfg(all(feature = "cuda", feature = "residual-tap"))]
 

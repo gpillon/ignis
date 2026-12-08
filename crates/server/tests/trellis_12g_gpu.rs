@@ -43,7 +43,7 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -54,6 +54,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 use ignis_artifact::{FrontendSet, Reader};
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelFamily;
 use ignis_core::gpu_profile;
 use ignis_core::{VramMode, VramPlanError};
@@ -70,7 +71,7 @@ use kv_pool_pins::{
 };
 
 /// The admitted 12 GB artifact, in the models folder.
-const ARTIFACT: &str = "F:/ai/q38/ninfer-models/qwen3_8_27b_trellis_ig28-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B_12G") }
 const MODEL: &str = "qwen3.8-27b";
 /// A 12 GB card less 1 GiB of simulated desktop.
 const BUDGET_LESS_1_GIB: u64 = RTX_12GB_BUDGET - (1 << 30);
@@ -124,7 +125,7 @@ fn captured<T>(run: impl FnOnce() -> T) -> (T, Vec<serde_json::Value>) {
 
 /// Whether the artifact is there, or the profile allows a skip.
 fn artifact_present() -> bool {
-    Path::new(ARTIFACT).exists() || !gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}"))
+    artifact().exists() || !gpu_profile::skip_or_fail(&format!("artifact absent: {}", artifact().display()))
 }
 
 /// The 12 GB artifact through the server's own load path inside `budget`
@@ -138,7 +139,7 @@ fn load_12g(budget: u64, extra: &[&str]) -> Option<(ignis_server::ActiveModel, V
     let flags = [&flags_12g(&budget)[..], extra].concat();
     let options = ignis_server::config::Config { model: MODEL.to_owned(), model_named: true, ..the_27b(&flags) };
     let (loaded, events) = captured(|| {
-        ignis_server::load::prepare_model(&options, Path::new(ARTIFACT)).and_then(ignis_server::load::load_model)
+        ignis_server::load::prepare_model(&options, &artifact()).and_then(ignis_server::load::load_model)
     });
     match loaded {
         Ok(loaded) => Some((loaded.model, events)),
@@ -187,7 +188,7 @@ fn needed_bytes(shape: EngineShape, eos: u32) -> Option<u64> {
         adaptable: Adaptable::NONE,
         ..shape
     };
-    match qwen27b_load(Path::new(ARTIFACT), MODEL.into(), eos, refused, None, &Default::default()) {
+    match qwen27b_load(&artifact(), MODEL.into(), eos, refused, None, &Default::default()) {
         Ok(_) => panic!("a 1 GiB budget holds no 27B"),
         Err(Qwen27bLoadError::VramPlan(StartRefusal { error: VramPlanError::BelowMinimum { needed_bytes, .. }, tried })) => {
             assert!(tried.is_empty(), "nothing adapts: {tried:?}");
@@ -243,7 +244,7 @@ async fn the_12gb_artifact_plans_its_lines_to_the_byte_in_12_gib_and_serves_gree
 
     let budget = RTX_12GB_BUDGET.to_string();
     let options = ignis_server::config::Config { model: MODEL.to_owned(), model_named: true, ..the_27b(&flags_12g(&budget)) };
-    let loaded = match ignis_server::load::prepare_model(&options, Path::new(ARTIFACT)).and_then(ignis_server::load::load_model)
+    let loaded = match ignis_server::load::prepare_model(&options, &artifact()).and_then(ignis_server::load::load_model)
     {
         Ok(loaded) => loaded,
         Err(e) => {
@@ -318,7 +319,7 @@ async fn less_1_gib_of_desktop_adapts_the_context_to_98304_and_the_plan_says_so(
     if !artifact_present() {
         return;
     }
-    let reader = Reader::open(Path::new(ARTIFACT)).unwrap_or_else(|e| panic!("open artifact: {e}"));
+    let reader = Reader::open(&artifact()).unwrap_or_else(|e| panic!("open artifact: {e}"));
     let frontend = FrontendSet::from_reader(&reader).unwrap_or_else(|e| panic!("frontend: {e}"));
     let eos = frontend.eos_token_id().expect("qwen3.8-27b generation config must carry eos_token_id");
     let budget = BUDGET_LESS_1_GIB.to_string();

@@ -20,19 +20,20 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ignis_artifact::{
     ChatMessage, ChatRenderOptions, ContentPart, CudaDevice, FrontendSet, MessageContent, VisionResidency, Reader, Role,
     bind_model_scope_27b_with, materialize,
 };
+use ignis_artifact::machine_path;
 use ignis_core::pointing::{AttentionQuery, SetQuery, calibrated_artifacts, calibration};
 use ignis_core::vision::Multimodal;
 use ignis_core::{Compute, DecodeParams, ExceptionWeights, KvFormat, PrefillJob, TokenId, Vision, gpu_profile, model_load};
 use ignis_runtime::{CudaLeaf, CudaLeafConfig, Model, RuntimeCompute};
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MAX_CONTEXT: u32 = 2048;
 
 fn image() -> Vec<u8> {
@@ -48,8 +49,8 @@ fn image() -> Vec<u8> {
 
 /// The hq-e8-2b vision load, or `None` where the profile allows a skip.
 fn load() -> Option<(RuntimeCompute<CudaLeaf>, FrontendSet)> {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return None;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

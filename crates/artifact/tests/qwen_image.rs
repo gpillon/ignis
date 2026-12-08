@@ -14,14 +14,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use ignis_artifact::packer::{pack, PackOptions, PackOutcome};
+use ignis_artifact::machine_path;
 use ignis_artifact::qwen_image::{self, QwenImageGeometry, Role, MODEL_ID};
 use ignis_artifact::{materialize, CpuDevice, Object, Reader};
 use ignis_core::compute::ModelFamily;
 use ignis_core::image_encoder::{embed_rows, TextEncoderConfig};
 use ignis_core::image_vision::VisionTowerConfig;
 
-const PYTHON: &str = "F:/ai/venvs/ignis-image/Scripts/python.exe";
-const REAL_ARTIFACT: &str = "F:/ai/models/ignis-image-2.1-turbo/ignis_image_2_1_turbo-v2.ninfer";
+fn python() -> PathBuf { machine_path("IGNIS_IMAGE_PYTHON") }
+fn real_artifact() -> PathBuf { machine_path("IGNIS_IMAGE_ARTIFACT") }
 
 /// A scratch directory removed on drop.
 struct Scratch(PathBuf);
@@ -229,13 +230,13 @@ fn the_real_inventory_is_the_pinned_checkpoints() {
 
 #[test]
 fn the_converters_python_fixture_packs_and_binds() {
-    if !Path::new(PYTHON).exists() {
-        eprintln!("skip: {PYTHON} does not exist");
+    if !python().exists() {
+        eprintln!("skip: {} does not exist", python().display());
         return;
     }
     let tool = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/image-converter");
     let scratch = Scratch::new("python");
-    let output = Command::new(PYTHON)
+    let output = Command::new(python())
         .current_dir(&tool)
         .env("CUDA_VISIBLE_DEVICES", "")
         .arg("convert.py")
@@ -266,9 +267,9 @@ fn the_converters_python_fixture_packs_and_binds() {
 /// converter's record of every tensor beside it.
 #[test]
 fn the_real_artifact_binds() {
-    let path = Path::new(REAL_ARTIFACT);
+    let path = &real_artifact();
     if !path.exists() {
-        eprintln!("skip: {REAL_ARTIFACT} does not exist");
+        eprintln!("skip: {} does not exist", real_artifact().display());
         return;
     }
     let reader = Reader::open(path).unwrap();

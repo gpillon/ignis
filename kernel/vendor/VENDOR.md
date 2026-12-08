@@ -26,7 +26,7 @@ is the reference's file*, and a script proves it.
 
 ```json
 {
-  "reference": { "repo": "…", "branch": "…", "commit": "…", "default_path": "…" },
+  "reference": { "repo": "…", "branch": "…", "commit": "…" },
   "vendor_root": "kernel/vendor",
   "files": [
     { "path": "src/core/arena.h", "sha256": "…" },
@@ -61,8 +61,8 @@ that `cargo test` covers it (`docs/agents/testing.md`).
 | `repin` | Recomputes the hashes from the checkout on disk. Used when moving to a new reference commit — set `reference.commit` in the same change. |
 | `record-patch PATH --reason TEXT` | Writes the local edit out as a diff under `patches/` and records its patched hash. |
 
-Options: `--reference PATH` (defaults to `reference.default_path`, or
-`$IGNIS_NINFER_REFERENCE`), `--manifest PATH`. Exit codes: `0` clean, `1` a
+Options: `--reference PATH` (defaults to `$IGNIS_NINFER_REFERENCE`, which
+`local.mk` sets, `local.mk.example`), `--manifest PATH`. Exit codes: `0` clean, `1` a
 verification finding, `2` a usage or I/O error. `verify` works without a
 reference checkout, so it runs from a bare clone.
 

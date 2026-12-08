@@ -13,6 +13,7 @@ import os
 import numpy as np
 from scipy.stats import spearmanr
 from tokenizers import Tokenizer
+from common import from_env
 
 TRAJ_K = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64)
 NEVER = 96
@@ -57,7 +58,7 @@ def main():
     ap.add_argument("--folded-vote", required=True)
     ap.add_argument("--folded-gen", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--tokenizer", default="F:/ai/models/Qwen3.8-27B-nf4/tokenizer.json")
+    ap.add_argument("--tokenizer", **from_env("IGNIS_27B_TOKENIZER"))
     args = ap.parse_args()
     tok = Tokenizer.from_file(args.tokenizer)
     with open(os.path.join(args.set, "manifest.json"), encoding="utf-8") as f:

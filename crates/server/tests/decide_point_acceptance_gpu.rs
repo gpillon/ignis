@@ -83,6 +83,7 @@ use serde_json::{Value as JsonValue, json};
 use tower::ServiceExt;
 
 use ignis_artifact::{FrontendSet, Reader};
+use ignis_artifact::machine_path;
 use ignis_core::gpu_profile;
 use ignis_server::Server;
 use ignis_server::engine::Engine;
@@ -90,7 +91,7 @@ use ignis_server::media::{MediaAcquirer, MediaPolicy};
 use ignis_server::runtime::{EngineShape, cuda_scheduler};
 use ignis_server::telemetry::SystemClock;
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MODEL: &str = "qwen3.8-27b";
 
 #[derive(Deserialize)]
@@ -316,8 +317,8 @@ async fn a_point_with_no_method_meets_the_preregistered_floor() {
     let limit = std::env::var("IGNIS_POINT_LIMIT").ok().map(|v| v.parse::<usize>().expect("a count"));
     let scenes: Vec<&Scene> = manifest.scenes.iter().take(limit.unwrap_or(usize::MAX)).collect();
 
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let shape = EngineShape {

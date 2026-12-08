@@ -23,8 +23,10 @@
 set -u
 OUT=${1:?usage: vision-ttft-session.sh <out-dir>}
 mkdir -p "$OUT"
-ARTIFACT=${ARTIFACT:-'F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer'}
-CORPUS=${CORPUS:-'F:\ai\q38\ninfer\bench\fixtures\bench_corpus.ids'}
+# The 27B and the reference engine's bench corpus: ARTIFACT and CORPUS, else
+# the machine paths local.mk sets (local.mk.example, GitHub #894).
+ARTIFACT=${ARTIFACT:-${IGNIS_ARTIFACT_27B:?set ARTIFACT or IGNIS_ARTIFACT_27B (local.mk.example)}}
+CORPUS=${CORPUS:-${IGNIS_NINFER_REFERENCE:?set CORPUS or IGNIS_NINFER_REFERENCE (local.mk.example)}/bench/fixtures/bench_corpus.ids}
 BIN=target/x86_64-pc-windows-msvc/release
 IMAGE=crates/bench/tests/fixtures/vision_ttft/screenshot.png
 SESSION=${SESSION:-vision-ttft-$(date -u +%Y%m%dT%H%M%SZ)}

@@ -4,7 +4,7 @@ GitHub #302): the checkpoint's own `Qwen4ExpTextPLELayer.forward` (transformers,
 
 Run from the repository root with the study's venv (no GPU is touched):
 
-    CUDA_VISIBLE_DEVICES= F:/ai/ngram-venv/Scripts/python.exe kernel/tests/fixtures/flash_next_ngram/record.py
+    CUDA_VISIBLE_DEVICES= "$IGNIS_FLASH_NEXT_PYTHON" kernel/tests/fixtures/flash_next_ngram/record.py
 
 It writes, next to itself:
 

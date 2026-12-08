@@ -15,8 +15,28 @@ and a paraphrase cannot pass by changing a suffix. The frame words every questio
 of a family uses ("which line reports ...") are not content.
 """
 
+import os
 import re
 import unicodedata
+from pathlib import Path
+
+
+# The locate study's data sits in the repository's own `.scratch/locate` (local to each clone,
+# never committed), and the paths only one machine knows come from its environment
+# (GitHub #894, local.mk.example).
+LOC = str(Path(__file__).resolve().parents[2] / ".scratch" / "locate")
+
+
+def machine_path(var):
+    """The path the environment variable names; unset, one that names it and holds nothing."""
+    return os.environ.get(var) or f"<{var} unset>"
+
+
+def from_env(var):
+    """An argparse option for a path the machine knows: the variable's value by default,
+    required where it is unset."""
+    value = os.environ.get(var)
+    return {"default": value, "required": not value}
 
 STOPWORDS = frozenset("""
 a an and are as at be been being but by can could did do does for from had

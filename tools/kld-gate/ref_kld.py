@@ -39,7 +39,8 @@ import torch
 from safetensors import safe_open
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CKPT = os.environ.get("IGNIS_KLD_CKPT", "H:/models/Qwen3.8-27B")  # Y: is too slow (owner, 2026-10-21)
+# The BF16 checkpoint: --ckpt, else IGNIS_KLD_CKPT (the machine's; a fast disk, owner 2026-10-21).
+CKPT = os.environ.get("IGNIS_KLD_CKPT") or "<IGNIS_KLD_CKPT unset>"
 # The 16 GB converter's tools beside this one: overlay.py (GitHub #422) and what it imports.
 TOOLS = os.environ.get("IGNIS_CONVERTER_TOOLS", os.path.join(HERE, "..", "27b-16gb-converter"))
 VOCAB = 248320
@@ -286,7 +287,7 @@ def main(argv=None):
     ap.add_argument("--windows-file", required=True,
                     help="the windows' token ids (JSON); their kinds are in <name>_meta.json beside it")
     ap.add_argument("--tail", type=int, default=0, help="dumps hold only each window's last TAIL rows")
-    ap.add_argument("--ckpt", help=f"the BF16 checkpoint (default IGNIS_KLD_CKPT, else {CKPT})")
+    ap.add_argument("--ckpt", help="the BF16 checkpoint (default IGNIS_KLD_CKPT)")
     ap.add_argument("--overlay", help="a `replay.py fetch` directory laid over --ckpt (GitHub #422)")
     ap.add_argument("--save-hidden", metavar="FILE",
                     help="after the forward, save the reference's post-norm hidden rows to FILE (0.67 GB for set A)")

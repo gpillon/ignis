@@ -26,6 +26,7 @@ import random
 import re
 
 from common import content_stems, paraphrase_clean, rare_shared
+from common import from_env
 
 WORD = re.compile(r"[A-Za-z0-9_]+")
 BINS = ((0, 0), (1, 5), (6, 50), (51, 10 ** 9))
@@ -187,7 +188,7 @@ def main():
     w = sub.add_parser("windows")
     w.add_argument("--timeline", required=True)
     w.add_argument("--loghub", required=True)
-    w.add_argument("--tokenizer", default="F:/ai/models/Qwen3.8-27B-nf4/tokenizer.json")
+    w.add_argument("--tokenizer", **from_env("IGNIS_27B_TOKENIZER"))
     w.add_argument("--seed", type=int, required=True)
     w.add_argument("--cluster-tiers", type=int, nargs="+", default=[16_000, 50_000, 100_000, 200_000])
     w.add_argument("--loghub-tiers", type=int, nargs="+", default=[16_000, 50_000, 100_000])

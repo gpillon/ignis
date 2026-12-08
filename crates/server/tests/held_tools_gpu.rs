@@ -70,7 +70,7 @@
 mod corpus;
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -81,6 +81,7 @@ use tower::ServiceExt;
 
 use corpus::{Api, Case, Delivered, Expect, Hold};
 use ignis_artifact::{FrontendSet, Reader};
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelFamily;
 use ignis_core::{gpu_profile, Speculation, SpeculativeBackend};
 use ignis_server::engine::Engine;
@@ -88,7 +89,7 @@ use ignis_server::runtime::{cuda_scheduler, EngineShape};
 use ignis_server::telemetry::SystemClock;
 use ignis_server::Server;
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MODEL: &str = "qwen3.8-27b";
 /// DFlash2-7, every built-in profile's window.
 const WINDOW: u32 = 7;
@@ -116,8 +117,8 @@ impl Drop for Harness {
 }
 
 fn harness() -> Option<Harness> {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return None;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

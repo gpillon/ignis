@@ -16,6 +16,7 @@
 use std::path::{Path, PathBuf};
 
 use ignis_artifact::binder::Binder;
+use ignis_artifact::machine_path;
 use ignis_artifact::nvfp4_27b::{self, Entry, Geometry, FRONTEND_FILES, UNITS};
 use ignis_artifact::packer::{pack, sidecar_path, state_path, PackOptions, PackOutcome};
 use ignis_artifact::{
@@ -27,7 +28,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 /// The served artifact (the one `real_artifact.rs` and `sidecar_verify.rs` read).
-const SERVED_ARTIFACT: &str = "F:/ai/q38/ninfer-models/qwen3_8_27b_nvfp4full-v2.ninfer";
+fn served_artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 
 type Described = (String, Option<(NumericFormat, StorageLayout, Vec<u64>)>);
 
@@ -137,9 +138,9 @@ fn the_fixture_inventory_is_the_served_one_narrower() {
 /// for object and in its order.
 #[test]
 fn the_served_inventory_is_the_served_artifacts_directory() {
-    let path = Path::new(SERVED_ARTIFACT);
+    let path = &served_artifact();
     if !path.exists() {
-        eprintln!("skip: {SERVED_ARTIFACT} does not exist");
+        eprintln!("skip: {} does not exist", served_artifact().display());
         return;
     }
     let reader = Reader::open(path).unwrap();

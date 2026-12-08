@@ -24,6 +24,7 @@ import re
 
 from common import content_stems, paraphrase_clean
 from r2set import BINS, STRIP, WORD
+from common import machine_path
 
 SEED = 20261080
 
@@ -38,7 +39,7 @@ def widened(args):
     import zd_rx  # noqa: F401  (same widening rule)
     from tokenizers import Tokenizer
     from r2set import cost_of
-    tok = Tokenizer.from_file("F:/ai/models/Qwen3.8-27B-nf4/tokenizer.json")
+    tok = Tokenizer.from_file(machine_path("IGNIS_27B_TOKENIZER"))
     windows = {w["id"]: w for w in json.load(open(args.windows, encoding="utf-8"))["windows"] if w["source"] == "cluster"}
     out, streams = {}, {}
     for wid, w in windows.items():

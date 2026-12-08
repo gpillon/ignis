@@ -53,17 +53,18 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use ignis_artifact::{CudaDevice, FrontendSet, Reader, bind_text_scope_27b, materialize};
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
 use ignis_core::model_load::{Model, load_qwen38_27b};
 use ignis_core::seq::{SeqPool, SeqPoolBudget};
 use ignis_core::step::{prefill_program, program_stats};
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 /// The G2 gate's 8K cell, the span every existing reading on this ticket
 /// (#86's diagnostic, #88's sweep) was taken over. Sweep 1's span.
 const SPAN_TOKENS: usize = 8192;
@@ -140,8 +141,8 @@ fn leaf_vram_gib(model: &Model, pool: &SeqPool, shape: usize) -> f64 {
 #[test]
 #[ignore = "GPU profile only: .scratch/issue-92/run.ps1"]
 fn prefill_chunk_and_traversal_sweeps() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

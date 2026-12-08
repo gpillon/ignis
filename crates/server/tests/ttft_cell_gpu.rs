@@ -24,14 +24,17 @@
 
 mod support;
 
+use std::path::PathBuf;
 use std::time::Duration;
+
+use ignis_artifact::machine_path;
 
 use ignis_bench::client::HttpEndpoint;
 use ignis_bench::ttft::{self, CellSpec, TtftConfig};
 use ignis_server::runtime::EngineShape;
 use support::live_server::LiveServer;
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MODEL: &str = "qwen3.8-27b";
 
 /// The smoke cell. Small enough to be a smoke run rather than a gate run
@@ -51,7 +54,7 @@ const SERVER_TIMEOUT: Duration = Duration::from_secs(600);
 /// The harness itself (and its GPU-safe teardown) lives in
 /// `support::live_server`, shared with the other GPU-profile tests.
 fn live_server() -> Option<LiveServer> {
-    LiveServer::start(ARTIFACT, MODEL, EngineShape::default(), SERVER_TIMEOUT)
+    LiveServer::start(&artifact().to_string_lossy(), MODEL, EngineShape::default(), SERVER_TIMEOUT)
 }
 
 #[test]
@@ -71,7 +74,7 @@ fn a_ttft_cell_against_a_live_ignis_server_is_all_cold() {
         max_tokens: ttft::DEFAULT_MAX_TOKENS,
         label: "ignis".into(),
         profile: "smoke test".into(),
-        artifact: ARTIFACT.into(),
+        artifact: artifact().display().to_string(),
         session: "smoke".into(),
         corpus: None,
         image: None,
@@ -80,7 +83,7 @@ fn a_ttft_cell_against_a_live_ignis_server_is_all_cold() {
 
     assert_eq!(record.session, "smoke");
     assert_eq!(record.engine, MODEL);
-    assert_eq!(record.artifact, ARTIFACT);
+    assert_eq!(record.artifact, artifact().display().to_string());
     assert!(record.date.ends_with('Z'), "an RFC 3339 UTC date: {}", record.date);
     assert_eq!(record.cells.len(), 1);
 

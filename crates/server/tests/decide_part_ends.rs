@@ -7,9 +7,10 @@
 //! only; skips when the artifact is not at its machine-local path (the
 //! `real_frontend.rs` convention).
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{FrontendSet, Reader};
+use ignis_artifact::machine_path;
 use ignis_server::artifact_template::ArtifactTemplateProvider;
 use ignis_server::decide::{DIRECT_SYSTEM, DecideRequest, Evidence, messages_for, prepare};
 use ignis_server::template::TemplateProvider;
@@ -19,14 +20,14 @@ use ignis_server::thinking::ThinkingOptions;
 #[allow(dead_code)]
 mod media;
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 
 fn frontend_or_skip() -> Option<FrontendSet> {
-    if !Path::new(ARTIFACT).exists() {
-        eprintln!("skip: {ARTIFACT} does not exist");
+    if !artifact().exists() {
+        eprintln!("skip: {} does not exist", artifact().display());
         return None;
     }
-    let reader = Reader::open(Path::new(ARTIFACT)).expect("open artifact");
+    let reader = Reader::open(&artifact()).expect("open artifact");
     Some(FrontendSet::from_reader(&reader).expect("frontend set"))
 }
 
@@ -100,7 +101,7 @@ fn each_parts_end_is_an_exact_token_prefix_where_the_part_ends() {
     let Some(frontend) = frontend_or_skip() else {
         return;
     };
-    let tokenizer_set = FrontendSet::from_reader(&Reader::open(Path::new(ARTIFACT)).unwrap()).unwrap();
+    let tokenizer_set = FrontendSet::from_reader(&Reader::open(&artifact()).unwrap()).unwrap();
     let tokenizer = tokenizer_set.tokenizer();
     let provider = ArtifactTemplateProvider::new(frontend);
     let alphabet = provider.answer_alphabet();

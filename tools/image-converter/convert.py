@@ -251,7 +251,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="convert the pinned checkpoint and pack the artifact")
     r.add_argument("--checkpoint", required=True, help="the checkpoint (a Hugging Face cache snapshot directory)")
-    r.add_argument("--out", default="F:/ai/models/ignis-image-2.1-turbo")
+    r.add_argument("--out", required=True, help="the artifact's directory")
     r.add_argument("--pin", default=pin.PIN)
     r.add_argument("--fp8-bound", type=float, default=FP8_BOUND,
                    help="refuse an FP8 tensor whose round-trip relative error is above this "

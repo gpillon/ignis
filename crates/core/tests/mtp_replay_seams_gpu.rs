@@ -43,12 +43,13 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ignis_artifact::{
     bind_model_scope_27b, body_27b, materialize, model_scope_27b_of, Body27b, CudaDevice, DraftModule, FrontendSet, ModelScope,
     Reader,
 };
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::dflash2_readout;
 use ignis_core::gpu_profile;
@@ -61,8 +62,8 @@ use ignis_core::step::{
 };
 use ignis_core::{KvFormat, PrefillAttention, PrefillLinear, RopeScaling, Speculation, SpeculativeBackend};
 
-const NVFP4: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
-const TRELLIS: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_trellis_sc30-v2.ninfer";
+fn nvfp4() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
+fn trellis() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B_16G") }
 /// Room for the long prompts below and a run after them.
 const MAX_CONTEXT: u32 = 1024;
 /// The 27B MTP load's chunk: a multiple of 128 (`mtp_head::PREFILL_ROWS`).
@@ -444,22 +445,22 @@ impl Bench<'_> {
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn the_replay_seams_read_the_heads_chain_and_force_the_recorded_text_on_the_nvfp4_body() {
-    the_replay_seams_hold(NVFP4, Body27b::Nvfp4);
+    the_replay_seams_hold(&nvfp4(), Body27b::Nvfp4);
 }
 
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn the_replay_seams_read_the_heads_chain_and_force_the_recorded_text_on_the_trellis_body() {
-    the_replay_seams_hold(TRELLIS, Body27b::Trellis);
+    the_replay_seams_hold(&trellis(), Body27b::Trellis);
 }
 
-fn the_replay_seams_hold(artifact_path: &str, body: Body27b) {
-    let path = Path::new(artifact_path);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {artifact_path}")) {
+fn the_replay_seams_hold(artifact_path: &Path, body: Body27b) {
+    let path = artifact_path;
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {artifact_path}", artifact_path = artifact_path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));
-    assert_eq!(body_27b(&reader), body, "{artifact_path}: the body under test");
+    assert_eq!(body_27b(&reader), body, "{artifact_path}: the body under test", artifact_path = artifact_path.display());
     let frontend = FrontendSet::from_reader(&reader).unwrap_or_else(|e| panic!("frontend: {e}"));
     let encode = |text: &str| -> Vec<i32> {
         frontend

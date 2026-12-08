@@ -42,12 +42,13 @@
 #[path = "support/snapshot_blob.rs"]
 mod snapshot_blob;
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{
     CudaDevice, Device, FrontendSet, VisionResidency, Reader, bind_model_scope_27b_with, bind_text_scope_27b,
     materialize,
 };
+use ignis_artifact::machine_path;
 use ignis_core::{ExceptionWeights, Vision};
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
@@ -61,7 +62,7 @@ use ignis_core::step::{
     prefill_program_multimodal,
 };
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MAX_CONTEXT: u32 = 512;
 const HIDDEN: usize = 5120;
 /// The first GQA layer of the Qwen 3.8 topology — the one whose frontier a
@@ -126,8 +127,8 @@ fn prefill_multimodal_and_decode<'p>(
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn a_restored_sequence_continues_to_the_same_tokens() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));
@@ -428,8 +429,8 @@ fn a_restored_sequence_continues_to_the_same_tokens() {
 fn an_hq_sequence_restored_into_another_slot_continues_to_the_same_tokens() {
     const CONTEXT: u32 = 1024;
     const CHUNK: u32 = 256;
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

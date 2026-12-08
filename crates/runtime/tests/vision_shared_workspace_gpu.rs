@@ -39,13 +39,14 @@
 #![cfg(feature = "cuda")]
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ignis_artifact::{
     bind_model_scope_27b_with, materialize, ChatMessage, ChatRenderOptions, ContentPart, CudaDevice,
     FrontendSet, MessageContent, VisionResidency, Reader, Role,
 };
+use ignis_artifact::machine_path;
 use ignis_core::gpu_profile;
 use ignis_core::seq::{alloc_count, AllocCount, AllocKind};
 use ignis_core::vision::Multimodal;
@@ -55,7 +56,7 @@ use ignis_core::{
 };
 use ignis_runtime::{CudaLeaf, CudaLeafConfig, Model, RuntimeCompute};
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MODEL: &str = "qwen3.8-27b";
 const MAX_CONTEXT: u32 = 2048;
 const MAX_TOKENS: u32 = 32;
@@ -224,8 +225,8 @@ struct Loaded {
 /// The vision + DFlash2 load at `prefill_chunk_tokens`, or `None` where the
 /// profile allows a skip.
 fn load(prefill_chunk_tokens: u32) -> Option<Loaded> {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return None;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

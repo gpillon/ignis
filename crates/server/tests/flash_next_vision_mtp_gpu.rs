@@ -54,8 +54,8 @@
 //! cargo test -p ignis-server --features cuda --test flash_next_vision_mtp_gpu -- --ignored --nocapture --test-threads=1
 //! ```
 //!
-//! Machine-local: `F:/ai/models/Qwen3.8-Flash-Next-ignis/` (or
-//! `IGNIS_FLASH_NEXT_DIR`, which may name Qwen4-35B-A3B's directory, GitHub
+//! Machine-local: the directory
+//! `IGNIS_FLASH_NEXT_DIR` names (which may name Qwen4-35B-A3B's directory, GitHub
 //! #827: its prompts are its own encoder's, through the server's provider)
 //! with its MTP and vision companions. Explicit GPU
 //! profile (ADR 0006): outside `IGNIS_GPU_PROFILE=1` a missing artifact,

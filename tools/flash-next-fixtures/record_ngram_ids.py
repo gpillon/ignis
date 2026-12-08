@@ -22,7 +22,7 @@ calls), on CPU, with:
   which is the decode path: the ids must not depend on how a stream is cut.
 
 Run (CPU only, no GPU, no exllamav3):
-    F:/ai/ngram-venv/Scripts/python.exe tools/flash-next-fixtures/record_ngram_ids.py
+    "$IGNIS_FLASH_NEXT_PYTHON" tools/flash-next-fixtures/record_ngram_ids.py
 """
 import json
 import os

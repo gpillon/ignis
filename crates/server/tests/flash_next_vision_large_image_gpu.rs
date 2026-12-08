@@ -39,7 +39,7 @@
 //! Run under `scripts/gpu-profile.ps1` only (`IGNIS_GPU_PROFILE=1`), one test
 //! at a time (`--test-threads=1`: the tests share this binary's event sink):
 //! the real artifact and its vision companion
-//! (`F:/ai/models/Qwen3.8-Flash-Next-ignis/`, or `IGNIS_FLASH_NEXT_DIR`), the
+//! (the directory `IGNIS_FLASH_NEXT_DIR` names), the
 //! card exclusively, and about 40 GiB of host RAM for the expert pool.
 
 #![cfg(feature = "cuda")]

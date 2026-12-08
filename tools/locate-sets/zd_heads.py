@@ -16,6 +16,7 @@ import numpy as np
 import long_rows as LR
 from zd_cache import key_features
 from zd_qtok import post
+from common import LOC
 
 
 def main():
@@ -23,8 +24,8 @@ def main():
     ap.add_argument("--set", required=True)
     ap.add_argument("--heads", required=True, nargs="+", help="one or more head-set files, read in turn per question")
     ap.add_argument("--out", required=True, nargs="+", help="one output directory per head set")
-    ap.add_argument("--raw", default="F:/ai/opencode/inference/.scratch/locate/zd/raw")
-    ap.add_argument("--control", default="F:/ai/opencode/inference/.scratch/locate/zd/control.json")
+    ap.add_argument("--raw", default=f"{LOC}/zd/raw")
+    ap.add_argument("--control", default=f"{LOC}/zd/control.json")
     ap.add_argument("--url", default="http://127.0.0.1:8000")
     ap.add_argument("--transform", choices=("none", "ids", "endmark"), default="none",
                     help="rewrite each line first: a unique id in front, or an explicit end marker")

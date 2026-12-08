@@ -3,7 +3,7 @@
 #   merger.npy, deepstack0..2.npy        the checkpoint's weights in fp32 (vision_probe's `fp32`)
 #   w8_merger.npy, w8_deepstack0..2.npy  the artifact's W8 weights decoded, in fp32 (`artifact`)
 # The GPU test reads them from IGNIS_IMAGE_VISION_REF.
-#   F:/ai/venvs/ignis-image/Scripts/python.exe tools/image-converter/ref_vision.py #       <checkpoint snapshot> <oracle> <out dir>
+#   "$IGNIS_IMAGE_PYTHON" tools/image-converter/ref_vision.py #       <checkpoint snapshot> <oracle> <out dir>
 import json, os, sys, time
 import numpy as np, torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # vision_probe, beside this file

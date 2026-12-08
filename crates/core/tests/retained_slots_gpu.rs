@@ -25,9 +25,10 @@
 #[path = "support/snapshot_blob.rs"]
 mod snapshot_blob;
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{CudaDevice, DraftModule, FrontendSet, Reader, bind_model_scope_27b, materialize};
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
 use ignis_core::model_load::load_qwen38_27b_with_speculation;
@@ -35,7 +36,7 @@ use ignis_core::seq::{Seq, SeqPool, SeqPoolBudget, snapshot_format_version};
 use ignis_core::step::{SamplingParams, VerifyLane, decode_program_verify_runs, prefill_program_sampled};
 use ignis_core::{KvFormat, RetainedSlots, Speculation, SpeculativeBackend};
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 
 /// The mutable-state sections a retained slot carries: GDN conv, GDN
 /// recurrent, penalty counts and the drafter's window.
@@ -209,8 +210,8 @@ fn a_lane_state_copied_into_a_retained_slot_and_back_is_bit_exact() {
 fn a_drafting_sequence_state_comes_back_from_a_retained_slot_bit_exact_on_a_dflash2_load() {
     const MAX_CONTEXT: u32 = 256;
     const WINDOW: u32 = 7;
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     assert_eq!(snapshot_format_version(), 6, "support/snapshot_blob.rs reads format 6");

@@ -36,11 +36,12 @@
 #[path = "support/snapshot_blob.rs"]
 mod snapshot_blob;
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{
     bind_text_scope_27b, materialize, CudaDevice, FrontendSet, MaterializedArtifact, ObjectHandle, Reader,
 };
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
 use ignis_core::model_load::load_qwen38_27b_with_prefill_attention;
@@ -50,7 +51,7 @@ use ignis_core::{KvFormat, PrefillAttention, RopeScaling};
 
 use snapshot_blob::hq_window;
 
-const TRELLIS: &str = "F:/ai/models/Qwen3.8-27B-trellis-3bpw-ignis/qwen3_8_27b_trellis_sc30-v2.ninfer";
+fn trellis() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B_16G") }
 const MAX_CONTEXT: u32 = 1024;
 /// The leaf's KV page, in tokens.
 const PAGE: u32 = 64;
@@ -83,8 +84,8 @@ fn first_divergence(a: &[i32], b: &[i32]) -> Option<usize> {
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn a_reused_prompt_resumes_at_the_opener_with_one_cut_as_a_split_cold_prefill_does() {
-    let path = Path::new(TRELLIS);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {TRELLIS}")) {
+    let path = &trellis();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

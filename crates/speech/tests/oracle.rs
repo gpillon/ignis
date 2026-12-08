@@ -1,5 +1,5 @@
 //! The `--ignored` CPU legs on the catalog files (spec speech/01 §5, testing decisions): they
-//! read the study disk (`IGNIS_SPEECH_STUDY`, default `H:/speech-study`) and fail without it.
+//! read the study disk (the directory `IGNIS_SPEECH_STUDY` names) and fail without it.
 //! Run them alone on the machine, one at a time:
 //!
 //! ```text

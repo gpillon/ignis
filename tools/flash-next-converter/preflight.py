@@ -9,7 +9,9 @@ import os
 import shutil
 import subprocess
 
-LOCK_DIR = "F:/ai/opencode/.inference-qwen-worktrees/.swarm/gpu.lock"
+# the swarm's lock, beside the main checkout
+LOCK_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", ".inference-qwen-worktrees", ".swarm",
+                        "gpu.lock")
 GB = 1e9
 
 

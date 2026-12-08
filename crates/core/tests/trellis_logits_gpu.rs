@@ -24,9 +24,10 @@
 #[path = "support/logit_drift.rs"]
 mod logit_drift;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ignis_artifact::{CudaDevice, FrontendSet, Reader, bind_text_scope_27b, materialize};
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
 use ignis_core::model_load::load_qwen38_27b;
@@ -35,8 +36,8 @@ use ignis_core::step::prefill_program_span_logits;
 
 use logit_drift::{argmax, bf16};
 
-const TRELLIS: &str = "F:/ai/models/Qwen3.8-27B-trellis-3bpw-ignis/qwen3_8_27b_trellis_sc30-v2.ninfer";
-const SERVED: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn trellis() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B_16G") }
+fn served() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const SPAN_TOKENS: usize = 768;
 const PREFILL_CHUNK: u32 = 1024;
 const MAX_CONTEXT: u32 = 1024;
@@ -56,9 +57,9 @@ fn log_softmax(row: &[u16]) -> Vec<f64> {
 /// The span's `[SPAN_TOKENS][vocab]` logits on `path`'s program, or `None`
 /// where the profile allows a skip. The device and the load are dropped
 /// before it returns, so the next load has the card.
-fn span_logits(path: &str, span: &[i32]) -> Option<Vec<u16>> {
-    let reader = Reader::open(Path::new(path)).unwrap_or_else(|e| panic!("open {path}: {e}"));
-    let (plan, handles) = bind_text_scope_27b(&reader).unwrap_or_else(|e| panic!("bind {path}: {e}"));
+fn span_logits(path: &Path, span: &[i32]) -> Option<Vec<u16>> {
+    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {path}: {e}", path = path.display()));
+    let (plan, handles) = bind_text_scope_27b(&reader).unwrap_or_else(|e| panic!("bind {path}: {e}", path = path.display()));
     let mut device = match CudaDevice::create(0) {
         Ok(device) => device,
         Err(e) => {
@@ -69,12 +70,12 @@ fn span_logits(path: &str, span: &[i32]) -> Option<Vec<u16>> {
     let artifact = match materialize(&reader, &plan, &mut device, None) {
         Ok(artifact) => artifact,
         Err(e) => {
-            gpu_profile::skip_or_fail(&format!("materialize {path}: {e}"));
+            gpu_profile::skip_or_fail(&format!("materialize {path}: {e}", path = path.display()));
             return None;
         }
     };
     let model = load_qwen38_27b(&reader, &artifact, &handles, PREFILL_CHUNK, MAX_CONTEXT, ignis_core::KvFormat::Bf16)
-        .unwrap_or_else(|e| panic!("load {path}: {e}"));
+        .unwrap_or_else(|e| panic!("load {path}: {e}", path = path.display()));
     let pool = SeqPool::create(
         &ModelConfig::qwen38_27b(),
         &SeqPoolBudget {
@@ -91,7 +92,7 @@ fn span_logits(path: &str, span: &[i32]) -> Option<Vec<u16>> {
     let mut rows = vec![0u16; span.len() * vocab];
     let mut sequence = pool.alloc(MAX_CONTEXT).unwrap_or_else(|e| panic!("alloc: {e}"));
     if let Err(e) = prefill_program_span_logits(&model, &pool, &mut sequence, span, 0, &mut rows) {
-        gpu_profile::skip_or_fail(&format!("span logits on {path}: {e}"));
+        gpu_profile::skip_or_fail(&format!("span logits on {path}: {e}", path = path.display()));
         return None;
     }
     Some(rows)
@@ -100,13 +101,13 @@ fn span_logits(path: &str, span: &[i32]) -> Option<Vec<u16>> {
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn the_trellis_program_agrees_with_the_served_one_on_code() {
-    for path in [TRELLIS, SERVED] {
-        if !Path::new(path).exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {path}")) {
+    for path in [trellis(), served()] {
+        if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
             return;
         }
     }
-    let served = Reader::open(Path::new(SERVED)).unwrap_or_else(|e| panic!("open: {e}"));
-    let frontend = FrontendSet::from_reader(&served).unwrap_or_else(|e| panic!("frontend: {e}"));
+    let reader = Reader::open(&served()).unwrap_or_else(|e| panic!("open: {e}"));
+    let frontend = FrontendSet::from_reader(&reader).unwrap_or_else(|e| panic!("frontend: {e}"));
     // Real code, frozen: the trellis op's Rust binding as of f3985f17
     // (`crates/core/src/trellis.rs`), so an edit of the live file moves no
     // position.
@@ -119,10 +120,10 @@ fn the_trellis_program_agrees_with_the_served_one_on_code() {
         .map(|id| i32::try_from(id).expect("token id fits i32"))
         .collect();
     assert_eq!(span.len(), SPAN_TOKENS, "the source is long enough");
-    drop(served);
+    drop(reader);
 
-    let Some(theirs) = span_logits(SERVED, &span) else { return };
-    let Some(ours) = span_logits(TRELLIS, &span) else { return };
+    let Some(theirs) = span_logits(&served(), &span) else { return };
+    let Some(ours) = span_logits(&trellis(), &span) else { return };
     let vocab = ModelConfig::qwen38_27b().vocab as usize;
     let (mut agree, mut kl) = (0usize, 0f64);
     for position in 0..SPAN_TOKENS {

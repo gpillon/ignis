@@ -16,10 +16,14 @@ import inventory
 import recipe
 
 G = inventory.Geometry.qwen3_8_27b()
-CHECKPOINTS = {"Qwen/Qwen3.8-27B": ("H:/models/Qwen3.8-27B", "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0"),
-               "ukisai/Swift-1.5-Qwen3.8-27b": ("H:/models/Swift-1.5-Qwen3.8-27b",
+# The machine's paths (local.mk.example): the directory the Hugging Face checkpoints sit in, one
+# directory each, and ninfer's checkout.
+CHECKPOINTS_DIR = os.environ.get("IGNIS_CHECKPOINTS") or "<IGNIS_CHECKPOINTS unset>"
+CHECKPOINTS = {"Qwen/Qwen3.8-27B": (os.path.join(CHECKPOINTS_DIR, "Qwen3.8-27B"), "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0"),
+               "ukisai/Swift-1.5-Qwen3.8-27b": (os.path.join(CHECKPOINTS_DIR, "Swift-1.5-Qwen3.8-27b"),
                                                 "b4c84d42903a8646b25857eb2827288d92ed85a4")}
-RANKING = "F:/ai/q38/ninfer/tools/freq_corpus/fixtures/ranking/ranking.train.counts.i64"
+RANKING = os.path.join(os.environ.get("IGNIS_NINFER_REFERENCE") or "<IGNIS_NINFER_REFERENCE unset>",
+                       "tools/freq_corpus/fixtures/ranking/ranking.train.counts.i64")
 
 
 @pytest.mark.parametrize("repo", sorted(CHECKPOINTS))
@@ -63,8 +67,8 @@ def test_both_rankings_give_the_draft_head_the_same_rows():
     assert len(committed) == 131072 and committed.tolist() == ninfers.tolist()
 
 
-SERVED = "F:/ai/q38/ninfer-models/qwen3_8_27b_nvfp4full-v2.ninfer"
-DRAFTER = "H:/models/Qwen3.8-27B-DFlash2"
+SERVED = os.environ.get("IGNIS_ARTIFACT_27B") or "<IGNIS_ARTIFACT_27B unset>"
+DRAFTER = os.path.join(CHECKPOINTS_DIR, "Qwen3.8-27B-DFlash2")
 
 
 def base_sources(drafter=None):
@@ -105,7 +109,8 @@ def test_tier_1_of_the_base_checkpoint_is_the_served_artifacts_byte_for_byte():
 def test_a_parent_the_served_artifact_encoded_itself_re_encodes_byte_equal():
     """A tier-2 preview: one of the 135 parents ninfer encoded locally, from the base on the CPU."""
     name = "text/layers/0/gdn/query_key_value_z"
-    done = compare.rebuild(container.Container(SERVED), base_sources(), recipe.recipes(G), None, {name}, "cpu")
+    sources = base_sources()
+    done = compare.rebuild(container.Container(SERVED), sources, recipe.recipes(G), None, {name}, "cpu")
     assert (done["objects"], done["differ"]) == (1, [])
 
 

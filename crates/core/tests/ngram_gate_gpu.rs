@@ -23,8 +23,8 @@
 //!   not and keep the mapped hand-backs, and their plain and verify rounds,
 //!   rows staged or deferred, decode what the gated load decodes.
 //!
-//! Machine-local: `F:/ai/models/Qwen3.8-Flash-Next-ignis/` (or
-//! `IGNIS_FLASH_NEXT_DIR`, which may name Qwen4-35B-A3B's directory: the same
+//! Machine-local: the directory
+//! `IGNIS_FLASH_NEXT_DIR` names (which may name Qwen4-35B-A3B's directory: the same
 //! program, GitHub #806); the real artifact, its MTP head and (Qwen4-35B-A3B)
 //! its DFlash2 drafter are on the owner's machine only, so CI cannot have
 //! these. Explicit GPU profile (ADR 0006): outside `IGNIS_GPU_PROFILE=1` a
@@ -36,12 +36,12 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use ignis_artifact::{flash_next, Reader};
+use ignis_artifact::machine_path;
 use ignis_core::flash_next::{artifact_in, DeferredRows, EngineOptions, FlashNextEngine, LaneRound, SpeculativeRun};
 use ignis_core::gpu_profile;
 use ignis_core::ngram_table::NgramTableOptions;
 use ignis_core::speculation::{FlashNextSpeculation, SpeculativeBackend};
 
-const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 const TOKENS: usize = 24;
 /// A few milliseconds: the graph is well past its launch when its rows come.
 const LATE: Duration = Duration::from_millis(3);
@@ -50,7 +50,7 @@ const LATE: Duration = Duration::from_millis(3);
 const STALL: Duration = Duration::from_millis(2_500);
 
 fn model_dir() -> PathBuf {
-    std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from)
+    machine_path("IGNIS_FLASH_NEXT_DIR")
 }
 
 /// The main container, with the companion `backend` drafts with beside it,

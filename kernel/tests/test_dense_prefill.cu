@@ -31,8 +31,8 @@
 // Two arms. synthetic: counter-hash trellis words at every K class (2, 2.5, 3, 4, 5, 6) and every
 // A8 kernel (in up to 5120, up to 6144, wider), always run. artifact: real matrices of the base
 // 16 GB artifact, one of each K class its body holds (2, 3, 4, 5) and each input width it has
-// (5120, 6144, 17408), with the matrices that share their input: $IGNIS_DENSE_PREFILL_ARTIFACT,
-// else the path below; absent, a SKIP line outside the GPU profile and a failure under it
+// (5120, 6144, 17408), with the matrices that share their input: the artifact
+// $IGNIS_ARTIFACT_27B_16G names (local.mk.example); unset or absent, a SKIP line outside the GPU profile and a failure under it
 // (IGNIS_GPU_PROFILE=1, docs/agents/testing.md).
 //
 // Not labelled sm120a-only: every kernel fits sm_86, and the test passes there.
@@ -56,9 +56,6 @@
 using namespace trellis_test;
 
 namespace {
-
-constexpr const char *kDefaultArtifact =
-    "F:/ai/models/Qwen3.8-27B-trellis-3bpw-ignis/qwen3_8_27b_trellis_sc30-v2.ninfer";
 
 // The affine map of a W8 code (the header): sw q + off, exact.
 double map_sw() { return 4.0 * moe_test::f16_to_f32(0x1EEE); }
@@ -1095,13 +1092,13 @@ void synthetic_arm() {
 }
 
 void artifact_arm() {
-  const char *env = std::getenv("IGNIS_DENSE_PREFILL_ARTIFACT");
-  const std::string path = env != nullptr && *env != '\0' ? env : kDefaultArtifact;
+  const char *env = std::getenv("IGNIS_ARTIFACT_27B_16G");
+  const std::string path = env != nullptr && *env != '\0' ? env : "<IGNIS_ARTIFACT_27B_16G unset>";
   Artifact art;
   if (!art.open(path)) {
     // A skip is never green in the GPU profile (docs/agents/testing.md).
     const char *profile = std::getenv("IGNIS_GPU_PROFILE");
-    const std::string why = "artifact: no base 16 GB artifact at " + path + " (IGNIS_DENSE_PREFILL_ARTIFACT)";
+    const std::string why = "artifact: no base 16 GB artifact at " + path + " (IGNIS_ARTIFACT_27B_16G)";
     if (profile != nullptr && std::string(profile) == "1") {
       check(false, why);
     } else {

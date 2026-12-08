@@ -3,7 +3,7 @@ Python (spec flash-next/04 acceptance 5, 6 and 8; `crates/bench/src/flash_next/`
 
 Run from the repository root with the study's venv, CPU only:
 
-    CUDA_VISIBLE_DEVICES= F:/ai/ngram-venv/Scripts/python.exe crates/bench/tests/fixtures/flash_next_kld/record.py
+    CUDA_VISIBLE_DEVICES= "$IGNIS_FLASH_NEXT_PYTHON" crates/bench/tests/fixtures/flash_next_kld/record.py
 
 The converter's functions are imported from `tools/flash-next-converter/scoring.py`, never
 restated. Each case is one position, built the way `finish.py` `_score_window` builds it:

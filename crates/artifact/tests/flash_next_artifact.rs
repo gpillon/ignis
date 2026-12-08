@@ -2,8 +2,8 @@
 //! the shipped binaries on the fixture artifact, and the real artifact when
 //! this machine has it.
 //!
-//! The real artifact is machine-local (`F:/ai/models/Qwen3.8-Flash-Next-ignis/`,
-//! written by the converter and the packer). Its test skips when the model
+//! The real artifact is machine-local (the directory `IGNIS_FLASH_NEXT_DIR`
+//! names, written by the converter and the packer). Its test skips when the model
 //! directory is absent, as `real_artifact.rs` does for the 27B, or while the
 //! conversion is still running; once the converter has recorded a complete
 //! run, a missing container is a failure, not a skip.
@@ -12,10 +12,9 @@ use std::path::Path;
 use std::process::Command;
 
 use ignis_artifact::flash_next::{self, fixture, FlashNextGeometry};
+use ignis_artifact::machine_path;
 use ignis_artifact::packer::{ARTIFACT_FILE_NAME, MTP_ARTIFACT_FILE_NAME};
 use ignis_artifact::{verify, Reader, Sidecar};
-
-const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 
 #[test]
 fn inspect_reads_the_flash_next_fixture() {
@@ -99,9 +98,9 @@ fn the_pack_binary_packs_an_mtp_companion_beside_its_work_tree() {
 /// machine has none -- a CI runner, or a conversion still in progress. A
 /// conversion recorded complete with no artifact is a failure, not a skip.
 fn real_artifact_path() -> Option<std::path::PathBuf> {
-    let model_dir = Path::new(MODEL_DIR);
+    let model_dir = machine_path("IGNIS_FLASH_NEXT_DIR");
     if !model_dir.exists() {
-        eprintln!("skip: {MODEL_DIR} does not exist");
+        eprintln!("skip: {} does not exist", model_dir.display());
         return None;
     }
     let path = model_dir.join(ARTIFACT_FILE_NAME);
@@ -118,7 +117,7 @@ fn real_artifact_path() -> Option<std::path::PathBuf> {
             path.display(),
             model_dir.join("work").display()
         );
-        eprintln!("skip: the conversion in {MODEL_DIR} has not completed");
+        eprintln!("skip: the conversion in {} has not completed", model_dir.display());
         return None;
     }
     Some(path)

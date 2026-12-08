@@ -12,29 +12,35 @@
 //! and each of the 34 recorded parents resolves to an NVFP4 tensor in the
 //! container (CPU-only — payload reads page-fault through the mapping).
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{verify, Reader, Sidecar};
+use ignis_artifact::machine_path;
 
 /// The fork-local model cache (the artifact the reference `ninfer-serve`
 /// loaded).
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 /// The v2 graft sidecar (the v1 artifact's `conversion.json` records the
-/// base-tensor provenance; the graft sidecar records the v2 graft).
-const SIDECAR: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer.graft.json";
+/// base-tensor provenance; the graft sidecar records the v2 graft), beside
+/// the artifact.
+fn sidecar() -> PathBuf {
+    let mut name = artifact().into_os_string();
+    name.push(".graft.json");
+    PathBuf::from(name)
+}
 
 /// Open the real artifact + sidecar, or `None` (with a skip note) when
 /// either file is absent (the machine-local skip convention of
 /// `real_artifact.rs`).
 fn open_or_skip() -> Option<(Reader, Sidecar)> {
-    for path in [ARTIFACT, SIDECAR] {
-        if !Path::new(path).exists() {
-            eprintln!("skip: {path} does not exist");
+    for path in [artifact(), sidecar()] {
+        if !path.exists() {
+            eprintln!("skip: {} does not exist", path.display());
             return None;
         }
     }
-    let reader = Reader::open(Path::new(ARTIFACT)).expect("open artifact");
-    let sidecar = Sidecar::load(Path::new(SIDECAR)).expect("load sidecar");
+    let reader = Reader::open(&artifact()).expect("open artifact");
+    let sidecar = Sidecar::load(&sidecar()).expect("load sidecar");
     Some((reader, sidecar))
 }
 

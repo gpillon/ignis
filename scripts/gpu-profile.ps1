@@ -88,8 +88,17 @@
 # `ignis.gpu_profile.load:` line, which ignis_artifact::materialize prints
 # under the profile for each artifact file it places, with its seconds.
 #
-# Exit codes: 1 if the lock stays held past the wait, the preflight refuses
-# (its own message says why) or a -Test name does not resolve; otherwise
+# The machine paths come first of all (GitHub #894): each variable
+# mk/gpu-profile-paths.txt lists that the run's tests read (a -Test run's
+# targets, the kernel leaf's tests, the crates' sources) and the environment
+# lacks is named, and the run ends before it builds or takes the lock: a test
+# that finds no file at its path fails under the profile. `make gpu-profile`
+# exports the ones local.mk sets; a run of this script by hand needs them in
+# its environment.
+#
+# Exit codes: 1 if a machine path the run's tests read is unset, the lock
+# stays held past the wait, the preflight refuses (its own message says why)
+# or a -Test name does not resolve; otherwise
 # the exit code of the first stage that fails, the builds included, or 0 if
 # all pass. IGNIS_GPU_PROFILE is always cleared before this script exits,
 # pass or fail, and the lock freed.
@@ -299,6 +308,7 @@ function Get-NamedTestBuilds([string[]]$Names) {
     if (-not (Test-Path $crates)) { return $null }
     $targets = [ordered]@{}
     $perName = [ordered]@{}
+    $files = New-Object System.Collections.Generic.List[string]
     foreach ($name in $Names) {
         $pattern = '\bfn\s+' + [regex]::Escape(($name -split '::')[-1]) + '\s*[<(]'
         $packages = New-Object System.Collections.Generic.List[string]
@@ -320,6 +330,7 @@ function Get-NamedTestBuilds([string[]]$Names) {
                 if (-not $targets[$package].Contains($flag)) { $targets[$package].Add($flag) }
             }
             if ($sources.Count -gt 0 -and -not $targets[$package].Contains('--lib')) { $targets[$package].Add('--lib') }
+            foreach ($file in $tests + $sources) { if (-not $files.Contains($file.FullName)) { $files.Add($file.FullName) } }
             $packages.Add($package)
         }
         if ($packages.Count -eq 0) { return $null }
@@ -331,7 +342,19 @@ function Get-NamedTestBuilds([string[]]$Names) {
         foreach ($target in $targets[$package]) { $flags += @($target -split ' ') }
         $groups[$package] = $flags
     }
-    @{ Groups = $groups; PerName = $perName }
+    @{ Groups = $groups; PerName = $perName; Files = $files }
+}
+
+# The machine paths (MACHINE_PATHS, mk/config.mk) the run's tests read that
+# the environment lacks (GitHub #894): of the ones mk/gpu-profile-paths.txt
+# lists, those $Files name, or all of them where $Files is $null.
+function Get-MissingMachinePaths($Files) {
+    $listed = @(Get-Content (Join-Path $Repository 'mk/gpu-profile-paths.txt') |
+        ForEach-Object { ($_ -split '#')[0].Trim() } | Where-Object { $_ })
+    $read = if ($null -eq $Files) { $listed } elseif (@($Files).Count -eq 0) { @() } else {
+        @($listed | Where-Object { Select-String -LiteralPath $Files -Pattern "\b$_\b" -Quiet })
+    }
+    @($read | Where-Object { -not [Environment]::GetEnvironmentVariable($_) })
 }
 
 $Test = @($Test | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
@@ -427,6 +450,30 @@ try {
         }
     }
 
+    # The machine paths the run's tests read, before the builds and the lock
+    # (GitHub #894): a -Test run's targets (all of them where a name is found
+    # in none), the stages' trees where one is skipped, else every one listed.
+    $Named = if ($Test.Count -gt 0) { Get-NamedTestBuilds $Test } else { $null }
+    $RunFiles = $null
+    if ($Named) {
+        $RunFiles = @($Named.Files)
+    } elseif ($Test.Count -eq 0 -and ($SkipKernelBuild -or $SkipCargoTests)) {
+        $RunFiles = @()
+        if (-not $SkipKernelBuild) {
+            $RunFiles += @(Get-ChildItem (Join-Path $Repository 'kernel/tests') -Recurse -File |
+                Where-Object { $_.FullName -notmatch '[\\/]fixtures[\\/]' } | ForEach-Object { $_.FullName })
+        }
+        if (-not $SkipCargoTests) {
+            $RunFiles += @(Get-ChildItem (Join-Path $Repository 'crates') -Recurse -File -Filter *.rs |
+                Where-Object { $_.FullName -notmatch '[\\/]crates[\\/]speech[\\/]' } | ForEach-Object { $_.FullName })
+        }
+    }
+    $Missing = Get-MissingMachinePaths $RunFiles
+    if ($Missing.Count -gt 0) {
+        Write-Error ("GPU profile: the run's tests read {0}, unset here. Set each in local.mk (local.mk.example says what it names) and run the profile through make (make gpu-profile), which exports them -- nothing built, the GPU lock not taken." -f ($Missing -join ', '))
+        exit 1
+    }
+
     # The builds, before the lock (#710): none of them needs the card.
     if ($Quick) {
         if ($QuickPlan.Kernel) {
@@ -444,7 +491,6 @@ try {
         }
     } elseif ($Test.Count -gt 0) {
         # The sweep's build and flags, narrowed to the named tests' targets.
-        $Named = Get-NamedTestBuilds $Test
         if ($Named) {
             $Builds = @($Named.Groups.Values)
         } else {

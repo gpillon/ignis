@@ -9,16 +9,17 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ignis_artifact::{CudaDevice, Reader, bind_model_scope_27b_with, materialize};
+use ignis_artifact::machine_path;
 use ignis_core::gpu_profile;
 use ignis_core::lane_lines::lane_lines;
 use ignis_core::{DraftRule, DrafterSampling, ExceptionWeights, KvFormat, KvGeometry, N_DECODE_LANES, Speculation, SpeculativeBackend, Vision, VisionResidency, model_load};
 use ignis_runtime::{CudaLeaf, CudaLeafConfig, Model, ReservedBytes};
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MAX_CONTEXT: u32 = 262_144;
 
 /// One retained image at the serving shape (hq-e8-2b, DFlash2), as the host
@@ -45,8 +46,8 @@ fn the_planned_reservations_are_what_an_fp8_exceptions_load_holds() {
 }
 
 fn planned_reservations_are_held(exceptions: ExceptionWeights) {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));
@@ -154,8 +155,8 @@ fn planned_reservations_are_held(exceptions: ExceptionWeights) {
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn an_mtp_load_with_vision_holds_its_plan_under_each_residency_and_a_text_one_plans_nothing_for_vision() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let speculation = Speculation::new(SpeculativeBackend::Mtp, 7).expect("mtp-7");
@@ -284,8 +285,8 @@ fn an_mtp_load_with_vision_holds_its_plan_under_each_residency_and_a_text_one_pl
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn the_default_retained_slots_are_on_the_host() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));
@@ -320,8 +321,8 @@ fn the_default_retained_slots_are_on_the_host() {
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn the_vision_encoder_workspace_is_the_prefill_scratch_not_beside_it() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));
@@ -488,8 +489,8 @@ fn the_vision_encoder_workspace_is_the_prefill_scratch_not_beside_it() {
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn the_round_lines_follow_the_loads_lanes() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));
@@ -616,8 +617,8 @@ fn the_round_lines_follow_the_loads_lanes() {
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn the_sampled_draft_keeps_its_draws_on_the_drafters_line() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));
@@ -680,8 +681,8 @@ fn the_sampled_draft_keeps_its_draws_on_the_drafters_line() {
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn a_two_shape_loads_round_lines_are_the_cpus_at_every_lanes_count() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));
@@ -836,7 +837,7 @@ fn one_pass_growth(window: u32) -> (u32, u64, u64) {
 }
 
 /// GitHub #695: the trellis body the 16 GB and 24 GB profiles load.
-const TRELLIS_ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_trellis_sc30-v2.ninfer";
+fn trellis_artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B_16G") }
 
 /// GitHub #695: a two-shape load of the trellis body at each profile's own
 /// shape -- `rtx-16gb`'s 262,144 tokens, 1,024-token chunk and 2 lanes,
@@ -865,8 +866,8 @@ const TRELLIS_ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_trellis_sc3
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn a_two_shape_trellis_loads_round_lines_are_the_cpus_at_the_profiles_lanes() {
-    let path = Path::new(TRELLIS_ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {TRELLIS_ARTIFACT}")) {
+    let path = &trellis_artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

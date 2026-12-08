@@ -20,7 +20,7 @@
 //! Run under `scripts/gpu-profile.ps1` only (`IGNIS_GPU_PROFILE=1`): it
 //! needs the real artifact, its vision companion and its MTP head, each a
 //! skip outside the profile and a failure under it
-//! (`F:/ai/models/Qwen3.8-Flash-Next-ignis/`, or `IGNIS_FLASH_NEXT_DIR`, which
+//! (the directory `IGNIS_FLASH_NEXT_DIR` names, which
 //! may name Qwen4-35B-A3B's directory), the card exclusively, and about 40 GiB
 //! of host RAM for Flash-Next's expert pool.
 

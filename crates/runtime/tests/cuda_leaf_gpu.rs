@@ -7,22 +7,23 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ignis_artifact::{bind_text_scope_27b, materialize, CudaDevice, FrontendSet, Reader};
+use ignis_artifact::machine_path;
 use ignis_core::gpu_profile;
 use ignis_core::{Compute, DecodeJob, DecodeOutcome, DecodeParams, PrefillJob, RequestId, TokenId};
 use ignis_runtime::{CudaLeaf, CudaLeafConfig, Model, RuntimeCompute};
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MAX_GENERATED: usize = 32;
 
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn the_cuda_leaf_prefills_and_decodes_a_real_prompt_through_the_compute_trait() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

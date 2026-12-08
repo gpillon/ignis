@@ -9,19 +9,20 @@
 //! artifact is not at its path (the convention of
 //! `crates/artifact/tests/real_artifact.rs`). CPU-only.
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{FrontendSet, Reader, TokenBytes, Tokenizer};
+use ignis_artifact::machine_path;
 use ignis_grammar::{DeclaredTool, GrammarCache, TokenSet, ToolCallMatcher, ToolHold, Vocab, VocabEntry, DEFAULT_CACHE_BYTES};
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 /// The 27B family's logits row (crates/core/src/compute.rs).
 const WIDTH: usize = 248_320;
 
 fn open_or_skip() -> Option<Reader> {
-    let path = Path::new(ARTIFACT);
+    let path = &artifact();
     if !path.exists() {
-        eprintln!("skip: {ARTIFACT} does not exist");
+        eprintln!("skip: {} does not exist", artifact().display());
         return None;
     }
     Some(Reader::open(path).expect("open artifact"))

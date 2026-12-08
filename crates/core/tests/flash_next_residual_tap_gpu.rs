@@ -22,14 +22,14 @@
 use std::path::PathBuf;
 
 use ignis_artifact::packer::ARTIFACT_FILE_NAME;
+use ignis_artifact::machine_path;
 use ignis_core::flash_next::{EngineOptions, FlashNextEngine};
 use ignis_core::gpu_profile;
 
-const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 const CHUNK: usize = 128;
 
 fn model_dir() -> PathBuf {
-    std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from)
+    machine_path("IGNIS_FLASH_NEXT_DIR")
 }
 
 /// A deterministic prompt of ordinary token ids (the low vocab is text).

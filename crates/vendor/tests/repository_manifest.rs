@@ -56,7 +56,10 @@ fn every_vendored_file_is_what_the_manifest_records() {
 #[test]
 fn the_vendored_files_still_match_the_pinned_reference_commit() {
     let (manifest, _) = load();
-    let reference = PathBuf::from(&manifest.reference.default_path);
+    // The checkout is the machine's: $IGNIS_NINFER_REFERENCE (local.mk.example).
+    let reference = std::env::var_os("IGNIS_NINFER_REFERENCE")
+        .filter(|path| !path.is_empty())
+        .map_or_else(|| PathBuf::from("<IGNIS_NINFER_REFERENCE unset>"), PathBuf::from);
     if !reference.exists() {
         eprintln!(
             "skip: the reference checkout {} is not on this machine",

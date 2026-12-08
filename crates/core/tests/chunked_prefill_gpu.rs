@@ -22,16 +22,17 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{CudaDevice, FrontendSet, Reader, bind_text_scope_27b, materialize};
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
 use ignis_core::model_load::{Model, load_qwen38_27b};
 use ignis_core::seq::{SeqPool, SeqPoolBudget};
 use ignis_core::step::{decode_program_batch, prefill_program};
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 /// Long enough to span several chunks at every chunk width this file uses,
 /// and to let a split land on a boundary that is not a chunk multiple.
 const SPAN_TOKENS: usize = 1536;
@@ -132,8 +133,8 @@ fn argmax(logits: &[f32]) -> usize {
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn chunked_prefill_holds_its_span_split_width_and_determinism_properties() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

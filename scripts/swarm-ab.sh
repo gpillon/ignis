@@ -27,8 +27,7 @@ cd "$root"
 
 [ $# -ge 1 ] || { sed -n '2,20p' "$0"; exit 2; }
 
-ARTIFACT=${ARTIFACT:-$( [ -f models/qwen3_8_27b_nvfp4full-v2.ninfer ] && echo ./models/qwen3_8_27b_nvfp4full-v2.ninfer \
-  || echo F:/ai/opencode/inference/models/qwen3_8_27b_nvfp4full-v2.ninfer )}
+ARTIFACT=${ARTIFACT:-${IGNIS_ARTIFACT_27B:-./models/qwen3_8_27b_nvfp4full-v2.ninfer}}
 BIND=${BIND:-127.0.0.1:8100}
 METRICS_BIND=${METRICS_BIND:-127.0.0.1:9564}
 OUT=${OUT:-.scratch/swarm-ab/$(date +%Y%m%d-%H%M%S)}

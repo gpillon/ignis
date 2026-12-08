@@ -21,6 +21,7 @@ import numpy as np
 import long_rows as LR
 from zd_cache import key_features
 from zd_qtok import post
+from common import LOC, from_env
 
 
 def sub_windows(lines, cost, budget):
@@ -46,10 +47,10 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--window", type=int, default=120_000)
     ap.add_argument("--windows", nargs="*", help="only these window ids")
-    ap.add_argument("--raw", default="F:/ai/opencode/inference/.scratch/locate/zd/raw")
-    ap.add_argument("--control", default="F:/ai/opencode/inference/.scratch/locate/zd/control.json")
+    ap.add_argument("--raw", default=f"{LOC}/zd/raw")
+    ap.add_argument("--control", default=f"{LOC}/zd/control.json")
     ap.add_argument("--url", default="http://127.0.0.1:8000")
-    ap.add_argument("--tokenizer", default="F:/ai/models/Qwen3.8-27B-nf4/tokenizer.json")
+    ap.add_argument("--tokenizer", **from_env("IGNIS_27B_TOKENIZER"))
     args = ap.parse_args()
     from tokenizers import Tokenizer
     tok = Tokenizer.from_file(args.tokenizer)

@@ -30,9 +30,11 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+
+use ignis_artifact::machine_path;
 
 use axum::body::{Body, to_bytes};
 use axum::http::Request;
@@ -54,7 +56,7 @@ mod kv_pool_pins;
 
 use kv_pool_pins::{CardLines, RTX_16GB_AT_THE_CHUNK, RTX_24GB_AT_THE_CHUNK, assert_pinned};
 
-const TRELLIS: &str = "F:/ai/models/Qwen3.8-27B-trellis-3bpw-ignis/qwen3_8_27b_trellis_sc30-v2.ninfer";
+fn trellis() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B_16G") }
 const MODEL: &str = "qwen3.8-27b";
 /// The routes an 8.x card runs unset, named so the 5090 runs them.
 const ROUTES_8X: [&str; 4] = ["--model-prefill-linear", "int8", "--model-prefill-attention", "int8"];
@@ -97,11 +99,11 @@ fn on_card(card: Card, flags: &[&str]) -> ignis_server::config::Config {
 /// The 16 GB entry loaded through the server's own path under `options`, and
 /// the sink's length before it; `None` where the profile allows a skip.
 fn load(options: &ignis_server::config::Config, what: &str) -> Option<(ignis_server::ActiveModel, usize)> {
-    if !Path::new(TRELLIS).exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {TRELLIS}")) {
+    if !trellis().exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", trellis().display())) {
         return None;
     }
     let start = sink().lines().len();
-    match ignis_server::load::prepare_model(options, Path::new(TRELLIS)).and_then(ignis_server::load::load_model) {
+    match ignis_server::load::prepare_model(options, &trellis()).and_then(ignis_server::load::load_model) {
         Ok(loaded) => Some((loaded.model, start)),
         Err(e) => {
             gpu_profile::skip_or_fail(&format!("load the 16 GB artifact {what}: {e}"));

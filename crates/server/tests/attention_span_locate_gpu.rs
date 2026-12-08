@@ -57,6 +57,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use ignis_artifact::{CudaDevice, FrontendSet, ModelScope, VisionResidency, Reader, bind_model_scope_27b_with, materialize};
+use ignis_artifact::machine_path;
 use ignis_core::attn_tap::{AttnTapCapture, GQA_LAYERS, KV_HEADS, Q_HEADS, with_attn_tap, with_attn_tap_hq};
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
@@ -75,7 +76,7 @@ use serde::Deserialize;
 use locate::{CONTENT_FREE, Region, SPAN_KIND, chunks, evidence, key_bytes, map_segments, regions, span_user_text};
 use locate_tap::{KvMode, check_layer, f16_bytes, f32_to_f16, head_scores};
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 /// The longest set state, a 1,000-line log, renders about 18K tokens.
 const MAX_CONTEXT: u32 = 20_480;
 const DEFAULT_PREFILL_CHUNK: u32 = 1024;
@@ -179,11 +180,11 @@ fn attention_over_a_span_set_is_dumped_with_its_full_row() {
     let questions: Vec<&Question> = manifest.questions.iter().take(limit.unwrap_or(usize::MAX)).collect();
     let set_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("set").to_owned();
 
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("the real artifact is absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("the real artifact is absent: {}", path.display())) {
         return;
     }
-    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {ARTIFACT}: {e}"));
+    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", artifact().display()));
     let provider = ArtifactTemplateProvider::new(FrontendSet::from_reader(&reader).expect("frontend"));
     let tokenizer_set = FrontendSet::from_reader(&reader).expect("frontend");
     let tokenizer = tokenizer_set.tokenizer();

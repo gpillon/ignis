@@ -51,12 +51,21 @@ knows have no default in the make files: the model directories and fixtures
 `local.mk.example` lists (`IGNIS_FLASH_NEXT_DIR`, `IGNIS_IMAGE_ARTIFACT`,
 `IGNIS_QWEN4_DIR`, ...) and `IGNIS_NINJA_DIR`, where `kernel/build.ps1` finds
 `ninja.exe` when it is not on `PATH`. Each one set is exported to every recipe,
-where the machine-local tests and the examples read it; one left unset is not,
-and a test that reads it falls back on its own. A target that starts a model
+where the machine-local tests and the examples read it; one left unset is not
+(below: what a test then does). A target that starts a model
 whose artifact is a path nobody set (`make start MODEL=flash-next` with no
 `IGNIS_FLASH_NEXT_DIR`) fails at once, naming the variable and
 `local.mk.example`, before any build. `make local-env-selftest` tests the
 lookup, the exports and the refusals in a throwaway repository.
+
+No test, example or tool keeps a path of its own to fall back on: each reads
+its model, artifact or fixture from its variable alone, so one left unset
+names no file, and the test skips, or fails under the GPU profile.
+`local.mk.example` lists every variable a test reads, and `cargo test` fails
+on a source that names one machine's path (`crates/server/tests/machine_paths.rs`).
+`make gpu-profile` first checks that the variables its tests read
+(`mk/gpu-profile-paths.txt`) are set, and otherwise ends naming them, before
+it builds or takes the GPU lock.
 
 `make MODEL=flash-next` serves Qwen3.8-Flash-Next from its container in the
 directory `IGNIS_FLASH_NEXT_DIR` names (`ARTIFACT` names another).

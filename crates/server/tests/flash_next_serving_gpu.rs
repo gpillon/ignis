@@ -6,22 +6,21 @@
 //! default prompt reuse (spec flash-next/05), a second turn resumes from the
 //! first's checkpoint and says so on the events the request log reads.
 //!
-//! Machine-local: `F:/ai/models/Qwen3.8-Flash-Next-ignis/` (or
-//! `IGNIS_FLASH_NEXT_DIR`). Explicit GPU profile (ADR 0006): a missing
+//! Machine-local: the directory
+//! `IGNIS_FLASH_NEXT_DIR` names. Explicit GPU profile (ADR 0006): a missing
 //! artifact or GPU is a skip outside it, a failure under it. Pins the ~38 GB
 //! expert pool.
 
 #![cfg(feature = "cuda")]
 
-use std::path::PathBuf;
 
 use ignis_artifact::packer::ARTIFACT_FILE_NAME;
+use ignis_artifact::machine_path;
 use ignis_core::checkpoint::ReuseSource;
 use ignis_core::types::{DecodeParams, FinishReason, RequestClass, RequestInput, SchedEvent};
 use ignis_core::{gpu_profile, ConcreteScheduler, Scheduler};
 use ignis_server::runtime::{EngineShape, flash_next_scheduler};
 
-const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 const MODEL: &str = "qwen3.8-flash-next";
 /// Flash-Next's EOS (generation_config.json).
 const EOS: u32 = 248_044;
@@ -50,7 +49,7 @@ fn input(prompt: Vec<u32>) -> RequestInput {
 #[test]
 #[ignore = "GPU profile only: the real Flash-Next artifact"]
 fn three_requests_generate_and_finish_on_three_lanes() {
-    let dir = std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from);
+    let dir = machine_path("IGNIS_FLASH_NEXT_DIR");
     let path = dir.join(ARTIFACT_FILE_NAME);
     if !path.exists() && gpu_profile::skip_or_fail(&format!("no Flash-Next artifact at {}", path.display())) {
         return;
@@ -127,7 +126,7 @@ fn attributes(records: &[serde_json::Value], name: &str) -> serde_json::Value {
 #[ignore = "GPU profile only: the real Flash-Next artifact"]
 fn the_default_plan_is_offloaded_at_524288_tokens_and_the_floor_opt_in_warns() {
     use ignis_core::residency::{available_physical_bytes, EXPERT_CACHE_FLOOR_BYTES};
-    let dir = std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from);
+    let dir = machine_path("IGNIS_FLASH_NEXT_DIR");
     let path = dir.join(ARTIFACT_FILE_NAME);
     if !path.exists() && gpu_profile::skip_or_fail(&format!("no Flash-Next artifact at {}", path.display())) {
         return;
@@ -232,7 +231,7 @@ fn vram_plan_only(path: &std::path::Path, shape: EngineShape) -> Option<serde_js
 #[test]
 #[ignore = "GPU profile only: the real Flash-Next artifact"]
 fn under_rtx5090_flash_next_prefills_8192_a_chunk_and_keeps_15_gib_of_expert_cache() {
-    let dir = std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from);
+    let dir = machine_path("IGNIS_FLASH_NEXT_DIR");
     let path = dir.join(ARTIFACT_FILE_NAME);
     if !path.exists() && gpu_profile::skip_or_fail(&format!("no Flash-Next artifact at {}", path.display())) {
         return;
@@ -264,7 +263,7 @@ fn under_rtx5090_flash_next_prefills_8192_a_chunk_and_keeps_15_gib_of_expert_cac
 }
 
 fn load(shape: EngineShape) -> Option<ConcreteScheduler> {
-    let dir = std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from);
+    let dir = machine_path("IGNIS_FLASH_NEXT_DIR");
     let path = dir.join(ARTIFACT_FILE_NAME);
     if !path.exists() && gpu_profile::skip_or_fail(&format!("no Flash-Next artifact at {}", path.display())) {
         return None;

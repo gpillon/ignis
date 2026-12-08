@@ -13,10 +13,11 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ignis_artifact::{bind_model_scope_27b, materialize, CudaDevice, DraftModule, FrontendSet, Reader};
+use ignis_artifact::machine_path;
 use ignis_core::gpu_profile;
 use ignis_core::{
     Compute, DecodeJob, DecodeOutcome, DecodeParams, KvFormat, PrefillJob, RequestId, Speculation, SpeculativeBackend,
@@ -24,7 +25,7 @@ use ignis_core::{
 };
 use ignis_runtime::{auto_kv_pool_bytes, CudaLeaf, CudaLeafConfig, Model, RuntimeCompute};
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MAX_CONTEXT: u32 = 1024;
 const WINDOW: u32 = 7;
 const MAX_GENERATED: u32 = 48;
@@ -32,8 +33,8 @@ const MAX_GENERATED: u32 = 48;
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn a_dflash2_leaf_drafts_inside_the_round_and_reports_each_rounds_counters() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

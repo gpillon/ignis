@@ -19,7 +19,7 @@
 //! one test: each pins the ~38 GB expert pool.
 //!
 //! Machine-local: the packed artifact and its `references/` in
-//! `F:/ai/models/Qwen3.8-Flash-Next-ignis/` (or `IGNIS_FLASH_NEXT_DIR`), the
+//! the directory `IGNIS_FLASH_NEXT_DIR` names, the
 //! corpus file with the MMLU marks (`IGNIS_FLASH_NEXT_CHUNKS`). Explicit GPU
 //! profile (ADR 0006): a missing input is a skip outside it, a failure
 //! under it.
@@ -29,6 +29,7 @@
 use std::path::{Path, PathBuf};
 
 use ignis_artifact::packer::{ARTIFACT_FILE_NAME, sidecar_path};
+use ignis_artifact::machine_path;
 use ignis_bench::flash_next::kld::{self, DomainVerdict};
 use ignis_bench::flash_next::mmlu::AcceptedFloorMiss;
 use ignis_bench::flash_next::references::{ConverterRecord, ReferenceSet};
@@ -36,9 +37,6 @@ use ignis_bench::flash_next::{RowSink, SpanLogits, run_acceptance, run_set};
 use ignis_core::KvFormat;
 use ignis_core::flash_next::{EngineOptions, FlashNextEngine};
 use ignis_core::gpu_profile;
-
-const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
-const CHUNKS: &str = "F:/ai/opencode/inference/.scratch/flash-next-compression-2026-10-03/real/ood/chunks.json";
 
 /// Acceptance 8's floor is missed by the artifact itself: its quantized
 /// reference (the converter's torch run) answers 197 of the 281 questions,
@@ -64,7 +62,7 @@ impl SpanLogits for Engine {
 }
 
 fn model_dir() -> PathBuf {
-    std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from)
+    machine_path("IGNIS_FLASH_NEXT_DIR")
 }
 
 fn load(dir: &Path, kv_format: KvFormat) -> Option<Engine> {
@@ -91,7 +89,7 @@ fn print_kld(title: &str, verdicts: &[DomainVerdict]) {
 fn acceptance_4_to_8_on_bf16_kv_and_the_hq_kld_beside_it() {
     let dir = model_dir();
     let references = dir.join("references");
-    let chunks = std::env::var_os("IGNIS_FLASH_NEXT_CHUNKS").map_or_else(|| PathBuf::from(CHUNKS), PathBuf::from);
+    let chunks = machine_path("IGNIS_FLASH_NEXT_CHUNKS");
     for needed in [dir.join(ARTIFACT_FILE_NAME), references.join("test2048").join("manifest.json"), chunks.clone()] {
         if !needed.exists() {
             gpu_profile::skip_or_fail(&format!("{} does not exist", needed.display()));

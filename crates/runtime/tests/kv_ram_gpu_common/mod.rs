@@ -6,10 +6,11 @@
 //! the same shape on both sides and a difference can only come from the
 //! transfer.
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ignis_artifact::{bind_model_scope_27b, materialize, CudaDevice, FrontendSet, Reader};
+use ignis_artifact::machine_path;
 use ignis_core::checkpoint::{RetainedStateOperation, ReuseSource};
 use ignis_core::gpu_profile;
 use ignis_core::scheduler::CheckpointClaim;
@@ -20,7 +21,7 @@ use ignis_core::{
 };
 use ignis_runtime::{auto_kv_pool_bytes, CudaLeaf, CudaLeafConfig, Model, RuntimeCompute, KV_PAGE_TOKENS};
 
-pub const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+pub fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MAX_CONTEXT: u32 = 2048;
 const CHUNK: u32 = 1024;
 const GENERATED: u32 = 24;
@@ -47,8 +48,8 @@ pub struct Loaded {
 /// Load the artifact onto the card, with the drafter when `speculation` asks
 /// for it. `None` when the profile allows the leg to skip (it fails otherwise).
 pub fn load(speculation: Option<Speculation>) -> Option<Loaded> {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return None;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

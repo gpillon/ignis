@@ -13,9 +13,10 @@
 //! CPU-only. Skips when the artifact is not at its machine-local path, the
 //! convention `checkpoint_lineage.rs` follows.
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{ChatTemplate, FrontendSet, Reader};
+use ignis_artifact::machine_path;
 use ignis_core::identity::PromptContent;
 use ignis_core::KV_PAGE_TOKENS;
 use ignis_server::artifact_template::ArtifactTemplateProvider;
@@ -24,15 +25,15 @@ use ignis_server::template::{ChatMessage, FunctionIn, TemplateProvider, ToolCall
 use ignis_server::thinking::ThinkingOptions;
 use serde_json::{json, Value as JsonValue};
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 
 /// The provider, and the same frontend's tokenizer for the tests' own counts.
 fn frontend_or_skip() -> Option<(ArtifactTemplateProvider, FrontendSet)> {
-    if !Path::new(ARTIFACT).exists() {
-        eprintln!("skip: {ARTIFACT} does not exist");
+    if !artifact().exists() {
+        eprintln!("skip: {} does not exist", artifact().display());
         return None;
     }
-    let reader = Reader::open(Path::new(ARTIFACT)).expect("open artifact");
+    let reader = Reader::open(&artifact()).expect("open artifact");
     let provider = ArtifactTemplateProvider::new(FrontendSet::from_reader(&reader).expect("frontend set"));
     Some((provider, FrontendSet::from_reader(&reader).expect("frontend set")))
 }

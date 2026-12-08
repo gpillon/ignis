@@ -11,16 +11,17 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{bind_text_scope_27b, f64_reference, materialize, CudaDevice, Device, Reader};
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
 use ignis_core::gqa_layer::run_gqa_layer;
 use ignis_core::model_load::{load_qwen38_27b, Model};
 use ignis_core::seq::{SeqPool, SeqPoolBudget};
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const HIDDEN: usize = 5120;
 const BF16_GQA_LAYER: u32 = 3;
 const NVFP4_GQA_LAYER: u32 = 27;
@@ -201,13 +202,13 @@ fn run_layer_and_check(
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn gqa_layers_match_f64_reference() {
-    let path = Path::new(ARTIFACT);
+    let path = &artifact();
     if !path.exists()
-        && gpu_profile::skip_or_fail(&format!("the real artifact is absent: {ARTIFACT}"))
+        && gpu_profile::skip_or_fail(&format!("the real artifact is absent: {}", artifact().display()))
     {
         return;
     }
-    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {ARTIFACT}: {e}"));
+    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", artifact().display()));
     let (plan, handles) =
         bind_text_scope_27b(&reader).unwrap_or_else(|e| panic!("bind text scope: {e}"));
     let mut device = match CudaDevice::create(0) {

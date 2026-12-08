@@ -7,7 +7,9 @@
 //! It is machine-local and CPU-only: it skips when the artifact is absent
 //! (`docs/agents/testing.md`).
 
-use std::path::Path;
+use std::path::PathBuf;
+
+use ignis_artifact::machine_path;
 
 use ignis_server::decide::OrderedValue;
 
@@ -169,7 +171,7 @@ fn the_user_turn_is_the_kind_text_then_the_instruction() {
     );
 }
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 
 /// With the served artifact's own template and tokenizer: the render opens
 /// the evidence where the system message was written, and every line owns
@@ -181,12 +183,12 @@ fn every_line_of_a_served_render_owns_its_own_tokens() {
     use ignis_server::template::{ChatMessage, TemplateProvider};
     use ignis_server::thinking::ThinkingOptions;
 
-    let path = Path::new(ARTIFACT);
+    let path = &artifact();
     if !path.exists() {
-        eprintln!("skip: {ARTIFACT} does not exist");
+        eprintln!("skip: {} does not exist", artifact().display());
         return;
     }
-    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {ARTIFACT}: {e}"));
+    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", artifact().display()));
     let provider = ArtifactTemplateProvider::new(FrontendSet::from_reader(&reader).expect("frontend"));
     let set = FrontendSet::from_reader(&reader).expect("frontend");
     let tokenizer = set.tokenizer();

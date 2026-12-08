@@ -32,12 +32,13 @@
 #[path = "support/snapshot_blob.rs"]
 mod snapshot_blob;
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{
     bind_model_scope_27b, f64_reference, materialize, CudaDevice, Device, DraftModule, FrontendSet,
     Reader,
 };
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::gdn_layer::run_gdn_layer;
 use ignis_core::gpu_profile;
@@ -52,7 +53,7 @@ use snapshot_blob::{
     SECTION_RETIRED_DFLASH_CHECKPOINT,
 };
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MAX_CONTEXT: u32 = 4096;
 /// The load's prefill chunk: both prompts span several.
 const PREFILL_CHUNK: u32 = 128;
@@ -345,8 +346,8 @@ fn check_window(
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn the_drafter_window_holds_the_projected_context_of_the_prompt() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

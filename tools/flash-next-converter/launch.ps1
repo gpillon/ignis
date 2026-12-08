@@ -4,11 +4,15 @@
 # chain and released at its end, whatever happens.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tools/flash-next-converter/launch.ps1 `
-#       [-Out F:/ai/models/Qwen3.8-Flash-Next-ignis] [-LockOwner flash-next-convert] `
+#       -CkptDir <dir> -CkptSmallDir <dir> [-Out <dir>] [-LockOwner flash-next-convert] `
 #       [-StopFile <Out>/STOP] [-Extra "..."]
 #
+# The machine's paths (GitHub #894): -Out defaults to the directory IGNIS_FLASH_NEXT_DIR names,
+# -Python to IGNIS_FLASH_NEXT_PYTHON (local.mk.example), -Study and -Windows to the studies in this
+# repository's .scratch; the two checkpoint directories have no default.
+#
 # A dry run goes to its own -Out (a work tree belongs to one configuration; the converter refuses
-# another): -Out F:/ai/models/fn-dryrun -Extra "--layers 2 --table-shards 4 --ckpt-every 1"
+# another): -Out <dry-run dir> -Extra "--layers 2 --table-shards 4 --ckpt-every 1"
 # -PackerExtra "--accept-status dry-run --keep-work --layers 2".
 #
 # Files in -Out: convert.out / convert.err (the converter's streams), convert.log (one line per
@@ -16,25 +20,34 @@
 # FAILED, 1 error); after an exit 0: pack.out / pack.exit (the packer) and verify.log /
 # verify.json / verify.exit (the container decode check).
 param(
-    [string]$Out = "F:/ai/models/Qwen3.8-Flash-Next-ignis",
+    [string]$Out = $env:IGNIS_FLASH_NEXT_DIR,
     [string]$LockOwner = "flash-next-convert",
     [string]$StopFile = "",
     [string]$Extra = "",
-    [string]$Study = "F:/ai/opencode/inference/.scratch/flash-next-compression-2026-10-03/real",
-    [string]$Windows = "F:/ai/opencode/inference/.scratch/kld-2026-09-24",
-    [string]$CkptDir = "E:/flash-next-ckpt",
-    [string]$CkptSmallDir = "C:/flash-next-ckpt-small",
+    [string]$Study = "$PSScriptRoot/../../.scratch/flash-next-compression-2026-10-03/real",
+    [string]$Windows = "$PSScriptRoot/../../.scratch/kld-2026-09-24",
+    [string]$CkptDir = "",
+    [string]$CkptSmallDir = "",
     [int]$Prefetch = 0,
-    [string]$Python = "F:/ai/ngram-venv/Scripts/python.exe",
+    [string]$Python = $env:IGNIS_FLASH_NEXT_PYTHON,
     [string]$Packer = "",
     [string]$PackerExtra = "",
     [switch]$Detached
 )
 $ErrorActionPreference = "Stop"
+foreach ($required in @(@('-Out', $Out, 'IGNIS_FLASH_NEXT_DIR'), @('-Python', $Python, 'IGNIS_FLASH_NEXT_PYTHON'),
+                        @('-CkptDir', $CkptDir, ''), @('-CkptSmallDir', $CkptSmallDir, ''))) {
+    if (-not $required[1]) {
+        $from = if ($required[2]) { " (or set $($required[2]), local.mk.example)" } else { "" }
+        Write-Output "launch: pass $($required[0])$from"
+        exit 2
+    }
+}
 $tool = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repo = Resolve-Path (Join-Path $tool "..\..")
 $bash = "C:/Program Files/Git/bin/bash.exe"
-$lock = "F:/ai/opencode/.inference-qwen-worktrees/.swarm/gpu-lock.sh"
+# the swarm's lock, beside the main checkout
+$lock = "$PSScriptRoot/../../../.inference-qwen-worktrees/.swarm/gpu-lock.sh"
 if (-not $Packer) { $Packer = Join-Path $repo "target/x86_64-pc-windows-msvc/release/ignis-artifact-pack.exe" }
 $artifact = Join-Path $Out "qwen3_8_flash_next_trellis_a25-v2.ninfer"
 

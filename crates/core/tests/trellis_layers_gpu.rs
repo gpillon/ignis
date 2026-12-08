@@ -34,9 +34,10 @@
 mod bf16;
 
 use std::os::raw::c_void;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use ignis_artifact::fixture::{FixtureObject, build_file};
+use ignis_artifact::machine_path;
 use ignis_artifact::{
     bind_text_scope_27b, f64_reference, materialize, trellis_geometry, CudaDevice, Device, Object, Reader,
 };
@@ -50,7 +51,7 @@ use ignis_core::trellis::{self, TrellisWeight};
 
 use bf16::{bf16_to_f64, f32_to_bf16};
 
-const TRELLIS: &str = "F:/ai/models/Qwen3.8-27B-trellis-3bpw-ignis/qwen3_8_27b_trellis_sc30-v2.ninfer";
+fn trellis() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B_16G") }
 const HIDDEN: usize = 5120;
 const MAX_CONTEXT_TOKENS: u32 = 128;
 /// The bound on a token's layer output, relative L2 against the f64 oracle
@@ -386,10 +387,10 @@ fn check_layer(
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn the_trellis_bodys_layers_match_the_f64_oracle_over_their_own_weights() {
-    if !Path::new(TRELLIS).exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {TRELLIS}")) {
+    if !trellis().exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", trellis().display())) {
         return;
     }
-    let reader = Reader::open(Path::new(TRELLIS)).unwrap_or_else(|e| panic!("open {TRELLIS}: {e}"));
+    let reader = Reader::open(&trellis()).unwrap_or_else(|e| panic!("open {}: {e}", trellis().display()));
     let (plan, handles) = bind_text_scope_27b(&reader).unwrap_or_else(|e| panic!("bind the trellis text scope: {e}"));
     let mut device = match CudaDevice::create(0) {
         Ok(device) => device,

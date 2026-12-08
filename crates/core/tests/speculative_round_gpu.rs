@@ -69,9 +69,10 @@
 #[path = "support/near_tie.rs"]
 mod near_tie;
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{CudaDevice, MaterializedArtifact, ObjectHandle, Reader, bind_text_scope_27b, materialize};
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
 use ignis_core::model_load::{Model, load_qwen38_27b, load_qwen38_27b_with_speculation};
@@ -84,7 +85,7 @@ use ignis_core::{DraftRule, DrafterSampling, KvFormat, Speculation, SpeculativeB
 
 use near_tie::assert_equivalent;
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MAX_CONTEXT: u32 = 128;
 /// The load's draft window: DFlash2-7, the reference lane G5 measures.
 const WINDOW: u32 = 7;
@@ -361,8 +362,8 @@ fn continue_greedy(model: &Model, pool: &SeqPool, seq: &mut Seq<'_>, tokens: usi
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn the_verify_round_commits_the_spec_off_text_under_any_drafter() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));
@@ -764,8 +765,8 @@ fn fixed_rounds(model: &Model, pool: &SeqPool, prompts: &[Vec<i32>], samplings: 
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn sampled_draft_rounds_commit_what_todays_rule_commits() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));
@@ -998,8 +999,8 @@ fn extent_runs(model: &Model, prompts: &[Vec<i32>], wide: &[SamplingParams], pea
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn sampled_draft_lanes_at_extent_0_or_cut_by_their_budget_commit_what_the_fixed_draft_commits() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

@@ -24,6 +24,7 @@ from tokenizers import Tokenizer
 
 import long_rows as LR
 from zd_cache import key_features
+from common import LOC, from_env
 
 KIND = ("Find the one line of the evidence that the instruction asks for. Answer with only a JSON object "
         "{\"quote\": \"<that line, copied exactly>\"}.")
@@ -71,12 +72,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--set", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--raw", default="F:/ai/opencode/inference/.scratch/locate/zd/raw")
-    ap.add_argument("--control", default="F:/ai/opencode/inference/.scratch/locate/zd/control.json")
+    ap.add_argument("--raw", default=f"{LOC}/zd/raw")
+    ap.add_argument("--control", default=f"{LOC}/zd/control.json")
     ap.add_argument("--ids", nargs="*")
     ap.add_argument("--max-tier", type=int, help="only questions whose window is at most this many tokens")
     ap.add_argument("--url", default="http://127.0.0.1:8000")
-    ap.add_argument("--tokenizer", default="F:/ai/models/Qwen3.8-27B-nf4/tokenizer.json")
+    ap.add_argument("--tokenizer", **from_env("IGNIS_27B_TOKENIZER"))
     args = ap.parse_args()
     tok = Tokenizer.from_file(args.tokenizer)
     questions = json.load(open(os.path.join(args.set, "manifest.json"), encoding="utf-8"))["questions"]

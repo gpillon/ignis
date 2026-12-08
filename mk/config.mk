@@ -300,14 +300,22 @@ GPU_QUICK_BASE ?= main
 GPU_QUICK_SKIP ?=
 DRY_RUN ?=
 # The paths only this machine knows: the models and fixtures the
-# machine-local tests, the examples, MODEL=flash-next and MODEL=image read, and
-# the kernel build's ninja directory. None has a default here: each is set in
-# local.mk (local.mk.example lists them), and each one set is exported to
-# every recipe (the GPU profile, gpu-run, test-machine-local). One left empty
-# is not exported, so a test that reads it falls back on its own.
-MACHINE_PATHS := IGNIS_ARTIFACT_27B IGNIS_FLASH_NEXT_DIR IGNIS_FLASH_NEXT_CHUNKS \
-  IGNIS_FLASH_NEXT_TRACES IGNIS_IMAGE_ARTIFACT IGNIS_IMAGE_ORACLE IGNIS_IMAGE_FREERUN \
-  IGNIS_QWEN4_DIR IGNIS_QWEN4_TEXTS IGNIS_SPEECH_STUDY IGNIS_NINJA_DIR
+# machine-local tests, the GPU tests, the examples, the tools, MODEL=flash-next
+# and MODEL=image read, and the kernel build's ninja directory. None has a
+# default here or in any source (GitHub #894: crates/server/tests/
+# machine_paths.rs holds the sources to it): each is set in local.mk
+# (local.mk.example lists them), and each one set is exported to every recipe
+# (the GPU profile, gpu-run, test-machine-local). One left empty is not
+# exported, so a test that reads it finds no file: it skips, or fails under
+# the GPU profile, whose preflight names first the ones its tests read
+# (mk/gpu-profile-paths.txt).
+MACHINE_PATHS := IGNIS_ARTIFACT_27B IGNIS_ARTIFACT_27B_16G IGNIS_ARTIFACT_27B_12G \
+  IGNIS_FLASH_NEXT_DIR IGNIS_FLASH_NEXT_CHUNKS IGNIS_FLASH_NEXT_TRACES \
+  IGNIS_FLASH_NEXT_DRY_RUN IGNIS_FLASH_NEXT_PYTHON IGNIS_IMAGE_ARTIFACT \
+  IGNIS_IMAGE_ORACLE IGNIS_IMAGE_FREERUN IGNIS_IMAGE_QKV_PROBE IGNIS_IMAGE_SNAPSHOT \
+  IGNIS_IMAGE_PYTHON IGNIS_QWEN4_DIR IGNIS_QWEN4_TEXTS IGNIS_QWEN4_DFLASH2_REFERENCE \
+  IGNIS_NINFER_REFERENCE IGNIS_SPEECH_STUDY IGNIS_CHECKPOINTS IGNIS_KLD_CKPT \
+  IGNIS_27B_TOKENIZER IGNIS_NINJA_DIR
 MACHINE_PATHS_SET := $(foreach v,$(MACHINE_PATHS),$(if $(strip $($v)),$v))
 ifneq ($(MACHINE_PATHS_SET),)
   export $(MACHINE_PATHS_SET)

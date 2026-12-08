@@ -1042,7 +1042,7 @@ endforeach()
 # accumulators against an exact integer reference on the CUDA cores at every tile plan, and the
 # composed call's outputs within BF16 rounding of the fp64 epilogue, the tile plan's picks on the
 # host and every tile plan's BF16 bytes against the op's own (GitHub #530); on synthetic matrices of
-# every K class, and on real matrices of the base 16 GB artifact ($IGNIS_DENSE_PREFILL_ARTIFACT,
+# every K class, and on real matrices of the base 16 GB artifact ($IGNIS_ARTIFACT_27B_16G,
 # SKIP outside the GPU profile when absent, a failure under it). Not sm120a-only: the kernels fit
 # sm_86. The leaf-internal tile plan (dense_prefill_internal.cuh) is why it sees kernel/src.
 add_executable(ignis_kernel_dense_prefill_test test_dense_prefill.cu)
@@ -1458,8 +1458,7 @@ target_include_directories(ignis_kernel_image_attn_test PRIVATE ${CMAKE_CURRENT_
 target_link_libraries(ignis_kernel_image_attn_test PRIVATE ignis_kernel ignis_vendor)
 add_test(NAME ignis_kernel_image_attn_test COMMAND ignis_kernel_image_attn_test)
 # The same checks on real Q, K and V from a diffusers run (the per-head cosine gated at 0.99). The dump
-# lives outside the repo (--qkv-probe DIR, $IGNIS_IMAGE_QKV_PROBE, or the default under
-# F:/ai/models): without it the case prints SKIP and passes, unless IGNIS_GPU_PROFILE=1, where a
+# lives outside the repo (--qkv-probe DIR, or $IGNIS_IMAGE_QKV_PROBE, local.mk.example): without it the case prints SKIP and passes, unless IGNIS_GPU_PROFILE=1, where a
 # missing dump fails it (docs/agents/testing.md: a skip is never green in the profile).
 add_test(NAME ignis_kernel_image_attn_qkv_probe_test COMMAND ignis_kernel_image_attn_test --cases qkv-probe)
 # Its speed (acceptance 4 "Speed") as TOPS with the SM clock and board power, and the quantizers'
@@ -1508,8 +1507,8 @@ target_include_directories(ignis_kernel_image_elementwise_test PRIVATE ${CMAKE_C
 target_link_libraries(ignis_kernel_image_elementwise_test PRIVATE ignis_kernel ignis_vendor)
 add_test(NAME ignis_kernel_image_elementwise_test COMMAND ignis_kernel_image_elementwise_test)
 # The RoPE table of the oracle's t2i and edit layouts against diffusers' own pos_embed (rope.npy
-# in spec 01's recordings). The oracle lives outside the repo (--oracle DIR, $IGNIS_IMAGE_ORACLE,
-# or the default under F:/ai/models): without it the case prints SKIP and passes, as the attention's
+# in spec 01's recordings). The oracle lives outside the repo (--oracle DIR, or
+# $IGNIS_IMAGE_ORACLE, local.mk.example): without it the case prints SKIP and passes, as the attention's
 # qkv-probe case does, unless IGNIS_GPU_PROFILE=1, where it fails.
 add_test(NAME ignis_kernel_image_elementwise_rope_oracle_test
          COMMAND ignis_kernel_image_elementwise_test --cases rope-oracle)

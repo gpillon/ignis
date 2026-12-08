@@ -8,12 +8,13 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{
     bind_model_scope_27b_on_device, bind_text_scope_27b, materialize, CudaDevice, FrontendSet,
     MaterializationPlan, ModelScope, ObjectHandle, Reader, Residence,
 };
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
 use ignis_core::model_load::load_qwen38_27b;
@@ -21,7 +22,7 @@ use ignis_core::seq::{SeqPool, SeqPoolBudget};
 use ignis_core::step::{capture_decode_graphs, decode_program_batch, prefill_program_span_logits, program_stats};
 use ignis_core::KvFormat;
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 /// `text/token_embedding`, W8G32 `[248320, 5120]`: 5,440 bytes a row.
 const TABLE_BYTES: u64 = 248_320 * 5_440;
 /// The `*_input_scale_divisor` scalars: bound host-side, never a descriptor
@@ -129,8 +130,8 @@ fn run(
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn the_host_mapped_token_embedding_computes_what_the_device_one_does() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

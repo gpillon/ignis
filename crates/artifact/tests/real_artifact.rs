@@ -9,7 +9,7 @@
 //!   3. `CudaDevice` upload (feature `cuda`, gated: `IGNIS_TEST_CUDA=1`; the
 //!      RTX 5090 is held by the reference runner — ADR 0006, do not run).
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{
     bind_model_scope_27b, bind_model_scope_27b_with, bind_text_scope_27b, dflash2_scope_27b,
@@ -17,22 +17,23 @@ use ignis_artifact::{
     MaterializationPlan, ModelScope, VisionResidency, NumericFormat, Object, OUT_OF_SCOPE_TEXT_NAMES, Reader,
     StorageLayout, bind_model_scope_27b_on_device, Residence, vision_host_mapped_bytes,
 };
+use ignis_artifact::machine_path;
 #[cfg(feature = "cuda")]
 use ignis_artifact::CudaDevice;
 
 /// The fork-local model cache (the artifact the reference `ninfer-serve` loaded).
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 
 /// Open the real artifact, or `None` (with a skip note) when it is absent.
 fn open_or_skip() -> Option<Reader> {
-    let path = Path::new(ARTIFACT);
+    let path = &artifact();
     if !path.exists() {
-        eprintln!("skip: {ARTIFACT} does not exist");
+        eprintln!("skip: {} does not exist", artifact().display());
         return None;
     }
     Some(
         Reader::open(path)
-            .unwrap_or_else(|e| panic!("open {ARTIFACT}: {e}")),
+            .unwrap_or_else(|e| panic!("open {}: {e}", artifact().display())),
     )
 }
 

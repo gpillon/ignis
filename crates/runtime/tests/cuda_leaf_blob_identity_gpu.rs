@@ -42,10 +42,11 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ignis_artifact::{CudaDevice, FrontendSet, Reader, bind_text_scope_27b, materialize};
+use ignis_artifact::machine_path;
 use ignis_core::gpu_profile;
 use ignis_core::seq::snapshot_format_version;
 use ignis_core::{
@@ -55,7 +56,7 @@ use ignis_core::{
 };
 use ignis_runtime::{CudaLeaf, CudaLeafConfig, Model, RuntimeCompute, auto_kv_pool_bytes};
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MAX_CONTEXT: u32 = 1024;
 /// Decoded either side of the eviction. Enough that a sequence restored from
 /// the wrong bytes would have shown by the end.
@@ -64,8 +65,8 @@ const GENERATED: usize = 6;
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn a_real_load_names_itself_and_refuses_a_blob_from_any_other() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

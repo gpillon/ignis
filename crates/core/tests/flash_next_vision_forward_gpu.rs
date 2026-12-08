@@ -42,8 +42,8 @@
 //! cargo test -p ignis-core --features cuda --test flash_next_vision_forward_gpu -- --ignored --nocapture --test-threads=1
 //! ```
 //!
-//! Machine-local: `F:/ai/models/Qwen3.8-Flash-Next-ignis/` (or
-//! `IGNIS_FLASH_NEXT_DIR`), its `references/long8192/tokens.u32` the prompt.
+//! Machine-local: the directory
+//! `IGNIS_FLASH_NEXT_DIR` names, its `references/long8192/tokens.u32` the prompt.
 //! Explicit GPU profile (ADR 0006): outside `IGNIS_GPU_PROFILE=1` a missing
 //! artifact or GPU is a skip, under it a failure. Needs ~38 GB of free RAM
 //! for the pinned expert pool; each test loads the model once or twice, one
@@ -55,6 +55,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use ignis_artifact::flash_next::FlashNextGeometry;
+use ignis_artifact::machine_path;
 use ignis_artifact::vision::IMAGE_PAD_ID;
 use ignis_artifact::Reader;
 use ignis_core::compute::{ModelConfig, ModelFamily};
@@ -69,7 +70,6 @@ mod flash_next_program;
 
 use embedding_rows::embedding_rows;
 
-const MODEL_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
 /// Flash-Next's context; Qwen4-35B-A3B's is twice it (GitHub #827): with
 /// every expert on the card it has no staging ring, and its prefill scratch
 /// at 8,192 tokens and 128-token chunks holds no encode with the tower's
@@ -85,7 +85,7 @@ fn max_context() -> u32 {
 const CHUNK: u32 = 128;
 
 fn model_dir() -> PathBuf {
-    std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(MODEL_DIR), PathBuf::from)
+    machine_path("IGNIS_FLASH_NEXT_DIR")
 }
 
 /// The vision every vision load here takes: the context's envelope, the

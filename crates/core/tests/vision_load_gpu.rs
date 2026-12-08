@@ -16,9 +16,10 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{bind_model_scope_27b_with, materialize, text_scope_27b, CudaDevice, VisionResidency, Reader};
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
 use ignis_core::model_load::{load_qwen38_27b_with_options, model_scope};
@@ -29,7 +30,7 @@ use ignis_core::step::{encode_media, program_stats};
 use ignis_core::vision::vision_item_control;
 use ignis_core::{EmbeddingWidth, ExceptionWeights, KvFormat, Vision, VISION_OBJECTS};
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 
 /// GitHub #178: beside the reservation, a vision load stages its decode
 /// rounds' rotation positions (`position + rope_delta`) in a model-owned
@@ -49,11 +50,11 @@ const DECODE_ROPE_STAGING_BYTES: u64 = 4 * 8;
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn a_vision_load_binds_the_tower_and_reserves_its_workspace_and_a_plain_load_reports_todays() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("the real artifact is absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("the real artifact is absent: {}", path.display())) {
         return;
     }
-    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {ARTIFACT}: {e}"));
+    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", artifact().display()));
     // The tower on the device (ADR 0075's `device`, today's load): every load
     // below takes this residency, and the scope is bound from it.
     let vision = Vision::default().with_residency(VisionResidency::Device);

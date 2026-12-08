@@ -30,9 +30,10 @@
 #[path = "support/snapshot_blob.rs"]
 mod snapshot_blob;
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use ignis_artifact::{bind_model_scope_27b, materialize, CudaDevice, DraftModule, FrontendSet, Reader};
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::dflash2_readout;
 use ignis_core::gpu_profile;
@@ -43,7 +44,7 @@ use ignis_core::{KvFormat, Speculation, SpeculativeBackend};
 
 use snapshot_blob::{read_u64, section, PROGRESS_DRAFTER_FRONTIER, SECTION_DFLASH_WINDOW, SECTION_PROGRESS};
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MAX_CONTEXT: u32 = 4096;
 /// The load's prefill chunk: every job below spans several, and the ones the
 /// floor cuts into start mid-chunk.
@@ -276,8 +277,8 @@ fn repeated(sentence: &[i32], tokens: u32) -> Vec<i32> {
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn the_drafter_floor_leaves_every_retained_window_as_today() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     assert_eq!(snapshot_format_version(), 6, "this test reads the version-6 blob layout");

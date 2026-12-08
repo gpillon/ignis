@@ -440,7 +440,7 @@ def main():
     for p in (r, y):
         p.add_argument("--size", required=True, choices=("1.7B", "0.6B"))
         p.add_argument("--hf-dir", required=True)
-        p.add_argument("--study", required=True, help="H:/speech-study: the FLEURS clips and the dictations")
+        p.add_argument("--study", required=True, help="the study disk (IGNIS_SPEECH_STUDY): the FLEURS clips and the dictations")
         p.add_argument("--out", required=True, help="crates/speech/tests/fixtures/oracle")
     r.add_argument("--private-out", required=True, help="where the dictations' records go, outside the repo")
     y.add_argument("--variant", required=True)

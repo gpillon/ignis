@@ -18,18 +18,18 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ignis_artifact::packer::ARTIFACT_FILE_NAME;
+use ignis_artifact::machine_path;
 use ignis_artifact::{bind_text_scope_27b, materialize, CudaDevice, Reader};
 use ignis_core::flash_next::EngineOptions;
 use ignis_core::gpu_profile;
 use ignis_core::{Compute, DecodeJob, DecodeOutcome, DecodeParams, FinishReason, PrefillJob, TokenId};
 use ignis_runtime::{CudaLeaf, CudaLeafConfig, FlashNextLeaf, Model, RuntimeCompute};
 
-const ARTIFACT_27B: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
-const FLASH_NEXT_DIR: &str = "F:/ai/models/Qwen3.8-Flash-Next-ignis";
+fn artifact_27b() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 /// The stop id the `Compute` adapter is built with (its EOS), and the close.
 const STOP: TokenId = 9_001;
 const CLOSE: TokenId = 9_002;
@@ -133,8 +133,8 @@ fn the_redirect_holds(compute: &dyn Compute, label: &str) {
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn the_27b_leaf_redirects_a_stop_drawn_inside_the_reasoning() {
-    let path = Path::new(ARTIFACT_27B);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT_27B}")) {
+    let path = &artifact_27b();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));
@@ -165,7 +165,7 @@ fn the_27b_leaf_redirects_a_stop_drawn_inside_the_reasoning() {
 #[test]
 #[ignore = "GPU profile only: the real Flash-Next artifact"]
 fn the_flash_next_leaf_redirects_a_stop_drawn_inside_the_reasoning() {
-    let dir = std::env::var_os("IGNIS_FLASH_NEXT_DIR").map_or_else(|| PathBuf::from(FLASH_NEXT_DIR), PathBuf::from);
+    let dir = machine_path("IGNIS_FLASH_NEXT_DIR");
     let path = dir.join(ARTIFACT_FILE_NAME);
     if !path.exists() {
         gpu_profile::skip_or_fail(&format!("no Flash-Next artifact at {}", path.display()));

@@ -12,7 +12,8 @@
 # lock to the server and a stop, a failed start or a failed hand-over frees it, that a start's
 # guard runs under its hold, that a run can refuse at once and skip the guard (make watch), and
 # the profile's stages and named tests under it, a failing one's exit code its own, the
-# profile's builds before it (#710), each named test in the targets that define it, and the
+# profile's builds before it (#710), a machine path its tests read and the run lacks ending it
+# before both (#894), each named test in the targets that define it, and the
 # per-binary summary the profile makes of a run's output. TEMP, TMP
 # and IGNIS_GPU_LOCK_DIR point under a temporary directory it removes, so the profile's marker
 # and the machine's lock are never read or written; no stand-in carries a name the guards look
@@ -43,11 +44,15 @@ Copy-Item "$Repo\mk\windows\gpu.ps1", "$Repo\mk\windows\gpulock.ps1", "$Repo\mk\
 # A hand-over that fails, in the copy alone: with STUB_MOVE_FAILS set, Move-GpuLock throws.
 Add-Content -Path "$tree\mk\windows\gpulock.ps1" -Encoding ascii -Value "`nif (`$env:STUB_MOVE_FAILS) { function Move-GpuLock { throw 'stand-in: the hand-over failed' } }"
 Set-Content -Path "$tree\web\node_modules\vite\bin\vite.js" -Value '' -Encoding ascii
+# A stand-in list of the machine paths the profile's tests read (#894): one name, set below
+# for every run but the ones that unset it.
+Set-Content -Path "$tree\mk\gpu-profile-paths.txt" -Encoding ascii -Value @('# the stand-in', 'IGNIS_SELFTEST_MODEL')
 
 $env:TEMP = "$tmp\tmp"
 $env:TMP = "$tmp\tmp"
 $env:IGNIS_GPU_LOCK_DIR = "$tmp\lock"
 $env:STUB_DIR = $state
+$env:IGNIS_SELFTEST_MODEL = "$tmp\model"
 $env:PATH = "$bin;$env:PATH"
 foreach ($name in @('IGNIS_GPU_CARD', 'IGNIS_MK_FORCE', 'IGNIS_GPU_PROFILE', 'IGNIS_MK_GPU_LOCK', 'IGNIS_MK_GPU_GUARD', 'IGNIS_MK_GPU_THRESHOLD_MIB', 'STUB_MOVE_FAILS')) {
     Remove-Item "Env:\$name" -ErrorAction SilentlyContinue
@@ -538,6 +543,14 @@ try {
             $calls[2] -eq "$core -- --list --ignored --exact a_gpu_test b_gpu_test $on" -and
             $calls[3] -eq "$server -- --list --ignored --exact a_gpu_test b_gpu_test $on" -and
             $calls[4] -eq "$core $exact a_gpu_test $on" -and $calls[5] -eq "$server $exact b_gpu_test $on") "profile, two tests in their own targets: the calls are not as expected:`n$($calls -join "`n")"
+        # #894: a named test's run needs the machine paths its targets name, and only those.
+        Invoke-Profile @('-Test', 'a_gpu_test,b_gpu_test') @{ STUB_LISTED = 'a_gpu_test,b_gpu_test'; IGNIS_SELFTEST_MODEL = '' }
+        Assert-Code "profile, two tests whose targets name no machine path, none set" 0
+        Add-Content -Path "$tree\crates\core\tests\named_gpu.rs" -Encoding ascii -Value '// reads IGNIS_SELFTEST_MODEL'
+        Invoke-Profile @('-Test', 'a_gpu_test,b_gpu_test') @{ STUB_LISTED = 'a_gpu_test,b_gpu_test'; IGNIS_SELFTEST_MODEL = '' }
+        Assert-Code "profile, a named test's target names a machine path unset" 1
+        Assert-Says "profile, a named test's target names a machine path unset" "IGNIS_SELFTEST_MODEL"
+        Assert-That ($calls.Count -eq 0 -and -not (Test-Path $Lock)) "profile, a named test's target names a machine path unset: it built or took the lock:`n$($calls -join "`n")"
         Remove-Item -Recurse -Force "$tree\crates"
 
         Invoke-Profile @('-Test', 'a_gpu_test,b_gpu_test') @{ STUB_LISTED = 'a_gpu_test' }
@@ -551,6 +564,13 @@ try {
         Assert-That ($code -eq 5 -and $calls.Count -eq 3) "profile, the first named test fails: exit $code, not the test's 5, calls:`n$($calls -join "`n")"
         Assert-That (-not (Test-Path $Lock) -and -not (Test-Path $Marker)) "profile, a failed test: the lock or the marker outlived the run"
     }
+
+    # #894: a machine path the run's tests read, unset, ends the run before the builds and the
+    # lock, naming it.
+    Invoke-Profile @() @{ IGNIS_SELFTEST_MODEL = '' }
+    Assert-Code "profile, a machine path unset" 1
+    Assert-Says "profile, a machine path unset" "IGNIS_SELFTEST_MODEL"
+    Assert-That ($calls.Count -eq 0 -and -not (Test-Path "$state\lock-seen.json") -and -not (Test-Path $Lock)) "profile, a machine path unset: it built or took the lock:`n$($calls -join "`n")"
 
     # #710: a build that fails ends the run with its own code before the lock.
     Invoke-Profile @() @{ STUB_BUILD_RC = '7' }

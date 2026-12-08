@@ -39,9 +39,10 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use ignis_artifact::{CudaDevice, FrontendSet, Reader, bind_text_scope_27b, materialize};
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
 use ignis_core::model_load::load_qwen38_27b;
@@ -57,7 +58,7 @@ use ignis_server::artifact_template::ArtifactTemplateProvider;
 use ignis_server::template::{ChatMessage, TemplateProvider};
 use ignis_server::thinking::ThinkingOptions;
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 const MAX_CONTEXT: u32 = 512;
 /// The G1 window: the same `--first-n` the comparer defaults to.
 const FIRST_N: usize = 32;
@@ -95,13 +96,13 @@ fn argmax_lowest_id(logits: &[f32]) -> u32 {
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn teacher_forced_canary_agreement_meets_the_g1_floor() {
-    let path = Path::new(ARTIFACT);
+    let path = &artifact();
     if !path.exists()
-        && gpu_profile::skip_or_fail(&format!("the real artifact is absent: {ARTIFACT}"))
+        && gpu_profile::skip_or_fail(&format!("the real artifact is absent: {}", artifact().display()))
     {
         return;
     }
-    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {ARTIFACT}: {e}"));
+    let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", artifact().display()));
     let frontend = FrontendSet::from_reader(&reader).unwrap_or_else(|e| panic!("frontend: {e}"));
     let provider = ArtifactTemplateProvider::new(frontend);
     // GitHub #68: the oracle was recorded with thinking disabled -- the

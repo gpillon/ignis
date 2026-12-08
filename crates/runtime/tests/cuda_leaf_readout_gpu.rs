@@ -31,17 +31,18 @@
 
 #![cfg(feature = "cuda")]
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use ignis_artifact::{CudaDevice, FrontendSet, Reader, bind_text_scope_27b, materialize};
+use ignis_artifact::machine_path;
 use ignis_core::compute::ModelConfig;
 use ignis_core::decision::AnswerAlphabet;
 use ignis_core::gpu_profile;
 use ignis_core::{Compute, DecodeJob, DecodeParams, PrefillJob, RequestId};
 use ignis_runtime::{CudaLeaf, CudaLeafConfig, Model, RuntimeCompute};
 
-const ARTIFACT: &str = r"F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer";
+fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 
 /// A prompt whose next token is an answer letter, in the shape `/v1/decide`
 /// builds — the measured `DIRECT_SYSTEM` instruction plus the decision as
@@ -51,8 +52,8 @@ const DIRECT_SYSTEM: &str = "Apply the supplied criterion to the supplied eviden
 #[test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 fn a_readout_crosses_the_real_compute_seam() {
-    let path = Path::new(ARTIFACT);
-    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {ARTIFACT}")) {
+    let path = &artifact();
+    if !path.exists() && gpu_profile::skip_or_fail(&format!("artifact absent: {}", path.display())) {
         return;
     }
     let reader = Reader::open(path).unwrap_or_else(|e| panic!("open artifact: {e}"));

@@ -3,7 +3,7 @@
 Run from the repository root, on a free GPU (it imports exllamav3's CUDA extension), with the
 exllamav3 1.5.3 venv and TORCH_CUDA_ARCH_LIST unset:
 
-    F:/ai/ngram-venv/Scripts/python.exe kernel/tests/fixtures/trellis_dense/record.py
+    "$IGNIS_FLASH_NEXT_PYTHON" kernel/tests/fixtures/trellis_dense/record.py
 
 It writes, next to itself:
 
