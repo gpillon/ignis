@@ -16,7 +16,8 @@
 //   staged   GitHub #837: a prefill call's Staged walk (each tile's K/V copied while the tile
 //            before it computes) against the PerTile walk on the same call, bit for bit, from the
 //            pages, by position and by index, one split a row and several with the gate in the
-//            combine, lists of 0, 1, 31, 32, 33 and 100 tokens beside full ones; which walk a
+//            combine (Qwen4-35B-A3B splits no call past 8 rows: its split call is 8 rows, GitHub
+//            #891), lists of 0, 1, 31, 32, 33 and 100 tokens beside full ones; which walk a
 //            prefill, a decode and a verify call take;
 //   coded    position-coded pages (flash_next_sparse_test_common.h): with every weight exactly 1
 //            the output is exactly the listed positions' code histogram, so one wrong, missing or
@@ -208,6 +209,11 @@ int main() {
         check(sp::splits_for(g, rows, fn::kVerifyLaunchRows) == sp::splits_for(g, 1),
               "a verify call of " + std::to_string(rows) + " rows in launches splits a row unlike a one-row call");
       }
+      // GitHub #891: past them, a prefill call's rows one split each at any width, so a prompt row's bits
+      // do not depend on its chunk's width.
+      for (int rows = sp::kOneRowSplitRows + 1; rows <= 300; ++rows) {
+        check(sp::splits_for(g, rows) == 1, "a prefill call of " + std::to_string(rows) + " rows splits a row's list");
+      }
     } else {
       check(rows_moved > 0, "Flash-Next's split follows the rows until #826, and the check sees no row move");
       // Today's split counts on Flash-Next (512 CTAs over rows x 2 KV heads, at most 65 tiles; one past 127 rows).
@@ -225,7 +231,8 @@ int main() {
 
   // GitHub #837: a prefill call's rows walk their lists Staged and give the PerTile walk's bits: every source
   // a prefill reads (the pages on BF16 KV, by position on hq-e8-2b) and by list index, a call of one split a
-  // row (300 rows) and one of several with the output gate in the combine (50 rows), some rows' lists cut to
+  // row (300 rows) and one of several with the output gate in the combine (50 rows; 8 on Qwen4-35B-A3B,
+  // which splits no wider call, GitHub #891), some rows' lists cut to
   // 0, 1, 31, 32, 33 and 100 tokens so that empty, single, exact and partial tiles run beside full lists.
   {
     fn::Batch prefill, decode, verify;
@@ -303,7 +310,12 @@ int main() {
     };
     std::vector<uint16_t> gate(static_cast<size_t>(kMaxRows) * kQHeads * 2 * kHd);
     for (size_t i = 0; i < gate.size(); ++i) gate[i] = f32_to_bf16(hash_uniform(kQ + 7, i, 4.0F));
-    DeviceBytes d_gate(gate.size() * 2), walk_partials(sp::partial_bytes(g, 50));
+#ifdef IGNIS_TEST_QWEN4_35B_A3B
+    constexpr int kSplitRows = sp::kOneRowSplitRows;  // GitHub #891: no wider call splits
+#else
+    constexpr int kSplitRows = 50;
+#endif
+    DeviceBytes d_gate(gate.size() * 2), walk_partials(sp::partial_bytes(g, kSplitRows));
     upload(d_gate, gate);
     auto walk_on = [&](sp::Walk walk, const sp::KvSource &kv, bool gated) -> Enqueue {
       return [&, walk, kv, gated](const fn::Batch &b, const fn::Selection &sel, cudaStream_t s) {
@@ -312,13 +324,13 @@ int main() {
       };
     };
     int calls = 0;
-    for (int rows : {kMaxRows, 50}) {
+    for (int rows : {kMaxRows, kSplitRows}) {
       const Call c = call_of(rows);
       const bool split = sp::splits_for(g, rows) > 1;
-      check(split == (rows == 50), "the staged arm's 50-row call does not split, or its 300-row call does");
+      check(split == (rows == kSplitRows), "the staged arm's narrow call does not split, or its 300-row call does");
       DeviceBytes ik, iv;
-      const sp::KvSource index = rows == 50 ? by_index_of(c, ik, iv) : sp::KvSource{};
-      for (int source = 0; source < (rows == 50 ? 3 : 2); ++source) {
+      const sp::KvSource index = rows == kSplitRows ? by_index_of(c, ik, iv) : sp::KvSource{};
+      for (int source = 0; source < (rows == kSplitRows ? 3 : 2); ++source) {
         const sp::KvSource &kv = source == 0 ? paged : source == 1 ? by_position : index;
         const char *name = source == 0 ? "pages" : source == 1 ? "by position" : "by index";
         for (bool gated : {false, true}) {
