@@ -275,6 +275,11 @@ pub enum StorageLayout {
     /// Fixed-stride rows, each its codes then its scales: row `r` is one
     /// read at `r · stride` ([`row_interleaved_geometry`]).
     RowInterleavedV1,
+    /// An NVFP4 expert record (GitHub #845): `blockscale-k16-m128x4-v1`'s
+    /// bytes, then the FP32 weight scale the divisor was made from, then
+    /// zeros to a multiple of 256, so a layer's records sit back to back on
+    /// the residency's slot alignment.
+    BlockScaleK16M128x4ExpertV1,
 }
 
 impl StorageLayout {
@@ -286,6 +291,7 @@ impl StorageLayout {
             Self::RowScaleV1 => "row-scale-v1",
             Self::TrellisTile16V1 => "trellis-tile16-v1",
             Self::RowInterleavedV1 => "row-interleaved-v1",
+            Self::BlockScaleK16M128x4ExpertV1 => "blockscale-k16-m128x4-expert-v1",
         }
     }
 
@@ -297,6 +303,7 @@ impl StorageLayout {
             "row-scale-v1" => Self::RowScaleV1,
             "trellis-tile16-v1" => Self::TrellisTile16V1,
             "row-interleaved-v1" => Self::RowInterleavedV1,
+            "blockscale-k16-m128x4-expert-v1" => Self::BlockScaleK16M128x4ExpertV1,
             other => return Err(fail(format!("unknown tensor layout: {other}"))),
         })
     }
@@ -332,7 +339,8 @@ pub fn tensor_alignment(layout: StorageLayout) -> u64 {
         StorageLayout::ContiguousLeV1
         | StorageLayout::RowSplitK128V1
         | StorageLayout::BlockScaleK16M128x4V1
-        | StorageLayout::RowScaleV1 => TENSOR_ALIGNMENT,
+        | StorageLayout::RowScaleV1
+        | StorageLayout::BlockScaleK16M128x4ExpertV1 => TENSOR_ALIGNMENT,
     }
 }
 
@@ -492,6 +500,10 @@ pub fn tensor_encoded_size(
         StorageLayout::TrellisTile16V1 => Ok(trellis_geometry(format, shape)?.encoded_bytes),
         StorageLayout::RowInterleavedV1 => {
             Ok(row_interleaved_geometry(format, shape)?.encoded_bytes)
+        }
+        StorageLayout::BlockScaleK16M128x4ExpertV1 => {
+            let bytes = block_scale_geometry(format, shape)?.encoded_bytes;
+            align_up(checked_add(bytes, 4, "NVFP4 expert record bytes")?, TENSOR_ALIGNMENT, "NVFP4 expert record bytes")
         }
     }
 }
@@ -1616,6 +1628,25 @@ mod tests {
             );
         }
         assert_eq!(tensor_alignment(StorageLayout::TrellisTile16V1), 4096);
+    }
+
+    /// GitHub #845: an NVFP4 expert record is the 27B's NVFP4 layout and a
+    /// 4-byte scale, padded to 256 bytes, so a layer's records sit back to
+    /// back on 256-byte boundaries, the residency's slot alignment.
+    /// Qwen4-35B-A3B's two projections by hand: gate/up [1024, 2048] holds
+    /// 1,048,576 code bytes, 131,072 scale bytes, a 4-byte divisor and the
+    /// 4-byte scale (1,179,656), down [2048, 512] half of the planes (589,832).
+    #[test]
+    fn an_nvfp4_expert_record_is_the_nvfp4_layout_and_its_scale_padded_to_256_bytes() {
+        let layout = StorageLayout::BlockScaleK16M128x4ExpertV1;
+        assert_eq!(layout.name(), "blockscale-k16-m128x4-expert-v1");
+        assert_eq!(StorageLayout::parse(layout.name()).unwrap(), layout);
+        for (shape, record) in [([1024u64, 2048], 1_179_904u64), ([2048, 512], 590_080), ([128, 64], 4_864)] {
+            assert_eq!(tensor_encoded_size(layout, NumericFormat::Nvfp4, &shape).unwrap(), record, "{shape:?}");
+        }
+        assert_eq!(tensor_alignment(layout), 256);
+        assert!(tensor_encoded_size(layout, NumericFormat::Bf16, &[128, 64]).is_err());
+        assert!(tensor_encoded_size(layout, NumericFormat::Nvfp4, &[64, 64]).is_err(), "N must be a multiple of 128");
     }
 
     #[test]

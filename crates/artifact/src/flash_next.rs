@@ -34,6 +34,7 @@ mod config;
 pub mod dflash2;
 pub mod fixture;
 pub mod mtp;
+pub mod nvfp4;
 pub mod vision;
 
 /// The container identity's `model_id` for every Flash-Next artifact.
