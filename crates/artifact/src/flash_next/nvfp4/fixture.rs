@@ -1,0 +1,137 @@
+//! A reduced checkpoint in the published one's layout (GitHub #845), for
+//! tests: the routed experts of a model of `geometry`'s sizes as NVIDIA's
+//! Model Optimizer exports them, in two shards behind an index, with a dense
+//! tensor and the MTP head's fused BF16 experts beside them, which the
+//! converter never reads. The words are a fixed function of their place.
+//!
+//! Every name, type and shape is the published checkpoint's, at the reduced
+//! sizes: per expert and projection (`gate_proj`, `up_proj`, `down_proj`)
+//! `weight` (U8 `[rows, columns / 2]`), `weight_scale` (F8_E4M3
+//! `[rows, columns / 16]`), `weight_scale_2` and `input_scale` (F32, rank 0).
+//! Gate's and up's `weight_scale_2` are one value, and a layer's
+//! `input_scale`s are one value per projection kind (gate and up share one),
+//! as the published checkpoint's are.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use super::super::FlashNextGeometry;
+use crate::{fail, Result};
+
+/// The prefix of every routed expert tensor's name.
+pub const PREFIX: &str = "model.language_model.layers.";
+
+/// The checkpoint's three projections, with each one's `[rows, columns]`.
+pub fn projections(geometry: &FlashNextGeometry) -> [(&'static str, [u64; 2]); 3] {
+    let (hidden, intermediate) = (geometry.hidden, geometry.expert_intermediate);
+    [("gate_proj", [intermediate, hidden]), ("up_proj", [intermediate, hidden]), ("down_proj", [hidden, intermediate])]
+}
+
+/// A weight scale of the fixture's: one in three layers' experts get the
+/// published down projection's of layer 0, which no binary32 divisor's
+/// reciprocal is.
+pub fn weight_scale(layer: usize, expert: u64, projection: &str) -> f32 {
+    let bits = match (layer % 3, projection) {
+        (0, _) => 0x3BF5_5556 + (expert as u32 % 4) * 0x100,
+        (1, "down_proj") => 0x3A80_0000 + expert as u32 * 0x1234,
+        (_, _) => 0x3AD6_DB6E + expert as u32 * 0x777,
+    };
+    f32::from_bits(bits)
+}
+
+/// A layer's activation scales: gate/up's (gate's and up's), then down's.
+pub fn input_scales(layer: usize) -> [f32; 2] {
+    [f32::from_bits(0x3AD6_DB6E + layer as u32 * 0x31), f32::from_bits(0x3BF5_5556 + layer as u32 * 0x100)]
+}
+
+/// The packed codes of a projection's matrix: every byte value occurs.
+pub fn codes(layer: usize, expert: u64, projection: usize, rows: u64, columns: u64) -> Vec<u8> {
+    let seed = (layer as u64 * 131 + expert * 17 + projection as u64 * 7) % 256;
+    (0..rows * columns / 2).map(|at| ((at * 37 + seed + at / 61) % 256) as u8).collect()
+}
+
+/// The block scales of a projection's matrix, every one a nonnegative finite
+/// E4M3FN code (0x00..=0x7E).
+pub fn block_scales(layer: usize, expert: u64, projection: usize, rows: u64, columns: u64) -> Vec<u8> {
+    let seed = (layer as u64 * 13 + expert * 5 + projection as u64) % 127;
+    (0..rows * columns / 16).map(|at| ((at * 11 + seed) % 127) as u8).collect()
+}
+
+/// The reduced Qwen4-35B-A3B's expert sizes (its trellis fixture's): hidden
+/// 128, intermediate 128, 4 layers of 4 experts.
+pub fn reduced_geometry() -> FlashNextGeometry {
+    let mut geometry = FlashNextGeometry::qwen4_35b_a3b();
+    (geometry.layers, geometry.hidden, geometry.experts, geometry.expert_intermediate) = (4, 128, 4, 128);
+    geometry
+}
+
+/// Write the reduced checkpoint of `geometry`'s experts into `dir`, with
+/// `config` as its `config.json`: layers `0..layers / 2` in the first shard,
+/// the rest in the second, and the source record a download leaves
+/// ([`SOURCE`](super::convert::SOURCE)), of repository and revision
+/// `fixture`.
+pub fn write(dir: &Path, geometry: &FlashNextGeometry, config: &Value) -> Result<()> {
+    std::fs::create_dir_all(dir).map_err(|e| fail(format!("create {}: {e}", dir.display())))?;
+    let shards = ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"];
+    let mut tensors: [Vec<(String, &str, Vec<u64>, Vec<u8>)>; 2] = [Vec::new(), Vec::new()];
+    tensors[0].push(("model.language_model.embed_tokens.weight".into(), "BF16", vec![4, geometry.hidden], vec![0x3F; 8 * geometry.hidden as usize]));
+    for layer in 0..geometry.layers {
+        let shard = usize::from(layer >= geometry.layers / 2);
+        for expert in 0..geometry.experts {
+            for (at, (projection, [rows, columns])) in projections(geometry).into_iter().enumerate() {
+                let name = |what: &str| format!("{PREFIX}{layer}.mlp.experts.{expert}.{projection}.{what}");
+                let scale = weight_scale(layer, expert, if projection == "up_proj" { "gate_proj" } else { projection });
+                let input = input_scales(layer)[usize::from(projection == "down_proj")];
+                let list = &mut tensors[shard];
+                list.push((name("weight"), "U8", vec![rows, columns / 2], codes(layer, expert, at, rows, columns)));
+                list.push((name("weight_scale"), "F8_E4M3", vec![rows, columns / 16], block_scales(layer, expert, at, rows, columns)));
+                list.push((name("weight_scale_2"), "F32", vec![], scale.to_le_bytes().to_vec()));
+                list.push((name("input_scale"), "F32", vec![], input.to_le_bytes().to_vec()));
+            }
+        }
+    }
+    let (rows, columns) = (2 * geometry.expert_intermediate, geometry.hidden);
+    tensors[1].push(("mtp.layers.0.mlp.experts.gate_up_proj".into(), "BF16", vec![geometry.experts, rows, columns], vec![0; (2 * geometry.experts * rows * columns) as usize]));
+    let mut weight_map = BTreeMap::new();
+    let mut files = serde_json::Map::new();
+    for (shard, list) in shards.iter().zip(&tensors) {
+        let bytes = write_safetensors(&dir.join(shard), list)?;
+        let sha256: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        files.insert(shard.to_string(), json!({"bytes": bytes.len(), "sha256": sha256}));
+        for (name, ..) in list {
+            weight_map.insert(name.clone(), json!(shard));
+        }
+    }
+    let source = json!({"repository": "fixture", "revision": "fixture", "files": files});
+    let index = json!({"metadata": {"total_size": 0}, "weight_map": weight_map});
+    for (name, value) in [("model.safetensors.index.json", &index), ("config.json", config), (super::convert::SOURCE, &source)] {
+        std::fs::write(dir.join(name), value.to_string()).map_err(|e| fail(format!("write {name}: {e}")))?;
+    }
+    Ok(())
+}
+
+/// A safetensors file: the 8-byte length of its JSON header, the header
+/// padded with spaces to a multiple of 8, then the tensors' bytes. Returns
+/// the file's bytes.
+pub fn write_safetensors(path: &Path, tensors: &[(String, &str, Vec<u64>, Vec<u8>)]) -> Result<Vec<u8>> {
+    let mut header = serde_json::Map::new();
+    header.insert("__metadata__".into(), json!({"format": "pt"}));
+    let mut at = 0u64;
+    for (name, dtype, shape, data) in tensors {
+        let end = at + data.len() as u64;
+        header.insert(name.clone(), json!({"dtype": dtype, "shape": shape, "data_offsets": [at, end]}));
+        at = end;
+    }
+    let mut text = Value::Object(header).to_string().into_bytes();
+    text.resize(text.len().div_ceil(8) * 8, b' ');
+    let mut file = (text.len() as u64).to_le_bytes().to_vec();
+    file.extend_from_slice(&text);
+    for (.., data) in tensors {
+        file.extend_from_slice(data);
+    }
+    std::fs::write(path, &file).map_err(|e| fail(format!("write {}: {e}", path.display())))?;
+    Ok(file)
+}

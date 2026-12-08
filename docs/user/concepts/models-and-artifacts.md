@@ -34,6 +34,10 @@ A few facts about an artifact are read from the file, never configured:
   built-in catalog is NVFP4 (4-bit floating point with a scale per 16 values)
   with a few BF16 exception tensors; Flash-Next's experts are stored in a
   trellis code at 2 to 4 bits per expert projection, 2.5 on average.
+- **The expert format.** From 0.12.0 a mixture-of-experts file stores all its
+  routed experts in one expert format, trellis or NVFP4. A file with an expert in
+  any other format, or with experts in both, is refused at the start, naming
+  the expert.
 - **The identity of a retained state.** Retained prompt state carries the
   artifact's structural hash, so state captured under one artifact is never
   written into another
@@ -95,6 +99,18 @@ never converts the weights again:
 
 A piece is never smaller than the model's largest tensor, such as Flash-Next's
 n-gram table ([the format](../../formats/ignis-file.md)).
+
+From 0.12.0 `ignis-artifact-experts`, another command of the source tree, builds a
+Qwen4-35B-A3B file whose routed experts are NVFP4, from the published NVFP4
+checkpoint and the trellis file, which gives it everything else as it is. It
+needs no GPU, and that file is not in the catalog yet:
+
+| Command | What it does |
+|---|---|
+| `python -I tools/qwen4-nvfp4-experts/fetch.py --dest src` | lists the checkpoint's files at its pinned revision, stops at any it does not expect, then downloads its shards and JSON files and checks each shard's SHA-256 |
+| `convert --checkpoint src --base qwen4_35b_a3b.ignis --work work` | writes the experts as NVFP4 records, each layer checked against the checkpoint before it is done; a layer done already is kept |
+| `pack --base qwen4_35b_a3b.ignis --work work --weights-id <id> --date 2026-12-08 --smallest-card 32 --out qwen4_35b_a3b_nvfp4.ignis` | writes the file, then checks it as `check` does |
+| `check --base qwen4_35b_a3b.ignis --work work --file qwen4_35b_a3b_nvfp4.ignis` | reads both files whole: everything but the routed experts is the trellis file's, byte for byte, and every expert is the converted one |
 
 ## The families
 

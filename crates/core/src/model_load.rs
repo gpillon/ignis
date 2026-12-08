@@ -496,8 +496,9 @@ fn layout_code(layout: StorageLayout) -> i32 {
         StorageLayout::BlockScaleK16M128x4V1 => 2,
         StorageLayout::RowScaleV1 => 3,
         StorageLayout::TrellisTile16V1 => 64,
-        // Flash-Next's n-gram table is not bound by the 27B loader.
-        StorageLayout::RowInterleavedV1 => -1,
+        // Flash-Next's n-gram table and Qwen4-35B-A3B's NVFP4 expert records
+        // are not bound by the 27B loader.
+        StorageLayout::RowInterleavedV1 | StorageLayout::BlockScaleK16M128x4ExpertV1 => -1,
     }
 }
 
