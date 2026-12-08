@@ -55,7 +55,7 @@ pub fn lend_slots(request: &ExpertCacheRequest<'_>, lent_bytes: u64) -> Result<L
 /// `larger` less `now`, per class, trimmed to `bytes`.
 fn fit_slots(catalog: &ExpertCatalog, now: [u32; KClass::COUNT], larger: [u32; KClass::COUNT], bytes: u64) -> Lend {
     let mut lend = Lend { slots: std::array::from_fn(|c| larger[c].saturating_sub(now[c])) };
-    let slot = |c: usize| catalog.slot_bytes(KClass::ALL[c]);
+    let slot = |c: usize| catalog.slot_bytes_at(c);
     while lend.bytes(catalog) > bytes {
         let most = (0..KClass::COUNT)
             .filter(|&c| lend.slots[c] > 0)

@@ -12,12 +12,15 @@
 use std::sync::Arc;
 
 use crate::ngram_table::{NgramCounters, NgramCounts};
-use crate::residency::{KClass, LendingCounters, ResidencyCounters, ResidencyMirror};
+use crate::residency::{ClassSet, KClass, LendingCounters, ResidencyCounters, ResidencyMirror};
 
 /// One reading of a Flash-Next load's counters, each series on its own.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FlashNextCounters {
     pub residency: ResidencyCounters,
+    /// The classes of the load's experts, which the per-class arrays below
+    /// and the residency's are read by.
+    pub classes: ClassSet,
     /// The VRAM expert cache's LRU slots per K class: the split made at load,
     /// until rebalancing moves an extent from one class to another or the
     /// staging ring is lent (its slots counted while lent).
@@ -35,6 +38,7 @@ pub struct FlashNextCounters {
 /// Where a reader reads a Flash-Next load's counters.
 pub struct FlashNextCounterSource {
     residency: Arc<ResidencyMirror>,
+    classes: ClassSet,
     slots_capacity: [u32; KClass::COUNT],
     ngram: Arc<NgramCounts>,
 }
@@ -46,10 +50,13 @@ impl std::fmt::Debug for FlashNextCounterSource {
 }
 
 impl FlashNextCounterSource {
-    /// The mirror residency writes, the pools' capacity at load (the host
-    /// knows it from the plan), and the n-gram table's counts.
-    pub fn new(residency: Arc<ResidencyMirror>, slots_capacity: [u32; KClass::COUNT], ngram: Arc<NgramCounts>) -> Self {
-        Self { residency, slots_capacity, ngram }
+    /// The mirror residency writes, the classes of the load's experts, the
+    /// pools' capacity at load (the host knows it from the plan), and the
+    /// n-gram table's counts.
+    pub fn new(
+        residency: Arc<ResidencyMirror>, classes: ClassSet, slots_capacity: [u32; KClass::COUNT], ngram: Arc<NgramCounts>,
+    ) -> Self {
+        Self { residency, classes, slots_capacity, ngram }
     }
 
     /// What the device and the table last wrote: the capacity at load until
@@ -61,6 +68,7 @@ impl FlashNextCounterSource {
         let moved = transfers != 0 || lending.lends != 0;
         FlashNextCounters {
             residency: self.residency.counters(),
+            classes: self.classes,
             slots_capacity: if moved { self.residency.slots_capacity() } else { self.slots_capacity },
             slots_in_use: self.residency.slots_in_use(),
             transfers,
@@ -85,7 +93,7 @@ mod tests {
         let mirror = Arc::new(ResidencyMirror::new());
         let ngram = Arc::new(NgramCounts::default());
         let capacity = [40, 0, 0, 12, 40, 0, 6, 0];
-        let source = FlashNextCounterSource::new(Arc::clone(&mirror), capacity, Arc::clone(&ngram));
+        let source = FlashNextCounterSource::new(Arc::clone(&mirror), ClassSet::Trellis, capacity, Arc::clone(&ngram));
         assert_eq!(
             source.read(),
             FlashNextCounters { slots_capacity: capacity, ..FlashNextCounters::default() },
@@ -117,7 +125,7 @@ mod tests {
     fn a_lend_alone_shows_the_device_s_capacity_and_lending_s_totals() {
         let mirror = Arc::new(ResidencyMirror::new());
         let capacity = [40, 0, 0, 12, 40, 0, 6, 0];
-        let source = FlashNextCounterSource::new(Arc::clone(&mirror), capacity, Arc::new(NgramCounts::default()));
+        let source = FlashNextCounterSource::new(Arc::clone(&mirror), ClassSet::Trellis, capacity, Arc::new(NgramCounts::default()));
         // The device lent slots, no extent moved: its capacity, which counts them.
         let lent = [48, 0, 0, 14, 47, 0, 7, 0];
         mirror.store_capacity(&lent, 0);

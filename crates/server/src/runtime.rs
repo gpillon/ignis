@@ -1271,7 +1271,7 @@ pub fn log_flash_next_pinned_experts(
     use ignis_core::residency::KClass;
     let lru = pinned.lru_capacity(cache.capacity());
     let per_class = |slots: &[u32; KClass::COUNT]| {
-        KClass::ALL.iter().map(|c| format!("{} {}", c.as_str(), slots[c.index()])).collect::<Vec<_>>().join(", ")
+        cache.classes.classes().iter().map(|c| format!("{} {}", c.as_str(), slots[c.index()])).collect::<Vec<_>>().join(", ")
     };
     // hotpath-lint-allow: one line per model load.
     tracing::info!(
@@ -1330,7 +1330,7 @@ pub fn log_flash_next_expert_lend(
     let on = settings.is_some() && lend.is_some();
     let (after_rounds, extent_bytes) = settings.filter(|_| on).map_or((0, 0), |s| (s.after_rounds, s.extent_bytes));
     let per_class = |slots: &[u32; KClass::COUNT]| {
-        KClass::ALL.iter().map(|c| format!("{} {}", c.as_str(), slots[c.index()])).collect::<Vec<_>>().join(", ")
+        catalog.classes().iter().map(|c| format!("{} {}", c.as_str(), slots[c.index()])).collect::<Vec<_>>().join(", ")
     };
     // hotpath-lint-allow: one line per model load.
     tracing::info!(
@@ -4095,6 +4095,7 @@ mod tests {
             table_bytes: 0,
             expected_hit_rate: 0.6,
             below_floor: false,
+            classes: Default::default(),
         };
         let pinned = PinnedExperts {
             projections: Projection::ALL.map(|p| ProjectionId::new(7, 3, p)).to_vec(),

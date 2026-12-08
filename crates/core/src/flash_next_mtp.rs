@@ -12,6 +12,7 @@ use std::path::Path;
 use ignis_artifact::flash_next::{mtp, FlashNextGeometry};
 use ignis_artifact::{materialize, CudaDevice, MaterializedArtifact, Reader};
 
+use crate::expert_format::slot_tag;
 use crate::model_load::{ffi, mtp_bound_tensors};
 
 /// The head's companion, bound and on the device. The model that loads it
@@ -42,7 +43,7 @@ impl MtpHead {
             .iter()
             .map(|expert| {
                 let view = artifact.device_view(expert.handle).map_err(|e| e.to_string())?;
-                Ok(ffi::IgnisMoeSlot { record: view.base as *const c_void, k2: u32::from(expert.k.k2()), reserved: 0 })
+                Ok(ffi::IgnisMoeSlot { record: view.base as *const c_void, k2: u32::from(slot_tag(expert.format)), reserved: 0 })
             })
             .collect::<Result<Vec<_>, String>>()?;
         Ok(Self { _names: names, tensors, slots, plan, artifact, device })

@@ -191,7 +191,7 @@ pub enum Admission {
 /// The pools' shape: slots per class and the lookahead widths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PolicyConfig {
-    /// Slots per class, indexed like [`KClass::ALL`].
+    /// Slots per class, indexed by class slot ([`KClass::index`]).
     pub capacity: [u32; KClass::COUNT],
     /// Experts taken from the top of each lane's lookahead ranking.
     pub prefetch_width: usize,
@@ -311,7 +311,7 @@ pub struct Transfer {
 /// documentation): the LRU slots per class it is cut into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Lend {
-    /// Indexed like [`KClass::ALL`].
+    /// Indexed by class slot ([`KClass::index`]).
     pub slots: [u32; KClass::COUNT],
 }
 
@@ -323,7 +323,7 @@ impl Lend {
 
     /// The bytes its slots hold over `catalog`.
     pub fn bytes(&self, catalog: &ExpertCatalog) -> u64 {
-        self.slots.iter().zip(KClass::ALL).map(|(&s, c)| u64::from(s) * catalog.slot_bytes(c)).sum()
+        self.slots.iter().enumerate().map(|(c, &s)| u64::from(s) * catalog.slot_bytes_at(c)).sum()
     }
 }
 
@@ -582,7 +582,7 @@ impl ResidencyModel {
         &self.config
     }
 
-    /// LRU slots per class now, indexed like [`KClass::ALL`]: the config's
+    /// LRU slots per class now, indexed by class slot ([`KClass::index`]): the config's
     /// capacity until a rebalance moves an extent.
     pub fn capacity(&self) -> [u32; KClass::COUNT] {
         self.capacity
@@ -610,7 +610,7 @@ impl ResidencyModel {
     pub fn set_rebalance(&mut self, settings: Rebalance) -> Result<(), String> {
         settings.validate()?;
         let extents = std::array::from_fn(|c| {
-            let slot = self.catalog.slot_bytes(KClass::ALL[c]);
+            let slot = self.catalog.slot_bytes_at(c);
             initial_extents(self.capacity[c], slot, settings.extent_bytes)
         });
         self.rebalancing = Some(Rebalancing {
@@ -622,7 +622,7 @@ impl ResidencyModel {
             ghost: vec![None; self.resident.entries.len()],
             evict_count: [0; KClass::COUNT],
             window: std::array::from_fn(|c| {
-                slots_per_extent(settings.extent_bytes, self.catalog.slot_bytes(KClass::ALL[c]))
+                slots_per_extent(settings.extent_bytes, self.catalog.slot_bytes_at(c))
             }),
             ghost_hits: [0; KClass::COUNT],
         });
@@ -731,7 +731,7 @@ impl ResidencyModel {
         }
     }
 
-    /// Resident projections per class, indexed like [`KClass::ALL`].
+    /// Resident projections per class, indexed by class slot ([`KClass::index`]).
     pub fn occupancy(&self) -> [u32; KClass::COUNT] {
         std::array::from_fn(|i| self.lru[i].len() as u32)
     }
@@ -757,7 +757,7 @@ impl ResidencyModel {
         self.staged.len()
     }
 
-    /// Pinned projections per class, indexed like [`KClass::ALL`]: the
+    /// Pinned projections per class, indexed by class slot ([`KClass::index`]): the
     /// slots each class's pool holds past the LRU's capacity.
     pub fn pinned_counts(&self) -> [u32; KClass::COUNT] {
         self.pinned_counts
@@ -980,7 +980,7 @@ impl ResidencyModel {
                 held[self.catalog.class_of(id).index()] += 1;
             }
         }
-        for class in KClass::ALL {
+        for &class in self.catalog.classes() {
             let i = class.index();
             let usable = self.capacity[i].saturating_sub(held[i]);
             if need[i] > usable {
@@ -1039,12 +1039,12 @@ impl ResidencyModel {
         let ghosts = std::mem::take(&mut r.ghost_hits);
         let settings = r.settings;
         let cost: [u64; KClass::COUNT] =
-            std::array::from_fn(|c| ghosts[c].saturating_mul(self.catalog.slot_bytes(KClass::ALL[c])));
+            std::array::from_fn(|c| ghosts[c].saturating_mul(self.catalog.slot_bytes_at(c)));
         let r = self.rebalancing.as_ref()?;
         let to = (0..KClass::COUNT)
             .filter(|&c| cost[c] > 0 && self.capacity[c] < r.max_slots[c])
             .max_by_key(|&c| (cost[c], std::cmp::Reverse(c)))?;
-        let to_slot = self.catalog.slot_bytes(KClass::ALL[to]);
+        let to_slot = self.catalog.slot_bytes_at(to);
         let room = r.max_slots[to] - self.capacity[to];
         let gives = |e: &Extent| ((e.bytes / to_slot).min(u64::from(room))) as u32;
         // Each class that could give: its best extent for the recipient. Its
@@ -1086,8 +1086,8 @@ impl ResidencyModel {
         r.extents[to].push(Extent { bytes: extent.bytes, slots: to_slots });
         r.transfers += 1;
         Some(Transfer {
-            from: KClass::ALL[from],
-            to: KClass::ALL[to],
+            from: self.catalog.class_set().class_at(from).expect("a donor's slot holds its class"),
+            to: self.catalog.class_set().class_at(to).expect("a recipient's slot holds its class"),
             bytes: extent.bytes,
             from_slots: extent.slots,
             to_slots,

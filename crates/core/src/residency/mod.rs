@@ -6,7 +6,8 @@
 //!
 //! The CPU side, with no device code:
 //! - [`class`]: the unit residency moves (one expert projection) and its
-//!   eight K classes;
+//!   classes, a projection in one expert format (trellis's eight K classes,
+//!   NVFP4's two), in eight class slots;
 //! - [`policy`]: the replacement policy as a deterministic, trace-driven
 //!   model — the contract the GPU implementation is tested against;
 //! - [`plan`]: the host plan and residency's VRAM plan lines (ADR 0030),
@@ -31,11 +32,11 @@
 //! - **Host pool:** one `cudaHostAlloc(Mapped | Portable)` of
 //!   [`ExpertCatalog::total_bytes`], filled at load layer by layer from the
 //!   artifact's expert index (offset per (layer, expert, projection)).
-//! - **Device, reserved at load as [`ExpertCachePlan`]'s lines:** the eight
-//!   class pools; the prefill staging ring (none on a device-only load, which
+//! - **Device, reserved at load as [`ExpertCachePlan`]'s lines:** the
+//!   class pools, one per class slot; the prefill staging ring (none on a device-only load, which
 //!   never stages: [`staging_ring_bytes_for`]); the tables — per projection its
 //!   slot-table entry (`crate::moe::MoeSlot`, 16 bytes: device address and
-//!   `k2`, a layer's table indexed `expert · 2 + projection`, what spec 02's
+//!   its format's tag, `k2`, a layer's table indexed `expert · 2 + projection`, what spec 02's
 //!   expert kernels read) and its slot (or none), per slot its owner key and
 //!   stamp, and the clock.
 //! - **A non-resident projection's entry is always `MoeSlot::ABSENT`** (a
@@ -103,7 +104,7 @@ pub mod load;
 pub mod plan;
 pub mod policy;
 
-pub use class::{CatalogMismatch, ExpertCatalog, KBits, KClass, Projection, ProjectionId};
+pub use class::{CatalogMismatch, ClassSet, ExpertCatalog, KBits, KClass, Projection, ProjectionId};
 pub use host_memory::available_physical_bytes;
 pub use counters::{LendingCounters, ResidencyCounters, ResidencyMirror};
 pub use plan::{

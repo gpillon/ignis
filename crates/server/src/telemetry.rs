@@ -1095,7 +1095,9 @@ impl Telemetry {
         if reading.transfers == self.logged_transfers {
             return;
         }
-        let slots = ignis_core::residency::KClass::ALL
+        let slots = reading
+            .classes
+            .classes()
             .iter()
             .map(|c| format!("{} {}", c.as_str(), reading.slots_capacity[c.index()]))
             .collect::<Vec<_>>()
@@ -1549,7 +1551,7 @@ mod tests {
         // the n-gram table write; nothing is asked of the model thread.
         use ignis_core::flash_next_counters::FlashNextCounterSource;
         use ignis_core::ngram_table::NgramCounts;
-        use ignis_core::residency::{ResidencyCounters, ResidencyMirror};
+        use ignis_core::residency::{ClassSet, ResidencyCounters, ResidencyMirror};
 
         let metrics = Arc::new(Metrics::new());
         let mut telemetry = telemetry();
@@ -1558,7 +1560,7 @@ mod tests {
         let mirror = Arc::new(ResidencyMirror::new());
         let ngram = Arc::new(NgramCounts::default());
         let capacity = [8, 0, 0, 0, 0, 0, 0, 0];
-        let source = FlashNextCounterSource::new(Arc::clone(&mirror), capacity, Arc::clone(&ngram));
+        let source = FlashNextCounterSource::new(Arc::clone(&mirror), ClassSet::Trellis, capacity, Arc::clone(&ngram));
         telemetry.with_counter_source(Some(Arc::new(source)));
         // The capacity before the first step.
         let installed = metrics.render();
@@ -1587,14 +1589,14 @@ mod tests {
     fn a_rebalance_moves_the_capacity_gauge_and_is_logged_once() {
         use ignis_core::flash_next_counters::FlashNextCounterSource;
         use ignis_core::ngram_table::NgramCounts;
-        use ignis_core::residency::ResidencyMirror;
+        use ignis_core::residency::{ClassSet, ResidencyMirror};
 
         let metrics = Arc::new(Metrics::new());
         let mut telemetry = telemetry();
         telemetry.with_metrics(Arc::clone(&metrics));
         let mirror = Arc::new(ResidencyMirror::new());
         let capacity = [8, 0, 0, 4, 0, 0, 0, 0];
-        let source = FlashNextCounterSource::new(Arc::clone(&mirror), capacity, Arc::new(NgramCounts::default()));
+        let source = FlashNextCounterSource::new(Arc::clone(&mirror), ClassSet::Trellis, capacity, Arc::new(NgramCounts::default()));
         let events = capture_events(|| {
             telemetry.with_counter_source(Some(Arc::new(source)));
             telemetry.emit_interval(Occupancy::default());
@@ -1622,13 +1624,13 @@ mod tests {
     fn a_lend_and_a_hand_back_are_logged_once_each_and_projected() {
         use ignis_core::flash_next_counters::FlashNextCounterSource;
         use ignis_core::ngram_table::NgramCounts;
-        use ignis_core::residency::{LendingCounters, ResidencyMirror};
+        use ignis_core::residency::{ClassSet, LendingCounters, ResidencyMirror};
 
         let metrics = Arc::new(Metrics::new());
         let mut telemetry = telemetry();
         telemetry.with_metrics(Arc::clone(&metrics));
         let mirror = Arc::new(ResidencyMirror::new());
-        let source = FlashNextCounterSource::new(Arc::clone(&mirror), [8, 0, 0, 4, 0, 0, 0, 0], Arc::new(NgramCounts::default()));
+        let source = FlashNextCounterSource::new(Arc::clone(&mirror), ClassSet::Trellis, [8, 0, 0, 4, 0, 0, 0, 0], Arc::new(NgramCounts::default()));
         let lent = LendingCounters { lent_bytes: 4 << 20, lends: 1, ..LendingCounters::default() };
         let back = LendingCounters { lent_bytes: 0, hand_backs: 1, hand_back_evicted: 9, relocated_bytes: 3 << 20, ..lent };
         let events = capture_events(|| {

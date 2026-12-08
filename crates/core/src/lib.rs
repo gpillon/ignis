@@ -57,6 +57,9 @@ pub mod disk;
 pub mod draft_length;
 // GitHub #829: a model's draft vocabulary, the rows its drafting head scores.
 pub mod draft_vocab;
+// GitHub #846: the expert format where the leaf meets it, a slot's tag and
+// the kernel entries a slot table runs on.
+pub mod expert_format;
 #[cfg(feature = "cuda")]
 pub mod flash_next;
 #[cfg(feature = "cuda")]
