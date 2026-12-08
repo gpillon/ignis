@@ -25,6 +25,10 @@
 #   ... -SkipCargoTests          # skip the cargo builds and stages (kernel leaf only)
 #   ... -Test a_test,b_test      # only these #[ignore]d tests, in place of the stages
 #   ... -WaitSeconds 900         # how long to wait for the GPU lock (default 900)
+#   ... -Quick [-Base main] [-Skip a,b] [-DryRun]
+#                                # the quick tier, chosen by the diff's areas (#892)
+#   ... -Minimal [-Base main] [-Skip a,b] [-DryRun]
+#                                # the minimal tier: one representative per touched area
 #
 # The builds come first, before the lock (#710): the kernel leaf with its op
 # tests' executables and every test binary the run will start, each a stage
@@ -49,6 +53,27 @@
 # as before. One listing checks that every name resolves (a name that matches
 # nothing would otherwise pass with no test run), under the lock; then each
 # runs alone, as stage 3 runs, its wall time reported like a stage's.
+#
+# -Quick: the quick tier (#892), for a spec's gates before its last one
+# (docs/agents/testing.md, "The quick tier"). crates/gpu-plan's `gpu-plan`
+# reads the diff against -Base's merge base (the working tree's changes and
+# untracked files included) and mk/gpu-tests.txt, and prints the plan: the
+# quick test files whose areas the diff touches and the canaries, as one
+# `run <package> <binary>...` line per package, and the op tests to run, as
+# `ctest none`, `ctest all` or `ctest <regex>`, under `#` lines that say why.
+# -Skip names test files a gate already ran on this tree, by binary or path.
+# The builds come first, as below: the kernel leaf when CTest runs, and each
+# package's test binaries; under the lock, CTest, the CPU oracle when the plan
+# names it, and each package's binaries serialized as stage 3 runs, every one
+# run however an earlier one ended and the stage failing with the first
+# failure's code. -DryRun prints the plan and the commands and leaves before
+# any build, the lock and the preflight: it touches no GPU.
+#
+# -Minimal: the minimal tier (#892), run as -Quick runs, from `gpu-plan
+# --minimal`'s plan: the canaries, one representative per area the diff
+# touches (every area's for a path no area claims), the quick files the diff
+# changes, and CTest's prefixes of the touched kernel areas, a smoke set in
+# place of every op test (docs/agents/testing.md, "The quick tier").
 #
 # Three stages, each timed and reported at the end (GitHub #135):
 #   1. kernel/build.ps1 -Test          the leaf's own op tests (CTest)
@@ -83,7 +108,12 @@ param(
     [switch]$SkipKernelBuild,
     [switch]$SkipCargoTests,
     [string[]]$Test = @(),
-    [int]$WaitSeconds = 900
+    [int]$WaitSeconds = 900,
+    [switch]$Quick,
+    [switch]$Minimal,
+    [string]$Base = "main",
+    [string[]]$Skip = @(),
+    [switch]$DryRun
 )
 
 $ErrorActionPreference = "Stop"
@@ -328,11 +358,98 @@ function Get-MissingMachinePaths($Files) {
 }
 
 $Test = @($Test | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
-$What = if ($Test.Count -gt 0) { "gpu-profile -Test $($Test -join ',')" } else { "gpu-profile" }
+$Skip = @($Skip | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+if ($Quick -and $Minimal) {
+    Write-Error "GPU profile: -Quick and -Minimal are two tiers: pass one." -ErrorAction Continue
+    exit 2
+}
+# The minimal tier runs as the quick one does, from its own plan.
+$Tier = if ($Minimal) { 'minimal' } else { 'quick' }
+if ($Minimal) { $Quick = $true }
+if ($Quick -and $Test.Count -gt 0) {
+    Write-Error "GPU profile: -$Tier and -Test are two modes: pass one." -ErrorAction Continue
+    exit 2
+}
+if (-not $Quick -and ($DryRun -or $Skip.Count -gt 0)) {
+    Write-Error "GPU profile: -DryRun and -Skip belong to -Quick or -Minimal." -ErrorAction Continue
+    exit 2
+}
+$What = if ($Test.Count -gt 0) { "gpu-profile -Test $($Test -join ',')" } elseif ($Minimal) { "gpu-profile -Minimal -Base $Base" } elseif ($Quick) { "gpu-profile -Quick -Base $Base" } else { "gpu-profile" }
 $Hold = $null
+
+# -Quick's plan (#892), read into the commands the run makes, which -DryRun
+# prints: the builds before the lock, then CTest's arguments (or $null), the
+# CPU oracle's when the plan names its binary, and one serialized run per
+# package, each with stage 3's flags and skips, then one per narrowed file
+# under its env (K=V pairs, set for that run alone).
+function Get-QuickPlan {
+    $planArguments = @('--base', $Base)
+    if ($Minimal) { $planArguments = @('--minimal') + $planArguments }
+    if ($Skip.Count -gt 0) { $planArguments += @('--skip', ($Skip -join ',')) }
+    $text = @(& cargo run --quiet -p ignis-gpu-plan --bin gpu-plan -- @planArguments)
+    if ($LASTEXITCODE -ne 0) { FailWithCode "the $Tier tier's plan (gpu-plan)" $LASTEXITCODE }
+    $plan = [pscustomobject]@{ Text = $text; Kernel = $false; Ctest = $null; Oracle = $false; Builds = @(); Runs = @() }
+    $skips = @("--skip", $CpuOracleTest)
+    foreach ($leg in $NotGpuLegs) { $skips += @("--skip", $leg) }
+    foreach ($line in $text) {
+        if ($line -eq '' -or $line.StartsWith('#')) { continue }
+        if ($line -match '^ctest (\S+)$') {
+            if ($Matches[1] -ne 'none' -and -not $SkipKernelBuild) {
+                $plan.Kernel = $true
+                $plan.Ctest = @('--test-dir', (Join-Path $Repository 'kernel\build'), '--output-on-failure')
+                if ($Matches[1] -ne 'all') { $plan.Ctest += @('-R', $Matches[1]) }
+            }
+        } elseif ($line -match '^run (\S+) (.+)$' -and -not $SkipCargoTests) {
+            $flags = @('-p', $Matches[1], '--features', 'cuda')
+            foreach ($binary in ($Matches[2] -split ' ')) {
+                # The CPU oracle runs as its own stage, at full parallelism.
+                if ($binary -eq 'layer_reference_real') { $plan.Oracle = $true } else { $flags += @('--test', $binary) }
+            }
+            if ($flags.Count -eq 4) { continue }
+            $plan.Builds += , $flags
+            $plan.Runs += [pscustomobject]@{ Env = @(); Arguments = @('test') + $flags + @('--no-fail-fast', '--', '--ignored') + $SweepRun + $skips }
+        } elseif ($line -match '^narrow (\S+) (\S+) (.+)$') {
+            if ($SkipCargoTests) { continue }
+            $flags = @('-p', $Matches[1], '--features', 'cuda', '--test', $Matches[2])
+            $plan.Builds += , $flags
+            $plan.Runs += [pscustomobject]@{ Env = @($Matches[3] -split ' '); Arguments = @('test') + $flags + @('--no-fail-fast', '--', '--ignored') + $SweepRun + $skips }
+        } elseif ($line -notmatch '^run ') {
+            FailWithCode "the $Tier tier's plan (a line it does not know: $line)" 2
+        }
+    }
+    if ($plan.Oracle) { $plan.Builds = @(, $CpuOracleBuild) + $plan.Builds }
+    $plan
+}
+
+# CTest as the kernel's build found it: kernel/build.ps1 runs `ctest` after
+# importing the MSVC environment, which can be what puts it on PATH.
+function Get-Ctest {
+    $cache = Join-Path $Repository 'kernel\build\CMakeCache.txt'
+    if (Test-Path $cache) {
+        $line = Select-String -Path $cache -Pattern '^CMAKE_CTEST_COMMAND:[A-Z]+=(.+)$' | Select-Object -First 1
+        if ($line) { return $line.Matches[0].Groups[1].Value }
+    }
+    'ctest'
+}
 
 Push-Location $Repository
 try {
+    if ($Quick) {
+        $QuickPlan = Get-QuickPlan
+        $QuickPlan.Text | ForEach-Object { Write-Host $_ }
+        if ($DryRun) {
+            Write-Host "GPU profile: dry run -- the builds, before the lock:"
+            if ($QuickPlan.Kernel) { Write-Host "  kernel/build.ps1" }
+            foreach ($build in $QuickPlan.Builds) { Write-Host "  cargo test $($build -join ' ') --no-run" }
+            Write-Host "GPU profile: dry run -- under the lock, after the preflight:"
+            if ($QuickPlan.Ctest) { Write-Host "  $(Get-Ctest) $($QuickPlan.Ctest -join ' ')" }
+            if ($QuickPlan.Oracle) { Write-Host "  cargo test $($CpuOracleBuild -join ' ') -- --ignored --nocapture" }
+            foreach ($run in $QuickPlan.Runs) { Write-Host "  $(($run.Env + @('cargo') + $run.Arguments) -join ' ')" }
+            Write-Host "GPU profile: dry run -- nothing built, the GPU lock and the card untouched."
+            exit 0
+        }
+    }
+
     # The machine paths the run's tests read, before the builds and the lock
     # (GitHub #894): a -Test run's targets (all of them where a name is found
     # in none), the stages' trees where one is skipped, else every one listed.
@@ -358,7 +475,21 @@ try {
     }
 
     # The builds, before the lock (#710): none of them needs the card.
-    if ($Test.Count -gt 0) {
+    if ($Quick) {
+        if ($QuickPlan.Kernel) {
+            Invoke-Stage "kernel leaf build" {
+                & (Join-Path $Repository "kernel/build.ps1")
+            }
+        }
+        if ($QuickPlan.Builds.Count -gt 0) {
+            Invoke-Stage "cargo test build" {
+                foreach ($build in $QuickPlan.Builds) {
+                    & cargo test @build --no-run
+                    if ($LASTEXITCODE -ne 0) { return }
+                }
+            }
+        }
+    } elseif ($Test.Count -gt 0) {
         # The sweep's build and flags, narrowed to the named tests' targets.
         if ($Named) {
             $Builds = @($Named.Groups.Values)
@@ -444,6 +575,44 @@ try {
                     Invoke-MeasuredCargo (@('test') + $run + @('--no-fail-fast', '--', '--ignored', '--exact') + $SweepRun + @($GpuTest))
                     if ($LASTEXITCODE -ne 0) { return }
                 }
+            }
+        }
+        Write-Host "GPU profile: done. If you stopped the engine that serves your agent, restart it now (runbook step 3, docs/agents/testing.md)."
+        exit 0
+    }
+
+    if ($Quick) {
+        if ($QuickPlan.Ctest) {
+            $ctest = Get-Ctest
+            Invoke-Stage "ctest (the $Tier tier's op tests)" {
+                & $ctest @($QuickPlan.Ctest)
+            }
+        }
+        if ($QuickPlan.Oracle) {
+            Invoke-Stage "cpu f64 layer oracle" {
+                Invoke-MeasuredCargo (@('test') + $CpuOracleBuild + @('--', '--ignored', '--nocapture'))
+            }
+        }
+        if ($QuickPlan.Runs.Count -gt 0) {
+            Invoke-Stage "gpu tests (serialized)" {
+                $first = 0
+                foreach ($run in $QuickPlan.Runs) {
+                    # A narrowed file's env, for its run alone: each key's
+                    # value before it is put back after.
+                    $saved = @{}
+                    foreach ($pair in $run.Env) {
+                        $key, $value = $pair -split '=', 2
+                        $saved[$key] = [Environment]::GetEnvironmentVariable($key)
+                        [Environment]::SetEnvironmentVariable($key, $value)
+                    }
+                    try {
+                        Invoke-MeasuredCargo $run.Arguments
+                    } finally {
+                        foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key, $saved[$key]) }
+                    }
+                    if ($LASTEXITCODE -ne 0 -and $first -eq 0) { $first = $LASTEXITCODE }
+                }
+                & $env:ComSpec /d /c "exit $first"
             }
         }
         Write-Host "GPU profile: done. If you stopped the engine that serves your agent, restart it now (runbook step 3, docs/agents/testing.md)."

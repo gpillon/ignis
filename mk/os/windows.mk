@@ -8,6 +8,8 @@
 #   GPU_STATUS             print VRAM use and the processes that may hold it
 #   GPU_GUARD              exit non-zero while the GPU is held
 #   GPU_PROFILE            run the explicit GPU test profile
+#   GPU_PROFILE_QUICK      run its quick tier, chosen by the diff's areas
+#   GPU_PROFILE_MINIMAL    run its minimal tier, one representative per touched area
 #   GPU_RUN                run $IGNIS_MK_GPU_CMD (a sh line) under the GPU lock,
 #                          waiting up to $(GPU_LOCK_WAIT) seconds for it
 #   GPU_LOCK_SELFTEST      the GPU lock's selftests, on stand-ins
@@ -56,6 +58,8 @@ KERNEL_BUILD_INPUTS := $(wildcard kernel/build.ps1)
 GPU_STATUS = $(PS) -File mk/windows/gpu.ps1 -Action status
 GPU_GUARD = $(PS) -File mk/windows/gpu.ps1 -Action guard -ThresholdMiB $(GPU_THRESHOLD_MIB)
 GPU_PROFILE = $(PS) -File scripts/gpu-profile.ps1 -WaitSeconds $(GPU_LOCK_WAIT) $(GPU_PROFILE_ARGS)
+GPU_PROFILE_QUICK = $(PS) -File scripts/gpu-profile.ps1 -Quick -Base '$(GPU_QUICK_BASE)' $(if $(GPU_QUICK_SKIP),-Skip '$(GPU_QUICK_SKIP)') $(if $(filter 1,$(DRY_RUN)),-DryRun) -WaitSeconds $(GPU_LOCK_WAIT) $(GPU_PROFILE_ARGS)
+GPU_PROFILE_MINIMAL = $(PS) -File scripts/gpu-profile.ps1 -Minimal -Base '$(GPU_QUICK_BASE)' $(if $(GPU_QUICK_SKIP),-Skip '$(GPU_QUICK_SKIP)') $(if $(filter 1,$(DRY_RUN)),-DryRun) -WaitSeconds $(GPU_LOCK_WAIT) $(GPU_PROFILE_ARGS)
 GPU_RUN = $(PS) -File mk/windows/gpu.ps1 -Action run -ThresholdMiB $(GPU_THRESHOLD_MIB) -WaitSeconds $(GPU_LOCK_WAIT)
 GPU_LOCK_SELFTEST = $(PS) -File mk/windows/gpu-lock-selftest.ps1
 

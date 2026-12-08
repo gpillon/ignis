@@ -293,6 +293,12 @@ GPU_THRESHOLD_MIB ?= 8192
 GPU_LOCK_WAIT ?= 900
 # Forwarded to the GPU profile script: -SkipKernelBuild, -SkipCargoTests, ...
 GPU_PROFILE_ARGS ?=
+# make gpu-profile-quick and gpu-profile-minimal (#892): the ref whose merge base with HEAD the diff
+# is taken against; the test files a gate already ran on this tree, by binary
+# name or path, comma-separated; DRY_RUN=1 prints the plan and runs nothing.
+GPU_QUICK_BASE ?= main
+GPU_QUICK_SKIP ?=
+DRY_RUN ?=
 # The paths only this machine knows: the models and fixtures the
 # machine-local tests, the GPU tests, the examples, the tools, MODEL=flash-next
 # and MODEL=image read, and the kernel build's ninja directory. None has a

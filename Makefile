@@ -736,6 +736,20 @@ gpu-guard: ## Refuse when the GPU is held (the GPU lock, ninfer, another ignis, 
 gpu-profile: ## The explicit GPU test profile under the GPU lock (GPU_PROFILE_ARGS: -Test a,b / --test a --test b, -SkipKernelBuild / --skip-kernel-build, ...)
 	$(GPU_PROFILE)
 
+# The profile's quick tier (#892): the GPU test files of mk/gpu-tests.txt
+# whose areas the diff against GPU_QUICK_BASE touches, and the canaries, as
+# crates/gpu-plan chooses them; DRY_RUN=1 prints the plan and the commands
+# and leaves before any build or the lock.
+.PHONY: gpu-profile-quick
+gpu-profile-quick: ## The GPU profile's quick tier, chosen by the diff's areas (GPU_QUICK_BASE=main, GPU_QUICK_SKIP=a,b, DRY_RUN=1)
+	$(GPU_PROFILE_QUICK)
+
+# The minimal tier (#892): the canaries, one representative per area the diff
+# touches and the quick files it changes, from the same variables.
+.PHONY: gpu-profile-minimal
+gpu-profile-minimal: ## The GPU profile's minimal tier: one representative per touched area (GPU_QUICK_BASE=main, GPU_QUICK_SKIP=a,b, DRY_RUN=1)
+	$(GPU_PROFILE_MINIMAL)
+
 # CMD is one sh line, passed as written ($HOME reaches sh, not make): an
 # in-process example (span_logits) or a server started by hand for a bench.
 # ignis-bench against a server make start started needs none: the server

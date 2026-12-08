@@ -1,0 +1,10 @@
+[package]
+name = "ignis-gpu-plan"
+description = "ignis: the GPU test profile's quick tier, chosen by the diff's areas from mk/gpu-tests.txt (#892); no dependencies, no GPU"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "gpu-plan"
+path = "src/main.rs"
