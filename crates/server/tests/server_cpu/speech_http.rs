@@ -845,6 +845,7 @@ async fn a_speech_entry_is_told_by_its_kind_and_not_by_its_id() {
         aliases: Vec::new(),
         license: None,
         files: vec![CatalogFile { name: format!("{id}.gguf"), bytes: 4, sha256: "0".repeat(64) }],
+        default: false,
         layer: CatalogLayer::Operator,
     };
     let catalog = Catalog::from_entries(vec![entry("acme-asr", Some(ModelKind::Speech)), entry("qwen3-asr-text", None)]);

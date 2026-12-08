@@ -417,6 +417,7 @@ mod tests {
             license: None,
             kind: Some(ignis_core::compute::ModelKind::Speech),
             files: vec![file(&format!("{id}-encoder.gguf")), file(&format!("{id}-decoder.gguf"))],
+            default: false,
             layer: CatalogLayer::BuiltIn,
         };
         SpeechModels { catalog: Arc::new(Catalog::from_entries(vec![entry("qwen3-asr-1.7b"), entry("qwen3-asr-0.6b")])), dir: dir.to_owned() }
