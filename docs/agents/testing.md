@@ -273,6 +273,14 @@ directory taken wrongly costs its crate one compile without the cache, never a
 wrong build. `-KeepStale` / `--keep-stale` (`KEEP_STALE=1` through make) keeps
 them all; `make target-sweep` does the same by hand (the make page).
 
+**The profile's builds keep no incremental state** (#906, from 0.12.0): both
+scripts run their cargo calls with `CARGO_INCREMENTAL=0` unless the caller set
+its own, which wins. A profile's build is one-shot, so the state buys it
+nothing, and on 2026-12-08 a GPU worktree's `target/.../debug/incremental`
+reached about 180 GB and filled the disk. The setting enters a workspace
+unit's hash (measured), so a warm worktree's first profile under it compiles
+the workspace's crates again.
+
 **The machine paths come before everything** (#894): each variable
 `mk/gpu-profile-paths.txt` lists that the run's tests read (a `-Test` run's
 targets, the other stage's tree when one is skipped, else the whole list) and

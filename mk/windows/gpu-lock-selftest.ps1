@@ -15,6 +15,7 @@
 # profile's builds before it (#710), a machine path its tests read and the run lacks ending it
 # before both (#894), a machine its tests ask more of than it has ending it after the builds
 # and before the lock unless -RunShort (#904), each named test in the targets that define it,
+# the profile's cargo calls under CARGO_INCREMENTAL=0 unless the caller set its own (#906),
 # and the per-binary summary the profile makes of a run's output. TEMP, TMP
 # and IGNIS_GPU_LOCK_DIR point under a temporary directory it removes, so the profile's marker
 # and the machine's lock are never read or written; no stand-in carries a name the guards look
@@ -55,7 +56,7 @@ $env:IGNIS_GPU_LOCK_DIR = "$tmp\lock"
 $env:STUB_DIR = $state
 $env:IGNIS_SELFTEST_MODEL = "$tmp\model"
 $env:PATH = "$bin;$env:PATH"
-foreach ($name in @('IGNIS_GPU_CARD', 'IGNIS_MK_FORCE', 'IGNIS_GPU_PROFILE', 'IGNIS_MK_GPU_LOCK', 'IGNIS_MK_GPU_GUARD', 'IGNIS_MK_GPU_THRESHOLD_MIB', 'STUB_MOVE_FAILS')) {
+foreach ($name in @('IGNIS_GPU_CARD', 'IGNIS_MK_FORCE', 'IGNIS_GPU_PROFILE', 'IGNIS_MK_GPU_LOCK', 'IGNIS_MK_GPU_GUARD', 'IGNIS_MK_GPU_THRESHOLD_MIB', 'STUB_MOVE_FAILS', 'CARGO_INCREMENTAL')) {
     Remove-Item "Env:\$name" -ErrorAction SilentlyContinue
 }
 $Lock = "$tmp\lock\gpu-0.lock"
@@ -89,6 +90,7 @@ if exist "%TEMP%\ignis-gpu-preflight.ok" (set marker=yes) else (set marker=no)
 if exist "%IGNIS_GPU_LOCK_DIR%\gpu-0.lock" (set lock=yes) else (set lock=no)
 if "%lock%"=="yes" if not exist "%STUB_DIR%\lock-seen.json" copy /y "%IGNIS_GPU_LOCK_DIR%\gpu-0.lock" "%STUB_DIR%\lock-seen.json" >nul
 >>"%STUB_LOG%" echo cargo %* ^| profile=%IGNIS_GPU_PROFILE% marker=%marker% lock=%lock%
+>>"%STUB_DIR%\incremental.log" echo incremental=%CARGO_INCREMENTAL%
 echo %* | findstr /c:" --environment" >nul
 if not errorlevel 1 (
   echo # the machine for the run's tests, a stand-in
@@ -459,7 +461,7 @@ try {
     Write-Host "gpu-lock-selftest: gpu-profile.ps1"
     $log = "$tmp\calls.log"
     function Invoke-Profile([string[]]$Arguments, [hashtable]$Environment = @{}) {
-        Remove-Item $log, "$state\lock-seen.json" -ErrorAction SilentlyContinue
+        Remove-Item $log, "$state\lock-seen.json", "$state\incremental.log" -ErrorAction SilentlyContinue
         New-Item -ItemType File -Path $log | Out-Null
         Invoke-Script "$tree\scripts\gpu-profile.ps1" $Arguments (Add-Setting $Environment STUB_LOG $log)
         $script:calls = @(Get-Content $log)
@@ -592,6 +594,14 @@ try {
     Assert-Code "profile, the preflight refuses" 1
     Assert-That ((Compare-Object $builds $calls -SyncWindow 0).Count -eq 0) "profile, the preflight refuses: a stage ran, or the builds did not:`n$($calls -join "`n")"
     Assert-That (-not (Test-Path $Lock)) "profile, the preflight refuses: the lock was left behind"
+    # #906: every cargo call of the run (here the builds and the oracle's listing) under
+    # CARGO_INCREMENTAL=0, and under the caller's value where it set one.
+    $incremental = (@(Get-Content "$state\incremental.log" -ErrorAction SilentlyContinue | Sort-Object -Unique) -join ',')
+    Assert-That ($incremental -eq 'incremental=0') "profile, no CARGO_INCREMENTAL: the cargo calls saw '$incremental', not 0"
+    Invoke-Profile @() @{ STUB_USED = '9000'; CARGO_INCREMENTAL = '1' }
+    Assert-Code "profile, the caller's CARGO_INCREMENTAL" 1
+    $incremental = (@(Get-Content "$state\incremental.log" -ErrorAction SilentlyContinue | Sort-Object -Unique) -join ',')
+    Assert-That ($incremental -eq 'incremental=1') "profile, the caller's CARGO_INCREMENTAL: the cargo calls saw '$incremental', not 1"
 
     # #904: with a manifest in the tree, the machine's check (gpu-plan --environment, for every
     # test file of the whole profile) runs after the builds, last before the lock; a short

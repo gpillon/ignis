@@ -84,6 +84,10 @@
 # cargo stages never started, or a target with no deps/ (the selftest's
 # stand-in), sweeps nothing.
 #
+# Every cargo call of the run has CARGO_INCREMENTAL=0 unless the caller set
+# its own, which wins (#906), as in the Windows script, whose header says why;
+# exported to this process and its children alone.
+#
 # Exit codes: 1 if a machine path the run's tests read is unset, the machine
 # cannot host the run's tests (without --run-short), the lock
 # stays held past the wait, the preflight refuses
@@ -139,6 +143,7 @@ if [ "$quick" = 1 ] && [ "${#tests[@]}" -gt 0 ]; then usage; fi
 if [ "$quick" = 0 ] && { [ "$dry_run" = 1 ] || [ "${#quick_skips[@]}" -gt 0 ]; }; then usage; fi
 
 cargo="${CARGO:-cargo}"
+export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 target="${TARGET_TRIPLE:-x86_64-unknown-linux-gnu}"
 marker="${TMPDIR:-/tmp}/ignis-gpu-preflight.ok"
 lockctl() { "${PYTHON:-python3}" "$repo/mk/linux/gpulock.py" "$@"; }

@@ -96,6 +96,11 @@ does it by hand (`DRY_RUN=1` first, to see what would go). A copy of the same
 test under another hash counts as stale whatever built it: it relinks at the
 next run that needs it.
 
+From 0.12.0 the GPU profile builds with `CARGO_INCREMENTAL=0`, unless your
+environment sets `CARGO_INCREMENTAL`, whose value it keeps: a profile's build
+is one-shot, so cargo's incremental state buys it nothing, and a GPU
+worktree's grew to about 180 GB and filled the disk.
+
 `make MODEL=flash-next` serves Qwen3.8-Flash-Next from its container in the
 directory `IGNIS_FLASH_NEXT_DIR` names (`ARTIFACT` names another).
 `make MODEL=image` serves the [image model](../api/images.md) from the

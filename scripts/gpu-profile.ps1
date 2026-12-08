@@ -127,6 +127,12 @@
 # -KeepStale (KEEP_STALE=1 through make) keeps them; a sweep that fails ends
 # nothing.
 #
+# Every cargo call of the run has CARGO_INCREMENTAL=0 unless the caller set
+# its own, which wins (#906): a profile's build is one-shot, so cargo's
+# incremental state buys it nothing, and on 2026-12-08 a GPU worktree's
+# target/.../debug/incremental reached about 180 GB and filled the disk. The
+# setting is the run's alone: the finally block takes it back.
+#
 # Exit codes: 1 if a machine path the run's tests read is unset, the machine
 # cannot host the run's tests (without -RunShort), the lock
 # stays held past the wait, the preflight refuses (its own message says why)
@@ -509,6 +515,11 @@ function Get-Ctest {
 
 Push-Location $Repository
 try {
+    # No incremental state unless the caller asked for its own (#906): taken
+    # back below, should the run share the caller's process (`&` by hand).
+    $IncrementalOff = -not $env:CARGO_INCREMENTAL
+    if ($IncrementalOff) { $env:CARGO_INCREMENTAL = "0" }
+
     if ($Quick) {
         $QuickPlan = Get-QuickPlan
         $QuickPlan.Text | ForEach-Object { Write-Host $_ }
@@ -786,6 +797,7 @@ try {
     Write-StageSummary
     Write-TestSummary
     Remove-Item Env:\IGNIS_GPU_PROFILE -ErrorAction SilentlyContinue
+    if ($IncrementalOff) { Remove-Item Env:\CARGO_INCREMENTAL -ErrorAction SilentlyContinue }
     # The marker and the lock are this run's only once it holds the lock: a
     # run that never took it touches neither.
     if ($Hold) {

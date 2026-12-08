@@ -14,7 +14,9 @@
 # the single-test mode, --test: each named test listed, then run alone, and
 # that a machine path the run's tests read, unset, ends it before the lock
 # (GitHub #894), and that a machine the run's tests ask more of than it has
-# ends it before the lock unless --run-short (#904).
+# ends it before the lock unless --run-short (#904), and that the profile's
+# cargo calls run under CARGO_INCREMENTAL=0 unless the caller set its own
+# (#906).
 # It needs no GPU, no build and no CUDA; Linux only (the lock reads /proc).
 # It writes only under a temporary
 # directory it removes, and TMPDIR and IGNIS_GPU_LOCK_DIR point there, so a
@@ -44,6 +46,7 @@ log="$tmp/calls.log"
 marker="$tmp/tmp/ignis-gpu-preflight.ok"
 export IGNIS_GPU_LOCK_DIR="$tmp/lock"
 unset IGNIS_GPU_CARD
+unset CARGO_INCREMENTAL
 lock="$IGNIS_GPU_LOCK_DIR/gpu-0.lock"
 resolved="$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import gpulock; print(gpulock.lock_path())' "$tree/mk/linux")"
 case "$resolved" in
@@ -67,6 +70,7 @@ EOF
 cat > "$bin/cargo" <<'EOF'
 #!/usr/bin/env bash
 echo "cargo $* | profile=${IGNIS_GPU_PROFILE:-} marker=$([ -f "$TMPDIR/ignis-gpu-preflight.ok" ] && echo yes || echo no) lock=$(grep -q "\"pid\": $PPID," "$IGNIS_GPU_LOCK_DIR/gpu-0.lock" 2>/dev/null && echo parent || echo no)" >> "$STUB_LOG"
+echo "incremental=${CARGO_INCREMENTAL-unset}" >> "$STUB_LOG.incremental"
 case " $* " in
     *" --environment "*)
         echo "# the machine for the run's tests (stand-in)"
@@ -96,6 +100,7 @@ run() {
     local env_words="$1"
     shift
     : > "$log"
+    : > "$log.incremental"
     # shellcheck disable=SC2086
     out="$(env $env_words STUB_LOG="$log" TMPDIR="$tmp/tmp" PATH="$bin:$PATH" bash "$tree/scripts/gpu-profile.sh" "$@" 2>&1)"
     code=$?
@@ -139,6 +144,16 @@ grep -q 'total$' <<< "$out" || fail "pass: no total in the summary"
 ps1_legs="$(sed -n '/^\$NotGpuLegs = @(/,/^)/p' scripts/gpu-profile.ps1 | sed -n 's/^ *"\([a-z_]*\)",\{0,1\}$/\1/p' | tr '\n' ' ')"
 sh_legs="$(sed -n '/^not_gpu_legs=(/,/^)/p' scripts/gpu-profile.sh | sed -n 's/^ *\([a-z_]*\)$/\1/p' | tr '\n' ' ')"
 [ -n "$ps1_legs" ] && [ "$ps1_legs" = "$sh_legs" ] || fail "the not-GPU legs differ from scripts/gpu-profile.ps1's: '$ps1_legs' against '$sh_legs'"
+
+# Every cargo call of the run under CARGO_INCREMENTAL=0 (#906), and under the
+# caller's value where it set one.
+run ""
+[ "$(sort -u "$log.incremental")" = "incremental=0" ] || fail "no CARGO_INCREMENTAL: the cargo calls saw:
+$(cat "$log.incremental")"
+run "CARGO_INCREMENTAL=1"
+expect_code "the caller's CARGO_INCREMENTAL" 0
+[ "$(sort -u "$log.incremental")" = "incremental=1" ] || fail "the caller's CARGO_INCREMENTAL: the cargo calls saw:
+$(cat "$log.incremental")"
 
 # The cargo target is TARGET_TRIPLE when the Makefile passes one.
 run "TARGET_TRIPLE=aarch64-unknown-linux-gnu"
