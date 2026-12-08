@@ -1,12 +1,12 @@
 // Qwen4-35B-A3B's routed experts in NVFP4 on the decode route, A16 on the tensor cores
 // (ignis_moe_nvfp4_experts_decode_mma) -- OURS (GitHub #849, spec #842).
 //
-//   records     the host's NVFP4 record (docs/formats/flash-next-layout.md §15.1) held to the bytes
-//               the layout pins (crates/artifact/src/flash_next/nvfp4.rs's tests): the swizzled
-//               block scales of a 256 x 128 matrix, where its weight divisor and scale sit, and the
-//               dequantization of the codes 0xD5 under the block scale 0x38 and the weight scale
-//               0.25 (0.75 and -0.75), so the fp64 reference below does not rest on this file's own
-//               reading of the layout.
+//   records     the host's NVFP4 record (docs/formats/flash-next-layout.md §15.1, as moe_nvfp4_host.h
+//               lays it out) held to the bytes the layout pins (crates/artifact/src/flash_next/
+//               nvfp4.rs's tests): the swizzled block scales of a 256 x 128 matrix, where its weight
+//               divisor and scale sit, and the dequantization of the codes 0xD5 under the block scale
+//               0x38 and the weight scale 0.25 (0.75 and -0.75), so the fp64 reference below does not
+//               rest on the host header's own reading of the layout.
 //   reference   1 to 8 rows against the fp64 product of the records' weights, e2m1 x e4m3 x s_w, the
 //               activations A16 and h rounded to BF16 as the arithmetic says. No record's divisor is
 //               its scale's reciprocal (each is 7 / s_w), so a kernel that scaled by the divisor would
@@ -44,6 +44,7 @@
 #include "ignis_moe.h"
 #include "moe_experts_common.h"
 #include "moe_fixture.h"
+#include "moe_nvfp4_host.h"
 
 #include <algorithm>
 #include <cmath>
@@ -65,13 +66,9 @@ constexpr double kRelMax = 1e-2;
 constexpr int kNvfp4Records = 8;  // physical records of each projection; expert ids map onto them
 constexpr int kRows = IGNIS_MOE_DECODE_MAX_TOKENS;
 
-// The E2M1 values of the sixteen codes (bit 3 the sign).
-constexpr float kE2m1[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
-                             -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
-
 // One NVFP4 matrix [rows][cols] as its words: codes row-major, two a byte, the even column low;
 // block scales in their natural order [rows][cols / 16]; the weight scale and the divisor stored
-// beside it.
+// beside it. Its record is moe_nvfp4_host.h's layout.
 struct Nvfp4Matrix {
   int rows = 0, cols = 0;
   std::vector<uint8_t> codes, scales;
@@ -81,28 +78,20 @@ struct Nvfp4Matrix {
   float weight(int row, int col) const {
     const uint8_t byte = codes[(static_cast<std::size_t>(row) * cols + col) / 2];
     const uint8_t code = col % 2 == 0 ? byte & 15 : byte >> 4;
-    return kE2m1[code] * e4m3_to_f32(scales[static_cast<std::size_t>(row) * (cols / 16) + col / 16]);
+    return nvfp4::e2m1_values()[code] * e4m3_to_f32(scales[static_cast<std::size_t>(row) * (cols / 16) + col / 16]);
   }
-
-  static std::size_t round256(std::size_t v) { return (v + 255) / 256 * 256; }
-  // flash-next-layout.md §15.1: the block scale of (row, 16-column group) in its swizzled plane.
-  static std::size_t scale_position(int row, int group, int cols) {
-    const std::size_t k_tiles = cols / 64;
-    return ((((row / 128) * k_tiles + group / 4) * 32 + row % 32) * 4 + (row % 128) / 32) * 4 + group % 4;
-  }
-  std::size_t scale_plane() const { return round256(static_cast<std::size_t>(rows) * cols / 2); }
-  std::size_t divisor_at() const { return scale_plane() + static_cast<std::size_t>(rows) * (cols / 16); }
 
   std::vector<uint8_t> bytes() const {
-    std::vector<uint8_t> b(round256(divisor_at() + 8), 0);
+    const nvfp4::Shape s{rows, cols};
+    std::vector<uint8_t> b(s.bytes(), 0);
     std::memcpy(b.data(), codes.data(), codes.size());
     for (int r = 0; r < rows; ++r) {
       for (int g = 0; g < cols / 16; ++g) {
-        b[scale_plane() + scale_position(r, g, cols)] = scales[static_cast<std::size_t>(r) * (cols / 16) + g];
+        b[s.scales() + s.scale_byte(r, g)] = scales[static_cast<std::size_t>(r) * (cols / 16) + g];
       }
     }
-    std::memcpy(b.data() + divisor_at(), &divisor, 4);
-    std::memcpy(b.data() + divisor_at() + 4, &scale, 4);
+    std::memcpy(b.data() + s.divisor(), &divisor, 4);
+    std::memcpy(b.data() + s.weight_scale(), &scale, 4);
     return b;
   }
 };
