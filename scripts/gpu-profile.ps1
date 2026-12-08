@@ -27,6 +27,8 @@
 #   ... -WaitSeconds 900         # how long to wait for the GPU lock (default 900)
 #   ... -Quick [-Base main] [-Skip a,b] [-DryRun]
 #                                # the quick tier, chosen by the diff's areas (#892)
+#   ... -Minimal [-Base main] [-Skip a,b] [-DryRun]
+#                                # the minimal tier: one representative per touched area
 #
 # The builds come first, before the lock (#710): the kernel leaf with its op
 # tests' executables and every test binary the run will start, each a stage
@@ -67,6 +69,12 @@
 # failure's code. -DryRun prints the plan and the commands and leaves before
 # any build, the lock and the preflight: it touches no GPU.
 #
+# -Minimal: the minimal tier (#892), run as -Quick runs, from `gpu-plan
+# --minimal`'s plan: the canaries, one representative per area the diff
+# touches (every area's for a path no area claims), the quick files the diff
+# changes, and CTest's prefixes of the touched kernel areas, a smoke set in
+# place of every op test (docs/agents/testing.md, "The quick tier").
+#
 # Three stages, each timed and reported at the end (GitHub #135):
 #   1. kernel/build.ps1 -Test          the leaf's own op tests (CTest)
 #   2. cpu f64 layer oracle            CPU-only, full libtest parallelism
@@ -93,6 +101,7 @@ param(
     [string[]]$Test = @(),
     [int]$WaitSeconds = 900,
     [switch]$Quick,
+    [switch]$Minimal,
     [string]$Base = "main",
     [string[]]$Skip = @(),
     [switch]$DryRun
@@ -327,15 +336,22 @@ function Get-NamedTestBuilds([string[]]$Names) {
 
 $Test = @($Test | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 $Skip = @($Skip | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+if ($Quick -and $Minimal) {
+    Write-Error "GPU profile: -Quick and -Minimal are two tiers: pass one." -ErrorAction Continue
+    exit 2
+}
+# The minimal tier runs as the quick one does, from its own plan.
+$Tier = if ($Minimal) { 'minimal' } else { 'quick' }
+if ($Minimal) { $Quick = $true }
 if ($Quick -and $Test.Count -gt 0) {
-    Write-Error "GPU profile: -Quick and -Test are two modes: pass one." -ErrorAction Continue
+    Write-Error "GPU profile: -$Tier and -Test are two modes: pass one." -ErrorAction Continue
     exit 2
 }
 if (-not $Quick -and ($DryRun -or $Skip.Count -gt 0)) {
-    Write-Error "GPU profile: -DryRun and -Skip belong to -Quick." -ErrorAction Continue
+    Write-Error "GPU profile: -DryRun and -Skip belong to -Quick or -Minimal." -ErrorAction Continue
     exit 2
 }
-$What = if ($Test.Count -gt 0) { "gpu-profile -Test $($Test -join ',')" } elseif ($Quick) { "gpu-profile -Quick -Base $Base" } else { "gpu-profile" }
+$What = if ($Test.Count -gt 0) { "gpu-profile -Test $($Test -join ',')" } elseif ($Minimal) { "gpu-profile -Minimal -Base $Base" } elseif ($Quick) { "gpu-profile -Quick -Base $Base" } else { "gpu-profile" }
 $Hold = $null
 
 # -Quick's plan (#892), read into the commands the run makes, which -DryRun
@@ -345,9 +361,10 @@ $Hold = $null
 # under its env (K=V pairs, set for that run alone).
 function Get-QuickPlan {
     $planArguments = @('--base', $Base)
+    if ($Minimal) { $planArguments = @('--minimal') + $planArguments }
     if ($Skip.Count -gt 0) { $planArguments += @('--skip', ($Skip -join ',')) }
     $text = @(& cargo run --quiet -p ignis-gpu-plan --bin gpu-plan -- @planArguments)
-    if ($LASTEXITCODE -ne 0) { FailWithCode "the quick tier's plan (gpu-plan)" $LASTEXITCODE }
+    if ($LASTEXITCODE -ne 0) { FailWithCode "the $Tier tier's plan (gpu-plan)" $LASTEXITCODE }
     $plan = [pscustomobject]@{ Text = $text; Kernel = $false; Ctest = $null; Oracle = $false; Builds = @(); Runs = @() }
     $skips = @("--skip", $CpuOracleTest)
     foreach ($leg in $NotGpuLegs) { $skips += @("--skip", $leg) }
@@ -374,7 +391,7 @@ function Get-QuickPlan {
             $plan.Builds += , $flags
             $plan.Runs += [pscustomobject]@{ Env = @($Matches[3] -split ' '); Arguments = @('test') + $flags + @('--no-fail-fast', '--', '--ignored') + $SweepRun + $skips }
         } elseif ($line -notmatch '^run ') {
-            FailWithCode "the quick tier's plan (a line it does not know: $line)" 2
+            FailWithCode "the $Tier tier's plan (a line it does not know: $line)" 2
         }
     }
     if ($plan.Oracle) { $plan.Builds = @(, $CpuOracleBuild) + $plan.Builds }
@@ -521,7 +538,7 @@ try {
     if ($Quick) {
         if ($QuickPlan.Ctest) {
             $ctest = Get-Ctest
-            Invoke-Stage "ctest (the quick tier's op tests)" {
+            Invoke-Stage "ctest (the $Tier tier's op tests)" {
                 & $ctest @($QuickPlan.Ctest)
             }
         }

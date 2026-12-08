@@ -1,10 +1,12 @@
-//! `gpu-plan`: the GPU profile's quick tier for this checkout's diff (#892).
-//! It reads the diff against a base and `mk/gpu-tests.txt`, and prints the
-//! plan `scripts/gpu-profile.ps1 -Quick` runs ([`ignis_gpu_plan::render`]):
-//! `#` lines that say why each test file runs, then `ctest none|all|<regex>`
-//! and one `run <package> <binary>...` per package. It touches no GPU.
+//! `gpu-plan`: the GPU profile's quick tier for this checkout's diff, or with
+//! `--minimal` its minimal tier (#892). It reads the diff against a base and
+//! `mk/gpu-tests.txt`, and prints the plan `scripts/gpu-profile.ps1 -Quick`
+//! (`-Minimal`) runs ([`ignis_gpu_plan::render`]): `#` lines that say why each
+//! test file runs, then `ctest none|all|<regex>`, one
+//! `run <package> <binary>...` per package and one `narrow ...` per narrowed
+//! file. It touches no GPU.
 //!
-//!   cargo run -q -p ignis-gpu-plan --bin gpu-plan -- [--base <ref>] [--head <ref>] [--skip a,b]...
+//!   cargo run -q -p ignis-gpu-plan --bin gpu-plan -- [--minimal] [--base <ref>] [--head <ref>] [--skip a,b]...
 //!
 //! The diff is the merge base of `<ref>` (default `main`) and HEAD against
 //! the working tree, renames as a deletion and an addition, and the untracked
@@ -16,9 +18,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use ignis_gpu_plan::{Includes, includes_of, parse, render, select};
+use ignis_gpu_plan::{Includes, includes_of, minimal, parse, render, select};
 
-const USAGE: &str = "usage: gpu-plan [--base <ref>] [--head <ref>] [--skip <binary or test file>[,...]]...";
+const USAGE: &str = "usage: gpu-plan [--minimal] [--base <ref>] [--head <ref>] [--skip <binary or test file>[,...]]...";
 
 fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new("git")
@@ -39,7 +41,7 @@ fn read(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map(|text| text.replace("\r\n", "\n")).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn plan(base: &str, head: Option<&str>, skips: &[String]) -> Result<String, String> {
+fn plan(base: &str, head: Option<&str>, skips: &[String], minimal_tier: bool) -> Result<String, String> {
     let repo = PathBuf::from(git(Path::new("."), &["rev-parse", "--show-toplevel"])?.trim());
     let merge_base = git(&repo, &["merge-base", base, head.unwrap_or("HEAD")])?.trim().to_owned();
     let mut diff = vec!["diff", "--name-only", "--no-renames", &merge_base];
@@ -70,7 +72,7 @@ fn plan(base: &str, head: Option<&str>, skips: &[String]) -> Result<String, Stri
 
     let changed: Vec<&str> = changed.iter().map(String::as_str).collect();
     let skips: Vec<&str> = skips.iter().map(String::as_str).collect();
-    let plan = select(&manifest, &changed, &includes, &skips)?;
+    let plan = if minimal_tier { minimal(&manifest, &changed, &includes, &skips)? } else { select(&manifest, &changed, &includes, &skips)? };
     let short = &merge_base[..merge_base.len().min(12)];
     let head = head.unwrap_or("the working tree");
     Ok(format!("# base {base}, merge base {short}, against {head}: {} changed paths\n{}", changed.len(), render(&plan, &packages)))
@@ -80,8 +82,13 @@ fn main() -> ExitCode {
     let mut base = "main".to_owned();
     let mut head = None;
     let mut skips = Vec::new();
+    let mut minimal_tier = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
+        if arg == "--minimal" {
+            minimal_tier = true;
+            continue;
+        }
         match (arg.as_str(), args.next()) {
             ("--base", Some(value)) => base = value,
             ("--head", Some(value)) => head = Some(value),
@@ -92,7 +99,7 @@ fn main() -> ExitCode {
             }
         }
     }
-    match plan(&base, head.as_deref(), &skips) {
+    match plan(&base, head.as_deref(), &skips, minimal_tier) {
         Ok(text) => {
             print!("{text}");
             ExitCode::SUCCESS

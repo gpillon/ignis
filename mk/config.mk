@@ -291,7 +291,7 @@ GPU_THRESHOLD_MIB ?= 8192
 GPU_LOCK_WAIT ?= 900
 # Forwarded to the GPU profile script: -SkipKernelBuild, -SkipCargoTests, ...
 GPU_PROFILE_ARGS ?=
-# make gpu-profile-quick (#892): the ref whose merge base with HEAD the diff
+# make gpu-profile-quick and gpu-profile-minimal (#892): the ref whose merge base with HEAD the diff
 # is taken against; the test files a gate already ran on this tree, by binary
 # name or path, comma-separated; DRY_RUN=1 prints the plan and runs nothing.
 GPU_QUICK_BASE ?= main

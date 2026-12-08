@@ -31,6 +31,8 @@
 #   ... --wait-seconds 900       # how long to wait for the GPU lock (default 900)
 #   ... --quick [--base main] [--skip a,b] [--dry-run]
 #                                # the quick tier, chosen by the diff's areas (#892)
+#   ... --minimal [--base main] [--skip a,b] [--dry-run]
+#                                # the minimal tier: one representative per touched area
 #
 # The GPU lock (GitHub #707) is taken first and held for the whole run: while
 # another process holds it the script waits up to --wait-seconds, then fails
@@ -49,6 +51,8 @@
 # tests, the CPU oracle when it names its binary, and each package's binaries
 # serialized, every one run however an earlier one ended. --dry-run prints the
 # plan and the commands and leaves before the lock: it touches no GPU.
+# --minimal: the minimal tier, run as --quick runs, from `gpu-plan --minimal`'s
+# plan (scripts/gpu-profile.ps1 -Minimal).
 #
 # Stages, each timed and reported at the end (GitHub #135):
 #   1. kernel/build.sh build --test    the leaf's own op tests (CTest)
@@ -71,11 +75,12 @@ skip_cargo=0
 wait_seconds=900
 tests=()
 quick=0
+minimal=0
 base=main
 quick_skips=()
 dry_run=0
 usage() {
-    echo "usage: gpu-profile.sh [--threshold-mib N] [--skip-kernel-build] [--skip-cargo-tests] [--test NAME ...] [--wait-seconds N] [--quick [--base REF] [--skip A,B] [--dry-run]]" >&2
+    echo "usage: gpu-profile.sh [--threshold-mib N] [--skip-kernel-build] [--skip-cargo-tests] [--test NAME ...] [--wait-seconds N] [--quick|--minimal [--base REF] [--skip A,B] [--dry-run]]" >&2
     exit 2
 }
 while [ $# -gt 0 ]; do
@@ -86,6 +91,7 @@ while [ $# -gt 0 ]; do
         --test) [ $# -ge 2 ] || usage; tests+=("$2"); shift ;;
         --wait-seconds) [ $# -ge 2 ] || usage; wait_seconds="$2"; shift ;;
         --quick) quick=1 ;;
+        --minimal) minimal=1 ;;
         --base) [ $# -ge 2 ] || usage; base="$2"; shift ;;
         --skip) [ $# -ge 2 ] || usage; quick_skips+=("$2"); shift ;;
         --dry-run) dry_run=1 ;;
@@ -93,7 +99,11 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
-# --quick and --test are two modes; --skip and --dry-run belong to --quick.
+# --quick and --minimal are two tiers, run alike from their own plans; either
+# and --test are two modes; --skip and --dry-run belong to a tier.
+if [ "$quick" = 1 ] && [ "$minimal" = 1 ]; then usage; fi
+tier=quick
+if [ "$minimal" = 1 ]; then quick=1; tier=minimal; fi
 if [ "$quick" = 1 ] && [ "${#tests[@]}" -gt 0 ]; then usage; fi
 if [ "$quick" = 0 ] && { [ "$dry_run" = 1 ] || [ "${#quick_skips[@]}" -gt 0 ]; }; then usage; fi
 
@@ -189,10 +199,11 @@ quick_runs=()
 quick_envs=()
 if [ "$quick" = 1 ]; then
     plan_args=(--base "$base")
+    if [ "$minimal" = 1 ]; then plan_args=(--minimal "${plan_args[@]}"); fi
     for name in ${quick_skips[@]+"${quick_skips[@]}"}; do plan_args+=(--skip "$name"); done
     plan="$(cd "$repo" && "$cargo" run --quiet -p ignis-gpu-plan --target "$target" --bin gpu-plan -- "${plan_args[@]}")"
     code=$?
-    if [ "$code" -ne 0 ]; then fail_with_code "the quick tier's plan (gpu-plan)" "$code"; fi
+    if [ "$code" -ne 0 ]; then fail_with_code "the $tier tier's plan (gpu-plan)" "$code"; fi
     printf '%s\n' "$plan"
     while read -r word rest; do
         case "$word" in
@@ -217,7 +228,7 @@ if [ "$quick" = 1 ]; then
                 quick_runs+=("-p $package --features cuda --target $target --test $binary")
                 quick_envs+=("$pairs") ;;
             \#*|'') ;;
-            *) fail_with_code "the quick tier's plan (a line it does not know: $word $rest)" 2 ;;
+            *) fail_with_code "the $tier tier's plan (a line it does not know: $word $rest)" 2 ;;
         esac
     done <<< "$plan"
     if [ "$dry_run" = 1 ]; then
@@ -250,7 +261,7 @@ quick_sweep() {
 # The lock, before anything else: a wait that runs out leaves before the
 # preflight. Held from here to the EXIT trap.
 what="gpu-profile${tests[*]:+ --test ${tests[*]}}"
-if [ "$quick" = 1 ]; then what="gpu-profile --quick --base $base"; fi
+if [ "$quick" = 1 ]; then what="gpu-profile --$tier --base $base"; fi
 if ! lockctl acquire --pid $$ --wait "$wait_seconds" --command "$what"; then
     echo "GPU profile: the GPU lock is held (see above) -- not running the GPU profile." >&2
     exit 1
@@ -294,7 +305,7 @@ fi
 if [ "$quick" = 1 ]; then
     if [ "${#quick_ctest[@]}" -gt 0 ]; then
         invoke_stage "kernel/build.sh build" bash kernel/build.sh build
-        invoke_stage "ctest (the quick tier's op tests)" ctest "${quick_ctest[@]}"
+        invoke_stage "ctest (the $tier tier's op tests)" ctest "${quick_ctest[@]}"
     fi
     if [ "$quick_oracle" = 1 ]; then
         invoke_stage "cpu f64 layer oracle" \

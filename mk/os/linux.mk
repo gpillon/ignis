@@ -39,6 +39,7 @@ GPU_LOCK_SELFTEST = bash mk/linux/gpu-lock-selftest.sh && bash mk/linux/gpu-prof
 # GPU_PROFILE_ARGS are the script's own flags (--skip-kernel-build, ...).
 GPU_PROFILE = TARGET_TRIPLE='$(TARGET_TRIPLE)' bash scripts/gpu-profile.sh --wait-seconds $(GPU_LOCK_WAIT) $(GPU_PROFILE_ARGS)
 GPU_PROFILE_QUICK = TARGET_TRIPLE='$(TARGET_TRIPLE)' bash scripts/gpu-profile.sh --quick --base '$(GPU_QUICK_BASE)' $(if $(GPU_QUICK_SKIP),--skip '$(GPU_QUICK_SKIP)') $(if $(filter 1,$(DRY_RUN)),--dry-run) --wait-seconds $(GPU_LOCK_WAIT) $(GPU_PROFILE_ARGS)
+GPU_PROFILE_MINIMAL = TARGET_TRIPLE='$(TARGET_TRIPLE)' bash scripts/gpu-profile.sh --minimal --base '$(GPU_QUICK_BASE)' $(if $(GPU_QUICK_SKIP),--skip '$(GPU_QUICK_SKIP)') $(if $(filter 1,$(DRY_RUN)),--dry-run) --wait-seconds $(GPU_LOCK_WAIT) $(GPU_PROFILE_ARGS)
 
 SERVER_CTL_ARGS = --pid '$(SERVER_PID)' --log '$(SERVER_LOG)' --url '$(SERVER_URL)' --timeout '$(READY_TIMEOUT)'
 # The guard runs first, from make: on Linux it never touches the marker a GPU

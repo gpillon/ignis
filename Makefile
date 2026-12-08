@@ -728,6 +728,12 @@ gpu-profile: ## The explicit GPU test profile under the GPU lock (GPU_PROFILE_AR
 gpu-profile-quick: ## The GPU profile's quick tier, chosen by the diff's areas (GPU_QUICK_BASE=main, GPU_QUICK_SKIP=a,b, DRY_RUN=1)
 	$(GPU_PROFILE_QUICK)
 
+# The minimal tier (#892): the canaries, one representative per area the diff
+# touches and the quick files it changes, from the same variables.
+.PHONY: gpu-profile-minimal
+gpu-profile-minimal: ## The GPU profile's minimal tier: one representative per touched area (GPU_QUICK_BASE=main, GPU_QUICK_SKIP=a,b, DRY_RUN=1)
+	$(GPU_PROFILE_MINIMAL)
+
 # CMD is one sh line, passed as written ($HOME reaches sh, not make): an
 # in-process example (span_logits) or a server started by hand for a bench.
 # ignis-bench against a server make start started needs none: the server

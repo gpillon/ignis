@@ -1,10 +1,12 @@
-//! The GPU test profile's quick tier (#892): which GPU tests a diff runs.
+//! The GPU test profile's quick and minimal tiers (#892): which GPU tests a
+//! diff runs.
 //!
 //! `mk/gpu-tests.txt` lists every test file that holds `#[ignore]`d GPU
-//! tests, each with its tier and the source areas it covers. [`select`] is
-//! the choice, a pure function of that manifest, the paths a diff changed and
-//! the binaries to skip; `gpu-plan` (src/main.rs) reads the diff and the files
-//! and prints the plan the profile scripts run.
+//! tests, each with its tier and the source areas it covers. [`select`] (the
+//! quick tier) and [`minimal`] are the choice, pure functions of that
+//! manifest, the paths a diff changed and the binaries to skip; `gpu-plan`
+//! (src/main.rs) reads the diff and the files and prints the plan the profile
+//! scripts run.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -64,6 +66,22 @@ pub struct Manifest {
     /// The kernel leaf's op tests: a CTest name prefix, with the areas whose
     /// paths select it.
     pub ctest: Vec<(String, Vec<String>)>,
+    /// Each `minimal` line: a test file and the areas it represents in the
+    /// minimal tier.
+    pub minimal: Vec<(String, Vec<String>)>,
+    /// The CTest name prefixes the minimal tier runs for a kernel path no
+    /// `ctest` line claims.
+    pub smoke: Vec<String>,
+}
+
+/// The tier a plan is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Profile {
+    /// [`select`]: the quick files the diff's areas touch.
+    #[default]
+    Quick,
+    /// [`minimal`]: one representative file per touched area.
+    Minimal,
 }
 
 /// Test file -> the globs of the support files it includes.
@@ -78,6 +96,10 @@ pub enum Why {
     Own { path: String },
     /// A canary, whatever the diff.
     Canary,
+    /// The minimal tier: the representative of an area the diff touches, with
+    /// the first changed path it claims (or a support file of one of the
+    /// area's files).
+    Represents { area: String, path: String },
     /// The diff touches a path a GPU test can depend on that no area claims,
     /// so every quick file runs: the first such path.
     Unclaimed { path: String },
@@ -104,10 +126,14 @@ pub enum Ctest {
     Prefixes(Vec<String>),
 }
 
-/// What the quick tier runs.
+/// What a tier runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
+    pub profile: Profile,
     pub ctest: Ctest,
+    /// The minimal tier: the first kernel path no `ctest` line claims, for
+    /// which the smoke set runs.
+    pub smoke: Option<String>,
     pub runs: Vec<Run>,
     /// The `full` test files the diff touches, which the quick tier leaves
     /// out: the full profile runs them.
@@ -116,6 +142,9 @@ pub struct Plan {
     pub unclaimed: Vec<String>,
     /// The test files the plan would run that a skip named.
     pub skipped: Vec<String>,
+    /// The minimal tier: the narrowed files the diff touches, which run in the
+    /// quick tier.
+    pub quick_only: Vec<String>,
 }
 
 /// Parse the manifest's text: one directive a line, blank lines and `#`
@@ -133,6 +162,8 @@ pub struct Plan {
 /// watch <glob>...                paths a GPU test can depend on
 /// cpu <glob>...                  watched paths no GPU test depends on
 /// ctest <name prefix> <area>...  the op tests (CTest) a kernel change in one of its areas runs
+/// minimal <test file> <area>...  the minimal tier's representative of each of these areas
+/// smoke <name prefix>...         the op tests the minimal tier runs for a kernel path no ctest line claims
 /// ```
 pub fn parse(text: &str) -> Result<Manifest, String> {
     let mut manifest = Manifest::default();
@@ -191,6 +222,11 @@ pub fn parse(text: &str) -> Result<Manifest, String> {
                 let prefix = words.next().ok_or_else(|| at("a ctest line names no prefix".into()))?;
                 manifest.ctest.push((prefix.to_owned(), words.map(str::to_owned).collect()));
             }
+            "minimal" => {
+                let path = words.next().ok_or_else(|| at("a minimal line names no file".into()))?;
+                manifest.minimal.push((path.to_owned(), words.map(str::to_owned).collect()));
+            }
+            "smoke" => manifest.smoke.extend(words.map(str::to_owned)),
             "exempt" => {
                 let rest = line["exempt".len()..].trim();
                 let (path, reason) = rest.split_once(':').ok_or_else(|| at("an exemption names no reason after a colon".into()))?;
@@ -248,22 +284,42 @@ impl Manifest {
     /// none claims, none for a diff with no such path.
     fn ctest(&self, changed: &[&str]) -> Ctest {
         let mut prefixes = BTreeSet::new();
-        for path in changed.iter().filter(|path| path.starts_with("kernel/") && !self.cpu(path)) {
-            let claims = |areas: &Vec<String>| {
-                areas.iter().any(|area| self.areas.get(area).is_some_and(|globs| globs.iter().any(|glob| glob_matches(glob, path))))
-            };
-            let mut found = false;
-            for (prefix, areas) in &self.ctest {
-                if claims(areas) {
-                    prefixes.insert(prefix.clone());
-                    found = true;
-                }
+        for path in self.kernel_paths(changed) {
+            let claiming = self.ctest_claiming(path);
+            if claiming.is_empty() {
+                return Ctest::All { path: path.to_owned() };
             }
-            if !found {
-                return Ctest::All { path: (*path).to_owned() };
-            }
+            prefixes.extend(claiming);
         }
         if prefixes.is_empty() { Ctest::None } else { Ctest::Prefixes(prefixes.into_iter().collect()) }
+    }
+
+    /// The minimal tier's op tests: the quick tier's prefixes, and for a
+    /// kernel path no `ctest` line claims the smoke set instead of every test,
+    /// with the first such path.
+    fn minimal_ctest(&self, changed: &[&str]) -> (Ctest, Option<String>) {
+        let mut prefixes = BTreeSet::new();
+        let mut smoke = None;
+        for path in self.kernel_paths(changed) {
+            let claiming = self.ctest_claiming(path);
+            if claiming.is_empty() && smoke.is_none() {
+                smoke = Some(path.to_owned());
+                prefixes.extend(self.smoke.iter().cloned());
+            }
+            prefixes.extend(claiming);
+        }
+        (if prefixes.is_empty() { Ctest::None } else { Ctest::Prefixes(prefixes.into_iter().collect()) }, smoke)
+    }
+
+    /// The changed paths under `kernel/` a GPU test can depend on.
+    fn kernel_paths<'a>(&self, changed: &[&'a str]) -> Vec<&'a str> {
+        changed.iter().copied().filter(|path| path.starts_with("kernel/") && !self.cpu(path)).collect()
+    }
+
+    /// The prefixes of the `ctest` lines whose areas claim a path.
+    fn ctest_claiming(&self, path: &str) -> Vec<String> {
+        let claims = |areas: &Vec<String>| areas.iter().any(|area| self.areas.get(area).is_some_and(|globs| globs.iter().any(|glob| glob_matches(glob, path))));
+        self.ctest.iter().filter(|(_, areas)| claims(areas)).map(|(prefix, _)| prefix.clone()).collect()
     }
 
     /// Why an entry is touched by the diff: the file itself or a support file
@@ -518,12 +574,33 @@ pub fn check(manifest: &Manifest, tree: &Tree) -> Vec<String> {
             }
         }
     }
+    for area in manifest.areas.keys() {
+        match manifest.minimal.iter().filter(|(_, represented)| represented.contains(area)).count() {
+            0 => problems.push(format!("area {area} has no minimal representative")),
+            1 => {}
+            n => problems.push(format!("area {area} has {n} minimal representatives")),
+        }
+    }
+    for (path, represented) in &manifest.minimal {
+        let entry = manifest.entries.iter().find(|entry| entry.path == *path && entry.narrow.is_none() && matches!(entry.tier, Tier::Quick | Tier::Canary));
+        let Some(entry) = entry else {
+            problems.push(format!("minimal {path} is not a quick or canary file of the manifest"));
+            continue;
+        };
+        for area in represented.iter().filter(|area| !entry.areas.contains(area)) {
+            problems.push(format!("minimal {path} represents {area}, which is not one of its areas"));
+        }
+    }
+    if manifest.smoke.is_empty() {
+        problems.push("no smoke line: an unclaimed kernel path runs no op test in the minimal tier".to_owned());
+    }
     let op_tests = ctest_names(&tree.ctest_cmake);
-    for (prefix, _) in &manifest.ctest {
+    let prefixes = manifest.ctest.iter().map(|(prefix, _)| ("ctest", prefix)).chain(manifest.smoke.iter().map(|prefix| ("smoke", prefix)));
+    for (directive, prefix) in prefixes {
         if prefix.is_empty() || !prefix.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
-            problems.push(format!("ctest {prefix} is not a plain name prefix"));
+            problems.push(format!("{directive} {prefix} is not a plain name prefix"));
         } else if !op_tests.iter().any(|name| name.starts_with(prefix.as_str())) {
-            problems.push(format!("ctest {prefix} names no test of kernel/tests/CMakeLists.txt"));
+            problems.push(format!("{directive} {prefix} names no test of kernel/tests/CMakeLists.txt"));
         }
     }
     problems
@@ -541,11 +618,7 @@ pub fn binary(path: &str) -> &str {
 /// binary name (every crate's file of that name) or its path. A skip that
 /// names no test file of the manifest is an error.
 pub fn select(manifest: &Manifest, changed: &[&str], includes: &Includes, skips: &[&str]) -> Result<Plan, String> {
-    for skip in skips {
-        if !manifest.entries.iter().any(|entry| entry.path == *skip || binary(&entry.path) == *skip) {
-            return Err(format!("the skip `{skip}` names no test file of the manifest, by its binary's name or its path"));
-        }
-    }
+    check_skips(manifest, skips)?;
     let unclaimed: Vec<String> = changed.iter().filter(|path| manifest.unclaimed(path)).map(|path| (*path).to_owned()).collect();
     let mut runs = Vec::new();
     let mut left_out = Vec::new();
@@ -568,7 +641,76 @@ pub fn select(manifest: &Manifest, changed: &[&str], includes: &Includes, skips:
             runs.push(Run { path: entry.path.clone(), why, narrow: entry.narrow.clone() });
         }
     }
-    Ok(Plan { ctest: manifest.ctest(changed), runs, left_out, unclaimed, skipped })
+    Ok(Plan { profile: Profile::Quick, ctest: manifest.ctest(changed), smoke: None, runs, left_out, unclaimed, skipped, quick_only: Vec::new() })
+}
+
+/// Every skip names a test file of the manifest, by its binary's name or its
+/// path.
+fn check_skips(manifest: &Manifest, skips: &[&str]) -> Result<(), String> {
+    match skips.iter().find(|skip| !manifest.entries.iter().any(|entry| entry.path == **skip || binary(&entry.path) == **skip)) {
+        Some(skip) => Err(format!("the skip `{skip}` names no test file of the manifest, by its binary's name or its path")),
+        None => Ok(()),
+    }
+}
+
+/// The minimal tier: the canaries; the `minimal` representative of each area
+/// the diff touches (an area claiming a changed path, or an area of a file
+/// whose support file changed), of every area for a changed path no area
+/// claims; the quick files the diff changes themselves; the op tests of the
+/// touched kernel areas, the smoke set for a kernel path no `ctest` line
+/// claims. A narrowed or full file the diff touches is left out and named.
+pub fn minimal(manifest: &Manifest, changed: &[&str], includes: &Includes, skips: &[&str]) -> Result<Plan, String> {
+    check_skips(manifest, skips)?;
+    let unclaimed: Vec<String> = changed.iter().filter(|path| manifest.unclaimed(path)).map(|path| (*path).to_owned()).collect();
+    let mut areas: BTreeMap<&str, Why> = BTreeMap::new();
+    if let Some(path) = unclaimed.first() {
+        for area in manifest.areas.keys() {
+            areas.insert(area, Why::Unclaimed { path: path.clone() });
+        }
+    } else {
+        for (area, globs) in &manifest.areas {
+            if let Some(path) = changed.iter().find(|path| globs.iter().any(|glob| glob_matches(glob, path))) {
+                areas.insert(area, Why::Represents { area: area.clone(), path: (*path).to_owned() });
+            }
+        }
+        for entry in &manifest.entries {
+            let own = includes.get(&entry.path).map(Vec::as_slice).unwrap_or(&[]);
+            if let Some(path) = changed.iter().find(|path| **path != entry.path && own.iter().any(|glob| glob_matches(glob, path))) {
+                for area in &entry.areas {
+                    areas.entry(area).or_insert_with(|| Why::Represents { area: area.clone(), path: (*path).to_owned() });
+                }
+            }
+        }
+    }
+    let mut runs = Vec::new();
+    let mut left_out = Vec::new();
+    let mut quick_only = Vec::new();
+    let mut skipped = Vec::new();
+    for entry in &manifest.entries {
+        let why = match (entry.tier, &entry.narrow) {
+            (Tier::Canary, _) => Some(Why::Canary),
+            (Tier::Full, _) | (Tier::Quick, Some(_)) => {
+                if manifest.touched(entry, changed, includes).is_some() {
+                    if entry.tier == Tier::Full { left_out.push(entry.path.clone()) } else { quick_only.push(entry.path.clone()) }
+                }
+                continue;
+            }
+            (Tier::Quick, None) if changed.contains(&entry.path.as_str()) => Some(Why::Own { path: entry.path.clone() }),
+            (Tier::Quick, None) => manifest
+                .minimal
+                .iter()
+                .filter(|(path, _)| *path == entry.path)
+                .flat_map(|(_, represented)| represented)
+                .find_map(|area| areas.get(area.as_str()).cloned()),
+        };
+        if why.is_some() && skips.iter().any(|skip| entry.path == *skip || binary(&entry.path) == *skip) {
+            skipped.push(entry.path.clone());
+        } else if let Some(why) = why {
+            runs.push(Run { path: entry.path.clone(), why, narrow: None });
+        }
+    }
+    let (ctest, smoke) = manifest.minimal_ctest(changed);
+    Ok(Plan { profile: Profile::Minimal, ctest, smoke, runs, left_out, unclaimed, skipped, quick_only })
 }
 
 /// The plan as the profile scripts read it: `#` lines that say why, for the
@@ -578,11 +720,15 @@ pub fn select(manifest: &Manifest, changed: &[&str], includes: &Includes, skips:
 /// K=V...` per narrowed file, run on its own under that env. `packages` maps
 /// a crate's directory under `crates/` to its package's name.
 pub fn render(plan: &Plan, packages: &BTreeMap<String, String>) -> String {
-    let mut text = String::from("# the GPU profile's quick tier (#892): why each test file runs
-");
+    let tier = match plan.profile {
+        Profile::Quick => "quick",
+        Profile::Minimal => "minimal",
+    };
+    let mut text = format!("# the GPU profile's {tier} tier (#892): why each test file runs\n");
     for run in &plan.runs {
         let why = match &run.why {
             Why::Canary => "a canary".to_owned(),
+            Why::Represents { area, path } => format!("area {area}'s representative ({path})"),
             Why::Area { area, path } => format!("area {area} ({path})"),
             Why::Own { path } => format!("its own file ({path})"),
             Why::Unclaimed { path } => format!("unclaimed ({path})"),
@@ -592,27 +738,31 @@ pub fn render(plan: &Plan, packages: &BTreeMap<String, String>) -> String {
 ", run.path);
     }
     for path in &plan.unclaimed {
-        text += &format!("# unclaimed, every quick file runs: {path}
-");
+        let every = match plan.profile {
+            Profile::Quick => "every quick file runs",
+            Profile::Minimal => "every area's representative runs",
+        };
+        text += &format!("# unclaimed, {every}: {path}\n");
     }
     for path in &plan.skipped {
         text += &format!("# skipped: {path}
 ");
     }
     for path in &plan.left_out {
-        text += &format!("# left out, full only: {path}
-");
+        text += &format!("# left out, full only: {path}\n");
+    }
+    for path in &plan.quick_only {
+        text += &format!("# left out, narrowed in the quick tier: {path}\n");
     }
     text += &match &plan.ctest {
-        Ctest::None => "# ctest: no kernel change
-ctest none
-".to_owned(),
+        Ctest::None => "# ctest: no kernel change\nctest none\n".to_owned(),
         Ctest::All { path } => format!("# ctest: every op test, for {path}, which no ctest line claims
 ctest all
 "),
-        Ctest::Prefixes(prefixes) => format!("# ctest: the op tests of the touched areas
-ctest ^({})
-", prefixes.join("|")),
+        Ctest::Prefixes(prefixes) => {
+            let smoke = plan.smoke.as_ref().map_or(String::new(), |path| format!(", and the smoke set for {path}, which no ctest line claims"));
+            format!("# ctest: the op tests of the touched areas{smoke}\nctest ^({})\n", prefixes.join("|"))
+        }
     };
     let package_of = |path: &str| {
         let krate = path.split('/').nth(1).unwrap_or("");
@@ -920,10 +1070,145 @@ endif()
             )]),
             ..Tree::default()
         };
+        let narrows = |m: &Manifest| check(m, &tree).into_iter().filter(|problem| problem.contains(" narrows ")).collect::<Vec<_>>();
         let good = manifest("area kv crates/core/src/kv.rs\nnarrow crates/core/tests/r_gpu.rs kv env IGNIS_R_LOADS=a: b\n");
-        assert_eq!(check(&good, &tree), Vec::<String>::new());
+        assert_eq!(narrows(&good), Vec::<String>::new());
         let bad = manifest("area kv crates/core/src/kv.rs\nnarrow crates/core/tests/r_gpu.rs kv env IGNIS_R_LOADS=a IGNIS_R_LOAD=a: b\n");
-        assert_eq!(check(&bad, &tree), ["crates/core/tests/r_gpu.rs narrows with IGNIS_R_LOAD, which its source never reads"]);
+        assert_eq!(narrows(&bad), ["crates/core/tests/r_gpu.rs narrows with IGNIS_R_LOAD, which its source never reads"]);
+    }
+
+    /// A manifest of three areas, a representative each, and a smoke set.
+    fn minimal_manifest() -> Manifest {
+        manifest(
+            "watch kernel/** crates/*/src/**\n\
+             cpu kernel/tests/bench_*\n\
+             area fn kernel/src/flash_next/** crates/core/src/flash_next/**\n\
+             area rounds kernel/src/decode_graph* crates/core/src/verify_run.rs\n\
+             area image kernel/src/image/**\n\
+             ctest ignis_kernel_flash_next_ fn\n\
+             ctest ignis_kernel_decode_graph_ rounds\n\
+             smoke ignis_kernel_op_tests ignis_kernel_seq_\n\
+             canary crates/server/tests/hq_canary_gpu.rs rounds\n\
+             quick crates/core/tests/fn_rep_gpu.rs fn\n\
+             quick crates/core/tests/fn_other_gpu.rs fn\n\
+             quick crates/core/tests/graph_rep_gpu.rs rounds fn\n\
+             quick crates/core/tests/image_rep_gpu.rs image\n\
+             narrow crates/core/tests/round_identity_gpu.rs rounds env IGNIS_ROUND_IDENTITY_LOADS=a: the other loads\n\
+             full crates/core/tests/fn_slow_gpu.rs fn\n\
+             minimal crates/core/tests/fn_rep_gpu.rs fn\n\
+             minimal crates/core/tests/graph_rep_gpu.rs rounds\n\
+             minimal crates/core/tests/image_rep_gpu.rs image\n",
+        )
+    }
+
+    #[test]
+    fn the_minimal_tier_runs_the_canaries_each_touched_areas_representative_and_the_quick_files_the_diff_changes() {
+        let m = minimal_manifest();
+        let includes = Includes::from([("crates/core/tests/image_rep_gpu.rs".to_owned(), vec!["crates/core/tests/support/**".to_owned()])]);
+        let plan = minimal(&m, &["docs/user/index.md"], &includes, &[]).unwrap();
+        assert_eq!(ran(&plan), ["crates/server/tests/hq_canary_gpu.rs"]);
+
+        let changed = ["kernel/src/flash_next/qsa.cu", "crates/core/tests/fn_other_gpu.rs"];
+        let plan = minimal(&m, &changed, &includes, &[]).unwrap();
+        assert_eq!(ran(&plan), ["crates/server/tests/hq_canary_gpu.rs", "crates/core/tests/fn_rep_gpu.rs", "crates/core/tests/fn_other_gpu.rs"]);
+        assert_eq!(plan.runs[1].why, Why::Represents { area: "fn".into(), path: "kernel/src/flash_next/qsa.cu".into() });
+        assert_eq!(plan.runs[2].why, Why::Own { path: "crates/core/tests/fn_other_gpu.rs".into() });
+        assert_eq!(plan.left_out, ["crates/core/tests/fn_slow_gpu.rs"], "a full file stays full");
+
+        let plan = minimal(&m, &["crates/core/src/verify_run.rs"], &includes, &[]).unwrap();
+        assert_eq!(ran(&plan), ["crates/server/tests/hq_canary_gpu.rs", "crates/core/tests/graph_rep_gpu.rs"]);
+        assert_eq!(plan.quick_only, ["crates/core/tests/round_identity_gpu.rs"], "a narrowed file runs in quick alone");
+
+        let plan = minimal(&m, &["crates/core/tests/support/bf16.rs"], &includes, &[]).unwrap();
+        assert_eq!(ran(&plan), ["crates/server/tests/hq_canary_gpu.rs", "crates/core/tests/image_rep_gpu.rs"], "a support file runs its includers' areas' representatives");
+
+        let plan = minimal(&m, &["crates/core/src/scheduler.rs"], &includes, &[]).unwrap();
+        assert_eq!(
+            ran(&plan),
+            ["crates/server/tests/hq_canary_gpu.rs", "crates/core/tests/fn_rep_gpu.rs", "crates/core/tests/graph_rep_gpu.rs", "crates/core/tests/image_rep_gpu.rs"],
+            "an unclaimed path runs every area's representative, not every quick file"
+        );
+        assert_eq!(plan.runs[3].why, Why::Unclaimed { path: "crates/core/src/scheduler.rs".into() });
+    }
+
+    #[test]
+    fn the_minimal_tiers_op_tests_are_the_touched_areas_prefixes_and_the_smoke_set_for_a_kernel_path_none_claims() {
+        let m = minimal_manifest();
+        let plan = |changed: &[&str]| minimal(&m, changed, &Includes::new(), &[]).unwrap();
+        assert_eq!(plan(&["crates/core/src/flash_next/moe.rs"]).ctest, Ctest::None);
+        assert_eq!(plan(&["kernel/tests/bench_fp8.cu"]).ctest, Ctest::None);
+        assert_eq!(plan(&["kernel/src/flash_next/qsa.cu"]).ctest, Ctest::Prefixes(vec!["ignis_kernel_flash_next_".into()]));
+        let smoked = plan(&["kernel/src/decode_graph.cu", "kernel/src/step.cu"]);
+        assert_eq!(
+            smoked.ctest,
+            Ctest::Prefixes(vec!["ignis_kernel_decode_graph_".into(), "ignis_kernel_op_tests".into(), "ignis_kernel_seq_".into()])
+        );
+        assert_eq!(smoked.smoke.as_deref(), Some("kernel/src/step.cu"));
+        assert_eq!(plan(&["kernel/src/image/vae.cu"]).smoke.as_deref(), Some("kernel/src/image/vae.cu"), "an area with no ctest line");
+
+        let packages = BTreeMap::from([("core".to_owned(), "ignis-core".to_owned()), ("server".to_owned(), "ignis-server".to_owned())]);
+        let text = render(&smoked, &packages);
+        let lines: Vec<&str> = text.lines().filter(|line| !line.starts_with('#')).collect();
+        assert_eq!(
+            lines,
+            [
+                "ctest ^(ignis_kernel_decode_graph_|ignis_kernel_op_tests|ignis_kernel_seq_)",
+                "run ignis-server hq_canary_gpu",
+                "run ignis-core fn_rep_gpu graph_rep_gpu image_rep_gpu",
+            ]
+        );
+        for said in [
+            "# the GPU profile's minimal tier (#892): why each test file runs",
+            "# crates/core/tests/fn_rep_gpu.rs: unclaimed (kernel/src/step.cu)",
+            "# unclaimed, every area's representative runs: kernel/src/step.cu",
+            "# ctest: the op tests of the touched areas, and the smoke set for kernel/src/step.cu, which no ctest line claims",
+        ] {
+            assert!(text.lines().any(|line| line == said), "no line `{said}` in:\n{text}");
+        }
+        let text = render(&plan(&["crates/core/src/verify_run.rs"]), &packages);
+        for said in [
+            "# crates/core/tests/graph_rep_gpu.rs: area rounds's representative (crates/core/src/verify_run.rs)",
+            "# left out, narrowed in the quick tier: crates/core/tests/round_identity_gpu.rs",
+        ] {
+            assert!(text.lines().any(|line| line == said), "no line `{said}` in:\n{text}");
+        }
+    }
+
+    #[test]
+    fn the_check_holds_every_area_to_one_minimal_representative_of_its_own_and_the_smoke_set_to_op_tests() {
+        let tree = Tree {
+            files: ["crates/core/tests/a_gpu.rs", "crates/core/tests/b_gpu.rs", "crates/core/tests/c_gpu.rs", "crates/core/src/kv.rs", "kernel/src/moe_decode.cu"]
+                .map(str::to_owned)
+                .into(),
+            ignored: ["crates/core/tests/a_gpu.rs", "crates/core/tests/b_gpu.rs", "crates/core/tests/c_gpu.rs"].map(str::to_owned).into(),
+            ctest_cmake: "add_test(NAME ignis_kernel_moe_decode_test COMMAND x)".to_owned(),
+            ..Tree::default()
+        };
+        let lines = "area kv crates/core/src/kv.rs\n\
+                     area moe kernel/src/moe_*\n\
+                     area seq crates/core/src/kv.rs\n\
+                     ctest ignis_kernel_moe_ moe\n\
+                     quick crates/core/tests/a_gpu.rs kv moe\n\
+                     quick crates/core/tests/b_gpu.rs kv seq\n\
+                     full crates/core/tests/c_gpu.rs seq\n";
+        let good = manifest(&format!("{lines}minimal crates/core/tests/a_gpu.rs kv moe\nminimal crates/core/tests/b_gpu.rs seq\nsmoke ignis_kernel_moe_decode_test\n"));
+        assert_eq!(check(&good, &tree), Vec::<String>::new());
+        let problems = check(
+            &manifest(&format!(
+                "{lines}minimal crates/core/tests/a_gpu.rs kv seq\nminimal crates/core/tests/b_gpu.rs kv\nminimal crates/core/tests/c_gpu.rs seq\nsmoke ignis_kernel_attention_\n"
+            )),
+            &tree,
+        );
+        for expected in [
+            "area kv has 2 minimal representatives",
+            "area moe has no minimal representative",
+            "minimal crates/core/tests/a_gpu.rs represents seq, which is not one of its areas",
+            "minimal crates/core/tests/c_gpu.rs is not a quick or canary file of the manifest",
+            "smoke ignis_kernel_attention_ names no test of kernel/tests/CMakeLists.txt",
+        ] {
+            assert!(problems.iter().any(|problem| problem == expected), "no problem `{expected}` in {problems:#?}");
+        }
+        assert!(check(&manifest(lines), &tree).iter().any(|problem| problem == "no smoke line: an unclaimed kernel path runs no op test in the minimal tier"));
     }
 
     #[test]
@@ -966,6 +1251,8 @@ endif()
              area moe kernel/src/moe_*
              ctest ignis_kernel_moe_ moe
              quick crates/core/tests/a_gpu.rs kv moe
+             minimal crates/core/tests/a_gpu.rs kv moe
+             smoke ignis_kernel_moe_
              exempt crates/core/tests/b_gpu.rs: its legs touch no GPU
              exempt crates/server/src/speech/cpu.rs: a dictation on the CPU
 ",

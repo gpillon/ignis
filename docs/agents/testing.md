@@ -399,6 +399,16 @@ touch. The quick tier runs what the diff's areas need:
   `run <package> <binary>...` per package and one
   `narrow <package> <binary> K=V...` per narrowed file. `--head <ref>` plans
   a commit range without checking it out.
+- **The minimal tier** (from 0.12.0), `make gpu-profile-minimal`
+  (`--minimal` to `gpu-plan`, `-Minimal`/`--minimal` to the scripts), aims at
+  30 minutes for any diff: the canaries; for each area the diff touches (or
+  whose file's support file it changes) the area's one `minimal`
+  representative, a quick or canary file that runs its main path in about two
+  minutes; the quick files the diff changes; CTest's prefixes of the touched
+  kernel areas, and for a kernel path no `ctest` line claims the manifest's
+  `smoke` set (about 80 s) in place of every op test. A path no area claims
+  runs every area's representative, not every quick file; narrowed and full
+  files do not run.
 - **The run** is the profile's, from the same script (`-Quick`, `-Base`,
   `-Skip`, `-DryRun` on Windows; `--quick`, `--base`, `--skip`, `--dry-run` on
   Linux): the builds before the lock (Windows), then the lock, the preflight,
@@ -412,19 +422,24 @@ touch. The quick tier runs what the diff's areas need:
   in the manifest, when the manifest names a file, an area or a CTest prefix
   that does not exist, a glob that matches nothing, or a `narrow` key its
   file's source holds no `"K"` literal of (a typo guard: it does not prove
-  the test reads the key, only names it). A new GPU test file
+  the test reads the key, only names it), an area with no `minimal`
+  representative or more than one, a representative outside its area or not
+  a quick or canary file, or no `smoke` line. A new GPU test file
   takes its line in the same commit; a file whose tests the profile never
   runs (a feature it does not turn on, a not-GPU leg) is `exempt` with its
   reason.
 
-**When a spec runs which.** The gates before a spec's last one (a ticket
-merged into its integration branch, a fix re-checked after a gate found it)
-run the quick tier against the integration branch's base; a gate run again on
-a tree that has not changed since (one stopped half way) skips the files it
-already ran green (`GPU_QUICK_SKIP`). The commit `main` moves to runs the
-whole profile ("Done means", item 4), as does a release: the full files and
-what a manifest line may have missed run there. A dry run first
-(`make gpu-profile-quick DRY_RUN=1`) says what the gate will run.
+**When each tier runs** (from 0.12.0):
+
+- **minimal**: a ticket's GPU check during a spec (against the integration
+  branch's base), and a small GPU change landing on `main`;
+- **quick**: a spec's end gate;
+- **full** (`make gpu-profile`): a minor release (x.y.0), or when the owner
+  asks; the full files and what a manifest line may have missed run there.
+
+A gate run again on a tree that has not changed since (one stopped half way)
+skips the files it already ran green (`GPU_QUICK_SKIP`); a dry run first
+(`DRY_RUN=1`) says what it will run.
 
 ## Testing one area
 
@@ -872,12 +887,13 @@ mk/cuda-build-check.sh --require '86;120a' <binary>...`.
    `logits-capture` adds the one GPU test the profile never builds
    (`flash_next_rope_logits_gpu.rs`, bit-exact on the card that recorded
    its capture, ADR 0059), which nothing else would compile.
-4. a change that touches the GPU: the full GPU profile green on the commit
-   `main` moves to (the gates before it run the quick tier: "The quick
-   tier" above), beside the green `ci/<n>` run (`make gpu-profile`, which
-   takes the GPU lock and waits for it — preflight passed,
-   `IGNIS_GPU_PROFILE=1` for the run — never a skip); a kernel change also
-   needs `kernel/build.ps1` clean and the leaf's op tests green. A change
+4. a change that touches the GPU: its tier of the GPU profile green on the
+   commit `main` moves to, beside the green `ci/<n>` run: the minimal tier
+   for a ticket or a small change, the quick tier for a spec's end, the full
+   profile for a minor release or when the owner asks ("When each tier
+   runs", above). Each takes the GPU lock and waits for it — preflight
+   passed, `IGNIS_GPU_PROFILE=1` for the run — never a skip; a kernel change
+   also needs `kernel/build.ps1` clean and the op tests its tier runs green. A change
    touches the GPU when one of its changed files is under `kernel/`, is a
    `*_gpu.rs` test, or is a Rust file that contains `feature = "cuda"`, so
    whoever lands it reads the answer off the diff, with no judgement: any

@@ -1,7 +1,8 @@
-# The GPU test files and the quick tier of the GPU profile (#892):
-# `make gpu-profile-quick` runs the `quick` files whose areas a diff touches,
-# and the canaries whatever it touches; `make gpu-profile` runs every one, as
-# before. crates/gpu-plan reads this file (its `gpu-plan` binary prints the
+# The GPU test files and the quick and minimal tiers of the GPU profile
+# (#892): `make gpu-profile-quick` runs the `quick` files whose areas a diff
+# touches, and the canaries whatever it touches; `make gpu-profile-minimal`
+# the canaries, one `minimal` representative per touched area and the quick
+# files the diff changes; `make gpu-profile` runs every one, as before. crates/gpu-plan reads this file (its `gpu-plan` binary prints the
 # plan the profile scripts run) and crates/gpu-plan/tests/manifest.rs holds it
 # to the tree: every file under crates/*/tests/ or crates/*/src/ of a crate the
 # profile sweeps that holds an #[ignore]d test is listed here, as a test file
@@ -23,6 +24,11 @@
 #                                  and one under kernel/ every op test (CTest)
 #   cpu <glob>...                  watched paths no GPU test depends on
 #   ctest <name prefix> <area>...  the op tests a kernel change in one of these areas runs
+#   minimal <test file> <area>...  the minimal tier's representative of these areas: a quick or canary
+#                                  file of each, that runs the area's main path in about two minutes or
+#                                  less; every area has exactly one
+#   smoke <name prefix>...         the op tests the minimal tier runs, about a minute and a half, for a
+#                                  kernel path no ctest line claims (the quick tier runs every one)
 #
 # An area is what a test covers, not everything it links: the engine's shared
 # core (the step, the scheduler, the model and sequence ABI, the device) is
@@ -121,6 +127,44 @@ ctest ignis_kernel_permit_mask sampling
 ctest ignis_kernel_attention_readout decide
 ctest ignis_kernel_model_load load
 ctest ignis_kernel_card_lever load
+
+# --- the minimal tier ---------------------------------------------------------
+# One representative per area, its measured wall time on the RTX 5090 beside
+# it (the 2026-12-07 profile and targeted runs); a canary that runs the
+# area's main path is its representative at no cost. An unclaimed path runs
+# every one: with the canaries and the smoke set about nine minutes, and
+# image_runner_gpu, which has no measured time yet.
+minimal crates/server/tests/flash_next_parallel_tool_calls_gpu.rs fn           # the canary, 48 s: Flash-Next's production load, served
+minimal crates/server/tests/flash_next_vision_canary_gpu.rs qwen4 vision        # 88 s: Flash-Next and Qwen4-35B-A3B answer an image, served
+minimal crates/server/tests/image_runner_gpu.rs image                          # unmeasured: a generation and an edit over HTTP
+minimal crates/core/tests/trellis_logits_gpu.rs trellis                        # 18 s
+minimal crates/core/tests/moe_artifact_gpu.rs moe                              # 6 s
+minimal crates/core/tests/expert_residency_gpu.rs residency                    # 12 s
+minimal crates/runtime/tests/cuda_leaf_dflash2_gpu.rs dflash2                  # 11 s
+minimal crates/runtime/tests/cuda_leaf_mtp_gpu.rs mtp                          # 10 s
+minimal crates/core/tests/hq_decode_attention_gpu.rs hq                        # 35 s
+minimal crates/core/tests/fp8_exceptions_gpu.rs fp8                            # 50 s
+minimal crates/core/tests/seq_snapshot_gpu.rs seq                              # 22 s
+minimal crates/core/tests/prefix_reuse_gpu.rs reuse                            # 10 s
+minimal crates/runtime/tests/cuda_leaf_kv_ram_gpu.rs kv-host                   # 17 s
+minimal crates/runtime/tests/cuda_leaf_gpu.rs leaf-27b                         # 11 s
+minimal crates/core/tests/chunked_prefill_gpu.rs prefill                       # 10 s
+minimal crates/server/tests/oracle_teacher_forced_gpu.rs layers bench          # 11 s: the whole stack against the recorded oracle
+minimal crates/core/tests/decode_graph_gpu.rs rounds                           # 16 s
+minimal crates/core/tests/sampling_gpu.rs sampling                             # 9 s
+minimal crates/server/tests/classify_readout_gpu.rs decide                     # 20 s
+minimal crates/core/tests/model_load_gpu.rs load artifact                      # 8 s
+minimal crates/server/tests/hq_canary_gpu.rs serving                           # the canary, 31 s: the 27B served over HTTP
+# The op tests of the engine's shared core, for a kernel path no ctest line
+# claims (the step, the model ABI, the build): about 80 s.
+smoke ignis_kernel_op_tests ignis_kernel_model_load_ ignis_kernel_seq_ ignis_kernel_round_shape_ ignis_kernel_decode_graph_
+smoke ignis_kernel_verify_return_ ignis_kernel_teacher_forcing_ ignis_kernel_one_lane_chunks_ ignis_kernel_device_zero_
+smoke ignis_kernel_driver_libraries_ ignis_kernel_card_lever_ ignis_kernel_tma_descriptor_cache_ ignis_kernel_paged_kv_budget_
+smoke ignis_kernel_bf16_linear_ ignis_kernel_nvfp4_linear_ ignis_kernel_gqa_ ignis_kernel_gdn_ ignis_kernel_kv_ ignis_kernel_mtp_round_
+smoke ignis_speculative_round_ ignis_kernel_trellis_decode_test ignis_kernel_moe_block_test ignis_kernel_flash_next_bind_
+smoke ignis_kernel_flash_next_verify_test ignis_kernel_dflash2_window_test ignis_kernel_hq_decode_attention_route_
+smoke ignis_kernel_hq_verify_exact_ ignis_kernel_fp8_exception_arms_ ignis_kernel_residency_graph_test ignis_kernel_tiled_argmax_
+smoke ignis_kernel_host_mapped_embedding_
 
 # --- the canaries: one served test per model family ---------------------------
 canary crates/server/tests/hq_canary_gpu.rs serving hq bench
