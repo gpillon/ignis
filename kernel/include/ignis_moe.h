@@ -99,9 +99,9 @@ struct ignis_moe_slot {
  * (a file declares one for its routed experts, the MTP head's table its own; ignis_model.h's
  * `expert_format` and `mtp_expert_format`): IGNIS_MOE_FORMAT_TRELLIS runs ignis_moe_experts_decode
  * and _prefill below, at each slot's K; IGNIS_MOE_FORMAT_NVFP4 runs ignis_moe_nvfp4_experts_decode_mma
- * (GitHub #849) and ignis_moe_nvfp4_experts_prefill (GitHub #847, at the end of this header). A
- * program refuses at load a table of any format whose entries this build does not have, by name,
- * before any launch. */
+ * (GitHub #849) and ignis_moe_nvfp4_experts_prefill_mma (GitHub #848), held to the reference kernels
+ * at the end of this header (GitHub #847). A program refuses at load a table of any format whose
+ * entries this build does not have, by name, before any launch. */
 #define IGNIS_MOE_FORMAT_TRELLIS 0u
 #define IGNIS_MOE_FORMAT_NVFP4 1u
 
@@ -342,6 +342,19 @@ int32_t ignis_moe_nvfp4_experts_prefill(const void *x, uint32_t tokens, const in
                                         const struct ignis_moe_slot *slots,
                                         const struct ignis_moe_nvfp4_scales *scales,
                                         const struct ignis_moe_workspace *workspace, int64_t *acc, void *stream);
+
+/* ---- routed experts in NVFP4: a prompt chunk on the FP4 tensor cores (GitHub #848, spec #842) ---
+ * ignis_moe_nvfp4_experts_prefill's prompt rows, the arithmetic above, on mma.m16n8k64 with the
+ * block scales: x quantized once per token, each record read through the slot table with cp.async
+ * copies. A row's product sums its columns in the tensor cores' order, FP32, not one after another,
+ * so it is the reference's within that sum's rounding and the BF16 and FP4 roundings it moves, not
+ * bit for bit. `x` 16-byte aligned; the workspace is the reference's, the x and h codes in its
+ * prepared operand's region. The arguments are ignis_moe_nvfp4_experts_prefill's. The program
+ * runs a prompt chunk's NVFP4 routed experts on this one. */
+int32_t ignis_moe_nvfp4_experts_prefill_mma(const void *x, uint32_t tokens, const int32_t *ids, const float *weights,
+                                            const struct ignis_moe_slot *slots,
+                                            const struct ignis_moe_nvfp4_scales *scales,
+                                            const struct ignis_moe_workspace *workspace, int64_t *acc, void *stream);
 
 /* Blocks the host until `stream` (NULL: the legacy default stream) has finished its work; for
  * tests and tools that drive the ops directly. */

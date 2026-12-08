@@ -1034,6 +1034,14 @@ add_test(NAME ignis_kernel_moe_nvfp4_decode_test COMMAND ignis_kernel_moe_nvfp4_
 foreach(mode IN ITEMS trap-tag trap-null)
   add_test(NAME ignis_kernel_moe_nvfp4_decode_${mode}_test COMMAND ignis_kernel_moe_nvfp4_decode_test ${mode})
 endforeach()
+# Qwen4-35B-A3B's routed experts in NVFP4 for a prompt chunk on the FP4 tensor cores (GitHub #848):
+# held to the host reference of the decoded records (moe_nvfp4_host.h), 256 synthetic records and
+# layer 20 of the real file ($IGNIS_QWEN4_NVFP4_DIR; unset, a SKIP line outside the GPU profile).
+add_executable(ignis_kernel_moe_nvfp4_mma_test test_moe_nvfp4_mma.cu)
+target_compile_definitions(ignis_kernel_moe_nvfp4_mma_test PRIVATE IGNIS_TEST_QWEN4_35B_A3B)
+target_link_libraries(ignis_kernel_moe_nvfp4_mma_test PRIVATE ignis_kernel ignis_vendor)
+add_test(NAME ignis_kernel_moe_nvfp4_mma_test COMMAND ignis_kernel_moe_nvfp4_mma_test)
+set_tests_properties(ignis_kernel_moe_nvfp4_mma_test PROPERTIES TIMEOUT 600)
 # --- the 27B's dense trellis linear (spec 27b-16gb/02, GitHub #337): OURS ---------------------
 #
 # kernel/include/ignis_trellis_linear.h. The fixtures under fixtures/trellis_dense/ were recorded
@@ -1085,6 +1093,11 @@ target_link_libraries(ignis_kernel_moe_bench_qwen4 PRIVATE ignis_kernel ignis_ve
 add_executable(ignis_kernel_moe_nvfp4_decode_bench bench_moe_nvfp4_decode.cu)
 target_compile_definitions(ignis_kernel_moe_nvfp4_decode_bench PRIVATE IGNIS_TEST_QWEN4_35B_A3B)
 target_link_libraries(ignis_kernel_moe_nvfp4_decode_bench PRIVATE ignis_kernel ignis_vendor)
+# Qwen4-35B-A3B's routed experts for one prompt chunk of one layer of the real files: the NVFP4
+# records on the FP4 tensor cores against the trellis prompt route (GitHub #848). A tool too.
+add_executable(ignis_kernel_moe_nvfp4_mma_bench bench_moe_nvfp4_mma.cu)
+target_compile_definitions(ignis_kernel_moe_nvfp4_mma_bench PRIVATE IGNIS_TEST_QWEN4_35B_A3B)
+target_link_libraries(ignis_kernel_moe_nvfp4_mma_bench PRIVATE ignis_kernel ignis_vendor)
 
 # GitHub #302 (spec flash-next/04): OURS -- the GDN layer count and value-head count as two
 # topology numbers at the binder. Host-only (every arm fails at binding), like the other
@@ -1656,6 +1669,7 @@ set(ignis_sm120a_only_tests
   ignis_kernel_moe_nvfp4_decode_test
   ignis_kernel_moe_nvfp4_decode_trap-tag_test
   ignis_kernel_moe_nvfp4_decode_trap-null_test
+  ignis_kernel_moe_nvfp4_mma_test
   ignis_kernel_fp8_exception_arms_test
   ignis_kernel_image_gemm_test
   ignis_kernel_flash_next_prompt_fp8_test

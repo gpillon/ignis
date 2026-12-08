@@ -327,6 +327,7 @@ canary crates/runtime/tests/qwen4_dflash2_moves_gpu.rs fn qwen4 dflash2 kv-host
 exempt crates/artifact/tests/flash_next_artifact.rs: its leg hashes the Flash-Next artifact's expert bytes on the CPU, which guards the artifact and not the code: a not-GPU leg the profile skips by name ($NotGpuLegs), run after each conversion or pack of the artifact (tools/flash-next-converter/launch.ps1 runs it)
 quick crates/artifact/tests/layer_reference_real.rs layers artifact
 quick crates/artifact/tests/nvml_memory_gpu.rs load artifact
+exempt crates/artifact/tests/qwen4_nvfp4_artifact.rs: its leg opens the DFlash2 drafter of Qwen4-35B-A3B's NVFP4 file on the CPU, which guards the file and not the code: a not-GPU leg the profile skips by name ($NotGpuLegs), run after each pack of the file
 
 # --- crates/core ----------------------------------------------------------------
 full crates/core/tests/chunk_decomposition_gpu.rs prefill
