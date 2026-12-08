@@ -163,13 +163,17 @@
 //! reading line is printed, and beside it the L2 norm of the two special
 //! tokens' embedding rows against the text rows' median.
 //!
-//! `IGNIS_VISION_ARMS=g` runs only C and G (16 prompts, the drafter checks
-//! only on C: about 5 minutes instead of about 15); the report then leaves
-//! out the readings that need the other arms. Unset, every arm runs.
+//! **Since #565 closed (GitHub #901).** D, E and G are measured no more: the
+//! study they answered is closed (no one piece carried the drift), and their
+//! readings, printed, held nothing. D and E keep their plain rounds on both
+//! loads, which the cross-load trunk check below holds: their inputs, text
+//! positions and a text's n-gram rows over a multimodal span, are no other
+//! arm's. G, a text prompt whose trunk check was never held, is gone, with
+//! its reading, the pieces' reading and `IGNIS_VISION_ARMS`. F stays, for the
+//! scatter it holds bit for bit. Run by hand as:
 //!
 //! ```text
 //! cargo test -p ignis-core --features cuda --test flash_next_vision_speculative_gpu -- --ignored --nocapture --test-threads=1
-//! IGNIS_VISION_ARMS=g cargo test -p ignis-core --features cuda --test flash_next_vision_speculative_gpu -- --ignored --nocapture --test-threads=1
 //! ```
 //!
 //! Machine-local: the directory
@@ -177,8 +181,9 @@
 //! images are the server's fixture (`crates/server/tests/fixtures/vision_canary/`).
 //! Explicit GPU profile (ADR 0006): outside `IGNIS_GPU_PROFILE=1` a missing
 //! artifact, companion or GPU is a skip, under it a failure. Two loads one
-//! after the other, each pinning the ~38 GB expert pool; 48 prompts, the
-//! piece arms' and G's without the drafter checks: about 15 minutes on the RTX 5090.
+//! after the other, each pinning the ~38 GB expert pool; 32 prompts measured
+//! (F's without the drafter checks) and D's and E's 16 run plain on each load:
+//! less than the 12 minutes all seven arms took on the RTX 5090 (2026-12-07).
 
 #![cfg(feature = "cuda")]
 
@@ -293,16 +298,10 @@ enum Arm {
     /// F: B with its placeholders' text ids embedded by the lookup, no
     /// pool and no scatter.
     Lookup,
-    /// G (GitHub #565): C with only the vision start and end where the
-    /// image's run sits in A.
-    Specials,
 }
 
 impl Arm {
-    const ALL: [Arm; 7] =
-        [Arm::Image, Arm::Placed, Arm::Text, Arm::TextPositions, Arm::TextNgram, Arm::Lookup, Arm::Specials];
-    /// The arms that each take one piece of B's path back to C's.
-    const PIECES: [Arm; 3] = [Arm::TextPositions, Arm::TextNgram, Arm::Lookup];
+    const ALL: [Arm; 6] = [Arm::Image, Arm::Placed, Arm::Text, Arm::TextPositions, Arm::TextNgram, Arm::Lookup];
 
     fn label(self) -> &'static str {
         match self {
@@ -312,17 +311,6 @@ impl Arm {
             Arm::TextPositions => "D, placed at text positions",
             Arm::TextNgram => "E, placed with the text's n-gram rows",
             Arm::Lookup => "F, placed through the lookup",
-            Arm::Specials => "G, text with the vision start and end",
-        }
-    }
-
-    /// The piece of B's path the arm takes back to C's.
-    fn piece(self) -> &'static str {
-        match self {
-            Arm::TextPositions => "the three-axis positions and the rope delta (a property of the input)",
-            Arm::TextNgram => "the n-gram rows hashing the placeholders (a property of the input)",
-            Arm::Lookup => "the scatter out of the pool (a defect: it writes what the lookup writes)",
-            Arm::Image | Arm::Placed | Arm::Text | Arm::Specials => "no piece",
         }
     }
 
@@ -330,6 +318,12 @@ impl Arm {
     /// module's doc), which the piece arms leave out.
     fn checks_drafters(self) -> bool {
         matches!(self, Arm::Image | Arm::Placed | Arm::Text)
+    }
+
+    /// Whether the prompt is measured (GitHub #901: every arm but D and E,
+    /// which run their plain rounds alone, for the cross-load trunk check).
+    fn measured(self) -> bool {
+        !matches!(self, Arm::TextPositions | Arm::TextNgram)
     }
 }
 
@@ -355,11 +349,6 @@ struct Prompt {
     hashed: Option<Vec<u32>>,
     multimodal: Option<Multimodal>,
     placeholders: Placeholders,
-}
-
-/// Whether `IGNIS_VISION_ARMS=g` asks for C and G alone.
-fn arms_only_g() -> bool {
-    std::env::var("IGNIS_VISION_ARMS").is_ok_and(|v| v.eq_ignore_ascii_case("g"))
 }
 
 /// `ignis_server::media::load_processor`'s processor at this load's context.
@@ -465,22 +454,8 @@ fn prompts(dir: &Path) -> Vec<Prompt> {
                 multimodal: None,
                 placeholders: Placeholders::Lookup,
             });
-            // G: the text control with only the run's two ends the vision start and end: F's
-            // ids (`looked_up`), hashed as themselves, no media and no three-axis positions.
-            all.push(Prompt {
-                name: format!("{name} as text with the vision start and end"),
-                arm: Arm::Specials,
-                tokens: looked_up,
-                hashed: None,
-                multimodal: None,
-                placeholders: Placeholders::Lookup,
-            });
             all.push(Prompt { name, arm: Arm::Image, tokens, hashed: None, multimodal: Some(multimodal), placeholders: Placeholders::Tower });
         }
-    }
-    // IGNIS_VISION_ARMS=g: only C and G (the module's doc).
-    if arms_only_g() {
-        all.retain(|prompt| matches!(prompt.arm, Arm::Text | Arm::Specials));
     }
     // Stable: each arm's prompts stay in the canaries' order.
     all.sort_by_key(|prompt| (prompt.arm.checks_drafters(), prompt.arm as usize));
@@ -893,7 +868,7 @@ fn report(measured: &[Measured]) {
     for arm in Arm::ALL {
         let of: Vec<&Measured> = measured.iter().filter(|m| m.arm == arm).collect();
         if of.is_empty() {
-            // An arm left out (IGNIS_VISION_ARMS).
+            // An arm not measured (D and E).
             stats.push(Vec::new());
             continue;
         }
@@ -947,18 +922,6 @@ fn report(measured: &[Measured]) {
     }
     let (image, placed, text) = (&stats[0], &stats[1], &stats[2]);
     let ratio = |a: (f32, f32), b: (f32, f32)| (a.0 / b.0.max(f32::MIN_POSITIVE), a.1 / b.1.max(f32::MIN_POSITIVE));
-    if !text.is_empty() && !stats[Arm::Specials as usize].is_empty() {
-        let specials = &stats[Arm::Specials as usize];
-        let over_text: Vec<f32> = (0..PAIRS.len()).map(|i| ratio(specials[i], text[i]).0).collect();
-        println!(
-            "{} / text drift, medians (plain/prefill, verify/prefill, verify/plain) {over_text:.2?}",
-            Arm::Specials.label()
-        );
-        println!(
-            "the vision start and end's reading (cuts {PATH_AS_TEXT}x and {PATH_DRIFTS}x on G over the text controls): {}",
-            specials_reading(&over_text)
-        );
-    }
     if image.is_empty() || placed.is_empty() || text.is_empty() {
         return;
     }
@@ -980,78 +943,6 @@ fn report(measured: &[Measured]) {
         "the reading (placed / text medians {placed_over_text:.2?}, cuts {PATH_AS_TEXT}x and {PATH_DRIFTS}x): {}",
         reading(&placed_over_text)
     );
-    // GitHub #565: each piece arm over C, and over B beside.
-    let (mut back, mut between) = (Vec::new(), Vec::new());
-    for arm in Arm::PIECES {
-        let of = &stats[arm as usize];
-        if of.is_empty() {
-            continue;
-        }
-        let over_text: Vec<f32> = (0..PAIRS.len()).map(|i| ratio(of[i], text[i]).0).collect();
-        let over_placed: Vec<f32> = (0..PAIRS.len()).map(|i| ratio(of[i], placed[i]).0).collect();
-        let verdict = piece_reading(&over_text);
-        println!(
-            "{} / text drift, medians (plain/prefill, verify/prefill, verify/plain) {over_text:.2?}, over the placed text rows {over_placed:.2?}: {}",
-            arm.label(),
-            match verdict {
-                Some(true) => "back",
-                Some(false) => "not back",
-                None => "between the cuts",
-            }
-        );
-        match verdict {
-            Some(true) => back.push(arm),
-            None => between.push(arm),
-            Some(false) => {}
-        }
-    }
-    println!(
-        "the pieces' reading (cuts {PATH_AS_TEXT}x and {PATH_DRIFTS}x on each arm over the text controls): {}",
-        pieces_reading(&back, &between)
-    );
-}
-
-/// G's reading on its median over C, each route pair (the module's doc).
-fn specials_reading(over_text: &[f32]) -> &'static str {
-    if over_text.iter().all(|&r| r <= PATH_AS_TEXT) {
-        "the vision start and end do not carry the drift: the doubling belongs to the multimodal span as a whole"
-    } else if over_text.iter().any(|&r| r >= PATH_DRIFTS) {
-        "the two special tokens carry the drift, on the pairs past the cut: a property of the model's inputs, not a defect"
-    } else {
-        "inconclusive: a pair between the cuts, none past them"
-    }
-}
-
-/// A piece arm's reading on its median over C, each route pair (the module's
-/// doc): back within the first cut on every pair (`Some(true)`), not back past
-/// the second on any (`Some(false)`), else between the cuts.
-fn piece_reading(over_text: &[f32]) -> Option<bool> {
-    if over_text.iter().all(|&r| r <= PATH_AS_TEXT) {
-        Some(true)
-    } else if over_text.iter().any(|&r| r >= PATH_DRIFTS) {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-/// What the piece arms back, and between the cuts, read as (the module's doc).
-fn pieces_reading(back: &[Arm], between: &[Arm]) -> String {
-    let pieces = |arms: &[Arm]| arms.iter().map(|arm| arm.piece()).collect::<Vec<_>>().join("; ");
-    let reading = match back {
-        [] if between.is_empty() => "no one piece carries the drift: it is the multimodal span's as a whole \
-                                     (or its vision start and end's) -- #565 closes on that, the MTP test keeps \
-                                     ADR 0056's rule"
-            .to_owned(),
-        [] => "inconclusive: no arm back".to_owned(),
-        [arm] => format!("one piece carries the drift: {}", arm.piece()),
-        _ => format!("the pieces carry it only together: {}", pieces(back)),
-    };
-    if between.is_empty() {
-        reading
-    } else {
-        format!("{reading}; between the cuts: {}", pieces(between))
-    }
 }
 
 /// F against B, prompt by prompt (the canaries' order in both): whether the
@@ -1096,6 +987,10 @@ fn after_an_image_a_verify_round_keeps_the_plain_round_s_state_and_its_routes_dr
     }
     let before = ignis_core::residency::available_physical_bytes().unwrap_or(0);
 
+    // Each prompt's plain rounds on the head's load, as the trunk check reads
+    // them: a measured prompt's from its measure, D's and E's from a plain
+    // run alone (GitHub #901).
+    let mut trunks: Vec<(&Prompt, Vec<u32>, Vec<u64>, u64)> = Vec::new();
     let measured: Vec<Measured> = {
         let Some(on) = engine(true) else { return };
         println!(
@@ -1104,18 +999,30 @@ fn after_an_image_a_verify_round_keeps_the_plain_round_s_state_and_its_routes_dr
             on.verify_graphs_ready(),
             on.graph_error()
         );
-        all.iter().map(|prompt| measure(&on, prompt, eos)).collect()
+        let mut measured = Vec::new();
+        for prompt in &all {
+            if prompt.arm.measured() {
+                let m = measure(&on, prompt, eos);
+                trunks.push((prompt, m.plain.clone(), m.plain_hashes.clone(), m.prompt_row));
+                measured.push(m);
+            } else {
+                let media = embedding(&on, prompt);
+                let (tokens, rows, prompt_row) = plain(&on, prompt, media.as_ref());
+                trunks.push((prompt, tokens, rows.iter().map(|row| hash(row)).collect(), prompt_row));
+            }
+        }
+        measured
     };
     wait_for_host_memory(before);
     // The load without the head: its plain rounds against the head's load's.
     let mut cross = Vec::new();
     {
         let Some(off) = engine(false) else { return };
-        for (prompt, m) in all.iter().zip(&measured) {
+        for (prompt, plain_text, plain_hashes, plain_row) in &trunks {
             let media = embedding(&off, prompt);
             let (tokens, rows, prompt_row) = plain(&off, prompt, media.as_ref());
-            let differing = rows.iter().zip(&m.plain_hashes).filter(|(row, h)| hash(row) != **h).count();
-            cross.push((m.name.clone(), m.arm, tokens == m.plain && differing == 0 && prompt_row == m.prompt_row, differing));
+            let differing = rows.iter().zip(plain_hashes).filter(|(row, h)| hash(row) != **h).count();
+            cross.push((prompt.name.clone(), prompt.arm, tokens == *plain_text && differing == 0 && prompt_row == *plain_row, differing));
         }
     }
 
@@ -1139,33 +1046,6 @@ fn after_an_image_a_verify_round_keeps_the_plain_round_s_state_and_its_routes_dr
         );
     }
     report(&measured);
-    if all.iter().any(|prompt| prompt.arm == Arm::Specials) {
-        let reader = Reader::open(&path).expect("open the artifact");
-        let frontend = FrontendSet::from_reader(&reader).expect("frontend");
-        let specials = [single_id(&frontend, "<|vision_start|>"), single_id(&frontend, "<|vision_end|>")];
-        let mut ids: Vec<u32> = all
-            .iter()
-            .filter(|prompt| prompt.arm == Arm::Specials)
-            .flat_map(|prompt| prompt.tokens.iter().copied())
-            .filter(|id| !specials.contains(id))
-            .collect();
-        ids.sort_unstable();
-        ids.dedup();
-        let hidden = ModelConfig::qwen38_flash_next().hidden as usize;
-        let l2 = |rows: &[u16]| -> Vec<f32> {
-            rows.chunks_exact(hidden)
-                .map(|row| row.iter().map(|&b| f64::from(bf16(b)).powi(2)).sum::<f64>().sqrt() as f32)
-                .collect()
-        };
-        let mut text_l2 = l2(&embedding_rows(&reader, &ids));
-        println!(
-            "embedding rows' L2: vision start {:?}, vision end {:?}; the text rows' median {:.3} over {} distinct ids",
-            l2(&embedding_rows(&reader, &specials[..1])),
-            l2(&embedding_rows(&reader, &specials[1..])),
-            quantile(&mut text_l2, 0.5),
-            ids.len()
-        );
-    }
     let lookup = lookup_against_placed(&measured);
     println!("F against B, the plain rounds' text and rows and the prompt's last row bit for bit (the scatter writes what the lookup writes):");
     for (name, equal) in &lookup {
@@ -1186,10 +1066,8 @@ fn after_an_image_a_verify_round_keeps_the_plain_round_s_state_and_its_routes_dr
             assert!(state, "{}: the {drafter} drafter's rounds left another state than rounds without drafts", m.name);
         }
     }
-    // G is a text prompt with two special tokens: printed above, not held.
-    for (name, _, equal, differing) in
-        cross.iter().filter(|(_, arm, _, _)| !matches!(arm, Arm::Text | Arm::Specials) && text_equal)
-    {
+    // A, B and F, and D and E on their own inputs (GitHub #901: their plain rounds alone).
+    for (name, _, equal, differing) in cross.iter().filter(|(_, arm, _, _)| *arm != Arm::Text && text_equal) {
         assert!(
             equal,
             "{name}: after the image the load without the head computes another trunk ({differing} rows differ), where the text controls agree"

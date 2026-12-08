@@ -43,10 +43,10 @@
 # rather than checks (a timing, a sweep, a study); an exhaustive one whose
 # env knobs keep one run of each code path is `narrow` instead. The other
 # exhaustive files have no such knob: flash_next_speculative_gpu's two switch
-# the load's configuration, flash_next_vision_speculative_gpu's leaves out
-# every image prompt, extended_round_class_gpu sets its own and reads its
-# cells only without the other, flash_next_acceptance_gpu's names a corpus
-# file, and chunked_prefill_self_oracle_gpu and flash_next_reuse_gpu have none.
+# the load's configuration, extended_round_class_gpu sets its own and reads
+# its cells only without the other, flash_next_acceptance_gpu's names a corpus
+# file, and flash_next_vision_speculative_gpu, chunked_prefill_self_oracle_gpu
+# and flash_next_reuse_gpu have none.
 
 watch kernel/** crates/*/src/** crates/*/build.rs crates/*/Cargo.toml Cargo.toml Cargo.lock
 cpu crates/speech/** crates/gpu-plan/** crates/vendor/** crates/artifact/src/bin/** crates/core/src/mock.rs
