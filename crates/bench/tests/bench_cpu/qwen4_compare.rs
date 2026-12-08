@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use common::{MockEngine, MAX_MODEL_LEN};
+use common::{MockEngine, MockState, MAX_MODEL_LEN};
 use ignis_bench::chain_budget::{KernelShares, PARTS};
 use ignis_bench::expert_cache::Launched;
 use ignis_bench::qwen4_compare::{self, exit_code, render, Arm, Drafting, Options, Record, Servers};
@@ -177,8 +177,14 @@ fn run(opts: &Options, change: impl FnOnce(&mut Fake)) -> Ran {
 }
 
 fn run_drafting(opts: &Options, drafts: bool, change: impl FnOnce(&mut Fake)) -> Ran {
+    run_paced(opts, drafts, |_| {}, change)
+}
+
+/// [`run_drafting`] on a mock `pace` sets the prefill and the tokens' cadence of.
+fn run_paced(opts: &Options, drafts: bool, pace: impl FnOnce(&MockState), change: impl FnOnce(&mut Fake)) -> Ran {
     let metrics = if drafts { get(drafted) } else { get(drafted_nothing) };
     let engine = MockEngine::start_with(Router::new().route("/v1/tokenize", post(tokenize)).route("/metrics", metrics));
+    pace(&engine.state);
     let mut fake = Fake {
         url: engine.url().to_string(),
         config_source: "explicit",
@@ -230,6 +236,50 @@ fn each_build_starts_twice_in_mirrored_order_and_every_measure_has_a_figure() {
         assert!(ran.text.contains(section), "{section}: {}", ran.text);
     }
     assert_eq!(exit_code(&ran.record), 0, "{}", ran.text);
+}
+
+/// GitHub #832: where the longest prompt is timed, a short request is sent
+/// while one lane reads another prompt of that length, and its first token
+/// and the longest wait between its tokens are each start's figures.
+#[test]
+fn a_short_request_sent_while_a_long_prompt_is_read_is_timed_on_each_build() {
+    let opts = Options { longest_tokens: 300, reading_head_start: Duration::from_millis(15), ..options("reading") };
+    // Every request waits 60 ms for its first token, then one every 3 ms.
+    let pace = |mock: &MockState| {
+        mock.set_prefill(Duration::from_millis(60));
+        mock.set_token_interval(Duration::from_millis(3));
+    };
+    let ran = run_paced(&opts, true, pace, |_| {});
+    for start in &ran.record.starts {
+        assert!(start.errors.is_empty() && start.void.is_empty(), "{start:?}");
+        let figure = |measure: &str| start.figures.iter().find(|f| f.measure == measure).map(|f| f.value);
+        let first = figure("first token of a short request while 300 tokens are read").expect("its first token");
+        let gap = figure("longest wait between a short request's tokens while 300 tokens are read").expect("its longest wait");
+        assert!((0.06..1.0).contains(&first), "{first}");
+        assert!((0.003..0.5).contains(&gap), "{gap}");
+    }
+    for row in ["| first token of a short request while 300 tokens are read, s |", "| longest wait between a short request's tokens while 300 tokens are read, s |"] {
+        assert!(ran.text.contains(row), "{row}: {}", ran.text);
+    }
+    // The prompt it waits beside is one no other request sent: each start reads it whole.
+    let long: Vec<String> = ran.bodies.iter().map(|b| b["messages"][0]["content"].as_str().unwrap_or("").to_string()).filter(|c| (280..=320).contains(&c.split_whitespace().count())).collect();
+    let distinct: std::collections::BTreeSet<&String> = long.iter().collect();
+    assert_eq!(long.len(), 2 * ran.record.starts.len(), "the 300-token prompt timed alone and the one read beside the short request, each start");
+    assert_eq!(distinct.len(), 2, "one prompt of each, the same on every start");
+    assert_eq!(exit_code(&ran.record), 0, "{}", ran.text);
+}
+
+/// GitHub #832: a long prompt read before the short request was sent beside it
+/// times nothing, and says so.
+#[test]
+fn a_long_prompt_read_before_the_short_request_was_sent_times_no_wait() {
+    let opts = Options { longest_tokens: 300, reading_head_start: Duration::from_millis(150), ..options("read-before") };
+    let ran = run_paced(&opts, true, |mock| mock.set_prefill(Duration::from_millis(20)), |_| {});
+    for start in &ran.record.starts {
+        assert_eq!(start.errors, ["while 300 tokens are read: the 300-token prompt was read before the short request was sent"], "{start:?}");
+        assert!(!start.figures.iter().any(|f| f.measure.contains("while 300 tokens are read")), "{start:?}");
+    }
+    assert_eq!(exit_code(&ran.record), 1, "{}", ran.text);
 }
 
 #[test]
