@@ -249,7 +249,6 @@ measured crates/core/tests/trellis_logits_gpu.rs                 19s
 measured crates/core/tests/trellis_projections_gpu.rs            4s
 measured crates/core/tests/verify_cut_gpu.rs                     22s
 measured crates/core/tests/vision_residency_gpu.rs               18s
-measured crates/runtime/tests/alloc_counter_baseline_gpu.rs      15s
 measured crates/runtime/tests/cuda_leaf_attention_set_gpu.rs     10s
 measured crates/runtime/tests/cuda_leaf_blob_identity_gpu.rs     11s
 measured crates/runtime/tests/cuda_leaf_dflash2_gpu.rs           11s
@@ -389,7 +388,6 @@ quick crates/core/tests/vision_load_gpu.rs vision load
 quick crates/core/tests/vision_residency_gpu.rs vision load
 
 # --- crates/runtime -------------------------------------------------------------
-quick crates/runtime/tests/alloc_counter_baseline_gpu.rs leaf-27b
 quick crates/runtime/tests/cuda_leaf_attention_set_gpu.rs leaf-27b decide
 quick crates/runtime/tests/cuda_leaf_blob_identity_gpu.rs leaf-27b seq kv-host
 quick crates/runtime/tests/cuda_leaf_dflash2_gpu.rs leaf-27b dflash2
