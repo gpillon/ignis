@@ -652,8 +652,8 @@ ignis-server model download qwen3.8-27b-abliterated-12g
 ignis-server model download swift-1.5-27b
 ignis-server model download swift-1.5-27b-16g
 ignis-server model download qwen3.8-flash-next
-ignis-server model download qwen4-35b-a3b                # from 0.12.0 the NVFP4 file, 34 GB, on a 32 GB Blackwell card
-ignis-server model download qwen4-35b-a3b-trellis-3bpw   # from 0.12.0 the trellis file's id
+ignis-server model download qwen4-35b-a3b                # the NVFP4 file, 34 GB, on a 32 GB Blackwell card
+ignis-server model download qwen4-35b-a3b-trellis-3bpw   # the trellis file's id
 ignis-server model download ignis-image-2.1-turbo
 ```
 
