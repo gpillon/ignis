@@ -25,9 +25,10 @@
 //!
 //! Machine-local: the directory
 //! `IGNIS_FLASH_NEXT_DIR` names (which may name Qwen4-35B-A3B's directory: the same
-//! program, GitHub #806); the real artifact, its MTP head and (Qwen4-35B-A3B)
-//! its DFlash2 drafter are on the owner's machine only, so CI cannot have
-//! these. Explicit GPU profile (ADR 0006): outside `IGNIS_GPU_PROFILE=1` a
+//! program, GitHub #806), and for the DFlash2 rounds the one `IGNIS_QWEN4_DIR`
+//! names (GitHub #901: Flash-Next has no DFlash2 drafter); the real artifact,
+//! its MTP head and Qwen4-35B-A3B's DFlash2 drafter are on the owner's machine
+//! only, so CI cannot have these. Explicit GPU profile (ADR 0006): outside `IGNIS_GPU_PROFILE=1` a
 //! missing artifact or GPU is a skip, under it a failure.
 
 #![cfg(feature = "cuda")]
@@ -49,15 +50,21 @@ const LATE: Duration = Duration::from_millis(3);
 /// display driver's watchdog.
 const STALL: Duration = Duration::from_millis(2_500);
 
-fn model_dir() -> PathBuf {
-    machine_path("IGNIS_FLASH_NEXT_DIR")
+/// The model directory a load drafting with `backend` reads: Qwen4-35B-A3B's
+/// for DFlash2, whose drafter Flash-Next has none of (GitHub #901: on
+/// `IGNIS_FLASH_NEXT_DIR` alone, the profile's Flash-Next, the DFlash2 test
+/// skipped and counted as a pass).
+fn model_dir(backend: Option<SpeculativeBackend>) -> PathBuf {
+    match backend {
+        Some(SpeculativeBackend::Dflash2) => ignis_core::flash_next::qwen4_dir(),
+        _ => machine_path("IGNIS_FLASH_NEXT_DIR"),
+    }
 }
 
 /// The main container, with the companion `backend` drafts with beside it,
-/// or None with a skip (a model with no DFlash2 drafter skips at any
-/// profile: Flash-Next has none).
+/// or None with a skip (ADR 0006: under the profile, a failure).
 fn artifact(backend: Option<SpeculativeBackend>) -> Option<PathBuf> {
-    let path = artifact_in(&model_dir());
+    let path = artifact_in(&model_dir(backend));
     if !path.exists() {
         gpu_profile::skip_or_fail(&format!("no artifact at {}", path.display()));
         return None;
@@ -68,7 +75,7 @@ fn artifact(backend: Option<SpeculativeBackend>) -> Option<PathBuf> {
         Some(SpeculativeBackend::Dflash2) => match flash_next::dflash2::companion_path(&path, &main) {
             Ok(companion) => Some(companion),
             Err(_) => {
-                println!("skip: {} has no DFlash2 drafter", main.identity().model_id);
+                gpu_profile::skip_or_fail(&format!("{} has no DFlash2 drafter", main.identity().model_id));
                 return None;
             }
         },
