@@ -204,6 +204,25 @@ fn the_test_job_runs_every_shard_of_the_count_it_gives_the_script() {
     }
 }
 
+/// GitHub #907: the profiles `cargo test` builds with keep line tables only
+/// (`debug = "line-tables-only"` in the workspace's `[profile.dev]` and
+/// `[profile.test]`, and the test job's environment above), and that still
+/// gives a failure report what it reads from the debuginfo: a backtrace names
+/// each frame's file and line. A profile with no debuginfo would name no line.
+/// The release profile has none, so under it there is nothing to check.
+#[test]
+fn a_test_builds_backtrace_names_its_file_and_line() {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let backtrace = std::backtrace::Backtrace::force_capture().to_string();
+    let file = "ci_pipeline.rs:";
+    let named = backtrace
+        .match_indices(file)
+        .any(|(at, _)| backtrace[at + file.len()..].starts_with(|c: char| c.is_ascii_digit()));
+    assert!(named, "a backtrace names this file and a line:\n{backtrace}");
+}
+
 /// Spec #287 (the owner's call of 2026-11-13): every shard of both hosts
 /// installs the independent validator structured output's served answers are
 /// checked with, before the suite, and hands its Python to the tests, which

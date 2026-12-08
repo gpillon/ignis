@@ -169,6 +169,26 @@ bare `cargo build` or `cargo test` on Linux needs
 `CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu` in the environment; `make` passes
 `--target` itself and needs nothing.
 
+From 0.12.0 the `dev` and `test` profiles, which `cargo test`, the GPU profile
+and `make build PROFILE=dev` build with, keep line tables only
+(`debug = "line-tables-only"` in the root `Cargo.toml`) in place of full
+debuginfo; the release profile is unchanged. A panic and a backtrace still
+name each frame's file and line, and a debugger still steps line by line, but
+shows no local variables. On Windows the workspace's test build
+(`cargo test --workspace --no-run`) leaves a target of about 24 GB instead of
+62 GB, most of the difference in PDBs, and builds faster: `ignis-runtime`'s
+tests, built side by side from empty targets, took 321 s instead of 380 s. A
+debugging session that needs the locals builds with full debuginfo, into a
+target of its own:
+
+```sh
+CARGO_PROFILE_DEV_DEBUG=full CARGO_PROFILE_TEST_DEBUG=full CARGO_TARGET_DIR=target/full-debug cargo test -p ignis-server --test <file> --no-run
+```
+
+The profile is part of every artifact's name, so a target built before 0.12.0
+keeps its full-debuginfo files beside the new ones until they are deleted:
+delete it once (`cargo clean`, or the worktree's `target/`).
+
 macOS is not a target: a Mac compiles the workspace without `cuda`
 (`cargo check --workspace --all-targets --target aarch64-apple-darwin`) and
 runs nothing, and CI checks that on every code push to `main` or `ci/**`

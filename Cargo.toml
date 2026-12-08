@@ -25,13 +25,25 @@ license = "Apache-2.0"
 # measured tolerance in the profile -- is bit-identical to the unoptimized
 # build. `debug-assertions` (and the overflow checks that follow them) stay
 # on in both profiles: this buys speed, never fewer checks.
+#
+# GitHub #907. Line tables only, in place of full debuginfo, in both
+# profiles, as CI's test job has built since #552: a panic and a backtrace
+# still name each frame's file and line (tests/ci_pipeline.rs in
+# crates/server holds a test build to it); a debugger steps by line but shows
+# no locals. Measured on Windows: the workspace's `cargo test --no-run`
+# target from 62.4 to 23.9 GB, its PDBs from 39.3 to 10.7 GB; and, built side
+# by side from empty targets on a busy box, `ignis-runtime`'s tests in 321 s
+# against 380 s, rebuilt after an edit to its lib in 23.7 and 27.4 s against
+# 28.4 and 28.5 s.
 [profile.dev]
 opt-level = 2
 debug-assertions = true
+debug = "line-tables-only"
 
 [profile.test]
 opt-level = 2
 debug-assertions = true
+debug = "line-tables-only"
 
 [workspace.dependencies]
 memmap2 = "0.9"
