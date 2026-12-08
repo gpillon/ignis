@@ -159,7 +159,8 @@
 //! and under `fp8`, which needs compute capability 12.0 (on another card, set
 //! `IGNIS_ROUND_IDENTITY_WEIGHTS=bf16`). The trellis body holds no BF16
 //! exception tensor, so `fp8` would load it byte for byte as `bf16` does: it
-//! runs once, as `bf16`. The test binds and loads the model itself and reads
+//! runs once, as `bf16`, whichever setting the weights filter names. The test
+//! binds and loads the model itself and reads
 //! no config file, the user's included. One materialize per load and weights,
 //! released before the next; one model load and one pool serve every arm.
 //! Each load then prints its seconds and its checks' (#710).
@@ -276,7 +277,11 @@
 //! `IGNIS_ROUND_IDENTITY_LOADS` (a comma list of load names),
 //! `IGNIS_ROUND_IDENTITY_ARMS` (a comma list of arm names) and
 //! `IGNIS_ROUND_IDENTITY_WEIGHTS` (`bf16`, `fp8`, or both) narrow the run;
-//! each, unset, is everything. A name the test does not know fails it, naming
+//! each, unset, is everything. The weights filter narrows the settings a load
+//! runs under, never the loads (#901): the trellis body, whose `fp8` load is
+//! its `bf16` one, runs once as `bf16` whichever setting it names
+//! (`support/round_identity_narrowing.rs`, held on the CPU by
+//! `round_identity_narrowing.rs`). A name the test does not know fails it, naming
 //! the ones it knows, and so does a run that compares nothing. The second
 //! test runs the loads of [`TWO_SHAPE_LOADS`] the loads filter selects, and
 //! nothing where it selects none of them.
@@ -293,6 +298,8 @@
 
 #[path = "support/shape_policy.rs"]
 mod shape_policy;
+#[path = "support/round_identity_narrowing.rs"]
+mod narrowing;
 
 use ignis_artifact::{bind_model_scope_27b_with, materialize, CudaDevice, FrontendSet, Reader, VisionResidency};
 use ignis_artifact::machine_path;
@@ -2213,14 +2220,13 @@ fn every_arm_commits_the_reference_rounds_tokens_at_every_width_and_the_draft_wi
         }
         let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
         let script = script(&reader);
-        for exceptions in [ExceptionWeights::Bf16, ExceptionWeights::Fp8] {
-            if !weights.contains(&exceptions.as_str()) {
-                continue;
-            }
-            if exceptions.is_fp8() && !load.exceptions {
-                println!("round_identity_gpu {}: no BF16 exception tensor, so fp8 is its bf16 load: run once, as bf16", load.name);
-                continue;
-            }
+        if !load.exceptions && weights.contains(&ExceptionWeights::Fp8.as_str()) {
+            println!("round_identity_gpu {}: no BF16 exception tensor, so fp8 is its bf16 load: run once, as bf16", load.name);
+        }
+        // #901: the weights filter narrows a load's settings, never the loads.
+        let settings = narrowing::exception_settings(load.exceptions, &weights);
+        assert!(!settings.is_empty(), "{}: IGNIS_ROUND_IDENTITY_WEIGHTS leaves the load out", load.name);
+        for exceptions in settings {
             match hold(&mut device, &reader, load, exceptions, &arms, &script) {
                 Some(arms_held) => compared += arms_held,
                 None => skipped = true,
@@ -2280,14 +2286,13 @@ fn a_fifteen_draft_loads_base_rounds_commit_a_seven_draft_loads_tokens() {
         }
         let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
         let script = script(&reader);
-        for exceptions in [ExceptionWeights::Bf16, ExceptionWeights::Fp8] {
-            if !weights.contains(&exceptions.as_str()) {
-                continue;
-            }
-            if exceptions.is_fp8() && !base.exceptions {
-                println!("round_identity_gpu {}: no BF16 exception tensor, so fp8 is its bf16 load: run once, as bf16", base.name);
-                continue;
-            }
+        if !base.exceptions && weights.contains(&ExceptionWeights::Fp8.as_str()) {
+            println!("round_identity_gpu {}: no BF16 exception tensor, so fp8 is its bf16 load: run once, as bf16", base.name);
+        }
+        // #901: the weights filter narrows a load's settings, never the loads.
+        let settings = narrowing::exception_settings(base.exceptions, &weights);
+        assert!(!settings.is_empty(), "{}: IGNIS_ROUND_IDENTITY_WEIGHTS leaves the load out", base.name);
+        for exceptions in settings {
             // The load at seven drafts first, released before the 15-draft one.
             let Some(want) = with_load(&mut device, &reader, &seven, exceptions, |model, pool, label| {
                 run(model, pool, &seven, &script, &REFERENCE, label)
