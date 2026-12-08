@@ -85,6 +85,13 @@ inline WorkspaceLayout workspace_layout(uint32_t decode_tokens, uint32_t max_tok
   return l;
 }
 
+// A prefill call's grouping (moe_prefill.cu), the trellis route's and the NVFP4 tensor-core route's
+// (moe_nvfp4_mma.cu): three launches that sort the call's assignments by expert, experts in id
+// order and an expert's in call order, into the layout's `expert_offset`, `item_count`, `items`
+// (64-row work items) and `sorted`, through `chunk_hist`. 0, or -1 with the launch error for `op`.
+int32_t group_prefill(const char *op, const int32_t *ids, uint32_t tokens, const WorkspaceLayout &l, char *ws,
+                      cudaStream_t s);
+
 }  // namespace ignis_moe::IGNIS_MOE_SET
 
 #endif  // IGNIS_MOE_WORKSPACE_CUH

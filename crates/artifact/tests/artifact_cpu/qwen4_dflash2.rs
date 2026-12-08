@@ -42,20 +42,26 @@ fn packed(name: &str) -> (Scratch, PathBuf, PathBuf) {
     options.accept_status = vec!["fixture".into()];
     options.header_bytes = 1 << 20;
     assert!(matches!(pack(&options, &mut |_| {}).unwrap(), PackOutcome::Finished { .. }));
+    let drafter = drafter_beside(&main);
+    (scratch, main, drafter)
+}
 
-    let tree = scratch.0.join("work-dflash2");
+/// The reduced drafter packed beside the reduced model at `main` through the
+/// packer's own command, from a copy of its work tree beside them: its file.
+pub(crate) fn drafter_beside(main: &Path) -> PathBuf {
+    let tree = main.with_file_name("work-dflash2");
     copy_dir(&fixtures().join("qwen4_35b_a3b_work_dflash2"), &tree);
     let done = Command::new(env!("CARGO_BIN_EXE_ignis-artifact-pack"))
         .arg("--work")
         .arg(&tree)
         .args(["--family", "dflash2", "--accept-status", "fixture", "--pair-main"])
-        .arg(&main)
+        .arg(main)
         .output()
         .unwrap();
     assert!(done.status.success(), "{}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
-    let drafter = scratch.0.join(dflash2::Companion::of(QWEN4_35B_A3B_MODEL_ID).unwrap().file_name);
+    let drafter = main.with_file_name(dflash2::Companion::of(QWEN4_35B_A3B_MODEL_ID).unwrap().file_name);
     assert!(drafter.exists(), "--out defaults to the model's own name for its drafter");
-    (scratch, main, drafter)
+    drafter
 }
 
 fn copy_dir(from: &Path, to: &Path) {

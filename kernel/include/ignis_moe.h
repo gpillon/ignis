@@ -318,6 +318,19 @@ int32_t ignis_moe_nvfp4_experts_prefill(const void *x, uint32_t tokens, const in
                                         const struct ignis_moe_nvfp4_scales *scales,
                                         const struct ignis_moe_workspace *workspace, int64_t *acc, void *stream);
 
+/* ---- routed experts in NVFP4: a prompt chunk on the FP4 tensor cores (GitHub #848, spec #842) ---
+ * ignis_moe_nvfp4_experts_prefill's prompt rows, the arithmetic above, on mma.m16n8k64 with the
+ * block scales: x quantized once per token, each record read through the slot table with cp.async
+ * copies. A row's product sums its columns in the tensor cores' order, FP32, not one after another,
+ * so it is the reference's within that sum's rounding and the BF16 and FP4 roundings it moves, not
+ * bit for bit. `x` 16-byte aligned; the workspace is the reference's, the x and h codes in its
+ * prepared operand's region. The arguments are ignis_moe_nvfp4_experts_prefill's. The program
+ * runs a prompt chunk's NVFP4 routed experts on this one. */
+int32_t ignis_moe_nvfp4_experts_prefill_mma(const void *x, uint32_t tokens, const int32_t *ids, const float *weights,
+                                            const struct ignis_moe_slot *slots,
+                                            const struct ignis_moe_nvfp4_scales *scales,
+                                            const struct ignis_moe_workspace *workspace, int64_t *acc, void *stream);
+
 /* Blocks the host until `stream` (NULL: the legacy default stream) has finished its work; for
  * tests and tools that drive the ops directly. */
 int32_t ignis_moe_stream_sync(void *stream);
