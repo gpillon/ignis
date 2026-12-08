@@ -1046,7 +1046,8 @@ source file. A test in `crates/server/tests/server_cpu/cuda_build_recipes.rs` fa
 file the list names declares a kernel it does not list, and when a listed kernel
 is not in its file. A kernel that predates the rule and stays as it is takes an
 `exempt` line whose comment names the issue that decided it, never a reason of
-its own; #488's kernels are the only ones. A form the rule refuses is fixed in the
+its own: #488's, #642's, and Qwen4-35B-A3B's expert GEMMs, which #862 left as
+they are when it opened the model to these cards. A form the rule refuses is fixed in the
 kernel, not excused in the list. The selftest (`make cuda-build-check-selftest`)
 runs the whole rule on SASS text and needs no GPU or CUDA toolkit, and its passing dump follows the list, so a new line needs no selftest edit; to run the
 check by hand on a build, `IGNIS_CUDA_ARCHITECTURES='86;120a' bash

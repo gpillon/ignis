@@ -24,16 +24,14 @@ read and checked the same way, before anything stops.
   alone. The lists report the entry `available: false` with its `reason`, as for the class.
 - **What a built-in entry states.** `blackwell` on an artifact that runs only there, an NVFP4 artifact, Flash-Next
   and the image model, and on a trellis build not yet verified below Blackwell; none on the models that run on the
-  CPU. Two facts admitted Swift 1.5's 16 GB build below Blackwell, and neither is a run of Swift on an sm_86 card.
-  Its layout is that of a build that has loaded, prefilled and decoded on one, as the 16 GB 27B has: the engine
-  picks its routes by family and body format, never by weights id. And its quality on the 8.x routes, read on the
-  RTX 5090, is within ADR 0082's limit for a route's numerics. A run of it on an sm_86 card would move its numbers,
-  not decide whether it loads: the 16 GB 27B's run there read the RTX 5090's quality. So it states none: its
-  conversion sidecar matches the 16 GB 27B's field for field once hashes, quantization errors and provenance are
-  set aside (the same trellis matrices and formats, the same copied objects, the same locally quantized NVFP4
-  drafter, the same byte count), and its KLD ratio against V0, read in #513 on the dense prefill and the integer
-  band, was 1.0148 [0.9892, 1.0340], and 1.0143 [1.0022, 1.0264] with ignis's own GDN prefill, against a limit of
-  1.05. The 12 GB 27B states none and stands on the same two (ADR 0098).
+  CPU. Two facts admitted Swift 1.5's 16 GB build below Blackwell, neither a run of Swift on an sm_86 card. Its
+  layout is the 16 GB 27B's, which has run on one: the engine picks routes by family and body format, never by
+  weights id, and the two conversion sidecars match field for field but hashes, quantization errors and provenance.
+  And its quality on the 8.x routes, read on the RTX 5090, is within ADR 0082's limit: a KLD ratio against V0 of
+  1.0148 [0.9892, 1.0340] in #513, 1.0143 [1.0022, 1.0264] with ignis's own GDN prefill, against 1.05. The 12 GB
+  27B states none on the same two (ADR 0098). Qwen4-35B-A3B's trellis file states none on neither: every kernel on
+  its path has a route the release builds for 8.6, and the owner opened those cards to it before a run on one, the
+  guide saying not yet verified (#862).
 - **The route checks stay** as the backstop, as the VRAM plan's refusal stays beside the class.
 
 ## Considered Options

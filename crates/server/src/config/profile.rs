@@ -362,9 +362,9 @@ pub const NONE_PROFILE: &str = "none";
 /// at 7 tokens where the 5090 drafts 15 (GitHub #696: no 24 GB card has
 /// measured a window past 7), vision on with residency `host` at the default
 /// envelope, and the decode lanes (8) and the drafter's head at their
-/// defaults. Like `rtx-16gb` it names no model: no
-/// built-in entry states the 24 GB class, the 32 GB ones stay above it and the
-/// 16 GB ones fit it, so a start with no artifact resolves the default id
+/// defaults. Like `rtx-16gb` it names no model: of the built-in 27B entries
+/// none states the 24 GB class, the 32 GB ones stay above it and the 16 GB
+/// ones fit it, so a start with no artifact resolves the default id
 /// `qwen3.8-27b` through the catalog's class-aware alias to the 16 GB entry.
 /// Its context is measured (2026-11-04) by the simulation `rtx-16gb`'s numbers
 /// came from: the 16 GB entry on the RTX 5090 under a 24 GiB budget
@@ -397,6 +397,23 @@ pub const NONE_PROFILE: &str = "none";
 /// is a placeholder no card of the class has measured (GitHub #526). No other
 /// card ships a profile; a config file's `profiles:` defines one for any other
 /// card.
+///
+/// Qwen4-35B-A3B runs on `rtx-24gb` (GitHub #862, whose catalog entry states
+/// the 24 GB class and no generation) at the context it was trained to,
+/// 1,048,576 tokens, with every expert in VRAM, and with the RTX 5090
+/// profile's other Qwen4 values: 8 decode lanes, a 2,048-token prompt chunk,
+/// its MTP head at 2 drafts at the default row budget (the 5090's measured
+/// round costs are that card's alone), and vision on in host RAM, which takes
+/// no VRAM. They are provisional, from the plan's arithmetic under
+/// [`RTX_24GB_SIMULATED_BUDGET_BYTES`] (`runtime`'s test of it): the lines a
+/// load of those values planned on the RTX 5090 at that context (2026-12-07)
+/// hold every expert and one full sequence from 23,052,916,344 bytes, and
+/// under 24 GiB leave a KV pool of 27,354 pages (1,750,656 tokens), 702,080
+/// tokens past the context (~2.72 GB): what a desktop and the default 1,536
+/// MiB of headroom may take on a real card before the load lowers its
+/// context (ADR 0063). Their measurement under that budget on the RTX 5090
+/// is owed, by GitHub #811's command, and no card of the class has run the
+/// model.
 ///
 /// Every built-in profile turns vision on for the 27B, in its `qwen38`
 /// section (GitHub #557, ADR 0087), and `rtx5090` for Qwen4-35B-A3B too, in
@@ -476,15 +493,17 @@ const BUILT_IN: &str = r#"{
         },
         "model": {
             "qwen38": { "max_context": 1048576, "prefill_chunk": 2048, "prefill_chunk_solo": 2048 },
-            "qwen38flashnext": { "prefill_chunk": 4096 }
+            "qwen38flashnext": { "prefill_chunk": 4096 },
+            "qwen435ba3b": { "max_context": 1048576, "prefill_chunk": 2048 }
         },
         "reuse": {
             "qwen38": { "retained_device": RTX_24GB_RETAINED_DEVICE_SLOTS }
         },
-        "vision": { "residency": "host", "qwen38": { "enabled": true } },
+        "vision": { "residency": "host", "qwen38": { "enabled": true }, "qwen435ba3b": { "enabled": true } },
         "ngram": { "qwen435ba3b": { "hot_bytes": "auto" } },
         "spec": {
-            "qwen38": { "backend": "dflash2", "draft_tokens": 7 }
+            "qwen38": { "backend": "dflash2", "draft_tokens": 7 },
+            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 2, "decode_lanes": 8 }
         }
     }
 }"#;
@@ -616,6 +635,13 @@ pub fn canonical(name: &str) -> &str {
 /// 99,968 past the context. Were the context to drop, the value is 1. The
 /// 16 GB profiles keep none: their context is set by memory.
 pub const RTX_24GB_RETAINED_DEVICE_SLOTS: u32 = 2;
+
+/// The 24 GB class simulated on the RTX 5090 (spec #474, GitHub #862): an
+/// explicit VRAM budget of 24 GiB, `--vram-budget-bytes 25769803776`, an RTX
+/// 3090's or RTX 4090's whole memory, the CUDA context included. The 27B's
+/// `rtx-24gb` context was measured under it (2026-11-04), and Qwen4-35B-A3B's
+/// section is planned under it.
+pub const RTX_24GB_SIMULATED_BUDGET_BYTES: u64 = 24 << 30;
 
 /// Every built-in profile, by name: [`BUILT_IN`], its constants' names
 /// replaced by their values.

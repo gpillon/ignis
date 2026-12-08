@@ -81,7 +81,8 @@ what their graphs cost at its lanes.
 with the finding for each choice linked below; `rtx-16gb` and `rtx-12gb` are
 derived from them, since no 16 or 12 GB card exists in the project;
 `rtx-24gb` takes the 5090's values for the 27B but its draft window, at a
-context measured on the 5090 held to a 24 GiB budget.
+context measured on the 5090 held to a 24 GiB budget, and from 0.12.0 the
+5090's values for Qwen4-35B-A3B, provisional, from the plan alone.
 
 ### `rtx5090`
 
@@ -468,21 +469,23 @@ Why each:
 ### `rtx-24gb`
 
 The 24 GB class: the RTX 3090 and the RTX 4090, from 20 GiB up to 28 GiB of
-total memory. No catalog entry states this class: the 32 GB entries stay above
+total memory. No 27B entry states this class: the 32 GB entries stay above
 it and the 16 GB entries fit it, so it serves the 27B from `qwen3.8-27b-16g`,
 as `rtx-16gb` does. The profile names no model, and a start with no artifact
 resolves the default id `qwen3.8-27b` to that entry
-([Get a model](../guides/models.md)).
+([Get a model](../guides/models.md)). From 0.12.0 Qwen4-35B-A3B's trellis file
+states it, and loads here on a card of every generation, not yet verified
+([Qwen4-35B-A3B](models-and-artifacts.md#qwen4-35b-a3b)).
 
-| Field | 27B |
-|---|---|
-| Context | 1,048,576 |
-| Vision | on, tower and pool in host RAM (`vision.residency: host`) |
-| Speculation | DFlash2, 7 draft tokens |
-| Decode lanes | 8 (the default) |
-| Prefill chunk | 2,048, with no lane decoding too ([the solo width](../configuration/context-and-speculation.md#the-solo-width) pinned) |
-| VRAM headroom | 1,200 MiB |
-| Retained slots | 2 on the device, beside the 16 in host RAM |
+| Field | 27B | Qwen4-35B-A3B (from 0.12.0, provisional) |
+|---|---|---|
+| Context | 1,048,576 | 1,048,576 |
+| Vision | on, tower and pool in host RAM (`vision.residency: host`) | on, in host RAM |
+| Speculation | DFlash2, 7 draft tokens | MTP, 2 draft tokens |
+| Decode lanes | 8 (the default) | 8 |
+| Prefill chunk | 2,048, with no lane decoding too ([the solo width](../configuration/context-and-speculation.md#the-solo-width) pinned) | 2,048 |
+| VRAM headroom | 1,200 MiB | default |
+| Retained slots | 2 on the device, beside the 16 in host RAM | 8 in host RAM, none on the device |
 
 Why each:
 
@@ -545,6 +548,17 @@ Why each:
   pinned to the 2,048-token chunk, so those 91,200 tokens stay the desktop's.
   In the same 24 GiB simulation `auto` would have taken 4,096 for 13,312 of
   them (8,192 does not fit); `--model-prefill-chunk-solo auto` asks for it.
+- **Qwen4-35B-A3B at the 5090's values, provisional.** Its column is what
+  `rtx5090` gives it, but the round costs measured on that card: its MTP head
+  drafts at the default cost of a column. They come from the plan, not from a
+  measurement: what a load of these values planned on the RTX 5090 at
+  1,048,576 tokens holds every expert and one full sequence from about 23.05
+  GB, so a 24 GiB budget leaves a KV pool of about 1,750,000 tokens, some
+  702,000 (about 2.7 GB) past the context, for the desktop and the headroom
+  of a real card before the load lowers its context
+  ([when a profile does not fit](#when-a-profile-does-not-fit)). Its time to
+  first token and writing speed under that budget are still to be measured,
+  and no 24 GB card has run it.
 
 ## When a profile does not fit
 

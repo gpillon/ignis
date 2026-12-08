@@ -772,7 +772,7 @@ mod tests {
         let sixteen = Some(&sixteen_gb);
         let err = fetched(&catalog, &["qwen3.8-27b-16g", "qwen3.8-flash-next", "ignis-image-2.1-turbo", "qwen4-35b-a3b"], false, sixteen).unwrap_err();
         assert!(err.starts_with("nothing fetched"), "{err}");
-        for said in ["qwen3.8-flash-next needs a 32 GB card", "ignis-image-2.1-turbo needs a 32 GB card", "qwen4-35b-a3b needs a 32 GB card", "16 GB class"] {
+        for said in ["qwen3.8-flash-next needs a 32 GB card", "ignis-image-2.1-turbo needs a 32 GB card", "qwen4-35b-a3b needs a 24 GB card", "16 GB class"] {
             assert!(err.contains(said), "{said}: {err}");
         }
         // `--all` names every entry, each through the same resolve step: the
@@ -788,25 +788,29 @@ mod tests {
 
     /// Spec #842: `model download qwen4-35b-a3b`, the family's name, fetches
     /// the card's default entry, the same file as naming its id does, and is
-    /// refused on a card that loads none of the family's entries, as before.
+    /// refused on a card that loads none of the family's entries, as before:
+    /// since GitHub #862 a card of the 24 GB class or larger of every
+    /// generation loads the trellis file, a 16 GB card none.
     #[test]
     fn a_download_naming_the_family_fetches_the_default_entry() {
         let catalog = super::super::catalog::testing::built_in();
         let id = "qwen4-35b-a3b-trellis-3bpw".to_owned();
         let pro = on(CardClass::Gb96);
-        for card in [Some(&crate::config::profile::testing::rtx_5090()), Some(&pro), None] {
+        let (ampere, ada) = (rtx_3090(), crate::config::profile::testing::rtx_4090());
+        for card in [Some(&ampere), Some(&ada), Some(&crate::config::profile::testing::rtx_5090()), Some(&pro), None] {
             assert_eq!(fetched(&catalog, &["qwen4-35b-a3b"], false, card), Ok(vec![id.clone()]), "{card:?}");
             assert_eq!(fetched(&catalog, &["qwen4-35b-a3b", &id], false, card), Ok(vec![id.clone()]), "once: {card:?}");
         }
-        let err = fetched(&catalog, &["qwen4-35b-a3b"], false, Some(&rtx_3090())).unwrap_err();
+        let err = fetched(&catalog, &["qwen4-35b-a3b"], false, Some(&on(CardClass::Gb16))).unwrap_err();
         assert!(err.starts_with("nothing fetched") && err.contains("qwen4-35b-a3b needs"), "{err}");
     }
 
     /// Spec #474 on an RTX 3090 (24 GiB, 8.6): `model download qwen3.8-27b`
     /// fetches the 16 GB entry, and so does the configured model, and
-    /// `swift-1.5-27b` Swift's 16 GB build (GitHub #529), while a
-    /// Blackwell-only entry is refused before any fetch, naming the card, its
-    /// compute capability and its generation; `--all` too.
+    /// `swift-1.5-27b` Swift's 16 GB build (GitHub #529), and
+    /// `qwen4-35b-a3b` its trellis file (GitHub #862), while a Blackwell-only
+    /// entry is refused before any fetch, naming the card, its compute
+    /// capability and its generation; `--all` too.
     #[test]
     fn a_download_on_an_rtx_3090_fetches_the_16gb_entry_and_refuses_a_blackwell_only_one() {
         let catalog = super::super::catalog::testing::built_in();
@@ -817,7 +821,8 @@ mod tests {
         for id in ["swift-1.5-27b", "swift-1.5-27b-16g"] {
             assert_eq!(fetched(&catalog, &[id], false, card), Ok(vec!["swift-1.5-27b-16g".to_owned()]), "{id}");
         }
-        for id in ["qwen3.8-flash-next", "ignis-image-2.1-turbo", "qwen4-35b-a3b"] {
+        assert_eq!(fetched(&catalog, &["qwen4-35b-a3b"], false, card), Ok(vec!["qwen4-35b-a3b-trellis-3bpw".to_owned()]));
+        for id in ["qwen3.8-flash-next", "ignis-image-2.1-turbo"] {
             let err = fetched(&catalog, &[id], false, card).unwrap_err();
             for said in ["nothing fetched", id, "Blackwell generation", "NVIDIA GeForce RTX 3090 (compute capability 8.6), is of the Ampere generation"] {
                 assert!(err.contains(said), "{said}: {err}");
@@ -900,10 +905,10 @@ mod tests {
             let line = lines.iter().find(|line| line.split_whitespace().next() == Some(id)).unwrap_or_else(|| panic!("{id}: {text}"));
             line.split_whitespace().rev().nth(1).unwrap()
         };
-        for id in ["qwen3.8-27b", "qwen3.8-flash-next", "ignis-image-2.1-turbo", "swift-1.5-27b", "qwen4-35b-a3b-trellis-3bpw"] {
+        for id in ["qwen3.8-27b", "qwen3.8-flash-next", "ignis-image-2.1-turbo", "swift-1.5-27b"] {
             assert_eq!(available(id), "no", "{id}: {text}");
         }
-        for id in ["qwen3.8-27b-16g", "qwen3.8-27b-abliterated-16g", "swift-1.5-27b-16g", "qwen3-asr-1.7b", "nemotron-3-diarization"] {
+        for id in ["qwen3.8-27b-16g", "qwen3.8-27b-abliterated-16g", "swift-1.5-27b-16g", "qwen4-35b-a3b-trellis-3bpw", "qwen3-asr-1.7b", "nemotron-3-diarization"] {
             assert_eq!(available(id), "yes", "{id}: {text}");
         }
         let reason = lines.iter().find(|line| line.starts_with("qwen3.8-27b: not available on this card: ")).unwrap_or_else(|| panic!("{text}"));

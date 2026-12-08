@@ -16,9 +16,10 @@
 # is torn down or fetched. `generation` (optional; ADR 0079) is the oldest GPU
 # generation an entry loads on, `ampere`, `ada` or `blackwell`, refused the
 # same way on an older card; an entry stating none loads on every generation
-# the build runs on. An NVFP4 artifact, Flash-Next, Qwen4-35B-A3B and the
-# image model state `blackwell`, and so does a trellis build of another layout
-# than the 16 GB 27B's until it is verified below it. `aliases`
+# the build runs on. An NVFP4 artifact, Flash-Next and the image model state
+# `blackwell`, and so does a trellis build of another layout than the 16 GB
+# 27B's until it is verified below it, Qwen4-35B-A3B's trellis file apart,
+# which the owner opened before its check (ADR 0079). `aliases`
 # (optional) lists the ids an entry also answers to: its family's default id,
 # or another entry's served id of its family, served by it on a card that
 # cannot load that id's own entry — how the 16 GB 27B answers to
@@ -218,19 +219,20 @@ models:
   # Qwen4-35B-A3B's trellis file (spec #796, GitHub #808): one `.ignis` file
   # (ADR 0109), its MTP head, vision tower, n-gram table and conversion record
   # parts of it, so it lists no sidecar. Its experts are trellis-coded at 3
-  # bits per weight on average, every one in VRAM on a 32 GB card; it states
-  # `blackwell`, as Flash-Next does, whose expert kernels it runs. A model's
-  # files are listed by their expert format (spec #842): the id names the
-  # format, and the family's name, `qwen4-35b-a3b`, answers with the card
-  # class's default, which this entry declares for the 32 GB class. Its file
+  # bits per weight on average, every one in VRAM on a 24 GB card at a
+  # context of 1,048,576 by the plan (GitHub #862). It states no generation: every kernel
+  # on its path has a route the release builds for the older cards, and the
+  # owner opened it there before a run on one verified it (ADR 0079). A
+  # model's files are listed by their expert format (spec #842): the id names
+  # the format, and the family's name, `qwen4-35b-a3b`, answers with the card
+  # class's default, which this entry declares for the 24 GB class. Its file
   # is the one the family name has always fetched. Apache 2.0, the original's.
   # Pinned to the upload's hub commit.
   - id: qwen4-35b-a3b-trellis-3bpw
     repo: gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis
     revision: "d3144f025312f89092fb8e43b1a87eb8016a0223"
     artifact: qwen4_35b_a3b.ignis
-    card_class: 32
-    generation: blackwell
+    card_class: 24
     aliases: [qwen4-35b-a3b]
     default: true
     license: { id: apache-2.0, url: "https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis/blob/d3144f025312f89092fb8e43b1a87eb8016a0223/LICENSE" }

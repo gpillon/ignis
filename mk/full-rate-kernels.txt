@@ -72,7 +72,7 @@ cuda     zero_bytes_kernel                kernel/src/device_zero.cu     # #718: 
 
 # Qwen4-35B-A3B's drafting head on its draft vocabulary (#829): the listed rows' FP8 sums, their
 # top-k and the context rows' notes, CUDA cores. Compiled into every card's code, where the rule holds
-# them, though the model loads on Blackwell alone.
+# them; the model's trellis file loads on every card since #862.
 cuda     score_kernel                     kernel/src/flash_next/draft_vocab.cu # #829: the listed head rows against a draft step's rows
 cuda     top_partial_kernel               kernel/src/flash_next/draft_vocab.cu # #829: a slice's k best of a row
 cuda     top_merge_kernel                 kernel/src/flash_next/draft_vocab.cu # #829: the slices' lists down to a row's k best
@@ -91,8 +91,9 @@ cuda     gather_last_kernel               kernel/src/flash_next/mtp.cu  # #833: 
 cuda     append_drafts_kernel             kernel/src/flash_next/mtp.cu  # #307, #833: a chain step's drafts and chances
 cuda     chain_decide_kernel              kernel/src/flash_next/mtp.cu  # #833: whether each lane's chain goes on
 # Flash-Next's and Qwen4-35B-A3B's decode round (the review of #810 lists the files): compiled into
-# every card's code, where the rule holds them, though both models load on Blackwell alone; CUDA
-# cores. The round's QSA half, qsa_decode.cu, declares no kernel of its own.
+# every card's code, where the rule holds them, Flash-Next loading on Blackwell alone and Qwen4-35B-A3B's
+# trellis file on every card since #862; CUDA cores. The round's QSA half, qsa_decode.cu, declares no
+# kernel of its own.
 cuda     proj_paired_kernel               kernel/src/flash_next/gdn_decode.cu   # #580, #819: the GDN projections, paired
 cuda     conv_decode_kernel               kernel/src/flash_next/gdn_decode.cu   # #580, #819: the GDN conv's step
 cuda     gated_norm_decode_kernel         kernel/src/flash_next/gdn_decode.cu   # #580, #819: the gated RMSNorm
@@ -124,6 +125,16 @@ exempt   state_passing_kernel                       # #488: the GDN chunked delt
 # run in their decode and verify rounds on 8.x and the 27B's MTP head runs too
 # (spec #618, #627): a declared exception, parked on #642.
 exempt   gqa_attention_small_t_tc_partial_bf16_kernel   # #642: the target's hq decode and the MTP head's rounds and short prefill calls, BF16 MMA
+
+# Qwen4-35B-A3B's trellis expert GEMMs (Flash-Next's too, one name for both sets), which
+# run on every card since its trellis file loads there (#862): HMMA with an f32
+# accumulator, left as they are and reported, as the owner opened the model to
+# these cards before a run on one measured it.
+exempt   experts_decode_kernel                      # #862: a decode round's experts, HMMA f16 x f16 + f32
+exempt   prepared_gate_up_kernel                    # #862: a prompt's gate and up projections on the prepared route (#837), HMMA f16 x f16 + f32
+exempt   prepared_down_kernel                       # #862: a prompt's down projection on the prepared route (#837), HMMA f16 x f16 + f32
+exempt   prefill_gate_up_kernel                     # #862: a prompt's gate and up projections on the column route, HMMA f16 x f16 + f32
+exempt   prefill_down_kernel                        # #862: a prompt's down projection on the column route, HMMA f16 x f16 + f32
 
 # The negative control: the prompt attention's existing window kernel, whose
 # BF16 form accumulates in f32 (#488 leaves it as it is).

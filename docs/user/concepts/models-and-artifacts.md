@@ -118,7 +118,7 @@ needs no GPU, and that file is not in the catalog yet:
 |---|---|---|---|
 | Qwen3.8-27B | Dense, 64 layers: 16 full-attention layers and 48 linear-attention (GDN) layers | 18.1 GiB | Entirely in VRAM |
 | Qwen3.8-Flash-Next | 125B mixture of experts, 6B active per token, 48 layers, 512 routed experts per layer, 10 chosen per token | 68.2 GiB with its two companions | Trunk in VRAM; experts in a VRAM cache backed by host RAM |
-| Qwen4-35B-A3B | Mixture of experts, 3B active per token, 40 layers, 256 routed experts per layer, 8 chosen per token | 25.5 GiB, one `.ignis` file with its MTP head and vision tower | Trunk and every expert in VRAM on a 32 GB card |
+| Qwen4-35B-A3B | Mixture of experts, 3B active per token, 40 layers, 256 routed experts per layer, 8 chosen per token | 25.5 GiB, one `.ignis` file with its MTP head and vision tower | Trunk and every expert in VRAM on a 32 GB card; from 0.12.0 on a 24 GB card too, not yet verified |
 | Qwen-Image-2.1-Turbo | Image model: a Qwen3-VL text encoder, a 7B diffusion transformer and a VAE | 15.6 GiB | Reached by a switch; never loaded beside a text model |
 
 The family is not the same thing as the model name. Several artifacts can
@@ -217,11 +217,15 @@ it loads the same file. A file already under `--download-path` is found under
 either name and is never fetched again. The entry is
 one `.ignis` file, its MTP head, vision tower and n-gram table inside it, for a
 card of the 32 GB class or larger and of the Blackwell generation, such as the
-RTX 5090. On any other card it is listed as unavailable, with the reason, and
+RTX 5090, and from 0.12.0 for a card of the 24 GB class or larger of every
+generation, the RTX 3090 and the RTX 4090 among them. On a 24 GB card, and on
+any RTX 30 or RTX 40 card, it is not yet verified: the owner opened them before
+a run on one checked it, and its plan there is the RTX 5090's under a 24 GiB
+budget. On a smaller card it is listed as unavailable, with the reason, and
 its download is refused before a byte is fetched
 ([Where each model loads](../reference/models.md#where-each-model-loads)). Its
 architecture is Flash-Next's at smaller sizes, so its experts fit whole in a
-32 GB card's budget: they are then read straight into VRAM, and none has a copy
+24 GB card's budget: they are then read straight into VRAM, and none has a copy
 in host RAM. The start's plan says how the card's memory is divided
 ([the VRAM plan](vram-plan.md)).
 
@@ -258,6 +262,8 @@ Its settings are its own: a flag, an env var or a config section named
 `qwen435ba3b` sets a field for it alone
 ([per model](../configuration/index.md)). The `rtx5090` profile sizes it: a context of 1,048,576 tokens, the most the model
 was trained for, 8 decode lanes and [MTP](speculative-decoding.md#mtp-for-qwen4-35b-a3b).
+From 0.12.0 `rtx-24gb` gives a 24 GB card the same values, provisional until
+one is measured ([profiles](profiles.md#rtx-24gb)).
 On any other card a start takes the built-in defaults: a context of 40,960 tokens
 (`--model-max-context` raises it) and 3 decode lanes; on a 16 GB card the
 `rtx-16gb` profile turns its MTP head on too, at 2 drafts and a row budget of 5,
@@ -265,8 +271,8 @@ so its companion is needed there as under `rtx5090`
 ([profiles](profiles.md#rtx-16gb)).
 On a card that cannot hold every expert, the rest sit in host RAM and stream,
 as Flash-Next's do, and a cache below 12 GiB is refused as Flash-Next's is.
-On a 32 GB card, which holds them all, no layer looks its experts up while it
-serves, as on Flash-Next's 96 GB card.
+On a 24 or 32 GB card, which holds them all, no layer looks its experts up
+while it serves, as on Flash-Next's 96 GB card.
 
 ### The image model
 
@@ -299,13 +305,14 @@ to the family's name `qwen4-35b-a3b`), plus three speech
 models and a diarizer. Each of the
 eleven states the smallest **card class** it loads on: 32 GB for all but the
 three `-16g` entries, which load on 16 GB and answer to `qwen3.8-27b`, to
-`qwen3.8-27b-abliterated` and to `swift-1.5-27b` on a 16 or 24 GB card, and
-the two `-12g` entries, which load on 12 GB and answer to `qwen3.8-27b` and to
-`qwen3.8-27b-abliterated` on a 12 GB card
+`qwen3.8-27b-abliterated` and to `swift-1.5-27b` on a 16 or 24 GB card, the
+two `-12g` entries, which load on 12 GB and answer to `qwen3.8-27b` and to
+`qwen3.8-27b-abliterated` on a 12 GB card, and, from 0.12.0,
+`qwen4-35b-a3b-trellis-3bpw`, which loads on 24 GB
 ([ADR 0064](../../adr/0064-a-catalog-entry-states-its-card-class.md),
 [ADR 0098](../../adr/0098-the-12-gb-card-class-serves-the-27b-from-a-recipe-of-our-own-under-a-byte-ceiling-on-one-lane-drafting-with-mtp.md))
 ([the catalog](../guides/models.md#the-catalog)). All but the trellis
-entries (`-16g`, `-12g`) also state the oldest **GPU generation** they load on, Blackwell: on an
+entries (`-16g`, `-12g` and, from 0.12.0, Qwen4-35B-A3B's) also state the oldest **GPU generation** they load on, Blackwell: on an
 RTX 30 or RTX 40 card the trellis entries serve the ids they answer to, and the
 rest are refused
 ([ADR 0079](../../adr/0079-a-catalog-entry-states-the-oldest-gpu-generation-it-loads-on.md),

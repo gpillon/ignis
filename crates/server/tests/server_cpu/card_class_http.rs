@@ -468,10 +468,11 @@ async fn the_model_lists_mark_entries_above_the_card_class_unavailable_with_the_
         let entry = models["data"].as_array().unwrap().iter().find(|entry| entry["id"] == id).unwrap();
         entry["reason"].as_str().unwrap_or_default().to_owned()
     };
-    for id in [DEFAULT_27B, ABLITERATED, FLASH_NEXT, IMAGE, SWIFT, QWEN4] {
+    for id in [DEFAULT_27B, ABLITERATED, FLASH_NEXT, IMAGE, SWIFT] {
         let reason = reason(id);
         assert!(reason.contains(id) && reason.contains("32 GB") && reason.contains("16 GB"), "{id}: {reason}");
     }
+    assert!(reason(QWEN4).contains("a 24 GB card or larger") && reason(QWEN4).contains("16 GB"), "GitHub #862: {}", reason(QWEN4));
     assert!(reason(DEFAULT_27B).contains(&format!("served by {SIXTEEN}")), "{}", reason(DEFAULT_27B));
     assert!(reason(ABLITERATED).contains(&format!("served by {ABLITERATED_16G}")), "{}", reason(ABLITERATED));
     assert!(!reason(FLASH_NEXT).contains("served by"), "{}", reason(FLASH_NEXT));
@@ -953,17 +954,18 @@ async fn on_an_rtx_3090_or_4090_the_27bs_ids_are_served_by_their_16gb_builds_and
             models["data"].as_array().unwrap().iter().map(|entry| (entry["id"].as_str().unwrap(), entry["available"].as_bool().unwrap())).collect();
         assert_eq!(
             listed,
-            [(SIXTEEN, true), (DEFAULT_27B, false), (ABLITERATED, false), (FLASH_NEXT, false), (IMAGE, false), (ABLITERATED_16G, true), (SWIFT, false), (SWIFT_16G, true), (TWELVE, true), (ABLITERATED_12G, true), (QWEN4, false)],
+            [(SIXTEEN, true), (DEFAULT_27B, false), (ABLITERATED, false), (FLASH_NEXT, false), (IMAGE, false), (ABLITERATED_16G, true), (SWIFT, false), (SWIFT_16G, true), (TWELVE, true), (ABLITERATED_12G, true), (QWEN4, true)],
             "{tag}: {models}"
         );
         let reason = |id: &str| -> String {
             let entry = models["data"].as_array().unwrap().iter().find(|entry| entry["id"] == id).unwrap();
             entry["reason"].as_str().unwrap_or_default().to_owned()
         };
-        for id in [DEFAULT_27B, ABLITERATED, FLASH_NEXT, IMAGE, SWIFT, QWEN4] {
+        for id in [DEFAULT_27B, ABLITERATED, FLASH_NEXT, IMAGE, SWIFT] {
             let reason = reason(id);
             assert!(reason.contains(id) && reason.contains("Blackwell generation") && reason.contains(&format!("of the {generation} generation")), "{id}: {reason}");
         }
+        assert_eq!(reason(QWEN4), "", "GitHub #862: it loads here");
         assert!(reason(DEFAULT_27B).ends_with(&format!("served by {SIXTEEN}")), "{}", reason(DEFAULT_27B));
         assert!(reason(ABLITERATED).ends_with(&format!("served by {ABLITERATED_16G}")), "{}", reason(ABLITERATED));
         assert!(reason(SWIFT).ends_with(&format!("served by {SWIFT_16G}")), "{}", reason(SWIFT));
@@ -972,7 +974,7 @@ async fn on_an_rtx_3090_or_4090_the_27bs_ids_are_served_by_their_16gb_builds_and
         let (_, catalog) = send(&app, Method::GET, "/v1/models/catalog", None).await;
         for row in catalog["data"].as_array().unwrap() {
             let id = row["id"].as_str().unwrap();
-            let fits = id == SIXTEEN || id == ABLITERATED_16G || id == SWIFT_16G || id == TWELVE || id == ABLITERATED_12G || CPU_MODELS.contains(&id);
+            let fits = id == SIXTEEN || id == ABLITERATED_16G || id == SWIFT_16G || id == TWELVE || id == ABLITERATED_12G || id == QWEN4 || CPU_MODELS.contains(&id);
             assert_eq!((row["available"].as_bool(), row.get("reason").is_some()), (Some(fits), !fits), "{tag}: {row}");
             if !fits {
                 assert_eq!(row["switchable"], false, "{row}");
@@ -1126,7 +1128,7 @@ async fn on_a_12gb_card_the_lists_name_the_entry_that_answers_to_the_27bs_id() {
         for id in [SIXTEEN, ABLITERATED_16G, SWIFT_16G] {
             assert_eq!(reason(id), format!("{id} needs a 16 GB card or larger (its catalog entry's card_class), and this card is of the 12 GB class"), "{tag}");
         }
-        assert!(reason(QWEN4).starts_with(QWEN4) && reason(QWEN4).contains("a 32 GB card or larger") && !reason(QWEN4).contains("served by"), "{tag}: {}", reason(QWEN4));
+        assert!(reason(QWEN4).starts_with(QWEN4) && reason(QWEN4).contains("a 24 GB card or larger") && !reason(QWEN4).contains("served by"), "{tag}: {}", reason(QWEN4));
 
         let (_, catalog) = send(&app, Method::GET, "/v1/models/catalog", None).await;
         for row in catalog["data"].as_array().unwrap() {

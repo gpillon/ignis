@@ -4173,6 +4173,83 @@ mod tests {
         }
     }
 
+    /// GitHub #862: under `rtx-24gb`, on the simulated 24 GB class's budget of
+    /// 24 GiB, a Qwen4-35B-A3B load at 1,048,576 tokens is device-only: every
+    /// expert in VRAM, nothing staged, the KV pool past one full sequence.
+    /// The lines are those the RTX 5090 planned for the profile's values at
+    /// that context (2026-12-07, MTP at 2 drafts on 8 lanes, vision off,
+    /// which under the host residency moves no VRAM line), with 0.11.3's
+    /// prompt-graph line (GitHub #878); the arena is that load's 247,825
+    /// bytes a page, its drafter's included. Every expert and one sequence
+    /// fit from 23,052,916,344 bytes, a byte below they do not, and the
+    /// budget keeps 2,716,887,432 above that for a real card's desktop.
+    /// The load on the card is `expert_context_adaptation_gpu`'s (owed).
+    #[test]
+    fn qwen4_35b_a3b_on_the_rtx_24gb_profile_is_device_only_at_1048576_tokens_under_24_gib() {
+        use ignis_core::compute::ModelFamily::Qwen4_35bA3b as Qwen4;
+        const PAGE: u64 = 247_825;
+        const EXPERTS: u64 = 12_130_058_240;
+        const TABLES: u64 = 1_159_168;
+        const FLOOR: u64 = 23_052_916_344;
+        let args: Vec<String> = ["--profile", "rtx-24gb", "--vram-budget-bytes", "25769803776"].map(String::from).to_vec();
+        let crate::config::ConfigOutcome::Config(config) = crate::config::resolve(&args, |_| None).expect("resolve") else {
+            panic!("expected a runnable config");
+        };
+        let shape = EngineShape::from(&config.for_family(Qwen4).expect("Qwen4-35B-A3B")).for_family(Qwen4);
+        assert_eq!((shape.max_context, shape.prefill_chunk, shape.decode_lanes_for(Qwen4)), (1_048_576, 2048, 8));
+        assert_eq!(shape.speculation.map(|s| (s.backend(), s.draft_tokens())), Some((ignis_core::SpeculativeBackend::Mtp, 2)));
+        assert_eq!(shape.vision.map(|v| v.residency()), Some(ignis_core::VisionResidency::Host));
+        assert_eq!(shape.vram, ignis_core::VramMode::Explicit { budget_bytes: 24 << 30, allow_oversubscription: false });
+        assert_eq!((shape.kv_pool, shape.retained_slots()), (None, 8), "the pool the plan sizes; 8 host slots");
+        let lines = ignis_core::VramLines {
+            weights: 3_211_771_392,
+            cuda_context: 451_768_320,
+            workspace: 2_532_446_704,
+            verify_round: 11_019_520,
+            drafter_round: 704_256,
+            draft_length_graphs: 4_194_304,
+            prefill_graphs: 25_165_824,
+            lane_state: 622_281_216,
+            ..Default::default()
+        };
+        let arena = |pages: u32| u64::from(pages) * PAGE;
+        let plan_at = |mode: ignis_core::VramMode| {
+            let budget = match mode {
+                ignis_core::VramMode::Explicit { budget_bytes, .. } => budget_bytes,
+                ignis_core::VramMode::Derived { .. } => unreachable!("explicit"),
+            };
+            ignis_core::plan_vram(&ignis_core::VramRequest {
+                mode,
+                free_at_start_bytes: budget,
+                lines,
+                kv_page_bytes: PAGE,
+                max_context_tokens: shape.max_context,
+                retained_slots: shape.retained_slots(),
+                holder_pages: 0,
+                kv_pool: shape.kv_pool,
+                residency: ignis_core::Residency::Experts(ignis_core::ExpertResidency {
+                    expert_pool_bytes: EXPERTS,
+                    staging_ring_bytes: 1 << 30,
+                    table_bytes: TABLES,
+                    decode_lanes: 8,
+                }),
+                embedding_pool_named: false,
+                kv_arena_bytes: &arena,
+                can_page: true,
+            })
+            .expect("fits")
+        };
+        let plan = plan_at(shape.vram);
+        assert_eq!(plan.kv_pool_policy.as_str(), "resident", "device-only");
+        assert_eq!((plan.expert_cache_bytes, plan.staging_ring_bytes), (EXPERTS, 0), "every expert, nothing staged");
+        assert_eq!(plan.kv_page_count, 27_354, "1,750,656 tokens");
+        assert!(u64::from(plan.kv_page_count) * 64 >= 1_048_576 + 8 * 64, "one full sequence and a page a slot");
+        let explicit = |budget_bytes| ignis_core::VramMode::Explicit { budget_bytes, allow_oversubscription: false };
+        assert_eq!(plan_at(explicit(FLOOR)).kv_pool_policy.as_str(), "resident", "the smallest budget that holds it");
+        assert_eq!(plan_at(explicit(FLOOR - 1)).kv_pool_policy.as_str(), "offloaded", "a byte below");
+        assert_eq!((24u64 << 30) - FLOOR, 2_716_887_432, "what a real card's desktop and headroom may take");
+    }
+
     /// GitHub #557 (ADR 0087): what a Flash-Next vision load pins in host
     /// memory under the host residency -- the companion tower's spans and the
     /// embedding pool, one envelope-wide item of Flash-Next's 2,560 BF16 rows
