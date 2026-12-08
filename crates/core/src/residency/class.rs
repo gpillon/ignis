@@ -180,7 +180,7 @@ impl KClass {
 
 /// The classes a load's routed experts fall into: those of their expert
 /// format, which a file declares once for all of them. The plan line, the
-/// load's logs and the metrics name these classes, so a trellis load reads as
+/// load's logs and the server's counters name these classes, so a trellis load reads as
 /// it always did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ClassSet {
@@ -339,7 +339,7 @@ impl ExpertCatalog {
         self.set
     }
 
-    /// Its classes, in slot order: what its plan line and metrics name.
+    /// Its classes, in slot order: what its plan line and the server's counters name.
     pub fn classes(&self) -> &'static [KClass] {
         self.set.classes()
     }
