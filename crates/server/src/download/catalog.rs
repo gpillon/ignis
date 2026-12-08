@@ -1083,12 +1083,14 @@ mod tests {
     /// then each file's name, bytes and SHA-256 in the order listed). Every
     /// built-in entry states its card class (ADR 0064: an operator's may
     /// leave it out, a built-in one never does), the 32 GB one for each but
-    /// the three 16 GB entries and the two 12 GB ones, and its generation by
+    /// the three 16 GB entries, the two 12 GB ones and Qwen4-35B-A3B's
+    /// trellis file, the 24 GB one (GitHub #862), and its generation by
     /// one rule (spec #474, ADR 0079): `blackwell` for an NVFP4 artifact,
-    /// Flash-Next, Qwen4-35B-A3B and the image model, none for the 27B's
+    /// Flash-Next and the image model, none for the 27B's
     /// trellis builds (Swift
     /// 1.5's since GitHub #529, the 12 GB 27B's by ADR 0098, and the
-    /// uncensored variant's 12 GB build's as the 12 GB 27B's, spec #701). The
+    /// uncensored variant's 12 GB build's as the 12 GB 27B's, spec #701) and
+    /// Qwen4-35B-A3B's (GitHub #862). The
     /// trellis builds are the only ones with an alias: the 16 GB 27B's
     /// (GitHub #338, spec 27b-16gb/01) and the 12 GB 27B's (spec #630)
     /// `qwen3.8-27b`, its uncensored variant's two builds' (GitHub #423,
