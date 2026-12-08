@@ -518,7 +518,7 @@ pub fn materialize<D: Device>(
     // #710: under the GPU profile each load says what it read and how long it
     // took, so the profile's summary counts the loads of each test.
     if load_line_wanted(std::env::var(LOAD_LINE_SWITCH).ok().as_deref()) {
-        eprintln!("{}", load_line(&reader.file_name(), &stats));
+        print_load_line(load_line(&reader.file_name(), &stats), stats.upload_seconds);
     }
 
     Ok(MaterializedArtifact {
@@ -556,6 +556,69 @@ fn load_line(artifact: &str, stats: &MaterializationStats) -> String {
         stats.tensor_count,
         stats.upload_seconds
     )
+}
+
+std::thread_local! {
+    /// #710: the seconds of the load lines this thread printed, so that a
+    /// [`LoadSpan`] gives only what no line inside it gave.
+    static PRINTED_SECONDS: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+
+/// Prints a load line and counts its seconds as this thread's.
+fn print_load_line(line: String, seconds: f64) {
+    PRINTED_SECONDS.with(|printed| printed.set(printed.get() + seconds));
+    eprintln!("{line}");
+}
+
+/// #710: what a model load costs beside its weights' placement, under the GPU
+/// profile. Started at the start of a step of a load (the leaf's load, an
+/// engine's construction with its experts, its pool and graphs), it prints one
+/// `ignis.gpu_profile.load:` line at the step's end, whose seconds are the
+/// step's wall time less the seconds of the load lines printed on this thread
+/// inside it (the placements, a nested step's). So the lines of one load add
+/// up to its whole time, nested or not. The line that names `model=` is the
+/// model load itself, with its configuration.
+#[derive(Debug)]
+pub struct LoadSpan {
+    started: std::time::Instant,
+    printed: f64,
+}
+
+/// A [`LoadSpan`] when the GPU profile is on (`IGNIS_GPU_PROFILE=1`), else
+/// `None`: the step then costs one environment read.
+pub fn load_span() -> Option<LoadSpan> {
+    load_line_wanted(std::env::var(LOAD_LINE_SWITCH).ok().as_deref()).then(|| LoadSpan {
+        started: std::time::Instant::now(),
+        printed: PRINTED_SECONDS.with(|printed| printed.get()),
+    })
+}
+
+impl LoadSpan {
+    /// Prints the step's line: `fields` in order, then the seconds no line
+    /// inside the step gave.
+    pub fn finish(self, fields: &[(&str, String)]) {
+        let seconds = self.own_seconds();
+        print_load_line(span_line(fields, seconds), seconds);
+    }
+
+    /// The step's wall time so far less the load lines printed on this
+    /// thread since it started.
+    fn own_seconds(&self) -> f64 {
+        let inside = PRINTED_SECONDS.with(|printed| printed.get()) - self.printed;
+        (self.started.elapsed().as_secs_f64() - inside).max(0.0)
+    }
+}
+
+/// A [`LoadSpan`]'s line: the load line's tag, the fields (each value one
+/// word: whitespace becomes `_`, an empty value `-`) and the seconds.
+fn span_line(fields: &[(&str, String)], seconds: f64) -> String {
+    let mut line = String::from("ignis.gpu_profile.load:");
+    for (key, value) in fields {
+        let word: String = value.chars().map(|c| if c.is_whitespace() { '_' } else { c }).collect();
+        line.push_str(&format!(" {key}={}", if word.is_empty() { "-" } else { &word }));
+    }
+    line.push_str(&format!(" seconds={seconds:.3}"));
+    line
 }
 
 /// Number of reusable staging slots (the reference `Materializer` streams
@@ -1011,6 +1074,30 @@ mod tests {
             "ignis.gpu_profile.load: artifact=qwen3_8_27b_nvfp4full-v2.ninfer device_bytes=15856133632 \
              host_mapped_bytes=4096 fp8_bytes=1048576 tensors=1234 seconds=7.692"
         );
+    }
+
+    /// #710: a step's line is the load line's tag, its fields, each one
+    /// word, and its seconds.
+    #[test]
+    fn a_load_steps_line_names_its_fields_and_its_seconds() {
+        let fields = [("model", "qwen3.8-27b".to_owned()), ("artifact", "a file.ninfer".to_owned()), ("vision", String::new())];
+        assert_eq!(
+            span_line(&fields, 1.23456),
+            "ignis.gpu_profile.load: model=qwen3.8-27b artifact=a_file.ninfer vision=- seconds=1.235"
+        );
+    }
+
+    /// #710: a step's seconds leave out the load lines printed inside it, so
+    /// the lines of one load add up to its wall time.
+    #[test]
+    fn a_load_steps_seconds_leave_out_the_lines_printed_inside_it() {
+        let span = LoadSpan {
+            started: std::time::Instant::now() - std::time::Duration::from_secs(5),
+            printed: PRINTED_SECONDS.with(|printed| printed.get()),
+        };
+        print_load_line("ignis.gpu_profile.load: artifact=inside.ninfer seconds=3.000".to_owned(), 3.0);
+        let own = span.own_seconds();
+        assert!((2.0..2.5).contains(&own), "{own}");
     }
 
     /// #710: only the GPU profile's `IGNIS_GPU_PROFILE=1` asks for the line.

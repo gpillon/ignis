@@ -886,6 +886,8 @@ mod device {
         /// load whose weights and arena do not fit is refused before anything is placed, naming
         /// the shortfall), materializes the weights and allocates the arena.
         pub fn load(reader: &Reader, mut dev: CudaDevice, options: &ImageLeafOptions) -> Result<Self, ImageLeafError> {
+            // #710: the whole load's line under the GPU profile, with its configuration.
+            let span = ignis_artifact::load_span();
             if options.max_target_tokens == 0 || options.max_target_tokens > 1 << 20 {
                 return Err(ImageLeafError::Refused(format!("max_target_tokens {} is not 1 .. 2^20", options.max_target_tokens)));
             }
@@ -951,6 +953,15 @@ mod device {
                     return Err(failed("the arena")(e.to_string()));
                 }
             };
+            if let Some(span) = span {
+                span.finish(&[
+                    ("model", "qwen-image".to_owned()),
+                    ("artifact", reader.file_name()),
+                    ("max_target_tokens", options.max_target_tokens.to_string()),
+                    ("prefix_chunk", options.prefix_chunk.unwrap_or(0).to_string()),
+                    ("vram", format!("{:?}", options.vram)),
+                ]);
+            }
             Ok(Self {
                 artifact,
                 embed_tokens: bound.handles["text_encoder/embed_tokens.weight"],

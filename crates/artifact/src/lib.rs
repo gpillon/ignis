@@ -76,7 +76,7 @@ pub use frontend::{
 };
 pub use writer::{directory_json, ContainerWriter, WriterState};
 pub use machine_path::machine_path;
-pub use materializer::{materialize, MaterializationStats, MaterializedArtifact, TensorView};
+pub use materializer::{load_span, materialize, LoadSpan, MaterializationStats, MaterializedArtifact, TensorView};
 pub use normalize::{normalize_tensor, NormalizedTensor};
 pub use inventory::{
     bind_model_scope_27b, bind_model_scope_27b_on_device, bind_model_scope_27b_with, bind_text_scope_27b,
@@ -1226,8 +1226,8 @@ impl Reader {
     }
 
     /// The name of the file this reader opened (of a `.ignis` model, its
-    /// first file): what the GPU profile's load line names (#710).
-    pub(crate) fn file_name(&self) -> String {
+    /// first file): what the GPU profile's load lines name (#710).
+    pub fn file_name(&self) -> String {
         self.files.first_name()
     }
 

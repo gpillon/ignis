@@ -85,9 +85,14 @@
 #
 # Every cargo run of a test is read line by line on its way out (#710), so the
 # end of the run reports each test binary's wall time, its tests and its
-# loads, and the slowest tests with theirs: a load is one
-# `ignis.gpu_profile.load:` line, which ignis_artifact::materialize prints
-# under the profile for each artifact file it places, with its seconds.
+# loads, and the slowest tests with theirs. Under the profile each step of a
+# model load prints an `ignis.gpu_profile.load:` line with its own seconds:
+# ignis_artifact::materialize one for each artifact file it places, a model's
+# construction (its leaf, its experts, its pool and graphs) the rest, so a
+# binary's load seconds are the lines' sum. A load is the line that names
+# `model=`, with the load's configuration: a load whose configuration an
+# earlier load of the binary had is a repeat, and a configuration an earlier
+# binary loaded counts once in the binary's `earlier`.
 #
 # The machine paths come first of all (GitHub #894): each variable
 # mk/gpu-profile-paths.txt lists that the run's tests read (a -Test run's
@@ -221,6 +226,8 @@ $TestRows = New-Object System.Collections.Generic.List[object]
 $OpenBinary = $null
 $OpenTest = $null
 $LastLineAt = 0.0
+# Each load configuration the run has loaded, and the binary that loaded it first.
+$LoadedConfigs = @{}
 
 function Close-OpenTest([double]$Now) {
     if ($script:OpenTest) { $script:OpenTest.Seconds = $Now - $script:OpenTest.Start }
@@ -245,7 +252,8 @@ function Measure-Line([string]$Line) {
         # `ignis_core (unit tests)` for a library's own tests.
         $name = [IO.Path]::GetFileNameWithoutExtension($Matches[2]) -replace '-[0-9a-f]+$', ''
         if ($Matches[1] -like 'unittests *') { $name += ' (unit tests)' }
-        $script:OpenBinary = [pscustomobject]@{ Name = $name; Start = $now; Seconds = 0.0; Tests = 0; Loads = 0; LoadSeconds = 0.0 }
+        $script:OpenBinary = [pscustomobject]@{ Name = $name; Start = $now; Seconds = 0.0; Tests = 0; Loads = 0; LoadSeconds = 0.0
+            Repeats = 0; Earlier = 0; Configs = @{} }
         $script:Binaries.Add($script:OpenBinary)
     } elseif ($Line -match '^\s+Doc-tests ') {
         Close-OpenBinary $now
@@ -257,10 +265,21 @@ function Measure-Line([string]$Line) {
     }
     # Anywhere in a line: a test's output that ends without a newline puts
     # what follows on its line.
-    if ($script:OpenBinary -and $Line -match 'ignis\.gpu_profile\.load: .*\bseconds=([0-9.]+)') {
-        $script:OpenBinary.Loads++
-        $script:OpenBinary.LoadSeconds += [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture)
-        if ($script:OpenTest) { $script:OpenTest.Loads++ }
+    if ($script:OpenBinary -and $Line -match 'ignis\.gpu_profile\.load: (.*?) ?\bseconds=([0-9.]+)') {
+        $config = $Matches[1]
+        $script:OpenBinary.LoadSeconds += [double]::Parse($Matches[2], [Globalization.CultureInfo]::InvariantCulture)
+        if ($config -match '(^| )model=') {
+            $script:OpenBinary.Loads++
+            if ($script:OpenTest) { $script:OpenTest.Loads++ }
+            if ($script:OpenBinary.Configs.ContainsKey($config)) {
+                $script:OpenBinary.Repeats++
+            } else {
+                $script:OpenBinary.Configs[$config] = $true
+                $first = $script:LoadedConfigs[$config]
+                if (-not $first) { $script:LoadedConfigs[$config] = $script:OpenBinary.Name }
+                elseif ($first -ne $script:OpenBinary.Name) { $script:OpenBinary.Earlier++ }
+            }
+        }
     }
 }
 
@@ -289,18 +308,20 @@ function Invoke-MeasuredCargo([string[]]$CargoArguments) {
 }
 
 function Write-TestSummary {
-    $ran = @($script:Binaries | Where-Object { $_.Tests -gt 0 -or $_.Loads -gt 0 })
+    $ran = @($script:Binaries | Where-Object { $_.Tests -gt 0 -or $_.LoadSeconds -gt 0 })
     if ($ran.Count -eq 0) { return }
     Write-Host ""
-    Write-Host "GPU profile: wall time per test binary, slowest first (a load: one ignis.gpu_profile.load line, one artifact file placed)"
-    Write-Host ("  {0,10}  {1,5}  {2,5}  {3,8}  {4}" -f 'seconds', 'tests', 'loads', 'load s', 'binary')
+    Write-Host "GPU profile: wall time per test binary, slowest first (loads: the load lines naming model=; repeat: a load of a configuration the binary loaded before it; earlier: a configuration an earlier binary loaded; load s: all its load lines' seconds)"
+    Write-Host ("  {0,10}  {1,5}  {2,5}  {3,6}  {4,7}  {5,8}  {6}" -f 'seconds', 'tests', 'loads', 'repeat', 'earlier', 'load s', 'binary')
     foreach ($binary in ($ran | Sort-Object Seconds -Descending)) {
-        Write-Host ("  {0,10:N1}  {1,5}  {2,5}  {3,8:N1}  {4}" -f $binary.Seconds, $binary.Tests, $binary.Loads, $binary.LoadSeconds, $binary.Name)
+        Write-Host ("  {0,10:N1}  {1,5}  {2,5}  {3,6}  {4,7}  {5,8:N1}  {6}" -f $binary.Seconds, $binary.Tests, $binary.Loads, $binary.Repeats, $binary.Earlier, $binary.LoadSeconds, $binary.Name)
     }
     $seconds = ($ran | Measure-Object -Property Seconds -Sum).Sum
     $loads = ($ran | Measure-Object -Property Loads -Sum).Sum
+    $repeats = ($ran | Measure-Object -Property Repeats -Sum).Sum
+    $earlier = ($ran | Measure-Object -Property Earlier -Sum).Sum
     $loadSeconds = ($ran | Measure-Object -Property LoadSeconds -Sum).Sum
-    Write-Host ("  {0,10:N1}  {1,5}  {2,5}  {3,8:N1}  {4} binaries" -f $seconds, $script:TestRows.Count, $loads, $loadSeconds, $ran.Count)
+    Write-Host ("  {0,10:N1}  {1,5}  {2,5}  {3,6}  {4,7}  {5,8:N1}  {6} binaries" -f $seconds, $script:TestRows.Count, $loads, $repeats, $earlier, $loadSeconds, $ran.Count)
     Write-Host ""
     Write-Host "GPU profile: the slowest tests"
     Write-Host ("  {0,10}  {1,5}  {2}" -f 'seconds', 'loads', 'binary: test')

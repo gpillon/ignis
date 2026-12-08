@@ -754,6 +754,9 @@ impl FlashNextEngine {
         if options.lend.is_some() {
             return Err("FlashNextEngine lends nothing (EngineOptions::lend): it prefills with no hand-back".to_owned());
         }
+        // #710: the whole construction is the load the GPU profile's line
+        // names: the experts, the n-gram table, the leaf, the pool, the graphs.
+        let span = ignis_artifact::load_span();
         let reader = Reader::open(path).map_err(|e| format!("open {}: {e:?}", path.display()))?;
         let geometry = FlashNextGeometry::of(&reader).map_err(|e| e.to_string())?;
         let family = ModelFamily::of_flash_next_program(&reader.identity().model_id)?;
@@ -832,6 +835,15 @@ impl FlashNextEngine {
         } else {
             (0, None)
         };
+        if let Some(span) = span {
+            span.finish(&crate::model_load::flash_next_load_fields(
+                family.model_id(),
+                &options,
+                weights.artifact().stats(),
+                mtp.is_some(),
+                dflash2.is_some(),
+            ));
+        }
         Ok(Self {
             model,
             pool,

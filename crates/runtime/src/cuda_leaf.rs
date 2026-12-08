@@ -727,6 +727,9 @@ impl StepLeaf for CudaLeaf {
     }
 
     fn load_model(&self) -> Result<Self::Model, i32> {
+        // #710: under the GPU profile, the pool and the graphs' own line,
+        // beside the leaf's, which names the load's configuration.
+        let span = ignis_artifact::load_span();
         // P4-04 (GitHub #122): plan the pool before the weights go up. A
         // byte budget that cannot hold one configured context fails the
         // load here — naming the budget, the format and the capacity it
@@ -907,6 +910,14 @@ impl StepLeaf for CudaLeaf {
                 error = %step::last_decode_graph_error(),
                 "decode graph capture: not all widths ready"
             );
+        }
+        if let Some(span) = span {
+            span.finish(&[
+                ("step", "pool_graphs".to_owned()),
+                ("artifact", self.reader.file_name()),
+                ("kv_pool_bytes", self.config.kv_pool_bytes.to_string()),
+                ("retained_host_slots", self.config.retained_host_slots.to_string()),
+            ]);
         }
         Ok(CudaModel { model, pool })
     }
