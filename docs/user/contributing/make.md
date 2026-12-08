@@ -39,7 +39,7 @@ Knobs go on the command line (`make dev CUDA=0 PROFILE=dev`,
 `make dev-ui SPEC=off MAX_CONTEXT=40960`) or in an untracked `local.mk`
 (`local.mk.example`). `make config` prints what is in force.
 
-From 0.11.3 one `local.mk` serves the whole clone: the main checkout's, which
+From 0.12.0 one `local.mk` serves the whole clone: the main checkout's, which
 `make` in any worktree of it reads too (found through git's common
 directory). A worktree's own `local.mk` is read first, and the environment and
 the command line win over both, as long as each knob is set with `?=`, as
