@@ -8,7 +8,7 @@ sidebar:
 `POST /v1/models/switch` with `{"artifact": "<path>", "model": "<id>"}` — or
 with `{"model": "<id>"}` alone, see below — moves
 the running server to another model — the 27B to Qwen3.8-Flash-Next and back,
-or, from 0.11.3, to [Qwen4-35B-A3B](../concepts/models-and-artifacts.md#qwen4-35b-a3b) —
+or to [Qwen4-35B-A3B](../concepts/models-and-artifacts.md#qwen4-35b-a3b) —
 without a restart. It answers `202 {"status": "switching", "from", "to"}` at
 once; a second switch while one runs is a `409 switch_in_progress`.
 
@@ -42,7 +42,7 @@ Flash-Next's is off unless named on. The carried value is the target's own
 while it serves: `GET /v1/config/origins` shows it as `live` in that model's
 scope, and a `null` there takes it away (a reload). It is never written to
 the config file.
-Qwen4-35B-A3B (from 0.11.3) takes images too: a switch to it carries vision as
+Qwen4-35B-A3B takes images too: a switch to it carries vision as
 one to Flash-Next does, and asks for its vision tower, refused with a `409
 vision_companion_missing` naming the file before anything is unloaded; its own
 vision is on under the `rtx5090` profile

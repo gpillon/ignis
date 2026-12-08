@@ -24,13 +24,13 @@ json` gives the same list to a tool.) A bool's flag may stand bare
 (`--server-ui` is `--server-ui true`) or take its value (`--server-ui false`).
 
 **Precedence**, highest first: flag, env var, config file, profile, built-in
-default. An empty value is an unset one. From 0.11.3 `--speed-options on` sits
+default. An empty value is an unset one. `--speed-options on` sits
 between the config file and the profile for the options it turns on
 ([speed options](speed-options.md)).
 
 **Per model.** A field several models take but want sized differently has a
 family-scoped variant beside it — `qwen38` for Qwen3.8-27B, `qwen38flashnext`
-for Qwen3.8-Flash-Next, from 0.11.3 `qwen435ba3b` for Qwen4-35B-A3B:
+for Qwen3.8-Flash-Next, `qwen435ba3b` for Qwen4-35B-A3B:
 `--qwen38flashnext-reuse-kv-host-pool-bytes 1G`,
 `IGNIS_QWEN38FLASHNEXT_REUSE_KV_HOST_POOL_BYTES`, or in the file
 `reuse: { qwen38flashnext: { kv_host_pool_bytes: 1G } }`. Within each source
@@ -189,7 +189,7 @@ that reads it. Two exceptions: the 27B's shape policy where a
 profile gave it (`rtx5090`'s `mixed`), which the file leaves to the profile:
 a start from it takes the profile's again, the NVFP4 artifact's
 ([speculative decoding](../concepts/speculative-decoding.md#where-a-draft-setting-counts));
-and from 0.11.3 each speed option you did not name, which the file leaves to
+and each speed option you did not name, which the file leaves to
 the switch it writes ([speed options](speed-options.md)). Generate with `--profile none` for a file that does not depend on
 the card.
 

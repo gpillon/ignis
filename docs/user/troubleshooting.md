@@ -264,7 +264,7 @@ lists needs its sidecar from wherever the artifact came from.
 
 ### A `.ignis` model's piece is missing, incomplete or another model's
 
-From 0.11.3. A [`.ignis` model](concepts/models-and-artifacts.md#a-ignis-model)
+A [`.ignis` model](concepts/models-and-artifacts.md#a-ignis-model)
 in several files starts only when those it needs are in one folder under their
 own names, at their own sizes. The refusal names the file: copy or download it
 again. One that names the `mtp` or the `vision` part also goes away with that
@@ -279,7 +279,7 @@ file beside it. If a model starts and answers wrongly,
 
 ### `--qwen435ba3b-spec-backend dflash2` on Qwen4-35B-A3B: name its window
 
-From 0.11.3. Qwen4-35B-A3B's DFlash2 drafter takes no window but one named for it,
+Qwen4-35B-A3B's DFlash2 drafter takes no window but one named for it,
 and the window a profile gives the model's MTP head (2 under `rtx5090` and
 `rtx-16gb`) is the
 head's. Add `--qwen435ba3b-spec-draft-tokens N`, N from 1 to 7 (7 drafts the
@@ -438,7 +438,7 @@ server with the card quiet, or with more `--vram-headroom-bytes`.
 ### WARN `ignis.runtime.prefill_graphs_off`
 
 "a prompt chunk's graph failed and the chunk ran eagerly; the load's later
-chunks run eagerly too", with the `reason`. From 0.11.3 a Flash-Next or
+chunks run eagerly too", with the `reason`. A Flash-Next or
 Qwen4-35B-A3B load without a DFlash2 drafter runs each prompt chunk of the
 full prefill width as one captured graph, inside its
 [VRAM plan](concepts/vram-plan.md#what-the-plan-counts) (`prefill_graphs`). A
@@ -507,7 +507,7 @@ Flash-Next's MTP head needs its companion container
 qwen3.8-flash-next` fetches both
 ([Flash-Next speculation](configuration/flash-next-mtp.md)).
 
-Qwen4-35B-A3B (from 0.11.3) needs its own, `qwen4_35b_a3b_mtp_3p0-v2.ninfer`, which
+Qwen4-35B-A3B needs its own, `qwen4_35b_a3b_mtp_3p0-v2.ninfer`, which
 nothing downloads yet, or the `mtp` part of a `.ignis` file that holds it. The
 `rtx5090` and `rtx-16gb` profiles draft with it unasked, so a start under them
 needs it too, or `--qwen435ba3b-spec-backend off`. A refusal that names `pair.main` or a `model_id` means the
@@ -538,7 +538,7 @@ pair is one revision's: a file already there at another size is left alone, so
 move the companion and its `.conversion.json` aside first
 ([Flash-Next's vision](configuration/vision.md#flash-next)).
 
-Qwen4-35B-A3B (from 0.11.3) refuses its start the same way for its own tower,
+Qwen4-35B-A3B refuses its start the same way for its own tower,
 `qwen4_35b_a3b_vision-v2.ninfer` beside a `.ninfer` artifact, or the `vision`
 part of its `.ignis` file (the refusal names the file and the part): use a
 `.ignis` file that holds the part, or start without vision, which the `rtx5090`
@@ -692,7 +692,7 @@ catalog states, are wrong ([an operator catalog](guides/operator-catalog.md#an-e
 
 The request, the switch or the download names a catalog entry that needs a
 newer GPU generation than this card's: an entry that states `generation:
-blackwell` (the NVFP4 builds, Flash-Next, from 0.11.3 Qwen4-35B-A3B, the
+blackwell` (the NVFP4 builds, Flash-Next, Qwen4-35B-A3B, the
 image model) on an RTX 30
 or RTX 40 card. The message names the generation the entry needs and the card,
 its name, compute capability and generation, and the entry's class as well
@@ -811,7 +811,7 @@ decoded-pixel limit (64 Mi pixels); more images than the item cap; image URLs
 whose fetched bytes together pass the byte budget (send them inline, as a
 harness does).
 
-`video_unsupported`: a `video_url` part, which no model takes; from 0.11.3 the
+`video_unsupported`: a `video_url` part, which no model takes; the
 message names the model serving (`video input is not supported:
 Qwen3.8-27B takes no videos`).
 
@@ -962,7 +962,7 @@ loops, set `--model-loop-guard log`; `off` turns the guard off
 
 ### A Flash-Next request ends with an error naming the staging ring
 
-From 0.11.3. The `ignis.runtime.leaf_error` line names the `expert cache
+The `ignis.runtime.leaf_error` line names the `expert cache
 hand-back` or `expert cache lend`, or carries a refusal ending `hand it back
 first (ignis_residency_hand_back)`: `a prefill step of layer N while the
 staging ring is lent would stage over lent slots`, or, for an image encode,
@@ -1007,13 +1007,13 @@ decode together, or use `--spec-draft-rows 3`
 
 The disk under the artifact stopped answering while a decode round waited for
 its n-gram rows: the round waits for them as long as the disk takes, then goes
-on, so the request pauses (from 0.11.3, with part of the table in RAM, it
+on, so the request pauses (with part of the table in RAM, it
 waits on the card, the round already started). Something else saturating the
 disk, or a failing drive, causes it. Holding more rows in RAM
 (`--ngram-hot-bytes`) reads the disk less; the whole table reads it only at
 start.
 
-From 0.11.3 a disk that answers none of the n-gram reads for
+A disk that answers none of the n-gram reads for
 `--ngram-read-timeout` (30 s) fails the round, or the prompt being read in:
 the requests in it end with an error, and the `ignis.runtime.leaf_error` line
 says `no n-gram read from <artifact> came back for 30s: the disk holding it

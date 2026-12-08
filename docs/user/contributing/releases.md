@@ -77,7 +77,7 @@ check at it (`IGNIS_CUOBJDUMP`).
 A version with a prerelease part, after a hyphen (`0.11.3-alpha.1`,
 `0.11.3-beta.1`, `1.0.0-rc.1`), is cut as any release: `make version-bump
 V=0.11.3-alpha.1`, the machine-local tests, then the tag `v0.11.3-alpha.1`.
-From 0.11.3 the workflow publishes it as a GitHub **prerelease**, never the
+The workflow publishes it as a GitHub **prerelease**, never the
 repository's latest release: `releases/latest`, where
 [Install](../start/install.md) and the agent path send new users, stays the
 newest `x.y.z`. Its image is tagged with its version alone
@@ -85,8 +85,8 @@ newest `x.y.z`. Its image is tagged with its version alone
 `<major>.<minor>`. The guide is not deployed for it, and its Changelog section
 does not list it: both read the `x.y.z` releases alone.
 
-The guide's "from 0.11.3" markings stay through the alphas and betas: a reader
-of the latest release still runs 0.11.2. The final release's version-bump
+The guide's "from X.Y.Z" markings stay through the alphas and betas: a reader
+of the latest release still runs the release before. The final release's version-bump
 commit removes them (below). `make version-bump T=patch` on a prerelease gives
 its own release, `0.11.3-beta.1` to `0.11.3`.
 

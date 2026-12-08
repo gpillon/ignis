@@ -80,6 +80,10 @@ pub enum Source {
 }
 
 impl Source {
+    /// Every source, in precedence order.
+    pub const ALL: [Source; 8] =
+        [Source::Patch, Source::Flag, Source::Env, Source::File, Source::SpeedOptions, Source::Card, Source::Profile, Source::Default];
+
     /// Whether the operator wrote this value for this process — every source
     /// but a profile and the hardcoded default. Only an explicit value is
     /// refused for a family that cannot take it, and only an explicit value

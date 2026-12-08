@@ -61,7 +61,7 @@ reads the sessions back.
 
 Some browsers refuse the Playground any storage at all, most often when cookies
 and site data are blocked for the page, as Firefox does on a page opened from
-a public `https` address. From 0.11.3 the page then moves to memory on its own:
+a public `https` address. The page then moves to memory on its own:
 sessions, workspace files and pictures, including the Image view's, work until
 the page closes or reloads, and the page says once, in a notice you can
 dismiss, that nothing is kept after a reload and why. Allowing site data for

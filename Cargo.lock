@@ -1174,7 +1174,7 @@ dependencies = [
 
 [[package]]
 name = "ignis-artifact"
-version = "0.11.3-beta.1"
+version = "0.11.3"
 dependencies = [
  "gif",
  "ignis-core",
@@ -1191,7 +1191,7 @@ dependencies = [
 
 [[package]]
 name = "ignis-bench"
-version = "0.11.3-beta.1"
+version = "0.11.3"
 dependencies = [
  "axum",
  "futures-core",
@@ -1206,7 +1206,7 @@ dependencies = [
 
 [[package]]
 name = "ignis-core"
-version = "0.11.3-beta.1"
+version = "0.11.3"
 dependencies = [
  "ignis-artifact",
  "ignis-grammar",
@@ -1224,7 +1224,7 @@ version = "0.11.3-beta.1"
 
 [[package]]
 name = "ignis-grammar"
-version = "0.11.3-beta.1"
+version = "0.11.3"
 dependencies = [
  "ignis-artifact",
  "regex-automata",
@@ -1233,7 +1233,7 @@ dependencies = [
 
 [[package]]
 name = "ignis-logging"
-version = "0.11.3-beta.1"
+version = "0.11.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -1243,7 +1243,7 @@ dependencies = [
 
 [[package]]
 name = "ignis-runtime"
-version = "0.11.3-beta.1"
+version = "0.11.3"
 dependencies = [
  "crc32fast",
  "ignis-artifact",
@@ -1256,7 +1256,7 @@ dependencies = [
 
 [[package]]
 name = "ignis-server"
-version = "0.11.3-beta.1"
+version = "0.11.3"
 dependencies = [
  "arc-swap",
  "axum",
@@ -1300,7 +1300,7 @@ dependencies = [
 
 [[package]]
 name = "ignis-speech"
-version = "0.11.3-beta.1"
+version = "0.11.3"
 dependencies = [
  "memmap2",
  "num_cpus",
@@ -1312,7 +1312,7 @@ dependencies = [
 
 [[package]]
 name = "ignis-vendor"
-version = "0.11.3-beta.1"
+version = "0.11.3"
 dependencies = [
  "ignis-logging",
  "serde",
