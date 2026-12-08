@@ -2403,7 +2403,7 @@ pub(crate) fn flash_next_load(
             request,
             &host,
             FlashNextHostDetails {
-                expert_split,
+                expert_split: expert_context.expert_split,
                 ngram_hot_budget: shape.ngram_hot_bytes,
                 ngram_hot_budget_bytes: options.ngram.hot_bytes,
                 ngram_whole_table: footprint.is_whole(options.ngram.hot_bytes),
