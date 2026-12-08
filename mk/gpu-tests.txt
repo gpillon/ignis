@@ -285,6 +285,7 @@ measured crates/server/tests/model_switch_gpu.rs                 59s
 measured crates/server/tests/mtp_serving_gpu.rs                  111s
 measured crates/server/tests/openai_http_gpu.rs                  63s
 measured crates/server/tests/oracle_teacher_forced_gpu.rs        12s
+measured crates/server/tests/qwen4_nvfp4_gpu.rs                  62s
 measured crates/server/tests/vision_residency_gpu.rs             18s
 
 # --- what the tests ask of the machine beside the card (#904) -----------------
