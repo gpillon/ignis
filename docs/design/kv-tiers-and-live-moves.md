@@ -42,7 +42,11 @@ met in this order, each step only as far as the one before fell short:
 On an admission nothing is given up unless steps 2 to 4 together cover the
 need: otherwise no retained state or claim is given up and nothing moves,
 since what moved would only come back into the room it left. When they do,
-step 2 goes first, until the entry fits (`reclaim_retained`). The test
+step 2 goes first, until the entry fits (`reclaim_retained`), except for an
+entry short of a resident slot where steps 2 and 3 alone do not make the whole
+room (`bets_make_room`): retained state holds no slot, so the gate skips the
+pass, the move of step 4 that frees the slot goes first (`make_room`), and
+step 2 gives up only the pages the move leaves short (GitHub #790). The test
 (`room_can_be_made`) runs before anything is given up and counts all that
 would come back once steps 2 to 4 had all gone. Step 2 alone, a claim beside
 it, or `make_room`'s first move each needs that room, so an entry it turns

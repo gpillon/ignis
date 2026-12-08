@@ -114,13 +114,19 @@ State lives in three tiers and moves down one when the tier above needs room
 | KV-RAM | Pinned host memory | One arena (`--reuse-kv-host-pool-bytes`, `2G` by default) page-locked whole at start and held for the life of the load, even idle |
 | KV-disk | A file per state | A byte ceiling (`--kv-disk-bytes`: `4G` on Flash-Next and on Qwen4-35B-A3B, off on the 27B) |
 
-Retained state is always the first to go: on the device it never delays or
-refuses an admission, and in KV-RAM it is discarded before any evicted live
+Retained state goes first for the room it holds: on the device it never delays
+or refuses an admission, and in KV-RAM it is discarded before any evicted live
 sequence. It goes only for a request it can let in: one that has to wait
 anyway, behind work ranked above it or for a sequence that cannot move yet,
 leaves it on the device for the requests that reuse it, and so does a prompt
-head that has no room to come back from KV-RAM. A move that starts and then
-fails can still cost it. On
+head that has no room to come back from KV-RAM. From 0.12.0 it goes only for
+pages, too, since it holds no place for a sequence: when the device already
+holds as many sequences as it can, a request that needs a place for its own
+takes one from a lower-ranked request reading its state back from KV-disk
+where that and retained state make all its room, and otherwise moves a
+lower-ranked sequence first, giving up retained state only for the pages it
+still lacks after that move (0.11.3 gave the retained state up before the
+move). A move that starts and then fails can still cost it. On
 the device, prompt checkpoints go before retained prefixes, the
 least recently used first within each: a checkpoint serves one conversation's
 next turn, a retained prefix every later request that opens with the same

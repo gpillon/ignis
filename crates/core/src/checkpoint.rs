@@ -1021,9 +1021,10 @@ impl CheckpointPool {
     /// empty.
     ///
     /// This is the **first victim** path (ADR 0023): a live request
-    /// that cannot materialize takes retained pages back before admission
-    /// considers evicting anybody. Until #190, released means discarded —
-    /// where it goes instead is [`TierList::below`]'s answer.
+    /// short of pages takes retained pages back before admission considers
+    /// evicting anybody for them, and never for a resident slot, which
+    /// retained state does not hold (GitHub #790). Until #190, released
+    /// means discarded — where it goes instead is [`TierList::below`]'s answer.
     pub fn discard_victim(&mut self) -> Option<CheckpointEntry> {
         self.discard_victim_on(None)
     }
