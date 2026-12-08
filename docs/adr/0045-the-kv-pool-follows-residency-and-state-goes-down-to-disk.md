@@ -61,7 +61,9 @@ never waits for a file to commit. How the modules carry it out is in
   or chunk boundary, mid-generation if need be, and only when that makes the whole room. Retained state, the claims
   below the entry and, on an admission, the moves it can start in that advance must cover the need together, as for
   a prefix coming back from KV-RAM free pages and retained state must; otherwise nothing is
-  given up, and when they do, retained state goes first. With nothing left the
+  given up, and when they do, retained state goes first, for pages only: it holds no resident slot, so an admission
+  short of one where the bets alone do not make the whole room moves a sequence first, and gives retained state up
+  only for the pages that move leaves short. With nothing left the
   admission waits in the queue, no lane ever parks, and every sequence on the device keeps decoding to its end: no
   refusal, no 503, nothing discarded. The in-flight cap's 503 is unchanged: it concerns lanes, not tiers.
 - **The trigger is reactive** (ADR 0023) and an admission is the only one: a restore never moves anything.

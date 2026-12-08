@@ -2718,6 +2718,119 @@ fn an_entry_short_only_of_a_resident_slot_takes_a_kv_disk_claim_before_retained_
     run.assert_at_rest();
 }
 
+// ── A move frees the slot retained state cannot (GitHub #790) ───────────────
+
+/// What an Interactive arrival short of a resident slot gave up (GitHub
+/// #790): the events from its submission to its first prefill call, the
+/// checkpoints still on the device then, of the two finished turns, and the
+/// Agent below it.
+struct SlotShort {
+    arrival: Vec<SchedEvent>,
+    kept: Vec<RequestId>,
+    turns: [RequestId; 2],
+    agent: RequestId,
+}
+
+impl SlotShort {
+    /// Where the first event `f` holds of is in the arrival's events.
+    fn index(&self, f: impl Fn(&SchedEvent) -> bool) -> Option<usize> {
+        self.arrival.iter().position(f)
+    }
+
+    /// Where the Agent left the device.
+    fn moved(&self) -> Option<usize> {
+        self.index(|e| matches!(e, SchedEvent::Evicted { request, .. } if *request == self.agent))
+    }
+
+    /// Where the first retained state left the device.
+    fn given_up(&self) -> Option<usize> {
+        self.index(|e| {
+            matches!(
+                e,
+                SchedEvent::RetainedState { operation: RetainedStateOperation::Spill | RetainedStateOperation::Discard, .. }
+            )
+        })
+    }
+}
+
+/// Two resident slots, at share 0. Two finished Agent turns left their
+/// checkpoints on the device, of 32 and 20 tokens, claimed by nobody: 4
+/// pages, the first's 2 its own. Then an older Interactive request decodes
+/// on 13 pages in one slot and an Agent on 26 in the other; 38 are free. An
+/// Interactive prompt of 3 tokens and `max` to generate arrives: no slot is
+/// free, which no retained state holds, so only a move lets it in, and the
+/// Agent, ranked below it, can move. Run to idle, every request generates
+/// all of its tokens, unbroken.
+fn slot_short(max: u32) -> SlotShort {
+    let config = SchedulerConfig {
+        overtake_share: 0.0,
+        resident_slot_capacity: 2,
+        ..tight(4)
+    };
+    let (mut sched, compute) = quick(config, MockCompute::new());
+    let turns = [turn(tokens(400_000, 40), 32), turn(tokens(500_000, 24), 20)].map(|finished| {
+        let finished = sched.submit(finished, RequestClass::Agent).unwrap();
+        advance_until_done(&mut sched, finished);
+        finished
+    });
+    let older = sched.submit(input(tokens(100_000, 4), 200), RequestClass::Interactive).unwrap();
+    let agent = sched.submit(input(tokens(600_000, 4), 400), RequestClass::Agent).unwrap();
+    let mut events = Vec::new();
+    for advances in 0.. {
+        if [older, agent].iter().all(|&r| sched.request_state(r) == Some(RequestState::Running)) {
+            break;
+        }
+        assert!(advances < 10_000, "the two never both decoded");
+        events.extend(sched.advance());
+    }
+    assert_eq!(sched.resident_slots_in_use(), 2, "every resident slot is taken");
+    assert!(!sched.in_transfer(agent));
+    assert_eq!(sched.kv_used_pages(), 4 + 13 + 26);
+    assert_eq!(device_checkpoints(&sched), turns.to_vec());
+    let from = compute.prefill_calls().len();
+    let above = sched.submit(input(tokens(300_000, 3), max), RequestClass::Interactive).unwrap();
+    let mut arrival = Vec::new();
+    for advances in 0.. {
+        if calls_from(&compute, from).iter().any(|call| call.iter().any(|job| job.0 == above)) {
+            break;
+        }
+        assert!(advances < 10_000, "the arrival never prefilled");
+        arrival.extend(sched.advance());
+    }
+    let kept = device_checkpoints(&sched);
+    events.extend(arrival.iter().cloned());
+    events.extend(advance_until_idle(&mut sched));
+    for (r, max) in [(older, 200), (agent, 400), (above, max)] {
+        assert_eq!(sched.request_state(r), Some(RequestState::Done));
+        let expected: Vec<TokenId> = (0..max).map(|step| compute.token_for(r, step)).collect();
+        assert_eq!(emitted(&events, r), expected, "{r} generated all of it, unbroken");
+    }
+    SlotShort { arrival, kept, turns, agent }
+}
+
+#[test]
+fn an_entry_short_only_of_a_resident_slot_moves_a_sequence_below_it_and_keeps_the_retained_state() {
+    // The arrival's page fits beside the 38 free: only a slot is short, so
+    // the Agent moves to KV-RAM and both checkpoints stay.
+    let run = slot_short(2);
+    assert!(run.moved().is_some(), "the Agent moved for the slot: {:?}", run.arrival);
+    assert_eq!(run.given_up(), None, "no retained state went for the slot: {:?}", run.arrival);
+    assert_eq!(run.kept, run.turns.to_vec(), "both checkpoints stayed on the device");
+}
+
+#[test]
+fn an_entry_short_of_a_resident_slot_and_pages_gives_up_retained_state_only_for_the_pages_its_move_leaves_short() {
+    // The arrival's 66 pages are 2 past the 38 free and the Agent's 26. The
+    // Agent moves first, for the slot, and then retained state goes only for
+    // those 2: the first turn's checkpoint, the least recently used, while
+    // the second's stays.
+    let run = slot_short(1050);
+    let (moved, given_up) = (run.moved(), run.given_up());
+    assert!(moved.is_some(), "the Agent moved: {:?}", run.arrival);
+    assert!(given_up.is_some_and(|g| moved < Some(g)), "retained state went after the move: {:?}", run.arrival);
+    assert_eq!(run.kept, vec![run.turns[1]], "the second turn's checkpoint stayed on the device");
+}
+
 // ---- the expert staging ring lent between prefills (GitHub #784) -----------
 
 /// One layer of 64 experts, 0-31 at K = 2 and 32-63 at K = 4, 12 LRU slots

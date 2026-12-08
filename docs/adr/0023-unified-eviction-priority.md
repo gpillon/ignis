@@ -21,7 +21,9 @@ refusal or a wait. A retained entry carries the class of the request that produc
 
 **What leaves the device.**
 
-- Retained state, before any live sequence is considered, prompt checkpoints before retained prefixes (ADR 0029). It
+- Retained state, before any live sequence is considered, prompt checkpoints before retained prefixes (ADR 0029),
+  except for a resident slot, which it does not hold: a need short of one frees it before retained state goes
+  (ADR 0045). It
   spills to KV-RAM, where a spill displaces only retained entries that rank strictly below it in KV-RAM's order and
   never a live snapshot. When even all of those are not enough, nothing is discarded there and the device discards
   the newcomer: the room is planned before anything goes, so a spill that fails costs no other entry.

@@ -119,7 +119,11 @@ refuses an admission, and in KV-RAM it is discarded before any evicted live
 sequence. It goes only for a request it can let in: one that has to wait
 anyway, behind work ranked above it or for a sequence that cannot move yet,
 leaves it on the device for the requests that reuse it, and so does a prompt
-head that has no room to come back from KV-RAM. A move that starts and then
+head that has no room to come back from KV-RAM. From 0.12.0 it goes only for
+pages, too: when the device already holds as many sequences as it can, a
+request that needs a place for its own moves a lower-ranked sequence first,
+and gives up retained state only for the pages it still lacks after that move
+(0.11.3 gave the retained state up first). A move that starts and then
 fails can still cost it. On
 the device, prompt checkpoints go before retained prefixes, the
 least recently used first within each: a checkpoint serves one conversation's

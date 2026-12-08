@@ -3844,7 +3844,11 @@ impl ConcreteScheduler {
     /// room a bet holds. GitHub #789: so do, after them, the claims whose
     /// restore from KV-disk holds room, each its whole bound and a resident
     /// slot, and before them for a resident slot short
-    /// ([`Self::yield_disk_claims_for_slots`]).
+    /// ([`Self::yield_disk_claims_for_slots`]). GitHub #790: where the bets
+    /// do not make the room and a resident slot is short, which only a move
+    /// then frees, the gate gives nothing up before it comes here: the move
+    /// goes first, and retained state after it only for the pages still
+    /// short.
     fn make_room(&mut self, requester: usize, needed: &AdmissionResources, events: &mut Vec<SchedEvent>) -> bool {
         let need_fits = |s: &Self| s.charged().add(needed).fits(&s.capacity);
         let rank = Self::rank_of(&self.requests[requester]);

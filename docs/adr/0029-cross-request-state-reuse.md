@@ -40,9 +40,10 @@ and correctness oracles.
   "at most two" would bound something that never grew.
 - **Reuse copies, never consumes**, in every tier: the entry stays after a claim, as a blob stays in KV-RAM and a
   retained blob's file on the disk after a restore. Retries, regenerates and forks from the same point all hit.
-- **Retained state is free until the room is needed.** On the device it is always the first victim, and it never
-  delays or refuses an admission; nor does what a request still waiting for its admission claimed of it, which goes
-  as retained state goes for an entry ranked above the claimant (ADR 0045). Its mutable images live in retained
+- **Retained state is free until the room is needed.** On the device it is always the first victim for pages, and
+  never goes for a resident slot, which it does not hold (ADR 0045); it never delays or refuses an admission; nor
+  does what a request still waiting for its admission claimed of it, which goes as retained state goes for an entry
+  ranked above the claimant (ADR 0045). Its mutable images live in retained
   slots reserved at load (ADR 0030), and when none can be had a checkpoint is simply not taken.
 - **Prompt checkpoints are given up before retained prefixes**, least recently used within each kind, for three
   reasons in the order they decide it. A checkpoint is the narrower bet: it serves one conversation's next turn,
