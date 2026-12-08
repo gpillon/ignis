@@ -49,8 +49,8 @@ knows have no default in the make files: the model directories and fixtures
 `local.mk.example` lists (`IGNIS_FLASH_NEXT_DIR`, `IGNIS_IMAGE_ARTIFACT`,
 `IGNIS_QWEN4_DIR`, ...) and `IGNIS_NINJA_DIR`, where `kernel/build.ps1` finds
 `ninja.exe` when it is not on `PATH`. Each one set is exported to every recipe,
-where the machine-local tests and the examples read it; one left unset is not,
-and a test that reads it falls back on its own. A target that starts a model
+where the machine-local tests and the examples read it; one left unset is not
+(below: what a test then does). A target that starts a model
 whose artifact is a path nobody set (`make start MODEL=flash-next` with no
 `IGNIS_FLASH_NEXT_DIR`) fails at once, naming the variable and
 `local.mk.example`, before any build. `make local-env-selftest` tests the
