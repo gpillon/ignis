@@ -786,6 +786,15 @@ records a baseline.
   is not here. A room is no
   figure: it is not judged faster or slower and voids nothing. A record saved
   before #850 has none and prints as it did.
+- **The wait beside a long prompt** (GitHub #832). Where the longest prompt is
+  timed (`--longest-tokens`, 65,536 by default), each start then sends another
+  prompt of that length, one no other request sends, and one second later, while
+  a lane reads it, a short request (a code answer of `--reply-tokens`): its first
+  token and the longest wait between its tokens are two figures, `first token of
+  a short request while 65536 tokens are read` and `longest wait between a short
+  request's tokens while 65536 tokens are read`, what another request waits for a
+  prompt chunk. A start whose long prompt was read before the short request went
+  out, or was not read whole, times neither and says so.
 - **What voids it.** A load that reads another config file than the run's own
   (empty), and a compiler at work beside a start: the tables are printed under
   `VOID`. `--smoke` runs the smallest run that uses every part, one start, never a
