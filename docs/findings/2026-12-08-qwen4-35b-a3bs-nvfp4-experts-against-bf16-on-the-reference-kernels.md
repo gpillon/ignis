@@ -75,8 +75,8 @@ Raw output: `.scratch/kld.log` in the branch's worktree (not kept in the reposit
 2. **The prompt route reads 1.134x the trellis file's** (0.071957 against 0.063446, top-1 -0.76 points), and 1.334x the
    same file's writing route. Only German and Japanese beat trellis there; every other domain is worse, Italian by
    1.57x, the long code set by 1.28x. The trellis file's two routes read within 0.0003 nats of each other, so the
-   NVFP4 file's gap between them is the prompt route's FP4 activations, quantized by the checkpoint's static
-   per-layer scales.
+   NVFP4 file's gap between them is consistent with the prompt route's FP4 activations, quantized by the
+   checkpoint's static per-layer scales; no cell ran the prompt route with BF16 expert activations to isolate it.
 3. **What #850 holds the fast kernels to.** These are the reference kernels' figures, on FP32 CUDA cores: a faster
    kernel of the same arithmetic reads them within its own summation order, and the final quality figures run once on
    the final kernels at #850.
