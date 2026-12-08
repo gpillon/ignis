@@ -12,10 +12,14 @@
 //! the reference row's largest magnitude ([`TOLERANCE_ULPS`]). What stays
 //! exact at any budget is the commit: a round commits its own argmax
 //! ([`commit_follows_argmax`]).
+//!
+//! Up to 8 rows the near-tie rule judges a free-running text's divergence on
+//! the logits of the route [`near_tie_route`] names (GitHub #847).
 
 // Each including test reads the rules it needs.
 #![allow(dead_code)]
 
+use ignis_core::residency::ClassSet;
 use ignis_core::speculation::FLASH_NEXT_DEFAULT_VERIFY_ROWS;
 
 /// The teacher-forced tolerance, in BF16 ulps at the reference row's largest
@@ -57,6 +61,43 @@ pub const HEAD_ACCEPTANCE_FLOOR: f64 = 0.5;
 /// time, rounds of 8 rows): the owner's "acceptance within a band" (ADR
 /// 0056), either way.
 pub const ACCEPTANCE_BAND: f64 = 0.1;
+
+/// The route whose logits ADR 0056's near-tie rule reads at a divergence
+/// ([`near_tie_route`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NearTieRoute {
+    /// The prompt route: the prompt and the agreed text prefilled afresh, the
+    /// last position's row.
+    Prompt,
+    /// The route a round runs: one lane's one-token rounds, speculation off,
+    /// walked along the agreed text, the row of the round that consumed its
+    /// last token.
+    Writing,
+}
+
+impl NearTieRoute {
+    pub fn name(self) -> &'static str {
+        match self {
+            NearTieRoute::Prompt => "prompt route",
+            NearTieRoute::Writing => "writing route",
+        }
+    }
+}
+
+/// The route that judges a divergence `at` tokens into the agreed text on a
+/// load whose routed experts make `experts`, keyed on how each route reads
+/// them. Trellis experts: the prompt route, which reads them with the 16-bit
+/// activations a round reads them with. NVFP4 experts: the prompt route reads
+/// them with 4-bit activations where a round reads them with 16-bit ones, so
+/// its logits would lay that arithmetic at a round's door; the writing route
+/// judges, but at the first token, which the prefill drew for both texts.
+pub fn near_tie_route(experts: ClassSet, at: usize) -> NearTieRoute {
+    match experts {
+        ClassSet::Trellis => NearTieRoute::Prompt,
+        ClassSet::Nvfp4 if at == 0 => NearTieRoute::Prompt,
+        ClassSet::Nvfp4 => NearTieRoute::Writing,
+    }
+}
 
 pub fn bf16(bits: u16) -> f32 {
     f32::from_bits(u32::from(bits) << 16)
