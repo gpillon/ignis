@@ -190,6 +190,24 @@ pub struct Start {
     /// answered, in the order they were sent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub answers: Vec<Answer>,
+    /// GitHub #850: the room its load planned for conversations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<Room>,
+}
+
+/// GitHub #850: the room a load leaves for conversations, from its
+/// `ignis.runtime.flash_next_plan` event: the KV pool it planned, the expert
+/// cache beside it, and the steps it adapted to fit (#843), empty for none.
+/// It moves with the card's free memory and with what the drafter takes, so
+/// it is reported, never a [`Figure`] held to a spread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Room {
+    pub kv_pool_tokens: u64,
+    pub kv_pool_bytes: u64,
+    pub expert_cache_bytes: u64,
+    pub budget_bytes: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub adapted: String,
 }
 
 impl Start {
@@ -317,6 +335,17 @@ pub struct Build {
     /// figures are held against. `None` for a build run exact.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed_options_of: Option<usize>,
+    /// GitHub #850: the artifact it loads; `None` in a record saved before
+    /// a build could load its own, whose builds all load [`Record::artifact`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<String>,
+}
+
+impl Build {
+    /// The artifact it loads.
+    pub fn artifact<'r>(&'r self, record: &'r Record) -> &'r str {
+        self.artifact.as_deref().unwrap_or(&record.artifact)
+    }
 }
 
 /// GitHub #886: the words that start a build with every speed option on.
@@ -329,6 +358,8 @@ pub struct Record {
     pub schema: String,
     pub started_at: String,
     pub finished_at: String,
+    /// The run's artifact, which a build without one of its own loads
+    /// ([`Build::artifact`]).
     pub artifact: String,
     /// A 16 GB card simulated by a VRAM budget.
     pub simulated_16gb: bool,
@@ -355,6 +386,9 @@ pub struct Options {
     pub artifact: String,
     /// The builds' names and servers, the one compared against first.
     pub builds: Vec<(String, String)>,
+    /// GitHub #850: the artifact each build loads, in `builds`' order; a
+    /// build past its end loads `artifact`.
+    pub build_artifacts: Vec<String>,
     pub drafting: Vec<Arm>,
     /// How often each build is started for each way of drafting.
     pub starts: usize,
@@ -387,6 +421,7 @@ impl Options {
             out,
             artifact,
             builds,
+            build_artifacts: Vec::new(),
             drafting: vec![Drafting::Off.into(), Drafting::Mtp.into(), Drafting::Dflash2.into()],
             starts: 2,
             at_once: vec![4],
@@ -512,7 +547,8 @@ pub fn run(opts: &Options, servers: &mut dyn Servers) -> Record {
             .enumerate()
             .map(|(i, (name, server))| {
                 let speed_options_of = (opts.speed_options && i + 1 == opts.builds.len()).then(|| i.checked_sub(1)).flatten();
-                Build { name: name.clone(), server: server.clone(), kernels: None, no_kernels: None, traces: BTreeMap::new(), speed_options_of }
+                let artifact = Some(opts.build_artifacts.get(i).unwrap_or(&opts.artifact).clone());
+                Build { name: name.clone(), server: server.clone(), kernels: None, no_kernels: None, traces: BTreeMap::new(), speed_options_of, artifact }
             })
             .collect(),
         starts: Vec::new(),
@@ -621,6 +657,7 @@ fn measure(opts: &Options, servers: &mut dyn Servers, build: usize, arm: Arm, di
         ngram_rows: None,
         drafted: Vec::new(),
         answers: Vec::new(),
+        room: None,
     };
     // A start that never ran writes no log: an earlier run's is not its.
     let _ = std::fs::remove_dir_all(dir);
@@ -637,6 +674,7 @@ fn measure(opts: &Options, servers: &mut dyn Servers, build: usize, arm: Arm, di
                 Some(rows) => start.ngram_rows = Some(rows),
                 None => start.void.push("the load does not say how many n-gram rows it held in RAM".to_string()),
             }
+            start.room = room(dir);
             Client::new(&launched, dir).measure(opts, agent, &mut start);
         }
         Err(e) => match refused_drafter(dir).filter(|_| drafting == Drafting::Dflash2).or_else(|| refused_switch(dir)) {
@@ -673,6 +711,21 @@ fn ngram_rows(dir: &Path) -> Option<NgramRows> {
     let log = std::fs::read_to_string(dir.join("server.log")).unwrap_or_default();
     let event = crate::qwen4::events(&log).into_iter().find(|e| e.0 == "ignis.ngram.hot_rows")?.1;
     Some(NgramRows { hot_bytes: event["hot_bytes"].as_u64()?, whole_table: event["whole_table"].as_bool()? })
+}
+
+/// GitHub #850: the room the load planned, from its last
+/// `ignis.runtime.flash_next_plan` event; `None` where it wrote none.
+fn room(dir: &Path) -> Option<Room> {
+    let log = std::fs::read_to_string(dir.join("server.log")).unwrap_or_default();
+    let plan = crate::qwen4::events(&log).into_iter().rev().find(|e| e.0 == "ignis.runtime.flash_next_plan")?.1;
+    let bytes = |key: &str| plan[key].as_u64();
+    Some(Room {
+        kv_pool_tokens: bytes("kv_pool_tokens")?,
+        kv_pool_bytes: bytes("kv_pool_bytes")?,
+        expert_cache_bytes: bytes("expert_cache_bytes")?,
+        budget_bytes: bytes("budget_bytes")?,
+        adapted: plan["adapted"].as_str().unwrap_or("").to_string(),
+    })
 }
 
 /// The load read the run's own config file, and no other.
@@ -910,6 +963,7 @@ mod tests {
             drafts: None,
             drafted: Vec::new(),
             answers: Vec::new(),
+            room: None,
         }
     }
 
@@ -924,7 +978,7 @@ mod tests {
             long_tokens: 8192,
             agent_requests: Ok(6),
             builds: ["A", "B"]
-                .map(|name| Build { name: name.to_string(), server: format!("{name}.exe"), kernels: None, no_kernels: None, traces: BTreeMap::new(), speed_options_of: None })
+                .map(|name| Build { name: name.to_string(), server: format!("{name}.exe"), kernels: None, no_kernels: None, traces: BTreeMap::new(), speed_options_of: None, artifact: None })
                 .to_vec(),
             starts,
         }
