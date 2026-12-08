@@ -65,7 +65,16 @@ against the trellis file's 0.9804 on the beta.
 
 Raw output: `.scratch/kld.log` in the branch's worktree (not kept in the repository).
 
-## Findings
+**Reproduce.** The file's directory is `IGNIS_QWEN4_NVFP4_DIR` in `local.mk`, the references are in
+`IGNIS_QWEN4_DIR`'s; `make gpu-run` hands `CMD` to sh as written, so the variable `make` exports names the file:
+
+```text
+cargo build -p ignis-server --features cuda --example qwen4_kld
+make gpu-run CMD='target/x86_64-pc-windows-msvc/debug/examples/qwen4_kld.exe --route prompt --kv hq-e8-2b --artifact "$IGNIS_QWEN4_NVFP4_DIR/qwen4_35b_a3b_nvfp4.ignis" --expert-cache-gib 17'
+make gpu-run CMD='target/x86_64-pc-windows-msvc/debug/examples/qwen4_kld.exe --route decode --lanes 4 --kv hq-e8-2b --artifact "$IGNIS_QWEN4_NVFP4_DIR/qwen4_35b_a3b_nvfp4.ignis" --expert-cache-gib 17'
+```
+
+## Finding
 
 1. **The writing route reads 0.847x the trellis file's KLD** (0.053925 against 0.063671, top-1 +0.64 points). The gain
    is on the 2,048-token set (0.052356 against 0.067326), most of it German and Japanese, which the trellis file's
@@ -74,21 +83,22 @@ Raw output: `.scratch/kld.log` in the branch's worktree (not kept in the reposit
    2,048-token Python, 0.0060).
 2. **The prompt route reads 1.134x the trellis file's** (0.071957 against 0.063446, top-1 -0.76 points), and 1.334x the
    same file's writing route. Only German and Japanese beat trellis there; every other domain is worse, Italian by
-   1.57x, the long code set by 1.28x. The trellis file's two routes read within 0.0003 nats of each other, so the
-   NVFP4 file's gap between them is consistent with the prompt route's FP4 activations, quantized by the
-   checkpoint's static per-layer scales; no cell ran the prompt route with BF16 expert activations to isolate it.
-3. **What #850 holds the fast kernels to.** These are the reference kernels' figures, on FP32 CUDA cores: a faster
-   kernel of the same arithmetic reads them within its own summation order, and the final quality figures run once on
-   the final kernels at #850.
+   1.57x, the long code set by 1.28x. Inferred: the trellis file's two routes read within 0.0003 nats of each other,
+   so the NVFP4 file's gap between them is consistent with the prompt route's FP4 activations, quantized by the
+   checkpoint's static per-layer scales.
 
-## Reproduce
+## Implications
 
-```text
-# the file's directory in local.mk: IGNIS_QWEN4_NVFP4_DIR; the references in IGNIS_QWEN4_DIR's
-cargo build -p ignis-server --features cuda --example qwen4_kld
-make gpu-run CMD='bash .scratch/kld-cell.sh --route prompt --kv hq-e8-2b'
-make gpu-run CMD='bash .scratch/kld-cell.sh --route decode --lanes 4 --kv hq-e8-2b'
-# .scratch/kld-cell.sh runs target/x86_64-pc-windows-msvc/debug/examples/qwen4_kld.exe "$@"
-#   --artifact <IGNIS_QWEN4_NVFP4_DIR>/qwen4_35b_a3b_nvfp4.ignis --expert-cache-gib 17
-# (a script, since gpu-run's command line loses a drive-letter path's slashes from Git Bash)
-```
+These figures are what #850 holds the fast kernels to: a faster kernel of the same arithmetic reads them within its
+own summation order.
+
+## Limits and unknowns
+
+- These are the reference kernels' figures, on FP32 CUDA cores, not the served kernels'.
+- No cell ran the prompt route with BF16 expert activations, so the prompt route's gap is not isolated to its FP4
+  activations.
+
+## Follow-ups
+
+- [GitHub #850](https://github.com/gpillon/ignis/issues/850): the final quality figures, run once on the final
+  kernels.
