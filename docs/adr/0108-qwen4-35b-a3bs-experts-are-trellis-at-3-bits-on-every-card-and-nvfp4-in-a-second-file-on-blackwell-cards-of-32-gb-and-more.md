@@ -6,7 +6,8 @@ status: accepted
 
 Qwen4-35B-A3B has Flash-Next's architecture at smaller dimensions. Its routed experts come in two files of the one
 model, each with its catalog id, and a file's **expert format** is read from the file, never configured; everything
-in the two files but the routed experts is the same bytes.
+else in the two files is the same bytes, the DFlash2 drafter a file beside the trellis one and a part of the NVFP4
+one.
 
 - **Trellis at 3 bits on every class the model loads on** (`qwen4-35b-a3b-trellis-3bpw`): ADR 0044's code at a mean
   of 3 bits per weight, one artifact for every card. A 32 GB card holds every expert; a smaller one keeps the least
@@ -26,7 +27,7 @@ in the two files but the routed experts is the same bytes.
   - The MTP head keeps its trellis experts in both files, so drafting answers alike whichever file runs.
 - **The default on Blackwell cards of 32 GB and more.** [#850 DECISION, to fill from the finding's numbers: the
   family name `qwen4-35b-a3b` answers there with the NVFP4 file | the trellis file, because <first token at 8,192
-  and 65,536 tokens, writing at one and four requests with drafting off and with the MTP head, the room for
+  and 65,536 tokens, writing at one and four requests with drafting off, the MTP head and DFlash2, the room for
   conversations each leaves, the KLD on both routes>.] The other file stays loadable by its id. Below that class,
   and on another generation, the trellis file is the only one.
 
