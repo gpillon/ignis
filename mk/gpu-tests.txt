@@ -292,7 +292,6 @@ quick crates/artifact/tests/nvml_memory_gpu.rs load artifact
 
 # --- crates/core ----------------------------------------------------------------
 full crates/core/tests/chunk_decomposition_gpu.rs prefill
-full crates/core/tests/chunk_timing_diagnostic_gpu.rs prefill
 quick crates/core/tests/chunked_prefill_gpu.rs prefill layers
 quick crates/core/tests/decode_graph_gpu.rs rounds
 quick crates/core/tests/decode_lanes_gpu.rs rounds layers

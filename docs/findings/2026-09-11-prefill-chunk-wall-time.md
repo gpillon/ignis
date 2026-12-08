@@ -397,7 +397,8 @@ at load, P2-01/#83), not the KV pool, which is a flat ~1.2 GiB in every row.
   unsampled runs are quoted as timings in this document.
 - **The preflight cannot tell a quiet card from a slow one, and this bit.**
   Re-running hours later on the same machine, the repo's own pre-existing
-  diagnostic (`chunk_timing_diagnostic_gpu`, historically 94.9 ms/chunk)
+  diagnostic (`chunk_timing_diagnostic_gpu`, historically 94.9 ms/chunk; deleted
+  since by GitHub #901, `chunk_decomposition_gpu`'s width-1024 row takes its reading)
   reported **122.8 ms/chunk**, and every row of both sweeps moved by the same
   ~25–30 %. Nothing about the engine had changed: profiling on against off
   measured 1008.0 against 991.7 ms on the same shape, and the control test is
