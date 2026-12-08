@@ -6,8 +6,8 @@
 //! A file declares one expert format for its routed experts, and the MTP
 //! head's table its own; each table runs on the entries of its format, with
 //! a record's K (a trellis table's) read per slot on the device as before. A
-//! table whose format no entry of this build serves is refused here, by name,
-//! before any launch: never handed to a kernel that would trap on its tags.
+//! table of two formats is refused here, by name, before any launch: never
+//! handed to a kernel that would trap on its tags.
 
 use ignis_artifact::flash_next::{ExpertFormat, TrellisK};
 
@@ -36,17 +36,20 @@ pub fn format_of_tag(tag: u8) -> Option<ExpertFormat> {
 
 /// The expert kernel entries a slot table runs on (`IGNIS_MOE_FORMAT_*`,
 /// `ignis_model_load_options`' `expert_format` and `mtp_expert_format`):
-/// trellis, at every K, on `ignis_moe_experts_decode` and `_prefill`. A
-/// format no variant serves is refused by [`ExpertKernels::of_table`].
+/// trellis, at every K, on `ignis_moe_experts_decode` and `_prefill`; NVFP4
+/// on `ignis_moe_nvfp4_experts_decode` and `_prefill` (GitHub #847), which
+/// the leaf compiles for Qwen4-35B-A3B's routed experts on Blackwell and
+/// refuses at load anywhere else, by name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpertKernels {
     Trellis,
+    Nvfp4,
 }
 
 impl ExpertKernels {
     /// The entries a table of `formats` (every record's) runs on: one
-    /// format's, refused by name for a format no entry serves, a table of two
-    /// formats or one with no record. `table` names it in the refusal.
+    /// format's, refused by name for a table of two formats or one with no
+    /// record. `table` names it in the refusal.
     pub fn of_table(table: &str, formats: impl IntoIterator<Item = ExpertFormat>) -> Result<Self, String> {
         let mut formats = formats.into_iter().map(ClassSet::of);
         let first = formats.next().ok_or_else(|| format!("{table} have no record"))?;
@@ -57,18 +60,17 @@ impl ExpertKernels {
                 other.as_str()
             ));
         }
-        match first {
-            ClassSet::Trellis => Ok(ExpertKernels::Trellis),
-            ClassSet::Nvfp4 => Err(format!(
-                "{table} are in the expert format nvfp4, which no expert kernel of this build serves (trellis only)"
-            )),
-        }
+        Ok(match first {
+            ClassSet::Trellis => ExpertKernels::Trellis,
+            ClassSet::Nvfp4 => ExpertKernels::Nvfp4,
+        })
     }
 
     /// The code the leaf takes (`IGNIS_MOE_FORMAT_*`).
     pub fn abi_code(self) -> u32 {
         match self {
             ExpertKernels::Trellis => 0,
+            ExpertKernels::Nvfp4 => 1,
         }
     }
 }
