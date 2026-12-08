@@ -5,6 +5,8 @@
 // arithmetic, each product exact) within the FP4 product's tolerance: relative L2 at most 2e-3 and
 // the largest difference at most 1e-2 of the largest output, over the tokens the reference
 // computes (every token of a small call, 48 of a large one, the edge tokens among them). The
+// same calls are held, every token, to the reference kernel this route replaces
+// (ignis_moe_nvfp4_experts_prefill, GitHub #847) within the same bounds. The
 // tensor cores sum a row in FP32 in their own order, so an h near a BF16 or an FP4 boundary may
 // round the other way: the bound holds those few, not a wrong scale, plane, row or expert. On the
 // real layer, whose block scales span few octaves, the FP32 sums are exact and the kernel's words
@@ -118,16 +120,17 @@ struct Device {
     ws = ignis_moe_workspace{workspace.p, IGNIS_MOE_DECODE_MAX_TOKENS, kMaxTokens, IGNIS_MOE_DECODE_SELECTED, kGeometry};
     MOE_RC(ignis_moe_workspace_init(&ws, acc.as<int64_t>(), nullptr));
   }
-  std::vector<int64_t> run(const Layer &layer, const Call &c) {
+  // The call on the tensor-core route, or with `reference` on the reference kernel it replaces.
+  std::vector<int64_t> run(const Layer &layer, const Call &c, bool reference = false) {
     DeviceBytes dx(c.x.size() * 2), dids(c.ids.size() * 4), dw(c.weights.size() * 4);
     upload(dx, c.x);
     upload(dids, c.ids);
     upload(dw, c.weights);
     const std::size_t values = static_cast<std::size_t>(c.tokens) * kH;
     MOE_CUDA(cudaMemset(acc.p, 0, values * 8));
-    MOE_RC(ignis_moe_nvfp4_experts_prefill_mma(dx.p, static_cast<uint32_t>(c.tokens), dids.as<int32_t>(), dw.as<float>(),
-                                               layer.slots.as<ignis_moe_slot>(), &layer.scales, &ws, acc.as<int64_t>(),
-                                               nullptr));
+    auto entry = reference ? ignis_moe_nvfp4_experts_prefill : ignis_moe_nvfp4_experts_prefill_mma;
+    MOE_RC(entry(dx.p, static_cast<uint32_t>(c.tokens), dids.as<int32_t>(), dw.as<float>(), layer.slots.as<ignis_moe_slot>(),
+                 &layer.scales, &ws, acc.as<int64_t>(), nullptr));
     MOE_CUDA(cudaDeviceSynchronize());
     return download<int64_t>(acc.p, values);
   }
@@ -182,6 +185,27 @@ void compare(Layer &layer, Device &dev, const Call &c, const std::string &what, 
   check(hs.nonzero_share() >= 0.4 && hs.clipped_share() <= 0.05,
         what + ": h's codes are mostly zero or its blocks clipped: the comparison proves little");
   check(rel <= 2e-3 && linf <= 1e-2, what + ": outside the FP4 product's tolerance (relative L2 <= 2e-3, largest <= 1e-2)");
+  // Every token against the reference kernel (ignis_moe_nvfp4_experts_prefill, GitHub #847), the
+  // route this one replaces: the same arithmetic, its sums one column after another.
+  {
+    const std::vector<int64_t> ref = dev.run(layer, c, true);
+    double n2 = 0.0, d2 = 0.0, far = 0.0, big = 0.0;
+    std::size_t differ = 0;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+      const double g = std::ldexp(static_cast<double>(got[i]), -32), w = std::ldexp(static_cast<double>(ref[i]), -32);
+      n2 += (g - w) * (g - w);
+      d2 += w * w;
+      far = std::max(far, std::fabs(g - w));
+      big = std::max(big, std::fabs(w));
+      differ += got[i] != ref[i];
+    }
+    const double r2 = d2 > 0.0 ? std::sqrt(n2 / d2) : std::sqrt(n2);
+    const double ri = big > 0.0 ? far / big : far;
+    std::printf("  %-52s the reference kernel, every token: relative L2 %.3e, largest %.3e, %zu of %zu words differ\n", "",
+                r2, ri, differ, got.size());
+    check(big > 0.0 && r2 <= 2e-3 && ri <= 1e-2,
+          what + ": outside the FP4 product's tolerance of the reference kernel (relative L2 <= 2e-3, largest <= 1e-2)");
+  }
   if (twice) {
     const std::vector<int64_t> again = dev.run(layer, c);
     std::size_t differ = 0;

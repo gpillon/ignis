@@ -1,11 +1,11 @@
-// ignis kernel leaf: Qwen4-35B-A3B's routed experts in NVFP4, what every kernel that reads them
-// shares -- OURS (kernel/include/ignis_moe.h, spec #842).
+// ignis kernel leaf: Qwen4-35B-A3B's routed experts in NVFP4, the record and the arithmetic as
+// device functions -- OURS (kernel/include/ignis_moe.h, spec #842).
 //
 // The record (flash-next-layout.md §15.1) and the arithmetic ignis_moe.h defines for NVFP4
-// experts, as device functions: where a record's planes are, its weight scale, the activation
-// quantizer by a layer's static scale, and the BF16 rounding of h. One definition, so that the
-// tensor-core route (moe_nvfp4_mma.cu, GitHub #848) computes what the reference kernels
-// (GitHub #847) define, operation for operation.
+// experts: where a record's planes are, its weight scale, the activation quantizer by a layer's
+// static scale, and the BF16 rounding of h, for the tensor-core route (moe_nvfp4_mma.cu, GitHub
+// #848). The reference kernels (moe_nvfp4.cu, GitHub #847) hold the same functions in their own
+// file, operation for operation; test_moe_nvfp4_mma holds the two routes' results to each other.
 #ifndef IGNIS_MOE_NVFP4_CUH
 #define IGNIS_MOE_NVFP4_CUH
 

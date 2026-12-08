@@ -1,5 +1,6 @@
 // Qwen4-35B-A3B's routed experts for one prompt chunk of one layer: the NVFP4 records on the FP4
-// tensor cores against the trellis records' prompt route -- OURS (GitHub #848, spec #842).
+// tensor cores against the reference kernels it replaces (GitHub #847, unless --no-reference) and
+// against the trellis records' prompt route (unless --no-trellis) -- OURS (GitHub #848, spec #842).
 //
 // A tool, not a CTest: timing wants the card to itself. Layer `--layer` (20) of the real files,
 // the NVFP4 one in $IGNIS_QWEN4_NVFP4_DIR and the trellis one in $IGNIS_QWEN4_DIR, both routed
@@ -104,7 +105,7 @@ template <class F> Timing time_calls(F call, int warmup, int runs) {
 
 int main(int argc, char **argv) {
   int layer_id = 20, tokens = 2048, warmup = 5, runs = 30;
-  bool uniform = false, skip_trellis = false;
+  bool uniform = false, skip_trellis = false, skip_reference = false;
   double bandwidth = 1792.0;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -116,8 +117,9 @@ int main(int argc, char **argv) {
     else if (a == "--bandwidth") bandwidth = next();
     else if (a == "--uniform") uniform = true;
     else if (a == "--no-trellis") skip_trellis = true;
+    else if (a == "--no-reference") skip_reference = true;
     else {
-      std::fprintf(stderr, "usage: %s [--layer L] [--tokens T] [--warmup N] [--runs N] [--bandwidth GB/s] [--uniform] [--no-trellis]\n",
+      std::fprintf(stderr, "usage: %s [--layer L] [--tokens T] [--warmup N] [--runs N] [--bandwidth GB/s] [--uniform] [--no-trellis] [--no-reference]\n",
                    argv[0]);
       return 2;
     }
@@ -189,6 +191,17 @@ int main(int argc, char **argv) {
       },
       warmup, runs);
   report("NVFP4, FP4 tensor cores", mma, nvfp4_bytes);
+  if (!skip_reference) {
+    // The reference kernels it replaces (GitHub #847): slow by design, so fewer calls.
+    const Timing reference = time_calls(
+        [&]() {
+          MOE_RC(ignis_moe_nvfp4_experts_prefill(dx.p, static_cast<uint32_t>(tokens), dids.as<int32_t>(), dw.as<float>(),
+                                                 layer.slots.as<ignis_moe_slot>(), &layer.scales, &ws, acc.as<int64_t>(),
+                                                 nullptr));
+        },
+        1, 3);
+    report("NVFP4, the reference kernels", reference, nvfp4_bytes);
+  }
 
   if (!skip_trellis) {
     IgnisFile trellis_file;
