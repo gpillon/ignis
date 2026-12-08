@@ -878,8 +878,10 @@ mod tests {
     /// Qwen4-35B-A3B at a chunk of 1,024 or more and a context of 40,960 or
     /// more (1,690 under `host`; 10,652 at 262,144 and 2,048:
     /// `docs/findings/2026-12-05-qwen4-35b-a3b-reads-images.md`). A context
-    /// that pays (`vram.context_priority` 0) is lowered only until every
-    /// expert fits, where there is no ring. The 27B has no expert cache.
+    /// that pays (`vram.context_priority` below 100) is lowered a step at a
+    /// time, never below one step (`model.adapt_context_step`), so that step
+    /// is the context such a load can run at the least, with a ring where
+    /// even it leaves experts off the card. The 27B has no expert cache.
     #[test]
     fn every_built_in_profile_starts_an_expert_model_where_its_prefill_scratch_alone_holds_an_image() {
         use super::super::source::{resolve_settings, Fit, Sources};
@@ -891,8 +893,12 @@ mod tests {
                 let settings = resolve_settings(&sources, Some(family), Fit::Start).unwrap().settings;
                 let (chunk, context) = (settings.model.prefill_chunk, settings.model.max_context);
                 assert!(chunk >= 1_024, "{profile} {family:?}: a {chunk}-token chunk, below the measured 1,024");
-                if let (Some(measured), true) = (measured_context, settings.vram.context_priority > 0) {
-                    assert!(context >= measured, "{profile} {family:?}: a {context}-token context, below the measured {measured}");
+                let least = match settings.vram.context_priority {
+                    100 => context,
+                    _ => context.min(settings.model.adapt_context_step),
+                };
+                if let Some(measured) = measured_context {
+                    assert!(least >= measured, "{profile} {family:?}: a {least}-token context at the least, below the measured {measured}");
                 }
             }
         }
