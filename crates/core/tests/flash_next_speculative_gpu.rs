@@ -95,6 +95,19 @@
 //! (`crates/server/src/config/speed_options.rs`): one added there is added
 //! here.
 //!
+//! GitHub #847: `IGNIS_TEST_QWEN4_EXPERTS=nvfp4` runs the whole suite on
+//! Qwen4-35B-A3B's file whose routed experts are NVFP4, in
+//! `ignis_core::flash_next::qwen4_nvfp4_dir`, its references in [`model_dir`],
+//! with a cache of every expert: whatever `IGNIS_FLASH_NEXT_DIR` names, as
+//! [`Qwen4Only`] does. A round's rows and spec-off's one row read the experts
+//! through the same row route, with 16-bit activations, so the bit-for-bit
+//! rules hold there as on the trellis file. The near-tie rule's arbiter is
+//! the prompt route's logits after the agreed text ([`assert_near_tie`]),
+//! which there read the experts with 4-bit activations: a divergence it lays
+//! at a round's door may be that route's arithmetic, not the round's. That
+//! file holds no DFlash2 drafter (GitHub #852): the tests that need it fail
+//! there by name, so a run on it names the rest.
+//!
 //! Machine-local: the directory
 //! `IGNIS_FLASH_NEXT_DIR` names (which may also name Qwen4-35B-A3B's directory: the
 //! same program, held to the same rules, GitHub #806), and for the tests that
@@ -108,10 +121,13 @@
 
 use std::path::PathBuf;
 
-use ignis_artifact::packer::QWEN4_35B_A3B_ARTIFACT_FILE_NAME;
+use ignis_artifact::packer::{QWEN4_35B_A3B_ARTIFACT_FILE_NAME, QWEN4_35B_A3B_NVFP4_ARTIFACT_FILE_NAME};
 use ignis_artifact::machine_path;
 use ignis_artifact::{flash_next, Reader};
-use ignis_core::flash_next::{artifact_in, EngineOptions, FlashNextEngine, LaneRound, RoundLogits, SpeculativeRun};
+use ignis_core::flash_next::{
+    artifact_in, qwen4_test_artifact, qwen4_test_experts_nvfp4, qwen4_test_options, EngineOptions, FlashNextEngine,
+    LaneRound, RoundLogits, SpeculativeRun,
+};
 use ignis_core::draft_vocab::DraftVocab;
 use ignis_core::gpu_profile;
 use ignis_core::kv_format::KvFormat;
@@ -145,7 +161,7 @@ fn base_options() -> EngineOptions {
         |_| if switched { PrefillDenseActivations::Fp8 } else { PrefillDenseActivations::default() },
         |raw| PrefillDenseActivations::parse(&raw).unwrap_or_else(|e| panic!("IGNIS_TEST_PREFILL_DENSE_ACTIVATIONS: {e}")),
     );
-    EngineOptions { prefill_dense_activations, dense_six_bit: switched, ..EngineOptions::default() }
+    qwen4_test_options(EngineOptions { prefill_dense_activations, dense_six_bit: switched, ..EngineOptions::default() })
 }
 
 /// GitHub #886: whether `IGNIS_TEST_SPEED_OPTIONS` turns the speed options
@@ -188,14 +204,27 @@ impl Drop for Qwen4Only {
     }
 }
 
+/// The directory of the model the running test reads its references in:
+/// Qwen4-35B-A3B's under a [`Qwen4Only`] or its NVFP4 file (GitHub #847),
+/// else the one `IGNIS_FLASH_NEXT_DIR` names.
 fn model_dir() -> PathBuf {
-    if QWEN4_ONLY.get() { ignis_core::flash_next::qwen4_dir() } else { machine_path("IGNIS_FLASH_NEXT_DIR") }
+    if QWEN4_ONLY.get() || qwen4_test_experts_nvfp4() {
+        ignis_core::flash_next::qwen4_dir()
+    } else {
+        machine_path("IGNIS_FLASH_NEXT_DIR")
+    }
 }
 
-/// The main container in [`model_dir`], of either model Flash-Next's program
-/// runs, with its MTP companion beside it when `mtp`; None with a skip.
+/// The main container the running test loads: the main container in
+/// [`model_dir`], or Qwen4-35B-A3B's NVFP4 file (GitHub #847).
+fn artifact_path() -> PathBuf {
+    if qwen4_test_experts_nvfp4() { qwen4_test_artifact() } else { artifact_in(&model_dir()) }
+}
+
+/// [`artifact_path`], of either model Flash-Next's program runs, with its
+/// MTP companion beside it when `mtp`; None with a skip.
 fn artifact(mtp: bool) -> Option<PathBuf> {
-    let path = artifact_in(&model_dir());
+    let path = artifact_path();
     if !path.exists() {
         gpu_profile::skip_or_fail(&format!("no artifact at {}", path.display()));
         return None;
@@ -404,9 +433,11 @@ fn near_tie_ulps() -> f32 {
     if qwen4() { PICK_GAP_ULPS } else { 1.0 }
 }
 
-/// Whether [`model_dir`] holds Qwen4-35B-A3B rather than Flash-Next.
+/// Whether [`artifact_path`] is Qwen4-35B-A3B rather than Flash-Next.
 fn qwen4() -> bool {
-    artifact_in(&model_dir()).file_name().is_some_and(|f| f == QWEN4_35B_A3B_ARTIFACT_FILE_NAME)
+    artifact_path()
+        .file_name()
+        .is_some_and(|f| f == QWEN4_35B_A3B_ARTIFACT_FILE_NAME || f == QWEN4_35B_A3B_NVFP4_ARTIFACT_FILE_NAME)
 }
 
 /// `on` against `off`, lane by lane: identical, or identical up to a first
