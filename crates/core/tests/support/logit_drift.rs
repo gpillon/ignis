@@ -85,11 +85,11 @@ impl NearTieRoute {
 }
 
 /// The route that judges a divergence `at` tokens into the agreed text on a
-/// load whose routed experts make `experts`: the one that computed the two
-/// picks. Trellis experts: the prompt route, which computes them as a round
-/// does up to summation order. NVFP4 experts: the prompt route reads them
-/// with 4-bit activations where a round reads them with 16-bit ones, so its
-/// logits would lay that arithmetic at a round's door; the writing route
+/// load whose routed experts make `experts`, keyed on how each route reads
+/// them. Trellis experts: the prompt route, which reads them with the 16-bit
+/// activations a round reads them with. NVFP4 experts: the prompt route reads
+/// them with 4-bit activations where a round reads them with 16-bit ones, so
+/// its logits would lay that arithmetic at a round's door; the writing route
 /// judges, but at the first token, which the prefill drew for both texts.
 pub fn near_tie_route(experts: ClassSet, at: usize) -> NearTieRoute {
     match experts {

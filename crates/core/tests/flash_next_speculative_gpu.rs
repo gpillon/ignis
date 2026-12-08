@@ -496,7 +496,7 @@ fn assert_near_tie(engine: &mut FlashNextEngine, prompts: &[Vec<u32>], off: &[Ve
 /// and past the dense threshold. Pinned off that text it walks the text it
 /// is given: a reserved token at one position, and the row after it is
 /// another. Qwen4-35B-A3B, the trellis file or the NVFP4 one
-/// (`IGNIS_TEST_QWEN4_EXPERTS`).
+/// (`IGNIS_TEST_QWEN4_EXPERTS`): a card and the real model, which CI has not.
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its MTP head"]
 fn the_near_tie_rules_writing_route_reads_speculation_offs_own_rows() {

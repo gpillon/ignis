@@ -110,6 +110,9 @@ impl FlashNextEngine {
     /// route's counterpart is [`FlashNextEngine::last_logits`]. Fails on an
     /// empty `text`, the row after `prompt` being the prefill's, and where the
     /// prefill drew another token than the text's first.
+    ///
+    /// Test-only: its caller, `tests/flash_next_speculative_gpu.rs`, is an
+    /// integration test outside the crate. No serving path calls it.
     #[doc(hidden)]
     pub fn writing_logits(&self, prompt: &[u32], text: &[u32]) -> Result<Vec<f32>, String> {
         let Some(&first) = text.first() else {

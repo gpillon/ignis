@@ -11,13 +11,13 @@ use logit_drift::{
 };
 
 /// GitHub #847: the near-tie rule judges a divergence on the route that
-/// computed the two picks. On trellis experts that is the prompt route, as
-/// before: it computes them as a round does, up to summation order. On NVFP4
-/// experts the prompt route reads them with 4-bit activations where a round
-/// reads them with 16-bit ones, so a divergence is judged on the writing
-/// route, one lane's one-token rounds with speculation off; the first token
-/// alone is still the prompt route's, the prefill having drawn it for both
-/// texts.
+/// computed the two picks, by how each route reads the routed experts. On
+/// trellis experts that is the prompt route, as before: it reads them with the
+/// 16-bit activations a round reads them with. On NVFP4 experts the prompt
+/// route reads them with 4-bit activations where a round reads them with
+/// 16-bit ones, so a divergence is judged on the writing route, one lane's
+/// one-token rounds with speculation off; the first token alone is still the
+/// prompt route's, the prefill having drawn it for both texts.
 #[test]
 fn the_near_tie_rule_judges_on_the_route_that_computed_the_picks() {
     for at in [0, 1, 39, 159] {
