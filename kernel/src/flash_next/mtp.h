@@ -43,6 +43,7 @@ struct Buffers {
   // The MoE block's (ignis_moe.h).
   ignis_moe_workspace workspace{};
   uint32_t decode_rows = 0;      // the widest call the decode route takes (fn_moe_experts_decode)
+  uint32_t expert_format = IGNIS_MOE_FORMAT_TRELLIS;  // the head's table's entries (fn_moe_experts; GitHub #846)
   int64_t *acc = nullptr;
   int32_t *router_ids = nullptr;
   float *router_weights = nullptr;

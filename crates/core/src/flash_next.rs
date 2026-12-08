@@ -403,7 +403,7 @@ pub fn residency_desc(
         layers: u32::from(catalog.layers()),
         experts: u32::from(catalog.experts()),
         capacity: pinned.lru_capacity(cache.capacity()),
-        record_bytes: std::array::from_fn(|i| catalog.slot_bytes(KClass::ALL[i])),
+        record_bytes: std::array::from_fn(|i| catalog.slot_bytes_at(i)),
         max_tokens: residency_max_tokens(options),
         lookahead_width: LOOKAHEAD_WIDTH,
         // The lookahead a prefill chunk ranks per token is the next router's
@@ -2012,6 +2012,7 @@ mod tests {
             table_bytes: 0,
             expected_hit_rate: 0.0,
             below_floor: false,
+            classes: Default::default(),
         };
         (catalog, traffic, cache)
     }

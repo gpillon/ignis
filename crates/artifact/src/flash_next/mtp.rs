@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use super::{fail, mtp_entries, mtp_expert_name, FlashNextGeometry, Projection, ShapeRule, TrellisK};
+use super::{fail, mtp_entries, mtp_expert_name, ExpertFormat, FlashNextGeometry, Projection, ShapeRule, TrellisK};
 use crate::binder::{Binder, MaterializationPlan, ObjectHandle};
 use crate::packer::{
     mtp_identity, qwen4_35b_a3b_mtp_identity, sidecar_path, MTP_ARTIFACT_FILE_NAME, QWEN4_35B_A3B_MTP_ARTIFACT_FILE_NAME,
@@ -49,11 +49,11 @@ impl Companion {
     }
 }
 
-/// One expert projection of the head: where it is, and its K class.
+/// One expert projection of the head: where it is, and its expert format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MtpExpert {
     pub handle: ObjectHandle,
-    pub k: TrellisK,
+    pub format: ExpertFormat,
 }
 
 /// What [`bind`] placed: every object on the device, the 29 tensors by name,
@@ -133,7 +133,8 @@ pub fn bind(reader: &Reader, own: &Companion, geometry: &FlashNextGeometry) -> R
                 &geometry.projection_shape(projection),
             )?;
             binder.materialize_on_device(handle)?;
-            experts.push(MtpExpert { handle, k: TrellisK::from_format(format).expect("a trellis format") });
+            let format = ExpertFormat::Trellis(TrellisK::from_format(format).expect("a trellis format"));
+            experts.push(MtpExpert { handle, format });
         }
     }
     Ok(MtpPlan { plan: binder.finish()?, handles, experts })

@@ -86,7 +86,7 @@ use ignis_core::scheduler::{DiskOp, DiskSource};
 use ignis_core::flash_next_counters::{FlashNextCounterSource, FlashNextCounters};
 use ignis_core::structured::StructuredKind;
 use ignis_core::ngram_table::NgramCounters;
-use ignis_core::residency::{KClass, LendingCounters, Phase, ResidencyCounters};
+use ignis_core::residency::{ClassSet, KClass, LendingCounters, Phase, ResidencyCounters};
 use ignis_core::{RetainedSkip, SubmitError};
 use crate::toolcall::{CallVerdict, CallViolation};
 
@@ -920,6 +920,8 @@ pub struct Metrics {
 /// its own.
 #[derive(Debug, Default)]
 struct FlashNextSeries {
+    /// The load's [`ClassSet`]: 0 trellis, 1 NVFP4.
+    classes: AtomicU64,
     hits: [[AtomicU64; 2]; KClass::COUNT],
     misses: [[AtomicU64; 2]; KClass::COUNT],
     prefetch_issued: AtomicU64,
@@ -944,6 +946,7 @@ impl FlashNextSeries {
     fn store(&self, reading: &FlashNextCounters) {
         let store = |series: &AtomicU64, value: u64| series.store(value, Ordering::Relaxed);
         let r = &reading.residency;
+        store(&self.classes, u64::from(reading.classes == ClassSet::Nvfp4));
         for class in 0..KClass::COUNT {
             for phase in 0..2 {
                 store(&self.hits[class][phase], r.hits[class][phase]);
@@ -977,6 +980,7 @@ impl FlashNextSeries {
         let hot_rows = load(&self.ngram_hot_rows);
         let file_rows = load(&self.ngram_file_rows);
         FlashNextCounters {
+            classes: if load(&self.classes) == 1 { ClassSet::Nvfp4 } else { ClassSet::Trellis },
             residency: ResidencyCounters {
                 hits: self.hits.each_ref().map(|phases| phases.each_ref().map(load)),
                 misses: self.misses.each_ref().map(|phases| phases.each_ref().map(load)),
@@ -2230,7 +2234,9 @@ impl Metrics {
         // bytes it was before Flash-Next.
         if read(&self.flash_next_loaded) == 1 {
             let reading = self.flash_next.load();
-            render_expert_residency(&mut out, &reading.residency, &reading.slots_capacity, &reading.slots_in_use, reading.transfers);
+            render_expert_residency(
+                &mut out, reading.classes, &reading.residency, &reading.slots_capacity, &reading.slots_in_use, reading.transfers,
+            );
             render_expert_lending(&mut out, &reading.lending);
             render_ngram(&mut out, &reading.ngram);
         }
@@ -2240,10 +2246,11 @@ impl Metrics {
 
 /// Flash-Next's expert residency (spec flash-next/03, GitHub #301): the
 /// families a Flash-Next load exports from the facts residency keeps
-/// ([`ResidencyCounters`]) and its K-class pools' slot capacity and
-/// occupancy (indexed like [`KClass::ALL`]). Fixed cardinality -- `class`
-/// takes the eight K-class spellings, `phase` `decode|prefill`, `state`
-/// `capacity|in_use` -- with zeros exported. Counters and gauges in their
+/// ([`ResidencyCounters`]) and its class pools' slot capacity and
+/// occupancy (indexed by class slot, [`KClass::index`]). Fixed cardinality --
+/// `class` takes the spellings of the load's `classes` (a projection and its
+/// expert format: trellis's eight K classes, NVFP4's two), `phase`
+/// `decode|prefill`, `state` `capacity|in_use` -- with zeros exported. Counters and gauges in their
 /// own units, no ratio: a decode hit rate is `hits` over `hits + misses` of
 /// `phase="decode"`. A 27B load has no expert cache and never renders these;
 /// [`Metrics::render`] renders them for a Flash-Next load, from what the
@@ -2253,6 +2260,7 @@ impl Metrics {
 /// extents rebalancing moved between the class pools (0 with it off).
 pub fn render_expert_residency(
     out: &mut String,
+    classes: ClassSet,
     counters: &ResidencyCounters,
     capacity: &[u32; KClass::COUNT],
     occupancy: &[u32; KClass::COUNT],
@@ -2271,7 +2279,7 @@ pub fn render_expert_residency(
         ),
     ] {
         declare(out, name, "counter", help);
-        for class in KClass::ALL {
+        for &class in classes.classes() {
             for phase in Phase::ALL {
                 let _ = writeln!(
                     out,
@@ -2332,7 +2340,7 @@ pub fn render_expert_residency(
         "gauge",
         "VRAM expert cache LRU slots per K class: capacity (the split made at load, which rebalancing moves between classes as the traffic does, the staging ring's lent slots among them while lent), and in use. A pinned hot set's slots are not among them (the load's ignis.runtime.flash_next_pinned_experts event names them).",
     );
-    for class in KClass::ALL {
+    for &class in classes.classes() {
         for (state, slots) in [("capacity", capacity), ("in_use", occupancy)] {
             let _ = writeln!(
                 out,
@@ -3706,7 +3714,7 @@ mod tests {
         let mut occupancy = [0u32; KClass::COUNT];
         occupancy[down_k2.index()] = 12;
         let mut text = String::new();
-        render_expert_residency(&mut text, &counters, &capacity, &occupancy, 17);
+        render_expert_residency(&mut text, ClassSet::Trellis, &counters, &capacity, &occupancy, 17);
 
         // Help and type once per family; 8 x 2 hits, 8 x 2 misses, 2
         // prefetch, 2 bytes, 2 stall, 8 x 2 slots, 1 transfers, zeros
@@ -3759,6 +3767,27 @@ mod tests {
         assert!(help.contains("LRU slots") && help.contains("ignis.runtime.flash_next_pinned_experts"), "{help}");
         // The capacity is the split now, which rebalancing moves: no family of its own.
         assert!(help.contains("rebalancing moves"), "{help}");
+    }
+
+    /// GitHub #846: an NVFP4 load's classes are its two, named by projection
+    /// and format, at their projection's first slot; no trellis class shows.
+    #[test]
+    fn an_nvfp4_load_s_expert_residency_names_its_two_classes() {
+        use ignis_artifact::flash_next::ExpertFormat;
+        use ignis_core::residency::Projection;
+        let down = KClass::of(Projection::Down, ExpertFormat::Nvfp4);
+        let mut counters = ResidencyCounters::default();
+        counters.hits[down.index()][Phase::Decode.index()] = 9;
+        let mut capacity = [0u32; KClass::COUNT];
+        capacity[KClass::of(Projection::GateUp, ExpertFormat::Nvfp4).index()] = 2048;
+        capacity[down.index()] = 2048;
+        let mut text = String::new();
+        render_expert_residency(&mut text, ClassSet::Nvfp4, &counters, &capacity, &capacity, 0);
+        // 2 x 2 hits, 2 x 2 misses, 2 prefetch, 2 bytes, 2 stall, 2 x 2 slots, 1 transfers.
+        assert_eq!(samples(&text).len(), 19);
+        assert_eq!(value(&text, "ignis_expert_cache_hits_total", "class=\"down_nvfp4\",phase=\"decode\""), "9");
+        assert_eq!(value(&text, "ignis_expert_cache_slots", "class=\"gate_up_nvfp4\",state=\"capacity\""), "2048");
+        assert!(!text.contains("_k2"), "{text}");
     }
 
     #[test]

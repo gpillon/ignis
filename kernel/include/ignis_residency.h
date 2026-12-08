@@ -206,9 +206,12 @@ int32_t ignis_residency_plan_bytes(const struct ignis_residency_desc *desc,
 struct ignis_residency;
 
 /* Creates a residency with every pool empty and every slot-table entry ABSENT, and allocates
- * the pinned, mapped host pool (`host_pool_bytes`), which the loader then fills. `k2` is the K
- * map, `[layers][experts][2]` (4, 5, 6 or 8), and `pool_offsets` each record's offset in the
- * host pool, same order (the binder's expert index); a record of class c is
+ * the pinned, mapped host pool (`host_pool_bytes`), which the loader then fills. `k2` is the
+ * slot tags, `[layers][experts][2]`: each record's expert format's (ignis_moe.h; GitHub #846), a
+ * trellis record's 2 K (4, 5, 6 or 8, class projection * 4 + its K's index) or an NVFP4 record's
+ * IGNIS_MOE_SLOT_NVFP4 (class projection * 4), one format for every key, two refused by name. And
+ * `pool_offsets` each record's offset in the host pool, same order (the binder's expert index);
+ * a record of class c is
  * `record_bytes[c]` bytes and 16-byte aligned. An offset of IGNIS_RESIDENCY_NO_HOST_COPY marks a
  * pinned key: each class must mark exactly its `pinned` slots' worth. Device-only
  * (`host_pool_bytes` 0): no host pool, `pool_offsets` is not read (NULL is fine), a class whose

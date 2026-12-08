@@ -32,7 +32,8 @@ use std::thread;
 use ignis_artifact::flash_next::{ExpertIndex, Projection as ArtifactProjection};
 use ignis_artifact::{ignis, ArtifactFile, Reader};
 
-use super::class::{ExpertCatalog, KBits, KClass, Projection};
+use super::class::{CatalogMismatch, ClassSet, ExpertCatalog, KClass, Projection};
+use crate::expert_format::slot_tag;
 
 /// The calibration selections per (layer, expert) the `.ignis` model `main`
 /// records (GitHub #809), for the experts of `catalog`: `None` when it records
@@ -60,8 +61,9 @@ const READ_WORKERS: usize = 4;
 /// (`IGNIS_RESIDENCY_NO_HOST_COPY`).
 pub const NO_HOST_COPY: u64 = u64::MAX;
 
-/// The pool as the leaf residency takes it: each projection's K (as `k2`)
-/// and pool offset in key order (or [`NO_HOST_COPY`]), and the pool's size.
+/// The pool as the leaf residency takes it: each projection's slot tag (as
+/// `k2`, its format's: [`slot_tag`]) and pool offset in key order (or
+/// [`NO_HOST_COPY`]), and the pool's size.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolLayout {
     pub k2: Vec<u8>,
@@ -76,7 +78,7 @@ pub fn pool_layout(index: &ExpertIndex) -> PoolLayout {
         for expert in 0..index.experts_per_layer() {
             for projection in ArtifactProjection::ALL {
                 let record = index.get(layer, expert, projection).expect("every projection is indexed");
-                k2.push(record.format.trellis_k().expect("a trellis record").k2());
+                k2.push(slot_tag(record.format));
                 offsets.push(record.pool_offset);
                 bytes = bytes.max(record.pool_offset + record.bytes);
             }
@@ -99,7 +101,7 @@ pub fn pool_layout_without(index: &ExpertIndex, pinned: &[bool]) -> PoolLayout {
         for expert in 0..index.experts_per_layer() {
             for projection in ArtifactProjection::ALL {
                 let record = index.get(layer, expert, projection).expect("every projection is indexed");
-                k2.push(record.format.trellis_k().expect("a trellis record").k2());
+                k2.push(slot_tag(record.format));
                 if pinned[offsets.len()] {
                     offsets.push(NO_HOST_COPY);
                 } else {
@@ -112,27 +114,30 @@ pub fn pool_layout_without(index: &ExpertIndex, pinned: &[bool]) -> PoolLayout {
     PoolLayout { k2, offsets, bytes }
 }
 
-/// The residency catalog of a bound artifact: its K map and each class's
-/// record bytes, read off the index (every record of a class has one size).
+/// The residency catalog of a bound artifact: each projection's expert
+/// format and each class's record bytes, read off the index (every record of
+/// a class has one size). An index of two expert formats is refused by name.
 pub fn catalog(index: &ExpertIndex) -> Result<ExpertCatalog, String> {
     let mut slot_bytes = [0u64; KClass::COUNT];
     let mut map = Vec::new();
+    let set = index.get(0, 0, ArtifactProjection::GateUp).map_or(ClassSet::Trellis, |r| ClassSet::of(r.format));
     for layer in 0..index.layers() {
         for expert in 0..index.experts_per_layer() {
-            let mut ks = [KBits::K2; 2];
-            for (i, projection) in ArtifactProjection::ALL.into_iter().enumerate() {
-                let record = index.get(layer, expert, projection).expect("every projection is indexed");
-                let k2 = record.format.trellis_k().ok_or_else(|| format!("expert format {:?} is not a K class", record.format))?.k2();
-                let k = KBits::from_half_bits(u32::from(k2)).ok_or_else(|| format!("k2 {k2} is not a K class"))?;
-                let class = KClass::new(if i == 0 { Projection::GateUp } else { Projection::Down }, k);
+            let gate_up = index.get(layer, expert, ArtifactProjection::GateUp).expect("every projection is indexed");
+            let down = index.get(layer, expert, ArtifactProjection::Down).expect("every projection is indexed");
+            for (projection, record) in [(Projection::GateUp, gate_up), (Projection::Down, down)] {
+                // Two formats' classes share slots: refused by name before their sizes are compared.
+                if ClassSet::of(record.format) != set {
+                    return Err(CatalogMismatch::Formats { first: set, other: ClassSet::of(record.format) }.to_string());
+                }
+                let class = KClass::of(projection, record.format);
                 let at = &mut slot_bytes[class.index()];
                 if *at != 0 && *at != record.bytes {
                     return Err(format!("{} records of {} and {} bytes", class.as_str(), at, record.bytes));
                 }
                 *at = record.bytes;
-                ks[i] = k;
             }
-            map.push((ks[0], ks[1]));
+            map.push((gate_up.format, down.format));
         }
     }
     // A class no projection uses still needs a size: one that copies nothing
@@ -142,7 +147,7 @@ pub fn catalog(index: &ExpertIndex) -> Result<ExpertCatalog, String> {
             *bytes = 16 * (i as u64 + 1);
         }
     }
-    ExpertCatalog::new(index.layers() as u16, index.experts_per_layer() as u16, map, slot_bytes)
+    ExpertCatalog::with_formats(index.layers() as u16, index.experts_per_layer() as u16, map, slot_bytes)
         .map_err(|e| e.to_string())
 }
 

@@ -188,6 +188,46 @@ fn a_prefill_width_past_the_decode_width_is_refused_by_name() {
     device::plan_bytes(&ResidencyDesc { prefill_lookahead_width: 3, ..desc }).expect("equal widths");
 }
 
+/// GitHub #846: a residency of NVFP4 records takes their slot tag, each
+/// projection's records in its projection's first class slot; a residency
+/// whose records are in two expert formats is refused, naming both.
+#[test]
+#[ignore = "GPU: run under scripts/gpu-profile.ps1"]
+fn a_residency_holds_one_expert_format_and_refuses_two_by_name() {
+    use ignis_core::expert_format::NVFP4_SLOT_TAG;
+    let desc = ResidencyDesc {
+        layers: 2,
+        experts: 16,
+        // Device-only: every projection holds a slot, gate/up's at class 0, down's at 4.
+        capacity: [32, 0, 0, 0, 32, 0, 0, 0],
+        record_bytes: [4096; 8],
+        max_tokens: 4,
+        lookahead_width: 3,
+        prefill_lookahead_width: 3,
+        top_k: TOP_K as u32,
+        prefetch_budget_one_row_bytes: NO_BUDGET,
+        prefetch_budget_per_row_bytes: 0,
+        staging_half_bytes: 0,
+        host_pool_bytes: 0,
+        copy_blocks: 4,
+        report: 0,
+        pinned: [0; 8],
+        rebalance: RebalanceDesc::OFF,
+        lend: LendDesc::OFF,
+    };
+    let mut tags = vec![NVFP4_SLOT_TAG; 2 * 16 * 2];
+    match DeviceResidency::new(&desc, &tags, &[]) {
+        Ok(residency) => assert_eq!(residency.classes(), ignis_core::residency::ClassSet::Nvfp4),
+        Err(e) => {
+            gpu_profile::skip_or_fail(&format!("ignis_residency_create: {e}"));
+            return;
+        }
+    }
+    tags[17] = 4;
+    let refused = DeviceResidency::new(&desc, &tags, &[]).err().expect("two expert formats");
+    assert!(refused.contains("two expert formats, trellis and nvfp4 (key 17)"), "{refused}");
+}
+
 /// `struct ignis_residency_desc` has no `size` field, so both sides pin its
 /// layout: kernel/include/ignis_residency.h static_asserts the same.
 #[test]
@@ -1365,7 +1405,7 @@ fn production_steps(catalog: &ExpertCatalog) -> Vec<RandomStep> {
     let mut rng = Rng(0x2026_1111_0002);
     let favoured = |k: KBits| -> Vec<Vec<u16>> {
         (0..PROD_LAYERS)
-            .map(|l| (0..PROD_EXPERTS).filter(|&e| catalog.class_of(ProjectionId::new(l, e, Projection::GateUp)).k == k).collect())
+            .map(|l| (0..PROD_EXPERTS).filter(|&e| catalog.class_of(ProjectionId::new(l, e, Projection::GateUp)).k() == Some(k)).collect())
             .collect()
     };
     let (k3, k2) = (favoured(KBits::K3), favoured(KBits::K2));
