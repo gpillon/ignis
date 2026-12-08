@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use super::class::KClass;
 
 /// Everything residency counts, from the first step on. `[class][phase]`
-/// arrays are indexed like [`KClass::ALL`] and
+/// arrays are indexed by class slot ([`KClass::index`]) and
 /// [`Phase::ALL`](super::policy::Phase::ALL).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResidencyCounters {

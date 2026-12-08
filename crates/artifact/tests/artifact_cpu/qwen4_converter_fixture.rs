@@ -14,7 +14,7 @@ use ignis_core::compute::ModelFamily;
 use sha2::{Digest, Sha256};
 
 /// A scratch directory removed on drop.
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(pub(crate) PathBuf);
 
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -27,7 +27,7 @@ fn work() -> PathBuf {
 }
 
 /// The tree packed into `name`'s scratch directory, and its container.
-fn packed(name: &str) -> (Scratch, Reader) {
+pub(crate) fn packed(name: &str) -> (Scratch, Reader) {
     let scratch = Scratch(std::env::temp_dir().join(format!("ignis-qwen4-{name}-{}", std::process::id())));
     let _ = std::fs::remove_dir_all(&scratch.0);
     std::fs::create_dir_all(&scratch.0).unwrap();
@@ -98,7 +98,7 @@ fn the_container_carries_the_published_tokenizer_and_chat_template() {
 /// Copies the committed head's tree into `to`, with the main container at
 /// `main` recorded as the one it belongs to, as the head's conversion records
 /// the one it was calibrated on.
-fn head_work(main: &Path, to: &Path) {
+pub(crate) fn head_work(main: &Path, to: &Path) {
     let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen4_35b_a3b_work_mtp");
     std::fs::create_dir_all(to.join("mtp")).unwrap();
     for file in std::fs::read_dir(from.join("mtp")).unwrap() {

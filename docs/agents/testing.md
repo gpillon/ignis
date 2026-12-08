@@ -10,7 +10,8 @@ A test runs on CI whenever CI can run it. The owner's machine runs only what
 CI cannot have (the card, private data, artifacts too large for a runner,
 timing runs), each class at its one moment: the GPU profile before `main`
 moves on a change that touches the GPU, the machine-local targets at a
-release, the speech legs by hand. A new test that needs a fixture from the
+release, the speech legs by hand, the Flash-Next artifact's expert hash after
+each conversion or pack of it. A new test that needs a fixture from the
 owner's machine first asks whether a small committed fixture would let CI run
 it.
 
@@ -335,7 +336,7 @@ run says where the time went without anyone adding up per-test output
 |-------|--------------|-------------|
 | `kernel/build.ps1 -Test` | the leaf's own op tests (CTest) | CTest's own |
 | `cpu f64 layer oracle` | `layer_reference_real`, `--ignored` | libtest default |
-| `gpu tests (serialized)` | everything else `--ignored`, but `ignis-speech` and the server's speech legs that touch no GPU (`$NotGpuLegs`) | `--test-threads=1` |
+| `gpu tests (serialized)` | everything else `--ignored`, but `ignis-speech` and the legs that touch no GPU (`$NotGpuLegs`) | `--test-threads=1` |
 
 The first stage's time is CTest's run, not the leaf's build: on #767's run of
 2026-12-03, 753 of its 859 s were the op tests, one at a time
@@ -347,10 +348,16 @@ reads the stored weights through a memory map and evaluates them on the CPU.
 It was paying for ADR 0006's exclusivity that it never needed, so it now
 runs at full parallelism and the serialized stage skips it by name. It still
 runs under `IGNIS_GPU_PROFILE=1`, so a missing artifact is a hard failure
-there too. The server's speech legs that touch no GPU are skipped by name as
-well (`$NotGpuLegs`: the dictations through the route on the CPU and the
-diarizer's legs, which need the study disk, and the speech catalog's
-download); each binary tests that its legs are listed.
+there too. The `--ignored` legs that touch no GPU are skipped by name as
+well (`$NotGpuLegs`): the server's speech legs (the dictations through the
+route on the CPU and the diarizer's legs, which need the study disk, and the
+speech catalog's download), and the Flash-Next artifact's expert hash
+(`flash_next_artifact`'s `real_flash_next_expert_bytes_are_the_converters`,
+about 160 s over the 71.8 GB container), which guards the artifact's bytes,
+not the code: the conversion's chain runs it once the container is packed,
+and a pack by hand is followed by it by hand
+(`tools/flash-next-converter/README.md`, #901). Each binary tests that its
+legs are listed.
 
 **Each test binary's time and loads** (Windows, #710). The script reads every
 cargo run of tests line by line on its way out and ends with two tables beside

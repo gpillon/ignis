@@ -300,7 +300,8 @@ fn before_the_fix_the_bench_replayed_resumes_three_of_the_five() {
 
 #[test]
 fn the_bench_replayed_resumes_every_long_prompt_it_sends_again() {
-    // KV-RAM writes to the disk at 1.2 GB/s (ADR 0045's figure), its windows
+    // KV-RAM writes to the disk at 1.2 GB/s (the KV-disk arithmetic's figure,
+    // docs/findings/2026-10-07-kv-disk-arithmetic-on-the-rtx-5090-host.md), its windows
     // queued at once, and keeps room standing for the device's next push.
     let resumed = replay(
         Arc::new(bench_compute().with_disk_speed(1_200_000_000)),

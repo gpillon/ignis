@@ -275,6 +275,12 @@ pub const NONE_PROFILE: &str = "none";
 /// the host plan leaves room, never refusing a start the 1 GiB default would
 /// make. The VRAM plan sizes the rest, the KV pool among it.
 ///
+/// Qwen4-35B-A3B runs on `rtxpro6000` (spec #842) at the context it was
+/// trained to, 1,048,576 tokens, 8 decode lanes, its MTP head at 2 drafts, a
+/// 2,048-token prompt chunk as on the 5090, and its vision tower on the device
+/// as every model's is there. Derived from the 5090's values; no card of the
+/// class has measured them.
+///
 /// `rtx-16gb` is the 16 GB class (ADR 0063, ADR 0064; named `rtx50-16gb` until
 /// GitHub #476, a name [`canonical`] still accepts): the RTX 5060 Ti 16 GB,
 /// 5070 Ti and 5080, the RTX 50 cards `--profile auto` finds from 14 GiB up to
@@ -424,12 +430,14 @@ const BUILT_IN: &str = r#"{
     "rtxpro6000": {
         "model": {
             "qwen38": { "max_context": 1048576, "prefill_chunk": 2048 },
-            "qwen38flashnext": { "max_context": 1048576, "prefill_chunk": 8192 }
+            "qwen38flashnext": { "max_context": 1048576, "prefill_chunk": 8192 },
+            "qwen435ba3b": { "max_context": 1048576, "prefill_chunk": 2048 }
         },
-        "vision": { "residency": "device", "qwen38": { "enabled": true } },
+        "vision": { "residency": "device", "qwen38": { "enabled": true }, "qwen435ba3b": { "enabled": true } },
         "spec": {
             "qwen38": { "backend": "dflash2", "draft_tokens": 7 },
-            "qwen38flashnext": { "backend": "mtp", "draft_tokens": 3, "decode_lanes": 8 }
+            "qwen38flashnext": { "backend": "mtp", "draft_tokens": 3, "decode_lanes": 8 },
+            "qwen435ba3b": { "backend": "mtp", "draft_tokens": 2, "decode_lanes": 8 }
         },
         "ngram": { "hot_bytes": "auto" }
     },
@@ -848,6 +856,24 @@ mod tests {
         assert_eq!(table("rtxpro6000", ModelFamily::Qwen38_27b).factor(), 4.0);
         assert_eq!(table("rtxpro6000", ModelFamily::FlashNext).factor(), 4.0);
         assert_eq!(table("rtx-24gb", ModelFamily::Qwen38_27b).factor(), 4.0, "1,048,576 / 262,144");
+    }
+
+    /// Spec #842: the 96 GB class runs Qwen4-35B-A3B at its whole context, 8
+    /// lanes, the MTP head at 2 drafts, a 2,048-token chunk and the vision
+    /// tower on the device, resolved with no GPU.
+    #[test]
+    fn the_rtxpro6000_profile_runs_qwen4_35b_a3b_at_its_whole_context_on_8_lanes_with_vision_on_the_device() {
+        use ignis_core::compute::ModelFamily::Qwen4_35bA3b as Qwen4;
+        let profiles = built_in();
+        let pro = &profiles["rtxpro6000"];
+        let get = |section, key| pro.get(field(section, key).unwrap(), Some(Qwen4)).unwrap_or_else(|| panic!("{section}.{key}")).raw.clone();
+        assert_eq!(get("model", "max_context"), "1048576");
+        assert_eq!(get("model", "prefill_chunk"), "2048");
+        assert_eq!(get("spec", "decode_lanes"), "8");
+        assert_eq!(get("spec", "backend"), "mtp");
+        assert_eq!(get("spec", "draft_tokens"), "2");
+        assert_eq!(get("vision", "enabled"), "true");
+        assert_eq!(pro.get(field("vision", "residency").unwrap(), None).unwrap().raw, "device", "every model's, ADR 0075");
     }
 
     /// The RTX PRO 6000 Blackwell series (Workstation, Max-Q, Server Edition:

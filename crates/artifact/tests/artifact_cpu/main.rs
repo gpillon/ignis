@@ -19,6 +19,7 @@ mod nvfp4_27b;
 mod one_tokenization;
 mod qwen4_converter_fixture;
 mod qwen4_dflash2;
+mod qwen4_nvfp4_experts;
 mod qwen_image;
 mod real_frontend;
 mod rmsnorm_weight_convention;

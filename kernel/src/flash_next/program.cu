@@ -65,7 +65,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <initializer_list>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ignis::flash_next {
@@ -666,10 +668,8 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     }
     const ignis_moe_slot *slots = ignis_residency_slot_table(fn.residency, static_cast<uint32_t>(l));
     const ignis_moe_workspace workspace = moe_workspace(fn);
-    const int32_t experts =
-        phase == IGNIS_RESIDENCY_DECODE
-            ? fn_moe_experts_decode(x, static_cast<uint32_t>(rows), ids, weights, slots, workspace, acc, stream)
-            : ignis_moe_experts_prefill(x, static_cast<uint32_t>(rows), ids, weights, slots, &workspace, acc, stream);
+    const int32_t experts = fn_moe_experts(fn.expert_format, phase == IGNIS_RESIDENCY_DECODE, x,
+                                           static_cast<uint32_t>(rows), ids, weights, slots, workspace, acc, stream);
     // The routed accumulator must be zero on every op's entry (ignis_moe.h); a failure before
     // the combine re-zeroes what the experts added, or the next call would add into it.
     const auto fail_moe = [&](const std::string &what, const std::string &detail) {
@@ -729,6 +729,31 @@ int32_t fn_moe_experts_decode(const void *x, uint32_t rows, const int32_t *ids, 
   return 0;
 }
 
+int32_t fn_moe_experts(uint32_t format, bool decode, const void *x, uint32_t rows, const int32_t *ids,
+                       const float *weights, const ignis_moe_slot *slots, const ignis_moe_workspace &workspace,
+                       int64_t *acc, cudaStream_t stream) {
+  switch (format) {
+    case IGNIS_MOE_FORMAT_TRELLIS:
+      return decode ? fn_moe_experts_decode(x, rows, ids, weights, slots, workspace, acc, stream)
+                    : ignis_moe_experts_prefill(x, rows, ids, weights, slots, &workspace, acc, stream);
+    default:
+      return -1;  // refused at load (fn_expert_format_refusal)
+  }
+}
+
+std::string fn_expert_format_refusal(const char *table, uint32_t format) {
+  switch (format) {
+    case IGNIS_MOE_FORMAT_TRELLIS:
+      return "";
+    case IGNIS_MOE_FORMAT_NVFP4:
+      return std::string(table) +
+             " are in the expert format nvfp4, which no expert kernel of this build serves (trellis only)";
+    default:
+      return std::string(table) + " name the expert format code " + std::to_string(format) +
+             ", which no expert kernel of this build serves (trellis only)";
+  }
+}
+
 namespace {
 
 mtp::Buffers mtp_buffers(FlashNextModel &fn) {
@@ -739,6 +764,7 @@ mtp::Buffers mtp_buffers(FlashNextModel &fn) {
   b.inj = static_cast<float *>(fn.injections->p);
   b.workspace = moe_workspace(fn);
   b.decode_rows = fn.decode_rows;
+  b.expert_format = fn.mtp_expert_format;
   b.acc = static_cast<int64_t *>(fn.moe_acc->p);
   b.router_ids = static_cast<int32_t *>(fn.router_ids->p);
   b.router_weights = static_cast<float *>(fn.router_weights->p);
@@ -916,6 +942,17 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
     fn->speculative_backend = options->speculative_backend;
     fn->draft_tokens = options->draft_tokens;
     fn->draft_row_budget = options->draft_row_budget;
+    fn->expert_format = options->expert_format;
+    fn->mtp_expert_format = options->mtp_expert_format;
+  }
+  // GitHub #846: each slot table runs on its records' format's entries (fn_moe_experts); a format
+  // this build has none for is refused here, by name, before any launch.
+  for (const auto &[table, format] : {std::pair{"the routed experts", fn->expert_format},
+                                      std::pair{"the MTP head's experts", fn->mtp_expert_format}}) {
+    if (std::string why = fn_expert_format_refusal(table, format); !why.empty()) {
+      *error = std::move(why);
+      return nullptr;
+    }
   }
   fn->decode_rows = fn->decode_lanes;
   if (fn->decode_lanes > max_decode_lanes()) {

@@ -240,15 +240,18 @@ The RTX PRO 6000 Blackwell series (Workstation, Max-Q and Server Edition, 96 GB
 each), the same architecture as the 5090. Measured on a Server Edition under
 Linux ([finding](../../findings/2026-10-18-rtxpro6000-profile-measured.md)).
 
-| Field | 27B | Flash-Next |
-|---|---|---|
-| Context | 1,048,576 | 1,048,576 |
-| Vision | on, tower and pool in VRAM (`vision.residency: device`) | off; with `--vision-enabled` or after a switch from the 27B serving images, tower and pool in VRAM |
-| Speculation | DFlash2, 7 draft tokens | MTP, 3 draft tokens |
-| Decode lanes | 8 (the default) | 8 |
-| Prefill chunk | 2,048 | 8,192 |
-| VRAM headroom | default | default |
-| N-gram hot rows | not applicable | `auto` |
+| Field | 27B | Flash-Next | Qwen4-35B-A3B |
+|---|---|---|---|
+| Context | 1,048,576 | 1,048,576 | 1,048,576 |
+| Vision | on, tower and pool in VRAM (`vision.residency: device`) | off; with `--vision-enabled` or after a switch from the 27B serving images, tower and pool in VRAM | on, tower and pool in VRAM |
+| Speculation | DFlash2, 7 draft tokens | MTP, 3 draft tokens | MTP, 2 draft tokens |
+| Decode lanes | 8 (the default) | 8 | 8 |
+| Prefill chunk | 2,048 | 8,192 | 2,048 |
+| VRAM headroom | default | default | default |
+| N-gram hot rows | not applicable | `auto` | `auto` |
+
+Qwen4-35B-A3B's column takes the 5090's values, derived and not measured on
+this card.
 
 Why each:
 
@@ -556,7 +559,10 @@ has to give, and one you named drops to the prefill chunk first. A value you
 name yourself never adapts, and the `ignis.runtime.vram_plan` log event lists
 every step taken ([Configuration](../configuration/index.md)); so does
 `GET /v1/models`, in `adapted`, beside the context and the decode lanes the
-load runs ([the API](../api/index.md)).
+load runs ([the API](../api/index.md)). An expert model (Qwen4-35B-A3B,
+Flash-Next) lowers a context the profile gave too, by the same steps, to the
+largest at which every expert fits on the card, and its
+`ignis.runtime.flash_next_plan` event says so in `adapted`.
 
 ## Defining your own
 

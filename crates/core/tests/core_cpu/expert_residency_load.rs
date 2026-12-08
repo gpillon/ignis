@@ -45,14 +45,14 @@ fn every_expert_projection_lands_in_the_pool_where_the_index_puts_it() {
                     "layer {layer} expert {expert} projection {p}"
                 );
                 let key = (layer * index.experts_per_layer() + expert) * 2 + p;
-                assert_eq!(layout.k2[key], r.k.k2());
+                assert_eq!(layout.k2[key], r.format.trellis_k().expect("a trellis fixture").k2(), "a trellis slot's tag is 2 K");
                 assert_eq!(layout.offsets[key], r.pool_offset);
                 let id = ProjectionId::new(
                     layer as u16,
                     expert as u16,
                     if p == 0 { Projection::GateUp } else { Projection::Down },
                 );
-                assert_eq!(u32::from(r.k.k2()), cat.class_of(id).k.half_bits());
+                assert_eq!(cat.class_of(id).format, r.format);
                 assert_eq!(cat.bytes(id), r.bytes);
                 total += r.bytes;
             }

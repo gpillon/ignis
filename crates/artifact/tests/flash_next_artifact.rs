@@ -7,8 +7,9 @@
 //! directory is absent, as `real_artifact.rs` does for the 27B, or while the
 //! conversion is still running; once the converter has recorded a complete
 //! run, a missing container is a failure, not a skip. Under the GPU profile
-//! (`IGNIS_GPU_PROFILE=1`, whose `--ignored` leg runs the expert hash below)
-//! each skip is a failure (ADR 0006, GitHub #901).
+//! (`IGNIS_GPU_PROFILE=1`) each skip is a failure (ADR 0006). The expert hash
+//! below runs only when asked for, after a conversion or a pack, never in the
+//! GPU profile, and fails on a missing artifact (GitHub #901).
 
 use std::path::Path;
 use std::process::Command;
@@ -125,9 +126,8 @@ fn real_artifact_path() -> Option<std::path::PathBuf> {
     Some(path)
 }
 
-/// A skip, printed, or under the GPU profile a failure (ADR 0006). GitHub
-/// #901: an early return here counted the profile's run of the expert hash
-/// as a pass. `ignis_core::gpu_profile::skip_or_fail` decides this in the
+/// A skip, printed, or under the GPU profile a failure (ADR 0006).
+/// `ignis_core::gpu_profile::skip_or_fail` decides this in the
 /// crates above this one; this crate is beneath ignis-core, so it reads the
 /// variable the profile sets itself (its preflight is the GPU's, and nothing
 /// here touches the GPU).
@@ -161,15 +161,42 @@ fn real_flash_next_artifact_binds_every_object() {
     assert!(verify(&reader, &sidecar).unwrap().is_clean(), "file size and object count hold");
 }
 
+/// The expert hash below guards the artifact's bytes, not the code (GitHub
+/// #901): the GPU profile's sweep, which runs every `--ignored` test, skips it
+/// by name in both scripts, and the conversion's chain runs it once the
+/// container is packed.
+#[test]
+fn the_expert_hash_runs_after_a_conversion_and_not_in_the_gpu_profile() {
+    let name = "real_flash_next_expert_bytes_are_the_converters";
+    let ps1 = include_str!("../../../scripts/gpu-profile.ps1");
+    let listed = ps1.split("$NotGpuLegs = @(").nth(1).and_then(|rest| rest.split(')').next()).expect("gpu-profile.ps1 lists $NotGpuLegs");
+    assert!(listed.contains(&format!("\"{name}\"")), "scripts/gpu-profile.ps1's $NotGpuLegs: {listed}");
+    let sh = include_str!("../../../scripts/gpu-profile.sh");
+    let listed = sh.split("not_gpu_legs=(").nth(1).and_then(|rest| rest.split(')').next()).expect("gpu-profile.sh lists not_gpu_legs");
+    assert!(listed.lines().any(|line| line.trim() == name), "scripts/gpu-profile.sh's not_gpu_legs: {listed}");
+    let launch = include_str!("../../../tools/flash-next-converter/launch.ps1");
+    assert!(launch.contains(&format!("\"{name}\"")), "tools/flash-next-converter/launch.ps1 does not run {name}");
+}
+
 /// Every layer's expert bytes in the real artifact are the converter's
 /// `experts.bin`. Ignored: it hashes tens of GB, minutes on every
-/// `cargo test`. Run it after a conversion or a repack:
-/// `cargo test -p ignis-artifact --test flash_next_artifact -- --ignored`
-/// (the GPU profile's `--ignored` leg runs it too).
+/// `cargo test`, and guards the artifact's bytes, not the code (GitHub #901).
+/// The conversion's chain (`tools/flash-next-converter/launch.ps1`) runs it
+/// once the container is packed; after a pack by hand, run it by hand, with
+/// `IGNIS_FLASH_NEXT_DIR` naming the artifact's directory:
+/// `cargo test -p ignis-artifact --test flash_next_artifact -- --ignored --exact real_flash_next_expert_bytes_are_the_converters`.
+/// The GPU profile's sweep skips it by name. It runs only when asked for, so
+/// a missing artifact fails it rather than skips it.
 #[test]
 #[ignore = "hashes every expert byte of the real 71.8 GB artifact: run after a conversion or repack"]
 fn real_flash_next_expert_bytes_are_the_converters() {
-    let Some(path) = real_artifact_path() else { return };
+    let path = machine_path("IGNIS_FLASH_NEXT_DIR").join(ARTIFACT_FILE_NAME);
+    assert!(
+        path.exists(),
+        "no Flash-Next artifact at {}: the expert hash runs only when asked for, so a missing artifact fails it \
+         (IGNIS_FLASH_NEXT_DIR names the artifact's directory)",
+        path.display()
+    );
     let reader = Reader::open(&path).unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
     let bound = flash_next::bind(&reader, &FlashNextGeometry::qwen38_flash_next())
         .unwrap_or_else(|e| panic!("bind {}: {e}", path.display()));

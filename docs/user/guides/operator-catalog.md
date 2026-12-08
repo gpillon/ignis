@@ -20,6 +20,7 @@ models:
     # generation: blackwell            # optional: the oldest GPU generation it loads on: ampere, ada or blackwell
     # family: qwen3.8-27b              # optional: its model family, by the family's own id (see below)
     # aliases: [acme-27b-ft]           # optional: the ids it answers to on a smaller card: another entry's of its family, or its family's default id where no built-in entry answers to it
+    # default: true                   # optional, needs aliases: this entry is its card class's default for the ids it answers to (see below)
     # license: { id: acme-1.0, url: "https://acme.example/LICENSE" }   # optional: the license its weights are published under (see below)
     files:                             # every file, all pinned
       - { name: acme_ft.ninfer.graft.json, bytes: 48211,       sha256: 9c1e… }
@@ -137,6 +138,14 @@ and the 16 GB one answers to the other's id, as
 `qwen3.8-27b-abliterated-12g` does on a 12 GB card ([the uncensored variant](uncensored.md));
 so are `swift-1.5-27b` and `swift-1.5-27b-16g` ([fine-tunes](fine-tunes.md)).
 
+- Two entries of one card class never answer to one id on their catalog's
+  order. Where several entries of one class list the same alias, exactly one
+  states `default: true`; the catalog is refused otherwise, naming the entry
+  and the alias, as it is for a `default` on an entry that lists no alias.
+  The built-in catalog does so for Qwen4-35B-A3B: its files are listed by
+  expert format (`qwen4-35b-a3b-trellis-3bpw`), and the family's name,
+  `qwen4-35b-a3b`, no entry's id, answers with the largest class that fits the
+  card and in it the default.
 - `family` is required only where an alias involves the entry and neither its
   id nor its aliases is a family's default id. An entry no alias involves
   needs none, so a catalog written before `family` existed loads unchanged.

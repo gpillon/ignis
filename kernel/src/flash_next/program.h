@@ -89,6 +89,10 @@ struct FlashNextModel {
   ninfer::ops::RopeFrequencies rope{};
   // Borrowed: the caller's residency outlives the model (ignis_model.h).
   ignis_residency *residency = nullptr;
+  // GitHub #846: the expert kernel entries the routed experts' slot tables run on, and the MTP
+  // head's (ignis_moe.h's IGNIS_MOE_FORMAT_*), by their records' expert format (fn_moe_experts).
+  uint32_t expert_format = IGNIS_MOE_FORMAT_TRELLIS;
+  uint32_t mtp_expert_format = IGNIS_MOE_FORMAT_TRELLIS;
   // GitHub #856: set by finish_load when the residency's slot tables are fixed
   // (ignis_residency_slots_fixed) and IGNIS_FN_FIXED_SLOTS does not turn it off: every call's
   // MoE then reads them with the router's own selection and runs no residency step.

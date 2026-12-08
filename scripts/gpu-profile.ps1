@@ -171,18 +171,22 @@ $MarkerPath = Join-Path $env:TEMP "ignis-gpu-preflight.ok"
 $CpuOracleTest = "gqa_and_gdn_references_cover_two_tokens"
 $CpuOracleBuild = @("-p", "ignis-artifact", "--features", "cuda", "--test", "layer_reference_real")
 
-# The `--ignored` tests of ignis-server that touch no GPU, which the sweep
-# skips by name too: the eleven dictations through the route on the CPU (they
-# need the study disk, spec speech/03) and the speech catalog's download
-# (about 1 GB from Hugging Face). Each binary has a test that its leg's name
-# is listed here, so a rename cannot put it back in the sweep.
+# The `--ignored` tests that touch no GPU, which the sweep skips by name too:
+# ignis-server's eleven dictations through the route on the CPU (they need the
+# study disk, spec speech/03) and the speech catalog's download (about 1 GB
+# from Hugging Face), and ignis-artifact's hash of the Flash-Next artifact's
+# expert bytes (about 160 s over 71.8 GB), which guards the artifact, not the
+# code, and runs after each conversion or pack of it instead (GitHub #901).
+# Each binary has a test that its leg's name is listed here, so a rename
+# cannot put it back in the sweep.
 $NotGpuLegs = @(
     "the_eleven_dictations_through_the_real_route_at_real_time_pace",
     "the_smallest_speech_entry_downloads_and_verifies_against_its_pins",
     "the_diarizer_adapter_steps_the_crates_stream_on_its_own_pool",
     "the_diarizer_keeps_up_with_a_conversation_at_real_time_pace",
     "every_item_of_the_conversations_sends_its_text_whole_at_its_end",
-    "a_long_monologue_keeps_its_live_text_with_speakers_on"
+    "a_long_monologue_keeps_its_live_text_with_speakers_on",
+    "real_flash_next_expert_bytes_are_the_converters"
 )
 
 # Stage 3's cargo flags, which -Test shares (each is explained at stage 3
@@ -778,7 +782,8 @@ try {
         # `--test-threads=1`, so there is no reason to capture here.
         # `--exclude ignis-speech`: the speech executor's ignored tests are CPU legs on the study
         # disk, hours long and run alone on the machine (spec speech/01), not GPU tests; the
-        # server's speech legs are skipped by name (`$NotGpuLegs`).
+        # server's speech legs and the Flash-Next artifact's expert hash are skipped by name
+        # (`$NotGpuLegs`).
         # `--no-fail-fast`: cargo otherwise stops at the first failing test
         # binary, so one flaky or failing binary hid every GPU test after it
         # (#424, #425); the stage still fails, with every failure listed.

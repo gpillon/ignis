@@ -729,6 +729,13 @@ struct ignis_model_load_options {
    * and scales beside its own peak. In the tail padding after `mtp_chain_threshold`: the struct's
    * size did not move. */
   uint32_t prefill_dense_activations;
+  /* GitHub #846: the expert kernel entries Flash-Next's program runs the routed experts' slot
+   * tables on, and the MTP head's (ignis_moe.h's IGNIS_MOE_FORMAT_*), by their records' expert
+   * format. A format whose entries this build does not have is refused at load, by name, before
+   * any launch; 0 (trellis) on the 27B, which reads neither. Appended at the end: the struct grew
+   * by two uint32. */
+  uint32_t expert_format;
+  uint32_t mtp_expert_format;
 };
 
 #ifdef __cplusplus
@@ -736,7 +743,7 @@ struct ignis_model_load_options {
  * #414), so the size check cannot tell those layouts apart: both sides pin
  * every field (ADR 0016; here, and crates/core/src/model_load.rs's mirror
  * test, GitHub #762). */
-static_assert(sizeof(struct ignis_model_load_options) == 240,
+static_assert(sizeof(struct ignis_model_load_options) == 248,
               "ignis_model_load_options drifted from crates/core/src/model_load.rs IgnisModelLoadOptions");
 static_assert(offsetof(struct ignis_model_load_options, size) == 0 &&
                   offsetof(struct ignis_model_load_options, speculative_backend) == 4 &&
@@ -774,7 +781,9 @@ static_assert(offsetof(struct ignis_model_load_options, size) == 0 &&
                   offsetof(struct ignis_model_load_options, mtp_chain_column_cost) == 224 &&
                   offsetof(struct ignis_model_load_options, mtp_chain_step_cost) == 228 &&
                   offsetof(struct ignis_model_load_options, mtp_chain_threshold) == 232 &&
-                  offsetof(struct ignis_model_load_options, prefill_dense_activations) == 236,
+                  offsetof(struct ignis_model_load_options, prefill_dense_activations) == 236 &&
+                  offsetof(struct ignis_model_load_options, expert_format) == 240 &&
+                  offsetof(struct ignis_model_load_options, mtp_expert_format) == 244,
               "ignis_model_load_options's field offsets drifted from crates/core/src/model_load.rs IgnisModelLoadOptions");
 #endif
 
