@@ -51,10 +51,10 @@
 # rather than checks (a timing, a sweep, a study); an exhaustive one whose
 # env knobs keep one run of each code path is `narrow` instead. The other
 # exhaustive files have no such knob: flash_next_speculative_gpu's two switch
-# the load's configuration, flash_next_vision_speculative_gpu's leaves out
-# every image prompt, extended_round_class_gpu sets its own and reads its
-# cells only without the other, flash_next_acceptance_gpu's names a corpus
-# file, and chunked_prefill_self_oracle_gpu and flash_next_reuse_gpu have none.
+# the load's configuration, extended_round_class_gpu sets its own and reads
+# its cells only without the other, flash_next_acceptance_gpu's names a corpus
+# file, and flash_next_vision_speculative_gpu, chunked_prefill_self_oracle_gpu
+# and flash_next_reuse_gpu have none.
 
 watch kernel/** crates/*/src/** crates/*/build.rs crates/*/Cargo.toml Cargo.toml Cargo.lock
 cpu crates/speech/** crates/gpu-plan/** crates/vendor/** crates/artifact/src/bin/** crates/core/src/mock.rs
@@ -197,9 +197,6 @@ measured crates/core/tests/dflash2_window_gpu.rs                 20s
 measured crates/core/tests/drafter_floor_gpu.rs                  14s
 measured crates/core/tests/expert_residency_device_only_gpu.rs   1s
 measured crates/core/tests/expert_residency_gpu.rs               12s
-measured crates/core/tests/expert_residency_lend.rs              1s
-measured crates/core/tests/expert_residency_partial_exclusive.rs 1s
-measured crates/core/tests/expert_residency_rebalance.rs         1s
 measured crates/core/tests/flash_next_forward_gpu.rs             178s
 measured crates/core/tests/flash_next_ngram_table_real.rs        83s
 measured crates/core/tests/flash_next_pinned_gpu.rs              75s
@@ -331,7 +328,6 @@ quick crates/artifact/tests/nvml_memory_gpu.rs load artifact
 
 # --- crates/core ----------------------------------------------------------------
 full crates/core/tests/chunk_decomposition_gpu.rs prefill
-full crates/core/tests/chunk_timing_diagnostic_gpu.rs prefill
 quick crates/core/tests/chunked_prefill_gpu.rs prefill layers
 quick crates/core/tests/decode_graph_gpu.rs rounds
 quick crates/core/tests/decode_lanes_gpu.rs rounds layers
@@ -344,9 +340,9 @@ quick crates/core/tests/dflash2_window_gpu.rs dflash2
 quick crates/core/tests/drafter_floor_gpu.rs dflash2 load
 quick crates/core/tests/expert_residency_device_only_gpu.rs residency moe
 quick crates/core/tests/expert_residency_gpu.rs residency moe
-quick crates/core/tests/expert_residency_lend.rs residency
-quick crates/core/tests/expert_residency_partial_exclusive.rs residency
-quick crates/core/tests/expert_residency_rebalance.rs residency
+full crates/core/tests/expert_residency_lend.rs residency
+full crates/core/tests/expert_residency_partial_exclusive.rs residency
+full crates/core/tests/expert_residency_rebalance.rs residency
 full crates/core/tests/extended_round_class_gpu.rs rounds dflash2 hq
 quick crates/core/tests/flash_next_forward_gpu.rs fn moe bench
 exempt crates/core/tests/flash_next_kv_fixture_capture_gpu.rs: built under the kv-capture feature, which the profile does not turn on
@@ -391,7 +387,7 @@ quick crates/core/tests/permitted_decode_gpu.rs sampling
 quick crates/core/tests/pointing_head_artifact_gpu.rs decide artifact
 quick crates/core/tests/prefill_attention_gpu.rs prefill hq
 quick crates/core/tests/prefill_linear_gpu.rs prefill layers
-quick crates/core/tests/prefill_shape_sweep_gpu.rs prefill
+full crates/core/tests/prefill_shape_sweep_gpu.rs prefill
 quick crates/core/tests/prefix_reuse_gpu.rs reuse seq
 quick crates/core/tests/program_full_gpu.rs layers rounds
 quick crates/core/tests/prompt_checkpoint_gpu.rs reuse seq
@@ -453,12 +449,12 @@ quick crates/runtime/tests/vram_plan_gpu.rs leaf-27b load
 
 # --- crates/server --------------------------------------------------------------
 quick crates/server/tests/adaptation_gpu.rs load serving
-full crates/server/tests/attention_head_locate_gpu.rs decide
-full crates/server/tests/attention_head_point_gpu.rs decide
+exempt crates/server/tests/attention_head_locate_gpu.rs: built under the attn-tap feature, which the profile does not turn on
+exempt crates/server/tests/attention_head_point_gpu.rs: built under the attn-tap feature, which the profile does not turn on
 exempt crates/server/tests/attention_readout_gpu.rs: built under the attn-tap feature, which the profile does not turn on
 exempt crates/server/tests/attention_readout_text_gpu.rs: built under the attn-tap feature, which the profile does not turn on
 full crates/server/tests/attention_set_cost_gpu.rs decide
-full crates/server/tests/attention_span_locate_gpu.rs decide
+exempt crates/server/tests/attention_span_locate_gpu.rs: built under the attn-tap feature, which the profile does not turn on
 exempt crates/server/tests/attn_tap_hq_consumed_gpu.rs: built under the attn-tap feature, which the profile does not turn on
 full crates/server/tests/chunked_prefill_self_oracle_gpu.rs prefill bench
 full crates/server/tests/classify_option_ceiling_gpu.rs decide
@@ -480,7 +476,7 @@ quick crates/server/tests/flash_next_vision_reuse_http_gpu.rs fn vision reuse
 quick crates/server/tests/held_tools_gpu.rs serving sampling
 quick crates/server/tests/image_encoder_edit_gpu.rs image
 quick crates/server/tests/image_leaf_ten_images_gpu.rs image
-full crates/server/tests/image_leaf_timing_gpu.rs image
+exempt crates/server/tests/image_leaf_timing_gpu.rs: a timing run by hand, information and not a gate: its one test runs only with IGNIS_IMAGE_TIMING=1, which no profile sets, and returns at once otherwise
 quick crates/server/tests/image_runner_gpu.rs image load
 full crates/server/tests/kv_disk_contention_gpu.rs kv-host
 quick crates/server/tests/kv_disk_gpu.rs kv-host reuse qwen4

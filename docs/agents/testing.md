@@ -535,13 +535,15 @@ touch. The quick tier runs what the diff's areas need:
   file's source holds no `"K"` literal of (a typo guard: it does not prove
   the test reads the key, only names it), an area with no `minimal`
   representative or more than one, a representative outside its area or not
-  a quick or canary file, no `smoke` line, or a `measured` line that names
-  no file of the manifest or a file twice; from 0.12.0 (#904) also a `needs`
-  line that names no test file of the manifest, a file twice for one need or
-  a need with no `margin` line, and a file whose source holds the
-  `"IGNIS_KV_DISK_TEST_DIR"` literal with no `needs kv-disk` line, or the
-  reverse. A new GPU test file takes its line in the same commit, and its
-  `needs` line when it loads Flash-Next through the server or writes on the
+  a quick or canary file, no `smoke` line, a `measured` line that names
+  no file of the manifest or a file twice, or a test file whose `#![cfg]`
+  asks for a feature other than `cuda`, which the profile compiles out
+  (#901: three attn-tap files sat in `full`, run by no tier); from 0.12.0
+  (#904) also a `needs` line that names no test file of the manifest, a file
+  twice for one need or a need with no `margin` line, and a file whose source
+  holds the `"IGNIS_KV_DISK_TEST_DIR"` literal with no `needs kv-disk` line,
+  or the reverse. A new GPU test file takes its line in the same commit, and
+  its `needs` line when it loads Flash-Next through the server or writes on the
   KV-disk volume; a file whose tests the profile never
   runs (a feature it does not turn on, a not-GPU leg) is `exempt` with its
   reason.

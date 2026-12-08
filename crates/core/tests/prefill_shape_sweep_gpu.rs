@@ -40,7 +40,8 @@ const PREFILL_CHUNK: u32 = 1024;
 
 /// (label, max_context_tokens, kv_pool_tokens, slot_count)
 ///
-/// `diagnostic` is `chunk_timing_diagnostic_gpu`'s shape verbatim;
+/// `diagnostic` is the P2-04 diagnostic's shape verbatim (`chunk_decomposition_gpu`'s
+/// load, whose width-1024 row took that diagnostic's reading over, GitHub #901);
 /// `server` is what `ignis-server`'s startup line reported for the #93
 /// run ("prefill chunk 1024 tokens, context 40960 tokens, KV pool 65536
 /// tokens", 8 decode lanes); `server-ctx` isolates the context bound from

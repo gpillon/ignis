@@ -70,7 +70,8 @@
 //! sharing the round's 8 verify rows (7, 3, 1 and 1 drafts at one to four
 //! lanes); past four lanes its rounds are one-token rounds that still feed
 //! its window, and the text is spec-off's under the near-tie rule there too.
-//! Flash-Next has no DFlash2 drafter: on its directory those tests skip, its
+//! Flash-Next has no DFlash2 drafter: those tests run on Qwen4-35B-A3B's
+//! directory whatever `IGNIS_FLASH_NEXT_DIR` names ([`Qwen4Only`]), its
 //! refusal by name being the configuration's and the drafter's file's.
 //!
 //! GitHub #829: on Qwen4-35B-A3B's draft vocabulary both drafters score the
@@ -96,7 +97,9 @@
 //!
 //! Machine-local: the directory
 //! `IGNIS_FLASH_NEXT_DIR` names (which may also name Qwen4-35B-A3B's directory: the
-//! same program, held to the same rules, GitHub #806). Explicit GPU profile
+//! same program, held to the same rules, GitHub #806), and for the tests that
+//! need Qwen4-35B-A3B (its DFlash2 drafter, its draft vocabulary, its rows) the
+//! directory `IGNIS_QWEN4_DIR` names (GitHub #901). Explicit GPU profile
 //! (ADR 0006): outside `IGNIS_GPU_PROFILE=1` a missing artifact or GPU is a
 //! skip, under it a failure. Flash-Next needs ~38 GB of free RAM for the
 //! pinned expert pool.
@@ -158,8 +161,35 @@ fn speed_options_on() -> bool {
     }
 }
 
+thread_local! {
+    /// Whether the running test holds a [`Qwen4Only`].
+    static QWEN4_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// GitHub #901: held for the length of a test that needs Qwen4-35B-A3B (its
+/// DFlash2 drafter, its draft vocabulary, its attention and verify rows):
+/// [`model_dir`] is then the directory `IGNIS_QWEN4_DIR` names, which the
+/// profile sets, so the test runs there whichever model `IGNIS_FLASH_NEXT_DIR`
+/// names, and fails under the profile where it finds no such model. On
+/// `IGNIS_FLASH_NEXT_DIR`'s directory, Flash-Next's in the profile, these
+/// tests returned at once: passes that ran nothing.
+struct Qwen4Only;
+
+impl Qwen4Only {
+    fn enter() -> Self {
+        QWEN4_ONLY.set(true);
+        Self
+    }
+}
+
+impl Drop for Qwen4Only {
+    fn drop(&mut self) {
+        QWEN4_ONLY.set(false);
+    }
+}
+
 fn model_dir() -> PathBuf {
-    machine_path("IGNIS_FLASH_NEXT_DIR")
+    if QWEN4_ONLY.get() { ignis_core::flash_next::qwen4_dir() } else { machine_path("IGNIS_FLASH_NEXT_DIR") }
 }
 
 /// The main container in [`model_dir`], of either model Flash-Next's program
@@ -182,14 +212,14 @@ fn artifact(mtp: bool) -> Option<PathBuf> {
 }
 
 /// GitHub #815: the main container in [`model_dir`] with its DFlash2 drafter
-/// beside it, or None: a skip where the model has none (Flash-Next), at any
-/// profile, and where its drafter's file is missing, a skip outside the
-/// profile and a failure under it.
+/// beside it, or None: where the model has none (Flash-Next) or its drafter's
+/// file is missing, a skip outside the profile and a failure under it (its
+/// tests hold a [`Qwen4Only`], GitHub #901).
 fn dflash2_artifact() -> Option<PathBuf> {
     let path = artifact(false)?;
     let main = Reader::open(&path).expect("open the artifact");
     let Ok(companion) = flash_next::dflash2::companion_path(&path, &main) else {
-        println!("skip: {} has no DFlash2 drafter", main.identity().model_id);
+        gpu_profile::skip_or_fail(&format!("{} has no DFlash2 drafter", main.identity().model_id));
         return None;
     };
     if !companion.exists() {
@@ -507,6 +537,7 @@ fn a_rejected_draft_is_a_draft_never_made_on_every_state_component() {
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its DFlash2 drafter"]
 fn on_a_dflash2_load_a_rejected_draft_is_a_draft_never_made_and_leaves_the_drafter_as_none_does() {
+    let _qwen4 = Qwen4Only::enter();
     let Some(g1) = g1_prompts() else { return };
     let long = long_prompt(&g1);
     for kv_format in [KvFormat::Bf16, KvFormat::HqE8_2b] {
@@ -538,6 +569,7 @@ fn on_a_dflash2_load_a_rejected_draft_is_a_draft_never_made_and_leaves_the_draft
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its DFlash2 drafter"]
 fn the_dflash2_drafter_drafts_and_the_text_is_kept_as_lanes_share_the_verify_rows() {
+    let _qwen4 = Qwen4Only::enter();
     const DRAFTS: u32 = 7;
     let (Some(g1), Some(eight)) = (g1_prompts(), eight_prompts()) else { return };
     let long = long_prompt(&g1);
@@ -609,6 +641,7 @@ fn the_dflash2_drafter_drafts_and_the_text_is_kept_as_lanes_share_the_verify_row
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its DFlash2 drafter"]
 fn at_a_narrower_window_a_dflash2_round_keeps_the_text_and_the_state_of_one_with_no_drafts() {
+    let _qwen4 = Qwen4Only::enter();
     let Some(g1) = g1_prompts() else { return };
     for window in 1..=6 {
         let Some(mut engine) = dflash2_engine(KvFormat::Bf16, window, 2) else { return };
@@ -653,6 +686,7 @@ fn at_a_narrower_window_a_dflash2_round_keeps_the_text_and_the_state_of_one_with
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its DFlash2 drafter"]
 fn the_draft_length_rule_verifies_the_drafts_that_pay_and_keeps_the_text() {
+    let _qwen4 = Qwen4Only::enter();
     const WRITTEN: usize = 160;
     let (Some(g1), Some(eight)) = (g1_prompts(), eight_prompts()) else { return };
     for kv_format in [KvFormat::Bf16, KvFormat::HqE8_2b] {
@@ -735,6 +769,7 @@ fn the_draft_length_rule_verifies_the_drafts_that_pay_and_keeps_the_text() {
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its DFlash2 drafter"]
 fn across_lanes_the_draft_length_leaves_the_state_draft_free_rounds_of_its_shapes_leave() {
+    let _qwen4 = Qwen4Only::enter();
     const WRITTEN: usize = 160;
     let Some(g1) = g1_prompts() else { return };
     let mut drift = Vec::new();
@@ -834,6 +869,7 @@ fn across_lanes_the_draft_length_leaves_the_state_draft_free_rounds_of_its_shape
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its DFlash2 drafter"]
 fn two_dflash2_lanes_keep_the_text_with_the_draft_length_allotted_within_a_sixteen_row_budget() {
+    let _qwen4 = Qwen4Only::enter();
     const DRAFTS: u32 = 7;
     const ROWS: u32 = 16;
     let Some(g1) = g1_prompts() else { return };
@@ -885,6 +921,7 @@ fn two_dflash2_lanes_keep_the_text_with_the_draft_length_allotted_within_a_sixte
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its DFlash2 drafter"]
 fn on_a_dflash2_load_a_sampling_lane_verifies_the_fixed_draft() {
+    let _qwen4 = Qwen4Only::enter();
     let Some(g1) = g1_prompts() else { return };
     let Some(engine) = dflash2_engine(KvFormat::Bf16, 7, 1) else { return };
     let sampling = SamplingParams { temperature: 1.0, top_k: 20, top_p: 0.95, seed: 0x816, ..SamplingParams::greedy() };
@@ -1001,13 +1038,14 @@ fn the_mtp_head_drafts_and_the_text_is_kept() {
 /// commits none's text and leaves none's state, bit for bit in BF16 KV, up to
 /// the near-tie rule under hq-e8-2b and against spec-off: ADR 0056's promise
 /// at the windows a served load runs. Qwen4-35B-A3B only: Flash-Next's
-/// attention splits by the round's rows until #826, so on its directory the
-/// test skips.
+/// attention splits by the round's rows until #826, so the test runs on
+/// Qwen4-35B-A3B's directory ([`Qwen4Only`]).
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its MTP head"]
 fn the_mtp_heads_default_window_keeps_the_text_and_the_state_as_lanes_finish_apart() {
+    let _qwen4 = Qwen4Only::enter();
     if !qwen4() {
-        println!("skip: Flash-Next's attention splits by the round's rows until #826");
+        gpu_profile::skip_or_fail(&format!("no Qwen4-35B-A3B in {}: Flash-Next's attention splits by the round's rows until #826", model_dir().display()));
         return;
     }
     let Some(g1) = g1_prompts() else { return };
@@ -1237,6 +1275,29 @@ struct Forced {
     log_probs: Option<(f64, f64)>,
 }
 
+/// The band's runs so far, by KV format, the window the pair's lanes draft
+/// at and the pair: each run's first drafts' (accepted, offered).
+static BAND: std::sync::Mutex<Vec<((KvFormat, u32, Vec<Vec<u32>>), (u32, u32))>> = std::sync::Mutex::new(Vec::new());
+
+/// GitHub #901: the head on one pair of the band (or a lone last prompt), its
+/// first drafts' (accepted, offered), run once a process: its rounds take at
+/// most 8 rows, the default's shape at any budget, so the same pair in the
+/// same KV format at the same window is the same run at every budget, and the
+/// four budget tests share it (10 distinct runs where they ran 46). A budget
+/// that moved rounds of at most 8 rows would show in the band only at the
+/// budget that ran the pair first; the cells' own checks still hold such a
+/// round wherever a cell runs one, as its lanes finish apart.
+fn band_run(engine: &FlashNextEngine, kv_format: KvFormat, pair: &[Vec<u32>]) -> (u32, u32) {
+    let window = engine.options().speculation.expect("speculation").window(pair.len() as u32);
+    let key = (kv_format, window, pair.to_vec());
+    if let Some((_, alpha)) = BAND.lock().expect("the band's runs").iter().find(|(k, _)| *k == key) {
+        return *alpha;
+    }
+    let alpha = acceptance(&run(engine, pair, None).rounds)[0];
+    BAND.lock().expect("the band's runs").push((key, alpha));
+    alpha
+}
+
 /// One cell of a budget: `set` on the load's lanes, every check of ADR
 /// 0056's policy. Panics on an exact check; returns a line per row or lane
 /// outside a tolerance, or per commit that is not its rows' picks.
@@ -1417,7 +1478,7 @@ fn budget_cell(engine: &mut FlashNextEngine, kv_format: KvFormat, set: &[Vec<u32
     );
     let mut narrow = (0u32, 0u32);
     for pair in set.chunks(2) {
-        let (accepted, offered) = acceptance(&run(engine, pair, None).rounds)[0];
+        let (accepted, offered) = band_run(engine, kv_format, pair);
         narrow = (narrow.0 + accepted, narrow.1 + offered);
     }
     if let Err(e) = acceptance_within_band(alpha[0], narrow, ACCEPTANCE_BAND) {
@@ -1544,14 +1605,15 @@ enum Head {
     ListAndContext,
 }
 
-/// A load of `backend` at `draft_tokens` drafts scoring `head`; None with a
-/// skip where the model has no list or no such drafter.
+/// A load of `backend` at `draft_tokens` drafts scoring `head`; None where
+/// the model has no list or no such drafter, a skip outside the profile and a
+/// failure under it (its test holds a [`Qwen4Only`]).
 fn listed_engine(kv_format: KvFormat, backend: SpeculativeBackend, draft_tokens: u32, head: Head) -> Option<FlashNextEngine> {
     let path = if backend == SpeculativeBackend::Dflash2 { dflash2_artifact()? } else { artifact(true)? };
     let main = Reader::open(&path).expect("open the artifact");
     let vocab = flash_next::FlashNextGeometry::of(&main).expect("the geometry").vocab as u32;
     let Some(list) = DraftVocab::of_model(&main.identity().model_id, vocab).expect("the list reads") else {
-        println!("skip: {} has no draft vocabulary", main.identity().model_id);
+        gpu_profile::skip_or_fail(&format!("{} has no draft vocabulary", main.identity().model_id));
         return None;
     };
     let speculation = FlashNextSpeculation::new(backend, draft_tokens, 0)
@@ -1615,6 +1677,7 @@ fn written_prompts() -> Option<Vec<(&'static str, Vec<u32>)>> {
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact, its MTP head and its DFlash2 drafter"]
 fn on_the_draft_vocabulary_both_drafters_keep_the_text() {
+    let _qwen4 = Qwen4Only::enter();
     let (Some(g1), Some(eight), Some(written)) = (g1_prompts(), eight_prompts(), written_prompts()) else { return };
     // BF16 state faults by (backend, case, lane) and head: the list may show only those the whole
     // head shows (GitHub #829 found three lanes at the served windows parting from none's state on
@@ -1707,14 +1770,15 @@ fn on_the_draft_vocabulary_both_drafters_keep_the_text() {
 /// `draft_tokens` drafts, the default's lanes and 8 verify rows, its rounds'
 /// draft length at `column_cost_milli` (0 verifies every draft the head made)
 /// and its chain's step at `step_cost_milli`, both taken at the load, which
-/// bakes the chain's stop into its commit graphs; None with a skip where the
-/// model has no list.
+/// bakes the chain's stop into its commit graphs; None where the model has
+/// no list, a skip outside the profile and a failure under it (its tests hold
+/// a [`Qwen4Only`]).
 fn listed_mtp_engine(kv_format: KvFormat, draft_tokens: u32, column_cost_milli: u32, step_cost_milli: u32) -> Option<FlashNextEngine> {
     let path = artifact(true)?;
     let main = Reader::open(&path).expect("open the artifact");
     let vocab = flash_next::FlashNextGeometry::of(&main).expect("the geometry").vocab as u32;
     let Some(list) = DraftVocab::of_model(&main.identity().model_id, vocab).expect("the list reads") else {
-        println!("skip: {} has no draft vocabulary", main.identity().model_id);
+        gpu_profile::skip_or_fail(&format!("{} has no draft vocabulary", main.identity().model_id));
         return None;
     };
     let speculation = FlashNextSpeculation::new(SpeculativeBackend::Mtp, draft_tokens, 0)
@@ -1752,6 +1816,7 @@ fn listed_mtp_engine(kv_format: KvFormat, draft_tokens: u32, column_cost_milli: 
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its MTP companion"]
 fn at_a_narrower_window_the_mtp_head_drafts_as_a_round_of_that_window() {
+    let _qwen4 = Qwen4Only::enter();
     let (Some(g1), Some(eight)) = (g1_prompts(), eight_prompts()) else { return };
     for kv_format in [KvFormat::Bf16, KvFormat::HqE8_2b] {
         let cases = [(g1[0].clone(), format!("{kv_format:?} a G1 prompt")), (eight[4].clone(), format!("{kv_format:?} a reference window"))];
@@ -1790,6 +1855,7 @@ fn at_a_narrower_window_the_mtp_head_drafts_as_a_round_of_that_window() {
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its MTP companion"]
 fn the_mtp_heads_draft_length_verifies_the_drafts_that_pay_and_keeps_the_text() {
+    let _qwen4 = Qwen4Only::enter();
     const WRITTEN: usize = 160;
     let (Some(g1), Some(eight)) = (g1_prompts(), eight_prompts()) else { return };
     for kv_format in [KvFormat::Bf16, KvFormat::HqE8_2b] {
@@ -1940,13 +2006,14 @@ fn rows_against_spec_off(engine: &mut FlashNextEngine, set: &[Vec<u32>], what: &
 /// default's 8 rows has the bits of spec-off's row at its text index,
 /// whatever its column -- one lane of 4 columns, two of 4 and four of 2, at a
 /// short prompt and past the dense threshold (2,051 visible tokens).
-/// Qwen4-35B-A3B only: Flash-Next keeps its rule until #826, so on its
-/// directory the test skips.
+/// Qwen4-35B-A3B only: Flash-Next keeps its rule until #826, so the test
+/// runs on Qwen4-35B-A3B's directory ([`Qwen4Only`]).
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its MTP head"]
 fn under_hq_a_qwen4_verify_row_has_the_bits_of_its_one_row_call_at_any_column() {
+    let _qwen4 = Qwen4Only::enter();
     if !qwen4() {
-        println!("skip: Flash-Next's verify rows keep their rule until #826");
+        gpu_profile::skip_or_fail(&format!("no Qwen4-35B-A3B in {}: Flash-Next's verify rows keep their rule until #826", model_dir().display()));
         return;
     }
     let Some(short) = eight_prompts() else { return };
@@ -1978,12 +2045,13 @@ fn under_hq_a_qwen4_verify_row_has_the_bits_of_its_one_row_call_at_any_column() 
 /// above run, and 4 lanes of 4 columns past the dense threshold (2,051
 /// visible tokens), in BF16 and hq-e8-2b KV. Qwen4-35B-A3B only: Flash-Next's
 /// rounds past 8 rows keep their tensor-core routes until #826 (ADR 0056), so
-/// on its directory the test skips.
+/// the test runs on Qwen4-35B-A3B's directory ([`Qwen4Only`]).
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its MTP head"]
 fn a_qwen4_round_past_eight_rows_has_the_bits_of_speculation_off() {
+    let _qwen4 = Qwen4Only::enter();
     if !qwen4() {
-        println!("skip: Flash-Next's rounds past 8 rows keep their routes until #826");
+        gpu_profile::skip_or_fail(&format!("no Qwen4-35B-A3B in {}: Flash-Next's rounds past 8 rows keep their routes until #826", model_dir().display()));
         return;
     }
     let Some(short) = eight_prompts() else { return };
