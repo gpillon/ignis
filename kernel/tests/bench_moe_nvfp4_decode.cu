@@ -27,6 +27,7 @@
 #include "ignis_moe.h"
 #include "moe_experts_common.h"
 #include "moe_fixture.h"
+#include "moe_nvfp4_host.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -99,6 +100,10 @@ Pool load_pool(const std::string &path, bool nvfp4) {
   for (uint32_t e = 0; e < n; ++e) {
     uint32_t id = 0;
     read(&id, 4);
+    if (id != e) {
+      std::fprintf(stderr, "FATAL: %s lists expert %u at position %u\n", path.c_str(), id, e);
+      std::exit(EXIT_FAILURE);
+    }
     for (int p = 0; p < 2; ++p) {
       uint64_t bytes = 0;
       read(&tags[2 * e + p], 4);
@@ -187,27 +192,20 @@ void make_calls(const std::vector<Trace> &traces, int layer, int width, bool spr
   }
 }
 
-// The fp64 output of one row through the NVFP4 records of `pool.host`.
-double e2m1(uint8_t code) {
-  static const double v[16] = {0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6};
-  return v[code & 15];
-}
-
+// The fp64 output of one row through the NVFP4 records of `pool.host`, read as moe_nvfp4_host.h
+// lays a record out.
 std::vector<double> nvfp4_project(const std::vector<uint8_t> &rec, int rows, int cols, const std::vector<double> &x) {
-  const std::size_t scales = (static_cast<std::size_t>(rows) * cols / 2 + 255) / 256 * 256;
-  float s_w = 0.0f;
-  std::memcpy(&s_w, rec.data() + scales + static_cast<std::size_t>(rows) * (cols / 16) + 4, 4);
-  const std::size_t k_tiles = cols / 64;
+  const nvfp4::Shape s{rows, cols};
+  const float s_w = nvfp4::weight_scale(rec.data(), s);
   std::vector<double> y(rows);
   for (int r = 0; r < rows; ++r) {
     double sum = 0.0;
     for (int g = 0; g < cols / 16; ++g) {
-      const std::size_t sp = ((((r / 128) * k_tiles + g / 4) * 32 + r % 32) * 4 + (r % 128) / 32) * 4 + g % 4;
-      const double scale = e4m3_to_f32(rec[scales + sp]);
+      const double scale = nvfp4::e4m3_values()[rec[s.scales() + s.scale_byte(r, g)]];
       double part = 0.0;
       for (int k = 16 * g; k < 16 * g + 16; ++k) {
         const uint8_t byte = rec[(static_cast<std::size_t>(r) * cols + k) / 2];
-        part += e2m1(k % 2 == 0 ? byte & 15 : byte >> 4) * x[k];
+        part += static_cast<double>(nvfp4::e2m1_values()[k % 2 == 0 ? byte & 15 : byte >> 4]) * x[k];
       }
       sum += part * scale;
     }

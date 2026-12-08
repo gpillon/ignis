@@ -7,7 +7,8 @@ use crate::logit_drift;
 use ignis_core::residency::ClassSet;
 use logit_drift::{
     acceptance_within_band, argmax, bf16, bf16_ulp, commit_follows_argmax, log_prob, near_tie_route, row_drift, within,
-    LaneCommit, NearTieRoute, ACCEPTANCE_BAND, HEAD_ACCEPTANCE_FLOOR, MEAN_LOG_PROB_NATS, PICK_GAP_ULPS, TOLERANCE_ULPS,
+    Divergence, LaneCommit, NearTieRoute, ACCEPTANCE_BAND, HEAD_ACCEPTANCE_FLOOR, MEAN_LOG_PROB_NATS, PICK_GAP_ULPS,
+    TOLERANCE_ULPS,
 };
 
 /// GitHub #847: the near-tie rule judges a divergence on the route that
@@ -27,6 +28,33 @@ fn the_near_tie_rule_judges_on_the_route_that_computed_the_picks() {
     for at in [1, 39, 159] {
         assert_eq!(near_tie_route(ClassSet::Nvfp4, at), NearTieRoute::Writing, "NVFP4 experts at {at}");
     }
+}
+
+/// GitHub #849: a divergence passes where the route's row rates the two picks
+/// within the near tie, and on the prompt route also where it sides with the
+/// other text (the reference's own decode drifted). The writing route's row is
+/// speculation off's own, so there speculation off's pick is the row's: a row
+/// that rates the other text higher is a walk that read another row, which
+/// passing would leave unseen.
+#[test]
+fn on_the_writing_route_a_row_that_sides_with_the_other_text_fails() {
+    // The row's pick is id 0 at 20, one ulp 0.125.
+    let row = [20.0, 19.875, 0.5, 19.0];
+    let off_first = Divergence::of(&row, 0, 1);
+    assert_eq!((off_first.top, off_first.ulp, off_first.gap), (0, 0.125, 0.125));
+    let on_first = Divergence::of(&row, 1, 0);
+    assert_eq!((on_first.top, on_first.ulp, on_first.gap), (0, 0.125, -0.125));
+
+    for route in [NearTieRoute::Prompt, NearTieRoute::Writing] {
+        assert_eq!(off_first.judge(route, 1.0), Ok(()), "{route:?}: one ulp apart, within one");
+        let past = off_first.judge(route, 0.5).expect_err("one ulp apart, past half of one");
+        assert!(past.contains("sides with speculation off"), "{route:?}: {past}");
+        // Eight ulps apart: within the 16 Qwen4-35B-A3B's rule allows.
+        assert_eq!(Divergence::of(&row, 0, 3).judge(route, PICK_GAP_ULPS), Ok(()), "{route:?}");
+    }
+    assert_eq!(on_first.judge(NearTieRoute::Prompt, 1.0), Ok(()), "the prompt route may side with the other text");
+    let walked = on_first.judge(NearTieRoute::Writing, PICK_GAP_ULPS).expect_err("the writing route's row is spec-off's");
+    assert!(walked.contains("not speculation off's own row"), "{walked}");
 }
 
 fn row(values: &[f32]) -> Vec<u16> {

@@ -49,7 +49,7 @@ use ignis_core::step::SamplingParams;
 #[path = "support/logit_drift.rs"]
 mod logit_drift;
 
-use logit_drift::{near_tie_route, NearTieRoute};
+use logit_drift::{near_tie_route, near_tie_row, Divergence, NearTieRoute};
 
 const DRAFTS: u32 = 7;
 
@@ -291,6 +291,10 @@ fn the_program_feeds_the_drafter_while_it_reads_a_prompt_and_in_a_verify_round()
         }
 
         // And so does the one a run of one-token rounds left, each of whose lanes joins its window.
+        // On the NVFP4 file the reading is itself one lane's one-token rounds ([`walked_window`]),
+        // so there this holds the same feeder's rounds replayed from their graphs, drawing freely,
+        // to its rounds run eagerly and pinned: graph against eager, not two feeders, which the
+        // verify rounds above compare.
         let (standing, emitted) = {
             let (seq, context, _) = engine.span(&prompts[0], None, None).expect("the prompt");
             let (mut seqs, mut contexts) = (vec![seq], vec![context]);
@@ -309,33 +313,28 @@ fn the_program_feeds_the_drafter_while_it_reads_a_prompt_and_in_a_verify_round()
 
         // The text: drafting off's, or apart at a near tie the route that computed the picks rates
         // (`near_tie_route`, GitHub #847): the prompt route on trellis experts, the writing route
-        // on NVFP4 ones.
+        // on NVFP4 ones. The writing route is drafting off's own row, read one lane wide where
+        // drafting off ran two, so it never sides with drafting on (`Divergence::judge`): a row
+        // that depended on its round's width would.
         for (lane, ((prompt, a), b)) in prompts.iter().zip(&off).zip(&on).enumerate() {
             let Some(at) = a.iter().zip(b).position(|(x, y)| x != y) else {
                 assert_eq!(a.len(), b.len(), "lane {lane}: lengths");
                 continue;
             };
             let route = near_tie_route(engine.residency().classes(), at);
-            let logits = match route {
-                NearTieRoute::Prompt => {
-                    let mut text = prompt.clone();
-                    text.extend_from_slice(&a[..at]);
-                    engine.last_logits(&text)
-                }
-                NearTieRoute::Writing => engine.writing_logits(prompt, &a[..at]),
-            }
-            .unwrap_or_else(|e| panic!("near-tie probe on the {}: {e}", route.name()));
-            let first = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let gap = logits[a[at] as usize] - logits[b[at] as usize];
+            let d = Divergence::of(&near_tie_row(&mut engine, route, prompt, &a[..at]), a[at], b[at]);
             let line = format!(
-                "lane {lane}: diverges at {at}: off {} on {}, {} gap {gap} (ulp {})",
+                "lane {lane}: diverges at {at}: off {} on {}, {} gap {} (ulp {})",
                 a[at],
                 b[at],
                 route.name(),
-                bf16_ulp(first)
+                d.gap,
+                d.ulp
             );
             println!("{line}");
-            assert!(gap <= ignis_core::dflash2_reference::NEAR_TIE_ULPS * bf16_ulp(first), "{line}: past a near tie");
+            if let Err(why) = d.judge(route, ignis_core::dflash2_reference::NEAR_TIE_ULPS) {
+                panic!("{line}: {why}");
+            }
         }
         (on, rounds)
     };

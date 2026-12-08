@@ -27,7 +27,11 @@
 //!
 //! Machine-local: the trellis artifact and its DFlash2 drafter in
 //! the directory `IGNIS_QWEN4_DIR` names, 26.6 GB and
-//! 0.22 GB, and a conversation recorded beside them, which CI cannot have. Explicit GPU profile (ADR 0006): outside
+//! 0.22 GB, and a conversation recorded beside them, which CI cannot have; or,
+//! under `IGNIS_TEST_QWEN4_EXPERTS=nvfp4` (GitHub #847), the file whose routed
+//! experts are NVFP4 in the directory `IGNIS_QWEN4_NVFP4_DIR` names, its
+//! drafter a part of the file (GitHub #851), the conversation still the
+//! trellis directory's. Explicit GPU profile (ADR 0006): outside
 //! `IGNIS_GPU_PROFILE=1` a missing artifact or GPU is a skip, under it a
 //! failure.
 
@@ -36,9 +40,8 @@
 use std::path::PathBuf;
 
 use ignis_artifact::flash_next::dflash2;
-use ignis_artifact::packer::QWEN4_35B_A3B_ARTIFACT_FILE_NAME;
 use ignis_artifact::Reader;
-use ignis_core::flash_next::EngineOptions;
+use ignis_core::flash_next::{qwen4_test_artifact, qwen4_test_options, EngineOptions};
 use ignis_core::gpu_profile;
 use ignis_core::speculation::{FlashNextSpeculation, SpeculativeBackend};
 use ignis_core::{BlobIdentity, DecodeParams, IdentityField, KvFormat, SpecCounters, Speculation};
@@ -57,7 +60,7 @@ const DEVICE_SLOT: u32 = 0;
 const HOST_SLOTS: [u32; 2] = [1, 2];
 
 fn leaf(kv_format: KvFormat) -> Option<FlashNextLeaf> {
-    let path = model_dir().join(QWEN4_35B_A3B_ARTIFACT_FILE_NAME);
+    let path = qwen4_test_artifact();
     if !path.exists() {
         gpu_profile::skip_or_fail(&format!("no Qwen4-35B-A3B artifact at {}", path.display()));
         return None;
@@ -69,17 +72,18 @@ fn leaf(kv_format: KvFormat) -> Option<FlashNextLeaf> {
         return None;
     }
     drop(main);
-    let options = EngineOptions {
+    let options = qwen4_test_options(EngineOptions {
         max_context_tokens: MAX_CONTEXT,
         kv_format,
-        // Every expert on the card, as the model is served.
+        // Every expert on the card, as the model is served: 14 GiB holds trellis's, and
+        // qwen4_test_options raises it to NVFP4's.
         expert_cache_bytes: 14 << 30,
         retained_device_slots: 1,
         retained_host_slots: 2,
         kv_ram_arena_bytes: 2 << 30,
         speculation: Some(FlashNextSpeculation::new(SpeculativeBackend::Dflash2, DRAFTS, 0).expect("valid")),
         ..EngineOptions::default()
-    };
+    });
     match FlashNextLeaf::open(&path, options) {
         Ok(leaf) => Some(leaf),
         Err(e) => {

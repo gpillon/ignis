@@ -12,9 +12,9 @@ Qwen4-35B-A3B a round past 8 rows runs in launches of 8 rows (`kVerifyLaunchRows
 speculation off's, bit for bit, at any budget.**
 
 The seam MTP is held to at 8 rows, the near-tie rule (greedy spec-on's free-running text equals spec-off's, a
-divergence passing only within one BF16 ulp on the prefill route, or the rounds' own route where the prefill route
-reads the experts otherwise: below), refuses wide rounds where 8 rows show no divergence
-on the same prompts. But a flip at a near tie is permanent in a free-running text, so that rule measures where the
+divergence passing only within one BF16 ulp on the prefill route, or on NVFP4 experts, which that route reads with
+4-bit activations, on speculation off's one-token rounds: `near_tie_route`), refuses wide rounds where 8 rows show no
+divergence on the same prompts. But a flip at a near tie is permanent in a free-running text, so that rule measures where the
 first near tie falls as much as how far the routes drift. Teacher-forced, the same tokens through both routes, the
 default's own 8-row round already moves its logits from spec-off's one-token rounds, and the wide routes are the same
 class of drift, about 1.5 times wider at the widest, not a new one
@@ -64,11 +64,6 @@ measurement and its reason, are `crates/core/tests/support/logit_drift.rs`'s, wh
 - The near-tie rule at 8 rows is one BF16 ulp on Flash-Next and 16 on Qwen4-35B-A3B, where a free-running text parted
   at a gap of 3 (GitHub #806): its rounds' logits sit a median of 7-10 ulps from speculation off's, as Flash-Next's do,
   and the wider one is the near tie a moved pick is held to past 8 rows.
-- The near-tie rule reads the route that computed the two picks, by how each route reads the routed experts
-  (`near_tie_route` in `crates/core/tests/support/logit_drift.rs`): the prefill route, which reads trellis experts with
-  a round's 16-bit activations; on Qwen4-35B-A3B's NVFP4 file, whose prefill route reads the experts with 4-bit
-  activations and a round with 16-bit ones, one lane's one-token rounds with speculation off, walked along the agreed
-  text.
 - A Qwen4-35B-A3B row is its one-row call's whatever its round carries: the sparse attention splits a round's rows
   as one-row calls (`sparse::kOneRowSplitRows`, GitHub #831), under hq-e8-2b a row reads its round's earlier columns
   as the residual ring returns them to the one-row call at its position and ends its residual window there

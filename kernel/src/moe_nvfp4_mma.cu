@@ -414,31 +414,12 @@ extern "C" int32_t ignis_moe_nvfp4_experts_prefill_mma(const void *x, uint32_t t
                                                        const struct ignis_moe_workspace *workspace, int64_t *acc,
                                                        void *stream) {
   const char *op = "ignis_moe_nvfp4_experts_prefill_mma";
-  if (workspace == nullptr || workspace->base == nullptr) return fail(std::string(op) + ": workspace is NULL");
-  const ignis_moe_geometry &g = workspace->geometry;
-  if (g.hidden != mma::kGeometry.hidden || g.experts != mma::kGeometry.experts || g.top_k != mma::kGeometry.top_k ||
-      g.intermediate != mma::kGeometry.intermediate) {
-    return fail(std::string(op) + ": the NVFP4 expert kernels are compiled for " IGNIS_MOE_SET_NAME " only");
-  }
-  if (workspace->decode_tokens == 0 || workspace->decode_tokens > IGNIS_MOE_DECODE_MAX_TOKENS || workspace->prefill_tokens == 0) {
-    return fail(std::string(op) + ": workspace decode_tokens must be 1.." + std::to_string(IGNIS_MOE_DECODE_MAX_TOKENS) +
-                " and prefill_tokens at least 1");
-  }
-  if (x == nullptr || ids == nullptr || weights == nullptr || slots == nullptr || acc == nullptr || scales == nullptr) {
-    return fail(std::string(op) + ": NULL pointer");
+  if (mma::check_nvfp4_workspace(op, workspace) != 0) return -1;
+  if (mma::check_nvfp4_args(op, x, ids, weights, slots, acc, tokens, workspace->prefill_tokens, "prefill_tokens") != 0) {
+    return -1;
   }
   if ((reinterpret_cast<uintptr_t>(x) & 15) != 0) return fail(std::string(op) + ": x must be 16-byte aligned");
-  if (tokens == 0 || tokens > workspace->prefill_tokens) {
-    return fail(std::string(op) + ": tokens must be 1.." + std::to_string(workspace->prefill_tokens) +
-                " (the workspace's prefill_tokens)");
-  }
-  for (const float scale : {scales->gate_up, scales->down}) {
-    if (!(scale > 0.0f) || !std::isfinite(scale)) {
-      return fail(std::string(op) + ": the layer's activation scales must be finite and positive, got " +
-                  std::to_string(scales->gate_up) + " and " + std::to_string(scales->down));
-    }
-  }
-  if (require_device_prepared(op) != 0) return -1;
+  if (mma::check_nvfp4_scales(op, scales) != 0) return -1;
   const cudaStream_t s = static_cast<cudaStream_t>(stream);
   const mma::WorkspaceLayout l = mma::workspace_layout(workspace->decode_tokens, workspace->prefill_tokens);
   char *ws = static_cast<char *>(workspace->base);

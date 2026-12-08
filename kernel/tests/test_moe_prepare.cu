@@ -9,6 +9,12 @@
 //   first call   after preparation, the very first router, FP8 linear and routed-decode calls of
 //                the process are made inside a stream capture; the graph replays to the same
 //                bits as the same calls made eagerly afterwards.
+//   no message   a preparation that succeeds records no error: ignis_moe_last_error says what it
+//                said before. A kernel the card has no image of (the staged decode kernel and
+//                Qwen4-35B-A3B's NVFP4 decode kernel compile for the sm_120a set alone) is an
+//                answer there, not an error, so this arm holds off that set, where a
+//                preparation that kept such a message would fail it; on the set every image is
+//                there.
 //
 // ADR 0006 / docs/agents/testing.md: no SKIP_RETURN_CODE; a missing GPU fails.
 
@@ -84,8 +90,12 @@ int main() {
   MOE_CUDA(cudaDeviceSynchronize());
 
   // Prepare (through the workspace's init, as a load does), then make every first call in a capture.
+  const std::string before = ignis_moe_last_error();
   MOE_RC(ignis_moe_workspace_init(&ws, acc.as<int64_t>(), nullptr));
   MOE_CUDA(cudaDeviceSynchronize());
+  const std::string after = ignis_moe_last_error();
+  check(after == before, "a preparation that succeeds records no error (before it: \"" + before + "\", after it: \"" +
+                             after + "\")");
   cudaStream_t stream;
   MOE_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
   auto enqueue = [&](cudaStream_t s) {

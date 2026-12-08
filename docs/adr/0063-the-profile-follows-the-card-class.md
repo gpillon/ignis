@@ -9,8 +9,7 @@ alone: the profile used to be chosen by name only, the RTX 5090's by default, an
 card would have started under the 5090's profile without a word. And since the memory a card has free at start
 varies with what else holds it, a 27B load whose VRAM plan (ADR 0030) refuses what its profile or the hardcoded
 defaults gave lowers those values in a fixed order until the plan fits, the **adaptation**, where it used to be
-refused with the byte deficit; and an expert model's load lowers such a context until every expert fits on the
-device, where it used to stream them.
+refused with the byte deficit.
 
 **The class and its profile**
 
@@ -25,8 +24,8 @@ device, where it used to stream them.
 - What each built-in profile sets is the code's. Every value of a profile is a default: the operator overrides it,
   and the load adapts it.
 
-**Adaptation** is the 27B's ladder, and a narrower one for the expert models, Flash-Next and Qwen4-35B-A3B. The
-rules both ladders walk by are the opening comment of `crates/server/src/adaptation.rs`; what is decided:
+**Adaptation** is the 27B's ladder, and a narrower one for the expert models. The rules both walk by are the opening
+comment of `crates/server/src/adaptation.rs`; what is decided:
 
 - Only a value the profile or the hardcoded default gave adapts, by its source alone, and only when the plan is
   refused below its minimum. A value the operator named, by a flag, an environment variable, a file or a live patch,
@@ -44,14 +43,12 @@ rules both ladders walk by are the opening comment of `crates/server/src/adaptat
   operator named the lanes, the load keeps the largest context the plan holds, and the log says so.
 - The context step, which is also the floor, and the spare reservation are config fields, which a profile may set
   (ADR 0098): a threshold that decides whether or how a load starts is a field, its value the default.
-- An expert model's load moves only the context, by the same step, and by another criterion: not whether its plan
-  fits, which sizes an expert cache from what is left, but whether every routed expert fits on the device beside one
-  full sequence. A context that holds every expert is kept as given; otherwise the largest step below it that does
-  is kept; where none does, the context given is planned as before, its experts streamed from host memory, or its
-  start refused. A context the operator named, or one beside a KV pool they sized, is planned as given.
+- An expert model's load moves only the context, by the same step, until every routed expert fits on the device
+  beside one full sequence, not until its plan fits, which sizes an expert cache from what is left; where no step
+  does, the context is planned as given, as is one the operator named or one beside a KV pool they sized.
 - A load names each step it took in the VRAM plan's log event, and a refusal must say which adaptations it tried.
   The values the load kept are the load's everywhere after the plan, an `auto` rope table resolved again for the
-  context kept (ADR 0057); `GET /v1/config` keeps the values configured, `GET /v1/models` names the ones kept.
+  context kept (ADR 0057); `GET /v1/config` keeps the values configured.
 
 ## Considered Options
 
@@ -64,9 +61,8 @@ rules both ladders walk by are the opening comment of `crates/server/src/adaptat
 
 ## Consequences
 
-- A load may run a smaller context than its profile names, and says so in the log. An expert model trades the
-  context its profile names for every expert on the device: a card that holds them only below that context serves
-  the smaller one, at the speed of experts that never leave the device.
+- A load may run a smaller context than its profile names, and says so in the log. An expert model trades that
+  context for experts that never leave the device.
 - The drafter's head `auto` is the full head on every card class, so the head's step never fires on a built-in
   profile: the shortlist head is bound beside the full one and frees no bytes, and the one card that measured it
   found it slower too. The rule is revisited when a real 16 GB card measures the trade.
