@@ -9,10 +9,20 @@
 //! their SHA-256 and pinned to the new model's hash (ADR 0109); the record
 //! part gains `record/experts.json`, the converter's record.
 //!
+//! A part added beside the trellis file in a file of its own, pinned to the
+//! trellis model's hash (#818: the DFlash2 drafter), is carried into the new
+//! file when asked for ([`Pack::added_parts`], GitHub #851): a part of its
+//! own after the trellis file's, its bytes held to its SHA-256, its version
+//! and date as they are, pinned to the new model's hash, and its conversion's
+//! record, `record/<part>.json`, in the record part. The new model is the
+//! trellis one with its routed experts re-quantized, so the part is its own;
+//! another model's is refused, by its file's name, as a load refuses it.
+//!
 //! [`check`] reads both files whole: every object of the trellis file that is
 //! not a routed expert is in the new one, in the same part, with the same
 //! descriptor and the same bytes; every routed expert is the work tree's
-//! record; nothing else is there.
+//! record; every part after the trellis file's is one added beside it,
+//! carried as it is; nothing else is there.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -46,6 +56,52 @@ pub struct Pack {
     /// The memory, in GB, of the smallest card the file is for; `None` keeps
     /// the trellis file's.
     pub smallest_card_gb: Option<u64>,
+    /// The parts added beside the trellis file, each in its file of added
+    /// parts (`<model>.<part>.ignis`), to carry into the new file.
+    pub added_parts: Vec<String>,
+}
+
+/// A part added beside the trellis file: the part as its file lists it, its
+/// objects, and the record part they came with.
+struct Added {
+    part: Part,
+    objects: Reader,
+    record: Reader,
+}
+
+impl Added {
+    /// What its conversion recorded, in a record part.
+    fn record_name(&self) -> String {
+        format!("{RECORD_PART}/{}.json", self.part.name)
+    }
+
+    fn record_data(&self) -> Result<&[u8]> {
+        let name = self.record_name();
+        let data = self.record.payload(&name).map_err(|e| fail(format!("the {} part added beside the trellis file: {e}", self.part.name)))?;
+        Ok(data.data)
+    }
+}
+
+/// The parts `names` added beside the trellis file `reader` opened, as a load
+/// finds them: refused, by name, when the trellis file holds such a part
+/// itself, and when the file beside it is missing, is another model's or
+/// holds no such part.
+fn added_parts(reader: &Reader, model: &Model, names: &[String]) -> Result<Vec<Added>> {
+    let mut added = Vec::with_capacity(names.len());
+    for name in names {
+        if model.parts().iter().any(|part| part.name == *name) {
+            return Err(fail(format!("{} holds its {name} part already", model.name())));
+        }
+        if names.iter().filter(|other| *other == name).count() > 1 {
+            return Err(fail(format!("the {name} part is named twice")));
+        }
+        let objects = reader.part(name)?;
+        let file = objects.model().expect("a part of a .ignis file");
+        let part = file.parts().iter().find(|part| part.name == *name).expect("the part it was read as").clone();
+        let record = objects.part(RECORD_PART)?;
+        added.push(Added { part, objects, record });
+    }
+    Ok(added)
 }
 
 /// The work tree: each layer's `experts.bin` mapped and its activation
@@ -214,6 +270,7 @@ pub fn pack(options: &Pack, out: &Path, progress: &mut dyn FnMut(&str)) -> Resul
     }
     let geometry = FlashNextGeometry::of(&reader)?;
     let (text, record_part) = own_parts(model, &of)?;
+    let added = added_parts(&reader, model, &options.added_parts)?;
     let work = Work::open(&options.work, &geometry, progress)?;
 
     let routed = routed(&geometry);
@@ -260,7 +317,19 @@ pub fn pack(options: &Pack, out: &Path, progress: &mut dyn FnMut(&str)) -> Resul
     if let Some(layer) = seen.iter().position(|&n| n != per_layer) {
         return Err(fail(format!("{of} has {} of layer {layer}'s {per_layer} trellis records", seen[layer])));
     }
+    // A carried part keeps its SHA-256, which the write holds its bytes to.
+    for carried in &added {
+        content.parts.push(Part { bytes: 0, ..carried.part.clone() });
+        let at = content.parts.len() - 1;
+        for object in carried.objects.objects() {
+            content.add(at, object.clone(), carried.objects.payload_at(object)?.data);
+        }
+    }
     content.add(record_part, resource(RECORD, &work.record), &work.record);
+    for carried in &added {
+        let data = carried.record_data()?;
+        content.add(record_part, resource(&carried.record_name(), data), data);
+    }
     write(content, out, Layout::One, progress)
 }
 
@@ -283,6 +352,9 @@ pub struct Checked {
     pub records: usize,
     /// The activation divisors and scales.
     pub scalars: usize,
+    /// The objects of the parts added beside the trellis file and their
+    /// records, carried as they are.
+    pub added: usize,
     /// The parts, in the index's order.
     pub parts: Vec<String>,
 }
@@ -296,20 +368,29 @@ pub fn check(base: &Path, file: &Path, work: &Path, progress: &mut dyn FnMut(&st
     let work = Work::open(work, &geometry, progress)?;
     let (text, record_part) = own_parts(before, &before.name().to_string())?;
     let parts: Vec<String> = after.parts().iter().map(|part| part.name.clone()).collect();
-    if parts != before.parts().iter().map(|part| part.name.clone()).collect::<Vec<_>>() {
-        return Err(fail(format!("{} has the parts {parts:?}, not the trellis file's", file.display())));
+    let own = before.parts().len();
+    let added = added_parts(&old, before, parts.get(own..).unwrap_or_default())?;
+    let named = before.parts().iter().map(|part| &part.name).chain(added.iter().map(|carried| &carried.part.name));
+    if !parts.iter().eq(named) {
+        return Err(fail(format!("{} has the parts {parts:?}, not the trellis file's and the ones added beside it", file.display())));
     }
     for (at, (old_part, new_part)) in before.parts().iter().zip(after.parts()).enumerate() {
         if at != text && at != record_part && (old_part.sha256 != new_part.sha256 || old_part.identity != new_part.identity) {
             return Err(fail(format!("{}'s {} part is not the trellis file's", file.display(), new_part.name)));
         }
-        if new_part.model != *after.name() {
-            return Err(fail(format!("{}'s {} part is not pinned to the model's hash", file.display(), new_part.name)));
+    }
+    for (carried, new_part) in added.iter().zip(&after.parts()[own..]) {
+        let (a, b) = (&carried.part, new_part);
+        if (&a.identity, &a.sha256, a.bytes, a.version, &a.date) != (&b.identity, &b.sha256, b.bytes, b.version, &b.date) {
+            return Err(fail(format!("{}'s {} part is not the one added beside the trellis file", file.display(), b.name)));
         }
+    }
+    if let Some(part) = after.parts().iter().find(|part| part.model != *after.name()) {
+        return Err(fail(format!("{}'s {} part is not pinned to the model's hash", file.display(), part.name)));
     }
     let mut found: HashMap<&str, (usize, &Object)> = after.objects().iter().map(|(part, object)| (object.name(), (*part, object))).collect();
     let routed = routed(&geometry);
-    let mut checked = Checked { kept: 0, kept_bytes: 0, kept_sha256: String::new(), records: 0, scalars: 0, parts };
+    let mut checked = Checked { kept: 0, kept_bytes: 0, kept_sha256: String::new(), records: 0, scalars: 0, added: 0, parts };
     let mut kept_hash = Sha256::new();
     let missing = |name: &str| fail(format!("{} has no {name}", file.display()));
     for (part, object) in before.objects() {
@@ -351,6 +432,23 @@ pub fn check(base: &Path, file: &Path, work: &Path, progress: &mut dyn FnMut(&st
     let (part, object) = found.remove(RECORD).ok_or_else(|| missing(RECORD))?;
     if part != record_part || new.payload_at(object)?.data != work.record {
         return Err(fail(format!("{}'s {RECORD} is not the work tree's converter.json", file.display())));
+    }
+    for (at, carried) in (own..).zip(&added) {
+        let of = format!("the {} part added beside the trellis file", carried.part.name);
+        for object in carried.objects.objects() {
+            let name = object.name();
+            let (part, new_object) = found.remove(name).ok_or_else(|| missing(name))?;
+            if part != at || strip(new_object) != strip(object) || new.payload_at(new_object)?.data != carried.objects.payload_at(object)?.data {
+                return Err(fail(format!("{}'s {name} is not {of}'s", file.display())));
+            }
+            checked.added += 1;
+        }
+        let name = carried.record_name();
+        let (part, object) = found.remove(name.as_str()).ok_or_else(|| missing(&name))?;
+        if part != record_part || new.payload_at(object)?.data != carried.record_data()? {
+            return Err(fail(format!("{}'s {name} is not {of}'s record", file.display())));
+        }
+        checked.added += 1;
     }
     if let Some(name) = found.keys().next() {
         return Err(fail(format!("{} holds {name}, which is neither the trellis file's nor the converter's", file.display())));

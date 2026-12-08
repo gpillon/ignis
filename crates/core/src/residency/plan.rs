@@ -916,6 +916,22 @@ pub fn holds_every_expert(catalog: &ExpertCatalog, cache_bytes: u64) -> bool {
     cache_bytes >= catalog.total_bytes()
 }
 
+/// GitHub #847: why a residency of `catalog` with an expert cache of
+/// `cache_bytes` is refused, by the bytes it misses: its experts are NVFP4
+/// and the cache does not hold every one. NVFP4 experts load device-only
+/// (ADR 0054): no route stages one from host RAM yet, as trellis's do.
+pub fn offloaded_nvfp4_refusal(catalog: &ExpertCatalog, cache_bytes: u64) -> Result<(), String> {
+    if catalog.class_set() != ClassSet::Nvfp4 || holds_every_expert(catalog, cache_bytes) {
+        return Ok(());
+    }
+    let total = catalog.total_bytes();
+    Err(format!(
+        "the routed experts are NVFP4, which load with every expert in VRAM: an expert cache of {cache_bytes} bytes \
+         is {} bytes short of their {total}",
+        total - cache_bytes
+    ))
+}
+
 /// The prefill staging ring a residency with an expert cache of
 /// `cache_bytes` reserves: none when the cache [`holds_every_expert`], since
 /// with no miss nothing stages (GitHub #329 item 2), else

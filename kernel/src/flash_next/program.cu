@@ -67,6 +67,7 @@
 #include <exception>
 #include <initializer_list>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -668,8 +669,11 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     }
     const ignis_moe_slot *slots = ignis_residency_slot_table(fn.residency, static_cast<uint32_t>(l));
     const ignis_moe_workspace workspace = moe_workspace(fn);
+    const ignis_moe_nvfp4_scales *scales =
+        static_cast<std::size_t>(l) < fn.nvfp4_scales.size() ? &fn.nvfp4_scales[static_cast<std::size_t>(l)] : nullptr;
     const int32_t experts = fn_moe_experts(fn.expert_format, phase == IGNIS_RESIDENCY_DECODE, x,
-                                           static_cast<uint32_t>(rows), ids, weights, slots, workspace, acc, stream);
+                                           static_cast<uint32_t>(rows), ids, weights, slots, scales, workspace, acc,
+                                           stream);
     // The routed accumulator must be zero on every op's entry (ignis_moe.h); a failure before
     // the combine re-zeroes what the experts added, or the next call would add into it.
     const auto fail_moe = [&](const std::string &what, const std::string &detail) {
@@ -710,47 +714,77 @@ void advance_frontiers(ignis_seq *seq, uint32_t tokens) {
   for (auto &frontier : seq->gdn_positions) frontier += tokens;
 }
 
-int32_t fn_moe_experts_decode(const void *x, uint32_t rows, const int32_t *ids, const float *weights,
-                              const ignis_moe_slot *slots, const ignis_moe_workspace &workspace, int64_t *acc,
-                              cudaStream_t stream) {
+namespace {
+
+// A decode route's entry (ignis_moe_experts_decode's arguments), trellis's or NVFP4's.
+using DecodeEntry = int32_t (*)(const void *, uint32_t, const int32_t *, const float *, const ignis_moe_slot *,
+                                const ignis_moe_workspace *, int64_t *, void *);
+
+// `entry` over any `rows`, in launches of at most workspace.decode_tokens rows.
+int32_t decode_in_launches(DecodeEntry entry, const void *x, uint32_t rows, const int32_t *ids, const float *weights,
+                           const ignis_moe_slot *slots, const ignis_moe_workspace &workspace, int64_t *acc,
+                           cudaStream_t stream) {
   const uint32_t launch = workspace.decode_tokens;
   if (rows <= launch || launch == 0) {
-    return ignis_moe_experts_decode(x, rows, ids, weights, slots, &workspace, acc, stream);
+    return entry(x, rows, ids, weights, slots, &workspace, acc, stream);
   }
   const ignis_moe_geometry &moe = workspace.geometry;
   for (uint32_t first = 0; first < rows; first += launch) {
     const auto at = static_cast<std::size_t>(first);
-    if (ignis_moe_experts_decode(static_cast<const __nv_bfloat16 *>(x) + at * moe.hidden,
-                                 std::min(launch, rows - first), ids + at * moe.top_k, weights + at * moe.top_k, slots,
-                                 &workspace, acc + at * moe.hidden, stream) != 0) {
+    if (entry(static_cast<const __nv_bfloat16 *>(x) + at * moe.hidden, std::min(launch, rows - first),
+              ids + at * moe.top_k, weights + at * moe.top_k, slots, &workspace, acc + at * moe.hidden, stream) != 0) {
       return -1;
     }
   }
   return 0;
 }
 
+}  // namespace
+
+int32_t fn_moe_experts_decode(const void *x, uint32_t rows, const int32_t *ids, const float *weights,
+                              const ignis_moe_slot *slots, const ignis_moe_workspace &workspace, int64_t *acc,
+                              cudaStream_t stream) {
+  return decode_in_launches(ignis_moe_experts_decode, x, rows, ids, weights, slots, workspace, acc, stream);
+}
+
 int32_t fn_moe_experts(uint32_t format, bool decode, const void *x, uint32_t rows, const int32_t *ids,
-                       const float *weights, const ignis_moe_slot *slots, const ignis_moe_workspace &workspace,
-                       int64_t *acc, cudaStream_t stream) {
+                       const float *weights, const ignis_moe_slot *slots, const ignis_moe_nvfp4_scales *scales,
+                       const ignis_moe_workspace &workspace, int64_t *acc, cudaStream_t stream) {
   switch (format) {
     case IGNIS_MOE_FORMAT_TRELLIS:
       return decode ? fn_moe_experts_decode(x, rows, ids, weights, slots, workspace, acc, stream)
                     : ignis_moe_experts_prefill(x, rows, ids, weights, slots, &workspace, acc, stream);
+    case IGNIS_MOE_FORMAT_NVFP4:
+      return decode ? decode_in_launches(ignis_moe_nvfp4_experts_decode, x, rows, ids, weights, slots, workspace, acc,
+                                         stream)
+                    : ignis_moe_nvfp4_experts_prefill_mma(x, rows, ids, weights, slots, scales, &workspace, acc, stream);
     default:
       return -1;  // refused at load (fn_expert_format_refusal)
   }
 }
 
-std::string fn_expert_format_refusal(const char *table, uint32_t format) {
+std::string fn_expert_format_refusal(const char *table, uint32_t format, bool routed,
+                                     const ignis_moe_geometry &geometry, bool activation_scales) {
+  const ignis_moe_geometry qwen4 = IGNIS_MOE_QWEN4_35B_A3B;
   switch (format) {
     case IGNIS_MOE_FORMAT_TRELLIS:
       return "";
     case IGNIS_MOE_FORMAT_NVFP4:
-      return std::string(table) +
-             " are in the expert format nvfp4, which no expert kernel of this build serves (trellis only)";
+      if (!routed) {
+        return std::string(table) + " are in the expert format nvfp4, which this build serves for the routed experts only";
+      }
+      if (geometry.hidden != qwen4.hidden || geometry.experts != qwen4.experts || geometry.top_k != qwen4.top_k ||
+          geometry.intermediate != qwen4.intermediate) {
+        return std::string(table) + " are in the expert format nvfp4, which this build serves for Qwen4-35B-A3B only";
+      }
+      if (!activation_scales) {
+        return std::string(table) +
+               " are in the expert format nvfp4, and the load names no activation scales for its layers";
+      }
+      return "";
     default:
       return std::string(table) + " name the expert format code " + std::to_string(format) +
-             ", which no expert kernel of this build serves (trellis only)";
+             ", which no expert kernel of this build serves (trellis, nvfp4)";
   }
 }
 
@@ -944,12 +978,35 @@ std::unique_ptr<FlashNextModel> bind_model(const ignis_bound_tensor *tensors, ui
     fn->draft_row_budget = options->draft_row_budget;
     fn->expert_format = options->expert_format;
     fn->mtp_expert_format = options->mtp_expert_format;
+    // GitHub #847: the layers' NVFP4 activation scales, copied: every layer's, or none.
+    const uint32_t layers = options->nvfp4_activation_scale_layers;
+    if (layers != 0 || options->nvfp4_activation_scales != nullptr) {
+      if (options->nvfp4_activation_scales == nullptr || layers != static_cast<uint32_t>(fn->g.layers)) {
+        *error = "the load names NVFP4 activation scales for " + std::to_string(layers) +
+                 " layers, and the model has " + std::to_string(fn->g.layers);
+        return nullptr;
+      }
+      fn->nvfp4_scales.resize(layers);
+      for (uint32_t l = 0; l < layers; ++l) {
+        const float gate_up = options->nvfp4_activation_scales[2 * l];
+        const float down = options->nvfp4_activation_scales[2 * l + 1];
+        if (!(std::isfinite(gate_up) && gate_up > 0.0f && std::isfinite(down) && down > 0.0f)) {
+          *error = "layer " + std::to_string(l) + "'s NVFP4 activation scales (" + std::to_string(gate_up) + ", " +
+                   std::to_string(down) + ") are not finite and positive";
+          return nullptr;
+        }
+        fn->nvfp4_scales[l] = ignis_moe_nvfp4_scales{gate_up, down};
+      }
+    }
   }
   // GitHub #846: each slot table runs on its records' format's entries (fn_moe_experts); a format
-  // this build has none for is refused here, by name, before any launch.
-  for (const auto &[table, format] : {std::pair{"the routed experts", fn->expert_format},
-                                      std::pair{"the MTP head's experts", fn->mtp_expert_format}}) {
-    if (std::string why = fn_expert_format_refusal(table, format); !why.empty()) {
+  // this build has none for is refused here, by name, before any launch. NVFP4's (GitHub #847)
+  // take every layer's activation scales, which the load names (above): one without is refused too.
+  const bool activation_scales = fn->nvfp4_scales.size() == static_cast<std::size_t>(fn->g.layers);
+  for (const auto &[table, format, routed] : {std::tuple{"the routed experts", fn->expert_format, true},
+                                              std::tuple{"the MTP head's experts", fn->mtp_expert_format, false}}) {
+    if (std::string why = fn_expert_format_refusal(table, format, routed, fn->g.moe(), activation_scales);
+        !why.empty()) {
       *error = std::move(why);
       return nullptr;
     }

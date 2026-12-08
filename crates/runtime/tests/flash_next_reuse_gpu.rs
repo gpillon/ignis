@@ -31,7 +31,9 @@
 //! hashed its first tokens from the wrong context would read other rows.
 //!
 //! Machine-local: the directory
-//! `IGNIS_FLASH_NEXT_DIR` names and the directory `IGNIS_QWEN4_DIR` names. Explicit GPU profile (ADR 0006):
+//! `IGNIS_FLASH_NEXT_DIR` names and the directory `IGNIS_QWEN4_DIR` names, or
+//! under `IGNIS_TEST_QWEN4_EXPERTS=nvfp4` Qwen4-35B-A3B's NVFP4 file, in
+//! `ignis_core::flash_next::qwen4_nvfp4_dir` (GitHub #847). Explicit GPU profile (ADR 0006):
 //! outside `IGNIS_GPU_PROFILE=1` a missing artifact or GPU is a skip, under it
 //! a failure. Flash-Next needs ~41 GB of free RAM: the pinned expert pool, the
 //! two host retained slots and the 2 GiB arena.
@@ -40,7 +42,7 @@
 
 use std::path::{Path, PathBuf};
 
-use ignis_artifact::packer::{ARTIFACT_FILE_NAME, QWEN4_35B_A3B_ARTIFACT_FILE_NAME};
+use ignis_artifact::packer::ARTIFACT_FILE_NAME;
 use ignis_artifact::machine_path;
 use ignis_core::flash_next::EngineOptions;
 use ignis_core::gpu_profile;
@@ -72,9 +74,9 @@ fn flash_next() -> PathBuf {
     dir.join(ARTIFACT_FILE_NAME)
 }
 
+/// Qwen4-35B-A3B's trellis file, or its NVFP4 one (GitHub #847).
 fn qwen4() -> PathBuf {
-    let dir = ignis_core::flash_next::qwen4_dir();
-    dir.join(QWEN4_35B_A3B_ARTIFACT_FILE_NAME)
+    ignis_core::flash_next::qwen4_test_artifact()
 }
 
 fn leaf(path: &Path, kv_format: KvFormat, expert_cache_bytes: u64) -> Option<FlashNextLeaf> {
@@ -418,6 +420,8 @@ fn reuse_is_bit_exact_against_a_split_cold_prefill_bf16() {
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact"]
 fn qwen4_35b_a3b_reuse_is_bit_exact_against_a_split_cold_prefill() {
-    // Every expert on the card, as the model is served: 14 GiB is above the set of all of them.
-    reuse_is_bit_exact(&qwen4(), KvFormat::HqE8_2b, 14 << 30);
+    // Every expert on the card, as the model is served: 14 GiB is above the set of all of them,
+    // trellis's; NVFP4's take more (GitHub #847). A reuse and a cold prefill read them alike.
+    let every = ignis_core::flash_next::qwen4_test_options(EngineOptions { expert_cache_bytes: 14 << 30, ..EngineOptions::default() });
+    reuse_is_bit_exact(&qwen4(), KvFormat::HqE8_2b, every.expert_cache_bytes);
 }

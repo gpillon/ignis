@@ -186,7 +186,8 @@ $NotGpuLegs = @(
     "the_diarizer_keeps_up_with_a_conversation_at_real_time_pace",
     "every_item_of_the_conversations_sends_its_text_whole_at_its_end",
     "a_long_monologue_keeps_its_live_text_with_speakers_on",
-    "real_flash_next_expert_bytes_are_the_converters"
+    "real_flash_next_expert_bytes_are_the_converters",
+    "the_nvfp4_files_dflash2_drafter_opens_from_the_file"
 )
 
 # Stage 3's cargo flags, which -Test shares (each is explained at stage 3

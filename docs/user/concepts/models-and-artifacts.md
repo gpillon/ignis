@@ -37,7 +37,8 @@ A few facts about an artifact are read from the file, never configured:
 - **The expert format.** From 0.12.0 a mixture-of-experts file stores all its
   routed experts in one expert format, trellis or NVFP4. A file with an expert in
   any other format, or with experts in both, is refused at the start, naming
-  the expert.
+  the expert. NVFP4 experts load on a Blackwell card only, all of them in VRAM
+  ([the VRAM plan](vram-plan.md)).
 - **The identity of a retained state.** Retained prompt state carries the
   artifact's structural hash, so state captured under one artifact is never
   written into another
@@ -109,8 +110,8 @@ needs no GPU, and that file is not in the catalog yet:
 |---|---|
 | `python -I tools/qwen4-nvfp4-experts/fetch.py --dest src` | lists the checkpoint's files at its pinned revision, stops at any it does not expect, then downloads its shards and JSON files and checks each shard's SHA-256 |
 | `convert --checkpoint src --base qwen4_35b_a3b.ignis --work work` | writes the experts as NVFP4 records, each layer checked against the checkpoint before it is done; a layer done already is kept |
-| `pack --base qwen4_35b_a3b.ignis --work work --weights-id <id> --date 2026-12-08 --smallest-card 32 --out qwen4_35b_a3b_nvfp4.ignis` | writes the file, then checks it as `check` does |
-| `check --base qwen4_35b_a3b.ignis --work work --file qwen4_35b_a3b_nvfp4.ignis` | reads both files whole: everything but the routed experts is the trellis file's, byte for byte, and every expert is the converted one |
+| `pack --base qwen4_35b_a3b.ignis --work work --weights-id <id> --date 2026-12-08 --smallest-card 32 --added-part dflash2 --out qwen4_35b_a3b_nvfp4.ignis` | writes the file, then checks it as `check` does; `--added-part dflash2` puts in it the DFlash2 drafter added beside the trellis file, `qwen4_35b_a3b.dflash2.ignis`, as it is, and refuses one that is not there or is another model's |
+| `check --base qwen4_35b_a3b.ignis --work work --file qwen4_35b_a3b_nvfp4.ignis` | reads both files whole: everything but the routed experts is the trellis file's, byte for byte, every expert is the converted one, and a drafter in it is the one beside the trellis file |
 
 ## The families
 
@@ -267,6 +268,19 @@ On a card that cannot hold every expert, the rest sit in host RAM and stream,
 as Flash-Next's do, and a cache below 12 GiB is refused as Flash-Next's is.
 On a 32 GB card, which holds them all, no layer looks its experts up while it
 serves, as on Flash-Next's 96 GB card.
+
+From 0.12.0 a second Qwen4-35B-A3B file, `qwen4_35b_a3b_nvfp4.ignis`, holds
+its routed experts in NVFP4, as the published NVFP4 checkpoint stores them. It
+is not published yet and not in the catalog: `ignis-artifact-experts` builds it
+from the checkpoint and the trellis file ([above](#a-ignis-model)), and
+`--model-artifact` loads it by its path. Everything else in it is the trellis
+file's, byte for byte: its MTP head, whose experts stay trellis, its vision
+tower and its n-gram table. Its experts take 18.1 GB, every one of them in
+VRAM, on a Blackwell card of the 32 GB class: none is read from host memory, and
+a start that cannot hold them all is refused ([the VRAM plan](vram-plan.md)).
+A prompt's tokens multiply the experts with their activations in 4 bits too,
+scaled by each layer's scale from the checkpoint; a written token's, with them
+in 16 bits.
 
 ### The image model
 

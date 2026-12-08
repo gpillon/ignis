@@ -186,6 +186,12 @@ pub(crate) mod ffi {
         /// on the 27B, which has neither.
         pub expert_format: u32,
         pub mtp_expert_format: u32,
+        /// GitHub #847: the routed experts' static activation scales when
+        /// they are NVFP4, `nvfp4_activation_scale_layers` pairs of floats,
+        /// gate/up's then down's, as the checkpoint stores them; null and 0
+        /// on any other load. The leaf copies them at load.
+        pub nvfp4_activation_scales: *const f32,
+        pub nvfp4_activation_scale_layers: u32,
     }
 
     /// 1:1 with `struct ignis_moe_slot` (`kernel/include/ignis_moe.h`): an
@@ -678,6 +684,9 @@ fn load_options(
             // GitHub #846: no expert of its own.
             expert_format: 0,
             mtp_expert_format: 0,
+            // GitHub #847: nor NVFP4 activation scales.
+            nvfp4_activation_scales: std::ptr::null(),
+            nvfp4_activation_scale_layers: 0,
         }
     })
 }
@@ -1532,6 +1541,9 @@ fn flash_next_options(
         // GitHub #846: set from the records (`with_expert_formats`).
         expert_format: 0,
         mtp_expert_format: 0,
+        // GitHub #847: set from the bind's (`with_activation_scales`).
+        nvfp4_activation_scales: std::ptr::null(),
+        nvfp4_activation_scale_layers: 0,
     }
 }
 
@@ -1584,8 +1596,9 @@ pub fn flash_next_load_fields(
 /// the one value the plan and the load both cross.
 /// GitHub #846: `options` with the kernel entries of each slot table, chosen
 /// by its records' expert format ([`ExpertKernels::of_table`]): the routed
-/// experts' `fn_plan` indexes, and the MTP head's `mtp` placed. A table whose
-/// format no entry serves is refused here, by name, before any launch.
+/// experts' `fn_plan` indexes, and the MTP head's `mtp` placed. A table of
+/// two formats is refused here, by name, before any launch; one whose format
+/// the leaf serves on no table of this model, by the leaf at bind.
 fn with_expert_formats(
     options: ffi::IgnisModelLoadOptions, fn_plan: &FlashNextPlan, mtp: Option<&ignis_artifact::flash_next::mtp::MtpPlan>,
 ) -> Result<ffi::IgnisModelLoadOptions, String> {
@@ -1595,7 +1608,19 @@ fn with_expert_formats(
         Some(head) => ExpertKernels::of_table("the MTP head's experts", head.experts.iter().map(|e| e.format))?.abi_code(),
         None => 0,
     };
-    Ok(ffi::IgnisModelLoadOptions { expert_format, mtp_expert_format, ..options })
+    Ok(with_activation_scales(ffi::IgnisModelLoadOptions { expert_format, mtp_expert_format, ..options }, &fn_plan.activation_scales))
+}
+
+/// GitHub #847: `options` naming `scales`, an NVFP4 file's static activation
+/// scales per layer as its bind read them ([`FlashNextPlan::activation_scales`]),
+/// or none where it has none (a trellis file). The options point into
+/// `scales`, which must outlive every call they are passed to.
+fn with_activation_scales(options: ffi::IgnisModelLoadOptions, scales: &[[f32; 2]]) -> ffi::IgnisModelLoadOptions {
+    ffi::IgnisModelLoadOptions {
+        nvfp4_activation_scales: if scales.is_empty() { std::ptr::null() } else { scales.as_ptr().cast() },
+        nvfp4_activation_scale_layers: scales.len() as u32,
+        ..options
+    }
 }
 
 fn with_prefill_dense_activations(
@@ -1748,6 +1773,9 @@ fn paired_tower<T>(vision: Option<Vision>, tower: Option<T>, call: &str) -> Resu
 /// beside them).
 struct FlashNextPlanCall {
     _names: [Vec<CString>; 3],
+    /// GitHub #847: the NVFP4 activation scales `options` points into, its
+    /// own copy, so a call outlives the plan it was made from.
+    _activation_scales: Vec<[f32; 2]>,
     tensors: Vec<ffi::IgnisBoundTensor>,
     topology: crate::compute::TopologyAbi,
     options: ffi::IgnisModelLoadOptions,
@@ -1811,19 +1839,22 @@ impl FlashNextPlanCall {
         if let Some(drafter) = dflash2 {
             tensors.extend_from_slice(drafter.bound_tensors());
         }
+        let options = with_expert_formats(
+            with_prefill_dense_activations(
+                flash_next_options(decode_lanes, std::ptr::null_mut(), speculation, rope_scaling, vision, dflash2),
+                prefill_dense_activations,
+            ),
+            fn_plan,
+            mtp,
+        )?;
+        let activation_scales = fn_plan.activation_scales.clone();
         Ok(Self {
             _names: [names, head_names, tower_names],
+            options: with_activation_scales(options, &activation_scales),
+            _activation_scales: activation_scales,
             tensors,
             topology: ModelConfig::flash_next_from(ModelFamily::of_flash_next_program(&fn_plan.model_id)?, geometry)
                 .topology_abi(),
-            options: with_expert_formats(
-                with_prefill_dense_activations(
-                    flash_next_options(decode_lanes, std::ptr::null_mut(), speculation, rope_scaling, vision, dflash2),
-                    prefill_dense_activations,
-                ),
-                fn_plan,
-                mtp,
-            )?,
             prefill_chunk_tokens,
             max_context_tokens,
             kv_format,
@@ -2352,6 +2383,23 @@ mod tests {
         assert_eq!((two.decode_lanes, two.draft_tokens), (2, 7));
     }
 
+    /// GitHub #847: the options name an NVFP4 file's activation scales as its
+    /// bind read them -- every layer's pair, gate/up's then down's, their bits
+    /// and their order -- and a trellis file's none.
+    #[test]
+    fn the_options_carry_each_layers_activation_scales_in_order() {
+        let scales = [[f32::from_bits(0x3AD6_DB6E), f32::from_bits(0x3BF5_5556)], [0.25, 3.0], [1e-3, 7.5]];
+        let base = flash_next_options(3, std::ptr::null_mut(), None, RopeScaling::NONE, None, None);
+        let named = with_activation_scales(base, &scales);
+        assert_eq!(named.nvfp4_activation_scale_layers, 3);
+        let read = unsafe { std::slice::from_raw_parts(named.nvfp4_activation_scales, 6) };
+        let bits: Vec<u32> = read.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(bits, [0x3AD6_DB6E, 0x3BF5_5556, 0.25f32.to_bits(), 3.0f32.to_bits(), 1e-3f32.to_bits(), 7.5f32.to_bits()]);
+        let none = with_activation_scales(base, &[]);
+        assert!(none.nvfp4_activation_scales.is_null() && none.nvfp4_activation_scale_layers == 0);
+        assert!(base.nvfp4_activation_scales.is_null() && base.nvfp4_activation_scale_layers == 0, "none before the bind's");
+    }
+
     #[test]
     fn the_options_mirror_is_the_leaf_structs_size() {
         // uint32 size, int32 backend, uint32 draft_tokens, uint32
@@ -2385,7 +2433,11 @@ mod tests {
         // GitHub #814: then the program layers its taps read, a pointer.
         // GitHub #829: then the draft vocabulary, a pointer and two uint32.
         // GitHub #833: then the MTP chain's three floats, and the padding.
-        assert_eq!(std::mem::size_of::<ffi::IgnisModelLoadOptions>(), 248);
+        // GitHub #847: then the NVFP4 activation scales, a pointer and a
+        // uint32, appended at the end and padded to the pointer's alignment.
+        assert_eq!(std::mem::size_of::<ffi::IgnisModelLoadOptions>(), 264);
+        assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, nvfp4_activation_scales), 248);
+        assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, nvfp4_activation_scale_layers), 256);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, mtp_chain_column_cost), 224);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, mtp_chain_step_cost), 228);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, mtp_chain_threshold), 232);

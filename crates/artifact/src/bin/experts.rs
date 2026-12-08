@@ -5,7 +5,7 @@
 //! Usage:
 //!   ignis-artifact-experts convert --checkpoint <dir> --base <model.ignis> --work <dir> [--threads N]
 //!   ignis-artifact-experts pack --base <model.ignis> --work <dir> --weights-id <id> --date <YYYY-MM-DD>
-//!                               [--smallest-card <GB>] --out <model.ignis>
+//!                               [--smallest-card <GB>] [--added-part <part>]... --out <model.ignis>
 //!   ignis-artifact-experts check --base <model.ignis> --work <dir> --file <model.ignis>
 //!
 //! `convert` reads the routed experts of the checkpoint in `<dir>` (its shards,
@@ -18,7 +18,11 @@
 //! records and everything else as it is, then runs `check`, which reads both
 //! files whole: every object of the trellis file that is not a routed expert
 //! is in the new one with the same bytes, every routed expert is the work
-//! tree's record, and nothing else is there.
+//! tree's record, and nothing else is there. `--added-part dflash2` carries
+//! the part added beside the trellis file in a file of its own
+//! (`<model>.dflash2.ignis`, the DFlash2 drafter) into the new file as a part
+//! of its own, with its record, both as they are; `check` holds every part
+//! after the trellis file's to the one beside it.
 //!
 //! Exit status: 0 when done, 1 on an error, 2 on a wrong command line.
 
@@ -31,7 +35,7 @@ use ignis_artifact::{ArtifactError, Reader};
 
 const USAGE: &str = "usage: ignis-artifact-experts convert --checkpoint <dir> --base <model.ignis> --work <dir> [--threads N]\n\
                      \x20      ignis-artifact-experts pack --base <model.ignis> --work <dir> --weights-id <id> --date <YYYY-MM-DD> \
-                     [--smallest-card <GB>] --out <model.ignis>\n\
+                     [--smallest-card <GB>] [--added-part <part>]... --out <model.ignis>\n\
                      \x20      ignis-artifact-experts check --base <model.ignis> --work <dir> --file <model.ignis>";
 
 fn main() {
@@ -39,17 +43,20 @@ fn main() {
     let command = args.next().unwrap_or_else(|| usage_error("a command is missing"));
     let known: &[&str] = match command.as_str() {
         "convert" => &["--checkpoint", "--base", "--work", "--threads"],
-        "pack" => &["--base", "--work", "--weights-id", "--date", "--smallest-card", "--out"],
+        "pack" => &["--base", "--work", "--weights-id", "--date", "--smallest-card", "--added-part", "--out"],
         "check" => &["--base", "--work", "--file"],
         other => usage_error(&format!("unknown command: {other}")),
     };
-    let mut flags = std::collections::HashMap::new();
+    let (mut flags, mut added_parts) = (std::collections::HashMap::new(), Vec::new());
     while let Some(flag) = args.next() {
         if !known.contains(&flag.as_str()) {
             usage_error(&format!("unknown argument of {command}: {flag}"));
         }
         let value = args.next().unwrap_or_else(|| usage_error(&format!("{flag} takes a value")));
-        flags.insert(flag, value);
+        match flag.as_str() {
+            "--added-part" => added_parts.push(value),
+            _ => drop(flags.insert(flag, value)),
+        }
     }
     let mut take = |flag: &str| flags.remove(flag);
     let path = |value: Option<String>, flag: &str| PathBuf::from(value.unwrap_or_else(|| usage_error(&format!("{flag} is required"))));
@@ -74,6 +81,7 @@ fn main() {
                 weights_id: take("--weights-id").unwrap_or_else(|| usage_error("--weights-id is required")),
                 date: take("--date").unwrap_or_else(|| usage_error("--date is required: the day these weights are from")),
                 smallest_card_gb: take("--smallest-card").map(|n| positive(Some(n), "--smallest-card")),
+                added_parts,
             };
             let out = path(take("--out"), "--out");
             pack(&options, &out, &mut |line| eprintln!("{line}"))
@@ -98,10 +106,12 @@ fn main() {
 
 fn report(checked: &Checked) {
     println!(
-        "kept {} objects ({} bytes) of the trellis file as they are, sha256 over their names and hashes {}; {} NVFP4 records; {} activation divisors and scales; parts {}",
+        "kept {} objects ({} bytes) of the trellis file as they are, sha256 over their names and hashes {}; \
+         {} objects of the parts added beside it and their records, carried as they are; {} NVFP4 records; {} activation divisors and scales; parts {}",
         checked.kept,
         checked.kept_bytes,
         checked.kept_sha256,
+        checked.added,
         checked.records,
         checked.scalars,
         checked.parts.join(", ")
