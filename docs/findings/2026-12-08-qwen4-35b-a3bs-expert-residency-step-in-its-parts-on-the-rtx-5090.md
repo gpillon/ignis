@@ -11,7 +11,7 @@
   https://github.com/gpillon/ignis/issues/860, https://github.com/gpillon/ignis/issues/856,
   https://github.com/gpillon/ignis/issues/839
 - Superseded by: none
-- Summary: RTX 5090, Qwen4-35B-A3B at a simulated 16 GB, undrafted: the expert residency's step costs 0.98/1.07 ms a token at 1/4 requests; its largest part, 0.64/0.84, is the round waiting on the previous layer's prefetch copy
+- Summary: RTX 5090, Qwen4-35B-A3B at a simulated 16 GB, undrafted: the expert residency's step costs 0.98/1.07 ms a token at 1/4 requests, over half of it the round waiting on the previous layer's prefetch copy
 
 ## Question
 
@@ -21,7 +21,7 @@ written token, offloaded and device-only, which is the largest, and what could r
 ## Evidence
 
 **Build.** The `develop` prerelease of today's main (`8c2f6f1`), its release `ignis-server`, alone on the card under
-the GPU lock, the other sessions' builds paused, an empty config file, no `IGNIS_` variable but the one an arm
+the GPU lock, the sessions' quiet window up (their builds asked to pause), an empty config file, no `IGNIS_` variable but the one an arm
 names. Every load was started twice, in mirrored order (A B C, then C B A). Writing is undrafted: the step's parts are
 a decode round's.
 
@@ -69,8 +69,9 @@ The parts, ms a token of device time, the mean of the two starts' traced loads (
 | the routed experts (`experts_decode`), C's in brackets | | 0.840 (0.837) | 0.381 (0.369) |
 
 **The parts against the step.** C runs the router's top-k in its own kernel (`router_select_kernel`, 0.159 / 0.049
-ms a token), which A and B fold into the resolve; every other kernel on the round's path takes the same time in the
-three arms (within 0.03 ms a token). Against C's traced load of the same count and start, the round's path of A
+ms a token), which A and B fold into the resolve; the other kernels on the round's path add up to the same time in the
+three arms (within 0.03 ms a token), though one alone may move (C's router logits take 0.05 ms a token more at one
+request). Against C's traced load of the same count and start, the round's path of A
 carries: the resolve net of the top-k 0.056 / 0.026, the demand copy (with the relocation) 0.336 / 0.262, the other
 kernels -0.025 / +0.028, the wait 0.642 / 0.837: **1.010 / 1.150 ms a token**, against the step measured on first
 passes, 0.976 / 1.074. B's path carries 0.064 / 0.038 against its measured 0.122 / 0.047: about 0.06 ms a token at
@@ -85,8 +86,9 @@ of its copy, the rest unmoved), the wait would be 0.18 / 0.51 ms a token with no
 the placement, 0.18 / 0.28 with the copy's bytes halved.
 
 **Device-only.** B - C is the step a device-only load pays when it runs: 0.122 ms a token at one request, 122 us a
-round, and 0.047 at four, about 190 us a round of four rows; #839 put it at 0.183 ms a token as a ceiling, #856's
-rebuilt knock-out at about 120, 60 and 135 us a round at 1, 3 and 8 rows. These are the 16 GB plan's flags on the
+round (the four pairings of starts give 0.084-0.160), and 0.047 at four, about 190 us a round of four rows
+(0.037-0.055 ms a token, 150-220 us a round); #839 put it at 0.183 ms a token as a ceiling, #856's rebuilt
+knock-out at about 120, 60 and 135 us a round at 1, 3 and 8 rows. These are the 16 GB plan's flags on the
 whole card. The same A/B on the `rtx5090` profile (`make bench-qwen4-compare`, below) ran once and was void (a build
 beside it, 12.7% between a build's starts at one request): its figures are not used here.
 
@@ -98,24 +100,27 @@ Observed, one request / four at once:
   passes, as the cache settles). Its parts on the round's path add up to 1.01 and 1.15 ms traced, and the nodes with
   no kernel to about 0.06 and 0.01 more: 3-9% above the measured step, inside the first passes' spread between starts
   (0.12 ms for C at one request) and the traced loads' colder cache at four.
-- **The largest part is the round waiting on the previous layer's prefetch copy: 0.64 and 0.84 ms a token, two
-  thirds and four fifths of the step.** The demand copy follows, 0.33 and 0.26 (its stall 0.21-0.26 untraced). The
-  resolve costs 0.06 and 0.03 more than the router's own top-k it replaces, the rebalance's check and relocation
-  0.007 and 0.005.
+- **The largest part is the round waiting on the previous layer's prefetch copy: 0.64 and 0.84 ms a token traced,
+  0.55 and 0.75 untraced, more than half and about seven tenths of the step.** The demand copy follows, 0.33 and
+  0.26 (its stall 0.21-0.26 untraced). The resolve costs 0.06 and 0.03 more than the router's own top-k it replaces,
+  the rebalance's check and relocation 0.007 and 0.005.
 - The largest part by device time is the prefetch's copy, 1.25 and 1.30 ms a token, beside the experts. The round
   pays for it, and for the router, ranking and placement ahead of it on the branch (1.01 and 0.42), only where the
   branch outlasts the layer: through the wait.
 - Device-only, the step costs 0.12 and 0.05 ms a token (122 and about 190 us a round), at #856's knock-out at one
-  row and under #839's 0.183 ms ceiling.
+  row and under #839's 0.183 ms ceiling; at four rows it is above the knock-out's 60 and 135 us at three and eight,
+  the served round paying more than the knock-out's sublayers do.
 - The ticket's 1.80 ms of a 3.41 ms token is the step's share of the work's instants (here 1.91 and 1.58 ms,
   undrafted), not what the token pays for it.
 
-What removing each part could save at most, ms a token, one request / four at once, offloaded:
+What removing each part could save at most, ms a token, one request / four at once, offloaded. The wait's row is
+what the measured step leaves after the kernels (the traced wait in brackets), so that the rows add up to the whole
+step (1.01 and 1.06 against 0.98 and 1.07):
 
 | part | at most | how much of it, inferred from the trace |
 |---|--:|---|
 | the whole step | 0.98 / 1.07 | |
-| the wait on the previous layer's prefetch copy | 0.64 / 0.84 | 0.46 / 0.33 with no router, ranking or placement time ahead of the copy; 0.47 / 0.55 with half its bytes |
+| the wait on the previous layer's prefetch copy | 0.55 / 0.75 (0.64 / 0.84) | of the traced wait, 0.46 / 0.33 with no router, ranking or placement time ahead of the copy; 0.47 / 0.55 with half its bytes |
 | the demand copy | 0.33 / 0.26 | the misses it copies, 5.5 / 5.1 a token |
 | the step's nodes with no kernel | 0.06 / 0.01 | |
 | the resolve, over the top-k it replaces | 0.06 / 0.03 | |
@@ -126,8 +131,8 @@ What removing each part could save at most, ms a token, one request / four at on
 
 Inferred, for the redesign (#860):
 
-- Offloaded, the step is its copies: the wait on the prefetch copy and the demand copy are 0.97 of the 0.98 ms at one
-  request and more than the 1.07 at four. A faster resolve, ranking or placement gives back at most their 0.06 ms on
+- Offloaded, the step is its copies: the wait on the prefetch copy and the demand copy are 0.88 of the 0.98 ms at one
+  request and 1.01 of the 1.07 at four. A faster resolve, ranking or placement gives back at most their 0.06 ms on
   the round's path by itself; it pays through the wait, by starting the prefetch's copy earlier.
 - The wait is what to take: a prefetch copy that ends before the next layer joins it (started sooner, fewer bytes),
   or a next layer that waits only for the experts it reads, not for the whole copy.
@@ -141,7 +146,7 @@ Inferred, for the redesign (#860):
   their durations (C's and A's routed experts agree within 0.4% at one request); gaps and spin-waits do not, so the
   step is measured from its kernels and the one wait, not from the traced round. The n-gram gate's wait
   (`gate_slice`) is left out of every sum: it waits on the host, and the tracer moves it. The wait on the copy is the
-  traced one; untraced it is what the step leaves after its kernels, about 0.56 / 0.75 ms a token, inside 0.1 ms of
+  traced one; untraced it is what the step leaves after its kernels, about 0.55 / 0.75 ms a token, inside 0.1 ms of
   the traced.
 - The what-if waits assume the main path unmoved; they bound a redesign's gain, they do not predict it.
 - Drafting off. A verify round steps once over its rows; the ticket's 1.80 ms came from the MTP head's starts of the
