@@ -10,17 +10,19 @@
 //! fed onto the device in order, a slice of the move-in pace at a time
 //! (GitHub #309); and a spill from KV-RAM hands the writer every window at
 //! once, wakes the engine as it lands, and gives way with its source kept
-//! (GitHub #828).
+//! (GitHub #828); and a file saved by a load at one context is read, or
+//! refused by name, by a load whose context adaptation lowered (#843).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use ignis_core::compute::ModelFamily;
 use ignis_core::identity::MatchKey;
 use ignis_core::ngram_table::GatherGate;
 use ignis_core::scheduler::{DiskBlob, DiskBlobMeta, DiskEvent, DiskOp, DiskOutcome, DiskSource, DiskTarget};
-use ignis_core::{Compute, DecodeJob, DecodeParams};
-use ignis_runtime::kv_disk::{self, DiskIdentity, DiskStore, FileHeader, HEADER_BYTES};
+use ignis_core::{ArtifactHash, BlobIdentity, Compute, DecodeJob, DecodeParams, KvFormat, RopeSetting};
+use ignis_runtime::kv_disk::{self, DiskIdentity, DiskStore, FileHeader, Refusal, HEADER_BYTES};
 use ignis_runtime::{Model, RuntimeCompute, TransferPace, TransferWindow};
 
 use crate::byte_leaf;
@@ -78,6 +80,16 @@ fn new_rig_paced(tag: &str, pace: TransferPace) -> Rig {
 
 /// [`new_rig_paced`] with windows of `window` bytes.
 fn new_rig_with(tag: &str, pace: TransferPace, window: u64) -> Rig {
+    new_rig_of(tag, pace, window, identity())
+}
+
+/// A rig whose store is a load's of `load` identity (#843).
+fn new_rig_under(tag: &str, load: DiskIdentity) -> Rig {
+    new_rig_of(tag, TransferPace::default(), WINDOW, load)
+}
+
+/// [`new_rig_with`] under the `load` identity.
+fn new_rig_of(tag: &str, pace: TransferPace, window: u64, load: DiskIdentity) -> Rig {
     let location = temp_location(tag);
     let leaf = Arc::new(ByteLeaf::new());
     let model = Arc::new(Model::load(Arc::clone(&leaf)).unwrap());
@@ -85,7 +97,7 @@ fn new_rig_with(tag: &str, pace: TransferPace, window: u64) -> Rig {
     let store = DiskStore::open_with(
         &location,
         1 << 30,
-        identity(),
+        load,
         gate.clone(),
         Box::new(|| Ok(100 << 30)),
         window,
@@ -317,6 +329,81 @@ fn a_header_naming_another_load_is_never_restored() {
     std::fs::write(&path, bytes).unwrap();
     refused(&rig);
     assert!(rig.leaf.calls.lock().unwrap().restore_windows.is_empty(), "refused before any byte moved");
+}
+
+// ── #843: saved under one context, resumed under an adapted, smaller one ────
+
+/// The KV-disk identity of a load of `family` at `context`, under an `auto`
+/// rotary table, as the load computes it (`DiskIdentity::of_load` over the
+/// table `auto` resolves at that context, ADR 0057).
+fn identity_at(family: ModelFamily, context: u32) -> DiskIdentity {
+    let blob = BlobIdentity::of_flash_next_load(ArtifactHash::from_bytes([3; 32]), KvFormat::HqE8_2b, None, None, 0x103);
+    let rope = RopeSetting::Auto.resolve(context, family.trained_positions()).expect("a context auto resolves");
+    DiskIdentity::of_load(family.model_id(), &blob, rope, None)
+}
+
+/// #843: a conversation saved to KV-disk by a load at the context the
+/// `rtx5090` profile gives, resumed by a load whose context an expert model's
+/// adaptation lowered: Qwen4-35B-A3B's 1,048,576 to 917,504, Flash-Next's
+/// 589,824 to 524,288. A later load never meets an earlier one's file (each
+/// load's directory goes with it, and a start removes what a dead one left),
+/// so the one way the two can meet is the saved file itself in the resuming
+/// load's directory, which this puts there. The file's identity names no
+/// context, only the rotary table a context resolves: Qwen4-35B-A3B's is the
+/// same at both, so the file is read and the conversation decodes as one that
+/// never moved; Flash-Next's is not, so the file is refused by name, before
+/// any byte reaches the device, and no sequence is handed back.
+#[test]
+fn a_file_saved_at_the_profiles_context_is_read_or_refused_by_name_at_an_adapted_one() {
+    for (family, configured, lowered) in [(ModelFamily::Qwen4_35bA3b, 1_048_576, 917_504), (ModelFamily::FlashNext, 589_824, 524_288)] {
+        let (saved_under, resumed_under) = (identity_at(family, configured), identity_at(family, lowered));
+        let saving = new_rig_under(&format!("{family:?}-saving"), saved_under.clone());
+        let resuming = new_rig_under(&format!("{family:?}-resuming"), resumed_under.clone());
+        let unmoved = new_rig(&format!("{family:?}-unmoved"));
+        for rig in [&saving, &resuming, &unmoved] {
+            prefill(&rig.compute, 1);
+            decode(&rig.compute, 1, 3);
+        }
+        // Each load saves the same conversation; the resuming load's file is
+        // then the saving load's.
+        let blob = DiskBlob::Live(1);
+        for rig in [&saving, &resuming] {
+            rig.compute.disk_spill(blob, DiskSource::Device, live_meta()).unwrap();
+            assert!(matches!(run(&rig.compute, blob).0, DiskOutcome::Spilled { .. }), "{family:?}");
+        }
+        let own = std::fs::read(file_of(&resuming, "live-1.kv")).unwrap();
+        let saved = std::fs::read(file_of(&saving, "live-1.kv")).unwrap();
+        std::fs::write(file_of(&resuming, "live-1.kv"), &saved).unwrap();
+        let expected = FileHeader::decode(&own[..HEADER_BYTES]).unwrap();
+        let read = FileHeader::decode(&saved[..HEADER_BYTES]).unwrap().check(&resumed_under, &expected);
+
+        resuming.compute.disk_restore(blob, DiskTarget::Sequence { request: 1, context_tokens: lowered }).unwrap();
+        let (outcome, _) = run(&resuming.compute, blob);
+        if family == ModelFamily::Qwen4_35bA3b {
+            assert_eq!(saved_under, resumed_under, "the table is the linear one at both contexts");
+            assert_eq!(read, Ok(()));
+            assert!(matches!(outcome, DiskOutcome::Restored { .. }), "{outcome:?}");
+            assert_eq!(decode(&resuming.compute, 1, 5), decode(&unmoved.compute, 1, 5), "read as it was saved");
+        } else {
+            assert_ne!(saved_under.rope_scaling, resumed_under.rope_scaling, "YaRN 2.25 against 2.0");
+            assert_eq!(DiskIdentity { rope_scaling: resumed_under.rope_scaling, ..saved_under.clone() }, resumed_under, "and nothing else");
+            assert_eq!(read, Err(Refusal::Foreign("rope scaling")));
+            assert_eq!(read.unwrap_err().to_string(), "the file was taken under another load: its rope scaling differs");
+            assert_eq!(outcome, DiskOutcome::Failed { op: DiskOp::Read });
+            assert!(resuming.leaf.calls.lock().unwrap().restore_windows.is_empty(), "refused before any byte moved");
+            let job = DecodeJob {
+                request: 1,
+                lane: 0,
+                params: DecodeParams::default(),
+                remaining_tokens: 1,
+                permitted: None,
+                reasoning_close: None,
+                anchor_emitted: false,
+                checked: false,
+            };
+            assert!(resuming.compute.decode_step(&[job]).is_err(), "and no sequence was handed back for the request");
+        }
+    }
 }
 
 // ── a spill that does not happen leaves its source as it was ────────────────

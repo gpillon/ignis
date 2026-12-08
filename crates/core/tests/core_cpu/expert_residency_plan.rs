@@ -283,10 +283,6 @@ fn the_cache_takes_what_the_plan_leaves_and_splits_it_as_one_lru_would_hold_it()
     // Each class one LRU over equally hot projections: 8 of 10 hot ones and
     // 2 of 10 cold ones resident, weighted by selections (180 hot, 20 cold).
     assert!((plan.expected_hit_rate - (180.0 * 0.8 + 20.0 * 0.2) / 200.0).abs() < 1e-6);
-    let printed = plan.to_string();
-    for needle in ["expert_cache 2000 bytes", "expected hit rate 74.0%", "before locality", "gate_up_k4 8", "down_k2 2"] {
-        assert!(printed.contains(needle), "{needle} missing: {printed}");
-    }
 }
 
 #[test]

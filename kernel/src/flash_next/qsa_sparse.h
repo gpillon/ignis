@@ -7,7 +7,7 @@
 // the pages). hq-e8-2b KV: decode_listed_hq / decode_visible_hq BEFORE the append, with the call's
 // own rows as fresh (see HqSource), then the append, then attend; a Qwen4-35B-A3B prompt call reads
 // PromptRows instead (GitHub #891: decode_prompt_window_hq, the append, decode_prompt_far_hq,
-// attend_prompt).
+// attend_prompt, whose Dense form shares each K/V tile between rows as S2's dense kernel does).
 //
 // The math is the checkpoint's attention restricted to the selected tokens (eager / sdpa with
 // the indexer's mask): for query head h of row r, over the row's listed tokens j,
@@ -159,9 +159,31 @@ Status decode_prompt_far_hq(const Geometry &g, const HqSource &hq, const Batch &
 // attend() on `rows`: each listed key gathered from the rows its reading row's position names, or,
 // with a dense selection, every key up to the row's own. The Staged walk, one split a row at any
 // width, so a row's attention is the same in a chunk of any width (a chunk of up to 8 rows takes the
-// GEMV's projections, other K/V bits); the output gate is gate()'s.
+// GEMV's projections, other K/V bits); the output gate is gate()'s. A dense selection takes the Dense
+// form (PromptForm), a listed one the PerRow form.
 Status attend_prompt(const Geometry &g, const PromptRows &rows, const Batch &batch, const __nv_bfloat16 *q,
                      const Selection &selection, __nv_bfloat16 *out, cudaStream_t stream);
+// attend_prompt's two forms on a dense selection, the same bits on any call (GitHub #891's follow-up: a
+// prompt of up to 2,048 tokens shares its K/V tiles between rows again, as on S2's dense kernel, its
+// reads #891's):
+//   PerRow  a CTA of the Staged walk a (row, KV head), as on a listed selection (#891's route);
+//   Dense   a CTA a KV head's 8 consecutive positions, a warp a pair of them (2k, 2k + 1) whose two
+//           rows' 8 query heads fill the MMA's 16 rows, every warp of the CTA on the same K/V tile, as
+//           S2's dense kernel shares its tiles. Each score and output element is the MMA element the
+//           PerRow form computes for its row (the same operands in the same order; an element depends
+//           on its A row, B column and accumulator only), and each softmax step the PerRow form's in
+//           its order. Where a pair's rows read a key from different copies -- the first row's own
+//           key (plain) that the second reads from the window, and the key kGqaHqRecentKeys before
+//           the first row (the window's for it, the far rows' for the second) -- the warp runs those 8
+//           keys' scores, or their 16 keys' P V step, once on each row's copies and keeps each row's
+//           half.
+// The PerRow form serves any selection, the Dense form a dense one.
+enum class PromptForm : int32_t { PerRow = 0, Dense = 1 };
+Status attend_prompt_form(PromptForm form, const Geometry &g, const PromptRows &rows, const Batch &batch,
+                          const __nv_bfloat16 *q, const Selection &selection, __nv_bfloat16 *out,
+                          cudaStream_t stream);
+// For the benches: the form attend_prompt takes on a dense selection (Dense, the default).
+void set_dense_prompt_form(PromptForm form);
 
 // Everything a QSA layer call of `rows` rows (`tokens` per lane) needs from the arena for the
 // sparse route and the hq decode, at the load's kv_format (enum ignis_kv_format): decode splits'

@@ -40,27 +40,46 @@ constexpr bool kPreparedPrefill = IGNIS_MOE_SET_PREPARED_PREFILL != 0;
 // ---- per-device preparation (host) -----------------------------------------------------------
 
 // What ignis_moe_prepare records for a device: the register ticket kernel's grid (0: not
-// prepared), the staged kernel's grid, and the cluster decode route's CTAs per cluster (0: the
-// device runs none). require_prepared fails the op, naming it, on a device nobody prepared;
-// nothing configures itself lazily, so an op's first call inside a stream capture is like any
-// other.
+// prepared), the staged kernel's grid, the cluster decode route's CTAs per cluster (0: the
+// device runs none) and, in Qwen4-35B-A3B's set, the NVFP4 decode kernel's grid (0: the device
+// runs none). require_prepared fails the op, naming it, on a device nobody prepared; nothing
+// configures itself lazily, so an op's first call inside a stream capture is like any other.
 struct DecodeLaunch {
   int grid = 0;
   int staged_grid = 0;
   int cluster_size = 0;
+  int nvfp4_grid = 0;
 };
 int32_t require_prepared(const char *op, DecodeLaunch *decode);
 // Each translation unit's share of ignis_moe_prepare: its kernels' attributes.
 int32_t prepare_router();
 int32_t prepare_prefill();
 int32_t prepare_decode(int *grid);
-int32_t prepare_decode_staged(int *grid);
+// The staged kernel (moe_decode_staged.cu): its grid, 0 on a device it does not fit (its shared
+// memory) or that has no image of it (it compiles for the sm_120a set alone, GitHub #456); never
+// fails and records no error, since a device without it runs the register kernel instead.
+void prepare_decode_staged(int *grid);
 // The cluster route (moe_decode_cluster.cu): 16 CTAs per expert where the device co-schedules
 // a token's kTopK such clusters, else 8, else 0 (the route is then refused); never fails.
 void prepare_decode_clusters(int *cluster_size);
 int32_t decode_clusters(int cluster_size, const __nv_bfloat16 *x, int tokens, const int32_t *ids,
                         const float *weights, const ignis_moe_slot *slots, long long *acc,
                         cudaStream_t stream);
+#if defined(IGNIS_MOE_SET_QWEN4_35B_A3B)
+// Qwen4-35B-A3B's routed experts in NVFP4 on the decode route (moe_nvfp4_decode.cu, GitHub #849),
+// built for this set alone and in the sm_120a set: the persistent grid, 0 on a device with no
+// image of it, where its entry refuses; never fails and records no error.
+void prepare_nvfp4_decode(int *grid);
+// The NVFP4 entries' shared refusals (moe_nvfp4.cu), each naming `op`: a workspace not of this
+// set's geometry, with no decode row or no prompt row, or on a device nobody prepared; a NULL
+// pointer among the call's, or `tokens` outside 1..`most` (the workspace's `capacity`); a layer's
+// activation scales NULL, or not finite and positive.
+int32_t check_nvfp4_workspace(const char *op, const ignis_moe_workspace *ws);
+int32_t check_nvfp4_args(const char *op, const void *x, const int32_t *ids, const float *weights,
+                         const ignis_moe_slot *slots, const int64_t *acc, uint32_t tokens, uint32_t most,
+                         const char *capacity);
+int32_t check_nvfp4_scales(const char *op, const ignis_moe_nvfp4_scales *scales);
+#endif
 // The staged kernel (moe_decode_staged.cu): the tickets route's 1..kStagedMaxTokens tokens.
 struct DecodeCounters;
 int32_t decode_staged(int grid, const __nv_bfloat16 *x, int tokens, const int32_t *ids, const float *weights,

@@ -158,14 +158,19 @@ impl Client {
         if opts.longest_tokens > 0 {
             asked.push((1, opts.longest_tokens, 1));
         }
-        let specs: Vec<PromptSetSpec<'_>> = asked
+        let mut specs: Vec<PromptSetSpec<'_>> = asked
             .iter()
             .map(|&(at_once, tokens, times)| PromptSetSpec { label: "ttft", count: at_once * times, target_tokens: tokens as usize, suffix: "" })
             .collect();
-        let sets = match generate_run_prompt_sets(&self.template, None, &specs) {
+        // GitHub #832: the prompt a lane reads while a short request waits beside it, one no other request sends.
+        if opts.longest_tokens > 0 {
+            specs.push(PromptSetSpec { label: "reading", count: 1, target_tokens: opts.longest_tokens as usize, suffix: "" });
+        }
+        let mut sets = match generate_run_prompt_sets(&self.template, None, &specs) {
             Ok(sets) => sets,
             Err(_) => return start.errors.push("the long prompts could not be made to length".to_string()),
         };
+        let reading = if opts.longest_tokens > 0 { sets.pop() } else { None };
         for (&(at_once, tokens, _), set) in asked.iter().zip(sets) {
             let how = if at_once > 1 { format!("{at_once} requests at once") } else { "one request".to_string() };
             let Ok(set) = set else {
@@ -196,6 +201,50 @@ impl Client {
                 Err(e) => start.errors.push(format!("first token of {tokens} tokens, {how}: {}", status_of(&e))),
             }
         }
+        match reading {
+            Some(Ok(set)) => self.while_reading(opts, start, &set.prompts[0]),
+            Some(Err(_)) => start.errors.push(format!("while {} tokens are read: no prompt could be made to length", opts.longest_tokens)),
+            None => {}
+        }
+    }
+
+    /// GitHub #832: what another request waits while a lane reads a long
+    /// prompt. `long` is sent alone, and a short request (a code answer of
+    /// the run's length) [`Options::reading_head_start`] after it, while it
+    /// is read; the short one's first token and the longest wait between its
+    /// tokens are the figures. Nothing is timed when the long prompt's first
+    /// token came before the short request was sent, or part of it was not
+    /// read again.
+    fn while_reading(&self, opts: &Options, start: &mut Start, long: &str) {
+        let tokens = opts.longest_tokens;
+        let what = format!("while {tokens} tokens are read");
+        let long = chat(format!("reading-{tokens}"), one_message(long), 8);
+        let short = chat("reading-short".to_string(), written("code", opts.samples + 100), opts.reply_tokens);
+        let api = &self.api;
+        let (long, short, head_ms) = std::thread::scope(|scope| {
+            let sent = std::time::Instant::now();
+            let reading = scope.spawn(|| api.complete(&long));
+            std::thread::sleep(opts.reading_head_start);
+            let head_ms = sent.elapsed().as_secs_f64() * 1000.0;
+            let short = api.complete(&short);
+            (reading.join().expect("the long prompt's thread"), short, head_ms)
+        });
+        let (long, short) = match (long, short) {
+            (Ok(long), Ok(short)) => (long, short),
+            (Err(e), _) | (_, Err(e)) => return start.errors.push(format!("{what}: {}", status_of(&e))),
+        };
+        if long.cached_prompt_tokens.unwrap_or(0) > 0 {
+            return start.errors.push(format!("{what}: part of the {tokens}-token prompt was not read again"));
+        }
+        if long.ttft_ms <= head_ms {
+            return start.errors.push(format!("{what}: the {tokens}-token prompt was read before the short request was sent"));
+        }
+        let gap = short.token_times_ms.windows(2).map(|w| w[1] - w[0]).reduce(f64::max);
+        if gap.is_none() {
+            start.errors.push(format!("{what}: the short request wrote one token"));
+        }
+        push(start, format!("first token of a short request {what}"), Unit::Seconds, Some(short.ttft_ms / 1000.0));
+        push(start, format!("longest wait between a short request's tokens {what}"), Unit::Seconds, gap.map(|ms| ms / 1000.0));
     }
 
     /// The recorded agent requests, each alone, at temperature 0 then 1. An

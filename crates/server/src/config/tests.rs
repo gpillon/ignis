@@ -5736,6 +5736,62 @@ fn the_rtx_24gb_profile_serves_the_27b_with_the_5090s_values_at_the_measured_con
     assert!(flash.speculation.is_none());
 }
 
+/// GitHub #862: on a 24 GB card of every generation the release builds for
+/// (an RTX 3090, an RTX 4090 on the `86` build, a 24 GB Blackwell card),
+/// `--profile auto` starts Qwen4-35B-A3B on `rtx-24gb` at 1,048,576 tokens
+/// with the RTX 5090 profile's other Qwen4 values (8 lanes, a 2,048-token
+/// chunk, its MTP head at 2 drafts, vision on in host RAM, no pinned
+/// experts, the whole n-gram table), its round costs apart: the 5090's are
+/// that card's alone, so the class drafts at the default. And the start
+/// #811's command makes of the simulation (its own flags, then the words
+/// that name the class) is that load under the 24 GiB budget, the
+/// comparison's vision off.
+#[test]
+fn qwen4_35b_a3b_runs_at_1048576_tokens_on_a_24gb_card_of_every_generation() {
+    use ignis_core::speculation::DraftRoundCosts;
+    let qwen4 = ModelFamily::Qwen4_35bA3b;
+    let head = Some(Speculation::new(SpeculativeBackend::Mtp, 2).unwrap());
+    let rtx5090 = config(&["--profile", "rtx5090"]).for_family(qwen4).unwrap();
+    assert_eq!(rtx5090.draft_round_costs, DraftRoundCosts::Rtx5090);
+    for card in [
+        card_of(24.0, "NVIDIA GeForce RTX 3090", (8, 6), "86;120a"),
+        card_of(24.0, "NVIDIA GeForce RTX 4090", (8, 9), "86;120a"),
+        profile::Card::blackwell(24 << 30),
+    ] {
+        let started = on_card(&[], card.clone()).unwrap();
+        assert_eq!(started.basis.sources().profile_name, "rtx-24gb", "{card:?}");
+        let fitted = started.for_family(qwen4).unwrap_or_else(|e| panic!("{card:?}: {e}"));
+        assert_eq!((fitted.max_context, fitted.prefill_chunk, fitted.decode_lanes, fitted.draft_rows), (1_048_576, 2048, Some(8), None), "{card:?}");
+        assert_eq!((fitted.speculation, fitted.draft_round_costs), (head, DraftRoundCosts::Linear), "{card:?}");
+        assert_eq!(fitted.vision.map(|v| v.residency()), Some(VisionResidency::Host), "{card:?}");
+        assert_eq!(fitted.vram, VramMode::Derived { headroom_bytes: DEFAULT_VRAM_HEADROOM_BYTES }, "{card:?}");
+        assert_eq!(
+            (fitted.max_context, fitted.prefill_chunk, fitted.decode_lanes, fitted.draft_rows, fitted.speculation),
+            (rtx5090.max_context, rtx5090.prefill_chunk, rtx5090.decode_lanes, rtx5090.draft_rows, rtx5090.speculation),
+            "the 5090's: {card:?}"
+        );
+        assert_eq!(
+            (fitted.vision, fitted.pinned_expert_bytes, fitted.ngram_hot_bytes, fitted.vram),
+            (rtx5090.vision, rtx5090.pinned_expert_bytes, rtx5090.ngram_hot_bytes, rtx5090.vram),
+            "the 5090's: {card:?}"
+        );
+    }
+
+    // #811's start of its `mtp` arm (`ignis_bench::qwen4_compare::launch_args`),
+    // then the words the owed run adds to its build.
+    let simulated = config(&[
+        "--profile", "rtx5090", "--model-max-context", "262144", "--model-kv-format", "hq-e8-2b", "--model-prefill-chunk", "2048",
+        "--model-prefill-chunk-solo", "2048", "--spec-decode-lanes", "8", "--spec-backend", "mtp", "--vision-enabled", "false",
+        "--ngram-hot-bytes", "auto", "--server-request-timeout", "0", "--server-stream-timeout", "0", "--spec-draft-tokens", "2",
+        "--profile", "rtx-24gb", "--vram-budget-bytes", "25769803776", "--model-max-context", "1048576",
+    ]);
+    assert_eq!(simulated.basis.sources().profile_name, "rtx-24gb", "the last profile named");
+    let fitted = simulated.for_family(qwen4).unwrap();
+    assert_eq!(fitted.vram, VramMode::Explicit { budget_bytes: profile::RTX_24GB_SIMULATED_BUDGET_BYTES, allow_oversubscription: false });
+    assert_eq!((fitted.max_context, fitted.prefill_chunk, fitted.decode_lanes), (1_048_576, 2048, Some(8)));
+    assert_eq!((fitted.speculation, fitted.vision, fitted.draft_round_costs), (head, None, DraftRoundCosts::Linear));
+}
+
 /// GitHub #508 (spec #503): `rtx-24gb` keeps the 27B's prompt checkpoint and
 /// prefix images on the device, in its own retained slots beside the host
 /// ones, on an RTX 3090 and an RTX 4090 as `--profile auto` finds them; its
@@ -6067,7 +6123,8 @@ fn qwen4_35b_a3b_has_settings_of_its_own() {
 /// GitHub #806: Qwen4-35B-A3B drafts with its own MTP head when one is named,
 /// for it or for every model, at the window and the row budget given for it.
 /// The `rtx5090` profile turns it on at 2 drafts and 8 lanes, as measured
-/// (GitHub #807), `rtxpro6000` as it does (spec #842), and `rtx-16gb` at 2 drafts and a row budget of 5, which steps
+/// (GitHub #807), `rtxpro6000` and `rtx-24gb` (GitHub #862, provisional) as
+/// it does (spec #842), and `rtx-16gb` at 2 drafts and a row budget of 5, which steps
 /// it aside from three lanes (GitHub #817); no other built-in profile does.
 #[test]
 fn qwen4_35b_a3b_drafts_with_its_own_head_when_named_or_under_the_rtx5090_profile() {
@@ -6079,7 +6136,7 @@ fn qwen4_35b_a3b_drafts_with_its_own_head_when_named_or_under_the_rtx5090_profil
             all.extend_from_slice(flags);
             config(&all).for_family(qwen4).unwrap_or_else(|e| panic!("{all:?}: {e}"))
         };
-        let measured = name == "rtx5090" || name == "rtxpro6000" || name == "rtx-16gb";
+        let measured = name == "rtx5090" || name == "rtxpro6000" || name == "rtx-24gb" || name == "rtx-16gb";
         assert_eq!(started(&[]).speculation, if measured { head(2) } else { None }, "{name}");
         assert_eq!(started(&[]).draft_rows, (name == "rtx-16gb").then_some(5), "{name}");
         assert_eq!(started(&["--spec-backend", "mtp"]).speculation, head(FLASH_NEXT_DEFAULT_DRAFT_TOKENS), "{name}");

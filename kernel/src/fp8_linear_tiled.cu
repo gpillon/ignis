@@ -29,8 +29,10 @@
 
 #include "fp8_linear_internal.cuh"
 #include "moe_common.cuh"
+#include "process_environment.h"
 
 #include <atomic>
+#include <stdexcept>
 #include <string>
 
 namespace ignis_moe {
@@ -213,6 +215,17 @@ void launch_tile(Fp8YMode mode, const __nv_bfloat16 *x, int tokens, int rows, in
 int32_t fp8_tiled_prepare(int device, bool &here) {
   here = false;
   if (device < 0 || device >= kMaxDevices) return fail("fp8_tiled_prepare: device id out of range");
+  // GitHub #862: IGNIS_SM120A_ROUTES=0 runs the portable route, as a card without this image does.
+  bool routes = true;
+  try {
+    routes = ignis::sm120a_routes();
+  } catch (const std::invalid_argument &e) {
+    return fail(std::string("fp8_tiled_prepare: ") + e.what());
+  }
+  if (!routes) {
+    g_state[device].store(2);
+    return 0;
+  }
   cudaFuncAttributes attributes{};
   if (cudaFuncGetAttributes(&attributes, fp8_mma_tiled_kernel<Tile128, kYBf16>) != cudaSuccess) {
     // No image of the route for this device (cudaErrorNoKernelImageForDevice,

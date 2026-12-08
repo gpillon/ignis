@@ -16,9 +16,10 @@
 # is torn down or fetched. `generation` (optional; ADR 0079) is the oldest GPU
 # generation an entry loads on, `ampere`, `ada` or `blackwell`, refused the
 # same way on an older card; an entry stating none loads on every generation
-# the build runs on. An NVFP4 artifact, Flash-Next, Qwen4-35B-A3B and the
-# image model state `blackwell`, and so does a trellis build of another layout
-# than the 16 GB 27B's until it is verified below it. `aliases`
+# the build runs on. An NVFP4 artifact, Flash-Next and the image model state
+# `blackwell`, and so does a trellis build of another layout than the 16 GB
+# 27B's until it is verified below it, Qwen4-35B-A3B's trellis file apart,
+# which the owner opened before its check (ADR 0079). `aliases`
 # (optional) lists the ids an entry also answers to: its family's default id,
 # or another entry's served id of its family, served by it on a card that
 # cannot load that id's own entry — how the 16 GB 27B answers to
@@ -218,24 +219,47 @@ models:
   # Qwen4-35B-A3B's trellis file (spec #796, GitHub #808): one `.ignis` file
   # (ADR 0109), its MTP head, vision tower, n-gram table and conversion record
   # parts of it, so it lists no sidecar. Its experts are trellis-coded at 3
-  # bits per weight on average, every one in VRAM on a 32 GB card; it states
-  # `blackwell`, as Flash-Next does, whose expert kernels it runs. A model's
-  # files are listed by their expert format (spec #842): the id names the
-  # format, and the family's name, `qwen4-35b-a3b`, answers with the card
-  # class's default, which this entry declares for the 32 GB class. Its file
-  # is the one the family name has always fetched. Apache 2.0, the original's.
-  # Pinned to the upload's hub commit.
+  # bits per weight on average, every one in VRAM on a 24 GB card at a
+  # context of 1,048,576 by the plan (GitHub #862). It states no generation: every kernel
+  # on its path has a route the release builds for the older cards, and the
+  # owner opened it there before a run on one verified it (ADR 0079). A
+  # model's files are listed by their expert format (spec #842): the id names
+  # the format, and the family's name, `qwen4-35b-a3b`, answers with the
+  # default of the largest card class that fits: this entry for the 24 GB
+  # class, so on every card the NVFP4 file below does not load on, below
+  # 32 GB or below Blackwell. Its file is the one the family name has always
+  # fetched, and it loads by its id wherever it did. Apache 2.0, the
+  # original's. Pinned to the upload's hub commit.
   - id: qwen4-35b-a3b-trellis-3bpw
     repo: gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis
     revision: "d3144f025312f89092fb8e43b1a87eb8016a0223"
     artifact: qwen4_35b_a3b.ignis
-    card_class: 32
-    generation: blackwell
+    card_class: 24
     aliases: [qwen4-35b-a3b]
     default: true
     license: { id: apache-2.0, url: "https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis/blob/d3144f025312f89092fb8e43b1a87eb8016a0223/LICENSE" }
     files:
       - { name: qwen4_35b_a3b.ignis, bytes: 27423106707, sha256: "4122a420f7eef61df9daee120b0be4f0a567f88e1547af2ca880bf57b748b741" }
+
+  # Qwen4-35B-A3B's NVFP4 file (spec #842, GitHub #851): the trellis file's
+  # parts byte for byte, its DFlash2 drafter a part of it, but for the routed
+  # experts, which are the published NVFP4 checkpoint's. Their kernels run on
+  # Blackwell's tensor cores with every expert in VRAM, so it states the 32 GB
+  # class and `blackwell`. It is that class's default for the family's name,
+  # which answers with it on those cards, the trellis file above on the
+  # others; for now: the owner settles it with the final numbers. Apache
+  # 2.0, the original's. Pinned to the upload's hub commit.
+  - id: qwen4-35b-a3b-nvfp4
+    repo: gpillon/Qwen4-35B-A3B-NVFP4-ignis
+    revision: "95bbd93d2c813b046d212c140ae5e76be1c0003d"
+    artifact: qwen4_35b_a3b_nvfp4.ignis
+    card_class: 32
+    generation: blackwell
+    aliases: [qwen4-35b-a3b]
+    default: true
+    license: { id: apache-2.0, url: "https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-ignis/blob/95bbd93d2c813b046d212c140ae5e76be1c0003d/LICENSE" }
+    files:
+      - { name: qwen4_35b_a3b_nvfp4.ignis, bytes: 33640189339, sha256: "881541f0d5adc76e68960352f8dca161134829512fc14e3be223e0a21ca9863d" }
 
   # The speech models (ADR 0067, spec speech/01 §6, GitHub #351): the
   # Qwen3-ASR decoder and its audio encoder as GGUFs, converted by the owner

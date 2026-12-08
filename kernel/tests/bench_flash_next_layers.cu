@@ -4,8 +4,9 @@
 // attention, on both KV formats; with a digest of every output and state byte of a fixed sequence
 // of calls, so that two builds' runs show whether a layer's bits moved. GitHub #874: also the
 // decode round's QSA half (qsa_decode.h) at 4,096 and 65,536 tokens a lane, its sized FP8 GEMVs
-// launched plainly and as programmatic dependents. GitHub #891: on Qwen4-35B-A3B, a 65,536-token
-// prompt's attention layer on hq-e8-2b, its prompt rows read as decode rows and by the rule of before.
+// launched plainly and as programmatic dependents. GitHub #891: on Qwen4-35B-A3B, prompts of 512,
+// 2,048 and 65,536 tokens, the attention layer on hq-e8-2b, its prompt rows read as decode rows (a
+// dense chunk on attend_prompt's Dense form, and on its PerRow form) and by the rule of before.
 //   ignis_kernel_flash_next_layers_bench [flash-next|qwen4-35b-a3b] [replays]
 
 #include "flash_next/gdn.h"
@@ -415,15 +416,17 @@ void qsa_half(const Model &m, int replays, cudaStream_t stream, int32_t context)
   ignis_fp8_linear_set_dependent(1);
   side.destroy();
 }
-// GitHub #891: a 65,536-token prompt's attention layer on hq-e8-2b, in 32 chunks of 2,048 rows (the
-// first dense, the rest listed: the first 64 positions, the last 48 and the rest spread over the
-// selection's width), each chunk timed with its rows read as decode rows
-// (sparse::set_prompt_reads_as_decode on) and by the rule of before (off), alternated: the layer's
-// qsa::run, and its attention alone (the hq rows' decode, the append, attend), the two forms alternated
-// kPromptPasses times: the sums over the chunks of each form's median.
+// GitHub #891: a prompt's attention layer on hq-e8-2b -- 512 tokens in one dense chunk, and 65,536 in
+// 32 chunks of 2,048 rows (the first dense, a 2,048-token prompt's, the rest listed: the first 64
+// positions, the last 48 and the rest spread over the selection's width) -- each call timed in three
+// forms, alternated kPromptPasses times: by the rule of before (sparse::set_prompt_reads_as_decode
+// off), its rows read as decode rows with a dense chunk on attend_prompt's PerRow form (#891's route)
+// and on its Dense form (sparse::set_dense_prompt_form). Each form's medians: the layer's qsa::run,
+// its attention alone (the hq rows' decode, the append, attend) and that decode and append alone; a
+// chunked prompt's, their sums over the chunks.
 constexpr int32_t kPromptChunk = 2048;
 constexpr int32_t kPromptTokens = 65536;
-constexpr int kPromptPasses = 5;  // each chunk's two forms alternated; the median of each form's passes
+constexpr int kPromptPasses = 5;  // each call's forms alternated; the median of each form's passes
 
 std::vector<int32_t> spread_list(int32_t at) {
   std::vector<int32_t> list;
@@ -508,16 +511,24 @@ void qsa_prompt(const Model &m, int replays, cudaStream_t stream) {
   src.fresh_k = dk->as<__nv_bfloat16>();
   src.fresh_v = dv->as<__nv_bfloat16>();
 
+  // The three forms of a prompt call's attention: 0.11.3's rule (its rows read the call's keys plain, the
+  // window before it and the codec past it; a dense chunk on S2's dense kernel), #891's (read as decode
+  // rows; a dense chunk on attend_prompt's PerRow form) and its dense chunk on the Dense form.
+  enum Form { kRuleOfBefore = 0, kPerRow = 1, kDense = 2, kForms = 3 };
+  const auto set_form = [](int f) {
+    sparse::set_prompt_reads_as_decode(f != kRuleOfBefore);
+    sparse::set_dense_prompt_form(f == kPerRow ? sparse::PromptForm::PerRow : sparse::PromptForm::Dense);
+  };
   fn::Batch batch;
   batch.lanes = 1;
-  batch.tokens = kPromptChunk;
   batch.slots = slots.as<int32_t>();
   batch.positions = positions.as<int32_t>();
   fn::Selection selection;
   selection.tokens = sel_tokens.as<int32_t>();
   selection.counts = sel_counts.as<int32_t>();
   const auto layer = [&] { FN_RC(qsa::run(g, kv, rope, w, batch, x.p, selection, y.p, arena, stream)); };
-  const auto attention = [&](bool as_decode) {
+  // The attention alone (the hq rows' decode, the append, attend), or its decode and append alone.
+  const auto attention = [&](int f, bool attend) {
     const auto ok = [](const char *st) {
       if (st != nullptr) {
         std::fprintf(stderr, "FATAL: %s\n", st);
@@ -526,32 +537,37 @@ void qsa_prompt(const Model &m, int replays, cudaStream_t stream) {
     };
     const auto *qp = dq->as<__nv_bfloat16>();
     auto *o = out.as<__nv_bfloat16>();
-    if (as_decode) {
+    if (f != kRuleOfBefore) {
       sparse::PromptRows rows;
       ok(sparse::decode_prompt_window_hq(g, src, batch, rows_k.as<__nv_bfloat16>(), rows_v.as<__nv_bfloat16>(), &rows,
                                          stream));
       ok(qsa::append(g, kv, batch, src.fresh_k, src.fresh_v, stream));
       ok(sparse::decode_prompt_far_hq(g, src, batch, rows, stream));
-      ok(sparse::attend_prompt(g, rows, batch, qp, selection, o, stream));
+      if (attend) ok(sparse::attend_prompt(g, rows, batch, qp, selection, o, stream));
     } else {
       sparse::KvSource source;
       ok(sparse::decode_visible_hq(g, src, batch, rows_k.as<__nv_bfloat16>(), rows_v.as<__nv_bfloat16>(), &source,
                                    stream));
       ok(qsa::append(g, kv, batch, src.fresh_k, src.fresh_v, stream));
-      ok(selection.dense ? qsa::attend_dense(g, source, kv.slots, batch, qp, o, stream)
-                         : sparse::attend(g, source, batch, qp, selection, o, nullptr, stream));
+      if (attend) {
+        ok(selection.dense ? qsa::attend_dense(g, source, kv.slots, batch, qp, o, stream)
+                           : sparse::attend(g, source, batch, qp, selection, o, nullptr, stream));
+      }
     }
   };
-  double layer_us[2] = {0.0, 0.0}, attention_us[2] = {0.0, 0.0}, dense_layer_us[2] = {0.0, 0.0},
-         dense_attention_us[2] = {0.0, 0.0};
-  for (int32_t first = 0; first < kPromptTokens; first += kPromptChunk) {
-    const int32_t end = first + kPromptChunk;
+  // One call of `tokens` rows at `first`, its forms alternated kPromptPasses times: each form's medians
+  // of the layer, the attention alone and its decode and append alone.
+  struct Times {
+    double layer[kForms] = {}, attention[kForms] = {}, decode[kForms] = {};
+  };
+  const auto call = [&](int32_t first, int32_t tokens) {
+    batch.tokens = tokens;
+    batch.max_visible = first + tokens;
     upload(positions, std::vector<int32_t>{first});
-    batch.max_visible = end;
-    selection.dense = end <= kWidth;
+    selection.dense = batch.max_visible <= kWidth;
     if (!selection.dense) {
-      std::vector<int32_t> tok(static_cast<std::size_t>(kPromptChunk) * kWidth, -1), counts(kPromptChunk);
-      for (int r = 0; r < kPromptChunk; ++r) {
+      std::vector<int32_t> tok(static_cast<std::size_t>(tokens) * kWidth, -1), counts(tokens);
+      for (int r = 0; r < tokens; ++r) {
         const std::vector<int32_t> list = spread_list(first + r);
         counts[r] = static_cast<int32_t>(list.size());
         std::copy(list.begin(), list.end(), tok.begin() + static_cast<std::size_t>(r) * kWidth);
@@ -560,35 +576,52 @@ void qsa_prompt(const Model &m, int replays, cudaStream_t stream) {
       upload(sel_counts, counts);
     }
     MOE_CUDA(cudaDeviceSynchronize());
-    std::vector<double> l[2], a[2];
+    std::vector<double> l[kForms], a[kForms], d[kForms];
     for (int pass = 0; pass < kPromptPasses; ++pass) {
-      for (const int as_decode : {1, 0}) {
-        sparse::set_prompt_reads_as_decode(as_decode != 0);
-        l[as_decode].push_back(time_us(replays, stream, layer));
-        a[as_decode].push_back(time_us(replays, stream, [&] { attention(as_decode != 0); }));
+      for (const int f : {kDense, kPerRow, kRuleOfBefore}) {
+        set_form(f);
+        l[f].push_back(time_us(replays, stream, layer));
+        a[f].push_back(time_us(replays, stream, [&] { attention(f, true); }));
+        d[f].push_back(time_us(replays, stream, [&] { attention(f, false); }));
       }
     }
-    for (const int as_decode : {0, 1}) {
-      layer_us[as_decode] += median(l[as_decode]);
-      attention_us[as_decode] += median(a[as_decode]);
-      if (selection.dense) {
-        dense_layer_us[as_decode] += median(l[as_decode]);
-        dense_attention_us[as_decode] += median(a[as_decode]);
-      }
+    Times t;
+    for (int f = 0; f < kForms; ++f) {
+      t.layer[f] = median(l[f]);
+      t.attention[f] = median(a[f]);
+      t.decode[f] = median(d[f]);
+    }
+    return t;
+  };
+  const auto delta = [](double before, double after) { return 100.0 * (after - before) / before; };
+  const auto report = [&](const char *what, const Times &t, double unit, const char *units) {
+    std::printf("  qsa prompt %s, hq-e8-2b: layer %9.2f %s 0.11.3's rule, %9.2f #891 per row (%+.2f%%), %9.2f dense "
+                "(%+.2f%%)\n",
+                what, t.layer[kRuleOfBefore] / unit, units, t.layer[kPerRow] / unit,
+                delta(t.layer[kRuleOfBefore], t.layer[kPerRow]), t.layer[kDense] / unit,
+                delta(t.layer[kRuleOfBefore], t.layer[kDense]));
+    std::printf("  qsa prompt %s, hq-e8-2b: attention %9.2f %s 0.11.3's rule, %9.2f #891 per row (%+.2f%%), %9.2f "
+                "dense (%+.2f%%); its decode and append %9.2f %s 0.11.3's rule, %9.2f read as decode rows\n",
+                what, t.attention[kRuleOfBefore] / unit, units, t.attention[kPerRow] / unit,
+                delta(t.attention[kRuleOfBefore], t.attention[kPerRow]), t.attention[kDense] / unit,
+                delta(t.attention[kRuleOfBefore], t.attention[kDense]), t.decode[kRuleOfBefore] / unit, units,
+                t.decode[kDense] / unit);
+  };
+  // A 512-token prompt, one dense chunk.
+  report("of 512 tokens (one dense chunk)", call(0, 512), 1.0, "us");
+  // A 65,536-token prompt in 32 chunks of 2,048: its first chunk is a 2,048-token prompt's one dense chunk.
+  Times total;
+  for (int32_t first = 0; first < kPromptTokens; first += kPromptChunk) {
+    const Times t = call(first, kPromptChunk);
+    if (first == 0) report("of 2048 tokens (one dense chunk)", t, 1.0, "us");
+    for (int f = 0; f < kForms; ++f) {
+      total.layer[f] += t.layer[f];
+      total.attention[f] += t.attention[f];
+      total.decode[f] += t.decode[f];
     }
   }
-  sparse::set_prompt_reads_as_decode(true);
-  const auto delta = [](const double *us) { return 100.0 * (us[1] - us[0]) / us[0]; };
-  std::printf("  qsa prompt %d tokens in chunks of %d, hq-e8-2b: layer %9.2f ms before, %9.2f ms read as decode "
-              "(%+.2f%%)\n",
-              kPromptTokens, kPromptChunk, layer_us[0] / 1000, layer_us[1] / 1000, delta(layer_us));
-  std::printf("  qsa prompt %d tokens in chunks of %d, hq-e8-2b: attention %9.2f ms before, %9.2f ms read as decode "
-              "(%+.2f%%)\n",
-              kPromptTokens, kPromptChunk, attention_us[0] / 1000, attention_us[1] / 1000, delta(attention_us));
-  std::printf("  qsa prompt, its first chunk (dense): layer %9.2f us before, %9.2f us read as decode (%+.2f%%); "
-              "attention %9.2f us before, %9.2f us (%+.2f%%)\n",
-              dense_layer_us[0], dense_layer_us[1], delta(dense_layer_us), dense_attention_us[0], dense_attention_us[1],
-              delta(dense_attention_us));
+  report("of 65536 tokens in chunks of 2048", total, 1000.0, "ms");
+  set_form(kDense);
 }
 
 }  // namespace

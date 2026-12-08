@@ -50,7 +50,8 @@ trellis). It is read from the artifact, never configured. See
 **Alias.** A second id a catalog entry answers to, within its own model family
 and only on a card it loads on: on a 16 GB card or an RTX 3090,
 `qwen3.8-27b-16g` answers to `qwen3.8-27b`, and on a 12 GB card,
-`qwen3.8-27b-12g`; where both fit, the entry of the larger class answers. See
+`qwen3.8-27b-12g`; where both fit, the entry of the larger class answers, and
+within one class the *class default*. See
 [Get a model](../guides/models.md).
 
 **Card.** The GPU ignis runs on. The built-in profiles are written for the
@@ -63,8 +64,8 @@ one a catalog entry loads on. An entry above the card is refused before anything
 is unloaded or fetched. See [models and artifacts](../concepts/models-and-artifacts.md)
 and [profiles](../concepts/profiles.md).
 
-**Catalog.** The models the server knows how to fetch: fourteen entries built
-into the binary, ten text and image models, three speech
+**Catalog.** The models the server knows how to fetch: sixteen entries built
+into the binary from 0.12.0, twelve text and image models, three speech
 models and a diarizer,
 pinned file by file, plus any an operator adds. See
 [models and artifacts](../concepts/models-and-artifacts.md) and
@@ -76,6 +77,11 @@ pinned file by file, plus any an operator adds. See
 (`--model-prefill-chunk`; the *solo width* while no lane decodes). Decode
 rounds run between chunks. See
 [how ignis serves a request](../concepts/how-ignis-serves.md).
+
+**Class default.** From 0.12.0, the one catalog entry of a card class that
+states `default: true` among the entries of that class answering to one id:
+the file a *family name* loads on a card of the class. See
+[operator catalog](../guides/operator-catalog.md).
 
 **Committed run.** The tokens a verify round emits for one lane: the anchor plus
 the accepted drafts, between 1 and the draft count plus one. The first round
@@ -158,6 +164,13 @@ shape of a DFlash2 load past 7 drafts, on the *base shape*'s buffers. See
 **Family.** The architecture an artifact runs as (Qwen3.8-27B, Qwen3.8-Flash-Next,
 Qwen-Image-2.1), read from the artifact's header. Several artifacts can share one
 family. See [models and artifacts](../concepts/models-and-artifacts.md).
+
+**Family name.** From 0.12.0, a model's own id that no catalog entry has, which
+each of its files answers to: `qwen4-35b-a3b` loads the card's *class
+default*, the NVFP4 file on a 32 GB Blackwell card and the trellis file on any
+other card of 24 GB or more, and a request naming it is served by whichever of
+its files is loaded. See
+[Qwen4-35B-A3B](../concepts/models-and-artifacts.md#qwen4-35b-a3b).
 
 **Field.** One setting, named the same as a flag, an `IGNIS_*` variable and a file
 key. See [configuration](../configuration/index.md).
@@ -397,8 +410,9 @@ shape. See
 `qwen38flashnext` for Flash-Next. A value in a scope wins over the general one
 for that family. See [configuration](../configuration/index.md).
 
-**Served id.** The name a client puts in `model` and `GET /v1/models` reports. It
-tells artifacts of one family apart. See
+**Served id.** The name a client puts in `model` and `GET /v1/models` reports:
+the id of the catalog entry that loaded, whichever id named it (an *alias* or a
+*family name*). It tells artifacts of one family apart. See
 [models and artifacts](../concepts/models-and-artifacts.md).
 
 **Sidecar.** The file beside an artifact (`.graft.json` or `.conversion.json`) that

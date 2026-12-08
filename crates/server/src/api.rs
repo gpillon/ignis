@@ -661,17 +661,24 @@ pub(crate) fn check_served_kind(server: &Server, route: ModelKind, model: Option
 /// anything else reads the request's `model`: the kind check, the implicit
 /// switch and the engine's own model check all see the id the request is
 /// served under, and the answer names it. Each route words the refusal its
-/// own way: [`refused_on_card`] on all but `/v1/decide`.
+/// own way: [`refused_on_card`] on all but `/v1/decide`. Spec #842: a family's
+/// name (`qwen4-35b-a3b`) is the loaded model's when that model is one of
+/// the entries answering to it, whichever is the card's default: a server
+/// started on one of a model's files by its id keeps serving it.
 pub(crate) fn model_on_this_card(server: &Server, model: Option<String>) -> Result<Option<String>, crate::download::CardRefusal> {
     let Some(model) = model else {
         return Ok(None);
     };
     let named = split_model_lane(Some(model.clone())).0.unwrap_or_default();
-    let Some(switcher) = server.switcher.as_ref().filter(|_| !named.is_empty() && named != server.active().model_id()) else {
+    let active = server.active().model_id();
+    let Some(switcher) = server.switcher.as_ref().filter(|_| !named.is_empty() && named != active) else {
         return Ok(Some(model));
     };
     // What follows the id: `@<lane>`, or nothing.
     let tag = &model[named.len()..];
+    if switcher.catalog().is_some_and(|catalog| catalog.catalog.answers_to_family_name(&active, &named)) {
+        return Ok(Some(format!("{active}{tag}")));
+    }
     Ok(Some(match switcher.on_this_card(&named)? {
         Some(served) => format!("{served}{tag}"),
         None => model,
@@ -855,8 +862,8 @@ async fn cors_preflight() -> StatusCode {
 /// nothing its preflight did not allow. A browser there reads no response
 /// header outside the CORS safelist unless it is exposed: so the ones the
 /// server sets are, `ignis-stopped-by` (an answer its deadline cut, ADR
-/// 0058), `ignis-model-status` (`/v1/config`) and `Retry-After` (a full
-/// engine, a load, a switch).
+/// 0058), `ignis-model-status` and `ignis-model-adapted` (`/v1/config`) and
+/// `Retry-After` (a full engine, a load, a switch).
 async fn cors_headers(req: Request, next: Next) -> Response {
     let mut res = next.run(req).await;
     let headers = res.headers_mut();
@@ -871,7 +878,7 @@ async fn cors_headers(req: Request, next: Next) -> Response {
     );
     headers.insert(
         "Access-Control-Expose-Headers",
-        HeaderValue::from_static("ignis-stopped-by, ignis-model-status, Retry-After"),
+        HeaderValue::from_static("ignis-stopped-by, ignis-model-status, ignis-model-adapted, Retry-After"),
     );
     res
 }

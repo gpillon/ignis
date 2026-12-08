@@ -77,6 +77,8 @@ const ABLITERATED_12G: &str = "qwen3.8-27b-abliterated-12g";
 /// Qwen4-35B-A3B's served id (GitHub #808): a 32 GB Blackwell entry, as
 /// Flash-Next's, that no entry answers for on a smaller or an older card.
 const QWEN4: &str = "qwen4-35b-a3b-trellis-3bpw";
+/// Its NVFP4 file, the family name's default on a 32 GB Blackwell card (spec #842).
+const QWEN4_NVFP4: &str = "qwen4-35b-a3b-nvfp4";
 /// The catalog's CPU models: the three speech entries and the diarizer.
 const CPU_MODELS: [&str; 4] = ["qwen3-asr-1.7b", "qwen3-asr-1.7b-q8", "qwen3-asr-0.6b", "nemotron-3-diarization"];
 
@@ -450,6 +452,49 @@ async fn on_a_32gb_card_or_an_unknown_one_nothing_changes() {
 /// the uncensored variant's (ADR 0064), saying which entry serves a request
 /// naming it — and `GET /v1/models/catalog` says the same of every row, none
 /// of them switchable.
+/// Spec #842: a request naming the family's name, `qwen4-35b-a3b`, is
+/// served by the loaded model when that model is one of the family's files,
+/// the trellis one started by its id included, with no switch to the card's
+/// default, on the chat, responses, socket and counting routes alike; the
+/// answer names the loaded file. From another model it switches to the
+/// card's default, the NVFP4 file.
+#[tokio::test]
+async fn a_family_name_is_served_by_the_loaded_model_when_it_is_one_of_the_familys_files() {
+    let qwen4_loader = || {
+        let loader = MockLoader::new();
+        loader.header(QWEN4, ModelFamily::Qwen4_35bA3b);
+        loader.header(QWEN4_NVFP4, ModelFamily::Qwen4_35bA3b);
+        loader
+    };
+    for loaded in [QWEN4, QWEN4_NVFP4] {
+        let loader = qwen4_loader();
+        let server = server_on(&loader, loaded, Some(rtx_5090()), &format!("family-name-{loaded}"));
+        let app = server.app();
+        for model in ["qwen4-35b-a3b", "qwen4-35b-a3b@agent"] {
+            let (status, completion) = send(&app, Method::POST, "/v1/chat/completions", Some(chat(model))).await;
+            assert_eq!(status, StatusCode::OK, "{loaded}, {model}: {completion}");
+            assert_eq!(completion["model"], loaded, "{model}");
+        }
+        let (status, answered) = send(&app, Method::POST, "/v1/responses", Some(response_body("qwen4-35b-a3b"))).await;
+        assert_eq!((status, answered["model"].as_str()), (StatusCode::OK, Some(loaded)), "{answered}");
+        let (_live, events) = over_the_socket(&server, "qwen4-35b-a3b").await;
+        let last = events.last().expect("a terminal event");
+        assert_eq!(last["response"]["model"], loaded, "{last}");
+        let counting = json!({ "model": "qwen4-35b-a3b", "messages": [{ "role": "user", "content": "count me" }] });
+        let (status, counted) = send(&app, Method::POST, "/v1/tokenize", Some(counting)).await;
+        assert_eq!(status, StatusCode::OK, "{counted}");
+        assert!(loader.loads().is_empty(), "{loaded}: served by the loaded model, no switch: {:?}", loader.loads());
+        assert_eq!(server.active().model_id(), loaded);
+    }
+    let loader = qwen4_loader();
+    let server = server_on(&loader, SIXTEEN, Some(rtx_5090()), "family-name-other");
+    let app = server.app();
+    let (status, completion) = send(&app, Method::POST, "/v1/chat/completions", Some(chat("qwen4-35b-a3b"))).await;
+    assert_eq!(status, StatusCode::OK, "{completion}");
+    assert_eq!(completion["model"], QWEN4_NVFP4, "{completion}");
+    assert_eq!(loader.loads(), [QWEN4_NVFP4]);
+}
+
 #[tokio::test]
 async fn the_model_lists_mark_entries_above_the_card_class_unavailable_with_the_reason() {
     let loader = MockLoader::new();
@@ -461,21 +506,22 @@ async fn the_model_lists_mark_entries_above_the_card_class_unavailable_with_the_
         models["data"].as_array().unwrap().iter().map(|entry| (entry["id"].as_str().unwrap(), entry["available"].as_bool().unwrap())).collect();
     assert_eq!(
         listed,
-        [(SIXTEEN, true), (DEFAULT_27B, false), (ABLITERATED, false), (FLASH_NEXT, false), (IMAGE, false), (ABLITERATED_16G, true), (SWIFT, false), (SWIFT_16G, true), (TWELVE, true), (ABLITERATED_12G, true), (QWEN4, false)],
+        [(SIXTEEN, true), (DEFAULT_27B, false), (ABLITERATED, false), (FLASH_NEXT, false), (IMAGE, false), (ABLITERATED_16G, true), (SWIFT, false), (SWIFT_16G, true), (TWELVE, true), (ABLITERATED_12G, true), (QWEN4, false), (QWEN4_NVFP4, false)],
         "the entries it lists today, each marked: {models}"
     );
     let reason = |id: &str| -> String {
         let entry = models["data"].as_array().unwrap().iter().find(|entry| entry["id"] == id).unwrap();
         entry["reason"].as_str().unwrap_or_default().to_owned()
     };
-    for id in [DEFAULT_27B, ABLITERATED, FLASH_NEXT, IMAGE, SWIFT, QWEN4] {
+    for id in [DEFAULT_27B, ABLITERATED, FLASH_NEXT, IMAGE, SWIFT, QWEN4_NVFP4] {
         let reason = reason(id);
         assert!(reason.contains(id) && reason.contains("32 GB") && reason.contains("16 GB"), "{id}: {reason}");
     }
+    assert!(reason(QWEN4).contains("a 24 GB card or larger") && reason(QWEN4).contains("16 GB"), "GitHub #862: {}", reason(QWEN4));
     assert!(reason(DEFAULT_27B).contains(&format!("served by {SIXTEEN}")), "{}", reason(DEFAULT_27B));
     assert!(reason(ABLITERATED).contains(&format!("served by {ABLITERATED_16G}")), "{}", reason(ABLITERATED));
     assert!(!reason(FLASH_NEXT).contains("served by"), "{}", reason(FLASH_NEXT));
-    assert!(!reason(QWEN4).contains("served by"), "{}", reason(QWEN4));
+    assert!(!reason(QWEN4).contains("served by") && !reason(QWEN4_NVFP4).contains("served by"), "{} / {}", reason(QWEN4), reason(QWEN4_NVFP4));
     assert!(models["data"][0].get("reason").is_none(), "{models}");
 
     let (status, catalog) = send(&app, Method::GET, "/v1/models/catalog", None).await;
@@ -953,17 +999,18 @@ async fn on_an_rtx_3090_or_4090_the_27bs_ids_are_served_by_their_16gb_builds_and
             models["data"].as_array().unwrap().iter().map(|entry| (entry["id"].as_str().unwrap(), entry["available"].as_bool().unwrap())).collect();
         assert_eq!(
             listed,
-            [(SIXTEEN, true), (DEFAULT_27B, false), (ABLITERATED, false), (FLASH_NEXT, false), (IMAGE, false), (ABLITERATED_16G, true), (SWIFT, false), (SWIFT_16G, true), (TWELVE, true), (ABLITERATED_12G, true), (QWEN4, false)],
+            [(SIXTEEN, true), (DEFAULT_27B, false), (ABLITERATED, false), (FLASH_NEXT, false), (IMAGE, false), (ABLITERATED_16G, true), (SWIFT, false), (SWIFT_16G, true), (TWELVE, true), (ABLITERATED_12G, true), (QWEN4, true), (QWEN4_NVFP4, false)],
             "{tag}: {models}"
         );
         let reason = |id: &str| -> String {
             let entry = models["data"].as_array().unwrap().iter().find(|entry| entry["id"] == id).unwrap();
             entry["reason"].as_str().unwrap_or_default().to_owned()
         };
-        for id in [DEFAULT_27B, ABLITERATED, FLASH_NEXT, IMAGE, SWIFT, QWEN4] {
+        for id in [DEFAULT_27B, ABLITERATED, FLASH_NEXT, IMAGE, SWIFT, QWEN4_NVFP4] {
             let reason = reason(id);
             assert!(reason.contains(id) && reason.contains("Blackwell generation") && reason.contains(&format!("of the {generation} generation")), "{id}: {reason}");
         }
+        assert_eq!(reason(QWEN4), "", "GitHub #862: it loads here");
         assert!(reason(DEFAULT_27B).ends_with(&format!("served by {SIXTEEN}")), "{}", reason(DEFAULT_27B));
         assert!(reason(ABLITERATED).ends_with(&format!("served by {ABLITERATED_16G}")), "{}", reason(ABLITERATED));
         assert!(reason(SWIFT).ends_with(&format!("served by {SWIFT_16G}")), "{}", reason(SWIFT));
@@ -972,7 +1019,7 @@ async fn on_an_rtx_3090_or_4090_the_27bs_ids_are_served_by_their_16gb_builds_and
         let (_, catalog) = send(&app, Method::GET, "/v1/models/catalog", None).await;
         for row in catalog["data"].as_array().unwrap() {
             let id = row["id"].as_str().unwrap();
-            let fits = id == SIXTEEN || id == ABLITERATED_16G || id == SWIFT_16G || id == TWELVE || id == ABLITERATED_12G || CPU_MODELS.contains(&id);
+            let fits = id == SIXTEEN || id == ABLITERATED_16G || id == SWIFT_16G || id == TWELVE || id == ABLITERATED_12G || id == QWEN4 || CPU_MODELS.contains(&id);
             assert_eq!((row["available"].as_bool(), row.get("reason").is_some()), (Some(fits), !fits), "{tag}: {row}");
             if !fits {
                 assert_eq!(row["switchable"], false, "{row}");
@@ -1115,7 +1162,7 @@ async fn on_a_12gb_card_the_lists_name_the_entry_that_answers_to_the_27bs_id() {
             models["data"].as_array().unwrap().iter().map(|entry| (entry["id"].as_str().unwrap(), entry["available"].as_bool().unwrap())).collect();
         assert_eq!(
             listed,
-            [(TWELVE, true), (DEFAULT_27B, false), (ABLITERATED, false), (FLASH_NEXT, false), (IMAGE, false), (SIXTEEN, false), (ABLITERATED_16G, false), (SWIFT, false), (SWIFT_16G, false), (ABLITERATED_12G, true), (QWEN4, false)],
+            [(TWELVE, true), (DEFAULT_27B, false), (ABLITERATED, false), (FLASH_NEXT, false), (IMAGE, false), (SIXTEEN, false), (ABLITERATED_16G, false), (SWIFT, false), (SWIFT_16G, false), (ABLITERATED_12G, true), (QWEN4, false), (QWEN4_NVFP4, false)],
             "{tag}: {models}"
         );
         let reason = |id: &str| -> String {
@@ -1126,7 +1173,12 @@ async fn on_a_12gb_card_the_lists_name_the_entry_that_answers_to_the_27bs_id() {
         for id in [SIXTEEN, ABLITERATED_16G, SWIFT_16G] {
             assert_eq!(reason(id), format!("{id} needs a 16 GB card or larger (its catalog entry's card_class), and this card is of the 12 GB class"), "{tag}");
         }
-        assert!(reason(QWEN4).starts_with(QWEN4) && reason(QWEN4).contains("a 32 GB card or larger") && !reason(QWEN4).contains("served by"), "{tag}: {}", reason(QWEN4));
+        assert!(reason(QWEN4).starts_with(QWEN4) && reason(QWEN4).contains("a 24 GB card or larger") && !reason(QWEN4).contains("served by"), "{tag}: {}", reason(QWEN4));
+        assert!(
+            reason(QWEN4_NVFP4).starts_with(QWEN4_NVFP4) && reason(QWEN4_NVFP4).contains("a 32 GB card or larger") && !reason(QWEN4_NVFP4).contains("served by"),
+            "{tag}: {}",
+            reason(QWEN4_NVFP4)
+        );
 
         let (_, catalog) = send(&app, Method::GET, "/v1/models/catalog", None).await;
         for row in catalog["data"].as_array().unwrap() {

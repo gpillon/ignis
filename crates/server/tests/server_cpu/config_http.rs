@@ -193,6 +193,36 @@ async fn get_names_what_an_expert_models_load_made_of_its_context() {
     assert_eq!((&plan["context_priority_ignored"], &plan["adapted"]), (&json!("model.max_context"), &json!("")), "{document}");
 }
 
+/// #843: the configuration keeps the values configured, and the
+/// adaptations the load took to fit, the context an expert model lowered to
+/// hold every expert among them, are named beside it: the
+/// `ignis-model-adapted` header, as `GET /v1/models`' `adapted` spells them,
+/// on the JSON answer and the YAML one, which a browser on another origin
+/// reads too. A load that adapted nothing sends no such header.
+#[tokio::test]
+async fn get_config_names_the_adapted_context_beside_the_configured_one() {
+    let loader = MockLoader::new();
+    let server = server_on(&loader, started(&[]));
+    let app = server.app();
+    let (status, headers, configured) = send_with_headers(&app, Method::GET, "/v1/config", None).await;
+    assert_eq!(status, StatusCode::OK, "{configured}");
+    assert!(headers.get("ignis-model-adapted").is_none(), "nothing adapted: {headers:?}");
+
+    let context = "max_context 1048576 -> 917504 (adapt_context_step 65536, every expert in VRAM)";
+    server.update_active(|model| model.adapted = context.to_owned());
+    let (status, headers, document) = send_with_headers(&app, Method::GET, "/v1/config", None).await;
+    assert_eq!(status, StatusCode::OK, "{document}");
+    assert_eq!(headers["ignis-model-adapted"], context);
+    assert_eq!(document, configured, "the values configured, as they were");
+    assert!(document["model"].get("max_context").is_some(), "the configured context is there: {document}");
+    let (status, headers, yaml) = send_with_headers(&app, Method::GET, "/v1/config?format=yaml", None).await;
+    assert_eq!(status, StatusCode::OK, "{yaml}");
+    assert_eq!(headers["ignis-model-adapted"], context);
+    assert_eq!(Format::Yaml.read(yaml.as_str().expect("the YAML text")).unwrap(), configured, "the same configuration");
+    let exposed = headers["access-control-expose-headers"].to_str().unwrap().to_ascii_lowercase();
+    assert!(exposed.split(',').any(|header| header.trim() == "ignis-model-adapted"), "{exposed}");
+}
+
 #[tokio::test]
 async fn a_server_without_a_config_answers_501() {
     let loader = MockLoader::new();

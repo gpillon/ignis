@@ -577,16 +577,23 @@ int32_t fn_moe_experts_decode(const void *x, uint32_t rows, const int32_t *ids, 
 
 // GitHub #846: the routed experts of a call on the kernel entries of its slot table's expert
 // format (ignis_moe.h's IGNIS_MOE_FORMAT_*), chosen here on the host, each slot's K read on the
-// device: trellis's decode route (fn_moe_experts_decode) when `decode`, else its prefill route. A
-// format this build has no entries for never reaches it, its load refused by
+// device: trellis's decode route (fn_moe_experts_decode) when `decode`, else its prefill route;
+// NVFP4's tensor-core entries the same way, ignis_moe_nvfp4_experts_decode_mma (GitHub #849) in
+// launches of workspace.decode_tokens rows too and ignis_moe_nvfp4_experts_prefill_mma (GitHub
+// #848) with its prompt rows quantized by the layer's activation `scales` (NULL for a trellis
+// table).
+// A format this build has no entries for never reaches it, its load refused by
 // fn_expert_format_refusal. 0, or -1 with ignis_moe_last_error().
 int32_t fn_moe_experts(uint32_t format, bool decode, const void *x, uint32_t rows, const int32_t *ids,
-                       const float *weights, const ignis_moe_slot *slots, const ignis_moe_workspace &workspace,
-                       int64_t *acc, cudaStream_t stream);
+                       const float *weights, const ignis_moe_slot *slots, const ignis_moe_nvfp4_scales *scales,
+                       const ignis_moe_workspace &workspace, int64_t *acc, cudaStream_t stream);
 
-// "" when this build has the expert kernel entries of `format`, else why `table` (its slot
-// table's name) cannot run, by the format's name.
-std::string fn_expert_format_refusal(const char *table, uint32_t format);
+// "" when this build runs `table` (its slot table's name; `routed` for the routed experts', else
+// the MTP head's) in `format` on a model of `geometry`, else why not, by the format's name: NVFP4
+// runs the routed experts of Qwen4-35B-A3B only, and only with every layer's
+// `activation_scales`.
+std::string fn_expert_format_refusal(const char *table, uint32_t format, bool routed,
+                                     const ignis_moe_geometry &geometry, bool activation_scales);
 
 // ---------------------------------------------------------------------------
 // Expert residency (spec 03, resid) is a leaf object of its own, declared in

@@ -450,7 +450,7 @@ fn capacity(study: &Study, cache_bytes: u64, lanes: u32) -> ([u32; KClass::COUNT
         min_slots: min_slots_per_class(lanes, TOP_K as u32, DEFAULT_PREFETCH_WIDTH as u32),
     })
     .expect("plan");
-    println!("plan at {cache_bytes} B, {lanes} lane(s): {plan}");
+    println!("plan at {cache_bytes} B, {lanes} lane(s): {plan:?}");
     (plan.capacity(), plan.pooled_bytes())
 }
 

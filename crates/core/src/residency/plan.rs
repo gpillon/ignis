@@ -566,30 +566,9 @@ pub struct ExpertCachePlan {
     /// The cache is below the request's floor, planned only because the
     /// operator allowed it (`--vram-allow-expert-cache-below-floor`).
     pub below_floor: bool,
-    /// The catalog's classes, which the plan line names.
+    /// The catalog's classes, which the load's per-class lines name
+    /// (`ignis.runtime.flash_next_pinned_experts`).
     pub classes: ClassSet,
-}
-
-impl std::fmt::Display for ExpertCachePlan {
-    /// The plan lines as the load prints them, the cache beside its expected
-    /// hit rate.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "expert_cache {} bytes (expected hit rate {:.1}% from calibration rates alone, \
-             before locality; slots",
-            self.cache_bytes,
-            self.expected_hit_rate * 100.0
-        )?;
-        for &class in self.classes.classes() {
-            write!(f, " {} {}", class.as_str(), self.pools[class.index()].slots)?;
-        }
-        write!(
-            f,
-            "), prefill_staging {} bytes, residency_tables {} bytes",
-            self.staging_ring_bytes, self.table_bytes
-        )
-    }
 }
 
 impl ExpertCachePlan {
@@ -943,6 +922,22 @@ pub fn prefill_staging_ring_bytes(catalog: &ExpertCatalog) -> u64 {
 /// projection has its slot, there is no host pool, and no step misses.
 pub fn holds_every_expert(catalog: &ExpertCatalog, cache_bytes: u64) -> bool {
     cache_bytes >= catalog.total_bytes()
+}
+
+/// GitHub #847: why a residency of `catalog` with an expert cache of
+/// `cache_bytes` is refused, by the bytes it misses: its experts are NVFP4
+/// and the cache does not hold every one. NVFP4 experts load device-only
+/// (ADR 0054): no route stages one from host RAM yet, as trellis's do.
+pub fn offloaded_nvfp4_refusal(catalog: &ExpertCatalog, cache_bytes: u64) -> Result<(), String> {
+    if catalog.class_set() != ClassSet::Nvfp4 || holds_every_expert(catalog, cache_bytes) {
+        return Ok(());
+    }
+    let total = catalog.total_bytes();
+    Err(format!(
+        "the routed experts are NVFP4, which load with every expert in VRAM: an expert cache of {cache_bytes} bytes \
+         is {} bytes short of their {total}",
+        total - cache_bytes
+    ))
 }
 
 /// The prefill staging ring a residency with an expert cache of

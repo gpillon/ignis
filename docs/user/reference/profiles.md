@@ -67,14 +67,20 @@ A profile follows the card's memory, not its generation, and what a card loads f
 | Field | Model | Value |
 |---|---|---|
 | [`model.max_context`](configuration.md#modelmax_context) | Qwen3.8-27B | `1048576` |
+| [`model.max_context`](configuration.md#modelmax_context) | Qwen4-35B-A3B | `1048576` |
 | [`model.prefill_chunk`](configuration.md#modelprefill_chunk) | Qwen3.8-27B | `2048` |
 | [`model.prefill_chunk`](configuration.md#modelprefill_chunk) | Qwen3.8-Flash-Next | `4096` |
+| [`model.prefill_chunk`](configuration.md#modelprefill_chunk) | Qwen4-35B-A3B | `2048` |
 | [`model.prefill_chunk_solo`](configuration.md#modelprefill_chunk_solo) | Qwen3.8-27B | `2048` |
 | [`ngram.hot_bytes`](configuration.md#ngramhot_bytes) | Qwen4-35B-A3B | `auto` |
 | [`reuse.retained_device`](configuration.md#reuseretained_device) | Qwen3.8-27B | `2` |
 | [`spec.backend`](configuration.md#specbackend) | Qwen3.8-27B | `dflash2` |
+| [`spec.backend`](configuration.md#specbackend) | Qwen4-35B-A3B | `mtp` |
+| [`spec.decode_lanes`](configuration.md#specdecode_lanes) | Qwen4-35B-A3B | `8` |
 | [`spec.draft_tokens`](configuration.md#specdraft_tokens) | Qwen3.8-27B | `7` |
+| [`spec.draft_tokens`](configuration.md#specdraft_tokens) | Qwen4-35B-A3B | `2` |
 | [`vision.enabled`](configuration.md#visionenabled) | Qwen3.8-27B | `true` |
+| [`vision.enabled`](configuration.md#visionenabled) | Qwen4-35B-A3B | `true` |
 | [`vision.residency`](configuration.md#visionresidency) | every model | `host` |
 | [`vram.expert_lru_bytes`](configuration.md#vramexpert_lru_bytes) | Qwen4-35B-A3B | `8G` |
 | [`vram.headroom_bytes`](configuration.md#vramheadroom_bytes) | Qwen3.8-27B | `1200M` |

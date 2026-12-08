@@ -2,19 +2,23 @@
 //! Qwen4 of `qwen4_converter_fixture`, repacked as a `.ignis` with its trellis
 //! MTP head, is the trellis file; a reduced checkpoint in the published NVFP4
 //! layout is converted, packed into its place through the command, and the
-//! file binds with its experts in NVFP4 and its head's in trellis.
+//! file binds with its experts in NVFP4 and its head's in trellis. The
+//! reduced DFlash2 drafter of `qwen4_dflash2`, added beside the trellis file,
+//! is carried into the NVFP4 file as its own part (GitHub #851).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use ignis_artifact::flash_next::nvfp4::{self, fixture as checkpoint};
-use ignis_artifact::flash_next::{self, mtp, ExpertFormat, FlashNextGeometry, Projection, QWEN4_35B_A3B_MODEL_ID};
-use ignis_artifact::ignis::pack::{repack, Layout, Repack};
+use ignis_artifact::flash_next::{self, dflash2, mtp, ExpertFormat, FlashNextGeometry, Projection, QWEN4_35B_A3B_MODEL_ID};
+use ignis_artifact::ignis::pack::{add, repack, Add, Layout, Repack};
+use ignis_artifact::packer::sidecar_path;
 use ignis_artifact::writer::ContainerWriter;
 use ignis_artifact::{tensor_encoded_size, NumericFormat, Object, Reader, StorageLayout};
 use sha2::{Digest, Sha256};
 
 use crate::qwen4_converter_fixture::{head_work, packed, Scratch};
+use crate::qwen4_dflash2::drafter_beside;
 
 /// The reduced Qwen4 as a trellis `.ignis` with its MTP head, the reduced
 /// checkpoint beside it, and the scratch directory that holds them.
@@ -66,13 +70,38 @@ impl Trellis {
     /// The checkpoint converted and packed into the trellis file's place.
     fn converted(&self) -> PathBuf {
         let s = |path: &Path| path.to_str().unwrap().to_owned();
-        let (checkpoint, work, out) = (s(&self.path("checkpoint")), s(&self.path("work")), s(&self.path("qwen4_35b_a3b_nvfp4.ignis")));
+        let (checkpoint, work, out) = (s(&self.path("checkpoint")), s(&self.path("work")), self.path("qwen4_35b_a3b_nvfp4.ignis"));
         self.experts(&["convert", "--checkpoint", &checkpoint, "--base", &s(&self.base), "--work", &work, "--threads", "2"]).unwrap();
-        let packed = self
-            .experts(&["pack", "--base", &s(&self.base), "--work", &work, "--weights-id", "nvfp4-fixture", "--date", "2026-12-08", "--smallest-card", "32", "--out", &out])
-            .unwrap();
+        let packed = self.pack(&out, &[]).unwrap();
         assert!(packed.contains("32 NVFP4 records; 16 activation divisors and scales; parts text, ngram, mtp, record"), "{packed}");
-        PathBuf::from(out)
+        out
+    }
+
+    /// The work tree packed as `out` with `more` arguments: the command's
+    /// standard output, or the failure.
+    fn pack(&self, out: &Path, more: &[&str]) -> Result<String, String> {
+        let s = |path: &Path| path.to_str().unwrap().to_owned();
+        let (base, work, out) = (s(&self.base), s(&self.path("work")), s(out));
+        let mut args = vec!["pack", "--base", &base, "--work", &work, "--weights-id", "nvfp4-fixture", "--date", "2026-12-08", "--smallest-card", "32"];
+        args.extend(more);
+        args.extend(["--out", &out]);
+        self.experts(&args)
+    }
+
+    /// The reduced drafter added beside the trellis file, as #818 added the
+    /// real one: the drafter's container, and the file of added parts.
+    fn drafter_added(&self) -> (PathBuf, PathBuf) {
+        let drafter = drafter_beside(&self.main);
+        let options = Add {
+            model: self.base.clone(),
+            main: self.main.clone(),
+            part: dflash2::PART.into(),
+            companion: drafter.clone(),
+            version: 1,
+            date: "2026-12-06".into(),
+        };
+        let added = add(&options, &mut |_| {}).unwrap();
+        (drafter, added)
     }
 }
 
@@ -119,6 +148,31 @@ fn the_converted_file_binds_with_nvfp4_experts_and_a_trellis_head() {
     assert_eq!(model.smallest_card_gb(), 32);
 }
 
+/// GitHub #847: the bound file carries each layer's two activation scales,
+/// gate/up's then down's, as the checkpoint stores them: the factors the
+/// expert kernels multiply by, never the divisors beside them. Layer 0's
+/// down scale is the reciprocal of no binary32, so its divisor's reciprocal
+/// is one unit in the last place from it. A trellis file carries none.
+#[test]
+fn the_bound_file_carries_each_layers_activation_scales_not_their_divisors() {
+    let trellis = Trellis::new("nvfp4-scales");
+    let file = trellis.converted();
+    let reader = Reader::open(&file).unwrap();
+    let geometry = FlashNextGeometry::of(&reader).unwrap();
+    let bound = flash_next::bind_as(&reader, QWEN4_35B_A3B_MODEL_ID, &geometry).expect("the NVFP4 file binds");
+    let scales: Vec<[u32; 2]> = bound.activation_scales.iter().map(|pair| pair.map(f32::to_bits)).collect();
+    let checkpoint: Vec<[u32; 2]> = (0..geometry.layers).map(|layer| checkpoint::input_scales(layer).map(f32::to_bits)).collect();
+    assert_eq!(scales, checkpoint);
+    assert_eq!(scales[0], [0x3AD6_DB6E, 0x3BF5_5556]);
+    let divisor = reader.payload(&nvfp4::divisor_name(0, Projection::Down)).unwrap().data;
+    let divisor = f32::from_le_bytes(divisor.try_into().unwrap());
+    assert_eq!((1.0f32 / divisor).to_bits(), 0x3BF5_5555, "layer 0's down divisor is not its scale's binary32 reciprocal");
+
+    let base = Reader::open(&trellis.base).unwrap();
+    let trellis_file = flash_next::bind_as(&base, QWEN4_35B_A3B_MODEL_ID, &geometry).expect("the trellis file binds");
+    assert!(trellis_file.activation_scales.is_empty(), "a trellis file has no activation scale");
+}
+
 /// What the file keeps of the trellis one is found by the check as it is;
 /// a byte of it changed is not.
 #[test]
@@ -148,6 +202,82 @@ fn every_object_but_the_experts_is_the_trellis_files() {
     std::fs::write(&trellis.base, bytes).unwrap();
     let err = nvfp4::pack::check(&trellis.base, &file, &trellis.path("work"), &mut |_| {}).unwrap_err().to_string();
     assert!(err.contains(&format!("{name} is not the trellis file's")), "{err}");
+}
+
+/// GitHub #851: the drafter added beside the trellis file (#818) goes into the
+/// NVFP4 file as its `dflash2` part, its bytes and its record as they are and
+/// the part pinned to the new model, whose hash, which names its state, is the
+/// file's without it: a load that drafts with DFlash2 opens it from the file
+/// alone. Beside the NVFP4 file, the trellis file's drafter is another model's.
+#[test]
+fn the_drafter_added_beside_the_trellis_file_is_carried_into_the_nvfp4_file() {
+    let trellis = Trellis::new("nvfp4-drafter");
+    let (drafter, added) = trellis.drafter_added();
+    let without = trellis.converted();
+    let file = trellis.path("carried.ignis");
+    let packed = trellis.pack(&file, &["--added-part", "dflash2"]).unwrap();
+    assert!(packed.contains("parts text, ngram, mtp, record, dflash2"), "{packed}");
+
+    let reader = Reader::open(&file).unwrap();
+    let model = reader.model().unwrap();
+    assert_eq!(model.name(), Reader::open(&without).unwrap().model().unwrap().name(), "the drafter is no part of the model's hash");
+    let base = Reader::open(&trellis.base).unwrap();
+    let beside = base.part(dflash2::PART).unwrap();
+    let theirs = beside.model().unwrap().parts().iter().find(|part| part.name == "dflash2").unwrap();
+    let ours = model.parts().iter().find(|part| part.name == "dflash2").expect("the NVFP4 file has a dflash2 part");
+    assert_eq!((&ours.identity, &ours.sha256, ours.bytes), (&theirs.identity, &theirs.sha256, theirs.bytes));
+    assert_eq!((ours.version, ours.date.as_str()), (1, "2026-12-06"));
+    assert_eq!(ours.model, *model.name(), "pinned to the NVFP4 model");
+    assert_ne!(theirs.model, *model.name());
+    let record = reader.part("record").unwrap();
+    assert_eq!(record.payload("record/dflash2.json").unwrap().data, &std::fs::read(sidecar_path(&drafter)).unwrap()[..]);
+
+    let geometry = FlashNextGeometry::of(&reader).unwrap();
+    let opened = dflash2::open(&file, &reader, &geometry).expect("the drafter opens from the NVFP4 file's own part");
+    assert!(!file.with_file_name("carried.dflash2.ignis").exists());
+    let own = dflash2::open(&trellis.base, &base, &geometry).unwrap();
+    assert_eq!((opened.reader.identity(), &opened.geometry), (own.reader.identity(), &own.geometry));
+    assert_eq!(opened.device_bytes(), own.device_bytes());
+    let checked = nvfp4::pack::check(&trellis.base, &file, &trellis.path("work"), &mut |_| {}).unwrap();
+    assert_eq!(checked.parts, ["text", "ngram", "mtp", "record", "dflash2"]);
+    assert_eq!(checked.added, beside.objects().len() + 1, "the drafter's objects and its record");
+
+    std::fs::copy(&added, without.with_file_name("qwen4_35b_a3b_nvfp4.dflash2.ignis")).unwrap();
+    let alone = Reader::open(&without).unwrap();
+    let err = dflash2::open(&without, &alone, &geometry).err().expect("refused").to_string();
+    assert!(err.contains("qwen4_35b_a3b_nvfp4.dflash2.ignis belongs to another model"), "{err}");
+}
+
+/// What is carried is the trellis file's own added part: none beside it, a
+/// part the trellis file holds already, and the drafter added to another model
+/// are refused by name, and nothing is written.
+#[test]
+fn a_missing_held_or_foreign_added_part_is_refused_by_name() {
+    let trellis = Trellis::new("nvfp4-carry-refused");
+    let out = trellis.path("x.ignis");
+    let err = trellis.pack(&out, &["--added-part", "dflash2"]).unwrap_err();
+    assert!(err.contains("qwen4_35b_a3b.dflash2.ignis is not beside it"), "{err}");
+    let err = trellis.pack(&out, &["--added-part", "mtp"]).unwrap_err();
+    assert!(err.contains("holds its mtp part already"), "{err}");
+
+    // The drafter added to another model: its file's header names another
+    // model's hash, in its card and in each of its parts.
+    let (_, added) = trellis.drafter_added();
+    let hash = Reader::open(&trellis.base).unwrap().model().unwrap().name().hash.clone();
+    let mut bytes = std::fs::read(&added).unwrap();
+    let header = u64::from_le_bytes(bytes[24..32].try_into().unwrap()) as usize;
+    let mut found = 0;
+    for at in 0..header - hash.len() {
+        if bytes[at..at + hash.len()] == *hash.as_bytes() {
+            bytes[at..at + hash.len()].copy_from_slice(&[b'0'; 64]);
+            found += 1;
+        }
+    }
+    assert_eq!(found, 3);
+    std::fs::write(&added, bytes).unwrap();
+    let err = trellis.pack(&out, &["--added-part", "dflash2"]).unwrap_err();
+    assert!(err.contains("qwen4_35b_a3b.dflash2.ignis belongs to another model"), "{err}");
+    assert!(!out.exists());
 }
 
 /// The objects of `from` written as the `.ninfer` at `to`, the routed expert

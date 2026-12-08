@@ -1,13 +1,61 @@
 //! The rules the Flash-Next GPU test holds a verify budget past 8 rows to
 //! (`support/logit_drift.rs`, GitHub #329 item 5, ADR 0056), on synthetic
-//! BF16 rows: no GPU.
+//! BF16 rows, and the route its near-tie rule judges on (GitHub #847): no GPU.
 
 use crate::logit_drift;
 
+use ignis_core::residency::ClassSet;
 use logit_drift::{
-    acceptance_within_band, argmax, bf16, bf16_ulp, commit_follows_argmax, log_prob, row_drift, within, LaneCommit,
-    ACCEPTANCE_BAND, HEAD_ACCEPTANCE_FLOOR, MEAN_LOG_PROB_NATS, PICK_GAP_ULPS, TOLERANCE_ULPS,
+    acceptance_within_band, argmax, bf16, bf16_ulp, commit_follows_argmax, log_prob, near_tie_route, row_drift, within,
+    Divergence, LaneCommit, NearTieRoute, ACCEPTANCE_BAND, HEAD_ACCEPTANCE_FLOOR, MEAN_LOG_PROB_NATS, PICK_GAP_ULPS,
+    TOLERANCE_ULPS,
 };
+
+/// GitHub #847: the near-tie rule judges a divergence on the route that
+/// computed the two picks, by how each route reads the routed experts. On
+/// trellis experts that is the prompt route, as before: it reads them with the
+/// 16-bit activations a round reads them with. On NVFP4 experts the prompt
+/// route reads them with 4-bit activations where a round reads them with
+/// 16-bit ones, so a divergence is judged on the writing route, one lane's
+/// one-token rounds with speculation off; the first token alone is still the
+/// prompt route's, the prefill having drawn it for both texts.
+#[test]
+fn the_near_tie_rule_judges_on_the_route_that_computed_the_picks() {
+    for at in [0, 1, 39, 159] {
+        assert_eq!(near_tie_route(ClassSet::Trellis, at), NearTieRoute::Prompt, "trellis experts at {at}");
+    }
+    assert_eq!(near_tie_route(ClassSet::Nvfp4, 0), NearTieRoute::Prompt, "NVFP4 experts at the first token");
+    for at in [1, 39, 159] {
+        assert_eq!(near_tie_route(ClassSet::Nvfp4, at), NearTieRoute::Writing, "NVFP4 experts at {at}");
+    }
+}
+
+/// GitHub #849: a divergence passes where the route's row rates the two picks
+/// within the near tie, and on the prompt route also where it sides with the
+/// other text (the reference's own decode drifted). The writing route's row is
+/// speculation off's own, so there speculation off's pick is the row's: a row
+/// that rates the other text higher is a walk that read another row, which
+/// passing would leave unseen.
+#[test]
+fn on_the_writing_route_a_row_that_sides_with_the_other_text_fails() {
+    // The row's pick is id 0 at 20, one ulp 0.125.
+    let row = [20.0, 19.875, 0.5, 19.0];
+    let off_first = Divergence::of(&row, 0, 1);
+    assert_eq!((off_first.top, off_first.ulp, off_first.gap), (0, 0.125, 0.125));
+    let on_first = Divergence::of(&row, 1, 0);
+    assert_eq!((on_first.top, on_first.ulp, on_first.gap), (0, 0.125, -0.125));
+
+    for route in [NearTieRoute::Prompt, NearTieRoute::Writing] {
+        assert_eq!(off_first.judge(route, 1.0), Ok(()), "{route:?}: one ulp apart, within one");
+        let past = off_first.judge(route, 0.5).expect_err("one ulp apart, past half of one");
+        assert!(past.contains("sides with speculation off"), "{route:?}: {past}");
+        // Eight ulps apart: within the 16 Qwen4-35B-A3B's rule allows.
+        assert_eq!(Divergence::of(&row, 0, 3).judge(route, PICK_GAP_ULPS), Ok(()), "{route:?}");
+    }
+    assert_eq!(on_first.judge(NearTieRoute::Prompt, 1.0), Ok(()), "the prompt route may side with the other text");
+    let walked = on_first.judge(NearTieRoute::Writing, PICK_GAP_ULPS).expect_err("the writing route's row is spec-off's");
+    assert!(walked.contains("not speculation off's own row"), "{walked}");
+}
 
 fn row(values: &[f32]) -> Vec<u16> {
     values

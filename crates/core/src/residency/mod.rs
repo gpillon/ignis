@@ -114,7 +114,7 @@ pub use plan::{
     HostPlanRequest, MEASURED_ONE_ROW_PREFETCH_BUDGET_BYTES, MEASURED_THREE_ROW_PREFETCH_BUDGET_BYTES,
     PinRefused, PinnedExperts, QWEN4_EXPERT_CACHE_FLOOR_BYTES, TrafficMismatch, default_prefetch_budget,
     expert_cache_floor_bytes, fixed_part, holds_every_expert, min_slots_per_class,
-    ngram_hot_rows_room, pin_hot_experts, plan_expert_cache, plan_host, prefill_staging_ring_bytes,
+    ngram_hot_rows_room, offloaded_nvfp4_refusal, pin_hot_experts, plan_expert_cache, plan_host, prefill_staging_ring_bytes,
     residency_table_bytes, staging_ring_bytes_for, warm_start_order, VISION_WAYS_OUT,
 };
 pub use lend::{lend_slots, ExpertLend, LendSchedule, DEFAULT_LEND_AFTER_ROUNDS};

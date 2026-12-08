@@ -184,6 +184,13 @@ fn no_config() -> Response {
 /// change is under way.
 pub const STATUS_HEADER: &str = "ignis-model-status";
 
+/// The header `GET /v1/config` names the loaded model's adaptations in
+/// (#843): every step its load took to fit its VRAM plan, or on an expert
+/// model to pay its context's share of the shortfall (#861), as `GET /v1/models`' `adapted`
+/// spells them, beside the body, which keeps the values configured (ADR
+/// 0063). Absent when the load took none.
+pub const ADAPTED_HEADER: &str = "ignis-model-adapted";
+
 /// `GET /v1/config` — the running configuration.
 #[utoipa::path(
     get,
@@ -191,12 +198,15 @@ pub const STATUS_HEADER: &str = "ignis-model-status";
     tag = "config",
     operation_id = "get_config",
     summary = "The running configuration",
-    description = "The configuration in force, in the config file's own shape: `<group>: { <field>: value }`, with a `qwen38` / `qwen38flashnext` / `qwen435ba3b` section beside a group's fields wherever a model family's value differs. A group key is the shared value, resolved for no family; a family's section (the loaded model's too) holds its own values, so what the loaded model runs with is its section's, else the group's. Every live change is on top.\n\nOnly fields declared visible appear: a hidden field (the API key) is absent, not masked. `ignis-server help --fields` lists every field and whether it is shown.\n\nAnswers during a model switch too: until the switch lands it shows the configuration still running, and the `ignis-model-status` header says `switching` (as `GET /v1/models` reports it).\n\nOn an expert model (Qwen4-35B-A3B, Flash-Next) the JSON answer carries one key beside the groups, `plan`, which is no field: what the load made of the context it was given (ADR 0063). `max_context_configured` is the context configured, `max_context` the one the load runs; `context_priority` the `vram.context_priority` it ran with, and `context_priority_ignored` the settings it was ignored beside (`model.max_context`, `vram.kv_pool_bytes`, or both: a context or a KV pool set by hand is never lowered), `null` when none; `adapted` the context step the load took, as `GET /v1/models` spells it, `\"\"` when none; `experts_offloaded_bytes` the routed experts' bytes the VRAM plan leaves off the card, served from host memory, 0 when every expert is on it; `expert_split` the setting that split the expert cache (`pinned_expert_bytes <n>` or `expert_lru_bytes <n>`), `expert_fixed_bytes` its fixed part, the experts held in VRAM with no host copy, `expert_lru_bytes` its LRU and `expert_pool_bytes` the host's expert pool, every projection outside the fixed part (a device-only load: the whole cache fixed, no LRU, no pool). It is the loaded model's and read-only: `PATCH` refuses it as no group, and the YAML answer, a config file, does not carry it.\n\n`?format=yaml` answers the same configuration as the config file it amounts to: `application/yaml`, the text `ignis-server config print` writes for it, without the hidden fields. It is the configuration in force — live changes included — not the file on disk, whose comments it does not carry.",
+    description = "The configuration in force, in the config file's own shape: `<group>: { <field>: value }`, with a `qwen38` / `qwen38flashnext` / `qwen435ba3b` section beside a group's fields wherever a model family's value differs. A group key is the shared value, resolved for no family; a family's section (the loaded model's too) holds its own values, so what the loaded model runs with is its section's, else the group's. Every live change is on top.\n\nOnly fields declared visible appear: a hidden field (the API key) is absent, not masked. `ignis-server help --fields` lists every field and whether it is shown.\n\nAnswers during a model switch too: until the switch lands it shows the configuration still running, and the `ignis-model-status` header says `switching` (as `GET /v1/models` reports it).\n\nThe values are the ones configured, never the ones a load adapted to fit its VRAM plan (ADR 0063): the `ignis-model-adapted` header names those adaptations beside them, every step the loaded model's load took, as `GET /v1/models` spells them in `adapted` (`max_context 1048576 -> 917504 (adapt_context_step 65536, every expert in VRAM)`), and is absent when it took none.\n\nOn an expert model (Qwen4-35B-A3B, Flash-Next) the JSON answer carries one key beside the groups, `plan`, which is no field: what the load made of the context it was given (ADR 0063). `max_context_configured` is the context configured, `max_context` the one the load runs; `context_priority` the `vram.context_priority` it ran with, and `context_priority_ignored` the settings it was ignored beside (`model.max_context`, `vram.kv_pool_bytes`, or both: a context or a KV pool set by hand is never lowered), `null` when none; `adapted` the context step the load took, as `GET /v1/models` spells it, `\"\"` when none; `experts_offloaded_bytes` the routed experts' bytes the VRAM plan leaves off the card, served from host memory, 0 when every expert is on it; `expert_split` the setting that split the expert cache (`pinned_expert_bytes <n>` or `expert_lru_bytes <n>`), `expert_fixed_bytes` its fixed part, the experts held in VRAM with no host copy, `expert_lru_bytes` its LRU and `expert_pool_bytes` the host's expert pool, every projection outside the fixed part (a device-only load: the whole cache fixed, no LRU, no pool). It is the loaded model's and read-only: `PATCH` refuses it as no group, and the YAML answer, a config file, does not carry it.\n\n`?format=yaml` answers the same configuration as the config file it amounts to: `application/yaml`, the text `ignis-server config print` writes for it, without the hidden fields. It is the configuration in force — live changes included — not the file on disk, whose comments it does not carry.",
     params(("format" = inline(Option<ConfigFormat>), Query, description = "The answer's format, JSON when absent; any other value is `400 config_invalid`.")),
     responses(
         (status = 200, description = "The running configuration.",
             content((ConfigDocument = "application/json"), (String = "application/yaml")),
-            headers(("ignis-model-status" = String, description = "`serving`, `switching` or `failed`."))),
+            headers(
+                ("ignis-model-status" = String, description = "`serving`, `switching` or `failed`."),
+                ("ignis-model-adapted" = String, description = "Every adaptation the loaded model's load took, as `GET /v1/models` spells them in `adapted`; absent when it took none."),
+            )),
         (status = 400, description = "`format` is neither `json` nor `yaml` (`config_invalid`).", body = ApiError),
         (status = 401, description = "The server was started with an API key and the request carried no matching bearer token.", body = ApiError),
         (status = 501, description = "This server was built without a running configuration (`config_unavailable`).", body = ApiError),
@@ -236,6 +246,10 @@ pub(crate) async fn get_config(State(server): State<Arc<Server>>, Query(query): 
         ConfigFormat::Yaml => ([(header::CONTENT_TYPE, "application/yaml")], file::Format::Yaml.write(&document)).into_response(),
     };
     response.headers_mut().insert(STATUS_HEADER, HeaderValue::from_static(server.status().as_str()));
+    let adapted = server.active().adapted.clone();
+    if let (false, Ok(value)) = (adapted.is_empty(), HeaderValue::from_str(&adapted)) {
+        response.headers_mut().insert(ADAPTED_HEADER, value);
+    }
     response
 }
 

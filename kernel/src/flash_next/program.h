@@ -96,6 +96,11 @@ struct FlashNextModel {
   // head's (ignis_moe.h's IGNIS_MOE_FORMAT_*), by their records' expert format (fn_moe_experts).
   uint32_t expert_format = IGNIS_MOE_FORMAT_TRELLIS;
   uint32_t mtp_expert_format = IGNIS_MOE_FORMAT_TRELLIS;
+  // GitHub #847: each layer's static activation scales, the NVFP4 routed experts' prompt rows
+  // quantized by them (fn_moe_experts); one per layer, or none: an NVFP4 load without them is
+  // refused at bind (fn_expert_format_refusal). Copied at bind from the load options'
+  // nvfp4_activation_scales, as the checkpoint stores them.
+  std::vector<ignis_moe_nvfp4_scales> nvfp4_scales;
   // GitHub #856: set by finish_load when the residency's slot tables are fixed
   // (ignis_residency_slots_fixed) and IGNIS_FN_FIXED_SLOTS does not turn it off: every call's
   // MoE then reads them with the router's own selection and runs no residency step.

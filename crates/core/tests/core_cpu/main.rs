@@ -84,6 +84,7 @@ mod prefill_sequence;
 mod prefix_reuse;
 mod prompt_checkpoint;
 mod qwen27b_host_plan;
+mod qwen4_nvfp4_load;
 mod qwen4_reuse;
 mod reasoning_redirect;
 mod repair;
