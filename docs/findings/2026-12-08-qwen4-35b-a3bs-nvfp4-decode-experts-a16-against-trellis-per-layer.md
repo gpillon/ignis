@@ -16,8 +16,8 @@
 
 ## Question
 
-#842 measured the trellis experts at 0.583 ms of a 3.276 ms written token (one request, no drafting), at 43% of their
-byte floor. An NVFP4 record reads more bytes than a trellis one but needs no trellis decode. Before the kernel: how much
+The 2026-12-07 finding measured the trellis experts at 0.583 ms of a 3.276 ms written token (one request, no drafting),
+its Measured - Lost putting their byte floor at 43% of that. An NVFP4 record reads more bytes than a trellis one but needs no trellis decode. Before the kernel: how much
 of a written token can NVFP4 experts on the decode route save or cost at most? After it: does #849's kernel
 (`kernel/src/moe_nvfp4_decode.cu`) take less time a layer than the served trellis kernel at 1, 2, 4 and 8 rows, and by
 how much?
@@ -50,7 +50,7 @@ event nodes in a graph, cold after a 256 MB read that evicts the L2, warm right 
 window, the card alone, under `make gpu-run CMD='bash .scratch/run-bench.sh'`, which runs
 
     kernel/build/tests/ignis_kernel_moe_nvfp4_decode_bench.exe --trellis <trellis-l20.pool> --nvfp4 <nvfp4-l20.pool>
-        --traces F:/ai/models/Qwen4-35B-A3B-ignis/traces --tokens 1,2,3,4,8
+        --traces <the trellis file's traces directory> --tokens 1,2,3,4,8
 
 Medians of the three runs (each run's medians within 2 µs of these), µs a layer:
 
@@ -73,14 +73,16 @@ product of the records; 0.21-0.39 from the trellis kernel's output, the distance
 
 - Observed: the NVFP4 kernel takes less time a layer than the trellis kernel at every width and both kinds of rows,
   7-10 µs at 1-4 rows and 4.2 µs at 8 spread rows, while reading 1.28-1.33x the bytes.
-- Observed: the bench's own cost is in both columns. Its trellis kernel at one row reads 28.0 µs cold, where the
-  2026-12-07 finding's back-to-back graph read 19.2 µs from DRAM and 15.5 µs from L2; the cold start after the
-  eviction (instructions, slot table, routing, counters from DRAM) and the event nodes add about 9 µs cold and 4.5 µs
-  warm to each call. The differences carry no such constant; the ratios do (0.72-0.95 here).
-- Inferred: without that constant, the NVFP4 kernel reads one row's 14.2 MB in about 11.5 µs (about 68% of 1,792 GB/s)
-  and 8 spread rows' 94.1 MB in about 65 µs (about 81%), against the trellis kernel's about 32% and 58%. At one row it
-  is bound by latency rather than bytes (warm 18.9 against cold 20.5 µs); at 8 spread rows by bytes (49.2 against 73.7).
-- Inferred, for the served token: kept at the bench's ratio, raw or without the constant, the NVFP4 experts would take
+- Observed: the bench's own cost is in both columns. Its trellis kernel at one row reads 20.1 µs warm, where the
+  2026-12-07 finding's back-to-back graph (a synthetic pool, fewer bytes a call) read 15.5 µs from L2 and 19.2 µs from
+  DRAM, against 28.0 µs cold here.
+- Inferred: each call carries a constant of the bench's, the event nodes and, cold, the start after the eviction
+  (instructions, slot table, routing and counters from DRAM): about 4.5 µs, up to about 9 µs cold. The differences
+  carry no such constant; the ratios do (0.72-0.95 here).
+- Inferred: without that constant, the NVFP4 kernel reads one row's 14.2 MB at about 50-69% of 1,792 GB/s and 8 spread
+  rows' 94.1 MB at about 76-81%, against the trellis kernel's about 26-33% and 55-58%. At one row it is bound by latency
+  rather than bytes (warm 18.9 against cold 20.5 µs); at 8 spread rows by bytes (49.2 against 73.7).
+- Inferred, for the served token: kept at the bench's ratio, raw or without up to 9 µs, the NVFP4 experts would take
   0.583 ms down to about 0.35-0.43 ms a token at one request (0.15-0.23 ms saved, 5-7%), under the 0.263 ms bound; at
   four requests about 0.05 ms; under the MTP head 0.11-0.14 ms at one request (4 consecutive rows, D 15.7 against the
   round's 15.8) and about 0.03 ms at four.
@@ -91,7 +93,7 @@ product of the records; 0.21-0.39 from the trellis kernel's output, the distance
   better KLD (0.847x trellis on the reference kernels), stays the design.
 - The MTP head's trellis experts (its table stays trellis) cost about 7-8 µs more a draft step than NVFP4 A16 would at
   layer 20's sizes: a few hundredths of a millisecond in a 4.8 ms round, under 1% of a written token.
-- The remaining gap to the floor is largest at one row (about 3.5 µs of latency a layer, about 0.14 ms a token).
+- The remaining gap to the floor is largest at one row: about 3.5-8 µs of latency a layer, 0.14-0.32 ms a token.
 
 ## Limits and unknowns
 
