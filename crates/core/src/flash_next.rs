@@ -705,16 +705,14 @@ fn qwen4_dir_from(set: Option<std::ffi::OsString>) -> PathBuf {
     set.map_or_else(|| PathBuf::from(QWEN4_DIR_UNSET), PathBuf::from)
 }
 
-/// [`qwen4_nvfp4_dir`] with `IGNIS_QWEN4_NVFP4_DIR` unset.
-const QWEN4_NVFP4_DIR_UNSET: &str = "<IGNIS_QWEN4_NVFP4_DIR unset>";
-
 /// GitHub #847: the directory of Qwen4-35B-A3B's file whose routed experts
-/// are NVFP4 (GitHub #845), as `IGNIS_QWEN4_NVFP4_DIR` names it, as
-/// [`qwen4_dir`] the trellis file's. It may hold that file alone: the
-/// references a test reads it against are the same model's, in
-/// [`qwen4_dir`].
+/// are NVFP4 (GitHub #845), as `IGNIS_QWEN4_NVFP4_DIR` names it
+/// ([`ignis_artifact::machine_path`]: unset, a path that names the variable
+/// and holds nothing), as [`qwen4_dir`] the trellis file's. It may hold that
+/// file alone: the references a test reads it against are the same model's,
+/// in [`qwen4_dir`].
 pub fn qwen4_nvfp4_dir() -> PathBuf {
-    std::env::var_os("IGNIS_QWEN4_NVFP4_DIR").map_or_else(|| PathBuf::from(QWEN4_NVFP4_DIR_UNSET), PathBuf::from)
+    ignis_artifact::machine_path("IGNIS_QWEN4_NVFP4_DIR")
 }
 
 /// The main container of a model directory as the conversion writes it:
