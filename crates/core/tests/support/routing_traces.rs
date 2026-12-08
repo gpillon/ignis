@@ -1,24 +1,48 @@
-//! The converter's routing traces in the artifact's layout
-//! (`docs/formats/flash-next-layout.md` §9 and §12: `work/converter.json` with
-//! the K map, the class record bytes and the calibration traffic, and
-//! `traces/<domain>/` as the converter writes them): the loader the
+//! Recorded routing traces in the converter's layout: the loader the
 //! residency replays share (`expert_residency_study_replay.rs`,
-//! `expert_residency_rebalance.rs`). Each test finds its own trace directory.
+//! `expert_residency_rebalance.rs`, `residency_replay.rs`). Each test finds
+//! its own trace directory.
+//!
+//! The layout, for any model with experts (Flash-Next's converter writes it,
+//! `docs/formats/flash-next-layout.md` §9 and §12; a recording of another
+//! family writes the same, GitHub #855):
+//! - `work/converter.json`: `k_map.layers[l].gu` and `.dn`, each expert's K
+//!   as twice its bits; `k_classes[]`, each `{class: "gu-<K>" | "dn-<K>",
+//!   record_bytes}`; `expert_traffic.layers[l].counts`, the calibration
+//!   selections per expert (the warm start's and the fixed part's order).
+//!   Other keys are not read.
+//! - `traces/<domain>/manifest.json`: `{tokens, layers, set, chunks:
+//!   [index...], valid: [tokens...]}`, each chunk's valid tokens in order;
+//!   `experts.i16`, the router's selection, and `lookahead.i16`, the next
+//!   layer's router ranked on this layer's MoE input, both token-major
+//!   `(tokens, layers, k)` little-endian, -1 past a ranking (the last
+//!   layer's whole ranking).
+//!
+//! The router's top-k and the lookahead's stored width are each file's
+//! length over its tokens and layers: Flash-Next's converter writes
+//! [`TOP_K`] and [`LOOKAHEAD`], a Qwen4-35B-A3B recording its top 8 and the
+//! lookahead's 16.
+
+#![allow(dead_code)] // each replay that includes it uses its own part of it
 
 use std::path::Path;
 
 use ignis_core::residency::{ExpertCatalog, ExpertTraffic, KBits, KClass, Projection};
 
-/// The router's selection and the lookahead's ranking per token and layer
-/// (flash-next-layout.md §12).
+/// Flash-Next's router selection and the lookahead ranking its converter
+/// stores per token and layer (flash-next-layout.md §12).
 pub const TOP_K: usize = 10;
 pub const LOOKAHEAD: usize = 20;
 
 pub struct Chunk {
-    /// The chunk's index within the test set (unique there, not across sets).
+    /// The chunk's index within its set (unique there, not across sets).
     pub id: u64,
     pub domain: String,
     pub layers: usize,
+    /// The router's selection per token and layer, and the lookahead's
+    /// stored width.
+    pub top_k: usize,
+    pub width: usize,
     /// Token-major: `[token][layer][rank]`.
     pub experts: Vec<i16>,
     pub lookahead: Vec<i16>,
@@ -27,13 +51,13 @@ pub struct Chunk {
 
 impl Chunk {
     pub fn selected(&self, token: usize, layer: usize) -> Vec<u16> {
-        let at = (token * self.layers + layer) * TOP_K;
-        self.experts[at..at + TOP_K].iter().map(|&e| e as u16).collect()
+        let at = (token * self.layers + layer) * self.top_k;
+        self.experts[at..at + self.top_k].iter().map(|&e| e as u16).collect()
     }
 
     pub fn lookahead(&self, token: usize, layer: usize, width: usize) -> Vec<u16> {
-        let at = (token * self.layers + layer) * LOOKAHEAD;
-        self.lookahead[at..at + width.min(LOOKAHEAD)]
+        let at = (token * self.layers + layer) * self.width;
+        self.lookahead[at..at + width.min(self.width)]
             .iter()
             .filter(|&&e| e >= 0)
             .map(|&e| e as u16)
@@ -44,7 +68,11 @@ impl Chunk {
 pub struct Study {
     pub catalog: ExpertCatalog,
     pub traffic: ExpertTraffic,
-    /// The test set's chunks, every domain, in index order.
+    /// The router's top-k and the lookahead's stored width, the same in
+    /// every chunk.
+    pub top_k: usize,
+    pub lookahead: usize,
+    /// The chunks of the sets read, every domain, in index order.
     pub chunks: Vec<Chunk>,
 }
 
@@ -58,11 +86,16 @@ fn k_of(k2: &serde_json::Value) -> KBits {
     KBits::from_half_bits(k2 as u32).unwrap_or_else(|| panic!("k2 {k2} is not a K class"))
 }
 
-/// `work/converter.json` and every `traces/<domain>/` of the test set. A
-/// manifest is `{"tokens", "layers", "set", "chunks": [index...], "valid":
-/// [tokens...]}`; the `long` set (`long8192`) is not replayed, as the study's
-/// simulation replayed the test chunks only.
+/// `work/converter.json` and every `traces/<domain>/` of the test set; the
+/// `long` set (`long8192`) is not replayed, as the study's simulation
+/// replayed the test chunks only.
 pub fn load(root: &Path) -> Study {
+    load_sets(root, |set| set == "test")
+}
+
+/// `work/converter.json` and every `traces/<domain>/` whose manifest's set
+/// `keep` keeps.
+pub fn load_sets(root: &Path, keep: impl Fn(&str) -> bool) -> Study {
     let text = std::fs::read_to_string(root.join("work/converter.json")).expect("converter.json");
     let json: serde_json::Value = serde_json::from_str(&text).expect("json");
     let k_layers = json["k_map"]["layers"].as_array().expect("k_map");
@@ -95,19 +128,25 @@ pub fn load(root: &Path) -> Study {
     let traffic = ExpertTraffic::new(&catalog, counts).expect("expert_traffic covers the K map");
 
     let mut chunks = Vec::new();
+    let mut widths: Option<(usize, usize)> = None;
     for entry in std::fs::read_dir(root.join("traces")).expect("traces") {
         let dir = entry.expect("entry").path();
         let manifest: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(dir.join("manifest.json")).expect("manifest"),
         )
         .expect("manifest json");
-        if manifest["set"].as_str() != Some("test") {
+        if !manifest["set"].as_str().is_some_and(&keep) {
             continue;
         }
         assert_eq!(manifest["layers"].as_u64(), Some(layers as u64), "{}", dir.display());
         let domain = dir.file_name().expect("name").to_string_lossy().into_owned();
         let all_experts = read_i16(&dir.join("experts.i16"));
         let all_lookahead = read_i16(&dir.join("lookahead.i16"));
+        let rows = manifest["tokens"].as_u64().expect("tokens") as usize * layers;
+        assert!(rows > 0 && all_experts.len() % rows == 0 && all_lookahead.len() % rows == 0, "{}", dir.display());
+        let (top_k, width) = (all_experts.len() / rows, all_lookahead.len() / rows);
+        let widths = *widths.get_or_insert((top_k, width));
+        assert_eq!(widths, (top_k, width), "{}: another top-k or lookahead width", dir.display());
         let ids = manifest["chunks"].as_array().expect("chunks");
         let valid = manifest["valid"].as_array().expect("valid");
         assert_eq!(ids.len(), valid.len());
@@ -121,19 +160,23 @@ pub fn load(root: &Path) -> Study {
                 id: id.as_u64().expect("chunk index"),
                 domain: domain.clone(),
                 layers,
-                experts: span(TOP_K, &all_experts),
-                lookahead: span(LOOKAHEAD, &all_lookahead),
+                top_k,
+                width,
+                experts: span(top_k, &all_experts),
+                lookahead: span(width, &all_lookahead),
                 tokens,
             });
             start += tokens;
         }
         assert_eq!(Some(start as u64), manifest["tokens"].as_u64(), "{}", dir.display());
-        assert_eq!(all_experts.len(), start * layers * TOP_K, "{}", dir.display());
     }
     chunks.sort_by_key(|c| c.id);
+    let (top_k, lookahead) = widths.expect("a trace set the filter keeps");
     Study {
         catalog,
         traffic,
+        top_k,
+        lookahead,
         chunks,
     }
 }

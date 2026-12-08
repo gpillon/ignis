@@ -11,8 +11,8 @@
 // reads it as `crate::<name>`.
 #[path = "../support/draft_oracle.rs"]
 mod draft_oracle;
-#[path = "../support/flash_next_traces.rs"]
-mod flash_next_traces;
+#[path = "../support/routing_traces.rs"]
+mod routing_traces;
 #[path = "../support/logit_drift.rs"]
 mod logit_drift;
 
