@@ -91,8 +91,9 @@ on the host):
 Of a 2,048-token prompt's 102 us more, the decode and append of the rows read take 12.5 us (38.2 to 50.7 us) and the
 Dense kernel 86 us more than the dense kernel (308 to 394 us). Over the 10 attention layers: about 1.0 ms more on a
 2,048-token prompt (0.7% of its chunk), 0.23 ms on a 512-token one, 6.6 ms on a 65,536-token one. A first build of
-the form, its V tile copied a step later (during the tile's scores, not a tile ahead), read at 2,048 tokens 1,194.5 us
-the layer and 456.4 us the attention alone, 1.7% and 2.7% more, in a window with builds on the host.
+the form differed in two ways, its V tile copied during the tile's scores rather than a tile ahead and its softmax's
+sum taking a third more shuffles; in a window with builds on the host it read at 2,048 tokens 1,194.5 us the layer and
+456.4 us the attention alone, 1.7% and 2.7% more.
 
 **Quality** (`qwen4_kld`, 197,440 positions, against BF16 reference logits; KL in nats, top-1 in percent; before is
 the [0.11.3 beta's baseline](2026-12-07-qwen4-35b-a3bs-quality-baseline-of-the-writing-route-on-the-0-11-3-beta.md),
@@ -142,8 +143,7 @@ code highest, 1.094x; prose 1.007x). Against the old rule it read 1.046x, -0.28 
 4. **The cost is past 2% of the attention on short prompts**: on the Dense form, +9.5% of the attention layer on a
    2,048-token prompt and +7.4% on a 512-token one (about 1.0 and 0.23 ms a prompt; the PerRow form's +64%, about
    7 ms, is won back but for these), +0.7% of the layer on a 65,536-token prompt (1.3% of the attention alone,
-   0.1% of the prompt). Inferred: the Dense kernel's extra time is its walk of a tile (the PerRow form's softmax and
-   its sum of BF16 weights), not its copies: copying V a tile ahead moved it by at most 3%.
+   0.1% of the prompt). Where the Dense kernel's 86 us more go is not measured (Limits).
 
 ## Implications
 
@@ -169,9 +169,14 @@ FP8 activations among them, is measured against the new figure.
 - The cost had two known alternatives: a dense form for a dense chunk, each row of a CTA choosing the window's or the
   codec's copy of a key, is built (the Dense form); decoding only the listed keys' rows instead of every visible row
   is not.
+- Where the Dense kernel's 86 us more than the dense kernel's go, on a 2,048-token prompt, is not measured: copying V
+  a tile ahead and a third fewer shuffles in its softmax, together, moved it by at most 3%. Observed: it holds 255
+  registers and 168 bytes of stack a thread, the dense kernel 223 and 16; it runs the PerRow form's softmax steps on
+  each 32-key tile (its BF16 weights, their sum in its order), where the dense kernel keeps a lane's sum and adds the
+  quad's once at the end.
 
 ## Follow-ups
 
 - The Dense form's gap to the dense kernel on prompts of 2,048 tokens or fewer (+9.5% of the layer, against a goal
-  of 2%): the kernel's walk of a tile, and the 12.5 us decode and append.
+  of 2%): the Dense kernel's 86 us, where they go not measured, and the 12.5 us decode and append.
 - Decoding only the listed keys' rows of a listed chunk.

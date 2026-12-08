@@ -164,7 +164,8 @@ Status decode_prompt_far_hq(const Geometry &g, const HqSource &hq, const Batch &
 Status attend_prompt(const Geometry &g, const PromptRows &rows, const Batch &batch, const __nv_bfloat16 *q,
                      const Selection &selection, __nv_bfloat16 *out, cudaStream_t stream);
 // attend_prompt's two forms on a dense selection, the same bits on any call (GitHub #891's follow-up: a
-// prompt of up to 2,048 tokens got S2's dense kernel back, its reads #891's):
+// prompt of up to 2,048 tokens shares its K/V tiles between rows again, as on S2's dense kernel, its
+// reads #891's):
 //   PerRow  a CTA of the Staged walk a (row, KV head), as on a listed selection (#891's route);
 //   Dense   a CTA a KV head's 8 consecutive positions, a warp a pair of them (2k, 2k + 1) whose two
 //           rows' 8 query heads fill the MMA's 16 rows, every warp of the CTA on the same K/V tile, as
