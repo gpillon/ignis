@@ -661,17 +661,24 @@ pub(crate) fn check_served_kind(server: &Server, route: ModelKind, model: Option
 /// anything else reads the request's `model`: the kind check, the implicit
 /// switch and the engine's own model check all see the id the request is
 /// served under, and the answer names it. Each route words the refusal its
-/// own way: [`refused_on_card`] on all but `/v1/decide`.
+/// own way: [`refused_on_card`] on all but `/v1/decide`. Spec #842: a family's
+/// name (`qwen4-35b-a3b`) is the loaded model's when that model is one of
+/// the entries answering to it, whichever is the card's default: a server
+/// started on one of a model's files by its id keeps serving it.
 pub(crate) fn model_on_this_card(server: &Server, model: Option<String>) -> Result<Option<String>, crate::download::CardRefusal> {
     let Some(model) = model else {
         return Ok(None);
     };
     let named = split_model_lane(Some(model.clone())).0.unwrap_or_default();
-    let Some(switcher) = server.switcher.as_ref().filter(|_| !named.is_empty() && named != server.active().model_id()) else {
+    let active = server.active().model_id();
+    let Some(switcher) = server.switcher.as_ref().filter(|_| !named.is_empty() && named != active) else {
         return Ok(Some(model));
     };
     // What follows the id: `@<lane>`, or nothing.
     let tag = &model[named.len()..];
+    if switcher.catalog().is_some_and(|catalog| catalog.catalog.answers_to_family_name(&active, &named)) {
+        return Ok(Some(format!("{active}{tag}")));
+    }
     Ok(Some(match switcher.on_this_card(&named)? {
         Some(served) => format!("{served}{tag}"),
         None => model,

@@ -150,8 +150,8 @@ The KV pool, the remainder there, shrinks by those bytes and no more: about
 budget.
 The pool policy, resident or offloaded, is chosen by whether every
 weight fits on the device ([the KV cache](kv-cache-and-prompt-reuse.md),
-[VRAM budget and the KV pool](../configuration/vram-and-kv-pool.md)). Where
-every expert fits only beside a shorter sequence than the context the profile
+[VRAM budget and the KV pool](../configuration/vram-and-kv-pool.md)). From
+0.12.0, where every expert fits only beside a shorter sequence than the context the profile
 or the default gave, the load lowers that context, a step at a time, to the
 largest at which every expert stays on the card, and the plan event's
 `adapted` names it ([Adaptation](../configuration/index.md)); a context you

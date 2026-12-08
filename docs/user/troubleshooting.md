@@ -186,6 +186,45 @@ with an `ignis.runtime.expert_cache_below_floor` warning. A cache too small for
 one decode step's experts is refused whatever the flag says
 ([VRAM budget](configuration/vram-and-kv-pool.md#the-kv-pool)).
 
+### `the routed experts are in the expert format nvfp4, whose kernels run on a card of the Blackwell generation (…) only: … is of the … generation`
+
+From 0.12.0 a Qwen4-35B-A3B file whose routed experts are NVFP4,
+`qwen4-35b-a3b-nvfp4`, runs them on kernels built for Blackwell cards (RTX 50,
+RTX PRO) alone. On an RTX 30 or RTX 40 card the start is refused before
+anything loads, naming the card and its generation. The catalog lists the
+entry as unavailable there, and its download is refused. Neither of Qwen4-35B-A3B's files loads
+on such a card ([Qwen4-35B-A3B](concepts/models-and-artifacts.md#its-two-files)).
+
+### `required artifact object is missing: layers.0.mlp.experts.….input_scale…` on an NVFP4 file
+
+From 0.12.0 a file whose routed experts are NVFP4 holds each layer's
+activation scales from the checkpoint, which a prompt's tokens are multiplied
+by, and a start of one without them is refused naming the first it lacks. The
+converter writes them: build the file again with `ignis-artifact-experts`,
+`convert` then `pack`
+([a `.ignis` model](concepts/models-and-artifacts.md#a-ignis-model)), or
+download the catalog's file, `ignis-server model download qwen4-35b-a3b-nvfp4`.
+
+### `the routed experts are in the expert format nvfp4, which runs with every expert in VRAM, and the VRAM budget holds them at no context the plan tried`
+
+From 0.12.0 the NVFP4 file keeps every expert in VRAM (18.1 GB): no route
+reads one from host memory. The load lowers a context the profile or the
+default gave until every expert fits beside one full sequence. Where no context it
+tried leaves room, the start is refused, naming the bytes the budget lacks at
+the smallest context. Free the card, from another process or a
+`--vram-headroom-bytes` you raised, or load the trellis file, as the message
+says: `--model-id qwen4-35b-a3b-trellis-3bpw`, whose experts the plan can keep
+in host RAM ([the VRAM plan](concepts/vram-plan.md)).
+
+### `the routed experts are NVFP4, which load with every expert in VRAM: an expert cache of … bytes is … bytes short of their …`
+
+From 0.12.0 the NVFP4 file's expert cache must hold every expert, and a
+cache sized below them is refused at the load. A value you named and that never adapts
+leaves less: `--model-max-context`, `--vram-kv-pool-bytes`, more decode lanes
+or a smaller `--vram-budget-bytes`. Lower it by the bytes the message names,
+leave the context to the profile, which adapts, or load the trellis file,
+`--model-id qwen4-35b-a3b-trellis-3bpw`.
+
 ### `the metrics listener's default address could not be bound`
 
 This is the WARN `ignis.server.metrics_unavailable`: another server on the host
