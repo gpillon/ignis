@@ -1522,14 +1522,16 @@ fn flash_next_options(
 
 /// #710: the configuration a Flash-Next program's load line names under the
 /// GPU profile ([`ignis_artifact::LoadSpan`]): the model, its shape, its
-/// speculation and companions, `placed` its trunk's weights' placement.
+/// speculation and companions, its experts' residency and its pool, as the
+/// options asked for them, `placed` its trunk's weights' placement.
 pub fn flash_next_load_fields(
     model_id: &str,
-    shape: &FlashNextLoadShape,
+    options: &crate::flash_next::EngineOptions,
     placed: &ignis_artifact::MaterializationStats,
     mtp: bool,
     dflash2: bool,
 ) -> Vec<(&'static str, String)> {
+    let shape = options.load_shape();
     let mut fields = vec![("model", model_id.to_owned())];
     fields.extend(load_timing_shape(
         shape.prefill_chunk_tokens,
@@ -1548,6 +1550,17 @@ pub fn flash_next_load_fields(
         ("dflash2", dflash2.to_string()),
         ("six_bit", shape.dense_six_bit.to_string()),
         ("prefill_dense", shape.prefill_dense_activations.as_str().to_owned()),
+        ("experts_per_token", options.experts_per_token.to_string()),
+        ("expert_cache_bytes", options.expert_cache_bytes.to_string()),
+        ("pinned_expert_bytes", options.pinned_expert_bytes.to_string()),
+        ("rebalance", format!("{:?}", options.rebalance).replace(' ', "")),
+        ("lend", format!("{:?}", options.lend).replace(' ', "")),
+        ("kv_pool_pages", options.kv_pool_pages.unwrap_or(0).to_string()),
+        ("kv_ram_arena_bytes", options.kv_ram_arena_bytes.to_string()),
+        ("retained_device_slots", options.retained_device_slots.to_string()),
+        ("retained_host_slots", options.retained_host_slots.to_string()),
+        ("ngram_hot_bytes", options.ngram.hot_bytes.to_string()),
+        ("graphs", options.capture_graphs.to_string()),
     ]);
     fields
 }
@@ -1838,26 +1851,29 @@ mod tests {
     use crate::vision::VisionResidency;
 
     /// #710: a Flash-Next load's line names what tells two loads apart (its
-    /// lanes, its speculation's window, its FP8 bytes), so the GPU profile
-    /// counts a load of a configuration loaded before as a repeat.
+    /// lanes, its speculation's window, its FP8 bytes, its experts' cache),
+    /// so the GPU profile counts a load of a configuration loaded before as a
+    /// repeat, and only such a load.
     #[test]
     fn a_flash_next_loads_configuration_names_what_tells_two_loads_apart() {
+        use crate::flash_next::EngineOptions;
         let placed = ignis_artifact::MaterializationStats { fp8_device_bytes: 7, ..Default::default() };
-        let shape = crate::flash_next::EngineOptions::default().load_shape();
-        let fields = flash_next_load_fields("qwen3.8-flash-next", &shape, &placed, false, false);
-        let value = |key: &str| fields.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone());
-        assert_eq!(value("model").as_deref(), Some("qwen3.8-flash-next"));
-        assert_eq!(value("fp8_bytes").as_deref(), Some("7"));
-        assert_eq!(value("spec").as_deref(), Some("none"));
-        assert_eq!(fields, flash_next_load_fields("qwen3.8-flash-next", &shape, &placed, false, false));
-        let wider = FlashNextLoadShape { decode_lanes: shape.decode_lanes + 1, ..shape };
-        let speculated = FlashNextLoadShape {
-            speculation: Some(FlashNextSpeculation::new(SpeculativeBackend::Mtp, 3, 0).expect("mtp")),
-            ..shape
-        };
-        let draft = |shape: &FlashNextLoadShape| flash_next_load_fields("qwen3.8-flash-next", shape, &placed, true, false);
-        assert_ne!(fields, flash_next_load_fields("qwen3.8-flash-next", &wider, &placed, false, false));
-        assert_eq!(draft(&speculated).iter().find(|(k, _)| *k == "draft_tokens").map(|(_, v)| v.as_str()), Some("3"));
+        let base = EngineOptions::default();
+        let fields = |options: &EngineOptions, mtp: bool| flash_next_load_fields("qwen3.8-flash-next", options, &placed, mtp, false);
+        let value = |fields: &[(&str, String)], key: &str| fields.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone());
+        let line = fields(&base, false);
+        assert_eq!(value(&line, "model").as_deref(), Some("qwen3.8-flash-next"));
+        assert_eq!(value(&line, "fp8_bytes").as_deref(), Some("7"));
+        assert_eq!(value(&line, "spec").as_deref(), Some("none"));
+        assert!(line.iter().all(|(_, v)| !v.contains(char::is_whitespace)), "{line:?}");
+        assert_eq!(line, fields(&base, false));
+        let wider = EngineOptions { decode_lanes: base.decode_lanes + 1, ..base.clone() };
+        let smaller_cache = EngineOptions { expert_cache_bytes: base.expert_cache_bytes / 2, ..base.clone() };
+        let speculated =
+            EngineOptions { speculation: Some(FlashNextSpeculation::new(SpeculativeBackend::Mtp, 3, 0).expect("mtp")), ..base.clone() };
+        assert_ne!(line, fields(&wider, false));
+        assert_ne!(line, fields(&smaller_cache, false));
+        assert_eq!(value(&fields(&speculated, true), "draft_tokens").as_deref(), Some("3"));
     }
 
     /// GitHub #302: the descriptors this loader builds for the artifact

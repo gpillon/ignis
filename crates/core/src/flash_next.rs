@@ -838,7 +838,7 @@ impl FlashNextEngine {
         if let Some(span) = span {
             span.finish(&crate::model_load::flash_next_load_fields(
                 family.model_id(),
-                &options.load_shape(),
+                &options,
                 weights.artifact().stats(),
                 mtp.is_some(),
                 dflash2.is_some(),

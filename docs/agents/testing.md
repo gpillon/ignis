@@ -280,11 +280,13 @@ program's construction (`FlashNextEngine::load_artifact`, the runtime's
 model's (`ImageLeaf::load`). Its fields are the load's configuration: the
 artifact, the KV format, the chunk, the context, the lanes, the vision
 reservation, the rope factor, the placed and the FP8 bytes (the exceptions'
-mark), the speculation and its window, the prefill routes. A load whose line
+mark), the speculation and its window, the prefill routes, and a Flash-Next
+load's expert cache, pins, rebalancing, lending and pool. A load whose line
 an earlier load of the binary printed, its seconds aside, is a `repeat`; a
 configuration an earlier binary loaded counts once in the binary's `earlier`.
 The `step=` lines are the runtime's other steps: a Flash-Next leaf's opening
-(the expert residency, the n-gram table) and a 27B leaf's pool and graphs. A
+(the expert residency, the n-gram table) and a 27B leaf's pool and graphs
+(with its pool's bytes, which the repeat count does not read). A
 test that places an artifact with no model prints the `artifact=` line alone,
 which counts in its load seconds and not in its loads. A 27B load is about
 10 s (#767's run: 7.7 s to place the weights, 9.6 to 9.8 s for a server's

@@ -912,7 +912,12 @@ impl StepLeaf for CudaLeaf {
             );
         }
         if let Some(span) = span {
-            span.finish(&[("step", "pool_graphs".to_owned()), ("artifact", self.reader.file_name())]);
+            span.finish(&[
+                ("step", "pool_graphs".to_owned()),
+                ("artifact", self.reader.file_name()),
+                ("kv_pool_bytes", self.config.kv_pool_bytes.to_string()),
+                ("retained_host_slots", self.config.retained_host_slots.to_string()),
+            ]);
         }
         Ok(CudaModel { model, pool })
     }

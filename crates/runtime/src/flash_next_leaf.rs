@@ -803,7 +803,7 @@ impl StepLeaf for FlashNextLeaf {
         if let Some(span) = span {
             span.finish(&model_load::flash_next_load_fields(
                 &self.plan.model_id,
-                &o.load_shape(),
+                o,
                 self.weights.artifact().stats(),
                 self.mtp.is_some(),
                 self.dflash2.is_some(),
