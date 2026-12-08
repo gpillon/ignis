@@ -81,7 +81,9 @@ Ask before the install does anything large or visible:
    12 GB entry, `qwen3.8-27b-12g`; it and the uncensored variant's 12 GB
    entry are the only built-in text or image models such a card loads.
    `qwen3.8-flash-next` needs the host RAM above. `qwen4-35b-a3b` loads on a Blackwell card of 32 GB or more, such as the RTX 5090,
-   and is refused on a smaller or an older one
+   and is refused on a smaller or an older one; from 0.12.0 it fetches its
+   NVFP4 file there, 34 GB, and `qwen4-35b-a3b-trellis-3bpw` names the 27 GB
+   trellis file
    ([Qwen4-35B-A3B](../concepts/models-and-artifacts.md#qwen4-35b-a3b)).
    `qwen3.8-27b-abliterated` does not refuse anything:
    [its page](../guides/uncensored.md) comes first; on a 16 GB card its 16 GB

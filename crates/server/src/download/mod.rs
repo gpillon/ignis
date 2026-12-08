@@ -768,12 +768,16 @@ mod tests {
     }
 
     /// GitHub #808, `main`'s start path on an RTX 5090: a start naming
-    /// `qwen4-35b-a3b` and no artifact finds the catalog entry's one `.ignis`
-    /// file under `--download-path`, asks nothing, and prepares the model from
-    /// it under its own id, with no sidecar beside it (the reduced model the
-    /// converter wrote, repacked as one file under the entry's name). A start
-    /// naming no model still serves the 27B, the default: Qwen4-35B-A3B's file
-    /// on disk changes nothing, and the 27B's is what it fetches.
+    /// `qwen4-35b-a3b-trellis-3bpw` and no artifact finds the catalog entry's
+    /// one `.ignis` file under `--download-path`, asks nothing, and prepares
+    /// the model from it under its own id, with no sidecar beside it (the
+    /// reduced model the converter wrote, repacked as one file under the
+    /// entry's name). Spec #842: a start naming the family's name,
+    /// `qwen4-35b-a3b`, which found that file until 0.12.0, serves the card's
+    /// default entry, the NVFP4 file, and fetches it: the trellis file on disk
+    /// does not answer for it. A start naming no model still serves the 27B,
+    /// the default: Qwen4-35B-A3B's file on disk changes nothing, and the
+    /// 27B's is what it fetches.
     // The reduced artifact is the load tests' helper, built without `cuda`.
     #[cfg(not(feature = "cuda"))]
     #[test]
@@ -789,9 +793,9 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "one file, no sidecar");
 
         let dir_text = dir.display().to_string();
-        let options = start_config_with(&["--model-id", "qwen4-35b-a3b", "--profile", "none", "--download-path", &dir_text], crate::config::profile::RTX_5090_TOTAL_BYTES);
+        let options = start_config_with(&["--model-id", "qwen4-35b-a3b-trellis-3bpw", "--profile", "none", "--download-path", &dir_text], crate::config::profile::RTX_5090_TOTAL_BYTES);
         let served = start_model(&catalog, &options.model, options.card()).unwrap();
-        assert_eq!(served, "qwen4-35b-a3b-trellis-3bpw", "the family's name is served by the card's default entry");
+        assert_eq!(served, "qwen4-35b-a3b-trellis-3bpw", "its own entry");
         let mut named = settings(&served, &options.model_download_path);
         named.catalog = &catalog;
         let ArtifactSource::Use(path) = artifact_source(&named, |path| path.exists(), never_asked) else { panic!("on disk") };
@@ -799,9 +803,14 @@ mod tests {
         let options = served_start_options(options.clone(), &served, Some(&path), &catalog, options.card(), &|_| panic!("its own entry")).unwrap();
         let prepared = crate::load::prepare_model(&options, &path).unwrap_or_else(|refused| panic!("{refused}"));
         assert_eq!((prepared.family, prepared.model.as_str()), (ModelFamily::Qwen4_35bA3b, "qwen4-35b-a3b-trellis-3bpw"));
-        // The file a start under the old name found is the one the new id finds: nothing is fetched again.
-        let by_id = start_config_with(&["--model-id", "qwen4-35b-a3b-trellis-3bpw", "--profile", "none", "--download-path", &dir_text], crate::config::profile::RTX_5090_TOTAL_BYTES);
-        assert_eq!(start_model(&catalog, &by_id.model, by_id.card()).unwrap(), served);
+
+        let by_name = start_config_with(&["--model-id", "qwen4-35b-a3b", "--profile", "none", "--download-path", &dir_text], crate::config::profile::RTX_5090_TOTAL_BYTES);
+        let served = start_model(&catalog, &by_name.model, by_name.card()).unwrap();
+        assert_eq!(served, "qwen4-35b-a3b-nvfp4", "the family's name is served by the card's default entry");
+        let mut named = settings(&served, &by_name.model_download_path);
+        named.catalog = &catalog;
+        let ArtifactSource::Download { entry, .. } = artifact_source(&named, |path| path.exists(), |_, _| None) else { panic!("fetched") };
+        assert_eq!((entry.id.as_str(), entry.artifact.as_str()), ("qwen4-35b-a3b-nvfp4", "qwen4_35b_a3b_nvfp4.ignis"));
 
         let options = start_config_with(&["--download-path", &dir_text], crate::config::profile::RTX_5090_TOTAL_BYTES);
         let served = start_model(&catalog, &options.model, options.card()).unwrap();

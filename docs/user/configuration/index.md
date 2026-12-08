@@ -174,7 +174,7 @@ DFlash2 is never switched off; a budget named with
 `make` leaves the 27B's context to the profile, so it adapts; `MAX_CONTEXT=n`
 names one, which does not.
 
-An expert model (Qwen4-35B-A3B, Flash-Next) adapts its context alone, and for
+From 0.12.0 an expert model (Qwen4-35B-A3B, Flash-Next) adapts its context alone, and for
 another reason: not because its plan is refused, since its expert cache takes
 what the plan leaves, but because every routed expert on the card is faster
 than experts streamed from host memory. When the context the profile or the
