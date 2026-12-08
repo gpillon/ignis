@@ -13,7 +13,7 @@
   [the quality baseline of the 0.11.3 beta](2026-12-07-qwen4-35b-a3bs-quality-baseline-of-the-writing-route-on-the-0-11-3-beta.md),
   [ADR 0056](../adr/0056-speculation-past-eight-verify-rows-is-numerically-equivalent.md)
 - Superseded by: none
-- Summary: RTX 5090, Qwen4-35B-A3B, hq-e8-2b: prompt rows read keys as decode rows do, cuts move no bit; prompt KLD 0.058110 -> 0.063446 (1.092x, past the rule; writing route 0.063671); attention +2.2% at 65K tokens
+- Summary: RTX 5090, Qwen4-35B-A3B, hq-e8-2b: prompt rows read keys as decode rows do, cuts move no bit; prompt KLD 0.058110 -> 0.063446 (1.092x, accepted as the baseline); attention layer +9.5% at 2,048 tokens, +0.7% at 65K
 
 ## Question
 
@@ -48,6 +48,9 @@ keeps the old split: its BF16 stores move exactly the 44 and 80 rows of its 9- t
 rows, ending inside earlier windows) gives every output row and every store plane bit for bit on both KV formats; a
 560-row prompt call's rows read, for 160 sampled rows, every listed key bit for bit as the 560 one-row decode calls at
 their positions read it. Flash-Next's build of the same arm moves 2,380 and 2,060 rows on hq-e8-2b.
+`ignis_kernel_flash_next_sparse_attention_qwen4_test`'s prompt arm: a dense call's Dense form (below) gives its
+PerRow form's output bit for bit at 1, 7, 64, 257 and 2,048 rows, from positions 0, 1,021 and 3, every copy of a key
+(its own row, its window row, its far row) holding values of its own.
 
 **Cost** (`ignis_kernel_flash_next_layers_bench qwen4-35b-a3b`, a 65,536-token prompt in 32 chunks of 2,048 on
 hq-e8-2b, each chunk's two forms alternated five times, the sums of their medians; run in a quiet window, no build
@@ -67,6 +70,30 @@ round-trip 2,048 rows through the ring. Over Qwen4-35B-A3B's 10 attention layers
 65,536-token prompt (0.3% of its 5.02 s of GPU time on the
 [0.11.3 beta](2026-12-07-qwen4-35b-a3bs-written-token-and-prompt-by-stage-on-the-0-11-3-beta.md)), and about 7 ms
 more on a prompt of 2,048 tokens or fewer, which is all dense first chunk (about 5% of a 2,048-token chunk's 152 ms).
+
+**The Dense form** (#891's follow-up). A dense chunk's rows share each K/V tile again: `attend_prompt`'s Dense form
+runs 8 positions of the call a CTA on one KV head, two positions a warp (their 8 query heads each, the MMA's 16 rows),
+and gives each row the copy the PerRow form gives it. A pair's rows read different copies only of their own two keys
+and of the key 512 before the first; that 8-key block is computed for each row apart. Each step is the PerRow form's
+on its operands in its order, the BF16 weights of a 32-key tile summed as its shuffles sum them. A listed chunk keeps
+the PerRow form. The same bench, each call's three forms alternated five times, the medians (a quiet window, no build
+on the host):
+
+| | 0.11.3's rule | PerRow | Dense |
+|---|---:|---:|---:|
+| 512 tokens (one dense chunk), the layer | 314.7 us | 344.7 us, +9.5% | 338.0 us, +7.4% |
+| 512 tokens, the attention alone | 64.0 us | 101.9 us | 92.7 us |
+| 2,048 tokens (one dense chunk), the layer | 1,072.7 us | 1,763.1 us, +64.4% | 1,174.8 us, +9.5% |
+| 2,048 tokens, the attention alone | 346.1 us | 1,020.6 us | 444.3 us, +28.4% |
+| 65,536 tokens in chunks of 2,048, the layer | 89.17 ms | 90.54 ms, +1.53% | 89.83 ms, +0.73% |
+| 65,536 tokens, the attention alone | 65.07 ms | 66.57 ms, +2.30% | 65.91 ms, +1.29% |
+
+Of a 2,048-token prompt's 102 us more, the decode and append of the rows read take 12.5 us (38.2 to 50.7 us) and the
+Dense kernel 86 us more than the dense kernel (308 to 394 us). Over the 10 attention layers: about 1.0 ms more on a
+2,048-token prompt (0.7% of its chunk), 0.23 ms on a 512-token one, 6.6 ms on a 65,536-token one. A first build of
+the form differed in two ways, its V tile copied during the tile's scores rather than a tile ahead and its softmax's
+sum taking a third more shuffles; in a window with builds on the host it read at 2,048 tokens 1,194.5 us the layer and
+456.4 us the attention alone, 1.7% and 2.7% more.
 
 **Quality** (`qwen4_kld`, 197,440 positions, against BF16 reference logits; KL in nats, top-1 in percent; before is
 the [0.11.3 beta's baseline](2026-12-07-qwen4-35b-a3bs-quality-baseline-of-the-writing-route-on-the-0-11-3-beta.md),
@@ -111,16 +138,18 @@ code highest, 1.094x; prose 1.007x). Against the old rule it read 1.046x, -0.28 
    real loss on the prompt's own positions, not only a change of what the metric reads.
 3. **Under the quality rule the move fails**: 1.092x pooled (the rule: at most 1.05x), top-1 -0.44 points (within
    0.5), and seven domains past 1.10x (chat, code, en and prose at 2,048 tokens, both long8192 domains and their
-   pool). The rule names the owner for it.
-4. **The cost is past 2% of the attention**: 2.2% of the attention alone on a 65,536-token prompt (1.5% of the
-   attention layer, 0.3% of the prompt), and +65% of the layer on a prompt of 2,048 tokens or fewer, which gives up
-   the dense kernel (about 7 ms a prompt).
+   pool). The rule names the owner for it. The owner accepted it on 2026-12-08: the prompt route's baseline on
+   hq-e8-2b is 0.063446 now.
+4. **The cost is past 2% of the attention on short prompts**: on the Dense form, +9.5% of the attention layer on a
+   2,048-token prompt and +7.4% on a 512-token one (about 1.0 and 0.23 ms a prompt; the PerRow form's +64%, about
+   7 ms, is won back but for these), +0.7% of the layer on a 65,536-token prompt (1.3% of the attention alone,
+   0.1% of the prompt). Where the Dense kernel's 86 us more go is not measured (Limits).
 
 ## Implications
 
 A prompt's bits, and so its answer, no longer depend on how the server cut it (a prefix reused from the cache, a
 chunk narrowed while a lane decodes). The price is the prompt route's quality on hq-e8-2b, now the writing route's;
-the quality rule's limit is passed, which is the owner's call. Every later prompt-route ratio on hq-e8-2b, #880's
+the quality rule's limit is passed, and the owner accepted it. Every later prompt-route ratio on hq-e8-2b, #880's
 FP8 activations among them, is measured against the new figure.
 
 ## Limits and unknowns
@@ -137,9 +166,17 @@ FP8 activations among them, is measured against the new figure.
   quality after a prefilled prompt, before or after.
 - A prompt call always carries one lane (`program_prefill`, the trunk and the MTP head); a call of more lanes and
   more than one token would keep the old rule.
-- The cost has two known alternatives, not built: a dense form for the first chunk, with each row of a CTA choosing
-  the window's or the codec's copy of a key; and decoding only the listed keys' rows instead of every visible row.
+- The cost had two known alternatives: a dense form for a dense chunk, each row of a CTA choosing the window's or the
+  codec's copy of a key, is built (the Dense form); decoding only the listed keys' rows instead of every visible row
+  is not.
+- Where the Dense kernel's 86 us more than the dense kernel's go, on a 2,048-token prompt, is not measured: copying V
+  a tile ahead and a third fewer shuffles in its softmax, together, moved it by at most 3%. Observed: it holds 255
+  registers and 168 bytes of stack a thread, the dense kernel 223 and 16; it runs the PerRow form's softmax steps on
+  each 32-key tile (its BF16 weights, their sum in its order), where the dense kernel keeps a lane's sum and adds the
+  quad's once at the end.
 
 ## Follow-ups
 
-- The owner's decision on the quality rule's verdict (#891).
+- The Dense form's gap to the dense kernel on prompts of 2,048 tokens or fewer (+9.5% of the layer, against a goal
+  of 2%): the Dense kernel's 86 us, where they go not measured, and the 12.5 us decode and append.
+- Decoding only the listed keys' rows of a listed chunk.
