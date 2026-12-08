@@ -3159,14 +3159,17 @@ mod tests {
 
     /// #843: state saved under the context a profile gave, resumed under the
     /// one an expert model's load lowered it to. No retained slot, KV-RAM
-    /// entry or KV-disk file outlives the load that wrote it, so the file a
-    /// later load meets is the one place the two contexts can meet: its
-    /// identity names no context, and the rotary table only where the
-    /// context moves it. Qwen4-35B-A3B's table stays at any context the
-    /// ladder plans, so the file is read; Flash-Next's moves, so the file is
-    /// refused by name. Either way a conversation longer than the lowered
-    /// context is refused at submission by the limit the scheduler is given,
-    /// the lowered one (`SubmitError::ContextExceeded`).
+    /// entry or KV-disk file outlives the load that wrote it, so a KV-disk
+    /// file put in a later load's directory is the one place the two contexts
+    /// could meet: its identity names no context, and the rotary table only
+    /// where the context moves it, which is what these shapes give it.
+    /// Qwen4-35B-A3B's table stays at any context the ladder plans, so the
+    /// file is read; Flash-Next's moves, so the file is refused by name
+    /// (the save and the resume through real files:
+    /// `kv_disk_transfers::a_file_saved_at_the_profiles_context_is_read_or_refused_by_name_at_an_adapted_one`
+    /// in ignis-runtime's CPU suite). Either way a conversation longer than
+    /// the lowered context is refused at submission by the limit the
+    /// scheduler is given, the lowered one (`SubmitError::ContextExceeded`).
     #[test]
     fn state_saved_at_the_profiles_context_is_read_or_refused_by_name_at_an_adapted_one() {
         use ignis_core::compute::ModelFamily::{FlashNext, Qwen4_35bA3b};
