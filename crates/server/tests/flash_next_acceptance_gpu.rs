@@ -10,8 +10,12 @@
 //!   quantization-only figure; the MMLU-Pro proxy at least 71%, paired
 //!   against the BF16 and quantized answers (acceptance 8) -- at this
 //!   artifact, the owner's accepted miss below ([`ACCEPTED_MMLU_MISS`]).
-//! - On hq-e8-2b, the serving default: the same per-domain KLD, reported
-//!   beside the BF16 figures (acceptance 7), not judged.
+//! - On hq-e8-2b, the serving default: the per-domain KLD on the 8192-token
+//!   windows, reported beside the BF16 figures (acceptance 7), not judged.
+//!   Its 2048-token windows are not run (GitHub #901): each is one prefill
+//!   chunk at the load's 2048-token chunk, which reads no hq page back, so
+//!   they computed the BF16 run's rows (equal to 5 decimals on 2026-12-07),
+//!   which the BF16 leg judges; the test asserts the chunk that makes it so.
 //!
 //! The engine is `ignis_core::flash_next::FlashNextEngine::span_logits`
 //! (prefill chunks at the serving width, every row's head), wrapped here in
@@ -106,16 +110,20 @@ fn acceptance_4_to_8_on_bf16_kv_and_the_hq_kld_beside_it() {
     };
     eprintln!("BF16 KV:\n{}", acceptance.render_with(ACCEPTED_MMLU_MISS));
 
-    let (hq_2048, hq_8192) = {
+    // GitHub #901: a 2048-token window is one chunk of the load below, so on
+    // hq-e8-2b it computes the BF16 run's rows: not run. A smaller default
+    // chunk would make it read hq pages back, and the run would be its own.
+    let chunk = EngineOptions::default().prefill_chunk_tokens;
+    assert!(
+        chunk >= 2048,
+        "the default prefill chunk, {chunk}, is under 2048: an hq-e8-2b 2048-token window reads hq pages back, so run test2048 on hq-e8-2b again"
+    );
+    let hq_8192 = {
         let Some(mut engine) = load(&dir, KvFormat::HqE8_2b) else { return };
-        let mut judged = |set: &str, figures| {
-            let set = ReferenceSet::read(&references.join(set)).unwrap_or_else(|e| panic!("{e}"));
-            let run = run_set(&mut engine, &set, None).unwrap_or_else(|e| panic!("hq-e8-2b KV: {e}"));
-            kld::judge(&run.kld, figures).unwrap_or_else(|e| panic!("{e}"))
-        };
-        (judged("test2048", &record.kld.quantized), judged("long8192", &record.kld_long8192.q))
+        let set = ReferenceSet::read(&references.join("long8192")).unwrap_or_else(|e| panic!("{e}"));
+        let run = run_set(&mut engine, &set, None).unwrap_or_else(|e| panic!("hq-e8-2b KV: {e}"));
+        kld::judge(&run.kld, &record.kld_long8192.q).unwrap_or_else(|e| panic!("{e}"))
     };
-    print_kld("hq-e8-2b KV, 2048-token windows (acceptance 7, reported)", &hq_2048);
     print_kld("hq-e8-2b KV, 8192-token windows (acceptance 7, reported)", &hq_8192);
 
     assert!(
