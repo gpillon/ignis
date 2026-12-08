@@ -40,7 +40,7 @@ serde_json = { workspace = true, features = ["float_roundtrip"] }
 # `frontend/tokenizer.json` (the HuggingFace `tokenizers` format) and
 # renders `frontend/chat_template.jinja` (a Jinja template). Both are
 # pure-Rust, CPU-only, and idiomatic for their formats.
-tokenizers = "0.21"
+tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
 # The `json` feature (not a minijinja default) brings serde_json into
 # minijinja; the chat template's `tojson` itself is the reference's
 # (`frontend.rs` `reference_tojson`, GitHub #172). `preserve_order` makes
