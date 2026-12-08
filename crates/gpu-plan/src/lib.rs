@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// A test file's tier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tier {
-    /// Runs in the quick tier when the diff touches one of its areas.
+    /// Runs in the quick tier when the diff touches one of its areas; a
+    /// narrowed one ([`Entry::narrow`]) under its env.
     Quick,
     /// Runs in the full profile alone.
     Full,
@@ -26,6 +27,26 @@ pub struct Entry {
     /// Its path from the repository's root, `crates/<crate>/tests/<name>.rs`.
     pub path: String,
     pub areas: Vec<String>,
+    /// A `narrow` line's env: the quick tier runs the file under it, the full
+    /// profile without it.
+    pub narrow: Option<Narrow>,
+}
+
+/// How the quick tier narrows an exhaustive test file: through env knobs the
+/// file already reads, to one representative run of each code path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Narrow {
+    /// The `K=V` pairs, in the manifest's order.
+    pub env: Vec<(String, String)>,
+    /// What the narrowing leaves out, for the plan's reader.
+    pub leaves_out: String,
+}
+
+impl Narrow {
+    /// The env as the plan prints it: `K=V` pairs, space-separated.
+    pub fn env_line(&self) -> String {
+        self.env.iter().map(|(key, value)| format!("{key}={value}")).collect::<Vec<_>>().join(" ")
+    }
 }
 
 /// The manifest, `mk/gpu-tests.txt`.
@@ -67,6 +88,8 @@ pub enum Why {
 pub struct Run {
     pub path: String,
     pub why: Why,
+    /// The env a narrowed file runs under.
+    pub narrow: Option<Narrow>,
 }
 
 /// Which of the kernel leaf's op tests (CTest) the quick tier runs.
@@ -101,6 +124,9 @@ pub struct Plan {
 /// ```text
 /// area <name> <glob>...          the paths an area claims
 /// quick <test file> <area>...    runs when the diff touches one of its areas
+/// narrow <test file> <area>... env K=V...: <what it leaves out>
+///                                a quick file run under env knobs it reads;
+///                                the full profile runs it whole
 /// full <test file> <area>...     runs in the full profile alone
 /// canary <test file> <area>...   runs in the quick tier whatever the diff
 /// exempt <test file>: <reason>   holds no GPU test the profile runs
@@ -136,7 +162,26 @@ pub fn parse(text: &str) -> Result<Manifest, String> {
                     _ => Tier::Canary,
                 };
                 let path = words.next().ok_or_else(|| at("a test file's line names no file".into()))?;
-                manifest.entries.push(Entry { tier, path: path.to_owned(), areas: words.map(str::to_owned).collect() });
+                manifest.entries.push(Entry { tier, path: path.to_owned(), areas: words.map(str::to_owned).collect(), narrow: None });
+            }
+            "narrow" => {
+                let (head, leaves_out) = line.split_once(": ").ok_or_else(|| at("a narrow line says what the narrowing leaves out after a colon".into()))?;
+                let mut words = head.split_whitespace().skip(1);
+                let path = words.next().ok_or_else(|| at("a test file's line names no file".into()))?;
+                let areas: Vec<String> = words.by_ref().take_while(|word| *word != "env").map(str::to_owned).collect();
+                let mut env = Vec::new();
+                for pair in words {
+                    let (key, value) = pair
+                        .split_once('=')
+                        .filter(|(key, value)| !key.is_empty() && !value.is_empty() && key.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+                        .ok_or_else(|| at(format!("`{pair}` is no K=V")))?;
+                    env.push((key.to_owned(), value.to_owned()));
+                }
+                if env.is_empty() {
+                    return Err(at("a narrow line names no env: `env K=V...` after its areas".into()));
+                }
+                let narrow = Narrow { env, leaves_out: leaves_out.trim().to_owned() };
+                manifest.entries.push(Entry { tier: Tier::Quick, path: path.to_owned(), areas, narrow: Some(narrow) });
             }
             "watch" | "cpu" => {
                 let globs = if directive == "watch" { &mut manifest.watch } else { &mut manifest.cpu };
@@ -402,6 +447,9 @@ pub struct Tree {
     pub ignored: BTreeSet<String>,
     /// `kernel/tests/CMakeLists.txt`, which names the op tests.
     pub ctest_cmake: String,
+    /// The text of the files in `ignored`, by path: a narrowed file's env
+    /// knobs are checked against it.
+    pub sources: BTreeMap<String, String>,
 }
 
 /// Whether a Rust source holds an `#[ignore]`d test: a line that starts with
@@ -461,6 +509,15 @@ pub fn check(manifest: &Manifest, tree: &Tree) -> Vec<String> {
             }
         }
     }
+    for entry in &manifest.entries {
+        let Some(narrow) = &entry.narrow else { continue };
+        let source = tree.sources.get(&entry.path).map_or("", String::as_str);
+        for (key, _) in &narrow.env {
+            if !source.contains(&format!("\"{key}\"")) {
+                problems.push(format!("{} narrows with {key}, which its source never reads", entry.path));
+            }
+        }
+    }
     let op_tests = ctest_names(&tree.ctest_cmake);
     for (prefix, _) in &manifest.ctest {
         if prefix.is_empty() || !prefix.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
@@ -508,7 +565,7 @@ pub fn select(manifest: &Manifest, changed: &[&str], includes: &Includes, skips:
         if why.is_some() && skips.iter().any(|skip| entry.path == *skip || binary(&entry.path) == *skip) {
             skipped.push(entry.path.clone());
         } else if let Some(why) = why {
-            runs.push(Run { path: entry.path.clone(), why });
+            runs.push(Run { path: entry.path.clone(), why, narrow: entry.narrow.clone() });
         }
     }
     Ok(Plan { ctest: manifest.ctest(changed), runs, left_out, unclaimed, skipped })
@@ -517,8 +574,9 @@ pub fn select(manifest: &Manifest, changed: &[&str], includes: &Includes, skips:
 /// The plan as the profile scripts read it: `#` lines that say why, for the
 /// reader, then `ctest none`, `ctest all` or `ctest <regex>` (a `ctest -R`
 /// filter), then one `run <package> <binary>...` per package, the packages in
-/// the order their first file appears. `packages` maps a crate's directory
-/// under `crates/` to its package's name.
+/// the order their first file appears, then one `narrow <package> <binary>
+/// K=V...` per narrowed file, run on its own under that env. `packages` maps
+/// a crate's directory under `crates/` to its package's name.
 pub fn render(plan: &Plan, packages: &BTreeMap<String, String>) -> String {
     let mut text = String::from("# the GPU profile's quick tier (#892): why each test file runs
 ");
@@ -529,7 +587,8 @@ pub fn render(plan: &Plan, packages: &BTreeMap<String, String>) -> String {
             Why::Own { path } => format!("its own file ({path})"),
             Why::Unclaimed { path } => format!("unclaimed ({path})"),
         };
-        text += &format!("# {}: {why}
+        let narrowed = run.narrow.as_ref().map_or(String::new(), |narrow| format!(", narrowed to {}, leaving out {}", narrow.env_line(), narrow.leaves_out));
+        text += &format!("# {}: {why}{narrowed}
 ", run.path);
     }
     for path in &plan.unclaimed {
@@ -555,19 +614,28 @@ ctest all
 ctest ^({})
 ", prefixes.join("|")),
     };
-    let mut order: Vec<&str> = Vec::new();
-    let mut binaries: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for run in &plan.runs {
-        let krate = run.path.split('/').nth(1).unwrap_or("");
-        let package = packages.get(krate).map(String::as_str).unwrap_or(krate);
-        if !binaries.contains_key(package) {
-            order.push(package);
+    let package_of = |path: &str| {
+        let krate = path.split('/').nth(1).unwrap_or("");
+        packages.get(krate).cloned().unwrap_or_else(|| krate.to_owned())
+    };
+    let mut order: Vec<String> = Vec::new();
+    let mut binaries: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for run in plan.runs.iter().filter(|run| run.narrow.is_none()) {
+        let package = package_of(&run.path);
+        if !binaries.contains_key(&package) {
+            order.push(package.clone());
         }
         binaries.entry(package).or_default().push(binary(&run.path));
     }
-    for package in order {
+    for package in &order {
         text += &format!("run {package} {}
 ", binaries[package].join(" "));
+    }
+    for run in &plan.runs {
+        if let Some(narrow) = &run.narrow {
+            text += &format!("narrow {} {} {}
+", package_of(&run.path), binary(&run.path), narrow.env_line());
+        }
     }
     text
 }
@@ -800,6 +868,65 @@ endif()
     }
 
     #[test]
+    fn a_narrowed_file_runs_as_a_quick_one_under_its_env_and_says_what_the_narrowing_leaves_out() {
+        let m = manifest(
+            "watch crates/*/src/**\n\
+             area rounds crates/core/src/verify_run.rs\n\
+             area image crates/core/src/image.rs\n\
+             narrow crates/core/tests/round_identity_gpu.rs rounds env IGNIS_ROUND_IDENTITY_LOADS=nvfp4-dflash2,trellis-12gb IGNIS_ROUND_IDENTITY_WEIGHTS=fp8: the bf16 weights, ten loads\n\
+             quick crates/core/tests/image_gpu.rs image\n",
+        );
+        let packages = BTreeMap::from([("core".to_owned(), "ignis-core".to_owned())]);
+        let env = "IGNIS_ROUND_IDENTITY_LOADS=nvfp4-dflash2,trellis-12gb IGNIS_ROUND_IDENTITY_WEIGHTS=fp8";
+
+        let plan = select(&m, &["crates/core/src/image.rs"], &Includes::new(), &[]).unwrap();
+        assert_eq!(ran(&plan), ["crates/core/tests/image_gpu.rs"]);
+        let plan = select(&m, &["crates/core/src/verify_run.rs"], &Includes::new(), &[]).unwrap();
+        assert_eq!(ran(&plan), ["crates/core/tests/round_identity_gpu.rs"]);
+        assert!(plan.left_out.is_empty(), "a narrowed file runs, narrowed: {plan:?}");
+        let text = render(&plan, &packages);
+        let lines: Vec<&str> = text.lines().filter(|line| !line.starts_with('#')).collect();
+        assert_eq!(lines, ["ctest none".to_owned(), format!("narrow ignis-core round_identity_gpu {env}")]);
+        let said = format!(
+            "# crates/core/tests/round_identity_gpu.rs: area rounds (crates/core/src/verify_run.rs), narrowed to {env}, leaving out the bf16 weights, ten loads"
+        );
+        assert!(text.lines().any(|line| line == said), "no line `{said}` in:\n{text}");
+
+        let plan = select(&m, &["crates/core/src/step.rs"], &Includes::new(), &[]).unwrap();
+        assert_eq!(ran(&plan), ["crates/core/tests/round_identity_gpu.rs", "crates/core/tests/image_gpu.rs"]);
+        let text = render(&plan, &packages);
+        let lines: Vec<&str> = text.lines().filter(|line| !line.starts_with('#')).collect();
+        assert_eq!(lines, ["ctest none".to_owned(), "run ignis-core image_gpu".to_owned(), format!("narrow ignis-core round_identity_gpu {env}")]);
+
+        for (line, error) in [
+            ("narrow crates/core/tests/x_gpu.rs rounds: everything", "names no env"),
+            ("narrow crates/core/tests/x_gpu.rs rounds env IGNIS_X=1", "what the narrowing leaves out"),
+            ("narrow crates/core/tests/x_gpu.rs rounds env IGNIS_X: two loads", "`IGNIS_X` is no K=V"),
+            ("narrow crates/core/tests/x_gpu.rs rounds env IGNIS_X=a b: two loads", "`b` is no K=V"),
+        ] {
+            let e = parse(line).unwrap_err();
+            assert!(e.contains(error), "`{line}`: {e}");
+        }
+    }
+
+    #[test]
+    fn the_check_names_an_env_knob_a_narrowed_file_never_reads() {
+        let tree = Tree {
+            files: ["crates/core/tests/r_gpu.rs", "crates/core/src/kv.rs"].map(str::to_owned).into(),
+            ignored: ["crates/core/tests/r_gpu.rs"].map(str::to_owned).into(),
+            sources: BTreeMap::from([(
+                "crates/core/tests/r_gpu.rs".to_owned(),
+                "fn loads() -> String { std::env::var(\"IGNIS_R_LOADS\").unwrap_or_default() }".to_owned(),
+            )]),
+            ..Tree::default()
+        };
+        let good = manifest("area kv crates/core/src/kv.rs\nnarrow crates/core/tests/r_gpu.rs kv env IGNIS_R_LOADS=a: b\n");
+        assert_eq!(check(&good, &tree), Vec::<String>::new());
+        let bad = manifest("area kv crates/core/src/kv.rs\nnarrow crates/core/tests/r_gpu.rs kv env IGNIS_R_LOADS=a IGNIS_R_LOAD=a: b\n");
+        assert_eq!(check(&bad, &tree), ["crates/core/tests/r_gpu.rs narrows with IGNIS_R_LOAD, which its source never reads"]);
+    }
+
+    #[test]
     fn a_test_files_includes_are_its_path_attributes_and_mod_lines_a_mod_rs_the_whole_directory() {
         let source = "#![cfg(unix)]
                       #[path = \"support/mod.rs\"]
@@ -831,6 +958,7 @@ endif()
                 .into(),
             ignored: ["crates/core/tests/a_gpu.rs", "crates/core/tests/b_gpu.rs", "crates/server/src/speech/cpu.rs"].map(str::to_owned).into(),
             ctest_cmake: "add_test(NAME ignis_kernel_moe_decode_test COMMAND x)".to_owned(),
+            ..Tree::default()
         };
         let good = manifest(
             "watch kernel/** crates/*/src/**

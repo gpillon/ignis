@@ -1,11 +1,12 @@
 //! The quick tier's manifest, `mk/gpu-tests.txt`, against the tree (#892):
 //! every file that holds an `#[ignore]`d test in a crate the GPU profile
 //! sweeps is listed, with its tier and areas, or exempt with its reason, and
-//! every line names a file, an area and a CTest prefix that exist. A new GPU
+//! every line names a file, an area and a CTest prefix that exist, and a
+//! narrowed file's env knobs are ones its source reads. A new GPU
 //! test file cannot be forgotten by the quick tier: this fails until it is
 //! listed.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use ignis_gpu_plan::{Tree, check, holds_an_ignored_test, parse};
@@ -45,7 +46,7 @@ fn tree() -> Tree {
     // The profile sweeps every crate but ignis-speech, whose ignored tests
     // are CPU legs on the study disk: a test file is a `tests/*.rs` target, a
     // library's ignored tests sit in its `src/`.
-    let ignored = files
+    let sources: BTreeMap<String, String> = files
         .iter()
         .filter(|path| {
             let parts: Vec<&str> = path.split('/').collect();
@@ -53,10 +54,11 @@ fn tree() -> Tree {
             let library = parts.len() >= 4 && parts[2] == "src";
             parts[0] == "crates" && parts[1] != "speech" && path.ends_with(".rs") && (test_target || library)
         })
-        .filter(|path| holds_an_ignored_test(&read(&root.join(path))))
-        .cloned()
+        .map(|path| (path.clone(), read(&root.join(path))))
+        .filter(|(_, source)| holds_an_ignored_test(source))
         .collect();
-    Tree { files, ignored, ctest_cmake: read(&root.join("kernel/tests/CMakeLists.txt")) }
+    let ignored = sources.keys().cloned().collect();
+    Tree { files, ignored, ctest_cmake: read(&root.join("kernel/tests/CMakeLists.txt")), sources }
 }
 
 #[test]

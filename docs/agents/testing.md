@@ -376,7 +376,13 @@ touch. The quick tier runs what the diff's areas need:
   `full`, run only by `make gpu-profile`, for a file that is exhaustive (every
   load, width or arm), runs more than about four minutes, or measures rather
   than checks; `canary`, run whatever the diff, one served test per model
-  family (the 27B, Flash-Next, Qwen4-35B-A3B). An `area` line names the paths
+  family (the 27B, Flash-Next, Qwen4-35B-A3B); `narrow`, an exhaustive file
+  the quick tier runs as a quick one under env knobs its own source reads
+  (`env K=V...`), picked so that each code path (each drafter, round shape,
+  load family) runs once, with what that leaves out after a colon, which the
+  plan prints; the full profile runs it whole. Today `round_identity_gpu`
+  alone, an estimated 14 of its 43 minutes. The other exhaustive files stay `full`,
+  the manifest's header says why. An `area` line names the paths
   an area claims; a `ctest` line, the op tests (a CTest name prefix) a kernel
   change in its areas runs. The file's header gives the format.
 - **What is claimed by no area runs everything.** A changed path under
@@ -389,20 +395,24 @@ touch. The quick tier runs what the diff's areas need:
 - **The plan** is `crates/gpu-plan` (no dependencies, no GPU), which both
   profile scripts call: `cargo run -q -p ignis-gpu-plan --bin gpu-plan --
   --base <ref>` prints each file with why it runs, the full files the diff
-  touches that it leaves out, `ctest none|all|<regex>` and one
-  `run <package> <binary>...` per package. `--head <ref>` plans a commit
-  range without checking it out.
+  touches that it leaves out, `ctest none|all|<regex>`, one
+  `run <package> <binary>...` per package and one
+  `narrow <package> <binary> K=V...` per narrowed file. `--head <ref>` plans
+  a commit range without checking it out.
 - **The run** is the profile's, from the same script (`-Quick`, `-Base`,
   `-Skip`, `-DryRun` on Windows; `--quick`, `--base`, `--skip`, `--dry-run` on
   Linux): the builds before the lock (Windows), then the lock, the preflight,
   CTest with the plan's filter, the CPU oracle when the plan names
   `layer_reference_real`, and each package's binaries serialized as stage 3,
-  every one run however an earlier one ended. `GPU_QUICK_SKIP` names files a
+  every one run however an earlier one ended, then each narrowed file on its
+  own with its env set for that run alone. `GPU_QUICK_SKIP` names files a
   gate already ran green on the same tree.
 - **The guard**: `cargo test -p ignis-gpu-plan` fails when a file holding an
   `#[ignore]`d test (under a crate's `tests/` or `src/`, speech aside) is not
   in the manifest, when the manifest names a file, an area or a CTest prefix
-  that does not exist, or a glob that matches nothing. A new GPU test file
+  that does not exist, a glob that matches nothing, or a `narrow` key its
+  file's source holds no `"K"` literal of (a typo guard: it does not prove
+  the test reads the key, only names it). A new GPU test file
   takes its line in the same commit; a file whose tests the profile never
   runs (a feature it does not turn on, a not-GPU leg) is `exempt` with its
   reason.

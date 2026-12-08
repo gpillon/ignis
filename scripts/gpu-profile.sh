@@ -181,10 +181,12 @@ for leg in "${not_gpu_legs[@]}"; do skips+=(--skip "$leg"); done
 
 # --quick's plan, before the lock: it needs no card. Read into CTest's
 # arguments (none when the plan runs no op test), whether the CPU oracle runs,
-# and one run's flags per package, plain names split on spaces.
+# and one run's flags per package, plain names split on spaces, then one per
+# narrowed file, its env (K=V pairs, for that run alone) in quick_envs.
 quick_ctest=()
 quick_oracle=0
 quick_runs=()
+quick_envs=()
 if [ "$quick" = 1 ]; then
     plan_args=(--base "$base")
     for name in ${quick_skips[@]+"${quick_skips[@]}"}; do plan_args+=(--skip "$name"); done
@@ -208,7 +210,14 @@ if [ "$quick" = 1 ]; then
                     # The CPU oracle runs as its own stage, at full parallelism.
                     if [ "$binary" = layer_reference_real ]; then quick_oracle=1; else flags+=" --test $binary"; binaries=1; fi
                 done
-                if [ "$binaries" = 1 ]; then quick_runs+=("$flags"); fi ;;
+                if [ "$binaries" = 1 ]; then quick_runs+=("$flags"); quick_envs+=(""); fi ;;
+            narrow)
+                [ "$skip_cargo" = 0 ] || continue
+                read -r package binary pairs <<< "$rest"
+                quick_runs+=("-p $package --features cuda --target $target --test $binary")
+                quick_envs+=("$pairs") ;;
+            \#*|'') ;;
+            *) fail_with_code "the quick tier's plan (a line it does not know: $word $rest)" 2 ;;
         esac
     done <<< "$plan"
     if [ "$dry_run" = 1 ]; then
@@ -218,7 +227,7 @@ if [ "$quick" = 1 ]; then
             echo "  ctest ${quick_ctest[*]}"
         fi
         if [ "$quick_oracle" = 1 ]; then echo "  $cargo test -p ignis-artifact --features cuda --target $target --test layer_reference_real -- --ignored --nocapture"; fi
-        for run in ${quick_runs[@]+"${quick_runs[@]}"}; do echo "  $cargo test $run --no-fail-fast -- --ignored ${sweep_run[*]} ${skips[*]}"; done
+        for i in ${quick_runs[@]+"${!quick_runs[@]}"}; do echo "  ${quick_envs[$i]:+${quick_envs[$i]} }$cargo test ${quick_runs[$i]} --no-fail-fast -- --ignored ${sweep_run[*]} ${skips[*]}"; done
         echo "GPU profile: dry run -- nothing built, the GPU lock and the card untouched."
         exit 0
     fi
@@ -228,10 +237,10 @@ fi
 # every one runs however an earlier one ended, and the first failure's code
 # is the stage's.
 quick_sweep() {
-    local first=0 run code
-    for run in "${quick_runs[@]}"; do
-        # shellcheck disable=SC2086 # plain names, split on purpose
-        "$cargo" test $run --no-fail-fast -- --ignored "${sweep_run[@]}" "${skips[@]}"
+    local first=0 i code
+    for i in "${!quick_runs[@]}"; do
+        # shellcheck disable=SC2086 # plain names and K=V pairs, split on purpose
+        env ${quick_envs[$i]} "$cargo" test ${quick_runs[$i]} --no-fail-fast -- --ignored "${sweep_run[@]}" "${skips[@]}"
         code=$?
         if [ "$code" -ne 0 ] && [ "$first" -eq 0 ]; then first=$code; fi
     done

@@ -145,8 +145,11 @@ test files `mk/gpu-tests.txt` lists as `quick` whose areas the diff touches,
 the diff taken against the merge base of `GPU_QUICK_BASE` (`main`) and `HEAD`
 with the working tree's changes and untracked files, one served canary per
 model family whatever the diff, and the leaf's op tests (CTest) of the kernel
-areas it touches, none when `kernel/` is untouched. The exhaustive files run
-only in `make gpu-profile`. `GPU_QUICK_SKIP=a_gpu,b_gpu` leaves out test files
+areas it touches, none when `kernel/` is untouched. An exhaustive file whose
+own environment switches can keep one run of each code path (`narrow` in the
+manifest) runs narrowed, under those switches, and the dry run says what that
+leaves out; the other exhaustive files, and every one whole, run only in
+`make gpu-profile`. `GPU_QUICK_SKIP=a_gpu,b_gpu` leaves out test files
 a gate already ran on the same tree, by binary name or path. `DRY_RUN=1` prints
 the plan, each file with the reason it runs, and the commands, then leaves
 before any build, the lock and the card:

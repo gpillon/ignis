@@ -341,7 +341,8 @@ $Hold = $null
 # -Quick's plan (#892), read into the commands the run makes, which -DryRun
 # prints: the builds before the lock, then CTest's arguments (or $null), the
 # CPU oracle's when the plan names its binary, and one serialized run per
-# package, each with stage 3's flags and skips.
+# package, each with stage 3's flags and skips, then one per narrowed file
+# under its env (K=V pairs, set for that run alone).
 function Get-QuickPlan {
     $planArguments = @('--base', $Base)
     if ($Skip.Count -gt 0) { $planArguments += @('--skip', ($Skip -join ',')) }
@@ -351,6 +352,7 @@ function Get-QuickPlan {
     $skips = @("--skip", $CpuOracleTest)
     foreach ($leg in $NotGpuLegs) { $skips += @("--skip", $leg) }
     foreach ($line in $text) {
+        if ($line -eq '' -or $line.StartsWith('#')) { continue }
         if ($line -match '^ctest (\S+)$') {
             if ($Matches[1] -ne 'none' -and -not $SkipKernelBuild) {
                 $plan.Kernel = $true
@@ -365,7 +367,14 @@ function Get-QuickPlan {
             }
             if ($flags.Count -eq 4) { continue }
             $plan.Builds += , $flags
-            $plan.Runs += , (@('test') + $flags + @('--no-fail-fast', '--', '--ignored') + $SweepRun + $skips)
+            $plan.Runs += [pscustomobject]@{ Env = @(); Arguments = @('test') + $flags + @('--no-fail-fast', '--', '--ignored') + $SweepRun + $skips }
+        } elseif ($line -match '^narrow (\S+) (\S+) (.+)$') {
+            if ($SkipCargoTests) { continue }
+            $flags = @('-p', $Matches[1], '--features', 'cuda', '--test', $Matches[2])
+            $plan.Builds += , $flags
+            $plan.Runs += [pscustomobject]@{ Env = @($Matches[3] -split ' '); Arguments = @('test') + $flags + @('--no-fail-fast', '--', '--ignored') + $SweepRun + $skips }
+        } elseif ($line -notmatch '^run ') {
+            FailWithCode "the quick tier's plan (a line it does not know: $line)" 2
         }
     }
     if ($plan.Oracle) { $plan.Builds = @(, $CpuOracleBuild) + $plan.Builds }
@@ -395,7 +404,7 @@ try {
             Write-Host "GPU profile: dry run -- under the lock, after the preflight:"
             if ($QuickPlan.Ctest) { Write-Host "  $(Get-Ctest) $($QuickPlan.Ctest -join ' ')" }
             if ($QuickPlan.Oracle) { Write-Host "  cargo test $($CpuOracleBuild -join ' ') -- --ignored --nocapture" }
-            foreach ($run in $QuickPlan.Runs) { Write-Host "  cargo $($run -join ' ')" }
+            foreach ($run in $QuickPlan.Runs) { Write-Host "  $(($run.Env + @('cargo') + $run.Arguments) -join ' ')" }
             Write-Host "GPU profile: dry run -- nothing built, the GPU lock and the card untouched."
             exit 0
         }
@@ -525,7 +534,19 @@ try {
             Invoke-Stage "gpu tests (serialized)" {
                 $first = 0
                 foreach ($run in $QuickPlan.Runs) {
-                    Invoke-MeasuredCargo $run
+                    # A narrowed file's env, for its run alone: each key's
+                    # value before it is put back after.
+                    $saved = @{}
+                    foreach ($pair in $run.Env) {
+                        $key, $value = $pair -split '=', 2
+                        $saved[$key] = [Environment]::GetEnvironmentVariable($key)
+                        [Environment]::SetEnvironmentVariable($key, $value)
+                    }
+                    try {
+                        Invoke-MeasuredCargo $run.Arguments
+                    } finally {
+                        foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key, $saved[$key]) }
+                    }
                     if ($LASTEXITCODE -ne 0 -and $first -eq 0) { $first = $LASTEXITCODE }
                 }
                 & $env:ComSpec /d /c "exit $first"
