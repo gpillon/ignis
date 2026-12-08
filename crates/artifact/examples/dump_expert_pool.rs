@@ -35,7 +35,7 @@ fn main() {
     for expert in 0..experts {
         file.write_all(&(expert as u32).to_le_bytes()).unwrap();
         for (p, projection) in Projection::ALL.into_iter().enumerate() {
-            let k2 = plan.experts.get(layer, expert, projection).expect("expert index entry").k.k2();
+            let k2 = plan.experts.get(layer, expert, projection).expect("expert index entry").format.trellis_k().expect("a trellis record").k2();
             let span = reader
                 .payload(&flash_next::expert_name(layer, expert as u64, projection))
                 .unwrap_or_else(|e| panic!("L{layer} expert {expert} {projection:?}: {e:?}"));

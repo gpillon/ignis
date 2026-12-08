@@ -62,6 +62,7 @@ pub fn models(dir: &std::path::Path) -> SpeechModels {
             .iter()
             .map(|part| CatalogFile { name: format!("{id}-{part}.gguf"), bytes: 4, sha256: "0".repeat(64) })
             .collect(),
+        default: false,
         layer: CatalogLayer::BuiltIn,
     };
     SpeechModels { catalog: Arc::new(Catalog::from_entries(vec![entry(SPEECH_MODEL), entry("qwen3-asr-0.6b")])), dir: dir.to_owned() }

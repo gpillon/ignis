@@ -192,7 +192,13 @@ changes do not touch.
 ignis serves Qwen4-35B-A3B, as `qwen4-35b-a3b`, from its built-in
 catalog: `ignis-server model download qwen4-35b-a3b` fetches it, and
 `ignis-server --model-id qwen4-35b-a3b` loads it, fetching it first when it is
-not under `--download-path` ([Get a model](../guides/models.md)). The entry is
+not under `--download-path` ([Get a model](../guides/models.md)).
+`qwen4-35b-a3b` is the family's name: the catalog lists a model's files by
+their expert format, and the name answers with the file that is the default
+of the card's class. Today there is one, the trellis file, whose entry is
+`qwen4-35b-a3b-trellis-3bpw`; the server then runs under that id, and naming
+it loads the same file. A file already under `--download-path` is found under
+either name and is never fetched again. The entry is
 one `.ignis` file, its MTP head, vision tower and n-gram table inside it, for a
 card of the 32 GB class or larger and of the Blackwell generation, such as the
 RTX 5090. On any other card it is listed as unavailable, with the reason, and
@@ -272,7 +278,8 @@ Hugging Face repository: eleven text and image models, `qwen3.8-27b`,
 `qwen3.8-27b-16g`, `qwen3.8-27b-12g`, `qwen3.8-27b-abliterated`,
 `qwen3.8-27b-abliterated-16g`, `qwen3.8-27b-abliterated-12g`,
 `swift-1.5-27b`, `swift-1.5-27b-16g`, `qwen3.8-flash-next`,
-`ignis-image-2.1-turbo` and `qwen4-35b-a3b`, plus three speech
+`ignis-image-2.1-turbo` and `qwen4-35b-a3b-trellis-3bpw` (answering
+to the family's name `qwen4-35b-a3b`), plus three speech
 models and a diarizer. Each of the
 eleven states the smallest **card class** it loads on: 32 GB for all but the
 three `-16g` entries, which load on 16 GB and answer to `qwen3.8-27b`, to

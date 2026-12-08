@@ -5974,7 +5974,7 @@ fn qwen4_35b_a3b_has_settings_of_its_own() {
 /// GitHub #806: Qwen4-35B-A3B drafts with its own MTP head when one is named,
 /// for it or for every model, at the window and the row budget given for it.
 /// The `rtx5090` profile turns it on at 2 drafts and 8 lanes, as measured
-/// (GitHub #807), and `rtx-16gb` at 2 drafts and a row budget of 5, which steps
+/// (GitHub #807), `rtxpro6000` as it does (spec #842), and `rtx-16gb` at 2 drafts and a row budget of 5, which steps
 /// it aside from three lanes (GitHub #817); no other built-in profile does.
 #[test]
 fn qwen4_35b_a3b_drafts_with_its_own_head_when_named_or_under_the_rtx5090_profile() {
@@ -5986,7 +5986,7 @@ fn qwen4_35b_a3b_drafts_with_its_own_head_when_named_or_under_the_rtx5090_profil
             all.extend_from_slice(flags);
             config(&all).for_family(qwen4).unwrap_or_else(|e| panic!("{all:?}: {e}"))
         };
-        let measured = name == "rtx5090" || name == "rtx-16gb";
+        let measured = name == "rtx5090" || name == "rtxpro6000" || name == "rtx-16gb";
         assert_eq!(started(&[]).speculation, if measured { head(2) } else { None }, "{name}");
         assert_eq!(started(&[]).draft_rows, (name == "rtx-16gb").then_some(5), "{name}");
         assert_eq!(started(&["--spec-backend", "mtp"]).speculation, head(FLASH_NEXT_DEFAULT_DRAFT_TOKENS), "{name}");

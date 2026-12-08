@@ -417,8 +417,9 @@ fn the_container_build_compiles_the_leaf_in_a_layer_only_kernel_invalidates() {
 /// values `context` gives its names: a conjunction (`&&`) of `startsWith(name,
 /// 'text')`, `contains(name, 'text')`, `name == 'text'` and `name != 'text'`,
 /// each one negated by a leading `!`. Any other form fails the test, so a
-/// condition rewritten into one is read again rather than misread.
-fn evaluate(expression: &Value, context: &[(&str, &str)]) -> bool {
+/// condition rewritten into one is read again rather than misread. The docs
+/// workflow's test reads its own conditions with it too.
+pub(crate) fn evaluate(expression: &Value, context: &[(&str, &str)]) -> bool {
     let value = |name: &str| context.iter().find(|(known, _)| *known == name).map(|(_, value)| *value).unwrap_or_else(|| panic!("no value for `{name}`"));
     let literal = |text: &str| text.trim().strip_prefix('\'').and_then(|text| text.strip_suffix('\'')).unwrap_or_else(|| panic!("`{text}` is no quoted text")).to_owned();
     let call = |atom: &str, function: &str| {

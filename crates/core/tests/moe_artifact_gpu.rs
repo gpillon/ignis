@@ -172,7 +172,7 @@ fn shape(projection: Projection) -> (u32, u32) {
 fn record<'a>(a: &'a Artifact, layer: usize, expert: usize, projection: Projection) -> (&'a [u8], u32) {
     let rec = a.plan.experts.get(layer, expert, projection).expect("expert index entry");
     let span = a.reader.payload(&flash_next::expert_name(layer, expert as u64, projection)).expect("expert record");
-    (span.data, rec.k.k2() as u32)
+    (span.data, rec.format.trellis_k().expect("a trellis record").k2() as u32)
 }
 
 #[test]
