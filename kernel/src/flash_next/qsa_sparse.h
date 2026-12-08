@@ -5,7 +5,9 @@
 // norms and rope, and before its sigmoid gate and o_proj (coordinator, 2026-10-05: one gathered
 // kernel for prefill rows and decode lanes). BF16 KV: attend after the call's K/V append (it reads
 // the pages). hq-e8-2b KV: decode_listed_hq / decode_visible_hq BEFORE the append, with the call's
-// own rows as fresh (see HqSource), then the append, then attend.
+// own rows as fresh (see HqSource), then the append, then attend; a Qwen4-35B-A3B prompt call reads
+// PromptRows instead (GitHub #891: decode_prompt_window_hq, the append, decode_prompt_far_hq,
+// attend_prompt).
 //
 // The math is the checkpoint's attention restricted to the selected tokens (eager / sdpa with
 // the indexer's mask): for query head h of row r, over the row's listed tokens j,
@@ -15,8 +17,9 @@
 // of BF16 m16n8k16 tensor core tiles (padded to 16), the row's list is walked in 32-token tiles whose K and V rows are
 // gathered by position through the block table, softmax runs online in fp32 (exp2, the 1/16
 // scale folded in). Decode spreads a row's list over several splits and merges them in a second
-// kernel; prefill rows run one split each. On Qwen4-35B-A3B a call of up to kOneRowSplitRows rows,
-// and a verify call past them (heads.h's verify_launch_rows, GitHub #838), splits every row's list
+// kernel; prefill rows run one split each (a call of fewer than 128 rows splits them on Flash-Next;
+// on Qwen4-35B-A3B one split at any width past kOneRowSplitRows rows, GitHub #891). On Qwen4-35B-A3B
+// a call of up to kOneRowSplitRows rows, and a verify call past them (heads.h's verify_launch_rows, GitHub #838), splits every row's list
 // as a one-row call does, so a row's output has the bits of its own one-row call whatever else its
 // round carries (GitHub #831); Flash-Next's split follows the call's rows until #826. Graph-safe: grids depend on the row count only, and each row's list length is read
 // on the device.
@@ -76,7 +79,8 @@ struct KvSource {
 //      with the residual window given, a listed row reads as the one-row call at its own position
 //      does: its call's earlier columns as the ring returns them (the append's rotation and BF16
 //      rounding, then the un-rotation), its own plain, and its window (2.) ending at its own
-//      position; Flash-Next's rows read every fresh row plain until #826;
+//      position; Flash-Next's rows read every fresh row plain until #826. GitHub #891: a
+//      Qwen4-35B-A3B prompt call's rows read so too, through PromptRows (below);
 //   2. residual window: positions below kGqaHqSinkKeys, or in the recent window with their ring
 //      bit set, come from the side planes (rotated frame, [slot][sink + recent][kv_heads]
 //      [head_dim], ring words [slot][recent / 32]), when given. With fresh rows the window is the
@@ -113,11 +117,58 @@ Status decode_visible_hq(const Geometry &g, const HqSource &hq, const Batch &bat
                          __nv_bfloat16 *v, KvSource *out, cudaStream_t stream);
 std::size_t visible_hq_bytes(const Geometry &g, int32_t max_visible);
 
+// GitHub #891: a Qwen4-35B-A3B prompt call's rows on hq-e8-2b, each key read as the decode row at the
+// reading row's position reads it (decode_listed_hq's one-row rows, HqSource 1. and 2.), whichever
+// call computed it, so a prompt's bits do not depend on where its chunks are cut (ADR 0056). Row q
+// reads key p as
+//   own     p == q: the call's own row, plain;
+//   window  q - kGqaHqRecentKeys <= p < q: the call's own row through the append's rotation and
+//           BF16 rounding (the ring's round trip); an earlier call's from the side planes where it
+//           is a sink or its ring bit is set, else from the codec;
+//   far     every older key: a sink from the side planes, every other from the codec.
+// Flash-Next's prompt rows keep their rule (HqSource: the call's own rows plain, the window before
+// its first position, the codec past it), its cuts moving its bits: its own fix, for the owner.
+// The far and window rows, decoded once a call into one scratch per role, BF16
+// [row][kv_heads][head_dim]: far, positions [0, end - kGqaHqRecentKeys) at row p; window, positions
+// [w, end) at row window_row + p - w, w = max(0, first - kGqaHqRecentKeys). The own rows are the
+// call's fresh ones, [first, end) at row p - first.
+struct PromptRows {
+  __nv_bfloat16 *k = nullptr, *v = nullptr;
+  const __nv_bfloat16 *own_k = nullptr, *own_v = nullptr;
+  const int32_t *positions = nullptr;  // DEVICE: the lane's first position
+  int32_t window_row = 0;              // max(0, the call's max_visible - kGqaHqRecentKeys)
+};
+
+// Whether a call's rows read as PromptRows: a Qwen4-35B-A3B prefill call (one lane of several tokens,
+// no verify records) on hq-e8-2b with the residual window, which every load's pool keeps; and, for
+// the benches, while set_prompt_reads_as_decode is on (the default).
+bool prompt_reads_as_decode(const Geometry &g, bool residual_window, const Batch &batch);
+// For the benches (GitHub #891): off, a Qwen4-35B-A3B prompt call reads its rows by the rule of before.
+void set_prompt_reads_as_decode(bool on);
+// The bytes of one role's decoded rows a prefill call of `rows` rows and `max_visible` visible
+// positions holds: Qwen4-35B-A3B's PromptRows, Flash-Next's visible rows (visible_hq_bytes).
+std::size_t prompt_hq_bytes(const Geometry &g, int32_t rows, int32_t max_visible);
+// Before the call's append (it rewrites the ring slots the window reads): the window rows into k/v
+// (prompt_hq_bytes each), the call's rows `hq.fresh_k`/`fresh_v`, which `out` keeps as the own
+// rows. A call's max_visible is at least its end. Graph-safe.
+Status decode_prompt_window_hq(const Geometry &g, const HqSource &hq, const Batch &batch, __nv_bfloat16 *k,
+                               __nv_bfloat16 *v, PromptRows *out, cudaStream_t stream);
+// After the call's append (the codec rows of its own keys): the far rows. Graph-safe.
+Status decode_prompt_far_hq(const Geometry &g, const HqSource &hq, const Batch &batch, const PromptRows &rows,
+                            cudaStream_t stream);
+// attend() on `rows`: each listed key gathered from the rows its reading row's position names, or,
+// with a dense selection, every key up to the row's own. The Staged walk, one split a row at any
+// width, so a row's attention is the same in a chunk of any width (a chunk of up to 8 rows takes the
+// GEMV's projections, other K/V bits); the output gate is gate()'s.
+Status attend_prompt(const Geometry &g, const PromptRows &rows, const Batch &batch, const __nv_bfloat16 *q,
+                     const Selection &selection, __nv_bfloat16 *out, cudaStream_t stream);
+
 // Everything a QSA layer call of `rows` rows (`tokens` per lane) needs from the arena for the
 // sparse route and the hq decode, at the load's kv_format (enum ignis_kv_format): decode splits'
 // partials, plus under hq-e8-2b both roles' decoded rows -- listed rows for a decode call
 // (tokens == 1), the lane's visible rows up to max_visible for a prefill call (S2's dense hq
-// prefill reads the same). The plan sums the larger of its prefill and decode calls.
+// prefill reads the same; prompt_hq_bytes's, GitHub #891). The plan sums the larger of its prefill
+// and decode calls.
 std::size_t scratch_bytes(const Geometry &g, int32_t kv_format, int32_t rows, int32_t tokens, int32_t max_visible);
 
 // The geometry this kernel is written for (a model's of heads.h); anything else is refused by name.
@@ -125,7 +176,9 @@ Status check_geometry(const Geometry &g);
 
 // Splits of a row's list a call of `rows` rows uses (1 for wide prefill calls): on Qwen4-35B-A3B a
 // one-row call's up to kOneRowSplitRows rows, and at any rows in launches of `launch_rows`
-// (GitHub #838: a verify call past them, heads.h's verify_launch_rows).
+// (GitHub #838: a verify call past them, heads.h's verify_launch_rows); past them, a call's rows (a
+// prompt chunk's) one split each at any width, so a row's bits do not depend on its chunk's width
+// (GitHub #891: a chunk of 9 to 127 rows split its rows' lists).
 int32_t splits_for(const Geometry &g, int32_t rows, int32_t launch_rows = 0);
 
 // How a call's CTAs walk their lists' 32-token tiles (GitHub #837). Both put the same K and V rows in
