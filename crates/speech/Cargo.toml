@@ -14,7 +14,7 @@ license.workspace = true
 memmap2 = { workspace = true }
 # The Qwen3 vocabulary the decoder GGUF carries, built into a BPE tokenizer
 # (Q41). Already a dependency of ignis-artifact.
-tokenizers = "0.21"
+tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
 # `speech.threads: auto` = physical cores - 1 (Q38). Pulls no `windows-sys`.
 num_cpus = "1"
 tracing = { workspace = true }
