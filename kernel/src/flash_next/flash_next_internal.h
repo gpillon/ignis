@@ -574,8 +574,10 @@ int32_t fn_moe_experts_decode(const void *x, uint32_t rows, const int32_t *ids, 
 // GitHub #846: the routed experts of a call on the kernel entries of its slot table's expert
 // format (ignis_moe.h's IGNIS_MOE_FORMAT_*), chosen here on the host, each slot's K read on the
 // device: trellis's decode route (fn_moe_experts_decode) when `decode`, else its prefill route;
-// NVFP4's (GitHub #847) the same way, its decode route in launches of workspace.decode_tokens rows
-// too and its prompt rows quantized by the layer's activation `scales` (NULL for a trellis table).
+// NVFP4's tensor-core entries the same way, ignis_moe_nvfp4_experts_decode_mma (GitHub #849) in
+// launches of workspace.decode_tokens rows too and ignis_moe_nvfp4_experts_prefill_mma (GitHub
+// #848) with its prompt rows quantized by the layer's activation `scales` (NULL for a trellis
+// table).
 // A format this build has no entries for never reaches it, its load refused by
 // fn_expert_format_refusal. 0, or -1 with ignis_moe_last_error().
 int32_t fn_moe_experts(uint32_t format, bool decode, const void *x, uint32_t rows, const int32_t *ids,
