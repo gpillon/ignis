@@ -250,9 +250,11 @@ impl ConcreteScheduler {
                 break;
             }
             // GitHub #186 (ADR 0023): retained
-            // state is the first victim for pages, so it goes back *before*
-            // anything else is considered. A live request never waits
-            // for a bet and is never refused because of one. GitHub
+            // state is the first victim for pages, given up before any
+            // live sequence moves for them, and never for a resident slot,
+            // which it does not hold (GitHub #789, #790, below). A live
+            // request never waits for a bet and is never refused because
+            // of one. GitHub
             // #764 (ADR 0045): but only once free room, retained
             // state, the claims waiting below `i` and the moves it may
             // make could cover its need together; otherwise nothing is
@@ -280,7 +282,7 @@ impl ConcreteScheduler {
                 // first, in `make_room`, and retained state only for the
                 // pages the entry still lacks after it.
                 if !self.bets_make_room(Self::rank_of(&self.requests[i]), &needed)
-                    && self.charged().add(&needed).slots_over(&self.capacity) == 0
+                    && self.slots_short(&needed) == 0
                 {
                     self.reclaim_retained(i, events);
                 }

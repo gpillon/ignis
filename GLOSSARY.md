@@ -1034,16 +1034,24 @@ _Avoid_: imageless prefix.
 
 **Retained state**:
 Prompt checkpoints and retained prefixes: state no live request needs. It
-never costs a live request anything — on the device it is always the first
-thing to go — and in KV-RAM it is discarded before any evicted live sequence.
+never costs a live request anything — on the device it is the first thing to
+go for pages, and it holds no **resident slot** — and in KV-RAM it is
+discarded before any evicted live sequence.
 
 **Waiting claim**:
 What a request still waiting for its admission holds of the state it chose to
 resume from on the device: its reference on a **shared prefix**, and the
 **prompt checkpoint** its first chunk will copy; for a checkpoint on
 **KV-disk**, from the start of its restore, its whole reservation and a
-resident slot. A bet not yet cashed, given up
+**resident slot**. A bet not yet cashed, given up
 like **retained state** for an entry ranked above the request.
+
+**Resident slot**:
+The place one sequence holds on the device for its mutable state, from its
+first **prefill chunk** until it ends or leaves the device; the load fixes how
+many there are, apart from the **lanes**. **Retained state** holds none: its
+images live in **retained slots**.
+_Avoid_: sequence slot.
 
 **Retained slot**:
 A place reserved at load for one mutable-state image of a **shared prefix**
@@ -1106,8 +1114,9 @@ prefix's copy beside the pages the ledger moves (the scheduler's
 **Eviction priority**:
 The one ordering that decides what loses residency, on the device, in KV-RAM
 and on KV-disk (ADR 0023, ADR 0045). A need moves only what ranks below its
-requester: retained state first, then `Agent` before `Interactive`, then what
-is not in the decode round, then the latest-submitted.
+requester: retained state first, for pages only, since it holds no **resident
+slot**; then `Agent` before `Interactive`, then what is not in the decode
+round, then the latest-submitted.
 
 **Chunked prefill**:
 Prefilling a prompt span through the span+position prefill call in **prefill

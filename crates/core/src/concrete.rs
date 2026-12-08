@@ -2369,12 +2369,14 @@ impl ConcreteScheduler {
     /// Take retained pages back until `idx` can materialize, or until nothing
     /// is retained (GitHub #186, ADRs 0029 and 0023).
     ///
-    /// This is the **first victim** rule, and it runs *before* the eviction
-    /// machinery is asked for anything: a bet is given up before any certain
-    /// work is disturbed, so a retained entry can never cause a live request
-    /// to be refused, evicted or made to wait. Returns whether `idx` fits now.
-    /// The admission asks [`Self::room_can_be_made`] first (GitHub #764): an
-    /// entry that would wait anyway gives nothing up.
+    /// This is the **first victim** rule for pages: a bet is given up before
+    /// any certain work is disturbed for them, so a retained entry can never
+    /// cause a live request to be refused, evicted or made to wait. It holds
+    /// no resident slot, so an entry short of one does not come here first:
+    /// [`Self::make_room`] frees the slot (GitHub #789, #790, ADR 0045).
+    /// Returns whether `idx` fits now. The admission asks
+    /// [`Self::room_can_be_made`] first (GitHub #764): an entry that would
+    /// wait anyway gives nothing up.
     fn reclaim_retained(&mut self, idx: usize, events: &mut Vec<SchedEvent>) -> bool {
         self.reclaim_retained_until(|s| s.fits_for_materialization(&s.requests[idx]), GiveUp::RetainedState, events)
     }
@@ -3912,7 +3914,9 @@ impl ConcreteScheduler {
     /// GitHub #765: it is `make_room`'s own count, over the victims that can
     /// move ([`Self::victims_that_can_move`]). Where it holds and no move
     /// starts after all (a copy or a file that fails to start), retained
-    /// state has gone for nothing, in that advance.
+    /// state given up for pages has gone for nothing, in that advance; an
+    /// entry short of a resident slot gives none up before its move (GitHub
+    /// #790).
     fn room_can_be_made(&self, requester: usize, needed: &AdmissionResources) -> bool {
         self.moves_cover(requester, needed, &self.victims_that_can_move(requester))
     }
@@ -4056,6 +4060,12 @@ impl ConcreteScheduler {
             backend_pages: 0,
             resident_slots: self.resident_slots_used,
         }
+    }
+
+    /// The resident slots `needed` is short of beside what is charged: how
+    /// many sequences have to leave the device before it fits (GitHub #789).
+    fn slots_short(&self, needed: &AdmissionResources) -> u32 {
+        self.charged().add(needed).slots_over(&self.capacity)
     }
 
     /// Try to admit a blocked head by evicting retained state until it fits
@@ -4208,7 +4218,7 @@ impl ConcreteScheduler {
     /// of one takes theirs before retained state or a device claim goes for
     /// pages it does not need.
     fn yield_disk_claims_for_slots(&mut self, rank: Rank, needed: &AdmissionResources) {
-        let short = self.charged().add(needed).slots_over(&self.capacity);
+        let short = self.slots_short(needed);
         for idx in self.disk_claims_below(rank).into_iter().take(short as usize) {
             self.yield_disk_claim(idx);
         }

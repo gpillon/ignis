@@ -324,7 +324,7 @@ device or in pinned host memory. See
 [the KV cache and prompt reuse](../concepts/kv-cache-and-prompt-reuse.md).
 
 **Retained state.** Prompt checkpoints and retained prefixes: state no live request
-needs, first to go when room is needed. See
+needs, first to go for the room it holds. See
 [the KV cache and prompt reuse](../concepts/kv-cache-and-prompt-reuse.md).
 
 **Rewind.** The loop guard's action: cancel the request and continue it from the
