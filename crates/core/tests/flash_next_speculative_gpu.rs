@@ -100,9 +100,13 @@
 //! `ignis_core::flash_next::qwen4_nvfp4_dir`, its references in [`model_dir`],
 //! with a cache of every expert: whatever `IGNIS_FLASH_NEXT_DIR` names, as
 //! [`Qwen4Only`] does. A round's rows and spec-off's one row read the experts
-//! through the same row route, so every rule holds there as on the trellis
-//! file. That file holds no DFlash2 drafter (GitHub #852): the tests that
-//! need it fail there by name, so a run on it names the rest.
+//! through the same row route, with 16-bit activations, so the bit-for-bit
+//! rules hold there as on the trellis file. The near-tie rule's arbiter is
+//! the prompt route's logits after the agreed text ([`assert_near_tie`]),
+//! which there read the experts with 4-bit activations: a divergence it lays
+//! at a round's door may be that route's arithmetic, not the round's. That
+//! file holds no DFlash2 drafter (GitHub #852): the tests that need it fail
+//! there by name, so a run on it names the rest.
 //!
 //! Machine-local: the directory
 //! `IGNIS_FLASH_NEXT_DIR` names (which may also name Qwen4-35B-A3B's directory: the
