@@ -343,6 +343,7 @@ quick crates/core/tests/expert_residency_gpu.rs residency moe
 full crates/core/tests/expert_residency_lend.rs residency
 full crates/core/tests/expert_residency_partial_exclusive.rs residency
 full crates/core/tests/expert_residency_rebalance.rs residency
+full crates/core/tests/expert_residency_lru_split.rs residency
 full crates/core/tests/extended_round_class_gpu.rs rounds dflash2 hq
 quick crates/core/tests/flash_next_forward_gpu.rs fn moe bench
 exempt crates/core/tests/flash_next_kv_fixture_capture_gpu.rs: built under the kv-capture feature, which the profile does not turn on

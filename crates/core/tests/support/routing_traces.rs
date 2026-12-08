@@ -76,7 +76,7 @@ pub struct Study {
     pub chunks: Vec<Chunk>,
 }
 
-fn read_i16(path: &Path) -> Vec<i16> {
+pub fn read_i16(path: &Path) -> Vec<i16> {
     let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect()
 }
