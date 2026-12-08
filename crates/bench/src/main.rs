@@ -246,7 +246,9 @@
 //!       `--baseline-artifact` or `--candidate-artifact` where one is named,
 //!       else `--artifact` (GitHub #850: two files of one model, one server),
 //!       and the tables then name each build's; they also say the room each
-//!       load planned for conversations, its KV pool, off its plan line.
+//!       load planned for conversations, its KV pool, off its plan line. A
+//!       short request sent while a lane reads a prompt of `--longest-tokens`
+//!       is timed too, its first token and its longest wait (GitHub #832).
 //!   `qwen4-compare --from <qwen4-compare.json>`
 //!       The same tables from a saved record, without the card.
 //!
