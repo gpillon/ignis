@@ -203,8 +203,10 @@ ignored, and the start says which in `context_priority_ignored`. The start's
 `ignis.runtime.flash_next_plan` line names the context configured
 (`max_context_configured`) and the one kept (`max_context`), the priority
 (`context_priority`), the step taken (`adapted`) and the experts' bytes left
-in host memory (`experts_offloaded_bytes`); `GET /v1/config` names the same in
-its `plan` ([the API](../api/index.md)).
+in host memory (`experts_offloaded_bytes`); `ignis.model.loaded` names the
+context configured, the priority and those bytes beside the context the load
+runs, and `GET /v1/config` the same as the plan line in its `plan`
+([the API](../api/index.md)).
 
 State kept from a load at another context is resumed or refused by name,
 never misread: a KV-disk file is read where the rotary table is the same,

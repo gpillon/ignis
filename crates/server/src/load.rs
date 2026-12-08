@@ -823,10 +823,12 @@ fn cuda_scheduler_for(
         prefill_chunk = shape.prefill_chunk,
         prefill_chunk_solo = shape.solo_width(),
         max_context = shape.max_context,
-        // #861: the context configured beside the one kept, and an expert
-        // model's priority, which decided between them.
+        // #861: the context configured beside the one kept, an expert
+        // model's priority, which decided between them, and the experts'
+        // bytes its plan left in host memory.
         max_context_configured = config.max_context,
         context_priority = expert_context.as_ref().map(|context| context.priority),
+        experts_offloaded_bytes = expert_context.as_ref().map(|context| context.experts_offloaded_bytes),
         // GitHub #336: the 27B's are a load setting too.
         decode_lanes = shape.decode_lanes_for(family),
         kv_format = shape.kv_format.as_str(),
