@@ -29,6 +29,7 @@ use ignis_artifact::{
 
 use crate::compute::{ModelConfig, ModelFamily};
 use crate::exception_weights::ExceptionWeights;
+use crate::expert_format::ExpertKernels;
 use crate::kv_format::KvFormat;
 use crate::prefill_attention::{PrefillAttention, PrefillDenseActivations, PrefillLinear};
 use crate::rope_scaling::RopeScaling;
@@ -179,10 +180,17 @@ pub(crate) mod ffi {
         /// ([`crate::prefill_attention::PrefillDenseActivations::abi_code`]);
         /// 0 on every other load, the leaf refusing FP8 there by name.
         pub prefill_dense_activations: u32,
+        /// GitHub #846: the kernel entries the routed experts' slot tables
+        /// and the MTP head's run on, by their records' expert format
+        /// ([`crate::expert_format::ExpertKernels::abi_code`]); 0 (trellis)
+        /// on the 27B, which has neither.
+        pub expert_format: u32,
+        pub mtp_expert_format: u32,
     }
 
     /// 1:1 with `struct ignis_moe_slot` (`kernel/include/ignis_moe.h`): an
-    /// expert projection's device record and its K class as 2K.
+    /// expert projection's device record and its expert format's tag
+    /// ([`crate::expert_format::slot_tag`]: a trellis K as 2K).
     #[repr(C)]
     #[derive(Debug, Clone, Copy)]
     pub struct IgnisMoeSlot {
@@ -667,6 +675,9 @@ fn load_options(
             mtp_chain_threshold: 0.0,
             // GitHub #880: FP8 prompt activations are Qwen4-35B-A3B's.
             prefill_dense_activations: 0,
+            // GitHub #846: no expert of its own.
+            expert_format: 0,
+            mtp_expert_format: 0,
         }
     })
 }
@@ -1518,6 +1529,9 @@ fn flash_next_options(
         mtp_chain_threshold: speculation.map_or(0.0, |s| s.mtp_chain().threshold),
         // GitHub #880: BF16 unless the shape names FP8 (`with_prefill_dense_activations`).
         prefill_dense_activations: 0,
+        // GitHub #846: set from the records (`with_expert_formats`).
+        expert_format: 0,
+        mtp_expert_format: 0,
     }
 }
 
@@ -1568,6 +1582,22 @@ pub fn flash_next_load_fields(
 
 /// GitHub #880: [`flash_next_options`] under the shape's prompt activations,
 /// the one value the plan and the load both cross.
+/// GitHub #846: `options` with the kernel entries of each slot table, chosen
+/// by its records' expert format ([`ExpertKernels::of_table`]): the routed
+/// experts' `fn_plan` indexes, and the MTP head's `mtp` placed. A table whose
+/// format no entry serves is refused here, by name, before any launch.
+fn with_expert_formats(
+    options: ffi::IgnisModelLoadOptions, fn_plan: &FlashNextPlan, mtp: Option<&ignis_artifact::flash_next::mtp::MtpPlan>,
+) -> Result<ffi::IgnisModelLoadOptions, String> {
+    let routed = fn_plan.experts.class_counts().into_keys().map(|(_, format)| format);
+    let expert_format = ExpertKernels::of_table("the routed experts", routed)?.abi_code();
+    let mtp_expert_format = match mtp {
+        Some(head) => ExpertKernels::of_table("the MTP head's experts", head.experts.iter().map(|e| e.format))?.abi_code(),
+        None => 0,
+    };
+    Ok(ffi::IgnisModelLoadOptions { expert_format, mtp_expert_format, ..options })
+}
+
 fn with_prefill_dense_activations(
     options: ffi::IgnisModelLoadOptions,
     activations: PrefillDenseActivations,
@@ -1615,10 +1645,14 @@ pub fn load_flash_next(
     let (_names, tensors) = build_flash_next_bound_tensors(fn_plan, geometry, six_bit, placement)?;
     let config = ModelConfig::flash_next_to_load(family, geometry)?;
     let topology = config.topology_abi();
-    let mut options = with_prefill_dense_activations(
-        flash_next_options(decode_lanes, residency.as_raw(), speculation, rope_scaling, vision, dflash2),
-        prefill_dense_activations,
-    );
+    let mut options = with_expert_formats(
+        with_prefill_dense_activations(
+            flash_next_options(decode_lanes, residency.as_raw(), speculation, rope_scaling, vision, dflash2),
+            prefill_dense_activations,
+        ),
+        fn_plan,
+        mtp.map(|head| head.plan()),
+    )?;
     // Spec flash-next/07: the MTP head's tensors beside the trunk's, and its expert slots.
     let mut tensors = tensors;
     if let Some(head) = mtp {
@@ -1782,10 +1816,14 @@ impl FlashNextPlanCall {
             tensors,
             topology: ModelConfig::flash_next_from(ModelFamily::of_flash_next_program(&fn_plan.model_id)?, geometry)
                 .topology_abi(),
-            options: with_prefill_dense_activations(
-                flash_next_options(decode_lanes, std::ptr::null_mut(), speculation, rope_scaling, vision, dflash2),
-                prefill_dense_activations,
-            ),
+            options: with_expert_formats(
+                with_prefill_dense_activations(
+                    flash_next_options(decode_lanes, std::ptr::null_mut(), speculation, rope_scaling, vision, dflash2),
+                    prefill_dense_activations,
+                ),
+                fn_plan,
+                mtp,
+            )?,
             prefill_chunk_tokens,
             max_context_tokens,
             kv_format,
@@ -2347,12 +2385,16 @@ mod tests {
         // GitHub #814: then the program layers its taps read, a pointer.
         // GitHub #829: then the draft vocabulary, a pointer and two uint32.
         // GitHub #833: then the MTP chain's three floats, and the padding.
-        assert_eq!(std::mem::size_of::<ffi::IgnisModelLoadOptions>(), 240);
+        assert_eq!(std::mem::size_of::<ffi::IgnisModelLoadOptions>(), 248);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, mtp_chain_column_cost), 224);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, mtp_chain_step_cost), 228);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, mtp_chain_threshold), 232);
         // GitHub #880: then the prompt activations' uint32, in the padding.
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, prefill_dense_activations), 236);
+        // GitHub #846: then the two slot tables' expert formats, uint32,
+        // appended at the end and padded to the pointer's alignment.
+        assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, expert_format), 240);
+        assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, mtp_expert_format), 244);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, draft_vocab), 208);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, draft_vocab_count), 216);
         assert_eq!(std::mem::offset_of!(ffi::IgnisModelLoadOptions, draft_vocab_context), 220);

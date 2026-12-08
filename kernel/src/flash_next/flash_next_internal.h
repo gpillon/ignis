@@ -571,6 +571,19 @@ int32_t fn_moe_experts_decode(const void *x, uint32_t rows, const int32_t *ids, 
                               const ignis_moe_slot *slots, const ignis_moe_workspace &workspace, int64_t *acc,
                               cudaStream_t stream);
 
+// GitHub #846: the routed experts of a call on the kernel entries of its slot table's expert
+// format (ignis_moe.h's IGNIS_MOE_FORMAT_*), chosen here on the host, each slot's K read on the
+// device: trellis's decode route (fn_moe_experts_decode) when `decode`, else its prefill route. A
+// format this build has no entries for never reaches it, its load refused by
+// fn_expert_format_refusal. 0, or -1 with ignis_moe_last_error().
+int32_t fn_moe_experts(uint32_t format, bool decode, const void *x, uint32_t rows, const int32_t *ids,
+                       const float *weights, const ignis_moe_slot *slots, const ignis_moe_workspace &workspace,
+                       int64_t *acc, cudaStream_t stream);
+
+// "" when this build has the expert kernel entries of `format`, else why `table` (its slot
+// table's name) cannot run, by the format's name.
+std::string fn_expert_format_refusal(const char *table, uint32_t format);
+
 // ---------------------------------------------------------------------------
 // Expert residency (spec 03, resid) is a leaf object of its own, declared in
 // resid's kernel/include/ignis_residency.h, not here. Agreed with resid

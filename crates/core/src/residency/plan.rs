@@ -16,7 +16,7 @@
 //! arithmetic over numbers the loader measured or read from the artifact;
 //! every refusal is pinned on the CPU.
 
-use super::class::{ExpertCatalog, KClass, Projection, ProjectionId};
+use super::class::{ClassSet, ExpertCatalog, KClass, Projection, ProjectionId};
 use super::policy::PrefetchBudget;
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -531,7 +531,7 @@ pub struct ClassPool {
 pub struct ExpertCachePlan {
     /// The line: budget − planned − staging ring − tables.
     pub cache_bytes: u64,
-    /// Indexed like [`KClass::ALL`]. Their sum is at most `cache_bytes`,
+    /// Indexed by class slot ([`KClass::index`]). Their sum is at most `cache_bytes`,
     /// short of it by less than one slot of some class.
     pub pools: [ClassPool; KClass::COUNT],
     pub staging_ring_bytes: u64,
@@ -547,6 +547,8 @@ pub struct ExpertCachePlan {
     /// The cache is below the request's floor, planned only because the
     /// operator allowed it (`--vram-allow-expert-cache-below-floor`).
     pub below_floor: bool,
+    /// The catalog's classes, which the plan line names.
+    pub classes: ClassSet,
 }
 
 impl std::fmt::Display for ExpertCachePlan {
@@ -560,7 +562,7 @@ impl std::fmt::Display for ExpertCachePlan {
             self.cache_bytes,
             self.expected_hit_rate * 100.0
         )?;
-        for class in KClass::ALL {
+        for &class in self.classes.classes() {
             write!(f, " {} {}", class.as_str(), self.pools[class.index()].slots)?;
         }
         write!(
@@ -698,7 +700,7 @@ pub fn plan_expert_cache(
     }
 
     let catalog = request.catalog;
-    let slot_bytes: [u64; KClass::COUNT] = std::array::from_fn(|i| catalog.slot_bytes(KClass::ALL[i]));
+    let slot_bytes: [u64; KClass::COUNT] = std::array::from_fn(|i| catalog.slot_bytes_at(i));
     let projections = catalog.class_counts();
     // A cache that holds the whole catalog (ADR 0045's resident load) gives
     // every class all of its projections. The split below models an LRU of
@@ -716,6 +718,7 @@ pub fn plan_expert_cache(
             // Every projection resident: every selection hits.
             expected_hit_rate: 1.0,
             below_floor,
+            classes: catalog.class_set(),
         });
     }
     let mut slots: [u64; KClass::COUNT] =
@@ -762,6 +765,7 @@ pub fn plan_expert_cache(
         table_bytes: request.table_bytes,
         expected_hit_rate: expected_hit_rate(catalog, request.traffic, &slots),
         below_floor,
+        classes: catalog.class_set(),
     })
 }
 
@@ -947,7 +951,7 @@ pub struct PinnedExperts {
     /// Both projections of each pinned expert, gate/up first, hottest expert
     /// first.
     pub projections: Vec<ProjectionId>,
-    /// Pinned projections per class, indexed like [`KClass::ALL`].
+    /// Pinned projections per class, indexed by class slot ([`KClass::index`]).
     pub per_class: [u32; KClass::COUNT],
     /// What they weigh: the bytes the host pool no longer holds.
     pub bytes: u64,

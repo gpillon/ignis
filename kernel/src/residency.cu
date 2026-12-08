@@ -1618,18 +1618,27 @@ int32_t ignis_residency_create(const ignis_residency_desc *desc, const uint8_t *
   uint64_t per_class[kClasses] = {};
   uint64_t marked[kClasses] = {};  // keys with no host copy: the pinned ones
   uint64_t heaviest = 0;
+  // GitHub #846: a key's tag is its record's expert format's (ignis_moe.h): a trellis record's
+  // 2 K, an NVFP4 record's IGNIS_MOE_SLOT_NVFP4. A format's classes sit at its projection's
+  // class slots, NVFP4's at the first, so a residency holds the records of one format.
+  const bool nvfp4 = keys != 0 && r->k2[0] == IGNIS_MOE_SLOT_NVFP4;
   for (uint32_t l = 0; l < d.layers; ++l) {
     uint64_t layer_bytes = 0;
     for (uint64_t i = 0; i < 2ull * d.experts; ++i) {
       const uint64_t key = static_cast<uint64_t>(l) * d.experts * 2 + i;
       const uint8_t v = r->k2[key];
-      if (v != 4 && v != 5 && v != 6 && v != 8) {
+      if (v != 4 && v != 5 && v != 6 && v != 8 && v != IGNIS_MOE_SLOT_NVFP4) {
         delete r;
         return fail("residency: k2 of key " + std::to_string(key) + " is " + std::to_string(v) +
-                    ", not 4, 5, 6 or 8");
+                    ", not 4, 5, 6, 8 or the NVFP4 tag " + std::to_string(IGNIS_MOE_SLOT_NVFP4));
+      }
+      if ((v == IGNIS_MOE_SLOT_NVFP4) != nvfp4) {
+        delete r;
+        return fail("residency: the records are in two expert formats, trellis and nvfp4 (key " + std::to_string(key) +
+                    "): a residency holds one format's");
       }
       const uint32_t projection = static_cast<uint32_t>(i & 1);
-      const uint32_t c = projection * 4 + (v == 4 ? 0 : v == 5 ? 1 : v == 6 ? 2 : 3);
+      const uint32_t c = projection * 4 + (nvfp4 || v == 4 ? 0 : v == 5 ? 1 : v == 6 ? 2 : 3);
       r->cls[key] = static_cast<uint8_t>(c);
       const uint64_t bytes = d.record_bytes[c];
       if (!r->device_only && r->host_off[key] == IGNIS_RESIDENCY_NO_HOST_COPY) {
