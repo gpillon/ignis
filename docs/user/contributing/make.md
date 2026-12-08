@@ -67,6 +67,18 @@ on a source that names one machine's path (`crates/server/tests/machine_paths.rs
 (`mk/gpu-profile-paths.txt`) are set, and otherwise ends naming them, before
 it builds or takes the GPU lock.
 
+From 0.12.0, the GPU profile (`gpu-profile`, `gpu-profile-quick`,
+`gpu-profile-minimal`) also checks the machine just before it takes the GPU
+lock: tests that load Flash-Next through the server need its experts and the
+rest of its load in available RAM, about 37 to 41 GiB with the 4 GiB the load
+leaves free, and the KV-disk tests need their 8 GiB tier and 10 GiB more free
+on the volume `IGNIS_KV_DISK_TEST_DIR` names (the worktree's when unset).
+`mk/gpu-tests.txt` says which test files need what. When the machine has less
+now, the run ends there, naming each test file that would fail and by how
+much: close what holds the memory or free the disk, and run again.
+`RUN_SHORT=1` runs it anyway, and those files fail. `DRY_RUN=1` prints the
+same verdict.
+
 `make MODEL=flash-next` serves Qwen3.8-Flash-Next from its container in the
 directory `IGNIS_FLASH_NEXT_DIR` names (`ARTIFACT` names another).
 `make MODEL=image` serves the [image model](../api/images.md) from the

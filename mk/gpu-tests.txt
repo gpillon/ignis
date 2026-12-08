@@ -34,6 +34,14 @@
 #                                  default), and what one with no measured line counts (2m); a duration
 #                                  is like 90s or 15m
 #   measured <test file> <d>       a test file's wall time on the RTX 5090
+#   needs <need> <size> <test file>...
+#                                  what each file's tests hold of the machine beside the card (#904, from
+#                                  0.12.0): `host-ram`, of the available physical memory; `kv-disk`, of the
+#                                  free space on the KV-disk test volume; a size is like 34.4G, 473M or a
+#                                  count of bytes. Before its lock the profile asks each file's size and the
+#                                  need's margin of the machine, and refuses a run that is short
+#   margin <need> <size>           what the library leaves free beside a need, held to its constant
+#                                  (crates/runtime/tests/gpu_profile_margins.rs)
 #
 # An area is what a test covers, not everything it links: the engine's shared
 # core (the step, the scheduler, the model and sequence ABI, the device) is
@@ -282,6 +290,34 @@ measured crates/server/tests/mtp_serving_gpu.rs                  111s
 measured crates/server/tests/openai_http_gpu.rs                  63s
 measured crates/server/tests/oracle_teacher_forced_gpu.rs        12s
 measured crates/server/tests/vision_residency_gpu.rs             18s
+
+# --- what the tests ask of the machine beside the card (#904) -----------------
+# The server's Flash-Next load plans host memory and refuses a load that would
+# leave less than its margin free (ignis_core::residency::plan_host, its
+# DEFAULT_HOST_MARGIN_BYTES): a file whose tests load Flash-Next through the
+# server (ignis_server::runtime, a server they start, a switch to it) asks
+# what its load holds at its peak, the `planned_bytes` of the plan a load of
+# it logged (`ignis.runtime` "not enough RAM", or the plan's line), else the
+# experts' line alone, 33.2 GiB (35,646,078,976 bytes), the floor every load
+# of the production artifact holds. A test that opens the leaf itself (core's,
+# runtime's, vision_tower_dump_gpu) plans nothing and is not listed.
+margin host-ram 4G
+needs host-ram 36.8G crates/server/tests/flash_next_vision_canary_gpu.rs
+needs host-ram 34.4G crates/server/tests/flash_next_parallel_tool_calls_gpu.rs
+needs host-ram 33.2G crates/server/tests/flash_next_acceptance_gpu.rs crates/server/tests/flash_next_serving_gpu.rs
+needs host-ram 33.2G crates/server/tests/flash_next_vision_large_image_gpu.rs crates/server/tests/flash_next_vision_long_prompt_gpu.rs
+needs host-ram 33.2G crates/server/tests/flash_next_vision_mtp_gpu.rs crates/server/tests/flash_next_vision_reuse_http_gpu.rs
+needs host-ram 33.2G crates/server/tests/kv_disk_contention_gpu.rs crates/server/tests/kv_disk_gpu.rs
+needs host-ram 33.2G crates/server/tests/live_move_contention_gpu.rs crates/server/tests/live_moves_gpu.rs
+needs host-ram 33.2G crates/server/tests/model_switch_gpu.rs crates/server/tests/model_switch_vision_gpu.rs
+# The KV-disk tier leaves its margin free on its volume and refuses a write
+# that would cross it (ignis_runtime::kv_disk::VOLUME_MARGIN_BYTES): a file
+# that writes there (it reads IGNIS_KV_DISK_TEST_DIR, which the guard holds
+# to this list) asks its tier, or the blob it writes, and the margin (#897).
+margin kv-disk 10G
+needs kv-disk 8G crates/server/tests/kv_disk_gpu.rs crates/server/tests/kv_disk_contention_gpu.rs
+needs kv-disk 8G crates/server/tests/live_moves_gpu.rs crates/server/tests/live_move_contention_gpu.rs
+needs kv-disk 1G crates/runtime/tests/kv_disk_volume_contention.rs
 
 # --- the canaries: one served test per model family ---------------------------
 canary crates/server/tests/hq_canary_gpu.rs serving hq bench

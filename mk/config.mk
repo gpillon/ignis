@@ -299,6 +299,10 @@ GPU_PROFILE_ARGS ?=
 GPU_QUICK_BASE ?= main
 GPU_QUICK_SKIP ?=
 DRY_RUN ?=
+# make gpu-profile, gpu-profile-quick and gpu-profile-minimal (#904): RUN_SHORT=1 runs the tests even
+# when the machine cannot host them now (host RAM, the KV-disk volume's free space: mk/gpu-tests.txt's
+# needs lines), which otherwise ends the run before the GPU lock; the files it names then fail.
+RUN_SHORT ?=
 # The paths only this machine knows: the models and fixtures the
 # machine-local tests, the GPU tests, the examples, the tools, MODEL=flash-next
 # and MODEL=image read, and the kernel build's ninja directory. None has a

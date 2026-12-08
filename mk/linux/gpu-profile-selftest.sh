@@ -13,7 +13,8 @@
 # waited for up to --wait-seconds without touching the marker (GitHub #707),
 # the single-test mode, --test: each named test listed, then run alone, and
 # that a machine path the run's tests read, unset, ends it before the lock
-# (GitHub #894).
+# (GitHub #894), and that a machine the run's tests ask more of than it has
+# ends it before the lock unless --run-short (#904).
 # It needs no GPU, no build and no CUDA; Linux only (the lock reads /proc).
 # It writes only under a temporary
 # directory it removes, and TMPDIR and IGNIS_GPU_LOCK_DIR point there, so a
@@ -55,7 +56,8 @@ trap 'for pid in "${sleepers[@]}"; do { kill -KILL "$pid" && wait "$pid"; } 2>/d
 # The stand-ins. STUB_*_RC: the exit code of that stage's stand-in; STUB_USED:
 # the MiB nvidia-smi reports; STUB_NO_ORACLE: --list names no oracle test;
 # STUB_LISTED: the further tests --list names, comma-separated; STUB_FAIL_TEST: the one
-# named test that fails (exit 5). Each records lock=parent when the GPU lock
+# named test that fails (exit 5); STUB_ENV_RC: gpu-plan --environment's exit
+# code (3: the machine is short). Each records lock=parent when the GPU lock
 # names its parent, the profile, as its holder.
 cat > "$tree/kernel/build.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -66,6 +68,9 @@ cat > "$bin/cargo" <<'EOF'
 #!/usr/bin/env bash
 echo "cargo $* | profile=${IGNIS_GPU_PROFILE:-} marker=$([ -f "$TMPDIR/ignis-gpu-preflight.ok" ] && echo yes || echo no) lock=$(grep -q "\"pid\": $PPID," "$IGNIS_GPU_LOCK_DIR/gpu-0.lock" 2>/dev/null && echo parent || echo no)" >> "$STUB_LOG"
 case " $* " in
+    *" --environment "*)
+        echo "# the machine for the run's tests (stand-in)"
+        exit "${STUB_ENV_RC:-0}" ;;
     *" --list "*)
         [ -n "${STUB_NO_ORACLE:-}" ] || echo "gqa_and_gdn_references_cover_two_tokens: test"
         for name in ${STUB_LISTED//,/ }; do echo "$name: test"; done
@@ -278,6 +283,38 @@ expect_code "a named test's source names a machine path unset" 1
 [ "$(lines)" = 0 ] || fail "a named test's source names a machine path unset: a stage ran:
 $(calls)"
 rm -rf "$tree/crates"
+
+# The machine (#904): with a manifest in the tree, gpu-plan --environment runs
+# last before the lock, for every test file of the whole profile; a short
+# verdict (exit 3) ends the run there, the lock not taken and no stage run,
+# unless --run-short; with no cargo stage it does not run.
+echo '# the stand-in' > "$tree/mk/gpu-tests.txt"
+env_call="cargo run --quiet -p ignis-gpu-plan --target $gnu --bin gpu-plan -- --environment --all | profile= marker=no lock=no"
+run "STUB_ENV_RC=3"
+expect_code "a short machine" 1
+[ "$(calls)" = "$env_call" ] || fail "a short machine: more than the check ran:
+$(calls)"
+grep -q "the machine cannot host the run's tests now" <<< "$out" || fail "a short machine: not said in:
+$out"
+no_marker "a short machine"
+no_lock "a short machine"
+run "STUB_ENV_RC=3" --run-short
+expect_code "a short machine, --run-short" 0
+[ "$(calls)" = "$env_call
+$kernel
+$listing
+$oracle
+$sweep" ] || fail "a short machine, --run-short: the stages are not as expected:
+$(calls)"
+run ""
+expect_code "a machine that hosts the run" 0
+[ "$(calls | head -n 1)" = "$env_call" ] || fail "a machine that hosts the run: the check did not come first:
+$(calls)"
+run "STUB_ENV_RC=3" --skip-cargo-tests
+expect_code "no cargo stage, no check" 0
+[ "$(calls)" = "$kernel" ] || fail "no cargo stage, no check:
+$(calls)"
+rm -f "$tree/mk/gpu-tests.txt"
 
 # The skip flags.
 run "" --skip-kernel-build

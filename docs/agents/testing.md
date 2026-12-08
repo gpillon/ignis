@@ -229,6 +229,34 @@ lock not taken: a test that finds no file at its path fails under the profile.
 (`MACHINE_PATHS`); the script run by hand needs them in its own environment.
 The Linux script checks the same list before its lock.
 
+**The machine comes last before the lock** (#904, from 0.12.0): a test the
+machine cannot host fails under the profile, for the machine and not the
+code, and never skips; a minimal tier of 2026-12-08 lost two Flash-Next
+canaries to "not enough RAM" after the lock. So `gpu-plan --environment`
+prints, for the run's test files (the tier's plan's, a `-Test` run's
+targets, else every file of the manifest; none with `-SkipCargoTests`), what
+each asks of the machine beside the card against what it has now, and a run
+one file of which asks more ends there, each such file named with how much it
+lacks, the lock not taken. What a file asks is its `needs` line in
+`mk/gpu-tests.txt` and the need's `margin` line:
+
+- `host-ram`: available physical memory, measured as the host plan reads it
+  (`GlobalMemoryStatusEx`, `MemAvailable`). A file whose tests load Flash-Next
+  through the server, whose host plan refuses a load that leaves less than
+  its margin (`DEFAULT_HOST_MARGIN_BYTES`, 4 GiB), asks what its load holds at
+  its peak: the `planned_bytes` of a plan its load logged, else the experts'
+  line alone (33.2 GiB), the floor every load of the artifact holds. A test
+  that opens the leaf itself plans nothing and has no line.
+- `kv-disk`: free space on the KV-disk test volume, `IGNIS_KV_DISK_TEST_DIR`'s
+  (the worktree's `.scratch/kv-disk-gpu` when unset), against the file's tier
+  and the tier's margin on its volume (`VOLUME_MARGIN_BYTES`, 10 GiB, #897).
+
+`RUN_SHORT=1` (`-RunShort`, `--run-short`) prints the same and runs anyway:
+the files it named then fail. `DRY_RUN=1` prints the verdict at its end. A
+machine that cannot be measured is not checked, as the load is not planned
+there. `crates/runtime/tests/gpu_profile_margins.rs` holds each `margin` line
+to the library's constant.
+
 It runs three stages and reports each one's wall time at the end, so a slow
 run says where the time went without anyone adding up per-test output
 (GitHub #135):
@@ -440,8 +468,13 @@ touch. The quick tier runs what the diff's areas need:
   the test reads the key, only names it), an area with no `minimal`
   representative or more than one, a representative outside its area or not
   a quick or canary file, no `smoke` line, or a `measured` line that names
-  no file of the manifest or a file twice. A new GPU test file
-  takes its line in the same commit; a file whose tests the profile never
+  no file of the manifest or a file twice; from 0.12.0 (#904) also a `needs`
+  line that names no test file of the manifest, a file twice for one need or
+  a need with no `margin` line, and a file whose source holds the
+  `"IGNIS_KV_DISK_TEST_DIR"` literal with no `needs kv-disk` line, or the
+  reverse. A new GPU test file takes its line in the same commit, and its
+  `needs` line when it loads Flash-Next through the server or writes on the
+  KV-disk volume; a file whose tests the profile never
   runs (a feature it does not turn on, a not-GPU leg) is `exempt` with its
   reason.
 

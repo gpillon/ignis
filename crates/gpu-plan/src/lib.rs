@@ -78,6 +78,76 @@ pub struct Manifest {
     pub unmeasured: Option<u32>,
     /// Each `measured` line: a test file's wall time on the card, in seconds.
     pub measured: Vec<(String, u32)>,
+    /// Each file of a `needs` line (#904): the need, the bytes its tests
+    /// hold of it, and the file.
+    pub needs: Vec<(Need, u64, String)>,
+    /// Each `margin` line: what the library leaves free beside a need.
+    pub margins: BTreeMap<Need, u64>,
+}
+
+/// What a test file asks of the machine beside the card (#904), which the
+/// profile checks before its lock: a test the machine cannot host fails
+/// under the profile, for the machine and not the code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Need {
+    /// Available physical memory: the file loads a model through the
+    /// server's load, whose host plan refuses a load that would leave less
+    /// than its margin (`ignis_core::residency::plan_host`).
+    HostRam,
+    /// Free space on the KV-disk test volume, `IGNIS_KV_DISK_TEST_DIR`'s (the
+    /// worktree's `.scratch/kv-disk-gpu` when unset): the file writes a
+    /// KV-disk tier there, which leaves its margin free on the volume.
+    KvDisk,
+}
+
+impl Need {
+    pub const ALL: [Need; 2] = [Need::HostRam, Need::KvDisk];
+
+    /// Its word in the manifest.
+    pub fn word(self) -> &'static str {
+        match self {
+            Need::HostRam => "host-ram",
+            Need::KvDisk => "kv-disk",
+        }
+    }
+
+    fn parse(word: &str) -> Option<Need> {
+        Need::ALL.into_iter().find(|need| need.word() == word)
+    }
+
+    /// What the machine holds of it, for the reader.
+    fn what(self) -> &'static str {
+        match self {
+            Need::HostRam => "available host RAM",
+            Need::KvDisk => "free space on the KV-disk test volume",
+        }
+    }
+}
+
+const GIB: u64 = 1 << 30;
+
+/// `34.4G` (GiB, up to three decimals), `473M` (MiB) or a count of bytes.
+fn size(word: &str) -> Result<u64, String> {
+    let (number, unit) = match word.char_indices().last() {
+        Some((at, 'G')) => (&word[..at], GIB),
+        Some((at, 'M')) => (&word[..at], 1 << 20),
+        _ => (word, 1),
+    };
+    let parsed = match number.split_once('.') {
+        None => number.parse::<u64>().ok().and_then(|whole| whole.checked_mul(unit)),
+        Some((whole, fraction)) if unit > 1 && (1..=3).contains(&fraction.len()) && fraction.bytes().all(|b| b.is_ascii_digit()) => {
+            let scale = 10u64.pow(fraction.len() as u32);
+            let fraction = fraction.parse::<u64>().ok().map(|fraction| fraction * unit / scale);
+            whole.parse::<u64>().ok().and_then(|whole| whole.checked_mul(unit)).zip(fraction).and_then(|(whole, fraction)| whole.checked_add(fraction))
+        }
+        _ => None,
+    };
+    parsed.ok_or_else(|| format!("`{word}` is no size (like 34.4G, 473M or a count of bytes)"))
+}
+
+/// Bytes as the plan prints them: GiB with one decimal.
+pub fn gib(bytes: u64) -> String {
+    format!("{:.1} GiB", bytes as f64 / GIB as f64)
 }
 
 /// The minimal tier's budget for the changed quick files, by default.
@@ -220,6 +290,11 @@ pub struct Plan {
 ///                                the minimal tier's time for the quick files the diff changes (15m), and
 ///                                what an unmeasured one counts (2m); a duration is `90s` or `15m`
 /// measured <test file> <d>       a test file's wall time on the card
+/// needs <need> <size> <test file>...
+///                                what the files' tests hold of a need (#904): `host-ram`, of
+///                                the available physical memory; `kv-disk`, of the KV-disk test
+///                                volume; a size is like 34.4G, 473M or a count of bytes
+/// margin <need> <size>           what the library leaves free beside the need
 /// ```
 pub fn parse(text: &str) -> Result<Manifest, String> {
     let mut manifest = Manifest::default();
@@ -298,6 +373,24 @@ pub fn parse(text: &str) -> Result<Manifest, String> {
                     return Err(at("a measured line is `measured <test file> <duration>`".into()));
                 };
                 manifest.measured.push((path.to_owned(), duration(seconds).map_err(&at)?));
+            }
+            "needs" => {
+                let form = || at("a needs line is `needs host-ram|kv-disk <size> <test file>...`".into());
+                let need = words.next().and_then(Need::parse).ok_or_else(form)?;
+                let bytes = size(words.next().ok_or_else(form)?).map_err(&at)?;
+                let files: Vec<&str> = words.collect();
+                if files.is_empty() {
+                    return Err(form());
+                }
+                manifest.needs.extend(files.into_iter().map(|path| (need, bytes, path.to_owned())));
+            }
+            "margin" => {
+                let (Some(need), Some(bytes), None) = (words.next().and_then(Need::parse), words.next(), words.next()) else {
+                    return Err(at("a margin line is `margin host-ram|kv-disk <size>`".into()));
+                };
+                if manifest.margins.insert(need, size(bytes).map_err(&at)?).is_some() {
+                    return Err(at(format!("the {} margin is given twice", need.word())));
+                }
             }
             "exempt" => {
                 let rest = line["exempt".len()..].trim();
@@ -672,6 +765,28 @@ pub fn check(manifest: &Manifest, tree: &Tree) -> Vec<String> {
             problems.push(format!("measured {path} is listed twice"));
         }
     }
+    let mut needed = BTreeSet::new();
+    for (need, _, path) in &manifest.needs {
+        if !manifest.entries.iter().any(|entry| entry.path == *path) {
+            problems.push(format!("needs {} {path} is not a test file of the manifest", need.word()));
+        }
+        if !needed.insert((*need, path.as_str())) {
+            problems.push(format!("needs {} {path} is listed twice", need.word()));
+        }
+        if !manifest.margins.contains_key(need) {
+            problems.push(format!("needs {} {path}: no margin {} line", need.word(), need.word()));
+        }
+    }
+    // A test file that writes on the KV-disk test volume says how much, and
+    // one that says so writes there.
+    for entry in &manifest.entries {
+        let reads = tree.sources.get(&entry.path).is_some_and(|source| source.contains("\"IGNIS_KV_DISK_TEST_DIR\""));
+        match (reads, needed.contains(&(Need::KvDisk, entry.path.as_str()))) {
+            (true, false) => problems.push(format!("{} reads IGNIS_KV_DISK_TEST_DIR and has no needs kv-disk line", entry.path)),
+            (false, true) => problems.push(format!("needs kv-disk {}: its source never reads IGNIS_KV_DISK_TEST_DIR", entry.path)),
+            _ => {}
+        }
+    }
     if manifest.smoke.is_empty() {
         problems.push("no smoke line: an unclaimed kernel path runs no op test in the minimal tier".to_owned());
     }
@@ -840,6 +955,100 @@ pub fn minimal(manifest: &Manifest, changed: &[&str], includes: &Includes, skips
         over_budget,
         budget: budget.map(|budget| Budget { used, ..budget }),
     })
+}
+
+/// What the machine holds now of each need (#904), `None` where it cannot be
+/// measured: the load starts unplanned there, so the profile does not refuse.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Machine {
+    pub available_ram: Option<u64>,
+    pub kv_disk_free: Option<u64>,
+    /// The directory whose volume `kv_disk_free` is of, for the reader.
+    pub kv_disk_dir: String,
+}
+
+impl Machine {
+    fn has(&self, need: Need) -> Option<u64> {
+        match need {
+            Need::HostRam => self.available_ram,
+            Need::KvDisk => self.kv_disk_free,
+        }
+    }
+}
+
+/// One need the run's files have.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Checked {
+    pub need: Need,
+    /// The most one file asks: its size and the margin.
+    pub asked: u64,
+    pub margin: u64,
+    pub has: Option<u64>,
+    /// The files the machine cannot host now, each with what it asks.
+    pub short: Vec<(String, u64)>,
+}
+
+/// The run's needs against the machine, one per need its files have.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Verdict {
+    pub checked: Vec<Checked>,
+}
+
+impl Verdict {
+    /// Whether a file of the run asks more than the machine has now.
+    pub fn short(&self) -> bool {
+        self.checked.iter().any(|checked| !checked.short.is_empty())
+    }
+}
+
+/// The needs of the run's test files (`files`, paths from the repository's
+/// root) against what the machine has (#904): a file asks its size and the
+/// need's margin, and one that asks more than the machine has is short. The
+/// files run one after another, so the run asks what its largest asks.
+pub fn environment(manifest: &Manifest, files: &[&str], machine: &Machine) -> Verdict {
+    let mut checked = Vec::new();
+    for need in Need::ALL {
+        let margin = manifest.margins.get(&need).copied().unwrap_or(0);
+        let asks: Vec<(String, u64)> = manifest
+            .needs
+            .iter()
+            .filter(|(kind, _, path)| *kind == need && files.contains(&path.as_str()))
+            .map(|(_, bytes, path)| (path.clone(), bytes.saturating_add(margin)))
+            .collect();
+        let Some(asked) = asks.iter().map(|(_, asks)| *asks).max() else { continue };
+        let has = machine.has(need);
+        let short = match has {
+            Some(has) => asks.into_iter().filter(|(_, asks)| *asks > has).collect(),
+            None => Vec::new(),
+        };
+        checked.push(Checked { need, asked, margin, has, short });
+    }
+    Verdict { checked }
+}
+
+/// The verdict as the profile prints it, `#` lines.
+pub fn render_environment(verdict: &Verdict, machine: &Machine) -> String {
+    let mut text = String::from("# the machine for the run's tests (#904), before the lock:\n");
+    if verdict.checked.is_empty() {
+        text += "# no test file of the run declares a need (mk/gpu-tests.txt, needs)\n";
+    }
+    for checked in &verdict.checked {
+        let what = match checked.need {
+            Need::HostRam => checked.need.what().to_owned(),
+            Need::KvDisk => format!("{} ({})", checked.need.what(), machine.kv_disk_dir),
+        };
+        let has = match checked.has {
+            None => "cannot be measured here: not checked".to_owned(),
+            Some(has) if checked.short.is_empty() => format!("{} is: met", gib(has)),
+            Some(has) => format!("{} is: short", gib(has)),
+        };
+        text += &format!("# {what}: the run asks up to {}, the margin of {} included; {has}\n", gib(checked.asked), gib(checked.margin));
+        for (path, asks) in &checked.short {
+            let has = checked.has.unwrap_or(0);
+            text += &format!("# short: {path} asks {}, {} more than the {} there is: it will fail\n", gib(*asks), gib(asks - has), gib(has));
+        }
+    }
+    text
 }
 
 /// The plan as the profile scripts read it: `#` lines that say why, for the
@@ -1490,5 +1699,131 @@ endif()
         ] {
             assert!(problems.iter().any(|problem| problem == expected), "no problem `{expected}` in {problems:#?}");
         }
+    }
+
+    const NEEDS: &str = "area fn crates/core/src/flash_next.rs
+         quick crates/server/tests/vision_gpu.rs fn
+         quick crates/server/tests/tools_gpu.rs fn
+         full crates/server/tests/kv_disk_gpu.rs fn
+         quick crates/core/tests/other_gpu.rs fn
+         needs host-ram 36.8G crates/server/tests/vision_gpu.rs
+         needs host-ram 34.4G crates/server/tests/tools_gpu.rs crates/server/tests/kv_disk_gpu.rs
+         needs kv-disk 8G crates/server/tests/kv_disk_gpu.rs
+         margin host-ram 4G
+         margin kv-disk 10G
+";
+
+    #[test]
+    fn a_needs_line_gives_each_of_its_files_the_size_and_a_margin_line_the_margin() {
+        let m = manifest(NEEDS);
+        assert_eq!(
+            m.needs,
+            [
+                (Need::HostRam, 36 * GIB + 8 * GIB / 10, "crates/server/tests/vision_gpu.rs".to_owned()),
+                (Need::HostRam, 34 * GIB + 4 * GIB / 10, "crates/server/tests/tools_gpu.rs".to_owned()),
+                (Need::HostRam, 34 * GIB + 4 * GIB / 10, "crates/server/tests/kv_disk_gpu.rs".to_owned()),
+                (Need::KvDisk, 8 * GIB, "crates/server/tests/kv_disk_gpu.rs".to_owned()),
+            ]
+        );
+        assert_eq!(m.margins, BTreeMap::from([(Need::HostRam, 4 * GIB), (Need::KvDisk, 10 * GIB)]));
+        assert_eq!(size("473M"), Ok(473 << 20));
+        assert_eq!(size("35646078976"), Ok(35_646_078_976));
+        assert_eq!(size("0.125G"), Ok(GIB / 8));
+        for bad in [
+            "needs host-ram 4G",
+            "needs swap 4G crates/a_gpu.rs",
+            "needs host-ram 4T crates/a_gpu.rs",
+            "needs host-ram 4.1234G crates/a_gpu.rs",
+            "needs host-ram 4.5 crates/a_gpu.rs",
+            "margin kv-disk",
+            "margin kv-disk 1G 2G",
+            "margin kv-disk 1G\nmargin kv-disk 2G",
+        ] {
+            assert!(parse(bad).is_err(), "`{bad}` parsed");
+        }
+    }
+
+    fn machine(ram_gib: Option<f64>, disk_gib: Option<f64>) -> Machine {
+        let bytes = |gib: f64| (gib * GIB as f64) as u64;
+        Machine { available_ram: ram_gib.map(bytes), kv_disk_free: disk_gib.map(bytes), kv_disk_dir: "H:/kv".to_owned() }
+    }
+
+    #[test]
+    fn a_run_is_short_where_a_file_it_runs_asks_more_than_its_size_and_margin_the_machine_has() {
+        let m = manifest(NEEDS);
+        let run = ["crates/server/tests/vision_gpu.rs", "crates/server/tests/tools_gpu.rs", "crates/core/tests/other_gpu.rs"];
+        // Tonight's machine: 32.8 GiB available, short for both loads.
+        let verdict = environment(&m, &run, &machine(Some(32.8), Some(100.0)));
+        assert!(verdict.short());
+        assert_eq!(verdict.checked.len(), 1, "the run writes nothing on the KV-disk volume: {verdict:?}");
+        let ram = &verdict.checked[0];
+        assert_eq!((ram.need, ram.asked, ram.margin), (Need::HostRam, size("40.8G").unwrap(), 4 * GIB));
+        let short: Vec<&str> = ram.short.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(short, ["crates/server/tests/vision_gpu.rs", "crates/server/tests/tools_gpu.rs"]);
+        let text = render_environment(&verdict, &machine(Some(32.8), Some(100.0)));
+        assert!(text.contains("# available host RAM: the run asks up to 40.8 GiB, the margin of 4.0 GiB included; 32.8 GiB is: short\n"), "{text}");
+        assert!(text.contains("# short: crates/server/tests/vision_gpu.rs asks 40.8 GiB, 8.0 GiB more than the 32.8 GiB there is: it will fail\n"), "{text}");
+        // 39 GiB hosts the smaller load alone.
+        let verdict = environment(&m, &run, &machine(Some(39.0), None));
+        assert_eq!(verdict.checked[0].short, [("crates/server/tests/vision_gpu.rs".to_owned(), size("40.8G").unwrap())]);
+        assert!(environment(&m, &run, &machine(Some(40.8), None)).checked[0].short.is_empty(), "exactly what it asks is enough");
+    }
+
+    #[test]
+    fn the_kv_disk_volume_is_checked_only_for_a_run_that_writes_there_and_an_unmeasured_machine_is_never_short() {
+        let m = manifest(NEEDS);
+        let verdict = environment(&m, &["crates/server/tests/kv_disk_gpu.rs"], &machine(Some(64.0), Some(10.9)));
+        assert!(verdict.short());
+        let disk = verdict.checked.iter().find(|checked| checked.need == Need::KvDisk).expect("the disk is checked");
+        assert_eq!(disk.short, [("crates/server/tests/kv_disk_gpu.rs".to_owned(), 18 * GIB)]);
+        assert!(render_environment(&verdict, &machine(Some(64.0), Some(10.9))).contains("# free space on the KV-disk test volume (H:/kv): the run asks up to 18.0 GiB"));
+        assert!(!environment(&m, &["crates/server/tests/kv_disk_gpu.rs"], &machine(Some(64.0), Some(70.0))).short());
+        let unmeasured = environment(&m, &["crates/server/tests/kv_disk_gpu.rs"], &machine(None, None));
+        assert!(!unmeasured.short());
+        assert!(render_environment(&unmeasured, &machine(None, None)).contains("cannot be measured here: not checked"));
+        let none = environment(&m, &["crates/core/tests/other_gpu.rs"], &machine(Some(1.0), Some(1.0)));
+        assert!(none.checked.is_empty() && !none.short());
+        assert!(render_environment(&none, &machine(Some(1.0), Some(1.0))).contains("no test file of the run declares a need"));
+    }
+
+    #[test]
+    fn the_check_holds_a_needs_line_to_a_test_file_a_margin_and_the_kv_disk_variable_its_source_reads() {
+        let files = ["crates/server/tests/a_gpu.rs", "crates/server/tests/b_gpu.rs", "crates/server/tests/c_gpu.rs", "crates/core/src/kv.rs"];
+        let tree = Tree {
+            files: files.map(str::to_owned).into(),
+            ignored: files[..3].iter().map(|path| (*path).to_owned()).collect(),
+            ctest_cmake: "add_test(NAME ignis_kernel_kv_test COMMAND x)".to_owned(),
+            sources: BTreeMap::from([
+                ("crates/server/tests/a_gpu.rs".to_owned(), "std::env::var_os(\"IGNIS_KV_DISK_TEST_DIR\")".to_owned()),
+                ("crates/server/tests/b_gpu.rs".to_owned(), "let blobs = std::env::var_os(\"IGNIS_KV_DISK_TEST_DIR\");".to_owned()),
+                ("crates/server/tests/c_gpu.rs".to_owned(), String::new()),
+            ]),
+        };
+        let problems = check(
+            &manifest(
+                "area kv crates/core/src/kv.rs
+                 ctest ignis_kernel_kv_ kv
+                 smoke ignis_kernel_kv_
+                 quick crates/server/tests/a_gpu.rs kv
+                 quick crates/server/tests/b_gpu.rs kv
+                 quick crates/server/tests/c_gpu.rs kv
+                 minimal crates/server/tests/a_gpu.rs kv
+                 needs kv-disk 8G crates/server/tests/a_gpu.rs crates/server/tests/c_gpu.rs crates/server/tests/a_gpu.rs
+                 needs host-ram 34G crates/server/tests/gone_gpu.rs
+                 margin kv-disk 10G
+",
+            ),
+            &tree,
+        );
+        assert_eq!(
+            problems,
+            [
+                "needs kv-disk crates/server/tests/a_gpu.rs is listed twice",
+                "needs host-ram crates/server/tests/gone_gpu.rs is not a test file of the manifest",
+                "needs host-ram crates/server/tests/gone_gpu.rs: no margin host-ram line",
+                "crates/server/tests/b_gpu.rs reads IGNIS_KV_DISK_TEST_DIR and has no needs kv-disk line",
+                "needs kv-disk crates/server/tests/c_gpu.rs: its source never reads IGNIS_KV_DISK_TEST_DIR",
+            ]
+        );
     }
 }

@@ -33,6 +33,7 @@
 #                                # the quick tier, chosen by the diff's areas (#892)
 #   ... --minimal [--base main] [--skip a,b] [--dry-run]
 #                                # the minimal tier: one representative per touched area
+#   ... --run-short              # run even when the machine cannot host the run's tests now (#904)
 #
 # The GPU lock (GitHub #707) is taken next and held for the whole run: while
 # another process holds it the script waits up to --wait-seconds, then fails
@@ -65,7 +66,16 @@
 # the lock. `make gpu-profile` exports the ones local.mk sets; a run of this
 # script by hand needs them in its environment.
 #
-# Exit codes: 1 if a machine path the run's tests read is unset, the lock
+# The machine comes last before the lock (#904), as in the Windows script:
+# `gpu-plan --environment` prints what the run's test files ask of it beside
+# the card (the `needs` lines of mk/gpu-tests.txt) against what it has now,
+# and a run a file of which asks more ends there, naming each such file and
+# by how much, the lock not taken; --run-short (RUN_SHORT=1 through make)
+# prints the same and runs anyway, --dry-run prints the verdict too. A tree
+# without mk/gpu-tests.txt (the selftest's stand-in) declares no need.
+#
+# Exit codes: 1 if a machine path the run's tests read is unset, the machine
+# cannot host the run's tests (without --run-short), the lock
 # stays held past the wait, the preflight refuses
 # (its own message says why), or the CPU oracle's name or a --test name no
 # longer resolves; 2 for a bad flag; otherwise the exit code
@@ -86,8 +96,9 @@ minimal=0
 base=main
 quick_skips=()
 dry_run=0
+run_short=0
 usage() {
-    echo "usage: gpu-profile.sh [--threshold-mib N] [--skip-kernel-build] [--skip-cargo-tests] [--test NAME ...] [--wait-seconds N] [--quick|--minimal [--base REF] [--skip A,B] [--dry-run]]" >&2
+    echo "usage: gpu-profile.sh [--threshold-mib N] [--skip-kernel-build] [--skip-cargo-tests] [--test NAME ...] [--wait-seconds N] [--quick|--minimal [--base REF] [--skip A,B] [--dry-run]] [--run-short]" >&2
     exit 2
 }
 while [ $# -gt 0 ]; do
@@ -102,6 +113,7 @@ while [ $# -gt 0 ]; do
         --base) [ $# -ge 2 ] || usage; base="$2"; shift ;;
         --skip) [ $# -ge 2 ] || usage; quick_skips+=("$2"); shift ;;
         --dry-run) dry_run=1 ;;
+        --run-short) run_short=1 ;;
         *) usage ;;
     esac
     shift
@@ -118,6 +130,14 @@ cargo="${CARGO:-cargo}"
 target="${TARGET_TRIPLE:-x86_64-unknown-linux-gnu}"
 marker="${TMPDIR:-/tmp}/ignis-gpu-preflight.ok"
 lockctl() { "${PYTHON:-python3}" "$repo/mk/linux/gpulock.py" "$@"; }
+
+# What the run's test files ask of the machine against what it has now
+# (#904), printed; gpu-plan's exit code, 3 where a file asks more than it has.
+# Its arguments: the tier's plan's, --files a,b or --all.
+check_environment() {
+    [ -f "$repo/mk/gpu-tests.txt" ] || return 0
+    (cd "$repo" && "$cargo" run --quiet -p ignis-gpu-plan --target "$target" --bin gpu-plan -- --environment "$@")
+}
 
 # The CPU-only f64 layer oracle (GitHub #56): it runs as its own stage at
 # libtest's default parallelism, and the serialized sweep skips it by name
@@ -246,6 +266,12 @@ if [ "$quick" = 1 ]; then
         fi
         if [ "$quick_oracle" = 1 ]; then echo "  $cargo test -p ignis-artifact --features cuda --target $target --test layer_reference_real -- --ignored --nocapture"; fi
         for i in ${quick_runs[@]+"${!quick_runs[@]}"}; do echo "  ${quick_envs[$i]:+${quick_envs[$i]} }$cargo test ${quick_runs[$i]} --no-fail-fast -- --ignored ${sweep_run[*]} ${skips[*]}"; done
+        if [ "$skip_cargo" = 0 ]; then
+            check_environment "${plan_args[@]}"
+            code=$?
+            if [ "$code" = 3 ]; then echo "GPU profile: dry run -- the machine cannot host the run's tests now (above): the run would end here, before the lock, without --run-short (RUN_SHORT=1)."
+            elif [ "$code" -ne 0 ]; then fail_with_code "the machine's check (gpu-plan --environment)" "$code"; fi
+        fi
         echo "GPU profile: dry run -- nothing built, the GPU lock and the card untouched."
         exit 0
     fi
@@ -305,6 +331,31 @@ if [ "${#missing[@]}" -gt 0 ]; then
     printf -v unset_names '%s, ' "${missing[@]}"
     echo "GPU profile: the run's tests read ${unset_names%, }, unset here. Set each in local.mk (local.mk.example says what it names) and run the profile through make (make gpu-profile), which exports them -- the GPU lock not taken." >&2
     exit 1
+fi
+
+# The machine, last before the lock (#904): the run's files' needs against
+# what it has now -- the tier's plan's, a --test run's files (every one listed
+# where a name is found in none), else the manifest's every one. A run with
+# no cargo stage has none.
+if [ "$skip_cargo" = 0 ]; then
+    if [ "$quick" = 1 ]; then
+        environment=("${plan_args[@]}")
+    elif [ "${#tests[@]}" -gt 0 ] && [ "$whole_list" = 0 ]; then
+        printf -v joined '%s,' ${run_files[@]+"${run_files[@]}"}
+        environment=(--files "${joined%,}")
+    else
+        environment=(--all)
+    fi
+    check_environment "${environment[@]}"
+    code=$?
+    if [ "$code" = 3 ] && [ "$run_short" = 1 ]; then
+        echo "GPU profile: --run-short: running although the machine cannot host the run's tests now (above): the files named there will fail."
+    elif [ "$code" = 3 ]; then
+        echo "GPU profile: the machine cannot host the run's tests now (above): free what they ask, or run anyway with RUN_SHORT=1 (--run-short) -- the GPU lock not taken." >&2
+        exit 1
+    elif [ "$code" -ne 0 ]; then
+        fail_with_code "the machine's check (gpu-plan --environment)" "$code"
+    fi
 fi
 
 # The lock, before the preflight: a wait that runs out leaves before the

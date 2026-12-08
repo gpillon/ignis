@@ -29,6 +29,7 @@
 #                                # the quick tier, chosen by the diff's areas (#892)
 #   ... -Minimal [-Base main] [-Skip a,b] [-DryRun]
 #                                # the minimal tier: one representative per touched area
+#   ... -RunShort                # run even when the machine cannot host the run's tests now (#904)
 #
 # The builds come first, before the lock (#710): the kernel leaf with its op
 # tests' executables and every test binary the run will start, each a stage
@@ -96,7 +97,19 @@
 # exports the ones local.mk sets; a run of this script by hand needs them in
 # its environment.
 #
-# Exit codes: 1 if a machine path the run's tests read is unset, the lock
+# The machine comes last before the lock (#904): `gpu-plan --environment`
+# prints what the run's test files ask of it beside the card (the `needs`
+# lines of mk/gpu-tests.txt: host RAM for a Flash-Next load through the
+# server, free space on the KV-disk test volume), each with the library's
+# margin, against what it has now, and a run a file of which asks more ends
+# there, naming each such file and by how much, the lock not taken: under the
+# profile a test the machine cannot host fails, it never skips. The files are
+# the tier's plan's, a -Test run's targets, or the manifest's every one; a run
+# with -SkipCargoTests has none. -RunShort (RUN_SHORT=1 through make) prints
+# the same and runs anyway. -DryRun prints the verdict too.
+#
+# Exit codes: 1 if a machine path the run's tests read is unset, the machine
+# cannot host the run's tests (without -RunShort), the lock
 # stays held past the wait, the preflight refuses (its own message says why)
 # or a -Test name does not resolve; otherwise
 # the exit code of the first stage that fails, the builds included, or 0 if
@@ -113,7 +126,8 @@ param(
     [switch]$Minimal,
     [string]$Base = "main",
     [string[]]$Skip = @(),
-    [switch]$DryRun
+    [switch]$DryRun,
+    [switch]$RunShort
 )
 
 $ErrorActionPreference = "Stop"
@@ -386,6 +400,7 @@ function Get-QuickPlan {
     $planArguments = @('--base', $Base)
     if ($Minimal) { $planArguments = @('--minimal') + $planArguments }
     if ($Skip.Count -gt 0) { $planArguments += @('--skip', ($Skip -join ',')) }
+    $script:PlanArguments = $planArguments
     $text = @(& cargo run --quiet -p ignis-gpu-plan --bin gpu-plan -- @planArguments)
     if ($LASTEXITCODE -ne 0) { FailWithCode "the $Tier tier's plan (gpu-plan)" $LASTEXITCODE }
     $plan = [pscustomobject]@{ Text = $text; Kernel = $false; Ctest = $null; Oracle = $false; Builds = @(); Runs = @() }
@@ -421,6 +436,15 @@ function Get-QuickPlan {
     $plan
 }
 
+# What the run's test files ask of the machine against what it has now
+# (#904), printed: gpu-plan's exit code, 3 where a file asks more than it has.
+function Invoke-EnvironmentCheck([string[]]$Arguments) {
+    $text = @(& cargo run --quiet -p ignis-gpu-plan --bin gpu-plan -- --environment @Arguments)
+    $code = $LASTEXITCODE
+    $text | ForEach-Object { Write-Host $_ }
+    $code
+}
+
 # CTest as the kernel's build found it: kernel/build.ps1 runs `ctest` after
 # importing the MSVC environment, which can be what puts it on PATH.
 function Get-Ctest {
@@ -445,6 +469,11 @@ try {
             if ($QuickPlan.Ctest) { Write-Host "  $(Get-Ctest) $($QuickPlan.Ctest -join ' ')" }
             if ($QuickPlan.Oracle) { Write-Host "  cargo test $($CpuOracleBuild -join ' ') -- --ignored --nocapture" }
             foreach ($run in $QuickPlan.Runs) { Write-Host "  $(($run.Env + @('cargo') + $run.Arguments) -join ' ')" }
+            if (-not $SkipCargoTests) {
+                $code = Invoke-EnvironmentCheck $script:PlanArguments
+                if ($code -eq 3) { Write-Host "GPU profile: dry run -- the machine cannot host the run's tests now (above): the run would end here, before the lock, without -RunShort (RUN_SHORT=1)." }
+                elseif ($code -ne 0) { FailWithCode "the machine's check (gpu-plan --environment)" $code }
+            }
             Write-Host "GPU profile: dry run -- nothing built, the GPU lock and the card untouched."
             exit 0
         }
@@ -526,6 +555,21 @@ try {
                 Write-Error ("GPU profile: '{0}' is no longer a test in layer_reference_real, so stage 3's --skip would stop matching and re-run the CPU oracle inside the serialized sweep. Update the CpuOracleTest variable in this script." -f $CpuOracleTest)
                 exit 1
             }
+        }
+    }
+
+    # The machine, last before the lock (#904): the run's files' needs
+    # against what it has now. A run with no cargo stage has none.
+    if (-not $SkipCargoTests) {
+        $environment = if ($Quick) { $script:PlanArguments } elseif ($Named) { @('--files', ($Named.Files -join ',')) } else { @('--all') }
+        $code = Invoke-EnvironmentCheck $environment
+        if ($code -eq 3 -and $RunShort) {
+            Write-Host "GPU profile: -RunShort: running although the machine cannot host the run's tests now (above): the files named there will fail."
+        } elseif ($code -eq 3) {
+            Write-Error "GPU profile: the machine cannot host the run's tests now (above): free what they ask, or run anyway with RUN_SHORT=1 (-RunShort) -- the GPU lock not taken." -ErrorAction Continue
+            exit 1
+        } elseif ($code -ne 0) {
+            FailWithCode "the machine's check (gpu-plan --environment)" $code
         }
     }
 

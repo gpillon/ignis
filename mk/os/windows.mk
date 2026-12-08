@@ -57,9 +57,9 @@ KERNEL_BUILD_INPUTS := $(wildcard kernel/build.ps1)
 
 GPU_STATUS = $(PS) -File mk/windows/gpu.ps1 -Action status
 GPU_GUARD = $(PS) -File mk/windows/gpu.ps1 -Action guard -ThresholdMiB $(GPU_THRESHOLD_MIB)
-GPU_PROFILE = $(PS) -File scripts/gpu-profile.ps1 -WaitSeconds $(GPU_LOCK_WAIT) $(GPU_PROFILE_ARGS)
-GPU_PROFILE_QUICK = $(PS) -File scripts/gpu-profile.ps1 -Quick -Base '$(GPU_QUICK_BASE)' $(if $(GPU_QUICK_SKIP),-Skip '$(GPU_QUICK_SKIP)') $(if $(filter 1,$(DRY_RUN)),-DryRun) -WaitSeconds $(GPU_LOCK_WAIT) $(GPU_PROFILE_ARGS)
-GPU_PROFILE_MINIMAL = $(PS) -File scripts/gpu-profile.ps1 -Minimal -Base '$(GPU_QUICK_BASE)' $(if $(GPU_QUICK_SKIP),-Skip '$(GPU_QUICK_SKIP)') $(if $(filter 1,$(DRY_RUN)),-DryRun) -WaitSeconds $(GPU_LOCK_WAIT) $(GPU_PROFILE_ARGS)
+GPU_PROFILE = $(PS) -File scripts/gpu-profile.ps1 -WaitSeconds $(GPU_LOCK_WAIT) $(GPU_PROFILE_ARGS) $(if $(filter 1,$(RUN_SHORT)),-RunShort)
+GPU_PROFILE_QUICK = $(PS) -File scripts/gpu-profile.ps1 -Quick -Base '$(GPU_QUICK_BASE)' $(if $(GPU_QUICK_SKIP),-Skip '$(GPU_QUICK_SKIP)') $(if $(filter 1,$(DRY_RUN)),-DryRun) -WaitSeconds $(GPU_LOCK_WAIT) $(GPU_PROFILE_ARGS) $(if $(filter 1,$(RUN_SHORT)),-RunShort)
+GPU_PROFILE_MINIMAL = $(PS) -File scripts/gpu-profile.ps1 -Minimal -Base '$(GPU_QUICK_BASE)' $(if $(GPU_QUICK_SKIP),-Skip '$(GPU_QUICK_SKIP)') $(if $(filter 1,$(DRY_RUN)),-DryRun) -WaitSeconds $(GPU_LOCK_WAIT) $(GPU_PROFILE_ARGS) $(if $(filter 1,$(RUN_SHORT)),-RunShort)
 GPU_RUN = $(PS) -File mk/windows/gpu.ps1 -Action run -ThresholdMiB $(GPU_THRESHOLD_MIB) -WaitSeconds $(GPU_LOCK_WAIT)
 GPU_LOCK_SELFTEST = $(PS) -File mk/windows/gpu-lock-selftest.ps1
 
