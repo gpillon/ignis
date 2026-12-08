@@ -347,6 +347,7 @@ full crates/core/tests/expert_residency_lend.rs residency
 full crates/core/tests/expert_residency_partial_exclusive.rs residency
 full crates/core/tests/expert_residency_rebalance.rs residency
 full crates/core/tests/expert_residency_lru_split.rs residency
+full crates/core/tests/qwen4_routing_replay.rs residency
 full crates/core/tests/extended_round_class_gpu.rs rounds dflash2 hq
 quick crates/core/tests/flash_next_forward_gpu.rs fn moe bench
 exempt crates/core/tests/flash_next_kv_fixture_capture_gpu.rs: built under the kv-capture feature, which the profile does not turn on
@@ -398,6 +399,7 @@ quick crates/core/tests/prompt_checkpoint_one_cut_gpu.rs reuse seq
 exempt crates/core/tests/qwen4_dflash2_gpu.rs: built under the residual-tap feature, which the profile does not turn on
 quick crates/core/tests/qwen4_dflash2_drafts_gpu.rs fn qwen4 dflash2
 quick crates/core/tests/qwen4_fixed_slots_gpu.rs fn qwen4 residency
+quick crates/core/tests/qwen4_routing_trace_gpu.rs fn qwen4 residency
 quick crates/core/tests/qwen4_launch_wait_gpu.rs fn qwen4 rounds
 quick crates/core/tests/qwen4_prompt_cuts_gpu.rs fn qwen4 prefill reuse
 quick crates/core/tests/repair_gpu.rs seq rounds

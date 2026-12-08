@@ -864,7 +864,7 @@ The longest run of whitespace structured output lets the model write between two
 | Models | Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B |
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
-The adaptation's context step (ADR 0063): when the 27B's VRAM plan refuses a `max_context` the profile or the default gave, the load lowers it this many tokens at a time, never below this many -- a start whose plan does not hold one step is refused; when an expert model's every expert and one full sequence do not fit together, its load lowers such a context the same way to the largest step that holds every expert, and where none does, plans the context it was given. A whole number of KV pages (64 tokens).
+The adaptation's context step (ADR 0063): when the 27B's VRAM plan refuses a `max_context` the profile or the default gave, the load lowers it this many tokens at a time, never below this many -- a start whose plan does not hold one step is refused; when an expert model's every expert and one full sequence do not fit together, its load lowers such a context the same way, by as many steps as `vram.context_priority` gives it. A whole number of KV pages (64 tokens).
 
 ### `model.dense_six_bit`
 
@@ -1123,6 +1123,21 @@ The decode rounds with no prefill before the ring is lent; 0 lends it at the fir
 | `/v1/config` | shown by `GET`, patchable, with a model reload |
 
 The 27B's adaptation (ADR 0063): at more than one decode lane, a context the load lowers is kept only when the KV pool holds it and a spare reservation of this many tokens, room for a second request; 0, one sequence is enough. At one lane the plan's own floor decides.
+
+### `vram.context_priority`
+
+| | |
+|---|---|
+| Flag | `--vram-context-priority` |
+| Env var | `IGNIS_VRAM_CONTEXT_PRIORITY` |
+| Kind | `percent` |
+| Default | `100` |
+| Rule | 0..=100 |
+| Models | Qwen3.8-Flash-Next, Qwen4-35B-A3B |
+| Per model | `--qwen38flashnext-vram-context-priority`, `--qwen435ba3b-vram-context-priority` |
+| `/v1/config` | shown by `GET`, patchable, with a model reload |
+
+Who pays when an expert model's every expert and one full sequence do not fit the VRAM budget together (ADR 0063): of the shortfall, the bytes by which they pass it at the context the profile or the default gave, the context pays 100 less this percent, lowered `model.adapt_context_step` at a time by the fewest steps that save that share, and the experts the rest, offloaded to host memory. 0: the context pays, down to one step, then the experts; 100: the experts pay, the context is never lowered. A context or a KV pool you set is never lowered: beside either the priority is ignored, and the load's plan line says so.
 
 ## reuse
 

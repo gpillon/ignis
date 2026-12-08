@@ -96,6 +96,7 @@ The default: a 32 GB RTX 5090.
 | Prefill chunk | 2,048 | 8,192 |
 | VRAM headroom | 1,200 MiB | 1,536 MiB (the default) |
 | Pinned hot experts | not applicable | 2 GiB |
+| Context priority (`vram.context_priority`) | not applicable | 100 |
 
 Qwen4-35B-A3B runs here at a context of 1,048,576 tokens, with 8
 lanes, 2,048 tokens a prefill chunk and MTP at 2 draft tokens, as measured on the
@@ -104,7 +105,10 @@ DFlash2, where you name it, pricing its rounds at the times measured on the card
 (`spec.draft_round_costs: rtx5090`,
 [it verifies the drafts that pay](speculative-decoding.md#qwen4-35b-a3bs-two-drafters)), and
 its vision on, which costs it no VRAM
-([Qwen4-35B-A3B's vision](../configuration/vision.md#qwen4-35b-a3b)). Every
+([Qwen4-35B-A3B's vision](../configuration/vision.md#qwen4-35b-a3b)), and a
+context priority of 0: where its experts and that context do not fit
+together, the context goes down until they do
+([context or experts](vram-plan.md#context-or-experts)). Every
 built-in profile keeps its whole n-gram table in RAM when the host has the room
 ([n-gram cache](../configuration/ngram-cache.md)).
 
@@ -227,6 +231,13 @@ Why each:
   writes recorded agent requests faster than the model's DFlash2 drafter, which
   is the faster one for code and JSON alone
   ([how to choose](speculative-decoding.md#qwen4-35b-a3bs-two-drafters)).
+- **Context or experts.** Qwen4-35B-A3B's context gives way to its experts
+  (priority 0): with every expert on the card nothing crosses PCIe, and
+  1,048,576 tokens is more than most conversations need. Flash-Next's context
+  does not (100): 589,824 tokens is the floor asked for, and no context on
+  this card holds every one of its experts, so lowering it would buy nothing
+  but a shorter context
+  ([context or experts](vram-plan.md#context-or-experts)).
 - **Pinned hot experts.** Keeping Flash-Next's calibration-hottest 2 GiB of
   experts in the cache, its fixed part, gives back 2.149 GB of host RAM for 0.1
   to 0.2 percent of one-lane and 0.2 to 1.1 percent of three-lane decode, with
@@ -253,6 +264,7 @@ Linux ([finding](../../findings/2026-10-18-rtxpro6000-profile-measured.md)).
 | Prefill chunk | 2,048 | 8,192 | 2,048 |
 | VRAM headroom | default | default | default |
 | N-gram hot rows | not applicable | `auto` | `auto` |
+| Context priority (`vram.context_priority`) | not applicable | 100 | 0 |
 
 Qwen4-35B-A3B's column takes the 5090's values, derived and not measured on
 this card.
@@ -564,9 +576,10 @@ name yourself never adapts, and the `ignis.runtime.vram_plan` log event lists
 every step taken ([Configuration](../configuration/index.md)); so does
 `GET /v1/models`, in `adapted`, beside the context and the decode lanes the
 load runs ([the API](../api/index.md)). An expert model (Qwen4-35B-A3B,
-Flash-Next) lowers a context the profile gave too, by the same steps, to the
-largest at which every expert fits on the card, and its
-`ignis.runtime.flash_next_plan` event says so in `adapted`.
+Flash-Next) lowers a context the profile gave too, by the same steps, as far
+as its context priority says, and its `ignis.runtime.flash_next_plan` event
+says so in `adapted`
+([context or experts](vram-plan.md#context-or-experts)).
 
 ## Defining your own
 
