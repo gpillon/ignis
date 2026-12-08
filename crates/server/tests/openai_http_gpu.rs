@@ -171,55 +171,6 @@ async fn a_non_streaming_completion_returns_coherent_text_with_finish_reason_and
     assert_eq!(total_tokens, prompt_tokens + completion_tokens);
 }
 
-#[tokio::test]
-#[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
-async fn a_streaming_completion_emits_token_deltas_then_a_finish_reason_chunk() {
-    let Some(h) = harness() else { return };
-    let req = serde_json::json!({
-        "model": MODEL,
-        "messages": [
-            { "role": "user", "content": "In one sentence, what is 2 + 2?" }
-        ],
-        "max_tokens": 32,
-        "temperature": 0,
-        "stream": true,
-        "enable_thinking": false
-    });
-    let (status, body) = call(h.app(), "POST", "/v1/chat/completions", Some(req)).await;
-    assert_eq!(status, 200, "streaming chat should be 200: {body}");
-
-    let data_lines: Vec<String> = body
-        .lines()
-        .filter_map(|l| l.strip_prefix("data:").map(|s| s.trim().to_string()))
-        .collect();
-    assert_eq!(data_lines.last().map(|s| s.as_str()), Some("[DONE]"), "{body}");
-
-    let chunks: Vec<serde_json::Value> = data_lines
-        .iter()
-        .filter(|l| l.as_str() != "[DONE]")
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    assert!(chunks.len() >= 2, "at least one token delta + the final chunk: {body}");
-
-    // Every chunk but the last carries a token delta and no finish_reason;
-    // reassembling them must produce non-empty, coherent text.
-    let mut streamed = String::new();
-    for chunk in &chunks[..chunks.len() - 1] {
-        assert!(chunk["choices"][0]["finish_reason"].is_null());
-        streamed.push_str(chunk["choices"][0]["delta"]["content"].as_str().unwrap());
-    }
-    assert!(!streamed.trim().is_empty(), "streamed text must be non-empty");
-
-    // The final chunk: empty delta, a real finish_reason (GitHub #61).
-    let last = &chunks[chunks.len() - 1];
-    assert_eq!(last["choices"][0]["delta"], serde_json::json!({}));
-    let reason = last["choices"][0]["finish_reason"].as_str().unwrap();
-    assert!(
-        reason == "stop" || reason == "length",
-        "finish_reason must be stop or length, got {reason}"
-    );
-}
-
 /// The GPU anchor for GitHub #69's finding: a streaming request's SSE
 /// frames are observed arriving before the request's own generation
 /// completes, against the real model. `curl --trace-time` originally
@@ -277,7 +228,9 @@ async fn a_streaming_completions_first_chunk_arrives_before_generation_completes
 /// through the real chunked-prefill path (`EngineShape::default()`'s
 /// `--model-prefill-chunk` is 1024, so this prompt spans several chunks). Proves
 /// the chunk loop reaches a real HTTP round trip, not just the step ABI
-/// directly: a coherent streamed answer, ending in a real `finish_reason`.
+/// directly: a coherent streamed answer, token deltas then a final chunk with
+/// an empty delta and a real `finish_reason` (#901: the short prompt's
+/// streaming test, whose asserts these were, folded in here).
 #[tokio::test]
 #[ignore = "GPU profile only: scripts/gpu-profile.ps1"]
 async fn a_streaming_completion_with_a_multi_thousand_token_prompt_finishes_coherently() {
@@ -320,7 +273,9 @@ async fn a_streaming_completion_with_a_multi_thousand_token_prompt_finishes_cohe
     }
     assert!(!streamed.trim().is_empty(), "streamed text must be non-empty");
 
+    // The final chunk: empty delta, a real finish_reason (GitHub #61).
     let last = &chunks[chunks.len() - 1];
+    assert_eq!(last["choices"][0]["delta"], serde_json::json!({}));
     let reason = last["choices"][0]["finish_reason"].as_str().unwrap();
     assert!(
         reason == "stop" || reason == "length",

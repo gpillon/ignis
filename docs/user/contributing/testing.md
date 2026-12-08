@@ -582,7 +582,14 @@ rides only the base and uniform extended cells at 1 to 4 lanes.
 
 `IGNIS_ROUND_IDENTITY_ARMS` names the arms the same way. Unset, each of the
 three is everything. The second test runs the 15-draft loads the loads filter
-names, and none where it names none of them.
+names, and none where it names none of them. `IGNIS_ROUND_IDENTITY_WEIGHTS`
+narrows the settings a load runs under, never the loads: the trellis
+artifact, which holds no BF16 exception tensor, runs once as `bf16` whichever
+setting it names. `IGNIS_ROUND_IDENTITY_UNREACHED=skip`, which the quick tier
+sets, keeps every arm's capture and the checks it answers and leaves out the
+sessions of an arm that would repeat the reference's or another arm's on the
+load: where no code the load runs acts on a switch the arm sets, or the
+switch names what it gives unset on the card, as the file says.
 
 ### The extended round's numerical class
 

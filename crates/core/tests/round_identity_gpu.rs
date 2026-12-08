@@ -159,7 +159,8 @@
 //! and under `fp8`, which needs compute capability 12.0 (on another card, set
 //! `IGNIS_ROUND_IDENTITY_WEIGHTS=bf16`). The trellis body holds no BF16
 //! exception tensor, so `fp8` would load it byte for byte as `bf16` does: it
-//! runs once, as `bf16`. The test binds and loads the model itself and reads
+//! runs once, as `bf16`, whichever setting the weights filter names. The test
+//! binds and loads the model itself and reads
 //! no config file, the user's included. One materialize per load and weights,
 //! released before the next; one model load and one pool serve every arm.
 //! Each load then prints its seconds and its checks' (#710).
@@ -276,10 +277,29 @@
 //! `IGNIS_ROUND_IDENTITY_LOADS` (a comma list of load names),
 //! `IGNIS_ROUND_IDENTITY_ARMS` (a comma list of arm names) and
 //! `IGNIS_ROUND_IDENTITY_WEIGHTS` (`bf16`, `fp8`, or both) narrow the run;
-//! each, unset, is everything. A name the test does not know fails it, naming
+//! each, unset, is everything. The weights filter narrows the settings a load
+//! runs under, never the loads (#901): the trellis body, whose `fp8` load is
+//! its `bf16` one, runs once as `bf16` whichever setting it names
+//! (`support/round_identity_narrowing.rs`, held on the CPU by
+//! `round_identity_narrowing.rs`). A name the test does not know fails it, naming
 //! the ones it knows, and so does a run that compares nothing. The second
 //! test runs the loads of [`TWO_SHAPE_LOADS`] the loads filter selects, and
 //! nothing where it selects none of them.
+//!
+//! #901: `IGNIS_ROUND_IDENTITY_UNREACHED=skip` keeps every arm's capture and
+//! every check the capture answers (its graphs' widths, nodes and copies, the
+//! GDN gating's home, the mixed graphs, the round shapes, the extended round's
+//! route) and leaves out the two sessions of an arm that would repeat others'
+//! on the load, printing why: where no code the load runs acts on a switch
+//! the arm sets (the FP8 products' off an `fp8` load, the drafter's and the
+//! deferred verify's off a DFlash2 load, the extended round's off a load of
+//! two shapes, the mixed graphs' off a load that holds no mix and rides
+//! none), or the switch names what it gives unset on this card (the GDN
+//! gating's home the reference's capture took), its sessions are the
+//! reference's, or, where the switches
+//! left are exactly another held arm's, that arm's. A switch the table in
+//! `support/round_identity_narrowing.rs` does not name runs its sessions
+//! everywhere. The quick tier sets it; the full profile does not.
 //!
 //! ```text
 //! IGNIS_ROUND_IDENTITY_LOADS=nvfp4-dflash2 cargo test -p ignis-core --features cuda --test round_identity_gpu -- --ignored --nocapture
@@ -293,6 +313,8 @@
 
 #[path = "support/shape_policy.rs"]
 mod shape_policy;
+#[path = "support/round_identity_narrowing.rs"]
+mod narrowing;
 
 use ignis_artifact::{bind_model_scope_27b_with, materialize, CudaDevice, FrontendSet, Reader, VisionResidency};
 use ignis_artifact::machine_path;
@@ -349,7 +371,8 @@ const ARMS: &[Arm] = &[
 
     // #681's arms, below this line: both homes of the GDN gating, so that the
     // one the unset switch does not take is held to the one it takes, whichever
-    // that is (kernel/src/gdn_gating_home.h `kUnset`); `chain` is main's.
+    // that is (kernel/src/gdn_gating_home.h `kUnset`, `branch` on compute
+    // capability 12 today; every other card keeps `chain`).
     Arm { name: "gdn-gating-chain", switches: &[("IGNIS_GDN_GATING", "chain")], graphs: true },
     Arm { name: "gdn-gating-branch", switches: &[("IGNIS_GDN_GATING", "branch")], graphs: true },
 
@@ -954,6 +977,23 @@ fn selected(variable: &str, known: &[&'static str]) -> Vec<&'static str> {
                 .unwrap_or_else(|| panic!("{variable}: `{name}` is none of {}", known.join(", ")))
         })
         .collect()
+}
+
+/// #901: `IGNIS_ROUND_IDENTITY_UNREACHED=skip` leaves out the sessions of
+/// each arm whose sessions would repeat others' on a load: where no code the
+/// load runs reads a switch it sets, or the switch names what it gives unset
+/// on this card ([`narrowing::repeats`]), keeping its capture and every check
+/// the capture answers. Unset, every arm's sessions run.
+const UNREACHED: &str = "IGNIS_ROUND_IDENTITY_UNREACHED";
+
+/// Whether [`UNREACHED`] is `skip`; any other value fails the run, naming it.
+fn skips_unreached() -> bool {
+    match std::env::var(UNREACHED) {
+        Err(_) => false,
+        Ok(value) if value.trim().is_empty() => false,
+        Ok(value) if value.trim() == "skip" => true,
+        Ok(value) => panic!("{UNREACHED}: `{value}` is not `skip`"),
+    }
 }
 
 /// Unsets every switch an arm names and [`ROUND_SHAPE`], then sets the load's
@@ -1978,12 +2018,17 @@ fn defers_verify(load: &Load, arm: &Arm) -> bool {
 /// The arm's sessions, greedy then sampled, its switches set and, for an arm
 /// that replays graphs, the graphs captured under them.
 fn run(model: &Model, pool: &SeqPool, load: &Load, script: &Script, arm: &Arm, label: &str) -> Vec<Committed> {
+    capture_arm(model, pool, load, script, arm, label);
+    sessions_of(model, pool, load, script, arm, label)
+}
+
+/// The arm's switches set and, for an arm that replays graphs, the graphs
+/// captured under them, with every check the capture answers: what an arm
+/// whose sessions `IGNIS_ROUND_IDENTITY_UNREACHED=skip` leaves out still
+/// runs (#901).
+fn capture_arm(model: &Model, pool: &SeqPool, load: &Load, script: &Script, arm: &Arm, label: &str) {
     apply(arm, load.round_shape);
     let stats = || program_stats(model, pool).unwrap_or_else(|e| panic!("{label}: stats: {e}"));
-    // #687: the folds left in flight by a round of either shape, and the
-    // rounds at the extended shape, with those of them that ran eagerly.
-    let folds_in_flight = || stats().shapes().iter().map(|shape| shape.verify_folds_in_flight).sum::<u64>();
-    let extended_rounds = || stats().shapes().get(1).map(|shape| (shape.verify_rounds, shape.eager_verify_rounds));
     if arm.graphs {
         let capture = capture_decode_graphs(model, pool).unwrap_or_else(|e| panic!("{label}: {}: capture: {e}", arm.name));
         let every = (1u32 << load.lanes) - 1;
@@ -2009,6 +2054,15 @@ fn run(model: &Model, pool: &SeqPool, load: &Load, script: &Script, arm: &Arm, l
     }
     round_shape_stats(model, pool, load, &format!("{label}: {}", arm.name));
     extended_attention(model, load, arm, label);
+}
+
+/// The arm's sessions, greedy then sampled, on what [`capture_arm`] left.
+fn sessions_of(model: &Model, pool: &SeqPool, load: &Load, script: &Script, arm: &Arm, label: &str) -> Vec<Committed> {
+    let stats = || program_stats(model, pool).unwrap_or_else(|e| panic!("{label}: stats: {e}"));
+    // #687: the folds left in flight by a round of either shape, and the
+    // rounds at the extended shape, with those of them that ran eagerly.
+    let folds_in_flight = || stats().shapes().iter().map(|shape| shape.verify_folds_in_flight).sum::<u64>();
+    let extended_rounds = || stats().shapes().get(1).map(|shape| (shape.verify_rounds, shape.eager_verify_rounds));
     let folds = folds_in_flight();
     let extended_before = extended_rounds();
     let sessions = KINDS
@@ -2135,12 +2189,26 @@ fn with_load<T>(
 
 /// Every selected arm against the reference on one load under one exception
 /// setting. The arms compared, or `None` where the profile allows a skip.
-fn hold(device: &mut CudaDevice, reader: &Reader, load: &Load, exceptions: ExceptionWeights, arms: &[&Arm], script: &Script) -> Option<usize> {
+/// #901: under `skip_unreached`, an arm whose sessions would repeat the
+/// reference's or another held arm's on the load ([`narrowing::repeats`])
+/// has its capture and every check it answers, and no session.
+#[allow(clippy::too_many_arguments)]
+fn hold(
+    device: &mut CudaDevice,
+    reader: &Reader,
+    load: &Load,
+    exceptions: ExceptionWeights,
+    arms: &[&Arm],
+    script: &Script,
+    skip_unreached: bool,
+) -> Option<usize> {
     with_load(device, reader, load, exceptions, |model, pool, label| {
         // An eager arm runs before the load's first capture.
         let eager: Vec<(&Arm, Vec<Committed>)> =
             arms.iter().filter(|arm| !arm.graphs).map(|&arm| (arm, run(model, pool, load, script, arm, label))).collect();
         let reference = run(model, pool, load, script, &REFERENCE, label);
+        // #901: the GDN gating's home the reference's capture took, the switch unset, on this card.
+        let unset_home = program_stats(model, pool).unwrap_or_else(|e| panic!("{label}: stats: {e}")).gdn_gating;
         assert_ne!(reference[0], reference[1], "{label}: the sampled lanes commit the greedy lanes' tokens: their settings never reached the sampler");
         println!("round_identity_gpu {label}: the reference's tokens, greedy and sampled lanes: digest {:016x}", digest(&reference));
         if load.mixes() {
@@ -2174,15 +2242,41 @@ fn hold(device: &mut CudaDevice, reader: &Reader, load: &Load, exceptions: Excep
         for (arm, sessions) in eager {
             hold_arm(arm, sessions);
         }
+        // #901: what the load runs, as the arms' switches go, and the arms
+        // whose sessions run, which another arm's may repeat.
+        let reach = narrowing::Reach {
+            dflash2: load.backend == SpeculativeBackend::Dflash2,
+            fp8: exceptions.is_fp8(),
+            two_shapes: load.two_shapes(),
+            mixes: load.mixes() || !mixes_held(load).is_empty(),
+        };
+        let held: Vec<(&'static str, &[(&str, &str)])> =
+            arms.iter().filter(|arm| arm.graphs && arm.name != CAPTURE_FAILURE_ARM).map(|arm| (arm.name, arm.switches)).collect();
         // #714: held to its own expectation, not to the reference's tokens.
-        let mut failures = 0;
+        let (mut failures, mut left_out) = (0, 0);
         for &arm in arms.iter().filter(|arm| arm.graphs) {
             if arm.name == CAPTURE_FAILURE_ARM {
                 failures += capture_failure(model, pool, load, script, arm, label);
                 continue;
             }
-            let sessions = run(model, pool, load, script, arm, label);
+            capture_arm(model, pool, load, script, arm, label);
+            if skip_unreached {
+                // A GDN gating switch whose home, as the arm's capture took it, is the reference's.
+                let home = program_stats(model, pool).unwrap_or_else(|e| panic!("{label}: stats: {e}")).gdn_gating;
+                let at_unset: Vec<(&str, &str)> =
+                    arm.switches.iter().copied().filter(|&(name, _)| name == "IGNIS_GDN_GATING" && home == unset_home).collect();
+                if let Some(why) = narrowing::repeats(arm.switches, reach, &at_unset, &held) {
+                    println!("round_identity_gpu {label}: arm `{}`: its capture checked, its sessions left out ({UNREACHED}=skip): {why}", arm.name);
+                    apply(&REFERENCE, None);
+                    left_out += 1;
+                    continue;
+                }
+            }
+            let sessions = sessions_of(model, pool, load, script, arm, label);
             hold_arm(arm, sessions);
+        }
+        if skip_unreached {
+            println!("round_identity_gpu {label}: {compared} arms held to the reference, {left_out} arms' sessions left out ({UNREACHED}=skip)");
         }
         compared + failures
     })
@@ -2194,6 +2288,7 @@ fn every_arm_commits_the_reference_rounds_tokens_at_every_width_and_the_draft_wi
     let loads = selected("IGNIS_ROUND_IDENTITY_LOADS", &LOADS.iter().map(|load| load.name).collect::<Vec<_>>());
     let arm_names = selected("IGNIS_ROUND_IDENTITY_ARMS", &ARMS.iter().map(|arm| arm.name).collect::<Vec<_>>());
     let weights = selected("IGNIS_ROUND_IDENTITY_WEIGHTS", &ExceptionWeights::NAMES);
+    let skip_unreached = skips_unreached();
     let arms: Vec<&Arm> = ARMS.iter().filter(|arm| arm_names.contains(&arm.name)).collect();
     let mut device = match CudaDevice::create(0) {
         Ok(device) => device,
@@ -2213,15 +2308,14 @@ fn every_arm_commits_the_reference_rounds_tokens_at_every_width_and_the_draft_wi
         }
         let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
         let script = script(&reader);
-        for exceptions in [ExceptionWeights::Bf16, ExceptionWeights::Fp8] {
-            if !weights.contains(&exceptions.as_str()) {
-                continue;
-            }
-            if exceptions.is_fp8() && !load.exceptions {
-                println!("round_identity_gpu {}: no BF16 exception tensor, so fp8 is its bf16 load: run once, as bf16", load.name);
-                continue;
-            }
-            match hold(&mut device, &reader, load, exceptions, &arms, &script) {
+        if !load.exceptions && weights.contains(&ExceptionWeights::Fp8.as_str()) {
+            println!("round_identity_gpu {}: no BF16 exception tensor, so fp8 is its bf16 load: run once, as bf16", load.name);
+        }
+        // #901: the weights filter narrows a load's settings, never the loads.
+        let settings = narrowing::exception_settings(load.exceptions, &weights);
+        assert!(!settings.is_empty(), "{}: IGNIS_ROUND_IDENTITY_WEIGHTS leaves the load out", load.name);
+        for exceptions in settings {
+            match hold(&mut device, &reader, load, exceptions, &arms, &script, skip_unreached) {
                 Some(arms_held) => compared += arms_held,
                 None => skipped = true,
             }
@@ -2280,14 +2374,13 @@ fn a_fifteen_draft_loads_base_rounds_commit_a_seven_draft_loads_tokens() {
         }
         let reader = Reader::open(path).unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
         let script = script(&reader);
-        for exceptions in [ExceptionWeights::Bf16, ExceptionWeights::Fp8] {
-            if !weights.contains(&exceptions.as_str()) {
-                continue;
-            }
-            if exceptions.is_fp8() && !base.exceptions {
-                println!("round_identity_gpu {}: no BF16 exception tensor, so fp8 is its bf16 load: run once, as bf16", base.name);
-                continue;
-            }
+        if !base.exceptions && weights.contains(&ExceptionWeights::Fp8.as_str()) {
+            println!("round_identity_gpu {}: no BF16 exception tensor, so fp8 is its bf16 load: run once, as bf16", base.name);
+        }
+        // #901: the weights filter narrows a load's settings, never the loads.
+        let settings = narrowing::exception_settings(base.exceptions, &weights);
+        assert!(!settings.is_empty(), "{}: IGNIS_ROUND_IDENTITY_WEIGHTS leaves the load out", base.name);
+        for exceptions in settings {
             // The load at seven drafts first, released before the 15-draft one.
             let Some(want) = with_load(&mut device, &reader, &seven, exceptions, |model, pool, label| {
                 run(model, pool, &seven, &script, &REFERENCE, label)

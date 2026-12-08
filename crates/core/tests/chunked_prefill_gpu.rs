@@ -1,7 +1,9 @@
 //! GPU integration coverage for P2-02's chunked prefill route (GitHub #84,
 //! ADR 0016): the span-split property and chunk-width invariance the
 //! chunked path must hold so G4's prefix reuse and a chunk-size sweep can
-//! rest on them later, plus determinism across fresh loads at chunk width.
+//! rest on them later, plus determinism across fresh loads at chunk width,
+//! of a short prompt in one partial chunk too (#901: `program_full_gpu.rs`'s
+//! check, folded in here).
 //! The chunked-vs-per-token self-oracle lives in
 //! `crates/server/tests/chunked_prefill_self_oracle_gpu.rs` (it needs the
 //! G1 scoring helpers in `ignis-bench`, which this crate does not depend
@@ -30,7 +32,7 @@ use ignis_core::compute::ModelConfig;
 use ignis_core::gpu_profile;
 use ignis_core::model_load::{Model, load_qwen38_27b};
 use ignis_core::seq::{SeqPool, SeqPoolBudget};
-use ignis_core::step::{decode_program_batch, prefill_program};
+use ignis_core::step::{decode_program_batch, prefill_program, program_stats};
 
 fn artifact() -> PathBuf { machine_path("IGNIS_ARTIFACT_27B") }
 /// Long enough to span several chunks at every chunk width this file uses,
@@ -72,19 +74,20 @@ fn new_pool(slot_count: u32) -> Result<SeqPool, String> {
 }
 
 /// Prefills `span` through `prefill_chunk_tokens`-wide chunks (the
-/// production default route) then decodes `GENERATED` greedy tokens.
+/// production default route) then decodes `generated` greedy tokens.
 /// Returns the span's last-position logits and the decoded ids.
 fn prefill_whole_then_decode(
     model: &Model,
     pool: &SeqPool,
     span: &[i32],
     vocab: usize,
+    generated: usize,
 ) -> Result<(Vec<f32>, Vec<i32>), String> {
     let mut sequence = pool.alloc(MAX_CONTEXT)?;
     let mut logits = vec![0f32; vocab];
     prefill_program(model, pool, &mut sequence, span, 0, Some(&mut logits))?;
-    let mut decoded = Vec::with_capacity(GENERATED);
-    for _ in 0..GENERATED {
+    let mut decoded = Vec::with_capacity(generated);
+    for _ in 0..generated {
         decoded.extend(decode_program_batch(model, pool, &mut [&mut sequence])?);
     }
     Ok((logits, decoded))
@@ -172,7 +175,7 @@ fn chunked_prefill_holds_its_span_split_width_and_determinism_properties() {
         let pool = new_pool(2).unwrap_or_else(|e| panic!("seq pool create: {e}"));
 
         let (one_span_logits, one_span_decoded) =
-            match prefill_whole_then_decode(&model, &pool, &span, vocab) {
+            match prefill_whole_then_decode(&model, &pool, &span, vocab, GENERATED) {
                 Ok(r) => r,
                 Err(e) => {
                     if gpu_profile::skip_or_fail(&format!("one-span prefill: {e}")) {
@@ -212,7 +215,7 @@ fn chunked_prefill_holds_its_span_split_width_and_determinism_properties() {
             let model = load_qwen38_27b(&reader, &artifact, &handles, chunk, MAX_CONTEXT, ignis_core::KvFormat::Bf16)
                 .unwrap_or_else(|e| panic!("ignis_model_load(chunk={chunk}): {e}"));
             let pool = new_pool(1).unwrap_or_else(|e| panic!("seq pool create(chunk={chunk}): {e}"));
-            match prefill_whole_then_decode(&model, &pool, &span, vocab) {
+            match prefill_whole_then_decode(&model, &pool, &span, vocab, GENERATED) {
                 Ok(r) => results.push(r),
                 Err(e) => {
                     if gpu_profile::skip_or_fail(&format!("prefill(chunk={chunk}): {e}")) {
@@ -238,30 +241,66 @@ fn chunked_prefill_holds_its_span_split_width_and_determinism_properties() {
     }
 
     // --- determinism across fresh loads, at a genuinely multi-chunk width -
+    // #901: and with a ragged last chunk after the whole ones, and of a short
+    // prompt prefilled in one partial chunk (a partial GDN chunk, the
+    // GEMMs' tiles of at most 16 tokens) then decoded `SHORT_GENERATED`
+    // tokens, `program_full_gpu.rs`'s check, at this file's context; after
+    // each, the program's stats report its VRAM, the step's time and a
+    // batch-1 round over every layer.
     {
         const PREFILL_CHUNK: u32 = 512;
+        /// A last chunk of 9 to 16 tokens after the span's whole chunks.
+        const RAGGED_TAIL: usize = 13;
+        const SHORT_PROMPT: &str = "In one sentence, explain what Rust's println! macro does.";
+        const SHORT_GENERATED: usize = 8;
         assert!(
             (span.len() as u32) > PREFILL_CHUNK,
             "the prompt must actually span more than one chunk"
         );
+        let ragged = token_span(&frontend, SPAN_TOKENS + RAGGED_TAIL);
+        assert_eq!(ragged.len() % PREFILL_CHUNK as usize, RAGGED_TAIL, "the ragged span's last chunk");
+        let short: Vec<i32> = frontend
+            .tokenizer()
+            .encode(SHORT_PROMPT)
+            .unwrap_or_else(|e| panic!("tokenize prompt: {e}"))
+            .into_iter()
+            .map(|id| i32::try_from(id).expect("token id fits i32"))
+            .collect();
+        assert!((1..=16).contains(&short.len()), "the short prompt is one chunk of at most 16 tokens: {}", short.len());
+        let prompts = [
+            ("the long prompt", &span, GENERATED),
+            ("the ragged prompt", &ragged, GENERATED),
+            ("the short prompt", &short, SHORT_GENERATED),
+        ];
         let mut runs = Vec::with_capacity(2);
         for _ in 0..2 {
             let model = load_qwen38_27b(&reader, &artifact, &handles, PREFILL_CHUNK, MAX_CONTEXT, ignis_core::KvFormat::Bf16)
                 .unwrap_or_else(|e| panic!("ignis_model_load: {e}"));
             let pool = new_pool(1).unwrap_or_else(|e| panic!("seq pool create: {e}"));
-            match prefill_whole_then_decode(&model, &pool, &span, vocab) {
-                Ok((_, decoded)) => runs.push(decoded),
-                Err(e) => {
-                    if gpu_profile::skip_or_fail(&format!("prefill: {e}")) {
-                        return;
+            let mut decoded = Vec::with_capacity(prompts.len());
+            for (what, prompt, generated) in prompts {
+                match prefill_whole_then_decode(&model, &pool, prompt, vocab, generated) {
+                    Ok((_, tokens)) => decoded.push(tokens),
+                    Err(e) => {
+                        if gpu_profile::skip_or_fail(&format!("prefill of {what}: {e}")) {
+                            return;
+                        }
+                        unreachable!("skip_or_fail panics under the profile");
                     }
-                    unreachable!("skip_or_fail panics under the profile");
                 }
+                let stats = program_stats(&model, &pool).unwrap_or_else(|e| panic!("{what}: stats: {e}"));
+                assert!(stats.vram_bytes > 0, "{what}: program reports its allocated VRAM");
+                assert!(stats.last_step_micros > 0, "{what}: program reports per-step duration");
+                assert_eq!(stats.kernel_count, 64, "{what}: one batch-1 round dispatches all layers");
             }
+            runs.push(decoded);
         }
-        assert_eq!(
-            runs[0], runs[1],
-            "two fresh model loads chunk-prefilling the same long prompt must decode identical tokens"
-        );
+        for ((what, _, _), (first, second)) in prompts.iter().zip(runs[0].iter().zip(&runs[1])) {
+            assert_eq!(
+                first, second,
+                "two fresh model loads chunk-prefilling {what} must decode identical tokens"
+            );
+            assert!(first.iter().all(|&id| id >= 0), "{what}: generated ids are valid token ids");
+        }
     }
 }

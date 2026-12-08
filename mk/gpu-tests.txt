@@ -227,7 +227,6 @@ measured crates/core/tests/prefill_attention_gpu.rs              21s
 measured crates/core/tests/prefill_linear_gpu.rs                 9s
 measured crates/core/tests/prefill_shape_sweep_gpu.rs            13s
 measured crates/core/tests/prefix_reuse_gpu.rs                   10s
-measured crates/core/tests/program_full_gpu.rs                   10s
 measured crates/core/tests/prompt_checkpoint_gpu.rs              14s
 measured crates/core/tests/prompt_checkpoint_one_cut_gpu.rs      12s
 measured crates/core/tests/qwen4_dflash2_drafts_gpu.rs           46s
@@ -254,7 +253,6 @@ measured crates/core/tests/trellis_logits_gpu.rs                 19s
 measured crates/core/tests/trellis_projections_gpu.rs            4s
 measured crates/core/tests/verify_cut_gpu.rs                     22s
 measured crates/core/tests/vision_residency_gpu.rs               18s
-measured crates/runtime/tests/alloc_counter_baseline_gpu.rs      15s
 measured crates/runtime/tests/cuda_leaf_attention_set_gpu.rs     10s
 measured crates/runtime/tests/cuda_leaf_blob_identity_gpu.rs     11s
 measured crates/runtime/tests/cuda_leaf_dflash2_gpu.rs           11s
@@ -328,7 +326,7 @@ quick crates/artifact/tests/nvml_memory_gpu.rs load artifact
 
 # --- crates/core ----------------------------------------------------------------
 full crates/core/tests/chunk_decomposition_gpu.rs prefill
-quick crates/core/tests/chunked_prefill_gpu.rs prefill layers
+quick crates/core/tests/chunked_prefill_gpu.rs prefill layers rounds
 quick crates/core/tests/decode_graph_gpu.rs rounds
 quick crates/core/tests/decode_lanes_gpu.rs rounds layers
 full crates/core/tests/decode_round_scaling_gpu.rs rounds
@@ -389,7 +387,6 @@ quick crates/core/tests/prefill_attention_gpu.rs prefill hq
 quick crates/core/tests/prefill_linear_gpu.rs prefill layers
 full crates/core/tests/prefill_shape_sweep_gpu.rs prefill
 quick crates/core/tests/prefix_reuse_gpu.rs reuse seq
-quick crates/core/tests/program_full_gpu.rs layers rounds
 quick crates/core/tests/prompt_checkpoint_gpu.rs reuse seq
 quick crates/core/tests/prompt_checkpoint_one_cut_gpu.rs reuse seq
 exempt crates/core/tests/qwen4_dflash2_gpu.rs: built under the residual-tap feature, which the profile does not turn on
@@ -400,7 +397,7 @@ quick crates/core/tests/qwen4_prompt_cuts_gpu.rs fn qwen4 prefill reuse
 quick crates/core/tests/repair_gpu.rs seq rounds
 quick crates/core/tests/retained_prefix_gpu.rs reuse seq
 quick crates/core/tests/retained_slots_gpu.rs reuse seq
-narrow crates/core/tests/round_identity_gpu.rs rounds dflash2 mtp vision fp8 trellis env IGNIS_ROUND_IDENTITY_LOADS=nvfp4-dflash2,nvfp4-vision-w15,trellis-16gb-w15-rule,trellis-16gb-w8,trellis-12gb: seven of its twelve loads, every arm and both exception weights kept on the five it runs; left out are the RTX 5090 profile's own load, vision at the base shape at 1-4 lanes (the vision load of 15 drafts keeps vision's base shape at 5-8 lanes, the DFlash2 load the base shape at 1-4), MTP on the NVFP4 body and its graph-node pin (the 12 GB trellis load keeps MTP), the extended shape's graph-node pin and the 15-draft base-round check on the NVFP4 body (the 16 GB trellis rule load keeps that check), the 11-column round of the window of 10 (the trellis window of 8 keeps a partial second attention chunk, of one column), the shape rule's crossings at 8 lanes, and the trellis body's mixed rounds and its DFlash2 rounds at 3-8 lanes
+narrow crates/core/tests/round_identity_gpu.rs rounds dflash2 mtp vision fp8 trellis env IGNIS_ROUND_IDENTITY_LOADS=nvfp4-dflash2,nvfp4-vision-w15,trellis-16gb-w15-rule,trellis-16gb-w8,trellis-12gb IGNIS_ROUND_IDENTITY_UNREACHED=skip IGNIS_ROUND_IDENTITY_WEIGHTS=fp8: seven of its twelve loads, every arm's capture and capture-time checks kept on the five it runs and its sessions wherever the load's code reads its switches; left out are the sessions of each arm that would repeat the reference's or another held arm's on the load (a switch no code of the load reads, or one at what it gives unset on the card: gdn-gating-branch on the RTX 5090), and with them the check that a switch is inert where its code does not run, the NVFP4 body under bf16 exception weights and their graph-node pins (the RTX 5090 serves it under fp8, which runs; the trellis bodies hold no exception tensor and run once, as bf16), the RTX 5090 profile's own load, vision at the base shape at 1-4 lanes (the vision load of 15 drafts keeps vision's base shape at 5-8 lanes, the DFlash2 load the base shape at 1-4), MTP on the NVFP4 body and its graph-node pin (the 12 GB trellis load keeps MTP), the extended shape's graph-node pin and the 15-draft base-round check on the NVFP4 body (the 16 GB trellis rule load keeps that check), the 11-column round of the window of 10 (the trellis window of 8 keeps a partial second attention chunk, of one column), the shape rule's crossings at 8 lanes, and the trellis body's mixed rounds and its DFlash2 rounds at 3-8 lanes
 quick crates/core/tests/sampled_draft_gpu.rs dflash2 sampling
 quick crates/core/tests/sampling_gpu.rs sampling
 quick crates/core/tests/seq_alloc_gpu.rs seq
@@ -421,7 +418,6 @@ quick crates/core/tests/vision_load_gpu.rs vision load
 quick crates/core/tests/vision_residency_gpu.rs vision load
 
 # --- crates/runtime -------------------------------------------------------------
-quick crates/runtime/tests/alloc_counter_baseline_gpu.rs leaf-27b
 quick crates/runtime/tests/cuda_leaf_attention_set_gpu.rs leaf-27b decide
 quick crates/runtime/tests/cuda_leaf_blob_identity_gpu.rs leaf-27b seq kv-host
 quick crates/runtime/tests/cuda_leaf_dflash2_gpu.rs leaf-27b dflash2
