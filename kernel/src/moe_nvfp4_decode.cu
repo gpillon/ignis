@@ -3,11 +3,11 @@
 // ignis_moe_nvfp4_experts_decode_mma; GitHub #849, spec #842). Compiled for Qwen4-35B-A3B's set
 // alone, in the sm_120a set (kernel/CMakeLists.txt).
 //
-// A record (docs/formats/flash-next-layout.md §15.1) is a matrix [out rows][in columns]: the
-// E2M1 codes row-major, two a byte, the even column in the low nibble; at the next multiple of 256
-// the E4M3FN block scales, one per 16 columns of a row, swizzled in 512-byte tiles of 128 rows by 4
-// groups; then the FP32 weight divisor and the FP32 weight scale s_w it was made from. Gate/up is
-// one plane [2 x 512][2048], gate's rows first; down is [2048][512].
+// A record (docs/formats/flash-next-layout.md §15.1; moe_nvfp4.cuh's Record and scale_byte) is a
+// matrix [out rows][in columns]: the E2M1 codes row-major, two a byte, the even column in the low
+// nibble; at the next multiple of 256 the E4M3FN block scales, one per 16 columns of a row, swizzled
+// in 512-byte tiles of 128 rows by 4 groups; then the FP32 weight divisor and the FP32 weight scale
+// s_w it was made from. Gate/up is one plane [2 x 512][2048], gate's rows first; down is [2048][512].
 //
 // The arithmetic. A weight is e2m1 x e4m3 x s_w, s_w the record's weight scale (the divisor is
 // never read: about one scale in seven is the reciprocal of no binary32). The activations are A16:
@@ -51,12 +51,20 @@
 // NULL or whose tag is not IGNIS_MOE_SLOT_NVFP4 traps.
 
 #include "moe_decode_common.cuh"
+#include "moe_nvfp4.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#if !defined(IGNIS_MOE_SET_QWEN4_35B_A3B)
+#error "moe_nvfp4_decode.cu is Qwen4-35B-A3B's: kernel/CMakeLists.txt compiles it in that set only"
+#endif
+
 namespace ignis_moe::IGNIS_MOE_SET {
 namespace {
+
+using nvfp4::DownRecord;
+using nvfp4::GateUpRecord;
 
 constexpr int kThreads = 256;
 constexpr int kWarps = kThreads / 32;
@@ -73,17 +81,6 @@ static_assert(2 * kQuarters == kWarps, "a gate/up unit's warps are gate and up b
 static_assert(kHidden % kChunkK == 0 && kWarpK % kChunkK == 0 && kInter % kGuRows == 0 && kHidden % kDnRows == 0,
               "the units tile both projections");
 static_assert(kDecodeMaxTokens == 8, "the call's rows are the eight columns of an m16n8k16 B operand");
-
-// A record of `rows` x `cols`: where its planes are.
-template <int kRows, int kCols> struct Plane {
-  static constexpr uint32_t kCodeRow = kCols / 2;
-  static constexpr uint32_t kScales = (static_cast<uint32_t>(kRows) * kCodeRow + 255u) / 256u * 256u;
-  static constexpr uint32_t kScale = kScales + static_cast<uint32_t>(kRows) * (kCols / 16) + 4u;  // s_w
-  static constexpr uint32_t kScaleTilesRow = kCols / 64;
-  static_assert(kRows % 128 == 0 && kCols % 128 == 0, "whole scale tiles and chunks");
-};
-using GateUp = Plane<2 * kInter, kHidden>;
-using Down = Plane<kHidden, kInter>;
 
 struct Shared {
   int n_unique;
@@ -122,23 +119,20 @@ struct Loads {
   float s_w;
 };
 
-// The slot of (expert, projection), trapped unless it holds an NVFP4 record.
-__device__ __forceinline__ const uint8_t *nvfp4_record(const ignis_moe_slot *slots, int expert, int projection) {
-  check_expert(expert);
-  const ignis_moe_slot s = slots[expert * 2 + projection];
-  if (s.record == nullptr || s.k2 != IGNIS_MOE_SLOT_NVFP4) { __trap(); }
-  return static_cast<const uint8_t *>(s.record);
-}
-
-// Rows `row` and `row + 8` of a `P` record over the chunks chunk0 .. chunk0 + 3.
-template <typename P>
+// Rows `row` and `row + 8` of an `R` record over the chunks chunk0 .. chunk0 + 3: of each chunk, a
+// lane's 16 code bytes and its two block scales, groups 2c and 2c + 1, one 16-bit word. The scales'
+// byte is moe_nvfp4.cuh's scale_byte(at, 8 chunk + 2c, R::kColsIn), its row's part taken once and
+// its group's, (2 chunk + c / 2) x 512, added per chunk, in 32-bit arithmetic: scale_byte's 64-bit
+// one, called here, changes this kernel's code.
+template <typename R>
 __device__ __forceinline__ void load_rows(const uint8_t *record, int row, int chunk0, Loads &l) {
+  constexpr uint32_t kScaleTilesRow = R::kColsIn / 64;
   const int c = threadIdx.x & 3;
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
     const int at = row + 8 * r;
-    const uint8_t *codes = record + static_cast<size_t>(at) * P::kCodeRow + 16 * c;
-    const uint8_t *scales = record + P::kScales + (at / 128) * P::kScaleTilesRow * 512 + (at % 32) * 16 +
+    const uint8_t *codes = record + static_cast<size_t>(at) * (R::kColsIn / 2) + 16 * c;
+    const uint8_t *scales = record + R::kScaleOffset + (at / 128) * kScaleTilesRow * 512 + (at % 32) * 16 +
                             ((at % 128) / 32) * 4 + 2 * (c & 1);
 #pragma unroll
     for (int ch = 0; ch < kWarpChunks; ++ch) {
@@ -147,7 +141,7 @@ __device__ __forceinline__ void load_rows(const uint8_t *record, int row, int ch
       l.scales[ch][r] = __ldg(reinterpret_cast<const unsigned short *>(scales + (2 * chunk + (c >> 1)) * 512));
     }
   }
-  l.s_w = __ldg(reinterpret_cast<const float *>(record + P::kScale));
+  l.s_w = __ldg(reinterpret_cast<const float *>(record + R::kWeightScaleOffset));
 }
 
 __device__ __forceinline__ uint32_t mul_bf16x2(uint32_t a, uint32_t b) {
@@ -214,8 +208,8 @@ __device__ void gate_up_unit(Shared &s, const Params &p, int u, int b, bool &x_s
   const int plane = warp & 1;
   const int quarter = warp >> 1;
   Loads l;
-  const uint8_t *record = nvfp4_record(p.slots, s.unique_id[u], IGNIS_MOE_PROJ_GATE_UP);
-  load_rows<GateUp>(record, plane * kInter + b * kGuRows + (lane >> 2), quarter * kWarpChunks, l);
+  const uint8_t *record = nvfp4::record_of(p.slots, s.unique_id[u], IGNIS_MOE_PROJ_GATE_UP);
+  load_rows<GateUpRecord>(record, plane * kInter + b * kGuRows + (lane >> 2), quarter * kWarpChunks, l);
   if (!x_staged) {
     stage_rows<kHidden>(s.x, p.x, p.tokens, kHidden, false);
     x_staged = true;
@@ -257,7 +251,7 @@ __device__ void down_unit(Shared &s, const Params &p, int u, int b) {
   const int row = b * kDnRows + warp * 16 + (lane >> 2);
   Loads l;
   // The weights do not depend on h: their loads are in flight while the unit waits for it.
-  load_rows<Down>(nvfp4_record(p.slots, s.unique_id[u], IGNIS_MOE_PROJ_DOWN), row, 0, l);
+  load_rows<DownRecord>(nvfp4::record_of(p.slots, s.unique_id[u], IGNIS_MOE_PROJ_DOWN), row, 0, l);
   if (threadIdx.x == 0) {
     while (ld_acquire(&p.counters->h_ready[u]) < static_cast<uint32_t>(kGuUnits)) __nanosleep(64);
   }
@@ -339,38 +333,20 @@ __global__ void __launch_bounds__(kThreads, 2) nvfp4_decode_kernel(Params p) {
 
 }  // namespace
 
-int32_t prepare_nvfp4_decode(int *grid) {
+void prepare_nvfp4_decode(int *grid) {
   int device = 0, sms = 0, per_sm = 0;
   cudaError_t err = cudaGetDevice(&device);
   if (err == cudaSuccess) err = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
   if (err == cudaSuccess) err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, nvfp4_decode_kernel, kThreads, 0);
-  if (err != cudaSuccess) return fail(std::string("ignis_moe_prepare (NVFP4 decode): ") + cudaGetErrorString(err));
-  if (per_sm <= 0) return fail("ignis_moe_prepare (NVFP4 decode): the kernel fits no CTA on an SM");
-  *grid = sms * per_sm;
-  return 0;
+  if (err != cudaSuccess) (void)cudaGetLastError();  // no image of the kernel here is an answer, not an error to keep
+  *grid = err == cudaSuccess ? sms * per_sm : 0;
 }
 
 int32_t nvfp4_experts_decode(const char *op, const void *x, uint32_t tokens, const int32_t *ids, const float *weights,
                              const ignis_moe_slot *slots, const ignis_moe_workspace *workspace, int64_t *acc,
                              void *stream) {
-  if (workspace == nullptr || workspace->base == nullptr) return fail(std::string(op) + ": workspace is NULL");
-  const ignis_moe_geometry &g = workspace->geometry;
-  if (g.hidden != kGeometry.hidden || g.experts != kGeometry.experts || g.top_k != kGeometry.top_k ||
-      g.intermediate != kGeometry.intermediate) {
-    return fail(std::string(op) + ": the NVFP4 experts run on " IGNIS_MOE_SET_NAME "'s geometry (hidden " +
-                std::to_string(kHidden) + ", experts " + std::to_string(kExperts) + ", top_k " + std::to_string(kTopK) +
-                ", intermediate " + std::to_string(kInter) + "), not on the workspace's");
-  }
-  if (workspace->decode_tokens == 0 || workspace->decode_tokens > IGNIS_MOE_DECODE_MAX_TOKENS) {
-    return fail(std::string(op) + ": workspace decode_tokens must be 1.." + std::to_string(IGNIS_MOE_DECODE_MAX_TOKENS));
-  }
-  if (x == nullptr || ids == nullptr || weights == nullptr || slots == nullptr || acc == nullptr) {
-    return fail(std::string(op) + ": NULL pointer");
-  }
-  if (tokens == 0 || tokens > workspace->decode_tokens) {
-    return fail(std::string(op) + ": tokens must be 1.." + std::to_string(workspace->decode_tokens) +
-                " (the workspace's decode_tokens)");
-  }
+  if (check_nvfp4_workspace(op, workspace) != 0) return -1;
+  if (check_nvfp4_args(op, x, ids, weights, slots, acc, tokens, workspace->decode_tokens, "decode_tokens") != 0) return -1;
   if ((reinterpret_cast<uintptr_t>(x) & 15) != 0) return fail(std::string(op) + ": x must be 16-byte aligned");
   DecodeLaunch launch;
   if (require_prepared(op, &launch) != 0) return -1;

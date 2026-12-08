@@ -32,20 +32,14 @@ int32_t prepare(int device) {
   if (prepare_router() != 0 || prepare_prefill() != 0 || prepare_decode(&grid) != 0) return -1;
   // A device the staged kernel does not fit (its shared memory), or that has no image of it (it
   // compiles for the sm_120a set alone, GitHub #456), runs the register kernel on the tickets
-  // route at every width.
-  if (prepare_decode_staged(&staged_grid) != 0) {
-    staged_grid = 0;
-    (void)cudaGetLastError();  // a kernel this device cannot run is an answer here, not an error to keep
-  }
+  // route at every width: its grid is 0 there, and the prepare records no error for it.
+  prepare_decode_staged(&staged_grid);
   int cluster_size = 0;
   prepare_decode_clusters(&cluster_size);
 #if defined(IGNIS_MOE_SET_QWEN4_35B_A3B)
   // Likewise the NVFP4 decode kernel, which only the sm_120a set holds: elsewhere its entry refuses.
   int nvfp4_grid = 0;
-  if (prepare_nvfp4_decode(&nvfp4_grid) != 0) {
-    nvfp4_grid = 0;
-    (void)cudaGetLastError();
-  }
+  prepare_nvfp4_decode(&nvfp4_grid);
   g_nvfp4_grid[device].store(nvfp4_grid);
 #endif
   g_cluster_size[device].store(cluster_size);

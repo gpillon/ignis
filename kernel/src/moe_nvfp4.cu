@@ -444,11 +444,14 @@ static_assert(kInter % kOut == 0 && kHidden % kOut == 0 && kHidden % kStep == 0 
 static_assert(kInter % kWarps == 0 && kHidden % kWarps == 0, "whole warps");
 static_assert(kTileRows == 64 && kThreads == 4 * kTileRows, "a thread's 4 x 4 outputs of a 64 x 64 tile");
 
+}  // namespace
+
 // ---- host ------------------------------------------------------------------------------------
 
-// The workspace a call runs in, refused by name unless it is one the trellis routes take at this
-// set's geometry.
-int32_t check_workspace(const char *op, const ignis_moe_workspace *ws) {
+// The NVFP4 entries' shared refusals (moe_set.cuh), these reference kernels' and the tensor-core
+// routes' (moe_nvfp4_mma.cu, moe_nvfp4_decode.cu). The workspace a call runs in, refused by name
+// unless it is one the trellis routes take at this set's geometry.
+int32_t check_nvfp4_workspace(const char *op, const ignis_moe_workspace *ws) {
   if (ws == nullptr || ws->base == nullptr) return fail(std::string(op) + ": workspace is NULL");
   const ignis_moe_geometry &g = ws->geometry;
   if (g.hidden != kGeometry.hidden || g.experts != kGeometry.experts || g.top_k != kGeometry.top_k ||
@@ -462,8 +465,9 @@ int32_t check_workspace(const char *op, const ignis_moe_workspace *ws) {
   return require_device_prepared(op);
 }
 
-int32_t check_args(const char *op, const void *x, const int32_t *ids, const float *weights, const ignis_moe_slot *slots,
-                   const int64_t *acc, uint32_t tokens, uint32_t most, const char *capacity) {
+int32_t check_nvfp4_args(const char *op, const void *x, const int32_t *ids, const float *weights,
+                         const ignis_moe_slot *slots, const int64_t *acc, uint32_t tokens, uint32_t most,
+                         const char *capacity) {
   if (x == nullptr || ids == nullptr || weights == nullptr || slots == nullptr || acc == nullptr) {
     return fail(std::string(op) + ": NULL pointer");
   }
@@ -473,7 +477,17 @@ int32_t check_args(const char *op, const void *x, const int32_t *ids, const floa
   return 0;
 }
 
-}  // namespace
+int32_t check_nvfp4_scales(const char *op, const ignis_moe_nvfp4_scales *scales) {
+  if (scales == nullptr) return fail(std::string(op) + ": scales is NULL");
+  for (const float scale : {scales->gate_up, scales->down}) {
+    if (!(scale > 0.0f) || !std::isfinite(scale)) {
+      return fail(std::string(op) + ": the layer's activation scales must be finite and positive, got " +
+                  std::to_string(scales->gate_up) + " and " + std::to_string(scales->down));
+    }
+  }
+  return 0;
+}
+
 }  // namespace ignis_moe::IGNIS_MOE_SET
 
 using namespace ignis_moe;
@@ -521,8 +535,10 @@ extern "C" int32_t ignis_moe_nvfp4_experts_decode(const void *x, uint32_t tokens
                                                   const struct ignis_moe_slot *slots,
                                                   const struct ignis_moe_workspace *workspace, int64_t *acc, void *stream) {
   const char *op = "ignis_moe_nvfp4_experts_decode";
-  if (nvfp4::check_workspace(op, workspace) != 0) return -1;
-  if (nvfp4::check_args(op, x, ids, weights, slots, acc, tokens, workspace->decode_tokens, "decode_tokens") != 0) return -1;
+  if (nvfp4::check_nvfp4_workspace(op, workspace) != 0) return -1;
+  if (nvfp4::check_nvfp4_args(op, x, ids, weights, slots, acc, tokens, workspace->decode_tokens, "decode_tokens") != 0) {
+    return -1;
+  }
   const cudaStream_t s = static_cast<cudaStream_t>(stream);
   const nvfp4::WorkspaceLayout l = nvfp4::workspace_layout(workspace->decode_tokens, workspace->prefill_tokens);
   // decode_h holds kTopK x decode_tokens^2 rows of kInter: the call's tokens x kTopK at the least.
@@ -541,15 +557,11 @@ extern "C" int32_t ignis_moe_nvfp4_experts_prefill(const void *x, uint32_t token
                                                    const struct ignis_moe_nvfp4_scales *scales,
                                                    const struct ignis_moe_workspace *workspace, int64_t *acc, void *stream) {
   const char *op = "ignis_moe_nvfp4_experts_prefill";
-  if (nvfp4::check_workspace(op, workspace) != 0) return -1;
-  if (nvfp4::check_args(op, x, ids, weights, slots, acc, tokens, workspace->prefill_tokens, "prefill_tokens") != 0) return -1;
-  if (scales == nullptr) return fail(std::string(op) + ": scales is NULL");
-  for (const float scale : {scales->gate_up, scales->down}) {
-    if (!(scale > 0.0f) || !std::isfinite(scale)) {
-      return fail(std::string(op) + ": the layer's activation scales must be finite and positive, got " +
-                  std::to_string(scales->gate_up) + " and " + std::to_string(scales->down));
-    }
+  if (nvfp4::check_nvfp4_workspace(op, workspace) != 0) return -1;
+  if (nvfp4::check_nvfp4_args(op, x, ids, weights, slots, acc, tokens, workspace->prefill_tokens, "prefill_tokens") != 0) {
+    return -1;
   }
+  if (nvfp4::check_nvfp4_scales(op, scales) != 0) return -1;
   const cudaStream_t s = static_cast<cudaStream_t>(stream);
   const nvfp4::WorkspaceLayout l = nvfp4::workspace_layout(workspace->decode_tokens, workspace->prefill_tokens);
   char *ws = static_cast<char *>(workspace->base);

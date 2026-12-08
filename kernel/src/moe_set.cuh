@@ -55,7 +55,10 @@ int32_t require_prepared(const char *op, DecodeLaunch *decode);
 int32_t prepare_router();
 int32_t prepare_prefill();
 int32_t prepare_decode(int *grid);
-int32_t prepare_decode_staged(int *grid);
+// The staged kernel (moe_decode_staged.cu): its grid, 0 on a device it does not fit (its shared
+// memory) or that has no image of it (it compiles for the sm_120a set alone, GitHub #456); never
+// fails and records no error, since a device without it runs the register kernel instead.
+void prepare_decode_staged(int *grid);
 // The cluster route (moe_decode_cluster.cu): 16 CTAs per expert where the device co-schedules
 // a token's kTopK such clusters, else 8, else 0 (the route is then refused); never fails.
 void prepare_decode_clusters(int *cluster_size);
@@ -64,9 +67,18 @@ int32_t decode_clusters(int cluster_size, const __nv_bfloat16 *x, int tokens, co
                         cudaStream_t stream);
 #if defined(IGNIS_MOE_SET_QWEN4_35B_A3B)
 // Qwen4-35B-A3B's routed experts in NVFP4 on the decode route (moe_nvfp4_decode.cu, GitHub #849),
-// built for this set alone and in the sm_120a set: the persistent grid, failing on a device with
-// no image of it.
-int32_t prepare_nvfp4_decode(int *grid);
+// built for this set alone and in the sm_120a set: the persistent grid, 0 on a device with no
+// image of it, where its entry refuses; never fails and records no error.
+void prepare_nvfp4_decode(int *grid);
+// The NVFP4 entries' shared refusals (moe_nvfp4.cu), each naming `op`: a workspace not of this
+// set's geometry, with no decode row or no prompt row, or on a device nobody prepared; a NULL
+// pointer among the call's, or `tokens` outside 1..`most` (the workspace's `capacity`); a layer's
+// activation scales NULL, or not finite and positive.
+int32_t check_nvfp4_workspace(const char *op, const ignis_moe_workspace *ws);
+int32_t check_nvfp4_args(const char *op, const void *x, const int32_t *ids, const float *weights,
+                         const ignis_moe_slot *slots, const int64_t *acc, uint32_t tokens, uint32_t most,
+                         const char *capacity);
+int32_t check_nvfp4_scales(const char *op, const ignis_moe_nvfp4_scales *scales);
 #endif
 // The staged kernel (moe_decode_staged.cu): the tickets route's 1..kStagedMaxTokens tokens.
 struct DecodeCounters;
