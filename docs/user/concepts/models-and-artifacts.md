@@ -269,6 +269,19 @@ as Flash-Next's do, and a cache below 12 GiB is refused as Flash-Next's is.
 On a 32 GB card, which holds them all, no layer looks its experts up while it
 serves, as on Flash-Next's 96 GB card.
 
+From 0.12.0 a second Qwen4-35B-A3B file, `qwen4_35b_a3b_nvfp4.ignis`, holds
+its routed experts in NVFP4, as the published NVFP4 checkpoint stores them. It
+is not published yet and not in the catalog: `ignis-artifact-experts` builds it
+from the checkpoint and the trellis file ([above](#a-ignis-model)), and
+`--model-artifact` loads it by its path. Everything else in it is the trellis
+file's, byte for byte: its MTP head, whose experts stay trellis, its vision
+tower and its n-gram table. Its experts take 18.1 GB, every one of them in
+VRAM, on a Blackwell card of the 32 GB class: none is read from host memory, and
+a start that cannot hold them all is refused ([the VRAM plan](vram-plan.md)).
+A prompt's tokens multiply the experts with their activations in 4 bits too,
+scaled by each layer's scale from the checkpoint; a written token's, with them
+in 16 bits.
+
 ### The image model
 
 Qwen-Image-2.1-Turbo is served on OpenAI's `/v1/images/generations` and
