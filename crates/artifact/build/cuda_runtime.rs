@@ -1,6 +1,6 @@
 //! Where a Linux CUDA toolkit keeps the runtime the link names (GitHub
 //! #498). Shared by `build.rs`, which links it, and
-//! `tests/cuda_runtime_dir.rs`, which holds the choice to both layouts: plain
+//! `tests/artifact_cpu/cuda_runtime_dir.rs`, which holds the choice to both layouts: plain
 //! `std`, so the build script and the test compile this same file.
 
 use std::path::{Path, PathBuf};

@@ -6,7 +6,7 @@
 //! ([`crate::step::decode_flash_next_forced`],
 //! [`crate::step::decode_flash_next_verify_forced`]). No serving path calls
 //! these; they sit apart from the engine's serving code so that the seam guard
-//! (`crates/core/tests/replay_seams_test_only.rs`) holds.
+//! (`crates/core/tests/core_cpu/replay_seams_test_only.rs`) holds.
 
 use super::*;
 use crate::step::{decode_flash_next_forced, decode_flash_next_verify_forced};

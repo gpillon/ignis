@@ -75,7 +75,7 @@ the decode phase's:
 The hit rates and the bytes a token were the same in both passes.
 
 **After a prefill, replayed on the CPU, 2026-12-03.** The policy model over
-the study's proxy traces (`crates/core/tests/expert_residency_study_replay.rs`,
+the study's proxy traces (`crates/core/tests/core_cpu/expert_residency_study_replay.rs`,
 `with_lending_the_hit_rate_after_a_prefill_is_never_below_lending_off_s`:
 decode, a 4,096-token prefill of other text, decode again): in 58 runs the
 hit rate after the prefill with lending on was never below lending off's,

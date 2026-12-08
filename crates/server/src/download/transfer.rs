@@ -12,7 +12,7 @@
 //! resume bytes that can never verify.
 //!
 //! The endpoint is injectable, so the whole path is covered by tests against
-//! loopback servers (`tests/model_download.rs`), never the internet.
+//! loopback servers (`tests/server_cpu/model_download.rs`), never the internet.
 //!
 //! A start and `model download` wait for [`Downloader::fetch`]. A server
 //! that keeps serving runs the same transfer on a task of its own with
@@ -200,7 +200,7 @@ pub struct Downloader {
     endpoint: String,
     /// Sent as `Authorization: Bearer …` to the endpoint, and never across a
     /// redirect to another host: `reqwest` drops the header itself when a
-    /// redirect leaves the host or the port (`tests/model_download.rs` holds
+    /// redirect leaves the host or the port (`tests/server_cpu/model_download.rs` holds
     /// it to that) — Hugging Face sends a large file's body from its CDN.
     token: Option<ApiKey>,
     report: Report,

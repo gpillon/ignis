@@ -27,7 +27,7 @@
 //!
 //! The Prometheus exposition (`/metrics`, `/ui/metrics` — ADR 0017) and the
 //! Playground's assets are not part of this document: they are not the
-//! inference API, and `crates/server/tests/openapi_http.rs` fails if one
+//! inference API, and `crates/server/tests/server_cpu/openapi_http.rs` fails if one
 //! ever appears in it.
 
 use std::sync::Arc;

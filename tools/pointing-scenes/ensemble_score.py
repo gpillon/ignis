@@ -11,7 +11,7 @@ Needs NumPy.
   score   read every scene of a dump with the anchored ensemble, beside the anchor
           alone (the spec 13 point) and the chain the harness also ran:
           ensemble_score.py score <dump.json> <scene dir> --heads heads.json [--out per-scene.json]
-  golden  write golden cases for the host rule's port (crates/core/tests/anchored_reading.rs):
+  golden  write golden cases for the host rule's port (crates/core/tests/core_cpu/anchored_reading.rs):
           ensemble_score.py golden --heads heads.json --case <dump.json> <scene dir> <index> ...
                                    --out anchored_reading.json
 
@@ -272,7 +272,7 @@ def score(args):
 
 
 def golden(args):
-    """Golden cases for the host rule (crates/core/tests/anchored_reading.rs): per case the
+    """Golden cases for the host rule (crates/core/tests/core_cpu/anchored_reading.rs): per case the
     anchor's scores, the set's argmax over the span minus the fallback cells, the grid and the
     image size in; `read_anchored`'s anchor, point and extent out."""
     cfg = json.loads(Path(args.heads).read_text())

@@ -1,7 +1,7 @@
 //! The speech model's test fixtures (spec speech/02, GitHub #352): a server
 //! over a [`FakeExecutor`] and a catalog entry of our own with its files in a
 //! temp directory, a `multipart/form-data` builder, and the audio fixtures.
-//! Included by `tests/speech_http.rs` and `tests/speech_log.rs` alike.
+//! Included by `tests/server_cpu/speech_http.rs` and `tests/speech_log.rs` alike.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};

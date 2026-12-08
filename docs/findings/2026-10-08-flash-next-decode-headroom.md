@@ -436,7 +436,7 @@ Raw material, untracked, in the main checkout's `.scratch/fn-study/`:
 - `oracle-replay.patch` (the replay test's study variant, run as
   `FN_STUDY=1 FN_STUDY_SETTLE=256 FN_STUDY_STEPS=512
   IGNIS_FLASH_NEXT_TRACES=F:/ai/models/Qwen3.8-Flash-Next-ignis cargo test -p
-  ignis-core --test expert_residency_study_replay fn_study_prediction_ceiling
+  ignis-core --test core_cpu expert_residency_study_replay::fn_study_prediction_ceiling
   -- --nocapture`), `oracle-replay-settle256-512.log`, and
   `oracle-replay.log` (256 tokens from the warm start, no settle);
 - `cpu-expert/` (the bench: `check`, and `PIN=1 THREADS=1,2,4,8,10,20 REPS=20

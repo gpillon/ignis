@@ -18,7 +18,7 @@
 //! (`text/` as [`crate::inventory::text_scope_27b`] and
 //! [`crate::inventory::draft_head_scope_27b`], `vision/` as
 //! [`crate::inventory::vision_scope_27b`], `dflash2/` as
-//! [`crate::inventory::dflash2_scope_27b`]), and `tests/nvfp4_27b.rs` holds
+//! [`crate::inventory::dflash2_scope_27b`]), and `tests/artifact_cpu/nvfp4_27b.rs` holds
 //! the two equal, object for object, at the served geometry.
 //!
 //! The inventory is generated from a [`Geometry`]: the 27B's

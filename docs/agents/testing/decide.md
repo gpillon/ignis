@@ -10,7 +10,7 @@ for its content-free twin claiming the question's retained state.
 `test_model_load_vision_options.cpp` the text room, and
 `crates/runtime/tests/vram_plan_gpu.rs` states the room in the plan
 (26,409,216 B since GitHub #278: 32 rows over the shortlist's 200,000-key
-window). CPU-side: `crates/core/tests/locate_reading.rs` holds the vote to
+window). CPU-side: `crates/core/tests/core_cpu/locate_reading.rs` holds the vote to
 `score.py`'s golden cases, `locate_segments.rs` the segmentation,
 `decide_http.rs` the endpoint over the mock, and `decide_locate_prompt.rs`
 (artifact present, else a skip) the served prompt to set D's recorded
@@ -19,10 +19,10 @@ renders. The acceptance runs through a live server:
 
 The shortlist (GitHub #278, spec 22, ADR 0042): `tools/locate-sets/golden22.py`
 writes the golden cases the host functions are held to — the template fold
-(`crates/core/tests/locate_fold.rs`), the end and sum readings, windows, merges
+(`crates/core/tests/core_cpu/locate_fold.rs`), the end and sum readings, windows, merges
 and shortlists (`locate_readings.rs`), the labelled renders and the `found`
 rules (`locate_renders.rs`), `auto` and spaced JSON
-(`crates/server/tests/locate_auto.rs`) — from the Python the research measured
+(`crates/server/tests/server_cpu/locate_auto.rs`) — from the Python the research measured
 with. `decide_http.rs` holds the route over the mock (defaults, every
 combination, refusals, windows with a `window_keys` set small on the load's
 calibration, a fold's order of steps, the last request, sharing, fan-out,

@@ -56,7 +56,7 @@
 set -uo pipefail
 
 # The text of the server's own WARN when a model is loaded without CUDA
-# (crates/server/src/load.rs); crates/server/tests/cuda_build_recipes.rs
+# (crates/server/src/load.rs); crates/server/tests/server_cpu/cuda_build_recipes.rs
 # holds the two equal.
 marker='built without --features cuda'
 

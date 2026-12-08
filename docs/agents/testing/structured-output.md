@@ -18,7 +18,7 @@ never how the automaton stores its states.
   to the source); every keyword of the strict subset compiling; what a schema
   without `strict` enforces and names as inert; the grammar cache (a schema
   sent again is not compiled again, memory bounded).
-- **The real tokenizer** (`cargo test -p ignis-grammar --test real_tokenizer`,
+- **The real tokenizer** (`cargo test -p ignis-grammar --test grammar_cpu real_tokenizer::`,
   about 5 s): machine-local, skips when the 27B artifact is not at
   `F:\ai\q38\ninfer-models\qwen3_8_27b_nvfp4full-v2.ninfer`. The byte table
   equals the tokenizer's decode; on each of the corpus's 19 cases
@@ -33,8 +33,8 @@ never how the automaton stores its states.
   property tests, so it shares nothing with the automaton but the JSON parser
   and the pattern translation. `cargo test -p ignis-grammar --lib validate`
   (where a violation is found, exact decimals, a `$ref` cycle, the formats'
-  RFC edges) and `cargo test -p ignis-grammar --test tool_arguments` (about 1
-  s): a corpus of tool arguments (`tests/corpus/tool_arguments.json`), each
+  RFC edges) and `cargo test -p ignis-grammar --test grammar_cpu
+  tool_arguments::` (about 1 s): a corpus of tool arguments (`tests/corpus/tool_arguments.json`), each
   invalid one labelled by hand with its kinds, held to the labels and, through
   `tools/grammar-check/validate.py`, to `jsonschema` (`ours valid, theirs
   valid: N` and `ours invalid, theirs invalid: M`, 0 disagreements), the
@@ -112,7 +112,7 @@ The measured figures are in
   script's later tokens before the vocabulary in order, and the test
   vocabulary puts the tokens that close a value first.
 - **The call check over the mock engine** (`cargo test -p ignis-server
-  --test tool_call_checks_http`, about 1 s, #608): a script that writes a
+  --test server_cpu tool_call_checks_http::`, about 1 s, #608): a script that writes a
   call of every kind (valid, each violation, an undeclared tool, a block that
   does not parse) is counted under its outcome and kinds on chat completions
   (whole, with a stop sequence, streamed) and on the Responses API (HTTP,
@@ -144,10 +144,10 @@ The measured figures are in
   `user_docs::json_schema`): its lists come from the grammar crate's, and the
   page compiles each inert keyword (refused under `strict`, inert without)
   and a schema past each limit, so generating it fails if the grammar
-  disagrees. `cargo test -p ignis-server --test user_docs_reference` holds
+  disagrees. `cargo test -p ignis-server --test server_cpu user_docs_reference::` holds
   the committed page to it.
-- **The adapter** (`cargo test -p ignis-runtime --test runtime_compute
-  a_checked_lane`): a checked lane reports its pending token, the EOS as a stop;
+- **The adapter** (`cargo test -p ignis-runtime --test runtime_cpu
+  runtime_compute::a_checked_lane`): a checked lane reports its pending token, the EOS as a stop;
   through `decode_step_cut` (#590) its verified run reaches the host by its
   job, the EOS as a stop, and is committed as far as the host kept it.
 - **On the GPU** (27B, greedy): the served answers -- three `json_object`
@@ -224,7 +224,7 @@ repaired from the verify pass's scores, as a plain round's draw is.
   normalized tool (#614) is held, its objects closed and its optional
   parameters omissible and left out; one whose schema does not normalize,
   or that the dialect cannot hold, is left free, never refused, a strict
-  tool beside it held; strict and normalized compile apart. Machine-local, on the 27B's tokenizer (`--test tool_calls_real_tokenizer`,
+  tool beside it held; strict and normalized compile apart. Machine-local, on the 27B's tokenizer (`--test grammar_cpu tool_calls_real_tokenizer::`,
   a few seconds, skips without the artifact): the tags are one added token
   each, read as they decode; no ordinary token holds the opener, so the first
   draw keeps no scores; masks equal the reference on held calls as the
@@ -235,7 +235,7 @@ repaired from the verify pass's scores, as a plain round's draw is.
   (a free tool's call may be dropped as today); every valid call in the
   template's form is accepted, but for the residue and S1's miss points,
   carved out by name.
-- **The scheduler** (`cargo test -p ignis-core --test held_tool_calls`): the
+- **The scheduler** (`cargo test -p ignis-core --test core_cpu held_tool_calls::`): the
   prefill's draw opening a call, with no scores kept; a verified run holding
   `</think>`, the opener and a miss cut at the miss; free text never a miss;
   a stop inside a held call a miss; an empty permitted set ending the
@@ -286,7 +286,7 @@ repaired from the verify pass's scores, as a plain round's draw is.
   no strict tool, and of every request at the default `as-sent`, is the
   existing suites'.
 - **One call per turn over the mock engine** (`cargo test -p ignis-server
-  --test parallel_tool_calls_http`, #609): `parallel_tool_calls: false` ends
+  --test server_cpu parallel_tool_calls_http::`, #609): `parallel_tool_calls: false` ends
   the turn at its first call on chat completions (whole and streamed) and
   the Responses API (HTTP and socket), on both families, a call closed in the
   reasoning ending nothing, and a closed block that does not parse ending

@@ -29,7 +29,7 @@ not a new study, the way `tools/pointing-scenes/` is for `point`.
 The harness is `crates/server/tests/attention_head_locate_gpu.rs`; the prompt
 and segment map it measures with are the pure functions of
 `crates/server/tests/support/locate.rs`, held to tables by
-`crates/server/tests/locate_segments.rs`.
+`crates/server/tests/server_cpu/locate_segments.rs`.
 
 ## The split
 
@@ -173,7 +173,7 @@ paraphrase half is the weaker one. SQuAD 2.0 dev is sha256
 `score.py` by the golden cases `score.py golden` writes into
 `crates/core/tests/fixtures/locate_vote.json`), over the render
 `crates/server/src/locate.rs` writes -- the one the harness measures with,
-and the one `crates/server/tests/decide_locate_prompt.rs` pins to set D's
+and the one `crates/server/tests/server_cpu/decide_locate_prompt.rs` pins to set D's
 recorded renders. Its acceptance, registered in spec 18 before set F existed:
 
 ```text

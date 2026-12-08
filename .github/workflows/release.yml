@@ -22,7 +22,7 @@
 #                'gpillon/ignis', so a fork that keeps Actions on gets CI on
 #                its own changes and no image, release or prerelease under
 #                its name labelled as ignis's. A test holds every publishing
-#                point to it (crates/server/tests/fork_publishing.rs).
+#                point to it (crates/server/tests/server_cpu/fork_publishing.rs).
 #
 # A push to main or ci/** that changes only files no build, image or test
 # reads (paths-ignore below: Markdown, docs, bench data, scripts) starts no
@@ -70,7 +70,7 @@ on:
     # here (a test runs tools/flash-next-converter), nor mk/ (the server
     # embeds mk/kv-pool-tokens.sh and this workflow runs mk/version.sh). The
     # archives' README.md catches up on the next code push. One test reads
-    # docs/: crates/server/tests/user_docs_reference.rs compares the
+    # docs/: crates/server/tests/server_cpu/user_docs_reference.rs compares the
     # generated docs/user/reference/ with the code (ADR 0066), and only a
     # code change, which runs this workflow, can make it stale. The guide
     # itself builds in docs.yml.
@@ -170,7 +170,7 @@ jobs:
   # the four together hold every target `cargo test --workspace` runs exactly
   # once (mk/test-shard-selftest.sh, which shard 1 runs, holds the script to
   # that). The count is both the matrix's and the script's argument, and
-  # crates/server/tests/ci_pipeline.rs holds the two to each other. The
+  # crates/server/tests/server_cpu/ci_pipeline.rs holds the two to each other. The
   # selftests and the Playground's checks run once per host, in shard 1.
   #
   # One rust-cache per host, shared by the shards and saved by shard 1: every
@@ -370,7 +370,7 @@ jobs:
   # it by name ($NotGpuLegs); it runs here, beside the shards, on the
   # dependencies shard 1 caches, and it gates what
   # they gate: every job that publishes needs it. A test holds it to this
-  # shape (crates/server/tests/ci_pipeline.rs).
+  # shape (crates/server/tests/server_cpu/ci_pipeline.rs).
   network:
     name: test (linux, network)
     runs-on: ubuntu-latest
@@ -401,7 +401,7 @@ jobs:
   # dry run stays the signal a tag is cut on. A tag's run skips it, so the
   # `success` docs.yml waits for before it deploys the guide never hangs on
   # it either. It publishes nothing. A test holds it to this shape
-  # (crates/server/tests/macos_check_job.rs).
+  # (crates/server/tests/server_cpu/macos_check_job.rs).
   macos:
     if: ${{ !startsWith(github.ref, 'refs/tags/') }}
     runs-on: macos-15

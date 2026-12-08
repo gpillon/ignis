@@ -109,7 +109,7 @@ ignis-bench = { path = "../bench" }
 # `ws` feature serves, and `futures-util` for its `Sink`/`Stream` halves.
 tokio-tungstenite = "0.29"
 futures-util = "0.3"
-# `tests/connector_skill.rs` reads the skill's archive back (`skill_pack.rs`).
+# `tests/server_cpu/connector_skill.rs` reads the skill's archive back (`skill_pack.rs`).
 flate2 = "1.1"
 
 [build-dependencies]

@@ -29,7 +29,7 @@ meet that, before any GPU code exists?
 
 ## Evidence
 
-`crates/core/tests/expert_residency_study_replay.rs` replays the CPU policy
+`crates/core/tests/core_cpu/expert_residency_study_replay.rs` replays the CPU policy
 model (`crates/core/src/residency/policy.rs`) over the study's run-3 routing
 (BF16 path, `real/e2e3/routing.pt`), which
 `crates/core/tests/expert_residency_study_proxy.py` rewrites in the

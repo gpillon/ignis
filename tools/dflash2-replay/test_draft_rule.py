@@ -8,7 +8,7 @@ import numpy as np
 
 import draft_rule
 
-# The rule oracle's column (crates/core/tests/sampled_draft_oracle.rs): softmax at
+# The rule oracle's column (crates/core/tests/core_cpu/sampled_draft_oracle.rs): softmax at
 # temperature 1 of 1, 8, 2, 4 and 1 sixteenths, out of order and with a tie.
 WEIGHTS = np.array([1.0, 8.0, 2.0, 4.0, 1.0])
 SCORES = np.log(WEIGHTS / 16.0)

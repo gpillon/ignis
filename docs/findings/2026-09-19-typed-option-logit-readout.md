@@ -84,7 +84,7 @@ No wrong row has low `allowed_mass` (lowest is 0.9598).
 
 ### How many answer slots exist
 
-`crates/server/tests/slot_alphabet.rs`, CPU-only. Labels that are exactly one
+`crates/server/tests/server_cpu/slot_alphabet.rs`, CPU-only. Labels that are exactly one
 token and decode back to themselves, in this tokenizer:
 
 | Alphabet | Clean single tokens |

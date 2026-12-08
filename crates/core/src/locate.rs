@@ -29,7 +29,7 @@
 //!
 //! Both are ported from `tools/locate-sets/score.py` (`features`,
 //! `vote_reading`) and held to it by golden cases it writes
-//! (`crates/core/tests/locate_reading.rs`).
+//! (`crates/core/tests/core_cpu/locate_reading.rs`).
 
 pub mod fold;
 pub mod reading;

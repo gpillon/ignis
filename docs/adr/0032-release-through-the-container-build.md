@@ -18,7 +18,7 @@ keep the kernel from being compiled twice.
   runs, exactly once. The builds wait for no test; whatever publishes waits for the tests: the release, which also
   waits for both hosts, the `develop` prerelease, and a job of its own that pushes the image, which is still the
   Linux job's compile. A push whose tests fail still pays for its builds, in runner time a public repository does
-  not pay for. `crates/server/tests/ci_pipeline.rs` holds the workflow and the `Containerfile` to this shape.
+  not pay for. `crates/server/tests/server_cpu/ci_pipeline.rs` holds the workflow and the `Containerfile` to this shape.
 - **Nothing is run on a runner.** No runner has an NVIDIA GPU, so the GPU profile is not and cannot be part of CI:
   the CPU-only suite is the whole of what a runner can answer for, and correctness on the card stays on the
   development machine (`docs/agents/testing.md`).
@@ -39,7 +39,7 @@ keep the kernel from being compiled twice.
 - **Only `gpillon/ignis` publishes.** A fork that keeps Actions on would publish, under its own name and with
   ignis's notes, a build from a commit ignis never checked. Every publishing job and step starts its condition with
   the repository's name, so a fork keeps the tests and both builds, with the archives as its run's artifacts, and
-  publishes nothing; `crates/server/tests/fork_publishing.rs` holds every publishing point to it.
+  publishes nothing; `crates/server/tests/server_cpu/fork_publishing.rs` holds every publishing point to it.
 - **The image carries no model and no driver.** A `.ninfer` container is tens of GB, so it is mounted or
   downloaded: `IGNIS_MODEL_ARTIFACT` is not defaulted, and unset the server downloads its default model (ADR 0033).
   The driver is injected by the container runtime, and no binary links an NVIDIA driver library: the driver and NVML

@@ -5488,7 +5488,7 @@ impl Scheduler for ConcreteScheduler {
                     // everything and be claimable by nobody. That is false
                     // for the 27B's template, which appends a closed think
                     // block after the opener
-                    // (`crates/server/tests/decide_prompt_tail.rs`): the
+                    // (`crates/server/tests/server_cpu/decide_prompt_tail.rs`): the
                     // opener sits four tokens inside the prompt, well within
                     // `reuse_reach`, so an exact repeat *could* claim it and
                     // prefill only the tail. GitHub #240 owns measuring

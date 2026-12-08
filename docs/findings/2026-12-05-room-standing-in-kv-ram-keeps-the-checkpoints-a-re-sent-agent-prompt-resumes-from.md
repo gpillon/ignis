@@ -40,7 +40,7 @@ KV-disk on, the entry it makes room from leaves for the disk, and a blob being w
 its file commits: the push finds no room, and its checkpoint is the bet given up. A disk already writing another
 file gives it up the same way.
 
-**The replay** (`crates/core/tests/kv_disk_bench_replay.rs`, `cargo test -p ignis-core --test
+**The replay** (`crates/core/tests/core_cpu/kv_disk_bench_replay.rs`, `cargo test -p ignis-core --test
 kv_disk_bench_replay`): the bench's 40 requests one at a time on the scheduler with its fake disk, in their classes
 (the long agent requests `agent`, the warm-up's chats `interactive`), at Qwen4-35B-A3B's sizes (a 76,678,720-byte
 state image and 3,520 bytes a token in `hq-e8-2b`), eight retained slots, a 2 GiB KV-RAM arena its blobs are placed
@@ -84,13 +84,13 @@ ledger, room standing with writes a window an advance resumes the same five
 (`the_room_standing_alone_resumes_every_one_in_this_replay`), and no room standing with writes a window an advance,
 0.11.2's writer, resumes the same as at 1.2 GB/s on the 2.91 GB and 512 MiB ledgers, 3 and 1 of 5.
 
-**On the fake disk** (`crates/core/tests/kv_disk_write_ahead.rs`): a checkpoint pushed into a full KV-RAM takes the
+**On the fake disk** (`crates/core/tests/core_cpu/kv_disk_write_ahead.rs`): a checkpoint pushed into a full KV-RAM takes the
 room standing for it with no write on its path; the room is a span long enough in an arena, not only free bytes; a
 retained prefix the push would give up first holds no room back; a write ahead deletes only the files below its
 blob, the push's own write's, and gives up nothing in KV-RAM, a write that fails leaving its blob there; a volume
 that refuses is asked once while nothing changes, and a failed write is not started again; a write still under way
 when its request ends lands on the backend's wakes, and so does a write ahead that the commit of another starts on
-a wake, with no request running. On the runtime's adapter (`crates/runtime/tests/kv_disk_transfers.rs`): a spill
+a wake, with no request running. On the runtime's adapter (`crates/runtime/tests/runtime_cpu/kv_disk_transfers.rs`): a spill
 from KV-RAM hands the writer every window as it starts and commits on its wakes; a window of one waiting for a
 staging slot goes out on the wake of the request that frees it; a withdrawn one drops its queued windows unwritten.
 

@@ -2,7 +2,7 @@
 //
 // Links the reference's chat template (ninfer `build-ninja` static
 // libraries) and writes the exact prompt text it renders for each case, so
-// `crates/artifact/tests/chat_render.rs` can hold ignis's minijinja render
+// `crates/artifact/tests/artifact_cpu/chat_render.rs` can hold ignis's minijinja render
 // of the same messages to it byte for byte.
 //
 // The template source is the artifact's own `frontend/chat_template.jinja`

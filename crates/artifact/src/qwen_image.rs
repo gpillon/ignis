@@ -131,7 +131,7 @@ pub struct VaeGeometry {
 /// Every count and width the inventory is generated from.
 ///
 /// The checkpoint's numbers ([`QwenImageGeometry::qwen_image_21_turbo`]) are
-/// its configs' at the pinned revision; `crates/artifact/tests/qwen_image.rs`
+/// its configs' at the pinned revision; `crates/artifact/tests/artifact_cpu/qwen_image.rs`
 /// checks the DiT, VAE and text inventories against the converter's pinned
 /// tensor list (`tools/image-converter/pin.json`).
 #[derive(Debug, Clone, PartialEq, Eq)]

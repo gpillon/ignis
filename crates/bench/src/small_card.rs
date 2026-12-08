@@ -38,7 +38,7 @@
 //!
 //! Pure assembly (parsers, views, the decode statistics) is unit-tested here;
 //! [`run`] drives the whole thing and is tested against a mock server in
-//! `tests/small_card.rs`.
+//! `tests/bench_cpu/small_card.rs`.
 
 use std::collections::BTreeMap;
 

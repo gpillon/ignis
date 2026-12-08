@@ -63,7 +63,7 @@ No test, example or tool keeps a path of its own to fall back on: each reads
 its model, artifact or fixture from its variable alone, so one left unset
 names no file, and the test skips, or fails under the GPU profile.
 `local.mk.example` lists every variable a test reads, and `cargo test` fails
-on a source that names one machine's path (`crates/server/tests/machine_paths.rs`).
+on a source that names one machine's path (`crates/server/tests/server_cpu/machine_paths.rs`).
 `make gpu-profile` first checks that the variables its tests read
 (`mk/gpu-profile-paths.txt`) are set, and otherwise ends naming them, before
 it builds or takes the GPU lock.

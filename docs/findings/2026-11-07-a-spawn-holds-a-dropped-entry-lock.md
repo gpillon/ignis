@@ -13,7 +13,7 @@
 
 ## Question
 
-On Linux, `the_token_never_appears_in_a_progress_line` (`crates/server/tests/model_download.rs`) failed once in a
+On Linux, `the_token_never_appears_in_a_progress_line` (`crates/server/tests/server_cpu/model_download.rs`) failed once in a
 full workspace run: its resuming fetch found the entry's lock held right after the interrupted fetch before it had
 returned and dropped its `EntryLock`. The guess in #492: a child process spawned by another test of the same binary
 (`the_lock_holds_across_processes_and_dies_with_the_process_holding_it` spawns `ignis-server`) shares the lock file's

@@ -325,5 +325,5 @@ Each names what failed and leaves nothing written:
 
 While appending, a file whose SHA-256 is not `DONE`'s stops the run before it is deleted.
 
-The tests are `crates/artifact/tests/nvfp4_27b.rs`, on the fixture's tree; it also checks the
+The tests are `crates/artifact/tests/artifact_cpu/nvfp4_27b.rs`, on the fixture's tree; it also checks the
 inventory against the served artifact's directory when that file is on the machine.

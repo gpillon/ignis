@@ -1,0 +1,422 @@
+//! `ignis-bench qwen4-compare` (#811) against a fake server: the in-process
+//! mock engine with the server's `/v1/tokenize`, and a fake in place of
+//! `ignis-server` that writes the lines a load would. CPU-only (ADR 0006).
+//!
+//! What the unit tests cannot give: which builds start in which order on which
+//! flags, what is skipped, what voids a run, and that the requests of a
+//! recorded session are sent and not kept. The figures off a mock's timers say
+//! nothing; no test reads a ratio here.
+
+use crate::common;
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use common::{MockEngine, MAX_MODEL_LEN};
+use ignis_bench::chain_budget::{KernelShares, PARTS};
+use ignis_bench::expert_cache::Launched;
+use ignis_bench::qwen4_compare::{self, exit_code, render, Arm, Drafting, Options, Record, Servers};
+use serde_json::{json, Value};
+
+async fn tokenize(Json(body): Json<Value>) -> Json<Value> {
+    let ids: Vec<u32> = body["messages"][0]["content"]
+        .as_str()
+        .unwrap_or("")
+        .split_whitespace()
+        .map(|w| w.bytes().fold(7u32, |a, b| a.wrapping_mul(131).wrapping_add(b as u32)))
+        .collect();
+    Json(json!({ "count": ids.len(), "max_model_len": MAX_MODEL_LEN, "token_ids": ids }))
+}
+
+async fn drafted() -> String {
+    "ignis_speculative_rounds_total 10\nignis_speculative_drafted_tokens_total 20\nignis_speculative_accepted_tokens_total 15\n".to_string()
+}
+
+async fn drafted_nothing() -> String {
+    String::new()
+}
+
+/// The server's clock, as the fake writes it: a request's first token
+/// [`WRITING_US`] before its end.
+const WRITING_US: u64 = 10_000;
+
+/// Writes the marks of a request every few milliseconds, whoever asks.
+fn keep_time(path: PathBuf, stop: Arc<AtomicBool>) {
+    std::thread::spawn(move || {
+        let mut log = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+        let mut at = 1_000_000u64;
+        while !stop.load(Ordering::SeqCst) {
+            let parts: BTreeMap<&str, u64> = PARTS.iter().map(|p| (p.0, 1)).collect();
+            at += 2 * WRITING_US;
+            let lines: String = [("submitted", at), ("first_token", at + 1000), ("done", at + 1000 + WRITING_US)]
+                .map(|(mark, unix_us)| format!("ignis chain timing {}\n", json!({ "mark": mark, "unix_us": unix_us, "gpu_us": 1, "parts": parts })))
+                .concat();
+            log.write_all(lines.as_bytes()).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    });
+}
+
+struct Fake {
+    url: String,
+    /// The second build has no DFlash2.
+    config_source: &'static str,
+    /// The compilers that run beside the first start.
+    beside: Vec<String>,
+    /// The first build's clock.
+    clock: bool,
+    /// The n-gram rows each start's load reports, (hot_bytes, whole_table), by start number; the last repeats.
+    rows: Vec<(u64, bool)>,
+    started: Vec<(usize, Vec<String>)>,
+    /// The starts under the profiler.
+    traced: Vec<(usize, Vec<String>)>,
+    stop: Arc<AtomicBool>,
+}
+
+fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter().position(|a| a == name).map(|i| args[i + 1].as_str())
+}
+
+impl Servers for Fake {
+    fn start(&mut self, build: usize, args: &[String], dir: &Path) -> Result<Launched, String> {
+        self.started.push((build, args.to_vec()));
+        if build == 1 && flag(args, "--spec-backend") == Some("dflash2") {
+            std::fs::write(dir.join("server.log.err"), "error: --spec-backend dflash2: Qwen4-35B-A3B drafts with mtp\n").unwrap();
+            return Err("the server exited (exit code: 2) before it served".to_string());
+        }
+        let source = json!({ "event_name": "ignis.config.source", "attributes": { "source": self.config_source, "path": "config.yaml" } });
+        let n = self.started.len() - 1;
+        let log = match self.rows.get(n).or(self.rows.last()) {
+            Some((hot_bytes, whole_table)) => {
+                let rows = json!({ "event_name": "ignis.ngram.hot_rows", "attributes": { "hot_bytes": hot_bytes, "whole_table": whole_table } });
+                format!("{source}\n{rows}\n")
+            }
+            None => source.to_string(),
+        };
+        std::fs::write(dir.join("server.log"), log).unwrap();
+        if self.clock {
+            self.stop = Arc::new(AtomicBool::new(false));
+            keep_time(dir.join("server.log.err"), Arc::clone(&self.stop));
+        }
+        Ok(Launched { base: self.url.clone(), metrics: self.url.clone() })
+    }
+
+    fn stop(&mut self) -> Vec<String> {
+        self.stop.store(true, Ordering::SeqCst);
+        std::mem::take(&mut self.beside)
+    }
+
+    fn kernels(&mut self, build: usize, args: &[String], _: &Path, drive: &mut dyn FnMut(&Launched)) -> Result<KernelShares, String> {
+        self.traced.push((build, args.to_vec()));
+        drive(&Launched { base: self.url.clone(), metrics: self.url.clone() });
+        Ok(KernelShares { reading: vec![("attention".to_string(), 1.0)], writing: vec![("experts".to_string(), 1.0)], ..KernelShares::default() })
+    }
+}
+
+/// A recorded session of three requests, one secret in each.
+fn session(dir: &Path) -> PathBuf {
+    let lines: String = (0..3)
+        .map(|i| {
+            let body = json!({ "messages": [{ "role": "user", "content": format!("the secret {i}") }] });
+            let line = json!({ "id": format!("req-{i}"), "t_arrive_ms": i, "prompt": body.to_string(), "max_tokens": 32000, "stream": true });
+            format!("{line}\n")
+        })
+        .collect();
+    let path = dir.join("session.jsonl");
+    std::fs::write(&path, lines).unwrap();
+    path
+}
+
+/// The run at lengths a mock answers quickly.
+fn options(name: &str) -> Options {
+    let out = std::env::temp_dir().join(format!("ignis-qwen4-compare-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).unwrap();
+    let trace = session(&out);
+    let builds = ["before", "after"].map(|b| (b.to_string(), format!("{b}.exe sha256 0123")));
+    Options {
+        drafting: vec![Drafting::Mtp.into()],
+        at_once: vec![2],
+        reply_tokens: 16,
+        long_tokens: 200,
+        longest_tokens: 0,
+        samples: 1,
+        agent_requests: 2,
+        ..Options::new(out, "qwen4.ninfer".to_string(), builds.to_vec(), trace)
+    }
+}
+
+struct Ran {
+    record: Record,
+    started: Vec<(usize, Vec<String>)>,
+    traced: Vec<(usize, Vec<String>)>,
+    /// The bodies the engine was sent.
+    bodies: Vec<Value>,
+    text: String,
+}
+
+fn run(opts: &Options, change: impl FnOnce(&mut Fake)) -> Ran {
+    run_drafting(opts, true, change)
+}
+
+fn run_drafting(opts: &Options, drafts: bool, change: impl FnOnce(&mut Fake)) -> Ran {
+    let metrics = if drafts { get(drafted) } else { get(drafted_nothing) };
+    let engine = MockEngine::start_with(Router::new().route("/v1/tokenize", post(tokenize)).route("/metrics", metrics));
+    let mut fake = Fake {
+        url: engine.url().to_string(),
+        config_source: "explicit",
+        beside: Vec::new(),
+        clock: true,
+        rows: vec![(11_500_000_000, true)],
+        started: Vec::new(),
+        traced: Vec::new(),
+        stop: Arc::default(),
+    };
+    change(&mut fake);
+    let record = qwen4_compare::run(opts, &mut fake);
+    let saved = std::fs::read_to_string(opts.out.join("qwen4-compare.json")).unwrap();
+    assert_eq!(serde_json::from_str::<Record>(&saved).unwrap(), record, "the record is on disk");
+    assert!(!saved.contains("the secret"), "the recorded requests stay where they are");
+    Ran { text: render(&record), record, started: std::mem::take(&mut fake.started), traced: std::mem::take(&mut fake.traced), bodies: engine.state.bodies() }
+}
+
+#[test]
+fn each_build_starts_twice_in_mirrored_order_and_every_measure_has_a_figure() {
+    let ran = run(&options("whole"), |_| {});
+    assert_eq!(ran.started.iter().map(|s| s.0).collect::<Vec<_>>(), [0, 1, 1, 0]);
+    for start in &ran.record.starts {
+        assert!(start.errors.is_empty() && start.void.is_empty() && start.no_budget.is_none(), "{start:?}");
+        let measures: Vec<&str> = start.figures.iter().map(|f| f.measure.as_str()).collect();
+        assert_eq!(
+            measures,
+            [
+                "writing code",
+                "writing JSON",
+                "writing conversation",
+                "writing prose",
+                "writing, 2 requests at once, temperature 0",
+                "writing, 2 requests at once, temperature 1",
+                "first token of a short prompt",
+                "first token of 200 tokens, one request",
+                "first token of 200 tokens, 2 requests at once",
+                "writing, agent requests by the server's clock, temperature 0",
+                "first token, agent requests",
+                "writing, agent requests by the server's clock, temperature 1",
+                "first token, agent requests sent again, their prompts reused",
+            ]
+        );
+    }
+    let sampled: Vec<f64> = ran.bodies.iter().filter(|b| b.to_string().contains("the secret")).map(|b| b["temperature"].as_f64().unwrap()).collect();
+    assert_eq!(sampled, [0.0, 0.0, 1.0, 1.0].repeat(4));
+    for section in ["| experts |", "| attention |", "| writing code, tok/s |", "| what these do not explain |"] {
+        assert!(ran.text.contains(section), "{section}: {}", ran.text);
+    }
+    assert_eq!(exit_code(&ran.record), 0, "{}", ran.text);
+}
+
+#[test]
+fn every_start_pins_vision_off_in_the_spelling_both_builds_know() {
+    let ran = run(&Options { kernels: false, ..options("vision-pin") }, |_| {});
+    assert!(!ran.started.is_empty());
+    for (build, args) in &ran.started {
+        assert_eq!(flag(args, "--vision-enabled"), Some("false"), "build {build}: {args:?}");
+        assert!(args.iter().all(|a| !a.contains("qwen435ba3b")), "a build without the vision companion refuses the model's own flag: {args:?}");
+    }
+}
+
+#[test]
+fn a_drafter_a_build_does_not_have_is_skipped_by_name_and_not_started_again() {
+    let ran = run(&Options { drafting: vec![Drafting::Off.into(), Drafting::Dflash2.into()], kernels: false, ..options("drafters") }, |_| {});
+    let backends: Vec<_> = ran.started.iter().map(|(build, args)| (*build, flag(args, "--spec-backend").unwrap())).collect();
+    assert_eq!(
+        backends,
+        [(0, "off"), (1, "off"), (1, "off"), (0, "off"), (0, "dflash2"), (1, "dflash2"), (0, "dflash2")],
+        "the second build's refusal is enough"
+    );
+    let skipped = "after does not have it, so it was skipped: error: --spec-backend dflash2: Qwen4-35B-A3B drafts with mtp";
+    assert!(ran.text.contains(skipped), "{}", ran.text);
+    assert_eq!(exit_code(&ran.record), 0, "a drafter that is not there is no failure: {}", ran.text);
+}
+
+#[test]
+fn a_compiler_beside_a_start_or_another_config_file_voids_the_run_and_the_tables_say_so() {
+    for (name, change, why) in [
+        ("compiler", (|f: &mut Fake| f.beside = vec!["rustc.exe".to_string()]) as fn(&mut Fake), "before: a build ran beside it: rustc.exe"),
+        ("config", |f| f.config_source = "discovered", "the load read a config file that is not the run's"),
+    ] {
+        let ran = run(&Options { kernels: false, ..options(name) }, change);
+        assert!(ran.text.contains("VOID") && ran.text.contains(why), "{}", ran.text);
+        assert!(ran.text.contains("| writing code, tok/s |"), "its tables are still there");
+        assert_eq!(exit_code(&ran.record), 1);
+    }
+}
+
+#[test]
+fn starts_that_held_different_n_gram_rows_void_the_run_and_the_tables_say_what_each_held() {
+    let same = run(&Options { kernels: false, ..options("rows-same") }, |_| {});
+    assert!(!same.text.contains("VOID"), "{}", same.text);
+    assert!(same.text.contains("n-gram rows in RAM, by start:") && same.text.contains("before: 2 starts, the whole table, 11.50 GB"), "{}", same.text);
+    assert_eq!(exit_code(&same.record), 0);
+
+    let ran = run(&Options { kernels: false, ..options("rows-differ") }, |f| f.rows = vec![(1_170_000_000, false), (11_500_000_000, true)]);
+    assert!(ran.text.contains("VOID") && ran.text.contains("did not hold the same n-gram rows"), "{}", ran.text);
+    assert!(ran.text.contains("before: 1.17 GB of the table, then the whole table, 11.50 GB"), "{}", ran.text);
+    assert_eq!(exit_code(&ran.record), 1);
+}
+
+#[test]
+fn a_load_that_does_not_report_its_n_gram_rows_voids_the_run() {
+    let ran = run(&Options { kernels: false, ..options("rows-none") }, |f| f.rows = Vec::new());
+    assert!(ran.text.contains("does not say how many n-gram rows"), "{}", ran.text);
+    assert_eq!(exit_code(&ran.record), 1);
+}
+
+#[test]
+fn without_the_recorded_requests_the_rest_is_measured() {
+    let opts = options("no-session");
+    let opts = Options { agent_trace: opts.out.join("gone.jsonl"), kernels: false, ..opts };
+    let ran = run(&opts, |_| {});
+    assert!(ran.text.contains("no recorded agent requests at") && ran.text.contains("gone.jsonl"), "{}", ran.text);
+    assert!(!ran.text.contains("writing, agent requests") && ran.text.contains("| writing prose, tok/s |"), "{}", ran.text);
+}
+
+#[test]
+fn a_build_without_the_clock_is_compared_has_no_budget_and_is_not_profiled() {
+    let ran = run(&options("no-clock"), |f| f.clock = false);
+    assert!(ran.text.contains("before does not say where its time goes"), "{}", ran.text);
+    assert!(ran.text.contains("| writing code, tok/s |"));
+    assert!(ran.record.builds.iter().all(|b| b.kernels.is_none() && b.no_kernels.as_deref().is_some_and(|e| e.contains("no budget"))));
+    assert_eq!(exit_code(&ran.record), 0, "an older build is no failure");
+}
+
+#[test]
+fn a_load_that_drafts_nothing_is_not_measuring_its_drafter() {
+    let ran = run_drafting(&Options { kernels: false, ..options("drafted-nothing") }, false, |_| {});
+    assert!(ran.text.contains("the load drafted nothing with the MTP head"), "{}", ran.text);
+    assert_eq!(exit_code(&ran.record), 1);
+}
+
+#[test]
+fn each_count_at_once_writes_every_kind_of_text_alike_at_temperature_0_and_1_on_lanes_for_the_most() {
+    let ran = run(&Options { at_once: vec![2, 3], kernels: false, ..options("at-once") }, |_| {});
+    for (_, args) in &ran.started {
+        assert_eq!(flag(args, "--spec-decode-lanes"), Some("8"), "the whole card keeps its 8 lanes: {args:?}");
+    }
+    for start in &ran.record.starts {
+        let measures: Vec<&str> = start.figures.iter().map(|f| f.measure.as_str()).collect();
+        for n in [2, 3] {
+            for t in [0, 1] {
+                let measure = format!("writing, {n} requests at once, temperature {t}");
+                assert!(measures.contains(&measure.as_str()), "{measure}: {measures:?}");
+            }
+        }
+        assert!(measures.contains(&"first token of 200 tokens, 3 requests at once"), "the most at once read a long prompt: {measures:?}");
+    }
+    // At temperature 1 and with no recorded request in it: 2 at once in two
+    // rounds and 3 at once in four, so each kind is a quarter of the requests
+    // whatever the count, code among them (its ask names a usage example).
+    let warm: Vec<&Value> = ran.bodies.iter().filter(|b| b["temperature"].as_f64() == Some(1.0) && !b.to_string().contains("the secret")).collect();
+    assert_eq!(warm.len(), 4 * (2 * 2 + 4 * 3), "four starts");
+    assert_eq!(warm.iter().filter(|b| b.to_string().contains("usage example")).count(), 4 * (1 + 3));
+    assert_eq!(exit_code(&ran.record), 0, "{}", ran.text);
+
+    let small = Options { at_once: vec![2, 3], simulated_16gb: true, ..options("at-once-16gb") };
+    assert_eq!(flag(&qwen4_compare::launch_args(&small, Drafting::Mtp.into()), "--spec-decode-lanes"), Some("3"));
+}
+
+#[test]
+fn a_drafter_at_a_row_budget_of_its_own_is_started_with_it_and_reported_apart() {
+    let rows = Arm::parse("mtp:rows=4").unwrap();
+    let ran = run(&Options { drafting: vec![Drafting::Mtp.into(), rows], kernels: false, ..options("rows") }, |_| {});
+    let budgets: Vec<Option<&str>> = ran.started.iter().map(|(_, args)| flag(args, "--spec-draft-rows")).collect();
+    assert_eq!(budgets, [None, None, None, None, Some("4"), Some("4"), Some("4"), Some("4")]);
+    assert!(ran.text.contains("## Drafting: the MTP head\n"), "{}", ran.text);
+    assert!(ran.text.contains("## Drafting: the MTP head, a row budget of 4\n"), "{}", ran.text);
+    assert_eq!(ran.record.starts.iter().filter(|s| s.rows == Some(4)).count(), 4);
+}
+
+/// GitHub #882: the MTP head at a window of its own (`mtp:drafts=3`) is
+/// started with it, where the plain arm keeps the profile's 2, and reported
+/// apart, so that one run sets a window of 3 against 2.
+#[test]
+fn an_mtp_head_at_a_window_of_its_own_is_started_with_it_and_reported_apart() {
+    let three = Arm::parse("mtp:drafts=3").unwrap();
+    let ran = run(&Options { drafting: vec![Drafting::Mtp.into(), three], kernels: false, ..options("drafts") }, |_| {});
+    let windows: Vec<Option<&str>> = ran.started.iter().map(|(_, args)| flag(args, "--spec-draft-tokens")).collect();
+    assert_eq!(windows, [Some("2"), Some("2"), Some("2"), Some("2"), Some("3"), Some("3"), Some("3"), Some("3")]);
+    assert!(ran.text.contains("## Drafting: the MTP head\n"), "{}", ran.text);
+    assert!(ran.text.contains("## Drafting: the MTP head, 3 drafts\n"), "{}", ran.text);
+    assert_eq!(ran.record.starts.iter().filter(|s| s.drafts == Some(3)).count(), 4);
+}
+
+/// An agent's answer is mostly a tool call, which the server sends whole at
+/// its end and the client times as no token: the recorded requests are written
+/// at the server's clock, from its first token to its end (GitHub #817), and a
+/// build that writes no clock does not say how fast it writes them.
+#[test]
+fn the_recorded_agent_requests_are_written_at_the_servers_clock_or_not_at_all() {
+    let ran = run(&Options { kernels: false, ..options("agent-clock") }, |_| {});
+    for start in &ran.record.starts {
+        for t in [0, 1] {
+            let measure = format!("writing, agent requests by the server's clock, temperature {t}");
+            let figure = start.figures.iter().find(|f| f.measure == measure).unwrap_or_else(|| panic!("{measure}: {:?}", start.figures));
+            // 16 tokens each, the 15 after the first in the 10 ms the fake's clock gives every request.
+            let expected = 15.0 * 1e6 / WRITING_US as f64;
+            assert!((figure.value - expected).abs() < 1e-6, "{measure}: {} against {expected}", figure.value);
+        }
+    }
+    let unclocked = run(&Options { kernels: false, ..options("agent-no-clock") }, |f| f.clock = false);
+    assert!(!unclocked.text.contains("| writing, agent requests"), "{}", unclocked.text);
+    assert!(unclocked.text.contains("| writing code, tok/s |"), "the rest is measured");
+    assert_eq!(exit_code(&unclocked.record), 0, "an older build is no failure");
+}
+
+/// GitHub #867: each way of drafting a build was measured with is started
+/// under the profiler, the budget's first, so that a drafted round's extra
+/// cost is split by kernels; the MTP head there drafts its whole window, as a
+/// node trace stalls on the conditional nodes of the chain that decides how
+/// far it drafts.
+#[test]
+fn each_way_of_drafting_is_traced_and_the_mtp_head_drafts_its_whole_window_there() {
+    let ran = run(&Options { drafting: vec![Drafting::Off.into(), Drafting::Mtp.into()], ..options("traces") }, |_| {});
+    let traced: Vec<(usize, &str, Option<&str>)> =
+        ran.traced.iter().map(|(build, args)| (*build, flag(args, "--spec-backend").unwrap(), flag(args, "--spec-draft-column-cost"))).collect();
+    assert_eq!(traced, [(0, "mtp", Some("0")), (0, "off", None), (1, "mtp", Some("0")), (1, "off", None)]);
+    for build in &ran.record.builds {
+        assert_eq!(build.traces.keys().collect::<Vec<_>>(), ["mtp", "off"], "{build:?}");
+        assert_eq!(build.kernels.as_ref(), build.traces["mtp"].as_ref().ok(), "the budget's trace is the MTP head's");
+    }
+    assert_eq!(exit_code(&ran.record), 0, "{}", ran.text);
+}
+
+/// GitHub #867: each request sent alone at temperature 0 keeps the sha256 of
+/// its answer and its tokens, never its text, and the tables say how many are
+/// the baseline's, and on a drafter no drafting's.
+#[test]
+fn each_request_sent_alone_at_temperature_0_keeps_its_answers_sha256_and_the_tables_compare_them() {
+    let ran = run(&Options { drafting: vec![Drafting::Off.into(), Drafting::Mtp.into()], kernels: false, ..options("answers") }, |_| {});
+    for start in &ran.record.starts {
+        let requests: Vec<&str> = start.answers.iter().map(|a| a.request.as_str()).collect();
+        assert_eq!(
+            requests,
+            ["code 1", "JSON 1", "conversation 1", "prose 1", "short prompt 1", "200-token prompt 1", "agent request 1", "agent request 2"],
+            "{start:?}"
+        );
+        assert!(start.answers.iter().all(|a| a.sha256.len() == 64 && a.tokens > 0), "{:?}", start.answers);
+    }
+    // The mock answers every request alike, whichever build asks.
+    let alike = "each request sent alone at temperature 0: before 8 of 8; after 16 of 16.";
+    assert!(ran.text.contains(&format!("Answers identical to the baseline's (its first start), {alike}")), "{}", ran.text);
+    assert!(
+        ran.text.contains("Answers identical to no drafting's (the build's own first start without drafting), each request sent alone at temperature 0: before 16 of 16; after 16 of 16."),
+        "{}",
+        ran.text
+    );
+    assert!(!ran.text.contains("ANSWERS DIFFER"), "{}", ran.text);
+}

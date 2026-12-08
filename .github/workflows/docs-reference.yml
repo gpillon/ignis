@@ -38,4 +38,4 @@ jobs:
         with:
           key: test-cpu
       - name: The generated reference equals the code's
-        run: cargo test --locked --target x86_64-unknown-linux-gnu -p ignis-server --test user_docs_reference
+        run: "cargo test --locked --target x86_64-unknown-linux-gnu -p ignis-server --test server_cpu user_docs_reference::"

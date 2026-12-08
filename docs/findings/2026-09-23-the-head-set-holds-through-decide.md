@@ -10,7 +10,7 @@
   ADR 0039, `crates/server/tests/decide_point_acceptance_gpu.rs` (the run),
   `crates/server/tests/attention_readout_gpu.rs` (leaf against tap),
   `crates/server/tests/attention_set_cost_gpu.rs` (cost),
-  `crates/core/tests/anchored_reading.rs` (the host rule against the
+  `crates/core/tests/core_cpu/anchored_reading.rs` (the host rule against the
   reference), `tools/pointing-scenes/` (generators, `ensemble_score.py`),
   `2026-09-23-an-anchored-head-set-points-and-boxes.md` (the study),
   `2026-09-22-the-head-points-through-decide.md` (spec 13's acceptance),

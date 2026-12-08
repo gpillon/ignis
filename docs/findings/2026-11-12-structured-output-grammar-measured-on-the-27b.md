@@ -69,7 +69,7 @@ generates random documents of each grammar's language. Its output (the log,
 - **Exactness.** 3,823 states equal the per-token reference, 0 mismatches;
   every document's next token is in its permitted set; every violation is
   refused. The machine-local test
-  (`cargo test -p ignis-grammar --test real_tokenizer`) holds another 1,953
+  (`cargo test -p ignis-grammar --test grammar_cpu real_tokenizer::`) holds another 1,953
   states, at least 69 per case, plus the rare string states (inside a `\u`
   escape, after an unanchored pattern has matched).
 - **The independent validator.** `jsonschema` 4.26.0, Draft 2020-12, format

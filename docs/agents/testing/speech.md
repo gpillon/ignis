@@ -91,19 +91,19 @@ cargo test --release -p ignis-speech --test diarizer -- --ignored --test-threads
 
 The server's side of the diarizer (spec speech/08) is tested in the default
 suite against a diarizer scripted frame by frame (`FakeDiarizer`, beside
-`FakeExecutor`): `crates/server/tests/speech_realtime_speakers.rs` runs the
+`FakeExecutor`): `crates/server/tests/server_cpu/speech_realtime_speakers.rs` runs the
 real VAD on the FLEURS fixture clip, so the cuts at a speaker change, the
 length guard's cuts and their times are exact, and checks the queue limit and
 that the diarizer's steps, on a thread of their own, neither wait for the
 refreshes nor hold them back (slow fakes, timed spans). `ignis_speech::Session::cut`
 is checked against the session of the audio before the cut on the synthetic
-pair (`crates/speech/tests/executor.rs`). The real adapter, `CpuDiarizer`, has
+pair (`crates/speech/tests/speech_cpu/executor.rs`). The real adapter, `CpuDiarizer`, has
 one `--ignored` leg on the study directory's F32 GGUF, on the CPU: its frames,
 on its own pool, against the crate's stream, step by step, its tail and its
 `auto` constants.
 `scripts/gpu-profile.ps1` skips it by name (`$NotGpuLegs`).
 
-Its catalog side is `crates/server/tests/speech_diarizer_models.rs`: a diarizer
+Its catalog side is `crates/server/tests/server_cpu/speech_diarizer_models.rs`: a diarizer
 entry of the test's own (`kind: diarizer`, `acme-diarizer`, in the speech
 fixtures' catalog, not the built-in one), `diarizer.model` resolved by the real `CatalogDiarizer` on
 the host's CPU (skipped without AVX2), the `speech.diarizer` member of `GET

@@ -5,7 +5,7 @@
 //! Ported from `tools/locate-sets/zd_notfound.py` (`ask`: `label: line`
 //! lines) and `zd_prose.py` (`render`: each candidate inside its paragraph),
 //! and held to golden cases (`tools/locate-sets/golden22.py` →
-//! `crates/core/tests/locate_renders.rs`).
+//! `crates/core/tests/core_cpu/locate_renders.rs`).
 
 /// The candidates as `label: text` lines, one per candidate, in the order
 /// given: a fold's templates or rows, a log's lines, records as their

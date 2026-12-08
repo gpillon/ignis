@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Where the Linux link finds the CUDA runtime (GitHub #498), in a file of
-/// its own so `tests/cuda_runtime_dir.rs` compiles the same choice.
+/// its own so `tests/artifact_cpu/cuda_runtime_dir.rs` compiles the same choice.
 #[path = "build/cuda_runtime.rs"]
 mod cuda_runtime;
 

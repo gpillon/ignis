@@ -38,7 +38,7 @@ whole files of 31-33 that were on disk, each held to the hub's size and SHA-256.
 (111 W8 matrices, 222 BF16 objects), the merger writing 2,048 columns: 478,937,440 bytes of payload, the container
 479,992,064 bytes (SHA-256 `a4bddca3…2acf`), 480,194,560 bytes of host spans and 478,943,488 on the device.
 
-**The prompt** (CI, `crates/server/tests/qwen4_chat_http.rs`): nine conversations recorded from the reference
+**The prompt** (CI, `crates/server/tests/server_cpu/qwen4_chat_http.rs`): nine conversations recorded from the reference
 encoder (`encoding_qwen4.py` at `849378c8`, run isolated): one image, several, an image between two texts, an image
 in an earlier turn, an image in a tool result, images in tool results sent out of order, image tokens quoted beside
 an image, an image inside an answer, and thinking off. The image processor the repository names,
