@@ -591,6 +591,350 @@ __global__ void __launch_bounds__(kThreads) staged_prompt_attend_kernel(AttendAr
   write_out<kGroup>(sm, a, o, row, kvh, split, warp, lane);
 }
 
+// ---- GitHub #891's follow-up: attend_prompt's Dense form (qsa_sparse.h, PromptForm) ----------------
+//
+// A CTA of kPairs warps takes kPairRows consecutive positions [p0, p0 + kPairRows) of the call (p0 even)
+// on one KV head, warp w the pair (p0 + 2w, p0 + 2w + 1): MMA rows 0-7 the first row's 8 query heads,
+// 8-15 the second's. A pair starts at an even position so that its rows walk as many 32-key tiles (a
+// row at q walks q / 32 + 1), a position outside the call reading as its pair's other row, never
+// stored. The tile in shared memory holds a key's far row below `edge` (kGqaHqRecentKeys before the
+// CTA's first row in the call) and its window row from there; beside it the CTA's rows' own rows, the
+// far rows of [edge, last row - kGqaHqRecentKeys) (a later row of the CTA reads them far, its first
+// from the window), and a zero row, which a row reads for every key past its own as the PerRow form's
+// zero-filled tile rows. Rows are kPitch BF16 apart, as the PerRow form's, so that an ldmatrix's eight rows
+// hit eight bank quads and a chunk's offset in a row is a constant.
+// Each step is the PerRow form's (staged_prompt_attend_kernel: tile_scores, tile_softmax, tile_pv,
+// write_out) on its operands in its order; its softmax's sum of the BF16 weights, four keys a part and
+// the parts as its shuffles add them, is done here across the quad that holds a row's 32 scores. Three
+// tile buffers turn: tile j's K in buffer 2j mod 3 and its V in 2j + 1 mod 3, so that tile j + 1's K is
+// copied into tile j - 1's V buffer once every warp passed tile j's first barrier, and its V into tile
+// j's K buffer once every warp passed tile j's scores: each a tile ahead, two barriers a tile.
+constexpr int kPairs = 4;
+constexpr int kPairThreads = 32 * kPairs;
+constexpr int32_t kPairRows = 2 * kPairs;
+constexpr uint32_t kRowBytes = kPitch * 2;                     // 528
+constexpr uint32_t kDenseTileBytes = kTileTokens * kRowBytes;  // a tile buffer, K or V
+// The own rows, then the far rows: a key a row of the CTA reads far from the side is below its last
+// row's window and at or past its first's, so at most kPairRows - 1 of them.
+constexpr uint32_t kSideRows = 2 * kPairRows - 1;
+constexpr uint32_t kTileOffset = kPairs * 16 * kRowBytes;  // after each warp's 16 query rows
+constexpr uint32_t kSideOffset = kTileOffset + 3 * kDenseTileBytes;
+constexpr uint32_t kZeroOffset = kSideOffset + 2 * kSideRows * kRowBytes;
+constexpr uint32_t kDenseSmemBytes = kZeroOffset + kHeadDim * 2;  // 100,832 bytes
+
+struct PromptDenseArgs {
+  PromptRows rows;
+  const __nv_bfloat16 *q;
+  __nv_bfloat16 *out;
+  int32_t tokens;  // the call's rows
+  int32_t q_heads;
+  int32_t kv_heads;
+};
+
+__device__ __forceinline__ void cp_async16_at(uint32_t dst, const void *src, bool valid) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(src), "r"(valid ? 16 : 0));
+}
+
+__device__ __forceinline__ void ldsm_x4_at(uint32_t (&r)[4], uint32_t addr) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(addr));
+}
+
+__device__ __forceinline__ void ldsm_x4_trans_at(uint32_t (&r)[4], uint32_t addr) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(addr));
+}
+
+__device__ __forceinline__ uint32_t pack_bf16x2(__nv_bfloat16 lo, __nv_bfloat16 hi) {
+  const __nv_bfloat162 v = __halves2bfloat162(lo, hi);
+  return *reinterpret_cast<const uint32_t *>(&v);
+}
+
+// Where the CTA keeps its tiles and side rows, and the row a row at x reads key `key` from (role 0 K,
+// 1 V; the tile's in `buffer`): the PerRow form's row_of in shared memory.
+struct DenseLayout {
+  uint32_t base;  // shared memory
+  int32_t p0, edge;
+  __device__ __forceinline__ uint32_t tile_row(int buffer, uint32_t t) const {
+    return base + kTileOffset + static_cast<uint32_t>(buffer) * kDenseTileBytes + t * kRowBytes;
+  }
+  __device__ __forceinline__ uint32_t side_row(int role, uint32_t s) const {
+    return base + kSideOffset + static_cast<uint32_t>(role) * kSideRows * kRowBytes + s * kRowBytes;
+  }
+  __device__ __forceinline__ uint32_t key_row(int buffer, int role, int32_t x, int32_t key, int32_t t0) const {
+    constexpr int32_t kRecent = static_cast<int32_t>(ninfer::ops::kGqaHqRecentKeys);
+    if (key > x) return base + kZeroOffset;
+    if (key == x) return side_row(role, static_cast<uint32_t>(key - p0));
+    if (key >= edge && key < x - kRecent) return side_row(role, static_cast<uint32_t>(kPairRows + key - edge));
+    return tile_row(buffer, static_cast<uint32_t>(key - t0));
+  }
+};
+
+template <int32_t kGroup>
+__global__ void __launch_bounds__(kPairThreads, 1) dense_prompt_attend_kernel(PromptDenseArgs a) {
+  static_assert(kGroup == 8, "a pair's two rows of 8 query heads fill the MMA's 16 rows");
+  constexpr int32_t kRecent = static_cast<int32_t>(ninfer::ops::kGqaHqRecentKeys);
+  constexpr int kChunks = kHeadDim / 8;
+  extern __shared__ __align__(128) uint8_t smem[];
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int g = lane >> 2, tig = lane & 3;
+  const int kvh = static_cast<int>(blockIdx.x);
+  const PromptRows p = a.rows;
+  const int32_t kv_heads = a.kv_heads;
+  const int32_t first = p.positions[0];
+  const int32_t end = first + a.tokens;
+  // The CTAs of the last positions, the longest, first.
+  const int32_t p0 = (first & ~1) + static_cast<int32_t>(gridDim.y - 1 - blockIdx.y) * kPairRows;
+  const int32_t lo = max(p0, first), hi = min(p0 + kPairRows, end) - 1;
+  if (lo > hi) return;  // the grid's spare CTA when the call starts at an even position
+  DenseLayout lay;
+  lay.base = smem_addr(smem);
+  lay.p0 = p0;
+  lay.edge = lo - kRecent;
+  const int32_t window_first = max(0, first - kRecent);
+
+  const int32_t qa = p0 + 2 * warp, qb = qa + 1;
+  const bool a_on = qa >= first && qa < end, b_on = qb >= first && qb < end;
+  const bool both = a_on && b_on;
+  const int32_t xa = a_on ? qa : qb, xb = b_on ? qb : qa;  // the row each half of the MMA reads as
+  const int32_t warp_tiles = a_on || b_on ? max(xa, xb) / kTileTokens + 1 : 0;
+  const int32_t tiles = hi / kTileTokens + 1;
+
+  // Q: the pair's query heads, the warp's 16 rows; the zero row.
+  uint8_t *qrows = smem + static_cast<uint32_t>(warp) * 16 * kRowBytes;
+  for (int i = lane; i < 16 * kChunks; i += 32) {
+    const int r = i / kChunks, c = i % kChunks;
+    uint4 v = make_uint4(0, 0, 0, 0);
+    if (r < 8 ? a_on : b_on) {
+      const int32_t row = (r < 8 ? qa : qb) - first;
+      v = *reinterpret_cast<const uint4 *>(
+          a.q + (static_cast<size_t>(row) * a.q_heads + kvh * kGroup + (r & 7)) * kHeadDim + c * 8);
+    }
+    *reinterpret_cast<uint4 *>(qrows + r * kRowBytes + c * 16) = v;
+  }
+  if (tid < kChunks) *reinterpret_cast<uint4 *>(smem + kZeroOffset + tid * 16) = make_uint4(0, 0, 0, 0);
+  // The A fragments' rows (lane & 15) at their chunk (lane >> 4) of each 16-dimension step.
+  const uint32_t qrow =
+      smem_addr(qrows) + static_cast<uint32_t>(lane & 15) * kRowBytes + static_cast<uint32_t>(lane >> 4) * 16;
+
+  // Tile j's K or V rows (`role`) into `buffer`: a key's far row below edge, its window row from there,
+  // zeros past hi. A warp a row at a time (rows warp, warp + kPairs, ...), a lane a 16-byte chunk.
+  const auto load_tile = [&](int32_t j, int role, int buffer) {
+    const int32_t key0 = j * kTileTokens + warp;
+    const __nv_bfloat16 *plane = (role == 0 ? p.k : p.v) + kvh * kHeadDim + lane * 8;
+    const uint32_t dst = lay.tile_row(buffer, static_cast<uint32_t>(warp)) + static_cast<uint32_t>(lane) * 16;
+#pragma unroll
+    for (int i = 0; i < kTileTokens / kPairs; ++i) {
+      const int32_t key = key0 + kPairs * i;
+      const bool valid = key <= hi;
+      const int64_t row = !valid ? 0 : key < lay.edge ? key : static_cast<int64_t>(p.window_row) + (key - window_first);
+      cp_async16_at(dst + static_cast<uint32_t>(i * kPairs) * kRowBytes, plane + row * kv_heads * kHeadDim, valid);
+    }
+  };
+  // The side rows: own rows of positions p0 + s, far rows of keys edge + s - kPairRows a row of the CTA reads far.
+  for (int i = tid; i < 2 * static_cast<int>(kSideRows) * kChunks; i += kPairThreads) {
+    const int role = i / (static_cast<int>(kSideRows) * kChunks);
+    const int s = (i / kChunks) % static_cast<int>(kSideRows), c = i % kChunks;
+    const __nv_bfloat16 *src = role == 0 ? p.k : p.v;
+    bool valid;
+    if (s < kPairRows) {
+      const int32_t pos = p0 + s;
+      valid = pos >= first && pos < end;
+      if (valid) {
+        src = (role == 0 ? p.own_k : p.own_v) + (static_cast<int64_t>(pos - first) * kv_heads + kvh) * kHeadDim;
+      }
+    } else {
+      const int32_t key = lay.edge + (s - kPairRows);
+      valid = key >= 0 && key < hi - kRecent;
+      if (valid) src += (static_cast<int64_t>(key) * kv_heads + kvh) * kHeadDim;
+    }
+    cp_async16_at(lay.side_row(role, static_cast<uint32_t>(s)) + c * 16, src + c * 8, valid);
+  }
+  load_tile(0, 0, 0);
+  cp_async_commit();
+  load_tile(0, 1, 1);
+  cp_async_commit();
+
+  float o[kHeadDim / 8][4];
+#pragma unroll
+  for (int cb = 0; cb < kHeadDim / 8; ++cb) o[cb][0] = o[cb][1] = o[cb][2] = o[cb][3] = 0.0F;
+  float m[2] = {neg_inf(), neg_inf()}, l[2] = {0.0F, 0.0F};
+  const float scale = kLog2e / sqrtf(static_cast<float>(kHeadDim));
+  int kbuf = 0, vbuf = 1;  // tile j's K and V buffers: 2j and 2j + 1 mod 3
+  for (int32_t j = 0; j < tiles; ++j) {
+    const int32_t t0 = j * kTileTokens;
+    // A warp whose rows' lists ended runs the tile's scores and softmax, without a branch around their
+    // shuffles, and keeps its maxima, sums and output.
+    const bool computes = j < warp_tiles;
+    // The 8-key block of the pair's own keys and of its first row's window edge (key qa - kRecent), in
+    // the tile: where its rows read a key from different copies.
+    const int32_t own = qa - t0, rim = qa - kRecent - t0;
+    cp_async_wait<1>();  // tile j's K is in (its V may still be coming)
+    __syncthreads();     // and every warp is past tile j - 1's P V
+    const int next_k = vbuf == 2 ? 0 : vbuf + 1;  // tile j - 1's V buffer
+    if (j + 1 < tiles) load_tile(j + 1, 0, next_k);
+    cp_async_commit();
+    float x[4][4];
+    {
+      // S = Q K^T, 8 keys a block (the PerRow form's warp `nt`), masked past each row's own key.
+      const int split = both ? ((own >> 3) >= 0 && (own >> 3) < 4   ? own >> 3
+                                : (rim >> 3) >= 0 && (rim >> 3) < 4 ? rim >> 3
+                                                                    : -1)
+                             : -1;
+      const uint32_t at = static_cast<uint32_t>(lane >> 3) * 16;  // the lane's chunk of a step pair
+      uint32_t ra[4];
+#pragma unroll
+      for (int nt = 0; nt < 4; ++nt) ra[nt] = lay.key_row(kbuf, 0, xa, t0 + nt * 8 + (lane & 7), t0) + at;
+      const uint32_t rb = split >= 0 ? lay.key_row(kbuf, 0, xb, t0 + split * 8 + (lane & 7), t0) + at : 0u;
+      float s[4][4], s2[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+#pragma unroll
+      for (int nt = 0; nt < 4; ++nt) s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.0F;
+#pragma unroll
+      for (int ks = 0; ks < kHeadDim / 16; ks += 2) {
+        uint32_t q0[4], q1[4];
+        ldsm_x4_at(q0, qrow + ks * 32);
+        ldsm_x4_at(q1, qrow + ks * 32 + 32);
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+          uint32_t b[4];
+          ldsm_x4_at(b, ra[nt] + ks * 32);
+          mma_bf16(s[nt], q0, b[0], b[1]);
+          mma_bf16(s[nt], q1, b[2], b[3]);
+        }
+        if (split >= 0) {
+          uint32_t b[4];
+          ldsm_x4_at(b, rb + ks * 32);
+          mma_bf16(s2, q0, b[0], b[1]);
+          mma_bf16(s2, q1, b[2], b[3]);
+        }
+      }
+#pragma unroll
+      for (int nt = 0; nt < 4; ++nt) {
+        if (nt == split) {
+          s[nt][2] = s2[2];
+          s[nt][3] = s2[3];
+        }
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          const int32_t k = t0 + nt * 8 + 2 * tig + (e & 1);
+          x[nt][e] = k <= (e < 2 ? xa : xb) ? __fmul_rn(s[nt][e], scale) : neg_inf();
+        }
+      }
+    }
+    // Online softmax, per half h (MMA row g, then g + 8): tile_softmax's maximum, BF16 weights, and
+    // their sum: part P (keys 4P .. 4P + 3) first to last, held by this quad's lanes 2 (P & 1) and
+    // 2 (P & 1) + 1 of block P / 2, each of which adds the four in that order; then the parts as its
+    // xor-1, 2, 4 shuffles add them.
+    float alpha[2];
+    uint32_t pa[2][4];  // P as the A fragments of the two 16-key steps
+    {
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        float mt = neg_inf();
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) mt = fmaxf(mt, fmaxf(x[nt][2 * h], x[nt][2 * h + 1]));
+        mt = fmaxf(mt, __shfl_xor_sync(0xFFFFFFFFu, mt, 1));
+        mt = fmaxf(mt, __shfl_xor_sync(0xFFFFFFFFu, mt, 2));
+        const float m_old = m[h];
+        const float m_new = fmaxf(m_old, mt);
+        uint32_t pw[4];  // the lane's two weights of each block, as BF16 pairs
+        float pair[4];
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+          pw[nt] = pack_bf16x2(
+              __float2bfloat16_rn(m_new == neg_inf() ? 0.0F : exp2f(__fsub_rn(x[nt][2 * h], m_new))),
+              __float2bfloat16_rn(m_new == neg_inf() ? 0.0F : exp2f(__fsub_rn(x[nt][2 * h + 1], m_new))));
+          const uint32_t nw = __shfl_xor_sync(0xFFFFFFFFu, pw[nt], 1);  // the other lane's of the part
+          const uint32_t w0 = tig & 1 ? nw : pw[nt], w1 = tig & 1 ? pw[nt] : nw;  // the part's keys 0-1, 2-3
+          float part = 0.0F;
+          part += __uint_as_float(w0 << 16);
+          part += __uint_as_float(w0 & 0xFFFF0000u);
+          part += __uint_as_float(w1 << 16);
+          part += __uint_as_float(w1 & 0xFFFF0000u);
+          pair[nt] = part + __shfl_xor_sync(0xFFFFFFFFu, part, 2);
+        }
+        const float lt = (pair[0] + pair[1]) + (pair[2] + pair[3]);
+        alpha[h] = m_new == neg_inf() ? 1.0F : exp2f(__fsub_rn(m_old, m_new));
+        const float l_new = __fmaf_rn(alpha[h], l[h], lt);
+        if (computes) {
+          l[h] = l_new;
+          m[h] = m_new;
+        }
+        pa[0][h] = pw[0];
+        pa[0][2 + h] = pw[1];
+        pa[1][h] = pw[2];
+        pa[1][2 + h] = pw[3];
+      }
+    }
+    cp_async_wait<1>();  // tile j's V is in (tile j + 1's K may still be coming)
+    __syncthreads();     // and every warp is past tile j's scores
+    if (j + 1 < tiles) load_tile(j + 1, 1, kbuf);
+    cp_async_commit();
+    if (computes) {
+      // O = alpha O + P V, the two 16-key steps in order.
+#pragma unroll
+      for (int cb = 0; cb < kHeadDim / 8; ++cb) {
+        o[cb][0] *= alpha[0];
+        o[cb][1] *= alpha[0];
+        o[cb][2] *= alpha[1];
+        o[cb][3] *= alpha[1];
+      }
+#pragma unroll
+      for (int kk = 0; kk < kTileTokens / 16; ++kk) {
+        const int32_t key = t0 + kk * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+        const uint32_t at = static_cast<uint32_t>(lane >> 4) * 16;  // the lane's chunk of a column pair
+        const uint32_t ra = lay.key_row(vbuf, 1, xa, key, t0) + at;
+        if (both && ((own >> 4) == kk || (rim >> 4) == kk)) {
+          const uint32_t rb = lay.key_row(vbuf, 1, xb, key, t0) + at;
+#pragma unroll
+          for (int cb = 0; cb < kHeadDim / 8; cb += 2) {
+            uint32_t b[4], c[4];
+            ldsm_x4_trans_at(b, ra + cb * 16);
+            ldsm_x4_trans_at(c, rb + cb * 16);
+            float lo_[4] = {o[cb][0], o[cb][1], o[cb][2], o[cb][3]};
+            float hi_[4] = {o[cb + 1][0], o[cb + 1][1], o[cb + 1][2], o[cb + 1][3]};
+            mma_bf16(o[cb], pa[kk], b[0], b[1]);
+            mma_bf16(o[cb + 1], pa[kk], b[2], b[3]);
+            mma_bf16(lo_, pa[kk], c[0], c[1]);
+            mma_bf16(hi_, pa[kk], c[2], c[3]);
+            o[cb][2] = lo_[2];
+            o[cb][3] = lo_[3];
+            o[cb + 1][2] = hi_[2];
+            o[cb + 1][3] = hi_[3];
+          }
+        } else {
+#pragma unroll
+          for (int cb = 0; cb < kHeadDim / 8; cb += 2) {
+            uint32_t b[4];
+            ldsm_x4_trans_at(b, ra + cb * 16);
+            mma_bf16(o[cb], pa[kk], b[0], b[1]);
+            mma_bf16(o[cb + 1], pa[kk], b[2], b[3]);
+          }
+        }
+      }
+    }
+    kbuf = next_k;
+    vbuf = vbuf == 0 ? 2 : vbuf - 1;  // 2j + 3 mod 3: tile j's K buffer
+  }
+  cp_async_wait<0>();
+
+  // write_out's one split: O / l in BF16, the rows the call holds.
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    if (!(h == 0 ? a_on : b_on)) continue;
+    const float inv = l[h] > 0.0F ? 1.0F / l[h] : 0.0F;
+    __nv_bfloat16 *dst =
+        a.out + (static_cast<size_t>((h == 0 ? qa : qb) - first) * a.q_heads + kvh * kGroup + g) * kHeadDim + 2 * tig;
+#pragma unroll
+    for (int cb = 0; cb < kHeadDim / 8; ++cb) {
+      *reinterpret_cast<__nv_bfloat162 *>(dst + cb * 8) =
+          __floats2bfloat162_rn(o[cb][2 * h] * inv, o[cb][2 * h + 1] * inv);
+    }
+  }
+}
+
 // With `gate`, the output gate of qsa.cu's gate_kernel on the combined value: the same two
 // roundings, so the same bits as combining, then gating in a launch of its own.
 template <int32_t kGroup>
@@ -1038,6 +1382,7 @@ namespace {
 
 constexpr int32_t kRecentKeys = static_cast<int32_t>(ninfer::ops::kGqaHqRecentKeys);
 std::atomic<bool> g_prompt_reads_as_decode{true};
+std::atomic<int32_t> g_dense_prompt_form{static_cast<int32_t>(PromptForm::Dense)};
 
 }  // namespace
 
@@ -1084,14 +1429,44 @@ Status decode_prompt_far_hq(const Geometry &g, const HqSource &hq, const Batch &
 
 Status attend_prompt(const Geometry &g, const PromptRows &rows, const Batch &batch, const __nv_bfloat16 *q,
                      const Selection &selection, __nv_bfloat16 *out, cudaStream_t stream) {
+  const PromptForm form =
+      selection.dense ? static_cast<PromptForm>(g_dense_prompt_form.load(std::memory_order_relaxed))
+                      : PromptForm::PerRow;
+  return attend_prompt_form(form, g, rows, batch, q, selection, out, stream);
+}
+
+void set_dense_prompt_form(PromptForm form) {
+  g_dense_prompt_form.store(static_cast<int32_t>(form), std::memory_order_relaxed);
+}
+
+Status attend_prompt_form(PromptForm form, const Geometry &g, const PromptRows &rows, const Batch &batch,
+                          const __nv_bfloat16 *q, const Selection &selection, __nv_bfloat16 *out,
+                          cudaStream_t stream) {
   if (const Status st = check_geometry(g)) return st;
   if (g.q_heads != kQwen4Heads.q_heads) return "sparse attention: the prompt rows are Qwen4-35B-A3B's";
   if (batch.lanes != 1) return "sparse attention: the prompt rows serve one prefill lane";
+  if (form == PromptForm::Dense && !selection.dense) {
+    return "sparse attention: the Dense prompt form reads a dense selection";
+  }
   const int32_t n = batch.rows();
   if (n <= 0) return nullptr;
   const int32_t width = g.selection_width();
   if (selection.dense && batch.max_visible > width) {
     return "sparse attention: a dense prompt call is at most selection_width() visible tokens";
+  }
+  if (form == PromptForm::Dense) {
+    static_assert(kDenseSmemBytes <= 99 * 1024,
+                  "the Dense prompt form's shared memory, within sm_86, sm_89 and sm_120's 99 KiB a block");
+    if (cudaFuncSetAttribute(dense_prompt_attend_kernel<kQwen4Group>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             kDenseSmemBytes) != cudaSuccess) {
+      return "sparse attention: the Dense prompt form cannot set its shared memory size";
+    }
+    // Positions from the call's first (on the device) rounded down to even: one CTA more than the
+    // rows need when it is odd, so the grid depends on the row count only.
+    const dim3 grid(static_cast<unsigned>(g.kv_heads), static_cast<unsigned>((n + 1 + kPairRows - 1) / kPairRows));
+    const PromptDenseArgs args{rows, q, out, n, g.q_heads, g.kv_heads};
+    dense_prompt_attend_kernel<kQwen4Group><<<grid, kPairThreads, kDenseSmemBytes, stream>>>(args);
+    return launched("sparse attention: Dense prompt attend launch failed");
   }
   AttendArgs a{};
   a.kv = KvSource{rows.k, rows.v, nullptr, 0, g.kv_heads, KvSource::Mode::ByPosition};
