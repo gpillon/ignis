@@ -2313,13 +2313,11 @@ mod tests {
     /// declares nothing on an entry that answers to no id.
     #[test]
     fn a_default_is_a_boolean_on_an_entry_with_aliases() {
-        let mut text = BUILT_IN_TEXT.replacen("    default: true
-", "    default: yes
-", 1);
+        // Without the line ending: a Windows checkout reads the catalog with CRLF.
+        let mut text = BUILT_IN_TEXT.replacen("    default: true", "    default: yes", 1);
         let err = parse(&Format::Yaml.read(&text).unwrap(), "x.yaml", CatalogLayer::BuiltIn).unwrap_err().0;
         assert!(err.contains("`default` must be true or false"), "{err}");
-        text = BUILT_IN_TEXT.replacen("    aliases: [qwen4-35b-a3b]
-", "", 1);
+        text = BUILT_IN_TEXT.replacen("    aliases: [qwen4-35b-a3b]", "", 1);
         let err = parse(&Format::Yaml.read(&text).unwrap(), "x.yaml", CatalogLayer::BuiltIn).unwrap_err().0;
         assert!(err.contains("`default: true`") && err.contains("no `aliases`"), "{err}");
     }

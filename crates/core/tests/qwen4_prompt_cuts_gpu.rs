@@ -1,27 +1,31 @@
-//! The review of #866 (#880): with Qwen4-35B-A3B's prompt chunks on FP8
-//! activations (`--model-prefill-dense-activations fp8`), a prompt's bits do
-//! not depend on where its chunks are cut, as they do not without it: one
-//! prompt prefilled under other cuts -- a prefix reused from the cache, a chunk
-//! cut narrower while a lane decodes -- ends on the same last logits and the
-//! same sequence state, bit for bit.
+//! The review of #866 (#880) and #891: a Qwen4-35B-A3B prompt's bits do not
+//! depend on where its chunks are cut: one prompt prefilled under other cuts
+//! -- a prefix reused from the cache, a chunk cut narrower while a lane
+//! decodes -- ends on the same last logits and the same sequence state, bit
+//! for bit, with its prompt chunks on FP8 activations
+//! (`--model-prefill-dense-activations fp8`) as without, and on the served
+//! `hq-e8-2b` KV as on BF16 KV.
 //!
-//! The control is the same load with BF16 activations: each cut is held to the
-//! served 2,048-token one under both loads, and wherever the BF16 load holds
-//! the bits the FP8 one must too, on BF16 KV. On the served `hq-e8-2b` KV the
-//! comparison is printed only: a chunk's attention reads its own rows' keys as
-//! it computed them (qsa.cu's `fresh_k`) and an earlier chunk's as the cache
-//! holds them, quantized, so a prompt's cuts move its bits there whatever its
-//! activations (2026-12-07: every cut moved the last logits and the state on
-//! both loads). The cuts are whole 64-token GDN chunks of more than the GEMV's
-//! 8 rows, every row on the same side of the attention's dense threshold as in
-//! the served cut; at least one must hold the BF16 load's bits, or the
-//! comparison has no power. On 2026-12-07 a reused prefix of 1,408 tokens did,
-//! on both loads (with spans of 384 and 128 rows, which took BF16 activations
-//! before the review, FP8 within the served cut); 256-token spans did not, on
-//! either load (another cause than the activations, not looked for). A cut off the GDN's 64-token grid is printed
-//! only: the recurrence's chunks move there with BF16 activations too, and a
-//! chunk of 8 tokens or fewer, which keeps BF16 activations (the GEMV's rows,
-//! another route under BF16 activations as well), puts a cut off that grid.
+//! The control is the BF16 load on BF16 KV: each cut is held to the served
+//! 2,048-token one under every load; a held cut must hold the control's bits,
+//! and then the FP8 activations' and the hq-e8-2b KV's. On hq-e8-2b a row reads
+//! each key as the decode row at its position does (#891: qsa_sparse.h's
+//! PromptRows), its own key as it computed it, the sinks and the 512 keys
+//! before it as the residual window keeps them, every older one as the codec
+//! stores it, whichever chunk computed them; until #891 a chunk read its own
+//! rows' keys as it computed them and an earlier chunk's as the cache held
+//! them, so every cut moved the bits on hq-e8-2b, whatever the activations.
+//! And on every KV a chunk of 9 to 127 rows split each row's list over
+//! several CTAs and merged them, other bits than a wider chunk's one split
+//! (#891: a 64-token last chunk moved the control's bits).
+//!
+//! The cuts are whole 64-token GDN chunks of more than the GEMV's 8 rows,
+//! every row on the same side of the attention's dense threshold as in the
+//! served cut; at least one must hold the control's bits, or the comparison
+//! has no power. A cut off the GDN's 64-token grid is printed only: the
+//! recurrence's chunks move there with BF16 activations too, and a chunk of
+//! 8 tokens or fewer, which keeps BF16 activations (the GEMV's rows, another
+//! route under BF16 activations as well), puts a cut off that grid.
 //!
 //! Machine-local: the directory `IGNIS_QWEN4_DIR` names (`make`: the owner's).
 //! The real artifact is on the owner's machine only, so CI cannot have it,
@@ -45,17 +49,19 @@ fn prompt() -> Vec<u32> {
     (0..PROMPT as u32).map(|i| 1000 + (i * 7919 + 3 * 104_729) % 60_000).collect()
 }
 
-/// The cuts: span widths summing to the prompt.
+/// The cuts: span widths summing to the prompt, and whether the cut is held.
 fn cuts() -> Vec<(&'static str, Vec<usize>, bool)> {
-    let mut narrow = vec![256; PROMPT / 256];
-    narrow.push(PROMPT % 256);
+    let mut narrow = vec![256; (PROMPT - 320) / 256];
+    narrow.push(320);
     vec![
         // The served cut, which every other is held to.
         ("served", vec![CHUNK, CHUNK, CHUNK, 320], true),
-        // Every chunk under 512 rows: a chunk cut narrow while lanes decode.
+        // Every chunk under 512 rows, the last the served one: a chunk cut narrow while lanes decode.
         ("256-token spans", narrow, true),
         // A reused prefix of 1,408 tokens, then the served chunks from there, narrow ones among them.
         ("a reused prefix", vec![1024, 384, 640, 128, 1920, CHUNK, 320], true),
+        // A last chunk of 64 rows: one split a row as a wider chunk's (#891).
+        ("a 64-token last chunk", vec![CHUNK, CHUNK, CHUNK, 256, 64], true),
         // Off the GDN's 64-token grid: printed only.
         ("off the GDN grid", vec![1000, 1048, CHUNK, CHUNK, 320], false),
         // A last chunk of 5 tokens, under the GEMV's 8 rows, which keeps BF16 activations: a chunk that
@@ -118,27 +124,36 @@ fn held(activations: PrefillDenseActivations, kv_format: KvFormat, tokens: &[u32
 
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact"]
-fn a_prompts_bits_on_fp8_activations_do_not_depend_on_its_cuts() {
+fn a_prompts_bits_do_not_depend_on_its_cuts() {
     if !artifact_in(&qwen4_dir()).exists() {
         gpu_profile::skip_or_fail(&format!("no Qwen4-35B-A3B artifact in {}", qwen4_dir().display()));
         return;
     }
     let tokens = prompt();
-    // The served KV format: printed only (the header says why).
-    let Some(_) = held(PrefillDenseActivations::Bf16, KvFormat::HqE8_2b, &tokens) else { return };
-    let Some(_) = held(PrefillDenseActivations::Fp8, KvFormat::HqE8_2b, &tokens) else { return };
     let Some(bf16) = held(PrefillDenseActivations::Bf16, KvFormat::Bf16, &tokens) else { return };
-    let Some(fp8) = held(PrefillDenseActivations::Fp8, KvFormat::Bf16, &tokens) else { return };
+    let mut loads = Vec::new();
+    for (activations, kv_format) in [
+        (PrefillDenseActivations::Fp8, KvFormat::Bf16),
+        (PrefillDenseActivations::Bf16, KvFormat::HqE8_2b),
+        (PrefillDenseActivations::Fp8, KvFormat::HqE8_2b),
+    ] {
+        let Some(load) = held(activations, kv_format, &tokens) else { return };
+        loads.push((format!("{activations:?} activations, {kv_format:?} KV"), load));
+    }
     let mut failures = Vec::new();
     let mut controlled = 0;
-    for ((name, _, on_grid), (control, measured)) in cuts().iter().skip(1).zip(bf16.iter().zip(&fp8)) {
+    for (i, (name, _, on_grid)) in cuts().iter().skip(1).enumerate() {
         if !on_grid {
             continue;
         }
-        if *control == (true, true) {
-            controlled += 1;
-            if *measured != (true, true) {
-                failures.push(format!("{name}: the BF16 load holds the bits, the FP8 one moves them ({measured:?})"));
+        if bf16[i] != (true, true) {
+            failures.push(format!("{name}: the BF16 load on BF16 KV moves the bits ({:?})", bf16[i]));
+            continue;
+        }
+        controlled += 1;
+        for (load, measured) in &loads {
+            if measured[i] != (true, true) {
+                failures.push(format!("{name}: the BF16 load on BF16 KV holds the bits, {load} moves them ({:?})", measured[i]));
             }
         }
     }

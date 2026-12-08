@@ -23,6 +23,8 @@
 #include "ops/kernel/hq_codec.cuh"
 #include "ops/kernel/paged_kv_address.cuh"
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
 
 namespace ignis::flash_next::sparse {
@@ -502,6 +504,93 @@ __global__ void __launch_bounds__(kThreads) staged_attend_kernel(AttendArgs a) {
   write_out<kGroup>(sm, a, o, row, kvh, split, warp, lane);
 }
 
+// stage_rows on PromptRows: an offset of -2 or less names own row -2 - r, from `own`.
+__device__ __forceinline__ void stage_prompt_rows(__nv_bfloat16 *dst, const __nv_bfloat16 *src,
+                                                  const __nv_bfloat16 *own, const int64_t *rows, int tid) {
+#pragma unroll
+  for (int i = 0; i < kTileTokens * (kHeadDim / 8) / kThreads; ++i) {
+    const int c = tid + i * kThreads;
+    const int t = c / (kHeadDim / 8), part = c % (kHeadDim / 8);
+    const int64_t r = rows[t];
+    const __nv_bfloat16 *from = r >= 0    ? src + r * kHeadDim + part * 8
+                                : r <= -2 ? own + (-2 - r) * kHeadDim + part * 8
+                                          : src;
+    cp_async16(&dst[t * kPitch + part * 8], from, r != -1);
+  }
+}
+
+// GitHub #891: the Staged walk on PromptRows (qsa_sparse.h), one lane, one split: row `row`, at
+// position q = first + row, gathers key pos from the own rows when pos == q, the window rows when pos
+// is within kGqaHqRecentKeys before q, else the far rows; with `dense`, its list is every position up
+// to q. staged_attend_kernel's steps in its order, on the same helpers: only the rows it gathers differ.
+template <int32_t kGroup>
+__global__ void __launch_bounds__(kThreads) staged_prompt_attend_kernel(AttendArgs a, PromptRows p, bool dense) {
+  __shared__ __align__(16) StagedSmem sm;
+  const int split = blockIdx.x, kvh = blockIdx.y, row = blockIdx.z;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  constexpr int32_t kRecent = static_cast<int32_t>(ninfer::ops::kGqaHqRecentKeys);
+  const int32_t first = p.positions[0];
+  const int32_t at = first + row;
+  const int32_t window_first = max(0, first - kRecent);
+  const int32_t count = dense ? at + 1 : a.counts[row];
+  const int32_t begin = split * a.chunk;
+  const int32_t end = min(count, begin + a.chunk);
+  const int32_t kv_heads = a.kv.kv_heads;
+
+  stage_q<kGroup>(sm, a.q + (static_cast<size_t>(row) * a.q_heads + kvh * kGroup) * kHeadDim, tid);
+  const int32_t *list = dense ? nullptr : a.list + static_cast<size_t>(row) * a.width;
+  const auto entry = [&](int32_t i) { return i < end ? (dense ? i : list[i]) : -1; };
+  // The row of key `pos` over kHeadDim: the far or window rows' offset, or an own row's -2 - offset.
+  const auto row_of = [&](int32_t pos) -> int64_t {
+    if (pos < 0) return -1;
+    if (pos == at) return -2 - (static_cast<int64_t>(pos - first) * kv_heads + kvh);
+    const int64_t r = pos >= at - kRecent ? static_cast<int64_t>(p.window_row) + (pos - window_first) : pos;
+    return r * kv_heads + kvh;
+  };
+  int32_t ahead = -1;  // warp 0, lane t: token t of the tile after the next one's offsets are written
+  if (warp == 0) {
+    const int32_t pos = entry(begin + lane);
+    ahead = entry(begin + kTileTokens + lane);
+    sm.rows[0][lane] = row_of(pos);
+  }
+  __syncthreads();
+  uint32_t qf[kHeadDim / 16][4];
+  q_fragments(qf, sm.k, lane);
+  __syncthreads();  // Q is in registers: the K buffer takes the tiles
+
+  const int32_t tiles = end > begin ? (end - begin + kTileTokens - 1) / kTileTokens : 0;
+  if (tiles > 0) stage_prompt_rows(sm.k, p.k, p.own_k, sm.rows[0], tid);
+  cp_async_commit();
+  if (tiles > 0) stage_prompt_rows(sm.v, p.v, p.own_v, sm.rows[0], tid);
+  cp_async_commit();
+
+  float o[8][4];
+#pragma unroll
+  for (int nt = 0; nt < 8; ++nt) o[nt][0] = o[nt][1] = o[nt][2] = o[nt][3] = 0.0F;
+  const float scale = kLog2e / sqrtf(static_cast<float>(kHeadDim));
+  for (int32_t j = 0; j < tiles; ++j) {
+    const int32_t t0 = begin + j * kTileTokens;
+    const int32_t pos_next = ahead;
+    if (warp == 0) ahead = entry(t0 + 2 * kTileTokens + lane);
+    cp_async_wait<1>();  // tile j's K is in (its V may still be coming)
+    __syncthreads();
+    tile_scores(sm, qf, t0, end, scale, warp, lane);
+    if (warp == 0) sm.rows[(j + 1) & 1][lane] = row_of(pos_next);
+    __syncthreads();  // every warp is past tile j's K; S and tile j + 1's offsets are visible
+    if (j + 1 < tiles) stage_prompt_rows(sm.k, p.k, p.own_k, sm.rows[(j + 1) & 1], tid);
+    cp_async_commit();
+    tile_softmax(sm, tid);
+    cp_async_wait<1>();  // tile j's V is in (tile j + 1's K may still be coming)
+    __syncthreads();
+    tile_pv(sm, o, warp, lane);
+    __syncthreads();  // every warp is past tile j's V and P
+    if (j + 1 < tiles) stage_prompt_rows(sm.v, p.v, p.own_v, sm.rows[(j + 1) & 1], tid);
+    cp_async_commit();
+  }
+  cp_async_wait<0>();
+  write_out<kGroup>(sm, a, o, row, kvh, split, warp, lane);
+}
+
 // With `gate`, the output gate of qsa.cu's gate_kernel on the combined value: the same two
 // roundings, so the same bits as combining, then gating in a launch of its own.
 template <int32_t kGroup>
@@ -658,6 +747,100 @@ __global__ void __launch_bounds__(kHqThreads) hq_rows_kernel(HqArgs a) {
   }
 }
 
+// GitHub #891: PromptRows (qsa_sparse.h) of a prefill call of one lane, hq_rows_kernel's eight lanes a
+// (position, KV head, role) on its sources. kWindow, before the append: the window rows, the call's own
+// rows bound for the ring's round trip (hq_rows_kernel's ring rows), an earlier call's from the side
+// planes where it is a sink or its ring bit is set, else from the codec. Else, after the append: the
+// far rows (no row of the call reads a later one as far), a sink from the side planes, every other
+// from the codec.
+template <bool kWindow>
+__global__ void __launch_bounds__(kHqThreads) prompt_rows_kernel(HqArgs a, int32_t window_row) {
+  using namespace ninfer::ops;
+  __shared__ __align__(16) __nv_bfloat16 staged[kHqUnits][kHqHeadDim];
+  __shared__ __align__(16) std::uint16_t symbols[kHqUnits][kHqHeadDim];
+  __shared__ std::int8_t signs[kHqHeadDim];
+  __shared__ int how[kHqUnits];  // 0 none, 1 a rotated row, 2 a plain row bound for the ring's round trip
+  __shared__ __nv_bfloat16 *dsts[kHqUnits];
+  hq_engine_signs_fill(signs);
+  __syncthreads();
+
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int u = tid >> 3, lane8 = tid & 7;
+  const int32_t kvh2 = a.hq.kv_heads * 2;
+  const int32_t unit = static_cast<int32_t>(blockIdx.x) * kHqUnits + u;
+  const int32_t head = (unit % kvh2) >> 1;
+  const bool role_v = (unit & 1) != 0;
+  const int32_t first = a.positions[0];
+  const int32_t end = first + a.tokens;
+  const int32_t slot = a.slots[0];
+  const int32_t from = kWindow ? max(0, first - static_cast<int32_t>(kGqaHqRecentKeys)) : 0;
+  const int32_t last = kWindow ? end : end - static_cast<int32_t>(kGqaHqRecentKeys);
+  const int32_t pos = from + unit / kvh2;
+  int kind = 0;
+  __nv_bfloat16 *dst = nullptr;
+  if (pos < last) {
+    dst = (role_v ? a.v : a.k) +
+          ((static_cast<size_t>(kWindow ? window_row : 0) + (pos - from)) * a.hq.kv_heads + head) * kHqHeadDim;
+    const bool own = kWindow && pos >= first;
+    const bool side =
+        !own && a.hq.residual_k != nullptr &&
+        (pos < static_cast<int32_t>(kGqaHqSinkKeys) ||
+         (kWindow && hq_ring_slot_valid(a.hq.ring_valid == nullptr
+                                            ? nullptr
+                                            : a.hq.ring_valid + static_cast<size_t>(slot) * (kGqaHqRecentKeys / 32),
+                                        pos)));
+    if (own) {
+      const __nv_bfloat16 *src = (role_v ? a.hq.fresh_v : a.hq.fresh_k) +
+                                 (static_cast<size_t>(pos - first) * a.hq.kv_heads + head) * kHqHeadDim;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        reinterpret_cast<uint4 *>(staged[u])[lane8 * 4 + j] = reinterpret_cast<const uint4 *>(src)[lane8 * 4 + j];
+      }
+      kind = 2;
+    } else if (side) {
+      const int32_t side_row = pos < static_cast<int32_t>(kGqaHqSinkKeys)
+                                   ? pos
+                                   : static_cast<int32_t>(kGqaHqSinkKeys) +
+                                         (pos & (static_cast<int32_t>(kGqaHqRecentKeys) - 1));
+      const __nv_bfloat16 *src =
+          (role_v ? a.hq.residual_v : a.hq.residual_k) +
+          ((static_cast<size_t>(slot) * (kGqaHqSinkKeys + kGqaHqRecentKeys) + side_row) * a.hq.kv_heads + head) *
+              kHqHeadDim;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        reinterpret_cast<uint4 *>(staged[u])[lane8 * 4 + j] = reinterpret_cast<const uint4 *>(src)[lane8 * 4 + j];
+      }
+      kind = 1;
+    } else {
+      const int32_t page =
+          a.hq.block_tables[static_cast<size_t>(slot) * a.hq.logical_pages + (pos >> kPagedKVPageShift)];
+      const size_t row_at =
+          (static_cast<size_t>(page) * a.hq.kv_heads + head) * kPagedKVPageSize + (pos & kPagedKVPageMask);
+      hq_decode_row_group((role_v ? a.hq.v_codes : a.hq.k_codes) + row_at * kHqRowBudgetBytes,
+                          (role_v ? a.hq.v_meta : a.hq.k_meta) + row_at * kHqMetaBytes, staged[u], lane8, 0,
+                          hq_dither_row_seed(head, pos, role_v), symbols[u]);
+      kind = 1;
+    }
+  }
+  if (lane8 == 0) {
+    how[u] = kind;
+    dsts[u] = dst;
+  }
+  __syncwarp();
+  // Each warp un-rotates its own four units' staged rows, a plain one after the append's store.
+  for (int q = 0; q < 4; ++q) {
+    const int w = warp * 4 + q;
+    if (how[w] == 0) continue;
+    if (how[w] == 2) hq_store_rotated_row_warp(staged[w], signs, staged[w]);
+    float reg[8];
+#pragma unroll
+    for (int s = 0; s < 8; ++s) reg[s] = __bfloat162float(staged[w][s * 32 + lane]);
+    hq_ifwht256_sign(reg, signs, 0, lane);
+#pragma unroll
+    for (int s = 0; s < 8; ++s) dsts[w][s * 32 + lane] = __float2bfloat16_rn(reg[s]);
+  }
+}
+
 
 Status launched(const char *what) { return cudaPeekAtLastError() == cudaSuccess ? nullptr : what; }
 
@@ -683,11 +866,13 @@ Status check_geometry(const Geometry &g) {
   return nullptr;
 }
 
-// Qwen4-35B-A3B's rows split as one-row calls up to kOneRowSplitRows rows and in launches past them;
-// Flash-Next's split follows the rows until #826 (its bits move with the split).
+// Qwen4-35B-A3B's rows split as one-row calls up to kOneRowSplitRows rows and in launches past them,
+// and a wider call's rows one split each (GitHub #891); Flash-Next's split follows the rows until #826
+// (its bits move with the split).
 int32_t splits_for(const Geometry &g, int32_t rows, int32_t launch_rows) {
-  return splits_of(rows, g.kv_heads, g.selection_width(),
-                   g.q_heads == kQwen4Heads.q_heads && (rows <= kOneRowSplitRows || launch_rows > 0));
+  const bool qwen4 = g.q_heads == kQwen4Heads.q_heads;
+  if (qwen4 && rows > kOneRowSplitRows && launch_rows == 0) return 1;
+  return splits_of(rows, g.kv_heads, g.selection_width(), qwen4 && (rows <= kOneRowSplitRows || launch_rows > 0));
 }
 
 std::size_t partial_bytes(const Geometry &g, int32_t rows, int32_t launch_rows) {
@@ -810,7 +995,7 @@ std::size_t scratch_bytes(const Geometry &g, int32_t kv_format, int32_t rows, in
   const auto align = [](std::size_t v) { return (v + 255) / 256 * 256; };
   std::size_t bytes = align(partial_bytes(g, rows));
   if (kv_format == IGNIS_KV_FORMAT_HQ_E8_2B) {
-    bytes += 2 * align(tokens == 1 ? listed_hq_bytes(g, rows) : visible_hq_bytes(g, max_visible));
+    bytes += 2 * align(tokens == 1 ? listed_hq_bytes(g, rows) : prompt_hq_bytes(g, rows, max_visible));
   }
   return bytes;
 }
@@ -847,6 +1032,81 @@ Status decode_visible_hq(const Geometry &g, const HqSource &hq, const Batch &bat
   if (const Status st = launched("sparse attention: hq visible rows launch failed")) return st;
   *out = KvSource{k, v, nullptr, 0, g.kv_heads, KvSource::Mode::ByPosition};
   return nullptr;
+}
+
+namespace {
+
+constexpr int32_t kRecentKeys = static_cast<int32_t>(ninfer::ops::kGqaHqRecentKeys);
+std::atomic<bool> g_prompt_reads_as_decode{true};
+
+}  // namespace
+
+bool prompt_reads_as_decode(const Geometry &g, bool residual_window, const Batch &batch) {
+  return g.q_heads == kQwen4Heads.q_heads && residual_window && batch.lanes == 1 && batch.tokens > 1 &&
+         batch.verify == nullptr && g_prompt_reads_as_decode.load(std::memory_order_relaxed);
+}
+
+void set_prompt_reads_as_decode(bool on) { g_prompt_reads_as_decode.store(on, std::memory_order_relaxed); }
+
+std::size_t prompt_hq_bytes(const Geometry &g, int32_t rows, int32_t max_visible) {
+  if (g.q_heads != kQwen4Heads.q_heads) return visible_hq_bytes(g, max_visible);
+  return visible_hq_bytes(g, std::max(max_visible - kRecentKeys, 0) + kRecentKeys + rows);
+}
+
+Status decode_prompt_window_hq(const Geometry &g, const HqSource &hq, const Batch &batch, __nv_bfloat16 *k,
+                               __nv_bfloat16 *v, PromptRows *out, cudaStream_t stream) {
+  if (const Status st = check_hq(g, hq)) return st;
+  if (g.q_heads != kQwen4Heads.q_heads) return "sparse attention: the prompt rows are Qwen4-35B-A3B's";
+  if (batch.lanes != 1 || batch.tokens <= 0) return "sparse attention: the prompt rows serve one prefill lane";
+  if (hq.fresh_k == nullptr || hq.residual_k == nullptr || hq.ring_valid == nullptr) {
+    return "sparse attention: the prompt rows need the call's rows and the residual window";
+  }
+  const int32_t window_row = std::max(batch.max_visible - kRecentKeys, 0);
+  const int64_t units = static_cast<int64_t>(kRecentKeys + batch.tokens) * g.kv_heads * 2;
+  prompt_rows_kernel<true><<<static_cast<unsigned>((units + kHqUnits - 1) / kHqUnits), kHqThreads, 0, stream>>>(
+      hq_args(hq, batch, k, v), window_row);
+  if (const Status st = launched("sparse attention: hq prompt window rows launch failed")) return st;
+  *out = PromptRows{k, v, hq.fresh_k, hq.fresh_v, batch.positions, window_row};
+  return nullptr;
+}
+
+Status decode_prompt_far_hq(const Geometry &g, const HqSource &hq, const Batch &batch, const PromptRows &rows,
+                            cudaStream_t stream) {
+  if (const Status st = check_hq(g, hq)) return st;
+  if (g.q_heads != kQwen4Heads.q_heads) return "sparse attention: the prompt rows are Qwen4-35B-A3B's";
+  if (batch.lanes != 1) return "sparse attention: the prompt rows serve one prefill lane";
+  if (rows.window_row <= 0) return nullptr;  // no row of the call reads a far key
+  const int64_t units = static_cast<int64_t>(rows.window_row) * g.kv_heads * 2;
+  prompt_rows_kernel<false><<<static_cast<unsigned>((units + kHqUnits - 1) / kHqUnits), kHqThreads, 0, stream>>>(
+      hq_args(hq, batch, rows.k, rows.v), 0);
+  return launched("sparse attention: hq prompt far rows launch failed");
+}
+
+Status attend_prompt(const Geometry &g, const PromptRows &rows, const Batch &batch, const __nv_bfloat16 *q,
+                     const Selection &selection, __nv_bfloat16 *out, cudaStream_t stream) {
+  if (const Status st = check_geometry(g)) return st;
+  if (g.q_heads != kQwen4Heads.q_heads) return "sparse attention: the prompt rows are Qwen4-35B-A3B's";
+  if (batch.lanes != 1) return "sparse attention: the prompt rows serve one prefill lane";
+  const int32_t n = batch.rows();
+  if (n <= 0) return nullptr;
+  const int32_t width = g.selection_width();
+  if (selection.dense && batch.max_visible > width) {
+    return "sparse attention: a dense prompt call is at most selection_width() visible tokens";
+  }
+  AttendArgs a{};
+  a.kv = KvSource{rows.k, rows.v, nullptr, 0, g.kv_heads, KvSource::Mode::ByPosition};
+  a.slots = batch.slots;
+  a.tokens = batch.tokens;
+  a.q_heads = g.q_heads;
+  a.q = q;
+  a.list = selection.tokens;
+  a.counts = selection.counts;
+  a.width = width;
+  a.splits = 1;
+  a.chunk = (width + kTileTokens - 1) / kTileTokens * kTileTokens;
+  a.out = out;
+  staged_prompt_attend_kernel<kQwen4Group><<<dim3(1, g.kv_heads, n), kThreads, 0, stream>>>(a, rows, selection.dense);
+  return launched("sparse attention: prompt attend launch failed");
 }
 
 }  // namespace ignis::flash_next::sparse
