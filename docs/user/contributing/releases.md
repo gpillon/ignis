@@ -228,14 +228,18 @@ for each part, and the small image's patch count. It records no speed and no
 description of the machine.
 
 The user guide follows the release. `.github/workflows/docs.yml` builds the
-site from the tag and publishes it once the release run has ended, and again
-whenever the release is edited. The guide's Changelog section is read from the
-release notes, so the notes written with `gh release edit` after publishing are
-what its page for the release shows (ADR 0066). The guide and the README mark
-what was merged ahead of the release with "from" and its version ("from
-X.Y.Z"): the version-bump commit of the final `X.Y.Z` removes the markings
-of the version it releases, never an alpha's or a beta's
-(`docs/agents/user-docs.md`).
+site from the tag and publishes it once the release run has ended, and,
+from 0.12.0, again whenever the release is edited. The edit's run is on the
+tag, and a deployment from a run on a tag of a commit already deployed left
+the guide as it was (#902), so that run builds and starts a run on `main`
+that deploys the tag. 0.11.3's tag holds the earlier workflow: its edited
+notes reach the guide by `gh workflow run docs.yml --ref main -f tag=v0.11.3`.
+The guide's Changelog section is read from the release notes, so the notes
+written with `gh release edit` after publishing are what its page for the
+release shows (ADR 0066). The guide and the README mark what was merged ahead
+of the release with "from" and its version ("from X.Y.Z"): the version-bump
+commit of the final `X.Y.Z` removes the markings of the version it releases,
+never an alpha's or a beta's (`docs/agents/user-docs.md`).
 
 CI cannot run the GPU profile: no runner has an NVIDIA card. Correctness on
 the card stays on the development machine (`docs/agents/testing.md`).

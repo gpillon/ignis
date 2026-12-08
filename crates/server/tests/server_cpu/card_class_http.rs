@@ -76,7 +76,7 @@ const TWELVE_ARTIFACT: &str = "qwen3_8_27b_trellis_ig28-v2.ninfer";
 const ABLITERATED_12G: &str = "qwen3.8-27b-abliterated-12g";
 /// Qwen4-35B-A3B's served id (GitHub #808): a 32 GB Blackwell entry, as
 /// Flash-Next's, that no entry answers for on a smaller or an older card.
-const QWEN4: &str = "qwen4-35b-a3b";
+const QWEN4: &str = "qwen4-35b-a3b-trellis-3bpw";
 /// The catalog's CPU models: the three speech entries and the diarizer.
 const CPU_MODELS: [&str; 4] = ["qwen3-asr-1.7b", "qwen3-asr-1.7b-q8", "qwen3-asr-0.6b", "nemotron-3-diarization"];
 

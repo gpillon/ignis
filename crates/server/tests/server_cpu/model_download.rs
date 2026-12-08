@@ -82,6 +82,7 @@ fn entry() -> CatalogEntry {
         kind: None,
         // Listed large first: the fetch order is the transfer's, not the list's.
         files: vec![pinned(ARTIFACT, &artifact_bytes()), pinned(SIDECAR, SIDECAR_BODY)],
+        default: false,
         layer: CatalogLayer::Operator,
     }
 }

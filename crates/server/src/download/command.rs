@@ -317,18 +317,20 @@ pub fn list_rows(
 /// that cannot load one of the entries is refused too: name the ids it loads.
 /// No card read refuses nothing. Each entry once, in the order named.
 pub fn entries_to_fetch(catalog: &Catalog, ids: &[String], all: bool, configured: &str, card: Option<&CardReading>) -> Result<Vec<CatalogEntry>, String> {
-    let named: Vec<&CatalogEntry> = match (all, ids) {
-        (true, []) => catalog.entries().iter().collect(),
+    // Each name as the catalog matches it: an entry's id, or a family's name
+    // (`qwen4-35b-a3b`), which the card's default entry answers to.
+    let named: Vec<&str> = match (all, ids) {
+        (true, []) => catalog.ids(),
         (true, _) => return Err("`model download --all` fetches every entry: name ids or `--all`, not both".to_owned()),
-        (false, []) => vec![catalog_entry(catalog, configured)?],
-        (false, ids) => ids.iter().map(|id| catalog_entry(catalog, id)).collect::<Result<_, _>>()?,
+        (false, []) => vec![catalog_name(catalog, configured)?],
+        (false, ids) => ids.iter().map(|id| catalog_name(catalog, id)).collect::<Result<_, _>>()?,
     };
     let mut entries: Vec<CatalogEntry> = Vec::new();
     let mut refused: Vec<String> = Vec::new();
-    for entry in named {
-        match catalog.answering(&entry.id, card) {
+    for name in named {
+        match catalog.answering(name, card) {
             Ok(fetched) => {
-                let fetched = fetched.unwrap_or(entry);
+                let Some(fetched) = fetched.or_else(|| catalog.entry(name)) else { continue };
                 if !entries.iter().any(|earlier| earlier.id == fetched.id) {
                     entries.push(fetched.clone());
                 }
@@ -342,9 +344,17 @@ pub fn entries_to_fetch(catalog: &Catalog, ids: &[String], all: bool, configured
     Ok(entries)
 }
 
-/// The entry `id` names, or why it names none.
-fn catalog_entry<'a>(catalog: &'a Catalog, id: &str) -> Result<&'a CatalogEntry, String> {
-    catalog.entry(id).ok_or_else(|| format!("`{id}` is not in the catalog (the ids are {})", catalog.ids().join(", ")))
+/// The catalog's own spelling of the id `id` names: an entry's, matched
+/// case-insensitively, or a family's name some entry answers to; or why it
+/// names none.
+fn catalog_name<'a>(catalog: &'a Catalog, id: &'a str) -> Result<&'a str, String> {
+    if let Some(entry) = catalog.entry(id) {
+        return Ok(entry.id.as_str());
+    }
+    if catalog.is_family_name(id.trim()) {
+        return Ok(id.trim());
+    }
+    Err(format!("`{id}` is not in the catalog (the ids are {})", catalog.ids().join(", ")))
 }
 
 /// The rows as `model list` prints them, each marked available or not on
@@ -615,7 +625,7 @@ mod tests {
                 ("swift-1.5-27b-16g", OnDisk::Absent, None),
                 ("qwen3.8-27b-12g", OnDisk::Absent, None),
                 ("qwen3.8-27b-abliterated-12g", OnDisk::Absent, None),
-                ("qwen4-35b-a3b", OnDisk::Absent, None),
+                ("qwen4-35b-a3b-trellis-3bpw", OnDisk::Absent, None),
                 ("qwen3-asr-1.7b", OnDisk::Absent, None),
                 ("qwen3-asr-1.7b-q8", OnDisk::Absent, None),
                 ("qwen3-asr-0.6b", OnDisk::Absent, None),
@@ -776,6 +786,22 @@ mod tests {
         assert!(fetched(&catalog, &["acme-nothing"], false, sixteen).unwrap_err().contains("not in the catalog"));
     }
 
+    /// Spec #842: `model download qwen4-35b-a3b`, the family's name, fetches
+    /// the card's default entry, the same file as naming its id does, and is
+    /// refused on a card that loads none of the family's entries, as before.
+    #[test]
+    fn a_download_naming_the_family_fetches_the_default_entry() {
+        let catalog = super::super::catalog::testing::built_in();
+        let id = "qwen4-35b-a3b-trellis-3bpw".to_owned();
+        let pro = on(CardClass::Gb96);
+        for card in [Some(&crate::config::profile::testing::rtx_5090()), Some(&pro), None] {
+            assert_eq!(fetched(&catalog, &["qwen4-35b-a3b"], false, card), Ok(vec![id.clone()]), "{card:?}");
+            assert_eq!(fetched(&catalog, &["qwen4-35b-a3b", &id], false, card), Ok(vec![id.clone()]), "once: {card:?}");
+        }
+        let err = fetched(&catalog, &["qwen4-35b-a3b"], false, Some(&rtx_3090())).unwrap_err();
+        assert!(err.starts_with("nothing fetched") && err.contains("qwen4-35b-a3b needs"), "{err}");
+    }
+
     /// Spec #474 on an RTX 3090 (24 GiB, 8.6): `model download qwen3.8-27b`
     /// fetches the 16 GB entry, and so does the configured model, and
     /// `swift-1.5-27b` Swift's 16 GB build (GitHub #529), while a
@@ -874,7 +900,7 @@ mod tests {
             let line = lines.iter().find(|line| line.split_whitespace().next() == Some(id)).unwrap_or_else(|| panic!("{id}: {text}"));
             line.split_whitespace().rev().nth(1).unwrap()
         };
-        for id in ["qwen3.8-27b", "qwen3.8-flash-next", "ignis-image-2.1-turbo", "swift-1.5-27b", "qwen4-35b-a3b"] {
+        for id in ["qwen3.8-27b", "qwen3.8-flash-next", "ignis-image-2.1-turbo", "swift-1.5-27b", "qwen4-35b-a3b-trellis-3bpw"] {
             assert_eq!(available(id), "no", "{id}: {text}");
         }
         for id in ["qwen3.8-27b-16g", "qwen3.8-27b-abliterated-16g", "swift-1.5-27b-16g", "qwen3-asr-1.7b", "nemotron-3-diarization"] {

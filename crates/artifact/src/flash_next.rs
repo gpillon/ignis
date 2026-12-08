@@ -24,7 +24,7 @@
 //! tensors and the frontend stay in host memory. An object the inventory
 //! does not name fails the bind (ADR 0002).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::binder::{Binder, MaterializationPlan, ObjectHandle};
@@ -138,6 +138,24 @@ impl TrellisK {
     pub fn from_format(format: NumericFormat) -> Option<Self> {
         let k2 = format.trellis_k2()?;
         TrellisK::from_k2(u8::try_from(k2).ok()?).ok()
+    }
+}
+
+/// The encoding a file's routed experts are stored in: trellis at one of its
+/// K, or NVFP4. Read from the file, never configured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExpertFormat {
+    Trellis(TrellisK),
+    Nvfp4,
+}
+
+impl ExpertFormat {
+    /// The trellis K, `None` for a format that is not trellis.
+    pub fn trellis_k(self) -> Option<TrellisK> {
+        match self {
+            ExpertFormat::Trellis(k) => Some(k),
+            ExpertFormat::Nvfp4 => None,
+        }
     }
 }
 
@@ -652,9 +670,9 @@ pub struct ExpertRecord {
     pub handle: ObjectHandle,
     /// Absolute file offset (4096-aligned: one direct read moves it).
     pub file_offset: u64,
-    /// Stored bytes: its K class's size.
+    /// Stored bytes: its class's size.
     pub bytes: u64,
-    pub k: TrellisK,
+    pub format: ExpertFormat,
     /// Offset in the expert pool (pinned host RAM) the plan lays out.
     pub pool_offset: u64,
 }
@@ -701,12 +719,12 @@ impl ExpertIndex {
         Some((start, end - start))
     }
 
-    /// How many projections each K class holds.
-    pub fn class_counts(&self) -> BTreeMap<(Projection, TrellisK), usize> {
-        let mut counts = BTreeMap::new();
+    /// How many projections each class (projection and format) holds.
+    pub fn class_counts(&self) -> HashMap<(Projection, ExpertFormat), usize> {
+        let mut counts = HashMap::new();
         for (at, record) in self.records.iter().enumerate() {
             let projection = Projection::ALL[at % 2];
-            *counts.entry((projection, record.k)).or_insert(0) += 1;
+            *counts.entry((projection, record.format)).or_insert(0) += 1;
         }
         counts
     }
@@ -796,7 +814,7 @@ pub fn bind_as(reader: &Reader, model_id: &str, geometry: &FlashNextGeometry) ->
                     handle,
                     file_offset: span.absolute_offset,
                     bytes: span.data.len() as u64,
-                    k: TrellisK::from_format(format).expect("a trellis format"),
+                    format: ExpertFormat::Trellis(TrellisK::from_format(format).expect("a trellis format")),
                     pool_offset,
                 });
             }
@@ -910,7 +928,7 @@ mod tests {
                 for projection in Projection::ALL {
                     let record = index.get(layer, expert as usize, projection).unwrap();
                     let k = fixture_k(layer, expert, projection);
-                    assert_eq!(record.k, k);
+                    assert_eq!(record.format, ExpertFormat::Trellis(k));
                     assert_eq!(record.bytes, class_bytes(projection, k));
                     assert_eq!(record.file_offset % 4096, 0, "one direct read moves it");
                     let start = record.file_offset as usize;

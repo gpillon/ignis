@@ -172,10 +172,13 @@ pub fn artifact_source(
 /// [`artifact_source`] matches `model`, case-insensitively. A start naming its
 /// artifact never comes here: that path is the operator's word.
 pub fn start_model(catalog: &Catalog, model: &str, card: Option<&crate::config::profile::CardReading>) -> Result<String, CardRefusal> {
-    let Some(own) = catalog.entry(model) else {
+    // A family's name (`qwen4-35b-a3b`) has no entry: the entries answering to
+    // it do, the card's default among them (spec #842).
+    let requested = catalog.entry(model).map_or(model.trim(), |own| own.id.as_str());
+    if catalog.entry(model).is_none() && !catalog.is_family_name(requested) {
         return Ok(model.to_owned());
-    };
-    Ok(catalog.answering(&own.id, card)?.map_or_else(|| model.to_owned(), |serving| serving.id.clone()))
+    }
+    Ok(catalog.answering(requested, card)?.map_or_else(|| model.to_owned(), |serving| serving.id.clone()))
 }
 
 /// The start options a start runs with once [`start_model`] has said which
@@ -777,7 +780,7 @@ mod tests {
     fn a_start_naming_qwen4_35b_a3b_loads_its_ignis_file_from_the_download_path() {
         use ignis_artifact::ignis::pack::{repack, Layout, Repack};
         let catalog = catalog::testing::built_in();
-        let entry = catalog.entry("qwen4-35b-a3b").expect("built in");
+        let entry = catalog.entry("qwen4-35b-a3b-trellis-3bpw").expect("built in");
         let converted = crate::load::tests::qwen4_artifact("start-from-catalog");
         let dir = converted.0.parent().unwrap().join("models");
         std::fs::create_dir(&dir).unwrap();
@@ -788,14 +791,17 @@ mod tests {
         let dir_text = dir.display().to_string();
         let options = start_config_with(&["--model-id", "qwen4-35b-a3b", "--profile", "none", "--download-path", &dir_text], crate::config::profile::RTX_5090_TOTAL_BYTES);
         let served = start_model(&catalog, &options.model, options.card()).unwrap();
-        assert_eq!(served, "qwen4-35b-a3b");
+        assert_eq!(served, "qwen4-35b-a3b-trellis-3bpw", "the family's name is served by the card's default entry");
         let mut named = settings(&served, &options.model_download_path);
         named.catalog = &catalog;
         let ArtifactSource::Use(path) = artifact_source(&named, |path| path.exists(), never_asked) else { panic!("on disk") };
         assert_eq!(path, file);
         let options = served_start_options(options.clone(), &served, Some(&path), &catalog, options.card(), &|_| panic!("its own entry")).unwrap();
         let prepared = crate::load::prepare_model(&options, &path).unwrap_or_else(|refused| panic!("{refused}"));
-        assert_eq!((prepared.family, prepared.model.as_str()), (ModelFamily::Qwen4_35bA3b, "qwen4-35b-a3b"));
+        assert_eq!((prepared.family, prepared.model.as_str()), (ModelFamily::Qwen4_35bA3b, "qwen4-35b-a3b-trellis-3bpw"));
+        // The file a start under the old name found is the one the new id finds: nothing is fetched again.
+        let by_id = start_config_with(&["--model-id", "qwen4-35b-a3b-trellis-3bpw", "--profile", "none", "--download-path", &dir_text], crate::config::profile::RTX_5090_TOTAL_BYTES);
+        assert_eq!(start_model(&catalog, &by_id.model, by_id.card()).unwrap(), served);
 
         let options = start_config_with(&["--download-path", &dir_text], crate::config::profile::RTX_5090_TOTAL_BYTES);
         let served = start_model(&catalog, &options.model, options.card()).unwrap();
