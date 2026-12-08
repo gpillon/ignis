@@ -216,6 +216,7 @@ measured crates/core/tests/kv_format_leaf_agreement.rs           1s
 measured crates/core/tests/kv_format_pool_gpu.rs                 1s
 measured crates/core/tests/model_load_gpu.rs                     9s
 measured crates/core/tests/moe_artifact_gpu.rs                   7s
+measured crates/core/tests/moe_nvfp4_gpu.rs                      9s
 measured crates/core/tests/moe_ops_gpu.rs                        1s
 measured crates/core/tests/mtp_head_gpu.rs                       70s
 measured crates/core/tests/mtp_replay_seams_gpu.rs               33s
@@ -377,6 +378,7 @@ quick crates/core/tests/kv_format_leaf_agreement.rs hq seq
 quick crates/core/tests/kv_format_pool_gpu.rs hq seq load
 quick crates/core/tests/model_load_gpu.rs load artifact
 quick crates/core/tests/moe_artifact_gpu.rs moe fn artifact
+quick crates/core/tests/moe_nvfp4_gpu.rs moe fn
 quick crates/core/tests/moe_ops_gpu.rs moe
 quick crates/core/tests/mtp_head_gpu.rs mtp
 quick crates/core/tests/mtp_replay_seams_gpu.rs mtp rounds
