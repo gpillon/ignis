@@ -1,7 +1,9 @@
 //! Qwen4-35B-A3B's DFlash2 drafter on the card (GitHub #813), on the real
 //! artifacts: the trellis main container and the drafter's container beside
 //! it (`tools/27b-nvfp4-converter/convert.py drafter`, then
-//! `ignis-artifact-pack --family dflash2`).
+//! `ignis-artifact-pack --family dflash2`), or, under
+//! `IGNIS_TEST_QWEN4_EXPERTS=nvfp4` (GitHub #847), the file whose routed
+//! experts are NVFP4, its drafter a part of the file (GitHub #851).
 //!
 //! - The drafter loads beside its model and takes on the device the bytes
 //!   its load says.
@@ -13,24 +15,18 @@
 //! CI cannot have the artifacts (26.6 GB and 0.22 GB). Machine-local, explicit
 //! GPU profile (ADR 0006), the non-default `residual-tap` feature:
 //! `cargo test -p ignis-core --features cuda,residual-tap --test qwen4_dflash2_gpu -- --ignored`.
-//! The directory is the one `IGNIS_QWEN4_DIR` names.
+//! The directory is the one `IGNIS_QWEN4_DIR` names, and the NVFP4 file's the
+//! one `IGNIS_QWEN4_NVFP4_DIR` names.
 
 #![cfg(all(feature = "cuda", feature = "residual-tap"))]
 
-use std::path::PathBuf;
-
 use ignis_artifact::flash_next::{dflash2, FlashNextGeometry};
-use ignis_artifact::packer::QWEN4_35B_A3B_ARTIFACT_FILE_NAME;
 use ignis_artifact::Reader;
-use ignis_core::flash_next::{EngineOptions, FlashNextEngine};
+use ignis_core::flash_next::{qwen4_test_artifact, qwen4_test_options, EngineOptions, FlashNextEngine};
 use ignis_core::flash_next_dflash2::Dflash2Drafter;
 use ignis_core::gpu_profile;
 
 const CHUNK: usize = 256;
-
-fn model_dir() -> PathBuf {
-    ignis_core::flash_next::qwen4_dir()
-}
 
 /// A deterministic prompt of ordinary token ids (the low vocab is text).
 fn prompt(len: usize) -> Vec<u32> {
@@ -40,7 +36,7 @@ fn prompt(len: usize) -> Vec<u32> {
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifacts"]
 fn the_drafter_loads_beside_its_model_and_takes_the_bytes_it_says() {
-    let main_path = model_dir().join(QWEN4_35B_A3B_ARTIFACT_FILE_NAME);
+    let main_path = qwen4_test_artifact();
     let main = Reader::open(&main_path).expect("the main container");
     if !dflash2::companion_path(&main_path, &main).unwrap().exists() {
         gpu_profile::skip_or_fail("no DFlash2 drafter beside the Qwen4-35B-A3B artifact");
@@ -59,19 +55,19 @@ fn the_drafter_loads_beside_its_model_and_takes_the_bytes_it_says() {
 #[test]
 #[ignore = "GPU profile only: the real Qwen4-35B-A3B artifacts"]
 fn the_attention_input_tap_fills_the_drafters_layers_and_only_reads() {
-    let dir = model_dir();
-    if !dir.join(QWEN4_35B_A3B_ARTIFACT_FILE_NAME).exists() {
-        gpu_profile::skip_or_fail(&format!("no Qwen4-35B-A3B artifact in {}", dir.display()));
+    let path = qwen4_test_artifact();
+    if !path.exists() {
+        gpu_profile::skip_or_fail(&format!("no Qwen4-35B-A3B artifact at {}", path.display()));
         return;
     }
-    let options = EngineOptions {
+    let options = qwen4_test_options(EngineOptions {
         prefill_chunk_tokens: CHUNK as u32,
         max_context_tokens: 2048,
         decode_lanes: 1,
         capture_graphs: false,
         ..EngineOptions::default()
-    };
-    let mut engine = match FlashNextEngine::load(&dir, options) {
+    });
+    let mut engine = match FlashNextEngine::load_artifact(&path, options) {
         Ok(engine) => engine,
         Err(e) => {
             gpu_profile::skip_or_fail(&format!("load the Qwen4-35B-A3B engine: {e}"));
