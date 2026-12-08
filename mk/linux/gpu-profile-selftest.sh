@@ -120,7 +120,7 @@ gnu="x86_64-unknown-linux-gnu"
 listing="cargo test -p ignis-artifact --features cuda --target $gnu --test layer_reference_real -- --list | profile=1 marker=yes lock=parent"
 oracle="cargo test -p ignis-artifact --features cuda --target $gnu --test layer_reference_real -- --ignored --nocapture | profile=1 marker=yes lock=parent"
 sweep_skips="--skip gqa_and_gdn_references_cover_two_tokens"
-for leg in $(sed -n 's/^    \([a-z_]*\)$/\1/p' <<< "$(sed -n '/^not_gpu_legs=(/,/^)/p' scripts/gpu-profile.sh)"); do
+for leg in $(sed -n 's/^    \([a-z0-9_]*\)$/\1/p' <<< "$(sed -n '/^not_gpu_legs=(/,/^)/p' scripts/gpu-profile.sh)"); do
     sweep_skips="$sweep_skips --skip $leg"
 done
 sweep="cargo test --workspace --exclude ignis-speech --features cuda --target $gnu --no-fail-fast -- --ignored --test-threads=1 --nocapture $sweep_skips | profile=1 marker=yes lock=parent"
@@ -141,8 +141,8 @@ has "pass" "GPU profile: stage wall time" "$out"
 grep -q 'cpu f64 layer oracle$' <<< "$out" || fail "pass: no timing for the oracle stage"
 grep -q 'total$' <<< "$out" || fail "pass: no total in the summary"
 # The legs the sweep skips by name are the ones the Windows script lists.
-ps1_legs="$(sed -n '/^\$NotGpuLegs = @(/,/^)/p' scripts/gpu-profile.ps1 | sed -n 's/^ *"\([a-z_]*\)",\{0,1\}$/\1/p' | tr '\n' ' ')"
-sh_legs="$(sed -n '/^not_gpu_legs=(/,/^)/p' scripts/gpu-profile.sh | sed -n 's/^ *\([a-z_]*\)$/\1/p' | tr '\n' ' ')"
+ps1_legs="$(sed -n '/^\$NotGpuLegs = @(/,/^)/p' scripts/gpu-profile.ps1 | sed -n 's/^ *"\([a-z0-9_]*\)",\{0,1\}$/\1/p' | tr '\n' ' ')"
+sh_legs="$(sed -n '/^not_gpu_legs=(/,/^)/p' scripts/gpu-profile.sh | sed -n 's/^ *\([a-z0-9_]*\)$/\1/p' | tr '\n' ' ')"
 [ -n "$ps1_legs" ] && [ "$ps1_legs" = "$sh_legs" ] || fail "the not-GPU legs differ from scripts/gpu-profile.ps1's: '$ps1_legs' against '$sh_legs'"
 
 # Every cargo call of the run under CARGO_INCREMENTAL=0 (#906), and under the

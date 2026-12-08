@@ -14,8 +14,8 @@ needs no sidecar.
 ## The catalog
 
 The models the server knows how to fetch are its **catalog**
-([ADR 0047](../../adr/0047-a-catalog-the-operator-can-extend.md)). Fifteen entries
-are built into the binary, eleven text and image models, three speech models and a
+([ADR 0047](../../adr/0047-a-catalog-the-operator-can-extend.md)). Sixteen entries
+are built into the binary (fifteen in 0.11.3), twelve text and image models, three speech models and a
 diarizer, each pinned file by file — byte count and SHA-256 — at a fixed
 revision of its Hugging Face repository:
 
@@ -31,7 +31,8 @@ revision of its Hugging Face repository:
 | `swift-1.5-27b-16g` | [`gpillon/Swift-1.5-Qwen3.8-27B-trellis-3bpw-ignis`](https://huggingface.co/gpillon/Swift-1.5-Qwen3.8-27B-trellis-3bpw-ignis) | 12.5 GiB (Swift 1.5 for 16 GB cards) |
 | `qwen3.8-27b-12g` | [`gpillon/Qwen3.8-27B-trellis-2.8bpw-ignis`](https://huggingface.co/gpillon/Qwen3.8-27B-trellis-2.8bpw-ignis) | 11.9 GiB (the 27B for 12 GB cards, about 2.8 bits per weight) |
 | `qwen3.8-27b-abliterated-12g` | [`gpillon/Qwen3.8-27B-trellis-2.8bpw-abliterated-ignis`](https://huggingface.co/gpillon/Qwen3.8-27B-trellis-2.8bpw-abliterated-ignis) | 11.9 GiB (the [uncensored variant](uncensored.md) for 12 GB cards) |
-| `qwen4-35b-a3b-trellis-3bpw` (an experiment; `qwen4-35b-a3b` is the family's name, which answers with the card's default file) | [`gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis) | 25.5 GiB ([Qwen4-35B-A3B](../concepts/models-and-artifacts.md#qwen4-35b-a3b), one `.ignis` file with its MTP head and vision tower) |
+| `qwen4-35b-a3b-trellis-3bpw` (an experiment; its id from 0.12.0, `qwen4-35b-a3b` in 0.11.3, now the family's name, which answers with the card's default file) | [`gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis) | 25.5 GiB ([Qwen4-35B-A3B](../concepts/models-and-artifacts.md#qwen4-35b-a3b), one `.ignis` file with its MTP head and vision tower) |
+| `qwen4-35b-a3b-nvfp4` (from 0.12.0; the default file `qwen4-35b-a3b` answers with on a Blackwell card of 32 GB or more) | [`gpillon/Qwen4-35B-A3B-NVFP4-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-ignis) | 31.3 GiB (Qwen4-35B-A3B's [NVFP4 file](../concepts/models-and-artifacts.md#its-two-files), one `.ignis` file with its MTP head, vision tower and DFlash2 drafter) |
 | `qwen3-asr-1.7b` | [`gpillon/Qwen3-ASR-1.7B-GGUF-ignis`](https://huggingface.co/gpillon/Qwen3-ASR-1.7B-GGUF-ignis) | 1.5 GiB (the [speech model](../api/transcriptions.md), `speech.model: auto`: a Q4_K_M decoder and a Q8_0 audio encoder) |
 | `qwen3-asr-1.7b-q8` | [`gpillon/Qwen3-ASR-1.7B-GGUF-ignis`](https://huggingface.co/gpillon/Qwen3-ASR-1.7B-GGUF-ignis) | 2.3 GiB (the same with a Q8_0 decoder) |
 | `qwen3-asr-0.6b` | [`gpillon/Qwen3-ASR-0.6B-GGUF-ignis`](https://huggingface.co/gpillon/Qwen3-ASR-0.6B-GGUF-ignis) | 0.9 GiB (the smaller speech model, for a weak CPU) |
@@ -42,7 +43,7 @@ reports and what a request puts in `model`.
 
 Every entry states the **license** its weights are published under: an
 identifier as the entry's Hugging Face card names it at the pinned revision,
-and a link to the text. The 27B's own five entries, Qwen4-35B-A3B and the
+and a link to the text. The 27B's own five entries, Qwen4-35B-A3B's two and the
 speech models are `apache-2.0`, Swift 1.5's two
 [`swift-open-license-1.0`](fine-tunes.md#its-license), Flash-Next is `qwen-community-1.0`, the image model
 `qwen-research` and the diarizer `openmdw-1.1`; the
@@ -155,7 +156,7 @@ no card read, every entry is available.
 ```
 ignis-server model download                          # the configured --model-id (qwen3.8-27b by default)
 ignis-server model download qwen3.8-flash-next       # one or more ids
-ignis-server model download qwen4-35b-a3b            # one .ignis file, no sidecar
+ignis-server model download qwen4-35b-a3b            # one .ignis file, no sidecar: from 0.12.0 the NVFP4 file, 34 GB, on a 32 GB Blackwell card or with no card read
 ignis-server model download --all                    # every entry (refused when the card cannot load one)
 ignis-server model download qwen3.8-27b --out /mnt/usb   # somewhere other than --download-path
 ```
@@ -402,7 +403,8 @@ whole entry when it is not there
 ```
 ignis-server                                      # asks first: the size, the source, the destination
 ignis-server --model-id qwen3.8-flash-next        # the same, for another catalog entry
-ignis-server --model-id qwen4-35b-a3b             # finds or fetches qwen4_35b_a3b.ignis
+ignis-server --model-id qwen4-35b-a3b             # finds or fetches the card's default file: qwen4_35b_a3b_nvfp4.ignis from 0.12.0
+ignis-server --model-id qwen4-35b-a3b-trellis-3bpw   # from 0.12.0: finds or fetches qwen4_35b_a3b.ignis, the trellis file
 ignis-server --download-enabled false             # never fetches: the placeholder template and the CPU mock
 ignis-server --download-path /weights
 ```

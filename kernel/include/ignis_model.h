@@ -736,6 +736,14 @@ struct ignis_model_load_options {
    * by two uint32. */
   uint32_t expert_format;
   uint32_t mtp_expert_format;
+  /* GitHub #847: the routed experts' static activation scales when they are NVFP4, as the
+   * checkpoint stores them: `nvfp4_activation_scale_layers` layers of two floats, gate/up's then
+   * down's (ignis_moe.h's struct ignis_moe_nvfp4_scales), what the prompt rows' quantized
+   * activations are multiplied by. Host memory, copied at load; NULL and 0 on any other load. A
+   * count other than the model's layers, or a scale not finite and positive, is refused by name.
+   * Appended at the end: the struct grew by a pointer, a uint32 and its tail padding. */
+  const float *nvfp4_activation_scales;
+  uint32_t nvfp4_activation_scale_layers;
 };
 
 #ifdef __cplusplus
@@ -743,7 +751,7 @@ struct ignis_model_load_options {
  * #414), so the size check cannot tell those layouts apart: both sides pin
  * every field (ADR 0016; here, and crates/core/src/model_load.rs's mirror
  * test, GitHub #762). */
-static_assert(sizeof(struct ignis_model_load_options) == 248,
+static_assert(sizeof(struct ignis_model_load_options) == 264,
               "ignis_model_load_options drifted from crates/core/src/model_load.rs IgnisModelLoadOptions");
 static_assert(offsetof(struct ignis_model_load_options, size) == 0 &&
                   offsetof(struct ignis_model_load_options, speculative_backend) == 4 &&
@@ -783,7 +791,9 @@ static_assert(offsetof(struct ignis_model_load_options, size) == 0 &&
                   offsetof(struct ignis_model_load_options, mtp_chain_threshold) == 232 &&
                   offsetof(struct ignis_model_load_options, prefill_dense_activations) == 236 &&
                   offsetof(struct ignis_model_load_options, expert_format) == 240 &&
-                  offsetof(struct ignis_model_load_options, mtp_expert_format) == 244,
+                  offsetof(struct ignis_model_load_options, mtp_expert_format) == 244 &&
+                  offsetof(struct ignis_model_load_options, nvfp4_activation_scales) == 248 &&
+                  offsetof(struct ignis_model_load_options, nvfp4_activation_scale_layers) == 256,
               "ignis_model_load_options's field offsets drifted from crates/core/src/model_load.rs IgnisModelLoadOptions");
 #endif
 

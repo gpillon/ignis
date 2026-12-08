@@ -25,9 +25,17 @@ mod flash_next_program;
 /// Qwen4-35B-A3B's), its main container -- Qwen4-35B-A3B's where the
 /// directory holds that one --
 /// and the model's family, whose id it is served under and whose scope its own
-/// flags take (`--qwen435ba3b-vision-enabled`).
+/// flags take (`--qwen435ba3b-vision-enabled`). Under
+/// `IGNIS_TEST_QWEN4_EXPERTS=nvfp4` (GitHub #847) Qwen4-35B-A3B's file whose
+/// experts are NVFP4, beside the directory `IGNIS_QWEN4_DIR` names, which
+/// holds the model's references.
 #[cfg(feature = "cuda")]
 pub fn flash_next_program_model() -> (std::path::PathBuf, std::path::PathBuf, ignis_core::compute::ModelFamily) {
+    if ignis_core::flash_next::qwen4_test_experts_nvfp4() {
+        let artifact = ignis_core::flash_next::qwen4_test_artifact();
+        let family = flash_next_program::family_of(&artifact);
+        return (ignis_core::flash_next::qwen4_dir(), artifact, family);
+    }
     let dir = ignis_artifact::machine_path("IGNIS_FLASH_NEXT_DIR");
     let artifact = ignis_core::flash_next::artifact_in(&dir);
     let family = flash_next_program::family_of(&artifact);

@@ -820,7 +820,7 @@ __global__ void __launch_bounds__(kThreads, 1) experts_decode_staged_kernel(Para
 
 }  // namespace
 
-int32_t prepare_decode_staged(int *grid) {
+void prepare_decode_staged(int *grid) {
   const int bytes = dynamic_bytes(kStagedMaxTokens);
   int device = 0, sms = 0, per_sm = 0;
   cudaError_t err = cudaGetDevice(&device);
@@ -834,10 +834,9 @@ int32_t prepare_decode_staged(int *grid) {
   if (err == cudaSuccess) {
     err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, experts_decode_staged_kernel<false>, kThreads, bytes);
   }
-  if (err != cudaSuccess) return fail(std::string("ignis_moe_prepare (staged decode): ") + cudaGetErrorString(err));
-  if (per_sm <= 0) return fail("ignis_moe_prepare (staged decode): the staged decode kernel fits no CTA on an SM");
-  *grid = sms * per_sm;
-  return 0;
+  // A kernel this device cannot run (its shared memory, or no image of it) is an answer here, not an error to keep.
+  if (err != cudaSuccess) (void)cudaGetLastError();
+  *grid = err == cudaSuccess ? sms * per_sm : 0;
 }
 
 int32_t decode_staged(int grid, const __nv_bfloat16 *x, int tokens, const int32_t *ids, const float *weights,

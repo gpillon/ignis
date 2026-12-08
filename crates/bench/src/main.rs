@@ -228,7 +228,8 @@
 //!             [--agent-trace <trace.jsonl>] [--agent-requests 6] [--reply-tokens 512] [--long-tokens 8192]
 //!             [--longest-tokens 65536] [--samples 3] [--no-kernels] [--nsys <nsys>] [--port 18811]
 //!             [--metrics-port 19811] [--ready-timeout 900] [--baseline-arg <word>]... [--candidate-arg <word>]...
-//!             [--baseline-env IGNIS_<KEY>=<value>]... [--candidate-env IGNIS_<KEY>=<value>]... [--exact-only]`
+//!             [--baseline-env IGNIS_<KEY>=<value>]... [--candidate-env IGNIS_<KEY>=<value>]... [--exact-only]
+//!             [--baseline-artifact <artifact>] [--candidate-artifact <artifact>]`
 //!       Two builds of the server compared on Qwen4-35B-A3B (GitHub #811,
 //!       `make bench-qwen4-compare`): each build started `--starts` times for
 //!       each way of drafting, in mirrored order, one table of which writes
@@ -245,7 +246,13 @@
 //!       same way (`--baseline-env IGNIS_FN_FIXED_SLOTS=0`). The last build runs a second way too (GitHub
 //!       #886), with `--speed-options on` after its own words, as
 //!       `<name>-speed-options`: its own column, held against the build it is
-//!       of; `--exact-only` runs each build exact alone.
+//!       of; `--exact-only` runs each build exact alone. A build loads its own
+//!       `--baseline-artifact` or `--candidate-artifact` where one is named,
+//!       else `--artifact` (GitHub #850: two files of one model, one server),
+//!       and the tables then name each build's; they also say the room each
+//!       load planned for conversations, its KV pool, off its plan line. A
+//!       short request sent while a lane reads a prompt of `--longest-tokens`
+//!       is timed too, its first token and its longest wait (GitHub #832).
 //!   `qwen4-compare --from <qwen4-compare.json>`
 //!       The same tables from a saved record, without the card.
 //!   `step-parts --trace <capture_cuda_gpu_trace.csv> --tokens <n> [--skip <rounds>]`
@@ -367,6 +374,7 @@ fn usage() -> String {
                             [--longest-tokens 65536] [--samples 3] [--no-kernels] [--nsys <nsys>] [--port 18811]
                             [--metrics-port 19811] [--ready-timeout 900] [--baseline-arg <word>]... [--candidate-arg <word>]...
                             [--baseline-env IGNIS_<KEY>=<value>]... [--candidate-env IGNIS_<KEY>=<value>]... [--exact-only]
+                            [--baseline-artifact <artifact>] [--candidate-artifact <artifact>]
   ignis-bench qwen4-compare --from <qwen4-compare.json>
   ignis-bench step-parts --trace <capture_cuda_gpu_trace.csv> --tokens <n> [--skip <rounds>]
   ignis-bench overtake --endpoint <url> [--share <1..99>] [--long-tokens 120000] [--entry-gap 3] [--margin 10]
@@ -1511,6 +1519,22 @@ fn compare_ways(names: &[&str], args: &[String]) -> Result<Vec<Way>, String> {
     Ok(ways)
 }
 
+/// GitHub #850: the artifact each build loads (`names`, in `--baseline`,
+/// `--candidate` order): its own `--<name>-artifact`, else the run's
+/// `--artifact`; a build with neither is refused.
+fn compare_artifacts(args: &[String], names: &[&str]) -> Result<Vec<PathBuf>, String> {
+    let run = opt(args, "artifact");
+    names
+        .iter()
+        .map(|name| {
+            opt(args, &format!("{name}-artifact"))
+                .or_else(|| run.clone())
+                .map(PathBuf::from)
+                .ok_or_else(|| format!("--{name}-artifact or --artifact is required: the artifact the {name} build loads"))
+        })
+        .collect()
+}
+
 /// GitHub #880: a build's identity as the tables name it: its server's, and
 /// the variables (GitHub #854) and words its start adds, so two starts of one
 /// server stay apart.
@@ -1558,21 +1582,27 @@ fn qwen4_compare(args: &[String]) -> Result<u8, String> {
     if let Some(candidate) = opt(args, "candidate") {
         exes.push(("candidate", absolute(Path::new(&candidate))?));
     }
-    let artifact = absolute(Path::new(&require(args, "artifact")?))?;
-    if !artifact.is_file() {
-        return Err(format!("--artifact {}: no such file", artifact.display()));
+    // GitHub #850: each build on its own artifact, or the run's.
+    let names: Vec<&str> = exes.iter().map(|(name, _)| *name).collect();
+    let artifacts = compare_artifacts(args, &names)?.iter().map(|path| absolute(path.as_path())).collect::<Result<Vec<_>, _>>()?;
+    for (name, artifact) in names.iter().zip(&artifacts) {
+        if !artifact.is_file() {
+            return Err(format!("the {name} build's artifact {}: no such file", artifact.display()));
+        }
     }
+    let artifact = opt(args, "artifact").map_or_else(|| Ok(artifacts[0].clone()), |a| absolute(Path::new(&a)))?;
     let out = absolute(&opt(args, "out").map_or(PathBuf::from(".scratch/qwen4-compare"), PathBuf::from))?;
     let identities = exes
         .iter()
         .map(|(name, exe)| expert_cache::server_identity(exe).map_err(|e| format!("--{name}: {e}")))
         .collect::<Result<Vec<_>, String>>()?;
     // GitHub #886: every build exact, then the last one with the speed options on.
-    let ways = compare_ways(&exes.iter().map(|(name, _)| *name).collect::<Vec<_>>(), args)?;
+    let ways = compare_ways(&names, args)?;
     let builds = ways.iter().map(|way| (way.name.clone(), compare_build_identity(&identities[way.build], &way.env, &way.words))).collect();
     let env: Vec<Vec<(String, String)>> = ways.iter().map(|way| way.env.clone()).collect();
     let trace = opt(args, "agent-trace").map_or(PathBuf::from("bench/traces/reuse-191-trace.jsonl"), PathBuf::from);
     let mut opts = Options::new(out.clone(), artifact.display().to_string(), builds, absolute(&trace)?);
+    opts.build_artifacts = ways.iter().map(|way| artifacts[way.build].display().to_string()).collect();
     opts.speed_options = ways.len() > exes.len();
     if args.iter().any(|a| a == "--smoke") {
         opts = opts.smallest();
@@ -1609,7 +1639,7 @@ fn qwen4_compare(args: &[String]) -> Result<u8, String> {
             expert_cache::ServerLauncher::of_model(
                 qwen4::MODEL_ID,
                 exes[way.build].1.clone(),
-                artifact.clone(),
+                artifacts[way.build].clone(),
                 out.join("config.yaml"),
                 port,
                 metrics_port,
@@ -2806,6 +2836,21 @@ mod tests {
         assert_eq!(compare_ways(&["baseline"], &argv(&["--baseline", "a.exe"])).unwrap()[1], way("baseline-speed-options", 0, &["--speed-options", "on"]));
         let exact = compare_ways(&["baseline", "candidate"], &argv(&["--baseline", "a.exe", "--candidate", "b.exe", "--exact-only"])).unwrap();
         assert_eq!(exact.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(), ["baseline", "candidate"]);
+    }
+
+    /// GitHub #850: each build loads its own `--<name>-artifact`, else the
+    /// run's `--artifact`; a build with neither is refused by both names.
+    #[test]
+    fn qwen4_compare_gives_each_build_its_own_artifact_or_the_runs() {
+        let names = ["baseline", "candidate"];
+        let paths = |p: &[&str]| p.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let run_and_own = argv(&["--baseline", "a.exe", "--artifact", "t.ignis", "--candidate", "a.exe", "--candidate-artifact", "n.ignis"]);
+        assert_eq!(compare_artifacts(&run_and_own, &names), Ok(paths(&["t.ignis", "n.ignis"])));
+        let own = argv(&["--baseline-artifact", "t.ignis", "--candidate-artifact", "n.ignis"]);
+        assert_eq!(compare_artifacts(&own, &names), Ok(paths(&["t.ignis", "n.ignis"])));
+        assert_eq!(compare_artifacts(&argv(&["--artifact", "q.ninfer"]), &names), Ok(paths(&["q.ninfer", "q.ninfer"])));
+        let err = compare_artifacts(&argv(&["--candidate-artifact", "n.ignis"]), &names).unwrap_err();
+        assert!(err.contains("--baseline-artifact") && err.contains("--artifact"), "{err}");
     }
 
     #[test]

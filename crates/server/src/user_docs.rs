@@ -720,7 +720,7 @@ mod tests {
         let swift = "served by `swift-1.5-27b-16g`";
         assert_eq!(row("swift-1.5-27b"), format!("| `swift-1.5-27b` | loads | loads | {swift} | {class} | {swift} | {both} | {swift} | {swift} | {both} |"));
         assert_eq!(row("swift-1.5-27b-16g"), format!("| `swift-1.5-27b-16g` | loads | loads | loads | {class} | loads | {class} | loads | loads | {class} |"), "GitHub #529");
-        for id in ["qwen3.8-flash-next", "ignis-image-2.1-turbo"] {
+        for id in ["qwen3.8-flash-next", "ignis-image-2.1-turbo", "qwen4-35b-a3b-nvfp4"] {
             assert_eq!(row(id), format!("| `{id}` | loads | loads | {class} | {class} | {both} | {both} | {both} | {both} | {both} |"));
         }
         assert_eq!(

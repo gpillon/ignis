@@ -95,6 +95,24 @@
 //! (`crates/server/src/config/speed_options.rs`): one added there is added
 //! here.
 //!
+//! GitHub #847: `IGNIS_TEST_QWEN4_EXPERTS=nvfp4` runs the whole suite on
+//! Qwen4-35B-A3B's file whose routed experts are NVFP4, in
+//! `ignis_core::flash_next::qwen4_nvfp4_dir`, its references in [`model_dir`],
+//! with a cache of every expert: whatever `IGNIS_FLASH_NEXT_DIR` names, as
+//! [`Qwen4Only`] does. A round's rows and spec-off's one row read the experts
+//! through the same row route, with 16-bit activations, so the bit-for-bit
+//! rules hold there as on the trellis file. The near-tie rule's arbiter reads
+//! the route that computed the two picks ([`assert_near_tie`],
+//! `support/logit_drift.rs`'s `near_tie_route`): on the trellis file the
+//! prompt route's logits after the agreed text, as before; on the NVFP4 file,
+//! whose prompt route reads the experts with 4-bit activations, the writing
+//! route's, one lane's one-token rounds with speculation off walked along the
+//! agreed text, which
+//! [`the_near_tie_rules_writing_route_reads_speculation_offs_own_rows`] and
+//! [`on_a_dflash2_load_the_near_tie_rules_writing_route_reads_speculation_offs_own_rows`]
+//! hold to spec-off's rows. Its DFlash2 drafter is a part of the file
+//! (GitHub #851), so the DFlash2 tests run there too.
+//!
 //! Machine-local: the directory
 //! `IGNIS_FLASH_NEXT_DIR` names (which may also name Qwen4-35B-A3B's directory: the
 //! same program, held to the same rules, GitHub #806), and for the tests that
@@ -108,10 +126,13 @@
 
 use std::path::PathBuf;
 
-use ignis_artifact::packer::QWEN4_35B_A3B_ARTIFACT_FILE_NAME;
+use ignis_artifact::packer::{QWEN4_35B_A3B_ARTIFACT_FILE_NAME, QWEN4_35B_A3B_NVFP4_ARTIFACT_FILE_NAME};
 use ignis_artifact::machine_path;
 use ignis_artifact::{flash_next, Reader};
-use ignis_core::flash_next::{artifact_in, EngineOptions, FlashNextEngine, LaneRound, RoundLogits, SpeculativeRun};
+use ignis_core::flash_next::{
+    artifact_in, qwen4_test_artifact, qwen4_test_experts_nvfp4, qwen4_test_options, EngineOptions, FlashNextEngine,
+    LaneRound, RoundLogits, SpeculativeRun,
+};
 use ignis_core::draft_vocab::DraftVocab;
 use ignis_core::gpu_profile;
 use ignis_core::kv_format::KvFormat;
@@ -126,8 +147,8 @@ use ignis_core::step::SamplingParams;
 mod logit_drift;
 
 use logit_drift::{
-    acceptance_within_band, commit_follows_argmax, log_prob, row_drift, LaneCommit, RowDrift, ACCEPTANCE_BAND,
-    HEAD_ACCEPTANCE_FLOOR, MEAN_LOG_PROB_NATS, PICK_GAP_ULPS, TOLERANCE_ULPS,
+    acceptance_within_band, commit_follows_argmax, log_prob, near_tie_route, near_tie_row, row_drift, Divergence, LaneCommit,
+    RowDrift, ACCEPTANCE_BAND, HEAD_ACCEPTANCE_FLOOR, MEAN_LOG_PROB_NATS, PICK_GAP_ULPS, TOLERANCE_ULPS,
 };
 
 const DRAFT_TOKENS: u32 = 3;
@@ -145,7 +166,7 @@ fn base_options() -> EngineOptions {
         |_| if switched { PrefillDenseActivations::Fp8 } else { PrefillDenseActivations::default() },
         |raw| PrefillDenseActivations::parse(&raw).unwrap_or_else(|e| panic!("IGNIS_TEST_PREFILL_DENSE_ACTIVATIONS: {e}")),
     );
-    EngineOptions { prefill_dense_activations, dense_six_bit: switched, ..EngineOptions::default() }
+    qwen4_test_options(EngineOptions { prefill_dense_activations, dense_six_bit: switched, ..EngineOptions::default() })
 }
 
 /// GitHub #886: whether `IGNIS_TEST_SPEED_OPTIONS` turns the speed options
@@ -188,14 +209,27 @@ impl Drop for Qwen4Only {
     }
 }
 
+/// The directory of the model the running test reads its references in:
+/// Qwen4-35B-A3B's under a [`Qwen4Only`] or its NVFP4 file (GitHub #847),
+/// else the one `IGNIS_FLASH_NEXT_DIR` names.
 fn model_dir() -> PathBuf {
-    if QWEN4_ONLY.get() { ignis_core::flash_next::qwen4_dir() } else { machine_path("IGNIS_FLASH_NEXT_DIR") }
+    if QWEN4_ONLY.get() || qwen4_test_experts_nvfp4() {
+        ignis_core::flash_next::qwen4_dir()
+    } else {
+        machine_path("IGNIS_FLASH_NEXT_DIR")
+    }
 }
 
-/// The main container in [`model_dir`], of either model Flash-Next's program
-/// runs, with its MTP companion beside it when `mtp`; None with a skip.
+/// The main container the running test loads: the main container in
+/// [`model_dir`], or Qwen4-35B-A3B's NVFP4 file (GitHub #847).
+fn artifact_path() -> PathBuf {
+    if qwen4_test_experts_nvfp4() { qwen4_test_artifact() } else { artifact_in(&model_dir()) }
+}
+
+/// [`artifact_path`], of either model Flash-Next's program runs, with its
+/// MTP companion beside it when `mtp`; None with a skip.
 fn artifact(mtp: bool) -> Option<PathBuf> {
-    let path = artifact_in(&model_dir());
+    let path = artifact_path();
     if !path.exists() {
         gpu_profile::skip_or_fail(&format!("no artifact at {}", path.display()));
         return None;
@@ -373,28 +407,9 @@ fn same_bits(a: &[f32], b: &[f32]) -> usize {
     a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count()
 }
 
-fn top_two(row: &[f32]) -> (u32, f32, f32) {
-    let (mut best, mut first, mut second) = (0u32, f32::NEG_INFINITY, f32::NEG_INFINITY);
-    for (id, &v) in row.iter().enumerate() {
-        if v > first {
-            second = first;
-            first = v;
-            best = id as u32;
-        } else if v > second {
-            second = v;
-        }
-    }
-    (best, first, second)
-}
-
-/// One BF16 ulp at `x`'s magnitude (`flash_next_forward_gpu.rs`'s rule).
-fn bf16_ulp(x: f32) -> f32 {
-    let exponent = ((x.abs().to_bits() >> 23) & 0xff) as i32 - 127;
-    2f32.powi(exponent - 7)
-}
-
-/// How far apart, in BF16 ulps, the prefill route may rate the two picks at
-/// which a free-running text parts from its reference. One on Flash-Next. On
+/// How far apart, in BF16 ulps, the arbiter's route ([`assert_near_tie`]) may
+/// rate the two picks at which a free-running text parts from its reference.
+/// One on Flash-Next. On
 /// Qwen4-35B-A3B a text parted at three (GitHub #806, 2026-12-05), where its
 /// rounds' logits sat a median of 7-10 ulps from speculation off's, as
 /// Flash-Next's do (since GitHub #838 none, every row speculation off's): its
@@ -404,16 +419,24 @@ fn near_tie_ulps() -> f32 {
     if qwen4() { PICK_GAP_ULPS } else { 1.0 }
 }
 
-/// Whether [`model_dir`] holds Qwen4-35B-A3B rather than Flash-Next.
+/// Whether [`artifact_path`] is Qwen4-35B-A3B rather than Flash-Next.
 fn qwen4() -> bool {
-    artifact_in(&model_dir()).file_name().is_some_and(|f| f == QWEN4_35B_A3B_ARTIFACT_FILE_NAME)
+    artifact_path()
+        .file_name()
+        .is_some_and(|f| f == QWEN4_35B_A3B_ARTIFACT_FILE_NAME || f == QWEN4_35B_A3B_NVFP4_ARTIFACT_FILE_NAME)
 }
 
 /// `on` against `off`, lane by lane: identical, or identical up to a first
-/// divergence where the prefill route's logits after the agreed text put the
-/// two picks within [`near_tie_ulps`], or side with `on` (the reference's own
-/// decode drifted). Returns a line per divergence; panics on a divergence
-/// the prefill route lays at `on`'s door.
+/// divergence where the logits after the agreed text put the two picks within
+/// [`near_tie_ulps`], or side with `on` (the reference's own decode drifted).
+/// The logits are the route's that computed the picks (`near_tie_route`):
+/// the prompt route's, the text prefilled afresh, on trellis experts; on
+/// NVFP4 experts past the first token, the writing route's
+/// (`FlashNextEngine::writing_logits`), the prompt route reading them with
+/// 4-bit activations where a round reads them with 16-bit ones. The writing
+/// route is spec-off's own row, so it never sides with `on`
+/// (`Divergence::judge`). Returns a line per divergence; panics on a
+/// divergence that route lays at `on`'s door.
 fn assert_near_tie(engine: &mut FlashNextEngine, prompts: &[Vec<u32>], off: &[Vec<u32>], on: &[Vec<u32>], what: &str) -> Vec<String> {
     let mut report = Vec::new();
     for (lane, ((prompt, a), b)) in prompts.iter().zip(off).zip(on).enumerate() {
@@ -421,22 +444,89 @@ fn assert_near_tie(engine: &mut FlashNextEngine, prompts: &[Vec<u32>], off: &[Ve
             assert_eq!(a.len(), b.len(), "{what} lane {lane}: lengths");
             continue;
         };
-        let mut text = prompt.clone();
-        text.extend_from_slice(&a[..at]);
-        let logits = engine.last_logits(&text).unwrap_or_else(|e| panic!("near-tie probe: {e}"));
-        let (top, first, _) = top_two(&logits);
-        let gap = logits[a[at] as usize] - logits[b[at] as usize];
+        let route = near_tie_route(engine.residency().classes(), at);
+        let d = Divergence::of(&near_tie_row(engine, route, prompt, &a[..at]), a[at], b[at]);
         let line = format!(
-            "{what} lane {lane}: diverges at {at}: off {} on {} (prefill pick {top}), prefill gap off - on = {gap} (ulp {})",
+            "{what} lane {lane}: diverges at {at}: off {} on {} ({} pick {}), gap off - on = {} (ulp {})",
             a[at],
             b[at],
-            bf16_ulp(first)
+            route.name(),
+            d.top,
+            d.gap,
+            d.ulp
         );
         println!("{line}");
-        assert!(gap <= near_tie_ulps() * bf16_ulp(first), "{line}: the prefill route sides with spec-off past a near-tie");
+        if let Err(why) = d.judge(route, near_tie_ulps()) {
+            panic!("{line}: {why}");
+        }
         report.push(line);
     }
     report
+}
+
+/// GitHub #847: the near-tie rule's writing route
+/// (`FlashNextEngine::writing_logits`, [`assert_near_tie`] on the NVFP4
+/// file) reads, after spec-off's own text, spec-off's own rows bit for bit:
+/// one lane's one-token rounds, its draws pinned along the text, are the
+/// rounds spec-off ran, on a load with a drafter, in both KV formats, dense
+/// and past the dense threshold. Pinned off that text it walks the text it
+/// is given: a reserved token at one position, and the row after it is
+/// another. Qwen4-35B-A3B, the trellis file or the NVFP4 one
+/// (`IGNIS_TEST_QWEN4_EXPERTS`): a card and the real model, which CI has not.
+#[test]
+#[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its MTP head"]
+fn the_near_tie_rules_writing_route_reads_speculation_offs_own_rows() {
+    let _qwen4 = Qwen4Only::enter();
+    let Some(g1) = g1_prompts() else { return };
+    let long = long_prompt(&g1);
+    for kv_format in [KvFormat::Bf16, KvFormat::HqE8_2b] {
+        let Some(mut engine) = engine_with(kv_format, SpeculativeBackend::Mtp) else { return };
+        let prompts = [(&g1[0], format!("{kv_format:?} dense")), (&long, format!("{kv_format:?} sparse"))];
+        writing_route_reads_spec_off(&mut engine, &prompts);
+        drop(engine);
+    }
+}
+
+/// GitHub #847: [`the_near_tie_rules_writing_route_reads_speculation_offs_own_rows`]
+/// on a DFlash2 load, whose one-token rounds also feed the drafter's window,
+/// under hq-e8-2b: the near-tie rule's writing route on the DFlash2 tests'
+/// loads. Qwen4-35B-A3B with its DFlash2 drafter, the trellis file or the
+/// NVFP4 one (`IGNIS_TEST_QWEN4_EXPERTS`): a card and the real model, which
+/// CI has not.
+#[test]
+#[ignore = "GPU profile only: the real Qwen4-35B-A3B artifact and its DFlash2 drafter"]
+fn on_a_dflash2_load_the_near_tie_rules_writing_route_reads_speculation_offs_own_rows() {
+    let _qwen4 = Qwen4Only::enter();
+    let Some(g1) = g1_prompts() else { return };
+    let long = long_prompt(&g1);
+    let lanes = ignis_core::flash_next::DEFAULT_DECODE_LANES;
+    let Some(mut engine) = dflash2_engine(KvFormat::HqE8_2b, DRAFT_TOKENS, lanes) else { return };
+    let prompts = [(&g1[0], "HqE8_2b DFlash2 dense".to_owned()), (&long, "HqE8_2b DFlash2 sparse".to_owned())];
+    writing_route_reads_spec_off(&mut engine, &prompts);
+}
+
+/// The writing route's row against spec-off's own, one prompt at a time on
+/// one lane: after 1, half and all but one of [`TOKENS`] of spec-off's text
+/// bit for bit, and after a text pinned through a reserved token another.
+fn writing_route_reads_spec_off(engine: &mut FlashNextEngine, prompts: &[(&Vec<u32>, String)]) {
+    for (prompt, what) in prompts {
+        let mut rows: Vec<Vec<u16>> = Vec::with_capacity(TOKENS);
+        let off = engine
+            .generate_with_logits(std::slice::from_ref(*prompt), TOKENS, &mut |round| rows.push(round.rows.to_vec()))
+            .unwrap_or_else(|e| panic!("{what}: spec-off generate: {e}"));
+        let off = &off[0];
+        for at in [1, TOKENS / 2, TOKENS - 1] {
+            let walked = engine.writing_logits(prompt, &off[..at]).unwrap_or_else(|e| panic!("{what}: walk {at}: {e}"));
+            let row: Vec<f32> = rows[at - 1].iter().map(|&bits| logit_drift::bf16(bits)).collect();
+            assert_eq!(same_bits(&walked, &row), 0, "{what}: the writing route's row after {at} tokens is not spec-off's");
+        }
+        let mut other = off[..TOKENS / 2].to_vec();
+        other[2] = REJECTED;
+        let walked = engine.writing_logits(prompt, &other).unwrap_or_else(|e| panic!("{what}: walk off the text: {e}"));
+        let row: Vec<f32> = rows[TOKENS / 2 - 1].iter().map(|&bits| logit_drift::bf16(bits)).collect();
+        assert_ne!(same_bits(&walked, &row), 0, "{what}: a walk through a reserved token read spec-off's row");
+        println!("{what}: the writing route read spec-off's rows after 1, {} and {} tokens", TOKENS / 2, TOKENS - 1);
+    }
 }
 
 /// Every drafter on one set of prompts, in one KV format.

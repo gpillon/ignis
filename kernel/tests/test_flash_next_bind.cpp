@@ -513,20 +513,43 @@ int main() {
     check(wide.find("decode_lanes 9") != std::string::npos,
           "nine decode lanes are refused by name: got \"" + wide + "\"");
     // GitHub #846: a slot table in an expert format whose kernel entries this build does not have
-    // is refused at load by name, before any launch: the routed experts' and the MTP head's.
+    // is refused at load by name, before any launch: the routed experts' and the MTP head's. NVFP4's
+    // (GitHub #847) are Qwen4-35B-A3B's routed experts' only.
     ignis_model_load_options formats{};
     formats.size = sizeof(formats);
     formats.expert_format = IGNIS_MOE_FORMAT_NVFP4;
     const std::string routed_nvfp4 = plan(&formats);
-    check(routed_nvfp4.find("the routed experts are in the expert format nvfp4") != std::string::npos,
+    check(routed_nvfp4.find("the routed experts are in the expert format nvfp4, which this build serves for "
+                            "Qwen4-35B-A3B only") != std::string::npos,
           "NVFP4 routed experts are refused by name: got \"" + routed_nvfp4 + "\"");
     formats.expert_format = IGNIS_MOE_FORMAT_TRELLIS;
     formats.mtp_expert_format = IGNIS_MOE_FORMAT_NVFP4;
     const std::string head_nvfp4 = plan(&formats);
-    check(head_nvfp4.find("the MTP head's experts are in the expert format nvfp4") != std::string::npos,
+    check(head_nvfp4.find("the MTP head's experts are in the expert format nvfp4, which this build serves for the "
+                          "routed experts only") != std::string::npos,
           "an NVFP4 MTP head is refused by name: got \"" + head_nvfp4 + "\"");
     formats.mtp_expert_format = IGNIS_MOE_FORMAT_TRELLIS;
     check(plan(&formats) == "(planned)", "trellis tables plan as with no options");
+    // GitHub #847: NVFP4 activation scales the options name are every layer's pair, each finite and
+    // positive, or none: a count other than the model's layers, or a scale of no such value, is
+    // refused by name.
+    std::vector<float> scales(2 * (topology.num_layers + 1), 0.5F);
+    formats.nvfp4_activation_scales = scales.data();
+    formats.nvfp4_activation_scale_layers = topology.num_layers + 1;
+    const std::string counted = plan(&formats);
+    check(counted.find("NVFP4 activation scales for " + std::to_string(topology.num_layers + 1) +
+                       " layers, and the model has " + std::to_string(topology.num_layers)) != std::string::npos,
+          "scales for a layer too many are refused by name: got \"" + counted + "\"");
+    formats.nvfp4_activation_scale_layers = topology.num_layers;
+    scales[3] = -1.0F;
+    const std::string negative = plan(&formats);
+    check(negative.find("layer 1's NVFP4 activation scales") != std::string::npos &&
+              negative.find("not finite and positive") != std::string::npos,
+          "a negative scale is refused naming its layer: got \"" + negative + "\"");
+    scales[3] = 0.5F;
+    check(plan(&formats) == "(planned)", "every layer's scales plan");
+    formats.nvfp4_activation_scales = nullptr;
+    formats.nvfp4_activation_scale_layers = 0;
     // GitHub #797: a size the MoE ops are not built for is refused naming it and the model's value,
     // and a YaRN table is built from the model's trained positions, never from none.
     const auto plan_of = [&](const std::function<void(ignis_topology &)> &change, const RopeArg &rope) {
@@ -691,6 +714,29 @@ int main() {
       check(on.verify_round_bytes > off.verify_round_bytes, "Qwen4-35B-A3B: the MTP load plans its verify round");
       const std::string other = planned(mtp_head_tensors(), &on);
       check(other.find("mtp.") != std::string::npos, "Flash-Next's head is refused by name: got \"" + other + "\"");
+      // GitHub #847: Qwen4-35B-A3B's routed experts in NVFP4 have their kernels, which take every
+      // layer's activation scales: a load that names none is refused by name, before any launch.
+      {
+        const std::vector<ignis_bound_tensor> set = descriptors(trunk);
+        ignis_model_load_options o{};
+        o.size = sizeof(o);
+        o.expert_format = IGNIS_MOE_FORMAT_NVFP4;
+        ignis_model_reservations r{};
+        const int32_t rc = ignis_model_plan_reservations(set.data(), set.size(), &qwen4, 8192, 1048576,
+                                                         IGNIS_KV_FORMAT_HQ_E8_2B, &o, &r);
+        const std::string refused = rc == 0 ? std::string("(planned)") : std::string(ignis_model_last_error());
+        check(refused.find("the routed experts are in the expert format nvfp4, and the load names no activation "
+                           "scales") != std::string::npos,
+              "Qwen4-35B-A3B's NVFP4 experts without activation scales are refused by name: got \"" + refused + "\"");
+        // GitHub #847: with every layer's pair named, the load plans.
+        std::vector<float> scales(2 * qwen4.num_layers, 0.25F);
+        o.nvfp4_activation_scales = scales.data();
+        o.nvfp4_activation_scale_layers = qwen4.num_layers;
+        const int32_t named = ignis_model_plan_reservations(set.data(), set.size(), &qwen4, 8192, 1048576,
+                                                            IGNIS_KV_FORMAT_HQ_E8_2B, &o, &r);
+        check(named == 0, "Qwen4-35B-A3B's NVFP4 experts with every layer's activation scales plan: got \"" +
+                              std::string(named == 0 ? "(planned)" : ignis_model_last_error()) + "\"");
+      }
       // GitHub #880: FP8 prompt activations plan a chunk's codes and scales at the widest input a
       // matrix that takes them reads (4,096: the GDN's and the attention's output projections)
       // beside the prefill scratch's peak, and nothing else; anything but BF16 (0) and FP8 (1) is

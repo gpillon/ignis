@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use common::{MockEngine, MAX_MODEL_LEN};
+use common::{MockEngine, MockState, MAX_MODEL_LEN};
 use ignis_bench::chain_budget::{KernelShares, PARTS};
 use ignis_bench::expert_cache::Launched;
 use ignis_bench::qwen4_compare::{self, exit_code, render, Arm, Drafting, Options, Record, Servers};
@@ -73,6 +73,9 @@ struct Fake {
     clock: bool,
     /// The n-gram rows each start's load reports, (hot_bytes, whole_table), by start number; the last repeats.
     rows: Vec<(u64, bool)>,
+    /// GitHub #850: the plan line a start's load writes, by build and start
+    /// number: (KV pool tokens, expert cache bytes, adapted); none for `None`.
+    plan: fn(usize, usize) -> Option<(u64, u64, &'static str)>,
     started: Vec<(usize, Vec<String>)>,
     /// The starts under the profiler.
     traced: Vec<(usize, Vec<String>)>,
@@ -92,13 +95,21 @@ impl Servers for Fake {
         }
         let source = json!({ "event_name": "ignis.config.source", "attributes": { "source": self.config_source, "path": "config.yaml" } });
         let n = self.started.len() - 1;
-        let log = match self.rows.get(n).or(self.rows.last()) {
+        let mut log = match self.rows.get(n).or(self.rows.last()) {
             Some((hot_bytes, whole_table)) => {
                 let rows = json!({ "event_name": "ignis.ngram.hot_rows", "attributes": { "hot_bytes": hot_bytes, "whole_table": whole_table } });
                 format!("{source}\n{rows}\n")
             }
             None => source.to_string(),
         };
+        if let Some((tokens, experts, adapted)) = (self.plan)(build, n) {
+            let attributes = json!({
+                "model": "qwen4-35b-a3b", "budget_bytes": 29_843_910_656u64, "kv_pool_policy": "resident", "kv_pool_pages": tokens / 64,
+                "kv_pool_tokens": tokens, "kv_pool_bytes": tokens * 3520, "expert_cache_bytes": experts, "adapted": adapted,
+            });
+            let plan = json!({ "event_name": "ignis.runtime.flash_next_plan", "attributes": attributes });
+            log = format!("{}\n{plan}\n", log.trim_end());
+        }
         std::fs::write(dir.join("server.log"), log).unwrap();
         if self.clock {
             self.stop = Arc::new(AtomicBool::new(false));
@@ -166,14 +177,21 @@ fn run(opts: &Options, change: impl FnOnce(&mut Fake)) -> Ran {
 }
 
 fn run_drafting(opts: &Options, drafts: bool, change: impl FnOnce(&mut Fake)) -> Ran {
+    run_paced(opts, drafts, |_| {}, change)
+}
+
+/// [`run_drafting`] on a mock `pace` sets the prefill and the tokens' cadence of.
+fn run_paced(opts: &Options, drafts: bool, pace: impl FnOnce(&MockState), change: impl FnOnce(&mut Fake)) -> Ran {
     let metrics = if drafts { get(drafted) } else { get(drafted_nothing) };
     let engine = MockEngine::start_with(Router::new().route("/v1/tokenize", post(tokenize)).route("/metrics", metrics));
+    pace(&engine.state);
     let mut fake = Fake {
         url: engine.url().to_string(),
         config_source: "explicit",
         beside: Vec::new(),
         clock: true,
         rows: vec![(11_500_000_000, true)],
+        plan: |_, _| None,
         started: Vec::new(),
         traced: Vec::new(),
         stop: Arc::default(),
@@ -218,6 +236,50 @@ fn each_build_starts_twice_in_mirrored_order_and_every_measure_has_a_figure() {
         assert!(ran.text.contains(section), "{section}: {}", ran.text);
     }
     assert_eq!(exit_code(&ran.record), 0, "{}", ran.text);
+}
+
+/// GitHub #832: where the longest prompt is timed, a short request is sent
+/// while one lane reads another prompt of that length, and its first token
+/// and the longest wait between its tokens are each start's figures.
+#[test]
+fn a_short_request_sent_while_a_long_prompt_is_read_is_timed_on_each_build() {
+    let opts = Options { longest_tokens: 300, reading_head_start: Duration::from_millis(15), ..options("reading") };
+    // Every request waits 60 ms for its first token, then one every 3 ms.
+    let pace = |mock: &MockState| {
+        mock.set_prefill(Duration::from_millis(60));
+        mock.set_token_interval(Duration::from_millis(3));
+    };
+    let ran = run_paced(&opts, true, pace, |_| {});
+    for start in &ran.record.starts {
+        assert!(start.errors.is_empty() && start.void.is_empty(), "{start:?}");
+        let figure = |measure: &str| start.figures.iter().find(|f| f.measure == measure).map(|f| f.value);
+        let first = figure("first token of a short request while 300 tokens are read").expect("its first token");
+        let gap = figure("longest wait between a short request's tokens while 300 tokens are read").expect("its longest wait");
+        assert!((0.06..1.0).contains(&first), "{first}");
+        assert!((0.003..0.5).contains(&gap), "{gap}");
+    }
+    for row in ["| first token of a short request while 300 tokens are read, s |", "| longest wait between a short request's tokens while 300 tokens are read, s |"] {
+        assert!(ran.text.contains(row), "{row}: {}", ran.text);
+    }
+    // The prompt it waits beside is one no other request sent: each start reads it whole.
+    let long: Vec<String> = ran.bodies.iter().map(|b| b["messages"][0]["content"].as_str().unwrap_or("").to_string()).filter(|c| (280..=320).contains(&c.split_whitespace().count())).collect();
+    let distinct: std::collections::BTreeSet<&String> = long.iter().collect();
+    assert_eq!(long.len(), 2 * ran.record.starts.len(), "the 300-token prompt timed alone and the one read beside the short request, each start");
+    assert_eq!(distinct.len(), 2, "one prompt of each, the same on every start");
+    assert_eq!(exit_code(&ran.record), 0, "{}", ran.text);
+}
+
+/// GitHub #832: a long prompt read before the short request was sent beside it
+/// times nothing, and says so.
+#[test]
+fn a_long_prompt_read_before_the_short_request_was_sent_times_no_wait() {
+    let opts = Options { longest_tokens: 300, reading_head_start: Duration::from_millis(150), ..options("read-before") };
+    let ran = run_paced(&opts, true, |mock| mock.set_prefill(Duration::from_millis(20)), |_| {});
+    for start in &ran.record.starts {
+        assert_eq!(start.errors, ["while 300 tokens are read: the 300-token prompt was read before the short request was sent"], "{start:?}");
+        assert!(!start.figures.iter().any(|f| f.measure.contains("while 300 tokens are read")), "{start:?}");
+    }
+    assert_eq!(exit_code(&ran.record), 1, "{}", ran.text);
 }
 
 #[test]
@@ -419,4 +481,79 @@ fn each_request_sent_alone_at_temperature_0_keeps_its_answers_sha256_and_the_tab
         ran.text
     );
     assert!(!ran.text.contains("ANSWERS DIFFER"), "{}", ran.text);
+}
+
+/// GitHub #850: each build may load an artifact of its own
+/// (`--baseline-artifact`, `--candidate-artifact`): the record holds each
+/// build's, and where they differ the tables name it beside the build, which
+/// is all that tells two starts of one server apart.
+#[test]
+fn each_build_names_the_artifact_it_loads_where_they_differ() {
+    let own = Options { build_artifacts: vec!["trellis.ignis".to_string(), "nvfp4.ignis".to_string()], kernels: false, ..options("artifacts") };
+    let ran = run(&own, |_| {});
+    let artifacts: Vec<Option<&str>> = ran.record.builds.iter().map(|b| b.artifact.as_deref()).collect();
+    assert_eq!(artifacts, [Some("trellis.ignis"), Some("nvfp4.ignis")]);
+    let named = "\nEach build on its own artifact.\nbefore: before.exe sha256 0123, on trellis.ignis\nafter: after.exe sha256 0123, on nvfp4.ignis\n";
+    assert!(ran.text.contains(named), "{}", ran.text);
+
+    // One artifact for both, the run's: named once, as before #850.
+    let same = run(&Options { kernels: false, ..options("artifacts-same") }, |_| {});
+    assert_eq!(same.record.builds.iter().map(|b| b.artifact.as_deref()).collect::<Vec<_>>(), [Some("qwen4.ninfer"); 2]);
+    assert!(same.text.contains("\nqwen4.ninfer\nbefore: before.exe sha256 0123\nafter: after.exe sha256 0123\n"), "{}", same.text);
+}
+
+/// GitHub #850: the room each build's load leaves for conversations, off its
+/// plan line: the KV pool's tokens by way of drafting, each start's in order
+/// where they differ, held against the baseline as the figures are; the
+/// expert cache beside it, and any context the load lowered. A room is no
+/// figure: it moves with the card's free memory, and voids nothing.
+#[test]
+fn the_tables_say_the_room_each_load_planned_for_conversations() {
+    let opts = Options { drafting: vec![Drafting::Off.into(), Drafting::Mtp.into()], kernels: false, ..options("room") };
+    let ran = run(&opts, |f| {
+        f.plan = |build, n| match (build, n) {
+            (0, _) => Some((2_516_992, 12_079_595_520, "")),
+            (_, 2) => Some((998_400, 18_124_636_160, "")),
+            (_, 5) => Some((1_003_520, 18_124_636_160, "max_context 262144 -> 196608")),
+            _ => Some((1_003_520, 18_124_636_160, "")),
+        }
+    });
+    let room = ran.record.starts.iter().map(|s| s.room.as_ref().map(|r| (r.kv_pool_tokens, r.kv_pool_bytes, r.expert_cache_bytes))).collect::<Vec<_>>();
+    assert_eq!(room[2], Some((998_400, 998_400 * 3520, 18_124_636_160)), "{room:?}");
+    let section = [
+        "\n## Room for conversations\n\n",
+        "The KV pool each load planned, in tokens: a build's starts in order where they differ.\n\n",
+        "| drafting | before | after | after against before |\n",
+        "|---|--:|--:|--:|\n",
+        "| no drafting | 2,516,992 | 1,003,520 / 998,400 | -60.2% |\n",
+        "| the MTP head | 2,516,992 | 1,003,520 | -60.1% |\n",
+        "\nThe expert cache in VRAM: before 12.08 GB; after 18.12 GB.\n",
+        "after, the MTP head, its start 1: the load adapted max_context 262144 -> 196608.\n",
+    ]
+    .concat();
+    assert!(ran.text.contains(&section), "{}", ran.text);
+    assert!(!ran.text.contains("VOID"), "{}", ran.text);
+    assert_eq!(exit_code(&ran.record), 0, "{}", ran.text);
+    assert!(!run(&Options { kernels: false, ..options("room-none") }, |_| {}).text.contains("Room for conversations"), "no plan line, no room");
+}
+
+/// GitHub #850: a record saved before #850, its builds without their
+/// artifacts and its starts without their room, is read again
+/// (`--from`) and printed as it was.
+#[test]
+fn a_record_saved_before_each_build_had_its_artifact_prints_as_it_did() {
+    let ran = run(&Options { kernels: false, ..options("older") }, |f| f.plan = |_, _| Some((2_516_992, 12_079_595_520, "")));
+    let mut saved: Value = serde_json::to_value(&ran.record).unwrap();
+    for build in saved["builds"].as_array_mut().unwrap() {
+        build.as_object_mut().unwrap().remove("artifact").expect("a new record names each build's artifact");
+    }
+    for start in saved["starts"].as_array_mut().unwrap() {
+        start.as_object_mut().unwrap().remove("room").expect("a new record holds each start's room");
+    }
+    let older: Record = serde_json::from_value(saved).unwrap();
+    assert!(older.builds.iter().all(|b| b.artifact.is_none()) && older.starts.iter().all(|s| s.room.is_none()));
+    let mut now = ran.record.clone();
+    now.starts.iter_mut().for_each(|s| s.room = None);
+    assert_eq!(render(&older), render(&now), "the artifact named once, as the run's");
+    assert!(render(&older).contains("\nqwen4.ninfer\nbefore: before.exe sha256 0123\n"), "{}", render(&older));
 }

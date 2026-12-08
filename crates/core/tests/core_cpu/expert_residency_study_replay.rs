@@ -322,7 +322,7 @@ fn report(label: &str, rates: &[(String, f64)], one: &Tally, three: &Tally) {
 fn decode_on_real_routing_matches_the_simulation() {
     let Some(study) = study() else { return };
     let (rates, one, three) = decode_replay(study, 0, None);
-    println!("{}", cache_plan(study));
+    println!("{:?}", cache_plan(study));
     report("W = 0", &rates, &one, &three);
     for (domain, simulated) in SIMULATED {
         let (_, mean) = rates.iter().find(|(d, _)| d == domain).expect("every domain traced");

@@ -27,6 +27,7 @@ namespace {
 std::atomic<int> g_decode_grid[kMoeMaxDevices];  // 0 until the device is prepared for this set
 std::atomic<int> g_staged_grid[kMoeMaxDevices];
 std::atomic<int> g_cluster_size[kMoeMaxDevices];  // 0: the device runs no decode cluster
+std::atomic<int> g_nvfp4_grid[kMoeMaxDevices];    // 0: the device runs no NVFP4 decode kernel
 
 int32_t prepare(int device) {
   int grid = 0, staged_grid = 0;
@@ -40,13 +41,17 @@ int32_t prepare(int device) {
   }
   // A device the staged kernel does not fit (its shared memory), or that has no image of it (it
   // compiles for the sm_120a set alone, GitHub #456), runs the register kernel on the tickets
-  // route at every width.
-  if (routes && prepare_decode_staged(&staged_grid) != 0) {
-    staged_grid = 0;
-    (void)cudaGetLastError();  // a kernel this device cannot run is an answer here, not an error to keep
-  }
+  // route at every width: its grid is 0 there, and the prepare records no error for it.
+  if (routes) prepare_decode_staged(&staged_grid);
   int cluster_size = 0;
   if (routes) prepare_decode_clusters(&cluster_size);
+#if defined(IGNIS_MOE_SET_QWEN4_35B_A3B)
+  // Likewise the NVFP4 decode kernel, which only the sm_120a set holds: elsewhere its entry refuses. The switch
+  // above leaves it prepared, since an NVFP4 file's decode has no other route.
+  int nvfp4_grid = 0;
+  prepare_nvfp4_decode(&nvfp4_grid);
+  g_nvfp4_grid[device].store(nvfp4_grid);
+#endif
   g_cluster_size[device].store(cluster_size);
   g_staged_grid[device].store(staged_grid);
   g_decode_grid[device].store(grid);
@@ -75,6 +80,7 @@ int32_t require_prepared(const char *op, DecodeLaunch *decode) {
     decode->grid = grid;
     decode->staged_grid = g_staged_grid[device].load();
     decode->cluster_size = g_cluster_size[device].load();
+    decode->nvfp4_grid = g_nvfp4_grid[device].load();
   }
   return 0;
 }

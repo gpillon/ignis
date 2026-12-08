@@ -263,8 +263,8 @@ Linux ([finding](../../findings/2026-10-18-rtxpro6000-profile-measured.md)).
 | N-gram hot rows | not applicable | `auto` | `auto` |
 | Context priority (`vram.context_priority`) | not applicable | 100 | 0 |
 
-Qwen4-35B-A3B's column takes the 5090's values, derived and not measured on
-this card.
+Qwen4-35B-A3B's column, from 0.12.0, takes the 5090's values, derived and not
+measured on this card; in 0.11.3 the profile did not size it.
 
 Why each:
 
@@ -585,7 +585,7 @@ has to give, and one you named drops to the prefill chunk first. A value you
 name yourself never adapts, and the `ignis.runtime.vram_plan` log event lists
 every step taken ([Configuration](../configuration/index.md)); so does
 `GET /v1/models`, in `adapted`, beside the context and the decode lanes the
-load runs ([the API](../api/index.md)). An expert model (Qwen4-35B-A3B,
+load runs ([the API](../api/index.md)). From 0.12.0 an expert model (Qwen4-35B-A3B,
 Flash-Next) lowers a context the profile gave too, by the same steps, as far
 as its context priority says, and its `ignis.runtime.flash_next_plan` event
 says so in `adapted`

@@ -37,11 +37,11 @@ fn the_small_cards_default_metrics_port_is_the_servers() {
 mod qwen4 {
     use ignis_bench::qwen4::{launch_args, plan_in, refusal_in, Plan, Setting};
     use ignis_core::compute::ModelFamily;
-    use ignis_core::residency::{plan_host, ExpertCachePlanError, HostPlanRequest};
+    use ignis_core::residency::{plan_host, ClassSet, ExpertCachePlanError, HostPlanRequest};
     use ignis_core::{plan_vram, VramPlan, VramPlanError, VramRequest};
     use ignis_server::config::{resolve, ConfigOutcome};
     use ignis_server::load::LoadError;
-    use ignis_server::runtime::{log_flash_next_host_plan, log_flash_next_plan, FlashNextHostDetails, FlashNextLoadError};
+    use ignis_server::runtime::{log_flash_next_host_plan, log_flash_next_plan, FlashNextHostDetails, FlashNextLoadError, PlannedExperts};
     use tracing_subscriber::layer::SubscriberExt;
 
     /// The bench crate cannot depend on this one: what it copies is held here.
@@ -129,7 +129,8 @@ mod qwen4 {
         let subscriber = tracing_subscriber::registry().with(ignis_logging::JsonLayer::new(sink.clone()));
         tracing::subscriber::with_default(subscriber, || {
             log_flash_next_host_plan(ModelFamily::Qwen4_35bA3b, &request, &host, details);
-            log_flash_next_plan(ModelFamily::Qwen4_35bA3b, &plan, 0.9, 1, "off", Default::default(), start, None, &Default::default());
+            let experts = PlannedExperts { format: ClassSet::Trellis, bytes: 12 << 30 };
+            log_flash_next_plan(ModelFamily::Qwen4_35bA3b, &plan, 0.9, 1, "off", Default::default(), experts, start, None, &Default::default());
         });
         let read = plan_in(&sink.lines().join("\n")).expect("both events are read");
         assert_eq!(read, Plan { expert_cache_bytes: plan.expert_cache_bytes, expert_pool_bytes: 12 << 30, host_needed_bytes: 19 << 30 });

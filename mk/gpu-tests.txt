@@ -50,7 +50,7 @@
 # and arm), runs more than about four minutes on the RTX 5090, or measures
 # rather than checks (a timing, a sweep, a study); an exhaustive one whose
 # env knobs keep one run of each code path is `narrow` instead. The other
-# exhaustive files have no such knob: flash_next_speculative_gpu's two switch
+# exhaustive files have no such knob: flash_next_speculative_gpu's three switch
 # the load's configuration, extended_round_class_gpu sets its own and reads
 # its cells only without the other, flash_next_acceptance_gpu's names a corpus
 # file, and flash_next_vision_speculative_gpu, chunked_prefill_self_oracle_gpu
@@ -216,6 +216,7 @@ measured crates/core/tests/kv_format_leaf_agreement.rs           1s
 measured crates/core/tests/kv_format_pool_gpu.rs                 1s
 measured crates/core/tests/model_load_gpu.rs                     9s
 measured crates/core/tests/moe_artifact_gpu.rs                   7s
+measured crates/core/tests/moe_nvfp4_gpu.rs                      9s
 measured crates/core/tests/moe_ops_gpu.rs                        1s
 measured crates/core/tests/mtp_head_gpu.rs                       70s
 measured crates/core/tests/mtp_replay_seams_gpu.rs               33s
@@ -284,6 +285,7 @@ measured crates/server/tests/model_switch_gpu.rs                 59s
 measured crates/server/tests/mtp_serving_gpu.rs                  111s
 measured crates/server/tests/openai_http_gpu.rs                  63s
 measured crates/server/tests/oracle_teacher_forced_gpu.rs        12s
+measured crates/server/tests/qwen4_nvfp4_gpu.rs                  62s
 measured crates/server/tests/vision_residency_gpu.rs             18s
 
 # --- what the tests ask of the machine beside the card (#904) -----------------
@@ -325,6 +327,7 @@ canary crates/runtime/tests/qwen4_dflash2_moves_gpu.rs fn qwen4 dflash2 kv-host
 exempt crates/artifact/tests/flash_next_artifact.rs: its leg hashes the Flash-Next artifact's expert bytes on the CPU, which guards the artifact and not the code: a not-GPU leg the profile skips by name ($NotGpuLegs), run after each conversion or pack of the artifact (tools/flash-next-converter/launch.ps1 runs it)
 quick crates/artifact/tests/layer_reference_real.rs layers artifact
 quick crates/artifact/tests/nvml_memory_gpu.rs load artifact
+exempt crates/artifact/tests/qwen4_nvfp4_artifact.rs: its leg opens the DFlash2 drafter of Qwen4-35B-A3B's NVFP4 file on the CPU, which guards the file and not the code: a not-GPU leg the profile skips by name ($NotGpuLegs), run after each pack of the file
 
 # --- crates/core ----------------------------------------------------------------
 full crates/core/tests/chunk_decomposition_gpu.rs prefill
@@ -378,6 +381,7 @@ quick crates/core/tests/kv_format_leaf_agreement.rs hq seq
 quick crates/core/tests/kv_format_pool_gpu.rs hq seq load
 quick crates/core/tests/model_load_gpu.rs load artifact
 quick crates/core/tests/moe_artifact_gpu.rs moe fn artifact
+quick crates/core/tests/moe_nvfp4_gpu.rs moe fn
 quick crates/core/tests/moe_ops_gpu.rs moe
 quick crates/core/tests/mtp_head_gpu.rs mtp
 quick crates/core/tests/mtp_replay_seams_gpu.rs mtp rounds
@@ -493,6 +497,7 @@ full crates/server/tests/needle_128k_gpu.rs serving bench
 quick crates/server/tests/openai_http_gpu.rs serving
 quick crates/server/tests/oracle_teacher_forced_gpu.rs layers bench
 full crates/server/tests/qwen4_acceptance_gpu.rs fn qwen4 bench
+quick crates/server/tests/qwen4_nvfp4_gpu.rs load qwen4 moe
 full crates/server/tests/route_policy_comparison_gpu.rs prefill layers bench
 quick crates/server/tests/solo_width_gpu.rs load prefill
 exempt crates/server/tests/speech_catalog_hf.rs: its leg downloads the speech catalog's smallest entry, a not-GPU leg the profile skips by name ($NotGpuLegs)

@@ -611,7 +611,7 @@ mod tests {
             path.ends_with(&entry.artifact).then_some(ModelFamily::Qwen38_27b)
         };
         let rows = list_rows(&catalog, Path::new("m"), &sizes(&on), &family_of);
-        assert_eq!(rows.len(), 16);
+        assert_eq!(rows.len(), 17);
         assert_eq!(
             rows.iter().map(|row| (row.entry.id.as_str(), row.on_disk, row.family)).collect::<Vec<_>>(),
             [
@@ -626,6 +626,7 @@ mod tests {
                 ("qwen3.8-27b-12g", OnDisk::Absent, None),
                 ("qwen3.8-27b-abliterated-12g", OnDisk::Absent, None),
                 ("qwen4-35b-a3b-trellis-3bpw", OnDisk::Absent, None),
+                ("qwen4-35b-a3b-nvfp4", OnDisk::Absent, None),
                 ("qwen3-asr-1.7b", OnDisk::Absent, None),
                 ("qwen3-asr-1.7b-q8", OnDisk::Absent, None),
                 ("qwen3-asr-0.6b", OnDisk::Absent, None),
@@ -701,7 +702,7 @@ mod tests {
         assert_eq!(fetched(&catalog, &["QWEN3.8-27B", "qwen3.8-27b-16g"], false, sixteen), Ok(vec!["qwen3.8-27b-16g".to_owned()]));
         for card in [Some(&on(CardClass::Gb32)), None] {
             assert_eq!(fetched(&catalog, &["qwen3.8-27b"], false, card), Ok(vec!["qwen3.8-27b".to_owned()]), "{card:?}: nothing changes");
-            assert_eq!(fetched(&catalog, &[], true, card).unwrap().len(), 15, "{card:?}");
+            assert_eq!(fetched(&catalog, &[], true, card).unwrap().len(), 16, "{card:?}");
         }
     }
 
@@ -787,19 +788,26 @@ mod tests {
     }
 
     /// Spec #842: `model download qwen4-35b-a3b`, the family's name, fetches
-    /// the card's default entry, the same file as naming its id does, and is
-    /// refused on a card that loads none of the family's entries, as before:
-    /// since GitHub #862 a card of the 24 GB class or larger of every
-    /// generation loads the trellis file, a 16 GB card none.
+    /// the card's default entry, the same file as naming its id does: the
+    /// NVFP4 file on a Blackwell card of 32 GB or more and with no card read,
+    /// the trellis file on a card of the 24 GB class or larger of every
+    /// generation below that (GitHub #862); the trellis file by its id beside
+    /// the NVFP4 one; and is refused on a card that loads none of the family's
+    /// entries, a 16 GB card, as before.
     #[test]
     fn a_download_naming_the_family_fetches_the_default_entry() {
         let catalog = super::super::catalog::testing::built_in();
-        let id = "qwen4-35b-a3b-trellis-3bpw".to_owned();
+        let (id, trellis) = ("qwen4-35b-a3b-nvfp4".to_owned(), "qwen4-35b-a3b-trellis-3bpw".to_owned());
         let pro = on(CardClass::Gb96);
-        let (ampere, ada) = (rtx_3090(), crate::config::profile::testing::rtx_4090());
-        for card in [Some(&ampere), Some(&ada), Some(&crate::config::profile::testing::rtx_5090()), Some(&pro), None] {
+        for card in [Some(&crate::config::profile::testing::rtx_5090()), Some(&pro), None] {
             assert_eq!(fetched(&catalog, &["qwen4-35b-a3b"], false, card), Ok(vec![id.clone()]), "{card:?}");
             assert_eq!(fetched(&catalog, &["qwen4-35b-a3b", &id], false, card), Ok(vec![id.clone()]), "once: {card:?}");
+            assert_eq!(fetched(&catalog, &["qwen4-35b-a3b", &trellis], false, card), Ok(vec![id.clone(), trellis.clone()]), "both files: {card:?}");
+        }
+        let (ampere, ada, blackwell_24) = (rtx_3090(), crate::config::profile::testing::rtx_4090(), on(CardClass::Gb24));
+        for card in [Some(&ampere), Some(&ada), Some(&blackwell_24)] {
+            assert_eq!(fetched(&catalog, &["qwen4-35b-a3b"], false, card), Ok(vec![trellis.clone()]), "{card:?}");
+            assert_eq!(fetched(&catalog, &["qwen4-35b-a3b", &trellis], false, card), Ok(vec![trellis.clone()]), "once: {card:?}");
         }
         let err = fetched(&catalog, &["qwen4-35b-a3b"], false, Some(&on(CardClass::Gb16))).unwrap_err();
         assert!(err.starts_with("nothing fetched") && err.contains("qwen4-35b-a3b needs"), "{err}");
@@ -905,7 +913,7 @@ mod tests {
             let line = lines.iter().find(|line| line.split_whitespace().next() == Some(id)).unwrap_or_else(|| panic!("{id}: {text}"));
             line.split_whitespace().rev().nth(1).unwrap()
         };
-        for id in ["qwen3.8-27b", "qwen3.8-flash-next", "ignis-image-2.1-turbo", "swift-1.5-27b"] {
+        for id in ["qwen3.8-27b", "qwen3.8-flash-next", "ignis-image-2.1-turbo", "swift-1.5-27b", "qwen4-35b-a3b-nvfp4"] {
             assert_eq!(available(id), "no", "{id}: {text}");
         }
         for id in ["qwen3.8-27b-16g", "qwen3.8-27b-abliterated-16g", "swift-1.5-27b-16g", "qwen4-35b-a3b-trellis-3bpw", "qwen3-asr-1.7b", "nemotron-3-diarization"] {

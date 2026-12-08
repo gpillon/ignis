@@ -7,6 +7,12 @@
 //! [`crate::step::decode_flash_next_verify_forced`]). No serving path calls
 //! these; they sit apart from the engine's serving code so that the seam guard
 //! (`crates/core/tests/core_cpu/replay_seams_test_only.rs`) holds.
+//!
+//! GitHub #847: so does the row the drafting suite's near-tie rule reads on a
+//! file whose prompt route reads the experts otherwise than its rounds
+//! ([`FlashNextEngine::writing_logits`]): one lane walked through one-token
+//! rounds on any load, a drafter's included, its draws pinned by permitted
+//! sets rather than forced.
 
 use super::*;
 use crate::step::{decode_flash_next_forced, decode_flash_next_verify_forced};
@@ -92,6 +98,49 @@ impl FlashNextEngine {
             contexts.push(context);
         }
         Ok(ForcedWalk { engine: self, sequences, contexts })
+    }
+
+    /// The logits row the writing route reads after `prompt` and `text`, as
+    /// floats: `prompt` prefilled on a fresh sequence as a generate prefills
+    /// it, then one lane's one-token rounds, speculation off, along `text`,
+    /// each draw but the last pinned to the text's next token by a permitted
+    /// set of that one id, so the lane walks the text whatever it would have
+    /// picked; the row is the last round's, which consumed the text's last
+    /// token and drew free (a permitted set refuses the copy). The prompt
+    /// route's counterpart is [`FlashNextEngine::last_logits`]. Fails on an
+    /// empty `text`, the row after `prompt` being the prefill's, and where the
+    /// prefill drew another token than the text's first.
+    ///
+    /// Test-only: its caller, `tests/flash_next_speculative_gpu.rs`, is an
+    /// integration test outside the crate. No serving path calls it.
+    #[doc(hidden)]
+    pub fn writing_logits(&self, prompt: &[u32], text: &[u32]) -> Result<Vec<f32>, String> {
+        let Some(&first) = text.first() else {
+            return Err("an empty text: the row after the prompt alone is the prefill's".into());
+        };
+        let mut seq = self.pool.alloc(self.options.max_context_tokens)?;
+        let mut context = self.table.new_context();
+        let mut ngram = vec![0u8; prompt.len() * self.table.token_bytes()];
+        self.table.stage(&mut context, prompt, &mut ngram)?;
+        let ids: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
+        prefill_flash_next(&self.model, &self.pool, &mut seq, &ids, 0, None, false, SamplingParams::greedy(), &[], Redirect::NONE, &ngram, None, None, None)?;
+        if seq.pending_token() != Some(first as i32) {
+            return Err(format!("the prompt drew {:?}, not the text's first token {first}", seq.pending_token()));
+        }
+        let mut rows = vec![0u8; self.table.token_bytes()];
+        let mut row = vec![0u16; self.vocab()];
+        for at in 1..=text.len() {
+            let pending = [text[at - 1]];
+            self.table.begin_batch(&mut [(&mut context, &pending[..])])?.finish(&mut rows)?;
+            let pin = text.get(at).map(|&t| t as i32);
+            let permitted = pin.map_or(Vec::new(), |t| vec![t]);
+            let out = if pin.is_none() { Some(&mut row[..]) } else { None };
+            decode_flash_next(&self.model, &self.pool, &mut [&mut seq], &[(SamplingParams::greedy(), &permitted[..])], &rows, out)?;
+            if pin.is_some() && seq.pending_token() != pin {
+                return Err(format!("at {at}: the round drew {:?}, not the pinned {}", seq.pending_token(), text[at]));
+            }
+        }
+        Ok(row.iter().map(|&bits| f32::from_bits(u32::from(bits) << 16)).collect())
     }
 }
 

@@ -174,7 +174,7 @@ DFlash2 is never switched off; a budget named with
 `make` leaves the 27B's context to the profile, so it adapts; `MAX_CONTEXT=n`
 names one, which does not.
 
-An expert model (Qwen4-35B-A3B, Flash-Next) adapts its context alone, and for
+From 0.12.0 an expert model (Qwen4-35B-A3B, Flash-Next) adapts its context alone, and for
 another reason: not because its plan is refused, since its expert cache takes
 what the plan leaves, but because every routed expert on the card is faster
 than experts streamed from host memory. When the context the profile or the
@@ -219,6 +219,11 @@ the card.
 **At runtime.** `GET /v1/config` shows the running configuration (fields
 declared visible only: never the API key); `GET /v1/config?format=yaml` shows
 it as the config file it amounts to, the text `config print` writes.
+From 0.12.0 both answers name the adaptations the load took beside it, in the
+`ignis-model-adapted` header, as `GET /v1/models` spells them in `adapted`
+(`max_context 1048576 -> 917504 (adapt_context_step 65536, every expert in
+VRAM)`); a load that adapted nothing sends no such header, and 0.11.3 sends it
+on no load.
 Both are in the file's shape: a group key holds the shared value, and a model
 family's section (the loaded model's too) sits beside it wherever that family's
 value differs, so what the loaded model runs with is its section's, else the

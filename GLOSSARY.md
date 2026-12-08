@@ -301,9 +301,19 @@ calibration distortion: per expert projection on Flash-Next and Qwen4-35B-A3B
 (one of 2, 2.5, 3, 4; mean 2.5 and 3 bits per weight), per projection on a 27B
 artifact whose **body format** is trellis (2 to 6).
 
+**Expert format**:
+The weight format of an expert model's routed experts, one for all of a
+file's: **trellis**, at a **K** per expert projection, or **NVFP4**, which
+only Qwen4-35B-A3B's second file has (ADR 0108). Read from the file's expert
+objects, never configured; a file whose experts mix two is refused. The
+expert kernels are chosen by the format of the slot table they are given, so
+the MTP head's experts, trellis in either file, run beside NVFP4 ones.
+_Avoid_: body format (the 27B's layers'), quant, precision.
+
 **K class**:
-Expert projections of one shape and one K, hence one byte size: eight classes,
-each with its own slot pool in the expert cache.
+Expert projections of one shape and one encoding, hence one byte size, each
+class with its own slot pool in the expert cache: a trellis file's eight, by
+shape and **K**, and an NVFP4 file's two, gate/up's and down's.
 
 **Expert pool**:
 Every expert projection, in pinned host RAM for the life of the load. Only an
@@ -650,9 +660,16 @@ The artifact crate's export for a bound tensor: device pointer, storage layout,
 format and shape, so the program binds planes directly with no host dequant.
 
 **NVFP4**:
-The weight quantization format of most of the model: E2M1 values, an E4M3
-group scale per 16 stored in a separate **scale plane**
-(`blockscale-k16-m128x4-v1` layout), and a per-tensor **weight divisor**.
+The weight quantization format of most of the 27B's model, and an **expert
+format** of Qwen4-35B-A3B's (ADR 0108): E2M1 values, an E4M3 group scale per
+16 stored in a separate **scale plane** (`blockscale-k16-m128x4-v1` layout),
+and a per-tensor **weight divisor**. An expert projection's record keeps
+beside its divisor the checkpoint's weight scale it was made from, and each
+layer has two **activation divisors**, gate/up's and down's, which its
+experts share, each kept beside the checkpoint's static activation scale:
+a prompt chunk's rows go to FP4 by that scale, a written row stays in 16 bits.
+The kernels multiply by the scales, since about one in seven is the
+reciprocal of no binary32 divisor.
 
 **hq-e8-2b**:
 The reference's HyperQuant KV cache format, and the profile the owner actually
@@ -746,20 +763,40 @@ _Avoid_: modality (the 27B already takes images in), pipeline
 
 **Served id**:
 The name a client puts in a request's `model` and `GET /v1/models` reports:
-the operator's `model.id`, or the family's default id when none is named. It
-tells artifacts of one family apart; the family never does.
+the id of the **catalog entry** a start loads, whichever id named it (an
+**alias** or a **family name** is served under the entry that answers to it),
+or, for an artifact loaded by its path, the operator's `model.id`, else its
+family's own id. It tells artifacts of one family apart; the family never does.
 _Avoid_: model name
 
 **Alias**:
-A served id one catalog entry also answers to on a card that cannot load that
-id's own entry, its **card class** below the entry's or its **GPU generation**
-older: its family's default id, or another entry's served id of the same
-family (ADR 0064, ADR 0079). It resolves only within
+An id one catalog entry also answers to (ADR 0064, ADR 0079): another entry's
+served id of the same family, or its family's own id, on a card that cannot
+load that id's own entry, its **card class** below the entry's or its **GPU
+generation** older; or a **family name**, which no entry has, on every card.
+It resolves only within
 one model family — the entry that answers to it holds an artifact whose header
 names that family — and only to an entry the card can load. Entries of
 different card classes may answer to one id, and where several fit the card
 the one of the largest class answers (ADR 0098): `qwen3.8-27b` is the 16 GB
-27B's on a 16 GB card and the 12 GB 27B's on a 12 GB one.
+27B's on a 16 GB card and the 12 GB 27B's on a 12 GB one. Within one class
+the **class default** answers.
+
+**Family name**:
+A model family's own id that no catalog entry has as its served id
+(`qwen4-35b-a3b`): the family's files, one entry each under an id of its own,
+list it as an **alias**, and it answers with
+the largest card class that fits and, in it, the **class default** (ADR 0064).
+A request naming it is served by the loaded model when that model is one of
+its entries.
+_Avoid_: model name, default model (the server's `model.id` default)
+
+**Class default**:
+The one entry of a card class that states `default: true` among the entries
+of that class answering to one id: the file a **family name** loads on a card
+of the class (ADR 0064). Two entries of one class answer to one id only where
+exactly one of them is the class default.
+_Avoid_: preferred file, default model
 
 **Fine-tune**:
 A catalog entry of a model family whose weights are another party's
@@ -791,7 +828,8 @@ refused by class; every built-in text and image model states it, while the
 speech models and the diarizer, which run on the CPU, state none), the oldest
 **GPU generation** it loads on (`generation`, optional: an entry stating none
 loads on every generation the build runs on), the
-**aliases** it may answer to (ADR 0064), its **model family** when
+**aliases** it may answer to (ADR 0064), whether it is their **class
+default** (`default`), its **model family** when
 neither its id nor its aliases name one (`family`, ADR 0064), and the license
 its weights are published under (`license`: the license's identifier and a link
 to its text; every built-in entry states it, an operator entry may; ADR 0078). An
@@ -2131,11 +2169,15 @@ fixed order, until its VRAM plan fits (ADR 0063): the drafter's `shortlist`
 head to `full`, then the context down its **ladder**, then one decode lane (a
 load at one lane already, as under `rtx-12gb`, has no lane step). Only a plan
 refused below its minimum adapts; one that fits as configured changes nothing.
-An expert model's load (Flash-Next's program) adapts that context alone, by
-another criterion: where every routed expert and one full sequence do not fit
-the budget together, down the same ladder by the share of the shortfall its
-**context priority** gives the context, the experts paying the rest from host
-memory (#843, #861).
+An expert model's load (Flash-Next's program, Qwen4-35B-A3B in either
+**expert format**) adapts that context alone, by another criterion: where every
+routed expert and one full sequence do not fit the budget together, down the
+same ladder by the share of the shortfall its **context priority** gives the
+context, the experts paying the rest from host memory (#843, #861); an NVFP4
+load, whose experts never leave the device, pays nothing from them and is
+refused where they do not all fit, with the VRAM it lacks and the trellis id
+that loads in that budget (#847). A context the user set, or one beside a KV
+pool the user sized, is never lowered.
 
 **Ladder**:
 The contexts an adaptation plans, from the configured one down every multiple

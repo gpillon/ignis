@@ -1,0 +1,44 @@
+---
+status: accepted
+---
+
+# Qwen4-35B-A3B's experts are trellis at 3 bits on every card, and NVFP4 in a second file on Blackwell cards of 32 GB and more
+
+Qwen4-35B-A3B has Flash-Next's architecture at smaller dimensions. Its routed experts come in two files of the one
+model, each with its catalog id, and a file's **expert format** is read from the file, never configured; everything
+else in the two files is the same bytes, the DFlash2 drafter a file beside the trellis one and a part of the NVFP4
+one.
+
+- **Trellis at 3 bits on every class the model loads on** (`qwen4-35b-a3b-trellis-3bpw`): ADR 0044's code at a mean
+  of 3 bits per weight, one artifact for every card. A 32 GB card holds every expert; a smaller one keeps the least
+  used in host RAM, as Flash-Next does.
+- **NVFP4 on Blackwell cards of 32 GB and more** (`qwen4-35b-a3b-nvfp4`): the experts of a published, calibrated
+  checkpoint (`RadixArk/Qwen4-35B-A3B-NVFP4`, made with NVIDIA's Model Optimizer), at the revision
+  `docs/formats/flash-next-layout.md` §15.1 pins, never our own calibration. Only Blackwell has the FP4 tensor
+  cores, so another generation is refused by name.
+  - A prompt chunk multiplies them on FP4 activations, quantized once per layer and side by the checkpoint's static
+    scale, at eight times the 16-bit rate: the experts were the largest item of a long prompt's first token.
+  - A written row, decode or verify, multiplies them on 16-bit activations at every width, so a row's result does
+    not depend on how many rows share its round (ADR 0056), and writing is bound by the bytes it reads anyway.
+  - Every expert stays in VRAM (ADR 0054), about 6 GB more than trellis. A context the profile gave is lowered
+    until they fit beside one full sequence (ADR 0063); where no context holds them the load is refused with the
+    VRAM it lacks and the trellis id. The kernels read their records through the residency's slot table, so a later
+    residency can offload them unchanged.
+  - The MTP head keeps its trellis experts in both files, so drafting answers alike whichever file runs.
+- **The default on Blackwell cards of 32 GB and more.** [#850 DECISION, to fill from the finding's numbers: the
+  family name `qwen4-35b-a3b` answers there with the NVFP4 file | the trellis file, because <first token at 8,192
+  and 65,536 tokens, writing at one and four requests with drafting off, the MTP head and DFlash2, the room for
+  conversations each leaves, the KLD on both routes>.] The other file stays loadable by its id. Below that class,
+  and on another generation, the trellis file is the only one.
+
+## Considered Options
+
+- **2.5 bits, Flash-Next's rate.** More experts would fit a smaller card, at a quality cost on every card.
+- **4-bit trellis on the 32 GB card.** A second file without the FP4 tensor cores' rate.
+- **FP4 activations for written rows.** Writing is bound by the bytes it reads, so they would buy little. FP8 or
+  8-bit integer activations come next only if 16-bit writing measures slower than trellis, the owner choosing with
+  the numbers.
+- **An NVFP4 MTP head.** Made only if NVFP4 writing measures faster than trellis writing.
+- **NVFP4 experts in host RAM, or NVFP4 on 16 and 24 GB cards.** No route reads them from the host: that is the
+  expert residency spec's.
+- **NVFP4 for the dense matrices.** They stay the trellis file's FP8, byte for byte.

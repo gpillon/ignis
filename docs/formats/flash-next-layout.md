@@ -943,6 +943,17 @@ pinned revision first, and stops at any file the checkpoint does not publish; it
 JSON files at the root only, holds each shard to its LFS SHA-256, and writes `ignis-source.json`. Then
 `ignis-artifact-experts convert --checkpoint <dir> --base qwen4_35b_a3b.ignis --work <work>` (at most 4 threads),
 `ignis-artifact-experts pack --base qwen4_35b_a3b.ignis --work <work> --weights-id <id> --date <day>
---smallest-card 32 --out qwen4_35b_a3b_nvfp4.ignis`, which ends by `check`: it reads both files whole, and every
-object of the trellis file that is not a routed expert is in the new one, in the same part, with the same
-descriptor and the same SHA-256; every routed expert is the work tree's record; nothing else is there.
+--smallest-card 32 --added-part dflash2 --out qwen4_35b_a3b_nvfp4.ignis`, which ends by `check`: it reads both files
+whole, and every object of the trellis file that is not a routed expert is in the new one, in the same part, with
+the same descriptor and the same SHA-256; every routed expert is the work tree's record; nothing else is there but
+the parts added beside the trellis file that `--added-part` names.
+
+**The drafter** (GitHub #851). The DFlash2 drafter is added beside the trellis file in a file of its own,
+`qwen4_35b_a3b.dflash2.ignis`, pinned to the trellis model's hash (#818, `ignis-file.md`). `--added-part dflash2`
+carries it into the NVFP4 file as its `dflash2` part, after the trellis file's parts: its objects, its SHA-256, its
+identity, version and date as they are, and its conversion's record as `record/dflash2.json` in the record part. The
+NVFP4 model is the trellis model with its routed experts re-quantized, so the drafter is its own: the part is pinned
+to the NVFP4 model's hash, which it does not enter (it loads on its own), so the file's hash is the one it has
+without the drafter. Only the trellis model's added file is carried: one that is missing or another model's is
+refused by its name, and beside the NVFP4 file the trellis file's drafter is another model's, refused at a load.
+`check` holds each part after the trellis file's, and its record, to the added file beside the trellis file.

@@ -129,7 +129,11 @@ the **prefill staging** ring and the residency tables. The ring's
 bytes serve the expert cache too while no prefill runs, and go back before the
 next prefill or image encode: one line, used twice
 ([the staging ring lent](../configuration/vram-and-kv-pool.md#the-staging-ring-lent-to-the-expert-cache)).
-Qwen4-35B-A3B has the same lines. A set of experts that fits whole
+Qwen4-35B-A3B has the same lines. From 0.12.0 the start's
+`ignis.runtime.flash_next_plan` line also names the experts' format,
+`expert_format` (`trellis` or `nvfp4`, as the file stores them), and the bytes
+they all take in it, `expert_bytes`, beside `expert_cache_bytes`, what of them
+the card holds. A set of experts that fits whole
 is kept whole in VRAM however small it is: the 12 GiB floor holds only for a
 cache that leaves some of them in host RAM. Its
 [DFlash2 drafter](speculative-decoding.md#qwen4-35b-a3bs-two-drafters), when you
@@ -151,6 +155,14 @@ every expert and the context the profile or the default gave do not fit
 together, `vram.context_priority` decides which gives way
 ([context or experts](#context-or-experts)); a context you name is planned as
 given.
+From 0.12.0 a file whose routed experts are NVFP4 runs with every expert on the
+card: no route reads them from host memory, so they pay none of the shortfall.
+Where the plan the load keeps does not hold them all (at priority 0, where no
+step does; at a priority above 0, wherever the experts are left a share), the
+start is refused, naming the bytes the budget lacks at the smallest context it
+tried and the trellis file, `qwen4-35b-a3b-trellis-3bpw`, whose experts the
+plan can keep in host memory. NVFP4 experts also need a Blackwell card: on any
+other the start is refused, naming the card and its generation.
 
 Because the KV pool is the remainder, it is the line that moves when something
 else changes. Raising `--model-max-context`, turning vision on, adding lanes or

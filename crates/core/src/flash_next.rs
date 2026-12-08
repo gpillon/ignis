@@ -14,7 +14,7 @@
 use std::path::{Path, PathBuf};
 
 use ignis_artifact::flash_next::{self, FlashNextGeometry, FlashNextPlan};
-use ignis_artifact::packer::{ARTIFACT_FILE_NAME, QWEN4_35B_A3B_ARTIFACT_FILE_NAME};
+use ignis_artifact::packer::{ARTIFACT_FILE_NAME, QWEN4_35B_A3B_ARTIFACT_FILE_NAME, QWEN4_35B_A3B_NVFP4_ARTIFACT_FILE_NAME};
 use ignis_artifact::{materialize, CudaDevice, Device, MaterializedArtifact, Reader};
 
 use crate::compute::{ModelConfig, ModelFamily};
@@ -28,7 +28,8 @@ use crate::residency::load::{
     stream_pinned_records,
 };
 use crate::residency::{
-    default_prefetch_budget, holds_every_expert, lend_slots, min_slots_per_class, pin_hot_experts, plan_expert_cache,
+    default_prefetch_budget, holds_every_expert, lend_slots, min_slots_per_class, offloaded_nvfp4_refusal, pin_hot_experts,
+    plan_expert_cache,
     residency_table_bytes, staging_ring_bytes_for, warm_start_order, ExpertCachePlan, ExpertCachePlanError,
     ExpertCacheRequest, ExpertCatalog, ExpertLend, ExpertRebalance, ExpertTraffic, KClass, Lend, PinRefused,
     PinnedExperts, Rebalance, EXPERT_CACHE_FLOOR_BYTES,
@@ -348,6 +349,8 @@ pub fn lend_settings(options: &EngineOptions, catalog: &ExpertCatalog) -> Option
 pub fn build_residency(path: &Path, plan: &FlashNextPlan, options: &EngineOptions) -> Result<DeviceResidency, String> {
     let index = &plan.experts;
     let cat = catalog(index)?;
+    // GitHub #847: NVFP4 experts are all on the device, or not loaded.
+    offloaded_nvfp4_refusal(&cat, options.expert_cache_bytes)?;
     let layout = pool_layout(index);
     let traffic = expert_traffic(path, &cat)?;
     // A device-only residency never misses, so it never stages: no ring, as
@@ -702,16 +705,79 @@ fn qwen4_dir_from(set: Option<std::ffi::OsString>) -> PathBuf {
     set.map_or_else(|| PathBuf::from(QWEN4_DIR_UNSET), PathBuf::from)
 }
 
+/// GitHub #847: the directory of Qwen4-35B-A3B's file whose routed experts
+/// are NVFP4 (GitHub #845), as `IGNIS_QWEN4_NVFP4_DIR` names it
+/// ([`ignis_artifact::machine_path`]: unset, a path that names the variable
+/// and holds nothing), as [`qwen4_dir`] the trellis file's. It may hold that
+/// file alone: the references a test reads it against are the same model's,
+/// in [`qwen4_dir`].
+pub fn qwen4_nvfp4_dir() -> PathBuf {
+    ignis_artifact::machine_path("IGNIS_QWEN4_NVFP4_DIR")
+}
+
 /// The main container of a model directory as the conversion writes it:
-/// Qwen4-35B-A3B's where `dir` holds that one, else Flash-Next's, there or
-/// not.
+/// Qwen4-35B-A3B's where `dir` holds that one -- the trellis container, else
+/// the `.ignis` file whose experts are NVFP4 (GitHub #847) -- else
+/// Flash-Next's, there or not.
 pub fn artifact_in(dir: &Path) -> PathBuf {
-    let qwen4 = dir.join(QWEN4_35B_A3B_ARTIFACT_FILE_NAME);
-    if qwen4.exists() {
-        qwen4
-    } else {
-        dir.join(ARTIFACT_FILE_NAME)
+    [QWEN4_35B_A3B_ARTIFACT_FILE_NAME, QWEN4_35B_A3B_NVFP4_ARTIFACT_FILE_NAME]
+        .iter()
+        .map(|name| dir.join(name))
+        .find(|path| path.exists())
+        .unwrap_or_else(|| dir.join(ARTIFACT_FILE_NAME))
+}
+
+/// GitHub #847, test-only: whether the GPU tests that run on Qwen4-35B-A3B
+/// run on its file whose routed experts are NVFP4: `IGNIS_TEST_QWEN4_EXPERTS`
+/// set to `nvfp4`; unset, or `trellis`, they run on the trellis file, as
+/// before. One run of a suite holds its rules on the NVFP4 file this way, as
+/// `IGNIS_TEST_SPEED_OPTIONS` does on the speed options.
+#[doc(hidden)]
+pub fn qwen4_test_experts_nvfp4() -> bool {
+    qwen4_test_experts_from(std::env::var("IGNIS_TEST_QWEN4_EXPERTS").ok().as_deref())
+        .unwrap_or_else(|e| panic!("IGNIS_TEST_QWEN4_EXPERTS: {e}"))
+}
+
+fn qwen4_test_experts_from(set: Option<&str>) -> Result<bool, String> {
+    match set {
+        None | Some("trellis") => Ok(false),
+        Some("nvfp4") => Ok(true),
+        Some(other) => Err(format!("`{other}` is neither trellis nor nvfp4")),
     }
+}
+
+/// GitHub #847, test-only: the Qwen4-35B-A3B file a GPU test loads: the
+/// NVFP4 one in [`qwen4_nvfp4_dir`] under [`qwen4_test_experts_nvfp4`],
+/// else the trellis one in [`qwen4_dir`]. Either way its references are
+/// [`qwen4_dir`]'s.
+#[doc(hidden)]
+pub fn qwen4_test_artifact() -> PathBuf {
+    if qwen4_test_experts_nvfp4() {
+        qwen4_nvfp4_dir().join(QWEN4_35B_A3B_NVFP4_ARTIFACT_FILE_NAME)
+    } else {
+        qwen4_dir().join(QWEN4_35B_A3B_ARTIFACT_FILE_NAME)
+    }
+}
+
+/// GitHub #847, test-only: `options` for a test's load of
+/// [`qwen4_test_artifact`]: as given, or, under
+/// [`qwen4_test_experts_nvfp4`], with an expert cache of every NVFP4 expert
+/// where it named fewer bytes, since they load device-only or not at all
+/// ([`build_residency`]).
+#[doc(hidden)]
+pub fn qwen4_test_options(options: EngineOptions) -> EngineOptions {
+    qwen4_test_options_for(qwen4_test_experts_nvfp4(), options)
+}
+
+fn qwen4_test_options_for(nvfp4: bool, options: EngineOptions) -> EngineOptions {
+    if !nvfp4 {
+        return options;
+    }
+    let geometry = FlashNextGeometry::qwen4_35b_a3b();
+    let record = |projection| flash_next::nvfp4::record_bytes(&geometry, projection).expect("an NVFP4 record's bytes");
+    let pair = record(flash_next::Projection::GateUp) + record(flash_next::Projection::Down);
+    let every = geometry.layers as u64 * geometry.experts * pair;
+    EngineOptions { expert_cache_bytes: options.expert_cache_bytes.max(every), ..options }
 }
 
 /// GitHub #820, test-only: how a deferred round's n-gram rows come
@@ -1935,6 +2001,27 @@ mod tests {
         assert!(!artifact_in(&unset).exists(), "{}", artifact_in(&unset).display());
     }
 
+    /// GitHub #847: the tests' switch takes trellis (or nothing) and nvfp4,
+    /// and refuses anything else by its value.
+    #[test]
+    fn the_tests_expert_switch_is_trellis_or_nvfp4() {
+        assert_eq!(qwen4_test_experts_from(None), Ok(false));
+        assert_eq!(qwen4_test_experts_from(Some("trellis")), Ok(false));
+        assert_eq!(qwen4_test_experts_from(Some("nvfp4")), Ok(true));
+        assert!(qwen4_test_experts_from(Some("NVFP4")).unwrap_err().contains("`NVFP4`"));
+    }
+
+    /// GitHub #847: a test's NVFP4 load takes a cache of every expert, the
+    /// 18,124,636,160 bytes of 10,240 records of each projection, where it
+    /// named fewer; a larger one, or a trellis load, keeps its own.
+    #[test]
+    fn a_tests_nvfp4_load_holds_every_expert() {
+        let at = |nvfp4, bytes| qwen4_test_options_for(nvfp4, EngineOptions { expert_cache_bytes: bytes, ..EngineOptions::default() });
+        assert_eq!(at(true, 12 << 30).expert_cache_bytes, 18_124_636_160);
+        assert_eq!(at(true, 20 << 30).expert_cache_bytes, 20 << 30);
+        assert_eq!(at(false, 12 << 30).expert_cache_bytes, 12 << 30);
+    }
+
     fn bf16(v: f32) -> u16 {
         (v.to_bits() >> 16) as u16
     }
@@ -1950,12 +2037,16 @@ mod tests {
     }
 
     /// GitHub #806: the GPU tests and examples take a model directory, which
-    /// may be Qwen4-35B-A3B's.
+    /// may be Qwen4-35B-A3B's -- GitHub #847: one that holds its NVFP4 file
+    /// alone too, and the trellis container where it holds both.
     #[test]
     fn a_model_directory_s_artifact_is_the_one_it_holds() {
         let dir = std::env::temp_dir().join(format!("ignis-artifact-in-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create the directory");
         assert_eq!(artifact_in(&dir), dir.join("qwen3_8_flash_next_trellis_a25-v2.ninfer"), "Flash-Next's, there or not");
+        let nvfp4 = dir.join("qwen4_35b_a3b_nvfp4.ignis");
+        std::fs::write(&nvfp4, []).expect("write");
+        assert_eq!(artifact_in(&dir), nvfp4);
         let qwen4 = dir.join("qwen4_35b_a3b_trellis_3p0-v2.ninfer");
         std::fs::write(&qwen4, []).expect("write");
         assert_eq!(artifact_in(&dir), qwen4);

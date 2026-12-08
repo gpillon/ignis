@@ -672,6 +672,14 @@ records a baseline.
   is refused: a capture holds the profiled process's environment. One server
   against itself with a switch off and on: `--baseline <exe> --candidate
   <exe> --baseline-env IGNIS_FN_FIXED_SLOTS=0`.
+- **Each build's artifact** (GitHub #850). `--baseline-artifact <file>` and
+  `--candidate-artifact <file>` give a build an artifact of its own, which its
+  second way with the speed options loads too; a build without one loads
+  `--artifact`, which may then be left out. Two files of one model on one
+  server, e.g. `--baseline <exe> --baseline-artifact <trellis .ignis>
+  --candidate <exe> --candidate-artifact <NVFP4 .ignis>`: where the builds'
+  artifacts differ, the record holds each build's and the tables name it
+  beside the build, which is all that tells the two apart.
 - **The two ways** (GitHub #886). The last build (the candidate, or the one
   build measured alone) is also started with the speed options on, its own
   words then `--speed-options on`, as a build of its own,
@@ -775,6 +783,26 @@ records a baseline.
   a served text carries no logits to show a near tie, so every difference is
   past it. It does not change the exit code. A record saved before #867 holds
   no answers and prints no such line.
+- **The room for conversations** (GitHub #850). Each start keeps what its
+  load's plan line (`ignis.runtime.flash_next_plan`) says: the KV pool's tokens
+  and bytes, the expert cache, the VRAM budget, and the steps it adapted. A table
+  gives the KV pool's tokens by way of drafting (a drafter's weights take their
+  share) and build, a build's starts one by one where they differ (the card's
+  free memory moves between them), held against the baseline in percent; under
+  it, each build's expert cache and any step a load adapted. The run names the
+  context, which no load lowers, so the context a profile's own load adapts to
+  is not here. A room is no
+  figure: it is not judged faster or slower and voids nothing. A record saved
+  before #850 has none and prints as it did.
+- **The wait beside a long prompt** (GitHub #832). Where the longest prompt is
+  timed (`--longest-tokens`, 65,536 by default), each start then sends another
+  prompt of that length, one no other request sends, and one second later, while
+  a lane reads it, a short request (a code answer of `--reply-tokens`): its first
+  token and the longest wait between its tokens are two figures, `first token of
+  a short request while 65536 tokens are read` and `longest wait between a short
+  request's tokens while 65536 tokens are read`, what another request waits for a
+  prompt chunk. A start whose long prompt was read before the short request went
+  out, or was not read whole, times neither and says so.
 - **What voids it.** A load that reads another config file than the run's own
   (empty), and a compiler at work beside a start: the tables are printed under
   `VOID`. `--smoke` runs the smallest run that uses every part, one start, never a

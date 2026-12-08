@@ -508,10 +508,12 @@ DFlash2 here is the model publisher's drafter, converted to NVFP4 by ignis, in a
 file of its own beside the artifact, `qwen4_35b_a3b_dflash2_nvfp4-v2.ninfer`,
 the `dflash2` part of a `.ignis` file that holds it, or, beside a `.ignis` file
 that does not, `qwen4_35b_a3b.dflash2.ignis`, which adds the part to it
-([a part that comes later](models-and-artifacts.md#a-ignis-model)). **The
-drafter's file is not published yet**: its repository stays private until the
-drafter's licence is known, so nothing downloads it, and DFlash2 drafts only
-where you already have the file. A
+([a part that comes later](models-and-artifacts.md#a-ignis-model)). From
+0.12.0 the catalog's NVFP4 file, `qwen4-35b-a3b-nvfp4`, holds it as its
+`dflash2` part, so its download brings the drafter and DFlash2 drafts with
+nothing beside it ([its two files](models-and-artifacts.md#its-two-files)).
+**The drafter's own file is not published**: for the trellis file, nothing
+downloads it, and DFlash2 drafts there only where you already have the file. A
 load that does not draft with it never opens the file and spends no memory on
 it; one that does refuses, by name, a drafter that is missing, incomplete or
 another model's, before the model's checksum is read and anything loads

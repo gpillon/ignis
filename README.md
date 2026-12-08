@@ -619,9 +619,10 @@ box says what sending will do first:
 
 ### The weights
 
-Eleven artifacts on Hugging Face: eight of the 27B, all carrying the DFlash2
+Twelve artifacts on Hugging Face: eight of the 27B, all carrying the DFlash2
 drafter (the three NVFP4 ones 18.07-18.08 GiB, the three for 16 GB cards 12.46 GiB,
-the two for 12 GB cards 11.88 GiB), Flash-Next, Qwen4-35B-A3B, and the image model:
+the two for 12 GB cards 11.88 GiB), Flash-Next, Qwen4-35B-A3B's two (its NVFP4
+file from 0.12.0), and the image model:
 
 | | Hugging Face | file |
 |---|---|---|
@@ -635,6 +636,7 @@ the two for 12 GB cards 11.88 GiB), Flash-Next, Qwen4-35B-A3B, and the image mod
 | **Swift 1.5, 16 GB card** | [`gpillon/Swift-1.5-Qwen3.8-27B-trellis-3bpw-ignis`](https://huggingface.co/gpillon/Swift-1.5-Qwen3.8-27B-trellis-3bpw-ignis) | `qwen3_8_27b_trellis_sc30-v2-ukisai-swift-1.5.ninfer` |
 | **Flash-Next** (125B MoE, 68.2 GiB with its MTP and vision companions) | [`gpillon/Qwen3.8-Flash-Next-trellis-a25-ignis`](https://huggingface.co/gpillon/Qwen3.8-Flash-Next-trellis-a25-ignis) | `qwen3_8_flash_next_trellis_a25-v2.ninfer` |
 | **Qwen4-35B-A3B** (an experiment; 35B MoE with 3B active, 25.5 GiB, one `.ignis` file with its MTP head and vision tower) | [`gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis) | `qwen4_35b_a3b.ignis` |
+| **Qwen4-35B-A3B, NVFP4 experts** (from 0.12.0, the file `qwen4-35b-a3b` fetches on a 32 GB Blackwell card; 31.3 GiB, its MTP head, vision tower and DFlash2 drafter inside) | [`gpillon/Qwen4-35B-A3B-NVFP4-ignis`](https://huggingface.co/gpillon/Qwen4-35B-A3B-NVFP4-ignis) | `qwen4_35b_a3b_nvfp4.ignis` |
 | **Image** (Qwen-Image-2.1-Turbo, 15.57 GiB, **non-commercial use only**) | [`gpillon/ignis-image-2.1-turbo`](https://huggingface.co/gpillon/ignis-image-2.1-turbo) | `ignis_image_2_1_turbo-v2.ninfer` |
 
 The server fetches the standard one by itself the first time it starts without
@@ -652,7 +654,8 @@ ignis-server model download qwen3.8-27b-abliterated-12g
 ignis-server model download swift-1.5-27b
 ignis-server model download swift-1.5-27b-16g
 ignis-server model download qwen3.8-flash-next
-ignis-server model download qwen4-35b-a3b
+ignis-server model download qwen4-35b-a3b                # from 0.12.0 the NVFP4 file, 34 GB, on a 32 GB Blackwell card
+ignis-server model download qwen4-35b-a3b-trellis-3bpw   # from 0.12.0 the trellis file's id
 ignis-server model download ignis-image-2.1-turbo
 ```
 
