@@ -408,13 +408,16 @@ add_library(ignis_kernel_moe_qwen4 OBJECT
   ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_decode.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_prefill.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_router.cu)
-# The two of them only the sm_120a set holds (GitHub #456), and the routed experts in NVFP4
-# (GitHub #847): Qwen4-35B-A3B's alone, on Blackwell alone, so never in Flash-Next's set above.
-list(REMOVE_ITEM IGNIS_KERNEL_SRCS ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_nvfp4.cu)
+# The two of them only the sm_120a set holds (GitHub #456), and the routed experts in NVFP4, the
+# reference kernels (GitHub #847) and the prompt route on the FP4 tensor cores (GitHub #848):
+# Qwen4-35B-A3B's alone, on Blackwell alone, so never in Flash-Next's set above.
+list(REMOVE_ITEM IGNIS_KERNEL_SRCS ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_nvfp4.cu
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_nvfp4_mma.cu)
 add_library(ignis_kernel_moe_qwen4_sm120a OBJECT
   ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_decode_cluster.cu
   ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_decode_staged.cu
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_nvfp4.cu)
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_nvfp4.cu
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/moe_nvfp4_mma.cu)
 set_target_properties(ignis_kernel_moe_qwen4_sm120a PROPERTIES CUDA_ARCHITECTURES "${IGNIS_SM120A_ARCHITECTURES}")
 foreach(lib IN ITEMS ignis_kernel_moe_qwen4 ignis_kernel_moe_qwen4_sm120a)
   target_compile_definitions(${lib} PRIVATE IGNIS_MOE_SET_QWEN4_35B_A3B)

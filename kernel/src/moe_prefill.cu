@@ -793,6 +793,18 @@ int32_t prepare_prefill() {
   return 0;
 }
 
+int32_t group_prefill(const char *op, const int32_t *ids, uint32_t tokens, const WorkspaceLayout &l, char *ws,
+                      cudaStream_t s) {
+  uint32_t *hist = reinterpret_cast<uint32_t *>(ws + l.chunk_hist);
+  const int chunks = static_cast<int>(group_chunks(tokens));
+  group_count_kernel<<<chunks, 256, 0, s>>>(ids, static_cast<int>(tokens), hist);
+  group_scan_kernel<<<1, kExperts, 0, s>>>(chunks, hist, reinterpret_cast<uint32_t *>(ws + l.expert_offset),
+                                           reinterpret_cast<uint32_t *>(ws + l.item_count), reinterpret_cast<int2 *>(ws + l.items));
+  group_scatter_kernel<<<chunks, kGroupChunk * kTopK, 0, s>>>(ids, static_cast<int>(tokens), hist,
+                                                              reinterpret_cast<int32_t *>(ws + l.sorted));
+  return check_launch((std::string(op) + " (grouping)").c_str());
+}
+
 int32_t experts_prefill(const char *op, const void *x, uint32_t tokens, const int32_t *ids, const float *weights,
                         const ignis_moe_slot *slots, const ignis_moe_workspace *workspace, int64_t *acc, bool columns,
                         void *stream) {
@@ -807,7 +819,6 @@ int32_t experts_prefill(const char *op, const void *x, uint32_t tokens, const in
   const cudaStream_t s = static_cast<cudaStream_t>(stream);
   const WorkspaceLayout l = workspace_layout(workspace->decode_tokens, workspace->prefill_tokens);
   char *ws = static_cast<char *>(workspace->base);
-  uint32_t *hist = reinterpret_cast<uint32_t *>(ws + l.chunk_hist);
   Params p;
   p.x = static_cast<const __nv_bfloat16 *>(x);
   p.weights = weights;
@@ -822,12 +833,7 @@ int32_t experts_prefill(const char *op, const void *x, uint32_t tokens, const in
   p.a = reinterpret_cast<__half *>(ws + l.prefill_a);
   p.scale = reinterpret_cast<float *>(ws + l.prefill_scale);
 
-  const int chunks = static_cast<int>(group_chunks(tokens));
-  group_count_kernel<<<chunks, 256, 0, s>>>(ids, static_cast<int>(tokens), hist);
-  group_scan_kernel<<<1, kExperts, 0, s>>>(chunks, hist, const_cast<uint32_t *>(p.offset), const_cast<uint32_t *>(p.item_count),
-                                           const_cast<int2 *>(p.items));
-  group_scatter_kernel<<<chunks, kGroupChunk * kTopK, 0, s>>>(ids, static_cast<int>(tokens), hist, const_cast<int32_t *>(p.sorted));
-  if (check_launch((std::string(op) + " (grouping)").c_str()) != 0) return -1;
+  if (group_prefill(op, ids, tokens, l, ws, s) != 0) return -1;
   const uint32_t items = max_items(tokens);
 #if IGNIS_MOE_SET_PREPARED_PREFILL
   if (!columns) {
