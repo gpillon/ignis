@@ -1,14 +1,14 @@
 //! The replay of the expert cache's fixed part and LRU (GitHub #855, spec
 //! #853; `support/residency_replay.rs`) on the committed reduced trace, no
 //! GPU and no machine-local data: `fixtures/residency_replay/`, two layers
-//! (22 and 23) of the Flash-Next converter's routing over the first 96
-//! tokens of three test chunks (code 0, it 12, math 28), the lookahead
-//! stored 16 wide, in the converter's layout, 41,082 bytes;
-//! `expert_residency_lru_split.rs`'s `lru_split_fixture` holds it to the
-//! traces and writes it again, and `IGNIS_RECORD_REPLAY_FIXTURE=1` has this
-//! test write the tallies it expects (`expected.json`) again. And the
-//! budgets the study replays: the expert cache each served load's plan lines
-//! leave, byte for byte.
+//! (20 and 21) of Qwen4-35B-A3B's decode routing recorded on the RTX 5090
+//! over the first 96 tokens of three recorded sequences (0, 24 and 48), the
+//! lookahead stored 16 wide, in the converter's layout, 33,070 bytes;
+//! `qwen4_routing_replay.rs`'s `qwen4_fixture` holds it to the traces and
+//! writes it again, and `IGNIS_RECORD_REPLAY_FIXTURE=1` has this test write
+//! the tallies it expects (`expected.json`) again. And the budgets
+//! Flash-Next's study replays: the expert cache each served load's plan
+//! lines leave, byte for byte.
 
 use std::path::{Path, PathBuf};
 
@@ -64,12 +64,12 @@ fn the_plan_lines_give_each_logged_load_s_expert_cache_to_the_byte() {
 }
 
 #[test]
-fn the_reduced_trace_is_two_layers_of_three_chunks_at_top_10_and_a_lookahead_of_16() {
+fn the_reduced_trace_is_two_layers_of_three_chunks_at_top_8_and_a_lookahead_of_16() {
     let study = fixture();
-    assert_eq!((study.catalog.layers(), study.catalog.experts()), (2, 512));
-    assert_eq!((study.top_k, study.lookahead), (10, 16));
+    assert_eq!((study.catalog.layers(), study.catalog.experts()), (2, 256));
+    assert_eq!((study.top_k, study.lookahead), (8, 16));
     let chunks: Vec<_> = study.chunks.iter().map(|c| (c.domain.as_str(), c.id, c.tokens)).collect();
-    assert_eq!(chunks, [("code", 0, 96), ("it", 12, 96), ("math", 28, 96)]);
+    assert_eq!(chunks, [("rtx5090", 0, 96), ("rtx5090", 24, 96), ("rtx5090", 48, 96)]);
     // The last layer of the slice has no lookahead, as the model's last.
     assert!(study.chunks.iter().all(|c| (0..c.tokens).all(|t| c.lookahead(t, 1, 16).is_empty())));
     assert!(study.chunks.iter().all(|c| (0..c.tokens).all(|t| c.lookahead(t, 0, 16).len() == 16)));
@@ -101,7 +101,7 @@ fn the_replay_on_the_reduced_trace_counts_what_it_counted_when_it_was_recorded()
 #[test]
 fn every_decoded_token_uses_both_projections_of_each_expert_it_selects() {
     let study = fixture();
-    let per_token = 2 * 10 * 2;
+    let per_token = 2 * 8 * 2;
     for (name, t) in fixture_runs(&study) {
         assert_eq!(t.uses, t.decoded * per_token, "{name}: one use per lane, projection and selected expert");
         assert!(t.hits <= t.uses && t.fixed_hits <= t.hits, "{name}");
@@ -118,7 +118,7 @@ fn every_decoded_token_uses_both_projections_of_each_expert_it_selects() {
 #[test]
 fn a_cache_that_holds_every_expert_decodes_without_a_copy() {
     let study = fixture();
-    let shape = StepShape { rows: 1, step_tokens: 2048, top_k: 10 };
+    let shape = StepShape { rows: 1, step_tokens: 2048, top_k: 8 };
     let total = study.catalog.total_bytes();
     for fixed in [0, total / 4] {
         let split = Split::new(&study.catalog, &study.traffic, shape, total, fixed);
@@ -134,9 +134,10 @@ fn a_cache_that_holds_every_expert_decodes_without_a_copy() {
 fn a_fixed_part_is_whole_calibration_hottest_experts_and_leaves_the_lru_the_rest() {
     let study = fixture();
     let (cache, fixed) = fixture_split_bytes(&study);
-    let shape = StepShape { rows: 1, step_tokens: 2048, top_k: 10 };
+    let shape = StepShape { rows: 1, step_tokens: 2048, top_k: 8 };
     let split = Split::new(&study.catalog, &study.traffic, shape, cache, fixed);
-    let heaviest_expert = 1_646_592 + 827_392;
+    // Qwen4-35B-A3B's K-4 gate-up and down records.
+    let heaviest_expert = 1_056_768 + 532_480;
     assert!(split.fixed_bytes() >= fixed && split.fixed_bytes() < fixed + heaviest_expert, "{}", split.fixed_bytes());
     assert_eq!(split.fixed_bytes() + split.lru_bytes(), split.pooled_bytes());
     assert_eq!(split.host_pool_bytes(&study.catalog), study.catalog.total_bytes() - split.fixed_bytes());
@@ -151,7 +152,7 @@ fn a_fixed_part_is_whole_calibration_hottest_experts_and_leaves_the_lru_the_rest
 fn a_swap_keeps_each_class_s_fixed_slots_and_writes_back_what_it_demotes() {
     let study = fixture();
     let (cache, fixed) = fixture_split_bytes(&study);
-    let shape = StepShape { rows: 1, step_tokens: 2048, top_k: 10 };
+    let shape = StepShape { rows: 1, step_tokens: 2048, top_k: 8 };
     let split = Split::new(&study.catalog, &study.traffic, shape, cache, fixed);
     // In turns: on one serving life of the slice's 288 tokens no LRU
     // projection comes back more often than the coldest fixed one is used.

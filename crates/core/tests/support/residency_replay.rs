@@ -15,8 +15,9 @@
 //! rule ([`SwapRule`]) is the replay's, a candidate for #859's.
 //!
 //! Shared by the CI test on the committed reduced trace
-//! (`core_cpu/expert_residency_split_replay.rs`) and the study over the full
-//! traces (`expert_residency_lru_split.rs`).
+//! (`core_cpu/expert_residency_split_replay.rs`) and the studies over the
+//! full traces (`expert_residency_lru_split.rs`, Flash-Next's;
+//! `qwen4_routing_replay.rs`, Qwen4-35B-A3B's).
 
 #![allow(dead_code)] // each replay that includes it uses its own part of it
 
@@ -708,9 +709,9 @@ fn turns(
 
 /// The runs the CI test replays on the committed reduced trace
 /// (`fixtures/residency_replay/`) and expects the tallies of
-/// (`expected.json`): a cache of a fifth of the slice's experts split for
-/// one lane at a 2,048-token chunk, served levers; all LRU, a quarter of
-/// the pooled bytes fixed, the same with swaps, one serving life at one
+/// (`expected.json`): a cache of a quarter of the slice's experts split for
+/// one lane at a 2,048-token chunk, served levers; all LRU, half the most
+/// the pools can fix fixed, the same with swaps, one serving life at one
 /// lane; and the same with swaps in turns at two lanes, a 16-token prompt
 /// before 32 decoded tokens.
 pub fn fixture_runs(study: &Study) -> Vec<(&'static str, Tally)> {
@@ -731,11 +732,13 @@ pub fn fixture_runs(study: &Study) -> Vec<(&'static str, Tally)> {
     ]
 }
 
-/// The fixture runs' cache and fixed part: a fifth of the slice's experts,
-/// a quarter of what the class pools then hold.
+/// The fixture runs' cache and fixed part: a quarter of the slice's
+/// experts, and half the most whole experts the class pools then fix beside
+/// each class's LRU minimum (which leaves a small cache of Qwen4-35B-A3B's
+/// 256 experts little room to fix).
 pub fn fixture_split_bytes(study: &Study) -> (u64, u64) {
-    let cache = study.catalog.total_bytes() / 5;
+    let cache = study.catalog.total_bytes() / 4;
     let shape = StepShape { rows: 1, step_tokens: 2048, top_k: study.top_k as u32 };
-    let pooled = Split::new(&study.catalog, &study.traffic, shape, cache, 0).pooled_bytes();
-    (cache, pooled / 4)
+    let most = Split::new(&study.catalog, &study.traffic, shape, cache, u64::MAX).fixed_bytes();
+    (cache, most / 2)
 }
