@@ -13,7 +13,7 @@
   [the quality baseline of the 0.11.3 beta](2026-12-07-qwen4-35b-a3bs-quality-baseline-of-the-writing-route-on-the-0-11-3-beta.md),
   [ADR 0056](../adr/0056-speculation-past-eight-verify-rows-is-numerically-equivalent.md)
 - Superseded by: none
-- Summary: RTX 5090, Qwen4-35B-A3B, hq-e8-2b: prompt rows read keys as decode rows do, cuts move no bit; prompt KLD 0.058110 -> 0.063446 (1.092x, past the rule; writing route 0.063671); attention +2-4% at 65K tokens
+- Summary: RTX 5090, Qwen4-35B-A3B, hq-e8-2b: prompt rows read keys as decode rows do, cuts move no bit; prompt KLD 0.058110 -> 0.063446 (1.092x, past the rule; writing route 0.063671); attention +2.2% at 65K tokens
 
 ## Question
 
@@ -50,22 +50,23 @@ rows, ending inside earlier windows) gives every output row and every store plan
 their positions read it. Flash-Next's build of the same arm moves 2,380 and 2,060 rows on hq-e8-2b.
 
 **Cost** (`ignis_kernel_flash_next_layers_bench qwen4-35b-a3b`, a 65,536-token prompt in 32 chunks of 2,048 on
-hq-e8-2b, each chunk's two forms alternated five times, the sums of their medians):
+hq-e8-2b, each chunk's two forms alternated five times, the sums of their medians; run in a quiet window, no build
+on the host):
 
 | | Before | After | |
 |---|---:|---|---|
-| the attention layer (`qsa::run`) | 90.75 ms | 91.72 ms | +1.07% |
-| the attention alone (hq rows' decode, append, attend) | 65.53 ms | 68.18 ms | +4.05% |
-| its first chunk (dense), the layer | 1,215 us | 1,823 us | +608 us |
-| its first chunk (dense), the attention alone | 364 us | 1,067 us | +703 us |
+| the attention layer (`qsa::run`) | 88.37 ms | 89.71 ms | +1.51% |
+| the attention alone (hq rows' decode, append, attend) | 64.51 ms | 65.94 ms | +2.22% |
+| its first chunk (dense), the layer | 1,067 us | 1,763 us | +696 us |
+| its first chunk (dense), the attention alone | 349 us | 1,017 us | +668 us |
 
-Two earlier runs of the same bench read the layer +0.98% and +0.42%, the attention alone +2.33% and +4.12%. The
+Three earlier runs outside a quiet window read the layer +0.42% to +1.07%, the attention alone +2.33% to +4.12%. The
 first chunk, 2,048 rows of at most 2,051 keys, ran on the dense kernel (64 rows a CTA sharing each K/V tile) and now
 runs each row on its own CTA; the other chunks decode 1,536 more codec rows (their own keys more than 512 back) and
-round-trip 2,048 rows through the ring. Over Qwen4-35B-A3B's 10 attention layers that is about 9.7 ms more on a
-65,536-token prompt (0.2% of its 5.02 s of GPU time on the
-[0.11.3 beta](2026-12-07-qwen4-35b-a3bs-written-token-and-prompt-by-stage-on-the-0-11-3-beta.md)), and about 6.1 ms
-more on a prompt of 2,048 tokens or fewer, which is all dense first chunk (about 4% of a 2,048-token chunk's 152 ms).
+round-trip 2,048 rows through the ring. Over Qwen4-35B-A3B's 10 attention layers that is about 13 ms more on a
+65,536-token prompt (0.3% of its 5.02 s of GPU time on the
+[0.11.3 beta](2026-12-07-qwen4-35b-a3bs-written-token-and-prompt-by-stage-on-the-0-11-3-beta.md)), and about 7 ms
+more on a prompt of 2,048 tokens or fewer, which is all dense first chunk (about 5% of a 2,048-token chunk's 152 ms).
 
 **Quality** (`qwen4_kld`, 197,440 positions, against BF16 reference logits; KL in nats, top-1 in percent; before is
 the [0.11.3 beta's baseline](2026-12-07-qwen4-35b-a3bs-quality-baseline-of-the-writing-route-on-the-0-11-3-beta.md),
@@ -111,9 +112,9 @@ code highest, 1.094x; prose 1.007x). Against the old rule it read 1.046x, -0.28 
 3. **Under the quality rule the move fails**: 1.092x pooled (the rule: at most 1.05x), top-1 -0.44 points (within
    0.5), and seven domains past 1.10x (chat, code, en and prose at 2,048 tokens, both long8192 domains and their
    pool). The rule names the owner for it.
-4. **The cost is past 2% of the attention**: 2.3-4.1% of the attention alone on a 65,536-token prompt over three
-   runs (0.4-1.1% of the attention layer, 0.2% of the prompt), and +50% of the layer on a prompt of 2,048 tokens or
-   fewer, which gives up the dense kernel (about 6 ms a prompt).
+4. **The cost is past 2% of the attention**: 2.2% of the attention alone on a 65,536-token prompt (1.5% of the
+   attention layer, 0.3% of the prompt), and +65% of the layer on a prompt of 2,048 tokens or fewer, which gives up
+   the dense kernel (about 7 ms a prompt).
 
 ## Implications
 
