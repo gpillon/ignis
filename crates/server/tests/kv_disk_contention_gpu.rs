@@ -23,9 +23,15 @@
 //!
 //! The pool is cut to one context (`--vram-kv-pool-bytes`'s token form, #309 P1)
 //! so that E cannot fit beside A. Machine-local: the Flash-Next artifact
-//! (`IGNIS_FLASH_NEXT_DIR`), its files on F:.
+//! (`IGNIS_FLASH_NEXT_DIR`), its files on F:. The tier's files go to
+//! `IGNIS_KV_DISK_TEST_DIR` (this checkout's `.scratch/kv-disk-gpu/` when
+//! unset), whose volume must have the tier and the margin the tier leaves on
+//! it free: the test refuses a shorter one by name before it loads (#897).
 
 #![cfg(feature = "cuda")]
+
+#[path = "support/kv_disk_volume.rs"]
+mod kv_disk_volume;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -187,6 +193,9 @@ fn a_one_gigabyte_spill_beside_a_prefill_and_beside_two_decoding_lanes() {
         .join("contention");
     let _ = std::fs::remove_dir_all(&blobs);
     std::fs::create_dir_all(&blobs).unwrap();
+    if kv_disk_volume::refuses(&blobs, kv_disk_volume::TIER_BYTES) {
+        return;
+    }
     let shape = EngineShape {
         max_context: CONTEXT,
         prefill_chunk: CHUNK,
@@ -199,7 +208,7 @@ fn a_one_gigabyte_spill_beside_a_prefill_and_beside_two_decoding_lanes() {
         retained_host_named: true,
         // Uncovered: every row a prefill stages is read from the artifact.
         ngram_hot_bytes: HotBudget::Bytes(0),
-        kv_disk_bytes: Some(8 << 30),
+        kv_disk_bytes: Some(kv_disk_volume::TIER_BYTES),
         // The pool at one context (#309 P1's token form): A, B, C and E
         // cannot all fit, so E moves A.
         kv_pool: Some(ignis_core::KvPoolSize::Tokens(u64::from(CONTEXT))),
@@ -297,9 +306,17 @@ fn a_one_gigabyte_spill_beside_a_prefill_and_beside_two_decoding_lanes() {
     assert!(rig.tokens_of(g) > 0, "G ran once A was on the disk");
 
     // ── what happened ─────────────────────────────────────────────────────
-    let lost = rig.steps.iter().flat_map(|s| &s.events).any(|e| {
-        matches!(e, SchedEvent::Requeued { .. } | SchedEvent::SnapshotDropped { .. } | SchedEvent::DiskFailure { .. })
-    });
+    // Named, for the reader: a `DiskFailure { op: Write }` is the volume
+    // turning a write away at its margin, or failing it (#897).
+    let lost: Vec<SchedEvent> = rig
+        .steps
+        .iter()
+        .flat_map(|s| &s.events)
+        .filter(|e| {
+            matches!(e, SchedEvent::Requeued { .. } | SchedEvent::SnapshotDropped { .. } | SchedEvent::DiskFailure { .. })
+        })
+        .cloned()
+        .collect();
     let under: Vec<_> = spill_chunks.iter().filter(|c| c.2).collect();
     println!("decode, width 2: baseline ITL p50 {:.2} ms p99 {:.2} ms over {} gaps", quantile(&baseline_itl, 0.5), quantile(&baseline_itl, 0.99), baseline_itl.len());
     println!(
@@ -332,7 +349,7 @@ fn a_one_gigabyte_spill_beside_a_prefill_and_beside_two_decoding_lanes() {
     }
     drop(rig);
     let _ = std::fs::remove_dir_all(&blobs);
-    assert!(!lost, "a spill lost work");
+    assert!(lost.is_empty(), "a spill lost work: {lost:?}");
     assert!(a2_spilled, "A2 went to the disk to make room for G");
     println!("F's chunks with A2's spill in flight: {}", under.len());
     assert!(!spill_itl.is_empty(), "B and C decoded during A's spill");
