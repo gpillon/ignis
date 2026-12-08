@@ -61,7 +61,7 @@ fn the_converters_reduced_tree_packs_and_binds() {
         let layer = entry["layer"].as_u64().unwrap() as usize;
         for (key, projection) in [("gu", Projection::GateUp), ("dn", Projection::Down)] {
             for (expert, k2) in entry[key].as_array().unwrap().iter().enumerate() {
-                let k = bound.experts.get(layer, expert, projection).unwrap().k;
+                let k = bound.experts.get(layer, expert, projection).unwrap().format.trellis_k().expect("a trellis record");
                 assert_eq!(u64::from(k.k2()), k2.as_u64().unwrap(), "layer {layer} expert {expert} {key}");
             }
         }
