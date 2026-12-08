@@ -1275,6 +1275,29 @@ struct Forced {
     log_probs: Option<(f64, f64)>,
 }
 
+/// The band's runs so far, by KV format, the window the pair's lanes draft
+/// at and the pair: each run's first drafts' (accepted, offered).
+static BAND: std::sync::Mutex<Vec<((KvFormat, u32, Vec<Vec<u32>>), (u32, u32))>> = std::sync::Mutex::new(Vec::new());
+
+/// GitHub #901: the head on one pair of the band (or a lone last prompt), its
+/// first drafts' (accepted, offered), run once a process: its rounds take at
+/// most 8 rows, the default's shape at any budget, so the same pair in the
+/// same KV format at the same window is the same run at every budget, and the
+/// four budget tests share it (10 distinct runs where they ran 46). A budget
+/// that moved rounds of at most 8 rows would show in the band only at the
+/// budget that ran the pair first; the cells' own checks still hold such a
+/// round wherever a cell runs one, as its lanes finish apart.
+fn band_run(engine: &FlashNextEngine, kv_format: KvFormat, pair: &[Vec<u32>]) -> (u32, u32) {
+    let window = engine.options().speculation.expect("speculation").window(pair.len() as u32);
+    let key = (kv_format, window, pair.to_vec());
+    if let Some((_, alpha)) = BAND.lock().expect("the band's runs").iter().find(|(k, _)| *k == key) {
+        return *alpha;
+    }
+    let alpha = acceptance(&run(engine, pair, None).rounds)[0];
+    BAND.lock().expect("the band's runs").push((key, alpha));
+    alpha
+}
+
 /// One cell of a budget: `set` on the load's lanes, every check of ADR
 /// 0056's policy. Panics on an exact check; returns a line per row or lane
 /// outside a tolerance, or per commit that is not its rows' picks.
@@ -1455,7 +1478,7 @@ fn budget_cell(engine: &mut FlashNextEngine, kv_format: KvFormat, set: &[Vec<u32
     );
     let mut narrow = (0u32, 0u32);
     for pair in set.chunks(2) {
-        let (accepted, offered) = acceptance(&run(engine, pair, None).rounds)[0];
+        let (accepted, offered) = band_run(engine, kv_format, pair);
         narrow = (narrow.0 + accepted, narrow.1 + offered);
     }
     if let Err(e) = acceptance_within_band(alpha[0], narrow, ACCEPTANCE_BAND) {
