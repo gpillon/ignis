@@ -61,6 +61,7 @@ async fn a_fetch_with_a_token_logs_its_urls_and_never_the_token() {
         license: None,
         kind: None,
         files: vec![pinned("m.ninfer.graft.json", SIDECAR_BODY), pinned("m.ninfer", ARTIFACT_BODY)],
+        default: false,
         layer: CatalogLayer::Operator,
     };
     let dir = std::env::temp_dir().join(format!("ignis-download-log-{}", std::process::id()));

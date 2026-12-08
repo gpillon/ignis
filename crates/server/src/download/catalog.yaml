@@ -25,7 +25,11 @@
 # `qwen3.8-27b` on a 16 GB card, and on an RTX 3090. Entries of different
 # classes may answer to one id, and where several fit the card the one of the
 # largest class answers (ADR 0098): the 12 GB 27B answers to `qwen3.8-27b`
-# on a 12 GB card only. `family` (optional) is
+# on a 12 GB card only. `default: true` (optional, needs `aliases`) declares
+# an entry its card class's default for the ids it answers to: where two
+# entries of one class answer to one id, exactly one states it (spec #842), and
+# a family's name no entry has, `qwen4-35b-a3b`, is served by the largest class
+# that fits the card and in it the default. `family` (optional) is
 # the model family an entry is of, by the family's own id (ADR 0064): stated
 # where an alias involves an entry and neither its id nor its aliases is a
 # family's own id.
@@ -211,18 +215,24 @@ models:
       - { name: qwen3_8_27b_trellis_ig28-v2-huihui-abliterated.ninfer.conversion.json, bytes: 340043, sha256: "8538a616e669fd99f341e46f56ca33677984bd2b31f414e16f9c3dc0e326078d" }
       - { name: qwen3_8_27b_trellis_ig28-v2-huihui-abliterated.ninfer, bytes: 12754663684, sha256: "8075d0b73c367625b30b90a4d147182fd767ba76784f0080a784b3a0875fb329" }
 
-  # Qwen4-35B-A3B (spec #796, GitHub #808): one `.ignis` file (ADR 0109),
-  # its MTP head, vision tower, n-gram table and conversion record parts of
-  # it, so it lists no sidecar. Its experts are trellis-coded at 3 bits per
-  # weight on average, every one in VRAM on a 32 GB card; it states
-  # `blackwell`, as Flash-Next does, whose expert kernels it runs. Apache 2.0,
-  # the original's. Pinned to the upload's hub commit.
-  - id: qwen4-35b-a3b
+  # Qwen4-35B-A3B's trellis file (spec #796, GitHub #808): one `.ignis` file
+  # (ADR 0109), its MTP head, vision tower, n-gram table and conversion record
+  # parts of it, so it lists no sidecar. Its experts are trellis-coded at 3
+  # bits per weight on average, every one in VRAM on a 32 GB card; it states
+  # `blackwell`, as Flash-Next does, whose expert kernels it runs. A model's
+  # files are listed by their expert format (spec #842): the id names the
+  # format, and the family's name, `qwen4-35b-a3b`, answers with the card
+  # class's default, which this entry declares for the 32 GB class. Its file
+  # is the one the family name has always fetched. Apache 2.0, the original's.
+  # Pinned to the upload's hub commit.
+  - id: qwen4-35b-a3b-trellis-3bpw
     repo: gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis
     revision: "d3144f025312f89092fb8e43b1a87eb8016a0223"
     artifact: qwen4_35b_a3b.ignis
     card_class: 32
     generation: blackwell
+    aliases: [qwen4-35b-a3b]
+    default: true
     license: { id: apache-2.0, url: "https://huggingface.co/gpillon/Qwen4-35B-A3B-trellis-3bpw-ignis/blob/d3144f025312f89092fb8e43b1a87eb8016a0223/LICENSE" }
     files:
       - { name: qwen4_35b_a3b.ignis, bytes: 27423106707, sha256: "4122a420f7eef61df9daee120b0be4f0a567f88e1547af2ca880bf57b748b741" }

@@ -35,6 +35,8 @@ mod locate;
 mod support;
 #[path = "../support/model_routes.rs"]
 mod routes;
+#[path = "../support/plan_budget.rs"]
+mod plan_budget_support;
 #[path = "../support/png.rs"]
 mod png_test_support;
 #[path = "../support/repo.rs"]
@@ -108,6 +110,7 @@ mod openai_http_tool_definitions;
 mod openai_http_toolcalls;
 mod openapi_http;
 mod parallel_tool_calls_http;
+mod plan_budget;
 mod playground_http;
 mod qwen4_chat_http;
 mod qwen4_http;

@@ -42,6 +42,18 @@ pub struct PrefixReuse {
 /// Whether a request's prompt-checkpoint capture lends the whole pages below
 /// its generation opener to a **pages-only link** (ADR 0029,
 /// GitHub #306), and why: [`Request::link_at_capture`].
+///
+/// A loan rather than another holder for those pages: a checkpoint taken
+/// mid-chunk would need every layer to export its state at an interior
+/// position, since the state sections agree with one another only at a chunk
+/// boundary; the state at the opener's page floor is gone once the chunk
+/// passes it, so the pages are all that can be published later, which is the
+/// link; skipping the publish when the tail is short leaves no holder for the
+/// pages below the opener, and the next turn without its reuse; and a
+/// checkpoint owning those pages itself would be the same ownership in a
+/// second structure, when the prefix chain already walks, materializes and
+/// releases links. The closed thinking block keeps its own cut, and the reuse
+/// boundaries are still published with their images at their own cuts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CaptureLink {
     /// No loan. The pages below the opener are a prefix the request publishes
