@@ -680,9 +680,8 @@ pub fn plan_vram(request: &VramRequest<'_>) -> Result<VramPlan, VramPlanError> {
 /// The **shortfall** (#861, ADR 0063): the bytes by which every expert and
 /// one full sequence -- the resident branch's bytes, beside the KV pool a
 /// named size or the floor asks for -- pass the budget, which
-/// `vram.context_priority` splits between the context and the experts, and
-/// which a load whose experts cannot leave the device (GitHub #847: NVFP4)
-/// names when it is refused. 0 where they fit, and on a load whose every
+/// `vram.context_priority` splits between the context and the experts. 0
+/// where they fit, and on a load whose every
 /// weight is a line. Read against the budget as named or derived, whether
 /// or not the plan then refuses it.
 pub fn expert_shortfall(request: &VramRequest<'_>) -> u64 {

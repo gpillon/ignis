@@ -28,7 +28,7 @@ use crate::residency::load::{
     stream_pinned_records,
 };
 use crate::residency::{
-    default_prefetch_budget, fixed_part, holds_every_expert, lend_slots, min_slots_per_class, offloaded_nvfp4_refusal,
+    default_prefetch_budget, fixed_part, holds_every_expert, lend_slots, min_slots_per_class,
     plan_expert_cache,
     residency_table_bytes, staging_ring_bytes_for, warm_start_order, ExpertCachePlan, ExpertCachePlanError,
     ExpertCacheRequest, ExpertCatalog, ExpertLend, ExpertRebalance, ExpertSplit, ExpertTraffic, KClass, Lend,
@@ -350,8 +350,6 @@ pub fn lend_settings(options: &EngineOptions, catalog: &ExpertCatalog) -> Option
 pub fn build_residency(path: &Path, plan: &FlashNextPlan, options: &EngineOptions) -> Result<DeviceResidency, String> {
     let index = &plan.experts;
     let cat = catalog(index)?;
-    // GitHub #847: NVFP4 experts are all on the device, or not loaded.
-    offloaded_nvfp4_refusal(&cat, options.expert_cache_bytes)?;
     let layout = pool_layout(index);
     let traffic = expert_traffic(path, &cat)?;
     // A device-only residency never misses, so it never stages: no ring, as
@@ -772,8 +770,9 @@ pub fn qwen4_test_artifact() -> PathBuf {
 /// GitHub #847, test-only: `options` for a test's load of
 /// [`qwen4_test_artifact`]: as given, or, under
 /// [`qwen4_test_experts_nvfp4`], with an expert cache of every NVFP4 expert
-/// where it named fewer bytes, since they load device-only or not at all
-/// ([`build_residency`]).
+/// where it named fewer bytes, so a test sized for every trellis expert keeps
+/// every NVFP4 one on the device too (#864: they offload as trellis ones do,
+/// [`build_residency`]).
 #[doc(hidden)]
 pub fn qwen4_test_options(options: EngineOptions) -> EngineOptions {
     qwen4_test_options_for(qwen4_test_experts_nvfp4(), options)
