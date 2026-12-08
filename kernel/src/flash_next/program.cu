@@ -138,8 +138,9 @@ std::size_t call_scratch_bytes(const Geometry &g, int32_t kv_format, int32_t row
   const int32_t listed = tokens == 1 ? rows : std::min(rows, qsa::kMaxDecodeLanes);
   std::size_t attention = fn_qsa_attention_scratch_bytes(g, rows, listed, tokens == 1 ? verify_launch_rows(g, rows) : 0);
   if (kv_format == IGNIS_KV_FORMAT_HQ_E8_2B && tokens > 1) {
-    // A sparse prefill call decodes every visible row of the lane (S3's plan line).
-    attention += 2 * aligned(sparse::visible_hq_bytes(g, max_visible));
+    // A sparse prefill call decodes every visible row of the lane (S3's plan line); a Qwen4-35B-A3B
+    // one its far and window rows (GitHub #891).
+    attention += 2 * aligned(sparse::prompt_hq_bytes(g, rows, max_visible));
   }
   const std::size_t qsa = selection + std::max(fn_indexer_select_scratch_bytes(g, rows, max_visible), attention);
   const int32_t head_rows = span_head ? kSpanLogitRows : 1;
