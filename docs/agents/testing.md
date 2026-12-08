@@ -437,8 +437,8 @@ touch. The quick tier runs what the diff's areas need:
 
 **When each tier runs** (from 0.12.0):
 
-- **minimal**: a ticket's GPU check during a spec (against the integration
-  branch's base), and a small GPU change landing on `main`;
+- **minimal**: a ticket's GPU check during a spec (`GPU_QUICK_BASE` set to the
+  integration branch), and a small GPU change landing on `main`;
 - **quick**: a spec's end gate;
 - **full** (`make gpu-profile`): a minor release (x.y.0), or when the owner
   asks; the full files and what a manifest line may have missed run there.
