@@ -222,7 +222,6 @@ measured crates/core/tests/prefill_attention_gpu.rs              21s
 measured crates/core/tests/prefill_linear_gpu.rs                 9s
 measured crates/core/tests/prefill_shape_sweep_gpu.rs            13s
 measured crates/core/tests/prefix_reuse_gpu.rs                   10s
-measured crates/core/tests/program_full_gpu.rs                   10s
 measured crates/core/tests/prompt_checkpoint_gpu.rs              14s
 measured crates/core/tests/prompt_checkpoint_one_cut_gpu.rs      12s
 measured crates/core/tests/qwen4_dflash2_drafts_gpu.rs           46s
@@ -295,7 +294,7 @@ quick crates/artifact/tests/nvml_memory_gpu.rs load artifact
 # --- crates/core ----------------------------------------------------------------
 full crates/core/tests/chunk_decomposition_gpu.rs prefill
 full crates/core/tests/chunk_timing_diagnostic_gpu.rs prefill
-quick crates/core/tests/chunked_prefill_gpu.rs prefill layers
+quick crates/core/tests/chunked_prefill_gpu.rs prefill layers rounds
 quick crates/core/tests/decode_graph_gpu.rs rounds
 quick crates/core/tests/decode_lanes_gpu.rs rounds layers
 full crates/core/tests/decode_round_scaling_gpu.rs rounds
@@ -356,7 +355,6 @@ quick crates/core/tests/prefill_attention_gpu.rs prefill hq
 quick crates/core/tests/prefill_linear_gpu.rs prefill layers
 quick crates/core/tests/prefill_shape_sweep_gpu.rs prefill
 quick crates/core/tests/prefix_reuse_gpu.rs reuse seq
-quick crates/core/tests/program_full_gpu.rs layers rounds
 quick crates/core/tests/prompt_checkpoint_gpu.rs reuse seq
 quick crates/core/tests/prompt_checkpoint_one_cut_gpu.rs reuse seq
 exempt crates/core/tests/qwen4_dflash2_gpu.rs: built under the residual-tap feature, which the profile does not turn on

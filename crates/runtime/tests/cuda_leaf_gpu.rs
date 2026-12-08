@@ -1,7 +1,7 @@
 //! GPU integration coverage for the production `CudaLeaf` (GitHub #61 /
-//! P1-25): the same real artifact + real GPU path as `ignis-core`'s
-//! `program_full_gpu.rs`, but driven through the public `Compute` seam
-//! `ignis-server` actually calls — proves the runtime crate's safe wrapper
+//! P1-25): the same real artifact + real GPU path as the short prompt of
+//! `ignis-core`'s `chunked_prefill_gpu.rs`, but driven through the public
+//! `Compute` seam `ignis-server` actually calls — proves the runtime crate's safe wrapper
 //! (sequence lifecycle, EOS, max_tokens) works end to end against the real
 //! GPU-backed leaf, not just the CPU stub `runtime_compute.rs` exercises.
 
