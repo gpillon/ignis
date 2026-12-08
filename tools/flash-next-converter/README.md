@@ -30,7 +30,7 @@ n-gram cache and the coverage sample's parquet files are passed by command-line 
 | `preflight.py` | GPU lock owner, GPU workloads by name, VRAM in use (the Makefile's gpu-guard rules), VRAM cap, disk. |
 | `checkpoint.py` | The checkpoints it takes (Flash-Next, Qwen4-35B-A3B): where each is published, its dimensions, its frontend files. Every dimension the pass reads comes from here, and a config that states another is refused. |
 | `fixture.py` | The reduced work trees (Flash-Next's 2 layers and 8 experts, Qwen4-35B-A3B's one block; the tests' `crates/artifact/tests/fixtures/`). |
-| `launch.ps1` | Detached launch: hidden process, streams to files, exit-code sentinels, GPU lock held for the whole chain (pass, packer, verify) and released at its end. |
+| `launch.ps1` | Detached launch: hidden process, streams to files, exit-code sentinels, GPU lock held for the whole chain (pass, packer, verify) and released at its end, then the expert hash on the CPU. |
 | `test_*.py` | Unit tests (CPU only). |
 
 ## Tests
@@ -67,6 +67,19 @@ Defaults: `-Out` the directory `IGNIS_FLASH_NEXT_DIR` names and `-Python` the in
 - **After an exit 0** the hidden process runs the packer (`pack.exit`) and then `convert.py
   verify` (`verify.exit`, `verify.json`: the sampled expert projections decoded from the
   container's bytes against the sha256 the pass recorded), still under the lock.
+- **The expert hash** (GitHub #901): once the packer exited 0 and the lock is released, when the
+  container's sidecar (`<artifact>.conversion.json`) records a `complete` conversion (a dry
+  run's container is not of the published geometry the hash binds), the hidden process runs
+  `crates/artifact`'s `real_flash_next_expert_bytes_are_the_converters` on `-Out`'s container:
+  every layer's expert bytes against the converter's `experts.bin`, on the CPU, about 3 minutes
+  beside the test's build (`hash.out`, `hash.err`, `hash.exit`: the test's exit code, 0 when the
+  bytes are the converter's). The GPU profile does not run it. After a pack by hand
+  (`ignis-artifact-pack --work <out>/work`: a pack resumed or run again), run it by hand from
+  the repository root; it runs only when asked for, so a missing container fails it:
+
+  ```
+  IGNIS_FLASH_NEXT_DIR=<out> cargo test -p ignis-artifact --test flash_next_artifact -- --ignored --exact real_flash_next_expert_bytes_are_the_converters
+  ```
 - **GPU windows:** create the stop file; the converter checkpoints before its next layer and
   exits 75, releasing the lock. Delete the stop file and launch the same command again.
 - **Resume after a crash:** launch the same command. Every finished layer's files are checked
