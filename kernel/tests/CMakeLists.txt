@@ -1023,6 +1023,17 @@ foreach(name IN ITEMS moe_experts moe_block moe_experts_qwen4 moe_block_qwen4)
   add_test(NAME ignis_kernel_${name}_registers_test COMMAND ignis_kernel_${name}_test registers)
   add_test(NAME ignis_kernel_${name}_selected_test COMMAND ignis_kernel_${name}_test selected)
 endforeach()
+# GitHub #849 (spec #842): OURS -- Qwen4-35B-A3B's routed experts in NVFP4 on the decode route, A16
+# on the tensor cores (ignis_moe_nvfp4_experts_decode_mma): the record layout's pinned bytes, 1..8
+# rows against an fp64 reference, each row's bits at every width and position, determinism, the
+# refusals, and (one process each) the traps on a slot that holds no NVFP4 record. sm120a-only.
+add_executable(ignis_kernel_moe_nvfp4_decode_test test_moe_nvfp4_decode.cu)
+target_compile_definitions(ignis_kernel_moe_nvfp4_decode_test PRIVATE IGNIS_TEST_QWEN4_35B_A3B)
+target_link_libraries(ignis_kernel_moe_nvfp4_decode_test PRIVATE ignis_kernel ignis_vendor)
+add_test(NAME ignis_kernel_moe_nvfp4_decode_test COMMAND ignis_kernel_moe_nvfp4_decode_test)
+foreach(mode IN ITEMS trap-tag trap-null)
+  add_test(NAME ignis_kernel_moe_nvfp4_decode_${mode}_test COMMAND ignis_kernel_moe_nvfp4_decode_test ${mode})
+endforeach()
 # --- the 27B's dense trellis linear (spec 27b-16gb/02, GitHub #337): OURS ---------------------
 #
 # kernel/include/ignis_trellis_linear.h. The fixtures under fixtures/trellis_dense/ were recorded
@@ -1068,6 +1079,12 @@ target_link_libraries(ignis_kernel_moe_bench PRIVATE ignis_kernel ignis_vendor)
 add_executable(ignis_kernel_moe_bench_qwen4 bench_moe.cu)
 target_compile_definitions(ignis_kernel_moe_bench_qwen4 PRIVATE IGNIS_TEST_QWEN4_35B_A3B)
 target_link_libraries(ignis_kernel_moe_bench_qwen4 PRIVATE ignis_kernel ignis_vendor)
+# GitHub #849: Qwen4-35B-A3B's NVFP4 decode kernel against the trellis one on one layer's real
+# records of each file and real routing, per call, from the DRAM and from the L2. A tool and NOT a
+# CTest; timing wants the card to itself.
+add_executable(ignis_kernel_moe_nvfp4_decode_bench bench_moe_nvfp4_decode.cu)
+target_compile_definitions(ignis_kernel_moe_nvfp4_decode_bench PRIVATE IGNIS_TEST_QWEN4_35B_A3B)
+target_link_libraries(ignis_kernel_moe_nvfp4_decode_bench PRIVATE ignis_kernel ignis_vendor)
 
 # GitHub #302 (spec flash-next/04): OURS -- the GDN layer count and value-head count as two
 # topology numbers at the binder. Host-only (every arm fails at binding), like the other
@@ -1636,6 +1653,9 @@ set(ignis_sm120a_only_tests
   ignis_kernel_moe_slot_trap_qwen4_decode-nan-clusters_test
   ignis_kernel_moe_experts_qwen4_clusters_test
   ignis_kernel_moe_block_qwen4_clusters_test
+  ignis_kernel_moe_nvfp4_decode_test
+  ignis_kernel_moe_nvfp4_decode_trap-tag_test
+  ignis_kernel_moe_nvfp4_decode_trap-null_test
   ignis_kernel_fp8_exception_arms_test
   ignis_kernel_image_gemm_test
   ignis_kernel_flash_next_prompt_fp8_test

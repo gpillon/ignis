@@ -239,6 +239,28 @@ int32_t ignis_moe_experts_prefill(const void *x, uint32_t tokens, const int32_t 
  * route then refuses to run). */
 int32_t ignis_moe_decode_cluster_size(const struct ignis_moe_geometry *geometry);
 
+/* ---- routed experts in NVFP4: decode and verify rows (GitHub #849, spec #842) ------------------
+ * Qwen4-35B-A3B's routed experts as NVFP4 records (docs/formats/flash-next-layout.md §15.1: a
+ * projection's matrix [out rows][in columns], gate/up's [2 x intermediate][hidden] gate's rows
+ * first and down's [hidden][intermediate]; the E2M1 codes row-major, the swizzled E4M3FN block
+ * scales at the next multiple of 256, then the FP32 weight divisor and, 4 bytes after it, the FP32
+ * weight scale) for 1..workspace->decode_tokens rows, in ONE launch for every selected expert, on the
+ * tensor cores. A16: a weight is e2m1 x e4m3 x s_w, s_w the record's weight scale (never its
+ * divisor); the activations are x as given (BF16) and h = bf16(silu(gate) x up); a row's product is a
+ * sum of its columns in FP32 in one fixed order, scaled once by s_w; each expert's output, times its
+ * routing weight, goes into `acc` as the trellis routes' does (fixed point, order-free).
+ *
+ * A row's result is the same bits whatever the call's other rows, from 1 to decode_tokens of them,
+ * and at any position among them (ADR 0056's near-tie rule needs it of the verify rows). Every slot
+ * a row selects must hold an NVFP4 record (tag IGNIS_MOE_SLOT_NVFP4): another tag or a NULL record
+ * traps. The arguments are ignis_moe_experts_decode's; the workspace's geometry must be
+ * IGNIS_MOE_QWEN4_35B_A3B and x 16-byte aligned. It uses the workspace's decode regions, holding no
+ * state between calls (the decode_route is not read), so the MTP head's trellis experts share it.
+ * Built for the sm_120a set alone: on another device it refuses, by name. */
+int32_t ignis_moe_nvfp4_experts_decode_mma(const void *x, uint32_t tokens, const int32_t *ids, const float *weights,
+                                           const struct ignis_moe_slot *slots,
+                                           const struct ignis_moe_workspace *workspace, int64_t *acc, void *stream);
+
 /* ---- shared expert and combine ---------------------------------------------------------------
  * The shared expert's SwiGLU on the FP8 row-scale linear (ignis_fp8_linear.h; gate_proj and
  * up_proj [640][2560], down_proj [2560][640]) into `shared` (fp32 [tokens][2560]); `h` is BF16
