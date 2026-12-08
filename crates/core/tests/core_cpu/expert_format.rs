@@ -1,8 +1,9 @@
 //! The expert format through the residency, the slot table and the kernel
 //! entries (GitHub #846): a load's classes are keyed by projection and
 //! format, trellis with its K inside and NVFP4 beside it; a slot carries its
-//! format's tag; and a table whose format no kernel entry serves is refused
-//! by name before any launch, never trapped in a kernel.
+//! format's tag; a table runs on its format's kernel entries (NVFP4's since
+//! GitHub #847); and a table of two formats is refused by name before any
+//! launch, never trapped in a kernel.
 
 use ignis_artifact::flash_next::{ExpertFormat, TrellisK};
 use ignis_core::residency::{
@@ -145,6 +146,7 @@ fn a_slot_carries_its_trellis_k_as_2k_and_an_nvfp4_record_a_tag_no_k_has() {
     let header = moe_header();
     assert!(header.contains(&format!("#define IGNIS_MOE_SLOT_NVFP4 {NVFP4_SLOT_TAG:#x}u")), "the leaf's tag");
     assert!(header.contains(&format!("#define IGNIS_MOE_FORMAT_TRELLIS {}u", ExpertKernels::Trellis.abi_code())));
+    assert!(header.contains(&format!("#define IGNIS_MOE_FORMAT_NVFP4 {}u", ExpertKernels::Nvfp4.abi_code())));
 }
 
 #[test]
@@ -154,9 +156,9 @@ fn a_table_of_any_trellis_k_runs_on_the_trellis_entries() {
 }
 
 #[test]
-fn a_table_whose_format_no_kernel_entry_serves_is_refused_by_name() {
-    let err = ExpertKernels::of_table("the routed experts", [ExpertFormat::Nvfp4; 4]).expect_err("no NVFP4 entry yet");
-    assert!(err.contains("the routed experts") && err.contains("nvfp4"), "{err}");
+fn an_nvfp4_table_runs_on_the_nvfp4_entries() {
+    assert_eq!(ExpertKernels::of_table("the routed experts", [ExpertFormat::Nvfp4; 4]), Ok(ExpertKernels::Nvfp4));
+    assert_ne!(ExpertKernels::Nvfp4.abi_code(), ExpertKernels::Trellis.abi_code());
 }
 
 #[test]

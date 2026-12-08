@@ -37,7 +37,8 @@ A few facts about an artifact are read from the file, never configured:
 - **The expert format.** From 0.12.0 a mixture-of-experts file stores all its
   routed experts in one expert format, trellis or NVFP4. A file with an expert in
   any other format, or with experts in both, is refused at the start, naming
-  the expert.
+  the expert. NVFP4 experts load on a Blackwell card only, all of them in VRAM
+  ([the VRAM plan](vram-plan.md)).
 - **The identity of a retained state.** Retained prompt state carries the
   artifact's structural hash, so state captured under one artifact is never
   written into another

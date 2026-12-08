@@ -507,6 +507,39 @@ pub fn adapt_experts<T, E>(
     Ok(ExpertLadder::NoneHoldsEveryExpert { plan: configured, tried })
 }
 
+/// The catalog's trellis artifact of Qwen4-35B-A3B (`download/catalog.yaml`),
+/// whose experts the plan can keep on the host: the one an NVFP4 load that
+/// cannot hold its experts names.
+pub const QWEN4_TRELLIS_ID: &str = "qwen4-35b-a3b-trellis-3bpw";
+
+/// GitHub #847: the ladder of a file whose experts run on the device only
+/// (NVFP4: no route reads them from the host). Where no context it planned
+/// holds every expert -- the configured plan offloaded, or refused for want
+/// of room -- the load is refused, by what the budget lacks at the smallest
+/// of those contexts (`shortfall`, by context: [`ignis_core::every_expert_shortfall`];
+/// a context it has no reading for, a walk's failed step, is passed over)
+/// and by the trellis artifact that runs the model in that budget. Any
+/// other outcome is the ladder's own: one that holds every expert, or a
+/// refusal of another kind.
+pub fn device_only_experts<T>(
+    ladder: ExpertLadder<T>,
+    max_context: u32,
+    shortfall: impl Fn(u32) -> Option<u64>,
+) -> Result<ExpertLadder<T>, String> {
+    let ExpertLadder::NoneHoldsEveryExpert { plan, tried } = &ladder else { return Ok(ladder) };
+    if matches!(plan, Err(refusal) if !matches!(refusal, VramPlanError::BelowMinimum { .. })) {
+        return Ok(ladder);
+    }
+    let smallest = tried.iter().rev().chain([&max_context]).find_map(|&context| shortfall(context).map(|bytes| (context, bytes)));
+    let Some((context, missing)) = smallest else { return Ok(ladder) };
+    Err(format!(
+        "the routed experts are in the expert format nvfp4, which runs with every expert in VRAM, and the VRAM \
+         budget holds them at no context the plan tried: at {context} tokens it lacks {missing} bytes for every \
+         expert beside one full sequence; name --model-id {QWEN4_TRELLIS_ID}, whose trellis experts the plan \
+         can keep on the host"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1466,9 +1499,19 @@ mod tests {
         }
 
         fn plan(&self, context: u32, kv_pool: Option<ignis_core::KvPoolSize>) -> Result<VramPlan, VramPlanError> {
+            self.with_request(context, kv_pool, ignis_core::plan_vram)
+        }
+
+        /// `f` of the request the plan at `context` reads.
+        fn with_request<R>(
+            &self,
+            context: u32,
+            kv_pool: Option<ignis_core::KvPoolSize>,
+            f: impl FnOnce(&ignis_core::VramRequest<'_>) -> R,
+        ) -> R {
             let page = self.page;
             let arena = move |pages: u32| u64::from(pages) * page;
-            ignis_core::plan_vram(&ignis_core::VramRequest {
+            f(&ignis_core::VramRequest {
                 mode: VramMode::Explicit { budget_bytes: self.budget, allow_oversubscription: false },
                 free_at_start_bytes: u64::MAX,
                 lines: VramLines { weights: self.lines + self.per_token * u64::from(context), ..VramLines::default() },
@@ -1619,6 +1662,66 @@ mod tests {
         assert_eq!(planned, [1_048_576, 983_040], "the walk ends at the failure");
         let ExpertLadder::NoneHoldsEveryExpert { plan, tried } = ladder else { panic!("lowered") };
         assert_eq!((plan, tried), (card.plan(1_048_576, None), vec![983_040]));
+    }
+
+    /// The bytes `card`'s budget lacks for every expert at a context, as the
+    /// plan reads them.
+    fn shortfall(card: &ExpertCard) -> impl Fn(u32) -> Option<u64> + '_ {
+        move |context| card.with_request(context, None, ignis_core::every_expert_shortfall)
+    }
+
+    /// GitHub #847: NVFP4 experts run on the device only, so where no
+    /// context of the ladder holds them the load is refused, naming what the
+    /// budget lacks at the smallest context it tried and the trellis
+    /// artifact; a byte more and the ladder keeps the step that holds them.
+    #[test]
+    fn an_nvfp4_load_no_context_holds_is_refused_with_the_missing_bytes_and_the_trellis_id() {
+        let card = QWEN4_NVFP4.with_budget(QWEN4_NVFP4.holding_every_expert_at(65_536) - 1);
+        let (ladder, planned) = card.ladder(1_048_576, true);
+        assert_eq!(planned.last(), Some(&65_536));
+        let refused = device_only_experts(ladder, 1_048_576, shortfall(&card)).expect_err("no context holds every expert");
+        assert!(
+            refused.contains("nvfp4") && refused.contains("at 65536 tokens it lacks 1 bytes") && refused.contains(QWEN4_TRELLIS_ID),
+            "{refused}"
+        );
+
+        let held = card.with_budget(card.budget + 1);
+        let (ladder, _) = held.ladder(1_048_576, true);
+        let kept = device_only_experts(ladder, 1_048_576, shortfall(&held)).expect("65,536 tokens hold every expert");
+        assert!(matches!(kept, ExpertLadder::Lowered { max_context: 65_536, .. }));
+    }
+
+    /// A context that may not adapt is refused at itself, by what it lacks
+    /// there; a configured plan refused for want of room is refused the same
+    /// way, and one refused for another reason keeps its own words.
+    #[test]
+    fn an_nvfp4_load_at_a_named_context_is_refused_at_it() {
+        let card = QWEN4_NVFP4.with_budget(QWEN4_NVFP4.holding_every_expert_at(917_504));
+        let (ladder, _) = card.ladder(1_048_576, false);
+        let refused = device_only_experts(ladder, 1_048_576, shortfall(&card)).expect_err("a named context");
+        let missing = card.holding_every_expert_at(1_048_576) - card.budget;
+        assert!(refused.contains(&format!("at 1048576 tokens it lacks {missing} bytes")), "{refused}");
+
+        let tight = card.with_budget(card.lines + 1);
+        let (ladder, _) = tight.ladder(1_048_576, false);
+        assert!(matches!(ladder, ExpertLadder::NoneHoldsEveryExpert { plan: Err(VramPlanError::BelowMinimum { .. }), .. }));
+        let refused = device_only_experts(ladder, 1_048_576, shortfall(&tight)).expect_err("refused for want of room");
+        assert!(refused.contains(QWEN4_TRELLIS_ID), "{refused}");
+
+        let other = ExpertLadder::<VramPlan>::NoneHoldsEveryExpert {
+            plan: Err(VramPlanError::BudgetAboveFree { budget_bytes: 2, free_bytes: 1 }),
+            tried: Vec::new(),
+        };
+        let kept = device_only_experts(other, 1_048_576, |_| Some(1));
+        assert!(matches!(kept, Ok(ExpertLadder::NoneHoldsEveryExpert { plan: Err(VramPlanError::BudgetAboveFree { .. }), .. })));
+    }
+
+    /// The trellis artifact the refusal names is the catalog's
+    /// Qwen4-35B-A3B entry.
+    #[test]
+    fn the_trellis_artifact_an_nvfp4_refusal_names_is_the_catalogs() {
+        let entry = crate::download::catalog::Catalog::built_in().entry(QWEN4_TRELLIS_ID).expect("a built-in entry");
+        assert_eq!(entry.family(), Some(ignis_core::compute::ModelFamily::Qwen4_35bA3b));
     }
 
     /// The closure's own failure ends the ladder where it happened.

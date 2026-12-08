@@ -518,43 +518,72 @@ impl std::fmt::Display for VramPlanError {
 
 impl std::error::Error for VramPlanError {}
 
+/// The budget a plan lays out in: the free memory less the headroom, or the
+/// budget named.
+fn budget_of(request: &VramRequest<'_>) -> u64 {
+    match request.mode {
+        VramMode::Derived { headroom_bytes } => request.free_at_start_bytes.saturating_sub(headroom_bytes),
+        VramMode::Explicit { budget_bytes, .. } => budget_bytes,
+    }
+}
+
+/// ADR 0030's floor, on both models since ADR 0045: one `--model-max-context`
+/// sequence and a page per retained slot -- and, on the 27B's MTP pool, the
+/// pages admission keeps back for the holders' copies (GitHub #623), so the
+/// ledger still holds that sequence beside the retained slots.
+fn floor_pages(request: &VramRequest<'_>) -> u32 {
+    request
+        .max_context_tokens
+        .div_ceil(KV_PAGE_TOKENS)
+        .saturating_add(request.retained_slots)
+        .saturating_add(request.holder_pages)
+}
+
+/// What the resident branch (ADR 0045) of a load with `experts` places:
+/// every line, residency's tables, every expert projection and a KV pool of
+/// `pool_pages`.
+fn every_expert_bytes(request: &VramRequest<'_>, experts: &ExpertResidency, pool_pages: u32) -> u64 {
+    request
+        .lines
+        .total()
+        .saturating_add(experts.table_bytes)
+        .saturating_add(experts.expert_pool_bytes)
+        .saturating_add((request.kv_arena_bytes)(pool_pages))
+}
+
+/// GitHub #847: the bytes `request`'s budget lacks for the plan's resident
+/// branch -- every expert projection on the device beside the KV pool a
+/// named size or the floor asks for -- and 0 where [`plan_vram`] takes it;
+/// `None` for a load without expert residency.
+pub fn every_expert_shortfall(request: &VramRequest<'_>) -> Option<u64> {
+    let Residency::Experts(experts) = request.residency else { return None };
+    let pages = request.kv_pool.map_or_else(|| floor_pages(request), |pool| pool.pages(request.kv_page_bytes));
+    Some(every_expert_bytes(request, &experts, pages).saturating_sub(budget_of(request)))
+}
+
 /// Lay the plan out, or refuse the start.
 pub fn plan_vram(request: &VramRequest<'_>) -> Result<VramPlan, VramPlanError> {
     let free = request.free_at_start_bytes;
     let mut warnings = Vec::new();
-    let budget = match request.mode {
-        VramMode::Derived { headroom_bytes } => free.saturating_sub(headroom_bytes),
-        VramMode::Explicit {
-            budget_bytes,
-            allow_oversubscription,
-        } => {
-            if budget_bytes > free {
-                if !allow_oversubscription {
-                    return Err(VramPlanError::BudgetAboveFree {
-                        budget_bytes,
-                        free_bytes: free,
-                    });
-                }
-                warnings.push(format!(
-                    "the VRAM budget of {budget_bytes} bytes is more than the {free} bytes free at \
-                     start (--vram-allow-oversubscription): {}",
-                    oversubscription_consequence(request.can_page)
-                ));
+    let budget = budget_of(request);
+    if let VramMode::Explicit { budget_bytes, allow_oversubscription } = request.mode {
+        if budget_bytes > free {
+            if !allow_oversubscription {
+                return Err(VramPlanError::BudgetAboveFree {
+                    budget_bytes,
+                    free_bytes: free,
+                });
             }
-            budget_bytes
+            warnings.push(format!(
+                "the VRAM budget of {budget_bytes} bytes is more than the {free} bytes free at \
+                 start (--vram-allow-oversubscription): {}",
+                oversubscription_consequence(request.can_page)
+            ));
         }
-    };
+    }
 
     let page_bytes = request.kv_page_bytes;
-    // ADR 0030's floor, on both models since ADR 0045: one `--model-max-context`
-    // sequence and a page per retained slot -- and, on the 27B's MTP pool, the
-    // pages admission keeps back for the holders' copies (GitHub #623), so the
-    // ledger still holds that sequence beside the retained slots.
-    let min_pages = request
-        .max_context_tokens
-        .div_ceil(KV_PAGE_TOKENS)
-        .saturating_add(request.retained_slots)
-        .saturating_add(request.holder_pages);
+    let min_pages = floor_pages(request);
     let fixed = request.lines.total();
     let arena = request.kv_arena_bytes;
 
@@ -582,12 +611,7 @@ pub fn plan_vram(request: &VramRequest<'_>) -> Result<VramPlan, VramPlanError> {
     let (policy, staging_ring_bytes, table_bytes, experts_bytes, offloaded_pages) = match request.residency {
         Residency::Resident => (KvPoolPolicy::Resident, 0, 0, 0, None),
         Residency::Experts(experts) => {
-            let pool = arena(named_pages.unwrap_or(min_pages));
-            let resident = fixed
-                .saturating_add(experts.table_bytes)
-                .saturating_add(experts.expert_pool_bytes)
-                .saturating_add(pool)
-                <= budget;
+            let resident = every_expert_bytes(request, &experts, named_pages.unwrap_or(min_pages)) <= budget;
             if resident {
                 (KvPoolPolicy::Resident, 0, experts.table_bytes, experts.expert_pool_bytes, None)
             } else {

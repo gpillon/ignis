@@ -2032,6 +2032,15 @@ pub(crate) fn flash_next_load(
         SeqPool::plan_with_drafter(&config, &options.pool_budget_of(pages), options.pool_backend(), drafter_geometry.as_ref())
     };
     let cat = catalog(&plan.experts)?;
+    // GitHub #847: NVFP4 experts run on Blackwell's kernels alone, and on the device alone (below).
+    let nvfp4 = cat.class_set() == ignis_core::residency::ClassSet::Nvfp4;
+    if nvfp4 {
+        let (card, (major, minor)) = ignis_artifact::CudaDevice::identity(0).map_err(|e| e.to_string())?;
+        let capability = crate::config::arch::ComputeCapability::new(major, minor);
+        if let Some(refused) = crate::config::arch::nvfp4_experts_refusal(&card, capability) {
+            return Err(refused.into());
+        }
+    }
     let max_tokens = shape.solo_width().max(lanes);
     let staging_ring = prefill_staging_ring_bytes(&cat);
     let tables = residency_table_bytes(
@@ -2040,6 +2049,9 @@ pub(crate) fn flash_next_load(
         u64::from(max_tokens),
         u64::from(LOOKAHEAD_WIDTH),
     );
+    // What each context's budget lacks for every expert (GitHub #847), for the refusal of a load
+    // whose experts cannot leave the device.
+    let shortfalls = std::cell::RefCell::new(std::collections::BTreeMap::new());
     // The plan at a context (#843): what the leaf loads with but for the KV
     // pool's pages and the expert cache, which the plan decides -- one budget
     // for the pool the plan charges and the pool the leaf builds -- and every
@@ -2089,7 +2101,7 @@ pub(crate) fn flash_next_load(
         // stages, ADR 0054: the plan places the ring on the offloaded branch only).
         // The arena reads a pool the leaf refuses to plan as one that never fits;
         // `pool_plan` above already surfaced that refusal by name.
-        let vram = ignis_core::plan_vram(&ignis_core::VramRequest {
+        let request = ignis_core::VramRequest {
             mode: shape.vram,
             free_at_start_bytes,
             lines,
@@ -2107,15 +2119,26 @@ pub(crate) fn flash_next_load(
             embedding_pool_named: false,
             kv_arena_bytes: &kv_arena_bytes,
             can_page: cfg!(windows),
-        });
+        };
+        if let Some(bytes) = ignis_core::every_expert_shortfall(&request) {
+            shortfalls.borrow_mut().insert(max_context, bytes);
+        }
+        let vram = ignis_core::plan_vram(&request);
         Ok(ExpertPlanned::of(vram.map(|vram| FlashNextAtContext { shape, options, pool_plan, vram })))
     };
     // #843 (ADR 0063): a context the profile or the default gave, at which
     // every expert and one full sequence do not fit, is lowered a step at a
     // time to the largest that holds every expert; where none does, the
-    // configured context's plan is the load's, offloaded, or its refusal.
-    let (kept, adapted) = adapt_experts(shape.max_context, shape.experts_adapt_context(), shape.adapt_ladder.context_step, plan_at)?
-        .into_plan();
+    // configured context's plan is the load's, offloaded, or its refusal --
+    // and, for NVFP4 experts, which no route reads from the host, the load
+    // is refused (GitHub #847).
+    let ladder = adapt_experts(shape.max_context, shape.experts_adapt_context(), shape.adapt_ladder.context_step, plan_at)?;
+    let ladder = if nvfp4 {
+        crate::adaptation::device_only_experts(ladder, shape.max_context, |context| shortfalls.borrow().get(&context).copied())?
+    } else {
+        ladder
+    };
+    let (kept, adapted) = ladder.into_plan();
     let FlashNextAtContext { shape, mut options, pool_plan, vram } = kept.map_err(|e| e.to_string())?;
     let lines = vram.lines;
     // GitHub #815: what the drafter takes, for the start to say: its weights,
