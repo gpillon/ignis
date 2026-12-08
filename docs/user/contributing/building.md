@@ -42,8 +42,12 @@ which `crates/*/build.rs` link. The PowerShell script imports the MSVC
 environment itself, so no developer prompt is needed. In a shell that already
 has one (`cl.exe` on `PATH`) it uses that environment as it is, so a toolchain
 the Visual Studio installer does not list builds too. It finds `ninja.exe` on
-`PATH`, or, from 0.11.3, in the directory `IGNIS_NINJA_DIR` names (`make`
-exports it from `local.mk`).
+`PATH`, or, from 0.12.0, in the directory `IGNIS_NINJA_DIR` names (`make`
+exports it from `local.mk`). From 0.12.0 the environment it imports ends with
+it: a session that runs it, as the GPU profile does, gets its own back, so a
+cargo run after it sees the `VCINSTALLDIR` and `VSCMD_ARG_TGT_ARCH` one before
+it saw (two variables in the build fingerprints of the C dependencies,
+`onig_sys`, `esaxx-rs` and `ring`) and rebuilds none of them.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File kernel\build.ps1

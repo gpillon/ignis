@@ -878,5 +878,5 @@ flags-selftest: ## Test the engine-flag plumbing -- the speculation knobs arrive
 	@bash mk/flags-selftest.sh
 
 .PHONY: local-env-selftest
-local-env-selftest: ## Test local.mk's lookup from any worktree, the machine paths' exports and the refusals
+local-env-selftest: ## Test local.mk's lookup from any worktree, the machine paths' exports and refusals, and the kernel build leaving its caller's environment as it was
 	@bash mk/local-env-selftest.sh
