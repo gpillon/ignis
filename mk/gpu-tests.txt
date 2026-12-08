@@ -2,7 +2,7 @@
 # (#892): `make gpu-profile-quick` runs the `quick` files whose areas a diff
 # touches, and the canaries whatever it touches; `make gpu-profile-minimal`
 # the canaries, one `minimal` representative per touched area and the quick
-# files the diff changes; `make gpu-profile` runs every one, as before. crates/gpu-plan reads this file (its `gpu-plan` binary prints the
+# files the diff changes, within a budget; `make gpu-profile` runs every one, as before. crates/gpu-plan reads this file (its `gpu-plan` binary prints the
 # plan the profile scripts run) and crates/gpu-plan/tests/manifest.rs holds it
 # to the tree: every file under crates/*/tests/ or crates/*/src/ of a crate the
 # profile sweeps that holds an #[ignore]d test is listed here, as a test file
@@ -29,6 +29,11 @@
 #                                  less; every area has exactly one
 #   smoke <name prefix>...         the op tests the minimal tier runs, about a minute and a half, for a
 #                                  kernel path no ctest line claims (the quick tier runs every one)
+#   minimal-budget <d> [unmeasured <d>]
+#                                  the minimal tier's time for the quick files the diff changes (15m by
+#                                  default), and what one with no measured line counts (2m); a duration
+#                                  is like 90s or 15m
+#   measured <test file> <d>       a test file's wall time on the RTX 5090
 #
 # An area is what a test covers, not everything it links: the engine's shared
 # core (the step, the scheduler, the model and sequence ABI, the device) is
@@ -130,30 +135,30 @@ ctest ignis_kernel_card_lever load
 
 # --- the minimal tier ---------------------------------------------------------
 # One representative per area, its measured wall time on the RTX 5090 beside
-# it (the 2026-12-07 profile and targeted runs); a canary that runs the
+# it (the 2026-12-07 profile and targeted runs, rounded up); a canary that runs the
 # area's main path is its representative at no cost. An unclaimed path runs
 # every one: with the canaries and the smoke set about nine minutes, and
 # image_runner_gpu, which has no measured time yet.
 minimal crates/server/tests/flash_next_parallel_tool_calls_gpu.rs fn           # the canary, 48 s: Flash-Next's production load, served
-minimal crates/server/tests/flash_next_vision_canary_gpu.rs qwen4 vision        # 88 s: Flash-Next and Qwen4-35B-A3B answer an image, served
+minimal crates/server/tests/flash_next_vision_canary_gpu.rs qwen4 vision        # 89 s: Flash-Next and Qwen4-35B-A3B answer an image, served
 minimal crates/server/tests/image_runner_gpu.rs image                          # unmeasured: a generation and an edit over HTTP
-minimal crates/core/tests/trellis_logits_gpu.rs trellis                        # 18 s
-minimal crates/core/tests/moe_artifact_gpu.rs moe                              # 6 s
+minimal crates/core/tests/trellis_logits_gpu.rs trellis                        # 19 s
+minimal crates/core/tests/moe_artifact_gpu.rs moe                              # 7 s
 minimal crates/core/tests/expert_residency_gpu.rs residency                    # 12 s
 minimal crates/runtime/tests/cuda_leaf_dflash2_gpu.rs dflash2                  # 11 s
-minimal crates/runtime/tests/cuda_leaf_mtp_gpu.rs mtp                          # 10 s
+minimal crates/runtime/tests/cuda_leaf_mtp_gpu.rs mtp                          # 11 s
 minimal crates/core/tests/hq_decode_attention_gpu.rs hq                        # 35 s
 minimal crates/core/tests/fp8_exceptions_gpu.rs fp8                            # 50 s
 minimal crates/core/tests/seq_snapshot_gpu.rs seq                              # 22 s
 minimal crates/core/tests/prefix_reuse_gpu.rs reuse                            # 10 s
-minimal crates/runtime/tests/cuda_leaf_kv_ram_gpu.rs kv-host                   # 17 s
+minimal crates/runtime/tests/cuda_leaf_kv_ram_gpu.rs kv-host                   # 18 s
 minimal crates/runtime/tests/cuda_leaf_gpu.rs leaf-27b                         # 11 s
-minimal crates/core/tests/chunked_prefill_gpu.rs prefill                       # 10 s
-minimal crates/server/tests/oracle_teacher_forced_gpu.rs layers bench          # 11 s: the whole stack against the recorded oracle
-minimal crates/core/tests/decode_graph_gpu.rs rounds                           # 16 s
+minimal crates/core/tests/chunked_prefill_gpu.rs prefill                       # 11 s
+minimal crates/server/tests/oracle_teacher_forced_gpu.rs layers bench          # 12 s: the whole stack against the recorded oracle
+minimal crates/core/tests/decode_graph_gpu.rs rounds                           # 17 s
 minimal crates/core/tests/sampling_gpu.rs sampling                             # 9 s
 minimal crates/server/tests/classify_readout_gpu.rs decide                     # 20 s
-minimal crates/core/tests/model_load_gpu.rs load artifact                      # 8 s
+minimal crates/core/tests/model_load_gpu.rs load artifact                      # 9 s
 minimal crates/server/tests/hq_canary_gpu.rs serving                           # the canary, 31 s: the 27B served over HTTP
 # The op tests of the engine's shared core, for a kernel path no ctest line
 # claims (the step, the model ABI, the build): about 80 s.
@@ -165,6 +170,118 @@ smoke ignis_speculative_round_ ignis_kernel_trellis_decode_test ignis_kernel_moe
 smoke ignis_kernel_flash_next_verify_test ignis_kernel_dflash2_window_test ignis_kernel_hq_decode_attention_route_
 smoke ignis_kernel_hq_verify_exact_ ignis_kernel_fp8_exception_arms_ ignis_kernel_residency_graph_test ignis_kernel_tiled_argmax_
 smoke ignis_kernel_host_mapped_embedding_
+
+# The quick files a diff changes enter the minimal tier shortest first, while
+# their sum stays within the budget (they run in the manifest's order); the
+# rest run in the quick tier. A file with no measured line counts two
+# minutes: about nine in ten measured quick files take less.
+minimal-budget 15m unmeasured 2m
+measured crates/artifact/tests/layer_reference_real.rs           3s
+measured crates/artifact/tests/nvml_memory_gpu.rs                3s
+measured crates/core/tests/chunked_prefill_gpu.rs                11s
+measured crates/core/tests/decode_graph_gpu.rs                   17s
+measured crates/core/tests/decode_lanes_gpu.rs                   33s
+measured crates/core/tests/dflash2_replay_seams_gpu.rs           47s
+measured crates/core/tests/dflash2_replay_seams_sampled_gpu.rs   36s
+measured crates/core/tests/dflash2_round_gpu.rs                  116s
+measured crates/core/tests/dflash2_round_shape_gpu.rs            14s
+measured crates/core/tests/dflash2_window_gpu.rs                 20s
+measured crates/core/tests/drafter_floor_gpu.rs                  14s
+measured crates/core/tests/expert_residency_device_only_gpu.rs   1s
+measured crates/core/tests/expert_residency_gpu.rs               12s
+measured crates/core/tests/expert_residency_lend.rs              1s
+measured crates/core/tests/expert_residency_partial_exclusive.rs 1s
+measured crates/core/tests/expert_residency_rebalance.rs         1s
+measured crates/core/tests/flash_next_forward_gpu.rs             178s
+measured crates/core/tests/flash_next_ngram_table_real.rs        83s
+measured crates/core/tests/flash_next_pinned_gpu.rs              75s
+measured crates/core/tests/flash_next_prefill_graphs_gpu.rs      139s
+measured crates/core/tests/flash_next_rebalance_gpu.rs           81s
+measured crates/core/tests/flash_next_reload_gpu.rs              90s
+measured crates/core/tests/flash_next_vision_forward_gpu.rs      182s
+measured crates/core/tests/flash_next_writing_gpu.rs             80s
+measured crates/core/tests/fp8_exceptions_gpu.rs                 50s
+measured crates/core/tests/gdn_layer_gpu.rs                      10s
+measured crates/core/tests/gdn_prefill_gpu.rs                    9s
+measured crates/core/tests/gqa_layer_gpu.rs                      11s
+measured crates/core/tests/host_arena_gpu.rs                     1s
+measured crates/core/tests/host_embedding_gpu.rs                 19s
+measured crates/core/tests/hq_decode_attention_gpu.rs            35s
+measured crates/core/tests/kv_format_leaf_agreement.rs           1s
+measured crates/core/tests/kv_format_pool_gpu.rs                 1s
+measured crates/core/tests/model_load_gpu.rs                     9s
+measured crates/core/tests/moe_artifact_gpu.rs                   7s
+measured crates/core/tests/moe_ops_gpu.rs                        1s
+measured crates/core/tests/mtp_head_gpu.rs                       70s
+measured crates/core/tests/mtp_replay_seams_gpu.rs               33s
+measured crates/core/tests/mtp_round_gpu.rs                      139s
+measured crates/core/tests/mtp_state_gpu.rs                      44s
+measured crates/core/tests/mtp_vision_gpu.rs                     28s
+measured crates/core/tests/permitted_decode_gpu.rs               9s
+measured crates/core/tests/prefill_attention_gpu.rs              21s
+measured crates/core/tests/prefill_linear_gpu.rs                 9s
+measured crates/core/tests/prefill_shape_sweep_gpu.rs            13s
+measured crates/core/tests/prefix_reuse_gpu.rs                   10s
+measured crates/core/tests/program_full_gpu.rs                   10s
+measured crates/core/tests/prompt_checkpoint_gpu.rs              14s
+measured crates/core/tests/prompt_checkpoint_one_cut_gpu.rs      12s
+measured crates/core/tests/qwen4_dflash2_drafts_gpu.rs           46s
+measured crates/core/tests/qwen4_fixed_slots_gpu.rs              46s
+measured crates/core/tests/qwen4_launch_wait_gpu.rs              53s
+measured crates/core/tests/qwen4_prompt_cuts_gpu.rs              86s
+measured crates/core/tests/repair_gpu.rs                         11s
+measured crates/core/tests/retained_prefix_gpu.rs                12s
+measured crates/core/tests/retained_slots_gpu.rs                 12s
+measured crates/core/tests/sampled_draft_gpu.rs                  2s
+measured crates/core/tests/sampling_gpu.rs                       9s
+measured crates/core/tests/seq_alloc_gpu.rs                      1s
+measured crates/core/tests/seq_snapshot_gpu.rs                   22s
+measured crates/core/tests/solo_width_logits_gpu.rs              8s
+measured crates/core/tests/span_logits_gpu.rs                    10s
+measured crates/core/tests/speculative_load_gpu.rs               9s
+measured crates/core/tests/speculative_round_gpu.rs              80s
+measured crates/core/tests/state_image_leaf_agreement.rs         1s
+measured crates/core/tests/step_degenerate_gpu.rs                15s
+measured crates/core/tests/trellis_gpu.rs                        1s
+measured crates/core/tests/trellis_lanes_gpu.rs                  12s
+measured crates/core/tests/trellis_layers_gpu.rs                 50s
+measured crates/core/tests/trellis_logits_gpu.rs                 19s
+measured crates/core/tests/trellis_projections_gpu.rs            4s
+measured crates/core/tests/verify_cut_gpu.rs                     22s
+measured crates/core/tests/vision_residency_gpu.rs               18s
+measured crates/runtime/tests/alloc_counter_baseline_gpu.rs      15s
+measured crates/runtime/tests/cuda_leaf_attention_set_gpu.rs     10s
+measured crates/runtime/tests/cuda_leaf_blob_identity_gpu.rs     11s
+measured crates/runtime/tests/cuda_leaf_dflash2_gpu.rs           11s
+measured crates/runtime/tests/cuda_leaf_gpu.rs                   11s
+measured crates/runtime/tests/cuda_leaf_kv_disk_mtp_gpu.rs       12s
+measured crates/runtime/tests/cuda_leaf_kv_ram_dflash2_gpu.rs    16s
+measured crates/runtime/tests/cuda_leaf_kv_ram_gpu.rs            18s
+measured crates/runtime/tests/cuda_leaf_kv_ram_mtp_gpu.rs        17s
+measured crates/runtime/tests/cuda_leaf_mtp_gpu.rs               11s
+measured crates/runtime/tests/cuda_leaf_readout_gpu.rs           11s
+measured crates/runtime/tests/decode_lanes_gpu.rs                33s
+measured crates/runtime/tests/flash_next_counters_gpu.rs         35s
+measured crates/runtime/tests/flash_next_first_token_gpu.rs      67s
+measured crates/runtime/tests/flash_next_lend_bits_gpu.rs        68s
+measured crates/runtime/tests/flash_next_lend_gpu.rs             32s
+measured crates/runtime/tests/kv_ram_arena_gpu.rs                1s
+measured crates/runtime/tests/next_prompt_token_gpu.rs           119s
+measured crates/runtime/tests/reasoning_redirect_gpu.rs          41s
+measured crates/runtime/tests/vram_plan_gpu.rs                   40s
+measured crates/server/tests/adaptation_gpu.rs                   55s
+measured crates/server/tests/classify_readout_gpu.rs             20s
+measured crates/server/tests/flash_next_serving_gpu.rs           142s
+measured crates/server/tests/flash_next_vision_canary_gpu.rs     89s
+measured crates/server/tests/flash_next_vision_mtp_gpu.rs        100s
+measured crates/server/tests/held_tools_gpu.rs                   94s
+measured crates/server/tests/kv_disk_gpu.rs                      215s
+measured crates/server/tests/live_moves_gpu.rs                   168s
+measured crates/server/tests/model_switch_gpu.rs                 59s
+measured crates/server/tests/mtp_serving_gpu.rs                  111s
+measured crates/server/tests/openai_http_gpu.rs                  63s
+measured crates/server/tests/oracle_teacher_forced_gpu.rs        12s
+measured crates/server/tests/vision_residency_gpu.rs             18s
 
 # --- the canaries: one served test per model family ---------------------------
 canary crates/server/tests/hq_canary_gpu.rs serving hq bench

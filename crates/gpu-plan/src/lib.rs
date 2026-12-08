@@ -72,6 +72,26 @@ pub struct Manifest {
     /// The CTest name prefixes the minimal tier runs for a kernel path no
     /// `ctest` line claims.
     pub smoke: Vec<String>,
+    /// `minimal-budget`: the seconds the minimal tier gives the quick files
+    /// the diff changes, and what an unmeasured one counts.
+    pub budget: Option<u32>,
+    pub unmeasured: Option<u32>,
+    /// Each `measured` line: a test file's wall time on the card, in seconds.
+    pub measured: Vec<(String, u32)>,
+}
+
+/// The minimal tier's budget for the changed quick files, by default.
+pub const DEFAULT_BUDGET_SECONDS: u32 = 15 * 60;
+/// What a changed quick file with no `measured` line counts, by default.
+pub const DEFAULT_UNMEASURED_SECONDS: u32 = 2 * 60;
+
+/// The minimal tier's budget as a plan spent it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Budget {
+    pub seconds: u32,
+    pub used: u32,
+    /// What an unmeasured file counted.
+    pub unmeasured: u32,
 }
 
 /// The tier a plan is for.
@@ -126,6 +146,33 @@ pub enum Ctest {
     Prefixes(Vec<String>),
 }
 
+impl Manifest {
+    /// The minimal tier's budget for the changed quick files, in seconds.
+    pub fn budget_seconds(&self) -> u32 {
+        self.budget.unwrap_or(DEFAULT_BUDGET_SECONDS)
+    }
+
+    /// What a changed quick file with no `measured` line counts, in seconds.
+    pub fn unmeasured_seconds(&self) -> u32 {
+        self.unmeasured.unwrap_or(DEFAULT_UNMEASURED_SECONDS)
+    }
+
+    /// A test file's measured seconds, or what an unmeasured one counts.
+    fn seconds(&self, path: &str) -> u32 {
+        self.measured.iter().find(|(measured, _)| measured == path).map_or(self.unmeasured_seconds(), |(_, seconds)| *seconds)
+    }
+}
+
+/// `90s` or `15m`, in seconds.
+fn duration(word: &str) -> Result<u32, String> {
+    let parsed = match word.char_indices().last() {
+        Some((at, 's')) => word[..at].parse::<u32>().ok(),
+        Some((at, 'm')) => word[..at].parse::<u32>().ok().and_then(|minutes| minutes.checked_mul(60)),
+        _ => None,
+    };
+    parsed.ok_or_else(|| format!("`{word}` is no duration (like 90s or 15m)"))
+}
+
 /// What a tier runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
@@ -145,6 +192,11 @@ pub struct Plan {
     /// The minimal tier: the narrowed files the diff touches, which run in the
     /// quick tier.
     pub quick_only: Vec<String>,
+    /// The minimal tier: the changed quick files past its budget, with the
+    /// seconds each counts, which run in the quick tier.
+    pub over_budget: Vec<(String, u32)>,
+    /// The minimal tier's budget, where the diff changes a quick file.
+    pub budget: Option<Budget>,
 }
 
 /// Parse the manifest's text: one directive a line, blank lines and `#`
@@ -164,6 +216,10 @@ pub struct Plan {
 /// ctest <name prefix> <area>...  the op tests (CTest) a kernel change in one of its areas runs
 /// minimal <test file> <area>...  the minimal tier's representative of each of these areas
 /// smoke <name prefix>...         the op tests the minimal tier runs for a kernel path no ctest line claims
+/// minimal-budget <d> [unmeasured <d>]
+///                                the minimal tier's time for the quick files the diff changes (15m), and
+///                                what an unmeasured one counts (2m); a duration is `90s` or `15m`
+/// measured <test file> <d>       a test file's wall time on the card
 /// ```
 pub fn parse(text: &str) -> Result<Manifest, String> {
     let mut manifest = Manifest::default();
@@ -227,6 +283,22 @@ pub fn parse(text: &str) -> Result<Manifest, String> {
                 manifest.minimal.push((path.to_owned(), words.map(str::to_owned).collect()));
             }
             "smoke" => manifest.smoke.extend(words.map(str::to_owned)),
+            "minimal-budget" => {
+                let form = || at("a minimal-budget line is `minimal-budget <duration> [unmeasured <duration>]`".into());
+                let budget = words.next().ok_or_else(form)?;
+                manifest.budget = Some(duration(budget).map_err(&at)?);
+                match (words.next(), words.next(), words.next()) {
+                    (None, _, _) => {}
+                    (Some("unmeasured"), Some(unmeasured), None) => manifest.unmeasured = Some(duration(unmeasured).map_err(&at)?),
+                    _ => return Err(form()),
+                }
+            }
+            "measured" => {
+                let (Some(path), Some(seconds), None) = (words.next(), words.next(), words.next()) else {
+                    return Err(at("a measured line is `measured <test file> <duration>`".into()));
+                };
+                manifest.measured.push((path.to_owned(), duration(seconds).map_err(&at)?));
+            }
             "exempt" => {
                 let rest = line["exempt".len()..].trim();
                 let (path, reason) = rest.split_once(':').ok_or_else(|| at("an exemption names no reason after a colon".into()))?;
@@ -591,6 +663,15 @@ pub fn check(manifest: &Manifest, tree: &Tree) -> Vec<String> {
             problems.push(format!("minimal {path} represents {area}, which is not one of its areas"));
         }
     }
+    let mut measured = BTreeSet::new();
+    for (path, _) in &manifest.measured {
+        if !manifest.entries.iter().any(|entry| entry.path == *path) {
+            problems.push(format!("measured {path} is not a test file of the manifest"));
+        }
+        if !measured.insert(path.as_str()) {
+            problems.push(format!("measured {path} is listed twice"));
+        }
+    }
     if manifest.smoke.is_empty() {
         problems.push("no smoke line: an unclaimed kernel path runs no op test in the minimal tier".to_owned());
     }
@@ -641,7 +722,18 @@ pub fn select(manifest: &Manifest, changed: &[&str], includes: &Includes, skips:
             runs.push(Run { path: entry.path.clone(), why, narrow: entry.narrow.clone() });
         }
     }
-    Ok(Plan { profile: Profile::Quick, ctest: manifest.ctest(changed), smoke: None, runs, left_out, unclaimed, skipped, quick_only: Vec::new() })
+    Ok(Plan {
+        profile: Profile::Quick,
+        ctest: manifest.ctest(changed),
+        smoke: None,
+        runs,
+        left_out,
+        unclaimed,
+        skipped,
+        quick_only: Vec::new(),
+        over_budget: Vec::new(),
+        budget: None,
+    })
 }
 
 /// Every skip names a test file of the manifest, by its binary's name or its
@@ -656,9 +748,11 @@ fn check_skips(manifest: &Manifest, skips: &[&str]) -> Result<(), String> {
 /// The minimal tier: the canaries; the `minimal` representative of each area
 /// the diff touches (an area claiming a changed path, or an area of a file
 /// whose support file changed), of every area for a changed path no area
-/// claims; the quick files the diff changes themselves; the op tests of the
-/// touched kernel areas, the smoke set for a kernel path no `ctest` line
-/// claims. A narrowed or full file the diff touches is left out and named.
+/// claims; the quick files the diff changes themselves, shortest first while
+/// their measured seconds stay within the budget, the rest named as left to
+/// the quick tier; the op tests of the touched kernel areas, the smoke set for
+/// a kernel path no `ctest` line claims. A narrowed or full file the diff
+/// touches is left out and named.
 pub fn minimal(manifest: &Manifest, changed: &[&str], includes: &Includes, skips: &[&str]) -> Result<Plan, String> {
     check_skips(manifest, skips)?;
     let unclaimed: Vec<String> = changed.iter().filter(|path| manifest.unclaimed(path)).map(|path| (*path).to_owned()).collect();
@@ -686,31 +780,66 @@ pub fn minimal(manifest: &Manifest, changed: &[&str], includes: &Includes, skips
     let mut left_out = Vec::new();
     let mut quick_only = Vec::new();
     let mut skipped = Vec::new();
-    for entry in &manifest.entries {
-        let why = match (entry.tier, &entry.narrow) {
-            (Tier::Canary, _) => Some(Why::Canary),
+    // The changed quick files no other rule runs: (seconds, manifest order, path).
+    let mut changed_files = Vec::new();
+    for (order, entry) in manifest.entries.iter().enumerate() {
+        let represents = || {
+            manifest
+                .minimal
+                .iter()
+                .filter(|(path, _)| *path == entry.path)
+                .flat_map(|(_, represented)| represented)
+                .find_map(|area| areas.get(area.as_str()).cloned())
+        };
+        let (why, budgeted) = match (entry.tier, &entry.narrow) {
+            (Tier::Canary, _) => (Some(Why::Canary), false),
             (Tier::Full, _) | (Tier::Quick, Some(_)) => {
                 if manifest.touched(entry, changed, includes).is_some() {
                     if entry.tier == Tier::Full { left_out.push(entry.path.clone()) } else { quick_only.push(entry.path.clone()) }
                 }
                 continue;
             }
-            (Tier::Quick, None) if changed.contains(&entry.path.as_str()) => Some(Why::Own { path: entry.path.clone() }),
-            (Tier::Quick, None) => manifest
-                .minimal
-                .iter()
-                .filter(|(path, _)| *path == entry.path)
-                .flat_map(|(_, represented)| represented)
-                .find_map(|area| areas.get(area.as_str()).cloned()),
+            (Tier::Quick, None) if changed.contains(&entry.path.as_str()) => (Some(Why::Own { path: entry.path.clone() }), represents().is_none()),
+            (Tier::Quick, None) => (represents(), false),
         };
-        if why.is_some() && skips.iter().any(|skip| entry.path == *skip || binary(&entry.path) == *skip) {
+        let Some(why) = why else { continue };
+        if skips.iter().any(|skip| entry.path == *skip || binary(&entry.path) == *skip) {
             skipped.push(entry.path.clone());
-        } else if let Some(why) = why {
-            runs.push(Run { path: entry.path.clone(), why, narrow: None });
+        } else if budgeted {
+            changed_files.push((manifest.seconds(&entry.path), order, entry.path.clone()));
+        } else {
+            runs.push((order, Run { path: entry.path.clone(), why, narrow: None }));
         }
     }
+    // The changed files shortest first while their sum stays within the
+    // budget; the rest run in the quick tier.
+    let budget = (!changed_files.is_empty()).then(|| Budget { seconds: manifest.budget_seconds(), used: 0, unmeasured: manifest.unmeasured_seconds() });
+    let mut over_budget = Vec::new();
+    let mut used = 0;
+    changed_files.sort();
+    for (seconds, order, path) in changed_files {
+        if over_budget.is_empty() && used + seconds <= manifest.budget_seconds() {
+            used += seconds;
+            runs.push((order, Run { why: Why::Own { path: path.clone() }, path, narrow: None }));
+        } else {
+            over_budget.push((path, seconds));
+        }
+    }
+    runs.sort_by_key(|(order, _)| *order);
+    let runs = runs.into_iter().map(|(_, run)| run).collect();
     let (ctest, smoke) = manifest.minimal_ctest(changed);
-    Ok(Plan { profile: Profile::Minimal, ctest, smoke, runs, left_out, unclaimed, skipped, quick_only })
+    Ok(Plan {
+        profile: Profile::Minimal,
+        ctest,
+        smoke,
+        runs,
+        left_out,
+        unclaimed,
+        skipped,
+        quick_only,
+        over_budget,
+        budget: budget.map(|budget| Budget { used, ..budget }),
+    })
 }
 
 /// The plan as the profile scripts read it: `#` lines that say why, for the
@@ -753,6 +882,12 @@ pub fn render(plan: &Plan, packages: &BTreeMap<String, String>) -> String {
     }
     for path in &plan.quick_only {
         text += &format!("# left out, narrowed in the quick tier: {path}\n");
+    }
+    for (path, seconds) in &plan.over_budget {
+        text += &format!("# left to quick (over minimal's budget): {path}, {seconds} s\n");
+    }
+    if let Some(Budget { seconds, used, unmeasured }) = plan.budget {
+        text += &format!("# the changed test files: {used} s of minimal's {seconds} s budget (an unmeasured file counts {unmeasured} s)\n");
     }
     text += &match &plan.ctest {
         Ctest::None => "# ctest: no kernel change\nctest none\n".to_owned(),
@@ -1171,6 +1306,72 @@ endif()
             "# left out, narrowed in the quick tier: crates/core/tests/round_identity_gpu.rs",
         ] {
             assert!(text.lines().any(|line| line == said), "no line `{said}` in:\n{text}");
+        }
+    }
+
+    #[test]
+    fn the_minimal_tier_runs_the_changed_quick_files_shortest_first_within_its_budget_and_leaves_the_rest_to_quick() {
+        let m = manifest(
+            "area core crates/core/src/kv.rs\n\
+             canary crates/server/tests/canary_gpu.rs core\n\
+             quick crates/core/tests/rep_gpu.rs core\n\
+             quick crates/core/tests/long_gpu.rs core\n\
+             quick crates/core/tests/short_gpu.rs core\n\
+             quick crates/core/tests/unknown_gpu.rs core\n\
+             quick crates/core/tests/middle_gpu.rs core\n\
+             minimal crates/core/tests/rep_gpu.rs core\n\
+             minimal-budget 5m unmeasured 2m\n\
+             measured crates/core/tests/rep_gpu.rs 400s\n\
+             measured crates/core/tests/long_gpu.rs 200s\n\
+             measured crates/core/tests/short_gpu.rs 30s\n\
+             measured crates/core/tests/middle_gpu.rs 90s\n",
+        );
+        let changed = [
+            "crates/core/tests/rep_gpu.rs",
+            "crates/core/tests/long_gpu.rs",
+            "crates/core/tests/short_gpu.rs",
+            "crates/core/tests/unknown_gpu.rs",
+            "crates/core/tests/middle_gpu.rs",
+            "crates/core/src/kv.rs",
+        ];
+        let plan = minimal(&m, &changed, &Includes::new(), &[]).unwrap();
+        // 30 + 90 + 120 (unmeasured) = 240 s of 300; 200 more would pass it.
+        assert_eq!(
+            ran(&plan),
+            ["crates/server/tests/canary_gpu.rs", "crates/core/tests/rep_gpu.rs", "crates/core/tests/short_gpu.rs", "crates/core/tests/unknown_gpu.rs", "crates/core/tests/middle_gpu.rs"],
+            "the representative runs whatever its time, outside the budget"
+        );
+        assert_eq!(plan.over_budget, [("crates/core/tests/long_gpu.rs".to_owned(), 200)]);
+        assert_eq!(plan.budget, Some(Budget { seconds: 300, used: 240, unmeasured: 120 }));
+        let text = render(&plan, &BTreeMap::from([("core".to_owned(), "ignis-core".to_owned())]));
+        for said in [
+            "# left to quick (over minimal's budget): crates/core/tests/long_gpu.rs, 200 s",
+            "# the changed test files: 240 s of minimal's 300 s budget (an unmeasured file counts 120 s)",
+        ] {
+            assert!(text.lines().any(|line| line == said), "no line `{said}` in:\n{text}");
+        }
+
+        let defaults = manifest("area core crates/core/src/kv.rs\nquick crates/core/tests/a_gpu.rs core\n");
+        assert_eq!((defaults.budget_seconds(), defaults.unmeasured_seconds()), (900, 120), "15 min, an unmeasured file 2 min");
+        for (line, error) in [
+            ("minimal-budget 15", "`15` is no duration"),
+            ("minimal-budget 15m unmeasured", "unmeasured <duration>"),
+            ("measured crates/core/tests/a_gpu.rs ten", "`ten` is no duration"),
+        ] {
+            let e = parse(line).unwrap_err();
+            assert!(e.contains(error), "`{line}`: {e}");
+        }
+        let tree = Tree {
+            files: ["crates/core/tests/a_gpu.rs", "crates/core/src/kv.rs"].map(str::to_owned).into(),
+            ignored: ["crates/core/tests/a_gpu.rs"].map(str::to_owned).into(),
+            ..Tree::default()
+        };
+        let problems = check(
+            &manifest("area core crates/core/src/kv.rs\nquick crates/core/tests/a_gpu.rs core\nmeasured crates/core/tests/gone_gpu.rs 5s\nmeasured crates/core/tests/a_gpu.rs 5s\nmeasured crates/core/tests/a_gpu.rs 6s\n"),
+            &tree,
+        );
+        for expected in ["measured crates/core/tests/gone_gpu.rs is not a test file of the manifest", "measured crates/core/tests/a_gpu.rs is listed twice"] {
+            assert!(problems.iter().any(|problem| problem == expected), "no problem `{expected}` in {problems:#?}");
         }
     }
 

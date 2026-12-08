@@ -27,7 +27,7 @@ Git for Windows' `usr\bin` on `PATH`). `make` alone lists every target.
 | `make grammar-venv` | The Python venv at `.scratch/grammar-venv` with the independent JSON Schema validator the structured-output tests check every served answer with. Without it those checks are skipped, saying so; CI installs it, and there a missing one fails them. |
 | `make gpu-status` / `gpu-guard` / `gpu-profile` | Who holds the card, the GPU lock's holder among it / refuse when it is held / the explicit GPU test profile, whole or only the tests it is given. |
 | `make gpu-profile-quick` | The GPU test profile's quick tier (from 0.12.0): the GPU tests a change's areas need, against `GPU_QUICK_BASE` (`main`), and one served canary per model family; `DRY_RUN=1` prints what it would run. |
-| `make gpu-profile-minimal` | The GPU test profile's minimal tier (from 0.12.0): the canaries, one representative test file per area the change touches and the test files it changes, aiming at 30 minutes; the same variables. |
+| `make gpu-profile-minimal` | The GPU test profile's minimal tier (from 0.12.0): the canaries, one representative test file per area the change touches and, within a 15-minute budget, the test files it changes: measured, about 30 minutes at most (40 for a change to every area's kernel files), unmeasured files and start-up on top; the same variables. |
 | `make gpu-run CMD="…"` | One sh line under the GPU lock, for GPU work no other target runs (an example run in process, a server started by hand for a bench): waits for the lock up to `GPU_LOCK_WAIT` seconds, runs the guard, then the command as written (`$HOME` reaches sh, not make). |
 | `make bench-round-arms ROUND_ARMS_BASELINE=…` | The 27B's decode rounds served, a baseline release `ignis-server` against this tree's, under the GPU lock: the bench starts each leg's server itself, legs mirrored, and prints a table that flags a slower round or a text that differs (`ROUND_ARMS_BATCH`: `drafts15`, `drafts7` or `plain`; [`docs/agents/testing/bench.md`](../../agents/testing/bench.md#the-rounds-served-executable-against-executable-github-778)). |
 | `make bench-overtake` | The overtake share's scenario against the server `make start` runs: a ~120K-token prompt with an image, a short conversation with one tool call the bench plays itself, two neighbours (one too big to overtake, one short), at share 0 and at the configured one (`OVERTAKE_SHARE=…` names another; changed through `/v1/config` with a reload, then put back as the config file held it, a key it did not hold removed). It prints the times and flags a long prompt slowed beyond the share or a short conversation that did not improve. A request refused `503 engine_full` is resent after its `Retry-After`, as a client resends it, and its time holds the wait (`*` in the table). The server holds the GPU lock, so the bench takes none; for a 16 GB run start the server under the profile (`make start ARGS='--profile rtx-16gb'`) and run the same target ([`docs/agents/testing/bench.md`](../../agents/testing/bench.md#the-overtake-share-scripted-github-776)). |
@@ -168,10 +168,15 @@ From 0.12.0, `make gpu-profile-minimal` runs the minimal tier, with the same
 variables and dry run: the canaries, the one representative file the manifest
 names for each area the diff touches (every area's, for a change to the
 engine's shared core), the test files the diff changes, and of the op tests
-only the touched kernel areas' or a small smoke set. It aims at 30 minutes for
-any change. A ticket's GPU check and a small GPU change landing on `main` run
-the minimal tier, a spec's end gate the quick tier, a minor release (x.y.0) the
-whole profile.
+only the touched kernel areas' or a small smoke set. The changed test files go
+in shortest first while their measured times stay within a budget, 15 minutes;
+the rest are left to the quick tier, and the plan names them. Measured, the
+tier takes about 30 minutes at most, up to about 40 for a change to every
+area's kernel files, whose op tests have no budget; unmeasured files and
+start-up come on top. A ticket's GPU check and a small GPU change landing on
+`main` run the minimal tier, a spec's end gate the quick tier, a minor release
+(x.y.0) the whole profile.
+
 The Qwen4-35B-A3B tests and examples find the model in the directory
 `IGNIS_QWEN4_DIR` names, which `make` exports to every recipe (its default in
 `mk/config.mk`); a test run outside `make` sets it, or its Qwen4-35B-A3B

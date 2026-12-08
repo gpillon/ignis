@@ -400,11 +400,16 @@ touch. The quick tier runs what the diff's areas need:
   `narrow <package> <binary> K=V...` per narrowed file. `--head <ref>` plans
   a commit range without checking it out.
 - **The minimal tier** (from 0.12.0), `make gpu-profile-minimal`
-  (`--minimal` to `gpu-plan`, `-Minimal`/`--minimal` to the scripts), aims at
-  30 minutes for any diff: the canaries; for each area the diff touches (or
+  (`--minimal` to `gpu-plan`, `-Minimal`/`--minimal` to the scripts), takes
+  about 30 minutes at most, measured (about 40 for a diff to every area's
+  kernel files, whose op tests have no budget; unmeasured files and start-up
+  on top): the canaries; for each area the diff touches (or
   whose file's support file it changes) the area's one `minimal`
   representative, a quick or canary file that runs its main path in about two
-  minutes; the quick files the diff changes; CTest's prefixes of the touched
+  minutes; the quick files the diff changes, taken shortest first by their
+  `measured` line while the sum stays within `minimal-budget` (15 minutes; a
+  file with no `measured` line counts 2), the rest named in the plan as "left
+  to quick (over minimal's budget)"; CTest's prefixes of the touched
   kernel areas, and for a kernel path no `ctest` line claims the manifest's
   `smoke` set (about 80 s) in place of every op test. A path no area claims
   runs every area's representative, not every quick file; narrowed and full
@@ -424,7 +429,8 @@ touch. The quick tier runs what the diff's areas need:
   file's source holds no `"K"` literal of (a typo guard: it does not prove
   the test reads the key, only names it), an area with no `minimal`
   representative or more than one, a representative outside its area or not
-  a quick or canary file, or no `smoke` line. A new GPU test file
+  a quick or canary file, no `smoke` line, or a `measured` line that names
+  no file of the manifest or a file twice. A new GPU test file
   takes its line in the same commit; a file whose tests the profile never
   runs (a feature it does not turn on, a not-GPU leg) is `exempt` with its
   reason.
