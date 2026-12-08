@@ -15,6 +15,8 @@ mod draft_oracle;
 mod routing_traces;
 #[path = "../support/residency_replay.rs"]
 mod residency_replay;
+#[path = "../support/routing_record.rs"]
+mod routing_record;
 #[path = "../support/logit_drift.rs"]
 mod logit_drift;
 
@@ -90,6 +92,7 @@ mod retained_prefix;
 mod retained_slots;
 mod reuse_boundaries;
 mod round_identity_narrowing;
+mod routing_recorder;
 mod sampled_draft_forced_oracle;
 mod sampled_draft_oracle;
 mod sampled_draft_price;

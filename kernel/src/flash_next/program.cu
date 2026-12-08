@@ -39,6 +39,7 @@
 #include "qsa_decode.h"
 #include "mtp.h"
 #include "qsa_sparse.h"
+#include "routing_trace.h"
 #include "verify.h"
 
 #include "ignis_f6_linear.h"
@@ -648,6 +649,16 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
                                                       static_cast<uint32_t>(rows), stream, lookahead)) != 0) {
       return fail_joined(where + " expert residency", ignis_residency_last_error());
     }
+    // GitHub #855: a recorded round's selection, this layer's, once the step (or the router) wrote it.
+    if (batch.routing_trace &&
+        cudaMemcpyAsync(fn.routing_trace->ids(layer_index), ids,
+                        static_cast<std::size_t>(rows) * moe.top_k * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                        stream) != cudaSuccess) {
+      return fail_joined(where + " routing trace", cudaGetErrorString(cudaGetLastError()));
+    }
+    if (batch.routing_trace && branch == nullptr && l + 1 < g.layers) {
+      return fail_joined(where + " routing trace", "the residency step forked no lookahead to record");
+    }
     if (branch != nullptr) {
       const void *next_router = w.layers[static_cast<std::size_t>(l + 1)].moe.router;
       auto *lookahead_logits = static_cast<float *>(fn.lookahead_logits->p);
@@ -691,6 +702,14 @@ int32_t forward(FlashNextModel &fn, const Context &ctx, const Batch &batch, uint
     // The next sublayer's mix rewrites `x`: the lookahead router must have read it.
     if (branch != nullptr && cudaStreamWaitEvent(stream, fn.lookahead_read, 0) != cudaSuccess) {
       return fail_pending(where + " lookahead join", cudaGetErrorString(cudaGetLastError()));
+    }
+    // GitHub #855: and its lookahead's logits, which the join above orders before this copy; the next
+    // layer's lookahead, which rewrites them, forks from this stream after it.
+    if (batch.routing_trace && branch != nullptr &&
+        cudaMemcpyAsync(fn.routing_trace->logits(layer_index), fn.lookahead_logits->p,
+                        static_cast<std::size_t>(rows) * moe.experts * sizeof(float), cudaMemcpyDeviceToHost,
+                        stream) != cudaSuccess) {
+      return fail_pending(where + " routing trace", cudaGetErrorString(cudaGetLastError()));
     }
   }
   if (fn_hc_flush(g, pending, residual, rows, stream) != 0) {
@@ -1148,6 +1167,39 @@ int32_t finish_load(ignis_model &model, std::string *error) {
     *error = e.what();
     return -1;
   }
+  // GitHub #855: the measurement switch IGNIS_ROUTING_TRACE=<dir> (routing_trace.h): every plain
+  // decode round's routing recorded to a file of its own there. It records the lookahead, which only
+  // the residency step runs, and plain rounds alone, so a load whose slot tables are fixed, or that
+  // speculates, is refused by name. It allocates nothing on the card.
+  if (const std::string dir = ignis::process_environment("IGNIS_ROUTING_TRACE"); !dir.empty()) {
+    if (fn.fixed_slots) {
+      *error = "IGNIS_ROUTING_TRACE records the residency step's lookahead, which this load, holding every expert "
+               "on fixed slot tables, does not run: set IGNIS_FN_FIXED_SLOTS=0 beside it";
+      return -1;
+    }
+    if (fn.speculative_backend != IGNIS_SPECULATIVE_NONE) {
+      *error = "IGNIS_ROUTING_TRACE records plain decode rounds, and this load's speculation decodes in verify "
+               "rounds, which it does not record: load it without speculation";
+      return -1;
+    }
+    routing_trace::Shape shape;
+    shape.layers = static_cast<uint32_t>(g.layers);
+    shape.experts = moe.experts;
+    shape.top_k = moe.top_k;
+    shape.rows = fn.decode_rows;
+    try {
+      fn.routing_block = std::make_unique<ninfer::PinnedHostBuffer>(routing_trace::block_bytes(shape));
+    } catch (const std::exception &e) {
+      *error = std::string("IGNIS_ROUTING_TRACE: its page-locked block: ") + e.what();
+      return -1;
+    }
+    std::string why;
+    fn.routing_trace = routing_trace::Recorder::open(dir, shape, fn.routing_block->data(), &why);
+    if (fn.routing_trace == nullptr) {
+      *error = "IGNIS_ROUTING_TRACE=" + dir + ": " + why;
+      return -1;
+    }
+  }
   model.hidden = static_cast<uint64_t>(g.hidden);
   model.vocab = static_cast<uint64_t>(g.vocab);
   model.rms_norm_eps = g.rms_norm_eps;
@@ -1375,6 +1427,8 @@ int32_t program_prefill(ignis_model *model, ignis_seq_pool *pool, ignis_seq *seq
   const bool multimodal = options->mrope_positions != nullptr;
   const bool shifted = !multimodal && seq->rope_delta != 0;
   if (shifted && !fn.vision()) return refuse("a sequence with a rope delta on a load without vision");
+  // GitHub #855: the slot's next recorded round starts a sequence (routing_trace.h).
+  if (fn.routing_trace != nullptr) fn.routing_trace->prefill(seq->slot);
   const auto began = std::chrono::steady_clock::now();
   cudaStream_t stream = model->stream;
   Views views = views_of(fn, pool);
@@ -1725,8 +1779,10 @@ namespace {
 // One round's device work after its staging: the forward of `width` lanes of one token, the head
 // on every lane into the shared sampling logits, and the batched draw. What a captured graph
 // holds, and what the eager path runs (with the permitted mask between the head and the draw).
+// `record`: an eager round of a load under IGNIS_ROUTING_TRACE copies its routing to the recorder
+// (GitHub #855); a capture never does.
 int32_t run_round(ignis_model *model, FlashNextModel &fn, const Context &ctx, uint32_t width, bool constrained,
-                  std::string *error) {
+                  bool record, std::string *error) {
   const Geometry &g = fn.g;
   cudaStream_t stream = model->stream;
   ninfer::DeviceArena &scratch = *model->decode_graph_scratch;
@@ -1740,6 +1796,7 @@ int32_t run_round(ignis_model *model, FlashNextModel &fn, const Context &ctx, ui
   // GitHub #557: a vision load's lanes rotate at their positions plus their rope deltas (0 for a
   // lane that never saw an image), staged with the positions.
   batch.rope_deltas = fn.rope_deltas;
+  batch.routing_trace = record && fn.routing_trace != nullptr;
   // GitHub #814: on a DFlash2 load each lane's position joins its window, as a verify round's committed
   // columns do (dflash2.h): a one-token round leaves no hole in it.
   FeatureTaps taps;
@@ -1899,8 +1956,10 @@ int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
   const std::size_t lane_bytes = batch_size * sizeof(int32_t);
   const std::size_t permitted_bytes = permitted.size() * sizeof(int32_t);
   const std::size_t ngram_bytes = batch_size * row_bytes;
-  // A constrained round runs eagerly: its mask sits between the head and the draw, as the 27B's.
-  const bool use_graph = model->decode_graph_ready[width - 1] && !constrained;
+  // A constrained round runs eagerly: its mask sits between the head and the draw, as the 27B's. So
+  // does every round of a load under IGNIS_ROUTING_TRACE (GitHub #855): its copies, and the host's
+  // read of them after the round's synchronize, are the eager forward's.
+  const bool use_graph = model->decode_graph_ready[width - 1] && !constrained && fn.routing_trace == nullptr;
   // GitHub #820: a graph captured with the n-gram gate takes its rows in the gate's mapped block, a
   // source's after its launch (ngram_gate.h); every other round stages them before it, a source's
   // asked for first.
@@ -2016,7 +2075,7 @@ int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
     if (!ok && error.empty()) error = std::string("ignis_residency_join: ") + ignis_residency_last_error();
   } else {
     Views views = views_of(fn, pool);
-    ok = run_round(model, fn, views.ctx, width, constrained, &error) == 0;
+    ok = run_round(model, fn, views.ctx, width, constrained, /*record=*/true, &error) == 0;
   }
   // GitHub #820: a host that will not block in a synchronize flushes the driver's queue once, so the
   // graph starts now rather than at the next submission; then the rows from the source while the
@@ -2073,6 +2132,11 @@ int32_t program_decode(ignis_model *model, ignis_seq_pool *pool, ignis_seq *cons
     (void)ignis_residency_join(fn.residency, stream);
     (void)cudaStreamSynchronize(stream);
     return refuse("the round failed: " + error + "; its lanes are not usable past it, release them");
+  }
+  // GitHub #855: the round's routing, its copies done (an eager round synchronized above).
+  if (fn.routing_trace != nullptr && !fn.routing_trace->round(width, slots.data(), positions.data(), &error)) {
+    return refuse("the routing trace (IGNIS_ROUTING_TRACE): " + error +
+                  "; its lanes are not usable past it, release them");
   }
   if (!constrained && options->out_permitted_probs != nullptr) {
     std::fill(options->out_permitted_probs, options->out_permitted_probs + batch_size, 0.0F);
@@ -2189,7 +2253,7 @@ int32_t capture_decode_graphs(ignis_model *model, ignis_seq_pool *pool, uint32_t
     }
     if (ok) {
       fn.ngram_gate.arm(gate, block);
-      ok = run_round(model, fn, views.ctx, width, /*constrained=*/false, &failure) == 0;
+      ok = run_round(model, fn, views.ctx, width, /*constrained=*/false, /*record=*/false, &failure) == 0;
       fn.ngram_gate.disarm();
       if (!ok) {
         // A round that stopped after a step with a lookahead left residency's prefetch forked:

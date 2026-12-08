@@ -28,7 +28,9 @@ use ignis_core::residency::{
     ResidencyModel, StepOutcome, default_prefetch_budget, lend_slots, min_slots_per_class, pin_hot_experts,
     plan_expert_cache, prefill_staging_ring_bytes, residency_table_bytes, staging_ring_bytes_for, warm_start_order,
 };
-use ignis_core::{ExpertResidency, KvPoolSize, Residency, VramLines, VramMode, VramPlanError, VramRequest, plan_vram};
+use ignis_core::{
+    ExpertResidency, KvPoolSize, Residency, VramLines, VramMode, VramPlan, VramPlanError, VramRequest, plan_vram,
+};
 
 use crate::routing_traces::Study;
 
@@ -53,6 +55,9 @@ pub struct PlanLines {
     /// The prefill chunk: the most tokens one step classifies, which sizes
     /// residency's lookahead table.
     pub chunk_tokens: u32,
+    /// The prompt chunk graphs (GitHub #878): 0 on the Flash-Next loads
+    /// below, logged before that line.
+    pub prefill_graphs_bytes: u64,
 }
 
 /// The rtx5090 profile's Flash-Next load as #781's acceptance logged it
@@ -71,6 +76,7 @@ pub const RTX5090_PLAN: PlanLines = PlanLines {
     max_context_tokens: 589_824,
     lanes: 3,
     chunk_tokens: 8_192,
+    prefill_graphs_bytes: 0,
 };
 pub const RTX5090_BUDGET_BYTES: u64 = 30_108_516_352;
 /// The widest decode step of that load: 3 lanes x (1 draft + 1).
@@ -93,6 +99,7 @@ pub const CARD_16GB_PLAN: PlanLines = PlanLines {
     max_context_tokens: 131_072,
     lanes: 1,
     chunk_tokens: 2_048,
+    prefill_graphs_bytes: 0,
 };
 pub const CARD_16GB_BUDGET_BYTES: u64 = 15_753_940_042;
 /// What the 16 GB card's budget leaves of its 16 GiB: the memory not free
@@ -104,6 +111,46 @@ pub const CARD_RESERVE_BYTES: u64 = (16 << 30) - CARD_16GB_BUDGET_BYTES;
 pub const fn card_budget_bytes(gib: u64) -> u64 {
     (gib << 30) - CARD_RESERVE_BYTES
 }
+
+/// Qwen4-35B-A3B's 16 GB load as #854's leg logged it (2026-12-08,
+/// `.scratch/853/854-scratch/q16/A-s1`): 4 lanes, no speculation, a
+/// 131,072-token context in the offloaded pool's default 8,192 pages, a
+/// 2,048-token chunk, at [`CARD_16GB_BUDGET_BYTES`]. The plan left
+/// 9,034,098,266 bytes of expert cache beside 607,760,384 of residency
+/// (606,601,216 of staging ring, the rest tables).
+pub const QWEN4_16GB_PLAN: PlanLines = PlanLines {
+    weights_bytes: 2_854_497_792,
+    cuda_context_bytes: 452_161_536,
+    program_bytes: 628_014_832,
+    verify_round_bytes: 0,
+    pool_bytes: 2_152_241_408,
+    kv_pool_bytes: 1_845_557_248,
+    kv_pool_tokens: 524_288,
+    max_context_tokens: 131_072,
+    lanes: 4,
+    chunk_tokens: 2_048,
+    prefill_graphs_bytes: 25_165_824,
+};
+
+/// Qwen4-35B-A3B's rtx5090 profile load as #854's A/B logged it
+/// (2026-12-08, `.scratch/853/854-scratch/ab-fixed/off-1-baseline`): 8
+/// lanes, no speculation, a 262,144-token context, a 2,048-token chunk;
+/// resident, its 12,130,058,240-byte cache every expert, the KV pool the
+/// rest (53,780 pages).
+pub const QWEN4_RTX5090_PLAN: PlanLines = PlanLines {
+    weights_bytes: 2_854_497_792,
+    cuda_context_bytes: 486_928_384,
+    program_bytes: 921_817_584,
+    verify_round_bytes: 0,
+    pool_bytes: 12_729_119_232,
+    kv_pool_bytes: 12_115_750_912,
+    kv_pool_tokens: 3_441_920,
+    max_context_tokens: 262_144,
+    lanes: 8,
+    chunk_tokens: 2_048,
+    prefill_graphs_bytes: 25_165_824,
+};
+pub const QWEN4_RTX5090_BUDGET_BYTES: u64 = 29_148_897_280;
 
 impl PlanLines {
     /// Residency's lines for `catalog` at these lines' chunk and lanes, as
@@ -128,10 +175,27 @@ impl PlanLines {
     /// prefill staging ring and the tables on the offloaded branch, every
     /// projection on the resident one).
     pub fn expert_cache_bytes(&self, budget_bytes: u64, experts: ExpertResidency) -> Result<u64, VramPlanError> {
+        let pool = KvPoolSize::Tokens(u64::from(self.kv_pool_tokens));
+        Ok(self.plan(budget_bytes, experts, self.max_context_tokens, Some(pool))?.expert_cache_bytes)
+    }
+
+    /// The plan [`plan_vram`] makes at `budget_bytes` beside these lines for
+    /// a load of `max_context_tokens` that names no KV pool, as a served one
+    /// names none: the pool the policy gives (ADR 0045), the rest to the
+    /// expert cache. The lines are these, measured at their own context: a
+    /// line that grows with the context, if any, is held at theirs; the KV
+    /// arena is theirs per page.
+    pub fn plan_at(&self, budget_bytes: u64, experts: ExpertResidency, max_context_tokens: u32) -> Result<VramPlan, VramPlanError> {
+        self.plan(budget_bytes, experts, max_context_tokens, None)
+    }
+
+    fn plan(
+        &self, budget_bytes: u64, experts: ExpertResidency, max_context_tokens: u32, kv_pool: Option<KvPoolSize>,
+    ) -> Result<VramPlan, VramPlanError> {
         let pages = u64::from(self.kv_pool_tokens / 64);
         let kv = self.kv_pool_bytes;
         let arena = move |p: u32| kv * u64::from(p) / pages;
-        let plan = plan_vram(&VramRequest {
+        plan_vram(&VramRequest {
             mode: VramMode::Explicit { budget_bytes, allow_oversubscription: false },
             free_at_start_bytes: budget_bytes,
             lines: VramLines {
@@ -140,19 +204,19 @@ impl PlanLines {
                 workspace: self.program_bytes,
                 verify_round: self.verify_round_bytes,
                 lane_state: self.pool_bytes - self.kv_pool_bytes,
+                prefill_graphs: self.prefill_graphs_bytes,
                 ..VramLines::default()
             },
             kv_page_bytes: kv / pages,
-            max_context_tokens: self.max_context_tokens,
+            max_context_tokens,
             retained_slots: 0,
             holder_pages: 0,
-            kv_pool: Some(KvPoolSize::Tokens(u64::from(self.kv_pool_tokens))),
+            kv_pool,
             residency: Residency::Experts(ExpertResidency { decode_lanes: self.lanes, ..experts }),
             embedding_pool_named: false,
             kv_arena_bytes: &arena,
             can_page: false,
-        })?;
-        Ok(plan.expert_cache_bytes)
+        })
     }
 }
 
