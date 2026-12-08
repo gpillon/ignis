@@ -117,6 +117,69 @@ async fn get_shows_the_visible_fields_and_never_the_key() {
     assert_eq!(document["server"]["request_timeout"], 2400);
 }
 
+/// #861: an expert model's load names, beside the groups, what it made of
+/// its context: configured and kept, the priority and what it was ignored
+/// beside, the step it took, the experts left off the card. No other load
+/// carries the key, the YAML answer (a config file) never does, and a
+/// `PATCH` naming it is refused as no group.
+#[tokio::test]
+async fn get_names_what_an_expert_models_load_made_of_its_context() {
+    use ignis_server::adaptation::{AdaptStep, ExpertContext, Room};
+    let loader = MockLoader::new();
+    let server = server_on(&loader, started(&[]));
+    let app = server.app();
+    let (_, document) = send(&app, Method::GET, "/v1/config", None).await;
+    assert!(document.get("plan").is_none(), "{document}");
+
+    let lowered = AdaptStep::MaxContext { from: 1_048_576, to: 917_504, context_step: 65_536, room: Room::ContextPriority(50) };
+    let context = ExpertContext {
+        configured: 1_048_576,
+        kept: 917_504,
+        priority: 50,
+        priority_ignored: None,
+        experts_offloaded_bytes: 2_147_483_648,
+        adapted: vec![lowered],
+    };
+    server.update_active(|model| model.expert_context = Some(context));
+    let (status, document) = send(&app, Method::GET, "/v1/config", None).await;
+    assert_eq!(status, StatusCode::OK, "{document}");
+    assert_eq!(
+        document["plan"],
+        json!({
+            "max_context_configured": 1_048_576,
+            "max_context": 917_504,
+            "context_priority": 50,
+            "context_priority_ignored": null,
+            "adapted": "max_context 1048576 -> 917504 (adapt_context_step 65536, context_priority 50, experts offloaded)",
+            "experts_offloaded_bytes": 2_147_483_648u64,
+        }),
+        "{document}"
+    );
+
+    let (status, text) = send(&app, Method::GET, "/v1/config?format=yaml", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let text = text.as_str().expect("YAML text");
+    assert!(!text.contains("plan:") && !text.contains("experts_offloaded_bytes"), "{text}");
+
+    let (status, refused) = send(&app, Method::PATCH, "/v1/config", Some(json!({ "plan": { "context_priority": 0 } }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert!(refused["error"]["message"].as_str().unwrap().contains("plan"), "{refused}");
+
+    // Ignored beside a context named by hand: said so by name.
+    let named = ExpertContext {
+        configured: 524_288,
+        kept: 524_288,
+        priority: 0,
+        priority_ignored: Some("model.max_context"),
+        experts_offloaded_bytes: 0,
+        adapted: Vec::new(),
+    };
+    server.update_active(|model| model.expert_context = Some(named));
+    let (_, document) = send(&app, Method::GET, "/v1/config", None).await;
+    let plan = &document["plan"];
+    assert_eq!((&plan["context_priority_ignored"], &plan["adapted"]), (&json!("model.max_context"), &json!("")), "{document}");
+}
+
 #[tokio::test]
 async fn a_server_without_a_config_answers_501() {
     let loader = MockLoader::new();

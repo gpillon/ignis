@@ -197,7 +197,7 @@ pub use vision::{
 };
 pub use vram::{
     ExpertResidency, KvPoolPolicy, KvPoolSize, OFFLOADED_KV_POOL_TOKENS, Residency, VramLines, VramMode, VramPlan,
-    VramPlanError, VramRequest, plan_vram,
+    VramPlanError, VramRequest, expert_shortfall, plan_vram,
 };
 pub use types::{
     BackfillClass, ComputeError, DecisionRead, DecodeParams, EngineMode, FinishReason, LaneId, N_DECODE_LANES,

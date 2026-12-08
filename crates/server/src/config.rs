@@ -374,6 +374,12 @@ pub const DEFAULT_ADAPT_CONTEXT_STEP: u32 = 65_536;
 /// request beside a full one.
 pub const DEFAULT_ADAPT_SPARE_TOKENS: u32 = 65_536;
 
+/// `--vram-context-priority`'s default (#861, ADR 0063): 100, the experts
+/// pay the whole shortfall and the context is never lowered, so that a start
+/// without a profile plans an expert model as before #843. The profiles set
+/// the others (`rtx5090` and `rtxpro6000` give Qwen4-35B-A3B 0).
+pub const DEFAULT_CONTEXT_PRIORITY: u32 = 100;
+
 /// `--reuse-prompt`'s default (GitHub #186, ADR 0029): on. Cross-request
 /// reuse is the owner's workload — an agent's tool loop re-sends its whole
 /// history every iteration — so it is what the engine does unless asked not

@@ -5769,7 +5769,7 @@ fn an_adaptation_step_that_is_not_whole_kv_pages_is_refused() {
 }
 
 /// The context step is every adapting model's: the expert models lower a
-/// context to hold every expert by it too (#843, ADR 0063). The spare
+/// context by it too (#843, #861, ADR 0063). The spare
 /// reservation is the 27B's alone, which the experts' ladder never reads: an
 /// expert model's start refuses an explicit value by name, and the default is
 /// no one's business.
@@ -5784,6 +5784,31 @@ fn the_context_step_is_every_adapting_models_and_the_spare_reservation_the_27bs(
     for (family, name) in [(ModelFamily::FlashNext, "Qwen3.8-Flash-Next"), (ModelFamily::Qwen4_35bA3b, "Qwen4-35B-A3B")] {
         let err = served_model_for(&spare, family).expect_err("the 27B's").0;
         assert!(err.contains("--vram-adapt-spare-tokens") && err.contains(name), "{err}");
+    }
+}
+
+/// #861: `vram.context_priority` is a whole percent, 0 to 100, by flag, env
+/// or file, the expert models' alone: the 27B, whose ladder adapts by its
+/// own criterion, refuses an explicit value by name, and anything past 100
+/// is refused.
+#[test]
+fn the_context_priority_is_a_percent_the_expert_models_take() {
+    assert_eq!(DEFAULT_CONTEXT_PRIORITY, 100);
+    let half = config(&["--vram-context-priority", "50"]);
+    for family in [ModelFamily::FlashNext, ModelFamily::Qwen4_35bA3b] {
+        let fitted = half.for_family(family).unwrap_or_else(|e| panic!("{family:?}: {e}"));
+        assert_eq!(fitted.settings().vram.context_priority, 50, "{family:?}");
+    }
+    let err = served_model_for(&half, ModelFamily::Qwen38_27b).expect_err("the expert models'").0;
+    assert!(err.contains("--vram-context-priority"), "{err}");
+    let from_env = expect_config(resolve(&[], env_map(&[("IGNIS_VRAM_CONTEXT_PRIORITY", "0")])).expect("resolve"));
+    assert_eq!(from_env.for_family(ModelFamily::FlashNext).unwrap().settings().vram.context_priority, 0);
+    let files = MemFiles::with(&[("c.yaml", "vram:\n  qwen435ba3b:\n    context_priority: 25\n")]);
+    let from_file = with_files(&["--config", "c.yaml"], no_env, &files).unwrap();
+    assert_eq!(from_file.for_family(ModelFamily::Qwen4_35bA3b).unwrap().settings().vram.context_priority, 25, "a family's own value");
+    assert_eq!(from_file.for_family(ModelFamily::FlashNext).unwrap().settings().vram.context_priority, 100);
+    for raw in ["101", "-1", "half"] {
+        assert!(refused(&["--vram-context-priority", raw]).contains("--vram-context-priority"), "{raw}");
     }
 }
 

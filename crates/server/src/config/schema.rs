@@ -582,9 +582,9 @@ config_group! {
         /// lowers it this many tokens at a time, never below this many -- a
         /// start whose plan does not hold one step is refused; when an expert
         /// model's every expert and one full sequence do not fit together,
-        /// its load lowers such a context the same way to the largest step
-        /// that holds every expert, and where none does, plans the context it
-        /// was given. A whole number of KV pages (64 tokens).
+        /// its load lowers such a context the same way, by as many steps as
+        /// `vram.context_priority` gives it. A whole number of KV pages (64
+        /// tokens).
         adapt_context_step: Tokens = super::DEFAULT_ADAPT_CONTEXT_STEP, Validator::MultipleOf(ignis_core::KV_PAGE_TOKENS as u64),
             ADAPTING_MODELS, [Visible, Patchable, ReloadRequired];
         /// Qwen4-35B-A3B's dense matrices in six bits (GitHub #881): on, the
@@ -708,6 +708,18 @@ config_group! {
         /// a spare reservation of this many tokens, room for a second request;
         /// 0, one sequence is enough. At one lane the plan's own floor decides.
         adapt_spare_tokens: Tokens = super::DEFAULT_ADAPT_SPARE_TOKENS, NO_RULE, QWEN38_ONLY, [Visible, Patchable, ReloadRequired];
+        /// Who pays when an expert model's every expert and one full
+        /// sequence do not fit the VRAM budget together (ADR 0063): of the
+        /// shortfall, the bytes by which they pass it at the context the
+        /// profile or the default gave, the context pays 100 less this
+        /// percent, lowered `model.adapt_context_step` at a time by the
+        /// fewest steps that save that share, and the experts the rest,
+        /// offloaded to host memory. 0: the context pays, down to one step,
+        /// then the experts; 100: the experts pay, the context is never
+        /// lowered. A context or a KV pool you set is never lowered: beside
+        /// either the priority is ignored, and the load's plan line says so.
+        context_priority: Percent = super::DEFAULT_CONTEXT_PRIORITY, between(0, 100), EXPERT_MODELS,
+            [Visible, Patchable, ReloadRequired, Scoped];
     }
 }
 

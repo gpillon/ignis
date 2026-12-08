@@ -147,11 +147,10 @@ budget.
 The pool policy, resident or offloaded, is chosen by whether every
 weight fits on the device ([the KV cache](kv-cache-and-prompt-reuse.md),
 [VRAM budget and the KV pool](../configuration/vram-and-kv-pool.md)). Where
-every expert fits only beside a shorter sequence than the context the profile
-or the default gave, the load lowers that context, a step at a time, to the
-largest at which every expert stays on the card, and the plan event's
-`adapted` names it ([Adaptation](../configuration/index.md)); a context you
-name is planned as given.
+every expert and the context the profile or the default gave do not fit
+together, `vram.context_priority` decides which gives way
+([context or experts](#context-or-experts)); a context you name is planned as
+given.
 
 Because the KV pool is the remainder, it is the line that moves when something
 else changes. Raising `--model-max-context`, turning vision on, adding lanes or
@@ -174,6 +173,45 @@ needs 534.3 MB less than with BF16. On
 kept them and a BF16 one adapted to 786,432 ([the finding](../../findings/2026-11-18-the-27bs-fp8-exception-weights-at-their-served-shape-on-the-rtx-5090.md)).
 That is the plan working as intended: the context is sized to the card, not
 guessed.
+
+### Context or experts
+
+On Qwen4-35B-A3B and Flash-Next the fastest plan holds every routed expert on
+the card beside one full sequence: no expert is ever read from host memory.
+Where the budget holds both only at a shorter context than the profile or the
+default gave, the bytes missing, the shortfall, are paid by the context, by
+the experts or by both, as
+[`vram.context_priority`](../reference/configuration.md#vramcontext_priority),
+0 to 100, says (from 0.12.0):
+
+- the context pays 100 less the priority, in percent of the shortfall: the
+  load lowers it by `model.adapt_context_step` (65,536 tokens), by the fewest
+  steps that save that share, never below one step;
+- the experts pay the rest: the plan leaves that many of their bytes in host
+  memory, and the expert cache streams them from there.
+
+At 0 the context goes down until every expert fits, or to its last step, the
+experts paying whatever is still missing; at 100, the setting's default, the
+context never moves and the experts pay it all. The `rtx5090` and `rtxpro6000`
+profiles give Qwen4-35B-A3B 0, so its experts stay on the card, and
+Flash-Next 100, so its context stays as the profile names it
+([profiles](profiles.md)).
+
+A context you set (`--model-max-context`) or a KV pool you size
+(`--vram-kv-pool-bytes`) is never lowered: beside either the priority is
+ignored, and the start says which in `context_priority_ignored`. The start's
+`ignis.runtime.flash_next_plan` line names the context configured
+(`max_context_configured`) and the one kept (`max_context`), the priority
+(`context_priority`), the step taken (`adapted`) and the experts' bytes left
+in host memory (`experts_offloaded_bytes`); `GET /v1/config` names the same in
+its `plan` ([the API](../api/index.md)).
+
+State kept from a load at another context is resumed or refused by name,
+never misread: a KV-disk file is read where the rotary table is the same,
+which Qwen4-35B-A3B's is at every step, and refused where it moved, as
+Flash-Next's does with its context, its prompt then computed again; and a
+conversation longer than the context kept is refused as any other over the
+limit.
 
 ### What the 27B's drafter holds
 
