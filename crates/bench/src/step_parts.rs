@@ -18,9 +18,11 @@
 //! - beside the experts, on the branch the resolve forks: the lookahead (the
 //!   next layer's router on this layer's input), its ranking
 //!   (`rank_lookahead`), the prefetch's placement (`resolve_prefetch`) and its
-//!   copy (`copy_jobs`). The next layer's resolve joins that branch first, so
-//!   a prefetch copy still running when the next layer's router has ended
-//!   holds the round: that wait is a line of its own.
+//!   copy (`copy_jobs`). The next layer's resolve joins that branch first (the
+//!   whole of it before #860, its placement since, the demand copy after it
+//!   joining the copy), so a prefetch copy still running when the next layer's
+//!   router (since #860: its resolve) has ended holds the round: that wait is
+//!   a line of its own.
 //!
 //! At layer 0 of a rebalancing load the resolve also checks the round's
 //! rebalance: what layer 0's resolve takes past the median of the round's
@@ -242,14 +244,27 @@ fn add_round(mut kernels: Vec<Kernel>, sums: &mut Sums) {
             _ => shared[group_of(part)],
         };
     }
-    // A resolve joins the previous layer's lookahead first: what of its copy
-    // outlasts the layer's own router is the round waiting on it.
+    // A resolve joins the previous layer's lookahead first: what of the branch
+    // it joined outlasts the layer's own router is the round waiting on it.
+    // Before #860 it joined the whole branch, the copy last; since, the
+    // placement only (the copy still running at its start), and its demand
+    // copy waits for the copy: what of the copy outlasts the resolve is the
+    // round waiting too.
+    let placements = all(Kind::Placement);
+    let latest_before = |of: &[usize], at: u64| of.iter().copied().filter(|&i| kernels[i].start < at).max_by_key(|&i| kernels[i].start);
     for &r in &resolves {
-        let at = kernels[r].start;
-        let own_router = routers.iter().filter(|&&q| !lookahead[q] && kernels[q].start < at).max_by_key(|&&q| kernels[q].start);
-        let copy = copies.iter().filter(|&&c| kernels[c].start < at).max_by_key(|&&c| kernels[c].start);
-        if let (Some(&q), Some(&c)) = (own_router, copy) {
-            sums.join += at.min(kernels[c].end).saturating_sub(kernels[q].end);
+        let (at, done) = (kernels[r].start, kernels[r].end);
+        let own_router = routers.iter().copied().filter(|&q| !lookahead[q] && kernels[q].start < at).max_by_key(|&q| kernels[q].start);
+        let (Some(q), Some(c)) = (own_router, latest_before(&copies, at)) else { continue };
+        let joined = if kernels[c].end <= at {
+            kernels[c].end
+        } else {
+            latest_before(&placements, at).map(|p| kernels[p].end).filter(|&end| end <= at).unwrap_or(at)
+        };
+        sums.join += joined.saturating_sub(kernels[q].end);
+        let demand = timed.iter().copied().filter(|&t| kernels[t].start >= done).min_by_key(|&t| kernels[t].start);
+        if let Some(t) = demand {
+            sums.join += kernels[t].start.min(kernels[c].end).saturating_sub(done);
         }
     }
     let first = kernels.iter().map(|k| k.start).min().unwrap_or(0);
@@ -432,6 +447,34 @@ mod tests {
         assert_eq!(parts.join_wait_us, 2.0 * 8.0);
         assert_eq!(parts.experts_us, 2.0 * 60.0);
         assert_eq!(parts.span_us, 2.0 * 101.0);
+    }
+
+    /// GitHub #860: a resolve that waits only for the previous layer's
+    /// placement runs while that layer's prefetch copy still runs, and its
+    /// demand copy waits for the copy instead: the round's wait is from the
+    /// resolve's end to the copy's, not from the router's end.
+    #[test]
+    fn a_demand_copy_waiting_on_the_prefetch_copy_is_the_round_s_wait() {
+        let k = |at, took, grid, name| line(0, 1, at, took, grid, name);
+        let lines = vec![
+            k(0, 2, 1, ROUTER),
+            k(3, 5, 1, RESOLVE),
+            k(8, 1, 16, TIMED),
+            k(9, 2, 1, ROUTER),
+            k(10, 20, 340, EXPERTS),
+            k(11, 2, 1, RANK),
+            k(13, 4, 1, PLACE),
+            k(17, 43, 16, COPY),
+            k(30, 2, 1, ROUTER),
+            k(33, 3, 1, RESOLVE),
+            k(61, 1, 16, TIMED),
+            k(62, 20, 340, EXPERTS),
+            k(82, 2, 485, SAMPLE),
+        ];
+        let parts = split(std::io::Cursor::new(trace(lines)), 0).unwrap();
+        // Layer 1's resolve (33-36) starts after its router (30-32) and the
+        // placement (13-17); its demand copy waits for the copy's end at 60.
+        assert_eq!(parts.join_wait_us, 24.0);
     }
 
     /// GitHub #854: an instant two groups work in is half each's: layer 0's

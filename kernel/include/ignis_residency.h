@@ -70,9 +70,10 @@
  * model (no process-wide state; phase 2's model switch is a reload). A step allocates nothing,
  * never synchronizes the host and is capturable in a CUDA graph: the resolve kernels and the
  * demand copy run on the caller's stream; prefetch copies run on a stream residency owns,
- * forked from the caller's stream after the demand copy and joined back at the start of the
- * next step (a split step forks after its demand resolve and runs its prefetch resolve there
- * too; its prefetch copy still waits for the demand copy). A step with a lookahead therefore
+ * forked from the caller's stream after the demand copy and joined back by the next step, after
+ * its resolve and before its own copies (a split step forks after its demand resolve and runs its
+ * prefetch resolve there too, which the next step's resolve waits for; its prefetch copy still
+ * waits for the demand copy). A step with a lookahead therefore
  * leaves a fork open until the next step, so call `ignis_residency_join` on the stream (a)
  * before beginning a capture, (b) before ending a capture that stops after such a step, and (c)
  * before launching a captured graph after eager steps. A full forward needs none of it: its last layer has no lookahead and joins the one
@@ -267,7 +268,7 @@ int32_t ignis_residency_admit_finish(struct ignis_residency *r);
  * `logits` scratch of ignis_moe_router), or NULL for none (the last layer, or no prefetch):
  * residency ranks each row's top `lookahead_width` experts itself (`prefill_lookahead_width` in
  * a prefill step; its width throughout below), as the router ranks (logits rounded to BF16,
- * ties to the lower id). A step whose width is 0 has no lookahead. `phase` is
+ * ties to the lower id; a NaN logit after every number). A step whose width is 0 has no lookahead. `phase` is
  * IGNIS_RESIDENCY_DECODE or _PREFILL. A prefill step while the ring is lent (after ignis_residency_lend,
  * before its ignis_residency_hand_back) would stage over lent slots: it is refused and changes nothing,
  * as the policy model refuses it. The check runs when the step is called, so it does not hold for a
@@ -320,7 +321,7 @@ int32_t ignis_residency_step_demand_routed(struct ignis_residency *r, uint32_t l
                                            uint32_t tokens, void *stream, void **lookahead_stream);
 
 /* Joins the prefetch copies of the last step into `stream` (see the capture rules above).
- * Steps do it themselves at their start. After a capture that failed with a fork open, the
+ * Steps do it themselves, after their resolve (GitHub #860). After a capture that failed with a fork open, the
  * wait on its dead event fails once; the fork is forgotten either way (its copies never ran),
  * so the next step runs normally. */
 int32_t ignis_residency_join(struct ignis_residency *r, void *stream);

@@ -237,31 +237,64 @@ __device__ unsigned long long block_min(unsigned long long v, unsigned long long
   return scratch[0];
 }
 
+// A slot's ordering value for find_slot, from its owner `o` and stamp.
+__device__ __forceinline__ unsigned long long slot_order(uint32_t s, uint32_t o, unsigned long long stamp,
+                                                         unsigned long long now, bool may_evict) {
+  if (o == kNone) return s;
+  if (!may_evict || stamp == now) return kNoSlot;
+  return (stamp << kKeyBits) | o;
+}
+
 // The slot a projection of class `c` takes: a free one if any (the lowest index), else -- when
 // `may_evict` -- the unpinned slot with the smallest (stamp, key). -1 when there is none. A free
 // slot's ordering value is its index (< 2^20); an occupied one's is stamp << 20 | key with
 // stamp >= 1, so every free slot orders first; a slot stamped `now` is pinned.
+// GitHub #860: each thread reads its slots' owners and stamps four at a time, all eight loads in
+// flight together (a stamp is read whether or not it decides), and keeps the slot of its own
+// best; values are unique (a free slot's is its index, an occupied one's carries its key), so the
+// one thread holding the block's minimum names the slot, with no read of slot_of.
 __device__ int32_t find_slot(const Dev &d, uint32_t c, unsigned long long now, bool may_evict,
                              unsigned long long *scratch) {
+  __shared__ int32_t s_found;
   unsigned long long best = kNoSlot;
+  int32_t best_slot = -1;
   const uint32_t cap = d.st->cap[c];
-  for (uint32_t s = threadIdx.x; s < cap; s += blockDim.x) {
-    const uint32_t o = d.owner[c][s];
-    unsigned long long v;
-    if (o == kNone) {
-      v = s;
-    } else if (!may_evict) {
-      v = kNoSlot;
-    } else {
-      const unsigned long long stamp = d.stamp[c][s];
-      v = stamp == now ? kNoSlot : (stamp << kKeyBits) | o;
+  const uint32_t *owner = d.owner[c];
+  const unsigned long long *stamp = d.stamp[c];
+  const uint32_t step = blockDim.x;
+  uint32_t s = threadIdx.x;
+  constexpr uint32_t kUnroll = 4;
+  for (; s + (kUnroll - 1) * step < cap; s += kUnroll * step) {
+    uint32_t o[kUnroll];
+    unsigned long long m[kUnroll];
+#pragma unroll
+    for (uint32_t u = 0; u < kUnroll; ++u) {
+      o[u] = owner[s + u * step];
+      m[u] = stamp[s + u * step];
     }
-    best = v < best ? v : best;
+#pragma unroll
+    for (uint32_t u = 0; u < kUnroll; ++u) {
+      const unsigned long long v = slot_order(s + u * step, o[u], m[u], now, may_evict);
+      if (v < best) {
+        best = v;
+        best_slot = static_cast<int32_t>(s + u * step);
+      }
+    }
   }
-  best = block_min(best, scratch);
-  if (best == kNoSlot) return -1;
-  if (best < (1ull << kKeyBits)) return static_cast<int32_t>(best);
-  return d.slot_of[best & ((1u << kKeyBits) - 1)];
+  for (; s < cap; s += step) {
+    const unsigned long long v = slot_order(s, owner[s], stamp[s], now, may_evict);
+    if (v < best) {
+      best = v;
+      best_slot = static_cast<int32_t>(s);
+    }
+  }
+  const unsigned long long low = block_min(best, scratch);
+  if (low == kNoSlot) return -1;
+  // Read by every thread before any of them enters the next find_slot's block_min, whose barriers
+  // come before this write.
+  if (best == low) s_found = best_slot;
+  __syncthreads();
+  return s_found;
 }
 
 __device__ void report_push(const Dev &d, uint32_t *entries, uint32_t list, uint32_t *count,
@@ -278,12 +311,16 @@ __device__ __forceinline__ void mark_ghost(const Dev &d, uint32_t key, uint16_t 
   d.ghost_at[key] = count;
 }
 
-// Places `key` in slot `slot` of class `c` (one thread): evicts the slot's owner, writes the
-// slot table, queues the copy.
+// Places `key` (of class `c`) in slot `slot` of its class (one thread): evicts the slot's owner,
+// writes the slot table, queues the copy. GitHub #860: everything it reads is read first, so the
+// loads are in flight together rather than each behind the stores before it.
 __device__ void place(const Dev &d, uint32_t key, uint32_t c, int32_t slot,
                       unsigned long long now, bool prefetched, Job *jobs, uint32_t *n_jobs,
                       uint32_t *entries, uint32_t *count) {
   const uint32_t old = d.owner[c][slot];
+  const uint8_t k2 = d.k2[key];
+  const unsigned long long host_off = d.host_off[key];
+  uint8_t *dst = slot_addr(d, c, static_cast<uint32_t>(slot));
   if (old == kNone) {
     ++d.st->used[c];
   } else {
@@ -298,10 +335,9 @@ __device__ void place(const Dev &d, uint32_t key, uint32_t c, int32_t slot,
   d.stamp[c][slot] = now;
   d.slot_of[key] = slot;
   d.flags[key] = prefetched ? kPrefetched : 0;
-  uint8_t *dst = slot_addr(d, c, static_cast<uint32_t>(slot));
-  d.table[key] = ignis_moe_slot{dst, d.k2[key], 0};
-  jobs[(*n_jobs)++] = Job{reinterpret_cast<const uint4 *>(d.host + d.host_off[key]),
-                          reinterpret_cast<uint4 *>(dst), d.record_bytes[d.cls[key]] / 16};
+  d.table[key] = ignis_moe_slot{dst, k2, 0};
+  jobs[(*n_jobs)++] = Job{reinterpret_cast<const uint4 *>(d.host + host_off), reinterpret_cast<uint4 *>(dst),
+                          d.record_bytes[c] / 16};
 }
 
 // Stages `key` in ring half `h`, tagged `layer` (one thread).
@@ -869,7 +905,7 @@ __device__ __forceinline__ void resolve_demand_step(const Dev &d, uint32_t layer
       report->bytes_moved = 0;
     }
     if (t == 0) {
-      st->n_demand = st->n_prefetch = 0;
+      st->n_demand = 0;
       st->step_status = s_status;
     }
     return;
@@ -928,7 +964,7 @@ __device__ __forceinline__ void resolve_demand_step(const Dev &d, uint32_t layer
       report->bytes_moved = 0;
     }
     if (t == 0) {
-      st->n_demand = st->n_prefetch = 0;
+      st->n_demand = 0;
       st->step_status = s_status;
     }
     return;
@@ -959,7 +995,6 @@ __device__ __forceinline__ void resolve_demand_step(const Dev &d, uint32_t layer
       }
     }
     st->n_demand = 0;
-    st->n_prefetch = 0;
   }
 
   // 5. Hits: stamped (the LRU refresh); a prefetch's first use is a prefetch hit.
@@ -1087,6 +1122,7 @@ __global__ void __launch_bounds__(kThreads)
   __shared__ uint32_t s_order[IGNIS_MOE_MAX_EXPERTS];  // a candidate expert's place in s_list / 2
   __shared__ uint32_t s_list[kMaxKeysPerLayer];
   __shared__ uint8_t s_skip[kMaxKeysPerLayer];     // s_list[i] is resident or staged now
+  __shared__ uint8_t s_cls[kMaxKeysPerLayer];      // s_list[i]'s class
   __shared__ unsigned long long s_scratch[32];
   __shared__ uint32_t s_status, s_n_cand;
 
@@ -1094,6 +1130,10 @@ __global__ void __launch_bounds__(kThreads)
   const uint32_t E = d.experts, nk = 2 * E;
   const bool decode = phase == IGNIS_RESIDENCY_DECODE;
   State *st = d.st;
+  // GitHub #860: the prefetch copy after this kernel copies what it queues, nothing when it returns
+  // before queueing. The demand half no longer clears the count: the next step's resolve may run
+  // before the last prefetch copy has read it.
+  if (t == 0) st->n_prefetch = 0;
   if (st->step_status != 0) return;
   Report *report = d.report != nullptr ? d.report + layer : nullptr;
   uint32_t *entries =
@@ -1103,19 +1143,30 @@ __global__ void __launch_bounds__(kThreads)
   if (t == 0) s_status = s_n_cand = 0;
   __syncthreads();
 
-  // The candidates' first-occurrence rank positions.
+  // The candidates' first-occurrence rank positions. GitHub #860: a row's ids are read eight at a
+  // time, all eight loads in flight together, and taken in order as before.
   const uint32_t width = width_of(d, phase);
+  constexpr uint32_t kRowLoads = 8;
   for (uint32_t row = t; row < rows; row += blockDim.x) {
+    const int32_t *in = lookahead + static_cast<unsigned long long>(row) * stride;
     uint32_t rank = 0;
-    for (uint32_t j = 0; j < stride && rank < width; ++j) {
-      const int32_t e = lookahead[static_cast<unsigned long long>(row) * stride + j];
-      if (e < 0) continue;
-      if (static_cast<uint32_t>(e) >= E) {
-        s_status = IGNIS_RESIDENCY_STATUS_INVALID;
-        break;
+    bool invalid = false;
+    for (uint32_t j0 = 0; j0 < stride && rank < width && !invalid; j0 += kRowLoads) {
+      int32_t ids[kRowLoads];
+#pragma unroll
+      for (uint32_t u = 0; u < kRowLoads; ++u) ids[u] = j0 + u < stride ? in[j0 + u] : -1;
+#pragma unroll
+      for (uint32_t u = 0; u < kRowLoads; ++u) {
+        const int32_t e = ids[u];
+        if (invalid || j0 + u >= stride || rank >= width || e < 0) continue;
+        if (static_cast<uint32_t>(e) >= E) {
+          s_status = IGNIS_RESIDENCY_STATUS_INVALID;
+          invalid = true;
+          continue;
+        }
+        atomicMin(&s_pos[e], rank * rows + row);
+        ++rank;
       }
-      atomicMin(&s_pos[e], rank * rows + row);
-      ++rank;
     }
   }
   __syncthreads();
@@ -1135,14 +1186,25 @@ __global__ void __launch_bounds__(kThreads)
   // Each candidate's place in rank order and, read all at once, whether its projections are
   // resident or staged; the walk below keeps that exact, clearing a later candidate's flag when
   // an earlier one evicts it.
+  // GitHub #860: with its class, so the walk reads no key's tables but the ones it places.
   if (t < E && s_pos[t] != kNone) {
+    const uint32_t k0 = (layer + 1) * nk + 2 * t;
+    int32_t slot[2];
+    uint8_t flags[2], cls[2];
+#pragma unroll
+    for (uint32_t j = 0; j < 2; ++j) {
+      slot[j] = d.slot_of[k0 + j];
+      flags[j] = d.flags[k0 + j];
+      cls[j] = d.cls[k0 + j];
+    }
     uint32_t order = 0;
     for (uint32_t e = 0; e < E; ++e) order += s_pos[e] < s_pos[t];
     s_order[t] = order;
+#pragma unroll
     for (uint32_t j = 0; j < 2; ++j) {
-      const uint32_t k = (layer + 1) * nk + 2 * t + j;
-      s_list[2 * order + j] = k;
-      s_skip[2 * order + j] = d.slot_of[k] >= 0 || (d.flags[k] & kStaged);
+      s_list[2 * order + j] = k0 + j;
+      s_skip[2 * order + j] = slot[j] >= 0 || (flags[j] & kStaged);
+      s_cls[2 * order + j] = cls[j];
     }
     atomicAdd(&s_n_cand, 1u);
   }
@@ -1153,16 +1215,18 @@ __global__ void __launch_bounds__(kThreads)
   for (uint32_t i = 0; i < n_cand; ++i) {
     if (s_skip[i]) continue;  // block-uniform: last written before a barrier
     const uint32_t k = s_list[i];
-    const uint32_t kc = d.cls[k];
+    const uint32_t kc = s_cls[i];
     const unsigned long long bytes = d.record_bytes[kc];
     if (decode && budget != IGNIS_RESIDENCY_NO_BUDGET && spent + bytes > budget) {
+      // A drop changes nothing the block reads: no barrier.
       if (t == 0) report_push(d, entries, kDropped, &count[kDropped], k);
-      __syncthreads();
       continue;
     }
-    const bool room = st->used[kc] < st->cap[kc];
+    // A decode step places whether or not its class has a free slot (it evicts): only a prefill
+    // step reads the room.
+    const bool may_place = decode || st->used[kc] < st->cap[kc];
     int32_t slot = -1;
-    if (decode || room) slot = find_slot(d, kc, now, decode, s_scratch);
+    if (may_place) slot = find_slot(d, kc, now, decode, s_scratch);
     if (t == 0) {
       if (slot >= 0) {
         const uint32_t old = d.owner[kc][slot];
@@ -1236,46 +1300,50 @@ __global__ void copy_jobs_timed(const Job *jobs, const uint32_t *n_jobs, State *
   st->copy_done = 0;
 }
 
+// A BF16-rounded logit's place in the ranking's order, as an unsigned key: a larger number a
+// larger key, -0 and +0 one key (they compare equal), a NaN 0, below every number.
+__device__ __forceinline__ uint32_t rank_key(float v) {
+  if (v != v) return 0;
+  const uint32_t u = __float_as_uint(v == 0.0f ? 0.0f : v);
+  return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+// Whether expert `j` of key `kj` ranks ahead of expert `e` of key `ke`.
+__device__ __forceinline__ uint32_t ranks_ahead(uint32_t kj, uint32_t j, uint32_t ke, uint32_t e) {
+  return kj > ke || (kj == ke && j < e);
+}
+
 // Each row's top `width` experts by BF16-rounded logit, ties to the lower id, best first: the
-// router's own ranking (ignis_moe.h). One warp per row.
-__global__ void rank_lookahead(const float *logits, uint32_t rows, uint32_t experts,
-                               uint32_t width, int32_t *out) {
-  const uint32_t lane = threadIdx.x & 31;
-  const uint32_t row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-  if (row >= rows) return;
-  constexpr uint32_t kPerLane = IGNIS_MOE_MAX_EXPERTS / 32;
-  float v[kPerLane];
-  uint32_t taken = 0;
-  for (uint32_t i = 0; i < kPerLane; ++i) {
-    const uint32_t e = lane + 32 * i;
-    v[i] = e < experts
-               ? __bfloat162float(__float2bfloat16_rn(logits[static_cast<unsigned long long>(row) * experts + e]))
-               : 0.0f;
-    if (e >= experts) taken |= 1u << i;
+// router's own ranking (ignis_moe.h); places from `experts` up are holes (-1). GitHub #860: one
+// block a row (launched with `rank_threads`), one thread an expert, which counts the experts ahead
+// of it and writes itself at that place when it is below `width` -- in place of a warp a row
+// selecting the best `width` times over. The same ranking but for a NaN logit, which now ranks
+// after every number (NaNs by id); the selection left a NaN's place to the order it met it in.
+__global__ void __launch_bounds__(IGNIS_MOE_MAX_EXPERTS)
+    rank_lookahead(const float *logits, uint32_t rows, uint32_t experts, uint32_t width, int32_t *out) {
+  __shared__ __align__(16) uint32_t s_key[IGNIS_MOE_MAX_EXPERTS];
+  const uint32_t row = blockIdx.x, e = threadIdx.x;
+  if (row >= rows) return;  // block-uniform
+  int32_t *dst = out + static_cast<unsigned long long>(row) * width;
+  uint32_t key = 0;
+  if (e < experts) {
+    key = rank_key(__bfloat162float(__float2bfloat16_rn(logits[static_cast<unsigned long long>(row) * experts + e])));
   }
-  for (uint32_t w = 0; w < width; ++w) {
-    float best = 0.0f;
-    uint32_t best_e = kNone;
-    for (uint32_t i = 0; i < kPerLane; ++i) {
-      if (taken & (1u << i)) continue;
-      const uint32_t e = lane + 32 * i;
-      if (best_e == kNone || v[i] > best || (v[i] == best && e < best_e)) {
-        best = v[i];
-        best_e = e;
-      }
+  // Every thread writes its key: past the experts 0, which no expert counts as ahead of it (its id
+  // is past every expert's).
+  s_key[e] = key;
+  __syncthreads();
+  if (e < experts) {
+    uint32_t place = 0;
+    const uint4 *keys = reinterpret_cast<const uint4 *>(s_key);
+    for (uint32_t q = 0; q < (experts + 3) / 4; ++q) {
+      const uint4 k = keys[q];
+      place += ranks_ahead(k.x, 4 * q, key, e) + ranks_ahead(k.y, 4 * q + 1, key, e) +
+               ranks_ahead(k.z, 4 * q + 2, key, e) + ranks_ahead(k.w, 4 * q + 3, key, e);
     }
-    for (int o = 16; o > 0; o >>= 1) {
-      const float ob = __shfl_down_sync(0xffffffffu, best, o);
-      const uint32_t oe = __shfl_down_sync(0xffffffffu, best_e, o);
-      if (oe != kNone && (best_e == kNone || ob > best || (ob == best && oe < best_e))) {
-        best = ob;
-        best_e = oe;
-      }
-    }
-    best_e = __shfl_sync(0xffffffffu, best_e, 0);
-    if (lane == 0) out[static_cast<unsigned long long>(row) * width + w] = best_e == kNone ? -1 : static_cast<int32_t>(best_e);
-    if (best_e != kNone && (best_e & 31) == lane) taken |= 1u << (best_e >> 5);
+    if (place < width) dst[place] = static_cast<int32_t>(e);
   }
+  for (uint32_t w = experts + e; w < width; w += blockDim.x) dst[w] = -1;
 }
 
 // ---- host side ----------------------------------------------------------------------------------
@@ -1514,12 +1582,17 @@ struct ignis_residency {
   cudaStream_t prefetch_stream = nullptr;
   // fork: the demand resolve (split) or copy (whole) is done; demanded: the demand copy is (a
   // split step's prefetch copy waits on it, so the two never share the link); join: the
-  // prefetch branch is.
-  cudaEvent_t fork = nullptr, demanded = nullptr, join = nullptr;
+  // prefetch branch is; placed (GitHub #860): a split step's prefetch placement is, which is all
+  // the next step's resolve waits for (its demand copy and the expert op after it wait for join).
+  cudaEvent_t fork = nullptr, demanded = nullptr, join = nullptr, placed = nullptr;
   bool forked = false;
   // A split step's open branch: its layer and phase, and whether its join is recorded yet.
   bool branch_open = false;
   bool join_recorded = false;
+  // Whether `placed` is recorded for the open fork, and whether the caller's stream waits on it
+  // already (a whole step places on the caller's stream: nothing to wait for).
+  bool placed_recorded = false;
+  bool placed_joined = false;
   uint32_t branch_layer = 0, branch_phase = 0;
   bool stepped = false;
   bool lent = false;  // from a lend's launch until a hand-back (ignis_residency_hand_back) has run
@@ -1540,6 +1613,9 @@ struct ignis_residency {
 };
 
 namespace {
+
+// rank_lookahead's block: a thread an expert, in whole warps.
+uint32_t rank_threads(uint32_t experts) { return (experts + 31) / 32 * 32; }
 
 // The grid of a copy VRAM to VRAM (a rebalance's relocation, a hand-back's): wider than the demand
 // copy's, whose copies cross the link.
@@ -1567,6 +1643,28 @@ int32_t relocation_copy(ignis_residency *r, uint32_t layer, uint32_t phase, cuda
   copy_jobs_timed<<<blocks, 256, 0, s>>>(r->dev.reloc, &r->dev.st->n_reloc, r->dev.st,
                                          &r->dev.counters->stall_nanos[phase], mirror);
   RESIDENCY_CUDA(cudaGetLastError());
+  return 0;
+}
+
+// GitHub #860: a step's resolve waits for the open fork's placement only -- the tables it reads
+// and writes are the placement's to finish -- and leaves the prefetch copy running beside it. The
+// step joins the copy (ignis_residency_join) after its resolve, before its relocation and demand
+// copies, so neither they nor the expert op after them meet a slot the copy still writes; the copy
+// reads only its jobs and their count, which nothing but the next placement rewrites, on the same
+// stream after it. A whole step placed on the caller's stream, and a split step whose caller never
+// took its prefetch half placed nothing: neither leaves anything to wait for here.
+int32_t join_placement(ignis_residency *r, cudaStream_t s) {
+  if (!r->forked || r->placed_joined || !r->placed_recorded) return 0;
+  r->placed_joined = true;
+  const cudaError_t e = cudaStreamWaitEvent(s, r->placed, 0);
+  if (e != cudaSuccess) {
+    // As ignis_residency_join: the event of a capture that failed with the fork open. Its copies
+    // never ran: the fork is forgotten, and the next step runs normally.
+    (void)cudaGetLastError();
+    r->forked = false;
+    r->branch_open = false;
+    return fail(std::string("cudaStreamWaitEvent(s, r->placed, 0): ") + cudaGetErrorString(e));
+  }
   return 0;
 }
 
@@ -1857,6 +1955,7 @@ int32_t ignis_residency_create(const ignis_residency_desc *desc, const uint8_t *
   e = cudaEventCreateWithFlags(&r->fork, cudaEventDisableTiming);
   if (e == cudaSuccess) e = cudaEventCreateWithFlags(&r->demanded, cudaEventDisableTiming);
   if (e == cudaSuccess) e = cudaEventCreateWithFlags(&r->join, cudaEventDisableTiming);
+  if (e == cudaSuccess) e = cudaEventCreateWithFlags(&r->placed, cudaEventDisableTiming);
   if (e != cudaSuccess) return cleanup(fail(std::string("residency: the fork/join events: ") + cudaGetErrorString(e)));
   *out = r;
   return 0;
@@ -1873,6 +1972,7 @@ int32_t ignis_residency_check_router(const ignis_residency *r, uint32_t experts,
 void ignis_residency_free(ignis_residency *r) {
   if (r == nullptr) return;
   cudaDeviceSynchronize();
+  if (r->placed) cudaEventDestroy(r->placed);
   if (r->join) cudaEventDestroy(r->join);
   if (r->demanded) cudaEventDestroy(r->demanded);
   if (r->fork) cudaEventDestroy(r->fork);
@@ -2102,7 +2202,7 @@ int32_t ignis_residency_step_ranked(ignis_residency *r, uint32_t layer, uint32_t
   if (r->pins > 0 && !r->admitted) return fail("residency: a residency steps only once its pinned keys are admitted");
   if (refuse_prefill_while_lent(r, layer, phase) != 0) return -1;
   const cudaStream_t s = static_cast<cudaStream_t>(stream);
-  if (ignis_residency_join(r, stream) != 0) return -1;
+  if (join_placement(r, s) != 0) return -1;
   r->stepped = true;
   const bool look = lookahead != nullptr && layer + 1 < d.layers && width_of(d, phase) > 0;
   // Validated with the selection only when there is a next layer to look at: the last layer's
@@ -2110,6 +2210,8 @@ int32_t ignis_residency_step_ranked(ignis_residency *r, uint32_t layer, uint32_t
   resolve_demand<<<1, kThreads, 0, s>>>(r->dev, layer, phase, ids, tokens, look ? lookahead : nullptr,
                                         look ? rows : 0, look ? stride : 0);
   RESIDENCY_CUDA(cudaGetLastError());
+  // The last step's prefetch copy, before this one's placement rewrites its jobs (join_placement).
+  if (ignis_residency_join(r, stream) != 0) return -1;
   if (look) {
     resolve_prefetch<<<1, kThreads, 0, s>>>(r->dev, layer, phase, lookahead, rows, stride);
     RESIDENCY_CUDA(cudaGetLastError());
@@ -2124,6 +2226,9 @@ int32_t ignis_residency_step_ranked(ignis_residency *r, uint32_t layer, uint32_t
     RESIDENCY_CUDA(cudaEventRecord(r->join, r->prefetch_stream));
     r->forked = true;
     r->join_recorded = true;
+    // Placed on the caller's stream, before the fork.
+    r->placed_recorded = true;
+    r->placed_joined = true;
   }
   return 0;
 }
@@ -2161,7 +2266,7 @@ int32_t step_demand(ignis_residency *r, uint32_t layer, uint32_t phase, const fl
   if (r->pins > 0 && !r->admitted) return fail("residency: a residency steps only once its pinned keys are admitted");
   if (refuse_prefill_while_lent(r, layer, phase) != 0) return -1;
   const cudaStream_t s = static_cast<cudaStream_t>(stream);
-  if (ignis_residency_join(r, stream) != 0) return -1;
+  if (join_placement(r, s) != 0) return -1;
   r->stepped = true;
   const bool look = lookahead_stream != nullptr && layer + 1 < d.layers && width_of(d, phase) > 0;
   if (logits != nullptr) {
@@ -2179,11 +2284,16 @@ int32_t step_demand(ignis_residency *r, uint32_t layer, uint32_t phase, const fl
     resolve_demand<<<1, kThreads, 0, s>>>(r->dev, layer, phase, ids, tokens, nullptr, 0, 0);
   }
   RESIDENCY_CUDA(cudaGetLastError());
+  // The last step's prefetch copy, before this step's relocation and demand copies and before its
+  // fork (join_placement).
+  if (ignis_residency_join(r, stream) != 0) return -1;
   if (look) {
     RESIDENCY_CUDA(cudaEventRecord(r->fork, s));
     RESIDENCY_CUDA(cudaStreamWaitEvent(r->prefetch_stream, r->fork, 0));
     r->forked = true;
     r->join_recorded = false;
+    r->placed_recorded = false;
+    r->placed_joined = false;
   }
   // The prefetch half may place into the slots the relocation reads or writes: its copy waits
   // for `demanded`, recorded after both.
@@ -2236,6 +2346,9 @@ int32_t ignis_residency_step_prefetch_ranked(ignis_residency *r, const int32_t *
   const cudaStream_t p = r->prefetch_stream;
   resolve_prefetch<<<1, kThreads, 0, p>>>(r->dev, r->branch_layer, r->branch_phase, lookahead, rows, stride);
   RESIDENCY_CUDA(cudaGetLastError());
+  // What the next step's resolve waits for (join_placement).
+  RESIDENCY_CUDA(cudaEventRecord(r->placed, p));
+  r->placed_recorded = true;
   RESIDENCY_CUDA(cudaStreamWaitEvent(p, r->demanded, 0));
   copy_jobs<<<d.copy_blocks, 256, 0, p>>>(r->dev.prefetch, &r->dev.st->n_prefetch);
   RESIDENCY_CUDA(cudaGetLastError());
@@ -2252,11 +2365,9 @@ int32_t ignis_residency_step_prefetch(ignis_residency *r, const float *lookahead
     return fail("residency: a lookahead takes 1.." + std::to_string(d.max_tokens) + " rows of logits");
   }
   int32_t *ranked = reinterpret_cast<int32_t *>(r->tables + r->layout.ranked);
-  const uint32_t threads = 256;
-  const uint32_t blocks = (tokens * 32 + threads - 1) / threads;
   const uint32_t width = width_of(d, r->branch_phase);
-  rank_lookahead<<<blocks, threads, 0, r->prefetch_stream>>>(lookahead_logits, tokens, d.experts,
-                                                            width, ranked);
+  rank_lookahead<<<tokens, rank_threads(d.experts), 0, r->prefetch_stream>>>(lookahead_logits, tokens, d.experts,
+                                                                            width, ranked);
   RESIDENCY_CUDA(cudaGetLastError());
   return ignis_residency_step_prefetch_ranked(r, ranked, tokens, width);
 }
@@ -2274,9 +2385,7 @@ int32_t ignis_residency_step(ignis_residency *r, uint32_t layer, uint32_t phase,
     return fail("residency: a step takes 1.." + std::to_string(d.max_tokens) + " rows of ids");
   }
   int32_t *ranked = reinterpret_cast<int32_t *>(r->tables + r->layout.ranked);
-  const uint32_t threads = 256;
-  const uint32_t blocks = (tokens * 32 + threads - 1) / threads;
-  rank_lookahead<<<blocks, threads, 0, static_cast<cudaStream_t>(stream)>>>(
+  rank_lookahead<<<tokens, rank_threads(d.experts), 0, static_cast<cudaStream_t>(stream)>>>(
       lookahead_logits, tokens, d.experts, width, ranked);
   RESIDENCY_CUDA(cudaGetLastError());
   return ignis_residency_step_ranked(r, layer, phase, ids, tokens, ranked, tokens, width, stream);
