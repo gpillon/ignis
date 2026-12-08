@@ -631,7 +631,8 @@ const STALL: [(f64, f64); 2] = [(1.84 / 9.85, 9.85), (15.0 / 27.5, 27.5)];
 #[ignore = "machine-local: IGNIS_FLASH_NEXT_TRACES, ~minutes of CPU"]
 fn partial_exclusive_pool_study() {
     let Some(root) = root() else {
-        eprintln!("SKIP: IGNIS_FLASH_NEXT_TRACES names no converter traces");
+        // Under the GPU profile a missing fixture fails (ADR 0006): returning here counted a pass that ran nothing (GitHub #901).
+        ignis_core::gpu_profile::skip_or_fail("IGNIS_FLASH_NEXT_TRACES names no converter traces (work/converter.json and traces/)");
         return;
     };
     let study = load(&root);

@@ -189,9 +189,6 @@ measured crates/core/tests/dflash2_window_gpu.rs                 20s
 measured crates/core/tests/drafter_floor_gpu.rs                  14s
 measured crates/core/tests/expert_residency_device_only_gpu.rs   1s
 measured crates/core/tests/expert_residency_gpu.rs               12s
-measured crates/core/tests/expert_residency_lend.rs              1s
-measured crates/core/tests/expert_residency_partial_exclusive.rs 1s
-measured crates/core/tests/expert_residency_rebalance.rs         1s
 measured crates/core/tests/flash_next_forward_gpu.rs             178s
 measured crates/core/tests/flash_next_ngram_table_real.rs        83s
 measured crates/core/tests/flash_next_pinned_gpu.rs              75s
@@ -308,9 +305,9 @@ quick crates/core/tests/dflash2_window_gpu.rs dflash2
 quick crates/core/tests/drafter_floor_gpu.rs dflash2 load
 quick crates/core/tests/expert_residency_device_only_gpu.rs residency moe
 quick crates/core/tests/expert_residency_gpu.rs residency moe
-quick crates/core/tests/expert_residency_lend.rs residency
-quick crates/core/tests/expert_residency_partial_exclusive.rs residency
-quick crates/core/tests/expert_residency_rebalance.rs residency
+full crates/core/tests/expert_residency_lend.rs residency
+full crates/core/tests/expert_residency_partial_exclusive.rs residency
+full crates/core/tests/expert_residency_rebalance.rs residency
 full crates/core/tests/extended_round_class_gpu.rs rounds dflash2 hq
 quick crates/core/tests/flash_next_forward_gpu.rs fn moe bench
 exempt crates/core/tests/flash_next_kv_fixture_capture_gpu.rs: built under the kv-capture feature, which the profile does not turn on
