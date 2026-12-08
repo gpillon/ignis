@@ -849,9 +849,11 @@ what it needs, keep it out of the repository and delete it once read.
   ranking that follows it), its ranking, the prefetch's placement and its
   copy. Each with its device time, and its time with every instant split
   between the groups at work in it, as the kernels' shares of #811 split a
-  round. Then the round waiting on the previous layer's prefetch copy (a
-  resolve joins the lookahead's branch first: what of the copy outlasts the
-  layer's own router), the routed experts' kernels and the rounds' span.
+  round. Then the round waiting on the previous layer's prefetch copy: what
+  of the copy outlasts the layer's own router, ahead of the resolve where it
+  joins the lookahead's branch first (before #860), ahead of the demand copy
+  where the resolve waits only for the placement and the demand copy for the
+  copy (since #860); then the routed experts' kernels and the rounds' span.
 - **What it does not say.** Under the tracer a round takes about twice as
   long as served; a kernel's device time stays close (the demand copy's sum
   against `ignis_expert_residency_stall_seconds_total{phase="decode"}`, which

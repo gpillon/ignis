@@ -1355,6 +1355,13 @@ foreach(name IN ITEMS device_only pinned routed)
   target_link_libraries(ignis_kernel_residency_${name}_qwen4_test PRIVATE ignis_kernel ignis_vendor)
   add_test(NAME ignis_kernel_residency_${name}_qwen4_test COMMAND ignis_kernel_residency_${name}_qwen4_test)
 endforeach()
+# GitHub #860: OURS -- a split step's lookahead joined in two (the next step's resolve waits for the
+# prefetch placement and runs beside the prefetch copy; its demand copy and the expert op after it
+# wait for that copy: a captured graph's edges, and eager bytes under slow copies), and the
+# lookahead's ranking from logits (NaN last, -0 and +0 tied). GPU (ADR 0006: no SKIP_RETURN_CODE).
+add_executable(ignis_kernel_residency_join_test test_residency_join.cu)
+target_link_libraries(ignis_kernel_residency_join_test PRIVATE ignis_kernel ignis_vendor)
+add_test(NAME ignis_kernel_residency_join_test COMMAND ignis_kernel_residency_join_test)
 # GitHub #856: OURS -- a device-only residency's fixed slot table (ignis_residency_slots_fixed), read
 # with no step: the router's own selection and the expert op on the admission's table against the
 # step they replace, on the same routing, bit for bit (ids, weights, the slots read, the
