@@ -175,6 +175,7 @@ not_gpu_legs=(
     every_item_of_the_conversations_sends_its_text_whole_at_its_end
     a_long_monologue_keeps_its_live_text_with_speakers_on
     real_flash_next_expert_bytes_are_the_converters
+    the_nvfp4_files_dflash2_drafter_opens_from_the_file
 )
 
 # Stage 3's cargo flags, which --test shares (each is explained at stage 3
