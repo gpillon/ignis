@@ -34,7 +34,7 @@ A profile follows the card's memory, not its generation, and what a card loads f
 | [`vision.enabled`](configuration.md#visionenabled) | Qwen3.8-27B | `true` |
 | [`vision.max_tokens`](configuration.md#visionmax_tokens) | every model | `4096` |
 | [`vision.residency`](configuration.md#visionresidency) | every model | `host` |
-| [`vram.expert_lru_bytes`](configuration.md#vramexpert_lru_bytes) | Qwen4-35B-A3B | `5G` |
+| [`vram.expert_lru_bytes`](configuration.md#vramexpert_lru_bytes) | Qwen4-35B-A3B | `12G` |
 | [`vram.headroom_bytes`](configuration.md#vramheadroom_bytes) | Qwen3.8-27B | `512M` |
 
 ## rtx-16gb
@@ -57,7 +57,7 @@ A profile follows the card's memory, not its generation, and what a card loads f
 | [`vision.enabled`](configuration.md#visionenabled) | Qwen3.8-27B | `true` |
 | [`vision.max_tokens`](configuration.md#visionmax_tokens) | every model | `4096` |
 | [`vision.residency`](configuration.md#visionresidency) | every model | `host` |
-| [`vram.expert_lru_bytes`](configuration.md#vramexpert_lru_bytes) | Qwen4-35B-A3B | `8G` |
+| [`vram.expert_lru_bytes`](configuration.md#vramexpert_lru_bytes) | Qwen4-35B-A3B | `12G` |
 | [`vram.headroom_bytes`](configuration.md#vramheadroom_bytes) | Qwen3.8-27B | `1200M` |
 
 ## rtx-24gb
@@ -82,7 +82,7 @@ A profile follows the card's memory, not its generation, and what a card loads f
 | [`vision.enabled`](configuration.md#visionenabled) | Qwen3.8-27B | `true` |
 | [`vision.enabled`](configuration.md#visionenabled) | Qwen4-35B-A3B | `true` |
 | [`vision.residency`](configuration.md#visionresidency) | every model | `host` |
-| [`vram.expert_lru_bytes`](configuration.md#vramexpert_lru_bytes) | Qwen4-35B-A3B | `8G` |
+| [`vram.expert_lru_bytes`](configuration.md#vramexpert_lru_bytes) | Qwen4-35B-A3B | `4G` |
 | [`vram.headroom_bytes`](configuration.md#vramheadroom_bytes) | Qwen3.8-27B | `1200M` |
 
 ## rtx5090
@@ -111,7 +111,7 @@ A profile follows the card's memory, not its generation, and what a card loads f
 | [`vision.residency`](configuration.md#visionresidency) | every model | `host` |
 | [`vram.context_priority`](configuration.md#vramcontext_priority) | Qwen3.8-Flash-Next | `100` |
 | [`vram.context_priority`](configuration.md#vramcontext_priority) | Qwen4-35B-A3B | `0` |
-| [`vram.expert_lru_bytes`](configuration.md#vramexpert_lru_bytes) | Qwen4-35B-A3B | `8G` |
+| [`vram.expert_lru_bytes`](configuration.md#vramexpert_lru_bytes) | Qwen4-35B-A3B | `4G` |
 | [`vram.headroom_bytes`](configuration.md#vramheadroom_bytes) | Qwen3.8-27B | `1200M` |
 | [`vram.headroom_bytes`](configuration.md#vramheadroom_bytes) | every model | `1536M` |
 | [`vram.pinned_expert_bytes`](configuration.md#vrampinned_expert_bytes) | Qwen4-35B-A3B | `0` |

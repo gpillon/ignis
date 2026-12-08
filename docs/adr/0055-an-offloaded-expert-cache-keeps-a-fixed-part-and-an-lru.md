@@ -16,7 +16,8 @@ the rest, hottest whole experts first). Both written by the operator are refused
 the profile's other. Unset, the profile's value; with none, the whole cache is the LRU. The `rtx5090` profile fixes
 2 GiB of Flash-Next's ([measured](../findings/2026-10-18-pinned-hot-set-measured-on-the-5090.md), after the
 [study](../findings/2026-10-18-partial-exclusive-expert-pool.md): at most 1.1% of three-lane decode, greedy text
-unchanged). Qwen4-35B-A3B's profiles name the LRU's bytes, provisional until its offloaded loads are measured.
+unchanged). Qwen4-35B-A3B's profiles name the LRU's bytes, as its replayed routing chose them
+([finding](../findings/2026-12-08-qwen4-35b-a3bs-expert-cache-split-replayed-on-its-recorded-routing.md)).
 
 - **The LRU keeps each class's minimum**: the slots of the widest decode step the load runs (under MTP a verify
   round's rows), which the split gives every class first and which neither the fixed part, nor rebalancing, nor a

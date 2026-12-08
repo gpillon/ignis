@@ -153,8 +153,8 @@ fn an_offloaded_qwen4_load_generates_the_tokens_of_a_device_only_one() {
     eprintln!("offloaded plan: {plan}");
     assert_eq!(field(&plan, "kv_pool_policy"), "offloaded", "{plan}");
     let (fixed, lru, pool) = (bytes(&plan, "expert_fixed_bytes"), bytes(&plan, "expert_lru_bytes"), bytes(&plan, "expert_pool_bytes"));
-    assert_eq!(field(&plan, "expert_split"), "expert_lru_bytes 8589934592", "the profile's LRU: {plan}");
-    assert!(fixed > 0 && lru >= 8 << 30, "a fixed part and the LRU asked: {plan}");
+    assert_eq!(field(&plan, "expert_split"), "expert_lru_bytes 4294967296", "the profile's LRU: {plan}");
+    assert!(fixed > 0 && lru >= 4 << 30, "a fixed part and the LRU asked: {plan}");
     assert!(fixed + lru <= bytes(&plan, "expert_cache_bytes"), "{plan}");
     assert_eq!(pool + fixed, every_expert, "the expert pool holds every projection outside the fixed part: {plan}");
 

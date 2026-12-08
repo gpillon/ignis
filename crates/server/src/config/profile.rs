@@ -239,12 +239,14 @@ pub const NONE_PROFILE: &str = "none";
 /// (1,100,985,088 bytes, planned on the card on 2026-11-06), so from the ~16.6
 /// GiB measured at 1,024 it keeps ~15.6, above the 15 GiB asked for.
 /// Where a budget offloads Qwen4-35B-A3B's experts, its expert cache splits by
-/// the LRU's bytes (`vram.expert_lru_bytes`, GitHub #857), values provisional
-/// until its offloaded loads are measured: 8 GiB on `rtx5090`, `rtx-24gb` and
-/// `rtx-16gb`, 5 GiB on `rtx-12gb`, most of the cache a 16 and a 12 GB card's
-/// plans leave it (about 9.1 and 6.1 GB). The fixed part takes the rest,
-/// 0.5-1 GB, about the 1 GiB at which Flash-Next's pinned hot set cost
-/// nothing measurable. A card that holds every expert ignores the split.
+/// the LRU's bytes (`vram.expert_lru_bytes`, GitHub #857), the values #855
+/// replayed on its decode routing recorded on the RTX 5090 (finding
+/// 2026-12-08-qwen4-35b-a3bs-expert-cache-split-replayed-on-its-recorded-routing):
+/// on `rtx-16gb` and `rtx-12gb` no fixed part kept demand within 2% of an
+/// all-LRU cache's, so 12 GiB, past every expert's 12.13 GB, fixes nothing;
+/// on `rtx5090` and `rtx-24gb`, which offload only when something else holds
+/// the card, 4 GiB, the finding's judgement. A card that holds every expert
+/// ignores the split.
 /// Every built-in profile holds Qwen4-35B-A3B's whole n-gram table in RAM where
 /// the host has room for it (`ngram.hot_bytes: auto`, the owner's call): 11.5 GB
 /// that a long prompt would otherwise wait for.
@@ -446,7 +448,7 @@ const BUILT_IN: &str = r#"{
             "pinned_expert_bytes": "2G",
             "qwen38": { "headroom_bytes": "1200M" },
             "qwen38flashnext": { "context_priority": 100 },
-            "qwen435ba3b": { "pinned_expert_bytes": 0, "expert_lru_bytes": "8G", "context_priority": 0 }
+            "qwen435ba3b": { "pinned_expert_bytes": 0, "expert_lru_bytes": "4G", "context_priority": 0 }
         },
         "model": {
             "qwen38": { "max_context": 1048576, "prefill_chunk": 2048 },
@@ -482,7 +484,7 @@ const BUILT_IN: &str = r#"{
     "rtx-16gb": {
         "vram": {
             "qwen38": { "headroom_bytes": "1200M" },
-            "qwen435ba3b": { "expert_lru_bytes": "8G" }
+            "qwen435ba3b": { "expert_lru_bytes": "12G" }
         },
         "model": {
             "qwen38": { "max_context": 262144, "prefill_chunk_solo": 1024 },
@@ -498,7 +500,7 @@ const BUILT_IN: &str = r#"{
     "rtx-12gb": {
         "vram": {
             "qwen38": { "headroom_bytes": "512M" },
-            "qwen435ba3b": { "expert_lru_bytes": "5G" }
+            "qwen435ba3b": { "expert_lru_bytes": "12G" }
         },
         "model": {
             "adapt_context_step": 16384,
@@ -513,7 +515,7 @@ const BUILT_IN: &str = r#"{
     "rtx-24gb": {
         "vram": {
             "qwen38": { "headroom_bytes": "1200M" },
-            "qwen435ba3b": { "expert_lru_bytes": "8G" }
+            "qwen435ba3b": { "expert_lru_bytes": "4G" }
         },
         "model": {
             "qwen38": { "max_context": 1048576, "prefill_chunk": 2048, "prefill_chunk_solo": 2048 },

@@ -1244,7 +1244,7 @@ fn the_pinned_expert_budget_is_0_by_default_2_gib_under_the_rtx5090_profile_and_
 /// GitHub #857 (ADR 0055): one field splits an offloaded expert cache into
 /// its fixed part and its LRU. Flash-Next under `rtx5090` keeps its 2 GiB
 /// pinned hot set, byte for byte; Qwen4-35B-A3B takes the profile's LRU
-/// bytes for its card class (provisional values); the field the operator
+/// bytes for its card class (#855's replay); the field the operator
 /// writes beats the profile's other; both written are refused, by name.
 #[test]
 fn one_field_splits_the_expert_cache_and_both_named_are_refused() {
@@ -1253,8 +1253,8 @@ fn one_field_splits_the_expert_cache_and_both_named_are_refused() {
     let split = |config: &Config, family: ModelFamily| config.for_family(family).unwrap().expert_split;
     let rtx5090 = config(&["--profile", "rtx5090"]);
     assert_eq!(split(&rtx5090, ModelFamily::FlashNext), ExpertSplit::Fixed(2 * GIB), "Flash-Next's plans unchanged");
-    assert_eq!(split(&rtx5090, qwen4), ExpertSplit::Lru(8 * GIB));
-    for (profile, lru) in [("rtx-24gb", 8 * GIB), ("rtx-16gb", 8 * GIB), ("rtx-12gb", 5 * GIB)] {
+    assert_eq!(split(&rtx5090, qwen4), ExpertSplit::Lru(4 * GIB));
+    for (profile, lru) in [("rtx-24gb", 4 * GIB), ("rtx-16gb", 12 * GIB), ("rtx-12gb", 12 * GIB)] {
         let config = config(&["--profile", profile]);
         assert_eq!((split(&config, qwen4), split(&config, ModelFamily::FlashNext)), (ExpertSplit::Lru(lru), ExpertSplit::Fixed(0)), "{profile}");
     }
@@ -1266,7 +1266,7 @@ fn one_field_splits_the_expert_cache_and_both_named_are_refused() {
     let pinned = config(&["--profile", "rtx5090", "--qwen435ba3b-vram-pinned-expert-bytes", "1G"]);
     assert_eq!(split(&pinned, qwen4), ExpertSplit::Fixed(GIB), "over the profile's LRU");
     let zero = config(&["--profile", "rtx5090", "--qwen435ba3b-vram-pinned-expert-bytes", "0"]);
-    assert_eq!(split(&zero, qwen4), ExpertSplit::Lru(8 * GIB), "a 0 written is the field's default: it names nothing");
+    assert_eq!(split(&zero, qwen4), ExpertSplit::Lru(4 * GIB), "a 0 written is the field's default: it names nothing");
     let whole = config(&["--profile", "rtx5090", "--qwen435ba3b-vram-expert-lru-bytes", "1024G"]);
     assert_eq!(split(&whole, qwen4), ExpertSplit::Lru(1 << 40), "an LRU past the cache fixes nothing");
     // A generated file and the effective document read back the split that ran.

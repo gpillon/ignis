@@ -246,9 +246,9 @@ Why each:
   ([finding](../../findings/2026-10-18-pinned-hot-set-measured-on-the-5090.md),
   [ADR 0055](../../adr/0055-an-offloaded-expert-cache-keeps-a-fixed-part-and-an-lru.md)).
   Qwen4-35B-A3B, whose experts all fit this card, splits its cache by the LRU's
-  bytes where a smaller budget streams them: 8 GiB, a provisional value
-  (`vram.expert_lru_bytes`, the same on `rtx-24gb` and `rtx-16gb`, 5 GiB on
-  `rtx-12gb`; [host RAM](../configuration/host-ram.md#host-ram-for-qwen4-35b-a3b)).
+  bytes where a smaller budget streams them: 4 GiB (`vram.expert_lru_bytes`,
+  the same on `rtx-24gb`; 12 GiB, nothing fixed, on `rtx-16gb` and `rtx-12gb`;
+  [host RAM](../configuration/host-ram.md#host-ram-for-qwen4-35b-a3b)).
 
 ### `rtxpro6000`
 

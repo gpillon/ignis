@@ -145,9 +145,12 @@ an LRU whose experts the expert pool holds in pinned host RAM. The pool is
 every expert outside the fixed part: its 12.1 GB of experts (12,130,058,240
 bytes) less the fixed part's bytes, the plan's `expert_pool` line. The built-in
 profiles split the cache by the LRU's bytes,
-`--qwen435ba3b-vram-expert-lru-bytes`: 8 GiB on `rtx5090`, `rtx-24gb` and
-`rtx-16gb`, 5 GiB on `rtx-12gb`, provisional until its offloaded loads are
-measured, the fixed part taking the rest of the cache, hottest experts first
+`--qwen435ba3b-vram-expert-lru-bytes`: 12 GiB on `rtx-16gb` and `rtx-12gb`,
+past every expert, so nothing is fixed there and the pool holds them all, and
+4 GiB on `rtx5090` and `rtx-24gb`, which offload only when something else
+holds the card, the fixed part taking the rest of the cache, hottest experts
+first ([measured](../../findings/2026-12-08-qwen4-35b-a3bs-expert-cache-split-replayed-on-its-recorded-routing.md):
+on 12 and 16 GB cards every fixed part cost decode more expert traffic)
 ([the expert cache's fixed part and its LRU](#host-ram-for-flash-next)).
 `--qwen435ba3b-vram-pinned-expert-bytes` names the fixed part's bytes instead.
 Its cache's floor is 4 GiB, provisional too: below it the start is refused,
