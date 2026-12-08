@@ -391,7 +391,8 @@ touch. The quick tier runs what the diff's areas need:
   (`env K=V...`), picked so that each code path (each drafter, round shape,
   load family) runs once, with what that leaves out after a colon, which the
   plan prints; the full profile runs it whole. Today `round_identity_gpu`
-  alone, an estimated 14 of its 43 minutes. The other exhaustive files stay `full`,
+  alone, an estimated 6 of its 43 minutes (#901: an arm's sessions only where
+  its switch reaches the load, and the NVFP4 body under `fp8` alone). The other exhaustive files stay `full`,
   the manifest's header says why. An `area` line names the paths
   an area claims; a `ctest` line, the op tests (a CTest name prefix) a kernel
   change in its areas runs. The file's header gives the format.
