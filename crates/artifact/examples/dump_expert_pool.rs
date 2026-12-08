@@ -40,19 +40,21 @@ fn main() {
         for (p, projection) in Projection::ALL.into_iter().enumerate() {
             let format = plan.experts.get(layer, expert, projection).expect("expert index entry").format;
             let k2 = format.trellis_k().map_or(flash_next::nvfp4::TAG, |k| k.k2());
+            let class = match k2 {
+                4 => 0,
+                5 => 1,
+                6 => 2,
+                8 => 3,
+                flash_next::nvfp4::TAG => 4,
+                other => panic!("L{layer} expert {expert} {projection:?}: tag {other} is neither a trellis K nor NVFP4"),
+            };
             let span = reader
                 .payload(&flash_next::expert_name(layer, expert as u64, projection))
                 .unwrap_or_else(|e| panic!("L{layer} expert {expert} {projection:?}: {e:?}"));
             file.write_all(&u32::from(k2).to_le_bytes()).unwrap();
             file.write_all(&(span.data.len() as u64).to_le_bytes()).unwrap();
             file.write_all(span.data).unwrap();
-            counts[p][match k2 {
-                4 => 0,
-                5 => 1,
-                6 => 2,
-                8 => 3,
-                _ => 4,
-            }] += 1;
+            counts[p][class] += 1;
         }
     }
     file.flush().unwrap();
