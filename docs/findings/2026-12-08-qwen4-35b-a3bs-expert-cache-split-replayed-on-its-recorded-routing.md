@@ -73,8 +73,10 @@ more than it saves). The 12 GB, 24 GB and short budgets use the 16 GB load's lin
 replay's all-LRU 16 GB cache hits 99.47% (1 lane), 99.29% (4 lanes) and 99.31% (turns). The replay misses about
 half what the served load did, so it ranks the splits; its absolute demand is not the served one.
 
-**The calibration order against the decode.** Of the recording's 11,861,440 decode selections, the whole experts
-taken hottest first by calibration and by the recording itself serve:
+**The calibration order against the decode.** Of the recording's 11,861,440 decode selections (`traces/*/experts.i16`
+counted per layer and expert), the whole experts taken hottest first, by calibration in `warm_start_order`'s order
+(`work/converter.json`'s counts, descending, ties by layer and expert; the class minima not applied) and by the
+recording's own counts, until their bytes reach a column's, serve:
 
 | fixed bytes | calibration-hottest | the recording's own hottest | uniform |
 |--:|--:|--:|--:|
@@ -84,8 +86,10 @@ taken hottest first by calibration and by the recording itself serve:
 | 4 GB | 33.6% | 69.7% | 33.0% |
 | 8 GB | 67.1% | 93.5% | 66.0% |
 
-Per layer the calibration counts rank-correlate with the decode's at 0.41 (Spearman, mean of 40 layers; -0.00 at a
-layer's offset, so the map is aligned), and their top 16 share one expert with the decode's top 16 in a typical layer.
+Per layer the 256 calibration counts rank-correlate with the 256 recorded ones at 0.41 (Spearman, mean of 40 layers;
+-0.00 against the layer before or after, so the map is aligned), and their top 16 share one expert with the decode's
+top 16 in a typical layer. The alignment above is the share of layer l+1's recorded selection in layer l's recorded
+top 16, over every ninth row. These three were computed by short scripts over the files named, not committed.
 
 **The matrix.** Swaps off; in brackets the change against the all-LRU cache of the same budget and protocol. Host
 pool: what host RAM holds of the experts, every projection outside the fixed part.
@@ -169,10 +173,10 @@ Observed:
   LRU, which was holding what the decode actually reuses.
 - **When little is missing the fixed part is nearly free.** With the cache 1 GiB short, one lane stays within 2% of the
   all-LRU demand down to a 1.5 GiB LRU and turns down to 3 GiB; at four lanes the replay scatters (+3% at 5 GiB, +11-16% at 6-8
-  GiB, +12% at 4 GiB, +20% at 3 GiB, +49% at 2 GiB) around a base ten times smaller than 16 GB's (0.186 against
+  GiB, +12% at 4 GiB, +23% at 3 GiB, +49% at 2 GiB) around a base ten times smaller than 16 GB's (0.186 against
   2.358 MB/token: +12% is 0.023 MB a token).
 - **Swaps cut demand against the calibration-fixed part in most rows, never to the all-LRU cache's,** and the rule
-  sits at its cap (97-100% of 4 a check) wherever much is fixed: what they can recover is the cap's, not the swap's.
+  sits at 89-100% of its cap of 4 a check wherever 1.5 GB or more is fixed (73-97% at 0.45 GB): what they can recover is the cap's, not the swap's.
   They do not cut it everywhere (16 GB at 8192 MiB, one lane: +2.1%; 1 GiB short at 4096 MiB, four lanes: +5.3%), and
   they write back 0.03-0.22 MB a token.
 
@@ -191,7 +195,7 @@ On the device-only classes the value matters only when a load offloads (a deskto
 context the user set). The 2% rule read literally at 1 GiB short returns 10,240 MiB, from the four-lane column alone,
 whose scatter (5 GiB at +3%, 6-8 GiB at +11-16%) is several times the tolerance, so it cannot resolve the row. 4 GiB
 is chosen: one lane and turns are within 2% from 3 GiB up, four lanes stay in their scatter from 4 GiB up and leave it
-below (+20% at 3 GiB, +49% at 2 GiB), and host RAM holds 5.47 GB of experts instead of 12.13. It keeps the spec's
+below (+23% at 3 GiB, +49% at 2 GiB), and host RAM holds 5.47 GB of experts instead of 12.13. It keeps the spec's
 "a small LRU when little is missing" true. A byte value cannot follow the shortfall: the same 4 GiB at the 16 GB
 cache costs +38/+52/+27% demand, so the safe alternative is the whole cache there too, at the whole pool's RAM.
 
@@ -223,7 +227,11 @@ way.
 - The 12 GB, 24 GB and short budgets use the 16 GB load's lines (4 lanes, a 2,048-token chunk) and today's staging
   ring; a ring sized on the non-resident projections (spec #853) gives each a larger cache. The 12 GB rows bracket the
   desktop's share between the 16 GB card's reserve and none.
-- The device-only classes' default rests on one synthetic budget, 1 GiB short.
+- The device-only classes' default rests on one synthetic budget, 1 GiB short, replayed at 4 lanes undrafted.
+  `rtx-24gb` now gives Qwen4-35B-A3B 8 lanes with the MTP head at 2 drafts (#862): a widest step of 24 rows, whose
+  LRU minimum (24 x (8 + 16) slots of each of the 8 classes, 2,642,411,520 bytes) is 2.6 GB of the 4 GiB.
+- Why the calibration's hottest experts are not the decode's is not established (the calibration's prompts, prompt
+  routing against decode routing, or this workload's own skew).
 - Flash-Next: not replayed, by owner decision (`IGNIS_FLASH_NEXT_TRACES=<dir> cargo test -p ignis-core --test
   expert_residency_lru_split -- --ignored lru_split_study` would run it).
 
