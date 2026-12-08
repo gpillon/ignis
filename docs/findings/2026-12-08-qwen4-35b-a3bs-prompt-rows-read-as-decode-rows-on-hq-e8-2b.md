@@ -9,6 +9,7 @@
 - Topic: flash-next
 - Related: [GitHub #891](https://github.com/gpillon/ignis/issues/891), [GitHub #880](https://github.com/gpillon/ignis/issues/880),
   [GitHub #838](https://github.com/gpillon/ignis/issues/838),
+  [the dense prompt matrices on FP8 activations](2026-12-07-qwen4-35b-a3bs-dense-prompt-matrices-on-fp8-activations.md),
   [the quality baseline of the 0.11.3 beta](2026-12-07-qwen4-35b-a3bs-quality-baseline-of-the-writing-route-on-the-0-11-3-beta.md),
   [ADR 0056](../adr/0056-speculation-past-eight-verify-rows-is-numerically-equivalent.md)
 - Superseded by: none
@@ -89,7 +90,13 @@ which no kernel change since moved):
 | long8192 pooled | 0.046458, 91.13 | 0.056618, 90.37 | 1.219x | -0.76 |
 | **all positions** | **0.058110, 91.06** | **0.063446, 90.63** | **1.092x** | **-0.44** |
 
-The prompt route on BF16 KV reads the same in every domain to the last digit (0.053829, 91.50).
+Three cells read the baseline in every domain to the last digit, on this build: the prompt route on BF16 KV
+(0.053829, 91.50) and the writing route, decode at 4 lanes, on both formats (0.063671, 90.63 on hq-e8-2b; 0.053957,
+91.45 on BF16 KV). So the baseline holds on this base, and a decode row reads as it did.
+
+**#880's FP8 prompt activations, measured again on hq-e8-2b** (`--prefill-dense-activations fp8`) against the new
+prompt cell: 0.063446 to 0.066413 over all positions, 1.047x, top-1 -0.22 points, no domain past 1.10x (the 2,048-token
+code highest, 1.094x; prose 1.007x). Against the old rule it read 1.046x, -0.28 points, prose 1.105x.
 
 ## Finding
 
