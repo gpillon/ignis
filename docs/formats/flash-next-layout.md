@@ -855,3 +855,94 @@ container's `frontend/config.json`. What differs from Flash-Next's:
   `a4bddca3…2acf`, its sidecar 2,211 bytes. The packer's `--family flash-next-vision` takes the companion's
   identity, widths and file name from the `--pair-main` container; the load opens only the companion of the
   main container's model, and refuses another model's by name. In a `.ignis` file it is the part `vision`.
+
+### 15.1 Routed experts in NVFP4 (GitHub #845)
+
+A second Qwen4-35B-A3B file has its 10,240 routed experts in NVFP4, taken from the published NVFP4 checkpoint,
+`RadixArk/Qwen4-35B-A3B-NVFP4` at revision `7d83fac3c8f038eebf69d6373e332853fb5001a7` (Apache 2.0, made with
+NVIDIA's Model Optimizer); everything else is the trellis file's (§15), byte for byte: the dense FP8 matrices, the
+n-gram table, the MTP head with its trellis experts, the vision tower.
+
+**The expert format.** A file's routed experts are all in one **expert format**, trellis or NVFP4, which the bind
+reads from each expert object's descriptor (`ignis_artifact::flash_next::expert_format`) and never from a setting:
+
+| Expert format | Format | Layout | Alignment |
+|---|---|---|---|
+| trellis, at its K | `TRELLIS_MUL1_K2`, `_K2P5`, `_K3`, `_K4` | `trellis-tile16-v1` (§3, §4) | 4096 |
+| NVFP4 | `NVFP4` | `blockscale-k16-m128x4-expert-v1` | 256 |
+
+A routed expert in any other format and layout is refused by its name, with what it is; so is a file whose experts
+mix the two. The MTP head's experts are trellis in either file, and bind as §13 says. In the converter's work tree
+the expert format is an `experts.idx` entry's byte 3, the **expert format tag**: a trellis record stores its `k2`
+there (4, 5, 6 or 8, never above 12), an NVFP4 record `0x80`; the packer refuses any other tag by its value.
+
+**The checkpoint.** Each routed expert is three projections, `gate_proj` and `up_proj` `[512, 2048]` and
+`down_proj` `[2048, 512]`, each four tensors under `model.language_model.layers.{L}.mlp.experts.{E}.{projection}.`:
+`weight` (U8 `[rows, columns/2]`, two E2M1 codes a byte, the even column in the low nibble, bit 3 the sign),
+`weight_scale` (F8_E4M3 `[rows, columns/16]`, one scale per 16 elements), `weight_scale_2` (F32, rank 0) and
+`input_scale` (F32, rank 0). They are in shards 6 to 10. The tool's dequantization of an element is
+`bf16(e2m1 · fp32(e4m3 · weight_scale_2))`. On every one of the 40 layers gate's and up's `weight_scale_2` are one
+value, and a layer's 256 experts share one `input_scale` for gate and up and one for down; the converter refuses a
+checkpoint where they are not, by the expert's name. The converter reads nothing else of the checkpoint.
+
+**The record.** An expert's gate and up are one plane `[1024, 2048]`, gate's 512 rows first, as a trellis `gu` record
+is; down is another, `[2048, 512]`. Each is `blockscale-k16-m128x4-v1`'s bytes (the 27B's NVFP4 layout, ADR 0002;
+`docs/formats/27b-nvfp4-work-tree.md` §3), then the checkpoint's FP32 `weight_scale_2` the divisor was made from,
+then zeros to a multiple of 256 bytes, the residency's slot alignment, so a layer's 512 records sit back to back:
+
+| | `gate_up_proj` `[1024, 2048]` | `down_proj` `[2048, 512]` |
+|---|---|---|
+| E2M1 codes, row-major | 0 .. 1,048,576 | 0 .. 524,288 |
+| E4M3FN block scales, swizzled (128 rows by 4 groups to a 512-byte tile) | 1,048,576 .. 1,179,648 | 524,288 .. 589,824 |
+| FP32 weight divisor | 1,179,648 | 589,824 |
+| FP32 weight scale, as the checkpoint stores it | 1,179,652 | 589,828 |
+| zeros, to | 1,179,904 | 590,080 |
+
+The 10,240 experts' records take 18,124,636,160 bytes.
+
+**The divisors.** Every divisor follows ignis's convention, `d = binary32(2688 / amax)`, the one the 27B's
+encoder writes (`NVFP4_MAXABS_DIVISOR_RNE_V1`). The checkpoint stores `scale = amax / 2688`, so `d` is the scale's
+reciprocal, rounded to nearest. A binary32 whose mantissa is above about √2 is not the binary32 reciprocal of any
+binary32: for such a scale no divisor's reciprocal is the scale, and the nearest one's is one unit in the last place
+from it. Of the checkpoint's 20,480 weight scales 2,942 are such, and 9 of its 80 activation scales; for every other
+scale the divisor's reciprocal is the scale. The record and the file keep each scale beside its divisor, so a
+record, decoded with its scale, is the checkpoint's dequantized values exactly.
+
+**The container's objects.** In the text part, each layer's experts' range starts with four rank-0 FP32 objects
+(`contiguous-le-v1`): `layers.{L}.mlp.experts.gate_up_proj.input_scale_divisor`, `...gate_up_proj.input_scale`,
+`...down_proj.input_scale_divisor`, `...down_proj.input_scale`, the activation divisor and the scale it was made
+from, which the bind keeps on the host; then the layer's 512 records in the trellis file's order (§4), named as
+there, format `NVFP4`, layout `blockscale-k16-m128x4-expert-v1`. Identity: `model_id` `qwen4-35b-a3b`, `weights_id`
+`nvfp4-7d83fac-fp8rows-q4g32-849378c`; file `qwen4_35b_a3b_nvfp4.ignis`, its metadata's `smallest_card_gb` 32. The
+parts are the trellis file's (`text`, `ngram`, `mtp`, `vision`, `record`); `ngram`, `mtp` and `vision` keep their
+bytes and SHA-256 and are pinned to the new model's hash (ADR 0109); the record part keeps the trellis file's
+record and adds `record/experts.json`, the converter's.
+
+**The work tree** (`ignis_artifact::flash_next::nvfp4::convert`):
+
+```text
+work/
+  layers/LNN/experts.bin       the layer's records: expert 0..255, gate/up before down
+  layers/LNN/experts.idx       16 bytes a record: expert u16, projection u8 (0 gu, 1 dn), tag u8 (0x80),
+                               record bytes u32, offset in experts.bin u64
+  layers/LNN/input_scales.bin  gate/up's divisor and scale, then down's (FP32 little-endian, 16 bytes)
+  layers/LNN/oracle.json       the oracle's counts for the layer
+  layers/LNN/DONE              every other file's bytes and SHA-256, written last
+  converter.json               once every layer is done: the source (repository, revision, each shard's
+                               bytes and SHA-256), the geometry, the record layout, the oracle's totals
+```
+
+**The oracle.** Before a layer is marked done, its records are read back from `experts.bin` and the checkpoint's
+tensors read again: each record's codes and block scales are the checkpoint's bit for bit, its weight scale is the
+checkpoint's, its divisor is that scale's reciprocal rounded to nearest, and every element it decodes to is the
+element the checkpoint's tool dequantizes, BF16 bit for bit; the same holds of the activation divisors and scales.
+How each divisor's reciprocal stands to its scale is counted: the scale, no binary32's, or missed (none so far).
+
+**The commands.** `tools/qwen4-nvfp4-experts/fetch.py --dest <dir>` reads the hub's listing of the repository at the
+pinned revision first, and stops at any file the checkpoint does not publish; it downloads the eleven shards and the
+JSON files at the root only, holds each shard to its LFS SHA-256, and writes `ignis-source.json`. Then
+`ignis-artifact-experts convert --checkpoint <dir> --base qwen4_35b_a3b.ignis --work <work>` (at most 4 threads),
+`ignis-artifact-experts pack --base qwen4_35b_a3b.ignis --work <work> --weights-id <id> --date <day>
+--smallest-card 32 --out qwen4_35b_a3b_nvfp4.ignis`, which ends by `check`: it reads both files whole, and every
+object of the trellis file that is not a routed expert is in the new one, in the same part, with the same
+descriptor and the same SHA-256; every routed expert is the work tree's record; nothing else is there.

@@ -21,6 +21,11 @@
 use super::{FlashNextGeometry, Projection};
 use crate::{block_scale_geometry, fail, tensor_encoded_size, NumericFormat, Result, StorageLayout};
 
+pub mod checkpoint;
+pub mod convert;
+pub mod fixture;
+pub mod pack;
+
 /// An NVFP4 record's format code.
 pub const FORMAT: NumericFormat = NumericFormat::Nvfp4;
 

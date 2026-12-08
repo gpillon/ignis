@@ -1,0 +1,121 @@
+//! ignis-artifact-experts: Qwen4-35B-A3B's routed experts in NVFP4, from the
+//! published checkpoint (GitHub #845, `docs/formats/flash-next-layout.md`
+//! §15; the mechanics are `ignis_artifact::flash_next::nvfp4`).
+//!
+//! Usage:
+//!   ignis-artifact-experts convert --checkpoint <dir> --base <model.ignis> --work <dir> [--threads N]
+//!   ignis-artifact-experts pack --base <model.ignis> --work <dir> --weights-id <id> --date <YYYY-MM-DD>
+//!                               [--smallest-card <GB>] --out <model.ignis>
+//!   ignis-artifact-experts check --base <model.ignis> --work <dir> --file <model.ignis>
+//!
+//! `convert` reads the routed experts of the checkpoint in `<dir>` (its shards,
+//! their index and the source record its download left,
+//! `tools/qwen4-nvfp4-experts/fetch.py`), at the sizes of the trellis model
+//! `--base`, and writes them as NVFP4 records into the work tree, each layer
+//! checked by the oracle before it is marked done; a layer done already is
+//! kept. At most 4 threads (`--threads`, default 2). `pack` writes the trellis
+//! model again as one `.ignis` file, its routed experts the work tree's
+//! records and everything else as it is, then runs `check`, which reads both
+//! files whole: every object of the trellis file that is not a routed expert
+//! is in the new one with the same bytes, every routed expert is the work
+//! tree's record, and nothing else is there.
+//!
+//! Exit status: 0 when done, 1 on an error, 2 on a wrong command line.
+
+use std::path::PathBuf;
+
+use ignis_artifact::flash_next::nvfp4::convert::{convert, Convert};
+use ignis_artifact::flash_next::nvfp4::pack::{check, pack, Checked, Pack};
+use ignis_artifact::flash_next::FlashNextGeometry;
+use ignis_artifact::{ArtifactError, Reader};
+
+const USAGE: &str = "usage: ignis-artifact-experts convert --checkpoint <dir> --base <model.ignis> --work <dir> [--threads N]\n\
+                     \x20      ignis-artifact-experts pack --base <model.ignis> --work <dir> --weights-id <id> --date <YYYY-MM-DD> \
+                     [--smallest-card <GB>] --out <model.ignis>\n\
+                     \x20      ignis-artifact-experts check --base <model.ignis> --work <dir> --file <model.ignis>";
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let command = args.next().unwrap_or_else(|| usage_error("a command is missing"));
+    let known: &[&str] = match command.as_str() {
+        "convert" => &["--checkpoint", "--base", "--work", "--threads"],
+        "pack" => &["--base", "--work", "--weights-id", "--date", "--smallest-card", "--out"],
+        "check" => &["--base", "--work", "--file"],
+        other => usage_error(&format!("unknown command: {other}")),
+    };
+    let mut flags = std::collections::HashMap::new();
+    while let Some(flag) = args.next() {
+        if !known.contains(&flag.as_str()) {
+            usage_error(&format!("unknown argument of {command}: {flag}"));
+        }
+        let value = args.next().unwrap_or_else(|| usage_error(&format!("{flag} takes a value")));
+        flags.insert(flag, value);
+    }
+    let mut take = |flag: &str| flags.remove(flag);
+    let path = |value: Option<String>, flag: &str| PathBuf::from(value.unwrap_or_else(|| usage_error(&format!("{flag} is required"))));
+    let done = match command.as_str() {
+        "convert" => {
+            let options = Convert {
+                checkpoint: path(take("--checkpoint"), "--checkpoint"),
+                work: path(take("--work"), "--work"),
+                threads: take("--threads").map_or(2, |n| positive(Some(n), "--threads") as usize),
+            };
+            let base = path(take("--base"), "--base");
+            Reader::open(&base).and_then(|reader| FlashNextGeometry::of(&reader)).and_then(|geometry| {
+                let oracle = convert(&options, &geometry, &|line| eprintln!("{line}"))?;
+                println!("converted: {oracle:?}");
+                Ok(())
+            })
+        }
+        "pack" => {
+            let options = Pack {
+                base: path(take("--base"), "--base"),
+                work: path(take("--work"), "--work"),
+                weights_id: take("--weights-id").unwrap_or_else(|| usage_error("--weights-id is required")),
+                date: take("--date").unwrap_or_else(|| usage_error("--date is required: the day these weights are from")),
+                smallest_card_gb: take("--smallest-card").map(|n| positive(Some(n), "--smallest-card")),
+            };
+            let out = path(take("--out"), "--out");
+            pack(&options, &out, &mut |line| eprintln!("{line}"))
+                .and_then(|file| check(&options.base, &file, &options.work, &mut |line| eprintln!("{line}")).map(|checked| (file, checked)))
+                .map(|(file, checked)| {
+                    report(&checked);
+                    println!("finished {}", file.display());
+                })
+        }
+        "check" => {
+            let (base, work, file) = (path(take("--base"), "--base"), path(take("--work"), "--work"), path(take("--file"), "--file"));
+            check(&base, &file, &work, &mut |line| eprintln!("{line}")).map(|checked| report(&checked))
+        }
+        _ => unreachable!("the command was checked above"),
+    };
+    if let Err(error) = done {
+        let error: ArtifactError = error;
+        eprintln!("error: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn report(checked: &Checked) {
+    println!(
+        "kept {} objects ({} bytes) of the trellis file as they are, sha256 over their names and hashes {}; {} NVFP4 records; {} activation divisors and scales; parts {}",
+        checked.kept,
+        checked.kept_bytes,
+        checked.kept_sha256,
+        checked.records,
+        checked.scalars,
+        checked.parts.join(", ")
+    );
+}
+
+fn positive(value: Option<String>, flag: &str) -> u64 {
+    match value.and_then(|v| v.parse::<u64>().ok()) {
+        Some(n) if n > 0 => n,
+        _ => usage_error(&format!("{flag} takes a positive integer")),
+    }
+}
+
+fn usage_error(message: &str) -> ! {
+    eprintln!("{message}\n{USAGE}");
+    std::process::exit(2);
+}
