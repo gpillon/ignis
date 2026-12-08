@@ -77,14 +77,13 @@ fn a_catalog_of_two_expert_formats_is_refused_naming_both() {
     assert!(text.contains("trellis") && text.contains("nvfp4"), "{text}");
 }
 
-// ---- the plan line --------------------------------------------------------------
+// ---- the expert cache's pools -------------------------------------------------------
 
-/// The plan line a load prints, on `catalog`'s experts at a cache of half
-/// their bytes.
-fn plan_line(catalog: &ExpertCatalog) -> (ExpertCachePlan, String) {
+/// The expert cache a load plans on `catalog`'s experts at half their bytes.
+fn half_cache(catalog: &ExpertCatalog) -> ExpertCachePlan {
     let experts = catalog.layers() as usize * catalog.experts() as usize;
     let traffic = ExpertTraffic::new(catalog, (0..experts as u64).map(|i| 1 + i % 3).collect()).expect("traffic");
-    let plan = plan_expert_cache(&ExpertCacheRequest {
+    plan_expert_cache(&ExpertCacheRequest {
         budget_bytes: catalog.total_bytes() / 2,
         planned_bytes: 0,
         staging_ring_bytes: 0,
@@ -95,31 +94,24 @@ fn plan_line(catalog: &ExpertCatalog) -> (ExpertCachePlan, String) {
         traffic: &traffic,
         min_slots: 1,
     })
-    .expect("plan");
-    let line = plan.to_string();
-    (plan, line)
+    .expect("plan")
 }
 
 #[test]
-fn the_plan_line_names_an_nvfp4_load_s_two_classes_and_a_trellis_load_s_eight() {
-    let (plan, line) = plan_line(&nvfp4_catalog());
+fn the_cache_pools_an_nvfp4_load_s_two_classes_and_a_trellis_load_s_by_k() {
+    let plan = half_cache(&nvfp4_catalog());
     assert_eq!(plan.classes, ClassSet::Nvfp4);
-    let gate_up = plan.pools[0].slots;
-    let down = plan.pools[4].slots;
-    assert!(gate_up > 0 && down > 0, "{line}");
-    assert!(line.contains(&format!("; slots gate_up_nvfp4 {gate_up} down_nvfp4 {down}), ")), "{line}");
+    let slots = plan.capacity();
+    assert!(slots[0] > 0 && slots[4] > 0, "{slots:?}");
+    assert_eq!([slots[1], slots[2], slots[3], slots[5], slots[6], slots[7]], [0; 6], "NVFP4's two classes alone: {slots:?}");
 
     let k2 = vec![(KBits::K2, KBits::K2); 8];
     let trellis = ExpertCatalog::new(2, 4, k2, [200, 250, 300, 400, 100, 125, 150, 200]).expect("a trellis catalog");
-    let (plan, line) = plan_line(&trellis);
+    let plan = half_cache(&trellis);
     assert_eq!(plan.classes, ClassSet::Trellis);
-    let (gate_up, down) = (plan.pools[0].slots, plan.pools[4].slots);
-    assert!(
-        line.contains(&format!(
-            "; slots gate_up_k2 {gate_up} gate_up_k2_5 0 gate_up_k3 0 gate_up_k4 0 down_k2 {down} down_k2_5 0 down_k3 0 down_k4 0), "
-        )),
-        "{line}"
-    );
+    let slots = plan.capacity();
+    assert!(slots[0] > 0 && slots[4] > 0, "{slots:?}");
+    assert_eq!([slots[1], slots[2], slots[3], slots[5], slots[6], slots[7]], [0; 6], "K2's two classes alone: {slots:?}");
 }
 
 // ---- the slot table's tag and the kernel entries ------------------------------

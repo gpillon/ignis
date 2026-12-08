@@ -862,8 +862,8 @@ async fn cors_preflight() -> StatusCode {
 /// nothing its preflight did not allow. A browser there reads no response
 /// header outside the CORS safelist unless it is exposed: so the ones the
 /// server sets are, `ignis-stopped-by` (an answer its deadline cut, ADR
-/// 0058), `ignis-model-status` (`/v1/config`) and `Retry-After` (a full
-/// engine, a load, a switch).
+/// 0058), `ignis-model-status` and `ignis-model-adapted` (`/v1/config`) and
+/// `Retry-After` (a full engine, a load, a switch).
 async fn cors_headers(req: Request, next: Next) -> Response {
     let mut res = next.run(req).await;
     let headers = res.headers_mut();
@@ -878,7 +878,7 @@ async fn cors_headers(req: Request, next: Next) -> Response {
     );
     headers.insert(
         "Access-Control-Expose-Headers",
-        HeaderValue::from_static("ignis-stopped-by, ignis-model-status, Retry-After"),
+        HeaderValue::from_static("ignis-stopped-by, ignis-model-status, ignis-model-adapted, Retry-After"),
     );
     res
 }

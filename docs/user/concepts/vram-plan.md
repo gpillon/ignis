@@ -129,7 +129,11 @@ the **prefill staging** ring and the residency tables. The ring's
 bytes serve the expert cache too while no prefill runs, and go back before the
 next prefill or image encode: one line, used twice
 ([the staging ring lent](../configuration/vram-and-kv-pool.md#the-staging-ring-lent-to-the-expert-cache)).
-Qwen4-35B-A3B has the same lines. A set of experts that fits whole
+Qwen4-35B-A3B has the same lines. From 0.12.0 the start's
+`ignis.runtime.flash_next_plan` line also names the experts' format,
+`expert_format` (`trellis` or `nvfp4`, as the file stores them), and the bytes
+they all take in it, `expert_bytes`, beside `expert_cache_bytes`, what of them
+the card holds. A set of experts that fits whole
 is kept whole in VRAM however small it is: the 12 GiB floor holds only for a
 cache that leaves some of them in host RAM. Its
 [DFlash2 drafter](speculative-decoding.md#qwen4-35b-a3bs-two-drafters), when you

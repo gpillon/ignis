@@ -15,7 +15,9 @@ use crate::residency::ClassSet;
 
 /// The tag of an NVFP4 record's slot (`IGNIS_MOE_SLOT_NVFP4`): outside every
 /// trellis `2 K`, so a trellis kernel never reads such a record as its own.
-pub const NVFP4_SLOT_TAG: u8 = 0x80;
+/// The tag the converter's work tree gives such a record
+/// ([`nvfp4::TAG`](ignis_artifact::flash_next::nvfp4::TAG)), its one value.
+pub const NVFP4_SLOT_TAG: u8 = ignis_artifact::flash_next::nvfp4::TAG;
 
 /// The tag a slot holding a record of `format` carries: `2 K` for trellis
 /// (4, 5, 6, 8), [`NVFP4_SLOT_TAG`] for NVFP4.
@@ -37,9 +39,10 @@ pub fn format_of_tag(tag: u8) -> Option<ExpertFormat> {
 /// The expert kernel entries a slot table runs on (`IGNIS_MOE_FORMAT_*`,
 /// `ignis_model_load_options`' `expert_format` and `mtp_expert_format`):
 /// trellis, at every K, on `ignis_moe_experts_decode` and `_prefill`; NVFP4
-/// on `ignis_moe_nvfp4_experts_decode` and `_prefill` (GitHub #847), which
-/// the leaf compiles for Qwen4-35B-A3B's routed experts on Blackwell and
-/// refuses at load anywhere else, by name.
+/// on `ignis_moe_nvfp4_experts_decode_mma` (GitHub #849) and
+/// `ignis_moe_nvfp4_experts_prefill_mma` (GitHub #848), held to #847's
+/// reference kernels, which the leaf compiles for Qwen4-35B-A3B's routed
+/// experts on Blackwell and refuses at load anywhere else, by name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpertKernels {
     Trellis,

@@ -547,30 +547,9 @@ pub struct ExpertCachePlan {
     /// The cache is below the request's floor, planned only because the
     /// operator allowed it (`--vram-allow-expert-cache-below-floor`).
     pub below_floor: bool,
-    /// The catalog's classes, which the plan line names.
+    /// The catalog's classes, which the load's per-class lines name
+    /// (`ignis.runtime.flash_next_pinned_experts`).
     pub classes: ClassSet,
-}
-
-impl std::fmt::Display for ExpertCachePlan {
-    /// The plan lines as the load prints them, the cache beside its expected
-    /// hit rate.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "expert_cache {} bytes (expected hit rate {:.1}% from calibration rates alone, \
-             before locality; slots",
-            self.cache_bytes,
-            self.expected_hit_rate * 100.0
-        )?;
-        for &class in self.classes.classes() {
-            write!(f, " {} {}", class.as_str(), self.pools[class.index()].slots)?;
-        }
-        write!(
-            f,
-            "), prefill_staging {} bytes, residency_tables {} bytes",
-            self.staging_ring_bytes, self.table_bytes
-        )
-    }
 }
 
 impl ExpertCachePlan {

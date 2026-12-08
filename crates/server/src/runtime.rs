@@ -1199,6 +1199,23 @@ pub struct DrafterBytes {
     pub window: u64,
 }
 
+/// The routed experts a Flash-Next program's VRAM plan names (#842, story
+/// 23): their expert format, read from the file, and the bytes every one of
+/// them takes in it, which the plan holds whole in VRAM or streams through
+/// its expert cache (`expert_cache_bytes`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlannedExperts {
+    pub format: ignis_core::residency::ClassSet,
+    pub bytes: u64,
+}
+
+impl PlannedExperts {
+    /// `catalog`'s experts: its one format and their total bytes.
+    pub fn of(catalog: &ignis_core::residency::ExpertCatalog) -> Self {
+        Self { format: catalog.class_set(), bytes: catalog.total_bytes() }
+    }
+}
+
 /// The `speculation` a Flash-Next load's plan names (GitHub #815): `off`, or
 /// the drafter, its draft tokens, the row budget and the window a round of
 /// each lane count of the load verifies at, 0 where it steps aside to a
@@ -1239,10 +1256,12 @@ pub fn flash_next_speculation_text(speculation: Option<ignis_core::speculation::
 /// ([`DrafterBytes`], and the plan's `drafter_round` line). #843 (ADR
 /// 0063): the context the load lowered to hold every expert, in `adapted`
 /// as `ignis.runtime.vram_plan` spells it; empty when it adapted nothing.
+/// #842 (story 23): the routed experts' format and their bytes in it
+/// ([`PlannedExperts`]), `expert_format` and `expert_bytes`.
 #[allow(clippy::too_many_arguments)]
 pub fn log_flash_next_plan(
     family: ignis_core::compute::ModelFamily, plan: &ignis_core::VramPlan, expected_hit_rate: f64, lanes: u32, speculation: &str,
-    drafter: DrafterBytes, start: ignis_runtime::PlanStart, vision: Option<ignis_core::Vision>,
+    drafter: DrafterBytes, experts: PlannedExperts, start: ignis_runtime::PlanStart, vision: Option<ignis_core::Vision>,
     adapted: &[crate::adaptation::AdaptStep],
 ) {
     let lines = plan.lines;
@@ -1264,6 +1283,8 @@ pub fn log_flash_next_plan(
         retained_device_bytes = lines.retained_slots,
         residency_fixed_bytes = plan.residency_bytes,
         prefill_staging_bytes = plan.staging_ring_bytes,
+        expert_format = experts.format.as_str(),
+        expert_bytes = experts.bytes,
         expert_cache_bytes = plan.expert_cache_bytes,
         expected_hit_rate,
         oversubscribed = plan.oversubscribed,
@@ -2194,7 +2215,10 @@ pub(crate) fn flash_next_load(
     log_vram_warnings(&vram);
     warn_expert_cache_below_floor(&plan_split, EXPERT_CACHE_FLOOR_BYTES);
     let speculation_text = flash_next_speculation_text(speculation, lanes);
-    log_flash_next_plan(family, &vram, plan_split.expected_hit_rate, lanes, &speculation_text, drafter_bytes, start, shape.vision, &adapted);
+    log_flash_next_plan(
+        family, &vram, plan_split.expected_hit_rate, lanes, &speculation_text, drafter_bytes, PlannedExperts::of(&cat), start,
+        shape.vision, &adapted,
+    );
     options.kv_pool_pages = Some(vram.kv_page_count);
     options.expert_cache_bytes = vram.expert_cache_bytes;
     // GitHub #329 item 12: the load's pools and pinned hot set, from the call
@@ -3159,14 +3183,17 @@ mod tests {
 
     /// #843: state saved under the context a profile gave, resumed under the
     /// one an expert model's load lowered it to. No retained slot, KV-RAM
-    /// entry or KV-disk file outlives the load that wrote it, so the file a
-    /// later load meets is the one place the two contexts can meet: its
-    /// identity names no context, and the rotary table only where the
-    /// context moves it. Qwen4-35B-A3B's table stays at any context the
-    /// ladder plans, so the file is read; Flash-Next's moves, so the file is
-    /// refused by name. Either way a conversation longer than the lowered
-    /// context is refused at submission by the limit the scheduler is given,
-    /// the lowered one (`SubmitError::ContextExceeded`).
+    /// entry or KV-disk file outlives the load that wrote it, so a KV-disk
+    /// file put in a later load's directory is the one place the two contexts
+    /// could meet: its identity names no context, and the rotary table only
+    /// where the context moves it, which is what these shapes give it.
+    /// Qwen4-35B-A3B's table stays at any context the ladder plans, so the
+    /// file is read; Flash-Next's moves, so the file is refused by name
+    /// (the save and the resume through real files:
+    /// `kv_disk_transfers::a_file_saved_at_the_profiles_context_is_read_or_refused_by_name_at_an_adapted_one`
+    /// in ignis-runtime's CPU suite). Either way a conversation longer than
+    /// the lowered context is refused at submission by the limit the
+    /// scheduler is given, the lowered one (`SubmitError::ContextExceeded`).
     #[test]
     fn state_saved_at_the_profiles_context_is_read_or_refused_by_name_at_an_adapted_one() {
         use ignis_core::compute::ModelFamily::{FlashNext, Qwen4_35bA3b};
@@ -3985,12 +4012,16 @@ mod tests {
             context: ignis_runtime::ContextCharge { bytes: CONTEXT, source: ignis_runtime::ContextSource::Measured },
         };
         use ignis_core::compute::ModelFamily;
-        let event_of_adapted = |family: ModelFamily, plan: &ignis_core::VramPlan, adapted: &[crate::adaptation::AdaptStep]| {
+        use ignis_core::residency::ClassSet;
+        let event_of_load = |family: ModelFamily,
+                             plan: &ignis_core::VramPlan,
+                             adapted: &[crate::adaptation::AdaptStep],
+                             experts: PlannedExperts| {
             use tracing_subscriber::layer::SubscriberExt;
             let sink = std::sync::Arc::new(ignis_logging::MemorySink::new());
             let subscriber = tracing_subscriber::registry().with(ignis_logging::JsonLayer::new(sink.clone()));
             tracing::subscriber::with_default(subscriber, || {
-                log_flash_next_plan(family, plan, 0.5, 3, "off", DrafterBytes::default(), start, None, adapted)
+                log_flash_next_plan(family, plan, 0.5, 3, "off", DrafterBytes::default(), experts, start, None, adapted)
             });
             let records: Vec<serde_json::Value> =
                 sink.lines().iter().map(|line| serde_json::from_str(line).expect("json")).collect();
@@ -4001,10 +4032,18 @@ mod tests {
                 event.get(name).or_else(|| event["attributes"].get(name)).cloned().unwrap_or_else(|| panic!("no `{name}` in {event}"))
             }
         };
+        // Flash-Next's 37 GiB of trellis experts, streamed.
+        let trellis = PlannedExperts { format: ClassSet::Trellis, bytes: 37 << 30 };
+        let event_of_adapted = |family: ModelFamily, plan: &ignis_core::VramPlan, adapted: &[crate::adaptation::AdaptStep]| {
+            event_of_load(family, plan, adapted, trellis)
+        };
         let event_of = |family: ModelFamily, plan: &ignis_core::VramPlan| event_of_adapted(family, plan, &[]);
         let plan = plan_at(31 << 30);
         let field = event_of(ModelFamily::FlashNext, &plan);
         assert_eq!(field("adapted"), "", "a load that adapted nothing says so");
+        // #842 (story 23): the experts' format, and their bytes beside the
+        // cache that streams them.
+        assert_eq!((field("expert_format"), field("expert_bytes")), ("trellis".into(), (37u64 << 30).into()));
         assert_eq!((field("model"), field("body")), ("qwen3.8-flash-next".into(), "flash-next vram plan".into()));
         assert_eq!(field("kv_pool_policy"), "offloaded");
         assert_eq!(field("kv_pool_pages"), 8_192);
@@ -4050,6 +4089,13 @@ mod tests {
         };
         let field = event_of_adapted(ModelFamily::Qwen4_35bA3b, &plan_of(11 << 30, 31 << 30), &[lowered]);
         assert_eq!(field("adapted"), "max_context 1048576 -> 917504 (adapt_context_step 65536, every expert in VRAM)");
+
+        // #842 (story 23): NVFP4 experts by their name, every one of them in
+        // the cache.
+        let nvfp4 = PlannedExperts { format: ClassSet::Nvfp4, bytes: 11 << 30 };
+        let field = event_of_load(ModelFamily::Qwen4_35bA3b, &plan_of(11 << 30, 31 << 30), &[], nvfp4);
+        assert_eq!((field("expert_format"), field("expert_bytes")), ("nvfp4".into(), (11u64 << 30).into()));
+        assert_eq!(field("expert_cache_bytes"), field("expert_bytes"));
     }
 
     /// GitHub #815: the start says which drafter runs and what it takes: its
@@ -4104,7 +4150,8 @@ mod tests {
         let text = flash_next_speculation_text(dflash2, 3);
         let drafter = DrafterBytes { weights: 223_000_000, window: 10 << 20 };
         tracing::subscriber::with_default(subscriber, || {
-            log_flash_next_plan(ignis_core::compute::ModelFamily::Qwen4_35bA3b, &plan, 1.0, 3, &text, drafter, start, None, &[])
+            let experts = PlannedExperts { format: ignis_core::residency::ClassSet::Trellis, bytes: 11 << 30 };
+            log_flash_next_plan(ignis_core::compute::ModelFamily::Qwen4_35bA3b, &plan, 1.0, 3, &text, drafter, experts, start, None, &[])
         });
         let event: serde_json::Value = serde_json::from_str(&sink.lines()[0]).expect("json");
         let field = |name: &str| event["attributes"][name].clone();

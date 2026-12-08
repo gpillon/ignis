@@ -190,14 +190,14 @@ async fn a_completion_with_a_stop_sequence_its_deadline_cut_answers_what_it_gene
 /// A browser on another origin reads a response header outside the CORS
 /// safelist only when the server exposes it: the one naming the deadline
 /// that cut an answer, `Retry-After` on a full engine or a load, and the
-/// model's status on `/v1/config`.
+/// model's status and its load's adaptations on `/v1/config`.
 #[tokio::test]
 async fn a_browser_on_another_origin_can_read_why_an_answer_stopped() {
     let rig = rig(&[], 0, |server| server);
     let response = rig.app.clone().oneshot(Request::builder().uri("/v1/models").body(Body::empty()).unwrap()).await.unwrap();
     let exposed = response.headers()["access-control-expose-headers"].to_str().unwrap().to_owned();
     let exposed: Vec<String> = exposed.split(',').map(|header| header.trim().to_ascii_lowercase()).collect();
-    for header in ["ignis-stopped-by", "retry-after", "ignis-model-status"] {
+    for header in ["ignis-stopped-by", "retry-after", "ignis-model-status", "ignis-model-adapted"] {
         assert!(exposed.iter().any(|exposed| exposed == header), "{header} in {exposed:?}");
     }
 }

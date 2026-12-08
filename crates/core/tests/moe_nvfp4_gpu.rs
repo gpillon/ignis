@@ -29,7 +29,7 @@ const HIDDEN: usize = 2048;
 const INTER: usize = 512;
 const TOP_K: usize = 8;
 const EXPERTS: usize = 256;
-const SLOT_NVFP4: u32 = 0x80;
+const SLOT_NVFP4: u32 = ignis_core::expert_format::NVFP4_SLOT_TAG as u32;
 /// A divisor no weight scale of these records is the reciprocal of.
 const UNRELATED_DIVISOR: f32 = 777.0;
 
