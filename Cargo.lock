@@ -1220,7 +1220,7 @@ dependencies = [
 
 [[package]]
 name = "ignis-gpu-plan"
-version = "0.11.3-beta.1"
+version = "0.11.3"
 
 [[package]]
 name = "ignis-grammar"
