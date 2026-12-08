@@ -77,6 +77,11 @@ pub struct ActiveModel {
     /// none, as on every load but the 27B's. `GET /v1/models` reports it
     /// beside the context the load runs (#340).
     pub adapted: String,
+    /// What an expert model's load made of its context (#861): the context
+    /// configured and kept, `vram.context_priority` and what it was ignored
+    /// beside, the experts left off the card. `GET /v1/config` names it as
+    /// its `plan`; `None` on every other load.
+    pub expert_context: Option<crate::adaptation::ExpertContext>,
     /// The model thread's handle (GitHub #71), kept so a switch can join it:
     /// joining is what proves the old scheduler — and with it every GPU
     /// buffer and the process-wide pinned KV-RAM arena its leaf owns — was
@@ -143,6 +148,7 @@ impl ActiveModel {
             media: None,
             source: None,
             adapted: String::new(),
+            expert_context: None,
             driver: Arc::default(),
         }
     }
@@ -162,6 +168,7 @@ impl ActiveModel {
             media: None,
             source: None,
             adapted: String::new(),
+            expert_context: None,
             driver: Arc::default(),
         }
     }
@@ -259,6 +266,13 @@ impl ActiveModel {
     /// Record the adaptations the load took (see [`ActiveModel::adapted`]).
     pub fn with_adapted(mut self, adapted: String) -> Self {
         self.adapted = adapted;
+        self
+    }
+
+    /// Record what an expert model's load made of its context (see
+    /// [`ActiveModel::expert_context`]).
+    pub fn with_expert_context(mut self, expert_context: Option<crate::adaptation::ExpertContext>) -> Self {
+        self.expert_context = expert_context;
         self
     }
 

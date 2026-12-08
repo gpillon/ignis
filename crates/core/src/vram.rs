@@ -546,15 +546,7 @@ pub fn plan_vram(request: &VramRequest<'_>) -> Result<VramPlan, VramPlanError> {
     };
 
     let page_bytes = request.kv_page_bytes;
-    // ADR 0030's floor, on both models since ADR 0045: one `--model-max-context`
-    // sequence and a page per retained slot -- and, on the 27B's MTP pool, the
-    // pages admission keeps back for the holders' copies (GitHub #623), so the
-    // ledger still holds that sequence beside the retained slots.
-    let min_pages = request
-        .max_context_tokens
-        .div_ceil(KV_PAGE_TOKENS)
-        .saturating_add(request.retained_slots)
-        .saturating_add(request.holder_pages);
+    let min_pages = floor_pages(request);
     let fixed = request.lines.total();
     let arena = request.kv_arena_bytes;
 
@@ -582,13 +574,7 @@ pub fn plan_vram(request: &VramRequest<'_>) -> Result<VramPlan, VramPlanError> {
     let (policy, staging_ring_bytes, table_bytes, experts_bytes, offloaded_pages) = match request.residency {
         Residency::Resident => (KvPoolPolicy::Resident, 0, 0, 0, None),
         Residency::Experts(experts) => {
-            let pool = arena(named_pages.unwrap_or(min_pages));
-            let resident = fixed
-                .saturating_add(experts.table_bytes)
-                .saturating_add(experts.expert_pool_bytes)
-                .saturating_add(pool)
-                <= budget;
-            if resident {
+            if resident_bytes(request, &experts) <= budget {
                 (KvPoolPolicy::Resident, 0, experts.table_bytes, experts.expert_pool_bytes, None)
             } else {
                 let pages = offloaded_default_pages(request.max_context_tokens, experts.decode_lanes, min_pages);
@@ -660,6 +646,47 @@ pub fn plan_vram(request: &VramRequest<'_>) -> Result<VramPlan, VramPlanError> {
         oversubscribed: total_bytes > free,
         warnings,
     })
+}
+
+/// ADR 0030's floor, on both models since ADR 0045: one `--model-max-context`
+/// sequence and a page per retained slot -- and, on the 27B's MTP pool, the
+/// pages admission keeps back for the holders' copies (GitHub #623), so the
+/// ledger still holds that sequence beside the retained slots.
+fn floor_pages(request: &VramRequest<'_>) -> u32 {
+    request
+        .max_context_tokens
+        .div_ceil(KV_PAGE_TOKENS)
+        .saturating_add(request.retained_slots)
+        .saturating_add(request.holder_pages)
+}
+
+/// What the resident branch holds (ADR 0045): every line, residency's
+/// tables, every expert projection and the pool a named size or the floor
+/// asks for. A budget that holds it is resident.
+fn resident_bytes(request: &VramRequest<'_>, experts: &ExpertResidency) -> u64 {
+    let pages = request.kv_pool.map_or_else(|| floor_pages(request), |pool| pool.pages(request.kv_page_bytes));
+    request
+        .lines
+        .total()
+        .saturating_add(experts.table_bytes)
+        .saturating_add(experts.expert_pool_bytes)
+        .saturating_add((request.kv_arena_bytes)(pages))
+}
+
+/// The **shortfall** (#861, ADR 0063): the bytes by which every expert and
+/// one full sequence -- the resident branch's bytes -- pass the budget, which
+/// `vram.context_priority` splits between the context and the experts. 0
+/// where they fit, and on a load whose every weight is a line. Read against
+/// the budget as named or derived, whether or not the plan then refuses it.
+pub fn expert_shortfall(request: &VramRequest<'_>) -> u64 {
+    let Residency::Experts(experts) = request.residency else {
+        return 0;
+    };
+    let budget = match request.mode {
+        VramMode::Derived { headroom_bytes } => request.free_at_start_bytes.saturating_sub(headroom_bytes),
+        VramMode::Explicit { budget_bytes, .. } => budget_bytes,
+    };
+    resident_bytes(request, &experts).saturating_sub(budget)
 }
 
 /// The offloaded pool's default pages (ADR 0045): 524,288 tokens, capped at
@@ -1097,6 +1124,7 @@ mod tests {
         let below = plan_vram(&flash_next_at(threshold - 1, 3)).expect("fits");
         assert_eq!(below.kv_pool_policy, KvPoolPolicy::Offloaded);
         assert_eq!(below.kv_page_count, 8_192);
+        assert_eq!((expert_shortfall(&flash_next_at(threshold, 3)), expert_shortfall(&flash_next_at(threshold - 1, 3))), (0, 1));
 
         // A 96 GB card: the pool takes the rest, to the page.
         let card = 96_000_000_000;
@@ -1107,6 +1135,40 @@ mod tests {
         assert_eq!(plan.total_bytes, held + plan.kv_pool_bytes);
         assert!(plan.total_bytes <= card);
         assert!(held + fn_arena(plan.kv_page_count + 1) > card);
+    }
+
+    /// #861: the **shortfall** a context priority splits is what every
+    /// expert and one full sequence pass the budget by -- the resident
+    /// branch's bytes, every line, residency's tables, every expert and the
+    /// floor's pool, or a named pool's -- and none where they fit or on a
+    /// load whose every weight is a line. It is read against the budget
+    /// whatever its source: free memory less the headroom, or an explicit
+    /// figure above what is free, which the plan alone refuses.
+    #[test]
+    fn the_expert_shortfall_is_what_every_expert_and_one_sequence_pass_the_budget_by() {
+        // The 5090 finding's load: ~15.06 GB short of holding every expert.
+        assert_eq!(expert_shortfall(&flash_next(3)), 15_057_495_539);
+        assert_eq!(expert_shortfall(&flash_next_at(96_000_000_000, 3)), 0, "a 96 GB card holds them");
+
+        let threshold = fn_lines().total() + FN_TABLES + FN_EXPERTS + fn_arena(FN_FLOOR);
+        let derived = |free: u64| VramRequest {
+            mode: VramMode::Derived { headroom_bytes: GIB },
+            free_at_start_bytes: free,
+            ..flash_next(3)
+        };
+        assert_eq!(expert_shortfall(&derived(threshold + GIB)), 0);
+        assert_eq!(expert_shortfall(&derived(threshold + GIB - 5)), 5, "the headroom is no room");
+        let above_free = VramRequest { free_at_start_bytes: 0, ..flash_next_at(threshold - 7, 3) };
+        assert_eq!(expert_shortfall(&above_free), 7, "the budget named, not what is free");
+        assert!(matches!(plan_vram(&above_free), Err(VramPlanError::BudgetAboveFree { .. })));
+
+        // A named pool replaces the floor's: 1,000 pages more, that much
+        // more short.
+        let named = VramRequest { kv_pool: Some(KvPoolSize::Tokens(u64::from(FN_FLOOR + 1_000) * 64)), ..flash_next_at(threshold, 3) };
+        assert_eq!(expert_shortfall(&named), 1_000 * FN_PAGE_BYTES);
+
+        let whole = VramRequest { residency: Residency::Resident, ..flash_next_at(1, 3) };
+        assert_eq!(expert_shortfall(&whole), 0, "no expert to fall short of");
     }
 
     /// GitHub #878: the prompt chunk graphs' line is a line like any other.

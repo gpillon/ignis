@@ -248,6 +248,12 @@ pub const NONE_PROFILE: &str = "none";
 /// so it stays the drafter, at the default row budget of 8. DFlash2, where named,
 /// prices its rounds at those this build measured on the card (GitHub #890,
 /// `draft_round_costs: rtx5090`); the head keeps its column cost.
+/// Where every expert and one full sequence do not fit together, the context
+/// pays (`vram.context_priority` 0, #861, ADR 0063): Qwen4-35B-A3B's
+/// context goes down until its experts fit, so it runs at the speed of
+/// experts that never leave the card, the owner's call; Flash-Next's experts
+/// pay (100, the field's default, written out), since its context is the
+/// floor the owner asked for and no context holds its experts here.
 ///
 /// `rtxpro6000` is the RTX PRO 6000 Blackwell series (Workstation, Max-Q,
 /// Server Edition: 96 GB each, sm_120, the 5090's architecture). Derived
@@ -278,8 +284,10 @@ pub const NONE_PROFILE: &str = "none";
 /// Qwen4-35B-A3B runs on `rtxpro6000` (spec #842) at the context it was
 /// trained to, 1,048,576 tokens, 8 decode lanes, its MTP head at 2 drafts, a
 /// 2,048-token prompt chunk as on the 5090, and its vision tower on the device
-/// as every model's is there. Derived from the 5090's values; no card of the
-/// class has measured them.
+/// as every model's is there, and the context pays where its experts do not
+/// fit beside it (`vram.context_priority` 0), Flash-Next's experts (100), as
+/// on the 5090. Derived from the 5090's values; no card of the class has
+/// measured them.
 ///
 /// `rtx-16gb` is the 16 GB class (ADR 0063, ADR 0064; named `rtx50-16gb` until
 /// GitHub #476, a name [`canonical`] still accepts): the RTX 5060 Ti 16 GB,
@@ -412,7 +420,8 @@ const BUILT_IN: &str = r#"{
             "headroom_bytes": "1536M",
             "pinned_expert_bytes": "2G",
             "qwen38": { "headroom_bytes": "1200M" },
-            "qwen435ba3b": { "pinned_expert_bytes": 0 }
+            "qwen38flashnext": { "context_priority": 100 },
+            "qwen435ba3b": { "pinned_expert_bytes": 0, "context_priority": 0 }
         },
         "model": {
             "qwen38": { "max_context": 1048576, "prefill_chunk": 2048 },
@@ -428,6 +437,10 @@ const BUILT_IN: &str = r#"{
         }
     },
     "rtxpro6000": {
+        "vram": {
+            "qwen38flashnext": { "context_priority": 100 },
+            "qwen435ba3b": { "context_priority": 0 }
+        },
         "model": {
             "qwen38": { "max_context": 1048576, "prefill_chunk": 2048 },
             "qwen38flashnext": { "max_context": 1048576, "prefill_chunk": 8192 },
@@ -781,6 +794,35 @@ mod tests {
         assert!(qwen.dropped.is_empty(), "passed over, not dropped: {:?}", qwen.dropped);
         let flash = resolve_settings(&sources, Some(ModelFamily::FlashNext), Fit::Start).unwrap();
         assert_eq!(flash.settings.vram.pinned_expert_bytes, 2 << 30);
+    }
+
+    /// #861: under `rtx5090` and `rtxpro6000` Qwen4-35B-A3B's context pays
+    /// where its experts do not fit beside it (`vram.context_priority` 0),
+    /// Flash-Next's experts do (100); the field's own default is 100, so a
+    /// start with no profile, or under one that names no priority, lowers
+    /// nothing. The 27B, which takes no priority, passes it over.
+    #[test]
+    fn the_32_and_96_gb_profiles_let_qwen4s_context_pay_and_flash_nexts_experts() {
+        use super::super::source::{resolve_settings, Fit, Sources};
+        use ignis_core::compute::ModelFamily;
+
+        let priority = field("vram", "context_priority").unwrap();
+        assert_eq!((priority.default)(), serde_json::Value::from(100));
+        let resolved = |profile: &str, family| {
+            let sources = Sources { profile: built_in().get(profile).cloned().unwrap_or_default(), ..Sources::default() };
+            let resolution = resolve_settings(&sources, Some(family), Fit::Start).unwrap();
+            assert!(resolution.dropped.is_empty(), "{profile} {family:?}: {:?}", resolution.dropped);
+            resolution.settings.vram.context_priority
+        };
+        for profile in ["rtx5090", "rtxpro6000"] {
+            assert_eq!(resolved(profile, ModelFamily::Qwen4_35bA3b), 0, "{profile}");
+            assert_eq!(resolved(profile, ModelFamily::FlashNext), 100, "{profile}");
+            assert_eq!(resolved(profile, ModelFamily::Qwen38_27b), 100, "{profile}");
+        }
+        for profile in ["rtx-12gb", "rtx-16gb", "rtx-24gb", "no profile"] {
+            assert_eq!(resolved(profile, ModelFamily::Qwen4_35bA3b), 100, "{profile}");
+            assert_eq!(resolved(profile, ModelFamily::FlashNext), 100, "{profile}");
+        }
     }
 
     /// GitHub #336: the decode lanes are both models' field, so a profile

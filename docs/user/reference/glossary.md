@@ -21,9 +21,9 @@ how many tokens a speculative round yields. See
 defaults gave until its VRAM plan fits: the drafter's head, then the context
 in steps (65,536 tokens; 16,384 under `rtx-12gb`), then the decode lanes. An
 expert model's load (Qwen4-35B-A3B, Flash-Next) lowers such a context alone,
-by the same steps, to the largest at which every expert fits on the card. A
-value you name never adapts, and the plan event's `adapted` lists every step
-taken. See [profiles](../concepts/profiles.md#when-a-profile-does-not-fit).
+by the same steps, as far as its *context priority* says. A value you name
+never adapts, and the plan event's `adapted` lists every step taken. See
+[profiles](../concepts/profiles.md#when-a-profile-does-not-fit).
 
 **Admission.** The step where the server decides whether a request runs, on which
 lane and in what rank, checking the KV pool and looking for retained state. See
@@ -82,6 +82,14 @@ the accepted drafts, between 1 and the draft count plus one. The first round
 after a prompt sends only its accepted drafts: its anchor is the first token,
 which left with the prefill. See
 [speculative decoding](../concepts/speculative-decoding.md).
+
+**Context priority.** `vram.context_priority`, 0 to 100: on Qwen4-35B-A3B
+and Flash-Next, whether the context or the experts give way when every expert
+and one full sequence do not fit on the card together. The context pays 100
+less it percent of the bytes missing, the experts the rest, streamed from host
+memory: at 0 the context goes down until every expert fits, at 100 it never
+moves. A context or a KV pool you set is never lowered. See
+[the VRAM plan](../concepts/vram-plan.md#context-or-experts).
 
 **Continuation.** The request a loop-guard rewind submits: the same input, extended
 by the reasoning kept before the cut and a nudge. See

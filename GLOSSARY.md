@@ -2132,10 +2132,10 @@ head to `full`, then the context down its **ladder**, then one decode lane (a
 load at one lane already, as under `rtx-12gb`, has no lane step). Only a plan
 refused below its minimum adapts; one that fits as configured changes nothing.
 An expert model's load (Flash-Next's program) adapts that context alone, by
-another criterion: down the same ladder to the largest context at which every
-routed expert fits on the device beside one full sequence, where the
-configured one does not; where none does, the configured context is planned
-as before (#843).
+another criterion: where every routed expert and one full sequence do not fit
+the budget together, down the same ladder by the share of the shortfall its
+**context priority** gives the context, the experts paying the rest from host
+memory (#843, #861).
 
 **Ladder**:
 The contexts an adaptation plans, from the configured one down every multiple
@@ -2145,6 +2145,16 @@ the largest whose KV pool holds one full sequence and a spare reservation
 (`vram.adapt_spare_tokens`, 65,536) at more than one lane.
 _Avoid_: step (bare) for one of its rungs: an adaptation taken is an
 adaptation step.
+
+**Context priority**:
+`vram.context_priority`, 0 to 100: who pays an expert model's **shortfall**,
+the bytes by which every routed expert and one full sequence pass the VRAM
+budget at the context the profile or the default gave (ADR 0063). The context
+pays 100 less it percent, by the fewest **ladder** steps that save that share,
+never below one step; the experts pay the rest, offloaded to host memory. 0:
+the context goes down until every expert fits, or to its last step; 100: it is
+never lowered. Ignored beside a context or a KV pool the operator set.
+_Avoid_: context preference, expert priority.
 
 **Live change**:
 A `PATCH /v1/config` that touches only server-level values (timeouts, message
