@@ -45,7 +45,7 @@ them.
 | `crates/speech` | `ignis-speech`: the speech model's CPU executor (Qwen3-ASR), pure Rust: the GGUF reader, the quantized AVX2 kernels, the encoder and decoder graphs, the mel front end and the incremental transcription API; and `server_vad`'s voice activity detection, Silero VAD ported, its weights built in |
 | `crates/bench` | `ignis-bench`: the trace-replay harness, the canary suite, TTFT and gate measurements |
 | `crates/vendor` | The kernel-leaf vendoring tool, and the integrity check of the vendored subtree |
-| `crates/gpu-plan` | The GPU test profile's quick tier (from 0.11.3): which GPU tests a diff runs, from the manifest `mk/gpu-tests.txt`, and the check that every GPU test file is in it |
+| `crates/gpu-plan` | The GPU test profile's quick tier (from 0.12.0): which GPU tests a diff runs, from the manifest `mk/gpu-tests.txt`, and the check that every GPU test file is in it |
 | `kernel/` | The C++/CUDA kernel leaf (SM120a), with its own CTest op tests |
 | `web/` | The Playground (React, Vite, vitest), embedded in the server binary |
 | `docs/user/` | This guide; `docs/site/` builds it |
