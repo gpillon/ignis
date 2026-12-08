@@ -728,6 +728,14 @@ int main() {
         check(refused.find("the routed experts are in the expert format nvfp4, and the load names no activation "
                            "scales") != std::string::npos,
               "Qwen4-35B-A3B's NVFP4 experts without activation scales are refused by name: got \"" + refused + "\"");
+        // GitHub #847: with every layer's pair named, the load plans.
+        std::vector<float> scales(2 * qwen4.num_layers, 0.25F);
+        o.nvfp4_activation_scales = scales.data();
+        o.nvfp4_activation_scale_layers = qwen4.num_layers;
+        const int32_t named = ignis_model_plan_reservations(set.data(), set.size(), &qwen4, 8192, 1048576,
+                                                            IGNIS_KV_FORMAT_HQ_E8_2B, &o, &r);
+        check(named == 0, "Qwen4-35B-A3B's NVFP4 experts with every layer's activation scales plan: got \"" +
+                              std::string(named == 0 ? "(planned)" : ignis_model_last_error()) + "\"");
       }
       // GitHub #880: FP8 prompt activations plan a chunk's codes and scales at the widest input a
       // matrix that takes them reads (4,096: the GDN's and the attention's output projections)

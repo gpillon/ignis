@@ -2003,21 +2003,6 @@ mod tests {
         assert!(!artifact_in(&unset).exists(), "{}", artifact_in(&unset).display());
     }
 
-    /// GitHub #847: a directory that holds Qwen4-35B-A3B's NVFP4 file alone
-    /// is that model's, and one with the trellis container is the trellis
-    /// one's, the NVFP4 file beside it or not.
-    #[test]
-    fn a_directory_with_the_nvfp4_file_alone_is_qwen4s() {
-        let dir = std::env::temp_dir().join(format!("ignis-artifact-in-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(artifact_in(&dir), dir.join("qwen3_8_flash_next_trellis_a25-v2.ninfer"), "none there: Flash-Next's");
-        std::fs::write(dir.join("qwen4_35b_a3b_nvfp4.ignis"), b"").unwrap();
-        assert_eq!(artifact_in(&dir), dir.join("qwen4_35b_a3b_nvfp4.ignis"));
-        std::fs::write(dir.join("qwen4_35b_a3b_trellis_3p0-v2.ninfer"), b"").unwrap();
-        assert_eq!(artifact_in(&dir), dir.join("qwen4_35b_a3b_trellis_3p0-v2.ninfer"));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
     /// GitHub #847: the tests' switch takes trellis (or nothing) and nvfp4,
     /// and refuses anything else by its value.
     #[test]
@@ -2054,12 +2039,16 @@ mod tests {
     }
 
     /// GitHub #806: the GPU tests and examples take a model directory, which
-    /// may be Qwen4-35B-A3B's.
+    /// may be Qwen4-35B-A3B's -- GitHub #847: one that holds its NVFP4 file
+    /// alone too, and the trellis container where it holds both.
     #[test]
     fn a_model_directory_s_artifact_is_the_one_it_holds() {
         let dir = std::env::temp_dir().join(format!("ignis-artifact-in-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create the directory");
         assert_eq!(artifact_in(&dir), dir.join("qwen3_8_flash_next_trellis_a25-v2.ninfer"), "Flash-Next's, there or not");
+        let nvfp4 = dir.join("qwen4_35b_a3b_nvfp4.ignis");
+        std::fs::write(&nvfp4, []).expect("write");
+        assert_eq!(artifact_in(&dir), nvfp4);
         let qwen4 = dir.join("qwen4_35b_a3b_trellis_3p0-v2.ninfer");
         std::fs::write(&qwen4, []).expect("write");
         assert_eq!(artifact_in(&dir), qwen4);
