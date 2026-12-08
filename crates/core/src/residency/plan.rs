@@ -906,12 +906,32 @@ pub fn default_prefetch_budget() -> PrefetchBudget {
     PrefetchBudget { one_row_bytes: MEASURED_ONE_ROW_PREFETCH_BUDGET_BYTES, per_row_bytes: per_row }
 }
 
-/// The prefill staging ring: two layers, each as large as the heaviest
-/// layer's projections — the most one chunk can touch in a layer — so the
-/// layer being computed and the layer being filled never overflow it.
+/// The prefill staging ring of a residency that fixes nothing: two whole
+/// layers, each as large as the heaviest layer's projections. The most a ring
+/// is ([`staging_ring_bytes_outside`] with no fixed part), and what the VRAM
+/// plan places before the split is known ([`settle_staging_ring`]).
 pub fn prefill_staging_ring_bytes(catalog: &ExpertCatalog) -> u64 {
     let heaviest = (0..catalog.layers())
         .map(|layer| catalog.layer_bytes(layer))
+        .max()
+        .unwrap_or(0);
+    2 * heaviest
+}
+
+/// The prefill staging ring beside the fixed part `fixed` (GitHub #858): two
+/// halves, each as large as the heaviest layer's projections outside the
+/// fixed part -- the most one chunk can stage in a layer, since a fixed
+/// projection is always a hit and is never staged -- one for the layer being
+/// computed, one for the layer its lookahead fills. The LRU's projections
+/// count as non-resident: a chunk can evict them. The device refuses a smaller
+/// half (`ignis_residency_create`).
+pub fn staging_ring_bytes_outside(catalog: &ExpertCatalog, fixed: &PinnedExperts) -> u64 {
+    let mut fixed_in = vec![0u64; usize::from(catalog.layers())];
+    for &id in &fixed.projections {
+        fixed_in[usize::from(id.layer)] += catalog.bytes(id);
+    }
+    let heaviest = (0..catalog.layers())
+        .map(|layer| catalog.layer_bytes(layer) - fixed_in[usize::from(layer)])
         .max()
         .unwrap_or(0);
     2 * heaviest
@@ -941,11 +961,68 @@ pub fn offloaded_nvfp4_refusal(catalog: &ExpertCatalog, cache_bytes: u64) -> Res
 }
 
 /// The prefill staging ring a residency with an expert cache of
-/// `cache_bytes` reserves: none when the cache [`holds_every_expert`], since
-/// with no miss nothing stages (GitHub #329 item 2), else
-/// [`prefill_staging_ring_bytes`].
-pub fn staging_ring_bytes_for(catalog: &ExpertCatalog, cache_bytes: u64) -> u64 {
-    if holds_every_expert(catalog, cache_bytes) { 0 } else { prefill_staging_ring_bytes(catalog) }
+/// `cache_bytes` and the fixed part `fixed` reserves: none when the cache
+/// [`holds_every_expert`], since with no miss nothing stages (GitHub #329
+/// item 2), else two layers of the projections outside the fixed part
+/// ([`staging_ring_bytes_outside`], GitHub #858).
+pub fn staging_ring_bytes_for(catalog: &ExpertCatalog, cache_bytes: u64, fixed: &PinnedExperts) -> u64 {
+    if holds_every_expert(catalog, cache_bytes) { 0 } else { staging_ring_bytes_outside(catalog, fixed) }
+}
+
+/// The most passes [`settle_staging_ring`] makes: each moves the cache by
+/// what the ring gave back, and the fixed part's share of those bytes in the
+/// heaviest layer -- a layer's worth of an even spread -- is all the next
+/// ring gives back, so the bytes still moving shrink by about the layers'
+/// count a pass.
+pub const STAGING_RING_SETTLE_PASSES: usize = 8;
+
+/// The VRAM plan `vram` with its staging ring sized on the projections
+/// outside the fixed part (GitHub #858). The offloaded plan places today's
+/// ring, two whole layers ([`prefill_staging_ring_bytes`]); the expert cache
+/// and the ring then share what that leaves them, the **room**. `ring_at`
+/// is the ring a load whose expert cache holds the bytes it is given
+/// reserves -- its split's fixed part's ([`staging_ring_bytes_for`]) -- or
+/// `None` where that load is refused.
+///
+/// The cache takes what each ring gives back, and the ring follows the larger
+/// fixed part it then holds, for at most [`STAGING_RING_SETTLE_PASSES`]
+/// passes. Each pass's cache is larger and its ring no larger, so cache and
+/// ring never pass the room; the plan keeps the last pair, whose ring is the
+/// one the load reserves at that cache, so the plan, the load and the
+/// device's check name one ring. A pass whose ring would grow (the split
+/// moves a class's slots by its rounding) ends the walk, and the room the
+/// last ring gave back, if any, stays unplaced.
+/// A resident plan, which places no ring, a load refused at the plan's own
+/// cache, and a split that fixes nothing are the plan as it came.
+pub fn settle_staging_ring(vram: &crate::VramPlan, mut ring_at: impl FnMut(u64) -> Option<u64>) -> crate::VramPlan {
+    let placed = vram.staging_ring_bytes;
+    if placed == 0 {
+        return vram.clone();
+    }
+    let room = vram.expert_cache_bytes + placed;
+    let mut cache = vram.expert_cache_bytes;
+    let ring = match ring_at(cache) {
+        Some(ring) if ring < placed => ring,
+        _ => return vram.clone(),
+    };
+    let mut ring = ring;
+    for _ in 0..STAGING_RING_SETTLE_PASSES {
+        let wider = room - ring;
+        if wider == cache {
+            break;
+        }
+        match ring_at(wider) {
+            Some(next) if next <= ring => (cache, ring) = (wider, next),
+            _ => break,
+        }
+    }
+    let mut settled = vram.clone();
+    settled.staging_ring_bytes = ring;
+    settled.residency_bytes = vram.residency_bytes - placed + ring;
+    settled.expert_cache_bytes = cache;
+    settled.total_bytes = vram.total_bytes - placed - vram.expert_cache_bytes + ring + cache;
+    settled.oversubscribed = settled.total_bytes > settled.free_at_start_bytes;
+    settled
 }
 
 /// Per projection, what the leaf's residency keeps (`kernel/src/residency.cu`):

@@ -21,7 +21,9 @@
 //!   replayed with its favourite experts pinned, step for step against
 //!   `ResidencyModel::pin` (acceptance 4 on a recorded trace, with pins);
 //!   and again with the cache split into a fixed part and an LRU by the
-//!   LRU's bytes, as a load splits it (GitHub #857).
+//!   LRU's bytes, as a load splits it (GitHub #857). Both stage through a
+//!   ring of two layers of the projections outside the fixed part, as a
+//!   load sizes it (GitHub #858).
 //! - Rebalancing at production sizes: Flash-Next's geometry at its record
 //!   sizes over 256, classes of thousands of slots and more than 1024
 //!   extents, at the shipped period, ratio and floor, step for step against
@@ -44,10 +46,10 @@ use ignis_artifact::{CudaDevice, Device, DeviceBuffer};
 use ignis_core::gpu_profile;
 use ignis_core::residency::device::{self, DeviceReport, DeviceResidency, LendDesc, NO_BUDGET, RebalanceDesc, ResidencyDesc};
 use ignis_core::residency::{
-    ExpertCatalog, ExpertSplit, ExpertTraffic, KBits, KClass, LayerStep, Lend, LendCounts, LendSchedule,
-    LendingCounters, Phase, PolicyConfig, PrefetchBudget, ProjectionId, Projection, Rebalance, ResidencyMirror,
+    Admission, ExpertCatalog, ExpertSplit, ExpertTraffic, KBits, KClass, LayerStep, Lend, LendCounts, LendSchedule,
+    LendingCounters, Phase, PinnedExperts, PolicyConfig, PrefetchBudget, ProjectionId, Projection, Rebalance, ResidencyMirror,
     ResidencyModel, StepError, StepOutcome, default_prefetch_budget, fixed_part, min_slots_per_class,
-    residency_table_bytes,
+    residency_table_bytes, staging_ring_bytes_outside,
 };
 
 const TOP_K: usize = 10;
@@ -481,8 +483,10 @@ fn assert_counters_equal(gpu: &DeviceResidency, model: &ResidencyModel, at: &str
 #[test]
 #[ignore = "GPU: run under scripts/gpu-profile.ps1"]
 fn the_recorded_trace_replays_pinned_as_in_the_policy_model() {
-    if let Some((steps, pinned_hits)) = replay_recorded_trace_pinned(hand_pinned) {
-        println!("{steps} recorded steps with pinned keys equal on the device and in the policy model ({pinned_hits} pinned hits)");
+    if let Some((steps, pinned_hits, staged)) = replay_recorded_trace_pinned(hand_pinned) {
+        println!(
+            "{steps} recorded steps with pinned keys equal on the device and in the policy model ({pinned_hits} pinned hits, {staged} staged)"
+        );
     }
 }
 
@@ -490,12 +494,17 @@ fn the_recorded_trace_replays_pinned_as_in_the_policy_model() {
 /// split into a fixed part and an LRU as a load splits it by the LRU's bytes
 /// ([`fixed_part`]): half the pools for the LRU, the trace's own selections
 /// its calibration order, each class keeping half its slots. The device and
-/// the policy model count the same hits, misses and evictions.
+/// the policy model count the same hits, misses and evictions, and admit
+/// the same projections to the staging ring, prompt chunks and lookahead
+/// alike, the ring two layers of the projections outside the fixed part
+/// (GitHub #858).
 #[test]
 #[ignore = "GPU: run under scripts/gpu-profile.ps1"]
 fn the_recorded_trace_replays_its_fixed_part_and_lru_as_in_the_policy_model() {
-    if let Some((steps, pinned_hits)) = replay_recorded_trace_pinned(lru_split) {
-        println!("{steps} recorded steps with a fixed part and an LRU equal on the device and in the policy model ({pinned_hits} fixed hits)");
+    if let Some((steps, pinned_hits, staged)) = replay_recorded_trace_pinned(lru_split) {
+        println!(
+            "{steps} recorded steps with a fixed part and an LRU equal on the device and in the policy model ({pinned_hits} fixed hits, {staged} staged)"
+        );
     }
 }
 
@@ -617,8 +626,10 @@ fn read_recorded_trace() -> RecordedTrace {
 }
 
 /// The recorded trace through the device and the policy model with a pinned
-/// hot set: the steps run and the pinned keys they hit, or `None` on a skip.
-fn replay_recorded_trace_pinned(fix: fn(&RecordedTrace) -> Vec<ProjectionId>) -> Option<(usize, usize)> {
+/// hot set, staging through the ring a load reserves beside it (GitHub #858):
+/// the steps run, the pinned keys they hit and the projections they staged,
+/// or `None` on a skip.
+fn replay_recorded_trace_pinned(fix: fn(&RecordedTrace) -> Vec<ProjectionId>) -> Option<(usize, usize, usize)> {
     let mut dev = match CudaDevice::create(0) {
         Ok(d) => d,
         Err(e) => {
@@ -649,7 +660,13 @@ fn replay_recorded_trace_pinned(fix: fn(&RecordedTrace) -> Vec<ProjectionId>) ->
     assert_eq!(model.pin(&pinned), pinned.len());
     assert_eq!(model.pinned_counts(), taken);
     let (k2, offsets, pool_bytes) = device::packed_layout_without(catalog, |id| pinned.contains(&id));
+    // GitHub #858: half the ring two layers of the projections outside the
+    // pinned set make, as a load sizes it; the device refuses less, and traps
+    // on a stage past it.
+    let fixed = PinnedExperts { projections: pinned.clone(), per_class: taken, bytes: pinned.iter().map(|&id| catalog.bytes(id)).sum() };
+    let half = staging_ring_bytes_outside(catalog, &fixed) / 2;
     let heaviest = (0..catalog.layers()).map(|l| catalog.layer_bytes(l)).max().unwrap();
+    assert!(half < heaviest, "the pinned set takes part of the heaviest layer: {half} of {heaviest}");
     let max_rows = trace.steps.iter().map(|s| s.tokens.max(s.rows)).max().unwrap();
     let (one_row, per_row) = device::budget_words(trace.budget);
     let desc = ResidencyDesc {
@@ -663,7 +680,7 @@ fn replay_recorded_trace_pinned(fix: fn(&RecordedTrace) -> Vec<ProjectionId>) ->
         top_k: TOP_K as u32,
         prefetch_budget_one_row_bytes: one_row,
         prefetch_budget_per_row_bytes: per_row,
-        staging_half_bytes: heaviest,
+        staging_half_bytes: half,
         host_pool_bytes: pool_bytes,
         copy_blocks: 4,
         report: 1,
@@ -696,7 +713,7 @@ fn replay_recorded_trace_pinned(fix: fn(&RecordedTrace) -> Vec<ProjectionId>) ->
     let widest_ranking = trace.steps.iter().map(|s| s.rows * s.stride).max().unwrap();
     let ids_buf = dev.allocate((max_rows * TOP_K * 4) as u64).expect("ids");
     let look_buf = dev.allocate((widest_ranking.max(1) * 4) as u64).expect("lookahead");
-    let mut pinned_hits = 0;
+    let (mut pinned_hits, mut staged) = (0, 0);
     for (i, s) in trace.steps.iter().enumerate() {
         dev.copy_h2d(&ids_buf, 0, as_bytes(&s.ids)).expect("ids upload");
         if s.rows > 0 {
@@ -735,12 +752,17 @@ fn replay_recorded_trace_pinned(fix: fn(&RecordedTrace) -> Vec<ProjectionId>) ->
         let lane_refs: Vec<&[u16]> = lanes.iter().map(Vec::as_slice).collect();
         let step = if s.prefill { LayerStep::prefill(s.layer, &selected) } else { LayerStep::decode(s.layer, &selected) };
         let at = format!("recorded step {i} (layer {})", s.layer);
-        pinned_hits += assert_step_equal(&report, model.step(&step.lookahead(&lane_refs)), &pinned, &at);
+        let outcome = model.step(&step.lookahead(&lane_refs));
+        if let Ok(o) = &outcome {
+            staged += o.misses.iter().chain(&o.prefetches).filter(|&&(_, a)| a == Admission::Staging).count();
+        }
+        pinned_hits += assert_step_equal(&report, outcome, &pinned, &at);
         assert_eq!(gpu.slots_in_use().expect("occupancy"), model.occupancy(), "{at}: occupancy");
     }
     assert_counters_equal(&gpu, &model, "recorded trace");
     assert!(pinned_hits > 0, "the trace selected no pinned key: the replay proves nothing about pins");
-    Some((trace.steps.len(), pinned_hits))
+    assert!(staged > 0, "the trace staged nothing: the replay proves nothing about the ring");
+    Some((trace.steps.len(), pinned_hits, staged))
 }
 
 const LAYERS: u16 = 3;

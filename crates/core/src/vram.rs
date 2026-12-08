@@ -89,7 +89,9 @@ pub struct ExpertResidency {
     /// all ([`crate::residency::ExpertCatalog::total_bytes`]).
     pub expert_pool_bytes: u64,
     /// Residency's own VRAM lines: the prefill staging ring
-    /// ([`crate::residency::prefill_staging_ring_bytes`]), placed on the
+    /// ([`crate::residency::prefill_staging_ring_bytes`], two whole layers,
+    /// the most it is: the load then settles it on its fixed part,
+    /// [`crate::residency::settle_staging_ring`], GitHub #858), placed on the
     /// offloaded branch only -- a resident load's residency is device-only
     /// and never stages (ADR 0054, GitHub #329) -- and the tables
     /// ([`crate::residency::residency_table_bytes`]), placed on either.

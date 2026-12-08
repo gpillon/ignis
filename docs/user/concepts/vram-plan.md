@@ -126,7 +126,9 @@ leaves, refused below its 12 GiB floor, a fixed part and an LRU
 ([host RAM](../configuration/host-ram.md#host-ram-for-flash-next)); its split among the K classes
 follows the decode traffic inside the line,
 [the expert cache's split](../configuration/vram-and-kv-pool.md#the-expert-caches-split)),
-the **prefill staging** ring and the residency tables. The ring's
+the **prefill staging** ring and the residency tables. The ring holds two
+layers of the experts outside the fixed part, which never pass through it, so
+a larger fixed part leaves the cache the ring's difference. The ring's
 bytes serve the expert cache too while no prefill runs, and go back before the
 next prefill or image encode: one line, used twice
 ([the staging ring lent](../configuration/vram-and-kv-pool.md#the-staging-ring-lent-to-the-expert-cache)).

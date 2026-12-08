@@ -93,9 +93,9 @@ pub fn load(root: &Path) -> Study {
     load_sets(root, |set| set == "test")
 }
 
-/// `work/converter.json` and every `traces/<domain>/` whose manifest's set
-/// `keep` keeps.
-pub fn load_sets(root: &Path, keep: impl Fn(&str) -> bool) -> Study {
+/// `work/converter.json` alone: the model's experts and their calibration
+/// traffic, what a load's plan reads of them (GitHub #858).
+pub fn read_converter(root: &Path) -> (ExpertCatalog, ExpertTraffic) {
     let text = std::fs::read_to_string(root.join("work/converter.json")).expect("converter.json");
     let json: serde_json::Value = serde_json::from_str(&text).expect("json");
     let k_layers = json["k_map"]["layers"].as_array().expect("k_map");
@@ -126,6 +126,14 @@ pub fn load_sets(root: &Path, keep: impl Fn(&str) -> bool) -> Study {
         .flat_map(|l| l["counts"].as_array().expect("counts").iter().map(|c| c.as_u64().expect("count")))
         .collect();
     let traffic = ExpertTraffic::new(&catalog, counts).expect("expert_traffic covers the K map");
+    (catalog, traffic)
+}
+
+/// `work/converter.json` and every `traces/<domain>/` whose manifest's set
+/// `keep` keeps.
+pub fn load_sets(root: &Path, keep: impl Fn(&str) -> bool) -> Study {
+    let (catalog, traffic) = read_converter(root);
+    let layers = usize::from(catalog.layers());
 
     let mut chunks = Vec::new();
     let mut widths: Option<(usize, usize)> = None;

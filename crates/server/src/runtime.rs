@@ -2270,6 +2270,17 @@ pub(crate) fn flash_next_load(
     };
     let (kept, adapted) = ladder.into_plan();
     let FlashNextAtContext { shape, mut options, pool_plan, vram } = kept.map_err(|e| e.to_string())?;
+    // GitHub #858: the ring the plan placed is two whole layers, the most it
+    // is; the load's is two layers of the projections outside the fixed part
+    // its cache holds (`residency_pools`), so the plan gives the cache what
+    // that ring gives back, and names the ring the load reserves, before the
+    // context, the item bound and the cache's split read it. A resident plan
+    // places no ring, and a split that fixes nothing keeps the whole one.
+    let traffic = expert_traffic(artifact_path, &cat)?;
+    let vram = ignis_core::residency::settle_staging_ring(&vram, |expert_cache_bytes| {
+        let options = ignis_core::flash_next::EngineOptions { expert_cache_bytes, ..options.clone() };
+        residency_pools(&options, &cat, &traffic).ok().map(|pools| pools.cache.staging_ring_bytes)
+    });
     let mut expert_context = crate::adaptation::ExpertContext {
         configured: configured_context,
         kept: shape.max_context,
@@ -2320,7 +2331,6 @@ pub(crate) fn flash_next_load(
     // rows under MTP -- never. The plan's total holds the cache, so that
     // total is the budget the cache's share is read against, and the ring is
     // the one the plan placed (none on the resident branch).
-    let traffic = expert_traffic(artifact_path, &cat)?;
     // GitHub #857: the family's floor, unless the operator named one.
     let floor_bytes = shape.expert_cache_floor_for(family);
     let plan_split = plan_expert_cache(&plan_cache_request(

@@ -395,13 +395,15 @@ are cut into the recipient's slots. A **pinned expert** never moves.
 `ignis_expert_cache_transfers_total` counts them.
 
 **Expert staging ring**:
-The VRAM plan's `prefill_staging` line on an offloaded Flash-Next load: two
-layers' worth of expert projections that a prefill step's misses and its next
-layer's lookahead are staged through, and that a **media encode** takes as its
-room between forwards (ADR 0087). It holds nothing once a forward's last layer
-ran. Between prefills it is lent to the **expert cache** (**lending**); a
-prefill step or a ring take while it is lent is refused. A **device-only** load
-has none. _Avoid_: "staging buffer", "prefill cache".
+The VRAM plan's `prefill_staging` line on a load whose experts offload: two
+layers of the expert projections outside the **fixed part**, the heaviest such
+layer's twice, that a prefill step's misses and its next layer's lookahead are
+staged through, and that a **media encode** takes as its room between forwards
+(ADR 0087). A fixed projection is always a hit and never stages; an LRU one
+counts, since a chunk can evict it (ADR 0107). It holds nothing once a
+forward's last layer ran. Between prefills it is lent to the **expert cache**
+(**lending**); a prefill step or a ring take while it is lent is refused. A
+**device-only** load has none. _Avoid_: "staging buffer", "prefill cache".
 
 **Lending**:
 The **expert staging ring** held by the **expert cache** as more LRU slots of

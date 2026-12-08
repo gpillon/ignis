@@ -557,3 +557,58 @@ fn the_fixture_exercises_every_path_the_gpu_must_match() {
     );
     let _ = KClass::ALL;
 }
+
+/// GitHub #858: with a fixed part beside the LRU, what the policy model
+/// stages for one layer -- its prompt chunk's misses with no free slot, and
+/// what the previous layer's lookahead staged for it -- never passes half
+/// the ring two layers of the projections outside the fixed part make
+/// (`staging_ring_bytes_outside`), on the fixture's trace with its hottest
+/// experts fixed. A fixed projection is a hit and never stages; an LRU one
+/// can be evicted, and stages again. The device refuses a smaller half and
+/// traps on a stage past it (`expert_residency_gpu.rs` replays a recorded
+/// trace at this half).
+#[test]
+fn a_layer_never_stages_more_than_its_projections_outside_the_fixed_part() {
+    use ignis_core::residency::{ExpertTraffic, pin_hot_experts, staging_ring_bytes_outside};
+    let mut rng = Rng(301);
+    let catalog = catalog(&mut rng);
+    // The calibration traffic the warm start ranks by: the low experts hottest.
+    let counts = (0..usize::from(LAYERS) * usize::from(EXPERTS)).map(|i| (EXPERTS as usize - i % EXPERTS as usize) as u64).collect();
+    let traffic = ExpertTraffic::new(&catalog, counts).expect("traffic");
+    let fixed = pin_hot_experts(&catalog, &traffic, CAPACITY, 6, u64::MAX);
+    assert!(fixed.experts() >= 2 * usize::from(LAYERS), "{} experts fixed", fixed.experts());
+    let half = staging_ring_bytes_outside(&catalog, &fixed) / 2;
+    let whole = (0..LAYERS).map(|l| catalog.layer_bytes(l)).max().expect("layers");
+    assert!(half < whole, "the fixed part takes part of the heaviest layer: {half} of {whole}");
+    let mut model = ResidencyModel::new(
+        catalog.clone(),
+        PolicyConfig {
+            capacity: fixed.lru_capacity(CAPACITY),
+            prefetch_width: WIDTH,
+            prefill_prefetch_width: PREFILL_WIDTH,
+            prefetch_budget: Some(BUDGET),
+        },
+    );
+    assert_eq!(model.pin(&fixed.projections), fixed.projections.len());
+    let staged_bytes = |entries: &[(ProjectionId, Admission)]| -> u64 {
+        entries.iter().filter(|&&(_, a)| a == Admission::Staging).map(|&(id, _)| catalog.bytes(id)).sum()
+    };
+    // The next layer's bytes the last step's lookahead staged.
+    let (mut carried, mut most) = (None::<(u16, u64)>, 0u64);
+    for s in trace(&mut rng, 40, TOP_K) {
+        let selected: Vec<u16> = s.ids.iter().flatten().copied().collect();
+        let rows: Vec<Vec<u16>> =
+            s.lookahead.iter().map(|row| row.iter().filter(|&&e| e >= 0).map(|&e| e as u16).collect()).collect();
+        let lanes: Vec<&[u16]> = rows.iter().map(Vec::as_slice).collect();
+        let step = if s.prefill { LayerStep::prefill(s.layer, &selected) } else { LayerStep::decode(s.layer, &selected) };
+        let Ok(o) = model.step(&step.lookahead(&lanes)) else { continue };
+        assert!(o.misses.iter().chain(&o.prefetches).all(|(id, _)| !fixed.projections.contains(id)), "a fixed projection copied");
+        let held = carried.filter(|&(layer, _)| layer == s.layer).map_or(0, |(_, bytes)| bytes) + staged_bytes(&o.misses);
+        let ahead = staged_bytes(&o.prefetches);
+        assert!(held <= half && ahead <= half, "layer {}: {held} and {ahead} staged, a half of {half}", s.layer);
+        most = most.max(held).max(ahead);
+        carried = Some((s.layer + 1, ahead));
+    }
+    println!("at most {most} bytes staged for one layer, a half of {half}, a whole layer {whole}");
+    assert!(most > 0, "the trace stages nothing: it proves nothing about the ring");
+}

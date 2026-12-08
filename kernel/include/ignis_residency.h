@@ -161,8 +161,9 @@ struct ignis_residency_desc {
   uint64_t prefetch_budget_per_row_bytes; /* added per further row of a decode step's lookahead
                                            * (a lane, or a verify round's column); the sum
                                            * saturates to no budget (GitHub #306) */
-  uint64_t staging_half_bytes;  /* one half of the prefill staging ring (>= the heaviest layer;
-                                 * a multiple of 16); a device-only desc may name 0 */
+  uint64_t staging_half_bytes;  /* one half of the prefill staging ring (>= the heaviest layer's
+                                 * projections outside the pinned hot set, GitHub #858; a
+                                 * multiple of 16); a device-only desc may name 0 */
   uint64_t host_pool_bytes;     /* the pinned expert pool; 0: device-only (above) */
   uint32_t copy_blocks;         /* the copy kernel's grid; 0 = 16 */
   uint32_t report;              /* 1: keep each step's outcome for ignis_residency_last_report */

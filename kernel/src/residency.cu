@@ -1649,7 +1649,8 @@ int32_t ignis_residency_create(const ignis_residency_desc *desc, const uint8_t *
                     " is unaligned or outside the host pool");
       }
       ++per_class[c];
-      layer_bytes += bytes;
+      // GitHub #858: a pinned key is always a hit and never stages, so the ring holds the rest.
+      if (r->device_only || r->host_off[key] != IGNIS_RESIDENCY_NO_HOST_COPY) layer_bytes += bytes;
     }
     heaviest = std::max(heaviest, layer_bytes);
   }
@@ -1675,11 +1676,13 @@ int32_t ignis_residency_create(const ignis_residency_desc *desc, const uint8_t *
     r->pins += d.pinned[k];
   }
   if (!r->device_only && d.staging_half_bytes < heaviest) {
-    // A prefill can touch a whole layer; a smaller half could overflow mid-chunk. A device-only
-    // step never misses, so it never stages: there the ring may be 0, and none is allocated.
+    // A prefill can stage every projection of a layer outside the pinned hot set; a smaller half
+    // could overflow mid-chunk. A device-only step never misses, so it never stages: there the
+    // ring may be 0, and none is allocated.
     delete r;
     return fail("residency: staging_half_bytes " + std::to_string(d.staging_half_bytes) +
-                " is below the heaviest layer's " + std::to_string(heaviest));
+                " is below the heaviest layer's " + std::to_string(heaviest) +
+                " bytes outside the pinned hot set");
   }
   if (r->device_only) {
     // No host pool to miss from: every projection needs its slot.

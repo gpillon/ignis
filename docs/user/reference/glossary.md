@@ -429,8 +429,8 @@ can yield several tokens. See
 [speculative decoding](../concepts/speculative-decoding.md).
 
 **Staging ring.** The VRAM plan's `prefill_staging` line on Flash-Next when the
-experts stream from RAM: two layers' worth of experts a prefill's misses pass
-through, which an image encode also uses. It is lent to the expert
+experts stream from RAM: two layers of the experts outside the cache's fixed
+part, which a prefill's misses pass through and an image encode also uses. It is lent to the expert
 cache between prefills (lending). See
 [the staging ring lent](../configuration/vram-and-kv-pool.md#the-staging-ring-lent-to-the-expert-cache).
 

@@ -864,6 +864,40 @@ mod tests {
         }
     }
 
+    /// GitHub #858: the expert staging ring shrinks with the fixed part, and
+    /// an image's encode takes the prefill scratch and the ring; the item
+    /// bound grows with either (`ignis_vision_encode_placement`), so a
+    /// smaller ring lowers it only where the scratch alone does not hold the
+    /// image, and makes it 0 only where the scratch alone holds none. Every
+    /// built-in profile, and no profile, starts each expert model, vision on
+    /// as the profile gives it or as an operator turns it on, where the
+    /// scratch alone was measured to hold an image: Flash-Next at a chunk of
+    /// 1,024 tokens or more (5,320 under `host`, 6,543 under `device`; 16,384
+    /// at 8,192:
+    /// `docs/findings/2026-11-10-flash-next-images-checked-without-the-bf16-checkpoint.md`),
+    /// Qwen4-35B-A3B at a chunk of 1,024 or more and a context of 40,960 or
+    /// more (1,690 under `host`; 10,652 at 262,144 and 2,048:
+    /// `docs/findings/2026-12-05-qwen4-35b-a3b-reads-images.md`). A context
+    /// that pays (`vram.context_priority` 0) is lowered only until every
+    /// expert fits, where there is no ring. The 27B has no expert cache.
+    #[test]
+    fn every_built_in_profile_starts_an_expert_model_where_its_prefill_scratch_alone_holds_an_image() {
+        use super::super::source::{resolve_settings, Fit, Sources};
+        use ignis_core::compute::ModelFamily;
+
+        for profile in ["rtx5090", "rtxpro6000", "rtx-24gb", "rtx-16gb", "rtx-12gb", "no profile"] {
+            let sources = Sources { profile: built_in().get(profile).cloned().unwrap_or_default(), ..Sources::default() };
+            for (family, measured_context) in [(ModelFamily::FlashNext, None), (ModelFamily::Qwen4_35bA3b, Some(40_960))] {
+                let settings = resolve_settings(&sources, Some(family), Fit::Start).unwrap().settings;
+                let (chunk, context) = (settings.model.prefill_chunk, settings.model.max_context);
+                assert!(chunk >= 1_024, "{profile} {family:?}: a {chunk}-token chunk, below the measured 1,024");
+                if let (Some(measured), true) = (measured_context, settings.vram.context_priority > 0) {
+                    assert!(context >= measured, "{profile} {family:?}: a {context}-token context, below the measured {measured}");
+                }
+            }
+        }
+    }
+
     /// GitHub #336: the decode lanes are both models' field, so a profile
     /// value written for one model is scoped to it -- the 27B started under
     /// either built-in profile keeps its own 8, not Flash-Next's 3.

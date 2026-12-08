@@ -21,6 +21,15 @@ two levers, both on by default
   before every prefill span, an overtake's included, and every image encode, and leaves what a cache that never lent
   would hold.
 
+**The ring holds two layers of the projections outside the fixed part** (GitHub #858), each half the heaviest such
+layer's: a fixed projection is always a hit and never stages, and an LRU one counts, since a chunk can evict it. The
+VRAM plan places two whole layers, the most a ring is, before the split is known; the expert cache then takes what the
+ring the load's split reserves gives back, and the ring follows the larger fixed part that cache holds, a few passes at
+most, so the plan, the load and the device name one ring, and `ignis_residency_create` refuses a smaller half. A split
+that fixes nothing (no pinned hot set, or an LRU of the whole cache) keeps two whole layers, and a load whose cache
+holds every expert has no ring. Lending lends the ring that is; an image encode takes it as room as before, and its
+item bound moves only where the prefill scratch alone does not hold an image.
+
 It changes shape only inside what the load reserved:
 
 - **No plan line changes.** The cache's bytes, every line of the VRAM plan (ADR 0030) and the KV pool stay what the
@@ -49,6 +58,12 @@ Traffic that changes costs the classes it leaves while the split moves back.
 
 ## Considered Options
 
+- **Two whole layers of ring beside any fixed part**, as before #858: the fixed part's share of the heaviest layer sat
+  in the ring unused at every prefill: 231 MB of 607 MB on Qwen4-35B-A3B's 16 GB load's lines at a 15 GiB budget
+  with a 4 GiB LRU, 410 KB of 1.57 GB on Flash-Next's rtx5090 load, whose 2 GiB fixed part is spread thin over 48
+  layers. The expert cache now holds those bytes.
+- **A ring of the projections outside the whole cache**, the LRU's too: a prompt chunk evicts LRU projections, so a
+  layer can stage all of its own that are not fixed.
 - **A byte-LRU across classes** in place of a pool per class: the other way to close the split's gap, a research
   question left on GitHub #580.
 - **An LRU-age rule**: it counted the misses the router lookahead prefetches anyway and moved too many slots to

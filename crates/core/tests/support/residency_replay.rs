@@ -176,8 +176,13 @@ impl PlanLines {
     /// prefill staging ring and the tables on the offloaded branch, every
     /// projection on the resident one).
     pub fn expert_cache_bytes(&self, budget_bytes: u64, experts: ExpertResidency) -> Result<u64, VramPlanError> {
+        Ok(self.logged_plan(budget_bytes, experts)?.expert_cache_bytes)
+    }
+
+    /// The whole plan [`Self::expert_cache_bytes`] reads its cache from.
+    pub fn logged_plan(&self, budget_bytes: u64, experts: ExpertResidency) -> Result<VramPlan, VramPlanError> {
         let pool = KvPoolSize::Tokens(u64::from(self.kv_pool_tokens));
-        Ok(self.plan(budget_bytes, experts, self.max_context_tokens, Some(pool))?.expert_cache_bytes)
+        self.plan(budget_bytes, experts, self.max_context_tokens, Some(pool))
     }
 
     /// The plan [`plan_vram`] makes at `budget_bytes` beside these lines for
@@ -243,7 +248,9 @@ impl StepShape {
 /// An expert cache split into its fixed part and its LRU, as a load splits
 /// it: the class pools from the cache's bytes, the fixed part the
 /// calibration-hottest whole experts out of them, each class keeping its
-/// minimum, and the staging ring's lent slots.
+/// minimum, and the staging ring's lent slots, the ring two layers of the
+/// projections outside the fixed part (GitHub #858; the cache's
+/// `staging_ring_bytes`).
 #[derive(Debug, Clone)]
 pub struct Split {
     pub cache: ExpertCachePlan,
@@ -267,7 +274,6 @@ impl Split {
     /// or its LRU's. A pinned hot set the pools cannot reach fixes what they
     /// can, as the study swept it, where a load refuses it.
     pub fn split(catalog: &ExpertCatalog, traffic: &ExpertTraffic, shape: StepShape, cache_bytes: u64, split: ExpertSplit) -> Self {
-        let ring = staging_ring_bytes_for(catalog, cache_bytes);
         let tables = residency_table_bytes(
             u64::from(catalog.layers()),
             u64::from(catalog.experts()),
@@ -275,9 +281,9 @@ impl Split {
             DEFAULT_PREFETCH_WIDTH as u64,
         );
         let request = ExpertCacheRequest {
-            budget_bytes: cache_bytes + ring + tables,
+            budget_bytes: cache_bytes + tables,
             planned_bytes: 0,
-            staging_ring_bytes: ring,
+            staging_ring_bytes: 0,
             table_bytes: tables,
             floor_bytes: 0,
             allow_below_floor: false,
@@ -285,13 +291,17 @@ impl Split {
             traffic,
             min_slots: shape.min_slots(),
         };
-        let cache = plan_expert_cache(&request).expect("the cache's split");
+        let mut cache = plan_expert_cache(&request).expect("the cache's split");
         let fixed = fixed_part(catalog, traffic, cache.capacity(), request.min_slots, split)
             .unwrap_or_else(|_| pin_hot_experts(catalog, traffic, cache.capacity(), request.min_slots, u64::MAX));
         let fixed_asked = match split {
             ExpertSplit::Fixed(bytes) => bytes,
             ExpertSplit::Lru(_) => fixed.bytes,
         };
+        // GitHub #858: the ring beside the fixed part, as a load sizes it, and
+        // the slots it lends with it.
+        let ring = staging_ring_bytes_for(catalog, cache_bytes, &fixed);
+        cache.staging_ring_bytes = ring;
         let lend = lend_slots(&request, ring).expect("the lent slots");
         Self { cache, fixed, lend: Some(lend).filter(|l| !l.is_empty()), min_slots: request.min_slots, fixed_asked }
     }

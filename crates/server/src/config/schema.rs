@@ -705,9 +705,9 @@ config_group! {
         /// holds nothing back, and `0` lets one miss move an extent.
         expert_rebalance_min_gain: Fraction = super::DEFAULT_EXPERT_REBALANCE_MIN_GAIN_PERMILLE, NO_RULE, EXPERT_MODELS,
             [Visible, Patchable, ReloadRequired, Scoped];
-        /// The prefill staging ring (two layers' worth of experts, read only
-        /// by a prefill and an image encode; 1.57 GB for Flash-Next on the
-        /// RTX 5090) is lent to the expert cache while no prefill runs, and goes
+        /// The prefill staging ring (two layers of the experts outside the
+        /// cache's fixed part, read only by a prefill and an image encode;
+        /// 1.57 GB for Flash-Next on the RTX 5090) is lent to the expert cache while no prefill runs, and goes
         /// back before the next prefill or encode: decode then has that
         /// many bytes more of cache. A hand-back evicts each K-class pool's
         /// coldest experts, which a cache that never lent would not hold

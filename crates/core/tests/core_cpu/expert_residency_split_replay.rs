@@ -257,3 +257,74 @@ fn a_swap_is_reversed_when_a_later_one_within_the_window_takes_either_of_its_two
     // The first is reversed twice (by the second, and by the third), and counts once.
     assert_eq!(reversed_within(&swaps, &rounds, 1_984), 3, "the second by the fourth too");
 }
+
+/// A model's catalog and calibration traffic from the machine-local traces
+/// `var` names, or `None` (a SKIP) where they are absent.
+fn machine_converter(var: &str) -> Option<(ignis_core::residency::ExpertCatalog, ignis_core::residency::ExpertTraffic)> {
+    let root = ignis_artifact::machine_path(var);
+    if root.join("work/converter.json").is_file() {
+        Some(crate::routing_traces::read_converter(&root))
+    } else {
+        eprintln!("SKIP: no converter.json under {}", root.display());
+        None
+    }
+}
+
+/// The plan of a served load's `lines` at `budget_bytes`, as logged (two
+/// whole layers of ring), and that plan with its ring settled on the fixed
+/// part `split` gives its cache (GitHub #858), with a load's split of a step
+/// of `rows` rows at `top_k`; the settled ring is the one the load's split
+/// reserves at the settled cache, and the two share the logged plan's room.
+fn settled_plan(
+    catalog: &ignis_core::residency::ExpertCatalog, traffic: &ignis_core::residency::ExpertTraffic,
+    lines: crate::residency_replay::PlanLines, budget_bytes: u64, rows: u32, top_k: u32,
+    split: ignis_core::residency::ExpertSplit,
+) -> (ignis_core::VramPlan, ignis_core::VramPlan) {
+    let vram = lines.logged_plan(budget_bytes, lines.residency(catalog)).expect("the logged plan");
+    let shape = StepShape { rows, step_tokens: lines.chunk_tokens, top_k };
+    let ring_at = |cache: u64| Split::split(catalog, traffic, shape, cache, split).cache.staging_ring_bytes;
+    let settled = ignis_core::residency::settle_staging_ring(&vram, |cache| Some(ring_at(cache)));
+    assert_eq!(settled.staging_ring_bytes, ring_at(settled.expert_cache_bytes), "the load's ring at the plan's cache");
+    assert!(settled.expert_cache_bytes + settled.staging_ring_bytes <= vram.expert_cache_bytes + vram.staging_ring_bytes);
+    println!(
+        "{split} at {budget_bytes}: ring {} -> {}, cache {} -> {}",
+        vram.staging_ring_bytes, settled.staging_ring_bytes, vram.expert_cache_bytes, settled.expert_cache_bytes
+    );
+    (vram, settled)
+}
+
+/// GitHub #858 on the served models' own catalogs and calibration traffic
+/// (machine-local, `IGNIS_FLASH_NEXT_TRACES` and `IGNIS_QWEN4_TRACES`;
+/// skipped where absent), no load and no GPU: the ring each offloaded load's
+/// plan reserves, two whole layers before, two layers of the projections
+/// outside its fixed part now. Flash-Next's rtx5090 load fixes 2 GiB
+/// (`pinned_expert_bytes`): its ring shrinks by that part's share of its
+/// heaviest layer, and its cache takes the bytes (2026-12-08: 1,574,895,616
+/// to 1,574,486,016 bytes, the 2 GiB spread thin over 48 layers).
+/// Qwen4-35B-A3B's 16 GB load gives its LRU 12 GiB, the whole cache, and
+/// fixes nothing: its ring and its plan are the logged ones, byte for byte.
+/// The same load's lines with the 4 GiB LRU the rtx5090 and rtx-24gb profiles
+/// name, at 15 GiB (#857's offloaded GPU leg's budget), fix the rest of their
+/// cache, and their ring shrinks with it (606,601,216 to 375,717,888).
+#[test]
+fn each_offloaded_load_s_staging_ring_follows_the_fixed_part_its_cache_holds() {
+    use crate::residency_replay::{QWEN4_16GB_PLAN, RTX5090_ROWS};
+    use ignis_core::residency::{ExpertSplit, prefill_staging_ring_bytes};
+    if let Some((catalog, traffic)) = machine_converter("IGNIS_FLASH_NEXT_TRACES") {
+        assert_eq!(prefill_staging_ring_bytes(&catalog), 1_574_895_616, "the served load's catalog");
+        let (vram, settled) =
+            settled_plan(&catalog, &traffic, RTX5090_PLAN, RTX5090_BUDGET_BYTES, RTX5090_ROWS, 10, ExpertSplit::Fixed(2 << 30));
+        assert_eq!(vram.expert_cache_bytes, 16_376_012_880, "the logged cache");
+        assert!(settled.staging_ring_bytes < vram.staging_ring_bytes, "Flash-Next's 2 GiB fixed part takes part of its heaviest layer");
+    }
+    if let Some((catalog, traffic)) = machine_converter("IGNIS_QWEN4_TRACES") {
+        assert_eq!(prefill_staging_ring_bytes(&catalog), 606_601_216, "the served load's catalog");
+        let (vram, settled) =
+            settled_plan(&catalog, &traffic, QWEN4_16GB_PLAN, CARD_16GB_BUDGET_BYTES, 4, 8, ExpertSplit::Lru(12 << 30));
+        assert_eq!(vram.expert_cache_bytes, 9_034_098_266, "the logged cache");
+        assert_eq!(settled, vram, "a 12 GiB LRU fixes nothing: the 16 GB load's plan is the logged one");
+        let (vram, settled) = settled_plan(&catalog, &traffic, QWEN4_16GB_PLAN, 15 << 30, 4, 8, ExpertSplit::Lru(4 << 30));
+        assert!(settled.staging_ring_bytes < vram.staging_ring_bytes, "the fixed part takes part of the heaviest layer");
+        assert!(settled.expert_cache_bytes > vram.expert_cache_bytes, "the cache takes what the ring gave back");
+    }
+}

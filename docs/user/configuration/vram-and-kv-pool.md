@@ -20,8 +20,8 @@ start):
 
 - **Resident** — the 27B always, and Flash-Next on a card that holds every
   expert (around 96 GB): the pool takes the rest of the VRAM budget. On
-  Flash-Next that rest includes the 1.57 GB a prefill staging ring would
-  take: every expert has its slot, so nothing stages and the plan reserves
+  Flash-Next that rest includes the 1.57 GB a prefill staging ring of two
+  whole layers would take: every expert has its slot, so nothing stages and the plan reserves
   no ring (`prefill_staging_bytes` 0). That is ~5,825 pages, ~373K tokens,
   more than a plan with the ring (arithmetic from the plan, not measured on
   the card).
@@ -126,9 +126,12 @@ settings, with no warning.
 ## The staging ring lent to the expert cache
 
 Flash-Next's VRAM plan holds a prefill staging ring (`prefill_staging`, two
-layers' worth of experts, 1.57 GB on the RTX 5090) that only a prefill chunk
-and an image encode use: a decode miss takes a slot of the cache, never the
-ring. The ring is lent to the expert cache while no prefill runs,
+layers of the experts outside the cache's fixed part, 1.57 GB on the RTX 5090)
+that only a prefill chunk and an image encode use: a decode miss takes a slot
+of the cache, never the ring. A fixed expert is always in VRAM and never
+passes through the ring, so a larger fixed part makes the ring smaller and
+the cache larger by as much; a cache with no fixed part keeps two whole
+layers. The ring is lent to the expert cache while no prefill runs,
 as more slots of the K-class pools: the slots the load's split would add for
 that many more bytes. Decode then misses as a cache 1.57 GB larger does. Before
 the next prefill chunk or image encode the cache hands the ring back: each

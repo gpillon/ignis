@@ -483,23 +483,27 @@ impl std::fmt::Display for PoolsRefused {
 /// ([`pinned_experts`]). [`build_residency`] builds them, and the server's
 /// plan charges the host pool and names the pinned set from the same call
 /// with the same options (GitHub #329 item 12), so the plan and the load pin
-/// the same experts.
+/// the same experts. The staging ring is two layers of the projections
+/// outside that pinned set ([`staging_ring_bytes_for`], GitHub #858): the
+/// cache's `staging_ring_bytes`, which the descriptor's halves and the lent
+/// slots take.
 pub fn residency_pools(
     options: &EngineOptions,
     catalog: &ExpertCatalog,
     traffic: &ExpertTraffic,
 ) -> Result<ResidencyPools, PoolsRefused> {
-    let staging_ring = staging_ring_bytes_for(catalog, options.expert_cache_bytes);
     let tables = residency_table_bytes(
         u64::from(catalog.layers()),
         u64::from(catalog.experts()),
         u64::from(residency_max_tokens(options)),
         u64::from(LOOKAHEAD_WIDTH),
     );
+    // The split sees the cache's bytes alone: the ring follows the pinned set
+    // the split gives.
     let request = ExpertCacheRequest {
-        budget_bytes: options.expert_cache_bytes + staging_ring + tables,
+        budget_bytes: options.expert_cache_bytes + tables,
         planned_bytes: 0,
-        staging_ring_bytes: staging_ring,
+        staging_ring_bytes: 0,
         table_bytes: tables,
         floor_bytes: 0,
         allow_below_floor: false,
@@ -507,8 +511,10 @@ pub fn residency_pools(
         traffic,
         min_slots: options.class_minimum_slots(),
     };
-    let cache = plan_expert_cache(&request).map_err(PoolsRefused::Split)?;
+    let mut cache = plan_expert_cache(&request).map_err(PoolsRefused::Split)?;
     let pinned = pinned_experts(options, catalog, traffic, &cache).map_err(PoolsRefused::Pin)?;
+    let staging_ring = staging_ring_bytes_for(catalog, options.expert_cache_bytes, &pinned);
+    cache.staging_ring_bytes = staging_ring;
     // The ring lent as the slots the split would add for its bytes: the
     // pins come out of both splits alike, so they cancel.
     let lend = match lend_settings(options, catalog) {
