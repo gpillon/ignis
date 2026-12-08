@@ -586,10 +586,22 @@ pub fn holds_an_ignored_test(source: &str) -> bool {
     source.lines().any(|line| line.trim_start().starts_with("#[ignore"))
 }
 
+/// The features other than `cuda` that a source's crate-level `#![cfg(...)]`
+/// asks for (a `not(...)` gate aside): the profile builds `--features cuda`
+/// alone, so a test file that names one is compiled out of its binaries.
+fn features_the_profile_leaves_out(source: &str) -> Vec<&str> {
+    let Some(gate) = source.lines().map(str::trim_start).find(|line| line.starts_with("#![cfg(")) else { return Vec::new() };
+    if gate.contains("not(") {
+        return Vec::new();
+    }
+    gate.split("feature = \"").skip(1).filter_map(|rest| rest.split('"').next()).filter(|feature| *feature != "cuda").collect()
+}
+
 /// What is wrong with the manifest against the tree, one sentence each: a
 /// file that holds an `#[ignore]`d test and is not listed (a test file, or
 /// exempt), a listed file that does not exist or is listed twice, a test file
-/// with no area or one not defined, an area no line names or with a glob that
+/// with no area or one not defined, a test file the profile compiles out (a
+/// feature its `#![cfg]` asks for), an area no line names or with a glob that
 /// matches no file, a ctest prefix that is not a plain name or that no test of
 /// `kernel/tests/CMakeLists.txt` starts with.
 pub fn check(manifest: &Manifest, tree: &Tree) -> Vec<String> {
@@ -638,8 +650,14 @@ pub fn check(manifest: &Manifest, tree: &Tree) -> Vec<String> {
         }
     }
     for entry in &manifest.entries {
-        let Some(narrow) = &entry.narrow else { continue };
         let source = tree.sources.get(&entry.path).map_or("", String::as_str);
+        for feature in features_the_profile_leaves_out(source) {
+            problems.push(format!(
+                "{} is built only under the {feature} feature, which the profile does not turn on: exempt, not a test file",
+                entry.path
+            ));
+        }
+        let Some(narrow) = &entry.narrow else { continue };
         for (key, _) in &narrow.env {
             if !source.contains(&format!("\"{key}\"")) {
                 problems.push(format!("{} narrows with {key}, which its source never reads", entry.path));
@@ -1490,5 +1508,34 @@ endif()
         ] {
             assert!(problems.iter().any(|problem| problem == expected), "no problem `{expected}` in {problems:#?}");
         }
+    }
+
+    /// GitHub #901: three attn-tap files were listed `full`, and the profile,
+    /// built `--features cuda` alone, compiled them out: a tier that ran nothing.
+    #[test]
+    fn the_check_names_a_test_file_the_profile_compiles_out_for_a_feature_it_does_not_turn_on() {
+        let files = ["crates/server/tests/tap_gpu.rs", "crates/server/tests/plain_gpu.rs", "crates/server/src/api.rs"];
+        let tree = Tree {
+            files: files.map(str::to_owned).into(),
+            ignored: files[..2].iter().map(|path| (*path).to_owned()).collect(),
+            ctest_cmake: "add_test(NAME ignis_kernel_moe_decode_test COMMAND x)".to_owned(),
+            sources: [
+                (files[0], "//! A tap.\n\n#![cfg(all(feature = \"cuda\", feature = \"attn-tap\"))]\n\n#[test]\n#[ignore]\nfn a() {}\n"),
+                (files[1], "#![cfg(feature = \"cuda\")]\n\n#[test]\n#[ignore]\nfn b() {}\n"),
+            ]
+            .map(|(path, source)| (path.to_owned(), source.to_owned()))
+            .into(),
+        };
+        let lines = "area serving crates/server/src/api.rs\n\
+                     quick crates/server/tests/plain_gpu.rs serving\n\
+                     minimal crates/server/tests/plain_gpu.rs serving\n\
+                     smoke ignis_kernel_moe_\n";
+        let exempt = manifest(&format!("{lines}exempt crates/server/tests/tap_gpu.rs: built under the attn-tap feature\n"));
+        assert_eq!(check(&exempt, &tree), Vec::<String>::new());
+        let full = manifest(&format!("{lines}full crates/server/tests/tap_gpu.rs serving\n"));
+        assert_eq!(
+            check(&full, &tree),
+            ["crates/server/tests/tap_gpu.rs is built only under the attn-tap feature, which the profile does not turn on: exempt, not a test file"]
+        );
     }
 }

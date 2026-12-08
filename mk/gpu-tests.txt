@@ -417,12 +417,12 @@ quick crates/runtime/tests/vram_plan_gpu.rs leaf-27b load
 
 # --- crates/server --------------------------------------------------------------
 quick crates/server/tests/adaptation_gpu.rs load serving
-full crates/server/tests/attention_head_locate_gpu.rs decide
-full crates/server/tests/attention_head_point_gpu.rs decide
+exempt crates/server/tests/attention_head_locate_gpu.rs: built under the attn-tap feature, which the profile does not turn on
+exempt crates/server/tests/attention_head_point_gpu.rs: built under the attn-tap feature, which the profile does not turn on
 exempt crates/server/tests/attention_readout_gpu.rs: built under the attn-tap feature, which the profile does not turn on
 exempt crates/server/tests/attention_readout_text_gpu.rs: built under the attn-tap feature, which the profile does not turn on
 full crates/server/tests/attention_set_cost_gpu.rs decide
-full crates/server/tests/attention_span_locate_gpu.rs decide
+exempt crates/server/tests/attention_span_locate_gpu.rs: built under the attn-tap feature, which the profile does not turn on
 exempt crates/server/tests/attn_tap_hq_consumed_gpu.rs: built under the attn-tap feature, which the profile does not turn on
 full crates/server/tests/chunked_prefill_self_oracle_gpu.rs prefill bench
 full crates/server/tests/classify_option_ceiling_gpu.rs decide

@@ -439,8 +439,10 @@ touch. The quick tier runs what the diff's areas need:
   file's source holds no `"K"` literal of (a typo guard: it does not prove
   the test reads the key, only names it), an area with no `minimal`
   representative or more than one, a representative outside its area or not
-  a quick or canary file, no `smoke` line, or a `measured` line that names
-  no file of the manifest or a file twice. A new GPU test file
+  a quick or canary file, no `smoke` line, a `measured` line that names
+  no file of the manifest or a file twice, or a test file whose `#![cfg]`
+  asks for a feature other than `cuda`, which the profile compiles out
+  (#901: three attn-tap files sat in `full`, run by no tier). A new GPU test file
   takes its line in the same commit; a file whose tests the profile never
   runs (a feature it does not turn on, a not-GPU leg) is `exempt` with its
   reason.
