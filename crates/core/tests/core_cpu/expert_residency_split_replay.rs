@@ -15,9 +15,12 @@ use std::path::{Path, PathBuf};
 use ignis_core::ExpertResidency;
 use ignis_core::residency::residency_table_bytes;
 
+use ignis_core::residency::{Admission, Projection, ProjectionId, StepOutcome};
+
 use crate::residency_replay::{
-    CARD_16GB_BUDGET_BYTES, CARD_16GB_PLAN, Levers, Protocol, RTX5090_BUDGET_BYTES, RTX5090_PLAN, Split, StepShape,
-    SwapRule, Swapper, Tally, card_budget_bytes, fixture_runs, fixture_split_bytes, model, replay, replay_with,
+    CARD_16GB_BUDGET_BYTES, CARD_16GB_PLAN, Levers, Protocol, RTX5090_BUDGET_BYTES, RTX5090_PLAN, Reloads, Split,
+    StepShape, SwapRule, Swapper, Tally, card_budget_bytes, fixture_runs, fixture_split_bytes, model, replay,
+    replay_with, reversed_within,
 };
 use crate::routing_traces::{Study, load};
 
@@ -174,4 +177,83 @@ fn a_swap_keeps_each_class_s_fixed_slots_and_writes_back_what_it_demotes() {
         let last = swapper.swaps.last().unwrap();
         assert!(m.is_pinned(last.0) && !m.is_pinned(last.1));
     }
+}
+
+/// The swap rule's variants the study replays (#855): which copies count as
+/// reloads, a margin, a longer period, one swap a check.
+fn variant_rules() -> [SwapRule; 6] {
+    [
+        SwapRule::STUDY,
+        SwapRule { reloads: Reloads::UsedCopies, ..SwapRule::STUDY },
+        SwapRule { reloads: Reloads::Misses, ..SwapRule::STUDY },
+        SwapRule { margin: 2.0, ..SwapRule::STUDY },
+        SwapRule { period_rounds: 32, half_life_checks: 32.0, ..SwapRule::STUDY },
+        SwapRule { per_check: 1, ..SwapRule::STUDY },
+    ]
+}
+
+#[test]
+fn every_swap_falls_on_a_check_and_no_check_passes_its_rule_s_cap() {
+    let study = fixture();
+    let (cache, fixed) = fixture_split_bytes(&study);
+    let shape = StepShape { rows: 1, step_tokens: 2048, top_k: 8 };
+    let split = Split::new(&study.catalog, &study.traffic, shape, cache, fixed);
+    let protocol = Protocol::Turns { prompt: 16, decodes: 32 };
+    for rule in variant_rules() {
+        let mut m = model(&study, &split, Levers::SERVED);
+        let mut swapper = Swapper::new(rule, &m);
+        let t = replay_with(&study, &mut m, 2, protocol, Some(&mut swapper));
+        assert_eq!(swapper.checks, t.rounds / u64::from(rule.period_rounds), "{rule:?}: a check every period");
+        assert_eq!(swapper.swap_rounds.len(), swapper.swaps.len(), "{rule:?}");
+        assert!(swapper.swap_rounds.iter().all(|r| r % u64::from(rule.period_rounds) == 0), "{rule:?}");
+        assert!(swapper.swap_rounds.windows(2).all(|w| w[0] <= w[1]), "{rule:?}: in order");
+        for round in &swapper.swap_rounds {
+            let at = swapper.swap_rounds.iter().filter(|r| *r == round).count();
+            assert!(at as u32 <= rule.per_check, "{rule:?}: {at} swaps at round {round}");
+        }
+        assert!(t.swaps <= rule.cap(t.rounds), "{rule:?}");
+    }
+}
+
+#[test]
+fn a_rule_swaps_once_the_lru_projection_s_reloads_pass_its_margin_times_the_fixed_one_s_uses() {
+    let today = SwapRule::STUDY;
+    assert!(today.passes(3.0, 2.0) && !today.passes(2.0, 2.0), "today's: as soon as they pass");
+    let margin = SwapRule { margin: 2.0, ..SwapRule::STUDY };
+    assert!(!margin.passes(3.0, 2.0) && !margin.passes(4.0, 2.0) && margin.passes(4.5, 2.0));
+    // A fixed projection the decode has not used gives way to any reload, whatever the margin.
+    assert!(SwapRule { margin: 1e9, ..SwapRule::STUDY }.passes(0.5, 0.0));
+}
+
+#[test]
+fn each_reload_source_counts_the_misses_and_its_own_share_of_the_prefetches() {
+    let id = |expert| ProjectionId::new(0, expert, Projection::Down);
+    // One miss, two prefetches for the next layer, and the first use of an
+    // earlier prefetch among the hits.
+    let out = StepOutcome {
+        hits: vec![id(1), id(2)],
+        prefetch_hits: vec![id(2)],
+        misses: vec![(id(3), Admission::Slot)],
+        prefetches: vec![(id(4), Admission::Slot), (id(5), Admission::Slot)],
+        ..StepOutcome::default()
+    };
+    assert_eq!(Reloads::Copies.of(&out), [id(3), id(4), id(5)]);
+    assert_eq!(Reloads::UsedCopies.of(&out), [id(3), id(2)]);
+    assert_eq!(Reloads::Misses.of(&out), [id(3)]);
+}
+
+#[test]
+fn a_swap_is_reversed_when_a_later_one_within_the_window_takes_either_of_its_two_back() {
+    let id = |expert| ProjectionId::new(0, expert, Projection::GateUp);
+    let (a, b, c, d) = (id(1), id(2), id(3), id(4));
+    // A for B at 16; C for A at 32 (A demoted again); B for D at 2,000 (B
+    // promoted again, 1,984 rounds after); D for C at 2,016 (D promoted
+    // again; C demoted again, 1,984 rounds after).
+    let swaps = [(a, b), (c, a), (b, d), (d, c)];
+    let rounds = [16, 32, 2_000, 2_016];
+    assert_eq!(reversed_within(&swaps, &rounds, 0), 0);
+    assert_eq!(reversed_within(&swaps, &rounds, 16), 2, "the first by the second, the third by the fourth");
+    assert_eq!(reversed_within(&swaps, &rounds, 1_024), 2);
+    // The first is reversed twice (by the second, and by the third), and counts once.
+    assert_eq!(reversed_within(&swaps, &rounds, 1_984), 3, "the second by the fourth too");
 }

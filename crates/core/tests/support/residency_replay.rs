@@ -358,14 +358,16 @@ pub fn model(study: &Study, split: &Split, levers: Levers) -> ResidencyModel {
 
 /// Swaps as the replay models them, at rebalancing's checks.
 ///
-/// A projection's **reloads** are its decode copies host-to-device, demand
-/// misses and prefetches, its **uses** its decode selections, each count
-/// decayed by half every `half_life_checks` checks. At a check, per class, the LRU projections resident now, most
-/// reloaded first, pair with the fixed ones of the class, least used first;
-/// a pair swaps while the LRU one's reloads pass `min_reloads` and the fixed
-/// one's uses. The pairs that would save the most bytes swap first, at most
-/// `per_check` a check. Promoting on reloads, not uses: the LRU projection
-/// it never evicts costs nothing to leave where it is.
+/// A projection's **reloads** are its decode copies host-to-device that
+/// `reloads` counts (the study's: demand misses and prefetches), its
+/// **uses** its decode selections, each count decayed by half every
+/// `half_life_checks` checks. At a check, per class, the LRU projections
+/// resident now, most reloaded first, pair with the fixed ones of the class,
+/// least used first; a pair swaps while the LRU one's reloads pass
+/// `min_reloads` and `margin` times the fixed one's uses. The pairs that
+/// would save the most bytes swap first, at most `per_check` a check.
+/// Promoting on reloads, not uses: the LRU projection it never evicts costs
+/// nothing to leave where it is.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SwapRule {
     /// Decode rounds from one check to the next.
@@ -373,12 +375,71 @@ pub struct SwapRule {
     pub per_check: u32,
     pub half_life_checks: f64,
     pub min_reloads: f64,
+    pub reloads: Reloads,
+    /// How many times the fixed projection's uses the LRU one's reloads must
+    /// pass: 1 swaps as soon as they pass them.
+    pub margin: f64,
+}
+
+/// Which decode copies count as a projection's reloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reloads {
+    /// Demand misses and every prefetch, used or not.
+    Copies,
+    /// Demand misses and the prefetches a selection then used.
+    UsedCopies,
+    /// Demand misses alone.
+    Misses,
+}
+
+impl Reloads {
+    /// The projections a step's outcome reloads, as this source counts them.
+    pub fn of(self, out: &StepOutcome) -> Vec<ProjectionId> {
+        let misses = out.misses.iter().map(|&(id, _)| id);
+        match self {
+            Self::Copies => misses.chain(out.prefetches.iter().map(|&(id, _)| id)).collect(),
+            Self::UsedCopies => misses.chain(out.prefetch_hits.iter().copied()).collect(),
+            Self::Misses => misses.collect(),
+        }
+    }
 }
 
 impl SwapRule {
     /// The study's rule: rebalancing's 16 rounds, 4 swaps a check, counts
-    /// that halve every 64 checks (1,024 rounds), two reloads at least.
-    pub const STUDY: Self = Self { period_rounds: 16, per_check: 4, half_life_checks: 64.0, min_reloads: 2.0 };
+    /// that halve every 64 checks (1,024 rounds), two reloads at least, every
+    /// copy a reload, no margin.
+    pub const STUDY: Self = Self {
+        period_rounds: 16,
+        per_check: 4,
+        half_life_checks: 64.0,
+        min_reloads: 2.0,
+        reloads: Reloads::Copies,
+        margin: 1.0,
+    };
+
+    /// Whether an LRU projection of `reloads` takes the place of a fixed one
+    /// of `uses` (`min_reloads` aside).
+    pub fn passes(&self, reloads: f64, uses: f64) -> bool {
+        reloads > self.margin * uses
+    }
+
+    /// The swaps the rule may make at most over `rounds` decode rounds.
+    pub fn cap(&self, rounds: u64) -> u64 {
+        rounds / u64::from(self.period_rounds) * u64::from(self.per_check)
+    }
+}
+
+/// The swaps of `swaps`, made at the rounds `rounds` holds, that a later
+/// swap within `window` rounds reverses: their promoted projection demoted
+/// again, or their demoted one promoted again.
+pub fn reversed_within(swaps: &[(ProjectionId, ProjectionId)], rounds: &[u64], window: u64) -> u64 {
+    assert_eq!(swaps.len(), rounds.len(), "a round per swap");
+    let mut reversed = 0;
+    for (i, &(promoted, demoted)) in swaps.iter().enumerate() {
+        let later = (i + 1..swaps.len()).take_while(|&j| rounds[j] <= rounds[i] + window);
+        reversed += u64::from(later.filter(|&j| rounds[j] > rounds[i]).any(|j| swaps[j].1 == promoted || swaps[j].0 == demoted));
+    }
+    reversed
 }
 
 /// The swap rule's state over one replay.
@@ -392,6 +453,10 @@ pub struct Swapper {
     rounds: u64,
     /// Every swap made, in order: (promoted, demoted).
     pub swaps: Vec<(ProjectionId, ProjectionId)>,
+    /// The decode round of each swap's check, in the same order.
+    pub swap_rounds: Vec<u64>,
+    /// The checks made.
+    pub checks: u64,
     pub write_back_bytes: u64,
 }
 
@@ -413,6 +478,8 @@ impl Swapper {
             fixed,
             rounds: 0,
             swaps: Vec::new(),
+            swap_rounds: Vec::new(),
+            checks: 0,
             write_back_bytes: 0,
         }
     }
@@ -422,20 +489,15 @@ impl Swapper {
     }
 
     /// A decode step's outcome: its selections are uses, its demand misses
-    /// and its prefetches reloads.
+    /// reloads, and its prefetches as the rule counts them.
     pub fn observe(&mut self, out: &StepOutcome) {
-        for &(id, _) in &out.prefetches {
+        for id in self.rule.reloads.of(out) {
             let key = self.key(id);
             self.reloads[key] += 1.0;
         }
-        for &id in &out.hits {
+        for id in out.hits.iter().copied().chain(out.misses.iter().map(|&(id, _)| id)) {
             let key = self.key(id);
             self.uses[key] += 1.0;
-        }
-        for &(id, _) in &out.misses {
-            let key = self.key(id);
-            self.uses[key] += 1.0;
-            self.reloads[key] += 1.0;
         }
     }
 
@@ -445,6 +507,7 @@ impl Swapper {
         if self.rounds % u64::from(self.rule.period_rounds) != 0 {
             return;
         }
+        self.checks += 1;
         let catalog = model.catalog().clone();
         let mut lru: [Vec<usize>; KClass::COUNT] = Default::default();
         let mut fixed: [Vec<usize>; KClass::COUNT] = Default::default();
@@ -463,7 +526,7 @@ impl Swapper {
             fixed[class].sort_by(|&a, &b| self.uses[a].total_cmp(&self.uses[b]).then(a.cmp(&b)));
             let slot = catalog.slot_bytes(KClass::ALL[class]) as f64;
             for (&p, &d) in lru[class].iter().zip(&fixed[class]) {
-                if self.reloads[p] <= self.uses[d] {
+                if !self.rule.passes(self.reloads[p], self.uses[d]) {
                     break;
                 }
                 pairs.push(((self.reloads[p] - self.uses[d]) * slot, p, d));
@@ -476,6 +539,7 @@ impl Swapper {
             self.fixed[p] = true;
             self.fixed[d] = false;
             self.swaps.push((promote, demote));
+            self.swap_rounds.push(self.rounds);
         }
         for count in self.reloads.iter_mut().chain(self.uses.iter_mut()) {
             *count *= self.decay;

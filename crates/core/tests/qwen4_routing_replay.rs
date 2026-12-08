@@ -31,6 +31,11 @@
 //!   serving life at 1 and 4 lanes and turns of a prompt and a reply at 1
 //!   lane, swaps off and on (`IGNIS_REPLAY_THREADS` threads, 2 by default, 3
 //!   at most);
+//! - `qwen4_swap_variants`, under `IGNIS_REPLAY_STUDY=1` as the study: the
+//!   swap rule's variants and the fixed part ranked by the recording's own
+//!   decode traffic, against the all-LRU cache at the 16 GB, 12 GB at 256K
+//!   and 1 GiB short budgets (#855's follow-up; `IGNIS_REPLAY_RANKS`,
+//!   `IGNIS_REPLAY_RULES` and `IGNIS_REPLAY_BUDGETS` pick its part);
 //! - `qwen4_fixture`: the reduced trace the CI test replays
 //!   (`fixtures/residency_replay/`) is a slice of these traces;
 //!   `IGNIS_RECORD_REPLAY_FIXTURE=1` writes it again (the CI test writes its
@@ -51,14 +56,15 @@ use ignis_artifact::flash_next::{self, FlashNextGeometry};
 use ignis_artifact::packer::{QWEN4_35B_A3B_ARTIFACT_FILE_NAME, sidecar_path};
 use ignis_artifact::{Reader, machine_path};
 use ignis_core::compute::ModelFamily;
-use ignis_core::residency::{ExpertCatalog, ExpertTraffic, KBits, KClass, Projection, ProjectionId};
+use ignis_core::residency::{ExpertCatalog, ExpertTraffic, KBits, KClass, Projection, ProjectionId, pin_hot_experts};
 use ignis_core::{KvPoolPolicy, VramPlan};
 use residency_replay::{
     CARD_16GB_BUDGET_BYTES, CARD_RESERVE_BYTES, Levers, PlanLines, Protocol, QWEN4_16GB_PLAN, QWEN4_RTX5090_BUDGET_BYTES,
-    QWEN4_RTX5090_PLAN, Split, StepShape, SwapRule, Tally, card_budget_bytes, model, replay,
+    QWEN4_RTX5090_PLAN, Reloads, Split, StepShape, SwapRule, Swapper, Tally, card_budget_bytes, model, replay, replay_with,
+    reversed_within,
 };
 use routing_record::{converter_json, cut, read};
-use routing_traces::{Study, load, read_i16};
+use routing_traces::{Chunk, Study, load, read_i16};
 
 /// A sequence shorter than this is left out of the cut: a warm-up's or a
 /// one-word reply's, which would cut a lane group's life short
@@ -542,6 +548,496 @@ fn qwen4_replay_study() {
 /// The bytes copied to the card per decoded token: demand and prefetch.
 fn copies_per_token(t: &Tally) -> f64 {
     (t.demand_bytes + t.prefetch_bytes) as f64 / t.decoded as f64
+}
+
+// ---- the swap rule's variants and the decode-ranked fixed part -----------
+
+/// The rules `qwen4_swap_variants` replays unless `IGNIS_REPLAY_RULES` names
+/// others: today's (the study's, `SwapRule::STUDY`) and each with one factor
+/// changed. A rule is `today` or comma-separated changes to it:
+/// `reloads=copies|used|misses` (every copy, the copies a selection used, the
+/// demand misses alone), `margin=<k>`, `period=<rounds>` (the counts still
+/// halving every 1,024 rounds) and `per=<swaps a check>`; rules are separated
+/// by `;`, and `off` replays swaps off alone. Swaps off is replayed beside
+/// every rule; the decode-in rank replays it alone.
+const VARIANT_RULES: &str = "today;reloads=used;reloads=misses;margin=1.5;margin=2;margin=4;period=64;per=1";
+
+/// The budgets the variants replay unless `IGNIS_REPLAY_BUDGETS` names
+/// others: those whose split the finding decided.
+const VARIANT_BUDGETS: &str = "16gb,12gb-256k,short-1g";
+
+/// The fixed parts asked, in bytes; a budget's pools keep each class's LRU
+/// minimum, so a part they cannot nearly reach is left out.
+const VARIANT_FIXED: [u64; 4] = [500_000_000, 1_000_000_000, 2_000_000_000, 4_000_000_000];
+
+/// The LRU the finding chose where a fixed part is nearly free: 4 GiB of the
+/// cache 1 GiB short, the rest fixed.
+const VARIANT_DEFAULT_LRU: (&str, u64) = ("short-1g", 4 << 30);
+
+/// The windows, in decode rounds, within which a swap undone counts as
+/// ping-pong: 4 of today's checks, and the counts' half-life.
+const REVERSAL_WINDOWS: [u64; 2] = [64, 1_024];
+
+fn rule_of(spec: &str) -> SwapRule {
+    let mut rule = SwapRule::STUDY;
+    for change in spec.split(',').map(str::trim).filter(|c| !c.is_empty() && *c != "today") {
+        let (key, value) = change.split_once('=').unwrap_or_else(|| panic!("{change}: a rule's change is key=value"));
+        match key {
+            "reloads" => {
+                rule.reloads = match value {
+                    "copies" => Reloads::Copies,
+                    "used" => Reloads::UsedCopies,
+                    "misses" => Reloads::Misses,
+                    _ => panic!("reloads={value}: copies, used or misses"),
+                }
+            }
+            "margin" => rule.margin = value.parse().expect("margin=<k>"),
+            "period" => {
+                rule.period_rounds = value.parse().expect("period=<rounds>");
+                rule.half_life_checks = 1_024.0 / f64::from(rule.period_rounds);
+            }
+            "per" => rule.per_check = value.parse().expect("per=<swaps a check>"),
+            _ => panic!("{key}: reloads, margin, period or per"),
+        }
+    }
+    rule
+}
+
+/// Where the fixed part's order comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    /// The sidecar's calibration traffic, as a load takes it.
+    Calibration,
+    /// The recording's decode selections over the half of its sequences the
+    /// run does not replay: nothing is fixed on the tokens it is scored on.
+    DecodeOut,
+    /// The recording's decode selections over the tokens the run replays:
+    /// an upper bound, not a ranking a load could have.
+    DecodeIn,
+}
+
+impl Rank {
+    fn of(name: &str) -> Self {
+        match name {
+            "calibration" => Self::Calibration,
+            "decode-out" => Self::DecodeOut,
+            "decode-in" => Self::DecodeIn,
+            _ => panic!("{name}: calibration, decode-out or decode-in"),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Calibration => "calibration",
+            Self::DecodeOut => "decode-out",
+            Self::DecodeIn => "decode-in",
+        }
+    }
+}
+
+/// The selections of `study`'s decoded tokens per (layer, expert), as a
+/// traffic to rank a fixed part by.
+fn decode_traffic(study: &Study) -> ExpertTraffic {
+    let experts = usize::from(study.catalog.experts());
+    let mut counts = vec![0u64; usize::from(study.catalog.layers()) * experts];
+    for chunk in &study.chunks {
+        for t in 0..chunk.tokens {
+            for layer in 0..chunk.layers {
+                for e in chunk.selected(t, layer) {
+                    counts[layer * experts + usize::from(e)] += 1;
+                }
+            }
+        }
+    }
+    ExpertTraffic::new(&study.catalog, counts).expect("the decode traffic covers the catalog")
+}
+
+/// The recording's first half of its sequences in recorded order, or its
+/// second: the halves the decode-ranked fixed part is ranked on and scored
+/// on in turn. Recorded order, not every other sequence: every other
+/// sequence ranks the rest about as well as they rank themselves (48.0% of
+/// the selections in 2 GB against 49.1%), the halves in order do not
+/// (35.1-45.4% against 43.9-58.8%).
+fn half(study: &Study, which: usize) -> Study {
+    let n = study.chunks.len();
+    let range = if which == 0 { 0..n / 2 } else { n / 2..n };
+    let chunks = study.chunks[range]
+        .iter()
+        .map(|c| Chunk {
+            id: c.id,
+            domain: c.domain.clone(),
+            layers: c.layers,
+            top_k: c.top_k,
+            width: c.width,
+            experts: c.experts.clone(),
+            lookahead: c.lookahead.clone(),
+            tokens: c.tokens,
+        })
+        .collect();
+    Study { catalog: study.catalog.clone(), traffic: study.traffic.clone(), top_k: study.top_k, lookahead: study.lookahead, chunks }
+}
+
+/// `base`'s cache and pools, its fixed part `fixed_bytes` of whole experts
+/// in `traffic`'s order instead of the calibration's.
+fn ranked_split(base: &Split, catalog: &ExpertCatalog, traffic: &ExpertTraffic, fixed_bytes: u64) -> Split {
+    let fixed = pin_hot_experts(catalog, traffic, base.cache.capacity(), base.min_slots, fixed_bytes);
+    Split { fixed, fixed_asked: fixed_bytes, ..base.clone() }
+}
+
+fn sum(a: Tally, b: Tally) -> Tally {
+    Tally {
+        uses: a.uses + b.uses,
+        hits: a.hits + b.hits,
+        fixed_hits: a.fixed_hits + b.fixed_hits,
+        decoded: a.decoded + b.decoded,
+        rounds: a.rounds + b.rounds,
+        demand_bytes: a.demand_bytes + b.demand_bytes,
+        prefetch_bytes: a.prefetch_bytes + b.prefetch_bytes,
+        prefill_bytes: a.prefill_bytes + b.prefill_bytes,
+        swaps: a.swaps + b.swaps,
+        write_back_bytes: a.write_back_bytes + b.write_back_bytes,
+    }
+}
+
+/// What a run's swaps did beside its tally.
+#[derive(Debug, Default, Clone, Copy)]
+struct SwapStats {
+    checks: u64,
+    /// Checks that made the rule's most.
+    checks_at_cap: u64,
+    cap: u64,
+    /// Swaps undone within each of [`REVERSAL_WINDOWS`].
+    reversed: [u64; 2],
+}
+
+impl SwapStats {
+    fn of(swapper: &Swapper, rule: &SwapRule, rounds: u64) -> Self {
+        let mut at_cap = 0;
+        let mut i = 0;
+        while i < swapper.swap_rounds.len() {
+            let n = swapper.swap_rounds[i..].iter().take_while(|&&r| r == swapper.swap_rounds[i]).count();
+            at_cap += u64::from(n as u32 == rule.per_check);
+            i += n;
+        }
+        Self {
+            checks: swapper.checks,
+            checks_at_cap: at_cap,
+            cap: rule.cap(rounds),
+            reversed: REVERSAL_WINDOWS.map(|w| reversed_within(&swapper.swaps, &swapper.swap_rounds, w)),
+        }
+    }
+
+    fn add(self, o: Self) -> Self {
+        Self {
+            checks: self.checks + o.checks,
+            checks_at_cap: self.checks_at_cap + o.checks_at_cap,
+            cap: self.cap + o.cap,
+            reversed: [self.reversed[0] + o.reversed[0], self.reversed[1] + o.reversed[1]],
+        }
+    }
+}
+
+#[derive(Clone)]
+struct VariantJob {
+    budget: &'static str,
+    rank: Rank,
+    /// The half of the recording replayed, none for all of it.
+    half: Option<usize>,
+    protocol: &'static str,
+    lanes: usize,
+    protocol_of: Protocol,
+    /// The fixed part asked: 0 for the all-LRU cache.
+    fixed_asked: u64,
+    split: Split,
+    rule: Option<(String, SwapRule)>,
+}
+
+struct VariantRun {
+    job: VariantJob,
+    tally: Tally,
+    stats: SwapStats,
+}
+
+/// A row of the variants: one run, or a half's runs summed with the other's.
+struct VariantRow {
+    budget: &'static str,
+    rank: Rank,
+    halves: bool,
+    protocol: &'static str,
+    lanes: usize,
+    fixed_asked: u64,
+    /// The fixed part reached, the mean of the halves'.
+    fixed_bytes: u64,
+    rule: Option<String>,
+    tally: Tally,
+    stats: SwapStats,
+}
+
+fn pct(x: f64, base: f64) -> f64 {
+    (x / base - 1.0) * 100.0
+}
+
+fn env_or(name: &str, default: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| default.to_owned())
+}
+
+#[test]
+#[ignore = "machine-local: IGNIS_QWEN4_TRACES, CPU for tens of minutes under IGNIS_REPLAY_STUDY=1"]
+fn qwen4_swap_variants() {
+    if !std::env::var("IGNIS_REPLAY_STUDY").is_ok_and(|v| v == "1") {
+        println!("IGNIS_REPLAY_STUDY=1 runs the variants");
+        return;
+    }
+    let root = traces_root();
+    if !(root.join("work/converter.json").is_file() && root.join("traces").is_dir()) {
+        ignis_core::gpu_profile::skip_or_fail(&format!("{} holds no cut recording (work/converter.json and traces/)", root.display()));
+        return;
+    }
+    let started = std::time::Instant::now();
+    let study = load(&root);
+    let halves = [half(&study, 0), half(&study, 1)];
+    let ranks: Vec<Rank> = env_or("IGNIS_REPLAY_RANKS", "calibration,decode-out,decode-in").split(',').map(str::trim).map(Rank::of).collect();
+    let rules: Vec<(String, SwapRule)> = env_or("IGNIS_REPLAY_RULES", VARIANT_RULES)
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "off")
+        .map(|s| (s.to_owned(), rule_of(s)))
+        .collect();
+    let wanted: Vec<String> = env_or("IGNIS_REPLAY_BUDGETS", VARIANT_BUDGETS).split(',').map(|s| s.trim().to_owned()).collect();
+    let traffic_all = decode_traffic(&study);
+    let traffic_half = [decode_traffic(&halves[0]), decode_traffic(&halves[1])];
+    println!(
+        "traces: {} sequences, {} tokens; halves {} + {} sequences, {} + {} tokens; ranks {ranks:?}; rules {:?}",
+        study.chunks.len(),
+        study.chunks.iter().map(|c| c.tokens).sum::<usize>(),
+        halves[0].chunks.len(),
+        halves[1].chunks.len(),
+        halves[0].chunks.iter().map(|c| c.tokens).sum::<usize>(),
+        halves[1].chunks.iter().map(|c| c.tokens).sum::<usize>(),
+        rules.iter().map(|(n, r)| format!("{n} = {r:?}")).collect::<Vec<_>>()
+    );
+    let mut jobs: Vec<VariantJob> = Vec::new();
+    let mut names = Vec::new();
+    let mut default_asks = Vec::new();
+    for budget in budgets(&study.catalog).into_iter().filter(|b| wanted.iter().any(|w| w == b.name)) {
+        names.push(budget.name);
+        let plan = plan(&budget, &study.catalog);
+        let shape = StepShape { rows: budget.rows, step_tokens: budget.lines.chunk_tokens, top_k: study.top_k as u32 };
+        let base = Split::new(&study.catalog, &study.traffic, shape, plan.expert_cache_bytes, 0);
+        let mut asks: Vec<u64> = VARIANT_FIXED.to_vec();
+        if VARIANT_DEFAULT_LRU.0 == budget.name {
+            asks.push(base.pooled_bytes() - VARIANT_DEFAULT_LRU.1);
+            default_asks.push((budget.name, base.pooled_bytes() - VARIANT_DEFAULT_LRU.1));
+        }
+        // A part the pools cannot nearly reach is not the part asked.
+        asks.retain(|&a| Split::new(&study.catalog, &study.traffic, shape, plan.expert_cache_bytes, a).fixed_bytes() * 100 >= a * 95);
+        println!(
+            "{}: cache {:.2} GB, pooled {:.2} GB, fixed parts asked {:?} GB",
+            budget.name,
+            gb(plan.expert_cache_bytes),
+            gb(base.pooled_bytes()),
+            asks.iter().map(|&a| gb(a)).collect::<Vec<_>>()
+        );
+        for (protocol, protocol_of, lanes) in PROTOCOLS {
+            let job = |rank, half, fixed_asked, split: Split, rule: Option<(String, SwapRule)>| VariantJob {
+                budget: budget.name,
+                rank,
+                half,
+                protocol,
+                lanes,
+                protocol_of,
+                fixed_asked,
+                split,
+                rule,
+            };
+            let full = ranks.iter().any(|r| *r != Rank::DecodeOut);
+            let out = ranks.contains(&Rank::DecodeOut);
+            // The all-LRU cache of every set of tokens a rank replays.
+            if full {
+                jobs.push(job(Rank::Calibration, None, 0, base.clone(), None));
+            }
+            if out {
+                for h in 0..2 {
+                    jobs.push(job(Rank::Calibration, Some(h), 0, base.clone(), None));
+                }
+            }
+            for &asked in &asks {
+                let calibration = Split::new(&study.catalog, &study.traffic, shape, plan.expert_cache_bytes, asked);
+                if ranks.contains(&Rank::Calibration) {
+                    jobs.push(job(Rank::Calibration, None, asked, calibration.clone(), None));
+                    for rule in &rules {
+                        jobs.push(job(Rank::Calibration, None, asked, calibration.clone(), Some(rule.clone())));
+                    }
+                }
+                if out {
+                    // The calibration-fixed part on the halves: the decode-ranked one's comparison on the same tokens.
+                    for h in 0..2 {
+                        jobs.push(job(Rank::Calibration, Some(h), asked, calibration.clone(), None));
+                        let ranked = ranked_split(&base, &study.catalog, &traffic_half[1 - h], asked);
+                        jobs.push(job(Rank::DecodeOut, Some(h), asked, ranked.clone(), None));
+                        for rule in &rules {
+                            jobs.push(job(Rank::DecodeOut, Some(h), asked, ranked.clone(), Some(rule.clone())));
+                        }
+                    }
+                }
+                if ranks.contains(&Rank::DecodeIn) {
+                    jobs.push(job(Rank::DecodeIn, None, asked, ranked_split(&base, &study.catalog, &traffic_all, asked), None));
+                }
+            }
+        }
+    }
+    println!("{} runs on {} threads", jobs.len(), threads());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let runs = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..threads() {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(job) = jobs.get(i) else { break };
+                let on = job.half.map_or(&study, |h| &halves[h]);
+                let mut m = model(on, &job.split, Levers::SERVED);
+                let mut swapper = job.rule.as_ref().map(|(_, rule)| Swapper::new(*rule, &m));
+                let tally = replay_with(on, &mut m, job.lanes, job.protocol_of, swapper.as_mut());
+                let stats = match (&swapper, &job.rule) {
+                    (Some(s), Some((_, rule))) => SwapStats::of(s, rule, tally.rounds),
+                    _ => SwapStats::default(),
+                };
+                println!(
+                    "[{:5.0}s] {} {:11} {:?} {} {} {:.2} GB {}: demand {:.3} MB/token, {} swaps",
+                    started.elapsed().as_secs_f64(),
+                    job.budget,
+                    job.rank.name(),
+                    job.half,
+                    job.protocol,
+                    job.lanes,
+                    gb(job.split.fixed_bytes()),
+                    job.rule.as_ref().map_or("off", |(n, _)| n.as_str()),
+                    mb(tally.demand_per_token()),
+                    tally.swaps
+                );
+                runs.lock().unwrap().push(VariantRun { job: job.clone(), tally, stats });
+            });
+        }
+    });
+    let runs = runs.into_inner().unwrap();
+    // The halves' runs summed: one row each.
+    let mut rows: Vec<VariantRow> = Vec::new();
+    for r in &runs {
+        let j = &r.job;
+        let rule = j.rule.as_ref().map(|(n, _)| n.clone());
+        let same = |row: &VariantRow| {
+            (row.budget, row.rank, row.halves, row.protocol, row.lanes, row.fixed_asked, &row.rule)
+                == (j.budget, j.rank, j.half.is_some(), j.protocol, j.lanes, j.fixed_asked, &rule)
+        };
+        if let Some(row) = rows.iter_mut().find(|row| same(&**row)) {
+            row.tally = sum(row.tally, r.tally);
+            row.stats = row.stats.add(r.stats);
+            row.fixed_bytes = (row.fixed_bytes + j.split.fixed_bytes()) / 2;
+        } else {
+            rows.push(VariantRow {
+                budget: j.budget,
+                rank: j.rank,
+                halves: j.half.is_some(),
+                protocol: j.protocol,
+                lanes: j.lanes,
+                fixed_asked: j.fixed_asked,
+                fixed_bytes: j.split.fixed_bytes(),
+                rule,
+                tally: r.tally,
+                stats: r.stats,
+            });
+        }
+    }
+    let rule_order = |rule: &Option<String>| rule.as_ref().map_or(0, |n| 1 + rules.iter().position(|(m, _)| m == n).unwrap());
+    let protocol_order = |r: &VariantRow| PROTOCOLS.iter().position(|(n, _, l)| (*n, *l) == (r.protocol, r.lanes));
+    rows.sort_by_key(|r| {
+        (names.iter().position(|n| *n == r.budget), protocol_order(r), r.halves, r.fixed_asked, r.rank, rule_order(&r.rule))
+    });
+    let all_lru = |r: &VariantRow| {
+        rows.iter()
+            .find(|b| (b.budget, b.protocol, b.lanes, b.halves, b.fixed_asked) == (r.budget, r.protocol, r.lanes, r.halves, 0))
+            .expect("the all-LRU run of the same tokens")
+    };
+    let calibration_off = |r: &VariantRow| {
+        rows.iter().find(|b| {
+            (b.budget, b.protocol, b.lanes, b.halves, b.fixed_asked, b.rank, b.rule.is_none())
+                == (r.budget, r.protocol, r.lanes, r.halves, r.fixed_asked, Rank::Calibration, true)
+        })
+    };
+    println!("\n== the variants against the all-LRU cache of the same budget and tokens (served levers; {} s)", started.elapsed().as_secs());
+    println!("tokens: all of the recording, or its two halves each replayed with the fixed part ranked on the other (summed)");
+    println!(
+        "budget         proto lanes tokens  rank        fixed GB  rule                     | dmd MB/t  vs LRU  gap shut | hit %   fixed hit % | copies MB/t vs LRU | wb MB/t  | swaps  cap %  at cap %  undone 64 / 1024 %"
+    );
+    for r in &rows {
+        let base = all_lru(r);
+        let demand = r.tally.demand_per_token();
+        // The share of the fixed part's cost (calibration-fixed, swaps off, against the all-LRU cache) this row removes.
+        let gap = calibration_off(r)
+            .filter(|c| c.fixed_asked > 0)
+            .map(|c| (c.tally.demand_per_token() - demand) / (c.tally.demand_per_token() - base.tally.demand_per_token()) * 100.0);
+        let swaps = r.tally.swaps.max(1) as f64;
+        println!(
+            "{:14} {:5} {:5} {:6}  {:11} {:5.2}     {:24} | {:8.3} {:+6.1}% {:>8} | {:6.3} {:6.2}      | {:8.3} {:+6.1}% | {:8.4} | {:6} {:5.1}% {:6.1}%   {:5.1} / {:5.1}",
+            r.budget,
+            r.protocol,
+            r.lanes,
+            if r.halves { "halves" } else { "all" },
+            r.rank.name(),
+            gb(r.fixed_bytes),
+            r.rule.as_deref().unwrap_or(if r.fixed_asked == 0 { "(all LRU)" } else { "off" }),
+            mb(demand),
+            pct(demand, base.tally.demand_per_token()),
+            gap.map_or("".to_owned(), |g| format!("{g:+.0}%")),
+            r.tally.hit_rate() * 100.0,
+            r.tally.fixed_hits as f64 / r.tally.uses as f64 * 100.0,
+            mb(copies_per_token(&r.tally)),
+            pct(copies_per_token(&r.tally), copies_per_token(&base.tally)),
+            mb(r.tally.write_back_per_token()),
+            r.tally.swaps,
+            r.tally.swaps as f64 / r.stats.cap.max(1) as f64 * 100.0,
+            r.stats.checks_at_cap as f64 / r.stats.checks.max(1) as f64 * 100.0,
+            r.stats.reversed[0] as f64 / swaps * 100.0,
+            r.stats.reversed[1] as f64 / swaps * 100.0,
+        );
+    }
+    // Per rule and rank, over its rows: the geometric mean of demand against the all-LRU cache's, and
+    // against the same fixed part's with swaps off, and the mean write-back.
+    println!("\n== per rank and rule over every budget, fixed part and protocol: demand x all-LRU's and x swaps off's (geometric means), write-back");
+    let mut keys: Vec<(Rank, bool, Option<String>)> =
+        rows.iter().filter(|r| r.fixed_asked > 0).map(|r| (r.rank, r.halves, r.rule.clone())).collect();
+    keys.sort_by_key(|(rank, halves, rule)| (*halves, *rank, rule_order(rule)));
+    keys.dedup();
+    for (rank, halves, rule) in keys {
+        let of: Vec<&VariantRow> = rows.iter().filter(|r| r.fixed_asked > 0 && (r.rank, r.halves, &r.rule) == (rank, halves, &rule)).collect();
+        let geo = |f: &dyn Fn(&VariantRow) -> f64| (of.iter().map(|r| f(*r).ln()).sum::<f64>() / of.len() as f64).exp();
+        let vs_lru = geo(&|r| r.tally.demand_per_token() / all_lru(r).tally.demand_per_token());
+        let vs_off = geo(&|r| {
+            let off = rows
+                .iter()
+                .find(|b| (b.budget, b.protocol, b.lanes, b.halves, b.fixed_asked, b.rank, b.rule.is_none()) == (r.budget, r.protocol, r.lanes, r.halves, r.fixed_asked, r.rank, true))
+                .expect("the same part with swaps off");
+            r.tally.demand_per_token() / off.tally.demand_per_token()
+        });
+        let wb = of.iter().map(|r| r.tally.write_back_per_token()).sum::<f64>() / of.len() as f64;
+        println!(
+            "{:11} {:6} {:24} {:3} rows: demand x{:.3} the all-LRU's, x{:.3} swaps off's; write-back {:.4} MB/token",
+            rank.name(),
+            if halves { "halves" } else { "all" },
+            rule.as_deref().unwrap_or("off"),
+            of.len(),
+            vs_lru,
+            vs_off,
+            mb(wb)
+        );
+    }
+    // Today's rule replays the study's: at the 4 GiB LRU of the cache 1 GiB short its swaps are the
+    // finding's matrix's (9,065, 1,428 and 1,588).
+    for r in rows.iter().filter(|r| (r.budget, r.rank, r.halves, r.rule.as_deref()) == (VARIANT_DEFAULT_LRU.0, Rank::Calibration, false, Some("today"))) {
+        if Some(&r.fixed_asked) == default_asks.iter().find(|(b, _)| *b == r.budget).map(|(_, a)| a) {
+            println!("{} {} {}: today's rule at a {} MiB LRU, {} swaps", r.budget, r.protocol, r.lanes, VARIANT_DEFAULT_LRU.1 >> 20, r.tally.swaps);
+        }
+    }
 }
 
 // ---- the CI fixture -------------------------------------------------------
