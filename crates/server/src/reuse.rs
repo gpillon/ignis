@@ -14,6 +14,21 @@
 //!
 //! Neither decides what a request may *claim*. Matching stays by content (ADR
 //! 0029): these only decide where state is kept.
+//!
+//! A decision needs boundaries of its own because a `state` given as content
+//! parts stays in the user turn and never reaches the end of the system
+//! block, a chat request's one boundary: a static head before a changing
+//! image, and a fan-out's whole state, were prefilled every time (324 ms a
+//! request, for a text state the JSON path served in 70 ms). Not taken:
+//! moving a state's leading text into the system block, which changes
+//! measured decision prompts (ADR 0034), can never hold an image and misses
+//! whenever changing text precedes the first image; a "first text part"
+//! convention, published nowhere, which spends a slot whenever the first part
+//! is the one that changes; and scheduling a marker's producer and its
+//! consumers in the same step, which would make a decision a live publisher
+//! (GitHub #238 rules that out). An observed fork for every request, not only
+//! a decision's, waits for a measurement of shared heads reaching past the
+//! system block: `/v1/decide` is where they did.
 
 use std::collections::VecDeque;
 

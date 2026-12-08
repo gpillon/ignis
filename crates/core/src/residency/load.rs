@@ -76,7 +76,7 @@ pub fn pool_layout(index: &ExpertIndex) -> PoolLayout {
         for expert in 0..index.experts_per_layer() {
             for projection in ArtifactProjection::ALL {
                 let record = index.get(layer, expert, projection).expect("every projection is indexed");
-                k2.push(record.k.k2());
+                k2.push(record.format.trellis_k().expect("a trellis record").k2());
                 offsets.push(record.pool_offset);
                 bytes = bytes.max(record.pool_offset + record.bytes);
             }
@@ -99,7 +99,7 @@ pub fn pool_layout_without(index: &ExpertIndex, pinned: &[bool]) -> PoolLayout {
         for expert in 0..index.experts_per_layer() {
             for projection in ArtifactProjection::ALL {
                 let record = index.get(layer, expert, projection).expect("every projection is indexed");
-                k2.push(record.k.k2());
+                k2.push(record.format.trellis_k().expect("a trellis record").k2());
                 if pinned[offsets.len()] {
                     offsets.push(NO_HOST_COPY);
                 } else {
@@ -122,8 +122,8 @@ pub fn catalog(index: &ExpertIndex) -> Result<ExpertCatalog, String> {
             let mut ks = [KBits::K2; 2];
             for (i, projection) in ArtifactProjection::ALL.into_iter().enumerate() {
                 let record = index.get(layer, expert, projection).expect("every projection is indexed");
-                let k = KBits::from_half_bits(u32::from(record.k.k2()))
-                    .ok_or_else(|| format!("k2 {} is not a K class", record.k.k2()))?;
+                let k2 = record.format.trellis_k().ok_or_else(|| format!("expert format {:?} is not a K class", record.format))?.k2();
+                let k = KBits::from_half_bits(u32::from(k2)).ok_or_else(|| format!("k2 {k2} is not a K class"))?;
                 let class = KClass::new(if i == 0 { Projection::GateUp } else { Projection::Down }, k);
                 let at = &mut slot_bytes[class.index()];
                 if *at != 0 && *at != record.bytes {
