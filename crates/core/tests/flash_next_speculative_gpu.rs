@@ -1148,22 +1148,38 @@ fn the_mtp_heads_default_window_keeps_the_text_and_the_state_as_lanes_finish_apa
             EngineOptions { max_context_tokens: 8192, kv_format, speculation: Some(speculation), ..base_options() };
         let mut engine = FlashNextEngine::load_artifact(&path, options).expect("load Qwen4-35B-A3B with its MTP head");
         assert_eq!((1..=3).map(|w| speculation.window(w)).collect::<Vec<_>>(), [2, 2, 1], "the default windows");
-        for (prompts, what) in [
-            (g1[..2].to_vec(), format!("{kv_format:?} MTP two lanes")),
-            (g1[..3].to_vec(), format!("{kv_format:?} MTP three lanes")),
-            (vec![long.clone(), g1[1].clone()], format!("{kv_format:?} MTP two lanes, one sparse")),
-            (vec![g1[2].clone(), long.clone(), g1[0].clone()], format!("{kv_format:?} MTP three lanes, one sparse")),
+        // Whether a pairing's lanes finish apart is the model's acceptance, not
+        // the code's: on the NVFP4 file under hq-e8-2b the long prompt beside
+        // g1[1] finished with it (2026-12-08), so a case takes the first of its
+        // pairings whose lanes finish apart.
+        for (pairings, what) in [
+            (vec![g1[..2].to_vec()], format!("{kv_format:?} MTP two lanes")),
+            (vec![g1[..3].to_vec()], format!("{kv_format:?} MTP three lanes")),
+            (
+                vec![vec![long.clone(), g1[1].clone()], vec![long.clone(), g1[2].clone()], vec![long.clone(), g1[0].clone()]],
+                format!("{kv_format:?} MTP two lanes, one sparse"),
+            ),
+            (vec![vec![g1[2].clone(), long.clone(), g1[0].clone()]], format!("{kv_format:?} MTP three lanes, one sparse")),
         ] {
-            let none = run(&engine, &prompts, Some(&mut |_, _, _| Vec::new()));
-            let head = run(&engine, &prompts, None);
-            assert!(none.rounds.iter().all(|r| r.len() == prompts.len()), "{what}: none's rounds carry every lane");
-            let narrower = head.rounds.iter().filter(|r| r.len() < prompts.len()).count();
-            let alpha = acceptance(&head.rounds);
-            println!(
-                "{what}: {} rounds, {narrower} of them without every lane; acceptance per position (accepted/reached) {alpha:?}",
-                head.rounds.len()
-            );
-            assert!(narrower > 0, "{what}: the head's lanes finished together, so no lane ran in a narrower round");
+            let mut apart = None;
+            for prompts in pairings {
+                let none = run(&engine, &prompts, Some(&mut |_, _, _| Vec::new()));
+                let head = run(&engine, &prompts, None);
+                assert!(none.rounds.iter().all(|r| r.len() == prompts.len()), "{what}: none's rounds carry every lane");
+                let narrower = head.rounds.iter().filter(|r| r.len() < prompts.len()).count();
+                let alpha = acceptance(&head.rounds);
+                println!(
+                    "{what}: {} rounds, {narrower} of them without every lane; acceptance per position (accepted/reached) {alpha:?}",
+                    head.rounds.len()
+                );
+                if narrower > 0 {
+                    apart = Some((prompts, none, head));
+                    break;
+                }
+            }
+            let Some((prompts, none, head)) = apart else {
+                panic!("{what}: the head's lanes finished together in every pairing, so no lane ran in a narrower round")
+            };
             if kv_format == KvFormat::Bf16 {
                 assert_eq!(head.tokens, none.tokens, "{what}: the head's drafts changed the committed text");
                 for (lane, (p, q)) in head.probes.iter().zip(&none.probes).enumerate() {
